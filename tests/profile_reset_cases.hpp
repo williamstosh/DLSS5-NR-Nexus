@@ -206,10 +206,10 @@
       Check(full_defaults.settings.contains(key) && full_defaults.settings[key] == value,
             "Page defaults are a subset of registered full defaults.");
       const auto* rule = presets::FindRule(key);
-      const bool sr = runtime::IsDlssSrSetting(key);
-      Check(rule != nullptr && (target == 0 ? (rule->category == presets::FieldRule::QUALITY || key == "NeuralUplift" || sr)
+      const bool game_quality = runtime::IsDlssSrSetting(key) || runtime::IsHdrSetting(key);
+      Check(rule != nullptr && (target == 0 ? (rule->category == presets::FieldRule::QUALITY || key == "NeuralUplift" || game_quality)
                                   : target == 1 ? rule->category == presets::FieldRule::MULTIPASS
-                                                : !sr && rule->category != presets::FieldRule::QUALITY
+                                                : !game_quality && rule->category != presets::FieldRule::QUALITY
                                                       && rule->category != presets::FieldRule::MULTIPASS && key != "NeuralUplift"),
             "Page ownership follows the registry category contract.");
     }
@@ -238,6 +238,27 @@
         "The Quality NR master switch is not owned by Advanced despite the legacy General category.");
 
   seed();
+  {
+    const presets::Document output{
+        .scope = presets::Scope::FULL,
+        .settings = {{"NRHdrBackend", 2u}, {"NRHdrOutput", 2u}, {"NRHdrPeakNits", 1200u}, {"NRHdrPaperWhite", 200u},
+                     {"NRHdrHighlights", 85u}, {"NRHdrSaturation", 90u}, {"NRHdrContrast", 103u}, {"NRHdrHudProtection", 75u}}};
+    Check(adapter::Apply(output, false, false, &error) && !renodx::addons::dlss5::hdr::Requested(),
+          "Importing without compatibility settings cannot activate HDR.");
+    Check(adapter::Apply(output, true, false, &error), "Apply the game's explicit HDR configuration.");
+    const auto backup = adapter::Capture(presets::Scope::FULL, Json::object());
+    const auto shared = adapter::Capture(presets::Scope::QUALITY_MULTIPASS, Json::object());
+    const auto quality = adapter::DefaultsDocument(0);
+    const auto advanced = adapter::DefaultsDocument(2);
+    for (const auto* setting : runtime::kHdrSettings) {
+      Check(backup.settings.at(setting->key) == output.settings.at(setting->key)
+                && !shared.settings.contains(setting->key) && !profile::Managed(setting->key)
+                && !advanced.settings.contains(setting->key) && quality.settings.at(setting->key) == setting->fallback,
+            "HDR stays game-specific across profiles and belongs to Quality reset and full backup.");
+    }
+    Check(adapter::Apply(quality, true, false, &error) && !renodx::addons::dlss5::hdr::Requested(),
+          "Quality reset turns HDR conversion off.");
+  }
   {
     const presets::Document legacy{.scope = presets::Scope::FULL, .settings = {{"NRDLSSSRQuality", 3u}}};
     Check(adapter::Apply(legacy, true, false, &error) && adapter::ReadSetting("NRDLSSSRQuality") == 3u

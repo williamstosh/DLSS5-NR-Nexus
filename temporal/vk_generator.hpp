@@ -69,6 +69,27 @@ inline void ExportPresentedColor(VkCommandBuffer commands, PFN_vkCmdPipelineBarr
       0, 0, nullptr, 1, &memory, 1, &image);
 }
 
+// Both Vulkan WSI and the DXGI presenter consume motion over the original
+// application raster. An interior view limits the usable depth coverage,
+// even when video scaling changes the size of the final color.
+inline bool ResolveFsrGuides(const Source& source, const OutputDx12& guides, ID3D12Resource*& depth) noexcept {
+  const auto& extent = source.extent;
+  if (!guides.motion_ready || guides.width != extent.width || guides.height != extent.height
+      || !fsr_prepare::MatchesRaster(guides.motion, extent.width, extent.height)) return false;
+  const auto& visible = source.visible;
+  if (visible.offset.x < 0 || visible.offset.y < 0) return false;
+  const auto x = static_cast<uint32_t>(visible.offset.x);
+  const auto y = static_cast<uint32_t>(visible.offset.y);
+  const bool default_view = x == 0 && y == 0 && visible.extent.width == 0 && visible.extent.height == 0;
+  if (!default_view && (x >= extent.width || y >= extent.height
+      || visible.extent.width == 0 || visible.extent.height == 0
+      || visible.extent.width > extent.width - x || visible.extent.height > extent.height - y)) return false;
+  const bool full_view = default_view || (visible.extent.width == extent.width && visible.extent.height == extent.height);
+  depth = full_view && guides.depth_ready && fsr_prepare::MatchesRaster(guides.depth, extent.width, extent.height)
+      ? guides.depth : nullptr;
+  return true;
+}
+
 struct Generator {
   Estimator* estimator = nullptr;
   GeneratorApi api;
@@ -136,32 +157,16 @@ struct Generator {
   Generated Record(const Source& source, const EstimateReceipt& guides, uint64_t color_version,
       float frame_time_ms, bool edited, bool finalized_after_estimate = false) {
     pending = {};
-    if (!guides.dx12.motion_ready || !std::isfinite(frame_time_ms) || frame_time_ms <= 0.f) return pending;
+    if (!std::isfinite(frame_time_ms) || frame_time_ms <= 0.f) return pending;
     if (guides.completion_value == 0 || guides.dx12.source_generation != source.source_epoch
         || guides.dx12.source_sequence != source.source_sequence) return pending;
-    // The source and normalized motion must still map to the full SDK rasters.
-    // An interior view can limit valid depth coverage without changing that mapping.
     const auto& extent = estimator->extent;
+    ID3D12Resource* depth = nullptr;
     if (source.color == VK_NULL_HANDLE || source.format != estimator->source_format
         || source.extent.width != extent.width || source.extent.height != extent.height
-        || guides.dx12.width != extent.width || guides.dx12.height != extent.height
+        || !ResolveFsrGuides(source, guides.dx12, depth)
         || !fsr_prepare::MatchesRaster(guides.dx12.source_color, extent.width, extent.height)
-        || !fsr_prepare::MatchesRaster(guides.dx12.motion, extent.width, extent.height)
         || guides.dx12.source_color->GetDesc().Format != estimator->dx12_format) return pending;
-    const auto& visible = source.visible;
-    if (visible.offset.x < 0 || visible.offset.y < 0) return pending;
-    const auto x = static_cast<uint32_t>(visible.offset.x);
-    const auto y = static_cast<uint32_t>(visible.offset.y);
-    const bool default_view = x == 0 && y == 0 && visible.extent.width == 0 && visible.extent.height == 0;
-    if (!default_view && (x >= extent.width || y >= extent.height
-        || visible.extent.width == 0 || visible.extent.height == 0
-        || visible.extent.width > extent.width - x || visible.extent.height > extent.height - y)) return pending;
-    const bool full_view = default_view || (visible.extent.width == extent.width && visible.extent.height == extent.height);
-    auto* depth = guides.dx12.depth;
-    if (!full_view || !guides.dx12.depth_ready
-        || !fsr_prepare::MatchesRaster(depth, extent.width, extent.height)) {
-      depth = nullptr;
-    }
     const auto value = proposed_value + 1;
     auto& slot = slots[value % RING_SIZE];
     // The output can be copied by the subsequent SDK interpolation submit on

@@ -24,6 +24,9 @@
 
 namespace renodx::addons::dlss5::native_dlaa {
 
+// Self-assigned Nexus project GUID, independent of the game's application ID.
+inline constexpr char PROJECT_ID[] = "95f9bf23-1056-4aac-b5a7-da6e2644abf1";
+
 // SDK-facing types only. In particular, Core's Init_ProjectID export does not
 // have the ABI of the SDK's Init_with_ProjectID entry point.
 struct ApiDx12 {
@@ -105,6 +108,7 @@ struct InitializeDx12 {
   bool keep_initialized_device = false;
   const ApiDx12* initialize_if_missing = nullptr;
   std::optional<Status>* video_status = nullptr;
+  std::optional<Status>* true_hdr_status = nullptr;
 };
 
 // This object's lifetime is owned by the NGX session coordinator, not an
@@ -121,6 +125,8 @@ struct RuntimeDx12 {
   sr::RuntimeIdentity runtime_identity;
   sr::RuntimeIdentity video_identity;
   bool video_available = false;
+  sr::RuntimeIdentity true_hdr_identity;
+  bool true_hdr_available = false;
 
   const void* Identity(IUnknown* object) const {
     if (object == nullptr) return nullptr;
@@ -175,8 +181,7 @@ struct RuntimeDx12 {
     sr::NgxLoadReport load(input.ownership == SessionOwnership::INITIALIZE_OWNED_DEVICE);
     if (input.ownership == SessionOwnership::INITIALIZE_OWNED_DEVICE) {
       progress("official_sr_initializing");
-      // A self-assigned project GUID, not a title's numeric NVIDIA application ID.
-      result = api.initialize("95f9bf23-1056-4aac-b5a7-da6e2644abf1", NVSDK_NGX_ENGINE_TYPE_CUSTOM,
+      result = api.initialize(PROJECT_ID, NVSDK_NGX_ENGINE_TYPE_CUSTOM,
                               NR_NEXUS_NAME, input.application_data, input.device,
                               input.feature_info, NVSDK_NGX_Version_API);
       runtime->initialized_here = NVSDK_NGX_SUCCEED(result);
@@ -200,19 +205,33 @@ struct RuntimeDx12 {
       return Create(*input.initialize_if_missing, request, output);
     }
     if (NVSDK_NGX_SUCCEED(result) && capability != nullptr) {
-      // Availability and the optional per-feature failure code belong to
-      // VSR, independent of the game's DLSS support on the same Core.
-      int video = 0, init = 0;
-      auto video_result = capability->Get("VSR.Available", &video);
-      if (NVSDK_NGX_SUCCEED(capability->Get("VSR.FeatureInitResult", &init)) && NVSDK_NGX_FAILED(init)) {
-        video_result = static_cast<NVSDK_NGX_Result>(init);
+      // The Core can expose any subset of DLSS, VSR and TrueHDR. A failure
+      // on one feature must neither admit nor shut down another.
+      const auto video_support = [&](const char* key, const char* init_key, const char* unavailable) {
+        int supported = 0, init = 0;
+        auto query = capability->Get(key, &supported);
+        if (NVSDK_NGX_SUCCEED(capability->Get(init_key, &init)) && NVSDK_NGX_FAILED(init)) {
+          query = static_cast<NVSDK_NGX_Result>(init);
+        }
+        const bool ready = NVSDK_NGX_SUCCEED(query) && supported != 0;
+        return Status{.result = (ready ? Result::READY : Result::UNSUPPORTED), .sdk = query,
+                      .reason = (ready ? nullptr : unavailable)};
+      };
+      const auto video = video_support("VSR.Available", "VSR.FeatureInitResult", "official_vsr_unavailable");
+      runtime->video_available = video.result == Result::READY;
+      if (runtime->video_available) {
+        runtime->video_identity = load.video;
       }
-      runtime->video_available = NVSDK_NGX_SUCCEED(video_result) && video != 0;
-      if (runtime->video_available) runtime->video_identity = load.video;
       if (input.video_status != nullptr) {
-        *input.video_status = Status{.result = (runtime->video_available ? Result::READY : Result::UNSUPPORTED),
-                                     .sdk = video_result,
-                                     .reason = (runtime->video_available ? nullptr : "official_vsr_unavailable")};
+        *input.video_status = video;
+      }
+      const auto true_hdr = video_support("TrueHDR.Available", "TrueHDR.FeatureInitResult", "official_truehdr_unavailable");
+      runtime->true_hdr_available = true_hdr.result == Result::READY;
+      if (runtime->true_hdr_available) {
+        runtime->true_hdr_identity = load.true_hdr;
+      }
+      if (input.true_hdr_status != nullptr) {
+        *input.true_hdr_status = true_hdr;
       }
       result = capability->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &available);
       if (NVSDK_NGX_SUCCEED(result) && available != 0) {
@@ -223,8 +242,8 @@ struct RuntimeDx12 {
       api.destroy_parameters(capability);
     }
     if (NVSDK_NGX_FAILED(result) || available == 0) {
-      if (runtime->video_available || (runtime->initialized_here && input.keep_initialized_device)) {
-        // A VSR-only session and private bridge NR both need the device
+      if (runtime->video_available || runtime->true_hdr_available || (runtime->initialized_here && input.keep_initialized_device)) {
+        // A video-only session and private bridge NR both need the device
         // to stay alive even though ordinary SR readers see UNSUPPORTED.
         *output = runtime;
       } else {

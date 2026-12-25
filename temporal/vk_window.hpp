@@ -492,7 +492,7 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
             [image](const PresentSlot& slot) { return slot.image == image; })) continue;
     const auto output = window->Output();
     PresentOutputReceipt receipt{.scrgb = window->color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT,
-        .mfg = output.dxgi && output.fg, .registered = true, .independent_attached = output.fg,
+        .mfg = output.mfg, .registered = true, .independent_attached = output.fg,
         .companion_available = window->module != nullptr, .fg_startup = window->fg_startup};
     bool current_group = false;
     int64_t bound_ns = 0;
@@ -974,12 +974,13 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
     using Companion = temporal_backend::client::CompanionStatus;
     const auto output = RequestedVulkanOutput();
     auto startup = Startup::UNKNOWN;
+    bool native_sdk = false;
     const auto desired = offered ? VideoInputExtent(surface.currentExtent, sr::video::RequestedVulkanInputPercent()) : info->imageExtent;
     const bool stale = offered && (offer == VideoExtentOffer::PREVIOUS || !output.video
         || desired.width != info->imageExtent.width || desired.height != info->imageExtent.height);
     if (stale) {
       startup = Startup::UNSUPPORTED;
-    } else if (!output.fg && !output.video) {
+    } else if (!output.fg && !output.video && !output.hdr) {
       startup = Startup::NOT_REQUESTED;
     } else if (window->module == nullptr && companion == Companion::MISSING_OR_INCOMPATIBLE) {
       startup = Startup::MISSING_COMPONENTS;
@@ -997,6 +998,10 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
         try {
           auto candidate = std::make_unique<VulkanMfg>(*device, owner);
           startup = candidate->Create(adjusted, *window->module, hwnd, output);
+          if (output.hdr && startup != Startup::UNKNOWN && candidate->DeviceRemoved()) {
+            *result = VK_ERROR_DEVICE_LOST;
+            return true;
+          }
           if (offered && startup == Startup::UNKNOWN && !candidate->Output().video) {
             startup = Startup::UNSUPPORTED;
           }
@@ -1014,12 +1019,21 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
           Log(reshade::log::level::warning, error.what());
         }
       }
+      // A failed physical upgrade cannot change Vulkan's advertised extent.
+      // Negotiated VSR sizes use the normal withdrawal/requery path below.
+      native_sdk = output.FsrBridge() && !window->proxy && !offered && device->present_queue != VK_NULL_HANDLE
+          && startup != Startup::EXTERNAL_PENDING;
       Log(window->mfg ? reshade::log::level::info : reshade::log::level::warning,
-          std::format("Vulkan {}: surface={} attached={} startup={} format={} flags={} sharing={} shared_texture_transfer={} video={}",
-              output.fg ? "DLSS MFG" : "VSR", hwnd != nullptr, window->mfg != nullptr, static_cast<unsigned>(startup),
+          std::format("Vulkan {}: surface={} attached={} startup={} format={} flags={} sharing={} shared_texture_transfer={} video={} hdr_requested={} hdr={} native_retry={}",
+              output.mfg ? "DLSS MFG" : output.fg ? "FSR" : output.video ? "VSR" : "HDR",
+              hwnd != nullptr, window->mfg != nullptr, static_cast<unsigned>(startup),
               static_cast<int>(info->imageFormat), info->flags, static_cast<int>(info->imageSharingMode),
-              window->mfg && window->mfg->UsesSharedColor(), window->Output().video));
+              window->mfg && window->mfg->UsesSharedColor(), window->Output().video, output.hdr, window->Output().hdr, native_sdk));
     } else if (window->module != nullptr) {
+      native_sdk = true;
+    }
+    if (native_sdk) {
+      startup = Startup::UNKNOWN;
       const auto query = reinterpret_cast<vulkan_backend::QuerySdkApi>(
           GetProcAddress(window->module->image, "NexusTemporalQueryVulkanSdk"));
       if (query == nullptr || !query(&window->sdk)) {
@@ -1258,8 +1272,9 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
   const auto configuration = configuration_generation.load(std::memory_order_relaxed);
   const bool active = temporal_callbacks_active.load(std::memory_order_acquire);
   const bool allow_estimation = TemporalGuideEstimationEnabled();
-  const bool fg = active && window->Output().fg
-      && (window->mfg ? IndependentFgEnabledForEngine(kDlssMfgEngine) : allow_estimation && EstimatedIndependentFgEnabled());
+  const auto route = window->Output();
+  const bool fg = active && route.fg
+      && (route.mfg ? IndependentFgEnabledForEngine(kDlssMfgEngine) : allow_estimation && EstimatedIndependentFgEnabled());
   const bool fg_guides = fg && (!window->mfg || !window->mfg->UsesVfg());
   stage_plan::Plan plan;
   {
@@ -1827,8 +1842,9 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   if (!window->accepting) return VK_ERROR_OUT_OF_DATE_KHR;
   auto request = original;
   auto& slot = window->images[request.pImageIndices[0]];
-  const bool fg = temporal_callbacks_active.load(std::memory_order_acquire) && window->Output().fg
-      && (window->mfg ? IndependentFgEnabledForEngine(kDlssMfgEngine) : EstimatedIndependentFgEnabled());
+  const auto route = window->Output();
+  const bool fg = temporal_callbacks_active.load(std::memory_order_acquire) && route.fg
+      && (route.mfg ? IndependentFgEnabledForEngine(kDlssMfgEngine) : EstimatedIndependentFgEnabled());
   const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(window->device.device_proc(window->device.device, "vkQueueSubmit"));
   const PreparedPresent* upstream = nullptr;
   if (const auto* scoped = host_present_scope; scoped != nullptr && scoped->queue == native_queue) {
@@ -1965,20 +1981,22 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
         .generate = vulkan_backend::Generator::RecordImport, .context = window->generator.get()};
     temporal_backend::ffx_pacing::Receipt pacing;
     VulkanMfg::Frame bridge{source, receipt, prepared.frame_ms, prepared.nr_edited};
+    const auto cap = (fg && !NrYieldsToForeign() ? ConfiguredIndependentFgOutputFps() : 0u);
     if (window->mfg) {
       config = {.extent = window->extent, .enabled = fg && prepared.fg_requested, .context = &bridge};
+      if (route.FsrBridge()) window->mfg->ConfigureFsr(*window->module, cap, pacing);
     } else if (window->module->apply_ffx_pacing_vk != nullptr) {
       const auto settings = RequestedFfxPacing();
       window->module->apply_ffx_pacing_vk(window->proxy, window->identity.generation, &settings, &pacing);
     }
-    const auto cap = (fg && !NrYieldsToForeign() ? ConfiguredIndependentFgOutputFps() : 0u);
     temporal_backend::OutputLimitStatus limit;
-    const bool limit_bound = window->set_output_limit != nullptr
+    bool limit_bound = window->set_output_limit != nullptr
         && window->set_output_limit(window->proxy, cap, &limit);
     // An asynchronous writer can finish before its first intake returns.
     const auto vfg_start = window->mfg && window->mfg->UsesVfg() ? SteadyNowNs() : 0;
     const auto result = window->sdk.present(window->proxy, native_queue, &request, &config);
-    if (!window->Output().fg) return accept_look(result, bridge.base_accepted);
+    if (!route.fg) return accept_look(result, bridge.base_accepted);
+    if (route.FsrBridge()) limit_bound = window->mfg->ReadFsrLimit(limit);
     if (window->mfg) {
       ready = bridge.generated;
       generated.ready_value = ready ? receipt.completion_value : 0;

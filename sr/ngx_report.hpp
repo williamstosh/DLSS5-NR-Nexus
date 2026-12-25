@@ -22,6 +22,7 @@ struct NgxLoadReport {
   NgxLoadReport* outer;
   RuntimeIdentity runtime;
   RuntimeIdentity video;
+  RuntimeIdentity true_hdr;
 
   explicit NgxLoadReport(bool observe = true) noexcept : outer(std::exchange(active, observe ? this : nullptr)) {}
   ~NgxLoadReport() { active = outer; }
@@ -93,6 +94,7 @@ inline void NVSDK_CONV ReceiveNgxLog(const char* message, NVSDK_NGX_Logging_Leve
   const std::string_view line(message);
   load->runtime = MergeRuntime(load->runtime, internal::ParseRuntimeLog(line, " feature dlss snippet: "));
   load->video = MergeRuntime(load->video, internal::ParseRuntimeLog(line, " feature vsr snippet: "));
+  load->true_hdr = MergeRuntime(load->true_hdr, internal::ParseRuntimeLog(line, " feature truehdr snippet: "));
   auto* report = internal::NgxCreateReport::current;
   if (report == nullptr || report != load || report->ambiguous) return;
 

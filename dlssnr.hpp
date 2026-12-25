@@ -96,6 +96,7 @@
 #include "bridge_params.hpp"
 #include "sr/policy.hpp"
 #include "sr/video.hpp"
+#include "hdr/config.hpp"
 #include "cmd_slots.hpp"
 #include "codec_gain.hpp"
 #include "foveated_nr_dx12.hpp"
@@ -173,6 +174,9 @@
 #include "temporal/standalone_depth_dx11.hpp"
 #include "temporal/native_dlaa_session.hpp"
 #include "sr/video_runtime.hpp"
+#include "hdr/pass.hpp"
+#include "hdr/timing.hpp"
+#include "hdr/truehdr.hpp"
 #include "temporal/native_dlaa_present_vulkan.hpp"
 #include "temporal_guides.hpp"
 #include "temporal/opti_ffx.hpp"
@@ -28983,6 +28987,7 @@ inline bool OwnsNr() noexcept {
 #include "sr/video_nr.hpp"
 #include "sr/video_color.hpp"
 #include "sr/video_output.hpp"
+#include "hdr/output.hpp"
 #include "temporal_window.hpp"
 // The NGX Vulkan detours (second inclusion: the body, v8.1).
 #include "vulkan_path.hpp"
@@ -35302,6 +35307,7 @@ struct Setting {
     return b->load() ? 1.f : 0.f;
   }
   float Displayed() const {
+    if (u == &hdr::peak_nits) return static_cast<float>(hdr::ReadSettings().peak_nits);
     return displayed_fg_request ? displayed_fg_request->Value(key, Get()) : Get();
   }
   constexpr bool IsInteger() const noexcept { return u != nullptr || spatial_field != nullptr; }
@@ -35518,6 +35524,8 @@ struct Setting {
     if (u == &sr::preset || u == &dlss_sr_edit_mode || b == &sr::enabled || b == &sr::unified_ratio
         || u == &sr::video::mode || u == &sr::video::quality || u == &sr::video::strength || u == &sr::video::passes_before
         || u == &sr::video::vulkan_input_percent
+        || u == &hdr::backend || u == &hdr::output || u == &hdr::peak_nits || u == &hdr::paper_white_nits
+        || u == &hdr::highlights || u == &hdr::saturation || u == &hdr::contrast || u == &hdr::hud_protection
         || u == &independent_fg_enabled || u == &independent_dxgi_backend || u == &requested_fg_input
         || u == &independent_vfg_multiplier || u == &independent_vfg_model
         || u == &dlss_mfg_multiplier || u == &dlss_mfg_model || u == &independent_frayxel_quality
@@ -35714,6 +35722,25 @@ inline constexpr std::array kDlssSrSettings{
 inline constexpr bool IsDlssSrSetting(std::string_view key) noexcept {
   return std::ranges::any_of(kDlssSrSettings, [key](const Setting* setting) { return key == setting->key; });
 }
+
+inline constexpr Setting kSetHdrBackend{"NRHdrBackend", &hdr::backend, hdr::DEFAULT_BACKEND, SettingEffect::kNone};
+inline constexpr Setting kSetHdrOutput{"NRHdrOutput", &hdr::output, hdr::DEFAULT_OUTPUT, SettingEffect::kNone};
+inline constexpr Setting kSetHdrPeakNits{"NRHdrPeakNits", &hdr::peak_nits, hdr::DEFAULT_PEAK_NITS, SettingEffect::kNone};
+inline constexpr Setting kSetHdrPaperWhite{
+    "NRHdrPaperWhite", &hdr::paper_white_nits, hdr::DEFAULT_PAPER_WHITE_NITS, SettingEffect::kNone};
+inline constexpr Setting kSetHdrHighlights{"NRHdrHighlights", &hdr::highlights, hdr::DEFAULT_HIGHLIGHTS, SettingEffect::kNone};
+inline constexpr Setting kSetHdrSaturation{"NRHdrSaturation", &hdr::saturation, hdr::DEFAULT_SATURATION, SettingEffect::kNone};
+inline constexpr Setting kSetHdrContrast{"NRHdrContrast", &hdr::contrast, hdr::DEFAULT_CONTRAST, SettingEffect::kNone};
+inline constexpr Setting kSetHdrHudProtection{
+    "NRHdrHudProtection", &hdr::hud_protection, hdr::DEFAULT_HUD_PROTECTION, SettingEffect::kNone};
+inline constexpr std::array kHdrSettings{
+    &kSetHdrBackend, &kSetHdrOutput, &kSetHdrPeakNits, &kSetHdrPaperWhite,
+    &kSetHdrHighlights, &kSetHdrSaturation, &kSetHdrContrast, &kSetHdrHudProtection};
+
+inline constexpr bool IsHdrSetting(std::string_view key) noexcept {
+  return std::ranges::any_of(kHdrSettings, [key](const Setting* setting) { return key == setting->key; });
+}
+
 inline constexpr Setting kSetNativeDlaa{"NRNativeDlaa", &native_dlaa_enabled, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetMotionEstimator{
     "NRMotionEstimator", &motion_estimator, defaults::kMotionEstimator, SettingEffect::kNone};
@@ -36440,7 +36467,8 @@ inline constexpr const Setting* kFixesSettings[] = {
     &kSetChainedHistory};
 inline constexpr SettingGroup kSettingSections[] = {
     kCoreSettings,        kStrengthSettings, kLookSettings,
-    kLookResultSettings, kPassLookResultSettings, kHookPointSettings, kDlssSrSettings, kPerformanceSettings, kStackingSettings,
+    kLookResultSettings, kPassLookResultSettings, kHookPointSettings, kDlssSrSettings, kHdrSettings,
+    kPerformanceSettings, kStackingSettings,
     kHotkeySettings,      kMonitorSettings, kDiagnosticsSettings, kFixesSettings, kFrameGenerationSettings};
 
 // The same planner and size policy serve controls, profiles and import preview.
@@ -38395,6 +38423,69 @@ inline void DrawVideoSr(const ui::PanelText& text, reshade::api::effect_runtime*
     case State::OFF:
       ImGui::TextWrapped("%s", text.Tr("VSR is off. Standard scaling remains available."));
       break;
+  }
+}
+
+inline constexpr const char* kHdrBackends[] = {"Off", "RenoFX", "RenoFX + HAnS", "NVIDIA TrueHDR"};
+inline constexpr const char* kHdrOutputs[] = {"HDR10", "scRGB"};
+
+inline void DrawHdrOutput(const ui::PanelText& text) {
+  using hdr::State;
+  ChoiceSetting(text, kSetHdrBackend, "SDR to HDR", kHdrBackends,
+      "Use one HDR converter. HAnS analyzes local highlights. TrueHDR requires an NVIDIA RTX GPU.", {}, {}, true);
+  const auto requested = static_cast<hdr::Backend>(hdr::backend.load());
+  const auto status = hdr::Snapshot();
+  if (requested == hdr::Backend::OFF) {
+    if (status.state == State::OFF) {
+      ImGui::TextWrapped("%s", text.Tr("SDR uses paper white until you restart the game."));
+    }
+    return;
+  }
+  constexpr uint32_t formats[] = {static_cast<uint32_t>(hdr::Encoding::HDR10), static_cast<uint32_t>(hdr::Encoding::SCRGB)};
+  ChoiceSetting(text, kSetHdrOutput, "HDR format", kHdrOutputs,
+      "Some frame generation modes require HDR10.", {}, formats, true);
+  SliderSetting(text, kSetHdrPeakNits, "Peak brightness (nits)", 400.f,
+                requested == hdr::Backend::TRUEHDR ? 2000.f : 4000.f, "%.0f",
+                "Match your display's peak brightness. TrueHDR supports up to 2000 nits.");
+  SliderSetting(text, kSetHdrPaperWhite, "SDR white (nits)", 80.f, 400.f, "%.0f",
+                "Adjust the brightness of ordinary white surfaces.");
+  SliderSetting(text, kSetHdrHighlights, "Highlight boost", 0.f, 100.f, "%.0f%%",
+                "Raise bright details above paper white.");
+  SliderSetting(text, kSetHdrSaturation, "Saturation", 0.f, 200.f, "%.0f%%", nullptr);
+  SliderSetting(text, kSetHdrContrast, "Contrast", 0.f, 200.f, "%.0f%%", nullptr);
+  SliderSetting(text, kSetHdrHudProtection, "HUD protection", 0.f, 100.f, "%.0f%%",
+                "Limit brightening on text and HUD edges. Some scene details may also be affected.");
+
+  ui::RowLabel("HDR output", nullptr, true);
+  const char* notice = nullptr;
+  switch (status.state) {
+    case State::NOT_ATTACHED: notice = "Restart the game to enable HDR conversion."; break;
+    case State::NO_HDR_DISPLAY: notice = "Turn on HDR in Windows, then restart the game."; break;
+    case State::NATIVE: notice = "HDR input detected. Conversion skipped."; break;
+    case State::EXTERNAL: notice = "Another HDR converter is active."; break;
+    case State::PREPARING: notice = "Preparing TrueHDR. Using RenoFX for now."; break;
+    case State::FALLBACK: notice = "The selected mode is unavailable. Using RenoFX."; break;
+    case State::FAILED: notice = "HDR conversion failed. Check Windows HDR and restart the game."; break;
+    case State::OFF: notice = "Unconfirmed"; break;
+    case State::ACTIVE: break;
+  }
+  const bool delivered = status.state == State::ACTIVE || status.state == State::PREPARING || status.state == State::FALLBACK;
+  if (delivered && status.accepted && status.backend > 0 && status.backend < std::size(kHdrBackends)
+      && status.output > 0 && status.output <= std::size(kHdrOutputs)) {
+    ImGui::TextWrapped("%s · %s · %u nit", text.Tr(kHdrBackends[status.backend]), text.Tr(kHdrOutputs[status.output - 1]),
+                       status.peak_nits);
+    if (status.gpu_ms >= 0.f) {
+      ui::ItemTooltip("%ux%u · GPU %.2f ms", status.width, status.height, status.gpu_ms);
+    }
+  } else if (!notice) {
+    notice = "Unconfirmed";
+  }
+  if (notice) ImGui::TextWrapped("%s", text.Tr(notice));
+  if (status.requested_output && status.requested_output != hdr::output.load()) {
+    ImGui::TextWrapped("%s", text.Tr("Restart the game to change the HDR format."));
+  } else if (delivered && status.requested_output == static_cast<uint32_t>(hdr::Encoding::SCRGB)
+             && status.output == static_cast<uint32_t>(hdr::Encoding::HDR10)) {
+    ImGui::TextWrapped("%s", text.Tr("Some frame generation modes require HDR10."));
   }
 }
 
@@ -42862,6 +42953,7 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
   DrawSectionHookPoint(text, runtime);
   DrawUnifiedDlssSr(text);
   DrawVideoSr(text, runtime);
+  DrawHdrOutput(text);
   // Sections default to open.
   static constexpr ImGuiTreeNodeFlags kSectionFlags = ImGuiTreeNodeFlags_CollapsingHeader | ImGuiTreeNodeFlags_DefaultOpen;
   if (ui::TreeNode("Neural Rendering", "Neural Rendering", kSectionFlags)) {
@@ -42998,6 +43090,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
       ui::SectionCaption("Processing & compatibility", nullptr, false, true);
       DrawUnifiedDlssSr(text);
       DrawVideoSr(text, runtime);
+      DrawHdrOutput(text);
       DrawSectionHookPoint(text, runtime);
       if (ui::SectionCaption("Appearance & result", ui::text::kResetLook,
                              AnyModified({kLookSettings, kLookResultSettings}), true)) {
@@ -44985,6 +45078,9 @@ inline void LoadConfiguration() {
     }
   };
   for (const auto* setting : kDlssSrSettings) {
+    load_explicit_setting(setting);
+  }
+  for (const auto* setting : kHdrSettings) {
     load_explicit_setting(setting);
   }
   load_explicit_setting(&kSetIndependentFg);

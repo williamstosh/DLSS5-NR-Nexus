@@ -1,0 +1,127 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+// Included inside the same internal namespace as the DEV video pair worker.
+#if defined(NR_NEXUS_DEV_CONTROL)
+namespace video_capture {
+
+struct HdrFrame {
+  hdr::Status model;
+  temporal_backend::HdrTargetDx12 target;
+};
+
+inline nlohmann::json HdrModel(const hdr::Status& model) {
+  using hdr::State;
+  const char* state = "unknown";
+  switch (model.state) {
+    case State::NOT_ATTACHED: state = "not_attached"; break;
+    case State::NO_HDR_DISPLAY: state = "no_hdr_display"; break;
+    case State::NATIVE: state = "native"; break;
+    case State::EXTERNAL: state = "external"; break;
+    case State::PREPARING: state = "preparing"; break;
+    case State::ACTIVE: state = "active"; break;
+    case State::FALLBACK: state = "fallback"; break;
+    case State::FAILED: state = "failed"; break;
+    case State::OFF: state = "off"; break;
+  }
+  return {{"state", state}, {"reason", model.reason}, {"backend", model.backend}, {"shader_mode", model.shader_mode},
+          {"requested_output", model.requested_output}, {"output", model.output},
+          {"peak_nits", model.peak_nits}, {"paper_white_nits", model.paper_white_nits},
+          {"sdk_result", model.sdk_result ? nlohmann::json(model.sdk_result) : nlohmann::json(nullptr)}};
+}
+
+// Run only on the worker after the exact producer fence has completed.
+// Use linear Y for luminance. A peak component and an out-of-gamut count
+// describe different properties and are reported separately from Y.
+inline nlohmann::json MeasureHdrPlane(const void* pixels, const D3D12_SUBRESOURCE_FOOTPRINT& shape,
+                                      DXGI_COLOR_SPACE_TYPE space, uint32_t reference_white) {
+  const bool rgba10 = shape.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
+  const bool bgra = shape.Format == DXGI_FORMAT_B8G8R8A8_UNORM || shape.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+  const bool rgba = shape.Format == DXGI_FORMAT_R8G8B8A8_UNORM || shape.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+  const bool pq = rgba10 && space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+  const bool linear = shape.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+  const bool sdr = (rgba || bgra || rgba10) && space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  if ((!pq && !linear && !sdr) || !pixels || !shape.Width || !shape.Height || !reference_white
+      || shape.RowPitch < uint64_t(shape.Width) * (linear ? 8u : 4u)) return nullptr;
+
+  std::array<float, 1024> nits{};
+  if (!linear) {
+    const auto max_code = (rgba10 ? 1023u : 255u);
+    for (uint32_t i = 0; i <= max_code; ++i) {
+      const float code = float(i) / max_code;
+      if (pq) {
+        nits[i] = screenshot::internal::PqToNits(code);
+      } else {
+        // SDR has no absolute mastering white. Use the same sRGB EOTF and
+        // explicit paper white as the conversion pass, not the panel setting.
+        nits[i] = reference_white * (code <= 0.04045f ? code / 12.92f : std::pow((code + 0.055f) / 1.055f, 2.4f));
+      }
+    }
+  }
+  uint64_t valid = 0, near_black = 0, highlights = 0, outside_709 = 0, outside_2020 = 0;
+  double total = 0;
+  float minimum = (std::numeric_limits<float>::max)(), peak = -minimum, max_rgb = -minimum;
+  for (uint32_t row = 0; row < shape.Height; ++row) {
+    const auto* source = static_cast<const uint8_t*>(pixels) + size_t(row) * shape.RowPitch;
+    for (uint32_t x = 0; x < shape.Width; ++x) {
+      float r, g, b;
+      if (linear) {
+        uint16_t sample[4];
+        std::memcpy(sample, source + 8ull * x, sizeof(sample));
+        if ((sample[0] & 0x7c00) == 0x7c00 || (sample[1] & 0x7c00) == 0x7c00 || (sample[2] & 0x7c00) == 0x7c00) continue;
+        r = 80.f * screenshot::internal::HalfToFloat(sample[0]);
+        g = 80.f * screenshot::internal::HalfToFloat(sample[1]);
+        b = 80.f * screenshot::internal::HalfToFloat(sample[2]);
+      } else if (rgba10) {
+        uint32_t sample;
+        std::memcpy(&sample, source + 4ull * x, sizeof(sample));
+        r = nits[sample & 1023];
+        g = nits[(sample >> 10) & 1023];
+        b = nits[(sample >> 20) & 1023];
+      } else {
+        const auto* sample = source + 4ull * x;
+        r = nits[sample[bgra ? 2 : 0]];
+        g = nits[sample[1]];
+        b = nits[sample[bgra ? 0 : 2]];
+      }
+      // Both paths use the same BT.2020 component metric, including legal
+      // negative scRGB values that encode colors beyond the BT.709 triangle.
+      const float y = (pq ? 0.2627f * r + 0.6780f * g + 0.0593f * b : 0.2126f * r + 0.7152f * g + 0.0722f * b);
+      float wide_r = r, wide_g = g, wide_b = b;
+      if (pq) {
+        r = 1.6604910f * wide_r - 0.5876411f * wide_g - 0.0728499f * wide_b;
+        g = -0.1245505f * wide_r + 1.1328999f * wide_g - 0.0083494f * wide_b;
+        b = -0.0181508f * wide_r - 0.1005789f * wide_g + 1.1187297f * wide_b;
+      } else {
+        wide_r = 0.6274040f * r + 0.3292820f * g + 0.0433136f * b;
+        wide_g = 0.0690970f * r + 0.9195400f * g + 0.0113612f * b;
+        wide_b = 0.0163916f * r + 0.0880132f * g + 0.8955950f * b;
+      }
+      const float brightest = (std::max)({wide_r, wide_g, wide_b});
+      // Keep code-rounding noise around the primaries out of the counts.
+      const float tolerance = (std::max)(0.005f, 0.005f * brightest);
+      outside_709 += (std::min)({r, g, b}) < -tolerance;
+      outside_2020 += (std::min)({wide_r, wide_g, wide_b}) < -tolerance;
+      minimum = (std::min)(minimum, y);
+      peak = (std::max)(peak, y);
+      max_rgb = (std::max)(max_rgb, brightest);
+      near_black += y < 0.01f;
+      highlights += y > reference_white;
+      total += y;
+      ++valid;
+    }
+  }
+  nlohmann::json result{{"encoding", pq ? "pq_bt2020" : linear ? "scrgb_bt709_80" : "srgb_bt709_reference"},
+                        {"reference_white_nits", reference_white}, {"valid_pixels", valid},
+                        {"nonfinite_pixels", uint64_t(shape.Width) * shape.Height - valid},
+                        {"below_0_01_nits", near_black}, {"above_reference", highlights},
+                        {"outside_bt709", outside_709}, {"outside_bt2020", outside_2020}};
+  if (valid) {
+    result.update({{"min_y_nits", minimum}, {"peak_y_nits", peak}, {"mean_y_nits", total / valid},
+                   {"peak_bt2020_channel_nits", max_rgb}});
+  }
+  return result;
+}
+
+}  // namespace video_capture
+#endif

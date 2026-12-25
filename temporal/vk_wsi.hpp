@@ -104,7 +104,7 @@ struct PendingDeviceCreation {
   std::span<const VkQueueFamilyProperties> families;
   std::span<const std::string> dlaa_extensions;
   temporal::vulkan::DlaaDeviceAvailability dlaa = temporal::vulkan::DlaaDeviceAvailability::NOT_REQUESTED;
-  temporal::vulkan::PresentationQueues reserve = temporal::vulkan::PresentationQueues::NONE;
+  VulkanOutput output;
   bool timeline_available = false;
   bool maintenance5_enabled = false;
   std::unique_ptr<temporal::vulkan::DeviceCreation> native;
@@ -132,14 +132,14 @@ inline VkResult VKAPI_CALL HookedNextCreateDevice(VkPhysicalDevice physical, con
     // loader later proves core command availability for this device.
     pending->maintenance5_enabled = creation.UsesMaintenance5();
     using Queues = temporal::vulkan::PresentationQueues;
-    const bool reserve = pending->reserve != Queues::NONE && (can_enable_timeline || pending->maintenance5_enabled)
+    const bool reserve = pending->output.Queues() != Queues::NONE && (can_enable_timeline || pending->maintenance5_enabled)
         && creation.UsePresentationTimeline(pending->timeline_available);
     std::vector<std::string> required(pending->required.begin(), pending->required.end());
     if (reserve && can_enable_timeline) {
       required.emplace_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
     }
     creation.AddExtensions(required, pending->available);
-    creation.ReservePresentationQueues(pending->families, reserve ? pending->reserve : Queues::NONE);
+    (reserve ? pending->output : VulkanOutput{}).Reserve(creation, pending->families);
     using Dlaa = temporal::vulkan::DlaaDeviceAvailability;
     if (pending->dlaa == Dlaa::READY) {
       // These are independent Feature1 requirements, not part of Feature18's

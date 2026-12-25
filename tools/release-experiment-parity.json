@@ -229,6 +229,66 @@
       ]
     },
     {
+      "id": "sdr-hdr",
+      "state": "ready",
+      "intent": ["NRHdrBackend", "NRHdrOutput", "NRHdrPeakNits", "NRHdrPaperWhite", "NRHdrHighlights", "NRHdrSaturation", "NRHdrContrast", "NRHdrHudProtection"],
+      "commands": [],
+      "producer": "DX11, DX12 and Vulkan supply the composited base frame. The HDR owner can attach without NR, video scaling or frame generation.",
+      "consumer": "RenoFX, its local HAnS pass or NGX TrueHDR converts the base once before delivery. The physical format and output color space travel together.",
+      "success": "A submitted frame counts once after successful Present. The reported backend is the one that produced the accepted image.",
+      "refusal": "Do not expand native HDR again or accept an unsupported output. A requested feature, a missed Present or a diagnostic capture cannot count as delivery.",
+      "fallback": "A cold or unavailable model and an unavailable HAnS pass use RenoFX. Disabling conversion on an existing HDR surface maps SDR white to the selected reference.",
+      "sources": [
+        ["dlssnr.hpp", "kSetHdrBackend{\"NRHdrBackend\", &hdr::backend"],
+        ["dlssnr.hpp", "kSetHdrOutput{\"NRHdrOutput\", &hdr::output"],
+        ["hdr/config.hpp", "inline Settings ReadSettings() noexcept"],
+        ["temporal_window.hpp", "const bool direct_output = (use_video || use_hdr) && !independent;"],
+        ["temporal_window.hpp", "hdr_output::MakeOutput(queue.Get(), sr::Api::DX12,"],
+        ["temporal_window.hpp", "hdr_output::MakeOutput(bridge.queue, sr::Api::DX11,"],
+        ["temporal/vk_dlss_mfg.hpp", "hdr_output::MakeOutput(queue_.Get(), sr::Api::VULKAN,"],
+        ["temporal_fg_api.hpp", "physical->CheckColorSpaceSupport(target.color_space, &support)"],
+        ["temporal_dxgi.hpp", "physical_description.Format = hdr_target.format;"],
+        ["temporal_dxgi.hpp", "hdr->Record({"],
+        ["temporal_dxgi.hpp", "hdr->Submitted(producer, value);"],
+        ["temporal_dxgi.hpp", "hdr->Presented(result);"],
+        ["temporal/dx11_frontend.hpp", "display.Format = hdr_target.format;"],
+        ["temporal/dx11_frontend.hpp", "hdr->Record({"],
+        ["temporal/dx11_frontend.hpp", "hdr->Submitted(fence, value);"],
+        ["temporal/dx11_frontend.hpp", "hdr->Presented(result);"],
+        ["hdr/output.hpp", "const auto settings = hdr::ReadSettings();"],
+        ["hdr/output.hpp", "status = neural_.Record("],
+        ["hdr/output.hpp", "hdr::truehdr::Settings::FromPaperWhite("],
+        ["hdr/truehdr.hpp", "return feature_->Record(commands, input, output, settings);"],
+        ["sr/video_runtime.hpp", "using TrueHdrFeatureDx12 = VideoFeatureDx12<NVSDK_NGX_Feature_Reserved14>;"],
+        ["sr/video_runtime.hpp", "params.Set(NVSDK_NGX_Parameter_Input1, input);"],
+        ["sr/video_runtime.hpp", "runtime_->api.evaluate(list, handle_, parameters_, nullptr)"],
+        ["hdr/output.hpp", "pass_.Record(frame, shader, auxiliary)"],
+        ["hdr/output.hpp", "++latest_.accepted;"],
+        ["hdr/pass.hpp", "if (settings.mode == 7 && source.Format == target.Format)"],
+        ["hdr/pass.hpp", "const bool hans = settings.mode == 2;"],
+        ["shaders/hdr/hdr_convert.ps_5_0.hlsl", "if (Mode == HANS)"],
+        ["shaders/hdr/hdr_convert.ps_5_0.hlsl", "if (OutputEncoding == OUTPUT_PQ)"],
+        ["shaders/hdr/hdr_convert.ps_5_0.hlsl", "Bt2020ToBt709(wide) / 80.0"]
+      ],
+      "cases": [
+        {
+          "suite": "ui", "name": "monitor-session", "log": "monitor-session", "existingTrace": true,
+          "receipt": "^PASS SDR to HDR settings, model limits and preset previews$",
+          "scenarios": ["settings"],
+          "expect": { "settings": "^PASS SDR to HDR settings, model limits and preset previews$" }
+        },
+        {
+          "suite": "fg-native", "name": "sdr-hdr", "log": "sdr-hdr",
+          "receipt": "^PASS case=sdr-hdr evidence=WARP\\+MOCK$",
+          "scenarios": ["pq", "scrgb"],
+          "expect": {
+            "pq": "^reference=[0-9]+ boost=[0-9]+ hans=[0-9]+ fallback=boost native=exact retry=once$",
+            "scrgb": "^reference=[0-9]+ boost=[0-9]+ hans=[0-9]+ fallback=boost native=exact retry=once$"
+          }
+        }
+      ]
+    },
+    {
       "id": "nvidia-video-sr",
       "state": "ready",
       "intent": ["NRVideoSRMode", "NRVideoSRQuality", "NRVideoSRStrength", "NRVideoSRPassesBefore", "NRVideoSRVulkanInput"],
@@ -248,21 +308,21 @@
         ["dlssnr.hpp", "const auto status = sr::video::Snapshot();"],
         ["sr/video.hpp", "inline constexpr uint32_t QualityLevel("],
         ["temporal_window.hpp", "const bool use_video = sr::video::Requested();"],
-        ["temporal_window.hpp", "const bool direct_video = use_video && !independent;"],
-        ["temporal_window.hpp", "const auto& functions = (direct_video ? video::kDirectWindowFunctions"],
+        ["temporal_window.hpp", "const bool direct_output = (use_video || use_hdr) && !independent;"],
+        ["temporal_window.hpp", "const auto& functions = (direct_output ? video::kDirectWindowFunctions"],
         ["temporal_window.hpp", "video::MakeOutput(queue.Get(), sr::Api::DX12)"],
         ["temporal_window.hpp", "video::MakeOutput(bridge.queue, sr::Api::DX11)"],
         ["temporal/vk_dlss_mfg.hpp", "video::MakeOutput(queue_.Get(), sr::Api::VULKAN)"],
         ["temporal/vk_dlss_mfg.hpp", "output->motion_scale_x = static_cast<float>(data->width);"],
         ["temporal_window.hpp", "inputs->motion_scale_x = static_cast<float>(motion.Width);"],
         ["temporal/xefg_streamline_host.hpp", "frame.constants.motionVectorScaleX / static_cast<float>(motion_grid.Width)"],
-        ["temporal_window.hpp", "sr::video::Requested() ? directory_.parent_path() : std::filesystem::path{}"],
+        ["temporal_window.hpp", "(sr::video::Requested() || hdr::Requested()) ? directory_.parent_path() : std::filesystem::path{}"],
         ["temporal/xefg_streamline_host.hpp", "preferences.numPathsToPlugins = ngx_directory.is_absolute() && ngx_directory != directory ? 2u : 1u;"],
         ["temporal/standalone_dlss_mfg.hpp", "resolve_(source, chain_.Get(), &resolved, resolve_context_);"],
         ["temporal_dxgi.hpp", "video->Record({"],
         ["temporal_dxgi.hpp", "video->Submitted(fence.Get(), slot.value);"],
         ["temporal_dxgi.hpp", "video->Presented(result);"],
-        ["temporal_dxgi.hpp", "if (video != nullptr || !gui_drawn || vfg_media)"],
+        ["temporal_dxgi.hpp", "if (video || hdr || !gui_drawn || vfg_media || host_gui_baked_color)"],
         ["temporal/dx11_frontend.hpp", "video->Record({"],
         ["temporal/dx11_frontend.hpp", "if ((!full_source && host_gui_draw_attempt == application_attempt)"],
         ["temporal/dx11_frontend.hpp", "video->Submitted(completed12.Get(), copy.completed);"],
@@ -275,7 +335,7 @@
         ["sr/video_output.hpp", "colors_.Fallback(frame, source)"],
         ["sr/video_output.hpp", "colors_.RetireBuffers();"],
         ["temporal_dxgi.hpp", "if (video != nullptr) video->RetireBuffers();"],
-        ["temporal/dx11_frontend.hpp", "if (video != nullptr) video->RetireBuffers();"],
+        ["temporal/dx11_frontend.hpp", "video->RetireBuffers();"],
         ["sr/video_output.hpp", "nr_.Record(frame, frame.output,"],
         ["sr/video_output.hpp", "++latest_.accepted"],
         ["sr/video_nr.hpp", "target.video_group = group;"],
@@ -790,7 +850,7 @@
         ],
         [
           "temporal_window.hpp",
-          "const auto& functions = (direct_video ? video::kDirectWindowFunctions"
+          "const auto& functions = (direct_output ? video::kDirectWindowFunctions"
         ],
         ["temporal_window.hpp", ": window_mfg ? kDlssMfgFunctions : use_xefg ? kStandaloneXeFGWindowFunctions"],
         [
@@ -1089,7 +1149,7 @@
         ["ui/independent_fg_panel.hpp", "inline constexpr uint32_t kDlssMfgFrayxelModel = 3u;"],
         ["dlssnr.hpp", "inline constexpr Setting kSetFrayxelQuality{"],
         ["temporal/standalone_dlss_mfg.hpp", "WindowResult PrepareFrayxel("],
-        ["temporal/frayxel_stream.hpp", "result.validMask"],
+        ["temporal/frayxel_stream.hpp", "result.currentId == id_ ? result.validMask : 0;"],
         ["game_native_frayxel.hpp", "renderer->Initialize(s.queue.Get(), dll"],
         ["dlssnr.hpp", "dlss_mfg_startup.load(std::memory_order_acquire).model == ui::independent_fg_panel::kDlssMfgVfgModel"],
         ["dlssnr.hpp", "dlss_mfg_startup.store("],
@@ -1335,7 +1395,8 @@
         ["host_gui_dx11.hpp", "attempt.module->observe_host_gui11(attempt.frontend, &actual)"],
         ["temporal_window.hpp", "(*output)->SetPrivateData(HOST_GUI_COMPLETE_BASE_DXGI"],
         ["temporal/dx11_frontend.hpp", "host_gui_needs_clean_scene = FAILED(physical->GetPrivateData(HOST_GUI_COMPLETE_BASE_DXGI"],
-        ["temporal/dx11_frontend.hpp", "host_gui_draw_attempt == pending_source.application_attempt"],
+        ["temporal/dx11_frontend.hpp", "else if (host_gui_draw_attempt == pending_source.application_attempt)"],
+        ["temporal/dx11_frontend.hpp", "else if (input.enabled && host_gui_draw_attempt == pending_source.application_attempt)"],
         ["output_framerate.hpp", "frame.display_refresh != frame.clock_refresh"],
         ["temporal/backend.cpp", "NexusTemporalReadDisplayedRateDxgi("],
         ["temporal_window.hpp", "inline void UpdateDxgiFfxPacing("],
@@ -2205,6 +2266,8 @@
     "present_path.hpp native_tag_source::ObservePremiseBarrierCall": "diagnostic",
     "present_path.hpp native_tag_source::ObservePremiseCopy": "diagnostic",
     "present_path.hpp native_tag_source::ObservePremiseEvent": "diagnostic",
+    "temporal_window.hpp InstallCommandListStateHooks": "diagnostic",
+    "temporal_window.hpp InstallNativeCmdReset": "diagnostic",
     "vulkan_path.hpp ObserveSrMarkerInputs": "test"
   }
 }

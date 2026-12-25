@@ -3,15 +3,20 @@
 
 // Included by video_output.hpp inside dlssnr.hpp's internal namespace.
 #if defined(NR_NEXUS_DEV_CONTROL)
+#include "../hdr/dev_capture.hpp"
+
 namespace video_capture {
 
 using Microsoft::WRL::ComPtr;
+
+enum class Kind : uint8_t { VIDEO, HDR_CAPTURE, HDR_MEASURE };
 
 struct Status {
   uint64_t id = 0;
   const char* phase = "idle";
   const char* reason = "";
   std::filesystem::path directory;
+  Kind kind = Kind::VIDEO;
 };
 
 struct Plane {
@@ -22,9 +27,12 @@ struct Plane {
 
 struct Job {
   std::filesystem::path parent;
+  Kind kind = Kind::VIDEO;
   const void* owner = nullptr;
   sr::Api api{};
   sr::video::Observation model;
+  HdrFrame hdr_frame;
+  LARGE_INTEGER recorded_qpc{}, presented_qpc{};
   DXGI_COLOR_SPACE_TYPE color_space{};
   uint64_t generation = 0, attempt = 0;
   uint32_t slot = 0;
@@ -46,12 +54,16 @@ struct Job {
 inline std::mutex mutex;
 inline std::condition_variable changed;
 inline std::unique_ptr<Job> pending;
-inline Status status;
+inline Status video_status, hdr_status;
 inline std::atomic_bool watching{false};
 
-inline Status Read() {
+inline Status& Current(Kind kind) noexcept {
+  return (kind == Kind::VIDEO ? video_status : hdr_status);
+}
+
+inline Status Read(Kind kind = Kind::VIDEO) {
   std::scoped_lock lock(mutex);
-  return status;
+  return Current(kind);
 }
 
 inline const char* StateName(sr::video::State state) noexcept {
@@ -71,17 +83,20 @@ inline const char* StateName(sr::video::State state) noexcept {
 
 inline void FinishLocked(const char* error) noexcept {
   pending->error = error;
-  status.phase = "draining";
+  Current(pending->kind).phase = "draining";
   watching.store(false, std::memory_order_release);
   changed.notify_one();
 }
 
 inline void Record(const void* owner, const temporal_backend::VideoFrameDx12& frame,
-                   sr::Api api, const sr::video::Observation& model) noexcept {
+                   sr::Api api, const sr::video::Observation& model, const HdrFrame* hdr_frame = nullptr) noexcept {
   if (!watching.load(std::memory_order_acquire)) return;
   std::scoped_lock lock(mutex);
   if (!watching.load()) return;
   auto& job = *pending;
+  // VSR and HDR may run on the same frame and signal the same fence.
+  // Only the requested recording is allowed to claim the job.
+  if ((job.kind != Kind::VIDEO) != (hdr_frame != nullptr)) return;
   if (job.owner != nullptr) {
     // A new recording supersedes an unaccepted nonblocking Present.
     if (job.owner == owner) FinishLocked("frame_superseded");
@@ -90,6 +105,11 @@ inline void Record(const void* owner, const temporal_backend::VideoFrameDx12& fr
   ComPtr<ID3D12Device> device;
   if (owner == nullptr || !frame.commands || !frame.input || !frame.output || frame.input == frame.output
       || FAILED(frame.commands->GetDevice(IID_PPV_ARGS(&device)))) return FinishLocked("invalid_source");
+  if (hdr_frame) {
+    if (frame.output->GetDesc().Format != hdr_frame->target.format) return FinishLocked("output_format_mismatch");
+    job.hdr_frame = *hdr_frame;
+    QueryPerformanceCounter(&job.recorded_qpc);
+  }
   const std::array images{frame.input, frame.output};
   D3D12_RESOURCE_BARRIER barriers[2]{};
   for (size_t i = 0; i < images.size(); ++i) {
@@ -97,6 +117,7 @@ inline void Record(const void* owner, const temporal_backend::VideoFrameDx12& fr
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
         || desc.SampleDesc.Count != 1 || desc.MipLevels != 1
         || (desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+            && desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
             && desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM && desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT)) {
       return FinishLocked("unsupported_layout");
     }
@@ -131,7 +152,14 @@ inline void Record(const void* owner, const temporal_backend::VideoFrameDx12& fr
   }
   frame.commands->ResourceBarrier(2, barriers);
   job.recorded = true;
-  status.phase = "recorded";
+  Current(job.kind).phase = "recorded";
+}
+
+inline void Record(const void* owner, const temporal_backend::VideoFrameDx12& frame, sr::Api api,
+                   const hdr::Status& model, temporal_backend::HdrTargetDx12 target) noexcept {
+  if (!watching.load(std::memory_order_acquire)) return;
+  const HdrFrame resolved{.model = model, .target = target};
+  Record(owner, frame, api, {}, &resolved);
 }
 
 inline void Submitted(const void* owner, ID3D12Fence* fence, uint64_t value) noexcept {
@@ -145,13 +173,14 @@ inline void Submitted(const void* owner, ID3D12Fence* fence, uint64_t value) noe
   }
   pending->fence = fence;
   pending->value = value;
-  status.phase = "submitted";
+  Current(pending->kind).phase = "submitted";
 }
 
 inline void Presented(const void* owner, HRESULT result) noexcept {
   if (!watching.load(std::memory_order_acquire) || result == DXGI_ERROR_WAS_STILL_DRAWING) return;
   std::scoped_lock lock(mutex);
   if (watching.load() && pending->owner == owner && pending->fence) {
+    if (pending->kind != Kind::VIDEO) QueryPerformanceCounter(&pending->presented_qpc);
     FinishLocked(result == S_OK ? nullptr : "present_not_accepted");
   }
 }
@@ -164,26 +193,55 @@ inline void Retire(const void* owner) noexcept {
 
 inline bool Save(const Job& job, uint64_t id, const std::filesystem::path& directory) {
   constexpr std::array names{"input", "output"};
+  const bool hdr_pair = job.kind != Kind::VIDEO;
+  const bool raw = job.kind != Kind::HDR_MEASURE;
   nlohmann::json meta{
-      {"schema", "nr-nexus-video-pair-v1"}, {"capture_id", id},
+      {"schema", hdr_pair ? "nr-nexus-hdr-pair-v1" : "nr-nexus-video-pair-v1"}, {"capture_id", id},
       {"api", job.api == sr::Api::DX12 ? "DX12" : job.api == sr::Api::DX11 ? "DX11" : "Vulkan"},
       {"buffer_generation", job.generation}, {"application_attempt", job.attempt}, {"slot", job.slot},
-      {"color_space", static_cast<uint32_t>(job.color_space)}, {"fence_value", job.value},
-      {"gpu_completed", true}, {"present_result", S_OK},
-      {"model", {{"state", StateName(job.model.state)}, {"level", job.model.level},
-                 {"mode", static_cast<uint32_t>(job.model.mode)}, {"sdk_result", job.model.sdk_result},
-                 {"nr_motion", job.model.nr_motion}, {"guide_width", job.model.guide_width},
-                 {"guide_height", job.model.guide_height},
-                 {"deferred_wait", job.model.flow_deferred},
-                 {"nr_before", job.model.before}, {"nr_after", job.model.after}}}};
+      {"fence_value", job.value}, {"gpu_completed", true}, {"present_result", S_OK}};
+  if (hdr_pair) {
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
+    meta.update({{"model", HdrModel(job.hdr_frame.model)}, {"raw", raw}, {"qpc_frequency", frequency.QuadPart},
+                 {"recorded_qpc", job.recorded_qpc.QuadPart}, {"presented_qpc", job.presented_qpc.QuadPart},
+                 {"stage", "complete_base_before_fg"}});
+  } else {
+    meta["color_space"] = static_cast<uint32_t>(job.color_space);
+    meta["model"] = {{"state", StateName(job.model.state)}, {"level", job.model.level},
+                     {"mode", static_cast<uint32_t>(job.model.mode)}, {"sdk_result", job.model.sdk_result},
+                     {"nr_motion", job.model.nr_motion}, {"guide_width", job.model.guide_width},
+                     {"guide_height", job.model.guide_height}, {"deferred_wait", job.model.flow_deferred},
+                     {"nr_before", job.model.before}, {"nr_after", job.model.after}};
+  }
   const std::array files{directory / L"input.raw", directory / L"output.raw", directory / L"metadata.json"};
   uint64_t bytes = 0;
   for (size_t i = 0; i < names.size(); ++i) {
     const auto& plane = job.planes[i];
     const auto& shape = plane.layout.Footprint;
-    bytes += shape.Height * plane.row_bytes;
-    meta[names[i]] = {{"file", files[i].filename().string()}, {"width", shape.Width}, {"height", shape.Height},
-                      {"format", static_cast<uint32_t>(shape.Format)}, {"row_bytes", plane.row_bytes}};
+    auto& image = meta[names[i]];
+    image = {{"width", shape.Width}, {"height", shape.Height},
+             {"format", static_cast<uint32_t>(shape.Format)}, {"row_bytes", plane.row_bytes}};
+    if (raw) {
+      bytes += shape.Height * plane.row_bytes;
+      image["file"] = files[i].filename().string();
+    }
+    if (hdr_pair) {
+      const auto space = (i == 0 ? job.color_space : job.hdr_frame.target.color_space);
+      image["color_space"] = static_cast<uint32_t>(space);
+      void* pixels = nullptr;
+      if (FAILED(plane.readback->Map(0, nullptr, &pixels)) || !pixels) return false;
+      struct ReadAccess {
+        ID3D12Resource* buffer;
+        ~ReadAccess() {
+          const D3D12_RANGE no_writes{};
+          buffer->Unmap(0, &no_writes);
+        }
+      } access{plane.readback.Get()};
+      image["stats"] = MeasureHdrPlane(static_cast<const uint8_t*>(pixels) + plane.layout.Offset, shape, space,
+                                       job.hdr_frame.model.paper_white_nits);
+      if (image["stats"].is_null()) return false;
+    }
   }
   const auto json = meta.dump(2);
   std::error_code ec;
@@ -194,7 +252,7 @@ inline bool Save(const Job& job, uint64_t id, const std::filesystem::path& direc
   bool complete = false;
   try {
     bool saved = true;
-    for (size_t i = 0; i < job.planes.size() && saved; ++i) {
+    for (size_t i = 0; raw && i < job.planes.size() && saved; ++i) {
       const auto& plane = job.planes[i];
       saved = screenshot::internal::WriteRawReadback(files[i], plane.readback.Get(), plane.layout,
                                                      plane.layout.Footprint.Height, plane.row_bytes);
@@ -222,6 +280,7 @@ inline void CALLBACK Worker(PTP_CALLBACK_INSTANCE instance, void* module) noexce
   const char* error = nullptr;
   try {
     auto& job = *pending;
+    auto& status = Current(job.kind);
     std::filesystem::path resolved;
     if (!screenshot::ResolveCaptureParent(job.parent, &resolved)) {
       error = "invalid_output_directory";
@@ -249,7 +308,7 @@ inline void CALLBACK Worker(PTP_CALLBACK_INSTANCE instance, void* module) noexce
       }
       if (screenshot::internal::shutdown_requested.load()) error = "shutdown";
       if (!error) {
-        directory = resolved / (L"nr-video-" + std::to_wstring(GetCurrentProcessId()) + L"-"
+        directory = resolved / ((job.kind == Kind::VIDEO ? L"nr-video-" : L"nr-hdr-") + std::to_wstring(GetCurrentProcessId()) + L"-"
                                 + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(status.id));
         if (!Save(job, status.id, directory)) error = "export_failed";
       }
@@ -262,13 +321,14 @@ inline void CALLBACK Worker(PTP_CALLBACK_INSTANCE instance, void* module) noexce
     std::scoped_lock lock(mutex);
     watching.store(false, std::memory_order_release);
     retired = std::move(pending);
+    auto& status = Current(retired->kind);
     status.phase = error ? "failed" : "saved";
     status.reason = error ? error : "";
     if (!error) status.directory = std::move(directory);
   }
 }
 
-inline const char* Start(std::filesystem::path parent) {
+inline const char* Start(std::filesystem::path parent, Kind kind = Kind::VIDEO) {
   if (!parent.is_absolute() || _wcsicmp(parent.root_name().c_str(), L"D:") != 0
       || parent.native().find(L'\0') != std::wstring::npos) return "invalid_output_directory";
   {
@@ -277,7 +337,9 @@ inline const char* Start(std::filesystem::path parent) {
     if (screenshot::internal::shutdown_requested.load()) return "shutdown";
     pending = std::make_unique<Job>();
     pending->parent = std::move(parent);
-    status = {.id = status.id + 1, .phase = "queued"};
+    pending->kind = kind;
+    auto& status = Current(kind);
+    status = {.id = status.id + 1, .phase = "queued", .kind = kind};
   }
   HMODULE module = nullptr;
   if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&Worker), &module)) {
@@ -286,6 +348,7 @@ inline const char* Start(std::filesystem::path parent) {
   }
   std::scoped_lock lock(mutex);
   pending.reset();
+  auto& status = Current(kind);
   status.phase = "failed";
   status.reason = "worker_unavailable";
   return status.reason;

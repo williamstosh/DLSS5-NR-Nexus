@@ -83,6 +83,7 @@ struct CreateFrontendDx12 {
   WindowFunctions functions;
   Dx12Callbacks callbacks;
   backend::VideoOutputDx12* video = nullptr;
+  backend::HdrOutputDx12* hdr = nullptr;
 };
 using CreateFrontendDx12Fn = backend::WindowResult (*)(const CreateFrontendDx12*, void**, IDXGISwapChain4**) noexcept;
 using ConfigureFrontendDx12Fn = void (*)(void*, const Dx12Callbacks*) noexcept;
@@ -327,7 +328,7 @@ inline std::atomic_uint64_t next_host_gui_ticket{0};
 struct FrontendSlot {
   ComPtr<ID3D12CommandAllocator> allocator;
   ComPtr<ID3D12GraphicsCommandList> commands;
-  ComPtr<ID3D12Resource> closed_color, converted_color, video_color;
+  ComPtr<ID3D12Resource> closed_color, converted_color, video_color, hdr_color;
   ComPtr<ID3D12DescriptorHeap> conversion_descriptors;
   ComPtr<ID3D12Fence> reader_fence;
   uint64_t value = 0, reader_value = 0;
@@ -352,6 +353,10 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   ComPtr<ID3D12CommandQueue> queue;
   ComPtr<ID3D12Device> device;
   ComPtr<backend::VideoOutputDx12> video;
+  ComPtr<backend::HdrOutputDx12> hdr;
+  backend::HdrTargetDx12 hdr_target;
+  bool hdr_signal_pending = false;
+  DXGI_USAGE application_usage = 0;
   backend::VideoHostRecording host_video;
   HWND video_window = nullptr;
   backend::VideoExtent video_input, video_output;
@@ -419,6 +424,26 @@ class FrontendDx12 final : public IDXGISwapChain4 {
                                                    : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
   }
 
+  DXGI_COLOR_SPACE_TYPE OutputColorSpace() const noexcept {
+    return (hdr ? hdr_target.color_space : color_space);
+  }
+
+  HRESULT SetPhysicalColorSpace(DXGI_COLOR_SPACE_TYPE source) noexcept {
+    if (hdr) {
+      if (const auto result = backend::CheckHdrOutput(swapchain.Get(), hdr_target); FAILED(result)) return result;
+      if (hdr_metadata_type != DXGI_HDR_METADATA_TYPE_NONE && source != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+        const auto result = OutputControl()->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr);
+        if (FAILED(result)) return result;
+        hdr_metadata_type = DXGI_HDR_METADATA_TYPE_NONE;
+      }
+    }
+    const auto space = (hdr ? hdr_target.color_space : source);
+    if (xefg_output_change.set_color_space != nullptr) {
+      return xefg_output_change.set_color_space(window_owner, space);
+    }
+    return swapchain->SetColorSpace1(space);
+  }
+
   bool ResolveVideoSizes(backend::VideoExtent* input, backend::VideoExtent* output) const noexcept {
     // DXGI's zero refers to the client area, before applying the output scale.
     if (input->width == 0 || input->height == 0) {
@@ -441,27 +466,42 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       application_format = info.window.description->Format;
       auto physical_description = *info.window.description;
       exclusive = info.window.fullscreen != nullptr && !info.window.fullscreen->Windowed;
-      if (info.abi_version == backend::VIDEO_FRONTEND_ABI_VERSION) {
+      if (info.abi_version == backend::HDR_FRONTEND_ABI_VERSION) {
+        if (!info.hdr || !backend::SupportsHdrSource(color_space)) {
+          creation_failure = backend::WindowResult::INVALID_INPUT;
+          return;
+        }
+        hdr = info.hdr;
+        hdr_target = hdr->Target();
         video = info.video;
+      } else if (info.abi_version == backend::VIDEO_FRONTEND_ABI_VERSION) {
+        if (!info.video) return;
+        video = info.video;
+      }
+      if (video) {
         video_window = info.window.window;
         video_input = {physical_description.Width, physical_description.Height};
-        if (video == nullptr || !ResolveVideoSizes(&video_input, &video_output)) return;
+        if (!ResolveVideoSizes(&video_input, &video_output)) return;
         physical_description.Width = video_output.width;
         physical_description.Height = video_output.height;
       }
-      if (!require_nvidia_vfg || video != nullptr) {
+      if (hdr) {
+        application_usage = physical_description.BufferUsage;
+        physical_description.Format = hdr_target.format;
+        physical_description.BufferUsage |= DXGI_USAGE_RENDER_TARGET_OUTPUT;
+      } else if (!require_nvidia_vfg || video != nullptr) {
         physical_description.Format = PresentationFormat(application_format);
       }
       auto window = info.window;
       window.description = &physical_description;
       default_video_color_space = video != nullptr && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-      if ((require_nvidia_vfg || video != nullptr) && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) {
+      if ((require_nvidia_vfg || video || hdr) && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) {
         color_space = DefaultVfgColorSpace(application_format);
-        window.color_space = color_space;
       }
+      window.color_space = OutputColorSpace();
       const auto created = functions.create(&window, &window_owner, &swapchain);
       if (created != backend::WindowResult::READY) {
-        if (require_nvidia_vfg) creation_failure = created;
+        if (require_nvidia_vfg || hdr) creation_failure = created;
         return;
       }
       if (swapchain == nullptr) return;
@@ -505,6 +545,14 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         }
       }
       application_waitable_flag = info.window.description->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+      if (hdr) {
+        if (const auto result = SetPhysicalColorSpace(color_space); FAILED(result)) {
+          if (backend::IsUnsupportedHdrOutput(result) && SUCCEEDED(device->GetDeviceRemovedReason())) {
+            creation_failure = backend::WindowResult::INVALID_INPUT;
+          }
+          return;
+        }
+      }
       if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))
           || !ResetStorage(info.window.description->BufferCount)) return;
       initialized = true;
@@ -532,6 +580,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         slot.closed_color.Detach();
         slot.converted_color.Detach();
         slot.video_color.Detach();
+        slot.hdr_color.Detach();
         slot.conversion_descriptors.Detach();
         slot.host_gui.clean_fx.Detach();
         slot.host_gui.layer.Detach();
@@ -542,7 +591,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       host_gui_capture.layer.Detach();
       host_gui_capture.producer.Detach();
       host_gui_capture.reader.Detach();
-      if (video) {
+      if (video || hdr) {
         for (auto& buffer : application_buffers) buffer.Detach();
       }
       unfenced_application.Detach();
@@ -551,6 +600,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       conversion_pipeline.Detach();
       video_bgra_pipeline.Detach();
       video.Detach();
+      hdr.Detach();
     }
     pending_application_color.Reset();
     accepted_color.Reset();
@@ -613,12 +663,12 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     }
   }
 
-  HRESULT SealCopy() noexcept {
-    if (unfenced_slot == nullptr) return S_OK;
+  HRESULT SealCopy(bool include_present = false) noexcept {
+    if (!unfenced_slot && !include_present) return S_OK;
     const auto next_value = submitted_value + 1;
     const auto result = queue->Signal(fence.Get(), next_value);
     if (FAILED(result)) return result;
-    unfenced_slot->value = next_value;
+    if (unfenced_slot) unfenced_slot->value = next_value;
     submitted_value = next_value;
     unfenced_slot = nullptr;
     return S_OK;
@@ -626,7 +676,9 @@ class FrontendDx12 final : public IDXGISwapChain4 {
 
   HRESULT Drain() noexcept {
     if (fence == nullptr || fence->GetCompletedValue() == UINT64_MAX) return S_OK;
-    const auto result = SealCopy();
+    // The HDR producer fence precedes the physical flip. On a window change
+    // or the last swap-chain release, also cover queued Present work.
+    const auto result = SealCopy(hdr && submitted_value != 0);
     if (FAILED(result)) return result;
     if (fence->GetCompletedValue() >= submitted_value) return S_OK;
     return fence->SetEventOnCompletion(submitted_value, nullptr);
@@ -651,7 +703,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     if (draw.frontend != this || !initialized || (exclusive && !nvidia_vfg_output) || begin_resize_failed || end_resize_pending
         || draw.buffer_index != GetCurrentBackBufferIndex()) return 0;
     if (pending) {
-      if ((nvidia_vfg_output || host_video.source.application_attempt) && draw.buffer_index == pending_buffer_index) {
+      if ((nvidia_vfg_output || hdr || host_video.source.application_attempt) && draw.buffer_index == pending_buffer_index) {
         // ReShade can draw again before a blocking retry or after an intervening
         // TEST. The owner already has the closed B for this attempt.
         return 0;
@@ -668,7 +720,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         .buffer_index = draw.buffer_index};
     // Preserve the host's existing color-aware GUI composition even for a
     // baked-color model. PublishHostGui rejects its unneeded auxiliary input.
-    if (video != nullptr) return 0;
+    if (video || hdr) return 0;
     if (draw.complete_base == nullptr || draw.queue == nullptr || host_gui_capture.reader != nullptr
         || description.Format != (nvidia_vfg_output ? application_format : PresentationFormat(application_format))) return 0;
 #ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
@@ -771,12 +823,15 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         }
       }
       // The producer tail need not cover a downstream read of the resolved B.
-      if (video != nullptr && !backend_failed && SUCCEEDED(slot_drain) && slot.reader_fence != nullptr
+      if ((video || hdr) && !backend_failed && SUCCEEDED(slot_drain) && slot.reader_fence != nullptr
           && slot.reader_fence->GetCompletedValue() < slot.reader_value) {
         slot_drain = slot.reader_fence->SetEventOnCompletion(slot.reader_value, nullptr);
       }
     }
     begin_resize_failed = backend_failed || FAILED(slot_drain);
+    if (hdr && !begin_resize_failed) {
+      hdr->RetireBuffers();
+    }
     end_resize_pending = true;
     if (FAILED(backend_begin)) return backend_begin;
     return (FAILED(slot_drain) ? slot_drain : begin_resize_failed ? E_FAIL : S_OK);
@@ -788,7 +843,11 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       if (FAILED(result)) return result;
     }
     if (end_resize_pending) {
-      const auto result = functions.end_resize(window_owner, color_space);
+      if (hdr_signal_pending) {
+        if (const auto result = SetPhysicalColorSpace(color_space); FAILED(result)) return result;
+        hdr_signal_pending = false;
+      }
+      const auto result = functions.end_resize(window_owner, OutputColorSpace());
       if (result == backend::WindowResult::WARMING) return S_OK;
       if (result != backend::WindowResult::READY) {
         const auto removed = device->GetDeviceRemovedReason();
@@ -801,6 +860,12 @@ class FrontendDx12 final : public IDXGISwapChain4 {
 
   bool ResetStorage(UINT initial_count = 0) try {
     if (swapchain == nullptr || FAILED(swapchain->GetDesc1(&description))) return false;
+    const backend::VideoExtent physical_size{description.Width, description.Height};
+    if (hdr) {
+      // Only the display target changes format. The closed image, dirty-rect
+      // history and optional video pass all retain the application's encoding.
+      description.Format = (video ? PresentationFormat(application_format) : application_format);
+    }
     if (video != nullptr) {
       if (description.Format != PresentationFormat(application_format)
           || description.Width != video_output.width || description.Height != video_output.height) return false;
@@ -832,14 +897,21 @@ class FrontendDx12 final : public IDXGISwapChain4 {
                                       .Format = application_format,
                                       .SampleDesc = {1, 0}};
     const bool convert = application_format != description.Format;
-    if (convert || has_independent_base || nvidia_vfg_output || video != nullptr) {
+    bool stage_hdr = false;
+    if (convert || has_independent_base || nvidia_vfg_output || video || hdr) {
       application_buffers.resize(description.BufferCount);
       auto application_description = texture;
       application_description.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-      if (nvidia_vfg_output || video != nullptr) {
+      if (nvidia_vfg_output || video || hdr) {
         ComPtr<ID3D12Resource> physical_buffer;
         if (FAILED(swapchain->GetBuffer(0, IID_PPV_ARGS(&physical_buffer)))) return false;
         application_description.Flags = physical_buffer->GetDesc().Flags;
+        if (hdr && !(application_description.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) {
+          stage_hdr = true;
+          if (application_usage & DXGI_USAGE_RENDER_TARGET_OUTPUT) {
+            application_description.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+          }
+        }
       }
       for (auto& buffer : application_buffers) {
         if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &application_description,
@@ -904,7 +976,8 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         }
       }
     }
-    for (auto& slot : slots) {
+    for (size_t index = 0; index < slots.size(); ++index) {
+      auto& slot = slots[index];
       if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)))
           || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
                                               IID_PPV_ARGS(&slot.commands)))) return false;
@@ -914,6 +987,11 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
                                                     D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&slot.closed_color)))) return false;
       if (video != nullptr && FAILED(backend::AllocateVideoColor(device.Get(), video_output, description.Format,
                                                                  &slot.video_color))) return false;
+      // A paced presenter reads this stable image after physical flips. The
+      // fixed and host-base lanes can instead draw straight into their RTV.
+      if (hdr && (stage_hdr || nvidia_vfg_output || (has_independent_base && index < fg_slot_count))
+          && FAILED(backend::AllocateVideoColor(device.Get(), physical_size, hdr_target.format,
+                                                &slot.hdr_color, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))) return false;
       if (convert) {
         auto converted = texture;
         converted.Format = description.Format;
@@ -1138,7 +1216,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
       const auto changed_flags = flags ^ pending_flags;
       // A VFG retry can change its wait and sync options while reusing the
       // same closed B, even if the host's callback registration has changed.
-      const bool closed_retry = nvidia_vfg_output || host_video.source.application_attempt != 0;
+      const bool closed_retry = nvidia_vfg_output || hdr || host_video.source.application_attempt != 0;
       const bool same_present = closed_retry
           ? (changed_flags & ~backend::NVIDIA_VFG_RETRY_PACING_FLAGS) == 0
           : changed_flags == 0 && same_callbacks;
@@ -1294,12 +1372,18 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         slot.commands->CopyResource(slot.closed_color.Get(), application.Get());
       }
       if (!host_returned) slot.Transition(application.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
-      const auto input_state = (video != nullptr ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_SOURCE);
+      const auto input_state = (!video && !hdr && physical_buffer ? D3D12_RESOURCE_STATE_COPY_SOURCE
+                                                                  : D3D12_RESOURCE_STATE_COMMON);
       auto* presentation_color = PresentationColor(slot, input_state, host_returned ? application_index : UINT_MAX);
       backend::VideoEdit video_edit;
       if (host_recorded) {
         if (host_video.signal != 0) video_edit = host_video.edit;
-        backend::CopyVideoColor(slot.commands.Get(), presentation_color, slot.video_color.Get());
+        // The host returned a fully filtered application image before later
+        // effects. HDR can sample it directly when the source allows SRVs.
+        if (!hdr || (presentation_color->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
+          backend::CopyVideoColor(slot.commands.Get(), presentation_color, slot.video_color.Get());
+          presentation_color = slot.video_color.Get();
+        }
       } else if (video != nullptr) {
         backend::VideoPrefixDx12 prefix{.allocator = slot.allocator.Get()};
         const auto recorded = video->Record({
@@ -1315,23 +1399,47 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
           if (FAILED(prefix.result) || FAILED(slot.commands->Close())) slot.commands.Reset();
           return recorded;
         }
-      }
-      if (video != nullptr) {
         presentation_color = slot.video_color.Get();
-        if (physical_buffer != nullptr) {
+      }
+      backend::HdrEdit hdr_edit;
+      if (hdr) {
+        auto* target = (slot.hdr_color ? slot.hdr_color.Get() : physical_buffer.Get());
+        const auto recorded = hdr->Record({
+            .application = this, .application_color = application.Get(),
+            .queue = queue.Get(), .commands = slot.commands.Get(),
+            .input = presentation_color, .output = target, .color_space = color_space,
+            .buffer_generation = generation.load(std::memory_order_relaxed),
+            .application_attempt = application_attempt, .slot = next_slot}, &hdr_edit);
+        if (FAILED(recorded)) {
+          if (video && !host_recorded) {
+            video->Submitted(nullptr, 0);
+          }
+          if (FAILED(slot.commands->Close())) {
+            slot.commands.Reset();
+          }
+          return recorded;
+        }
+        presentation_color = target;
+      }
+      if (physical_buffer && physical_buffer.Get() != presentation_color) {
+        if (video || hdr) {
           slot.Transition(presentation_color, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
         }
-      }
-      if (physical_buffer != nullptr) {
         slot.Transition(physical_buffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
         slot.commands->CopyResource(physical_buffer.Get(), presentation_color);
         slot.Transition(physical_buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-      }
-      if (physical_buffer != nullptr || video == nullptr) {
         slot.Transition(presentation_color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
       }
+      const auto resolve_filters = [&](ID3D12Fence* producer, uint64_t value) {
+        if (video && !host_recorded) {
+          video->Submitted(producer, value);
+        }
+        if (hdr) {
+          hdr->Submitted(producer, value);
+        }
+      };
       if (const auto result = slot.commands->Close(); FAILED(result)) {
-        if (video != nullptr && !host_recorded) video->Submitted(nullptr, 0);
+        resolve_filters(nullptr, 0);
         slot.commands.Reset();
         return result;
       }
@@ -1340,12 +1448,12 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
       unfenced_slot = &slot;
       const auto signal_result = SealCopy();
       if (FAILED(signal_result)) {
-        if (video != nullptr && !host_recorded) video->Submitted(nullptr, UINT64_MAX);
+        resolve_filters(nullptr, UINT64_MAX);
         unfenced_application = application;
         unfenced_physical = physical_buffer;
         return signal_result;
       }
-      if (video != nullptr && !host_recorded) video->Submitted(fence.Get(), slot.value);
+      resolve_filters(fence.Get(), slot.value);
       if (const auto removed = device->GetDeviceRemovedReason(); FAILED(removed)) return removed;
       pending_application_color = application;
       auto* closed_color = host_returned ? slots[host_video.slot].closed_color.Get() : slot.closed_color.Get();
@@ -1356,7 +1464,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
       auto* complete_base = (physical_buffer != nullptr ? physical_buffer.Get() : presentation_color);
       backend::WindowFrameDx12 frame{.final_color = complete_base,
           .color_state = (physical_buffer != nullptr ? D3D12_RESOURCE_STATE_PRESENT : D3D12_RESOURCE_STATE_COMMON), .producer_fence = fence.Get(),
-          .producer_value = slot.value, .color_space = color_space, .enabled = false,
+          .producer_value = slot.value, .color_space = OutputColorSpace(), .enabled = false,
           .do_not_wait = (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0, .complete_base = complete_base};
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (trace_entry != 0) {
@@ -1387,13 +1495,22 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
                   && parameters->pDirtyRects[0].bottom == static_cast<LONG>(description.Height))));
       // Video already filtered the composited GUI. A separate layer still
       // refers to the application grid, as does a partial GUI redraw.
-      if (video != nullptr && ((!full_source && gui_drawn) || frame.ui != nullptr || frame.media.interpolation_ui != nullptr)) {
+      if (hdr) {
+        // The conversion already includes these pixels. The separate SDR
+        // layers cannot be reapplied to a PQ or scRGB image.
+        frame.ui = nullptr;
+        frame.media.interpolation_ui = nullptr;
+        frame.media.interpolation_ui_known = false;
+        frame.minimum_luminance = 0.f;
+        frame.maximum_luminance = hdr_edit.peak_nits;
+        frame.discontinuity |= hdr_edit.reset;
+      } else if (video && ((!full_source && gui_drawn) || frame.ui != nullptr || frame.media.interpolation_ui != nullptr)) {
         frame.ui = nullptr;
         frame.media = {};
         frame.enabled = false;
         ready = false;
       }
-      if (nvidia_vfg_output || video != nullptr || host_gui_baked_color) {
+      if (nvidia_vfg_output || video || hdr || host_gui_baked_color) {
         // Source callbacks can supply motion and timing but cannot replace
         // the resolved color or its producer with the original scene.
         frame.complete_base = complete_base;
@@ -1401,7 +1518,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         frame.color_state = physical_buffer != nullptr ? D3D12_RESOURCE_STATE_PRESENT : D3D12_RESOURCE_STATE_COMMON;
         frame.producer_fence = fence.Get();
         frame.producer_value = slot.value;
-        frame.color_space = color_space;
+        frame.color_space = OutputColorSpace();
         if (host_gui_baked_color) { frame.ui = nullptr; }
       }
       if (nvidia_vfg_output) {
@@ -1421,7 +1538,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         if ((flags & DXGI_PRESENT_RESTART) != 0) frame.discontinuity = true;
         const bool vfg_media = nvidia_vfg_output && frame.media.identified;
         // The host GUI observation describes this B. The source callback owns media timing and midpoint layers.
-        if (video != nullptr || !gui_drawn || vfg_media || host_gui_baked_color) {
+        if (video || hdr || !gui_drawn || vfg_media || host_gui_baked_color) {
           functions.prepare(window_owner, &frame, &pending_receipt);
         } else if (gui.ticket != 0 && host_gui_capture.ticket == gui.ticket && slot.host_gui.reader == nullptr
                    && gui.application_color == reinterpret_cast<uintptr_t>(application.Get()) && full_source
@@ -1513,6 +1630,9 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     }
     functions.observe_present(window_owner, result);
     if (video != nullptr && (host_video.source.application_attempt == 0 || host_video.signal != 0)) video->Presented(result);
+    if (hdr) {
+      hdr->Presented(result);
+    }
     {
       uint64_t revision = 0;
       auto lease = lease_callbacks(&revision);
@@ -1627,12 +1747,17 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     if (video != nullptr && !ResolveVideoSizes(&input, &output)) return DXGI_ERROR_INVALID_CALL;
     if (const auto result = BeginWindowChange(true); FAILED(result)) return result;
     const auto requested_format = (format != DXGI_FORMAT_UNKNOWN ? format : application_format);
-    const auto physical_format = (nvidia_vfg_output && video == nullptr ? requested_format : PresentationFormat(requested_format));
+    const auto physical_format = (hdr ? hdr_target.format
+                                      : nvidia_vfg_output && !video ? requested_format : PresentationFormat(requested_format));
     const auto result = (xefg_resize_buffers.resize != nullptr
         ? xefg_resize_buffers.resize(window_owner, count, output.width, output.height, physical_format, flags)
         : swapchain->ResizeBuffers(count, output.width, output.height, physical_format, flags));
     if (SUCCEEDED(result)) {
-      if ((video ? default_video_color_space : nvidia_vfg_output) && requested_format != application_format) {
+      // Some engines signal PQ before switching to the ten-bit buffer.
+      const bool retain_pq = hdr && requested_format == DXGI_FORMAT_R10G10B10A2_UNORM
+                             && color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+      if (!retain_pq && (hdr || (video ? default_video_color_space : nvidia_vfg_output))
+          && requested_format != application_format) {
         color_space = DefaultVfgColorSpace(requested_format);
       }
       {
@@ -1645,6 +1770,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         ++generation;
       }
       if (exclusive && xefg_handoff.select_base != nullptr) exclusive = !XeFGOutputMode().Windowed();
+      hdr_signal_pending = hdr != nullptr;
       initialized = ResetStorage();
     }
     const auto recovery = RecoverWindow();
@@ -1706,14 +1832,15 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
   }
   HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE space) override {
     std::unique_lock lock(present_mutex);
+    if (hdr && !backend::SupportsHdrSource(space)) return DXGI_ERROR_UNSUPPORTED;
     const auto apply_color_space = [&] {
-      const auto result = xefg_output_change.set_color_space != nullptr
-          ? xefg_output_change.set_color_space(window_owner, space) : swapchain->SetColorSpace1(space);
+      const auto result = SetPhysicalColorSpace(space);
       if (SUCCEEDED(result)) default_video_color_space = false;
       return result;
     };
     if (space == color_space) {
       if (const auto recovery = RecoverWindow(); FAILED(recovery)) return recovery;
+      if (hdr) return S_OK;
       return apply_color_space();
     }
     if (const auto result = BeginWindowChange(xefg_output_change.set_color_space != nullptr); FAILED(result)) return result;
@@ -1732,6 +1859,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
   HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override { return swapchain->SetPrivateData(name, size, data); }
   HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID name, const IUnknown* value) override { return swapchain->SetPrivateDataInterface(name, value); }
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override {
+    if (name == backend::HDR_OUTPUT_DXGI && hdr) return backend::ReadVideoProperty(size, data, hdr_target);
     if (name == backend::VIDEO_OUTPUT_DXGI && video != nullptr) return backend::ReadVideoProperty(size, data, 1u);
     if (name == backend::VIDEO_HOST_COLOR_DXGI && video != nullptr) {
       return backend::ReadVideoProperty(size, data, backend::VideoHostColorDxgi{.queue = queue.Get(),
@@ -1790,7 +1918,8 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     const auto result = swapchain->SetFullscreenState(enabled, output);
     UpdateFullscreenMode(enabled != FALSE, result);
     if (SUCCEEDED(result)) {
-      if (nvidia_vfg_output || video != nullptr) {
+      hdr_signal_pending = hdr != nullptr;
+      if (nvidia_vfg_output || video || hdr) {
         accepted_color.Reset();
       }
       std::unique_lock identity_lock(identity_mutex);
@@ -1804,8 +1933,13 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     const auto result = swapchain->GetDesc(value);
     if (SUCCEEDED(result)) {
       std::shared_lock lock(identity_mutex, std::defer_lock);
-      if (video != nullptr) {
+      if (video || hdr) {
         lock.lock();
+      }
+      if (hdr) {
+        value->BufferUsage = application_usage;
+      }
+      if (video) {
         value->BufferDesc.Width = video_input.width;
         value->BufferDesc.Height = video_input.height;
       }
@@ -1822,16 +1956,21 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     return (control != nullptr ? control : swapchain.Get());
   }
   HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC* value) override {
-    if (xefg_handoff.output_control == nullptr && video == nullptr) return swapchain->ResizeTarget(value);
+    if (xefg_handoff.output_control == nullptr && !video && !hdr) return swapchain->ResizeTarget(value);
     std::unique_lock lock(present_mutex);
     DXGI_MODE_DESC target{};
-    if (video != nullptr && exclusive && value != nullptr && value->Width != 0 && value->Height != 0) {
-      const auto output = video->Destination(video_window, {value->Width, value->Height}, false);
-      if (output.width == 0 || output.height == 0) return DXGI_ERROR_INVALID_CALL;
+    if (exclusive && value != nullptr && (video || hdr)) {
       target = *value;
-      target.Width = output.width;
-      target.Height = output.height;
-      target.Format = PresentationFormat(value->Format);
+      if (video && value->Width != 0 && value->Height != 0) {
+        const auto output = video->Destination(video_window, {value->Width, value->Height}, false);
+        if (output.width == 0 || output.height == 0) return DXGI_ERROR_INVALID_CALL;
+        target.Width = output.width;
+        target.Height = output.height;
+        target.Format = PresentationFormat(value->Format);
+      }
+      if (hdr && value->Format != DXGI_FORMAT_UNKNOWN) {
+        target.Format = hdr_target.format;
+      }
       value = &target;
     }
     // A direct ResizeTarget may synchronously trigger WM_SIZE and ResizeBuffers.
@@ -1846,8 +1985,13 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     const auto result = swapchain->GetDesc1(value);
     if (SUCCEEDED(result)) {
       std::shared_lock lock(identity_mutex, std::defer_lock);
-      if (video != nullptr) {
+      if (video || hdr) {
         lock.lock();
+      }
+      if (hdr) {
+        value->BufferUsage = application_usage;
+      }
+      if (video) {
         value->Width = video_input.width;
         value->Height = video_input.height;
       }
@@ -1892,7 +2036,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     if (SUCCEEDED(result) && changed) {
       functions.disable(window_owner);
       ClearPending();
-      if (nvidia_vfg_output || video != nullptr) {
+      if (nvidia_vfg_output || video || hdr) {
         accepted_color.Reset();
         std::unique_lock identity_lock(identity_mutex);
         ++generation;
@@ -1934,20 +2078,23 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     return (nvidia_vfg_output || xefg_handoff.select_base != nullptr
                 ? application_index_.load(std::memory_order_relaxed) : swapchain->GetCurrentBackBufferIndex());
   }
-  HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE space, UINT* flags) override { return swapchain->CheckColorSpaceSupport(space, flags); }
+  HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE space, UINT* flags) override {
+    if (hdr) return backend::CheckHdrSourceSupport(swapchain.Get(), hdr_target, space, flags);
+    return swapchain->CheckColorSpaceSupport(space, flags);
+  }
   HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE type, UINT size, void* value) override {
-    if (nvidia_vfg_output) {
-      std::unique_lock lock(present_mutex);
-      const auto result = swapchain->SetHDRMetaData(type, size, value);
-      if (SUCCEEDED(result)) {
-        // Static HDR metadata leaves the color encoding and application buffer lineage intact.
-        hdr_metadata_type = type;
-      }
-      return result;
-    }
-    if (xefg_handoff.output_control == nullptr) return swapchain->SetHDRMetaData(type, size, value);
+    if (!hdr && !nvidia_vfg_output && xefg_handoff.output_control == nullptr) return swapchain->SetHDRMetaData(type, size, value);
     std::unique_lock lock(present_mutex);
-    return OutputControl()->SetHDRMetaData(type, size, value);
+    if (hdr) {
+      if (const auto valid = backend::ValidateHdrMetadata(type, size, value); FAILED(valid)) return valid;
+      if (hdr_target.color_space != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+          || color_space != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) return S_OK;
+    }
+    const auto result = OutputControl()->SetHDRMetaData(type, size, value);
+    if (SUCCEEDED(result)) {
+      hdr_metadata_type = type;
+    }
+    return result;
   }
 };
 
@@ -1988,7 +2135,8 @@ inline backend::WindowResult CreateFrontend(const CreateFrontendDx12* info, void
                                             bool require_nvidia_vfg) noexcept {
   if (info == nullptr || owner == nullptr || output == nullptr) return backend::WindowResult::INVALID_INPUT;
   if (info->abi_version != backend::WINDOW_ABI_VERSION
-      && (info->abi_version != backend::VIDEO_FRONTEND_ABI_VERSION || info->video == nullptr)) {
+      && !(info->abi_version == backend::VIDEO_FRONTEND_ABI_VERSION && info->video)
+      && !(info->abi_version == backend::HDR_FRONTEND_ABI_VERSION && info->hdr)) {
     return backend::WindowResult::INVALID_INPUT;
   }
   *owner = nullptr;

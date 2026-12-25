@@ -40,7 +40,8 @@ class RuntimePaths {
   RuntimePaths(const std::filesystem::path& directory, Exists exists) : directory_(directory) {
     if (directory_.empty()) return;
     const auto candidate = PreferredRuntimePath(directory_);
-    if (exists(candidate) || exists(candidate.parent_path() / L"nvngx_vsr.dll")) {
+    if (exists(candidate) || exists(candidate.parent_path() / L"nvngx_vsr.dll")
+        || exists(candidate.parent_path() / L"nvngx_truehdr.dll")) {
       preferred_ = candidate.parent_path();
       paths_[count_++] = preferred_.c_str();
     }
@@ -94,6 +95,7 @@ namespace internal {
 using VersionBytes = std::span<const uint8_t>;
 inline constexpr std::wstring_view SR_PRODUCT = L"NVIDIA Deep Learning SuperSampling";
 inline constexpr std::wstring_view VIDEO_PRODUCT = L"NVIDIA VSR";
+inline constexpr std::wstring_view TRUE_HDR_PRODUCT = L"NVIDIA TRUEHDR";
 
 // Read the already mapped RT_VERSION tree. VerQueryValue expects a buffer
 // prepared by GetFileVersionInfo, which could describe a replacement on disk.
@@ -216,6 +218,11 @@ inline RuntimeIdentity ResolveRuntime(const NVSDK_NGX_Parameter* parameters, Run
 inline RuntimeIdentity ResolveVideoRuntime(RuntimeIdentity report, HMODULE feature) noexcept {
   if (feature == nullptr) return report;
   return MergeRuntime(report, internal::RuntimeFromAddress(feature, RuntimeEvidence::FEATURE_IMAGE, internal::VIDEO_PRODUCT));
+}
+
+inline RuntimeIdentity ResolveTrueHdrRuntime(RuntimeIdentity report, HMODULE feature) noexcept {
+  if (feature == nullptr) return report;
+  return MergeRuntime(report, internal::RuntimeFromAddress(feature, RuntimeEvidence::FEATURE_IMAGE, internal::TRUE_HDR_PRODUCT));
 }
 
 // AllocateParameters maps can be empty even after a successful native

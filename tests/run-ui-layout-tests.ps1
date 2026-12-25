@@ -70,18 +70,20 @@ $previousMonitorSessionOnly = $env:NR_NEXUS_MONITOR_SESSION_ONLY
 try {
     if ($DevControlOnly) { $env:NR_NEXUS_DEV_CONTROL_ONLY = '1' }
     if ($SnapshotMode) { $env:NR_NEXUS_UI_SNAPSHOTS = $SnapshotMode }
+    # Both modes run the full configuration loader and INI migration matrix
+    # before any monitor assertions. Keep the same bound for this shared work.
+    $menuTimeoutMilliseconds = 180000
     if ($MonitorSessionMode) {
         $env:NR_NEXUS_UI_SNAPSHOTS = $null
         $env:NR_NEXUS_ADAPTIVE_UI_ONLY = $null
         $env:NR_NEXUS_DEV_CONTROL_ONLY = $null
         $env:NR_NEXUS_MONITOR_SESSION_ONLY = '1'
-        # Focused monitor coverage also reloads real INIs and checks config migrations.
-        Invoke-TestProcess $menuExecutable $OutputDirectory 'monitor-session' -TimeoutMilliseconds 90000
+        Invoke-TestProcess $menuExecutable $OutputDirectory 'monitor-session' -TimeoutMilliseconds $menuTimeoutMilliseconds
     } else {
         # The complete production matrix renders over 13,000 frames across themes,
         # languages and DPI sizes. Keep its bound separate from focused 45s cases
         # so slower hosted runners can finish the same assertions without retries.
-        Invoke-TestProcess $menuExecutable $menuDirectory 'menu' -TimeoutMilliseconds 180000
+        Invoke-TestProcess $menuExecutable $menuDirectory 'menu' -TimeoutMilliseconds $menuTimeoutMilliseconds
     }
     if (-not $SnapshotMode -and -not $previousAdaptiveOnly -and -not $DevControlOnly -and -not $MonitorSessionMode) {
         # Reuse the binary in a fresh process so adaptive fixtures cannot

@@ -659,6 +659,36 @@
   rate::ReleaseXeFGOutput(sdk_output);
   check(set("EnableHooks", 0)["reason"] == "invalid_setting", "startup hook policy stays outside the control whitelist");
   {
+    const auto observe = [] {
+      return control::Execute({{"id", "hdr-query"}, {"op", "sr_output_marker"}, {"action", "hdr_status"}});
+    };
+    const auto before = observe().at("settings");
+    const Json requested{{"NRHdrBackend", 3u}, {"NRHdrOutput", 2u}, {"NRHdrPeakNits", 1800u},
+                         {"NRHdrPaperWhite", 175u}, {"NRHdrHighlights", 73u}, {"NRHdrSaturation", 110u},
+                         {"NRHdrContrast", 134u}, {"NRHdrHudProtection", 91u}};
+    for (const auto& [key, value] : requested.items()) {
+      const auto receipt = set(key.c_str(), value);
+      check(receipt["ok"] && receipt["state"]["settings"][key] == value, "HDR settings have per-key receipts");
+    }
+    const auto pending = observe();
+    check(pending["ok"] && pending["settings"] == requested && pending["hdr"]["state"] == "not_attached"
+              && pending["hdr"]["accepted"] == 0u && pending["hdr"]["gpu_ms"].is_null()
+              && pending["hdr"]["sdk_result"].is_null() && pending["capture"]["status"] == "idle",
+          "the requested backend and output do not become proof of attachment, GPU work or presentation");
+    check(set("NRHdrBackend", 4u)["reason"] == "invalid_value" && set("NRHdrOutput", 0u)["reason"] == "invalid_value"
+              && set("NRHdrPeakNits", 399u)["reason"] == "invalid_value"
+              && set("NRHdrPaperWhite", 401u)["reason"] == "invalid_value"
+              && set("NRHdrHighlights", -1)["reason"] == "invalid_value"
+              && set("NRHdrSaturation", 201u)["reason"] == "invalid_value"
+              && set("NRHdrContrast", 1.25)["reason"] == "invalid_value"
+              && set("NRHdrHudProtection", true)["reason"] == "invalid_value" && observe()["settings"] == requested,
+          "HDR control uses the player's ranges and rejects invalid values without mutating any setting");
+    for (const auto& [key, value] : before.items()) {
+      check(set(key.c_str(), value)["ok"], "each previous HDR setting is restored");
+    }
+    check(observe()["settings"] == before, "HDR settings round-trip independently of SR and FG");
+  }
+  {
     namespace sr = renodx::addons::dlss5::sr;
     const auto read_sr = [](const char* id) {
       return control::Execute({{"id", id}, {"op", "sr_output_marker"}, {"action", "status"}});
@@ -1339,7 +1369,7 @@
     for (const auto* setting : {&runtime::kSetXeFGInterpolations, &runtime::kSetXeFGHighMultiplierPacing,
              &runtime::kSetUnifiedDlssSr, &runtime::kSetDlssSrPreset, &runtime::kSetDlssSrQuality,
              &runtime::kSetDlssSrUnifiedRatio, &runtime::kSetDlssSrGlobalRatio, &runtime::kSetDlssSrRatios[6],
-             &runtime::kSetVideoSrPassesBefore,
+             &runtime::kSetVideoSrPassesBefore, &runtime::kSetHdrHudProtection,
              &runtime::kSetFoveatedEnabled, &runtime::kSetLookUpsample}) {
       const auto value = runtime::preset_ui::ReadSetting(setting->key);
       const Json set_request{{"id", std::string("maximum-status-") + setting->key},
@@ -1419,6 +1449,15 @@
         return control::Execute({{"id", "video-observe"}, {"op", "sr_output_marker"}, {"action", "video_status"}});
       };
       const auto initial = observe();
+      const auto observe_hdr = [] {
+        return control::Execute({{"id", "hdr-pair-observe"}, {"op", "sr_output_marker"}, {"action", "hdr_status"}});
+      };
+      check(!control::Execute({{"id", "hdr-pair-missing"}, {"op", "sr_output_marker"}, {"action", "hdr_capture"}})["ok"]
+                && control::Execute({{"id", "hdr-pair-drive"}, {"op", "sr_output_marker"}, {"action", "hdr_measure"},
+                                     {"output_directory", "C:/invalid"}})["reason"] == "invalid_output_directory"
+                && !control::Execute({{"id", "hdr-pair-invalid"}, {"op", "sr_output_marker"}, {"action", "hdr_status"},
+                                      {"stage", "sr"}})["ok"]
+                && observe_hdr()["capture"]["status"] == "idle", "HDR pair capture requires its own explicit destination");
       check(initial["ok"] && initial["capture"]["status"] == "idle"
                 && !control::Execute({{"id", "video-missing"}, {"op", "sr_output_marker"}, {"action", "video_capture"}})["ok"]
                 && control::Execute({{"id", "video-drive"}, {"op", "sr_output_marker"}, {"action", "video_capture"},
@@ -1432,23 +1471,63 @@
         const Json request{{"id", "video-arm"}, {"op", "sr_output_marker"}, {"action", "video_capture"},
                            {"output_directory", std::string(utf8.begin(), utf8.end())}};
         const auto receipt = control::Execute(request);
-        const auto wait_for = [](const char* phase) {
+        const auto wait_for = [](const char* phase, capture::Kind kind = capture::Kind::VIDEO) {
           const auto deadline = GetTickCount64() + 3000;
-          while (std::strcmp(capture::Read().phase, phase) != 0 && GetTickCount64() < deadline) Sleep(1);
-          return std::strcmp(capture::Read().phase, phase) == 0;
+          while (std::strcmp(capture::Read(kind).phase, phase) != 0 && GetTickCount64() < deadline) Sleep(1);
+          return std::strcmp(capture::Read(kind).phase, phase) == 0;
         };
         check(receipt["ok"] && wait_for("armed") && observe()["capture"]["capture_id"] == receipt["capture"]["capture_id"]
                   && control::Execute(request) == receipt, "video status polling preserves the original one-shot receipt");
         auto other = request;
         other["id"] = "video-busy";
         check(control::Execute(other)["reason"] == "capture_busy", "a second request cannot replace the armed capture");
+        const renodx::addons::dlss5::temporal_backend::HdrTargetDx12 hdr_target{};
+        capture::Record(&request, {}, renodx::addons::dlss5::sr::Api::DX12, {}, hdr_target);
+        check(observe()["capture"]["status"] == "armed", "an HDR base cannot claim a VSR capture");
         capture::Record(&request, {}, renodx::addons::dlss5::sr::Api::DX12, {});
         check(wait_for("failed") && observe()["capture"]["reason"] == "invalid_source"
                   && observe()["capture"]["directory"] == "" && control::Identity() == before_identity
                   && runtime::history_reset_epoch == before_history && runtime::hook_point == before_route
                   && configuration_writes == before_writes,
               "a missing source releases the request without files, settings, history changes or GPU access");
+        const auto previous_video = observe()["capture"];
+        for (const auto* action : {"hdr_measure", "hdr_capture"}) {
+          Json hdr_request = request;
+          hdr_request["id"] = action;
+          hdr_request["action"] = action;
+          const auto hdr_receipt = control::Execute(hdr_request);
+          check(hdr_receipt["ok"] && wait_for("armed", capture::Kind::HDR_CAPTURE)
+                    && observe_hdr()["capture"]["capture_id"] == hdr_receipt["capture"]["capture_id"]
+                    && observe_hdr()["capture"]["raw"] == (std::string_view(action) == "hdr_capture")
+                    && control::Execute(hdr_request) == hdr_receipt, "HDR pair polling preserves the request and export type");
+          capture::Record(&request, {}, renodx::addons::dlss5::sr::Api::DX12, {});
+          check(observe_hdr()["capture"]["status"] == "armed", "a VSR frame cannot claim the final HDR request");
+          capture::Record(&request, {}, renodx::addons::dlss5::sr::Api::DX12, {}, hdr_target);
+          check(wait_for("failed", capture::Kind::HDR_CAPTURE) && observe_hdr()["capture"]["reason"] == "invalid_source"
+                    && observe_hdr()["capture"]["directory"] == "" && observe()["capture"] == previous_video
+                    && configuration_writes == before_writes, "HDR capture failures are independent of VSR and settings");
+        }
       }
+      const uint32_t packed[]{0, 0x003fffffu, 1023u, 0};
+      D3D12_SUBRESOURCE_FOOTPRINT shape{DXGI_FORMAT_R10G10B10A2_UNORM, 1, 2, 1, 8};
+      const auto pq = capture::MeasureHdrPlane(packed, shape, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, 203);
+      check(pq["valid_pixels"] == 2 && pq["below_0_01_nits"] == 1 && pq["outside_bt709"] == 1
+                && pq["outside_bt2020"] == 0 && pq["above_reference"] == 1
+                && std::abs(pq["peak_y_nits"].get<float>() - 2627.f) < .1f
+                && std::abs(pq["peak_bt2020_channel_nits"].get<float>() - 10000.f) < .1f,
+            "PQ metrics decode RGB10A2, ignore row padding and separate peak luminance from peak component");
+      shape = {DXGI_FORMAT_R16G16B16A16_FLOAT, 2, 1, 1, 16};
+      const uint16_t half[]{0x3c00, 0x3c00, 0x3c00, 0, 0x7e00, 0, 0, 0};
+      const auto linear = capture::MeasureHdrPlane(half, shape, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, 203);
+      check(linear["valid_pixels"] == 1 && linear["nonfinite_pixels"] == 1
+                && std::abs(linear["mean_y_nits"].get<float>() - 80.f) < .01f
+                && capture::MeasureHdrPlane(half, shape, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, 203).is_null(),
+            "scRGB preserves the 80 nit unit, reports nonfinite values and rejects an incompatible declaration");
+      const uint8_t red[]{0, 0, 255, 0};
+      shape = {DXGI_FORMAT_B8G8R8A8_UNORM, 1, 1, 1, 4};
+      const auto sdr = capture::MeasureHdrPlane(red, shape, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, 203);
+      check(std::abs(sdr["mean_y_nits"].get<float>() - .2126f * 203.f) < .01f,
+            "the SDR reference uses source channel order and the configured paper white");
     }
     {
       const auto observe = [] {

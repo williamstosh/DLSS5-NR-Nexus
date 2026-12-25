@@ -1,0 +1,342 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+// Included in dlssnr.hpp's internal namespace, after the video stage.
+namespace hdr_output {
+
+using temporal_backend::HdrTargetDx12;
+using temporal_backend::VideoFrameDx12;
+using Microsoft::WRL::ComPtr;
+
+inline bool Attached(IDXGISwapChain* application) noexcept {
+  HdrTargetDx12 target;
+  UINT size = sizeof(target);
+  return application && SUCCEEDED(application->GetPrivateData(temporal_backend::HDR_OUTPUT_DXGI, &size, &target))
+         && size == sizeof(target);
+}
+
+inline void Declined(hdr::State state, const char* reason) {
+  auto& status = hdr::published;
+  std::unique_lock lock(status.mutex);
+  // A secondary window or a capability probe cannot replace a live output.
+  if (status.owner == nullptr) status.latest = {.state = state, .reason = reason};
+}
+
+class Output final : public temporal_backend::HdrOutputDx12 {
+  using State = hdr::State;
+  using Backend = hdr::Backend;
+  using Result = native_dlaa::Result;
+
+ public:
+  Output(ID3D12Device* device, sr::Api api, HdrTargetDx12 target, uint32_t requested)
+      : device_(device), api_(api), target_(target) {
+    latest_.requested_output = requested;
+    latest_.output = (target.format == DXGI_FORMAT_R10G10B10A2_UNORM ? 1u : 2u);
+  }
+
+  ~Output() {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    video_capture::Retire(this);
+#endif
+    auto& published = hdr::published;
+    std::unique_lock lock(published.mutex);
+    if (published.owner == this) {
+      published.owner = nullptr;
+      published.latest = {};
+    }
+  }
+
+  ULONG AddRef() noexcept override { return references_.fetch_add(1, std::memory_order_relaxed) + 1; }
+  ULONG Release() noexcept override {
+    const auto remaining = references_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (!remaining) delete this;
+    return remaining;
+  }
+  HdrTargetDx12 Target() const noexcept override { return target_; }
+
+  HRESULT Initialize() noexcept {
+    return pass_.Prepare(device_.Get(), target_.format);
+  }
+
+  video::DirectSubmission* Direct() noexcept {
+    auto& submission = direct_.emplace();
+    submission.hdr_upgrade = true;
+    return &submission;
+  }
+
+  HRESULT Record(const VideoFrameDx12& frame, temporal_backend::HdrEdit* edit) noexcept override {
+    if (!frame.commands || !frame.queue || !frame.input || !frame.output || !edit) return E_INVALIDARG;
+    const auto input = frame.input->GetDesc();
+    const auto prior = latest_;
+    const auto settings = hdr::ReadSettings();
+    latest_.width = static_cast<UINT>(input.Width);
+    latest_.height = input.Height;
+    latest_.peak_nits = settings.peak_nits;
+    latest_.paper_white_nits = settings.paper_white_nits;
+    latest_.sdk_result = 0;
+    latest_.state = State::ACTIVE;
+    latest_.reason = "converted";
+    hdr::PassSettings shader{
+        .mode = static_cast<uint32_t>(settings.backend), .output = latest_.output,
+        .peak_nits = static_cast<float>(settings.peak_nits),
+        .paper_white_nits = static_cast<float>(settings.paper_white_nits),
+        .highlight_strength = settings.highlights * .01f,
+        .saturation = settings.saturation * .01f, .contrast = settings.contrast * .01f,
+        .hud_protection = settings.hud_protection * .01f};
+    ID3D12Resource* auxiliary = nullptr;
+    timer_.Begin(device_.Get(), frame);
+    if (frame.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        || frame.color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
+      // A game or add-on can enable HDR after the initial SDR swap chain.
+      // Do not change its tone curve, luminance, saturation or reference white.
+      latest_.state = State::NATIVE;
+      latest_.reason = "hdr_input";
+      shader.mode = (frame.color_space == target_.color_space ? 7u
+                     : frame.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? 5u : 6u);
+    } else if (settings.backend == Backend::OFF) {
+      // Keep the signal on the already-created HDR chain. The next
+      // swap-chain creation can return the application's original format.
+      shader.mode = 0;
+      latest_.state = State::OFF;
+      latest_.reason = "reference_white";
+    } else if (settings.backend == Backend::TRUEHDR) {
+      native_dlaa::Status status;
+      try {
+        if (api_ == sr::Api::DX11 && !bridge_session_) {
+          RuntimeLock lock(runtime_mutex);
+          if (bridge.device12 == device_.Get()) {
+            if (!bridge.dlaa_session) bridge.dlaa_session = std::make_shared<native_dlaa::SessionDx12>();
+            bridge_session_ = bridge.dlaa_session;
+          }
+        }
+        if (api_ == sr::Api::DX11 && !bridge_session_) {
+          status = {.result = Result::UNSUPPORTED, .reason = "truehdr_bridge_changed"};
+        } else {
+          status = neural_.Prepare(device_.Get(), AddonDirectory(), bridge_session_, api_ == sr::Api::VULKAN);
+        }
+        if (status.result == Result::READY && !neural_output_) {
+          const auto hr = temporal_backend::AllocateVideoColor(device_.Get(), {latest_.width, latest_.height},
+              DXGI_FORMAT_R16G16B16A16_FLOAT, &neural_output_, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+          if (FAILED(hr)) {
+            status = {.hresult = hr, .reason = "truehdr_texture"};
+          } else {
+            const auto desc = neural_output_->GetDesc();
+            neural_bytes_ = device_->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+          }
+        }
+        if (status.result == Result::READY) {
+          status = neural_.Record(frame.commands, frame.input, neural_output_.Get(),
+              hdr::truehdr::Settings::FromPaperWhite(settings.contrast, settings.saturation,
+                                                     settings.paper_white_nits, settings.peak_nits));
+        }
+      } catch (...) {
+        status = {.reason = "truehdr_unavailable"};
+      }
+      latest_.sdk_result = static_cast<uint32_t>(status.sdk);
+      if (status.result == Result::READY) {
+        auxiliary = neural_output_.Get();
+      } else {
+        // A failed or warming feature has not produced a usable image.
+        // Still encode this frame correctly for the physical HDR surface.
+        shader.mode = 1;
+        latest_.state = (status.result == Result::BUSY ? State::PREPARING : State::FALLBACK);
+        latest_.reason = (status.reason ? status.reason : "truehdr_unavailable");
+      }
+    }
+    auto result = pass_.Record(frame, shader, auxiliary);
+    if (FAILED(result) && shader.mode == 2) {
+      shader.mode = 1;
+      latest_.state = State::FALLBACK;
+      latest_.reason = "hans_unavailable";
+      result = pass_.Record(frame, shader);
+    }
+    latest_.shader_mode = shader.mode;
+    latest_.backend = (shader.mode <= 3 ? shader.mode : 0u);
+    latest_.scratch_bytes = pass_.ScratchBytes() + neural_bytes_;
+    const bool changed = latest_.state != prior.state || latest_.shader_mode != prior.shader_mode
+                         || latest_.width != prior.width || latest_.height != prior.height || settings != settings_;
+    if (changed) {
+      ++generation_;
+      latest_.accepted = 0;
+      latest_.gpu_ms = -1.f;
+      settings_ = settings;
+    }
+    const auto elapsed = timer_.End(frame.commands, generation_);
+    if (elapsed >= 0.f) latest_.gpu_ms = elapsed;
+    *edit = {.peak_nits = shader.peak_nits, .reset = generation_ != accepted_generation_};
+    if (FAILED(result)) {
+      latest_.state = State::FAILED;
+      latest_.reason = "hdr_record_failed";
+      Publish();
+      return result;
+    }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    video_capture::Record(this, frame, api_, latest_, target_);
+#endif
+    return result;
+  }
+
+  void Submitted(ID3D12Fence* fence, uint64_t value) noexcept override {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    video_capture::Submitted(this, fence, value);
+#endif
+    if (direct_) direct_->Submitted(fence, value);
+    timer_.Submitted(fence, value);
+    submitted_ = fence && value && value != UINT64_MAX;
+    if (!submitted_) {
+      latest_.state = State::FAILED;
+      latest_.reason = "hdr_submit_failed";
+      Publish();
+    }
+  }
+
+  void Presented(HRESULT result) noexcept override {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    video_capture::Presented(this, result);
+#endif
+    if (result == DXGI_ERROR_WAS_STILL_DRAWING || !std::exchange(submitted_, false)) return;
+    timer_.Presented(result == S_OK);
+    if (result == S_OK) {
+      accepted_generation_ = generation_;
+      ++latest_.accepted;
+    } else if (FAILED(result)) {
+      latest_.state = State::FAILED;
+      latest_.reason = "hdr_present_failed";
+    } else {
+      return;
+    }
+    Publish();
+  }
+
+  void RetireBuffers() noexcept override {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    video_capture::Retire(this);
+#endif
+    pass_.RetireBuffers();
+    neural_output_.Reset();
+    neural_bytes_ = 0;
+    timer_ = {};
+    submitted_ = false;
+    ++generation_;
+    latest_.gpu_ms = -1.f;
+    latest_.accepted = 0;
+  }
+
+ private:
+  void Publish() noexcept {
+    auto& published = hdr::published;
+    {
+      std::unique_lock lock(published.mutex);
+      published.owner = this;
+      published.latest = latest_;
+    }
+    if (logged_generation_ == generation_ && logged_state_ == latest_.state) return;
+    logged_generation_ = generation_;
+    logged_state_ = latest_.state;
+    GuardHook([&] {
+      std::ostringstream message;
+      message << "SDR to HDR " << (api_ == sr::Api::DX12 ? "DX12" : api_ == sr::Api::DX11 ? "DX11" : "Vulkan")
+              << ' ' << latest_.width << 'x' << latest_.height << " format=" << target_.format
+              << " space=" << target_.color_space << " mode=" << latest_.shader_mode
+              << " peak=" << latest_.peak_nits << " white=" << latest_.paper_white_nits
+              << " result=" << latest_.reason << " accepted=" << latest_.accepted
+              << " sdk=0x" << std::hex << latest_.sdk_result << std::dec;
+      if (settings_.backend == Backend::TRUEHDR) {
+        if (const auto identity = neural_.Identity()) {
+          message << " runtime=" << identity.major << '.' << identity.minor << '.' << identity.patch;
+        }
+      }
+      Log(reshade::log::level::info, message.str());
+    });
+  }
+
+  std::atomic<ULONG> references_{1};
+  ComPtr<ID3D12Device> device_;
+  const sr::Api api_;
+  const HdrTargetDx12 target_;
+  hdr::Status latest_;
+  hdr::Settings settings_{};
+  hdr::PassDx12 pass_;
+  hdr::FrameTimer timer_;
+  std::optional<video::DirectSubmission> direct_;
+  std::shared_ptr<native_dlaa::SessionDx12> bridge_session_;
+  hdr::truehdr::StreamDx12 neural_;
+  ComPtr<ID3D12Resource> neural_output_;
+  uint64_t neural_bytes_ = 0;
+  uint64_t generation_ = 0, accepted_generation_ = 0, logged_generation_ = 0;
+  State logged_state_ = State::NOT_ATTACHED;
+  bool submitted_ = false;
+};
+
+inline ComPtr<Output> MakeOutput(ID3D12CommandQueue* queue, sr::Api api, HWND window,
+                                 DXGI_FORMAT application_format, DXGI_COLOR_SPACE_TYPE application_space,
+                                 bool pq_required) noexcept {
+  if (!hdr::Requested()) return {};
+  if (application_space != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+      || application_format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+    Declined(hdr::State::NATIVE, "hdr_input");
+    return {};
+  }
+  // The D3D11 bridge resolves multisampling and exposes encoded bytes
+  // through a UNORM view. Do not decode an sRGB resource twice.
+  const bool resolved_srgb = api == sr::Api::DX11 && (application_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                                                     || application_format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+  if (!resolved_srgb && application_format != DXGI_FORMAT_R8G8B8A8_UNORM && application_format != DXGI_FORMAT_B8G8R8A8_UNORM
+      && application_format != DXGI_FORMAT_R10G10B10A2_UNORM) {
+    Declined(hdr::State::FAILED, "unsupported_source_format");
+    return {};
+  }
+  ComPtr<ID3D12Device> device;
+  if (!window || !queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT
+      || FAILED(queue->GetDevice(IID_PPV_ARGS(&device)))) return {};
+
+  // Query the monitor containing this window, including on hybrid systems
+  // where the rendering adapter and the connected display can be different.
+  const auto monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+  ComPtr<IDXGIFactory1> factory;
+  DXGI_OUTPUT_DESC1 display{};
+  if (monitor && SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+    for (UINT adapter_index = 0; !display.Monitor; ++adapter_index) {
+      ComPtr<IDXGIAdapter1> adapter;
+      if (FAILED(factory->EnumAdapters1(adapter_index, &adapter))) break;
+      for (UINT index = 0; ; ++index) {
+        ComPtr<IDXGIOutput> output;
+        if (FAILED(adapter->EnumOutputs(index, &output))) break;
+        ComPtr<IDXGIOutput6> current;
+        DXGI_OUTPUT_DESC1 desc{};
+        if (SUCCEEDED(output.As(&current)) && SUCCEEDED(current->GetDesc1(&desc))
+            && desc.AttachedToDesktop && desc.Monitor == monitor) {
+          display = desc;
+          break;
+        }
+      }
+    }
+  }
+  if (!display.Monitor || (display.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                           && display.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)) {
+    Declined(hdr::State::NO_HDR_DISPLAY, "windows_hdr_inactive");
+    return {};
+  }
+  try {
+    if (!fg::PinRuntimeCallback()) return {};
+    if (api == sr::Api::VULKAN && !HoldingRuntimeLock()) {
+      NoteFirstDirectxInitialize();
+      renodx::utils::directx::Initialize();
+    }
+    const auto requested = hdr::output.load(std::memory_order_relaxed);
+    HdrTargetDx12 target;
+    if (!pq_required && requested == static_cast<uint32_t>(hdr::Encoding::SCRGB)) {
+      target = {.format = DXGI_FORMAT_R16G16B16A16_FLOAT, .color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709};
+    }
+    ComPtr<Output> output;
+    output.Attach(new Output(device.Get(), api, target, requested));
+    if (SUCCEEDED(output->Initialize())) return output;
+  } catch (...) {
+    Declined(hdr::State::FAILED, "hdr_initialization_failed");
+    return {};
+  }
+  Declined(hdr::State::FAILED, "hdr_pipeline_failed");
+  return {};
+}
+
+}  // namespace hdr_output

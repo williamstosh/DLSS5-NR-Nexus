@@ -717,6 +717,30 @@ int main() {
     for (const char* english : control_mask_strings) {
       if (!check_preset_translation(english)) return 7;
     }
+    const char* hdr_output_strings[] = {
+        "RenoFX",
+        "RenoFX + HAnS",
+        "NVIDIA TrueHDR",
+        "Use one HDR converter. HAnS analyzes local highlights. TrueHDR requires an NVIDIA RTX GPU.",
+        "Some frame generation modes require HDR10.",
+        "Match your display's peak brightness. TrueHDR supports up to 2000 nits.",
+        "Adjust the brightness of ordinary white surfaces.",
+        "Raise bright details above paper white.",
+        "Limit brightening on text and HUD edges. Some scene details may also be affected.",
+        "HDR output",
+        "Restart the game to enable HDR conversion.",
+        "Turn on HDR in Windows, then restart the game.",
+        "HDR input detected. Conversion skipped.",
+        "Another HDR converter is active.",
+        "Preparing TrueHDR. Using RenoFX for now.",
+        "The selected mode is unavailable. Using RenoFX.",
+        "HDR conversion failed. Check Windows HDR and restart the game.",
+        "SDR uses paper white until you restart the game.",
+        "Restart the game to change the HDR format.",
+    };
+    for (const char* english : hdr_output_strings) {
+      if (!check_preset_translation(english)) return 7;
+    }
     for (const char* english : preset_strings) {
       if (!check_preset_translation(english)) return 7;
     }

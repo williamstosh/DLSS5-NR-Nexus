@@ -34,6 +34,7 @@
 #include "../temporal/dx11_frontend.hpp"
 #include "../temporal/fg_dx12.hpp"
 #include "../temporal/standalone_xefg_output_factory.hpp"
+#include "hdr_frontend11_cases.hpp"
 
 using Microsoft::WRL::ComPtr;
 namespace backend = renodx::addons::dlss5::temporal_backend;
@@ -1638,6 +1639,9 @@ int wmain(int count, wchar_t** arguments) {
             frame->enabled = true;
             return true;
           }}};
+      if (baked_gui) {
+        hdr_frontend11::Run(create, functions, require);
+      }
       ComPtr<IDXGISwapChain4> frontend;
       void* frontend_owner = nullptr;
       require(NexusTemporalCreateConfiguredFrontendDx11(&create, &functions, &frontend_owner, &frontend)

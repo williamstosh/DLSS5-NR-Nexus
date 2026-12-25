@@ -40,7 +40,7 @@ inline bool Allowed(std::string_view key) {
       "NRControlMaskBlue", "NRControlMaskDepthNear", "NRControlMaskDepthFar",
       "NRControlMaskMotionEnabled", "NRControlMaskMotionStart", "NRControlMaskMotionEnd"};
   if (std::find(std::begin(base), std::end(base), key) != std::end(base)
-      || IsDlssSrSetting(key) || IsFoveatedLayoutSetting(key)) return true;
+      || IsDlssSrSetting(key) || IsHdrSetting(key) || IsFoveatedLayoutSetting(key)) return true;
   if (key.size() < 8 || !key.starts_with("NRPass") || key[6] < '2' || key[6] > '4') return false;
   constexpr std::string_view suffixes[] = {
       "Stage", "ResolutionMode", "ResolutionScale", "ControlMaskFollowPass1", "ControlMaskMode",
@@ -53,7 +53,7 @@ inline bool Allowed(std::string_view key) {
 
 inline bool IsReceiptOnlySetting(std::string_view key) noexcept {
   if (key == kSetAmdFlowRefinement.key
-      || IsDlssSrSetting(key)
+      || IsDlssSrSetting(key) || IsHdrSetting(key)
       || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key
       || key == kSetIndependentXeFGDynamic.key || key == kSetIndependentXeFGDynamicMaximum.key
       || key == kSetIndependentVfgMultiplier.key || key == kSetIndependentVfgDynamic.key
@@ -1034,17 +1034,35 @@ inline Json Execute(const Json& request) {
   }
   const bool marker_operation = *operation == "fg_output_marker";
   const bool sr_marker_operation = *operation == "sr_output_marker";
-  const auto video_snapshot = [] {
-    const auto capture = video_capture::Read();
+  using CaptureKind = video_capture::Kind;
+  const auto video_snapshot = [](CaptureKind kind) {
+    const auto capture = video_capture::Read(kind);
     const auto directory = capture.directory.u8string();
-    return Json{{"capture_id", capture.id}, {"status", capture.phase}, {"reason", capture.reason},
+    Json result{{"capture_id", capture.id}, {"status", capture.phase}, {"reason", capture.reason},
                 {"directory", std::string(directory.begin(), directory.end())}};
+    if (kind != CaptureKind::VIDEO && capture.id) result["raw"] = capture.kind == CaptureKind::HDR_CAPTURE;
+    return result;
   };
-  if (sr_marker_operation && request.value("action", Json(nullptr)) == "video_status") {
+  const auto sr_action = (sr_marker_operation ? request.value("action", Json(nullptr)) : Json(nullptr));
+  if (sr_action == "video_status" || sr_action == "hdr_status") {
     const bool valid = request.size() == 3;
-    return {{"id", *id}, {"ok", valid}, {"status", valid ? "observed" : "rejected"},
-            {"reason", valid ? "video_status" : "invalid_video_request"},
-            {"capture", video_snapshot()}, {"state", ProcessIdentityState()}};
+    const bool hdr_status = sr_action == "hdr_status";
+    Json result{{"id", *id}, {"ok", valid}, {"status", valid ? "observed" : "rejected"},
+                {"reason", valid ? sr_action : Json("invalid_video_request")},
+                {"capture", video_snapshot(hdr_status ? CaptureKind::HDR_CAPTURE : CaptureKind::VIDEO)},
+                {"state", ProcessIdentityState()}};
+    if (hdr_status && valid) {
+      for (const auto* setting : kHdrSettings) {
+        result["settings"][setting->key] = preset_ui::ReadSetting(setting->key);
+      }
+      const auto status = hdr::Snapshot();
+      auto& output = result["hdr"];
+      output = video_capture::HdrModel(status);
+      output.update({{"width", status.width}, {"height", status.height}, {"accepted", status.accepted},
+                     {"scratch_bytes", status.scratch_bytes},
+                     {"gpu_ms", status.gpu_ms >= 0.f ? Json(status.gpu_ms) : Json(nullptr)}});
+    }
+    return result;
   }
   const bool consumer_operation = *operation == "fg_consumer_capture";
   const bool benchmark_operation = *operation == "sr_benchmark";
@@ -1217,20 +1235,22 @@ inline Json Execute(const Json& request) {
       || stage_edit_request.setting != nullptr || !resolution_edit_request.empty() || profile_ui::Busy()
       || profile_ui::pending_action != profile_ui::Action::NONE || preset_ui::manager_geometry.was_open;
   if (sr_marker_operation) {
-    const auto action = request.value("action", Json(nullptr));
-    if (action == "video_capture") {
+    const auto& action = sr_action;
+    if (action == "video_capture" || action == "hdr_capture" || action == "hdr_measure") {
+      const auto kind = (action == "video_capture" ? CaptureKind::VIDEO
+                         : action == "hdr_capture" ? CaptureKind::HDR_CAPTURE : CaptureKind::HDR_MEASURE);
       const auto directory = request.find("output_directory");
       response["reason"] = "invalid_video_request";
       if (request.size() == 4 && directory != request.end() && directory->is_string()) {
         const auto& utf8 = directory->get_ref<const std::string&>();
-        const auto error = video_capture::Start(std::filesystem::path(std::u8string(utf8.begin(), utf8.end())));
+        const auto error = video_capture::Start(std::filesystem::path(std::u8string(utf8.begin(), utf8.end())), kind);
         if (error != nullptr) {
           response["reason"] = error;
         } else {
-          response.update({{"ok", true}, {"status", "accepted"}, {"reason", "video_capture_requested"}});
+          response.update({{"ok", true}, {"status", "accepted"}, {"reason", action.get<std::string>() + "_requested"}});
         }
       }
-      response["capture"] = video_snapshot();
+      response["capture"] = video_snapshot(kind);
       return finish();
     }
     const auto stage = request.value("stage", Json(nullptr));
@@ -1971,7 +1991,8 @@ inline Json Execute(const Json& request) {
       setting->Commit(value.get<bool>() ? 1.f : 0.f);
     }
     applied = preset_ui::ReadSetting(key) == value;
-  } else if (is_foveated_layout || setting == &kSetIndependentDxgiBackend || setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing
+  } else if (IsHdrSetting(key) || is_foveated_layout || setting == &kSetIndependentDxgiBackend
+             || setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing
              || setting == &kSetDlssMfgMultiplier || setting == &kSetDlssMfgDynamic
              || setting == &kSetDlssMfgDynamicMaximum || setting == &kSetDlssMfgDynamicTarget
              || setting == &kSetStreamlineLimiter || setting == &kSetStreamlineLimitFps

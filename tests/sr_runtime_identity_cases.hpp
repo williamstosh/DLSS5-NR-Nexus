@@ -70,6 +70,11 @@ inline void Run(void (*check)(bool, std::string_view)) {
   });
   check(video_paths.Info().Length == 2 && video_paths.Info().Path[0] == root / L"NR-Nexus"
             && video_paths.Info().Path[1] == root, "a VSR-only install retains the same NGX search order");
+  const sr::RuntimePaths hdr_paths(root, [&](const auto& candidate) {
+    return candidate == root / L"NR-Nexus" / L"nvngx_truehdr.dll";
+  });
+  check(hdr_paths.Info().Length == 2 && hdr_paths.Info().Path[0] == root / L"NR-Nexus"
+            && hdr_paths.Info().Path[1] == root, "TrueHDR can be installed independently of DLSS and VSR");
   const sr::RuntimePaths missing(root.wstring(), [](const auto&) { return false; });
   check(missing.Info().Length == 1 && missing.Info().Path[0] == root,
         "missing package leaves the original directory first");
@@ -88,6 +93,12 @@ inline void Run(void (*check)(bool, std::string_view)) {
             && !sr::internal::ReadRuntimeVersion(video_resource, FEATURE_IMAGE)
             && !sr::internal::ReadRuntimeVersion(resource, FEATURE_IMAGE, sr::internal::VIDEO_PRODUCT),
         "SR and VSR cannot authenticate one another's mapped image");
+  const auto hdr_resource = VersionResource(L"NVIDIA TRUEHDR", 3, MAKELONG(2, 1), 0);
+  check(sr::internal::ReadRuntimeVersion(hdr_resource, FEATURE_IMAGE, sr::internal::TRUE_HDR_PRODUCT)
+                == sr::RuntimeIdentity{1, 2, 3, 0, FEATURE_IMAGE}
+            && !sr::internal::ReadRuntimeVersion(video_resource, FEATURE_IMAGE, sr::internal::TRUE_HDR_PRODUCT)
+            && !sr::internal::ReadRuntimeVersion(hdr_resource, FEATURE_IMAGE, sr::internal::VIDEO_PRODUCT),
+        "TrueHDR and VSR have independent mapped-image identities");
   for (const auto* product : {L"NVIDIA DLSS Ray Reconstruction", L"NVIDIA DLSSNR", L"NVIDIA Deep Learning SuperSampling Beta"}) {
     check(!sr::internal::ReadRuntimeVersion(VersionResource(product, 16), FEATURE_IMAGE),
           "RR, NR and partial product-name matches cannot identify an SR image");
@@ -125,6 +136,13 @@ inline void Run(void (*check)(bool, std::string_view)) {
   sr::ReceiveNgxLog(VIDEO, LOG, CORE);
   check(!load.runtime && load.video == VIDEO_VERSION && sr::ResolveVideoRuntime(load.video, nullptr) == VIDEO_VERSION,
         "the VSR secure-load line identifies only VSR without an image handle");
+  constexpr auto TRUE_HDR = "[NGXSecureLoadFeature:1621] app AB feature truehdr snippet: cache/number.bin version: 1.1.0";
+  sr::ReceiveNgxLog(TRUE_HDR, LOG, NVSDK_NGX_Feature_Reserved14);
+  check(!load.true_hdr, "only the Core can identify a TrueHDR secure load");
+  sr::ReceiveNgxLog(TRUE_HDR, LOG, CORE);
+  check(!load.runtime && load.video == VIDEO_VERSION
+            && sr::ResolveTrueHdrRuntime(load.true_hdr, nullptr) == sr::RuntimeIdentity{1, 1, 0, 0, NGX_LOG},
+        "a TrueHDR OTA load is attributed independently of VSR or DLSS");
   sr::ReceiveNgxLog(OTA, LOG, CORE);
   {
     sr::NgxLoadReport create;

@@ -49,6 +49,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                            .width = (language == 14 ? 620.f : 760.f), .font = 22.f, .passes = 1});
       scenarios.push_back({.id = "video-sr" + suffix, .action = "r7-video-sr", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 22.f, .passes = 2});
+      scenarios.push_back({.id = "sdr-hdr" + suffix, .action = "r7-sdr-hdr", .language = language,
+                           .width = (language == 14 ? 500.f : 760.f), .font = 22.f, .passes = 1});
       scenarios.push_back({.id = "frame-generation" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
                            .action = "frame-generation-restart", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
@@ -379,6 +381,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                            .font = 22.f, .doc_role = "fg-route"});
       scenarios.push_back({.id = "doc-video-sr" + suffix, .action = "r7-video-sr",
                            .language = language, .doc_role = "video-sr", .passes = 2});
+      scenarios.push_back({.id = "doc-sdr-hdr" + suffix, .action = "r7-sdr-hdr",
+                           .language = language, .doc_role = "sdr-hdr", .passes = 1});
       scenarios.push_back({.id = "doc-updates" + suffix, .page = 3, .action = "updates-complete",
                            .language = language, .doc_role = "updates"});
       for (const auto& [role, page] : {std::pair{"quality", 0}, {"multipass", 1}, {"results", 0},
@@ -484,6 +488,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const bool round_seven = scenario.action.starts_with("r7-");
     const bool sr_snapshot = scenario.action == "r7-dlss-sr";
     const bool video_sr_snapshot = scenario.action == "r7-video-sr";
+    const bool hdr_snapshot = scenario.action == "r7-sdr-hdr";
+    namespace hdr = renodx::addons::dlss5::hdr;
+    const auto saved_hdr = (hdr_snapshot ? hdr::Snapshot() : hdr::Status{});
     namespace video = renodx::addons::dlss5::sr::video;
     const auto saved_video = (video_sr_snapshot ? video::Snapshot() : video::Observation{});
     const auto saved_vulkan_present = runtime::vulkan_present_seen.load();
@@ -544,7 +551,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                runtime::SettingGroup(runtime::kStrengthSettings),
                runtime::SettingGroup(runtime::kLookSettings), runtime::SettingGroup(runtime::kLookResultSettings),
                runtime::SettingGroup(runtime::kPassLookResultSettings), runtime::SettingGroup(runtime::kHookPointSettings),
-               runtime::SettingGroup(runtime::kDlssSrSettings),
+               runtime::SettingGroup(runtime::kDlssSrSettings), runtime::SettingGroup(runtime::kHdrSettings),
                runtime::SettingGroup(runtime::kPerformanceSettings), runtime::SettingGroup(runtime::kStackingSettings)}) {
         for (const auto* setting : group) {
           round_seven_restore.emplace_back(setting, setting->Get());
@@ -555,6 +562,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const auto profile_state_before = profile::state;
     monitor_fixture = nullptr;
     synthetic_monitor_standalone = false;
+    synthetic_monitor_independent = false;
     synthetic_monitor_summary_width = 0.f;
     hud_fixture = false;
     independent_hud_fixture = false;
@@ -838,6 +846,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     runtime::hook_point = runtime::kHookPresent;
     runtime::stack_passes = 4;
     runtime::preset = 0;
+    // Earlier profile and monitor scenarios can restore inheritance. Recreate
+    // the documented editing state for each language before measuring it.
+    if (scenario.doc_role == "multipass") {
+      runtime::pass_follow[0] = false;
+      runtime::pass_look_result[0].follow = false;
+      runtime::pass_look_result[0].mode = true;
+    } else if (scenario.doc_role == "results") {
+      runtime::look_mode = true;
+    }
     renodx::addons::dlss5::gpu_timers::comparison.Reset();
     renodx::addons::dlss5::gpu_timers::comparison_result = {};
     if (scenario.action == "gpu-comparison") {
@@ -1124,6 +1141,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       monitor_fixture = &window_evidence;
       synthetic_monitor_standalone = scenario.font_scale > 1.f && scenario.action != "r5-monitor-centered";
+      // Match the independent window used by the runtime monitor. The older
+      // r3 fixtures still exercise the inline monitor and its disclosure.
+      synthetic_monitor_independent = round_five_monitor;
       synthetic_monitor_state.open = true;
       if (round_five_monitor) {
         window_evidence.hotkey = runtime::VirtualKeyName(static_cast<unsigned>(runtime::kSetMonitorKey.fallback));
@@ -1678,6 +1698,54 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && !shows_temporal_text(ui::Tr("Restart the game to change the VSR output mode.")),
             "the VSR receipt shows actual dimensions and the successful passes on either side");
       interaction = "real VSR controls with a synthetic two-pass Present receipt";
+    }
+    const bool show_truehdr = hdr_snapshot && scenario.language == 14 && scenario.doc_role.empty();
+    const auto* hdr_receipt = (show_truehdr ? "NVIDIA TrueHDR · scRGB · 1000 nit" : "RenoFX + HAnS · HDR10 · 1000 nit");
+    if (hdr_snapshot) {
+      const auto initial = profile::Snapshot();
+      const auto nr_enabled = runtime::enabled.load();
+      const auto publish = [&](hdr::Status status) {
+        {
+          std::unique_lock lock(hdr::published.mutex);
+          hdr::published.latest = status;
+        }
+        fit_settings_page();
+      };
+      check(!shows_temporal_text(ui::Tr("HDR format")), "an unrequested HDR converter keeps calibration controls hidden");
+      choose_setting(settings, runtime::kSetHdrBackend, "RenoFX");
+      fit_settings_page();
+      check(shows_temporal_text(ui::Tr("Restart the game to enable HDR conversion.")) && !shows_temporal_text(hdr_receipt),
+            "an HDR request alone cannot confirm the output");
+      publish({.state = hdr::State::NATIVE});
+      check(shows_temporal_text(ui::Tr("HDR input detected. Conversion skipped.")), "native HDR uses the original image");
+      choose_setting(settings, runtime::kSetHdrBackend, "NVIDIA TrueHDR");
+      choose_setting(settings, runtime::kSetHdrOutput, "scRGB");
+      publish({.state = hdr::State::FALLBACK, .backend = 1, .output = 1, .requested_output = 1,
+               .peak_nits = 1000, .width = 3840, .height = 2160, .accepted = 1});
+      check(shows_temporal_text("RenoFX · HDR10 · 1000 nit")
+                && shows_temporal_text(ui::Tr("The selected mode is unavailable. Using RenoFX."))
+                && shows_temporal_text(ui::Tr("Restart the game to change the HDR format.")),
+            "the accepted converter stays distinct from pending format and unavailable backend requests");
+      if (!show_truehdr) {
+        choose_setting(settings, runtime::kSetHdrBackend, "RenoFX + HAnS");
+        choose_setting(settings, runtime::kSetHdrOutput, "HDR10");
+      }
+      runtime::kSetHdrHudProtection.Commit(75.f);
+      fit_settings_page();
+      const auto protection = items.at(setting_value_id(settings, runtime::kSetHdrHudProtection));
+      click(protection);
+      check(runtime::ReadPresentRestoreRaw("NRHdrBackend") == (show_truehdr ? "3" : "2")
+                && runtime::ReadPresentRestoreRaw("NRHdrOutput") == (show_truehdr ? "2" : "1")
+                && runtime::ReadPresentRestoreRaw("NRHdrHudProtection") == "50"
+                && runtime::enabled.load() == nr_enabled && !runtime::kSetUnifiedDlssSr.Get() && !runtime::kSetVideoSrMode.Get()
+                && profile::Snapshot() == initial,
+            "the converter, target and HUD control persist without changing NR, SR or profiles");
+      publish({.state = hdr::State::ACTIVE, .backend = hdr::backend.load(), .output = hdr::output.load(),
+               .requested_output = hdr::output.load(), .peak_nits = 1000, .width = 3840, .height = 2160, .accepted = 32});
+      check(shows_temporal_text(hdr_receipt)
+                && !shows_temporal_text(ui::Tr("Restart the game to change the HDR format.")),
+            "the current HDR format, backend and target use the accepted output receipt");
+      interaction = "real HDR controls with synthetic native, fallback and active outputs";
     }
     ImGuiID fg_switch_id = 0;
     ImRect motion_bounds;
@@ -4859,6 +4927,19 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     capture(scenario.id.c_str(), diagnostic, false);
     Json regions = Json::object();
+    if (hdr_snapshot) {
+      const auto first = std::ranges::find_if(rendered_text, [&](const auto& text) {
+        return text.window == settings && text.text == ui::Tr("SDR to HDR");
+      });
+      const auto last = std::ranges::find_if(rendered_text, [&](const auto& text) {
+        return text.window == settings && text.text == hdr_receipt;
+      });
+      check(first != rendered_text.end() && last != rendered_text.end() && first->rect.Max.y < last->rect.Min.y
+                && settings->InnerClipRect.Contains(first->rect) && settings->InnerClipRect.Contains(last->rect),
+            "the HDR switch and current output fit the visible area");
+      regions["sdr_hdr"] = {first->rect.Min.x, first->rect.Min.y - font_size * .4f,
+                            settings->InnerRect.Max.x, last->rect.Max.y + font_size * .3f};
+    }
     if (sr_snapshot || video_sr_snapshot) {
       const auto heading = std::ranges::find_if(rendered_text, [&](const auto& text) {
         return text.window == settings && text.text == ui::Tr("Processing & compatibility");
@@ -4993,6 +5074,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const std::string region = (scenario.doc_role == "gpu-comparison" ? "gpu_comparison"
                                   : scenario.doc_role == "dlss-sr" ? "dlss_sr"
                                   : scenario.doc_role == "video-sr" ? "video_sr"
+                                  : scenario.doc_role == "sdr-hdr" ? "sdr_hdr"
                                   : scenario.doc_role == "results" ? "result_controls"
                                   : scenario.doc_role == "updates" ? "updates"
                                   : scenario.doc_role == "presets" ? "library" : "page_body");
@@ -5093,7 +5175,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     if (round_seven) {
       entry["editor"] = {{"passes", scenario.passes}, {"selected_pass", scenario.selected_pass + 1},
-                           {"configuration_commit", sr_snapshot || video_sr_snapshot}, {"production_overlay", true}};
+                           {"configuration_commit", sr_snapshot || video_sr_snapshot || hdr_snapshot}, {"production_overlay", true}};
     }
     if (cross_stage) {
       const auto plan = runtime::RequestedStagePlan();
@@ -5543,6 +5625,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     monitor_fixture = nullptr;
     synthetic_monitor_standalone = false;
+    synthetic_monitor_independent = false;
     synthetic_monitor_summary_width = 0.f;
     update_fixture = nullptr;
     hud_fixture = false;
@@ -5633,6 +5716,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       for (const auto* setting : runtime::kDlssSrSettings) {
         setting->Persist();
       }
+    }
+    if (hdr_snapshot) {
+      for (const auto* setting : runtime::kHdrSettings) {
+        setting->Persist();
+      }
+      std::unique_lock lock(hdr::published.mutex);
+      hdr::published.latest = saved_hdr;
     }
     if (restore_hotkey_fixture) restore_hotkey_fixture();
     runtime::nr_adaptive_enabled = saved_adaptive_enabled;

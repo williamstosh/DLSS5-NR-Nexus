@@ -530,11 +530,24 @@ struct VulkanOutput {
   bool dxgi = false;
   bool fg = false;
   bool video = false;
+  bool hdr = false;
+  bool mfg = false;
+
+  bool FsrBridge() const noexcept { return dxgi && fg && !mfg; }
 
   temporal::vulkan::PresentationQueues Queues() const noexcept {
     using Queues = temporal::vulkan::PresentationQueues;
-    if (dxgi) return Queues::ACQUIRE;
-    return (fg ? Queues::PRESENT_AND_ACQUIRE : Queues::NONE);
+    if (fg && !mfg) return Queues::PRESENT_AND_ACQUIRE;
+    return dxgi ? Queues::ACQUIRE : Queues::NONE;
+  }
+
+  void Reserve(temporal::vulkan::DeviceCreation& creation, std::span<const VkQueueFamilyProperties> families) const {
+    // Keep the native SDK available if this surface cannot use HDR. A device
+    // with just one free queue can still host the DXGI presentation path.
+    creation.ReservePresentationQueues(families, Queues());
+    if (FsrBridge() && creation.acquire_index == UINT32_MAX) {
+      creation.ReservePresentationQueues(families, temporal::vulkan::PresentationQueues::ACQUIRE);
+    }
   }
 };
 
@@ -548,11 +561,12 @@ inline VulkanOutput RequestedVulkanOutput() noexcept {
     }
   }
   const bool video = sr::video::Requested();
-  // The native FidelityFX presenter owns its own WSI images. Only the DXGI
-  // bridge can hand the final application color to the video frontend.
-  const bool dxgi = (fg ? independent_fg_startup_engine.load(std::memory_order_acquire) == kDlssMfgEngine
-                        : video);
-  return {.dxgi = dxgi, .fg = fg, .video = dxgi && video};
+  const bool enhance = hdr::Requested();
+  const bool mfg = fg && independent_fg_startup_engine.load(std::memory_order_acquire) == kDlssMfgEngine;
+  // Native FidelityFX owns its WSI images. An HDR upgrade needs a separate
+  // physical format, so use its D3D12 window on the same presentation bridge.
+  const bool dxgi = enhance || mfg || (!fg && video);
+  return {.dxgi = dxgi, .fg = fg, .video = dxgi && video, .hdr = enhance, .mfg = mfg};
 }
 
 #include "temporal/vk_wsi.hpp"
@@ -758,7 +772,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   const auto instance_proc = (link != nullptr ? link->pfnNextGetInstanceProcAddr : nullptr);
   const auto device_proc = (link != nullptr ? link->pfnNextGetDeviceProcAddr : nullptr);
   const auto set_loader_data = temporal::vulkan::DeviceLoaderDataCallback(original);
-  const auto reserve = RequestedVulkanOutput().Queues();
+  const auto requested_output = RequestedVulkanOutput();
   bool timeline_available = false;
   std::vector<std::string> required{"VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32"};
   std::vector<VkExtensionProperties> available;
@@ -813,7 +827,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
         for (uint32_t index = 0; index < extension_count; ++index) required.emplace_back(extensions[index].extensionName);
       }
     }
-    if (reserve != temporal::vulkan::PresentationQueues::NONE && std::ranges::any_of(available, [](const auto& property) {
+    if (requested_output.Queues() != temporal::vulkan::PresentationQueues::NONE && std::ranges::any_of(available, [](const auto& property) {
           return std::strcmp(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, property.extensionName) == 0;
         })) {
       const auto features = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
@@ -848,7 +862,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   }
   PendingDeviceCreation pending{
       .physical = physical, .required = required, .available = available, .families = families,
-      .dlaa_extensions = dlaa_extensions, .dlaa = dlaa, .reserve = reserve, .timeline_available = timeline_available};
+      .dlaa_extensions = dlaa_extensions, .dlaa = dlaa, .output = requested_output, .timeline_available = timeline_available};
   const auto previous = std::exchange(pending_device_creation, &pending);
   const int32_t result = real_layer_create_device(physical, info, allocator, out);
   pending_device_creation = previous;

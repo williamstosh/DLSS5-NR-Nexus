@@ -411,12 +411,13 @@ class Client:
 
     def sr_output_marker(self, action='status', *, stage=None, x=None, y=None, linear_white_scale=None,
                          output_directory=None, deadline=None):
-        """Read SR status, mark SR/NR output, or capture one accepted video input/output pair."""
-        if action == 'video_capture':
+        """Read SR/HDR status, mark SR/NR output, or sample a single accepted VSR or HDR base frame."""
+        capture = action in ('video_capture', 'hdr_capture', 'hdr_measure')
+        if capture:
             if not isinstance(output_directory, str) or not output_directory or '\0' in output_directory:
-                raise ValueError('video_capture requires an existing project tmp output directory')
+                raise ValueError(f'{action} requires an existing project tmp output directory')
         elif output_directory is not None:
-            raise ValueError('output_directory applies only to video_capture')
+            raise ValueError('output_directory applies only to video_capture, hdr_capture or hdr_measure')
         if action == 'arm':
             if stage not in ('sr', 'nr'):
                 raise ValueError('arm requires stage sr or nr')
@@ -425,9 +426,10 @@ class Client:
             if linear_white_scale is not None and (type(linear_white_scale) not in (int, float)
                                                    or not 1 / 4096 <= linear_white_scale <= 1):
                 raise ValueError('linear_white_scale must be a number from 1/4096 to 1')
-        elif (action not in ('status', 'stop', 'video_capture', 'video_status')
+        elif ((not capture and action not in ('status', 'stop', 'video_status', 'hdr_status'))
               or any(v is not None for v in (stage, x, y, linear_white_scale))):
-            raise ValueError('sr_output_marker accepts status, stop, arm with stage, video_capture or video_status')
+            raise ValueError('sr_output_marker accepts status, stop, arm with stage, video_capture, video_status, '
+                             'hdr_capture, hdr_measure or hdr_status')
         request = dict(id=str(uuid.uuid4()), op='sr_output_marker', action=action)
         if action == 'arm':
             request['stage'] = stage
@@ -435,10 +437,10 @@ class Client:
                 request.update(x=x, y=y)
             if linear_white_scale is not None:
                 request['linear_white_scale'] = linear_white_scale
-        elif action == 'video_capture':
+        elif capture:
             request['output_directory'] = output_directory
         deadline = deadline if deadline is not None else time.monotonic() + self.timeout
-        if action in ('status', 'video_status'):
+        if action in ('status', 'video_status', 'hdr_status'):
             return self._request(request, deadline)
         return self._mutation(request, deadline)
 

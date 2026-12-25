@@ -124,6 +124,31 @@ class ClientTests(unittest.TestCase):
                 client.sr_output_marker(action, stage=stage)
         self.assertEqual(len(requests), 5)
 
+    def test_hdr_status_is_read_only_and_pair_export_needs_an_explicit_destination(self):
+        client = self.client()
+        args = ['dev_control.py', '--pid', '42', '--process-created', '123', 'sr-output-marker']
+        directory = r'D:\project\tmp\capture'
+        with mock.patch.object(dev, 'Client', return_value=client), redirect_stdout(io.StringIO()):
+            for action in ('hdr_status', 'video_status', 'hdr_measure', 'hdr_capture', 'video_capture'):
+                status = action.endswith('_status')
+                argv = args + [action] + ([] if status else [directory])
+                with mock.patch.object(sys, 'argv', argv):
+                    self.assertEqual(dev.main(), 0)
+                request = self.transport.requests[-1]
+                self.assertEqual((request['op'], request['action']), ('sr_output_marker', action))
+                if status:
+                    self.assertEqual(set(request), {'id', 'op', 'action'})
+                    with self.assertRaises(ValueError):
+                        client.sr_output_marker(action, output_directory=directory)
+                else:
+                    self.assertEqual(request['output_directory'], directory)
+                    for invalid in (None, '', 1, 'path\0invalid'):
+                        with self.assertRaises(ValueError):
+                            client.sr_output_marker(action, output_directory=invalid)
+                with self.assertRaises(ValueError):
+                    client.sr_output_marker(action, output_directory=None if status else directory, stage='sr')
+        self.assertEqual(len(self.transport.requests), 5)
+
     def test_sr_marker_origin_requires_a_complete_nonnegative_pixel_pair(self):
         client = self.client()
         args = ['dev_control.py', '--pid', '42', '--process-created', '123', 'sr-output-marker', 'arm',

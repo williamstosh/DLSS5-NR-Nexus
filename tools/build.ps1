@@ -135,14 +135,14 @@ try {
         $null = Read-FrayxelBuildIdentity $taskRoot (Join-Path $taskFrayxelDir 'frayxel_d3d12.dll') $taskFrayxelReceipt
         # The optional VFX wheel may be prepared after an otherwise up-to-date build.
         $taskVfxLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/nvidia-vfg-lock.json') -Raw | ConvertFrom-Json
-        $taskVsr = $taskVfxLock.videoSuperResolution
-        $taskVsrSource = Join-Path $taskRoot ".local/temporal/nvidia-vfx-python-$($taskVfxLock.wheel.version)/nvvfx/libs/$($taskVsr.dll)"
-        if (Test-Path -LiteralPath $taskVsrSource -PathType Leaf) {
-            if ((Get-FileHash -LiteralPath $taskVsrSource -Algorithm SHA256).Hash -ine $taskVsr.sha256) {
-                throw 'NVIDIA VSR runtime SHA-256 does not match host/nvidia-vfg-lock.json.'
+        foreach ($taskFeature in @($taskVfxLock.videoSuperResolution, $taskVfxLock.trueHdr)) {
+            $taskFeatureSource = Join-Path $taskRoot ".local/temporal/nvidia-vfx-python-$($taskVfxLock.wheel.version)/nvvfx/libs/$($taskFeature.dll)"
+            if (-not (Test-Path -LiteralPath $taskFeatureSource -PathType Leaf)) { continue }
+            if ((Get-FileHash -LiteralPath $taskFeatureSource -Algorithm SHA256).Hash -ine $taskFeature.sha256) {
+                throw "$($taskFeature.dll) SHA-256 does not match host/nvidia-vfg-lock.json."
             }
-            & $taskCmake -E copy_if_different $taskVsrSource (Join-Path $taskBuild "$Configuration/NR-Nexus/$($taskVsr.dll)")
-            if ($LASTEXITCODE -ne 0) { throw "NVIDIA VSR deployment failed: $LASTEXITCODE" }
+            & $taskCmake -E copy_if_different $taskFeatureSource (Join-Path $taskBuild "$Configuration/NR-Nexus/$($taskFeature.dll)")
+            if ($LASTEXITCODE -ne 0) { throw "$($taskFeature.dll) deployment failed: $LASTEXITCODE" }
         }
     }
 } finally {

@@ -338,6 +338,10 @@ function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [str
             }
             $symbols += @([regex]::Matches($table, '&(\w+(?:\[\d+\])?)') | ForEach-Object { $_.Groups[1].Value })
         }
+        if ($Config -cmatch '\bfor\s*\(const auto\* setting : kHdrSettings\)\s*\{\s*load_explicit_setting\(setting\);\s*\}') {
+            $table = [regex]::Match($Config, '\bstd::array\s+kHdrSettings\{([^{}]+)\};').Groups[1].Value
+            $symbols += @([regex]::Matches($table, '&(\w+)') | ForEach-Object { $_.Groups[1].Value })
+        }
         foreach ($symbol in $symbols) {
             if (-not $configSymbols.ContainsKey($symbol)) { throw "Unresolved explicit INI setting: $symbol" }
             $iniKeys += $configSymbols[$symbol]

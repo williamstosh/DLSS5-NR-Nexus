@@ -344,6 +344,8 @@ void CheckVideoFrontendDelivery(d3d12_test::Gpu& gpu, dxgi::CreateFrontendDx12 c
   delivery->video = nullptr;
 }
 
+#include "hdr_frontend12_cases.hpp"
+
 void CheckBgraFrontendDelivery() {
   using d3d12_test::Check;
   d3d12_test::Gpu gpu;
@@ -425,6 +427,8 @@ void CheckBgraFrontendDelivery() {
             state.attempt = source->application_attempt;
           },
           .context = &delivery}};
+  CheckHdrFrontendDelivery(gpu, create, false);
+  CheckHdrFrontendDelivery(gpu, create, true);
   ComPtr<IDXGISwapChain4> frontend;
   void* owner = nullptr;
   Check(NexusTemporalCreateFrontendDx12(&create, &owner, &frontend) == backend::WindowResult::READY, "BGRA GUI frontend");

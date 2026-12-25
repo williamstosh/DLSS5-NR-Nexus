@@ -3,7 +3,7 @@
 
 // Included in the Vulkan owner namespace. A Win32 surface can have only
 // one flip owner: Vulkan keeps the game's render targets, and the existing
-// D3D12 frontend owns the real window, model and Streamline present.
+// D3D12 frontend owns the real window and any physical format upgrade.
 class VulkanMfg {
   template <class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
   using Device = vulkan_backend::Device;
@@ -54,6 +54,19 @@ class VulkanMfg {
       return data;
     }
 
+    bool PrepareFsr(temporal_backend::WindowFrameDx12& output) const noexcept {
+      const auto* data = MatchedGuides();
+      if (!data || !output.complete_base || !std::isfinite(frame_ms) || frame_ms <= 0.f
+          || !vulkan_backend::ResolveFsrGuides(source, *data, output.depth)) return false;
+      output.motion = data->motion;
+      output.motion_scale_x = static_cast<float>(data->width);
+      output.motion_scale_y = static_cast<float>(data->height);
+      output.inverted_depth = true;
+      output.media = {.identified = source.media_identified, .observed_timing = source.media_base_due_qpc <= 0,
+                      .base_due_qpc = source.media_base_due_qpc, .clock = source.media_clock};
+      return true;
+    }
+
     bool ResolveGuides(const temporal_backend::WindowFrameDx12& frame,
                        temporal_backend::standalone_xefg_present::FrameInputs& inputs) const noexcept {
       const auto* data = GenerationGuides();
@@ -101,6 +114,7 @@ class VulkanMfg {
   VulkanMfg& operator=(const VulkanMfg&) = delete;
 
   ID3D12CommandQueue* Queue() const noexcept { return queue_.Get(); }
+  bool DeviceRemoved() const noexcept { return FAILED(interop_.dx12->GetDeviceRemovedReason()); }
   std::unique_ptr<Interop> GuideDevice() const { return std::make_unique<Interop>(interop_); }
   VulkanOutput Output() const noexcept { return output_; }
 
@@ -176,7 +190,7 @@ class VulkanMfg {
     using namespace temporal_backend;
     if (!window || !IsWindow(window) || !GetClientRect(window, &client_)) return Startup::UNSUPPORTED;
     const auto choice = dlss_mfg_startup.load(std::memory_order_acquire);
-    const bool vfg = request.fg && choice.model == ui::independent_fg_panel::kDlssMfgVfgModel;
+    const bool vfg = request.mfg && choice.model == ui::independent_fg_panel::kDlssMfgVfgModel;
     auto create_frontend = module.create_frontend12;
     if (vfg) {
       if (fg::xefg::HasExternalReceiver(window)) return Startup::EXTERNAL_PENDING;
@@ -224,6 +238,11 @@ class VulkanMfg {
     const D3D12_COMMAND_QUEUE_DESC q{};
     if (FAILED(device->CreateCommandQueue(&q, IID_PPV_ARGS(&queue_)))
         || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&retired_)))) return Startup::FAILED;
+    auto enhancement = request.hdr
+        ? hdr_output::MakeOutput(queue_.Get(), sr::Api::VULKAN, window_, format, color_space, request.mfg)
+        : nullptr;
+    // Leave native HDR and ineligible SDR surfaces with their original owner.
+    if (!enhancement && (request.FsrBridge() || (!request.fg && !request.video))) return Startup::UNSUPPORTED;
     event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!event_) return Startup::FAILED;
     ready_ = std::make_unique<vulkan_backend::SharedFence>(&interop_);
@@ -287,7 +306,7 @@ class VulkanMfg {
     if (identity_.Create(interop_.native, window_, info, false) != VK_SUCCESS) return Startup::UNSUPPORTED;
     VfgStreamlineCreate streamline{.directory = module.assets / L"streamline",
         .startup_maximum = dlss_mfg_dynamic_maximum.load(std::memory_order_relaxed)};
-    if (request.fg && !std::filesystem::exists(streamline.directory / L"sl.interposer.dll")) return Startup::MISSING_COMPONENTS;
+    if (request.mfg && !std::filesystem::exists(streamline.directory / L"sl.interposer.dll")) return Startup::MISSING_COMPONENTS;
     temporal_dxgi::InternalCreationScope creation;
     ComPtr<IDXGIFactory4> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return Startup::FAILED;
@@ -303,7 +322,11 @@ class VulkanMfg {
         create.video = video_output.Get();
       }
     }
-    if (request.fg && !vfg) {
+    if (enhancement) {
+      create.abi_version = HDR_FRONTEND_ABI_VERSION;
+      create.hdr = enhancement.Get();
+    }
+    if (request.mfg && !vfg) {
       bindings_.evidence = std::make_shared<standalone_xefg::streamline::Session::OutputEvidence>();
       bindings_.resolve_context = this;
       bindings_.installed_model = &installed_model_;
@@ -311,11 +334,18 @@ class VulkanMfg {
     }
     std::filesystem::path library;
     if (!request.fg) {
-      if (!video_output) return Startup::UNSUPPORTED;
+      if (!video_output && !enhancement) return Startup::UNSUPPORTED;
       library = module.assets;
       create.functions = video::kDirectWindowFunctions;
       create.callbacks = {};
-      create.window.observer_context = video_output->Direct();
+      create.window.observer_context = enhancement ? enhancement->Direct() : video_output->Direct();
+    } else if (request.FsrBridge()) {
+      library = module.assets / INDEPENDENT_FFX_DX12_DLL;
+      if (!std::filesystem::exists(library) || !module.window.create || !module.window.prepare || !module.window.present) {
+        return Startup::MISSING_COMPONENTS;
+      }
+      create.functions = module.window;
+      create.callbacks.submitted = Submitted<false>;
     } else {
       switch (choice.model) {
         case 1:
@@ -343,7 +373,16 @@ class VulkanMfg {
     create.window.library_path = library.c_str();
     void* owner = nullptr;
     auto result = create_frontend(&create, &owner, &frontend_);
-    if (request.fg && create.video && result == WindowResult::INVALID_INPUT && !owner && !frontend_) {
+    if (create.hdr && (request.mfg || (!request.fg && create.video)) && !owner && !frontend_
+        && result == WindowResult::INVALID_INPUT && !DeviceRemoved()) {
+      // A companion without v7 support or a failed physical upgrade must
+      // leave the original video/MFG frontend available on this surface.
+      create.hdr = nullptr;
+      create.abi_version = create.video ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION;
+      if (!request.fg) create.window.observer_context = video_output->Direct();
+      result = create_frontend(&create, &owner, &frontend_);
+    }
+    if (request.mfg && create.video && result == WindowResult::INVALID_INPUT && !owner && !frontend_ && !DeviceRemoved()) {
       // A v5 companion can still deliver the original FG path.
       create.abi_version = WINDOW_ABI_VERSION;
       create.video = nullptr;
@@ -353,11 +392,45 @@ class VulkanMfg {
       if (result == WindowResult::EXTERNAL_PENDING) return Startup::EXTERNAL_PENDING;
       return result == WindowResult::INVALID_INPUT ? Startup::UNSUPPORTED : Startup::FAILED;
     }
-    output_ = {.dxgi = true, .fg = request.fg, .video = create.video != nullptr};
+    output_ = {.dxgi = true, .fg = request.fg, .video = create.video != nullptr, .hdr = create.hdr != nullptr,
+               .mfg = request.mfg};
+    if (output_.FsrBridge()) {
+      ApplicationFrameIdentityDxgi identity;
+      UINT size = sizeof(identity);
+      if (FAILED(frontend_->GetPrivateData(APPLICATION_FRAME_IDENTITY_DXGI, &size, &identity))
+          || size != sizeof(identity) || !identity.buffer_generation) return Startup::UNSUPPORTED;
+      fsr_generation_ = identity.buffer_generation;
+      UINT count{};
+      if (SUCCEEDED(frontend_->GetLastPresentCount(&count))) fsr_start_ = count;
+    }
     vfg_ = streamline.writer;
     if (vfg_) { installed_model_ = ui::independent_fg_panel::kDlssMfgVfgModel; }
     if ((hdr || scrgb) && FAILED(frontend_->SetColorSpace1(color_space))) return Startup::UNSUPPORTED;
     return Startup::UNKNOWN;
+  }
+
+  void ConfigureFsr(const temporal_backend::client::Module& module, uint32_t cap,
+                    temporal_backend::ffx_pacing::Receipt& pacing) {
+    // The WSI identity and the DXGI application buffer generation have
+    // independent lifetimes. Pacing belongs to this DXGI window only.
+    if (cap != fsr_cap_) {
+      const temporal_backend::OutputLimitRequestDxgi limit{.buffer_generation = fsr_generation_, .target_fps = cap};
+      if (SUCCEEDED(frontend_->SetPrivateData(temporal_backend::INDEPENDENT_FG_OUTPUT_LIMIT_REQUEST_DXGI,
+                                              sizeof(limit), &limit))) fsr_cap_ = cap;
+    }
+    if (module.apply_ffx_pacing_dxgi) {
+      const auto settings = RequestedFfxPacing();
+      module.apply_ffx_pacing_dxgi(frontend_.Get(), fsr_generation_, &settings, &pacing);
+    }
+  }
+
+  bool ReadFsrLimit(temporal_backend::OutputLimitStatus& limit) const noexcept {
+    temporal_backend::OutputLimitStatusDxgi status;
+    UINT size = sizeof(status);
+    if (FAILED(frontend_->GetPrivateData(temporal_backend::INDEPENDENT_FG_OUTPUT_LIMIT_STATUS_DXGI, &size, &status))
+        || size != sizeof(status) || status.buffer_generation != fsr_generation_) return false;
+    limit = status.limit;
+    return true;
   }
 
   bool Drain() noexcept {
@@ -386,7 +459,7 @@ class VulkanMfg {
     Drain();
     vfg_ = nullptr;
     frontend_.Reset();
-    if (output_.fg) {
+    if (output_.mfg) {
       NexusStreamlineSession::EndDevice(interop_.dx12.Get());
     }
   }
@@ -544,8 +617,21 @@ class VulkanMfg {
     // VFG queues the base for a separate writer. Intake is not a physical flip.
     frame.base_accepted = hr == S_OK;
     if (frame.base_accepted && !vfg_) {
+      UINT count{};
+      const bool measured = fsr_start_ && SUCCEEDED(frontend_->GetLastPresentCount(&count));
       std::lock_guard lock(counters_);
       ++delivered_.base;
+      if (output_.FsrBridge()) {
+        // Scheduling alone is not evidence of an extra physical present.
+        // The SDK's swapchain may still be displaying the preceding group.
+        if (frame.generated) ++fsr_scheduled_;
+        if (measured) {
+          const auto accepted = static_cast<UINT>(count - *fsr_start_);
+          if (accepted > delivered_.base && accepted <= delivered_.base + fsr_scheduled_) {
+            delivered_.generated = (std::max)(delivered_.generated, accepted - delivered_.base);
+          }
+        }
+      }
     }
     return PresentResult(hr);
   }
@@ -584,7 +670,7 @@ class VulkanMfg {
   }
 
   void Hdr(const VkHdrMetadataEXT& metadata) noexcept {
-    if (!frontend_) return;
+    if (!frontend_ || output_.hdr) return;
     auto hdr = EncodeHdr10(metadata);
     frontend_->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(hdr), &hdr);
   }
@@ -702,8 +788,12 @@ class VulkanMfg {
     if (!self->current_) return false;
     const auto& input = *self->current_;
     const auto& source = input.source;
-    if (source.media_identified || !source.source_epoch || !source.source_sequence) return false;
-    if (!self->vfg_ && self->installed_model_ != ui::independent_fg_panel::kDlssMfgFrayxelModel) {
+    if (!source.source_epoch || !source.source_sequence) return false;
+    if (self->output_.FsrBridge()) {
+      if (!input.PrepareFsr(*output)) return false;
+    } else if (source.media_identified) {
+      return false;
+    } else if (!self->vfg_ && self->installed_model_ != ui::independent_fg_panel::kDlssMfgFrayxelModel) {
       const auto* data = input.GenerationGuides();
       if (!data || !output->complete_base || input.frame_ms <= 0.f) return false;
       // XeFG upsamples the guide grid itself. Convert UV to pixels of
@@ -722,6 +812,9 @@ class VulkanMfg {
     output->maximum_luminance = source.maximum_luminance;
     output->nr_edited = input.edited;
     output->discontinuity = source.reset;
+    if (self->output_.FsrBridge() && self->fsr_depth_ && input.guides.depth.source != vulkan_backend::DepthSource::NATIVE) {
+      output->discontinuity |= *self->fsr_depth_ != input.guides.depth.policy;
+    }
     // A v5 fallback has no video_edit tail, even if VSR was requested.
     if (self->output_.video && frontend != nullptr) {
       output->nr_edited |= frontend->video_edit.nr_edited;
@@ -756,9 +849,13 @@ class VulkanMfg {
       if (receipt->first_read_fence && receipt->first_read_value
           && FAILED(self.queue_->Wait(receipt->first_read_fence, receipt->first_read_value))) return;
     }
-    self.current_->generated = result == S_OK && receipt->generation_scheduled
-        && receipt->source_epoch == self.current_->source.source_epoch
-        && receipt->source_sequence == self.current_->source.source_sequence;
+    if (result != S_OK || receipt->source_epoch != self.current_->source.source_epoch
+        || receipt->source_sequence != self.current_->source.source_sequence) return;
+    self.current_->generated = receipt->generation_scheduled;
+    if (self.output_.FsrBridge() && receipt->first_color_read_submitted
+        && self.current_->guides.depth.source != vulkan_backend::DepthSource::NATIVE) {
+      self.fsr_depth_ = self.current_->guides.depth.policy;
+    }
   }
 
   void ReadWriterCounts() noexcept {
@@ -771,6 +868,10 @@ class VulkanMfg {
   Interop interop_;
   std::shared_ptr<std::mutex> acquire_queue_mutex_;
   VulkanOutput output_;
+  uint64_t fsr_generation_ = 0, fsr_scheduled_ = 0;
+  std::optional<UINT> fsr_start_;
+  std::optional<uint32_t> fsr_cap_;
+  std::optional<temporal_backend::DepthPolicy> fsr_depth_;
   std::vector<Slot> slots_;
   ComPtr<ID3D12CommandQueue> queue_;
   ComPtr<ID3D12Fence> retired_;

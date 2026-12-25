@@ -79,6 +79,19 @@ preserved historical metadata; this repository does not claim to contain the
 author's complete development history. The public mirror and exact imported
 commit above are the verifiable source provenance.
 
+## RenoFX HDR Toolkit and HAnS
+
+- Source: [RenoFX at 0d2c6668](https://github.com/clshortfuse/renofx/tree/0d2c666894f0cc7752d8c22d74776bf0a39c37a6).
+- Copyright (c) 2026 Carlos Lopez. The [original MIT license](third_party/renofx/LICENSE)
+  ships as `NR-Nexus/licenses/RenoFX/LICENSE`.
+- The conversion and local analysis shaders in [shaders/hdr](shaders/hdr)
+  adapt the Yf grading and C-infinity highlight expansion from
+  `Shaders/RenoFXHDRToolkit.fx`, its color and inverse tone mapping includes,
+  and the local highlight analysis from `RenoFXHAnS.fxh`.
+  NR Nexus runs the local filters as separable compute passes, reuses two
+  intermediate textures, and combines conversion, stroke protection and
+  HDR10 or scRGB encoding in the output pass.
+
 ## Integrated development and host compatibility
 
 The integration retains the source changes developed from the imported RC10
@@ -322,7 +335,7 @@ No third-party backend implementation was copied into these adapters.
 No standalone FSR 2 SDK source, shader bytecode, engine plug-in or game
 assets are bundled.
 
-### NVIDIA Maxine Video Frame Generation and Video Super Resolution
+### NVIDIA Maxine Video Frame Generation, Video Super Resolution and TrueHDR
 
 NR Nexus builds packaged with NVIDIA VFX include unmodified Windows x64
 components of NVIDIA Maxine VFX 1.3.0.0 from NVIDIA's official
@@ -332,14 +345,17 @@ includes `cudart64_12.dll`, `NVCVImage.dll`, `nvngxruntime.dll`,
 `NVVideoEffects.dll`, and `nvVFXVideoFrameGeneration.dll` under
 `NR-Nexus/nvidia-vfg/nvvfx/libs`. The VFG model weights are embedded in
 the `MODEL_WEIGHT` PE resource of `nvVFXVideoFrameGeneration.dll`.
-Video Super Resolution uses `NR-Nexus/nvngx_vsr.dll` version 1.8.3.0 from
-the same wheel. These components are distributed only as part of NR Nexus
-and remain subject to NVIDIA's own terms.
+The same wheel supplies `NR-Nexus/nvngx_vsr.dll` version 1.8.3.0 for Video Super
+Resolution and `NR-Nexus/nvngx_truehdr.dll` version 1.2.3.0 for NVIDIA TrueHDR.
+NR Nexus uses these NGX features directly. The unmodified binaries are distributed
+only as part of NR Nexus under NVIDIA's own terms.
 
 The five original documents from the wheel are retained under
-`licenses/temporal/NVIDIA-VFG/`. They include the NVIDIA Software License
-Agreement, Product-Specific Terms for NVIDIA AI Products, NVIDIA Open Model
-License Agreements, `THIRD_PARTY.md`, and `ThirdPartyLicenses_VFX_SDK.txt`.
+`NR-Nexus/licenses/temporal/NVIDIA-VFG/`. They include the NVIDIA Software License
+Agreement, [Product-Specific Terms for NVIDIA AI Products](https://www.nvidia.com/content/dam/en-zz/Solutions/license-agreements/enterprise-software/product-specific-terms-for-nvidia-ai-products-5may2025.pdf),
+[NVIDIA Open Model License Agreement](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/),
+`THIRD_PARTY.md`, and `ThirdPartyLicenses_VFX_SDK.txt`. The accompanying
+`Notice.txt` contains the attribution for models covered by that agreement.
 
 ### NVIDIA DLSS Super Resolution runtime for DLSS SR and Nexus DLAA
 

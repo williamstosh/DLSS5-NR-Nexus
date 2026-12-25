@@ -60,6 +60,7 @@ struct DirectSubmission {
   Microsoft::WRL::ComPtr<ID3D12Fence> fence;
   uint64_t pending = 0;
   uint64_t previous = 0;
+  bool hdr_upgrade = false;
 
   void Submitted(ID3D12Fence* producer, uint64_t value) noexcept {
     if (fence.Get() != producer) {
@@ -109,6 +110,14 @@ struct DirectWindow {
   }
 };
 
+inline temporal_backend::WindowResult DirectCreationFailure(const DirectSubmission* submission, HRESULT result) noexcept {
+  // Only a rejected upgrade may retry the original SDR frontend.
+  if (submission && submission->hdr_upgrade && temporal_backend::IsUnsupportedHdrOutput(result)) {
+    return temporal_backend::WindowResult::INVALID_INPUT;
+  }
+  return temporal_backend::WindowResult::FAILED;
+}
+
 // A regular hardware swap chain remains the sole owner when FG is off.
 // Frontends share their dirty-region, resize, retry and retirement logic.
 inline constexpr temporal_backend::WindowFunctionsDx12 kDirectWindowFunctions{
@@ -121,13 +130,15 @@ inline constexpr temporal_backend::WindowFunctionsDx12 kDirectWindowFunctions{
       Microsoft::WRL::ComPtr<IDXGISwapChain1> native;
       const temporal_dxgi::InternalCreationScope scope(temporal_dxgi::internal_restrict_output);
       if (FAILED(info->factory->QueryInterface(IID_PPV_ARGS(&factory)))) return WindowResult::FAILED;
-      if (FAILED(factory->CreateSwapChainForHwnd(info->queue, info->window, info->description, info->fullscreen,
-              temporal_dxgi::internal_restrict_output, &native))) return WindowResult::FAILED;
+      auto* submission = static_cast<DirectSubmission*>(info->observer_context);
+      const auto created = factory->CreateSwapChainForHwnd(info->queue, info->window, info->description, info->fullscreen,
+                                                          temporal_dxgi::internal_restrict_output, &native);
+      if (FAILED(created)) return DirectCreationFailure(submission, created);
       std::unique_ptr<DirectWindow> direct(new (std::nothrow) DirectWindow());
       if (!direct || FAILED(native.As(&direct->chain))) return WindowResult::FAILED;
       direct->window = info->window;
       if (!(info->description->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
-        direct->output = static_cast<DirectSubmission*>(info->observer_context);
+        direct->output = submission;
       }
       direct->chain.CopyTo(output);
       *owner = direct.release();
@@ -310,21 +321,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
     auto* runtime = session_->ReadVideo(&status);
     if (!runtime) {
       if (!session_->Started() && status.result == Result::BUSY) {
-        // Bridge devices are private, even when the game's own API loaded
-        // another NGX Core. Never shut down a title's borrowed D3D12 session.
-        HMODULE core = nullptr;
-        if (api_ == sr::Api::DX12) {
-          core = GetModuleHandleW(L"_nvngx.dll");
-          if (!core) core = GetModuleHandleW(L"nvngx.dll");
-        }
-        session_->Start({.device = device_.Get(), .game_core = core, .owns_device_startup = !core,
-                         .application_data = AddonDirectory(),
-                         .identify_device = temporal_backend::client::NATIVE_DEVICE_IDENTITY,
-                         .may_initialize = (api_ != sr::Api::DX12 ? nullptr : +[] {
-                           return !GetModuleHandleW(L"_nvngx.dll") && !GetModuleHandleW(L"nvngx.dll");
-                         }),
-                         .keep_initialized_device = api_ == sr::Api::DX11,
-                         .initialize_if_missing = true, .owned_log = &sr::ReceiveNgxLog});
+        sr::video::StartSessionDx12(session_.get(), device_.Get(), AddonDirectory(), api_);
       }
       return status;
     }

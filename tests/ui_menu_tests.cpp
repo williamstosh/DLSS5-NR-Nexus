@@ -531,6 +531,46 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       check(video_defaults(), "malformed VSR keys never opt in and revert each invalid value to its default");
       std::puts("PASS NVIDIA VSR settings and game-specific preset scope");
     }
+    {
+      namespace hdr = renodx::addons::dlss5::hdr;
+      namespace presets = renodx::addons::dlss5::presets;
+      namespace adapter = runtime::preset_ui;
+      const auto defaults = [] {
+        return std::ranges::all_of(runtime::kHdrSettings, [](const auto* field) { return !field->Modified(); });
+      };
+      check(defaults() && !hdr::Requested(), "older configurations do not request HDR output");
+      const auto previous = runtime::profile_ui::Snapshot();
+      runtime::kSetHdrBackend.Commit(3.f);
+      runtime::kSetHdrOutput.Commit(2.f);
+      runtime::kSetHdrPeakNits.Commit(3200.f);
+      runtime::kSetHdrPaperWhite.Commit(240.f);
+      runtime::kSetHdrHighlights.Commit(92.f);
+      runtime::kSetHdrSaturation.Commit(115.f);
+      runtime::kSetHdrContrast.Commit(95.f);
+      runtime::kSetHdrHudProtection.Commit(85.f);
+      runtime::LoadConfiguration();
+      check(hdr::ReadSettings() == hdr::Settings{.backend = hdr::Backend::TRUEHDR, .peak_nits = 2000, .paper_white_nits = 240,
+                .highlights = 92, .saturation = 115, .contrast = 95, .hud_protection = 85}
+                && hdr::output == 2u && hdr::peak_nits == 3200u && runtime::kSetHdrPeakNits.Displayed() == 2000.f
+                && previous == runtime::profile_ui::Snapshot(),
+            "TrueHDR honors the model peak limit without changing the game's saved target or NR profile");
+      runtime::kSetHdrBackend.Commit(2.f);
+      runtime::kSetHdrBackend.Commit(4.f);
+      runtime::kSetHdrPeakNits.Commit(0.f);
+      check(hdr::ReadSettings().backend == hdr::Backend::HANS && runtime::kSetHdrPeakNits.Displayed() == 3200.f,
+            "switching back to RenoFX restores the saved target and rejects invalid controls");
+      check(adapter::PreviewValue(presets::FindRule("NRHdrBackend"), 2u) == ui::Tr("RenoFX + HAnS")
+                && adapter::PreviewValue(presets::FindRule("NRHdrOutput"), 2u) == ui::Tr("scRGB")
+                && adapter::PreviewValue(presets::FindRule("NRHdrOutput"), 0u) == "0"
+                && adapter::PreviewValue(presets::FindRule("NRHdrPeakNits"), 3200u) == "3200 nit"
+                && adapter::PreviewValue(presets::FindRule("NRHdrHighlights"), 92u) == "92%",
+            "HDR previews name the format and backend and leave invalid values visible");
+      load_theme_case((section + "UiTheme=cyber_neon\nNRHdrBackend=3x\nNRHdrOutput=0\nNRHdrPeakNits=4001\n"
+                         "NRHdrPaperWhite=79\nNRHdrHighlights=100.1\nNRHdrSaturation=201\n"
+                         "NRHdrContrast=-1\nNRHdrHudProtection=101\n").c_str(), ui::ThemeId::CYBER_NEON);
+      check(defaults() && !hdr::Requested(), "invalid HDR preferences revert individually and never opt in");
+      std::puts("PASS SDR to HDR settings, model limits and preset previews");
+    }
     // Off and On build the same production loader and request mapping. These
     // assertions cover what is forwarded, not whether a vendor adopted it.
     {
@@ -2070,6 +2110,7 @@ int main() {
     reshade::api::effect_runtime* overlay_runtime_fixture = nullptr;
     ui::MonitorState synthetic_monitor_state;
     bool synthetic_monitor_standalone = false;
+    bool synthetic_monitor_independent = false;
     float synthetic_monitor_summary_width = 0.f;
     const auto check_summary_alignment = [&](const ImGuiWindow* window, const ui::StatusSummaryFields& fields) {
       const auto find_text = [&](std::string_view value) -> const TextItem* {
@@ -2234,11 +2275,15 @@ int main() {
           synthetic_monitor_state.open = !synthetic_monitor_state.open;
         }
         snapshot_regions.insert_or_assign("status_summary", ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
-        if (io.DisplaySize.x >= 1200.f && synthetic_monitor_state.open && !synthetic_monitor_state.geometry.valid) {
+        // The full-screen fixture would otherwise cover the editable monitor
+        // because independent windows use NoFocusOnAppearing.
+        if (io.DisplaySize.x >= 1200.f && synthetic_monitor_state.open && !synthetic_monitor_standalone
+            && (!synthetic_monitor_state.geometry.valid
+                || (synthetic_monitor_independent && !synthetic_monitor_state.layout_initialized))) {
           ImGui::SetNextWindowFocus();
         }
         ui::DrawRuntimeMonitor(*monitor_fixture, &synthetic_monitor_state, nullptr,
-            !synthetic_monitor_standalone, synthetic_monitor_standalone || synthetic_monitor_summary_width > 0.f);
+            !synthetic_monitor_standalone, synthetic_monitor_independent);
         ImGui::TextWrapped("Synthetic window evidence fixture; no game execution, internal network or GPU performance claim.");
         runtime::DrawModernLayout(nullptr, renodx::addons::dlss5::ComputeNrVerdict(runtime::CollectFunnelInputs()), monitor_fixture->card);
         ImGui::EndChild();

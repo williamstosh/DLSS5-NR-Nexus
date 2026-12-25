@@ -264,6 +264,18 @@ inline void CheckDelivery(d3d12_test::Gpu* gpu) {
 
   {
     runtime::video::DirectSubmission output_queue;
+    const runtime::video::DirectSubmission upgrade{.hdr_upgrade = true};
+    using runtime::video::DirectCreationFailure;
+    using backend::WindowResult;
+    for (const auto result : {DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_INVALID_CALL, E_INVALIDARG, E_NOTIMPL}) {
+      Check(DirectCreationFailure(&upgrade, result) == WindowResult::INVALID_INPUT
+                && DirectCreationFailure(&output_queue, result) == WindowResult::FAILED
+                && DirectCreationFailure(nullptr, result) == WindowResult::FAILED,
+            "a rejected HDR upgrade alone can retry the existing SDR path");
+    }
+    for (const auto result : {DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_RESET, E_OUTOFMEMORY, E_FAIL}) {
+      Check(DirectCreationFailure(&upgrade, result) == WindowResult::FAILED, "preserve fatal output failures");
+    }
     output_queue.Submitted(gpu->fence.Get(), 1);
     Check(!output_queue.Presented(S_OK, 0, true), "the first copy can overlap the next simulation");
     output_queue.Submitted(gpu->fence.Get(), 3);

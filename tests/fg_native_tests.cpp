@@ -945,7 +945,9 @@ void PublishOriginalFgRuntimeMock() {
 #endif
 
 #include "late_bridge_present_cases.hpp"
+#include "hdr_vk_cases.hpp"
 #include "video_color_cases.hpp"
+#include "hdr_parity_cases.hpp"
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
 #include "sr_runtime_dx12_cases.hpp"
 #endif
@@ -1410,6 +1412,7 @@ int main(int argc, char** argv) {
         insufficient.ReservePresentationQueues(families, sdk.Queues());
         Check(insufficient.acquire_index == UINT32_MAX && insufficient.present_index == UINT32_MAX
                   && insufficient.queues[0].queueCount == 1, "Vulkan native SDK does not share an application queue");
+        hdr_vk_cases::Run(info, families);
 
         backend::vulkan::Source source{.extent = {1920, 1080}, .source_epoch = 4, .source_sequence = 23};
         backend::vulkan::EstimateReceipt guides{.dx12 = {.source_generation = 4, .source_sequence = 23,
@@ -1893,10 +1896,11 @@ int main(int argc, char** argv) {
     return run_edit_reuse_case(RunNativePresentDecisionTest);
   }
   const bool video_only = argc == 2 && std::strcmp(argv[1], "--video-sr") == 0;
+  const bool hdr_only = argc == 2 && std::strcmp(argv[1], "--sdr-hdr") == 0;
   const bool trace_metadata_only = argc == 2 && std::strcmp(argv[1], "--trace-metadata") == 0;
   const bool hardware = argc == 2 && std::strcmp(argv[1], "--native-full-hardware") == 0;
   const bool software = argc == 2 && std::strcmp(argv[1], "--native-full") == 0;
-  if (argc != 1 && !trace_metadata_only && !video_only && !hardware && !software) {
+  if (argc != 1 && !trace_metadata_only && !video_only && !hdr_only && !hardware && !software) {
     std::cerr << "FAIL unavailable or unrecognized FG test case: " << argv[1] << '\n';
     return 1;
   }
@@ -1962,20 +1966,28 @@ int main(int argc, char** argv) {
     model_gpu = &gpu;
     ComPtr<ID3D12InfoQueue> info;
     if (debug_available) Check(SUCCEEDED(gpu.device.As(&info)), "debug info queue");
-    if (video_only) {
-      video_color_cases::Run(&gpu);
-      video_color_cases::CheckDelivery(&gpu);
+    if (video_only || hdr_only) {
+      if (hdr_only) {
+        hdr_parity_cases::Run(&gpu);
+      } else {
+        video_color_cases::Run(&gpu);
+        video_color_cases::CheckDelivery(&gpu);
+      }
       if (info) {
         for (UINT64 i = 0; i < info->GetNumStoredMessagesAllowedByRetrievalFilter(); ++i) {
           SIZE_T size = 0;
           info->GetMessage(i, nullptr, &size);
           std::vector<uint8_t> bytes(size);
           auto* message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
-          Check(SUCCEEDED(info->GetMessage(i, message, &size)), "read VSR debug layer message");
+          Check(SUCCEEDED(info->GetMessage(i, message, &size)), "read output debug layer message");
           if (message->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) throw std::runtime_error(message->pDescription);
         }
       }
-      std::cout << "PASS NVIDIA VSR color and delivery evidence=WARP+MOCK\n";
+      if (hdr_only) {
+        std::cout << "PASS case=sdr-hdr evidence=WARP+MOCK\n";
+      } else {
+        std::cout << "PASS NVIDIA VSR color and delivery evidence=WARP+MOCK\n";
+      }
       return 0;
     }
     // ID3D12GraphicsCommandList::ResourceBarrier, SDK vtable slot 26.

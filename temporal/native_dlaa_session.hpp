@@ -50,6 +50,7 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
   HMODULE retained_game_core_ = nullptr;
   Status status_{.result = Result::BUSY, .reason = "official_sr_preparing"};
   std::optional<Status> video_status_;
+  std::optional<Status> true_hdr_status_;
   std::atomic<const char*> startup_progress_{"official_sr_preparing"};
   bool started_ = false;
   bool retired_ = false;
@@ -69,10 +70,16 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
     if (retained_image != nullptr) FreeLibrary(retained_image);
   }
 
-  RuntimeDx12* ReadFeature(Status* status, bool video) noexcept {
+  RuntimeDx12* ReadFeature(Status* status, NVSDK_NGX_Feature feature) noexcept {
     std::unique_lock lock(mutex_, std::try_to_lock);
     if (!lock.owns_lock()) return nullptr;
-    const auto& selected = (video && video_status_ ? *video_status_ : status_);
+    auto selected = status_;
+    if (feature == NVSDK_NGX_Feature_Reserved16 && video_status_) {
+      selected = *video_status_;
+    }
+    if (feature == NVSDK_NGX_Feature_Reserved14 && true_hdr_status_) {
+      selected = *true_hdr_status_;
+    }
     if (status != nullptr) {
       *status = selected;
       if (started_ && status->result == Result::BUSY) {
@@ -137,6 +144,7 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
         HMODULE retained_core = nullptr;
         Status status{.result = Result::FAILED, .reason = "official_sr_initialization_failed"};
         std::optional<Status> video_status;
+        std::optional<Status> true_hdr_status;
         try {
           const auto sdk = ApiDx12::Sdk();
           auto api = sdk;
@@ -166,7 +174,8 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
                                                : SessionOwnership::BORROW_INITIALIZED_DEVICE),
                  .identify_device = identify, .may_initialize = may_initialize,
                  .startup_progress = &session->startup_progress_, .keep_initialized_device = keep_initialized_device,
-                 .initialize_if_missing = (initialize_if_missing ? &sdk : nullptr), .video_status = &video_status},
+                 .initialize_if_missing = (initialize_if_missing ? &sdk : nullptr), .video_status = &video_status,
+                 .true_hdr_status = &true_hdr_status},
                 &opened);
           } else if (core != nullptr) {
             status = {.result = Result::UNSUPPORTED, .reason = "game_sr_session_unavailable"};
@@ -181,6 +190,7 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
             if (session->runtime_ != nullptr) session->retained_game_core_ = std::exchange(retained_core, nullptr);
             session->status_ = status;
             session->video_status_ = video_status;
+            session->true_hdr_status_ = true_hdr_status;
             if (status.result == Result::BUSY) session->started_ = false;
           }
         }
@@ -201,8 +211,9 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
   }
 
   // Keep this shared session until that output's NGX/resources really retire.
-  RuntimeDx12* Read(Status* status) noexcept { return ReadFeature(status, false); }
-  RuntimeDx12* ReadVideo(Status* status) noexcept { return ReadFeature(status, true); }
+  RuntimeDx12* Read(Status* status) noexcept { return ReadFeature(status, NVSDK_NGX_Feature_SuperSampling); }
+  RuntimeDx12* ReadVideo(Status* status) noexcept { return ReadFeature(status, NVSDK_NGX_Feature_Reserved16); }
+  RuntimeDx12* ReadTrueHdr(Status* status) noexcept { return ReadFeature(status, NVSDK_NGX_Feature_Reserved14); }
 
   // Call only after all retained output references have been released.
   void Retire() {

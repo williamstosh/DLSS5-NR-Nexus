@@ -16,6 +16,10 @@ inline constexpr uint32_t WINDOW_ABI_VERSION = 5;
 // Only the two frontend creation records grow. A v5 companion rejects the
 // extended request before it can mistake a low-resolution buffer for output.
 inline constexpr uint32_t VIDEO_FRONTEND_ABI_VERSION = 6;
+// v7 appends a separate presentation transform. It can be used with or
+// without the v6 video filter and never changes the application's encoding.
+inline constexpr uint32_t HDR_FRONTEND_ABI_VERSION = 7;
+inline constexpr GUID HDR_OUTPUT_DXGI{0x518e148e, 0x77c0, 0x463d, {0xbf, 0xf7, 0x1a, 0x06, 0x28, 0x9e, 0xa9, 0xac}};
 inline constexpr wchar_t INDEPENDENT_FFX_DX12_DLL[] = L"nexus-ffx-dx12.dll";
 inline constexpr GUID VIDEO_OUTPUT_DXGI{0x674d7c35, 0x24b7, 0x4238, {0x8b, 0x41, 0x9d, 0x62, 0x7d, 0x2a, 0xb7, 0x78}};
 
@@ -98,13 +102,84 @@ struct VideoOutputDx12 {
   virtual void RetireBuffers() noexcept = 0;
 };
 
+struct HdrTargetDx12 {
+  DXGI_FORMAT format = DXGI_FORMAT_R10G10B10A2_UNORM;
+  DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+};
+
+inline bool IsUnsupportedHdrOutput(HRESULT result) noexcept {
+  return result == DXGI_ERROR_UNSUPPORTED || result == DXGI_ERROR_INVALID_CALL
+         || result == E_INVALIDARG || result == E_NOTIMPL;
+}
+
+inline HRESULT CheckHdrOutput(IDXGISwapChain4* physical, HdrTargetDx12 target) noexcept {
+  const bool pq = target.format == DXGI_FORMAT_R10G10B10A2_UNORM
+                  && target.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+  const bool linear = target.format == DXGI_FORMAT_R16G16B16A16_FLOAT
+                      && target.color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+  if (!physical || (!pq && !linear)) return E_INVALIDARG;
+  DXGI_SWAP_CHAIN_DESC1 desc{};
+  if (const auto result = physical->GetDesc1(&desc); FAILED(result)) return result;
+  if (desc.Format != target.format || !(desc.BufferUsage & DXGI_USAGE_RENDER_TARGET_OUTPUT)) {
+    return DXGI_ERROR_UNSUPPORTED;
+  }
+  UINT support = 0;
+  if (const auto result = physical->CheckColorSpaceSupport(target.color_space, &support); FAILED(result)) return result;
+  return ((support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) ? S_OK : DXGI_ERROR_UNSUPPORTED);
+}
+
+struct HdrEdit {
+  float peak_nits = 1000.f;
+  bool reset = false;
+};
+
+inline bool SupportsHdrSource(DXGI_COLOR_SPACE_TYPE space) noexcept {
+  return space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 || space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+         || space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+}
+
+// The application asks about the virtual surface. The physical one may
+// support just its selected encoding, e.g. scRGB on an FP16 swap chain.
+inline HRESULT CheckHdrSourceSupport(IDXGISwapChain4* physical, HdrTargetDx12 target,
+                                     DXGI_COLOR_SPACE_TYPE space, UINT* flags) noexcept {
+  if (!flags) return E_INVALIDARG;
+  *flags = 0;
+  if (!SupportsHdrSource(space)) return S_OK;
+  UINT available = 0;
+  const auto result = physical->CheckColorSpaceSupport(target.color_space, &available);
+  if (SUCCEEDED(result)) *flags = available & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT;
+  return result;
+}
+
+inline HRESULT ValidateHdrMetadata(DXGI_HDR_METADATA_TYPE type, UINT size, const void* data) noexcept {
+  if (type == DXGI_HDR_METADATA_TYPE_NONE && size == 0) return S_OK;
+  if (type == DXGI_HDR_METADATA_TYPE_HDR10 && size == sizeof(DXGI_HDR_METADATA_HDR10) && data) return S_OK;
+  return E_INVALIDARG;
+}
+
+// The frontend owns the physical format, DXGI signalling and fences. Record
+// consumes the complete application image after any video filtering. A
+// physical RTV or a stable base owned by the slot enters and leaves in COMMON.
+// Submitted, Presented and RetireBuffers follow the video contract above.
+struct HdrOutputDx12 {
+  virtual ULONG AddRef() noexcept = 0;
+  virtual ULONG Release() noexcept = 0;
+  virtual HdrTargetDx12 Target() const noexcept = 0;
+  virtual HRESULT Record(const VideoFrameDx12& frame, HdrEdit* edit) noexcept = 0;
+  virtual void Submitted(ID3D12Fence* fence, uint64_t value) noexcept = 0;
+  virtual void Presented(HRESULT result) noexcept = 0;
+  virtual void RetireBuffers() noexcept = 0;
+};
+
 inline HRESULT AllocateVideoColor(ID3D12Device* device, VideoExtent size, DXGI_FORMAT format,
-                                  ID3D12Resource** output) noexcept {
+                                  ID3D12Resource** output,
+                                  D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                                                               | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) noexcept {
   const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
   const D3D12_RESOURCE_DESC texture{
       .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = size.width, .Height = size.height,
       .DepthOrArraySize = 1, .MipLevels = 1, .Format = format, .SampleDesc = {1, 0},
-      .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+      .Flags = flags};
   return device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture, D3D12_RESOURCE_STATE_COMMON,
                                           nullptr, IID_PPV_ARGS(output));
 }
@@ -541,6 +616,7 @@ struct CreateFrontendDx11 {
   CreateWindowDx12 window;
   Dx11Callbacks callbacks;
   VideoOutputDx12* video = nullptr;
+  HdrOutputDx12* hdr = nullptr;
 };
 
 using CreateFrontendDx11Fn = WindowResult (*)(const CreateFrontendDx11*, void**, IDXGISwapChain4**) noexcept;

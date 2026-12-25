@@ -272,19 +272,19 @@ inline presets::Document DefaultsDocument(int target) {
     if (key == "EnableHooks" || key == "DX11Source" || key == "ForeignNr"
         || key == "NRSdrBlackRestore") continue;
     const auto* setting = FindSetting(key);
-    // SR routing belongs to the Quality page but remains game-specific
+    // SR routing and HDR output belong to Quality but remain game-specific
     // across NR profile changes and imports without compatibility settings.
-    const bool sr_setting = IsDlssSrSetting(key);
+    const bool game_quality = IsDlssSrSetting(key) || IsHdrSetting(key);
     bool owned = false;
     if (target == 0) {
-      owned = rule.category == presets::FieldRule::QUALITY || key == "NeuralUplift" || sr_setting;
+      owned = rule.category == presets::FieldRule::QUALITY || key == "NeuralUplift" || game_quality;
     } else if (target == 1) {
       owned = rule.category == presets::FieldRule::MULTIPASS;
     } else if (target == 2) {
       const bool runtime_policy = key == "NRMaxWorksets" || key == "NRWorksetFreePolicy"
           || key == "NRDisableRelease" || key == "NRShutdownQuiesce" || key == "NRVkStateRestore"
           || key == "DedupeMode" || key == "ListStateMode";
-      owned = !runtime_policy && !sr_setting && !ui::independent_fg_panel::OwnsSetting(key) && key != "NeuralUplift"
+      owned = !runtime_policy && !game_quality && !ui::independent_fg_panel::OwnsSetting(key) && key != "NeuralUplift"
           && (rule.category == presets::FieldRule::COMPATIBILITY
           || (rule.category == presets::FieldRule::GENERAL && std::string_view(rule.group) != "Diagnostics"));
     } else if (target == 4) {
@@ -1269,6 +1269,13 @@ inline std::string PreviewValue(const presets::FieldRule* rule, const Json& valu
         && ValidateValue(*rule, value)) {
       const auto number = value.get<uint32_t>();
       if (key == kSetVideoSrMode.key) return ui::Tr(kVideoSrModes[number]);
+      return std::to_string(number) + "%";
+    }
+    if (IsHdrSetting(key) && ValidateValue(*rule, value)) {
+      const auto number = value.get<uint32_t>();
+      if (key == kSetHdrBackend.key) return ui::Tr(kHdrBackends[number]);
+      if (key == kSetHdrOutput.key) return ui::Tr(kHdrOutputs[number - 1]);
+      if (key == kSetHdrPeakNits.key || key == kSetHdrPaperWhite.key) return std::to_string(number) + " nit";
       return std::to_string(number) + "%";
     }
     if ((key == kSetDlssSrQuality.key || IsDlssSrRatioValue(key)) && ValidateValue(*rule, value)) {

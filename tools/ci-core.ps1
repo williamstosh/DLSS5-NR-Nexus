@@ -29,6 +29,7 @@ $explicitOffSuites = $srSuites + @('fg-native','look-motion-ring','adaptive-reso
 $independentCases = [ordered]@{
     'native-prefg-resolution'='^PASS native-prefg-resolution hardware=0 steady_pairs_observed='
     'present-chain'='^PASS B1 WARP format=DXGI_FORMAT_R8G8B8A8_UNORM source_input='
+    'sdr-hdr'='^PASS case=sdr-hdr evidence=WARP\+MOCK$'
     'adaptive-status'='^PASS case=adaptive-status evidence=MOCK$'
     'output-framerate-registration'='^PASS case=output-framerate-registration evidence=WARP\+MOCK dev=0$'
     'output-framerate-sdk'='^PASS output SDK callback ownership and count provenance evidence=MOCK$'

@@ -102,6 +102,23 @@ Quality excludes these six overrides; Quality + Multi-Pass exports enabled passe
 
 ## 完整备份分类
 
+### SDR to HDR / SDR 转 HDR
+
+Full backups include the game's HDR settings. Select compatibility settings on import to apply them. Resetting the Quality page restores their defaults. Switching NR profiles leaves them unchanged. Restart the game after first enabling conversion or changing the output format. TrueHDR limits the target to 2000 nits while preserving the saved peak for RenoFX.
+
+SDR 转 HDR 按游戏保存，归入完整备份的兼容项。导入时需勾选兼容设置才会应用。重置画质页会恢复默认值，切换 NR 方案不改变转换设置。首次启用或更改输出格式后，需重启游戏。TrueHDR 最高按 2000 尼特处理，保留 RenoFX 所用的峰值设置。
+
+| Key / 键 | Stored integer / 存储整数 |
+| --- | --- |
+| `NRHdrBackend` | 0 Off / 关闭, 1 RenoFX, 2 RenoFX + HAnS, 3 NVIDIA TrueHDR |
+| `NRHdrOutput` | 1 HDR10, 2 scRGB |
+| `NRHdrPeakNits` | 400–4000 nits / 尼特 |
+| `NRHdrPaperWhite` | 80–400 nits / 尼特 |
+| `NRHdrHighlights`, `NRHdrHudProtection` | 0–100% |
+| `NRHdrSaturation`, `NRHdrContrast` | 0–200% |
+
+### 其他字段
+
 注册表内的兼容项归 `COMPATIBILITY`：除上述四个画质字段外的 Hook/Present 策略、HDR codec／来源编码／白点／传递模式／归一化、Depth/MVec、chained history。其逐键范围以规则表及 [生产 loader](../dlssnr.hpp) 为准。`GENERAL` 包含 `NeuralUplift`、两个快捷键、截图格式／来源／布局／JPEG 质量／大小限制，以及 `NRGpuTimers`、`NRCostMeter`。
 
 以下为 `LoadConfiguration` 在 Setting registry 之外读取的完整清单；不因缺少 `Setting` 而静默当作普通 float：

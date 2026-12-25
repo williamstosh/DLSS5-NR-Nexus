@@ -561,6 +561,44 @@ XeFG 的 PresentId、输出事件及 DXGI／DxgKrnl 显示记录。上方 WARP �
 成功文件要求精确 GPU 围栏完成且 Present 返回 S_OK。屏幕可见性、插帧和性能需另行测量。
 原始文件随本轮游戏测试产物统一收尾，性能测量期间不要发起采集。
 
+**SDR 转 HDR 底帧与亮度统计**。DEV 使用相同的进程身份参数和设置提交入口。
+`set NRHdrBackend 0|1|2|3` 依次选择关闭、RenoFX、RenoFX + HAnS、TrueHDR，
+`set NRHdrOutput 1|2` 请求 HDR10 或 scRGB。可用 `client.set("NRHdrPeakNits", 1000)`
+等命令逐项提交。切换后读取 `client.sr_output_marker("hdr_status")`，
+对照 `settings` 请求值和 `hdr` 运行状态。核对 `state`、`backend`、`shader_mode`、
+`output` 和 `accepted`，待目标模式有新接受帧再采样。更改输出编码可能需要重建交换链。
+已升级的交换链热切到关闭时按参考白映射，保持原有 HDR 信号。原始 SDR 像素见该帧的 `input`。
+测试原生 SDR 送显时先关闭转换再创建交换链，此时不会触发 HDR 底帧采集。
+保留 `reason` 以区分原生／外部 HDR、准备中和实际回退。
+`gpu_ms` 未测时为 null，`scratch_bytes` 仅计处理阶段记录的工作纹理。
+
+| DEV 命令 | 用途 |
+| --- | --- |
+| `sr-output-marker hdr_status` | 查询上述状态及最近一次 HDR 采集回执 |
+| `sr-output-marker hdr_measure "<本轮目录>"` | 单帧全图统计，仅保存 `metadata.json`，用于间隔采样 |
+| `sr-output-marker hdr_capture "<本轮目录>"` | 额外保存按行紧排的 `input.raw` 和 `output.raw`，用于少量同帧复核 |
+
+传入本轮 D 盘项目 `tmp/` 下已存在的绝对目录。Python 对应
+`client.sr_output_marker("hdr_measure", output_directory=str(run_directory))`，也可将动作改为 `hdr_capture`。
+HDR 和 VSR 一次只允许一项采集。按回执的 `capture.capture_id` 轮询 `hdr_status` 中的 `capture`，
+仅在 `status=saved` 时使用 `directory`。30 秒内没有对应底帧或接受回执时检查 `reason`。
+采集会产生两次纹理回读，正式性能采样期间不要发起。原图随本轮受保护产物收尾。
+
+`nr-nexus-hdr-pair-v1` 的 `input` 是进入 HDR 阶段的底帧，`output` 是交给补帧或送显前的底帧。
+按各自的 `format`、`color_space`（DXGI 枚举）、`width`、`height` 和 `row_bytes` 解码。
+`stats` 按线性 Y 计算 `min_y_nits`、`mean_y_nits`、`peak_y_nits`，
+另计 BT.2020 最大单通道、低于 0.01 nit、超参考白、非有限值及超色域像素。
+超 BT.709／BT.2020 使用对应线性 RGB 的负通道，忽略 0.005 nit 或该像素 BT.2020
+最高通道的 0.5% 之内的误差。SDR 按 sRGB 曲线和设定的参考白估算，PQ 按 ST 2084，
+scRGB 按 1.0 对应 80 nit。没有有效像素时不报告 Y。核对帧内 `model` 和对应的配置快照。
+仅在本次 GPU 围栏完成且 Present 返回 S_OK 后保存，`recorded_qpc` 和 `presented_qpc`
+是 CPU 事件时间。生成帧、屏幕可见性、面板亮度及端到端延迟另行取证。
+
+离线回归使用 `tools/run-tests.ps1 -Suite dev-control`，以及
+`tools/run-tests.ps1 -Suite fg-native -DevControlMode On -NativeCase fg-consumer-capture -SoftwareOnly`。
+后者的 HDR 配对用例使用 WARP 纹理、GPU 围栏和真实导出线程，模型与 Present 回执由测试模拟。
+本机采集目录检查不通过时明确跳过配对用例。
+
 普通DEV另有一次性`fg_consumer_capture`：`action=arm`要求当前NR开启、native FG环境和Upscaled入口，
 提供绝对`output_directory`、1–80位ASCII字母数字／下划线／连字符的`capture_id`及`roi={x,y,width,height}`（最多256×192）；`action=status`读取终态。
 它在真实NGX调用前捕获typed主颜色（优先HUDLess），返回后捕获typed `OutputInterpolated`，两者独立记录格式和尺寸。

@@ -765,13 +765,14 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       : api == reshade::api::device_api::d3d12 ? module->owns_frontend12 : module->owns_frontend11);
   const bool has_frontend = owns != nullptr && owns(frontend);
   const bool video_output = has_frontend && video::Attached(frontend);
+  const bool hdr_enabled = has_frontend && hdr_output::Attached(frontend);
   const bool video_guides = video_output && video::UsesGuides();
   uint32_t installed_engine = UINT32_MAX;
   UINT installed_size = sizeof(installed_engine);
   if (has_frontend && (FAILED(frontend->GetPrivateData(kIndependentFrontendEngine, &installed_size, &installed_engine))
       || installed_size != sizeof(installed_engine) || installed_engine > kDlssMfgEngine)) installed_engine = UINT32_MAX;
-  // Direct video uses the same source frontend but has no FG provider.
-  const bool own_window = has_frontend && (!video_output || installed_engine != UINT32_MAX);
+  // A presentation transform alone does not own an FG stream.
+  const bool own_window = has_frontend && (!(video_output || hdr_enabled) || installed_engine != UINT32_MAX);
   const auto installed_choice = InstalledMfgChoice(frontend, installed_engine);
   const auto retired_trial = own_window && (installed_engine == 1 || installed_engine == kNvidiaVfgEngine)
       && pending_fg_startup_algorithm.load(std::memory_order_acquire) != UINT32_MAX
@@ -1118,6 +1119,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.temporal_provider_consumer = provider_consumer;
     stream.temporal_frontend = (stream.temporal_fg_owner ? reinterpret_cast<uintptr_t>(frontend) : 0);
     stream.temporal_video_input = video_output ? temporal_backend::VideoExtent{width, height} : temporal_backend::VideoExtent{};
+    stream.temporal_hdr_output = hdr_enabled;
     stream.temporal_vfg_source = {};
     if ((!vfg_window || !stream.temporal_fg_owner) && stream.temporal_vfg_status.has_value()) {
       stream.temporal_vfg_status.reset();
@@ -3548,9 +3550,9 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     const auto& standalone = state.standalone_guides;
     const auto& input = state.native_input;
     const bool converted = input.Matches(actual_owner, frame->source_epoch, frame->source_sequence);
-    // Video SR processed the complete frame. Even at 1:1, the game's
-    // separate color layers no longer match it. Keep motion and depth.
-    if (converted && !raster.width) {
+    // The game's SDR layers no longer match a transformed complete frame,
+    // even at 1:1 or with the same 10-bit format. Keep motion and depth.
+    if (converted && !raster.width && !state.temporal_hdr_output) {
       // A mismatched optional layer would invalidate the complete SDK
       // submission, including an otherwise valid native motion/depth pair.
       const auto use = [&](const native_fg_input::Image& image, auto* resource) {
@@ -4141,7 +4143,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
             ? host.Recreate(factory, queue, window, description, fullscreen, restrict_output, &proxy)
             : host.Create(directory_, factory, queue, window, description, fullscreen, restrict_output, &proxy,
                   report, std::move(game), recording.Get(), allow_game_ ? &fg::native_options::PrepareOutputReflex : nullptr,
-                  sr::video::Requested() ? directory_.parent_path() : std::filesystem::path{}, maximum,
+                  (sr::video::Requested() || hdr::Requested()) ? directory_.parent_path() : std::filesystem::path{}, maximum,
                   &fg::native_options::PrepareStreamlineSettings, initial.get());
         if (initial && initial->excluded == InitialXeSSAdmission::Reason::NONE) {
           initial_admission.reset();
@@ -4977,7 +4979,9 @@ inline HRESULT CreateIndependentDxgiRoute(
   if (initial && engine != kDlssMfgEngine && !initial->independent_matches) return S_FALSE;
   const bool independent = legacy ? EffectiveIndependentFgEnabled() : IndependentFgEnabledForEngine(engine);
   const bool use_video = sr::video::Requested();
-  const bool direct_video = use_video && !independent;
+  const bool use_hdr = hdr::Requested() && !request->description->Stereo
+      && !(request->description->Flags & (DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED | DXGI_SWAP_CHAIN_FLAG_RESTRICTED_CONTENT));
+  const bool direct_output = (use_video || use_hdr) && !independent;
   const bool dlss_mfg = independent && engine == kDlssMfgEngine;
   const auto dlss_model = legacy ? 1u : dlss_mfg_startup.load(std::memory_order_acquire).model;
   const bool native_dlss = dlss_mfg && dlss_model == 0;
@@ -4990,11 +4994,11 @@ inline HRESULT CreateIndependentDxgiRoute(
   const auto game_sl = (dlss_mfg && !use_vfg && fg::input::route.Selected() == fg::input::Source::DLSS_G
       ? sl_game::Lookup(sl_game::INTERPOSER) : nullptr);
   const auto report = [&](const char* outcome, const std::filesystem::path& provider = {}, const char* match = nullptr) {
-    if (!guided && !dlss_mfg && !use_video) return;
+    if (!guided && !dlss_mfg && !use_video && !use_hdr) return;
     GuardHook([&] {
       const auto& description = *request->description;
       std::ostringstream message;
-      message << (dlss_mfg ? "DLSS MFG" : guided ? "Independent XeFG" : "VSR")
+      message << (dlss_mfg ? "DLSS MFG" : guided ? "Independent XeFG" : use_video ? "VSR" : "SDR to HDR")
               << " startup: window=" << request->window << ' '
               << description.Width << 'x' << description.Height << " format=" << description.Format
               << " outcome=" << outcome;
@@ -5026,7 +5030,7 @@ inline HRESULT CreateIndependentDxgiRoute(
   };
   try {
     if (const auto route = route_retirement(RecheckStandaloneXeFGWindowRetirement(request->window)); route != S_OK) return route;
-    if (!independent && !use_video) return decline(Startup::NOT_REQUESTED);
+    if (!independent && !direct_output) return decline(Startup::NOT_REQUESTED);
     if (independent && !AllowsFgInput(fg::input::route.Selected())) return decline(Startup::UNSUPPORTED);
     if (dlss_mfg && !use_vfg && !window_mfg) return decline(Startup::UNSUPPORTED);
     if (window_mfg && independent_fg_startup_engine.load(std::memory_order_acquire) == kDlssMfgEngine
@@ -5169,7 +5173,7 @@ inline HRESULT CreateIndependentDxgiRoute(
       streamline.initial = initial;
       if (!std::filesystem::exists(streamline.directory / L"sl.interposer.dll")) return decline(Startup::MISSING_COMPONENTS);
     }
-    if (direct_video) {
+    if (direct_output) {
       if (fg::xefg::HasExternalReceiver(request->window)) return decline(Startup::EXTERNAL_PENDING);
       library = module->assets;
     } else if (use_vfg) {
@@ -5200,7 +5204,7 @@ inline HRESULT CreateIndependentDxgiRoute(
         return decline(Startup::MISSING_COMPONENTS);
       }
     }
-    const auto& functions = (direct_video ? video::kDirectWindowFunctions
+    const auto& functions = (direct_output ? video::kDirectWindowFunctions
         : window_mfg ? kDlssMfgFunctions : use_xefg ? kStandaloneXeFGWindowFunctions
         : use_vfg ? kStandaloneVfgWindowFunctions : module->window);
     if (functions.create == nullptr || functions.prepare == nullptr || functions.present == nullptr) {
@@ -5235,9 +5239,12 @@ inline HRESULT CreateIndependentDxgiRoute(
         }
       }
       auto filter = use_video ? video::MakeOutput(queue.Get(), sr::Api::DX12) : nullptr;
-      if (direct_video && !filter) return decline(Startup::UNSUPPORTED);
+      auto enhancement = (use_hdr && request->description->SampleDesc.Count == 1
+          ? hdr_output::MakeOutput(queue.Get(), sr::Api::DX12, request->window,
+          request->description->Format, window.color_space, use_xefg || dlss_mfg) : nullptr);
+      if (direct_output && !filter && !enhancement) return decline(Startup::UNSUPPORTED);
       temporal_dxgi::CreateFrontendDx12 create{
-          .abi_version = filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION,
+          .abi_version = enhancement ? HDR_FRONTEND_ABI_VERSION : filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION,
           .window = window, .functions = frontend_functions,
           .callbacks = {.prepare = +[](const temporal_dxgi::Dx12SourceFrame* source, WindowFrameDx12* frame, void*) noexcept {
             try {
@@ -5247,14 +5254,21 @@ inline HRESULT CreateIndependentDxgiRoute(
               return false;
             }
           }, .submitted = AfterIndependentWindowFrame<temporal_dxgi::Dx12SourceFrame>, .context = &temporal_callbacks_active},
-          .video = filter.Get()};
-      if (direct_video) {
+          .video = filter.Get(), .hdr = enhancement.Get()};
+      if (direct_output) {
         create.callbacks = {};
-        create.window.observer_context = filter->Direct();
+        create.window.observer_context = enhancement ? enhancement->Direct() : filter->Direct();
       }
       result = create_frontend12(&create, &owner, output);
+      if (enhancement && result == WindowResult::INVALID_INPUT && !owner && !*output && (independent || filter)) {
+        hdr_output::Declined(hdr::State::FAILED, "hdr_frontend_unsupported");
+        create.abi_version = (filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION);
+        create.hdr = nullptr;
+        if (direct_output) create.window.observer_context = filter->Direct();
+        result = create_frontend12(&create, &owner, output);
+      }
     } else {
-      if (!use_vfg && ((guided || frayxel || direct_video) ? module->create_configured_frontend11 == nullptr
+      if (!use_vfg && ((guided || frayxel || direct_output) ? module->create_configured_frontend11 == nullptr
                                                 : module->create_frontend11 == nullptr)) {
         return decline(Startup::MISSING_COMPONENTS);
       }
@@ -5269,8 +5283,11 @@ inline HRESULT CreateIndependentDxgiRoute(
           || !renodx::utils::directx::SameNativeObject(bridge.device11_base, device.Get())) return decline(Startup::FAILED);
       window.queue = bridge.queue;
       auto filter = use_video ? video::MakeOutput(bridge.queue, sr::Api::DX11) : nullptr;
-      if (direct_video && !filter) return decline(Startup::UNSUPPORTED);
-      CreateFrontendDx11 create{.abi_version = filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION,
+      auto enhancement = (use_hdr ? hdr_output::MakeOutput(bridge.queue, sr::Api::DX11, request->window,
+          request->description->Format, window.color_space, use_xefg || dlss_mfg) : nullptr);
+      if (direct_output && !filter && !enhancement) return decline(Startup::UNSUPPORTED);
+      CreateFrontendDx11 create{.abi_version = enhancement ? HDR_FRONTEND_ABI_VERSION
+                                                          : filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION,
                                       .application_device = bridge.device11_base,
                                       .application_context = bridge.context_native,
                                       .bridge_device = bridge.device12,
@@ -5281,10 +5298,10 @@ inline HRESULT CreateIndependentDxgiRoute(
                                                     },
                                                     .submitted = AfterIndependentWindowFrame<Dx11SourceFrame>,
                                                     .context = &temporal_callbacks_active},
-                                      .video = filter.Get()};
-      if (direct_video) {
+                                      .video = filter.Get(), .hdr = enhancement.Get()};
+      if (direct_output) {
         create.callbacks = {};
-        create.window.observer_context = filter->Direct();
+        create.window.observer_context = enhancement ? enhancement->Direct() : filter->Direct();
       }
       auto dx11_functions = functions;
       if (window_mfg) dx11_functions.create = &CreateStandaloneDlssMfg<false>;
@@ -5293,23 +5310,34 @@ inline HRESULT CreateIndependentDxgiRoute(
       } else if (use_xefg) {
         dx11_functions.create = xe_create.operator()<StandaloneXeFGHandoff::DX11_LEGACY>();
       }
-      if (use_vfg) {
-        const auto prepare_metadata = +[](const Dx11SourceFrame* source, WindowFrameDx12* frame,
-                                          Dx11PrepareReceipt* receipt, void*) noexcept {
-          try {
-            return PrepareIndependentWindow(source->application, source, frame, nullptr, receipt);
-          } catch (...) {
-            return false;
-          }
-        };
-        result = create_vfg_frontend11(&create, &dx11_functions, prepare_metadata, &owner, output);
-      } else if ((guided || frayxel) && module->create_configured_frontend_with_receipt11 != nullptr) {
-        result = module->create_configured_frontend_with_receipt11(&create, &dx11_functions, &PrepareIndependentDx11Frame,
-                                                                   &owner, output);
-      } else if (guided || frayxel || direct_video) {
-        result = module->create_configured_frontend11(&create, &dx11_functions, &owner, output);
-      } else {
-        result = module->create_frontend11(&create, &owner, output);
+      const auto open = [&] {
+        if (use_vfg) {
+          const auto prepare_metadata = +[](const Dx11SourceFrame* source, WindowFrameDx12* frame,
+                                            Dx11PrepareReceipt* receipt, void*) noexcept {
+            try {
+              return PrepareIndependentWindow(source->application, source, frame, nullptr, receipt);
+            } catch (...) {
+              return false;
+            }
+          };
+          return create_vfg_frontend11(&create, &dx11_functions, prepare_metadata, &owner, output);
+        }
+        if ((guided || frayxel) && module->create_configured_frontend_with_receipt11 != nullptr) {
+          return module->create_configured_frontend_with_receipt11(&create, &dx11_functions, &PrepareIndependentDx11Frame,
+                                                                     &owner, output);
+        }
+        if (guided || frayxel || direct_output) {
+          return module->create_configured_frontend11(&create, &dx11_functions, &owner, output);
+        }
+        return module->create_frontend11(&create, &owner, output);
+      };
+      result = open();
+      if (enhancement && result == WindowResult::INVALID_INPUT && !owner && !*output && (independent || filter)) {
+        hdr_output::Declined(hdr::State::FAILED, "hdr_frontend_unsupported");
+        create.abi_version = (filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION);
+        create.hdr = nullptr;
+        if (direct_output) create.window.observer_context = filter->Direct();
+        result = open();
       }
     }
     if (result != WindowResult::READY || *output == nullptr) {
@@ -5450,7 +5478,7 @@ inline HRESULT CreateIndependentDxgi(
 
 inline bool OnCreateTemporalDevice(reshade::api::device_api api, uint32_t&) {
   if (!hooks_enabled.load(std::memory_order_relaxed)) return false;
-  if ((independent_fg_enabled.load(std::memory_order_relaxed) != 0 || sr::video::Requested())
+  if ((independent_fg_enabled.load(std::memory_order_relaxed) != 0 || sr::video::Requested() || hdr::Requested())
       && (api == reshade::api::device_api::d3d12 || api == reshade::api::device_api::d3d11)
       && !bridge_creating_device) {
     GuardHook([] {

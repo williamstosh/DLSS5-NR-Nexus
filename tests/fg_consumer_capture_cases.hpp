@@ -20,6 +20,7 @@
 #include <screenshot.hpp>
 
 #include "d3d12_test_gpu.hpp"
+#include "hdr_capture_cases.hpp"
 
 namespace fg_consumer_capture_cases {
 namespace shot = renodx::addons::dlss5::screenshot;
@@ -223,6 +224,7 @@ inline int Run() {
     finish("blocked");
     Check(!std::filesystem::exists(directory / ("replayed_" + std::to_string(serial) + "_input.raw")),
         "two actual submissions never export an exact-once consumer copy as written");
+    hdr_capture_cases::Run(gpu, directory);
     const auto message_count = info->GetNumStoredMessagesAllowedByRetrievalFilter();
     uint64_t stamp_warnings = 0;
     uint64_t unexpected_messages = 0;
