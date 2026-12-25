@@ -418,6 +418,8 @@ DX12 在直达或明确复制关系不可用时会自动匹配主视图，不需
 
 DEV 日志 native XeSS HUD input / native XeSS guide input 在对应几何准入拒绝首次发生时，列出实际 NGX 颜色／UI 或运动矢量／深度资源尺寸、格式、Mip、数组、采样数、声明及解析后的有效区域；只用于定位，不改变实际录制与准入行为。
 
+DEV 日志 native MFG identity 每秒至多记录一次游戏原生 MFG 的倍率、历史 epoch、当前输出匹配及模型生成回执年龄，用于区分真实模型身份和同倍率送显；普通构建无此日志。
+
 同一提供者的 `GameNativeXeFgPhaseGpu` 每四个有效源采样一次。事件仅在原游戏命令录制已退役并取到真实队列时发布，以 `Frame / Phase` 对应 Nexus 记录的同一 Intel 生成源，游戏无需提供 SDK Frame ID；`Begin → Snapshots → Model → Hud → Tail` 是实际队列 GPU 时间戳，`CopiedReal` 标注本相是否额外写回基础画面。
 
 开启 DEV 的 `NRGpuTimers=1` 与同一 ETW 提供者时，`NativePreFgNrGpuStages` 记录游戏原生 FG 第 1 相借用命令列表上的已完成 NR 链。以 `List / Recording` 对齐 `GameNativeXeFgPhaseCpu`，再用同一队列的校准时间对照首相 GPU 时间戳。仅带实际 Evaluate 位的 `EvaluateUs` 有效；该耗时包含 GPU 调度，并非 NVIDIA 内部 kernel 独占时间。
