@@ -53,6 +53,12 @@ struct Context {
 inline std::unordered_map<uintptr_t, Context> contexts;
 inline sr::ModuleHooks<0, 1, std::nullptr_t> configuration;
 
+inline uintptr_t FsrSwapchainDevice(void* chain) {
+  ComPtr<ID3D12Device> device;
+  return chain != nullptr && SUCCEEDED(static_cast<IDXGISwapChain*>(chain)->GetDevice(IID_PPV_ARGS(&device)))
+      ? reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(device.Get())) : 0;
+}
+
 inline uintptr_t Window(void* chain) {
   DXGI_SWAP_CHAIN_DESC desc{};
   return chain && SUCCEEDED(static_cast<IDXGISwapChain*>(chain)->GetDesc(&desc))
@@ -202,8 +208,19 @@ inline uint32_t Configure(HMODULE module, api::DispatchApiFn original, void** co
   const auto passive = [&] {
     const auto result = original(context, description);
     if (result == 0 && key == reinterpret_cast<uintptr_t>(*context)) {
-      output_framerate::ObserveNativeFsrConfiguration(entry.generation, key, chain_identity,
-          request.enabled && window != 0 && (request.flags & sdk::NO_SWAPCHAIN_CONTEXT_NOTIFY) == 0, false, request.frame_id);
+      const bool enabled = request.enabled && window != 0 && (request.flags & sdk::NO_SWAPCHAIN_CONTEXT_NOTIFY) == 0;
+      [[maybe_unused]] auto ticket = output_framerate::ObserveNativeFsrConfiguration(entry.generation, key, chain_identity,
+          enabled, false, request.frame_id);
+      if (!ticket && enabled) ticket = output_framerate::ObserveNativeFsrConfiguration(entry.generation, key, chain_identity,
+          true, false, request.frame_id, window, FsrSwapchainDevice(request.swapchain));
+#if defined(NR_NEXUS_DEV_CONTROL)
+      namespace trace = temporal_backend::xefg_stage_timing;
+      if (trace::Enabled()) TraceLoggingWrite(trace::Provider(), "NativeFsr31PassiveConfigure", TraceLoggingLevel(5),
+          TraceLoggingUInt64(entry.generation, "Provider"), TraceLoggingUInt64(key, "Context"),
+          TraceLoggingUInt64(chain_identity, "Chain"), TraceLoggingUInt64(window, "Window"),
+          TraceLoggingUInt64(request.frame_id, "Frame"), TraceLoggingBool(request.enabled, "Enabled"),
+          TraceLoggingUInt64(ticket, "OutputEpoch"));
+#endif
     }
     return result;
   };
@@ -297,8 +314,17 @@ inline uint64_t BeginDispatch(uint64_t generation, void* context, const Header* 
   if (description->type != sdk::DISPATCH_GENERATE) return 0;
   GenerateDispatch request;
   std::memcpy(&request, description, sizeof(request));
-  return output_framerate::BeginNativeFsrGenerate(generation, reinterpret_cast<uintptr_t>(context), false,
+  const auto ticket = output_framerate::BeginNativeFsrGenerate(generation, reinterpret_cast<uintptr_t>(context), false,
       reinterpret_cast<uintptr_t>(request.color.image), request.frame);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  namespace trace = temporal_backend::xefg_stage_timing;
+  if (trace::Enabled()) TraceLoggingWrite(trace::Provider(), "NativeFsr31PassiveGenerate", TraceLoggingLevel(5),
+      TraceLoggingUInt64(generation, "Provider"), TraceLoggingPointer(context, "Context"),
+      TraceLoggingPointer(request.commands, "Commands"), TraceLoggingPointer(request.color.image, "Source"),
+      TraceLoggingUInt64(request.frame, "Frame"), TraceLoggingUInt32(request.generated, "Generated"),
+      TraceLoggingBool(request.reset, "Reset"), TraceLoggingUInt64(ticket, "OutputEpoch"));
+#endif
+  return ticket;
 }
 
 inline void Dispatched(uint64_t ticket, const Header* description, uint32_t result) {
@@ -311,7 +337,10 @@ inline void Dispatched(uint64_t ticket, const Header* description, uint32_t resu
       break;
     }
   }
-  output_framerate::ObserveNativeFsrGenerate(ticket, generated, SteadyNowNs());
+  auto recording = generated != 0 ? submission::ObservePassiveNativeForward(
+      static_cast<ID3D12CommandList*>(request.commands)) : nullptr;
+  output_framerate::ObserveNativeFsrGenerate(ticket, generated, SteadyNowNs(), std::move(recording));
+
 }
 
 inline constexpr api::FrameCallbacks kCallbacks{Created, Consume, Destroyed, BeginDispatch, Dispatched};

@@ -35,6 +35,7 @@
 // tracked address cannot be recycled by a new allocation while tracked.
 
 #pragma once
+#include "passive_native_forward.hpp"
 
 #include <d3d12.h>
 
@@ -147,6 +148,7 @@ struct RecordingStatus {
   // An external GPU recorder must give the SDK the exact Signal receipt,
   // even after a one-time native recording has been pruned.
   bool retain_native_receipt = false;
+  std::shared_ptr<PassiveNativeForward> passive_forward;
   FenceRef completed_fence;
   uint64_t completed_fence_value = 0;
   std::vector<const void*> completed_uses;
@@ -380,6 +382,7 @@ inline void CloseRecordingLocked(Generation* generation, CloseReason reason) {
   if (generation->status != nullptr) {
     generation->status->close_reason.store(reason);
     generation->status->closed.store(true);
+    if (generation->status->passive_forward) generation->status->passive_forward->Cancel();
   }
 }
 
@@ -476,8 +479,29 @@ inline void (*reservation_fault)(unsigned) = nullptr;
 inline HRESULT (*recorder_wait_override)(ID3D12CommandQueue*,ID3D12Fence*,uint64_t) = nullptr;
 #endif
 
+inline void CollectPassiveForwardLocked(const Generation& generation,
+    std::vector<std::shared_ptr<PassiveNativeForward>>* receipts) {
+  if (receipts == nullptr || generation.status == nullptr || generation.status->passive_forward == nullptr) return;
+  receipts->push_back(generation.status->passive_forward);
+  if (!receipts->back()->Reserve()) receipts->pop_back();
+}
+
+inline void CollectPassiveNativeForwards(UINT count, ID3D12CommandList* const* lists,
+    std::vector<std::shared_ptr<PassiveNativeForward>>* receipts) {
+  if (lists == nullptr || PassiveNativeForward::pending_count.load(std::memory_order_relaxed) == 0) return;
+  std::lock_guard lock(tracker_mutex);
+  for (UINT i = 0; i < count; ++i) {
+    if (lists[i] == nullptr) continue;
+    const auto list = tracked_lists.find(ListIdentity(lists[i], false));
+    if (list == tracked_lists.end()) continue;
+    const auto generation = list->second.generations.find(list->second.current);
+    if (generation != list->second.generations.end()) CollectPassiveForwardLocked(generation->second, receipts);
+  }
+}
+
 inline std::vector<PendingSubmission> BeginSubmission(
-    UINT count, ID3D12CommandList* const* lists) {
+    UINT count, ID3D12CommandList* const* lists,
+    std::vector<std::shared_ptr<PassiveNativeForward>>* passive_receipts = nullptr) {
   std::vector<PendingSubmission> pending;
   if (lists == nullptr) return pending;
   std::lock_guard<std::mutex> lock(tracker_mutex);
@@ -491,6 +515,7 @@ inline std::vector<PendingSubmission> BeginSubmission(
     const auto generation = list->second.generations.find(list->second.current);
     if (generation == list->second.generations.end()) continue;
     auto& recording = generation->second;
+    CollectPassiveForwardLocked(recording, passive_receipts);
     // A speculative scene write can disqualify an SR version. It owns no
     // GPU resources and cannot justify a receipt on every replay.
     if (recording.status && (!recording.uses.empty() || !recording.scene_writes.empty())) {
@@ -763,6 +788,17 @@ inline std::shared_ptr<RecordingStatus> ObserveRecording(ID3D12CommandList* list
   auto status = ObserveRecordingLocked(identity, state);
   status->retain_native_receipt |= retain_native_receipt;
   return status;
+}
+
+inline std::shared_ptr<PassiveNativeForward> ObservePassiveNativeForward(ID3D12CommandList* list) {
+  if (list == nullptr) return {};
+  std::lock_guard lock(tracker_mutex);
+  const auto identity = ListIdentity(list, true);
+  auto& state = tracked_lists[identity];
+  state.current_observed = true;
+  auto status = ObserveRecordingLocked(identity, state);
+  if (!status->passive_forward) status->passive_forward = std::make_shared<PassiveNativeForward>();
+  return status->passive_forward;
 }
 
 inline std::shared_ptr<RecordingStatus> TrackSceneWrite(ID3D12CommandList* list, uint64_t resource_generation,

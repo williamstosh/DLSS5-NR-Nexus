@@ -824,7 +824,7 @@ void RunOutputFramerateCases(const Check& check) {
       "an old SDK read cannot be relabeled with a replacement output generation");
 
   const uintptr_t side_back_buffers[] = {100, 101};
-  rate::RegisterPresentOutput(10, 1, 1000, side_back_buffers);
+  rate::RegisterPresentOutput(10, 1, 1000, side_back_buffers, 5000);
   const auto native_side = rate::MatchPresentOutput(10, 100);
   constexpr uintptr_t main_feature = 701, side_feature = 801, replacement_feature = 702;
   rate::BindNativeOutput(native_side, 8);
@@ -904,14 +904,26 @@ void RunOutputFramerateCases(const Check& check) {
   check(rate::Read(replacement, original_start + 4).native_original_multiplier == 0,
       "Off retires the native receipt and rejects a late evaluation from the prior binding");
   // Passive game FSR: configuration is never an actual generator receipt.
+  check(rate::ObserveNativeFsrConfiguration(11, 802, 9000, true, false, 76, 5000, 2) == 0,
+      "a proxy cannot associate a physical output on the wrong device");
+  const auto proxy_epoch = rate::ObserveNativeFsrConfiguration(11, 802, 9000, true, false, 76, 5000, 1);
+  check(proxy_epoch != 0 && rate::ObserveNativeFsrConfiguration(11, 802, 9000, true, false, 77) == proxy_epoch,
+      "SDK proxy maps once to its unique current HWND and native device");
+  rate::ObserveNativeFsrConfiguration(11, 802, 9000, false, false, 77);
   rate::ObserveNativeFsrConfiguration(12, 800, 1000, true, false, 77);
   check(rate::Read(native_side, original_start + 5).native_fsr_multiplier == 0,
       "native FSR configure alone exposes no model");
   const auto fsr_ticket = rate::BeginNativeFsrGenerate(12, 800, false, 343, 77);
   check(fsr_ticket != 0 && rate::BeginNativeFsrGenerate(12, 800, false, 343, 76) == 0,
       "native FSR generation requires the current configured frame and output");
-  rate::ObserveNativeFsrGenerate(fsr_ticket, 1, original_start + 5);
-  check(rate::Read(native_side, original_start + 5).native_fsr_multiplier == 2
+  auto fsr_submission = std::make_shared<renodx::addons::dlss5::submission::PassiveNativeForward>();
+  rate::ObserveNativeFsrGenerate(fsr_ticket, 1, original_start + 5, fsr_submission);
+  check(!rate::Read(native_side, original_start + 5).native_fsr_submitted,
+      "a successful Generate awaiting actual forward has no submission receipt");
+  const bool reserved = fsr_submission->Reserve();
+  fsr_submission->Complete(true);
+  check(reserved && rate::Read(native_side, original_start + 5).native_fsr_submitted
+            && rate::Read(native_side, original_start + 5).native_fsr_multiplier == 2
             && !rate::Read(native_side, original_start + 5).native_fsr30
             && rate::Read(replacement, original_start + 5).native_fsr_multiplier == 0,
       "real accepted FSR 3.1 generation belongs only to its configured physical output");
@@ -920,8 +932,8 @@ void RunOutputFramerateCases(const Check& check) {
   check(rate::Read(native_side, original_start + 6).native_fsr_multiplier == 0,
       "FSR off rejects late Generate from retired binding");
   rate::ObserveNativeFsrConfiguration(13, 801, 1000, true, true, 0);
-  check(rate::BeginNativeFsrGenerate(13, 0, true, 343, 0) == 0,
-      "contextless legacy Generate requires physical source backbuffer identity");
+  check(rate::BeginNativeFsrGenerate(13, 0, true, 343, 0) != 0,
+      "an SDK 3.0 module's unique configured physical context owns a private source alias");
   const auto legacy_ticket = rate::BeginNativeFsrGenerate(13, 0, true, 100, 0);
   rate::ObserveNativeFsrGenerate(legacy_ticket, 1, original_start + 7);
   check(legacy_ticket != 0 && rate::Read(native_side, original_start + 7).native_fsr_multiplier == 2

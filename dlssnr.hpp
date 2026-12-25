@@ -26408,6 +26408,7 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
   // must not happen either way is the game's submit not being made.
   bool tracking = false;
   std::vector<submission::PendingSubmission> pending_submissions;
+  std::vector<std::shared_ptr<submission::PassiveNativeForward>> passive_forwards;
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::vector<native_mfg_disable_probe::SubmitCopy> disable_copies;
   GuardHook([&] { disable_copies = native_mfg_disable_probe::BeforeSubmit(count, command_lists); });
@@ -26419,7 +26420,8 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
     tracking = queue_tracking_active.load(std::memory_order_relaxed)
         && submission::HasEverTrackedUses();
     if (tracking) {
-      pending_submissions = submission::BeginSubmission(count, command_lists);
+      pending_submissions = submission::BeginSubmission(count, command_lists,
+          submission::PassiveNativeForward::pending_count.load(std::memory_order_relaxed) != 0 ? &passive_forwards : nullptr);
       if (!pending_submissions.empty() && EffectiveIndependentFgEnabled()) {
         guide_order = {.queue = queue, .begin = native_guide_queue::NextOperation()};
         const auto packet = native_guide_queue::intermediate.load(std::memory_order_acquire).lock();
@@ -26429,6 +26431,8 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
         }
       }
       renderer_pair = native_renderer::SubmittedPair(count, command_lists, pending_submissions);
+    } else if (submission::PassiveNativeForward::pending_count.load(std::memory_order_relaxed) != 0) {
+      submission::CollectPassiveNativeForwards(count, command_lists, &passive_forwards);
     }
   });
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -26599,6 +26603,7 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
   }
   const bool healthy_native_forward = unordered_recorder_lists.empty()
       && ordered.forward_calls != 0 && ordered.forwarded_lists == count && ordered.unsafe_lists == 0;
+  for (const auto& receipt : passive_forwards) receipt->Complete(healthy_native_forward);
   if (guide_order.begin && ordered.forward_calls == 1 && ordered.recording_order_deviations == 0) {
     guide_order.end = native_guide_queue::NextOperation();
   } else {

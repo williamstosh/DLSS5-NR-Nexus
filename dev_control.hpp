@@ -587,6 +587,8 @@ inline Json Snapshot(bool include_spatial = false) {
           {"fps_mad", output.available ? Json(output.fps_mad) : Json(nullptr)},
           {"requested_multiplier", output.requested_multiplier != 0 ? Json(output.requested_multiplier) : Json(nullptr)},
           {"sdk_group_multiplier", output.sdk_group_multiplier != 0 ? Json(output.sdk_group_multiplier) : Json(nullptr)},
+          {"native_fsr_multiplier", output.native_fsr_multiplier != 0 ? Json(output.native_fsr_multiplier) : Json(nullptr)},
+          {"native_fsr30", output.native_fsr30}, {"native_fsr_submitted", output.native_fsr_submitted},
           {"observed_multiplier", output.available && output.observed_multiplier > 0. ? Json(output.observed_multiplier) : Json(nullptr)}}},
       {"disabled_resources_released", disabled_resources_released.load()}, {"overlay_open", hud_overlay_open.load()},
       {"plan", {{"valid", plan.valid}, {"reason", stage_plan::ReasonText(plan.reason)}, {"passes", std::move(passes)}}},

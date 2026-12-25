@@ -54,7 +54,8 @@ void ObserveOutputInit(reshade::api::swapchain* swapchain, bool) {
     const auto native_device = renodx::utils::directx::NativeIdentity(
         reinterpret_cast<IUnknown*>(device->get_native()));
     nr::output_framerate::RegisterPresentOutput(reinterpret_cast<uintptr_t>(swapchain),
-        reinterpret_cast<uintptr_t>(native_device), reinterpret_cast<uintptr_t>(native_swapchain), back_buffers);
+        reinterpret_cast<uintptr_t>(native_device), reinterpret_cast<uintptr_t>(native_swapchain), back_buffers,
+        reinterpret_cast<uintptr_t>(swapchain->get_hwnd()));
   });
 }
 

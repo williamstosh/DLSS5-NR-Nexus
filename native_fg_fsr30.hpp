@@ -140,8 +140,21 @@ int32_t Configure(void* context, const Configuration* descriptor) {
 #endif
   const auto passive = [&] {
     const auto result = original(context, descriptor);
-    if (result == 0) output_framerate::ObserveNativeFsrConfiguration(call.slot.generation, key, chain_identity,
-        descriptor->enabled && window != 0, true, 0);
+    if (result == 0) {
+      const bool enabled = descriptor->enabled && window != 0;
+      [[maybe_unused]] auto ticket = output_framerate::ObserveNativeFsrConfiguration(call.slot.generation, key, chain_identity,
+          enabled, true, 0);
+      if (!ticket && enabled) ticket = output_framerate::ObserveNativeFsrConfiguration(call.slot.generation, key, chain_identity,
+          true, true, 0, window, ffx::FsrSwapchainDevice(descriptor->swapchain));
+#if defined(NR_NEXUS_DEV_CONTROL)
+      namespace trace = temporal_backend::xefg_stage_timing;
+      if (trace::Enabled()) TraceLoggingWrite(trace::Provider(), "NativeFsr30PassiveConfigure", TraceLoggingLevel(5),
+          TraceLoggingUInt64(call.slot.generation, "Provider"), TraceLoggingUInt64(key, "Context"),
+          TraceLoggingUInt64(chain_identity, "Chain"), TraceLoggingUInt64(window, "Window"),
+          TraceLoggingPointer(descriptor->present, "PresentCallback"), TraceLoggingPointer(descriptor->generate, "GenerateCallback"),
+          TraceLoggingBool(descriptor->enabled, "Enabled"), TraceLoggingUInt64(ticket, "OutputEpoch"));
+#endif
+    }
     return result;
   };
   if (!window) {
@@ -277,6 +290,14 @@ int32_t Generate(const LegacyGenerate* request) {
   const auto ticket = call.ready && request ? output_framerate::BeginNativeFsrGenerate(call.slot.generation, 0, true,
       reinterpret_cast<uintptr_t>(request->color.resource), 0) : 0;
   const auto result = original(request);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  namespace trace = temporal_backend::xefg_stage_timing;
+  if (call.ready && request && trace::Enabled()) TraceLoggingWrite(trace::Provider(), "NativeFsr30PassiveGenerate", TraceLoggingLevel(5),
+      TraceLoggingUInt64(call.slot.generation, "Provider"), TraceLoggingUInt64(ticket, "OutputEpoch"),
+      TraceLoggingPointer(request->commands, "Commands"), TraceLoggingPointer(request->color.resource, "Source"),
+      TraceLoggingPointer(request->outputs[0].resource, "Output"), TraceLoggingUInt32(request->generated, "Generated"),
+      TraceLoggingBool(request->reset, "Reset"), TraceLoggingInt32(result, "Result"));
+#endif
   if (ticket == 0) return result;
   uint32_t generated = result == 0 && request->commands && !request->reset && request->generated <= 4 ? request->generated : 0;
   for (uint32_t i = 0; i < generated; ++i) {
@@ -285,7 +306,9 @@ int32_t Generate(const LegacyGenerate* request) {
       break;
     }
   }
-  output_framerate::ObserveNativeFsrGenerate(ticket, generated, SteadyNowNs());
+  auto recording = generated != 0 ? submission::ObservePassiveNativeForward(
+      static_cast<ID3D12CommandList*>(request->commands)) : nullptr;
+  output_framerate::ObserveNativeFsrGenerate(ticket, generated, SteadyNowNs(), std::move(recording));
   return result;
 }
 
