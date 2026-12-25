@@ -26,15 +26,19 @@ static void VfgCheck(const backend::vfg::Error& error) {
 
 int wmain(int argc, wchar_t** argv) {
   try {
-    Check(argc == 10, "quality_gpu <input> <out> <width> <height> <RGBA8|RGB10A2> <factor> <fx0|fx1|fx2|vfg> <Frayxel DLL> <VFG root>");
+    Check(argc == 10, "quality_gpu <input> <out> <width> <height> <RGBA8|RGB10A2|RGBA8_TYPELESS|RGB10A2_TYPELESS> <factor> <fx0|fx1|fx2|vfg> <Frayxel DLL> <VFG root>");
     const fs::path input_path(argv[1]), output_path(argv[2]);
     unsigned width = std::stoul(argv[3]), height = std::stoul(argv[4]), factor = std::stoul(argv[6]);
     std::wstring encoding(argv[5]), mode(argv[7]);
     Check(width && height && width <= 8192 && height <= 8192 && factor >= 2 && factor <= 6, "shape or factor");
-    Check(encoding == L"RGBA8" || encoding == L"RGB10A2", "common format");
+    const bool sdr = encoding == L"RGBA8" || encoding == L"RGBA8_TYPELESS";
+    const bool typeless = encoding == L"RGBA8_TYPELESS" || encoding == L"RGB10A2_TYPELESS";
+    Check(sdr || encoding == L"RGB10A2" || encoding == L"RGB10A2_TYPELESS", "common format");
     Check(mode == L"vfg" || mode == L"fx0" || mode == L"fx1" || mode == L"fx2", "algorithm");
-    const auto format = encoding == L"RGBA8" ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R10G10B10A2_UNORM;
-    const auto space = encoding == L"RGBA8" ? DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    Check(!typeless || mode != L"vfg", "typeless transport comparison applies to Frayxel");
+    const auto format = sdr ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R10G10B10A2_UNORM;
+    const auto source_format = !typeless ? format : (sdr ? DXGI_FORMAT_R8G8B8A8_TYPELESS : DXGI_FORMAT_R10G10B10A2_TYPELESS);
+    const auto space = sdr ? DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
     const size_t bytes = size_t(width) * height * 4;
     const auto length = fs::file_size(input_path);
     Check(length % bytes == 0 && length / bytes > factor, "input frame count");
@@ -86,8 +90,10 @@ int wmain(int argc, wchar_t** argv) {
       std::cout << "vfg_model=1 cig=" << cig << '\n';
     } else {
       Check(fx.Initialize(gpu.queue.Get(), fs::path(argv[8]), mode[2]-L'0'), "Frayxel instance");
+      std::cout << "fx_sdk_version=" << fx.SdkVersion() << " fx_caps=" << fx.SdkCaps() << '\n';
     }
-    auto source = gpu.Texture(width,height,format,D3D12_RESOURCE_STATE_COPY_DEST);
+    std::cout << "source_resource_format=" << int(source_format) << " output_format=" << int(format) << '\n';
+    auto source = gpu.Texture(width,height,source_format,D3D12_RESOURCE_STATE_COPY_DEST);
     auto upload = gpu.CreateTextureTransfer(source.Get());
     std::vector<uint8_t> frame(bytes);
     std::vector<ComPtr<ID3D12Resource>> targets;
@@ -152,6 +158,11 @@ int wmain(int argc, wchar_t** argv) {
           gpu.Transition(phase.image,D3D12_RESOURCE_STATE_COPY_SOURCE,phase.state);
         }
         Check(fx.Recorded() && fx.ValidGroup()==bool(serial),"Frayxel recorded group mask");
+        using InputPath = backend::frayxel::Stream::InputPath;
+        const InputPath expected_path = typeless ? (fx.SupportsTypedViews() ? InputPath::TYPED_VIEW : InputPath::COPY)
+                                                  : InputPath::DIRECT;
+        Check(fx.LastInputPath() == expected_path, "actual Frayxel source path");
+        std::cout << "input_path=" << static_cast<uint32_t>(fx.LastInputPath()) << " source_index=" << right << '\n';
         gpu.Transition(source.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
         gpu.Submit();
         Check(fx.End(gpu.fence.Get(),gpu.serial,true),"Frayxel GPU retirement");

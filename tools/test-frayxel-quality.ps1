@@ -6,7 +6,7 @@ param(
     [Parameter(Mandatory,ParameterSetName='Build')][switch]$BuildOnly,
     [Parameter(Mandatory,ParameterSetName='Run')][int]$Width,
     [Parameter(Mandatory,ParameterSetName='Run')][int]$Height,
-    [ValidateSet('RGBA8','RGB10A2')][string]$Format='RGBA8',
+    [ValidateSet('RGBA8','RGB10A2','RGBA8_TYPELESS','RGB10A2_TYPELESS')][string]$Format='RGBA8',
     [ValidateRange(2,6)][int]$Multiplier=3,
     [ValidateSet('fx0','fx1','fx2','vfg')][string]$Algorithm='fx0'
 )
