@@ -25,7 +25,7 @@ The algorithm uses the [upstream 0.8.1 source revision](https://github.com/shiqu
 | HDR | The SDK accepts HDR10 PQ and scRGB; active Streamline output format and color space still have to agree. The real game tests below use HDR10; accepting a 16F texture in the SDK alone is not a scRGB display result. |
 | Pixel art / 2× learned fusion | Pixel art is incompatible with the SDK's arbitrary-phase flow interface and HDR. The separate 2× fusion network cannot provide the requested variable multi-phase groups. Neither has a product toggle for this path. |
 | Prewarm, allocation budget and timing | Three fenced slots are reused. GPU timing is collected only during developer capture. Allocation and timing benchmarks are provided below; eager prewarm and an additional memory-reservation option have no measured end-to-end benefit here. |
-| CUDA / Tensor Cores | No alternate kernel ships: the measured tensor formulation changed the matching criterion. See [pixel-score and GPU measurements](frayxel-cuda-patch.md). |
+| CUDA / Tensor Cores | The actual full-generation CUDA scalar and WMMA L2 experiments produce identical output to each other. Relative to the original Frayxel Performance profile the quality differences are small, but all six matched real 4K cases incur greater warm complete generation cost and about 428 MiB extra process-local memory. Retain the original HLSL product path; see [full real-frame study](frayxel-cuda-full.md). |
 | Multipliers above 6× | The pinned API and the active Streamline receiver each carry up to five intermediate images. More would require real producer **and** complete display-group support, not an extra menu entry. |
 
 ## Physical hardware evidence
