@@ -9,15 +9,24 @@
 namespace renodx::addons::dlss5::hdr {
 
 enum class Backend : uint32_t { OFF, RENOFX, HANS, TRUEHDR };
-enum class Encoding : uint32_t { HDR10 = 1, SCRGB = 2 };
+enum class Encoding : uint32_t { UNKNOWN = 0, HDR10 = 1, SCRGB = 2 };
+// A consumer specifies a color contract, never a player's output preference.
+// A floating-point shader calculation alone does not require a linear texture.
+enum class OutputPolicy : uint8_t { EITHER, PQ_REQUIRED, SCRGB_REQUIRED };
 
-inline constexpr uint32_t DEFAULT_BACKEND = 0, DEFAULT_OUTPUT = 1;
+inline constexpr Encoding SelectOutputEncoding(OutputPolicy policy, bool pq_supported, bool scrgb_supported) noexcept {
+  if (policy != OutputPolicy::SCRGB_REQUIRED && pq_supported) return Encoding::HDR10;
+  if (policy != OutputPolicy::PQ_REQUIRED && scrgb_supported) return Encoding::SCRGB;
+  return Encoding::UNKNOWN;
+}
+
+inline constexpr uint32_t DEFAULT_BACKEND = 0;
 inline constexpr uint32_t DEFAULT_PEAK_NITS = 0, DEFAULT_PAPER_WHITE_NITS = 203;
 inline constexpr uint32_t FALLBACK_PEAK_NITS = 1000;
 inline constexpr uint32_t DEFAULT_HIGHLIGHTS = 100, DEFAULT_SATURATION = 100, DEFAULT_CONTRAST = 100;
 inline constexpr uint32_t DEFAULT_HUD_PROTECTION = 50;
 
-inline std::atomic_uint32_t backend{DEFAULT_BACKEND}, output{DEFAULT_OUTPUT};
+inline std::atomic_uint32_t backend{DEFAULT_BACKEND};
 inline std::atomic_uint32_t peak_nits{DEFAULT_PEAK_NITS}, paper_white_nits{DEFAULT_PAPER_WHITE_NITS};
 // An external installer owns this independent key. The player override wins.
 inline std::atomic_uint32_t rhi_peak_nits{0};
@@ -93,6 +102,9 @@ struct Status {
   const char* reason = "not_attached";
   DisplayBrightness display;
   PeakSource peak_source = PeakSource::FALLBACK;
+  // The actual HDR image handed to the next stage, and the final physical target.
+  // Zero internal encoding means a native unwrapped owner has no Nexus handoff.
+  uint32_t internal_encoding = 0, internal_format = 0, output_format = 0;
 };
 
 struct OutputStatus {

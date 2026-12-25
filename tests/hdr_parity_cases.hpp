@@ -20,8 +20,22 @@ inline void Run(d3d12_test::Gpu* gpu) {
   namespace hdr_output = addon::internal::hdr_output;
   using d3d12_test::Check;
   using DirectX::PackedVector::XMConvertHalfToFloat;
+  using DirectX::PackedVector::XMConvertFloatToHalf;
   using Microsoft::WRL::ComPtr;
 
+  using hdr::Encoding;
+  using hdr::OutputPolicy;
+  Check(hdr::SelectOutputEncoding(OutputPolicy::EITHER, true, true) == Encoding::HDR10
+      && hdr::SelectOutputEncoding(OutputPolicy::EITHER, false, true) == Encoding::SCRGB
+      && hdr::SelectOutputEncoding(OutputPolicy::EITHER, false, false) == Encoding::UNKNOWN
+      && hdr::SelectOutputEncoding(OutputPolicy::PQ_REQUIRED, false, true) == Encoding::UNKNOWN
+      && hdr::SelectOutputEncoding(OutputPolicy::SCRGB_REQUIRED, true, false) == Encoding::UNKNOWN
+      && hdr::SelectOutputEncoding(OutputPolicy::SCRGB_REQUIRED, true, true) == Encoding::SCRGB,
+      "negotiate only the real downstream encoding; no legacy player preference");
+  Check(hdr_output::NativeEncoding(DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) == Encoding::UNKNOWN
+      && hdr_output::NativeEncoding(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) == Encoding::UNKNOWN
+      && hdr_output::NativeEncoding(DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) == Encoding::SCRGB,
+      "native HDR requires compatible color-space declaration, not bit depth alone");
   Check(!hdr::Requested() && !addon::sr::video::Requested(), "HDR and VSR start disabled");
   hdr::backend = UINT32_MAX;
   Check(!hdr::Requested() && hdr::ReadSettings().backend == hdr::Backend::OFF, "unknown HDR backend fails closed");
@@ -49,9 +63,12 @@ inline void Run(d3d12_test::Gpu* gpu) {
         .color_space = (pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)};
     Check(backend::SupportsHdrSource(target.color_space), "native HDR sources must bypass expansion");
     const auto encoding = (pq ? 1u : 2u);
+    const auto negotiated = hdr::SelectOutputEncoding(pq ? hdr::OutputPolicy::PQ_REQUIRED : hdr::OutputPolicy::SCRGB_REQUIRED, true, true);
+    Check(static_cast<uint32_t>(negotiated) == encoding && hdr_output::TargetFor(negotiated).format == target.format,
+          "consumer contract selects the actual GPU target");
     // No bridge session is installed on the WARP device. This exercises
     // the production unavailable-model path without starting NGX.
-    addon::internal::hdr_output::Output output(gpu->device.Get(), addon::sr::Api::DX11, target, encoding);
+    addon::internal::hdr_output::Output output(gpu->device.Get(), addon::sr::Api::DX11, hdr_output::TargetFor(negotiated));
     ComPtr<ID3D12Resource> color;
     Check(backend::AllocateVideoColor(gpu->device.Get(), {8, 8}, target.format, &color,
                                       D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == S_OK, "HDR render target");
@@ -76,8 +93,12 @@ inline void Run(d3d12_test::Gpu* gpu) {
       output.Presented(S_OK);
       output.Presented(S_OK);
       const auto status = hdr::Snapshot();
+      const auto handoff_encoding = mode == 5 ? 1u : mode == 6 ? 2u : encoding;
+      const auto handoff_format = hdr_output::TargetFor(static_cast<Encoding>(handoff_encoding)).format;
       Check(status.state == state && status.shader_mode == mode && status.accepted == 1 && status.output == encoding
-                && status.backend == (mode == 7 ? 0u : mode), "only accepted HDR output is reported once");
+                && status.backend == (mode > 3 ? 0u : mode) && status.internal_encoding == handoff_encoding
+                && status.internal_format == handoff_format && status.output_format == target.format,
+            "only accepted HDR output and its actual handoff are reported once");
       return gpu->ReadTexture(readback);
     };
     const auto reference = render(hdr::Backend::OFF, hdr::State::OFF, 0);
@@ -104,10 +125,41 @@ inline void Run(d3d12_test::Gpu* gpu) {
     frame.input = native.Get();
     frame.color_space = target.color_space;
     Check(render(hdr::Backend::RENOFX, hdr::State::NATIVE, 7) == boost, "native HDR survives unchanged");
+    // A genuine differently encoded HDR source must retain its linear/PQ
+    // handoff, with exactly the required transport conversion at the target.
+    const auto other = hdr_output::TargetFor(pq ? Encoding::SCRGB : Encoding::HDR10);
+    auto other_texture = gpu->Texture(8, 8, other.format);
+    auto other_upload = gpu->CreateTextureTransfer(other_texture.Get());
+    gpu->Transition(other_texture.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (pq) {
+      const uint64_t h = XMConvertFloatToHalf(12.5f);
+      std::array<uint64_t, 64> gray;
+      gray.fill(h | h << 16 | h << 32 | uint64_t{XMConvertFloatToHalf(1.f)} << 48);
+      gpu->UploadTexture(other_texture.Get(), other_upload, reinterpret_cast<const uint8_t*>(gray.data()), sizeof(gray), other_upload.row_bytes);
+    } else {
+      const uint32_t q = 769u;
+      std::array<uint32_t, 64> gray;
+      gray.fill(q | q << 10 | q << 20 | 3u << 30);
+      gpu->UploadTexture(other_texture.Get(), other_upload, reinterpret_cast<const uint8_t*>(gray.data()), sizeof(gray), other_upload.row_bytes);
+    }
+    gpu->Transition(other_texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    frame.input = other_texture.Get();
+    frame.color_space = other.color_space;
+    const auto transported = render(hdr::Backend::HANS, hdr::State::NATIVE, pq ? 6u : 5u);
+    if (pq) {
+      Check(code(transported) >= 768 && code(transported) <= 770, "linear HDR handoff is encoded to PQ without tone expansion");
+    } else {
+      Check(std::abs(XMConvertHalfToFloat(code(transported)) * 80.f - 1000.f) < 10.f, "PQ HDR handoff is decoded to FP16 without tone expansion");
+    }
     hdr_output::ObserveUnwrappedGameSource(3, 2, reshade::api::color_space::hdr10_pq,
                                            DXGI_FORMAT_R10G10B10A2_UNORM, 3840, 2160);
     Check(hdr::Snapshot().accepted == 1 && hdr::Snapshot().output == encoding,
           "passive source cannot replace a real conversion owner or receipt");
+    frame.input = source.Get();
+    frame.color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+    backend::HdrEdit rejected;
+    Check(output.Record(frame, &rejected) == DXGI_ERROR_UNSUPPORTED && hdr::Snapshot().accepted == 0
+        && hdr::Snapshot().internal_encoding == 0, "unconfirmed scRGB on SDR bytes is never expanded or claimed as HDR");
     output.RetireBuffers();
     std::cout << "NR_RELEASE_PARITY sdr-hdr " << (pq ? "pq" : "scrgb") << " reference=" << code(reference)
               << " boost=" << code(boost) << " hans=" << code(hans) << " fallback=boost native=exact retry=once\n";

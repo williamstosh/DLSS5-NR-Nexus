@@ -5272,6 +5272,7 @@ inline HRESULT CreateIndependentDxgiRoute(
     };
     void* owner = nullptr;
     WindowResult result = WindowResult::INVALID_INPUT;
+    const auto hdr_policy = use_xefg || dlss_mfg ? hdr::OutputPolicy::PQ_REQUIRED : hdr::OutputPolicy::EITHER;
     if (dx12) {
       if (create_frontend12 == nullptr) return decline(Startup::MISSING_COMPONENTS);
       window.queue = queue.Get();
@@ -5290,7 +5291,8 @@ inline HRESULT CreateIndependentDxgiRoute(
       auto filter = use_video ? video::MakeOutput(queue.Get(), sr::Api::DX12) : nullptr;
       auto enhancement = (use_hdr && request->description->SampleDesc.Count == 1
           ? hdr_output::MakeOutput(queue.Get(), sr::Api::DX12, request->window,
-          request->description->Format, window.color_space, use_xefg || dlss_mfg, request->restrict_output) : nullptr);
+          request->description->Format, window.color_space,
+          hdr_policy, request->restrict_output) : nullptr);
       if (direct_output && !filter && !enhancement) return decline(Startup::UNSUPPORTED);
       temporal_dxgi::CreateFrontendDx12 create{
           .abi_version = enhancement ? HDR_FRONTEND_ABI_VERSION : filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION,
@@ -5309,6 +5311,17 @@ inline HRESULT CreateIndependentDxgiRoute(
         create.window.observer_context = enhancement ? enhancement->Direct() : filter->Direct();
       }
       result = create_frontend12(&create, &owner, output);
+      if (result == WindowResult::INVALID_INPUT && !owner && !*output
+          && hdr_output::MayRetryLinear(hdr_policy, enhancement.Get())) {
+        auto linear = hdr_output::MakeOutput(queue.Get(), sr::Api::DX12, request->window,
+            request->description->Format, window.color_space, hdr::OutputPolicy::SCRGB_REQUIRED, request->restrict_output);
+        if (linear) {
+          enhancement = std::move(linear);
+          create.hdr = enhancement.Get();
+          if (direct_output) create.window.observer_context = enhancement->Direct();
+          result = create_frontend12(&create, &owner, output);
+        }
+      }
       if (enhancement && result == WindowResult::INVALID_INPUT && !owner && !*output && (independent || filter)) {
         hdr_output::Declined(hdr::State::FAILED, "hdr_frontend_unsupported");
         create.abi_version = (filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION);
@@ -5333,7 +5346,8 @@ inline HRESULT CreateIndependentDxgiRoute(
       window.queue = bridge.queue;
       auto filter = use_video ? video::MakeOutput(bridge.queue, sr::Api::DX11) : nullptr;
       auto enhancement = (use_hdr ? hdr_output::MakeOutput(bridge.queue, sr::Api::DX11, request->window,
-          request->description->Format, window.color_space, use_xefg || dlss_mfg, request->restrict_output) : nullptr);
+          request->description->Format, window.color_space,
+          hdr_policy, request->restrict_output) : nullptr);
       if (direct_output && !filter && !enhancement) return decline(Startup::UNSUPPORTED);
       CreateFrontendDx11 create{.abi_version = enhancement ? HDR_FRONTEND_ABI_VERSION
                                                           : filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION,
@@ -5381,6 +5395,17 @@ inline HRESULT CreateIndependentDxgiRoute(
         return module->create_frontend11(&create, &owner, output);
       };
       result = open();
+      if (result == WindowResult::INVALID_INPUT && !owner && !*output
+          && hdr_output::MayRetryLinear(hdr_policy, enhancement.Get())) {
+        auto linear = hdr_output::MakeOutput(bridge.queue, sr::Api::DX11, request->window,
+            request->description->Format, window.color_space, hdr::OutputPolicy::SCRGB_REQUIRED, request->restrict_output);
+        if (linear) {
+          enhancement = std::move(linear);
+          create.hdr = enhancement.Get();
+          if (direct_output) create.window.observer_context = enhancement->Direct();
+          result = open();
+        }
+      }
       if (enhancement && result == WindowResult::INVALID_INPUT && !owner && !*output && (independent || filter)) {
         hdr_output::Declined(hdr::State::FAILED, "hdr_frontend_unsupported");
         create.abi_version = (filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION);

@@ -9,6 +9,14 @@
 
 using namespace renodx::addons::dlss5::hdr;
 
+static_assert(SelectOutputEncoding(OutputPolicy::EITHER, true, true) == Encoding::HDR10);
+static_assert(SelectOutputEncoding(OutputPolicy::EITHER, false, true) == Encoding::SCRGB);
+static_assert(SelectOutputEncoding(OutputPolicy::EITHER, false, false) == Encoding::UNKNOWN);
+static_assert(SelectOutputEncoding(OutputPolicy::PQ_REQUIRED, true, true) == Encoding::HDR10);
+static_assert(SelectOutputEncoding(OutputPolicy::PQ_REQUIRED, false, true) == Encoding::UNKNOWN);
+static_assert(SelectOutputEncoding(OutputPolicy::SCRGB_REQUIRED, true, true) == Encoding::SCRGB);
+static_assert(SelectOutputEncoding(OutputPolicy::SCRGB_REQUIRED, true, false) == Encoding::UNKNOWN);
+
 static BOOL CALLBACK Enumerate(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
   reinterpret_cast<std::vector<HMONITOR>*>(data)->push_back(monitor);
   return TRUE;

@@ -245,8 +245,9 @@ class VulkanMfg {
     const D3D12_COMMAND_QUEUE_DESC q{};
     if (FAILED(device->CreateCommandQueue(&q, IID_PPV_ARGS(&queue_)))
         || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&retired_)))) return Startup::FAILED;
+    const auto hdr_policy = request.mfg ? hdr::OutputPolicy::PQ_REQUIRED : hdr::OutputPolicy::EITHER;
     auto enhancement = request.hdr
-        ? hdr_output::MakeOutput(queue_.Get(), sr::Api::VULKAN, window_, format, color_space, request.mfg)
+        ? hdr_output::MakeOutput(queue_.Get(), sr::Api::VULKAN, window_, format, color_space, hdr_policy)
         : nullptr;
     // Leave native HDR and ineligible SDR surfaces with their original owner.
     if (!enhancement && (request.FsrBridge() || (!request.fg && !request.video))) return Startup::UNSUPPORTED;
@@ -380,6 +381,17 @@ class VulkanMfg {
     create.window.library_path = library.c_str();
     void* owner = nullptr;
     auto result = create_frontend(&create, &owner, &frontend_);
+    if (result == WindowResult::INVALID_INPUT && !owner && !frontend_ && !DeviceRemoved()
+        && hdr_output::MayRetryLinear(hdr_policy, enhancement.Get())) {
+      auto linear = hdr_output::MakeOutput(queue_.Get(), sr::Api::VULKAN, window_, format, color_space,
+                                          hdr::OutputPolicy::SCRGB_REQUIRED);
+      if (linear) {
+        enhancement = std::move(linear);
+        create.hdr = enhancement.Get();
+        if (!request.fg) create.window.observer_context = enhancement->Direct();
+        result = create_frontend(&create, &owner, &frontend_);
+      }
+    }
     if (create.hdr && (request.mfg || (!request.fg && create.video)) && !owner && !frontend_
         && result == WindowResult::INVALID_INPUT && !DeviceRemoved()) {
       // A companion without v7 support or a failed physical upgrade must
