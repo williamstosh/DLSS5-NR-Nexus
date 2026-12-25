@@ -764,6 +764,36 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     constexpr std::array alpha_fields{NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseX,
         NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectWidth,
         NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectHeight};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto describe = [](ID3D12Resource* resource, const std::optional<Region>& resolved,
+                             const std::array<const char*, 4>& keys, const NVSDK_NGX_Parameter* parameters) {
+      std::ostringstream text;
+      if (resource) {
+        const auto desc = resource->GetDesc();
+        text << desc.Width << 'x' << desc.Height << '/' << static_cast<uint32_t>(desc.Format)
+               << " mips=" << desc.MipLevels << " array=" << desc.DepthOrArraySize
+               << " samples=" << desc.SampleDesc.Count;
+      } else {
+        text << "absent";
+      }
+      text << " declared=";
+      for (const auto* key : keys) {
+        uint32_t field = 0;
+        if (GetUIntIfPresent(parameters, key, &field)) {
+          text << field;
+        } else {
+          text << '-';
+        }
+        text << '/';
+      }
+      if (resolved) {
+        text << " resolved=" << resolved->x << '/' << resolved->y << '/' << resolved->width << '/' << resolved->height;
+      } else {
+        text << " resolved=unavailable";
+      }
+      return text.str();
+    };
+#endif
     auto* application_hudless = prepared.inputs[0].original ? prepared.inputs[0].original.Get() : game_hudless;
     const auto* application_hudless_identity = application_hudless == game_hudless ? hudless_identity
         : renodx::utils::directx::NativeIdentity(application_hudless);
@@ -815,32 +845,6 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       static bool geometry_reported = false;  // Guarded by the native recorder's runtime lock.
       if (!geometry_reported) {
         geometry_reported = true;
-        const auto describe = [](ID3D12Resource* resource, const std::optional<Region>& resolved,
-                                 const std::array<const char*, 4>& keys, const NVSDK_NGX_Parameter* parameters) {
-          std::ostringstream text;
-          if (resource) {
-            const auto desc = resource->GetDesc();
-            text << desc.Width << 'x' << desc.Height << '/' << static_cast<uint32_t>(desc.Format);
-          } else {
-            text << "absent";
-          }
-          text << " declared=";
-          for (const auto* key : keys) {
-            uint32_t field = 0;
-            if (GetUIntIfPresent(parameters, key, &field)) {
-              text << field;
-            } else {
-              text << '-';
-            }
-            text << '/';
-          }
-          if (resolved) {
-            text << " resolved=" << resolved->x << '/' << resolved->y << '/' << resolved->width << '/' << resolved->height;
-          } else {
-            text << " resolved=unavailable";
-          }
-          return text.str();
-        };
         std::ostringstream evidence;
         evidence << "native XeSS HUD input: B=" << describe(base,base_window,backbuffer_fields,parameters)
                  << " H=" << describe(game_hudless,hudless_window,hudless_fields,parameters)
@@ -864,7 +868,19 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     if (!motion_window || !depth_window || motion_window->width != depth_window->width
         || motion_window->height != depth_window->height
         || (!regional && (*motion_window != FullRegion(motion->GetDesc())
-                         || *depth_window != FullRegion(depth->GetDesc())))) return reject("motion/depth geometry");
+                         || *depth_window != FullRegion(depth->GetDesc())))) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      static bool guide_geometry_reported = false;
+      if (!std::exchange(guide_geometry_reported, true)) {
+        std::ostringstream evidence;
+        evidence << "native XeSS guide input: M=" << describe(motion,motion_window,motion_fields,parameters)
+                 << " D=" << describe(depth,depth_window,depth_fields,parameters)
+                 << " regional=" << regional << " count=" << count;
+        LogPresent(reshade::log::level::info,evidence.str());
+      }
+#endif
+      return reject("motion/depth geometry");
+    }
     float xscale=0, yscale=0;
     if (!GetFloatIfPresent(parameters,NVSDK_NGX_DLSSG_Parameter_MvecScaleX,xscale)
         || !GetFloatIfPresent(parameters,NVSDK_NGX_DLSSG_Parameter_MvecScaleY,yscale)

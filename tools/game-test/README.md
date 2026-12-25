@@ -416,6 +416,8 @@ DX12 在直达或明确复制关系不可用时会自动匹配主视图，不需
 
 游戏原生 Streamline 所有者上的自有 XeSS 录制，使用 DEV 的同一个 5 级 `NRNexusXeFGGpu` 提供者读取 `GameNativeXeFgPhaseCpu`。在同一个 SDK 工作线程内按实际 QPC 次序，将 `Phase / Count` 的记录与原始 NVIDIA PCL 的 Present 区间匹配；`List / Recording` 区分复用的命令列表。阶段字段依次为源几何校验、源槽取得、拷贝前登记、M/D/场景拷贝、HUD 拷贝、GPU 依赖、Intel CPU 录制及 HUD CPU 合成，零代表未执行。`BeginCycles / SnapshotCycles` 是本线程实际 CPU 周期，按原始计数比较，不当作 QPC 时长。`DescribeTicks / TrackTicks / BarrierTicks / CopyCallTicks` 是源快照各段合计的 QPC ticks，依次为纹理描述与按需分配、提交登记、状态屏障调用、实际 `CopyTextureRegion` API 返回耗时；并非拷贝已由 GPU 完成。这里的 `Generated` 只记录该相位命令已录制，GPU 提交/完成与真实扫描须另对同源凭据。
 
+DEV 日志 native XeSS HUD input / native XeSS guide input 在对应几何准入拒绝首次发生时，列出实际 NGX 颜色／UI 或运动矢量／深度资源尺寸、格式、Mip、数组、采样数、声明及解析后的有效区域；只用于定位，不改变实际录制与准入行为。
+
 同一提供者的 `GameNativeXeFgPhaseGpu` 每四个有效源采样一次。事件仅在原游戏命令录制已退役并取到真实队列时发布，以 `Frame / Phase` 对应 Nexus 记录的同一 Intel 生成源，游戏无需提供 SDK Frame ID；`Begin → Snapshots → Model → Hud → Tail` 是实际队列 GPU 时间戳，`CopiedReal` 标注本相是否额外写回基础画面。
 
 开启 DEV 的 `NRGpuTimers=1` 与同一 ETW 提供者时，`NativePreFgNrGpuStages` 记录游戏原生 FG 第 1 相借用命令列表上的已完成 NR 链。以 `List / Recording` 对齐 `GameNativeXeFgPhaseCpu`，再用同一队列的校准时间对照首相 GPU 时间戳。仅带实际 Evaluate 位的 `EvaluateUs` 有效；该耗时包含 GPU 调度，并非 NVIDIA 内部 kernel 独占时间。
