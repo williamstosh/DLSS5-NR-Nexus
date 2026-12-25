@@ -62,7 +62,8 @@ inline constexpr std::array kDlssMfgModelDisplayOrder{kDlssMfgVfgModel, 1u, 0u, 
 inline constexpr char kFrayxelQualityKey[] = "NRIndependentFGFrayxelQuality";
 inline constexpr char kFrayxelHudProtectionKey[] = "NRIndependentFGFrayxelHudProtection";
 inline constexpr std::array kFrayxelQualityNames{"Standard", "Balanced", "Performance"};
-inline constexpr uint32_t kDefaultDlssMfgModel = kDlssMfgModelDisplayOrder.front();
+// Display order is a player-facing preference, not a configuration default.
+inline constexpr uint32_t kDefaultDlssMfgModel = 1u;  // XeSS-FG
 inline constexpr std::array kDlssMfgMultipliers{"2x", "3x", "4x", "5x", "6x"};
 struct DlssMfgChoice {
   uint32_t model = kDefaultDlssMfgModel;
@@ -201,8 +202,6 @@ struct Runtime {
   Api route_api = Api::UNKNOWN;
   bool scrgb = false;
   bool nonnvidia = false;
-  bool automatic_vfg_fallback = false;
-  bool native_md_confirmed = false;
   uint32_t intel_device_max = 0;
   uint32_t intel_receiver_max = 0;
   bool current_output = false;

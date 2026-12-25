@@ -943,28 +943,7 @@ void RunOutputFramerateCases(const Check& check) {
   rate::ObserveNativeFsrGenerate(legacy_ticket, 1, original_start + 8);
   check(rate::Read(native_side, original_start + 8).native_fsr_multiplier == 0,
       "legacy skipped presentation revokes the preceding Generate receipt");
-  const auto native_md = rate::MatchNativeFsrConfiguredOutput(1000, 0, 0);
-  auto pending_md = std::make_shared<renodx::addons::dlss5::submission::PassiveNativeForward>();
-  rate::ObserveNativeMdSubmission(native_md, pending_md);
-  check(native_md == native_side && !rate::NativeMdConfirmed(native_md) && !rate::NativeMdConfirmed(replacement),
-      "a passive native guide dispatch is pending and belongs only to the configured output");
-  check(pending_md->Reserve(), "native guide recording forwarded");
-  pending_md->Complete(true);
-  check(rate::NativeMdConfirmed(native_md) && !rate::NativeMdConfirmed(replacement),
-      "actual submitted native M+D is confirmed only for its output");
-  auto tag_submit = std::make_shared<renodx::addons::dlss5::submission::PassiveNativeForward>();
-  rate::NativeMdTagPair tags{.output = replacement, .present_id = 34,
-      .motion = {.identity = 11, .through_present = true},
-      .depth = {.identity = 12, .submitted = tag_submit}};
-  check(!tags.Matches(replacement, 34), "XeSS ONLY_NOW guide is not confirmed before forwarding");
-  check(tag_submit->Reserve(), "XeSS original tagged recording forwards");
-  tag_submit->Complete(true);
-  check(tags.Matches(replacement, 34) && !tags.Matches(replacement, 35) && !tags.Matches(native_md, 34),
-      "only one matched real SDK Present ID/output can use both successful native tags");
-  rate::ObservePresentedNativeMd(replacement);
-  check(rate::NativeMdConfirmed(replacement), "successful matching XeSS present establishes the output recommendation");
   rate::DestroyPresentOutput(10);
-  check(!rate::NativeMdConfirmed(native_md), "retired native guide output cannot be reused");
   rate::DestroyPresentOutput(9);
   rate::ReleaseNative();
 }

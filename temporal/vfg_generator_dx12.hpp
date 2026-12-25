@@ -475,7 +475,7 @@ class Generator {
     if (const int result = cuda.device_attribute(&minor, COMPUTE_CAPABILITY_MINOR, cuda_device); result != 0) {
       return fail({Status::CUDA_FAILED, "cuDeviceGetAttribute(compute minor)", result});
     }
-    if (!SupportsModelComputeCapability(major, minor)) {
+    if (!((major == 8 && minor == 9) || major == 10 || major == 12)) {
       return fail({Status::DEVICE_UNSUPPORTED, "CUDA compute capability", major * 10 + minor});
     }
 

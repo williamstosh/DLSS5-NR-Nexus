@@ -54,7 +54,6 @@ inline constexpr GUID kIndependentFrontendEngine{0x475616d1, 0xdddc, 0x491a, {0x
 inline constexpr GUID kIndependentFrontendMfgChoice{0x5b60ec69, 0xff1e, 0x4e6a, {0xa4, 0xac, 0x0a, 0x96, 0x66, 0x27, 0xbc, 0x19}};
 
 inline constexpr GUID kRetiredStreamlineTrial{0xbf8f2e12, 0x934a, 0x4cd4, {0x91, 0x6b, 0xa9, 0xf0, 0x5e, 0xc2, 0x1b, 0x64}};
-inline constexpr GUID kAutomaticVfgFallback{0x355ac540, 0xab3d, 0x4afd, {0x9e, 0xb9, 0x0f, 0xe9, 0x39, 0xed, 0x52, 0x18}};
 
 inline std::optional<fg_route_recommendation::RetiredStreamlineTrial> ReadRetiredStreamlineTrial(IDXGISwapChain* frontend) {
   fg_route_recommendation::RetiredStreamlineTrial receipt;
@@ -96,7 +95,6 @@ inline fg_route_recommendation::Demand ReadFgRouteDemand(fg_route_recommendation
 
 struct InitialMfgPreferences {
   bool implicit_xess = false;
-  bool implicit_route = false;
   bool fixed = false;
   bool dynamic = false;
   std::optional<uint32_t> pending_algorithm;
@@ -112,7 +110,6 @@ inline InitialMfgPreferences ReadInitialMfgPreferences() noexcept {
     const std::shared_lock lock(fg_route_state.mutex);
     const auto& intent = fg_route_state.intent;
     preferences = {.implicit_xess = (!intent.pending_algorithm && intent.ImplicitXeSS()),
-        .implicit_route = (!intent.pending_algorithm && intent.ImplicitRoute()),
         .fixed = fg_route_state.raw.contains(ui::independent_fg_panel::kDlssMfgMultiplierKey),
         .dynamic = fg_route_state.raw.contains("NRDLSSMFGDynamic"),
         .pending_algorithm = intent.pending_algorithm, .route = intent.route, .revision = intent.revision};
@@ -138,7 +135,7 @@ inline temporal_backend::standalone_xefg::Settings RequestedStandaloneXeFGSettin
     }
   } else if (initial) {
     const auto preferences = ReadInitialMfgPreferences();
-    if (preferences.implicit_route && (preferences.fixed || preferences.dynamic)) {
+    if (preferences.implicit_xess && (preferences.fixed || preferences.dynamic)) {
       if (preferences.fixed) {
         interpolations = dlss_mfg_multiplier.load(std::memory_order_relaxed) - 1u;
       }
@@ -537,7 +534,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         && (!share_with_nr || native_guides == nullptr || native_guides->serial != request.partial_capture)) return;
     if (!fg_guides && video::GuideMode() == kPresentGuidesRequired
         && (native_guides == nullptr || native_guides->motion11 == nullptr)) return;
-    const bool native_only = fg_guides ? NativeOnlyIndependentFg() : !TemporalGuideEstimationEnabled();
+    const bool native_only = !TemporalGuideEstimationEnabled();
     if (native_only && native_guides == nullptr) return;
     if (native_guides != nullptr && native_guides->dx11_ordered_sr_output) share_with_nr = false;
     const bool xefg = fg_guides && standalone_xefg_frontend.load(std::memory_order_acquire) == stream.temporal_frontend;
@@ -646,10 +643,10 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
               if (stream.standalone_guides.native_depth) {
                 stream.standalone_guides.native_depth_source = native_guides->native_depth_source;
               }
-              if (captured_pair && stream.standalone_guides.StampNativePair(native_guides->serial,
+              if (captured_pair) {
+                stream.standalone_guides.StampNativePair(native_guides->serial,
                     native_guides->native_motion_source, native_guides->native_depth_source, request.epoch, request.sequence,
-                    {contract.jitter_x, contract.jitter_y}) && native_guides->native_motion_source != native_guides->native_depth_source) {
-                stream.native_md_confirmed = true;
+                    {contract.jitter_x, contract.jitter_y});
               }
               if (xefg && (captured_pair || request.partial_capture != 0)) {
                 PublishStandaloneStreamlineCamera(stream, StandaloneStreamlineCamera11(stream, native_guides),
@@ -902,8 +899,6 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         output_framerate::PublishIndependentVariable(stream.application_output, 0);
       }
       stream.application_output = output;
-      stream.native_md_confirmed = false;
-      stream.native_md_probe_after = 0;
       stream.application_sequence = 0;
       stream.application_time_ns = 0;
       stream.application_interval_ms = 0.f;
@@ -990,10 +985,6 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     actual.dlss_game_admitted_model.reset();
     actual.dlss_game_capability.reset();
     actual.dlss = installed_choice;
-    uint32_t fallback_marker = 0;
-    UINT fallback_size = sizeof(fallback_marker);
-    actual.automatic_vfg_fallback = own_window && frontend->GetPrivateData(kAutomaticVfgFallback, &fallback_size, &fallback_marker) == S_OK
-        && fallback_size == sizeof(fallback_marker) && fallback_marker == 1;
     if (!own_window || !requested
         || actual.owner != panel::Owner::NEXUS_DLSS_MFG
         || stream.temporal_registered_frontend != reinterpret_cast<uintptr_t>(frontend)) actual.dlss_rate.reset();
@@ -1741,7 +1732,6 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
       frame.source_generation, frame.source_sequence, {params.jitter_x, params.jitter_y});
   out.ready = color_only || pair_ready;
   if (!pair_ready) return;
-  if (motion.identity != depth.identity) stream.native_md_confirmed = true;
   // Keep an exact game camera when supplied. Screen-space vectors and the
   // measured jitter also support the existing native-pair camera domain.
   stream.standalone_explicit_camera = {};
@@ -1926,7 +1916,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     GuardHook([&] { TraceDx12GuideDecision(stream, color, native_queue, native_guides, "StandaloneFG"); });
   }
 #endif
-  const bool native_only = fg_guides ? NativeOnlyIndependentFg() : !TemporalGuideEstimationEnabled();
+  const bool native_only = !TemporalGuideEstimationEnabled();
   if (native_only && (native_guides == nullptr || !native_guides->dx12_full_sr_output
       || (!stream.temporal_fg_owner && !video_guides) || stream.temporal_media_source.associated)) return;
   // A failed late NR receipt cannot show that the application color was
@@ -2216,12 +2206,10 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       if (private_guides != nullptr) {
         stream.standalone_dx12_guides = {.frame = {stream.temporal_epoch, sequence}, .read = native_guides->dx12_guide_read};
       }
-      if (frame.native_jitter_known && native_guides->dx12_full_sr_output
-          && stream.standalone_guides.StampNativePair(native_guides->serial, native_guides->native_motion_source,
-              native_guides->native_depth_source, stream.temporal_epoch, sequence,
-              {native_guides->contract.jitter_x, native_guides->contract.jitter_y})
-          && native_guides->native_motion_source != native_guides->native_depth_source) {
-        stream.native_md_confirmed = true;
+      if (frame.native_jitter_known && native_guides->dx12_full_sr_output) {
+        stream.standalone_guides.StampNativePair(native_guides->serial, native_guides->native_motion_source,
+            native_guides->native_depth_source, stream.temporal_epoch, sequence,
+            {native_guides->contract.jitter_x, native_guides->contract.jitter_y});
       }
       PublishStandaloneStreamlineCamera(stream, explicit_camera, stream.standalone_guides, native_guides,
                                        stream.temporal_epoch, sequence);
@@ -2319,11 +2307,10 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         result = submit_bridge();
         if (result.guides_submitted) {
           stream.standalone_guides.native_depth_source = captured->native_depth_source;
-          if (xefg && frame.native_jitter_known && captured->dx11_full_sr_output
-              && stream.standalone_guides.StampNativePair(captured->serial, captured->native_motion_source,
-                  captured->native_depth_source, frame.source_generation, frame.source_sequence,
-                  {contract.jitter_x, contract.jitter_y}) && captured->native_motion_source != captured->native_depth_source) {
-            stream.native_md_confirmed = true;
+          if (xefg && frame.native_jitter_known && captured->dx11_full_sr_output) {
+            stream.standalone_guides.StampNativePair(captured->serial, captured->native_motion_source,
+                captured->native_depth_source, frame.source_generation, frame.source_sequence,
+                {contract.jitter_x, contract.jitter_y});
           }
           PublishStandaloneStreamlineCamera(stream, StandaloneStreamlineCamera11(stream, captured),
               stream.standalone_guides, captured, frame.source_generation, frame.source_sequence);
@@ -2709,7 +2696,7 @@ inline bool PrepareIndependentWindow(
           && stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence))) {
     delivery = &stream.standalone_guides;
   }
-  const bool native_only = game_input || NativeOnlyIndependentFg();
+  const bool native_only = game_input || !TemporalGuideEstimationEnabled();
   if (native_only && !delivery->HasNativePair(stream.temporal_epoch, sequence)) return false;
   if (!native_only && bridge_frame != nullptr && bridge_frame->pre_effects_color != nullptr
       && stream.temporal_source_new && !delivery->HasGuides(stream.temporal_epoch, sequence)) {
@@ -4379,7 +4366,6 @@ struct VulkanMfgBindings {
   std::shared_ptr<temporal_backend::standalone_xefg::streamline::Session::OutputEvidence> evidence;
   void* resolve_context = nullptr;
   std::optional<uint32_t>* installed_model = nullptr;
-  std::optional<uint32_t> requested_model;
 };
 
 template <bool DeviceScoped, temporal_backend::standalone_xefg_present::ResolveInputs Resolve = &ResolveStandaloneXeFGInputs,
@@ -4401,13 +4387,7 @@ inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
       if (info->observer_context) creation = *static_cast<const DxgiMfgCreation*>(info->observer_context);
     }
     const auto& legacy = creation.legacy;
-    VulkanMfgBindings bridge;
-    if constexpr (VulkanBridge) {
-      if (!info->observer_context) return WindowResult::INVALID_INPUT;
-      bridge = *static_cast<const VulkanMfgBindings*>(info->observer_context);
-    }
-    const auto model = legacy ? 1u : creation.initial ? (creation.initial->algorithm == fg_route_recommendation::Algorithm::VFG ? 2u : 1u)
-        : bridge.requested_model.value_or(dlss_mfg_startup.load(std::memory_order_acquire).model);
+    const auto model = (legacy ? 1u : dlss_mfg_startup.load(std::memory_order_acquire).model);
     const bool frayxel = model == ui::independent_fg_panel::kDlssMfgFrayxelModel;
     if (model == 1u) {
       if (fg::xefg::HasExternalReceiver(info->window)) return WindowResult::EXTERNAL_PENDING;
@@ -4446,6 +4426,11 @@ inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
       session->initial_admission = creation.initial;
     }
     session->EnableLiveMultiplier(true, {}, legacy ? LimitReader{&LegacyMfgWindow::Limit, legacy.get()} : LimitReader{&ReadStreamlineReflexLimit});
+    VulkanMfgBindings bridge;
+    if constexpr (VulkanBridge) {
+      if (info->observer_context == nullptr) return WindowResult::INVALID_INPUT;
+      bridge = *static_cast<const VulkanMfgBindings*>(info->observer_context);
+    }
     // The installed writer owns the rate independently of the selected game-input adapter.
     const WindowRead<uint32_t> read_rate = legacy ? WindowRead<uint32_t>{&LegacyMfgWindow::Rate, legacy.get()}
         : WindowRead<uint32_t>{+[]() noexcept { return dlss_mfg_multiplier.load(std::memory_order_relaxed); }};
@@ -4941,62 +4926,6 @@ inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneVfgWindowFunct
       return static_cast<temporal_backend::standalone_vfg::AsyncWindow*>(owner)->Present(sync, flags, receipt);
     }};
 
-// Use the VFG model's existing CUDA requirement against the actual adapter.
-// Device enumeration is performed only at implicit output startup, never per frame.
-inline fg_route_recommendation::Support ReadVfgDeviceCapability(LUID luid, uint32_t vendor) {
-  using fg_route_recommendation::Support;
-  if (vendor && vendor != 0x10de) return Support::UNSUPPORTED;
-  const auto module = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-  if (!module) return Support::UNKNOWN;
-  struct DriverModule { HMODULE handle; ~DriverModule() { FreeLibrary(handle); } } lease{module};
-  temporal_backend::vfg::internal::CudaApi cuda;
-  const auto bind = [&](const char* name, auto& function) {
-    function = reinterpret_cast<std::remove_reference_t<decltype(function)>>(GetProcAddress(module, name));
-    return function != nullptr;
-  };
-  if (!bind("cuInit", cuda.init) || !bind("cuDeviceGetCount", cuda.device_count)
-      || !bind("cuDeviceGet", cuda.device_get) || !bind("cuDeviceGetLuid", cuda.device_luid)
-      || !bind("cuDeviceGetAttribute", cuda.device_attribute) || cuda.init(0) != 0) return Support::UNKNOWN;
-  int count = 0;
-  if (cuda.device_count(&count) != 0) return Support::UNKNOWN;
-  bool known = true;
-  for (int ordinal = 0; ordinal < count; ++ordinal) {
-    int device = 0;
-    LUID candidate{};
-    unsigned nodes = 0;
-    if (cuda.device_get(&device, ordinal) != 0
-        || cuda.device_luid(reinterpret_cast<char*>(&candidate), &nodes, device) != 0) {
-      known = false;
-      continue;
-    }
-    if (candidate.LowPart != luid.LowPart || candidate.HighPart != luid.HighPart) continue;
-    if (nodes != 1) return Support::UNSUPPORTED;
-    int major = 0, minor = 0;
-    if (cuda.device_attribute(&major, temporal_backend::vfg::internal::COMPUTE_CAPABILITY_MAJOR, device) != 0
-        || cuda.device_attribute(&minor, temporal_backend::vfg::internal::COMPUTE_CAPABILITY_MINOR, device) != 0)
-      return Support::UNKNOWN;
-    return temporal_backend::vfg::internal::SupportsModelComputeCapability(major, minor)
-        ? Support::SUPPORTED : Support::UNSUPPORTED;
-  }
-  return known ? Support::UNSUPPORTED : Support::UNKNOWN;
-}
-
-inline fg_route_recommendation::Support ProbeVfgDevice(LUID luid, uint32_t vendor) {
-  using namespace fg_route_recommendation;
-  static std::mutex mutex;
-  static VfgAdapterAdmissions admissions;
-  const auto key = (static_cast<uint64_t>(static_cast<uint32_t>(luid.HighPart)) << 32) | luid.LowPart;
-  if (!key) return Support::UNKNOWN;
-  {
-    const std::lock_guard lock(mutex);
-    if (const auto known = admissions.Find(key); known != Support::UNKNOWN) return known;
-  }
-  const auto observed = ReadVfgDeviceCapability(luid, vendor);
-  const std::lock_guard lock(mutex);
-  admissions.Remember(key, observed);
-  return admissions.Find(key);
-}
-
 // No preference is saved here. Exclude a private writer only on actual negative evidence;
 // the chosen backend's normal initialization must still establish its own output.
 inline uint32_t InitialDxgiEngine(const temporal_dxgi::FactoryRequest& request, const InitialXeSSAdmission* initial) {
@@ -5068,15 +4997,13 @@ inline HRESULT CreateIndependentDxgiRoute(
   const auto engine = legacy ? (fallback ? 1u : kDlssMfgEngine)
       : InitialDxgiEngine(*request, initial.get());
   if (initial && engine != kDlssMfgEngine && !initial->independent_matches) return S_FALSE;
-  const bool independent = legacy ? EffectiveIndependentFgEnabled()
-      : initial && initial->automatic_vfg_fallback ? independent_fg_enabled.load() != 0 : IndependentFgEnabledForEngine(engine);
+  const bool independent = legacy ? EffectiveIndependentFgEnabled() : IndependentFgEnabledForEngine(engine);
   const bool use_video = sr::video::Requested();
   const bool use_hdr = hdr::Requested() && !request->description->Stereo
       && !(request->description->Flags & (DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED | DXGI_SWAP_CHAIN_FLAG_RESTRICTED_CONTENT));
   const bool direct_output = (use_video || use_hdr) && !independent;
   const bool dlss_mfg = independent && engine == kDlssMfgEngine;
-  const auto dlss_model = legacy ? 1u : initial ? (initial->algorithm == fg_route_recommendation::Algorithm::VFG ? 2u : 1u)
-      : dlss_mfg_startup.load(std::memory_order_acquire).model;
+  const auto dlss_model = legacy ? 1u : dlss_mfg_startup.load(std::memory_order_acquire).model;
   const bool native_dlss = dlss_mfg && dlss_model == 0;
   const bool use_vfg = independent && (engine == kNvidiaVfgEngine || (dlss_mfg && dlss_model == 2));
   const bool use_xefg = independent && engine == 1;
@@ -5576,10 +5503,6 @@ inline HRESULT CreateIndependentDxgiRoute(
       std::exchange(*output, nullptr)->Release();
       return decline(Startup::FAILED);
     }
-    if (independent && initial && initial->automatic_vfg_fallback) {
-      constexpr uint32_t marker = 1;
-      (*output)->SetPrivateData(kAutomaticVfgFallback, sizeof(marker), &marker);
-    }
     if (legacy && !fallback && registered == S_OK) legacy->attached.store(true, std::memory_order_release);
     if (SUCCEEDED(registered) && dx12 && (guided || frayxel)) {
       fg::input::route.Attach(reinterpret_cast<uintptr_t>(*output), reinterpret_cast<uintptr_t>(request->window));
@@ -5613,29 +5536,6 @@ inline HRESULT CreateIndependentDxgi(
   using Status = temporal_dxgi::StartupOutcome;
   if (!request || !output || !request->description || !request->window || !request->device_or_queue) return S_FALSE;
   try {
-    // A real DXGI device/queue selects the adapter, not the display name or
-    // another GPU present in the machine. A VFG-incompatible adapter tries XeSS.
-    auto vfg_capability = fg_route_recommendation::Support::UNKNOWN;
-    const auto preference = ReadFgRouteIntent();
-    if (preference.ImplicitRoute() && !preference.pending_algorithm
-        && dlss_mfg_startup.load(std::memory_order_acquire).model == 2 && independent_fg_enabled.load()) {
-      Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
-      Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
-      Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
-      if (SUCCEEDED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&dxgi)))) {
-        dxgi->GetAdapter(&adapter);
-      } else if (request->factory && SUCCEEDED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&queue)))) {
-        Microsoft::WRL::ComPtr<ID3D12Device> device;
-        Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
-        if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device))) && SUCCEEDED(request->factory->QueryInterface(IID_PPV_ARGS(&factory))))
-          factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter));
-      }
-      DXGI_ADAPTER_DESC desc{};
-      if (adapter && SUCCEEDED(adapter->GetDesc(&desc))) {
-        const auto ids = adapter_identity::QueryDeviceIds(desc.AdapterLuid);
-        vfg_capability = ProbeVfgDevice(desc.AdapterLuid, ids.valid ? ids.vendor : 0);
-      }
-    }
     const auto intent = ReadFgRouteIntent();
     const auto projected = pending_fg_startup_algorithm.load(std::memory_order_acquire);
     const bool pending = intent.pending_algorithm && *intent.pending_algorithm == projected;
@@ -5657,8 +5557,8 @@ inline HRESULT CreateIndependentDxgi(
           && GetProcAddress(module->image, dx12 ? temporal_dxgi::SUPPORTS_XEFG_HANDOFF : SUPPORTS_XEFG_HANDOFF_DX11);
     }
     const auto input = fg::input::route.Selected();
-    const bool implicit = pending || (!intent.pending_algorithm && intent.ImplicitRoute()
-        && independent_dxgi_backend.load(std::memory_order_relaxed) == kDlssMfgEngine && IndependentFgEnabledForEngine(kDlssMfgEngine)
+    const bool implicit = pending || (!intent.pending_algorithm && intent.ImplicitXeSS()
+        && independent_dxgi_backend.load(std::memory_order_relaxed) == kDlssMfgEngine && EffectiveIndependentFgEnabled()
         && input != fg::input::Source::DLSS_G);
     const auto current = (implicit ? std::make_shared<std::atomic_bool>(true) : nullptr);
     auto window = BeginLegacyMfgWindow(request->window, intent, eligible, current);
@@ -5678,10 +5578,6 @@ inline HRESULT CreateIndependentDxgi(
         }
         if (!CurrentFgRouteRevision(intent.revision)) return S_FALSE;
       } else {
-        const auto choice = fg_route_recommendation::SelectImplicitOutputModel(intent.ImplicitRoute(),
-            dlss_mfg_startup.load(std::memory_order_acquire).model, vfg_capability);
-        initial->algorithm = choice.model == 2 ? fg_route_recommendation::Algorithm::VFG : fg_route_recommendation::Algorithm::XESS;
-        initial->automatic_vfg_fallback = choice.vfg_fallback;
         initial->demand = {.multiplier = (dynamic.enabled ? dynamic.maximum : ImplicitMfgRate() ? 0u : dlss_mfg_multiplier.load()),
                            .dynamic = dynamic.enabled, .implicit_dynamic = ImplicitDynamicMfgRate()};
       }

@@ -30,10 +30,6 @@ inline constexpr unsigned int BLOCKING_EVENT_SYNC = 1;
 inline constexpr unsigned int DISABLE_EVENT_TIMING = 2;
 inline constexpr int COMPUTE_CAPABILITY_MAJOR = 75;
 inline constexpr int COMPUTE_CAPABILITY_MINOR = 76;
-
-constexpr bool SupportsModelComputeCapability(int major, int minor) noexcept {
-  return (major == 8 && minor == 9) || major == 10 || major == 12;
-}
 inline constexpr int D3D12_CIG_SUPPORTED = 135;
 inline constexpr int CIG_D3D12_COMMAND_QUEUE = 1;
 inline constexpr int CIG_ENABLED = 8;

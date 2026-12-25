@@ -122,7 +122,6 @@ class VulkanMfg {
   VkSwapchainKHR Identity() const noexcept { return identity_.chain; }
   bool UsesSharedColor() const noexcept { return shared_retired_ != nullptr; }
   bool UsesVfg() const noexcept { return vfg_ != nullptr; }
-  bool AutomaticVfgFallback() const noexcept { return automatic_vfg_fallback_; }
   std::optional<uint32_t> InstalledModel() const noexcept { return installed_model_; }
 
   struct Delivery {
@@ -197,16 +196,7 @@ class VulkanMfg {
                  VulkanOutput request) {
     using namespace temporal_backend;
     if (!window || !IsWindow(window) || !GetClientRect(window, &client_)) return Startup::UNSUPPORTED;
-    auto choice = dlss_mfg_startup.load(std::memory_order_acquire);
-    const auto intent = ReadFgRouteIntent();
-    if (request.mfg && intent.ImplicitRoute() && !intent.pending_algorithm && choice.model == 2 && interop_.dx12) {
-      const auto luid = interop_.dx12->GetAdapterLuid();
-      const auto ids = adapter_identity::QueryDeviceIds(luid);
-      const auto selected = fg_route_recommendation::SelectImplicitOutputModel(true, choice.model,
-          ProbeVfgDevice(luid, ids.valid ? ids.vendor : 0));
-      choice.model = selected.model;
-      automatic_vfg_fallback_ = selected.vfg_fallback;
-    }
+    const auto choice = dlss_mfg_startup.load(std::memory_order_acquire);
     const bool vfg = request.mfg && choice.model == ui::independent_fg_panel::kDlssMfgVfgModel;
     auto create_frontend = module.create_frontend12;
     if (vfg) {
@@ -348,7 +338,6 @@ class VulkanMfg {
       bindings_.evidence = std::make_shared<standalone_xefg::streamline::Session::OutputEvidence>();
       bindings_.resolve_context = this;
       bindings_.installed_model = &installed_model_;
-      bindings_.requested_model = choice.model;
       create.window.observer_context = &bindings_;
     }
     std::filesystem::path library;
@@ -949,7 +938,6 @@ class VulkanMfg {
   Delivery delivery_;
   // Bound at successful writer creation, before this output is published.
   std::optional<uint32_t> installed_model_;
-  bool automatic_vfg_fallback_ = false;
   VulkanMfgBindings bindings_;
   uint64_t sequence_ = 0;
   UINT sync_ = 0;

@@ -111,8 +111,6 @@ struct PresentSlot {
   VkSemaphore delivered = VK_NULL_HANDLE;
   uint64_t acquire_id = 0;
   uint64_t presented_acquire = 0;
-  uint64_t native_md_acquire = 0;
-  std::shared_ptr<GuideSubmitProof> native_md_proof;
 };
 
 // The caller protects native_guides with the window's mutex. Prefer exact
@@ -310,7 +308,6 @@ struct PresentWindow {
   VkImageUsageFlags usage = 0;
   std::shared_mutex calls;
   bool accepting = true;
-  std::atomic_bool native_md_confirmed{false};
   vulkan_backend::QueueReceipts work;
   vulkan_backend::PhysicalBinaryWait present_wait;
   std::vector<PresentSlot> images;
@@ -461,8 +458,6 @@ struct PresentOutputReceipt {
   bool generated_submitted = false;
   bool mfg_live_rate = false;
   std::optional<uint32_t> mfg_model;
-  bool automatic_vfg_fallback = false;
-  bool native_md_confirmed = false;
   uint32_t mfg_submitted_rate = 0;
   uint32_t mfg_rejected_rate = 0;
   temporal_backend::dlss_mfg::LiveRateStatus mfg_rate{};
@@ -500,7 +495,6 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
     PresentOutputReceipt receipt{.scrgb = window->color_space == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT,
         .mfg = output.mfg, .registered = true, .independent_attached = output.fg,
         .companion_available = window->module != nullptr, .fg_startup = window->fg_startup};
-    receipt.native_md_confirmed = window->native_md_confirmed.load(std::memory_order_relaxed);
     bool current_group = false;
     int64_t bound_ns = 0;
     if (const auto ns = window->nr_last_submitted_ns.load(std::memory_order_relaxed); ns != 0) {
@@ -509,16 +503,6 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
     {
       std::shared_lock source_lock(window->native_guides_mutex);
       const auto now = SteadyNowNs();
-      if (!receipt.native_md_confirmed) {
-        for (const auto& slot : window->images) {
-          if (slot.native_md_acquire != 0 && slot.native_md_acquire == slot.acquire_id && slot.native_md_proof
-              && slot.native_md_proof->latest.load(std::memory_order_acquire)) {
-            receipt.native_md_confirmed = true;
-            window->native_md_confirmed.store(true, std::memory_order_relaxed);
-            break;
-          }
-        }
-      }
       receipt.nvof = window->nvof_receipt;
       receipt.guide_depth = window->guide_depth;
       const auto configuration = configuration_generation.load();
@@ -919,8 +903,7 @@ inline VulkanOutput PresentWindow::Output() const noexcept {
 inline void PresentOutputReceipt::ReadMfgDelivery(VulkanMfg& output, bool current_group, int64_t bound_ns) noexcept {
   const auto delivery = output.LastDelivery();
   delivery.Apply(*this, current_group, bound_ns, SteadyNowNs());
-  mfg_model = output.InstalledModel();
-  automatic_vfg_fallback = output.AutomaticVfgFallback();
+  if (generated_submitted) { mfg_model = output.InstalledModel(); }
 }
 
 inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
@@ -1591,9 +1574,6 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       }
       if (receipt.guides_submitted) {
         window->targets = receipt.guides;
-        if (receipt.native_motion && receipt.native_depth && receipt.dx12.motion_ready && receipt.dx12.depth_ready
-            && has_native_motion && has_native_depth && native.motion.buffer != native.depth.buffer)
-          window->native_md_confirmed.store(true, std::memory_order_relaxed);
       }
       {
         std::unique_lock lock(window->native_guides_mutex);
@@ -1986,9 +1966,6 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   {
     std::unique_lock lock(window->native_guides_mutex);
     slot.presented_acquire = slot.acquire_id;
-    if (slot.native_md_acquire == slot.acquire_id && slot.native_md_proof
-        && slot.native_md_proof->latest.load(std::memory_order_acquire))
-      window->native_md_confirmed.store(true, std::memory_order_relaxed);
     if (source.color != VK_NULL_HANDLE) {
       using temporal_backend::MotionSourceDx12;
       const auto now = SteadyNowNs();
@@ -2021,11 +1998,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
     VulkanMfg::Frame bridge{source, receipt, prepared.frame_ms, prepared.nr_edited};
     const auto cap = (fg && !NrYieldsToForeign() ? ConfiguredIndependentFgOutputFps() : 0u);
     if (window->mfg) {
-      const bool color_only = window->mfg->UsesVfg()
-          || window->mfg->InstalledModel() == ui::independent_fg_panel::kDlssMfgFrayxelModel;
-      const bool accepted_guides = color_only || !NativeOnlyIndependentFg()
-          || (receipt.native_motion && receipt.native_depth && receipt.dx12.motion_ready && receipt.dx12.depth_ready);
-      config = {.extent = window->extent, .enabled = fg && prepared.fg_requested && accepted_guides, .context = &bridge};
+      config = {.extent = window->extent, .enabled = fg && prepared.fg_requested, .context = &bridge};
       if (route.FsrBridge()) window->mfg->ConfigureFsr(*window->module, cap, pacing);
     } else if (window->module->apply_ffx_pacing_vk != nullptr) {
       const auto settings = RequestedFfxPacing();

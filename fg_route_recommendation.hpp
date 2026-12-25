@@ -7,50 +7,12 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <map>
 
 namespace renodx::addons::dlss5::fg_route_recommendation {
 
 enum class Algorithm : uint8_t { XESS, DLSS, VFG, FSR, FRAYXEL };
 enum class Method : uint8_t { STREAMLINE, INTEL_SDK, NEXUS, FSR };
 enum class Support : uint8_t { UNKNOWN, UNSUPPORTED, SUPPORTED };
-// Capability observations belong to a concrete adapter. Unknown is not a
-// permanent verdict, and another adapter's result cannot replace an owner.
-class VfgAdapterAdmissions {
- public:
-  Support Find(uint64_t adapter) const {
-    const auto found = known_.find(adapter);
-    return found == known_.end() ? Support::UNKNOWN : found->second;
-  }
-  void Remember(uint64_t adapter, Support support) {
-    if (support != Support::UNKNOWN) known_[adapter] = support;
-  }
- private:
-  std::map<uint64_t, Support> known_;
-};
-
-struct ImplicitOutputModel {
-  uint32_t model;
-  bool vfg_fallback;
-};
-constexpr ImplicitOutputModel SelectImplicitOutputModel(bool implicit, uint32_t requested_model, Support vfg) {
-  const bool fallback = implicit && requested_model == 2 && vfg == Support::UNSUPPORTED;
-  return {fallback ? 1u : requested_model, fallback};
-}
-
-// Positive evidence must describe the guides of this output, not another
-// resource pair on a different device or an estimated substitute.
-struct NativeMdEvidence {
-  uintptr_t motion = 0, depth = 0, color = 0;
-  uintptr_t motion_device = 0, depth_device = 0, output_device = 0;
-  bool matched_output = false, valid_motion = false, valid_depth = false;
-  constexpr bool Confirmed() const noexcept {
-    return matched_output && motion && depth && motion != depth && motion != color && depth != color
-        && output_device && motion_device == output_device && depth_device == output_device
-        && valid_motion && valid_depth;
-  }
-};
-
 enum class Reason : uint8_t { NONE, PENDING, DEVICE_OR_RUNTIME, FORMAT, INPUT, WINDOW, MULTIPLIER, DYNAMIC };
 
 struct RetiredStreamlineTrial {

@@ -2880,7 +2880,6 @@ inline constexpr Translation kSl[] = {
     {"Keep current driver cap and stop managing", "Ohrani trenutno omejitev gonilnika in ustavi upravljanje"},
     {"The restored cap is pending and Reflex cannot currently apply it.", "Obnovljena omejitev čaka na ponovni zagon in Reflex je trenutno ne more uporabiti."},
     {"Nexus retains the Reflex cap until restart.", "Nexus ohrani omejitev Reflex do ponovnega zagona."},
-    {"Defaults to XeSS-FG with game motion and depth, otherwise VFG.", "Privzeto XeSS-FG z gibanjem in globino igre, sicer VFG."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

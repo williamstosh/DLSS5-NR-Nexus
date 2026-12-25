@@ -40,7 +40,6 @@
 #include "fg_frame.hpp"
 #include "fg_input.hpp"
 #include "output_framerate.hpp"
-#include "native_md_dxgi.hpp"
 #include "submission_tracker.hpp"
 #include "temporal_dxgi_native.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -640,8 +639,6 @@ struct Context {
   bool last_id_known = false;
   uint32_t source_native_guide_id = 0;
   uint8_t source_native_guides = 0;
-  output_framerate::NativeMdTagPair native_md_tags;
-  uint64_t native_md_probe_after = 0;
   bool enabled = false;
   ComPtr<IUnknown> bridge_application_device11;
   ComPtr<IUnknown> bridge_proxy_device11;
@@ -1240,8 +1237,6 @@ inline void RegisterOutput(Context* context, const void* receiver = nullptr) {
        }});
   if (context->output_identity != output) {
     context->status = {};
-    context->native_md_tags = {};
-    context->native_md_probe_after = 0;
     context->output_identity = output;
   }
   output_framerate::ObserveXeFGMetadata(context->output_identity, context->init.max_interpolated + 1,
@@ -2308,7 +2303,6 @@ struct PresentFrame {
   ComPtr<IDXGISwapChain3> swapchain;
   ComPtr<ID3D12Resource> backbuffer;
   FrameInput input;
-  output_framerate::NativeMdTagPair native_md_tags;
   fg::input::Lease game_input_lease;
   uintptr_t proxy_identity = 0;
   uint64_t serial = 0;
@@ -2510,8 +2504,6 @@ inline PresentFrame BeginPresent(IDXGISwapChain* swapchain, UINT flags, PresentU
           .ui_composition = context->ui_composition,
           .diagnostic_context = reinterpret_cast<uintptr_t>(context.get())};
       present.input.output = context->output_identity;
-      if (has_present_id && !repeated && context->native_md_tags.output == present.input.output
-          && context->native_md_tags.present_id == context->present_id) present.native_md_tags = context->native_md_tags;
       present.input.recording_device = context->proxy_recording_device.Get();
       present.service_eligible = present.service_owned && !repeated;
       context->present_colors.emplace(present.serial, Context::PresentColors{.xefg_owned = present.service_owned});
@@ -2794,12 +2786,6 @@ inline void EndPresent(PresentFrame* present, HRESULT present_result = E_FAIL,
   const bool ordinary_submitted = present->service_result == Result::ORDINARY_SUBMITTED;
   const bool ordinary_off_submitted = present->ordinary_off.access.call != 0 && present->ordinary_claim == OrdinaryPresentClaim::COVERED;
   const bool delivered = present_result == S_OK;
-  if (same_output && delivered && !present->repeated && present->input.has_present_id
-      && present->serial > context.status_ambiguous_through
-      && present->native_md_tags.Matches(present->input.output, present->input.present_id)) {
-    output_framerate::ObservePresentedNativeMd(present->input.output);
-    context.native_md_tags = {};
-  }
   const bool failed_delivery = (submitted || ordinary_submitted) && !delivered;
   if (context.status.pending_call == present->serial) {
     context.status.pending_call = 0;
@@ -3579,51 +3565,6 @@ struct SdkHooks {
     return it->second->init.flags;
   }
 
-  static void ObservePassiveNativeMdTag(void* handle, ID3D12CommandList* list, uint32_t id, const abi::Resource& data) {
-    if (!data.resource || (data.type != 1 && data.type != 2)
-        || (data.validity != 0 && data.validity != 1)) return;
-    std::shared_ptr<Context> context;
-    output_framerate::OutputIdentity output;
-    {
-      std::unique_lock lock(state.mutex);
-      const auto it = state.contexts.find(handle);
-      if (it == state.contexts.end()) return;
-      context = it->second;
-      output = context->output_identity;
-      if (!output || output_framerate::NativeMdConfirmed(output)) return;
-      auto& tags = context->native_md_tags;
-      if (tags.output != output || tags.present_id != id) {
-        if (tags.output == output && GetTickCount64() < context->native_md_probe_after) return;
-        tags = {.output = output, .present_id = id};
-        context->native_md_probe_after = GetTickCount64() + 1000;
-      }
-    }
-    auto* resource = data.resource;
-    renodx::utils::directx::NativeFromReShadeProxy(&resource);
-    const auto desc = resource->GetDesc();
-    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
-        || desc.SampleDesc.Count != 1 || data.size.x <= 1 || data.size.y <= 1
-        || uint64_t{data.base.x} + data.size.x > desc.Width || uint64_t{data.base.y} + data.size.y > desc.Height
-        || (data.type == 1 ? !native_md_dxgi::DepthFormat(desc.Format) : !native_md_dxgi::MotionFormat(desc.Format))) return;
-    ComPtr<ID3D12Device> device;
-    if (FAILED(resource->GetDevice(IID_PPV_ARGS(&device)))
-        || reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(device.Get())) != output.device) return;
-    output_framerate::NativeMdTagPair::Guide proof{
-        .identity = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(resource)),
-        .through_present = data.validity == 0};
-    if (!proof.through_present) {
-      if (!list) return;
-      proof.submitted = submission::ObservePassiveNativeForward(list);
-      if (!proof.submitted) return;
-    }
-    std::unique_lock lock(state.mutex);
-    const auto it = state.contexts.find(handle);
-    if (it == state.contexts.end() || it->second != context || context->output_identity != output) return;
-    auto& tags = context->native_md_tags;
-    if (tags.output != output || tags.present_id != id) return;
-    (data.type == 1 ? tags.depth : tags.motion) = std::move(proof);
-  }
-
   static int32_t Resource(void* handle, ID3D12CommandList* list, uint32_t id, const abi::Resource* data) {
     if (!stopped.load()) PinRuntimeCallback();
     if (const auto* input = game_input.load(); input && data) {
@@ -3839,7 +3780,6 @@ struct SdkHooks {
           && source->root->temporal_access.context == reinterpret_cast<uintptr_t>(handle);
       if (!temporal_tag && status == 0 && data != nullptr && data->resource != nullptr
           && (data->type == 1 || data->type == 2) && data->size.x != 0 && data->size.y != 0) {
-        try { ObservePassiveNativeMdTag(handle, list, id, *data); } catch (...) { /* Optional observation. */ }
         std::unique_lock lock(state.mutex);
         if (const auto it = state.contexts.find(handle); it != state.contexts.end()) {
           if (it->second->source_native_guide_id != id) {

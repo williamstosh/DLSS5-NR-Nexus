@@ -4,7 +4,6 @@
 #include "../fg_route_demand.hpp"
 #include "../temporal/xefg_streamline_admission.hpp"
 #include "../temporal/dlss_mfg_live_rate.hpp"
-#include "../temporal/vfg_generator_dx12_abi.hpp"
 
 namespace initial_xess_admission_cases {
 
@@ -23,102 +22,7 @@ void Run(Check&& check) {
       "known unsupported implicit Auto uses the actual fixed writer rather than on-demand generation");
   check(rate::ResolveNativeDynamicIntent({true, 90, 4}, false, false) == rate::DynamicOptions{true, 90, 4},
       "an explicit native Dynamic request keeps its refusal feedback");
-  using fg_route_config::Decode;
-  using fg_route_config::AUTO_NATIVE_MD;
-  check(Decode({}).ImplicitVfg(), "unobserved native guides use the color-only VFG default");
-  check(Decode({{AUTO_NATIVE_MD, "1"}}).ImplicitXeSS(), "confirmed game or add-on M/D selects XeSS");
-  check(Decode({{"NRTemporalGuideEstimation", "1"}}).ImplicitVfg(), "estimated M/D does not imply game motion/depth");
-  check(Decode({{AUTO_NATIVE_MD, "invalid"}}).ImplicitVfg(), "invalid evidence does not impersonate native M/D");
-  check(Decode({}, {}, true).ImplicitXeSS(), "confirmed unavailable VFG allows XeSS instead");
-  check(Decode({{"NRIndependentFGBackend", "3"}, {"NRDLSSMFGModel", "2"}, {AUTO_NATIVE_MD, "1"}}, {}, true).route.model == 2,
-        "VFG unavailability or native guides do not override an explicit VFG decision");
-  check(Decode({{"NRIndependentFGBackend", "3"}}).route.model == 1,
-        "historical explicit B=3 with absent M keeps its prior XeSS meaning");
-  check(Decode({{"NRFrameGenerationInput","1"}}).ImplicitXeSS(), "explicit game protocol excludes color-only VFG");
-  namespace vfg = temporal_backend::vfg::internal;
-  check(!vfg::SupportsModelComputeCapability(7,5) && !vfg::SupportsModelComputeCapability(8,6)
-      && vfg::SupportsModelComputeCapability(8,9) && vfg::SupportsModelComputeCapability(12,0),
-        "default adapter admission and actual generator share the same compute-capability requirement");
-  using fg_route_config::UsesImplicitXeSSEstimation;
-  fg_route_config::Raw fallback{{"NRIndependentFG", "1"}};
-  check(UsesImplicitXeSSEstimation(fallback, Decode(fallback, {}, true), true),
-        "VFG-excluded active FG with absent optical-flow preference uses the existing estimates");
-  check(!UsesImplicitXeSSEstimation(fallback, Decode(fallback), false)
-      && !UsesImplicitXeSSEstimation({}, Decode({}, {}, true), true),
-        "compatible VFG or disabled FG does not enable estimation");
-  fallback["NRTemporalGuideEstimation"] = "0";
-  check(!UsesImplicitXeSSEstimation(fallback, Decode(fallback, {}, true), true),
-        "explicit optical-flow Off is not overridden");
-  fallback["NRTemporalGuideEstimation"] = "1";
-  check(!UsesImplicitXeSSEstimation(fallback, Decode(fallback, {}, true), true),
-        "explicit optical-flow On already follows its existing route");
-  fallback["NRIndependentFG"] = "2";
-  for (const auto* setting : {"0", "1"}) {
-    fallback["NRTemporalGuideEstimation"] = setting;
-    check(!UsesImplicitXeSSEstimation(fallback, Decode(fallback, {}, true), true),
-          "native-only request preserves explicit estimation preference");
-  }
-  fallback.erase("NRTemporalGuideEstimation");
-  check(!UsesImplicitXeSSEstimation(fallback, Decode(fallback, {}, true), true),
-        "native-only request does not silently start estimation");
-  check(!fg_route_config::AllowsEstimatedFgRequest(0) && fg_route_config::AllowsEstimatedFgRequest(1)
-        && !fg_route_config::AllowsEstimatedFgRequest(2),
-        "native-only FG cannot consume estimated guides even when NR uses optical flow");
-  using fg_route_recommendation::SelectImplicitOutputModel;
-  using fg_route_recommendation::VfgAdapterAdmissions;
-  using DeviceSupport = fg_route_recommendation::Support;
-  for (bool a_first : {false, true}) {
-    VfgAdapterAdmissions adapters;
-    const uint64_t a = 11, b = 22;
-    adapters.Remember(a_first ? a : b, a_first ? DeviceSupport::UNSUPPORTED : DeviceSupport::SUPPORTED);
-    adapters.Remember(a_first ? b : a, a_first ? DeviceSupport::SUPPORTED : DeviceSupport::UNSUPPORTED);
-    check(SelectImplicitOutputModel(true, 2, adapters.Find(a)).model == 1
-        && SelectImplicitOutputModel(true, 2, adapters.Find(b)).model == 2,
-        "adapter order never changes another output's implicit model");
-    adapters.Remember(33, DeviceSupport::UNKNOWN);
-    check(SelectImplicitOutputModel(true, 2, adapters.Find(33)).model == 2,
-        "unknown adapter preserves requested default");
-    adapters.Remember(33, DeviceSupport::UNSUPPORTED);
-    check(SelectImplicitOutputModel(true, 2, adapters.Find(33)).vfg_fallback
-        && SelectImplicitOutputModel(false, 2, adapters.Find(33)).model == 2
-        && SelectImplicitOutputModel(true, 2, adapters.Find(b)).model == 2,
-        "a later matched unsupported adapter selects only its own implicit XeSS choice");
-  }
-  fg_route_config::AutoNativeMdSaveState saves;
-  check(saves.Begin(10, 1) && !saves.Begin(11, 1),
-        "one pending recommendation while profile worker owns the save");
-  saves.Finish(false, 20);
-  check(!saves.Begin(1019, 1) && saves.Begin(1020, 1),
-        "queue rejection and asynchronous cancellation release for a bounded idle retry");
-  saves.Skip(2);
-  check(!saves.Begin(2020, 2) && saves.Begin(2020, 3),
-        "explicit or already saved route skipped until a new settings revision");
-  saves.Finish(true, 2021);
-  check(saves.Begin(2021, 4), "successful worker completion permits verifying the saved route");
-  saves.Skip(4);
-  check(!saves.Begin(5000, 4), "stable persisted hint does not cause repeated checks");
-  const fg_route_recommendation::NativeMdEvidence game_proof{
-      .motion = 1, .depth = 2, .color = 3, .motion_device = 7, .depth_device = 7, .output_device = 7,
-      .matched_output = true, .valid_motion = true, .valid_depth = true};
-  check(game_proof.Confirmed(), "successful matched native M+D qualifies");
-  auto unrelated = game_proof;
-  unrelated.matched_output = false;
-  check(!unrelated.Confirmed(), "unmatched game output cannot recommend XeSS");
-  auto mismatched_device = game_proof;
-  mismatched_device.depth_device = 8;
-  check(!mismatched_device.Confirmed(), "auxiliary device depth cannot recommend XeSS");
-  auto rgba = game_proof;
-  rgba.valid_motion = false;
-  check(!rgba.Confirmed(), "non-motion format cannot recommend XeSS");
-  auto estimated = game_proof;
-  estimated.motion = 0;
-  check(!estimated.Confirmed(), "missing native motion cannot recommend XeSS");
-  auto duplicated = game_proof;
-  duplicated.depth = duplicated.motion;
-  check(!duplicated.Confirmed(), "two aliases of one image cannot recommend XeSS");
-  check(fg_route_config::MfgRate({{AUTO_NATIVE_MD,"1"}}).implicit_auto
-      && fg_route_config::MfgRate({}).implicit_auto,
-        "new route evidence preserves native Dynamic Auto default");
+  check(fg_route_config::Decode({}).ImplicitXeSS(), "missing B/M uses current-device admission");
   check(!fg_route_config::Decode({{"NRIndependentFGBackend", "3"}}).ImplicitXeSS()
         && !fg_route_config::Decode({{"NRDLSSMFGModel", "1"}}).ImplicitXeSS(),
         "explicit B3 or M1 is not the implicit candidate even when numerically identical");

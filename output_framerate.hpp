@@ -309,25 +309,6 @@ struct OutputIdentity {
   bool operator==(const OutputIdentity&) const = default;
 };
 
-// Native XeSS-FG tags must belong to one real present ID and output generation.
-// ONLY_NOW resources require a forwarded recording; UNTIL_PRESENT tags are
-// consumed by the actual accepted SDK Present itself.
-struct NativeMdTagPair {
-  struct Guide {
-    uintptr_t identity = 0;
-    bool through_present = false;
-    std::shared_ptr<submission::PassiveNativeForward> submitted;
-    bool Ready() const noexcept { return identity && (through_present || (submitted && submitted->Submitted())); }
-  };
-  OutputIdentity output;
-  uint32_t present_id = 0;
-  Guide motion, depth;
-  bool Matches(const OutputIdentity& actual, uint32_t id) const noexcept {
-    return output && output == actual && present_id == id && motion.identity != depth.identity
-        && motion.Ready() && depth.Ready();
-  }
-};
-
 // A monitor may miss the live receipt briefly without updating its clock.
 struct MonitorPresenterSample {
   OutputIdentity output;
@@ -743,8 +724,6 @@ struct Output {
   Stream stream;
   NativeBinding native;
   NativeFsrBinding fsr;
-  std::shared_ptr<submission::PassiveNativeForward> native_md_submission;
-  bool native_md_confirmed = false;
   uint64_t sdk_present_call = 0;
   uint64_t sdk_color_call = 0;
   bool sdk_handles_color = false;
@@ -1129,73 +1108,6 @@ inline OutputIdentity MatchNativeSwapchain(uintptr_t native_swapchain) {
     match = candidate.identity;
   }
   return match;
-}
-
-// The native FSR proxy may own an inner DXGI swapchain. Resolve only the
-// actual native chain or a unique registered HWND/device pair, exactly as the
-// native monitor binding does. This lookup has no effect on FG settings.
-inline OutputIdentity MatchNativeFsrConfiguredOutput(uintptr_t chain, uintptr_t window, uintptr_t device) {
-  if (!chain) return {};
-  std::shared_lock lock(internal::state.mutex);
-  OutputIdentity match;
-  for (const auto& [_, output] : internal::state.present) {
-    if (output.native_swapchain != chain) continue;
-    if (match) return {};
-    match = output.identity;
-  }
-  if (match || !window || !device) return match;
-  for (const auto& [_, output] : internal::state.present) {
-    if (output.window != window || output.identity.device != device) continue;
-    if (match) return {};
-    match = output.identity;
-  }
-  return match;
-}
-
-// A record belongs to its output generation. An accepted SDK call is not
-// yet a submitted native guide pair; a real producer command forward or
-// successful matching SDK Present completes the positive evidence.
-inline void ObserveNativeMdSubmission(const OutputIdentity& identity,
-    std::shared_ptr<submission::PassiveNativeForward> proof) {
-  if (!identity || !proof) return;
-  std::unique_lock lock(internal::state.mutex);
-  auto* output = internal::FindOutput(identity);
-  if (!output) return;
-  if (output->native_md_submission && output->native_md_submission->Submitted()) {
-    output->native_md_confirmed = true;
-    output->native_md_submission.reset();
-  }
-  if (!output->native_md_confirmed) output->native_md_submission = std::move(proof);
-}
-
-inline void ObservePresentedNativeMd(const OutputIdentity& identity) {
-  if (!identity) return;
-  std::unique_lock lock(internal::state.mutex);
-  if (auto* output = internal::FindOutput(identity); output != nullptr) {
-    output->native_md_confirmed = true;
-    output->native_md_submission.reset();
-  }
-}
-
-inline bool NativeMdConfirmed(const OutputIdentity& identity) {
-  if (!identity) return false;
-  std::shared_lock lock(internal::state.mutex);
-  const auto* output = internal::FindOutput(identity);
-  if (!output) return false;
-  const auto confirmed = [](const internal::Output& entry) {
-    return entry.native_md_confirmed || (entry.native_md_submission && entry.native_md_submission->Submitted());
-  };
-  if (confirmed(*output)) return true;
-  // The visible XeFG view can resolve to its registered current physical
-  // output. Ambiguous views never borrow another window's proof.
-  if (identity.view == 0) return false;
-  const internal::Output* owner = nullptr;
-  for (const auto& [_, candidate] : internal::state.present) {
-    if (internal::ResolvePresentOutput(candidate) != identity) continue;
-    if (owner) return false;
-    owner = &candidate;
-  }
-  return owner && confirmed(*owner);
 }
 
 // Configuration identifies the game's generator/swapchain, but only an
@@ -2241,15 +2153,9 @@ inline void ObserveXeFGOutputLink(const OutputIdentity& identity, uintptr_t swap
       if (!proxy->xefg_input.ProvidesInput(native_swapchain)) {
         it->second.stream.Reset(Reason::kUNKNOWN_FG);
       }
-      proxy->native_md_confirmed = false;
-      proxy->native_md_submission.reset();
       proxy->linked_present = it->second.identity;
     }
   } else {
-    if (proxy->linked_present) {
-      proxy->native_md_confirmed = false;
-      proxy->native_md_submission.reset();
-    }
     proxy->linked_present = {};
   }
 }

@@ -239,22 +239,12 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
     else fg_route_state.disk.erase(key.name);
   }
   Overlay(&fg_route_state.raw, changes);
-  fg_route_state.intent = Decode(fg_route_state.raw, fg_route_state.raw.contains(PENDING_EDIT) ? profiles::ExecutableOwner() : std::string_view{},
-      auto_fg_vfg_unavailable.load(std::memory_order_relaxed));
-  auto_fg_native_md_preference.store(fg_route_state.intent.ImplicitXeSS()
-      && Number(fg_route_state.raw, AUTO_NATIVE_MD, 0, 1) == 1, std::memory_order_relaxed);
+  fg_route_state.intent = Decode(fg_route_state.raw, fg_route_state.raw.contains(PENDING_EDIT) ? profiles::ExecutableOwner() : std::string_view{});
   const auto mfg_rate = MfgRate(fg_route_state.raw);
   dlss_mfg_dynamic.store(mfg_rate.dynamic, std::memory_order_relaxed);
   dlss_mfg_implicit_auto.store(mfg_rate.implicit_auto, std::memory_order_release);
   if (changes.contains("NRIndependentFGBackend")) independent_dxgi_backend = fg_route_state.intent.route.backend;
-  if (changes.contains("NRDLSSMFGModel") || changes.contains(AUTO_NATIVE_MD) || changes.contains("NRIndependentFGBackend")
-      || changes.contains("NRFrameGenerationInput")) dlss_mfg_model = fg_route_state.intent.route.model;
-  if (!fg_route_state.raw.contains("NRTemporalGuideEstimation")
-      && (changes.contains("NRIndependentFGBackend") || changes.contains("NRDLSSMFGModel")
-          || changes.contains("NRIndependentFG") || changes.contains("NRFrameGenerationInput") || changes.contains("NRTemporalGuideEstimation"))) {
-    temporal_guide_estimation_enabled.store(UsesImplicitXeSSEstimation(fg_route_state.raw, fg_route_state.intent,
-        auto_fg_vfg_unavailable.load(std::memory_order_relaxed)), std::memory_order_relaxed);
-  }
+  if (changes.contains("NRDLSSMFGModel")) dlss_mfg_model = fg_route_state.intent.route.model;
   if (changes.contains("NRIndependentXeFGHighMultiplierPacing")) {
     const auto pacing = Number(fg_route_state.raw, "NRIndependentXeFGHighMultiplierPacing", 0, 3).value_or(0);
     standalone_xefg_high_multiplier_pacing = (pacing == 2 ? 3 : pacing);

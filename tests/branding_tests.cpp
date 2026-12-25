@@ -18,10 +18,11 @@
 int main() {
   using namespace renodx::addons::dlss5::ui;
   namespace fg = independent_fg_panel;
-  static_assert(fg::kDlssMfgFrayxelModel == 3u && fg::kDlssMfgVfgModel == 2u && fg::kDefaultDlssMfgModel == 2u);
+  static_assert(fg::kDlssMfgFrayxelModel == 3u && fg::kDlssMfgVfgModel == 2u && fg::kDefaultDlssMfgModel == 1u);
   static_assert(fg::kDlssMfgModelDisplayOrder == std::array{2u, 1u, 0u, 3u});
   static_assert(fg::kAlgorithmDisplayOrder == std::array{fg::Algorithm::VFG, fg::Algorithm::XESS,
                                                       fg::Algorithm::DLSS, fg::Algorithm::FRAYXEL, fg::Algorithm::FSR});
+  static_assert(fg::kDefaultDlssMfgModel != fg::kDlssMfgModelDisplayOrder.front());
   static_assert(std::string_view(fg::kDlssMfgModels[3]) == "Frayxel-FG"
                 && std::string_view(fg::kAlgorithmLabels[static_cast<size_t>(fg::Algorithm::FRAYXEL)]) == "Frayxel-FG");
   static_assert(fg::PlayerAlgorithm(3u, 3u) == fg::Algorithm::FRAYXEL

@@ -9,7 +9,7 @@
 ### Features
 
 - Unified Streamline fixed and native Dynamic MFG FPS limiting: Nexus automatically migrates game-specific driver caps to Reflex, preserves a stricter existing limit, shows persistent restart or external-change status and offers restoration. Newly configured Streamline output defaults to native Auto; existing explicit rates are preserved.
-- New and reset FG configurations recommend VFG without confirmed game motion and depth, and XeSS-FG after detecting native input from the game or an add-on. If VFG is unavailable, the default uses XeSS-FG and its compatible estimation option. Existing explicit settings stay unchanged. Menu order: VFG, XeSS-FG, DLSS-G, Frayxel-FG, AMD FSR FG.
+- The FG menu now lists VFG, XeSS-FG, DLSS-G, Frayxel-FG, and AMD FSR FG. XeSS-FG remains the default algorithm.
 
 - Added Frayxel-FG frame generation using NVIDIA Streamline: color-only input, Standard/Balanced/Performance profiles, fixed 2×–6× and native Dynamic MFG on compatible devices. The development build uses SDK 0.8.3, including direct processing of compatible typeless D3D12 color textures. RTX 20/30/40 hardware remains to be tested.
 
@@ -48,7 +48,7 @@
 ### 新增功能
 
 - 统一 Streamline 固定与原生动态倍率限帧：Nexus 自动将当前游戏的驱动限帧迁移至 Reflex，保留更低的现有上限，持续显示重启或外部修改状态，提供恢复入口。新配置默认原生自动倍率，保留玩家已有明确设置。
-- 新装或恢复补帧默认时，未确认游戏原生运动矢量和深度则推荐 VFG，确认游戏或 Mod 提供原生数据则推荐 XeSS-FG。设备不支持 VFG 时推荐 XeSS-FG，并沿用兼容估算选项。保留既有明确设置，算法排序为 VFG、XeSS-FG、DLSS-G、Frayxel-FG、AMD FSR FG。
+- 补帧算法菜单依次为 VFG、XeSS-FG、DLSS-G、Frayxel-FG、AMD FSR FG，默认算法仍为 XeSS-FG。
 
 - 新增 Frayxel-FG 补帧算法，使用 NVIDIA Streamline 送显：仅需颜色帧，提供标准、平衡、性能三档，兼容设备可选固定 2×–6× 和原生动态倍率。开发版已集成 SDK 0.8.3，兼容的 D3D12 无类型颜色纹理可直接处理。RTX 20/30/40 系列待实机验证。
 
