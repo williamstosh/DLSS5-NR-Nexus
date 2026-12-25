@@ -38,7 +38,7 @@ if ($includes -isnot [array] -or $includes.Count -eq 0) {
     throw "Missing or empty MSVC include closure: $DependencyFile"
 }
 if ($data['ProvidedModule'] -or $data['PCH'] -or $data['ImportedModules'] -or $data['ImportedHeaderUnits']) {
-    throw "Execution policy must use textual includes: $DependencyFile"
+    throw "CPU-only test dependency check requires textual includes: $DependencyFile"
 }
 
 if (-not ($env:VCToolsInstallDir -and $env:WindowsSdkDir -and $env:WindowsSDKVersion)) {
@@ -62,7 +62,7 @@ foreach ($include in $includes) {
         continue
     }
     if (-not ($standardPrefixes | Where-Object { $path.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) })) {
-        throw "Disallowed execution policy dependency: $path"
+        throw "CPU-only test dependency mismatch (${Suite}): $path is not in the project dependency allowlist"
     }
 }
 foreach ($header in $missingHeaders) { throw "Missing production policy header in dependency record: $header" }
