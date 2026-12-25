@@ -22,6 +22,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'project-paths.ps1')
+. (Join-Path $PSScriptRoot 'frayxel-build-identity.ps1')
 if ($Historical081 -and $Historical083) { throw 'Choose only one historical source lock.' }
 $lockPath = Join-Path $root $(if ($Historical081) { 'host/frayxel-source-0.8.1-lock.json' }
     elseif ($Historical083) { 'host/frayxel-source-0.8.3-lock.json' } else { 'host/frayxel-source-lock.json' })
@@ -98,7 +99,7 @@ try {
     $original = Join-Path $originalDir 'frayxel_d3d12.dll'
     Copy-Item -LiteralPath $dll -Destination $original
     $bundle = Join-Path $build 'experiments/native_sdr/dxil.h'
-    $bundleIdentity = Identity $bundle
+    $bundleIdentity = Save-FrayxelShaderBundle $bundle (Join-Path $originalDir 'dxil.h')
 
     # The source file itself already passed the immutable file hash.
     # Refuse a changed or ambiguous preimage for each exact, known-path hunk.
@@ -149,13 +150,13 @@ try {
         Invoke-CMake $configure 'compat-configure.log'
     }
     Invoke-CMake $compile 'compat.log'
-    $variantBundle = Identity $bundle
+    $variantDir = Join-Path $out 'compat'
+    [void][IO.Directory]::CreateDirectory($variantDir)
+    $variantBundle = Save-FrayxelShaderBundle $bundle (Join-Path $variantDir 'dxil.h')
     if (($applyHud -and $variantBundle.sha256 -eq $bundleIdentity.sha256) -or
         (!$applyHud -and $variantBundle.sha256 -ne $bundleIdentity.sha256)) {
         throw 'Unexpected shader bundle result after the locked source changes.'
     }
-    $variantDir = Join-Path $out 'compat'
-    [void][IO.Directory]::CreateDirectory($variantDir)
     $variant = Join-Path $variantDir 'frayxel_d3d12.dll'
     Copy-Item -LiteralPath $dll -Destination $variant
     $originId=Identity $original
@@ -189,6 +190,7 @@ try {
         $manifest.patchedHud = $patchedHud
         $manifest.buildEvidence += Identity (Join-Path $out 'compat-configure.log')
     }
+    Assert-FrayxelShaderBundleReceipts $root $manifest
     $manifest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $out 'manifest.json') -Encoding UTF8
     Write-Output (Join-Path $out 'manifest.json')
 } finally {

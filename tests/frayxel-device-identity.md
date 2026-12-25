@@ -22,12 +22,12 @@ $manifest = ./tools/build-frayxel-source.ps1
 
 The source build uses the existing project-locked DXC and its support libraries,
 the upstream D3D12-only target, Visual Studio 2022 and Windows SDK 10.0.26100.0.
-It verifies the immutable source before applying the single patch and records
-both DLL identities and their identical embedded DXIL bundle. It does not
+It verifies the immutable source before applying the locked patch set and records
+both DLL identities and separately retained embedded DXIL headers alongside each DLL (`original/dxil.h` and `compat/dxil.h`). Historical pre-HUD variants preserve identical bundle bytes; the active HUD patch changes its shader bundle. Both retained paths and digests are verified before consumers accept the source-build manifest. It does not
 replace the installed or official SDK. The normal product build uses the
 compatibility variant automatically; the official archive remains available
 through `setup-frayxel.ps1 -Official`. Build paths and compiler versions may
-affect PE bytes; the manifest records the actual compiler and inputs.
+affect PE bytes; the manifest records the actual compiler and inputs. The CPU-only archive regression `./tests/test-frayxel-bundle-receipts.ps1` verifies that a subsequent compile cannot overwrite the previous snapshot and detects mismatched evidence.
 
 ## RTX 5090 D physical validation (0.8.1), driver 621.47
 

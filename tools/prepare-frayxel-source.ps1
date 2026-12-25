@@ -31,6 +31,7 @@ if ($manifest.schema -cne 'nexus-frayxel-source-variant/1' -or
     $manifest.variantDll.sha256 -ine (Get-FileHash -LiteralPath $manifest.variantDll.path).Hash) {
     throw 'Frayxel compatibility source build returned unexpected provenance.'
 }
+Assert-FrayxelShaderBundleReceipts $root $manifest
 $inputs.sha256 = $manifest.variantDll.sha256.ToUpperInvariant()
 $inputs.shaderBundleSha256 = $manifest.shaderBundle.sha256.ToUpperInvariant()
 # Publish only the independently verified DLL and compact identity. Retain the

@@ -1,3 +1,26 @@
+# The original and compatibility compiles reuse one generated-header path.
+# Freeze a byte-identical header with each DLL before the next compile.
+function Save-FrayxelShaderBundle([string]$Source, [string]$Destination) {
+    $expected = (Get-FileHash -LiteralPath $Source).Hash.ToLowerInvariant()
+    [IO.File]::Copy($Source, $Destination)
+    $saved = (Get-FileHash -LiteralPath $Destination).Hash.ToLowerInvariant()
+    if ($saved -cne $expected) { throw 'Frayxel shader bundle snapshot changed.' }
+    return [ordered]@{path=(Resolve-Path -LiteralPath $Destination).Path;sha256=$saved}
+}
+
+function Assert-FrayxelShaderBundleReceipts([string]$Root, $Manifest, [switch]$LegacyVariantOnly) {
+    $entries = @($Manifest.shaderBundle)
+    if (!$LegacyVariantOnly) { $entries += @($Manifest.originalShaderBundle) }
+    foreach ($entry in $entries) {
+        if ($null -eq $entry -or $entry.sha256 -notmatch '^[a-fA-F0-9]{64}$' -or !$entry.path) {
+            throw 'Missing Frayxel shader bundle receipt.'
+        }
+        $path = Resolve-NexusProjectPath -Root $Root -Path $entry.path
+        if ((Get-FileHash -LiteralPath $path).Hash -ine $entry.sha256) {
+            throw "Frayxel shader bundle differs from its receipt: $path"
+        }
+    }
+}
 # Frayxel is built from locked MIT sources, not from one machine's PE digest.
 # Keep the receipt beside the build candidate, outside the deployed game files.
 function Get-FrayxelBuildInputs([string]$Root) {

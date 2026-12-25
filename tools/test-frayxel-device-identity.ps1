@@ -19,6 +19,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'project-paths.ps1')
+. (Join-Path $PSScriptRoot 'frayxel-build-identity.ps1')
 . (Join-Path $root 'tests/test-support.ps1')
 $manifestPath=Resolve-NexusProjectPath -Root $root -Path $Manifest
 $manifestData=Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
@@ -59,6 +60,9 @@ foreach ($entry in @($manifestData.sourceDll,$manifestData.variantDll,$manifestD
     $p=Resolve-NexusProjectPath -Root $root -Path $entry.path
     if ((Get-FileHash -LiteralPath $p).Hash -ine $entry.sha256) { throw "Manifest input changed: $p" }
 }
+# Pre-HUD historical receipts recorded a single unchanged bundle.
+$legacyBundle = !$sourceLock.hudPatchSha256 -and !$manifestData.PSObject.Properties['originalShaderBundle']
+Assert-FrayxelShaderBundleReceipts $root $manifestData -LegacyVariantOnly:$legacyBundle
 $rsHost=Resolve-NexusProjectPath -Root $root -Path $ReShadeHost
 $out=Resolve-NexusProjectPath -Root $root -Path $OutputDirectory
 if (!$out.StartsWith((Join-Path $root 'tmp') + [IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)) {
