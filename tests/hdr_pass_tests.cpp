@@ -51,6 +51,19 @@ int wmain(int argc, wchar_t** argv) try {
     debug->EnableDebugLayer();
   }
   d3d12_test::Gpu gpu(hardware, 8, 8, &D3D12CreateDevice, D3D12_COMMAND_LIST_TYPE_DIRECT, vendor);
+  // Confirm the actual created device, not just the enumerated DXGI adapter.
+  if (hardware) {
+    const LUID device_luid = gpu.device->GetAdapterLuid();
+    ComPtr<IDXGIAdapter1> actual_adapter;
+    DXGI_ADAPTER_DESC1 actual_desc{};
+    Check(SUCCEEDED(gpu.factory->EnumAdapterByLuid(device_luid, IID_PPV_ARGS(&actual_adapter)))
+              && SUCCEEDED(actual_adapter->GetDesc1(&actual_desc)),
+          "created device adapter identity");
+    Check(actual_desc.VendorId == vendor && (actual_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0,
+          "created device vendor and hardware identity");
+    std::cout << "adapter_vendor=0x" << std::hex << actual_desc.VendorId << " device=0x" << actual_desc.DeviceId
+              << " luid=" << static_cast<uint32_t>(device_luid.HighPart) << ':' << device_luid.LowPart << std::dec << '\n';
+  }
   ComPtr<ID3D12InfoQueue> messages;
   if (debug) {
     Check(SUCCEEDED(gpu.device.As(&messages)), "debug message queue");
@@ -135,8 +148,38 @@ int wmain(int argc, wchar_t** argv) try {
     Check((codes[x] >> 30) == 2u && std::abs(XMConvertHalfToFloat(boost[x][3]) - 2.f / 3.f) < .001f, "source alpha");
     error = std::max(error, std::abs((codes[x] & 1023u) - to_pq_code(y)));
   }
-  Check(!nits(boost[0]) && !(codes[0] & 0x3fffffffu) && std::abs(nits(boost[255]) - 1000.f) < .7f && error < 1.12,
-        "10-bit PQ and 80 nit scRGB agreement");
+  const bool black_agrees = !nits(boost[0]) && !(codes[0] & 0x3fffffffu);
+  const bool peak_agrees = std::abs(nits(boost[255]) - 1000.f) < .7f;
+  const bool diagnostics = GetEnvironmentVariableW(L"NR_NEXUS_HDR_RAMP_DIAGNOSTIC", nullptr, 0) != 0;
+  if (diagnostics || !black_agrees || !peak_agrees || error >= 1.12) {
+    // Diagnose neutral pixels against both encodings and an independent,
+    // unquantized double-precision Boost calculation. The assertion is unchanged.
+    std::cerr << std::setprecision(9) << "PQ agreement: black=" << black_agrees << " peak=" << peak_agrees
+              << " peak_nits=" << nits(boost[255]) << " max_red_code_error=" << error << " limit=1.12\n";
+    std::cerr << "x,sdr_code,ideal_nits,ref_half_r,boost_half_r,boost_half_g,boost_half_b,nits_r,nits_g,nits_b,"
+                 "pq_r,pq_g,pq_b,pq_from_half_r,pq_from_ideal,dither_code,pq_ideal_dithered_round\n";
+    for (UINT x = 0; x <= 255; ++x) {
+      const double v = x / 255.;
+      const double light = (v < 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4));
+      const double start = 0.15;
+      const double u = std::clamp((light - start) / (1.0 - start), 0.0, 1.0);
+      const double ramp = std::min(u * 4.0, 1.0);
+      const double onset = 1.0 / (1.0 + std::exp2((1.0 - 2.0 * ramp) / std::max(ramp * (1.0 - ramp), 1e-6)));
+      const double ratio = (1.0 - start) / (1000.0 / 203.0 - start);
+      const double denominator = std::max(1.0 - (1.0 - ratio) * u * onset, ratio);
+      const double ideal = std::min(1000.0, (light + (1.0 - start) * u * (1.0 / denominator - 1.0)) * 203.0);
+      const double hash = (x + 0.5) * 0.754877666 + 0.5 * 0.569840296;
+      const double dither = (ideal > 0.0 ? hash - std::floor(hash) - 0.5 : 0.0);
+      const double predicted = to_pq_code(ideal);
+      const auto& p = boost[x];
+      std::cerr << x << ',' << (source[x] & 255u) << ',' << ideal << ',' << reference[x][0]
+                << ',' << p[0] << ',' << p[1] << ',' << p[2] << ',' << nits(p) << ',' << nits(p, 1) << ','
+                << nits(p, 2) << ',' << (codes[x] & 1023u) << ',' << ((codes[x] >> 10) & 1023u) << ','
+                << ((codes[x] >> 20) & 1023u) << ',' << to_pq_code(nits(p)) << ',' << predicted << ',' << dither
+                << ',' << std::round(std::clamp(predicted + dither, 0.0, 1023.0)) << '\n';
+    }
+  }
+  Check(black_agrees && peak_agrees && error < 1.12, "10-bit PQ and 80 nit scRGB agreement");
   for (UINT i = 0; i < 3; ++i) {
     Check(nits(boost[width + i], i) >= 202.8f && std::abs(nits(boost[width + i], (i + 1) % 3)) < 0.01f,
           "BT.709 primary hue");
