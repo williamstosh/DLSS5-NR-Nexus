@@ -99,6 +99,38 @@
 `scene.json` 记录档位、存档散列和窗口身份，`capture-review/` 保留导航实拍，可沿用 `camera_sweep.py`。
 已在 Steam DX11 实机验证墙内二档自动进场、采集、退出和存档复核。
 
+### 原生补帧画质参考帧（FG Quality）
+
+[统一画质标准](../../tests/fg-quality.md)需要连续真实原帧，而非另外一局播放的画面或普通录屏。现有 Steam runner 的 `-NativeCaptureEncoding srgb|pq` 选择 [native_capture.py](native_capture.py) 及同一保护、实际进场、自动前台、退出路径。预检锁定实际已安装候选、采集程序和临时配置；runner 先备份原 ReShade.ini，再在同一受保护事务内临时关闭 Nexus NR、独立补帧、额外 M/D 估算、Nexus SR/VSR 和监视器，退出后按原机制恢复原字节。原生游戏或其他插件的帧生成及无关特效应在所选参考场景中关闭；编码选项仅声明本次实际 SDR 或 HDR 画面，不切换 Windows HDR 或游戏的显示模式。
+
+本采集器当前支持物理 **3840×2160 完整客户区、最多 37 帧/段**（两段为既有慢速、快速转镜），4 格式 RGBA8/BGRA8/RGB10A2/scRGB FP16；不裁图、不录音。实际可用帧必须经同局物理扫描关联及连续性核验，37 个采集槽并非 37 个必然有效真值。非 4K、窗口不符或保护状态异常时采集器返回具体失败，不能用于不了解实际尺寸的游戏。
+
+从 D 盘仓库根目录 PowerShell 7 执行；使用已核定该游戏存档和输入方式的本地参考资料：
+
+```powershell
+$task = (New-Item -ItemType Directory -Path tmp/fg-quality-native-01).FullName
+$env:TEMP = $env:TMP = $env:TMPDIR = $task
+$py = (Resolve-Path .local/game-compare-venv/Scripts/python.exe).Path
+./tools/game-test/build-native-frame-sequence.ps1
+$reader = Join-Path $task 'read-vfg-etl.exe'
+./tools/game-test/build-filtered-reader.ps1 -OutputPath $reader
+# $refs/$pad 指向本机已验证的 Stray 墙内二档参考图、虚拟手柄。
+$argsNative = @{
+  Game='stray'; Scene='inside-wall-slot-2'; ReferenceDirectory=$refs
+  ControllerPath=$pad; InputMode='controller'; LaunchArgument=@('-novsync')
+  NativeCaptureEncoding='pq'; CaptureSeconds=125; OutputRoot=(Join-Path $task 'runs')
+}
+./tools/game-test/run-steam-game.ps1 @argsNative -Preflight
+./tools/game-test/run-steam-game.ps1 @argsNative
+# $run 为本次 RUN_DIRECTORY= 的完整路径，核对 result.json 和 guard-complete.json。
+& $py -I -B tools/game-test/decode-native-quality.py --capture-receipt "$run/vfg-capture-receipt.json" --reader $reader --out "$task/decoded"
+& $py -B tools/fg_quality_prepare.py --capture-receipt "$run/fast-native.json" --decoded "$task/decoded" --scene reference-fast --encoding pq --out "$task/reference-fast"
+```
+
+`capture-review/{slow,fast}` 暂存完整原始像素和逐帧 QPC CSV，最坏约 4.91 GB；后台 ETW 另有 192 MiB 上限。采集前核对磁盘余量。保留 `native-settings.json`、`acceptance.json`、各 `*-native.json`、`vfg-capture-receipt.json`、runner 保护回执及原始 ETL；离线解码读取同一 PID/HWND 的 DXGI、目标窗口提交序列和实际 SyncDPC，拒绝额外 Nexus/Intel 生成特征、跟踪丢失或歧义。解码后留取有效连续样本及来源哈希，方可按公共采集复核生命周期释放本轮已消费的重复资料。工具不依赖旧任务 tmp 脚本。
+
+验收状态：原实现已在 RTX 5090 D 上两次 Stray 4K/120Hz 实测，原件已恢复。公共入口改造后实际 Stray 只读预检通过且原 INI 哈希保持一致；新 sampler 编译和 CPU 自检通过，备份→暂改→正常/异常恢复离线通过，原两局 ETL 公共解码与原 SyncDPC 及 DXGI 序列逐项一致，原有留出参考可重建为相同像素哈希。未为了迁移入口重复启动游戏。
+
 ## NVIDIA Alt+R PC 延迟取证
 
 只读 Alt+R 的采集脚本应在已放行的采集轮次调用

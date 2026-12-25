@@ -11,6 +11,7 @@ param(
     [string]$ControllerPath,
     [string[]]$LaunchArgument,
     [string]$CaptureScript,
+    [ValidateSet('srgb','pq')][string]$NativeCaptureEncoding,
     [ValidateRange(0,360)][int]$CaptureSeconds = 0,
     [string]$OutputRoot,
     [string]$Python,
@@ -40,6 +41,7 @@ try {
     if ($ControllerPath) { $arguments += @('--controller-path', $ControllerPath) }
     foreach ($argument in $LaunchArgument) { $arguments += "--launch-arg=$argument" }
     if ($CaptureScript) { $arguments += @('--capture-script', $CaptureScript) }
+    if ($NativeCaptureEncoding) { $arguments += @('--native-capture-encoding', $NativeCaptureEncoding) }
     if ($CaptureSeconds) { $arguments += @('--capture-seconds', "$CaptureSeconds") }
     if ($Preflight) { $arguments += '--preflight' }
     & $Python @arguments

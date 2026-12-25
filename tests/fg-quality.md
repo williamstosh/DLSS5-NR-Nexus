@@ -48,6 +48,34 @@ Available scenes: `bandlimited` (translation), `occlusion` (fast translation, mo
 Upstream reference: Frayxel pinned research source `docs/benchmarks/half_luma` and batch benchmark. Its 26 SDR clip, 2×/4× SSE and GPU randomized interleaving method informs this standard, but upstream narrow GPU timing excludes history/copies and its relative comparisons are not treated as Nexus native-image or end-to-end performance measurements.
 ## Capturing and preparing real native references
 
+### Reproduce the protected native capture and decode
+
+Use the registered [native capture runner](../tools/game-test/README.md#原生补帧画质参考帧fg-quality). From an existing verified game profile, PowerShell 7 on the D-drive project:
+
+```powershell
+$task = (New-Item -ItemType Directory -Path tmp/fg-quality-native-run-01).FullName
+$env:TEMP = $env:TMP = $env:TMPDIR = $task
+$py = (Resolve-Path .local/game-compare-venv/Scripts/python.exe).Path
+./tools/game-test/build-native-frame-sequence.ps1
+$reader = Join-Path $task 'read-vfg-etl.exe'
+./tools/game-test/build-filtered-reader.ps1 -OutputPath $reader
+# $refs/$pad are the locally verified Stray slot-2 references and controller.
+$native = @{
+  Game='stray'; Scene='inside-wall-slot-2'; ReferenceDirectory=$refs
+  ControllerPath=$pad; InputMode='controller'; LaunchArgument=@('-novsync')
+  NativeCaptureEncoding='pq'; CaptureSeconds=125; OutputRoot=(Join-Path $task 'runs')
+}
+./tools/game-test/run-steam-game.ps1 @native -Preflight
+./tools/game-test/run-steam-game.ps1 @native
+# Set $run to this run's exact RUN_DIRECTORY=, after verified exit/restoration.
+& $py -I -B tools/game-test/decode-native-quality.py --capture-receipt "$run/vfg-capture-receipt.json" --reader $reader --out "$task/decoded"
+& $py -B tools/fg_quality_prepare.py --capture-receipt "$run/fast-native.json" --decoded "$task/decoded" --scene real-fast --encoding pq --out "$task/reference-fast"
+```
+
+Choose `srgb` for the actual SDR scene and `pq` for HDR; the capture runner does not change the game's HDR mode or Windows display setting. It temporarily stages native-only Nexus settings **inside** the normal protected configuration backup/restoration, including disabling the monitor, uses the current installed candidate and verifies the actual loaded module. Disable game-native frame generation and any third-party interpolation before capture. The current native sampler is full-size 3840×2160 client area, up to 37 samples in each of two camera-motion bursts, bounded by the actual desktop size, clock and a 192 MiB display trace. The sampler and decoder are not dependent on privately retained historical test scripts.
+
+The public offline decoder binds the stopped ETL and protected owner, associates the actual target HWND's native submits with physical SyncDPC, and checks successful application DXGI Present evidence and absence of extra Nexus/Intel generation markers. The existing reference prep then selects consecutive unique physical samples and scores the same actual truth. The runner's guard, staged INI and restored terminal receipts are verified before preparation. Its former privately deployed capture receipts remain supported. On the original two Stray captures the public decoder preserved **1,419/1,122** physical frame records and **3,058/2,402** DXGI events exactly; reconstructing the first 13 selected HDR and SDR native pixels through the public decoder and existing prep produced identical original normalized SHA-256 values. The new registered runner preflight and offline guarded configuration restoration were verified without modifying the player's settings or relaunching those already valid game captures.
+
 The native source adapter uses the existing protected gameplay runner and `tools/game-test/native-frame-sequence.cpp`. It retains actual full-frame Desktop Duplication images with QPC, accumulated-frame count, adapter/monitor identity, DXGI format and Windows SDR white level. The copy list is submitted without a per-frame readback wait; readback and writing happen after the captured interval. No audio or generated frames belong in the reference sequence. Capture settings disable NR, the FG output, and additional Nexus guide estimation. An ETW decode must independently associate the original game's physical scan sequence. The preparation tool is intentionally offline: it cannot turn a missing, repeated or coalesced update into a ground-truth image.
 
 Use the protected game's native capture receipt and the corresponding verified decoded observations:

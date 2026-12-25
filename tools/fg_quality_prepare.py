@@ -1,21 +1,12 @@
 """Prepare comparable native display ground truth from protected capture and physical scan receipts."""
-import argparse,bisect,csv,hashlib,json
+import argparse,bisect,csv,hashlib,json,sys
 from pathlib import Path
 import numpy as np
 
 ROOT=Path(__file__).resolve().parents[1]
 
-def local(path: Path) -> Path:
-    path=path.resolve(strict=True)
-    if not path.is_relative_to(ROOT/'tmp'):
-        raise ValueError("Use owned project tmp for native frame evidence")
-    return path
-
-read=lambda p: json.loads(p.read_text(encoding='utf-8-sig'))
-
-def filehash(path):
-    with path.open('rb') as f:
-        return hashlib.file_digest(f,'sha256').hexdigest()
+sys.path.insert(0, str(ROOT / "tools"))
+from fg_quality_receipt import local, read, filehash, validate_capture
 
 def memoryhash(array):
     return hashlib.sha256(memoryview(np.ascontiguousarray(array))).hexdigest()
@@ -23,21 +14,23 @@ def memoryhash(array):
 def prepare(args):
     receipt=local(args.capture_receipt)
     game=receipt.parent
-    guard=read(local(game/'guard-complete.json'))
-    restore=read(local(game.parent/'verified.json'))
-    plan=read(local(game.parent/'test-inputs.json'))
-    if not (guard['verified'] and guard['owned_process_exited'] and guard['collectors_stopped']
-            and restore['restored'] and restore['runner_result']==0):
-        raise ValueError("Protected native capture is not verified terminal")
+    rec=read(receipt)
+    plan, capture_seal=validate_capture(receipt, game, rec)
     settings=plan['settings']
     if any(settings.get(k)!=0 for k in ('NeuralUplift','NRIndependentFG','NRTemporalGuideEstimation')):
         raise ValueError("Reference capture is not isolated native color")
-    rec=read(receipt)
     cap=read(local(game/'vfg-capture-receipt.json'))
     decode=local(args.decoded)
     obs=read(local(decode/'observations.json'))
     if (obs['pid']!=cap['pid'] or cap['pid']!=rec['owner']['pid'] or obs['etl_sha256']!=cap['etl_sha256']):
         raise ValueError("Native timing evidence identity mismatch")
+    if obs.get("schema") == "nexus-native-quality-decode/1":
+        trace = obs["trace"]
+        if (obs["capture_receipt_sha256"] != filehash(local(game / "vfg-capture-receipt.json"))
+                or obs["hwnd"] != rec["owner"]["hwnd"] or obs["hz"] != rec["qpc_hz"]
+                or trace["perf_frequency"] != rec["qpc_hz"]
+                or any(trace[k] != 0 for k in ("events_lost", "buffers_lost", "process_trace_result"))):
+            raise ValueError("Native public decoded trace identity or loss mismatch")
     for name,value in obs['files'].items():
         if not name.startswith('game/') and filehash(local(decode/name))!=value:
             raise ValueError("Changed decoded timing evidence: "+name)
@@ -179,7 +172,7 @@ def prepare(args):
            sdr_white_level=rec.get('sdr_white_level'),source_selection={'all_candidates':[(v,len(z)) for v,z in segments],'frames':pix,
            'raw_first':pix[0]['source_index'],'raw_last':pix[-1]['source_index'],'all_captured':len(rows),
            'match':f'unique game SyncDPC nearest DXGI LastPresentTime within {args.max_skew_ms}ms; consecutive native indices; AccumulatedFrames=1; physical cadence within {args.cadence_tolerance:.0%}'},
-           native_decode_sha256=filehash(decode/'observations.json'),capture_seal=restore['seal'],
+           native_decode_sha256=filehash(decode/'observations.json'),capture_seal=capture_seal,
            conversion=('native scRGB D3D11 FP16 linear RGB709 1=80nits to BT2020 ST2084, quantized to nearest 10bit; negative or >10,000nit components clipped' if fmt==10 and hdr else
                        'native scRGB D3D11 FP16 linear RGB709 normalized by measured Windows SDR white level, sRGB 8-bit; out-of-range channels counted' if fmt==10 else
                        'native PQ10 unchanged' if hdr else 'native 8-bit RGB unchanged except exact BGRA reorder'),

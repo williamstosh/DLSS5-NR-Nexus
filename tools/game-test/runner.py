@@ -359,6 +359,11 @@ def protected_game_run(cfg, out, protected, verify_exit=None):
             if (backup_entry['sha256'] != fixture['original_sha256']
                     or sha(independent_fixture_file(config)) != fixture['initial_sha256']):
                 raise ValueError('Update preferences fixture hash changed before launch')
+        if cfg.get('native_capture', {}).get('schema') == 'nexus-native-fg-capture/1':
+            if Path(cfg['native_capture']['ini']) not in restorable:
+                raise ValueError('Native settings are outside the protected configuration')
+            import native_capture
+            native_capture.stage_native_settings(cfg, out)
         yield guard
 
 def resolve_target(game, platform, save, addon_absent_control=False, target_path=None, control_backend='script'):

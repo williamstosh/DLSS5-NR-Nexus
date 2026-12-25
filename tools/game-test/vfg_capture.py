@@ -113,10 +113,10 @@ def ensure_trace_stopped(out, owner, *, expected_session=None):
 
 
 @contextmanager
-def trace(out, owner, size_mib):
+def trace(out, owner, size_mib, *, providers_text=None):
     etl = out / "vfg-display.etl"
     providers = out / "vfg-providers.txt"
-    providers.write_text(PROVIDERS, encoding="ascii")
+    providers.write_text(PROVIDERS if providers_text is None else providers_text, encoding="ascii")
     session = "NexusVfg-" + uuid.uuid4().hex
     receipt = dict(session=session, **owner, qpc_frequency=clock("QueryPerformanceFrequency"),
                    providers_sha256=runner.sha(providers), etl=str(etl), size_limit_mib=size_mib)

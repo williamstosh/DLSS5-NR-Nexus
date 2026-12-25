@@ -1176,6 +1176,10 @@ def resolve_target(args):
         script = runner.capture_script_path(args.capture_script)
         cfg.update(capture_script=str(script), capture_script_sha256=runner.sha(script))
     cfg["restorable_files"] = list(dict.fromkeys(cfg["restorable_files"]))
+    native_encoding = getattr(args, "native_capture_encoding", None)
+    if native_encoding is not None:
+        import native_capture
+        native_capture.prepare_target(cfg, native_encoding)
     return cfg
 
 
@@ -1210,8 +1214,15 @@ def main():
     parser.add_argument("--output-root", type=Path, default=runner.ROOT / "tmp/game-test")
     parser.add_argument("--capture-script", type=Path)
     parser.add_argument("--capture-seconds", type=int, default=0)
+    parser.add_argument("--native-capture-encoding", choices=("srgb", "pq"),
+                        help="Capture native-only 4K reference images using the protected gameplay runner")
     parser.add_argument("--preflight", action="store_true")
     args = parser.parse_args()
+    if args.native_capture_encoding:
+        if args.capture_script:
+            parser.error("Native capture selects its own existing capture script")
+        args.capture_script = Path(__file__).with_name("native_capture.py")
+        args.capture_seconds = args.capture_seconds or 125
     if bool(args.capture_script) != bool(args.capture_seconds) or not (
             args.capture_seconds == 0 or 10 <= args.capture_seconds <= 360):
         parser.error("Provide --capture-script and --capture-seconds (10-360) together")

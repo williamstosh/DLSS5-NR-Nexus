@@ -11,9 +11,12 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from xml.etree import ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from fg_quality_receipt import validate_capture
 XML = "{http://schemas.microsoft.com/win/2004/08/events/event}"
 HEADER = "{9e814aad-3204-11d2-9a82-006008a86939}"
 DXGI = "{ca11c036-0102-4a2d-a6ad-f03cfed5d3c9}"
@@ -168,12 +171,22 @@ def associate(packets, windows, scans, events, hwnd):
 def decode(args):
     cap_path = local(args.capture_receipt)
     game = cap_path.parent
-    guard, restore, owner, cap = (read(p) for p in (
-        game / "guard-complete.json", game.parent / "verified.json",
-        game / "owned-process.json", cap_path))
-    require(guard["verified"] and guard["owned_process_exited"] and guard["collectors_stopped"]
-            and restore["restored"] and restore["runner_result"] == 0 and cap["stopped"],
+    guard, owner, cap = (read(p) for p in (
+        game / "guard-complete.json", game / "owned-process.json", cap_path))
+    require(guard["verified"] and guard["owned_process_exited"] and guard["collectors_stopped"] and cap["stopped"],
             "Game capture not verified terminal")
+    target = read(game / "target.json")
+    policy = target.get("native_capture", {})
+    if policy.get("schema") == "nexus-native-fg-capture/1":
+        # A direct protected runner does not have a separate deployment wrapper.
+        require(policy["steps"] == ["slow", "fast"], "Incomplete native capture policy")
+        for phase in policy["steps"]:
+            receipt = local(game / (phase + "-native.json"))
+            validate_capture(receipt, game, read(receipt))
+    else:
+        require(policy.get("schema") is None, "Unsupported native capture policy")
+        restore = read(game.parent / "verified.json")
+        require(restore["restored"] and restore["runner_result"] == 0, "Protected deployment was not restored")
     require(all(owner[k] == cap[k] for k in ("path", "pid", "hwnd", "created")),
             "Capture owner differs from guarded game")
     etl = local(cap["etl"])
