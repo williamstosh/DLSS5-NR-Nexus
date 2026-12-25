@@ -35526,7 +35526,7 @@ struct Setting {
     if (u == &sr::preset || u == &dlss_sr_edit_mode || b == &sr::enabled || b == &sr::unified_ratio
         || u == &sr::video::mode || u == &sr::video::quality || u == &sr::video::strength || u == &sr::video::passes_before
         || u == &sr::video::vulkan_input_percent
-        || u == &hdr::backend || u == &hdr::output || u == &hdr::peak_nits || u == &hdr::paper_white_nits
+        || u == &hdr::backend || u == &hdr::peak_nits || u == &hdr::paper_white_nits
         || u == &hdr::highlights || u == &hdr::saturation || u == &hdr::contrast || u == &hdr::hud_protection
         || u == &independent_fg_enabled || u == &independent_dxgi_backend || u == &requested_fg_input
         || u == &independent_vfg_multiplier || u == &independent_vfg_model
