@@ -75,6 +75,8 @@ inline constexpr Translation kZhHans[] = {
     {"Contrast", "对比度"},
     {"HUD protection", "HUD 保护"},
     {"Limit brightening on text and HUD edges. Some scene details may also be affected.", "减少文字和 HUD 边缘的提亮，也可能影响部分场景细节。"},
+    {"HDR signal path", "HDR 信号链"},
+    {"Working image", "中间图像"},
     {"HDR output", "HDR 输出"},
     {"Restart the game to enable HDR conversion.", "重启游戏后启用 HDR 转换。"},
     {"Turn on HDR in Windows, then restart the game.", "请先在 Windows 中开启 HDR，再重启游戏。"},

@@ -75,6 +75,8 @@ inline constexpr Translation kSl[] = {
     {"Contrast", "Kontrast"},
     {"HUD protection", "Zaščita HUD-a"},
     {"Limit brightening on text and HUD edges. Some scene details may also be affected.", "Omeji posvetlitev besedila in robov HUD-a. To lahko vpliva tudi na nekatere podrobnosti prizora."},
+    {"HDR signal path", "Pot signala HDR"},
+    {"Working image", "Vmesna slika"},
     {"HDR output", "Izhod HDR"},
     {"Restart the game to enable HDR conversion.", "Za vklop pretvorbe v HDR znova zaženite igro."},
     {"Turn on HDR in Windows, then restart the game.", "V sistemu Windows vklopite HDR in znova zaženite igro."},

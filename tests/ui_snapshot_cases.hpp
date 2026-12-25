@@ -1782,6 +1782,46 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                .peak_nits = 1000, .width = 3840, .height = 2160, .accepted = 32,
                .display = {.peak_nits = 1000, .hdr_active = true},
                .peak_source = hdr::PeakSource::DISPLAY, .internal_encoding = (show_truehdr ? 1u : 2u)});
+      if (scenario.doc_role.empty()) {
+        const auto quality_status = hdr::Snapshot();
+        const auto visit = [&](fg_panel::Page page) {
+          if (std::ranges::any_of(items, [](const auto& entry) { return entry.second.label == "##nr_pages"; })) {
+            click(find("##nr_pages"));
+          }
+          click(find(ui::Tr(fg_panel::kPageNames[fg_panel::PagePosition(page)])));
+          fit_settings_page();
+          check(runtime::ui_menu_page == static_cast<int>(page), "HDR diagnostics use the real page tab");
+        };
+        auto sample = quality_status;
+        sample.state = hdr::State::ACTIVE;
+        sample.input_encoding = 3;
+        sample.input_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        sample.input_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        sample.internal_encoding = 2;
+        sample.internal_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        sample.output = 1;
+        sample.output_format = DXGI_FORMAT_R10G10B10A2_UNORM;
+        publish(sample);
+        visit(fg_panel::Page::DIAGNOSTICS);
+        const auto input = std::string(ui::Tr("Input")) + ": SDR · RGBA8 UNORM";
+        const auto working = std::string(ui::Tr("Working image")) + ": scRGB · RGBA16F";
+        const auto pq = std::string(ui::Tr("Output")) + ": HDR10 (PQ) · RGB10A2 UNORM";
+        check(shows_temporal_text(ui::Tr("HDR signal path")) && shows_temporal_text(input)
+                  && shows_temporal_text(working) && shows_temporal_text(pq),
+              "the actual signal is SDR to linear FP16 to a separately confirmed PQ target");
+        sample.internal_encoding = 1;
+        sample.internal_format = sample.output_format;
+        publish(sample);
+        check(shows_temporal_text(input) && shows_temporal_text(pq) && !shows_temporal_text(working),
+              "a direct output does not advertise an extra linear working texture");
+        sample.state = hdr::State::NOT_ATTACHED;
+        sample.accepted = 0;
+        publish(sample);
+        check(!shows_temporal_text(pq) && shows_temporal_text(std::string(ui::Tr("Output")) + ": " + ui::Tr("Unconfirmed")),
+              "a requested target is not shown as a delivered color signal");
+        publish(quality_status);
+        visit(fg_panel::Page::QUALITY);
+      }
       // The mode selector shares the player-owned peak setting, but uses an
       // independent ImGui scope so the manual slider can appear underneath.
       const runtime::Setting peak_mode{"##hdr_peak_source", &hdr::peak_nits, 0u, runtime::SettingEffect::kNone};

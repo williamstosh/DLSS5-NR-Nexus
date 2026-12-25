@@ -75,6 +75,8 @@ inline constexpr Translation kFr[] = {
     {"Contrast", "Contraste"},
     {"HUD protection", "Protection du HUD"},
     {"Limit brightening on text and HUD edges. Some scene details may also be affected.", "Limite l’éclaircissement du texte et des contours du HUD. Certains détails de la scène peuvent aussi être affectés."},
+    {"HDR signal path", "Chemin du signal HDR"},
+    {"Working image", "Image intermédiaire"},
     {"HDR output", "Sortie HDR"},
     {"Restart the game to enable HDR conversion.", "Redémarrez le jeu pour activer la conversion HDR."},
     {"Turn on HDR in Windows, then restart the game.", "Activez le HDR dans Windows, puis redémarrez le jeu."},

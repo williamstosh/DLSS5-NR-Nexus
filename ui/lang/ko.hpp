@@ -75,6 +75,8 @@ inline constexpr Translation kKo[] = {
     {"Contrast", "대비"},
     {"HUD protection", "HUD 보호"},
     {"Limit brightening on text and HUD edges. Some scene details may also be affected.", "글자 및 HUD 가장자리가 과도하게 밝아지지 않도록 제한합니다. 일부 장면의 세부 묘사도 영향을 받을 수 있습니다."},
+    {"HDR signal path", "HDR 신호 경로"},
+    {"Working image", "중간 이미지"},
     {"HDR output", "HDR 출력"},
     {"Restart the game to enable HDR conversion.", "HDR 변환을 켜려면 게임을 다시 시작하세요."},
     {"Turn on HDR in Windows, then restart the game.", "Windows에서 HDR을 켠 다음 게임을 다시 시작하세요."},

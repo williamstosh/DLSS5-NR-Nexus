@@ -75,6 +75,8 @@ inline constexpr Translation kBg[] = {
     {"Contrast", "Контраст"},
     {"HUD protection", "Защита на HUD"},
     {"Limit brightening on text and HUD edges. Some scene details may also be affected.", "Ограничава изсветляването на текста и контурите на HUD. Може да засегне и някои детайли от сцената."},
+    {"HDR signal path", "Път на HDR сигнала"},
+    {"Working image", "Междинно изображение"},
     {"HDR output", "HDR изход"},
     {"Restart the game to enable HDR conversion.", "Рестартирайте играта, за да включите преобразуването в HDR."},
     {"Turn on HDR in Windows, then restart the game.", "Включете HDR в Windows и рестартирайте играта."},

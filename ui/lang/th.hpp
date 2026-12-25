@@ -75,6 +75,8 @@ inline constexpr Translation kTh[] = {
     {"Contrast", "คอนทราสต์"},
     {"HUD protection", "ปกป้อง HUD"},
     {"Limit brightening on text and HUD edges. Some scene details may also be affected.", "จำกัดการเพิ่มความสว่างตามขอบตัวอักษรและ HUD อาจมีผลต่อรายละเอียดบางส่วนในฉากด้วย"},
+    {"HDR signal path", "เส้นทางสัญญาณ HDR"},
+    {"Working image", "ภาพระหว่างประมวลผล"},
     {"HDR output", "เอาต์พุต HDR"},
     {"Restart the game to enable HDR conversion.", "เริ่มเกมใหม่เพื่อเปิดการแปลง HDR"},
     {"Turn on HDR in Windows, then restart the game.", "เปิด HDR ใน Windows แล้วเริ่มเกมใหม่"},

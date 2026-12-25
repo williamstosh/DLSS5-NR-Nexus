@@ -75,6 +75,8 @@ inline constexpr Translation kIt[] = {
     {"Contrast", "Contrasto"},
     {"HUD protection", "Protezione HUD"},
     {"Limit brightening on text and HUD edges. Some scene details may also be affected.", "Limita l’aumento di luminosità del testo e dei bordi dell’HUD. Può influire anche su alcuni dettagli della scena."},
+    {"HDR signal path", "Percorso del segnale HDR"},
+    {"Working image", "Immagine intermedia"},
     {"HDR output", "Uscita HDR"},
     {"Restart the game to enable HDR conversion.", "Riavvia il gioco per attivare la conversione HDR."},
     {"Turn on HDR in Windows, then restart the game.", "Attiva HDR in Windows e riavvia il gioco."},

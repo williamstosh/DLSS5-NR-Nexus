@@ -75,6 +75,8 @@ inline constexpr Translation kJa[] = {
     {"Contrast", "コントラスト"},
     {"HUD protection", "HUD 保護"},
     {"Limit brightening on text and HUD edges. Some scene details may also be affected.", "文字や HUD の輪郭の明るさを抑えます。シーンの細部にも影響することがあります。"},
+    {"HDR signal path", "HDR 信号経路"},
+    {"Working image", "中間画像"},
     {"HDR output", "HDR 出力"},
     {"Restart the game to enable HDR conversion.", "ゲームを再起動すると HDR 変換が有効になります。"},
     {"Turn on HDR in Windows, then restart the game.", "Windows で HDR を有効にしてからゲームを再起動してください。"},

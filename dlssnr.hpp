@@ -42389,6 +42389,48 @@ inline DWORD WINAPI OpenLogFolderMain(void* module) {
   FreeLibraryAndExitThread(static_cast<HMODULE>(module), 0);
 }
 
+// Color encodings describe the pixels; the format describes the actual texture.
+inline const char* HdrSignalTextureName(uint32_t format) noexcept {
+  switch (static_cast<DXGI_FORMAT>(format)) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM: return "RGBA8 UNORM";
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return "RGBA8 sRGB";
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: return "RGBA8 TYPELESS";
+    case DXGI_FORMAT_B8G8R8A8_UNORM: return "BGRA8 UNORM";
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return "BGRA8 sRGB";
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: return "BGRA8 TYPELESS";
+    case DXGI_FORMAT_R10G10B10A2_UNORM: return "RGB10A2 UNORM";
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: return "RGB10A2 TYPELESS";
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: return "RGBA16F";
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: return "RGBA16 TYPELESS";
+    default: return nullptr;
+  }
+}
+
+inline void DrawHdrSignalDiagnostics(const hdr::Status& signal) {
+  const bool observed_output = signal.output && (signal.accepted || signal.state == hdr::State::NATIVE
+                                                  || signal.state == hdr::State::EXTERNAL);
+  if (!hdr::Requested() && !signal.input_format && !observed_output) return;
+
+  ui::RowLabel("HDR signal path");
+  const auto stage = [](const char* label, uint32_t encoding, uint32_t format) {
+    const char* space = encoding == 1 ? "HDR10 (PQ)" : encoding == 2 ? "scRGB" : encoding == 3 ? "SDR" : ui::Tr("Unconfirmed");
+    if (const auto* storage = HdrSignalTextureName(format)) {
+      ImGui::TextWrapped("%s: %s · %s", ui::Tr(label), space, storage);
+    } else if (format) {
+      ImGui::TextWrapped("%s: %s · DXGI %u", ui::Tr(label), space, format);
+    } else {
+      ImGui::TextWrapped("%s: %s", ui::Tr(label), space);
+    }
+  };
+  stage("Input", signal.input_encoding, signal.input_format);
+  if (signal.internal_format &&
+      (signal.internal_encoding != signal.input_encoding || signal.internal_format != signal.input_format) &&
+      (!observed_output || signal.internal_encoding != signal.output || signal.internal_format != signal.output_format)) {
+    stage("Working image", signal.internal_encoding, signal.internal_format);
+  }
+  stage("Output", observed_output ? signal.output : 0, observed_output ? signal.output_format : 0);
+}
+
 // i18n: begin - display strings (tools/i18n/ui_strings.py catalog)
 // Diagnostics, translated (U3): what the counters mean, one row each, then
 // the report buttons; the alpha44 counters stay one click down.
@@ -42404,6 +42446,7 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
     }
   }
   ui::SectionCaption(ui::text::kResources, nullptr, false);
+  DrawHdrSignalDiagnostics(hdr::Snapshot());
   if (TemporalGuideEstimationEnabled()) {
     DrawAmdMotionAnalysis(ObserveMotionEstimator(runtime).amd, /*show_status=*/true, /*diagnostics=*/true);
   }

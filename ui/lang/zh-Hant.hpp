@@ -75,6 +75,8 @@ inline constexpr Translation kZhHant[] = {
     {"Contrast", "對比度"},
     {"HUD protection", "HUD 保護"},
     {"Limit brightening on text and HUD edges. Some scene details may also be affected.", "減少文字和 HUD 邊緣的提亮，也可能影響部分場景細節。"},
+    {"HDR signal path", "HDR 訊號鏈"},
+    {"Working image", "中間影像"},
     {"HDR output", "HDR 輸出"},
     {"Restart the game to enable HDR conversion.", "重新啟動遊戲後啟用 HDR 轉換。"},
     {"Turn on HDR in Windows, then restart the game.", "請先在 Windows 中開啟 HDR，再重新啟動遊戲。"},

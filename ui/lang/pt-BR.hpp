@@ -75,6 +75,8 @@ inline constexpr Translation kPtBr[] = {
     {"Contrast", "Contraste"},
     {"HUD protection", "Proteção do HUD"},
     {"Limit brightening on text and HUD edges. Some scene details may also be affected.", "Limita o aumento do brilho nos textos e nas bordas do HUD. Alguns detalhes da cena também podem ser afetados."},
+    {"HDR signal path", "Caminho do sinal HDR"},
+    {"Working image", "Imagem intermediária"},
     {"HDR output", "Saída HDR"},
     {"Restart the game to enable HDR conversion.", "Reinicie o jogo para ativar a conversão HDR."},
     {"Turn on HDR in Windows, then restart the game.", "Ative o HDR no Windows e reinicie o jogo."},
