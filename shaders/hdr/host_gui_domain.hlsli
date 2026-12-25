@@ -12,17 +12,17 @@ float4 DecodeHostGuiHdr(float4 host, uint encoding, uint sdr_flags, float paper_
   const float alpha = saturate(host.a);
   if (alpha <= 0.0) return 0.0;
   const float3 straight = host.rgb / alpha;
-  float3 linear = straight;
+  float3 linear_rgb = straight;
   if (encoding == 1u) {
-    linear = Bt2020ToBt709(PQToLinear(straight)) * 125.0;
+    linear_rgb = Bt2020ToBt709(PQToLinear(straight)) * 125.0;
   } else if (encoding == 3u) {
-    if ((sdr_flags & 1u) != 0u) linear = saturate(straight);
-    else if ((sdr_flags & 2u) != 0u) linear = pow(saturate(straight), 2.2);
-    else if ((sdr_flags & 4u) != 0u) linear = pow(saturate(straight), 2.4);
-    else linear = SrgbDecode(straight);
-    linear *= paper_white_nits / 80.0;
+    if ((sdr_flags & 1u) != 0u) linear_rgb = saturate(straight);
+    else if ((sdr_flags & 2u) != 0u) linear_rgb = pow(saturate(straight), 2.2);
+    else if ((sdr_flags & 4u) != 0u) linear_rgb = pow(saturate(straight), 2.4);
+    else linear_rgb = SrgbDecode(straight);
+    linear_rgb *= paper_white_nits / 80.0;
   }
-  return f16tof32(f32tof16(float4(linear * alpha, alpha)));
+  return f16tof32(f32tof16(float4(linear_rgb * alpha, alpha)));
 }
 
 float4 ComposeHostGuiHdr(float4 scene, float4 linear_premultiplied_gui, uint target_encoding) {
