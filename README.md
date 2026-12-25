@@ -14,6 +14,12 @@
 
 [Download latest stable / 下载最新正式版](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest) · [Player Wiki / 玩家 Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki)
 
+⚠️ **Security Notice / 安全提醒**
+
+Beware of phishing and fake fixes in GitHub comments, Discord messages, and DMs. Never run untrusted PowerShell or CMD commands, especially those that download and execute remote scripts. Download NR Nexus through RHI or the [official GitHub Releases](https://github.com/williamstosh/DLSS5-NR-Nexus/releases). Verify any preview builds with the project maintainer. Please report suspicious messages to us.
+
+请警惕 GitHub 评论、Discord 消息及私信中的钓鱼链接和虚假修复方案。不要执行来源不明的 PowerShell 或 CMD 命令，尤其是下载并直接运行远程脚本的命令。请通过 RHI 或 [GitHub 官方发布页](https://github.com/williamstosh/DLSS5-NR-Nexus/releases) 获取 NR Nexus，预览版请向项目维护者核实。发现可疑消息，请及时向我们举报。
+
 ## English
 
 NR Nexus enhances compatible PC games through [ReShade](https://reshade.me/) with NVIDIA DLSS Neural Rendering, super resolution and frame generation. It is built on [RenoDX](https://github.com/clshortfuse/renodx).
