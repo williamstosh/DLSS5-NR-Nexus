@@ -316,7 +316,25 @@ struct Worker {
     Begin();
     Barrier(list.Get(), result.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Require(backend.copyOutput(list.Get(), result.Get(), parity, false), E_FAIL);
-    Barrier(list.Get(), result.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    if (request.a * 2u < multiplier) {
+      // The upstream cut branch repeats the current endpoint at every phase.
+      // The exact cut time is unknown between real frames; choose the closest
+      // endpoint instead of shifting all detected cuts to the first phase.
+      // copyOutput leaves the per-parity cut flag in PREDICATION state.
+      auto* previous = endpoint[1u - parity].Get();
+      auto* cut_flags = backend.shotChangeResults();
+      Require(cut_flags != nullptr, E_FAIL);
+      Barrier(list.Get(), result.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+      Barrier(list.Get(), previous, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      // EQUAL_ZERO skips the copy when the cut flag is zero.
+      list->SetPredication(cut_flags, parity * sizeof(uint64_t), D3D12_PREDICATION_OP_EQUAL_ZERO);
+      list->CopyResource(result.Get(), previous);
+      list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+      Barrier(list.Get(), previous, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+      Barrier(list.Get(), result.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    } else {
+      Barrier(list.Get(), result.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    }
     auto* source_texture = result.Get();
     if (swap_channels) {
       Swizzle(result.Get(), scratch.Get(), 2);
