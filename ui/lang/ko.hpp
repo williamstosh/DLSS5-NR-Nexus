@@ -2878,6 +2878,8 @@ inline constexpr Translation kKo[] = {
     {"Supported frame generation", "지원되는 프레임 생성"},
     {"Enable optical flow estimation to use this frame generation path.", "이 프레임 생성 경로를 사용하려면 광학 흐름 추정을 켜세요."},
     {"Keep current driver cap and stop managing", "현재 드라이버 제한 유지 및 관리 중지"},
+    {"The restored cap is pending and Reflex cannot currently apply it.", "복원한 제한은 재시작 대기 중이며 현재 Reflex가 적용할 수 없습니다."},
+    {"Nexus retains the Reflex cap until restart.", "재시작할 때까지 Nexus가 Reflex 제한을 유지합니다."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

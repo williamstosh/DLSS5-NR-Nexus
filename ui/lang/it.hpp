@@ -2878,6 +2878,8 @@ inline constexpr Translation kIt[] = {
     {"Supported frame generation", "Generazione dei fotogrammi supportata"},
     {"Enable optical flow estimation to use this frame generation path.", "Attiva la stima del flusso ottico per usare questo percorso di generazione dei fotogrammi."},
     {"Keep current driver cap and stop managing", "Mantieni il limite attuale del driver e interrompi la gestione"},
+    {"The restored cap is pending and Reflex cannot currently apply it.", "Il limite ripristinato è in attesa del riavvio e Reflex non può applicarlo al momento."},
+    {"Nexus retains the Reflex cap until restart.", "Nexus mantiene il limite Reflex fino al riavvio."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -2878,6 +2878,8 @@ inline constexpr Translation kTr[] = {
     {"Supported frame generation", "Desteklenen kare oluşturma"},
     {"Enable optical flow estimation to use this frame generation path.", "Bu kare oluşturma yolunu kullanmak için optik akış tahminini etkinleştirin."},
     {"Keep current driver cap and stop managing", "Geçerli sürücü sınırını koru ve yönetimi durdur"},
+    {"The restored cap is pending and Reflex cannot currently apply it.", "Geri yüklenen sınır yeniden başlatmayı bekliyor; Reflex şu anda bunu uygulayamıyor."},
+    {"Nexus retains the Reflex cap until restart.", "Nexus, Reflex sınırını yeniden başlatmaya kadar korur."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

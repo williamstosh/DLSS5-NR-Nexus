@@ -2749,13 +2749,8 @@ inline std::optional<uint32_t> ReadStreamlineReflexLimit() noexcept {
   const bool driver = streamline_limiter.load(std::memory_order_acquire) != 0;
   const bool managed = ui::driver_settings::managed_reflex.load(std::memory_order_acquire);
   const auto configured = streamline_limit_fps.load(std::memory_order_relaxed);
-  const auto cap = managed
-      ? streamline_driver_takeover::EffectiveReflexFps(ui::driver_settings::managed_reflex_fps.load(std::memory_order_relaxed),
-                                                        driver ? 0u : configured)
-      : configured;
-  return temporal_backend::dlss_mfg::ReflexLimit(driver && !managed, cap,
-      (initial == UINT32_MAX ? 0u : initial),
-      (saved == UINT32_MAX ? std::nullopt : std::optional(saved)));
+  return streamline_driver_takeover::RequestedReflexLimit(driver, configured, managed,
+      ui::driver_settings::managed_reflex_fps.load(std::memory_order_relaxed), initial, saved);
 }
 
 inline bool UsesVfgGenerator(uint32_t engine) {
@@ -42900,14 +42895,14 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
   if (driver_manager.ManagementTickDue(requested_streamline, driver_now)) {
     const auto actual = runtime ? ReadFrameGenerationWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs()).actual
                                 : ui::independent_fg_panel::Runtime{};
-    const bool active = requested_streamline && actual.current_output
-        && actual.owner == ui::independent_fg_panel::Owner::NEXUS_DLSS_MFG && actual.dlss_rate
+    const bool owns_output = actual.current_output && actual.owner == ui::independent_fg_panel::Owner::NEXUS_DLSS_MFG;
+    const bool active = owns_output && actual.dlss_rate
         && (actual.enabled.value_or(false) || actual.dlss_rate->dynamic.enabled || actual.dlss_rate->driver_dynamic);
     const bool reflex_refused = active && actual.dlss_rate->reflex_limit_refused
         && !temporal_backend::dlss_mfg::PreferNativeVrr(ReadStreamlineReflexLimit(), actual.dlss_rate->native_vrr_fps);
     const auto limiter = streamline_limiter.load(std::memory_order_acquire);
     driver_manager.StartManagement(ReShadeBaseDirectory(),
-        {.route_selected = requested_streamline, .active = active,
+        {.route_selected = requested_streamline, .active = active, .owns_output = owns_output,
          .reflex_refused = reflex_refused,
          .startup_cap = streamline_startup_cap.load(std::memory_order_acquire),
          .explicit_reflex = limiter == 0 ? streamline_limit_fps.load(std::memory_order_relaxed) : 0u,

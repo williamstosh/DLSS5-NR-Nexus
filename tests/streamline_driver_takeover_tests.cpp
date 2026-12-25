@@ -141,12 +141,98 @@ int main() {
         "unavailable DRS does not claim effective Off");
   profile.status = 0;
 
+  // The saved driver profile changes immediately but the process's actual
+  // driver limit remains latched. Exercise the production interval selection.
+  namespace rate = renodx::addons::dlss5::temporal_backend::dlss_mfg;
+  const auto interval = [&](const take::Result& feedback, bool driver = false, uint32_t configured = 0) {
+    return take::RequestedReflexLimit(driver, configured, feedback.manages_reflex, feedback.migrated_fps,
+                                      request.startup_cap, feedback.driver_cap);
+  };
+  journal = {};
+  profile = original;
+  profile.fps = {80, false, 0};
+  request = {.route_selected = true, .active = true, .owns_output = true, .startup_cap = 80};
+  check(step().owned && profile.fps.value == 0, "80 FPS explicit driver cap migrated");
+  request.startup_cap = 0;
+  check(interval(step()) == 12500, "current Streamline applies the migrated 80 FPS interval after restart");
+  request.route_selected = false;
+  const auto exit_writes = writes;
+  result = step();
+  check(journal.phase == take::Phase::RESTORED && result.restart_required && result.restoring
+      && profile.fps.value == 80 && writes == exit_writes + 1 && interval(result) == 12500,
+      "route change saves 80 but still limits actual old Streamline output before restart");
+  check(interval(result, false, 60) == 16667 && interval(result, true, 0) == 12500
+      && rate::AdditionalLimit(16667, interval(result)) == std::nullopt
+      && rate::AdditionalLimit(0, interval(result)) == 12500,
+      "existing user/game limit remains stricter through Reflex SetOptions, regardless of mode");
+  request.active = false;
+  check(take::ShouldReadProfile(journal, request) && step().restart_required && interval(step()) == 12500
+      && writes == exit_writes + 1, "subsequent background poll and old owner pause retain both cap and restart");
+  request.owns_output = false;
+  result = step();
+  check(take::ShouldReadProfile(journal, request) && result.restart_required && result.restore_reflex_unavailable
+      && !result.manages_reflex && !interval(result),
+      "actual owner retired: restart notice remains, no independent limiter is invented");
+  request.startup_cap = 80;
+  result = step();
+  check(!result.restart_required && journal.phase == take::Phase::EMPTY && !take::ShouldReadProfile(journal, request),
+      "startup cap confirmed: completed automatic restoration stops background polling");
+
+  profile.fps = {80, false, 0};
+  request = {.route_selected = true, .active = true, .owns_output = true, .startup_cap = 80};
+  check(step().owned, "reenter Streamline after restoration");
+  request.startup_cap = 0;
+  request.action = take::Action::DISABLE;
+  result = step();
+  check(result.status == take::Status::DISABLED && !result.enabled && result.restoring && result.restart_required
+      && profile.fps.value == 80 && interval(result) == 12500,
+      "stop and restore leaves the actual running writer capped at 80 until restart");
+  request.action = take::Action::TICK;
+  profile.status = -3;
+  result = step();
+  check(result.status == take::Status::FAILED && result.restart_required && interval(result) == 12500
+      && result.driver_cap == UINT32_MAX, "temporary DRS read failure retains confirmed transition, not fake saved value");
+  profile.status = 0;
+  request.reflex_refused = true;
+  result = step();
+  check(result.restore_reflex_unavailable && result.restart_required && interval(result) == 12500,
+      "Reflex refusal remains visible while the existing owner retains the requested limit");
+  request.reflex_refused = false;
+  profile.fps = {60, false, 0};
+  result = step();
+  check(result.restart_required && interval(result) == 16667 && !result.enabled,
+      "external stricter restored profile change is not written over");
+  const auto disabled_writes = writes;
+  request.startup_cap = 60;
+  result = step();
+  check(!result.restart_required && !result.manages_reflex && writes == disabled_writes,
+      "after restarting disabled ownership stays disabled and no extra limit is added");
+
+  // Persist and reload an unfinished restore exactly as the background worker does.
+  journal = {};
+  profile.fps = {80, false, 0};
+  request = {.route_selected = true, .active = true, .owns_output = true, .startup_cap = 80};
+  check(step().owned, "prepare durable restored state");
+  request.startup_cap = 0;
+  request.route_selected = false;
+  check(step().restoring && journal.phase == take::Phase::RESTORED, "durable pending restoration established");
   const auto journal_file = std::filesystem::current_path() / L"limiter-test.state";
   check(take::Save(journal_file, journal), "durable receipt saved");
   const auto read = take::Load(journal_file);
   check(read && read->phase == journal.phase && read->original.fps == journal.original.fps
-        && read->original.identity == journal.original.identity && read->managed_identity == journal.managed_identity,
-        "journal round-trips profile and original state");
+        && read->original.identity == journal.original.identity && read->managed_identity == journal.managed_identity
+        && read->restored_cap == 80 && read->migrated_fps == 80,
+        "journal round-trips profile, original state and pending restore cap");
+  if (read) {
+    journal = *read;
+    request.active = false;
+    request.owns_output = false;
+    check(step().restart_required && take::ShouldReadProfile(journal, request),
+          "reloaded completed DRS save keeps restart notice when no writer is present");
+    request.startup_cap = 80;
+    check(!step().restart_required && journal.phase == take::Phase::EMPTY,
+          "reloaded restoration completes only when startup matches saved cap");
+  }
   std::error_code ec;
   std::filesystem::remove(journal_file, ec);
   std::printf("checks=%u failures=%u\n", count, failures);

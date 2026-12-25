@@ -2880,6 +2880,8 @@ inline constexpr Translation kZhHant[] = {
     {"Supported frame generation", "支援的補幀路徑"},
     {"Enable optical flow estimation to use this frame generation path.", "啟用光流估算以使用此補幀路徑。"},
     {"Keep current driver cap and stop managing", "保留目前驅動程式限幀並停止接管"},
+    {"The restored cap is pending and Reflex cannot currently apply it.", "已還原的驅動程式限幀待重新啟動生效，目前 Reflex 無法套用該上限。"},
+    {"Nexus retains the Reflex cap until restart.", "重新啟動前 Nexus 保留 Reflex 限幀。"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

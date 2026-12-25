@@ -2878,6 +2878,8 @@ inline constexpr Translation kRu[] = {
     {"Supported frame generation", "Поддерживаемая генерация кадров"},
     {"Enable optical flow estimation to use this frame generation path.", "Включите оценку оптического потока для этого режима генерации кадров."},
     {"Keep current driver cap and stop managing", "Сохранить текущее ограничение драйвера и прекратить управление"},
+    {"The restored cap is pending and Reflex cannot currently apply it.", "Восстановленное ограничение ожидает перезапуска, и Reflex пока не может его применить."},
+    {"Nexus retains the Reflex cap until restart.", "Nexus сохраняет ограничение Reflex до перезапуска."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

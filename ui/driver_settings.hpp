@@ -188,6 +188,11 @@ inline void DrawManagement(bool selected) {
     ImGui::TextWrapped("%s", Tr(managed.driver_cap == 0
         ? "Driver cap is off. Restart the game to apply."
         : "Driver cap changed. Restart the game to apply."));
+    if (managed.restoring && managed.restore_reflex_unavailable) {
+      ImGui::TextWrapped("%s", Tr("The restored cap is pending and Reflex cannot currently apply it."));
+    } else if (managed.restoring && managed.manages_reflex) {
+      ImGui::TextWrapped("%s", Tr("Nexus retains the Reflex cap until restart."));
+    }
   }
   const auto* message = [&]() -> const char* {
     switch (managed.status) {
@@ -198,7 +203,7 @@ inline void DrawManagement(bool selected) {
       case Status::FAILED: return Tr("Automatic FPS limit management could not be completed.");
       case Status::REFLEX_FAILED: return Tr("Reflex could not apply the migrated cap. The original driver setting was restored.");
       case Status::DISABLED: return Tr("Automatic driver cap management is off.");
-      case Status::WAITING: return Tr("Waiting for an active Nexus Streamline output.");
+      case Status::WAITING: return managed.restoring ? nullptr : Tr("Waiting for an active Nexus Streamline output.");
       default: return nullptr;
     }
   }();

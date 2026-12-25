@@ -232,7 +232,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 | Version | How to manage the cap |
 | --- | --- |
-| Development preview | Nexus automatically migrates this game's driver cap to Reflex when Nexus Streamline output is active, preserving the tighter existing limit. Restart if the page says the saved driver cap has changed. If another app later changes the profile, Nexus asks you to review it before taking over again. Shared profiles require confirmation. Choose **Stop managing and restore driver cap** before uninstalling or to return to manual driver controls. To retain the current setting instead, choose **Keep current driver cap and stop managing**. |
+| Development preview | Nexus automatically migrates this game's driver cap to Reflex when Nexus Streamline output is active, preserving the tighter existing limit. Restart if the page says the saved driver cap has changed. If another app later changes the profile, Nexus asks you to review it before taking over again. Shared profiles require confirmation. Choose **Stop managing and restore driver cap** before uninstalling or to return to manual driver controls. While the old Streamline output is still active, Nexus retains the Reflex cap until the restored driver limit takes effect after restart. If that output stops, the restart notice stays visible. To retain the current setting instead, choose **Keep current driver cap and stop managing**. |
 | v2.1.0 | Choose **NVIDIA Reflex** (default) or **NVIDIA driver**. To clear an active driver cap, choose **Turn off the driver limit** and restart. |
 
 **Off** removes the extra Reflex cap; automatic VRR limiting and latency control remain available. When automatic management is stopped, **Global** restores the game's inherited driver cap. A stricter game or startup limit still applies until it changes or the game restarts.
@@ -1212,7 +1212,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 | 版本 | 限帧操作 |
 | --- | --- |
-| 开发预览 | Nexus 的 Streamline 输出生效后，自动将当前游戏的驱动限帧迁移至 Reflex，保留较低的现有上限。补帧页提示驱动限帧已变更时，重启游戏生效。其他程序后来更改驱动配置时，先确认再重新接管；共享配置需要确认。卸载前或需要返回手动驱动设置时，选**停止接管并恢复驱动限帧**。若希望保留当前驱动设置，选**保留当前驱动限帧并停止接管**。 |
+| 开发预览 | Nexus 的 Streamline 输出生效后，自动将当前游戏的驱动限帧迁移至 Reflex，保留较低的现有上限。补帧页提示驱动限帧已变更时，重启游戏生效。其他程序后来更改驱动配置时，先确认再重新接管；共享配置需要确认。卸载前或需要返回手动驱动设置时，选**停止接管并恢复驱动限帧**。旧 Streamline 输出仍在运行时，Nexus 保留 Reflex 限帧，直至重启后驱动限帧生效；旧输出停止后仍持续提示重启。若希望保留当前驱动设置，选**保留当前驱动限帧并停止接管**。 |
 | v2.1.0 | 选择 **NVIDIA Reflex**（默认）或 **NVIDIA 驱动**。要移除现有驱动限帧，选**关闭驱动限帧**并重启。 |
 
 **关闭**只撤销 Reflex 额外上限，自动 VRR 限帧和低延迟功能仍可用。退出自动接管后，**继承全局**恢复驱动继承。游戏自身或启动时已有的较低上限，仍持续到设置变更或重启。

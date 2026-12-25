@@ -9,16 +9,20 @@
 #include <string>
 
 #include "driver_game_settings.hpp"
+#include "temporal/dlss_mfg_live_rate.hpp"
 
 namespace renodx::addons::dlss5::streamline_driver_takeover {
 
 namespace drs = driver_game_settings;
-enum class Phase : uint32_t { EMPTY, PREPARED, MANAGED, OBSERVED_OFF, DISABLED, CONFLICT, REFLEX_FAILED };
+enum class Phase : uint32_t { EMPTY, PREPARED, MANAGED, OBSERVED_OFF, DISABLED, CONFLICT, REFLEX_FAILED, RESTORED };
 enum class Status { UNKNOWN, WAITING, READY, RESTART, SHARED, UNSUPPORTED_CAP, CONFLICT, FAILED, DISABLED, REFLEX_FAILED };
 enum class Action { TICK, ENABLE, DISABLE, APPROVE_SHARED, EDIT_REFLEX, RELEASE };
 struct Request {
   bool route_selected = false;
   bool active = false;
+  // The actual writer can still own presentation after a route edit, or
+  // temporarily deliver only base frames. It is distinct from the next selection.
+  bool owns_output = false;
   bool reflex_refused = false;
   uint32_t startup_cap = UINT32_MAX;
   uint32_t explicit_reflex = 0;
@@ -33,6 +37,8 @@ struct Journal {
   uint32_t migrated_fps = 0;
   uint32_t original_reflex_fps = 0;
   uint32_t original_limiter = 0;
+  // Last confirmed restored profile value, until the startup cap catches up.
+  uint32_t restored_cap = UINT32_MAX;
 };
 struct Result {
   Status status = Status::UNKNOWN;
@@ -42,6 +48,8 @@ struct Result {
   bool owned = false;
   bool manages_reflex = false;
   bool restart_required = false;
+  bool restoring = false;
+  bool restore_reflex_unavailable = false;
   int32_t error = 0;
   std::vector<std::wstring> applications;
   std::wstring profile_identity;
@@ -52,6 +60,33 @@ constexpr uint32_t EffectiveReflexFps(uint32_t migrated, uint32_t explicit_limit
   if (!migrated) return explicit_limit;
   if (!explicit_limit) return migrated;
   return (std::min)(migrated, explicit_limit);
+}
+
+// This is the same interval selection used by the existing single Reflex
+// Sleep owner. The saved DRS value is not treated as active until startup.
+constexpr std::optional<uint32_t> RequestedReflexLimit(bool driver, uint32_t configured, bool managed,
+                                                       uint32_t migrated, uint32_t initial, uint32_t saved) noexcept {
+  const auto cap = managed ? EffectiveReflexFps(migrated, driver ? 0u : configured) : configured;
+  return temporal_backend::dlss_mfg::ReflexLimit(driver && !managed, cap,
+      (initial == UINT32_MAX ? 0u : initial),
+      (saved == UINT32_MAX ? std::nullopt : std::optional(saved)));
+}
+
+constexpr uint32_t RestoredReflexFps(uint32_t migrated, uint32_t restored_cap) noexcept {
+  if (!restored_cap) return 0;
+  // Preserve the accepted migrated intent; where the restored cap is
+  // representable by Reflex, also honour a newer, stricter inherited limit.
+  return ValidReflexFps(restored_cap) ? EffectiveReflexFps(migrated, restored_cap) : migrated;
+}
+
+constexpr uint32_t ProfileCap(const drs::FpsProfile& profile) noexcept {
+  return profile.status == 0 && profile.fps.status == 0 && profile.fps.value <= drs::kMaxFps
+      ? profile.fps.value : UINT32_MAX;
+}
+
+constexpr bool ShouldReadProfile(const Journal& record, const Request& request) noexcept {
+  return record.phase != Phase::EMPTY || record.restored_cap != UINT32_MAX
+      || (request.route_selected && request.active) || request.action != Action::TICK;
 }
 
 inline std::filesystem::path JournalPath(const std::filesystem::path& base) {
@@ -76,7 +111,8 @@ inline bool Save(const std::filesystem::path& path, const Journal& state) {
        << state.original.fps.inherited << L' ' << state.original.fps.value << L' '
        << state.migrated_fps << L' ' << state.original_reflex_fps << L' ' << state.original_limiter << L' '
        << std::quoted(state.original.executable) << L' ' << std::quoted(state.original.name) << L' '
-       << std::quoted(state.original.identity) << L' ' << std::quoted(state.managed_identity);
+       << std::quoted(state.original.identity) << L' ' << std::quoted(state.managed_identity)
+       << L' ' << state.restored_cap;
   const auto contents = text.str();
   const auto temp = path.native() + L".tmp-" + std::to_wstring(GetCurrentProcessId());
   const auto handle = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -108,9 +144,17 @@ inline std::optional<Journal> Load(const std::filesystem::path& path) {
         >> record.original_reflex_fps >> record.original_limiter
         >> std::quoted(record.original.executable) >> std::quoted(record.original.name)
         >> std::quoted(record.original.identity) >> std::quoted(record.managed_identity))
-      || version != L"NRNexusLimiter/1" || phase > static_cast<uint32_t>(Phase::REFLEX_FAILED)
+      || version != L"NRNexusLimiter/1" || phase > static_cast<uint32_t>(Phase::RESTORED)
       || record.original.fps.value > drs::kMaxFps
       || (record.migrated_fps && !ValidReflexFps(record.migrated_fps))) return {};
+  // Version 1 records created before the restore transition have no final field.
+  text >> std::ws;
+  if (!text.eof()) {
+    if (!(text >> record.restored_cap)
+        || (record.restored_cap != UINT32_MAX && record.restored_cap > drs::kMaxFps)) return {};
+    text >> std::ws;
+    if (!text.eof()) return {};
+  }
   record.phase = static_cast<Phase>(phase);
   record.original.status = 0;
   return record;
@@ -127,16 +171,27 @@ inline bool ManagedOff(const Journal& journal, const drs::FpsProfile& current) {
 
 template<class Store, class Writer>
 Result Step(Journal record, const drs::FpsProfile& current, Request request, Store store, Writer write) {
-  const uint32_t actual = current.status == 0 && current.fps.status == 0 && current.fps.value <= drs::kMaxFps
-      ? current.fps.value : UINT32_MAX;
-  const auto response = [&](Status status, int error = 0) {
+  const uint32_t actual = ProfileCap(current);
+  const bool owns_output = request.owns_output || request.active;
+  const auto response = [&](Status status, int error = 0, const drs::FpsProfile* readback = nullptr) {
+    const auto& observed = readback ? *readback : current;
+    const auto confirmed_cap = ProfileCap(observed);
     const bool owned = record.phase == Phase::MANAGED || record.phase == Phase::PREPARED;
-    return Result{.status = status, .migrated_fps = owned && request.route_selected ? record.migrated_fps : 0u,
-                  .driver_cap = actual, .driver_setting = current.fps, .enabled = record.phase != Phase::DISABLED,
+    const bool current_route = request.route_selected || owns_output;
+    const auto restored_cap = confirmed_cap == UINT32_MAX ? record.restored_cap : confirmed_cap;
+    const bool restoring = record.restored_cap != UINT32_MAX
+        && (request.startup_cap == UINT32_MAX || restored_cap != request.startup_cap);
+    const auto transition_cap = restoring ? RestoredReflexFps(record.migrated_fps, restored_cap) : 0u;
+    const bool transition = restoring && owns_output && transition_cap != 0;
+    return Result{.status = status, .migrated_fps = transition ? transition_cap : owned && current_route ? record.migrated_fps : 0u,
+                  .driver_cap = confirmed_cap, .driver_setting = observed.fps, .enabled = record.phase != Phase::DISABLED,
                   .owned = owned,
-                  .manages_reflex = request.route_selected && (record.phase == Phase::MANAGED || record.phase == Phase::OBSERVED_OFF),
-                  .restart_required = actual != UINT32_MAX && request.startup_cap != UINT32_MAX && actual != request.startup_cap,
-                  .error = error, .applications = current.applications, .profile_identity = current.identity};
+                  .manages_reflex = transition || (current_route && (record.phase == Phase::MANAGED || record.phase == Phase::OBSERVED_OFF)),
+                  .restart_required = restoring || (confirmed_cap != UINT32_MAX && request.startup_cap != UINT32_MAX && confirmed_cap != request.startup_cap),
+                  .restoring = restoring,
+                  .restore_reflex_unavailable = restoring && restored_cap != 0
+                      && (!transition || request.reflex_refused || transition_cap > restored_cap),
+                  .error = error, .applications = observed.applications, .profile_identity = observed.identity};
   };
   const auto fail = [&](int code = -1) { return response(Status::FAILED, code); };
   if (request.action == Action::RELEASE) {
@@ -144,9 +199,33 @@ Result Step(Journal record, const drs::FpsProfile& current, Request request, Sto
     // receipt. A player can explicitly relinquish ownership without restoring.
     record.phase = Phase::DISABLED;
     record.migrated_fps = 0;
+    record.restored_cap = UINT32_MAX;
     return store(record) ? response(Status::DISABLED) : fail();
   }
   const bool retry = request.action == Action::ENABLE || request.action == Action::APPROVE_SHARED;
+  if (record.restored_cap != UINT32_MAX) {
+    if (actual == UINT32_MAX) return fail(current.status ? current.status : current.fps.status);
+    bool changed = false;
+    if (actual != record.restored_cap || (record.phase == Phase::RESTORED && record.managed_identity != current.identity)) {
+      // A subsequently edited profile remains the player's setting. Retain
+      // only the interim cap and notice; never overwrite the new profile.
+      if (record.phase == Phase::RESTORED) record.phase = Phase::CONFLICT;
+      record.restored_cap = actual;
+      record.migrated_fps = RestoredReflexFps(record.migrated_fps, actual);
+      changed = true;
+    }
+    if (request.startup_cap != UINT32_MAX && actual == request.startup_cap) {
+      record.restored_cap = UINT32_MAX;
+      record.migrated_fps = 0;
+      if (record.phase == Phase::RESTORED) record.phase = Phase::EMPTY;
+      changed = true;
+    }
+    if (changed && !store(record)) return fail();
+    if (record.phase == Phase::RESTORED && !retry && request.action != Action::DISABLE
+        && (!request.route_selected || !request.active)) {
+      return response(Status::WAITING);
+    }
+  }
   const bool same_owner = ManagedOff(record, current);
   const bool pending = record.phase == Phase::PREPARED;
   if (record.phase == Phase::MANAGED || pending) {
@@ -175,15 +254,15 @@ Result Step(Journal record, const drs::FpsProfile& current, Request request, Sto
       const std::optional<uint32_t> original = record.original.fps.inherited ? std::nullopt : std::optional(record.original.fps.value);
       auto receipt = write(current, original);
       if (receipt.status != 0) return fail(receipt.status);
-      record.phase = explicitly_disabled ? Phase::DISABLED : refusal ? Phase::REFLEX_FAILED : Phase::EMPTY;
-      record.migrated_fps = 0;
+      const auto restored_cap = ProfileCap(receipt.current);
+      const bool pending_restart = restored_cap != UINT32_MAX && restored_cap != request.startup_cap;
+      record.phase = explicitly_disabled ? Phase::DISABLED : refusal ? Phase::REFLEX_FAILED
+          : pending_restart ? Phase::RESTORED : Phase::EMPTY;
+      record.restored_cap = pending_restart ? restored_cap : UINT32_MAX;
+      record.migrated_fps = pending_restart ? RestoredReflexFps(record.migrated_fps, restored_cap) : 0u;
       if (!store(record)) return fail();
-      auto result = response(refusal ? Status::REFLEX_FAILED : explicitly_disabled ? Status::DISABLED : Status::WAITING);
-      result.driver_cap = receipt.current.fps.status == 0 ? receipt.current.fps.value : UINT32_MAX;
-      result.driver_setting = receipt.current.fps;
-      result.restart_required = request.startup_cap != UINT32_MAX
-          && result.driver_cap != UINT32_MAX && result.driver_cap != request.startup_cap;
-      return result;
+      return response(refusal ? Status::REFLEX_FAILED : explicitly_disabled ? Status::DISABLED : Status::WAITING,
+                      0, &receipt.current);
     }
     if (same_owner) {
       if (request.action == Action::EDIT_REFLEX) {
@@ -195,7 +274,7 @@ Result Step(Journal record, const drs::FpsProfile& current, Request request, Sto
   }
   if (request.action == Action::DISABLE) {
     record.phase = Phase::DISABLED;
-    record.migrated_fps = 0;
+    if (record.restored_cap == UINT32_MAX) record.migrated_fps = 0;
     return store(record) ? response(Status::DISABLED) : fail();
   }
   if (record.phase == Phase::DISABLED && !retry) return response(Status::DISABLED);
@@ -210,7 +289,7 @@ Result Step(Journal record, const drs::FpsProfile& current, Request request, Sto
   }
   if (!request.active || request.startup_cap == UINT32_MAX) {
     if (retry && record.phase != Phase::EMPTY) {
-      record.phase = Phase::EMPTY;
+      record.phase = record.restored_cap != UINT32_MAX ? Phase::RESTORED : Phase::EMPTY;
       if (!store(record)) return fail();
     }
     return response(Status::WAITING);
@@ -249,9 +328,7 @@ Result Step(Journal record, const drs::FpsProfile& current, Request request, Sto
 inline Result Update(const std::filesystem::path& path, Request request) {
   const auto record = Load(path);
   if (!record) return {.status = Status::FAILED, .error = -1};
-  if (record->phase == Phase::EMPTY && (!request.route_selected || !request.active)
-      && request.action == Action::TICK)
-    return {.status = Status::WAITING};
+  if (!ShouldReadProfile(*record, request)) return {.status = Status::WAITING};
   const auto current = drs::ReadFpsProfile();
   return Step(*record, current, request, [&](const Journal& journal) { return Save(path, journal); },
               drs::WriteFpsProfile);

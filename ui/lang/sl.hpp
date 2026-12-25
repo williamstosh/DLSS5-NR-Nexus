@@ -2878,6 +2878,8 @@ inline constexpr Translation kSl[] = {
     {"Supported frame generation", "Podprto ustvarjanje sličic"},
     {"Enable optical flow estimation to use this frame generation path.", "Omogočite ocenjevanje optičnega toka za to pot ustvarjanja sličic."},
     {"Keep current driver cap and stop managing", "Ohrani trenutno omejitev gonilnika in ustavi upravljanje"},
+    {"The restored cap is pending and Reflex cannot currently apply it.", "Obnovljena omejitev čaka na ponovni zagon in Reflex je trenutno ne more uporabiti."},
+    {"Nexus retains the Reflex cap until restart.", "Nexus ohrani omejitev Reflex do ponovnega zagona."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

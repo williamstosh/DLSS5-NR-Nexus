@@ -2878,6 +2878,8 @@ inline constexpr Translation kFr[] = {
     {"Supported frame generation", "Génération d’images prise en charge"},
     {"Enable optical flow estimation to use this frame generation path.", "Activez l’estimation du flux optique pour cette voie de génération d’images."},
     {"Keep current driver cap and stop managing", "Conserver la limite actuelle du pilote et arrêter la gestion"},
+    {"The restored cap is pending and Reflex cannot currently apply it.", "La limite restaurée attend le redémarrage et Reflex ne peut pas l’appliquer actuellement."},
+    {"Nexus retains the Reflex cap until restart.", "Nexus conserve la limite Reflex jusqu’au redémarrage."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

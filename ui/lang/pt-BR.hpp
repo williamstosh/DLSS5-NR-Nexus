@@ -2878,6 +2878,8 @@ inline constexpr Translation kPtBr[] = {
     {"Supported frame generation", "Geração de quadros compatível"},
     {"Enable optical flow estimation to use this frame generation path.", "Ative a estimativa de fluxo óptico para usar esta rota de geração de quadros."},
     {"Keep current driver cap and stop managing", "Manter o limite atual do driver e parar o gerenciamento"},
+    {"The restored cap is pending and Reflex cannot currently apply it.", "O limite restaurado aguarda a reinicialização e o Reflex não pode aplicá-lo no momento."},
+    {"Nexus retains the Reflex cap until restart.", "Nexus mantém o limite do Reflex até reiniciar."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

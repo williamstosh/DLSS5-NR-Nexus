@@ -2878,6 +2878,8 @@ inline constexpr Translation kBg[] = {
     {"Supported frame generation", "Поддържано генериране на кадри"},
     {"Enable optical flow estimation to use this frame generation path.", "Включете оценката на оптичния поток, за да използвате този режим за генериране на кадри."},
     {"Keep current driver cap and stop managing", "Запази текущото ограничение на драйвера и спри управлението"},
+    {"The restored cap is pending and Reflex cannot currently apply it.", "Възстановеното ограничение изчаква рестарт и Reflex не може да го приложи в момента."},
+    {"Nexus retains the Reflex cap until restart.", "Nexus запазва ограничението на Reflex до рестарт."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang
