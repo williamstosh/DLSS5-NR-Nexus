@@ -21,6 +21,8 @@ if ($Suite -eq 'capability-policy') {
 }
 if ($Suite -eq 'adaptive-resolution') {
     $allowedHeaders += (Join-Path $repo 'tests/adaptive_resolution_cases.hpp'), (Join-Path $repo 'tests/output_framerate_cases.hpp')
+    # The output monitor's native FSR receipt is a CPU-only atomic state helper.
+    $allowedHeaders += [IO.Path]::GetFullPath((Join-Path $SourceRoot 'passive_native_forward.hpp'))
 }
 $record = Get-Content -LiteralPath $DependencyFile -Raw | ConvertFrom-Json -AsHashtable
 if ($record -isnot [Collections.IDictionary] -or $record['Data'] -isnot [Collections.IDictionary]) {
