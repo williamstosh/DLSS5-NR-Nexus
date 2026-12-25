@@ -48,7 +48,8 @@ Available scenes: `bandlimited` (translation), `occlusion` (fast translation, mo
 For controlled version or transport comparisons, build once and run the exact same executable with each verified runtime path (the SDKs and VFG runtime stay read-only). This also avoids needless recompiling between measured cases:
 
 ```powershell
-$fixture = ./tools/test-frayxel-quality.ps1 -BuildOnly -OutputDirectory tmp/fg-quality/fixture
+./tools/test-frayxel-quality.ps1 -BuildOnly -OutputDirectory tmp/fg-quality/fixture
+$fixture = (Resolve-Path tmp/fg-quality/fixture/quality_gpu.exe).Path
 # $runtime is the exact locked source-built Frayxel DLL; $vfg is the actual VFG runtime directory.
 # Use a fresh per-case output directory under project tmp, and the same source/timestamps across variants.
 & $fixture "$dataset/frames.raw" $case $width $height RGBA8 4 fx0 $runtime $vfg
