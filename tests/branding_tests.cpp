@@ -626,6 +626,7 @@ int main() {
       "Submitted FPS",
       "Displayed output FPS",
       "Physically accepted FPS",
+      "Monitor collector missing or unavailable. Check the official installation and security software. Only monitor readings are affected.",
       "PresentMon: hardware display timing",
       "PresentMon: OS display timing",
       "Reference sum of recent stage GPU times, including each stage's shared work once. Not same-frame or FG end-to-end latency.",

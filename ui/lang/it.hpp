@@ -2811,6 +2811,7 @@ inline constexpr Translation kIt[] = {
     {"Submitted FPS", "FPS inviati"},
     {"Estimated output FPS", "FPS di uscita stimati"},
     {"Displayed output FPS", "FPS realmente visualizzati"},
+    {"Monitor collector missing or unavailable. Check the official installation and security software. Only monitor readings are affected.", "Il componente di raccolta del monitor è mancante o non disponibile. Controlla l’installazione ufficiale e il software di sicurezza. Sono interessati solo i dati del monitor."},
     {"PresentMon: hardware display timing", "PresentMon: tempi di visualizzazione hardware"},
     {"PresentMon: OS display timing", "PresentMon: tempi di visualizzazione del sistema operativo"},
     {"Output FPS unmeasured", "FPS di uscita non misurati"},

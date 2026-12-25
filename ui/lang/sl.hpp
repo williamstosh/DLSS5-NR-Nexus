@@ -2811,6 +2811,7 @@ inline constexpr Translation kSl[] = {
     {"Submitted FPS", "Oddani FPS"},
     {"Estimated output FPS", "Ocenjeni izhodni FPS"},
     {"Displayed output FPS", "Dejansko prikazani FPS"},
+    {"Monitor collector missing or unavailable. Check the official installation and security software. Only monitor readings are affected.", "Zbiralnik podatkov monitorja manjka ali ni na voljo. Preverite uradno namestitev in varnostno programsko opremo. To vpliva samo na meritve monitorja."},
     {"PresentMon: hardware display timing", "PresentMon: strojno merjen čas prikaza"},
     {"PresentMon: OS display timing", "PresentMon: čas prikaza po podatkih OS"},
     {"Output FPS unmeasured", "Izhodni FPS niso izmerjeni"},

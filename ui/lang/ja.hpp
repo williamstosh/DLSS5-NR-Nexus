@@ -2811,6 +2811,7 @@ inline constexpr Translation kJa[] = {
     {"Submitted FPS", "送信 FPS"},
     {"Estimated output FPS", "推定出力 FPS"},
     {"Displayed output FPS", "実表示 FPS"},
+    {"Monitor collector missing or unavailable. Check the official installation and security software. Only monitor readings are affected.", "モニターの計測コンポーネントが見つからないか利用できません。公式版のインストールとセキュリティソフトを確認してください。影響はモニターの計測値のみです。"},
     {"PresentMon: hardware display timing", "PresentMon：ハードウェア表示タイミング"},
     {"PresentMon: OS display timing", "PresentMon：OS 表示タイミング"},
     {"Output FPS unmeasured", "出力 FPS は未測定"},

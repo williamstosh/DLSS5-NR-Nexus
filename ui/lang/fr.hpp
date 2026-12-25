@@ -2811,6 +2811,7 @@ inline constexpr Translation kFr[] = {
     {"Submitted FPS", "IPS soumises"},
     {"Estimated output FPS", "IPS de sortie estimées"},
     {"Displayed output FPS", "IPS réellement affichées"},
+    {"Monitor collector missing or unavailable. Check the official installation and security software. Only monitor readings are affected.", "Le collecteur du moniteur est absent ou indisponible. Vérifiez l’installation officielle et le logiciel de sécurité. Seules les mesures du moniteur sont affectées."},
     {"PresentMon: hardware display timing", "PresentMon : temps d'affichage matériels"},
     {"PresentMon: OS display timing", "PresentMon : temps d'affichage du système d'exploitation"},
     {"Output FPS unmeasured", "IPS de sortie non mesurées"},

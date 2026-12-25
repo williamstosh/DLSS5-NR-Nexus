@@ -2811,6 +2811,7 @@ inline constexpr Translation kBg[] = {
     {"Submitted FPS", "Подадени FPS"},
     {"Estimated output FPS", "Прогнозни изходни FPS"},
     {"Displayed output FPS", "Реално показани FPS"},
+    {"Monitor collector missing or unavailable. Check the official installation and security software. Only monitor readings are affected.", "Компонентът за наблюдение липсва или е недостъпен. Проверете официалната инсталация и софтуера за защита. Засегнати са само показанията на монитора."},
     {"PresentMon: hardware display timing", "PresentMon: хардуерно отчитане на показването"},
     {"PresentMon: OS display timing", "PresentMon: отчитане на показването от ОС"},
     {"Output FPS unmeasured", "Изходните FPS не са измерени"},

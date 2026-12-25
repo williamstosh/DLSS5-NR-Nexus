@@ -2813,6 +2813,7 @@ inline constexpr Translation kZhHant[] = {
     {"Submitted FPS", "提交幀率"},
     {"Estimated output FPS", "估算輸出幀率"},
     {"Displayed output FPS", "輸出實際顯示幀率"},
+    {"Monitor collector missing or unavailable. Check the official installation and security software. Only monitor readings are affected.", "監視器擷取元件缺失或無法執行。請檢查官方安裝檔案及安全軟體。僅影響監視器讀數。"},
     {"PresentMon: hardware display timing", "PresentMon：硬體顯示時序"},
     {"PresentMon: OS display timing", "PresentMon：系統顯示時序"},
     {"Output FPS unmeasured", "輸出幀率未量測"},

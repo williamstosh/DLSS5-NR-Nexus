@@ -42231,6 +42231,16 @@ inline DWORD WINAPI OpenLogFolderMain(void* module) {
 // Diagnostics, translated (U3): what the counters mean, one row each, then
 // the report buttons; the alpha44 counters stay one click down.
 inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runtime* runtime) {
+  if (ui_monitor_view != nullptr) {
+    const auto& rates = ui_monitor_view->output_rates;
+    if (const auto* warning = ui::MonitorCollectorWarning(rates)) {
+      ui::RowLabel("Runtime monitor");
+      ImGui::PushStyleColor(ImGuiCol_Text, ui::CurrentTheme().warn);
+      ImGui::TextWrapped("%s", ui::Tr(warning));
+      ImGui::PopStyleColor();
+      if (rates.collector_error) ImGui::TextDisabled("PresentMon: Win32 %u", rates.collector_error);
+    }
+  }
   ui::SectionCaption(ui::text::kResources, nullptr, false);
   if (TemporalGuideEstimationEnabled()) {
     DrawAmdMotionAnalysis(ObserveMotionEstimator(runtime).amd, /*show_status=*/true, /*diagnostics=*/true);

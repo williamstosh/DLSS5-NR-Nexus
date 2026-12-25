@@ -2811,6 +2811,7 @@ inline constexpr Translation kRu[] = {
     {"Submitted FPS", "Отправлено FPS"},
     {"Estimated output FPS", "Расчётный выходной FPS"},
     {"Displayed output FPS", "Фактически показано FPS"},
+    {"Monitor collector missing or unavailable. Check the official installation and security software. Only monitor readings are affected.", "Компонент сбора данных монитора отсутствует или недоступен. Проверьте официальную установку и защитное ПО. Это влияет только на показания монитора."},
     {"PresentMon: hardware display timing", "PresentMon: аппаратное время показа"},
     {"PresentMon: OS display timing", "PresentMon: время показа по данным ОС"},
     {"Output FPS unmeasured", "Выходной FPS не измерен"},

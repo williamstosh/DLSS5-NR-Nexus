@@ -2811,6 +2811,7 @@ inline constexpr Translation kDe[] = {
     {"Submitted FPS", "Übergebene FPS"},
     {"Estimated output FPS", "Geschätzte Ausgabe-FPS"},
     {"Displayed output FPS", "Tatsächlich angezeigte FPS"},
+    {"Monitor collector missing or unavailable. Check the official installation and security software. Only monitor readings are affected.", "Die Monitordatenerfassung fehlt oder ist nicht verfügbar. Prüfe die offizielle Installation und die Sicherheitssoftware. Nur die Monitorwerte sind betroffen."},
     {"PresentMon: hardware display timing", "PresentMon: Hardware-Anzeigezeit"},
     {"PresentMon: OS display timing", "PresentMon: Anzeigezeit des Betriebssystems"},
     {"Output FPS unmeasured", "Ausgabe-FPS nicht gemessen"},

@@ -58,6 +58,7 @@ struct MonitorOutputRates {
   std::optional<double> pcl_ms;
   bool pcl_requested = false;
   uint32_t collector_error = 0;
+  bool collector_failed = false;
   std::optional<double> accepted_output_fps;
   bool accepted_output_owner = false;
   double submitted = 0.;
@@ -68,6 +69,12 @@ struct MonitorOutputRates {
   bool xefg_base_only = false;
   bool independent_attached = false;
 };
+
+inline const char* MonitorCollectorWarning(const MonitorOutputRates& rates) noexcept {
+  return rates.collector_failed
+      ? "Monitor collector missing or unavailable. Check the official installation and security software. Only monitor readings are affected."
+      : nullptr;
+}
 
 inline const char* XeFGPacingOwnerLabel(temporal_backend::PacingOwner owner) noexcept {
   using temporal_backend::PacingOwner;

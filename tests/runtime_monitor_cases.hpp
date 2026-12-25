@@ -15,6 +15,15 @@ void RunRuntimeMonitorCases(const Check& check) {
   namespace ui = renodx::addons::dlss5::ui;
   auto& io = ImGui::GetIO();
   const auto original_display = io.DisplaySize;
+  ui::MonitorOutputRates collector{};
+  check(ui::MonitorCollectorWarning(collector) == nullptr, "idle collector has no failure warning");
+  collector.collector_failed = true;
+  for (const uint32_t code : {0u, 2u, 3u, 5u, 13u}) {
+    collector.collector_error = code;
+    check(ui::MonitorCollectorWarning(collector) != nullptr, "collector failure is visible even without a Win32 error code");
+  }
+  collector.collector_failed = false;
+  check(ui::MonitorCollectorWarning(collector) == nullptr, "healthy collector clears the warning");
   for (int language = 0; language < ui::kLanguageCount; ++language) {
     ui::SelectLanguage(language);
     if (language != 0) {

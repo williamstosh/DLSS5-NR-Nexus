@@ -2811,6 +2811,7 @@ inline constexpr Translation kKo[] = {
     {"Submitted FPS", "제출 FPS"},
     {"Estimated output FPS", "예상 출력 FPS"},
     {"Displayed output FPS", "실제 표시 FPS"},
+    {"Monitor collector missing or unavailable. Check the official installation and security software. Only monitor readings are affected.", "모니터 데이터 수집 구성 요소가 없거나 사용할 수 없습니다. 공식 설치와 보안 소프트웨어를 확인하세요. 모니터 측정값에만 영향을 줍니다."},
     {"PresentMon: hardware display timing", "PresentMon: 하드웨어 표시 타이밍"},
     {"PresentMon: OS display timing", "PresentMon: 운영체제 표시 타이밍"},
     {"Output FPS unmeasured", "출력 FPS 미측정"},

@@ -2811,6 +2811,7 @@ inline constexpr Translation kPtBr[] = {
     {"Submitted FPS", "FPS enviados"},
     {"Estimated output FPS", "FPS de saída estimados"},
     {"Displayed output FPS", "FPS realmente exibidos"},
+    {"Monitor collector missing or unavailable. Check the official installation and security software. Only monitor readings are affected.", "O coletor do monitor está ausente ou indisponível. Verifique a instalação oficial e o software de segurança. Apenas as leituras do monitor são afetadas."},
     {"PresentMon: hardware display timing", "PresentMon: temporização da exibição por hardware"},
     {"PresentMon: OS display timing", "PresentMon: temporização da exibição do sistema operacional"},
     {"Output FPS unmeasured", "FPS de saída não medidos"},

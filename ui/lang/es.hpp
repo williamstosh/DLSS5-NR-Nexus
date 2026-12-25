@@ -2811,6 +2811,7 @@ inline constexpr Translation kEs[] = {
     {"Submitted FPS", "FPS enviados"},
     {"Estimated output FPS", "FPS de salida estimados"},
     {"Displayed output FPS", "FPS realmente mostrados"},
+    {"Monitor collector missing or unavailable. Check the official installation and security software. Only monitor readings are affected.", "El componente de recopilación del monitor falta o no está disponible. Comprueba la instalación oficial y el software de seguridad. Solo se ven afectadas las lecturas del monitor."},
     {"PresentMon: hardware display timing", "PresentMon: tiempos de presentación por hardware"},
     {"PresentMon: OS display timing", "PresentMon: tiempos de presentación del sistema operativo"},
     {"Output FPS unmeasured", "FPS de salida sin medir"},

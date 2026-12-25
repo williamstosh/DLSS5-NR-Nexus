@@ -2811,6 +2811,7 @@ inline constexpr Translation kTh[] = {
     {"Submitted FPS", "FPS ที่ส่ง"},
     {"Estimated output FPS", "FPS ภาพออกโดยประมาณ"},
     {"Displayed output FPS", "FPS ที่แสดงจริง"},
+    {"Monitor collector missing or unavailable. Check the official installation and security software. Only monitor readings are affected.", "ไม่พบหรือไม่สามารถใช้งานส่วนเก็บข้อมูลของตัวตรวจสอบได้ โปรดตรวจสอบการติดตั้งจากแหล่งทางการและซอฟต์แวร์รักษาความปลอดภัย มีผลเฉพาะค่าที่แสดงในตัวตรวจสอบ"},
     {"PresentMon: hardware display timing", "PresentMon: จังหวะการแสดงผลจากฮาร์ดแวร์"},
     {"PresentMon: OS display timing", "PresentMon: จังหวะการแสดงผลจากระบบปฏิบัติการ"},
     {"Output FPS unmeasured", "ยังไม่วัด FPS ภาพออก"},

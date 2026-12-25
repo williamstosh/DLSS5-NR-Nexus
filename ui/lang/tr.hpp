@@ -2811,6 +2811,7 @@ inline constexpr Translation kTr[] = {
     {"Submitted FPS", "Gönderilen FPS"},
     {"Estimated output FPS", "Tahmini çıktı FPS'si"},
     {"Displayed output FPS", "Gerçekte gösterilen FPS"},
+    {"Monitor collector missing or unavailable. Check the official installation and security software. Only monitor readings are affected.", "İzleyicinin veri toplama bileşeni eksik veya kullanılamıyor. Resmî kurulumu ve güvenlik yazılımını kontrol edin. Yalnızca izleyici ölçümleri etkilenir."},
     {"PresentMon: hardware display timing", "PresentMon: donanım görüntüleme zamanlaması"},
     {"PresentMon: OS display timing", "PresentMon: işletim sistemi görüntüleme zamanlaması"},
     {"Output FPS unmeasured", "Çıktı FPS'si ölçülmedi"},

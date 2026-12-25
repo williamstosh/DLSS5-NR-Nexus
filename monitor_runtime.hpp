@@ -880,6 +880,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   if (output_rates.pcl_requested && measured.fresh && measured.attributed) output_rates.pcl_ms = measured.pcl_ms;
   if (measured.state == presentmon::SourceState::DENIED || measured.state == presentmon::SourceState::FAILED) {
     output_rates.collector_error = measured.status_code;
+    output_rates.collector_failed = true;
   }
   const bool measured_display = cadence.ApplyDisplayMeasurement(measured);
   if (measured_display) {
