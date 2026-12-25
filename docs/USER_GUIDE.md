@@ -175,7 +175,7 @@ This feature converts the finished SDR game image into an HDR output, with or wi
 | Method | When to choose it |
 | --- | --- |
 | RenoFX | Shader-based highlight expansion with modest processing requirements. |
-| RenoFX + HAnS | Local highlight analysis adjusts the expansion by scene region. |
+| RenoFX + HAnS | Emphasizes small, bright highlights such as lamps. Broad white surfaces stay closer to SDR white and may look dimmer than with RenoFX. |
 | NVIDIA TrueHDR | AI reconstruction of HDR from SDR. Requires a compatible NVIDIA RTX GPU and runtime; the development preview uses TrueHDR 1.2.3.0. While preparing or when unavailable, Nexus uses RenoFX and shows the reason. |
 
 | Setting | Default; range / use |
@@ -234,7 +234,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 **Menus and pre-rendered cutscenes.** Nexus independent frame generation can also work in these scenes when estimated optical flow can use the frames the game presents. This was observed in Mafia: Definitive Edition. Open the runtime monitor to check whether frame generation is active in your scene.
 
-**Checking HDR brightness.** Use **Lilium's HDR analysis** (`lilium__hdr_and_sdr_analysis.fx`, in RHI's **Lilium HDR Shaders** pack). Put it after [Present NR](#en-present) and your brightness and black-level adjustments to measure their combined result. To inspect the input to NR, put the meter immediately above **NR Nexus**. NR can then process the meter text too. The reading describes the image at that point in the effects list, before later overlays or generated frames.
+**Checking HDR brightness.** Use **Lilium's HDR analysis** (`lilium__hdr_and_sdr_analysis.fx`, in RHI's **Lilium HDR Shaders** pack). Put it after [Present NR](#en-present) and your brightness and black-level adjustments to measure their combined result. To inspect the input to NR, put the meter immediately above **NR Nexus**. NR can then process the meter text too. Lilium measures that point in the ReShade effects list. In games such as Stray, Nexus converts SDR to HDR **after** this list: Lilium correctly shows SDR (Gamma 2.2) even when the display receives HDR10. Use **Diagnostics → HDR signal path** to check the output format; to measure its pixel brightness, use an HDR desktop capture that preserves linear scRGB or HDR10. Changing Lilium’s color-space override does not move its measurement point.
 
 **Choose an algorithm and output method.** New profiles start with frame generation off, Nexus FG input and XeSS-FG selected. The **Enable frame generation** switch at the top shows your current shortcut. Choose an algorithm to use the recommended output, or select a different **Output method** directly below it. Nexus keeps your algorithm choice while it checks the available output methods. After restarting, open **View this window's FG diagnostics** to see the active method and measured frame rates. The frame generation page keeps its settings and shows action-related feedback, such as a required restart or an unsupported choice. Open the top-level **Diagnostics** page for the current Streamline group multiplier, pending status, 1× limit warnings and Reflex limit refusal. Nexus prefers compatible Streamline output and keeps a method you choose explicitly, even if it’s unavailable.
 
@@ -584,7 +584,7 @@ New defaults initialize missing values and migrate the exact old `0.7 / 0.9` def
 2. To choose a position, [install the marker](#en-install), reload effects, drag the marker to the desired position on **Home**, then check it. Effects above it feed NR. Effects below it receive the result of the entire Present group. Unchecking the marker restores the default order and leaves NR enabled.
 3. Keep effects that share data together. For example, try **iMMERSE Launchpad → MXAO → the NR marker → HDR adjustments → Lilium's HDR analysis**. Leave Launchpad above effects that use its normals or motion. Nexus keeps its own depth and motion sources.
 
-The marker only moves NR in the ordinary ReShade list. Game shaders and other add-ons such as RenoDX and Luma keep their own callbacks. If another add-on runs the whole list early and then replaces the image, an analyzer in that list will miss the final edit. For HDR tuning, keep Lilium after all the color effects you want to measure.
+The marker only moves NR in the ordinary ReShade list. Game shaders and other add-ons such as RenoDX and Luma keep their own callbacks. If another add-on runs the whole list early and then replaces the image, an analyzer in that list will miss the final edit. For HDR tuning, put Lilium after the ReShade color effects you want to measure. Effects outside that list require a capture taken further downstream.
 
 Native Pre-FG, a separately scaled VSR output and Vulkan VSR use their own processing stages. Same-size DX11/DX12 VSR can move with NR when the companion can write the result back to the game buffer.
 
@@ -1150,7 +1150,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 | 算法 | 适合的场景 |
 | --- | --- |
 | RenoFX | 基于着色器扩展高光，处理开销相对较低。 |
-| RenoFX + HAnS | 分析局部亮区，根据场景区域调整扩展效果。 |
+| RenoFX + HAnS | 突出灯点等局部高光，大面积白墙、雪地更接近 SDR 参考白，通常比 RenoFX 柔和。 |
 | NVIDIA TrueHDR | 使用 AI 从 SDR 重建 HDR，需要兼容的 NVIDIA RTX 显卡及运行库；开发预览使用 TrueHDR 1.2.3.0。准备期间或算法不可用时，Nexus 使用 RenoFX 并显示原因。 |
 
 | 设置 | 默认；范围／用途 |
@@ -1209,7 +1209,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 **菜单和预渲染过场。** 在兼容的呈现路径中，独立补帧可用估算光流处理菜单和预渲染过场。《Mafia: Definitive Edition》的菜单和预渲染过场已实测可补帧；可打开运行监视器查看当前场景的补帧状态。
 
-**核对 HDR 亮度。** 使用 **Lilium's HDR analysis**（`lilium__hdr_and_sdr_analysis.fx`，属于 RHI 的 **Lilium HDR Shaders** 特效包）。把它放在 [Present NR](#zh-present) 和亮度、黑位调整之后，可以测量这些处理叠加后的结果。要看 NR 的输入，把仪表移到 **NR Nexus** 正上方，此时 NR 也可能处理仪表文字。读数对应列表中该位置的画面，后续叠层和生成帧不在测量范围内。
+**核对 HDR 亮度。** 使用 **Lilium's HDR analysis**（`lilium__hdr_and_sdr_analysis.fx`，属于 RHI 的 **Lilium HDR Shaders** 特效包）。把它放在 [Present NR](#zh-present) 和亮度、黑位调整之后，可以测量这些处理叠加后的结果。要看 NR 的输入，把仪表移到 **NR Nexus** 正上方，此时 NR 也可能处理仪表文字。Lilium 测的是 ReShade 特效列表中该位置的画面。例如《迷失》在这张列表**之后**才由 Nexus 转换 HDR；即便显示器收到 HDR10，Lilium 正常也会显示 SDR（Gamma 2.2）。在**诊断 → HDR 信号链**核对最终输出格式；要测输出像素亮度，请使用保留线性 scRGB 或 HDR10 的桌面 HDR 采集。手动更改 Lilium 色彩空间不会改变测量位置。
 
 **选择算法与输出方式。** 新配置默认关闭补帧，输入为 Nexus FG，首选 XeSS-FG。页首「帧生成」开关旁会显示当前绑定的快捷键。选好算法即可使用推荐的输出方式，也可以直接在算法下方改选。Nexus 会保留所选算法，同时检测可用的输出方式。重启后展开「查看本窗补帧诊断」，即可看到实际输出方式和实测帧率。补帧页保留设置，并直接提示需要重启、所选设置不受支持等操作反馈。要查看当前 Streamline 帧组倍率、待确认状态、1× 限帧警告或 Reflex 限帧被拒绝，请打开顶级「诊断」页。兼容时优先推荐 Streamline；手动指定的方式即使暂不可用也会保留。
 
@@ -1559,7 +1559,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 2. 需要自选位置时，[安装标记文件](#zh-install)并重新加载特效，在**主页**先将该标记拖到需要的位置，再勾选。排在它上方的效果先处理画面，排在下方的效果读取整组 Present NR 的输出。取消勾选会恢复默认顺序，NR 仍然开启。
 3. 建议把共享数据的效果放在一起。例如 **iMMERSE Launchpad → MXAO → NR 位置标记 → HDR 调整 → Lilium's HDR analysis**。Launchpad 要放在使用其法线或运动数据的效果上方。Nexus 继续使用自己的深度和运动来源。
 
-这个标记只调整普通 ReShade 列表中的 NR 位置。游戏着色器和 RenoDX、Luma 等插件的回调保持原有顺序。如果其他插件提前执行完整特效列表，又替换了画面，列表里的分析器就看不到后续处理。调节 HDR 时，建议把 Lilium 放在所有要测量的颜色效果之后。
+这个标记只调整普通 ReShade 列表中的 NR 位置。游戏着色器和 RenoDX、Luma 等插件的回调保持原有顺序。如果其他插件提前执行完整特效列表，又替换了画面，列表里的分析器就看不到后续处理。调节 HDR 时，把 Lilium 放在要测量的 ReShade 颜色效果之后；在特效列表之外才处理的画面，要从后面的输出位置采集。
 
 原生 Pre-FG、单独放大输出的 VSR 和 Vulkan VSR 有各自的处理阶段。DX11／DX12 同尺寸 VSR 在配套组件可以把结果写回游戏缓冲区时随 NR 一起移动。
 
