@@ -14,7 +14,27 @@
  #ifdef __spirv__
  // The native Vulkan experiment binds several storage formats to these
  // write-only images. The host enables shaderStorageImageWriteWithoutFormat.
-@@ -686,11 +689,13 @@
+@@ -139,11 +142,19 @@
+         [unroll] for (uint j = 0; j < 16; ++j) distance += abs(cutBins[j]);
+         float4 avg = cutStats[0] / 256;
+         // A strong hue change can leave luminance almost unchanged.
+         float tint = max(avg.r, max(avg.g, avg.b)) - min(avg.r, min(avg.g, avg.b));
+         bool cut = (avg.w > 0.115 && cutCount[0] >= 140 && distance >= 108) || tint > 0.32;
++#ifdef FX_PAIR_HUD
++        // A coarse inexpensive gate: only nearly static pairs merit the
++        // detailed localized selection-state analysis. The detailed pass
++        // checks stationary structure; this flag alone changes no output.
++        bool uiCandidate = !cut && avg.w > 0.00005 && avg.w < 0.035 && cutCount[0] < 30;
++        nextLuma[uint2(0, 0)] = float2(cut ? 1 : 0, uiCandidate ? 1 : 0);
++#else
+         nextLuma[uint2(0, 0)] = float2(cut ? 1 : 0, 0);
++#endif
+     }
+ }
+ #endif
+ 
+ // A compact vector grid with one vector pair per 4x4 block. Grid spacing stays
+@@ -686,11 +697,13 @@
  
  struct Candidate {
      float4 f0;
@@ -28,7 +48,7 @@
  // Timed pure flow uses weights 121 and 122 for the first phase.
  // x = distance from A, y = distance from B, both in units of the frame gap.
  #ifdef FX_TIMED_PAIR
-@@ -751,10 +756,12 @@
+@@ -751,10 +764,12 @@
      float other = reverse ? PHASE.x : PHASE.y;
      c.opposite = p + (p - samplePos) * (other / distanceToSource);
  #else
@@ -41,7 +61,7 @@
      // Only the pure-flow composer consumes these candidates.
      c.f0 = float4(0, 0, min(miss, 4), 0);
      c.f1 = float4(0, 0, 0, outside(q));
-@@ -802,15 +809,19 @@
+@@ -802,15 +817,19 @@
      // Discount misses beyond one pixel unless either endpoint match or
      // the stationary samples already agree (including fixed HUD strokes).
      float uncertainty = saturate(16 * min(delta, min(errA, errB)) - 0.25);
@@ -63,7 +83,7 @@
      // measure agreement with the clamped colors, not geometric visibility.
      float2 residual = float2(difference(a.rgb, fromA), difference(b.rgb, fromB));
  #if defined(FX_FLOW_ONLY) || defined(FX_PROBE_BLEND)
-@@ -819,12 +830,14 @@
+@@ -819,12 +838,14 @@
      // samples, which must not feed color back into the visible image.
      float support = 0.05 + 0.25 * saturate(4 * difference(a.rgb, b.rgb));
  #ifdef FX_CUSTOM_PHASES
@@ -80,7 +100,7 @@
  }
  
  // Protect fixed near-white strokes. Matching a single pixel would also
-@@ -866,10 +879,375 @@
+@@ -866,10 +887,490 @@
              float backward = difference(right, colorAt(p + flow.zw, false));
              return max(forward, backward) > 0.12;
          }
@@ -346,6 +366,115 @@
 +    }
 +}
 +
++// The UI may change selection state without any real movement of text.
++// Match oriented luminance edges in both original frames even when their
++// amplitudes change. Restrict this event path to a mainly flat, stationary
++// canvas with reciprocal local contrast changes; a moving image or object
++// is not identified as a state change from brightness alone.
++static const uint HUD_STATE_TILE = 64;
++groupshared uint stateLocal[5];
++
++float stateLuma(int2 p,bool reverse) {
++    float3 c=hudSample(p,reverse);
++#ifdef FX_HDR
++    return dot(c,float3(0.2627,0.6780,0.0593));
++#else
++    return dot(c,float3(0.299,0.587,0.114));
++#endif
++}
++
++[numthreads(16,16,1)]
++void hudStateTiles(uint2 group:SV_GroupID,uint2 local:SV_GroupThreadID,uint lane:SV_GroupIndex) {
++    int2 p=int2(group*HUD_STATE_TILE+local*4);
++    uint2 dst=uint2(group.x*2,group.y);
++    if(luma.Load(int3(0,0,0)).y==0) {
++        if(lane==0){nextVectors[dst]=0;nextVectors[dst+uint2(1,0)]=0;}
++        return;
++    }
++    if(lane<5)stateLocal[lane]=0;
++    GroupMemoryBarrierWithGroupSync();
++    if(all(p<int2(size))) {
++        float3 a=hudSample(p,false),b=hudSample(p,true);
++        float delta=hudMagnitude(a-b);
++        float2 ga=float2(stateLuma(p+int2(1,0),false)-stateLuma(p-int2(1,0),false),
++                         stateLuma(p+int2(0,1),false)-stateLuma(p-int2(0,1),false));
++        float2 gb=float2(stateLuma(p+int2(1,0),true)-stateLuma(p-int2(1,0),true),
++                         stateLuma(p+int2(0,1),true)-stateLuma(p-int2(0,1),true));
++        float ma=length(ga),mb=length(gb);
++        if(delta<0.012 && ma<0.012 && mb<0.012)InterlockedAdd(stateLocal[1],1);
++        if(delta>0.025) {
++            InterlockedAdd(stateLocal[0],1);
++            if(max(ma,mb)>0.025) {
++                InterlockedAdd(stateLocal[2],1);
++                if(min(ma,mb)>0.025 && dot(ga,gb)>0.87*ma*mb && abs(ma-mb)>0.02) {
++                    if(mb>ma)InterlockedAdd(stateLocal[3],1);
++                    else InterlockedAdd(stateLocal[4],1);
++                }
++            }
++        }
++    }
++    GroupMemoryBarrierWithGroupSync();
++    if(lane==0) {
++        nextVectors[dst]=float4(stateLocal[0],stateLocal[1],stateLocal[2],stateLocal[3]);
++        nextVectors[dst+uint2(1,0)]=float4(stateLocal[4],0,0,0);
++    }
++}
++
++groupshared uint stateGlobal[5];
++groupshared uint stateMinX,stateMinY,stateMaxX,stateMaxY;
++[numthreads(256,1,1)]
++void hudStateRegion(uint lane:SV_GroupIndex) {
++    if(luma.Load(int3(0,0,0)).y==0) {
++        if(lane==0)nextVectors[uint2(0,0)]=-1;
++        return;
++    }
++    if(lane<5)stateGlobal[lane]=0;
++    if(lane==0){stateMinX=stateMinY=0xffffffff;stateMaxX=stateMaxY=0;}
++    GroupMemoryBarrierWithGroupSync();
++    uint width,height;vectors.GetDimensions(width,height);width/=2;
++    uint4 total=0;uint dec=0;
++    uint2 lo=uint2(0xffffffff,0xffffffff),hi=0;
++    for(uint i=lane;i<width*height;i+=256) {
++        uint2 at=uint2(i%width,i/width);
++        uint4 a=uint4(vectors.Load(int3(at.x*2,at.y,0)));
++        uint b=uint(vectors.Load(int3(at.x*2+1,at.y,0)).x);
++        total+=a;dec+=b;
++        // Sparse monitor updates or one noisy sample do not extend the
++        // selected region across the screen.
++        if(a.x>=8){lo=min(lo,at);hi=max(hi,at);}
++    }
++    if(total.x)InterlockedAdd(stateGlobal[0],total.x);
++    if(total.y)InterlockedAdd(stateGlobal[1],total.y);
++    if(total.z)InterlockedAdd(stateGlobal[2],total.z);
++    if(total.w)InterlockedAdd(stateGlobal[3],total.w);
++    if(dec)InterlockedAdd(stateGlobal[4],dec);
++    if(lo.x!=0xffffffff) {
++        InterlockedMin(stateMinX,lo.x);InterlockedMin(stateMinY,lo.y);
++        InterlockedMax(stateMaxX,hi.x);InterlockedMax(stateMaxY,hi.y);
++    }
++    GroupMemoryBarrierWithGroupSync();
++    if(lane==0) {
++        float count=float(((size.x+3)/4)*((size.y+3)/4));
++        float changed=stateGlobal[0],flat=stateGlobal[1],edges=stateGlobal[2];
++        float inc=stateGlobal[3],drop=stateGlobal[4];
++        bool valid=flat>=0.90*count && changed>=0.001*count && changed<=0.08*count
++            && inc+drop>=0.32*edges && min(inc,drop)>=max(4.0,0.0001*count)
++            && min(inc,drop)>=0.2*max(inc,drop) && stateMinX!=0xffffffff;
++        if(valid) {
++            uint area=(stateMaxX-stateMinX+1)*(stateMaxY-stateMinY+1);
++            // A single concentrated transition is different from unrelated
++            // moving regions spread through a scene. Leave them interpolated.
++            valid=area*256.0<0.12*count && changed>0.20*area*256.0;
++        }
++        float4 region=-1;
++        if(valid) {
++            region=float4(max(int2(stateMinX,stateMinY)*64-128,0),
++                          min((int2(stateMaxX,stateMaxY)+1)*64+128,int2(size)));
++        }
++        nextVectors[uint2(0,0)]=region;
++    }
++}
++
 +[numthreads(8,8,1)]
 +void hudSpread(uint2 id:SV_DispatchThreadID) {
 +    uint w,h;vectors.GetDimensions(w,h);
@@ -364,6 +493,11 @@
 +    bool reverse=id.x>=uint(halfWidth);
 +    int2 local=int2(int(id.x)-start,int(id.y));
 +    float2 p=float2(local)*HUD_TILE+(HUD_TILE-1)*0.5;
++    float4 eventRegion=imageA.Load(int3(0,0,0));
++    if(eventRegion.x>=0 && all(p>=eventRegion.xy) && all(p<eventRegion.zw)) {
++        nextVectors[id]=float4(0,0,0,-1);
++        return;
++    }
 +    uint cw,ch;hudMotion.GetDimensions(cw,ch);
 +    int2 componentCell=int2(p)/int(COMPONENT_TILE);
 +    float componentScore=0;
@@ -420,6 +554,7 @@
 +        fixed*=saturate((changed-0.012)*15)*saturate(length(v)*0.25);
 +    }
 +    float4 v=hudTileAt(p,reverse);
++    if(v.w < -0.5)return 1;
 +    if(v.z<0.08)return max(fixed,hudEdge(p));
 +    float4 r=hudTileAt(p+v.xy,!reverse);
 +    float consistency=saturate(1-length(v.xy+r.xy)/5);
@@ -456,7 +591,31 @@
  
  float2 candidates(uint2 p, out Candidate a, out Candidate b, out float3 raw) {
      a = warp(p, false);
-@@ -1013,10 +1391,72 @@
+@@ -958,10 +1459,23 @@
+         outputImage[id] = endpoint;
+         return;
+ #endif
+     }
+ #endif
++#ifdef FX_PAIR_HUD
++    // Selection is a discrete UI state, not a spatial motion of its text.
++    // Keep the nearer original state in the confirmed event region only.
++    [branch] if (hudTileAt(id,false).w < -0.5) {
++        float4 endpoint=float4(PHASE.x < 0.5 ? imageA[id].rgb : imageB[id].rgb,1);
++#if defined(FX_TIMED_PAIR) || defined(FX_PACK_RGB)
++        return endpoint;
++#else
++        outputImage[id]=endpoint;
++        return;
++#endif
++    }
++#endif
+ #if defined(FX_FLOW_ONLY) && !defined(FX_HALF_FLOW) && !defined(FX_PACK_RGB) && !defined(FX_GROUP_FALLBACK)
+     // With both sampled vectors zero, every refinement stays at this pixel.
+     // Equal endpoint colors then make repair, HUD protection and fallback
+     // identical for every phase. Do not infer stillness from color alone.
+     float3 fixedColor = imageA[id].rgb;
+@@ -1013,10 +1527,72 @@
          float3 alpha = exp(s - max(0, max(s.x, s.y)));
          alpha /= alpha.x + alpha.y + alpha.z;
          rgb = a.rgb * alpha.x + b.rgb * alpha.y + raw * alpha.z;
@@ -531,13 +690,25 @@
      return float4(rgb, 1);
 --- a/native/dispatch_graph.h
 +++ b/native/dispatch_graph.h
-@@ -207,10 +207,34 @@
+@@ -207,10 +207,46 @@
                                {cut, 1, id, prior},
                                1,
                                id + 1});
              prior = id + 1;
          }
 +#ifdef FX_PAIR_HUD
++        constexpr U stateTile=64;
++        const U stateW=(w+stateTile-1)/stateTile, stateH=(h+stateTile-1)/stateTile;
++        U stateEvidence=U(images.size());
++        images.push_back({2*stateW,stateH,Half});
++        Settings stateSettings{w,h,0,0};
++        stateSettings.weights[123]=float(v.color);
++        passes.push_back({v.color ? "hud_state_hdr" : "hud_state", "hudStateTiles", stateSettings,
++                          stateW,stateH,{0,1,cut,0},1,stateEvidence});
++        U stateRegion=U(images.size());
++        images.push_back({1,1,Half});
++        passes.push_back({"hud_state_reduce","hudStateRegion",stateSettings,1,1,
++                          {0,1,cut,stateEvidence},1,stateRegion});
 +        U hud = U(images.size());
 +        constexpr U hudTile = 12;
 +        const U hudW = 2 * ((w + hudTile - 1) / hudTile), hudH = (h + hudTile - 1) / hudTile;
@@ -556,7 +727,7 @@
 +        U spread = U(images.size());
 +        images.push_back({hudW, hudH, Half});
 +        passes.push_back({"hud_spread", "hudSpread", hs, (hudW + 7) / 8, (hudH + 7) / 8,
-+                          {0, 1, components, hud}, 1, spread});
++                          {stateRegion, 1, components, hud}, 1, spread});
 +        hud = spread;
 +#else
 +        U hud = 0;
@@ -566,7 +737,7 @@
              if (model) std::copy(weights.begin(), weights.end(), settings.weights);
              bool timed = 2 * i != rate;
              if (timed) {
-@@ -230,11 +254,11 @@
+@@ -230,11 +266,11 @@
              passes.push_back({name,
                                timed ? "composeAt" : "compose",
                                settings,
@@ -591,7 +762,7 @@
               phase_single phase_paired phase_half_single phase_half_pair
               phase_hdr_single phase_hdr_paired phase_hdr_half_single phase_hdr_half_pair)
 +if(KIND STREQUAL "dxil")
-+    list(APPEND names hud hud_half hud_hdr hud_hdr_half hud_spread hud_components hud_components_hdr)
++    list(APPEND names hud hud_half hud_hdr hud_hdr_half hud_spread hud_components hud_components_hdr hud_state hud_state_hdr hud_state_reduce)
 +endif()
 +foreach(name IN LISTS names)
      file(READ "${DIR}/${name}.${KIND}" data HEX)
@@ -618,12 +789,15 @@
          add_custom_command(OUTPUT "${file}"
              COMMAND "${FX_DXC}" -T cs_6_0 -DFX_AUTO_CUT=1 -E ${entry} ${ARGN} ${opts} -Fo "${file}" "${source}"
              DEPENDS "${source}" VERBATIM)
-@@ -68,10 +74,17 @@
+@@ -68,10 +74,20 @@
  kernel(hdr_single composeAt -DFX_FLOW_ONLY=1 -DFX_TIMED=1 -DFX_HDR=1)
  kernel(hdr_half_luma luminance -DFX_HALF_FLOW=1 -DFX_HDR=1)
  kernel(hdr_half_flow compose -DFX_FLOW_ONLY=1 -DFX_HALF_FLOW=1 -DFX_HDR=1)
  kernel(hdr_half_single composeAt -DFX_FLOW_ONLY=1 -DFX_TIMED=1 -DFX_HALF_FLOW=1 -DFX_HDR=1)
  kernel(hdr_half_pair composeAt -DFX_FLOW_ONLY=1 -DFX_TIMED=1 -DFX_TIMED_PAIR=1 -DFX_HALF_FLOW=1 -DFX_HDR=1)
++kernel(hud_state hudStateTiles)
++kernel(hud_state_hdr hudStateTiles -DFX_HDR=1)
++kernel(hud_state_reduce hudStateRegion)
 +kernel(hud hudMotionTiles)
 +kernel(hud_spread hudSpread)
 +kernel(hud_components hudComponents)
@@ -636,7 +810,7 @@
      add_executable(sdr_${api} ${api}.cpp)
      target_compile_features(sdr_${api} PRIVATE cxx_std_17)
      target_compile_definitions(sdr_${api} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-@@ -91,10 +104,13 @@
+@@ -91,10 +107,13 @@
      add_library(frayxel_${api} SHARED "${native}/${api}.cpp" "${bundle}")
      add_dependencies(frayxel_${api} native_kernels)
      target_include_directories(frayxel_${api} PUBLIC "$<BUILD_INTERFACE:${native}>" "$<INSTALL_INTERFACE:include>" PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
