@@ -96,10 +96,9 @@ $releaseTestNotes = $releaseTestNotes.Replace('TAG', $releaseTestVersion.Tag)
 function Assert-TestNotes([string]$Body) {
     Assert-Test ($Body.StartsWith("[English](#user-content-nr-nexus-$($releaseTestVersion.Tag)-en) · [简体中文](#user-content-nr-nexus-$($releaseTestVersion.Tag)-zh)")) 'Reviewed navigation missing'
     Assert-Test ($Body.IndexOf('## English') -lt $Body.IndexOf('## 简体中文')) 'Language blocks reordered'
-    Assert-Test ($Body.Contains('### 版本亮点') -and $Body.Contains('### Highlights') -and $Body.Contains('direct feature: add independent per-pass models')) 'Reviewed features or direct commits missing'
-    foreach ($heading in @('Source / 源码', 'References / PR 与 Commit 记录')) {
-        Assert-Test ([regex]::Matches($Body, '(?m)^## ' + [regex]::Escape($heading) + '$').Count -eq 1) "Generated section must occur once: $heading"
-    }
+    Assert-Test ($Body.Contains('### 版本亮点') -and $Body.Contains('### Highlights') -and $Body.Contains('Select independent models per pass.')) 'Reviewed features missing'
+    Assert-Test ([regex]::Matches($Body, '(?m)^## Source / 源码$').Count -eq 1) 'Generated source section must occur once'
+    Assert-Test (-not $Body.Contains('## References') -and -not $Body.Contains('direct feature: add independent per-pass models')) 'Do not enumerate individual commit history'
     Assert-Test ([regex]::Matches($Body, '\[Full Changelog\]').Count -eq 1) 'Generated changelog must occur once'
     Assert-Test ([regex]::Matches($Body, '(?m)^Source: https://github.com/fixture/repository/commit/' + $releaseTestSource + '$').Count -eq 1) 'Publisher source identity changed'
 }
@@ -168,9 +167,6 @@ try {
                 if ($args -contains '--short=8') { return $releaseTestSource.Substring(0,8) }
                 if ($args -contains 'rev-parse') { return $releaseTestSource }
                 if ($args -contains 'merge-base') { return }
-                if ($args -contains 'log') {
-                    return @("$releaseTestSource`tdirect feature: add independent per-pass models", "$releaseTestSource`tMerge pull request #3 from fixture/publisher")
-                }
                 throw "Unexpected Git call in publication test: $args"
             }
             function Invoke-RestMethod {

@@ -71,29 +71,11 @@ if ($notesPrevious.Count -ne 1) { throw 'Release notes require one <!-- Previous
 $notesPreviousTag = $notesPrevious[0].Groups[1].Value
 $notesSource = (& git -C $notesRoot rev-parse --verify "$SourceCommit^{commit}").Trim()
 if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve release source.' }
-$notesRange = $notesSource
 if ($notesPreviousTag -ne 'none') {
     $notesPreviousCommit = & git -C $notesRoot rev-parse --verify "refs/tags/$notesPreviousTag^{commit}"
     if ($LASTEXITCODE -ne 0) { throw 'Previous release tag is missing; fetch tags before generating notes.' }
     & git -C $notesRoot merge-base --is-ancestor $notesPreviousCommit $notesSource
     if ($LASTEXITCODE -ne 0 -or $notesPreviousTag -ceq $Tag) { throw 'Previous tag must precede the release source.' }
-    $notesRange = "$notesPreviousCommit..$notesSource"
-}
-$notesLog = @(& git -C $notesRoot log --reverse '--format=%H%x09%s' $notesRange)
-if ($LASTEXITCODE -ne 0) { throw 'Cannot read release commits.' }
-$notesPulls = [Collections.Generic.HashSet[string]]::new()
-$notesCommits = [Collections.Generic.List[string]]::new()
-foreach ($notesLine in $notesLog) {
-    $notesParts = $notesLine -split "`t", 2
-    if ($notesParts.Count -ne 2) { throw 'Unexpected release commit format.' }
-    $notesPull = [regex]::Match($notesParts[1], '(?:Merge pull request #([0-9]+)|\(#([0-9]+)\)$)')
-    if ($notesPull.Success) {
-        $notesNumber = $notesPull.Groups[1].Value + $notesPull.Groups[2].Value
-        [void]$notesPulls.Add($notesNumber)
-    } else {
-        $notesSubject = [regex]::Replace($notesParts[1], '([\\`*\[\]<>])', '\$1')
-        $notesCommits.Add("- [$($notesParts[0].Substring(0,8))](https://github.com/$Repository/commit/$($notesParts[0])) $notesSubject")
-    }
 }
 $notesBody = [regex]::Replace($notesText.Substring($notesTitle.Length), '(?m)^<!-- Previous: .*? -->\n?', '').Trim()
 # Release pages omit automatic heading IDs. GitHub prefixes explicit names with user-content-.
@@ -114,13 +96,5 @@ if ($notesPreviousTag -ne 'none') {
     $notesBody += "`n`n[Full Changelog](https://github.com/$Repository/compare/$notesPreviousTag...$Tag)"
 } else {
     $notesBody += "`n`n[Full Changelog](https://github.com/$Repository/commits/$Tag)"
-}
-if ($notesPulls.Count -or $notesCommits.Count) {
-    $notesBody += "`n`n## References / PR 与 Commit 记录"
-    if ($notesPulls.Count) {
-        $notesLinks = @($notesPulls | Sort-Object { [int]$_ } | ForEach-Object { "[#$_](https://github.com/$Repository/pull/$_)" })
-        $notesBody += "`n`nPull requests: " + ($notesLinks -join ', ')
-    }
-    if ($notesCommits.Count) { $notesBody += "`n`nCommits:`n" + ($notesCommits -join "`n") }
 }
 [pscustomobject]@{ Title=$notesTitle.Groups[1].Value; Body=$notesBody + "`n"; Source=$notesSource; PreviousTag=$notesPreviousTag }

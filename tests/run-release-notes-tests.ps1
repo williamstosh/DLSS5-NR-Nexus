@@ -78,9 +78,9 @@ foreach ($notesTestTag in @('v1.2.3-dev.1', 'v1.2.3-rc.1', 'v1.2.3')) {
     [IO.File]::WriteAllText($notesTestPath, $notesTestTemplate.Replace('TAG', $notesTestTag))
     $notesTestResult = & $notesTestTool -Tag $notesTestTag -Repository fixture/repository -SourceRoot $notesTestDirectory -NotesPath $notesTestPath
     Assert-NotesTest ($notesTestResult.Source -ceq $notesTestSource) 'Wrong source commit'
-    Assert-NotesTest ($notesTestResult.Body.Contains('independent models without a pull request')) 'Direct feature commit was omitted'
-    Assert-NotesTest ($notesTestResult.Body.Contains("/commit/$notesTestDirect")) 'Direct commit link missing'
-    Assert-NotesTest ([regex]::Matches($notesTestResult.Body, '/pull/7\)').Count -eq 1) 'Duplicate pull request reference'
+    Assert-NotesTest ($notesTestResult.Body.Contains('Choose independent models for each processing pass')) 'Reviewed feature was omitted'
+    Assert-NotesTest (-not $notesTestResult.Body.Contains("/commit/$notesTestDirect")) 'Individual commit must remain in linked history, not the release body'
+    Assert-NotesTest (-not $notesTestResult.Body.Contains('/pull/7')) 'Unreviewed PR must not be appended automatically'
     Assert-NotesTest ($notesTestResult.Body.StartsWith("[English](#user-content-nr-nexus-$notesTestTag-en) · [简体中文](#user-content-nr-nexus-$notesTestTag-zh)")) 'Top navigation missing'
     Assert-NotesTest ([regex]::Matches($notesTestResult.Body, [regex]::Escape('Security Notice / 安全提醒')).Count -eq 1) 'Security notice must occur exactly once'
     Assert-NotesTest ($notesTestResult.Body.Contains('Never run untrusted PowerShell or CMD commands') -and $notesTestResult.Body.Contains('不要执行来源不明的 PowerShell 或 CMD 命令')) 'Bilingual security notice missing'
@@ -92,7 +92,7 @@ foreach ($notesTestTag in @('v1.2.3-dev.1', 'v1.2.3-rc.1', 'v1.2.3')) {
     Assert-NotesTest ($notesTestResult.Body.IndexOf('## English') -lt $notesTestResult.Body.IndexOf('## 简体中文')) 'Language order changed'
     Assert-NotesTest ($notesTestResult.Body.IndexOf('### Installation') -lt $notesTestResult.Body.IndexOf('## Source / 源码')) 'Generated content displaced language blocks'
     Assert-NotesTest ([regex]::Matches($notesTestResult.Body, '(?m)^## Source / 源码$').Count -eq 1) 'Source section must occur once'
-    Assert-NotesTest ([regex]::Matches($notesTestResult.Body, '(?m)^## References / PR 与 Commit 记录$').Count -eq 1) 'References section must occur once'
+    Assert-NotesTest (-not $notesTestResult.Body.Contains('## References')) 'Release must not enumerate commit or PR history'
     Assert-NotesTest ([regex]::Matches($notesTestResult.Body, '(?m)^Source: https://github.com/fixture/repository/commit/' + $notesTestSource + '$').Count -eq 1) 'Publisher source identity line changed'
     Assert-NotesTest ([regex]::Matches($notesTestResult.Body, '\[Full Changelog\]').Count -eq 1) 'Changelog link must occur once'
     Assert-NotesTest ($notesTestResult.Body.Contains("/compare/v1.2.2...$notesTestTag")) 'Wrong changelog range'
@@ -101,9 +101,14 @@ foreach ($notesTestTag in @('v1.2.3-dev.1', 'v1.2.3-rc.1', 'v1.2.3')) {
 }
 # A release containing only a direct feature commit must work without any PR.
 $notesTestResult = & $notesTestTool -Tag v1.2.3 -Repository fixture/repository -SourceRoot $notesTestDirectory -SourceCommit $notesTestDirect -NotesPath $notesTestPath
-Assert-NotesTest ($notesTestResult.Body.Contains('without a pull request') -and -not $notesTestResult.Body.Contains('Pull requests:')) 'No-PR release lost its feature'
+Assert-NotesTest ($notesTestResult.Body.Contains('Choose independent models for each processing pass') -and -not $notesTestResult.Body.Contains('Pull requests:')) 'No-PR release lost its reviewed feature'
 $notesTestCount++
 $notesTestValid = $notesTestTemplate.Replace('TAG', 'v1.2.3')
+# Reviewed references in player-facing prose are preserved.
+[IO.File]::WriteAllText($notesTestPath, $notesTestValid.Replace('Choose independent models for each processing pass without changing other settings.', 'Choose independent models for each processing pass without changing other settings. See [PR #7](https://github.com/fixture/repository/pull/7).'))
+$notesTestResult = & $notesTestTool -Tag v1.2.3 -Repository fixture/repository -SourceRoot $notesTestDirectory -NotesPath $notesTestPath
+Assert-NotesTest ([regex]::Matches($notesTestResult.Body, '/pull/7\)').Count -eq 1) 'Reviewed contribution link must remain once'
+$notesTestCount++
 $notesTestFailures = @(
     @{name='PR links only';text=$notesTestValid.Replace('Choose independent models for each processing pass without changing other settings.', '- [#7](https://github.com/fixture/repository/pull/7)');error='substantive'},
     @{name='placeholder';text=$notesTestValid.Replace('Choose independent models', 'TODO: choose independent models');error='placeholders'},
