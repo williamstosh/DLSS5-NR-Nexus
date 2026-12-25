@@ -14,6 +14,7 @@ function Read-VfgPortableBuildIdentity([string]$Root, [string]$BinaryDirectory) 
     if (-not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) { throw 'Missing VFG worker source-build receipt.' }
     $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
     if ($receipt.revision -cne $lock.revision -or $receipt.sourceLockSha256 -ine (Get-FileHash -LiteralPath $lockPath).Hash -or
+        $receipt.intelPatchSha256 -ine (Get-FileHash -LiteralPath (Join-Path $Root 'tools/vfg-portable/intel-admission.patch')).Hash -or
         $receipt.files.Count -ne @(Get-VfgPortableAssetPaths $Root).Count -or
         (Compare-Object @($receipt.files.path) @(Get-VfgPortableAssetPaths $Root) -CaseSensitive)) {
         throw 'VFG worker build receipt differs from the pinned source.'
@@ -48,7 +49,7 @@ function Read-VfgPortableBuildIdentity([string]$Root, [string]$BinaryDirectory) 
             try { $hash = (Get-FileHash -InputStream $stream).Hash } finally { $stream.Dispose() }
             if ($hash -ine $row.sha256) { throw "VFG corresponding source differs from the pinned upstream: $($row.path)" }
         }
-        $adapterPaths = @('worker.cpp','swizzle.hlsl','source-lock.json','CMakeLists.txt','build.ps1','NOTICE.md') | ForEach-Object { "tools/vfg-portable/$_" }
+        $adapterPaths = @('worker.cpp','swizzle.hlsl','source-lock.json','CMakeLists.txt','build.ps1','NOTICE.md','intel-admission.patch') | ForEach-Object { "tools/vfg-portable/$_" }
         $adapterPaths += @('temporal/vfg_portable_protocol.hpp','tools/project-paths.ps1')
         $shimRoot = Join-Path $Root 'tools/vfg-portable/shim'
         $adapterPaths += @(Get-ChildItem -LiteralPath $shimRoot -Recurse -File | ForEach-Object { [IO.Path]::GetRelativePath($Root, $_.FullName).Replace('\','/') })

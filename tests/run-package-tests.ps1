@@ -285,7 +285,8 @@ try {
         Assert-Test ($hash -ceq $entry.Value) "Unexpected Frayxel asset: $($entry.Key)"
     }
     Assert-Test ($taskTemporalSummary.VfgPerformanceWorker.revision -ceq $taskVfgWorker.revision -and
-        $taskTemporalSummary.VfgPerformanceWorker.sourceLockSha256 -ceq $taskVfgWorker.sourceLockSha256) 'VFG Performance worker source metadata mismatch.'
+        $taskTemporalSummary.VfgPerformanceWorker.sourceLockSha256 -ceq $taskVfgWorker.sourceLockSha256 -and
+        $taskTemporalSummary.VfgPerformanceWorker.intelPatchSha256 -ceq $taskVfgWorker.intelPatchSha256) 'VFG Performance worker source metadata mismatch.'
     foreach ($row in $taskVfgWorker.files) {
         $entry = "NR-Nexus/vfg-portable/$($row.path)"
         $stream = $taskZip.GetEntry($entry).Open()

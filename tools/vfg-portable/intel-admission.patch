@@ -1,0 +1,36 @@
+diff --git a/src/pipeline/VfgAmdDmlBackend.cpp b/src/pipeline/VfgAmdDmlBackend.cpp
+--- a/src/pipeline/VfgAmdDmlBackend.cpp
++++ b/src/pipeline/VfgAmdDmlBackend.cpp
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-3.0-only
+-// AMD-ONLY VFG DirectML + HLSL frame generation backend (VendorId == 0x1002).
+-// Strictly separated from NVIDIA native CUDA VfgBackend (VendorId == 0x10DE).
++// VFG DirectML + HLSL frame generation backend (AMD, NVIDIA, Intel attempt).
++// Strictly separated from NVIDIA native CUDA VfgBackend.
+ #include "veyra/pipeline/VfgAmdDmlBackend.h"
+ #include "veyra/pipeline/VfgBackend.h"
+ #include "veyra/pipeline/FrameBatch.h"
+@@ -45,6 +45,7 @@ namespace {
+ 
+ constexpr uint32_t kAmdVendorId = 0x1002u;
+ constexpr uint32_t kNvidiaVendorId = 0x10DEu;
++constexpr uint32_t kIntelVendorId = 0x8086u;
+ constexpr uint64_t kShotChangeBytes = 256u;
+ constexpr uint32_t kShotChangeConstants = 10u;
+ 
+@@ -1968,10 +1969,12 @@ bool VfgAmdDmlBackend::initializeImpl(gfx::D3D12DeviceContext& context, ID3D12Co
+                                         unsigned quality, bool allowOptimized, bool& retryPlainOrt) {
+     shutdown();
+ 
+-    // Supported on AMD (0x1002) and NVIDIA (0x10DE) D3D12 adapters.
+-    if (context.adapter().vendorId != kAmdVendorId && context.adapter().vendorId != kNvidiaVendorId) {
++    // Intel adapters may attempt the existing ORT DirectML path. Actual D3D12,
++    // DirectML and graph/session creation must still succeed on the real device.
++    if (context.adapter().vendorId != kAmdVendorId && context.adapter().vendorId != kNvidiaVendorId &&
++        context.adapter().vendorId != kIntelVendorId) {
+         log::error("amd-vfg", std::format(
+-            "refused unsupported adapter vendor={} ({}): VFG DirectML + HLSL requires AMD (0x1002) or NVIDIA (0x10DE)",
++            "refused unsupported adapter vendor={} ({}): VFG DirectML + HLSL requires AMD, NVIDIA or Intel",
+             context.adapter().vendorIdHex,
+             runtime::pathUtf8(fs::path(context.adapter().description))));
+         return false;

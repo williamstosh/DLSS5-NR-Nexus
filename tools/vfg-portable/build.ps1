@@ -54,12 +54,29 @@ try {
         $gitBlob = & git hash-object --no-filters $dest
         if ($LASTEXITCODE -ne 0 -or $gitBlob -cne $file.gitBlob) { throw "Source blob mismatch: $($file.path)" }
     }
-    # Preserve the exact source tree and this adapter's build scripts for distribution under GPLv3.
+    # Apply the small, GPL source-level adapter admission change only to a
+    # generated build input. The exact pinned source stays unchanged in source/.
+    $patchPath = Join-Path $PSScriptRoot 'intel-admission.patch'
+    $patchInput = Join-Path $temp 'intel-admission'
+    $backendRelative = 'src/pipeline/VfgAmdDmlBackend.cpp'
+    $patchTarget = Join-Path $patchInput $backendRelative
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $patchTarget))
+    Copy-Item -LiteralPath (Join-Path $src $backendRelative) -Destination $patchTarget -Force
+    $patchDirectory = [IO.Path]::GetRelativePath($root, $patchInput).Replace('\','/')
+    & git -C $root apply --no-index "--directory=$patchDirectory" $patchPath
+    if ($LASTEXITCODE -ne 0) { throw 'VFG Intel adapter source patch failed.' }
+    $patchedBackend = Join-Path $work 'veyra-patched/VfgAmdDmlBackend.cpp'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $patchedBackend))
+    if (!(Test-Path -LiteralPath $patchedBackend -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $patchedBackend).Hash -cne (Get-FileHash -LiteralPath $patchTarget).Hash) {
+        Copy-Item -LiteralPath $patchTarget -Destination $patchedBackend -Force
+    }
+    # Preserve the exact upstream source and adapter patch/build scripts under GPLv3.
     $adapter = Join-Path $out 'source/tools/vfg-portable'
     $protocol = Join-Path $out 'source/temporal'
     [void][IO.Directory]::CreateDirectory($adapter)
     [void][IO.Directory]::CreateDirectory($protocol)
-    foreach ($name in @('worker.cpp','swizzle.hlsl','source-lock.json','CMakeLists.txt','build.ps1','NOTICE.md','shim')) {
+    foreach ($name in @('worker.cpp','swizzle.hlsl','source-lock.json','CMakeLists.txt','build.ps1','NOTICE.md','intel-admission.patch','shim')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $adapter -Recurse -Force
     }
     Copy-Item -LiteralPath (Join-Path $root 'temporal/vfg_portable_protocol.hpp') -Destination $protocol -Force
@@ -67,6 +84,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $out 'source/LICENSE') -Force
     $configure = @('-S',$adapter,'-B',$work,'-G','Visual Studio 17 2022','-A','x64',
                    "-DCMAKE_GENERATOR_INSTANCE=$vs","-DVEYRA_SOURCE:PATH=$($src.Replace('\','/'))",
+                   "-DVEYRA_PATCHED_BACKEND:FILEPATH=$($patchedBackend.Replace('\','/'))",
                    "-DORT_INCLUDE:PATH=$((Join-Path $ort 'build/native/include').Replace('\','/'))","-DDML_INCLUDE:PATH=$((Join-Path $dml 'include').Replace('\','/'))")
     & $cmake @configure *> (Join-Path $out 'configure.log')
     if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $out 'configure.log') -Tail 80 | Out-Host; throw 'VFG configure failed.' }
@@ -90,6 +108,7 @@ try {
     $receipt = [ordered]@{
         revision = $lock.revision
         sourceLockSha256 = (Get-FileHash (Join-Path $PSScriptRoot 'source-lock.json')).Hash.ToLowerInvariant()
+        intelPatchSha256 = (Get-FileHash -LiteralPath $patchPath).Hash.ToLowerInvariant()
         files = @(Get-ChildItem -LiteralPath $deliver -Recurse -File | Where-Object Name -ne 'vfg-worker-build.json' | Sort-Object FullName | ForEach-Object {
             [ordered]@{ path = [IO.Path]::GetRelativePath($deliver, $_.FullName).Replace('\','/'); sha256 = (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant() }
         })

@@ -259,7 +259,7 @@ ImGui backend and existing processing architecture.
 
 ## VFG Performance worker (Veyra)
 
-The separate `NR-Nexus/vfg-portable/nexus-vfg-worker.exe` and compiled shaders derive from [Veyra-NRVideo, commit 41c34fad845625b09c5c553c6abf6a50da7d90f3](https://github.com/Likely7/Veyra-NRVideo/tree/41c34fad845625b09c5c553c6abf6a50da7d90f3), distributed under GPL-3.0-only. Its portable GPU-resource IPC adapter, original notices, GPL text and complete corresponding source archive are shipped alongside the executable in both Full and RHI Core. `tools/vfg-portable/source-lock.json` records the exact upstream files and hashes. The existing NVIDIA VFG runtime stays unchanged and is not duplicated; no separate model weights are distributed by this worker.
+The separate `NR-Nexus/vfg-portable/nexus-vfg-worker.exe` and compiled shaders derive from [Veyra-NRVideo, commit 41c34fad845625b09c5c553c6abf6a50da7d90f3](https://github.com/Likely7/Veyra-NRVideo/tree/41c34fad845625b09c5c553c6abf6a50da7d90f3), distributed under GPL-3.0-only. Its portable GPU-resource IPC adapter, original notices, GPL text and complete corresponding source archive are shipped alongside the executable in both Full and RHI Core. `tools/vfg-portable/source-lock.json` records the exact upstream files and hashes. The corresponding source archive includes `intel-admission.patch` (GPL source-level adapter admission only), allowing Intel adapters to attempt the existing ORT DirectML path on their actual D3D12 device. Physical Intel GPU validation is pending. The existing NVIDIA VFG runtime stays unchanged and is not duplicated; no separate model weights are distributed by this worker.
 
 ## Temporal guides and independent frame-generation components
 
