@@ -70,6 +70,15 @@ For fixed and moving interaction prompts, appearance/disappearance, and independ
 & $py -B tests/test_fg_quality_hud_prompts.py
 ```
 
+A discrete-menu companion, `tools/fg_quality_hud_state.py`, creates exact 1024×512 RGBA8 samples with a dark or light menu selection transition, continuously fading glyphs, and a genuinely moving object on a flat background. Capture the whole source in the same real GPU producer; the scorer reports actual held-out image error plus the error relative to each real endpoint and the phase-nearest complete menu state. Selection-event timing between two observed real endpoints is unknowable from the pair alone, so the separate endpoint-state metric complements, rather than replaces, the held-out reference error.
+
+```powershell
+& $py -B tools/fg_quality_hud_state.py create --out tmp/fg-quality/menu-dark --scene flat-state-dark
+& $fixture tmp/fg-quality/menu-dark/frames.raw tmp/fg-quality/menu-dark-output 1024 512 RGBA8 2 fx0 $runtime $vfg
+& $py -B tools/fg_quality_hud_state.py score --source tmp/fg-quality/menu-dark --case tmp/fg-quality/menu-dark-output --factor 2
+& $py -B tests/test_fg_quality_hud_state.py
+```
+
 The game-prompt companion `tools/fg_quality_hud_native.py` accepts a prepared contiguous, uniformly sampled native RGB10A2/PQ source in a project `tmp/` directory. It expects `frames.raw`, `timestamps.csv` (`index,qpc`), and `source.json` with `width`, `height`, `num_frames`, `layout: "pq"`, `converted_sha256` and one actual reference prompt ROI `[x,y,width,height]` per source frame (additional annotation fields are permitted). Annotate the true frames, not either generator's output. If a stable screen-fixed ink mask can be independently confirmed from the entire reference interval, optionally supply Boolean `ink-mask.npy` of the common ROI dimensions and `ink_sha256` in `source.json`; otherwise use the moving per-frame ROI. The source must retain physical clock/sample provenance separately. Use `--source <reference> --case <actual-model-output> --factor N`; it validates source hashes, expected complete phase coverage, permitted timing variation and the ROI/mask geometry, then writes `native-prompt-score.json` and a compact review crop. Its metrics include normalized code-domain true ink/ROI MAE, surrounding halo, moving-background MAE, false neutral-white pixels and their excess intensity. The event and native prompt metrics supplement, rather than replace, the pooled quality standard. They do not classify arbitrary game UI or convert synthetic samples into native truth. Detailed [real Stray comparison](frayxel-hud.md#baked-game-hud-pair-level-correction-and-results).
 
 ## Capturing and preparing real native references
