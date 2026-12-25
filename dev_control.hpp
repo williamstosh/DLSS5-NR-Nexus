@@ -1246,19 +1246,13 @@ inline Json Execute(const Json& request) {
       response["reason"] = "configuration_busy";
       return finish();
     }
-    // Never load a backend to satisfy a diagnostic request. Only arm the
-    // existing module that owns the standalone Streamline Frayxel leases.
-    HMODULE backend = nullptr;
-    if (!GetModuleHandleExW(0, L"nexus-temporal.dll", &backend)) {
-      response["reason"] = "temporal_backend_unavailable";
-      return finish();
-    }
-    using ArmFn = bool (*)(uint64_t, uint32_t, uint32_t) noexcept;
-    const auto arm = reinterpret_cast<ArmFn>(GetProcAddress(backend, "NexusTemporalArmFrayxelHdrRoi"));
-    const bool armed = arm && arm(capture->get<uint64_t>(), x->get<uint32_t>(), y->get<uint32_t>());
-    FreeLibrary(backend);
+    // Standalone Frayxel Stream is compiled into this add-on via
+    // standalone_dlss_mfg.hpp. Its request state must be armed in this
+    // image, not in the separate temporal frontend module.
+    const bool armed = temporal_backend::frayxel::roi::Arm(
+        capture->get<uint64_t>(), x->get<uint32_t>(), y->get<uint32_t>());
     response.update({{"ok", armed}, {"status", armed ? "armed" : "rejected"},
-        {"reason", armed ? "waiting_for_complete_hdr_frayxel_batch" : "trace_inactive_or_capture_busy"},
+        {"reason", armed ? "waiting_for_complete_hdr_frayxel_batch" : "trace_inactive_no_unique_owner_or_capture_busy"},
         {"capture_id", *capture}, {"width", 64}, {"height", 64}});
     return finish();
   }

@@ -46,6 +46,9 @@ class Stream {
   Stream(const Stream&) = delete;
   Stream& operator=(const Stream&) = delete;
   ~Stream() {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (hdr_roi_owner_) { roi::UnregisterOwner(reinterpret_cast<uintptr_t>(this)); }
+#endif
     if (!Drain() && device_ && SUCCEEDED(device_->GetDeviceRemovedReason())) {
       // Device work without a completion token still owns the descriptor
       // heaps, SDK module and images; releasing them here would race the GPU.
@@ -91,6 +94,11 @@ class Stream {
     return capacity_ && SUCCEEDED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&work_fence_)));
   }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+  void RegisterStandaloneHdrRoiOwner() noexcept {
+    if (!hdr_roi_owner_) { hdr_roi_owner_ = roi::RegisterOwner(reinterpret_cast<uintptr_t>(this)); }
+  }
+#endif
   uint32_t Capacity() const noexcept { return capacity_; }
   uint32_t SdkVersion() const noexcept { return sdk_version_; }
   uint32_t SdkCaps() const noexcept { return sdk_caps_; }
@@ -660,7 +668,7 @@ class Stream {
       s.timing_format = static_cast<uint32_t>(fmt);
       s.timing_pending = true;
     }
-    if (count == roi::PHASES && s.valid == 3 && roi::armed.load(std::memory_order_acquire)) {
+    if (hdr_roi_owner_ && count == roi::PHASES && s.valid == 3 && roi::armed.load(std::memory_order_acquire)) {
       s.hdr_roi.Record(device_.Get(), list, input.current, s.images[0].Get(), s.images[1].Get(),
                        fmt, space_, reinterpret_cast<uintptr_t>(this), epoch_, seq_, id_, previous_id_);
     }
@@ -700,6 +708,7 @@ class Stream {
   bool typed_output_supported_ = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   bool traced_device_failure_ = false;
+  bool hdr_roi_owner_ = false;
 #endif
   bool reset_ = true, unsealed_ = false;
 };

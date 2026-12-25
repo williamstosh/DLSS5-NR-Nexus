@@ -3,6 +3,7 @@
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "dev_xefg_stage_timing.hpp"
+#include "frayxel_roi_owner.hpp"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -35,24 +36,44 @@ static_assert(!Fits(63, 64, 0, 0));
 
 struct Request {
   uint64_t id = 0, expires = 0;
+  uintptr_t producer = 0;
   uint32_t x = 0, y = 0;
 };
 inline std::mutex request_mutex;
 inline std::optional<Request> pending;
 inline std::atomic_bool armed{false}, in_flight{false};
 
+inline bool RegisterOwner(uintptr_t producer) noexcept {
+  try {
+    std::lock_guard lock(request_mutex);
+    return owners.Register(producer);
+  } catch (...) {
+    return false;
+  }
+}
+inline void UnregisterOwner(uintptr_t producer) noexcept {
+  std::lock_guard lock(request_mutex);
+  owners.Unregister(producer);
+  if (pending && pending->producer == producer) {
+    pending.reset();
+    armed.store(false, std::memory_order_release);
+  }
+}
+
 inline bool Arm(uint64_t id, uint32_t x, uint32_t y) noexcept {
   if (!id || !xefg_stage_timing::Enabled()) return false;
   std::unique_lock lock(request_mutex, std::try_to_lock);
   if (!lock.owns_lock() || in_flight.load()) return false;
+  const auto producer = owners.Unique();
+  if (!producer) return false;
   const auto now = GetTickCount64();
   if (pending && pending->expires > now) return false;
-  pending = Request{id, now + ARM_MS, x, y};
+  pending = Request{id, now + ARM_MS, producer, x, y};
   armed.store(true, std::memory_order_release);
   return true;
 }
 
-inline std::optional<Request> Take(uint64_t width, uint32_t height) noexcept {
+inline std::optional<Request> Take(uintptr_t producer, uint64_t width, uint32_t height) noexcept {
   if (!armed.load(std::memory_order_acquire)) return {};
   std::unique_lock lock(request_mutex, std::try_to_lock);
   if (!lock.owns_lock() || !pending) return {};
@@ -62,7 +83,7 @@ inline std::optional<Request> Take(uint64_t width, uint32_t height) noexcept {
     armed.store(false, std::memory_order_release);
     return {};
   }
-  if (!Fits(width, height, r.x, r.y)) return {};
+  if (r.producer != producer || owners.Unique() != producer || !Fits(width, height, r.x, r.y)) return {};
   pending.reset();
   in_flight.store(true, std::memory_order_release);
   armed.store(false, std::memory_order_release);
@@ -107,7 +128,7 @@ struct Capture {
       if (d.Format != fmt || d.Width != desc.Width || d.Height != desc.Height ||
           d.Dimension != desc.Dimension || d.DepthOrArraySize != 1 || d.MipLevels != 1 || d.SampleDesc.Count != 1) return false;
     }
-    const auto r = Take(desc.Width, desc.Height);
+    const auto r = Take(identity, desc.Width, desc.Height);
     if (!r) return false;
     request = *r;
     const uint64_t plane = uint64_t(pitch) * HEIGHT;

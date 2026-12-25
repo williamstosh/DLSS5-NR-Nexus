@@ -110,7 +110,11 @@ class Window {
     if (frayxel_ && FAILED(chain_->SetPrivateData(HOST_GUI_BAKED_COLOR_DXGI, sizeof(HOST_GUI_BAKED_COLOR_DXGI_VERSION),
                                                   &HOST_GUI_BAKED_COLOR_DXGI_VERSION))) return WindowResult::FAILED;
     PublishLiveRate();
-    return SUCCEEDED(chain_.CopyTo(output)) ? WindowResult::READY : WindowResult::FAILED;
+    if (FAILED(chain_.CopyTo(output))) return WindowResult::FAILED;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (frayxel_) { frayxel_->RegisterStandaloneHdrRoiOwner(); }
+#endif
+    return WindowResult::READY;
   }
 
   WindowResult Prepare(const WindowFrameDx12* source, WindowReceiptDx12* receipt) noexcept {
