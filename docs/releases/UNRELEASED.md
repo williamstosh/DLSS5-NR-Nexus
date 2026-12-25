@@ -12,6 +12,7 @@
 - Fixed a D3D12 device-lifecycle deadlock causing a black screen at startup in Phantom Blade Zero ([#14](https://github.com/williamstosh/DLSS5-NR-Nexus/issues/14)).
 
 - Fixed XeSS frame generation on native game inputs with padded motion/depth buffers or separate backbuffer and HUD-less color without a UI alpha layer.
+- The monitor identifies the frame-generation algorithm and output method actually in use. Game-native DLSS-G is labeled Native DLSS-G, including when Nexus frame generation is off.
 
 ### Validation
 
@@ -31,6 +32,7 @@
 - 修复《影之刃零》启动时 D3D12 设备生命周期中的死锁导致的黑屏问题（[#14](https://github.com/williamstosh/DLSS5-NR-Nexus/issues/14)）。
 
 - 修复XeSS 补帧接管游戏原生输入时对带填充的运动矢量/深度缓冲区、以及提供有 HUD 与无 HUD 的画面但没有单独 UI Alpha 图层的兼容问题。
+- 监视器显示实际使用的补帧算法与送显方式；游戏自身的 DLSS-G 显示为「原生 DLSS-G」，关闭 Nexus 补帧后仍可识别。
 
 ### 验证情况
 
