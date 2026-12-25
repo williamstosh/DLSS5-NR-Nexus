@@ -4,6 +4,7 @@
 #include "../fg_route_demand.hpp"
 #include "../temporal/xefg_streamline_admission.hpp"
 #include "../temporal/dlss_mfg_live_rate.hpp"
+#include "../temporal/vfg_generator_dx12_abi.hpp"
 
 namespace initial_xess_admission_cases {
 
@@ -22,7 +23,38 @@ void Run(Check&& check) {
       "known unsupported implicit Auto uses the actual fixed writer rather than on-demand generation");
   check(rate::ResolveNativeDynamicIntent({true, 90, 4}, false, false) == rate::DynamicOptions{true, 90, 4},
       "an explicit native Dynamic request keeps its refusal feedback");
-  check(fg_route_config::Decode({}).ImplicitXeSS(), "missing B/M uses current-device admission");
+  using fg_route_config::Decode;
+  using fg_route_config::AUTO_NATIVE_MD;
+  check(Decode({}).ImplicitVfg(), "unobserved native guides use the color-only VFG default");
+  check(Decode({{AUTO_NATIVE_MD, "1"}}).ImplicitXeSS(), "confirmed game or add-on M/D selects XeSS");
+  check(Decode({{"NRTemporalGuideEstimation", "1"}}).ImplicitVfg(), "estimated M/D does not imply game motion/depth");
+  check(Decode({{AUTO_NATIVE_MD, "invalid"}}).ImplicitVfg(), "invalid evidence does not impersonate native M/D");
+  check(Decode({}, {}, true).ImplicitXeSS(), "confirmed unavailable VFG allows XeSS instead");
+  check(Decode({{"NRIndependentFGBackend", "3"}, {"NRDLSSMFGModel", "2"}, {AUTO_NATIVE_MD, "1"}}, {}, true).route.model == 2,
+        "VFG unavailability or native guides do not override an explicit VFG decision");
+  check(Decode({{"NRIndependentFGBackend", "3"}}).route.model == 1,
+        "historical explicit B=3 with absent M keeps its prior XeSS meaning");
+  check(Decode({{"NRFrameGenerationInput","1"}}).ImplicitXeSS(), "explicit game protocol excludes color-only VFG");
+  namespace vfg = temporal_backend::vfg::internal;
+  check(!vfg::SupportsModelComputeCapability(7,5) && !vfg::SupportsModelComputeCapability(8,6)
+      && vfg::SupportsModelComputeCapability(8,9) && vfg::SupportsModelComputeCapability(12,0),
+        "default adapter admission and actual generator share the same compute-capability requirement");
+  using fg_route_config::UsesImplicitXeSSEstimation;
+  fg_route_config::Raw fallback{{"NRIndependentFG", "1"}};
+  check(UsesImplicitXeSSEstimation(fallback, Decode(fallback, {}, true), true),
+        "VFG-excluded active FG with absent optical-flow preference uses the existing estimates");
+  check(!UsesImplicitXeSSEstimation(fallback, Decode(fallback), false)
+      && !UsesImplicitXeSSEstimation({}, Decode({}, {}, true), true),
+        "compatible VFG or disabled FG does not enable estimation");
+  fallback["NRTemporalGuideEstimation"] = "0";
+  check(!UsesImplicitXeSSEstimation(fallback, Decode(fallback, {}, true), true),
+        "explicit optical-flow Off is not overridden");
+  fallback["NRTemporalGuideEstimation"] = "1";
+  check(!UsesImplicitXeSSEstimation(fallback, Decode(fallback, {}, true), true),
+        "explicit optical-flow On already follows its existing route");
+  check(fg_route_config::MfgRate({{AUTO_NATIVE_MD,"1"}}).implicit_auto
+      && fg_route_config::MfgRate({}).implicit_auto,
+        "new route evidence preserves native Dynamic Auto default");
   check(!fg_route_config::Decode({{"NRIndependentFGBackend", "3"}}).ImplicitXeSS()
         && !fg_route_config::Decode({{"NRDLSSMFGModel", "1"}}).ImplicitXeSS(),
         "explicit B3 or M1 is not the implicit candidate even when numerically identical");

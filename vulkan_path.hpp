@@ -774,6 +774,17 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   const auto instance_proc = (link != nullptr ? link->pfnNextGetInstanceProcAddr : nullptr);
   const auto device_proc = (link != nullptr ? link->pfnNextGetDeviceProcAddr : nullptr);
   const auto set_loader_data = temporal::vulkan::DeviceLoaderDataCallback(original);
+  if (instance_proc && instance != VK_NULL_HANDLE && ReadFgRouteIntent().ImplicitVfg() && independent_fg_enabled.load()) {
+    VkPhysicalDeviceIDProperties identity{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceProperties properties{};
+    if (DlaaPhysicalProperties(instance_proc, instance, physical, &identity, &properties) && identity.deviceLUIDValid) {
+      LUID luid{};
+      static_assert(sizeof(luid) == VK_LUID_SIZE);
+      std::memcpy(&luid, identity.deviceLUID, sizeof(luid));
+      const auto ids = adapter_identity::QueryDeviceIds(luid);
+      ResolveImplicitVfgDevice(luid, ids.valid ? ids.vendor : 0);
+    }
+  }
   const auto requested_output = RequestedVulkanOutput();
   bool timeline_available = false;
   std::vector<std::string> required{"VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32"};

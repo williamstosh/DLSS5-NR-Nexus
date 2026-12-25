@@ -2880,6 +2880,7 @@ inline constexpr Translation kJa[] = {
     {"Keep current driver cap and stop managing", "現在のドライバー上限を維持して管理を停止する"},
     {"The restored cap is pending and Reflex cannot currently apply it.", "復元した上限は再起動待ちで、現在 Reflex では適用できません。"},
     {"Nexus retains the Reflex cap until restart.", "再起動まで Nexus は Reflex 上限を維持します。"},
+    {"Defaults to XeSS-FG with game motion and depth, otherwise VFG.", "ゲームのモーションと深度がある場合は既定で XeSS-FG、それ以外は VFG。"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

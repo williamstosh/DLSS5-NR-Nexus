@@ -4926,6 +4926,67 @@ inline constexpr temporal_backend::WindowFunctionsDx12 kStandaloneVfgWindowFunct
       return static_cast<temporal_backend::standalone_vfg::AsyncWindow*>(owner)->Present(sync, flags, receipt);
     }};
 
+// Use the VFG model's existing CUDA requirement against the actual adapter.
+// Device enumeration is performed only at implicit output startup, never per frame.
+inline fg_route_recommendation::Support ProbeVfgDevice(LUID luid, uint32_t vendor) {
+  using fg_route_recommendation::Support;
+  if (vendor && vendor != 0x10de) return Support::UNSUPPORTED;
+  const auto module = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!module) return Support::UNKNOWN;
+  struct DriverModule { HMODULE handle; ~DriverModule() { FreeLibrary(handle); } } lease{module};
+  temporal_backend::vfg::internal::CudaApi cuda;
+  const auto bind = [&](const char* name, auto& function) {
+    function = reinterpret_cast<std::remove_reference_t<decltype(function)>>(GetProcAddress(module, name));
+    return function != nullptr;
+  };
+  if (!bind("cuInit", cuda.init) || !bind("cuDeviceGetCount", cuda.device_count)
+      || !bind("cuDeviceGet", cuda.device_get) || !bind("cuDeviceGetLuid", cuda.device_luid)
+      || !bind("cuDeviceGetAttribute", cuda.device_attribute) || cuda.init(0) != 0) return Support::UNKNOWN;
+  int count = 0;
+  if (cuda.device_count(&count) != 0) return Support::UNKNOWN;
+  bool known = true;
+  for (int ordinal = 0; ordinal < count; ++ordinal) {
+    int device = 0;
+    LUID candidate{};
+    unsigned nodes = 0;
+    if (cuda.device_get(&device, ordinal) != 0
+        || cuda.device_luid(reinterpret_cast<char*>(&candidate), &nodes, device) != 0) {
+      known = false;
+      continue;
+    }
+    if (candidate.LowPart != luid.LowPart || candidate.HighPart != luid.HighPart) continue;
+    if (nodes != 1) return Support::UNSUPPORTED;
+    int major = 0, minor = 0;
+    if (cuda.device_attribute(&major, temporal_backend::vfg::internal::COMPUTE_CAPABILITY_MAJOR, device) != 0
+        || cuda.device_attribute(&minor, temporal_backend::vfg::internal::COMPUTE_CAPABILITY_MINOR, device) != 0)
+      return Support::UNKNOWN;
+    return temporal_backend::vfg::internal::SupportsModelComputeCapability(major, minor)
+        ? Support::SUPPORTED : Support::UNSUPPORTED;
+  }
+  return known ? Support::UNSUPPORTED : Support::UNKNOWN;
+}
+
+inline void ResolveImplicitVfgDevice(LUID luid, uint32_t vendor) {
+  const auto requested = ReadFgRouteIntent();
+  if (!requested.ImplicitVfg() || requested.pending_algorithm || !independent_fg_enabled.load()) return;
+  static std::atomic_bool checked{false};
+  if (checked.exchange(true, std::memory_order_acq_rel)) return;
+  if (ProbeVfgDevice(luid, vendor) != fg_route_recommendation::Support::UNSUPPORTED) return;
+  const std::unique_lock lock(fg_route_state.mutex);
+  if (!fg_route_state.intent.ImplicitVfg() || fg_route_state.intent.pending_algorithm) return;
+  auto_fg_vfg_unavailable.store(true, std::memory_order_release);
+  fg_route_state.intent.route.model = 1;
+  fg_route_state.intent.revision = fg_route_state.revision.fetch_add(1, std::memory_order_acq_rel) + 1;
+  auto choice = dlss_mfg_startup.load(std::memory_order_acquire);
+  choice.model = 1;
+  dlss_mfg_startup.store(choice, std::memory_order_release);
+  dlss_mfg_model.store(1, std::memory_order_release);
+  if (!fg_route_state.raw.contains("NRTemporalGuideEstimation"))
+    temporal_guide_estimation_enabled.store(fg_route_config::UsesImplicitXeSSEstimation(
+        fg_route_state.raw, fg_route_state.intent, true), std::memory_order_release);
+  RefreshFgMenuRequestLocked();
+}
+
 // No preference is saved here. Exclude a private writer only on actual negative evidence;
 // the chosen backend's normal initialization must still establish its own output.
 inline uint32_t InitialDxgiEngine(const temporal_dxgi::FactoryRequest& request, const InitialXeSSAdmission* initial) {
@@ -5536,6 +5597,26 @@ inline HRESULT CreateIndependentDxgi(
   using Status = temporal_dxgi::StartupOutcome;
   if (!request || !output || !request->description || !request->window || !request->device_or_queue) return S_FALSE;
   try {
+    // A real DXGI device/queue selects the adapter, not the display name or
+    // another GPU present in the machine. A VFG-incompatible adapter tries XeSS.
+    if (ReadFgRouteIntent().ImplicitVfg() && independent_fg_enabled.load()) {
+      Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+      Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+      Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+      if (SUCCEEDED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&dxgi)))) {
+        dxgi->GetAdapter(&adapter);
+      } else if (request->factory && SUCCEEDED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&queue)))) {
+        Microsoft::WRL::ComPtr<ID3D12Device> device;
+        Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+        if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device))) && SUCCEEDED(request->factory->QueryInterface(IID_PPV_ARGS(&factory))))
+          factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter));
+      }
+      DXGI_ADAPTER_DESC desc{};
+      if (adapter && SUCCEEDED(adapter->GetDesc(&desc))) {
+        const auto ids = adapter_identity::QueryDeviceIds(desc.AdapterLuid);
+        ResolveImplicitVfgDevice(desc.AdapterLuid, ids.valid ? ids.vendor : 0);
+      }
+    }
     const auto intent = ReadFgRouteIntent();
     const auto projected = pending_fg_startup_algorithm.load(std::memory_order_acquire);
     const bool pending = intent.pending_algorithm && *intent.pending_algorithm == projected;
@@ -5557,8 +5638,8 @@ inline HRESULT CreateIndependentDxgi(
           && GetProcAddress(module->image, dx12 ? temporal_dxgi::SUPPORTS_XEFG_HANDOFF : SUPPORTS_XEFG_HANDOFF_DX11);
     }
     const auto input = fg::input::route.Selected();
-    const bool implicit = pending || (!intent.pending_algorithm && intent.ImplicitXeSS()
-        && independent_dxgi_backend.load(std::memory_order_relaxed) == kDlssMfgEngine && EffectiveIndependentFgEnabled()
+    const bool implicit = pending || (!intent.pending_algorithm && intent.ImplicitRoute()
+        && independent_dxgi_backend.load(std::memory_order_relaxed) == kDlssMfgEngine && IndependentFgEnabledForEngine(kDlssMfgEngine)
         && input != fg::input::Source::DLSS_G);
     const auto current = (implicit ? std::make_shared<std::atomic_bool>(true) : nullptr);
     auto window = BeginLegacyMfgWindow(request->window, intent, eligible, current);
@@ -5578,6 +5659,8 @@ inline HRESULT CreateIndependentDxgi(
         }
         if (!CurrentFgRouteRevision(intent.revision)) return S_FALSE;
       } else {
+        initial->algorithm = dlss_mfg_startup.load(std::memory_order_acquire).model == 2
+            ? fg_route_recommendation::Algorithm::VFG : fg_route_recommendation::Algorithm::XESS;
         initial->demand = {.multiplier = (dynamic.enabled ? dynamic.maximum : ImplicitMfgRate() ? 0u : dlss_mfg_multiplier.load()),
                            .dynamic = dynamic.enabled, .implicit_dynamic = ImplicitDynamicMfgRate()};
       }

@@ -706,14 +706,14 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         static_assert(rec::Check(rec::Algorithm::VFG, rec::Method::STREAMLINE, vfg, {3}).reason == rec::Reason::MULTIPLIER);
         static_assert(rec::Check(rec::Algorithm::VFG, rec::Method::STREAMLINE, vfg, {2, true}).reason == rec::Reason::DYNAMIC);
         static_assert(rec::Recommend(rec::Algorithm::XESS, {}, {}).support == rec::Support::UNKNOWN);
-        check(panel::kDlssMfgModelDisplayOrder == std::array{1u, 0u, 2u, 3u}
-                  && panel::kAlgorithmDisplayOrder == std::array{panel::Algorithm::XESS, panel::Algorithm::VFG,
-                      panel::Algorithm::FRAYXEL, panel::Algorithm::DLSS, panel::Algorithm::FSR}
+        check(panel::kDlssMfgModelDisplayOrder == std::array{2u, 1u, 0u, 3u}
+                  && panel::kAlgorithmDisplayOrder == std::array{panel::Algorithm::VFG, panel::Algorithm::XESS,
+                      panel::Algorithm::DLSS, panel::Algorithm::FRAYXEL, panel::Algorithm::FSR}
                   && std::string_view(panel::kDlssMfgModels[0]) == "DLSS-G"
                   && std::string_view(panel::kDlssMfgModels[1]) == "XeSS-FG"
                   && std::string_view(panel::kDlssMfgModels[2]) == "NVIDIA VFG"
                   && std::string_view(panel::kDlssMfgModels[3]) == "Frayxel-FG",
-              "display Frayxel-FG immediately after VFG without changing the default or saved model IDs");
+              "display VFG, XeSS, DLSS, Frayxel, FSR while preserving saved model IDs");
         for (uint32_t saved_engine = 0; saved_engine <= 3; ++saved_engine) {
           const auto config = section + "UiTheme=cyber_neon\nNRIndependentFGBackend="
               + std::to_string(saved_engine) + "\nNRDLSSMFGModel=0\n";
@@ -958,7 +958,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         const auto load_fg = [&](const std::string& keys) {
           load_theme_case((section + "UiTheme=cyber_neon\n" + keys).c_str(), ui::ThemeId::CYBER_NEON);
         };
-        load_fg("NRDLSSMFGMultiplier=4\nNRIndependentXeFGFrames=1\n");
+        load_fg("NRAutoFgNativeMd=1\nNRDLSSMFGMultiplier=4\nNRIndependentXeFGFrames=1\n");
         check(runtime::ReadFgRouteIntent().ImplicitXeSS()
                   && runtime::RequestedStandaloneXeFGSettings(true).interpolations == 3
                   && runtime::RequestedStandaloneXeFGSettings().interpolations == 1,
@@ -975,7 +975,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         check(runtime::RequestedStandaloneXeFGSettings(false, &initial_fixed).interpolations == 2
                   && runtime::ReadPresentRestoreRaw("NRDLSSMFGMultiplier") == "4",
               "a successful 3x live independent edit replaces the 4x seed without touching dormant SL");
-        load_fg("NRDLSSMFGDynamic=1\nNRDLSSMFGDynamicMaximum=5\nNRDLSSMFGDynamicTarget=90\n");
+        load_fg("NRAutoFgNativeMd=1\nNRDLSSMFGDynamic=1\nNRDLSSMFGDynamicMaximum=5\nNRDLSSMFGDynamicTarget=90\n");
         const auto initial_dynamic = runtime::RequestedStandaloneXeFGSettings(true).dynamic;
         check(initial_dynamic.enabled && initial_dynamic.maximum == 5 && initial_dynamic.target_fps == 90,
               "the implicit independent XeSS output preserves selected Auto, ceiling and target");

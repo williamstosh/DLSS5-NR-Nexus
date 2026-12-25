@@ -2880,6 +2880,7 @@ inline constexpr Translation kTr[] = {
     {"Keep current driver cap and stop managing", "Geçerli sürücü sınırını koru ve yönetimi durdur"},
     {"The restored cap is pending and Reflex cannot currently apply it.", "Geri yüklenen sınır yeniden başlatmayı bekliyor; Reflex şu anda bunu uygulayamıyor."},
     {"Nexus retains the Reflex cap until restart.", "Nexus, Reflex sınırını yeniden başlatmaya kadar korur."},
+    {"Defaults to XeSS-FG with game motion and depth, otherwise VFG.", "Varsayılan: oyun hareket ve derinlik verisi sağlıyorsa XeSS-FG, aksi durumda VFG."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

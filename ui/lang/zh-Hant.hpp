@@ -2882,6 +2882,7 @@ inline constexpr Translation kZhHant[] = {
     {"Keep current driver cap and stop managing", "保留目前驅動程式限幀並停止接管"},
     {"The restored cap is pending and Reflex cannot currently apply it.", "已還原的驅動程式限幀待重新啟動生效，目前 Reflex 無法套用該上限。"},
     {"Nexus retains the Reflex cap until restart.", "重新啟動前 Nexus 保留 Reflex 限幀。"},
+    {"Defaults to XeSS-FG with game motion and depth, otherwise VFG.", "有遊戲原生運動向量和深度時預設 XeSS-FG，否則優先 VFG。"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -341,6 +341,17 @@ inline presets::Document DefaultsDocument(int target) {
       document.settings[key] = defaults::kListStateMode;
     }
   }
+  if (document.settings.contains("NRIndependentFGBackend")) {
+    auto raw = ReadFgRouteRaw();
+    raw.erase("NRIndependentFGBackend");
+    raw.erase("NRDLSSMFGModel");
+    raw.erase("NRFrameGenerationInput");
+    raw.erase(fg_route_config::AUTO_NATIVE_MD);
+    if (auto_fg_native_md_observed.load(std::memory_order_acquire)) raw[fg_route_config::AUTO_NATIVE_MD] = "1";
+    const auto choice = fg_route_config::Decode(raw, {}, auto_fg_vfg_unavailable.load()).route;
+    document.settings["NRIndependentFGBackend"] = choice.backend;
+    document.settings["NRDLSSMFGModel"] = choice.model;
+  }
   if (profiles::UsesBalancedPageReset(target)) {
     // Resolve the immutable official recipe, never the user's edited Slot.
     document.settings.update(profiles::Template(1, RegisteredProfileDefaults()));
@@ -661,6 +672,16 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
       for (const auto* key : {"NRDLSSMFGMultiplier", "NRDLSSMFGDynamic",
                              "NRDLSSMFGDynamicTarget", "NRDLSSMFGDynamicMaximum"}) fg_changes[key] = {};
     }
+  }
+  if (!restore_fg && builtin_reset && document.settings.contains("NRIndependentFGBackend")) {
+    // Restore recommendation rather than materializing the current numeric
+    // default as a permanent player selection. Preserve actual guide evidence.
+    fg_changes["NRIndependentFGBackend"] = {};
+    fg_changes["NRDLSSMFGModel"] = {};
+    fg_changes[fg_route_config::PENDING_EDIT] = {};
+    fg_changes["NRTemporalGuideEstimation"] = {};
+    fg_changes[fg_route_config::AUTO_NATIVE_MD] = auto_fg_native_md_observed.load(std::memory_order_acquire)
+        ? std::optional<std::string>("1") : std::nullopt;
   }
   std::shared_ptr<FgGroupUndo> fg_history = std::move(confirmed_history);
   if (confirmed_rows) fg_changes.clear();

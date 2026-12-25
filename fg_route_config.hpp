@@ -15,7 +15,7 @@ namespace renodx::addons::dlss5::fg_route_config {
 
 struct Route {
   uint32_t backend = 3;
-  uint32_t model = 1;
+  uint32_t model = 2;
   bool operator==(const Route&) const = default;
 };
 
@@ -51,9 +51,9 @@ struct Intent {
   uint64_t revision = 0;
   LegacyMfgCandidate candidate;
 
-  constexpr bool ImplicitXeSS() const noexcept {
-    return !explicit_route && route.backend == 3 && route.model == 1;
-  }
+  constexpr bool ImplicitRoute() const noexcept { return !explicit_route && route.backend == 3; }
+  constexpr bool ImplicitXeSS() const noexcept { return ImplicitRoute() && route.model == 1; }
+  constexpr bool ImplicitVfg() const noexcept { return ImplicitRoute() && route.model == 2; }
 };
 
 using Raw = std::map<std::string, std::string, std::less<>>;
@@ -65,9 +65,10 @@ struct Key {
   uint32_t groups;
 };
 inline constexpr char PENDING_EDIT[] = "UIPendingFgSelection";
+inline constexpr char AUTO_NATIVE_MD[] = "NRAutoFgNativeMd";
 inline constexpr char XESS_TENSOR_VERSION[] = "NRXeFGTensorCoreConfigVersion";
 inline constexpr std::array keys{
-    Key{PENDING_EDIT, ROUTE},
+    Key{PENDING_EDIT, ROUTE}, Key{AUTO_NATIVE_MD, ROUTE},
     Key{"NRIndependentFG", ROUTE}, Key{"NRFrameGenerationInput", ROUTE}, Key{"NRIndependentFGBackend", ROUTE},
     Key{"NRDLSSMFGModel", ROUTE}, Key{"NRIndependentXeFGStreamline", ROUTE},
     Key{"NRIndependentXeFGFrames", INTEL}, Key{"NRIndependentXeFGDynamic", INTEL},
@@ -184,6 +185,13 @@ inline MfgRatePreference MfgRate(const Raw& raw) {
           .implicit_auto = implicit_auto};
 }
 
+inline bool UsesImplicitXeSSEstimation(const Raw& raw, const Intent& intent, bool vfg_unavailable) {
+  return vfg_unavailable && intent.ImplicitXeSS() && !intent.pending_algorithm
+      && Number(raw, "NRIndependentFG", 1, 2).has_value()
+      && !Number(raw, "NRFrameGenerationInput", 1, 4).has_value()
+      && Number(raw, AUTO_NATIVE_MD, 0, 1) != 1 && !raw.contains("NRTemporalGuideEstimation");
+}
+
 constexpr bool ValidPacing(uint32_t value) { return value == 0 || value == 1 || value == 3; }
 
 // Stamp the precise source settings; an RHI edit invalidates the unfinished
@@ -193,7 +201,7 @@ inline std::string PendingEdit(const Raw& raw, uint32_t algorithm, std::string_v
   std::string stamp = std::to_string(algorithm) + ":" + std::string(owner);
   for (const auto& key : keys) {
     const std::string_view field(key.name);
-    if (field == PENDING_EDIT || field == XESS_TENSOR_VERSION || field == "NRIndependentFG"
+    if (field == PENDING_EDIT || field == AUTO_NATIVE_MD || field == XESS_TENSOR_VERSION || field == "NRIndependentFG"
         || field == "NRIndependentFGFrayxelQuality" || field == "NRIndependentFGFrayxelHudProtection") continue;
     const auto it = raw.find(key.name);
     if (it == raw.end()) { stamp += "|-"; continue; }
@@ -216,7 +224,7 @@ inline bool SupersededPendingEdit(const Raw& raw, std::string_view owner) {
   return stamp != PendingEdit(raw, static_cast<uint32_t>(stamp.front() - '0'), owner);
 }
 
-inline Intent Decode(const Raw& raw, std::string_view owner = {}) {
+inline Intent Decode(const Raw& raw, std::string_view owner = {}, bool vfg_unavailable = false) {
   Intent intent;
   const auto backend = Number(raw, "NRIndependentFGBackend", 0, 3);
   const auto model = Number(raw, "NRDLSSMFGModel", 0, 3);
@@ -225,7 +233,13 @@ inline Intent Decode(const Raw& raw, std::string_view owner = {}) {
     if (saved->second == PendingEdit(raw, algorithm, owner)) intent.pending_algorithm = algorithm;
   }
   intent.explicit_route = backend.has_value() || (!raw.contains("NRIndependentFGBackend") && model.has_value());
-  intent.route = {.backend = backend.value_or(3), .model = model.value_or(1)};
+  // The prior explicit B=3 without M meant XeSS. Only an untouched route
+  // participates in the new per-game recommendation. A chosen native input
+  // cannot use the VFG color-only contract regardless of its current readiness.
+  const bool native = Number(raw, AUTO_NATIVE_MD, 0, 1) == 1
+      || Number(raw, "NRFrameGenerationInput", 1, 4).has_value();
+  const uint32_t preferred = native || vfg_unavailable ? 1u : 2u;
+  intent.route = {.backend = backend.value_or(3), .model = model.value_or(intent.explicit_route ? 1u : preferred)};
   intent.legacy_xefg_streamline = backend == 1 && Number(raw, "NRIndependentXeFGStreamline", 0, 1) == 1;
   if (!intent.legacy_xefg_streamline) return intent;
 

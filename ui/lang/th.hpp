@@ -2880,6 +2880,7 @@ inline constexpr Translation kTh[] = {
     {"Keep current driver cap and stop managing", "เก็บขีดจำกัดไดรเวอร์ปัจจุบันและหยุดจัดการ"},
     {"The restored cap is pending and Reflex cannot currently apply it.", "ขีดจำกัดที่คืนค่ารอเริ่มเกมใหม่ และขณะนี้ Reflex ไม่สามารถใช้ขีดจำกัดนี้ได้"},
     {"Nexus retains the Reflex cap until restart.", "Nexus คงขีดจำกัด Reflex ไว้จนเริ่มเกมใหม่"},
+    {"Defaults to XeSS-FG with game motion and depth, otherwise VFG.", "ค่าเริ่มต้นใช้ XeSS-FG เมื่อมีข้อมูลการเคลื่อนไหวและความลึกจากเกม มิฉะนั้นใช้ VFG"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

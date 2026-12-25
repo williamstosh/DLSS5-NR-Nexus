@@ -181,6 +181,7 @@
 #include "hdr/timing.hpp"
 #include "hdr/truehdr.hpp"
 #include "temporal/native_dlaa_present_vulkan.hpp"
+#include "temporal/vfg_generator_dx12_abi.hpp"
 #include "temporal_guides.hpp"
 #include "temporal/opti_ffx.hpp"
 #include "temporal/media_mf.hpp"
@@ -2684,6 +2685,12 @@ inline std::atomic_uint32_t independent_fg_enabled{0};
 inline std::atomic_uint32_t requested_fg_input{0};
 inline std::atomic_uint32_t native_dlaa_enabled{0};
 inline std::atomic_bool temporal_guide_estimation_enabled{false};
+// Positive evidence is acquired from an actual game/Mod guide submission.
+// The saved hint is for the next startup; it never changes the running writer.
+inline std::atomic_bool auto_fg_native_md_observed{false};
+inline std::atomic_bool auto_fg_native_md_scheduled{false};
+inline std::atomic_bool auto_fg_native_md_preference{false};
+inline std::atomic_bool auto_fg_vfg_unavailable{false};
 
 inline bool TemporalGuideEstimationEnabled() {
   return temporal_guide_estimation_enabled.load(std::memory_order_relaxed);
@@ -2700,7 +2707,8 @@ inline bool EffectiveIndependentFgEnabled() {
   // when the switch was saved with estimation on. Preserve dormant old
   // profiles with no input selection on upgrade.
   return request == ui::independent_fg_panel::kNativeFgRequest
-      || (request != 0 && (TemporalGuideEstimationEnabled() || fg::input::route.Selected() != fg::input::Source::NEXUS));
+      || (request != 0 && (TemporalGuideEstimationEnabled() || auto_fg_native_md_preference.load(std::memory_order_relaxed)
+          || fg::input::route.Selected() != fg::input::Source::NEXUS));
 }
 
 inline bool EffectiveNativeDlaaEnabled() {
@@ -2908,7 +2916,7 @@ inline void RefreshFgMenuRequestLocked() {
   view->raw = fg_route_state.raw;
   fg_route_config::Overlay(&view->raw, view->changes);
   view->intent = fg_route_config::Decode(view->raw, view->raw.contains(fg_route_config::PENDING_EDIT)
-      ? profiles::ExecutableOwner() : std::string_view{});
+      ? profiles::ExecutableOwner() : std::string_view{}, auto_fg_vfg_unavailable.load(std::memory_order_relaxed));
   view->intent.revision = fg_route_state.intent.revision;
   fg_route_state.menu_request = std::move(view);
 }
@@ -3014,6 +3022,24 @@ inline bool QueueFgEdit(fg_route_config::Changes changes, std::function<void(boo
 inline fg_route_config::Raw ReadFgRouteRaw() {
   const std::shared_lock lock(fg_route_state.mutex);
   return fg_route_state.raw;
+}
+
+inline void ScheduleObservedFgDefault() {
+  // A successful native source can arrive after output creation. Save only
+  // the recommendation, on the existing worker, leaving the startup model frozen.
+  if (!auto_fg_native_md_observed.load(std::memory_order_acquire)
+      || auto_fg_native_md_scheduled.exchange(true, std::memory_order_acq_rel)) return;
+  fg_route_config::Raw raw;
+  uint64_t revision;
+  {
+    const std::shared_lock lock(fg_route_state.mutex);
+    if (fg_route_state.intent.explicit_route || fg_route_state.intent.pending_algorithm
+        || fg_route_config::Number(fg_route_state.raw, fg_route_config::AUTO_NATIVE_MD, 0, 1) == 1) return;
+    raw = fg_route_state.raw;
+    revision = fg_route_state.intent.revision;
+  }
+  if (!QueueFgEdit({{fg_route_config::AUTO_NATIVE_MD, "1"}}, {}, std::move(raw), {}, revision))
+    auto_fg_native_md_scheduled.store(false, std::memory_order_release);
 }
 
 inline bool CurrentFgRouteRevision(uint64_t revision) {
@@ -24321,6 +24347,47 @@ inline void ObservePublicStreamlineSr(sl::Feature feature, uint32_t viewport, bo
 // Caller holds runtime_mutex.  Direct NGX and Vulkan use the same exact
 // public-feature/viewport ownership, but an Evaluate before its observer was
 // attached cannot establish that the native handle was used directly.
+inline bool ValidGameMdPair(const NVSDK_NGX_Parameter* parameters, sr::Api api,
+                            const char* motion_key, const char* depth_key) {
+  if (!parameters) return false;
+  if (api == sr::Api::DX12) {
+    auto* motion = GetD3D12Resource(parameters, motion_key);
+    auto* depth = GetD3D12Resource(parameters, depth_key);
+    if (!motion || !depth || motion == depth) return false;
+    const auto a = motion->GetDesc(), b = depth->GetDesc();
+    return a.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && b.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && a.Width > 1 && a.Height > 1 && b.Width > 1 && b.Height > 1;
+  }
+  if (api == sr::Api::DX11) {
+    auto* motion = bridge::GetD3D11Resource(parameters, motion_key);
+    auto* depth = bridge::GetD3D11Resource(parameters, depth_key);
+    if (!motion || !depth || motion == depth) return false;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> a, b;
+    if (FAILED(motion->QueryInterface(IID_PPV_ARGS(&a))) || FAILED(depth->QueryInterface(IID_PPV_ARGS(&b)))) return false;
+    D3D11_TEXTURE2D_DESC ma{}, da{};
+    a->GetDesc(&ma); b->GetDesc(&da);
+    return ma.Width > 1 && ma.Height > 1 && da.Width > 1 && da.Height > 1;
+  }
+  const auto resource = [&](const char* key) -> const NVSDK_NGX_ImageViewInfo_VK* {
+    void* pointer = nullptr;
+    if (NVSDK_NGX_FAILED(parameters->Get(key, &pointer)) || !pointer) return nullptr;
+    const auto* view = static_cast<const NVSDK_NGX_Resource_VK*>(pointer);
+    const auto& image = view->Resource.ImageViewInfo;
+    return view->Type == NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW && image.Image && image.ImageView
+        && image.Width > 1 && image.Height > 1 ? &image : nullptr;
+  };
+  const auto* motion = resource(motion_key);
+  const auto* depth = resource(depth_key);
+  return motion && depth && motion->Image != depth->Image;
+}
+
+inline void ObserveGameMdPair(const NVSDK_NGX_Parameter* parameters, sr::Api api,
+                              const char* motion_key, const char* depth_key) {
+  if (!auto_fg_native_md_observed.load(std::memory_order_relaxed)
+      && ValidGameMdPair(parameters, api, motion_key, depth_key))
+    auto_fg_native_md_observed.store(true, std::memory_order_release);
+}
+
 inline void ObserveNativeGameSrEvaluationLocked(FeatureState* contract, NVSDK_NGX_Feature id,
                                                 const NVSDK_NGX_Parameter* parameters,
                                                 NVSDK_NGX_Result result, bool direct_origin_observable) {
@@ -24351,6 +24418,8 @@ inline void ObserveNativeGameSrEvaluationLocked(FeatureState* contract, NVSDK_NG
       streamline_sr_revision.fetch_add(1, std::memory_order_release);
     }
   }
+  if (NVSDK_NGX_SUCCEED(result) && contract->sr_binding.token && (id == kFeatureDlss || id == kFeatureDlssd))
+    ObserveGameMdPair(parameters, contract->sr_binding.api, NVSDK_NGX_Parameter_MotionVectors, NVSDK_NGX_Parameter_Depth);
   sr::ObserveEvaluation(contract->sr_binding, parameters, result);
 }
 
@@ -27792,6 +27861,8 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
     output_framerate::ObserveNativeEvaluation(native_receipt_output, declared && count < 16 ? count + 1 : 0,
         NVSDK_NGX_SUCCEED(result), SteadyNowNs(), reinterpret_cast<uintptr_t>(handle), native_binding_generation,
         native_original_phase, native_receipt_output != native_output);
+    if (!InsideDirectCall() && NVSDK_NGX_SUCCEED(result) && frame_generation && native_receipt_output)
+      ObserveGameMdPair(parameters, sr::Api::DX12, NVSDK_NGX_DLSSG_Parameter_MVecs, NVSDK_NGX_DLSSG_Parameter_Depth);
   }
   // Item 19: name every terminal.  This compound early-out used to return
   // without counting anything, so an NR-off session's evaluates (7807 in
@@ -28202,6 +28273,8 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
     output_framerate::ObserveNativeEvaluation(native_receipt_output, declared && count < 16 ? count + 1 : 0,
         NVSDK_NGX_SUCCEED(result), SteadyNowNs(), reinterpret_cast<uintptr_t>(handle), native_binding_generation,
         native_original_phase, native_receipt_output != native_output);
+    if (!InsideDirectCall() && NVSDK_NGX_SUCCEED(result) && frame_generation && native_receipt_output)
+      ObserveGameMdPair(parameters, sr::Api::DX12, NVSDK_NGX_DLSSG_Parameter_MVecs, NVSDK_NGX_DLSSG_Parameter_Depth);
   }
   if (InsideDirectCall()) {
     return result;
@@ -39061,7 +39134,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const int pending = storage->GetInt(pending_id,
         intent.pending_algorithm ? static_cast<int>(*intent.pending_algorithm) : -1);
     if (pending >= 0 && pending < static_cast<int>(panel::kAlgorithmLabels.size())) algorithm = static_cast<panel::Algorithm>(pending);
-    ui::RowLabel("FG algorithm");
+    ui::RowLabel("FG algorithm", "Defaults to XeSS-FG with game motion and depth, otherwise VFG.");
     constexpr auto& order = panel::kAlgorithmDisplayOrder;
     constexpr std::array labels{panel::kAlgorithmLabels[static_cast<size_t>(order[0])], panel::kAlgorithmLabels[static_cast<size_t>(order[1])],
                                 panel::kAlgorithmLabels[static_cast<size_t>(order[2])], panel::kAlgorithmLabels[static_cast<size_t>(order[3])],
@@ -39069,6 +39142,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const int current = static_cast<int>(std::ranges::find(order, algorithm) - order.begin());
     const int position = ui::Segmented("##fg_algorithm", labels.data(), static_cast<int>(labels.size()),
         current, nullptr, nullptr, nullptr, !text.modern);
+    if (intent.ImplicitRoute() && auto_fg_vfg_unavailable.load(std::memory_order_relaxed))
+      ui::ItemTooltip("%s", text.Tr("This device does not support NVIDIA VFG."));
     const int clicked = position >= 0 ? static_cast<int>(order[static_cast<size_t>(position)]) : -1;
     // On Vulkan a legacy B=1 looks like FSR, but explicitly selecting FSR saves B=0.
     const bool select_legacy_fsr = clicked == static_cast<int>(panel::Algorithm::FSR)
@@ -42897,6 +42972,7 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
     }
   }
   CompleteDriverSettings();
+  ScheduleObservedFgDefault();
   const bool requested_streamline = routing.route.backend == kDlssMfgEngine;
   auto& driver_manager = ui::driver_settings::state;
   const auto driver_now = GetTickCount64();
@@ -43913,7 +43989,10 @@ inline void LoadConfiguration() {
       }
     }
     fg_route_state.raw = fg_raw;
-    fg_route_state.intent = fg_route_config::Decode(fg_raw, fg_raw.contains(fg_route_config::PENDING_EDIT) ? profiles::ExecutableOwner() : std::string_view{});
+    fg_route_state.intent = fg_route_config::Decode(fg_raw, fg_raw.contains(fg_route_config::PENDING_EDIT) ? profiles::ExecutableOwner() : std::string_view{},
+        auto_fg_vfg_unavailable.load(std::memory_order_relaxed));
+    auto_fg_native_md_preference.store(fg_route_state.intent.ImplicitXeSS()
+        && fg_route_config::Number(fg_raw, fg_route_config::AUTO_NATIVE_MD, 0, 1) == 1, std::memory_order_relaxed);
     fg_route_state.intent.revision = fg_route_state.revision.fetch_add(1, std::memory_order_acq_rel) + 1;
     fg_route_state.delivery.reset();
     fg_route_state.promoted_revision.store(0, std::memory_order_release);
@@ -45204,7 +45283,8 @@ inline void LoadConfiguration() {
       saved_hook_point, defaults::kHookPoint, 0u, 2u, "NRHookPoint");
   present_guides = SanitizeEnumKey(
       saved_present_guides, defaults::kPresentGuides, 0u, 2u, "NRPresentGuides");
-  temporal_guide_estimation_enabled.store(saved_guide_estimation);
+  temporal_guide_estimation_enabled.store(saved_guide_estimation || fg_route_config::UsesImplicitXeSSEstimation(
+      fg_raw, ReadFgRouteIntent(), auto_fg_vfg_unavailable.load(std::memory_order_relaxed)));
   // Both the new SR switch and the native-only FG request must be explicit.
   // A partial numeric parse could otherwise turn a malformed INI into an opt-in.
   const auto load_explicit_setting = [&fg_raw](const Setting* setting) {
@@ -45256,8 +45336,10 @@ inline void LoadConfiguration() {
   }
   const auto startup_intent = ReadFgRouteIntent();
   const auto pending_algorithm = startup_intent.pending_algorithm;
-  auto startup_engine = independent_dxgi_backend.load(std::memory_order_relaxed);
-  auto startup_model = dlss_mfg_model.load(std::memory_order_relaxed);
+  auto startup_engine = startup_intent.route.backend;
+  auto startup_model = startup_intent.route.model;
+  independent_dxgi_backend.store(startup_engine, std::memory_order_relaxed);
+  dlss_mfg_model.store(startup_model, std::memory_order_relaxed);
   if (pending_algorithm) {
     const auto algorithm = static_cast<fg_route_recommendation::Algorithm>(*pending_algorithm);
     const auto demand = fg_route_demand::Read(fg_raw, startup_intent.route, algorithm).demand;

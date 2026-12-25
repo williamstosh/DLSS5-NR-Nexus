@@ -2880,6 +2880,7 @@ inline constexpr Translation kPtBr[] = {
     {"Keep current driver cap and stop managing", "Manter o limite atual do driver e parar o gerenciamento"},
     {"The restored cap is pending and Reflex cannot currently apply it.", "O limite restaurado aguarda a reinicialização e o Reflex não pode aplicá-lo no momento."},
     {"Nexus retains the Reflex cap until restart.", "Nexus mantém o limite do Reflex até reiniciar."},
+    {"Defaults to XeSS-FG with game motion and depth, otherwise VFG.", "Por padrão, XeSS-FG com movimento e profundidade do jogo; caso contrário, VFG."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang
