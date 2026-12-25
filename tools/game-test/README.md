@@ -911,3 +911,14 @@ until exit. If startup never binds a window, an early-launcher exit or empty
 scan cannot release protection before the configured startup deadline.
 
 VFG 输入准备失败时，DEV ETL 中的 `StandaloneVfgModelPackFailure` 输出失败阶段与实际 HRESULT、交付纹理及 packed footprint 的格式和尺寸、队列类型；此事件与物理基础帧的 `StandaloneVfgOutputPrepare` 分开读取。
+
+
+### Frayxel HDR 三相 ROI（DEV）
+
+在已启动的 `NRNexusXeFGGpu` level 5 ETW 采集范围内、固定 Frayxel 3× 和真实 HDR 已稳定后，使用同 PID/创建时间的 `Client`:
+
+```python
+client.frayxel_hdr_roi(capture_id=123456, x=1152, y=832)
+```
+
+每个非零 ID 仅请求一次 64×64 ROI。请求有效期 15 秒，前一请求未退役时拒绝重复请求；arm 成功只表示请求已受理。只接受 HDR10 RGB10A2 或 scRGB FP16、成功非重置且两相完整的实际 SDK 组。借用命令列表按现有资源状态复制 Base/I1/I2 到该 slot 的 readback，恢复资源状态；同一个真实 GPU fence 与退役见证完成并且组被接收才发三条 `FrayxelHdrRoiPlane`。Ordinal 0 是当前原始 SDK 基帧，1/2 是两个 SDK 相位；按 CaptureId/Producer/Epoch/Sequence/FrameId/FenceValue 配对，验证尺寸、Format、ColorSpace、RowBytes 及 Pixels。通过既有 Frayxel 扩展 ETL reader 获取 Binary(hex)。无请求时不做复制或读回，普通构建没有该命令。此证据是驱动排帧前的实际 GPU 资源像素，而不是扫描输出像素；与独立的 host/物理 Present/scan 归约绑定后才可讨论相同组的送显。

@@ -149,6 +149,18 @@ class ClientTests(unittest.TestCase):
                     client.sr_output_marker(action, output_directory=None if status else directory, stage='sr')
         self.assertEqual(len(self.transport.requests), 5)
 
+    def test_frayxel_hdr_roi_arm_is_bounded_and_single_request(self):
+        client = self.client()
+        self.assertTrue(client.frayxel_hdr_roi(capture_id=77, x=1152, y=832)['ok'])
+        request = self.transport.requests[-1]
+        self.assertEqual({k: v for k, v in request.items() if k != 'id'},
+                         dict(op='frayxel_hdr_roi', action='arm', capture_id=77, x=1152, y=832))
+        for capture_id, x, y in [(0, 0, 0), (True, 0, 0), (2**64, 0, 0),
+                                 (1, -1, 0), (1, 0, 2**32), (1, 1.2, 0), (1, 0, False)]:
+            with self.assertRaises(ValueError):
+                client.frayxel_hdr_roi(capture_id=capture_id, x=x, y=y)
+        self.assertEqual(len(self.transport.requests), 1)
+
     def test_sr_marker_origin_requires_a_complete_nonnegative_pixel_pair(self):
         client = self.client()
         args = ['dev_control.py', '--pid', '42', '--process-created', '123', 'sr-output-marker', 'arm',

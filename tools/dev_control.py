@@ -463,6 +463,21 @@ class Client:
             return self._request(request, deadline)
         return self._mutation(request, deadline)
 
+    def frayxel_hdr_roi(self, *, capture_id, x, y, deadline=None):
+        """Arm one 64x64 base + 2 phase HDR ROI on the live Frayxel SDK batch.
+
+        The existing NRNexusXeFGGpu ETW session must already be collecting.
+        A successful arm is not a GPU/readback/physical display receipt.
+        """
+        if type(capture_id) is not int or not 1 <= capture_id <= 2**64-1:
+            raise ValueError('capture_id requires a positive uint64')
+        if any(type(v) is not int or not 0 <= v <= 2**32-1 for v in (x, y)):
+            raise ValueError('x and y require uint32 pixel coordinates')
+        request = dict(id=str(uuid.uuid4()), op='frayxel_hdr_roi', action='arm',
+                       capture_id=capture_id, x=x, y=y)
+        deadline = deadline if deadline is not None else time.monotonic() + self.timeout
+        return self._mutation(request, deadline)
+
     def hdr_roi_capture(self, action, *, roi=None, capture_id=None, deadline=None):
         """Arm or observe a single protected ModelTrace sample of final HDR Present."""
         if action not in ('arm', 'status'):

@@ -1065,13 +1065,14 @@ inline Json Execute(const Json& request) {
     return result;
   }
   const bool consumer_operation = *operation == "fg_consumer_capture";
+  const bool frayxel_roi_operation = *operation == "frayxel_hdr_roi";
   const bool benchmark_operation = *operation == "sr_benchmark";
   const bool handoff_capture_operation = *operation == "present_handoff_capture";
   const bool hdr_roi_operation = *operation == "hdr_roi_capture";
   const bool fg_observation_operation = *operation == "fg_execution_observation";
   const auto fg_observation_action = (fg_observation_operation ? request.value("action", Json(nullptr)) : Json(nullptr));
   const bool compact_operation = marker_operation || sr_marker_operation || consumer_operation || benchmark_operation
-      || handoff_capture_operation || hdr_roi_operation || fg_observation_operation
+      || handoff_capture_operation || hdr_roi_operation || fg_observation_operation || frayxel_roi_operation
 #if defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
       || xefg_operation
 #endif
@@ -1234,6 +1235,33 @@ inline Json Execute(const Json& request) {
   const bool configuration_busy = shutting_down.load() || slider_pending != nullptr || stage_edit::pending || resolution_edit::pending
       || stage_edit_request.setting != nullptr || !resolution_edit_request.empty() || profile_ui::Busy()
       || profile_ui::pending_action != profile_ui::Action::NONE || preset_ui::manager_geometry.was_open;
+  if (frayxel_roi_operation) {
+    response["reason"] = "invalid_frayxel_roi_request";
+    const auto capture = request.find("capture_id"), x = request.find("x"), y = request.find("y");
+    if (request.size() != 6 || request.value("action", Json(nullptr)) != "arm"
+        || capture == request.end() || !capture->is_number_unsigned() || *capture == 0
+        || x == request.end() || !x->is_number_unsigned() || *x > UINT32_MAX
+        || y == request.end() || !y->is_number_unsigned() || *y > UINT32_MAX) return finish();
+    if (configuration_busy) {
+      response["reason"] = "configuration_busy";
+      return finish();
+    }
+    // Never load a backend to satisfy a diagnostic request. Only arm the
+    // existing module that owns the standalone Streamline Frayxel leases.
+    HMODULE backend = nullptr;
+    if (!GetModuleHandleExW(0, L"nexus-temporal.dll", &backend)) {
+      response["reason"] = "temporal_backend_unavailable";
+      return finish();
+    }
+    using ArmFn = bool (*)(uint64_t, uint32_t, uint32_t) noexcept;
+    const auto arm = reinterpret_cast<ArmFn>(GetProcAddress(backend, "NexusTemporalArmFrayxelHdrRoi"));
+    const bool armed = arm && arm(capture->get<uint64_t>(), x->get<uint32_t>(), y->get<uint32_t>());
+    FreeLibrary(backend);
+    response.update({{"ok", armed}, {"status", armed ? "armed" : "rejected"},
+        {"reason", armed ? "waiting_for_complete_hdr_frayxel_batch" : "trace_inactive_or_capture_busy"},
+        {"capture_id", *capture}, {"width", 64}, {"height", 64}});
+    return finish();
+  }
   if (sr_marker_operation) {
     const auto& action = sr_action;
     if (action == "video_capture" || action == "hdr_capture" || action == "hdr_measure") {

@@ -20,6 +20,7 @@
 #include <cstring>
 
 #include "dev_xefg_stage_timing.hpp"
+#include "frayxel_hdr_roi.hpp"
 #endif
 #include "xefg_streamline_provider.hpp"
 
@@ -248,6 +249,7 @@ class Stream {
     active_->auxiliary = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     active_->timing_pending = false;
+    active_->hdr_roi.Clear();
 #endif
     active_->retained.Reset();
     active_ = nullptr;
@@ -284,6 +286,7 @@ class Stream {
     s.value = value;
 #if defined(NR_NEXUS_DEV_CONTROL)
     s.timing_accepted = accepted;
+    s.hdr_roi.accepted = accepted && s.recorded && s.count == roi::PHASES && s.valid == 3;
 #endif
     last_reader_ = submitted;
     last_value_ = value;
@@ -326,6 +329,7 @@ class Stream {
     uint32_t count = 0, valid = 0;
     bool bgra = false, attempted = false, recorded = false, auxiliary = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
+    roi::Capture hdr_roi;
     ComPtr<ID3D12QueryHeap> timing_queries;
     ComPtr<ID3D12Resource> timing_readback;
     uint64_t timing_epoch = 0, timing_sequence = 0, timing_frame_id = 0;
@@ -345,6 +349,7 @@ class Stream {
       base_commands.Detach();
       reader.Detach();
 #if defined(NR_NEXUS_DEV_CONTROL)
+      hdr_roi.Detach();
       timing_queries.Detach();
       timing_readback.Detach();
 #endif
@@ -403,6 +408,7 @@ class Stream {
           }
         }
       }
+      s.hdr_roi.Retire(s.value);
       s.timing_pending = false;
 #endif
       s.reader.Reset();
@@ -653,6 +659,10 @@ class Stream {
       s.timing_height = desc.Height;
       s.timing_format = static_cast<uint32_t>(fmt);
       s.timing_pending = true;
+    }
+    if (count == roi::PHASES && s.valid == 3 && roi::armed.load(std::memory_order_acquire)) {
+      s.hdr_roi.Record(device_.Get(), list, input.current, s.images[0].Get(), s.images[1].Get(),
+                       fmt, space_, reinterpret_cast<uintptr_t>(this), epoch_, seq_, id_, previous_id_);
     }
 #endif
     return true;

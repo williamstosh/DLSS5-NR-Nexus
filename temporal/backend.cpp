@@ -8,6 +8,9 @@
 #include "dx12.hpp"
 #include "fg_dx12.hpp"
 #include "dx11_frontend.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "frayxel_hdr_roi.hpp"
+#endif
 #define NR_NEXUS_TEMPORAL_DXGI_EXPORTS
 #include "../temporal_dxgi.hpp"
 #undef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
@@ -17,6 +20,13 @@ namespace backend = renodx::addons::dlss5::temporal_backend;
 namespace {
 constinit std::atomic<backend::DepthModelInput> depth_model_input{backend::DepthModelInput::ORIGINAL};
 }
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+extern "C" __declspec(dllexport) bool NexusTemporalArmFrayxelHdrRoi(
+    uint64_t capture_id, uint32_t x, uint32_t y) noexcept {
+  return backend::frayxel::roi::Arm(capture_id, x, y);
+}
+#endif
 
 extern "C" __declspec(dllexport) void NexusTemporalSetDepthModelInput(uint32_t input) noexcept {
   if (backend::ValidDepthModelInput(input)) {
