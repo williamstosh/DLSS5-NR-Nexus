@@ -18,7 +18,7 @@
 
 - Reproduced the freeze using the RHI v2.1.0 installation. A patched development build on RTX 5090 D reached the shader-compilation screen, remained responsive for 90 seconds, and completed over 3,000 Neural Rendering evaluations. The targeted automated regression passed. The local player then loaded a save and played normally. The original reporter's RTX 5070 remains to be tested.
 
-- Phantom Blade Zero on RTX 5090 D: XeSS frame generation from native game input with Streamline completed 316 of 316 measured 3× display groups (still and camera motion; 948 displayed frames). The monitor also identifies native DLSS-G and, in Like a Dragon: Infinite Wealth, native FSR 3.0. The latter leaves multiplier and base FPS blank when display-frame roles are unavailable. Native FSR 3.1 and native XeSS-FG identification await real-game validation.
+- Phantom Blade Zero on RTX 5090 D: Nexus XeSS frame generation from native DLSS-G input with Streamline completed 316 of 316 measured 3× display groups (still and camera motion; 948 displayed frames). The monitor also identifies native DLSS-G and, in Like a Dragon: Infinite Wealth, native FSR 3.0. The latter leaves multiplier and base FPS blank when display-frame roles are unavailable. Native FSR 3.1 and native XeSS-FG identification await real-game validation.
 
 ### Contributors
 
@@ -38,7 +38,7 @@
 
 - 使用 RHI 安装 v2.1.0 复现卡死。RTX 5090 D 开发候选进入着色器编译画面，90 秒内保持响应，成功执行超过 3,000 次神经渲染；定向自动化回归已通过。本地玩家随后已读档并正常游玩；反馈者的 RTX 5070 待实机验证。
 
-- 《影之刃零》RTX 5090 D 实测原生 XeSS 补帧经 Streamline 排帧，静止和转镜共 316/316 个完整 3× 送显帧组（948 个显示帧）。 监视器亦已实测识别原生 DLSS-G，以及《如龙8》原生 FSR 3.0；后者无法区分实显帧类型时，倍率和基础帧留空。原生 FSR 3.1 与 XeSS-FG 识别待实机验证。
+- 《影之刃零》RTX 5090 D 实测游戏原生 DLSS-G 输入由 Nexus XeSS-FG 接管，经 Streamline 排帧，静止和转镜共 316/316 个完整 3× 送显帧组（948 个显示帧）。 监视器亦已实测识别原生 DLSS-G，以及《如龙8》原生 FSR 3.0；后者无法区分实显帧类型时，倍率和基础帧留空。原生 FSR 3.1 与 XeSS-FG 识别待实机验证。
 
 ### 贡献者
 

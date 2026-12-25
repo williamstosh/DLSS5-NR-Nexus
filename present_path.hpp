@@ -4979,6 +4979,7 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
   }
   auto output = owner;
   const auto decline = [&]() -> std::optional<NVSDK_NGX_Result> {
+    if (frayxel) { native_game_frayxel::InvalidateReceipt(handle); }
     if (phase == 1) {
       // Once the game takes this source, a cancelled older tail can neither
       // claim this source's later phases nor seed a subsequent XeSS pair.
@@ -5067,10 +5068,12 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
   if (phase == 1) native_game_xefg::BeginGroup(handle, output);
   if (frayxel) {
     if (!IndependentFgEnabledForEngine(kDlssMfgEngine) || fg::input::route.Selected() != fg::input::Source::DLSS_G
-        || fg::xefg::OwnsStream() || !output) return {};
+        || fg::xefg::OwnsStream() || !output) return decline();
     const auto applied = fg::native_options::ReadGameMfgAppliedOptions(output);
-    if (!applied || applied->multiplier < 2 || !applied->history_epoch) return {};
-    return native_game_frayxel::Evaluate(list, handle, parameters, source_identity, output, applied->history_epoch);
+    if (!applied || applied->multiplier < 2 || !applied->history_epoch) return decline();
+    auto result = native_game_frayxel::Evaluate(list, handle, parameters, source_identity, output, applied->history_epoch);
+    if (!result || NVSDK_NGX_FAILED(*result)) { native_game_frayxel::InvalidateReceipt(handle); }
+    return result;
   }
   if (phase == 1 && (!IndependentFgEnabledForEngine(kDlssMfgEngine)
       || fg::input::route.Selected() != fg::input::Source::DLSS_G || fg::xefg::OwnsStream())) return decline();

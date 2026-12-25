@@ -427,6 +427,40 @@ inline int Run() {
             "A mixed submitted/canceled group seals its actual GPU work rather than canceling a submitted SDK slot");
     }
 
+    {
+      namespace frayxel = native::native_game_frayxel;
+      const auto* handle = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xF07C});
+      const renodx::addons::dlss5::output_framerate::OutputIdentity output{
+          .swapchain = 0xF07D, .device = reinterpret_cast<uintptr_t>(
+              renodx::utils::directx::NativeIdentity(gpu.device.Get())), .generation = 4};
+      native::PresentStream stream;
+      stream.application_output = output;
+      native::native_game_xefg::BeginGroup(handle, output);
+      auto& entry = frayxel::sessions[handle];
+      entry = std::make_unique<frayxel::Session>();
+      auto& session = *entry;
+      const auto now = native::SteadyNowNs();
+      frayxel::Group earlier{.output = output, .epoch = 7, .sequence = 20, .real_ordinal = ++session.real_ordinal, .count = 2};
+      session.AdvanceReceipt(earlier.real_ordinal);
+      Check(session.ConfirmReceipt(earlier, now) && frayxel::RecordedMultiplier(stream, 7, now) == 3,
+            "Frayxel publishes actual complete 3x group identity on its output");
+      frayxel::Group next{.output = output, .epoch = 7, .sequence = 20, .real_ordinal = ++session.real_ordinal, .count = 2};
+      session.AdvanceReceipt(next.real_ordinal);
+      // The next phase one was declined; the game now owns its same-rate 3x.
+      // Earlier GPU settlement may still complete, but it is not that model.
+      frayxel::InvalidateReceipt(handle);
+      Check(!session.ConfirmReceipt(earlier, now + 1) && !session.ConfirmReceipt(next, now + 2)
+                && session.confirmed_ns == now && !frayxel::RecordedMultiplier(stream, 7, now + 2),
+            "late complete Frayxel group cannot replace current same-rate native fallback or refresh its timestamp");
+      frayxel::Group resumed{.output = output, .epoch = 7, .sequence = 20, .real_ordinal = ++session.real_ordinal, .count = 2};
+      session.AdvanceReceipt(resumed.real_ordinal);
+      Check(session.ConfirmReceipt(resumed, now + 3) && !session.ConfirmReceipt(earlier, now + 4)
+                && session.confirmed_ns == now + 3 && frayxel::RecordedMultiplier(stream, 7, now + 4) == 3,
+            "the next genuinely completed Frayxel group correctly restores identity even at the same physical sequence");
+      frayxel::sessions.erase(handle);
+      native::native_game_xefg::ReleaseClaims(handle);
+    }
+
     auto backbuffer = gpu.Texture();
     auto hudless = gpu.Texture();
     gpu.Write(backbuffer.Get(), 64);

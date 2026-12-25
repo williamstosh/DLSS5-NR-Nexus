@@ -135,10 +135,34 @@ struct Session {
   uint64_t confirmed_epoch = 0, confirmed_sequence = 0;
   uint32_t confirmed_multiplier = 0;
   int64_t confirmed_ns = 0;
+
+  // The real ordinal is unique even if a repeated phase one shares the
+  // physical Present sequence. Once a new source is selected or declined,
+  // an older pending group may retire its resources but cannot claim it.
+  void AdvanceReceipt(uint64_t ordinal) noexcept {
+    confirmed_sequence = (std::max)(confirmed_sequence, ordinal);
+    confirmed_multiplier = 0;
+  }
+
+  bool ConfirmReceipt(const Group& group, int64_t now) noexcept {
+    if (group.real_ordinal != confirmed_sequence) return false;
+    confirmed_output = group.output;
+    confirmed_epoch = group.epoch;
+    confirmed_multiplier = group.count + 1;
+    confirmed_ns = now;
+    return true;
+  }
 };
 
 inline std::unordered_map<const NVSDK_NGX_Handle*, std::unique_ptr<Session>> sessions;
 inline auto& retiring = *new std::vector<std::unique_ptr<Session>>;
+
+inline void InvalidateReceipt(const NVSDK_NGX_Handle* handle) {
+  if (const auto found = sessions.find(handle); found != sessions.end()) {
+    auto& s = *found->second;
+    s.AdvanceReceipt(s.real_ordinal + 1);
+  }
+}
 
 inline ComPtr<ID3D12CommandQueue> QueueForReceipt(ID3D12Fence* fence, ID3D12Device* device) {
   std::shared_lock lock(queue_completion_mutex);
@@ -181,7 +205,7 @@ inline bool Finish(Session& s, const std::shared_ptr<Group>& group, bool accepte
     if (!s.stream->DiscardUnsubmitted()) return false;
     s.history_region.reset();
     s.history_frame_id = 0;
-    s.confirmed_multiplier = 0;
+    if (group->real_ordinal == s.confirmed_sequence) { s.confirmed_multiplier = 0; }
     return true;
   }
   if (submitted_count == 0) return !group->producing;
@@ -242,12 +266,7 @@ inline bool Finish(Session& s, const std::shared_ptr<Group>& group, bool accepte
       s.history_region.reset();
       s.history_frame_id = 0;
     }
-    if (history_accepted && group->generated) {
-      s.confirmed_output = group->output;
-      s.confirmed_epoch = group->epoch;
-      s.confirmed_sequence = group->sequence;
-      s.confirmed_multiplier = group->count + 1;
-      s.confirmed_ns = SteadyNowNs();
+    if (history_accepted && group->generated && s.ConfirmReceipt(*group, SteadyNowNs())) {
       static std::atomic_bool logged{false};
       if (!logged.exchange(true)) {
         LogPresent(reshade::log::level::info, "original Streamline output: Frayxel recorded all requested phases on the game evaluator");
@@ -362,7 +381,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     group.frame_id = frame_id;
     group.source = source_identity;
     group.count = count;
-    s.confirmed_multiplier = 0;
+    s.AdvanceReceipt(group.real_ordinal);
     if (s.queue && !s.pending && !s.stream) {
       std::filesystem::path assets;
       {
