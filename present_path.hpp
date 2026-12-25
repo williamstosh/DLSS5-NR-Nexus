@@ -4930,18 +4930,23 @@ inline uint64_t PresentColourVersion(PresentStream& stream, const void* backbuff
 #include "game_native_frayxel.hpp"
 
 inline void ObserveNativeGameXeFGCreate(const NVSDK_NGX_Handle* handle, ID3D12GraphicsCommandList* list) {
-  // The game's feature is created before the selected XeSS recorder is first
-  // prepared. Record the real Streamline creator now, not only after an
-  // unrelated Evaluate has already initialized our model.
-  const auto engine = independent_fg_startup_engine.load(std::memory_order_acquire);
-  const auto model = dlss_mfg_startup.load(std::memory_order_acquire).model;
-  const bool external_model = engine == kDlssMfgEngine
-      && (model == 1 || model == ui::independent_fg_panel::kDlssMfgFrayxelModel);
-  if (!external_model || !list || !fg::native_options::LastNativeCreateFromGameMfg()) return;
-  native_game_xefg::CreatedFeature feature;
+  // All genuine outer FG creates are captured before the optional external
+  // recorder is initialized. Provider discovery may still be pending, and
+  // an opaque Create list is not sufficient to query a device.
+  if (!list) {
+    native_game_xefg::CreatedFeature feature;
+    {
+      std::scoped_lock lock(fg::native_options::internal::native_create_mutex);
+      feature.origin = fg::native_options::internal::native_create_origin;
+    }
+    native_game_xefg::created_features.insert_or_assign(handle, std::move(feature));
+    return;
+  }
+  const auto found = native_game_xefg::created_features.find(handle);
+  if (found == native_game_xefg::created_features.end()) return;
+  auto& feature = found->second;
   if (FAILED(list->GetDevice(IID_PPV_ARGS(&feature.device)))) return;
   feature.output = fg::native_options::ActivePresentOutput();
-  native_game_xefg::created_features.insert_or_assign(handle,std::move(feature));
 }
 
 inline void ReleaseNativeGameXeFG(const NVSDK_NGX_Handle* handle) {
@@ -5011,13 +5016,33 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
   if (!output) output = output_framerate::NativeFeatureOutput(reinterpret_cast<uintptr_t>(handle));
   if (const auto feature = native_game_xefg::created_features.find(handle);
       feature != native_game_xefg::created_features.end()) {
-    const auto device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(feature->second.device.Get()));
-    auto bound = feature->second.output;
+    auto& provenance = feature->second;
+    if (!provenance.from_game_streamline) {
+      // The matching provider may only become known when Streamline has
+      // initialized its presenter. Verify the saved, handle-specific Create
+      // stack against that actual provider, once, before using its route.
+      const auto provider = temporal_backend::sl_game::Lookup(temporal_backend::sl_game::GENERATION);
+      const auto identity = provider ? detour_guard::ImageIdentity(provider) : 0;
+      if (identity != 0) {
+        provenance.from_game_streamline = std::any_of(provenance.origin.images.begin(),
+            provenance.origin.images.begin() + provenance.origin.count,
+            [&](const auto& image) { return image.module == provider && image.identity == identity; });
+      }
+    }
+    if (!provenance.device && provenance.from_game_streamline) {
+      list->GetDevice(IID_PPV_ARGS(&provenance.device));
+    }
+    const auto device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(provenance.device.Get()));
+    auto bound = provenance.output;
     if (bound && !output_framerate::NativeSwapchain(bound)) bound = {};
     if (!output && bound) output = bound;
-    if (!output) output = fg::native_options::UniqueControlledGameMfgOutput(device);
-    if (output && (output.device != device || (bound && bound != output))) return decline();
-    if (output) feature->second.output = output;
+    if (!output && provenance.from_game_streamline && device) {
+      output = fg::native_options::UniqueControlledGameMfgOutput(device);
+    }
+    if (output && ((device && output.device != device) || (bound && bound != output))) return decline();
+    if (output) {
+      provenance.output = output;
+    }
   }
   // Only the outer game Evaluate reaches this adapter. The first phase
   // selects the recorder even if this group then falls back to native NGX.
@@ -5034,6 +5059,9 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
                << " worker=" << worker_output.swapchain << '/' << worker_output.generation
                << " selected=" << output.swapchain << '/' << output.generation << " view=" << output.view
                << " created=" << native_game_xefg::created_features.contains(handle);
+      if (const auto it = native_game_xefg::created_features.find(handle); it != native_game_xefg::created_features.end()) {
+        evidence << " origin_ok=" << it->second.from_game_streamline << " origin_images=" << it->second.origin.count;
+      }
       Log(reshade::log::level::info, evidence.str());
     }
   }

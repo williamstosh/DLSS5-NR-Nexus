@@ -24227,6 +24227,7 @@ inline void RegisterCreatedFeatureLocked(const NVSDK_NGX_Handle* handle,
   created_feature_ids[handle] = feature;
   if (feature == NVSDK_NGX_Feature_FrameGeneration) {
     fg::native_options::ObserveNativeFeatureCreated();
+    ObserveNativeGameXeFGCreate(handle, nullptr);
     output_framerate::ReleaseNativeFeature(reinterpret_cast<uintptr_t>(handle));
 #if defined(NR_NEXUS_DEV_CONTROL)
     edit_reuse_native_fg_generation.fetch_add(1, std::memory_order_release);

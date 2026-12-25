@@ -249,8 +249,10 @@ struct Session {
 
 inline std::unordered_map<const NVSDK_NGX_Handle*, std::unique_ptr<Session>> sessions;
 struct CreatedFeature {
+  fg::native_options::internal::NativeCreateOrigin origin;
   ComPtr<ID3D12Device> device;
   output_framerate::OutputIdentity output;
+  bool from_game_streamline = false;
 };
 inline std::unordered_map<const NVSDK_NGX_Handle*, CreatedFeature> created_features;
 // A disconnected owner may leave a replayable recording pinned at unload.
