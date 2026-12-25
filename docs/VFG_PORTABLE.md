@@ -115,6 +115,19 @@ Both runs detected Luma's tone-mapping LUT and recorded VSR processing of FP16 l
 
 FrameView reported zero OS-dropped presents in all four windows. Historical ETW replay independently found zero discarded or unknown-outcome presents for submissions within those same QPC windows (CUDA still/pan N=930/119; DirectML N=1105/205). Submission timing and display timing use different boundaries. In the pan, the observed 3× shortfall was 90/6 generated frames against 140 nominal (CUDA/DirectML), with 23/1 base-only groups. This is reduced delivered generation, not evidence of that many submitted frames being discarded. The available recording does not independently separate ungenerated phases, deliberate fallback and generated-but-never-submitted phases.
 
+### In-game check: Nexus SDR-to-HDR and VFG together
+
+**Stray, RTX 5090D, 4K DX11, built-in RenoFX HDR10 (800 nits / 203-nit paper white), Medium 3×, Streamline; NR, SR and VSR off.** Both arms used the same 51-file DEV candidate and checkpoint; only the requested VFG inference backend changed.
+
+| Phase / backend | Physical FPS | 1% LOW | PCL (ms) | Mean board W | Peak VRAM (MiB) | Complete 3× groups | RenoFX conversions |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Still / CUDA | 116.08 | 95.43 | 50.72 | 222.45 | 14819.9 | 388/388 | +389 |
+| Still / DirectML | 116.08 | 95.32 | 56.75 | 214.00 | 13129.3 | 388/388 | +389 |
+| Pan / CUDA | 116.17 | 75.99 | 66.72 | 217.80 | 14838.3 | 70/70 | +70 |
+| Pan / DirectML | 116.03 | 78.61 | 62.15 | 210.49 | 13132.4 | 69/69 | +70 |
+
+RenoFX logged real SDR input (DXGI color space 0) and HDR10 output (R10G10B10A2, DXGI color space 12); both edges of every measured phase reported active/converted, and the acceptance counter increased. The VFG group counts are physical display events from ETW; PCL is the measured input-to-base latency, and the power/VRAM figures describe the whole board. Both backends displayed about 116 FPS, DirectML lowered board power by about 7–8 W and peak VRAM by about 1.65 GiB, and PCL moved in different directions in the two phases. Combined game/worker CPU samples (100% = one logical core) were 119.82% versus 119.37% still and 117.23% versus 105.07% in the pan. This verifies the built-in SDR-to-HDR and VFG combination on the tested machine, separately from the external Luma HDR case above; it is not a per-frame proof of cable encoding or a universal quality/performance ranking.
+
 ### Vulkan check: BG3
 
 **Baldur's Gate 3, RTX 5090D, 4K Vulkan, two NR passes configured and NR engaged, Medium 3×, Nexus FG input / Streamline output.** Same-condition still results:
@@ -286,6 +299,19 @@ NVIDIA 已验证配置为 RTX 5090D 单卡同适配器（同 LUID）DirectML 推
 | 转镜／DirectML | 203 | 11.47 / 18.94 | 87.46% | 16039 |
 
 四个窗口 FrameView 均报告 OS 丢弃 Present 为 0；对历史 ETW 复播按相同 QPC 提交时间窗口独立计数，丢弃、结果未知的 Present 均为 0（CUDA 静止／转镜 N=930／119；DirectML N=1105／205）。提交与上屏时间窗口边界口径不同。转镜理论请求 140 张生成帧，CUDA／DirectML 实际少显示 90／6 张，分别有 23／1 个纯基础帧组。这是实际生成帧交付减少，不能等同已提交帧被丢弃。现有记录尚不足以独立区分未生成、主动回退以及已生成但未提交的相位。
+
+### 实机对照：Nexus 内建 SDR 转 HDR 与 VFG 组合
+
+**《迷失》Stray，RTX 5090D，4K DX11，内建 RenoFX HDR10（800 nits／纸白 203 nits），中档 3×，Streamline；NR、SR、VSR 关闭。** 两组均使用相同的 51 项 DEV 候选文件与存档场景，仅变更所选 VFG 推理后端。
+
+| 阶段／后端 | 实际上屏 FPS | 1% LOW | PCL（ms） | 平均整卡功耗（W） | 峰值显存（MiB） | 完整 3× 组 | RenoFX 转换次数 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 静止／CUDA | 116.08 | 95.43 | 50.72 | 222.45 | 14819.9 | 388/388 | +389 |
+| 静止／DirectML | 116.08 | 95.32 | 56.75 | 214.00 | 13129.3 | 388/388 | +389 |
+| 转镜／CUDA | 116.17 | 75.99 | 66.72 | 217.80 | 14838.3 | 70/70 | +70 |
+| 转镜／DirectML | 116.03 | 78.61 | 62.15 | 210.49 | 13132.4 | 69/69 | +70 |
+
+RenoFX 实际日志记录 SDR 输入（DXGI 色彩空间 0）与 HDR10 输出（R10G10B10A2，DXGI 色彩空间 12）；各测量阶段起止均报告 active／converted，期间转换成功计数增长。VFG 帧组由 ETW 物理上屏事件确认；PCL 是实测输入至基础帧延迟，功耗和显存为整卡统计。两后端均约 116 FPS，DirectML 本次降低约 7–8 W 功耗、约 1.65 GiB 峰值显存，静止与转镜 PCL 变化方向不同。游戏与 Worker 合计 CPU 样本（单逻辑核=100%）静止 119.82% 对 119.37%，转镜 117.23% 对 105.07%。本次是独立于上述外部 Luma HDR 的内建 SDR 转 HDR 与补帧组合实机确认，未逐帧测量线缆编码或推断普遍画质／性能优劣。
 
 ### Vulkan 实机对照：BG3
 
