@@ -8,6 +8,10 @@ from pathlib import Path
 
 import numpy as np
 from scipy.ndimage import gaussian_filter
+try:
+    import cv2
+except ImportError:
+    cv2 = None
 import torch
 import lpips
 
@@ -37,18 +41,27 @@ def rgb(frame, layout):
     return np.stack([(frame >> bit) & 1023 for bit in (0, 10, 20)], axis=-1).astype(np.float32) / 1023
 
 
-def psnr_ssim(a, b):
+def gaussian_reference(x):
+    return gaussian_filter(x, sigma=(1.5, 1.5, 0), truncate=10/3)
+
+
+def gaussian_fast(x):
+    if cv2 is None:
+        return gaussian_reference(x)
+    return cv2.GaussianBlur(x, (11, 11), 1.5, 1.5, borderType=cv2.BORDER_REFLECT)
+
+
+def psnr_ssim(a, b, blur=gaussian_fast):
     mse = float(np.mean((a - b) ** 2, dtype=np.float64))
     psnr = -10 * math.log10(mse) if mse else math.inf
     # Wang et al.: 11x11 Gaussian, sigma 1.5, K1=.01 K2=.03, valid windows.
-    blur = lambda x: gaussian_filter(x, sigma=(1.5, 1.5, 0), truncate=10/3)
     u, v = blur(a), blur(b)
     s1, s2 = np.maximum(blur(a*a)-u*u, 0), np.maximum(blur(b*b)-v*v, 0)
     cov = blur(a*b) - u*v
     score = (2*u*v + .0001) * (2*cov + .0009) / ((u*u + v*v + .0001)*(s1+s2+.0009))
     if min(a.shape[:2]) < 11:
         raise ValueError("SSIM requires >= 11x11")
-    return psnr, float(score[5:-5, 5:-5].mean(dtype=np.float64)), mse
+    return psnr, float(np.clip(score[5:-5, 5:-5], -1, 1).mean(dtype=np.float64)), mse
 
 
 def display_rgb(code, encoding):
@@ -179,6 +192,8 @@ def main():
     p.add_argument("--scene",required=True);p.add_argument("--variant",required=True)
     a=p.parse_args()
     torch.set_num_threads(min(torch.get_num_threads(),8))
+    if cv2 is not None:
+        cv2.setNumThreads(2)
     net=lpips.LPIPS(net="alex",version="0.1").eval()
     weights={
       "alexnet_imagenet":Path(torch.hub.get_dir())/"checkpoints/alexnet-owt-7be5be79.pth",
@@ -191,7 +206,7 @@ def main():
     rows,excluded=compute(a,net)
     result={"scene":a.scene,"variant":a.variant,"width":a.width,"height":a.height,
       "layout":a.layout,"encoding":a.encoding,"lpips_max_dimension":a.lpips_size,
-      "weights_sha256":weight_hashes,"torch_version":torch.__version__,"lpips_model":"AlexNet/LPIPS v0.1 calibrated",
+      "weights_sha256":weight_hashes,"ssim_backend":f"OpenCV {cv2.__version__}" if cv2 is not None else "SciPy Gaussian","torch_version":torch.__version__,"lpips_model":"AlexNet/LPIPS v0.1 calibrated",
       "input_sha256":{k:sha256(getattr(a,k)) for k in ["source","predictions","csv","timestamps"] if getattr(a,k)},
       "timestamps_verified":bool(a.timestamps),"interval_tolerance":a.interval_tolerance,"excluded_nonuniform_groups":excluded,
       "summary":summary(rows),"per_phase":{str(i):summary([r for r in rows if r["phase_index"]==i]) for i in sorted({r["phase_index"] for r in rows})},"rows":rows}

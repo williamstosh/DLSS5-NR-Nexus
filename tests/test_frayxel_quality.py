@@ -20,6 +20,18 @@ class Metrics(unittest.TestCase):
         p,s,m=quality.psnr_ssim(x,x)
         self.assertEqual(m,0)
         self.assertAlmostEqual(s,1,places=5)
+    @unittest.skipIf(quality.cv2 is None, "optional equivalent OpenCV implementation unavailable")
+    def test_fast_ssim_equivalence(self):
+        rng=np.random.default_rng(451)
+        a=rng.random((96,128,3),dtype=np.float32)
+        flat=np.full_like(a,.3)
+        impulse=flat.copy();impulse[35:37,52:54,:]=1
+        for x,y in [(a,np.roll(a,4,axis=1)),(flat,flat+.0001),(flat,impulse),(a,a)]:
+            fast=quality.psnr_ssim(x,y)
+            ref=quality.psnr_ssim(x,y,quality.gaussian_reference)
+            self.assertEqual(fast[0],ref[0])
+            self.assertEqual(fast[2],ref[2])
+            self.assertAlmostEqual(fast[1],ref[1],places=5)
     def test_hdr_black_and_monotonic(self):
         code=np.stack([np.full((32,32,3),v,np.float32) for v in [0,.2,.4,.8,1]])
         values=[quality.display_rgb(x,"pq").mean() for x in code]
