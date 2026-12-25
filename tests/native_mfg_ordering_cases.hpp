@@ -17,13 +17,56 @@ inline int Run() {
     model_gpu = &gpu;
     {
       using region = native::native_game_xefg::Region;
-      using native::native_game_xefg::UseHudlessColor;
-      Check(!UseHudlessColor(true, false, false),
-            "a HUD-less resource without separate UI data uses composed color in XeSS");
-      Check(UseHudlessColor(true, true, false) && UseHudlessColor(true, false, true),
+      using native::native_game_xefg::ColourMode;
+      using native::native_game_xefg::SelectColourMode;
+      Check(SelectColourMode(true, true, false, false) == ColourMode::ExtractHud,
+            "valid separate B/H without alpha uses Intel UI extraction");
+      Check(SelectColourMode(true, false, false, false) == ColourMode::Composited,
+            "no usable separate HUD-less surface uses composed color in XeSS");
+      Check(SelectColourMode(true, true, true, false) == ColourMode::RecomposeHud
+                && SelectColourMode(true, true, false, true) == ColourMode::RecomposeHud,
             "the exact NGX alpha and captured renderer UI paths remain HUD-less");
-      Check(!UseHudlessColor(false, true, true),
+      Check(SelectColourMode(true, false, true, false) == ColourMode::RecomposeHud,
+            "an exact alpha route with invalid H still requires normal geometry validation");
+      Check(SelectColourMode(false, false, true, true) == ColourMode::Composited,
             "aliased or absent HUD-less resource does not request UI recomposition");
+      using native::native_game_xefg::MatchingGuideExtents;
+      using native::native_game_xefg::ReadRegion;
+      using native::native_game_xefg::FullRegion;
+      const D3D12_RESOURCE_DESC motion{.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=2562,.Height=1441,
+          .DepthOrArraySize=1,.MipLevels=1,.Format=DXGI_FORMAT_R16G16_FLOAT,.SampleDesc={1,0}};
+      auto depth = motion;
+      depth.Width = 2564;
+      depth.Height = 1444;
+      depth.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+      constexpr std::array motion_fields{NVSDK_NGX_DLSSG_Parameter_MVecsSubrectBaseX,
+          NVSDK_NGX_DLSSG_Parameter_MVecsSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_MVecsSubrectWidth,
+          NVSDK_NGX_DLSSG_Parameter_MVecsSubrectHeight};
+      constexpr std::array depth_fields{NVSDK_NGX_DLSSG_Parameter_DepthSubrectBaseX,
+          NVSDK_NGX_DLSSG_Parameter_DepthSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_DepthSubrectWidth,
+          NVSDK_NGX_DLSSG_Parameter_DepthSubrectHeight};
+      renodx::addons::dlss5::bridge::OwnedParameters guides;
+      for (const auto& keys : {motion_fields, depth_fields}) {
+        guides.Set(keys[0],0u); guides.Set(keys[1],0u);
+        guides.Set(keys[2],2562u); guides.Set(keys[3],1441u);
+      }
+      const auto motion_window = ReadRegion(&guides,motion,motion_fields,FullRegion(motion));
+      const auto depth_window = ReadRegion(&guides,depth,depth_fields,FullRegion(depth));
+      Check(motion_window == region{0,0,2562,1441} && depth_window == motion_window
+                && *depth_window != FullRegion(depth) && MatchingGuideExtents(motion_window,depth_window),
+            "identical explicitly tagged M/D grid accepts a padded depth texture");
+      guides.Set(depth_fields[0],2u);
+      guides.Set(depth_fields[1],3u);
+      const auto offset_depth = ReadRegion(&guides,depth,depth_fields,FullRegion(depth));
+      Check(offset_depth == region{2,3,2562,1441} && MatchingGuideExtents(motion_window,offset_depth),
+            "each guide's valid offset is independent, with the same logical extent");
+      Check(MatchingGuideExtents(motion_window,motion_window)
+                && !MatchingGuideExtents(motion_window,std::nullopt)
+                && !MatchingGuideExtents(motion_window,region{0,0,2560,1441}),
+            "matching full guides remain supported; missing or incompatible logical extents remain rejected");
+      guides.Set(depth_fields[0],3u);
+      Check(!ReadRegion(&guides,depth,depth_fields,FullRegion(depth)),
+            "guide region beyond its allocation is still refused");
       const D3D12_RESOURCE_DESC full{.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=3840,.Height=2160,
           .DepthOrArraySize=1,.MipLevels=1,.Format=DXGI_FORMAT_R10G10B10A2_UNORM,.SampleDesc={1,0}};
       auto tight = full;

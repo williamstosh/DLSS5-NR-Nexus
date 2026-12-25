@@ -190,6 +190,15 @@ inline void ObserveSlotCandidatePresent(const output_framerate::OutputIdentity& 
   state.copy = {};
 }
 #endif
+enum class ColourMode { Composited, ExtractHud, RecomposeHud };
+
+inline constexpr ColourMode SelectColourMode(bool distinct_hudless, bool valid_hudless,
+                                              bool has_ui_layer, bool has_renderer_layer) {
+  if (!distinct_hudless) return ColourMode::Composited;
+  if (has_ui_layer || has_renderer_layer) return ColourMode::RecomposeHud;
+  return valid_hudless ? ColourMode::ExtractHud : ColourMode::Composited;
+}
+
 struct Slot {
   recording::Source input;
   std::shared_ptr<submission::RecordingStatus> capture;
@@ -200,7 +209,7 @@ struct Slot {
   std::optional<native_hdr_pair::Profile> renderer_profile;
   std::array<ComPtr<ID3D12DescriptorHeap>, 5> renderer_heaps;
   bool alpha_plane = false;
-  bool hud = false;
+  ColourMode colour_mode = ColourMode::Composited;
 };
 
 struct Session {
@@ -332,9 +341,6 @@ inline void Shutdown() {
 
 using Region = temporal_guides::Rect;
 
-inline constexpr bool UseHudlessColor(bool distinct_hudless, bool has_ui_layer, bool has_renderer_layer) {
-  return distinct_hudless && (has_ui_layer || has_renderer_layer);
-}
 
 inline bool SimpleTexture(const D3D12_RESOURCE_DESC& desc) {
   return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1
@@ -354,6 +360,10 @@ inline std::optional<Region> ReadRegion(const NVSDK_NGX_Parameter* parameters,
   if (window == Region{}) window = fallback;
   if (!SubrectFits(window.x, window.y, window.width, window.height, desc)) return std::nullopt;
   return window;
+}
+
+inline bool MatchingGuideExtents(const std::optional<Region>& motion, const std::optional<Region>& depth) {
+  return motion && depth && motion->width == depth->width && motion->height == depth->height;
 }
 
 inline std::optional<Region> ColourRegion(const NVSDK_NGX_Parameter* parameters,
@@ -807,17 +817,23 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     // NR may already have proved and consumed the game's renderer UI layer.
     // This exact snapshot does not depend on an optional NGX UI parameter.
     const auto* renderer = (distinct_hudless && !alpha && !regional ? prepared.renderer_hud.get() : nullptr);
-    // A HUD-less surface without either UI layer is not enough to reconstruct
-    // the composed image. Feed XeSS the complete game color, as on the ordinary
-    // color path, instead of abandoning native Streamline takeover.
-    const bool hud = UseHudlessColor(distinct_hudless, alpha != nullptr, renderer != nullptr);
-    const auto hudless_window = (hud ? ColourRegion(parameters,game_hudless->GetDesc(),base_desc,*base_window,hudless_fields)
-                                     : base_window);
+    const auto source_hudless_window = (distinct_hudless
+        ? ColourRegion(parameters, game_hudless->GetDesc(), base_desc, *base_window, hudless_fields)
+        : std::nullopt);
+    const bool valid_hudless = source_hudless_window && compatible(game_hudless->GetDesc());
+    // With B and H but no alpha, the Intel recorder can extract UI itself.
+    // Use the same BACKBUFFER_HUDLESS mode as the private Streamline provider.
+    const auto colour_mode = SelectColourMode(distinct_hudless, valid_hudless, alpha != nullptr, renderer != nullptr);
+    const bool hud = colour_mode == ColourMode::RecomposeHud;
+    const bool extract_hud = colour_mode == ColourMode::ExtractHud;
+    const auto hudless_window = (hud ? source_hudless_window : base_window);
     if (distinct_hudless && !hud) {
-      static bool reported = false; // The native recorder's runtime lock owns this state.
-      if (!std::exchange(reported, true)) {
-        LogPresent(reshade::log::level::info,
-            "original Streamline XeSS: no separate UI alpha; using the composed backbuffer as model color");
+      static uint32_t reported = 0;  // Guarded by the native recorder's runtime lock.
+      const uint32_t bit = extract_hud ? 1u : 2u;
+      if ((std::exchange(reported, reported | bit) & bit) == 0) {
+        LogPresent(reshade::log::level::info, extract_hud
+            ? "original Streamline XeSS: using SDK HUD extraction from the backbuffer and HUD-less color"
+            : "original Streamline XeSS: no usable separate UI or HUD-less color; using the composed backbuffer");
       }
     }
     if (renderer != nullptr) {
@@ -865,10 +881,10 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
                                        : std::nullopt);
     const auto depth_window = (depth ? ReadRegion(parameters,depth->GetDesc(),depth_fields,FullRegion(depth->GetDesc()))
                                      : std::nullopt);
-    if (!motion_window || !depth_window || motion_window->width != depth_window->width
-        || motion_window->height != depth_window->height
-        || (!regional && (*motion_window != FullRegion(motion->GetDesc())
-                         || *depth_window != FullRegion(depth->GetDesc())))) {
+    // The guides have their own NGX viewports, independent of color geometry.
+    // Retain each whole mip-zero snapshot and supply its valid offset/extent
+    // to XeSS; alignment padding is not part of either logical guide grid.
+    if (!MatchingGuideExtents(motion_window, depth_window)) {
 #if defined(NR_NEXUS_DEV_CONTROL)
       static bool guide_geometry_reported = false;
       if (!std::exchange(guide_geometry_reported, true)) {
@@ -922,7 +938,8 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     // still cannot serve as both a shader-read snapshot and a UAV destination.
     const std::array inputs{motion, depth, hud ? clean : nullptr, hud ? alpha : nullptr,
                             hud ? original_base : nullptr, hud ? original_clean : nullptr,
-                            renderer ? renderer->scene.Get() : nullptr};
+                            renderer ? renderer->scene.Get() : nullptr,
+                            extract_hud ? game_hudless : nullptr};
     if (SnapshotAliasesCallerOutput(inputs, output_identity, real_identity != base_identity ? real_identity : nullptr)) {
       return reject("caller snapshot aliases writable colour");
     }
@@ -1031,12 +1048,18 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
         if (!snapshot(renderer->scene.Get(),native_renderer::kSnapshotState,6)) return reject("renderer scene snapshot");
         target.renderer_profile = renderer->profile;
       }
+    } else if (extract_hud) {
+      // Both B and H are the actual caller inputs after the pre-FG edit.
+      // Mixing an unedited H with edited B would misclassify NR as UI.
+      if (!snapshot(game_hudless, producer_state, 5, false, std::addressof(*source_hudless_window))) {
+        return reject("SDK HUD-less color snapshot");
+      }
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     timing.hud=timing.Now();
 #endif
     target.capture = submission::ObserveRecording(list);
-    target.hud = hud;
+    target.colour_mode = colour_mode;
     target.alpha_plane = alpha_plane;
     target.input = {};
     const auto describe=[](ID3D12Resource* value) {
@@ -1044,6 +1067,9 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       return recording::Image{value,0,0,static_cast<uint32_t>(desc.Width),desc.Height};
     };
     target.input.color=describe(target.owned[0].Get());
+    if (extract_hud) {
+      target.input.hudless = describe(target.owned[5].Get());
+    }
     target.input.depth={target.owned[1].Get(),depth_window->x,depth_window->y,depth_window->width,depth_window->height};
     target.input.motion={target.owned[2].Get(),motion_window->x,motion_window->y,motion_window->width,motion_window->height};
     target.input.resolution={static_cast<float>(compact.width),static_cast<float>(compact.height)};
@@ -1091,7 +1117,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     s.skip_generation=reset || !s.source_rendered || !enable || !s.paired || !sequence
         || !continuing_output || !continuing_viewport || !s.current->motion_ready
         || !s.previous || !s.previous->motion_ready
-        || s.current->hud != s.previous->hud;
+        || s.current->colour_mode != s.previous->colour_mode;
     s.frame_id = frame_id;
     s.paired=false;
     s.bypass=false;
@@ -1174,8 +1200,10 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   submission::TrackUse(list,&previous);
   std::array<ID3D12Resource*,5> images{};
   for (uint32_t i=0; i<count; ++i) images[i]=s.generated[i].Get();
+  const uint32_t ui_mode = (current.colour_mode == ColourMode::ExtractHud
+      ? static_cast<uint32_t>(XEFG_SWAPCHAIN_UI_MODE_BACKBUFFER_HUDLESS) : 0u);
   if (!s.tensor_adapter.RecordOnBorrowedList(list, [&](ID3D12GraphicsCommandList* target) noexcept {
-        return s.model.Record(target, previous.input, current.input, std::span(images.data(), count), phase - 1);
+        return s.model.Record(target, previous.input, current.input, std::span(images.data(), count), phase - 1, ui_mode);
       }, &s.tensor_recorded_launches)) {
     ExplainAdmission("Intel recording failed at an admitted phase");
     s.invalid=true;
@@ -1199,7 +1227,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     Transition(list, output, read, output_state);
     Transition(list, generated, read, output_state);
     ++s.direct_composites;
-  } else if (current.hud) {
+  } else if (current.colour_mode == ColourMode::RecomposeHud) {
     const NativeFgUiWindow layer{current.owned[4].Get(),compact,current.alpha_plane};
     bool composited_in_place = false;
     const bool copy_composite = regional;
