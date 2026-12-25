@@ -929,8 +929,9 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
   dispatch.destroy_device = reinterpret_cast<PFN_vkDestroyDevice>(hook("vkDestroyDevice"));
   owner->wsi_covered = wsi_covered && dispatch.create_swapchain && dispatch.destroy_swapchain
       && dispatch.get_images && dispatch.acquire && dispatch.present;
-  if (owner->wsi_covered && instance_proc && RequestedVulkanOutput().video
-      && sr::video::RequestedVulkanInputPercent() < 100u) {
+  const bool negotiate_video_extent = requested_output.video && sr::video::RequestedVulkanInputPercent() < 100u;
+  const bool negotiate_mfg_present = requested_output.dxgi && requested_output.hdr && requested_output.mfg;
+  if (owner->wsi_covered && instance_proc && (negotiate_video_extent || negotiate_mfg_present)) {
     VkPhysicalDeviceProperties properties{};
     const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
         instance_proc(instance, "vkGetPhysicalDeviceProperties"));
@@ -938,16 +939,21 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
     if (properties.vendorID == 0x10DE && fg::PinRuntimeCallback()) {
       // ReShade forwards these two instance commands. Use the existing body
       // slots so pointers cached at instance creation keep their lifetime.
-      bool observed = false;
-      const auto capabilities = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
-          InstallNativeWsiEntry("vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
-              reinterpret_cast<void*>(instance_proc(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")), &observed));
-      if (observed) {
-        const auto query2 = instance_proc(instance, "vkGetPhysicalDeviceSurfaceCapabilities2KHR");
-        if (query2) {
+      bool extent_covered = false;
+      PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR capabilities = nullptr;
+      if (negotiate_video_extent) {
+        capabilities = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
+            InstallNativeWsiEntry("vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
+                reinterpret_cast<void*>(instance_proc(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")), &extent_covered));
+      }
+      if (extent_covered || negotiate_mfg_present) {
+        if (const auto query2 = instance_proc(instance, "vkGetPhysicalDeviceSurfaceCapabilities2KHR")) {
+          bool observed = false;
           InstallNativeWsiEntry("vkGetPhysicalDeviceSurfaceCapabilities2KHR", reinterpret_cast<void*>(query2), &observed);
+          owner->negotiate_mfg_present_capabilities = negotiate_mfg_present && observed;
+          extent_covered = extent_covered && observed;
         }
-        if (observed) owner->native_capabilities = capabilities;
+        if (extent_covered) owner->native_capabilities = capabilities;
       }
     }
   }

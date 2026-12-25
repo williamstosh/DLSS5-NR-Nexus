@@ -21,6 +21,7 @@ struct NativeWsiDevice {
   bool sr_worker_available = false;
   bool maintenance5_enabled = false;
   bool present_wait2_covered = false;
+  bool negotiate_mfg_present_capabilities = false;
   std::atomic_bool present_wait2_failed{false};
   bool native_depth_layout_observed = false;
   std::once_flag core_timeline_validation;

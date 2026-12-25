@@ -161,7 +161,47 @@ inline VkResult VKAPI_CALL HookedSurfaceCapabilities2(VkPhysicalDevice physical,
   if (!call) return VK_ERROR_INITIALIZATION_FAILED;
   const auto result = call(physical, info, caps);
   if (result == VK_SUCCESS && info && caps) {
-    GuardHook([&] { OfferVideoExtent(physical, info->surface, &caps->surfaceCapabilities); });
+    GuardHook([&] {
+      OfferVideoExtent(physical, info->surface, &caps->surfaceCapabilities);
+      const auto output = RequestedVulkanOutput();
+      if (!output.dxgi || !output.hdr || !output.mfg || !temporal_callbacks_active.load() || NrYieldsToForeign()
+          || !(caps->surfaceCapabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) return;
+      std::shared_ptr<NativeWsiDevice> owner;
+      {
+        std::shared_lock lock(native_wsi_mutex);
+        for (const auto& [_, candidate] : native_wsi_devices) {
+          if (candidate->dispatch.physical != physical) continue;
+          // This is an instance query, not a VkDevice call. Ambiguous logical
+          // devices or an unobserved WSI dispatch must retain native capabilities.
+          if (owner || !candidate->negotiate_mfg_present_capabilities || !candidate->wsi_covered
+              || !candidate->SupportsDxgi(true, true)
+              || std::ranges::find(candidate->dispatch.enabled_extensions, "VK_KHR_present_id2")
+                  == candidate->dispatch.enabled_extensions.end()) return;
+          owner = candidate;
+        }
+      }
+      if (!owner) return;
+      HWND hwnd = nullptr;
+      {
+        std::lock_guard lock(context_mutex);
+        const auto* entry = FindSurfaceLocked(owner->dispatch.instance, info->surface);
+        if (!entry || !entry->CanOffer(owner)) return;
+        hwnd = entry->window;
+      }
+      DWORD process = 0;
+      if (!hwnd || !GetWindowThreadProcessId(hwnd, &process) || process != GetCurrentProcessId()
+          || GetAncestor(hwnd, GA_ROOTOWNER) != hwnd || (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return;
+      {
+        std::shared_lock lock(temporal_backend::client::modules.mutex);
+        if (!temporal_backend::client::modules.current || !temporal_backend::client::modules.current->create_frontend12) return;
+      }
+      const uint32_t original = temporal::vulkan::NegotiateMfgPresentCapabilities(true, *info, caps);
+      if (original) {
+        Log(reshade::log::level::info, std::format(
+            "Vulkan HDR MFG surface negotiation: native ID2={} WAIT2={}, bridge ID2=false WAIT2=false",
+            (original & 1u) != 0, (original & 2u) != 0));
+      }
+    });
   }
   return result;
 }

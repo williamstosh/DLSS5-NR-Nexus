@@ -137,7 +137,27 @@ void CheckDirectPresentWait() {
   check(vk::DirectPresentId(present) == 55, "read exact matched presentation ID");
   present.swapchainCount = 2;
   check(vk::DirectPresentId(present) == 0, "unpartitioned swapchain group cannot borrow another ID");
-  std::cout << "PASS CPU direct Vulkan ID2 physical presentation ledger and admission\n";
+  VkSurfaceCapabilitiesPresentId2KHR id_caps{.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR,
+      .presentId2Supported = VK_TRUE};
+  VkSurfaceCapabilitiesPresentWait2KHR wait_caps{.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR,
+      .pNext = &id_caps, .presentWait2Supported = VK_TRUE};
+  VkSurfaceCapabilities2KHR caps{.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, .pNext = &wait_caps};
+  VkPhysicalDeviceSurfaceInfo2KHR query{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR};
+  check(vk::NegotiateMfgPresentCapabilities(false, query, &caps) == 0 && id_caps.presentId2Supported
+        && wait_caps.presentWait2Supported, "native and direct HDR capability queries must stay unchanged");
+  query.pNext = &controlled;
+  check(vk::NegotiateMfgPresentCapabilities(true, query, &caps) == 0 && id_caps.presentId2Supported
+        && wait_caps.presentWait2Supported, "application-controlled fullscreen retains its native capability");
+  query.pNext = nullptr;
+  check(vk::NegotiateMfgPresentCapabilities(true, query, &caps) == 3 && !id_caps.presentId2Supported
+        && !wait_caps.presentWait2Supported && caps.pNext == &wait_caps && wait_caps.pNext == &id_caps,
+        "unmapped MFG surface negotiates both optional capabilities before app creation, without touching pNext identity");
+  check(vk::NegotiateMfgPresentCapabilities(true, query, &caps) == 0, "already unsupported capabilities remain false");
+  caps.pNext = &id_caps;
+  id_caps.presentId2Supported = VK_TRUE;
+  check(vk::NegotiateMfgPresentCapabilities(true, query, &caps) == 1 && !id_caps.presentId2Supported,
+        "ID-only query is handled independently of the optional WAIT2 structure");
+  std::cout << "PASS CPU direct Vulkan ID2 physical presentation ledger, admission and MFG surface negotiation\n";
 }
 constexpr D3D12_SUBRESOURCE_FOOTPRINT kD24Plane{DXGI_FORMAT_R32_TYPELESS, 7, 2, 1, 512};
 constexpr NativeGuidePlane kD24Input{.format = DXGI_FORMAT_R24G8_TYPELESS, .extent = {7, 2}, .row_bytes = 512};

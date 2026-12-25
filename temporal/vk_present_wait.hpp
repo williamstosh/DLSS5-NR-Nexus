@@ -159,18 +159,47 @@ class DirectPresentWait {
   bool logged_ = false, disjoint_ = false;
 };
 
+inline bool ApplicationControlsFullscreen(const void* next) noexcept {
+  for (auto* node = static_cast<const VkBaseInStructure*>(next); node; node = node->pNext) {
+    if (node->sType == VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT
+        && reinterpret_cast<const VkSurfaceFullScreenExclusiveInfoEXT*>(node)->fullScreenExclusive
+            == VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT) return true;
+  }
+  return false;
+}
+
+// Report only the negotiated virtual surface's optional limitations. A real
+// native surface or a direct HDR chain retains its original advertised values.
+// The application decides whether to use a regular swapchain without IDs.
+inline uint32_t NegotiateMfgPresentCapabilities(bool bridge_selected, const VkPhysicalDeviceSurfaceInfo2KHR& info,
+                                                VkSurfaceCapabilities2KHR* caps) noexcept {
+  if (!bridge_selected || !caps || ApplicationControlsFullscreen(info.pNext)) return 0;
+  uint32_t original = 0;
+  for (auto* node = static_cast<VkBaseOutStructure*>(caps->pNext); node; node = node->pNext) {
+    if (node->sType == VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR) {
+      auto* id = reinterpret_cast<VkSurfaceCapabilitiesPresentId2KHR*>(node);
+      if (id->presentId2Supported) {
+        original |= 1u;
+      }
+      id->presentId2Supported = VK_FALSE;
+    } else if (node->sType == VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR) {
+      auto* wait = reinterpret_cast<VkSurfaceCapabilitiesPresentWait2KHR*>(node);
+      if (wait->presentWait2Supported) {
+        original |= 2u;
+      }
+      wait->presentWait2Supported = VK_FALSE;
+    }
+  }
+  return original;
+}
+
 inline bool DirectHdrWindowFlags(const VkSwapchainCreateInfoKHR& info) noexcept {
   constexpr VkSwapchainCreateFlagsKHR supported = VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR
       | VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
   if (info.flags & ~supported) return false;
   if ((info.flags & VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR)
       && !(info.flags & VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR)) return false;
-  for (auto* node = static_cast<const VkBaseInStructure*>(info.pNext); node; node = node->pNext) {
-    if (node->sType == VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT
-        && reinterpret_cast<const VkSurfaceFullScreenExclusiveInfoEXT*>(node)->fullScreenExclusive
-            == VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT) return false;
-  }
-  return true;
+  return !ApplicationControlsFullscreen(info.pNext);
 }
 
 inline uint64_t DirectPresentId(const VkPresentInfoKHR& info) noexcept {
