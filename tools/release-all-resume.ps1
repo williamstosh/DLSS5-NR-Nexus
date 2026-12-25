@@ -27,7 +27,7 @@ function Get-ReleaseAllResumeOrigin {
     if ($LASTEXITCODE -ne 0 -or $dirty.Count) { throw 'Partial All resume requires a clean current checkout.' }
     $paths = @(& git --no-optional-locks -C $Repository diff --no-renames --name-only $previous $current)
     if ($LASTEXITCODE -ne 0 -or @($paths | Where-Object {
-        $_ -cnotmatch '^(README\.md|docs/(USER_GUIDE\.md|releases/[^/]+\.md)|tests/[^/]+\.(cpp|hpp)|dlssnr\.hpp|ui/independent_fg_panel\.hpp|ui/lang/zh-(Hans|Hant)\.hpp)$' -and
+        $_ -cnotmatch '^(README\.md|THIRD_PARTY_NOTICES\.md|distribution/NR-Nexus-Quick-Start\.txt|docs/(BUILD\.md|USER_GUIDE\.md|releases/[^/]+\.md)|tests/[^/]+\.(cpp|hpp)|dlssnr\.hpp|ui/independent_fg_panel\.hpp|ui/lang/zh-(Hans|Hant)\.hpp)$' -and
         $_ -cnotin @('tools/release-all-resume.ps1','tools/run-tests.ps1','tools/run-release-preflight.ps1','tools/ci-core.ps1','tools/check-release-experiment-parity.ps1','tools/release-experiment-parity.json',
             'tools/check-execution-policy-dependencies.ps1','tools/presentmon/README.md','tools/presentmon/build.ps1','tools/presentmon/released-collector.lock.json',
             'temporal/dx11_frontend.hpp','tests/test-support.ps1','tools/archive-test-output.ps1','tools/game-test/test-frameview-output.ps1','tools/new-candidate-acceptance-receipt.ps1','tools/package.ps1')
