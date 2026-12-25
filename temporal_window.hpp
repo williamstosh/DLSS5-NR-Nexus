@@ -5290,7 +5290,7 @@ inline HRESULT CreateIndependentDxgiRoute(
       auto filter = use_video ? video::MakeOutput(queue.Get(), sr::Api::DX12) : nullptr;
       auto enhancement = (use_hdr && request->description->SampleDesc.Count == 1
           ? hdr_output::MakeOutput(queue.Get(), sr::Api::DX12, request->window,
-          request->description->Format, window.color_space, use_xefg || dlss_mfg) : nullptr);
+          request->description->Format, window.color_space, use_xefg || dlss_mfg, request->restrict_output) : nullptr);
       if (direct_output && !filter && !enhancement) return decline(Startup::UNSUPPORTED);
       temporal_dxgi::CreateFrontendDx12 create{
           .abi_version = enhancement ? HDR_FRONTEND_ABI_VERSION : filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION,
@@ -5333,7 +5333,7 @@ inline HRESULT CreateIndependentDxgiRoute(
       window.queue = bridge.queue;
       auto filter = use_video ? video::MakeOutput(bridge.queue, sr::Api::DX11) : nullptr;
       auto enhancement = (use_hdr ? hdr_output::MakeOutput(bridge.queue, sr::Api::DX11, request->window,
-          request->description->Format, window.color_space, use_xefg || dlss_mfg) : nullptr);
+          request->description->Format, window.color_space, use_xefg || dlss_mfg, request->restrict_output) : nullptr);
       if (direct_output && !filter && !enhancement) return decline(Startup::UNSUPPORTED);
       CreateFrontendDx11 create{.abi_version = enhancement ? HDR_FRONTEND_ABI_VERSION
                                                           : filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION,

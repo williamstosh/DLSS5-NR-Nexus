@@ -113,7 +113,7 @@ class Output final : public temporal_backend::HdrOutputDx12 {
     if (!frame.commands || !frame.queue || !frame.input || !frame.output || !edit) return E_INVALIDARG;
     const auto input = frame.input->GetDesc();
     const auto prior = latest_;
-    latest_.display = brightness_.Read();
+    latest_.display = brightness_.Read(frame.application, frame.buffer_generation);
     const auto settings = hdr::ReadSettings(latest_.display);
     latest_.peak_source = hdr::ResolvePeak(latest_.display, settings.backend).source;
     latest_.width = static_cast<UINT>(input.Width);
@@ -271,6 +271,7 @@ class Output final : public temporal_backend::HdrOutputDx12 {
 #if defined(NR_NEXUS_DEV_CONTROL)
     video_capture::Retire(this);
 #endif
+    brightness_.Invalidate();
     pass_.RetireBuffers();
     neural_output_.Reset();
     neural_bytes_ = 0;
@@ -338,7 +339,7 @@ class Output final : public temporal_backend::HdrOutputDx12 {
 
 inline ComPtr<Output> MakeOutput(ID3D12CommandQueue* queue, sr::Api api, HWND window,
                                  DXGI_FORMAT application_format, DXGI_COLOR_SPACE_TYPE application_space,
-                                 bool pq_required) noexcept {
+                                 bool pq_required, IDXGIOutput* restrict_output = nullptr) noexcept {
   if (!hdr::Requested()) return {};
   if (application_space != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
       || application_format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
@@ -360,7 +361,9 @@ inline ComPtr<Output> MakeOutput(ID3D12CommandQueue* queue, sr::Api api, HWND wi
 
   ComPtr<IDXGIFactory1> display_factory;
   CreateDXGIFactory1(IID_PPV_ARGS(&display_factory));
-  const auto display = hdr::QueryDisplayBrightness(window, display_factory.Get());
+  const auto initial = hdr::InitialDisplayDescription(hdr::DescribeWindowOutput(window, display_factory.Get()),
+                                                       hdr::DescribeDisplayOutput(restrict_output));
+  const auto display = initial ? hdr::QueryDisplayBrightness(*initial) : hdr::DisplayBrightness{};
   if (!display.hdr_active) {
     Declined(hdr::State::NO_HDR_DISPLAY, "windows_hdr_inactive");
     return {};

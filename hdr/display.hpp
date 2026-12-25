@@ -7,7 +7,9 @@
 #include <wrl/client.h>
 
 #include <cmath>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <vector>
 
@@ -17,33 +19,67 @@ namespace renodx::addons::dlss5::hdr {
 
 using Microsoft::WRL::ComPtr;
 
-// GetDesc1 reports the OS's effective color characteristics (including the
-// active calibration when Windows applies it), not the raw calibration
-// profile or a guarantee of measured panel luminance.
-inline DisplayBrightness QueryDisplayBrightness(HWND window, IDXGIFactory1* factory) noexcept {
-  DisplayBrightness brightness;
-  try {
-    const auto monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
-    brightness.monitor = reinterpret_cast<uintptr_t>(monitor);
-    if (!monitor) return brightness;
-    DXGI_OUTPUT_DESC1 display{};
-    if (factory != nullptr) {
-      for (UINT adapter_index = 0; !display.Monitor; ++adapter_index) {
-        ComPtr<IDXGIAdapter1> adapter;
-        if (FAILED(factory->EnumAdapters1(adapter_index, &adapter))) break;
-        for (UINT index = 0; ; ++index) {
-          ComPtr<IDXGIOutput> candidate;
-          if (FAILED(adapter->EnumOutputs(index, &candidate))) break;
-          ComPtr<IDXGIOutput6> current;
-          DXGI_OUTPUT_DESC1 desc{};
-          if (SUCCEEDED(candidate.As(&current)) && SUCCEEDED(current->GetDesc1(&desc))
-              && desc.AttachedToDesktop && desc.Monitor == monitor) {
-            display = desc;
-            break;
-          }
-        }
-      }
+// The physical swapchain's DXGI output is authoritative after creation.
+// A window-only lookup before creation is provisional and cannot distinguish
+// conflicting output descriptions for the same desktop monitor.
+inline bool SameDisplayDescription(const DXGI_OUTPUT_DESC1& a, const DXGI_OUTPUT_DESC1& b) noexcept {
+  return a.Monitor == b.Monitor && wcscmp(a.DeviceName, b.DeviceName) == 0
+      && a.ColorSpace == b.ColorSpace && a.AttachedToDesktop == b.AttachedToDesktop
+      && a.MaxLuminance == b.MaxLuminance && a.MaxFullFrameLuminance == b.MaxFullFrameLuminance
+      && a.MinLuminance == b.MinLuminance;
+}
+
+inline std::optional<DXGI_OUTPUT_DESC1> DescribeDisplayOutput(IDXGIOutput* output) noexcept {
+  ComPtr<IDXGIOutput6> current;
+  DXGI_OUTPUT_DESC1 desc{};
+  if (!output || FAILED(output->QueryInterface(IID_PPV_ARGS(&current)))
+      || FAILED(current->GetDesc1(&desc)) || !desc.Monitor) return {};
+  return desc;
+}
+
+inline std::optional<DXGI_OUTPUT_DESC1> DescribeWindowOutput(HWND window, IDXGIFactory1* factory) noexcept {
+  const auto monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+  if (!monitor || !factory) return {};
+  std::optional<DXGI_OUTPUT_DESC1> selected;
+  for (UINT adapter_index = 0; ; ++adapter_index) {
+    ComPtr<IDXGIAdapter1> adapter;
+    if (FAILED(factory->EnumAdapters1(adapter_index, &adapter))) break;
+    for (UINT index = 0; ; ++index) {
+      ComPtr<IDXGIOutput> candidate;
+      if (FAILED(adapter->EnumOutputs(index, &candidate))) break;
+      const auto desc = DescribeDisplayOutput(candidate.Get());
+      if (!desc || !desc->AttachedToDesktop || desc->Monitor != monitor) continue;
+      if (selected && !SameDisplayDescription(*selected, *desc)) return {};
+      selected = desc;
     }
+  }
+  return selected;
+}
+
+inline std::optional<DXGI_OUTPUT_DESC1> InitialDisplayDescription(
+    const std::optional<DXGI_OUTPUT_DESC1>& window, const std::optional<DXGI_OUTPUT_DESC1>& restriction) noexcept {
+  // RestrictToOutput is a conditional presentation restriction, not proof
+  // the game is currently scanning out there. Prefer agreement with the
+  // current window, and revalidate when the real swapchain exists.
+  if (restriction && (!window || restriction->Monitor == window->Monitor)) return restriction;
+  return window;
+}
+
+inline ComPtr<IDXGIOutput> SwapchainDisplayOutput(IDXGISwapChain* application) noexcept {
+  if (!application) return {};
+  ComPtr<IDXGIOutput> output;
+  BOOL fullscreen = FALSE;
+  if (SUCCEEDED(application->GetFullscreenState(&fullscreen, &output)) && fullscreen && output) return output;
+  output.Reset();
+  if (FAILED(application->GetContainingOutput(&output))) return {};
+  return output;
+}
+
+// GetDesc1 reports the OS's effective color characteristics (including the
+// active calibration when Windows applies it), not raw measured panel luminance.
+inline DisplayBrightness QueryDisplayBrightness(const DXGI_OUTPUT_DESC1& display) noexcept {
+  DisplayBrightness brightness{.monitor = reinterpret_cast<uintptr_t>(display.Monitor)};
+  try {
     brightness.hdr_active = display.Monitor && (display.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
                                                || display.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
     if (!brightness.hdr_active) return brightness;
@@ -115,64 +151,143 @@ inline DisplayBrightness QueryDisplayBrightness(HWND window, IDXGIFactory1* fact
   return brightness;
 }
 
-// Match the existing dynamic FG display probe's one-second cadence, but
-// query the OS exclusively on a worker after initial swapchain admission.
-// The render path never waits for the worker or the display API.
+inline DisplayBrightness QueryDisplayBrightness(HWND window, IDXGIFactory1* factory) noexcept {
+  const auto display = DescribeWindowOutput(window, factory);
+  return display ? QueryDisplayBrightness(*display) : DisplayBrightness{};
+}
+
+// This belongs to the output's existing Record/generation and RetireBuffers
+// lifecycle. A move or Windows HDR settings change need not recreate buffers,
+// so keep a low-frequency actual-output observation while the output is used.
+// Callback state outlives retirement; no callback join or DXGI display query
+// is needed on the render/resize/destruction thread.
 class BrightnessProbe {
+  struct State {
+    std::atomic_bool pending{false}, rebind{false};
+    std::atomic_uint64_t epoch{0}, version{0};
+    std::mutex mutex;
+    DisplayBrightness sample;
+    std::optional<DXGI_OUTPUT_DESC1> description;
+    ComPtr<IDXGIFactory1> factory;
+    uint64_t refresh_ms = 0, sampled_epoch = 0, published_epoch = 0;
+  };
+
+  struct Request {
+    std::shared_ptr<State> state;
+    HWND window;
+    HMONITOR bound_monitor;
+    ComPtr<IDXGIOutput> output;
+    bool physical;
+    uint64_t epoch;
+  };
+
  public:
-  BrightnessProbe(HWND window, const DisplayBrightness& initial) noexcept
-      : window_(window), cached_(initial), next_ms_(GetTickCount64() + 1000) {}
-  ~BrightnessProbe() {
-    if (work_) {
-      WaitForThreadpoolWorkCallbacks(work_, TRUE);
-      CloseThreadpoolWork(work_);
-    }
+  BrightnessProbe(HWND window, const DisplayBrightness& initial)
+      : window_(window), cached_(initial), state_(std::make_shared<State>()) {}
+
+  void Invalidate() noexcept {
+    state_->epoch.fetch_add(1, std::memory_order_acq_rel);
+    next_ms_ = 0;
+    needs_output_ = true;
   }
-  DisplayBrightness Read() noexcept {
+
+  DisplayBrightness Read(IDXGISwapChain* application = nullptr, uint64_t generation = 0) noexcept {
+    if (application != application_ || generation != generation_) {
+      application_ = application;
+      generation_ = generation;
+      Invalidate();
+    }
+    if (state_->rebind.load(std::memory_order_acquire)
+        && state_->rebind.exchange(false, std::memory_order_acq_rel)) {
+      Invalidate();
+    }
     const auto now = GetTickCount64();
-    if (window_ && now >= next_ms_) {
-      next_ms_ = now + 1000;
-      if (!queued_.exchange(true, std::memory_order_acq_rel)) {
-        if (!work_) {
-          work_ = CreateThreadpoolWork(+[](PTP_CALLBACK_INSTANCE, void* context, PTP_WORK) noexcept {
-            auto* probe = static_cast<BrightnessProbe*>(context);
-            const auto monitor = MonitorFromWindow(probe->window_, MONITOR_DEFAULTTONULL);
-            const bool invalidated = !probe->factory_ || !probe->factory_->IsCurrent();
-            const auto now = GetTickCount64();
-            if (invalidated || monitor != probe->monitor_ || now >= probe->refresh_white_ms_) {
-              if (invalidated) {
-                probe->factory_.Reset();
-                CreateDXGIFactory1(IID_PPV_ARGS(&probe->factory_));
-              }
-              const auto sample = QueryDisplayBrightness(probe->window_, probe->factory_.Get());
-              probe->monitor_ = monitor;
-              // Windows may change the SDR white slider without invalidating
-              // the factory; refresh it infrequently in that case.
-              probe->refresh_white_ms_ = now + 30000;
-              std::unique_lock lock(probe->mutex_);
-              probe->sample_ = sample;
+    if (application && !output_ && now >= next_rebind_ms_) needs_output_ = true;
+    if (needs_output_) {
+      // Existing source/resize generation or the worker's observed display
+      // change. Query the owning physical chain at this boundary only; an
+      // output reference, unlike a swapchain reference, cannot defer replacing
+      // the application's flip chain while the worker is still running.
+      bound_monitor_ = MonitorFromWindow(window_, MONITOR_DEFAULTTONULL);
+      output_ = SwapchainDisplayOutput(application);
+      next_rebind_ms_ = now + 1000;
+      needs_output_ = false;
+    }
+    if (window_ && now >= next_ms_ && !state_->pending.exchange(true, std::memory_order_acq_rel)) {
+      auto* request = new (std::nothrow) Request{
+          .state = state_, .window = window_, .bound_monitor = bound_monitor_,
+          .output = output_, .physical = application != nullptr,
+          .epoch = state_->epoch.load(std::memory_order_acquire)};
+      if (request && TrySubmitThreadpoolCallback(+[](PTP_CALLBACK_INSTANCE, void* context) noexcept {
+            std::unique_ptr<Request> request(static_cast<Request*>(context));
+            auto& state = *request->state;
+            std::optional<DXGI_OUTPUT_DESC1> description;
+            const auto monitor = MonitorFromWindow(request->window, MONITOR_DEFAULTTONULL);
+            const bool changed_window = request->physical && monitor != request->bound_monitor;
+            const bool changed_adapters = state.factory && !state.factory->IsCurrent();
+            if (!state.factory || changed_adapters) {
+              state.factory.Reset();
+              CreateDXGIFactory1(IID_PPV_ARGS(&state.factory));
             }
-            probe->queued_.store(false, std::memory_order_release);
-          }, this, nullptr);
-        }
-        if (work_) SubmitThreadpoolWork(work_);
-        else queued_.store(false, std::memory_order_release);
+            if (request->physical) {
+              description = DescribeDisplayOutput(request->output.Get());
+              // Window moves and adapter topology changes are not necessarily
+              // buffer-generation changes. Rebind at the next owner event.
+              if (changed_window || changed_adapters) {
+                if (request->epoch == state.epoch.load(std::memory_order_acquire)) {
+                  state.rebind.store(true, std::memory_order_release);
+                }
+                state.pending.store(false, std::memory_order_release);
+                return;
+              }
+            } else {
+              description = DescribeWindowOutput(request->window, state.factory.Get());
+            }
+            const auto now = GetTickCount64();
+            const bool changed = bool(description) != bool(state.description)
+                || (description && !SameDisplayDescription(*description, *state.description));
+            if (changed || request->epoch != state.sampled_epoch || now >= state.refresh_ms) {
+              const auto sample = description ? QueryDisplayBrightness(*description) : DisplayBrightness{};
+              if (request->epoch == state.epoch.load(std::memory_order_acquire)) {
+                state.description = description;
+                state.sampled_epoch = request->epoch;
+                state.refresh_ms = now + 30000;
+                std::unique_lock lock(state.mutex);
+                state.sample = sample;
+                state.published_epoch = request->epoch;
+                state.version.fetch_add(1, std::memory_order_release);
+              }
+            }
+            state.pending.store(false, std::memory_order_release);
+          }, request, nullptr)) {
+        next_ms_ = now + 1000;
+      } else {
+        delete request;
+        next_ms_ = now + 1000;
+        state_->pending.store(false, std::memory_order_release);
       }
     }
-    if (std::shared_lock lock(mutex_, std::try_to_lock); lock.owns_lock() && sample_) cached_ = *sample_;
+    const auto version = state_->version.load(std::memory_order_acquire);
+    if (version != version_) {
+      if (std::unique_lock lock(state_->mutex, std::try_to_lock); lock.owns_lock()) {
+        if (state_->published_epoch == state_->epoch.load(std::memory_order_acquire)) {
+          cached_ = state_->sample;
+        }
+        version_ = state_->version.load(std::memory_order_acquire);
+      }
+    }
     return cached_;
   }
+
  private:
   HWND window_ = nullptr;
   DisplayBrightness cached_;
-  uint64_t next_ms_ = 0;
-  PTP_WORK work_ = nullptr;
-  std::atomic_bool queued_{false};
-  std::shared_mutex mutex_;
-  std::optional<DisplayBrightness> sample_;
-  ComPtr<IDXGIFactory1> factory_;
-  HMONITOR monitor_ = nullptr;
-  uint64_t refresh_white_ms_ = 0;
+  std::shared_ptr<State> state_;
+  IDXGISwapChain* application_ = nullptr;  // Identity only, never retained or dereferenced after Record.
+  ComPtr<IDXGIOutput> output_;
+  HMONITOR bound_monitor_ = nullptr;
+  bool needs_output_ = false;
+  uint64_t next_ms_ = 0, next_rebind_ms_ = 0, generation_ = 0, version_ = 0;
 };
 
 }  // namespace renodx::addons::dlss5::hdr
