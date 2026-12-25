@@ -8,6 +8,8 @@
 
 ### Features
 
+- Unified Streamline fixed and native Dynamic MFG FPS limiting: Nexus automatically migrates game-specific driver caps to Reflex, preserves a stricter existing limit, shows persistent restart or external-change status and offers restoration. Newly configured Streamline output defaults to native Auto; existing explicit rates are preserved.
+
 - Added Frayxel-FG frame generation using NVIDIA Streamline: color-only input, Standard/Balanced/Performance profiles, fixed 2×–6× and native Dynamic MFG on compatible devices. The development build uses SDK 0.8.3, including direct processing of compatible typeless D3D12 color textures. RTX 20/30/40 hardware remains to be tested.
 
 
@@ -23,6 +25,8 @@
 - The monitor identifies the actual frame-generation algorithm and output method, including game-native DLSS-G and FSR 3.0 when Nexus frame generation is off.
 
 ### Validation
+
+- Streamline limiter: independent policy and configuration tests and real NVAPI app-profile override/restoration passed; the global driver cap remained unchanged. Integrated game and visual validation of the new policy remains pending.
 
 - SDR-to-HDR preview: real games on RTX 5090 D covered DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. vkQuake ran all three methods without frame generation, and HAnS with Frayxel-FG/Streamline at 3×; AMD Radeon integrated graphics also ran RenoFX and HAnS. Native HDR, PumboAutoHDR PQ and Stray Luma scRGB passed through. In The Bridge Curse, external RenoDX Upgrade + RenoFX provided separate scene and HUD brightness. RHI peak sync and manual override were verified; the final Auto policy follows the actual game display in standalone tests. Cyberpunk 2077 with native 4× DLSS Frame Generation converted every displayed frame from 8-bit SDR to HDR10 with RenoFX and HAnS, unlike the Nexus-managed path that converts base frames before interpolation. TrueHDR fell back in that game; its startup fix has passed standalone tests but game retesting and visual acceptance are pending.
 
@@ -41,6 +45,8 @@
 
 ### 新增功能
 
+- 统一 Streamline 固定与原生动态倍率限帧：Nexus 自动将当前游戏的驱动限帧迁移至 Reflex，保留更低的现有上限，持续显示重启或外部修改状态，提供恢复入口。新配置默认原生自动倍率，保留玩家已有明确设置。
+
 - 新增 Frayxel-FG 补帧算法，使用 NVIDIA Streamline 送显：仅需颜色帧，提供标准、平衡、性能三档，兼容设备可选固定 2×–6× 和原生动态倍率。开发版已集成 SDK 0.8.3，兼容的 D3D12 无类型颜色纹理可直接处理。RTX 20/30/40 系列待实机验证。
 
 
@@ -57,6 +63,8 @@
 - 监视器显示实际使用的补帧算法与送显方式，关闭 Nexus 补帧后仍可识别游戏原生 DLSS-G 和 FSR 3.0。
 
 ### 验证情况
+
+- Streamline 限帧：独立策略、配置测试以及真实 NVAPI 游戏专属配置覆盖与恢复通过，全局驱动限帧未变。新策略的整合实机及视觉验收仍待完成。
 
 - SDR 转 HDR 预览：RTX 5090 D 实机覆盖 DX11 HDR10、DX12 HDR10／scRGB 和 Vulkan HDR10。vkQuake 已验证不补帧时的三种算法，以及 HAnS 搭配 Frayxel-FG／Streamline 的 3×；AMD Radeon 集显也已验证 RenoFX 和 HAnS。游戏原生 HDR、PumboAutoHDR 的 PQ、《迷失》Luma 的 scRGB 已验证直通；《女鬼桥》使用外部 RenoDX Upgrade + RenoFX 可分别调节场景与 HUD 亮度。RHI 峰值同步和手动覆盖已验证；最终自动策略在独立测试中跟随游戏实际显示器。《赛博朋克 2077》原生 DLSS 帧生成 4× 实测 RenoFX、HAnS 对每张送显帧执行 8 位 SDR 转 HDR10；Nexus 自建补帧路径则在插值前转换基础帧。该游戏此前 TrueHDR 回退，启动修正通过独立测试，游戏复验及人工观感待验。
 

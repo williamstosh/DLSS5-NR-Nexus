@@ -11,12 +11,16 @@
 #include <utility>
 
 #include "../driver_game_settings.hpp"
+#include "../streamline_driver_takeover.hpp"
 #include "../temporal/dlss_mfg_live_rate.hpp"
 #include "widgets.hpp"
 
 namespace renodx::addons::dlss5::ui::driver_settings {
 
 namespace drs = driver_game_settings;
+namespace takeover = streamline_driver_takeover;
+inline std::atomic_uint32_t managed_reflex_fps{0};
+inline std::atomic_bool managed_reflex{false};
 struct Operation {
   decltype(&drs::Read) read;
   decltype(&drs::Write) write;
@@ -27,6 +31,9 @@ struct Operation {
   std::atomic_bool done = false;
   std::optional<int32_t> write_status;
   drs::Snapshot snapshot;
+  std::optional<takeover::Request> management;
+  std::filesystem::path journal;
+  takeover::Result management_result;
 
   void ConfirmFpsReadback() noexcept {
     const bool confirmed = drs::HasFpsValue(snapshot);
@@ -49,13 +56,23 @@ struct Operation {
     // Keep the code and DRS session alive even if the overlay is closed or the add-on is unloaded.
     FreeLibraryWhenCallbackReturns(instance, op.module);
     try {
-      if (op.kind) op.write_status = op.write(*op.kind, op.value);
-      op.snapshot = op.read();
+      if (op.management) {
+        op.management_result = takeover::Update(op.journal, *op.management);
+      } else {
+        if (op.kind) op.write_status = op.write(*op.kind, op.value);
+        op.snapshot = op.read();
+      }
     } catch (...) {
       op.snapshot.status = -1;
+      if (op.management) op.management_result = {.status = takeover::Status::FAILED, .error = -1};
       if (op.kind) op.write_status = -1;
     }
-    op.ConfirmFpsReadback();
+    if (op.management) {
+      if (op.management_result.driver_cap != UINT32_MAX || op.management_result.status != takeover::Status::WAITING)
+        drs::saved_limit.store(op.management_result.driver_cap, std::memory_order_release);
+    } else {
+      op.ConfirmFpsReadback();
+    }
     op.done.store(true, std::memory_order_release);
   }
 };
@@ -78,6 +95,46 @@ struct State {
   CapEditor limit;
   bool reflex = false;
   std::shared_ptr<Operation> pending;
+  takeover::Result management;
+  takeover::Action queued_management = takeover::Action::TICK;
+  std::wstring approved_identity;
+  uint64_t last_management_tick = 0;
+  bool last_route_selected = false;
+
+  void QueueManagement(takeover::Action action) {
+    queued_management = action;
+    approved_identity = action == takeover::Action::APPROVE_SHARED ? management.profile_identity : std::wstring{};
+  }
+
+  bool ManagementTickDue(bool selected, uint64_t now) const {
+    if (Busy()) return false;
+    if (queued_management != takeover::Action::TICK || selected != last_route_selected || last_management_tick == 0) return true;
+    return (selected || management.owned || management.restart_required)
+        && now - last_management_tick >= 10000;
+  }
+
+  void StartManagement(const std::filesystem::path& base, takeover::Request request, uint64_t now) {
+    if (pending) return;
+    auto next = std::make_shared<Operation>();
+    request.action = queued_management;
+    request.approved_identity = approved_identity;
+    next->management = std::move(request);
+    next->journal = takeover::JournalPath(base);
+    auto reference = std::make_unique<std::shared_ptr<Operation>>(next);
+    last_management_tick = now;
+    last_route_selected = next->management->route_selected;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&Operation::Run), &next->module)) {
+      if (TrySubmitThreadpoolCallback(Operation::Run, reference.get(), nullptr)) {
+        reference.release();
+        pending = std::move(next);
+        queued_management = takeover::Action::TICK;
+        approved_identity.clear();
+        return;
+      }
+      FreeLibrary(next->module);
+    }
+    management.status = takeover::Status::FAILED;
+  }
 
   bool Busy() const { return pending != nullptr; }
   bool RestoringGlobal() const { return pending && pending->select_global; }
@@ -105,6 +162,14 @@ struct State {
 
   bool Poll() {
     if (!pending || !pending->done.load(std::memory_order_acquire)) return false;
+    if (pending->management) {
+      management = std::move(pending->management_result);
+      if (management.driver_cap != UINT32_MAX) snapshot.fps = management.driver_setting;
+      managed_reflex_fps.store(management.migrated_fps, std::memory_order_relaxed);
+      managed_reflex.store(management.manages_reflex, std::memory_order_release);
+      pending.reset();
+      return false;
+    }
     snapshot = pending->snapshot;
     write_status = pending->write_status;
     if (pending->kind == drs::Kind::FPS_LIMIT && write_status == 0) limit.editing = false;
@@ -114,6 +179,55 @@ struct State {
   }
 };
 inline State state;
+
+inline void DrawManagement(bool selected) {
+  const auto& managed = state.management;
+  if (!selected && !managed.owned && !managed.restart_required) return;
+  using takeover::Status;
+  if (managed.restart_required) {
+    ImGui::TextWrapped("%s", Tr(managed.driver_cap == 0
+        ? "Driver cap is off. Restart the game to apply."
+        : "Driver cap changed. Restart the game to apply."));
+  }
+  const auto* message = [&]() -> const char* {
+    switch (managed.status) {
+      case Status::READY: return Tr("Reflex manages the FPS limit.");
+      case Status::SHARED: return Tr("This driver profile may be shared. Review its applications before taking over.");
+      case Status::UNSUPPORTED_CAP: return Tr("The existing driver cap cannot be migrated to Reflex.");
+      case Status::CONFLICT: return Tr("The driver cap was changed outside Nexus. Review it before taking over again.");
+      case Status::FAILED: return Tr("Automatic FPS limit management could not be completed.");
+      case Status::REFLEX_FAILED: return Tr("Reflex could not apply the migrated cap. The original driver setting was restored.");
+      case Status::DISABLED: return Tr("Automatic driver cap management is off.");
+      case Status::WAITING: return Tr("Waiting for an active Nexus Streamline output.");
+      default: return nullptr;
+    }
+  }();
+  if (message) ImGui::TextWrapped("%s", message);
+  if (managed.status == Status::FAILED && managed.error)
+    ImGui::TextDisabled("DRS: %d", managed.error);
+  if (managed.status == Status::SHARED) {
+    for (const auto& name : managed.applications) {
+      const auto size = WideCharToMultiByte(CP_UTF8, 0, name.data(), static_cast<int>(name.size()), nullptr, 0, nullptr, nullptr);
+      std::string utf8(size, '\0');
+      if (size && WideCharToMultiByte(CP_UTF8, 0, name.data(), static_cast<int>(name.size()), utf8.data(), size, nullptr, nullptr))
+        ImGui::BulletText("%s", utf8.c_str());
+    }
+  }
+  ImGui::BeginDisabled(state.Busy());
+  if (managed.status == Status::SHARED) {
+    if (ImGui::SmallButton(std::format("{}###approve_shared_drs", Tr("Take over this shared profile")).c_str()))
+      state.QueueManagement(takeover::Action::APPROVE_SHARED);
+  } else if (managed.status == Status::DISABLED || managed.status == Status::CONFLICT
+      || managed.status == Status::FAILED || managed.status == Status::REFLEX_FAILED || managed.status == Status::UNSUPPORTED_CAP) {
+    if (selected && ImGui::SmallButton(std::format("{}###takeover_drs", Tr("Enable automatic FPS limit management")).c_str()))
+      state.QueueManagement(takeover::Action::ENABLE);
+  }
+  if (managed.enabled && managed.status != Status::UNKNOWN) {
+    if (ImGui::SmallButton(std::format("{}###restore_drs", Tr("Stop managing and restore driver cap")).c_str()))
+      state.QueueManagement(takeover::Action::DISABLE);
+  }
+  ImGui::EndDisabled();
+}
 
 template <typename Commit>
 inline void DrawCap(CapEditor* editor, const drs::Setting& setting, bool reflex, Commit commit) {
@@ -137,13 +251,15 @@ inline void DrawCap(CapEditor* editor, const drs::Setting& setting, bool reflex,
   const bool known = setting.status == 0 || drs::IsMissing(setting);
   const bool driver_cap = !reflex;
   if (ImGui::BeginCombo("##driver_fps", known ? fps_label.c_str() : Tr("Unknown"), ImGuiComboFlags_HeightLarge)) {
-    ImGui::BeginDisabled(reflex && (state.Busy() || !drs::CanEditFps(state.snapshot)));
-    if (ImGui::Selectable(global_label(state.snapshot.global_fps).c_str(), setting.inherited)) {
-      editor->editing = false;
-      commit(std::nullopt);
+    if (!state.management.manages_reflex) {
+      ImGui::BeginDisabled(reflex && (state.Busy() || !drs::CanEditFps(state.snapshot)));
+      if (ImGui::Selectable(global_label(state.snapshot.global_fps).c_str(), setting.inherited)) {
+        editor->editing = false;
+        commit(std::nullopt);
+      }
+      if (reflex) ItemTooltip("%s", Tr("Global restores the NVIDIA driver setting and switches to driver limiting."));
+      ImGui::EndDisabled();
     }
-    if (reflex) ItemTooltip("%s", Tr("Global restores the NVIDIA driver setting and switches to driver limiting."));
-    ImGui::EndDisabled();
     const bool off = !setting.inherited && fps == 0;
     if (ImGui::Selectable(Tr("Off"), off)) {
       editor->editing = false;
@@ -266,7 +382,7 @@ inline void Draw(bool streamline, std::optional<uint32_t> reflex, DrawMethod dra
         + ImGui::GetFrameHeight() + 2.f * ImGui::GetStyle().FramePadding.x;
     const bool fits = width >= method_width + spacing + 9.f * ImGui::GetFontSize();
     ImGui::SetNextItemWidth(fits ? method_width : width);
-    ImGui::BeginDisabled(state.RestoringGlobal());
+    ImGui::BeginDisabled(state.RestoringGlobal() || state.management.manages_reflex);
     draw_method();
     ImGui::EndDisabled();
     if (fits) {
@@ -277,7 +393,8 @@ inline void Draw(bool streamline, std::optional<uint32_t> reflex, DrawMethod dra
     }
   }
   const auto effective = (reflex ? drs::Setting{.value = *reflex, .inherited = false, .status = 0} : snapshot.fps);
-  ImGui::BeginDisabled((!apply_reflex && (!fps_ok || state.Busy())) || state.RestoringGlobal());
+  ImGui::BeginDisabled((!apply_reflex && (!fps_ok || state.Busy())) || state.RestoringGlobal()
+      || (state.management.enabled && streamline && !state.management.manages_reflex));
   DrawCap(&state.limit, effective, apply_reflex, [&](std::optional<uint32_t> fps) {
     if (apply_reflex) {
       if (fps) {

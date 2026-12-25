@@ -22,4 +22,11 @@ if ($NativeWrite) {
 } else {
     Invoke-TestProcess $executable $OutputDirectory 'driver-settings'
 }
+$policySource = Join-Path $SourceRoot 'tests/streamline_driver_takeover_tests.cpp'
+$policyExe = Join-Path $OutputDirectory 'streamline-driver-takeover-tests.exe'
+$policyObj = Join-Path $OutputDirectory 'takeover-tests.obj'
+Register-TestCompilerOutput -Directory $OutputDirectory -ObjectPath $policyObj -ExecutablePath $policyExe
+& cl.exe /nologo /std:c++20 /EHsc /W4 /O2 /MT /utf-8 /DNOMINMAX /DWIN32_LEAN_AND_MEAN $policySource "/Fo$policyObj" "/Fe$policyExe" *> (Join-Path $OutputDirectory 'takeover-compile.log')
+if ($LASTEXITCODE -ne 0) { throw "Streamline takeover policy test build failed: $OutputDirectory/takeover-compile.log" }
+Invoke-TestProcess $policyExe $OutputDirectory 'streamline-driver-takeover'
 Complete-TestOutput $OutputDirectory -Outcome Passed

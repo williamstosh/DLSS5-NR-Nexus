@@ -393,7 +393,7 @@ constexpr const char* EngineLabel(Engine engine) {
   switch (engine) {
     case Engine::AMD_FSR: return "AMD FSR";
     case Engine::INTEL_XEFG: return "Intel XeSS-FG";
-    case Engine::NVIDIA_DLSS_MFG: return "NVIDIA DLSS MFG";
+    case Engine::NVIDIA_DLSS_MFG: return "NVIDIA Streamline";
     case Engine::NVIDIA_VFG: return "NVIDIA VFG";
   }
   return "Unconfirmed";
@@ -401,10 +401,10 @@ constexpr const char* EngineLabel(Engine engine) {
 
 constexpr const char* OwnerLabel(Owner owner) {
   switch (owner) {
-    case Owner::NEXUS_UNKNOWN: return NR_NEXUS_NAME " independent FG";
+    case Owner::NEXUS_UNKNOWN: return NR_NEXUS_NAME " frame generation";
     case Owner::NEXUS_FSR: return NR_NEXUS_NAME " · AMD FSR";
     case Owner::NEXUS_XEFG: return NR_NEXUS_NAME " · Intel XeSS-FG";
-    case Owner::NEXUS_DLSS_MFG: return NR_NEXUS_NAME " · NVIDIA DLSS MFG";
+    case Owner::NEXUS_DLSS_MFG: return NR_NEXUS_NAME " · Streamline";
     case Owner::NEXUS_VFG: return NR_NEXUS_NAME " · NVIDIA VFG";
     case Owner::OPTI_XEFG: return "OptiScaler · XeFG";
     case Owner::GAME: return "Game frame generation";

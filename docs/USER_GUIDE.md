@@ -228,10 +228,14 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 **Automatic V-Sync**. With **NVIDIA Streamline** output, **Driver V-Sync** shows **On by default** for the driver’s **App controlled** setting. When Streamline supports V-Sync, Nexus enables it even if it’s off in the game. Choose **Force off** and restart the game to disable it. Driver overrides take priority. Opening this page leaves the profile unchanged.
 
-**Streamline FPS limit**. With **NVIDIA Streamline** output for DLSS-G, XeSS-FG, NVIDIA VFG or the Frayxel-FG preview, choose **NVIDIA Reflex** (default) or **NVIDIA driver** and set the limit in the same row. It applies to fixed and dynamic modes. The extra limit starts **Off**. With V-Sync and G-SYNC both active, Reflex normally caps slightly below refresh (about 116 FPS at 120 Hz); no manual cap is needed. Use a VRR preset or enter **20–1000 FPS** under **Custom**, then choose **Apply** or **Cancel**.
+**Streamline FPS limit.** V-Sync and G-SYNC together let Reflex cap just below the display refresh rate (about 116 FPS at 120 Hz). For a different cap, use a VRR preset or **Custom** (20–1000 FPS). Fixed and dynamic multipliers share the same limiter.
 
-- **Reflex** uses the existing game or Nexus wait. You can change the limit during play. A stricter game or startup driver limit still applies. **Off** removes the selected cap and leaves Reflex latency control available.
-- **NVIDIA driver** saves a per-game limit. **Global** switches to driver limiting and clears the game override. NVIDIA’s game default can take precedence over the global value. A driver limit active at launch can persist until restart. Reflex can apply a tighter limit in the meantime. Check the startup limit shown in the menu before adding another cap.
+| Version | How to manage the cap |
+| --- | --- |
+| Development preview | Nexus automatically migrates this game's driver cap to Reflex when Nexus Streamline output is active, preserving the tighter existing limit. Restart if the page says the saved driver cap has changed. If another app later changes the profile, Nexus asks you to review it before taking over again. Shared profiles require confirmation. Choose **Stop managing and restore driver cap** before uninstalling or to return to manual driver controls. |
+| v2.1.0 | Choose **NVIDIA Reflex** (default) or **NVIDIA driver**. To clear an active driver cap, choose **Turn off the driver limit** and restart. |
+
+**Off** removes the extra Reflex cap; automatic VRR limiting and latency control remain available. When automatic management is stopped, **Global** restores the game's inherited driver cap. A stricter game or startup limit still applies until it changes or the game restarts.
 
 **Menus and pre-rendered cutscenes.** Nexus independent frame generation can also work in these scenes when estimated optical flow can use the frames the game presents. This was observed in Mafia: Definitive Edition. Open the runtime monitor to check whether frame generation is active in your scene.
 
@@ -265,14 +269,14 @@ Output is **NVIDIA Streamline**. A compatible game-owned DLSS-G input keeps its 
 
 **Testing on your GPU?** Note the game/API, GPU and driver, input, fixed rate or Dynamic cap, and the displayed rate and base FPS in the same scene. If possible, attach the Nexus diagnostic report plus a short FrameView capture while standing still and turning the camera.
 
-**Dynamic MFG**. With **NVIDIA Streamline** output on a compatible device, select **Dynamic** under **FG multiplier**. Streamline and a compatible NVIDIA driver select the rate for DLSS-G, XeSS-FG, NVIDIA VFG and the Frayxel-FG preview. Switch back to a fixed rate during play where supported. See the [v2.0.0 switch and latency measurements](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-en).
+**Dynamic MFG.** With **NVIDIA Streamline** output on a compatible device, select **Dynamic** in v2.1.0 or **Auto** in the development preview under **FG multiplier**. New preview configurations default to Auto (native Dynamic MFG, automatic target and ceiling); existing fixed or explicitly chosen rates are preserved. Streamline and the driver choose the rate for DLSS-G, XeSS-FG, NVIDIA VFG and Frayxel-FG. Switch back to a fixed rate during play where supported. See the [v2.0.0 switch and latency measurements](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-en).
 
 - **Dynamic MFG** targets the current display’s refresh rate by default. You can set a different target in the NVIDIA app or RHI. With V-Sync active, Streamline ignores a custom target and aims near the refresh rate. The FPS limit controls the output ceiling separately.
 - **Dynamic MFG maximum** can request a lower ceiling where supported. The driver may deliver base frames alone. When you switch, a few groups can exceed the new maximum. Some Vulkan games read the maximum only at startup. Restart the game if the new value does not take effect.
 - The runtime monitor prefers an attributable complete displayed frame group; when unavailable, it can report the last confirmed driver-submitted group with its source. The tooltip identifies the source, including Streamline when used. **View this window's FG diagnostics** can show both counts; the top-level **Diagnostics** page shows the current group's model and pending status. The driver finishes asynchronously, so the counts can refer to adjacent groups. **Base frame only** means 1×. The display can still drop frames.
-- A driver override from NVIDIA App or RHI can remain active over a fixed choice. Clear that override and restart to return control to Nexus. If native dynamic mode is unavailable, Nexus uses the saved fixed rate.
+- A driver override from NVIDIA App or RHI can remain active over a fixed choice. Clear that override and restart to return control to Nexus. If Auto is the unset default and native Dynamic is unavailable, Nexus selects a compatible fixed rate in the same output, usually 3× or 2×; an explicitly selected rate remains saved.
 
-With G-SYNC and V-Sync active, Reflex can keep output just below the refresh rate, about 116 FPS on a 120 Hz display. Start with the extra limit **Off**. In Dynamic MFG, Nexus defers to automatic VRR limiting when you select the matching Reflex preset. A lower limit or a startup driver cap can hold the multiplier at **1×** below your target. Check the top-level **Diagnostics** page for a 1× limit warning or Reflex limit refusal, and check **Current limit setting** on the frame generation page. To remove a saved driver cap, choose **Turn off the driver limit** there and restart the game.
+In Dynamic MFG, the matching Reflex preset yields to automatic VRR limiting. A lower requested cap can hold the multiplier at 1× below your target. Check **Current limit setting** and the persistent driver-management status on the frame generation page; the top-level **Diagnostics** page shows the current multiplier and any Reflex limit refusal.
 
 With V-Sync on and VRR off, displayed FPS can follow the refresh rate even with a lower Reflex limit. Compare **Current limit setting** with **Displayed output FPS**.
 
@@ -1204,10 +1208,14 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 **自动垂直同步**。使用 **NVIDIA Streamline** 输出时，驱动的**由应用程序控制**在**驱动垂直同步**中显示为**默认开启**。只要 Streamline 支持，游戏内关掉垂直同步后 Nexus 也会请求开启。要关闭，请选**强制关闭**并重启游戏。驱动强制设置优先。仅打开此页面不会改写驱动配置。
 
-**Streamline 帧率上限**。DLSS-G、XeSS-FG、NVIDIA VFG 或 Frayxel-FG 开发版 选择 **NVIDIA Streamline** 输出后，在同一行选择 **NVIDIA Reflex**（默认）或 **NVIDIA 驱动**并设置上限。固定倍率和动态倍率共用这项设置。额外限帧默认**关闭**。垂直同步与 G-SYNC 同时生效时，Reflex 自动限至略低于刷新率（如 120 Hz 约 116 FPS），无需手动限帧。可选择 VRR 预设，或在**自定义**中输入 **20–1000 FPS**，再选**应用**或**取消**。
+**Streamline 帧率上限。** 垂直同步与 G-SYNC 同时生效时，Reflex 自动限至略低于刷新率（如 120 Hz 约 116 FPS）。需要其他上限时，选择 VRR 预设或**自定义**（20–1000 FPS）。固定倍率和动态倍率共用限帧方式。
 
-- **Reflex** 复用游戏或 Nexus 已有的等待时机，支持在游戏中调整上限。游戏自身或启动时已生效的驱动上限更低时，仍受其限制。**关闭**只撤销所选的上限，Reflex 仍可降低延迟。
-- **NVIDIA 驱动**将限帧值写入游戏配置。选**继承全局**会切到驱动限帧并清除该游戏的覆盖值，NVIDIA 对该游戏的默认设置可能优先于全局值。启动时已生效的驱动限帧可能保持到重启。调低上限时，Reflex 可以在重启前临时执行更低的上限。请先核对菜单中的启动上限，避免叠加限帧。
+| 版本 | 限帧操作 |
+| --- | --- |
+| 开发预览 | Nexus 的 Streamline 输出生效后，自动将当前游戏的驱动限帧迁移至 Reflex，保留较低的现有上限。补帧页提示驱动限帧已变更时，重启游戏生效。其他程序后来更改驱动配置时，先确认再重新接管；共享配置需要确认。卸载前或需要返回手动驱动设置时，选**停止接管并恢复驱动限帧**。 |
+| v2.1.0 | 选择 **NVIDIA Reflex**（默认）或 **NVIDIA 驱动**。要移除现有驱动限帧，选**关闭驱动限帧**并重启。 |
+
+**关闭**只撤销 Reflex 额外上限，自动 VRR 限帧和低延迟功能仍可用。退出自动接管后，**继承全局**恢复驱动继承。游戏自身或启动时已有的较低上限，仍持续到设置变更或重启。
 
 **菜单和预渲染过场。** 在兼容的呈现路径中，独立补帧可用估算光流处理菜单和预渲染过场。《Mafia: Definitive Edition》的菜单和预渲染过场已实测可补帧；可打开运行监视器查看当前场景的补帧状态。
 
@@ -1241,14 +1249,14 @@ VFG 不需要光流或深度估算，两种输出方式共用 VFG 画质选项�
 
 **想反馈实测结果？** 请写明游戏与 API、显卡和驱动、补帧输入、固定倍率或动态上限，以及同场景的实显帧率和基础帧率。方便的话，附上 Nexus 诊断报告和一小段先静止、再转镜的 FrameView 记录。
 
-**动态多帧生成**。在兼容的设备上使用 **NVIDIA Streamline** 输出时，在**补帧倍率**中选**动态**。Streamline 与兼容的 NVIDIA 驱动会为 DLSS-G、XeSS-FG、NVIDIA VFG 和 Frayxel-FG 开发版 选择倍率。受支持的路径可在游戏中切回固定档。参见 [v2.0.0 切档及延迟实测](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-zh)。
+**动态多帧生成。** 使用兼容设备的 **NVIDIA Streamline** 输出时，v2.1.0 在**补帧倍率**中选择**动态**，开发预览中选择**自动**。开发版新配置默认使用原生动态倍率、自动目标及自动上限，原固定档和玩家明确设置会保留。Streamline 和驱动为 DLSS-G、XeSS-FG、NVIDIA VFG、Frayxel-FG 选档。支持的路径可在游戏中切回固定档。参见 [v2.0.0 切档及延迟实测](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.0.0#user-content-nr-nexus-v2.0.0-zh)。
 
 - **动态多帧生成**默认以当前显示器刷新率为目标。可在 NVIDIA App 或 RHI 中另设目标。垂直同步生效时，Streamline 会忽略自定义动态目标，改用接近刷新率的目标。帧率上限单独限制输出。
 - **动态多帧生成倍率上限**可在支持时收紧最高倍率。驱动可以只送出基础帧。切换时，少数组可能短暂超过新上限。部分 Vulkan 游戏只在启动时读取上限，调整后若未生效，请重启游戏。
 - 监视器优先显示可归属的实测完整显示帧组；缺少实显帧组时，也可报告最近确认的驱动提交帧组，并标明数据来源。提示会标明读数来源，包括回退到 Streamline 的情况。**查看本窗补帧诊断**可同时显示两种读数；顶级**诊断**页显示当前帧组的模型及待确认状态。驱动异步提交，两者可能相隔一组。**仅基础帧**即 1×。提交后，显示环节仍可能丢帧。
-- NVIDIA App 或 RHI 的驱动覆盖在选回固定档后仍可能生效。要交回 Nexus 控制，请清除该覆盖并重启游戏。原生动态不可用时沿用已保存的固定档。
+- NVIDIA App 或 RHI 的驱动覆盖在选回固定档后仍可能生效。要交回 Nexus 控制，请清除该覆盖并重启游戏。开发版默认自动且原生动态不支持时，采用同一输出的兼容固定档（通常3×或2×）；玩家明确选择的倍率意图会保留。
 
-G-SYNC 和垂直同步同时生效时，Reflex 可将帧率保持在略低于刷新率的位置，例如 120 Hz 屏幕约为 116 FPS。建议先**关闭**额外限帧。使用动态倍率时，若选择了匹配当前屏幕的 Reflex 预设，Nexus 会交给 VRR 自动限帧。更低的上限或启动时已有的驱动限帧可能使倍率停在 **1×**，达不到目标帧率。请在顶级**诊断**页查看 1× 限帧警告或 Reflex 限帧被拒绝的提示，并在补帧页查看**本局限帧设置**。如需移除已有的驱动上限，在补帧页选**关闭驱动限帧**并重启游戏。
+使用动态倍率时，匹配屏幕的 Reflex 预设会交给 VRR 自动限帧。更低的上限可能使倍率停在 1×，达不到目标帧率。请查看补帧页的**本局限帧设置**与持续显示的驱动接管状态；顶级**诊断**页显示实际倍率及 Reflex 限帧被拒绝的提示。
 
 开启垂直同步但未启用 VRR 时，即使 Reflex 设了更低的上限，实际帧率仍可能跟随刷新率。请对照**本局限帧设置**和**输出实显帧率**。
 

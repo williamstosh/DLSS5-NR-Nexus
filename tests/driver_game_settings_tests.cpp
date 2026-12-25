@@ -120,10 +120,27 @@ bool Exercise(settings::Snapshot baseline) {
   if (on.app_count != 1 || !Match(on.vsync, settings::kVsyncOn, false)
       || !Match(on.fps, baseline.fps.value, true)) return false;
 
+  const auto inherited_original = settings::ReadFpsProfile();
+  const auto inherited_off = settings::WriteFpsProfile(inherited_original, 0);
+  if (inherited_off.status != 0 || !Match(inherited_off.current.fps, 0, false)) return false;
+  const auto inherited_back = settings::WriteFpsProfile(inherited_off.current, std::nullopt);
+  std::printf("managed inherited restore=%d\n", inherited_back.status);
+  if (inherited_back.status != 0 || !Match(inherited_back.current.fps, baseline.fps.value, true)) return false;
+
   if (!CheckWrite(settings::Kind::FPS_LIMIT, 116, "fps-116")) return false;
   const auto capped = settings::Read();
   Print("116", capped);
   if (!Match(capped.fps, 116, false) || !Match(capped.vsync, settings::kVsyncOn, false)) return false;
+
+  const auto managed_original = settings::ReadFpsProfile();
+  if (managed_original.status != 0 || !managed_original.registered || !managed_original.game_only
+      || managed_original.applications.size() != 1 || !Match(managed_original.fps, 116, false)) return false;
+  const auto off = settings::WriteFpsProfile(managed_original, 0);
+  std::printf("managed app Off=%d identity=%d\n", off.status, settings::SameFpsProfile(managed_original, off.current));
+  if (off.status != 0 || !Match(off.current.fps, 0, false)
+      || settings::WriteFpsProfile(managed_original, 75).status == 0) return false;
+  const auto restored_116 = settings::WriteFpsProfile(off.current, 116);
+  if (restored_116.status != 0 || !Match(restored_116.current.fps, 116, false)) return false;
 
   if (!CheckWrite(settings::Kind::FPS_LIMIT, 116, "fps-116-reselected")
       || !Match(settings::Read().fps, 116, false)) return false;

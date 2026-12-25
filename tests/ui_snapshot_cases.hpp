@@ -1989,6 +1989,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       wait_for_driver();
     };
     if (fg_vfg_snapshot || fg_dlss_mfg_snapshot) {
+      // The manual driver menu fixture represents an explicit opt-out of the
+      // automatic Streamline driver cap policy.
+      ui::driver_settings::state.management.enabled = false;
+      ui::driver_settings::state.management.status = renodx::addons::dlss5::streamline_driver_takeover::Status::DISABLED;
       toggle_window_details(true);
       wait_for_driver();
       check(items.contains(ImHashStr("##driver_vsync", 0, settings->ID))
@@ -2569,7 +2573,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!shows("Depth estimator") && !shows("深度估算器") && !shows("DA2 input resolution") && !shows("DA2 推理分辨率"),
             "the quality page also omits the retired controls");
       check(shows(ui::Tr("Motion vectors"))
-                && shows(std::string(ui::Tr("Independent frame generation")) + ": " + ui::Tr("Unconfirmed")),
+                && shows(std::string(ui::Tr("Frame generation")) + ": " + ui::Tr("Unconfirmed")),
             "the motion settings show their consumer separately without counting the selected estimator as use");
       select_page(fg_panel::Page::FRAME_GENERATION);
       check(shows(engine_line("XeSS-FG")) && shows(restart_line),
@@ -3040,7 +3044,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
              LiveRateStatus{.delivered = 1}, std::nullopt}) {
         fg_native->rate = sample;
         fit_settings_page();
-        check(output_limit_is(ui::Tr("No independent FG limit")),
+        check(output_limit_is(ui::Tr("No extra FPS cap")),
               "no requested cap renders consistently across valid, base-only and missing VRR receipts");
       }
       runtime::kSetStreamlineLimiter.Store(0.f);
@@ -4042,7 +4046,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                      .amd_analysis = stream.temporal_delivery.amd_analysis};
       }
       frame();
-      const std::string consumer_row = std::string(ui::Tr("Independent frame generation")) + ": "
+      const std::string consumer_row = std::string(ui::Tr("Frame generation")) + ": "
           + ui::Tr("AMD FidelityFX") + " (" + ui::Tr("High quality active") + ")";
       check(shows_visible_row(consumer_row), "the independent FG owner shows its consumed high-quality AMD motion");
       check(std::ranges::none_of(rendered_text, [&](const auto& text) {

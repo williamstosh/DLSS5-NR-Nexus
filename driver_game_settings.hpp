@@ -14,6 +14,9 @@
 #include <optional>
 #include <iterator>
 #include <utility>
+#include <filesystem>
+#include <string>
+#include <vector>
 
 namespace renodx::addons::dlss5::driver_game_settings {
 
@@ -35,6 +38,19 @@ struct Setting {
   uint32_t value = 0;
   bool inherited = true;  // No user override in the application profile.
   int32_t status = -3;
+  bool operator==(const Setting&) const = default;
+};
+
+struct FpsProfile {
+  int32_t status = -3;
+  Setting fps;
+  bool registered = false;
+  bool game_only = false;
+  std::wstring executable;
+  std::wstring name;
+  std::vector<std::wstring> applications;
+  std::wstring identity;
+  bool operator==(const FpsProfile&) const = default;
 };
 
 // NVAPI NvApiDriverSettings.h, NGX_DLSSG_* overrides. DRS modes have
@@ -189,6 +205,68 @@ class Session {
     *profile = {.version = sizeof(Profile) | (1u << 16)};
     return info(session_, profile_, profile);
   }
+  FpsProfile FpsProfileInfo() {
+    FpsProfile result{.status = status, .executable = path_};
+    if (status != 0) return result;
+    auto found = Find();
+    if (found == kNotFound) {
+      result.status = Global();
+      if (result.status == 0) {
+        result.fps = Read(Kind::FPS_LIMIT, true);
+        result.game_only = true;
+      }
+      return result;
+    }
+    result.status = found;
+    if (found != 0) return result;
+    Profile profile{};
+    result.status = ProfileInfo(&profile);
+    if (result.status != 0) return result;
+    result.name = profile.name;
+    result.registered = true;
+    result.fps = Read(Kind::FPS_LIMIT);
+    const auto enumerate = Get<int32_t(__cdecl*)(void*, void*, uint32_t, uint32_t*, Application*)>(0x7FA2173A);
+    if (!enumerate || !profile.app_count) {
+      result.status = -3;
+      return result;
+    }
+    std::vector<std::wstring> associations;
+    const auto parent = std::filesystem::path(path_).parent_path();
+    bool colocated = true;
+    for (uint32_t i = 0; i < profile.app_count; ++i) {
+      Application app{.version = sizeof(Application) | (4u << 16)};
+      uint32_t count = 1;
+      result.status = enumerate(session_, profile_, i, &count, &app);
+      if (result.status != 0 || count != 1) {
+        if (result.status == 0) result.status = -5;
+        return result;
+      }
+      result.applications.emplace_back(app.names[0]);
+      std::wstring signature;
+      const auto append = [&](std::wstring_view field) {
+        signature += std::to_wstring(field.size()) + L":" + std::wstring(field);
+      };
+      for (auto& field : app.names) append(field);
+      append(app.command_line);
+      append(std::to_wstring(app.flags));
+      append(std::to_wstring(app.predefined));
+      associations.push_back(std::move(signature));
+      const std::filesystem::path associated(app.names[0]);
+      std::error_code ec;
+      // A bare executable name can be associated with an unrelated installation.
+      // A path-qualified sibling confirmed on disk shares this game's directory.
+      colocated &= associated.is_absolute()
+          && _wcsicmp(associated.parent_path().lexically_normal().make_preferred().native().c_str(),
+                      parent.lexically_normal().make_preferred().native().c_str()) == 0
+          && std::filesystem::is_regular_file(associated, ec) && !ec;
+    }
+    std::sort(associations.begin(), associations.end());
+    result.identity = std::to_wstring(profile.predefined) + L":" + result.name + L"\n";
+    for (const auto& app : associations) result.identity += std::to_wstring(app.size()) + L":" + app;
+    result.game_only = profile.app_count == 1 || colocated;
+    return result;
+  }
+
   int32_t Global() {
     const auto global = Get<int32_t(__cdecl*)(void*, void**)>(0x617BFF9F);
     if (!global) return -3;
@@ -435,6 +513,47 @@ inline Snapshot Read() {
   // A missing global value cannot replace the application's actual reading.
   if (unregistered || session.Global() == 0) snapshot.global_fps = session.Read(Kind::FPS_LIMIT, true);
   return snapshot;
+}
+
+inline FpsProfile ReadFpsProfile() {
+  internal::Session session;
+  return session.FpsProfileInfo();
+}
+
+inline bool SameFpsProfile(const FpsProfile& left, const FpsProfile& right) {
+  return left.status == 0 && right.status == 0 && left.registered == right.registered
+      && _wcsicmp(left.executable.c_str(), right.executable.c_str()) == 0 && left.identity == right.identity;
+}
+
+struct FpsWriteReceipt {
+  int32_t status = -3;
+  FpsProfile current;
+};
+
+// The expected profile and cap are checked in the DRS session that saves the
+// app-only override. No global setting or application association is changed.
+inline FpsWriteReceipt WriteFpsProfile(const FpsProfile& expected, std::optional<uint32_t> value) {
+  if (value && !ValidValue(Kind::FPS_LIMIT, *value)) return {.status = -5};
+  {
+    internal::Session session;
+    auto current = session.FpsProfileInfo();
+    if (!SameFpsProfile(expected, current) || current.fps != expected.fps) return {.status = -5, .current = std::move(current)};
+    if (!current.registered) {
+      if (!value) return {.status = 0, .current = std::move(current)};
+      const auto status = session.Create();
+      if (status != 0) return {.status = status};
+    }
+    auto status = session.Set(Kind::FPS_LIMIT, value);
+    if (status == 0) status = session.Save();
+    if (status != 0) return {.status = status};
+  }
+  auto current = ReadFpsProfile();
+  const bool matched = current.status == 0 && current.registered
+      && (expected.registered ? SameFpsProfile(expected, current)
+                              : current.game_only && _wcsicmp(current.name.c_str(), current.executable.c_str()) == 0)
+      && (value ? current.fps.status == 0 && !current.fps.inherited && current.fps.value == *value
+                : current.fps.status == internal::kSettingNotFound || (current.fps.status == 0 && current.fps.inherited));
+  return {.status = matched ? 0 : -1, .current = std::move(current)};
 }
 
 inline int32_t Write(Kind kind, std::optional<uint32_t> value) {

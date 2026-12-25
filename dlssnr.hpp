@@ -2746,8 +2746,14 @@ inline const driver_game_settings::Snapshot& StreamlineStartupProfile() {
 inline std::optional<uint32_t> ReadStreamlineReflexLimit() noexcept {
   const auto initial = streamline_startup_cap.load(std::memory_order_acquire);
   const auto saved = driver_game_settings::saved_limit.load(std::memory_order_acquire);
-  return temporal_backend::dlss_mfg::ReflexLimit(streamline_limiter.load(std::memory_order_acquire) != 0,
-      streamline_limit_fps.load(std::memory_order_relaxed),
+  const bool driver = streamline_limiter.load(std::memory_order_acquire) != 0;
+  const bool managed = ui::driver_settings::managed_reflex.load(std::memory_order_acquire);
+  const auto configured = streamline_limit_fps.load(std::memory_order_relaxed);
+  const auto cap = managed
+      ? streamline_driver_takeover::EffectiveReflexFps(ui::driver_settings::managed_reflex_fps.load(std::memory_order_relaxed),
+                                                        driver ? 0u : configured)
+      : configured;
+  return temporal_backend::dlss_mfg::ReflexLimit(driver && !managed, cap,
       (initial == UINT32_MAX ? 0u : initial),
       (saved == UINT32_MAX ? std::nullopt : std::optional(saved)));
 }
@@ -35427,7 +35433,8 @@ struct Setting {
     }
   }
   static void QueueInteractiveFgEdit(fg_route_config::Changes changes,
-                                     std::initializer_list<std::pair<const Setting*, float>> controls);
+                                     std::initializer_list<std::pair<const Setting*, float>> controls,
+                                     std::function<void(bool)> after_save = {});
 
   // A player's change: the value, its config write and its restart.
   void Commit(float value) const {
@@ -35452,6 +35459,11 @@ struct Setting {
         }
       } else {
         fg_route_config::Changes changes{{key, f ? fg_route_config::FloatValue(value) : std::to_string(number)}};
+        // Editing an Auto-only control is an explicit Dynamic choice. The
+        // target/ceiling alone must not turn an implicit Auto into legacy Fixed.
+        if (dlss_mfg_implicit_auto.load(std::memory_order_acquire)
+            && (name == "NRDLSSMFGDynamicTarget" || name == "NRDLSSMFGDynamicMaximum"))
+          changes["NRDLSSMFGDynamic"] = "1";
         if (fg_route_config::Groups(key) & fg_route_config::VFG) changes["NRIndependentVFGPreferDriverPacing"] = {};
         if (fg_render_callback) {
           QueueInteractiveFgEdit(std::move(changes), {{this, value}});
@@ -35557,7 +35569,8 @@ struct Setting {
 // A live preference is usable as soon as its whole group passed the real file
 // guard and was read back from ReShade's cache. The disk receipt stays separate.
 inline void Setting::QueueInteractiveFgEdit(fg_route_config::Changes changes,
-                                            std::initializer_list<std::pair<const Setting*, float>> controls) {
+                                            std::initializer_list<std::pair<const Setting*, float>> controls,
+                                            std::function<void(bool)> after_save) {
   struct Change {
     Setting setting;
     float requested;
@@ -35576,7 +35589,7 @@ inline void Setting::QueueInteractiveFgEdit(fg_route_config::Changes changes,
     }
     fg::xefg::ReconcileNrService();
   };
-  QueueFgEdit(std::move(changes), [live, epoch](bool saved) {
+  QueueFgEdit(std::move(changes), [live, epoch, after_save = std::move(after_save)](bool saved) {
     if (epoch != fg_route_state.load_epoch.load(std::memory_order_acquire)) return;
     bool reverted = false;
     for (const auto& change : *live) {
@@ -35590,6 +35603,7 @@ inline void Setting::QueueInteractiveFgEdit(fg_route_config::Changes changes,
       }
     }
     if (reverted) fg::xefg::ReconcileNrService();
+    if (after_save) after_save(saved);
   }, {}, {}, {}, std::move(accepted));
 }
 
@@ -38094,7 +38108,7 @@ inline bool DrawMotionEstimatorObservation(const MotionEstimatorObservation& obs
     draw_source("Neural Rendering", observation.nr_source, observation.nr_amd);
   }
   if (independent) {
-    draw_source("Independent frame generation", observation.fg_source, observation.fg_amd);
+    draw_source("Frame generation", observation.fg_source, observation.fg_amd);
   }
   if (external_hq) {
     // This receipt describes the submitted motion input for the external provider.
@@ -39145,10 +39159,11 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   }
   const bool active_streamline = actual.enabled.value_or(false) && actual.owner == panel::Owner::NEXUS_DLSS_MFG;
   const bool streamline_controls = active_streamline || dlss_controls;
+  const bool managed_reflex = ui::driver_settings::managed_reflex.load(std::memory_order_acquire);
   const auto draw_limiter = [&]() {
     constexpr const char* modes[]{"NVIDIA Reflex", "NVIDIA driver"};
     ImGui::PushID(kSetStreamlineLimiter.key);
-    const int index = static_cast<int>(kSetStreamlineLimiter.Displayed());
+    const int index = managed_reflex ? 0 : static_cast<int>(kSetStreamlineLimiter.Displayed());
     const int choice = ui::Segmented("##value", modes, std::size(modes), index,
         active_streamline ? "Reflex applies immediately. A lower driver limit stays in effect until you restart the game."
                           : "The change takes effect after restarting the game.", nullptr, nullptr, true);
@@ -39157,12 +39172,16 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
     ImGui::PopID();
   };
-  const auto reflex = (streamline_controls && kSetStreamlineLimiter.Displayed() == 0.f
-      ? std::optional(static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed())) : std::nullopt);
+  const bool configured_reflex = kSetStreamlineLimiter.Displayed() == 0.f;
+  const auto reflex = (streamline_controls && (managed_reflex || configured_reflex)
+      ? std::optional(managed_reflex ? streamline_driver_takeover::EffectiveReflexFps(
+          ui::driver_settings::managed_reflex_fps.load(std::memory_order_relaxed),
+          configured_reflex ? static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed()) : 0u)
+          : static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed())) : std::nullopt);
   if (incompatible_vfg) {
     ImGui::TextWrapped("%s", text.Tr("The NVIDIA VFG model requires Nexus FG input and a compatible DirectX or Vulkan window."));
   } else if (!fg_toggle_available && !game_input) {
-    ImGui::TextWrapped("%s", text.Tr("Enable optical flow estimation to use independent frame generation."));
+    ImGui::TextWrapped("%s", text.Tr("Enable optical flow estimation to use this frame generation path."));
   } else if (native_only) {
     ImGui::TextWrapped("%s", text.Tr("With estimation off, only frames with game motion and depth can generate extra frames."));
   }
@@ -39225,7 +39244,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   ui::RowLabel(streamline_owner ? "Current limit setting" : "Current output limit", nullptr, true);
   if (streamline_owner) {
     const auto& live = actual.dlss_rate;
-    const auto& driver = ui::driver_settings::state.snapshot;
     const auto initial = streamline_startup_cap.load(std::memory_order_acquire);
     const auto driver_interval = ui::driver_settings::DriverIntervalUs(initial);
     const auto expected_reflex = ReadStreamlineReflexLimit();
@@ -39240,7 +39258,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       // With both explicit limiter requests off, VRR is an independent driver
       // observation, not a changing Nexus limit setting. A base-only token
       // may have no VRR receipt; do not infer a change in the selected cap.
-      ImGui::TextUnformatted(ui::Tr("No independent FG limit"));
+      ImGui::TextUnformatted(ui::Tr("No extra FPS cap"));
       if (live && live->native_vrr_fps) {
         ui::ItemTooltip("%s", ui::Tr("Automatic VRR limit"));
       }
@@ -39253,9 +39271,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     } else {
       ImGui::TextUnformatted(ui::Tr("Unconfirmed"));
     }
-    const bool saved_cap_active = driver_game_settings::HasFpsValue(driver) && driver.fps.value;
-    if (saved_cap_active) {
-      auto& profile = ui::driver_settings::state;
+    // Manual controls remain available after the player explicitly opts out.
+    auto& profile = ui::driver_settings::state;
+    if (!profile.management.enabled && driver_game_settings::HasFpsValue(profile.snapshot) && profile.snapshot.fps.value) {
       ImGui::BeginDisabled(profile.Busy());
       if (ImGui::SmallButton(std::format("{}###driver_limit_off", ui::Tr("Turn off the driver limit")).c_str())) {
         profile.Start(driver_game_settings::Kind::FPS_LIMIT, 0u);
@@ -39268,7 +39286,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     using temporal_backend::PacingOwner;
     const auto& limit = *output_limit;
     if (limit.target_fps == 0) {
-      ImGui::TextUnformatted(ui::Tr("No independent FG limit"));
+      ImGui::TextUnformatted(ui::Tr("No extra FPS cap"));
     } else if (limit.owner == PacingOwner::NEXUS) {
       if (limit.software_waits == 0) {
         ImGui::TextWrapped("%u FPS · %s · %s", limit.target_fps, ui::Tr("Nexus software"),
@@ -39289,6 +39307,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   } else {
     ImGui::TextUnformatted(ui::Tr("Unconfirmed"));
   }
+  ui::driver_settings::DrawManagement(streamline_controls);
   const auto draw_target_limit_feedback = [&](const Setting& setting, uint32_t external_fps, bool driver_limit_configured) {
     if (setting.Displayed() == 0.f) return;
     if (external_fps != 0) {
@@ -39352,7 +39371,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
     ImGui::PopID();
     if (dynamic && !native_dynamic_available) {
-      if (implicit_auto) ImGui::TextWrapped("%s · %s", ui::Tr("Auto"), mfg_modes == 1 ? "2x" : "3x");
+      if (implicit_auto) ImGui::TextWrapped("%s · %s", ui::Tr("Dynamic mode unavailable"), mfg_modes == 1 ? "2x" : "3x");
       else ImGui::TextWrapped("%s", ui::Tr("Dynamic mode unavailable"));
     }
     if (kSetDlssMfgDynamic.Displayed() != 0.f && native_dynamic_available) {
@@ -39621,18 +39640,27 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ui::RowLabel("FG output FPS limit", "Caps base and generated frames together. Zero adds no cap.");
     draw_fg_fps("##independent_fg_output_fps", kSetIndependentFgOutputFps, edited_cap.value_or(inherited_fps));
     if (saved_cap) {
-      ImGui::TextWrapped("%u FPS · %s", *saved_cap, ui::Tr(*saved_cap == 0 ? "No independent FG limit" : "Supported independent FG"));
+      ImGui::TextWrapped("%u FPS · %s", *saved_cap, ui::Tr(*saved_cap == 0 ? "No extra FPS cap" : "Supported frame generation"));
     } else if (legacy_fps != 0) {
       ImGui::TextWrapped("%u FPS · %s", legacy_fps, ui::Tr("Legacy value, XeSS-FG only"));
     } else {
-      ImGui::TextUnformatted(ui::Tr("No independent FG limit"));
+      ImGui::TextUnformatted(ui::Tr("No extra FPS cap"));
     }
   } else if (!streamline_controls && saved_cap.value_or(inherited_fps) != 0) {
     ImGui::TextWrapped("%s: %u FPS · %s", ui::Tr("Saved"), saved_cap.value_or(inherited_fps),
                        ui::Tr(saved_cap ? "FG output FPS limit" : "Legacy value, XeSS-FG only"));
   }
   ui::driver_settings::Draw(streamline_controls, reflex, draw_limiter,
-      +[](uint32_t fps) { kSetStreamlineLimitFps.Commit(static_cast<float>(fps)); });
+      +[](uint32_t fps) {
+        if (!ui::driver_settings::managed_reflex.load(std::memory_order_acquire)) {
+          kSetStreamlineLimitFps.Commit(static_cast<float>(fps));
+          return;
+        }
+        Setting::QueueInteractiveFgEdit({{kSetStreamlineLimiter.key, "0"}, {kSetStreamlineLimitFps.key, std::to_string(fps)}},
+            {{&kSetStreamlineLimiter, 0.f}, {&kSetStreamlineLimitFps, static_cast<float>(fps)}}, [](bool saved) {
+              if (saved) ui::driver_settings::state.QueueManagement(streamline_driver_takeover::Action::EDIT_REFLEX);
+            });
+      });
   if (fsr_controls
       && (!text.modern || ui::TreeNode("independent_ffx_pacing", ui::Tr("AMD FSR frame pacing")))) {
     SliderSetting(text, kSetFfxSafetyMargin, "Pacing safety margin (ms)", 0.f, 1.f, "%.2f",
@@ -39670,7 +39698,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ImGui::TextColored(ui::CurrentTheme().warn, "%s: %s",
         ui::Tr("Restart required"), ui::Tr(item));
   };
-  restart(status.enable_restart, "Independent frame generation");
+  restart(status.enable_restart, "Frame generation");
   restart(status.engine_restart, "FG algorithm");
   restart(settings.input.NeedsRestart(), "FG input");
   const auto& live = actual.dlss_rate;
@@ -39691,14 +39719,14 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
     restart(!variable && !actual.dlss_game_multiplier_live
             && dlss_mfg_startup.load(std::memory_order_acquire).multiplier != requested, kMultiplierLabel);
-    restart(static_cast<uint32_t>(kSetDlssMfgModel.Displayed()) != dlss_mfg_startup.load(std::memory_order_acquire).model, "NVIDIA DLSS MFG model");
+    restart(static_cast<uint32_t>(kSetDlssMfgModel.Displayed()) != dlss_mfg_startup.load(std::memory_order_acquire).model, "Frame generation algorithm");
   } else if (actual.owner == panel::Owner::NEXUS_DLSS_MFG && actual.dlss) {
     const auto& installed = *actual.dlss;
     const auto requested = static_cast<uint32_t>(kSetDlssMfgMultiplier.Displayed());
     if (private_live && !variable && live->refused == requested) {
       ImGui::TextWrapped("%s %ux: %s", ui::Tr(kMultiplierLabel), requested, ui::Tr("Unsupported"));
     }
-    restart(installed.model != static_cast<uint32_t>(kSetDlssMfgModel.Displayed()), "NVIDIA DLSS MFG model");
+    restart(installed.model != static_cast<uint32_t>(kSetDlssMfgModel.Displayed()), "Frame generation algorithm");
     if (installed.model == 1 && intel) {
       restart(intel->tensor_requested != (kSetXeFGTensorCore.Displayed() != 0.f), "Tensor Core acceleration (experimental)");
     }
@@ -39750,7 +39778,11 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const auto draw_fg_diagnostics = [&]() {
   if (ui::TreeNode("###open_fg_diagnostics", ui::Tr("View this window's FG diagnostics"))) {
     ui::RowLabel("Current owner");
-    ImGui::TextWrapped("%s", ui::Tr(panel::OwnerLabel(actual.owner)));
+    if (actual.owner == panel::Owner::NEXUS_DLSS_MFG && actual.dlss && actual.dlss->model < panel::kDlssMfgModels.size()) {
+      ImGui::TextWrapped("%s · %s / Streamline", NR_NEXUS_NAME, ui::Tr(panel::kDlssMfgModels[actual.dlss->model]));
+    } else {
+      ImGui::TextWrapped("%s", ui::Tr(panel::OwnerLabel(actual.owner)));
+    }
     ui::RowLabel("Current window");
     ImGui::TextWrapped("%s", ui::Tr(panel::ProgressLabel(status.progress)));
     const auto draw_saved = [&](const char* label, const panel::SettingState& setting, const char* current) {
@@ -42486,7 +42518,7 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
         status = ReadIndependentDxgiStatus(output, SteadyNowNs());
       }
     }
-    ui::RowLabel("Independent frame generation");
+    ui::RowLabel("Frame generation");
     ImGui::TextWrapped("%s", ui::Tr(status ? IndependentFgStatusText(*status) : "FG activity unconfirmed"));
   }
   const auto window = ReadFrameGenerationMenuWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs());
@@ -42499,7 +42531,7 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
     const bool private_live = live && !actual.dlss_game_streamline;
     const bool vfg_group = HasVfgStreamlineGroup(actual, window.vfg_pacing);
     if (actual.dlss_game_streamline) {
-      ui::RowLabel("NVIDIA DLSS MFG model");
+      ui::RowLabel("Frame generation algorithm");
       if (base_only) ImGui::TextWrapped("1x · %s", ui::Tr("Base frame only"));
       else if (actual.dlss && (!variable || live->delivered == actual.dlss->multiplier)) {
         ImGui::TextWrapped("%s · %ux", panel::kDlssMfgModels.at(actual.dlss->model), actual.dlss->multiplier);
@@ -42518,7 +42550,7 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
       const bool used = actual.first_color_read_submitted && actual.generation_scheduled && actual.consumed_input
           && (installed.model == panel::kDlssMfgVfgModel ? vfg_group : installed.model == 0 || private_live);
       const auto submitted = (private_live && live->delivered > 1 ? std::optional(live->delivered) : std::nullopt);
-      ui::RowLabel("NVIDIA DLSS MFG model");
+      ui::RowLabel("Frame generation algorithm");
       if (used && (!private_live || submitted)) {
         ImGui::TextWrapped("%s · %ux · Streamline", ui::Tr(panel::kDlssMfgModels.at(installed.model)),
                            vfg_group ? *actual.vfg_applied_multiplier : submitted.value_or(installed.multiplier));
@@ -42541,15 +42573,20 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
           && !live->dynamic.enabled && !live->driver_maximum && live->delivered > 1)) {
         ImGui::TextWrapped("%s", ui::Tr("Dynamic MFG unavailable. Using the fixed multiplier."));
       }
-      const auto reflex = kSetStreamlineLimiter.Displayed() == 0.f
-          ? std::optional(static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed())) : std::nullopt;
+      const bool managed = ui::driver_settings::managed_reflex.load(std::memory_order_acquire);
+      const bool explicit_reflex = kSetStreamlineLimiter.Displayed() == 0.f;
+      const auto reflex = managed || explicit_reflex
+          ? std::optional(managed ? streamline_driver_takeover::EffectiveReflexFps(
+              ui::driver_settings::managed_reflex_fps.load(std::memory_order_relaxed),
+              explicit_reflex ? static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed()) : 0u)
+              : static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed())) : std::nullopt;
       const auto& driver = ui::driver_settings::state.snapshot;
       const auto initial = streamline_startup_cap.load(std::memory_order_acquire);
       const auto driver_interval = ui::driver_settings::DriverIntervalUs(initial);
       const bool active_dynamic = live->driver_dynamic || live->dynamic.enabled;
       const bool saved_conflict = active_dynamic && driver_game_settings::HasFpsValue(driver)
           && driver.fps.value && driver.fps.value <= live->native_vrr_fps;
-      if (initial != UINT32_MAX && live->reflex_limit_us > driver_interval && kSetStreamlineLimiter.Displayed() != 0.f) {
+      if (!managed && initial != UINT32_MAX && live->reflex_limit_us > driver_interval && kSetStreamlineLimiter.Displayed() != 0.f) {
         const auto fps = (1'000'000u + live->reflex_limit_us / 2) / live->reflex_limit_us;
         if (driver_game_settings::saved_limit.load() == fps) {
           ImGui::TextWrapped("%s", ui::Tr("Reflex is applying the new cap until the next restart."));
@@ -42857,6 +42894,25 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
     }
   }
   CompleteDriverSettings();
+  const bool requested_streamline = routing.route.backend == kDlssMfgEngine;
+  auto& driver_manager = ui::driver_settings::state;
+  const auto driver_now = GetTickCount64();
+  if (driver_manager.ManagementTickDue(requested_streamline, driver_now)) {
+    const auto actual = runtime ? ReadFrameGenerationWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs()).actual
+                                : ui::independent_fg_panel::Runtime{};
+    const bool active = requested_streamline && actual.current_output
+        && actual.owner == ui::independent_fg_panel::Owner::NEXUS_DLSS_MFG && actual.dlss_rate
+        && (actual.enabled.value_or(false) || actual.dlss_rate->dynamic.enabled || actual.dlss_rate->driver_dynamic);
+    const bool reflex_refused = active && actual.dlss_rate->reflex_limit_refused
+        && !temporal_backend::dlss_mfg::PreferNativeVrr(ReadStreamlineReflexLimit(), actual.dlss_rate->native_vrr_fps);
+    const auto limiter = streamline_limiter.load(std::memory_order_acquire);
+    driver_manager.StartManagement(ReShadeBaseDirectory(),
+        {.route_selected = requested_streamline, .active = active,
+         .reflex_refused = reflex_refused,
+         .startup_cap = streamline_startup_cap.load(std::memory_order_acquire),
+         .explicit_reflex = limiter == 0 ? streamline_limit_fps.load(std::memory_order_relaxed) : 0u,
+         .configured_limiter = limiter}, driver_now);
+  }
   SaveMonitorVisibility();
   if (const auto key = fg_toggle_key_request.exchange(0);
       key != 0 && key == fg_toggle_hotkey.load() && hotkey_capture_target.load() == 0) {
