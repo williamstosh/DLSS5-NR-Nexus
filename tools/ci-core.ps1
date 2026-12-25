@@ -327,7 +327,7 @@ try {
                 if ($LASTEXITCODE -eq 0 -and !@($changed | Where-Object {
                     $_ -cnotin @('README.md','THIRD_PARTY_NOTICES.md','distribution/NR-Nexus-Quick-Start.txt',
                         'docs/BUILD.md','docs/USER_GUIDE.md','tools/ci-core.ps1','tools/release-all-resume.ps1','tools/run-release-preflight.ps1') -and
-                    $_ -cnotmatch '^docs/releases/[^/]+\\.md$'
+                    $_ -cnotmatch '^docs/releases/[^/]+\.md$'
                 }).Count -and !@(git --no-optional-locks -C $repo status --porcelain=v1 --untracked-files=all).Count) {
                     $completedRefreshContext = Get-ReleaseUiPriorBuildContext $buildContext @{commit=$priorCommit;tree=$priorTree}
                 }
