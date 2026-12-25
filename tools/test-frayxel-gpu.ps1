@@ -11,11 +11,13 @@ measures 20 steady 6x SDR groups at 1920x1080; -UHD selects 3840x2160.
 packing and 1x history-only path). The fixture does not use Streamline or claim display pacing. -CrossQueue isolates
 real direct-copy retirement on failed 1x compute SDK history updates and recovery.
 -ExplicitPhaseStudy compares uniform vs 0.15/0.60/0.86 using the same real GPU input
-pair and analytical motion positions; no display timings are inferred. GPU batch times include SDK work including history copy,
+pair and analytical motion positions; no display timings are inferred. -PhaseSchedule
+replays an externally validated actual target and separate causal forecast from a project tmp file
+against the same analytic content endpoints. GPU batch times include SDK work including history copy,
 not upload, readback, CPU submission or synchronization waits.
 #>
 [CmdletBinding()]
-param([switch]$Performance, [switch]$UHD, [switch]$Production, [switch]$CrossQueue, [switch]$ExplicitPhaseStudy, [string]$OutputDirectory = "tmp/tests/frayxel-$([guid]::NewGuid().ToString('N'))")
+param([switch]$Performance, [switch]$UHD, [switch]$Production, [switch]$CrossQueue, [switch]$ExplicitPhaseStudy, [string]$PhaseSchedule, [string]$OutputDirectory = "tmp/tests/frayxel-$([guid]::NewGuid().ToString('N'))")
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 . (Join-Path $root 'tests/test-support.ps1')
@@ -52,8 +54,16 @@ try {
         $includesUsed = (Get-Content -LiteralPath (Join-Path $out 'dependencies.json') -Raw | ConvertFrom-Json).Data.Includes
         Get-FileHash -LiteralPath (@($dll,$source,$exe,$PSCommandPath) + @($includesUsed | Where-Object { $_.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) })) |
             ConvertTo-Json | Set-Content -LiteralPath 'inputs.json' -Encoding utf8
-        $perf = if ($ExplicitPhaseStudy) { '5' } elseif ($CrossQueue) { '4' } elseif ($Production) { '3' } elseif ($UHD) { '2' } elseif ($Performance) { '1' } else { '0' }
-        & $exe $dll $perf | Tee-Object -FilePath 'result.log'
+        $perf = if ($PhaseSchedule) { '6' } elseif ($ExplicitPhaseStudy) { '5' } elseif ($CrossQueue) { '4' } elseif ($Production) { '3' } elseif ($UHD) { '2' } elseif ($Performance) { '1' } else { '0' }
+        $arguments = @($dll,$perf)
+        if ($PhaseSchedule) {
+            $schedule = [IO.Path]::GetFullPath($PhaseSchedule, $root)
+            Assert-TestArtifactPath $schedule
+            if (!(Test-Path -LiteralPath $schedule -PathType Leaf)) { throw 'Physical phase schedule missing' }
+            $arguments += $schedule
+            Get-FileHash -LiteralPath $schedule | ConvertTo-Json | Set-Content -LiteralPath 'phase-schedule-input.json' -Encoding utf8
+        }
+        & $exe @arguments | Tee-Object -FilePath 'result.log'
         if ($LASTEXITCODE) { throw "GPU fixture failed: $LASTEXITCODE" }
         $outcome = 'Passed'
     } finally {

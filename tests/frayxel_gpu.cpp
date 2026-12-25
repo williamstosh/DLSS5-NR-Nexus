@@ -8,6 +8,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <fstream>
+#include <filesystem>
+#include <functional>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -88,7 +91,7 @@ std::vector<uint8_t> Pattern(UINT width, UINT height, Encoding encoding, double 
 }
 
 double Distance(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b,
-                UINT width, UINT height, Encoding encoding) {
+                UINT width, UINT height, Encoding encoding, bool squared = false) {
   const size_t stride = (encoding == Encoding::SCRGB ? 8 : 4);
   Check(a.size() == b.size() && a.size() == size_t(width) * height * stride, "pixels shape");
   auto channel = [&](const auto& bytes, size_t offset, unsigned c) {
@@ -113,7 +116,8 @@ double Distance(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b,
       for (unsigned c = 0; c < 3; ++c) {
         const double value = channel(a, offset, c);
         Check(std::isfinite(value), "nonfinite output");
-        sum += std::abs(value - channel(b, offset, c));
+        const double delta = value - channel(b, offset, c);
+        sum += squared ? delta * delta : std::abs(delta);
         ++samples;
       }
     }
@@ -162,10 +166,16 @@ struct Stream {
   ~Stream() { if (stream && !gpu.submission_pending) runtime.api.destroy(stream); }
 
   void Run(uint64_t id, unsigned multiplier, bool reset, bool readback, bool cut = false, bool arbitrary = false,
-           const std::vector<uint8_t>* prepared = nullptr, double* nonuniform_reference_error = nullptr) {
+           const std::vector<uint8_t>* prepared = nullptr, double* nonuniform_reference_error = nullptr,
+           const std::vector<float>* replay_targets = nullptr, const std::vector<float>* replay_predictions = nullptr,
+           double displacement = 12., double* replay_mse = nullptr) {
     constexpr std::array<float, 3> nonuniform_times{.15f, .60f, .86f};
-    Check(!nonuniform_reference_error || (multiplier == 4 && readback && !cut), "nonuniform study contract");
-    const auto generated = prepared ? std::vector<uint8_t>{} : Pattern(width, height, encoding, double(id) * 12., cut);
+    Check(!nonuniform_reference_error || (readback && !cut && (replay_targets || multiplier == 4)), "nonuniform study contract");
+    Check(!replay_targets || (replay_targets->size() == multiplier - 1 && nonuniform_reference_error && replay_mse),
+          "physical target replay contract");
+    Check(!replay_predictions || (replay_predictions->size() == multiplier - 1 && arbitrary && replay_targets),
+          "physical prediction replay contract");
+    const auto generated = prepared ? std::vector<uint8_t>{} : Pattern(width, height, encoding, double(id) * displacement, cut);
     const auto& current = (prepared ? *prepared : generated);
     gpu.UploadTexture(input.Get(), upload, current.data(), current.size(), upload.row_bytes);
     gpu.Transition(input.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -188,7 +198,8 @@ struct Stream {
       phases.count = multiplier - 1;
       for (unsigned i = 0; i < phases.count; ++i) {
         // Shift each requested phase toward the previous real frame.
-        phases.times[i] = nonuniform_reference_error ? nonuniform_times[i] : (float(i) + .7f) / float(multiplier);
+        phases.times[i] = replay_predictions ? (*replay_predictions)[i]
+            : nonuniform_reference_error ? nonuniform_times[i] : (float(i) + .7f) / float(multiplier);
       }
       status = runtime.phases(stream, &in, &phases, &result);
     } else {
@@ -225,31 +236,38 @@ struct Stream {
       << " flow_ms=" << timing.flowMs << " fusion_ms=" << timing.fusionMs
       << " sdk_image_bytes=" << runtime.api.imageBytes(stream);
     if (readback && mask && !warmup) {
-      const auto previous = Pattern(width, height, encoding, double(previous_id) * 12.);
+      const auto previous = Pattern(width, height, encoding, double(previous_id) * displacement);
       for (unsigned i = 0; i < outputs.size(); ++i) {
         if (!(mask & (1u << i))) continue;
         const auto pixels = gpu.ReadTexture(readbacks[i]);
         const double t = arbitrary ? phases.times[i] : (double(i+1) / multiplier);
-        const auto target = Pattern(width, height, encoding, 12.*(double(previous_id) + t * double(id - previous_id)));
+        const auto target = Pattern(width, height, encoding, displacement * (double(previous_id) + t * double(id - previous_id)));
         const auto old_error = Distance(pixels, previous, width, height, encoding);
         const auto new_error = Distance(pixels, current, width, height, encoding);
         const auto target_error = Distance(pixels, target, width, height, encoding);
         std::cout << " [t=" << t << ",mae=" << target_error << ",old=" << old_error << ",new=" << new_error << "]";
-        if (!cut) {
+        if (!cut && !replay_targets) {
           Check(target_error < std::min(old_error, new_error), "moving input vs generated picture");
         }
         if (nonuniform_reference_error) {
-          const double desired = nonuniform_times[i];
-          const auto reference = Pattern(width, height, encoding, 12. * (double(previous_id) + desired * double(id - previous_id)));
+          const double desired = replay_targets ? (*replay_targets)[i] : nonuniform_times[i];
+          const auto reference = Pattern(width, height, encoding, displacement * (double(previous_id) + desired * double(id - previous_id)));
           const auto error = Distance(pixels, reference, width, height, encoding);
           *nonuniform_reference_error += error;
+          if (replay_targets) {
+            const auto mse = Distance(pixels, reference, width, height, encoding, true);
+            *replay_mse += mse;
+            std::cout << " [physical_target=" << desired << ",requested=" << t
+                      << ",target_mae=" << error << ",target_mse=" << mse << "]";
+            continue;
+          }
           // Estimate the rendered motion position against analytic reference
           // positions, independent of the requested phase metadata.
           double nearest = 0;
           double nearest_error = 1e100;
           for (unsigned sample = 0; sample <= 50; ++sample) {
             const double phase = double(sample) / 50.;
-            const auto oracle = Pattern(width, height, encoding, 12. * (double(previous_id) + phase * double(id - previous_id)));
+            const auto oracle = Pattern(width, height, encoding, displacement * (double(previous_id) + phase * double(id - previous_id)));
             const auto candidate = Distance(pixels, oracle, width, height, encoding);
             if (candidate < nearest_error) {
               nearest = phase;
@@ -488,13 +506,58 @@ void CrossQueueHistory(Gpu& gpu, const Runtime& runtime, const wchar_t* dll) {
             << " retired=1 midpoint=" << midpoint << " previous=" << previous << " current=" << current << '\n';
 }
 
+// Offline replay of actual observed target-phase geometry (only as a clock
+// oracle). Both algorithms see identical analytic content endpoints. The
+// forecast is recorded beforehand from past groups, not recomputed using the
+// target group. Never use this fixture's observed finite-group timing in live
+// production as if it were a known future display target.
+void ReplayPhysicalPhases(Runtime& rt, Gpu& gpu, const wchar_t* path) {
+  std::ifstream input{std::filesystem::path(path)};
+  Check(bool(input), "phase replay schedule");
+  std::string name;
+  unsigned factor;
+  double displacement;
+  unsigned rows = 0;
+  const auto valid = [](const std::vector<float>& times) {
+    return !times.empty() && times.front() > 0 && times.back() < 1
+        && std::adjacent_find(times.begin(), times.end(), std::greater_equal<float>{}) == times.end();
+  };
+  while (input >> name >> factor >> displacement) {
+    Check(factor >= 2 && factor <= 6 && displacement > 0 && displacement <= 64, "physical phase input");
+    std::vector<float> targets(factor - 1), predicted(factor - 1);
+    for (auto& t : targets) input >> t;
+    for (auto& t : predicted) input >> t;
+    Check(input.good() && valid(targets) && valid(predicted), "strict physical phase schedule");
+    for (const bool arbitrary : {false, true}) {
+      Stream stream(rt, gpu, 512, 256, Encoding::PQ, FXRT_STANDARD, true);
+      double mae = 0, mse = 0;
+      std::cout << "physical-study case=" << name << " factor=" << factor << " explicit=" << arbitrary << '\n';
+      stream.Run(1, 2, false, true, false, false, nullptr, nullptr, nullptr, nullptr, displacement);
+      stream.Run(2, factor, false, true, false, arbitrary, nullptr, &mae, &targets,
+                 arbitrary ? &predicted : nullptr, displacement, &mse);
+      std::cout << "physical-study-result case=" << name << " factor=" << factor
+                << " displacement=" << displacement << " explicit=" << arbitrary
+                << " target_mae=" << mae / (factor - 1) << " target_mse=" << mse / (factor - 1) << '\n';
+    }
+    ++rows;
+  }
+  Check(input.eof() && rows != 0, "complete physical phase replay");
+  std::cout << "physical-study-complete groups=" << rows << '\n';
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
   try {
-    Check(argc == 3, "usage: frayxel_gpu <absolute SDK DLL> <0 quality / 1 1080p / 2 4K / 3 production / 4 cross-queue / 5 explicit nonuniform phases>");
+    Check(argc == 3 || (argc == 4 && std::wstring(argv[2]) == L"6"),
+          "usage: frayxel_gpu <absolute SDK DLL> <0 quality / 1 1080p / 2 4K / 3 production / 4 cross-queue / 5 explicit nonuniform phases / 6 physical phase replay> [schedule]");
     Runtime rt(argv[1]);
     Gpu gpu(true);
+    if (std::wstring(argv[2]) == L"6") {
+      Check(argc == 4, "physical phase replay requires schedule");
+      ReplayPhysicalPhases(rt, gpu, argv[3]);
+      return 0;
+    }
     if (std::wstring(argv[2]) == L"4") {
       CrossQueueHistory(gpu, rt, argv[1]);
       return 0;
