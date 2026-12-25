@@ -98,4 +98,30 @@ A candidate predictor would also have to confirm that its live source interval r
 
 There is also a real cost and age constraint. The [collector's settlement logic](../tools/presentmon/main.cpp#L122-L166) waits on an ETW event watermark; even a resolved receipt has a 250 ms settling interval, and incomplete ones can defer longer. Realtime ETW buffers can flush on a one-second interval, with [bounded explicit flushing](../tools/presentmon/main.cpp#L425-L437) when progress is delayed. The client [worker](../presentmon_client.hpp#L250-L263) checks the pipe every 20 ms and currently publishes aggregate readings every 100 ms. The [monitor request](../monitor_runtime.hpp#L851-L866) owns the collector lease. Keeping it active when the HUD is off has additional ETW and background-process cost, and ETW authorization can be unavailable. A future implementation should measure the actual age of complete groups before consuming them and characterize this optional cost; faster polling alone does not remove evidence-settlement delay.
 
-Use a targeted analytic-GPU replay of causal target and prediction vectors to test whether submillisecond differences produce measurable content improvement at representative motion speeds; keep H and OS-corrected reference sets separate. A subsequent same-condition game A/B can measure actual phase position, presentation and PCL without changing Streamline ownership, native Dynamic mode or Reflex. An official preannounced group-time interface would remove prediction uncertainty and avoid running the background predictor at all. Until such an interface or measured production improvement exists, the product uses the current equally spaced Frayxel images and the established Streamline presenter. There is no phase-choice UI to configure.
+## Actual SDK pixel replay of the causal estimates
+
+The follow-up selected 64 observed target/prediction pairs, sampling evenly from the matched windows rather than picking only improvements. Where H and O were available for the same native display token, evaluate both clock bases separately using the same controlled PQ content endpoints. W3 fixed 6× has no adequate strict H history, so its six O observations stay explicitly O-only. Each forecast uses only the historical groups whose scans completed at least 1000 ms before the current marker. Source displacements are 12/24/48 pixels per base interval. The actual RTX 5090 D SDK generated both uniform and explicitly predicted phase images for every pair (128 batches) and compared each image against its exact analytic reference at the corresponding observed target time. These are real SDK output pixels in a controlled analytic scene, not future physical scans or captured commercial-game reference images at fractional times. PSNR and MAE use normalized PQ code values on the same interior of the moving-pattern fixture.
+
+Run the isolated test with the saved local schedule:
+`pwsh ./tools/test-frayxel-gpu.ps1 -PhaseSchedule tmp/frayxel-quality-native/physical-phase-replay-schedule-h-and-o.txt`.
+The schema of the schedule rows is case name, multiplier, controlled displacement in pixels, the ordered observed target phases, then the same number of causal forecast phases. The actual target-vector selection and identity report are in local phase-predictor-replay-selection-h-and-o.json; the GPU log and paired aggregate are phase-predictor-replay/result.log and phase-predictor-replay-summary.json.
+
+| Clock | Source trace and test window | Factor | Matched groups | Timing residual uniform → predicted MAE ms | Pixel PSNR uniform → predicted dB | Δ PSNR dB |
+|---|---|---:|---:|---:|---:|---:|
+| H | cmpfx3 still | 3× | 6 | 0.059 → 0.232 | 28.279 → 27.687 | -0.592 |
+| O | cmpfx3 still | 3× | 6 | 0.089 → 0.053 | 28.160 → 27.945 | -0.215 |
+| H | cmpfx3 pan | 3× | 3 | 0.084 → 0.107 | 11.733 → 11.734 | +0.001 |
+| O | cmpfx3 pan | 3× | 3 | 0.054 → 0.175 | 11.739 → 11.737 | -0.001 |
+| H | fixed3e pan | 3× | 2 | 0.033 → 0.129 | 11.743 → 11.739 | -0.004 |
+| O | fixed3e pan | 3× | 2 | 0.033 → 0.016 | 11.741 → 11.741 | +0.000 |
+| H | w3src02 fixed-4 | 4× | 6 | 1.095 → 1.051 | 25.721 → 26.111 | +0.391 |
+| O | w3src02 fixed-4 | 4× | 6 | 0.180 → 0.125 | 33.549 → 34.160 | +0.611 |
+| H | w3src02 fixed-5 | 5× | 6 | 0.211 → 0.377 | 31.301 → 30.435 | -0.867 |
+| O | w3src02 fixed-5 | 5× | 6 | 0.203 → 0.217 | 31.343 → 30.666 | -0.677 |
+| H | w3src02 dynamic | 4× | 6 | 0.920 → 0.858 | 12.243 → 12.241 | -0.002 |
+| O | w3src02 dynamic | 4× | 6 | 0.258 → 0.129 | 12.267 → 12.260 | -0.007 |
+| O only | w3src02 fixed-6 | 6× | 6 | 0.409 → 0.169 | 31.306 → 32.855 | +1.549 |
+
+The actual model converts a known intended phase into the desired image (the separate nonuniform 0.15/0.60/0.86 GPU test established that). The estimated phase can help locally: the H basis of W3 fixed 4× improves analytic target PSNR by 0.391 dB and the matching O subset by 0.611 dB; the O-only 6× subset improves by 1.549 dB. But the H W3 fixed 5× and Stray static estimates worsen target PSNR by 0.867 and 0.592 dB, respectively. Fast pan and W3 Dynamic 4× in this controlled displacement show negligible improvement or small regressions, even where the O timing error falls. Smaller retrospective timing residuals do not guarantee useful pixel improvement. No stable H benefit or safe selection condition has been demonstrated.
+
+The supported route remains viable if a future Streamline API supplies precise pre-evaluation target times: pass the whole target array to the existing Frayxel batch without changing presentation, Dynamic MFG or Reflex. A causal estimator using existing NPM1 output groups is technically possible but needs real complete-group timing provenance, validated source-interval matching, reliable H coverage and a nonblocking background group-history publication. The present collector's latency, lease and inconsistent H predictor results make a general product estimator unsuitable today. Do not add a new permanent collector, waits, driver target guessing or a phase option to compensate for these missing facts. A future local benefit must be demonstrated with matched H targets plus a same-condition actual game phase/presentation/PCL comparison. Current product therefore keeps the established equally spaced generation and the Streamline presenter.
