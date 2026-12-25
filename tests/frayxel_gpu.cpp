@@ -24,6 +24,8 @@ struct Runtime {
   HMODULE dll = nullptr;
   FxRtApi12 api{sizeof(FxRtApi12)};
   FxRtRecordPhases12Fn phases = nullptr;
+  FxRtRecordViews12Fn views = nullptr;
+  uint32_t version = 0;
 
   explicit Runtime(const wchar_t* path) {
     dll = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -31,6 +33,9 @@ struct Runtime {
     const auto get = reinterpret_cast<FxRtGetApi12Fn>(GetProcAddress(dll, "fxGetRealtimeApiD3D12"));
     Check(get != nullptr && get(FXRT_ABI_V2, &api) == FXRT_OK, "Frayxel ABI V2");
     phases = reinterpret_cast<FxRtRecordPhases12Fn>(GetProcAddress(dll, "fxRecordPhasesD3D12"));
+    views = reinterpret_cast<FxRtRecordViews12Fn>(GetProcAddress(dll, "fxRecordViewsD3D12"));
+    const auto get_version = reinterpret_cast<FxGetVersionFn>(GetProcAddress(dll, "fxGetVersion"));
+    if (get_version) version = get_version();
   }
   ~Runtime() { if (dll) FreeLibrary(dll); }
 
@@ -49,6 +54,16 @@ DXGI_FORMAT Format(Encoding encoding) {
     case Encoding::SCRGB: return DXGI_FORMAT_R16G16B16A16_FLOAT;
   }
   throw std::runtime_error("format");
+}
+
+DXGI_FORMAT TypelessFormat(Encoding encoding, bool bgra) {
+  if (bgra) return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+  switch (encoding) {
+    case Encoding::SDR: return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    case Encoding::PQ: return DXGI_FORMAT_R10G10B10A2_TYPELESS;
+    case Encoding::SCRGB: return DXGI_FORMAT_R16G16B16A16_TYPELESS;
+  }
+  throw std::runtime_error("typeless format");
 }
 
 // Bandlimited moving RGB pattern with a reproducible continuous ground truth.
@@ -137,9 +152,11 @@ struct Stream {
   std::array<TextureTransfer, FX_MAX_OUTPUTS> readbacks;
   TimestampQueries timer;
   uint64_t previous_id = 0;
+  bool typed_views = false, bgra = false;
 
-  Stream(Runtime& rt, Gpu& gpu, UINT w, UINT h, Encoding encoding, unsigned variant, bool readback)
-      : runtime(rt), gpu(gpu), width(w), height(h), encoding(encoding) {
+  Stream(Runtime& rt, Gpu& gpu, UINT w, UINT h, Encoding encoding, unsigned variant, bool readback,
+         bool typed_views = false, bool bgra = false)
+      : runtime(rt), gpu(gpu), width(w), height(h), encoding(encoding), typed_views(typed_views), bgra(bgra) {
     uint32_t options = FXRT_TIMING;
     if (variant == FXRT_PERFORMANCE) options |= FXRT_HALF_FLOW;
     if (encoding == Encoding::PQ) options |= FXRT_HDR10_PQ;
@@ -151,9 +168,12 @@ struct Stream {
     runtime.Expect(rt.api.queryFormat(stream, Format(encoding), &flags), FXRT_OK, "query format");
     Check((flags & (FX_FORMAT_INPUT | FX_FORMAT_OUTPUT)) == (FX_FORMAT_INPUT | FX_FORMAT_OUTPUT), "format flags");
 
-    input = gpu.Texture(width, height, Format(encoding), D3D12_RESOURCE_STATE_COPY_DEST);
+    const auto input_format = typed_views ? TypelessFormat(encoding, bgra)
+        : bgra ? DXGI_FORMAT_B8G8R8A8_UNORM : Format(encoding);
+    input = gpu.Texture(width, height, input_format, D3D12_RESOURCE_STATE_COPY_DEST);
     const D3D12_HEAP_PROPERTIES heap{.Type=D3D12_HEAP_TYPE_DEFAULT};
     auto desc = input->GetDesc();
+    desc.Format = Format(encoding);
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     for (unsigned i = 0; i < outputs.size(); ++i) {
       Check(SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
@@ -177,7 +197,12 @@ struct Stream {
           "physical prediction replay contract");
     const auto generated = prepared ? std::vector<uint8_t>{} : Pattern(width, height, encoding, double(id) * displacement, cut);
     const auto& current = (prepared ? *prepared : generated);
-    gpu.UploadTexture(input.Get(), upload, current.data(), current.size(), upload.row_bytes);
+    auto upload_pixels = bgra ? current : std::vector<uint8_t>{};
+    if (bgra) {
+      for (size_t p = 0; p < upload_pixels.size(); p += 4) std::swap(upload_pixels[p], upload_pixels[p+2]);
+    }
+    const auto& source_pixels = bgra ? upload_pixels : current;
+    gpu.UploadTexture(input.Get(), upload, source_pixels.data(), source_pixels.size(), upload.row_bytes);
     gpu.Transition(input.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     const uint32_t mask = multiplier > 1 ? ((1u << (multiplier - 1)) - 1) : 0;
     const uint32_t slot = uint32_t(id % FXRT_SLOT_COUNT);
@@ -201,9 +226,19 @@ struct Stream {
         phases.times[i] = replay_predictions ? (*replay_predictions)[i]
             : nonuniform_reference_error ? nonuniform_times[i] : (float(i) + .7f) / float(multiplier);
       }
-      status = runtime.phases(stream, &in, &phases, &result);
+      if (typed_views) {
+        Check(runtime.views != nullptr, "typed views API");
+        status = runtime.views(stream, &in, bgra ? DXGI_FORMAT_B8G8R8A8_UNORM : Format(encoding), Format(encoding), &phases, &result);
+      } else {
+        status = runtime.phases(stream, &in, &phases, &result);
+      }
     } else {
-      status = runtime.api.record(stream, &in, &result);
+      if (typed_views) {
+        Check(runtime.views != nullptr, "typed views API");
+        status = runtime.views(stream, &in, bgra ? DXGI_FORMAT_B8G8R8A8_UNORM : Format(encoding), Format(encoding), nullptr, &result);
+      } else {
+        status = runtime.api.record(stream, &in, &result);
+      }
     }
     timer.EndAndResolve(gpu.list.Get(), 0);
     const bool warmup = previous_id == 0 || reset;
@@ -284,7 +319,9 @@ struct Stream {
   }
 };
 
-void Production(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra) {
+void Production(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra,
+                DXGI_FORMAT storage = DXGI_FORMAT_UNKNOWN, bool expected_views = false,
+                std::vector<std::vector<uint8_t>>* reference = nullptr, bool compare = false) {
   namespace fx = renodx::addons::dlss5::temporal_backend::frayxel;
   constexpr UINT width = 512, height = 256;
   const auto format = bgra ? DXGI_FORMAT_B8G8R8A8_UNORM : Format(encoding);
@@ -294,8 +331,13 @@ void Production(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra) {
   fx::Stream stream;
   Check(stream.Initialize(gpu.queue.Get(), dll, 0), "production initialize");
   Check(stream.Capacity() == 5, "production capacity");
-  auto input = gpu.Texture(width, height, format, D3D12_RESOURCE_STATE_COPY_DEST);
+  const auto source_format = storage == DXGI_FORMAT_UNKNOWN ? format : storage;
+  auto input = gpu.Texture(width, height, source_format, D3D12_RESOURCE_STATE_COPY_DEST);
   auto upload = gpu.CreateTextureTransfer(input.Get());
+  const auto expected_path = source_format == format ? fx::Stream::InputPath::DIRECT
+      : expected_views && fx::Stream::CompatibleTypedInputView(source_format, D3D12_RESOURCE_FLAG_NONE)
+          ? fx::Stream::InputPath::TYPED_VIEW : fx::Stream::InputPath::COPY;
+  size_t reference_index = 0;
   std::array<ComPtr<ID3D12Resource>, FX_MAX_OUTPUTS> targets;
   std::array<TextureTransfer, FX_MAX_OUTPUTS> transfers;
   for (unsigned i = 0; i < targets.size(); ++i) {
@@ -327,6 +369,7 @@ void Production(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra) {
     if (!count) {
       gpu.Submit();
       Check(stream.TrackBase(input.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE), "production track 1x");
+      Check(stream.LastInputPath() == expected_path, "production history-only actual input path");
       gpu.Transition(input.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
       gpu.Submit();
       continue;
@@ -357,6 +400,7 @@ void Production(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra) {
       ++validated;
     }
     Check(stream.Recorded(), "production records at first actual phase");
+    Check(stream.LastInputPath() == expected_path, "production actual input path");
     Check(stream.ValidGroup() == !warmup, "production group mask");
     gpu.Transition(input.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     gpu.Submit();
@@ -366,6 +410,15 @@ void Production(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra) {
       auto output = gpu.ReadTexture(transfers[phase-1]);
       if (bgra) {
         for (size_t p = 0; p < output.size(); p += 4) std::swap(output[p], output[p+2]);
+      }
+      if (reference) {
+        if (compare) {
+          Check(reference_index < reference->size() && output == (*reference)[reference_index],
+                "typed view / copy output differs from identical typed input");
+        } else {
+          reference->push_back(output);
+        }
+        ++reference_index;
       }
       const double before = 12. * (seq - 1);
       const double shift = before + 12. * phase / (count + 1);
@@ -382,13 +435,17 @@ void Production(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra) {
     }
   }
   Check(stream.Drain(), "production drain reusable slots");
+  Check(!compare || (reference && reference_index == reference->size()), "complete phase equivalence");
   std::cout << "production passed encoding=" << int(encoding) << " bgra=" << bgra
+    << " storage=" << static_cast<unsigned>(source_format) << " input_path=" << static_cast<unsigned>(expected_path)
+    << " version=" << stream.SdkVersion() << " caps=" << stream.SdkCaps()
+    << " exact_phase_comparison=" << (compare ? reference_index : 0)
     << " validated_phases=" << validated << '\n';
 }
 
 // A real compute evaluator followed by a skipped 1x group requires a
 // staging copy on the original direct queue for PRESENT/COPY_DEST input.
-void CrossQueueHistory(Gpu& gpu, const Runtime& runtime, const wchar_t* dll) {
+void CrossQueueHistory(Gpu& gpu, const Runtime& runtime, const wchar_t* dll, bool typeless = false) {
   namespace fx = renodx::addons::dlss5::temporal_backend::frayxel;
   constexpr UINT width = 512, height = 256;
   constexpr auto space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
@@ -414,7 +471,8 @@ void CrossQueueHistory(Gpu& gpu, const Runtime& runtime, const wchar_t* dll) {
   };
   fx::Stream stream;
   Check(stream.Initialize(gpu.queue.Get(), dll, 0), "cross-queue initialize");
-  auto source = gpu.Texture(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COPY_DEST);
+  auto source = gpu.Texture(width, height, typeless ? DXGI_FORMAT_R8G8B8A8_TYPELESS : DXGI_FORMAT_R8G8B8A8_UNORM,
+                            D3D12_RESOURCE_STATE_COPY_DEST);
   auto target = gpu.Texture(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COPY_DEST);
   auto upload = gpu.CreateTextureTransfer(source.Get());
   auto transfer = gpu.CreateTextureTransfer(target.Get());
@@ -429,6 +487,8 @@ void CrossQueueHistory(Gpu& gpu, const Runtime& runtime, const wchar_t* dll) {
   Check(stream.Acquire({list.Get(), source.Get(), target.Get(), 1, 1, false}).image == nullptr,
         "compute warmup only");
   Check(stream.Recorded(), "compute SDK history");
+  Check(stream.LastInputPath() == (typeless ? fx::Stream::InputPath::TYPED_VIEW : fx::Stream::InputPath::DIRECT),
+        "cross-queue initial input path");
   submit_compute(1);
   Check(stream.End(complete.Get(), 1, true) && stream.Drain(), "initial compute history retired");
 
@@ -475,6 +535,7 @@ void CrossQueueHistory(Gpu& gpu, const Runtime& runtime, const wchar_t* dll) {
   gpu.Submit();
   Check(stream.Begin(1, 6, 100000002, space, false), "valid history seed begin");
   Check(stream.TrackBase(source.Get(), D3D12_RESOURCE_STATE_COPY_DEST), "valid staged 1x");
+  Check(stream.LastInputPath() == fx::Stream::InputPath::DIRECT, "owner staging still required for compute");
   Check(stream.End(complete.Get(), 1, true), "valid staged 1x already sealed");
   gpu.Submit();
   Check(stream.Drain(), "valid staged 1x retired");
@@ -504,6 +565,136 @@ void CrossQueueHistory(Gpu& gpu, const Runtime& runtime, const wchar_t* dll) {
   Check(midpoint < std::min(previous, current), "cross-queue recovery uses real adjacent history");
   std::cout << "cross-queue rejected=" << FXRT_SLOT_COUNT << " pinned=" << copies_pending << " exhausted=" << exhausted
             << " retired=1 midpoint=" << midpoint << " previous=" << previous << " current=" << current << '\n';
+}
+
+
+void TypedViewSlots(Gpu& gpu, const wchar_t* dll) {
+  namespace fx = renodx::addons::dlss5::temporal_backend::frayxel;
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  constexpr auto space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  constexpr UINT width = 512, height = 256;
+  fx::Stream stream;
+  Check(stream.Initialize(gpu.queue.Get(), dll, 0) && stream.SupportsTypedViews(), "typed slots initialize");
+  struct Work {
+    ComPtr<ID3D12Resource> source, target;
+    TextureTransfer upload, transfer;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+  };
+  std::array<Work, FXRT_SLOT_COUNT> work;
+  for (unsigned i = 0; i < work.size(); ++i) {
+    auto& w = work[i];
+    w.source = gpu.Texture(width, height, DXGI_FORMAT_R8G8B8A8_TYPELESS, D3D12_RESOURCE_STATE_COPY_DEST);
+    w.target = gpu.Texture(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COPY_DEST);
+    w.upload = gpu.CreateTextureTransfer(w.source.Get());
+    w.transfer = gpu.CreateTextureTransfer(w.target.Get());
+    Check(SUCCEEDED(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&w.allocator)))
+        && SUCCEEDED(gpu.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, w.allocator.Get(), nullptr,
+                                                   IID_PPV_ARGS(&w.list))), "separate in-flight list");
+    const auto pixels = Pattern(width, height, Encoding::SDR, 12. * (i + 1));
+    gpu.UploadTexture(w.source.Get(), w.upload, pixels.data(), pixels.size(), w.upload.row_bytes);
+    gpu.Transition(w.source.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
+    gpu.Submit();
+  }
+  ComPtr<ID3D12Fence> gate, retire;
+  Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)))
+      && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&retire))), "typed slots fences");
+  struct ReleaseGate {
+    ID3D12Fence* fence;
+    ~ReleaseGate() { fence->Signal(1); }
+  } release{gate.Get()};
+  Check(SUCCEEDED(gpu.queue->Wait(gate.Get(), 1)), "hold actual GPU reads");
+  bool all_recorded = true;
+  unsigned submitted = 0;
+  for (unsigned i = 0; i < work.size(); ++i) {
+    auto& w = work[i];
+    if (!stream.Begin(1, i + 1, 16666667ull * (i + 1), space, false, true)) {
+      all_recorded = false;
+      break;
+    }
+    const auto output = stream.Acquire({w.list.Get(), w.source.Get(), w.target.Get(), 1, 1, false});
+    all_recorded &= stream.Recorded() && stream.LastInputPath() == fx::Stream::InputPath::TYPED_VIEW
+        && (i == 0 ? !output.image : output.image && stream.ValidGroup());
+    if (output.image) {
+      D3D12_RESOURCE_BARRIER barrier{};
+      barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      barrier.Transition = {output.image, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            output.state, D3D12_RESOURCE_STATE_COPY_SOURCE};
+      w.list->ResourceBarrier(1, &barrier);
+      w.list->CopyResource(w.target.Get(), output.image);
+      std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+      w.list->ResourceBarrier(1, &barrier);
+    }
+    Check(SUCCEEDED(w.list->Close()), "typed slots list close");
+    ID3D12CommandList* lists[]{w.list.Get()};
+    gpu.queue->ExecuteCommandLists(1, lists);
+    Check(SUCCEEDED(gpu.queue->Signal(retire.Get(), i + 1)), "typed slots submitted fence");
+    ++submitted;
+    all_recorded &= stream.End(retire.Get(), i + 1, true);
+    // The fixture no longer owns this input: the production slot must hold
+    // the original typeless resource until the real GPU reader is finished.
+    w.source.Reset();
+  }
+  const bool pinned = !stream.InputsRetired() && retire->GetCompletedValue() == 0;
+  const bool exhausted = !stream.Begin(1, work.size() + 1, 16666667ull * (work.size() + 1), space, false, true);
+  Check(SUCCEEDED(gate->Signal(1)), "release typed slots");
+  gpu.Submit();
+  Check(all_recorded && submitted == work.size() && pinned && exhausted, "three actual typed input slots remain pinned");
+  Check(stream.InputsRetired() && stream.Drain(), "typed input slots retire");
+  for (unsigned i = 1; i < work.size(); ++i) {
+    auto& w = work[i];
+    gpu.Transition(w.target.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu.RecordTextureReadback(w.target.Get(), w.transfer);
+    gpu.Submit();
+    const auto pixels = gpu.ReadTexture(w.transfer);
+    const double shift = 12. * (i + .5);
+    const auto error = Distance(pixels, Pattern(width, height, Encoding::SDR, shift), width, height, Encoding::SDR);
+    const auto prev = Distance(pixels, Pattern(width, height, Encoding::SDR, shift - 6), width, height, Encoding::SDR);
+    const auto next = Distance(pixels, Pattern(width, height, Encoding::SDR, shift + 6), width, height, Encoding::SDR);
+    Check(error < std::min(prev, next), "retired typed slot produced correct history");
+    std::cout << "typed-slot phase=" << i << " mae=" << error << " prev=" << prev << " next=" << next << '\n';
+  }
+  Check(stream.Begin(1, work.size() + 1, 16666667ull * (work.size() + 1), space, false, true),
+        "typed slot reusable after retirement");
+  Check(stream.End(nullptr, 0, false) && stream.Drain(), "unused next slot ends cleanly");
+  std::cout << "typed-slots submitted=" << submitted << " pinned=" << pinned << " exhausted=" << exhausted << '\n';
+}
+
+void TypedViews(Runtime& rt, Gpu& gpu, const wchar_t* dll, bool legacy) {
+  namespace fx = renodx::addons::dlss5::temporal_backend::frayxel;
+  FxRtCaps caps{sizeof(caps)};
+  rt.Expect(rt.api.getCaps(gpu.queue.Get(), &caps), FXRT_OK, "typed SDK capability");
+  const bool views = rt.views && (caps.flags & FXRT_CAP_TYPED_VIEWS);
+  Check(legacy ? !views : views && rt.version >= 0x00080003u, "actual SDK version and typed view capability");
+  std::cout << "typed-sdk version=" << rt.version << " caps=" << caps.flags << " views=" << views << '\n';
+  for (const auto [encoding, bgra] : std::array<std::pair<Encoding, bool>, 4>{{
+        {Encoding::SDR, false}, {Encoding::SDR, true}, {Encoding::PQ, false}, {Encoding::SCRGB, false}}}) {
+    const auto typeless = TypelessFormat(encoding, bgra);
+    Check(fx::Stream::CompatibleTypedInputView(typeless, D3D12_RESOURCE_FLAG_NONE)
+        && !fx::Stream::CompatibleTypedInputView(typeless, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE),
+        "DENY_SHADER_RESOURCE selects no typed view (descriptor policy, not valid color allocation)");
+    std::vector<std::vector<uint8_t>> reference;
+    Production(gpu, dll, encoding, bgra, DXGI_FORMAT_UNKNOWN, views, &reference);
+    Production(gpu, dll, encoding, bgra, typeless, views, &reference, true);
+    if (encoding == Encoding::SDR) {
+      const auto srgb = bgra ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+      Check(!fx::Stream::CompatibleTypedInputView(srgb, D3D12_RESOURCE_FLAG_NONE), "typed SRGB requires copy");
+      Production(gpu, dll, encoding, bgra, srgb, views, &reference, true);
+    }
+    if (views) {
+      // A separate SDK invocation proves its explicit-view arbitrary phases
+      // and zero-output history contract, unlike the uniform SL request.
+      Stream stream(rt, gpu, 512, 256, encoding, FXRT_STANDARD, true, true, bgra);
+      stream.Run(1, 2, false, true);
+      stream.Run(2, 1, false, true);
+      stream.Run(3, 4, false, true, false, true);
+    }
+  }
+  if (views) {
+    TypedViewSlots(gpu, dll);
+    CrossQueueHistory(gpu, rt, dll, true);
+  }
+  std::cout << "PASS: typed SDK view/update and legacy color copy paths\n";
 }
 
 // Offline replay of actual observed target-phase geometry (only as a clock
@@ -550,9 +741,13 @@ void ReplayPhysicalPhases(Runtime& rt, Gpu& gpu, const wchar_t* path) {
 int wmain(int argc, wchar_t** argv) {
   try {
     Check(argc == 3 || (argc == 4 && std::wstring(argv[2]) == L"6"),
-          "usage: frayxel_gpu <absolute SDK DLL> <0 quality / 1 1080p / 2 4K / 3 production / 4 cross-queue / 5 explicit nonuniform phases / 6 physical phase replay> [schedule]");
+          "usage: frayxel_gpu <absolute SDK DLL> <0 quality / 1 1080p / 2 4K / 3 production / 4 cross-queue / 5 explicit nonuniform phases / 6 physical phase replay / 7 typed views / 8 legacy views> [schedule]");
     Runtime rt(argv[1]);
     Gpu gpu(true);
+    if (std::wstring(argv[2]) == L"7" || std::wstring(argv[2]) == L"8") {
+      TypedViews(rt, gpu, argv[1], std::wstring(argv[2]) == L"8");
+      return 0;
+    }
     if (std::wstring(argv[2]) == L"6") {
       Check(argc == 4, "physical phase replay requires schedule");
       ReplayPhysicalPhases(rt, gpu, argv[3]);

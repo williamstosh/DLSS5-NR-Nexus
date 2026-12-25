@@ -15,9 +15,12 @@ pair and analytical motion positions; no display timings are inferred. -PhaseSch
 replays an externally validated actual target and separate causal forecast from a project tmp file
 against the same analytic content endpoints. GPU batch times include SDK work including history copy,
 not upload, readback, CPU submission or synchronization waits.
+-TypedViews verifies the v0.8.3 typed input views against identical typed and
+SRGB-copy inputs; -LegacyViews checks the same production input copy path with
+an older SDK. -SdkPath selects an explicit project-local comparison DLL.
 #>
 [CmdletBinding()]
-param([switch]$Performance, [switch]$UHD, [switch]$Production, [switch]$CrossQueue, [switch]$ExplicitPhaseStudy, [string]$PhaseSchedule, [string]$OutputDirectory = "tmp/tests/frayxel-$([guid]::NewGuid().ToString('N'))")
+param([switch]$Performance, [switch]$UHD, [switch]$Production, [switch]$CrossQueue, [switch]$ExplicitPhaseStudy, [switch]$TypedViews, [switch]$LegacyViews, [string]$SdkPath, [string]$PhaseSchedule, [string]$OutputDirectory = "tmp/tests/frayxel-$([guid]::NewGuid().ToString('N'))")
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 . (Join-Path $root 'tests/test-support.ps1')
@@ -33,7 +36,14 @@ Push-Location -LiteralPath $root
 try {
     $env:TEMP = $env:TMP = $env:TMPDIR = $out
     $out = Initialize-TestOutput $out
-    $dll = & (Join-Path $PSScriptRoot 'setup-frayxel.ps1') -VerifyOnly
+    if ($SdkPath) {
+        $dll = [IO.Path]::GetFullPath($SdkPath, $root)
+        if (!$dll.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) -or !(Test-Path -LiteralPath $dll -PathType Leaf)) {
+            throw 'Comparison SDK DLL must be a file inside the D-drive project.'
+        }
+    } else {
+        $dll = & (Join-Path $PSScriptRoot 'setup-frayxel.ps1') -VerifyOnly
+    }
     $source = Join-Path $root 'tests/frayxel_gpu.cpp'
     $hostRoot = Join-Path $root '.local/renodx'
     Push-Location -LiteralPath $out
@@ -54,7 +64,7 @@ try {
         $includesUsed = (Get-Content -LiteralPath (Join-Path $out 'dependencies.json') -Raw | ConvertFrom-Json).Data.Includes
         Get-FileHash -LiteralPath (@($dll,$source,$exe,$PSCommandPath) + @($includesUsed | Where-Object { $_.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) })) |
             ConvertTo-Json | Set-Content -LiteralPath 'inputs.json' -Encoding utf8
-        $perf = if ($PhaseSchedule) { '6' } elseif ($ExplicitPhaseStudy) { '5' } elseif ($CrossQueue) { '4' } elseif ($Production) { '3' } elseif ($UHD) { '2' } elseif ($Performance) { '1' } else { '0' }
+        $perf = if ($TypedViews) { '7' } elseif ($LegacyViews) { '8' } elseif ($PhaseSchedule) { '6' } elseif ($ExplicitPhaseStudy) { '5' } elseif ($CrossQueue) { '4' } elseif ($Production) { '3' } elseif ($UHD) { '2' } elseif ($Performance) { '1' } else { '0' }
         $arguments = @($dll,$perf)
         if ($PhaseSchedule) {
             $schedule = [IO.Path]::GetFullPath($PhaseSchedule, $root)

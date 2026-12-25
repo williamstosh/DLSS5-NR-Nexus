@@ -33,6 +33,14 @@ using NativeInterface = IUnknown* (*)(IUnknown*) noexcept;
 // those same images; a new multiplier never advances temporal history twice.
 class Stream {
  public:
+  enum class InputPath : uint32_t { DIRECT, COPY, TYPED_VIEW };
+
+  static bool CompatibleTypedInputView(DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags) noexcept {
+    return !(flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+        && (format == DXGI_FORMAT_R8G8B8A8_TYPELESS || format == DXGI_FORMAT_B8G8R8A8_TYPELESS
+            || format == DXGI_FORMAT_R10G10B10A2_TYPELESS || format == DXGI_FORMAT_R16G16B16A16_TYPELESS);
+  }
+
   Stream() = default;
   Stream(const Stream&) = delete;
   Stream& operator=(const Stream&) = delete;
@@ -66,15 +74,27 @@ class Stream {
     if (!module_) return false;
     const auto get = reinterpret_cast<FxRtGetApi12Fn>(GetProcAddress(module_, "fxGetRealtimeApiD3D12"));
     phases_ = reinterpret_cast<FxRtRecordPhases12Fn>(GetProcAddress(module_, "fxRecordPhasesD3D12"));
+    const auto get_version = reinterpret_cast<FxGetVersionFn>(GetProcAddress(module_, "fxGetVersion"));
+    if (get_version) {
+      sdk_version_ = get_version();
+    }
     api_.structSize = sizeof(api_);
     FxRtCaps caps{sizeof(caps)};
     if (!get || get(FXRT_ABI_V2, &api_) != FXRT_OK || api_.abiVersion != FXRT_ABI_V2
         || api_.getCaps(owner_.Get(), &caps) != FXRT_OK || !(caps.flags & FXRT_CAP_FLOW)) return false;
+    sdk_caps_ = caps.flags;
+    if (caps.flags & FXRT_CAP_TYPED_VIEWS) {
+      views_ = reinterpret_cast<FxRtRecordViews12Fn>(GetProcAddress(module_, "fxRecordViewsD3D12"));
+    }
     capacity_ = std::min<uint32_t>(FX_MAX_OUTPUTS, caps.maxFlowMultiplier ? caps.maxFlowMultiplier - 1 : 0);
     return capacity_ && SUCCEEDED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&work_fence_)));
   }
 
   uint32_t Capacity() const noexcept { return capacity_; }
+  uint32_t SdkVersion() const noexcept { return sdk_version_; }
+  uint32_t SdkCaps() const noexcept { return sdk_caps_; }
+  bool SupportsTypedViews() const noexcept { return views_ != nullptr; }
+  InputPath LastInputPath() const noexcept { return input_path_; }
   uint64_t ImageBytes() const noexcept { return handle_ ? api_.imageBytes(handle_) : 0; }
   bool Recorded() const noexcept { return active_ && active_->recorded; }
   bool ValidGroup() const noexcept {
@@ -102,6 +122,7 @@ class Stream {
     next_ = (static_cast<uint32_t>(slot - slots_.data()) + 1) % slots_.size();
     slot->count = slot->valid = 0;
     slot->attempted = false;
+    input_path_ = InputPath::DIRECT;
     epoch_ = epoch;
     seq_ = seq;
     real_ordinal_ = real_ordinal ? real_ordinal : seq;
@@ -505,7 +526,14 @@ class Stream {
                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) return false;
       input.outputs[i] = s.images[i].Get();
     }
-    if (fmt != desc.Format || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
+    // An explicit compatible UNORM/FLOAT view avoids the per-frame format
+    // copy only for typeless resources. Typed SRGB and DENY_SHADER_RESOURCE
+    // cannot be rebound this way, even on the new SDK.
+    const bool explicit_view = views_ && CompatibleTypedInputView(desc.Format, desc.Flags);
+    if (explicit_view) {
+      input_path_ = InputPath::TYPED_VIEW;
+    } else if (fmt != desc.Format || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
+      input_path_ = InputPath::COPY;
       if (!Texture(device_.Get(), s.typed, desc.Width, desc.Height, fmt, D3D12_RESOURCE_FLAG_NONE,
                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) return false;
       CopyInput(list, base, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, s.typed.Get());
@@ -548,12 +576,19 @@ class Stream {
     }
 #endif
     int recorded;
-    if (!count && phases_) {
+    if (!count && (phases_ || explicit_view)) {
       input.multiplier = input.outputMask = 0;
       const FxRtPhases empty{};
-      recorded = phases_(handle_, &input, &empty, &result);
-    } else
+      if (explicit_view) {
+        recorded = views_(handle_, &input, fmt, output_format, &empty, &result);
+      } else {
+        recorded = phases_(handle_, &input, &empty, &result);
+      }
+    } else if (explicit_view) {
+      recorded = views_(handle_, &input, fmt, output_format, nullptr, &result);
+    } else {
       recorded = api_.record(handle_, &input, &result);
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (trace_enabled) {
       if (recorded < 0 && !traced_device_failure_) {
@@ -588,7 +623,10 @@ class Stream {
           TraceLoggingString(recorded < 0 && api_.lastError ? api_.lastError() : "", "SdkError"),
           TraceLoggingUInt32(static_cast<uint32_t>(list->GetType()), "ListType"),
           TraceLoggingUInt32(static_cast<uint32_t>(desc.Format), "ResourceFormat"),
-          TraceLoggingUInt32(desc.Flags, "ResourceFlags"), TraceLoggingUInt64(desc.Width, "Width"),
+          TraceLoggingUInt32(desc.Flags, "ResourceFlags"),
+          TraceLoggingUInt32(static_cast<uint32_t>(input_path_), "InputPath"),
+          TraceLoggingUInt32(sdk_version_, "SdkVersion"), TraceLoggingUInt32(sdk_caps_, "SdkCaps"),
+          TraceLoggingUInt64(desc.Width, "Width"),
           TraceLoggingUInt32(desc.Height, "Height"), TraceLoggingUInt32(desc.MipLevels, "MipLevels"),
           TraceLoggingUInt32(desc.DepthOrArraySize, "ArraySize"), TraceLoggingUInt32(desc.SampleDesc.Count, "Samples"),
           TraceLoggingBool(reset_, "Reset"),
@@ -629,6 +667,9 @@ class Stream {
   HMODULE module_ = nullptr;
   FxRtApi12 api_{};
   FxRtRecordPhases12Fn phases_ = nullptr;
+  FxRtRecordViews12Fn views_ = nullptr;
+  uint32_t sdk_version_ = 0, sdk_caps_ = 0;
+  InputPath input_path_ = InputPath::DIRECT;
   FxRtStream12* handle_ = nullptr;
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> owner_, lane_;
