@@ -164,12 +164,14 @@ class Output final : public temporal_backend::HdrOutputDx12 {
  public:
   Output(ID3D12Device* device, sr::Api api, HdrTargetDx12 target, uint32_t requested,
          HWND window = nullptr, hdr::DisplayBrightness display = {})
-      : device_(device), api_(api), target_(target), brightness_(window, display) {
+      : device_(device), api_(api), target_(target), window_(window), brightness_(window, display) {
+    hdr::external::attached_outputs.fetch_add(1, std::memory_order_relaxed);
     latest_.requested_output = requested;
     latest_.output = (target.format == DXGI_FORMAT_R10G10B10A2_UNORM ? 1u : 2u);
   }
 
   ~Output() {
+    hdr::external::attached_outputs.fetch_sub(1, std::memory_order_relaxed);
 #if defined(NR_NEXUS_DEV_CONTROL)
     video_capture::Retire(this);
 #endif
@@ -222,14 +224,20 @@ class Output final : public temporal_backend::HdrOutputDx12 {
         .hud_protection = settings.hud_protection * .01f};
     ID3D12Resource* auxiliary = nullptr;
     timer_.Begin(device_.Get(), frame);
-    if (frame.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
-        || frame.color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
+    const auto external = hdr::external::Consume(api_ == sr::Api::VULKAN ? hdr::external::vulkan_source
+        : hdr::external::Source{window_, reinterpret_cast<uint64_t>(frame.application_color)});
+    auto source_space = frame.color_space;
+    if (external == hdr::external::Encoding::PQ) source_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    if (external == hdr::external::Encoding::SCRGB) source_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+    if (source_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        || source_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
       // A game or add-on can enable HDR after the initial SDR swap chain.
       // Do not change its tone curve, luminance, saturation or reference white.
-      latest_.state = State::NATIVE;
-      latest_.reason = "hdr_input";
-      shader.mode = (frame.color_space == target_.color_space ? 7u
-                     : frame.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? 5u : 6u);
+      const bool shader_hdr = (external == hdr::external::Encoding::PQ || external == hdr::external::Encoding::SCRGB);
+      latest_.state = shader_hdr ? State::EXTERNAL : State::NATIVE;
+      latest_.reason = shader_hdr ? "external_hdr_effect" : "hdr_input";
+      shader.mode = (source_space == target_.color_space ? 7u
+                     : source_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? 5u : 6u);
     } else if (latest_.display.monitor && !latest_.display.hdr_active) {
       shader.mode = 0;
       latest_.state = State::NO_HDR_DISPLAY;
@@ -400,6 +408,7 @@ class Output final : public temporal_backend::HdrOutputDx12 {
   ComPtr<ID3D12Device> device_;
   const sr::Api api_;
   const HdrTargetDx12 target_;
+  const HWND window_;
   BrightnessProbe brightness_;
   hdr::Status latest_;
   hdr::Settings settings_{};

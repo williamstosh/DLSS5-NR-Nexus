@@ -611,8 +611,14 @@ class VulkanMfg {
     struct RestoreFrame {
       Frame*& current;
       Frame* previous;
-      ~RestoreFrame() { current = previous; }
-    } restore{current_, std::exchange(current_, enable ? &frame : nullptr)};
+      hdr::external::Source previous_hdr;
+      ~RestoreFrame() {
+        current = previous;
+        hdr::external::vulkan_source = previous_hdr;
+      }
+    } restore{current_, std::exchange(current_, enable ? &frame : nullptr),
+              std::exchange(hdr::external::vulkan_source,
+                            hdr::external::Source{window_, reinterpret_cast<uint64_t>(slot.image)})};
     const auto hr = frontend_->Present(sync_, 0);
     // VFG queues the base for a separate writer. Intake is not a physical flip.
     frame.base_accepted = hr == S_OK;

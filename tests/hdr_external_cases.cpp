@@ -1,0 +1,47 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#include <hdr/external.hpp>
+#include <cassert>
+#include <iostream>
+
+int main() {
+  using namespace renodx::addons::dlss5::hdr::external;
+  static_assert(Identify("RenoFXHDRToolkit.fx", "RenoFX") == Effect::RENOFX);
+  static_assert(Identify("RenoFXHDRToolkit.fx", "RenoFXOutput") == Effect::RENOFX_OUTPUT);
+  static_assert(Identify("RenoFXHDRToolkit.fx", "RenoFXAnalysis") == Effect::NONE);
+  static_assert(Identify("lilium__hdr_and_sdr_analysis.fx", "lilium__hdr_and_sdr_analysis") == Effect::NONE);
+  static_assert(Identify("lilium__inverse_tone_mapping.fx", "lilium__inverse_tone_mapping") == Effect::LILIUM);
+  static_assert(Identify("lilium__map_sdr_into_hdr.fx", "lilium__map_SDR_into_HDR") == Effect::LILIUM);
+  static_assert(Identify("AdvancedAutoHDR.fx", "AdvancedAutoHDR") == Effect::PUMBO);
+  static_assert(Resolve(Effect::RENOFX, Surface::UNORM10, 5) == Encoding::PQ);
+  static_assert(Resolve(Effect::RENOFX, Surface::FLOAT16, 6) == Encoding::SCRGB);
+  static_assert(Resolve(Effect::RENOFX, Surface::UNORM8, 6) == Encoding::NONE);
+  static_assert(Resolve(Effect::RENOFX, Surface::UNORM8, 3) == Encoding::SDR);
+  static_assert(Resolve(Effect::RENOFX, Surface::UNORM10, 0) == Encoding::NONE);
+  static_assert(Resolve(Effect::RENOFX, Surface::UNORM10, 5, true) == Encoding::NONE);
+  static_assert(Resolve(Effect::RENOFX_OUTPUT, Surface::UNORM10, 5, true) == Encoding::PQ);
+  static_assert(Resolve(Effect::RENOFX_OUTPUT, Surface::UNORM10, 5, false) == Encoding::NONE);
+  static_assert(Resolve(Effect::RENOFX_OUTPUT, Surface::UNORM10, 5, true, 2) == Encoding::NONE);
+  static_assert(Resolve(Effect::PUMBO, Surface::UNORM10, 2) == Encoding::PQ);
+  static_assert(Resolve(Effect::PUMBO, Surface::FLOAT16, 1) == Encoding::SCRGB);
+  static_assert(Resolve(Effect::PUMBO, Surface::UNORM8, 1) == Encoding::NONE);
+  static_assert(Resolve(Effect::PUMBO, Surface::UNORM10, 3) == Encoding::NONE);
+  static_assert(Resolve(Effect::LILIUM, Surface::UNORM10, 3) == Encoding::PQ);
+  static_assert(Resolve(Effect::LILIUM, Surface::UNORM8, 3) == Encoding::NONE);
+  static_assert(Resolve(Effect::LILIUM, Surface::FLOAT16, 2) == Encoding::SCRGB);
+  static_assert(Resolve(Effect::LILIUM, Surface::FLOAT16, 254) == Encoding::NONE);
+
+  int first{}, second{};
+  const Source a{&first, 11}, b{&second, 11}, c{&first, 12};
+  auto* runtime = reinterpret_cast<reshade::api::effect_runtime*>(&first);
+  observations.frames.emplace(runtime, Receipt{.source = a, .encoding = Encoding::PQ, .complete = true});
+  assert(Consume(b) == Encoding::NONE);
+  assert(Consume(c) == Encoding::NONE);
+  assert(Consume(a) == Encoding::PQ);
+  assert(Consume(a) == Encoding::NONE);
+  observations.frames.emplace(runtime, Receipt{.source = a, .encoding = Encoding::PQ, .complete = false});
+  assert(Consume(a) == Encoding::NONE);
+  observations.frames.emplace(runtime, Receipt{.source = a, .encoding = Encoding::SCRGB, .complete = true});
+  Forget(runtime);
+  assert(Consume(a) == Encoding::NONE);
+  std::cout << "HDR effect declaration and resource receipts: passed\n";
+}

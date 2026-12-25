@@ -97,6 +97,7 @@
 #include "sr/policy.hpp"
 #include "sr/video.hpp"
 #include "hdr/config.hpp"
+#include "hdr/external.hpp"
 #include "cmd_slots.hpp"
 #include "codec_gain.hpp"
 #include "foveated_nr_dx12.hpp"
@@ -46315,6 +46316,19 @@ inline void RegisterReShadeCallbacks() {
   reshade::register_event<reshade::addon_event::finish_present>(internal::OnFinishPresent);
   reshade::register_event<reshade::addon_event::reshade_begin_effects>(internal::OnOrdinaryBeginEffects);
   reshade::register_event<reshade::addon_event::reshade_render_technique>(internal::OnOrdinaryRenderTechnique);
+  reshade::register_event<reshade::addon_event::reshade_begin_effects>(
+      +[](reshade::api::effect_runtime* runtime, reshade::api::command_list* commands,
+           reshade::api::resource_view view, reshade::api::resource_view srgb) {
+        internal::GuardHook([&] { hdr::external::Begin(runtime, commands, view, srgb); });
+      });
+  reshade::register_event<reshade::addon_event::reshade_render_technique>(
+      +[](reshade::api::effect_runtime* runtime, reshade::api::effect_technique technique,
+           reshade::api::command_list* commands, reshade::api::resource_view view, reshade::api::resource_view srgb) {
+        internal::GuardHook([&] { hdr::external::Technique(runtime, technique, commands, view, srgb); });
+      });
+  reshade::register_event<reshade::addon_event::reshade_finish_effects>(hdr::external::Finish);
+  reshade::register_event<reshade::addon_event::finish_present>(hdr::external::FinishPresent);
+  reshade::register_event<reshade::addon_event::destroy_effect_runtime>(hdr::external::Forget);
   reshade::register_event<reshade::addon_event::init_effect_runtime>(+[](reshade::api::effect_runtime* runtime) {
     internal::OnInitEffectRuntime(runtime);
     if (internal::monitor_runtime.load() == runtime) internal::RefreshHostOverlayHotkey(runtime);
