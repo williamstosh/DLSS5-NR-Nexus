@@ -1,6 +1,6 @@
 # Nexus FG quality standard and evaluator
 
-This evaluator consumes a tightly packed native real-frame sequence and actual per-phase outputs produced from a decimated version of that sequence. Alpha is ignored. Input and predictions must match resolution, layout and encoding. The CSV columns are `left,right,target,phase,full_ms,producer_ms,local_vram_bytes`, with one prediction image per row and zero-based source indices. Each group must contain exactly all interior hold-outs. Supply a native timestamp CSV `index,qpc` for real comparisons; the evaluator excludes entire groups with missing/uneven cadence (default tolerance 15% of median observed native interval) before computing scores. No synthetic reference or optical-flow extrapolation replaces a missing true frame.
+This evaluator consumes a tightly packed native real-frame sequence and actual per-phase outputs produced from a decimated version of that sequence. Alpha is ignored. Input and predictions must match resolution, layout and encoding. The CSV columns are `left,right,target,phase,full_ms,producer_ms,local_vram_bytes`, with one prediction image per row and zero-based source indices. Declare the expected fixed multiplier with `--factor N`. For a sequence of F source frames the complete groups must be exactly (0,N), (N,2N), … through floor((F−1)/N) groups. Supply every interior hold-out in packed raw/CSV order, with phase j/N (six-decimal CSV round-off accepted); any missing group, missing phase, duplicate, reorder, overlap, wrong multiplier or wrong phase fails before scoring. Only an incomplete trailing source interval is omitted. Supply a native timestamp CSV `index,qpc` for real comparisons; the evaluator excludes entire groups with missing/uneven cadence (default tolerance 15% of median observed native interval) before computing scores. No synthetic reference or optical-flow extrapolation replaces a missing true frame.
 
 Install into a D-only project test dependency directory (not a system environment); for example, under PowerShell 7:
 
@@ -13,8 +13,9 @@ $env:PIP_CACHE_DIR = Join-Path $t 'pip-cache'
 $env:PYTHONPATH = Join-Path $t 'deps'
 $py = '.local/game-compare-venv/Scripts/python.exe'
 & $py -B -m pip install --target $env:PYTHONPATH --extra-index-url https://download.pytorch.org/whl/cpu 'torch==2.6.0+cpu' 'torchvision==0.21.0+cpu' 'lpips==0.1.4' 'scipy==1.15.3' 'numpy==2.4.6' 'opencv-python-headless==4.11.0.86'
+& $py -B tests/test_fg_quality_manifest.py
 & $py -B tests/test_frayxel_quality.py
-& $py -B tools/fg_quality.py --source $t/frames.raw --predictions $t/predictions.raw --csv $t/predictions.csv --timestamps $t/timestamps.csv --width 1920 --height 1080 --layout RGBA8 --encoding srgb --scene example --variant example --out $t/report.json
+& $py -B tools/fg_quality.py --source $t/frames.raw --predictions $t/predictions.raw --csv $t/predictions.csv --timestamps $t/timestamps.csv --factor 3 --width 1920 --height 1080 --layout RGBA8 --encoding srgb --scene example --variant example --out $t/report.json
 ```
 
 - PSNR: RGB code values normalized to [0,1], pooled MSE then logarithm; identical images have zero MSE and an undefined finite PSNR (JSON null). SSIM uses RGB channel mean, 11×11 Gaussian window (sigma 1.5), valid interior, K1=.01 and K2=.03. PQ values remain PQ for PSNR/SSIM; do not aggregate with SDR. The optional pinned OpenCV Gaussian implementation evaluates the exact same local-window definition as SciPy; the valid interior excludes boundary behavior. On a two-frame 3840×2160 native PQ sample the SSIM computation improved from 1.378 s to 0.477 s (2.89×), absolute score difference 2.52e−8. Reports record the implementation; deterministic positive/negative equivalence checks cover random shifts, near-identical flat areas, impulses and identity.
@@ -80,9 +81,11 @@ quantization PSNR, shared ideal-reference hash, model inputs and output hashes.
 & $py -B tools/fg_quality_color_pair.py prepare --out tmp/fg-quality/pair-sdr --encoding srgb
 & $py -B tools/fg_quality_color_pair.py prepare --out tmp/fg-quality/pair-pq --encoding pq
 # Generate the actual matching 4x phase outputs with tools/test-frayxel-quality.ps1.
-& $py -B tools/fg_quality_color_pair.py score --source tmp/fg-quality/pair-sdr --predictions $predictions --csv $phaseCsv --out tmp/fg-quality/pair-sdr-score.json
+& $py -B tools/fg_quality_color_pair.py score --source tmp/fg-quality/pair-sdr --predictions $predictions --csv $phaseCsv --factor 4 --out tmp/fg-quality/pair-sdr-score.json
 & $py -B tests/test_fg_quality_color_pair.py
 ```
+
+The common-linear score uses the same complete fixed-factor contract and verifies the prepared linear oracle and exact re-encoded source bytes, even when metric-only implementation changes after input generation.
 
 The full [paired comparison](frayxel-quality-results.md#same-content-color-encoding-control)
 uses the same occlusion trajectory, 13 frames at 512×256, 4×, all three Frayxel

@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 import fg_quality_fixture as fixture
+from fg_quality_manifest import validate_manifest, select_uniform_groups
 
 WHITE_NITS = 203.0
 TO_709 = np.array([[1.660491, -.587641, -.07285],
@@ -70,28 +71,35 @@ def generate(out, scene, width, height, frames, encoding):
     return manifest
 
 
-def score(source, predictions, csv_path):
+def score(source, predictions, csv_path, factor):
     import math
     import fg_quality as q
     q.torch.set_num_threads(min(q.torch.get_num_threads(), 8))
     if q.cv2 is not None:
         q.cv2.setNumThreads(2)
     meta = json.loads((source/"source.json").read_text(encoding="utf8"))
-    assert meta["conversion_sha256"] == sha(Path(__file__))
-    assert meta["fixture_sha256"] == sha(Path(fixture.__file__))
     assert meta["source_sha256"] == sha(source/"frames.raw")
     width, height, count = (meta[key] for key in ("width", "height", "frames"))
     encoding, layout = (meta[key] for key in ("encoding", "layout"))
     refs = q.raw_frames(source/"frames.raw", width, height, layout)
     preds = q.raw_frames(predictions, width, height, layout)
     rows = list(csv.DictReader(csv_path.open(encoding="utf-8-sig", newline="")))
-    assert len(rows) == len(preds) and len(refs) == count
-    ideal = [fixture.render(width, height, i, meta["scene"]).astype("<f4")
-             for i in range(count)]
-    h = hashlib.sha256()
-    for im in ideal:
+    if len(refs) != count:
+        raise ValueError("source frame count differs from manifest")
+    all_groups=validate_manifest(rows,count,factor,len(preds))
+    groups,excluded=select_uniform_groups(all_groups,count,source/"timestamps.csv",.15)
+    # Score-only code edits must not invalidate an unchanged prepared source.
+    # Reproduce the precise linear truth and encoded source bytes instead.
+    ideal = []
+    h, encoded_hash = hashlib.sha256(), hashlib.sha256()
+    for i in range(count):
+        linear=fixture.render(width,height,i,meta["scene"])
+        im=linear.astype("<f4")
+        ideal.append(im)
         h.update(im.tobytes())
-    assert h.hexdigest() == meta["ideal_linear_sha256"]
+        encoded_hash.update(fixture.encoded(encode(linear,encoding),layout).tobytes())
+    if h.hexdigest()!=meta["ideal_linear_sha256"] or encoded_hash.hexdigest()!=meta["source_sha256"]:
+        raise ValueError("source truth/encoding cannot be reproduced")
     actual = [decode(q.rgb(frame, layout), encoding).astype(np.float32) for frame in refs]
     quantization_mse = float(np.mean([np.mean((a-b)**2, dtype=np.float64)
                                      for a,b in zip(actual, ideal)]))
@@ -101,15 +109,9 @@ def score(source, predictions, csv_path):
     hashes = {k:sha(v) for k,v in weights.items()}
     assert hashes == {"alexnet_imagenet":"7be5be791159472b1fbf3c69796f7cb30dca7ad8466c2df70058c37116cdee02",
                       "lpips_calibration":"df73285e35b22355a2df87cdb6b70b343713b667eddbda73e1977e0c860835c0"}
-    groups = {}
-    for i,r in enumerate(rows):
-        l,rr,t = (int(r[k]) for k in ("left","right","target"))
-        assert 0 <= l < t < rr < count
-        groups.setdefault((l,rr), []).append((t,i,r))
     output = []
     outside = 0
-    for (l,r), items in sorted(groups.items()):
-        assert [t for t,i,rec in items] == list(range(l+1,r))
+    for (l,r), items in groups:
         prev_a,prev_b = ideal[l],actual[l]
         for t,i,rec in items:
             a,b = ideal[t],decode(q.rgb(preds[i],layout),encoding).astype(np.float32)
@@ -122,7 +124,9 @@ def score(source, predictions, csv_path):
             output.append(result)
             prev_a,prev_b=a,b
         output[-1]["temporal_right_delta_mae"]=float(np.abs((actual[r]-prev_b)-(ideal[r]-prev_a)).mean(dtype=np.float64))
-    return dict(schema="nexus-fg-color-pair-score/1", encoding=encoding,
+    return dict(schema="nexus-fg-color-pair-score/1", encoding=encoding, factor=factor,
+                source_frames=count, expected_complete_groups=len(all_groups),
+                excluded_nonuniform_groups=excluded,
                 common_space="linear BT.709 / 203 nit; unclamped linear PSNR/SSIM/time, shared sRGB LPIPS",
                 source_manifest_sha256=sha(source/"source.json"),
                 ideal_linear_sha256=h.hexdigest(), source_sha256=meta["source_sha256"],
@@ -146,6 +150,7 @@ def main():
     s.add_argument("--predictions", type=Path, required=True)
     s.add_argument("--csv", type=Path, required=True)
     s.add_argument("--out", type=Path, required=True)
+    s.add_argument("--factor",type=int,required=True)
     a=p.parse_args()
     root=Path(__file__).resolve().parents[1]
     if not a.out.resolve().is_relative_to(root/"tmp"):
@@ -155,7 +160,7 @@ def main():
             p.error("require at least 32x32, 3 frames")
         print(json.dumps(generate(a.out,a.scene,a.width,a.height,a.frames,a.encoding),indent=2))
     else:
-        result=score(a.source,a.predictions,a.csv)
+        result=score(a.source,a.predictions,a.csv,a.factor)
         with a.out.open("x",encoding="utf8") as f:
             json.dump(result,f,indent=2,allow_nan=False)
         print(json.dumps(result["summary"],indent=2))

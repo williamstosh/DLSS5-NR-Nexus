@@ -1,10 +1,12 @@
 import importlib.util
+import sys
 import unittest
 from pathlib import Path
 import numpy as np
 import torch
 import lpips
 
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
 spec = importlib.util.spec_from_file_location("quality", Path(__file__).resolve().parents[1]/"tools/fg_quality.py")
 quality = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(quality)
@@ -34,20 +36,25 @@ class Metrics(unittest.TestCase):
             self.assertAlmostEqual(fast[1],ref[1],places=5)
     def test_exact_pixel_reuse_preserves_timings(self):
         old={"left":0,"right":2,"target":1,"phase":".5","phase_index":1,"mse":.01,
-             "psnr_db":20.,"ssim":.8,"lpips":.15,"temporal_delta_mae":.11,"full_ms":"2"}
+             "psnr_db":20.,"identical":False,"ssim":.8,"lpips":.15,"temporal_delta_mae":.11,"temporal_right_delta_mae":.11,"full_ms":"2"}
         identity={"source":"s","predictions":"p","timestamps":"t"}
         prior={"encoding":"srgb","input_sha256":identity,
                "manifest_keys":quality.manifest_keys([old]),"rows":[old],
                "excluded_nonuniform_groups":[]}
         row={"left":"0","right":"2","target":"1","phase":".5","full_ms":"1","producer_ms":".8"}
-        rows,_=quality.reuse_identical(prior,identity,[row],{"encoding":"srgb"})
+        groups=quality.validate_manifest([row],3,2,1)
+        rows,_=quality.reuse_identical(prior,identity,[row],{"encoding":"srgb"},groups,[])
         self.assertEqual(rows[0]["mse"],old["mse"])
         self.assertEqual(rows[0]["full_ms"],"1")
         self.assertEqual(rows[0]["producer_ms"],".8")
         with self.assertRaises(ValueError):
-            quality.reuse_identical(prior,{**identity,"predictions":"different"},[row],{"encoding":"srgb"})
+            quality.reuse_identical(prior,{**identity,"predictions":"different"},[row],{"encoding":"srgb"},groups,[])
         with self.assertRaises(ValueError):
-            quality.reuse_identical(prior,identity,[{**row,"phase":".4"}],{"encoding":"srgb"})
+            quality.reuse_identical(prior,identity,[{**row,"phase":".4"}],{"encoding":"srgb"},groups,[])
+        with self.assertRaises(ValueError):
+            quality.reuse_identical({**prior,"rows":[]},identity,[row],{"encoding":"srgb"},groups,[])
+        with self.assertRaises(ValueError):
+            quality.reuse_identical({**prior,"excluded_nonuniform_groups":[{"left":0,"right":2}]},identity,[row],{"encoding":"srgb"},groups,[])
     def test_hdr_black_and_monotonic(self):
         code=np.stack([np.full((32,32,3),v,np.float32) for v in [0,.2,.4,.8,1]])
         values=[quality.display_rgb(x,"pq").mean() for x in code]

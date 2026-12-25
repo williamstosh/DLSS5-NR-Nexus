@@ -17,6 +17,8 @@ except ImportError:
 import torch
 import lpips
 
+from fg_quality_manifest import validate_manifest, select_uniform_groups, group_keys
+
 
 def sha256(path):
     with open(path, "rb") as f:
@@ -92,43 +94,9 @@ def perceptual(net, a, b, encoding, longest):
         return float(net(convert(a), convert(b)).item())
 
 
-def compute(args, net):
-    refs = raw_frames(args.source, args.width, args.height, args.layout)
-    preds = raw_frames(args.predictions, args.width, args.height, args.layout)
-    rows = list(csv.DictReader(args.csv.open(encoding="utf-8-sig", newline="")))
-    if len(rows) != len(preds):
-        raise ValueError("prediction manifest/raw length mismatch")
-    groups = {}
-    for i, row in enumerate(rows):
-        left,right,target = (int(row[k]) for k in ("left","right","target"))
-        if not (0<=left<target<right<len(refs)):
-            raise ValueError(row)
-        groups.setdefault((left,right), []).append((target,i,row))
+def compute(args, net, refs, preds, groups, excluded):
     out = []
-    times = None
-    excluded = []
-    if args.timestamps:
-        entries = list(csv.DictReader(args.timestamps.open(encoding="utf-8-sig", newline="")))
-        times = {int(row["index"]):int(row["qpc"]) for row in entries}
-        if len(times) != len(entries) or set(times) != set(range(len(refs))):
-            raise ValueError("timestamp indices must exactly identify every source frame")
-        deltas=np.diff([times[i] for i in range(len(refs))])
-        if np.any(deltas <= 0):
-            raise ValueError("timestamps not strictly increasing")
-        median=float(np.median(deltas))
-    for (left,right), items in sorted(groups.items()):
-        items.sort()
-        if [t for t,_,_ in items] != list(range(left+1,right)):
-            raise ValueError(f"missing/duplicate holdout within {(left,right)}")
-        if times is not None:
-            intervals=np.diff([times[i] for i in range(left,right+1)])
-            # Require actual adjacent native samples; reject dropped or uneven
-            # intervals rather than assigning a manufactured middle time.
-            expected=(times[right]-times[left])/(right-left)
-            if (np.max(np.abs(intervals-median)) > args.interval_tolerance*median
-                or max(abs((times[i]-times[left])-(i-left)*expected) for i in range(left+1,right)) > args.interval_tolerance*median):
-                excluded.append({"left":left,"right":right,"intervals_qpc":[int(x) for x in intervals]})
-                continue
+    for (left,right), items in groups:
         prev_a = prev_b = rgb(refs[left], args.layout)
         group = []
         for target,i,row in items:
@@ -183,7 +151,7 @@ def manifest_keys(rows):
     return [[int(r["left"]),int(r["right"]),int(r["target"]),str(r["phase"])] for r in rows]
 
 
-def reuse_identical(prior, input_identity, current_rows, settings):
+def reuse_identical(prior, input_identity, current_rows, settings, groups, excluded):
     """Only reuse pixel quality when complete raw inputs and ordered phases match."""
     if any(prior.get(k)!=v for k,v in settings.items()):
         raise ValueError("reused report metric settings differ")
@@ -192,6 +160,11 @@ def reuse_identical(prior, input_identity, current_rows, settings):
         raise ValueError("reused report image/timestamp identity differs")
     if prior.get("manifest_keys")!=manifest_keys(current_rows):
         raise ValueError("reused report complete ordered phase indices differ")
+    if prior.get("excluded_nonuniform_groups") != excluded:
+        raise ValueError("reused report excluded groups differ")
+    actual=[(int(r["left"]),int(r["right"]),int(r["target"])) for r in prior["rows"]]
+    if actual != group_keys(groups):
+        raise ValueError("reused report missing, duplicated, reordered or unexpected scored phase")
     pixel_keys=("phase_index","psnr_db","identical","ssim","mse","lpips",
                 "temporal_delta_mae","temporal_right_delta_mae")
     lookup={tuple(k):r for k,r in zip(manifest_keys(current_rows),current_rows)}
@@ -199,9 +172,13 @@ def reuse_identical(prior, input_identity, current_rows, settings):
     for old in prior["rows"]:
         k=(int(old["left"]),int(old["right"]),int(old["target"]),str(old["phase"]))
         row={**lookup[k],"left":k[0],"right":k[1],"target":k[2]}
+        if old.get("phase_index") != k[2]-k[0] or any(name not in old for name in pixel_keys[:-1]):
+            raise ValueError("incomplete reused pixel metrics")
+        if (k[2]==k[1]-1) != ("temporal_right_delta_mae" in old):
+            raise ValueError("incorrect reused endpoint metric")
         row.update({name:old[name] for name in pixel_keys if name in old})
         rows.append(row)
-    return rows, prior["excluded_nonuniform_groups"]
+    return rows, excluded
 
 
 def main():
@@ -209,6 +186,7 @@ def main():
     p.add_argument("--source",type=Path,required=True)
     p.add_argument("--predictions",type=Path,required=True)
     p.add_argument("--csv",type=Path,required=True)
+    p.add_argument("--factor",type=int,required=True,help="expected fixed interpolation multiplier N")
     p.add_argument("--width",type=int,required=True);p.add_argument("--height",type=int,required=True)
     p.add_argument("--layout",choices=["RGBA8","RGB10A2"],required=True)
     p.add_argument("--encoding",choices=["srgb","pq"],required=True)
@@ -219,6 +197,12 @@ def main():
     p.add_argument("--reuse-report",type=Path,help="reuse only a report with identical complete input/output bytes and ordered phases")
     p.add_argument("--scene",required=True);p.add_argument("--variant",required=True)
     a=p.parse_args()
+    refs=raw_frames(a.source,a.width,a.height,a.layout)
+    preds=raw_frames(a.predictions,a.width,a.height,a.layout)
+    with a.csv.open(encoding="utf-8-sig",newline="") as f:
+        manifest=list(csv.DictReader(f))
+    all_groups=validate_manifest(manifest,len(refs),a.factor,len(preds))
+    groups,excluded=select_uniform_groups(all_groups,len(refs),a.timestamps,a.interval_tolerance)
     started=time.perf_counter()
     torch.set_num_threads(min(torch.get_num_threads(),int(os.environ.get("NEXUS_FG_METRIC_THREADS","8"))))
     if cv2 is not None:
@@ -233,20 +217,18 @@ def main():
     if weight_hashes != expected:
         raise ValueError("LPIPS weight identity differs from calibrated reference")
     identities={k:sha256(getattr(a,k)) for k in ["source","predictions","csv","timestamps"] if getattr(a,k)}
-    settings={"width":a.width,"height":a.height,"layout":a.layout,"encoding":a.encoding,
+    settings={"factor":a.factor,"source_frames":len(refs),"expected_complete_groups":len(all_groups),"width":a.width,"height":a.height,"layout":a.layout,"encoding":a.encoding,
        "lpips_max_dimension":a.lpips_size,"weights_sha256":weight_hashes,
        "ssim_backend":f"OpenCV {cv2.__version__}" if cv2 is not None else "SciPy Gaussian",
        "torch_version":torch.__version__,"lpips_model":"AlexNet/LPIPS v0.1 calibrated",
        "interval_tolerance":a.interval_tolerance,"timestamps_verified":bool(a.timestamps)}
-    with a.csv.open(encoding="utf-8-sig",newline="") as f:
-        manifest=list(csv.DictReader(f))
     if a.reuse_report:
         prior=json.loads(a.reuse_report.read_text(encoding="utf8"))
-        rows,excluded=reuse_identical(prior,identities,manifest,settings)
+        rows,excluded=reuse_identical(prior,identities,manifest,settings,groups,excluded)
         reuse={"report_sha256":sha256(a.reuse_report),"variant":prior["variant"],
                "reason":"exact raw source, prediction, timestamp SHA and ordered phases; independent current timings"}
     else:
-        rows,excluded=compute(a,net)
+        rows,excluded=compute(a,net,refs,preds,groups,excluded)
         reuse=None
     result={"scene":a.scene,"variant":a.variant,**settings,
       "input_sha256":identities,"manifest_keys":manifest_keys(manifest),
