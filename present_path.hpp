@@ -4977,7 +4977,7 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
           auto* resource = PreFgResource(parameters, keys[role]);
           auto* native = static_cast<ID3D12Resource*>(native_game_frayxel::NativeFace(resource));
           const auto desc = (native ? native->GetDesc() : D3D12_RESOURCE_DESC{});
-          TraceLoggingWrite(hdr_trace::Provider(), "NativeSlHdrNgxColor", TraceLoggingLevel(5),
+          TraceLoggingWrite(hdr_trace::Provider(), "NativeStreamlineHdrNgxColor", TraceLoggingLevel(5),
               TraceLoggingPointer(handle, "Feature"), TraceLoggingPointer(list, "EvaluateList"),
               TraceLoggingBool(has_frame, "HasBackbufferFrameId"), TraceLoggingUInt64(frame_id, "BackbufferFrameId"),
               TraceLoggingUInt32(phase, "MultiFrameIndex"), TraceLoggingUInt32(count, "MultiFrameCount"),

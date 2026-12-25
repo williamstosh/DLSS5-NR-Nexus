@@ -1741,7 +1741,7 @@ inline void ObserveBackBufferTags(uint32_t viewport, const sl::ResourceTag* tags
         const uint32_t bit = 1u << ((role - 1) * 2 + (resource && resource->native ? 0 : 1));
         if (!(traced_roles.load(std::memory_order_relaxed) & bit) && trace::Enabled()
             && !(traced_roles.fetch_or(bit, std::memory_order_relaxed) & bit)) {
-          TraceLoggingWrite(trace::Provider(), "NativeSlHdrColorTag", TraceLoggingLevel(5),
+          TraceLoggingWrite(trace::Provider(), "NativeStreamlineHdrColorTag", TraceLoggingLevel(5),
               TraceLoggingUInt32(viewport, "Viewport"), TraceLoggingUInt32(frame.value_or(0), "Frame"),
               TraceLoggingBool(frame.has_value(), "HasFrame"), TraceLoggingUInt32(tag.type, "BufferType"),
               TraceLoggingUInt32(static_cast<uint32_t>(tag.lifecycle), "Lifecycle"),
