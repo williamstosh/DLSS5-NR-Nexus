@@ -738,11 +738,26 @@ struct NativeOptions {
   NativeLegacySourceTag legacy_source;
 };
 
+struct NativeFsrContextKey {
+  uint64_t provider;
+  uintptr_t context;
+  bool legacy;
+  friend bool operator==(const NativeFsrContextKey&, const NativeFsrContextKey&) = default;
+};
+struct NativeFsrContextHash {
+  size_t operator()(const NativeFsrContextKey& key) const noexcept {
+    return std::hash<uintptr_t>{}(key.context) ^ (std::hash<uint64_t>{}(key.provider) << 1) ^ size_t(key.legacy);
+  }
+};
+
 struct State {
   std::shared_mutex mutex;
   std::unordered_map<uintptr_t, Output> present;
   std::unordered_map<uintptr_t, Output> xefg;
   std::unordered_map<uint32_t, NativeOptions> native_options;
+  std::unordered_map<NativeFsrContextKey, OutputIdentity, NativeFsrContextHash> fsr_contexts;
+  std::unordered_map<uint64_t, OutputIdentity> fsr_epochs;
+  std::unordered_map<uintptr_t, std::vector<OutputIdentity>> fsr_legacy_sources;
   uint64_t generation = 0;
   uint64_t state_query = 0;
   int64_t xefg_ns = 0;
@@ -754,6 +769,22 @@ inline Output* FindOutput(const OutputIdentity& identity) {
   const auto it = outputs.find(identity.view != 0 ? identity.view : identity.swapchain);
   if (it == outputs.end() || it->second.identity != identity) return nullptr;
   return &it->second;
+}
+
+inline void ResetNativeFsrBinding(Output* output) {
+  const auto& fsr = output->fsr;
+  if (fsr.epoch == 0) return;
+  state.fsr_contexts.erase({fsr.provider, fsr.context, fsr.legacy});
+  state.fsr_epochs.erase(fsr.epoch);
+  if (fsr.legacy) {
+    for (const auto source : output->back_buffers) {
+      const auto it = state.fsr_legacy_sources.find(source);
+      if (it == state.fsr_legacy_sources.end()) continue;
+      std::erase(it->second, output->identity);
+      if (it->second.empty()) state.fsr_legacy_sources.erase(it);
+    }
+  }
+  output->fsr = {};
 }
 
 inline bool OwnsBackBuffer(const Output& output, uintptr_t back_buffer) {
@@ -1068,63 +1099,88 @@ inline void ObserveNativeFsrConfiguration(uint64_t provider, uintptr_t context, 
     bool enabled, bool legacy, uint64_t frame) {
   if (provider == 0 || context == 0) return;
   std::unique_lock lock(internal::state.mutex);
+  auto& state = internal::state;
+  const internal::NativeFsrContextKey key{provider, context, legacy};
   internal::Output* match = nullptr;
-  bool ambiguous = false;
-  for (auto& [_, output] : internal::state.present) {
-    auto& fsr = output.fsr;
-    if (fsr.context == context && fsr.provider == provider && fsr.legacy == legacy
-        && (!enabled || output.native_swapchain != chain)) fsr = {};
-    if (enabled && chain != 0 && output.native_swapchain == chain) {
-      if (match != nullptr) ambiguous = true;
-      match = &output;
+  if (const auto it = state.fsr_contexts.find(key); it != state.fsr_contexts.end()) {
+    match = internal::FindOutput(it->second);
+    if (match != nullptr && (!enabled || match->native_swapchain != chain || frame < match->fsr.latest_frame)) {
+      internal::ResetNativeFsrBinding(match);
+      match = nullptr;
     }
   }
-  if (match == nullptr || ambiguous) return;
+  if (!enabled || chain == 0) return;
+  if (match != nullptr) {
+    match->fsr.latest_frame = frame;
+    return;
+  }
+  // Only a new binding needs to resolve its SDK swapchain.
+  for (auto& [_, output] : state.present) {
+    if (output.native_swapchain != chain) continue;
+    if (match != nullptr) return;
+    match = &output;
+  }
+  if (match == nullptr) return;
+  internal::ResetNativeFsrBinding(match);
   auto& fsr = match->fsr;
-  if (fsr.context != context || fsr.provider != provider || fsr.legacy != legacy || frame < fsr.latest_frame) {
-    fsr = {.context = context, .provider = provider, .epoch = ++internal::state.generation, .legacy = legacy, .first_frame = frame, .latest_frame = frame};
-  } else {
-    fsr.latest_frame = frame;
+  fsr = {.context = context, .provider = provider, .epoch = ++state.generation,
+      .legacy = legacy, .first_frame = frame, .latest_frame = frame};
+  state.fsr_contexts[key] = match->identity;
+  state.fsr_epochs[fsr.epoch] = match->identity;
+  if (legacy) {
+    for (const auto source : match->back_buffers) {
+      state.fsr_legacy_sources[source].push_back(match->identity);
+    }
   }
 }
 
 inline uint64_t BeginNativeFsrGenerate(uint64_t provider, uintptr_t context, bool legacy, uintptr_t source, uint64_t frame) {
   if (provider == 0 || source == 0) return 0;
   std::shared_lock lock(internal::state.mutex);
-  const internal::Output* match = nullptr;
-  for (auto& [_, output] : internal::state.present) {
-    const auto& fsr = output.fsr;
-    if (fsr.provider != provider || fsr.legacy != legacy || fsr.context == 0) continue;
-    // Legacy Generate has no context parameter; only an actual matching
-    // source backbuffer can identify its configured physical output.
-    if (legacy ? !internal::OwnsBackBuffer(output, source)
-               : (fsr.context != context || frame < fsr.first_frame || frame > fsr.latest_frame)) continue;
-    if (match != nullptr) return 0;
-    match = &output;
+  const auto& state = internal::state;
+  if (!legacy) {
+    const auto it = state.fsr_contexts.find({provider, context, false});
+    const auto* output = it == state.fsr_contexts.end() ? nullptr : internal::FindOutput(it->second);
+    return output != nullptr && frame >= output->fsr.first_frame && frame <= output->fsr.latest_frame
+        ? output->fsr.epoch : 0;
   }
-  return match != nullptr ? match->fsr.epoch : 0;
+  // Legacy Generate has no context parameter. Lookup the actual backbuffer
+  // among configured legacy outputs only, rejecting ambiguous ownership.
+  const auto it = state.fsr_legacy_sources.find(source);
+  if (it == state.fsr_legacy_sources.end()) return 0;
+  uint64_t epoch = 0;
+  for (const auto identity : it->second) {
+    const auto* output = internal::FindOutput(identity);
+    if (output == nullptr || output->fsr.provider != provider) continue;
+    if (epoch != 0) return 0;
+    epoch = output->fsr.epoch;
+  }
+  return epoch;
 }
 
 inline void ObserveNativeFsrGenerate(uint64_t epoch, uint32_t generated, int64_t now_ns) {
   if (epoch == 0) return;
   std::unique_lock lock(internal::state.mutex);
-  auto it = std::ranges::find_if(internal::state.present, [epoch](const auto& pair) { return pair.second.fsr.epoch == epoch; });
-  if (it == internal::state.present.end()) return;
-  auto& fsr = it->second.fsr;
+  const auto it = internal::state.fsr_epochs.find(epoch);
+  auto* output = it == internal::state.fsr_epochs.end() ? nullptr : internal::FindOutput(it->second);
+  if (output == nullptr || output->fsr.epoch != epoch) return;
+  auto& fsr = output->fsr;
   fsr.multiplier = generated != 0 && generated <= 4 ? generated + 1 : 0;
   fsr.receipt_ns = fsr.multiplier != 0 ? now_ns : 0;
 }
 
 inline void InvalidateNativeFsrGenerate(uint64_t provider, uintptr_t context, bool legacy) {
   std::unique_lock lock(internal::state.mutex);
-  for (auto& [_, output] : internal::state.present) {
-    auto& fsr = output.fsr;
-    if (fsr.provider == provider && fsr.context == context && fsr.legacy == legacy) {
-      fsr.receipt_ns = 0;
-      fsr.multiplier = 0;
-      fsr.epoch = ++internal::state.generation;
-    }
-  }
+  auto& state = internal::state;
+  const auto it = state.fsr_contexts.find({provider, context, legacy});
+  auto* output = it == state.fsr_contexts.end() ? nullptr : internal::FindOutput(it->second);
+  if (output == nullptr) return;
+  auto& fsr = output->fsr;
+  fsr.receipt_ns = 0;
+  fsr.multiplier = 0;
+  state.fsr_epochs.erase(fsr.epoch);
+  fsr.epoch = ++state.generation;
+  state.fsr_epochs[fsr.epoch] = output->identity;
 }
 
 inline bool RecordNativeColourRequest(const OutputIdentity& identity, uint64_t binding, uint64_t call,
@@ -1287,6 +1343,7 @@ inline void RegisterPresentOutput(uintptr_t swapchain, uintptr_t device, uintptr
   auto& state = internal::state;
   auto& output = state.present[swapchain];
   internal::ResetNativeBinding(&output);
+  internal::ResetNativeFsrBinding(&output);
   output = {
       .identity = {.swapchain = swapchain, .device = device, .generation = ++state.generation},
       .native_swapchain = native_swapchain,
@@ -1305,6 +1362,7 @@ inline void DestroyPresentOutput(uintptr_t swapchain) {
           && (proxy.identity.swapchain == native || proxy.native_swapchain == native));
     });
     internal::ResetNativeBinding(&it->second);
+    internal::ResetNativeFsrBinding(&it->second);
     outputs.erase(it);
   }
 }
