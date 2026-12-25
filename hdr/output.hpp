@@ -314,6 +314,7 @@ class Output final : public temporal_backend::HdrOutputDx12 {
     latest_.peak_nits = settings.peak_nits;
     latest_.paper_white_nits = settings.paper_white_nits;
     latest_.sdk_result = 0;
+    latest_.d3d12_hresult = 0;
     latest_.state = State::ACTIVE;
     latest_.reason = "converted";
     // The single pass writes the downstream target directly unless a real
@@ -433,6 +434,7 @@ class Output final : public temporal_backend::HdrOutputDx12 {
         status = {.reason = "truehdr_unavailable"};
       }
       latest_.sdk_result = static_cast<uint32_t>(status.sdk);
+      latest_.d3d12_hresult = static_cast<uint32_t>(status.hresult);
       if (status.result == Result::READY) {
         auxiliary = neural_output_.Get();
         latest_.internal_encoding = static_cast<uint32_t>(hdr::Encoding::SCRGB);
@@ -578,7 +580,8 @@ class Output final : public temporal_backend::HdrOutputDx12 {
               << " display_advanced_profile_scope=" << static_cast<unsigned>(latest_.display.advanced_profile)
               << " white=" << latest_.paper_white_nits
               << " result=" << latest_.reason << " accepted=" << latest_.accepted
-              << " sdk=0x" << std::hex << latest_.sdk_result << std::dec;
+              << " sdk=0x" << std::hex << latest_.sdk_result << " d3d12_hresult=0x"
+              << static_cast<uint32_t>(latest_.d3d12_hresult) << std::dec;
       if (settings_.backend == Backend::TRUEHDR) {
         if (const auto identity = neural_.Identity()) {
           message << " runtime=" << identity.major << '.' << identity.minor << '.' << identity.patch;

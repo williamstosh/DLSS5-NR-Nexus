@@ -8,6 +8,7 @@
 
 #include <DirectXPackedVector.h>
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -148,8 +149,10 @@ int main(int argc, char** argv) {
         }
       });
       d3d12_test::Gpu gpu;
-      static unsigned calls = 0, released = 0;
+      static unsigned calls = 0;
+      static std::atomic_uint released = 0;
       static bool allow_hdr = true;
+      static bool close_create_list = false;
       static auto* const handle = reinterpret_cast<NVSDK_NGX_Handle*>(&calls);
       auto api = dlss::ApiDx12::Sdk();
       api.capabilities = +[](NVSDK_NGX_Parameter** value) {
@@ -168,8 +171,9 @@ int main(int argc, char** argv) {
         *bytes = 0;
         return (feature == FEATURE ? NVSDK_NGX_Result_Success : NVSDK_NGX_Result_Fail);
       };
-      api.create = +[](ID3D12GraphicsCommandList*, NVSDK_NGX_Feature feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle** value) {
+      api.create = +[](ID3D12GraphicsCommandList* list, NVSDK_NGX_Feature feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle** value) {
         *value = handle;
+        if (close_create_list && FAILED(list->Close())) return NVSDK_NGX_Result_Fail;
         return (feature == FEATURE ? NVSDK_NGX_Result_Success : NVSDK_NGX_Result_Fail);
       };
       api.release = +[](NVSDK_NGX_Handle* value) {
@@ -232,6 +236,32 @@ int main(int argc, char** argv) {
         Ready(dlss::RuntimeDx12::Destroy(&runtime));
       }
       Check(released == 1, "release feature after the last submission");
+      // Real WARP command-list rejection at the boundaries, with the SDK
+      // call intentionally replaced only by a deterministic test callback.
+      allow_hdr = true;
+      close_create_list = true;
+      dlss::RuntimeDx12* rejected_runtime = nullptr;
+      std::optional<dlss::Status> rejected_hdr;
+      dlss::RuntimeDx12::Create(api, {.device = gpu.device.Get(), .true_hdr_status = &rejected_hdr}, &rejected_runtime);
+      Check(rejected_runtime && rejected_hdr && rejected_hdr->result == Result::READY, "warmup failure fixture");
+      {
+        auto feature = sr::video::TrueHdrFeatureDx12::Start(std::make_shared<dlss::SessionDx12>(), rejected_runtime);
+        const auto deadline = Clock::now() + std::chrono::seconds(60);
+        auto status = feature->Read();
+        while (status.result == Result::BUSY && Clock::now() < deadline) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          status = feature->Read();
+        }
+        Check(status.result == Result::FAILED && FAILED(status.hresult) && status.sdk == NVSDK_NGX_Result_Success
+                  && status.reason && std::string_view(status.reason) == "truehdr_warmup_create_close"
+                  && calls == 3 && SUCCEEDED(gpu.device->GetDeviceRemovedReason()),
+              "actual rejected Close preserves successful SDK create and never evaluates or submits");
+      }
+      const auto release_deadline = Clock::now() + std::chrono::seconds(2);
+      while (released.load() != 2 && Clock::now() < release_deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      Check(released == 2, "rejected unsubmitted feature released once");
+      Ready(dlss::RuntimeDx12::Destroy(&rejected_runtime));
+      close_create_list = false;
     } else if (mode == "dx11") {
       // Direct D3D11 is an independent API reference. The production DX11
       // path consumes its already-synchronized D3D12 bridge image instead.

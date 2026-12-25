@@ -233,6 +233,28 @@ class VideoFeatureDx12 {
       hr = temporal_backend::AllocateVideoColor(device, output_size, TRUE_HDR ? DXGI_FORMAT_R16G16B16A16_FLOAT : format, &target);
     }
     if (FAILED(hr)) return {.hresult = hr, .reason = (TRUE_HDR ? "truehdr_warmup_resources" : "vsr_warmup_resources")};
+    // D3D12 can report recording errors only at Close. Keep that HRESULT
+    // alongside the actual result of the preceding NGX call.
+    const auto submit = [&](const Status& prior, UINT64 value, const char* close_reason, const char* submit_reason) -> Status {
+      auto result = list->Close();
+      if (FAILED(result)) return {.sdk = prior.sdk, .hresult = result, .reason = close_reason};
+      ID3D12CommandList* lists[]{list.Get()};
+      queue->ExecuteCommandLists(1, lists);
+      result = queue->Signal(fence.Get(), value);
+      // Private worker only. Retain the allocator, list, surfaces and feature
+      // until actual completion, or actual device removal.
+      while (fence->GetCompletedValue() < value && SUCCEEDED(device->GetDeviceRemovedReason())) {
+        if (FAILED(result)) result = queue->Signal(fence.Get(), value);
+        if (SUCCEEDED(result) && SUCCEEDED(fence->SetEventOnCompletion(value, nullptr))) continue;
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+      }
+      result = device->GetDeviceRemovedReason();
+      if (FAILED(result) || fence->GetCompletedValue() != value) {
+        result = FAILED(result) ? result : DXGI_ERROR_DEVICE_REMOVED;
+        return {.sdk = prior.sdk, .hresult = result, .reason = submit_reason};
+      }
+      return prior;
+    };
     Status status;
     for (;;) {
       // The worker is the only remaining owner after a stream closes.
@@ -269,28 +291,37 @@ class VideoFeatureDx12 {
       if (NVSDK_NGX_FAILED(result) || !handle_) {
         return {.sdk = result, .reason = (TRUE_HDR ? "truehdr_create_failed" : "vsr_create_failed")};
       }
-      status = Evaluate(list.Get(), source.Get(), target.Get(), options);
+      if constexpr (TRUE_HDR) {
+        status = {.result = Result::READY, .sdk = result};
+      } else {
+        status = Evaluate(list.Get(), source.Get(), target.Get(), options);
+      }
       break;
     }
-    hr = list->Close();
-    if (FAILED(hr)) return {.hresult = hr, .reason = (TRUE_HDR ? "truehdr_warmup_close" : "vsr_warmup_close")};
-    ID3D12CommandList* lists[]{list.Get()};
-    queue->ExecuteCommandLists(1, lists);
-    hr = queue->Signal(fence.Get(), 1);
-    // Once executed, keep the private list, its surfaces and the NGX
-    // feature together until the queue proves completion or the device
-    // is removed. The one-off worker can poll even if event setup fails.
-    while (fence->GetCompletedValue() == 0 && SUCCEEDED(device->GetDeviceRemovedReason())) {
-      if (FAILED(hr)) hr = queue->Signal(fence.Get(), 1);
-      if (SUCCEEDED(hr) && SUCCEEDED(fence->SetEventOnCompletion(1, nullptr))) continue;
-      std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    if constexpr (TRUE_HDR) {
+      // Establish actual GPU completion of feature creation before the first
+      // Evaluate on a fresh recording. This also separates the two native
+      // Close receipts instead of attributing a deferred recording error to NGX.
+      status = submit(status, 1, "truehdr_warmup_create_close", "truehdr_warmup_create_submission");
+      if (status.result != Result::READY) return status;
+      hr = allocator->Reset();
+      if (SUCCEEDED(hr)) hr = list->Reset(allocator.Get(), nullptr);
+      if (FAILED(hr)) return {.sdk = status.sdk, .hresult = hr, .reason = "truehdr_warmup_eval_reset"};
+      for (;;) {
+        if (worker.use_count() == 1) return {.reason = "truehdr_preparation_cancelled"};
+        const ngx_serial::PresentTurn turn(true);
+        if (!turn.owns()) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(4));
+          continue;
+        }
+        const DirectCallScope direct;
+        status = Evaluate(list.Get(), source.Get(), target.Get(), options);
+        break;
+      }
+      return submit(status, 2, "truehdr_warmup_eval_close", "truehdr_warmup_eval_submission");
+    } else {
+      return submit(status, 1, "vsr_warmup_close", "vsr_warmup_submission");
     }
-    hr = device->GetDeviceRemovedReason();
-    if (FAILED(hr) || fence->GetCompletedValue() != 1) {
-      return {.hresult = (FAILED(hr) ? hr : DXGI_ERROR_DEVICE_REMOVED),
-              .reason = (TRUE_HDR ? "truehdr_warmup_submission" : "vsr_warmup_submission")};
-    }
-    return status;
   }
 
   std::shared_ptr<Session> session_;

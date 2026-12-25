@@ -38,7 +38,8 @@ inline nlohmann::json HdrModel(const hdr::Status& model) {
           {"display_peak_nits", model.display.peak_nits}, {"display_fullscreen_nits", model.display.fullscreen_nits},
           {"display_minimum_nits", model.display.minimum_nits}, {"display_sdr_white_nits", model.display.sdr_white_nits},
           {"display_advanced_profile_scope", static_cast<unsigned>(model.display.advanced_profile)},
-          {"sdk_result", model.sdk_result ? nlohmann::json(model.sdk_result) : nlohmann::json(nullptr)}};
+          {"sdk_result", model.sdk_result ? nlohmann::json(model.sdk_result) : nlohmann::json(nullptr)},
+          {"d3d12_hresult", model.d3d12_hresult ? nlohmann::json(model.d3d12_hresult) : nlohmann::json(nullptr)}};
 }
 
 // Run only on the worker after the exact producer fence has completed.

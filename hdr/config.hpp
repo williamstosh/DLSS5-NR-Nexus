@@ -101,6 +101,7 @@ struct Status {
   float gpu_ms = -1.f;
   uint64_t scratch_bytes = 0;
   uint32_t sdk_result = 0;
+  uint32_t d3d12_hresult = 0;
   const char* reason = "not_attached";
   DisplayBrightness display;
   PeakSource peak_source = PeakSource::FALLBACK;
