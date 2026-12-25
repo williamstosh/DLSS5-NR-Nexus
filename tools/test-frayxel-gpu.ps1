@@ -18,9 +18,11 @@ not upload, readback, CPU submission or synchronization waits.
 -TypedViews verifies the v0.8.3 typed input views against identical typed and
 SRGB-copy inputs; -LegacyViews checks the same production input copy path with
 an older SDK. -SdkPath selects an explicit project-local comparison DLL.
+-HudProtection compares live toggling to the locked unmodified stock SDK,
+checks submitted layouts and separated composition, and benchmarks 4K 3x/6x.
 #>
 [CmdletBinding()]
-param([switch]$Performance, [switch]$UHD, [switch]$Production, [switch]$CrossQueue, [switch]$ExplicitPhaseStudy, [switch]$TypedViews, [switch]$LegacyViews, [string]$SdkPath, [string]$PhaseSchedule, [string]$OutputDirectory = "tmp/tests/frayxel-$([guid]::NewGuid().ToString('N'))")
+param([switch]$Performance, [switch]$UHD, [switch]$Production, [switch]$CrossQueue, [switch]$ExplicitPhaseStudy, [switch]$TypedViews, [switch]$LegacyViews, [switch]$HudProtection, [string]$StockSdkPath, [string]$SdkPath, [string]$PhaseSchedule, [string]$OutputDirectory = "tmp/tests/frayxel-$([guid]::NewGuid().ToString('N'))")
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 . (Join-Path $root 'tests/test-support.ps1')
@@ -66,8 +68,15 @@ try {
         $includesUsed = (Get-Content -LiteralPath (Join-Path $out 'dependencies.json') -Raw | ConvertFrom-Json).Data.Includes
         Get-FileHash -LiteralPath (@($dll,$source,$exe,$PSCommandPath) + @($includesUsed | Where-Object { $_.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) })) |
             ConvertTo-Json | Set-Content -LiteralPath 'inputs.json' -Encoding utf8
-        $perf = if ($TypedViews) { '7' } elseif ($LegacyViews) { '8' } elseif ($PhaseSchedule) { '6' } elseif ($ExplicitPhaseStudy) { '5' } elseif ($CrossQueue) { '4' } elseif ($Production) { '3' } elseif ($UHD) { '2' } elseif ($Performance) { '1' } else { '0' }
+        $perf = if ($HudProtection) { '9' } elseif ($TypedViews) { '7' } elseif ($LegacyViews) { '8' } elseif ($PhaseSchedule) { '6' } elseif ($ExplicitPhaseStudy) { '5' } elseif ($CrossQueue) { '4' } elseif ($Production) { '3' } elseif ($UHD) { '2' } elseif ($Performance) { '1' } else { '0' }
         $arguments = @($dll,$perf)
+        if ($HudProtection) {
+            if (!$StockSdkPath) { throw 'HUD protection requires the locked original SDK comparison DLL.' }
+            $stock = [IO.Path]::GetFullPath($StockSdkPath, $root)
+            if (!$stock.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) -or !(Test-Path -LiteralPath $stock -PathType Leaf)) { throw 'Stock SDK must be an existing project-local DLL.' }
+            $arguments += $stock
+            Get-FileHash -LiteralPath $stock | ConvertTo-Json | Set-Content -LiteralPath 'stock-sdk-input.json' -Encoding utf8
+        }
         if ($PhaseSchedule) {
             $schedule = [IO.Path]::GetFullPath($PhaseSchedule, $root)
             Assert-TestArtifactPath $schedule

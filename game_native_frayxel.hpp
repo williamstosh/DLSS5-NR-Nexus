@@ -719,7 +719,8 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
                          : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
         group.reset |= source.temporal_game_reset
             || !s.history_region || *s.history_region != *window;
-        group.producing = s.stream->Begin(epoch, group.sequence, source.application_time_ns, space, group.reset, true, group.real_ordinal);
+        group.producing = s.stream->Begin(epoch, group.sequence, source.application_time_ns, space, group.reset, true,
+            group.real_ordinal, independent_frayxel_hud_protection.load(std::memory_order_relaxed) != 0);
         group.generated = group.producing;
         if (group.producing) { s.pending = s.current; }
       }

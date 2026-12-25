@@ -25,6 +25,7 @@ struct Runtime {
   FxRtApi12 api{sizeof(FxRtApi12)};
   FxRtRecordPhases12Fn phases = nullptr;
   FxRtRecordViews12Fn views = nullptr;
+  FxRtSetNexusHudProtection12Fn hud = nullptr;
   uint32_t version = 0;
 
   explicit Runtime(const wchar_t* path) {
@@ -34,6 +35,7 @@ struct Runtime {
     Check(get != nullptr && get(FXRT_ABI_V2, &api) == FXRT_OK, "Frayxel ABI V2");
     phases = reinterpret_cast<FxRtRecordPhases12Fn>(GetProcAddress(dll, "fxRecordPhasesD3D12"));
     views = reinterpret_cast<FxRtRecordViews12Fn>(GetProcAddress(dll, "fxRecordViewsD3D12"));
+    hud = reinterpret_cast<FxRtSetNexusHudProtection12Fn>(GetProcAddress(dll, "fxSetNexusHudProtectionD3D12"));
     const auto get_version = reinterpret_cast<FxGetVersionFn>(GetProcAddress(dll, "fxGetVersion"));
     if (get_version) version = get_version();
   }
@@ -188,7 +190,7 @@ struct Stream {
   void Run(uint64_t id, unsigned multiplier, bool reset, bool readback, bool cut = false, bool arbitrary = false,
            const std::vector<uint8_t>* prepared = nullptr, double* nonuniform_reference_error = nullptr,
            const std::vector<float>* replay_targets = nullptr, const std::vector<float>* replay_predictions = nullptr,
-           double displacement = 12., double* replay_mse = nullptr) {
+           double displacement = 12., double* replay_mse = nullptr, bool probe_hud_staged = false) {
     constexpr std::array<float, 3> nonuniform_times{.15f, .60f, .86f};
     Check(!nonuniform_reference_error || (readback && !cut && (replay_targets || multiplier == 4)), "nonuniform study contract");
     Check(!replay_targets || (replay_targets->size() == multiplier - 1 && nonuniform_reference_error && replay_mse),
@@ -241,6 +243,7 @@ struct Stream {
       }
     }
     timer.EndAndResolve(gpu.list.Get(), 0);
+    if (probe_hud_staged) runtime.Expect(runtime.hud(stream, 0), FXRT_NOT_READY, "staged HUD edit rejected");
     const bool warmup = previous_id == 0 || reset;
     runtime.Expect(status, warmup ? FXRT_WARMUP : mask == 0 ? FXRT_HISTORY_ONLY : FXRT_OK, "record");
     Check(result.currentId == id, "current frame identity");
@@ -446,7 +449,7 @@ void Production(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra,
 // Actual SDK phases with a separately captured FP16 layer.  The complete
 // color intentionally contains a different, opaque baked image, so mistakenly
 // feeding that color into the SDK cannot satisfy the clean-scene oracle.
-void SeparatedUi(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra, bool linear_hdr = false) {
+void SeparatedUi(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra, bool linear_hdr = false, bool hud = true) {
   namespace fx = renodx::addons::dlss5::temporal_backend::frayxel;
   constexpr UINT width = 256, height = 128;
   constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -531,8 +534,8 @@ void SeparatedUi(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra, boo
     gpu.UploadTexture(scene.Get(), transfer_scene, pixels.data(), pixels.size(), transfer_scene.row_bytes);
     gpu.UploadTexture(layer.Get(), transfer_layer, layer_pixels.data(), layer_pixels.size(), transfer_layer.row_bytes);
     for (auto* image : {full.Get(), scene.Get(), layer.Get()}) gpu.Transition(image, D3D12_RESOURCE_STATE_COPY_DEST, read);
-    Check(stream.Begin(1, seq, seq * 16666667ull, space, false, false), "separated begin");
-    Check(clean.Begin(1, seq, seq * 16666667ull, space, false, false), "clean begin");
+    Check(stream.Begin(1, seq, seq * 16666667ull, space, false, false, 0, hud), "separated begin");
+    Check(clean.Begin(1, seq, seq * 16666667ull, space, false, false, 0, hud), "clean begin");
     Check(stream.SetUiLayer(full.Get(), scene.Get(), layer.Get(), read, true), "separated source");
     const auto phase = stream.Acquire({gpu.list.Get(), full.Get(), target.Get(), 1, 1, false});
     const auto control = clean.Acquire({gpu.list.Get(), scene.Get(), target.Get(), 1, 1, false});
@@ -713,7 +716,7 @@ void CrossQueueHistory(Gpu& gpu, const Runtime& runtime, const wchar_t* dll, boo
 }
 
 
-void TypedViewSlots(Gpu& gpu, const wchar_t* dll) {
+void TypedViewSlots(Gpu& gpu, const wchar_t* dll, bool exercise_hud = false) {
   namespace fx = renodx::addons::dlss5::temporal_backend::frayxel;
   constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   constexpr auto space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
@@ -753,11 +756,13 @@ void TypedViewSlots(Gpu& gpu, const wchar_t* dll) {
   unsigned submitted = 0;
   for (unsigned i = 0; i < work.size(); ++i) {
     auto& w = work[i];
-    if (!stream.Begin(1, i + 1, 16666667ull * (i + 1), space, false, true)) {
+    if (!stream.Begin(1, i + 1, 16666667ull * (i + 1), space, false, true, 0, !exercise_hud || i % 2 == 0)) {
       all_recorded = false;
       break;
     }
     const auto output = stream.Acquire({w.list.Get(), w.source.Get(), w.target.Get(), 1, 1, false});
+    if (exercise_hud) all_recorded &= stream.SupportsAdditionalHudProtection()
+        && stream.AdditionalHudProtectionActive() == (i % 2 == 0);
     all_recorded &= stream.Recorded() && stream.LastInputPath() == fx::Stream::InputPath::TYPED_VIEW
         && (i == 0 ? !output.image : output.image && stream.ValidGroup());
     if (output.image) {
@@ -881,14 +886,90 @@ void ReplayPhysicalPhases(Runtime& rt, Gpu& gpu, const wchar_t* path) {
   std::cout << "physical-study-complete groups=" << rows << '\n';
 }
 
+// Real GPU SDKs receive the same complete history. Each protected or stock
+// phase is compared byte-for-byte with its independently recorded reference.
+void HudProtection(Runtime& rt, Gpu& gpu, const wchar_t* dll, const wchar_t* stock_path) {
+  Runtime stock(stock_path);
+  FxRtCaps caps{sizeof(caps)};
+  rt.Expect(rt.api.getCaps(gpu.queue.Get(), &caps), FXRT_OK, "HUD protection capability");
+  Check(rt.hud && (caps.flags & FXRT_CAP_NEXUS_HUD_PROTECTION) != 0, "HUD protection extension");
+  unsigned phases = 0, different = 0;
+  for (const auto encoding : {Encoding::SDR, Encoding::PQ, Encoding::SCRGB}) {
+    Stream switched(rt, gpu, 512, 256, encoding, FXRT_STANDARD, true);
+    Stream enabled(rt, gpu, 512, 256, encoding, FXRT_STANDARD, true);
+    Stream original(stock, gpu, 512, 256, encoding, FXRT_STANDARD, true);
+    constexpr std::array<unsigned, 6> factors{2, 3, 6, 2, 4, 3};
+    for (unsigned i = 0; i < factors.size(); ++i) {
+      const unsigned rate = factors[i];
+      const uint64_t id = i + 1;
+      const bool protect = i % 2 == 0;
+      auto source = Pattern(512, 256, encoding, double(id) * 12.);
+      // Thin stationary bright strokes over actual moving background.
+      for (unsigned y = 108; y < 148; ++y) for (unsigned x = 230; x < 282; ++x) {
+        if (!(x == 231 || x == 280 || y == 109 || y == 146 || (x > 250 && x < 254))) continue;
+        const size_t offset = (size_t(y) * 512 + x) * (encoding == Encoding::SCRGB ? 8 : 4);
+        if (encoding == Encoding::SCRGB) {
+          const uint16_t value = DirectX::PackedVector::XMConvertFloatToHalf(2.5f);
+          for (unsigned c = 0; c < 3; ++c) std::memcpy(source.data() + offset + 2*c, &value, sizeof(value));
+        } else if (encoding == Encoding::PQ) {
+          const uint32_t value = 0xc0000000u | 750u | (750u << 10) | (750u << 20);
+          std::memcpy(source.data() + offset, &value, sizeof(value));
+        } else {
+          for (unsigned c = 0; c < 3; ++c) source[offset+c] = 255;
+        }
+      }
+      rt.Expect(rt.hud(switched.stream, protect ? 1u : 0u), FXRT_OK, "live HUD toggle");
+      switched.Run(id, rate, false, true, false, false, &source, nullptr, nullptr, nullptr, 12., nullptr, true);
+      enabled.Run(id, rate, false, true, false, false, &source);
+      original.Run(id, rate, false, true, false, false, &source);
+      if (id == 1) continue;
+      for (unsigned j = 0; j + 1 < rate; ++j) {
+        const auto actual = gpu.ReadTexture(switched.readbacks[j]);
+        const auto on = gpu.ReadTexture(enabled.readbacks[j]);
+        const auto off = gpu.ReadTexture(original.readbacks[j]);
+        Check(actual == (protect ? on : off), "switched output compared to exact reference");
+        different += on != off;
+        ++phases;
+      }
+      std::cout << "hud-switch encoding=" << int(encoding) << " multiplier=" << rate << " enabled=" << protect
+                << " previous=" << id-1 << " current=" << id << " exact_phases=" << rate-1 << '\n';
+    }
+  }
+  Check(different != 0, "test contains actual enhanced HUD behavior");
+  std::cout << "hud-switch verified_phases=" << phases << " actual_on_off_differences=" << different << '\n';
+  // Actual production wrapper keeps queued resources and genuine UI layers.
+  TypedViewSlots(gpu, dll, true);
+  SeparatedUi(gpu, dll, Encoding::SDR, false, false, false);
+  SeparatedUi(gpu, dll, Encoding::PQ, false, false, false);
+  // Same 4K continuous fixture as the existing 6x benchmark. Keep one
+  // steady stock and one enhanced 3x comparison; the 6x enhanced result
+  // is also available through the ordinary -UHD entry.
+  for (const auto variant : {FXRT_STANDARD, FXRT_BALANCED, FXRT_PERFORMANCE}) {
+    for (const auto rate : {3u, 6u}) for (const bool protect : {false, true}) {
+      Stream stream(rt, gpu, 3840, 2160, Encoding::SDR, variant, false);
+      rt.Expect(rt.hud(stream.stream, protect ? 1u : 0u), FXRT_OK, "performance HUD toggle");
+      const auto a = Pattern(3840, 2160, Encoding::SDR, 0.);
+      const auto b = Pattern(3840, 2160, Encoding::SDR, 12.);
+      std::cout << "hud-perf variant=" << variant << " multiplier=" << rate << " enabled=" << protect << '\n';
+      for (uint64_t id = 1; id <= 26; ++id) stream.Run(id, rate, false, false, false, false, id % 2 ? &a : &b);
+    }
+  }
+  std::cout << "PASS: exact stock/default HUD hot switching, submitted slots, separate layers and timing\n";
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
   try {
-    Check(argc == 3 || (argc == 4 && std::wstring(argv[2]) == L"6"),
-          "usage: frayxel_gpu <absolute SDK DLL> <0 quality / 1 1080p / 2 4K / 3 production / 4 cross-queue / 5 explicit nonuniform phases / 6 physical phase replay / 7 typed views / 8 legacy views> [schedule]");
+    Check(argc == 3 || (argc == 4 && (std::wstring(argv[2]) == L"6" || std::wstring(argv[2]) == L"9")),
+          "usage: frayxel_gpu <absolute SDK DLL> <0 quality / 1 1080p / 2 4K / 3 production / 4 cross-queue / 5 explicit nonuniform phases / 6 physical phase replay / 7 typed views / 8 legacy views / 9 HUD protection> [schedule or stock DLL]");
     Runtime rt(argv[1]);
     Gpu gpu(true);
+    if (std::wstring(argv[2]) == L"9") {
+      Check(argc == 4, "HUD protection requires original stock SDK DLL");
+      HudProtection(rt, gpu, argv[1], argv[3]);
+      return 0;
+    }
     if (std::wstring(argv[2]) == L"7" || std::wstring(argv[2]) == L"8") {
       TypedViews(rt, gpu, argv[1], std::wstring(argv[2]) == L"8");
       return 0;

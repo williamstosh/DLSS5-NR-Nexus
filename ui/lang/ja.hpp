@@ -15,6 +15,8 @@ inline constexpr Translation kJa[] = {
     {"Standard", "標準"},
     {"Frayxel-FG", "Frayxel-FG"},
     {"Frayxel-FG quality", "Frayxel-FG 品質"},
+    {"Enhanced HUD protection", "HUD 保護の強化"},
+    {"Reduces trails around game interface elements. Off keeps the original protection and lowers GPU cost.", "ゲーム内 UI 周辺の残像を軽減します。オフにすると元の保護を維持し、GPU 負荷を軽減します。"},
     {"Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel-FG は連続するカラーフレームを使用します。アルゴリズムを適用するにはゲームを再起動してください。"},
     {"This driver profile is shared by %u executables.", "このドライバープロファイルは %u 個の実行ファイルで共有されています。"},
     {"Enabled", "有効"},

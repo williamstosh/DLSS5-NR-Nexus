@@ -15,6 +15,8 @@ inline constexpr Translation kKo[] = {
     {"Standard", "표준"},
     {"Frayxel-FG", "Frayxel-FG"},
     {"Frayxel-FG quality", "Frayxel-FG 품질"},
+    {"Enhanced HUD protection", "향상된 HUD 보호"},
+    {"Reduces trails around game interface elements. Off keeps the original protection and lowers GPU cost.", "게임 인터페이스 요소 주변의 잔상을 줄입니다. 끄면 기존 보호를 유지하면서 GPU 부하를 줄입니다."},
     {"Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel-FG은 연속된 컬러 프레임을 사용합니다. 알고리즘을 적용하려면 게임을 다시 시작하세요."},
     {"This driver profile is shared by %u executables.", "이 드라이버 프로필은 실행 파일 %u개에서 공유됩니다."},
     {"Enabled", "활성화"},

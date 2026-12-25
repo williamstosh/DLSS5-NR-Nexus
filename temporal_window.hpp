@@ -4440,7 +4440,8 @@ inline temporal_backend::WindowResult CreateStandaloneDlssMfg(
         +[](IUnknown* object) noexcept {
           renodx::utils::directx::NativeFromReShadeProxy(&object);
           return object;
-        }, tensor, legacy, frayxel ? static_cast<int>(frayxel_startup_quality.load(std::memory_order_relaxed)) : -1);
+        }, tensor, legacy, frayxel ? static_cast<int>(frayxel_startup_quality.load(std::memory_order_relaxed)) : -1,
+        WindowRead<bool>{+[]() noexcept { return independent_frayxel_hud_protection.load(std::memory_order_relaxed) != 0; }});
     if (legacy) legacy->window_created = true;
     auto native = *info;
     renodx::utils::directx::NativeFromReShadeProxy(&native.queue);

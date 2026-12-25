@@ -1261,12 +1261,28 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         runtime::kSetFrayxelQuality.Commit(1.f);
         check(runtime::frayxel_startup_quality.load() == 2u && runtime::kSetFrayxelQuality.Get() == 1.f,
               "changing the saved Frayxel quality does not change an installed window's quality");
+        const auto& protection = runtime::kSetFrayxelHudProtection;
+        const auto protection_index = runtime::IndependentTemporalParameterIndex(protection.key);
+        check(protection.Get() == 1.f && protection_index
+                  && runtime::ParseIndependentTemporalParameterValue(*protection_index, "0") == 0.
+                  && !runtime::ParseIndependentTemporalParameterValue(*protection_index, "2"),
+              "Frayxel HUD protection is enabled by default and validates both preference values");
+        protection.Commit(0.f);
+        check(protection.Get() == 0.f && runtime::ReadPresentRestoreRaw(protection.key) == "0"
+                  && runtime::frayxel_startup_quality.load() == 2u,
+              "Frayxel HUD protection changes live and persists without altering startup quality");
+        protection.Commit(2.f);
+        runtime::LoadConfiguration();
+        check(protection.Get() == 0.f && runtime::ReadPresentRestoreRaw(protection.key) == "0"
+                  && runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object())
+                      .settings.value(protection.key, 1u) == 0u,
+              "Frayxel HUD preference survives reload and preset capture; invalid edits preserve it");
         load_theme_case((section + "UiTheme=cyber_neon\nNRIndependentFGBackend=2.5\n"
-                          "NRIndependentVFGMultiplier=1\nNRIndependentVFGModel=3\nNRDLSSMFGModel=4\nNRIndependentFGFrayxelQuality=3\n").c_str(), ui::ThemeId::CYBER_NEON);
+                          "NRIndependentVFGMultiplier=1\nNRIndependentVFGModel=3\nNRDLSSMFGModel=4\nNRIndependentFGFrayxelQuality=3\nNRIndependentFGFrayxelHudProtection=2\n").c_str(), ui::ThemeId::CYBER_NEON);
         check(engine.Get() == 3.f && vfg_multiplier.Get() == 2.f && vfg_model.Get() == 1.f
                   && runtime::dlss_mfg_startup.load().model == 1u && !runtime::UsesVfgGenerator(runtime::kDlssMfgEngine)
-                  && runtime::kSetFrayxelQuality.Get() == 0.f,
-              "invalid saved engine, VFG multiplier and model values fall back to their defaults");
+                  && runtime::kSetFrayxelQuality.Get() == 0.f && runtime::kSetFrayxelHudProtection.Get() == 1.f,
+              "invalid saved engine, VFG multiplier, model and HUD protection use their defaults");
         check(!runtime::preset_ui::FindSetting("NRIndependentVFGPreferDriverPacing")
                   && !runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object())
                           .settings.contains("NRIndependentVFGPreferDriverPacing"),

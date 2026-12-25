@@ -15,6 +15,8 @@ inline constexpr Translation kBg[] = {
     {"Standard", "Стандартно"},
     {"Frayxel-FG", "Frayxel-FG"},
     {"Frayxel-FG quality", "Качество на Frayxel-FG"},
+    {"Enhanced HUD protection", "Подобрена защита на HUD"},
+    {"Reduces trails around game interface elements. Off keeps the original protection and lowers GPU cost.", "Намалява следите около елементите на игровия интерфейс. Изключването запазва оригиналната защита и намалява натоварването на GPU."},
     {"Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel-FG използва последователни цветни кадри. Рестартирайте играта, за да приложите алгоритъма."},
     {"This driver profile is shared by %u executables.", "Този профил на драйвера е споделен от %u изпълними файла."},
     {"Enabled", "Включено"},

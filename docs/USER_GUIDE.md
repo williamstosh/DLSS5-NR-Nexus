@@ -257,7 +257,7 @@ Use **Frame generation** as its own tab. It separates saved settings from the en
 
 Optical flow and depth estimation can remain off for VFG. The quality control applies to both output methods. In older RHI versions, “NVIDIA VFG” means Nexus software output, while “NVIDIA DLSS MFG” with the VFG model means Streamline output. These are distinct: selecting software VFG preserves its 7×/8× and Auto settings.
 
-**Frayxel-FG (development preview, not included in v2.1.0).** Select **Frayxel-FG** under **FG algorithm**, choose a quality level, enable frame generation and restart the game. Start with **Standard**; try **Balanced** or **Performance** if generation time is high. Restart after changing quality. Frayxel-FG uses two consecutive color frames. Separate motion and depth estimation can stay off. The development HUD update protects fixed and moving game interaction prompts and keeps a separate Nexus/ReShade host overlay out of motion estimation. The final SDK’s HUD looked close to VFG in the owner’s Stray gameplay test, although moving character edges still shimmered more. Other games and complex moving translucent HUD remain to be evaluated.
+**Frayxel-FG (development preview, not included in v2.1.0).** Select **Frayxel-FG** under **FG algorithm**, choose a quality level, enable frame generation and restart the game. Start with **Standard**; try **Balanced** or **Performance** if generation time is high. Restart after changing quality. Frayxel-FG uses two consecutive color frames. Separate motion and depth estimation can stay off. Leave **Enhanced HUD protection** on to reduce trails around interaction prompts and menu text. Turn it off if you need more GPU headroom; the original Frayxel-FG protection remains active. This setting changes during play. A real separate Nexus/ReShade overlay stays out of motion estimation in either mode. Real game tests confirmed improved Stray prompts and that the reported Mafia menu ghosting is gone with the final standalone SDK. The new setting and complete integrated build remain under development.
 
 | Graphics API | FG input | Tested on an RTX 5090 D at 4K HDR |
 |---|---|---|
@@ -1237,7 +1237,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 VFG 不需要光流或深度估算，两种输出方式共用 VFG 画质选项。旧版 RHI 的「NVIDIA VFG」是 Nexus 软件排帧；「NVIDIA DLSS MFG」中的 VFG 模型是 Streamline 排帧。两者不会相互替换，选软件 VFG 时保留 7×、8× 和 Auto 设置。
 
-**Frayxel-FG（开发预览，未包含在 v2.1.0 正式版中）。** 在「补帧算法」中选 **Frayxel-FG**，选好画质、开启补帧并重启游戏。建议先用**标准**，补帧耗时较高时再试**平衡**或**性能**；更换档位后重启生效。Frayxel-FG 只用两张连续颜色帧，可关闭独立运动和深度估算。开发版 HUD 改进保护游戏画面中的固定及移动交互提示，并将独立的 Nexus/ReShade 宿主叠层与运动估计分离。最终 SDK 经《迷失》玩家实机主观确认，HUD 观感接近 VFG，但转镜人物边缘抖动仍更明显；其他游戏及复杂移动半透明 HUD 待进一步验证。
+**Frayxel-FG（开发预览，未包含在 v2.1.0 正式版中）。** 在「补帧算法」中选 **Frayxel-FG**，选好画质、开启补帧并重启游戏。建议先用**标准**，补帧耗时较高时再试**平衡**或**性能**；更换档位后重启生效。Frayxel-FG 只用两张连续颜色帧，可关闭独立运动和深度估算。建议开启 **增强 HUD 保护**，减少交互提示、菜单文字周围的拖影；需要降低 GPU 开销时可关闭，仍保留 Frayxel-FG 原有保护，游戏内可即时生效。两种选择下，真实独立的 Nexus/ReShade 宿主叠层均与运动估计分离。玩家已实机确认独立 SDK 改善《迷失》提示图标，且《四海兄弟：最终版》所反馈的菜单拖影已经消失；新设置与完整整合构建仍处于开发验证阶段。
 
 | 图形 API | 补帧输入 | RTX 5090 D 的 4K HDR 实测 |
 |---|---|---|

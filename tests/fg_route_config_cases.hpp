@@ -47,6 +47,15 @@ void CheckRawCompatibility(Check check) {
               && Groups("NRIndependentFGFrayxelQuality") == MFG,
           "Frayxel keeps its append-only saved ID and quality in the MFG transaction");
     const auto wanted = demand::Read(raw, route.route, routes::Algorithm::FRAYXEL);
+    auto toggled = raw;
+    toggled["NRIndependentFGFrayxelHudProtection"] = "0";
+    check(Groups("NRIndependentFGFrayxelHudProtection") == MFG
+              && Number(toggled,"NRIndependentFGFrayxelHudProtection",0,1) == 0
+              && Decode(toggled).route == route.route
+              && PendingEdit(toggled, 2, "owner") == PendingEdit(raw, 2, "owner"),
+          "Frayxel live HUD preference belongs to MFG without changing route or pending handoff identity");
+    toggled["NRIndependentFGFrayxelHudProtection"] = "2";
+    check(!Number(toggled,"NRIndependentFGFrayxelHudProtection",0,1), "invalid HUD preference rejected");
     check(wanted.demand.dynamic && wanted.demand.multiplier == 6 && !wanted.independent,
           "Frayxel uses the shared native dynamic rate rather than software Auto");
   }

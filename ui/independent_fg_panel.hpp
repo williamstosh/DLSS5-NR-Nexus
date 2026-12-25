@@ -60,6 +60,7 @@ inline constexpr uint32_t kDlssMfgFrayxelModel = 3u;
 inline constexpr std::array kDlssMfgModels{"DLSS-G", "XeSS-FG", "NVIDIA VFG", "Frayxel-FG"};
 inline constexpr std::array kDlssMfgModelDisplayOrder{1u, 0u, kDlssMfgVfgModel, kDlssMfgFrayxelModel};
 inline constexpr char kFrayxelQualityKey[] = "NRIndependentFGFrayxelQuality";
+inline constexpr char kFrayxelHudProtectionKey[] = "NRIndependentFGFrayxelHudProtection";
 inline constexpr std::array kFrayxelQualityNames{"Standard", "Balanced", "Performance"};
 inline constexpr uint32_t kDefaultDlssMfgModel = kDlssMfgModelDisplayOrder.front();
 inline constexpr std::array kDlssMfgMultipliers{"2x", "3x", "4x", "5x", "6x"};
@@ -95,7 +96,7 @@ constexpr bool OwnsSetting(std::string_view key) {
   return key == "NRIndependentFG" || key == "NRIndependentFGBackend" || key == fg::input::kKey || key == "NRPresentFrames"
       || key == "NRPresentFgSource" || key == "NRPresentBlockHudless" || key == kVfgMultiplierKey || key == kVfgModelKey
       || key == kVfgPreferDriverKey || key == kVfgDynamicKey || key == kVfgDynamicMaximumKey || key == kDynamicTargetFpsKey
-      || key == kDlssMfgModelKey || key == kDlssMfgMultiplierKey || key == kFrayxelQualityKey
+      || key == kDlssMfgModelKey || key == kDlssMfgMultiplierKey || key == kFrayxelQualityKey || key == kFrayxelHudProtectionKey
       || key == kDlssMfgDynamicKey || key == kDlssMfgDynamicTargetKey || key == kDlssMfgDynamicMaximumKey
       || key == kStreamlineLimiterKey || key == kStreamlineLimitFpsKey
       || key == kVfgTargetLimitKey || key == kXeFGTargetLimitKey

@@ -15,6 +15,8 @@ inline constexpr Translation kEs[] = {
     {"Standard", "Estándar"},
     {"Frayxel-FG", "Frayxel-FG"},
     {"Frayxel-FG quality", "Calidad de Frayxel-FG"},
+    {"Enhanced HUD protection", "Protección HUD mejorada"},
+    {"Reduces trails around game interface elements. Off keeps the original protection and lowers GPU cost.", "Reduce las estelas en los elementos de la interfaz del juego. Al desactivarla se mantiene la protección original y se reduce el coste de GPU."},
     {"Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel-FG utiliza fotogramas de color consecutivos. Reinicia el juego para aplicar el algoritmo."},
     {"This driver profile is shared by %u executables.", "Este perfil del controlador se comparte entre %u ejecutables."},
     {"Enabled", "Activado"},

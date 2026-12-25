@@ -15,6 +15,8 @@ inline constexpr Translation kPtBr[] = {
     {"Standard", "Padrão"},
     {"Frayxel-FG", "Frayxel-FG"},
     {"Frayxel-FG quality", "Qualidade do Frayxel-FG"},
+    {"Enhanced HUD protection", "Proteção de HUD aprimorada"},
+    {"Reduces trails around game interface elements. Off keeps the original protection and lowers GPU cost.", "Reduz rastros ao redor dos elementos da interface do jogo. Desativada, mantém a proteção original e reduz o custo de GPU."},
     {"Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel-FG usa quadros de cor consecutivos. Reinicie o jogo para aplicar o algoritmo."},
     {"This driver profile is shared by %u executables.", "Este perfil do driver é compartilhado por %u executáveis."},
     {"Enabled", "Ativado"},

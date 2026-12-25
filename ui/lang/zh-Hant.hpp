@@ -15,6 +15,8 @@ inline constexpr Translation kZhHant[] = {
     {"Standard", "標準"},
     {"Frayxel-FG", "Frayxel-FG"},
     {"Frayxel-FG quality", "Frayxel-FG 畫質"},
+    {"Enhanced HUD protection", "增強 HUD 保護"},
+    {"Reduces trails around game interface elements. Off keeps the original protection and lowers GPU cost.", "減輕遊戲介面元素周圍的拖影。關閉後保留原有保護，降低 GPU 開銷。"},
     {"Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel-FG 使用連續色彩影格。重新啟動遊戲以套用演算法。"},
     {"This driver profile is shared by %u executables.", "此驅動程式設定檔由 %u 個執行檔共用。"},
     {"Enabled", "開啟"},

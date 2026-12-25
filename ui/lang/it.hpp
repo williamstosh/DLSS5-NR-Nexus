@@ -15,6 +15,8 @@ inline constexpr Translation kIt[] = {
     {"Standard", "Standard"},
     {"Frayxel-FG", "Frayxel-FG"},
     {"Frayxel-FG quality", "Qualità Frayxel-FG"},
+    {"Enhanced HUD protection", "Protezione HUD avanzata"},
+    {"Reduces trails around game interface elements. Off keeps the original protection and lowers GPU cost.", "Riduce le scie attorno agli elementi dell’interfaccia di gioco. Disattivandola resta la protezione originale e diminuisce il carico GPU."},
     {"Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel-FG usa fotogrammi a colori consecutivi. Riavvia il gioco per applicare l’algoritmo."},
     {"This driver profile is shared by %u executables.", "Questo profilo del driver è condiviso da %u eseguibili."},
     {"Enabled", "Attivato"},

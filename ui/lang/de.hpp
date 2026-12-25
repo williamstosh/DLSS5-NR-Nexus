@@ -15,6 +15,8 @@ inline constexpr Translation kDe[] = {
     {"Standard", "Standard"},
     {"Frayxel-FG", "Frayxel-FG"},
     {"Frayxel-FG quality", "Frayxel-FG-Qualität"},
+    {"Enhanced HUD protection", "Erweiterter HUD-Schutz"},
+    {"Reduces trails around game interface elements. Off keeps the original protection and lowers GPU cost.", "Reduziert Nachzieheffekte an Elementen der Spieloberfläche. Beim Ausschalten bleibt der ursprüngliche Schutz erhalten und die GPU-Last sinkt."},
     {"Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel-FG verwendet aufeinanderfolgende Farbbilder. Starte das Spiel neu, um den Algorithmus anzuwenden."},
     {"This driver profile is shared by %u executables.", "Dieses Treiberprofil wird von %u ausführbaren Dateien gemeinsam genutzt."},
     {"Enabled", "Aktiviert"},

@@ -15,6 +15,8 @@ inline constexpr Translation kSl[] = {
     {"Standard", "Standardno"},
     {"Frayxel-FG", "Frayxel-FG"},
     {"Frayxel-FG quality", "Kakovost Frayxel-FG"},
+    {"Enhanced HUD protection", "Izboljšana zaščita HUD"},
+    {"Reduces trails around game interface elements. Off keeps the original protection and lowers GPU cost.", "Zmanjša sledi okoli elementov igralnega vmesnika. Izklop ohrani prvotno zaščito in zmanjša obremenitev GPU."},
     {"Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel-FG uporablja zaporedne barvne slike. Za uporabo algoritma ponovno zaženite igro."},
     {"This driver profile is shared by %u executables.", "Ta profil gonilnika si deli %u izvršljivih datotek."},
     {"Enabled", "Omogočeno"},

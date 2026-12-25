@@ -2717,6 +2717,7 @@ inline constexpr uint32_t kNvidiaVfgEngine = static_cast<uint32_t>(ui::independe
 inline std::atomic<ui::independent_fg_panel::DlssMfgChoice> dlss_mfg_startup{};
 inline std::atomic_uint32_t dlss_mfg_model{ui::independent_fg_panel::kDefaultDlssMfgModel};
 inline std::atomic_uint32_t independent_frayxel_quality{0};
+inline std::atomic_uint32_t independent_frayxel_hud_protection{1};
 inline std::atomic_uint32_t frayxel_startup_quality{0};
 inline std::atomic_uint32_t dlss_mfg_multiplier{3};
 inline std::atomic_uint32_t dlss_mfg_dynamic{1}, dlss_mfg_dynamic_target{0}, dlss_mfg_dynamic_maximum{0};
@@ -2783,7 +2784,7 @@ inline std::atomic_bool standalone_xefg_present_pacing{defaults::kStandaloneXeFG
 inline std::atomic_bool standalone_xefg_dx11_copy_order{defaults::kStandaloneXeFGDx11CopyOrder};
 inline std::atomic_bool standalone_xefg_high_priority_display_queue{defaults::kStandaloneXeFGHighPriorityDisplayQueue};
 inline std::atomic_uint32_t standalone_xefg_high_multiplier_pacing{defaults::kStandaloneXeFGHighMultiplierPacing};
-inline constexpr std::array<std::string_view, 43> independent_temporal_parameters{
+inline constexpr std::array<std::string_view, 44> independent_temporal_parameters{
     "NRNativeDlaa", "NRMotionEstimator", "NRAmdAnalysisDetail", "NRAmdAnalysisSize",
     "NRAmdAnalysisWidth", "NRAmdAnalysisPercent", "NRAmdFlowRefinement", "NRNvofPreset", "NRNvofOutputGrid",
     "NRNvofAnalysisWidth", "NRNvofTemporalHints", "NRNvofAnalysisSize", "NRNvofSourcePercent",
@@ -2801,7 +2802,8 @@ inline constexpr std::array<std::string_view, 43> independent_temporal_parameter
     ui::independent_fg_panel::kVfgTargetLimitKey, ui::independent_fg_panel::kXeFGTargetLimitKey,
     ui::independent_fg_panel::kDlssMfgDynamicKey, ui::independent_fg_panel::kDlssMfgDynamicTargetKey,
     ui::independent_fg_panel::kDlssMfgDynamicMaximumKey,
-    ui::independent_fg_panel::kStreamlineLimiterKey, ui::independent_fg_panel::kStreamlineLimitFpsKey};
+    ui::independent_fg_panel::kStreamlineLimiterKey, ui::independent_fg_panel::kStreamlineLimitFpsKey,
+    ui::independent_fg_panel::kFrayxelHudProtectionKey};
 inline constexpr size_t kMotionPersistenceCount = 14;
 inline constexpr std::array independent_fg_config_keys{
     "NRIndependentFG", "NRIndependentFGBackend", "NRPresentBlockHudless", "EnableHooks",
@@ -35002,6 +35004,7 @@ inline std::optional<double> ParseIndependentTemporalParameterValue(size_t index
       && number > static_cast<uint32_t>(temporal_backend::standalone_xefg::PacingMode::NEXUS_SOFTWARE)) return {};
   if ((key == ui::independent_fg_panel::kVfgDynamicKey || key == ui::independent_fg_panel::kXeFGDynamicKey
        || key == ui::independent_fg_panel::kDlssMfgDynamicKey || key == ui::independent_fg_panel::kStreamlineLimiterKey
+       || key == ui::independent_fg_panel::kFrayxelHudProtectionKey
        || key == ui::independent_fg_panel::kVfgTargetLimitKey || key == ui::independent_fg_panel::kXeFGTargetLimitKey)
       && number > 1) return {};
   if ((key == ui::independent_fg_panel::kDlssMfgDynamicTargetKey || key == ui::independent_fg_panel::kStreamlineLimitFpsKey)
@@ -35542,6 +35545,7 @@ struct Setting {
         || u == &independent_fg_enabled || u == &independent_dxgi_backend || u == &requested_fg_input
         || u == &independent_vfg_multiplier || u == &independent_vfg_model
         || u == &dlss_mfg_multiplier || u == &dlss_mfg_model || u == &independent_frayxel_quality
+        || u == &independent_frayxel_hud_protection
         || u == &dlss_mfg_dynamic || u == &streamline_limiter
         || u == &independent_fg_output_fps || u == &independent_xefg_dynamic || u == &independent_xefg_dynamic_maximum
         || u == &independent_vfg_dynamic_target_limit || u == &independent_xefg_dynamic_target_limit) {
@@ -35672,6 +35676,8 @@ inline constexpr Setting kSetDlssMfgModel{
     ui::independent_fg_panel::kDefaultDlssMfgModel, SettingEffect::kNone};
 inline constexpr Setting kSetFrayxelQuality{
     ui::independent_fg_panel::kFrayxelQualityKey, &independent_frayxel_quality, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetFrayxelHudProtection{
+    ui::independent_fg_panel::kFrayxelHudProtectionKey, &independent_frayxel_hud_protection, 1u, SettingEffect::kNone};
 inline constexpr Setting kSetDlssMfgMultiplier{
     ui::independent_fg_panel::kDlssMfgMultiplierKey, &dlss_mfg_multiplier, 3u, SettingEffect::kNone};
 inline constexpr Setting kSetDlssMfgDynamic{
@@ -36416,7 +36422,7 @@ inline constexpr const Setting* kFrameGenerationSettings[] = {
     &kSetIndependentFg, &kSetFgInput, &kSetIndependentDxgiBackend, &kSetDlssMfgModel, &kSetDlssMfgMultiplier, &kSetPresentFrames,
     &kSetDlssMfgDynamic, &kSetDlssMfgDynamicTarget, &kSetDlssMfgDynamicMaximum, &kSetStreamlineLimiter, &kSetStreamlineLimitFps,
     &kSetPresentFgSource, &kSetPresentBlockHudless,
-    &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel, &kSetFrayxelQuality,
+    &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel, &kSetFrayxelQuality, &kSetFrayxelHudProtection,
     &kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
     &kSetIndependentXeFGDynamic, &kSetIndependentXeFGDynamicMaximum,
     &kSetXeFGTensorCore, &kSetNativeReflexToXeLL,
@@ -39385,6 +39391,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       if (frayxel_for_window && static_cast<uint32_t>(kSetFrayxelQuality.Displayed()) != frayxel_startup_quality.load()) {
         ImGui::TextWrapped("%s", ui::Tr("Restart required"));
       }
+      ToggleSetting(text, kSetFrayxelHudProtection, "Enhanced HUD protection",
+          "Reduces trails around game interface elements. Off keeps the original protection and lowers GPU cost.");
     }
   } else if (vfg_controls) {
     constexpr uint32_t kVfgMultiplierValues[] = {panel::kMinVfgMultiplier, 3u, 4u, 5u, 6u, 7u, panel::kMaxVfgMultiplier};
@@ -45264,7 +45272,7 @@ inline void LoadConfiguration() {
                               &kSetDlssMfgDynamic, &kSetDlssMfgDynamicTarget, &kSetDlssMfgDynamicMaximum,
                               &kSetStreamlineLimiter, &kSetStreamlineLimitFps,
                               &kSetIndependentXeFGDynamic, &kSetIndependentXeFGDynamicMaximum,
-                              &kSetIndependentVfgTargetLimit, &kSetIndependentXeFGTargetLimit}) {
+                              &kSetIndependentVfgTargetLimit, &kSetIndependentXeFGTargetLimit, &kSetFrayxelHudProtection}) {
     auto value = static_cast<uint32_t>(setting->fallback);
     if (const auto raw = fg_route_config::Value(fg_raw, setting->key)) {
       const auto parsed = ParseIndependentTemporalParameterValue(*IndependentTemporalParameterIndex(setting->key), *raw);

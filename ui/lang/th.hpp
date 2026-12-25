@@ -15,6 +15,8 @@ inline constexpr Translation kTh[] = {
     {"Standard", "มาตรฐาน"},
     {"Frayxel-FG", "Frayxel-FG"},
     {"Frayxel-FG quality", "คุณภาพ Frayxel-FG"},
+    {"Enhanced HUD protection", "การปกป้อง HUD ขั้นสูง"},
+    {"Reduces trails around game interface elements. Off keeps the original protection and lowers GPU cost.", "ลดภาพหลอนรอบองค์ประกอบอินเทอร์เฟซของเกม เมื่อปิดจะยังคงการปกป้องเดิมและลดภาระ GPU"},
     {"Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel-FG ใช้เฟรมสีต่อเนื่องกัน เริ่มเกมใหม่เพื่อใช้อัลกอริทึม"},
     {"This driver profile is shared by %u executables.", "โปรไฟล์ไดรเวอร์นี้ใช้ร่วมกันโดยไฟล์ปฏิบัติการ %u ไฟล์"},
     {"Enabled", "เปิดใช้งาน"},

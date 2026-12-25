@@ -15,6 +15,8 @@ inline constexpr Translation kTr[] = {
     {"Standard", "Standart"},
     {"Frayxel-FG", "Frayxel-FG"},
     {"Frayxel-FG quality", "Frayxel-FG kalitesi"},
+    {"Enhanced HUD protection", "Gelişmiş HUD koruması"},
+    {"Reduces trails around game interface elements. Off keeps the original protection and lowers GPU cost.", "Oyun arayüzü öğelerinin çevresindeki izleri azaltır. Kapalıyken orijinal korumayı sürdürür ve GPU yükünü azaltır."},
     {"Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel-FG ardışık renk karelerini kullanır. Algoritmayı uygulamak için oyunu yeniden başlatın."},
     {"This driver profile is shared by %u executables.", "Bu sürücü profili %u yürütülebilir dosya tarafından paylaşılıyor."},
     {"Enabled", "Etkin"},

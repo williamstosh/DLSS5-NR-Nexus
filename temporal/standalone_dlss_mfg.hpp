@@ -39,9 +39,10 @@ class Window {
          WindowRead<uint32_t> read_rate,
          std::shared_ptr<sl_output::Session::OutputEvidence> evidence = {}, void* resolve_context = nullptr,
          std::shared_ptr<sdk::Runtime> xefg = {}, sdk::tensor::NativeInterface native = nullptr,
-         bool tensor_requested = false, std::shared_ptr<WindowLifecycle> lifecycle = {}, int frayxel_quality = -1)
+         bool tensor_requested = false, std::shared_ptr<WindowLifecycle> lifecycle = {}, int frayxel_quality = -1,
+         WindowRead<bool> read_frayxel_hud = {})
       : session_(std::move(session)), resolve_(resolve), resolve_context_(resolve_context), startup_multiplier_(interpolations + 1),
-        read_rate_(read_rate), output_evidence_(std::move(evidence)), xefg_(std::move(xefg)), native_(native), lifecycle_(std::move(lifecycle)), frayxel_quality_(frayxel_quality) {
+        read_rate_(read_rate), output_evidence_(std::move(evidence)), xefg_(std::move(xefg)), native_(native), lifecycle_(std::move(lifecycle)), frayxel_quality_(frayxel_quality), read_frayxel_hud_(read_frayxel_hud) {
     live_rate_.status.tensor_requested = xefg_ && tensor_requested;
   }
 
@@ -523,7 +524,8 @@ class Window {
         || (!source.producer_fence && source.producer_value)) return receipt->result = WindowResult::FAILED;
     if (!frayxel_->Begin(source.source_epoch, source.source_sequence,
                          source.source_time_ns > 0 ? static_cast<uint64_t>(source.source_time_ns) : 0,
-                         source.color_space, source.discontinuity, source.do_not_wait)) return receipt->result;
+                         source.color_space, source.discontinuity, source.do_not_wait, 0,
+                         !read_frayxel_hud_ || read_frayxel_hud_())) return receipt->result;
     if (++present_id_ == 0) ++present_id_;
     const bool separate = source.ui && frayxel_->SetUiLayer(base, source.final_color, source.ui, source.color_state,
                                                              source.premultiplied_ui);
@@ -584,6 +586,7 @@ class Window {
   sdk::tensor::NativeInterface native_;
   std::shared_ptr<WindowLifecycle> lifecycle_;
   int frayxel_quality_ = -1;
+  WindowRead<bool> read_frayxel_hud_;
   std::unique_ptr<frayxel::Stream> frayxel_;
   ComPtr<ID3D12Resource> frayxel_base_;
   D3D12_RESOURCE_STATES frayxel_base_state_ = D3D12_RESOURCE_STATE_PRESENT;

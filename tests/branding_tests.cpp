@@ -28,6 +28,7 @@ int main() {
                 && fg::PlayerAlgorithm(3u, 2u) == fg::Algorithm::VFG
                 && fg::PlayerAlgorithm(2u, 0u) == fg::Algorithm::VFG);
   static_assert(std::string_view(fg::kFrayxelQualityKey) == "NRIndependentFGFrayxelQuality");
+  static_assert(std::string_view(fg::kFrayxelHudProtectionKey) == "NRIndependentFGFrayxelHudProtection");
   static_assert(std::string_view(NR_NEXUS_DEBUG_NAME) == std::string_view(NR_NEXUS_NAME " (Debug)"));
   static_assert(std::string_view(NR_NEXUS_DESCRIPTION) == "DLSS Neural Rendering Add-on for RenoDX");
 #if defined(RENODX_DLSS5_DEBUG)
@@ -79,6 +80,8 @@ int main() {
       "Dynamic",
       "Dynamic MFG",
       "Dynamic MFG target (FPS)",
+      "Enhanced HUD protection",
+      "Reduces trails around game interface elements. Off keeps the original protection and lowers GPU cost.",
       "Streamline FPS limiter",
       "Streamline FPS limit",
       "On by default",
