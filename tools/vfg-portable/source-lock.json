@@ -1,0 +1,181 @@
+{
+  "repository": "https://github.com/Likely7/Veyra-NRVideo",
+  "revision": "41c34fad845625b09c5c553c6abf6a50da7d90f3",
+  "files": [
+    {
+      "path": "LICENSE",
+      "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+      "gitBlob": "f288702d2fa16d3cdf0035b15a9fcbc552cd88e7"
+    },
+    {
+      "path": "include/veyra/RuntimePaths.h",
+      "sha256": "c5425a029b632a2eae5a9d8ec33c751f7636d99c592f7ac07afa2eb15c6321b5",
+      "gitBlob": "81c1515426d1537cb66876a308aca2d8a9d9f62d"
+    },
+    {
+      "path": "include/veyra/Result.h",
+      "sha256": "3658c2d2f786d1b7aa7a67adebecbad8ba2aa9ede2f97628aca1ba6e40e47590",
+      "gitBlob": "e0eaec15fdc78eefe771f5fcc8802900d801d79d"
+    },
+    {
+      "path": "include/veyra/pipeline/FrameBatch.h",
+      "sha256": "84e931285149efc7878636d3e4f65a2abfc4e50ec1c1593248c680b08a20bd80",
+      "gitBlob": "7e6ded2301e906d9edb39bc53450184be344e075"
+    },
+    {
+      "path": "include/veyra/pipeline/GpuPassUtils.h",
+      "sha256": "465e53a4c0ac9f174c33445e677f096677ecf13e94100f88e8920d4c1fee6d66",
+      "gitBlob": "1359d172cb7e6bee066289b4626ca63d0c36d43b"
+    },
+    {
+      "path": "include/veyra/pipeline/VfgAmdDmlBackend.h",
+      "sha256": "14b67ec6712c7b165c9cf1b5cbddf5045a6f78074b306d2bb6f0da061cc97156",
+      "gitBlob": "53809b1d853c9eeb03acde52a927555566404a6b"
+    },
+    {
+      "path": "include/veyra/pipeline/VfgBackend.h",
+      "sha256": "38b02dc21eef8bf4fabce2c7295c5f5c51728c6b8d1353051a4d5348b7d0bebb",
+      "gitBlob": "b38d802809d0f30af0bda67853be15f4b9d1bad3"
+    },
+    {
+      "path": "src/gfx/FenceEventWait.h",
+      "sha256": "de7a7309a008a0b7b517ebedacc1d10fe4bafb323fae3334ddced300db492931",
+      "gitBlob": "0ab49ad13e4ae482534f0363856cdc0e2996af3a"
+    },
+    {
+      "path": "src/pipeline/VfgAmdDmlBackend.cpp",
+      "sha256": "c9e63c61da28065aa90f99f292c6d4cd9933cd651dcc11572de0687550d5b889",
+      "gitBlob": "fe4063771cf8fa7d736953349a45aff2a1b0c3cf"
+    },
+    {
+      "path": "src/pipeline/VfgDmlGraphBuilder.cpp",
+      "sha256": "ec0a983289df42424e391fd486345023072aa98e19640b3b890c2d6fff4fb78a",
+      "gitBlob": "51e0b1382f7f9f99f496072bd5bb2c2e1a1e57fc"
+    },
+    {
+      "path": "src/pipeline/VfgDmlGraphBuilder.h",
+      "sha256": "4f61bfa4056fed922a41431b8a121908569ca302b7bf12cd669c7091337b0c8d",
+      "gitBlob": "c4fbfbb998d771f1670d20707ed5b5604b9195e1"
+    },
+    {
+      "path": "src/pipeline/VfgEma32OnnxBuilder.cpp",
+      "sha256": "6d1d8b841c4944860cc4ba4fa7c4073d982f4a59214db6a22c5bf9ad0663f060",
+      "gitBlob": "92db12d2b8bbe816069a24558134b50f59c85f04"
+    },
+    {
+      "path": "src/pipeline/VfgEma32OnnxBuilder.h",
+      "sha256": "5c32a35cab1a3b9d5f4713e664cdaf38ac32633557159f7e5ebd6c8fb9111d98",
+      "gitBlob": "af49bdb2ce123434dd8098f7a074628f994ff77c"
+    },
+    {
+      "path": "src/pipeline/VfgMediumOnnxBuilder.cpp",
+      "sha256": "58db05db658dd2579f63bd8f2ceb17a589f11f7eca4951dba7b0fc7fe557cc98",
+      "gitBlob": "68356b631949eeda0dbe918ccaf1009122e38473"
+    },
+    {
+      "path": "src/pipeline/VfgMediumOnnxBuilder.h",
+      "sha256": "e4b0053f415535713b06d94cc8d8b30a34dab1b8288cedc5e896d6706f7d161a",
+      "gitBlob": "7bcbfd83c5f7641e9cbb1c30a166aa3b7b0f9370"
+    },
+    {
+      "path": "third_party/directmlx/DirectMLX.h",
+      "sha256": "21eb6af105498026ed91a6ea6deb6850c19cbf5302ec3001aee64f6ff5ec4ccd",
+      "gitBlob": "2d729e586de17537d074e002dfc970b4c39024df"
+    },
+    {
+      "path": "third_party/directmlx/LICENSE",
+      "sha256": "27ebda9d51f0a56b7e281ccd8230a27236dcb51c05f64b07869ecf6e965d68b0",
+      "gitBlob": "21071075c24599ee98254f702bcfc504cdc275a6"
+    },
+    {
+      "path": "third_party/directmlx/UPSTREAM.json",
+      "sha256": "2a32a171ce289e961897563906572d53a81d801067dded7376047a985668a51a",
+      "gitBlob": "ca3e4be1204b5ddd134d4256188451c98b6e5e16"
+    },
+    {
+      "path": "shaders/HudPanel.hlsli",
+      "sha256": "62887e0cf03b618139c3c10443a3b3af0bd10e7777c1e762e7c0aadc0de40553",
+      "gitBlob": "b0b321968f264e163f7914a3f5a500a50f066fa7"
+    },
+    {
+      "path": "shaders/VfgAmdFinalMerge.hlsl",
+      "sha256": "457c0d5eeb634f4d355629fa58ed4cef794f1df091e970d78da78181ad33af9c",
+      "gitBlob": "67faae87d8c3a5d2add9163b8f5f9799737049b4"
+    },
+    {
+      "path": "shaders/VfgAmdFinalMergeDirect.hlsl",
+      "sha256": "ea574481283bfcef17e3ce40affa023e01797894c1c0b4d5e866c765ea982b44",
+      "gitBlob": "f497f024c0e240dda6290332d4caa76ec1118d06"
+    },
+    {
+      "path": "shaders/VfgAmdFlowMidWarp.hlsl",
+      "sha256": "97e08d1a92f2af4e130cbde71b23c4624fc75e71159cfe2413c3c0a25b2a718d",
+      "gitBlob": "9ce19e9a71695acd0bf0820a877ce3e094b43d72"
+    },
+    {
+      "path": "shaders/VfgAmdFlowMidWarpSlot.hlsl",
+      "sha256": "d656e51572e97b7525b32f90f76be466afca095b56fff612518d7edc839b96aa",
+      "gitBlob": "642ad35e8eeeb767b6eea704ff9ecbf7ca0f96d4"
+    },
+    {
+      "path": "shaders/VfgAmdHighDwGelu.hlsl",
+      "sha256": "333f1c0931b4611d269e2689bf178104e4042f57dc3cad49447baab192cfc746",
+      "gitBlob": "87f0b3bd7da2d57b1140da1de96c27b58a59c2aa"
+    },
+    {
+      "path": "shaders/VfgAmdMedExactGelu.hlsl",
+      "sha256": "b1e4e1d76e1aeaf4676397aac9c585ff5a6107fd937236a773adf666e41305e1",
+      "gitBlob": "ecccf9e0fcc9393ab4a2afd501b488f583f7a09f"
+    },
+    {
+      "path": "shaders/VfgAmdMedFinalWarp.hlsl",
+      "sha256": "dd7d0a45e4d1da45af22ee95b29c2061159830955ded68be03f0717d33f77979",
+      "gitBlob": "cdb97995000b0c2b3cfad273b91c98626bd395f4"
+    },
+    {
+      "path": "shaders/VfgAmdMedMidWarp.hlsl",
+      "sha256": "279f81d85870c25d5056575399126040a52117abe256fac304b9ac69d594df55",
+      "gitBlob": "806c02679f84fd9a457e7496962f0eb35822ecc3"
+    },
+    {
+      "path": "shaders/VfgAmdMedPreprocess.hlsl",
+      "sha256": "873e3d814b556a5f1cf5de73ed46daa23d56ea73934cf8b2776e6dc85532f74f",
+      "gitBlob": "5610c0b4842752485809e70ff8c8d993144539ad"
+    },
+    {
+      "path": "shaders/VfgAmdMedWindowAttn.hlsl",
+      "sha256": "78f18538d27ea8576d0465f1c8c6782bd76ca60babb9abd032e230ed45357d23",
+      "gitBlob": "886af01d584663a4ddcce98f6cb9b14e59598e83"
+    },
+    {
+      "path": "shaders/VfgAmdMedWindowAttnSm66.hlsl",
+      "sha256": "5deb66120b8b1347cdb482bc7456be984c97a48d18163a63b730a99b9a3bc1c9",
+      "gitBlob": "76903f6e5d6fbf0e2a554a7dcc3ac20dfb53a2d0"
+    },
+    {
+      "path": "shaders/VfgAmdPreprocess.hlsl",
+      "sha256": "6b7294ddb975318048125415d78b2442635331af0000e9c37eaf85123b241aed",
+      "gitBlob": "3b4a828e85758a2b10af616fa490917c8fe2e3b9"
+    },
+    {
+      "path": "shaders/VfgAmdShotChange.hlsl",
+      "sha256": "878e6c1eeac543d4053da3c3b9b4ba113119779f6d2dd284f62892b3898f4b54",
+      "gitBlob": "e6c77f3525d6163ae5918826c13bcbf1e5c52595"
+    },
+    {
+      "path": "shaders/VfgAmdWindowCrossAttn.hlsl",
+      "sha256": "02f7b2da54315cb24136cb50ca2417d4d86eea5ecf8961803e36e1b827927669",
+      "gitBlob": "69b45dc507832445cbbde20969f27ba8b92abb45"
+    },
+    {
+      "path": "shaders/VfgAmdWindowCrossAttnCompact.hlsl",
+      "sha256": "62b45f8f21334d9420d5c99053e5ca56ba188713910d029421e1106584e07202",
+      "gitBlob": "81c7473de5f7000a824f45127d4196e7ed777c8d"
+    },
+    {
+      "path": "shaders/VfgHudGuard.hlsli",
+      "sha256": "15e994b5a648649878965498f2ca6a383aff06f82ca0f6763d17756692a136db",
+      "gitBlob": "be8d5a4a6389d58d8f126a91abfea9fb0015bfb0"
+    }
+  ]
+}
