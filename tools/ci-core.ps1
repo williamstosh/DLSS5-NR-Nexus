@@ -314,6 +314,26 @@ try {
     $suiteOutput = Join-Path $OutputDirectory 'suites'
     $devOutput = Join-Path $OutputDirectory 'dev-suites'
     $previousDev = @{}
+    $completedRefreshContext = $null
+    if ($RefreshChangedInputs -and $ResumeFrom) {
+        $priorCore = Get-Content -LiteralPath (Join-Path $ResumeFrom 'result.json') -Raw | ConvertFrom-Json -AsHashtable
+        $priorCommit = [string]$priorCore.sourceCommit
+        if ($priorCore.schema -ceq 'nr-nexus-ci-core/1' -and $priorCore.status -ceq 'Passed' -and
+            $priorCore.releaseParity.status -ceq 'Passed' -and $priorCommit -cmatch '^[0-9a-f]{40}$') {
+            $priorTree = (& git --no-optional-locks -C $repo rev-parse "$priorCommit^{tree}").Trim()
+            & git --no-optional-locks -C $repo merge-base --is-ancestor $priorCommit $buildContext.commit
+            if ($LASTEXITCODE -eq 0 -and $priorTree -ceq $priorCore.sourceTree) {
+                $changed = @(& git --no-optional-locks -C $repo diff --name-only $priorCommit $buildContext.commit)
+                if ($LASTEXITCODE -eq 0 -and !@($changed | Where-Object {
+                    $_ -cnotin @('README.md','THIRD_PARTY_NOTICES.md','distribution/NR-Nexus-Quick-Start.txt',
+                        'docs/BUILD.md','docs/USER_GUIDE.md','tools/ci-core.ps1','tools/release-all-resume.ps1','tools/run-release-preflight.ps1') -and
+                    $_ -cnotmatch '^docs/releases/[^/]+\\.md$'
+                }).Count -and !@(git --no-optional-locks -C $repo status --porcelain=v1 --untracked-files=all).Count) {
+                    $completedRefreshContext = Get-ReleaseUiPriorBuildContext $buildContext @{commit=$priorCommit;tree=$priorTree}
+                }
+            }
+        }
+    }
     if ($ResumeFrom) {
         Assert-TestArtifactPath $ResumeFrom
         $previousDevPath = Join-Path $ResumeFrom 'dev-origins.json'
@@ -616,6 +636,7 @@ try {
     foreach ($suite in $explicitOffSuites) { $ordinaryBuilds[$suite] = $ordinary[$suite] }
     $devBuilds = @{}
     $devReused = [ordered]@{}
+    $devReusedContexts = @{}
     $neededDev = @(foreach ($suite in $devSuites) {
         $devBuilds[$suite] = Join-Path $devOutput $suite
         if ($uiPairs[$suite]) {
@@ -631,7 +652,10 @@ try {
                 try {
                     $state = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json -AsHashtable
                     if ($state.status -ceq 'Passed') {
-                        $pair = Assert-ReleaseParityBuildPair $suite $ordinaryBuilds[$suite] $candidate $buildContext (Get-CoreOrdinaryContext $suite $ordinaryBuilds[$suite] $buildContext)
+                        $candidateContext = if ($completedRefreshContext -and $state.sourceCommit -ceq $completedRefreshContext.commit) {
+                            $completedRefreshContext
+                        } else { $buildContext }
+                        $pair = Assert-ReleaseParityBuildPair $suite $ordinaryBuilds[$suite] $candidate $candidateContext (Get-CoreOrdinaryContext $suite $ordinaryBuilds[$suite] $buildContext)
                         foreach ($case in @($parityCases | Where-Object suite -CEQ $suite)) {
                             if ($pair.On.cases -cnotcontains $case.name) { throw "Missing DEV invocation: $($case.name)" }
                             $log = Join-Path $candidate "$($case.log).stdout.log"
@@ -643,6 +667,7 @@ try {
                         }
                         $devBuilds[$suite] = $candidate
                         $devReused[$suite] = $candidate
+                        $devReusedContexts[$suite] = $candidateContext
                         continue
                     }
                 } catch { Write-Host ('Re-running DEV {0}: {1}' -f $suite,$_.Exception.Message) }
@@ -683,9 +708,12 @@ try {
         throw 'Core source or locked dependencies changed between the two modes.'
     }
     foreach ($suite in $ordinaryBuilds.Keys) {
-        $pairContext = if ($uiPairs[$suite]) { $uiPriorContext } else { $buildContext }
+        $pairContext = if ($uiPairs[$suite]) { $uiPriorContext } elseif ($devReusedContexts[$suite]) {
+            $devReusedContexts[$suite]
+        } else { $buildContext }
+        $ordinaryContext = if ($uiPairs[$suite]) { $uiPriorContext } else { $buildContext }
         $summary.releaseParity.builds[$suite] = Assert-ReleaseParityBuildPair $suite $ordinaryBuilds[$suite] `
-            $devBuilds[$suite] $pairContext (Get-CoreOrdinaryContext $suite $ordinaryBuilds[$suite] $pairContext)
+            $devBuilds[$suite] $pairContext (Get-CoreOrdinaryContext $suite $ordinaryBuilds[$suite] $ordinaryContext)
     }
     $ordinaryBuilds['ui'] = Join-Path $suiteOutput 'ui'
     $devBuilds['ui'] = Join-Path $devOutput 'ui'
