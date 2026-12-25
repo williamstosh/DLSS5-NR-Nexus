@@ -12,13 +12,13 @@
 - Fixed a D3D12 device-lifecycle deadlock causing a black screen at startup in Phantom Blade Zero ([#14](https://github.com/williamstosh/DLSS5-NR-Nexus/issues/14)).
 
 - Fixed XeSS frame generation on native game inputs with padded motion/depth buffers or separate backbuffer and HUD-less color without a UI alpha layer.
-- The monitor identifies the frame-generation algorithm and output method actually in use. Game-native DLSS-G is labeled Native DLSS-G, including when Nexus frame generation is off.
+- The monitor identifies the actual frame-generation algorithm and output method, including game-native DLSS-G and FSR 3.0 when Nexus frame generation is off.
 
 ### Validation
 
 - Reproduced the freeze using the RHI v2.1.0 installation. A patched development build on RTX 5090 D reached the shader-compilation screen, remained responsive for 90 seconds, and completed over 3,000 Neural Rendering evaluations. The targeted automated regression passed. The local player then loaded a save and played normally. The original reporter's RTX 5070 remains to be tested.
 
-- Phantom Blade Zero on RTX 5090 D: XeSS frame generation from native game input with Streamline completed 316 of 316 measured 3× display groups (still and camera motion; 948 displayed frames).
+- Phantom Blade Zero on RTX 5090 D: XeSS frame generation from native game input with Streamline completed 316 of 316 measured 3× display groups (still and camera motion; 948 displayed frames). The monitor also identifies native DLSS-G and, in Like a Dragon: Infinite Wealth, native FSR 3.0. The latter leaves multiplier and base FPS blank when display-frame roles are unavailable. Native FSR 3.1 and native XeSS-FG identification await real-game validation.
 
 ### Contributors
 
@@ -32,13 +32,13 @@
 - 修复《影之刃零》启动时 D3D12 设备生命周期中的死锁导致的黑屏问题（[#14](https://github.com/williamstosh/DLSS5-NR-Nexus/issues/14)）。
 
 - 修复XeSS 补帧接管游戏原生输入时对带填充的运动矢量/深度缓冲区、以及提供有 HUD 与无 HUD 的画面但没有单独 UI Alpha 图层的兼容问题。
-- 监视器显示实际使用的补帧算法与送显方式；游戏自身的 DLSS-G 显示为「原生 DLSS-G」，关闭 Nexus 补帧后仍可识别。
+- 监视器显示实际使用的补帧算法与送显方式，关闭 Nexus 补帧后仍可识别游戏原生 DLSS-G 和 FSR 3.0。
 
 ### 验证情况
 
 - 使用 RHI 安装 v2.1.0 复现卡死。RTX 5090 D 开发候选进入着色器编译画面，90 秒内保持响应，成功执行超过 3,000 次神经渲染；定向自动化回归已通过。本地玩家随后已读档并正常游玩；反馈者的 RTX 5070 待实机验证。
 
-- 《影之刃零》RTX 5090 D 实测原生 XeSS 补帧经 Streamline 排帧，静止和转镜共 316/316 个完整 3× 送显帧组（948 个显示帧）。
+- 《影之刃零》RTX 5090 D 实测原生 XeSS 补帧经 Streamline 排帧，静止和转镜共 316/316 个完整 3× 送显帧组（948 个显示帧）。 监视器亦已实测识别原生 DLSS-G，以及《如龙8》原生 FSR 3.0；后者无法区分实显帧类型时，倍率和基础帧留空。原生 FSR 3.1 与 XeSS-FG 识别待实机验证。
 
 ### 贡献者
 
