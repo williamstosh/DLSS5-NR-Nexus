@@ -368,6 +368,9 @@ struct Snapshot {
   // One complete SDK counter interval with exactly one known application
   // frame. Zero means unknown, independent of the longer FPS window.
   uint32_t sdk_group_multiplier = 0;
+  // Complete real native NGX evaluation group, not a requested multiplier.
+  uint32_t native_original_multiplier = 0;
+  bool native_original_streamline = false;
   bool dynamic = false;
   uint32_t maximum_multiplier = 0;
   uint32_t declared_multiplier = 0;
@@ -564,7 +567,54 @@ struct XeFGInputOwner {
   }
 };
 
+struct NativeEvaluationPhase {
+  uint32_t count = 0, index = 0;
+  uint64_t frame = 0;
+  uintptr_t source = 0;
+  uint32_t thread = 0;
+  bool streamline = false;
+};
+
 namespace internal {
+struct NativeOriginalGroup {
+  uintptr_t feature = 0;
+  NativeEvaluationPhase first;
+  uint32_t next = 0;
+  int64_t latest_ns = 0;
+  uint32_t completed_multiplier = 0;
+  int64_t completed_ns = 0;
+  bool completed_streamline = false;
+
+  void Observe(uintptr_t handle, const NativeEvaluationPhase& phase, int64_t now) {
+    if (handle == 0 || phase.source == 0 || phase.count == 0 || phase.count >= 16
+        || phase.index == 0 || phase.index > phase.count || phase.thread == 0) {
+      *this = {};
+      return;
+    }
+    if (phase.index == 1) {
+      if (feature != handle || first.count != phase.count || next != 0) *this = {};
+      feature = handle;
+      first = phase;
+      next = 1;
+    }
+    if (feature != handle || next != phase.index || first.count != phase.count
+        || first.frame != phase.frame || first.source != phase.source || first.thread != phase.thread
+        || (phase.index != 1 && (now < latest_ns || now - latest_ns > 750'000'000))) {
+      *this = {};
+      return;
+    }
+    latest_ns = now;
+    if (phase.index == phase.count) {
+      completed_multiplier = phase.count + 1;
+      completed_ns = now;
+      completed_streamline = first.streamline;
+      next = 0;
+    } else {
+      ++next;
+    }
+  }
+};
+
 struct NativePresentRoute {
   int64_t decided_ns = 0;
   uint64_t binding = 0;
@@ -618,6 +668,7 @@ struct NativeBinding {
   NativePresentRoute present_route;
   NativeWorkerBatch worker_batch;
   NativeWorkerDeclaration worker_declaration;
+  NativeOriginalGroup original_group;
   std::array<NativeColourRequest, 16> colour_requests{};
   std::optional<uint32_t> last_colour_request;
   int64_t application_ns = 0;
@@ -759,6 +810,7 @@ inline void AdvanceNativeBindingGeneration(NativeBinding* native) {
   native->present_request = {};
   native->sdk_in_flight = 0;
   native->colour_requests = {};
+  native->original_group = {};
   native->last_colour_request.reset();
   native->generation = ++state.generation;
 }
@@ -825,6 +877,11 @@ inline Snapshot ReadOutput(const Output& output, int64_t now_ns) {
   if (native.routed && options != nullptr) {
     snapshot.dynamic = options->mode == 3;
     snapshot.requested_multiplier = options->multiplier;
+  }
+  if ((options == nullptr || options->mode != 0)
+      && Fresh(native.original_group.completed_ns, now_ns, PresenterCadence::STALE_NS)) {
+    snapshot.native_original_multiplier = native.original_group.completed_multiplier;
+    snapshot.native_original_streamline = native.original_group.completed_streamline;
   }
   if (Fresh(native.evaluation_ns, now_ns)) {
     snapshot.declared_multiplier = native.declared_multiplier;
@@ -1066,7 +1123,8 @@ inline NativeWorkerEvaluation BeginNativeWorkerEvaluation(const OutputIdentity& 
 }
 
 inline bool AcceptNativeWorkerEvaluation(const NativeWorkerEvaluation& evaluation, uintptr_t feature,
-    uint64_t source_serial, uintptr_t worker_backbuffer, int64_t now_ns) {
+    uint64_t source_serial, uintptr_t worker_backbuffer, int64_t now_ns,
+    std::optional<NativeEvaluationPhase> phase = std::nullopt) {
   if (!evaluation.output || feature == 0 || source_serial == 0) return false;
   std::unique_lock lock(internal::state.mutex);
   auto* output = internal::FindOutput(evaluation.output);
@@ -1090,6 +1148,10 @@ inline bool AcceptNativeWorkerEvaluation(const NativeWorkerEvaluation& evaluatio
       .first_backbuffer = worker_backbuffer, .feature = feature, .thread = evaluation.thread,
       .remaining = evaluation.generated + 1, .accepted_inside_sdk_present = still_entered};
   native.worker_declaration = {.feature = feature, .accepted_ns = now_ns, .multiplier = native.worker_batch.remaining};
+  if (phase.has_value()) {
+    phase->streamline = true;
+    native.original_group.Observe(feature, *phase, now_ns);
+  }
   return true;
 }
 
@@ -1126,6 +1188,7 @@ inline bool ConsumeNativeWorkerPresent(const OutputIdentity& identity, uintptr_t
       // Never let a later rotation of the ring masquerade as this batch.
       batch = {};
       native.worker_declaration = {};
+      native.original_group = {};
       return false;
     }
     batch.first_backbuffer = 0;
@@ -1572,6 +1635,7 @@ inline void ReleaseNativeFeature(uintptr_t feature) {
     if (output.native.worker_declaration.feature == feature) {
       output.native.worker_declaration = {};
     }
+    if (output.native.original_group.feature == feature) output.native.original_group = {};
     if (output.native.feature != feature) continue;
     output.stream.Reset();
     output.native = {.viewport = output.native.viewport, .generation = ++internal::state.generation};
@@ -1602,6 +1666,7 @@ inline void ObserveNativeOptions(uint32_t viewport, uint64_t version, uint32_t m
   native.present_route = {};
   native.worker_batch = {};
   native.worker_declaration = {};
+  native.original_group = {};
   if (mode == 0 && native.routed) {
     output->stream.Reset();
     native = {.viewport = viewport, .generation = ++internal::state.generation};
@@ -1613,19 +1678,50 @@ inline void ObserveNativeOptions(uint32_t viewport, uint64_t version, uint32_t m
 }
 
 inline std::optional<uint64_t> BeginNativeEvaluation(const OutputIdentity& identity, uintptr_t feature,
-                                                    bool observes_present_decisions) {
-  if (!identity) return std::nullopt;
+                                                    bool observes_present_decisions,
+                                                    OutputIdentity* receipt_output = nullptr,
+                                                    const OutputIdentity& scope_output = {},
+                                                    uint64_t scope_binding = 0,
+                                                    uint32_t thread = 0,
+                                                    bool* streamline_scope = nullptr) {
+  if (!identity && receipt_output == nullptr) return std::nullopt;
   std::unique_lock lock(internal::state.mutex);
   auto* output = internal::FindOutput(identity);
-  if (output == nullptr || identity.view != 0) return std::nullopt;
+  if (output == nullptr && receipt_output != nullptr) {
+    auto* scoped = internal::FindOutput(scope_output);
+    if (scoped != nullptr && scope_binding != 0 && scoped->native.generation == scope_binding) {
+      *receipt_output = scoped->identity;
+      if (streamline_scope != nullptr) *streamline_scope = true;
+      return scoped->native.generation;
+    } else if (thread != 0 && feature != 0) {
+      // Only a matching continuation of the physically identified worker
+      // group can use its alias.
+      for (auto& [_, candidate] : internal::state.present) {
+        const auto& group = candidate.native.original_group;
+        if (group.feature != feature || group.next == 0 || group.first.thread != thread
+            || !internal::Fresh(group.latest_ns, NowNs())) continue;
+        if (output != nullptr) return std::nullopt;
+        output = &candidate;
+      }
+      if (output != nullptr) {
+        *receipt_output = output->identity;
+        return output->native.generation;
+      }
+    }
+  }
+  if (output == nullptr || output->identity.view != 0) return std::nullopt;
   const auto* options = internal::Options(output->native);
   if (!observes_present_decisions && options != nullptr && options->mode == 0) return std::nullopt;
+  if (streamline_scope != nullptr && scope_output == output->identity
+      && scope_binding != 0 && scope_binding == output->native.generation) *streamline_scope = true;
   internal::BindNativeFeature(output, feature);
+  if (receipt_output != nullptr) *receipt_output = output->identity;
   return output->native.generation;
 }
 
 inline void ObserveNativeEvaluation(const OutputIdentity& identity, uint32_t multiplier, bool success, int64_t now_ns,
-                                    uintptr_t feature = 0, std::optional<uint64_t> binding_generation = std::nullopt) {
+                                    uintptr_t feature = 0, std::optional<uint64_t> binding_generation = std::nullopt,
+                                    std::optional<NativeEvaluationPhase> phase = std::nullopt, bool receipt_only = false) {
   if (!identity) return;
   std::unique_lock lock(internal::state.mutex);
   auto* output = internal::FindOutput(identity);
@@ -1633,11 +1729,21 @@ inline void ObserveNativeEvaluation(const OutputIdentity& identity, uint32_t mul
   auto& native = output->native;
   const auto* options = internal::Options(native);
   if (binding_generation.has_value()) {
-    if (native.generation != *binding_generation || native.feature != feature) return;
+    if (native.generation != *binding_generation) return;
+    if (receipt_only) {
+      if (!success || !phase.has_value() || now_ns < native.original_group.latest_ns) {
+        native.original_group = {};
+      } else {
+        native.original_group.Observe(feature, *phase, now_ns);
+      }
+      return;
+    }
+    if (native.feature != feature) return;
   } else {
     internal::BindNativeFeature(output, feature);
   }
   if (!success || now_ns < native.evaluation_ns) {
+    native.original_group = {};
     native.evaluation_ns = native.fixed_since_ns = native.state_ns = 0;
     native.declared_multiplier = 0;
     if (native.worker_declaration.feature == feature) native.worker_declaration = {};
@@ -1654,6 +1760,7 @@ inline void ObserveNativeEvaluation(const OutputIdentity& identity, uint32_t mul
   } else if (native.fixed_since_ns == 0 || !internal::Fresh(native.evaluation_ns, now_ns)) {
     native.fixed_since_ns = now_ns;
   }
+  if (phase.has_value()) native.original_group.Observe(feature, *phase, now_ns);
   native.evaluation_ns = now_ns;
   native.declared_multiplier = multiplier;
   if (output->stream.snapshot.source == Source::NATIVE_FIXED
@@ -1752,6 +1859,7 @@ inline void ObserveNativePresent(const OutputIdentity& identity, bool success, i
     } else {
       native.worker_batch = {};
       native.worker_declaration = {};
+      native.original_group = {};
     }
   }
   if (!success || now_ns <= 0 || (native.application_ns != 0 && now_ns < native.application_ns)) {

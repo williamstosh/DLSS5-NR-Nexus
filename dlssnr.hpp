@@ -23916,6 +23916,30 @@ inline edit_fg_observation::Ticket ObserveEditNativeFg(ID3D12GraphicsCommandList
 // (UpdateDlssUserHint), because its evaluates may be the game's DLSS.
 inline std::atomic_uint64_t block_adopted_dlss_handles{0};
 inline std::atomic_uint64_t block_guessed_fg_handles{0};
+inline output_framerate::NativeEvaluationPhase ReadNativeOriginalPhase(
+    const NVSDK_NGX_Parameter* parameters, const void* source_identity) {
+  if (parameters == nullptr || source_identity == nullptr) return {};
+  const auto flag = [parameters](const char* key, bool fallback) {
+    uint32_t value = 0;
+    if (GetUIntIfPresent(parameters, key, &value)) return value != 0;
+    int signed_value = 0;
+    if (NVSDK_NGX_SUCCEED(parameters->Get(key, &signed_value))) return signed_value != 0;
+    return fallback;
+  };
+  if (flag(NVSDK_NGX_DLSSG_Parameter_Reset, false)
+      || flag(NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames, false)
+      || !flag("DLSSG.EnableInterp", true)) return {};
+  uint32_t count = 0, index = 1;
+  if (!GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, &count)) return {};
+  GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, &index);
+  auto* interpolated = PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputInterpolated);
+  if (interpolated == nullptr || interpolated == PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputReal)) return {};
+  unsigned long long frame = 0;
+  parameters->Get(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, &frame);
+  return {.count = count, .index = index, .frame = frame,
+      .source = reinterpret_cast<uintptr_t>(source_identity), .thread = GetCurrentThreadId()};
+}
+
 inline bool FrameGenerationEvaluate(const NVSDK_NGX_Handle* handle,
                                     const NVSDK_NGX_Parameter* parameters) {
   NVSDK_NGX_Feature feature = kFeatureDlss;
@@ -23989,6 +24013,7 @@ struct NativePreFgBindings {
   bool redelivery = false;
   output_framerate::NativeWorkerEvaluation worker_evaluation;
   uint64_t worker_source_serial = 0;
+  std::optional<output_framerate::NativeEvaluationPhase> original_phase;
 };
 
 // Wrappers precede the present helpers they invoke; this dependency requires a declaration.
@@ -27554,7 +27579,9 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
   NativePreFgBindings prefg_bindings;
   bool prefg_owner = false;
   bool frame_generation = false;
-  output_framerate::OutputIdentity native_output;
+  output_framerate::OutputIdentity native_output, native_receipt_output;
+  output_framerate::NativeEvaluationPhase native_original_phase;
+  bool native_streamline_scope = false;
   const void* native_source_identity = nullptr;
   std::optional<uint64_t> native_binding_generation;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -27604,8 +27631,12 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
       native_source_identity = renodx::utils::directx::NativeIdentity(
           PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_Backbuffer));
       native_output = output_framerate::FindPresentOutput(0,reinterpret_cast<uintptr_t>(native_source_identity));
+      const auto* present = fg::native_options::internal::PresentDecisionScope::active;
       native_binding_generation = output_framerate::BeginNativeEvaluation(native_output,
-          reinterpret_cast<uintptr_t>(handle), fg::native_options::ObservesPresentDecisions());
+          reinterpret_cast<uintptr_t>(handle), fg::native_options::ObservesPresentDecisions(),
+          &native_receipt_output, present != nullptr ? present->output_identity : output_framerate::OutputIdentity{},
+          present != nullptr && present->present_call != 0 ? present->binding_generation : 0, GetCurrentThreadId(),
+          &native_streamline_scope);
       if (!native_output || native_binding_generation.has_value()) {
         mixed_present_fg_seen.store(true);
         ObservePresentFrameGeneration(parameters);
@@ -27698,6 +27729,10 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
       fg_evaluate.Begin(command_list, parameters);
     }
 #endif
+    if (frame_generation && source_scope.owner && !direct && !InsideDirectCall()) {
+      native_original_phase = ReadNativeOriginalPhase(parameters, native_source_identity);
+      native_original_phase.streamline = native_streamline_scope;
+    }
     const auto result = (direct ? *direct : real(command_list, handle, parameters, callback));
 #if defined(NR_NEXUS_DEV_CONTROL)
     fg_evaluate.Finish(handle, result);
@@ -27729,14 +27764,16 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
   // A nested delegate must not invalidate the cache before the wrapper
   // that replaced FG inputs has restored the original parameter bindings.
   if (prefg_owner) {
+    if (!native_receipt_output && source_scope.owner) prefg_bindings.original_phase = native_original_phase;
     RestoreNativePreFg(command_list, parameters, prefg_hudless, NVSDK_NGX_SUCCEED(result), handle,
                        prefg_backbuffer_replaced, &prefg_bindings);
   }
   if (native_binding_generation.has_value() && source_scope.owner) {
     uint32_t count = 0;
     const bool declared = GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, &count);
-    output_framerate::ObserveNativeEvaluation(native_output, declared && count < 16 ? count + 1 : 0,
-        NVSDK_NGX_SUCCEED(result), SteadyNowNs(), reinterpret_cast<uintptr_t>(handle), native_binding_generation);
+    output_framerate::ObserveNativeEvaluation(native_receipt_output, declared && count < 16 ? count + 1 : 0,
+        NVSDK_NGX_SUCCEED(result), SteadyNowNs(), reinterpret_cast<uintptr_t>(handle), native_binding_generation,
+        native_original_phase, native_receipt_output != native_output);
   }
   // Item 19: name every terminal.  This compound early-out used to return
   // without counting anything, so an NR-off session's evaluates (7807 in
@@ -27975,7 +28012,9 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
   NativePreFgBindings prefg_bindings;
   bool prefg_owner = false;
   bool frame_generation = false;
-  output_framerate::OutputIdentity native_output;
+  output_framerate::OutputIdentity native_output, native_receipt_output;
+  output_framerate::NativeEvaluationPhase native_original_phase;
+  bool native_streamline_scope = false;
   const void* native_source_identity = nullptr;
   std::optional<uint64_t> native_binding_generation;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -28018,8 +28057,12 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
       native_source_identity = renodx::utils::directx::NativeIdentity(
           PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_Backbuffer));
       native_output = output_framerate::FindPresentOutput(0,reinterpret_cast<uintptr_t>(native_source_identity));
+      const auto* present = fg::native_options::internal::PresentDecisionScope::active;
       native_binding_generation = output_framerate::BeginNativeEvaluation(native_output,
-          reinterpret_cast<uintptr_t>(handle), fg::native_options::ObservesPresentDecisions());
+          reinterpret_cast<uintptr_t>(handle), fg::native_options::ObservesPresentDecisions(),
+          &native_receipt_output, present != nullptr ? present->output_identity : output_framerate::OutputIdentity{},
+          present != nullptr && present->present_call != 0 ? present->binding_generation : 0, GetCurrentThreadId(),
+          &native_streamline_scope);
       if (!native_output || native_binding_generation.has_value()) {
         mixed_present_fg_seen.store(true);
         ObservePresentFrameGeneration(parameters);
@@ -28097,6 +28140,10 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
       fg_evaluate.Begin(command_list, parameters);
     }
 #endif
+    if (frame_generation && source_scope.owner && !direct && !InsideDirectCall()) {
+      native_original_phase = ReadNativeOriginalPhase(parameters, native_source_identity);
+      native_original_phase.streamline = native_streamline_scope;
+    }
     const auto result = (direct ? *direct : real(command_list, handle, parameters, callback));
 #if defined(NR_NEXUS_DEV_CONTROL)
     fg_evaluate.Finish(handle, result);
@@ -28126,14 +28173,16 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
   state_envelope.StopCapture();
   RestorePreSrColor(parameters, pre_sr, NVSDK_NGX_SUCCEED(result));
   if (prefg_owner) {
+    if (!native_receipt_output && source_scope.owner) prefg_bindings.original_phase = native_original_phase;
     RestoreNativePreFg(command_list, parameters, prefg_hudless, NVSDK_NGX_SUCCEED(result), handle,
                        prefg_backbuffer_replaced, &prefg_bindings);
   }
   if (native_binding_generation.has_value() && source_scope.owner) {
     uint32_t count = 0;
     const bool declared = GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, &count);
-    output_framerate::ObserveNativeEvaluation(native_output, declared && count < 16 ? count + 1 : 0,
-        NVSDK_NGX_SUCCEED(result), SteadyNowNs(), reinterpret_cast<uintptr_t>(handle), native_binding_generation);
+    output_framerate::ObserveNativeEvaluation(native_receipt_output, declared && count < 16 ? count + 1 : 0,
+        NVSDK_NGX_SUCCEED(result), SteadyNowNs(), reinterpret_cast<uintptr_t>(handle), native_binding_generation,
+        native_original_phase, native_receipt_output != native_output);
   }
   if (InsideDirectCall()) {
     return result;

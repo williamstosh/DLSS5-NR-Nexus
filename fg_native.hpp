@@ -4278,7 +4278,7 @@ inline bool AcceptNativeFgWorkerRoute(const NativePreFgBindings* bindings, const
   // The SDK application cursor is unrelated to the worker's current turn.
   const auto worker_backbuffer = fg::native_options::internal::CurrentNativeBackbuffer(swapchain);
   return output_framerate::AcceptNativeWorkerEvaluation(ticket, reinterpret_cast<uintptr_t>(feature),
-      bindings->worker_source_serial, worker_backbuffer, now);
+      bindings->worker_source_serial, worker_backbuffer, now, bindings->original_phase);
 }
 
 inline void RestoreNativePreFg(ID3D12GraphicsCommandList* list,

@@ -876,6 +876,33 @@ void RunOutputFramerateCases(const Check& check) {
             && new_feature_sample.source_generation > main_before_release.source_generation
             && new_feature_sample.window_begin_ns == new_feature_start,
         "the new Native feature warms its own window even when viewport, FPS and multiplier agree");
+  // A declared group is not evidence of the game's actual native model.
+  const auto original_start = new_feature_start + 201 * step;
+  const auto original_binding = rate::BeginNativeEvaluation(replacement, replacement_feature, true);
+  rate::ObserveNativeEvaluation(replacement, 3, true, original_start, replacement_feature, original_binding,
+      rate::NativeEvaluationPhase{.count = 2, .index = 1, .frame = 72, .source = 101, .thread = 3, .streamline = true});
+  check(rate::Read(replacement, original_start).native_original_multiplier == 0,
+      "an incomplete real NGX group does not identify native frame generation");
+  rate::ObserveNativeEvaluation(replacement, 3, true, original_start + 1, replacement_feature, original_binding,
+      rate::NativeEvaluationPhase{.count = 2, .index = 2, .frame = 72, .source = 101, .thread = 3});
+  check(rate::Read(replacement, original_start + 1).native_original_multiplier == 3
+            && rate::Read(replacement, original_start + 1).native_original_streamline
+            && rate::Read(native_side, original_start + 1).native_original_multiplier == 0,
+      "complete real NGX phases identify only their physical output and SDK scope");
+  rate::ObserveNativeEvaluation(replacement, 3, true, original_start + 2, replacement_feature, original_binding,
+      rate::NativeEvaluationPhase{});
+  check(rate::Read(replacement, original_start + 2).native_original_multiplier == 0,
+      "a wrapper substitute cannot inherit the previous native producer receipt");
+  rate::ObserveNativeEvaluation(replacement, 2, true, original_start + 3, replacement_feature, original_binding,
+      rate::NativeEvaluationPhase{.count = 1, .index = 1, .frame = 73, .source = 101, .thread = 3});
+  check(rate::Read(replacement, original_start + 3).native_original_multiplier == 2
+            && !rate::Read(replacement, original_start + 3).native_original_streamline,
+      "a real native 2x group is independent of an unconfirmed SDK pacing scope");
+  rate::ObserveNativeOptions(7, 6, 0, 2);
+  rate::ObserveNativeEvaluation(replacement, 2, true, original_start + 4, replacement_feature, original_binding,
+      rate::NativeEvaluationPhase{.count = 1, .index = 1, .frame = 74, .source = 101, .thread = 3});
+  check(rate::Read(replacement, original_start + 4).native_original_multiplier == 0,
+      "Off retires the native receipt and rejects a late evaluation from the prior binding");
   rate::DestroyPresentOutput(10);
   rate::DestroyPresentOutput(9);
   rate::ReleaseNative();
