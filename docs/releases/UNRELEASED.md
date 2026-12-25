@@ -6,6 +6,11 @@
 
 ## English
 
+### Features
+
+- Added Frayxel frame generation using NVIDIA Streamline: color-only input, Standard/Balanced/Performance profiles, fixed 2×–6× and native Dynamic MFG on compatible devices. The development build uses SDK 0.8.3, including direct processing of compatible typeless D3D12 color textures. RTX 20/30/40 hardware remains to be tested.
+
+
 ### Fixes
 
 - Added an explicit Diagnostics warning when the PresentMon collector is missing or unavailable; Neural Rendering and frame generation continue to work.
@@ -25,6 +30,11 @@
 - Thanks to [FabioOuragom](https://github.com/FabioOuragom) for the detailed Phantom Blade Zero startup report and diagnostic log excerpts in [#14](https://github.com/williamstosh/DLSS5-NR-Nexus/issues/14).
 
 ## 简体中文
+
+### 新增功能
+
+- 新增 Frayxel 补帧算法，使用 NVIDIA Streamline 送显：仅需颜色帧，提供标准、平衡、性能三档，兼容设备可选固定 2×–6× 和原生动态倍率。开发版已集成 SDK 0.8.3，兼容的 D3D12 无类型颜色纹理可直接处理。RTX 20/30/40 系列待实机验证。
+
 
 ### 修复内容
 
