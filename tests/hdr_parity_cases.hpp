@@ -25,6 +25,20 @@ inline void Run(d3d12_test::Gpu* gpu) {
 
   using hdr::Encoding;
   using hdr::OutputPolicy;
+  // Same-preimage HDR copies retain the real GUI blend domain; encoding
+  // conversions, enhancement, unknown source domain and failed Record do not.
+  constexpr auto pq = DXGI_FORMAT_R10G10B10A2_UNORM;
+  constexpr auto sc = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  constexpr auto pqs = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+  constexpr auto scs = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+  constexpr auto sdrs = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  static_assert(backend::HdrPreservesHostGui(true, 7, pq, pq, pqs, pqs, pqs));
+  static_assert(backend::HdrPreservesHostGui(true, 7, sc, sc, scs, scs, scs));
+  static_assert(!backend::HdrPreservesHostGui(true, 6, sc, pq, scs, scs, pqs));
+  static_assert(!backend::HdrPreservesHostGui(true, 7, pq, pq, pqs, sdrs, pqs));
+  static_assert(!backend::HdrPreservesHostGui(true, 1, pq, pq, pqs, pqs, pqs));
+  static_assert(!backend::HdrPreservesHostGui(false, 7, pq, pq, pqs, pqs, pqs));
+
   Check(hdr::SelectOutputEncoding(OutputPolicy::EITHER, true, true) == Encoding::HDR10
       && hdr::SelectOutputEncoding(OutputPolicy::EITHER, false, true) == Encoding::SCRGB
       && hdr::SelectOutputEncoding(OutputPolicy::EITHER, false, false) == Encoding::UNKNOWN

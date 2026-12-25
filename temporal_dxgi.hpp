@@ -758,7 +758,9 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         .buffer_index = draw.buffer_index};
     // Preserve the host's existing color-aware GUI composition even for a
     // baked-color model. PublishHostGui rejects its unneeded auxiliary input.
-    if (video || hdr) return 0;
+    const bool potential_hdr_gui = hdr && host_gui_separate_fp16
+        && color_space == hdr_target.color_space && description.Format == application_format;
+    if (video || (hdr && !potential_hdr_gui)) return 0;
     if (draw.complete_base == nullptr || draw.queue == nullptr || host_gui_capture.reader != nullptr
         || description.Format != (nvidia_vfg_output ? application_format : PresentationFormat(application_format))) return 0;
 #ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
@@ -1630,7 +1632,8 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         if ((flags & DXGI_PRESENT_RESTART) != 0) frame.discontinuity = true;
         const bool vfg_media = nvidia_vfg_output && frame.media.identified;
         // The host GUI observation describes this B. The source callback owns media timing and midpoint layers.
-        if (video || hdr || !gui_drawn || vfg_media || host_gui_baked_color) {
+        const bool hdr_gui = hdr && host_gui_separate_fp16 && hdr_edit.gui_identity;
+        if (video || (hdr && !hdr_gui) || !gui_drawn || vfg_media || host_gui_baked_color) {
           functions.prepare(window_owner, &frame, &pending_receipt);
         } else if (gui.ticket != 0 && host_gui_capture.ticket == gui.ticket && slot.host_gui.reader == nullptr
                    && gui.application_color == reinterpret_cast<uintptr_t>(application.Get()) && full_source

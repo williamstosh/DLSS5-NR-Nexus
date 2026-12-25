@@ -1576,7 +1576,9 @@ class Frontend final : public IDXGISwapChain4 {
              || ((physical_description.Format == DXGI_FORMAT_R8G8B8A8_UNORM
                   || physical_description.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
                  && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))) return false;
-    if (video || hdr || host_gui_baked_color) {
+    const bool potential_hdr_gui = hdr && host_gui_separate_fp16
+        && color_space == hdr_target.color_space && description.Format == physical_description.Format;
+    if (video || (hdr && !potential_hdr_gui) || host_gui_baked_color) {
       host_gui_draw_attempt = application_attempt;
       return false;
     }
@@ -2270,7 +2272,8 @@ class Frontend final : public IDXGISwapChain4 {
         if ((flags & DXGI_PRESENT_RESTART) != 0) {
           input.discontinuity = true;
         }
-        if (video || hdr || host_gui_baked_color) {
+        const bool hdr_gui = hdr && host_gui_separate_fp16 && hdr_edit.gui_identity;
+        if (video || (hdr && !hdr_gui) || host_gui_baked_color) {
           prepare_window();
         } else if (host_gui_attempt == pending_source.application_attempt && full_source) {
           if (window_functions.prepare == &NexusTemporalPrepareWindowDx12) {

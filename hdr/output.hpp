@@ -374,7 +374,9 @@ class Output final : public temporal_backend::HdrOutputDx12 {
     }
     const auto elapsed = timer_.End(frame.commands, generation_);
     if (elapsed >= 0.f) latest_.gpu_ms = elapsed;
-    *edit = {.peak_nits = shader.peak_nits, .reset = generation_ != accepted_generation_};
+    *edit = {.peak_nits = shader.peak_nits, .reset = generation_ != accepted_generation_,
+             .gui_identity = temporal_backend::HdrPreservesHostGui(SUCCEEDED(result), shader.mode, input.Format,
+                               frame.output->GetDesc().Format, source_space, frame.color_space, effective_target.color_space)};
     if (FAILED(result)) {
       latest_.state = State::FAILED;
       latest_.reason = "hdr_record_failed";

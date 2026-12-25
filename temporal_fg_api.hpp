@@ -141,7 +141,17 @@ inline HRESULT CheckHdrOutput(IDXGISwapChain4* physical, HdrTargetDx12 target, b
 struct HdrEdit {
   float peak_nits = 1000.f;
   bool reset = false;
+  // Only actual same-domain, same-format copies leave a pre-GUI image
+  // and the host's premultiplied GUI valid in the downstream color domain.
+  bool gui_identity = false;
 };
+static_assert(sizeof(HdrEdit) == 8);
+inline constexpr bool HdrPreservesHostGui(bool recorded, uint32_t shader_mode, DXGI_FORMAT input, DXGI_FORMAT output,
+                                          DXGI_COLOR_SPACE_TYPE source, DXGI_COLOR_SPACE_TYPE gui,
+                                          DXGI_COLOR_SPACE_TYPE target) noexcept {
+  return recorded && shader_mode == 7 && input == output && source == target && source == gui;
+}
+
 
 inline bool SupportsHdrSource(DXGI_COLOR_SPACE_TYPE space) noexcept {
   return space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 || space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
