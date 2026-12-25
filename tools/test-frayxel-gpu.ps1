@@ -44,6 +44,8 @@ try {
     } else {
         $dll = & (Join-Path $PSScriptRoot 'setup-frayxel.ps1') -VerifyOnly
     }
+    $shaderIncludes = Join-Path $root "build/dlss5.include/embed"
+    if (!(Test-Path -LiteralPath (Join-Path $shaderIncludes "frayxel_gui_compose.h"))) { throw "Build the ordinary product shader embeds before running this fixture." }
     $source = Join-Path $root 'tests/frayxel_gpu.cpp'
     $hostRoot = Join-Path $root '.local/renodx'
     Push-Location -LiteralPath $out
@@ -54,7 +56,7 @@ try {
         Register-TestDisposable $out $obj
         Register-TestDisposable $out $exe
         Register-TestFixtureExecutable $out $exe
-        $includes = @("$hostRoot/src/addons/dlss5", "$hostRoot/src", "$hostRoot/external/Detours/src",
+        $includes = @("$shaderIncludes","$hostRoot/src/addons/dlss5", "$hostRoot/src", "$hostRoot/external/Detours/src",
             "$hostRoot/external/reshade", "$hostRoot/external/Streamline/include", "$hostRoot/external/DLSS/include") | ForEach-Object { "/I$_" }
         if ((Get-Location).Path -ne $out -or $env:TEMP -ne $out -or $env:TMP -ne $out -or $env:TMPDIR -ne $out) {
             throw 'GPU test process paths do not match the owned output.'

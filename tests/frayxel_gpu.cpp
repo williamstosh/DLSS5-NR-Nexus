@@ -446,7 +446,7 @@ void Production(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra,
 // Actual SDK phases with a separately captured FP16 layer.  The complete
 // color intentionally contains a different, opaque baked image, so mistakenly
 // feeding that color into the SDK cannot satisfy the clean-scene oracle.
-void SeparatedUi(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra) {
+void SeparatedUi(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra, bool linear_hdr = false) {
   namespace fx = renodx::addons::dlss5::temporal_backend::frayxel;
   constexpr UINT width = 256, height = 128;
   constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -460,6 +460,12 @@ void SeparatedUi(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra) {
   auto full = gpu.Texture(width, height, format, D3D12_RESOURCE_STATE_COPY_DEST);
   auto scene = gpu.Texture(width, height, format, D3D12_RESOURCE_STATE_COPY_DEST);
   auto layer = gpu.Texture(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_COPY_DEST);
+  namespace backend = renodx::addons::dlss5::temporal_backend;
+  Check(!backend::IsLinearHdrHostGui(layer.Get()), "raw FP16 capture is not an absolute-light HUD");
+  if (linear_hdr) {
+    Check(backend::MarkLinearHdrHostGui(layer.Get()) && backend::IsLinearHdrHostGui(layer.Get()),
+          "dedicated absolute-light HDR layer");
+  }
   auto transfer_full = gpu.CreateTextureTransfer(full.Get());
   auto transfer_scene = gpu.CreateTextureTransfer(scene.Get());
   auto transfer_layer = gpu.CreateTextureTransfer(layer.Get());
@@ -474,7 +480,24 @@ void SeparatedUi(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra) {
   auto pixels = Pattern(width, height, encoding, 0);
   auto full_pixels = Pattern(width, height, encoding, 120, true);
   auto layer_pixels = std::vector<uint8_t>(size_t(width) * height * 8);
-  const std::array<float, 3> ink{.25f, .5f, .75f};
+  const std::array<float, 3> ink = linear_hdr ? std::array<float, 3>{-.125f, 2.f, 6.f}
+                                             : std::array<float, 3>{.25f, .5f, .75f};
+  // Independent CPU ST.2084 oracle. In linear light, the BT.709->BT.2020
+  // transform commutes with alpha blending, so the oracle works in BT.2020.
+  const auto pq_decode = [](double code) {
+    constexpr double m1 = 2610. / 16384, m2 = 2523. / 32, c1 = 3424. / 4096,
+                     c2 = 2413. / 128, c3 = 2392. / 128;
+    const double x = std::pow(std::clamp(code, 0., 1.), 1 / m2);
+    return 10000. * std::pow(std::max(0., x - c1) / (c2 - c3 * x), 1 / m1);
+  };
+  const auto pq_encode = [](double nits) {
+    constexpr double m1 = 2610. / 16384, m2 = 2523. / 32, c1 = 3424. / 4096,
+                     c2 = 2413. / 128, c3 = 2392. / 128;
+    const double x = std::pow(std::clamp(nits / 10000., 0., 1.), m1);
+    return std::pow((c1 + c2 * x) / (1 + c3 * x), m2);
+  };
+  constexpr double to2020[3][3]{{.627404, .329283, .043313}, {.069097, .919540, .011362},
+                               {.016391, .088013, .895595}};
   const auto half = [](float value) { return DirectX::PackedVector::XMConvertFloatToHalf(value); };
   const auto output_channel = [&](const std::vector<uint8_t>& data, size_t pixel, unsigned channel) {
     if (encoding == Encoding::SCRGB) {
@@ -543,7 +566,12 @@ void SeparatedUi(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra) {
         const auto x = i % width;
         const float alpha = x < 64 ? 1.f : x < 128 ? .375f : 0.f;
         for (unsigned c = 0; c < 3; ++c) {
-          const float expected = output_channel(oracle, i, c)*(1-alpha) + ink[c]*alpha;
+          const float observed_scene = output_channel(oracle, i, c);
+          double expected = observed_scene * (1 - alpha) + ink[c] * alpha;
+          if (linear_hdr && encoding == Encoding::PQ && alpha > 0) {
+            const double ui_nits = 80. * (to2020[c][0] * ink[0] + to2020[c][1] * ink[1] + to2020[c][2] * ink[2]);
+            expected = pq_encode(pq_decode(observed_scene) * (1 - alpha) + ui_nits * alpha);
+          }
           Check(std::abs(output_channel(result, i, c)-expected) <= tolerance, "separate phase UI exact alpha composite");
         }
       }
@@ -557,7 +585,7 @@ void SeparatedUi(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra) {
   }
   Check(stream.Drain() && clean.Drain() && phases == 3, "all separated phases");
   std::cout << "separated_ui encoding=" << int(encoding) << " bgra=" << bgra << " phases=" << phases
-    << " exact_per_pixel_alpha=1\n";
+    << " linear_hdr=" << linear_hdr << " exact_per_pixel_alpha=1\n";
 }
 
 // A real compute evaluator followed by a skipped 1x group requires a
@@ -883,6 +911,8 @@ int wmain(int argc, wchar_t** argv) {
       SeparatedUi(gpu, argv[1], Encoding::SDR, true);
       SeparatedUi(gpu, argv[1], Encoding::PQ, false);
       SeparatedUi(gpu, argv[1], Encoding::SCRGB, false);
+      SeparatedUi(gpu, argv[1], Encoding::PQ, false, true);
+      SeparatedUi(gpu, argv[1], Encoding::SCRGB, false, true);
       return 0;
     }
     FxRtCaps caps{sizeof(FxRtCaps)};

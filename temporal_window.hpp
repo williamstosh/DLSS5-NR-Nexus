@@ -5359,7 +5359,8 @@ inline HRESULT CreateIndependentDxgiRoute(
           hdr_policy, request->restrict_output) : nullptr);
       if (direct_output && !filter && !enhancement) return decline(Startup::UNSUPPORTED);
       temporal_dxgi::CreateFrontendDx12 create{
-          .abi_version = enhancement ? HDR_FRONTEND_ABI_VERSION : filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION,
+          .abi_version = enhancement ? (GetProcAddress(module->image, SUPPORTS_HDR_HOST_GUI_FRONTEND)
+              ? HDR_HOST_GUI_FRONTEND_ABI_VERSION : HDR_FRONTEND_ABI_VERSION) : filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION,
           .window = window, .functions = frontend_functions,
           .callbacks = {.prepare = +[](const temporal_dxgi::Dx12SourceFrame* source, WindowFrameDx12* frame, void*) noexcept {
             try {
@@ -5369,7 +5370,7 @@ inline HRESULT CreateIndependentDxgiRoute(
               return false;
             }
           }, .submitted = AfterIndependentWindowFrame<temporal_dxgi::Dx12SourceFrame>, .context = &temporal_callbacks_active},
-          .video = filter.Get(), .hdr = enhancement.Get()};
+          .video = filter.Get(), .hdr = enhancement.Get(), .record_hdr_host_gui = &hdr_output::RecordHostGui};
       if (direct_output) {
         create.callbacks = {};
         create.window.observer_context = enhancement ? enhancement->Direct() : filter->Direct();
@@ -5412,8 +5413,8 @@ inline HRESULT CreateIndependentDxgiRoute(
           request->description->Format, window.color_space,
           hdr_policy, request->restrict_output) : nullptr);
       if (direct_output && !filter && !enhancement) return decline(Startup::UNSUPPORTED);
-      CreateFrontendDx11 create{.abi_version = enhancement ? HDR_FRONTEND_ABI_VERSION
-                                                          : filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION,
+      CreateFrontendDx11 create{.abi_version = enhancement ? (GetProcAddress(module->image, SUPPORTS_HDR_HOST_GUI_FRONTEND)
+              ? HDR_HOST_GUI_FRONTEND_ABI_VERSION : HDR_FRONTEND_ABI_VERSION) : filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION,
                                       .application_device = bridge.device11_base,
                                       .application_context = bridge.context_native,
                                       .bridge_device = bridge.device12,
@@ -5424,7 +5425,7 @@ inline HRESULT CreateIndependentDxgiRoute(
                                                     },
                                                     .submitted = AfterIndependentWindowFrame<Dx11SourceFrame>,
                                                     .context = &temporal_callbacks_active},
-                                      .video = filter.Get(), .hdr = enhancement.Get()};
+                                      .video = filter.Get(), .hdr = enhancement.Get(), .record_hdr_host_gui = &hdr_output::RecordHostGui};
       if (direct_output) {
         create.callbacks = {};
         create.window.observer_context = enhancement ? enhancement->Direct() : filter->Direct();

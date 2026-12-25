@@ -107,6 +107,117 @@ int wmain(int argc, wchar_t** argv) try {
   };
   using Half = std::array<uint16_t, 4>;
   const auto nits = [](const Half& pixel, UINT channel = 0) { return XMConvertHalfToFloat(pixel[channel]) * 80.f; };
+  if (!benchmark) {
+    using renodx::addons::dlss5::hdr::HostGuiDomainDx12;
+    HostGuiDomainDx12 renderer;
+    PassDx12 clean_pass;
+    constexpr UINT side = 8;
+    auto clean = gpu.Texture(side, side, rgba);
+    const std::vector<uint32_t> clean_pixels(side * side, 0xff000000u);
+    upload(clean.Get(), clean_pixels);
+    auto captured_gui = target(side, side, scrgb);
+    auto converted_gui = target(side, side, scrgb);
+    std::vector<Half> gui_pixels(side * side, Half{});
+    const auto half4 = [](float r, float g, float b, float a) {
+      return Half{XMConvertFloatToHalf(r), XMConvertFloatToHalf(g), XMConvertFloatToHalf(b), XMConvertFloatToHalf(a)};
+    };
+    // True stored-value premultiplied white and 50% sRGB grey at alpha=.5.
+    gui_pixels[1] = half4(.5f,.5f,.5f,.5f);
+    gui_pixels[2] = half4(.25f,.25f,.25f,.5f);
+    gui_pixels[3] = half4(1.f,1.f,1.f,1.f);
+    upload(captured_gui.Get(), gui_pixels);
+    auto neural = target(side, side, scrgb);
+    const std::vector<Half> neural_pixels(side * side, half4(5.f,5.f,5.f,1.f));
+    upload(neural.Get(), neural_pixels);
+    for (const uint32_t encoding : {1u, 2u}) {
+      const auto fmt = encoding == 1u ? pq : scrgb;
+      auto clean_hdr = target(side, side, fmt);
+      auto complete = target(side, side, fmt);
+      for (const uint32_t mode : {1u, 2u, 3u}) {
+        backend::VideoFrameDx12 source_frame{.queue = gpu.queue.Get(), .commands = gpu.list.Get(),
+                                             .input = clean.Get(), .output = clean_hdr.Get()};
+        const PassSettings options{.mode = mode, .output = encoding, .paper_white_nits = 203.f};
+        // Mode 3 uses a known actual GPU auxiliary; this is not SDK inference.
+        Check(clean_pass.Record(source_frame, options, mode == 3 ? neural.Get() : nullptr) == S_OK, "one clean scene transform");
+        auto full = source_frame;
+        full.output = complete.Get();
+        const HostGuiDomainDx12::Parameters params{3, 0, 203.f, encoding};
+        Check(FAILED(renderer.Prepare(full, clean_hdr.Get(), captured_gui.Get(), captured_gui.Get(), params)),
+              "GUI renderer refuses source/output alias before recording");
+        Check(renderer.Prepare(full, clean_hdr.Get(), captured_gui.Get(), converted_gui.Get(), params) == S_OK,
+              "actual host SDR GUI domain prepared");
+        renderer.RecordPrepared(full, clean_hdr.Get(), captured_gui.Get(), converted_gui.Get(), params);
+        const auto payload = read(converted_gui.Get(), Half{});
+        Check(payload[0] == Half{} && payload[1][3] == XMConvertFloatToHalf(.5f)
+                  && std::abs(nits(payload[1]) - 101.5f) < .1f
+                  && std::abs(nits(payload[2]) - 21.725f) < .1f
+                  && std::abs(nits(payload[3]) - 203.f) < .15f, "SDR GUI unpremultiply EOTF reference scaling and alpha");
+        if (encoding == 1u) {
+          const auto scene = read(clean_hdr.Get(), 0u);
+          const auto base = read(complete.Get(), 0u);
+          Check(base[0] == scene[0] && base[3] >> 30 == scene[3] >> 30
+                    && std::abs(static_cast<double>(base[3] & 1023u) - to_pq_code(203.0)) <= 1.,
+                "PQ opaque UI paper white and exact uncovered scene");
+          // Compare decoded source scene plus the actual rounded linear payload.
+          const auto pq_to_nits = [](double code) {
+            const double p = std::pow(code / 1023., 32. / 2523.);
+            return 10000. * std::pow(std::max(p - 3424. / 4096., 0.) /
+                       (2413. * 32. / 4096. - (2392. * 32. / 4096.) * p), 16384. / 2610.);
+          };
+          Check(std::abs(static_cast<double>(base[1] & 1023u)
+                     - to_pq_code(pq_to_nits(scene[1] & 1023u) * .5 + nits(payload[1]))) <= 1.,
+                "PQ composition in absolute light, not stored-code alpha");
+        } else {
+          const auto scene = read(clean_hdr.Get(), Half{});
+          const auto base = read(complete.Get(), Half{});
+          Check(base[0] == scene[0] && base[3][3] == scene[3][3]
+                    && std::abs(nits(base[1]) - (nits(scene[1]) * .5f + nits(payload[1]))) < .2f
+                    && std::abs(nits(base[3]) - 203.f) < .15f, "scRGB real composition and exact uncovered scene");
+        }
+        clean_pass.RetireBuffers();
+      }
+    }
+    // Both native HDR directions: already absolute scene transfer, no SDR
+    // reconstruction; the actual original GUI source has signed scRGB or PQ.
+    auto native_linear = target(side, side, scrgb);
+    const std::vector<Half> native_pixels(side * side, half4(.5f,-.125f,1.f,1.f));
+    upload(native_linear.Get(), native_pixels);
+    auto native_pq = target(side, side, pq);
+    backend::VideoFrameDx12 native{.queue = gpu.queue.Get(), .commands = gpu.list.Get(),
+                                   .input = native_linear.Get(), .output = native_pq.Get()};
+    Check(clean_pass.Record(native, {.mode = 6, .output = 1}) == S_OK, "native scRGB to PQ scene");
+    auto pq_base = target(side, side, pq);
+    native.output = pq_base.Get();
+    gui_pixels[1] = half4(.25f,-.0625f,.5f,.5f);
+    upload(captured_gui.Get(), gui_pixels);
+    const HostGuiDomainDx12::Parameters signed_params{2, 0, 203.f, 1};
+    Check(renderer.Prepare(native, native_pq.Get(), captured_gui.Get(), converted_gui.Get(), signed_params) == S_OK, "native signed UI domain");
+    renderer.RecordPrepared(native, native_pq.Get(), captured_gui.Get(), converted_gui.Get(), signed_params);
+    auto payload = read(converted_gui.Get(), Half{});
+    Check(payload[1] == gui_pixels[1], "native signed scRGB GUI exact premultiplication");
+    Check(read(pq_base.Get(), 0u)[0] == read(native_pq.Get(), 0u)[0], "native no-UI PQ code unchanged");
+    clean_pass.RetireBuffers();
+    auto back_linear = target(side, side, scrgb);
+    native.input = native_pq.Get();
+    native.output = back_linear.Get();
+    Check(clean_pass.Record(native, {.mode = 5, .output = 2}) == S_OK, "native PQ to scRGB scene");
+    auto sc_base = target(side, side, scrgb);
+    native.output = sc_base.Get();
+    const float pq_white = static_cast<float>(to_pq_code(203.0) / 1023.0);
+    gui_pixels[1] = half4(pq_white * .5f,pq_white * .5f,pq_white * .5f,.5f);
+    upload(captured_gui.Get(), gui_pixels);
+    const HostGuiDomainDx12::Parameters pq_params{1, 0, 203.f, 2};
+    Check(renderer.Prepare(native, back_linear.Get(), captured_gui.Get(), converted_gui.Get(), pq_params) == S_OK,
+          "native PQ GUI source in absolute light");
+    renderer.RecordPrepared(native, back_linear.Get(), captured_gui.Get(), converted_gui.Get(), pq_params);
+    payload = read(converted_gui.Get(), Half{});
+    const auto base = read(sc_base.Get(), Half{});
+    const auto scene = read(back_linear.Get(), Half{});
+    Check(std::abs(nits(payload[1]) - 101.5f) < .6f && base[0] == scene[0]
+              && std::abs(nits(base[1]) - (nits(scene[1]) * .5f + nits(payload[1]))) < .2f,
+          "native PQ GUI decoded, actual signed scRGB scene composited");
+    std::cout << "PASS host GUI HDR absolute domain mode=1,2,3(mock),5,6 target=PQ,scRGB\n";
+  }
   // BT.709/D65 sRGB UNORM8, 0..255 neutral ramp and primaries. Odd sizes
   // also exercise the two half-resolution tails and partial 8x8 workgroups.
   constexpr UINT width = 257, height = 65;

@@ -24,6 +24,7 @@
 #include "../temporal_fg_api.hpp"
 #include "display_cadence_dxgi.hpp"
 #include "fg_dx12.hpp"
+#include "host_gui_hdr_layer.hpp"
 #include "standalone_xefg_output_factory.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "dev_xefg_stage_timing.hpp"
@@ -72,6 +73,7 @@ struct SharedScene {
   // fence protects the entire scene across retries and reuse.
   ComPtr<ID3D12Resource> video_color;
   ComPtr<ID3D12Resource> hdr_color;
+  ComPtr<ID3D12Resource> hdr_clean_color, hdr_linear_gui;
   ComPtr<ID3D11Texture2D> video_color11;
   ComPtr<ID3D11ShaderResourceView> video_view;
   ComPtr<ID3D11RenderTargetView> target;
@@ -485,6 +487,7 @@ class Frontend final : public IDXGISwapChain4 {
   ComPtr<VideoOutputDx12> video;
   ComPtr<HdrOutputDx12> hdr;
   HdrTargetDx12 hdr_target;
+  RecordHdrHostGuiDx12Fn record_hdr_host_gui = nullptr;
   bool hdr_signal_pending = false, native_hdr_metadata = false;
   ComPtr<ID3D11Fence> ready11, completed11;
   ComPtr<ID3D12Fence> ready12, completed12;
@@ -579,8 +582,9 @@ class Frontend final : public IDXGISwapChain4 {
     registration.Replace(information.callbacks, nullptr, prepare_with_receipt);
     description = *information.window.description;
     fullscreen = (information.window.fullscreen != nullptr ? *information.window.fullscreen : DXGI_SWAP_CHAIN_FULLSCREEN_DESC{.Windowed = TRUE});
-    if (information.abi_version == HDR_FRONTEND_ABI_VERSION) {
+    if (IsHdrFrontendAbi(information.abi_version)) {
       hdr = information.hdr;
+      if (information.abi_version == HDR_HOST_GUI_FRONTEND_ABI_VERSION) record_hdr_host_gui = information.record_hdr_host_gui;
       hdr_target = hdr->Target();
     }
     if (information.abi_version == VIDEO_FRONTEND_ABI_VERSION || hdr) {
@@ -1290,6 +1294,8 @@ class Frontend final : public IDXGISwapChain4 {
         scene->image12.Detach();
         scene->video_color.Detach();
         scene->hdr_color.Detach();
+        scene->hdr_clean_color.Detach();
+        scene->hdr_linear_gui.Detach();
         scene->video_color11.Detach();
       }
       video.Detach();
@@ -1577,7 +1583,7 @@ class Frontend final : public IDXGISwapChain4 {
                   || physical_description.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
                  && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))) return false;
     const bool potential_hdr_gui = hdr && host_gui_separate_fp16
-        && color_space == hdr_target.color_space && description.Format == physical_description.Format;
+        && (record_hdr_host_gui != nullptr || (color_space == hdr_target.color_space && description.Format == physical_description.Format));
     if (video || (hdr && !potential_hdr_gui) || host_gui_baked_color) {
       host_gui_draw_attempt = application_attempt;
       return false;
@@ -2048,6 +2054,7 @@ class Frontend final : public IDXGISwapChain4 {
       }
       VideoEdit video_edit;
       HdrEdit hdr_edit;
+      bool separate_hdr_gui = false;
       if (returned) video_edit = host_video.edit;
       auto* display_color = (video != nullptr ? scene.video_color.Get() : scene.image12.Get());
       const bool shared_handoff = shared_output && !destination && !hdr;
@@ -2084,12 +2091,56 @@ class Frontend final : public IDXGISwapChain4 {
         if (hdr) {
           // After the host's early video pass the shared output already
           // contains the later D3D11 effects and GUI. Do not rerun video.
-          const auto recorded = hdr->Record({
+          const VideoFrameDx12 hdr_frame{
               .application = this, .application_color = application_color,
               .queue = queue12.Get(), .commands = copy.commands.Get(),
               .input = display_color, .output = hdr_output, .color_space = current_color_space,
-              .buffer_generation = generation, .application_attempt = application_attempt, .slot = slot}, &hdr_edit);
+              .buffer_generation = generation, .application_attempt = application_attempt, .slot = slot};
+          HRESULT recorded = S_FALSE;
+          bool attempted_separate = false;
+          if (record_hdr_host_gui && host_gui_separate_fp16 && host_gui_needs_clean_scene && !video && full_source
+              && host_gui_attempt == application_attempt && host_gui_draw_attempt == application_attempt
+              && host_clean_capture && host_clean_capture->image12 && host_gui_layer.image12
+              && host_gui_ready_value != 0 && host_gui_ready_value <= ready_value) {
+            const VideoExtent extent{description.Width, description.Height};
+            const auto allocate = [&](auto& image, DXGI_FORMAT format, bool gui_layer = false) {
+              if (image != nullptr) return true;
+              if (FAILED(AllocateVideoColor(device12.Get(), extent, format,
+                  &image, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))) return false;
+              if (gui_layer && !MarkLinearHdrHostGui(image.Get())) { image.Reset(); return false; }
+              return true;
+            };
+            HdrHostGuiFrameDx12 layer{.full = hdr_frame,
+                .clean_input = host_clean_capture->image12.Get(), .source_gui = host_gui_layer.image12.Get(), .gui_space = current_color_space};
+            HdrHostGuiResultDx12 result;
+            auto need = HDR_HOST_GUI_NEED_TARGETS;
+            if (layer.clean_input->GetDesc().Format == hdr_target.format && (!scene.hdr_clean_color || !scene.hdr_linear_gui)) {
+              need = record_hdr_host_gui(hdr.Get(), &layer, &result);
+            }
+            if (need == HDR_HOST_GUI_NEED_TARGETS && allocate(scene.hdr_clean_color, hdr_target.format)
+                && allocate(scene.hdr_linear_gui, DXGI_FORMAT_R16G16B16A16_FLOAT, true)) {
+              // Our existing ready_value wait also covers the earlier clean/layer capture.
+              layer.clean_hdr = scene.hdr_clean_color.Get();
+              layer.linear_gui = scene.hdr_linear_gui.Get();
+              attempted_separate = true;
+              recorded = record_hdr_host_gui(hdr.Get(), &layer, &result);
+              if (recorded == S_OK) {
+                hdr_edit = result.edit;
+                separate_hdr_gui = result.linear_gui_recorded;
+                if (!separate_hdr_gui) recorded = E_UNEXPECTED;
+              } else if (recorded != S_FALSE && SUCCEEDED(recorded)) {
+                recorded = E_UNEXPECTED;
+              }
+            } else if (need != S_FALSE && need != HDR_HOST_GUI_NEED_TARGETS) {
+              recorded = FAILED(need) ? need : E_UNEXPECTED;
+            }
+          }
+          if (recorded == S_FALSE) {
+            attempted_separate = false;
+            recorded = hdr->Record(hdr_frame, &hdr_edit);
+          }
           if (FAILED(recorded)) {
+            if (attempted_separate) hdr->Submitted(nullptr, 0);
             if (video && !host_recorded) {
               video->Submitted(nullptr, 0);
             }
@@ -2124,6 +2175,10 @@ class Frontend final : public IDXGISwapChain4 {
         }
         ID3D12CommandList* lists[]{copy.commands.Get()};
         queue12->ExecuteCommandLists(1, lists);
+        if (separate_hdr_gui) {
+          unfenced_gui = true;
+          unfenced_host_clean = host_clean_capture;
+        }
         unfenced_copy = &copy;
         unfenced_scene = &scene;
         if (video || hdr) {
@@ -2273,7 +2328,13 @@ class Frontend final : public IDXGISwapChain4 {
           input.discontinuity = true;
         }
         const bool hdr_gui = hdr && host_gui_separate_fp16 && hdr_edit.gui_identity;
-        if (video || (hdr && !hdr_gui) || host_gui_baked_color) {
+        if (separate_hdr_gui && input.enabled && !input.media.identified) {
+          input.final_color = scene.hdr_clean_color.Get();
+          input.color_state = D3D12_RESOURCE_STATE_COMMON;
+          input.ui = scene.hdr_linear_gui.Get();
+          input.premultiplied_ui = true;
+          prepare_window();
+        } else if (video || (hdr && !hdr_gui) || host_gui_baked_color) {
           prepare_window();
         } else if (host_gui_attempt == pending_source.application_attempt && full_source) {
           if (window_functions.prepare == &NexusTemporalPrepareWindowDx12) {
@@ -2356,8 +2417,9 @@ class Frontend final : public IDXGISwapChain4 {
       pending_callback_revision = callback_revision;
       const bool gui_reads_sealed = host_gui_reads_end_in_prepare && pending_receipt.first_read_fence != nullptr
                                    && pending_receipt.first_read_value != 0;
+      pending_scene_read = separate_hdr_gui;
       if (managed) {
-        pending_scene_read = destination == nullptr;
+        pending_scene_read |= destination == nullptr;
         pending_gui_read = queued_gui_read && !gui_reads_sealed;
         if (queued_gui_read && gui_reads_sealed) {
           // Prepare queued the last GUI read on queue12. Signal the shared
@@ -2366,6 +2428,7 @@ class Frontend final : public IDXGISwapChain4 {
         }
         RememberManagedReader();
       } else {
+        if (pending_scene_read) RememberManagedReader();
         unfenced_gui = queued_gui_read;
         // Keep the normal DIRECT tail as well, including the fallback in
         // which Prepare snapshots this texture instead of holding a lease.
@@ -2420,7 +2483,7 @@ class Frontend final : public IDXGISwapChain4 {
       // failed. An unsealed read stays recorded for the next write or drain.
       unfenced_reader_scene = &scenes[1u - previous_scene];
       SealReads();
-    } else if (managed) {
+    } else if (managed || pending_scene_read) {
       RememberManagedReader();
     }
     if (host_gui_failed) {
@@ -2970,7 +3033,8 @@ inline WindowResult CreateConfiguredFrontend(const CreateFrontendDx11* informati
       || information->window.library_path == nullptr) return WindowResult::INVALID_INPUT;
   if (information->abi_version != WINDOW_ABI_VERSION) {
     const bool has_transform = (information->abi_version == VIDEO_FRONTEND_ABI_VERSION && information->video)
-                               || (information->abi_version == HDR_FRONTEND_ABI_VERSION && information->hdr);
+                               || (IsHdrFrontendAbi(information->abi_version) && information->hdr
+                                   && (information->abi_version != HDR_HOST_GUI_FRONTEND_ABI_VERSION || information->record_hdr_host_gui));
     if (!has_transform || !functions->query) return WindowResult::INVALID_INPUT;
   }
   *owner = nullptr;

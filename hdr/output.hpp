@@ -24,6 +24,45 @@ inline constexpr bool EncodedSdr(DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE space
           || format == DXGI_FORMAT_R10G10B10A2_UNORM);
 }
 
+struct SourceSignal {
+  DXGI_COLOR_SPACE_TYPE space;
+  hdr::Encoding encoding;
+  uint32_t flags;
+  bool shader_hdr;
+  bool effect_sdr;
+};
+
+inline constexpr SourceSignal ResolveSourceSignal(DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE declared,
+                                                  hdr::external::Encoding external) noexcept {
+  auto space = declared;
+  if (external == hdr::external::Encoding::PQ) space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+  if (external == hdr::external::Encoding::SCRGB) space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+  const bool shader_hdr = external == hdr::external::Encoding::PQ || external == hdr::external::Encoding::SCRGB;
+  const bool effect_sdr = hdr::external::IsSdr(external);
+  uint32_t flags = 0;
+  if (effect_sdr) {
+    space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    switch (external) {
+      case hdr::external::Encoding::LINEAR_SDR: flags = 1; break;
+      case hdr::external::Encoding::GAMMA22: flags = 2; break;
+      case hdr::external::Encoding::BT1886: flags = 4; break;
+      default: break;
+    }
+  }
+  auto encoding = NativeEncoding(format, space);
+  // Only a completed explicit receipt can establish PQ on a lower-bit-depth
+  // effect target whose game declaration does not establish native HDR.
+  if (external == hdr::external::Encoding::PQ && (EncodedSdr(format, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+      || format == DXGI_FORMAT_R16G16B16A16_FLOAT)) {
+    encoding = hdr::Encoding::HDR10;
+  }
+  return {space, encoding, flags, shader_hdr, effect_sdr};
+}
+
+inline constexpr bool SameHdrTransport(const SourceSignal& source, const HdrTargetDx12& target) noexcept {
+  return source.encoding != hdr::Encoding::UNKNOWN && source.space == target.color_space;
+}
+
 inline constexpr hdr::Encoding ObservedInputEncoding(DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE space) noexcept {
   if (const auto native = NativeEncoding(format, space); native != hdr::Encoding::UNKNOWN) return native;
   if (EncodedSdr(format, space)) return hdr::Encoding::SDR;
@@ -183,16 +222,92 @@ class Output final : public temporal_backend::HdrOutputDx12 {
   }
 
   HRESULT Record(const VideoFrameDx12& frame, temporal_backend::HdrEdit* edit) noexcept override {
+    return RecordImpl(frame, edit, nullptr, nullptr);
+  }
+
+  HRESULT RecordHostGui(const temporal_backend::HdrHostGuiFrameDx12& request,
+                        temporal_backend::HdrHostGuiResultDx12* result) noexcept {
+    if (!result) return E_INVALIDARG;
+    *result = {};
+    const auto& full = request.full;
+    if (native_sl_transport_ || !full.input || !full.output || !request.clean_input || !request.source_gui
+        || (request.clean_hdr == nullptr) != (request.linear_gui == nullptr)
+        || full.input == request.clean_input || request.clean_input == request.clean_hdr
+        || request.clean_input == request.linear_gui || request.clean_input == full.output
+        || request.clean_input == request.source_gui) return S_FALSE;
+    const auto src = full.input->GetDesc();
+    const auto clean = request.clean_input->GetDesc();
+    if (clean.Dimension != src.Dimension || clean.Width != src.Width || clean.Height != src.Height
+        || clean.Format != src.Format || clean.DepthOrArraySize != 1 || clean.MipLevels != 1
+        || clean.SampleDesc.Count != 1 || (clean.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return S_FALSE;
+    // First use of a frontend slot can ask whether it needs the expensive
+    // output images. The original same-domain copy must not allocate them.
+    if (!request.clean_hdr) {
+      const auto external_source = api_ == sr::Api::VULKAN ? hdr::external::vulkan_source
+          : hdr::external::Source{window_, reinterpret_cast<uint64_t>(full.application_color)};
+      const auto external = hdr::external::Peek(external_source);
+      const auto signal = ResolveSourceSignal(clean.Format, full.color_space, external);
+      const bool actual_sdr = external != hdr::external::Encoding::UNCONFIRMED
+          && (EncodedSdr(clean.Format, signal.space)
+              || (signal.effect_sdr && clean.Format == DXGI_FORMAT_R16G16B16A16_FLOAT));
+      if (SameHdrTransport(signal, target_) || (signal.encoding == hdr::Encoding::UNKNOWN && !actual_sdr)
+          || full.output->GetDesc().Format != target_.format
+          || !temporal_backend::SupportsHdrSource(request.gui_space)) return S_FALSE;
+      // No output, status mutation, timer, model or external consumption.
+      return temporal_backend::HDR_HOST_GUI_NEED_TARGETS;
+    }
+    auto frame = full;
+    frame.input = request.clean_input;
+    frame.output = request.clean_hdr;
+    return RecordImpl(frame, &result->edit, &request, &result->linear_gui_recorded);
+  }
+
+  HRESULT RecordImpl(const VideoFrameDx12& frame, temporal_backend::HdrEdit* edit,
+                     const temporal_backend::HdrHostGuiFrameDx12* gui, bool* linear_gui_recorded) noexcept {
     if (!frame.commands || !frame.queue || !frame.input || !frame.output || !edit) return E_INVALIDARG;
     const auto input = frame.input->GetDesc();
     const auto prior = latest_;
     const auto effective_target = native_sl_transport_ && input.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
         ? TargetFor(hdr::Encoding::SCRGB) : target_;
+    const auto external_source = api_ == sr::Api::VULKAN ? hdr::external::vulkan_source
+        : hdr::external::Source{window_, reinterpret_cast<uint64_t>(frame.application_color)};
+    const auto same_domain = [&](hdr::external::Encoding external) {
+      return SameHdrTransport(ResolveSourceSignal(input.Format, frame.color_space, external), effective_target);
+    };
+    // A verified raw same-domain copy keeps the original full B and old
+    // stored-domain GUI identity. Never consume its external receipt here.
+    if (gui && same_domain(hdr::external::Peek(external_source))) return S_FALSE;
+    const auto display = ObserveDisplay(frame.application, frame.buffer_generation);
+    const auto settings = hdr::ReadSettings(display);
+    hdr::HostGuiDomainDx12::Parameters gui_parameters{};
+    if (gui) {
+      // Preflight both actual target resources and the captured layer domain
+      // before consuming any external or model state. S_FALSE permits one
+      // ordinary full-B processing pass without repeating an expensive model.
+      const auto target_encoding = NativeEncoding(effective_target.format, effective_target.color_space);
+      const auto gui_encoding = gui->gui_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ? hdr::Encoding::SDR
+          : gui->gui_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? hdr::Encoding::HDR10
+          : gui->gui_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 ? hdr::Encoding::SCRGB : hdr::Encoding::UNKNOWN;
+      gui_parameters = {.source_encoding = static_cast<uint32_t>(gui_encoding),
+          .source_sdr_flags = gui->gui_sdr_flags, .paper_white_nits = static_cast<float>(settings.paper_white_nits),
+          .target_encoding = static_cast<uint32_t>(target_encoding)};
+      if (native_sl_transport_) return S_FALSE;
+      if (const auto status = gui_domain_.Prepare(gui->full, frame.output, gui->source_gui,
+                                                  gui->linear_gui, gui_parameters); FAILED(status)) {
+        if (const auto removed = device_->GetDeviceRemovedReason(); FAILED(removed)) return removed;
+        return S_FALSE;
+      }
+    }
+    bool deferred = false;
+    const auto external = gui
+        ? hdr::external::ConsumeUnless(external_source, same_domain, &deferred)
+        : hdr::external::Consume(external_source);
+    if (deferred) return S_FALSE;
+    const auto signal = ResolveSourceSignal(input.Format, frame.color_space, external);
     latest_.output = static_cast<uint32_t>(NativeEncoding(effective_target.format, effective_target.color_space));
     latest_.output_format = static_cast<uint32_t>(effective_target.format);
     if (native_sl_transport_) latest_.requested_output = latest_.output;
-    latest_.display = ObserveDisplay(frame.application, frame.buffer_generation);
-    const auto settings = hdr::ReadSettings(latest_.display);
+    latest_.display = display;
     latest_.peak_source = hdr::ResolvePeak(latest_.display, settings.backend).source;
     latest_.width = static_cast<UINT>(input.Width);
     latest_.height = input.Height;
@@ -214,30 +329,11 @@ class Output final : public temporal_backend::HdrOutputDx12 {
         .hud_protection = settings.hud_protection * .01f,
         .hans_strength = settings.hans_strength * .01f};
     ID3D12Resource* auxiliary = nullptr;
-    const auto external = hdr::external::Consume(api_ == sr::Api::VULKAN ? hdr::external::vulkan_source
-        : hdr::external::Source{window_, reinterpret_cast<uint64_t>(frame.application_color)});
-    auto source_space = frame.color_space;
-    if (external == hdr::external::Encoding::PQ) source_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-    if (external == hdr::external::Encoding::SCRGB) source_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
-    const bool shader_hdr = (external == hdr::external::Encoding::PQ || external == hdr::external::Encoding::SCRGB);
-    const bool effect_sdr = hdr::external::IsSdr(external);
-    if (effect_sdr) {
-      // RenoFX final SDR transfer is explicit even on an upgraded FP16 target.
-      source_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-      switch (external) {
-        case hdr::external::Encoding::LINEAR_SDR: shader.flags = 1; break;
-        case hdr::external::Encoding::GAMMA22: shader.flags = 2; break;
-        case hdr::external::Encoding::BT1886: shader.flags = 4; break;
-        default: break;
-      }
-    }
-    // A shader receipt can explicitly establish PQ on an 8-bit effect target;
-    // the game's color-space declaration alone cannot establish that case.
-    auto source_encoding = NativeEncoding(input.Format, source_space);
-    if (external == hdr::external::Encoding::PQ && (EncodedSdr(input.Format, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
-        || input.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)) {
-      source_encoding = hdr::Encoding::HDR10;
-    }
+    const auto source_space = signal.space;
+    const bool shader_hdr = signal.shader_hdr;
+    const bool effect_sdr = signal.effect_sdr;
+    const auto source_encoding = signal.encoding;
+    shader.flags = signal.flags;
     latest_.input_format = static_cast<uint32_t>(input.Format);
     latest_.input_color_space = static_cast<uint32_t>(source_space);
     const bool sdr_source = external != hdr::external::Encoding::UNCONFIRMED
@@ -356,6 +452,12 @@ class Output final : public temporal_backend::HdrOutputDx12 {
       latest_.reason = "hans_unavailable";
       result = pass_.Record(frame, shader);
     }
+    if (result == S_OK && gui) {
+      // The only HDR/NGX evaluation above consumed actual C. Complete B
+      // and the absolute linear UI payload are produced by the same pass.
+      gui_domain_.RecordPrepared(gui->full, frame.output, gui->source_gui, gui->linear_gui, gui_parameters);
+      *linear_gui_recorded = true;
+    }
     latest_.shader_mode = shader.mode;
     latest_.backend = (shader.mode <= 3 ? shader.mode : 0u);
     latest_.scratch_bytes = pass_.ScratchBytes() + neural_bytes_ + truehdr_input_bytes_;
@@ -375,7 +477,7 @@ class Output final : public temporal_backend::HdrOutputDx12 {
     const auto elapsed = timer_.End(frame.commands, generation_);
     if (elapsed >= 0.f) latest_.gpu_ms = elapsed;
     *edit = {.peak_nits = shader.peak_nits, .reset = generation_ != accepted_generation_,
-             .gui_identity = temporal_backend::HdrPreservesHostGui(SUCCEEDED(result), shader.mode, input.Format,
+             .gui_identity = !gui && temporal_backend::HdrPreservesHostGui(SUCCEEDED(result), shader.mode, input.Format,
                                frame.output->GetDesc().Format, source_space, frame.color_space, effective_target.color_space)};
     if (FAILED(result)) {
       latest_.state = State::FAILED;
@@ -384,7 +486,9 @@ class Output final : public temporal_backend::HdrOutputDx12 {
       return result;
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
-    video_capture::Record(this, frame, api_, latest_, effective_target,
+    auto captured = frame;
+    if (gui) captured.output = gui->full.output;
+    video_capture::Record(this, captured, api_, latest_, effective_target,
                           shader_hdr || effect_sdr ? std::optional{source_space} : std::nullopt);
 #endif
     return result;
@@ -497,6 +601,7 @@ class Output final : public temporal_backend::HdrOutputDx12 {
   hdr::Status latest_;
   hdr::Settings settings_{};
   hdr::PassDx12 pass_;
+  hdr::HostGuiDomainDx12 gui_domain_;
   hdr::FrameTimer timer_;
   std::optional<video::DirectSubmission> direct_;
   std::shared_ptr<native_dlaa::SessionDx12> bridge_session_;
@@ -509,6 +614,14 @@ class Output final : public temporal_backend::HdrOutputDx12 {
   State logged_state_ = State::NOT_ATTACHED;
   bool submitted_ = false;
 };
+
+inline HRESULT RecordHostGui(temporal_backend::HdrOutputDx12* owner,
+                             const temporal_backend::HdrHostGuiFrameDx12* frame,
+                             temporal_backend::HdrHostGuiResultDx12* result) noexcept {
+  if (!owner || !frame || !result) return E_INVALIDARG;
+  // Published only alongside the same addon-owned Output implementation.
+  return static_cast<Output*>(owner)->RecordHostGui(*frame, result);
+}
 
 inline bool MayRetryLinear(hdr::OutputPolicy policy, Output* attempted, temporal_backend::WindowResult result) noexcept {
   return result == temporal_backend::WindowResult::HDR_FORMAT_UNSUPPORTED

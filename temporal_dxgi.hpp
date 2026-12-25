@@ -23,6 +23,7 @@
 #include "temporal_fg_api.hpp"
 #include "temporal/dev_xefg_stage_timing.hpp"
 #include "temporal/native_sl_hdr_transport.hpp"
+#include "temporal/host_gui_hdr_layer.hpp"
 #include "temporal/standalone_xefg_output_factory.hpp"
 
 #if defined(NR_NEXUS_TEMPORAL_DXGI_EXPORTS) || defined(NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT)
@@ -89,6 +90,7 @@ struct CreateFrontendDx12 {
   Dx12Callbacks callbacks;
   backend::VideoOutputDx12* video = nullptr;
   backend::HdrOutputDx12* hdr = nullptr;
+  backend::RecordHdrHostGuiDx12Fn record_hdr_host_gui = nullptr;  // Only v8.
 };
 using CreateFrontendDx12Fn = backend::WindowResult (*)(const CreateFrontendDx12*, void**, IDXGISwapChain4**) noexcept;
 using ConfigureFrontendDx12Fn = void (*)(void*, const Dx12Callbacks*) noexcept;
@@ -335,6 +337,7 @@ struct FrontendSlot {
   ComPtr<ID3D12CommandAllocator> allocator;
   ComPtr<ID3D12GraphicsCommandList> commands;
   ComPtr<ID3D12Resource> closed_color, converted_color, video_color, hdr_color;
+  ComPtr<ID3D12Resource> hdr_clean_color, hdr_linear_gui;
   ComPtr<ID3D12DescriptorHeap> conversion_descriptors;
   ComPtr<ID3D12Fence> reader_fence;
   uint64_t value = 0, reader_value = 0;
@@ -360,6 +363,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   ComPtr<ID3D12Device> device;
   ComPtr<backend::VideoOutputDx12> video;
   ComPtr<backend::HdrOutputDx12> hdr;
+  backend::RecordHdrHostGuiDx12Fn record_hdr_host_gui = nullptr;
   backend::HdrTargetDx12 hdr_target;
   bool hdr_signal_pending = false;
   DXGI_USAGE application_usage = 0;
@@ -488,12 +492,13 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       application_format = info.window.description->Format;
       auto physical_description = *info.window.description;
       exclusive = info.window.fullscreen != nullptr && !info.window.fullscreen->Windowed;
-      if (info.abi_version == backend::HDR_FRONTEND_ABI_VERSION) {
+      if (backend::IsHdrFrontendAbi(info.abi_version)) {
         if (!info.hdr || !backend::SupportsHdrSource(color_space)) {
           creation_failure = backend::WindowResult::INVALID_INPUT;
           return;
         }
         hdr = info.hdr;
+        if (info.abi_version == backend::HDR_HOST_GUI_FRONTEND_ABI_VERSION) record_hdr_host_gui = info.record_hdr_host_gui;
         hdr_target = hdr->Target();
         video = info.video;
       } else if (info.abi_version == backend::VIDEO_FRONTEND_ABI_VERSION) {
@@ -616,6 +621,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         slot.converted_color.Detach();
         slot.video_color.Detach();
         slot.hdr_color.Detach();
+        slot.hdr_clean_color.Detach();
+        slot.hdr_linear_gui.Detach();
         slot.conversion_descriptors.Detach();
         slot.host_gui.clean_fx.Detach();
         slot.host_gui.layer.Detach();
@@ -759,12 +766,14 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     // Preserve the host's existing color-aware GUI composition even for a
     // baked-color model. PublishHostGui rejects its unneeded auxiliary input.
     const bool potential_hdr_gui = hdr && host_gui_separate_fp16
-        && color_space == hdr_target.color_space && description.Format == application_format;
+        && (record_hdr_host_gui != nullptr || (color_space == hdr_target.color_space && description.Format == application_format));
     if (video || (hdr && !potential_hdr_gui)) return 0;
     if (draw.complete_base == nullptr || draw.queue == nullptr || host_gui_capture.reader != nullptr
-        || description.Format != (nvidia_vfg_output ? application_format : PresentationFormat(application_format))) return 0;
+        || (!potential_hdr_gui && description.Format != (nvidia_vfg_output ? application_format : PresentationFormat(application_format)))) return 0;
 #ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
-    // This owner consumes the clean scene directly for interpolation.
+    // FFX direct capture requires matching source buffers. In HDR-only
+    // storage description.Format is the logical application format, not the
+    // physical HDR carrier. The Frayxel SL owner has its own prepare function.
     if (functions.prepare == &NexusTemporalPrepareWindowDx12 && description.Format != application_format) return 0;
 #endif
     if (draw.queue != queue.Get()) {
@@ -1492,16 +1501,74 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         }
         presentation_color = slot.video_color.Get();
       }
+      const auto& gui = host_gui_observation;
+      const bool full_source = parameters == nullptr
+          || (parameters->pScrollRect == nullptr && (parameters->DirtyRectsCount == 0
+              || (parameters->DirtyRectsCount == 1 && parameters->pDirtyRects[0].left == 0
+                  && parameters->pDirtyRects[0].top == 0
+                  && parameters->pDirtyRects[0].right == static_cast<LONG>(description.Width)
+                  && parameters->pDirtyRects[0].bottom == static_cast<LONG>(description.Height))));
+      const bool gui_drawn = gui.source.buffer_generation == generation.load(std::memory_order_relaxed)
+          && gui.source.application_attempt == application_attempt && gui.buffer_index == application_index;
       backend::HdrEdit hdr_edit;
+      bool separate_hdr_gui = false;
       if (hdr) {
         auto* target = (slot.hdr_color ? slot.hdr_color.Get() : physical_buffer.Get());
-        const auto recorded = hdr->Record({
+        const backend::VideoFrameDx12 hdr_frame{
             .application = this, .application_color = application.Get(),
             .queue = queue.Get(), .commands = slot.commands.Get(),
             .input = presentation_color, .output = target, .color_space = color_space,
             .buffer_generation = generation.load(std::memory_order_relaxed),
-            .application_attempt = application_attempt, .slot = next_slot}, &hdr_edit);
+            .application_attempt = application_attempt, .slot = next_slot};
+        HRESULT recorded = S_FALSE;
+        bool attempted_separate = false;
+        if (record_hdr_host_gui && host_gui_separate_fp16 && !video && full_source && gui_drawn
+            && gui.ticket != 0 && host_gui_capture.ticket == gui.ticket && slot.host_gui.reader == nullptr
+            && gui.application_color == reinterpret_cast<uintptr_t>(application.Get())
+            && host_gui_capture.clean_fx && host_gui_capture.layer && host_gui_capture.producer) {
+          const backend::VideoExtent extent{description.Width, description.Height};
+          const auto allocate = [&](auto& image, DXGI_FORMAT format, bool gui_layer = false) {
+            if (image != nullptr) return true;
+            if (FAILED(backend::AllocateVideoColor(device.Get(), extent, format,
+                &image, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))) return false;
+            if (gui_layer && !backend::MarkLinearHdrHostGui(image.Get())) { image.Reset(); return false; }
+            return true;
+          };
+          backend::HdrHostGuiFrameDx12 layer{.full = hdr_frame,
+              .clean_input = host_gui_capture.clean_fx.Get(), .source_gui = host_gui_capture.layer.Get(), .gui_space = color_space};
+          backend::HdrHostGuiResultDx12 result;
+          auto need = backend::HDR_HOST_GUI_NEED_TARGETS;
+          // Only an equal-format input can become the existing mode-7 copy.
+          // Query before allocating a slot in that case; no additional query
+          // on a normal converted slot or different-format SDR source.
+          if (layer.clean_input->GetDesc().Format == hdr_target.format
+              && (!slot.hdr_clean_color || !slot.hdr_linear_gui)) {
+            need = record_hdr_host_gui(hdr.Get(), &layer, &result);
+          }
+          if (need == backend::HDR_HOST_GUI_NEED_TARGETS && allocate(slot.hdr_clean_color, hdr_target.format)
+              && allocate(slot.hdr_linear_gui, DXGI_FORMAT_R16G16B16A16_FLOAT, true)
+              && SUCCEEDED(queue->Wait(host_gui_capture.producer.Get(), host_gui_capture.value))) {
+            layer.clean_hdr = slot.hdr_clean_color.Get();
+            layer.linear_gui = slot.hdr_linear_gui.Get();
+            attempted_separate = true;
+            recorded = record_hdr_host_gui(hdr.Get(), &layer, &result);
+            if (recorded == S_OK) {
+              hdr_edit = result.edit;
+              separate_hdr_gui = result.linear_gui_recorded;
+              if (!separate_hdr_gui) recorded = E_UNEXPECTED;
+            } else if (recorded != S_FALSE && SUCCEEDED(recorded)) {
+              recorded = E_UNEXPECTED;
+            }
+          } else if (need != S_FALSE && need != backend::HDR_HOST_GUI_NEED_TARGETS) {
+            recorded = FAILED(need) ? need : E_UNEXPECTED;
+          }
+        }
+        if (recorded == S_FALSE) {
+          attempted_separate = false;
+          recorded = hdr->Record(hdr_frame, &hdr_edit);
+        }
         if (FAILED(recorded)) {
+          if (attempted_separate) hdr->Submitted(nullptr, 0);
           if (video && !host_recorded) {
             video->Submitted(nullptr, 0);
           }
@@ -1536,6 +1603,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
       }
       ID3D12CommandList* lists[]{slot.commands.Get()};
       queue->ExecuteCommandLists(1, lists);
+      if (separate_hdr_gui) slot.host_gui = std::exchange(host_gui_capture, {});
       unfenced_slot = &slot;
       const auto signal_result = SealCopy();
       if (FAILED(signal_result)) {
@@ -1545,6 +1613,11 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         return signal_result;
       }
       resolve_filters(fence.Get(), slot.value);
+      if (separate_hdr_gui) {
+        // Only the renderer reads the original host capture. Downstream
+        // imports the slot-owned converted layers under the producer fence.
+        if (const auto released = CompleteHostGui(&slot.host_gui, true); FAILED(released)) return released;
+      }
       if (const auto removed = device->GetDeviceRemovedReason(); FAILED(removed)) return removed;
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (native_sl_hdr_transport) native_sl_pending_physical = reinterpret_cast<uintptr_t>(physical_buffer.Get());
@@ -1577,16 +1650,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         trace_resolved = trace::Qpc();
       }
 #endif
-      const auto& gui = host_gui_observation;
-      const bool gui_drawn = gui.source.buffer_generation == pending_source.buffer_generation
-          && gui.source.application_attempt == pending_source.application_attempt
-          && gui.buffer_index == application_index;
-      const bool full_source = parameters == nullptr
-          || (parameters->pScrollRect == nullptr && (parameters->DirtyRectsCount == 0
-              || (parameters->DirtyRectsCount == 1 && parameters->pDirtyRects[0].left == 0
-                  && parameters->pDirtyRects[0].top == 0
-                  && parameters->pDirtyRects[0].right == static_cast<LONG>(description.Width)
-                  && parameters->pDirtyRects[0].bottom == static_cast<LONG>(description.Height))));
+
       // Video already filtered the composited GUI. A separate layer still
       // refers to the application grid, as does a partial GUI redraw.
       if (hdr) {
@@ -1633,7 +1697,13 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         const bool vfg_media = nvidia_vfg_output && frame.media.identified;
         // The host GUI observation describes this B. The source callback owns media timing and midpoint layers.
         const bool hdr_gui = hdr && host_gui_separate_fp16 && hdr_edit.gui_identity;
-        if (video || (hdr && !hdr_gui) || !gui_drawn || vfg_media || host_gui_baked_color) {
+        if (separate_hdr_gui && !frame.media.identified && frame.enabled) {
+          frame.final_color = slot.hdr_clean_color.Get();
+          frame.color_state = D3D12_RESOURCE_STATE_COMMON;
+          frame.ui = slot.hdr_linear_gui.Get();
+          frame.premultiplied_ui = true;
+          functions.prepare(window_owner, &frame, &pending_receipt);
+        } else if (video || (hdr && !hdr_gui) || !gui_drawn || vfg_media || host_gui_baked_color) {
           functions.prepare(window_owner, &frame, &pending_receipt);
         } else if (gui.ticket != 0 && host_gui_capture.ticket == gui.ticket && slot.host_gui.reader == nullptr
                    && gui.application_color == reinterpret_cast<uintptr_t>(application.Get()) && full_source
@@ -2285,6 +2355,7 @@ extern "C" __declspec(dllexport) HRESULT NexusTemporalBindXeFGApplicationLatency
 
 extern "C" __declspec(dllexport) void NexusTemporalSupportsXeFGHandoffDx12() noexcept {}
 extern "C" __declspec(dllexport) void NexusTemporalSupportsNativeSlHdrTransport() noexcept {}
+extern "C" __declspec(dllexport) void NexusTemporalSupportsHdrHostGuiFrontend() noexcept {}
 
 namespace renodx::addons::dlss5::temporal_dxgi::internal {
 inline backend::WindowResult CreateFrontend(const CreateFrontendDx12* info, void** owner, IDXGISwapChain4** output,
@@ -2292,7 +2363,8 @@ inline backend::WindowResult CreateFrontend(const CreateFrontendDx12* info, void
   if (info == nullptr || owner == nullptr || output == nullptr) return backend::WindowResult::INVALID_INPUT;
   if (info->abi_version != backend::WINDOW_ABI_VERSION
       && !(info->abi_version == backend::VIDEO_FRONTEND_ABI_VERSION && info->video)
-      && !(info->abi_version == backend::HDR_FRONTEND_ABI_VERSION && info->hdr)) {
+      && !(backend::IsHdrFrontendAbi(info->abi_version) && info->hdr
+          && (info->abi_version != backend::HDR_HOST_GUI_FRONTEND_ABI_VERSION || info->record_hdr_host_gui))) {
     return backend::WindowResult::INVALID_INPUT;
   }
   *owner = nullptr;

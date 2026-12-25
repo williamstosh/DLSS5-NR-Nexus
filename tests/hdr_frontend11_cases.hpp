@@ -56,6 +56,9 @@ struct Probe final : backend::HdrOutputDx12 {
   uint64_t value = 0;
   DXGI_COLOR_SPACE_TYPE resumed = DXGI_COLOR_SPACE_CUSTOM;
   bool unsupported = false;
+  bool split = false;
+  uint32_t separated = 0;
+  backend::HdrHostGuiFrameDx12 layer_frame;
 
   ULONG AddRef() noexcept override { return ++references; }
   ULONG Release() noexcept override { return --references; }
@@ -69,7 +72,7 @@ struct Probe final : backend::HdrOutputDx12 {
   void Presented(HRESULT) noexcept override { ++presents; }
   HRESULT Record(const backend::VideoFrameDx12& frame, backend::HdrEdit* edit) noexcept override {
     last = frame;
-    if (++recordings == 1) return E_ABORT;
+    if (++recordings == 1 && !split) return E_ABORT;
     if (!frame.input || !frame.output || frame.output->GetDesc().Format != target.format) return E_INVALIDARG;
     ComPtr<ID3D12Device> device;
     if (FAILED(frame.queue->GetDevice(IID_PPV_ARGS(&device)))) return E_FAIL;
@@ -128,6 +131,10 @@ inline void Run(backend::CreateFrontendDx11 create, backend::WindowFunctionsDx12
           || FAILED(test.physical->SetPrivateData(backend::standalone_xefg_output::OUTPUT_CHANGE_ROUTE_DXGI,
                                                   sizeof(route), &route))) return backend::WindowResult::FAILED;
     }
+    if (test.split && FAILED(test.physical->SetPrivateData(backend::HOST_GUI_SEPARATE_FP16_DXGI,
+            sizeof(backend::HOST_GUI_SEPARATE_FP16_DXGI_VERSION), &backend::HOST_GUI_SEPARATE_FP16_DXGI_VERSION))) {
+      return backend::WindowResult::FAILED;
+    }
     if (test.paced && FAILED(test.physical->SetPrivateData(backend::NVIDIA_VFG_PHYSICAL_OUTPUT,
             sizeof(backend::NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION), &backend::NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION))) {
       return backend::WindowResult::FAILED;
@@ -180,6 +187,7 @@ inline void Run(backend::CreateFrontendDx11 create, backend::WindowFunctionsDx12
     DXGI_FORMAT format;
     UINT samples;
     bool linear;
+    bool split = false;
   };
   constexpr Case cases[]{
       {Owner::DIRECT, DXGI_FORMAT_B8G8R8A8_UNORM, 1, false},
@@ -187,8 +195,9 @@ inline void Run(backend::CreateFrontendDx11 create, backend::WindowFunctionsDx12
       {Owner::DIRECT, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 4, false},
       {Owner::DIRECT, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, 4, true},
       {Owner::VFG, DXGI_FORMAT_R8G8B8A8_UNORM, 1, true},
-      {Owner::MANAGED, DXGI_FORMAT_B8G8R8A8_UNORM, 1, false}};
-  for (const auto [owner_type, format, samples, linear] : cases) {
+      {Owner::MANAGED, DXGI_FORMAT_B8G8R8A8_UNORM, 1, false},
+      {Owner::DIRECT, DXGI_FORMAT_R8G8B8A8_UNORM, 1, true, true}};
+  for (const auto [owner_type, format, samples, linear, split] : cases) {
     const bool paced = owner_type == Owner::VFG;
     const bool srgb = format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     if (samples > 1) {
@@ -203,6 +212,7 @@ inline void Run(backend::CreateFrontendDx11 create, backend::WindowFunctionsDx12
     Video video;
     test.paced = paced;
     test.managed = owner_type == Owner::MANAGED;
+    test.split = split;
     if (linear) {
       test.target = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709};
     }
@@ -212,6 +222,24 @@ inline void Run(backend::CreateFrontendDx11 create, backend::WindowFunctionsDx12
     create.window.observer_context = create.callbacks.context = &test;
     create.hdr = &test;
     create.video = (paced ? &video : nullptr);
+    create.abi_version = split ? backend::HDR_HOST_GUI_FRONTEND_ABI_VERSION : backend::HDR_FRONTEND_ABI_VERSION;
+    create.record_hdr_host_gui = split ? +[](backend::HdrOutputDx12* output, const backend::HdrHostGuiFrameDx12* layer,
+                                           backend::HdrHostGuiResultDx12* result) noexcept -> HRESULT {
+      auto& probe = *static_cast<Probe*>(output);
+      ++probe.separated;
+      probe.layer_frame = *layer;
+      if (!layer->clean_input || !layer->source_gui || layer->full.input == layer->clean_input
+          || !backend::IsLinearHdrHostGui(layer->linear_gui) || layer->gui_space != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+          || layer->source_gui->GetDesc().Format != DXGI_FORMAT_R16G16B16A16_FLOAT) return E_INVALIDARG;
+      auto clean = layer->full;
+      clean.input = layer->clean_input;
+      const auto recorded = probe.Record(clean, &result->edit);
+      if (FAILED(recorded)) return recorded;
+      backend::CopyVideoColor(clean.commands, clean.output, layer->clean_hdr);
+      backend::CopyVideoColor(clean.commands, layer->source_gui, layer->linear_gui);
+      result->linear_gui_recorded = true;
+      return S_OK;
+    } : nullptr;
     const D3D12_DESCRIPTOR_HEAP_DESC rtv{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1};
     const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_READBACK};
     const D3D12_RESOURCE_DESC pixels{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 1024, .Height = 1,
@@ -243,6 +271,39 @@ inline void Run(backend::CreateFrontendDx11 create, backend::WindowFunctionsDx12
       continue;
     }
     require(result == backend::WindowResult::READY && frontend, "DX11 HDR frontend creation");
+    if (split) {
+      ComPtr<ID3D11Texture2D> app, gui;
+      ComPtr<ID3D11RenderTargetView> app_view, gui_view;
+      require(SUCCEEDED(frontend->GetBuffer(0, IID_PPV_ARGS(&app))), "DX11 actual app source");
+      D3D11_TEXTURE2D_DESC layer{}; app->GetDesc(&layer);
+      layer.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      layer.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+      layer.MiscFlags = 0;
+      require(SUCCEEDED(create.application_device->CreateTexture2D(&layer, nullptr, &gui))
+              && SUCCEEDED(create.application_device->CreateRenderTargetView(app.Get(), nullptr, &app_view))
+              && SUCCEEDED(create.application_device->CreateRenderTargetView(gui.Get(), nullptr, &gui_view)), "DX11 actual GUI inputs");
+      constexpr float clean[]{.2f, .3f, .4f, 1.f}, transparent[]{0.f, 0.f, 0.f, 0.f}, full[]{.9f, .1f, .1f, 1.f};
+      create.application_context->ClearRenderTargetView(app_view.Get(), clean);
+      create.application_context->ClearRenderTargetView(gui_view.Get(), transparent);
+      DXGI_COLOR_SPACE_TYPE domain = DXGI_COLOR_SPACE_CUSTOM;
+      require(NexusTemporalObserveHostGuiFrontendDx11(frontend.Get(), &domain)
+              && domain == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+              && NexusTemporalCaptureHostGuiFrontendDx11(frontend.Get(), app.Get(), gui.Get()), "DX11 capture source SDR independent of scRGB output");
+      create.application_context->ClearRenderTargetView(app_view.Get(), full);
+      require(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING
+              && frontend->Present(0, 0) == S_OK && test.recordings == 1 && test.separated == 1 && test.submissions == 1,
+              "DX11 split renderer submits one actual source across retry");
+      require(test.delivered.final_color == test.layer_frame.clean_hdr && test.delivered.ui == test.layer_frame.linear_gui
+              && test.delivered.complete_base == test.layer_frame.full.output && test.delivered.complete_base != test.delivered.final_color
+              && test.delivered.producer_fence == test.producer && test.delivered.producer_value == test.value
+              && test.delivered.color_space == test.target.color_space && test.delivered.premultiplied_ui,
+              "DX11 actual split resources share the successful bridge receipt");
+      require(frontend->Present(0, 0) == S_OK && test.recordings == 2 && test.separated == 1 && test.delivered.ui == nullptr,
+              "DX11 missing new GUI capture uses ordinary B conversion");
+      app_view.Reset(); app.Reset(); frontend.Reset();
+      require(test.references == 1, "DX11 split owner released");
+      continue;
+    }
     DXGI_SWAP_CHAIN_DESC1 logical{};
     backend::HdrTargetDx12 target;
     UINT size = sizeof(target);

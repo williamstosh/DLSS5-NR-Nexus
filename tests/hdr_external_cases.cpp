@@ -61,7 +61,16 @@ int main() {
   observations.frames.emplace(runtime, Receipt{.source = a, .encoding = Encoding::PQ, .complete = true});
   assert(Consume(b) == Encoding::NONE);
   assert(Consume(c) == Encoding::NONE);
-  assert(Consume(a) == Encoding::PQ);
+  assert(Peek(a) == Encoding::PQ && Peek(b) == Encoding::NONE);
+  bool deferred = false;
+  assert(ConsumeUnless(a, [](Encoding signal) { return signal == Encoding::PQ; }, &deferred) == Encoding::PQ && deferred);
+  // Native same-domain fallback must consume the very same completed receipt.
+  assert(Peek(a) == Encoding::PQ && Consume(a) == Encoding::PQ);
+  observations.frames.emplace(runtime, Receipt{.source = a, .encoding = Encoding::SCRGB, .complete = true});
+  assert(ConsumeUnless(a, [](Encoding signal) { return signal == Encoding::PQ; }, &deferred) == Encoding::SCRGB && !deferred);
+  assert(Peek(a) == Encoding::NONE);
+  // No external signal still allows the declared native source to defer.
+  assert(ConsumeUnless(a, [](Encoding signal) { return signal == Encoding::NONE; }, &deferred) == Encoding::NONE && deferred);
   assert(Consume(a) == Encoding::NONE);
   observations.frames.emplace(runtime, Receipt{.source = a, .encoding = Encoding::PQ, .complete = false});
   assert(Consume(a) == Encoding::NONE);

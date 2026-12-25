@@ -292,6 +292,38 @@ inline void FinishPresent(reshade::api::command_queue*, reshade::api::swapchain*
   }
 }
 
+inline Encoding Peek(Source source) {
+  if (!source.resource) return Encoding::NONE;
+  std::shared_lock lock(observations.mutex);
+  Encoding result = Encoding::NONE;
+  for (const auto& entry : observations.frames) {
+    const auto& receipt = entry.second;
+    if (receipt.source == source && receipt.complete) result = receipt.encoding;
+  }
+  return result;
+}
+
+// The original full-B fallback still owns the actual receipt. Do not
+// consume it when the current source is a verified same-domain copy.
+template<class Defer>
+inline Encoding ConsumeUnless(Source source, Defer&& defer, bool* deferred) {
+  *deferred = false;
+  std::unique_lock lock(observations.mutex);
+  Encoding result = Encoding::NONE;
+  if (source.resource) {
+    for (const auto& entry : observations.frames) {
+      const auto& receipt = entry.second;
+      if (receipt.source == source && receipt.complete) result = receipt.encoding;
+    }
+  }
+  if (defer(result)) {
+    *deferred = true;
+  } else if (source.resource) {
+    std::erase_if(observations.frames, [&](const auto& entry) { return entry.second.source == source; });
+  }
+  return result;
+}
+
 inline Encoding Consume(Source source) {
   if (!source.resource) return Encoding::NONE;
   std::unique_lock lock(observations.mutex);

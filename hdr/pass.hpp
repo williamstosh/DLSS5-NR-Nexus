@@ -17,6 +17,7 @@
 #include <embed/temporal_native_dlaa_vertex.h>
 
 #include "../temporal_fg_api.hpp"
+#include "host_gui_domain.hpp"
 
 namespace renodx::addons::dlss5::hdr {
 

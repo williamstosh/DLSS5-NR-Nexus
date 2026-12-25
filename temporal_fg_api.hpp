@@ -19,6 +19,13 @@ inline constexpr uint32_t VIDEO_FRONTEND_ABI_VERSION = 6;
 // v7 appends a separate presentation transform. It can be used with or
 // without the v6 video filter and never changes the application's encoding.
 inline constexpr uint32_t HDR_FRONTEND_ABI_VERSION = 7;
+// An old companion must see v7, never an extended request. The new capability
+// export permits the caller to append this optional, owner-bound callback.
+inline constexpr uint32_t HDR_HOST_GUI_FRONTEND_ABI_VERSION = 8;
+inline constexpr char SUPPORTS_HDR_HOST_GUI_FRONTEND[] = "NexusTemporalSupportsHdrHostGuiFrontend";
+inline constexpr bool IsHdrFrontendAbi(uint32_t version) noexcept {
+  return version == HDR_FRONTEND_ABI_VERSION || version == HDR_HOST_GUI_FRONTEND_ABI_VERSION;
+}
 inline constexpr GUID HDR_OUTPUT_DXGI{0x518e148e, 0x77c0, 0x463d, {0xbf, 0xf7, 0x1a, 0x06, 0x28, 0x9e, 0xa9, 0xac}};
 inline constexpr wchar_t INDEPENDENT_FFX_DX12_DLL[] = L"nexus-ffx-dx12.dll";
 inline constexpr GUID VIDEO_OUTPUT_DXGI{0x674d7c35, 0x24b7, 0x4238, {0x8b, 0x41, 0x9d, 0x62, 0x7d, 0x2a, 0xb7, 0x78}};
@@ -190,6 +197,29 @@ struct HdrOutputDx12 {
   virtual void Presented(HRESULT result) noexcept = 0;
   virtual void RetireBuffers() noexcept = 0;
 };
+
+// No change to the v7 HdrOutputDx12 vtable. Only the negotiated create tail
+// carries this function. The caller owns all output resources until both
+// the original producer and downstream readers have retired.
+struct HdrHostGuiFrameDx12 {
+  VideoFrameDx12 full;
+  ID3D12Resource* clean_input = nullptr;
+  ID3D12Resource* source_gui = nullptr;
+  ID3D12Resource* clean_hdr = nullptr;
+  ID3D12Resource* linear_gui = nullptr;
+  DXGI_COLOR_SPACE_TYPE gui_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  uint32_t gui_sdr_flags = 0;
+};
+struct HdrHostGuiResultDx12 {
+  HdrEdit edit;
+  bool linear_gui_recorded = false;
+};
+// With both output layers null, this is a read-only eligibility query:
+// S_FALSE keeps the old full-image/identity path, NEED_TARGETS permits allocation.
+// With actual targets, S_OK records the full transaction; S_FALSE means no
+// recording took place. Failure is not a retry with a second model pass.
+inline constexpr HRESULT HDR_HOST_GUI_NEED_TARGETS = 2;
+using RecordHdrHostGuiDx12Fn = HRESULT (*)(HdrOutputDx12*, const HdrHostGuiFrameDx12*, HdrHostGuiResultDx12*) noexcept;
 
 inline HRESULT AllocateVideoColor(ID3D12Device* device, VideoExtent size, DXGI_FORMAT format,
                                   ID3D12Resource** output,
@@ -648,6 +678,7 @@ struct CreateFrontendDx11 {
   Dx11Callbacks callbacks;
   VideoOutputDx12* video = nullptr;
   HdrOutputDx12* hdr = nullptr;
+  RecordHdrHostGuiDx12Fn record_hdr_host_gui = nullptr;  // Only v8.
 };
 
 using CreateFrontendDx11Fn = WindowResult (*)(const CreateFrontendDx11*, void**, IDXGISwapChain4**) noexcept;

@@ -520,6 +520,7 @@ try {
         throw 'Native Streamline HDR frontend requires a passing WARP build and run.'
     }
     $summary['nativeSlHdrFrontend'] = @{status='Passed';evidence='WARP';receipt=(Get-CoreCaseReceipt 'native-sl-hdr-frontend' (Join-Path $nativeHdr 'test.stdout.log') '^native_sl_hdr_warp records=7 submitted=7 accepted=7 original_creates=1$')}
+    $summary['hdrHostGuiFrontend'] = @{status='Passed';evidence='WARP+MOCK';receipt=(Get-CoreCaseReceipt 'hdr-host-gui-frontend' (Join-Path $nativeHdr 'test.stdout.log') '^hdr_host_gui_warp converted=1 total=2 retry_reused=1 missing_layer=full$')}
     $fg = $ordinary['fg-native']
     $executable = Join-Path $fg 'fg_native_tests.exe'
     $executableHash = (Get-FileHash -LiteralPath $executable).Hash

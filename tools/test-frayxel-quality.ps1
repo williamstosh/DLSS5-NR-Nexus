@@ -13,6 +13,8 @@ param(
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 . (Join-Path $root 'tests/test-support.ps1')
+$shaderIncludes = Join-Path $root "build/dlss5.include/embed"
+if (!(Test-Path -LiteralPath (Join-Path $shaderIncludes "frayxel_gui_compose.h"))) { throw "Build the ordinary product shader embeds before running this fixture." }
 $source=Join-Path $root 'tests/frayxel_quality_gpu.cpp'
 $inputFile=if (!$BuildOnly) { (Resolve-Path -LiteralPath $InputPath).Path }
 $out=[IO.Path]::GetFullPath($OutputDirectory,$root)
@@ -40,7 +42,7 @@ try {
         Register-TestDisposable $out $obj
         if (!$BuildOnly) { Register-TestDisposable $out $exe }
         Register-TestFixtureExecutable $out $exe
-        $includes=@("$hostRoot/src/addons/dlss5","$hostRoot/src","$hostRoot/external/Detours/src","$hostRoot/external/reshade","$hostRoot/external/Streamline/include","$hostRoot/external/DLSS/include") | ForEach-Object { "/I$_" }
+        $includes=@("$shaderIncludes","$hostRoot/src/addons/dlss5","$hostRoot/src","$hostRoot/external/Detours/src","$hostRoot/external/reshade","$hostRoot/external/Streamline/include","$hostRoot/external/DLSS/include") | ForEach-Object { "/I$_" }
         & cl.exe /nologo /std:c++20 /EHsc /W4 /O2 /MT /utf-8 /DNOMINMAX /DWIN32_LEAN_AND_MEAN @includes "/Fo$obj" "/Fe$exe" $source /sourceDependencies (Join-Path $out 'dependencies.json') /link /INCREMENTAL:NO d3d12.lib dxgi.lib dxguid.lib d3dcompiler.lib uuid.lib advapi32.lib user32.lib version.lib
         if($LASTEXITCODE) { throw "quality fixture compile failed: $LASTEXITCODE" }
         $includesUsed=(Get-Content -LiteralPath (Join-Path $out 'dependencies.json') -Raw | ConvertFrom-Json).Data.Includes

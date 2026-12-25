@@ -12,6 +12,8 @@ struct TestHdrOutput final : backend::HdrOutputDx12 {
   uint64_t signal = 0;
   UINT records = 0, submissions = 0, presentations = 0, retirements = 0;
   bool fail = false;
+  backend::HdrHostGuiFrameDx12 layer_frame;
+  UINT separated = 0;
 
   ULONG AddRef() noexcept override { return ++references; }
   ULONG Release() noexcept override { return --references; }
@@ -58,7 +60,95 @@ struct HdrDelivery : Delivery {
   DXGI_COLOR_SPACE_TYPE source_space = DXGI_COLOR_SPACE_CUSTOM, resized_space = DXGI_COLOR_SPACE_CUSTOM;
   backend::CreateWindowDx12Fn open = nullptr;
   HRESULT signal_error = S_OK;
+  backend::WindowFrameDx12 delivered;
 };
+
+// Real frontend/capture/fence test; the renderer substitute records one known
+// HDR draw, then copies marker colors into its three caller-owned resources.
+void CheckHdrHostGuiFrontend12(d3d12_test::Gpu& gpu, dxgi::CreateFrontendDx12 create) {
+  using d3d12_test::Check;
+  HdrDelivery delivery;
+  auto& hdr = delivery.output;
+  const D3D12_DESCRIPTOR_HEAP_DESC rtv{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1};
+  Check(SUCCEEDED(gpu.device->CreateDescriptorHeap(&rtv, IID_PPV_ARGS(&hdr.rtv))), "GUI HDR marker RTV");
+  delivery.open = create.functions.create;
+  create.window.observer_context = create.callbacks.context = static_cast<Delivery*>(&delivery);
+  create.abi_version = backend::HDR_HOST_GUI_FRONTEND_ABI_VERSION;
+  create.hdr = &hdr;
+  create.record_hdr_host_gui = +[](backend::HdrOutputDx12* output, const backend::HdrHostGuiFrameDx12* layer,
+                                      backend::HdrHostGuiResultDx12* result) noexcept -> HRESULT {
+    auto& probe = *static_cast<TestHdrOutput*>(output);
+    ++probe.separated;
+    probe.layer_frame = *layer;
+    if (!layer->clean_input || !layer->source_gui || layer->clean_input == layer->full.input
+        || !backend::IsLinearHdrHostGui(layer->linear_gui) || layer->gui_space != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        || layer->source_gui->GetDesc().Format != DXGI_FORMAT_R16G16B16A16_FLOAT) return E_INVALIDARG;
+    auto clean = layer->full;
+    clean.input = layer->clean_input;
+    const auto recorded = probe.Record(clean, &result->edit);
+    if (FAILED(recorded)) return recorded;
+    backend::CopyVideoColor(clean.commands, clean.output, layer->clean_hdr);
+    backend::CopyVideoColor(clean.commands, layer->source_gui, layer->linear_gui);
+    result->linear_gui_recorded = true;
+    return S_OK;
+  };
+  create.functions.create = +[](const backend::CreateWindowDx12* window, void** receiver, IDXGISwapChain4** output) noexcept {
+    auto& state = *static_cast<HdrDelivery*>(static_cast<Delivery*>(window->observer_context));
+    const auto status = state.open(window, receiver, output);
+    if (status == backend::WindowResult::READY && FAILED(state.physical->SetPrivateData(backend::HOST_GUI_SEPARATE_FP16_DXGI,
+          sizeof(backend::HOST_GUI_SEPARATE_FP16_DXGI_VERSION), &backend::HOST_GUI_SEPARATE_FP16_DXGI_VERSION)))
+      return backend::WindowResult::FAILED;
+    return status;
+  };
+  create.callbacks.prepare = +[](const dxgi::Dx12SourceFrame*, backend::WindowFrameDx12* frame, void*) noexcept {
+    frame->enabled = true; return true;
+  };
+  create.functions.prepare = +[](void* owner, const backend::WindowFrameDx12* frame, backend::WindowReceiptDx12* receipt) noexcept {
+    auto& state = *static_cast<HdrDelivery*>(static_cast<Delivery*>(owner));
+    state.delivered = *frame;
+    receipt->result = backend::WindowResult::READY;
+    return receipt->result;
+  };
+  ComPtr<IDXGISwapChain4> frontend;
+  void* owner = nullptr;
+  auto invalid = create;
+  invalid.record_hdr_host_gui = nullptr;
+  Check(NexusTemporalCreateFrontendDx12(&invalid, &owner, &frontend) == backend::WindowResult::INVALID_INPUT,
+        "new ABI requires the advertised callback");
+  Check(NexusTemporalCreateFrontendDx12(&create, &owner, &frontend) == backend::WindowResult::READY, "DX12 split HDR frontend");
+  ComPtr<ID3D12Resource> app;
+  Check(SUCCEEDED(frontend->GetBuffer(0, IID_PPV_ARGS(&app))), "actual logical B");
+  auto clean = gpu.Texture(8, 8, app->GetDesc().Format);
+  auto layer = gpu.Texture(8, 8, DXGI_FORMAT_R16G16B16A16_FLOAT);
+  gpu.Write(app.Get(), 0x31); gpu.Write(clean.Get(), 0x42); gpu.Write(layer.Get(), 0x00); gpu.Submit();
+  ComPtr<ID3D12Fence> producer, reader;
+  Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&producer)))
+        && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&reader)))
+        && SUCCEEDED(gpu.queue->Signal(producer.Get(), 1)), "actual GUI producer and reader");
+  const backend::HostGuiFrameDx12 captured{.draw = {.frontend = frontend.Get(), .queue = gpu.queue.Get(), .complete_base = app.Get()},
+      .clean_fx = clean.Get(), .layer = layer.Get(), .producer_fence = producer.Get(), .reader_fence = reader.Get(), .value = 1};
+  const auto ticket = dxgi::ObserveHostGuiDx12(&captured.draw);
+  Check(ticket != 0 && dxgi::PublishHostGuiDx12(ticket, &captured), "SDR clean capture survives a different HDR target format");
+  delivery.present_result = DXGI_ERROR_WAS_STILL_DRAWING;
+  Check(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING && hdr.records == 1 && hdr.separated == 1,
+        "converted clean source reaches original HDR recording once");
+  const auto& actual = delivery.delivered;
+  Check(actual.final_color == hdr.layer_frame.clean_hdr && actual.ui == hdr.layer_frame.linear_gui
+        && actual.complete_base == hdr.layer_frame.full.output && actual.complete_base != actual.final_color
+        && actual.producer_fence == hdr.producer.Get() && actual.producer_value == hdr.signal
+        && actual.color_space == hdr.target.color_space && actual.premultiplied_ui,
+        "converted layer and complete B share the exact producer receipt");
+  delivery.present_result = S_OK;
+  Check(frontend->Present(0, 0) == S_OK && hdr.records == 1 && hdr.separated == 1, "retry never reconverts clean HDR");
+  Check(SUCCEEDED(reader->SetEventOnCompletion(1, nullptr)), "original GUI input reader retired by renderer queue");
+  gpu.ExpectPixels(hdr.last.input, 0x42);
+  Check(frontend->Present(0, 0) == S_OK && hdr.records == 2 && hdr.separated == 1
+        && delivery.delivered.ui == nullptr && delivery.delivered.complete_base == delivery.delivered.final_color,
+        "without a fresh layer, full B is converted once by the old route");
+  app.Reset(); frontend.Reset();
+  Check(hdr.references == 1, "split HDR frontend releases its callback owner");
+  std::printf("hdr_host_gui_warp converted=%u total=%u retry_reused=1 missing_layer=full\n", hdr.separated, hdr.records);
+}
 
 void CheckHdrFrontendDelivery(d3d12_test::Gpu& gpu, dxgi::CreateFrontendDx12 create, bool paced) {
   using d3d12_test::Check;
@@ -254,4 +344,5 @@ void CheckHdrFrontendDelivery(d3d12_test::Gpu& gpu, dxgi::CreateFrontendDx12 cre
   Check(hdr.references == 1 && hdr.retirements >= 2, "HDR release follows actual queue completion");
   std::printf("hdr_frontend12 format=%u paced=%u records=%u submitted=%u presented=%u\n",
               static_cast<unsigned>(physical.Format), static_cast<unsigned>(paced), hdr.records, hdr.submissions, hdr.presentations);
+  if (!paced) CheckHdrHostGuiFrontend12(gpu, create);
 }

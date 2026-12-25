@@ -32,7 +32,7 @@ try {
     $vertex = Join-Path $root 'shaders/temporal_native_dlaa_vertex.vs_5_0.hlsl'
     $shaders = @($vertex) + @(Get-ChildItem -LiteralPath (Join-Path $root 'shaders/hdr') -Filter '*.hlsl' -File |
         Select-Object -ExpandProperty FullName)
-    $inputs = @($shaders) + @($source, $PSCommandPath, $Fxc, $EmbedFile, (Join-Path $root 'hdr/pass.hpp'),
+    $inputs = @($shaders) + @($source, $PSCommandPath, $Fxc, $EmbedFile, (Join-Path $root 'hdr/pass.hpp'), (Join-Path $root 'hdr/host_gui_domain.hpp'),
         (Join-Path $root 'temporal_fg_api.hpp'), (Join-Path $root 'tests/d3d12_test_gpu.hpp'),
         (Join-Path $root 'shaders/codec_math.hlsli'), (Join-Path $root 'shaders/v6_color.hlsli')) +
         @(Get-ChildItem -LiteralPath (Join-Path $root 'shaders/hdr') -Filter '*.hlsli' -File | Select-Object -ExpandProperty FullName)
