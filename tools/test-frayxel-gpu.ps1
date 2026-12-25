@@ -44,8 +44,8 @@ try {
     } else {
         $dll = & (Join-Path $PSScriptRoot 'setup-frayxel.ps1') -VerifyOnly
     }
-    $shaderIncludes = Join-Path $root "build/dlss5.include/embed"
-    if (!(Test-Path -LiteralPath (Join-Path $shaderIncludes "frayxel_gui_compose.h"))) { throw "Build the ordinary product shader embeds before running this fixture." }
+    $shaderIncludes = Join-Path $root "build/dlss5.include"
+    if (!(Test-Path -LiteralPath (Join-Path $shaderIncludes "embed/frayxel_gui_compose.h"))) { throw "Build the ordinary product shader embeds before running this fixture." }
     $source = Join-Path $root 'tests/frayxel_gpu.cpp'
     $hostRoot = Join-Path $root '.local/renodx'
     Push-Location -LiteralPath $out

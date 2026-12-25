@@ -13,8 +13,8 @@ param(
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 . (Join-Path $root 'tests/test-support.ps1')
-$shaderIncludes = Join-Path $root "build/dlss5.include/embed"
-if (!(Test-Path -LiteralPath (Join-Path $shaderIncludes "frayxel_gui_compose.h"))) { throw "Build the ordinary product shader embeds before running this fixture." }
+$shaderIncludes = Join-Path $root "build/dlss5.include"
+if (!(Test-Path -LiteralPath (Join-Path $shaderIncludes "embed/frayxel_gui_compose.h"))) { throw "Build the ordinary product shader embeds before running this fixture." }
 $source=Join-Path $root 'tests/frayxel_quality_gpu.cpp'
 $inputFile=if (!$BuildOnly) { (Resolve-Path -LiteralPath $InputPath).Path }
 $out=[IO.Path]::GetFullPath($OutputDirectory,$root)

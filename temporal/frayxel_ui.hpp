@@ -2,7 +2,7 @@
 #pragma once
 
 #include <d3d12.h>
-#include <frayxel_gui_compose.h>
+#include <embed/frayxel_gui_compose.h>
 #include <wrl/client.h>
 
 #include <cstdint>
