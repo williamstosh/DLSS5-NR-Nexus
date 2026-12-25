@@ -196,6 +196,9 @@ inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
   if (key == kSetDlssMfgDynamicMaximum.key || key == kSetDlssMfgDynamicTarget.key || key == kSetStreamlineLimitFps.key) {
     return setting != nullptr && std::floor(number) == number && setting->AcceptsValue(static_cast<float>(number));
   }
+  if (key == ui::independent_fg_panel::kVfgFlowShortSideKey) {
+    return ui::independent_fg_panel::IsSelectableVfgFlowShortSide(number);
+  }
   if (key == kSetDlssSrPreset.key) {
     return std::floor(number) == number && sr::ValidPreset(static_cast<uint32_t>(number));
   }

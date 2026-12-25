@@ -626,6 +626,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       const auto& vfg_multiplier = runtime::kSetIndependentVfgMultiplier;
       const auto& vfg_model = runtime::kSetIndependentVfgModel;
       const auto& vfg_inference_backend = runtime::kSetIndependentVfgInferenceBackend;
+      const auto& vfg_flow = runtime::kSetIndependentVfgFlowShortSide;
       const auto& motion = runtime::kSetMotionEstimator;
       const auto& amd_detail = runtime::kSetAmdAnalysisDetail;
       const auto& amd_size = runtime::kSetAmdAnalysisSize;
@@ -655,7 +656,8 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
               "a missing XeFG multiplier preference starts at 2x for both the picker and the frontend");
         check(vfg_multiplier.Get() == 2.f && vfg_multiplier.fallback == 2.f
                   && vfg_model.Get() == 1.f && vfg_model.fallback == 1.f
-                  && vfg_inference_backend.Get() == 0.f && vfg_inference_backend.fallback == 0.f,
+                  && vfg_inference_backend.Get() == 0.f && vfg_inference_backend.fallback == 0.f
+                  && vfg_flow.Get() == 0.f && vfg_flow.fallback == 0.f,
               "missing NVIDIA VFG preferences start at 2x, Medium and Original CUDA");
         check(!runtime::TemporalGuideEstimationEnabled(), "a missing master setting starts estimation Off");
       };
@@ -830,7 +832,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       {
         namespace panel = ui::independent_fg_panel;
         const auto config = section + "UiTheme=cyber_neon\nNRIndependentFG=1\nNRIndependentFGBackend=3\n"
-            "NRDLSSMFGModel=2\nNRDLSSMFGMultiplier=5\nNRIndependentVFGMultiplier=7\nNRIndependentVFGModel=2\nNRIndependentVFGInferenceBackend=1\n"
+            "NRDLSSMFGModel=2\nNRDLSSMFGMultiplier=5\nNRIndependentVFGMultiplier=7\nNRIndependentVFGModel=2\nNRIndependentVFGInferenceBackend=1\nNRIndependentVFGFlowShortSide=384\n"
             "NRIndependentVFGDynamic=1\nNRIndependentVFGPreferDriverPacing=1\n";
         load_theme_case(config.c_str(), ui::ThemeId::CYBER_NEON);
         const auto installed = runtime::dlss_mfg_startup.load();
@@ -846,7 +848,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         check(!runtime::RequestedIndependentFgEnabled() && runtime::IndependentFgEnabledForEngine(runtime::kDlssMfgEngine)
                   && runtime::vk::VulkanFgRequested() && !runtime::vk::VulkanFgGuidesRequested()
                   && runtime::kSetDlssMfgMultiplier.Get() == 6.f && vfg_multiplier.Get() == 7.f && vfg_model.Get() == 2.f
-                  && runtime::kSetIndependentVfgDynamic.Get() == 1.f && vfg_inference_backend.Get() == 1.f,
+                  && runtime::kSetIndependentVfgDynamic.Get() == 1.f && vfg_inference_backend.Get() == 1.f && vfg_flow.Get() == 384.f,
               "a pending model edit keeps the installed generator active and preserves standalone pacing choices");
         load_theme_case((config + "NRTemporalGuideEstimation=1\n").c_str(), ui::ThemeId::CYBER_NEON);
         check(runtime::TemporalGuideEstimationEnabled() && !runtime::ExternalIndependentFgGuideFeedEnabled()
@@ -860,7 +862,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         load_theme_case(config.c_str(), ui::ThemeId::CYBER_NEON);
         panel::Runtime actual;
         temporal::VfgStatusDxgi status{.availability = temporal::VfgAvailability::READY, .model = 2, .multiplier = 5,
-                                       .generation = 7, .generated_presents = 4, .inference_backend = 1};
+                                       .generation = 7, .generated_presents = 4, .inference_backend = 1, .flow_short_side = 384};
         temporal::VfgPacingDxgi pacing{.generation = 7, .owner = temporal::PacingOwner::STREAMLINE};
         using Group = temporal::WindowResult;
         using Writer = runtime::vk::VulkanMfg;
@@ -922,7 +924,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
             .driver = temporal::vulkan::SdkPresentCounts{.base = 2, .generated = 4}};
         check(runtime::ObserveVulkanFg(writer, actual) == Group::READY
                   && actual.generated_submitted && actual.vfg_applied_multiplier == 5 && actual.vfg_loaded_model == 2
-                  && actual.vfg_loaded_inference_backend == 1,
+                  && actual.vfg_loaded_inference_backend == 1 && actual.vfg_loaded_flow_short_side == 384,
               "VFG reports a delivered group from the current Streamline writer");
         writer.driver->native_result = Writer::PresentResult(DXGI_ERROR_DEVICE_RESET);
         check(writer.driver->native_result == VK_ERROR_DEVICE_LOST && runtime::ObserveVulkanFg(writer, actual) == Group::FAILED
@@ -1243,6 +1245,20 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                     && !runtime::preset_ui::ValidateValue(*rule, rule->minimum + .5f),
                 "direct setting writes and presets reject fractional and out-of-range choices");
         }
+        const auto flow_index = runtime::IndependentFgConfigurationIndex(vfg_flow.key);
+        const auto* flow_rule = presets::FindRule(vfg_flow.key);
+        check(flow_index && flow_rule && ui::independent_fg_panel::OwnsSetting(vfg_flow.key), "flow target uses the shared FG configuration");
+        for (uint32_t value : {0u, 384u, 416u, 448u, 480u, 540u, 720u, 864u, 1080u}) {
+          vfg_flow.Commit(static_cast<float>(value));
+          runtime::LoadConfiguration();
+          check(vfg_flow.Get() == static_cast<float>(value) && runtime::ReadPresentRestoreRaw(vfg_flow.key) == std::to_string(value)
+                    && runtime::preset_ui::ValidateValue(*flow_rule, value),
+                "selectable VFG flow targets persist independently from model and presentation settings");
+        }
+        vfg_flow.Commit(385.f);
+        check(vfg_flow.Get() == 1080.f && !runtime::preset_ui::ValidateValue(*flow_rule, 385u)
+                  && !runtime::ParseIndependentFgConfigurationValue(*flow_index, "385"),
+              "unselectable VFG flow targets are rejected");
         const auto captured = runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object());
         check(captured.settings.value(runtime::kSetFgInput.key, 0u) == 4u
                   && captured.settings.value(engine.key, 0u) == 3u
@@ -1251,7 +1267,8 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                   && captured.settings.value(runtime::kSetDlssMfgMultiplier.key, 0u) == 6u
                   && captured.settings.value(vfg_multiplier.key, 0u) == kVfgTestMaxMultiplier
                   && captured.settings.value(vfg_model.key, 0u) == 2u
-                  && captured.settings.value(vfg_inference_backend.key, 0u) == 1u && runtime::kSetXeFGInterpolations.Get() == 1.f,
+                  && captured.settings.value(vfg_inference_backend.key, 0u) == 1u
+                  && captured.settings.value(vfg_flow.key, 0u) == 1080u && runtime::kSetXeFGInterpolations.Get() == 1.f,
               "Frayxel quality round-trips with the DLSS MFG 6x request without changing the other engines");
         load_theme_case((section + "UiTheme=cyber_neon\nNRIndependentFGBackend=3\nNRDLSSMFGModel=3\n"
                           "NRIndependentFGFrayxelQuality=2\nNRIndependentFG=1\nNRTemporalGuideEstimation=0\nNRDLSSMFGMultiplier=6\n").c_str(),
@@ -1283,8 +1300,8 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                       .settings.value(protection.key, 1u) == 0u,
               "Frayxel HUD preference survives reload and preset capture; invalid edits preserve it");
         load_theme_case((section + "UiTheme=cyber_neon\nNRIndependentFGBackend=2.5\n"
-                          "NRIndependentVFGMultiplier=1\nNRIndependentVFGModel=3\nNRIndependentVFGInferenceBackend=2\nNRDLSSMFGModel=4\nNRIndependentFGFrayxelQuality=3\nNRIndependentFGFrayxelHudProtection=2\n").c_str(), ui::ThemeId::CYBER_NEON);
-        check(engine.Get() == 3.f && vfg_multiplier.Get() == 2.f && vfg_model.Get() == 1.f && vfg_inference_backend.Get() == 0.f
+                          "NRIndependentVFGMultiplier=1\nNRIndependentVFGModel=3\nNRIndependentVFGInferenceBackend=2\nNRIndependentVFGFlowShortSide=385\nNRDLSSMFGModel=4\nNRIndependentFGFrayxelQuality=3\nNRIndependentFGFrayxelHudProtection=2\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(engine.Get() == 3.f && vfg_multiplier.Get() == 2.f && vfg_model.Get() == 1.f && vfg_inference_backend.Get() == 0.f && vfg_flow.Get() == 0.f
                   && runtime::dlss_mfg_startup.load().model == 1u && !runtime::UsesVfgGenerator(runtime::kDlssMfgEngine)
                   && runtime::kSetFrayxelQuality.Get() == 0.f && runtime::kSetFrayxelHudProtection.Get() == 1.f,
               "invalid saved engine, VFG multiplier, model and HUD protection use their defaults");

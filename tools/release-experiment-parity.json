@@ -956,7 +956,7 @@
     {
       "id": "standalone-nvidia-vfg",
       "state": "ready",
-      "intent": ["NRIndependentFGBackend", "NRIndependentVFGMultiplier", "NRIndependentVFGModel", "NRIndependentVFGInferenceBackend", "NRIndependentFGOutputFps", "NRIndependentVFGDynamic", "NRIndependentVFGDynamicMaxMultiplier", "NRIndependentVFGDynamicTargetLimit", "NRIndependentFGDynamicTargetFps"],
+      "intent": ["NRIndependentFGBackend", "NRIndependentVFGMultiplier", "NRIndependentVFGModel", "NRIndependentVFGInferenceBackend", "NRIndependentVFGFlowShortSide", "NRIndependentFGOutputFps", "NRIndependentVFGDynamic", "NRIndependentVFGDynamicMaxMultiplier", "NRIndependentVFGDynamicTargetLimit", "NRIndependentFGDynamicTargetFps"],
       "commands": [],
       "producer": "The saved NVIDIA VFG engine can request the original DX12 or DX11 Bridge window with guide estimation off. The frontend supplies consecutive complete SDR, HDR10 or scRGB colors from that window.",
       "consumer": "The window loads the bundled Maxine runtime or an explicit SDK override and reads the selected model and multiplier. Original CUDA submits the phases of a source pair in order. Optimized medium/high use the same pacing owner with a separate DirectML process exchanging GPU buffer views and completion fences on the same adapter. The low model retains CUDA. Each phase has its own output lifetime and can be presented when its exported GPU writes complete, while later phases are still running. Fixed native DX12 2x can use a dedicated CUDA-in-Graphics context on a supported GPU, with its original independent CUDA context as fallback. Its scRGB path uses 10-bit PQ through Maxine and restores scRGB before presentation. Both generated and base frames use the same physical swapchain.",

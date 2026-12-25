@@ -241,6 +241,8 @@ inline constexpr Translation kBg[] = {
     {"NVIDIA VFG", "NVIDIA VFG"},
     {NR_NEXUS_NAME " · NVIDIA VFG", NR_NEXUS_NAME " · NVIDIA VFG"},
     {"NVIDIA VFG multiplier", "Множител на NVIDIA VFG"},
+    {"Optical flow short side (px)", "Къса страна на оптичния поток (px)"},
+    {"Saved size is not available for this model. Auto uses 540.", "Запазеният размер не е наличен за този модел. Автоматично използва 540."},
     {"VFG inference backend", "Инференция на VFG"},
     {"Original CUDA", "Оригинален CUDA"},
     {"Optimized DirectML", "Оптимизиран DirectML"},

@@ -72,6 +72,7 @@ struct CreateInfo {
   std::filesystem::path sdk_root;
   // The native single-node device behind the DX12 producer. Null keeps CUDA separate.
   ID3D12Device* graphics_context_device = nullptr;
+  uint32_t flow_short_side = 0;  // Optional portable model target; the original CUDA runtime selects its own.
 };
 
 struct SlotView {

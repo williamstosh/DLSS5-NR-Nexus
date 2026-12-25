@@ -17,9 +17,13 @@ void Check(vfg::Error error) {
 }
 
 int wmain(int argc, wchar_t** argv) try {
-  if (argc != 9) { std::fprintf(stderr,"worker.exe shader-dir ort-dir model-dir DXGI-format model vendor-hex width\n"); return 1; }
+  if (argc != 9 && argc != 10) { std::fprintf(stderr,"worker.exe shader-dir ort-dir model-dir DXGI-format model vendor-hex width [flow-short-side]\n"); return 1; }
   const auto format = static_cast<DXGI_FORMAT>(_wtoi(argv[5]));
   const uint32_t model = _wtoi(argv[6]), vendor = std::wcstoul(argv[7], nullptr, 16), width = _wtoi(argv[8]), height = 720;
+  const auto flow = argc == 10 ? static_cast<uint32_t>(std::wcstoul(argv[9], nullptr, 10)) : 0u;
+  if (flow && !vfg::portable::IsFlowTarget(model,flow)) { std::fprintf(stderr,"Invalid model/flow target\n"); return 1; }
+  static_assert(vfg::portable::FlowTarget(1,384)==540 && vfg::portable::FlowTarget(2,384)==384
+                && vfg::portable::FlowTarget(1,720)==720 && vfg::portable::FlowTarget(2,720)==540);
   vfg::portable::Paths paths{argv[1],argv[2],argv[3],argv[4]};
   ComPtr<IDXGIFactory4> factory; Check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"factory");
   ComPtr<IDXGIAdapter1> adapter; DXGI_ADAPTER_DESC1 desc{};
@@ -41,7 +45,7 @@ int wmain(int argc, wchar_t** argv) try {
     Check(fence->SetEventOnCompletion(local,nullptr),"complete");};
   auto begin=[&] {Check(alloc->Reset(),"reset allocator"); Check(commands->Reset(alloc.Get(),nullptr),"reset");};
   vfg::portable::Client client;
-  Check(client.Initialize({.device=device.Get(),.width=width,.height=height,.format=format,.model=model},paths));
+  Check(client.Initialize({.device=device.Get(),.width=width,.height=height,.format=format,.model=model,.flow_short_side=flow},paths));
   const auto footprint=client.InputSlot(0).footprint;
   const auto bytes=client.InputSlot(0).resource->GetDesc().Width;
   auto buffer=[&](D3D12_HEAP_TYPE type,D3D12_RESOURCE_STATES state) {
@@ -82,7 +86,7 @@ int wmain(int argc, wchar_t** argv) try {
     }
     Check(client.EndPair());prev=cur;cur=(cur+1)%vfg::INPUT_SLOT_COUNT;
   }
-  std::printf("adapter=%04x model=%u format=%u width=%u groups=%zu phases=%llu channels=verified\n",vendor,model,
-              static_cast<uint32_t>(format),width,std::size(factors),total);
+  std::printf("adapter=%04x model=%u format=%u width=%u flow_target=%u groups=%zu phases=%llu channels=verified\n",vendor,model,
+              static_cast<uint32_t>(format),width,vfg::portable::FlowTarget(model,flow),std::size(factors),total);
   return 0;
 } catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 2;}

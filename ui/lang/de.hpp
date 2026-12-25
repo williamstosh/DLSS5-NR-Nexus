@@ -241,6 +241,8 @@ inline constexpr Translation kDe[] = {
     {"NVIDIA VFG", "NVIDIA VFG"},
     {NR_NEXUS_NAME " · NVIDIA VFG", NR_NEXUS_NAME " · NVIDIA VFG"},
     {"NVIDIA VFG multiplier", "NVIDIA VFG-Multiplikator"},
+    {"Optical flow short side (px)", "Optischer Fluss: kurze Seite (px)"},
+    {"Saved size is not available for this model. Auto uses 540.", "Die gespeicherte Größe ist für dieses Modell nicht verfügbar. Auto verwendet 540."},
     {"VFG inference backend", "VFG-Inferenz-Backend"},
     {"Original CUDA", "Original CUDA"},
     {"Optimized DirectML", "Optimiertes DirectML"},

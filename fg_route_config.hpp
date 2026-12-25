@@ -74,7 +74,7 @@ inline constexpr std::array keys{
     Key{"NRIndependentXeFGDynamicMaxMultiplier", INTEL}, Key{"NRIndependentXeFGDynamicTargetLimit", INTEL},
     Key{"NRIndependentXeFGHighMultiplierPacing", INTEL}, Key{"NRIndependentXeLLOutputFps", INTEL},
     Key{"NRIndependentXeFGTensorCore", INTEL | MFG}, Key{XESS_TENSOR_VERSION, INTEL | MFG},
-    Key{"NRIndependentVFGModel", VFG | MFG}, Key{"NRIndependentVFGInferenceBackend", VFG | MFG},
+    Key{"NRIndependentVFGModel", VFG | MFG}, Key{"NRIndependentVFGInferenceBackend", VFG | MFG}, Key{"NRIndependentVFGFlowShortSide", VFG | MFG},
     Key{"NRIndependentFGFrayxelQuality", MFG}, Key{"NRIndependentFGFrayxelHudProtection", MFG},
     Key{"NRIndependentVFGPreferDriverPacing", VFG}, Key{"NRIndependentVFGMultiplier", VFG},
     Key{"NRIndependentVFGDynamic", VFG}, Key{"NRIndependentVFGDynamicMaxMultiplier", VFG},

@@ -241,6 +241,8 @@ inline constexpr Translation kEs[] = {
     {"NVIDIA VFG", "NVIDIA VFG"},
     {NR_NEXUS_NAME " · NVIDIA VFG", NR_NEXUS_NAME " · NVIDIA VFG"},
     {"NVIDIA VFG multiplier", "Multiplicador de NVIDIA VFG"},
+    {"Optical flow short side (px)", "Lado corto del flujo óptico (px)"},
+    {"Saved size is not available for this model. Auto uses 540.", "El tamaño guardado no está disponible para este modelo. Auto utiliza 540."},
     {"VFG inference backend", "Motor de inferencia de VFG"},
     {"Original CUDA", "CUDA original"},
     {"Optimized DirectML", "DirectML optimizado"},

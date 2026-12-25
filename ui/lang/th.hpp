@@ -241,6 +241,8 @@ inline constexpr Translation kTh[] = {
     {"NVIDIA VFG", "NVIDIA VFG"},
     {NR_NEXUS_NAME " · NVIDIA VFG", NR_NEXUS_NAME " · NVIDIA VFG"},
     {"NVIDIA VFG multiplier", "ตัวคูณ NVIDIA VFG"},
+    {"Optical flow short side (px)", "ด้านสั้นโฟลว์เชิงแสง (px)"},
+    {"Saved size is not available for this model. Auto uses 540.", "ขนาดที่บันทึกไว้ใช้กับโมเดลนี้ไม่ได้ โหมดอัตโนมัติใช้ 540"},
     {"VFG inference backend", "แบ็กเอนด์อนุมาน VFG"},
     {"Original CUDA", "CUDA เดิม"},
     {"Optimized DirectML", "DirectML ที่ปรับแต่ง"},

@@ -243,6 +243,8 @@ inline constexpr Translation kZhHans[] = {
     {"NVIDIA VFG", "NVIDIA VFG"},
     {NR_NEXUS_NAME " · NVIDIA VFG", NR_NEXUS_NAME " · NVIDIA VFG"},
     {"NVIDIA VFG multiplier", "NVIDIA VFG 倍率"},
+    {"Optical flow short side (px)", "光流短边（像素）"},
+    {"Saved size is not available for this model. Auto uses 540.", "所保存尺寸不适用于此模型，自动使用 540。"},
     {"VFG inference backend", "VFG 推理后端"},
     {"Original CUDA", "原版 CUDA"},
     {"Optimized DirectML", "优化版 DirectML"},

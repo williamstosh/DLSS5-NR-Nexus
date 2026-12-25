@@ -241,6 +241,8 @@ inline constexpr Translation kRu[] = {
     {"NVIDIA VFG", "NVIDIA VFG"},
     {NR_NEXUS_NAME " · NVIDIA VFG", NR_NEXUS_NAME " · NVIDIA VFG"},
     {"NVIDIA VFG multiplier", "Множитель NVIDIA VFG"},
+    {"Optical flow short side (px)", "Короткая сторона оптического потока (px)"},
+    {"Saved size is not available for this model. Auto uses 540.", "Сохранённый размер недоступен для этой модели. Авто использует 540."},
     {"VFG inference backend", "Бэкенд вывода VFG"},
     {"Original CUDA", "Исходный CUDA"},
     {"Optimized DirectML", "Оптимизированный DirectML"},

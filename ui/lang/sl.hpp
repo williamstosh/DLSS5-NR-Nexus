@@ -241,6 +241,8 @@ inline constexpr Translation kSl[] = {
     {"NVIDIA VFG", "NVIDIA VFG"},
     {NR_NEXUS_NAME " · NVIDIA VFG", NR_NEXUS_NAME " · NVIDIA VFG"},
     {"NVIDIA VFG multiplier", "Množilnik NVIDIA VFG"},
+    {"Optical flow short side (px)", "Krajša stranica optičnega toka (px)"},
+    {"Saved size is not available for this model. Auto uses 540.", "Shranjena velikost za ta model ni na voljo. Samodejno uporablja 540."},
     {"VFG inference backend", "Zaledje sklepanja VFG"},
     {"Original CUDA", "Izvirni CUDA"},
     {"Optimized DirectML", "Optimizirani DirectML"},

@@ -241,6 +241,8 @@ inline constexpr Translation kIt[] = {
     {"NVIDIA VFG", "NVIDIA VFG"},
     {NR_NEXUS_NAME " · NVIDIA VFG", NR_NEXUS_NAME " · NVIDIA VFG"},
     {"NVIDIA VFG multiplier", "Moltiplicatore NVIDIA VFG"},
+    {"Optical flow short side (px)", "Lato corto del flusso ottico (px)"},
+    {"Saved size is not available for this model. Auto uses 540.", "La dimensione salvata non è disponibile per questo modello. Auto usa 540."},
     {"VFG inference backend", "Backend di inferenza VFG"},
     {"Original CUDA", "CUDA originale"},
     {"Optimized DirectML", "DirectML ottimizzato"},

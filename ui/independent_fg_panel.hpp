@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -82,6 +83,7 @@ inline constexpr char kXeFGTargetLimitKey[] = "NRIndependentXeFGDynamicTargetLim
 inline constexpr uint32_t kDefaultDynamicMaximum = 4;
 inline constexpr char kVfgModelKey[] = "NRIndependentVFGModel";
 inline constexpr char kVfgInferenceBackendKey[] = "NRIndependentVFGInferenceBackend";
+inline constexpr char kVfgFlowShortSideKey[] = "NRIndependentVFGFlowShortSide";
 inline constexpr char kVfgPreferDriverKey[] = "NRIndependentVFGPreferDriverPacing";
 inline constexpr char kOutputFpsKey[] = "NRIndependentFGOutputFps";
 // Saved 1 can predate support for native-only guides and stays dormant
@@ -95,11 +97,18 @@ inline constexpr uint32_t kDefaultVfgModel = 1;
 inline constexpr std::array kVfgModelNames{"Low", "Medium", "High"};
 inline constexpr uint32_t kDefaultVfgInferenceBackend = 0;
 inline constexpr std::array kVfgInferenceBackendNames{"Original CUDA", "Optimized DirectML"};
+inline constexpr std::array<uint32_t, 5> kVfgMediumFlowSizes{0, 540, 720, 864, 1080};
+inline constexpr std::array<uint32_t, 6> kVfgHighFlowSizes{0, 384, 416, 448, 480, 540};
+
+constexpr bool IsSelectableVfgFlowShortSide(double side) noexcept {
+  return std::ranges::find(kVfgMediumFlowSizes, side) != kVfgMediumFlowSizes.end()
+      || std::ranges::find(kVfgHighFlowSizes, side) != kVfgHighFlowSizes.end();
+}
 
 constexpr bool OwnsSetting(std::string_view key) {
   return key == "NRIndependentFG" || key == "NRIndependentFGBackend" || key == fg::input::kKey || key == "NRPresentFrames"
       || key == "NRPresentFgSource" || key == "NRPresentBlockHudless" || key == kVfgMultiplierKey || key == kVfgModelKey
-      || key == kVfgInferenceBackendKey || key == kVfgPreferDriverKey || key == kVfgDynamicKey || key == kVfgDynamicMaximumKey || key == kDynamicTargetFpsKey
+      || key == kVfgInferenceBackendKey || key == kVfgFlowShortSideKey || key == kVfgPreferDriverKey || key == kVfgDynamicKey || key == kVfgDynamicMaximumKey || key == kDynamicTargetFpsKey
       || key == kDlssMfgModelKey || key == kDlssMfgMultiplierKey || key == kFrayxelQualityKey || key == kFrayxelHudProtectionKey
       || key == kDlssMfgDynamicKey || key == kDlssMfgDynamicTargetKey || key == kDlssMfgDynamicMaximumKey
       || key == kStreamlineLimiterKey || key == kStreamlineLimitFpsKey
@@ -189,6 +198,7 @@ struct Settings {
   SettingState dlss_multiplier;
   SettingState frayxel_quality;
   SettingState vfg_inference_backend;
+  SettingState vfg_flow_short_side;
 };
 
 struct VfgOutputLimitObservation {
@@ -230,6 +240,7 @@ struct Runtime {
   bool dlss_game_multiplier_live = false;
   std::optional<uint32_t> vfg_loaded_model;
   std::optional<uint32_t> vfg_loaded_inference_backend;
+  std::optional<uint32_t> vfg_loaded_flow_short_side;
   std::optional<uint32_t> vfg_applied_multiplier;
   std::optional<temporal_backend::VfgDynamicStatusDxgi> vfg_dynamic;
   std::optional<VfgFailure> vfg_failure;
@@ -300,6 +311,8 @@ struct Runtime {
     vfg_loaded_model = (ready ? std::optional(status.model) : std::nullopt);
     vfg_loaded_inference_backend = (ready && status.inference_backend < kVfgInferenceBackendNames.size()
         ? std::optional(status.inference_backend) : std::nullopt);
+    vfg_loaded_flow_short_side = (vfg_loaded_inference_backend == 1u && status.flow_short_side != 0
+        ? std::optional(status.flow_short_side) : std::nullopt);
     // Generated counts survive a later base-only flip. Check the writer's
     // current group and generation before attributing the multiplier to SL.
     generated_submitted = ready && status.generated_presents != 0 && status.multiplier > 1

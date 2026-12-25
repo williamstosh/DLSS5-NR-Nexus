@@ -241,6 +241,8 @@ inline constexpr Translation kPtBr[] = {
     {"NVIDIA VFG", "NVIDIA VFG"},
     {NR_NEXUS_NAME " · NVIDIA VFG", NR_NEXUS_NAME " · NVIDIA VFG"},
     {"NVIDIA VFG multiplier", "Multiplicador do NVIDIA VFG"},
+    {"Optical flow short side (px)", "Lado curto do fluxo óptico (px)"},
+    {"Saved size is not available for this model. Auto uses 540.", "O tamanho salvo não está disponível para este modelo. Auto usa 540."},
     {"VFG inference backend", "Backend de inferência VFG"},
     {"Original CUDA", "CUDA original"},
     {"Optimized DirectML", "DirectML otimizado"},

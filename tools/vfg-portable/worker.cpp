@@ -154,7 +154,7 @@ struct Worker {
     }
     Require(format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_R10G10B10A2_UNORM,
             DXGI_ERROR_UNSUPPORTED);
-    Require(request.d == 1 || request.d == 2);
+    Require((request.d == 1 || request.d == 2) && (!request.z || protocol::IsFlowTarget(request.d, request.z)));
     ComPtr<IDXGIFactory4> factory;
     Check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
     ComPtr<IDXGIAdapter1> adapter;
@@ -229,7 +229,7 @@ struct Worker {
 
     veyra::gfx::D3D12DeviceContext context(device.Get(), adapter_description);
     Require(backend.initialize(context, queue.Get(), models_path.wstring(), width, height,
-                               format, 8, 540, request.d), E_FAIL);
+                               format, 8, protocol::FlowTarget(request.d, static_cast<uint32_t>(request.z)), request.d), E_FAIL);
     initialized = true;
   }
 
@@ -374,6 +374,8 @@ int wmain(int argc, wchar_t** argv) try {
           && fs::is_regular_file(runtime_path / L"onnxruntime.dll"));
   Require(SetEnvironmentVariableW(L"VEYRA_VFG_DML_RUNTIME", runtime_path.c_str()) != FALSE);
   SetEnvironmentVariableW(L"VEYRA_AMD_VFG_RUNTIME", nullptr);
+  // The protocol is authoritative, not the upstream test harness's override.
+  SetEnvironmentVariableW(L"VEYRA_TEST_AMD_VFG_FLOW_RES", nullptr);
   Require(SetEnvironmentVariableW(L"VEYRA_VFG_RUNTIME", models_path.c_str()) != FALSE);
 
   Worker worker;

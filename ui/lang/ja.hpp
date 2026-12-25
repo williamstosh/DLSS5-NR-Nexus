@@ -241,6 +241,8 @@ inline constexpr Translation kJa[] = {
     {"NVIDIA VFG", "NVIDIA VFG"},
     {NR_NEXUS_NAME " · NVIDIA VFG", NR_NEXUS_NAME " · NVIDIA VFG"},
     {"NVIDIA VFG multiplier", "NVIDIA VFG の倍率"},
+    {"Optical flow short side (px)", "オプティカルフローの短辺 (px)"},
+    {"Saved size is not available for this model. Auto uses 540.", "保存されたサイズはこのモデルでは利用できません。自動は 540 を使用します。"},
     {"VFG inference backend", "VFG 推論バックエンド"},
     {"Original CUDA", "オリジナル CUDA"},
     {"Optimized DirectML", "最適化 DirectML"},

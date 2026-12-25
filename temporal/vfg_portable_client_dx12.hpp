@@ -46,7 +46,7 @@ inline Paths InstalledPaths(const CreateInfo& create) {
   image.resize(n);
   const auto path = std::filesystem::path(image);
   auto runtime = path.parent_path();
-  if (path.extension() != L".dll" || runtime.filename() != L"NR-Nexus") runtime /= L"NR-Nexus";
+  if (_wcsicmp(path.extension().c_str(), L".dll") || _wcsicmp(runtime.filename().c_str(), L"NR-Nexus")) runtime /= L"NR-Nexus";
   auto models = sdk / L"features" / L"nvvfxvideoframegeneration" / L"bin";
   std::error_code error;
   if (!std::filesystem::is_regular_file(models / L"nvVFXVideoFrameGeneration.dll", error)) {
@@ -181,7 +181,8 @@ class Client {
     };
     const auto luid = device_->GetAdapterLuid();
     Request request{.op = Op::INIT, .a = create.width, .b = create.height, .c = static_cast<uint32_t>(create.format),
-                    .d = create.model, .e = luid.LowPart, .f = static_cast<uint32_t>(luid.HighPart)};
+                    .d = create.model, .e = luid.LowPart, .f = static_cast<uint32_t>(luid.HighPart),
+                    .z = FlowTarget(create.model, create.flow_short_side)};
     if (FAILED(hr = make_fence(input_, &request.x)) || FAILED(hr = make_fence(output_, &request.y)))
       return {Status::D3D12_FAILED, "DirectML VFG shared fences", hr};
     if (FAILED(hr = channel_.Send(request, 60000))) return {Status::MODEL_LOAD_FAILED, "Initialize DirectML VFG worker", hr};

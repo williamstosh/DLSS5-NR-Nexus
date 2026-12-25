@@ -65,10 +65,14 @@ struct Settings {
   bool enabled = false;
   uint32_t model = 1;
   uint32_t inference_backend = 0;
+  uint32_t flow_short_side = 0;
   uint32_t multiplier = vfg::DEFAULT_MULTIPLIER;
   uint32_t output_fps = 0;
   dynamic_fg::Options dynamic;
   bool linked_auto_limit = false;  // Derived for this output; not a saved setting.
+  uint32_t FlowTarget() const noexcept {
+    return vfg::UsesPortableBackend(inference_backend, model) ? vfg::portable::FlowTarget(model, flow_short_side) : 0;
+  }
   bool operator==(const Settings&) const = default;
 };
 
@@ -117,7 +121,7 @@ struct DynamicDelivery {
 
 inline bool SameSourceBudget(const Settings& before, const Settings& after, bool ordered_run) noexcept {
   return before.enabled == after.enabled && before.model == after.model && before.inference_backend == after.inference_backend
-      && before.output_fps == after.output_fps
+      && before.FlowTarget() == after.FlowTarget() && before.output_fps == after.output_fps
       && (ordered_run || before.multiplier == after.multiplier);
 }
 
@@ -472,6 +476,7 @@ struct GeneratorRequest {
   Surface surface;
   uint32_t model = 1;
   uint32_t inference_backend = 0;
+  uint32_t flow_short_side = 0;
   bool enabled = false;
   bool graphics_context = false;
   bool operator==(const GeneratorRequest&) const = default;
@@ -494,7 +499,7 @@ struct Worker {
   std::deque<std::shared_ptr<Batch>> jobs;
   std::shared_ptr<Batch> active_batch;
   VfgAvailability availability = VfgAvailability::DISABLED;
-  uint32_t loaded_backend = UINT32_MAX;
+  uint32_t loaded_backend = UINT32_MAX, loaded_flow_target = 0;
   int32_t runtime_result = 0;
   struct PhaseTiming {
     std::array<std::array<pacing::SampleHistory, MODEL_STAGE_COUNT>, vfg::MAX_OUTPUT_SLOTS> phase_times;
@@ -1548,7 +1553,8 @@ inline void RunGeneratorWorker(Worker& worker) {
       const auto create = vfg::CreateInfo{.device = worker.device.Get(), .width = request.surface.width,
           .height = request.surface.height, .format = request.surface.GeneratorFormat(),
           .model = request.model, .sdk_root = worker.sdk_directory,
-          .graphics_context_device = request.graphics_context ? worker.graphics_context_device.Get() : nullptr};
+          .graphics_context_device = request.graphics_context ? worker.graphics_context_device.Get() : nullptr,
+          .flow_short_side = request.flow_short_side};
       bool attached_graphics = false;
       generator = vfg::Inference::Create(create, request.inference_backend, &error, &attached_graphics);
       auto availability = VfgAvailability::MODEL_LOAD_FAILED;
@@ -1587,6 +1593,7 @@ inline void RunGeneratorWorker(Worker& worker) {
         }
         worker.availability = availability;
         worker.loaded_backend = generator ? generator->Backend() : UINT32_MAX;
+        worker.loaded_flow_target = worker.loaded_backend == 1 ? request.flow_short_side : 0;
         worker.runtime_result = static_cast<int32_t>(error.native_code);
         if (generator != nullptr) worker.images = images;
       }
@@ -2305,7 +2312,7 @@ inline void Window::ResetHistory() noexcept {
 inline void Window::ApplySettings(Settings settings, bool ordered_run) noexcept {
   const bool rate_changed = !ordered_run && current_settings_.multiplier != settings.multiplier;
   if (current_settings_.enabled != settings.enabled || current_settings_.model != settings.model
-      || current_settings_.inference_backend != settings.inference_backend
+      || current_settings_.inference_backend != settings.inference_backend || current_settings_.FlowTarget() != settings.FlowTarget()
       || (rate_changed && !streamline_)) {
     ResetHistory();
   } else if (rate_changed) {
@@ -2326,7 +2333,7 @@ inline bool Window::ApplyModelSettings(Settings settings, const SourceRun& run) 
   settings.output_fps = 0;
   settings.dynamic = {};
   const bool model_changed = model_settings_.enabled != settings.enabled || model_settings_.model != settings.model
-      || model_settings_.inference_backend != settings.inference_backend;
+      || model_settings_.inference_backend != settings.inference_backend || model_settings_.FlowTarget() != settings.FlowTarget();
   const bool changed = model_changed || (run.multiplier == 0 && model_settings_.multiplier != settings.multiplier);
   const bool admit = settings.enabled && surface_.SupportsInterpolation();
   std::unique_lock lock(worker_->mutex);
@@ -2336,7 +2343,8 @@ inline bool Window::ApplyModelSettings(Settings settings, const SourceRun& run) 
       && (fixed_two || streamline_ != nullptr) && worker_->graphics_context_device != nullptr
       && !worker_->graphics_context_unavailable;
   const bool same_model = (admit && worker_->request.enabled && worker_->request.surface == surface_
-                           && worker_->request.model == settings.model && worker_->request.inference_backend == settings.inference_backend);
+                           && worker_->request.model == settings.model && worker_->request.inference_backend == settings.inference_backend
+                           && worker_->request.flow_short_side == settings.FlowTarget());
   const bool context_change = same_model && worker_->request.graphics_context != graphics_context;
   if (context_change) {
     const auto has_unclosed_output = [](const auto& batch) {
@@ -2367,7 +2375,7 @@ inline bool Window::ApplyModelSettings(Settings settings, const SourceRun& run) 
     model_history_.reset();
     worker_->refused_dynamic_multipliers = 0;
     worker_->request = {.revision = worker_->request.revision + 1, .surface = surface_,
-                        .model = settings.model, .inference_backend = settings.inference_backend,
+                        .model = settings.model, .inference_backend = settings.inference_backend, .flow_short_side = settings.FlowTarget(),
                         .enabled = admit, .graphics_context = graphics_context};
     worker_->availability = (admit ? VfgAvailability::WARMING : VfgAvailability::DISABLED);
     worker_->runtime_result = 0;
@@ -2411,6 +2419,7 @@ inline void Window::PublishStatus() noexcept {
     std::shared_lock lock(worker_->mutex);
     status.availability = worker_->availability;
     status.inference_backend = status.availability == VfgAvailability::READY ? worker_->loaded_backend : UINT32_MAX;
+    status.flow_short_side = status.inference_backend == 1 ? worker_->loaded_flow_target : 0;
     status.runtime_result = worker_->runtime_result;
     if (!current_settings_.dynamic.enabled && status.availability == VfgAvailability::READY
         && presented_model_generation_ != 0 && worker_->AllocationRefused(presented_model_generation_)) {

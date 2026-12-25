@@ -681,7 +681,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                      &runtime::kSetMotionEstimator, &runtime::kSetNvofInputWidth,
                                      &runtime::kSetNvofAnalysisSize, &runtime::kSetNvofSourcePercent,
                                      &runtime::kSetTemporalGuideEstimation,
-                                     &runtime::kSetIndependentVfgMultiplier, &runtime::kSetIndependentVfgModel, &runtime::kSetIndependentVfgInferenceBackend,
+                                     &runtime::kSetIndependentVfgMultiplier, &runtime::kSetIndependentVfgModel, &runtime::kSetIndependentVfgInferenceBackend, &runtime::kSetIndependentVfgFlowShortSide,
                                      &runtime::kSetIndependentVfgDynamic, &runtime::kSetIndependentVfgDynamicMaximum,
                                      &runtime::kSetIndependentFgDynamicTarget,
                                      &runtime::kSetIndependentXeFGDynamic, &runtime::kSetIndependentXeFGDynamicMaximum,
@@ -699,7 +699,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         : fg_vfg_snapshot ? static_cast<float>(fg_panel::Engine::NVIDIA_VFG) : static_cast<float>(fg_panel::Engine::AMD_FSR));
     const std::array requested_fg_settings{1.f, fixture_engine, (nvof_requested ? 1.f : 0.f), 960.f, 0.f, 50.f,
                                           (fg_panel_snapshot || fg_vfg_snapshot || fg_mfg_vfg_snapshot ? 0.f : 1.f),
-                                          runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback, runtime::kSetIndependentVfgInferenceBackend.fallback,
+                                          runtime::kSetIndependentVfgMultiplier.fallback, runtime::kSetIndependentVfgModel.fallback, runtime::kSetIndependentVfgInferenceBackend.fallback, runtime::kSetIndependentVfgFlowShortSide.fallback,
                                           0.f, runtime::kSetIndependentVfgDynamicMaximum.fallback, 0.f,
                                           0.f, runtime::kSetIndependentXeFGDynamicMaximum.fallback, 0.f, 0.f,
                                           0.f, 0.f, 0.f, 0.f, 3.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -3610,6 +3610,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       choose_setting(window, runtime::kSetIndependentVfgMultiplier, "4x");
       choose_setting(window, runtime::kSetIndependentVfgModel, "High");
       choose_setting(window, runtime::kSetIndependentVfgInferenceBackend, "Optimized DirectML");
+      fit_settings_page();
+      choose_setting(window, runtime::kSetIndependentVfgFlowShortSide, "384");
+      check(wait_for_fg_disk(384u, &fg_panel::Settings::vfg_flow_short_side)
+                && shows(ui::Tr("Optical flow short side (px)")),
+            "the optimized VFG path exposes and persists its flow target");
       check(wait_for_fg_disk(4u, &fg_panel::Settings::vfg_multiplier)
                 && wait_for_fg_disk(2u, &fg_panel::Settings::vfg_model)
                 && wait_for_fg_disk(1u, &fg_panel::Settings::vfg_inference_backend),

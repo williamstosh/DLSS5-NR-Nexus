@@ -507,6 +507,7 @@ struct VfgStatusDxgi {
   WindowResult preparation = WindowResult::DISABLED;
   uint64_t prepared_sources = 0, scheduled_pairs = 0;
   uint32_t inference_backend = UINT32_MAX;  // Actual ready provider: CUDA=0, DirectML=1.
+  uint32_t flow_short_side = 0;  // Applied flow target (not output size); zero outside the portable graph.
   bool operator==(const VfgStatusDxgi&) const = default;
 };
 

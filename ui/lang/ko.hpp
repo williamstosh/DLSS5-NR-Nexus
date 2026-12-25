@@ -241,6 +241,8 @@ inline constexpr Translation kKo[] = {
     {"NVIDIA VFG", "NVIDIA VFG"},
     {NR_NEXUS_NAME " · NVIDIA VFG", NR_NEXUS_NAME " · NVIDIA VFG"},
     {"NVIDIA VFG multiplier", "NVIDIA VFG 배율"},
+    {"Optical flow short side (px)", "광학 흐름 짧은 변 (px)"},
+    {"Saved size is not available for this model. Auto uses 540.", "저장된 크기는 이 모델에서 사용할 수 없습니다. 자동은 540을 사용합니다."},
     {"VFG inference backend", "VFG 추론 백엔드"},
     {"Original CUDA", "기존 CUDA"},
     {"Optimized DirectML", "최적화 DirectML"},
