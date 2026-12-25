@@ -2,6 +2,7 @@
 
 <!-- 复制为 v<version>.md，替换版本／前一 Tag，按本次规模填写；所有待填项须替换。 -->
 <!-- 英文完整区块在前，中文完整区块在后。每种语言保留版本亮点、验证情况、已知限制、安装说明四个必需章节；按需保留新增功能与改进、修复内容、贡献者三个可选章节，中英文对应；本版本有社区贡献时须保留贡献者章节。 -->
+<!-- 有实际画质、性能或兼容变化的版本，优先采用同条件对照图、真实测量图表或兼容矩阵，配简短双语图注（基线、条件、单位、实测／待验范围）。无有效对照不凑图。 / Prefer matched-input image crops, measured performance charts or compatibility matrices for material quality, performance or compatibility changes. Keep bilingual captions concise and identify baseline, conditions, units and measured/unverified scope. Omit decorative comparisons without usable evidence. -->
 <!-- 首发 Previous 为 none；生成器只统一追加 Source / 源码和 Full Changelog。正文只链接有实际价值的关键 Issue、PR 和社区贡献，不逐条罗列内部提交；完整提交记录由 GitHub 变更链接提供。 -->
 <!-- Security Notice / 安全提醒 由 tools/get-release-notes.ps1 统一添加至发布页；正文无需重复填写。 -->
 <!-- 如本版本需要监视器采集器可选核验说明，在双语正文对应位置写明 [RHI](https://github.com/RankFTW/RHI/releases/latest) 与 [GitHub Releases](https://github.com/williamstosh/DLSS5-NR-Nexus/releases) 正常安装无需额外核验；需要核验时指向 Wiki User-Guide。VirusTotal 报告仅在对应本版本官方采集器时链接。 -->
