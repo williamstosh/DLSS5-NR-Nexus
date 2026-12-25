@@ -24,14 +24,14 @@ try {
     Initialize-TestBuild $VcVars64
     $source = Join-Path $root 'tests/hdr_external_cases.cpp'
     $header = Join-Path $root 'hdr/external.hpp'
-    $host = Join-Path $root '.local/renodx/external/reshade'
+    $hostRoot = Join-Path $root '.local/renodx/external/reshade'
     $obj = Join-Path $out 'hdr-external.obj'
     $exe = Join-Path $out 'hdr-external.exe'
     Register-TestCompilerOutput -Directory $out -ObjectPath $obj -ExecutablePath $exe
     Register-TestDisposable -Directory $out -Path $exe -Kind 'test-executable'
     Push-Location -LiteralPath $out
     try {
-        & cl.exe /nologo /std:c++20 /EHsc /W4 /MT /utf-8 "/I$root" "/I$host" $source "/Fo$obj" "/Fe$exe" *> (Join-Path $out 'compile.log')
+        & cl.exe /nologo /std:c++20 /EHsc /W4 /MT /utf-8 "/I$root" "/I$hostRoot" $source "/Fo$obj" "/Fe$exe" *> (Join-Path $out 'compile.log')
         if ($LASTEXITCODE -ne 0) {
             Get-Content -LiteralPath (Join-Path $out 'compile.log') -Tail 32
             throw 'HDR external recognition test compile/link failed.'
