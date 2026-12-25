@@ -2282,6 +2282,9 @@
     "present_path.hpp native_tag_source::ObservePremiseBarrierCall": "diagnostic",
     "present_path.hpp native_tag_source::ObservePremiseCopy": "diagnostic",
     "present_path.hpp native_tag_source::ObservePremiseEvent": "diagnostic",
+    "temporal/frayxel_stream.hpp RegisterStandaloneHdrRoiOwner": "diagnostic",
+    "temporal/frayxel_stream.hpp roi::RegisterOwner": "diagnostic",
+    "temporal/standalone_dlss_mfg.hpp RegisterStandaloneHdrRoiOwner": "diagnostic",
     "temporal_window.hpp InstallCommandListStateHooks": "diagnostic",
     "temporal_window.hpp InstallNativeCmdReset": "diagnostic",
     "vulkan_path.hpp ObserveSrMarkerInputs": "test"
