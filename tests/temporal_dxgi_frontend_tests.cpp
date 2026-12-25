@@ -395,7 +395,7 @@ void RunNvidiaVfgFrontend() {
   std::cout << "PASS WARP NVIDIA VFG frontend BGRA, B-only, TEST, I/B retry, Present1, GUI, Resize and short-read retirement\n";
 }
 
-void RunBakedGuiFrontend() {
+void RunBakedGuiFrontend(bool separate = false) {
   d3d12_test::Gpu gpu(false, 64, 64);
   const auto window = CreateWindowExW(0, L"STATIC", L"Nexus baked GUI frontend fixture", WS_OVERLAPPEDWINDOW,
                                      CW_USEDEFAULT, CW_USEDEFAULT, 96, 104, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -407,7 +407,7 @@ void RunBakedGuiFrontend() {
       .SampleDesc = {1, 0}, .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = 3,
       .Scaling = DXGI_SCALING_STRETCH, .SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
       .AlphaMode = DXGI_ALPHA_MODE_IGNORE};
-  temporal_vfg_frontend_test::FrontendFixture fixture(gpu, window, desc, true);
+  temporal_vfg_frontend_test::FrontendFixture fixture(gpu, window, desc, !separate, separate);
   fixture.admit_interpolation = true;
   auto& app = fixture.application;
   auto source = fixture.ApplicationBuffer(app->GetCurrentBackBufferIndex());
@@ -416,15 +416,17 @@ void RunBakedGuiFrontend() {
   const auto ticket = dxgi::ObserveHostGuiDx12(&draw);
   Check(ticket != 0, "baked color preserves the existing color-aware host GUI draw");
   auto clean = gpu.Texture(desc.Width, desc.Height, desc.Format);
-  auto layer = gpu.Texture(desc.Width, desc.Height, desc.Format);
+  auto layer = gpu.Texture(desc.Width, desc.Height, separate ? DXGI_FORMAT_R16G16B16A16_FLOAT : desc.Format);
+  const std::vector<uint8_t> clean_pixels(desc.Width * desc.Height * 4u, 0xa0);
+  fixture.Upload(clean.Get(), clean_pixels);
   ComPtr<ID3D12Fence> producer, reader;
   Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&producer)))
             && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&reader)))
             && SUCCEEDED(gpu.queue->Signal(producer.Get(), 1)), "actual host GUI producer receipt");
   const backend::HostGuiFrameDx12 gui{.draw = draw, .clean_fx = clean.Get(), .layer = layer.Get(),
             .producer_fence = producer.Get(), .reader_fence = reader.Get(), .value = 1};
-  Check(!dxgi::PublishHostGuiDx12(ticket, &gui),
-        "the baked-color owner does not acquire a separate GUI read lease");
+  Check(dxgi::PublishHostGuiDx12(ticket, &gui) == separate,
+        "Frayxel requests the actual FP16 layer; a baked owner does not acquire it");
   // The ordinary draw has written distinct player-visible pixels into B.
   std::vector<uint8_t> composed(desc.Width * desc.Height * 4u, 0x40);
   for (size_t i = 0; i < composed.size(); i += 4) {
@@ -434,12 +436,27 @@ void RunBakedGuiFrontend() {
   fixture.Upload(source.Get(), composed);
   Check(app->Present(0, 0) == S_OK && fixture.prepares == 1
             && fixture.submitted_result == backend::WindowResult::READY && fixture.prepared_frame.enabled
-            && fixture.prepared_frame.final_color == fixture.prepared_frame.complete_base
-            && fixture.prepared_frame.ui == nullptr && fixture.prepared_frame.color_state == D3D12_RESOURCE_STATE_PRESENT
+            && (fixture.prepared_frame.final_color != fixture.prepared_frame.complete_base) == separate
+            && (fixture.prepared_frame.ui != nullptr) == separate
+            && (!separate || (fixture.prepared_frame.ui == layer.Get() && fixture.prepared_frame.premultiplied_ui
+                              && fixture.prepared_frame.final_color == clean.Get() && fixture.prepared_clean == clean_pixels))
+            && fixture.prepared_frame.color_state == D3D12_RESOURCE_STATE_PRESENT
             && fixture.prepared_frame.producer_value == fixture.last_closed_color_value
             && fixture.submitted_base == composed,
         "the actual full closed DX12 input includes the ordinary GUI pixels and their producer transaction");
-  std::cout << "PASS WARP baked GUI frontend exact composed B, no auxiliary layer, valid producer receipt\n";
+  if (separate) {
+    source = fixture.ApplicationBuffer(app->GetCurrentBackBufferIndex());
+    fixture.Upload(source.Get(), composed);
+    const backend::HostGuiDrawDx12 next{.frontend = app.Get(), .queue = gpu.queue.Get(),
+        .complete_base = source.Get(), .buffer_index = app->GetCurrentBackBufferIndex()};
+    Check(dxgi::ObserveHostGuiDx12(&next) != 0 && app->Present(0, 0) == S_OK
+          && fixture.prepares == 2 && fixture.prepared_frame.enabled && !fixture.prepared_frame.ui
+          && fixture.prepared_frame.final_color == fixture.prepared_frame.complete_base && fixture.submitted_base == composed,
+          "missing Frayxel GUI capture still uses the complete source for baked protection");
+    std::cout << "PASS WARP Frayxel GUI frontend actual clean B + FP16 GUI, exact presented B, missing-layer baked path\n";
+  } else {
+    std::cout << "PASS WARP baked GUI frontend exact composed B, no auxiliary layer, valid producer receipt\n";
+  }
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -450,6 +467,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc == 2 && std::wstring_view{argv[1]} == L"--baked-gui") {
       RunBakedGuiFrontend();
+      RunBakedGuiFrontend(true);
       return 0;
     }
     const bool resize_buffers1_only = argc == 3 && std::wstring_view{argv[2]} == L"--resize-buffers1";

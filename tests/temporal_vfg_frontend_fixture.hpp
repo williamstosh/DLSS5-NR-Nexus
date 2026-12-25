@@ -31,11 +31,11 @@ struct FrontendFixture {
   uint64_t last_closed_color_value = 0;
   UINT last_flags = 0, last_sync = 0;
   bool admit_interpolation = false, busy_base_once = false, closure_is_private = false, interpolation_closed = false;
-  bool baked_gui = false;
+  bool baked_gui = false, separate_gui = false;
   ComPtr<IDXGISwapChain4> application;
 
-  FrontendFixture(d3d12_test::Gpu& gpu, HWND window, const DXGI_SWAP_CHAIN_DESC1& desc, bool baked_gui = false)
-      : gpu(gpu), baked_gui(baked_gui) {
+  FrontendFixture(d3d12_test::Gpu& gpu, HWND window, const DXGI_SWAP_CHAIN_DESC1& desc, bool baked_gui = false, bool separate_gui = false)
+      : gpu(gpu), baked_gui(baked_gui), separate_gui(separate_gui) {
     Check(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&held_generation)) == S_OK,
           "VFG held generation fence");
     const dxgi::CreateFrontendDx12 info{
@@ -50,8 +50,10 @@ struct FrontendFixture {
                   || FAILED(chain.As(&fixture->physical))) {
                 return backend::WindowResult::FAILED;
               }
-              const auto& capability = fixture->baked_gui ? backend::HOST_GUI_BAKED_COLOR_DXGI : backend::NVIDIA_VFG_PHYSICAL_OUTPUT;
-              const auto& version = fixture->baked_gui ? backend::HOST_GUI_BAKED_COLOR_DXGI_VERSION : backend::NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION;
+              const auto& capability = fixture->baked_gui ? backend::HOST_GUI_BAKED_COLOR_DXGI
+                  : fixture->separate_gui ? backend::HOST_GUI_SEPARATE_FP16_DXGI : backend::NVIDIA_VFG_PHYSICAL_OUTPUT;
+              const auto& version = fixture->baked_gui ? backend::HOST_GUI_BAKED_COLOR_DXGI_VERSION
+                  : fixture->separate_gui ? backend::HOST_GUI_SEPARATE_FP16_DXGI_VERSION : backend::NVIDIA_VFG_PHYSICAL_OUTPUT_VERSION;
               if (FAILED(fixture->physical->SetPrivateData(capability, sizeof(version), &version))) {
                 return backend::WindowResult::FAILED;
               }
@@ -111,7 +113,7 @@ struct FrontendFixture {
               fixture->submitted_result = receipt->result;
             }, .context = this}};
     void* owner = nullptr;
-    const auto created = (baked_gui ? NexusTemporalCreateFrontendDx12(&info, &owner, &application)
+    const auto created = (baked_gui || separate_gui ? NexusTemporalCreateFrontendDx12(&info, &owner, &application)
                                     : NexusTemporalCreateNvidiaVfgFrontendDx12(&info, &owner, &application));
     Check(created == backend::WindowResult::READY, "configured DX12 frontend");
   }
@@ -189,7 +191,7 @@ struct FrontendFixture {
       interpolation_closed = true;
       last_submitted_base = pending_base.Get();
       if (std::exchange(busy_base_once, false)) return DXGI_ERROR_WAS_STILL_DRAWING;
-      submitted_base = (baked_gui ? Read(pending_base.Get(), prepared_frame.color_state)
+      submitted_base = (baked_gui || separate_gui ? Read(pending_base.Get(), D3D12_RESOURCE_STATE_PRESENT)
                                   : CopyToPhysical(pending_base.Get()));
       receipt->first_read_fence = gpu.fence.Get();
       receipt->first_read_value = gpu.serial;
