@@ -597,7 +597,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
           std::ifstream input(fixture.at("path").get<std::string>(), std::ios::binary);
           check(input.good(), "open RHI peak contract fixture");
           const std::string ini((std::istreambuf_iterator<char>(input)), {});
-          load_theme_case(ini.c_str(), ui::ThemeId::CYBER_NEON);
+          load_theme_case(ini.c_str(), ui::ThemeId::NEXUS_DARK);
           const auto actual = hdr::ResolvePeak(display, hdr::Backend::HANS);
           const auto expected_source = fixture.at("manual").get<unsigned>() ? hdr::PeakSource::MANUAL
                                        : fixture.at("rhi").get<unsigned>() ? hdr::PeakSource::RHI : hdr::PeakSource::DISPLAY;
