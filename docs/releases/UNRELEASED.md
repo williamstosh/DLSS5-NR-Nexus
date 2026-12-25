@@ -23,7 +23,7 @@
 
 ### Validation
 
-- SDR-to-HDR development preview: earlier RTX 5090 D runs exercised DX11 HDR10, DX12 HDR10/scRGB and native/external HDR pass-through. Vulkan SDR-to-HDR10 was verified in vkQuake/LibreQuake with RenoFX, RenoFX + HAnS and TrueHDR with frame generation off, and with HAnS plus Frayxel and NVIDIA Streamline at 3×. An AMD Radeon integrated GPU also ran RenoFX and HAnS in the same Vulkan game without frame generation. PumboAutoHDR PQ and native HDR in another Vulkan game passed through. RHI configuration integration was checked for automatic peak brightness, custom override and return to automatic. Final candidate and further game combinations remain pending.
+- SDR-to-HDR preview: real games on RTX 5090 D covered DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. vkQuake ran all three methods without frame generation, and HAnS with Frayxel/Streamline at 3×; AMD Radeon integrated graphics also ran RenoFX and HAnS. Native HDR, PumboAutoHDR PQ and Stray Luma scRGB passed through. In The Bridge Curse, external RenoDX Upgrade + RenoFX provided separate scene and HUD brightness. RHI peak sync, manual override and return to Auto were verified. Game-owned 8-bit SDR Streamline conversion and visual acceptance remain pending.
 
 - Frayxel 0.8.3 on RTX 5090 D: across 96 GPU test combinations and 1,615 held-out images, Frayxel's output matched 0.8.1 byte for byte; the VFG control also matched its previous output. Compatible typeless 4K input avoids the intermediate copy, saving about 95.6 MiB of process-local VRAM in the measured cases. Six protected game runs covered DX11 Bridge, DX12 native inputs and Vulkan Bridge, including real Dynamic MFG changes. RHI cold and warm staging verified all 90 files.
 
@@ -54,7 +54,7 @@
 
 ### 验证情况
 
-- SDR 转 HDR 开发预览：此前 RTX 5090 D 实机覆盖 DX11 HDR10、DX12 HDR10／scRGB 与原生／外部 HDR 直通。Vulkan 路径已在 vkQuake/LibreQuake 中实机验证 RenoFX、RenoFX + HAnS 和 TrueHDR 将 SDR 转为 HDR10（补帧关闭），以及 HAnS + Frayxel 经 NVIDIA Streamline 以 3× 实际送显。AMD Radeon 集显也在同一 Vulkan 游戏中实测通过 RenoFX 和 HAnS（关闭补帧）。PumboAutoHDR 的 PQ 输出与另一 Vulkan 游戏的原生 HDR 已验证直通。RHI 配置联动已验证自动峰值、自定义优先及恢复自动。最终候选及更多游戏组合待验证。
+- SDR 转 HDR 预览：RTX 5090 D 实机覆盖 DX11 HDR10、DX12 HDR10／scRGB 和 Vulkan HDR10。vkQuake 已验证不补帧时的三种算法，以及 HAnS 搭配 Frayxel／Streamline 的 3×；AMD Radeon 集显也已验证 RenoFX 和 HAnS。游戏原生 HDR、PumboAutoHDR 的 PQ、《迷失》Luma 的 scRGB 已验证直通；《女鬼桥》使用外部 RenoDX Upgrade + RenoFX 可分别调节场景与 HUD 亮度。RHI 峰值同步、手动覆盖及恢复自动已验证。游戏自有 Streamline 的 8 位 SDR 转换及人工视觉体验仍待验收。
 
 - Frayxel 0.8.3 在 RTX 5090 D 实测96组 GPU 组合、1,615张留出真值对照，Frayxel 生成图像与0.8.1逐字节一致，VFG对照组也与其前次输出一致。兼容的4K无类型输入省去中间复制，实测额外进程显存减少约95.6 MiB。六局受保护游戏覆盖DX11 Bridge、DX12原生输入、Vulkan Bridge及真实动态倍率热切；RHI冷、热安装均验证90项文件。
 
