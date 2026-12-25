@@ -1550,6 +1550,17 @@
                 && external_linear["stats"] == linear
                 && capture::HdrPlaneMeasurement(half, shape, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, 203)["stats"].is_null(),
             "confirmed external scRGB uses absolute 80 nit units; unidentified float is not assumed HDR");
+      const uint16_t half_mid[]{0x3800, 0x3800, 0x3800, 0};
+      const D3D12_SUBRESOURCE_FOOTPRINT fp16_shape{DXGI_FORMAT_R16G16B16A16_FLOAT, 1, 1, 1, 8};
+      const auto explicit_fp16 = [&](uint32_t transfer) {
+        return capture::HdrPlaneMeasurement(half_mid, fp16_shape, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, 203,
+                                             DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, transfer)["stats"]["mean_y_nits"].get<float>();
+      };
+      check(std::abs(explicit_fp16(1) - 203.f * .21404114f) < .02f
+            && std::abs(explicit_fp16(2) - 101.5f) < .02f
+            && std::abs(explicit_fp16(3) - 203.f * std::pow(.5f, 2.2f)) < .02f
+            && std::abs(explicit_fp16(4) - 203.f * std::pow(.5f, 2.4f)) < .02f,
+            "external FP16 SDR measurements use the completed effect actual transfer");
       const uint8_t red[]{0, 0, 255, 0};
       shape = {DXGI_FORMAT_B8G8R8A8_UNORM, 1, 1, 1, 4};
       const auto sdr = capture::MeasureHdrPlane(red, shape, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, 203);

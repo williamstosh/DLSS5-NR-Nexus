@@ -240,7 +240,8 @@ inline bool Save(const Job& job, uint64_t id, const std::filesystem::path& direc
         }
       } access{plane.readback.Get()};
       image.update(HdrPlaneMeasurement(static_cast<const uint8_t*>(pixels) + plane.layout.Offset, shape, space,
-                                       job.hdr_frame.model.paper_white_nits, external_space));
+                                       job.hdr_frame.model.paper_white_nits, external_space,
+                                       i == 0 ? job.hdr_frame.model.input_sdr_transfer : 0u));
       if (image["stats"].is_null()) return false;
     }
   }

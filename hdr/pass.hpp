@@ -129,7 +129,7 @@ class PassDx12 {
   HRESULT Record(const temporal_backend::VideoFrameDx12& frame, const PassSettings& settings,
                  ID3D12Resource* auxiliary = nullptr) noexcept {
     if (!frame.queue || !frame.commands || !frame.input || !frame.output || frame.input == frame.output
-        || frame.slot >= SLOT_COUNT || settings.mode > 7 || (queue_ && queue_ != frame.queue)) return E_INVALIDARG;
+        || frame.slot >= SLOT_COUNT || settings.mode > 8 || (queue_ && queue_ != frame.queue)) return E_INVALIDARG;
     const bool hans = settings.mode == 2;
     const bool external = settings.mode == 3 || settings.mode == 4;
     if (external && (!auxiliary || auxiliary == frame.input || auxiliary == frame.output)) return E_INVALIDARG;
@@ -155,6 +155,7 @@ class PassDx12 {
     }
     if ((source.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
         || !(target.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) return DXGI_ERROR_UNSUPPORTED;
+    if (settings.mode == 8 && target.Format != DXGI_FORMAT_R10G10B10A2_UNORM) return E_INVALIDARG;
     if (settings.mode != 7
         && !((settings.output == 1 && target.Format == DXGI_FORMAT_R10G10B10A2_UNORM)
              || (settings.output == 2 && target.Format == DXGI_FORMAT_R16G16B16A16_FLOAT))) return E_INVALIDARG;

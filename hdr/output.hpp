@@ -84,12 +84,12 @@ inline void ObserveUnwrappedGameSource(uintptr_t source, uint64_t generation,
   const bool scrgb = space == reshade::api::color_space::scrgb && format == DXGI_FORMAT_R16G16B16A16_FLOAT;
   const uint32_t encoding = pq ? static_cast<uint32_t>(hdr::Encoding::HDR10)
                             : scrgb ? static_cast<uint32_t>(hdr::Encoding::SCRGB) : 0u;
-  auto state = encoding ? hdr::State::NATIVE : hdr::State::NOT_ATTACHED;
+  auto state = scrgb ? hdr::State::PRESERVED : encoding ? hdr::State::NATIVE : hdr::State::NOT_ATTACHED;
   const auto observed_space = space == reshade::api::color_space::hdr10_pq ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
       : space == reshade::api::color_space::scrgb ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
       : space == reshade::api::color_space::srgb ? DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 : DXGI_COLOR_SPACE_CUSTOM;
   const auto input_encoding = static_cast<uint32_t>(ObservedInputEncoding(format, observed_space));
-  auto reason = encoding ? "native_game_hdr_input"
+  auto reason = scrgb ? "native_game_color_unconfirmed" : encoding ? "native_game_hdr_input"
       : input_encoding == static_cast<uint32_t>(hdr::Encoding::SDR) ? "native_game_sdr_unattached" : "native_game_color_unconfirmed";
   // Passive source diagnostics must not erase a failed HDR startup or an
   // inactive Windows HDR decision while the same native chain is observed.
@@ -98,6 +98,12 @@ inline void ObserveUnwrappedGameSource(uintptr_t source, uint64_t generation,
     state = status.latest.state;
     reason = status.latest.reason;
   }
+  // UI may be drawn before this frame's final effect callback. Preserve the
+  // previous completed receipt until FinishPresent decides the next frame.
+  if (status.unwrapped_source == source && status.unwrapped_generation == generation
+      && status.latest.state == hdr::State::EXTERNAL && status.latest.output == encoding
+      && status.latest.input_format == static_cast<uint32_t>(format) && status.latest.width == width
+      && status.latest.height == height) return;
   if (status.unwrapped_source == source && status.unwrapped_generation == generation
       && status.latest.state == state && status.latest.output == encoding
       && status.latest.output_format == (encoding ? static_cast<uint32_t>(format) : 0u) && status.latest.width == width
@@ -110,7 +116,8 @@ inline void ObserveUnwrappedGameSource(uintptr_t source, uint64_t generation,
                    .width = width, .height = height, .reason = reason,
                    .output_format = encoding ? static_cast<uint32_t>(format) : 0u,
                    .input_encoding = input_encoding, .input_format = static_cast<uint32_t>(format),
-                   .input_color_space = static_cast<uint32_t>(observed_space)};
+                   .input_color_space = static_cast<uint32_t>(observed_space),
+                   .input_sdr_transfer = input_encoding == static_cast<uint32_t>(hdr::Encoding::SDR) ? 1u : 0u};
 }
 
 inline void ForgetUnwrappedGameSource(uintptr_t source) noexcept {
@@ -201,6 +208,17 @@ class Output final : public temporal_backend::HdrOutputDx12 {
     if (external == hdr::external::Encoding::PQ) source_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
     if (external == hdr::external::Encoding::SCRGB) source_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
     const bool shader_hdr = (external == hdr::external::Encoding::PQ || external == hdr::external::Encoding::SCRGB);
+    const bool effect_sdr = hdr::external::IsSdr(external);
+    if (effect_sdr) {
+      // RenoFX final SDR transfer is explicit even on an upgraded FP16 target.
+      source_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+      switch (external) {
+        case hdr::external::Encoding::LINEAR_SDR: shader.flags = 1; break;
+        case hdr::external::Encoding::GAMMA22: shader.flags = 2; break;
+        case hdr::external::Encoding::BT1886: shader.flags = 4; break;
+        default: break;
+      }
+    }
     // A shader receipt can explicitly establish PQ on an 8-bit effect target;
     // the game's color-space declaration alone cannot establish that case.
     auto source_encoding = NativeEncoding(input.Format, source_space);
@@ -210,8 +228,12 @@ class Output final : public temporal_backend::HdrOutputDx12 {
     }
     latest_.input_format = static_cast<uint32_t>(input.Format);
     latest_.input_color_space = static_cast<uint32_t>(source_space);
-    const bool sdr_source = EncodedSdr(input.Format, source_space);
-    latest_.input_encoding = static_cast<uint32_t>(sdr_source ? hdr::Encoding::SDR : source_encoding);
+    const bool sdr_source = external != hdr::external::Encoding::UNCONFIRMED
+        && (EncodedSdr(input.Format, source_space)
+            || (effect_sdr && input.Format == DXGI_FORMAT_R16G16B16A16_FLOAT));
+    latest_.input_encoding = external == hdr::external::Encoding::UNCONFIRMED ? 0u
+        : static_cast<uint32_t>(sdr_source ? hdr::Encoding::SDR : source_encoding);
+    latest_.input_sdr_transfer = !sdr_source ? 0u : shader.flags == 1 ? 2u : shader.flags == 2 ? 3u : shader.flags == 4 ? 4u : 1u;
     if (source_encoding == hdr::Encoding::UNKNOWN && !sdr_source) {
       latest_.state = State::FAILED;
       latest_.reason = "hdr_source_color_unconfirmed";
@@ -227,8 +249,10 @@ class Output final : public temporal_backend::HdrOutputDx12 {
       latest_.internal_format = static_cast<uint32_t>(input.Format);
       // A game or add-on can enable HDR after the initial SDR swap chain.
       // Do not change its tone curve, luminance, saturation or reference white.
-      latest_.state = shader_hdr ? State::EXTERNAL : State::NATIVE;
-      latest_.reason = shader_hdr ? "external_hdr_effect" : "hdr_input";
+      const bool unconfirmed = !shader_hdr && (source_encoding == hdr::Encoding::SCRGB
+          || external == hdr::external::Encoding::UNCONFIRMED);
+      latest_.state = shader_hdr ? State::EXTERNAL : unconfirmed ? State::PRESERVED : State::NATIVE;
+      latest_.reason = shader_hdr ? "external_hdr_effect" : unconfirmed ? "hdr_source_color_unconfirmed" : "hdr_input";
       shader.mode = (source_space == target_.color_space ? 7u
                      : source_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? 5u : 6u);
     } else if (latest_.display.monitor && !latest_.display.hdr_active) {
@@ -266,8 +290,34 @@ class Output final : public temporal_backend::HdrOutputDx12 {
             neural_bytes_ = device_->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
           }
         }
+        auto* neural_input = frame.input;
+        if (status.result == Result::READY && (shader.flags != 0 || input.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)) {
+          // The producer has established relative SDR, but the SDK only
+          // consumes encoded normalized RGB. Use one queue-owned 10-bit
+          // canonical SDR surface; never relabel linear FP16 as HDR or sRGB.
+          if (!truehdr_input_) {
+            const auto hr = temporal_backend::AllocateVideoColor(device_.Get(), {latest_.width, latest_.height},
+                DXGI_FORMAT_R10G10B10A2_UNORM, &truehdr_input_, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+            if (FAILED(hr)) {
+              status = {.hresult = hr, .reason = "truehdr_input_texture"};
+            } else {
+              const auto desc = truehdr_input_->GetDesc();
+              truehdr_input_bytes_ = device_->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+            }
+          }
+          if (status.result == Result::READY) {
+            auto normalized = frame;
+            normalized.output = truehdr_input_.Get();
+            const auto hr = truehdr_input_pass_.Record(normalized, {.mode = 8, .output = 1, .flags = shader.flags});
+            if (FAILED(hr)) {
+              status = {.hresult = hr, .reason = "truehdr_input_transfer"};
+            } else {
+              neural_input = truehdr_input_.Get();
+            }
+          }
+        }
         if (status.result == Result::READY) {
-          status = neural_.Record(frame.commands, frame.input, neural_output_.Get(),
+          status = neural_.Record(frame.commands, neural_input, neural_output_.Get(),
               hdr::truehdr::Settings::FromPaperWhite(settings.contrast, settings.saturation,
                                                      settings.paper_white_nits, settings.peak_nits));
         }
@@ -296,13 +346,14 @@ class Output final : public temporal_backend::HdrOutputDx12 {
     }
     latest_.shader_mode = shader.mode;
     latest_.backend = (shader.mode <= 3 ? shader.mode : 0u);
-    latest_.scratch_bytes = pass_.ScratchBytes() + neural_bytes_;
+    latest_.scratch_bytes = pass_.ScratchBytes() + neural_bytes_ + truehdr_input_bytes_;
     const bool changed = latest_.state != prior.state || latest_.shader_mode != prior.shader_mode
                          || latest_.width != prior.width || latest_.height != prior.height || settings != settings_
                          || latest_.display != prior.display || latest_.peak_source != prior.peak_source
                          || latest_.internal_encoding != prior.internal_encoding || latest_.internal_format != prior.internal_format
                          || latest_.input_encoding != prior.input_encoding || latest_.input_format != prior.input_format
-                         || latest_.input_color_space != prior.input_color_space;
+                         || latest_.input_color_space != prior.input_color_space
+                         || latest_.input_sdr_transfer != prior.input_sdr_transfer;
     if (changed) {
       ++generation_;
       latest_.accepted = 0;
@@ -320,7 +371,7 @@ class Output final : public temporal_backend::HdrOutputDx12 {
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     video_capture::Record(this, frame, api_, latest_, target_,
-                          shader_hdr ? std::optional{source_space} : std::nullopt);
+                          shader_hdr || effect_sdr ? std::optional{source_space} : std::nullopt);
 #endif
     return result;
   }
@@ -363,6 +414,9 @@ class Output final : public temporal_backend::HdrOutputDx12 {
 #endif
     brightness_.Invalidate();
     pass_.RetireBuffers();
+    truehdr_input_pass_.RetireBuffers();
+    truehdr_input_.Reset();
+    truehdr_input_bytes_ = 0;
     neural_output_.Reset();
     neural_bytes_ = 0;
     timer_ = {};
@@ -372,6 +426,7 @@ class Output final : public temporal_backend::HdrOutputDx12 {
     latest_.accepted = 0;
     latest_.input_encoding = latest_.input_format = 0;
     latest_.input_color_space = UINT32_MAX;
+    latest_.input_sdr_transfer = 0;
     latest_.internal_encoding = latest_.internal_format = 0;
     latest_.state = State::NOT_ATTACHED;
     latest_.reason = "not_attached";
@@ -413,7 +468,7 @@ class Output final : public temporal_backend::HdrOutputDx12 {
       }
       message << " internal_encoding=" << latest_.internal_encoding << " internal_format=" << latest_.internal_format
               << " input_encoding=" << latest_.input_encoding << " input_format=" << latest_.input_format
-              << " input_space=" << latest_.input_color_space;
+              << " input_space=" << latest_.input_color_space << " input_sdr_transfer=" << latest_.input_sdr_transfer;
       Log(reshade::log::level::info, message.str());
     });
   }
@@ -432,7 +487,9 @@ class Output final : public temporal_backend::HdrOutputDx12 {
   std::shared_ptr<native_dlaa::SessionDx12> bridge_session_;
   hdr::truehdr::StreamDx12 neural_;
   ComPtr<ID3D12Resource> neural_output_;
-  uint64_t neural_bytes_ = 0;
+  hdr::PassDx12 truehdr_input_pass_;
+  ComPtr<ID3D12Resource> truehdr_input_;
+  uint64_t neural_bytes_ = 0, truehdr_input_bytes_ = 0;
   uint64_t generation_ = 0, accepted_generation_ = 0, logged_generation_ = 0;
   State logged_state_ = State::NOT_ATTACHED;
   bool submitted_ = false;
@@ -449,7 +506,8 @@ inline ComPtr<Output> MakeOutput(ID3D12CommandQueue* queue, sr::Api api, HWND wi
                                  hdr::OutputPolicy policy, IDXGIOutput* restrict_output = nullptr) noexcept {
   if (!hdr::Requested()) return {};
   if (NativeEncoding(application_format, application_space) != hdr::Encoding::UNKNOWN) {
-    Declined(hdr::State::NATIVE, "hdr_input");
+    Declined(application_format == DXGI_FORMAT_R16G16B16A16_FLOAT ? hdr::State::PRESERVED : hdr::State::NATIVE,
+             application_format == DXGI_FORMAT_R16G16B16A16_FLOAT ? "native_game_color_unconfirmed" : "hdr_input");
     return {};
   }
   if (application_space != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709

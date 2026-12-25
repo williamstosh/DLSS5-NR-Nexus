@@ -88,7 +88,7 @@ inline Settings ReadSettings(const DisplayBrightness& display = {}) noexcept {
   };
 }
 
-enum class State : uint8_t { NOT_ATTACHED, NO_HDR_DISPLAY, NATIVE, EXTERNAL, PREPARING, ACTIVE, FALLBACK, FAILED, OFF };
+enum class State : uint8_t { NOT_ATTACHED, NO_HDR_DISPLAY, NATIVE, EXTERNAL, PREPARING, ACTIVE, FALLBACK, FAILED, OFF, PRESERVED };
 
 struct Status {
   State state = State::NOT_ATTACHED;
@@ -107,6 +107,8 @@ struct Status {
   uint32_t internal_encoding = 0, internal_format = 0, output_format = 0;
   // Actual sampled/observed source, not an assumed encoding from bit depth.
   uint32_t input_encoding = 0, input_format = 0, input_color_space = UINT32_MAX;
+  // 0 unknown/not SDR, 1 sRGB, 2 linear, 3 gamma 2.2, 4 BT.1886 (zero black).
+  uint32_t input_sdr_transfer = 0;
 };
 
 struct OutputStatus {

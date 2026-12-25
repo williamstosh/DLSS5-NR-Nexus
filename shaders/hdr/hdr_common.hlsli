@@ -21,5 +21,8 @@ cbuffer Hdr : register(b0) {
 
 float3 LinearSdr(float3 source) {
   // An sRGB SRV has already decoded the samples in the texture unit.
-  return (Flags & 1u) != 0 ? saturate(source) : SrgbDecode(source);
+  if ((Flags & 1u) != 0) return saturate(source);
+  if ((Flags & 2u) != 0) return pow(saturate(source), 2.2);
+  if ((Flags & 4u) != 0) return pow(saturate(source), 2.4);
+  return SrgbDecode(source);
 }

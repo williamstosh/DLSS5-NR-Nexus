@@ -13,6 +13,7 @@ static const uint TRUEHDR_PQ = 4;
 static const uint PQ_TO_SCRGB = 5;
 static const uint SCRGB_TO_PQ = 6;
 static const uint COPY_COLOR = 7;
+static const uint SDR_TO_MODEL = 8;
 static const uint OUTPUT_PQ = 1;
 
 // RenoFX Yf expressed as a single, white-normalized BT.709 dot product.
@@ -20,7 +21,7 @@ static const float3 YF = 0.68990272 * float3(0.2896057766, 0.6972466442, 0.07637
                        + 0.34832189 * float3(0.0901837576, 0.7073490257, 0.1122031464);
 static const float3 YF_NORMALIZED = YF / (YF.r + YF.g + YF.b);
 
-float3 QuantizePq10(float3 encoded) {
+float3 QuantizeRgb10(float3 encoded) {
   // Render-target conversion differs by sub-code amounts across devices.
   // Choose the intended 10-bit code explicitly before writing the UNORM target.
   return round(saturate(encoded) * 1023.0) * (1.0 / 1023.0);
@@ -44,9 +45,12 @@ float4 main(float4 position : SV_Position) : SV_Target {
   const float4 source = Source.Load(int3(pixel, 0));
   if (Mode == COPY_COLOR) return source;
   if (Mode == PQ_TO_SCRGB) return float4(Bt2020ToBt709(PQToLinear(source.rgb)) * 125.0, source.a);
-  if (Mode == SCRGB_TO_PQ) return float4(QuantizePq10(LinearToPQ(Bt709ToBt2020(source.rgb) / 125.0)), source.a);
+  if (Mode == SCRGB_TO_PQ) return float4(QuantizeRgb10(LinearToPQ(Bt709ToBt2020(source.rgb) / 125.0)), source.a);
 
   const float3 sdr = LinearSdr(source.rgb);
+  // NGX TrueHDR expects encoded SDR in a normalized 8/10-bit surface.
+  // The fresh 10-bit resource retains reference-relative SDR, not HDR PQ.
+  if (Mode == SDR_TO_MODEL) return float4(QuantizeRgb10(SrgbEncode(sdr)), source.a);
   const float3 reference = sdr * PaperWhiteNits;
   float3 nits = reference;
   if (Mode != REFERENCE_WHITE) {
@@ -139,7 +143,7 @@ float4 main(float4 position : SV_Position) : SV_Target {
     // Keep the sub-code dither fixed in screen space across frame repeats.
     const float dither = all(wide <= 0.0) ? 0.0
         : frac(dot(position.xy, float2(0.754877666, 0.569840296))) - 0.5;
-    return float4(QuantizePq10(LinearToPQ(wide / 10000.0) + dither / 1023.0), source.a);
+    return float4(QuantizeRgb10(LinearToPQ(wide / 10000.0) + dither / 1023.0), source.a);
   }
   return float4(Bt2020ToBt709(wide) / 80.0, source.a);
 }

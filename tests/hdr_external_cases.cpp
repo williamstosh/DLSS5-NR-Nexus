@@ -15,7 +15,7 @@ int main() {
   static_assert(Resolve(Effect::RENOFX, Surface::UNORM10, 5) == Encoding::PQ);
   static_assert(Resolve(Effect::RENOFX, Surface::FLOAT16, 6) == Encoding::SCRGB);
   static_assert(Resolve(Effect::RENOFX, Surface::UNORM8, 6) == Encoding::NONE);
-  static_assert(Resolve(Effect::RENOFX, Surface::UNORM8, 3) == Encoding::SDR);
+  static_assert(Resolve(Effect::RENOFX, Surface::UNORM8, 3) == Encoding::GAMMA22);
   static_assert(Resolve(Effect::RENOFX, Surface::UNORM10, 0) == Encoding::NONE);
   static_assert(Resolve(Effect::RENOFX, Surface::UNORM10, 5, true) == Encoding::NONE);
   static_assert(Resolve(Effect::RENOFX_OUTPUT, Surface::UNORM10, 5, true) == Encoding::PQ);
@@ -30,6 +30,19 @@ int main() {
   static_assert(Resolve(Effect::LILIUM, Surface::FLOAT16, 2) == Encoding::SCRGB);
   static_assert(Resolve(Effect::LILIUM, Surface::FLOAT16, 254) == Encoding::NONE);
 
+  static_assert(Resolve(Effect::RENOFX, Surface::FLOAT16, 1) == Encoding::LINEAR_SDR);
+  static_assert(Resolve(Effect::RENOFX, Surface::FLOAT16, 2) == Encoding::SDR);
+  static_assert(Resolve(Effect::RENOFX, Surface::FLOAT16, 4) == Encoding::BT1886);
+  static_assert(Identify("RenoFXHDRtoSDRCompatibilitySandwich.fx", "RenoFXHDRtoSDR") == Effect::SANDWICH_BEFORE);
+  static_assert(Identify("RenoFXHDRtoSDRCompatibilitySandwich.fx", "RenoFXSDRtoHDR") == Effect::SANDWICH_AFTER);
+  Receipt sandwich{.encoding = Encoding::SCRGB};
+  Apply(&sandwich, Effect::SANDWICH_BEFORE, Encoding::SCRGB);
+  Apply(&sandwich, Effect::RENOFX, Encoding::SDR);
+  assert(sandwich.encoding == Encoding::UNCONFIRMED);
+  Apply(&sandwich, Effect::SANDWICH_AFTER, Encoding::SCRGB);
+  assert(sandwich.encoding == Encoding::SCRGB);
+  Apply(&sandwich, Effect::SANDWICH_AFTER, Encoding::SCRGB);
+  assert(sandwich.encoding == Encoding::UNCONFIRMED);
   int first{}, second{};
   const Source a{&first, 11}, b{&second, 11}, c{&first, 12};
   auto* runtime = reinterpret_cast<reshade::api::effect_runtime*>(&first);

@@ -80,7 +80,7 @@ inline void Run(d3d12_test::Gpu* gpu) {
     backend::VideoFrameDx12 frame{.queue = gpu->queue.Get(), .commands = gpu->list.Get(),
                                   .input = source.Get(), .output = color.Get(), .buffer_generation = 1};
     auto readback = gpu->CreateTextureTransfer(color.Get());
-    const auto render = [&](hdr::Backend requested, hdr::State state, uint32_t mode) {
+    const auto render = [&](hdr::Backend requested, hdr::State state, uint32_t mode, bool effect_sdr = false) {
       hdr::backend = static_cast<uint32_t>(requested);
       ++frame.application_attempt;
       backend::HdrEdit edit;
@@ -105,7 +105,7 @@ inline void Run(d3d12_test::Gpu* gpu) {
                 && status.internal_format == handoff_format && status.output_format == target.format
                 && status.input_encoding == (mode <= 3 ? static_cast<uint32_t>(Encoding::SDR) : handoff_encoding)
                 && status.input_format == frame.input->GetDesc().Format
-                && status.input_color_space == static_cast<uint32_t>(frame.color_space),
+                && status.input_color_space == static_cast<uint32_t>(effect_sdr ? DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 : frame.color_space),
             "only accepted input, HDR output and its actual handoff are reported once");
       return gpu->ReadTexture(readback);
     };
@@ -132,7 +132,7 @@ inline void Run(d3d12_test::Gpu* gpu) {
     backend::CopyVideoColor(gpu->list.Get(), color.Get(), native.Get());
     frame.input = native.Get();
     frame.color_space = target.color_space;
-    Check(render(hdr::Backend::RENOFX, hdr::State::NATIVE, 7) == boost, "native HDR survives unchanged");
+    Check(render(hdr::Backend::RENOFX, (pq ? hdr::State::NATIVE : hdr::State::PRESERVED), 7) == boost, "native HDR survives unchanged");
     // A genuine differently encoded HDR source must retain its linear/PQ
     // handoff, with exactly the required transport conversion at the target.
     const auto other = hdr_output::TargetFor(pq ? Encoding::SCRGB : Encoding::HDR10);
@@ -153,12 +153,69 @@ inline void Run(d3d12_test::Gpu* gpu) {
     gpu->Transition(other_texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
     frame.input = other_texture.Get();
     frame.color_space = other.color_space;
-    const auto transported = render(hdr::Backend::HANS, hdr::State::NATIVE, pq ? 6u : 5u);
+    const auto transported = render(hdr::Backend::HANS, (pq ? hdr::State::PRESERVED : hdr::State::NATIVE), pq ? 6u : 5u);
     if (pq) {
       Check(code(transported) >= 768 && code(transported) <= 770, "linear HDR handoff is encoded to PQ without tone expansion");
     } else {
       Check(std::abs(XMConvertHalfToFloat(code(transported)) * 80.f - 1000.f) < 10.f, "PQ HDR handoff is decoded to FP16 without tone expansion");
     }
+    // FP16 can carry normalized SDR rather than absolute scRGB. A completed
+    // effect receipt identifies the real transfer independently of the carrier.
+    auto upgraded = gpu->Texture(8, 8, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    auto upgraded_upload = gpu->CreateTextureTransfer(upgraded.Get());
+    const uint64_t m = XMConvertFloatToHalf(.5f);
+    std::array<uint64_t, 64> midgray;
+    midgray.fill(m | m << 16 | m << 32 | uint64_t{XMConvertFloatToHalf(1.f)} << 48);
+    gpu->Transition(upgraded.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    gpu->UploadTexture(upgraded.Get(), upgraded_upload, reinterpret_cast<const uint8_t*>(midgray.data()), sizeof(midgray), upgraded_upload.row_bytes);
+    gpu->Transition(upgraded.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    frame.input = upgraded.Get();
+    frame.application_color = upgraded.Get();
+    frame.color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+    namespace ext = addon::hdr::external;
+    const auto receipt = [&](ext::Encoding encoding) {
+      ext::observations.frames.emplace(reinterpret_cast<reshade::api::effect_runtime*>(&frame),
+          ext::Receipt{.source = {nullptr, reinterpret_cast<uint64_t>(frame.application_color)}, .encoding = encoding, .complete = true});
+    };
+    const auto absolute_nits = [&](const auto& image) {
+      const auto sample = code(image);
+      if (!pq) return XMConvertHalfToFloat(sample) * 80.f;
+      const auto k = std::pow(sample / 1023.f, 1.f / 78.84375f);
+      return 10000.f * std::pow((std::max)(k - .8359375f, 0.f) / (18.8515625f - 18.6875f * k), 1.f / .1593017578125f);
+    };
+    const ext::Encoding transfers[]{ext::Encoding::SDR, ext::Encoding::LINEAR_SDR, ext::Encoding::GAMMA22, ext::Encoding::BT1886};
+    const float expected[]{203.f * .21404114f, 101.5f, 203.f * std::pow(.5f, 2.2f), 203.f * std::pow(.5f, 2.4f)};
+    for (uint32_t i = 0; i < std::size(transfers); ++i) {
+      receipt(transfers[i]);
+      const auto image = render(hdr::Backend::OFF, hdr::State::OFF, 0, true);
+      Check(std::abs(absolute_nits(image) - expected[i]) < 1.2f && hdr::Snapshot().input_sdr_transfer == i + 1,
+            "explicit final FP16 SDR transfer maps its own half code to the correct paper white");
+    }
+    hdr::PassDx12 canonical;
+    ComPtr<ID3D12Resource> model_texture;
+    Check(backend::AllocateVideoColor(gpu->device.Get(), {8, 8}, DXGI_FORMAT_R10G10B10A2_UNORM, &model_texture,
+                                      D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == S_OK, "TrueHDR canonical SDR target");
+    auto model_frame = frame;
+    model_frame.output = model_texture.Get();
+    auto model_readback = gpu->CreateTextureTransfer(model_texture.Get());
+    Check(canonical.Record(model_frame, {.mode = 8, .output = 1, .flags = 1}) == S_OK,
+          "TrueHDR normalizes FP16 relative SDR into a real encoded RGB10 resource");
+    gpu->Transition(model_texture.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu->RecordTextureReadback(model_texture.Get(), model_readback);
+    gpu->Transition(model_texture.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    gpu->Submit();
+    const auto model_bytes = gpu->ReadTexture(model_readback);
+    uint32_t model_sample = 0;
+    std::memcpy(&model_sample, model_bytes.data(), sizeof(model_sample));
+    Check((model_sample & 1023u) >= 751 && (model_sample & 1023u) <= 753,
+          "0.5 linear SDR encodes to sRGB 752/1023, not PQ or linear code 512");
+    receipt(ext::Encoding::LINEAR_SDR);
+    const auto hans_float = render(hdr::Backend::HANS, hdr::State::ACTIVE, 2, true);
+    receipt(ext::Encoding::LINEAR_SDR);
+    const auto truehdr_float = render(hdr::Backend::TRUEHDR, hdr::State::FALLBACK, 1, true);
+    Check(absolute_nits(hans_float) > 101.5f && absolute_nits(truehdr_float) > 101.5f,
+          "known linear SDR reaches HAnS; unavailable TrueHDR SDK on WARP uses a transfer-correct fallback");
+    frame.application_color = nullptr;
     hdr_output::ObserveUnwrappedGameSource(3, 2, reshade::api::color_space::hdr10_pq,
                                            DXGI_FORMAT_R10G10B10A2_UNORM, 3840, 2160);
     Check(hdr::Snapshot().accepted == 1 && hdr::Snapshot().output == encoding,
@@ -201,7 +258,7 @@ inline void Run(d3d12_test::Gpu* gpu) {
   hdr_output::ObserveUnwrappedGameSource(2, 3, reshade::api::color_space::scrgb,
                                          DXGI_FORMAT_R16G16B16A16_FLOAT, 1920, 1080);
   hdr_output::ForgetUnwrappedGameSource(1);
-  Check(hdr::Snapshot().state == hdr::State::NATIVE && hdr::Snapshot().output == 2
+  Check(hdr::Snapshot().state == hdr::State::PRESERVED && hdr::Snapshot().output == 2
       && hdr::Snapshot().input_encoding == 2 && hdr::Snapshot().input_format == DXGI_FORMAT_R16G16B16A16_FLOAT
       && hdr::Snapshot().internal_encoding == 0,
         "destroying another swapchain preserves the current declared native source");

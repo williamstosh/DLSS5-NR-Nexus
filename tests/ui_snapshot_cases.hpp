@@ -1736,6 +1736,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(shows_temporal_text(ui::Tr("HDR input detected. Conversion skipped."))
                 && shows_temporal_text(ui::Tr("scRGB")) && !shows_temporal_text(ui::Tr("HDR10")),
             "native HDR reports the received scRGB format");
+      publish({.state = hdr::State::PRESERVED, .output = 2});
+      check(shows_temporal_text(ui::Tr("Unconfirmed")) && shows_temporal_text(ui::Tr("scRGB"))
+                && !shows_temporal_text(ui::Tr("HDR input detected. Conversion skipped.")),
+            "a preserved FP16 carrier reports physical scRGB without confirming HDR content");
       publish({.state = hdr::State::EXTERNAL});
       check(shows_temporal_text(ui::Tr("Another HDR converter is active.")) && no_delivered_format(),
             "an external converter without a received format is not reported as HDR10 or scRGB");

@@ -38480,6 +38480,7 @@ inline void DrawHdrOutput(const ui::PanelText& text) {
     case State::NOT_ATTACHED: notice = "Restart the game to enable HDR conversion."; break;
     case State::NO_HDR_DISPLAY: notice = "Turn on HDR in Windows, then restart the game."; break;
     case State::NATIVE: notice = "HDR input detected. Conversion skipped."; break;
+    case State::PRESERVED: notice = "Unconfirmed"; break;
     case State::EXTERNAL: notice = "Another HDR converter is active."; break;
     case State::PREPARING: notice = "Preparing TrueHDR. Using RenoFX for now."; break;
     case State::FALLBACK: notice = "The selected mode is unavailable. Using RenoFX."; break;
@@ -38495,7 +38496,7 @@ inline void DrawHdrOutput(const ui::PanelText& text) {
     if (status.gpu_ms >= 0.f) {
       ui::ItemTooltip("%ux%u · GPU %.2f ms", status.width, status.height, status.gpu_ms);
     }
-  } else if (has_format && (status.state == State::NATIVE || status.state == State::EXTERNAL)) {
+  } else if (has_format && (status.state == State::NATIVE || status.state == State::EXTERNAL || status.state == State::PRESERVED)) {
     ImGui::TextUnformatted(text.Tr(kHdrOutputs[status.output - 1]));
   } else if (!notice) {
     notice = "Unconfirmed";
@@ -42408,7 +42409,7 @@ inline const char* HdrSignalTextureName(uint32_t format) noexcept {
 
 inline void DrawHdrSignalDiagnostics(const hdr::Status& signal) {
   const bool observed_output = signal.output && (signal.accepted || signal.state == hdr::State::NATIVE
-                                                  || signal.state == hdr::State::EXTERNAL);
+                                                  || signal.state == hdr::State::EXTERNAL || signal.state == hdr::State::PRESERVED);
   if (!hdr::Requested() && !signal.input_format && !observed_output) return;
 
   ui::RowLabel("HDR signal path");
