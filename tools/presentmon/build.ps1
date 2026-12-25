@@ -15,6 +15,47 @@ try {
   [IO.Directory]::CreateDirectory($work) | Out-Null
   $env:TEMP = $env:TMP = $env:TMPDIR = $work
   $env:VSCMD_SKIP_SENDTELEMETRY = '1'
+  # The collector has an independent build identity. Reuse a released binary only
+  # when the complete local compiler-input set matches its pinned source recipe.
+  $reuseLockPath = Join-Path $PSScriptRoot 'released-collector.lock.json'
+  if (-not $VerifyWriterMatch -and -not $PSBoundParameters.ContainsKey('SourceCache') -and (Test-Path -LiteralPath $reuseLockPath)) {
+    $reuse = Get-Content -Raw -LiteralPath $reuseLockPath | ConvertFrom-Json -AsHashtable
+    $inputs = @('build.ps1', 'upstream.lock.json', 'standalone.patch', '.gitattributes')
+    $inputs += @(Get-ChildItem -LiteralPath $PSScriptRoot -File | Where-Object { $_.Extension -in '.cpp', '.hpp' -and $_.Name -notlike 'test-*' } | ForEach-Object Name)
+    $unchanged = $inputs.Count -eq $reuse.inputs.Count
+    foreach ($name in $inputs) {
+      $relative = "tools/presentmon/$name"
+      $blob = & git -C $repo hash-object "--path=$relative" (Join-Path $PSScriptRoot $name)
+      if ($LASTEXITCODE -ne 0 -or $blob -cne $reuse.inputs[$name]) { $unchanged = $false; break }
+    }
+    if ($unchanged) {
+      $cacheDir = Join-Path $scratch "released-$($reuse.collectorSha256)"
+      [IO.Directory]::CreateDirectory($cacheDir) | Out-Null
+      $cached = Join-Path $cacheDir 'nexus-presentmon.exe'
+      if (-not (Test-Path -LiteralPath $cached) -or (Get-FileHash -LiteralPath $cached).Hash -ine $reuse.collectorSha256) {
+        $archive = Join-Path $work 'released-core.zip'
+        Invoke-WebRequest -Uri $reuse.archiveUrl -OutFile $archive -MaximumRetryCount 2
+        if ((Get-FileHash -LiteralPath $archive).Hash -ine $reuse.archiveSha256) { throw 'Released collector archive hash mismatch' }
+        $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+        try {
+          $entry = $zip.GetEntry('NR-Nexus/monitor/nexus-presentmon.exe')
+          if ($null -eq $entry) { throw 'Released collector missing from archive' }
+          $staged = Join-Path $work 'released-collector.exe'
+          [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $staged, $false)
+          if ((Get-FileHash -LiteralPath $staged).Hash -ine $reuse.collectorSha256) { throw 'Released collector hash mismatch' }
+          [IO.File]::Move($staged, $cached, $true)
+        } finally { $zip.Dispose() }
+      }
+      [IO.Directory]::CreateDirectory($output) | Out-Null
+      [IO.File]::Copy($cached, (Join-Path $output 'nexus-presentmon.exe'), $true)
+      Write-Host "Reused released PresentMon collector $($reuse.release): $($reuse.collectorSha256)"
+      Get-Item -LiteralPath (Join-Path $output 'nexus-presentmon.exe')
+      $target = (Resolve-Path -LiteralPath $work).Path
+      if ([IO.Path]::GetDirectoryName($target) -ne $scratch -or [IO.Path]::GetFileName($target) -notmatch '^[0-9a-f]{32}$') { throw 'Unexpected scratch directory during cleanup' }
+      Remove-Item -LiteralPath $target -Recurse -Force
+      return
+    }
+  }
   $stage = Join-Path $work source
   foreach ($relative in $lock.files.Keys) {
     $file = Join-Path $cache $relative

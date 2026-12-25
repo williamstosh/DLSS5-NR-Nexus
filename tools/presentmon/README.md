@@ -13,7 +13,15 @@ From PowerShell 7 with Git and the x64 Visual C++ Build Tools:
 ./tools/presentmon/build.ps1 -OutputDirectory ./build/Release/NR-Nexus/monitor
 ~~~
 
-The builder fetches only files from the exact commit in `upstream.lock.json`,
+For the unchanged collector, `released-collector.lock.json` identifies the
+previous official binary by its source/build input hashes and archive/EXE
+SHA-256. Ordinary and DEV builds reuse that exact collector, including its
+published verification hash. If the inputs change, the builder compiles the
+collector normally. Refresh the released-collector lock after publishing a
+changed collector. An explicit `-SourceCache` or `-VerifyWriterMatch` requests
+an independent source build.
+
+The source builder fetches only files from the exact commit in `upstream.lock.json`,
 verifies each SHA-256 and patches a private staging copy. Supply `-SourceCache`
 for an already populated offline cache with that directory structure. The CRT
 is statically linked. Distribute the helper with the upstream license and

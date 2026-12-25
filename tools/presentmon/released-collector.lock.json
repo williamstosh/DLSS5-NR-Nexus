@@ -1,0 +1,20 @@
+{
+  "release": "v2.1.0",
+  "archiveUrl": "https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v2.1.0/RHI-Nexus-v2.1.0-core.zip",
+  "archiveSha256": "5CF13E0B0BCB2C396B47F006EAB6E388CCDC668F01BC2ADE0A2C50A4DB0FB7CE",
+  "collectorSha256": "083DDC5252CECFE8991A221CD44641FC4918B355EA1B868145B04E5A8DDB314E",
+  "inputs": {
+    ".gitattributes": "ff0a017e35bd809d8849789f2547feca6cb0f9ce",
+    "buffer_sink.hpp": "347f56efc7a03126cf1d9270145126b05cb1649f",
+    "build.ps1": "19d1df044e0b2d32acb6b663214cc6e7e72f8026",
+    "capture_evidence.hpp": "754512758f8003b2361d20115ef24c75dbc2e4fb",
+    "main.cpp": "f4f86f41524c5afd42d24ee86c7e53416ce5275b",
+    "marker_decode.hpp": "2e54e4919f0e801293f18287f305e33a728060f3",
+    "native_scan.hpp": "61d878c68414d4d186021d84f092c8d71942cd20",
+    "standalone_log.hpp": "3de9c09464cd6a37cdbbe4e195728a3292212dce",
+    "standalone.patch": "d91462114af997fb60b6e216c21fbdd7ca986696",
+    "upstream.lock.json": "7d42448bb8ff33e31e49a8186f9d2b220ff822cd",
+    "writer_decode.hpp": "22273ffe599f782aaf2537a80a8a154750fa403e",
+    "writer_match.hpp": "f509184bb20791b28dad30585f34f5832650bfc8"
+  }
+}
