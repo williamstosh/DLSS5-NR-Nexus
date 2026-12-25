@@ -4,7 +4,7 @@
 Runs the real VFG Performance worker transport on a selected physical GPU without launching a game.
 .DESCRIPTION
 Requires Visual Studio 2022 C++ Build Tools and a built or extracted Nexus Full package
-under this D-drive checkout. The actual test exercises seven frame groups (including
+under this checkout. The actual test exercises seven frame groups (including
 multiplier changes, reset and skipped phase), shared D3D12 fences, and pixel readback.
 The input runtimes are shared read-only with the owned test directory. A passing smoke
 confirms transport and sampled color channels, not game FPS, visual quality or pacing.
@@ -26,7 +26,6 @@ $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'vfg-portable-package.ps1')
 $runtime = Resolve-NexusProjectPath -Root $root -Path $RuntimeDirectory
 $output = Resolve-NexusProjectPath -Root $root -Path $OutputDirectory
-if ([IO.Path]::GetPathRoot($runtime) -ine 'D:\' -or [IO.Path]::GetPathRoot($output) -ine 'D:\') { throw 'VFG portable test requires D-drive project paths.' }
 # Match the protocol's model-specific targets. An explicit unsupported target
 # must not be silently replaced with 540 in a volunteer's report.
 $flowTargets = @{ 1=@(540,720,864,1080); 2=@(384,416,448,480,540) }
