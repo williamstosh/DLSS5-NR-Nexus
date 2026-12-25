@@ -38978,7 +38978,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   ToggleSetting(text, kSetIndependentFg, !game_input && external
       ? "Provide inputs to external FG" : "Enable frame generation",
       vfg_controls || vfg_mfg_requested ? kVfgHelp
-          : requested_dlss_model == panel::kDlssMfgFrayxelModel ? "Frayxel uses consecutive color frames. Restart the game to apply the algorithm."
+          : requested_dlss_model == panel::kDlssMfgFrayxelModel ? "Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm."
           : "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
       false, native_only ? panel::kNativeFgRequest : 1u,
       external ? std::nullopt : std::optional{fg_toggle_hotkey.load()});
@@ -39000,7 +39000,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
     ChoiceSetting(text, kSetFgInput, "FG input", std::span(names).first(count),
         RequestedVfgGenerator() ? kVfgHelp
-            : RequestedFrayxelGenerator() ? "Frayxel uses consecutive color frames. Restart the game to apply the algorithm."
+            : RequestedFrayxelGenerator() ? "Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm."
             : "Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.",
         {}, std::span(ids).first(count));
   }
@@ -39356,7 +39356,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     if (model == panel::kDlssMfgVfgModel) {
       draw_vfg_model(vfg_group);
     } else if (model == panel::kDlssMfgFrayxelModel) {
-      ChoiceSetting(text, kSetFrayxelQuality, "Frayxel quality", panel::kFrayxelQualityNames,
+      ChoiceSetting(text, kSetFrayxelQuality, "Frayxel-FG quality", panel::kFrayxelQualityNames,
           "The change takes effect after restarting the game.");
       if (frayxel_for_window && static_cast<uint32_t>(kSetFrayxelQuality.Displayed()) != frayxel_startup_quality.load()) {
         ImGui::TextWrapped("%s", ui::Tr("Restart required"));
@@ -42494,7 +42494,7 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
       else if (actual.dlss && (!variable || live->delivered == actual.dlss->multiplier)) {
         ImGui::TextWrapped("%s · %ux", panel::kDlssMfgModels.at(actual.dlss->model), actual.dlss->multiplier);
         if (actual.dlss->model == panel::kDlssMfgFrayxelModel) {
-          ui::RowLabel("Frayxel quality");
+          ui::RowLabel("Frayxel-FG quality");
           ImGui::TextUnformatted(ui::Tr(panel::kFrayxelQualityNames[frayxel_startup_quality.load(std::memory_order_acquire)]));
         }
       }
@@ -42513,7 +42513,7 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
         ImGui::TextWrapped("%s · %ux · Streamline", ui::Tr(panel::kDlssMfgModels.at(installed.model)),
                            vfg_group ? *actual.vfg_applied_multiplier : submitted.value_or(installed.multiplier));
         if (installed.model == panel::kDlssMfgFrayxelModel) {
-          ui::RowLabel("Frayxel quality");
+          ui::RowLabel("Frayxel-FG quality");
           ImGui::TextUnformatted(ui::Tr(panel::kFrayxelQualityNames[frayxel_startup_quality.load(std::memory_order_acquire)]));
         }
       } else if (base_only) {

@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <array>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <string_view>
@@ -15,6 +17,17 @@
 
 int main() {
   using namespace renodx::addons::dlss5::ui;
+  namespace fg = independent_fg_panel;
+  static_assert(fg::kDlssMfgFrayxelModel == 3u && fg::kDlssMfgVfgModel == 2u && fg::kDefaultDlssMfgModel == 1u);
+  static_assert(fg::kDlssMfgModelDisplayOrder == std::array{1u, 0u, 2u, 3u});
+  static_assert(fg::kAlgorithmDisplayOrder == std::array{fg::Algorithm::XESS, fg::Algorithm::VFG,
+                                                      fg::Algorithm::FRAYXEL, fg::Algorithm::DLSS, fg::Algorithm::FSR});
+  static_assert(std::string_view(fg::kDlssMfgModels[3]) == "Frayxel-FG"
+                && std::string_view(fg::kAlgorithmLabels[static_cast<size_t>(fg::Algorithm::FRAYXEL)]) == "Frayxel-FG");
+  static_assert(fg::PlayerAlgorithm(3u, 3u) == fg::Algorithm::FRAYXEL
+                && fg::PlayerAlgorithm(3u, 2u) == fg::Algorithm::VFG
+                && fg::PlayerAlgorithm(2u, 0u) == fg::Algorithm::VFG);
+  static_assert(std::string_view(fg::kFrayxelQualityKey) == "NRIndependentFGFrayxelQuality");
   static_assert(std::string_view(NR_NEXUS_DEBUG_NAME) == std::string_view(NR_NEXUS_NAME " (Debug)"));
   static_assert(std::string_view(NR_NEXUS_DESCRIPTION) == "DLSS Neural Rendering Add-on for RenoDX");
 #if defined(RENODX_DLSS5_DEBUG)
@@ -759,8 +772,14 @@ int main() {
         return 7;
       }
     }
-    for (const char* english : {"Frayxel", "Frayxel quality", "Standard", "Balanced", "Performance",
-                                "Frayxel uses consecutive color frames. Restart the game to apply the algorithm."}) {
+    if (std::string_view(Tr("Frayxel-FG")) != "Frayxel-FG"
+        || std::string_view(Tr("Frayxel-FG quality")).find("Frayxel-FG") == std::string_view::npos
+        || std::string_view(Tr("Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm.")).find("Frayxel-FG") == std::string_view::npos) {
+      std::fprintf(stderr, "Inconsistent Frayxel-FG display name: language=%s\n", kLanguages[language].code);
+      return 7;
+    }
+    for (const char* english : {"Frayxel-FG", "Frayxel-FG quality", "Standard", "Balanced", "Performance",
+                                "Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm."}) {
       if (!check_preset_translation(english)) return 7;
     }
     for (const char* english : runtime_strings) {
@@ -817,7 +836,7 @@ int main() {
           {"Recorded working sizes", "已记录工作分辨率", "已記錄工作分辨率"},
           {"Last recorded model work: %ux%u", "最近记录的模型工作分辨率：%ux%u", "最近記錄的模型工作分辨率：%ux%u"},
           {"Quality", "画质", "畫質"},
-          {"Frayxel quality", "Frayxel 画质", "Frayxel 畫質"},
+          {"Frayxel-FG quality", "Frayxel-FG 画质", "Frayxel-FG 畫質"},
           {"Standard", "标准", "標準"},
           {"Multi-Pass", "叠层", "疊層"},
           {"Advanced", "高级", "進階"},

@@ -13,9 +13,9 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kTr[] = {
     {"Standard", "Standart"},
-    {"Frayxel", "Frayxel"},
-    {"Frayxel quality", "Frayxel kalitesi"},
-    {"Frayxel uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel ardışık renk karelerini kullanır. Algoritmayı uygulamak için oyunu yeniden başlatın."},
+    {"Frayxel-FG", "Frayxel-FG"},
+    {"Frayxel-FG quality", "Frayxel-FG kalitesi"},
+    {"Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel-FG ardışık renk karelerini kullanır. Algoritmayı uygulamak için oyunu yeniden başlatın."},
     {"This driver profile is shared by %u executables.", "Bu sürücü profili %u yürütülebilir dosya tarafından paylaşılıyor."},
     {"Enabled", "Etkin"},
     {"Disabled", "Devre dışı"},

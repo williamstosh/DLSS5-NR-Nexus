@@ -8,7 +8,7 @@
 
 ### Features
 
-- Added Frayxel frame generation using NVIDIA Streamline: color-only input, Standard/Balanced/Performance profiles, fixed 2×–6× and native Dynamic MFG on compatible devices. The development build uses SDK 0.8.3, including direct processing of compatible typeless D3D12 color textures. RTX 20/30/40 hardware remains to be tested.
+- Added Frayxel-FG frame generation using NVIDIA Streamline: color-only input, Standard/Balanced/Performance profiles, fixed 2×–6× and native Dynamic MFG on compatible devices. The development build uses SDK 0.8.3, including direct processing of compatible typeless D3D12 color textures. RTX 20/30/40 hardware remains to be tested.
 
 
 - Added standalone SDR-to-HDR conversion for compatible games, with RenoFX, RenoFX + HAnS and NVIDIA TrueHDR, automatically negotiated HDR10/scRGB output, automatic or manual peak brightness, and reference-white/HUD controls. Off by default. TrueHDR packaging remains subject to redistribution review.
@@ -18,16 +18,16 @@
 - Added an explicit Diagnostics warning when the PresentMon collector is missing or unavailable; Neural Rendering and frame generation continue to work.
 - Fixed a D3D12 device-lifecycle deadlock causing a black screen at startup in Phantom Blade Zero ([#14](https://github.com/williamstosh/DLSS5-NR-Nexus/issues/14)).
 
-- Improved Frayxel protection for fixed and moving game interaction prompts during camera motion, and separated the Nexus/ReShade host overlay from scene interpolation when its actual independent layer is available.
+- Improved Frayxel-FG protection for fixed and moving game interaction prompts during camera motion, and separated the Nexus/ReShade host overlay from scene interpolation when its actual independent layer is available.
 - Fixed XeSS frame generation on native game inputs with padded motion/depth buffers or separate backbuffer and HUD-less color without a UI alpha layer.
 - The monitor identifies the actual frame-generation algorithm and output method, including game-native DLSS-G and FSR 3.0 when Nexus frame generation is off.
 
 ### Validation
 
-- SDR-to-HDR preview: real games on RTX 5090 D covered DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. vkQuake ran all three methods without frame generation, and HAnS with Frayxel/Streamline at 3×; AMD Radeon integrated graphics also ran RenoFX and HAnS. Native HDR, PumboAutoHDR PQ and Stray Luma scRGB passed through. In The Bridge Curse, external RenoDX Upgrade + RenoFX provided separate scene and HUD brightness. RHI peak sync and manual override were verified; the final Auto policy follows the actual game display in standalone tests. Cyberpunk 2077 with native 4× DLSS Frame Generation converted every displayed frame from 8-bit SDR to HDR10 with RenoFX and HAnS, unlike the Nexus-managed path that converts base frames before interpolation. TrueHDR fell back in that game; its startup fix has passed standalone tests but game retesting and visual acceptance are pending.
+- SDR-to-HDR preview: real games on RTX 5090 D covered DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. vkQuake ran all three methods without frame generation, and HAnS with Frayxel-FG/Streamline at 3×; AMD Radeon integrated graphics also ran RenoFX and HAnS. Native HDR, PumboAutoHDR PQ and Stray Luma scRGB passed through. In The Bridge Curse, external RenoDX Upgrade + RenoFX provided separate scene and HUD brightness. RHI peak sync and manual override were verified; the final Auto policy follows the actual game display in standalone tests. Cyberpunk 2077 with native 4× DLSS Frame Generation converted every displayed frame from 8-bit SDR to HDR10 with RenoFX and HAnS, unlike the Nexus-managed path that converts base frames before interpolation. TrueHDR fell back in that game; its startup fix has passed standalone tests but game retesting and visual acceptance are pending.
 
-- Original Frayxel 0.8.3 upgrade on RTX 5090 D, before the HUD shader update: across 96 GPU test combinations and 1,615 held-out images, Frayxel's output matched 0.8.1 byte for byte; the VFG control also matched its previous output. Compatible typeless 4K input avoids the intermediate copy, saving about 95.6 MiB of process-local VRAM in the measured cases. Six protected game runs covered DX11 Bridge, DX12 native inputs and Vulkan Bridge, including real Dynamic MFG changes. RHI cold and warm staging verified all 90 files.
-- The [Frayxel HUD update](../../tests/frayxel-hud.md) reduced moving interaction-key region error by 56.7% and central tutorial excess-white ghost intensity by 33.3% in 22 held-out Stray phases. In the final independent SDK’s owner gameplay test, HUD appearance was close to VFG, although moving character edges still showed more shimmer. Earlier 28/28 Stray display groups confirmed the separate host UI. Other games and the new transformed/native-game-layer work await verification.
+- Original Frayxel-FG SDK 0.8.3 upgrade on RTX 5090 D, before the HUD shader update: across 96 GPU test combinations and 1,615 held-out images, Frayxel-FG's output matched 0.8.1 byte for byte; the VFG control also matched its previous output. Compatible typeless 4K input avoids the intermediate copy, saving about 95.6 MiB of process-local VRAM in the measured cases. Six protected game runs covered DX11 Bridge, DX12 native inputs and Vulkan Bridge, including real Dynamic MFG changes. RHI cold and warm staging verified all 90 files.
+- The [Frayxel-FG HUD update](../../tests/frayxel-hud.md) reduced moving interaction-key region error by 56.7% and central tutorial excess-white ghost intensity by 33.3% in 22 held-out Stray phases. In the final independent SDK’s owner gameplay test, HUD appearance was close to VFG, although moving character edges still showed more shimmer. Earlier 28/28 Stray display groups confirmed the separate host UI. Other games and the new transformed/native-game-layer work await verification.
 
 - Reproduced the freeze using the RHI v2.1.0 installation. A patched development build on RTX 5090 D reached the shader-compilation screen, remained responsive for 90 seconds, and completed over 3,000 Neural Rendering evaluations. The targeted automated regression passed. The local player then loaded a save and played normally. The original reporter's RTX 5070 remains to be tested.
 
@@ -41,14 +41,14 @@
 
 ### 新增功能
 
-- 新增 Frayxel 补帧算法，使用 NVIDIA Streamline 送显：仅需颜色帧，提供标准、平衡、性能三档，兼容设备可选固定 2×–6× 和原生动态倍率。开发版已集成 SDK 0.8.3，兼容的 D3D12 无类型颜色纹理可直接处理。RTX 20/30/40 系列待实机验证。
+- 新增 Frayxel-FG 补帧算法，使用 NVIDIA Streamline 送显：仅需颜色帧，提供标准、平衡、性能三档，兼容设备可选固定 2×–6× 和原生动态倍率。开发版已集成 SDK 0.8.3，兼容的 D3D12 无类型颜色纹理可直接处理。RTX 20/30/40 系列待实机验证。
 
 
 - 新增兼容游戏的独立 SDR 转 HDR，提供 RenoFX、RenoFX + HAnS 和 NVIDIA TrueHDR、自动协商 HDR10／scRGB 输出、自动或手动峰值亮度、参考白与 HUD 控制，默认关闭。TrueHDR 随包发行仍需完成再分发审查。
 
 ### 修复内容
 
-- 改善 Frayxel 转镜时固定和移动游戏交互提示的 HUD 保护；存在真实独立宿主图层时，将 Nexus/ReShade 叠层与场景插值分离。
+- 改善 Frayxel-FG 转镜时固定和移动游戏交互提示的 HUD 保护；存在真实独立宿主图层时，将 Nexus/ReShade 叠层与场景插值分离。
 
 - 当 PresentMon 采集器缺失或无法运行时，诊断页明确提示；神经渲染与补帧继续工作。
 - 修复《影之刃零》启动时 D3D12 设备生命周期中的死锁导致的黑屏问题（[#14](https://github.com/williamstosh/DLSS5-NR-Nexus/issues/14)）。
@@ -58,10 +58,10 @@
 
 ### 验证情况
 
-- SDR 转 HDR 预览：RTX 5090 D 实机覆盖 DX11 HDR10、DX12 HDR10／scRGB 和 Vulkan HDR10。vkQuake 已验证不补帧时的三种算法，以及 HAnS 搭配 Frayxel／Streamline 的 3×；AMD Radeon 集显也已验证 RenoFX 和 HAnS。游戏原生 HDR、PumboAutoHDR 的 PQ、《迷失》Luma 的 scRGB 已验证直通；《女鬼桥》使用外部 RenoDX Upgrade + RenoFX 可分别调节场景与 HUD 亮度。RHI 峰值同步和手动覆盖已验证；最终自动策略在独立测试中跟随游戏实际显示器。《赛博朋克 2077》原生 DLSS 帧生成 4× 实测 RenoFX、HAnS 对每张送显帧执行 8 位 SDR 转 HDR10；Nexus 自建补帧路径则在插值前转换基础帧。该游戏此前 TrueHDR 回退，启动修正通过独立测试，游戏复验及人工观感待验。
+- SDR 转 HDR 预览：RTX 5090 D 实机覆盖 DX11 HDR10、DX12 HDR10／scRGB 和 Vulkan HDR10。vkQuake 已验证不补帧时的三种算法，以及 HAnS 搭配 Frayxel-FG／Streamline 的 3×；AMD Radeon 集显也已验证 RenoFX 和 HAnS。游戏原生 HDR、PumboAutoHDR 的 PQ、《迷失》Luma 的 scRGB 已验证直通；《女鬼桥》使用外部 RenoDX Upgrade + RenoFX 可分别调节场景与 HUD 亮度。RHI 峰值同步和手动覆盖已验证；最终自动策略在独立测试中跟随游戏实际显示器。《赛博朋克 2077》原生 DLSS 帧生成 4× 实测 RenoFX、HAnS 对每张送显帧执行 8 位 SDR 转 HDR10；Nexus 自建补帧路径则在插值前转换基础帧。该游戏此前 TrueHDR 回退，启动修正通过独立测试，游戏复验及人工观感待验。
 
-- Frayxel 原版0.8.3升级（HUD 着色器改进前）在 RTX 5090 D 实测96组 GPU 组合、1,615张留出真值对照，生成图像与0.8.1逐字节一致，VFG对照组也与其前次输出一致。兼容的4K无类型输入省去中间复制，实测额外进程显存减少约95.6 MiB。六局受保护游戏覆盖DX11 Bridge、DX12原生输入、Vulkan Bridge及真实动态倍率热切；RHI冷、热安装均验证90项文件。
-- [Frayxel HUD 改进](../../tests/frayxel-hud.md) 在《迷失》22 个真实留出插帧相位中，使移动互动键区域误差降低56.7%、中央教程白色拖影强度降低33.3%。最终独立 SDK 已由玩家《迷失》实机主观确认，HUD 观感接近 VFG，但转镜中人物边缘抖动仍更明显；较早的28/28组实显确认独立宿主 UI。其他游戏及新增转换色域、游戏原生图层接线待验。
+- Frayxel-FG 原版 SDK 0.8.3 升级（HUD 着色器改进前）在 RTX 5090 D 实测96组 GPU 组合、1,615张留出真值对照，生成图像与0.8.1逐字节一致，VFG对照组也与其前次输出一致。兼容的4K无类型输入省去中间复制，实测额外进程显存减少约95.6 MiB。六局受保护游戏覆盖DX11 Bridge、DX12原生输入、Vulkan Bridge及真实动态倍率热切；RHI冷、热安装均验证90项文件。
+- [Frayxel-FG HUD 改进](../../tests/frayxel-hud.md) 在《迷失》22 个真实留出插帧相位中，使移动互动键区域误差降低56.7%、中央教程白色拖影强度降低33.3%。最终独立 SDK 已由玩家《迷失》实机主观确认，HUD 观感接近 VFG，但转镜中人物边缘抖动仍更明显；较早的28/28组实显确认独立宿主 UI。其他游戏及新增转换色域、游戏原生图层接线待验。
 
 - 使用 RHI 安装 v2.1.0 复现卡死。RTX 5090 D 开发候选进入着色器编译画面，90 秒内保持响应，成功执行超过 3,000 次神经渲染；定向自动化回归已通过。本地玩家随后已读档并正常游玩；反馈者的 RTX 5070 待实机验证。
 

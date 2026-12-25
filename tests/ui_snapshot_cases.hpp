@@ -2954,7 +2954,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       select_route(fg_panel::Algorithm::FRAYXEL, "NVIDIA Streamline");
       check(wait_for_fg_disk(fg_panel::kDlssMfgFrayxelModel, &fg_panel::Settings::dlss_model)
                 && runtime::RequestedIndependentFgEnabled() && !runtime::TemporalGuideEstimationEnabled()
-                && shows_temporal_text(ui::Tr("Frayxel quality"))
+                && shows_temporal_text(ui::Tr("Frayxel-FG quality"))
                 && !shows_temporal_text(ui::Tr("NVIDIA VFG model"))
                 && runtime::kSetDlssMfgMultiplier.Get() == 4.f,
             "Frayxel uses color input, Streamline rate controls and separate quality");
@@ -2965,7 +2965,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       select_route(fg_panel::Algorithm::VFG, "NVIDIA Streamline");
       check(wait_for_fg_disk(2u, &fg_panel::Settings::dlss_model)
                 && runtime::kSetFrayxelQuality.Get() == 2.f
-                && !shows_temporal_text(ui::Tr("Frayxel quality")),
+                && !shows_temporal_text(ui::Tr("Frayxel-FG quality")),
             "switching away keeps the Frayxel quality dormant");
       if (scenario.doc_role == "fg-route") {
         const auto* host = find("open_fg_diagnostics").window;
@@ -2996,8 +2996,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         fg_native->rate->dynamic_supported = true;
         fg_native->rate->delivered = 4;
         fit_settings_page();
-        check_streamline_diagnostics({{"Frayxel · 4x · Streamline", true}});
-        interaction = "Frayxel, estimation Off, Standard quality and 4x saved, synthetic Streamline group";
+        check_streamline_diagnostics({{"Frayxel-FG · 4x · Streamline", true}});
+        interaction = "Frayxel-FG, estimation Off, Standard quality and 4x saved, synthetic Streamline group";
       }
     } else if (fg_dlss_mfg_snapshot) {
       fit_settings_page();

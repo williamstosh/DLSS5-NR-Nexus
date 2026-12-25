@@ -13,9 +13,9 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kBg[] = {
     {"Standard", "Стандартно"},
-    {"Frayxel", "Frayxel"},
-    {"Frayxel quality", "Качество на Frayxel"},
-    {"Frayxel uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel използва последователни цветни кадри. Рестартирайте играта, за да приложите алгоритъма."},
+    {"Frayxel-FG", "Frayxel-FG"},
+    {"Frayxel-FG quality", "Качество на Frayxel-FG"},
+    {"Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel-FG използва последователни цветни кадри. Рестартирайте играта, за да приложите алгоритъма."},
     {"This driver profile is shared by %u executables.", "Този профил на драйвера е споделен от %u изпълними файла."},
     {"Enabled", "Включено"},
     {"Disabled", "Изключено"},

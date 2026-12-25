@@ -13,9 +13,9 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kJa[] = {
     {"Standard", "標準"},
-    {"Frayxel", "Frayxel"},
-    {"Frayxel quality", "Frayxel 品質"},
-    {"Frayxel uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel は連続するカラーフレームを使用します。アルゴリズムを適用するにはゲームを再起動してください。"},
+    {"Frayxel-FG", "Frayxel-FG"},
+    {"Frayxel-FG quality", "Frayxel-FG 品質"},
+    {"Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel-FG は連続するカラーフレームを使用します。アルゴリズムを適用するにはゲームを再起動してください。"},
     {"This driver profile is shared by %u executables.", "このドライバープロファイルは %u 個の実行ファイルで共有されています。"},
     {"Enabled", "有効"},
     {"Disabled", "無効"},

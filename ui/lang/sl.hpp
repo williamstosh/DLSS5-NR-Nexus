@@ -13,9 +13,9 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kSl[] = {
     {"Standard", "Standardno"},
-    {"Frayxel", "Frayxel"},
-    {"Frayxel quality", "Kakovost Frayxel"},
-    {"Frayxel uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel uporablja zaporedne barvne slike. Za uporabo algoritma ponovno zaženite igro."},
+    {"Frayxel-FG", "Frayxel-FG"},
+    {"Frayxel-FG quality", "Kakovost Frayxel-FG"},
+    {"Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel-FG uporablja zaporedne barvne slike. Za uporabo algoritma ponovno zaženite igro."},
     {"This driver profile is shared by %u executables.", "Ta profil gonilnika si deli %u izvršljivih datotek."},
     {"Enabled", "Omogočeno"},
     {"Disabled", "Onemogočeno"},

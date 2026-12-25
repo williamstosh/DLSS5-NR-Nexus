@@ -57,8 +57,8 @@ inline constexpr char kStreamlineLimiterKey[] = "NRStreamlineLimiter";
 inline constexpr char kStreamlineLimitFpsKey[] = "NRStreamlineLimitFps";
 inline constexpr uint32_t kDlssMfgVfgModel = 2u;
 inline constexpr uint32_t kDlssMfgFrayxelModel = 3u;
-inline constexpr std::array kDlssMfgModels{"DLSS-G", "XeSS-FG", "NVIDIA VFG", "Frayxel"};
-inline constexpr std::array kDlssMfgModelDisplayOrder{1u, 0u, kDlssMfgFrayxelModel, kDlssMfgVfgModel};
+inline constexpr std::array kDlssMfgModels{"DLSS-G", "XeSS-FG", "NVIDIA VFG", "Frayxel-FG"};
+inline constexpr std::array kDlssMfgModelDisplayOrder{1u, 0u, kDlssMfgVfgModel, kDlssMfgFrayxelModel};
 inline constexpr char kFrayxelQualityKey[] = "NRIndependentFGFrayxelQuality";
 inline constexpr std::array kFrayxelQualityNames{"Standard", "Balanced", "Performance"};
 inline constexpr uint32_t kDefaultDlssMfgModel = kDlssMfgModelDisplayOrder.front();
@@ -111,8 +111,8 @@ constexpr bool OwnsSetting(std::string_view key) {
 
 enum class Engine : uint8_t { AMD_FSR = 0, INTEL_XEFG = 1, NVIDIA_VFG = 2, NVIDIA_DLSS_MFG = 3 };
 using fg_route_recommendation::Algorithm;
-inline constexpr std::array kAlgorithmLabels{"XeSS-FG", "DLSS-G", "NVIDIA VFG", "AMD FSR FG", "Frayxel"};
-inline constexpr std::array kAlgorithmDisplayOrder{Algorithm::XESS, Algorithm::FRAYXEL, Algorithm::VFG,
+inline constexpr std::array kAlgorithmLabels{"XeSS-FG", "DLSS-G", "NVIDIA VFG", "AMD FSR FG", "Frayxel-FG"};
+inline constexpr std::array kAlgorithmDisplayOrder{Algorithm::XESS, Algorithm::VFG, Algorithm::FRAYXEL,
                                                    Algorithm::DLSS, Algorithm::FSR};
 
 constexpr Algorithm PlayerAlgorithm(uint32_t backend, uint32_t model) {

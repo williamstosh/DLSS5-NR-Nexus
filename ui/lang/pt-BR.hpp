@@ -13,9 +13,9 @@ namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kPtBr[] = {
     {"Standard", "Padrão"},
-    {"Frayxel", "Frayxel"},
-    {"Frayxel quality", "Qualidade do Frayxel"},
-    {"Frayxel uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel usa quadros de cor consecutivos. Reinicie o jogo para aplicar o algoritmo."},
+    {"Frayxel-FG", "Frayxel-FG"},
+    {"Frayxel-FG quality", "Qualidade do Frayxel-FG"},
+    {"Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm.", "Frayxel-FG usa quadros de cor consecutivos. Reinicie o jogo para aplicar o algoritmo."},
     {"This driver profile is shared by %u executables.", "Este perfil do driver é compartilhado por %u executáveis."},
     {"Enabled", "Ativado"},
     {"Disabled", "Desativado"},
