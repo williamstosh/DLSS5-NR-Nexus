@@ -3006,10 +3006,33 @@ inline Window::PreparedModel Window::PrepareModel(
     auto* color = (clean ? model.textures->clean.Get() : model.textures->complete_base.Get());
     const auto state = (clean ? model.scene_state : D3D12_RESOURCE_STATE_COMMON);
     const auto value = (clean ? model.textures->clean_value : model.textures->full_value);
+    const auto& input = images->inputs[index];
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto trace_pack_failure = [&](HRESULT hr, const char* stage) {
+      if (FAILED(hr) && xefg_stage_timing::Enabled()) {
+        const auto desc = color->GetDesc();
+        const auto footprint = input.footprint.Footprint;
+        TraceLoggingWrite(xefg_stage_timing::Provider(), "StandaloneVfgModelPackFailure", TraceLoggingLevel(5),
+            TraceLoggingUInt64(reinterpret_cast<uintptr_t>(chain_.Get()), "PhysicalSwapChain"),
+            TraceLoggingUInt64(model.source.epoch, "SourceEpoch"),
+            TraceLoggingUInt64(model.source.sequence, "SourceSequence"),
+            TraceLoggingString(stage, "Stage"), TraceLoggingInt32(hr, "HResult"),
+            TraceLoggingUInt32(static_cast<uint32_t>(desc.Format), "SourceFormat"),
+            TraceLoggingUInt32(static_cast<uint32_t>(desc.Flags), "SourceFlags"),
+            TraceLoggingUInt64(desc.Width, "SourceWidth"), TraceLoggingUInt32(desc.Height, "SourceHeight"),
+            TraceLoggingUInt32(static_cast<uint32_t>(footprint.Format), "PackedFormat"),
+            TraceLoggingUInt32(footprint.Width, "PackedWidth"), TraceLoggingUInt32(footprint.Height, "PackedHeight"),
+            TraceLoggingUInt32(footprint.RowPitch, "PackedPitch"),
+            TraceLoggingUInt32(static_cast<uint32_t>(input_queue->GetDesc().Type), "QueueType"));
+      }
+      return hr;
+    };
+#else
+    const auto trace_pack_failure = [](HRESULT hr, const char*) { return hr; };
+#endif
     HRESULT result = S_OK;
     auto* recording = recordings.Start(true, &result);
-    if (recording == nullptr) return result;
-    const auto& input = images->inputs[index];
+    if (recording == nullptr) return trace_pack_failure(result, "recording_start");
     recording->images = images;
     recording->textures = model.textures;
     recording->last_use = &images->last_model_use;
@@ -3019,11 +3042,12 @@ inline Window::PreparedModel Window::PrepareModel(
     const bool shared_read = state == D3D12_RESOURCE_STATE_COMMON
         && (color->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0;
     if (images->sc_rgb) {
+      const char* failure_stage = "codec_pack";
       const auto packed = images->sc_rgb->RecordPack(recording->commands.Get(), color, state,
-          input.buffer.Get(), input.footprint, &recording->color_binding, shared_read);
+          input.buffer.Get(), input.footprint, &recording->color_binding, shared_read, &failure_stage);
       if (FAILED(packed)) {
         recording->commands->Close();
-        return packed;
+        return trace_pack_failure(packed, failure_stage);
       }
     } else {
       if (!shared_read) {
@@ -3050,7 +3074,7 @@ inline Window::PreparedModel Window::PrepareModel(
     if (FAILED(result)) {
       recording->commands->Close();
       recording->color_binding.DiscardRecording();
-      return result;
+      return trace_pack_failure(result, "producer_wait");
     }
     result = recordings.Submit(recording);
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -3072,7 +3096,7 @@ inline Window::PreparedModel Window::PrepareModel(
       prepared.read_fence = recordings.Fence();
       prepared.read_value = recording->value;
     }
-    return result;
+    return trace_pack_failure(result, "recording_submit");
   };
 
   if (previous && !previous_input) {

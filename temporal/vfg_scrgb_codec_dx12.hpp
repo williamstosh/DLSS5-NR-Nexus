@@ -234,8 +234,8 @@ float4 Unpack(float4 position : SV_Position) : SV_Target {
   // textures and each serializes its own direction. The owner fences buffer access.
   HRESULT RecordPack(ID3D12GraphicsCommandList* commands, ID3D12Resource* scene, D3D12_RESOURCE_STATES scene_state,
                      ID3D12Resource* shared_buffer, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint,
-                     Binding* binding, bool shared_read = false) const noexcept {
-    return Record(true, commands, scene, scene_state, shared_buffer, footprint, binding, shared_read);
+                     Binding* binding, bool shared_read = false, const char** failure_stage = nullptr) const noexcept {
+    return Record(true, commands, scene, scene_state, shared_buffer, footprint, binding, shared_read, failure_stage);
   }
 
   HRESULT RecordUnpack(ID3D12GraphicsCommandList* commands, ID3D12Resource* physical,
@@ -251,11 +251,15 @@ float4 Unpack(float4 position : SV_Position) : SV_Target {
   HRESULT Record(bool pack, ID3D12GraphicsCommandList* commands, ID3D12Resource* texture,
                  D3D12_RESOURCE_STATES texture_state, ID3D12Resource* buffer,
                  const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint, Binding* binding,
-                 bool shared_read = false) const noexcept {
-    if (device_ == nullptr) return E_UNEXPECTED;
+                 bool shared_read = false, const char** failure_stage = nullptr) const noexcept {
+    const auto fail = [&](HRESULT hr, const char* stage) {
+      if (failure_stage != nullptr) *failure_stage = stage;
+      return hr;
+    };
+    if (device_ == nullptr) return fail(E_UNEXPECTED, "codec_uninitialized");
     if (commands == nullptr || texture == nullptr || buffer == nullptr || binding == nullptr
-        || commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return E_INVALIDARG;
-    if (binding->recorded) return DXGI_ERROR_WAS_STILL_DRAWING;
+        || commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return fail(E_INVALIDARG, "codec_commands");
+    if (binding->recorded) return fail(DXGI_ERROR_WAS_STILL_DRAWING, "codec_binding_busy");
 
     const auto image = texture->GetDesc();
     const auto storage = buffer->GetDesc();
@@ -264,21 +268,23 @@ float4 Unpack(float4 position : SV_Position) : SV_Target {
         || image.MipLevels != 1 || image.DepthOrArraySize != 1 || image.SampleDesc.Count != 1
         || (image.Format != SCRGB_FORMAT && image.Format != DXGI_FORMAT_R16G16B16A16_TYPELESS)
         || (pack && (image.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0)
-        || (!pack && (image.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0)) return E_INVALIDARG;
+        || (!pack && (image.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0)) return fail(E_INVALIDARG, "codec_texture");
     const auto row_bytes = uint64_t{4} * width_;
     const auto copy_bytes = uint64_t{layout.RowPitch} * (height_ - 1) + row_bytes;
     if (storage.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || layout.Format != PACKED_FORMAT
         || layout.Width != width_ || layout.Height != height_ || layout.Depth != 1
         || layout.RowPitch < row_bytes || layout.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT != 0
         || footprint.Offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT != 0
-        || footprint.Offset > storage.Width || copy_bytes > storage.Width - footprint.Offset) return E_INVALIDARG;
+        || footprint.Offset > storage.Width || copy_bytes > storage.Width - footprint.Offset) return fail(E_INVALIDARG, "codec_footprint");
 
-    for (auto* child : {static_cast<ID3D12DeviceChild*>(commands), static_cast<ID3D12DeviceChild*>(texture),
-                        static_cast<ID3D12DeviceChild*>(buffer)}) {
+    for (const auto& [child, stage] : std::array{
+             std::pair{static_cast<ID3D12DeviceChild*>(commands), "codec_commands_device"},
+             std::pair{static_cast<ID3D12DeviceChild*>(texture), "codec_texture_device"},
+             std::pair{static_cast<ID3D12DeviceChild*>(buffer), "codec_buffer_device"}}) {
       ComPtr<IUnknown> owner;
       const auto hr = child->GetDevice(IID_PPV_ARGS(&owner));
-      if (FAILED(hr)) return hr;
-      if (owner.Get() != device_identity_.Get()) return E_INVALIDARG;
+      if (FAILED(hr)) return fail(hr, stage);
+      if (owner.Get() != device_identity_.Get()) return fail(E_INVALIDARG, stage);
     }
 
     if (binding->descriptor_device_.Get() != device_.Get()) {
@@ -289,9 +295,9 @@ float4 Unpack(float4 position : SV_Position) : SV_Target {
       const D3D12_DESCRIPTOR_HEAP_DESC rtvs{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1};
       ComPtr<ID3D12DescriptorHeap> shader_views, render_targets;
       auto hr = device_->CreateDescriptorHeap(&srvs, IID_PPV_ARGS(&shader_views));
-      if (FAILED(hr)) return hr;
+      if (FAILED(hr)) return fail(hr, "codec_srv_heap");
       hr = device_->CreateDescriptorHeap(&rtvs, IID_PPV_ARGS(&render_targets));
-      if (FAILED(hr)) return hr;
+      if (FAILED(hr)) return fail(hr, "codec_rtv_heap");
       binding->shader_views_ = std::move(shader_views);
       binding->render_targets_ = std::move(render_targets);
       binding->descriptor_device_ = device_;
