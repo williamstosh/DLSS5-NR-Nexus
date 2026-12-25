@@ -117,7 +117,7 @@ int wmain(int argc, wchar_t** argv) {
     ScRgbCodec canonical;
     ScRgbCodec::Binding rejected, accepted;
     ComPtr<IUnknown> prior_codec_identity, prior_source_identity;
-    const auto old_codec_hr = proxy->QueryInterface(IID_PPV_ARGS(&prior_codec_identity));
+    const auto old_codec_hr = native->QueryInterface(IID_PPV_ARGS(&prior_codec_identity));
     const auto old_source_hr = source->GetDevice(IID_PPV_ARGS(&prior_source_identity));
     std::printf("old codec QI=0x%08lx old source GetDevice(IUnknown)=0x%08lx codec=%p source=%p proxy=%p native=%p\n",
                 static_cast<unsigned long>(old_codec_hr), static_cast<unsigned long>(old_source_hr),
