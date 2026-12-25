@@ -34,4 +34,3 @@ struct PassiveNativeForward {
 };
 
 }  // namespace renodx::addons::dlss5::submission
-
