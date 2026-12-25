@@ -187,7 +187,7 @@ inline MfgRatePreference MfgRate(const Raw& raw) {
 
 inline bool UsesImplicitXeSSEstimation(const Raw& raw, const Intent& intent, bool vfg_unavailable) {
   return vfg_unavailable && intent.ImplicitXeSS() && !intent.pending_algorithm
-      && Number(raw, "NRIndependentFG", 1, 2).has_value()
+      && Number(raw, "NRIndependentFG", 0, 2) == 1
       && !Number(raw, "NRFrameGenerationInput", 1, 4).has_value()
       && Number(raw, AUTO_NATIVE_MD, 0, 1) != 1 && !raw.contains("NRTemporalGuideEstimation");
 }

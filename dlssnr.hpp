@@ -2689,6 +2689,7 @@ inline std::atomic_bool temporal_guide_estimation_enabled{false};
 // The saved hint is for the next startup; it never changes the running writer.
 inline std::atomic_bool auto_fg_native_md_observed{false};
 inline std::atomic_bool auto_fg_native_md_scheduled{false};
+inline std::atomic_uint64_t auto_fg_native_md_retry_after{0};
 inline std::atomic_bool auto_fg_native_md_preference{false};
 inline std::atomic_bool auto_fg_vfg_unavailable{false};
 
@@ -3028,18 +3029,29 @@ inline void ScheduleObservedFgDefault() {
   // A successful native source can arrive after output creation. Save only
   // the recommendation, on the existing worker, leaving the startup model frozen.
   if (!auto_fg_native_md_observed.load(std::memory_order_acquire)
+      || GetTickCount64() < auto_fg_native_md_retry_after.load(std::memory_order_relaxed)
       || auto_fg_native_md_scheduled.exchange(true, std::memory_order_acq_rel)) return;
+  const auto retry = [] {
+    auto_fg_native_md_retry_after.store(GetTickCount64() + 1000, std::memory_order_release);
+    auto_fg_native_md_scheduled.store(false, std::memory_order_release);
+  };
   fg_route_config::Raw raw;
-  uint64_t revision;
   {
     const std::shared_lock lock(fg_route_state.mutex);
     if (fg_route_state.intent.explicit_route || fg_route_state.intent.pending_algorithm
         || fg_route_config::Number(fg_route_state.raw, fg_route_config::AUTO_NATIVE_MD, 0, 1) == 1) return;
+    if (!fg_route_state.writable || fg_route_state.edit_in_flight || !fg_route_state.edits.empty()) {
+      retry();
+      return;
+    }
     raw = fg_route_state.raw;
-    revision = fg_route_state.intent.revision;
   }
-  if (!QueueFgEdit({{fg_route_config::AUTO_NATIVE_MD, "1"}}, {}, std::move(raw), {}, revision))
-    auto_fg_native_md_scheduled.store(false, std::memory_order_release);
+  // The expected raw route prevents an earlier observation from overwriting
+  // a racing player's choice. A failed asynchronous save may safely retry once
+  // the worker is idle, without latching a failed recommendation or busy-polling.
+  if (!QueueFgEdit({{fg_route_config::AUTO_NATIVE_MD, "1"}}, [retry](bool applied) {
+        if (!applied) retry();
+      }, std::move(raw))) retry();
 }
 
 inline bool CurrentFgRouteRevision(uint64_t revision) {

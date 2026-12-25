@@ -52,6 +52,15 @@ void Run(Check&& check) {
   fallback["NRTemporalGuideEstimation"] = "1";
   check(!UsesImplicitXeSSEstimation(fallback, Decode(fallback, {}, true), true),
         "explicit optical-flow On already follows its existing route");
+  fallback["NRIndependentFG"] = "2";
+  for (const auto* setting : {"0", "1"}) {
+    fallback["NRTemporalGuideEstimation"] = setting;
+    check(!UsesImplicitXeSSEstimation(fallback, Decode(fallback, {}, true), true),
+          "native-only request preserves explicit estimation preference");
+  }
+  fallback.erase("NRTemporalGuideEstimation");
+  check(!UsesImplicitXeSSEstimation(fallback, Decode(fallback, {}, true), true),
+        "native-only request does not silently start estimation");
   check(fg_route_config::MfgRate({{AUTO_NATIVE_MD,"1"}}).implicit_auto
       && fg_route_config::MfgRate({}).implicit_auto,
         "new route evidence preserves native Dynamic Auto default");
