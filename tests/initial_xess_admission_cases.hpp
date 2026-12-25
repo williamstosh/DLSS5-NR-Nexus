@@ -3,6 +3,7 @@
 
 #include "../fg_route_demand.hpp"
 #include "../temporal/xefg_streamline_admission.hpp"
+#include "../temporal/dlss_mfg_live_rate.hpp"
 
 namespace initial_xess_admission_cases {
 
@@ -12,6 +13,15 @@ void Run(Check&& check) {
   using Admission = temporal_backend::standalone_xefg::streamline::InitialXeSSAdmission;
   using Reason = Admission::Reason;
   using Result = sl::Result;
+  namespace rate = temporal_backend::dlss_mfg;
+  constexpr rate::DynamicOptions auto_default{true, 0, 0};
+  check(rate::ResolveNativeDynamicIntent(auto_default, true, true) == auto_default
+      && rate::ResolveNativeDynamicIntent(auto_default, true, std::nullopt) == auto_default,
+      "known supported and unknown implicit Auto retain the native request");
+  check(rate::ResolveNativeDynamicIntent(auto_default, true, false) == rate::DynamicOptions{},
+      "known unsupported implicit Auto uses the actual fixed writer rather than on-demand generation");
+  check(rate::ResolveNativeDynamicIntent({true, 90, 4}, false, false) == rate::DynamicOptions{true, 90, 4},
+      "an explicit native Dynamic request keeps its refusal feedback");
   check(fg_route_config::Decode({}).ImplicitXeSS(), "missing B/M uses current-device admission");
   check(!fg_route_config::Decode({{"NRIndependentFGBackend", "3"}}).ImplicitXeSS()
         && !fg_route_config::Decode({{"NRDLSSMFGModel", "1"}}).ImplicitXeSS(),

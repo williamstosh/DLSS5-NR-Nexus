@@ -19,6 +19,13 @@ struct DynamicOptions {
   bool operator==(const DynamicOptions&) const = default;
 };
 
+// The unset/new-install Auto preference may use a supported fixed Streamline
+// writer. An explicit Dynamic choice retains its original request and feedback.
+constexpr DynamicOptions ResolveNativeDynamicIntent(DynamicOptions requested, bool implicit_auto,
+                                                    std::optional<bool> supported) noexcept {
+  return implicit_auto && supported == false ? DynamicOptions{} : requested;
+}
+
 using ReadDynamic = DynamicOptions (*)() noexcept;
 
 // Empty relinquishes the Nexus contribution to the one active Reflex wait.

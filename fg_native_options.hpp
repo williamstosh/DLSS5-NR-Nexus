@@ -130,7 +130,7 @@ struct GameMfgViewport {
     // actual native SDK cannot enter Dynamic. Explicit requests retain their
     // existing rejection/feedback semantics.
     const auto implicit_auto = implicit_game_dynamic.load(std::memory_order_acquire);
-    if (dynamic.enabled && support == false && implicit_auto && implicit_auto()) dynamic = {};
+    dynamic = temporal_backend::dlss_mfg::ResolveNativeDynamicIntent(dynamic, implicit_auto && implicit_auto(), support);
     if (owner && owner == support_output && max_generated && next.multiplier > 1) {
       const bool rate_denied = (*max_generated == 0 || (next.multiplier - 1 > *max_generated && !(dynamic.enabled && supported)));
       const bool dynamic_denied = dynamic.enabled && support == false;

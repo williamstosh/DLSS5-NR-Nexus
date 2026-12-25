@@ -4116,7 +4116,7 @@ class NexusStreamlineSession final : public temporal_backend::standalone_xefg::s
         const auto& profile = StreamlineStartupProfile();
         const bool overridden = profile.mfg.HasOverride();
         SetDynamicControl(dynamic_source_, overridden);
-        SetImplicitRateReader(legacy_ ? nullptr : &ImplicitMfgRate);
+        SetImplicitRateReader(legacy_ ? nullptr : &ImplicitMfgRate, legacy_ ? nullptr : &ImplicitDynamicMfgRate);
         host.SetReflexLimitSource(FixedLimit(),
             profile.vsync.status == 0 && profile.vsync.value == driver_game_settings::kVsyncApp,
             overridden ? nullptr : dynamic_source_);

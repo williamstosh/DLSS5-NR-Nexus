@@ -131,10 +131,15 @@ class Session {
     driver_override_.store(driver_override, std::memory_order_relaxed);
   }
 
-  void SetImplicitRateReader(bool (*read)() noexcept) noexcept { implicit_rate_ = read; }
+  void SetImplicitRateReader(bool (*read)() noexcept, bool (*implicit_auto)() noexcept = nullptr) noexcept {
+    implicit_rate_ = read;
+    implicit_auto_ = implicit_auto;
+  }
 
   DynamicControl CaptureDynamicControl() const noexcept {
-    const auto options = (read_dynamic_ ? read_dynamic_() : dlss_mfg::DynamicOptions{});
+    const auto requested = (read_dynamic_ ? read_dynamic_() : dlss_mfg::DynamicOptions{});
+    const auto options = dlss_mfg::ResolveNativeDynamicIntent(requested, implicit_auto_ && implicit_auto_(),
+        host.KnowsDynamicSupport() ? std::optional(host.SupportsDynamic()) : std::nullopt);
     return {.options = options, .on_demand = options.enabled || driver_override_.load(std::memory_order_relaxed)};
   }
 
@@ -408,6 +413,7 @@ class Session {
  private:
   dlss_mfg::WindowRead<dlss_mfg::DynamicOptions> read_dynamic_ = nullptr;
   bool (*implicit_rate_)() noexcept = nullptr;
+  bool (*implicit_auto_)() noexcept = nullptr;
   dlss_mfg::WindowRead<std::optional<uint32_t>> fixed_limit_ = nullptr;
   std::atomic_bool driver_override_{false};
   std::atomic_bool unavailable_{false};
