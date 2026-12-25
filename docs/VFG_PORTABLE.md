@@ -49,6 +49,36 @@ On NVIDIA, the confirmed RTX 5090D configuration uses DirectML on the same GPU a
 
 FPS and PCL are from FrameView; 1% LOW and complete displayed groups from physical ETW; power and VRAM refer to the whole GPU board, not the individual process. **Both stayed near 116 FPS, no groups were missing, and DirectML did not save power in this capped run.** It used less board memory; PCL was lower when still, but slightly higher during the pan. This single comparison does not establish that every game, multiplier or pacing method will benefit.
 
+### In-game check: High 3× Nexus pacing saves power in this matched run
+
+![In-game GPU board power comparison across three explicitly different configurations](images/vfg-portable-live-power.svg)
+
+**Stray, RTX 5090D, 4K DX11, NR off, High 3×, Nexus software pacing set to 116 FPS, build `8a5d8287`.** Same save, game build, settings and captured movement; actual inference backend verified for both arms. About 10 seconds still and 1.8 seconds of camera motion.
+
+| Phase / backend | Physical FPS | FrameView FPS | Physical 1% LOW | Mean board W | Peak VRAM MiB | CPU (one logical core = 100%) | Observed generated/base frames |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Still / CUDA | 114.80 | 114.71 | 67.65 | 430.50 | 13756 | 105.78% | 764/388 |
+| Still / DirectML | 114.83 | 114.89 | 70.42 | 316.52 | 13643 | 96.29% | 763/388 |
+| Pan / CUDA | 114.40 | 114.52 | 64.32 | 428.61 | 13763 | 105.83% | 135/69 |
+| Pan / DirectML | 114.10 | 114.22 | 69.44 | 314.21 | 13645 | 99.72% | 135/69 |
+
+**Approximately the same displayed FPS, about 114 W lower board power** (−26.5% still, −26.7% during pan) with DirectML in this case. CPU is game plus worker, measured at phase boundaries; VRAM is peak whole-board use, not process allocation. PCL was unavailable. Both FrameView and physical ETW observed about 114–115 FPS. The still group coverage was incomplete for DirectML and pan group coverage was incomplete for both; some observed groups were 2× rather than the requested 3×. Do not infer that every group was 3×.
+
+The earlier Medium 3× Streamline/one-pass NR comparison above did not save power; it differs in model, NR and pacing, so it does not isolate any one of those choices.
+
+### Vulkan check: BG3
+
+**Baldur's Gate 3, RTX 5090D, 4K Vulkan, two NR passes configured and NR engaged, Medium 3×, Nexus FG input / Streamline output.** Same-condition still results:
+
+| Backend | Physical FPS | Physical 1% LOW | Mean physical input-to-base PCL (ms) | Mean board W | Peak VRAM MiB | Complete 3× groups |
+|---|---:|---:|---:|---:|---:|---:|
+| CUDA | 116.00 | 104.42 | 53.21 | 466.60 | 19550 | 388/388 |
+| DirectML | 116.00 | 108.43 | 49.49 | 469.96 | 17757 | 387/387 |
+
+Here DirectML maintained approximately 116 FPS with slightly higher whole-board power and lower peak VRAM. FrameView readings and CPU were unavailable; PCL is physical input-to-base timing, not the earlier FrameView PCL metric. During short camera movement the physical display FPS and 1% LOW were unavailable; attributed complete 3× groups were 75/75 CUDA and 74/75 DirectML, whose coverage was incomplete. Do not infer a missing physical frame from the unclassified group.
+
+**The Witcher 3:** the VFG route requires Nexus FG color input; native game frame generation input is outside this VFG route. Turning game FG off is not proof that an external Streamline owner has released the window. The attempted test did not establish a matching, active VFG backend, so it supplies no A/B performance result.
+
 ### Image quality and scene cuts (offline)
 
 Using held-out real Stray frames at 3× and flow 540, DirectML's PSNR was +3.61 dB (Medium) / +2.95 dB (High) on fast HDR movement versus CUDA; slow SDR movement differed by about −0.01 / +0.00 dB. Synthetic HUD results differed by −0.03 / −0.04 dB. These are sample-level comparisons, not a blanket visual-quality ranking.
@@ -116,6 +146,36 @@ NVIDIA 已验证配置为 RTX 5090D 单卡同适配器（同 LUID）DirectML 推
 | 转镜／DirectML | 116.06 | 71.58 | 52.19 | 423.46 | 15186 | 69/69 |
 
 平均 FPS、PCL 来自 FrameView；1% LOW 与已上屏完整组来自物理 ETW；功耗和显存为整卡统计，非单进程。**两者均约 116 FPS，无缺失补帧组，本次限帧条件下 DirectML 未省电。** DirectML 整卡显存占用较低，静止 PCL 较低但转镜时略高。单次同场对照并不能说明其他游戏、倍率或排帧路径都会得到改善。
+
+### 实机对照：高档 3× Nexus 排帧，本次同场实测明显降低功耗
+
+![三种不同实机配置分别进行 CUDA 与 DirectML 整卡功耗对照](images/vfg-portable-live-power.svg)
+
+**《迷失》Stray、RTX 5090D、4K DX11、NR 关闭、高档 3×、Nexus 软件排帧目标 116 FPS、版本 `8a5d8287`。** 相同存档、游戏构建、设置及转镜动作，两组均核实实际推理后端。分别采集约 10 秒静止和 1.8 秒短转镜。
+
+| 阶段／后端 | 物理上屏 FPS | FrameView FPS | 物理 1% LOW | 平均整卡功耗（W） | 峰值整卡显存（MiB） | CPU（单逻辑核=100%） | 已识别生成／基础帧 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 静止／CUDA | 114.80 | 114.71 | 67.65 | 430.50 | 13756 | 105.78% | 764/388 |
+| 静止／DirectML | 114.83 | 114.89 | 70.42 | 316.52 | 13643 | 96.29% | 763/388 |
+| 转镜／CUDA | 114.40 | 114.52 | 64.32 | 428.61 | 13763 | 105.83% | 135/69 |
+| 转镜／DirectML | 114.10 | 114.22 | 69.44 | 314.21 | 13645 | 99.72% | 135/69 |
+
+**上屏帧率基本相同，本次 DirectML 整卡功耗低约 114 W**（静止 −26.5%、转镜 −26.7%）。CPU 为游戏加 worker 在阶段起止点测得的合计占用；显存为整卡峰值而非单进程分配；PCL 数据不可用。FrameView 与物理 ETW 均显示约 114–115 FPS。DirectML 静止及两组转镜的补帧组归属不完整，已识别组中也有实际 2× 而非请求的 3×，不能视为全程完整 3×。
+
+此前中档 3×、单 Pass NR、Streamline 对照未省电；两种配置的模型、NR 和排帧方式不同，不能将差异单独归因于其中一项。
+
+### Vulkan 实机对照：BG3
+
+**《博德之门 3》、RTX 5090D、4K Vulkan、配置双 Pass NR 且 NR 实际开启、中档 3×、Nexus FG 输入／Streamline 输出。** 同条件静止阶段：
+
+| 后端 | 物理上屏 FPS | 物理 1% LOW | 平均物理输入至基础帧 PCL（ms） | 平均整卡功耗（W） | 峰值整卡显存（MiB） | 完整 3× 组 |
+|---|---:|---:|---:|---:|---:|---:|
+| CUDA | 116.00 | 104.42 | 53.21 | 466.60 | 19550 | 388/388 |
+| DirectML | 116.00 | 108.43 | 49.49 | 469.96 | 17757 | 387/387 |
+
+本次 DirectML 同样维持约 116 FPS，整卡功耗略高而峰值显存较低。无 FrameView 和 CPU 读数；PCL 为物理输入至基础帧的计时口径，与前述 FrameView PCL 不同。短转镜期间物理上屏 FPS、1% LOW 均无可用读数；可归属的完整 3× 组为 CUDA 75/75、DirectML 74/75，后者覆盖不完整，不能据未归属的一组推断丢帧。
+
+**《巫师 3》：** VFG 路线要求 Nexus FG 色彩帧输入，原生游戏帧生成输入不属于该 VFG 路线；游戏内关闭 FG 也不代表外部 Streamline 已释放窗口所有权。此次尝试未建立同条件、实际启用的 VFG 后端，不纳入 A/B 性能对照。
 
 ### 画质及场景切换（离屏）
 
