@@ -12,6 +12,33 @@ void CheckRawCompatibility(Check check) {
   {
     namespace routes = renodx::addons::dlss5::fg_route_recommendation;
     namespace demand = renodx::addons::dlss5::fg_route_demand;
+    const auto read = [&](const Raw& raw) {
+      return demand::Read(raw, Decode(raw).route, routes::Algorithm::FRAYXEL).demand;
+    };
+    const auto fresh = read({});
+    check(fresh.dynamic && fresh.implicit_dynamic && !fresh.software_auto && fresh.multiplier == 0,
+          "missing rate group defaults to native Auto, not software Auto");
+    for (const auto raw : {Raw{{"NRDLSSMFGDynamic","0"}}, Raw{{"NRDLSSMFGMultiplier","3"}},
+                           Raw{{"NRDLSSMFGDynamic","bad"}}, Raw{{"NRDLSSMFGDynamicTarget","120"}}}) {
+      const auto old = read(raw);
+      check(!old.dynamic && !old.implicit_dynamic, "saved historical/invalid rate never silently opts into Auto");
+    }
+    const auto explicit_dynamic = read({{"NRDLSSMFGDynamic","1"}});
+    check(explicit_dynamic.dynamic && !explicit_dynamic.implicit_dynamic, "explicit dynamic remains a requirement");
+    check(!MfgRate({{"NRIndependentFGBackend","1"},{"NRIndependentXeFGStreamline","1"}}).implicit_auto,
+          "legacy XeFG transition retains its own mode");
+    for (const auto support : {routes::Support::UNSUPPORTED, routes::Support::UNKNOWN, routes::Support::SUPPORTED}) {
+      const routes::RouteCapabilities caps{.streamline={routes::Support::SUPPORTED,routes::Reason::NONE,1,support}};
+      const auto selected=routes::Check(routes::Algorithm::FRAYXEL,routes::Method::STREAMLINE,caps,fresh);
+      check(selected.support==routes::Support::SUPPORTED && selected.multiplier==2,
+            "implicit Auto keeps confirmed fixed 2x Streamline even without confirmed native Dynamic");
+      const auto explicit_choice=routes::Check(routes::Algorithm::FRAYXEL,routes::Method::STREAMLINE,caps,explicit_dynamic);
+      check(explicit_choice.support==support,"explicit dynamic still respects actual support");
+    }
+  }
+  {
+    namespace routes = renodx::addons::dlss5::fg_route_recommendation;
+    namespace demand = renodx::addons::dlss5::fg_route_demand;
     const Raw raw{{"NRIndependentFGBackend", "3"}, {"NRDLSSMFGModel", "3"}, {"NRDLSSMFGDynamic", "1"},
                   {"NRDLSSMFGDynamicMaximum", "6"}, {"NRIndependentFGFrayxelQuality", "2"}};
     const auto route = Decode(raw);

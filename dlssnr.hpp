@@ -2719,7 +2719,8 @@ inline std::atomic_uint32_t dlss_mfg_model{ui::independent_fg_panel::kDefaultDls
 inline std::atomic_uint32_t independent_frayxel_quality{0};
 inline std::atomic_uint32_t frayxel_startup_quality{0};
 inline std::atomic_uint32_t dlss_mfg_multiplier{3};
-inline std::atomic_uint32_t dlss_mfg_dynamic{0}, dlss_mfg_dynamic_target{0}, dlss_mfg_dynamic_maximum{0};
+inline std::atomic_uint32_t dlss_mfg_dynamic{1}, dlss_mfg_dynamic_target{0}, dlss_mfg_dynamic_maximum{0};
+inline std::atomic_bool dlss_mfg_implicit_auto{true};
 inline std::atomic_uint32_t streamline_limiter{0}, streamline_limit_fps{0};
 
 inline temporal_backend::dlss_mfg::DynamicOptions ReadDlssMfgDynamic() noexcept {
@@ -35665,7 +35666,7 @@ inline constexpr Setting kSetFrayxelQuality{
 inline constexpr Setting kSetDlssMfgMultiplier{
     ui::independent_fg_panel::kDlssMfgMultiplierKey, &dlss_mfg_multiplier, 3u, SettingEffect::kNone};
 inline constexpr Setting kSetDlssMfgDynamic{
-    ui::independent_fg_panel::kDlssMfgDynamicKey, &dlss_mfg_dynamic, 0u, SettingEffect::kNone};
+    ui::independent_fg_panel::kDlssMfgDynamicKey, &dlss_mfg_dynamic, 1u, SettingEffect::kNone};
 inline constexpr Setting kSetDlssMfgDynamicTarget{
     ui::independent_fg_panel::kDlssMfgDynamicTargetKey, &dlss_mfg_dynamic_target, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetDlssMfgDynamicMaximum{
@@ -39326,8 +39327,11 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const bool dynamic = kSetDlssMfgDynamic.Displayed() != 0.f;
     std::array<const char*, panel::kDlssMfgMultipliers.size() + 1> choices{};
     std::copy_n(panel::kDlssMfgMultipliers.begin(), mfg_modes, choices.begin());
-    const bool offer_dynamic = window_sl.dynamic != routes::Support::UNSUPPORTED;
-    choices[mfg_modes] = "Dynamic";
+    const bool implicit_auto = menu.request ? fg_route_config::MfgRate(menu.request->raw).implicit_auto
+        : dlss_mfg_implicit_auto.load(std::memory_order_acquire);
+    const bool native_dynamic_available = window_sl.dynamic != routes::Support::UNSUPPORTED;
+    const bool offer_dynamic = native_dynamic_available || implicit_auto;
+    choices[mfg_modes] = "Auto";
     const auto fixed = static_cast<uint32_t>(kSetDlssMfgMultiplier.Displayed());
     const auto selected = dynamic ? (offer_dynamic ? static_cast<int>(mfg_modes) : -1)
         : fixed >= 2 && fixed <= mfg_modes + 1 ? static_cast<int>(fixed) - 2 : -1;
@@ -39340,12 +39344,18 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       const bool next_dynamic = static_cast<size_t>(clicked) == mfg_modes;
       CommitFgRateChoice(kSetDlssMfgMultiplier, kSetDlssMfgDynamic, next_dynamic ? std::nullopt : std::optional<uint32_t>(clicked + 2));
     }
-    if (text.modern && (dynamic || kSetDlssMfgMultiplier.Modified()) && ui::ResetButton("reset", mfg_modes == 1 ? "2x" : "3x")) {
-      CommitFgRateChoice(kSetDlssMfgMultiplier, kSetDlssMfgDynamic, static_cast<uint32_t>((std::min)(kSetDlssMfgMultiplier.fallback, static_cast<float>(mfg_modes + 1))));
+    if (text.modern && !implicit_auto && ui::ResetButton("reset", "Auto")) {
+      Setting::QueueInteractiveFgEdit({{kSetDlssMfgMultiplier.key, std::nullopt}, {kSetDlssMfgDynamic.key, std::nullopt},
+          {kSetDlssMfgDynamicTarget.key, std::nullopt}, {kSetDlssMfgDynamicMaximum.key, std::nullopt}},
+          {{&kSetDlssMfgMultiplier, 3.f}, {&kSetDlssMfgDynamic, 1.f},
+           {&kSetDlssMfgDynamicTarget, 0.f}, {&kSetDlssMfgDynamicMaximum, 0.f}});
     }
     ImGui::PopID();
-    if (dynamic && !offer_dynamic) ImGui::TextWrapped("%s", ui::Tr("Dynamic mode unavailable"));
-    if (kSetDlssMfgDynamic.Displayed() != 0.f && offer_dynamic) {
+    if (dynamic && !native_dynamic_available) {
+      if (implicit_auto) ImGui::TextWrapped("%s · %s", ui::Tr("Auto"), mfg_modes == 1 ? "2x" : "3x");
+      else ImGui::TextWrapped("%s", ui::Tr("Dynamic mode unavailable"));
+    }
+    if (kSetDlssMfgDynamic.Displayed() != 0.f && native_dynamic_available) {
       constexpr const char* maxima[]{"Auto", "2x", "3x", "4x", "5x", "6x"};
       constexpr uint32_t values[]{0, 2, 3, 4, 5, 6};
       ChoiceSetting(text, kSetDlssMfgDynamicMaximum, "Dynamic MFG maximum", std::span(maxima).first(mfg_modes + 1),
@@ -45215,6 +45225,9 @@ inline void LoadConfiguration() {
     }
     setting->u->store(value, std::memory_order_relaxed);
   }
+  const auto mfg_rate = fg_route_config::MfgRate(fg_raw);
+  dlss_mfg_dynamic.store(mfg_rate.dynamic, std::memory_order_relaxed);
+  dlss_mfg_implicit_auto.store(mfg_rate.implicit_auto, std::memory_order_release);
   native_dlaa_enabled = SanitizeEnumKey(saved_native_dlaa, 0u, 0u, 1u, kSetNativeDlaa.key);
   motion_estimator = SanitizeEnumKey(saved_motion_estimator, defaults::kMotionEstimator, 0u, 1u, kSetMotionEstimator.key);
   amd_analysis_detail = SanitizeEnumKey(saved_amd_analysis_detail, defaults::kAmdAnalysisDetail, 0u, 1u, kSetAmdAnalysisDetail.key);

@@ -40,6 +40,7 @@ struct Demand {
   uint32_t multiplier = 0;  // 0: choose the default within confirmed limits
   bool dynamic = false;
   bool software_auto = false;
+  bool implicit_dynamic = false;  // New-install intent, never a requirement to replace a valid fixed writer.
 };
 struct Recommendation {
   Method method;
@@ -72,7 +73,9 @@ constexpr Recommendation Check(Algorithm algorithm, Method method, const RouteCa
   if (!caps.max_generated) return {method, UNKNOWN, Reason::PENDING, 0};
   if (demand.multiplier && (demand.multiplier < 2 || demand.multiplier - 1 > caps.max_generated))
     return {method, UNSUPPORTED, Reason::MULTIPLIER, 0};
-  if ((demand.dynamic || demand.software_auto) && caps.dynamic != SUPPORTED)
+  // Implicit Auto asks for native Dynamic when available. Its fixed capacity
+  // remains usable, and it does not opt an independent writer into software Auto.
+  if ((demand.dynamic || demand.software_auto) && !demand.implicit_dynamic && caps.dynamic != SUPPORTED)
     return {method, caps.dynamic, caps.dynamic == UNKNOWN ? Reason::PENDING : Reason::DYNAMIC, 0};
   const uint32_t normal = method == Method::STREAMLINE ? 3u : 2u;
   return {method, SUPPORTED, Reason::NONE, demand.multiplier ? demand.multiplier

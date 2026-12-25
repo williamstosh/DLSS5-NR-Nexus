@@ -240,6 +240,9 @@ inline bool WriteFgRouteGroup(fg_route_config::Changes changes, uint32_t groups 
   }
   Overlay(&fg_route_state.raw, changes);
   fg_route_state.intent = Decode(fg_route_state.raw, fg_route_state.raw.contains(PENDING_EDIT) ? profiles::ExecutableOwner() : std::string_view{});
+  const auto mfg_rate = MfgRate(fg_route_state.raw);
+  dlss_mfg_dynamic.store(mfg_rate.dynamic, std::memory_order_relaxed);
+  dlss_mfg_implicit_auto.store(mfg_rate.implicit_auto, std::memory_order_release);
   if (changes.contains("NRIndependentFGBackend")) independent_dxgi_backend = fg_route_state.intent.route.backend;
   if (changes.contains("NRDLSSMFGModel")) dlss_mfg_model = fg_route_state.intent.route.model;
   if (changes.contains("NRIndependentXeFGHighMultiplierPacing")) {

@@ -83,6 +83,10 @@ void Run(Check&& check) {
   probe.demand = {.dynamic = true};
   state.bIsDynamicMFGSupported = sl::eFalse;
   check(probe.CheckState(state, display) == Reason::DYNAMIC, "current fixed-only SL session rejects dynamic");
+  const auto explicit_request = probe.demand;
+  probe.demand = {.dynamic = true, .implicit_dynamic = true};
+  check(probe.CheckState(state, display) == Reason::NONE, "new-install Auto retains a fixed-only Streamline session");
+  probe.demand = explicit_request;
   state.bIsDynamicMFGSupported = sl::eInvalid;
   check(probe.CheckState(state, display) == Reason::NONE, "unwritten dynamic support is pending");
   state.bIsDynamicMFGSupported = sl::eTrue;

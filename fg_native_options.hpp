@@ -78,6 +78,7 @@ static std::atomic<GameMfgMultiplier> game_mfg_multiplier{nullptr};
 static std::atomic<GameMfgPresent> game_mfg_present{nullptr};
 using ImplicitGameRate = bool (*)() noexcept;
 static std::atomic<ImplicitGameRate> implicit_game_rate{nullptr};
+static std::atomic<ImplicitGameRate> implicit_game_dynamic{nullptr};
 static std::atomic<temporal_backend::dlss_mfg::ReadDynamic> game_mfg_dynamic{nullptr};
 static std::atomic<temporal_backend::dlss_mfg::ReadReflexLimit> game_mfg_limit{nullptr};
 
@@ -125,6 +126,11 @@ struct GameMfgViewport {
     GameMfgRequest next{.multiplier = (original.mode == sl::DLSSGMode::eOff ? 0u : multiplier)};
     const auto support = DynamicSupport(owner, original.structVersion);
     const bool supported = support.value_or(false);
+    // An implicit Auto request keeps a valid fixed Streamline writer when the
+    // actual native SDK cannot enter Dynamic. Explicit requests retain their
+    // existing rejection/feedback semantics.
+    const auto implicit_auto = implicit_game_dynamic.load(std::memory_order_acquire);
+    if (dynamic.enabled && support == false && implicit_auto && implicit_auto()) dynamic = {};
     if (owner && owner == support_output && max_generated && next.multiplier > 1) {
       const bool rate_denied = (*max_generated == 0 || (next.multiplier - 1 > *max_generated && !(dynamic.enabled && supported)));
       const bool dynamic_denied = dynamic.enabled && support == false;
@@ -1490,8 +1496,10 @@ inline void PollReflexTranslation(bool output = false);
 inline void ConfigureGameMfg(GameMfgMultiplier control, GameMfgPresent present = nullptr,
                              temporal_backend::dlss_mfg::ReadDynamic read_dynamic = nullptr,
                              temporal_backend::dlss_mfg::ReadReflexLimit read_limit = nullptr,
-                             bool app_vsync = false, internal::ImplicitGameRate implicit = nullptr) noexcept {
+                             bool app_vsync = false, internal::ImplicitGameRate implicit = nullptr,
+                             internal::ImplicitGameRate implicit_auto = nullptr) noexcept {
   internal::implicit_game_rate.store(control ? implicit : nullptr, std::memory_order_release);
+  internal::implicit_game_dynamic.store(control ? implicit_auto : nullptr, std::memory_order_release);
   if (control && read_dynamic && read_limit) {
     const auto current = internal::game_vrr.load(std::memory_order_acquire);
     if (!current || current->app_vsync != app_vsync) {

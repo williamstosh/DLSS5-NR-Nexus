@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <map>
@@ -158,6 +159,29 @@ inline std::optional<uint32_t> Number(const Raw& raw, std::string_view key, uint
   const auto parsed = std::from_chars(text.data(), end, number);
   if (parsed.ec != std::errc{} || parsed.ptr != end || number < minimum || number > maximum) return {};
   return number;
+}
+
+struct MfgRatePreference {
+  bool dynamic = false;
+  bool implicit_auto = false;
+};
+
+inline MfgRatePreference MfgRate(const Raw& raw) {
+  // Absence is distinct from the old explicit fixed choice and from malformed
+  // data. Never turn a historical saved rate into a newly opted-in Auto.
+  constexpr std::array rate_keys{"NRDLSSMFGDynamic", "NRDLSSMFGMultiplier", "NRDLSSMFGDynamicTarget", "NRDLSSMFGDynamicMaximum"};
+  const bool has_rate = std::ranges::any_of(rate_keys, [&](auto key) { return raw.contains(key); });
+  const auto backend = Number(raw, "NRIndependentFGBackend", 0, 3);
+  const bool legacy = backend == 1 && Number(raw, "NRIndependentXeFGStreamline", 0, 1) == 1;
+  constexpr std::array local_rates{"NRIndependentXeFGFrames", "NRIndependentXeFGDynamic",
+      "NRIndependentXeFGDynamicMaxMultiplier", "NRIndependentVFGMultiplier", "NRIndependentVFGDynamic",
+      "NRIndependentVFGDynamicMaxMultiplier", "NRIndependentFGDynamicTargetFps"};
+  const bool previously_independent = (backend ? *backend != 3 : !Number(raw, "NRDLSSMFGModel", 0, 3));
+  const bool configured_other = previously_independent
+      && std::ranges::any_of(local_rates, [&](auto key) { return raw.contains(key); });
+  const bool implicit_auto = !has_rate && !legacy && !configured_other;
+  return {.dynamic = Number(raw, "NRDLSSMFGDynamic", 0, 1).value_or(implicit_auto ? 1u : 0u) != 0,
+          .implicit_auto = implicit_auto};
 }
 
 constexpr bool ValidPacing(uint32_t value) { return value == 0 || value == 1 || value == 3; }

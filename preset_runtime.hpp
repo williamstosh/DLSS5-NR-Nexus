@@ -222,6 +222,9 @@ inline presets::Document Capture(presets::Scope scope, const Json& metadata) {
     if (name == "NRIndependentXeFGStreamline" || name == "NRIndependentVFGPreferDriverPacing") continue;
     if ((name == "NRIndependentFGBackend" || name == "NRDLSSMFGModel" || name == "NRStreamlineLimiter"
          || name == "NRStreamlineLimitFps") && !fg.contains(name)) continue;
+    if (fg_route_config::MfgRate(fg).implicit_auto
+        && (name == "NRDLSSMFGMultiplier" || name == "NRDLSSMFGDynamic"
+         || name == "NRDLSSMFGDynamicTarget" || name == "NRDLSSMFGDynamicMaximum")) continue;
     if (!InScope(rule, scope, passes)) {
       continue;
     }
@@ -639,6 +642,10 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
       fg_changes["NRIndependentXeFGStreamline"] = {};
     }
     fg_changes["NRIndependentVFGPreferDriverPacing"] = {};
+    if (builtin_reset && document.settings.contains("NRDLSSMFGDynamic")) {
+      for (const auto* key : {"NRDLSSMFGMultiplier", "NRDLSSMFGDynamic",
+                             "NRDLSSMFGDynamicTarget", "NRDLSSMFGDynamicMaximum"}) fg_changes[key] = {};
+    }
   }
   std::shared_ptr<FgGroupUndo> fg_history = std::move(confirmed_history);
   if (confirmed_rows) fg_changes.clear();

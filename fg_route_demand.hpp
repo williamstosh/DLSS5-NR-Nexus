@@ -30,8 +30,9 @@ inline Selection Read(const fg_route_config::Raw& raw, fg_route_config::Route ro
                                 2, xe ? 6u : 8u);
     return {{dynamic ? maximum.value_or(0) : local_fixed.value_or(0), dynamic, dynamic}, true};
   }
-  const bool dynamic = Number(raw, "NRDLSSMFGDynamic", 0, 1).value_or(0) != 0;
-  return {{Number(raw, dynamic ? "NRDLSSMFGDynamicMaximum" : "NRDLSSMFGMultiplier", 2, 6).value_or(0), dynamic}};
+  const auto preference = fg_route_config::MfgRate(raw);
+  return {{Number(raw, preference.dynamic ? "NRDLSSMFGDynamicMaximum" : "NRDLSSMFGMultiplier", 2, 6).value_or(0),
+           preference.dynamic, false, preference.implicit_auto}};
 }
 
 inline fg_route_recommendation::Demand ForMethod(const fg_route_config::Raw& raw, fg_route_recommendation::Algorithm algorithm,
@@ -48,7 +49,7 @@ inline bool Matches(const fg_route_config::Raw& raw, fg_route_config::Route prio
   using namespace fg_route_recommendation;
   const auto wanted = Read(raw, prior, algorithm);
   const bool local = method != Method::STREAMLINE;
-  if (wanted.independent == local) return true;
+  if (wanted.independent == local || wanted.demand.implicit_dynamic) return true;
   const auto effective = ForMethod(raw, algorithm, method);
   if (wanted.demand.software_auto && !local) return false;
   if (wanted.demand.dynamic != effective.dynamic) return false;

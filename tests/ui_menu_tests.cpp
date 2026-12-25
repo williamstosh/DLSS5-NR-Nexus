@@ -757,9 +757,14 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       }
       {
         namespace mfg = temporal::dlss_mfg;
-        check(!runtime::ReadDlssMfgDynamic().enabled && runtime::kSetStreamlineLimiter.Get() == 0.f
-                  && runtime::kSetStreamlineLimitFps.Get() == 0.f,
-              "legacy profiles stay fixed and default to uncapped Reflex");
+        load_theme_case((section + "UiTheme=cyber_neon\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(runtime::ReadDlssMfgDynamic() == mfg::DynamicOptions{true, 0, 0}
+                  && runtime::dlss_mfg_implicit_auto.load(),
+              "new profiles default to native Auto with automatic target and ceiling");
+        load_theme_case((section + "UiTheme=cyber_neon\nNRDLSSMFGMultiplier=3\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(!runtime::ReadDlssMfgDynamic().enabled && !runtime::dlss_mfg_implicit_auto.load()
+                  && runtime::kSetStreamlineLimiter.Get() == 0.f && runtime::kSetStreamlineLimitFps.Get() == 0.f,
+              "legacy profiles with fixed rate stay fixed and default to uncapped Reflex");
         load_theme_case((section + "UiTheme=cyber_neon\nNRDLSSMFGDynamic=1\nNRDLSSMFGDynamicMaximum=4\n"
             "NRDLSSMFGDynamicTarget=120\nNRStreamlineLimiter=1\nNRStreamlineLimitFps=116\n").c_str(), ui::ThemeId::CYBER_NEON);
         check(runtime::ReadDlssMfgDynamic() == mfg::DynamicOptions{true, 120, 4}

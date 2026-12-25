@@ -3987,6 +3987,9 @@ inline std::shared_ptr<LegacyMfgWindow> BeginLegacyMfgWindow(HWND window, const 
 inline bool ImplicitMfgRate() noexcept {
   return !ReadInitialMfgPreferences().fixed;
 }
+inline bool ImplicitDynamicMfgRate() noexcept {
+  return dlss_mfg_implicit_auto.load(std::memory_order_acquire);
+}
 
 using InitialXeSSAdmission = temporal_backend::standalone_xefg::streamline::InitialXeSSAdmission;
 struct DxgiMfgCreation {
@@ -5087,7 +5090,7 @@ inline HRESULT CreateIndependentDxgiRoute(
                     || native_game_xefg::capacity.load(std::memory_order_acquire) == native_game_xefg::kLiveCapacity)
             ? dlss_mfg_multiplier.load(std::memory_order_relaxed) : model.multiplier;
       }, &ReadDlssMfgDynamic, &ReadStreamlineReflexLimit,
-          sync.status == 0 && sync.value == driver_game_settings::kVsyncApp, &ImplicitMfgRate);
+          sync.status == 0 && sync.value == driver_game_settings::kVsyncApp, &ImplicitMfgRate, &ImplicitDynamicMfgRate);
     }
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
     const bool dx12 = SUCCEEDED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&queue)));
@@ -5575,7 +5578,7 @@ inline HRESULT CreateIndependentDxgi(
         if (!CurrentFgRouteRevision(intent.revision)) return S_FALSE;
       } else {
         initial->demand = {.multiplier = (dynamic.enabled ? dynamic.maximum : ImplicitMfgRate() ? 0u : dlss_mfg_multiplier.load()),
-                           .dynamic = dynamic.enabled};
+                           .dynamic = dynamic.enabled, .implicit_dynamic = ImplicitDynamicMfgRate()};
       }
       const auto hr = CreateIndependentDxgiRoute(request, output, {}, false, initial);
       // No physical swapchain was attempted when the current SDK issued this exclusion.
