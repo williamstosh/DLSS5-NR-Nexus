@@ -1711,39 +1711,77 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         }
         fit_settings_page();
       };
-      check(!shows_temporal_text(ui::Tr("HDR format")), "an unrequested HDR converter keeps calibration controls hidden");
+      const auto manual_format_id = ImHashStr("##value", 0, ImHashStr("NRHdrOutput", 0, settings->ID));
+      const auto no_manual_format = [&] {
+        return !items.contains(manual_format_id) && !shows_temporal_text(ui::Tr("HDR format"));
+      };
+      const auto no_delivered_format = [&] {
+        return std::ranges::none_of(rendered_text, [&](const auto& item) {
+          return item.window == settings &&
+              (item.text == ui::Tr("HDR10") || item.text == ui::Tr("scRGB")
+               || item.text.find(" · HDR10 · ") != std::string::npos
+               || item.text.find(" · scRGB · ") != std::string::npos);
+        });
+      };
+      check(no_manual_format(), "HDR format has no player setting");
       choose_setting(settings, runtime::kSetHdrBackend, "RenoFX");
       fit_settings_page();
-      check(shows_temporal_text(ui::Tr("Restart the game to enable HDR conversion.")) && !shows_temporal_text(hdr_receipt),
-            "an HDR request alone cannot confirm the output");
+      check(shows_temporal_text(ui::Tr("Restart the game to enable HDR conversion.")) && no_delivered_format()
+                && no_manual_format(),
+            "an HDR request alone cannot confirm or select the output format");
       publish({.state = hdr::State::NATIVE});
-      check(shows_temporal_text(ui::Tr("HDR input detected. Conversion skipped.")), "native HDR uses the original image");
+      check(shows_temporal_text(ui::Tr("HDR input detected. Conversion skipped.")) && no_delivered_format(),
+            "native HDR without a received format only reports the detected input");
+      publish({.state = hdr::State::NATIVE, .output = 2});
+      check(shows_temporal_text(ui::Tr("HDR input detected. Conversion skipped."))
+                && shows_temporal_text(ui::Tr("scRGB")) && !shows_temporal_text(ui::Tr("HDR10")),
+            "native HDR reports the received scRGB format");
+      publish({.state = hdr::State::EXTERNAL});
+      check(shows_temporal_text(ui::Tr("Another HDR converter is active.")) && no_delivered_format(),
+            "an external converter without a received format is not reported as HDR10 or scRGB");
+      publish({.state = hdr::State::EXTERNAL, .output = 1});
+      check(shows_temporal_text(ui::Tr("Another HDR converter is active."))
+                && shows_temporal_text(ui::Tr("HDR10")) && !shows_temporal_text(ui::Tr("scRGB")),
+            "external HDR reports the received HDR10 format");
       choose_setting(settings, runtime::kSetHdrBackend, "NVIDIA TrueHDR");
-      choose_setting(settings, runtime::kSetHdrOutput, "scRGB");
-      publish({.state = hdr::State::FALLBACK, .backend = 1, .output = 1, .requested_output = 1,
-               .peak_nits = 1000, .width = 3840, .height = 2160, .accepted = 1});
+      publish({.state = hdr::State::FALLBACK, .backend = 1, .output = 1,
+               .peak_nits = 1000, .width = 3840, .height = 2160, .accepted = 1, .internal_encoding = 2});
       check(shows_temporal_text("RenoFX · HDR10 · 1000 nit")
                 && shows_temporal_text(ui::Tr("The selected mode is unavailable. Using RenoFX."))
-                && shows_temporal_text(ui::Tr("Restart the game to change the HDR format.")),
-            "the accepted converter stays distinct from pending format and unavailable backend requests");
-      if (!show_truehdr) {
-        choose_setting(settings, runtime::kSetHdrBackend, "RenoFX + HAnS");
-        choose_setting(settings, runtime::kSetHdrOutput, "HDR10");
-      }
+                && no_manual_format(),
+            "the accepted fallback and physical format stay distinct from backend and internal encoding");
+      publish({.state = hdr::State::ACTIVE, .backend = 3, .output = 2,
+               .peak_nits = 1000, .accepted = 1, .internal_encoding = 1});
+      check(shows_temporal_text("NVIDIA TrueHDR · scRGB · 1000 nit")
+                && !shows_temporal_text("NVIDIA TrueHDR · HDR10 · 1000 nit"),
+            "a received scRGB output is reported even when the intermediate is HDR10");
+      publish({.state = hdr::State::ACTIVE, .backend = 3,
+               .peak_nits = 1000, .accepted = 1, .internal_encoding = 2});
+      check(shows_temporal_text(ui::Tr("Unconfirmed")) && no_delivered_format(),
+            "internal encoding without a confirmed physical format does not advertise HDR output");
+      choose_setting(settings, runtime::kSetHdrBackend, "Off");
+      publish({.state = hdr::State::OFF});
+      check(shows_temporal_text(ui::Tr("SDR uses paper white until you restart the game.")) && no_delivered_format()
+                && no_manual_format(),
+            "turning the converter off does not leave a stale HDR output format");
+      choose_setting(settings, runtime::kSetHdrBackend, show_truehdr ? "NVIDIA TrueHDR" : "RenoFX + HAnS");
       runtime::kSetHdrHudProtection.Commit(75.f);
       fit_settings_page();
       const auto protection = items.at(setting_value_id(settings, runtime::kSetHdrHudProtection));
       click(protection);
       check(runtime::ReadPresentRestoreRaw("NRHdrBackend") == (show_truehdr ? "3" : "2")
-                && runtime::ReadPresentRestoreRaw("NRHdrOutput") == (show_truehdr ? "2" : "1")
+                && !runtime::ReadPresentRestoreRaw("NRHdrOutput")
                 && runtime::ReadPresentRestoreRaw("NRHdrHudProtection") == "50"
                 && runtime::enabled.load() == nr_enabled && !runtime::kSetUnifiedDlssSr.Get() && !runtime::kSetVideoSrMode.Get()
                 && profile::Snapshot() == initial,
-            "the converter, target and HUD control persist without changing NR, SR or profiles");
-      publish({.state = hdr::State::ACTIVE, .backend = hdr::backend.load(), .output = hdr::output.load(),
-               .requested_output = hdr::output.load(), .peak_nits = 1000, .width = 3840, .height = 2160, .accepted = 32,
+            "the converter and HUD control persist without an output-format setting or changes to NR, SR or profiles");
+      // The display format may differ from the intermediate encoding, including
+      // when an FG presenter converts its intermediate to the physical output.
+      const unsigned actual_format = (show_truehdr ? 2u : 1u);
+      publish({.state = hdr::State::ACTIVE, .backend = hdr::backend.load(), .output = actual_format,
+               .peak_nits = 1000, .width = 3840, .height = 2160, .accepted = 32,
                .display = {.peak_nits = 1000, .hdr_active = true},
-               .peak_source = hdr::PeakSource::DISPLAY});
+               .peak_source = hdr::PeakSource::DISPLAY, .internal_encoding = (show_truehdr ? 1u : 2u)});
       // The mode selector shares the player-owned peak setting, but uses an
       // independent ImGui scope so the manual slider can appear underneath.
       const runtime::Setting peak_mode{"##hdr_peak_source", &hdr::peak_nits, 0u, runtime::SettingEffect::kNone};
@@ -1756,9 +1794,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(hdr::peak_nits == 0 && runtime::ReadPresentRestoreRaw("NRHdrPeakNits") == "0",
             "Auto mode clears the manual override through the production setting.");
       check(shows_temporal_text(hdr_receipt)
-                && !shows_temporal_text(ui::Tr("Restart the game to change the HDR format.")),
+                && no_manual_format(),
             "the current HDR format, backend and target use the accepted output receipt");
-      interaction = "real HDR controls with synthetic native, fallback and active outputs";
+      interaction = "real HDR controls with synthetic unconfirmed, native, external, fallback, off and physically received outputs";
     }
     ImGuiID fg_switch_id = 0;
     ImRect motion_bounds;

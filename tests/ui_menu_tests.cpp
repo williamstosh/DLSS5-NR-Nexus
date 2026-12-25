@@ -539,9 +539,11 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         return std::ranges::all_of(runtime::kHdrSettings, [](const auto* field) { return !field->Modified(); });
       };
       check(defaults() && !hdr::Requested(), "older configurations do not request HDR output");
+      load_theme_case((section + "UiTheme=cyber_neon\nNRHdrOutput=2\n").c_str(), ui::ThemeId::CYBER_NEON);
+      check(defaults() && !hdr::Requested(), "a legacy HDR format preference alone cannot request HDR output");
+      load_theme_case((section + "UiTheme=cyber_neon\n").c_str(), ui::ThemeId::CYBER_NEON);
       const auto previous = runtime::profile_ui::Snapshot();
       runtime::kSetHdrBackend.Commit(3.f);
-      runtime::kSetHdrOutput.Commit(2.f);
       runtime::kSetHdrPeakNits.Commit(3200.f);
       runtime::kSetHdrPaperWhite.Commit(240.f);
       runtime::kSetHdrHighlights.Commit(92.f);
@@ -551,7 +553,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       runtime::LoadConfiguration();
       check(hdr::ReadSettings() == hdr::Settings{.backend = hdr::Backend::TRUEHDR, .peak_nits = 2000, .paper_white_nits = 240,
                 .highlights = 92, .saturation = 115, .contrast = 95, .hud_protection = 85}
-                && hdr::output == 2u && hdr::peak_nits == 3200u && runtime::kSetHdrPeakNits.Displayed() == 2000.f
+                && !runtime::ReadPresentRestoreRaw("NRHdrOutput") && hdr::peak_nits == 3200u && runtime::kSetHdrPeakNits.Displayed() == 2000.f
                 && previous == runtime::profile_ui::Snapshot(),
             "TrueHDR honors the model peak limit without changing the game's saved target or NR profile");
       runtime::kSetHdrBackend.Commit(2.f);
@@ -581,11 +583,11 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                 && !adapter::ValidateValue(*presets::FindRule("NRHdrPeakNits"), 399u),
             "Preset Auto sentinel and range validation remain consistent.");
       check(adapter::PreviewValue(presets::FindRule("NRHdrBackend"), 2u) == ui::Tr("RenoFX + HAnS")
-                && adapter::PreviewValue(presets::FindRule("NRHdrOutput"), 2u) == ui::Tr("scRGB")
-                && adapter::PreviewValue(presets::FindRule("NRHdrOutput"), 0u) == "0"
+                && !presets::FindRule("NRHdrOutput")
+                && !adapter::Capture(presets::Scope::FULL, Json::object()).settings.contains("NRHdrOutput")
                 && adapter::PreviewValue(presets::FindRule("NRHdrPeakNits"), 3200u) == "3200 nit"
                 && adapter::PreviewValue(presets::FindRule("NRHdrHighlights"), 92u) == "92%",
-            "HDR previews name the format and backend and leave invalid values visible");
+            "HDR presets name the backend and controls but have no output-format preference");
       load_theme_case((section + "UiTheme=cyber_neon\nNRHdrBackend=3x\nNRHdrOutput=0\nNRHdrPeakNits=4001\nNRHdrRhiPeakNits=399\n"
                          "NRHdrPaperWhite=79\nNRHdrHighlights=100.1\nNRHdrSaturation=201\n"
                          "NRHdrContrast=-1\nNRHdrHudProtection=101\n").c_str(), ui::ThemeId::CYBER_NEON);
