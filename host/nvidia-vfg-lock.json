@@ -19,6 +19,11 @@
     "version": "1.8.3.0",
     "sha256": "0CC98643A76C05CA6D73EC81A898D545B18E5C080667D72854A1BFAEBD56E1ED"
   },
+  "trueHdr": {
+    "dll": "nvngx_truehdr.dll",
+    "version": "1.2.3.0",
+    "sha256": "90E1D0884276F3E9B5F17756DF46667C7B16AAB0413BB56E27DE7C8A0CF10D75"
+  },
   "licenses": [
     "NVIDIA-Open-Model-License-Agreements-24-10-2025.pdf",
     "NVIDIA-Software-License-Agreement-2025.05.05.pdf",

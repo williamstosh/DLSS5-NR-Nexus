@@ -142,14 +142,25 @@ if ($PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) {
         $taskVfgExpected["NR-Nexus/nvidia-vfg/nvvfx/libs/$taskName"] = "nvvfx/libs/$taskName"
     }
     $taskVfgExpected['NR-Nexus/nvngx_vsr.dll'] = 'nvvfx/libs/nvngx_vsr.dll'
+    $taskVfgExpected['NR-Nexus/nvngx_truehdr.dll'] = 'nvvfx/libs/nvngx_truehdr.dll'
     foreach ($taskName in $taskVfgLock.licenses) {
-        $taskVfgExpected["licenses/temporal/NVIDIA-VFG/$taskName"] = "nvidia_vfx-$($taskVfgLock.wheel.version).dist-info/licenses/packaging/$taskName"
+        $taskVfgExpected["NR-Nexus/licenses/temporal/NVIDIA-VFG/$taskName"] = "nvidia_vfx-$($taskVfgLock.wheel.version).dist-info/licenses/packaging/$taskName"
     }
 }
 if ($RhiCore) { $taskArguments.RhiCore = $true }
 $taskResult = & $taskPackage @taskArguments
 if ($RhiCore) {
     & (Join-Path $taskRoot 'tools/check-rhi-package.ps1') -ManifestPath $taskResult.RhiAssets.ManifestPath
+    $taskManifest = Get-Content -LiteralPath $taskResult.RhiAssets.ManifestPath -Raw | ConvertFrom-Json
+    $taskTrueHdr = @($taskManifest.files | Where-Object path -CEQ 'NR-Nexus/nvngx_truehdr.dll')
+    Assert-Test ($taskTrueHdr.Count -eq 1 -and -not $taskTrueHdr[0].PSObject.Properties['source'] -and
+        $taskTrueHdr[0].sha256 -ceq $taskVfgLock.trueHdr.sha256) 'TrueHDR must ship in Core for existing Maxine caches.'
+    $taskMaxine = @($taskManifest.files | Where-Object { $_.PSObject.Properties['source'] -and $_.source -ceq 'maxine' })
+    $taskMaxineCache = @('NR-Nexus/nvngx_vsr.dll') + @($taskVfgLock.runtime | ForEach-Object { "NR-Nexus/nvidia-vfg/nvvfx/libs/$_" })
+    Assert-Test (-not (Compare-Object $taskMaxineCache @($taskMaxine.path) -CaseSensitive) -and
+        $taskManifest.sources.maxine.archiveSha256 -ceq $taskVfgLock.wheel.sha256) 'Maxine cache changed while adding TrueHDR.'
+    Assert-Test (-not ($taskManifest.files | Where-Object { $_.destination -clike 'NR-Nexus/licenses/*' -and $_.PSObject.Properties['source'] })) 'RHI license documents must ship in Core.'
+    $taskPassed++
     Assert-Test (-not $taskResult.LatestCore -and -not $taskResult.LatestCoreError) 'Isolated package touched the fixed local Core directory.'
     & (Join-Path $PSScriptRoot 'run-local-core-tests.ps1') -ManifestPath $taskResult.RhiAssets.ManifestPath -OutputDirectory (Join-Path $taskOutput 'local-core-tests')
     $taskArguments.Remove('RhiCore')
@@ -160,7 +171,7 @@ $taskZip = [IO.Compression.ZipFile]::OpenRead($taskResult.ArchivePath)
 try {
     $taskNames = @($taskZip.Entries | ForEach-Object FullName)
     $taskExpected = @('renodx-dlss5.addon64', 'licenses/LICENSE', 'licenses/THIRD_PARTY_NOTICES.md', 'NR-Nexus-Quick-Start.txt', 'NR-Nexus/VERSION.txt', 'NR-Nexus/nvngx_dlssnr.dll',
-        'licenses/RenoDX/LICENSE', 'licenses/RenoDX/NOTICE.txt', 'licenses/Detours/LICENSE.md',
+        'licenses/RenoDX/LICENSE', 'licenses/RenoDX/NOTICE.txt', 'NR-Nexus/licenses/RenoFX/LICENSE', 'licenses/Detours/LICENSE.md',
         'licenses/ReShade/LICENSE.md', 'licenses/DearImGui/LICENSE.txt', 'licenses/nlohmann-json/LICENSE.MIT',
         'licenses/nlohmann-json/NOTICE.txt', 'licenses/Streamline/license.txt', 'licenses/Streamline/NOTICE.txt',
         'licenses/NVIDIA-DLSS/LICENSE.txt')
@@ -174,8 +185,10 @@ try {
     $taskExpected += @($taskFrayxelDll, $taskFrayxelLicense)
     $taskExpected += @($taskXeFgExpected.Keys)
     $taskExpected += @($taskVfgExpected.Keys)
+    if ($taskVfgLock) { $taskExpected += 'NR-Nexus/licenses/temporal/NVIDIA-VFG/Notice.txt' }
     Assert-Test ($taskNames.Count -eq $taskExpected.Count -and
         -not (Compare-Object $taskExpected $taskNames -CaseSensitive)) 'Complete ZIP whitelist mismatch.'
+    Assert-Test ((Read-ZipText 'NR-Nexus/licenses/RenoFX/LICENSE') -ceq [IO.File]::ReadAllText((Join-Path $taskRoot 'third_party/renofx/LICENSE'))) 'RenoFX license differs from the source.'
     $taskEffectText = Read-ZipText 'reshade-shaders/Shaders/NR Nexus.fx'
     Assert-Test ($taskEffectText -ceq [IO.File]::ReadAllText((Join-Path $taskRoot 'distribution/NR Nexus.fx')) -and
         $taskEffectText -cmatch '\btechnique\s+NRNexus_Present\b' -and $taskEffectText -cmatch '\bui_label\s*=\s*"NR Nexus \(Drag to Set NR Position\)"' -and
@@ -296,6 +309,9 @@ try {
         Assert-Test ($taskVfgSummary.SdkVersion -ceq $taskVfgLock.sdkVersion -and
             $taskVfgSummary.VideoSuperResolution.dll -ceq 'nvngx_vsr.dll' -and
             $taskVfgSummary.VideoSuperResolution.version -ceq $taskVfgLock.videoSuperResolution.version -and
+            $taskVfgSummary.TrueHDR.dll -ceq 'nvngx_truehdr.dll' -and
+            $taskVfgSummary.TrueHDR.version -ceq $taskVfgLock.trueHdr.version -and
+            $taskVfgSummary.TrueHDR.sha256 -ceq $taskVfgLock.trueHdr.sha256 -and
             $taskVfgSummary.Wheel.filename -ceq $taskVfgLock.wheel.filename -and
             $taskVfgSummary.Wheel.url -ceq $taskVfgLock.wheel.url -and
             $taskVfgSummary.Wheel.version -ceq $taskVfgLock.wheel.version -and
@@ -303,6 +319,8 @@ try {
             $taskVfgSummary.EmbeddedModelPackage -ceq 'NR-Nexus/nvidia-vfg/nvvfx/libs/nvVFXVideoFrameGeneration.dll') 'NVIDIA VFG source metadata mismatch.'
         Assert-Test ($taskVfgSummary.Inputs.Count -eq $taskVfgExpected.Count -and
             -not (Compare-Object @($taskVfgExpected.Keys) @($taskVfgSummary.Inputs.package) -CaseSensitive)) 'NVIDIA VFG receipt whitelist mismatch.'
+        Assert-Test ((Read-ZipText 'NR-Nexus/licenses/temporal/NVIDIA-VFG/Notice.txt').Trim() -ceq
+            'Licensed by NVIDIA Corporation under the NVIDIA Open Model License') 'Missing NVIDIA model attribution.'
         $taskVfgWheelZip = [IO.Compression.ZipFile]::OpenRead($taskArguments.NvidiaVfgWheelPath)
         try {
             foreach ($taskVfgInput in $taskVfgSummary.Inputs) {
@@ -450,12 +468,12 @@ Assert-Test (-not (Test-Path -LiteralPath $taskNegative.OutputDirectory)) 'Rejec
 $taskTemporalFixture = Join-Path $taskOutput 'temporal-candidate'
 [void][IO.Directory]::CreateDirectory($taskTemporalFixture)
 $taskTemporalBinary = Join-Path $taskTemporalFixture 'renodx-dlss5.addon64'
-Copy-Item -LiteralPath $taskBinary -Destination $taskTemporalBinary
+Add-TestReadOnlyInputLink -Directory $taskOutput -Source $taskBinary -Destination $taskTemporalBinary
 $taskNegative.BinaryPath = $taskTemporalBinary
 Assert-PackageRejected $taskNegative 'Missing temporal companion'
 $taskFixtureCompanion = Join-Path $taskTemporalFixture $taskCompanionName
 [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($taskFixtureCompanion))
-Copy-Item -LiteralPath $taskCompanionPath -Destination $taskFixtureCompanion
+Add-TestReadOnlyInputLink -Directory $taskOutput -Source $taskCompanionPath -Destination $taskFixtureCompanion
 $taskFirstTemporalInput = $taskTemporalLock.redistributables[0]
 Assert-Test ($taskFirstTemporalInput.package -ceq 'NR-Nexus/nvngx_dlss.dll') 'Expected a private DLSS SR input.'
 [IO.File]::WriteAllText((Join-Path $taskTemporalFixture 'nvngx_dlss.dll'), 'Game-owned SR must not be packaged.')
@@ -518,7 +536,7 @@ $taskFixture = Join-Path $taskOutput 'missing-quick-start-source'
 foreach ($taskDirectory in @('tools', 'host', 'distribution')) {
     [IO.Directory]::CreateDirectory((Join-Path $taskFixture $taskDirectory)) | Out-Null
 }
-foreach ($taskFile in @('tools/package.ps1', 'tools/local-core.ps1', 'tools/check-version.ps1', 'host/lock.json', 'host/temporal-lock.json', 'host/frayxel-lock.json',
+foreach ($taskFile in @('tools/package.ps1', 'tools/package-identity.ps1', 'tools/local-core.ps1', 'tools/check-version.ps1', 'host/lock.json', 'host/temporal-lock.json', 'host/frayxel-lock.json',
     'host/frayxel-source-lock.json', 'host/frayxel-device-identity.patch', 'tools/frayxel-build-identity.ps1', 'tools/build-frayxel-source.ps1',
     'version.h', 'brand.h', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
     Copy-Item -LiteralPath (Join-Path $taskRoot $taskFile) -Destination (Join-Path $taskFixture $taskFile)

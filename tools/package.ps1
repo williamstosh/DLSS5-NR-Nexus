@@ -17,7 +17,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'package-identity.ps1')
 Assert-PackageIdentityMode ([bool]$LocalDevelopment) $ExpectedTag $LocalSourceCommit ($env:CI -in 'true','1' -or $env:GITHUB_ACTIONS -in 'true','1')
-if ($RhiCore -and -not $PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) { throw 'RHI packaging requires the pinned VFG/VSR inputs.' }
+if ($RhiCore -and -not $PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) { throw 'RHI packaging requires the pinned VFG/VSR/TrueHDR inputs.' }
 $taskRoot = Split-Path -Parent $PSScriptRoot
 $taskBinary = (Resolve-Path -LiteralPath $BinaryPath).Path
 $taskBinaryDirectory = Split-Path -Parent $taskBinary
@@ -153,12 +153,18 @@ if ($PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) {
     foreach ($taskName in $taskVfgLock.runtime) {
         $taskVfgEntries["$taskVfgRuntimeDirectory/$taskName"] = "nvvfx/libs/$taskName"
     }
-    # NGX resolves VSR beside the SR runtime in the add-on's private feature directory.
-    $taskVsrName = $taskVfgLock.videoSuperResolution.dll
-    $taskVfgEntries["NR-Nexus/$taskVsrName"] = "nvvfx/libs/$taskVsrName"
-    foreach ($taskName in $taskVfgLock.licenses) {
-        $taskVfgEntries["licenses/temporal/NVIDIA-VFG/$taskName"] = "nvidia_vfx-$($taskVfgLock.wheel.version).dist-info/licenses/packaging/$taskName"
+    # NGX resolves both video features beside the add-on's private SR runtime.
+    $taskNgxHashes = @{}
+    foreach ($taskFeature in @($taskVfgLock.videoSuperResolution, $taskVfgLock.trueHdr)) {
+        $taskFeaturePath = "NR-Nexus/$($taskFeature.dll)"
+        $taskVfgEntries[$taskFeaturePath] = "nvvfx/libs/$($taskFeature.dll)"
+        $taskNgxHashes[$taskFeaturePath] = $taskFeature.sha256
     }
+    $taskVfxNotices = 'NR-Nexus/licenses/temporal/NVIDIA-VFG'
+    foreach ($taskName in $taskVfgLock.licenses) {
+        $taskVfgEntries["$taskVfxNotices/$taskName"] = "nvidia_vfx-$($taskVfgLock.wheel.version).dist-info/licenses/packaging/$taskName"
+    }
+    $taskFiles["$taskVfxNotices/Notice.txt"] = [Text.Encoding]::UTF8.GetBytes("Licensed by NVIDIA Corporation under the NVIDIA Open Model License`n")
 
     # Verify and read the same wheel handle. The feature DLL already contains the model weights.
     $taskVfgStream = [IO.File]::OpenRead($taskVfgWheel)
@@ -176,9 +182,12 @@ if ($PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) {
                 try { $taskVfgBytes = $taskVfgReader.ReadBytes([int]$taskVfgEntry.Length) }
                 finally { $taskVfgReader.Dispose() }
                 if ($taskVfgBytes.Length -ne $taskVfgEntry.Length) { throw "Incomplete NVIDIA VFG wheel entry: $taskVfgSource" }
+                $taskVfgInputHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskVfgBytes))
+                if ($taskNgxHashes.ContainsKey($taskName) -and $taskVfgInputHash -ine $taskNgxHashes[$taskName]) {
+                    throw "NVIDIA NGX runtime differs from the lock: $taskName"
+                }
                 $taskFiles[$taskName] = $taskVfgBytes
-                [ordered]@{source = $taskVfgSource; package = $taskName;
-                    sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskVfgBytes))}
+                [ordered]@{source = $taskVfgSource; package = $taskName; sha256 = $taskVfgInputHash}
             }
         } finally { $taskVfgZip.Dispose() }
     } finally { $taskVfgStream.Dispose() }
@@ -188,6 +197,7 @@ if ($PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) {
         Wheel = $taskVfgLock.wheel
         EmbeddedModelPackage = "$taskVfgRuntimeDirectory/$($taskVfgLock.embeddedModelDll)"
         VideoSuperResolution = $taskVfgLock.videoSuperResolution
+        TrueHDR = $taskVfgLock.trueHdr
         Inputs = @($taskVfgInputs)
     }
 }
@@ -356,6 +366,8 @@ foreach ($taskNotice in $taskReShadeNoticeLock.notices) {
     $taskFiles[$taskRelativeNotice] = $taskNoticeBytes
 }
 Assert-PinnedRepository $taskHost $taskLock.host.commit
+$taskFiles['NR-Nexus/licenses/RenoFX/LICENSE'] = [IO.File]::ReadAllBytes((Join-Path $taskRoot 'third_party/renofx/LICENSE'))
+if (-not $taskFiles['NR-Nexus/licenses/RenoFX/LICENSE'].Length) { throw 'Empty RenoFX license.' }
 $taskFiles['licenses/RenoDX/LICENSE'] = Read-PinnedFile $taskHost $taskLock.host.commit 'LICENSE'
 $taskHostNotices = foreach ($taskHeader in @(
     'src/utils/directx.hpp', 'src/utils/float16.hpp', 'src/utils/path.hpp', 'src/utils/vtable.hpp',

@@ -39,7 +39,9 @@ foreach ($entry in $Streamline.runtime) {
     $runtime["NR-Nexus/streamline/$([IO.Path]::GetFileName($entry.path))"] = @('streamline', $entry.path)
 }
 foreach ($path in $VfgEntries.Keys) {
-    if ($path.StartsWith('NR-Nexus/', [StringComparison]::Ordinal)) {
+    # A missing Maxine cache entry forces RHI to download the full ZIP. Ship the
+    # small TrueHDR feature and all notices in Core so existing caches still work.
+    if ($path -clike 'NR-Nexus/*.dll' -and $path -cne "NR-Nexus/$($Vfg.trueHdr.dll)") {
         $runtime[$path] = @('maxine', $VfgEntries[$path])
     }
 }

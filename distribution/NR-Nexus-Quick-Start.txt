@@ -18,6 +18,10 @@ English
 3. Launch the game and use Home (usually) to open ReShade > Add-ons > NR Nexus.
    Enable NR, start with Balanced, and compare off/on in one scene.
    Frame generation is optional and can be used independently. Select a supported algorithm/output in the menu.
+   For an SDR game, turn on Windows HDR and turn off other SDR-to-HDR converters.
+   Under Quality > Processing & compatibility > SDR to HDR, choose RenoFX, RenoFX + HAnS
+   or NVIDIA TrueHDR. Restart the game after first enabling HDR or changing the HDR format.
+   HDR works with NR off.
 4. Default hotkeys (new installs):
    Home - ReShade menu       F3 - comparison screenshot
    F6   - NR on/off          F7 - frame generation on/off
@@ -41,6 +45,9 @@ For detailed installation, updates, uninstall, settings and troubleshooting, ope
 3. 进入游戏，通常按 Home 打开 ReShade，进入 Add-ons > NR Nexus。
    开启 NR，从均衡预设起步，在同一场景对比开／关。
    补帧可独立使用；在菜单选择兼容的补帧算法与输出方式。
+   SDR 游戏可单独开启 HDR，无需开启 NR。先打开 Windows HDR，关闭其他 SDR 转 HDR 方案。
+   在“画质 > 处理与兼容性 > SDR 转 HDR”中选择 RenoFX、RenoFX + HAnS 或 NVIDIA TrueHDR。
+   首次启用 HDR 或更改 HDR 格式后重启游戏。
 4. 默认快捷键（全新安装）：
    Home - ReShade 菜单      F3  - 对比截图
    F6   - 切换 NR           F7  - 切换补帧

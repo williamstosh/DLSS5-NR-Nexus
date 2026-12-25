@@ -17,6 +17,10 @@ table describes their build provenance, not a requirement to download an SDK.
 A manager seeds these files from verified old staging, its versioned vendor
 caches or this release's full ZIP. In particular the installer does not need
 Python or the Maxine wheel. Only byte-identical files are interchangeable.
+The VFG and VSR files reuse the Maxine cache. Core includes the small
+`NR-Nexus/nvngx_truehdr.dll` from the same pinned wheel so an existing cache
+can receive TrueHDR without a full download. Both ZIPs include the RenoFX
+license and NVIDIA VFX notices under `NR-Nexus/licenses/`.
 
 RHI deploys neither the bundled ReShade nor manual-install scripts or the
 offline guide. Both install paths put required notices under the private
