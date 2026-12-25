@@ -2195,7 +2195,8 @@ inline void Stop() noexcept {
   }
 }
 
-inline bool GameHasMfgProvider(const void* origin, std::span<const void* const> stack) noexcept {
+inline bool GameHasMfgProvider(const void* origin, std::span<const void* const> stack,
+                               bool require_provider_caller = false) noexcept {
   // A driver update can load several Streamline plugins under the same
   // opaque filename. Authenticate the actual DXGI caller by its own gateway.
   const auto is_provider = [](const void* address) {
@@ -2203,6 +2204,7 @@ inline bool GameHasMfgProvider(const void* origin, std::span<const void* const> 
     return image.options != nullptr && image.HasPresentPair();
   };
   if (is_provider(origin) || std::ranges::any_of(stack, is_provider)) return true;
+  if (require_provider_caller) return false;
 
   // Some games enter DXGI through the interposer alone.
   HMODULE module = nullptr;

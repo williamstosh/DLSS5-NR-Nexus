@@ -8906,6 +8906,10 @@ int RunNativePresentDecisionTest() {
           "a renamed DLSS-G provider is recognized through direct and nested DXGI callers");
     Check(!options::GameHasMfgProvider(wrapped_options, {factory_stack, 1}),
           "a loaded but unrelated gateway does not identify a DXGI caller");
+    Check(options::GameHasMfgProvider(feature, {}, true)
+              && options::GameHasMfgProvider(wrapped_options, factory_stack, true)
+              && !options::GameHasMfgProvider(wrapped_options, {factory_stack, 1}, true),
+          "HDR-only ownership requires a live provider caller even without the Nexus FG route");
     wrap_native_sdk_controls_fixture = true;
     Check(!options::internal::StartupGenerationState(feature), "a wrapper is not a private DLSS-G state provider");
     Check(!options::GameHasMfgProvider(feature, factory_stack),

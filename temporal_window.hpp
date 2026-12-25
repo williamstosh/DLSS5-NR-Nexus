@@ -5001,8 +5001,8 @@ inline HRESULT CreateIndependentDxgiRoute(
   const bool frayxel = dlss_mfg && dlss_model == ui::independent_fg_panel::kDlssMfgFrayxelModel;
   const bool guided = use_xefg || guided_mfg;
   const bool window_mfg = guided_mfg || frayxel;
-  const auto game_sl = (dlss_mfg && !use_vfg && fg::input::route.Selected() == fg::input::Source::DLSS_G
-      ? sl_game::Lookup(sl_game::INTERPOSER) : nullptr);
+  const bool game_mfg_route = dlss_mfg && !use_vfg && fg::input::route.Selected() == fg::input::Source::DLSS_G;
+  const auto game_sl = (game_mfg_route || use_hdr ? sl_game::Lookup(sl_game::INTERPOSER) : nullptr);
   const auto report = [&](const char* outcome, const std::filesystem::path& provider = {}, const char* match = nullptr) {
     if (!guided && !dlss_mfg && !use_video && !use_hdr) return;
     GuardHook([&] {
@@ -5083,6 +5083,8 @@ inline HRESULT CreateIndependentDxgiRoute(
       }, &ReadDlssMfgDynamic, &ReadStreamlineReflexLimit,
           sync.status == 0 && sync.value == driver_game_settings::kVsyncApp, &ImplicitMfgRate);
     }
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+    const bool dx12 = SUCCEEDED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&queue)));
     // An upstream FG provider can reach the native factory through ReShade's
     // trampoline. Its own creation must not acquire a second presenting owner.
     // A provider DLL merely loaded in the process does not claim this call.
@@ -5111,21 +5113,36 @@ inline HRESULT CreateIndependentDxgiRoute(
           || _wcsicmp(name.c_str(), INDEPENDENT_FFX_DX12_DLL) == 0) return name;
       return {};
     };
-    if (const auto provider = creation_provider(request->call_origin); !provider.empty()) {
-      return decline(Startup::EXTERNAL_PENDING, provider, "direct_call_origin");
-    }
     const bool fsr30_input = window_mfg && fg::input::route.Selected() == fg::input::Source::FSR_30_FG;
     std::array<void*, 24> stack{};
     const auto depth = CaptureStackBackTrace(1, fsr30_input ? static_cast<DWORD>(stack.size()) : 12, stack.data(), nullptr);
-    for (auto position = stack.begin(); position != stack.begin() + depth; ++position) {
-      if (const auto provider = creation_provider(*position); !provider.empty()) {
-        return decline(Startup::EXTERNAL_PENDING, provider, "nested_factory_stack");
+    const auto from_streamline = [game_sl](const void* address) {
+      MEMORY_BASIC_INFORMATION mapping{};
+      return game_sl && address && VirtualQuery(address, &mapping, sizeof(mapping)) != 0 && mapping.AllocationBase == game_sl;
+    };
+    const bool game_sl_v2 = game_sl && GetProcAddress(game_sl, "slGetNewFrameToken")
+        && GetProcAddress(game_sl, "slGetFeatureFunction");
+    const bool game_sl_factory = game_sl_v2
+        && (from_streamline(request->call_origin) || std::any_of(stack.begin(), stack.begin() + depth, from_streamline));
+    // Native SL ownership exists independently of Nexus' FG switch. For an
+    // HDR-only request require the actual provider in this creation stack,
+    // not a loaded DLL or the user's selected Nexus input.
+    const bool native_hdr_owner = dx12 && use_hdr && !game_mfg_route && game_sl_factory
+        && fg::native_options::GameHasMfgProvider(request->call_origin, {stack.data(), depth}, true);
+    if (!native_hdr_owner) {
+      if (const auto provider = creation_provider(request->call_origin); !provider.empty()) {
+        return decline(Startup::EXTERNAL_PENDING, provider, "direct_call_origin");
+      }
+      for (auto position = stack.begin(); position != stack.begin() + depth; ++position) {
+        if (const auto provider = creation_provider(*position); !provider.empty()) {
+          return decline(Startup::EXTERNAL_PENDING, provider, "nested_factory_stack");
+        }
       }
     }
     // FSR 3.0 replaces the application's ordinary chain with a backend-owned
     // chain. Opening and retiring Streamline on the former can leave stale
     // plugin callbacks when the actual interpolation chain initializes it.
-    if (fsr30_input) {
+    if (fsr30_input && !native_hdr_owner) {
       const auto from_backend = [](const void* address) {
         return native_fg_input::fsr30::IsDx12Backend(reinterpret_cast<uintptr_t>(address));
       };
@@ -5141,20 +5158,14 @@ inline HRESULT CreateIndependentDxgiRoute(
                                               ? Startup::MISSING_COMPONENTS : Startup::FAILED);
     }
     std::filesystem::path library;
-    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
-    const bool dx12 = SUCCEEDED(request->device_or_queue->QueryInterface(IID_PPV_ARGS(&queue)));
     namespace panel = ui::independent_fg_panel;
-    if (independent && !panel::SupportsInputRoute(fg::input::route.Selected(), dx12, static_cast<panel::Engine>(engine), dlss_model)) {
+    if (independent && !native_hdr_owner
+        && !panel::SupportsInputRoute(fg::input::route.Selected(), dx12, static_cast<panel::Engine>(engine), dlss_model)) {
       return decline(Startup::UNSUPPORTED);
     }
-    if (dx12 && game_sl && GetProcAddress(game_sl, "slGetNewFrameToken") && GetProcAddress(game_sl, "slGetFeatureFunction")) {
-      const auto from_streamline = [game_sl](const void* address) {
-        MEMORY_BASIC_INFORMATION mapping{};
-        return address && VirtualQuery(address, &mapping, sizeof(mapping)) != 0 && mapping.AllocationBase == game_sl;
-      };
-      if ((from_streamline(request->call_origin)
-              || std::any_of(stack.begin(), stack.begin() + depth, from_streamline))
-          && fg::native_options::GameHasMfgProvider(request->call_origin, {stack.data(), depth})) {
+    if (dx12 && game_sl_v2 && (game_mfg_route || native_hdr_owner)) {
+      if (native_hdr_owner || (game_sl_factory
+          && fg::native_options::GameHasMfgProvider(request->call_origin, {stack.data(), depth}))) {
 #if defined(NR_NEXUS_DEV_CONTROL)
         if (use_hdr) GuardHook([&] {
           // The original factory stack is already captured for ownership. Record
@@ -5185,7 +5196,7 @@ inline HRESULT CreateIndependentDxgiRoute(
 #endif
         // Frayxel uses the game's existing NGX evaluation queue and an
         // independently observed post-submit fence, never another writer.
-        if (!native_dlss && !frayxel) {
+        if (game_mfg_route && !native_dlss && !frayxel) {
           const auto request = dlss_mfg_startup.load(std::memory_order_acquire).multiplier;
           RuntimeLock runtime_lock(runtime_mutex);
           const auto tensor_asset = (standalone_xefg_tensor_core.load(std::memory_order_relaxed)
@@ -5201,7 +5212,7 @@ inline HRESULT CreateIndependentDxgiRoute(
       }
       // DLSS-G input and generation share the game's Streamline session.
       // A late provider can still be confirmed by its first accepted Present.
-      if (native_dlss || frayxel) return decline(Startup::EXTERNAL_PENDING, L"sl.interposer.dll", "await_game_dlssg");
+      if (game_mfg_route && (native_dlss || frayxel)) return decline(Startup::EXTERNAL_PENDING, L"sl.interposer.dll", "await_game_dlssg");
     }
     auto create_frontend12 = module->create_frontend12;
     CreateConfiguredFrontendWithReceiptDx11Fn create_vfg_frontend11 = nullptr;
