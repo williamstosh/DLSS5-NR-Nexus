@@ -109,18 +109,24 @@ class AsyncWindow {
     uint64_t epoch = 0, sequence = 0;
     uint32_t empty_pairs = 0, productive_pairs = 0;
     bool suspended = false;
-    uint64_t retried_driver_clock = 0;
+    bool retried_software_cap = false;
+    uint64_t suspended_after = 0, retried_driver_clock = 0;
 
-    bool Observe(uint64_t generated, uint32_t multiplier, uint64_t driver_clock, UINT flags, bool stale_driver_cost) noexcept {
+    bool Observe(uint64_t generated, uint32_t multiplier, uint64_t driver_clock, UINT flags, bool stale_driver_cost,
+                 bool software_ready = false) noexcept {
       constexpr uint32_t EMPTY_PAIRS_BEFORE_SUSPEND = 4;
       constexpr uint32_t PRODUCTIVE_PAIRS_BEFORE_RESUME = 2;
       const bool complete = generated >= multiplier - 1;
       const bool fixed_driver = driver_clock && multiplier > vfg::MIN_MULTIPLIER && !run.dynamic && !settings.dynamic.enabled
           && (flags & ~DXGI_PRESENT_ALLOW_TEARING) == 0;
+      const bool fixed_software = !driver_clock && settings.output_fps && !run.dynamic && !settings.dynamic.enabled
+          && (flags & DXGI_PRESENT_DO_NOT_WAIT) == 0;
       if (complete && fixed_driver && driver_clock == retried_driver_clock) retried_driver_clock = 0;
+      if (complete && fixed_software) retried_software_cap = false;
       if (!suspended) {
         empty_pairs = (generated == 0 ? empty_pairs + 1 : 0);
         suspended = empty_pairs >= EMPTY_PAIRS_BEFORE_SUSPEND;
+        if (suspended) suspended_after = sequence;
         return false;
       }
 
@@ -129,8 +135,14 @@ class AsyncWindow {
       // delivery may resume normal cadence, but cannot rearm that trial.
       const bool retry = generated == 0 && stale_driver_cost && fixed_driver && driver_clock != retried_driver_clock;
       if (retry) retried_driver_clock = driver_clock;
+      // Under the software cap, abandoning the source budget releases B
+      // faster and can consume every later I opportunity. A fresh real
+      // output/fence proof gives that existing budget one bounded retry.
+      // Only a complete group rearms it; four more misses still suspend B.
+      const bool software_retry = !complete && fixed_software && software_ready && !retried_software_cap;
+      if (software_retry) retried_software_cap = true;
       productive_pairs = (generated != 0 ? productive_pairs + 1 : 0);
-      if (retry || complete || productive_pairs >= PRODUCTIVE_PAIRS_BEFORE_RESUME) {
+      if (retry || software_retry || complete || productive_pairs >= PRODUCTIVE_PAIRS_BEFORE_RESUME) {
         suspended = false;
         empty_pairs = 0;
         productive_pairs = 0;
@@ -1491,7 +1503,13 @@ inline void AsyncWindow::Consume() noexcept {
           && !frame.discontinuity && !frame.media.identified && !slot.run.dynamic && !settings.dynamic.enabled
           && clock && output_.LastClosedMode().stale_driver_clock == clock && Clock::now() < slot.source_budget_due
           && SourceDriverClock(settings, slot.sync, slot.flags) == clock && SourceBudgetEligible(settings, slot.run);
-      if (feedback.Observe(generated, multiplier, clock, slot.flags, stale)) output_.DiscardStaleDriverCost(clock);
+      const bool software_ready = feedback.suspended && backend_ready && !clock && settings.output_fps
+          && !session_ && !model_reset_requested_ && !frame.discontinuity && !frame.media.identified
+          && !slot.run.dynamic && !settings.dynamic.enabled && SourceBudgetEligible(settings, slot.run)
+          && (generated != 0 || output_.CappedServiceRecovered(model, feedback.suspended_after, settings.output_fps));
+      if (feedback.Observe(generated, multiplier, clock, slot.flags, stale, software_ready)) {
+        output_.DiscardStaleDriverCost(clock);
+      }
     }
     // The preceding result can withdraw the offer while this B is already
     // queued and its application's source wait has not returned yet.

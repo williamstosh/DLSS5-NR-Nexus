@@ -506,6 +506,8 @@ struct Worker {
     std::array<pacing::SampleHistory, vfg::MAX_OUTPUT_SLOTS> playout_service_times;
     std::array<PhasePublicationHistory, vfg::MAX_OUTPUT_SLOTS> phase_publication;
     pacing::SampleHistory first_from_dispatch, first_from_busy_queue;
+    uint64_t completed_first_epoch = 0, completed_first_sequence = 0;
+    double completed_first_service_ms = 0.;
     bool first_phase_timed = false;
   };
   std::array<PhaseTiming, 3 * vfg::MAX_OUTPUT_SLOTS> phase_timing;
@@ -541,10 +543,34 @@ struct Worker {
   void RecordFirstService(const Batch& batch, Clock::time_point observed) noexcept {
     const auto dispatched = batch.dispatch_at.load(std::memory_order_acquire);
     auto& timing = Timings(batch);
-    if (dispatched != Clock::time_point{}) timing.first_from_dispatch.Record(Milliseconds(observed - dispatched));
+    if (dispatched != Clock::time_point{}) {
+      const auto duration_ms = Milliseconds(observed - dispatched);
+      timing.first_from_dispatch.Record(duration_ms);
+      // A real published or fence-confirmed first export can prove that an
+      // already closed source would fit a later capped source opportunity.
+      if (duration_ms > 0. && batch.identity.epoch && batch.identity.current) {
+        timing.completed_first_epoch = batch.identity.epoch;
+        timing.completed_first_sequence = batch.identity.current;
+        timing.completed_first_service_ms = duration_ms;
+      }
+    }
     if (batch.queued_behind_model && batch.queued_at != Clock::time_point{}) {
       timing.first_from_busy_queue.Record(Milliseconds(observed - batch.queued_at));
     }
+  }
+
+  [[nodiscard]] bool CappedServiceRecovered(const Batch& batch, uint64_t revision, uint64_t suspended_after,
+                                             uint32_t output_fps) const noexcept {
+    if (!output_fps || batch.multiplier < vfg::MIN_MULTIPLIER || stopping
+        || availability != VfgAvailability::READY || timing_generation != batch.generation
+        || request.revision != revision) return false;
+    const auto& timing = Timings(batch);
+    // Leave the final physical output period for B. A measured first image
+    // is evidence to retry the old cap, not permission to delay B's return.
+    const double available_ms = (batch.multiplier - 1) * 1000. / output_fps;
+    return timing.completed_first_epoch == batch.identity.epoch
+        && timing.completed_first_sequence > suspended_after && timing.completed_first_sequence <= batch.identity.current
+        && timing.completed_first_service_ms > 0. && timing.completed_first_service_ms <= available_ms;
   }
 
   void RecordSubmittedPhase(const Batch& batch, uint32_t phase, uint64_t revision) {
@@ -945,6 +971,13 @@ class Window {
     if (model.batch != nullptr) {
       worker_->CloseOutput(*model.batch);
     }
+  }
+  [[nodiscard]] bool CappedServiceRecovered(const PreparedModel& model, uint64_t suspended_after,
+                                             uint32_t output_fps) const noexcept {
+    if (!worker_ || !model.batch) return false;
+    std::shared_lock lock(worker_->mutex, std::try_to_lock);
+    return lock.owns_lock() && worker_->CappedServiceRecovered(*model.batch, model.generator_revision,
+                                                             suspended_after, output_fps);
   }
   HRESULT SignalDisplayTail(uint64_t* value) noexcept { return display_recordings_.SignalDisplayTail(value); }
   WindowResult Prepare(const WindowFrameDx12& frame, WindowReceiptDx12* receipt,

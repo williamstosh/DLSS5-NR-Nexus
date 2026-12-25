@@ -991,6 +991,76 @@ struct WindowPacingFixture {
           "VFG did not rearm after confirmed full delivery");
   }
 
+  static void CheckSoftwareResume(AsyncWindow& input) {
+    using namespace std::chrono_literals;
+    using d3d12_test::Check;
+    auto& feedback = input.source_feedback_;
+    feedback = {.settings = {.enabled = true, .multiplier = 3, .output_fps = 116}, .epoch = 5, .sequence = 100};
+    const auto available = [&] { return input.SourceBudgetAvailable(feedback.settings, feedback.epoch); };
+    const auto suspend = [&] {
+      for (unsigned i = 1; i <= 4; ++i) {
+        ++feedback.sequence;
+        Check(!feedback.Observe(0, 3, 0, 0, false) && available() == (i < 4),
+              "VFG software cap still releases B after four empty groups");
+      }
+    };
+    suspend();
+    const auto suspended_after = feedback.suspended_after;
+    Check(feedback.suspended && suspended_after == 104, "VFG records the last source before software recovery");
+    ++feedback.sequence;
+    Check(!feedback.Observe(0, 3, 0, 0, false) && feedback.suspended,
+          "VFG cannot recover an empty software group with no new output evidence");
+
+    constexpr uint64_t revision = 9, generation = 7;
+    Worker worker{.availability = VfgAvailability::READY};
+    worker.request.revision = revision;
+    worker.timing_generation = generation;
+    constexpr auto queued = Clock::time_point{1s};
+    Batch late{.generation = generation, .multiplier = 3,
+               .identity = {.epoch = 5, .current = 105}, .queued_at = queued};
+    late.dispatch_at.store(queued + 2ms);
+    late.base_presented.store(true);
+    Batch current{.generation = generation, .multiplier = 3, .identity = {.epoch = 5, .current = 106}};
+    Check(!worker.RecordOvertakenExport(late, revision, 10, 9, queued + 14ms)
+              && !worker.CappedServiceRecovered(current, revision, suspended_after, 116),
+          "VFG an unretired model fence cannot restore the software source clock");
+    Check(worker.RecordOvertakenExport(late, revision, 10, 10, queued + 14ms)
+              && worker.CappedServiceRecovered(current, revision, suspended_after, 116)
+              && !worker.CappedServiceRecovered(current, revision + 1, suspended_after, 116)
+              && !worker.CappedServiceRecovered(current, revision, 105, 116)
+              && !worker.CappedServiceRecovered(current, revision, suspended_after, 240)
+              && !worker.CappedServiceRecovered(current, revision, suspended_after, 0)
+              && late.ready_phases.load() == 0,
+          "VFG a late real export proves a feasible future cap without publishing a closed group or using stale timing");
+    ++feedback.sequence;
+    const bool evidence = worker.CappedServiceRecovered(current, revision, suspended_after, 116);
+    Check(!feedback.Observe(0, 3, 0, 0, false, evidence) && available() && feedback.retried_software_cap,
+          "VFG makes one software-budget recovery attempt after fresh fence evidence");
+    suspend();
+    Check(!feedback.Observe(0, 3, 0, 0, false, true) && feedback.suspended,
+          "VFG failed software recovery cannot impose the budget indefinitely");
+    Check(!feedback.Observe(1, 3, 0, 0, false, true) && feedback.suspended
+              && !feedback.Observe(1, 3, 0, 0, false, true) && !feedback.suspended
+              && feedback.retried_software_cap,
+          "VFG retains two productive groups recovery without rearming the bounded retry");
+    suspend();
+    Check(!feedback.Observe(2, 3, 0, 0, false, true) && available() && !feedback.retried_software_cap,
+          "VFG a complete software group proves a sustainable cadence and rearms future recovery");
+    suspend();
+    auto nonblocking = feedback;
+    auto dynamic = feedback;
+    auto uncapped = feedback;
+    auto driver = feedback;
+    dynamic.run.dynamic = true;
+    uncapped.settings.output_fps = 0;
+    Check(!nonblocking.Observe(0, 3, 0, DXGI_PRESENT_DO_NOT_WAIT, false, true) && nonblocking.suspended
+              && !dynamic.Observe(0, 3, 0, 0, false, true) && dynamic.suspended
+              && !uncapped.Observe(0, 3, 0, 0, false, true) && uncapped.suspended
+              && !driver.Observe(0, 3, 116, 0, false, true) && driver.suspended
+              && !feedback.Observe(1, 3, 0, 0, false, true) && available(),
+          "VFG recovery is confined to a fixed software budget with fresh success evidence");
+  }
+
   static void CheckSourceAnchor() {
     using namespace std::chrono_literals;
     Window window(nullptr);
@@ -1047,6 +1117,7 @@ struct WindowPacingFixture {
     d3d12_test::Check(SameSourceBudget(manual, inactive, false),
                       "editing an inactive maximum leaves the original fixed clock in place");
     CheckDriverResume(input);
+    CheckSoftwareResume(input);
   }
 
   static void Run(d3d12_test::Gpu* gpu, HWND hwnd, Scenario scenario, uint32_t multiplier = 2) {
