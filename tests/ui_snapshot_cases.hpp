@@ -139,6 +139,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       scenarios.push_back({.id = std::string("r5-monitor-responsive-compact") + suffix, .action = "r5-monitor-centered",
           .theme = ui::ThemeId::TACTICAL_AMBER, .language = language, .width = 2100.f, .font = 18.f,
           .monitor_passes = 2, .monitor_width = 430.f, .monitor_opacity = 1.f, .summary_width = 450.f});
+      scenarios.push_back({.id = std::string("r5-monitor-native-wide") + suffix, .action = "r5-monitor-centered",
+          .theme = ui::ThemeId::TACTICAL_AMBER, .language = language, .width = 2100.f, .font = 18.f,
+          .monitor_passes = 2, .monitor_width = 1185.f, .monitor_opacity = 1.f, .font_scale = 2.f, .summary_width = 1970.f,
+          .monitor_minimal = true});
+      scenarios.push_back({.id = std::string("r5-monitor-native-compact") + suffix, .action = "r5-monitor-centered",
+          .theme = ui::ThemeId::TACTICAL_AMBER, .language = language, .width = 2100.f, .font = 18.f,
+          .monitor_passes = 2, .monitor_width = 430.f, .monitor_opacity = 1.f, .summary_width = 450.f,
+          .monitor_minimal = true});
       scenarios.push_back({.id = std::string("r5-monitor-scaled") + suffix, .action = "r5-monitor", .language = language,
           .width = 2100.f, .font = 18.f, .monitor_passes = 1, .monitor_width = 330.f,
           .font_scale = 2.f, .font_dpi = 1.25f});
@@ -1135,7 +1143,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           window_evidence.summary.pcl = "45.6ms";
           window_evidence.summary.base = "39";
           window_evidence.summary.p95 = "8.9ms";
-          window_evidence.summary.algorithm = "NVIDIA VFG";
+          window_evidence.summary.algorithm = (scenario.id.starts_with("r5-monitor-native-")
+              ? ui::Tr("Native DLSS-G") : "NVIDIA VFG");
         }
         if (scenario.monitor_minimal) {
           // Normal-state preview of the minimal HUD; the manifest still marks synthetic evidence.

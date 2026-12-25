@@ -51,6 +51,7 @@ inline constexpr Translation kFr[] = {
     {"Driver limit at startup", "Limite du pilote au démarrage"},
     {"Dynamic MFG maximum", "Multiplicateur maximal du MFG dynamique"},
     {"Submitted FG multiplier", "Multiplicateur FG soumis"},
+    {"Native DLSS-G", "DLSS-G natif"},
     {"Streamline multiplier", "Multiplicateur indiqué par Streamline"},
     {"Saved to this game’s NVIDIA driver profile. Restart the game to use the new settings.", "Enregistré dans le profil NVIDIA de ce jeu. Redémarrez le jeu pour utiliser les nouveaux réglages."},
     {"NVIDIA driver profile unavailable.", "Profil du pilote NVIDIA indisponible."},

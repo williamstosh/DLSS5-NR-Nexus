@@ -51,6 +51,7 @@ inline constexpr Translation kZhHant[] = {
     {"Driver limit at startup", "啟動時的驅動程式幀率上限"},
     {"Dynamic MFG maximum", "動態多幀生成倍率上限"},
     {"Submitted FG multiplier", "已提交倍率"},
+    {"Native DLSS-G", "原生 DLSS-G"},
     {"Streamline multiplier", "Streamline 回報倍率"},
     {"Saved to this game’s NVIDIA driver profile. Restart the game to use the new settings.", "已儲存至目前遊戲的 NVIDIA 驅動程式設定檔。重新啟動遊戲以使用新設定。"},
     {"NVIDIA driver profile unavailable.", "無法使用 NVIDIA 驅動程式設定檔。"},

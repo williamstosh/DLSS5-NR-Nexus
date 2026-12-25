@@ -51,6 +51,7 @@ inline constexpr Translation kPtBr[] = {
     {"Driver limit at startup", "Limite do driver ao iniciar"},
     {"Dynamic MFG maximum", "Multiplicador máximo da MFG dinâmica"},
     {"Submitted FG multiplier", "Multiplicador de FG enviado"},
+    {"Native DLSS-G", "DLSS-G nativo"},
     {"Streamline multiplier", "Multiplicador informado pelo Streamline"},
     {"Saved to this game’s NVIDIA driver profile. Restart the game to use the new settings.", "Salvo no perfil NVIDIA deste jogo. Reinicie o jogo para usar as novas configurações."},
     {"NVIDIA driver profile unavailable.", "Perfil do driver NVIDIA indisponível."},

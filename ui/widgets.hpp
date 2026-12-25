@@ -275,7 +275,8 @@ inline SummaryMetricGeometry MeasureSummaryMetrics() {
       ImGui::CalcTextSize(Tr("NVIDIA driver")).x, ImGui::CalcTextSize(Tr("Intel SDK")).x,
       ImGui::CalcTextSize(Tr("Nexus pacing")).x, ImGui::CalcTextSize("AMD FSR").x});
   const float algorithm = (std::max)({ImGui::CalcTextSize("XeSS-FG").x, ImGui::CalcTextSize("DLSS-G").x,
-      ImGui::CalcTextSize("NVIDIA VFG").x, ImGui::CalcTextSize("AMD FSR FG").x});
+      ImGui::CalcTextSize("NVIDIA VFG").x, ImGui::CalcTextSize("AMD FSR FG").x,
+      ImGui::CalcTextSize(Tr("Native DLSS-G")).x});
   return {{(std::max)({pair("FPS", "9999"), pair("1%L", "9999"), pair("Base", "9999")}),
       (std::max)({pair("PCL", "999.9ms"), pair("NR", "999.9ms"), pair("DFT", "999.9ms")}),
       (std::max)({fg, algorithm, (std::min)(pacing, font * 8.f)})},

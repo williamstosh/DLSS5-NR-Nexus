@@ -51,6 +51,7 @@ inline constexpr Translation kZhHans[] = {
     {"Driver limit at startup", "启动时的驱动帧率上限"},
     {"Dynamic MFG maximum", "动态多帧生成倍率上限"},
     {"Submitted FG multiplier", "已提交倍率"},
+    {"Native DLSS-G", "原生 DLSS-G"},
     {"Streamline multiplier", "Streamline 回报倍率"},
     {"Saved to this game’s NVIDIA driver profile. Restart the game to use the new settings.", "已保存至当前游戏的 NVIDIA 驱动配置。重启游戏以使用新设置。"},
     {"NVIDIA driver profile unavailable.", "NVIDIA 驱动配置不可用。"},

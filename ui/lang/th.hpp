@@ -51,6 +51,7 @@ inline constexpr Translation kTh[] = {
     {"Driver limit at startup", "ขีดจำกัดของไดรเวอร์เมื่อเริ่มเกม"},
     {"Dynamic MFG maximum", "ตัวคูณสูงสุดของ MFG แบบไดนามิก"},
     {"Submitted FG multiplier", "ตัวคูณการสร้างเฟรมที่ส่ง"},
+    {"Native DLSS-G", "DLSS-G ดั้งเดิม"},
     {"Streamline multiplier", "ตัวคูณที่ Streamline รายงาน"},
     {"Saved to this game’s NVIDIA driver profile. Restart the game to use the new settings.", "บันทึกในโปรไฟล์ไดรเวอร์ NVIDIA ของเกมนี้แล้ว เริ่มเกมใหม่เพื่อใช้การตั้งค่าใหม่"},
     {"NVIDIA driver profile unavailable.", "โปรไฟล์ไดรเวอร์ NVIDIA ไม่พร้อมใช้งาน"},

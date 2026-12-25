@@ -51,6 +51,7 @@ inline constexpr Translation kEs[] = {
     {"Driver limit at startup", "Límite del controlador al iniciar"},
     {"Dynamic MFG maximum", "Multiplicador máximo de MFG dinámico"},
     {"Submitted FG multiplier", "Multiplicador de FG enviado"},
+    {"Native DLSS-G", "DLSS-G nativo"},
     {"Streamline multiplier", "Multiplicador indicado por Streamline"},
     {"Saved to this game’s NVIDIA driver profile. Restart the game to use the new settings.", "Guardado en el perfil de NVIDIA de este juego. Reinicia el juego para usar la nueva configuración."},
     {"NVIDIA driver profile unavailable.", "Perfil del controlador NVIDIA no disponible."},

@@ -51,6 +51,7 @@ inline constexpr Translation kRu[] = {
     {"Driver limit at startup", "Лимит драйвера при запуске"},
     {"Dynamic MFG maximum", "Максимальный множитель динамического MFG"},
     {"Submitted FG multiplier", "Отправленный множитель генерации кадров"},
+    {"Native DLSS-G", "Нативный DLSS-G"},
     {"Streamline multiplier", "Множитель по данным Streamline"},
     {"Saved to this game’s NVIDIA driver profile. Restart the game to use the new settings.", "Сохранено в профиле NVIDIA этой игры. Перезапустите игру для использования новых настроек."},
     {"NVIDIA driver profile unavailable.", "Профиль драйвера NVIDIA недоступен."},

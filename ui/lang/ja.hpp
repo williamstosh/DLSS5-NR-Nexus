@@ -51,6 +51,7 @@ inline constexpr Translation kJa[] = {
     {"Driver limit at startup", "起動時のドライバーの FPS 上限"},
     {"Dynamic MFG maximum", "動的 MFG の最大倍率"},
     {"Submitted FG multiplier", "送信済みフレーム生成倍率"},
+    {"Native DLSS-G", "ネイティブ DLSS-G"},
     {"Streamline multiplier", "Streamline が報告した倍率"},
     {"Saved to this game’s NVIDIA driver profile. Restart the game to use the new settings.", "このゲームのNVIDIAドライバープロファイルに保存しました。新しい設定を使用するにはゲームを再起動してください。"},
     {"NVIDIA driver profile unavailable.", "NVIDIAドライバープロファイルを利用できません。"},

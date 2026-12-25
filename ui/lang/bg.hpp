@@ -51,6 +51,7 @@ inline constexpr Translation kBg[] = {
     {"Driver limit at startup", "Лимит на драйвера при стартиране"},
     {"Dynamic MFG maximum", "Максимален множител на динамичното MFG"},
     {"Submitted FG multiplier", "Подаден множител на кадрите"},
+    {"Native DLSS-G", "Вграден DLSS-G"},
     {"Streamline multiplier", "Множител, отчетен от Streamline"},
     {"Saved to this game’s NVIDIA driver profile. Restart the game to use the new settings.", "Запазено в профила на NVIDIA за тази игра. Рестартирайте играта за новите настройки."},
     {"NVIDIA driver profile unavailable.", "Профилът на NVIDIA не е наличен."},
