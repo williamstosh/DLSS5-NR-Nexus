@@ -100,6 +100,7 @@ inline void Run(d3d12_test::Gpu* gpu) {
       backend::HdrEdit edit;
       Check(output.Record(frame, &edit) == S_OK && edit.reset && edit.peak_nits == 1000.f,
             "changing the HDR transform signals an FG discontinuity");
+      Check(edit.gui_identity == (mode == 7), "real HDR output reports only exact same-domain GUI identity");
       gpu->Transition(frame.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
       gpu->RecordTextureReadback(frame.output, readback);
       gpu->Transition(frame.output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
