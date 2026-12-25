@@ -84,6 +84,8 @@ foreach ($notesTestTag in @('v1.2.3-dev.1', 'v1.2.3-rc.1', 'v1.2.3')) {
     Assert-NotesTest ($notesTestResult.Body.StartsWith("[English](#user-content-nr-nexus-$notesTestTag-en) · [简体中文](#user-content-nr-nexus-$notesTestTag-zh)")) 'Top navigation missing'
     Assert-NotesTest ([regex]::Matches($notesTestResult.Body, [regex]::Escape('Security Notice / 安全提醒')).Count -eq 1) 'Security notice must occur exactly once'
     Assert-NotesTest ($notesTestResult.Body.Contains('Never run untrusted PowerShell or CMD commands') -and $notesTestResult.Body.Contains('不要执行来源不明的 PowerShell 或 CMD 命令')) 'Bilingual security notice missing'
+    Assert-NotesTest ([regex]::Matches($notesTestResult.Body, [regex]::Escape('[RHI](https://github.com/RankFTW/RHI/releases/latest)')).Count -eq 2) 'Bilingual notice must link the official RHI release'
+    Assert-NotesTest ($notesTestResult.Body.Contains('[official GitHub Releases](https://github.com/williamstosh/DLSS5-NR-Nexus/releases)') -and $notesTestResult.Body.Contains('[GitHub 官方发布页](https://github.com/williamstosh/DLSS5-NR-Nexus/releases)')) 'Bilingual notice must link the official Nexus release page'
     foreach ($language in @('zh', 'en')) {
         $anchor = "nr-nexus-$notesTestTag-$language"
         Assert-NotesTest ([regex]::Matches($notesTestResult.Body, [regex]::Escape("<a name=`"$anchor`"></a>")).Count -eq 1) 'Explicit language anchor must occur once'

@@ -4,6 +4,7 @@
 <!-- 英文完整区块在前，中文完整区块在后。每种语言保留版本亮点、验证情况、已知限制、安装说明四个必需章节；按需保留新增功能与改进、修复内容、贡献者三个可选章节，中英文对应；本版本有社区贡献时须保留贡献者章节。 -->
 <!-- 首发 Previous 为 none；生成器只统一追加 Source / 源码和 Full Changelog。正文只链接有实际价值的关键 Issue、PR 和社区贡献，不逐条罗列内部提交；完整提交记录由 GitHub 变更链接提供。 -->
 <!-- Security Notice / 安全提醒 由 tools/get-release-notes.ps1 统一添加至发布页；正文无需重复填写。 -->
+<!-- 如本版本需要监视器采集器可选核验说明，在双语正文对应位置写明 [RHI](https://github.com/RankFTW/RHI/releases/latest) 与 [GitHub Releases](https://github.com/williamstosh/DLSS5-NR-Nexus/releases) 正常安装无需额外核验；需要核验时指向 Wiki User-Guide。VirusTotal 报告仅在对应本版本官方采集器时链接。 -->
 <!-- Previous: vPREVIOUS -->
 <!-- 源文件使用标题跳转；发布生成器自动添加包含 Tag 的显式 name 锚点及对应 user-content- 跳转，避免 Releases 列表冲突。 -->
 
