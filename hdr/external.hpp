@@ -10,7 +10,7 @@
 #include <shared_mutex>
 #include <string_view>
 #include <unordered_map>
-#include <reshade.hpp>
+#include <include/reshade.hpp>
 
 namespace renodx::addons::dlss5::hdr::external {
 
