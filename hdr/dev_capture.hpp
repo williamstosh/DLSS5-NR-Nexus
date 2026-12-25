@@ -8,6 +8,7 @@ namespace video_capture {
 struct HdrFrame {
   hdr::Status model;
   temporal_backend::HdrTargetDx12 target;
+  std::optional<DXGI_COLOR_SPACE_TYPE> confirmed_external_space;
 };
 
 inline nlohmann::json HdrModel(const hdr::Status& model) {
@@ -39,11 +40,11 @@ inline nlohmann::json HdrModel(const hdr::Status& model) {
 // Use linear Y for luminance. A peak component and an out-of-gamut count
 // describe different properties and are reported separately from Y.
 inline nlohmann::json MeasureHdrPlane(const void* pixels, const D3D12_SUBRESOURCE_FOOTPRINT& shape,
-                                      DXGI_COLOR_SPACE_TYPE space, uint32_t reference_white) {
+                                      DXGI_COLOR_SPACE_TYPE space, uint32_t reference_white, bool external_pq = false) {
   const bool rgba10 = shape.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
   const bool bgra = shape.Format == DXGI_FORMAT_B8G8R8A8_UNORM || shape.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
   const bool rgba = shape.Format == DXGI_FORMAT_R8G8B8A8_UNORM || shape.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-  const bool pq = rgba10 && space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+  const bool pq = (rgba10 || (external_pq && (rgba || bgra))) && space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
   const bool linear = shape.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
   const bool sdr = (rgba || bgra || rgba10) && space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   if ((!pq && !linear && !sdr) || !pixels || !shape.Width || !shape.Height || !reference_white
@@ -126,6 +127,19 @@ inline nlohmann::json MeasureHdrPlane(const void* pixels, const D3D12_SUBRESOURC
                    {"peak_bt2020_channel_nits", max_rgb}});
   }
   return result;
+}
+
+inline nlohmann::json HdrPlaneMeasurement(const void* pixels, const D3D12_SUBRESOURCE_FOOTPRINT& shape,
+                                          DXGI_COLOR_SPACE_TYPE declared_space, uint32_t reference_white,
+                                          std::optional<DXGI_COLOR_SPACE_TYPE> confirmed_external_space = {}) {
+  // The legacy color_space reports the application declaration (input)
+  // or physical target (output). Decode using the confirmed content domain.
+  const auto space = confirmed_external_space.value_or(declared_space);
+  return {{"color_space", static_cast<uint32_t>(declared_space)},
+          {"content_color_space", static_cast<uint32_t>(space)},
+          {"content_color_space_source", confirmed_external_space ? "external_effect" : "declared"},
+          {"stats", MeasureHdrPlane(pixels, shape, space, reference_white,
+                                    confirmed_external_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)}};
 }
 
 }  // namespace video_capture

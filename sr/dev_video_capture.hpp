@@ -156,9 +156,10 @@ inline void Record(const void* owner, const temporal_backend::VideoFrameDx12& fr
 }
 
 inline void Record(const void* owner, const temporal_backend::VideoFrameDx12& frame, sr::Api api,
-                   const hdr::Status& model, temporal_backend::HdrTargetDx12 target) noexcept {
+                   const hdr::Status& model, temporal_backend::HdrTargetDx12 target,
+                   std::optional<DXGI_COLOR_SPACE_TYPE> confirmed_external_space = {}) noexcept {
   if (!watching.load(std::memory_order_acquire)) return;
-  const HdrFrame resolved{.model = model, .target = target};
+  const HdrFrame resolved{.model = model, .target = target, .confirmed_external_space = confirmed_external_space};
   Record(owner, frame, api, {}, &resolved);
 }
 
@@ -228,7 +229,7 @@ inline bool Save(const Job& job, uint64_t id, const std::filesystem::path& direc
     }
     if (hdr_pair) {
       const auto space = (i == 0 ? job.color_space : job.hdr_frame.target.color_space);
-      image["color_space"] = static_cast<uint32_t>(space);
+      const auto external_space = (i == 0 ? job.hdr_frame.confirmed_external_space : std::nullopt);
       void* pixels = nullptr;
       if (FAILED(plane.readback->Map(0, nullptr, &pixels)) || !pixels) return false;
       struct ReadAccess {
@@ -238,8 +239,8 @@ inline bool Save(const Job& job, uint64_t id, const std::filesystem::path& direc
           buffer->Unmap(0, &no_writes);
         }
       } access{plane.readback.Get()};
-      image["stats"] = MeasureHdrPlane(static_cast<const uint8_t*>(pixels) + plane.layout.Offset, shape, space,
-                                       job.hdr_frame.model.paper_white_nits);
+      image.update(HdrPlaneMeasurement(static_cast<const uint8_t*>(pixels) + plane.layout.Offset, shape, space,
+                                       job.hdr_frame.model.paper_white_nits, external_space));
       if (image["stats"].is_null()) return false;
     }
   }

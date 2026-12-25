@@ -1516,6 +1516,26 @@
                 && std::abs(pq["peak_y_nits"].get<float>() - 2627.f) < .1f
                 && std::abs(pq["peak_bt2020_channel_nits"].get<float>() - 10000.f) < .1f,
             "PQ metrics decode RGB10A2, ignore row padding and separate peak luminance from peak component");
+      const auto external_pq = capture::HdrPlaneMeasurement(packed, shape, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, 203,
+                                                           DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+      const auto unconfirmed = capture::HdrPlaneMeasurement(packed, shape, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, 203);
+      const auto native_pq = capture::HdrPlaneMeasurement(packed, shape, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, 203);
+      check(external_pq["color_space"] == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                && external_pq["content_color_space"] == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                && external_pq["content_color_space_source"] == "external_effect" && external_pq["stats"] == pq
+                && native_pq["stats"] == pq && native_pq["content_color_space_source"] == "declared"
+                && unconfirmed["content_color_space"] == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                && unconfirmed["stats"]["encoding"] == "srgb_bt709_reference"
+                && unconfirmed["stats"]["peak_y_nits"].get<float>() < 44.f,
+            "HDR input stats use an exact effect receipt while preserving the declared space; format alone cannot prove PQ");
+      const uint8_t pq8[]{255, 0, 0, 255};
+      const D3D12_SUBRESOURCE_FOOTPRINT packed8{DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 4};
+      const auto external_pq8 = capture::HdrPlaneMeasurement(pq8, packed8, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, 203,
+                                                            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+      check(external_pq8["stats"]["encoding"] == "pq_bt2020"
+                && std::abs(external_pq8["stats"]["peak_y_nits"].get<float>() - 2627.f) < .1f
+                && capture::MeasureHdrPlane(pq8, packed8, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, 203).is_null(),
+            "only a confirmed external PQ receipt admits packed 8-bit PQ input statistics");
       shape = {DXGI_FORMAT_R16G16B16A16_FLOAT, 2, 1, 1, 16};
       const uint16_t half[]{0x3c00, 0x3c00, 0x3c00, 0, 0x7e00, 0, 0, 0};
       const auto linear = capture::MeasureHdrPlane(half, shape, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, 203);
@@ -1523,6 +1543,13 @@
                 && std::abs(linear["mean_y_nits"].get<float>() - 80.f) < .01f
                 && capture::MeasureHdrPlane(half, shape, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, 203).is_null(),
             "scRGB preserves the 80 nit unit, reports nonfinite values and rejects an incompatible declaration");
+      const auto external_linear = capture::HdrPlaneMeasurement(half, shape, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, 203,
+                                                               DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+      check(external_linear["color_space"] == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                && external_linear["content_color_space"] == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                && external_linear["stats"] == linear
+                && capture::HdrPlaneMeasurement(half, shape, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, 203)["stats"].is_null(),
+            "confirmed external scRGB uses absolute 80 nit units; unidentified float is not assumed HDR");
       const uint8_t red[]{0, 0, 255, 0};
       shape = {DXGI_FORMAT_B8G8R8A8_UNORM, 1, 1, 1, 4};
       const auto sdr = capture::MeasureHdrPlane(red, shape, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, 203);

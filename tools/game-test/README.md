@@ -585,7 +585,9 @@ HDR 和 VSR 一次只允许一项采集。按回执的 `capture.capture_id` 轮�
 采集会产生两次纹理回读，正式性能采样期间不要发起。原图随本轮受保护产物收尾。
 
 `nr-nexus-hdr-pair-v1` 的 `input` 是进入 HDR 阶段的底帧，`output` 是交给补帧或送显前的底帧。
-按各自的 `format`、`color_space`（DXGI 枚举）、`width`、`height` 和 `row_bytes` 解码。
+按各自的 `format`、`content_color_space`（DXGI 枚举）、`width`、`height` 和 `row_bytes` 解码。
+`color_space` 保留输入的应用声明或输出的物理目标；旧回执没有内容色域字段。
+`content_color_space_source` 为 `external_effect` 时使用本帧已确认的外部效果输出域，否则沿用声明。
 `stats` 按线性 Y 计算 `min_y_nits`、`mean_y_nits`、`peak_y_nits`，
 另计 BT.2020 最大单通道、低于 0.01 nit、超参考白、非有限值及超色域像素。
 超 BT.709／BT.2020 使用对应线性 RGB 的负通道，忽略 0.005 nit 或该像素 BT.2020

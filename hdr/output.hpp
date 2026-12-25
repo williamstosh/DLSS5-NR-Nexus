@@ -137,11 +137,11 @@ class Output final : public temporal_backend::HdrOutputDx12 {
     auto source_space = frame.color_space;
     if (external == hdr::external::Encoding::PQ) source_space = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
     if (external == hdr::external::Encoding::SCRGB) source_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+    const bool shader_hdr = (external == hdr::external::Encoding::PQ || external == hdr::external::Encoding::SCRGB);
     if (source_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
         || source_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) {
       // A game or add-on can enable HDR after the initial SDR swap chain.
       // Do not change its tone curve, luminance, saturation or reference white.
-      const bool shader_hdr = (external == hdr::external::Encoding::PQ || external == hdr::external::Encoding::SCRGB);
       latest_.state = shader_hdr ? State::EXTERNAL : State::NATIVE;
       latest_.reason = shader_hdr ? "external_hdr_effect" : "hdr_input";
       shader.mode = (source_space == target_.color_space ? 7u
@@ -229,7 +229,8 @@ class Output final : public temporal_backend::HdrOutputDx12 {
       return result;
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
-    video_capture::Record(this, frame, api_, latest_, target_);
+    video_capture::Record(this, frame, api_, latest_, target_,
+                          shader_hdr ? std::optional{source_space} : std::nullopt);
 #endif
     return result;
   }

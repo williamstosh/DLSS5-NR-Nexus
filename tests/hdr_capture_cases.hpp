@@ -95,6 +95,10 @@ inline void Run(d3d12_test::Gpu& gpu, const std::filesystem::path& directory) {
       Check(meta["schema"] == "nr-nexus-video-pair-v1" && !meta["input"].contains("stats"), "VSR schema unchanged");
     } else {
       Check(meta["schema"] == "nr-nexus-hdr-pair-v1" && meta["output"]["color_space"] == target.color_space
+                && meta["output"]["content_color_space"] == target.color_space
+                && meta["output"]["content_color_space_source"] == "declared"
+                && meta["input"]["content_color_space"] == frame.color_space
+                && meta["input"]["content_color_space_source"] == "declared"
                 && meta["output"]["format"] == target.format && meta["output"]["stats"]["valid_pixels"] == width * height
                 && meta["input"]["stats"]["valid_pixels"] == width * height
                 && std::abs(meta["input"]["stats"]["mean_y_nits"].get<float>() - 203.f * .2126f) < .01f
