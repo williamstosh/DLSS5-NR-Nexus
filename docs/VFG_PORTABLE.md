@@ -58,6 +58,18 @@ On NVIDIA, the confirmed RTX 5090D configuration uses DirectML on the same GPU a
 
 FPS and PCL are from FrameView; 1% LOW and complete displayed groups from physical ETW; power and VRAM refer to the whole GPU board, not the individual process. **Both stayed near 116 FPS, no groups were missing, and DirectML did not save power in this capped run.** It used less board memory; PCL was lower when still, but slightly higher during the pan. This single comparison does not establish that every game, multiplier or pacing method will benefit.
 
+### In-game High 6× and live multiplier switching
+
+**Stray · RTX 5090D · 4K DX11 · SDR requested (color space not independently verified) · NR off · High 6× · Streamline.** Of 25 staged game-directory files, only ReShade.ini differed; its compared user settings differed only in inference backend (0/1). One matched pair of runs, ~10 seconds still and ~1.79 seconds camera movement:
+
+| Phase | Physical FPS CUDA / DirectML | Physical 1% LOW CUDA / DirectML | Mean board W CUDA / DirectML | Complete 6× groups CUDA / DirectML |
+|---|---:|---:|---:|---:|
+| Still | 116.10 / 116.08 | 101.82 / 92.67 | 454.19 / 217.86 | 194/194 · 194/194 |
+| Pan | 116.07 / 115.99 | 76.21 / 74.10 | 453.55 / 215.09 | 35/35 · 34/34 |
+
+The power reduction was about 52% in this strict but short paired run, with a lower physical 1% LOW on DirectML. FrameView was unavailable here; the FPS and complete groups come from physical ETW. This does not imply universal power savings.
+
+In a separate Medium model in-game hot-switch test, Streamline physically demonstrated fixed 2→4→3× (72/52/69 complete groups), dynamic maximum 4→2→4 with observed maximum 3→2→3×, and return to fixed 3×. Nexus software pacing exercised fixed 2→4→3→8→3× and dynamic cap 4→2→4; cap 2 showed 96/96 complete 2× groups. At fixed 8×, all 204 physical display events matched the correct generation, including 26 base and 178 generated frames, with 23 complete 8× groups; some groups had fewer generated frames, not every group was full 8×. Dynamic maxima are bounds, not a promise of full-rate interpolation.
 ### In-game check: High 3× Nexus pacing saves power in this matched run
 
 ![In-game GPU board power comparison across three explicitly different configurations](images/vfg-portable-live-power.svg)
@@ -215,6 +227,18 @@ NVIDIA 已验证配置为 RTX 5090D 单卡同适配器（同 LUID）DirectML 推
 
 平均 FPS、PCL 来自 FrameView；1% LOW 与已上屏完整组来自物理 ETW；功耗和显存为整卡统计，非单进程。**两者均约 116 FPS，无缺失补帧组，本次限帧条件下 DirectML 未省电。** DirectML 整卡显存占用较低，静止 PCL 较低但转镜时略高。单次同场对照并不能说明其他游戏、倍率或排帧路径都会得到改善。
 
+### 高档 6× 实机及倍率热切
+
+**《迷失》Stray · RTX 5090D · 4K DX11 · 按 SDR 配置（未独立确认色彩空间）· NR 关闭 · 高档 6× · Streamline。** 两组游戏目录的 25 个安装文件中仅 ReShade.ini 不同，所比较用户设置仅推理后端（0/1）不同。单个严格配对样本，约 10 秒静止与 1.79 秒短转镜：
+
+| 阶段 | 物理上屏 FPS CUDA／DirectML | 物理 1% LOW CUDA／DirectML | 平均整卡功耗（W）CUDA／DirectML | 完整 6× 组 CUDA／DirectML |
+|---|---:|---:|---:|---:|
+| 静止 | 116.10 / 116.08 | 101.82 / 92.67 | 454.19 / 217.86 | 194/194 · 194/194 |
+| 转镜 | 116.07 / 115.99 | 76.21 / 74.10 | 453.55 / 215.09 | 35/35 · 34/34 |
+
+本次短样本配对中整卡功耗下降约 52%，DirectML 物理 1% LOW 较低。FrameView 无可用数据，上屏帧率及完整组均来自物理 ETW。此结果不能推广为普遍省电。
+
+另一次中档实机热切：Streamline 同局实测固定 2→4→3×（完整组分别 72／52／69），动态上限 4→2→4 对应实际最高 3→2→3×，并返回固定 3×。Nexus 软件排帧验证固定 2→4→3→8→3× 与动态上限 4→2→4；上限 2 对应 96/96 个完整 2× 组。固定 8× 阶段 204 个物理上屏事件均归于正确代次，共 26 基础帧和 178 生成帧、23 个完整 8× 组；并非每组均满 8×。动态上限是约束，并非要求每组使用上限倍率。
 ### 实机对照：高档 3× Nexus 排帧，本次同场实测明显降低功耗
 
 ![三种不同实机配置分别进行 CUDA 与 DirectML 整卡功耗对照](images/vfg-portable-live-power.svg)
