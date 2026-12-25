@@ -78,15 +78,8 @@ try {
         [void][IO.Directory]::CreateDirectory($taskBuild)
         [IO.File]::WriteAllText($taskTestMarker, 'test-only: runtime assets are staged per fixture')
     }
-    # The host CMake target only tracks detours.cpp; rebuild the small static library
-    # from all pinned inputs so an old generated include/library cannot be reused.
-    Push-Location -LiteralPath $taskDetours
-    try {
-        & $env:ComSpec /d /c "call `"$taskVcVars`" amd64 10.0.26100.0 -vcvars_ver=14.44 >nul && nmake /nologo /A ARCH=X64"
-        if ($LASTEXITCODE -ne 0) { throw "Pinned Detours rebuild failed: $LASTEXITCODE" }
-    } finally {
-        Pop-Location
-    }
+    . (Join-Path $PSScriptRoot 'detours-build.ps1')
+    $null = Invoke-NexusDetoursBuild -Root $taskRoot -SourceDirectory $taskDetours -VcVarsAll $taskVcVars
     $taskCxx = '/DWIN32 /D_WINDOWS /W3 /GR /EHsc /utf-8'
     if ($LookChainExit) { $taskCxx += ' /DNR_NEXUS_CHAIN_EXIT_DEFAULT' }
     $taskArguments = @(

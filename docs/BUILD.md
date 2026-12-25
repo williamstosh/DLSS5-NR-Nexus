@@ -25,6 +25,13 @@ On the development branch, use a D-drive checkout for the fixed temporal depende
 [host/temporal-lock.json](../host/temporal-lock.json) pins the frame generation and optical flow inputs.
 The output is **`build/Release/renodx-dlss5.addon64`**. This checkout places the companion DLL and assets in **`build/Release/NR-Nexus/`**. The development build also compiles a portable PresentMon-based collector from the pinned source into `NR-Nexus/monitor/`, with its license; the first build downloads the verified upstream source files. No PresentMon service installation is needed.
 
+Ordinary and DEV builds share the pinned host's Detours library. The build
+script reuses the archive, PDB and generated headers when their recorded
+source, transitive compiler inputs, toolchain, options and output hashes still
+match. It rebuilds Detours when an input changes or a required output is
+missing or damaged. Run builds against the same host sequentially. The targeted
+incremental-build regression is `pwsh ./tests/run-detours-build-tests.ps1`.
+
 The first ordinary or DEV build also prepares the MIT Frayxel 0.8.3 D3D12 runtime from [locked upstream files](../host/frayxel-source-lock.json) and the [device-identity compatibility patch](../host/frayxel-device-identity.patch) and [HUD-protection shader patch](../host/frayxel-hud-protection.patch). This replaces neither ReShade nor NVIDIA runtime code. Subsequent builds reuse the verified local SDK. The ZIP includes only the resulting DLL and its original MIT license, in both full and Core downloads. Packaging verifies the candidate's source/build receipt and DLL digest; compiler-dependent binary bytes need not match another developer's build. The upstream 0.8.1 release binary is available for comparison via `pwsh ./tools/setup-frayxel.ps1 -Official`.
 
 The Windows ZIP includes the XeSS-FG Tensor Core component and the NVIDIA Streamline runtime. Tensor Core acceleration is on by default for compatible NVIDIA RTX systems, and Nexus recommends Streamline output where supported. The following steps are for local builds. Standard XeSS-FG uses the bundled Intel runtime and needs neither component. From your source checkout, run the setup for the mode you want. Tensor builds `xefg_cuda_layers.fatbin` locally from the project's CUDA source. Streamline extracts the **NVIDIA Streamline SDK 2.14.16** runtime (including DLSS-G and Reflex) and preserves its notices. To use an existing official Streamline ZIP, pass `-Archive <path>`.
@@ -143,6 +150,8 @@ pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 
 开发分支在 D 盘目录准备时域依赖。[host/temporal-lock.json](../host/temporal-lock.json) 固定帧生成、估算和深度模型版本。
 当前源码的产物为 **`build/Release/renodx-dlss5.addon64`**，配套 DLL 和资源位于 **`build/Release/NR-Nexus/`**。开发版也会从固定版本的 PresentMon 源码编译便携采集器及其许可，放在 `NR-Nexus/monitor/`；首次构建下载并校验上游源文件，无需安装 PresentMon 服务。
+
+普通和 DEV 构建共用固定宿主的 Detours 静态库。构建脚本核对记录的源码、编译器传递依赖、工具链、构建参数及产物哈希；一致时复用静态库、PDB 和生成头，输入变化或必要产物缺失、损坏时才重编。同一宿主的构建仍须串行。可运行 `pwsh ./tests/run-detours-build-tests.ps1` 定向回归增量构建。
 
 首次普通或 DEV 构建还会从[锁定的上游源码](../host/frayxel-source-lock.json)及[设备身份兼容补丁](../host/frayxel-device-identity.patch)、[HUD 保护着色器补丁](../host/frayxel-hud-protection.patch)编译 MIT 许可的 Frayxel 0.8.3 D3D12 运行库，不修改 ReShade 或 NVIDIA 运行库代码。后续构建复用已校验的本地 SDK。完整包和 Core 包只分发生成的 DLL 及原版 MIT 许可。打包校验该候选的源码构建凭据及 DLL 哈希，不要求不同机器编译得到相同 PE 字节。需要上游 0.8.1 发布包原版对照时运行 `pwsh ./tools/setup-frayxel.ps1 -Official`。
 
