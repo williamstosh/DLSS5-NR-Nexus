@@ -590,6 +590,29 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                          "NRHdrPaperWhite=79\nNRHdrHighlights=100.1\nNRHdrSaturation=201\n"
                          "NRHdrContrast=-1\nNRHdrHudProtection=101\n").c_str(), ui::ThemeId::CYBER_NEON);
       check(defaults() && !hdr::Requested() && hdr::rhi_peak_nits == 0u, "invalid HDR preferences revert individually and never opt in");
+      if (const char* manifest = std::getenv("NR_NEXUS_RHI_HDR_FIXTURES")) {
+        std::ifstream fixture_stream(manifest);
+        const auto fixtures = Json::parse(fixture_stream);
+        for (const auto& fixture : fixtures) {
+          std::ifstream input(fixture.at("path").get<std::string>(), std::ios::binary);
+          check(input.good(), "open RHI peak contract fixture");
+          const std::string ini((std::istreambuf_iterator<char>(input)), {});
+          load_theme_case(ini.c_str(), ui::ThemeId::CYBER_NEON);
+          const auto actual = hdr::ResolvePeak(display, hdr::Backend::HANS);
+          const auto expected_source = fixture.at("manual").get<unsigned>() ? hdr::PeakSource::MANUAL
+                                       : fixture.at("rhi").get<unsigned>() ? hdr::PeakSource::RHI : hdr::PeakSource::DISPLAY;
+          const unsigned expected_nits = expected_source == hdr::PeakSource::DISPLAY
+                                            ? display.peak_nits : fixture.at("expectedNits").get<unsigned>();
+          check(hdr::peak_nits == fixture.at("manual").get<unsigned>()
+                    && hdr::rhi_peak_nits == fixture.at("rhi").get<unsigned>()
+                    && hdr::ReadSettings(display).backend == hdr::Backend::HANS
+                    && actual.nits == expected_nits && actual.source == expected_source,
+                "RHI-produced INI reaches Nexus production loader and precedence unchanged");
+          std::printf("RHI HDR fixture %s/%s peak=%u source=%u\n", fixture.at("tag").get<std::string>().c_str(),
+                      fixture.at("step").get<std::string>().c_str(), actual.nits, static_cast<unsigned>(actual.source));
+        }
+        load_theme_case((section + "UiTheme=cyber_neon\n").c_str(), ui::ThemeId::CYBER_NEON);
+      }
       std::puts("PASS SDR to HDR settings, model limits and preset previews");
     }
     // Off and On build the same production loader and request mapping. These

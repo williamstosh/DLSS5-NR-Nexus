@@ -97,6 +97,7 @@
 #include "sr/policy.hpp"
 #include "sr/video.hpp"
 #include "hdr/config.hpp"
+#include "hdr/display.hpp"
 #include "hdr/external.hpp"
 #include "cmd_slots.hpp"
 #include "codec_gain.hpp"
@@ -38452,9 +38453,10 @@ inline void DrawHdrOutput(const ui::PanelText& text) {
   const auto peak = hdr::ResolvePeak(status.display, requested);
   {
     ImGui::PushID("##hdr_peak_source");
-    constexpr const char* modes[] = {"Auto", "Manual"};
+    constexpr const char* modes[] = {"Auto", "Custom"};
     const int selected = hdr::peak_nits.load() ? 1 : 0;
-    ui::RowLabel("Peak brightness (nits)", nullptr, true);
+    if (text.modern) ui::RowLabel("Brightness source", nullptr, true);
+    else ui::ControlLabel("Brightness source");
     const auto changed = ui::Segmented("##value", modes, 2, selected, nullptr, nullptr, nullptr, !text.modern);
     if (changed >= 0 && changed != selected) {
       kSetHdrPeakNits.Commit(changed == 0 ? 0.f : static_cast<float>(peak.nits));
@@ -38468,7 +38470,7 @@ inline void DrawHdrOutput(const ui::PanelText& text) {
   } else {
     const char* source = peak.source == hdr::PeakSource::DISPLAY ? "Windows"
                          : peak.source == hdr::PeakSource::RHI ? "RHI" : text.Tr("Default");
-    ImGui::TextWrapped("%u nit · %s", peak.nits, source);
+    ImGui::TextWrapped("%s: %u nit · %s", text.Tr("Peak brightness (nits)"), peak.nits, source);
   }
   SliderSetting(text, kSetHdrPaperWhite, "SDR white (nits)", 80.f, 400.f, "%.0f",
                 "Adjust the brightness of ordinary white surfaces.");

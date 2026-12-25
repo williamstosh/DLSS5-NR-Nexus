@@ -26,11 +26,13 @@ inline constexpr bool ValidPeakOverride(uint32_t nits) noexcept {
   return nits == 0 || (nits >= 400 && nits <= 4000);
 }
 enum class PeakSource : uint8_t { FALLBACK, DISPLAY, RHI, MANUAL };
+enum class ProfileScope : uint8_t { UNKNOWN, USER, SYSTEM };
 struct DisplayBrightness {
   uint32_t peak_nits = 0;
   float fullscreen_nits = 0.f, minimum_nits = 0.f, sdr_white_nits = 0.f;
   uint64_t monitor = 0;
   bool hdr_active = false;
+  ProfileScope advanced_profile = ProfileScope::UNKNOWN;
   bool operator==(const DisplayBrightness&) const = default;
 };
 struct Peak {
