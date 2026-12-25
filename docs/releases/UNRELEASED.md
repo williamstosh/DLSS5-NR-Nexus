@@ -11,9 +11,13 @@
 - Added an explicit Diagnostics warning when the PresentMon collector is missing or unavailable; Neural Rendering and frame generation continue to work.
 - Fixed a D3D12 device-lifecycle deadlock causing a black screen at startup in Phantom Blade Zero ([#14](https://github.com/williamstosh/DLSS5-NR-Nexus/issues/14)).
 
+- Fixed XeSS frame generation on native game inputs with padded motion/depth buffers or separate backbuffer and HUD-less color without a UI alpha layer.
+
 ### Validation
 
-- Reproduced the freeze using the RHI v2.1.0 installation. A patched development build on RTX 5090 D reached the shader-compilation screen, remained responsive for 90 seconds, and completed over 3,000 Neural Rendering evaluations. The targeted automated regression passed. Gameplay after loading a save and the original reporter's RTX 5070 remain to be tested.
+- Reproduced the freeze using the RHI v2.1.0 installation. A patched development build on RTX 5090 D reached the shader-compilation screen, remained responsive for 90 seconds, and completed over 3,000 Neural Rendering evaluations. The targeted automated regression passed. The local player then loaded a save and played normally. The original reporter's RTX 5070 remains to be tested.
+
+- Phantom Blade Zero on RTX 5090 D: XeSS frame generation from native game input with Streamline completed 316 of 316 measured 3× display groups (still and camera motion; 948 displayed frames).
 
 ### Contributors
 
@@ -26,9 +30,13 @@
 - 当 PresentMon 采集器缺失或无法运行时，诊断页明确提示；神经渲染与补帧继续工作。
 - 修复《影之刃零》启动时 D3D12 设备生命周期中的死锁导致的黑屏问题（[#14](https://github.com/williamstosh/DLSS5-NR-Nexus/issues/14)）。
 
+- 修复XeSS 补帧接管游戏原生输入时对带填充的运动矢量/深度缓冲区、以及提供有 HUD 与无 HUD 的画面但没有单独 UI Alpha 图层的兼容问题。
+
 ### 验证情况
 
-- 使用 RHI 安装 v2.1.0 复现卡死。RTX 5090 D 开发候选进入着色器编译画面，90 秒内保持响应，成功执行超过 3,000 次神经渲染；定向自动化回归已通过。读档后游玩及反馈者的 RTX 5070 待实机验证。
+- 使用 RHI 安装 v2.1.0 复现卡死。RTX 5090 D 开发候选进入着色器编译画面，90 秒内保持响应，成功执行超过 3,000 次神经渲染；定向自动化回归已通过。本地玩家随后已读档并正常游玩；反馈者的 RTX 5070 待实机验证。
+
+- 《影之刃零》RTX 5090 D 实测原生 XeSS 补帧经 Streamline 排帧，静止和转镜共 316/316 个完整 3× 送显帧组（948 个显示帧）。
 
 ### 贡献者
 
