@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 625" role="img" aria-labelledby="title desc">
-<title id="title">VFG: off-screen replay pair GPU time (Stray, RTX 5090D, 4K HDR10)</title>
-<desc id="desc">Paired median times for Original CUDA compared to Optimized DirectML. Medium 2x is slightly slower on DirectML. Higher factors and high model have lower GPU time in this test. This is not in-game FPS.</desc>
+<title id="title">Production VFG input-copy to available output fence P50 (Stray, RTX 5090D, 4K HDR10)</title>
+<desc id="desc">Same-source off-screen GPU queue interval per input pair. Medium 2x is slower on DirectML; high factors and High model are faster in this replay. Not in-game FPS or kernel-active time.</desc>
 <rect width="1040" height="625" rx="16" fill="#111720"/>
 <g font-family="Segoe UI,Arial,Microsoft YaHei,sans-serif" fill="#eef4fb">
-<text x="46" y="47" font-size="29" font-weight="650">VFG · GPU time per input pair (ms)</text>
-<text x="46" y="74" font-size="16" fill="#a9bbc9">Stray · 4K HDR10 · RTX 5090D · Off-screen replay / 离屏回放</text>
+<text x="46" y="47" font-size="26" font-weight="650">VFG · Input copy → output fence P50 (ms)</text>
+<text x="46" y="74" font-size="16" fill="#a9bbc9">Stray · 4K HDR10 · RTX 5090D · df2ecdaa · Off-screen replay / 离屏回放</text>
 <rect x="46" y="98" width="20" height="13" fill="#8296ac"/><text x="74" y="110" font-size="15">Original CUDA</text>
 <rect x="239" y="98" width="20" height="13" fill="#51d4c9"/><text x="267" y="110" font-size="15">Optimized DirectML</text>
 <text x="1000" y="110" text-anchor="end" font-size="15" fill="#a9bbc9">Lower is better / 越低越好</text>
@@ -20,29 +20,29 @@
 <line x1="442.0" y1="190" x2="442.0" y2="500" stroke="#293848" stroke-width="1"/>
 <text x="442.0" y="177" font-size="13" fill="#a9bbc9" text-anchor="middle">12</text>
 <text x="46" y="222" font-size="18" font-weight="600">2×</text>
-<rect x="92" y="202" width="67.47" height="19" rx="3" fill="#8296ac"/>
-<text x="164.47" y="216" font-size="13">2.31</text>
-<rect x="92" y="225" width="70.11" height="19" rx="3" fill="#51d4c9"/>
-<text x="167.11" y="239" font-size="13">2.40</text>
-<text x="92" y="268" font-size="13" fill="#f5b795">+3.9% vs CUDA</text>
+<rect x="92" y="202" width="65.47" height="19" rx="3" fill="#8296ac"/>
+<text x="162.47" y="216" font-size="13">2.24</text>
+<rect x="92" y="225" width="69.90" height="19" rx="3" fill="#51d4c9"/>
+<text x="166.90" y="239" font-size="13">2.40</text>
+<text x="92" y="268" font-size="13" fill="#f5b795">+6.8% vs CUDA</text>
 <text x="46" y="299" font-size="18" font-weight="600">3×</text>
-<rect x="92" y="279" width="136.95" height="19" rx="3" fill="#8296ac"/>
-<text x="233.95" y="293" font-size="13">4.70</text>
-<rect x="92" y="302" width="89.98" height="19" rx="3" fill="#51d4c9"/>
-<text x="186.98" y="316" font-size="13">3.09</text>
-<text x="92" y="345" font-size="13" fill="#a9bbc9">-34.3% vs CUDA</text>
+<rect x="92" y="279" width="133.55" height="19" rx="3" fill="#8296ac"/>
+<text x="230.55" y="293" font-size="13">4.58</text>
+<rect x="92" y="302" width="88.77" height="19" rx="3" fill="#51d4c9"/>
+<text x="185.77" y="316" font-size="13">3.04</text>
+<text x="92" y="345" font-size="13" fill="#a9bbc9">-33.5% vs CUDA</text>
 <text x="46" y="376" font-size="18" font-weight="600">4×</text>
-<rect x="92" y="356" width="194.33" height="19" rx="3" fill="#8296ac"/>
-<text x="291.33" y="370" font-size="13">6.66</text>
-<rect x="92" y="379" width="107.56" height="19" rx="3" fill="#51d4c9"/>
-<text x="204.56" y="393" font-size="13">3.69</text>
-<text x="92" y="422" font-size="13" fill="#a9bbc9">-44.7% vs CUDA</text>
+<rect x="92" y="356" width="201.60" height="19" rx="3" fill="#8296ac"/>
+<text x="298.60" y="370" font-size="13">6.91</text>
+<rect x="92" y="379" width="108.33" height="19" rx="3" fill="#51d4c9"/>
+<text x="205.33" y="393" font-size="13">3.71</text>
+<text x="92" y="422" font-size="13" fill="#a9bbc9">-46.3% vs CUDA</text>
 <text x="46" y="453" font-size="18" font-weight="600">6×</text>
-<rect x="92" y="433" width="321.13" height="19" rx="3" fill="#8296ac"/>
-<text x="418.13" y="447" font-size="13">11.01</text>
-<rect x="92" y="456" width="154.56" height="19" rx="3" fill="#51d4c9"/>
-<text x="251.56" y="470" font-size="13">5.30</text>
-<text x="92" y="499" font-size="13" fill="#a9bbc9">-51.9% vs CUDA</text>
+<rect x="92" y="433" width="326.18" height="19" rx="3" fill="#8296ac"/>
+<text x="423.18" y="447" font-size="13">11.18</text>
+<rect x="92" y="456" width="153.85" height="19" rx="3" fill="#51d4c9"/>
+<text x="250.85" y="470" font-size="13">5.28</text>
+<text x="92" y="499" font-size="13" fill="#a9bbc9">-52.8% vs CUDA</text>
 <text x="555" y="148" font-size="22" font-weight="650">High / 高档</text>
 <line x1="601.0" y1="190" x2="601.0" y2="500" stroke="#293848" stroke-width="1"/>
 <text x="601.0" y="177" font-size="13" fill="#a9bbc9" text-anchor="middle">0</text>
@@ -55,29 +55,29 @@
 <line x1="951.0" y1="190" x2="951.0" y2="500" stroke="#293848" stroke-width="1"/>
 <text x="951.0" y="177" font-size="13" fill="#a9bbc9" text-anchor="middle">40</text>
 <text x="555" y="222" font-size="18" font-weight="600">2×</text>
-<rect x="601" y="202" width="65.96" height="19" rx="3" fill="#8296ac"/>
-<text x="671.96" y="216" font-size="13">7.54</text>
-<rect x="601" y="225" width="45.09" height="19" rx="3" fill="#51d4c9"/>
-<text x="651.09" y="239" font-size="13">5.15</text>
-<text x="601" y="268" font-size="13" fill="#a9bbc9">-31.6% vs CUDA</text>
+<rect x="601" y="202" width="65.28" height="19" rx="3" fill="#8296ac"/>
+<text x="671.28" y="216" font-size="13">7.46</text>
+<rect x="601" y="225" width="44.33" height="19" rx="3" fill="#51d4c9"/>
+<text x="650.33" y="239" font-size="13">5.07</text>
+<text x="601" y="268" font-size="13" fill="#a9bbc9">-32.1% vs CUDA</text>
 <text x="555" y="299" font-size="18" font-weight="600">3×</text>
-<rect x="601" y="279" width="131.90" height="19" rx="3" fill="#8296ac"/>
-<text x="737.90" y="293" font-size="13">15.07</text>
-<rect x="601" y="302" width="54.66" height="19" rx="3" fill="#51d4c9"/>
-<text x="660.66" y="316" font-size="13">6.25</text>
-<text x="601" y="345" font-size="13" fill="#a9bbc9">-58.6% vs CUDA</text>
+<rect x="601" y="279" width="130.79" height="19" rx="3" fill="#8296ac"/>
+<text x="736.79" y="293" font-size="13">14.95</text>
+<rect x="601" y="302" width="53.89" height="19" rx="3" fill="#51d4c9"/>
+<text x="659.89" y="316" font-size="13">6.16</text>
+<text x="601" y="345" font-size="13" fill="#a9bbc9">-58.8% vs CUDA</text>
 <text x="555" y="376" font-size="18" font-weight="600">4×</text>
-<rect x="601" y="356" width="194.76" height="19" rx="3" fill="#8296ac"/>
-<text x="800.76" y="370" font-size="13">22.26</text>
-<rect x="601" y="379" width="63.87" height="19" rx="3" fill="#51d4c9"/>
-<text x="669.87" y="393" font-size="13">7.30</text>
-<text x="601" y="422" font-size="13" fill="#a9bbc9">-67.2% vs CUDA</text>
+<rect x="601" y="356" width="196.36" height="19" rx="3" fill="#8296ac"/>
+<text x="802.36" y="370" font-size="13">22.44</text>
+<rect x="601" y="379" width="61.62" height="19" rx="3" fill="#51d4c9"/>
+<text x="667.62" y="393" font-size="13">7.04</text>
+<text x="601" y="422" font-size="13" fill="#a9bbc9">-68.6% vs CUDA</text>
 <text x="555" y="453" font-size="18" font-weight="600">6×</text>
-<rect x="601" y="433" width="325.19" height="19" rx="3" fill="#8296ac"/>
-<text x="931.19" y="447" font-size="13">37.16</text>
-<rect x="601" y="456" width="84.98" height="19" rx="3" fill="#51d4c9"/>
-<text x="690.98" y="470" font-size="13">9.71</text>
-<text x="601" y="499" font-size="13" fill="#a9bbc9">-73.9% vs CUDA</text>
+<rect x="601" y="433" width="325.83" height="19" rx="3" fill="#8296ac"/>
+<text x="931.83" y="447" font-size="13">37.24</text>
+<rect x="601" y="456" width="81.10" height="19" rx="3" fill="#51d4c9"/>
+<text x="687.10" y="470" font-size="13">9.27</text>
+<text x="601" y="499" font-size="13" fill="#a9bbc9">-75.1% vs CUDA</text>
 <path d="M46 529H994" stroke="#293848"/>
-<text x="46" y="561" font-size="15" fill="#a9bbc9">Median, warmed pairs 13–37, loop joins excluded; independent scale per model.</text>
-<text x="46" y="589" font-size="15" fill="#a9bbc9">离屏 GPU 队列计时，仅比较每对输入的生成耗时；不是游戏帧率或端到端延迟。</text></g></svg>
+<text x="46" y="555" font-size="15" fill="#a9bbc9">33–35 pairs/run; Medium 2× and High 3×: median of three run medians. Independent scales.</text>
+<text x="46" y="583" font-size="15" fill="#a9bbc9">离屏输入复制至输出 fence 可用，含传输与同步；非 kernel 活跃时间或游戏帧率。</text></g></svg>

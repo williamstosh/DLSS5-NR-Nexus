@@ -13,26 +13,47 @@ The VFG model and output method remain independent of the inference backend. In 
 
 This selection is shared by NVIDIA Streamline and Nexus pacing. Low continues to use Original CUDA even when Optimized DirectML is requested; the quality model is not silently changed. A backend change is applied when the model reloads. For optimized Medium/High, **Optical flow short side (px)** controls the internal motion-estimation target, not model quality or output resolution. Auto uses 540. Medium offers 540/720/864/1080; High offers 384/416/448/480/540. A saved value unavailable in the new model resolves to Auto without deleting the preference. In the separate AMD iGPU 1080p High 3× test, changing 540 to 384 reduced per-pair GPU time from 1088 to 571 ms (−47.5%); no difference was observed in matched-phase samples, but this is neither real-time performance nor comprehensive visual equivalence.
 
-### Measured offline comparison
+### Measured offline comparison (production backend)
 
-![Stray 4K HDR10 offline VFG GPU pair timing, medium and high](images/vfg-portable-replay.svg)
+![Stray 4K HDR10 offline VFG input-copy to available output fence P50](images/vfg-portable-replay.svg)
 
-**RTX 5090D · Stray · 4K HDR10 · fast camera motion.** These values come from replaying the same captured frames off-screen using the original CUDA backend and the actual cross-process DirectML backend. They are median GPU queue times from input submission through interpolation output export for one input pair, not game FPS, display cadence, CPU overhead, PCL or end-to-end latency.
+**RTX 5090D · Stray · 4K HDR10 · fast camera motion · production worker `df2ecdaa` · flow 540.** Same captured frames replayed off-screen on one GPU, with Original CUDA and the actual cross-process Optimized DirectML backend. P50 is the GPU consumer-queue timestamp interval from input-copy start through the last available output fence for an input pair. It includes transfer and synchronization: it is not isolated kernel-active time, in-game FPS or end-to-end latency.
 
-| Model | Factor | Original CUDA (ms) | Optimized DirectML (ms) | GPU time change |
+| Model | Factor | Original CUDA P50 (ms) | Optimized DirectML P50 (ms) | Time change |
 |---|---:|---:|---:|---:|
-| Medium | 2× | 2.31 | 2.40 | +3.9% |
-| Medium | 3× | 4.70 | 3.09 | −34.3% |
-| Medium | 4× | 6.66 | 3.69 | −44.7% |
-| Medium | 6× | 11.01 | 5.30 | −51.9% |
-| High | 2× | 7.54 | 5.15 | −31.6% |
-| High | 3× | 15.07 | 6.25 | −58.6% |
-| High | 4× | 22.26 | 7.30 | −67.2% |
-| High | 6× | 37.16 | 9.71 | −73.9% |
+| Medium | 2× | 2.24 | 2.40 | +6.8% |
+| Medium | 3× | 4.58 | 3.04 | -33.5% |
+| Medium | 4× | 6.91 | 3.71 | -46.3% |
+| Medium | 6× | 11.18 | 5.28 | -52.8% |
+| High | 2× | 7.46 | 5.07 | -32.1% |
+| High | 3× | 14.95 | 6.16 | -58.8% |
+| High | 4× | 22.44 | 7.04 | -68.6% |
+| High | 6× | 37.24 | 9.27 | -75.1% |
 
-Warm pairs 13–37 only; exclude loop seams at pair numbers divisible by `floor(24/factor)+1`. 23, 22, 21 and 20 pairs at 2×, 3×, 4× and 6× respectively. No in-game speedup or image-quality equivalence is implied. Medium 2× was slightly slower; the reductions above are specific to this replay. Actual image quality, HUD artifacts and smoothness need same-scene checks.
+Each run retained 33–35 input pairs (first pair of each repeated source cycle excluded; no last-to-first pair). Medium 2× and High 3× used three independent runs per backend, alternating order; the table uses the median of the three run medians. Other entries are a single run. Medium 2× was slower in all three runs (+6.4% to +11.4%); High 3× was faster in all three (−58.6% to −59.0%).
 
-An AMD Ryzen 9 9950X3D integrated GPU also completed 1080p functional tests for Medium and High at 2×, 3×, 6× and 8×, separately from the RTX 5090D measurements. This is a functionality test, not proof of real-time operation. RTX 20/30/40-series, Intel discrete GPU and cross-adapter configurations await community validation.
+**Check the tail, too.** Medium 2× P95 (median of three run P95s): CUDA 2.44 ms, DirectML 5.59 ms. Medium 3× P95: CUDA 5.01 ms, DirectML 6.83 ms. A faster median does not guarantee lower tail latency or smoother display.
+
+On NVIDIA, the confirmed RTX 5090D configuration uses DirectML on the same GPU adapter (same LUID). An AMD Ryzen 9 9950X3D integrated GPU separately completed 1080p functional tests for Medium and High at 2×, 3×, 6× and 8×; this was same-adapter operation, not real-time or cross-GPU performance evidence. Other NVIDIA generations and other vendors' GPUs, including Intel and AMD discrete GPUs, await community validation. Cross-adapter inference between different LUIDs is not implemented.
+
+### In-game check: same frame cap, no power saving in this run
+
+**Stray, RTX 5090D, 4K DX11, one NR pass, Medium 3×, NVIDIA Streamline.** Two independent runs on the same frozen candidate (`cfeec226`, before the scene-cut change): about 10 seconds still, then about 1.8 seconds of camera movement.
+
+| Phase / backend | FPS | 1% LOW | Mean PCL (ms) | Mean board W | Mean VRAM MiB | Complete 3× groups |
+|---|---:|---:|---:|---:|---:|---:|
+| Still / CUDA | 116.09 | 94.47 | 53.12 | 420.82 | 16776 | 387/387 |
+| Still / DirectML | 116.09 | 96.95 | 47.93 | 426.96 | 15108 | 388/388 |
+| Pan / CUDA | 116.08 | 71.99 | 51.63 | 417.71 | 16789 | 69/69 |
+| Pan / DirectML | 116.06 | 71.58 | 52.19 | 423.46 | 15186 | 69/69 |
+
+FPS and PCL are from FrameView; 1% LOW and complete displayed groups from physical ETW; power and VRAM refer to the whole GPU board, not the individual process. **Both stayed near 116 FPS, no groups were missing, and DirectML did not save power in this capped run.** It used less board memory; PCL was lower when still, but slightly higher during the pan. This single comparison does not establish that every game, multiplier or pacing method will benefit.
+
+### Image quality and scene cuts (offline)
+
+Using held-out real Stray frames at 3× and flow 540, DirectML's PSNR was +3.61 dB (Medium) / +2.95 dB (High) on fast HDR movement versus CUDA; slow SDR movement differed by about −0.01 / +0.00 dB. Synthetic HUD results differed by −0.03 / −0.04 dB. These are sample-level comparisons, not a blanket visual-quality ranking.
+
+The later scene-cut change (`df2ecdaa`) selects the nearer endpoint after a confirmed cut. Before/after replay of 96 non-cut interpolated frames (real Stray HDR/SDR and synthetic HUD, both models) was pixel-identical. On three synthetic cut timings, 11 of 12 output frames in each model/timing comparison remained identical. The changed phase improved in two timings but worsened in the other. A cut between two source frames can have an unknown actual occurrence time; choosing the nearer endpoint does not always reconstruct the correct scene. The in-game table above predates this change.
 
 ### Help verify on your hardware
 
@@ -60,26 +81,47 @@ VFG 推理后端与模型档位、输出排帧方式是相互独立的。在 **�
 
 该设置适用于 NVIDIA Streamline 和 Nexus 排帧。即使请求优化版 DirectML，低档仍使用原版 CUDA，不会自动改变所选模型。设置在模型重新加载后生效。优化版中、高档可调整**光流短边（像素）**，仅控制内部运动估算尺寸，不改变模型或输出分辨率。自动默认 540；中档可选 540/720/864/1080，高档可选 384/416/448/480/540。切换模型后不适用的已保存尺寸按自动处理，偏好保留。另一次 AMD 集显 1080p 高档 3× 测试中，短边由 540 降至 384 后，每对输入 GPU 耗时由 1088 降至 571 ms（−47.5%）；同相样本未观察到画质差异，但不代表实时性能或全面画质等价。
 
-### 同条件离屏实测
+### 同条件离屏实测（正式生产后端）
 
-![Stray 4K HDR10 中、高档 VFG 离屏每对输入 GPU 耗时](images/vfg-portable-replay.svg)
+![Stray 4K HDR10 VFG 从输入复制至输出 fence 可用的 P50](images/vfg-portable-replay.svg)
 
-**RTX 5090D ·《迷失》Stray · 4K HDR10 · 快速转镜。** 使用同一组游戏采集帧离屏回放，对比原版 CUDA 与实际跨进程 DirectML 后端。从输入提交到对应插帧结果导出的 GPU 队列耗时中位数，单位 ms；并非游戏帧率、显示帧节奏、CPU 开销、PCL 或端到端延迟。
+**RTX 5090D ·《迷失》Stray · 4K HDR10 · 快速转镜 · 正式生产 worker `df2ecdaa` · 光流短边 540。** 同一组游戏采集帧在同一 GPU 离屏回放，对比原版 CUDA 与实际跨进程优化版 DirectML。P50 为 GPU 消费者队列从一对输入开始复制到最后一张插帧输出 fence 可用的时间戳区间，包含传输和同步，并非独立 kernel 活跃耗时、游戏帧率或端到端延迟。
 
-| 模型 | 倍率 | 原版 CUDA（ms） | 优化版 DirectML（ms） | GPU 耗时变化 |
+| 模型 | 倍率 | 原版 CUDA P50（ms） | 优化版 DirectML P50（ms） | 耗时变化 |
 |---|---:|---:|---:|---:|
-| 中 | 2× | 2.31 | 2.40 | +3.9% |
-| 中 | 3× | 4.70 | 3.09 | −34.3% |
-| 中 | 4× | 6.66 | 3.69 | −44.7% |
-| 中 | 6× | 11.01 | 5.30 | −51.9% |
-| 高 | 2× | 7.54 | 5.15 | −31.6% |
-| 高 | 3× | 15.07 | 6.25 | −58.6% |
-| 高 | 4× | 22.26 | 7.30 | −67.2% |
-| 高 | 6× | 37.16 | 9.71 | −73.9% |
+| 中 | 2× | 2.24 | 2.40 | +6.8% |
+| 中 | 3× | 4.58 | 3.04 | -33.5% |
+| 中 | 4× | 6.91 | 3.71 | -46.3% |
+| 中 | 6× | 11.18 | 5.28 | -52.8% |
+| 高 | 2× | 7.46 | 5.07 | -32.1% |
+| 高 | 3× | 14.95 | 6.16 | -58.8% |
+| 高 | 4× | 22.44 | 7.04 | -68.6% |
+| 高 | 6× | 37.24 | 9.27 | -75.1% |
 
-仅统计暖机后第 13–37 对输入，排除编号可以被 `floor(24/倍率)+1` 整除的循环接缝；2×、3×、4×、6× 分别包含 23、22、21、20 对输入。中档 2× 略慢，其余耗时下降仅代表本次回放条件，尚未验证实际游戏帧率收益及两后端画质等价。具体画质、HUD 拖影、流畅度仍需同场对照。
+每轮保留 33–35 对输入，排除每次素材循环的首对，不使用末帧接首帧。中档 2×、高档 3× 各后端独立测试三轮，交替测试顺序，表中为三轮中位数的中位数；其他项目为单轮。中档 2× 三轮均较慢（+6.4% 至 +11.4%），高档 3× 三轮均较快（−58.6% 至 −59.0%）。
 
-另外，AMD Ryzen 9 9950X3D 集显已分别完成 1080p 中、高档 2×、3×、6×、8× 功能测试；这是独立的功能验证，未验证实时性能。RTX 20/30/40 系列、Intel 独立显卡及跨适配器组合待社区验证。
+**同时关注长尾耗时。** 中档 2× 的 P95（三轮 P95 的中位数）：CUDA 2.44 ms、DirectML 5.59 ms；中档 3× 的 P95：CUDA 5.01 ms、DirectML 6.83 ms。中位耗时下降不代表长尾延迟一定下降或显示更流畅。
+
+NVIDIA 已验证配置为 RTX 5090D 单卡同适配器（同 LUID）DirectML 推理；AMD Ryzen 9 9950X3D 集显另行完成 1080p 中、高档 2×、3×、6×、8× 功能测试，亦为同适配器，并非跨卡或实时性能验证。其他 NVIDIA 架构及其他厂商显卡（含 AMD、Intel 独显）等待社区验证。目前未实现不同 LUID 的跨适配器推理。
+
+### 实机对照：同限帧约 116 FPS，本次未省电
+
+**《迷失》Stray、RTX 5090D、4K DX11、单 Pass NR、中档 3×、NVIDIA Streamline。** 同一冻结候选版本（`cfeec226`，切镜修订前）分别独立运行，两次均采集约 10 秒静止及约 1.8 秒短转镜。
+
+| 阶段／后端 | 平均 FPS | 1% LOW | 平均 PCL（ms） | 平均整卡功耗（W） | 平均整卡显存（MiB） | 完整 3× 组 |
+|---|---:|---:|---:|---:|---:|---:|
+| 静止／CUDA | 116.09 | 94.47 | 53.12 | 420.82 | 16776 | 387/387 |
+| 静止／DirectML | 116.09 | 96.95 | 47.93 | 426.96 | 15108 | 388/388 |
+| 转镜／CUDA | 116.08 | 71.99 | 51.63 | 417.71 | 16789 | 69/69 |
+| 转镜／DirectML | 116.06 | 71.58 | 52.19 | 423.46 | 15186 | 69/69 |
+
+平均 FPS、PCL 来自 FrameView；1% LOW 与已上屏完整组来自物理 ETW；功耗和显存为整卡统计，非单进程。**两者均约 116 FPS，无缺失补帧组，本次限帧条件下 DirectML 未省电。** DirectML 整卡显存占用较低，静止 PCL 较低但转镜时略高。单次同场对照并不能说明其他游戏、倍率或排帧路径都会得到改善。
+
+### 画质及场景切换（离屏）
+
+使用《迷失》真实留出帧、3× 和光流短边 540 比较 CUDA 与 DirectML：HDR 快速转镜的 PSNR 中档提高 3.61 dB、高档提高 2.95 dB；SDR 慢速转镜分别相差约 −0.01 / +0.00 dB；合成 HUD 样本分别相差 −0.03 / −0.04 dB。以上为样本级指标，不能据此判定整体画质优劣。
+
+后续切镜修订（`df2ecdaa`）在确认切镜后使用较近的端帧。真实 Stray HDR/SDR 与合成 HUD 双模型共 96 张非切镜插帧在修订前后像素完全一致；三种合成切镜时刻下，各模型、各时刻均有 11/12 张输出保持一致，唯一改变的一相在两种切镜时刻得到改善，在另一种则变差。实际切镜发生在两输入帧之间的时间点可能未知，选取较近端帧也不一定能复现正确场景。上表实机数据来自此修订之前。
 
 ### 邀请社区协助验证
 
