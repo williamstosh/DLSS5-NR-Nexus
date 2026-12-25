@@ -11,7 +11,7 @@
 - Added Frayxel frame generation using NVIDIA Streamline: color-only input, Standard/Balanced/Performance profiles, fixed 2×–6× and native Dynamic MFG on compatible devices. The development build uses SDK 0.8.3, including direct processing of compatible typeless D3D12 color textures. RTX 20/30/40 hardware remains to be tested.
 
 
-- Added standalone SDR-to-HDR conversion for compatible games, with RenoFX, RenoFX + HAnS and NVIDIA TrueHDR, HDR10/scRGB output, automatic or manual peak brightness, and reference-white/HUD controls. Off by default. TrueHDR packaging remains subject to redistribution review.
+- Added standalone SDR-to-HDR conversion for compatible games, with RenoFX, RenoFX + HAnS and NVIDIA TrueHDR, automatically negotiated HDR10/scRGB output, automatic or manual peak brightness, and reference-white/HUD controls. Off by default. TrueHDR packaging remains subject to redistribution review.
 
 ### Fixes
 
@@ -42,7 +42,7 @@
 - 新增 Frayxel 补帧算法，使用 NVIDIA Streamline 送显：仅需颜色帧，提供标准、平衡、性能三档，兼容设备可选固定 2×–6× 和原生动态倍率。开发版已集成 SDK 0.8.3，兼容的 D3D12 无类型颜色纹理可直接处理。RTX 20/30/40 系列待实机验证。
 
 
-- 新增兼容游戏的独立 SDR 转 HDR，提供 RenoFX、RenoFX + HAnS 和 NVIDIA TrueHDR、HDR10／scRGB 输出、自动或手动峰值亮度、参考白与 HUD 控制，默认关闭。TrueHDR 随包发行仍需完成再分发审查。
+- 新增兼容游戏的独立 SDR 转 HDR，提供 RenoFX、RenoFX + HAnS 和 NVIDIA TrueHDR、自动协商 HDR10／scRGB 输出、自动或手动峰值亮度、参考白与 HUD 控制，默认关闭。TrueHDR 随包发行仍需完成再分发审查。
 
 ### 修复内容
 

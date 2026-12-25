@@ -563,10 +563,10 @@ XeFG 的 PresentId、输出事件及 DXGI／DxgKrnl 显示记录。上方 WARP �
 
 **SDR 转 HDR 底帧与亮度统计**。DEV 使用相同的进程身份参数和设置提交入口。
 `set NRHdrBackend 0|1|2|3` 依次选择关闭、RenoFX、RenoFX + HAnS、TrueHDR，
-`set NRHdrOutput 1|2` 请求 HDR10 或 scRGB。可用 `client.set("NRHdrPeakNits", 1000)`
+HDR 内部处理和实际送显格式由当前路径自动协商，无需配置输出编码。可用 `client.set("NRHdrPeakNits", 1000)`
 等命令逐项提交。切换后读取 `client.sr_output_marker("hdr_status")`，
 对照 `settings` 请求值和 `hdr` 运行状态。核对 `state`、`backend`、`shader_mode`、
-`output` 和 `accepted`，待目标模式有新接受帧再采样。更改输出编码可能需要重建交换链。
+`output` 和 `accepted`，待目标模式有新接受帧再采样。`hdr.output` 为实际确认的送显格式（0 未确认、1 HDR10、2 scRGB），不是请求值。首次启用 HDR 或改变需要重建交换链的渲染／补帧路径时，按实际状态重启游戏。
 已升级的交换链热切到关闭时按参考白映射，保持原有 HDR 信号。原始 SDR 像素见该帧的 `input`。
 测试原生 SDR 送显时先关闭转换再创建交换链，此时不会触发 HDR 底帧采集。
 保留 `reason` 以区分原生／外部 HDR、准备中和实际回退。

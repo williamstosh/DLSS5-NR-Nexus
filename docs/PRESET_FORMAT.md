@@ -104,14 +104,13 @@ Quality excludes these six overrides; Quality + Multi-Pass exports enabled passe
 
 ### SDR to HDR / SDR 转 HDR
 
-Full backups include the game's HDR settings. Select compatibility settings on import to apply them. Resetting the Quality page restores their defaults. Switching NR profiles leaves them unchanged. Restart the game after first enabling conversion or changing the output format. TrueHDR limits the target to 2000 nits while preserving the saved peak for RenoFX.
+Full backups include the game's HDR settings. Select compatibility settings on import to apply them. Resetting the Quality page restores their defaults. Switching NR profiles leaves them unchanged. Restart the game after first enabling conversion. The HDR output format is negotiated automatically for the active path; legacy `NRHdrOutput` values no longer select the format. Existing HDR brightness and method settings are retained. TrueHDR limits the target to 2000 nits while preserving the saved peak for RenoFX.
 
-SDR 转 HDR 按游戏保存，归入完整备份的兼容项。导入时需勾选兼容设置才会应用。重置画质页会恢复默认值，切换 NR 方案不改变转换设置。首次启用或更改输出格式后，需重启游戏。TrueHDR 最高按 2000 尼特处理，保留 RenoFX 所用的峰值设置。
+SDR 转 HDR 按游戏保存，归入完整备份的兼容项。导入时需勾选兼容设置才会应用。重置画质页会恢复默认值，切换 NR 方案不改变转换设置。首次启用转换后需重启游戏。HDR 输出格式根据实际路径自动协商，旧 `NRHdrOutput` 值不再选择输出格式，已有 HDR 亮度与算法设置仍保留。TrueHDR 最高按 2000 尼特处理，保留 RenoFX 所用的峰值设置。
 
 | Key / 键 | Stored integer / 存储整数 |
 | --- | --- |
 | `NRHdrBackend` | 0 Off / 关闭, 1 RenoFX, 2 RenoFX + HAnS, 3 NVIDIA TrueHDR |
-| `NRHdrOutput` | 1 HDR10, 2 scRGB |
 | `NRHdrPeakNits` | 0 = Auto / 自动（默认）, 400–4000 = Custom / 自定义（尼特） |
 | `NRHdrPaperWhite` | 80–400 nits / 尼特 |
 | `NRHdrHighlights`, `NRHdrHudProtection` | 0–100% |

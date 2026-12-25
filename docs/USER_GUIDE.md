@@ -165,12 +165,12 @@ This feature converts the finished SDR game image into an HDR output, with or wi
 
 1. Enable HDR in Windows for the game's display. Turn off other SDR-to-HDR converters, such as Windows Auto HDR, RTX HDR or ReShade inverse tone mapping, before comparing Nexus.
 2. Open **Quality → Processing & compatibility → SDR to HDR** and select a method. Start with RenoFX + HAnS on compatible hardware, or RenoFX for a lighter effect.
-3. Keep **HDR format = HDR10** to start, especially with DLSS-G or XeSS-FG. scRGB is available on compatible output paths; some FG paths switch the actual output to HDR10. Restart the game after first enabling HDR or changing its format.
-4. Check **HDR output** for the method, format and resolved peak brightness. Compare the same scene with the converter off/on and tune highlights and reference white to your display. The converter is off by default.
+3. Restart the game after first enabling HDR. Nexus automatically chooses the compatible HDR10 or scRGB output for the active rendering and frame-generation path. Internal HDR processing can use a linear floating-point image even when the actual output is HDR10.
+4. Check **HDR output** for the active method, actual output format and resolved peak brightness once the path is active. Compare the same scene with the converter off/on and tune highlights and reference white to your display. The converter is off by default.
 
-![SDR-to-HDR method, format and brightness settings](images/ui/sdr-hdr.webp)
+![SDR-to-HDR method, output status and brightness settings](images/ui/sdr-hdr.webp)
 
-*Interface preview: RenoFX + HAnS with HDR10 and automatic peak brightness. The Windows peak shown is example data.*
+*Interface preview: RenoFX + HAnS with automatic peak brightness. The Windows peak shown is example data.*
 
 | Method | When to choose it |
 | --- | --- |
@@ -1140,12 +1140,12 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 1. 在 Windows 中为游戏实际显示器启用 HDR。对比 Nexus 前，关闭 Windows 自动 HDR、RTX HDR 或 ReShade 逆色调映射等其他 SDR 转 HDR 方案。
 2. 打开**画质 → 处理与兼容性 → SDR 转 HDR**并选择算法。兼容设备可从 RenoFX + HAnS 起步，偏好较低处理成本则选 RenoFX。
-3. 建议先保持 **HDR 格式 = HDR10**，尤其使用 DLSS-G 或 XeSS-FG 时。兼容输出路径可选 scRGB；部分补帧路径会将实际输出切换至 HDR10。首次启用 HDR 或更改格式后重启游戏。
-4. 在 **HDR 输出**查看实际算法、格式和峰值亮度。在同一场景对比开／关，再根据显示器调整高光与参考白。本功能默认关闭。
+3. 首次启用 HDR 后重启游戏。Nexus 根据实际渲染与补帧路径自动选择兼容的 HDR10 或 scRGB。即使最终送显为 HDR10，内部 HDR 处理也可以使用线性浮点画面。
+4. 在路径生效后，于 **HDR 输出**查看实际算法、实际送显格式和当前峰值亮度。在同一场景对比开／关，再根据显示器调整高光与参考白。本功能默认关闭。
 
-![SDR 转 HDR 算法、格式与亮度设置](images/ui/sdr-hdr-zh.webp)
+![SDR 转 HDR 算法、输出状态与亮度设置](images/ui/sdr-hdr-zh.webp)
 
-*界面预览：RenoFX + HAnS、HDR10 和自动峰值亮度。图中 Windows 峰值为示例数据。*
+*界面预览：RenoFX + HAnS 和自动峰值亮度。图中 Windows 峰值为示例数据。*
 
 | 算法 | 适合的场景 |
 | --- | --- |
