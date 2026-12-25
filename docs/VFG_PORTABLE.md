@@ -13,6 +13,15 @@ The VFG model and output method remain independent of the inference backend. In 
 
 This selection is shared by NVIDIA Streamline and Nexus pacing. Low continues to use Original CUDA even when Optimized DirectML is requested; the quality model is not silently changed. A backend change is applied when the model reloads. For optimized Medium/High, **Optical flow short side (px)** controls the internal motion-estimation target, not model quality or output resolution. Auto uses 540. Medium offers 540/720/864/1080; High offers 384/416/448/480/540. A saved value unavailable in the new model resolves to Auto without deleting the preference. In the separate AMD iGPU 1080p High 3× test, changing 540 to 384 reduced per-pair GPU time from 1088 to 571 ms (−47.5%); no difference was observed in matched-phase samples, but this is neither real-time performance nor comprehensive visual equivalence.
 
+### Backend capabilities and evidence
+
+| GPU / path | Medium / High optimization | Evidence |
+|---|---|---|
+| NVIDIA, ORT DirectML | Shared multi-phase inference backbone and graph replay; High reuses cached endpoint features between consecutive pairs | RTX 5090D native GPU and in-game trials |
+| AMD, native DirectML | Multi-phase execution; asynchronous phase execution at 3× and above | 9950X3D iGPU functional tests |
+| Intel | Device admission added in `6f123d58` | Source-level support; no physical Intel GPU validation yet |
+
+Neither a hardware optical-flow accelerator nor Tensor Core acceleration has been established for these optimized paths. The table describes implementation mechanisms and the tested scope, not guaranteed hardware acceleration.
 ### Measured offline comparison (production backend)
 
 ![Stray 4K HDR10 offline VFG input-copy to available output fence P50](images/vfg-portable-replay.svg)
@@ -79,6 +88,19 @@ Here DirectML maintained approximately 116 FPS with slightly higher whole-board 
 
 **The Witcher 3:** the VFG route requires Nexus FG color input; native game frame generation input is outside this VFG route. Turning game FG off is not proof that an external Streamline owner has released the window. The attempted test did not establish a matching, active VFG backend, so it supplies no A/B performance result.
 
+### DX12 check: The Bridge Curse
+
+**RTX 5090D · SDR · DX12 · one NR pass · Medium 3× · Nexus FG input / Streamline output.**
+
+| Phase / backend | Physical FPS | Physical 1% LOW | Mean physical input-to-base PCL (ms) | Mean board W | Peak VRAM MiB | Complete 3× groups |
+|---|---:|---:|---:|---:|---:|---:|
+| Still / CUDA | 116.00 | 99.63 | 49.36 | 342.37 | 16707 | 388/388 |
+| Still / DirectML | 116.00 | 105.53 | 49.73 | 348.77 | 14825 | 387/387 |
+| Pan / CUDA | 115.99 | 109.30 | 66.21 | 343.07 | 16476 | 69/69 |
+| Pan / DirectML | 116.03 | 95.43 | 69.99 | 350.04 | 14825 | 69/69 |
+
+Both retained ~116 FPS and complete three-frame groups throughout the measured phases. DirectML used nearly 2 GiB less peak board VRAM when still, but more board power; its pan 1% LOW was lower and PCL higher in this short sample. Only DirectML actually launched the isolated worker. The two staged packages straddled the Intel admission change: worker executable, notice and corresponding source archive differed. CUDA did not load those three files; shared add-on/temporal and CUDA-path binaries were hash-identical. The packages were not byte-for-byte identical.
+
 ### Image quality and scene cuts (offline)
 
 Using held-out real Stray frames at 3× and flow 540, DirectML's PSNR was +3.61 dB (Medium) / +2.95 dB (High) on fast HDR movement versus CUDA; slow SDR movement differed by about −0.01 / +0.00 dB. Synthetic HUD results differed by −0.03 / −0.04 dB. These are sample-level comparisons, not a blanket visual-quality ranking.
@@ -111,6 +133,15 @@ VFG 推理后端与模型档位、输出排帧方式是相互独立的。在 **�
 
 该设置适用于 NVIDIA Streamline 和 Nexus 排帧。即使请求优化版 DirectML，低档仍使用原版 CUDA，不会自动改变所选模型。设置在模型重新加载后生效。优化版中、高档可调整**光流短边（像素）**，仅控制内部运动估算尺寸，不改变模型或输出分辨率。自动默认 540；中档可选 540/720/864/1080，高档可选 384/416/448/480/540。切换模型后不适用的已保存尺寸按自动处理，偏好保留。另一次 AMD 集显 1080p 高档 3× 测试中，短边由 540 降至 384 后，每对输入 GPU 耗时由 1088 降至 571 ms（−47.5%）；同相样本未观察到画质差异，但不代表实时性能或全面画质等价。
 
+### 后端能力与验证范围
+
+| GPU／路径 | 中、高档优化机制 | 证据 |
+|---|---|---|
+| NVIDIA，ORT DirectML | 多相位共享推理主干和图重放；高档缓存相邻帧对的端帧特征 | RTX 5090D 原生 GPU、游戏实测 |
+| AMD，Native DirectML | 多相位执行；3× 及以上异步相位执行 | 9950X3D 集显功能实测 |
+| Intel | `6f123d58` 已加入设备准入 | 源码支持，暂无实体 Intel GPU 验证 |
+
+优化路径尚未取得硬件光流加速或 Tensor Core 加速证据。此表描述实现机制及验证范围，不代表硬件加速保证。
 ### 同条件离屏实测（正式生产后端）
 
 ![Stray 4K HDR10 VFG 从输入复制至输出 fence 可用的 P50](images/vfg-portable-replay.svg)
@@ -176,6 +207,19 @@ NVIDIA 已验证配置为 RTX 5090D 单卡同适配器（同 LUID）DirectML 推
 本次 DirectML 同样维持约 116 FPS，整卡功耗略高而峰值显存较低。无 FrameView 和 CPU 读数；PCL 为物理输入至基础帧的计时口径，与前述 FrameView PCL 不同。短转镜期间物理上屏 FPS、1% LOW 均无可用读数；可归属的完整 3× 组为 CUDA 75/75、DirectML 74/75，后者覆盖不完整，不能据未归属的一组推断丢帧。
 
 **《巫师 3》：** VFG 路线要求 Nexus FG 色彩帧输入，原生游戏帧生成输入不属于该 VFG 路线；游戏内关闭 FG 也不代表外部 Streamline 已释放窗口所有权。此次尝试未建立同条件、实际启用的 VFG 后端，不纳入 A/B 性能对照。
+
+### DX12 实机对照：《女鬼桥》
+
+**RTX 5090D · SDR · DX12 · 单 Pass NR · 中档 3× · Nexus FG 输入／Streamline 输出。**
+
+| 阶段／后端 | 物理上屏 FPS | 物理 1% LOW | 平均物理输入至基础帧 PCL（ms） | 平均整卡功耗（W） | 峰值整卡显存（MiB） | 完整 3× 组 |
+|---|---:|---:|---:|---:|---:|---:|
+| 静止／CUDA | 116.00 | 99.63 | 49.36 | 342.37 | 16707 | 388/388 |
+| 静止／DirectML | 116.00 | 105.53 | 49.73 | 348.77 | 14825 | 387/387 |
+| 转镜／CUDA | 115.99 | 109.30 | 66.21 | 343.07 | 16476 | 69/69 |
+| 转镜／DirectML | 116.03 | 95.43 | 69.99 | 350.04 | 14825 | 69/69 |
+
+两组在所测阶段均约 116 FPS，补帧组均完整。DirectML 静止峰值整卡显存少近 2 GiB，但整卡功耗略高；短转镜样本中 1% LOW 较低、PCL 较高。仅 DirectML 组实际启动独立 worker。两组安装候选恰逢 Intel 准入改动，worker、声明文本、对应源码归档三文件存在差异且 CUDA 未加载；公共 add-on／temporal 及 CUDA 路径二进制哈希一致，并非整个安装包逐字节相同。
 
 ### 画质及场景切换（离屏）
 
