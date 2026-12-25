@@ -36736,7 +36736,7 @@ inline StageEditRequest stage_edit_request;
 inline bool CanChooseSetting(const Setting& setting, float value, std::string* reason = nullptr) {
   if (!IsCapabilitySetting(setting.key)) return true;
   if (std::abs(value - setting.Get()) < 0.00001f) {
-    return !IsStageSetting(setting) || ValidateConfigurationCapability({}, reason);
+    return !IsStageSetting(setting) || ValidateConfigurationCapability(presets::Json::object(), reason);
   }
   // Recovery to inherited sizes is always available, even before device discovery.
   if (std::string_view(setting.key).ends_with("ResolutionMode") && value == 0.f) return true;

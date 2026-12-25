@@ -166,6 +166,22 @@
                 && error.find("Use matching resolutions.") != std::string::npos
                 && error.find(cap::ReasonText(rejected.configuration.reason)) != std::string::npos,
             "Real fixed 67 / 100 conflict names both percentages, matching-size advice and the original FG reason.");
+      {
+        // A page reset can retain Pass 2's explicit 100% setting while
+        // restoring Pass 1 to 67%. Drawing the current Hook Point still
+        // needs the same diagnostic, with an empty object request.
+        const auto old_scale = runtime::pass_resolution_scale[0].exchange(1.f);
+        const auto before = Bytes();
+        const auto write_count = writes.size();
+        std::string current_reason;
+        const bool selectable = runtime::CanChooseSetting(runtime::kSetHookPoint,
+            static_cast<float>(runtime::kHookPresent), &current_reason);
+        runtime::pass_resolution_scale[0] = old_scale;
+        Check(!selectable && current_reason.find("67%") != std::string::npos
+                  && current_reason.find("100%") != std::string::npos
+                  && Bytes() == before && writes.size() == write_count,
+              "Current Hook Point of a retained-size conflict renders its reason without throwing or changing settings.");
+      }
       for (unsigned boundary = 0; boundary < 5; ++boundary) {
         auto request = mismatch;
         const auto saved_prefg = runtime::experimental_native_prefg_resolution.load();
