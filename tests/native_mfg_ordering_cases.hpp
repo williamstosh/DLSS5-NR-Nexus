@@ -177,18 +177,24 @@ inline int Run() {
       group.bypass = false;
       group.history_epoch = 7;
       group.expected = 4;
-      group.recorded_ns = 100;
-      const auto recorded = [&] { return RecordedMultiplier(stream, 7, 4, 101); };
-      Check(recorded() == 4 && !RecordedMultiplier(stream, 8, 4, 101) && !RecordedMultiplier(stream, 7, 1, 101),
-            "only the matching complete XeSS history can identify the model, never an SDK base-only group");
+      CompleteGroup(interrupted, prior_output, 7, 4, 100);
+      const auto recorded = [&] { return RecordedMultiplier(stream, 7, 101); };
+      Check(recorded() == 4 && !RecordedMultiplier(stream, 8, 101)
+                && !RecordedMultiplier(stream, 7, 750'000'101),
+            "same-output complete XeSS receipt is independent of the SDK count and retires with history or age");
+      BeginGroup(interrupted, prior_output);
+      group.expected = 2;
+      Check(recorded() == 4, "the latest complete model remains available while the next group is in progress");
       auto foreign = prior_output;
       ++foreign.generation;
-      BeginGroup(interrupted, foreign);
+      auto other_stream = native::PresentStream{};
+      other_stream.application_output = foreign;
+      Check(!RecordedMultiplier(other_stream, 7, 101), "a physical output rebuild cannot inherit model identity");
       foreign = prior_output;
       ++foreign.swapchain;
       BeginGroup(interrupted, foreign);
-      Check(recorded() == 4 && !native::TryNativeGameXeFG(gpu.list.Get(), interrupted, &current, {}, nullptr, prior_output)
-                && recorded() == 4, "a different output, generation or trailing phase cannot withdraw the completed group");
+      Check(recorded() == 4, "a distinct output claim cannot withdraw the last good model receipt");
+      group.expected = 4;
       current.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 1u);
       native::dlss_mfg_startup.store({0,4});
       Check(!native::TryNativeGameXeFG(gpu.list.Get(), interrupted, &current, {}, nullptr, prior_output) && recorded() == 4,
@@ -197,19 +203,18 @@ inline int Run() {
       Check(!native::TryNativeGameXeFG(gpu.list.Get(), interrupted, &current, {}, nullptr, prior_output) && !recorded(),
             "a declined first phase cannot assign another equal-rate SDK group to the previous XeSS recording");
       group.bypass = false;
-      group.recorded_ns = 100;
       BeginGroup(interrupted, prior_output);
-      group.skip_generation = true;
-      Check(!recorded() && !group.recorded_ns, "a disabled group replaces the prior model evidence before recording");
-      group.skip_generation = false;
-      group.expected = 2;
-      Check(!recorded(), "a partial group is not a new confirmation");
-      group.expected = 4;
-      group.recorded_ns = 101;
-      Check(recorded() == 4, "a new complete XeSS group restores attribution");
+      Check(!recorded(), "a new in-progress group after native fallthrough is not a confirmation");
+      CompleteGroup(interrupted, prior_output, 7, 4, 101);
+      Check(recorded() == 4, "a new complete XeSS group restores attribution without needing a ReShade stream key");
+      InvalidateGroup(interrupted, prior_output);
+      Check(!recorded(), "a disabled or explicitly skipped group retires the previous generated model");
+      CompleteGroup(interrupted, prior_output, 7, 4, 101);
       const auto* replacement = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xF07B});
       BeginGroup(replacement, prior_output);
       Check(!recorded(), "a different feature on the same output supersedes a completed recording");
+      ReleaseClaims(replacement);
+      ReleaseClaims(interrupted);
       native::present_streams.erase(key);
       active = old_active;
       capacity = old_capacity;

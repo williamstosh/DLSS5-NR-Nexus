@@ -795,7 +795,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       }
       if (cadence.fg_algorithm && cadence.fg_algorithm_ns > 0 && now >= cadence.fg_algorithm_ns
           && now - cadence.fg_algorithm_ns <= output_framerate::PresenterCadence::STALE_NS
-          && (!streamline || (!streamline->disabled && streamline->delivered > 1))) {
+          && (!streamline || (!streamline->disabled && streamline->delivered > 1
+              && (!cadence.game_algorithm_multiplier || streamline->delivered == cadence.game_algorithm_multiplier)))) {
         confirmed_algorithm = cadence.fg_algorithm;
       }
       if (cadence.independent_frontend != 0 && cadence.independent_rates.output == output) {

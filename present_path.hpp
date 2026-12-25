@@ -871,7 +871,6 @@ struct PresentStream {
   temporal_backend::client::Delivery temporal_body_delivery;
   temporal_backend::client::GuideSubmission temporal_body_submission;
   ui::independent_fg_panel::Runtime temporal_fg_ui;
-  const NVSDK_NGX_Handle* game_xefg_feature = nullptr;  // Session key only.
   output_framerate::PresenterCadence temporal_fg_cadence;
   temporal_backend::client::MotionUseReceipt temporal_fg_motion;
   struct PreparedFgMotion {
@@ -4960,24 +4959,31 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
     if (previous != native_game_xefg::sessions.end()) {
       const auto& group = *previous->second;
       if (!group.bypass && group.expected > 1 && group.expected <= group.total) {
-        return native_game_xefg::Evaluate(list,handle,parameters,prepared,source_identity,group.group_output,group.history_epoch);
+        const auto output = group.group_output;
+        auto result = native_game_xefg::Evaluate(list,handle,parameters,prepared,source_identity,output,group.history_epoch);
+        if (!result || NVSDK_NGX_FAILED(*result)) {
+          native_game_xefg::InvalidateGroup(handle, output);
+        }
+        return result;
       }
       return {};
     }
   }
+  auto output = owner;
   const auto decline = [&]() -> std::optional<NVSDK_NGX_Result> {
     if (phase == 1) {
       // Once the game takes this source, a cancelled older tail can neither
       // claim this source's later phases nor seed a subsequent XeSS pair.
       if (const auto previous = native_game_xefg::sessions.find(handle);
           previous != native_game_xefg::sessions.end()) {
+        native_game_xefg::InvalidateGroup(handle, previous->second->group_output);
         previous->second->bypass = true;
         previous->second->paired = false;
       }
     }
+    native_game_xefg::InvalidateGroup(handle, output);
     return {};
   };
-  auto output = owner;
   // Streamline can pass an internal alias of the physical backbuffer to NGX.
   // Its current physical Present is stronger evidence than resource shape.
   const auto presenting = fg::native_options::ActivePresentOutput();
@@ -5033,6 +5039,9 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
   const auto evaluated = native_game_xefg::Evaluate(list,handle,parameters,prepared,source_identity,output,
       applied ? applied->history_epoch : 0);
   if (!evaluated) return decline();
+  if (NVSDK_NGX_FAILED(*evaluated)) {
+    native_game_xefg::InvalidateGroup(handle, output);
+  }
   return evaluated;
 }
 

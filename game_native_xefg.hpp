@@ -242,7 +242,6 @@ struct Session {
   bool invalid = false;
   uint64_t frame_id = 0;
   uint64_t history_epoch = 0;
-  int64_t recorded_ns = 0;
   output_framerate::OutputIdentity group_output;
   const void* base_identity = nullptr;
   temporal_guides::Rect base_window;
@@ -257,37 +256,71 @@ inline std::unordered_map<const NVSDK_NGX_Handle*, CreatedFeature> created_featu
 // A disconnected owner may leave a replayable recording pinned at unload.
 inline auto& retiring = *new std::vector<std::unique_ptr<Session>>;
 
+// A physical game output can be linked to a distinct ReShade application
+// stream. Bind the actual recorder by its complete output identity, never by
+// the address of whichever stream happened to observe it.
+struct OutputClaim {
+  output_framerate::OutputIdentity output;
+  const NVSDK_NGX_Handle* feature = nullptr;
+  uint64_t epoch = 0;
+  uint32_t multiplier = 0;
+  int64_t completed_ns = 0;
+};
+inline std::unordered_map<uintptr_t, OutputClaim> output_claims;
+
+inline const OutputClaim* FindClaim(const output_framerate::OutputIdentity& output) {
+  if (!output || output.view != 0) return nullptr;
+  const auto found = output_claims.find(output.swapchain);
+  return (found != output_claims.end() && found->second.output == output ? &found->second : nullptr);
+}
+
 inline void BeginGroup(const NVSDK_NGX_Handle* handle, const output_framerate::OutputIdentity& output) {
-  if (!output || output.view != 0) return;
-  const auto stream = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
-  if (stream == present_streams.end() || stream->second.application_output != output) return;
-  stream->second.game_xefg_feature = handle;
-  // This is earlier than admission. A declined phase one or a disabled
-  // group still supersedes the last group's model evidence on this output.
-  if (const auto previous = sessions.find(handle); previous != sessions.end() && previous->second->group_output == output) {
-    previous->second->recorded_ns = 0;
+  if (!output || output.view != 0 || !handle) return;
+  auto& claim = output_claims[output.swapchain];
+  if (claim.output != output || claim.feature != handle) {
+    claim = {.output = output, .feature = handle};
   }
 }
 
+inline void InvalidateGroup(const NVSDK_NGX_Handle* handle, const output_framerate::OutputIdentity& output) {
+  const auto found = output_claims.find(output.swapchain);
+  if (found != output_claims.end() && found->second.output == output && found->second.feature == handle) {
+    found->second = {.output = output, .feature = handle};
+  }
+}
+
+inline void CompleteGroup(const NVSDK_NGX_Handle* handle, const output_framerate::OutputIdentity& output,
+                          uint64_t epoch, uint32_t multiplier, int64_t now) {
+  const auto found = output_claims.find(output.swapchain);
+  if (found != output_claims.end() && found->second.output == output && found->second.feature == handle) {
+    found->second = {.output = output, .feature = handle, .epoch = epoch, .multiplier = multiplier, .completed_ns = now};
+  }
+}
+
+inline std::optional<uint32_t> ReadCompletedGroup(const output_framerate::OutputIdentity& output,
+                                                   uint64_t epoch, int64_t now) {
+  const auto* claim = FindClaim(output);
+  if (!claim || !epoch || claim->epoch != epoch || claim->multiplier < 2 || claim->completed_ns <= 0
+      || now < claim->completed_ns || now - claim->completed_ns >= 750'000'000) return {};
+  return claim->multiplier;
+}
+
+inline void ReleaseClaims(const NVSDK_NGX_Handle* handle) {
+  std::erase_if(output_claims, [handle](const auto& item) { return item.second.feature == handle; });
+}
+
 inline std::optional<uint32_t> AdmittedCapacity(const PresentStream& stream) {
-  if (!stream.game_xefg_feature || !stream.application_output) return {};
-  const auto found = sessions.find(stream.game_xefg_feature);
+  const auto* claim = FindClaim(stream.application_output);
+  if (!claim) return {};
+  const auto found = sessions.find(claim->feature);
   if (found == sessions.end()) return {};
   const auto& session = *found->second;
   if (session.group_output != stream.application_output || !session.model.Ready()) return {};
   return session.model.Format().interpolations;
 }
 
-inline std::optional<uint32_t> RecordedMultiplier(const PresentStream& stream, uint64_t history_epoch,
-                                                  uint32_t sdk_group, int64_t now) {
-  if (!stream.game_xefg_feature || !history_epoch) return {};
-  const auto found = sessions.find(stream.game_xefg_feature);
-  if (found == sessions.end()) return {};
-  const auto& group = *found->second;
-  if (group.group_output != stream.application_output || group.history_epoch != history_epoch
-      || !group.recorded_ns || now < group.recorded_ns || now - group.recorded_ns >= 750'000'000
-      || group.skip_generation || group.expected != group.total + 1 || (sdk_group && sdk_group != group.total + 1)) return {};
-  return group.total + 1;
+inline std::optional<uint32_t> RecordedMultiplier(const PresentStream& stream, uint64_t history_epoch, int64_t now) {
+  return ReadCompletedGroup(stream.application_output, history_epoch, now);
 }
 
 inline void Collect() {
@@ -314,6 +347,7 @@ inline void Retire(std::unique_ptr<Session> session) {
 }
 
 inline void Release(const NVSDK_NGX_Handle* handle) {
+  ReleaseClaims(handle);
   auto extracted = sessions.extract(handle);
   if (!extracted.empty()) Retire(std::move(extracted.mapped()));
   Collect();
@@ -324,6 +358,7 @@ inline void Shutdown() {
     Retire(std::move(session));
   }
   sessions.clear();
+  output_claims.clear();
   created_features.clear();
   Collect();
   if (!retiring.empty() || !active) return;
@@ -1186,9 +1221,11 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     // transition or copy to a target for which the UAV state is illegal.
     if (!flags) return failed();
     s.skip_generation = true;
+    InvalidateGroup(handle, owner);
     return finish();
   }
   if (s.skip_generation) {
+    InvalidateGroup(handle, owner);
     // OutputDisableInterpolation makes this late I unobservable; still
     // deliver the known real surface through finish().
     if (colour_delivery != PhaseColourDelivery::BaseOnly) copy_base(output, *out_window, output_outside);
@@ -1208,6 +1245,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
     ExplainAdmission("Intel recording failed at an admitted phase");
     s.invalid=true;
     s.skip_generation=true;
+    InvalidateGroup(handle, owner);
     copy_base(output, *out_window, output_outside);
     return finish();
   }
@@ -1242,6 +1280,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       ExplainAdmission("HUD composition failed at an admitted phase");
       s.invalid=true;
       s.skip_generation=true;
+      InvalidateGroup(handle, owner);
       copy_base(output, *out_window, output_outside);
       return finish();
     }
@@ -1261,7 +1300,7 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
   ++s.phases_recorded;
   if (phase == count) {
     ++s.groups_recorded;
-    s.recorded_ns = SteadyNowNs();
+    CompleteGroup(handle, owner, history_epoch, count + 1, SteadyNowNs());
   }
   static std::atomic_bool seen{false};
   if (!seen.exchange(true)) LogPresent(reshade::log::level::info,

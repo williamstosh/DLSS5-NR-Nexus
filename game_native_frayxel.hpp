@@ -275,6 +275,7 @@ inline void CollectRetiring() {
 }
 
 inline void Release(const NVSDK_NGX_Handle* handle) {
+  native_game_xefg::ReleaseClaims(handle);
   auto item = sessions.extract(handle);
   if (!item.empty()) {
     if (item.mapped()->pending && item.mapped()->pending->expected != item.mapped()->pending->count + 1) {
@@ -290,20 +291,24 @@ inline void Shutdown() {
 }
 
 inline std::optional<uint32_t> AdmittedCapacity(const PresentStream& present) {
-  const auto found = sessions.find(present.game_xefg_feature);
+  const auto* claim = native_game_xefg::FindClaim(present.application_output);
+  if (!claim) return {};
+  const auto found = sessions.find(claim->feature);
   if (found == sessions.end() || !found->second->stream || !found->second->current
       || found->second->current->output != present.application_output) return {};
   return found->second->stream->Capacity();
 }
 inline std::optional<uint32_t> RecordedMultiplier(const PresentStream& present,
-    uint64_t epoch, uint32_t sdk_group, int64_t now) {
-  const auto found = sessions.find(present.game_xefg_feature);
+    uint64_t epoch, int64_t now) {
+  const auto* claim = native_game_xefg::FindClaim(present.application_output);
+  if (!claim) return {};
+  const auto found = sessions.find(claim->feature);
   if (found == sessions.end() || !epoch) return {};
   auto& s = *found->second;
   Collect(s);
+  now = (std::max)(now, SteadyNowNs());
   if (!s.confirmed_multiplier || s.confirmed_output != present.application_output
-      || s.confirmed_epoch != epoch || now < s.confirmed_ns || now - s.confirmed_ns >= 750'000'000
-      || (sdk_group && sdk_group != s.confirmed_multiplier)) return {};
+      || s.confirmed_epoch != epoch || now < s.confirmed_ns || now - s.confirmed_ns >= 750'000'000) return {};
   return s.confirmed_multiplier;
 }
 

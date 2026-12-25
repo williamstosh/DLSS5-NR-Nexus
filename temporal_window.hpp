@@ -891,7 +891,6 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         output_framerate::PublishIndependentVariable(stream.application_output, 0);
       }
       stream.application_output = output;
-      stream.game_xefg_feature = nullptr;
       stream.application_sequence = 0;
       stream.application_time_ns = 0;
       stream.application_interval_ms = 0.f;
@@ -1047,9 +1046,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             ? std::optional(fg::input::Source::DLSS_G) : std::nullopt);
         if (native_xefg || native_frayxel) {
           const auto direct = (native_xefg ? native_game_xefg::RecordedMultiplier(stream,
-              applied && applied->multiplier > 1 ? applied->history_epoch : 0, schedule.sdk_group_multiplier, now)
+              applied && applied->multiplier > 1 ? applied->history_epoch : 0, SteadyNowNs())
               : native_game_frayxel::RecordedMultiplier(stream,
-              applied && applied->multiplier > 1 ? applied->history_epoch : 0, schedule.sdk_group_multiplier, now));
+              applied && applied->multiplier > 1 ? applied->history_epoch : 0, SteadyNowNs()));
 #if defined(NR_NEXUS_DEV_CONTROL)
           static int64_t identity_next_log = 0;
           if (accepted && now >= identity_next_log) {
@@ -1058,13 +1057,15 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             evidence << "native MFG identity: model=" << startup_model << " accepted=" << accepted.value_or(0)
                      << " sdk=" << schedule.sdk_group_multiplier << " declared=" << schedule.declared_multiplier
                      << " applied_epoch=" << (applied ? applied->history_epoch : 0)
-                     << " direct=" << direct.value_or(0) << " feature=" << stream.game_xefg_feature;
+                     << " direct=" << direct.value_or(0);
+            const auto* claim = native_game_xefg::FindClaim(stream.application_output);
+            evidence << " claim=" << (claim ? claim->feature : nullptr);
             if (native_xefg) {
-              const auto it = native_game_xefg::sessions.find(stream.game_xefg_feature);
+              const auto it = native_game_xefg::sessions.find(claim ? claim->feature : nullptr);
               if (it != native_game_xefg::sessions.end()) {
                 const auto& group = *it->second;
                 evidence << " group_epoch=" << group.history_epoch << " output_match=" << (group.group_output == stream.application_output)
-                         << " age=" << (group.recorded_ns ? now - group.recorded_ns : -1)
+                         << " age=" << (claim && claim->completed_ns ? SteadyNowNs() - claim->completed_ns : -1)
                          << " skipped=" << group.skip_generation << " expected=" << group.expected
                          << " total=" << group.total << " recorded_groups=" << group.groups_recorded;
               }
