@@ -45,6 +45,16 @@ Generate exact known frame positions with the shared generator. Its bandlimited 
 
 Available scenes: `bandlimited` (translation), `occlusion` (fast translation, moving foreground and reveal), `hud` (same moving scene with static checker/bar/crosshair), `illumination` (moving texture plus exposure-like change). Default 512x256, 13 exact samples; alter dimensions and sample count explicitly when needed. Generator writes packed raw frames, synthetic equal-tick timestamps and hashed provenance. Run the normal model-calling native GPU producer on these sequences (for Frayxel/VFG see `tools/test-frayxel-quality.ps1`), then score with the identical evaluator. Input/metrics alone do not establish actual model execution. Short analytic tests are suitable for frequent regression; representative held-out native scenes remain the quality acceptance reference.
 
+For controlled version or transport comparisons, build once and run the exact same executable with each verified runtime path (the SDKs and VFG runtime stay read-only). This also avoids needless recompiling between measured cases:
+
+```powershell
+$fixture = ./tools/test-frayxel-quality.ps1 -BuildOnly -OutputDirectory tmp/fg-quality/fixture
+# $runtime is the exact locked source-built Frayxel DLL; $vfg is the actual VFG runtime directory.
+# Use a fresh per-case output directory under project tmp, and the same source/timestamps across variants.
+& $fixture "$dataset/frames.raw" $case $width $height RGBA8 4 fx0 $runtime $vfg
+```
+
+`RGBA8_TYPELESS` and `RGB10A2_TYPELESS` exercise the corresponding input resource views without changing the encoded source pixels; use the typed format as the paired control and inspect the actual recorded `input_path`, SDK version and capability values. The extra input copy is excluded neither from the complete production/readback timing nor from the resource accounting. For a requested upstream version upgrade, paired quality and cost measurements characterize the new version and its consequences; they do not condition whether that explicitly requested upgrade is implemented. Resolve actual functional regressions separately.
 Upstream reference: Frayxel pinned research source `docs/benchmarks/half_luma` and batch benchmark. Its 26 SDR clip, 2×/4× SSE and GPU randomized interleaving method informs this standard, but upstream narrow GPU timing excludes history/copies and its relative comparisons are not treated as Nexus native-image or end-to-end performance measurements.
 ## Capturing and preparing real native references
 
