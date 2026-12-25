@@ -333,6 +333,8 @@ v2.1.0 expands experimental Streamline multi-frame generation compatibility to e
 | RTX 40 | DLSS-G, XeSS-FG, NVIDIA VFG | Expanded, based on actual session support | Pending GPU validation |
 | RTX 30 / 20 | DLSS-G, XeSS-FG | 2×–6× target | Pending GPU validation |
 
+**If MFG is not working on RTX 20–40 or the selected multiplier has no effect:** first update to the latest stable [NVIDIA driver](https://www.nvidia.com/Download/index.aspx). For native game DLSS-G input, use the **DLSS / Streamline** page in [RHI](https://github.com/RankFTW/RHI/releases/latest) to update the game-owned Frame Generation (`nvngx_dlssg.dll`) and Streamline when RHI identifies the game files. Check the detected file paths; leave files under `NR-Nexus/` unchanged. Update Nexus itself to refresh its bundled runtime. If an update causes compatibility issues, restore the original game versions in RHI. See the [RHI guide](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md#dlss--streamline).
+
 On RTX 20/30, NVIDIA VFG remains unavailable. Offline checks passed, but these experimental paths need community real-machine validation. If you test them, record actual displayed FPS, base FPS, multiplier, game/API, runtime and driver; [send a compatibility result](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility#submit-your-compatibility-results).
 
 <a id="en-multipass"></a>
@@ -1269,6 +1271,8 @@ v2.1.0 扩展早期 RTX 显卡的实验性 Streamline 多帧生成能力，见[�
 | --- | --- | --- | --- |
 | RTX 40 | DLSS-G、XeSS-FG、NVIDIA VFG | 按实际会话能力扩展 | 待显卡实测 |
 | RTX 30／20 | DLSS-G、XeSS-FG | 目标 2×–6× | 待显卡实测 |
+
+**RTX 20–40 补帧异常或所选倍率不生效时：** 先升级至最新稳定版 [NVIDIA 驱动](https://www.nvidia.com/Download/index.aspx)。使用游戏原生 DLSS-G 输入时，若 [RHI](https://github.com/RankFTW/RHI/releases/latest) 检测到游戏自带的运行库，可在 **DLSS / Streamline** 页面更新帧生成（`nvngx_dlssg.dll`）和 Streamline。核对检测到的文件路径，不替换 `NR-Nexus/` 下的文件；Nexus 自建会话的运行库随 Nexus 更新。更新后出现兼容问题，可通过 RHI 恢复游戏原版本。详见 [RHI 指南](https://github.com/RankFTW/RHI/blob/main/docs/DETAILED_GUIDE.md#dlss--streamline)。
 
 RTX 20／30 暂不支持 NVIDIA VFG。离线检查已通过，期待社区实机反馈。测试时请记录实显帧率、基础帧率、倍率、游戏与 API、运行库及驱动，[提交兼容性结果](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility#提交兼容性反馈)。
 
