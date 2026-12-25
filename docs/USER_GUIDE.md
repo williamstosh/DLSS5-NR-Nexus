@@ -180,18 +180,18 @@ This feature converts the finished SDR game image into an HDR output, with or wi
 
 | Setting | Default; range / use |
 | --- | --- |
-| Brightness source / Peak brightness | **Auto** (default): use a valid RHI peak when supplied, otherwise Windows' effective peak for the actual game-window display. If neither is available, use 1000 nits. **Custom**: 400–4000 nits (TrueHDR up to 2000 nits). |
+| Brightness source / Peak brightness | **Auto** (default): use an explicit valid RHI peak when configured, otherwise Windows' effective peak for the actual game-window display. If neither is available, use 1000 nits. **Custom**: 400–4000 nits (TrueHDR up to 2000 nits). |
 | SDR white | 203 nits; 80–400 nits. Adjust normal whites and UI brightness before tuning highlights. |
 | Highlight boost | 100%; 0–100%. Controls expansion above reference white. |
 | HAnS strength | **Advanced → SDR to HDR**, when HAnS is selected. 100% (default) favors local highlights; lower it to brighten broad areas. At 0% the image matches RenoFX. |
 | Saturation / Contrast | 100% each; 0–200%. Neutral starting values. |
 | HUD protection | 50%; 0–100%. Limits boosting bright text and UI-like edges; similar scene details may also be affected. |
 
-**Peak brightness integration with RHI:** `NRHdrPeakNits=0` enables automatic selection. Selecting **Custom** with a valid positive peak takes priority. `NRHdrRhiPeakNits` is a separate optional installer-supplied peak, used only in Auto; zero clears it and returns selection to the game display or the 1000-nit fallback. RHI preserves the user's custom peak value. Changing to **Auto** in Nexus makes the RHI or display value effective again. Windows reports the display's effective peak (including applied calibration when available); this is not a luminance-meter reading. The effective peak is limited by the selected method. These keys are the Nexus-side integration contract; installer support depends on the RHI version.
+**Peak brightness integration with RHI:** Select **Auto** in RHI and apply the brightness setting to let Nexus follow the actual game display, while RenoDX and Luma continue to use RHI's detected value. Entering a global value or selecting an explicit per-game display-mode value in RHI overrides the display value. Your **Custom** choice inside Nexus always takes priority. In older RHI settings where the origin of a saved number is unknown, select Auto once to restore display-following behavior. Technically, `NRHdrPeakNits=0` enables automatic selection, and `NRHdrRhiPeakNits=0` clears the RHI override; if Windows has no valid reading, Nexus uses 1000 nits. Windows reports the effective peak, including available calibration. The selected method's supported peak range still applies. This integration requires a compatible RHI version.
 
 **Recovery:** if the image looks over-bright, lower reference white and highlights, or select Off and restart the game. If an HDR output surface is already active, Off preserves SDR near the chosen reference white on that surface until restart. A recognized native HDR source or external HDR converter is passed through without a second expansion; not every external filter declares or identifies its output. Disable competing converters manually if detection is uncertain, and check the actual output status after restarting. Nexus SDR-to-HDR controls are separate from NR's HDR source and brightness-protection controls.
 
-Tested in games on RTX 5090 D: DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. In vkQuake/LibreQuake, all three methods worked without frame generation; HAnS also ran at 3× with Frayxel and Streamline. AMD Radeon integrated graphics ran RenoFX and HAnS in that Vulkan game. Native HDR, PumboAutoHDR (PQ) and Stray with Luma (scRGB) passed through. In The Bridge Curse, external RenoDX Upgrade + RenoFX let players set scene and HUD brightness separately. When using that pair for conversion, leave Nexus SDR to HDR off. In Cyberpunk 2077 with the game’s own 4× DLSS Frame Generation, RenoFX and HAnS converted 8-bit SDR to HDR10. TrueHDR fell back to RenoFX in this test. This preview is not in the published v2.1.0 package.
+Tested in games on RTX 5090 D: DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. In vkQuake/LibreQuake, all three methods worked without frame generation; HAnS also ran at 3× with Frayxel and Streamline. AMD Radeon integrated graphics ran RenoFX and HAnS in that Vulkan game. Native HDR, PumboAutoHDR (PQ) and Stray with Luma (scRGB) passed through. In The Bridge Curse, external RenoDX Upgrade + RenoFX let players set scene and HUD brightness separately. When using that pair for conversion, leave Nexus SDR to HDR off. In Cyberpunk 2077 with the game’s own 4× DLSS Frame Generation, RenoFX and HAnS converted each displayed base and generated frame from 8-bit SDR to HDR10. This differs from Nexus-managed frame generation, where the source frame is converted before interpolation. TrueHDR fell back to RenoFX in Cyberpunk; its startup fix passed standalone tests and awaits a game retest. TrueHDR redistribution terms are still under review. This preview is not in the published v2.1.0 package.
 
 <a id="en-estimated-guides-and-fg"></a>
 #### Estimate missing inputs or turn on independent frame generation
@@ -1156,18 +1156,18 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 | 设置 | 默认；范围／用途 |
 | --- | --- |
-| 亮度来源／峰值亮度 | **自动**（默认）：优先使用 RHI 提供的有效峰值，否则读取 Windows 报告的游戏窗口实际所在显示器的有效峰值。两者均不可用时采用 1000 尼特。**自定义**：400–4000 尼特（TrueHDR 上限 2000 尼特）。 |
+| 亮度来源／峰值亮度 | **自动**（默认）：优先使用 RHI 明确设置的有效峰值，否则读取 Windows 报告的游戏窗口实际所在显示器的有效峰值。两者均不可用时采用 1000 尼特。**自定义**：400–4000 尼特（TrueHDR 上限 2000 尼特）。 |
 | SDR 参考白 | 203 尼特；80–400 尼特。先调普通白色及界面亮度，再调高光。 |
 | 高光增强 | 100%；0–100%。控制参考白之上的扩展幅度。 |
 | HAnS 强度 | 选中 HAnS 后，在**高级 → SDR 转 HDR**中调节。100%（默认）优先提亮局部高光；调低可让大片亮区更亮。0% 时画面与 RenoFX 相同。 |
 | 饱和度／对比度 | 各 100%；0–200%。默认是中性起点。 |
 | HUD 保护 | 50%；0–100%。限制文字及类似 UI 边缘的增亮，也可能影响相似的场景细节。 |
 
-**RHI 峰值亮度联动：** `NRHdrPeakNits=0` 表示自动选择。选择**自定义**后，有效的正值峰值优先级最高。`NRHdrRhiPeakNits` 为独立的安装器峰值设置，仅在自动模式生效，设为 0 则回到游戏显示器或 1000 尼特默认值。RHI 保留玩家的自定义峰值；在 Nexus 切回**自动**后，重新采用 RHI 或显示器值。Windows 报告的是显示器有效峰值（包括已应用的校准信息，如有），不是亮度计实测值。实际峰值受所选算法范围限制。这是 Nexus 侧的联动约定，安装器支持取决于 RHI 版本。
+**RHI 峰值亮度联动：** 在 RHI 选择**自动**并应用亮度设置，Nexus 将跟随游戏实际送显的显示器，RenoDX 和 Luma 则继续使用 RHI 检测到的数值。RHI 手动输入的全局数值或单游戏显示模式的明确设置可覆盖显示器检测值，Nexus 内的**自定义**值始终优先。旧版 RHI 保存的数值无法区分来源，选择一次自动即可恢复跟随显示器。配置上，`NRHdrPeakNits=0` 表示自动选择，`NRHdrRhiPeakNits=0` 清除 RHI 覆盖；Windows 无有效读数时使用 1000 尼特。Windows 报告的有效峰值包含可用的校准信息，实际范围受算法支持约束。联动需要兼容的 RHI 版本。
 
 **恢复：** 画面过亮时先降低参考白和高光，也可选择关闭后重启游戏。若已建立 HDR 输出表面，关闭后 SDR 会暂时按所选参考白显示，直至重启。识别到原生 HDR 或外部 HDR 转换器时直接传递，不再次扩展亮度；部分外部滤镜没有明确标记输出，识别不确定时请手动关闭重复转换器，并重启核对实际输出状态。SDR 转 HDR 的设置与神经渲染的 HDR 来源、亮度保护设置相互独立。
 
-实机验证：RTX 5090 D 已测 DX11 HDR10、DX12 HDR10／scRGB 和 Vulkan HDR10。Vulkan 游戏 vkQuake/LibreQuake 关闭补帧时三种算法均已通过，HAnS 搭配 Frayxel 和 Streamline 也已实测 3×。AMD Radeon 集显已在同一游戏验证 RenoFX 和 HAnS。游戏原生 HDR、PumboAutoHDR 的 PQ、《迷失》Luma 的 scRGB 均已验证直通。《女鬼桥》使用外部 RenoDX Upgrade + RenoFX 可分别调节场景与 HUD 亮度；使用这套工具转换时请关闭 Nexus SDR 转 HDR。《赛博朋克 2077》开启游戏自带的 4× DLSS 帧生成时，RenoFX 和 HAnS 均能将 8 位 SDR 转为 HDR10；同场 TrueHDR 回退到了 RenoFX。此预览尚未进入已发布的 v2.1.0 安装包。
+实机验证：RTX 5090 D 已测 DX11 HDR10、DX12 HDR10／scRGB 和 Vulkan HDR10。Vulkan 游戏 vkQuake/LibreQuake 关闭补帧时三种算法均已通过，HAnS 搭配 Frayxel 和 Streamline 也已实测 3×。AMD Radeon 集显已在同一游戏验证 RenoFX 和 HAnS。游戏原生 HDR、PumboAutoHDR 的 PQ、《迷失》Luma 的 scRGB 均已验证直通。《女鬼桥》使用外部 RenoDX Upgrade + RenoFX 可分别调节场景与 HUD 亮度；使用这套工具转换时请关闭 Nexus SDR 转 HDR。《赛博朋克 2077》开启游戏自带的 4× DLSS 帧生成时，RenoFX 和 HAnS 对实际送显的每张基础及生成帧分别执行 8 位 SDR 转 HDR10；Nexus 自建补帧则在插值前转换基础帧。该游戏此前 TrueHDR 回退到 RenoFX，启动修正已通过独立测试，尚待游戏复验。TrueHDR 再分发条款仍在核查。此预览尚未进入已发布的 v2.1.0 安装包。
 
 <a id="zh-estimated-guides-and-fg"></a>
 #### 使用估算输入或开启独立帧生成

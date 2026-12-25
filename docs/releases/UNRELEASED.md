@@ -24,7 +24,7 @@
 
 ### Validation
 
-- SDR-to-HDR preview: real games on RTX 5090 D covered DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. vkQuake ran all three methods without frame generation, and HAnS with Frayxel/Streamline at 3×; AMD Radeon integrated graphics also ran RenoFX and HAnS. Native HDR, PumboAutoHDR PQ and Stray Luma scRGB passed through. In The Bridge Curse, external RenoDX Upgrade + RenoFX provided separate scene and HUD brightness. RHI peak sync, manual override and return to Auto were verified. Cyberpunk 2077 with native 4× DLSS Frame Generation converted 8-bit SDR to HDR10 with RenoFX and HAnS. TrueHDR fell back in that game; visual acceptance is pending.
+- SDR-to-HDR preview: real games on RTX 5090 D covered DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. vkQuake ran all three methods without frame generation, and HAnS with Frayxel/Streamline at 3×; AMD Radeon integrated graphics also ran RenoFX and HAnS. Native HDR, PumboAutoHDR PQ and Stray Luma scRGB passed through. In The Bridge Curse, external RenoDX Upgrade + RenoFX provided separate scene and HUD brightness. RHI peak sync and manual override were verified; the final Auto policy follows the actual game display in standalone tests. Cyberpunk 2077 with native 4× DLSS Frame Generation converted every displayed frame from 8-bit SDR to HDR10 with RenoFX and HAnS, unlike the Nexus-managed path that converts base frames before interpolation. TrueHDR fell back in that game; its startup fix has passed standalone tests but game retesting and visual acceptance are pending.
 
 - Original Frayxel 0.8.3 upgrade on RTX 5090 D, before the HUD shader update: across 96 GPU test combinations and 1,615 held-out images, Frayxel's output matched 0.8.1 byte for byte; the VFG control also matched its previous output. Compatible typeless 4K input avoids the intermediate copy, saving about 95.6 MiB of process-local VRAM in the measured cases. Six protected game runs covered DX11 Bridge, DX12 native inputs and Vulkan Bridge, including real Dynamic MFG changes. RHI cold and warm staging verified all 90 files.
 - The later [Frayxel HUD update](../../tests/frayxel-hud.md) reduced Standard 3× HUD ROI error by 33.8% in an exact SDR panning fixture and 9.5% in PQ, and demonstrated real separate host UI in 28/28 Stray display groups. The additional transformed/native-game-layer work awaits its targeted validation.
@@ -58,7 +58,7 @@
 
 ### 验证情况
 
-- SDR 转 HDR 预览：RTX 5090 D 实机覆盖 DX11 HDR10、DX12 HDR10／scRGB 和 Vulkan HDR10。vkQuake 已验证不补帧时的三种算法，以及 HAnS 搭配 Frayxel／Streamline 的 3×；AMD Radeon 集显也已验证 RenoFX 和 HAnS。游戏原生 HDR、PumboAutoHDR 的 PQ、《迷失》Luma 的 scRGB 已验证直通；《女鬼桥》使用外部 RenoDX Upgrade + RenoFX 可分别调节场景与 HUD 亮度。RHI 峰值同步、手动覆盖及恢复自动已验证。《赛博朋克 2077》原生 DLSS 帧生成 4× 已实测 RenoFX、HAnS 的 8 位 SDR 转 HDR10。该游戏的 TrueHDR 仍会回退，人工观感待验。
+- SDR 转 HDR 预览：RTX 5090 D 实机覆盖 DX11 HDR10、DX12 HDR10／scRGB 和 Vulkan HDR10。vkQuake 已验证不补帧时的三种算法，以及 HAnS 搭配 Frayxel／Streamline 的 3×；AMD Radeon 集显也已验证 RenoFX 和 HAnS。游戏原生 HDR、PumboAutoHDR 的 PQ、《迷失》Luma 的 scRGB 已验证直通；《女鬼桥》使用外部 RenoDX Upgrade + RenoFX 可分别调节场景与 HUD 亮度。RHI 峰值同步和手动覆盖已验证；最终自动策略在独立测试中跟随游戏实际显示器。《赛博朋克 2077》原生 DLSS 帧生成 4× 实测 RenoFX、HAnS 对每张送显帧执行 8 位 SDR 转 HDR10；Nexus 自建补帧路径则在插值前转换基础帧。该游戏此前 TrueHDR 回退，启动修正通过独立测试，游戏复验及人工观感待验。
 
 - Frayxel 原版0.8.3升级（HUD 着色器改进前）在 RTX 5090 D 实测96组 GPU 组合、1,615张留出真值对照，生成图像与0.8.1逐字节一致，VFG对照组也与其前次输出一致。兼容的4K无类型输入省去中间复制，实测额外进程显存减少约95.6 MiB。六局受保护游戏覆盖DX11 Bridge、DX12原生输入、Vulkan Bridge及真实动态倍率热切；RHI冷、热安装均验证90项文件。
 - 后续 [Frayxel HUD 改进](../../tests/frayxel-hud.md) 在精确转镜基准中使标准档3× SDR／PQ的HUD区域误差分别降低33.8%／9.5%，《迷失》28/28组实显确认独立宿主UI。进一步的转换色域及游戏原生图层接线待定向验收。

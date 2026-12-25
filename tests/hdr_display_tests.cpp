@@ -137,6 +137,17 @@ int main(int argc, char** argv) {
   check(ReadSettings(sample).peak_nits == 850);
   rhi_peak_nits = 0;
   check(ReadSettings(sample).peak_nits == 720);
+  // RHI Auto stores zero, even if its other consumers use a different monitor's
+  // detected snapshot. The game can move between real display observations.
+  const DisplayBrightness second_display{.peak_nits = 850, .monitor = 2, .hdr_active = true};
+  check(ResolvePeak(second_display, Backend::HANS).source == PeakSource::DISPLAY);
+  check(ReadSettings(second_display).peak_nits == 850);
+  rhi_peak_nits = 1200;
+  check(ReadSettings(sample).peak_nits == 1200 && ReadSettings(second_display).peak_nits == 1200);
+  rhi_peak_nits = 5000;
+  check(ReadSettings(sample).peak_nits == 720 && ReadSettings(second_display).peak_nits == 850);
+  rhi_peak_nits = 0;
+  check(ReadSettings(sample).peak_nits == 720 && ReadSettings(second_display).peak_nits == 850);
   sample.peak_nits = 2800;
   check(ReadSettings(sample).peak_nits == 2000);
   sample.hdr_active = false;

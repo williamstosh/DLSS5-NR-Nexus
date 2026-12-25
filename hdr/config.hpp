@@ -28,7 +28,8 @@ inline constexpr uint32_t DEFAULT_HUD_PROTECTION = 50, DEFAULT_HANS_STRENGTH = 1
 
 inline std::atomic_uint32_t backend{DEFAULT_BACKEND};
 inline std::atomic_uint32_t peak_nits{DEFAULT_PEAK_NITS}, paper_white_nits{DEFAULT_PAPER_WHITE_NITS};
-// An external installer owns this independent key. The player override wins.
+// An external installer owns this independent key: a positive value is an explicit peak,
+// not a detected monitor snapshot. Zero follows the game display; the player override wins.
 inline std::atomic_uint32_t rhi_peak_nits{0};
 inline constexpr char RHI_PEAK_KEY[] = "NRHdrRhiPeakNits";
 inline constexpr bool ValidPeakOverride(uint32_t nits) noexcept {
