@@ -1741,7 +1741,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && profile::Snapshot() == initial,
             "the converter, target and HUD control persist without changing NR, SR or profiles");
       publish({.state = hdr::State::ACTIVE, .backend = hdr::backend.load(), .output = hdr::output.load(),
-               .requested_output = hdr::output.load(), .peak_nits = 1000, .width = 3840, .height = 2160, .accepted = 32});
+               .requested_output = hdr::output.load(), .peak_nits = 1000, .width = 3840, .height = 2160, .accepted = 32,
+               .display = {.peak_nits = 1000, .hdr_active = true},
+               .peak_source = hdr::PeakSource::DISPLAY});
+      // The mode selector shares the player-owned peak setting, but uses an
+      // independent ImGui scope so the manual slider can appear underneath.
+      const runtime::Setting peak_mode{"##hdr_peak_source", &hdr::peak_nits, 0u, runtime::SettingEffect::kNone};
+      choose_setting(settings, peak_mode, "Custom");
+      fit_settings_page();
+      check(hdr::peak_nits == 1000 && runtime::ReadPresentRestoreRaw("NRHdrPeakNits") == "1000",
+            "Manual brightness starts from detected peak and persists the explicit override.");
+      choose_setting(settings, peak_mode, "Auto");
+      fit_settings_page();
+      check(hdr::peak_nits == 0 && runtime::ReadPresentRestoreRaw("NRHdrPeakNits") == "0",
+            "Auto mode clears the manual override through the production setting.");
       check(shows_temporal_text(hdr_receipt)
                 && !shows_temporal_text(ui::Tr("Restart the game to change the HDR format.")),
             "the current HDR format, backend and target use the accepted output receipt");
