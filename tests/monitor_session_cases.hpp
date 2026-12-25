@@ -1832,7 +1832,30 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
       rate::ObserveNativeFsrGenerate(legacy_epoch, 1, r::SteadyNowNs());
       check(r::RefreshMonitorSnapshot(true).summary.algorithm == ui::Tr("Native FSR 3.0"),
             "actual legacy FSR 3.0 generation is distinct from FSR 3.1");
+      measured.latest_complete_multiplier.reset();
+      measured.displayed_base_fps.reset();
+      set_measurement(measured);
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+            "native FSR Generate return without display roles or command submission is not sufficient");
+      auto proof = std::make_shared<addon::submission::PassiveNativeForward>();
+      rate::ObserveNativeFsrGenerate(legacy_epoch, 1, r::SteadyNowNs(), proof);
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+            "native FSR pending recording without display roles is not identified");
+      check(proof->Reserve(), "native FSR recording can enter its actual queue submission");
+      proof->Complete(true);
+      const auto& submitted_fsr = r::RefreshMonitorSnapshot(true).summary;
+      check(submitted_fsr.algorithm == ui::Tr("Native FSR 3.0") && submitted_fsr.pacing == "AMD FSR"
+                && submitted_fsr.base.empty() && submitted_fsr.fg != "2x",
+            "native FSR actual command submission identifies producer but does not invent display roles or multiplier");
+      measured.latest_complete_multiplier = 3;
+      set_measurement(measured);
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+            "contradictory display groups do not corroborate a native FSR receipt");
+      measured.latest_complete_multiplier.reset();
+      set_measurement(measured);
       rate::ObserveNativeFsrConfiguration(fsr_provider, fsr_context, output_a.swapchain, false, true, 20);
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+            "disabling native FSR clears its submitted producer identity");
       r::independent_fg_enabled.store(1);
       {
         std::unique_lock lock(rate::internal::state.mutex);

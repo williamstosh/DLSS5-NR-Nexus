@@ -895,9 +895,13 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     confirmed_streamline_pacing = output_rate.native_original_streamline;
   }
   const auto original_fsr = output_rate.native_fsr_multiplier;
+  // Some native FSR presenters publish no distinguishable base/generated roles.
+  // A healthy submitted Generate receipt can still identify the active producer
+  // on this live output; the measured group remains the only multiplier source.
   if (!confirmed_algorithm && !output_rates.independent_attached && original_fsr > 1
       && measured.fresh && measured.attributed && !measured.ambiguous
-      && measured.latest_complete_multiplier == original_fsr) {
+      && (measured.latest_complete_multiplier == original_fsr
+          || (!measured.latest_complete_multiplier && measured.fps && output_rate.native_fsr_submitted))) {
     confirmed_algorithm = ui::Tr(output_rate.native_fsr30 ? "Native FSR 3.0" : "Native FSR 3.1");
     fsr_pacing = true;
   }
