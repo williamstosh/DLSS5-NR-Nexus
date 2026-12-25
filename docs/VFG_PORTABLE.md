@@ -22,6 +22,9 @@ This selection is shared by NVIDIA Streamline and Nexus pacing. Low continues to
 | Intel | Device admission added in `6f123d58` | Source-level support; no physical Intel GPU validation yet |
 
 A separate RTX 5090D Native DirectML versus ORT four-arm off-screen 3× test (14 pairs per arm) produced no lower P50 on Native (Medium 3.67 vs 3.54 ms; High 6.33 vs 6.28 ms), so the NVIDIA path retains ORT. Neither a hardware optical-flow accelerator nor Tensor Core acceleration has been established for these optimized paths. The table describes implementation mechanisms and the tested scope, not guaranteed hardware acceleration.
+
+The worker is pinned to [Veyra main 41c34fad](https://github.com/Likely7/Veyra-NRVideo/tree/41c34fad845625b09c5c553c6abf6a50da7d90f3), which already incorporates the native FP16 and asynchronous coarse-flow work through separate upstream commits; [PR #675](https://github.com/Likely7/Veyra-NRVideo/pull/675) itself was closed without merging. The optional Veyra High model HUD layout guard is not wired in Nexus's worker. Existing Frayxel-FG HUD enhancement is unchanged; the VFG synthetic HUD comparisons below measure the actual selected backend, not that optional guard. Character edges, ghosting and perceived quality in live play still need manual review.
+
 ### Measured offline comparison (production backend)
 
 ![Stray 4K HDR10 offline VFG input-copy to available output fence P50](images/vfg-portable-replay.svg)
@@ -100,7 +103,7 @@ The earlier Medium 3× Streamline/one-pass NR comparison above did not save powe
 
 **In this short pan, DirectML displayed 47.26 more FPS with the same number of base frames**, retaining 134 rather than 50 generated frames. Neither arm's still group attribution was complete; both pan windows were fully attributed (1×/2×/3× groups: CUDA 23/44/3, DirectML 1/4/65). PCL was unavailable. This particular high-load combination and short camera-motion sample do not establish a general FPS improvement or power saving.
 
-Both runs detected Luma's tone-mapping LUT and recorded VSR processing of FP16 linear scRGB (DXGI space=1, `DXGI_FORMAT_R16G16B16A16_FLOAT`, NR=0+2). This proves the actual pre-FG VSR input and NR pass state; Nexus HDR enhancement was disabled, so its input callback did not run. Neither physical display cable encoding nor an FP16-native VFG worker path was established.
+Both runs detected Luma's tone-mapping LUT and recorded VSR processing of FP16 linear scRGB (DXGI space=1, `DXGI_FORMAT_R16G16B16A16_FLOAT`, NR=0+2). This confirms the actual pre-FG VSR input and both NR passes. Both arms requested Nexus RenoFX (NRHdrBackend=1); Luma already supplied HDR. The captured logs do not establish execution of a separate Nexus SDR-to-HDR conversion in these two runs. Neither physical display cable encoding nor an FP16-native VFG worker path was established.
 **Displayed frame cadence and cost, same windows.** DFT is measured between physical display timestamps, in ms; N is the number of intervals. CPU is game plus worker (100% = one logical core, phase-boundary sampling), and VRAM is whole-board peak.
 
 | Phase / backend | DFT N | DFT P95 / P99 (ms) | CPU | Peak VRAM (MiB) |
@@ -191,6 +194,9 @@ VFG 推理后端与模型档位、输出排帧方式是相互独立的。在 **�
 | Intel | `6f123d58` 已加入设备准入 | 源码支持，暂无实体 Intel GPU 验证 |
 
 另一次 RTX 5090D Native DirectML 与 ORT 离屏 3× 四臂对照（每臂 14 对）中，Native 的 P50 未优于 ORT（中档 3.67 对 3.54 ms；高档 6.33 对 6.28 ms），因此 NVIDIA 路径仍使用 ORT。优化路径尚未取得硬件光流加速或 Tensor Core 加速证据。此表描述实现机制及验证范围，不代表硬件加速保证。
+
+独立 Worker 固定于 [Veyra main 41c34fad](https://github.com/Likely7/Veyra-NRVideo/tree/41c34fad845625b09c5c553c6abf6a50da7d90f3)：原生 FP16 及异步粗光流方案已通过其他上游提交纳入，[PR #675](https://github.com/Likely7/Veyra-NRVideo/pull/675) 本身关闭但未合并。Veyra High 模型的可选 HUD 布局保护未接入 Nexus Worker；原 Frayxel-FG 增强 HUD 保护不变。下文 VFG 合成 HUD 对照测的是实际选择的后端，而非这一可选保护；实机人物边缘、拖影及主观画质仍待人工评价。
+
 ### 同条件离屏实测（正式生产后端）
 
 ![Stray 4K HDR10 VFG 从输入复制至输出 fence 可用的 P50](images/vfg-portable-replay.svg)
@@ -269,7 +275,7 @@ NVIDIA 已验证配置为 RTX 5090D 单卡同适配器（同 LUID）DirectML 推
 
 **本次短转镜基础帧数量相同，DirectML 多显示 47.26 FPS**，实际上屏生成帧由 50 增至 134。两组静止阶段补帧组归属均不完整；短转镜均完整归属，实际 1×／2×／3× 组数分别为 CUDA 23／44／3，DirectML 1／4／65。PCL 不可用。结果仅代表这一高负载组合和短转镜样本，不能推广至全部场景，也未观察到省电。
 
-两组均检测到 Luma 色调映射 LUT，VSR 实际记录 FP16 线性 scRGB（DXGI space=1，`DXGI_FORMAT_R16G16B16A16_FLOAT`，NR=0+2）。这证实补帧前 VSR 的实际输入和双 Pass NR 状态；Nexus HDR 增强未开启，因此无该增强的输入回调。未测得线缆输出编码，也未证实 VFG worker 采用原生 FP16 路径。
+两组均检测到 Luma 色调映射 LUT，VSR 实际记录 FP16 线性 scRGB（DXGI space=1，`DXGI_FORMAT_R16G16B16A16_FLOAT`，NR=0+2）。这证实补帧前 VSR 的实际输入和双 Pass NR 状态。两组均请求 Nexus RenoFX（NRHdrBackend=1），上游 Luma 已输出 HDR。现有日志未证实这两组执行了独立的 Nexus SDR 转 HDR。未测得线缆输出编码，也未证实 VFG worker 采用原生 FP16 路径。
 **同窗口实际帧节奏及开销。** DFT 为物理上屏时间戳之间的间隔（ms），N 为间隔样本数；CPU 为阶段边界采样的游戏与 worker 合计占用（单逻辑核=100%），显存为整卡峰值。
 
 | 阶段／后端 | DFT 样本 N | DFT P95／P99（ms） | CPU | 峰值显存（MiB） |

@@ -103,7 +103,7 @@ pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 ```
 
 <a id="automated-builds-and-releases"></a>
-For an unpublished developer/test candidate, VFG Performance contributors can run the [offscreen native GPU smoke](tools/test-vfg-portable.ps1) from a D-drive source checkout: `pwsh ./tools/test-vfg-portable.ps1 -Vendor AMD` (choose NVIDIA, AMD or Intel; use `-RuntimeDirectory` to select the `NR-Nexus` directory from a Full package extracted below the checkout). Optional `-Model 1 -FlowShortSide 720` selects a Medium-model flow target (540/720/864/1080); High (model 2) accepts 384/416/448/480/540. Omit the target for the default 540. Core alone is insufficient: use a Full test archive or a fully assembled RHI payload in a project fixture directory, not the game installation.
+For an unpublished developer/test candidate, VFG Performance contributors can run the [offscreen native GPU smoke](tools/test-vfg-portable.ps1) from a local source checkout on any drive: `pwsh ./tools/test-vfg-portable.ps1 -Vendor AMD` (choose NVIDIA, AMD or Intel; use `-RuntimeDirectory` to select the `NR-Nexus` directory from a Full package extracted below the checkout). Optional `-Model 1 -FlowShortSide 720` selects a Medium-model flow target (540/720/864/1080); High (model 2) accepts 384/416/448/480/540. Omit the target for the default 540. Core alone is insufficient: use a Full test archive or a fully assembled RHI payload in a project fixture directory, not the game installation.
 
 [Detailed build, test and packaging instructions](docs/BUILD.md#english). [CI](.github/workflows/ci.yml) · [Release workflow](.github/workflows/release.yml).
 
@@ -196,7 +196,7 @@ pwsh ./tools/build.ps1 -ToolRoot .local/shader-tools -Configuration Release
 <a id="自动构建与发布"></a>
 [详细构建、测试与打包说明](docs/BUILD.md#简体中文)。[CI](.github/workflows/ci.yml) · [发布工作流](.github/workflows/release.yml)。
 
-开发/测试候选版的 VFG 性能模式的跨显卡离屏烟测（运行真实 Worker，无需启动游戏）：在 D 盘项目源码目录执行 `pwsh ./tools/test-vfg-portable.ps1 -Vendor AMD`（可选 NVIDIA、AMD 或 Intel；`-RuntimeDirectory` 可指定项目内解压的 Full 包中的 `NR-Nexus` 目录）。可用 `-Model 1 -FlowShortSide 720` 指定 Medium 模型光流短边（540/720/864/1080）；High（模型 2）支持 384/416/448/480/540。不指定时默认 540。Core 单独不含完整共享运行库，请使用 Full 测试包或在项目测试目录组装完整的 RHI 载荷，不直接使用游戏安装目录。
+开发/测试候选版的 VFG 性能模式的跨显卡离屏烟测（运行真实 Worker，无需启动游戏）：在本地项目源码目录执行（不限盘符） `pwsh ./tools/test-vfg-portable.ps1 -Vendor AMD`（可选 NVIDIA、AMD 或 Intel；`-RuntimeDirectory` 可指定项目内解压的 Full 包中的 `NR-Nexus` 目录）。可用 `-Model 1 -FlowShortSide 720` 指定 Medium 模型光流短边（540/720/864/1080）；High（模型 2）支持 384/416/448/480/540。不指定时默认 540。Core 单独不含完整共享运行库，请使用 Full 测试包或在项目测试目录组装完整的 RHI 载荷，不直接使用游戏安装目录。
 
 <a id="zh-sources"></a>
 ### 来源、致谢与许可证
