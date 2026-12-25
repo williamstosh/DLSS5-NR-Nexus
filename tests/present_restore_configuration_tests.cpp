@@ -1292,8 +1292,13 @@ int main(int argc, char** argv) {
       }
       for (const auto selected_scope : {presets::Scope::QUALITY, presets::Scope::QUALITY_MULTIPASS, presets::Scope::FULL}) {
         const auto document = adapter::Capture(selected_scope, {{"name", "Scope test"}});
+        const bool implicit_auto = renodx::addons::dlss5::fg_route_config::MfgRate(runtime::ReadFgRouteRaw()).implicit_auto;
         for (const auto& rule : presets::FieldRules()) {
-          const bool expected = rule.category != Category::EXCLUDED
+          const std::string_view key(rule.key);
+          const bool implicit_rate = implicit_auto
+              && (key == "NRDLSSMFGMultiplier" || key == "NRDLSSMFGDynamic"
+                  || key == "NRDLSSMFGDynamicTarget" || key == "NRDLSSMFGDynamicMaximum");
+          const bool expected = !implicit_rate && rule.category != Category::EXCLUDED
                                 && (selected_scope == presets::Scope::FULL || rule.category == Category::QUALITY
                                     || (selected_scope == presets::Scope::QUALITY_MULTIPASS && rule.category == Category::MULTIPASS
                                         && (rule.pass == 0 || rule.pass <= runtime::stack_passes.load())))

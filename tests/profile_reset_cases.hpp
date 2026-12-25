@@ -162,6 +162,14 @@
       const auto expected = (document.settings.contains(key) ? document.settings[key] : value);
       Check(current[key] == expected, "Reset applies exactly the page-owned defaults and keeps every other field.");
       if (!document.settings.contains(key)) continue;
+      const bool implicit_rate = document.settings.contains("NRDLSSMFGDynamic")
+          && (key == "NRDLSSMFGMultiplier" || key == "NRDLSSMFGDynamic"
+              || key == "NRDLSSMFGDynamicTarget" || key == "NRDLSSMFGDynamicMaximum");
+      if (implicit_rate) {
+        Check(!runtime::ReadFgRouteRaw().contains(key),
+              ("Reset removes the explicit MFG rate: " + key).c_str());
+        continue;
+      }
       bool matches = false;
       if (expected.is_boolean()) {
         bool actual = !expected.get<bool>();
