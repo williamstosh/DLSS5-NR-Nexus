@@ -20,6 +20,8 @@ $py = (Resolve-Path .local/game-compare-venv/Scripts/python.exe).Path
 # $fixture, $runtime, $vfg point to the existing pinned quality fixture and actual runtime files.
 & $fixture tmp/fg-quality/hud-sdr/frames.raw tmp/fg-quality/hud-standard-3x 1024 512 RGBA8 3 fx0 $runtime $vfg
 & $py -B tools/fg_quality_hud.py score --source tmp/fg-quality/hud-sdr --case tmp/fg-quality/hud-standard-3x --factor 3
+& $py -B tools/fg_quality_hud_metrics.py --source tmp/fg-quality/hud-sdr --case tmp/fg-quality/hud-standard-3x --factor 3
+& $py -B tests/test_fg_quality_hud_metrics.py
 ```
 
 ### RTX 5090 D native GPU, driver 621.47, measured 2026-12-25
