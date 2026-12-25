@@ -903,6 +903,34 @@ void RunOutputFramerateCases(const Check& check) {
       rate::NativeEvaluationPhase{.count = 1, .index = 1, .frame = 74, .source = 101, .thread = 3});
   check(rate::Read(replacement, original_start + 4).native_original_multiplier == 0,
       "Off retires the native receipt and rejects a late evaluation from the prior binding");
+  // Passive game FSR: configuration is never an actual generator receipt.
+  rate::ObserveNativeFsrConfiguration(12, 800, 1000, true, false, 77);
+  check(rate::Read(native_side, original_start + 5).native_fsr_multiplier == 0,
+      "native FSR configure alone exposes no model");
+  const auto fsr_ticket = rate::BeginNativeFsrGenerate(12, 800, false, 343, 77);
+  check(fsr_ticket != 0 && rate::BeginNativeFsrGenerate(12, 800, false, 343, 76) == 0,
+      "native FSR generation requires the current configured frame and output");
+  rate::ObserveNativeFsrGenerate(fsr_ticket, 1, original_start + 5);
+  check(rate::Read(native_side, original_start + 5).native_fsr_multiplier == 2
+            && !rate::Read(native_side, original_start + 5).native_fsr30
+            && rate::Read(replacement, original_start + 5).native_fsr_multiplier == 0,
+      "real accepted FSR 3.1 generation belongs only to its configured physical output");
+  rate::ObserveNativeFsrConfiguration(12, 800, 1000, false, false, 78);
+  rate::ObserveNativeFsrGenerate(fsr_ticket, 1, original_start + 6);
+  check(rate::Read(native_side, original_start + 6).native_fsr_multiplier == 0,
+      "FSR off rejects late Generate from retired binding");
+  rate::ObserveNativeFsrConfiguration(13, 801, 1000, true, true, 0);
+  check(rate::BeginNativeFsrGenerate(13, 0, true, 343, 0) == 0,
+      "contextless legacy Generate requires physical source backbuffer identity");
+  const auto legacy_ticket = rate::BeginNativeFsrGenerate(13, 0, true, 100, 0);
+  rate::ObserveNativeFsrGenerate(legacy_ticket, 1, original_start + 7);
+  check(legacy_ticket != 0 && rate::Read(native_side, original_start + 7).native_fsr_multiplier == 2
+            && rate::Read(native_side, original_start + 7).native_fsr30,
+      "legacy FSR Generate identifies the matching configured physical output");
+  rate::InvalidateNativeFsrGenerate(13, 801, true);
+  rate::ObserveNativeFsrGenerate(legacy_ticket, 1, original_start + 8);
+  check(rate::Read(native_side, original_start + 8).native_fsr_multiplier == 0,
+      "legacy skipped presentation revokes the preceding Generate receipt");
   rate::DestroyPresentOutput(10);
   rate::DestroyPresentOutput(9);
   rate::ReleaseNative();

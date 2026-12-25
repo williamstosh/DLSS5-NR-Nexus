@@ -69,6 +69,8 @@ struct FrameCallbacks {
   void (*created)(HMODULE, uint64_t, void*, const Header*);
   bool (*prepare)(uint64_t, void*, const Header*);
   void (*destroyed)(uint64_t, void*);
+  uint64_t (*begin_dispatch)(uint64_t, void*, const Header*) = nullptr;
+  void (*dispatched)(uint64_t, const Header*, uint32_t) = nullptr;
 };
 inline std::atomic<const FrameCallbacks*> frame_callbacks = nullptr;
 
@@ -292,8 +294,13 @@ uint32_t Dispatch(void** context, const Header* description) {
 #endif
   if (!call.ready || scope.nested || !description || !context || !*context) return original(context, description);
   if (description->type != DISPATCH_UPSCALE) {
-    if (const auto* fg = frame_callbacks.load(); fg && fg->prepare(slot.generation, *context, description)) return 0;
-    return original(context, description);
+    const auto* fg = frame_callbacks.load();
+    if (fg && fg->prepare(slot.generation, *context, description)) return 0;
+    const auto* handle = *context;
+    const auto ticket = fg && fg->begin_dispatch ? fg->begin_dispatch(slot.generation, *context, description) : 0;
+    const auto result = original(context, description);
+    if (ticket != 0 && fg && fg->dispatched) fg->dispatched(ticket, description, *context == handle ? result : RUNTIME_ERROR);
+    return result;
   }
   hooks.Count(&ProviderCounters::calls);
   const auto forward = [&](const Header* input) {

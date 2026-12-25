@@ -55,7 +55,7 @@ struct Context {
 };
 
 inline sr::ModuleHooks<0, 1, std::nullptr_t> layers;
-inline sr::ModuleHooks<0, 5, std::nullptr_t> effects;
+inline sr::ModuleHooks<0, 6, std::nullptr_t> effects;
 inline std::unordered_map<uintptr_t, Context> contexts;
 
 template <size_t Index>
@@ -73,7 +73,6 @@ int32_t Create(void* context, const Creation* descriptor) {
 #endif
   if (!dx12) return result;
   fg::input::Expose(Source::FSR_30_FG);
-  if (fg::input::route.Selected() != Source::FSR_30_FG) return result;
   try {
     RuntimeLock lock(runtime_mutex);
     const auto key = reinterpret_cast<uintptr_t>(context);
@@ -101,9 +100,10 @@ int32_t Destroy(void* context) {
   const auto original = reinterpret_cast<int32_t (*)(void*)>(call.slot.real[1]);
   if (!original) return abi::BACKEND_ERROR;
   const auto result = original(context);
-  if (call.ready && result == 0 && fg::input::route.Selected() == Source::FSR_30_FG) {
+  if (call.ready && result == 0) {
     RuntimeLock lock(runtime_mutex);
     const auto key = reinterpret_cast<uintptr_t>(context);
+    output_framerate::ObserveNativeFsrConfiguration(call.slot.generation, key, 0, false, true, 0);
     fg::input::route.Forget(Source::FSR_30_FG, key);
     contexts.erase(key);
   }
@@ -115,7 +115,7 @@ int32_t Configure(void* context, const Configuration* descriptor) {
   const auto call = effects.slots[Index].Enter();
   const auto original = reinterpret_cast<int32_t (*)(void*, const Configuration*)>(call.slot.real[2]);
   if (!original) return abi::BACKEND_ERROR;
-  if (!call.ready || !descriptor || fg::input::route.Selected() != Source::FSR_30_FG) {
+  if (!call.ready || !descriptor) {
     return original(context, descriptor);
   }
   const auto key = reinterpret_cast<uintptr_t>(context);
@@ -132,20 +132,30 @@ int32_t Configure(void* context, const Configuration* descriptor) {
     registered = it != contexts.end() && it->second.generation == call.slot.generation;
   }
   if (!registered) return original(context, descriptor);
+  const auto chain_identity = descriptor->swapchain != nullptr
+      ? reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(static_cast<IUnknown*>(descriptor->swapchain))) : 0;
   const auto window = ffx::Window(descriptor->swapchain);
 #if defined(NR_NEXUS_DEV_CONTROL)
   legacy_trace.window = window;
 #endif
+  const auto passive = [&] {
+    const auto result = original(context, descriptor);
+    if (result == 0) output_framerate::ObserveNativeFsrConfiguration(call.slot.generation, key, chain_identity,
+        descriptor->enabled && window != 0, true, 0);
+    return result;
+  };
   if (!window) {
     fg::input::route.Forget(Source::FSR_30_FG, key);
-    return original(context, descriptor);
+    return passive();
   }
+  if (fg::input::route.Selected() != Source::FSR_30_FG) return passive();
   const auto ticket = fg::input::route.Begin(Source::FSR_30_FG, key, window);
-  if (!ticket) return original(context, descriptor);
+  if (!ticket) return passive();
   auto request = *descriptor;
   request.enabled = false;
   request.only_generated = false;
   const auto result = original(context, &request);
+  if (result == 0) output_framerate::ObserveNativeFsrConfiguration(call.slot.generation, key, 0, false, true, 0);
 #if defined(NR_NEXUS_DEV_CONTROL)
   legacy_trace.enabled = request.enabled;
   legacy_trace.result = result;
@@ -235,12 +245,47 @@ int32_t Skip(void* context) {
   const auto original = reinterpret_cast<int32_t (*)(void*)>(call.slot.real[4]);
   if (!original) return abi::BACKEND_ERROR;
   const auto result = original(context);
+  if (!result && call.ready) {
+    output_framerate::InvalidateNativeFsrGenerate(call.slot.generation, reinterpret_cast<uintptr_t>(context), true);
+  }
   if (!result && call.ready && fg::input::route.Selected() == Source::FSR_30_FG) {
     RuntimeLock lock(runtime_mutex);
     if (batch.lease.source == Source::FSR_30_FG && batch.lease.context == reinterpret_cast<uintptr_t>(context)) {
       batch.frames.clear();
     }
   }
+  return result;
+}
+
+// FSR 3.0.3 public ffx_types.h: no context or frameID in Generate.
+struct LegacyGenerate {
+  void* commands;
+  SdkImage color, outputs[4];
+  uint32_t generated;
+  bool reset;
+  uint32_t transfer;
+  float luminance[2];
+};
+
+static_assert(offsetof(LegacyGenerate, generated) == 888 && offsetof(LegacyGenerate, reset) == 892);
+
+template <size_t Index>
+int32_t Generate(const LegacyGenerate* request) {
+  const auto call = effects.slots[Index].Enter();
+  const auto original = reinterpret_cast<int32_t (*)(const LegacyGenerate*)>(call.slot.real[5]);
+  if (!original) return abi::BACKEND_ERROR;
+  const auto ticket = call.ready && request ? output_framerate::BeginNativeFsrGenerate(call.slot.generation, 0, true,
+      reinterpret_cast<uintptr_t>(request->color.resource), 0) : 0;
+  const auto result = original(request);
+  if (ticket == 0) return result;
+  uint32_t generated = result == 0 && request->commands && !request->reset && request->generated <= 4 ? request->generated : 0;
+  for (uint32_t i = 0; i < generated; ++i) {
+    if (!request->outputs[i].resource || request->outputs[i].resource == request->color.resource) {
+      generated = 0;
+      break;
+    }
+  }
+  output_framerate::ObserveNativeFsrGenerate(ticket, generated, SteadyNowNs());
   return result;
 }
 
@@ -255,10 +300,11 @@ inline void Install(HMODULE module) {
       || GetProcAddress(module, "ffxFsr3GetEffectVersion")) return;
   effects.Install(module, nullptr, nullptr, enabled,
       {"ffxFsr3ContextCreate", "ffxFsr3ContextDestroy", "ffxFsr3ConfigureFrameGeneration",
-       "ffxFsr3ContextDispatchUpscale", "ffxFsr3SkipPresent"}, {},
+       "ffxFsr3ContextDispatchUpscale", "ffxFsr3SkipPresent", "ffxFsr3DispatchFrameGeneration"}, {},
       []<size_t I>() {
         return std::array{reinterpret_cast<void*>(&Create<I>), reinterpret_cast<void*>(&Destroy<I>),
-            reinterpret_cast<void*>(&Configure<I>), reinterpret_cast<void*>(&Upscale<I>), reinterpret_cast<void*>(&Skip<I>)};
+            reinterpret_cast<void*>(&Configure<I>), reinterpret_cast<void*>(&Upscale<I>), reinterpret_cast<void*>(&Skip<I>),
+            reinterpret_cast<void*>(&Generate<I>)};
       });
 }
 
@@ -271,6 +317,7 @@ inline void Sweep() {
   if (!lock.owns_lock()) return;
   std::erase_if(contexts, [](const auto& pair) {
     if (effects.Find(pair.second.module, pair.second.generation).module) return false;
+    output_framerate::ObserveNativeFsrConfiguration(pair.second.generation, pair.first, 0, false, true, 0);
     fg::input::route.Forget(Source::FSR_30_FG, pair.first);
     return true;
   });

@@ -81,17 +81,16 @@ inline void Created(HMODULE module, uint64_t generation, void* context, const He
   } else {
     return;
   }
-  if (fg::input::route.Selected() != Source::FSR_FG) return;
   RuntimeLock lock(runtime_mutex);
   contexts.insert_or_assign(reinterpret_cast<uintptr_t>(context), entry);
 }
 
 inline void Destroyed(uint64_t generation, void* context) {
-  if (fg::input::route.Selected() != Source::FSR_FG) return;
   const auto key = reinterpret_cast<uintptr_t>(context);
   RuntimeLock lock(runtime_mutex);
   auto it = contexts.find(key);
   if (it == contexts.end() || it->second.generation != generation) return;
+  output_framerate::ObserveNativeFsrConfiguration(generation, key, 0, false, false, 0);
   fg::input::route.Forget(Source::FSR_FG, key);
   contexts.erase(it);
 }
@@ -196,19 +195,30 @@ inline uint32_t Configure(HMODULE module, api::DispatchApiFn original, void** co
   if (entry.module != module || !entry.display.width) return original(context, description);
   sdk::ConfigureEffect request;
   std::memcpy(&request, description, sizeof(request));
+  const auto chain_identity = request.swapchain != nullptr ? reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(static_cast<IUnknown*>(request.swapchain))) : 0;
   const auto window = Window(request.swapchain);
   // A manual generator owns its output textures; disabling a swapchain
   // callback would not revoke the caller's own DispatchGenerate.
+  const auto passive = [&] {
+    const auto result = original(context, description);
+    if (result == 0 && key == reinterpret_cast<uintptr_t>(*context)) {
+      output_framerate::ObserveNativeFsrConfiguration(entry.generation, key, chain_identity,
+          request.enabled && window != 0 && (request.flags & sdk::NO_SWAPCHAIN_CONTEXT_NOTIFY) == 0, false, request.frame_id);
+    }
+    return result;
+  };
   if (!window || (request.flags & sdk::NO_SWAPCHAIN_CONTEXT_NOTIFY) != 0) {
     fg::input::route.Forget(Source::FSR_FG, key);
-    return original(context, description);
+    return passive();
   }
+  if (fg::input::route.Selected() != Source::FSR_FG) return passive();
   const auto ticket = fg::input::route.Begin(Source::FSR_FG, key, window);
-  if (!ticket) return original(context, description);
+  if (!ticket) return passive();
   const bool enabled = request.enabled;
   request.enabled = false;
   request.only_generated = false;
   const auto result = original(context, reinterpret_cast<const Header*>(&request));
+  if (result == 0) output_framerate::ObserveNativeFsrConfiguration(entry.generation, key, 0, false, false, request.frame_id);
   fg::input::route.Complete(ticket, enabled, result == 0 && key == reinterpret_cast<uintptr_t>(*context));
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = temporal_backend::xefg_stage_timing;
@@ -250,7 +260,6 @@ uint32_t ConfigureEntry(void** context, const Header* description) {
 }
 
 inline void Install(HMODULE module) {
-  if (fg::input::route.Selected() != Source::FSR_FG) return;
   configuration.Install(module, nullptr, nullptr, +[]() noexcept { return true; }, {"ffxConfigure"}, {},
       []<size_t Index>() { return std::array{reinterpret_cast<void*>(&ConfigureEntry<Index>)}; });
 }
@@ -263,11 +272,48 @@ inline void Sweep() {
   if (!lock.owns_lock()) return;
   std::erase_if(contexts, [](const auto& pair) {
     if (api::hooks.Find(pair.second.module, pair.second.generation).module) return false;
+    output_framerate::ObserveNativeFsrConfiguration(pair.second.generation, pair.first, 0, false, false, 0);
     fg::input::route.Forget(Source::FSR_FG, pair.first);
     return true;
   });
 }
 
-inline constexpr api::FrameCallbacks kCallbacks{Created, Consume, Destroyed};
+// Matches the public FFX API descriptor's complete prefix through frameID.
+struct GenerateDispatch {
+  Header header;
+  void* commands;
+  Resource color, outputs[4];
+  uint32_t generated;
+  bool reset;
+  uint32_t transfer;
+  float luminance[2];
+  int32_t rectangle[4];
+  uint64_t frame;
+};
+
+static_assert(offsetof(GenerateDispatch, generated) == 264 && offsetof(GenerateDispatch, frame) == 304);
+
+inline uint64_t BeginDispatch(uint64_t generation, void* context, const Header* description) {
+  if (description->type != sdk::DISPATCH_GENERATE) return 0;
+  GenerateDispatch request;
+  std::memcpy(&request, description, sizeof(request));
+  return output_framerate::BeginNativeFsrGenerate(generation, reinterpret_cast<uintptr_t>(context), false,
+      reinterpret_cast<uintptr_t>(request.color.image), request.frame);
+}
+
+inline void Dispatched(uint64_t ticket, const Header* description, uint32_t result) {
+  GenerateDispatch request;
+  std::memcpy(&request, description, sizeof(request));
+  uint32_t generated = result == 0 && request.commands && !request.reset && request.generated <= 4 ? request.generated : 0;
+  for (uint32_t i = 0; i < generated; ++i) {
+    if (!request.outputs[i].image || request.outputs[i].image == request.color.image) {
+      generated = 0;
+      break;
+    }
+  }
+  output_framerate::ObserveNativeFsrGenerate(ticket, generated, SteadyNowNs());
+}
+
+inline constexpr api::FrameCallbacks kCallbacks{Created, Consume, Destroyed, BeginDispatch, Dispatched};
 
 }  // namespace native_fg_input::ffx

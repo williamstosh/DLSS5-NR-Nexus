@@ -371,6 +371,8 @@ struct Snapshot {
   // Complete real native NGX evaluation group, not a requested multiplier.
   uint32_t native_original_multiplier = 0;
   bool native_original_streamline = false;
+  uint32_t native_fsr_multiplier = 0;
+  bool native_fsr30 = false;
   bool dynamic = false;
   uint32_t maximum_multiplier = 0;
   uint32_t declared_multiplier = 0;
@@ -696,6 +698,17 @@ struct NativeBinding {
   }
 };
 
+struct NativeFsrBinding {
+  uintptr_t context = 0;
+  uint64_t provider = 0;
+  uint64_t epoch = 0;
+  bool legacy = false;
+  uint64_t first_frame = 0;
+  uint64_t latest_frame = 0;
+  uint32_t multiplier = 0;
+  int64_t receipt_ns = 0;
+};
+
 struct Output {
   OutputIdentity identity;
   uintptr_t native_swapchain = 0;
@@ -703,6 +716,7 @@ struct Output {
   std::vector<SourceIdentity> sources;
   Stream stream;
   NativeBinding native;
+  NativeFsrBinding fsr;
   uint64_t sdk_present_call = 0;
   uint64_t sdk_color_call = 0;
   bool sdk_handles_color = false;
@@ -892,6 +906,10 @@ inline Snapshot ReadOutput(const Output& output, int64_t now_ns) {
     // or a measurement of display frames.
     snapshot.declared_multiplier = native.worker_declaration.multiplier;
   }
+  if (Fresh(output.fsr.receipt_ns, now_ns, PresenterCadence::STALE_NS)) {
+    snapshot.native_fsr_multiplier = output.fsr.multiplier;
+    snapshot.native_fsr30 = output.fsr.legacy;
+  }
   return snapshot;
 }
 }  // namespace internal
@@ -1042,6 +1060,71 @@ inline OutputIdentity MatchNativeSwapchain(uintptr_t native_swapchain) {
     match = candidate.identity;
   }
   return match;
+}
+
+// Configuration identifies the game's generator/swapchain, but only an
+// accepted actual Generate call can publish a model receipt.
+inline void ObserveNativeFsrConfiguration(uint64_t provider, uintptr_t context, uintptr_t chain,
+    bool enabled, bool legacy, uint64_t frame) {
+  if (provider == 0 || context == 0) return;
+  std::unique_lock lock(internal::state.mutex);
+  internal::Output* match = nullptr;
+  bool ambiguous = false;
+  for (auto& [_, output] : internal::state.present) {
+    auto& fsr = output.fsr;
+    if (fsr.context == context && fsr.provider == provider && fsr.legacy == legacy
+        && (!enabled || output.native_swapchain != chain)) fsr = {};
+    if (enabled && chain != 0 && output.native_swapchain == chain) {
+      if (match != nullptr) ambiguous = true;
+      match = &output;
+    }
+  }
+  if (match == nullptr || ambiguous) return;
+  auto& fsr = match->fsr;
+  if (fsr.context != context || fsr.provider != provider || fsr.legacy != legacy || frame < fsr.latest_frame) {
+    fsr = {.context = context, .provider = provider, .epoch = ++internal::state.generation, .legacy = legacy, .first_frame = frame, .latest_frame = frame};
+  } else {
+    fsr.latest_frame = frame;
+  }
+}
+
+inline uint64_t BeginNativeFsrGenerate(uint64_t provider, uintptr_t context, bool legacy, uintptr_t source, uint64_t frame) {
+  if (provider == 0 || source == 0) return 0;
+  std::shared_lock lock(internal::state.mutex);
+  const internal::Output* match = nullptr;
+  for (auto& [_, output] : internal::state.present) {
+    const auto& fsr = output.fsr;
+    if (fsr.provider != provider || fsr.legacy != legacy || fsr.context == 0) continue;
+    // Legacy Generate has no context parameter; only an actual matching
+    // source backbuffer can identify its configured physical output.
+    if (legacy ? !internal::OwnsBackBuffer(output, source)
+               : (fsr.context != context || frame < fsr.first_frame || frame > fsr.latest_frame)) continue;
+    if (match != nullptr) return 0;
+    match = &output;
+  }
+  return match != nullptr ? match->fsr.epoch : 0;
+}
+
+inline void ObserveNativeFsrGenerate(uint64_t epoch, uint32_t generated, int64_t now_ns) {
+  if (epoch == 0) return;
+  std::unique_lock lock(internal::state.mutex);
+  auto it = std::ranges::find_if(internal::state.present, [epoch](const auto& pair) { return pair.second.fsr.epoch == epoch; });
+  if (it == internal::state.present.end()) return;
+  auto& fsr = it->second.fsr;
+  fsr.multiplier = generated != 0 && generated <= 4 ? generated + 1 : 0;
+  fsr.receipt_ns = fsr.multiplier != 0 ? now_ns : 0;
+}
+
+inline void InvalidateNativeFsrGenerate(uint64_t provider, uintptr_t context, bool legacy) {
+  std::unique_lock lock(internal::state.mutex);
+  for (auto& [_, output] : internal::state.present) {
+    auto& fsr = output.fsr;
+    if (fsr.provider == provider && fsr.context == context && fsr.legacy == legacy) {
+      fsr.receipt_ns = 0;
+      fsr.multiplier = 0;
+      fsr.epoch = ++internal::state.generation;
+    }
+  }
 }
 
 inline bool RecordNativeColourRequest(const OutputIdentity& identity, uint64_t binding, uint64_t call,
