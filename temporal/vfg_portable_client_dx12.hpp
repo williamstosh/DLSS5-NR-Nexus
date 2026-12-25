@@ -163,6 +163,24 @@ class Channel {
   HRESULT failure_ = S_OK;
 };
 
+// A timed-out fence registration can signal this shared event long after the
+// next phase registered it. Only the requested fence value proves completion.
+template <typename ReadCompleted>
+inline DWORD WaitForPublishedValue(HANDLE ready, HANDLE process, uint64_t target, uint64_t& completed,
+                                   ReadCompleted read_completed, DWORD timeout) noexcept {
+  const auto start = GetTickCount64();
+  HANDLE handles[]{ready, process};
+  while (completed < target) {
+    const auto elapsed = GetTickCount64() - start;
+    if (elapsed >= timeout) return WAIT_TIMEOUT;
+    const auto waited = WaitForMultipleObjects(2, handles, FALSE, timeout - static_cast<DWORD>(elapsed));
+    completed = read_completed();
+    if (completed >= target) return WAIT_OBJECT_0;
+    if (waited != WAIT_OBJECT_0) return waited;
+  }
+  return WAIT_OBJECT_0;
+}
+
 class Client {
  public:
   Error Initialize(const CreateInfo& create, const Paths& paths) {
@@ -231,10 +249,9 @@ class Client {
     if (done < phase.submitted_value) {
       if (const auto hr = output_->SetEventOnCompletion(phase.submitted_value, ready_.Get()); FAILED(hr))
         return {Status::D3D12_FAILED, "DirectML VFG export event", hr};
-      HANDLE handles[]{ready_.Get(), channel_.Process()};
-      auto waited = WaitForMultipleObjects(2, handles, FALSE, 5000);
+      const auto waited = WaitForPublishedValue(ready_.Get(), channel_.Process(), phase.submitted_value, done,
+                                              [&] { return output_->GetCompletedValue(); }, 5000);
       if (waited != WAIT_OBJECT_0) return {Status::OUTPUT_NOT_READY, "DirectML VFG export", waited};
-      done = output_->GetCompletedValue();
     }
     if (done == UINT64_MAX) return {Status::DEVICE_REMOVED, "DirectML VFG export", device_->GetDeviceRemovedReason()};
     if (done < phase.submitted_value) return {Status::OUTPUT_NOT_READY, "DirectML VFG short export"};

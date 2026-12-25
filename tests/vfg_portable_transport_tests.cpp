@@ -3,6 +3,7 @@
 #include "../temporal/vfg_portable_client_dx12.hpp"
 #include <dxgi1_6.h>
 #include <cstdio>
+#include <cwchar>
 #include <stdexcept>
 #include <string>
 
@@ -16,7 +17,41 @@ void Check(vfg::Error error) {
                                   unsigned(error.native_code)); throw std::runtime_error(error.operation); }
 }
 
+// Exercise the actual Win32 auto-reset event with a deterministic stale wake.
+// No D3D12 device or worker is needed for this case.
+void CheckExportWait() {
+  vfg::portable::Handle ready, process;
+  *ready.Put() = CreateEventW(nullptr, FALSE, TRUE, nullptr);
+  *process.Put() = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!ready.Get() || !process.Get()) throw std::runtime_error("export wait events");
+  uint64_t completed = 0;
+  unsigned reads = 0;
+  const auto read = [&]() noexcept -> uint64_t {
+    if (++reads == 1) {
+      SetEvent(ready.Get());  // New completion follows the old notification.
+      return 1;
+    }
+    return 2;
+  };
+  const auto waited = vfg::portable::WaitForPublishedValue(ready.Get(), process.Get(), 2, completed, read, 1000);
+  if (waited != WAIT_OBJECT_0 || completed != 2 || reads != 2) throw std::runtime_error("stale export wake");
+  completed = 0;
+  SetEvent(ready.Get());
+  const auto expired = vfg::portable::WaitForPublishedValue(ready.Get(), process.Get(), 2, completed,
+                                                         []() noexcept -> uint64_t { return 1; }, 10);
+  if (expired != WAIT_TIMEOUT) throw std::runtime_error("export deadline");
+  SetEvent(process.Get());
+  const auto exited = vfg::portable::WaitForPublishedValue(ready.Get(), process.Get(), 2, completed,
+                                                        []() noexcept -> uint64_t { return 1; }, 1000);
+  if (exited != WAIT_OBJECT_0 + 1) throw std::runtime_error("export process exit");
+}
+
 int wmain(int argc, wchar_t** argv) try {
+  CheckExportWait();
+  if (argc == 2 && std::wcscmp(argv[1], L"--event-test") == 0) {
+    std::puts("export wait: stale wake, deadline, process exit verified");
+    return 0;
+  }
   if (argc != 9 && argc != 10) { std::fprintf(stderr,"worker.exe shader-dir ort-dir model-dir DXGI-format model vendor-hex width [flow-short-side]\n"); return 1; }
   const auto format = static_cast<DXGI_FORMAT>(_wtoi(argv[5]));
   const uint32_t model = _wtoi(argv[6]), vendor = std::wcstoul(argv[7], nullptr, 16), width = _wtoi(argv[8]), height = 720;
