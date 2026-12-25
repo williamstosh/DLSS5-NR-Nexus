@@ -135,6 +135,13 @@ struct Session {
   uint64_t confirmed_epoch = 0, confirmed_sequence = 0;
   uint32_t confirmed_multiplier = 0;
   int64_t confirmed_ns = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  output_framerate::OutputIdentity hdr_observed_output;
+  DXGI_FORMAT hdr_observed_input = DXGI_FORMAT_UNKNOWN;
+  DXGI_FORMAT hdr_observed_interpolated = DXGI_FORMAT_UNKNOWN;
+  DXGI_FORMAT hdr_observed_real = DXGI_FORMAT_UNKNOWN;
+  reshade::api::color_space hdr_observed_space{};
+#endif
 
   // The real ordinal is unique even if a repeated phase one shares the
   // physical Present sequence. Once a new source is selected or declined,
@@ -425,6 +432,35 @@ inline std::optional<NVSDK_NGX_Result> Evaluate(ID3D12GraphicsCommandList* list,
       NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectHeight};
   const auto src = base ? base->GetDesc() : D3D12_RESOURCE_DESC{};
   const auto dst = interpolated ? interpolated->GetDesc() : D3D12_RESOURCE_DESC{};
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (hdr::Requested() && phase == 1 && base && interpolated) {
+    const auto real_desc = real ? real->GetDesc() : D3D12_RESOURCE_DESC{};
+    const auto space = source.temporal_application_color_space;
+    // Describe actual borrowed SDK resources once per output/format transition,
+    // without executing, copying, waiting or retaining any extra GPU resource.
+    if (s.hdr_observed_output != output || s.hdr_observed_input != src.Format
+        || s.hdr_observed_interpolated != dst.Format || s.hdr_observed_real != real_desc.Format
+        || s.hdr_observed_space != space) {
+      s.hdr_observed_output = output;
+      s.hdr_observed_input = src.Format;
+      s.hdr_observed_interpolated = dst.Format;
+      s.hdr_observed_real = real_desc.Format;
+      s.hdr_observed_space = space;
+      GuardHook([&] {
+        std::ostringstream evidence;
+        evidence << "native SL HDR evaluator: output=" << output.swapchain << '/' << output.generation
+                 << " native=" << output_framerate::NativeSwapchain(output, true)
+                 << " device=" << output.device << " queue=" << s.queue.Get()
+                 << " frame=" << frame_id << " sequence=" << group.sequence << " epoch=" << epoch
+                 << " requested_phases=" << count << " source_space=" << static_cast<uint32_t>(space)
+                 << " input=" << base << ':' << src.Format << ':' << src.Width << 'x' << src.Height
+                 << " interpolated=" << interpolated << ':' << dst.Format << ':' << dst.Width << 'x' << dst.Height
+                 << " real=" << real << ':' << real_desc.Format << ':' << real_desc.Width << 'x' << real_desc.Height;
+        Log(reshade::log::level::info, evidence.str());
+      });
+    }
+  }
+#endif
   const auto base_full = FullRegion(src);
   const auto legacy = ReadRegion(parameters, src, legacy_region, base_full);
   const auto window = legacy ? ReadRegion(parameters, src, base_region, *legacy) : std::nullopt;

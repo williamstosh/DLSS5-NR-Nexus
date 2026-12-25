@@ -44,6 +44,7 @@
 #include "temporal/standalone_vfg_display_vrr.hpp"
 #include "temporal/streamline_game.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
+#include "hdr/config.hpp"
 #include "temporal/dev_xefg_stage_timing.hpp"
 #endif
 #include "lastgasp.hpp"
@@ -1698,6 +1699,37 @@ inline void ObserveBackBufferTags(uint32_t viewport, const sl::ResourceTag* tags
   };
   for (uint32_t index = 0; index < count; ++index) {
     const auto& tag = tags[index];
+#if defined(NR_NEXUS_DEV_CONTROL)
+    // The caller has already accepted these tags. Emit at most one concrete
+    // and one null/extent-only observation per color role when the HDR trace
+    // is requested. Declared dimensions and format may be absent in DXGI.
+    if (hdr::Requested() && input::route.Selected() == input::Source::DLSS_G) {
+      uint32_t role = 0;
+      if (tag.type == sl::kBufferTypeBackbuffer) role = 1;
+      else if (tag.type == sl::kBufferTypeHUDLessColor) role = 2;
+      else if (tag.type == sl::kBufferTypeUIColorAndAlpha) role = 3;
+      else if (tag.type == sl::kBufferTypeScalingOutputColor) role = 4;
+      else if (tag.type == sl::kBufferTypeUIAlpha) role = 5;
+      if (role) {
+        namespace trace = temporal_backend::xefg_stage_timing;
+        static std::atomic_uint32_t traced_roles{0};
+        const auto* resource = tag.resource;
+        const uint32_t bit = 1u << ((role - 1) * 2 + (resource && resource->native ? 0 : 1));
+        if (!(traced_roles.load(std::memory_order_relaxed) & bit) && trace::Enabled()
+            && !(traced_roles.fetch_or(bit, std::memory_order_relaxed) & bit)) {
+          TraceLoggingWrite(trace::Provider(), "NativeSlHdrColorTag", TraceLoggingLevel(5),
+              TraceLoggingUInt32(viewport, "Viewport"), TraceLoggingUInt32(frame.value_or(0), "Frame"),
+              TraceLoggingBool(frame.has_value(), "HasFrame"), TraceLoggingUInt32(tag.type, "BufferType"),
+              TraceLoggingUInt32(static_cast<uint32_t>(tag.lifecycle), "Lifecycle"),
+              TraceLoggingPointer(resource ? resource->native : nullptr, "Resource"),
+              TraceLoggingUInt32(resource ? resource->nativeFormat : 0, "DeclaredFormat"),
+              TraceLoggingUInt32(resource ? resource->width : 0, "DeclaredWidth"),
+              TraceLoggingUInt32(resource ? resource->height : 0, "DeclaredHeight"),
+              TraceLoggingUInt32(resource ? resource->state : UINT32_MAX, "DeclaredState"));
+        }
+      }
+    }
+#endif
     if (tag.type == sl::kBufferTypeScalingOutputColor) {
       scaling_output_tagged = true;
       if (valid_persistent_resource(tag.lifecycle) && resource_generation != 0

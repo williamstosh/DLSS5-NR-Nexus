@@ -5145,6 +5145,34 @@ inline HRESULT CreateIndependentDxgiRoute(
       if ((from_streamline(request->call_origin)
               || std::any_of(stack.begin(), stack.begin() + depth, from_streamline))
           && fg::native_options::GameHasMfgProvider(request->call_origin, {stack.data(), depth})) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (use_hdr) GuardHook([&] {
+          // The original factory stack is already captured for ownership. Record
+          // basenames only, before returning the native provider's creation call.
+          const auto module_name = [](const void* address) -> std::string {
+            HMODULE image = nullptr;
+            if (!address || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    static_cast<LPCWSTR>(address), &image)) return "unknown";
+            std::array<wchar_t, MAX_PATH> path{};
+            const auto size = GetModuleFileNameW(image, path.data(), static_cast<DWORD>(path.size()));
+            if (!size || size == path.size()) return "unknown";
+            return std::filesystem::path(path.data()).filename().string();
+          };
+          const auto& desc = *request->description;
+          std::ostringstream evidence;
+          evidence << "native SL HDR factory: owner=game_streamline factory=" << request->factory
+                   << " queue=" << queue.Get() << " window=" << request->window
+                   << " format=" << desc.Format << " extent=" << desc.Width << 'x' << desc.Height
+                   << " buffers=" << desc.BufferCount << " usage=" << desc.BufferUsage
+                   << " flags=" << desc.Flags << " call_origin=" << module_name(request->call_origin)
+                   << " stack=";
+          for (auto position = stack.begin(); position != stack.begin() + depth; ++position) {
+            evidence << module_name(*position) << ';';
+          }
+          Log(reshade::log::level::info, evidence.str());
+        });
+#endif
         // Frayxel uses the game's existing NGX evaluation queue and an
         // independently observed post-submit fence, never another writer.
         if (!native_dlss && !frayxel) {
