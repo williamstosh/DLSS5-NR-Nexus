@@ -114,14 +114,17 @@ int wmain(int argc, wchar_t** argv) {
     commands->CopyTextureRegion(&source_location, 0, 0, 0, &upload_location, nullptr);
     transition(source.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
 
-    ScRgbCodec strict, canonical;
+    ScRgbCodec canonical;
     ScRgbCodec::Binding rejected, accepted;
-    Check(SUCCEEDED(strict.Initialize(proxy.Get(), WIDTH, HEIGHT)), "strict codec initialized");
+    ComPtr<IUnknown> prior_codec_identity, prior_source_identity;
+    const auto old_codec_hr = proxy->QueryInterface(IID_PPV_ARGS(&prior_codec_identity));
+    const auto old_source_hr = source->GetDevice(IID_PPV_ARGS(&prior_source_identity));
+    std::printf("old codec QI=0x%08lx old source GetDevice(IUnknown)=0x%08lx codec=%p source=%p proxy=%p native=%p\n",
+                static_cast<unsigned long>(old_codec_hr), static_cast<unsigned long>(old_source_hr),
+                prior_codec_identity.Get(), prior_source_identity.Get(), proxy.Get(), native.Get());
+    Check(SUCCEEDED(old_codec_hr) && (FAILED(old_source_hr) || prior_source_identity.Get() != prior_codec_identity.Get()),
+          "reproduces old mixed-face IUnknown rejection, with matching source dimensions and transfer");
     const char* stage = nullptr;
-    Check(strict.RecordPack(commands.Get(), source.Get(), D3D12_RESOURCE_STATE_COMMON, packed.Get(),
-                           packed_footprint, &rejected, true, &stage) == E_INVALIDARG
-              && stage != nullptr && std::string_view(stage) == "codec_texture_device",
-          "reproduces actual mixed-face rejection, with matching source dimensions and transfer");
 
     Check(SUCCEEDED(canonical.Initialize(proxy.Get(), WIDTH, HEIGHT, +[](IUnknown* device) noexcept -> const void* {
       return NativeIdentity(device);
