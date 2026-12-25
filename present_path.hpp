@@ -4992,6 +4992,16 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
     return decline();
   }
   if (!output) output = presenting;
+  // The pre-FG recorder can identify the physical output even when NGX reads
+  // an internal alias rather than a registered backbuffer. Its worker ticket
+  // was obtained from the exact SDK Present invocation on this thread.
+  const auto tagged = prepared.observed_output;
+  const auto& worker = prepared.worker_evaluation;
+  const auto worker_output = (worker.output && worker.binding && worker.thread == GetCurrentThreadId()
+      ? worker.output : output_framerate::OutputIdentity{});
+  if (!output && !(tagged && worker_output && tagged != worker_output)) {
+    output = (tagged ? tagged : worker_output);
+  }
   if (!output) output = output_framerate::NativeFeatureOutput(reinterpret_cast<uintptr_t>(handle));
   if (const auto feature = native_game_xefg::created_features.find(handle);
       feature != native_game_xefg::created_features.end()) {
@@ -5005,6 +5015,22 @@ inline std::optional<NVSDK_NGX_Result> TryNativeGameXeFG(ID3D12GraphicsCommandLi
   }
   // Only the outer game Evaluate reaches this adapter. The first phase
   // selects the recorder even if this group then falls back to native NGX.
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (phase == 1) {
+    static int64_t next_owner_log = 0;
+    const auto now = SteadyNowNs();
+    if (now >= next_owner_log) {
+      next_owner_log = now + 1'000'000'000;
+      std::ostringstream evidence;
+      evidence << "native MFG recorder output: owner=" << owner.swapchain << '/' << owner.generation
+               << " present=" << presenting.swapchain << '/' << presenting.generation
+               << " tagged=" << tagged.swapchain << '/' << tagged.generation
+               << " worker=" << worker_output.swapchain << '/' << worker_output.generation
+               << " selected=" << output.swapchain << '/' << output.generation << " view=" << output.view;
+      Log(reshade::log::level::info, evidence.str());
+    }
+  }
+#endif
   if (phase == 1) native_game_xefg::BeginGroup(handle, output);
   if (frayxel) {
     if (!IndependentFgEnabledForEngine(kDlssMfgEngine) || fg::input::route.Selected() != fg::input::Source::DLSS_G
