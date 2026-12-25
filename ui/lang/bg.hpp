@@ -52,6 +52,8 @@ inline constexpr Translation kBg[] = {
     {"Dynamic MFG maximum", "Максимален множител на динамичното MFG"},
     {"Submitted FG multiplier", "Подаден множител на кадрите"},
     {"Native DLSS-G", "Вграден DLSS-G"},
+    {"Native FSR 3.0", "Вграден FSR 3.0"},
+    {"Native FSR 3.1", "Вграден FSR 3.1"},
     {"Native XeSS-FG", "Вграден XeSS-FG"},
     {"Streamline multiplier", "Множител, отчетен от Streamline"},
     {"Saved to this game’s NVIDIA driver profile. Restart the game to use the new settings.", "Запазено в профила на NVIDIA за тази игра. Рестартирайте играта за новите настройки."},

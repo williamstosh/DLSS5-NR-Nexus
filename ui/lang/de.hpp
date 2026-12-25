@@ -52,6 +52,8 @@ inline constexpr Translation kDe[] = {
     {"Dynamic MFG maximum", "Maximaler Faktor für dynamische MFG"},
     {"Submitted FG multiplier", "Übergebener FG-Faktor"},
     {"Native DLSS-G", "Natives DLSS-G"},
+    {"Native FSR 3.0", "Natives FSR 3.0"},
+    {"Native FSR 3.1", "Natives FSR 3.1"},
     {"Native XeSS-FG", "Natives XeSS-FG"},
     {"Streamline multiplier", "Von Streamline gemeldeter Faktor"},
     {"Saved to this game’s NVIDIA driver profile. Restart the game to use the new settings.", "Im NVIDIA-Treiberprofil dieses Spiels gespeichert. Spiel neu starten, um die neuen Einstellungen zu nutzen."},

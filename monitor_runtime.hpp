@@ -894,6 +894,13 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     confirmed_algorithm = ui::Tr("Native DLSS-G");
     confirmed_streamline_pacing = output_rate.native_original_streamline;
   }
+  const auto original_fsr = output_rate.native_fsr_multiplier;
+  if (!confirmed_algorithm && !output_rates.independent_attached && original_fsr > 1
+      && measured.fresh && measured.attributed && !measured.ambiguous
+      && measured.latest_complete_multiplier == original_fsr) {
+    confirmed_algorithm = ui::Tr(output_rate.native_fsr30 ? "Native FSR 3.0" : "Native FSR 3.1");
+    fsr_pacing = true;
+  }
   output_rates.pcl_requested = external.requested;
   if (output_rates.pcl_requested && measured.fresh && measured.attributed) output_rates.pcl_ms = measured.pcl_ms;
   if (measured.state == presentmon::SourceState::DENIED || measured.state == presentmon::SourceState::FAILED) {

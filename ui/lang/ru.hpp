@@ -52,6 +52,8 @@ inline constexpr Translation kRu[] = {
     {"Dynamic MFG maximum", "Максимальный множитель динамического MFG"},
     {"Submitted FG multiplier", "Отправленный множитель генерации кадров"},
     {"Native DLSS-G", "Нативный DLSS-G"},
+    {"Native FSR 3.0", "Нативный FSR 3.0"},
+    {"Native FSR 3.1", "Нативный FSR 3.1"},
     {"Native XeSS-FG", "Нативный XeSS-FG"},
     {"Streamline multiplier", "Множитель по данным Streamline"},
     {"Saved to this game’s NVIDIA driver profile. Restart the game to use the new settings.", "Сохранено в профиле NVIDIA этой игры. Перезапустите игру для использования новых настроек."},

@@ -1812,6 +1812,28 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
       rate::ObserveNativeEvaluation(output_a, 0, false, r::SteadyNowNs(), native_feature);
       check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
             "native FG disable or failed evaluation withdraws the old algorithm immediately");
+      r::independent_fg_enabled.store(0);
+      measured.latest_complete_multiplier = 2;
+      set_measurement(measured);
+      constexpr uintptr_t fsr_context = 0xFCB11;
+      constexpr uint64_t fsr_provider = 319;
+      rate::ObserveNativeFsrConfiguration(fsr_provider, fsr_context, output_a.swapchain, true, false, 19);
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+            "native FSR Configure and a matching displayed count do not prove generation");
+      const auto fsr_epoch = rate::BeginNativeFsrGenerate(fsr_provider, fsr_context, false, buffer_a[0], 19);
+      rate::ObserveNativeFsrGenerate(fsr_epoch, 1, r::SteadyNowNs());
+      const auto& native_fsr = r::RefreshMonitorSnapshot(true).summary;
+      check(native_fsr.algorithm == ui::Tr("Native FSR 3.1") && native_fsr.pacing == "AMD FSR",
+            "actual native FSR 3.1 public generation and matching display are identified with Nexus FG Off");
+      rate::ObserveNativeFsrConfiguration(fsr_provider, fsr_context, output_a.swapchain, false, false, 19);
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(), "native FSR disable clears the previous producer");
+      rate::ObserveNativeFsrConfiguration(fsr_provider, fsr_context, output_a.swapchain, true, true, 20);
+      const auto legacy_epoch = rate::BeginNativeFsrGenerate(fsr_provider, 0, true, buffer_a[0], 20);
+      rate::ObserveNativeFsrGenerate(legacy_epoch, 1, r::SteadyNowNs());
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm == ui::Tr("Native FSR 3.0"),
+            "actual legacy FSR 3.0 generation is distinct from FSR 3.1");
+      rate::ObserveNativeFsrConfiguration(fsr_provider, fsr_context, output_a.swapchain, false, true, 20);
+      r::independent_fg_enabled.store(1);
       {
         std::unique_lock lock(rate::internal::state.mutex);
         rate::internal::state.present.at(output_a.swapchain) = saved_output;

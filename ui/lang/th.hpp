@@ -52,6 +52,8 @@ inline constexpr Translation kTh[] = {
     {"Dynamic MFG maximum", "ตัวคูณสูงสุดของ MFG แบบไดนามิก"},
     {"Submitted FG multiplier", "ตัวคูณการสร้างเฟรมที่ส่ง"},
     {"Native DLSS-G", "DLSS-G ดั้งเดิม"},
+    {"Native FSR 3.0", "FSR 3.0 ดั้งเดิม"},
+    {"Native FSR 3.1", "FSR 3.1 ดั้งเดิม"},
     {"Native XeSS-FG", "XeSS-FG ดั้งเดิม"},
     {"Streamline multiplier", "ตัวคูณที่ Streamline รายงาน"},
     {"Saved to this game’s NVIDIA driver profile. Restart the game to use the new settings.", "บันทึกในโปรไฟล์ไดรเวอร์ NVIDIA ของเกมนี้แล้ว เริ่มเกมใหม่เพื่อใช้การตั้งค่าใหม่"},

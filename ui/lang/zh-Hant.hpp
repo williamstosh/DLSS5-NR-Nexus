@@ -52,6 +52,8 @@ inline constexpr Translation kZhHant[] = {
     {"Dynamic MFG maximum", "動態多幀生成倍率上限"},
     {"Submitted FG multiplier", "已提交倍率"},
     {"Native DLSS-G", "原生 DLSS-G"},
+    {"Native FSR 3.0", "原生 FSR 3.0"},
+    {"Native FSR 3.1", "原生 FSR 3.1"},
     {"Native XeSS-FG", "原生 XeSS-FG"},
     {"Streamline multiplier", "Streamline 回報倍率"},
     {"Saved to this game’s NVIDIA driver profile. Restart the game to use the new settings.", "已儲存至目前遊戲的 NVIDIA 驅動程式設定檔。重新啟動遊戲以使用新設定。"},

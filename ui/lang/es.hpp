@@ -52,6 +52,8 @@ inline constexpr Translation kEs[] = {
     {"Dynamic MFG maximum", "Multiplicador máximo de MFG dinámico"},
     {"Submitted FG multiplier", "Multiplicador de FG enviado"},
     {"Native DLSS-G", "DLSS-G nativo"},
+    {"Native FSR 3.0", "FSR 3.0 nativo"},
+    {"Native FSR 3.1", "FSR 3.1 nativo"},
     {"Native XeSS-FG", "XeSS-FG nativo"},
     {"Streamline multiplier", "Multiplicador indicado por Streamline"},
     {"Saved to this game’s NVIDIA driver profile. Restart the game to use the new settings.", "Guardado en el perfil de NVIDIA de este juego. Reinicia el juego para usar la nueva configuración."},

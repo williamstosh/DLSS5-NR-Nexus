@@ -52,6 +52,8 @@ inline constexpr Translation kSl[] = {
     {"Dynamic MFG maximum", "Največji množilnik dinamičnega MFG"},
     {"Submitted FG multiplier", "Oddani množilnik ustvarjanja sličic"},
     {"Native DLSS-G", "Izvorni DLSS-G"},
+    {"Native FSR 3.0", "Izvorni FSR 3.0"},
+    {"Native FSR 3.1", "Izvorni FSR 3.1"},
     {"Native XeSS-FG", "Izvorni XeSS-FG"},
     {"Streamline multiplier", "Množilnik po podatkih Streamline"},
     {"Saved to this game’s NVIDIA driver profile. Restart the game to use the new settings.", "Shranjeno v profil NVIDIA za to igro. Za uporabo novih nastavitev znova zaženite igro."},
