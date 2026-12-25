@@ -47,6 +47,7 @@ bool IsVfgTask(std::wstring_view name) {
       || name == L"Dx11ApplicationPresent" || name == L"Dx12ApplicationPresent"
       || name == L"StandaloneXeFGNrCopy11"
       || name == L"StandaloneVfgIntake" || name == L"StandaloneVfgBorrowedCleanPack"
+      || name == L"StandaloneVfgModelPackFailure"
       || name == L"StandaloneVfgRemainingHandoff" || name == L"StandaloneVfgOrdinalObservation"
       || name == L"StandaloneVfgBaseCopyAtPresent" || name == L"StandaloneVfgOutputPrepare"
       || name == L"StandaloneVfgOutputChoice" || name == L"FrameGpuStages"

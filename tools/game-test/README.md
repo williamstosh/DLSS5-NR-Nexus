@@ -907,3 +907,5 @@ with their Windows creation times, recorded in the atomic process receipt.
 If ancestry is unavailable and normal exit fails, the runner retains protection
 until exit. If startup never binds a window, an early-launcher exit or empty
 scan cannot release protection before the configured startup deadline.
+
+VFG 输入准备失败时，DEV ETL 中的 `StandaloneVfgModelPackFailure` 输出失败阶段与实际 HRESULT、交付纹理及 packed footprint 的格式和尺寸、队列类型；此事件与物理基础帧的 `StandaloneVfgOutputPrepare` 分开读取。
