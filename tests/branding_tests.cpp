@@ -432,12 +432,10 @@ int main() {
   };
   // Includes ternary labels, dynamic SaveStatus/Summary notices and popup copy.
   const char* profile_ux_strings[] = {
-      "Restore Quality defaults?",
-      "Restore Multi-Pass defaults?",
+      "Restore Quality and Multi-Pass defaults?",
       "Restore Advanced defaults?",
       "Restore all defaults?",
-      "Restore this game's Quality settings, including shared Pass 1 controls. Independent Pass 2-4 settings and other pages are kept.",
-      "Restore pass count and independent Pass 2-4 settings. Shared Pass 1 model, stage, resolution, steering and result settings are kept.",
+      "Restore standard Balanced Quality and Multi-Pass (one NR pass, 67% working resolution), plus the default SR and HDR settings. Other pages are kept.",
       "Restore compatibility, HDR/depth/motion, hotkeys, screenshots and interface preferences. Quality, independent passes and diagnostic controls are kept.",
       "Restore this game's NR settings, compatibility, hotkeys, interface and diagnostics. Clear personal changes in the three official profiles; keep all custom profiles, library files and other games. Attach-time support policies and unknown keys are kept.",
       "All six saved profiles and library files are kept. The current profile association will be detached before resetting.",

@@ -268,8 +268,21 @@ struct Difference {
   std::shared_ptr<const FgGroupUndo> fg_undo;
 };
 
-// Page ownership follows the stored field, not every place that edits it.
-// Pass 1 shares Quality fields; stack reset owns only structure and Pass 2-4.
+// The official Slots and the picture reset resolve the same registered defaults.
+// Game-specific HDR/SR and the NR master switch are separate from Slot recipes.
+inline Json RegisteredProfileDefaults() {
+  Json result = Json::object();
+  for (const auto& rule : presets::FieldRules()) {
+    if (!profiles::ManagedField(rule)) continue;
+    const auto* setting = FindSetting(rule.key);
+    if (setting == nullptr) continue;
+    if (setting->b != nullptr) result[rule.key] = setting->fallback != 0.f;
+    else if (setting->u != nullptr) result[rule.key] = static_cast<uint32_t>(setting->fallback);
+    else result[rule.key] = setting->fallback;
+  }
+  return result;
+}
+
 inline presets::Document DefaultsDocument(int target) {
   presets::Document document{.metadata = {{"name", "Built-in defaults"}},
                              .scope = presets::Scope::FULL, .settings = Json::object()};
@@ -282,10 +295,8 @@ inline presets::Document DefaultsDocument(int target) {
     // across NR profile changes and imports without compatibility settings.
     const bool game_quality = IsDlssSrSetting(key) || IsHdrSetting(key);
     bool owned = false;
-    if (target == 0) {
-      owned = rule.category == presets::FieldRule::QUALITY || key == "NeuralUplift" || game_quality;
-    } else if (target == 1) {
-      owned = rule.category == presets::FieldRule::MULTIPASS;
+    if (profiles::UsesBalancedPageReset(target)) {
+      owned = key == "NeuralUplift" || game_quality;
     } else if (target == 2) {
       const bool runtime_policy = key == "NRMaxWorksets" || key == "NRWorksetFreePolicy"
           || key == "NRDisableRelease" || key == "NRShutdownQuiesce" || key == "NRVkStateRestore"
@@ -329,6 +340,10 @@ inline presets::Document DefaultsDocument(int target) {
     } else if (key == "ListStateMode") {
       document.settings[key] = defaults::kListStateMode;
     }
+  }
+  if (profiles::UsesBalancedPageReset(target)) {
+    // Resolve the immutable official recipe, never the user's edited Slot.
+    document.settings.update(profiles::Template(1, RegisteredProfileDefaults()));
   }
   return document;
 }

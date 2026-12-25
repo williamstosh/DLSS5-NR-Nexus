@@ -43386,11 +43386,11 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
     ImGui::OpenPopup("###nr_reset_confirm");
     ui_reset_open = false;
   }
-  const char* titles[] = {"Restore Quality defaults?", "Restore Multi-Pass defaults?",
+  const char* titles[] = {"Restore Quality and Multi-Pass defaults?", "Restore Quality and Multi-Pass defaults?",
                           "Restore Advanced defaults?", "Restore all defaults?", "Restore frame generation defaults?"};
   const char* descriptions[] = {
-      "Restore this game's Quality settings, including shared Pass 1 controls. Independent Pass 2-4 settings and other pages are kept.",
-      "Restore pass count and independent Pass 2-4 settings. Shared Pass 1 model, stage, resolution, steering and result settings are kept.",
+      "Restore standard Balanced Quality and Multi-Pass (one NR pass, 67% working resolution), plus the default SR and HDR settings. Other pages are kept.",
+      "Restore standard Balanced Quality and Multi-Pass (one NR pass, 67% working resolution), plus the default SR and HDR settings. Other pages are kept.",
       "Restore compatibility, HDR/depth/motion, hotkeys, screenshots and interface preferences. Quality, independent passes and diagnostic controls are kept.",
       "Restore this game's NR settings, compatibility, hotkeys, interface and diagnostics. The profile choices below are optional and apply in the same transaction. Attach-time support policies and unknown keys are kept.",
       "Restore only frame generation support, its engine and compatibility settings. NR, motion estimation and pass settings are kept."};
@@ -43404,11 +43404,13 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
     ImGui::PushTextWrapPos(0.f);
     ImGui::TextWrapped("%s", ui::Tr(descriptions[target]));
     ImGui::Separator();
-    ImGui::Checkbox(ui::Tr("Restore all official profiles"), &ui_reset_restore_official);
-    ui::ItemTooltip("%s", ui::Tr("Restore Lite, Balanced and Max to the latest official recipes and clear their personal changes."));
-    ImGui::Checkbox(ui::Tr("Clear all custom profiles"), &ui_reset_clear_custom);
-    ui::ItemTooltip("%s", ui::Tr("Delete the saved contents of Custom 1, Custom 2 and Custom 3. The running settings remain valid."));
-    ImGui::TextWrapped("%s", ui::Tr("Both options are off by default. Custom profile contents are deleted only when the second option is selected."));
+    if (!profiles::UsesBalancedPageReset(target)) {
+      ImGui::Checkbox(ui::Tr("Restore all official profiles"), &ui_reset_restore_official);
+      ui::ItemTooltip("%s", ui::Tr("Restore Lite, Balanced and Max to the latest official recipes and clear their personal changes."));
+      ImGui::Checkbox(ui::Tr("Clear all custom profiles"), &ui_reset_clear_custom);
+      ui::ItemTooltip("%s", ui::Tr("Delete the saved contents of Custom 1, Custom 2 and Custom 3. The running settings remain valid."));
+      ImGui::TextWrapped("%s", ui::Tr("Both options are off by default. Custom profile contents are deleted only when the second option is selected."));
+    }
     if (target != 3 && !ui_reset_restore_official && !ui_reset_clear_custom) {
       ImGui::TextWrapped("%s", ui::Tr("All six saved profiles and library files are kept. The current profile association will be detached before resetting."));
     }

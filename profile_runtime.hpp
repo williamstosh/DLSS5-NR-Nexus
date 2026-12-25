@@ -10,9 +10,7 @@ namespace data = profiles;
 
 inline bool Managed(std::string_view key) {
   const auto* rule = presets::FindRule(key);
-  return rule != nullptr && (rule->category == presets::FieldRule::QUALITY
-                             || rule->category == presets::FieldRule::MULTIPASS
-                             || key == "NRPresentGuides");
+  return rule != nullptr && profiles::ManagedField(*rule);
 }
 
 inline bool Validate(std::string_view key, const Json& value) {
@@ -28,21 +26,12 @@ inline bool ValidateStored(std::string_view key, const Json& value) {
 }
 
 inline Json Snapshot(bool defaults = false) {
-  Json result = Json::object();
   RuntimeLock lock(runtime_mutex);
+  if (defaults) return preset_ui::RegisteredProfileDefaults();
+  Json result = Json::object();
   for (const auto& rule : presets::FieldRules()) {
-    if (!Managed(rule.key)) continue;
-    const auto* setting = preset_ui::FindSetting(rule.key);
-    if (setting == nullptr) continue;
-    if (!defaults) {
-      result[rule.key] = preset_ui::ReadSetting(rule.key);
-    } else if (setting->b != nullptr) {
-      result[rule.key] = setting->fallback != 0.f;
-    } else if (setting->u != nullptr) {
-      result[rule.key] = static_cast<uint32_t>(setting->fallback);
-    } else {
-      result[rule.key] = setting->fallback;
-    }
+    if (!Managed(rule.key) || preset_ui::FindSetting(rule.key) == nullptr) continue;
+    result[rule.key] = preset_ui::ReadSetting(rule.key);
   }
   return result;
 }
@@ -793,8 +782,9 @@ inline void RequestReset(int target, bool restore_official = false, bool clear_c
   }
   SettleSlider(true);
   Observe();
+  const bool reset_slots = !profiles::UsesBalancedPageReset(target);
   reset = {.phase = ResetPhase::FLUSH, .target = target,
-           .restore_official = restore_official, .clear_custom = clear_custom};
+           .restore_official = reset_slots && restore_official, .clear_custom = reset_slots && clear_custom};
   reset_error.clear();
   reset_notice = "Reset pending: saving previous profile changes.";
   if (dirty || Busy()) {

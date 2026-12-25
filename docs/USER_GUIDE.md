@@ -836,7 +836,7 @@ Final presentation captures the same frame before and after Present NR, without 
 
 Save favourites and export a backup if needed. Use a page's **Restore defaults** to retune it, or confirm **Advanced → Restore all defaults** for a fresh start.
 
-Quality restores base NR/Pass 1, Multi-Pass restores count/Passes 2–4 and Advanced restores compatibility, keys and interface. Resets detach the current Slot. “Restore all official profiles” and “Clear all custom profiles” start unchecked each time: select them to restore the three latest official recipes or delete the saved contents of all three custom slots. Full reset restores Cyber Neon while preserving library files and other games. See [retained support exceptions](#en-reset-details).
+In the development preview, **Restore defaults** on either Quality or Multi-Pass restores the same standard Balanced recipe: one NR pass at 67% working resolution, Model B, Default style, and default SR/HDR settings. Both preserve the six saved profiles (including personalized Balanced), frame generation, monitor and other independent pages, and detach the current Slot. Advanced restores compatibility, keys and interface. Where offered, “Restore all official profiles” and “Clear all custom profiles” start unchecked: select them only to restore the three official recipes or clear the three custom slots. Full reset restores Cyber Neon while preserving library files and other games. See [retained support exceptions](#en-reset-details).
 
 Reset NR feature rebuilds runtime state; Restore defaults resets saved settings; Restore official defaults affects the selected official profile.
 
@@ -1816,7 +1816,7 @@ NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准�
 
 先保存喜欢的方案，需要时导出备份。只想重调一页用该页**恢复默认**；全面重来用**高级 → 恢复全部默认**并确认。
 
-画质页恢复基础 NR／第 1 层设置；叠层页恢复层数与第 2–4 层；高级页恢复兼容、按键与界面。恢复操作解除当前槽关联。确认弹窗中的“恢复全部官方方案”和“清空全部自定义方案”每次默认均不勾选；只有勾选后才分别恢复三套最新版官方配方或删除三个自定义槽的保存内容。全部恢复将主题改回 Cyber Neon，保留独立库和其他游戏。保留的支持例外见[高级说明](#zh-reset-details)。
+开发预览中，画质页和叠层页的 **恢复默认** 均恢复同一套标准均衡：NR 单层、67% 工作分辨率、模型 B、默认风格，以及超分与 HDR 默认设置。两者均保留六个已保存方案（包括修改过的均衡）、补帧、监视器和其他独立页面设置，并解除当前槽关联。高级页恢复兼容、按键与界面。其他恢复入口提供的“恢复全部官方方案”和“清空全部自定义方案”默认不勾选；只有主动勾选才分别恢复三套官方配方或清空三个自定义方案。全部恢复将主题改回 Cyber Neon，保留独立库和其他游戏。保留的支持例外见[高级说明](#zh-reset-details)。
 
 “重置 NR Feature”重建运行状态；“恢复默认”重置保存设置；“恢复官方默认”只恢复所选官方方案。
 

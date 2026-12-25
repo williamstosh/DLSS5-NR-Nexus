@@ -199,19 +199,28 @@
           "Success appears only after both Slot storage and configuration application succeed.");
   };
 
+  const auto standard_balanced = data::Template(1, adapter::RegisteredProfileDefaults());
+  Check(adapter::DefaultsDocument(0).settings == adapter::DefaultsDocument(1).settings,
+        "Quality and Multi-Pass share exactly the same reset document.");
+  for (const auto& [key, value] : standard_balanced.items()) {
+    Check(adapter::DefaultsDocument(0).settings.at(key) == value,
+          "Picture reset includes every immutable Balanced profile field, including inactive passes and guides.");
+  }
   for (int target = 0; target < 3; ++target) {
     const auto document = adapter::DefaultsDocument(target);
     Check(document.scope == presets::Scope::FULL && !document.settings.empty(), "Each page has a full-scope default document.");
     for (const auto& [key, value] : document.settings.items()) {
-      Check(full_defaults.settings.contains(key) && full_defaults.settings[key] == value,
-            "Page defaults are a subset of registered full defaults.");
       const auto* rule = presets::FindRule(key);
       const bool game_quality = runtime::IsDlssSrSetting(key) || runtime::IsHdrSetting(key);
-      Check(rule != nullptr && (target == 0 ? (rule->category == presets::FieldRule::QUALITY || key == "NeuralUplift" || game_quality)
-                                  : target == 1 ? rule->category == presets::FieldRule::MULTIPASS
-                                                : !game_quality && rule->category != presets::FieldRule::QUALITY
-                                                      && rule->category != presets::FieldRule::MULTIPASS && key != "NeuralUplift"),
-            "Page ownership follows the registry category contract.");
+      const bool picture = data::UsesBalancedPageReset(target);
+      const bool managed = rule && data::ManagedField(*rule);
+      const auto& expected = picture && managed ? standard_balanced : full_defaults.settings;
+      Check(expected.contains(key) && expected.at(key) == value,
+            "Picture defaults use the official Balanced recipe; independent fields retain their registered fallback.");
+      Check(rule != nullptr && (picture ? (managed || key == "NeuralUplift" || game_quality)
+                                       : !game_quality && rule->category != presets::FieldRule::QUALITY
+                                         && rule->category != presets::FieldRule::MULTIPASS && key != "NeuralUplift"),
+            "Page ownership follows the combined picture/default registry contract.");
     }
     for (int selected = 0; selected < 6; ++selected) {
       prepare(selected);
@@ -235,7 +244,55 @@
 
   Check(adapter::DefaultsDocument(0).settings.contains("NeuralUplift")
             && !adapter::DefaultsDocument(2).settings.contains("NeuralUplift"),
-        "The Quality NR master switch is not owned by Advanced despite the legacy General category.");
+        "The shared picture NR master switch is not owned by Advanced despite the legacy General category.");
+
+  // Reproduce the game report with the official Max two-pass setup and a
+  // custom two-pass Slot. Each callable page reset must restore the complete
+  // original Balanced recipe, not the edited Balanced Slot or stale Pass 2.
+  for (int target : {0, 1}) {
+    for (int selected : {2, 5}) {
+      prepare(2);
+      if (selected == 5) {
+        auto custom = data::Template(2, profile::defaults_snapshot);
+        custom["NRIntensity"] = 0.45f;
+        custom["NRPass2Intensity"] = 0.58f;
+        profile::Assign(5, custom);
+        settle();
+        select(5);
+      }
+      Check(profile::active == selected && adapter::ReadSetting("NRPasses") == 2u
+                && adapter::ReadSetting("NRResolutionScale") == 1.f
+                && adapter::ReadSetting("NRPass2ResolutionMode") == 2u
+                && adapter::ReadSetting("NRPass2ResolutionScale") == 1.f,
+            "Precondition is actual Max/custom two-pass 100/100, including explicit Pass 2 scale.");
+      Check(profile::state.slots[1].overrides.at("NRIntensity") == 0.375f,
+            "The user's Balanced Slot has a personal edit, not the original recipe.");
+      Check(adapter::Apply({.scope = presets::Scope::FULL,
+                            .settings = {{"NRDLSSMFGMultiplier", 4u}, {"NRIndependentFGFrayxelHudProtection", 0u},
+                                         {"UiHudAnchor", 8}, {"UiHudOffsetX", 23.f}}}, true, false, &error),
+            "Keep explicitly changed frame-generation and monitor settings across the picture reset.");
+      const auto before = profile::state;
+      const auto running = config_values();
+      // These page-level entry points can never overwrite stored profiles.
+      profile::RequestReset(target, true, true);
+      settle();
+      verify_reset(target, before, running);
+      Check(profile::Snapshot() == standard_balanced && adapter::ReadSetting("NRPasses") == 1u
+                && adapter::ReadSetting("NRHookPoint") == data::kBalancedHookPoint
+                && adapter::ReadSetting("NRResolutionScale") == data::kBalancedResolutionScale
+                && adapter::ReadSetting("NRPreset") == data::kBalancedPreset,
+            "Max/custom returns to exact built-in Balanced single Pass 67%, with all inactive-pass settings reset.");
+      Check(adapter::ReadSetting("NRDLSSMFGMultiplier") == 4u
+                && adapter::ReadSetting("NRIndependentFGFrayxelHudProtection") == 0u
+                && adapter::ReadSetting("UiHudOffsetX") == 23.f,
+            "Picture reset preserves the separate frame generation and monitor settings.");
+      runtime::LoadConfiguration();
+      Check(profile::Snapshot() == standard_balanced && adapter::ReadSetting("NRDLSSMFGMultiplier") == 4u
+                && adapter::ReadSetting("NRIndependentFGFrayxelHudProtection") == 0u
+                && adapter::ReadSetting("UiHudOffsetX") == 23.f && disk().selected.empty(),
+            "Configuration reload preserves standard Balanced, other pages, and the detached saved selection.");
+    }
+  }
 
   seed();
   {

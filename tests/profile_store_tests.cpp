@@ -371,6 +371,23 @@ int wmain(int argc, wchar_t** argv) {
               && lite["NRResolutionScale"] == 0.75f && lite["NRFollowInputRes"] == false, "Lite recipe");
     Check(balanced["NRHookPoint"] == 2 && balanced["NRPreset"] == 2 && balanced["NRPasses"] == 1
               && balanced["NRResolutionScale"] == 0.67f && balanced["NRFollowInputRes"] == false, "Balanced recipe");
+    Check(profiles::UsesBalancedPageReset(0) && profiles::UsesBalancedPageReset(1)
+              && !profiles::UsesBalancedPageReset(2) && !profiles::UsesBalancedPageReset(3)
+              && !profiles::UsesBalancedPageReset(4), "Only Quality and Multi-Pass share the Balanced reset route");
+    for (const auto* key : {"NRHookPoint", "NRPasses", "NRPass2ResolutionMode", "NRPass4Intensity", "NRPresentGuides"}) {
+      const auto* rule = presets::FindRule(key);
+      Check(rule && profiles::ManagedField(*rule), "Picture profile includes base, passes and guides");
+    }
+    for (const auto* key : {"NeuralUplift", "NRDLSSMFGMultiplier", "NRIndependentFGFrayxelHudProtection", "NRHdrBackend", "UiHudOffsetX"}) {
+      const auto* rule = presets::FindRule(key);
+      Check(rule && !profiles::ManagedField(*rule), "Independent preferences do not become saved NR profile fields");
+    }
+    Check(maximum["NRPasses"] == 2u && maximum["NRResolutionScale"] == 1.f
+              && maximum["NRPass2ResolutionScale"] == 1.f && balanced["NRPasses"] == 1u
+              && balanced["NRPass2ResolutionMode"] == defaults["NRPass2ResolutionMode"]
+              && balanced["NRPass2ResolutionScale"] == defaults["NRPass2ResolutionScale"]
+              && balanced["NRPresentGuides"] == 0u,
+          "Standard Balanced resets former Max independent second-pass values and optional guides to the registered recipe");
     auto explicit_balanced = state.slots[1];
     explicit_balanced.overrides["NRResolutionScale"] = 1.f;
     Check(profiles::Resolve(1, explicit_balanced, defaults, Validate)["NRResolutionScale"] == 1.f,

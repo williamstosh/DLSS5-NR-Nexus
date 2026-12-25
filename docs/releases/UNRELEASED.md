@@ -20,6 +20,7 @@
 - Added an explicit Diagnostics warning when the PresentMon collector is missing or unavailable; Neural Rendering and frame generation continue to work.
 - Fixed a D3D12 device-lifecycle deadlock causing a black screen at startup in Phantom Blade Zero ([#14](https://github.com/williamstosh/DLSS5-NR-Nexus/issues/14)).
 
+- Quality and Multi-Pass resets now restore the same standard Balanced NR setup (one pass, 67%), plus default SR/HDR, while preserving saved profiles and other pages.
 - Improved Frayxel-FG protection for fixed and moving game prompts and rapid menu selection. Enhanced HUD protection is on by default and can be switched off during play to save GPU time while retaining the original protection. A separate Nexus/ReShade host overlay is composited independently in either mode.
 - Fixed XeSS frame generation on native game inputs with padded motion/depth buffers or separate backbuffer and HUD-less color without a UI alpha layer.
 - The monitor identifies the actual frame-generation algorithm and output method, including game-native DLSS-G and FSR 3.0 when Nexus frame generation is off.
@@ -54,6 +55,7 @@
 
 ### 修复内容
 
+- 画质页与叠层页统一恢复标准均衡 NR（单层、67%）以及超分、HDR 默认设置，保留已保存方案与其他页面。
 - 改善 Frayxel-FG 转镜时的游戏交互提示和快速菜单选中切换的 HUD 保护。增强 HUD 保护默认开启，可在游戏中关闭以降低 GPU 开销，并保留原有保护；两种设置均独立合成真实 Nexus/ReShade 宿主叠层。
 
 - 当 PresentMon 采集器缺失或无法运行时，诊断页明确提示；神经渲染与补帧继续工作。

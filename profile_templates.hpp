@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "look_accumulation_config.hpp"
@@ -22,6 +23,15 @@ inline constexpr bool DEVELOPMENT_CANDIDATE = true;
 inline constexpr std::uint32_t kBalancedHookPoint = 2u;
 inline constexpr std::uint32_t kBalancedPreset = 2u;
 inline constexpr float kBalancedResolutionScale = 0.67f;
+
+constexpr bool ManagedField(const presets::FieldRule& rule) noexcept {
+  return rule.category == presets::FieldRule::QUALITY || rule.category == presets::FieldRule::MULTIPASS
+      || std::string_view(rule.key) == "NRPresentGuides";
+}
+
+constexpr bool UsesBalancedPageReset(int target) noexcept {
+  return target == 0 || target == 1;  // Quality and Multi-Pass share one picture reset.
+}
 
 // Development candidates, not a claim of measured image quality. Runtime supplies
 // actual registered Setting fallbacks for the Slot-managed fields only.
