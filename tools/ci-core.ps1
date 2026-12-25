@@ -80,8 +80,11 @@ function Resume-CoreParityFinalization {
     $priorPath = Join-Path $PriorDirectory 'result.json'
     if (!(Test-Path -LiteralPath $priorPath -PathType Leaf)) { return }
     $prior = Get-Content -LiteralPath $priorPath -Raw | ConvertFrom-Json -AsHashtable
-    if ($prior['schema'] -cne 'nr-nexus-ci-core/1' -or $prior['status'] -cne 'Failed' -or
-        !$prior['releaseParity'] -or $prior.releaseParity.status -cne 'Failed' -or
+    # A completed Core run may be carried forward after documentation-only
+    # changes. Failed-run recovery still requires the same completed evidence.
+    $priorPassed = $prior['status'] -ceq 'Passed' -and $prior['releaseParity'] -and $prior.releaseParity.status -ceq 'Passed'
+    $priorFinalizationFailed = $prior['status'] -ceq 'Failed' -and $prior['releaseParity'] -and $prior.releaseParity.status -ceq 'Failed'
+    if ($prior['schema'] -cne 'nr-nexus-ci-core/1' -or (!$priorPassed -and !$priorFinalizationFailed) -or
         !$prior.releaseParity.builds['ui'] -or !$prior['candidateReceiptContracts'] -or
         $prior.candidateReceiptContracts.status -cne 'Passed' -or !$prior['lookAccumulation'] -or
         $prior.lookAccumulation.status -cne 'passed' -or @($prior.independent | Where-Object status -CNE 'Passed').Count) { return }
@@ -91,8 +94,16 @@ function Resume-CoreParityFinalization {
     if ($LASTEXITCODE -ne 0) { return }
     $tree = (& git --no-optional-locks -C $Repository rev-parse "$previous^{tree}").Trim()
     $changed = @(& git --no-optional-locks -C $Repository diff --name-only $previous $CurrentContext.commit)
+    $allowedChangedPaths = if ($priorPassed) {
+        # Completed-run reuse is deliberately narrower than failed
+        # finalization repair: no production, test or registration changes.
+        @('README.md','THIRD_PARTY_NOTICES.md','distribution/NR-Nexus-Quick-Start.txt',
+          'docs/BUILD.md','docs/USER_GUIDE.md','tools/ci-core.ps1','tools/release-all-resume.ps1')
+    } else {
+        @('README.md','tools/ci-core.ps1','tools/check-release-experiment-parity.ps1','tools/release-experiment-parity.json','tools/release-all-resume.ps1','tools/run-release-preflight.ps1')
+    }
     if ($LASTEXITCODE -ne 0 -or $tree -cne $prior.sourceTree -or @($changed | Where-Object {
-        $_ -cnotin @('README.md','tools/ci-core.ps1','tools/check-release-experiment-parity.ps1','tools/release-experiment-parity.json','tools/release-all-resume.ps1','tools/run-release-preflight.ps1')
+        $_ -cnotin $allowedChangedPaths -and !($priorPassed -and $_ -cmatch '^docs/releases/[^/]+\.md$')
     }).Count -or @(git --no-optional-locks -C $Repository status --porcelain=v1 --untracked-files=all).Count) { return }
 
     $setup = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PriorDirectory) 'all-origin.json') -Raw | ConvertFrom-Json -AsHashtable
