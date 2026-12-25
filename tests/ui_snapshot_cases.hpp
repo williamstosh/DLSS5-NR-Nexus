@@ -51,6 +51,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                            .width = (language == 14 ? 620.f : 760.f), .font = 22.f, .passes = 2});
       scenarios.push_back({.id = "sdr-hdr" + suffix, .action = "r7-sdr-hdr", .language = language,
                            .width = (language == 14 ? 500.f : 760.f), .font = 22.f, .passes = 1});
+      scenarios.push_back({.id = "sdr-hdr-hans-advanced" + suffix, .action = "r7-sdr-hdr", .language = language,
+                           .width = (language == 14 ? 620.f : 760.f), .font = 22.f, .passes = 1});
       scenarios.push_back({.id = "frame-generation" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
                            .action = "frame-generation-restart", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
@@ -489,6 +491,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const bool sr_snapshot = scenario.action == "r7-dlss-sr";
     const bool video_sr_snapshot = scenario.action == "r7-video-sr";
     const bool hdr_snapshot = scenario.action == "r7-sdr-hdr";
+    const bool hans_advanced = scenario.id.starts_with("sdr-hdr-hans-advanced");
     namespace hdr = renodx::addons::dlss5::hdr;
     const auto saved_hdr = (hdr_snapshot ? hdr::Snapshot() : hdr::Status{});
     namespace video = renodx::addons::dlss5::sr::video;
@@ -1699,7 +1702,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "the VSR receipt shows actual dimensions and the successful passes on either side");
       interaction = "real VSR controls with a synthetic two-pass Present receipt";
     }
-    const bool show_truehdr = hdr_snapshot && scenario.language == 14 && scenario.doc_role.empty();
+    const bool show_truehdr = hdr_snapshot && !hans_advanced && scenario.language == 14 && scenario.doc_role.empty();
     const auto* hdr_receipt = (show_truehdr ? "NVIDIA TrueHDR · scRGB · 1000 nit" : "RenoFX + HAnS · HDR10 · 1000 nit");
     if (hdr_snapshot) {
       const auto initial = profile::Snapshot();
@@ -1723,7 +1726,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                || item.text.find(" · scRGB · ") != std::string::npos);
         });
       };
-      check(no_manual_format(), "HDR format has no player setting");
+      const auto hans_visible = [&] {
+        return items.contains(setting_value_id(settings, runtime::kSetHdrHansStrength));
+      };
+      check(no_manual_format() && !hans_visible(), "quality has no HDR format or HAnS advanced strength setting");
       choose_setting(settings, runtime::kSetHdrBackend, "RenoFX");
       fit_settings_page();
       check(shows_temporal_text(ui::Tr("Restart the game to enable HDR conversion.")) && no_delivered_format()
@@ -1840,7 +1846,60 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(shows_temporal_text(hdr_receipt)
                 && no_manual_format(),
             "the current HDR format, backend and target use the accepted output receipt");
+      check(!hans_visible() && !shows_temporal_text(ui::Tr("HAnS strength")),
+            "HAnS strength is not repeated in the quality page");
       interaction = "real HDR controls with synthetic unconfirmed, native, external, fallback, off and physically received outputs";
+      if (hans_advanced) {
+        if (std::ranges::any_of(items, [](const auto& entry) { return entry.second.label == "##nr_pages"; })) {
+          click(find("##nr_pages"));
+        }
+        click(find(ui::Tr(fg_panel::kPageNames[fg_panel::PagePosition(fg_panel::Page::ADVANCED)])));
+        fit_settings_page();
+        check(runtime::ui_menu_page == static_cast<int>(fg_panel::Page::ADVANCED), "HAnS uses the actual advanced page");
+        const auto section = ImHashStr("###SDR to HDR", 0, settings->ID);
+        check(items.contains(section), "the HAnS-only section exists in Advanced");
+        if (!hans_visible()) {
+          click(items.at(section));
+          fit_settings_page();
+        }
+        const auto strength_id = [&] { return setting_value_id(settings, runtime::kSetHdrHansStrength); };
+        const auto one_label = [&] {
+          return std::ranges::count_if(rendered_text, [&](const auto& item) {
+            return item.window == settings && item.text == ui::Tr("HAnS strength");
+          }) == 1;
+        };
+        check(hans_visible() && one_label(), "exactly one labeled HAnS control is shown in Advanced");
+        runtime::kSetHdrHansStrength.Commit(0.f);
+        fit_settings_page();
+        check(hdr::ReadSettings().hans_strength == 0u && runtime::ReadPresentRestoreRaw("NRHdrHansStrength") == "0",
+              "HAnS zero is a persisted neutral setting");
+        click(items.at(strength_id()));
+        fit_settings_page();
+        check(hdr::ReadSettings().hans_strength == 50u && runtime::ReadPresentRestoreRaw("NRHdrHansStrength") == "50",
+              "the real HAnS slider commits the midpoint");
+        const auto reset_id = ImHashStr(ui::icons::kUndo, 0, ImHashStr("reset", 0,
+            ImHashStr(runtime::kSetHdrHansStrength.key, 0, settings->ID)));
+        check(items.contains(reset_id), "the modified HAnS slider offers its own reset");
+        click(items.at(reset_id));
+        fit_settings_page();
+        check(hdr::ReadSettings().hans_strength == 100u && runtime::ReadPresentRestoreRaw("NRHdrHansStrength") == "100"
+                  && !items.contains(reset_id), "the slider reset persists the default 100 percent");
+        for (unsigned backend : {0u, 1u, 3u}) {
+          runtime::kSetHdrBackend.Commit(static_cast<float>(backend));
+          fit_settings_page();
+          check(!hans_visible() && !items.contains(section), "the advanced HAnS section is absent for other backends");
+        }
+        runtime::kSetHdrBackend.Commit(2.f);
+        runtime::kSetHdrHansStrength.Commit(50.f);
+        fit_settings_page();
+        if (!hans_visible()) {
+          click(items.at(section));
+          fit_settings_page();
+        }
+        check(hans_visible() && one_label() && profile::Snapshot() == initial,
+              "returning to HAnS preserves one visible advanced control without changing NR profiles");
+        interaction = "real Advanced HAnS only control, persisted zero/midpoint/default and actual per-row reset";
+      }
     }
     ImGuiID fg_switch_id = 0;
     ImRect motion_bounds;
@@ -4147,7 +4206,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         interaction = "real motion switch and slider edits; motion enabled for capture";
       }
       if (scenario.action == "r7-common") interaction = "production default folds; always-open common quality controls";
-      if (scenario.page == 0) {
+      if (hans_advanced) {
+        check(runtime::ui_menu_page == static_cast<int>(fg_panel::Page::ADVANCED),
+              "HAnS snapshot remains on the Advanced page");
+      } else if (scenario.page == 0) {
         for (const char* group : {"Core quality", "Processing & compatibility", "Appearance & result"}) {
           check(std::ranges::any_of(rendered_text, [&](const auto& text) { return text.text == ui::Tr(group); }),
                 "r7 quality keeps all three lightweight groups visible");
@@ -5022,7 +5084,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     capture(scenario.id.c_str(), diagnostic, false);
     Json regions = Json::object();
-    if (hdr_snapshot) {
+    if (hans_advanced) {
+      const auto label = std::ranges::find_if(rendered_text, [&](const auto& text) {
+        return text.window == settings && text.text == ui::Tr("HAnS strength");
+      });
+      const auto slider = items.find(setting_value_id(settings, runtime::kSetHdrHansStrength));
+      check(label != rendered_text.end() && slider != items.end()
+                && settings->InnerClipRect.Contains(label->rect) && settings->InnerClipRect.Contains(slider->second.rect),
+            "the actual Advanced HAnS label and slider fit the visible area");
+      regions["hans_strength"] = {label->rect.Min.x, label->rect.Min.y - font_size * .4f,
+          settings->InnerRect.Max.x, slider->second.rect.Max.y + font_size * .3f};
+    } else if (hdr_snapshot) {
       const auto first = std::ranges::find_if(rendered_text, [&](const auto& text) {
         return text.window == settings && text.text == ui::Tr("SDR to HDR");
       });
@@ -5223,8 +5295,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && regions["doc"][2].get<float>() <= panel_width && regions["doc"][3].get<float>() <= panel_height,
             "documentation semantic crop extends outside the capture");
     }
-    Json entry{{"id", scenario.id}, {"file", scenario.id + ".json"}, {"page", scenario.page},
-               {"page_slug", pages[scenario.page]},
+    Json entry{{"id", scenario.id}, {"file", scenario.id + ".json"}, {"page", hans_advanced ? static_cast<int>(fg_panel::Page::ADVANCED) : scenario.page},
+               {"page_slug", hans_advanced ? "advanced" : pages[scenario.page]},
                {"category", (long_page ? "pages" : "interactions")}, {"state", scenario.action},
                {"theme", ui::CurrentTheme().slug}, {"language", scenario.language},
                {"language_code", ui::kLanguages[scenario.language - 1].code},
