@@ -259,6 +259,14 @@ Optical flow and depth estimation can remain off for VFG. The quality control ap
 
 **Frayxel-FG (development preview, not included in v2.1.0).** Select **Frayxel-FG** under **FG algorithm**, choose a quality level, enable frame generation and restart the game. Start with **Standard**; try **Balanced** or **Performance** if generation time is high. Restart after changing quality. Frayxel-FG uses two consecutive color frames. Separate motion and depth estimation can stay off. Leave **Enhanced HUD protection** on to reduce trails around interaction prompts and menu text. Turn it off if you need more GPU headroom; the original Frayxel-FG protection remains active. This setting changes during play. A real separate Nexus/ReShade overlay stays out of motion estimation in either mode. Real game tests confirmed improved Stray prompts and that the reported Mafia menu ghosting is gone with the final standalone SDK. The new setting and complete integrated build remain under development.
 
+![Frayxel-FG HUD protection in Stray and Mafia: Definitive Edition](images/releases/v2.2.0/frayxel-hud-quality.png)
+
+*4K, RTX 5090 D, independent development evidence: matched-input Stray comparisons and separate live Mafia menu runs. The latter are not matched A/B. The measured final ten menu phases had zero out-of-envelope text halo pixels.*
+
+![GPU time by quality and multiplier with Frayxel-FG enhanced HUD protection](images/releases/v2.2.0/frayxel-hud-gpu-cost.png)
+
+*Median GPU time per complete generation batch, 20 samples per setting, 4K SDR RTX 5090 D; display and CPU waits excluded. The enhanced path uses more GPU time. [Public evidence and contribution](https://github.com/shiquc/Frayxel-Frame-Generation/pull/1#issuecomment-8070373319).*
+
 | Graphics API | FG input | Tested on an RTX 5090 D at 4K HDR |
 |---|---|---|
 | DX11 Bridge | Nexus FG | Stray: fixed 3× and native Dynamic 2×. |
@@ -1238,6 +1246,14 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 VFG 不需要光流或深度估算，两种输出方式共用 VFG 画质选项。旧版 RHI 的「NVIDIA VFG」是 Nexus 软件排帧；「NVIDIA DLSS MFG」中的 VFG 模型是 Streamline 排帧。两者不会相互替换，选软件 VFG 时保留 7×、8× 和 Auto 设置。
 
 **Frayxel-FG（开发预览，未包含在 v2.1.0 正式版中）。** 在「补帧算法」中选 **Frayxel-FG**，选好画质、开启补帧并重启游戏。建议先用**标准**，补帧耗时较高时再试**平衡**或**性能**；更换档位后重启生效。Frayxel-FG 只用两张连续颜色帧，可关闭独立运动和深度估算。建议开启 **增强 HUD 保护**，减少交互提示、菜单文字周围的拖影；需要降低 GPU 开销时可关闭，仍保留 Frayxel-FG 原有保护，游戏内可即时生效。两种选择下，真实独立的 Nexus/ReShade 宿主叠层均与运动估计分离。玩家已实机确认独立 SDK 改善《迷失》提示图标，且《四海兄弟：最终版》所反馈的菜单拖影已经消失；新设置与完整整合构建仍处于开发验证阶段。
+
+![Frayxel-FG 在迷失和四海兄弟最终版的 HUD 保护对照](images/releases/v2.2.0/frayxel-hud-quality.png)
+
+*4K，RTX 5090 D，独立开发证据：《迷失》同源对照与《四海兄弟》分别实录的菜单测试，后者并非同输入 A/B；最终十个菜单插帧相位的文字轮廓外鬼影像素均为零。*
+
+![不同画质与倍率下 Frayxel-FG 增强 HUD 保护的 GPU 耗时](images/releases/v2.2.0/frayxel-hud-gpu-cost.png)
+
+*完整插帧批次 GPU 耗时中位数，每项 20 组样本，4K SDR、RTX 5090 D，不含送显及 CPU 等待。增强保护增加 GPU 开销。[公开证据与上游贡献](https://github.com/shiquc/Frayxel-Frame-Generation/pull/1#issuecomment-8070373319)。*
 
 | 图形 API | 补帧输入 | RTX 5090 D 的 4K HDR 实测 |
 |---|---|---|
