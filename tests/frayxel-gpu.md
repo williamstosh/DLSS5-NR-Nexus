@@ -146,6 +146,10 @@ Stray, 4K HDR10, RTX 5090 D, fixed 3×. Each backend ran the same save and camer
 
 Order compares the two possible assignments of the intermediate images to the earlier and later real endpoints using mean absolute RGB code-value difference. This detects repeated frames and phase reversals in this region and sample; it does not score optical-flow accuracy, HUD artifacts, whole-frame HDR appearance or perceived smoothness. The synthetic GPU tests above use known intermediate ground truth. Captures: `qfx3c`, `qdlss3`, `qxess3`, `qvfg3`.
 
+## HUD and overlay protection
+
+See [the targeted HUD regression](frayxel-hud.md) for the real source-built SDK comparison, fixed HUD/ghost/partial-alpha/world-edge accuracy and cost, the actual Stray three-model phase capture, and independent host/game layer integration status. The reusable analytic HUD fixture uses exact intermediate reference images.
+
 ## Cross-queue history retirement
 
 Run `pwsh ./tools/test-frayxel-gpu.ps1 -CrossQueue`. The regression uses the real SDK and the physical RTX 5090 D with a compute evaluator on the same device as the presenting direct queue. The SDK's actual format query rejects the selected source format. Holding the direct owner queue behind a controlled fence keeps all three submitted 1× staging copies in flight, even when the caller supplies an unrelated completed compute fence. The failed batches must pin their source, copy and direct allocator until their own owner signal; a fourth nonblocking Begin must decline the unavailable slots. After releasing the gate, the slots retire. A valid 1× history update then produces an actual next-frame midpoint closer to the ground-truth intermediate than either source. No game or display-pacing claim is made for this targeted queue-type fixture.

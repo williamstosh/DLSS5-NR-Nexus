@@ -57,6 +57,8 @@ $fixture = (Resolve-Path tmp/fg-quality/fixture/quality_gpu.exe).Path
 
 `RGBA8_TYPELESS` and `RGB10A2_TYPELESS` exercise the corresponding input resource views without changing the encoded source pixels; use the typed format as the paired control and inspect the actual recorded `input_path`, SDK version and capability values. The extra input copy is excluded neither from the complete production/readback timing nor from the resource accounting. For a requested upstream version upgrade, paired quality and cost measurements characterize the new version and its consequences; they do not condition whether that explicitly requested upgrade is implemented. Resolve actual functional regressions separately.
 Upstream reference: Frayxel pinned research source `docs/benchmarks/half_luma` and batch benchmark. Its 26 SDR clip, 2×/4× SSE and GPU randomized interleaving method informs this standard, but upstream narrow GPU timing excludes history/copies and its relative comparisons are not treated as Nexus native-image or end-to-end performance measurements.
+For a focused HUD regression, [the exact-time panning HUD fixture](frayxel-hud.md#objective-fixture) supplements the general `hud` scene with real alpha, thin antialiased dark/color strokes and separately scored displaced HUD and moving world regions. The same fixture can compare different actual color-frame generators, with a matching no-HUD control and identical GPU phase inputs.
+
 ## Capturing and preparing real native references
 
 ### Reproduce the protected native capture and decode
