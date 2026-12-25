@@ -858,7 +858,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
   if (width == 0 || height == 0) return;
   const auto source_size = temporal_dxgi::ReadSourceSize(frontend, width, height);
   const auto space = swapchain->get_color_space();
-  if (shared_dlss_mfg && !hdr_enabled) {
+  if (!hdr_enabled && (shared_dlss_mfg || (!has_frontend && hdr::Requested()))) {
     hdr_output::ObserveUnwrappedGameSource(reinterpret_cast<uintptr_t>(swapchain), output.generation,
                                            space, application_format, width, height);
   }
@@ -2996,7 +2996,8 @@ inline const char* IndependentFgStatusText(temporal_backend::WindowResult status
   switch (status) {
     case temporal_backend::WindowResult::READY: return "Ready";
     case temporal_backend::WindowResult::DISABLED: return "Off";
-    case temporal_backend::WindowResult::INVALID_INPUT: return "Unsupported";
+    case temporal_backend::WindowResult::INVALID_INPUT:
+    case temporal_backend::WindowResult::HDR_FORMAT_UNSUPPORTED: return "Unsupported";
     case temporal_backend::WindowResult::FAILED: return "not running";
     case temporal_backend::WindowResult::HOST_GUI_FAILED: return "Host GUI composition unavailable";
     case temporal_backend::WindowResult::MEDIA_BASE_ONLY: return ui::text::kIndependentFgMediaBaseOnly;
@@ -5311,8 +5312,7 @@ inline HRESULT CreateIndependentDxgiRoute(
         create.window.observer_context = enhancement ? enhancement->Direct() : filter->Direct();
       }
       result = create_frontend12(&create, &owner, output);
-      if (result == WindowResult::INVALID_INPUT && !owner && !*output
-          && hdr_output::MayRetryLinear(hdr_policy, enhancement.Get())) {
+      if (!owner && !*output && hdr_output::MayRetryLinear(hdr_policy, enhancement.Get(), result)) {
         auto linear = hdr_output::MakeOutput(queue.Get(), sr::Api::DX12, request->window,
             request->description->Format, window.color_space, hdr::OutputPolicy::SCRGB_REQUIRED, request->restrict_output);
         if (linear) {
@@ -5322,7 +5322,7 @@ inline HRESULT CreateIndependentDxgiRoute(
           result = create_frontend12(&create, &owner, output);
         }
       }
-      if (enhancement && result == WindowResult::INVALID_INPUT && !owner && !*output && (independent || filter)) {
+      if (enhancement && HdrCreationRefused(result) && !owner && !*output && (independent || filter)) {
         hdr_output::Declined(hdr::State::FAILED, "hdr_frontend_unsupported");
         create.abi_version = (filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION);
         create.hdr = nullptr;
@@ -5395,8 +5395,7 @@ inline HRESULT CreateIndependentDxgiRoute(
         return module->create_frontend11(&create, &owner, output);
       };
       result = open();
-      if (result == WindowResult::INVALID_INPUT && !owner && !*output
-          && hdr_output::MayRetryLinear(hdr_policy, enhancement.Get())) {
+      if (!owner && !*output && hdr_output::MayRetryLinear(hdr_policy, enhancement.Get(), result)) {
         auto linear = hdr_output::MakeOutput(bridge.queue, sr::Api::DX11, request->window,
             request->description->Format, window.color_space, hdr::OutputPolicy::SCRGB_REQUIRED, request->restrict_output);
         if (linear) {
@@ -5406,7 +5405,7 @@ inline HRESULT CreateIndependentDxgiRoute(
           result = open();
         }
       }
-      if (enhancement && result == WindowResult::INVALID_INPUT && !owner && !*output && (independent || filter)) {
+      if (enhancement && HdrCreationRefused(result) && !owner && !*output && (independent || filter)) {
         hdr_output::Declined(hdr::State::FAILED, "hdr_frontend_unsupported");
         create.abi_version = (filter ? VIDEO_FRONTEND_ABI_VERSION : WINDOW_ABI_VERSION);
         create.hdr = nullptr;
@@ -5418,7 +5417,7 @@ inline HRESULT CreateIndependentDxgiRoute(
       if (const auto route = route_retirement(PendingStandaloneXeFGWindowRetirement(request->window), result);
           route != S_OK) return route;
       const bool excluded = dlss_mfg && initial && initial->excluded != InitialXeSSAdmission::Reason::NONE;
-      return decline(excluded || result == WindowResult::INVALID_INPUT ? Startup::UNSUPPORTED : Startup::FAILED);
+      return decline(excluded || HdrCreationRefused(result) ? Startup::UNSUPPORTED : Startup::FAILED);
     }
     if (legacy && (!legacy->Current() || !*output)) {
       if (*output) std::exchange(*output, nullptr)->Release();

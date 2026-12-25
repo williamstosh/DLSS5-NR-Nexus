@@ -69,6 +69,11 @@ inline void Run(d3d12_test::Gpu* gpu) {
     // No bridge session is installed on the WARP device. This exercises
     // the production unavailable-model path without starting NGX.
     addon::internal::hdr_output::Output output(gpu->device.Get(), addon::sr::Api::DX11, hdr_output::TargetFor(negotiated));
+    Check(hdr_output::MayRetryLinear(OutputPolicy::EITHER, &output, backend::WindowResult::HDR_FORMAT_UNSUPPORTED) == pq
+        && !hdr_output::MayRetryLinear(OutputPolicy::EITHER, &output, backend::WindowResult::INVALID_INPUT)
+        && !hdr_output::MayRetryLinear(OutputPolicy::EITHER, &output, backend::WindowResult::FAILED)
+        && !hdr_output::MayRetryLinear(OutputPolicy::PQ_REQUIRED, &output, backend::WindowResult::HDR_FORMAT_UNSUPPORTED),
+        "only observed HDR format refusal permits another supported encoding");
     ComPtr<ID3D12Resource> color;
     Check(backend::AllocateVideoColor(gpu->device.Get(), {8, 8}, target.format, &color,
                                       D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == S_OK, "HDR render target");
@@ -97,8 +102,11 @@ inline void Run(d3d12_test::Gpu* gpu) {
       const auto handoff_format = hdr_output::TargetFor(static_cast<Encoding>(handoff_encoding)).format;
       Check(status.state == state && status.shader_mode == mode && status.accepted == 1 && status.output == encoding
                 && status.backend == (mode > 3 ? 0u : mode) && status.internal_encoding == handoff_encoding
-                && status.internal_format == handoff_format && status.output_format == target.format,
-            "only accepted HDR output and its actual handoff are reported once");
+                && status.internal_format == handoff_format && status.output_format == target.format
+                && status.input_encoding == (mode <= 3 ? static_cast<uint32_t>(Encoding::SDR) : handoff_encoding)
+                && status.input_format == frame.input->GetDesc().Format
+                && status.input_color_space == static_cast<uint32_t>(frame.color_space),
+            "only accepted input, HDR output and its actual handoff are reported once");
       return gpu->ReadTexture(readback);
     };
     const auto reference = render(hdr::Backend::OFF, hdr::State::OFF, 0);
@@ -159,8 +167,14 @@ inline void Run(d3d12_test::Gpu* gpu) {
     frame.color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
     backend::HdrEdit rejected;
     Check(output.Record(frame, &rejected) == DXGI_ERROR_UNSUPPORTED && hdr::Snapshot().accepted == 0
-        && hdr::Snapshot().internal_encoding == 0, "unconfirmed scRGB on SDR bytes is never expanded or claimed as HDR");
+        && hdr::Snapshot().internal_encoding == 0 && hdr::Snapshot().input_encoding == 0
+        && hdr::Snapshot().input_format == source->GetDesc().Format
+        && hdr::Snapshot().input_color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+        "unconfirmed scRGB on SDR bytes reports the real format and declared space, not HDR");
     output.RetireBuffers();
+    Check(hdr::Snapshot().input_format == 0 && hdr::Snapshot().input_encoding == 0
+        && hdr::Snapshot().input_color_space == UINT32_MAX && hdr::Snapshot().internal_format == 0,
+        "retiring the buffer clears diagnostics without leaving a stale accepted image");
     std::cout << "NR_RELEASE_PARITY sdr-hdr " << (pq ? "pq" : "scrgb") << " reference=" << code(reference)
               << " boost=" << code(boost) << " hans=" << code(hans) << " fallback=boost native=exact retry=once\n";
   }
@@ -170,24 +184,43 @@ inline void Run(d3d12_test::Gpu* gpu) {
                                          DXGI_FORMAT_R10G10B10A2_UNORM, 3840, 2160);
   auto observed = hdr::Snapshot();
   Check(observed.state == hdr::State::NATIVE && observed.output == 1 && observed.accepted == 0
-            && observed.backend == 0 && observed.width == 3840,
+            && observed.backend == 0 && observed.width == 3840 && observed.input_encoding == 1
+            && observed.input_format == DXGI_FORMAT_R10G10B10A2_UNORM && observed.input_color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+            && observed.internal_encoding == 0 && observed.output_format == DXGI_FORMAT_R10G10B10A2_UNORM,
         "declared native game PQ is pass-through, never a conversion receipt");
   hdr_output::ObserveUnwrappedGameSource(1, 1, reshade::api::color_space::srgb,
                                          DXGI_FORMAT_R10G10B10A2_UNORM, 3840, 2160);
-  Check(hdr::Snapshot().state == hdr::State::NOT_ATTACHED && hdr::Snapshot().output == 0,
+  Check(hdr::Snapshot().state == hdr::State::NOT_ATTACHED && hdr::Snapshot().output == 0
+      && hdr::Snapshot().input_encoding == 3 && hdr::Snapshot().input_format == DXGI_FORMAT_R10G10B10A2_UNORM,
         "RGB10 alone does not establish HDR; game SDR remains unconverted");
+  hdr_output::ObserveUnwrappedGameSource(1, 1, reshade::api::color_space::srgb,
+                                         DXGI_FORMAT_R8G8B8A8_TYPELESS, 3840, 2160);
+  Check(hdr::Snapshot().input_encoding == 3 && hdr::Snapshot().input_format == DXGI_FORMAT_R8G8B8A8_TYPELESS
+      && hdr::Snapshot().input_color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 && hdr::Snapshot().output == 0,
+        "actual SDR typeless resource is not renamed to a guessed typed format");
   hdr_output::ObserveUnwrappedGameSource(2, 3, reshade::api::color_space::scrgb,
                                          DXGI_FORMAT_R16G16B16A16_FLOAT, 1920, 1080);
   hdr_output::ForgetUnwrappedGameSource(1);
-  Check(hdr::Snapshot().state == hdr::State::NATIVE && hdr::Snapshot().output == 2,
+  Check(hdr::Snapshot().state == hdr::State::NATIVE && hdr::Snapshot().output == 2
+      && hdr::Snapshot().input_encoding == 2 && hdr::Snapshot().input_format == DXGI_FORMAT_R16G16B16A16_FLOAT
+      && hdr::Snapshot().internal_encoding == 0,
         "destroying another swapchain preserves the current declared native source");
   hdr_output::ObserveUnwrappedGameSource(2, 4, reshade::api::color_space::hdr10_pq,
                                          DXGI_FORMAT_R8G8B8A8_UNORM, 1920, 1080);
-  Check(hdr::Snapshot().state == hdr::State::NOT_ATTACHED && hdr::Snapshot().output == 0,
+  Check(hdr::Snapshot().state == hdr::State::NOT_ATTACHED && hdr::Snapshot().output == 0
+      && hdr::Snapshot().input_encoding == 0 && hdr::Snapshot().input_format == DXGI_FORMAT_R8G8B8A8_UNORM
+      && hdr::Snapshot().input_color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
         "incompatible PQ declaration does not establish an HDR surface");
   hdr_output::ForgetUnwrappedGameSource(2);
-  Check(hdr::Snapshot().state == hdr::State::NOT_ATTACHED && hdr::Snapshot().width == 0,
+  Check(hdr::Snapshot().state == hdr::State::NOT_ATTACHED && hdr::Snapshot().width == 0
+      && hdr::Snapshot().input_format == 0 && hdr::Snapshot().input_color_space == UINT32_MAX,
         "destroying the observed native swapchain clears its status");
+  hdr_output::Declined(hdr::State::NO_HDR_DISPLAY, "windows_hdr_inactive");
+  hdr_output::ObserveUnwrappedGameSource(4, 1, reshade::api::color_space::srgb,
+                                         DXGI_FORMAT_R8G8B8A8_UNORM, 3840, 2160);
+  Check(hdr::Snapshot().state == hdr::State::NO_HDR_DISPLAY && hdr::Snapshot().input_encoding == 3
+      && hdr::Snapshot().output == 0, "observed SDR enriches diagnostics without erasing startup refusal");
+  hdr_output::ForgetUnwrappedGameSource(4);
 }
 
 }  // namespace hdr_parity_cases

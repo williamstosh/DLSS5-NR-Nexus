@@ -28,6 +28,7 @@ inline nlohmann::json HdrModel(const hdr::Status& model) {
   return {{"state", state}, {"reason", model.reason}, {"backend", model.backend}, {"shader_mode", model.shader_mode},
           {"requested_output", model.requested_output}, {"output", model.output},
           {"internal_encoding", model.internal_encoding}, {"internal_format", model.internal_format}, {"output_format", model.output_format},
+          {"input_encoding", model.input_encoding}, {"input_format", model.input_format}, {"input_color_space", model.input_color_space},
           {"peak_nits", model.peak_nits}, {"paper_white_nits", model.paper_white_nits},
           {"peak_source", static_cast<unsigned>(model.peak_source)},
           {"display_monitor", model.display.monitor}, {"display_hdr_active", model.display.hdr_active},

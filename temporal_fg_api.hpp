@@ -112,7 +112,8 @@ inline bool IsUnsupportedHdrOutput(HRESULT result) noexcept {
          || result == E_INVALIDARG || result == E_NOTIMPL;
 }
 
-inline HRESULT CheckHdrOutput(IDXGISwapChain4* physical, HdrTargetDx12 target) noexcept {
+inline HRESULT CheckHdrOutput(IDXGISwapChain4* physical, HdrTargetDx12 target, bool* format_rejected = nullptr) noexcept {
+  if (format_rejected) *format_rejected = false;
   const bool pq = target.format == DXGI_FORMAT_R10G10B10A2_UNORM
                   && target.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
   const bool linear = target.format == DXGI_FORMAT_R16G16B16A16_FLOAT
@@ -120,12 +121,21 @@ inline HRESULT CheckHdrOutput(IDXGISwapChain4* physical, HdrTargetDx12 target) n
   if (!physical || (!pq && !linear)) return E_INVALIDARG;
   DXGI_SWAP_CHAIN_DESC1 desc{};
   if (const auto result = physical->GetDesc1(&desc); FAILED(result)) return result;
-  if (desc.Format != target.format || !(desc.BufferUsage & DXGI_USAGE_RENDER_TARGET_OUTPUT)) {
+  if (desc.Format != target.format) {
+    if (format_rejected) *format_rejected = true;
     return DXGI_ERROR_UNSUPPORTED;
   }
+  if (!(desc.BufferUsage & DXGI_USAGE_RENDER_TARGET_OUTPUT)) return DXGI_ERROR_UNSUPPORTED;
   UINT support = 0;
-  if (const auto result = physical->CheckColorSpaceSupport(target.color_space, &support); FAILED(result)) return result;
-  return ((support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) ? S_OK : DXGI_ERROR_UNSUPPORTED);
+  if (const auto result = physical->CheckColorSpaceSupport(target.color_space, &support); FAILED(result)) {
+    if (format_rejected && result == DXGI_ERROR_UNSUPPORTED) *format_rejected = true;
+    return result;
+  }
+  if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) {
+    if (format_rejected) *format_rejected = true;
+    return DXGI_ERROR_UNSUPPORTED;
+  }
+  return S_OK;
 }
 
 struct HdrEdit {
@@ -349,7 +359,14 @@ enum class WindowResult : uint32_t { READY,
                                      FAILED,
                                      MEDIA_BASE_ONLY,
                                      HOST_GUI_FAILED,
-                                     EXTERNAL_PENDING };
+                                     EXTERNAL_PENDING,
+                                     HDR_FORMAT_UNSUPPORTED };
+
+// An older companion reports generic INVALID_INPUT. That may allow the
+// existing non-HDR fallback, but is not proof of another HDR format's benefit.
+inline constexpr bool HdrCreationRefused(WindowResult result) noexcept {
+  return result == WindowResult::INVALID_INPUT || result == WindowResult::HDR_FORMAT_UNSUPPORTED;
+}
 
 enum class PacingOwner : uint8_t { UNCONFIRMED, NVIDIA_DRIVER, INTEL_SDK, NEXUS, STREAMLINE };
 

@@ -381,8 +381,8 @@ class VulkanMfg {
     create.window.library_path = library.c_str();
     void* owner = nullptr;
     auto result = create_frontend(&create, &owner, &frontend_);
-    if (result == WindowResult::INVALID_INPUT && !owner && !frontend_ && !DeviceRemoved()
-        && hdr_output::MayRetryLinear(hdr_policy, enhancement.Get())) {
+    if (!owner && !frontend_ && !DeviceRemoved()
+        && hdr_output::MayRetryLinear(hdr_policy, enhancement.Get(), result)) {
       auto linear = hdr_output::MakeOutput(queue_.Get(), sr::Api::VULKAN, window_, format, color_space,
                                           hdr::OutputPolicy::SCRGB_REQUIRED);
       if (linear) {
@@ -393,7 +393,7 @@ class VulkanMfg {
       }
     }
     if (create.hdr && (request.mfg || (!request.fg && create.video)) && !owner && !frontend_
-        && result == WindowResult::INVALID_INPUT && !DeviceRemoved()) {
+        && HdrCreationRefused(result) && !DeviceRemoved()) {
       // A companion without v7 support or a failed physical upgrade must
       // leave the original video/MFG frontend available on this surface.
       create.hdr = nullptr;
@@ -409,7 +409,7 @@ class VulkanMfg {
     }
     if (result != WindowResult::READY || !frontend_) {
       if (result == WindowResult::EXTERNAL_PENDING) return Startup::EXTERNAL_PENDING;
-      return result == WindowResult::INVALID_INPUT ? Startup::UNSUPPORTED : Startup::FAILED;
+      return HdrCreationRefused(result) ? Startup::UNSUPPORTED : Startup::FAILED;
     }
     output_ = {.dxgi = true, .fg = request.fg, .video = create.video != nullptr, .hdr = create.hdr != nullptr,
                .mfg = request.mfg};

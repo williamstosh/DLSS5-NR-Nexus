@@ -780,9 +780,10 @@ class Frontend final : public IDXGISwapChain4 {
         }
       }
     }
-    if (hdr && FAILED(initialization = SetPhysicalColorSpace(color_space))) {
+    bool format_rejected = false;
+    if (hdr && FAILED(initialization = SetPhysicalColorSpace(color_space, &format_rejected))) {
       if (IsUnsupportedHdrOutput(initialization) && SUCCEEDED(device12->GetDeviceRemovedReason())) {
-        creation_failure = WindowResult::INVALID_INPUT;
+        creation_failure = format_rejected ? WindowResult::HDR_FORMAT_UNSUPPORTED : WindowResult::INVALID_INPUT;
       }
       return;
     }
@@ -984,9 +985,10 @@ class Frontend final : public IDXGISwapChain4 {
     return begin_resize_failed ? E_FAIL : backend_begin;
   }
 
-  HRESULT SetPhysicalColorSpace(DXGI_COLOR_SPACE_TYPE source) {
+  HRESULT SetPhysicalColorSpace(DXGI_COLOR_SPACE_TYPE source, bool* format_rejected = nullptr) {
+    if (format_rejected) *format_rejected = false;
     if (hdr) {
-      if (const auto result = CheckHdrOutput(physical.Get(), hdr_target); FAILED(result)) return result;
+      if (const auto result = CheckHdrOutput(physical.Get(), hdr_target, format_rejected); FAILED(result)) return result;
       if (native_hdr_metadata && source != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
         const auto result = OutputControl()->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr);
         if (FAILED(result)) return result;
@@ -994,8 +996,10 @@ class Frontend final : public IDXGISwapChain4 {
       }
     }
     const auto space = (hdr ? hdr_target.color_space : source);
-    return (output_change.set_color_space != nullptr ? output_change.set_color_space(window_owner, space)
-                                                     : physical->SetColorSpace1(space));
+    if (output_change.set_color_space != nullptr) return output_change.set_color_space(window_owner, space);
+    const auto result = physical->SetColorSpace1(space);
+    if (hdr && format_rejected && result == DXGI_ERROR_UNSUPPORTED) *format_rejected = true;
+    return result;
   }
 
   HRESULT RecoverWindow() {

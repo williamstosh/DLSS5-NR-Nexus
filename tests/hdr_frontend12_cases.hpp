@@ -158,6 +158,16 @@ void CheckHdrFrontendDelivery(d3d12_test::Gpu& gpu, dxgi::CreateFrontendDx12 cre
             && frontend->GetPrivateData(backend::HDR_OUTPUT_DXGI, &bytes, &target) == S_OK
             && target.format == physical.Format && target.color_space == hdr.target.color_space,
         "logical SDR and physical HDR descriptors");
+  bool format_rejected = false;
+  const backend::HdrTargetDx12 other_target{.format = target.format == DXGI_FORMAT_R10G10B10A2_UNORM
+      ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R10G10B10A2_UNORM,
+      .color_space = target.color_space == PQ ? LINEAR : PQ};
+  Check(backend::CheckHdrOutput(delivery.physical.Get(), other_target, &format_rejected) == DXGI_ERROR_UNSUPPORTED
+      && format_rejected, "a real mismatched HDR physical descriptor is a format-specific refusal");
+  auto invalid_target = target;
+  invalid_target.color_space = SDR;
+  Check(backend::CheckHdrOutput(delivery.physical.Get(), invalid_target, &format_rejected) == E_INVALIDARG
+      && !format_rejected, "an invalid caller contract is not evidence for an alternate physical format");
   for (auto space : {SDR, PQ, LINEAR}) {
     Check(frontend->CheckColorSpaceSupport(space, &flags) == S_OK && flags == DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT,
           "virtual source support follows the transform, not the physical format");

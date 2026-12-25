@@ -428,9 +428,10 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     return (hdr ? hdr_target.color_space : color_space);
   }
 
-  HRESULT SetPhysicalColorSpace(DXGI_COLOR_SPACE_TYPE source) noexcept {
+  HRESULT SetPhysicalColorSpace(DXGI_COLOR_SPACE_TYPE source, bool* format_rejected = nullptr) noexcept {
+    if (format_rejected) *format_rejected = false;
     if (hdr) {
-      if (const auto result = backend::CheckHdrOutput(swapchain.Get(), hdr_target); FAILED(result)) return result;
+      if (const auto result = backend::CheckHdrOutput(swapchain.Get(), hdr_target, format_rejected); FAILED(result)) return result;
       if (hdr_metadata_type != DXGI_HDR_METADATA_TYPE_NONE && source != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
         const auto result = OutputControl()->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr);
         if (FAILED(result)) return result;
@@ -441,7 +442,9 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     if (xefg_output_change.set_color_space != nullptr) {
       return xefg_output_change.set_color_space(window_owner, space);
     }
-    return swapchain->SetColorSpace1(space);
+    const auto result = swapchain->SetColorSpace1(space);
+    if (hdr && format_rejected && result == DXGI_ERROR_UNSUPPORTED) *format_rejected = true;
+    return result;
   }
 
   bool ResolveVideoSizes(backend::VideoExtent* input, backend::VideoExtent* output) const noexcept {
@@ -546,9 +549,10 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       }
       application_waitable_flag = info.window.description->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
       if (hdr) {
-        if (const auto result = SetPhysicalColorSpace(color_space); FAILED(result)) {
+        bool format_rejected = false;
+        if (const auto result = SetPhysicalColorSpace(color_space, &format_rejected); FAILED(result)) {
           if (backend::IsUnsupportedHdrOutput(result) && SUCCEEDED(device->GetDeviceRemovedReason())) {
-            creation_failure = backend::WindowResult::INVALID_INPUT;
+            creation_failure = format_rejected ? backend::WindowResult::HDR_FORMAT_UNSUPPORTED : backend::WindowResult::INVALID_INPUT;
           }
           return;
         }

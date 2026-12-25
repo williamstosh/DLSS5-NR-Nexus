@@ -9,7 +9,7 @@
 namespace renodx::addons::dlss5::hdr {
 
 enum class Backend : uint32_t { OFF, RENOFX, HANS, TRUEHDR };
-enum class Encoding : uint32_t { UNKNOWN = 0, HDR10 = 1, SCRGB = 2 };
+enum class Encoding : uint32_t { UNKNOWN = 0, HDR10 = 1, SCRGB = 2, SDR = 3 };
 // A consumer specifies a color contract, never a player's output preference.
 // A floating-point shader calculation alone does not require a linear texture.
 enum class OutputPolicy : uint8_t { EITHER, PQ_REQUIRED, SCRGB_REQUIRED };
@@ -105,6 +105,8 @@ struct Status {
   // The actual HDR image handed to the next stage, and the final physical target.
   // Zero internal encoding means a native unwrapped owner has no Nexus handoff.
   uint32_t internal_encoding = 0, internal_format = 0, output_format = 0;
+  // Actual sampled/observed source, not an assumed encoding from bit depth.
+  uint32_t input_encoding = 0, input_format = 0, input_color_space = UINT32_MAX;
 };
 
 struct OutputStatus {

@@ -238,7 +238,7 @@ inline void Run(backend::CreateFrontendDx11 create, backend::WindowFunctionsDx12
       result = NexusTemporalCreateConfiguredFrontendDx11(&create, &functions, &owner, &frontend);
     }
     if (test.unsupported) {
-      require(!frontend && result == backend::WindowResult::INVALID_INPUT, "DX11 refuses unsupported HDR output");
+      require(!frontend && result == backend::WindowResult::HDR_FORMAT_UNSUPPORTED, "DX11 reports actual unsupported HDR format");
       std::cout << "DX11_HDR_OUTPUT unsupported=" << test.target.format << '\n';
       continue;
     }
