@@ -21,6 +21,8 @@
 
 ### Validation
 
+- Frayxel 0.8.3 on RTX 5090 D: 96 GPU test combinations and 1,615 held-out reference images match the initial SDK version exactly. Compatible typeless 4K input avoids the intermediate copy, saving about 95.6 MiB of process-local VRAM in the measured cases. Six protected game runs covered DX11 Bridge, DX12 native inputs and Vulkan Bridge, including real Dynamic MFG changes. RHI cold and warm staging verified all 90 files.
+
 - Reproduced the freeze using the RHI v2.1.0 installation. A patched development build on RTX 5090 D reached the shader-compilation screen, remained responsive for 90 seconds, and completed over 3,000 Neural Rendering evaluations. The targeted automated regression passed. The local player then loaded a save and played normally. The original reporter's RTX 5070 remains to be tested.
 
 - Phantom Blade Zero on RTX 5090 D: Nexus XeSS frame generation from native DLSS-G input with Streamline completed 316 of 316 measured 3× display groups (still and camera motion; 948 displayed frames). The monitor also identifies native DLSS-G and, in Like a Dragon: Infinite Wealth, native FSR 3.0. The latter leaves multiplier and base FPS blank when display-frame roles are unavailable. Native FSR 3.1 and native XeSS-FG identification await real-game validation.
@@ -45,6 +47,8 @@
 - 监视器显示实际使用的补帧算法与送显方式，关闭 Nexus 补帧后仍可识别游戏原生 DLSS-G 和 FSR 3.0。
 
 ### 验证情况
+
+- Frayxel 0.8.3 在 RTX 5090 D 实测96组 GPU 组合、1,615张留出真值对照，生成图像与初版SDK逐字节一致。兼容的4K无类型输入省去中间复制，实测额外进程显存减少约95.6 MiB。六局受保护游戏覆盖DX11 Bridge、DX12原生输入、Vulkan Bridge及真实动态倍率热切；RHI冷、热安装均验证90项文件。
 
 - 使用 RHI 安装 v2.1.0 复现卡死。RTX 5090 D 开发候选进入着色器编译画面，90 秒内保持响应，成功执行超过 3,000 次神经渲染；定向自动化回归已通过。本地玩家随后已读档并正常游玩；反馈者的 RTX 5070 待实机验证。
 

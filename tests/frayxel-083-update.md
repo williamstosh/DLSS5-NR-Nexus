@@ -153,3 +153,33 @@ The 12 deterministic four-scene runs (96 truth images) and six common-linear-sou
 | analytic-paired-sdr | 0.8.3 Performance | 4 | 9 | 12.842 | 0.21577 | 0.32279 | 0.17330 | 1.911 |
 
 **Completed:** 96 actual GPU cases, 1,615 held-out predictions (1,309 native + 96 analytic + 54 same-source color + 156 typed-path). All 96 complete prediction SHA-256 values matched their corresponding recorded prior prediction; every new timing and resource result was measured separately.
+
+## 0.8.3 game integration regression
+
+The ordinary and DEV product builds both use the same 0.8.3 runtime and production source revision `65d615b8`. The tested board is RTX 5090 D. Each test used the existing protected game runner; actual SDK binaries were matched by SHA-256, game inputs and settings were verified, and the original files were restored after the owned game and capture processes ended.
+
+| Game / input | Actual mode and complete display groups | SDK or physical evidence |
+| --- | --- | --- |
+| Stray / Nexus DX11 Bridge, DEV | Driver-native Dynamic, selected 2× throughout; 1,393 complete groups (2,786 displayed frames). | All 1,393 have matching SDK batches. Cap 6→2→6 and NR on/off/on were applied; the driver selected the same 2×, at about 116 FPS. Input-to-base PCL medians 39.25–43.13 ms across measured windows. |
+| The Witcher 3 / native DLSS-G, DX12 DEV | Dynamic maximum 6→2→6 yielded real 3×→2×→3×. | 167 / 169 / 165 complete groups strictly matched actual SDK outputs, with native Dynamic enabled in each window. |
+| Baldur's Gate 3 / Vulkan Bridge, ordinary Release | Fixed 3×; still / pan 116 / 74 complete groups, 570 displayed frames. | Actual ordinary add-on, temporal runtime and 0.8.3 binary mapping; 116.02 / 115.98 displayed FPS; median PCL 41.02 / 45.25 ms. |
+| The Witcher 3 / native FSR FG, DX12 DEV | Fixed 3×; 167 complete groups. | All 167 match actual SDK output; 166 uniquely join the native input packet through SDK to physical display. |
+| The Witcher 3 / native XeSS-FG, DX12 DEV | Fixed 3×; 168 complete groups. | All 168 match actual SDK output; 167 uniquely join the native input packet through SDK to physical display. |
+| Like a Dragon: Infinite Wealth / native FSR 3.0, DX12 DEV | Fixed 3×; 193 complete groups, 579 displayed frames. | 193/193 native source→SDK→host→physical groups and actual GPU completion receipts; 115.995 displayed FPS; median PCL 53.75 ms. |
+
+These representative product runs verify 2,612 complete physical groups, with the actual input/provider distinguished from the output scheme and the previously validated 0.8.1 2×–6× / dynamic integration evidence retained for unchanged pacing code. This upgrade's controlled 2×–6× quality matrix and real fixture output coverage are separate from its current in-game 2×/3× samples. The three measured native Witcher 3 traces specifically reported 0.8.3 (`SdkVersion=524291`), HDR10 RGB10A2 typed source `InputPath=0`, and a direct D3D12 list. The new 0.8.3 typeless route is therefore a demonstrated input-compatibility and memory improvement, not a claimed performance gain in those already-typed games. Actual game PCL here describes matched input-to-base display, not a model's inference latency. These protected smoke runs are not a same-condition old/new game-performance experiment; the paired version comparisons above are the valid cost comparisons.
+
+RTX 20/30/40 hardware and physical mixed-GPU configurations remain to be tested. Human subjective verification of HDR appearance, lighting changes, ghosting and shimmer also remains open. This is a local development build, not a public release.
+
+## Build and RHI package verification
+
+Both ordinary and DEV builds completed from production source `65d615b8`; both load the same actual 0.8.3 runtime binary (SHA-256 `6B1244F69BA771E94F2762BC42E081BE736F2A6AF7267369B43F8F26CDE3895F`). The DLL is 700,416 bytes, 136,192 bytes larger uncompressed than the earlier 0.8.1 source build. The preceding development package also differs in unrelated Nexus implementation details; whole-package changes are therefore not attributed solely to the library.
+
+| Local development package | Size (bytes) | Difference vs official v2.1.0 | Difference vs prior Frayxel 0.8.1 development package |
+| --- | ---: | ---: | ---: |
+| Complete | 492,125,970 | +410,580 | +83,682 |
+| Core | 10,673,340 | +410,618 | +83,688 |
+
+The actual RHI 2.9.7.3 Stage implementation was replayed using an empty cache (manifest + complete ZIP) and an independent warm cache reconstructed from the official v2.1.0 assets (manifest + Core ZIP). Both deployed 90/90 hash-identical entries; the warm path reused all 16 shared runtime files. Frayxel's DLL and original MIT license are in Core, so an already matching runtime installation needs no extra runtime download. The local developer copy-out contains 74 verified files. These are unpublished packages; the official v2.1.0 release is unchanged.
+
+With the same production source, the independent monitor regression also passed three targeted native cases (including the late-group fallback at unchanged multiplier), DEV Control 572 checks and ordinary MonitorSession 1,637 checks.
