@@ -126,6 +126,18 @@ Here DirectML maintained approximately 116 FPS with slightly higher whole-board 
 
 Both retained ~116 FPS and complete three-frame groups throughout the measured phases. DirectML used nearly 2 GiB less peak board VRAM when still, but more board power; its pan 1% LOW was lower and PCL higher in this short sample. Only DirectML actually launched the isolated worker. The two staged packages straddled the Intel admission change: worker executable, notice and corresponding source archive differed. CUDA did not load those three files; shared add-on/temporal and CUDA-path binaries were hash-identical. The packages were not byte-for-byte identical. SDR was requested in the test configuration; actual output color space was not independently recorded in this run.
 
+### High-load DX12 combination: true SR, VSR and two NR passes
+
+**The Bridge Curse · RTX 5090D · DX12 · real NGX 1440p→4K SR · VSR mode 2 · dual NR · High 4× · Nexus FG input / Streamline output.** Same candidate file identities and settings except inference backend. Both runs recorded the actual 1440p→4K NGX feature; within the approximately 10-second still phase, SR source sequences advanced and paired NR evaluations were observed (380 CUDA / 474 DirectML across 190 / 237 measured NR groups). NGX total evaluation counts include NR; they are not isolated SR frame counts. The last VSR record confirmed SDR space=0 before or within the interval and the two-pass NR stack; this is bounded stage evidence, not per-frame color-space attestation.
+
+| Phase / backend | Physical FPS | Physical 1% LOW | Mean physical PCL (ms; N) | Mean board W | Peak board VRAM MiB | Attributed 4× groups / batches |
+|---|---:|---:|---:|---:|---:|---:|
+| Still / CUDA | 92.58 | 40.65 | 198.25 (48) | 593.79 | 18048 | 232/232 |
+| Still / DirectML | 115.80 | 84.17 | 77.47 (48) | 536.06 | 17380 | 290/291 |
+| Pan / CUDA | N/A | N/A | 200.56 (9) | 580.88 | 17807 | 40/40 |
+| Pan / DirectML | 116.03 | 98.80 | 103.48 (10) | 536.92 | 17380 | 51/51 |
+
+**In the still sample, DirectML raised physical FPS from 92.58 to 115.80, reduced physical input-to-base PCL from 198.25 to 77.47 ms, and lowered mean board power by 57.73 W.** Group attribution was incomplete for DirectML still and CUDA pan; this does not establish that a missing or unclassified group was dropped. CUDA pan FPS/1% LOW are N/A; the short pan does not provide bounded per-frame SR evaluation evidence. This matched configuration demonstrates the full stack on DX12, not a universal performance or latency gain.
 ### Image quality and scene cuts (offline)
 
 Using held-out real Stray frames at 3× and flow 540, DirectML's PSNR was +3.61 dB (Medium) / +2.95 dB (High) on fast HDR movement versus CUDA; slow SDR movement differed by about −0.01 / +0.00 dB. Synthetic HUD results differed by −0.03 / −0.04 dB. These are sample-level comparisons, not a blanket visual-quality ranking.
@@ -271,6 +283,18 @@ NVIDIA 已验证配置为 RTX 5090D 单卡同适配器（同 LUID）DirectML 推
 
 两组在所测阶段均约 116 FPS，补帧组均完整。DirectML 静止峰值整卡显存少近 2 GiB，但整卡功耗略高；短转镜样本中 1% LOW 较低、PCL 较高。仅 DirectML 组实际启动独立 worker。两组安装候选恰逢 Intel 准入改动，worker、声明文本、对应源码归档三文件存在差异且 CUDA 未加载；公共 add-on／temporal 及 CUDA 路径二进制哈希一致，并非整个安装包逐字节相同。本轮仅确认按 SDR 配置测试，未独立取得实际输出色彩空间读数。
 
+### DX12 高负载组合：真实 SR、VSR 与双 Pass NR
+
+**《女鬼桥》· RTX 5090D · DX12 · 实际 NGX 1440p→4K SR · VSR 模式 2 · 双 Pass NR · 高档 4× · Nexus FG 输入／Streamline 输出。** 两组候选文件身份相同、除推理后端外设置一致。两组均记录实际 1440p→4K NGX 特征；约 10 秒静止窗口内 SR 来源序列持续推进，并观察到两次一组的 NR 执行（CUDA／DirectML 分别为 190／237 组、380／474 次 NR 执行）。NGX 总评估次数包含 NR，不能直接视为独立 SR 帧数。最后一次 VSR 记录证实窗口前或窗口内的 SDR space=0 输入及双 Pass NR 链路；这属于有界环节证据，非逐帧色彩空间证明。
+
+| 阶段／后端 | 物理上屏 FPS | 物理 1% LOW | 平均物理 PCL（ms；样本 N） | 平均整卡功耗（W） | 峰值整卡显存（MiB） | 已归属 4× 组／批次 |
+|---|---:|---:|---:|---:|---:|---:|
+| 静止／CUDA | 92.58 | 40.65 | 198.25（48） | 593.79 | 18048 | 232/232 |
+| 静止／DirectML | 115.80 | 84.17 | 77.47（48） | 536.06 | 17380 | 290/291 |
+| 转镜／CUDA | N/A | N/A | 200.56（9） | 580.88 | 17807 | 40/40 |
+| 转镜／DirectML | 116.03 | 98.80 | 103.48（10） | 536.92 | 17380 | 51/51 |
+
+**静止样本中 DirectML 物理 FPS 从 92.58 提升至 115.80，物理输入至基础帧 PCL 从 198.25 降至 77.47 ms，平均整卡功耗下降 57.73 W。** DirectML 静止及 CUDA 转镜的组归属不完整，不能推断未归属的一组被丢弃。CUDA 转镜 FPS／1% LOW 无可用读数；短转镜缺乏有界逐帧 SR 评估证据。同条件通过的 DX12 组合链路及本次收益不代表其他场景亦可获得同等帧率或延迟改善。
 ### 画质及场景切换（离屏）
 
 使用《迷失》真实留出帧、3× 和光流短边 540 比较 CUDA 与 DirectML：HDR 快速转镜的 PSNR 中档提高 3.61 dB、高档提高 2.95 dB；SDR 慢速转镜分别相差约 −0.01 / +0.00 dB；合成 HUD 样本分别相差 −0.03 / −0.04 dB。以上为样本级指标，不能据此判定整体画质优劣。
