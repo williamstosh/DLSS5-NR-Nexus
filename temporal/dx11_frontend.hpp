@@ -2098,10 +2098,11 @@ class Frontend final : public IDXGISwapChain4 {
               .buffer_generation = generation, .application_attempt = application_attempt, .slot = slot};
           HRESULT recorded = S_FALSE;
           bool attempted_separate = false;
+          // HDR waits on the final ready fence, which already covers the earlier GUI capture.
+          // The optional early GUI-ready fence is only used by the VFG metadata path.
           if (record_hdr_host_gui && host_gui_separate_fp16 && host_gui_needs_clean_scene && !video && full_source
               && host_gui_attempt == application_attempt && host_gui_draw_attempt == application_attempt
-              && host_clean_capture && host_clean_capture->image12 && host_gui_layer.image12
-              && host_gui_ready_value != 0 && host_gui_ready_value <= ready_value) {
+              && host_clean_capture && host_clean_capture->image12 && host_gui_layer.image12) {
             const VideoExtent extent{description.Width, description.Height};
             const auto allocate = [&](auto& image, DXGI_FORMAT format, bool gui_layer = false) {
               if (image != nullptr) return true;
