@@ -225,7 +225,7 @@ Optical flow and depth estimation can remain off for VFG. The quality control ap
 | DX12 | Nexus FG or a compatible native game input | The Witcher 3: native DLSS-G fixed 2×–6× and native Dynamic 3×/4×; native XeSS-FG and FSR FG fixed 3×. Like a Dragon: Infinite Wealth: native FSR 3.0 FG fixed 3×. |
 | Vulkan Bridge | Nexus FG | Baldur’s Gate 3: fixed 3×; native Dynamic switched between base-only and verified 2× groups in a two-pass NR scene. |
 
-Output is **NVIDIA Streamline**. A compatible game-owned DLSS-G input keeps its existing output session; the other supported inputs use Nexus’s session. Available multipliers depend on that session and GPU. RTX 20/30/40 are development targets awaiting testing on those cards.
+Output is **NVIDIA Streamline**. A compatible game-owned DLSS-G input keeps its existing output session; the other supported inputs use Nexus’s session. Available multipliers depend on that session and GPU. The preview uses Frayxel 0.8.3 GPU shaders. The [CUDA/Tensor Core experiment](../tests/frayxel-cuda-full.md) was slower end to end. RTX 20/30/40 and mixed-GPU configurations await real-hardware testing. See the [0.8.3 quality and performance results](../tests/frayxel-083-update.md).
 
 **Testing on your GPU?** Note the game/API, GPU and driver, input, fixed rate or Dynamic cap, and the displayed rate and base FPS in the same scene. If possible, attach the Nexus diagnostic report plus a short FrameView capture while standing still and turning the camera.
 
@@ -1164,7 +1164,7 @@ VFG 不需要光流或深度估算，两种输出方式共用 VFG 画质选项�
 | DX12 | Nexus FG 或兼容的游戏原生输入 | 《巫师3》原生 DLSS-G：固定 2×–6×、原生动态 3×/4×；原生 XeSS-FG、FSR FG：固定 3×。《如龙8》原生 FSR 3.0 FG：固定 3×。 |
 | Vulkan Bridge | Nexus FG | 《博德之门3》固定 3×；双 Pass NR 场景下，原生动态在仅基础帧和完整 2× 帧组之间切换。 |
 
-送显方式为 **NVIDIA Streamline**。兼容的原生 DLSS-G 输入沿用游戏自己的送显会话，其他受支持输入使用 Nexus 会话。可选倍率取决于当前会话和显卡。开发目标也覆盖 RTX 20/30/40 系列，这三代仍待对应显卡实测。
+送显方式为 **NVIDIA Streamline**。兼容的原生 DLSS-G 输入沿用游戏自己的送显会话，其他受支持输入使用 Nexus 会话。可选倍率取决于当前会话和显卡。开发预览采用 Frayxel 0.8.3 GPU 着色器实现，[CUDA/Tensor Core 实验](../tests/frayxel-cuda-full.md) 的完整生成耗时更高。RTX 20/30/40 系列及混合显卡配置待实机验证。参见 [0.8.3 画质与性能实测](../tests/frayxel-083-update.md)。
 
 **想反馈实测结果？** 请写明游戏与 API、显卡和驱动、补帧输入、固定倍率或动态上限，以及同场景的实显帧率和基础帧率。方便的话，附上 Nexus 诊断报告和一小段先静止、再转镜的 FrameView 记录。
 

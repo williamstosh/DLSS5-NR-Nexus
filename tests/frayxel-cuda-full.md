@@ -21,10 +21,11 @@ The source-compatible SDK's stock public record interface accepts a borrowed com
 
 ## Reproduction
 
-Build an audited original source snapshot via `tools/build-frayxel-source.ps1`, then use its manifest:
+Build the audited historical 0.8.1 source snapshot explicitly, then use its manifest. The default source build now targets the current product SDK 0.8.3; the experiment uses the separate 0.8.1 lock:
 
 ```powershell
-pwsh ./tools/build-frayxel-score-experiment.ps1 -SourceManifest tmp/<audited-build>/manifest.json
+pwsh ./tools/build-frayxel-source.ps1 -Historical081 -OutputDirectory tmp/frayxel-source-081-repro
+pwsh ./tools/build-frayxel-score-experiment.ps1 -SourceManifest tmp/frayxel-source-081-repro/manifest.json
 ```
 
 The script writes separate L2 and CUDA DLLs into project `tmp/`, validates upstream source against the pinned lock and compatibility receipt, and retains the exact source/compiler/binary hashes. The CUDA fixture currently compiles **sm_120**, the local RTX 5090 D target. No RTX20/30/40 measurements are inferred; the kernel math uses FP16 WMMA available on those architectures but they require independent compiled/tested targets.
