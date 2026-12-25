@@ -36,6 +36,35 @@ int64_t Counter() {
   return value.QuadPart;
 }
 
+// Windows linear scRGB uses 80 nits at RGB=1. Query the actual SDR
+// white mapping separately so SDR-on-HDR-desktop samples can be decoded
+// into their original relative display light instead of an arbitrary scale.
+UINT32 SdrWhiteLevel(const WCHAR* display) {
+  for (unsigned attempt = 0; attempt < 4; ++attempt) {
+    UINT32 np = 0, nm = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS) return 0;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
+    const LONG result = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr);
+    if (result == ERROR_INSUFFICIENT_BUFFER) continue;
+    if (result != ERROR_SUCCESS) return 0;
+    for (UINT32 i = 0; i < np; ++i) {
+      const auto& path = paths[i];
+      DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+      source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source),
+                       path.sourceInfo.adapterId, path.sourceInfo.id};
+      if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS
+          || _wcsicmp(source.viewGdiDeviceName, display) != 0) continue;
+      DISPLAYCONFIG_SDR_WHITE_LEVEL white{};
+      white.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof(white),
+                      path.targetInfo.adapterId, path.targetInfo.id};
+      if (DisplayConfigGetDeviceInfo(&white.header) == ERROR_SUCCESS) return white.SDRWhiteLevel;
+    }
+    return 0;
+  }
+  return 0;
+}
+
 bool OwnsForeground(HWND window, DWORD pid, HANDLE process) {
   DWORD actual = 0;
   return IsWindowVisible(window) && GetForegroundWindow() == window
@@ -300,15 +329,40 @@ int wmain(int argc, wchar_t** argv) try {
   recording.samples.reserve(MAX_ROWS);
   const auto safe_window = [&] { return OwnsForeground(hwnd, pid, process.value) && within_client(); };
   if (!safe_window() || !SafeScope(scope) || stopped_by_parent()) return 7;
+  // Warm the new D3D11 copy context and allow the desktop compositor to
+  // settle after acquiring duplication. No warm-up image is a test sample.
+  const auto warmup_deadline = Counter() + frequency.QuadPart;
+  unsigned warmed = 0;
+  while (warmed < 12 && Counter() < warmup_deadline) {
+    if (!safe_window() || stopped_by_parent()) return 7;
+    DXGI_OUTDUPL_FRAME_INFO info{};
+    ComPtr<IDXGIResource> resource;
+    const auto hr = duplication->AcquireNextFrame(20, &info, &resource);
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) continue;
+    Check(hr, "warm-up desktop update");
+    FrameLease lease{duplication.Get()};
+    if (!info.LastPresentTime.QuadPart || info.ProtectedContentMaskedOut) continue;
+    ComPtr<ID3D11Texture2D> image;
+    Check(resource.As(&image), "warm-up image");
+    context->CopySubresourceRegion(staging.front().Get(), 0, 0, 0, 0, image.Get(), 0, &box);
+    context->Flush();
+    lease.Release();
+    ++warmed;
+  }
+  if (!warmed) return 8;
+  D3D11_MAPPED_SUBRESOURCE warm{};
+  Check(context->Map(staging.front().Get(), 0, D3D11_MAP_READ, 0, &warm), "retire warm-up copy");
+  context->Unmap(staging.front().Get(), 0);
+  const auto white_level = SdrWhiteLevel(output.DeviceName);
   const auto started = Counter();
   const auto deadline = started + static_cast<int64_t>(duration) * frequency.QuadPart / 1000;
   std::cout << "ready,pid,hwnd,filetime,luid_high,luid_low,monitor,colorspace,bpc,width,height,"
-               "roi_x,roi_y,roi_w,roi_h,qpc_hz,start_qpc,deadline_qpc\n"
+               "roi_x,roi_y,roi_w,roi_h,qpc_hz,start_qpc,deadline_qpc,sdr_white_level,warmup_copies\n"
             << "identity," << pid << ',' << reinterpret_cast<uintptr_t>(hwnd) << ',' << created
             << ',' << static_cast<uint32_t>(adapter.AdapterLuid.HighPart) << ',' << adapter.AdapterLuid.LowPart
             << ',' << reinterpret_cast<uintptr_t>(monitor) << ',' << output.ColorSpace << ',' << output.BitsPerColor
             << ',' << width << ',' << height << ',' << roi_x << ',' << roi_y << ',' << roi_width << ',' << roi_height
-            << ',' << frequency.QuadPart << ',' << started << ',' << deadline << std::endl;
+            << ',' << frequency.QuadPart << ',' << started << ',' << deadline << ',' << white_level << ',' << warmed << std::endl;
 
   recording.started = started;
   recording.deadline = deadline;
