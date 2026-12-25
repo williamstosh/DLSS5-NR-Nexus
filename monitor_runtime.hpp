@@ -612,6 +612,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     return receipt && (receipt->result == Result::APPLIED || receipt->result == Result::UNCHANGED);
   };
   bool fsr_pacing = false;
+  bool native_xefg_pacing = false;
   const char* confirmed_algorithm = nullptr;
   bool sdk_headline = false;
   bool read_accepted_dxgi = false;
@@ -765,7 +766,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
             // The shared-game observation only sets dlss after verified native
             // execution or a complete XeFG recording on this output. Its model
             // receipt is useful even when the SDK has no precise display count.
-            if (actual.dlss && actual.dlss->multiplier > 1
+            if (actual.dlss && actual.dlss->model != 0 && actual.dlss->multiplier > 1
                 && actual.dlss->model < ui::independent_fg_panel::kDlssMfgModels.size()) {
               cadence.fg_algorithm = ui::independent_fg_panel::kDlssMfgModels[actual.dlss->model];
               cadence.fg_algorithm_ns = stream->second.application_time_ns;
@@ -828,9 +829,10 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   if (!confirmed_algorithm && !output_rates.independent_attached && !streamline
       && output_rate.available && !output_rate.fg_off
       && output_rate.source == output_framerate::Source::XEFG_STATUS && output_rate.observed_multiplier > 1.) {
-    confirmed_algorithm = "XeSS-FG";
+    confirmed_algorithm = ui::Tr("Native XeSS-FG");
+    native_xefg_pacing = true;
   }
-  const bool confirmed_streamline_pacing = streamline && !streamline->disabled && (streamline->submitted || streamline->delivered);
+  bool confirmed_streamline_pacing = streamline && !streamline->disabled && (streamline->submitted || streamline->delivered);
   // A native SDK count identifies the group size, not the pacing implementation.
   if (!output_rates.independent_attached && !streamline
       && (output_rate.dynamic || output_rate.sdk_group_multiplier != 0)) {
@@ -876,6 +878,21 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       && measured.fresh && measured.attributed && !measured.ambiguous
       && measured.latest_complete_multiplier == cadence.game_algorithm_multiplier) {
     confirmed_algorithm = cadence.fg_algorithm;
+    // The actual model receiver was the game's physical Streamline owner;
+    // a matching display group is useful even if the SDK counter was absent.
+    if (streamline && !streamline->disabled) {
+      confirmed_streamline_pacing = true;
+    }
+  }
+  // Passive game FG remains visible with Nexus FG disabled. Neither a menu
+  // selection nor a matching frame count alone gives the model's identity.
+  const auto original = output_rate.native_original_multiplier;
+  if (!confirmed_algorithm && !output_rates.independent_attached && !output_rate.fg_off && original > 1
+      && (output_rate.sdk_group_multiplier == original
+          || (measured.fresh && measured.attributed && !measured.ambiguous
+              && measured.latest_complete_multiplier == original))) {
+    confirmed_algorithm = ui::Tr("Native DLSS-G");
+    confirmed_streamline_pacing = output_rate.native_original_streamline;
   }
   output_rates.pcl_requested = external.requested;
   if (output_rates.pcl_requested && measured.fresh && measured.attributed) output_rates.pcl_ms = measured.pcl_ms;
@@ -967,7 +984,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     fields.algorithm = confirmed_algorithm ? confirmed_algorithm : "";
     fields.pacing = (pacing_owner && *pacing_owner != temporal_backend::PacingOwner::UNCONFIRMED
         ? ui::Tr(ui::XeFGPacingOwnerLabel(*pacing_owner))
-        : confirmed_streamline_pacing ? "Streamline" : fsr_pacing ? "AMD FSR" : "");
+        : confirmed_streamline_pacing ? "Streamline" : native_xefg_pacing ? ui::Tr("Intel SDK") : fsr_pacing ? "AMD FSR" : "");
   };
   const auto refresh_cadence = [&] {
     update_display_fields(cached.summary);

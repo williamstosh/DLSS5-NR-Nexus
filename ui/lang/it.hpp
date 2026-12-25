@@ -52,6 +52,7 @@ inline constexpr Translation kIt[] = {
     {"Dynamic MFG maximum", "Moltiplicatore massimo della MFG dinamica"},
     {"Submitted FG multiplier", "Moltiplicatore FG inviato"},
     {"Native DLSS-G", "DLSS-G nativo"},
+    {"Native XeSS-FG", "XeSS-FG nativo"},
     {"Streamline multiplier", "Moltiplicatore segnalato da Streamline"},
     {"Saved to this game’s NVIDIA driver profile. Restart the game to use the new settings.", "Salvato nel profilo NVIDIA di questo gioco. Riavvia il gioco per usare le nuove impostazioni."},
     {"NVIDIA driver profile unavailable.", "Profilo del driver NVIDIA non disponibile."},

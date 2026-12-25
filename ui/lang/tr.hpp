@@ -52,6 +52,7 @@ inline constexpr Translation kTr[] = {
     {"Dynamic MFG maximum", "Dinamik MFG için en yüksek çarpan"},
     {"Submitted FG multiplier", "Gönderilen kare oluşturma çarpanı"},
     {"Native DLSS-G", "Yerel DLSS-G"},
+    {"Native XeSS-FG", "Yerel XeSS-FG"},
     {"Streamline multiplier", "Streamline tarafından bildirilen çarpan"},
     {"Saved to this game’s NVIDIA driver profile. Restart the game to use the new settings.", "Bu oyunun NVIDIA sürücü profiline kaydedildi. Yeni ayarları kullanmak için oyunu yeniden başlatın."},
     {"NVIDIA driver profile unavailable.", "NVIDIA sürücü profili kullanılamıyor."},

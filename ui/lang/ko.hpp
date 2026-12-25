@@ -52,6 +52,7 @@ inline constexpr Translation kKo[] = {
     {"Dynamic MFG maximum", "동적 MFG 최대 배율"},
     {"Submitted FG multiplier", "제출된 프레임 생성 배율"},
     {"Native DLSS-G", "네이티브 DLSS-G"},
+    {"Native XeSS-FG", "네이티브 XeSS-FG"},
     {"Streamline multiplier", "Streamline이 보고한 배율"},
     {"Saved to this game’s NVIDIA driver profile. Restart the game to use the new settings.", "이 게임의 NVIDIA 드라이버 프로필에 저장했습니다. 새 설정을 사용하려면 게임을 다시 시작하세요."},
     {"NVIDIA driver profile unavailable.", "NVIDIA 드라이버 프로필을 사용할 수 없습니다."},
