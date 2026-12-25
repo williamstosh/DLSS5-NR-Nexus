@@ -100,7 +100,7 @@
  }
  
  // Protect fixed near-white strokes. Matching a single pixel would also
-@@ -866,10 +887,490 @@
+@@ -866,10 +887,554 @@
              float backward = difference(right, colorAt(p + flow.zw, false));
              return max(forward, backward) > 0.12;
          }
@@ -155,6 +155,37 @@
 +// background or declaring a matching pixel to be a widget.
 +#ifdef FX_PAIR_HUD
 +static const uint HUD_TILE=12;
++
++// Compute the nonzero support of the exact stationary-edge test once per
++// frame pair. An 8x8 tile occupies two FP16 texels (one exact 8-bit row per
++// lane). Fusion only re-evaluates the original shader where support exists.
++groupshared uint edgeRows[8];
++[numthreads(8,8,1)]
++void hudEdgeMap(uint2 group:SV_GroupID,uint2 local:SV_GroupThreadID,uint lane:SV_GroupIndex) {
++    if(local.x==0)edgeRows[local.y]=0;
++    GroupMemoryBarrierWithGroupSync();
++    uint2 pixel=group*8+local;
++    // Copy the small motion/state region from the completed spread texture.
++    // The support atlas is a separate UAV so each pass has one writer and
++    // the existing scratch state transition remains valid.
++    uint tw,th;vectors.GetDimensions(tw,th);
++    if(all(pixel<uint2(tw,th)))nextVectors[pixel]=vectors.Load(int3(pixel,0));
++    if(all(pixel<size)&&hudEdge(float2(pixel))>0.0)InterlockedOr(edgeRows[local.y],1u<<local.x);
++    GroupMemoryBarrierWithGroupSync();
++    if(lane<2){
++        uint k=lane*4;
++        nextVectors[uint2(group.x*2+lane,group.y+(size.y+HUD_TILE-1)/HUD_TILE)]=
++            float4(edgeRows[k],edgeRows[k+1],edgeRows[k+2],edgeRows[k+3]);
++    }
++}
++float hudFixedEdge(float2 p) {
++    if(outside(p))return 0;
++    uint2 pixel=uint2(round(p));
++    uint2 tile=pixel/8,local=pixel%8;
++    float4 e=hudMotion.Load(int3(tile.x*2+local.y/4,tile.y+(size.y+HUD_TILE-1)/HUD_TILE,0));
++    if((uint(e[local.y%4])&(1u<<local.x))==0)return 0;
++    return hudEdge(p);
++}
 +
 +float3 hudColor(float2 p,bool reverse) {
 +    float2 uv=(p+0.5)/size;
@@ -422,6 +453,8 @@
 +
 +groupshared uint stateGlobal[5];
 +groupshared uint stateMinX,stateMinY,stateMaxX,stateMaxY;
++groupshared uint localMinX,localMinY,localMaxX,localMaxY;
++groupshared uint localSeeds,localInc,localDrop;
 +[numthreads(256,1,1)]
 +void hudStateRegion(uint lane:SV_GroupIndex) {
 +    if(luma.Load(int3(0,0,0)).y==0) {
@@ -429,11 +462,17 @@
 +        return;
 +    }
 +    if(lane<5)stateGlobal[lane]=0;
-+    if(lane==0){stateMinX=stateMinY=0xffffffff;stateMaxX=stateMaxY=0;}
++    if(lane==0){
++        stateMinX=stateMinY=0xffffffff;stateMaxX=stateMaxY=0;
++        localMinX=localMinY=0xffffffff;localMaxX=localMaxY=0;
++        localSeeds=localInc=localDrop=0;
++    }
 +    GroupMemoryBarrierWithGroupSync();
 +    uint width,height;vectors.GetDimensions(width,height);width/=2;
 +    uint4 total=0;uint dec=0;
 +    uint2 lo=uint2(0xffffffff,0xffffffff),hi=0;
++    uint2 nearLo=uint2(0xffffffff,0xffffffff),nearHi=0;
++    uint seeds=0,nearInc=0,nearDrop=0;
 +    for(uint i=lane;i<width*height;i+=256) {
 +        uint2 at=uint2(i%width,i/width);
 +        uint4 a=uint4(vectors.Load(int3(at.x*2,at.y,0)));
@@ -442,6 +481,13 @@
 +        // Sparse monitor updates or one noisy sample do not extend the
 +        // selected region across the screen.
 +        if(a.x>=8){lo=min(lo,at);hi=max(hi,at);}
++        // A discrete selected bar can lie over a live scene. Its changed
++        // tiles contain dense co-located contours, not isolated world noise.
++        // Use strong local evidence instead of loosening the full-canvas test.
++        if(a.x>=160 && a.w+b>=16 && a.w+b>=0.20*a.z){
++            nearLo=min(nearLo,at);nearHi=max(nearHi,at);
++            ++seeds;nearInc+=a.w;nearDrop+=b;
++        }
 +    }
 +    if(total.x)InterlockedAdd(stateGlobal[0],total.x);
 +    if(total.y)InterlockedAdd(stateGlobal[1],total.y);
@@ -451,6 +497,11 @@
 +    if(lo.x!=0xffffffff) {
 +        InterlockedMin(stateMinX,lo.x);InterlockedMin(stateMinY,lo.y);
 +        InterlockedMax(stateMaxX,hi.x);InterlockedMax(stateMaxY,hi.y);
++    }
++    if(seeds){
++        InterlockedAdd(localSeeds,seeds);InterlockedAdd(localInc,nearInc);InterlockedAdd(localDrop,nearDrop);
++        InterlockedMin(localMinX,nearLo.x);InterlockedMin(localMinY,nearLo.y);
++        InterlockedMax(localMaxX,nearHi.x);InterlockedMax(localMaxY,nearHi.y);
 +    }
 +    GroupMemoryBarrierWithGroupSync();
 +    if(lane==0) {
@@ -470,6 +521,14 @@
 +        if(valid) {
 +            region=float4(max(int2(stateMinX,stateMinY)*64-128,0),
 +                          min((int2(stateMaxX,stateMaxY)+1)*64+128,int2(size)));
++        } else if(localSeeds>=2 && min(localInc,localDrop)>=16 && min(localInc,localDrop)>=0.2*max(localInc,localDrop)) {
++            uint area=(localMaxX-localMinX+1)*(localMaxY-localMinY+1);
++            // Reciprocal, densely grouped contrast changes are required.
++            // Keep the actual compact glyph region, not distant scene motion.
++            if(area<=max(24.0,0.03*width*height) && localSeeds>=0.18*area) {
++                region=float4(max(int2(localMinX,localMinY)*64-128,0),
++                              min((int2(localMaxX,localMaxY)+1)*64+128,int2(size)));
++            }
 +        }
 +        nextVectors[uint2(0,0)]=region;
 +    }
@@ -538,8 +597,16 @@
 +    // The opaque body of a truly stationary glyph has an exact same-position
 +    // match in both source frames. It can still be transported by the
 +    // surrounding world's flow, even when a whole tile lacks enough ink.
-+    float3 current=hudColor(p,reverse),other=hudColor(p,!reverse);
-+    float fixed=min(inkValue(current),inkValue(other))*saturate(1-hudMagnitude(current-other)*45);
++    float4 v=hudTileAt(p,reverse);
++    if(v.w < -0.5)return 1;
++    float3 current=hudColor(p,reverse);
++    float ink=inkValue(current);
++    float edge=v.z<0.08?hudFixedEdge(p):0;
++    // The fixed contribution never exceeds the current ink strength; it
++    // cannot improve a dominant exact edge or non-neutral pixel.
++    [branch]if(v.z<0.08 && ink<=edge)return edge;
++    float3 other=hudColor(p,!reverse);
++    float fixed=min(ink,inkValue(other))*saturate(1-hudMagnitude(current-other)*45);
 +    // Matching a period of a moving wall at the same position is not enough.
 +    // Look for independent world motion crossing an otherwise exact stroke.
 +    [branch]if(fixed>0.12){
@@ -553,17 +620,14 @@
 +        float changed=hudMagnitude(current-hudColor(p+v,!reverse))-hudMagnitude(current-other);
 +        fixed*=saturate((changed-0.012)*15)*saturate(length(v)*0.25);
 +    }
-+    float4 v=hudTileAt(p,reverse);
-+    if(v.w < -0.5)return 1;
-+    if(v.z<0.08)return max(fixed,hudEdge(p));
++    if(v.z<0.08)return max(fixed,edge);
 +    float4 r=hudTileAt(p+v.xy,!reverse);
 +    float consistency=saturate(1-length(v.xy+r.xy)/5);
 +    if(r.z>0.05)v.z*=max(0.35,consistency);
-+    float3 c=hudColor(p,reverse);
 +    float3 d=hudColor(p+v.xy,!reverse);
-+    float same=saturate(1-hudMagnitude(c-d)*10);
++    float same=saturate(1-hudMagnitude(current-d)*10);
 +    float found=max(fixed,inkPixel(p,reverse)*saturate(v.z*3.5)*max(0.5,same));
-+    return found>0.12?found:max(found,hudEdge(p));
++    return found>0.12?found:max(found,hudFixedEdge(p));
 +}
 +
 +float hudProjected(float2 p,float2 displacement,float confidence,bool snapped,out float3 color) {
@@ -591,7 +655,7 @@
  
  float2 candidates(uint2 p, out Candidate a, out Candidate b, out float3 raw) {
      a = warp(p, false);
-@@ -958,10 +1459,23 @@
+@@ -958,10 +1523,23 @@
          outputImage[id] = endpoint;
          return;
  #endif
@@ -615,7 +679,7 @@
      // Equal endpoint colors then make repair, HUD protection and fallback
      // identical for every phase. Do not infer stillness from color alone.
      float3 fixedColor = imageA[id].rgb;
-@@ -1013,10 +1527,72 @@
+@@ -1013,10 +1591,72 @@
          float3 alpha = exp(s - max(0, max(s.x, s.y)));
          alpha /= alpha.x + alpha.y + alpha.z;
          rgb = a.rgb * alpha.x + b.rgb * alpha.y + raw * alpha.z;
@@ -635,7 +699,7 @@
 +    float moved=max(length(a.samplePos-id),length(b.samplePos-id));
 +    [branch]if(moved>1 && difference(rgb,raw)>0.025) {
 +#ifdef FX_PAIR_HUD
-+        float fixedInk=keep<0.8?hudEdge(id):0;
++        float fixedInk=keep<0.8?hudFixedEdge(id):0;
 +        float a0=length(a.samplePos-id)>1?hudDonor(a.samplePos,false):0;
 +        float b0=length(b.samplePos-id)>1?hudDonor(b.samplePos,true):0;
 +        float a1=0,b1=0;
@@ -690,13 +754,120 @@
      return float4(rgb, 1);
 --- a/native/dispatch_graph.h
 +++ b/native/dispatch_graph.h
-@@ -207,10 +207,46 @@
+@@ -26,10 +26,11 @@
+ static_assert(sizeof(Settings) == 512);
+ struct Variants {
+     bool realtime = false, performance = false, half = false, wide = false;
+     U color = FX_COLOR_SDR;
+     bool compactLuma = false;
++    bool additionalHud = true;
+     bool accepts(Format f) const {
+         return color == FX_COLOR_SDR || (color == FX_COLOR_SCRGB && f == Half) ||
+                (color == FX_COLOR_HDR10_PQ && f == RGB10);
+     }
+ };
+@@ -76,10 +77,11 @@
+     Format input, output;
+     std::vector<Image> images;
+     std::vector<Pass> passes;
+     std::array<float, 121> weights{};
+     bool model;
++    bool additionalHud;
+ 
+     // Each realtime slot has its own upload buffer. Only patch the dense
+     // fusion passes of an idle slot, never the original fixed settings.
+     U phaseRate = 0;
+     const char *phaseSingle = nullptr, *phasePair = nullptr;
+@@ -98,11 +100,11 @@
+         phaseRate = requested;
+     }
+ 
+     Graph(U width, U height, Format format, U multiplier, const float *params, Variants variants = {})
+         : w(width), h(height), n(multiplier), input(format), output(outputFormat(format)),
+-          model(params != nullptr) {
++          model(params != nullptr), additionalHud(variants.additionalHud) {
+         if (std::min(w, h) < 32 || std::max(w, h) > 16384 || n < 2 || n > FX_MAX_FLOW_MULTIPLIER || (model && n != 2))
+             throw std::invalid_argument("Invalid size, multiplier or model");
+         if (!variants.accepts(format) || (model && variants.color))
+             throw std::invalid_argument("Mismatched HDR encoding, format or model");
+         if (model) {
+@@ -113,10 +115,42 @@
+         }
+         images = {{w, h, input}, {w, h, input}};
+         for (U i = 1; i < n; ++i)
+             images.push_back({w, h, output});
+         build(variants);
++    }
++
++    // The stock kernels come from the verified, unmodified upstream source.
++    // Disable only the extra baked-HUD graph, without changing phase contracts.
++    const char *hudKernel(const char *name) const {
++#ifdef FX_PAIR_HUD
++        if (!additionalHud) {
++            if (!std::strcmp(name, "cut")) return "basic_cut";
++            if (!std::strcmp(name, "hdr_cut")) return "basic_hdr_cut";
++            if (!std::strcmp(name, "flow")) return "basic_flow";
++            if (!std::strcmp(name, "paired")) return "basic_paired";
++            if (!std::strcmp(name, "single")) return "basic_single";
++            if (!std::strcmp(name, "half_flow")) return "basic_half_flow";
++            if (!std::strcmp(name, "half_pair")) return "basic_half_pair";
++            if (!std::strcmp(name, "half_single")) return "basic_half_single";
++            if (!std::strcmp(name, "hdr_flow")) return "basic_hdr_flow";
++            if (!std::strcmp(name, "hdr_paired")) return "basic_hdr_paired";
++            if (!std::strcmp(name, "hdr_single")) return "basic_hdr_single";
++            if (!std::strcmp(name, "hdr_half_flow")) return "basic_hdr_half_flow";
++            if (!std::strcmp(name, "hdr_half_pair")) return "basic_hdr_half_pair";
++            if (!std::strcmp(name, "hdr_half_single")) return "basic_hdr_half_single";
++            if (!std::strcmp(name, "phase_single")) return "basic_phase_single";
++            if (!std::strcmp(name, "phase_paired")) return "basic_phase_paired";
++            if (!std::strcmp(name, "phase_half_single")) return "basic_phase_half_single";
++            if (!std::strcmp(name, "phase_half_pair")) return "basic_phase_half_pair";
++            if (!std::strcmp(name, "phase_hdr_single")) return "basic_phase_hdr_single";
++            if (!std::strcmp(name, "phase_hdr_paired")) return "basic_phase_hdr_paired";
++            if (!std::strcmp(name, "phase_hdr_half_single")) return "basic_phase_hdr_half_single";
++            if (!std::strcmp(name, "phase_hdr_half_pair")) return "basic_phase_hdr_half_pair";
++        }
++#endif
++        return name;
+     }
+ 
+     void build(Variants v) {
+         std::vector<U> levels;
+         const bool half = v.half && std::min(w, h) >= 40;
+@@ -125,10 +159,12 @@
+             phasePair = half ? "phase_hdr_half_pair" : "phase_hdr_paired";
+         } else {
+             phaseSingle = half ? "phase_half_single" : "phase_single";
+             phasePair = half ? "phase_half_pair" : "phase_paired";
+         }
++        phaseSingle = hudKernel(phaseSingle);
++        phasePair = hudKernel(phasePair);
+         U x = half ? (w + 1) / 2 : w, y = half ? (h + 1) / 2 : h;
+         auto addLevel = [&](Format format) {
+             U id = U(images.size());
+             images.push_back({x, y, format});
+             images.push_back({(x + 3) / 4, (y + 3) / 4, Half});
+@@ -176,10 +212,11 @@
+         passes.push_back({"cut", "detectCut", {w, h, 0, 0}, 1, 1, {0, 1, source, 0}, 0, cut});
+         if (v.color) {
+             passes.back().name = "hdr_cut";
+             passes.back().data.weights[123] = float(v.color);
+         }
++        passes.back().name = hudKernel(passes.back().name);
+         U prior = 0;
+         bool wide = v.wide;
+ #ifdef FX_AUTO_PAN
+         wide |= !v.performance && !v.half && levels.size() == 6;
+ #endif
+@@ -207,10 +244,51 @@
                                {cut, 1, id, prior},
                                1,
                                id + 1});
              prior = id + 1;
          }
++        U hud = 0;
 +#ifdef FX_PAIR_HUD
++        if (additionalHud) {
 +        constexpr U stateTile=64;
 +        const U stateW=(w+stateTile-1)/stateTile, stateH=(h+stateTile-1)/stateTile;
 +        U stateEvidence=U(images.size());
@@ -709,7 +880,7 @@
 +        images.push_back({1,1,Half});
 +        passes.push_back({"hud_state_reduce","hudStateRegion",stateSettings,1,1,
 +                          {0,1,cut,stateEvidence},1,stateRegion});
-+        U hud = U(images.size());
++        hud = U(images.size());
 +        constexpr U hudTile = 12;
 +        const U hudW = 2 * ((w + hudTile - 1) / hudTile), hudH = (h + hudTile - 1) / hudTile;
 +        images.push_back({hudW, hudH, Half});
@@ -728,17 +899,26 @@
 +        images.push_back({hudW, hudH, Half});
 +        passes.push_back({"hud_spread", "hudSpread", hs, (hudW + 7) / 8, (hudH + 7) / 8,
 +                          {stateRegion, 1, components, hud}, 1, spread});
-+        hud = spread;
-+#else
-+        U hud = 0;
++        U support=U(images.size());
++        images.push_back({std::max(hudW,2*((w+7)/8)), hudH+(h+7)/8, Half});
++        passes.push_back({v.color ? "hud_edge_map_hdr" : "hud_edge_map", "hudEdgeMap", hs,
++                          (w+7)/8,(h+7)/8,{0,1,0,spread},1,support});
++        hud = support;
++        }
 +#endif
          auto fusion = [&](U rate, U i, bool pair) {
              Settings settings{w, h, 0, model ? 0u : 1u};
              if (model) std::copy(weights.begin(), weights.end(), settings.weights);
              bool timed = 2 * i != rate;
              if (timed) {
-@@ -230,11 +266,11 @@
-             passes.push_back({name,
+@@ -225,16 +303,16 @@
+                 settings.weights[123] = float(v.color);
+                 if (!timed) name = half ? "hdr_half_flow" : "hdr_flow";
+                 else if (pair) name = half ? "hdr_half_pair" : "hdr_paired";
+                 else name = half ? "hdr_half_single" : "hdr_single";
+             }
+-            passes.push_back({name,
++            passes.push_back({hudKernel(name),
                                timed ? "composeAt" : "compose",
                                settings,
                                pair ? (w + 15) / 16 : (w + 7) / 8,
@@ -752,7 +932,7 @@
          };
 --- a/native/embed_kernels.cmake
 +++ b/native/embed_kernels.cmake
-@@ -1,12 +1,16 @@
+@@ -1,12 +1,17 @@
  # Generate an aligned, read-only lookup table. No runtime file search.
  set(header "#pragma once\n#include <cstring>\n#include <stdexcept>\nnamespace sdr {\nstruct Blob { const unsigned char* data; size_t size; };\n")
  set(body "inline Blob kernel(const char* name) {\n")
@@ -762,7 +942,8 @@
               phase_single phase_paired phase_half_single phase_half_pair
               phase_hdr_single phase_hdr_paired phase_hdr_half_single phase_hdr_half_pair)
 +if(KIND STREQUAL "dxil")
-+    list(APPEND names hud hud_half hud_hdr hud_hdr_half hud_spread hud_components hud_components_hdr hud_state hud_state_hdr hud_state_reduce)
++    list(APPEND names hud hud_half hud_hdr hud_hdr_half hud_spread hud_components hud_components_hdr hud_state hud_state_hdr hud_state_reduce hud_edge_map hud_edge_map_hdr
++        basic_cut basic_hdr_cut basic_flow basic_paired basic_single basic_half_flow basic_half_pair basic_half_single basic_hdr_flow basic_hdr_paired basic_hdr_single basic_hdr_half_flow basic_hdr_half_pair basic_hdr_half_single basic_phase_single basic_phase_paired basic_phase_half_single basic_phase_half_pair basic_phase_hdr_single basic_phase_hdr_paired basic_phase_hdr_half_single basic_phase_hdr_half_pair)
 +endif()
 +foreach(name IN LISTS names)
      file(READ "${DIR}/${name}.${KIND}" data HEX)
@@ -772,24 +953,47 @@
      string(APPEND body "    if (!std::strcmp(name, \"${name}\")) return {k_${name}, sizeof(k_${name})};\n")
 --- a/experiments/native_sdr/CMakeLists.txt
 +++ b/experiments/native_sdr/CMakeLists.txt
-@@ -26,10 +26,16 @@
+@@ -12,10 +12,18 @@
+ find_program(FX_DXC dxc REQUIRED)
+ set(source "${PROJECT_SOURCE_DIR}/frayxel/midpoint.hlsl")
+ set(blobs "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+ file(MAKE_DIRECTORY "${blobs}")
+ function(kernel name entry)
++    if(name MATCHES "^basic_")
++        set(source "${PROJECT_SOURCE_DIR}/frayxel/midpoint_base.hlsl")
++    endif()
++    if(name MATCHES "^(phase_)?(hdr_)?(flow|paired|single|half_flow|half_pair|half_single)$" OR name MATCHES "^(hdr_)?cut$")
++        if(NOT name MATCHES "^basic_")
++            kernel(basic_${name} ${entry} ${ARGN})
++        endif()
++    endif()
+     if(name STREQUAL "balanced_luma" OR name STREQUAL "compact_half_luma")
+         set(source "${PROJECT_SOURCE_DIR}/frayxel/balanced.hlsl")
+     endif()
+     # Build independent timed variants so the fixed path keeps its original shader.
+     if(name MATCHES "^(hdr_)?(paired|single|half_pair|half_single)$")
+@@ -23,13 +31,19 @@
+     endif()
+     foreach(kind IN LISTS kinds)
+         set(opts)
          if(kind STREQUAL "spv")
              set(opts -spirv -fspv-target-env=vulkan1.1 -fvk-t-shift 1 0 -fvk-s-shift 5 0 -fvk-u-shift 6 0)
-         elseif(name MATCHES "^(phase_)?(hdr_)?(paired|single|half_pair|half_single)$")
+-        elseif(name MATCHES "^(phase_)?(hdr_)?(paired|single|half_pair|half_single)$")
++        elseif(name MATCHES "^(basic_)?(phase_)?(hdr_)?(paired|single|half_pair|half_single)$")
              # Keep phase evaluation identical for sparse and paired DXIL on T600.
              set(opts -Gis)
 +        endif()
-+        if(kind STREQUAL "dxil")
++        if(kind STREQUAL "dxil" AND NOT name MATCHES "^basic_")
 +            list(APPEND opts -DFX_PAIR_HUD=1)
 +        endif()
-+        if(name MATCHES "^hud($|_)" AND NOT kind STREQUAL "dxil")
++        if(name MATCHES "^(hud($|_)|basic_)" AND NOT kind STREQUAL "dxil")
 +            continue()
          endif()
          set(file "${blobs}/${name}.${kind}")
          add_custom_command(OUTPUT "${file}"
              COMMAND "${FX_DXC}" -T cs_6_0 -DFX_AUTO_CUT=1 -E ${entry} ${ARGN} ${opts} -Fo "${file}" "${source}"
              DEPENDS "${source}" VERBATIM)
-@@ -68,10 +74,20 @@
+@@ -68,10 +82,22 @@
  kernel(hdr_single composeAt -DFX_FLOW_ONLY=1 -DFX_TIMED=1 -DFX_HDR=1)
  kernel(hdr_half_luma luminance -DFX_HALF_FLOW=1 -DFX_HDR=1)
  kernel(hdr_half_flow compose -DFX_FLOW_ONLY=1 -DFX_HALF_FLOW=1 -DFX_HDR=1)
@@ -800,6 +1004,8 @@
 +kernel(hud_state_reduce hudStateRegion)
 +kernel(hud hudMotionTiles)
 +kernel(hud_spread hudSpread)
++kernel(hud_edge_map hudEdgeMap)
++kernel(hud_edge_map_hdr hudEdgeMap -DFX_HDR=1)
 +kernel(hud_components hudComponents)
 +kernel(hud_components_hdr hudComponents -DFX_HDR=1)
 +kernel(hud_half hudMotionTiles -DFX_HALF_FLOW=1)
@@ -810,7 +1016,7 @@
      add_executable(sdr_${api} ${api}.cpp)
      target_compile_features(sdr_${api} PRIVATE cxx_std_17)
      target_compile_definitions(sdr_${api} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-@@ -91,10 +107,13 @@
+@@ -91,10 +117,13 @@
      add_library(frayxel_${api} SHARED "${native}/${api}.cpp" "${bundle}")
      add_dependencies(frayxel_${api} native_kernels)
      target_include_directories(frayxel_${api} PUBLIC "$<BUILD_INTERFACE:${native}>" "$<INSTALL_INTERFACE:include>" PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
@@ -824,3 +1030,85 @@
      target_link_libraries(sdr_${api} PRIVATE frayxel_${api} dxgi psapi)
      if(BUILD_TESTING)
          add_executable(rt_${api}_test "${PROJECT_SOURCE_DIR}/tests/realtime_native.cpp")
+--- a/native/realtime_native.h
++++ b/native/realtime_native.h
+@@ -158,11 +158,11 @@
+         // Idle slots no longer need an incompatible layout. Never touch
+         // submitted work, even during a resolution/format change.
+         for (U j = 0; j < FXRT_SLOT_COUNT; ++j) {
+             auto &slot = gpu.fx.slots[j];
+             if (slot && !s->frames[j].snapshot &&
+-                (slot->graph.w != desc.w || slot->graph.h != desc.h || slot->graph.input != desc.format))
++                (slot->graph.w != desc.w || slot->graph.h != desc.h || slot->graph.input != desc.format || slot->graph.additionalHud != gpu.fx.variants.additionalHud))
+                 slot.reset();
+         }
+         uint64_t available = s->budget ? s->budget - s->bytes() : UINT64_MAX;
+         if (resize) snapshot = gpu.allocate(desc, available);
+         if (result.validMask) {
+--- a/native/realtime_d3d12.inl
++++ b/native/realtime_d3d12.inl
+@@ -162,11 +162,11 @@
+         FAILED(d->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) ||
+         sm.HighestShaderModel < D3D_SHADER_MODEL_6_0)
+         return rt::fail(FXRT_UNSUPPORTED, "Requires Direct/Compute and shader model 6.0");
+     UINT64 hz = 0;
+     out->flags = FXRT_CAP_FLOW | FXRT_CAP_SELECT | FXRT_CAP_SCRGB | FXRT_CAP_HDR10_PQ | FXRT_CAP_PHASES |
+-                 FXRT_CAP_TYPED_VIEWS;
++                 FXRT_CAP_TYPED_VIEWS | FXRT_CAP_NEXUS_HUD_PROTECTION;
+     if (SUCCEEDED(q->GetTimestampFrequency(&hz)) && hz) out->flags |= FXRT_CAP_TIMING;
+     D3D12_FEATURE_DATA_FORMAT_SUPPORT luma{dxgiFormats[ByteLuma]};
+     if (SUCCEEDED(d->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &luma, sizeof(luma))) &&
+         (luma.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) &&
+         (luma.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)) out->flags |= FXRT_CAP_BALANCED;
+@@ -212,10 +212,19 @@
+ } catch (...) {
+     return rt::exception();
+ }
+ } // namespace
+ 
++int32_t fxSetNexusHudProtectionD3D12(FxRtStream12 *s, U enabled) {
++    if (!s || enabled > 1) return rt::fail(FXRT_INVALID, "Expected stream and boolean HUD protection");
++    if (s->staged != FXRT_SLOT_COUNT) return FXRT_NOT_READY;
++    // The following record discards only idle stale layouts. Submitted layouts
++    // retain their resources; the previous real image/history is unchanged.
++    s->gpu.fx.variants.additionalHud = enabled != 0;
++    return FXRT_OK;
++}
++
+ int32_t fxRecordPhasesD3D12(FxRtStream12 *s, const FxRtInput12 *in,
+                               const FxRtPhases *phases, FxRtResult *out) {
+     return rt::Api<FxRtStream12>::recordPhases(s, in, phases, out);
+ }
+ 
+--- a/native/frayxel_rt.h
++++ b/native/frayxel_rt.h
+@@ -20,11 +20,11 @@
+ enum { FXRT_STANDARD = 0, FXRT_PERFORMANCE = 1, FXRT_BALANCED = 2 };
+ enum { FXRT_RESET_BEFORE = 1u };
+ enum { FXRT_CAP_FLOW = 1u, FXRT_CAP_MODEL_2X = 2u, FXRT_CAP_SELECT = 4u, FXRT_CAP_TIMING = 8u,
+        FXRT_CAP_SCRGB = 16u, FXRT_CAP_HDR10_PQ = 32u, FXRT_CAP_PHASES = 64u, FXRT_CAP_BALANCED = 128u,
+        FXRT_CAP_PREPARE = 256u, FXRT_CAP_SCENE_CUT = 512u, FXRT_CAP_SKIP_TIMING = 1024u,
+-       FXRT_CAP_TYPED_VIEWS = 2048u };
++       FXRT_CAP_TYPED_VIEWS = 2048u, FXRT_CAP_NEXUS_HUD_PROTECTION = 4096u };
+ // WIDE_MOTION explicitly requests the long-range search even in performance
+ // mode. Standard full-resolution flow selects it automatically at six levels.
+ enum { FXRT_HALF_FLOW = 1u, FXRT_WIDE_MOTION = 2u, FXRT_PIXEL_ART = 4u, FXRT_TIMING = 8u,
+        // Select at most one. Recreate the stream on encoding changes.
+        FXRT_SCRGB = 16u, FXRT_HDR10_PQ = 32u };
+--- a/native/frayxel_rt_d3d12.h
++++ b/native/frayxel_rt_d3d12.h
+@@ -52,9 +52,14 @@
+ typedef int32_t (*FxRtRecordViews12Fn)(FxRtStream12*, const FxRtInput12*, uint32_t inputFormat,
+     uint32_t outputFormat, const FxRtPhases*, FxRtResult*);
+ FX12_API int32_t fxRecordViewsD3D12(FxRtStream12*, const FxRtInput12*, uint32_t inputFormat,
+     uint32_t outputFormat, const FxRtPhases*, FxRtResult*);
+ 
++// Optional Nexus extension. Default true. Serialize with record/submitted;
++// a staged, not yet submitted batch returns NOT_READY. History stays valid.
++typedef int32_t (*FxRtSetNexusHudProtection12Fn)(FxRtStream12*, uint32_t enabled);
++FX12_API int32_t fxSetNexusHudProtectionD3D12(FxRtStream12*, uint32_t enabled);
++
+ FX12_API int32_t fxGetRealtimeApiD3D12(uint32_t requestedAbi, FxRtApi12 *api);
+ #ifdef __cplusplus
+ }
+ #endif

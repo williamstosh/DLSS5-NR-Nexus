@@ -54,6 +54,11 @@ typedef int32_t (*FxRtRecordViews12Fn)(FxRtStream12*, const FxRtInput12*, uint32
 FX12_API int32_t fxRecordViewsD3D12(FxRtStream12*, const FxRtInput12*, uint32_t inputFormat,
     uint32_t outputFormat, const FxRtPhases*, FxRtResult*);
 
+// Optional Nexus extension. Default true. Serialize with record/submitted;
+// a staged, not yet submitted batch returns NOT_READY. History stays valid.
+typedef int32_t (*FxRtSetNexusHudProtection12Fn)(FxRtStream12*, uint32_t enabled);
+FX12_API int32_t fxSetNexusHudProtectionD3D12(FxRtStream12*, uint32_t enabled);
+
 FX12_API int32_t fxGetRealtimeApiD3D12(uint32_t requestedAbi, FxRtApi12 *api);
 #ifdef __cplusplus
 }

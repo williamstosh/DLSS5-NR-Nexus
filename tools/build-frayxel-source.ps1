@@ -144,6 +144,13 @@ try {
     }
     $patched = Apply-LockedPatch $patchPath @('native/d3d12.cpp')
     if ($applyHud) {
+        # The extra protection toggle uses the original, verified upstream
+        # fusion kernels when disabled; snapshot that source before patching.
+        $stockShader = Join-Path $src 'frayxel/midpoint_base.hlsl'
+        Copy-Item -LiteralPath (Join-Path $src 'frayxel/midpoint.hlsl') -Destination $stockShader
+        $stockExpected = @($lock.files | Where-Object path -ceq 'frayxel/midpoint.hlsl')
+        if ($stockExpected.Count -ne 1) { throw 'Missing upstream Frayxel shader identity.' }
+        Assert-Hash $stockShader $stockExpected[0].sha256
         $patchedHud = @(Apply-LockedPatch $hudPatchPath @($lock.hudPatchFiles))
         # The active HUD patch adds kernels to the native SDK graph and its
         # CMake bundle. Reconfigure explicitly before generating their DXIL.
@@ -188,6 +195,7 @@ try {
     if ($applyHud) {
         $manifest.hudPatch = Identity $hudPatchPath
         $manifest.patchedHud = $patchedHud
+        $manifest.stockShaderSource = Identity $stockShader
         $manifest.buildEvidence += Identity (Join-Path $out 'compat-configure.log')
     }
     Assert-FrayxelShaderBundleReceipts $root $manifest

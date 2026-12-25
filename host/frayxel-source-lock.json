@@ -4,9 +4,9 @@
   "repository": "https://github.com/shiquc/Frayxel-Frame-Generation",
   "sourceCommit": "c521d94e5938d9e748e6fac88414f76c2985f93e",
   "sourceTree": "a000c916be4b5878af59f96223bd36fb7895b36c",
-  "variant": "canonical-known-ReShade-device-identity-hud-pair-state-protection",
+  "variant": "canonical-known-ReShade-device-identity-hud-local-state-sparse-support-toggle",
   "patchSha256": "f0ba7bf0e32755e1cb8223ab20391099e0c9eb1a2fe2164d4bb77e82dc4234d6",
-  "hudPatchSha256": "c897dc54f1b99ed98aa21a8c6ee55fc998a9d66166404a04aec6e2720a2454ff",
+  "hudPatchSha256": "6f02851092f3882db348711b47c031548ac63d3751dc18e956b8211f39bef8ce",
   "compiler": {
     "generator": "Visual Studio 17 2022",
     "windowsSdk": "10.0.26100.0",
@@ -241,6 +241,10 @@
     "frayxel/midpoint.hlsl",
     "native/dispatch_graph.h",
     "native/embed_kernels.cmake",
-    "experiments/native_sdr/CMakeLists.txt"
+    "experiments/native_sdr/CMakeLists.txt",
+    "native/realtime_native.h",
+    "native/realtime_d3d12.inl",
+    "native/frayxel_rt.h",
+    "native/frayxel_rt_d3d12.h"
   ]
 }

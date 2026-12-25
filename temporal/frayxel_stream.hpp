@@ -93,6 +93,9 @@ class Stream {
     if (caps.flags & FXRT_CAP_TYPED_VIEWS) {
       views_ = reinterpret_cast<FxRtRecordViews12Fn>(GetProcAddress(module_, "fxRecordViewsD3D12"));
     }
+    if (caps.flags & FXRT_CAP_NEXUS_HUD_PROTECTION) {
+      set_hud_protection_ = reinterpret_cast<FxRtSetNexusHudProtection12Fn>(GetProcAddress(module_, "fxSetNexusHudProtectionD3D12"));
+    }
     capacity_ = std::min<uint32_t>(FX_MAX_OUTPUTS, caps.maxFlowMultiplier ? caps.maxFlowMultiplier - 1 : 0);
     return capacity_ && SUCCEEDED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&work_fence_)));
   }
@@ -106,6 +109,8 @@ class Stream {
   uint32_t SdkVersion() const noexcept { return sdk_version_; }
   uint32_t SdkCaps() const noexcept { return sdk_caps_; }
   bool SupportsTypedViews() const noexcept { return views_ != nullptr; }
+  bool SupportsAdditionalHudProtection() const noexcept { return set_hud_protection_ != nullptr; }
+  bool AdditionalHudProtectionActive() const noexcept { return additional_hud_applied_; }
   InputPath LastInputPath() const noexcept { return input_path_; }
   uint64_t ImageBytes() const noexcept { return handle_ ? api_.imageBytes(handle_) : 0; }
   bool Recorded() const noexcept { return active_ && active_->recorded; }
@@ -114,7 +119,8 @@ class Stream {
   }
   void Invalidate() noexcept { previous_epoch_ = previous_real_ordinal_ = previous_id_ = 0; }
   bool Begin(uint64_t epoch, uint64_t seq, uint64_t time_ns, DXGI_COLOR_SPACE_TYPE space,
-             bool reset, bool nonblocking = false, uint64_t real_ordinal = 0) noexcept {
+             bool reset, bool nonblocking = false, uint64_t real_ordinal = 0,
+             bool additional_hud_protection = true) noexcept {
     if (!capacity_ || active_ || !seq || !epoch || !Collect()) return false;
     const auto free = [&]() -> Slot* {
       for (uint32_t i = 0; i < slots_.size(); ++i) {
@@ -131,6 +137,7 @@ class Stream {
     }
     if (!slot) return false;
     active_ = slot;
+    additional_hud_requested_ = additional_hud_protection;
     next_ = (static_cast<uint32_t>(slot - slots_.data()) + 1) % slots_.size();
     slot->count = slot->valid = 0;
     slot->attempted = false;
@@ -511,9 +518,19 @@ class Stream {
     }
     return true;
   }
+  bool ApplyAdditionalHudProtection() noexcept {
+    // Older source variants did not expose the optional extension. Their
+    // original behavior remains unchanged; the current SDK applies this
+    // once per real group, independently of genuine separate UI composition.
+    if (!set_hud_protection_ || additional_hud_applied_ == additional_hud_requested_) return true;
+    if (set_hud_protection_(handle_, additional_hud_requested_ ? 1u : 0u) != FXRT_OK) return false;
+    additional_hud_applied_ = additional_hud_requested_;
+    return true;
+  }
+
   bool Configure(D3D12_COMMAND_LIST_TYPE type, DXGI_COLOR_SPACE_TYPE space) noexcept {
     if (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COMPUTE) return false;
-    if (handle_ && kind_ == type && stream_space_ == space) return true;
+    if (handle_ && kind_ == type && stream_space_ == space) return ApplyAdditionalHudProtection();
     if (handle_) {
       if (!Drain()) return false;
       api_.destroy(handle_);
@@ -541,6 +558,7 @@ class Stream {
                                                                               : FXRT_STANDARD;
     const FxRtConfig config{sizeof(config), FXRT_FLOW, variant, 0, nullptr, options, FX_LUMA_FLOAT16};
     if (api_.create(lane_.Get(), &config, 0, &handle_) != FXRT_OK || !handle_) return false;
+    additional_hud_applied_ = true;
     verified_format_ = DXGI_FORMAT_UNKNOWN;
 #if defined(NR_NEXUS_DEV_CONTROL)
     timing_frequency_ = 0;
@@ -550,7 +568,7 @@ class Stream {
 #endif
     stream_space_ = space;
     kind_ = type;
-    return true;
+    return ApplyAdditionalHudProtection();
   }
 
   bool StageOnOwner(Slot& s, ID3D12Resource* image, D3D12_RESOURCE_STATES state,
@@ -770,6 +788,8 @@ class Stream {
   FxRtApi12 api_{};
   FxRtRecordPhases12Fn phases_ = nullptr;
   FxRtRecordViews12Fn views_ = nullptr;
+  FxRtSetNexusHudProtection12Fn set_hud_protection_ = nullptr;
+  bool additional_hud_requested_ = true, additional_hud_applied_ = true;
   uint32_t sdk_version_ = 0, sdk_caps_ = 0;
   InputPath input_path_ = InputPath::DIRECT;
   FxRtStream12* handle_ = nullptr;
