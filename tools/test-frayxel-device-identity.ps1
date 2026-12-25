@@ -42,7 +42,18 @@ if ($manifestData.schema -cnotin @('nexus-frayxel-sdk081-source-variant/1','nexu
 $hudEntries = @()
 if ($sourceLock.hudPatchSha256) {
     if ($manifestData.hudPatch.sha256 -ine $sourceLock.hudPatchSha256) { throw 'Unexpected HUD patch receipt.' }
-    $hudEntries = @($manifestData.hudPatch,$manifestData.patchedHud)
+    $patchedHud = @($manifestData.patchedHud)
+    if ($sourceLock.PSObject.Properties['hudPatchFiles']) {
+        $expected = @($sourceLock.hudPatchFiles)
+        $sourceRoot = Join-Path (Split-Path -Parent $manifestPath) 'source'
+        if ($patchedHud.Count -ne $expected.Count) { throw 'Unexpected patched HUD source count.' }
+        for ($i=0; $i -lt $expected.Count; $i++) {
+            if ([IO.Path]::GetFullPath($patchedHud[$i].path) -ine [IO.Path]::GetFullPath((Join-Path $sourceRoot $expected[$i]))) {
+                throw 'Unexpected patched HUD source receipt path.'
+            }
+        }
+    }
+    $hudEntries = @($manifestData.hudPatch) + $patchedHud
 }
 foreach ($entry in @($manifestData.sourceDll,$manifestData.variantDll,$manifestData.patch) + @($manifestData.buildEvidence) + $hudEntries) {
     $p=Resolve-NexusProjectPath -Root $root -Path $entry.path

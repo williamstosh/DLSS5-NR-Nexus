@@ -102,33 +102,52 @@ try {
 
     # The source file itself already passed the immutable file hash.
     # Refuse a changed or ambiguous preimage for each exact, known-path hunk.
-    function Apply-LockedPatch([string]$Patch,[string]$Relative) {
-        $lines = Get-Content -LiteralPath $Patch
-        if ($lines[0] -cne "--- a/$Relative" -or $lines[1] -cne "+++ b/$Relative") {
-            throw "Unexpected source patch path: $Relative"
+    function Apply-LockedPatch([string]$Patch,[string[]]$Paths) {
+        $allLines = Get-Content -LiteralPath $Patch
+        $headers = @(for ($i=0; $i -lt $allLines.Count; $i++) { if ($allLines[$i] -match '^--- a/') { $i } })
+        if (!$Paths.Count -or $headers.Count -ne $Paths.Count -or $headers[0] -ne 0 -or
+            @($Paths | Select-Object -Unique).Count -ne $Paths.Count) {
+            throw 'Unexpected locked source patch sections.'
         }
-        $starts = @(for ($i=2; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^@@ ') { $i } })
-        if (!$starts.Count -or $starts[0] -ne 2) { throw 'Unexpected source patch shape.' }
-        $path = Join-Path $src $Relative
-        $text = [IO.File]::ReadAllText($path)
-        for ($i=0; $i -lt $starts.Count; $i++) {
-            $end = $(if ($i+1 -lt $starts.Count) { $starts[$i+1] } else { $lines.Count })
-            $hunk = @($lines[($starts[$i]+1)..($end-1)])
-            if (@($hunk | Where-Object { $_ -notmatch '^[ +\-]' }).Count) { throw 'Unexpected patch line.' }
-            $old = (@($hunk | Where-Object { $_.StartsWith(' ') -or $_.StartsWith('-') } |
-                ForEach-Object { $_.Substring(1) }) -join [char]10) + [char]10
-            $new = (@($hunk | Where-Object { $_.StartsWith(' ') -or $_.StartsWith('+') } |
-                ForEach-Object { $_.Substring(1) }) -join [char]10) + [char]10
-            if (!$text.Contains($old) -or $text.IndexOf($old) -ne $text.LastIndexOf($old)) {
-                throw "Locked hunk no longer matches exactly: $Relative"
+        $identities = @(
+            for ($file=0; $file -lt $Paths.Count; $file++) {
+                $relative = $Paths[$file]
+                if ($relative -cnotin @($lock.files.path)) { throw "Unlocked source patch path: $relative" }
+                $last = if ($file+1 -lt $headers.Count) { $headers[$file+1]-1 } else { $allLines.Count-1 }
+                $lines = @($allLines[$headers[$file]..$last])
+                if ($lines.Count -lt 3 -or $lines[0] -cne "--- a/$relative" -or $lines[1] -cne "+++ b/$relative") {
+                    throw "Unexpected source patch path: $relative"
+                }
+                $starts = @(for ($i=2; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^@@ ') { $i } })
+                if (!$starts.Count -or $starts[0] -ne 2) { throw 'Unexpected source patch shape.' }
+                $path = Join-Path $src $relative
+                $text = [IO.File]::ReadAllText($path)
+                for ($i=0; $i -lt $starts.Count; $i++) {
+                    $end = if ($i+1 -lt $starts.Count) { $starts[$i+1] } else { $lines.Count }
+                    $hunk = @($lines[($starts[$i]+1)..($end-1)])
+                    if (@($hunk | Where-Object { $_ -notmatch '^[ +\-]' }).Count) { throw 'Unexpected patch line.' }
+                    $old = (@($hunk | Where-Object { $_.StartsWith(' ') -or $_.StartsWith('-') } |
+                        ForEach-Object { $_.Substring(1) }) -join [char]10) + [char]10
+                    $new = (@($hunk | Where-Object { $_.StartsWith(' ') -or $_.StartsWith('+') } |
+                        ForEach-Object { $_.Substring(1) }) -join [char]10) + [char]10
+                    if (!$text.Contains($old) -or $text.IndexOf($old) -ne $text.LastIndexOf($old)) {
+                        throw "Locked hunk no longer matches exactly: $relative"
+                    }
+                    $text = $text.Replace($old,$new)
+                }
+                [IO.File]::WriteAllText($path,$text,[Text.UTF8Encoding]::new($false))
+                Identity $path
             }
-            $text = $text.Replace($old,$new)
-        }
-        [IO.File]::WriteAllText($path,$text,[Text.UTF8Encoding]::new($false))
-        return (Identity $path)
+        )
+        return $identities
     }
-    $patched = Apply-LockedPatch $patchPath 'native/d3d12.cpp'
-    if ($applyHud) { $patchedHud = Apply-LockedPatch $hudPatchPath 'frayxel/midpoint.hlsl' }
+    $patched = Apply-LockedPatch $patchPath @('native/d3d12.cpp')
+    if ($applyHud) {
+        $patchedHud = @(Apply-LockedPatch $hudPatchPath @($lock.hudPatchFiles))
+        # The active HUD patch adds kernels to the native SDK graph and its
+        # CMake bundle. Reconfigure explicitly before generating their DXIL.
+        Invoke-CMake $configure 'compat-configure.log'
+    }
     Invoke-CMake $compile 'compat.log'
     $variantBundle = Identity $bundle
     if (($applyHud -and $variantBundle.sha256 -eq $bundleIdentity.sha256) -or
@@ -168,6 +187,7 @@ try {
     if ($applyHud) {
         $manifest.hudPatch = Identity $hudPatchPath
         $manifest.patchedHud = $patchedHud
+        $manifest.buildEvidence += Identity (Join-Path $out 'compat-configure.log')
     }
     $manifest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $out 'manifest.json') -Encoding UTF8
     Write-Output (Join-Path $out 'manifest.json')
