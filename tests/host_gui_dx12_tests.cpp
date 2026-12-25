@@ -13,6 +13,7 @@
 #define NR_NEXUS_TEMPORAL_DXGI_TEST_DIRECT 1
 #include "../host_gui_dx12.hpp"
 #include "../temporal_dxgi.hpp"
+#include "../hdr/pass.hpp"
 #include "d3d12_test_gpu.hpp"
 
 namespace {
@@ -345,6 +346,7 @@ void CheckVideoFrontendDelivery(d3d12_test::Gpu& gpu, dxgi::CreateFrontendDx12 c
 }
 
 #include "hdr_frontend12_cases.hpp"
+#include "native_sl_hdr_frontend_cases.hpp"
 
 void CheckBgraFrontendDelivery() {
   using d3d12_test::Check;
@@ -429,6 +431,7 @@ void CheckBgraFrontendDelivery() {
           .context = &delivery}};
   CheckHdrFrontendDelivery(gpu, create, false);
   CheckHdrFrontendDelivery(gpu, create, true);
+  CheckNativeSlHdrFrontend(gpu);
   ComPtr<IDXGISwapChain4> frontend;
   void* owner = nullptr;
   Check(NexusTemporalCreateFrontendDx12(&create, &owner, &frontend) == backend::WindowResult::READY, "BGRA GUI frontend");

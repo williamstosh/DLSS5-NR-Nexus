@@ -5213,7 +5213,65 @@ inline HRESULT CreateIndependentDxgiRoute(
             return decline(Startup::MISSING_COMPONENTS);
           }
         }
-        // The physical output, Reflex and frame tokens remain the game's.
+        // Keep original game Streamline in charge of generation, Reflex and
+        // pacing. HDR is a transport after its SDR output, not a new FG owner.
+        Microsoft::WRL::ComPtr<ID3D12Device> native_device;
+        const bool native_queue = use_hdr && (!independent || game_mfg_route) && queue && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT
+            && SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&native_device))) && native_device->GetNodeCount() == 1;
+        const bool transport_supported = module->create_frontend12
+            && GetProcAddress(module->image, temporal_dxgi::SUPPORTS_NATIVE_SL_HDR_TRANSPORT);
+        if (temporal_dxgi::native_sl_hdr::Eligible(use_hdr, true, independent, game_mfg_route,
+            request->hwnd_factory, request->description->Format, request->description->SampleDesc.Count,
+            native_queue, transport_supported)) {
+          auto enhancement = hdr_output::MakeOutput(queue.Get(), sr::Api::DX12, request->window,
+              request->description->Format, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+              hdr::OutputPolicy::PQ_REQUIRED, request->restrict_output, true);
+          if (enhancement) {
+            auto native_functions = video::kDirectWindowFunctions;
+            native_functions.create = +[](const CreateWindowDx12* info, void** configured, IDXGISwapChain4** chain) noexcept {
+              if (!info || info->observer_context || !configured || !chain) return WindowResult::INVALID_INPUT;
+              // Preserve the normal real format-rejection path, but never
+              // install a DirectWindow pacing hint for the original game owner.
+              video::DirectSubmission creation;
+              creation.hdr_upgrade = true;
+              auto request = *info;
+              request.observer_context = &creation;
+              const auto result = video::kDirectWindowFunctions.create(&request, configured, chain);
+              if (result != WindowResult::READY) return result;
+              static_cast<video::DirectWindow*>(*configured)->output = nullptr;
+              const auto version = temporal_dxgi::NATIVE_SL_HDR_TRANSPORT_VERSION;
+              if (!*chain || FAILED((*chain)->SetPrivateData(temporal_dxgi::NATIVE_SL_HDR_TRANSPORT, sizeof(version), &version))) {
+                if (*chain) std::exchange(*chain, nullptr)->Release();
+                video::kDirectWindowFunctions.destroy(std::exchange(*configured, nullptr));
+                return WindowResult::FAILED;
+              }
+              return result;
+            };
+            temporal_dxgi::CreateFrontendDx12 create{
+                .abi_version = HDR_FRONTEND_ABI_VERSION,
+                .window = {.queue = queue.Get(), .factory = request->factory, .window = request->window,
+                    .description = request->description, .fullscreen = request->fullscreen},
+                .functions = native_functions, .callbacks = {}, .hdr = enhancement.Get()};
+            void* configured = nullptr;
+            const auto result = module->create_frontend12(&create, &configured, output);
+            if (result == WindowResult::READY && *output) {
+              if (!temporal_dxgi::RecordUnwrappedStartup(*output, {.outcome = Startup::GAME_DLSS_MFG, .engine = engine})) {
+                std::exchange(*output, nullptr)->Release();
+                return E_FAIL;
+              }
+              if (module->retain_frontend_module) module->retain_frontend_module();
+              report("native_sl_hdr_transport_attached");
+              return S_OK;
+            }
+            // A real format exclusion leaves the original game owner untouched.
+            // Other creation/device failures must not masquerade as a success.
+            if (!HdrCreationRefused(result) || configured || *output) {
+              if (*output) std::exchange(*output, nullptr)->Release();
+              report("native_sl_hdr_transport_failed");
+              return E_FAIL;
+            }
+          }
+        }
         return decline(Startup::GAME_DLSS_MFG);
       }
       // DLSS-G input and generation share the game's Streamline session.
