@@ -20,6 +20,8 @@ struct NativeWsiDevice {
   HMODULE sr_observed_since_creation = nullptr;
   bool sr_worker_available = false;
   bool maintenance5_enabled = false;
+  bool present_wait2_covered = false;
+  std::atomic_bool present_wait2_failed{false};
   bool native_depth_layout_observed = false;
   std::once_flag core_timeline_validation;
   bool core_timeline_proven = false;
@@ -30,15 +32,15 @@ struct NativeWsiDevice {
     return sr_retiring.load(std::memory_order_acquire) || sr_handoff.load(std::memory_order_acquire);
   }
 
-  bool SupportsDxgi() const noexcept {
+  bool SupportsDxgi(bool allow_wait2 = false, bool nonexclusive = false) const noexcept {
     if (!dispatch.acquire || !dispatch.get_images || !dispatch.destroy_swapchain || !dispatch.present
         || !dispatch.submit || !dispatch.acquire_queue || !dispatch.game_queue
         || !(dispatch.game_queue_flags & VK_QUEUE_GRAPHICS_BIT)) return false;
     // Operations such as waiting for a presentation ID require an ICD display queue.
     for (const auto& ext : dispatch.enabled_extensions) {
-      if (ext == "VK_KHR_present_wait" || ext == "VK_KHR_present_wait2" || ext == "VK_GOOGLE_display_timing"
+      if (ext == "VK_KHR_present_wait" || (ext == "VK_KHR_present_wait2" && !allow_wait2) || ext == "VK_GOOGLE_display_timing"
           || ext == "VK_KHR_shared_presentable_image" || ext == "VK_EXT_swapchain_maintenance1"
-          || ext == "VK_KHR_swapchain_maintenance1" || ext == "VK_EXT_full_screen_exclusive") return false;
+          || ext == "VK_KHR_swapchain_maintenance1" || (ext == "VK_EXT_full_screen_exclusive" && !nonexclusive)) return false;
     }
     return true;
   }
@@ -695,6 +697,17 @@ inline void VKAPI_CALL HookedNativeDestroyDevice(VkDevice device, const VkAlloca
 
 // Function-body slots preserve cached application/host pointers and give
 // unowned calls the correct driver trampoline even with multiple ICDs.
+template <size_t Slot>
+inline VkResult VKAPI_CALL HookedNativeWaitForPresent2(VkDevice device, VkSwapchainKHR swapchain,
+                                                      const VkPresentWait2InfoKHR* info) {
+  const auto original = UnownedNativeEntry<PFN_vkWaitForPresent2KHR>("vkWaitForPresent2KHR", Slot);
+  VkResult result = VK_SUCCESS;
+  if (InvokeTemporalVulkanService([&](const auto& services) {
+        return services.wait_present2 && services.wait_present2(services.context, device, swapchain, info, &result);
+      })) return result;
+  return original ? original(device, swapchain, info) : VK_ERROR_EXTENSION_NOT_PRESENT;
+}
+
 template <size_t... Slots>
 inline void* NativeWsiCallback(const char* name, size_t slot, std::index_sequence<Slots...>) {
   if (slot >= MAX_NATIVE_WSI_IMPLEMENTATIONS) return nullptr;
@@ -728,6 +741,10 @@ inline void* NativeWsiCallback(const char* name, size_t slot, std::index_sequenc
   }
   if (std::strcmp(name, "vkAcquireNextImage2KHR") == 0) {
     const void* entries[]{reinterpret_cast<const void*>(&HookedNativeAcquire2<Slots>)...};
+    return const_cast<void*>(entries[slot]);
+  }
+  if (std::strcmp(name, "vkWaitForPresent2KHR") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeWaitForPresent2<Slots>)...};
     return const_cast<void*>(entries[slot]);
   }
   if (std::strcmp(name, "vkQueuePresentKHR") == 0) {

@@ -96,7 +96,7 @@ class VulkanMfg {
   };
 
   VulkanMfg(const Device& device, const std::shared_ptr<NativeWsiDevice>& owner)
-      : interop_(device, UnwrapPresentInteropDevice), acquire_queue_mutex_(owner, &owner->acquire_queue_mutex) {}
+      : interop_(device, UnwrapPresentInteropDevice), acquire_queue_mutex_(owner, &owner->acquire_queue_mutex), owner_(owner) {}
 
   ~VulkanMfg() {
     Retire();
@@ -179,11 +179,17 @@ class VulkanMfg {
     return delivery_;
   }
 
-  static bool Supported(const VkSwapchainCreateInfoKHR& info, const NativeWsiDevice& owner) {
-    return info.imageArrayLayers == 1 && !(info.flags & ~VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)
+  static bool Supported(const VkSwapchainCreateInfoKHR& info, const NativeWsiDevice& owner, VulkanOutput request) {
+    const bool waits = (info.flags & VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR) != 0;
+    const bool direct = request.hdr && !request.fg;
+    const bool wait_supported = !waits || (direct && owner.present_wait2_covered && !owner.present_wait2_failed.load());
+    return info.imageArrayLayers == 1 && temporal::vulkan::DirectHdrWindowFlags(info)
+        && (!(info.flags & VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR) || direct) && wait_supported
         && info.imageExtent.width && info.imageExtent.height && info.preTransform == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
-        && info.imageSharingMode == VK_SHARING_MODE_EXCLUSIVE && owner.SupportsDxgi();
+        && info.imageSharingMode == VK_SHARING_MODE_EXCLUSIVE && owner.SupportsDxgi(wait_supported, true);
   }
+
+  std::shared_ptr<temporal::vulkan::DirectPresentWait> PresentWait() const noexcept { return present_wait_; }
 
   Startup Create(const VkSwapchainCreateInfoKHR& info, const temporal_backend::client::Module& module, HWND window,
                  VulkanOutput request) {
@@ -406,6 +412,11 @@ class VulkanMfg {
     vfg_ = streamline.writer;
     if (vfg_) { installed_model_ = ui::independent_fg_panel::kDlssMfgVfgModel; }
     if ((hdr || scrgb) && FAILED(frontend_->SetColorSpace1(color_space))) return Startup::UNSUPPORTED;
+    if ((info.flags & VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR) != 0) {
+      if (!output_.hdr || output_.fg) return Startup::UNSUPPORTED;
+      present_wait_ = std::make_shared<temporal::vulkan::DirectPresentWait>(
+          frontend_.Get(), std::shared_ptr<std::atomic_bool>(owner_, &owner_->present_wait2_failed));
+    }
     return Startup::UNKNOWN;
   }
 
@@ -449,6 +460,7 @@ class VulkanMfg {
   }
 
   void Retire() noexcept {
+    if (present_wait_) present_wait_->Retire();
     if (!frontend_) return;
     {
       // The old WSI identity survives replacement until vkDestroySwapchainKHR.
@@ -622,6 +634,10 @@ class VulkanMfg {
     const auto hr = frontend_->Present(sync_, 0);
     // VFG queues the base for a separate writer. Intake is not a physical flip.
     frame.base_accepted = hr == S_OK;
+    if (frame.base_accepted && present_wait_) {
+      const auto recorded = present_wait_->Record(temporal::vulkan::DirectPresentId(request));
+      if (recorded != VK_SUCCESS) return recorded;
+    }
     if (frame.base_accepted && !vfg_) {
       UINT count{};
       const bool measured = fsr_start_ && SUCCEEDED(frontend_->GetLastPresentCount(&count));
@@ -873,6 +889,8 @@ class VulkanMfg {
 
   Interop interop_;
   std::shared_ptr<std::mutex> acquire_queue_mutex_;
+  std::shared_ptr<NativeWsiDevice> owner_;
+  std::shared_ptr<temporal::vulkan::DirectPresentWait> present_wait_;
   VulkanOutput output_;
   uint64_t fsr_generation_ = 0, fsr_scheduled_ = 0;
   std::optional<UINT> fsr_start_;

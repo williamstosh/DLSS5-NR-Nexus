@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "../temporal/vk_device.hpp"
+#include "../temporal/vk_present_wait.hpp"
 #include "../temporal/vk_interop.hpp"
 #include "../temporal/vk_native_depth_layout.hpp"
 #include "../temporal/vk_native_render_pass_depth.hpp"
@@ -99,6 +100,45 @@ void CheckNativeDepthBarrierLifetime() {
   state.ObserveImageBarrier(sync2);
   if (state.ended.image) throw std::runtime_error("Transition retained stale native depth");
 }
+void CheckDirectPresentWait() {
+  namespace vk = renodx::addons::dlss5::temporal::vulkan;
+  const auto check = [](bool value, const char* reason) {
+    if (!value) throw std::runtime_error(reason);
+  };
+  vk::PresentWaitLedger ledger;
+  check(ledger.Record(14, 7) && !ledger.Complete(14), "accepted Present does not complete a display wait");
+  ledger.Observe(6);
+  check(!ledger.Complete(14), "older physical presentation cannot complete a newer ID");
+  check(ledger.Record(15, 8) && ledger.Record(0, 9), "IDless Present preserves physical sequence");
+  ledger.Observe(9);
+  check(ledger.Complete(14) && ledger.Complete(15) && ledger.Completed().present == 9,
+        "actual later physical presentation completes earlier replaced images");
+  check(!ledger.Record(16, 9), "the same physical ID cannot represent another base frame");
+  vk::PresentWaitLedger wrapped;
+  check(wrapped.Record(1, UINT32_MAX) && wrapped.Record(2, 0), "DXGI count wrap");
+  wrapped.Observe(UINT32_MAX - 1);
+  check(!wrapped.Complete(1), "count preceding wrap is not a completion");
+  wrapped.Observe(0);
+  check(wrapped.Complete(2), "later count across wrap completes actual IDs");
+  VkSwapchainCreateInfoKHR info{.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+      .flags = VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR
+           | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR};
+  check(vk::DirectHdrWindowFlags(info), "direct HDR admits mutable ID2/wait2 with tracked physical waits");
+  const VkSurfaceFullScreenExclusiveInfoEXT controlled{.sType = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT,
+      .fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT};
+  info.pNext = &controlled;
+  check(!vk::DirectHdrWindowFlags(info), "application-controlled fullscreen cannot be represented by direct windowed DXGI");
+  info.pNext = nullptr;
+  info.flags |= VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR;
+  check(!vk::DirectHdrWindowFlags(info), "protected swapchains remain native");
+  const uint64_t ids[] = {55, 66};
+  VkPresentId2KHR tag{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, .swapchainCount = 1, .pPresentIds = ids};
+  VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = &tag, .swapchainCount = 1};
+  check(vk::DirectPresentId(present) == 55, "read exact matched presentation ID");
+  present.swapchainCount = 2;
+  check(vk::DirectPresentId(present) == 0, "unpartitioned swapchain group cannot borrow another ID");
+  std::cout << "PASS CPU direct Vulkan ID2 physical presentation ledger and admission\n";
+}
 constexpr D3D12_SUBRESOURCE_FOOTPRINT kD24Plane{DXGI_FORMAT_R32_TYPELESS, 7, 2, 1, 512};
 constexpr NativeGuidePlane kD24Input{.format = DXGI_FORMAT_R24G8_TYPELESS, .extent = {7, 2}, .row_bytes = 512};
 static_assert(NativeGuideTransferMatches(kD24Plane, DXGI_FORMAT_R24G8_TYPELESS, kD24Input));
@@ -115,6 +155,7 @@ int wmain(int argument_count, wchar_t** arguments) {
   };
   try {
     CheckNativeDepthBarrierLifetime();
+    CheckDirectPresentWait();
     HMODULE loader = LoadLibraryW(L"vulkan-1.dll");
     require(loader != nullptr, "Vulkan loader unavailable");
     const auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr"));

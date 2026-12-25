@@ -994,7 +994,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
     } else if (window->module != nullptr && output.dxgi) {
       const auto hwnd = SurfaceHwnd(device->instance, info->surface);
       startup = Startup::UNSUPPORTED;
-      if (owner && hwnd && VulkanMfg::Supported(adjusted, *owner)) {
+      if (owner && hwnd && VulkanMfg::Supported(adjusted, *owner, output)) {
         try {
           auto candidate = std::make_unique<VulkanMfg>(*device, owner);
           startup = candidate->Create(adjusted, *window->module, hwnd, output);
@@ -2324,6 +2324,25 @@ inline const vulkan_backend::Services PRESENT_SERVICES{
           }
         }
         owner->dispatch.set_hdr(device, 1, swapchains + i, metadata + i);
+      }
+      return true;
+    },
+    .wait_present2 = [](void*, VkDevice device, VkSwapchainKHR swapchain, const VkPresentWait2InfoKHR* info,
+                        VkResult* result) noexcept {
+      const auto window = PresentWindowFor(device, swapchain);
+      if (!window) return false;
+      std::shared_ptr<temporal::vulkan::DirectPresentWait> wait;
+      {
+        std::shared_lock calls(window->calls);
+        if (!window->mfg) return false;
+        wait = window->mfg->PresentWait();
+      }
+      if (!wait) return false;
+      *result = (info && info->pNext == nullptr) ? wait->Wait(info->presentId, info->timeout) : VK_ERROR_INITIALIZATION_FAILED;
+      if (*result == VK_SUCCESS) {
+        if (const auto receipt = wait->FirstWaitReceipt()) GuardHook([&] {
+          Log(reshade::log::level::info, std::format("Vulkan direct present wait: id={} physical_present_count={}", receipt->id, receipt->present));
+        });
       }
       return true;
     }};

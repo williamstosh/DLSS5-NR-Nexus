@@ -112,6 +112,7 @@ struct Services {
   bool (*acquire2)(void*, VkDevice, const VkAcquireNextImageInfoKHR*, uint32_t*, VkResult*) noexcept = nullptr;
   bool (*present)(void*, VkQueue, const VkPresentInfoKHR*, VkResult*) noexcept = nullptr;
   bool (*hdr)(void*, VkDevice, uint32_t, const VkSwapchainKHR*, const VkHdrMetadataEXT*) noexcept = nullptr;
+  bool (*wait_present2)(void*, VkDevice, VkSwapchainKHR, const VkPresentWait2InfoKHR*, VkResult*) noexcept = nullptr;
 };
 
 }  // namespace renodx::addons::dlss5::temporal_backend::vulkan

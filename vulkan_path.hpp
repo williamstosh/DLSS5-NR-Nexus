@@ -42,6 +42,7 @@
 #include <vulkan/vk_layer.h>
 #include "../../utils/directx.hpp"
 #include "temporal/vk_device.hpp"
+#include "temporal/vk_present_wait.hpp"
 #include "temporal/vk_borrowed_primary.hpp"
 #include "temporal/vk_completion.hpp"
 #include "temporal_vulkan_api.hpp"
@@ -918,6 +919,10 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
     owner->other.emplace(name, reinterpret_cast<PFN_vkVoidFunction>(hook(name)));
   }
   dispatch.present = reinterpret_cast<PFN_vkQueuePresentKHR>(hook("vkQueuePresentKHR", true));
+  if (const auto entry = device_proc(*out, "vkWaitForPresent2KHR")) {
+    owner->other.emplace("vkWaitForPresent2KHR", reinterpret_cast<PFN_vkVoidFunction>(InstallNativeWsiEntry(
+        "vkWaitForPresent2KHR", reinterpret_cast<void*>(entry), &owner->present_wait2_covered)));
+  }
   dispatch.set_hdr = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(hook("vkSetHdrMetadataEXT"));
   dispatch.get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(hook("vkGetDeviceQueue"));
   dispatch.get_queue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(hook("vkGetDeviceQueue2"));
