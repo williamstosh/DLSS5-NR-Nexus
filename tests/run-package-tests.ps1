@@ -19,6 +19,7 @@ $taskBinary = (Resolve-Path -LiteralPath $BinaryPath).Path
 $taskHost = (Resolve-Path -LiteralPath $HostRoot).Path
 $taskVersion = & (Join-Path $taskRoot 'tools/check-version.ps1') -BinaryPath $taskBinary
 $taskTemporalLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/temporal-lock.json') -Raw | ConvertFrom-Json
+$taskTemporalRuntimes = @($taskTemporalLock.redistributables) + @($taskTemporalLock.depth.runtime_files | Where-Object package -clike '*.dll')
 $taskReShadeNotices = Get-Content -LiteralPath (Join-Path $taskRoot 'host/reshade-notices.lock.json') -Raw | ConvertFrom-Json
 $taskCompanionName = 'NR-Nexus/nexus-temporal.dll'
 $taskCompanionPath = Join-Path (Split-Path $taskBinary -Parent) $taskCompanionName
@@ -31,6 +32,9 @@ $taskFrayxelDll = 'NR-Nexus/frayxel/frayxel_d3d12.dll'
 $taskFrayxelReceipt = 'frayxel-build.json'
 $taskFrayxelIdentity = Read-FrayxelBuildIdentity $taskRoot (Join-Path (Split-Path -Parent $taskBinary) $taskFrayxelDll) (Join-Path (Split-Path -Parent $taskBinary) $taskFrayxelReceipt)
 $taskFrayxelLicense = 'NR-Nexus/frayxel/LICENSE'
+. (Join-Path $taskRoot 'tools/vfg-portable-package.ps1')
+$taskVfgWorker = Read-VfgPortableBuildIdentity $taskRoot (Split-Path -Parent $taskBinary)
+$taskVfgWorkerPaths = @($taskVfgWorker.files | ForEach-Object { "NR-Nexus/vfg-portable/$($_.path)" })
 $taskMonitorExePath = Join-Path (Split-Path $taskBinary -Parent) $taskMonitorExe
 # 仅在新项目的隔离输出下生成测试夹具；不替换真实输入或安装环境。
 . (Join-Path $PSScriptRoot 'test-support.ps1')
@@ -160,6 +164,9 @@ if ($RhiCore) {
     Assert-Test (-not (Compare-Object $taskMaxineCache @($taskMaxine.path) -CaseSensitive) -and
         $taskManifest.sources.maxine.archiveSha256 -ceq $taskVfgLock.wheel.sha256) 'Maxine cache changed while adding TrueHDR.'
     Assert-Test (-not ($taskManifest.files | Where-Object { $_.destination -clike 'NR-Nexus/licenses/*' -and $_.PSObject.Properties['source'] })) 'RHI license documents must ship in Core.'
+    $expectedWorkerCore = @($taskVfgWorkerPaths) + @('NR-Nexus/onnxruntime.dll','NR-Nexus/DirectML.dll')
+    $workerCore = @($taskManifest.files | Where-Object { $_.path -cin $expectedWorkerCore -and -not $_.PSObject.Properties['source'] })
+    Assert-Test (-not (Compare-Object $expectedWorkerCore @($workerCore.path) -CaseSensitive)) 'VFG worker, corresponding source and shared DirectML/ORT runtimes must travel in RHI Core.'
     $taskPassed++
     Assert-Test (-not $taskResult.LatestCore -and -not $taskResult.LatestCoreError) 'Isolated package touched the fixed local Core directory.'
     & (Join-Path $PSScriptRoot 'run-local-core-tests.ps1') -ManifestPath $taskResult.RhiAssets.ManifestPath -OutputDirectory (Join-Path $taskOutput 'local-core-tests')
@@ -180,9 +187,9 @@ try {
     $taskExpected += @('Vulkan/Compatibility.ini')
     $taskExpected += @('Vulkan/ReShade64.json','Vulkan/PAYLOAD.json') + @($taskVulkanEntries | ForEach-Object { "Vulkan/$_" })
     $taskExpected += @($taskReShadeNotices.notices | ForEach-Object { "licenses/ReShade/Runtime/$($_.name)" })
-    $taskExpected += @($taskTemporalLock.redistributables | ForEach-Object package)
+    $taskExpected += @($taskTemporalRuntimes | ForEach-Object package)
     $taskExpected += @($taskTemporalLock.licenses | ForEach-Object package)
-    $taskExpected += @($taskFrayxelDll, $taskFrayxelLicense)
+    $taskExpected += @($taskFrayxelDll, $taskFrayxelLicense) + $taskVfgWorkerPaths
     $taskExpected += @($taskXeFgExpected.Keys)
     $taskExpected += @($taskVfgExpected.Keys)
     if ($taskVfgLock) { $taskExpected += 'NR-Nexus/licenses/temporal/NVIDIA-VFG/Notice.txt' }
@@ -195,8 +202,8 @@ try {
         $taskEffectText -cmatch '>\s*\{\s*\}\s*$' -and
         $taskEffectText -cnotmatch '(?m)#\s*include|^\s*pass\b') 'Invalid Present NR ordering marker.'
     $taskBinaries = @($taskNames | Where-Object { $_ -match '(?i)\.(addon64|dll|exe|pdb|lib|exp|ini|bin|fatbin|onnx|safetensors)$' })
-    $taskExpectedBinaries = @('Vulkan/Compatibility.ini', 'renodx-dlss5.addon64', 'dxgi.dll', 'NR-Nexus/nvngx_dlssnr.dll', $taskCompanionName, $taskMonitorExe) + @($taskTemporalLock.redistributables | ForEach-Object package)
-    $taskExpectedBinaries += $taskFrayxelDll
+    $taskExpectedBinaries = @('Vulkan/Compatibility.ini', 'renodx-dlss5.addon64', 'dxgi.dll', 'NR-Nexus/nvngx_dlssnr.dll', $taskCompanionName, $taskMonitorExe) + @($taskTemporalRuntimes | ForEach-Object package)
+    $taskExpectedBinaries += @($taskFrayxelDll, 'NR-Nexus/vfg-portable/nexus-vfg-worker.exe')
     $taskExpectedBinaries += @($taskXeFgExpected.Keys | Where-Object { $_ -cmatch '\.(dll|fatbin)$' })
     $taskExpectedBinaries += @($taskVfgExpected.Keys | Where-Object { $_ -clike '*.dll' })
     Assert-Test ($taskBinaries.Count -eq $taskExpectedBinaries.Count -and
@@ -238,12 +245,12 @@ try {
         $taskReShadeReceipt.vulkanManifest.path -ceq 'Vulkan/ReShade64.json' -and
         $taskManifest.layer.name -ceq 'VK_LAYER_reshade' -and
         $taskManifest.layer.library_path -ceq '.\ReShade64.dll') 'Invalid Vulkan layer provenance or relative DLL path.'
-    $taskDa2Files = @($taskNames | Where-Object { $_ -match '(?i)\.onnx$|(^|/)(DirectML|onnxruntime(?:_providers_shared)?)\.dll$' })
-    Assert-Test ($taskDa2Files.Count -eq 0) 'The ZIP contains a DA2 graph or runtime.'
-    foreach ($taskPrivateDll in @('nvngx_dlss.dll', 'nvngx_dlssnr.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'WinPixEventRuntime.dll')) {
+    $taskDa2Files = @($taskNames | Where-Object { $_ -match '(?i)\.onnx$|(^|/)onnxruntime_providers_shared\.dll$' })
+    Assert-Test ($taskDa2Files.Count -eq 0) 'The ZIP contains a DA2 graph or unnecessary separate ORT provider.'
+    foreach ($taskPrivateDll in @('nvngx_dlss.dll', 'nvngx_dlssnr.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'WinPixEventRuntime.dll', 'onnxruntime.dll', 'DirectML.dll')) {
         Assert-Test ($taskNames -ccontains "NR-Nexus/$taskPrivateDll" -and $taskNames -notcontains $taskPrivateDll) "Temporal dependency must stay out of the game root: $taskPrivateDll"
     }
-    foreach ($taskTemporalInput in @($taskTemporalLock.redistributables) + @($taskTemporalLock.licenses)) {
+    foreach ($taskTemporalInput in @($taskTemporalRuntimes) + @($taskTemporalLock.licenses)) {
         $taskInputStream = $taskZip.GetEntry($taskTemporalInput.package).Open()
         $taskHasher = [Security.Cryptography.SHA256]::Create()
         try { $taskHash = [Convert]::ToHexString($taskHasher.ComputeHash($taskInputStream)) }
@@ -276,6 +283,14 @@ try {
         $inputStream = $taskZip.GetEntry($entry.Key).Open()
         try { $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($inputStream)) } finally { $inputStream.Dispose() }
         Assert-Test ($hash -ceq $entry.Value) "Unexpected Frayxel asset: $($entry.Key)"
+    }
+    Assert-Test ($taskTemporalSummary.VfgPerformanceWorker.revision -ceq $taskVfgWorker.revision -and
+        $taskTemporalSummary.VfgPerformanceWorker.sourceLockSha256 -ceq $taskVfgWorker.sourceLockSha256) 'VFG Performance worker source metadata mismatch.'
+    foreach ($row in $taskVfgWorker.files) {
+        $entry = "NR-Nexus/vfg-portable/$($row.path)"
+        $stream = $taskZip.GetEntry($entry).Open()
+        try { $hash = (Get-FileHash -InputStream $stream).Hash } finally { $stream.Dispose() }
+        Assert-Test ($hash -ieq $row.sha256) "VFG Performance worker asset identity mismatch: $entry"
     }
     $taskMonitorSummary = $taskTemporalSummary.PresentMon
     Assert-Test ($taskMonitorSummary.Version -ceq $taskMonitorLock.version -and
@@ -491,7 +506,7 @@ $taskMonitorFixture = Join-Path $taskOutput 'monitor-candidate'
 [void][IO.Directory]::CreateDirectory($taskMonitorFixture)
 $taskMonitorFixtureBinary = Join-Path $taskMonitorFixture 'renodx-dlss5.addon64'
 $taskCandidateDirectory = Split-Path $taskBinary -Parent
-foreach ($taskInput in @('renodx-dlss5.addon64', $taskCompanionName, $taskFrayxelDll, $taskFrayxelLicense) + @($taskTemporalLock.redistributables | ForEach-Object package)) {
+foreach ($taskInput in @('renodx-dlss5.addon64', $taskCompanionName, $taskFrayxelDll, $taskFrayxelLicense) + @($taskTemporalRuntimes | ForEach-Object package)) {
     Add-TestReadOnlyInputLink -Directory $taskOutput -Source (Join-Path $taskCandidateDirectory $taskInput) -Destination (Join-Path $taskMonitorFixture $taskInput)
 }
 $taskNegative.BinaryPath = $taskMonitorFixtureBinary

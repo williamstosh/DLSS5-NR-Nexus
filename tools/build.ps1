@@ -126,6 +126,20 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Frayxel provenance deployment failed.' }
         . (Join-Path $PSScriptRoot 'frayxel-build-identity.ps1')
         $null = Read-FrayxelBuildIdentity $taskRoot (Join-Path $taskFrayxelDir 'frayxel_d3d12.dll') $taskFrayxelReceipt
+        # Both ordinary and DEV builds ship the same standalone performance worker.
+        # Its SDK inputs are already prepared by setup-temporal; deploy only the
+        # two shared private runtimes and leave the research DA2 graph behind.
+        $taskTemporalLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/temporal-lock.json') -Raw | ConvertFrom-Json
+        foreach ($taskRuntime in @($taskTemporalLock.depth.runtime_files | Where-Object package -clike '*.dll')) {
+            $taskRuntimeSource = Join-Path $taskRoot ".local/temporal/$($taskRuntime.source)"
+            if (-not (Test-Path -LiteralPath $taskRuntimeSource -PathType Leaf) -or (Get-FileHash -LiteralPath $taskRuntimeSource).Hash -ine $taskRuntime.sha256) {
+                throw "Missing or changed VFG Performance runtime: $($taskRuntime.source). Run setup-temporal.ps1."
+            }
+            & $taskCmake -E copy_if_different $taskRuntimeSource (Join-Path $taskBuild "$Configuration/$($taskRuntime.package)")
+            if ($LASTEXITCODE -ne 0) { throw "VFG Performance runtime deployment failed: $($taskRuntime.package)" }
+        }
+        . (Join-Path $PSScriptRoot 'vfg-portable-package.ps1')
+        Install-VfgPortableBuild $taskRoot $taskTools (Join-Path $taskBuild $Configuration) (Join-Path $taskBuild 'vfg-portable-worker')
         # The optional VFX wheel may be prepared after an otherwise up-to-date build.
         $taskVfxLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/nvidia-vfg-lock.json') -Raw | ConvertFrom-Json
         foreach ($taskFeature in @($taskVfxLock.videoSuperResolution, $taskVfxLock.trueHdr)) {

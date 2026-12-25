@@ -42,11 +42,12 @@ if ($ngxHeaders.Count -ne 1 -or $ngxHeaders[0].commit -cne $lock.nvidia_ngx.comm
     throw 'The NVIDIA NGX link libraries and host SDK headers must use the same pinned source.'
 }
 $sdks = @($lock.fidelityfx, $lock.intel_xess, $lock.nvidia_ngx, $lock.dlss_sr)
-$runtimeInputs = @($lock.redistributables)
-$researchPackages = @()
+# VFG Performance uses the same pinned DirectML/ORT pair as the research
+# inputs. Only the DA2 model remains opt-in; keep one copy of each runtime.
+$runtimeInputs = @($lock.redistributables) + @($lock.depth.runtime_files | Where-Object package -clike '*.dll')
+$researchPackages = @($lock.depth.packages)
 if ($IncludeDa2ResearchInputs) {
-    $runtimeInputs += @($lock.depth.runtime_files)
-    $researchPackages = @($lock.depth.packages)
+    $runtimeInputs += @($lock.depth.runtime_files | Where-Object package -clike '*.onnx')
 }
 
 function Test-InputHash {

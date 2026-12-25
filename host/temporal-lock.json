@@ -4732,6 +4732,31 @@
   },
   "licenses": [
     {
+      "source": "third_party/temporal/ONNXRuntime/LICENSE",
+      "package": "licenses/temporal/ONNXRuntime/LICENSE",
+      "sha256": "C250D6278F0B47A6439FB7592B08B58A55EB9F535AA49A1DB63211C3F982B674"
+    },
+    {
+      "source": "third_party/temporal/ONNXRuntime/ThirdPartyNotices.txt",
+      "package": "licenses/temporal/ONNXRuntime/ThirdPartyNotices.txt",
+      "sha256": "FB0AF774B4D7CFFC5B9D046F2AAEADE2F37DF2F80ABF8033C95DFFFCC77A8866"
+    },
+    {
+      "source": "third_party/temporal/DirectML/LICENSE-CODE.txt",
+      "package": "licenses/temporal/DirectML/LICENSE-CODE.txt",
+      "sha256": "903DF5512F7D02609FED0C780A9B704F5A3EEB6E4D84EBE42A29845C81899A3C"
+    },
+    {
+      "source": "third_party/temporal/DirectML/LICENSE.txt",
+      "package": "licenses/temporal/DirectML/LICENSE.txt",
+      "sha256": "A05138E3A085FF60A44881EEDFA58DCCB03ECC1D7B1F6AE888418E8C2FEC4B8D"
+    },
+    {
+      "source": "third_party/temporal/DirectML/ThirdPartyNotices.txt",
+      "package": "licenses/temporal/DirectML/ThirdPartyNotices.txt",
+      "sha256": "2C95795C13FF48A58B6ED916F37901C23D964B5D9D601AF422F17AD2172E7950"
+    },
+    {
       "source": "third_party/temporal/NVIDIA-DLSS-SR/LICENSE.txt",
       "package": "licenses/temporal/NVIDIA-DLSS-SR/LICENSE.txt",
       "sha256": "D4216E39EBEF5F9B50A6712EBB37BEEB5379862A67733A9999C651F21592AAF0"

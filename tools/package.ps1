@@ -116,7 +116,8 @@ $taskFiles[$taskCompanionName] = [IO.File]::ReadAllBytes($taskCompanion)
 if ($taskFiles[$taskCompanionName].Length -lt 64 -or [BitConverter]::ToUInt16($taskFiles[$taskCompanionName], 0) -ne 0x5a4d) {
     throw 'Temporal companion is not a PE DLL.'
 }
-foreach ($taskTemporalInput in $taskTemporalLock.redistributables) {
+$taskTemporalRuntimes = @($taskTemporalLock.redistributables) + @($taskTemporalLock.depth.runtime_files | Where-Object package -clike '*.dll')
+foreach ($taskTemporalInput in $taskTemporalRuntimes) {
     if ($taskTemporalInput.package -cnotmatch '^NR-Nexus/[a-zA-Z0-9_.-]+\.dll$') {
         throw "Invalid private runtime destination: $($taskTemporalInput.package)"
     }
@@ -143,7 +144,7 @@ $taskTemporalSummary = [ordered]@{
     DlssSR = [ordered]@{Version = $taskTemporalLock.dlss_sr.version; Commit = $taskTemporalLock.dlss_sr.commit}
     Depth = [ordered]@{Missing = 'fixed-plane'; ModelBundled = $false}
     VisualCRuntime = $taskTemporalLock.msvc.version
-    Inputs = @($taskTemporalLock.redistributables | Select-Object package, sha256)
+    Inputs = @($taskTemporalRuntimes | Select-Object package, sha256)
 }
 if ($PSBoundParameters.ContainsKey('NvidiaVfgWheelPath')) {
     $taskVfgLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/nvidia-vfg-lock.json') -Raw | ConvertFrom-Json
@@ -269,6 +270,19 @@ $taskTemporalSummary['PresentMon'] = [ordered]@{
         [ordered]@{ package = $taskMonitorLicense; sha256 = $taskMonitorLicenseHash }
     )
 }
+
+# The worker payload and its corresponding GPL source stay together in both
+# Full and Core. RHI already partitions private NR-Nexus files into Core.
+. (Join-Path $PSScriptRoot 'vfg-portable-package.ps1')
+$taskVfgWorker = Read-VfgPortableBuildIdentity $taskRoot $taskBinaryDirectory
+foreach ($row in $taskVfgWorker.files) {
+    $entry = "NR-Nexus/vfg-portable/$($row.path)"
+    $taskFiles[$entry] = [IO.File]::ReadAllBytes((Join-Path $taskBinaryDirectory $entry))
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskFiles[$entry])) -ine $row.sha256) {
+        throw "VFG worker distribution input differs: $entry"
+    }
+}
+$taskTemporalSummary['VfgPerformanceWorker'] = $taskVfgWorker
 
 $taskEffect = 'NR Nexus.fx'
 $taskEffectBytes = [IO.File]::ReadAllBytes((Join-Path $taskBinaryDirectory $taskEffect))
