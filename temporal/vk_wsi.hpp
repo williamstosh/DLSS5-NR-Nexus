@@ -709,9 +709,27 @@ inline VkResult VKAPI_CALL HookedNativeWaitForPresent2(VkDevice device, VkSwapch
   return original ? original(device, swapchain, info) : VK_ERROR_EXTENSION_NOT_PRESENT;
 }
 
+// The exact PresentWindow owner is defined after the WSI callback table.
+inline BOOL DestroyVulkanMfgWindow(decltype(&::DestroyWindow) destroy, HWND window) noexcept;
+
+template <size_t Slot>
+inline BOOL WINAPI HookedNativeDestroyWindow(HWND window) {
+  NativeWsiLease lease;
+  const auto original = UnownedNativeEntry<decltype(&::DestroyWindow)>("DestroyWindow", Slot);
+  if (!original) {
+    SetLastError(ERROR_INVALID_FUNCTION);
+    return FALSE;
+  }
+  return DestroyVulkanMfgWindow(original, window);
+}
+
 template <size_t... Slots>
 inline void* NativeWsiCallback(const char* name, size_t slot, std::index_sequence<Slots...>) {
   if (slot >= MAX_NATIVE_WSI_IMPLEMENTATIONS) return nullptr;
+  if (std::strcmp(name, "DestroyWindow") == 0) {
+    const void* entries[]{reinterpret_cast<const void*>(&HookedNativeDestroyWindow<Slots>)...};
+    return const_cast<void*>(entries[slot]);
+  }
   if (std::strcmp(name, "vkCreateDevice") == 0) {
     const void* entries[]{reinterpret_cast<const void*>(&HookedNextCreateDevice<Slots>)...};
     return const_cast<void*>(entries[slot]);

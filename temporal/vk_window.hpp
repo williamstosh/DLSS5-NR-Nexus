@@ -340,6 +340,7 @@ struct PresentWindow {
   SetFfxOutputLimitVk set_output_limit = nullptr;
   void* proxy = nullptr;
   VulkanMfg* mfg = nullptr;  // Borrowed from proxy, owned by sdk.destroy.
+  HWND mfg_window = nullptr;  // Immutable after publication; only the actual application HWND.
   std::unique_ptr<vulkan_backend::InteropDevice> prepared_interop;
   std::unique_ptr<vulkan_backend::Estimator> estimator;
   bool estimator_has_nr_or_fg_reader = false;
@@ -1011,6 +1012,20 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
             window->sdk = kVulkanMfgApi;
             window->mfg = candidate.release();
             window->proxy = window->mfg;
+            if (window->mfg->Output().mfg) {
+              // Some applications destroy the HWND without explicitly destroying
+              // the Vulkan swapchain. Retain the normal Win32 lifetime boundary
+              // while this device owns its private Streamline presenter.
+              bool observed = false;
+              if (const auto user32 = GetModuleHandleW(L"user32.dll"); user32 && fg::PinRuntimeCallback()) {
+                InstallNativeWsiEntry("DestroyWindow", reinterpret_cast<void*>(GetProcAddress(user32, "DestroyWindow")), &observed);
+              }
+              if (observed) {
+                window->mfg_window = hwnd;
+              } else {
+                Log(reshade::log::level::warning, "Vulkan MFG HWND retirement observer unavailable; explicit WSI destruction required");
+              }
+            }
             *swapchain = window->mfg->Identity();
             *result = VK_SUCCESS;
           }
@@ -2132,6 +2147,40 @@ inline VkResult AcquireTemporalImage(PresentWindow* window, uint64_t timeout, Vk
   return result;
 }
 
+inline BOOL DestroyVulkanMfgWindow(decltype(&::DestroyWindow) destroy, HWND hwnd) noexcept {
+  const DWORD caller_error = GetLastError();
+  DWORD process = 0;
+  const DWORD thread = GetWindowThreadProcessId(hwnd, &process);
+  const bool owned = thread && thread == GetCurrentThreadId() && process == GetCurrentProcessId()
+      && temporal_callbacks_active.load(std::memory_order_acquire) && !shutting_down.load(std::memory_order_acquire)
+      && host_present_scope == nullptr;
+  SetLastError(caller_error);
+  return temporal::vulkan::DestroyOwnedWindow(destroy, hwnd, owned, [&] {
+    std::vector<std::shared_ptr<PresentWindow>> owners;
+    std::shared_lock lock(present_windows.mutex);
+    for (const auto& [_, window] : present_windows.windows) {
+      if (window->mfg_window == hwnd) {
+        owners.push_back(window);
+      }
+    }
+    return owners;
+  }, [](const auto& owners) {
+    for (const auto& window : owners) {
+      // The render thread may be waiting on the window thread. Never wait for
+      // its call lock here; a concurrent explicit vkDestroy still owns retirement.
+      std::unique_lock calls(window->calls, std::try_to_lock);
+      if (!calls.owns_lock() || !window->mfg || !window->mfg->HasFrontend()) continue;
+      window->accepting = false;
+      window->StopAcceptedOutputSampling();
+      window->mfg->Retire();
+      // Keep application images and the hidden ICD identity alive. A later
+      // vkDestroySwapchainKHR still owns their release and is idempotent.
+      Log(reshade::log::level::info, std::format(
+          "Vulkan MFG application HWND destroyed: retired physical presenter, source={}", window->source_seq));
+    }
+  });
+}
+
 inline const vulkan_backend::Services PRESENT_SERVICES{
     .device_destroyed = [](void*, VkDevice device) noexcept {
       MarkNativeDlaaRetiring(device);
@@ -2169,7 +2218,7 @@ inline const vulkan_backend::Services PRESENT_SERVICES{
       const auto window = PresentWindowFor(device, swapchain);
       if (window == nullptr) return false;
       std::shared_lock calls(window->calls);
-      if (!window->accepting || window->proxy == nullptr) return false;
+      if (window->proxy == nullptr || (!window->accepting && !window->mfg)) return false;
       *result = window->sdk.images(window->proxy, count, images);
       return true;
     },

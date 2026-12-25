@@ -117,6 +117,7 @@ class VulkanMfg {
   bool DeviceRemoved() const noexcept { return FAILED(interop_.dx12->GetDeviceRemovedReason()); }
   std::unique_ptr<Interop> GuideDevice() const { return std::make_unique<Interop>(interop_); }
   VulkanOutput Output() const noexcept { return output_; }
+  bool HasFrontend() const noexcept { return frontend_ != nullptr; }
 
   VkSwapchainKHR Identity() const noexcept { return identity_.chain; }
   bool UsesSharedColor() const noexcept { return shared_retired_ != nullptr; }

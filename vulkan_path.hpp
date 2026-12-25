@@ -43,6 +43,7 @@
 #include "../../utils/directx.hpp"
 #include "temporal/vk_device.hpp"
 #include "temporal/vk_present_wait.hpp"
+#include "temporal/vk_window_teardown.hpp"
 #include "temporal/vk_borrowed_primary.hpp"
 #include "temporal/vk_completion.hpp"
 #include "temporal_vulkan_api.hpp"

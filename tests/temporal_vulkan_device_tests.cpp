@@ -15,6 +15,7 @@
 
 #include "../temporal/vk_device.hpp"
 #include "../temporal/vk_present_wait.hpp"
+#include "../temporal/vk_window_teardown.hpp"
 #include "../temporal/vk_interop.hpp"
 #include "../temporal/vk_native_depth_layout.hpp"
 #include "../temporal/vk_native_render_pass_depth.hpp"
@@ -159,6 +160,42 @@ void CheckDirectPresentWait() {
         "ID-only query is handled independently of the optional WAIT2 structure");
   std::cout << "PASS CPU direct Vulkan ID2 physical presentation ledger, admission and MFG surface negotiation\n";
 }
+void CheckMfgWindowTeardown() {
+  namespace vk = renodx::addons::dlss5::temporal::vulkan;
+  static BOOL native_result = FALSE;
+  static uint32_t native_calls = 0;
+  static HWND native_window = nullptr;
+  const auto destroy = +[](HWND window) -> BOOL {
+    ++native_calls;
+    native_window = window;
+    SetLastError(ERROR_ACCESS_DENIED);
+    return native_result;
+  };
+  const auto check = [](bool value, const char* reason) {
+    if (!value) throw std::runtime_error(reason);
+  };
+  const HWND hwnd = reinterpret_cast<HWND>(uintptr_t{0x123});
+  uint32_t snapshots = 0, retirements = 0;
+  const auto snapshot = [&] {
+    ++snapshots;
+    return std::vector<int>{7};
+  };
+  const auto retire = [&](const auto& owners) {
+    check(native_calls > 0 && owners == std::vector<int>{7}, "retire only native-approved snapshotted owners");
+    ++retirements;
+    SetLastError(ERROR_INVALID_HANDLE);
+  };
+  check(!vk::DestroyOwnedWindow(destroy, hwnd, true, snapshot, retire) && snapshots == 1 && retirements == 0
+        && native_calls == 1 && GetLastError() == ERROR_ACCESS_DENIED, "failed DestroyWindow keeps its presenter");
+  native_result = TRUE;
+  check(vk::DestroyOwnedWindow(destroy, hwnd, false, snapshot, retire) && snapshots == 1 && retirements == 0
+        && native_calls == 2 && native_window == hwnd, "unowned/foreign-thread HWND must forward unchanged");
+  check(vk::DestroyOwnedWindow(destroy, hwnd, true, snapshot, retire) && snapshots == 2 && retirements == 1
+        && native_calls == 3 && GetLastError() == ERROR_ACCESS_DENIED, "successful exact HWND destruction retires only its physical owner");
+  check(vk::DestroyOwnedWindow(destroy, hwnd, true, [] { return std::vector<int>{}; }, retire)
+        && native_calls == 4 && retirements == 1, "no live owner does not invoke retirement");
+  std::cout << "PASS CPU Vulkan MFG native HWND destruction transaction\n";
+}
 constexpr D3D12_SUBRESOURCE_FOOTPRINT kD24Plane{DXGI_FORMAT_R32_TYPELESS, 7, 2, 1, 512};
 constexpr NativeGuidePlane kD24Input{.format = DXGI_FORMAT_R24G8_TYPELESS, .extent = {7, 2}, .row_bytes = 512};
 static_assert(NativeGuideTransferMatches(kD24Plane, DXGI_FORMAT_R24G8_TYPELESS, kD24Input));
@@ -176,6 +213,7 @@ int wmain(int argument_count, wchar_t** arguments) {
   try {
     CheckNativeDepthBarrierLifetime();
     CheckDirectPresentWait();
+    CheckMfgWindowTeardown();
     HMODULE loader = LoadLibraryW(L"vulkan-1.dll");
     require(loader != nullptr, "Vulkan loader unavailable");
     const auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr"));
