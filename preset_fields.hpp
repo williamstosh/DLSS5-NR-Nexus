@@ -157,6 +157,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NRHdrHighlights", .label = "Highlight boost", .group = "HDR", .minimum = 0, .maximum = 100, .category = FieldRule::COMPATIBILITY},
       {.key = "NRHdrSaturation", .label = "Saturation", .group = "HDR", .minimum = 0, .maximum = 200, .category = FieldRule::COMPATIBILITY},
       {.key = "NRHdrContrast", .label = "Contrast", .group = "HDR", .minimum = 0, .maximum = 200, .category = FieldRule::COMPATIBILITY},
+      {.key = "NRHdrHansStrength", .label = "HAnS strength", .group = "HDR", .minimum = 0, .maximum = 100, .category = FieldRule::COMPATIBILITY},
       {.key = "NRHdrHudProtection", .label = "HUD protection", .group = "HDR", .minimum = 0, .maximum = 100, .category = FieldRule::COMPATIBILITY},
       {.key = "NRIndependentFG", .label = "Independent frame generation", .group = "Hook", .minimum = 0, .maximum = ui::independent_fg_panel::kNativeFgRequest, .category = FieldRule::COMPATIBILITY},
       {.key = fg::input::kKey, .label = "FG input", .group = "Frame generation", .minimum = 0, .maximum = fg::input::kLastSource, .category = FieldRule::COMPATIBILITY},

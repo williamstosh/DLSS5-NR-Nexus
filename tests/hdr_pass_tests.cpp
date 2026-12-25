@@ -264,8 +264,16 @@ int wmain(int argc, wchar_t** argv) try {
   }
   upload(input.Get(), source);
   const auto hans = render({.mode = 2});
+  const auto pattern_boost = render({.mode = 1});
+  const auto half_hans = render({.mode = 2, .hans_strength = .5f});
+  Check(render({.mode = 2, .hans_strength = 0.f}) == pattern_boost
+            && render({.mode = 2, .hans_strength = 1.f}) == hans,
+        "HAnS strength endpoints match unrestricted Boost and default local selection pixel for pixel");
   const auto protected_hans = render({.mode = 2, .hud_protection = 1.f});
   constexpr size_t stroke = width * 32 + 14, lamp = width * 32 + 64;
+  Check(std::abs(nits(half_hans.back()) - .5f * (nits(pattern_boost.back()) + nits(hans.back()))) < 1.f
+            && std::abs(nits(half_hans[lamp]) - .5f * (nits(pattern_boost[lamp]) + nits(hans[lamp]))) < 1.f,
+        "HAnS strength interpolates the local brightness in linear light");
   Check(nits(hans[lamp]) > 930.f && std::abs(nits(hans.back()) - 366.7f) < 1.f, "HAnS local highlight selection");
   Check(nits(hans[stroke]) > 300.f && std::abs(nits(protected_hans[stroke]) - 203.f) < .16f
             && protected_hans.back() == hans.back(), "HUD stroke protection leaves broad whites alone");
@@ -277,6 +285,7 @@ int wmain(int argc, wchar_t** argv) try {
   Check(hans == render({.mode = 2}) && read(input.Get(), 0u) == source, "stable repeated HAnS and immutable source");
   Check(pass.ScratchBytes() >= uint64_t{(width + 1) / 2} * ((height + 1) / 2) * 16, "two HAnS half-resolution surfaces");
   std::cout << "ramp_levels=256 peak_nits=" << nits(boost[255]) << " max_pq_code_error=" << error
+            << " hans_broad_0_50_100_nits=" << nits(pattern_boost.back()) << '/' << nits(half_hans.back()) << '/' << nits(hans.back())
             << " hans_lamp_nits=" << nits(hans[lamp]) << " hans_broad_nits=" << nits(hans.back())
             << " hud_before_nits=" << nits(hans[stroke]) << " hud_after_nits=" << nits(protected_hans[stroke]) << '\n';
 

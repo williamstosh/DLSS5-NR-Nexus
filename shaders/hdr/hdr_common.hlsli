@@ -16,7 +16,8 @@ cbuffer Hdr : register(b0) {
   float Saturation;
   float Contrast;
   float HudProtection;
-  float2 Padding;
+  float HansStrength;
+  float Padding;
 };
 
 float3 LinearSdr(float3 source) {

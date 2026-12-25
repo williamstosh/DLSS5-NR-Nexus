@@ -114,6 +114,7 @@ SDR 转 HDR 按游戏保存，归入完整备份的兼容项。导入时需勾�
 | `NRHdrPeakNits` | 0 = Auto / 自动（默认）, 400–4000 = Custom / 自定义（尼特） |
 | `NRHdrPaperWhite` | 80–400 nits / 尼特 |
 | `NRHdrHighlights`, `NRHdrHudProtection` | 0–100% |
+| `NRHdrHansStrength` | 0–100%; local HAnS selection (default 100%) |
 | `NRHdrSaturation`, `NRHdrContrast` | 0–200% |
 
 Auto uses RHI’s optional peak if set, otherwise the game display’s reported peak (1000 nits if unavailable). The installer hint `NRHdrRhiPeakNits` is not exported or restored by presets.

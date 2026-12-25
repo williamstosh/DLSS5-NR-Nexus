@@ -35527,7 +35527,7 @@ struct Setting {
         || u == &sr::video::mode || u == &sr::video::quality || u == &sr::video::strength || u == &sr::video::passes_before
         || u == &sr::video::vulkan_input_percent
         || u == &hdr::backend || u == &hdr::peak_nits || u == &hdr::paper_white_nits
-        || u == &hdr::highlights || u == &hdr::saturation || u == &hdr::contrast || u == &hdr::hud_protection
+        || u == &hdr::highlights || u == &hdr::hans_strength || u == &hdr::saturation || u == &hdr::contrast || u == &hdr::hud_protection
         || u == &independent_fg_enabled || u == &independent_dxgi_backend || u == &requested_fg_input
         || u == &independent_vfg_multiplier || u == &independent_vfg_model
         || u == &dlss_mfg_multiplier || u == &dlss_mfg_model || u == &independent_frayxel_quality
@@ -35731,13 +35731,15 @@ inline constexpr Setting kSetHdrRhiPeakNits{hdr::RHI_PEAK_KEY, &hdr::rhi_peak_ni
 inline constexpr Setting kSetHdrPaperWhite{
     "NRHdrPaperWhite", &hdr::paper_white_nits, hdr::DEFAULT_PAPER_WHITE_NITS, SettingEffect::kNone};
 inline constexpr Setting kSetHdrHighlights{"NRHdrHighlights", &hdr::highlights, hdr::DEFAULT_HIGHLIGHTS, SettingEffect::kNone};
+inline constexpr Setting kSetHdrHansStrength{
+    "NRHdrHansStrength", &hdr::hans_strength, hdr::DEFAULT_HANS_STRENGTH, SettingEffect::kNone};
 inline constexpr Setting kSetHdrSaturation{"NRHdrSaturation", &hdr::saturation, hdr::DEFAULT_SATURATION, SettingEffect::kNone};
 inline constexpr Setting kSetHdrContrast{"NRHdrContrast", &hdr::contrast, hdr::DEFAULT_CONTRAST, SettingEffect::kNone};
 inline constexpr Setting kSetHdrHudProtection{
     "NRHdrHudProtection", &hdr::hud_protection, hdr::DEFAULT_HUD_PROTECTION, SettingEffect::kNone};
 inline constexpr std::array kHdrSettings{
     &kSetHdrBackend, &kSetHdrPeakNits, &kSetHdrPaperWhite,
-    &kSetHdrHighlights, &kSetHdrSaturation, &kSetHdrContrast, &kSetHdrHudProtection};
+    &kSetHdrHighlights, &kSetHdrHansStrength, &kSetHdrSaturation, &kSetHdrContrast, &kSetHdrHudProtection};
 
 inline constexpr bool IsHdrSetting(std::string_view key) noexcept {
   return std::ranges::any_of(kHdrSettings, [key](const Setting* setting) { return key == setting->key; });
@@ -38430,6 +38432,11 @@ inline void DrawVideoSr(const ui::PanelText& text, reshade::api::effect_runtime*
 
 inline constexpr const char* kHdrBackends[] = {"Off", "RenoFX", "RenoFX + HAnS", "NVIDIA TrueHDR"};
 inline constexpr const char* kHdrOutputs[] = {"HDR10", "scRGB"};
+
+inline void DrawHdrHansStrength(const ui::PanelText& text) {
+  SliderSetting(text, kSetHdrHansStrength, "HAnS strength", 0.f, 100.f, "%.0f%%",
+                "Lower values brighten larger areas. At 0%, HAnS matches RenoFX; at 100%, it favors small, bright highlights.");
+}
 
 inline void DrawHdrOutput(const ui::PanelText& text) {
   using hdr::State;
@@ -43012,6 +43019,9 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
   DrawUnifiedDlssSr(text);
   DrawVideoSr(text, runtime);
   DrawHdrOutput(text);
+  if (hdr::backend.load(std::memory_order_relaxed) == static_cast<uint32_t>(hdr::Backend::HANS)) {
+    DrawHdrHansStrength(text);
+  }
   // Sections default to open.
   static constexpr ImGuiTreeNodeFlags kSectionFlags = ImGuiTreeNodeFlags_CollapsingHeader | ImGuiTreeNodeFlags_DefaultOpen;
   if (ui::TreeNode("Neural Rendering", "Neural Rendering", kSectionFlags)) {
@@ -43187,6 +43197,11 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
         DrawSectionHotkeys(text);
       }
       if (reset) ResetSettings({kHotkeySettings});
+
+      if (hdr::backend.load(std::memory_order_relaxed) == static_cast<uint32_t>(hdr::Backend::HANS)
+          && ui::SectionHeader("SDR to HDR", nullptr, nullptr, false, &reset)) {
+        DrawHdrHansStrength(text);
+      }
 
       if (ui::SectionHeader("Runtime monitor", nullptr, "Restore monitor defaults",
                             AnyModified({kMonitorSettings}) || !ui_runtime_monitor_state.minimal

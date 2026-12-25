@@ -664,7 +664,7 @@
     };
     const auto before = observe().at("settings");
     const Json requested{{"NRHdrBackend", 3u}, {"NRHdrPeakNits", 1800u},
-                         {"NRHdrPaperWhite", 175u}, {"NRHdrHighlights", 73u}, {"NRHdrSaturation", 110u},
+                         {"NRHdrPaperWhite", 175u}, {"NRHdrHansStrength", 52u}, {"NRHdrHighlights", 73u}, {"NRHdrSaturation", 110u},
                          {"NRHdrContrast", 134u}, {"NRHdrHudProtection", 91u}};
     for (const auto& [key, value] : requested.items()) {
       const auto receipt = set(key.c_str(), value);
@@ -678,6 +678,7 @@
     check(set("NRHdrBackend", 4u)["reason"] == "invalid_value" && set("NRHdrOutput", 2u)["reason"] == "invalid_setting"
               && set("NRHdrPeakNits", 399u)["reason"] == "invalid_value"
               && set("NRHdrPaperWhite", 401u)["reason"] == "invalid_value"
+              && set("NRHdrHansStrength", 101u)["reason"] == "invalid_value"
               && set("NRHdrHighlights", -1)["reason"] == "invalid_value"
               && set("NRHdrSaturation", 201u)["reason"] == "invalid_value"
               && set("NRHdrContrast", 1.25)["reason"] == "invalid_value"

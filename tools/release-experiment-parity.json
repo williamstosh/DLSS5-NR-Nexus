@@ -231,7 +231,7 @@
     {
       "id": "sdr-hdr",
       "state": "ready",
-      "intent": ["NRHdrBackend", "NRHdrPeakNits", "NRHdrPaperWhite", "NRHdrHighlights", "NRHdrSaturation", "NRHdrContrast", "NRHdrHudProtection"],
+      "intent": ["NRHdrBackend", "NRHdrPeakNits", "NRHdrPaperWhite", "NRHdrHighlights", "NRHdrHansStrength", "NRHdrSaturation", "NRHdrContrast", "NRHdrHudProtection"],
       "globalIntent": ["NRHdrRhiPeakNits"],
       "commands": [],
       "producer": "DX11, DX12 and Vulkan supply the composited base frame. The HDR owner can attach without NR, video scaling or frame generation.",

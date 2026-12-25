@@ -99,9 +99,10 @@ float4 main(float4 position : SV_Position) : SV_Target {
       }
     } else if (Mode == BOOST || Mode == HANS) {
       float availability = HighlightStrength;
-      if (Mode == HANS) {
+      if (Mode == HANS && HansStrength > 0.0) {
         const float map = Auxiliary.SampleLevel(LinearClamp, position.xy / float2(size), 0).r;
-        availability *= lerp(0.20, 1.0, saturate(map));
+        const float selected = lerp(0.20, 1.0, saturate(map));
+        availability *= HansStrength >= 1.0 ? selected : lerp(1.0, selected, HansStrength);
       }
 
       // RenoFX C-infinity inverse tone map in Yf mode, unit input peak

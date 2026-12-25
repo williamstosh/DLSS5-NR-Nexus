@@ -200,7 +200,8 @@ class Output final : public temporal_backend::HdrOutputDx12 {
         .paper_white_nits = static_cast<float>(settings.paper_white_nits),
         .highlight_strength = settings.highlights * .01f,
         .saturation = settings.saturation * .01f, .contrast = settings.contrast * .01f,
-        .hud_protection = settings.hud_protection * .01f};
+        .hud_protection = settings.hud_protection * .01f,
+        .hans_strength = settings.hans_strength * .01f};
     ID3D12Resource* auxiliary = nullptr;
     const auto external = hdr::external::Consume(api_ == sr::Api::VULKAN ? hdr::external::vulkan_source
         : hdr::external::Source{window_, reinterpret_cast<uint64_t>(frame.application_color)});

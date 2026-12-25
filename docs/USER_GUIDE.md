@@ -183,6 +183,7 @@ This feature converts the finished SDR game image into an HDR output, with or wi
 | Brightness source / Peak brightness | **Auto** (default): use a valid RHI peak when supplied, otherwise Windows' effective peak for the actual game-window display. If neither is available, use 1000 nits. **Custom**: 400–4000 nits (TrueHDR up to 2000 nits). |
 | SDR white | 203 nits; 80–400 nits. Adjust normal whites and UI brightness before tuning highlights. |
 | Highlight boost | 100%; 0–100%. Controls expansion above reference white. |
+| HAnS strength | **Advanced → SDR to HDR**, when HAnS is selected. 100% (default) favors local highlights; lower it to brighten broad areas. At 0% the image matches RenoFX. |
 | Saturation / Contrast | 100% each; 0–200%. Neutral starting values. |
 | HUD protection | 50%; 0–100%. Limits boosting bright text and UI-like edges; similar scene details may also be affected. |
 
@@ -1158,6 +1159,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 | 亮度来源／峰值亮度 | **自动**（默认）：优先使用 RHI 提供的有效峰值，否则读取 Windows 报告的游戏窗口实际所在显示器的有效峰值。两者均不可用时采用 1000 尼特。**自定义**：400–4000 尼特（TrueHDR 上限 2000 尼特）。 |
 | SDR 参考白 | 203 尼特；80–400 尼特。先调普通白色及界面亮度，再调高光。 |
 | 高光增强 | 100%；0–100%。控制参考白之上的扩展幅度。 |
+| HAnS 强度 | 选中 HAnS 后，在**高级 → SDR 转 HDR**中调节。100%（默认）优先提亮局部高光；调低可让大片亮区更亮。0% 时画面与 RenoFX 相同。 |
 | 饱和度／对比度 | 各 100%；0–200%。默认是中性起点。 |
 | HUD 保护 | 50%；0–100%。限制文字及类似 UI 边缘的增亮，也可能影响相似的场景细节。 |
 

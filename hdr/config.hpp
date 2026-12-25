@@ -24,7 +24,7 @@ inline constexpr uint32_t DEFAULT_BACKEND = 0;
 inline constexpr uint32_t DEFAULT_PEAK_NITS = 0, DEFAULT_PAPER_WHITE_NITS = 203;
 inline constexpr uint32_t FALLBACK_PEAK_NITS = 1000;
 inline constexpr uint32_t DEFAULT_HIGHLIGHTS = 100, DEFAULT_SATURATION = 100, DEFAULT_CONTRAST = 100;
-inline constexpr uint32_t DEFAULT_HUD_PROTECTION = 50;
+inline constexpr uint32_t DEFAULT_HUD_PROTECTION = 50, DEFAULT_HANS_STRENGTH = 100;
 
 inline std::atomic_uint32_t backend{DEFAULT_BACKEND};
 inline std::atomic_uint32_t peak_nits{DEFAULT_PEAK_NITS}, paper_white_nits{DEFAULT_PAPER_WHITE_NITS};
@@ -60,7 +60,7 @@ inline Peak ResolvePeak(const DisplayBrightness& display, Backend mode) noexcept
 }
 
 inline std::atomic_uint32_t highlights{DEFAULT_HIGHLIGHTS}, saturation{DEFAULT_SATURATION}, contrast{DEFAULT_CONTRAST};
-inline std::atomic_uint32_t hud_protection{DEFAULT_HUD_PROTECTION};
+inline std::atomic_uint32_t hud_protection{DEFAULT_HUD_PROTECTION}, hans_strength{DEFAULT_HANS_STRENGTH};
 
 inline bool Requested() noexcept {
   const auto selected = backend.load(std::memory_order_relaxed);
@@ -71,6 +71,7 @@ struct Settings {
   Backend backend;
   uint32_t peak_nits, paper_white_nits;
   uint32_t highlights, saturation, contrast, hud_protection;
+  uint32_t hans_strength = DEFAULT_HANS_STRENGTH;
   bool operator==(const Settings&) const = default;
 };
 
@@ -85,6 +86,7 @@ inline Settings ReadSettings(const DisplayBrightness& display = {}) noexcept {
       .saturation = (std::min)(saturation.load(std::memory_order_relaxed), 200u),
       .contrast = (std::min)(contrast.load(std::memory_order_relaxed), 200u),
       .hud_protection = (std::min)(hud_protection.load(std::memory_order_relaxed), 100u),
+      .hans_strength = (std::min)(hans_strength.load(std::memory_order_relaxed), 100u),
   };
 }
 

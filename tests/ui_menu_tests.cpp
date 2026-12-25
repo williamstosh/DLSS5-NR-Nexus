@@ -547,12 +547,13 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       runtime::kSetHdrPeakNits.Commit(3200.f);
       runtime::kSetHdrPaperWhite.Commit(240.f);
       runtime::kSetHdrHighlights.Commit(92.f);
+      runtime::kSetHdrHansStrength.Commit(48.f);
       runtime::kSetHdrSaturation.Commit(115.f);
       runtime::kSetHdrContrast.Commit(95.f);
       runtime::kSetHdrHudProtection.Commit(85.f);
       runtime::LoadConfiguration();
       check(hdr::ReadSettings() == hdr::Settings{.backend = hdr::Backend::TRUEHDR, .peak_nits = 2000, .paper_white_nits = 240,
-                .highlights = 92, .saturation = 115, .contrast = 95, .hud_protection = 85}
+                .highlights = 92, .saturation = 115, .contrast = 95, .hud_protection = 85, .hans_strength = 48}
                 && !runtime::ReadPresentRestoreRaw("NRHdrOutput") && hdr::peak_nits == 3200u && runtime::kSetHdrPeakNits.Displayed() == 2000.f
                 && previous == runtime::profile_ui::Snapshot(),
             "TrueHDR honors the model peak limit without changing the game's saved target or NR profile");
@@ -590,7 +591,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
             "HDR presets name the backend and controls but have no output-format preference");
       load_theme_case((section + "UiTheme=cyber_neon\nNRHdrBackend=3x\nNRHdrOutput=0\nNRHdrPeakNits=4001\nNRHdrRhiPeakNits=399\n"
                          "NRHdrPaperWhite=79\nNRHdrHighlights=100.1\nNRHdrSaturation=201\n"
-                         "NRHdrContrast=-1\nNRHdrHudProtection=101\n").c_str(), ui::ThemeId::CYBER_NEON);
+                         "NRHdrContrast=-1\nNRHdrHudProtection=101\nNRHdrHansStrength=101\n").c_str(), ui::ThemeId::CYBER_NEON);
       check(defaults() && !hdr::Requested() && hdr::rhi_peak_nits == 0u, "invalid HDR preferences revert individually and never opt in");
       if (const char* manifest = std::getenv("NR_NEXUS_RHI_HDR_FIXTURES")) {
         std::ifstream fixture_stream(manifest);

@@ -31,7 +31,7 @@ struct PassSettings {
   float saturation = 1.f;
   float contrast = 1.f;
   float hud_protection = 0.f;
-  float reserved0 = 0.f;
+  float hans_strength = 1.f;
   float reserved1 = 0.f;
 };
 static_assert(sizeof(PassSettings) == 12 * sizeof(uint32_t));
@@ -130,7 +130,7 @@ class PassDx12 {
                  ID3D12Resource* auxiliary = nullptr) noexcept {
     if (!frame.queue || !frame.commands || !frame.input || !frame.output || frame.input == frame.output
         || frame.slot >= SLOT_COUNT || settings.mode > 8 || (queue_ && queue_ != frame.queue)) return E_INVALIDARG;
-    const bool hans = settings.mode == 2;
+    const bool hans = settings.mode == 2 && settings.hans_strength > 0.f;
     const bool external = settings.mode == 3 || settings.mode == 4;
     if (external && (!auxiliary || auxiliary == frame.input || auxiliary == frame.output)) return E_INVALIDARG;
     const auto source = frame.input->GetDesc();

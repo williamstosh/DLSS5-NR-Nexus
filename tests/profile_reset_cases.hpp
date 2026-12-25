@@ -242,7 +242,7 @@
     const presets::Document output{
         .scope = presets::Scope::FULL,
         .settings = {{"NRHdrBackend", 2u}, {"NRHdrOutput", 2u}, {"NRHdrPeakNits", 1200u}, {"NRHdrPaperWhite", 200u},
-                     {"NRHdrHighlights", 85u}, {"NRHdrSaturation", 90u}, {"NRHdrContrast", 103u}, {"NRHdrHudProtection", 75u}}};
+                     {"NRHdrHansStrength", 33u}, {"NRHdrHighlights", 85u}, {"NRHdrSaturation", 90u}, {"NRHdrContrast", 103u}, {"NRHdrHudProtection", 75u}}};
     Check(adapter::Apply(output, false, false, &error) && !renodx::addons::dlss5::hdr::Requested(),
           "Importing without compatibility settings cannot activate HDR.");
     Check(adapter::Apply(output, true, false, &error), "Apply the game's explicit HDR configuration.");
