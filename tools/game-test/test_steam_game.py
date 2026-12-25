@@ -16,6 +16,40 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from project_temp import project_temporary_directory
 
 
+class NativeGameControlTests(unittest.TestCase):
+    def test_native_proxy_is_restored_even_when_capture_fails(self):
+        with project_temporary_directory() as temporary:
+            root = Path(temporary)
+            binary = root / "game"
+            binary.mkdir()
+            loader = binary / "dxgi.dll"
+            loader.write_bytes(b"native-source-proxy-fixture")
+            config = dict(game="stray", executable=str(binary / "Stray.exe"),
+                          steam_scene="dead-city", capture_script=str(root / "capture.py"))
+            steam_game.configure_native_game_control(config)
+            before = steam_game.runner.sha(loader)
+            def run(cfg, out, retries):
+                self.assertFalse(loader.exists())
+                self.assertTrue(cfg["addon_absent_control"])
+                self.assertEqual(retries, 0)
+                return 1
+            with (patch.object(steam_game.runner, "process_inventory", return_value=[]),
+                  patch.object(steam_game.runner, "wait_for_fixture_exit"),
+                  patch.object(steam_game.runner, "run_trials", side_effect=run)):
+                self.assertEqual(steam_game.run_native_game_control(config, root / "run"), 1)
+            self.assertEqual(steam_game.runner.sha(loader), before)
+            self.assertTrue(json.loads((root / "run-native-restored.json").read_text())["restored"])
+
+    def test_native_control_rejects_another_active_proxy(self):
+        with project_temporary_directory() as temporary:
+            root = Path(temporary)
+            (root / "dxgi.dll").write_bytes(b"fixture")
+            (root / "d3d11.dll").write_bytes(b"other")
+            config = dict(game="stray", executable=str(root / "Stray.exe"),
+                          steam_scene="dead-city", capture_script=str(root / "capture.py"))
+            with self.assertRaisesRegex(RuntimeError, "additional active local proxy"):
+                steam_game.configure_native_game_control(config)
+
 class SteamLaunchTests(unittest.TestCase):
     def test_bg3_launch_passes_explicit_skip_launcher_to_steam_once(self):
         import bg3_steam

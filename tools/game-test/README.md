@@ -103,6 +103,8 @@
 
 [统一画质标准](../../tests/fg-quality.md)需要连续真实原帧，而非另外一局播放的画面或普通录屏。现有 Steam runner 的 `-NativeCaptureEncoding srgb|pq` 选择 [native_capture.py](native_capture.py) 及同一保护、实际进场、自动前台、退出路径。预检锁定实际已安装候选、采集程序和临时配置；runner 先备份原 ReShade.ini，再在同一受保护事务内临时关闭 Nexus NR、独立补帧、额外 M/D 估算、Nexus SR/VSR 和监视器，退出后按原机制恢复原字节。原生游戏或其他插件的帧生成及无关特效应在所选参考场景中关闭；编码选项仅声明本次实际 SDR 或 HDR 画面，不切换 Windows HDR 或游戏的显示模式。
 
+对需要彻底移除插件干扰的 Stray 原生画面（例如游戏 HUD），也可使用同一 Steam runner 的 `-NativeGameControl -CaptureScript <场景采集脚本> -CaptureSeconds <秒数>`，不与 `-NativeCaptureEncoding`、候选安装或外部 Add-on 同用。预检仅接受已验证的 Stray 死城/墙内存档与明确的采集入口；独立保护游戏目录已有的 ReShade `dxgi.dll`，在启动前暂时移除它，仅当本次真实游戏与采集器退出后恢复原文件及哈希。采集前检查游戏实际映射的系统 DXGI、无本地图形代理和 Add-on；`native-loaded-modules.json` 及旁置 `*-native-restored.json` 分别记录实际映射与恢复。该方式已在 Stray 两个存档取得原生 HUD 色帧；当前专用场景回调按原流程调用采样器，真实提示内容仍逐帧核对。
+
 本采集器当前支持物理 **3840×2160 完整客户区、最多 37 帧/段**（两段为既有慢速、快速转镜），4 格式 RGBA8/BGRA8/RGB10A2/scRGB FP16；不裁图、不录音。实际可用帧必须经同局物理扫描关联及连续性核验，37 个采集槽并非 37 个必然有效真值。非 4K、窗口不符或保护状态异常时采集器返回具体失败，不能用于不了解实际尺寸的游戏。
 
 从 D 盘仓库根目录 PowerShell 7 执行；使用已核定该游戏存档和输入方式的本地参考资料：

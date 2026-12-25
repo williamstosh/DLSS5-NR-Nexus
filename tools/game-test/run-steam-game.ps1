@@ -12,6 +12,7 @@ param(
     [string[]]$LaunchArgument,
     [string]$CaptureScript,
     [ValidateSet('srgb','pq')][string]$NativeCaptureEncoding,
+    [switch]$NativeGameControl,
     [ValidateRange(0,360)][int]$CaptureSeconds = 0,
     [string]$OutputRoot,
     [string]$Python,
@@ -42,6 +43,7 @@ try {
     foreach ($argument in $LaunchArgument) { $arguments += "--launch-arg=$argument" }
     if ($CaptureScript) { $arguments += @('--capture-script', $CaptureScript) }
     if ($NativeCaptureEncoding) { $arguments += @('--native-capture-encoding', $NativeCaptureEncoding) }
+    if ($NativeGameControl) { $arguments += '--native-game-control' }
     if ($CaptureSeconds) { $arguments += @('--capture-seconds', "$CaptureSeconds") }
     if ($Preflight) { $arguments += '--preflight' }
     & $Python @arguments

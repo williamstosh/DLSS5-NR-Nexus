@@ -674,6 +674,25 @@ class SteamSession(runner.Session):
         self.status["functionality"] = "title_and_controller_readback_only"
 
     def verify_module(self):
+        if self.cfg.get("native_game_control"):
+            paths = [Path(p) for p in desktop.modules(self.window)]
+            binary = Path(self.cfg["executable"]).parent
+            system32 = Path(os.environ["WINDIR"]) / "System32"
+            names = {"dxgi.dll", "d3d11.dll", "d3d12.dll", "reshade64.dll",
+                     "nexus-temporal.dll", "frayxel_d3d12.dll"}
+            unexpected = [p for p in paths if
+                          (p.name.casefold() in names and p.parent != system32) or
+                          p.suffix.casefold() in (".addon", ".addon64") or
+                          ("nr-nexus" in {part.casefold() for part in p.parts})]
+            verified = [str(p) for p in paths if p.name.casefold() == "dxgi.dll" and
+                        p.parent == system32]
+            runner.dump(self.out / "native-loaded-modules.json", dict(time=runner.stamp(),
+                        pid=self.window["pid"], system_dxgi=verified,
+                        unexpected=list(map(str, unexpected)), modules=list(map(str, paths))))
+            if (unexpected or len(verified) != 1 or (binary / "dxgi.dll").exists()):
+                raise RuntimeError("Native control: local graphics proxy or add-on present")
+            self.status["mod_load"] = "native_no_plugin_confirmed"
+            return
         # Candidate matching and module loading are separate evidence; neither
         # implies that NR or FG ran. Companions can load later, in the collector.
         required = runner.expected_addon_path(self.cfg, MODULES[0])
@@ -1183,6 +1202,48 @@ def resolve_target(args):
     return cfg
 
 
+def configure_native_game_control(cfg):
+    """Seal the tested Stray no-plugin source-capture configuration."""
+    from guard import _plain_path
+    if (cfg["game"] != "stray" or not cfg.get("capture_script")
+            or cfg["steam_scene"] not in ("dead-city", stray_scene.SLOT2_SCENE)
+            or cfg.get("candidate_dir") or cfg.get("external_addon_path")
+            or cfg.get("native_capture")):
+        raise ValueError("Native no-plugin capture requires a Stray gameplay scene and separate capture script")
+    binary = Path(cfg["executable"]).parent
+    loader = _plain_path(binary / "dxgi.dll", file=True)
+    active = ("d3d11.dll", "d3d12.dll", "dinput8.dll", "winmm.dll", "version.dll", "opengl32.dll")
+    if any((binary / name).exists() for name in active):
+        raise RuntimeError("Native control cannot isolate an additional active local proxy")
+    cfg.update(native_game_control=dict(proxy=str(loader), sha256=runner.sha(loader)),
+               addon_absent_control=True)
+    return cfg
+
+
+def run_native_game_control(cfg, out):
+    """Temporarily remove only the sealed game-local ReShade loader; restore after owned exit."""
+    from guard import _plain_path, restorable_settings
+    policy = cfg["native_game_control"]
+    loader = _plain_path(policy["proxy"], file=True)
+    if loader != Path(cfg["executable"]).parent / "dxgi.dll" or runner.sha(loader) != policy["sha256"]:
+        raise RuntimeError("Native source proxy identity changed")
+    if runner.process_inventory(cfg["executable"]):
+        raise RuntimeError("An existing game session cannot be adopted")
+    backup = out.parent / (out.name + "-native-proxy")
+    with restorable_settings([loader], backup, before_restore=lambda: runner.wait_for_fixture_exit(cfg, out)):
+        if runner.sha(loader) != policy["sha256"]:
+            raise RuntimeError("Native source proxy changed after its protected snapshot")
+        loader.unlink()
+        if loader.exists():
+            raise RuntimeError("Local graphics proxy still present")
+        code = runner.run_trials(cfg, out, retries=0)
+    if runner.sha(loader) != policy["sha256"]:
+        raise RuntimeError("Native graphics proxy restoration mismatch")
+    runner.dump(out.parent / (out.name + "-native-restored.json"),
+                dict(proxy=str(loader), sha256=policy["sha256"], restored=True, run=str(out)))
+    return code
+
+
 def verify_write_scope(output):
     root = runner.ROOT.resolve(strict=True)
     tmp = (root / "tmp").resolve(strict=True)
@@ -1216,6 +1277,8 @@ def main():
     parser.add_argument("--capture-seconds", type=int, default=0)
     parser.add_argument("--native-capture-encoding", choices=("srgb", "pq"),
                         help="Capture native-only 4K reference images using the protected gameplay runner")
+    parser.add_argument("--native-game-control", action="store_true",
+                        help="Capture the native Stray image without loading the game-local ReShade proxy")
     parser.add_argument("--preflight", action="store_true")
     args = parser.parse_args()
     if args.native_capture_encoding:
@@ -1238,11 +1301,15 @@ def main():
     context = normal_process.require_normal_context()
     if args.preflight:
         cfg = resolve_target(args)
+        if args.native_game_control:
+            configure_native_game_control(cfg)
         cfg.update(filesystem_context=context, capture_outputs=runner.output_lifecycle.game_capture_layout())
         print(json.dumps(cfg, ensure_ascii=False, indent=2))
         return 0
     with runner.runner_lock():
         cfg = resolve_target(args)
+        if args.native_game_control:
+            configure_native_game_control(cfg)
         cfg.update(filesystem_context=context)
         if runner.process_inventory(cfg["executable"]):
             raise RuntimeError("An existing game session cannot be adopted")
@@ -1251,6 +1318,8 @@ def main():
                                       ("luto", "main-title")):
             cfg["ocr_executable"] = runner.prepare_ocr(cfg, output)
         out = output / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(3))
+        if args.native_game_control:
+            return run_native_game_control(cfg, out)
         return runner.run_trials(cfg, out, retries=0)
 
 
