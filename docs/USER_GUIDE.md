@@ -168,6 +168,10 @@ This feature converts the finished SDR game image into an HDR output, with or wi
 3. Keep **HDR format = HDR10** to start, especially with DLSS-G or XeSS-FG. scRGB is available on compatible output paths; some FG paths switch the actual output to HDR10. Restart the game after first enabling HDR or changing its format.
 4. Check **HDR output** for the method, format and resolved peak brightness. Compare the same scene with the converter off/on and tune highlights and reference white to your display. The converter is off by default.
 
+![SDR-to-HDR method, format and brightness settings](images/ui/sdr-hdr.webp)
+
+*Interface preview: RenoFX + HAnS with HDR10 and automatic peak brightness. The Windows peak shown is example data.*
+
 | Method | When to choose it |
 | --- | --- |
 | RenoFX | Shader-based highlight expansion with modest processing requirements. |
@@ -176,13 +180,13 @@ This feature converts the finished SDR game image into an HDR output, with or wi
 
 | Setting | Default; range / use |
 | --- | --- |
-| Peak brightness | Auto; RHI supplies a configured peak when present; otherwise Windows reports peak brightness for the game display. If neither is available, Nexus uses 1000 nits. Manual: 400–4000 nits (TrueHDR up to 2000 nits). |
+| Brightness source / Peak brightness | **Auto** (default): use a valid RHI peak when supplied, otherwise Windows' effective peak for the actual game-window display. If neither is available, use 1000 nits. **Custom**: 400–4000 nits (TrueHDR up to 2000 nits). |
 | SDR white | 203 nits; 80–400 nits. Adjust normal whites and UI brightness before tuning highlights. |
 | Highlight boost | 100%; 0–100%. Controls expansion above reference white. |
 | Saturation / Contrast | 100% each; 0–200%. Neutral starting values. |
 | HUD protection | 50%; 0–100%. Limits boosting bright text and UI-like edges; similar scene details may also be affected. |
 
-**Peak brightness integration with RHI:** `NRHdrPeakNits=0` enables automatic selection. A valid positive manual value takes priority. `NRHdrRhiPeakNits` is a separate optional installer-supplied peak, used only in Auto; zero clears it and returns selection to the game display or the 1000-nit fallback. RHI must preserve the user's manual value. Changing to Auto in Nexus makes the RHI or display value effective again. The effective peak is limited by the selected method. These keys are the Nexus-side integration contract; installer support depends on the RHI version.
+**Peak brightness integration with RHI:** `NRHdrPeakNits=0` enables automatic selection. Selecting **Custom** with a valid positive peak takes priority. `NRHdrRhiPeakNits` is a separate optional installer-supplied peak, used only in Auto; zero clears it and returns selection to the game display or the 1000-nit fallback. RHI preserves the user's custom peak value. Changing to **Auto** in Nexus makes the RHI or display value effective again. Windows reports the display's effective peak (including applied calibration when available); this is not a luminance-meter reading. The effective peak is limited by the selected method. These keys are the Nexus-side integration contract; installer support depends on the RHI version.
 
 **Recovery:** if the image looks over-bright, lower reference white and highlights, or select Off and restart the game. If an HDR output surface is already active, Off preserves SDR near the chosen reference white on that surface until restart. A recognized native HDR source or external HDR converter is passed through without a second expansion; not every external filter declares or identifies its output. Disable competing converters manually if detection is uncertain, and check the actual output status after restarting. Nexus SDR-to-HDR controls are separate from NR's HDR source and brightness-protection controls.
 
@@ -1139,6 +1143,10 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 3. 建议先保持 **HDR 格式 = HDR10**，尤其使用 DLSS-G 或 XeSS-FG 时。兼容输出路径可选 scRGB；部分补帧路径会将实际输出切换至 HDR10。首次启用 HDR 或更改格式后重启游戏。
 4. 在 **HDR 输出**查看实际算法、格式和峰值亮度。在同一场景对比开／关，再根据显示器调整高光与参考白。本功能默认关闭。
 
+![SDR 转 HDR 算法、格式与亮度设置](images/ui/sdr-hdr-zh.webp)
+
+*界面预览：RenoFX + HAnS、HDR10 和自动峰值亮度。图中 Windows 峰值为示例数据。*
+
 | 算法 | 适合的场景 |
 | --- | --- |
 | RenoFX | 基于着色器扩展高光，处理开销相对较低。 |
@@ -1147,13 +1155,13 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 | 设置 | 默认；范围／用途 |
 | --- | --- |
-| 峰值亮度 | 自动；优先使用 RHI 提供的设定值，否则使用 Windows 报告的游戏显示器峰值。两者均不可用时采用 1000 尼特。手动：400–4000 尼特（TrueHDR 上限 2000 尼特）。 |
+| 亮度来源／峰值亮度 | **自动**（默认）：优先使用 RHI 提供的有效峰值，否则读取 Windows 报告的游戏窗口实际所在显示器的有效峰值。两者均不可用时采用 1000 尼特。**自定义**：400–4000 尼特（TrueHDR 上限 2000 尼特）。 |
 | SDR 参考白 | 203 尼特；80–400 尼特。先调普通白色及界面亮度，再调高光。 |
 | 高光增强 | 100%；0–100%。控制参考白之上的扩展幅度。 |
 | 饱和度／对比度 | 各 100%；0–200%。默认是中性起点。 |
 | HUD 保护 | 50%；0–100%。限制文字及类似 UI 边缘的增亮，也可能影响相似的场景细节。 |
 
-**RHI 峰值亮度联动：** `NRHdrPeakNits=0` 表示自动选择。有效的正值为手动峰值，优先级最高。`NRHdrRhiPeakNits` 为独立的安装器峰值设置，仅在自动模式生效，设为 0 则回到游戏显示器或 1000 尼特默认值。RHI 应保留玩家手动值；在 Nexus 切回自动后，重新采用 RHI 或显示器值。实际峰值受所选算法范围限制。这是 Nexus 侧的联动约定，安装器支持取决于 RHI 版本。
+**RHI 峰值亮度联动：** `NRHdrPeakNits=0` 表示自动选择。选择**自定义**后，有效的正值峰值优先级最高。`NRHdrRhiPeakNits` 为独立的安装器峰值设置，仅在自动模式生效，设为 0 则回到游戏显示器或 1000 尼特默认值。RHI 保留玩家的自定义峰值；在 Nexus 切回**自动**后，重新采用 RHI 或显示器值。Windows 报告的是显示器有效峰值（包括已应用的校准信息，如有），不是亮度计实测值。实际峰值受所选算法范围限制。这是 Nexus 侧的联动约定，安装器支持取决于 RHI 版本。
 
 **恢复：** 画面过亮时先降低参考白和高光，也可选择关闭后重启游戏。若已建立 HDR 输出表面，关闭后 SDR 会暂时按所选参考白显示，直至重启。识别到原生 HDR 或外部 HDR 转换器时直接传递，不再次扩展亮度；部分外部滤镜没有明确标记输出，识别不确定时请手动关闭重复转换器，并重启核对实际输出状态。SDR 转 HDR 的设置与神经渲染的 HDR 来源、亮度保护设置相互独立。
 
