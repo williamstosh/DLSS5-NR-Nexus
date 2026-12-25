@@ -39,6 +39,24 @@ int wmain(int argc, wchar_t** argv) {
     const auto length = fs::file_size(input_path);
     Check(length % bytes == 0 && length / bytes > factor, "input frame count");
     const auto frames = length / bytes;
+    // Optional real capture clock, normalized to a positive monotonic
+    // nanosecond timeline. The same held-out indices remain j/N for each
+    // algorithm; per-target time error is evaluated against this capture clock.
+    std::vector<uint64_t> capture_ns;
+    auto timestamp_path = input_path;
+    timestamp_path += L".timestamps-ns.txt";
+    if (fs::exists(timestamp_path)) {
+      std::ifstream timestamps(timestamp_path);
+      uint64_t ns = 0;
+      while (timestamps >> ns) {
+        Check(capture_ns.empty() || capture_ns.back() < ns, "capture timestamps strictly increasing");
+        capture_ns.push_back(ns);
+      }
+      Check(timestamps.eof() && capture_ns.size() == frames, "one capture timestamp per real frame");
+      std::cout << "timestamp_source=capture_ns\n";
+    } else {
+      std::cout << "timestamp_source=nominal_60hz_source\n";
+    }
     std::ifstream input(input_path, std::ios::binary);
     std::ofstream raw(output_path / "predictions.raw", std::ios::binary);
     std::ofstream csv(output_path / "predictions.csv");
@@ -119,7 +137,8 @@ int wmain(int argc, wchar_t** argv) {
           slot_copy(vfg->OutputSlot(j-1),targets[j-1].Get(),false);
         }
       } else {
-        Check(fx.Begin(1,serial+1,(serial+1)*16666667,space,false),"Frayxel group");
+        const auto time_ns = capture_ns.empty() ? (serial+1)*16666667ull : capture_ns[right]-capture_ns.front()+1;
+        Check(fx.Begin(1,serial+1,time_ns,space,false),"Frayxel group");
         const auto producer_start=clock_type::now();
         for(unsigned j=1;j<factor;++j) {
           const auto phase=fx.Acquire({gpu.list.Get(),source.Get(),targets[j-1].Get(),factor-1,j,false});

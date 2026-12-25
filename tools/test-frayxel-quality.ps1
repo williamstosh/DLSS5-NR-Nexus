@@ -40,7 +40,8 @@ try {
         $includes=@("$hostRoot/src/addons/dlss5","$hostRoot/src","$hostRoot/external/Detours/src","$hostRoot/external/reshade","$hostRoot/external/Streamline/include","$hostRoot/external/DLSS/include") | ForEach-Object { "/I$_" }
         & cl.exe /nologo /std:c++20 /EHsc /W4 /O2 /MT /utf-8 /DNOMINMAX /DWIN32_LEAN_AND_MEAN @includes "/Fo$obj" "/Fe$exe" $source /sourceDependencies (Join-Path $out 'dependencies.json') /link /INCREMENTAL:NO d3d12.lib dxgi.lib dxguid.lib d3dcompiler.lib uuid.lib advapi32.lib user32.lib version.lib
         if($LASTEXITCODE) { throw "quality fixture compile failed: $LASTEXITCODE" }
-        Get-FileHash -LiteralPath (@($source,$dll,$inputFile,$exe) + @(Get-ChildItem -LiteralPath (Join-Path $vfg 'nvvfx/libs') -Filter '*.dll' | ForEach-Object FullName)) |
+        $timestampInput = if (Test-Path -LiteralPath ($inputFile + '.timestamps-ns.txt')) { @($inputFile + '.timestamps-ns.txt') } else { @() }
+        Get-FileHash -LiteralPath (@($source,$dll,$inputFile,$exe) + @($timestampInput) + @(Get-ChildItem -LiteralPath (Join-Path $vfg 'nvvfx/libs') -Filter '*.dll' | ForEach-Object FullName)) |
             ConvertTo-Json | Set-Content -LiteralPath 'inputs.json' -Encoding utf8
         & $exe $inputFile $out $Width $Height $Format $Multiplier $Algorithm $dll $vfg | Tee-Object -FilePath result.log
         if($LASTEXITCODE) { throw "quality fixture failed: $LASTEXITCODE" }
