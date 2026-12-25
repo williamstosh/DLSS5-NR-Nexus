@@ -31,6 +31,8 @@ The development build uses the [upstream 0.8.3 source revision](https://github.c
 
 ## 0.8.3 typed-input regression
 
+See the [0.8.3 full 96-case quality/transport comparison](frayxel-083-update.md) for real and deterministic held-out image metrics, timing and resource accounting.
+
 On the RTX 5090 D, the actual source-built 0.8.3 library reports version `0x00080003`, exports `fxRecordViewsD3D12`, and reports the Balanced capability. The production GPU fixture exercised RGBA8, BGRA8, HDR10 PQ and scRGB 16F with typed and typeless resources: 88 typeless-view outputs were byte-identical to the typed-input images (22 per format). Both sRGB input conversions retained their copy route and all 44 images matched. With the previous 0.8.1 library the optional export is absent; the existing copy paths passed all 132 typeless/sRGB comparisons. The same run exercised actual queue fences, three busy output slots and the nonblocking fourth-slot refusal, including cross-queue failed-record retirement and the subsequent correctly generated image. The separate device-identity fixture also verified the source-built runtime only accepts the same underlying COM device and rejects foreign resources, lists and fences.
 
 The active SDK now links its own static CRT; its PE imports are the system D3D12 and Kernel32 libraries. The pinned 0.8.1 and 0.8.3 builds contain byte-identical shader bundles. The three quality choices and D3D12 interpolation dispatch remain unchanged; the new view route avoids the additional typed copy only where the actual source requires it. Nexus's DX11 and Vulkan bridges use D3D12 inference, so upstream changes confined to the native D3D11 backend do not change those bridges.
