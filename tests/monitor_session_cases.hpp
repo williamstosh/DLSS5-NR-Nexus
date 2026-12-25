@@ -1765,6 +1765,57 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
       set_measurement(stale_model_display);
       check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
             "a stale display group cannot confirm the current native model");
+      // A native-game fallback and successful Nexus takeover can have the
+      // exact same physical multiplier. The actual producer receipt must
+      // change the label, and independent FG Off must not hide native FG.
+      namespace rate = addon::output_framerate;
+      const auto saved_output = [&] {
+        std::shared_lock lock(rate::internal::state.mutex);
+        return rate::internal::state.present.at(output_a.swapchain);
+      }();
+      publish_native({});
+      r::independent_fg_enabled.store(0);
+      measured.latest_complete_multiplier = 3;
+      set_measurement(measured);
+      constexpr uintptr_t native_feature = 0xFCB01;
+      const auto stamp = r::SteadyNowNs();
+      rate::ObserveNativeEvaluation(output_a, 3, true, stamp, native_feature, std::nullopt,
+          rate::NativeEvaluationPhase{.count = 2, .index = 1, .frame = 17, .source = buffer_a[0], .thread = 1, .streamline = true});
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+            "one native phase and a physical 3x group do not identify the native producer");
+      rate::ObserveNativeEvaluation(output_a, 3, true, r::SteadyNowNs(), native_feature, std::nullopt,
+          rate::NativeEvaluationPhase{.count = 2, .index = 2, .frame = 17, .source = buffer_a[0], .thread = 1, .streamline = true});
+      const auto& passive = r::RefreshMonitorSnapshot(true).summary;
+      check(passive.algorithm == ui::Tr("Native DLSS-G") && passive.pacing == "Streamline",
+            "native DLSS-G and actual Streamline owner remain visible with Nexus FG Off");
+      measured.latest_complete_multiplier = 2;
+      set_measurement(measured);
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+            "a different display group does not confirm native model evidence");
+      measured.latest_complete_multiplier = 3;
+      set_measurement(measured);
+      r::independent_fg_enabled.store(1);
+      rate::ObserveNativeEvaluation(output_a, 3, true, r::SteadyNowNs(), native_feature, std::nullopt,
+          rate::NativeEvaluationPhase{});
+      publish_native(panel::DlssMfgChoice{.model = 1, .multiplier = 3});
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm == "XeSS-FG",
+            "same physical 3x switches to the actual XeSS model after takeover");
+      publish_native({});
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+            "a rejected XeSS group and equal display count cannot resurrect a stale native algorithm");
+      rate::ObserveNativeEvaluation(output_a, 3, true, r::SteadyNowNs(), native_feature, std::nullopt,
+          rate::NativeEvaluationPhase{.count = 2, .index = 1, .frame = 18, .source = buffer_a[0], .thread = 1, .streamline = true});
+      rate::ObserveNativeEvaluation(output_a, 3, true, r::SteadyNowNs(), native_feature, std::nullopt,
+          rate::NativeEvaluationPhase{.count = 2, .index = 2, .frame = 18, .source = buffer_a[0], .thread = 1, .streamline = true});
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm == ui::Tr("Native DLSS-G"),
+            "completed real native fallback restores its distinct producer name at unchanged 3x");
+      rate::ObserveNativeEvaluation(output_a, 0, false, r::SteadyNowNs(), native_feature);
+      check(r::RefreshMonitorSnapshot(true).summary.algorithm.empty(),
+            "native FG disable or failed evaluation withdraws the old algorithm immediately");
+      {
+        std::unique_lock lock(rate::internal::state.mutex);
+        rate::internal::state.present.at(output_a.swapchain) = saved_output;
+      }
       {
         const addon::RuntimeLock lock(r::runtime_mutex);
         auto& stream = r::present_streams.at(key);
