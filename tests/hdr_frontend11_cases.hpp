@@ -290,8 +290,13 @@ inline void Run(backend::CreateFrontendDx11 create, backend::WindowFunctionsDx12
               && domain == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
               && NexusTemporalCaptureHostGuiFrontendDx11(frontend.Get(), app.Get(), gui.Get()), "DX11 capture source SDR independent of scRGB output");
       create.application_context->ClearRenderTargetView(app_view.Get(), full);
-      require(frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING
-              && frontend->Present(0, 0) == S_OK && test.recordings == 1 && test.separated == 1 && test.submissions == 1,
+      const auto first_present = frontend->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+      require(first_present == DXGI_ERROR_WAS_STILL_DRAWING, "DX11 split renderer enters Present retry");
+      const auto second_present = frontend->Present(0, 0);
+      std::cout << "DX11_HDR_SPLIT present=" << std::hex << static_cast<uint32_t>(second_present) << std::dec
+                << " recordings=" << test.recordings << " separated=" << test.separated << " submissions=" << test.submissions << '\n';
+      require(second_present == S_OK, "DX11 split renderer retries Present successfully");
+      require(test.recordings == 1 && test.separated == 1 && test.submissions == 1,
               "DX11 split renderer submits one actual source across retry");
       require(test.delivered.final_color == test.layer_frame.clean_hdr && test.delivered.ui == test.layer_frame.linear_gui
               && test.delivered.complete_base == test.layer_frame.full.output && test.delivered.complete_base != test.delivered.final_color
