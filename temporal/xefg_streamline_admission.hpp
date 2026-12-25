@@ -22,6 +22,7 @@ struct InitialXeSSAdmission {
   fg_route_recommendation::Demand demand;
   fg_route_recommendation::Algorithm algorithm = fg_route_recommendation::Algorithm::XESS;
   bool streamline_matches = true, independent_matches = true, streamline_default = false;
+  bool automatic_vfg_fallback = false;
   uint32_t model_maximum = 0;
   Reason excluded = Reason::NONE;
   bool retired = false;

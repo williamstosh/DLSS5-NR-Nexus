@@ -7,12 +7,37 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <map>
 
 namespace renodx::addons::dlss5::fg_route_recommendation {
 
 enum class Algorithm : uint8_t { XESS, DLSS, VFG, FSR, FRAYXEL };
 enum class Method : uint8_t { STREAMLINE, INTEL_SDK, NEXUS, FSR };
 enum class Support : uint8_t { UNKNOWN, UNSUPPORTED, SUPPORTED };
+// Capability observations belong to a concrete adapter. Unknown is not a
+// permanent verdict, and another adapter's result cannot replace an owner.
+class VfgAdapterAdmissions {
+ public:
+  Support Find(uint64_t adapter) const {
+    const auto found = known_.find(adapter);
+    return found == known_.end() ? Support::UNKNOWN : found->second;
+  }
+  void Remember(uint64_t adapter, Support support) {
+    if (support != Support::UNKNOWN) known_[adapter] = support;
+  }
+ private:
+  std::map<uint64_t, Support> known_;
+};
+
+struct ImplicitOutputModel {
+  uint32_t model;
+  bool vfg_fallback;
+};
+constexpr ImplicitOutputModel SelectImplicitOutputModel(bool implicit, uint32_t requested_model, Support vfg) {
+  const bool fallback = implicit && requested_model == 2 && vfg == Support::UNSUPPORTED;
+  return {fallback ? 1u : requested_model, fallback};
+}
+
 enum class Reason : uint8_t { NONE, PENDING, DEVICE_OR_RUNTIME, FORMAT, INPUT, WINDOW, MULTIPLIER, DYNAMIC };
 
 struct RetiredStreamlineTrial {

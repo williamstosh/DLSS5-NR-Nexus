@@ -38768,7 +38768,12 @@ inline std::optional<temporal_backend::WindowResult> ObserveVulkanFg(
   actual.current_output = observation.registered;
   actual.owner = observation.mfg ? panel::Owner::NEXUS_DLSS_MFG
       : observation.independent_attached ? panel::Owner::NEXUS_FSR : panel::Owner::NONE;
-  if (observation.mfg) actual.dlss = dlss_mfg_startup.load(std::memory_order_acquire);
+  if (observation.mfg) {
+    auto choice = dlss_mfg_startup.load(std::memory_order_acquire);
+    if (observation.mfg_model) choice.model = *observation.mfg_model;
+    actual.dlss = choice;
+    actual.automatic_vfg_fallback = observation.automatic_vfg_fallback;
+  }
   if (observation.mfg_live_rate) actual.dlss_rate = observation.mfg_rate;
   const auto& driver = observation.driver;
   const bool failed = driver && driver->native_result != VK_SUCCESS && driver->native_result != VK_SUBOPTIMAL_KHR;
@@ -42921,6 +42926,24 @@ inline void DrawSectionMonitorSettings() {
 // i18n: end
 inline profile_ui::FirstInstallEvidence first_install_evidence = profile_ui::FirstInstallEvidence::UNKNOWN;
 
+inline void PublishMatchedImplicitFgOutput(const ui::independent_fg_panel::Runtime& actual) {
+  // Only the runtime's matched presentation owner may publish the local
+  // compatibility choice; neither an enumerated GPU nor an auxiliary
+  // device/candidate can edit another window's frozen model.
+  if (!actual.current_output || !actual.installed_engine) return;
+  const std::unique_lock lock(fg_route_state.mutex);
+  if (!fg_route_state.intent.ImplicitRoute() || fg_route_state.intent.pending_algorithm
+      || auto_fg_vfg_unavailable.load(std::memory_order_relaxed) == actual.automatic_vfg_fallback) return;
+  auto_fg_vfg_unavailable.store(actual.automatic_vfg_fallback, std::memory_order_release);
+  fg_route_state.intent = fg_route_config::Decode(fg_route_state.raw, {}, actual.automatic_vfg_fallback);
+  fg_route_state.intent.revision = fg_route_state.revision.fetch_add(1, std::memory_order_acq_rel) + 1;
+  dlss_mfg_model.store(fg_route_state.intent.route.model, std::memory_order_release);
+  if (!fg_route_state.raw.contains("NRTemporalGuideEstimation"))
+    temporal_guide_estimation_enabled.store(fg_route_config::UsesImplicitXeSSEstimation(
+        fg_route_state.raw, fg_route_state.intent, actual.automatic_vfg_fallback), std::memory_order_release);
+  RefreshFgMenuRequestLocked();
+}
+
 inline void CompleteDriverSettings() {
   if (ui::driver_settings::state.Poll() && kSetStreamlineLimiter.Get() == 0.f) {
     kSetStreamlineLimiter.Commit(1.f);
@@ -42991,6 +43014,7 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
   if (driver_manager.ManagementTickDue(requested_streamline, driver_now)) {
     const auto actual = runtime ? ReadFrameGenerationWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs()).actual
                                 : ui::independent_fg_panel::Runtime{};
+    PublishMatchedImplicitFgOutput(actual);
     const bool owns_output = actual.current_output && actual.owner == ui::independent_fg_panel::Owner::NEXUS_DLSS_MFG;
     const bool active = owns_output && actual.dlss_rate
         && (actual.enabled.value_or(false) || actual.dlss_rate->dynamic.enabled || actual.dlss_rate->driver_dynamic);
@@ -45348,10 +45372,11 @@ inline void LoadConfiguration() {
   }
   const auto startup_intent = ReadFgRouteIntent();
   const auto pending_algorithm = startup_intent.pending_algorithm;
-  auto startup_engine = startup_intent.route.backend;
-  auto startup_model = startup_intent.route.model;
-  independent_dxgi_backend.store(startup_engine, std::memory_order_relaxed);
-  dlss_mfg_model.store(startup_model, std::memory_order_relaxed);
+  const auto frozen_route = fg_route_config::Decode(fg_raw).route;
+  auto startup_engine = frozen_route.backend;
+  auto startup_model = frozen_route.model;
+  independent_dxgi_backend.store(startup_intent.route.backend, std::memory_order_relaxed);
+  dlss_mfg_model.store(startup_intent.route.model, std::memory_order_relaxed);
   if (pending_algorithm) {
     const auto algorithm = static_cast<fg_route_recommendation::Algorithm>(*pending_algorithm);
     const auto demand = fg_route_demand::Read(fg_raw, startup_intent.route, algorithm).demand;

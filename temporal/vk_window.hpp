@@ -458,6 +458,7 @@ struct PresentOutputReceipt {
   bool generated_submitted = false;
   bool mfg_live_rate = false;
   std::optional<uint32_t> mfg_model;
+  bool automatic_vfg_fallback = false;
   uint32_t mfg_submitted_rate = 0;
   uint32_t mfg_rejected_rate = 0;
   temporal_backend::dlss_mfg::LiveRateStatus mfg_rate{};
@@ -526,6 +527,10 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
       }
       receipt.ffx_pacing = window->ffx_pacing;
       receipt.mfg_live_rate = window->mfg_live_rate;
+      if (window->mfg) {
+        receipt.mfg_model = window->mfg->InstalledModel();
+        receipt.automatic_vfg_fallback = window->mfg->AutomaticVfgFallback();
+      }
       receipt.mfg_rate = window->mfg_rate;
       receipt.mfg_submitted_rate = receipt.mfg_rate.delivered;
       receipt.mfg_rejected_rate = receipt.mfg_rate.refused;

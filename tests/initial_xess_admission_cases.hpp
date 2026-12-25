@@ -61,6 +61,26 @@ void Run(Check&& check) {
   fallback.erase("NRTemporalGuideEstimation");
   check(!UsesImplicitXeSSEstimation(fallback, Decode(fallback, {}, true), true),
         "native-only request does not silently start estimation");
+  using fg_route_recommendation::SelectImplicitOutputModel;
+  using fg_route_recommendation::VfgAdapterAdmissions;
+  using DeviceSupport = fg_route_recommendation::Support;
+  for (bool a_first : {false, true}) {
+    VfgAdapterAdmissions adapters;
+    const uint64_t a = 11, b = 22;
+    adapters.Remember(a_first ? a : b, a_first ? DeviceSupport::UNSUPPORTED : DeviceSupport::SUPPORTED);
+    adapters.Remember(a_first ? b : a, a_first ? DeviceSupport::SUPPORTED : DeviceSupport::UNSUPPORTED);
+    check(SelectImplicitOutputModel(true, 2, adapters.Find(a)).model == 1
+        && SelectImplicitOutputModel(true, 2, adapters.Find(b)).model == 2,
+        "adapter order never changes another output's implicit model");
+    adapters.Remember(33, DeviceSupport::UNKNOWN);
+    check(SelectImplicitOutputModel(true, 2, adapters.Find(33)).model == 2,
+        "unknown adapter preserves requested default");
+    adapters.Remember(33, DeviceSupport::UNSUPPORTED);
+    check(SelectImplicitOutputModel(true, 2, adapters.Find(33)).vfg_fallback
+        && SelectImplicitOutputModel(false, 2, adapters.Find(33)).model == 2
+        && SelectImplicitOutputModel(true, 2, adapters.Find(b)).model == 2,
+        "a later matched unsupported adapter selects only its own implicit XeSS choice");
+  }
   check(fg_route_config::MfgRate({{AUTO_NATIVE_MD,"1"}}).implicit_auto
       && fg_route_config::MfgRate({}).implicit_auto,
         "new route evidence preserves native Dynamic Auto default");
