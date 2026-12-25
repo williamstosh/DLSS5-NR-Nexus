@@ -27722,7 +27722,8 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
     ObserveSrBenchmarkRenderInput(parameters, pre_sr);
 #endif
     const auto direct = (frame_generation && source_scope.owner && !InsideDirectCall()
-        ? TryNativeGameXeFG(command_list, handle, parameters, prefg_bindings, native_source_identity, native_output) : std::nullopt);
+        ? TryNativeGameXeFG(command_list, handle, parameters, prefg_bindings, native_source_identity,
+            native_receipt_output ? native_receipt_output : native_output) : std::nullopt);
 #if defined(NR_NEXUS_DEV_CONTROL)
     NativeGameMfgEvaluateProbe fg_evaluate;
     if (frame_generation && source_scope.owner && !direct && !InsideDirectCall()) {
@@ -28133,7 +28134,8 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
     ObserveSrBenchmarkRenderInput(parameters, pre_sr);
 #endif
     const auto direct = (frame_generation && source_scope.owner && !InsideDirectCall()
-        ? TryNativeGameXeFG(command_list, handle, parameters, prefg_bindings, native_source_identity, native_output) : std::nullopt);
+        ? TryNativeGameXeFG(command_list, handle, parameters, prefg_bindings, native_source_identity,
+            native_receipt_output ? native_receipt_output : native_output) : std::nullopt);
 #if defined(NR_NEXUS_DEV_CONTROL)
     NativeGameMfgEvaluateProbe fg_evaluate;
     if (frame_generation && source_scope.owner && !direct && !InsideDirectCall()) {
