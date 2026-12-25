@@ -12,6 +12,8 @@
 #include <stdexcept>
 #include <thread>
 
+#include "ngx_module_policy.hpp"
+
 namespace native_fg_frame_cases {
 namespace options = renodx::addons::dlss5::fg::native_options;
 namespace source = options::frame_source;
@@ -189,6 +191,16 @@ inline int Run() {
   mock_calls.store(0);
   mock_result = sl::Result::eOk;
   try {
+    using renodx::addons::dlss5::ngx_module::ScanCandidate;
+    check(!ScanCandidate(L"nvngx_truehdr.dll") && !ScanCandidate(L"nvngx_vsr.dll"),
+          "private video NGX features remain outside all API detour candidates");
+    check(!ScanCandidate(L"nvngx_dlssnr.dll") && !ScanCandidate(L"nvngx_dlssg_alt.dll")
+              && !ScanCandidate(L"nvngx_deepdvc.dll") && !ScanCandidate(L"kernel32.dll"),
+          "existing NR, FG, DeepDVC and unrelated exclusions remain intact");
+    check(ScanCandidate(L"_nvngx.dll") && ScanCandidate(L"nvngx.dll")
+              && ScanCandidate(L"nvngx_dlss.dll") && ScanCandidate(L"nvngx_dlssd.dll")
+              && ScanCandidate(L"nvngx_driver_dlss_copy.dll") && ScanCandidate(L"nvngx_latewarp.dll"),
+          "known, renamed, and future NGX DLSS-compatible copies remain eligible");
     {
       const HMODULE unrelated = GetModuleHandleW(L"kernel32.dll");
       check(unrelated != nullptr, "unrelated loaded module for the D3D12 NGX probe");

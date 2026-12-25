@@ -115,6 +115,7 @@
 #include "root_arguments.hpp"
 #include "runtime_lock.hpp"
 #include "runtime_image.hpp"
+#include "ngx_module_policy.hpp"
 #include "sr/driver.hpp"
 #include "sr/native_resolution.hpp"
 #include "sr/ffx_dx12.hpp"
@@ -29127,7 +29128,7 @@ inline void InstallHooks(bool initializing_dx12 = false, bool initializing_dx11 
   // Robust NGX detouring.  We no longer rely on a hard-coded name list alone:
   // we first try the well-known copies, then scan every loaded module whose
   // name contains "nvngx" - a DENYLIST scope, not an allowlist: every such
-  // module is a candidate EXCEPT the NR and Video SR runtimes, every
+  // module is a candidate EXCEPT the NR, Video SR and TrueHDR runtimes, every
   // frame-generation plugin (nvngx_dlssg*), which NR never processes and
   // which must stay undetoured for the game's DLSSG path, and DeepDVC, which
   // sits on that path too.  This catches game-local plugin copies and any
@@ -29344,11 +29345,7 @@ inline void InstallHooks(bool initializing_dx12 = false, bool initializing_dx11 
             || w.find(L"ffx") != std::wstring::npos || w.find(L"fsr") != std::wstring::npos
             || w.find(L"xess") != std::wstring::npos || w.ends_with(L".addon") || w.ends_with(L".addon64");
         if (candidate && me.hModule != addon_module) upscalers.push_back(me.hModule);
-        if (w.find(L"nvngx") == std::wstring::npos) continue;   // only NGX copies
-        if (w.find(L"dlssnr") != std::wstring::npos) continue;   // never hook our NR runtime
-        if (w == L"nvngx_vsr.dll") continue;                    // video-only Feature 16, no DLSS calls
-        if (w.find(L"dlssg") != std::wstring::npos) continue;    // never detour the frame-generation plugin
-        if (w.find(L"deepdvc") != std::wstring::npos) continue;  // frame-generation pipeline plugin
+        if (!ngx_module::ScanCandidate(w)) continue;
         // A DENYLIST, by executive decision (compatibility first): any
         // OTHER nvngx* module is a hook candidate - driver variants, renamed
         // or versioned plugin copies the exact-name list cannot know, and
@@ -29437,7 +29434,7 @@ inline void InstallHooks(bool initializing_dx12 = false, bool initializing_dx11 
         Log(reshade::log::level::warning,
             "hooked NGX module by scan: " + NarrowPath(candidate.display.c_str())
                 + " is not a known NGX core or DLSS plugin name; D3D12 NGX exports"
-                  " in nvngx* modules are eligible except the NR and VSR runtimes, frame"
+                  " in nvngx* modules are eligible except the NR, VSR and TrueHDR runtimes, frame"
                   " generation and DeepDVC. Non-DLSS evaluates pass through");
       }
     }
