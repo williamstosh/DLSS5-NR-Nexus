@@ -5212,6 +5212,18 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           publish_batch(source, interpolations);
         }
       };
+      // The physical counter proves accepted cadence; the presenter separately
+      // publishes a completed B/I group receipt for a discrete multiplier.
+      const auto set_live_group = [&](bool enabled, uint32_t delivered) {
+        {
+          renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+          auto& observed = *runtime::present_streams.at(owner_key).temporal_xefg_ui;
+          observed.live_rate = enabled;
+          observed.delivered_multiplier = delivered;
+        }
+        std::this_thread::sleep_for(std::chrono::nanoseconds(runtime::kIndependentHeadlineRefreshNs));
+        settle();
+      };
       const auto check_accepted = [&](double expected) {
         const auto& monitor = runtime::monitor_snapshot.monitor;
         check(std::exchange(calls.accepted, 0u) > 0 && monitor.output_rates.accepted_output_fps.has_value()
@@ -5285,8 +5297,19 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       settle();
       check_accepted(30.);
-      check(runtime::monitor_snapshot.monitor.summary.fg == "3x",
-            "two physical I submissions and one B reach the production F11 multiplier");
+      {
+        const auto& monitor = runtime::monitor_snapshot.monitor;
+        check(monitor.summary.fg == ui::Tr("Pending confirmation")
+                  && !monitor.output_rates.xefg_applied_multiplier
+                  && std::abs(monitor.output_rates.accepted_multiplier - 3.) < .05
+                  && monitor.summary.fg_tip.find("Observed ~3.0x") != std::string::npos,
+              "the rolling 3x acceptance ratio stays diagnostic until a complete group is confirmed");
+      }
+      set_live_group(true, 3);
+      check(runtime::monitor_snapshot.monitor.summary.fg == "3x"
+                && runtime::monitor_snapshot.monitor.output_rates.xefg_applied_multiplier == 3u
+                && runtime::monitor_snapshot.monitor.output_rates.accepted_multiplier == 0.,
+            "the independent presenter's confirmed B and two I group reaches the production F11 multiplier");
       check(runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::INTEL_SDK,
             "F11 projects the current Intel window's submitted pacing owner");
       {
@@ -5297,6 +5320,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::UNCONFIRMED,
             "a reset removes the old SDK label on the next F11 draw");
 
+      set_live_group(false, 0);
       ++calls.generation;
       calls.physical_rate = {};
       publish_batch(1, 0, false);
@@ -5312,9 +5336,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       publish_groups(3);
       settle();
       check_accepted(40.);
+      check(runtime::monitor_snapshot.monitor.summary.fg == ui::Tr("Pending confirmation"),
+            "accepted 4x cadence alone cannot inherit a previous confirmed multiplier");
+      set_live_group(true, 4);
       check(runtime::monitor_snapshot.monitor.summary.fg == "4x"
                 && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::NEXUS,
-            "a matching Nexus submission supplies the 4x F11 pacing owner");
+            "a matching Nexus complete group supplies the 4x F11 pacing owner");
+      set_live_group(false, 0);
 
       const auto set_dynamic_receipt = [&](backend::standalone_xefg::DynamicStatus receipt) {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
@@ -5345,16 +5373,6 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && runtime::monitor_snapshot.monitor.output_rates.accepted_multiplier == 0.
                 && runtime::monitor_snapshot.monitor.fg_pacing_owner == backend::PacingOwner::NEXUS,
             "F11 uses the current paired physical receipt and matching pacing owner, not the older 4x rate");
-      const auto set_live_group = [&](bool enabled, uint32_t delivered) {
-        {
-          renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
-          auto& observed = *runtime::present_streams.at(owner_key).temporal_xefg_ui;
-          observed.live_rate = enabled;
-          observed.delivered_multiplier = delivered;
-        }
-        std::this_thread::sleep_for(std::chrono::nanoseconds(runtime::kIndependentHeadlineRefreshNs));
-        settle();
-      };
       set_dynamic_receipt({.intent = 7, .source_epoch = 1, .source_sequence = 11, .desired = 6,
           .applied = 6, .last_confirmed = 6, .multiplier_seen = 6, .accepted_mask = 3,
           .delivery = backend::standalone_xefg::DynamicDelivery::CONFIRMED,
@@ -5375,6 +5393,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       set_live_group(false, 0);
       publish_groups(3);
       settle();
+      check(runtime::monitor_snapshot.monitor.summary.fg == ui::Tr("Pending confirmation"),
+            "returning to fixed XeFG waits for a new complete group");
+      set_live_group(true, 4);
       check(runtime::monitor_snapshot.monitor.summary.fg == "4x",
             "a fresh complete group restores the normal fixed XeFG readout");
       std::puts("PASS F11 XeFG Auto pending, base-only and physical confirmation");
