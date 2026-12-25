@@ -1,0 +1,21 @@
+--- a/frayxel/midpoint.hlsl
++++ b/frayxel/midpoint.hlsl
+@@ -193,9 +193,15 @@
+             float2 p = center + float2(x,y) * stepSize + 0.5;
+             float2 a = luma.SampleLevel(linearClamp, p / size, 0);
+             float2 b = luma.SampleLevel(linearClamp, (p + delta) / size, 0);
+-            cost += abs(a - b.yx);
+-        }
+-    }
++            float2 d = a - b.yx;
++            cost += d*d;
++        }
++    }
++#ifdef FX_FINE_GRID
++    cost = sqrt(cost * 9.0);
++#else
++    cost = sqrt(cost * (sparse ? 13.0 : 25.0));
++#endif
+ #ifndef FX_FINE_GRID
+     // Keep the penalty relative to a 25-tap cost on intermediate levels.
+     // Preserve the generic shader's conditional scaling even when tap

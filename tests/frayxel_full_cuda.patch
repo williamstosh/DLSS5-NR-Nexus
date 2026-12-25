@@ -1,0 +1,70 @@
+--- a/native/d3d12.cpp
++++ b/native/d3d12.cpp
+@@ -26,6 +26,7 @@
+     cmd->ResourceBarrier(1, &b);
+ }
+
++#include "coarse_interop.inl"
+ struct Pipelines {
+     ComPtr<ID3D12RootSignature> root;
+     std::map<std::string, ComPtr<ID3D12PipelineState>> cache;
+@@ -69,6 +70,7 @@
+     std::vector<ID3D12PipelineState *> shaders;
+     PhasePipelines<ID3D12PipelineState *> phases;
+     U stride;
++    std::unique_ptr<CudaGraph> cachedCuda;
+
+     Dispatch(ID3D12Device *d, const Graph &p, Pipelines &shared) : root(shared.root.Get()) {
+         D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, U(p.passes.size()) * 8,
+@@ -119,7 +121,10 @@
+     // Inputs in NON_PIXEL_SHADER_RESOURCE. Other images start as UAV.
+     // Intermediate writes become shader reads. Final outputs stay in UAV.
+     void record(ID3D12GraphicsCommandList *cmd, const Graph &p, const std::vector<Resource> &images,
+-                U rate = 0, U mask = 0, ID3D12QueryHeap *timer = nullptr) {
++                U rate = 0, U mask = 0, ID3D12QueryHeap *timer = nullptr, ID3D12CommandQueue *expQueue = nullptr) {
++        auto* suffix=cmd;
++        CudaGraph *experimental=nullptr;
++        if(expQueue && std::any_of(p.passes.begin(),p.passes.end(),[](const Pass& x){return std::string(x.name)=="coarse";})) { if(!cachedCuda)cachedCuda=std::make_unique<CudaGraph>(expQueue);experimental=cachedCuda.get();experimental->reset();cmd=experimental->list.Get(); }
+         bool flow = true;
+         if (timer) cmd->EndQuery(timer, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+         cmd->SetComputeRootSignature(root);
+@@ -135,10 +140,13 @@
+                 cmd->EndQuery(timer, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                 flow = false;
+             }
++            if(experimental && std::string(pass.name)=="coarse") {
++                experimental->replace(pass,images,suffix);cmd=suffix;cmd->SetComputeRootSignature(root);cmd->SetDescriptorHeaps(1,heap.GetAddressOf());
++            } else {
+             cmd->SetPipelineState(phases.select(p, pass, shaders[i]));
+             cmd->SetComputeRootConstantBufferView(0, constants->GetGPUVirtualAddress() + i * sizeof(Settings));
+             cmd->SetComputeRootDescriptorTable(1, gpu);
+-            cmd->Dispatch(pass.x, pass.y, 1);
++            cmd->Dispatch(pass.x, pass.y, 1); }
+             pass.forScratchWrites([&](U id) {
+                 transition(cmd, images[id].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+--- a/native/realtime_d3d12.inl
++++ b/native/realtime_d3d12.inl
+@@ -12,11 +12,12 @@
+         Resource readback;
+     };
+     FxD3D12 fx;
++    ComPtr<ID3D12CommandQueue> experimentQueue;
+     D3D12_COMMAND_LIST_TYPE type;
+     UINT64 frequency = 0;
+     std::array<Slot, FXRT_SLOT_COUNT> jobs;
+
+-    Native12(ID3D12Device *d, ID3D12CommandQueue *q) : fx(d, FX_MAX_FLOW_MULTIPLIER, nullptr), type(q->GetDesc().Type) {}
++    Native12(ID3D12Device *d, ID3D12CommandQueue *q) : fx(d, FX_MAX_FLOW_MULTIPLIER, nullptr), type(q->GetDesc().Type), experimentQueue(q) {}
+     void timers(ID3D12CommandQueue *q) {
+         check(q->GetTimestampFrequency(&frequency));
+         D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 3};
+@@ -102,7 +103,7 @@
+         if (mask) {
+             auto &slot = *fx.slots[in.slot];
+             slot.work.record(cmd, slot.graph, slot.images, in.multiplier, mask,
+-                             timed ? j.timer.Get() : nullptr);
++                             timed ? j.timer.Get() : nullptr, experimentQueue.Get());
+             if (timed)
+                 cmd->ResolveQueryData(j.timer.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 3, j.readback.Get(), 0);
+         }
