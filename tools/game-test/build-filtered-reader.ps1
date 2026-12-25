@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$VcVars64)
+param([string]$VcVars64, [string]$OutputPath = '.local/game-test/read-vfg-etl.exe')
 
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
@@ -9,7 +9,10 @@ if ([IO.Path]::GetPathRoot($root) -ine 'D:\') {
 . (Join-Path $root 'tools/project-paths.ps1')
 . (Join-Path $root 'tests/test-support.ps1')
 
-$target = Resolve-NexusProjectPath -Root $root -Path '.local/game-test/read-vfg-etl.exe'
+$target = Resolve-NexusProjectPath -Root $root -Path $OutputPath
+if (!$target.StartsWith((Join-Path $root 'tmp') + '\', [StringComparison]::OrdinalIgnoreCase) -and !$target.StartsWith((Join-Path $root '.local/game-test') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Use project tmp or .local/game-test for the reader.'
+}
 $work = Initialize-TestOutput (Join-Path $root ('tmp/read-vfg-etl-build-' + [guid]::NewGuid().ToString('N')))
 $environment = @{}
 foreach ($name in @('TEMP', 'TMP', 'TMPDIR', 'PATH', 'INCLUDE', 'LIB', 'LIBPATH', 'WindowsSdkDir', 'WindowsSDKVersion', 'VCToolsInstallDir')) {

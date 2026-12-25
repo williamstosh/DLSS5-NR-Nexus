@@ -9,13 +9,17 @@
 #include <array>
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <initializer_list>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #pragma comment(lib, "advapi32.lib")
@@ -24,7 +28,11 @@
 namespace {
 
 constexpr GUID NEXUS{0xc00e8f13, 0xa380, 0x4f1c, {0xb7, 0x63, 0x76, 0x5f, 0x85, 0x2b, 0x4e, 0x1f}};
+constexpr GUID DXGK{0x802ec45a, 0x1e99, 0x4b83, {0x99, 0x20, 0x87, 0xc9, 0x82, 0x77, 0xba, 0x9d}};
+constexpr GUID XE_FG{0x87f2230c, 0x53b5, 0x43b5, {0x8e, 0xe0, 0x10, 0x6d, 0x7a, 0x6a, 0x62, 0xdd}};
 constexpr GUID DXGI{0xca11c036, 0x0102, 0x4a2d, {0xa6, 0xad, 0xf0, 0x3c, 0xfe, 0xd5, 0xd3, 0xc9}};
+constexpr char DXGK_XML[] = "{802ec45a-1e99-4b83-9920-87c98277ba9d}";
+constexpr char XE_FG_XML[] = "{87f2230c-53b5-43b5-8ee0-106d7a6a62dd}";
 constexpr char NEXUS_XML[] = "{c00e8f13-a380-4f1c-b763-765f852b4e1f}";
 constexpr char DXGI_XML[] = "{ca11c036-0102-4a2d-a6ad-f03cfed5d3c9}";
 constexpr char ETW_XML[] = "{9e814aad-3204-11d2-9a82-006008a86939}";
@@ -84,6 +92,10 @@ struct Reader {
   FILE* output = nullptr;
   bool failed = false;
   size_t nexus_events = 0, dxgi_events = 0;
+  bool native_quality = false;
+  uint64_t hwnd = 0, range_start = 0, range_end = 0;
+  std::set<uint64_t> native_sequences, native_sources;
+  size_t native_kernel_events = 0, native_sdk_events = 0;
   std::vector<BYTE> metadata;
   std::vector<wchar_t> formatted = std::vector<wchar_t>(256);
   std::string xml;
@@ -171,13 +183,79 @@ struct Reader {
     return {start, static_cast<size_t>(end - start)};
   }
 
+  static uint64_t KernelNumber(EVENT_RECORD& event, const wchar_t* name, ULONG index = ULONG_MAX) {
+    PROPERTY_DATA_DESCRIPTOR descriptor{reinterpret_cast<ULONGLONG>(name), index, 0};
+    ULONG size = 0;
+    uint64_t value = 0;
+    const auto measured = TdhGetPropertySize(&event, 0, nullptr, 1, &descriptor, &size);
+    if (measured != ERROR_SUCCESS) Fail("TdhGetPropertySize(native kernel)", measured);
+    if (size == 0 || size > sizeof(value)) throw std::runtime_error("Invalid native kernel scalar size");
+    const auto read = TdhGetProperty(&event, 0, nullptr, 1, &descriptor, size, reinterpret_cast<BYTE*>(&value));
+    if (read != ERROR_SUCCESS) Fail("TdhGetProperty(native kernel)", read);
+    return value;
+  }
+
+  void KernelFields(EVENT_RECORD& event, std::wstring_view task,
+                    std::initializer_list<std::pair<const char*, uint64_t>> fields) {
+    BeginEvent(event.EventHeader, DXGK_XML, task);
+    for (const auto& [key, value] : fields) {
+      xml += "<Data Name=\"";
+      xml += key;
+      xml += "\">" + std::to_string(value) + "</Data>";
+    }
+    EndEvent();
+    ++native_kernel_events;
+  }
+
+  // Present packets and target-window packets must originate in this PID.
+  // The kernel's scan events may run outside it. Retain only submit sequences
+  // already observed for this game and its target VidPn source. A 259 MMIO
+  // notification is kept as a competing earlier receipt, never as SyncDPC.
+  void NativeKernel(EVENT_RECORD& event) {
+    const auto& h = event.EventHeader;
+    const auto q = static_cast<uint64_t>(h.TimeStamp.QuadPart);
+    if (q < range_start || q > range_end) return;
+    const unsigned id = h.EventDescriptor.Id;
+    if (h.ProcessId == pid && id == 178) {
+      const auto seq = KernelNumber(event, L"SubmitSequence");
+      if (!KernelNumber(event, L"bPresent")) return;
+      native_sequences.insert(seq);
+      KernelFields(event, L"NativeSubmission", {{"SubmitSequence", seq}});
+    } else if (h.ProcessId == pid && id == 184) {
+      if (KernelNumber(event, L"hWindow") != hwnd) return;
+      const auto vidpn = KernelNumber(event, L"VidPnSourceId");
+      native_sources.insert(vidpn);
+      KernelFields(event, L"NativeWindow", {{"HWND", hwnd}, {"VidPnSourceId", vidpn},
+          {"FlipInterval", KernelNumber(event, L"FlipInterval")}, {"ReturnStatus", KernelNumber(event, L"ReturnStatus")}});
+    } else if (id == 17 || id == 259 || id == 273 || id == 382) {
+      const auto source = KernelNumber(event, L"VidPnSourceId");
+      if (!native_sources.contains(source)) return;
+      if (id == 259 && KernelNumber(event, L"FlipEntryStatusAfterFlip") != 11) return;
+      const auto count = (id == 273 || id == 382 ? KernelNumber(event, L"FlipEntryCount") : 1);
+      if (count > 32) throw std::runtime_error("Unexpected native scan entry count");
+      for (ULONG i = 0; i < count; ++i) {
+        const auto sequence = KernelNumber(event, id == 17 ? L"FlipFenceId" : L"FlipSubmitSequence",
+            id == 273 || id == 382 ? i : ULONG_MAX) >> 32u;
+        if (native_sequences.contains(sequence)) {
+          KernelFields(event, L"NativeScan", {{"SubmitSequence", sequence}, {"VidPnSourceId", source}});
+        }
+      }
+    }
+  }
+
   void Event(EVENT_RECORD& event) {
     const auto& identity = event.EventHeader;
+    if (native_quality && IsEqualGUID(identity.ProviderId, DXGK)) {
+      NativeKernel(event);
+      return;
+    }
     if (identity.ProcessId != pid) return;
     const auto id = identity.EventDescriptor.Id;
     const bool nexus = IsEqualGUID(identity.ProviderId, NEXUS);
-    const bool dxgi = IsEqualGUID(identity.ProviderId, DXGI) && (id == 42 || id == 43 || id == 55 || id == 56);
-    if (!nexus && !dxgi) return;
+    const bool dxgi = IsEqualGUID(identity.ProviderId, DXGI)
+        && (id == 42 || id == 43 || (!native_quality && (id == 55 || id == 56)));
+    const bool intel = native_quality && IsEqualGUID(identity.ProviderId, XE_FG);
+    if (!nexus && !dxgi && !intel) return;
 
     ULONG size = static_cast<ULONG>(metadata.size());
     auto* info = reinterpret_cast<TRACE_EVENT_INFO*>(metadata.data());
@@ -196,6 +274,15 @@ struct Reader {
     const auto task = MetadataText((info->DecodingSource == DecodingSourceTlg && info->EventNameOffset != 0)
                                        ? info->EventNameOffset : info->TaskNameOffset, size);
     if (nexus && task.empty()) throw std::runtime_error("Nexus event name is unavailable");
+    if (native_quality && (nexus || intel)) {
+      // Native-quality ground truth is isolated. Report every observed
+      // feature marker identity, not only the VFG diagnostic allowlist.
+      BeginEvent(identity, nexus ? NEXUS_XML : XE_FG_XML, task);
+      EndEvent();
+      if (nexus) ++nexus_events;
+      else ++native_sdk_events;
+      return;
+    }
     if (nexus && !IsVfgTask(task)) return;
     BeginEvent(identity, nexus ? NEXUS_XML : DXGI_XML, task);
 
@@ -271,8 +358,9 @@ ULONG WINAPI OnBuffer(PEVENT_TRACE_LOGFILEW trace) noexcept {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
-  if (argc != 4) {
-    std::fputs("Usage: read-vfg-etl <etl> <pid> <output.xml>\n", stderr);
+  const bool native_quality = argc == 8 && std::wstring_view(argv[4]) == L"--native-quality";
+  if (argc != 4 && !native_quality) {
+    std::fputs("Usage: read-vfg-etl <etl> <pid> <output.xml> [--native-quality <hwnd> <start_qpc> <end_qpc>]\n", stderr);
     return 2;
   }
   const std::wstring_view pid_text(argv[2]);
@@ -289,7 +377,23 @@ int wmain(int argc, wchar_t** argv) {
 
   auto handle = INVALID_PROCESSTRACE_HANDLE;
   try {
-    Reader reader{.pid = pid};
+    Reader reader{.pid = pid, .native_quality = native_quality};
+    if (native_quality) {
+      const auto number = [](const wchar_t* value) {
+        const std::wstring_view text(value);
+        if (text.empty() || text.find_first_not_of(L"0123456789") != std::wstring_view::npos) {
+          throw std::runtime_error("Invalid native quality scope");
+        }
+        errno = 0;
+        const auto n = std::wcstoull(value, nullptr, 10);
+        if (!n || errno == ERANGE) throw std::runtime_error("Invalid native quality scope");
+        return n;
+      };
+      reader.hwnd = number(argv[5]);
+      reader.range_start = number(argv[6]);
+      reader.range_end = number(argv[7]);
+      if (reader.range_start >= reader.range_end) throw std::runtime_error("Invalid native quality QPC range");
+    }
     EVENT_TRACE_LOGFILEW logfile{};
     logfile.LogFileName = argv[1];
     logfile.ProcessTraceMode = PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
@@ -299,6 +403,10 @@ int wmain(int argc, wchar_t** argv) {
     handle = OpenTraceW(&logfile);
     if (handle == INVALID_PROCESSTRACE_HANDLE) Fail("OpenTraceW", GetLastError());
     reader.header = logfile.LogfileHeader;
+    if (native_quality && (reader.header.EventsLost || reader.header.BuffersLost
+                           || reader.header.PerfFreq.QuadPart <= 0)) {
+      throw std::runtime_error("Native quality ETW loss or unavailable QPC frequency");
+    }
 
     FILE* file = nullptr;
     const auto opened = _wfopen_s(&file, argv[3], L"wbx");
@@ -317,6 +425,10 @@ int wmain(int argc, wchar_t** argv) {
     reader.Write("</Events>\n");
     if (std::fclose(output.release()) != 0) Fail("Flushing XML output", errno);
     std::fprintf(stderr, "PID %lu: %zu Nexus and %zu DXGI events\n", pid, reader.nexus_events, reader.dxgi_events);
+    if (native_quality) {
+      std::fprintf(stderr, "%zu native kernel and %zu Intel SDK events\n",
+                   reader.native_kernel_events, reader.native_sdk_events);
+    }
     return 0;
   } catch (const std::exception& error) {
     if (handle != INVALID_PROCESSTRACE_HANDLE) CloseTrace(handle);
