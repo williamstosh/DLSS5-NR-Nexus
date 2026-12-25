@@ -202,6 +202,7 @@ struct Runtime {
   bool scrgb = false;
   bool nonnvidia = false;
   bool automatic_vfg_fallback = false;
+  bool native_md_confirmed = false;
   uint32_t intel_device_max = 0;
   uint32_t intel_receiver_max = 0;
   bool current_output = false;

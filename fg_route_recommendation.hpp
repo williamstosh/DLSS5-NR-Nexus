@@ -38,6 +38,19 @@ constexpr ImplicitOutputModel SelectImplicitOutputModel(bool implicit, uint32_t 
   return {fallback ? 1u : requested_model, fallback};
 }
 
+// Positive evidence must describe the guides of this output, not another
+// resource pair on a different device or an estimated substitute.
+struct NativeMdEvidence {
+  uintptr_t motion = 0, depth = 0, color = 0;
+  uintptr_t motion_device = 0, depth_device = 0, output_device = 0;
+  bool matched_output = false, valid_motion = false, valid_depth = false;
+  constexpr bool Confirmed() const noexcept {
+    return matched_output && motion && depth && motion != depth && motion != color && depth != color
+        && output_device && motion_device == output_device && depth_device == output_device
+        && valid_motion && valid_depth;
+  }
+};
+
 enum class Reason : uint8_t { NONE, PENDING, DEVICE_OR_RUNTIME, FORMAT, INPUT, WINDOW, MULTIPLIER, DYNAMIC };
 
 struct RetiredStreamlineTrial {

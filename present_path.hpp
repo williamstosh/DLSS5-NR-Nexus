@@ -802,6 +802,8 @@ struct OrdinaryRecordingFace {
 // dereferenced).
 struct PresentStream {
   output_framerate::OutputIdentity application_output;
+  bool native_md_confirmed = false;
+  uint64_t native_md_probe_after = 0;
   native_fg_input::Receipt native_input;
   uint64_t application_sequence = 0;
   reshade::api::color_space temporal_application_color_space = reshade::api::color_space::unknown;
@@ -2416,6 +2418,123 @@ inline output_framerate::OutputIdentity ResolvePresentSourceOutput(
       .generation = source->second.source_generation,
       .device = reinterpret_cast<uintptr_t>(source->second.source_device12_identity.Get()),
       .resource = identity, .resource_generation = AdaptiveResourceGeneration(resource)});
+}
+
+// The game evaluation succeeded. Only a registered output/source and
+// matching resource devices and formats can establish this no-copy hint.
+// Intermediate sources without an exact output binding still use the
+// normal ordered native-guide receipt below.
+inline PresentStream* MatchedNativeMdStream(const output_framerate::OutputIdentity& output) {
+  if (!output || auto_fg_native_md_observed.load(std::memory_order_relaxed)) return nullptr;
+  const auto found = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
+  if (found == present_streams.end() || found->second.application_output != output
+      || found->second.native_md_confirmed) return nullptr;
+  return &found->second;
+}
+
+inline bool NativeMdMotionFormat(DXGI_FORMAT format) noexcept {
+  return format == DXGI_FORMAT_R16G16_FLOAT || format == DXGI_FORMAT_R32G32_FLOAT
+      || format == DXGI_FORMAT_R16G16_SNORM;
+}
+
+inline bool NativeMdDepthFormat(DXGI_FORMAT format) noexcept {
+  switch (format) {
+    case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_R32G8X24_TYPELESS:
+      return true;
+    default: return false;
+  }
+}
+
+inline fg_route_recommendation::NativeMdEvidence Dx12MdEvidence(
+    const NVSDK_NGX_Parameter* parameters, const char* motion_key, const char* depth_key,
+    const output_framerate::OutputIdentity& output, uintptr_t color = 0) {
+  auto* motion = GetD3D12Resource(parameters, motion_key);
+  auto* depth = GetD3D12Resource(parameters, depth_key);
+  if (!motion || !depth) return {};
+  const auto m = motion->GetDesc(), d = depth->GetDesc();
+  Microsoft::WRL::ComPtr<ID3D12Device> md, dd;
+  if (FAILED(motion->GetDevice(IID_PPV_ARGS(&md))) || FAILED(depth->GetDevice(IID_PPV_ARGS(&dd)))) return {};
+  const auto valid_image = [](const D3D12_RESOURCE_DESC& desc) {
+    return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Width > 1 && desc.Height > 1
+        && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1;
+  };
+  return {.motion = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(motion)),
+      .depth = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(depth)), .color = color,
+      .motion_device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(md.Get())),
+      .depth_device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(dd.Get())),
+      .output_device = output.device, .matched_output = static_cast<bool>(output),
+      .valid_motion = valid_image(m) && NativeMdMotionFormat(m.Format),
+      .valid_depth = valid_image(d) && NativeMdDepthFormat(d.Format)};
+}
+
+inline void ObserveMatchedNativeSrMd(const NVSDK_NGX_Handle* handle, sr::Api api,
+    const NVSDK_NGX_Parameter* parameters) {
+  if (!parameters || auto_fg_native_md_observed.load(std::memory_order_relaxed)) return;
+  if (api == sr::Api::DX12) {
+    auto* color = GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Output);
+    const auto output = ResolvePresentSourceOutput(handle, color);
+    auto* stream = MatchedNativeMdStream(output);
+    if (!stream || !color) return;
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    if (FAILED(color->GetDevice(IID_PPV_ARGS(&device)))
+        || reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(device.Get())) != output.device) return;
+    stream->native_md_confirmed = Dx12MdEvidence(parameters, NVSDK_NGX_Parameter_MotionVectors,
+        NVSDK_NGX_Parameter_Depth, output,
+        reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color))).Confirmed();
+    return;
+  }
+  if (api != sr::Api::DX11) return;
+  auto* color = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Output);
+  if (!color) return;
+  const auto identity = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color));
+  const auto output = output_framerate::FindPresentOutput(0, identity);
+  auto* stream = MatchedNativeMdStream(output);
+  if (!stream) return;
+  Microsoft::WRL::ComPtr<ID3D11Device> device;
+  color->GetDevice(&device);
+  if (reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(device.Get())) != output.device) return;
+  auto* motion = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_MotionVectors);
+  auto* depth = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Depth);
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> m, d;
+  if (!motion || !depth || FAILED(motion->QueryInterface(IID_PPV_ARGS(&m)))
+      || FAILED(depth->QueryInterface(IID_PPV_ARGS(&d)))) return;
+  D3D11_TEXTURE2D_DESC ma{}, da{};
+  m->GetDesc(&ma);
+  d->GetDesc(&da);
+  Microsoft::WRL::ComPtr<ID3D11Device> md, dd;
+  m->GetDevice(&md); d->GetDevice(&dd);
+  const auto valid_image = [](const D3D11_TEXTURE2D_DESC& desc) {
+    return desc.Width > 1 && desc.Height > 1 && desc.ArraySize == 1 && desc.SampleDesc.Count == 1;
+  };
+  stream->native_md_confirmed = fg_route_recommendation::NativeMdEvidence{
+      .motion = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(m.Get())),
+      .depth = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(d.Get())), .color = identity,
+      .motion_device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(md.Get())),
+      .depth_device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(dd.Get())),
+      .output_device = output.device, .matched_output = true,
+      .valid_motion = valid_image(ma) && NativeMdMotionFormat(ma.Format),
+      .valid_depth = valid_image(da) && NativeMdDepthFormat(da.Format)}.Confirmed();
+}
+
+inline void ObserveMatchedNativeFgMd(const output_framerate::OutputIdentity& output,
+    const NVSDK_NGX_Parameter* parameters) {
+  if (!parameters || !output || auto_fg_native_md_observed.load(std::memory_order_relaxed)) return;
+  // Native DLSS-G evaluation has an independently matched output binding.
+  // This observer never waits for runtime ownership to record the hint.
+  const auto observe = [&] {
+    if (auto* stream = MatchedNativeMdStream(output); stream && GetTickCount64() >= stream->native_md_probe_after) {
+      stream->native_md_probe_after = GetTickCount64() + 1000;
+      stream->native_md_confirmed = Dx12MdEvidence(parameters, NVSDK_NGX_DLSSG_Parameter_MVecs,
+          NVSDK_NGX_DLSSG_Parameter_Depth, output).Confirmed();
+    }
+  };
+  if (HoldingRuntimeLock()) { observe(); return; }
+  RuntimeTryLock lock(runtime_mutex);
+  if (lock.owns_lock()) observe();
 }
 
 // Called under the runtime lock. Resolve the same physical owner for the
@@ -6199,8 +6318,9 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         // A private readback uses a clone. Associate its actual SR input
         // only after this native pair was submitted for the current S.
         published.native_depth_source = guides->native_depth_source;
-        published.StampNativePair(guides->serial, guides->native_motion_source, guides->native_depth_source,
-            source_generation, source_sequence, {guides->contract.jitter_x, guides->contract.jitter_y});
+        if (published.StampNativePair(guides->serial, guides->native_motion_source, guides->native_depth_source,
+                source_generation, source_sequence, {guides->contract.jitter_x, guides->contract.jitter_y})
+            && guides->native_motion_source != guides->native_depth_source) stream.native_md_confirmed = true;
       }
       if (slot->temporal_guide_read) {
         stream.standalone_dx12_guides = {.frame = {source_generation, source_sequence}, .read = slot->temporal_guide_read};
@@ -8828,6 +8948,24 @@ inline void RunPresentPath(
       target.temporal_native_current = (!stream.temporal_fg_owner || guides->dx12_full_sr_output)
           && (guides == identified.guides || guides == SelectStandaloneNativeGuides(stream, back, native_queue, false));
     }
+  }
+  if (game_pair && stream.standalone_guides.native_motion_source != stream.standalone_guides.native_depth_source)
+    stream.native_md_confirmed = true;
+  if (!stream.native_md_confirmed && target.temporal_native_current && guides && guides->sr_sequence != 0
+      && guides->sr_source.handle && native_motion_present && native_depth_present
+      && guides->native_motion_source && guides->native_depth_source
+      && guides->native_motion_source != guides->native_depth_source
+      && reinterpret_cast<uintptr_t>(guides->device_identity) == output.device) {
+    DXGI_FORMAT motion_format{}, depth_format{};
+    if (d3d11) {
+      D3D11_TEXTURE2D_DESC motion{}, depth{};
+      guides->motion11->GetDesc(&motion); guides->depth11->GetDesc(&depth);
+      motion_format = motion.Format; depth_format = depth.Format;
+    } else {
+      motion_format = guides->motion->GetDesc().Format;
+      depth_format = guides->depth->GetDesc().Format;
+    }
+    stream.native_md_confirmed = NativeMdMotionFormat(motion_format) && NativeMdDepthFormat(depth_format);
   }
   const bool required_guides_ready = game_pair || (comparing_clean_frame ? native_motion_present && native_depth_present
       : native_motion_present && (present_temporal_source ? target.temporal_native_current : native_depth_present));

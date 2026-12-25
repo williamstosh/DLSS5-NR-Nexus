@@ -628,6 +628,7 @@ struct FeatureState {
   std::weak_ptr<native_dlaa::StreamDx12::Output> waiting_dlaa_output;
   sr::Binding sr_binding;
   bool game_sr_evaluated = false;
+  uint64_t game_md_probe_after = 0;
   // Only a consistently attributable native handle can be revoked by SL Off.
   bool game_sr_origin_observed = false;
   std::optional<uint64_t> game_sr_streamline_origin;
@@ -24359,46 +24360,10 @@ inline void ObservePublicStreamlineSr(sl::Feature feature, uint32_t viewport, bo
 // Caller holds runtime_mutex.  Direct NGX and Vulkan use the same exact
 // public-feature/viewport ownership, but an Evaluate before its observer was
 // attached cannot establish that the native handle was used directly.
-inline bool ValidGameMdPair(const NVSDK_NGX_Parameter* parameters, sr::Api api,
-                            const char* motion_key, const char* depth_key) {
-  if (!parameters) return false;
-  if (api == sr::Api::DX12) {
-    auto* motion = GetD3D12Resource(parameters, motion_key);
-    auto* depth = GetD3D12Resource(parameters, depth_key);
-    if (!motion || !depth || motion == depth) return false;
-    const auto a = motion->GetDesc(), b = depth->GetDesc();
-    return a.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && b.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && a.Width > 1 && a.Height > 1 && b.Width > 1 && b.Height > 1;
-  }
-  if (api == sr::Api::DX11) {
-    auto* motion = bridge::GetD3D11Resource(parameters, motion_key);
-    auto* depth = bridge::GetD3D11Resource(parameters, depth_key);
-    if (!motion || !depth || motion == depth) return false;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> a, b;
-    if (FAILED(motion->QueryInterface(IID_PPV_ARGS(&a))) || FAILED(depth->QueryInterface(IID_PPV_ARGS(&b)))) return false;
-    D3D11_TEXTURE2D_DESC ma{}, da{};
-    a->GetDesc(&ma); b->GetDesc(&da);
-    return ma.Width > 1 && ma.Height > 1 && da.Width > 1 && da.Height > 1;
-  }
-  const auto resource = [&](const char* key) -> const NVSDK_NGX_ImageViewInfo_VK* {
-    void* pointer = nullptr;
-    if (NVSDK_NGX_FAILED(parameters->Get(key, &pointer)) || !pointer) return nullptr;
-    const auto* view = static_cast<const NVSDK_NGX_Resource_VK*>(pointer);
-    const auto& image = view->Resource.ImageViewInfo;
-    return view->Type == NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW && image.Image && image.ImageView
-        && image.Width > 1 && image.Height > 1 ? &image : nullptr;
-  };
-  const auto* motion = resource(motion_key);
-  const auto* depth = resource(depth_key);
-  return motion && depth && motion->Image != depth->Image;
-}
-
-inline void ObserveGameMdPair(const NVSDK_NGX_Parameter* parameters, sr::Api api,
-                              const char* motion_key, const char* depth_key) {
-  if (!auto_fg_native_md_observed.load(std::memory_order_relaxed)
-      && ValidGameMdPair(parameters, api, motion_key, depth_key))
-    auto_fg_native_md_observed.store(true, std::memory_order_release);
-}
+inline void ObserveMatchedNativeSrMd(const NVSDK_NGX_Handle* handle, sr::Api api,
+    const NVSDK_NGX_Parameter* parameters);
+inline void ObserveMatchedNativeFgMd(const output_framerate::OutputIdentity& output,
+    const NVSDK_NGX_Parameter* parameters);
 
 inline void ObserveNativeGameSrEvaluationLocked(FeatureState* contract, NVSDK_NGX_Feature id,
                                                 const NVSDK_NGX_Parameter* parameters,
@@ -24430,8 +24395,6 @@ inline void ObserveNativeGameSrEvaluationLocked(FeatureState* contract, NVSDK_NG
       streamline_sr_revision.fetch_add(1, std::memory_order_release);
     }
   }
-  if (NVSDK_NGX_SUCCEED(result) && contract->sr_binding.token && (id == kFeatureDlss || id == kFeatureDlssd))
-    ObserveGameMdPair(parameters, contract->sr_binding.api, NVSDK_NGX_Parameter_MotionVectors, NVSDK_NGX_Parameter_Depth);
   sr::ObserveEvaluation(contract->sr_binding, parameters, result);
 }
 
@@ -24440,6 +24403,13 @@ inline void ObserveGameSrEvaluation(const NVSDK_NGX_Handle* handle, const NVSDK_
   RuntimeLock lock(runtime_mutex);
   if (const auto source = create_contracts.find(handle); source != create_contracts.end()) {
     ObserveNativeGameSrEvaluationLocked(&source->second, source->second.source_feature, parameters, result, true);
+    if (NVSDK_NGX_SUCCEED(result) && source->second.sr_binding.token
+        && (source->second.source_feature == kFeatureDlss || source->second.source_feature == kFeatureDlssd)
+        && !auto_fg_native_md_observed.load(std::memory_order_relaxed)
+        && GetTickCount64() >= source->second.game_md_probe_after) {
+      source->second.game_md_probe_after = GetTickCount64() + 1000;
+      ObserveMatchedNativeSrMd(handle, source->second.sr_binding.api, parameters);
+    }
   }
 }
 
@@ -27874,7 +27844,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
         NVSDK_NGX_SUCCEED(result), SteadyNowNs(), reinterpret_cast<uintptr_t>(handle), native_binding_generation,
         native_original_phase, native_receipt_output != native_output);
     if (!InsideDirectCall() && NVSDK_NGX_SUCCEED(result) && frame_generation && native_receipt_output)
-      ObserveGameMdPair(parameters, sr::Api::DX12, NVSDK_NGX_DLSSG_Parameter_MVecs, NVSDK_NGX_DLSSG_Parameter_Depth);
+      ObserveMatchedNativeFgMd(native_receipt_output, parameters);
   }
   // Item 19: name every terminal.  This compound early-out used to return
   // without counting anything, so an NR-off session's evaluates (7807 in
@@ -28286,7 +28256,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
         NVSDK_NGX_SUCCEED(result), SteadyNowNs(), reinterpret_cast<uintptr_t>(handle), native_binding_generation,
         native_original_phase, native_receipt_output != native_output);
     if (!InsideDirectCall() && NVSDK_NGX_SUCCEED(result) && frame_generation && native_receipt_output)
-      ObserveGameMdPair(parameters, sr::Api::DX12, NVSDK_NGX_DLSSG_Parameter_MVecs, NVSDK_NGX_DLSSG_Parameter_Depth);
+      ObserveMatchedNativeFgMd(native_receipt_output, parameters);
   }
   if (InsideDirectCall()) {
     return result;
@@ -38774,6 +38744,7 @@ inline std::optional<temporal_backend::WindowResult> ObserveVulkanFg(
     actual.dlss = choice;
     actual.automatic_vfg_fallback = observation.automatic_vfg_fallback;
   }
+  actual.native_md_confirmed = observation.native_md_confirmed;
   if (observation.mfg_live_rate) actual.dlss_rate = observation.mfg_rate;
   const auto& driver = observation.driver;
   const bool failed = driver && driver->native_result != VK_SUCCESS && driver->native_result != VK_SUBOPTIMAL_KHR;
@@ -38883,6 +38854,7 @@ inline FrameGenerationWindow ReadFrameGenerationWindow(reshade::api::effect_runt
       const auto entry = present_streams.find(reinterpret_cast<const void*>(output.swapchain));
       if (entry != present_streams.end() && entry->second.application_output == output) {
         actual = entry->second.temporal_fg_ui;
+        actual.native_md_confirmed = entry->second.native_md_confirmed;
         output_limit = ReadIndependentOutputLimit(entry->second, output, now);
         const auto& cadence = entry->second.temporal_fg_cadence;
         submitted_fps = cadence.submitted.Read(now);
@@ -43015,6 +42987,8 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
     const auto actual = runtime ? ReadFrameGenerationWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs()).actual
                                 : ui::independent_fg_panel::Runtime{};
     PublishMatchedImplicitFgOutput(actual);
+    if (actual.current_output && actual.native_md_confirmed)
+      auto_fg_native_md_observed.store(true, std::memory_order_release);
     const bool owns_output = actual.current_output && actual.owner == ui::independent_fg_panel::Owner::NEXUS_DLSS_MFG;
     const bool active = owns_output && actual.dlss_rate
         && (actual.enabled.value_or(false) || actual.dlss_rate->dynamic.enabled || actual.dlss_rate->driver_dynamic);

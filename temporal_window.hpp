@@ -646,10 +646,10 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
               if (stream.standalone_guides.native_depth) {
                 stream.standalone_guides.native_depth_source = native_guides->native_depth_source;
               }
-              if (captured_pair) {
-                stream.standalone_guides.StampNativePair(native_guides->serial,
+              if (captured_pair && stream.standalone_guides.StampNativePair(native_guides->serial,
                     native_guides->native_motion_source, native_guides->native_depth_source, request.epoch, request.sequence,
-                    {contract.jitter_x, contract.jitter_y});
+                    {contract.jitter_x, contract.jitter_y}) && native_guides->native_motion_source != native_guides->native_depth_source) {
+                stream.native_md_confirmed = true;
               }
               if (xefg && (captured_pair || request.partial_capture != 0)) {
                 PublishStandaloneStreamlineCamera(stream, StandaloneStreamlineCamera11(stream, native_guides),
@@ -902,6 +902,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         output_framerate::PublishIndependentVariable(stream.application_output, 0);
       }
       stream.application_output = output;
+      stream.native_md_confirmed = false;
+      stream.native_md_probe_after = 0;
       stream.application_sequence = 0;
       stream.application_time_ns = 0;
       stream.application_interval_ms = 0.f;
@@ -1739,6 +1741,7 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
       frame.source_generation, frame.source_sequence, {params.jitter_x, params.jitter_y});
   out.ready = color_only || pair_ready;
   if (!pair_ready) return;
+  if (motion.identity != depth.identity) stream.native_md_confirmed = true;
   // Keep an exact game camera when supplied. Screen-space vectors and the
   // measured jitter also support the existing native-pair camera domain.
   stream.standalone_explicit_camera = {};
@@ -2213,10 +2216,12 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       if (private_guides != nullptr) {
         stream.standalone_dx12_guides = {.frame = {stream.temporal_epoch, sequence}, .read = native_guides->dx12_guide_read};
       }
-      if (frame.native_jitter_known && native_guides->dx12_full_sr_output) {
-        stream.standalone_guides.StampNativePair(native_guides->serial, native_guides->native_motion_source,
-            native_guides->native_depth_source, stream.temporal_epoch, sequence,
-            {native_guides->contract.jitter_x, native_guides->contract.jitter_y});
+      if (frame.native_jitter_known && native_guides->dx12_full_sr_output
+          && stream.standalone_guides.StampNativePair(native_guides->serial, native_guides->native_motion_source,
+              native_guides->native_depth_source, stream.temporal_epoch, sequence,
+              {native_guides->contract.jitter_x, native_guides->contract.jitter_y})
+          && native_guides->native_motion_source != native_guides->native_depth_source) {
+        stream.native_md_confirmed = true;
       }
       PublishStandaloneStreamlineCamera(stream, explicit_camera, stream.standalone_guides, native_guides,
                                        stream.temporal_epoch, sequence);
@@ -2314,10 +2319,11 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         result = submit_bridge();
         if (result.guides_submitted) {
           stream.standalone_guides.native_depth_source = captured->native_depth_source;
-          if (xefg && frame.native_jitter_known && captured->dx11_full_sr_output) {
-            stream.standalone_guides.StampNativePair(captured->serial, captured->native_motion_source,
-                captured->native_depth_source, frame.source_generation, frame.source_sequence,
-                {contract.jitter_x, contract.jitter_y});
+          if (xefg && frame.native_jitter_known && captured->dx11_full_sr_output
+              && stream.standalone_guides.StampNativePair(captured->serial, captured->native_motion_source,
+                  captured->native_depth_source, frame.source_generation, frame.source_sequence,
+                  {contract.jitter_x, contract.jitter_y}) && captured->native_motion_source != captured->native_depth_source) {
+            stream.native_md_confirmed = true;
           }
           PublishStandaloneStreamlineCamera(stream, StandaloneStreamlineCamera11(stream, captured),
               stream.standalone_guides, captured, frame.source_generation, frame.source_sequence);

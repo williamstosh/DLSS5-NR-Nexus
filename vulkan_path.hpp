@@ -5658,11 +5658,18 @@ inline NVSDK_NGX_Result EvaluateBody(
     render_consumed = NVSDK_NGX_SUCCEED(evaluated);
     return evaluated;
   }();
+  std::optional<std::pair<uint32_t, uint32_t>> recommendation_source;
   {
     RuntimeLock lock(runtime_mutex);
     if (const auto feature = features.find(handle); feature != features.end()) {
       ObserveNativeGameSrEvaluationLocked(&feature->second.ngx, feature->second.id, parameters, result,
           streamline_hooks_installed.load(std::memory_order_relaxed));
+      if (NVSDK_NGX_SUCCEED(result) && !auto_fg_native_md_observed.load(std::memory_order_relaxed)
+          && feature->second.ngx.sr_binding.token && (feature->second.id == kFeatureDlss || feature->second.id == kFeatureDlssd)
+          && GetTickCount64() >= feature->second.ngx.game_md_probe_after) {
+        feature->second.ngx.game_md_probe_after = GetTickCount64() + 1000;
+        recommendation_source = std::pair{feature->second.ngx.declared_output_width, feature->second.ngx.declared_output_height};
+      }
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (render_consumed && render_evaluated) ++dev_render_consumed;
 #endif
@@ -5673,6 +5680,8 @@ inline NVSDK_NGX_Result EvaluateBody(
       }
     }
   }
+  if (recommendation_source) GuardHook([&] { ObserveVulkanNativeMd(command_buffer, parameters,
+      recommendation_source->first, recommendation_source->second); });
   if (render_consumed && render_evaluated) {
     ++successful_evaluations;
     static std::atomic_uint64_t accepted{0};

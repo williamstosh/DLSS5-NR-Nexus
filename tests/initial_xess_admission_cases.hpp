@@ -81,6 +81,25 @@ void Run(Check&& check) {
         && SelectImplicitOutputModel(true, 2, adapters.Find(b)).model == 2,
         "a later matched unsupported adapter selects only its own implicit XeSS choice");
   }
+  const fg_route_recommendation::NativeMdEvidence game_proof{
+      .motion = 1, .depth = 2, .color = 3, .motion_device = 7, .depth_device = 7, .output_device = 7,
+      .matched_output = true, .valid_motion = true, .valid_depth = true};
+  check(game_proof.Confirmed(), "successful matched native M+D qualifies");
+  auto unrelated = game_proof;
+  unrelated.matched_output = false;
+  check(!unrelated.Confirmed(), "unmatched game output cannot recommend XeSS");
+  auto mismatched_device = game_proof;
+  mismatched_device.depth_device = 8;
+  check(!mismatched_device.Confirmed(), "auxiliary device depth cannot recommend XeSS");
+  auto rgba = game_proof;
+  rgba.valid_motion = false;
+  check(!rgba.Confirmed(), "non-motion format cannot recommend XeSS");
+  auto estimated = game_proof;
+  estimated.motion = 0;
+  check(!estimated.Confirmed(), "missing native motion cannot recommend XeSS");
+  auto duplicated = game_proof;
+  duplicated.depth = duplicated.motion;
+  check(!duplicated.Confirmed(), "two aliases of one image cannot recommend XeSS");
   check(fg_route_config::MfgRate({{AUTO_NATIVE_MD,"1"}}).implicit_auto
       && fg_route_config::MfgRate({}).implicit_auto,
         "new route evidence preserves native Dynamic Auto default");
