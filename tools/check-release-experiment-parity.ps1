@@ -234,9 +234,9 @@ function Assert-ReleaseParitySourceSection([string]$SourceRoot, [string]$Name, $
     }
 }
 
-function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [string]$PresetRuntime, [string[]]$IniSources, [string]$LookAccumulation, [string]$FgPanel, [string]$FgRoute = '') {
+function Get-ReleaseParitySettingCatalog([string]$Config, [string]$Presets, [string]$PresetRuntime, [string[]]$IniSources, [string]$LookAccumulation, [string]$FgPanel, [string]$FgRoute = '', [string]$HdrConfig = '') {
     $aliases = @{}
-    foreach ($alias in [regex]::Matches("$Config`n$Presets`n$PresetRuntime`n$FgPanel", '\bchar\s+(\w+)\[\]\s*=\s*"([A-Za-z_]\w*)"')) {
+    foreach ($alias in [regex]::Matches("$Config`n$Presets`n$PresetRuntime`n$FgPanel`n$HdrConfig", '\bchar\s+(\w+)\[\]\s*=\s*"([A-Za-z_]\w*)"')) {
         $aliases[$alias.Groups[1].Value] = $alias.Groups[2].Value
     }
     $configSymbols = @{}
@@ -475,7 +475,8 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
     $fgPanel = Get-Content -LiteralPath (Join-Path $SourceRoot 'ui/independent_fg_panel.hpp') -Raw
     $fgPanel += "`n" + (Get-Content -LiteralPath (Join-Path $SourceRoot 'fg_input.hpp') -Raw)
     $fgRoute = Get-Content -LiteralPath (Join-Path $SourceRoot 'fg_route_config.hpp') -Raw
-    $catalog = Get-ReleaseParitySettingCatalog $config $presets $presetRuntime $iniSources $lookAccumulation $fgPanel $fgRoute
+    $hdrConfig = Get-Content -LiteralPath (Join-Path $SourceRoot 'hdr/config.hpp') -Raw
+    $catalog = Get-ReleaseParitySettingCatalog $config $presets $presetRuntime $iniSources $lookAccumulation $fgPanel $fgRoute $hdrConfig
     foreach ($directory in $catalog.Keys) {
         $keys = $catalog[$directory]
         foreach ($key in $settings) {
@@ -486,7 +487,7 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
                     $excluded = '\{\s*\.key\s*=\s*"' + [regex]::Escape($key) +
                         '"\s*,[^{}]*?\.category\s*=\s*FieldRule::EXCLUDED\s*\}'
                     $remaining = [regex]::new($excluded).Replace($presets, '', 1)
-                    if ($remaining -ceq $presets -or (Get-ReleaseParitySettingCatalog $config $remaining $presetRuntime $iniSources $lookAccumulation $fgPanel $fgRoute).presets -ccontains $key) {
+                    if ($remaining -ceq $presets -or (Get-ReleaseParitySettingCatalog $config $remaining $presetRuntime $iniSources $lookAccumulation $fgPanel $fgRoute $hdrConfig).presets -ccontains $key) {
                         throw "Applicable or duplicate preset registration found for global formal intent: $key"
                     }
                 }
