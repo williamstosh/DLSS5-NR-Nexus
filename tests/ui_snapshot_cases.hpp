@@ -77,6 +77,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       scenarios.push_back({.id = "amd-flow-feedback" + suffix, .action = "amd-flow-feedback", .language = language,
                            .width = 480.f});
     }
+    scenarios.push_back({.id = "carrier-controls-light", .action = "carrier-controls",
+                         .theme = ui::ThemeId::FLUENT_LIGHT, .language = 14, .width = 480.f, .font = 22.f});
     scenarios.push_back({.id = "updates-available-en", .page = 3, .action = "updates-available",
                          .language = 1, .width = 450.f});
     scenarios.push_back({.id = "updates-complete-en", .page = 3, .action = "updates-complete", .language = 1});
