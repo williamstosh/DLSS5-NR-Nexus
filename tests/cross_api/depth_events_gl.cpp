@@ -1,0 +1,475 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#include <windows.h>
+#include <GL/gl.h>
+#include <reshade.hpp>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+
+#include "gl_api.hpp"
+
+// Keep the state queries deterministic without creating a WGL context.
+namespace mock {
+struct Snapshot {
+  HGLRC rc = nullptr;
+  HDC dc = nullptr, read = nullptr;
+  bool test = true, discard = false, scissor = false;
+  GLboolean write = GL_TRUE;
+  GLint comparison = GL_LESS;
+  GLint fbo = 3, type = GL_TEXTURE, name = 17, level = 0, layered = 0;
+  GLenum status = 0x8CD5;
+  GLint rect[4] = {0, 0, 1280, 720};
+  GLfloat viewport[4] = {0, 0, 1280, 720};
+  GLdouble range[2] = {0, 1};
+  GLint origin = 0x8CA1, clip = 0x935E;
+  GLint slot = 0x8CE2;
+};
+Snapshot state;
+
+HDC WINAPI Read() { return state.read; }
+GLenum APIENTRY Status(GLenum target) {
+  if (target != 0x8CA9) std::abort();
+  return state.status;
+}
+void APIENTRY Attachment(GLenum target, GLenum slot, GLenum key, GLint* value) {
+  if (target != 0x8CA9 || !state.fbo) std::abort();
+  if (slot != 0x8D00) {
+    if (key != 0x8CD0 || slot != static_cast<GLenum>(state.slot)) std::abort();
+    *value = 0x8D41;
+    return;
+  }
+  switch (key) {
+    case 0x8CD0: *value = state.type; return;
+    case 0x8CD1: *value = state.name; return;
+    case 0x8CD2: *value = state.level; return;
+    case 0x8DA7: *value = state.layered; return;
+    default: std::abort();
+  }
+}
+bool Enabled(GLenum key) {
+  switch (key) {
+    case GL_DEPTH_TEST: return state.test;
+    case GL_SCISSOR_TEST: return state.scissor;
+    case 0x8C89: return state.discard;
+    default: std::abort();
+  }
+}
+void Boolean(GLenum key, GLboolean* result) {
+  if (key == GL_DEPTH_WRITEMASK) *result = state.write;
+  else if (key == GL_COLOR_WRITEMASK) result[0] = result[2] = GL_TRUE;
+  else std::abort();
+}
+void Integer(GLenum key, GLint* result) {
+  switch (key) {
+    case GL_DEPTH_FUNC: *result = state.comparison; return;
+    case GL_SCISSOR_BOX: std::copy_n(state.rect, 4, result); return;
+    case 0x8CA6: *result = state.fbo; return;
+    case 0x935C: *result = state.origin; return;
+    case 0x935D: *result = state.clip; return;
+    case 0x8825: *result = state.slot; return;
+    default: std::abort();
+  }
+}
+void Float(GLenum key, GLfloat* result) {
+  if (key != GL_VIEWPORT) std::abort();
+  std::copy_n(state.viewport, 4, result);
+}
+void Double(GLenum key, GLdouble* result) {
+  if (key != GL_DEPTH_RANGE) std::abort();
+  std::copy_n(state.range, 2, result);
+}
+}  // namespace mock
+
+#define wglGetCurrentContext() mock::state.rc
+#define wglGetCurrentDC() mock::state.dc
+#define glIsEnabled mock::Enabled
+#define glGetBooleanv mock::Boolean
+#define glGetIntegerv mock::Integer
+#define glGetFloatv mock::Float
+#define glGetDoublev mock::Double
+#include "depth_events_gl.hpp"
+#undef glGetDoublev
+#undef glGetFloatv
+#undef glGetIntegerv
+#undef glGetBooleanv
+#undef glIsEnabled
+#undef wglGetCurrentDC
+#undef wglGetCurrentContext
+
+namespace {
+namespace depth = renodx::addons::dlss5::bridge::depth_gl;
+namespace d = depth::internal;
+namespace api = reshade::api;
+
+void Check(bool ok, const char* label) {
+  if (!ok) {
+    std::fprintf(stderr, "FAIL OpenGL depth: %s\n", label);
+    std::exit(1);
+  }
+}
+
+constexpr auto DEFAULT = d::DEFAULT_DEPTH;
+constexpr auto BUFFER = d::Handle(d::RENDERBUFFER, 17);
+constexpr auto TEXTURE = d::Handle(GL_TEXTURE_2D, 17);
+constexpr auto GENERIC_TEXTURE = d::Handle(GL_TEXTURE, 17);
+
+api::resource_desc Desc(uint64_t handle, uint32_t width = 1280, uint32_t height = 720) {
+  api::resource_desc desc{};
+  desc.type = handle == TEXTURE ? api::resource_type::texture_2d : api::resource_type::surface;
+  desc.texture.width = width;
+  desc.texture.height = height;
+  desc.texture.levels = desc.texture.depth_or_layers = desc.texture.samples = 1;
+  desc.texture.format = api::format::d24_unorm_s8_uint;
+  desc.usage = api::resource_usage::depth_stencil;
+  return desc;
+}
+
+struct Fixture {
+  // Opaque identities only. The CPU cases never enter a GL dispatch function.
+  int keys[8]{};
+  d::Scope scope{reinterpret_cast<api::command_queue*>(&keys[0]), reinterpret_cast<api::command_list*>(&keys[1]),
+                 reinterpret_cast<api::swapchain*>(&keys[2]), reinterpret_cast<HGLRC>(&keys[3]),
+                 reinterpret_cast<HDC>(&keys[4]), 101, 1280, 720};
+  d::Device device;
+  d::Selection& pick = device.pick;
+
+  Fixture() {
+    device.Queue(scope.queue, scope.list);
+    device.Chain(scope.chain, true);
+    for (auto handle : {DEFAULT, BUFFER, TEXTURE}) pick.Init(handle, Desc(handle));
+    Check(device.Owns(scope), "one full context");
+    Check(!pick.Request(scope) && !pick.Seal(scope).generation, "cold start");
+  }
+
+  void Start() {
+    Check(pick.Request(scope), "next-frame renewal");
+    Check(!pick.Request(scope), "single renewal");
+  }
+  void Reject(const char* reason) {
+    const auto sample = pick.Seal(scope);
+    Check(sample.kind == depth::Kind::NONE && !sample.generation && !sample.context, reason);
+  }
+};
+
+d::State State(uint64_t id = TEXTURE, GLenum comparison = GL_LESS) {
+  return {id, id == DEFAULT ? 0u : 3u, true, comparison};
+}
+
+void Valid(uint64_t handle, depth::Kind kind, bool reversed) {
+  Fixture f;
+  auto state = State(handle, reversed ? GL_GEQUAL : GL_LEQUAL);
+  const auto clear = reversed ? 0.f : 1.f;
+  uint64_t epoch = 0;
+  for (int i = 0; i != 2; ++i) {
+    f.Start();
+    f.pick.Clear(handle, state, clear);
+    Check(f.pick.Draw(state), "first qualifying depth draw");
+    Check(!f.pick.Draw(state), "only one first draw per frame");
+    const auto result = f.pick.Seal(f.scope);
+    Check(result.kind == kind && result.context == f.scope.context && result.dc == f.scope.dc
+        && result.object == (handle == DEFAULT ? 0u : 17u) && result.framebuffer == state.framebuffer
+        && result.reversed == reversed && result.width == 1280 && result.height == 720
+        && result.generation && (!epoch || epoch == result.generation), "current-frame selection and stable generation");
+    epoch = result.generation;
+  }
+  f.pick.Clear(handle, state, clear);
+  f.pick.Draw(state);
+  f.Reject("skipped request cannot reuse a frame");
+  f.Start();
+  f.pick.Clear(handle, state, clear);
+  f.pick.Draw(state);
+  const auto restored = f.pick.Seal(f.scope);
+  Check(restored.generation && restored.generation != epoch, "gap changes history generation");
+
+  f.pick.Destroy(handle);
+  f.pick.Init(handle, Desc(handle));
+  f.Start();
+  f.pick.Clear(handle, state, clear);
+  f.pick.Draw(state);
+  const auto reused = f.pick.Seal(f.scope);
+  Check(reused.generation && reused.generation != restored.generation, "reused storage");
+  f.Start();
+  state.comparison = reversed ? GL_LESS : GL_GREATER;
+  f.pick.Clear(handle, state, 1.f - clear);
+  f.pick.Draw(state);
+  const auto reverse = f.pick.Seal(f.scope);
+  Check(reverse.generation && reverse.generation != reused.generation && reverse.reversed != reversed,
+        "direction change resets history");
+}
+
+void CheckEvidence() {
+  Fixture f;
+  auto& p = f.pick;
+  const auto state = State();
+  f.Start();
+  p.Draw(state);
+  f.Reject("no opening clear");
+  f.Start();
+  p.Clear(TEXTURE, state, 1);
+  f.Reject("no write after clear");
+  f.Start();
+  p.Clear(TEXTURE, state, 1);
+  p.Draw(State(TEXTURE, GL_NEVER));
+  f.Reject("depth comparison never writes");
+  f.Start();
+  p.Clear(TEXTURE, state, .5f);
+  p.Draw(state);
+  f.Reject("noncanonical clear");
+  for (auto op : {GL_EQUAL, GL_NOTEQUAL, GL_ALWAYS, GL_GREATER, GL_GEQUAL}) {
+    f.Start();
+    p.Clear(TEXTURE, state, 1);
+    p.Draw(state);
+    p.Draw(State(TEXTURE, op));
+    f.Reject("untrusted or inconsistent depth comparison");
+  }
+  f.Start();
+  p.Clear(TEXTURE, state, 1);
+  p.Clear(TEXTURE, state, 1);
+  p.Draw(state);
+  f.Reject("two clears");
+  f.Start();
+  p.Clear(TEXTURE, state, 1);
+  p.Draw(state);
+  p.Clear(TEXTURE, state, 1);
+  f.Reject("late clear");
+  f.Start();
+  p.Clear(TEXTURE, State(BUFFER), 1);
+  p.Draw(state);
+  f.Reject("wrong GL namespace at clear");
+  f.Start();
+  p.Clear(TEXTURE, state, 1);
+  p.Draw(state);
+  p.Clear(BUFFER, State(BUFFER), 1);
+  p.Draw(State(BUFFER));
+  f.Reject("two exact targets");
+  f.Start();
+  p.Clear(TEXTURE, state, 1);
+  auto other = state;
+  ++other.framebuffer;
+  p.Draw(other);
+  f.Reject("different framebuffer after clear");
+  other = state;
+  other.whole = false;
+  f.Start();
+  p.Clear(TEXTURE, other, 1);
+  p.Draw(state);
+  f.Reject("partial, masked or discarded clear");
+  f.Start();
+  p.Clear(TEXTURE, state, 1);
+  p.Draw(other);
+  f.Reject("partial draw or unsupported depth range");
+  f.Start();
+  p.Clear(TEXTURE, state, 1);
+  p.Overwrite(TEXTURE);
+  p.Draw(state);
+  f.Reject("upload between clear and draw");
+  f.Start();
+  p.Clear(TEXTURE, state, 1);
+  p.Draw(state);
+  p.Overwrite(TEXTURE);
+  f.Reject("copy after draw");
+  f.Start();
+  p.Clear(TEXTURE, state, 1);
+  p.Draw(state);
+  p.Destroy(TEXTURE);
+  p.Init(TEXTURE, Desc(TEXTURE));
+  f.Reject("destroyed and reused texture name");
+  f.Start();
+  p.Clear(TEXTURE, state, 1);
+  p.Draw(state);
+  p.Reject();
+  f.Reject("indirect or unknown work");
+  f.Start();
+  p.Clear(TEXTURE, state, 1);
+  p.Draw(state);
+  p.Draw(State(d::Handle(GL_TEXTURE_2D, 192)));
+  f.Reject("unknown depth target");
+  p.Init(BUFFER, Desc(BUFFER, 512, 512));
+  f.Start();
+  p.Clear(BUFFER, State(BUFFER), 1);
+  p.Draw(State(BUFFER));
+  p.Clear(TEXTURE, state, 1);
+  p.Draw(state);
+  Check(p.Seal(f.scope).kind == depth::Kind::TEXTURE_2D_D24S8, "known different-size shadow target");
+}
+
+void CheckStorage() {
+  Check(d::Classify(0) == depth::Kind::NONE && d::Classify(GENERIC_TEXTURE) == depth::Kind::NONE
+      && d::Classify(TEXTURE | (1ull << 32)) == depth::Kind::NONE, "opaque or standalone view identity");
+  for (int mode = 0; mode != 8; ++mode) {
+    Fixture f;
+    auto desc = Desc(TEXTURE);
+    switch (mode) {
+      case 0: desc.texture.format = api::format::d32_float; break;
+      case 1: desc.texture.levels = 2; break;
+      case 2: desc.texture.depth_or_layers = 2; break;
+      case 3: desc.texture.samples = 4; break;
+      case 4: desc.type = api::resource_type::surface; break;
+      case 5: desc.texture.width /= 2; break;
+      case 6: desc.usage = api::resource_usage::render_target; break;
+      case 7: desc.texture.format = api::format::d24_unorm_x8_uint; break;
+    }
+    f.pick.Init(TEXTURE, desc);
+    f.Start();
+    f.pick.Clear(TEXTURE, State(), 1);
+    f.pick.Draw(State());
+    f.Reject("unsupported storage");
+  }
+}
+
+void CheckIdentity() {
+  Fixture f;
+  auto& p = f.pick;
+  for (auto id : {DEFAULT, TEXTURE, BUFFER}) {
+    auto state = State(id);
+    state.framebuffer = id == DEFAULT ? 2u : 0u;
+    f.Start();
+    p.Clear(id, state, 1);
+    p.Draw(state);
+    f.Reject("wrong framebuffer namespace");
+  }
+  f.Start();
+  p.Clear(TEXTURE, State(), 1);
+  p.Init(TEXTURE, Desc(TEXTURE));
+  p.Clear(TEXTURE, State(), 1);
+  p.Draw(State());
+  f.Reject("same name redefined after opening clear");
+  f.Start();
+  p.Clear(TEXTURE, State(), 1);
+  p.Draw(State());
+  p.Overwrite(GENERIC_TEXTURE);
+  f.Reject("untyped texture upload");
+  f.Start();
+  p.Clear(TEXTURE, State(), 1);
+  p.Draw(State());
+  p.Destroy(GENERIC_TEXTURE);
+  Check(!p.Watching(), "retire immediately on non-DSA delete");
+  f.Reject("non-DSA delete");
+  f.Start();
+  p.Init(GENERIC_TEXTURE, Desc(TEXTURE));
+  p.Clear(TEXTURE, State(), 1);
+  p.Draw(State());
+  f.Reject("generic target cannot establish a 2D storage identity");
+  f.Start();
+  p.Clear(BUFFER, State(BUFFER), 1);
+  p.Draw(State(BUFFER));
+  p.Destroy(GENERIC_TEXTURE);
+  Check(p.Seal(f.scope).kind == depth::Kind::RENDERBUFFER_D24S8, "distinct GL object namespaces");
+}
+
+void CheckScope() {
+  for (int mode = 0; mode != 9; ++mode) {
+    Fixture f;
+    f.Start();
+    f.pick.Clear(DEFAULT, State(DEFAULT), 1);
+    f.pick.Draw(State(DEFAULT));
+    auto changed = f.scope;
+    switch (mode) {
+      case 0: changed.queue = nullptr; break;
+      case 1: changed.list = nullptr; break;
+      case 2: changed.chain = nullptr; break;
+      case 3: changed.context = reinterpret_cast<HGLRC>(&f.keys[5]); break;
+      case 4: changed.dc = reinterpret_cast<HDC>(&f.keys[5]); break;
+      case 5: ++changed.thread; break;
+      case 6: ++changed.width; break;
+      case 7: f.device.Chain(reinterpret_cast<api::swapchain*>(&f.keys[6]), true); break;
+      case 8: f.device.Queue(reinterpret_cast<api::command_queue*>(&f.keys[6]), changed.list); break;
+    }
+    if (mode >= 7) Check(!f.device.Owns(changed), "multiple contexts or chains");
+    Check(!f.pick.Seal(changed).generation, "foreign deadline");
+  }
+  Fixture f;
+  f.Start();
+  f.pick.Clear(DEFAULT, State(DEFAULT), 1);
+  f.pick.Draw(State(DEFAULT));
+  f.device.Chain(f.scope.chain, false);
+  f.device.Chain(f.scope.chain, true);
+  f.Reject("same-address swap chain rebuild");
+}
+
+void CheckNative() {
+  Fixture f;
+  f.scope.thread = GetCurrentThreadId();
+  const d::Native native{mock::Attachment, mock::Status, mock::Read, f.scope.context, true};
+  auto& gl = mock::state;
+  gl.rc = f.scope.context;
+  gl.read = gl.dc = f.scope.dc;
+  const auto original = gl;
+  auto read = [&](bool clear = false) {
+    d::State result;
+    Check(native.Read(f.scope, clear, result), "mock state readable");
+    return result;
+  };
+  Check(read().handle == TEXTURE && read().whole, "texture level zero");
+  gl.type = d::RENDERBUFFER;
+  Check(read().handle == BUFFER && read(true).whole, "renderbuffer class");
+  gl.fbo = 0;
+  Check(read().handle == DEFAULT && read(true).whole, "implicit back depth");
+  for (int mode = 0; mode < 12; ++mode) {
+    gl = original;
+    switch (mode) {
+      case 0: gl.test = false; break;
+      case 1: gl.write = GL_FALSE; break;
+      case 2: gl.discard = true; break;
+      case 3: gl.comparison = GL_NEVER; break;
+      case 4: gl.level = 1; break;
+      case 5: gl.layered = 1; break;
+      case 6: gl.scissor = true; --gl.rect[2]; break;
+      case 7: gl.viewport[1] = .5f; break;
+      case 8: gl.range[1] = .98; break;
+      case 9: gl.origin = 0x8CA2; break;
+      case 10: gl.clip = 0x935F; break;
+      case 11: gl.type = GL_NONE; break;
+    }
+    Check(!read().whole, "unsupported draw state");
+    const bool clear_ok = mode == 0 || mode == 3 || (mode >= 7 && mode <= 10);
+    Check(read(true).whole == clear_ok, "state that applies to clears");
+  }
+  gl = original;
+  gl.scissor = true;
+  gl.status = 0x8CD6;
+  Check(!read(true).whole, "incomplete clear target");
+  gl.status = original.status;
+  Check(read(true).whole && read().whole, "full scissor box");
+  gl.read = nullptr;
+  d::State foreign;
+  Check(!native.Read(f.scope, false, foreign), "read DC changed");
+  gl = original;
+  {
+    depth::ScopedIgnore guard;
+    Check(depth::ScopedIgnore::Active(), "internal operations excluded");
+    gl.rc = nullptr;
+    Check(!depth::ScopedIgnore::Active() && !native.Read(f.scope, false, foreign), "different context not masked");
+    gl = original;
+  }
+  Check(!depth::ScopedIgnore::Active(), "guard lifetime");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  d::ColorHint hint;
+  hint.Read(14, native);
+  Check(hint.frame == 14 && hint.slot == gl.slot && hint.type == d::RENDERBUFFER && hint.mask == 5,
+        "DEV captures output zero routed to attachment two");
+#endif
+}
+}  // namespace
+
+int main() {
+  Check(!depth::enabled && !d::observing.load(), "production disabled by default");
+  for (bool reverse : {false, true}) {
+    Valid(DEFAULT, depth::Kind::DEFAULT_D24S8, reverse);
+    Valid(BUFFER, depth::Kind::RENDERBUFFER_D24S8, reverse);
+    Valid(TEXTURE, depth::Kind::TEXTURE_2D_D24S8, reverse);
+  }
+  CheckEvidence();
+  CheckStorage();
+  CheckIdentity();
+  CheckScope();
+  CheckNative();
+  std::printf("PASS case=depth-events-gl evidence=CPU+MOCK bits=%zu dev=%d\n", sizeof(void*) * 8,
+#if defined(NR_NEXUS_DEV_CONTROL)
+              1
+#else
+              0
+#endif
+  );
+}

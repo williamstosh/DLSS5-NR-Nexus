@@ -10,73 +10,16 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstdint>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include "capture.hpp"
+#include "depth_gl.hpp"
+#include "gl_api.hpp"
 
 namespace renodx::addons::dlss5::bridge {
-
-namespace gl {
-inline constexpr GLenum READ_FRAMEBUFFER = 0x8CA8;
-inline constexpr GLenum DRAW_FRAMEBUFFER = 0x8CA9;
-inline constexpr GLenum READ_FRAMEBUFFER_BINDING = 0x8CAA;
-inline constexpr GLenum DRAW_FRAMEBUFFER_BINDING = 0x8CA6;
-inline constexpr GLenum COLOR_ATTACHMENT = 0x8CE0;
-inline constexpr GLenum FRAMEBUFFER_COMPLETE = 0x8CD5;
-inline constexpr GLenum FRAMEBUFFER_SRGB = 0x8DB9;
-inline constexpr GLenum RASTERIZER_DISCARD = 0x8C89;
-inline constexpr GLenum DEVICE_LUID = 0x9599;
-inline constexpr GLenum DEVICE_NODE_MASK = 0x959A;
-inline constexpr GLenum DEDICATED_MEMORY_OBJECT = 0x9581;
-inline constexpr GLenum D3D12_RESOURCE = 0x958A;
-inline constexpr GLenum D3D11_IMAGE = 0x958B;
-inline constexpr GLenum D3D12_FENCE = 0x9594;
-inline constexpr GLenum FENCE_VALUE = 0x9595;
-inline constexpr GLenum LAYOUT_GENERAL = 0x958D;
-
-template <class Function>
-inline Function Proc(const char* name) {
-  const auto address = wglGetProcAddress(name);
-  const auto value = reinterpret_cast<uintptr_t>(address);
-  if (value <= 3 || value == UINTPTR_MAX) return nullptr;
-  return std::bit_cast<Function>(address);
-}
-
-struct Api {
-  HDC(WINAPI* read_dc)() = nullptr;
-  int(WINAPI* swap_interval)() = nullptr;
-  void(APIENTRY* gen_framebuffers)(GLsizei, GLuint*) = nullptr;
-  void(APIENTRY* delete_framebuffers)(GLsizei, const GLuint*) = nullptr;
-  void(APIENTRY* bind_framebuffer)(GLenum, GLuint) = nullptr;
-  void(APIENTRY* attach_texture)(GLenum, GLenum, GLenum, GLuint, GLint) = nullptr;
-  GLenum(APIENTRY* check_framebuffer)(GLenum) = nullptr;
-  void(APIENTRY* blit)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum) = nullptr;
-  void(APIENTRY* enable_indexed)(GLenum, GLuint) = nullptr;
-  void(APIENTRY* disable_indexed)(GLenum, GLuint) = nullptr;
-  void(APIENTRY* create_memory)(GLsizei, GLuint*) = nullptr;
-  void(APIENTRY* delete_memory)(GLsizei, const GLuint*) = nullptr;
-  void(APIENTRY* memory_parameter)(GLuint, GLenum, const GLint*) = nullptr;
-  void(APIENTRY* import_memory)(GLuint, uint64_t, GLenum, void*) = nullptr;
-  void(APIENTRY* storage)(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLuint, uint64_t) = nullptr;
-  void(APIENTRY* gen_semaphores)(GLsizei, GLuint*) = nullptr;
-  void(APIENTRY* delete_semaphores)(GLsizei, const GLuint*) = nullptr;
-  void(APIENTRY* import_semaphore)(GLuint, GLenum, void*) = nullptr;
-  void(APIENTRY* semaphore_parameter)(GLuint, GLenum, const uint64_t*) = nullptr;
-  void(APIENTRY* get_semaphore_parameter)(GLuint, GLenum, uint64_t*) = nullptr;
-  void(APIENTRY* signal)(GLuint, GLuint, const GLuint*, GLuint, const GLuint*, const GLenum*) = nullptr;
-  GLboolean(APIENTRY* acquire_key)(GLuint, uint64_t, GLuint) = nullptr;
-  GLboolean(APIENTRY* release_key)(GLuint, uint64_t) = nullptr;
-  HANDLE(WINAPI* open_dx)(void*) = nullptr;
-  BOOL(WINAPI* close_dx)(HANDLE) = nullptr;
-  HANDLE(WINAPI* register_object)(HANDLE, void*, GLuint, GLenum, GLenum) = nullptr;
-  BOOL(WINAPI* unregister_object)(HANDLE, HANDLE) = nullptr;
-  BOOL(WINAPI* lock)(HANDLE, GLint, HANDLE*) = nullptr;
-  BOOL(WINAPI* unlock)(HANDLE, GLint, HANDLE*) = nullptr;
-};
-}  // namespace gl
 
 // The owning swap chain calls Reset with its context current before WGL destroys it.
 // No GL names, extension pointers or interop locks are valid in an unrelated context.
@@ -100,11 +43,13 @@ class GlSource {
     if (!context_) return;
     if (wglGetCurrentContext() == context_) {
       ReleaseTargets();
+      depth_.Reset(api_);
       if (interop_device_) {
         api_.close_dx(interop_device_);
       }
     }
     targets_ = {};
+    depth_ = {};
     interop_device_ = nullptr;
     immediate_.Reset();
     device11_.Reset();
@@ -120,8 +65,9 @@ class GlSource {
     release_disagreements_ = 0;
   }
 
-  template <class Sink>
-  bool Present(uint32_t width, uint32_t height, Sink* sink) {
+  template <class Sink, class BeginCapture = std::nullptr_t>
+  bool Present(uint32_t width, uint32_t height, Sink* sink, const depth_gl::Source& source = {},
+               UINT depth_mode = 0, BeginCapture begin = nullptr) {
     const auto context = wglGetCurrentContext();
     const auto dc = wglGetCurrentDC();
     if (sink == nullptr || !context || !dc || (context_ && context_ != context)
@@ -233,6 +179,11 @@ class GlSource {
             && api_.get_semaphore_parameter && api_.signal
             && SUCCEEDED(D3D12CreateDevice(adapter_.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device12_)))) {
           route_ = Route::EXTERNAL_D3D12;
+          if (version[0] > '4' || (version[0] == '4' && version[2] >= '3')) {
+            const bool core45 = version[0] > '4' || version[2] >= '5';
+            depth_.Configure(core45 || has_extension("GL_ARB_clip_control"),
+                             core45 || has_extension("GL_ARB_direct_state_access"));
+          }
         }
       }
       const auto extensions = gl::Proc<const char*(WINAPI*)(HDC)>("wglGetExtensionsStringARB");
@@ -344,6 +295,7 @@ class GlSource {
     };
 
     if (route_ == Route::EXTERNAL_D3D12) {
+      if constexpr (!std::is_same_v<BeginCapture, std::nullptr_t>) begin(route_, depth_.Supported());
       CaptureSlot slot{};
       if (!sink->Acquire12(device12_.Get(), width, height, format_, &slot)) return false;
       if (slot.index >= targets_.size() || !slot.texture_handle || !slot.ready_handle || !slot.value) {
@@ -368,8 +320,34 @@ class GlSource {
         api_.semaphore_parameter(target.semaphore, gl::FENCE_VALUE, &slot.value);
       }
       if (!target.failed && blit(&target)) {
-        api_.signal(target.semaphore, 0, nullptr, 1, &target.texture, &gl::LAYOUT_GENERAL);
+        constexpr bool depth_capable = requires {
+          sink->Depth12(slot, depth_mode);
+          sink->Publish12(slot, source.generation, source.reversed);
+        };
+        GLuint depth = 0;
+        if constexpr (depth_capable) {
+          if (depth_mode && depth_.Supported() && depth_gl::Matches(source, context, dc, width, height)) {
+            const auto plane = sink->Depth12(slot, depth_mode);
+            depth = depth_.Record(api_, source, slot, plane.texture_handle, plane.format, plane.generation);
+            // A GL attachment/import may reject a half-float allocation even
+            // when D3D12 accepts it. Before any signal, try the same slot in
+            // full precision once; never substitute a plane after publication.
+            if (!depth && plane.format == DXGI_FORMAT_R16_FLOAT && depth_.ImportFailed()) {
+              const auto fallback = sink->Depth12(slot, 2);
+              depth = depth_.Record(api_, source, slot, fallback.texture_handle, fallback.format, fallback.generation);
+            }
+          }
+          if (!depth) depth_.OnColorOnly(api_);
+        }
+        const GLuint textures[]{target.texture, depth};
+        const GLenum layouts[]{gl::LAYOUT_GENERAL, gl::LAYOUT_GENERAL};
+        // A signal is irrevocable. Publish this exact batch once, even when the
+        // receiver disconnects. Never retry an uncertain signal as color-only.
+        api_.signal(target.semaphore, 0, nullptr, depth ? 2u : 1u, textures, layouts);
         glFlush();
+        if constexpr (depth_capable) {
+          if (depth) return sink->Publish12(slot, source.generation, source.reversed);
+        }
         return sink->Publish12(slot);
       }
       sink->Cancel12(slot);
@@ -413,6 +391,7 @@ class GlSource {
           return false;
         }
       }
+      if constexpr (!std::is_same_v<BeginCapture, std::nullptr_t>) begin(route_, false);
       const bool keyed = route_ == Route::KEYED_D3D11;
       for (auto& target : targets_) {
         if (target.failed || target.pending_qpc) continue;
@@ -563,6 +542,7 @@ class GlSource {
   };
 
   void ReleaseTargets() {
+    depth_.ReleaseImages(api_);
     for (auto& target : targets_) {
       if (target.framebuffer) {
         api_.delete_framebuffers(1, &target.framebuffer);
@@ -586,6 +566,7 @@ class GlSource {
   Policy policy_ = Policy::AUTOMATIC;
   HGLRC context_ = nullptr;
   gl::Api api_;
+  depth_gl::Converter depth_;
   Route route_ = Route::NONE;
   bool srgb_ = false;
   bool rasterizer_discard_ = false;

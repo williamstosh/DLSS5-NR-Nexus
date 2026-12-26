@@ -7,19 +7,21 @@
 #include <cstdint>
 #include <vector>
 
+#include "source_depth.hpp"
 #include "source_frame.hpp"
 
 namespace nr::test::source {
 
 class Gl final : public Renderer {
  public:
-  Gl(HWND window, Vsync sync) : Renderer(sync), window_(window) {
+  Gl(HWND window, Vsync sync, DepthSchedule depth = {}) : Renderer(sync), window_(window), depth_schedule_(depth) {
     dc_ = GetDC(window_);
     Check(dc_ != nullptr, "GetDC");
     try {
       const PIXELFORMATDESCRIPTOR desc{.nSize = sizeof(PIXELFORMATDESCRIPTOR), .nVersion = 1,
           .dwFlags = PFD_DOUBLEBUFFER | PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL,
-          .iPixelType = PFD_TYPE_RGBA, .cColorBits = 32, .cAlphaBits = 8};
+          .iPixelType = PFD_TYPE_RGBA, .cColorBits = 32, .cAlphaBits = 8, .cDepthBits = static_cast<BYTE>(depth.enabled ? 24 : 0),
+          .cStencilBits = static_cast<BYTE>(depth.enabled ? 8 : 0)};
       const int format = ChoosePixelFormat(dc_, &desc);
       Check(format != 0 && SetPixelFormat(dc_, format, &desc), "OpenGL pixel format");
       context_ = wglCreateContext(dc_);
@@ -36,6 +38,12 @@ class Gl final : public Renderer {
       glDrawBuffer(GL_BACK);
       glReadBuffer(GL_BACK);
       glPixelZoom(1.0f, -1.0f);
+      if (depth_schedule_.enabled) {
+        PIXELFORMATDESCRIPTOR actual{};
+        Check(DescribePixelFormat(dc_, format, sizeof(actual), &actual) && actual.cDepthBits == 24
+                  && actual.cStencilBits == 8,
+              "OpenGL D24S8 depth fixture");
+      }
     } catch (...) {
       Close();
       throw;
@@ -48,6 +56,7 @@ class Gl final : public Renderer {
     Bind();
     glViewport(0, 0, size.width, size.height);
     size_ = size;
+    if (depth_schedule_.enabled) ++depth_.generation;
     pixels_.resize(size.width * size.height);
     verify_ = true;
   }
@@ -67,7 +76,50 @@ class Gl final : public Renderer {
       verify_ = false;
     }
     Check(glGetError() == GL_NO_ERROR, "glDrawPixels");
+    if (depth_schedule_.enabled) {
+      // Keep the foreground exactly aligned with the source-color pattern.
+      // The depth-only pass is ordinary compatibility GL rendering, not a
+      // pre-filled texture or an injected guide.
+      depth_.bound = depth_schedule_.DrawAt(frame);
+      depth_.performed = depth_schedule_.ActionAt(frame);
+      glClearDepth(depth_schedule_.reversed ? 0.0 : 1.0);
+      glDepthMask(GL_TRUE);
+      glClear(GL_DEPTH_BUFFER_BIT);
+      if (depth_.bound) {
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(depth_schedule_.reversed ? GL_GREATER : GL_LESS);
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        const auto z = [](double depth) { return static_cast<float>(2 * depth - 1); };
+        const auto box = DepthScene::Bounds(size_, Pattern::Foreground(size_, still ? 0 : frame));
+        const float near_z = z(depth_schedule_.NearDepth()), far_z = z(depth_schedule_.FarDepth());
+        glBegin(GL_TRIANGLE_STRIP);
+        glVertex3f(box[0], box[1], near_z);
+        glVertex3f(box[0], box[3], near_z);
+        glVertex3f(box[2], box[1], near_z);
+        glVertex3f(box[2], box[3], near_z);
+        glEnd();
+        glBegin(GL_TRIANGLE_STRIP);
+        glVertex3f(-1, 1, far_z);
+        glVertex3f(-1, -1, far_z);
+        glVertex3f(1, 1, far_z);
+        glVertex3f(1, -1, far_z);
+        glEnd();
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDisable(GL_DEPTH_TEST);
+      }
+      if (depth_schedule_.clear_before_present && depth_.bound) {
+        LARGE_INTEGER stamp{};
+        QueryPerformanceCounter(&stamp);
+        depth_.clear_qpc = stamp.QuadPart;
+        glClear(GL_DEPTH_BUFFER_BIT);
+        QueryPerformanceCounter(&stamp);
+        depth_.clear_return_qpc = stamp.QuadPart;
+      }
+      Check(glGetError() == GL_NO_ERROR, "GL depth scene");
+    }
   }
+
+  const DepthScene& Depth() const { return depth_; }
 
   HRESULT Present() override { return (SwapBuffers(dc_) ? S_OK : E_FAIL); }
 
@@ -103,6 +155,8 @@ class Gl final : public Renderer {
   Size size_{};
   bool verify_ = false;
   std::vector<uint32_t> pixels_;
+  DepthSchedule depth_schedule_;
+  DepthScene depth_;
 };
 
 }  // namespace nr::test::source
