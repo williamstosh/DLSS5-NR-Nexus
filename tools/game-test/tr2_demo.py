@@ -156,7 +156,11 @@ def dialog_action(title, controls):
     if any("please insert the tomb raider 2 cd" in row["text"].casefold()
            for row in controls):
         return "original_cd_required"
-    ok = matching(1, "Button", "OK")
+    # The property sheet supplies the system-localized IDOK label. Confirm
+    # the unique ID and one of the labels actually observed with this demo.
+    ok = matching(1, "Button")
+    if ok and ok["text"].replace("&", "").casefold() not in ("ok", "确定"):
+        ok = None
     if title == "Tomb Raider II Demo" and ok and matching(1096, "Dude:TombRaiderII:DWWndClass"):
         return "demo_notice"
     hardware = matching(1047, "Button", "Hardware 3D Acceleration")

@@ -88,6 +88,18 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(t.dialog_action("Setup", rows),"graphics_setup")
         rows[2]["text"]="Primary Display Driver"
         self.assertEqual(t.dialog_action("Setup", rows),"manual_setup")
+    def test_system_localized_idok(self):
+        rows=self.controls()
+        rows[3]["text"]="确定"
+        self.assertEqual(t.dialog_action("Tomb Raider II",rows),"graphics_setup")
+        rows[3]["id"]=2
+        self.assertEqual(t.dialog_action("Tomb Raider II",rows),"manual_setup")
+        rows=self.controls()
+        rows.append(dict(rows[-1],text="确定"))
+        self.assertEqual(t.dialog_action("Tomb Raider II",rows),"manual_setup")
+        rows=self.controls()
+        rows[-1]["text"]="取消"
+        self.assertEqual(t.dialog_action("Tomb Raider II",rows),"manual_setup")
     def test_disabled_or_ambiguous_hardware(self):
         rows=self.controls()
         rows[0]["enabled"]=False
