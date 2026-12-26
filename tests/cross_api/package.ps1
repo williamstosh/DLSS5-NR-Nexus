@@ -12,6 +12,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot '../test-support.ps1')
 . (Join-Path $PSScriptRoot '../../tools/bridge-package.ps1')
+. (Join-Path $PSScriptRoot '../../tools/reshade-package/source-receipt.ps1')
 if ($ArchivePath -and -not $ManifestPath) { throw 'Pass the matching -ManifestPath with -ArchivePath.' }
 
 function Assert-Rejected([scriptblock]$Operation, [string]$Pattern) {
@@ -26,6 +27,25 @@ function Assert-Rejected([scriptblock]$Operation, [string]$Pattern) {
 $output = Initialize-TestOutput $OutputDirectory
 $outcome = 'Failed'
 try {
+    # A clean cloud build calls the same serializer as stage.ps1. Null options
+    # must not become patch markers, while actual adaptations remain visible.
+    foreach ($case in @(
+        @{ compatibility=$null; bridgeHdr=$null },
+        @{ compatibility=@{rule='compiler'}; bridgeHdr=$null },
+        @{ compatibility=$null; bridgeHdr=@{rule='hdr'} },
+        @{ compatibility=@{rule='compiler'}; bridgeHdr=@{rule='hdr'} }
+    )) {
+        $json = ConvertTo-ReShadeSourceReceiptJson -Receipt ([ordered]@{sourceTag='v6.9.1'}) `
+            -Compatibility $case.compatibility -BridgeHdr $case.bridgeHdr
+        $record = ConvertFrom-Json -InputObject $json -AsHashtable
+        foreach ($key in 'compatibility','bridgeHdr') {
+            if ($record.Contains($key) -ne ($null -ne $case[$key]) -or
+                ($record.Contains($key) -and $record[$key].rule -cne $case[$key].rule)) {
+                throw "Incorrect staged adaptation marker: $key"
+            }
+        }
+        if ($record.sourceTag -cne 'v6.9.1') { throw 'Staged source tag changed.' }
+    }
     $synthetic = [byte[]]::new(90)
     $synthetic[0] = 0x4d
     $synthetic[1] = 0x5a
@@ -135,6 +155,28 @@ try {
             if ($license -isnot [byte[]] -or
                 (Get-BridgeHash $license) -cne 'CFC7749B96F63BD31C3C42B5C471BF756814053E847C10F3EB003417BC523D30') {
                 throw 'Bridge must include the original Khronos Vulkan-Headers Apache-2.0 license.'
+            }
+            foreach ($key in 'licenses/ReShade/SOURCE.json','Bridge/SOURCE32.json') {
+                $original = $base.Files[$key]
+                $record = [Text.Encoding]::UTF8.GetString($original) | ConvertFrom-Json -AsHashtable
+                # Replay the serialized receipt for this real host without
+                # replacing its DLL, locks, notices or Vulkan manifest.
+                $base.Files[$key] = [Text.Encoding]::UTF8.GetBytes(
+                    (ConvertTo-ReShadeSourceReceiptJson -Receipt $record -Compatibility $null -BridgeHdr $null))
+                Assert-BridgeHosts $base.Files
+                foreach ($marker in 'compatibility','bridgeHdr') {
+                    $adapted = [Text.Encoding]::UTF8.GetString($original) | ConvertFrom-Json -AsHashtable
+                    $adapted[$marker] = @{rule='modified'}
+                    $base.Files[$key] = [Text.Encoding]::UTF8.GetBytes(($adapted | ConvertTo-Json -Depth 8))
+                    Assert-Rejected { Assert-BridgeHosts $base.Files } 'schema 2 requires unmodified'
+                }
+                # Reproduce the old clean-run receipt emitted by stage.ps1.
+                $old = [Text.Encoding]::UTF8.GetString($original) | ConvertFrom-Json -AsHashtable
+                $old['compatibility'] = $null
+                $old['bridgeHdr'] = $null
+                $base.Files[$key] = [Text.Encoding]::UTF8.GetBytes(($old | ConvertTo-Json -Depth 8))
+                Assert-Rejected { Assert-BridgeHosts $base.Files } 'schema 2 requires unmodified'
+                $base.Files[$key] = $original
             }
             $base.Files['Bridge/ReShade32.dll'] = $base.Files['dxgi.dll']
             Assert-Rejected { Assert-BridgeHosts $base.Files } 'architecture or image type'

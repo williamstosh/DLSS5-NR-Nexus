@@ -154,11 +154,11 @@ try {
     $dllHash = (Get-FileHash -LiteralPath (Join-Path $stage 'dxgi.dll')).Hash
     if ($dllHash -cne (Get-FileHash -LiteralPath $dll).Hash) { throw 'Staged DLL differs from the build.' }
     $shader = Get-Item -LiteralPath (Join-Path $source 'res/shaders/imgui_ps_4_0.cso')
-    [ordered]@{schema='nr-nexus-reshade-source/1'; repository=$lock.source.repository; sourceTag=$lock.source.tag;
+    . (Join-Path $PSScriptRoot 'source-receipt.ps1')
+    $receipt = [ordered]@{schema='nr-nexus-reshade-source/1'; repository=$lock.source.repository; sourceTag=$lock.source.tag;
         sourceRevision=$lock.source.revision; sourceTree=$lock.source.tree; buildLockSha256=$lockHash;
         noticeLockSha256=(Get-FileHash -LiteralPath $noticeLockPath).Hash; configuration=$lock.configuration;
         architecture=$architecture; solutionPlatform=$solutionPlatform; dll='dxgi.dll'; dllSha256=$dllHash;
-        compatibility=$compatibility; bridgeHdr=$bridgeHdr;
         dllBytes=(Get-Item -LiteralPath $dll).Length; fileVersion=$version.FileVersion; productVersion=$version.ProductVersion;
         addonApi=$api; fullAddonLevel=$lock.fullAddonLevel; compilerDefinitions=$flags;
         toolchain=@{msvc=$lock.toolchain.msvc; windowsSdk=$lock.toolchain.windowsSdk; python=$lock.toolchain.python;
@@ -167,7 +167,9 @@ try {
         generatedGuiShader=@{name=$shader.Name; bytes=$shader.Length; sha256=(Get-FileHash -LiteralPath $shader.FullName).Hash};
         vulkanManifest=@{path=$stagedManifest; sourcePath=$sourceManifest; sha256=$manifestHash};
         notices=@($noticePayloads | ForEach-Object { @{path=$_.path; sha256=$_.sha256; source=$_.source; sourceSha256=$_.sourceSha256} })
-    } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $stage 'SOURCE.json') -Encoding utf8NoBOM
+    }
+    ConvertTo-ReShadeSourceReceiptJson -Receipt $receipt -Compatibility $compatibility -BridgeHdr $bridgeHdr |
+        Set-Content -LiteralPath (Join-Path $stage 'SOURCE.json') -Encoding utf8NoBOM
     Write-Output "Verified stage: $stage"
     Write-Output "DLL SHA-256: $dllHash"
 } finally {
