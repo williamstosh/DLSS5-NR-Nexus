@@ -12,6 +12,20 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kBg[] = {
+    {"Source compatibility (experimental)", "Съвместимост на източника (експериментално)"},
+    {"Game settings are saved for the next launch.", "Настройките на играта се запазват за следващото стартиране."},
+    {"Use game depth for Present DLSS SR when available. Motion stays estimated. Auto prefers FP16.", "Използва дълбочината на играта за Present DLSS SR, ако е достъпна. Движението остава оценено. Авто предпочита FP16."},
+    {"Preserve source resolution", "Запазване на резолюцията на източника"},
+    {"Keep the game's lower rendering resolution when forcing borderless fullscreen, where possible.", "Запазва по-ниската резолюция на рендериране на играта при принудителен цял екран без рамка, когато е възможно."},
+    {"Game queue limit (frames)", "Лимит на опашката на играта (кадри)"},
+    {"Only lowers the source device's queue limit when supported. Carrier pacing is separate.", "Намалява лимита на опашката на изходното устройство само при поддръжка. Ритъмът на Carrier е отделен."},
+    {"Game V-Sync", "V-Sync на играта"},
+    {"Overrides the initial game swapchain sync setting. Carrier V-Sync is separate.", "Заменя началната настройка за синхронизация на swapchain на играта. V-Sync на Carrier е отделна."},
+    {"Prefer Direct3D 9Ex", "Предпочитане на Direct3D 9Ex"},
+    {"Requests D3D9Ex at device creation. If startup fails, set UpgradeD3D9=0 in the game's ReShade.ini.", "Заявява D3D9Ex при създаване на устройството. Ако играта не стартира, задайте UpgradeD3D9=0 в нейния ReShade.ini."},
+    {"Could not save game settings.", "Настройките на играта не можаха да се запазят."},
+    {"This launch", "Това стартиране"},
+    {"FP32", "FP32"},
     {"Standard", "Стандартно"},
     {"Frayxel-FG", "Frayxel-FG"},
     {"Frayxel-FG quality", "Качество на Frayxel-FG"},

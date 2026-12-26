@@ -552,6 +552,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   .vrr_mode = {1, false, 0}, .vrr_override = {1, false, 0},
                   .vrr_request = {0, false, 0}, .vrr_state = {1, false, 0}}}};
       carrier_panel.emplace();
+      using namespace renodx::addons::dlss5::bridge;
+      SourceTuningValues defaults{};
+      for (size_t i = 0; i < defaults.size(); ++i) defaults[i] = SourceTuningDefault(static_cast<SourceTuningField>(i));
+      carrier_panel->tuning.Initialize(0xa000, defaults, defaults);
       if (scenario.language == 1) {
         carrier_sr_fixture = {.state = video::State::ACTIVE, .input_width = 1920, .input_height = 1080,
             .output_width = 3840, .output_height = 2160, .before = 1, .accepted = 16,
@@ -4204,13 +4208,43 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && carrier_panel->previews.at("##driver_fps") == (source ? ui::Tr("Off") : "116 FPS (120 Hz)"),
               "the Carrier selector changes the displayed VRR policy, V-Sync and cap together");
       }
+      using namespace renodx::addons::dlss5::bridge;
+      auto& tuning = carrier_panel->tuning;
+      const auto edit_source = [&](SourceTuningField field, const char* value_text, uint32_t value, bool succeed) {
+        const auto before = tuning.Read().Get(field);
+        const auto* window = find("##driver_profile").window;
+        const auto id = ImHashStr("##source_tuning_value", 0, ImHashStr(SourceTuningKey(field), 0, window->ID));
+        click(items.at(id));
+        click(popup_option(value_text));
+        frame();
+        const auto proposed = tuning.Read().Get(field);
+        check(proposed.requested == value && proposed.saved == before.saved && proposed.active == before.active
+                  && items.at(id).disabled,
+              "source tuning waits for the producer before acknowledging a config edit");
+        tuning.Receive([&](SourceTuningField key, uint32_t requested_value) {
+          check(key == field && requested_value == value, "source tuning sends the requested key and value");
+          return succeed;
+        });
+        frame();
+        const auto after = tuning.Read().Get(field);
+        check(after.requested == SOURCE_TUNING_NO_REQUEST && after.active == before.active
+                  && after.saved == (succeed ? value : before.saved) && (after.failed == 0) == succeed
+                  && !items.at(id).disabled,
+              "source tuning distinguishes saved settings and current launch and allows retry");
+      };
+      edit_source(SourceTuningField::DEPTH_DX10, ui::Tr("Auto"), 1, false);
+      check(shows_temporal_text(ui::Tr("Could not save game settings.")), "the source save error is visible");
+      edit_source(SourceTuningField::DEPTH_DX10, ui::Tr("Auto"), 1, true);
+      edit_source(SourceTuningField::PRESERVE_SIZE, ui::Tr("On"), 1, true);
+      edit_source(SourceTuningField::MAX_FRAME_LATENCY, "1", 1, true);
+      edit_source(SourceTuningField::SYNC_INTERVAL, ui::Tr("Off"), 0, true);
       if (show_source) carrier_panel->observed = 0;
       io.AddMousePosEvent(-100.f, -100.f);
       settle();
       panel_height = std::ceil(snapshot_regions.at("carrier_controls").Max.y + font_size);
       io.DisplaySize.y = panel_height;
       settle();
-      interaction = "Production Carrier queue control and driver profile selector with synthetic queue readback and PID profiles";
+      interaction = "Production Carrier queue, source settings and driver profile controls with synthetic source saves and PID profiles";
     }
     if (updates_snapshot) {
       interaction = "production update panel; synthetic update state without network or file actions";
@@ -5355,7 +5389,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!selector.disabled && clip.Contains(selector.rect) && clip.Contains(snapshot_regions.at("carrier_controls")),
             "the Carrier controls fit inside the captured viewport");
       for (const char* label : {"Carrier queue limit (frames)", "DLSS SR at Present", "Driver profile",
-                                "VRR policy", "Driver V-Sync", "Driver FPS limit"}) {
+                                "VRR policy", "Driver V-Sync", "Driver FPS limit", "Game depth",
+                                "Preserve source resolution", "Game queue limit (frames)", "Game V-Sync"}) {
         check(shows_temporal_text(ui::Tr(label)), "the production Carrier panel shows each complete translated row label");
       }
       const bool active = scenario.language == 1;
@@ -5452,6 +5487,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     if (carrier_snapshot) {
       entry["checks"]["carrier_queue_pending_match_and_mismatch"] = true;
       entry["checks"]["driver_profile_selection_and_editability"] = true;
+      entry["checks"]["source_settings_source_ack_and_restart"] = true;
       entry["carrier"] = {{"synthetic", true}, {"queue_requested", runtime::carrier_queue_limit.load()},
                           {"queue_observed", (carrier_panel->observed ? Json(carrier_panel->observed) : Json(nullptr))},
                           {"present_sr", (carrier_sr_fixture.state == video::State::ACTIVE ? "active" : "not_attached")},

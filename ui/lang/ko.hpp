@@ -12,6 +12,20 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kKo[] = {
+    {"Source compatibility (experimental)", "소스 호환성 (실험적)"},
+    {"Game settings are saved for the next launch.", "게임 설정은 저장되며 다음 실행 시 적용됩니다."},
+    {"Use game depth for Present DLSS SR when available. Motion stays estimated. Auto prefers FP16.", "가능할 경우 Present DLSS SR에 게임 깊이를 사용합니다. 모션은 계속 추정합니다. 자동은 FP16을 우선합니다."},
+    {"Preserve source resolution", "소스 해상도 유지"},
+    {"Keep the game's lower rendering resolution when forcing borderless fullscreen, where possible.", "테두리 없는 전체 화면을 강제할 때 가능한 한 게임의 낮은 렌더링 해상도를 유지합니다."},
+    {"Game queue limit (frames)", "게임 대기열 제한 (프레임)"},
+    {"Only lowers the source device's queue limit when supported. Carrier pacing is separate.", "지원되는 경우에만 소스 장치의 대기열 제한을 줄입니다. Carrier 프레임 페이싱은 별도입니다."},
+    {"Game V-Sync", "게임 수직 동기화"},
+    {"Overrides the initial game swapchain sync setting. Carrier V-Sync is separate.", "게임 스왑 체인의 초기 동기화 설정을 덮어씁니다. Carrier 수직 동기화는 별도입니다."},
+    {"Prefer Direct3D 9Ex", "Direct3D 9Ex 우선"},
+    {"Requests D3D9Ex at device creation. If startup fails, set UpgradeD3D9=0 in the game's ReShade.ini.", "장치 생성 시 D3D9Ex를 요청합니다. 게임이 실행되지 않으면 게임의 ReShade.ini에서 UpgradeD3D9=0으로 설정하세요."},
+    {"Could not save game settings.", "게임 설정을 저장하지 못했습니다."},
+    {"This launch", "현재 실행"},
+    {"FP32", "FP32"},
     {"Standard", "표준"},
     {"Frayxel-FG", "Frayxel-FG"},
     {"Frayxel-FG quality", "Frayxel-FG 품질"},

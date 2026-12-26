@@ -47,7 +47,7 @@
         ["bridge/producer.hpp", "box.Claim(from, Owner::SOURCE)"],
         ["bridge/producer.hpp", "if (completed < slot.submitted)"],
         ["bridge/producer.hpp", "box.Publish(Owner::POSTED)"],
-        ["bridge/producer.hpp", "channel_ = Channel::Open(route_, handles);"],
+        ["bridge/producer.hpp", "channel_ = Channel::Open(route_, handles,"],
         ["bridge/producer.hpp", "channel_->Retire();"],
         ["bridge/dx10_host/dxgi.cpp", "const auto length = GetSystemDirectoryW(path, MAX_PATH);"],
         ["bridge/dx10_host/dxgi.cpp", "static const HMODULE runtime = LoadSystem(L\"\\\\d3d10.dll\");"],
@@ -181,7 +181,8 @@
         ["bridge/direct_fullscreen.hpp", "if (const auto window = Select(chain)) Fullscreen::Present(chain, window);"],
         ["bridge/direct_fullscreen.hpp", "Fullscreen::Release(chain, resize);"],
         ["bridge/direct_fullscreen.hpp", "Fullscreen::Shutdown();"],
-        ["bridge/frontend.cpp", "bridge::Fullscreen::Initialize(host, true, SourceOption(\"SourcePreserveSize\""],
+        ["bridge/frontend.cpp", "const bool preserve_size = SourceOption(\"SourcePreserveSize\""],
+        ["bridge/frontend.cpp", "bridge::Fullscreen::Initialize(host, true, preserve_size);"],
         ["bridge/fullscreen.hpp", "preserve_source_size_ && SourcePresentation::Dxgi(chain->get_device()->get_api())"],
         ["bridge/source_borderless.hpp", "report.size_filtered = true;"],
         ["bridge/frontend.cpp", "!bridge::Fullscreen::Configured() && SourceOption(\"SourceBorderless\", bridge::SourcePresentation::ParseSwitch) == 1"],
@@ -394,7 +395,7 @@
       "state": "ready",
       "intent": ["NRUnifiedDLSSSR", "NRDLSSSRPreset", "NRVideoSRMode"],
       "commands": [],
-      "producer": "The carrier requests Present SR with estimated guides when the output is larger in both dimensions. An opted-in D3D11 source or a D3D10 source using the same-device context can supply same-frame depth through its color slot on demand.",
+      "producer": "The carrier requests Present SR with estimated guides when the output is larger in both dimensions. Opted-in D3D11, D3D10 same-device context, supported D3D9Ex INTZ, and OpenGL external D3D12 routes can supply depth matched to the color slot on demand.",
       "consumer": "Reuse the DX12 temporal guide and DLAA stream with the selected upscale target and preset. Only the matching SR read may substitute game depth. Motion remains estimated.",
       "success": "The SR context receives source and destination dimensions. Submitted work is retired through the output fence.",
       "refusal": "The normal game process, disabled estimation, DLAA, VSR, missing guides and invalid output sizes cannot select this upscale path.",
@@ -407,6 +408,22 @@
         ["temporal_window.hpp", "video::CarrierSrRequested() && video::CanAttachPresentSr("],
         ["sr/present_dx12.hpp", "sr::video::CanUpscale(desc.Width, desc.Height,"],
         ["sr/present_dx12.hpp", "!delivery->guides.motion_ready || !delivery->guides.depth_ready"],
+        ["bridge/frontend.cpp", "source_depth_dx9 = SourceOption(\"SourceDepthDX9\""],
+        ["bridge/frontend.cpp", "source_depth_gl = SourceOption(\"SourceDepthGL\""],
+        ["bridge/frontend.cpp", "bridge::depth9::Events(true)"],
+        ["bridge/frontend.cpp", "bridge::depth_gl::Events(true, true)"],
+        ["bridge/frontend.cpp", "path == bridge::Dx9Source::Path::SHARED && source_depth_dx9"],
+        ["bridge/frontend.cpp", "const auto ticket = sink.GetDepthTicket(captured_qpc);"],
+        ["bridge/frontend.cpp", "auto result = output->dx9.Depth().Convert("],
+        ["bridge/depth_events_dx9.hpp", "Candidate GetCandidate(UINT width, UINT height)"],
+        ["bridge/dx9.hpp", "sink->Submit9(context_.Get(), latest->color.Get(), latest->capture_qpc, latest->depth)"],
+        ["bridge/producer.hpp", "depth.source_qpc != source_qpc"],
+        ["bridge/producer.hpp", "normalized_.Copy11(channel, index, device, immediate, depth.texture"],
+        ["bridge/frontend.cpp", "gl_depth = bridge::depth_gl::Seal(queue, chain);"],
+        ["bridge/frontend.cpp", "path == bridge::GlSource::Route::EXTERNAL_D3D12 && can_export_depth && source_depth_gl"],
+        ["bridge/gl.hpp", "const auto plane = sink->Depth12(slot, depth_mode);"],
+        ["bridge/gl.hpp", "if (depth) return sink->Publish12(slot, source.generation, source.reversed);"],
+        ["bridge/producer.hpp", "normalized_.Get12(*channel_, device12_.Get(), slot.index"],
         ["bridge/frontend.cpp", "source_depth_dx10 = SourceOption(\"SourceDepthDX10\""],
         ["bridge/frontend.cpp", "candidate = bridge::depth10::GetCandidate(queue, chain, *depth);"],
         ["bridge/frontend.cpp", "return submit_current(immediate, image, candidate, source_depth_dx10);"],
@@ -424,7 +441,7 @@
         ["bridge/depth_send_dx11.hpp", "source.snapshot, source.min_depth, source.max_depth);"],
         ["shaders/bridge_sr_range.cs_5_0.hlsl", "Twin[id.xy] = saturate(normalized);"],
         ["bridge/launcher.hpp", "DuplicateHandle(GetCurrentProcess(), texture, child, &remote"],
-        ["bridge/producer.hpp", "!source_qpc && (depth11_ || demand != DepthDemand::NONE)"],
+        ["bridge/producer.hpp", "same_frame && (depth11_ || demand != DepthDemand::NONE)"],
         ["bridge/protocol.hpp", "inline bool ValidDepth(const Route& route, const DepthFrame& depth)"],
         ["bridge/carrier.cpp", "if (!ValidDepth(route, frame)) return;"],
         ["bridge/carrier.cpp", "InterlockedExchange(&session->depth_requested, static_cast<LONG>(demand))"],
@@ -461,6 +478,45 @@
           "scenarios": ["depth"],
           "expect": {
             "depth": "^frame=matched demand=explicit foreign=refused read=once discard=allowed failed-signal=pending history=source$"
+          }
+        }
+      ]
+    },
+    {
+      "id": "cross-api-source-tuning",
+      "state": "ready",
+      "intent": [],
+      "commands": [],
+      "producer": "The source reads the actual startup ReShade.ini preferences and initializes each private generation with its saved values. The Carrier's experimental controls expose options for the current source API.",
+      "consumer": "Only the source process receives per-field requests and confirms its save through the source host's configuration readback. The Carrier has no write access through its own settings catalog.",
+      "success": "The menu distinguishes pending requests, saved preferences and the startup value. Saved changes take effect on the next launch. A new generation retains the source's saved values.",
+      "refusal": "Invalid values, inactive sessions and API-inapplicable options cannot be edited. A pending edit cannot be overwritten.",
+      "fallback": "A rejected save retains the earlier preference and permits retry. A retired request that never reached the source is not acknowledged.",
+      "sources": [
+        ["bridge/frontend.cpp", "control.Initialize(static_cast<uint32_t>(source), source_active, source_saved);"],
+        ["bridge/frontend.cpp", "reshade::set_config_value(nullptr, \"NR-Nexus-Bridge\", key, value);"],
+        ["bridge/frontend.cpp", "actual != value) return false;"],
+        ["bridge/frontend.cpp", "source_saved[static_cast<size_t>(field)] = actual;"],
+        ["bridge/frontend.cpp", "output->producer.ReceiveSourceTuning(SaveSourceTuning);"],
+        ["bridge/producer.hpp", "channel_->session->source_tuning.Receive(apply);"],
+        ["bridge/source_tuning.hpp", "SourceTuningValueAllowed(field, value)"],
+        ["bridge/source_tuning.hpp", "InterlockedCompareExchange(&entry.request, std::bit_cast<LONG>(value), idle)"],
+        ["bridge/source_tuning.hpp", "if (accepted) InterlockedExchange(&entry.saved, std::bit_cast<LONG>(value));"],
+        ["bridge/carrier.cpp", "SourceTuningBinding source_tuning(session->source_tuning);"],
+        ["dlssnr.hpp", "if (bridge::SourceTuningExchange(&settings))"],
+        ["ui/source_tuning_panel.hpp", "if (!settings.Supports(field)) continue;"],
+        ["ui/source_tuning_panel.hpp", "if (entry.active != entry.saved)"]
+      ],
+      "cases": [
+        {
+          "suite": "cross-api-source-tuning",
+          "name": "test",
+          "log": "test",
+          "receipt": "^PASS case=cross-api-source-tuning evidence=CPU\\+MOCK dev={dev}$",
+          "scenarios": ["lifecycle", "scope"],
+          "expect": {
+            "lifecycle": "^request=pending save=source failure=retry startup=separate recreation=persisted$",
+            "scope": "^invalid=refused api=matched retired=refused sync=inherit$"
           }
         }
       ]
@@ -2668,6 +2724,8 @@
     "depth_events": { "logs": ["{arch}.stdout.log"], "receipt": "PASS case=depth-events evidence=CPU+MOCK dev={dev}" },
     "depth_observer": { "logs": ["{arch}.stdout.log"], "receipt": "PASS case=depth-observer evidence=CPU+MOCK dev={dev}" },
     "depth_observer_dx10": { "logs": ["{arch}.stdout.log"], "receipt": "PASS case=depth-observer-dx10 evidence=CPU+MOCK dev={dev}" },
+    "depth_events_dx9": { "logs": ["{arch}.stdout.log"], "receipt": "PASS DX9Ex INTZ selection forward/reverse viewport/write/clear ownership reset idle x{bits} CPU+MOCK" },
+    "depth_events_gl": { "logs": ["{arch}.stdout.log"], "receipt": "PASS case=depth-events-gl evidence=CPU+MOCK bits={bits} dev={dev}" },
     "vulkan_wsi": { "logs": ["{arch}.log", "{arch}-window.log"], "receipt": "PASS case=vulkan-wsi evidence=CPU+MOCK dev={dev}" },
     "wgl_host": { "logs": ["{arch}.log"], "receipt": "PASS WGL ABI bits={bits}, early CDS, scoped import, TLS, native fallback, bind/rebind and unload" }
   },

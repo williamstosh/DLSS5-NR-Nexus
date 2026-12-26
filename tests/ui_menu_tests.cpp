@@ -5,6 +5,7 @@
 #define DEBUG_LEVEL_0
 
 #include <windows.h>
+#include "../bridge/source_tuning.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -76,6 +77,7 @@ HANDLE WINAPI Set(UINT format, HANDLE memory) {
 std::string fg_method_preview;
 struct CarrierPanelFixture {
   uint32_t observed = 0;
+  renodx::addons::dlss5::bridge::SourceTuningControl tuning;
   std::map<std::string, std::string> previews;
 };
 std::optional<CarrierPanelFixture> carrier_panel;
@@ -2464,6 +2466,10 @@ int main() {
         ImGui::BeginGroup();
         runtime::DrawCarrierQueueLimit(ui::kModernText, carrier_panel->observed);
         runtime::DrawCarrierSrStatus(ui::kModernText, carrier_sr_fixture);
+        ui::source_tuning_panel::Draw(ui::kModernText, carrier_panel->tuning.Read(),
+            [](renodx::addons::dlss5::bridge::SourceTuningField field, uint32_t value) {
+              return carrier_panel->tuning.Request(field, value);
+            });
         ImGui::Spacing();
         ui::driver_settings::DrawCarrierProfile(true);
         ImGui::EndGroup();

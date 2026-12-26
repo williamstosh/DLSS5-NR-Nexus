@@ -401,7 +401,7 @@ function Get-ReleaseParityCatalogHash([string[]]$Keys) {
 }
 
 function Get-CrossApiParitySuites {
-    'cross-api-bridge','cross-api-color','cross-api-sr','cross-api-depth','cross-api-fullscreen','cross-api-borderless',
+    'cross-api-bridge','cross-api-color','cross-api-sr','cross-api-depth','cross-api-source-tuning','cross-api-fullscreen','cross-api-borderless',
         'cross-api-vk-fullscreen','cross-api-wgl-fullscreen'
 }
 
@@ -523,7 +523,7 @@ function Test-CrossApiComponentPairs([string]$OutputDirectory, $Registration) {
         $dev = $mode -ceq 'On'
         $modeRoot = Join-Path $directory $mode
         $reports[$mode] = [ordered]@{dx10=(Test-CrossApiDx10Image (Join-Path $modeRoot 'dx10') $dev)}
-        foreach ($name in 'official_dx9','embedded_dx9','official_dxgi','wgl_host','vulkan_wsi','depth_events','depth_observer','depth_observer_dx10') {
+        foreach ($name in 'official_dx9','embedded_dx9','official_dxgi','wgl_host','vulkan_wsi','depth_events','depth_observer','depth_observer_dx10','depth_events_dx9','depth_events_gl') {
             $spec = $Registration.crossApiComponents[$name]
             if (!$spec.receipt -or !$spec.logs.Count) { throw "Missing component expectations for $name." }
             $script = Join-Path $repo "tests/cross_api/$name.ps1"
@@ -557,7 +557,7 @@ function Test-CrossApiComponentPairs([string]$OutputDirectory, $Registration) {
 function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPending) {
     $manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'release-experiment-parity.json') -Raw | ConvertFrom-Json -AsHashtable
     $crossApiSuites = @(Get-CrossApiParitySuites)
-    $requiredRows = @('cross-api-bridge','cross-api-color','carrier-present-sr','cross-api-fullscreen',
+    $requiredRows = @('cross-api-bridge','cross-api-color','carrier-present-sr','cross-api-fullscreen','cross-api-source-tuning',
         'bridge-adaptive','native-prefg-present-x2','dx12-upscaled-adaptive-x2',
         'adaptive-resource-strategies','native-application-frame-count','nr-edit-accumulation','temporal-dlss-mfg')
     $rows = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)

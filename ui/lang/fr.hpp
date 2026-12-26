@@ -12,6 +12,20 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kFr[] = {
+    {"Source compatibility (experimental)", "Compatibilité source (expérimentale)"},
+    {"Game settings are saved for the next launch.", "Les réglages du jeu sont enregistrés pour le prochain lancement."},
+    {"Use game depth for Present DLSS SR when available. Motion stays estimated. Auto prefers FP16.", "Utilise la profondeur du jeu pour Present DLSS SR si disponible. Le mouvement reste estimé. Auto privilégie FP16."},
+    {"Preserve source resolution", "Conserver la résolution source"},
+    {"Keep the game's lower rendering resolution when forcing borderless fullscreen, where possible.", "Conserve si possible la résolution de rendu inférieure du jeu en plein écran sans bordure forcé."},
+    {"Game queue limit (frames)", "Limite de file du jeu (images)"},
+    {"Only lowers the source device's queue limit when supported. Carrier pacing is separate.", "Réduit uniquement la limite de file du périphérique source si elle est prise en charge. La cadence Carrier est indépendante."},
+    {"Game V-Sync", "V-Sync du jeu"},
+    {"Overrides the initial game swapchain sync setting. Carrier V-Sync is separate.", "Remplace la synchronisation initiale de la swapchain du jeu. La V-Sync du Carrier est indépendante."},
+    {"Prefer Direct3D 9Ex", "Préférer Direct3D 9Ex"},
+    {"Requests D3D9Ex at device creation. If startup fails, set UpgradeD3D9=0 in the game's ReShade.ini.", "Demande D3D9Ex à la création du périphérique. Si le jeu ne démarre pas, définir UpgradeD3D9=0 dans son ReShade.ini."},
+    {"Could not save game settings.", "Impossible d'enregistrer les réglages du jeu."},
+    {"This launch", "Ce lancement"},
+    {"FP32", "FP32"},
     {"Standard", "Standard"},
     {"Frayxel-FG", "Frayxel-FG"},
     {"Frayxel-FG quality", "Qualité Frayxel-FG"},

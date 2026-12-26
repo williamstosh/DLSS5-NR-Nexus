@@ -12,6 +12,20 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kZhHans[] = {
+    {"Source compatibility (experimental)", "源端兼容选项（实验性）"},
+    {"Game settings are saved for the next launch.", "修改保存在游戏配置中，下次启动生效。"},
+    {"Use game depth for Present DLSS SR when available. Motion stays estimated. Auto prefers FP16.", "在可用时为 Present DLSS SR 使用游戏深度。运动仍由估算提供。自动档优先使用 FP16。"},
+    {"Preserve source resolution", "保留游戏渲染分辨率"},
+    {"Keep the game's lower rendering resolution when forcing borderless fullscreen, where possible.", "强制无边框全屏时，尽可能保留游戏较低的渲染分辨率。"},
+    {"Game queue limit (frames)", "游戏队列上限（帧）"},
+    {"Only lowers the source device's queue limit when supported. Carrier pacing is separate.", "仅在支持时降低源端设备队列上限，与 Carrier 排帧独立。"},
+    {"Game V-Sync", "游戏垂直同步"},
+    {"Overrides the initial game swapchain sync setting. Carrier V-Sync is separate.", "覆盖游戏交换链初始同步设置，与 Carrier 垂直同步独立。"},
+    {"Prefer Direct3D 9Ex", "优先使用 Direct3D 9Ex"},
+    {"Requests D3D9Ex at device creation. If startup fails, set UpgradeD3D9=0 in the game's ReShade.ini.", "创建设备时请求 D3D9Ex。如果游戏无法启动，请在游戏的 ReShade.ini 中设置 UpgradeD3D9=0。"},
+    {"Could not save game settings.", "未能保存游戏设置。"},
+    {"This launch", "本次启动"},
+    {"FP32", "FP32"},
     {"Standard", "标准"},
     {"Frayxel-FG", "Frayxel-FG"},
     {"Frayxel-FG quality", "Frayxel-FG 画质"},

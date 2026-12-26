@@ -12,6 +12,20 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kSl[] = {
+    {"Source compatibility (experimental)", "Združljivost vira (poskusno)"},
+    {"Game settings are saved for the next launch.", "Nastavitve igre se shranijo za naslednji zagon."},
+    {"Use game depth for Present DLSS SR when available. Motion stays estimated. Auto prefers FP16.", "Če je na voljo, uporabi globino igre za Present DLSS SR. Gibanje ostane ocenjeno. Samodejno daje prednost FP16."},
+    {"Preserve source resolution", "Ohrani ločljivost vira"},
+    {"Keep the game's lower rendering resolution when forcing borderless fullscreen, where possible.", "Če je mogoče, ohrani nižjo ločljivost upodabljanja igre pri vsiljenem celozaslonskem načinu brez robov."},
+    {"Game queue limit (frames)", "Omejitev čakalne vrste igre (sličice)"},
+    {"Only lowers the source device's queue limit when supported. Carrier pacing is separate.", "Zniža omejitev čakalne vrste naprave vira le, če je podprto. Ritem Carrierja je ločen."},
+    {"Game V-Sync", "V-Sync igre"},
+    {"Overrides the initial game swapchain sync setting. Carrier V-Sync is separate.", "Preglasi začetno sinhronizacijo izmenjalne verige igre. V-Sync Carrierja je ločen."},
+    {"Prefer Direct3D 9Ex", "Daj prednost Direct3D 9Ex"},
+    {"Requests D3D9Ex at device creation. If startup fails, set UpgradeD3D9=0 in the game's ReShade.ini.", "Zahteva D3D9Ex ob ustvarjanju naprave. Če se igra ne zažene, v njenem ReShade.ini nastavite UpgradeD3D9=0."},
+    {"Could not save game settings.", "Nastavitev igre ni bilo mogoče shraniti."},
+    {"This launch", "Ta zagon"},
+    {"FP32", "FP32"},
     {"Standard", "Standardno"},
     {"Frayxel-FG", "Frayxel-FG"},
     {"Frayxel-FG quality", "Kakovost Frayxel-FG"},

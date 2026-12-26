@@ -144,6 +144,7 @@
 #include "ui/state_card.hpp"
 #include "ui/strings.hpp"
 #include "ui/widgets.hpp"
+#include "ui/source_tuning_panel.hpp"
 #include "ui/notice_position.hpp"
 #include "ui/profile_hotkeys.hpp"
 #include "ui/overlay_modifiers.hpp"
@@ -38686,6 +38687,13 @@ inline void DrawFullscreenMode(const ui::PanelText& text) {
   if (bridge::IsCarrierProcess()) {
     const auto source = bridge::ReadSourceIdentity();
     DrawCarrierQueueLimit(text, source ? source->carrier_queue_limit : 0);
+    bridge::SourceTuningSnapshot settings;
+    if (bridge::SourceTuningExchange(&settings)) {
+      ui::source_tuning_panel::Draw(text, settings, [](bridge::SourceTuningField field, uint32_t value) {
+        bridge::SourceTuningSnapshot reply;
+        return bridge::SourceTuningExchange(&reply, static_cast<uint32_t>(field), value);
+      });
+    }
   }
 }
 

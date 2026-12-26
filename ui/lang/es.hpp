@@ -12,6 +12,20 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kEs[] = {
+    {"Source compatibility (experimental)", "Compatibilidad de origen (experimental)"},
+    {"Game settings are saved for the next launch.", "Los ajustes del juego se guardan para el próximo inicio."},
+    {"Use game depth for Present DLSS SR when available. Motion stays estimated. Auto prefers FP16.", "Usa la profundidad del juego para Present DLSS SR si está disponible. El movimiento sigue siendo estimado. Auto prioriza FP16."},
+    {"Preserve source resolution", "Conservar resolución de origen"},
+    {"Keep the game's lower rendering resolution when forcing borderless fullscreen, where possible.", "Conserva, si es posible, la resolución de renderizado inferior del juego al forzar pantalla completa sin bordes."},
+    {"Game queue limit (frames)", "Límite de cola del juego (fotogramas)"},
+    {"Only lowers the source device's queue limit when supported. Carrier pacing is separate.", "Solo reduce el límite de cola del dispositivo de origen cuando es compatible. El ritmo del Carrier es independiente."},
+    {"Game V-Sync", "V-Sync del juego"},
+    {"Overrides the initial game swapchain sync setting. Carrier V-Sync is separate.", "Anula la sincronización inicial de la cadena de intercambio del juego. La V-Sync del Carrier es independiente."},
+    {"Prefer Direct3D 9Ex", "Preferir Direct3D 9Ex"},
+    {"Requests D3D9Ex at device creation. If startup fails, set UpgradeD3D9=0 in the game's ReShade.ini.", "Solicita D3D9Ex al crear el dispositivo. Si el juego no inicia, establece UpgradeD3D9=0 en su ReShade.ini."},
+    {"Could not save game settings.", "No se pudieron guardar los ajustes del juego."},
+    {"This launch", "Este inicio"},
+    {"FP32", "FP32"},
     {"Standard", "Estándar"},
     {"Frayxel-FG", "Frayxel-FG"},
     {"Frayxel-FG quality", "Calidad de Frayxel-FG"},

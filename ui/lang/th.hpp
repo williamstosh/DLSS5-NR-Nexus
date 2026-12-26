@@ -12,6 +12,20 @@
 namespace renodx::addons::dlss5::ui::lang {
 
 inline constexpr Translation kTh[] = {
+    {"Source compatibility (experimental)", "ความเข้ากันได้ของต้นทาง (ทดลอง)"},
+    {"Game settings are saved for the next launch.", "บันทึกการตั้งค่าเกมสำหรับการเปิดเกมครั้งถัดไป"},
+    {"Use game depth for Present DLSS SR when available. Motion stays estimated. Auto prefers FP16.", "ใช้ความลึกของเกมกับ Present DLSS SR เมื่อมีข้อมูล การเคลื่อนไหวยังคงเป็นค่าประมาณ โหมดอัตโนมัติเลือก FP16 ก่อน"},
+    {"Preserve source resolution", "รักษาความละเอียดต้นทาง"},
+    {"Keep the game's lower rendering resolution when forcing borderless fullscreen, where possible.", "คงความละเอียดเรนเดอร์ที่ต่ำกว่าของเกมไว้เมื่อบังคับเต็มจอไร้ขอบ หากทำได้"},
+    {"Game queue limit (frames)", "ขีดจำกัดคิวเกม (เฟรม)"},
+    {"Only lowers the source device's queue limit when supported. Carrier pacing is separate.", "ลดขีดจำกัดคิวของอุปกรณ์ต้นทางเมื่อรองรับเท่านั้น จังหวะเฟรมของ Carrier แยกต่างหาก"},
+    {"Game V-Sync", "V-Sync ของเกม"},
+    {"Overrides the initial game swapchain sync setting. Carrier V-Sync is separate.", "แทนที่การซิงค์เริ่มต้นของ swapchain เกม V-Sync ของ Carrier แยกต่างหาก"},
+    {"Prefer Direct3D 9Ex", "เลือก Direct3D 9Ex ก่อน"},
+    {"Requests D3D9Ex at device creation. If startup fails, set UpgradeD3D9=0 in the game's ReShade.ini.", "ขอ D3D9Ex เมื่อสร้างอุปกรณ์ หากเกมเปิดไม่ขึ้น ให้ตั้ง UpgradeD3D9=0 ใน ReShade.ini ของเกม"},
+    {"Could not save game settings.", "ไม่สามารถบันทึกการตั้งค่าเกมได้"},
+    {"This launch", "การเปิดเกมครั้งนี้"},
+    {"FP32", "FP32"},
     {"Standard", "มาตรฐาน"},
     {"Frayxel-FG", "Frayxel-FG"},
     {"Frayxel-FG quality", "คุณภาพ Frayxel-FG"},
