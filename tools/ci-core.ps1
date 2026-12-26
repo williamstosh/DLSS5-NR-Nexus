@@ -106,13 +106,18 @@ function Resume-CoreParityFinalization {
         # Completed-run reuse is deliberately narrower than failed
         # finalization repair: no production, test or registration changes.
         @('README.md','THIRD_PARTY_NOTICES.md','distribution/NR-Nexus-Quick-Start.txt',
-          'docs/BUILD.md','docs/USER_GUIDE.md','tools/ci-core.ps1','tools/release-all-resume.ps1')
+          'docs/BUILD.md','docs/USER_GUIDE.md','tools/ci-core.ps1','tools/release-all-resume.ps1','tests/run-release-ui-cache-tests.ps1')
     } else {
         @('README.md','tools/ci-core.ps1','tools/check-release-experiment-parity.ps1','tools/release-experiment-parity.json','tools/release-all-resume.ps1','tools/run-release-preflight.ps1')
     }
-    if ($LASTEXITCODE -ne 0 -or $tree -cne $prior.sourceTree -or @($changed | Where-Object {
+    if ($LASTEXITCODE -ne 0 -or $tree -cne $prior.sourceTree) { return }
+    $recheck = @($changed | Where-Object {
         $_ -cnotin $allowedChangedPaths -and !($priorPassed -and $_ -cmatch '^docs/releases/[^/]+\.md$')
-    }).Count -or @(git --no-optional-locks -C $Repository status --porcelain=v1 --untracked-files=all).Count) { return }
+    })
+    foreach ($path in $recheck) {
+        if (!$priorPassed -or !(Test-ReleaseAllVfgTrailingBlankRepair $Repository $previous $CurrentContext.commit $path)) { return }
+    }
+    if (@(git --no-optional-locks -C $Repository status --porcelain=v1 --untracked-files=all).Count) { return }
 
     $setup = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PriorDirectory) 'all-origin.json') -Raw | ConvertFrom-Json -AsHashtable
     Assert-ReleaseUiCompileSetup $setup.setup $CompileInputs

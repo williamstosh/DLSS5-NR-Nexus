@@ -34,6 +34,13 @@ function Get-ReleaseAllCommitBlob([string]$Repository, [string]$Commit, [string]
     } finally { $stream.Dispose(); $proc.Dispose() }
 }
 
+function Test-ReleaseAllVfgTrailingBlankRepair([string]$Repository, [string]$Previous, [string]$Current, [string]$Path) {
+    if ($Path -cnotin @('tools/vfg-portable/CMakeLists.txt','tools/vfg-portable/build.ps1','tools/vfg-portable/worker.cpp')) {
+        return $false
+    }
+    return (Test-ReleaseAllTrailingLfRemoval (Get-ReleaseAllCommitBlob $Repository $Previous $Path) (Get-ReleaseAllCommitBlob $Repository $Current $Path))
+}
+
 function Get-ReleaseAllResumeOrigin {
     param([string]$Checkpoint, [string]$Repository, [hashtable]$Setup, [hashtable]$Visited = @{})
     $Checkpoint = [IO.Path]::GetFullPath($Checkpoint)
@@ -72,8 +79,7 @@ function Get-ReleaseAllResumeOrigin {
             'tests/run-release-ui-cache-tests.ps1')
     })
     foreach ($path in $unexpected) {
-        if ($path -cnotin @('tools/vfg-portable/CMakeLists.txt','tools/vfg-portable/build.ps1','tools/vfg-portable/worker.cpp') -or
-            !(Test-ReleaseAllTrailingLfRemoval (Get-ReleaseAllCommitBlob $Repository $previous $path) (Get-ReleaseAllCommitBlob $Repository $current $path))) {
+        if (!(Test-ReleaseAllVfgTrailingBlankRepair $Repository $previous $current $path)) {
             throw 'Project preflight resume input scope has changed; partial reuse is limited to the reviewed file list.'
         }
     }
