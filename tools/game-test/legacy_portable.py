@@ -576,14 +576,30 @@ def tr2_exit(proc, owned, window, carrier, plan, receipt):
         receipt["sent"] = True
         receipt["confirmed"] = desktop._wait_exit(int(proc._handle), 8000)
         if not receipt["confirmed"]:
-            # Any new dialog is only observed here. Unknown game or demo
-            # notices are not grounds to confirm a successful quit.
             remaining = unique_window(owned)
             if remaining:
                 details = carrier_guard.source_window_details(remaining)
                 receipt["remaining_window"] = dict(window=remaining, details=details)
                 if details.get("available") and details["dialog"]:
-                    receipt["remaining_window"]["controls"] = tr2_demo.setup_controls(remaining)
+                    controls = tr2_demo.setup_controls(remaining)
+                    receipt["remaining_window"]["controls"] = controls
+                    # The reviewed original demo shows resource 129 after
+                    # Alt-F4 destroys the renderer. Complete that advertisement
+                    # once, not a second generic close or an unknown dialog.
+                    if (receipt.get("events_inserted") == 4
+                            and details.get("window_class") == "#32770"
+                            and remaining["hwnd"] != window["hwnd"]
+                            and all(remaining[k] == owned[k] for k in ("pid", "path", "created"))
+                            and tr2_demo.dialog_action(remaining["title"], controls) == "demo_notice"
+                            and not desktop.window_exists(window["hwnd"])):
+                        notice = receipt["demo_notice"] = dict(resource=129, action="IDOK", sent=False,
+                                                               confirmed=False)
+                        if (not desktop._same_handle(int(proc._handle), owned)
+                                or (unique_window(owned) or {}).get("hwnd") != remaining["hwnd"]):
+                            raise RuntimeError("TR2 exit notice lost identity")
+                        tr2_demo.configure_dialog(remaining, "demo_notice")
+                        notice["sent"] = True
+                        notice["confirmed"] = receipt["confirmed"] = desktop._wait_exit(int(proc._handle), 8000)
     except (OSError, ValueError, RuntimeError) as error:
         receipt["error"] = str(error)
     return receipt["confirmed"]

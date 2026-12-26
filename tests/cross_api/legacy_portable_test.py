@@ -411,6 +411,64 @@ class Portable(unittest.TestCase):
                 self.assertEqual("remaining_window" in shortcut, case == "unknown_notice")
                 action.assert_not_called()
 
+    def test_tr2_exit_advert_is_owned_exactly_once_and_waited(self):
+        import tr2_demo
+        for case in ("advert", "timeout", "old_renderer", "foreign_pid", "foreign_created",
+                     "foreign_path", "other_dialog", "extra_button", "replaced", "click_failure"):
+            with self.subTest(case=case), ExitStack() as stack:
+                owned = dict(pid=55, created=100, path=str(self.exe))
+                render = dict(owned, hwnd=44, title="Tomb Raider II")
+                advert = dict(owned, hwnd=45, title="Tomb Raider II Demo")
+                details = dict(available=True, dialog=True, window_class="#32770")
+                controls = [dict(hwnd=46, id=1, kind="Button", text="OK", enabled=True),
+                            dict(hwnd=47, id=1096, kind="Dude:TombRaiderII:DWWndClass", text="", enabled=True)]
+                if case == "foreign_pid":
+                    advert["pid"] += 1
+                elif case == "foreign_created":
+                    advert["created"] += 1
+                elif case == "foreign_path":
+                    advert["path"] += ".other"
+                elif case == "other_dialog":
+                    details["window_class"] = "unknown"
+                elif case == "extra_button":
+                    controls.append(dict(hwnd=48, id=2, kind="Button", text="Cancel", enabled=True))
+                proc = Mock(pid=55, _handle=121, returncode=0)
+                plan = dict(request=dict(self.req, legacy="dx2", adapter="dgVoodoo", api="dx11"),
+                            source=dict(sha256=tr2_demo.EXE_SHA256))
+                def fake(obj, name, **kwargs):
+                    return stack.enter_context(patch.object(obj, name, **kwargs))
+                fake(lp.desktop, "_same_handle", return_value=True)
+                fake(lp, "unique_window", side_effect=[render, advert, None if case == "replaced" else advert])
+                fake(lp.carrier_guard, "source_window_details", return_value=details)
+                fake(tr2_demo, "setup_controls", return_value=controls)
+                obsolete = fake(lp.desktop, "window_exists", return_value=case == "old_renderer")
+                wait = fake(lp.desktop, "_wait_exit", side_effect=[False, case != "timeout"])
+                def send(_, receipt):
+                    receipt["events_inserted"] = 4
+                shortcut = fake(tr2_demo, "quit_shortcut", side_effect=send)
+                confirm = fake(tr2_demo, "configure_dialog",
+                               side_effect=RuntimeError("lost focus before IDOK") if case == "click_failure" else None)
+                receipt = dict(sent=False, confirmed=False)
+                self.assertEqual(lp.tr2_exit(proc, owned, render, None, plan, receipt), case == "advert")
+                shortcut.assert_called_once_with(render, receipt)
+                self.assertTrue(receipt["sent"])
+                self.assertEqual(receipt["remaining_window"]["window"], advert)
+                attempted = case in ("advert", "timeout", "click_failure")
+                if attempted:
+                    confirm.assert_called_once_with(advert, "demo_notice")
+                else:
+                    confirm.assert_not_called()
+                self.assertEqual(wait.call_count, 2 if case in ("advert", "timeout") else 1)
+                if case in ("advert", "timeout", "click_failure", "replaced"):
+                    notice = receipt["demo_notice"]
+                    self.assertEqual(notice["resource"], 129)
+                    self.assertEqual(notice["sent"], case in ("advert", "timeout"))
+                    self.assertEqual(notice["confirmed"], case == "advert")
+                else:
+                    self.assertNotIn("demo_notice", receipt)
+                if case in ("old_renderer", "advert", "timeout", "replaced", "click_failure"):
+                    obsolete.assert_called_once_with(render["hwnd"])
+
     def test_changed_handle_prevents_termination(self):
         plan = lp.make_plan(self.req)
         fake = Mock(pid=55, _handle=121)

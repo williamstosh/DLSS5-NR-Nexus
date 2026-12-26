@@ -172,6 +172,9 @@ class SetupTests(unittest.TestCase):
         image={"id":1096,"kind":"Dude:TombRaiderII:DWWndClass","text":"","enabled":True}
         self.assertEqual(t.dialog_action("Tomb Raider II Demo",[ok,image]),"demo_notice")
         self.assertEqual(t.dialog_action("Tomb Raider II Demo",[ok]),"manual_setup")
+        for controls in ([ok, image, ok.copy()], [dict(ok, enabled=False), image],
+                         [ok, dict(image, enabled=False)], [dict(ok, text="Retry"), image]):
+            self.assertEqual(t.dialog_action("Tomb Raider II Demo", controls), "manual_setup")
         self.assertEqual(t.dialog_action("Tomb Raider II",
           [{"id":65535,"kind":"Static","text":"Please insert the Tomb Raider 2 CD","enabled":True}]),
           "original_cd_required")

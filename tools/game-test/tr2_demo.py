@@ -201,7 +201,11 @@ def dialog_action(title, controls):
     ok = matching(1, "Button")
     if ok and ok["text"].replace("&", "").casefold() not in ("ok", "确定"):
         ok = None
-    if title == "Tomb Raider II Demo" and ok and matching(1096, "Dude:TombRaiderII:DWWndClass"):
+    # Resource 129 contains only IDOK and the custom control displaying
+    # the original DEMO "Available Now" bitmap. It is not the CD error (165).
+    advert = matching(1096, "Dude:TombRaiderII:DWWndClass")
+    if (title == "Tomb Raider II Demo" and len(controls) == 2 and ok and ok["enabled"]
+            and advert and advert["enabled"]):
         return "demo_notice"
     hardware = matching(1047, "Button", "Hardware 3D Acceleration")
     windowed = matching(1031, "Button", "Windowed")
