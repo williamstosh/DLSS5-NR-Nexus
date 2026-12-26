@@ -45,6 +45,8 @@ pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline -VerifyOnly
 
 For just one component, run its setup and pass only its switch to both staging commands. Omitting a switch leaves any previously staged files in place. If setup or staging reports a conflicting file, back it up and move it out of the indicated directory before repeating the steps. This checkout stages `NR-Nexus/xefg_cuda_layers.fatbin` and `NR-Nexus/streamline/`. A Windows ZIP built from this checkout includes both verified components directly from their setup directories. No separate staging step is needed for packaging.
 
+For a verified comparison of pinned DLLs, their signatures, and the files actually staged, see [Runtime input verification](#runtime-input-verification).
+
 For the first local Windows x64 package, install x64 CPython **3.12.14** and MSVC **14.44.35207** with the SDK above. With that Python on `PATH`, build and stage the pinned full Add-on ReShade, then create the ZIP. Use `-DlssNrArchivePath` to reuse a matching NR source archive.
 
 The example includes NVIDIA VFG, VSR and TrueHDR using the optional NVIDIA VFX wheel. The packager checks the wheel's SHA-256 against [host/nvidia-vfg-lock.json](../host/nvidia-vfg-lock.json). Omit the wheel download and `-NvidiaVfgWheelPath` to build a local full package without those NVIDIA VFX components. The TrueHDR DLL and original notices are included in the Core for reuse of existing matching runtime caches; a Core is not a standalone first-install package. NVIDIA VFX binaries are subject to the bundled NVIDIA Software License Agreement and AI Product-Specific Terms; see [Third-party notices](../THIRD_PARTY_NOTICES.md).
@@ -166,6 +168,8 @@ pwsh ./tools/stage-xefg-options.ps1 -Tensor -Streamline -VerifyOnly
 
 只使用一个组件时，运行对应的准备脚本，并在后两条命令里只保留对应的功能开关。省略开关会保留上次已放入的文件。如准备或部署时提示文件冲突，请先备份并移走报错的旧文件，再重新执行。当前源码会将组件放在 `NR-Nexus/xefg_cuda_layers.fatbin` 和 `NR-Nexus/streamline/`。从当前源码制作 Windows ZIP 时，打包脚本直接读取准备脚本核验过的两项组件，无需先手动放入构建目录。
 
+锁定 DLL、签名和实际入包文件的逐项结果见[运行库输入核验](#runtime-input-verification)。
+
 首次本地打包 Windows x64 安装 ZIP 时，除上述 SDK 外还需 x64 CPython **3.12.14** 和 MSVC **14.44.35207**。将该版本的 Python 加入 `PATH`，先从源码构建并暂存锁定的完整 Add-on ReShade，再打包。已有相同的 NR 源归档时，可用 `-DlssNrArchivePath` 指定，无需重下。
 
 下面的示例使用可选 NVIDIA VFX wheel，同时打包 NVIDIA VFG、VSR 和 TrueHDR。打包脚本按 [host/nvidia-vfg-lock.json](../host/nvidia-vfg-lock.json) 核对 wheel 的 SHA-256。若无需这些 NVIDIA VFX 组件，可省略 wheel 下载步骤和 `-NvidiaVfgWheelPath` 参数生成本地完整包。Core 包包含 TrueHDR DLL 及原始许可文件，可复用匹配的旧运行库缓存；Core 不是独立首次安装包。NVIDIA VFX 专有运行库适用随包提供的 NVIDIA 软件许可及 AI 产品专项条款；详见[第三方声明](../THIRD_PARTY_NOTICES.md)。
@@ -238,3 +242,28 @@ Windows 主包含 NR-Nexus-Quick-Start.txt 快速上手，完整玩家手册位�
 ### 玩家文档发布
 
 [Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki) 是完整在线玩家手册。docs/USER_GUIDE.md 作为版本化发布来源，保留已审核的配图。准备发布时，先核对 Wiki 既有修改与源码文档，更新受影响的双语章节并发布相应版本，配图链接指向该版本的实际源码。相关功能正式发布后再更新预览／开发版标记。兼容性表和社区结果只在 Wiki 维护，不建立平行副本。完整 ZIP 只提供简短的 distribution/NR-Nexus-Quick-Start.txt，不再包含完整手册或其配图。历史 Tag 及已发布 ZIP 保持不变。
+
+<a id="runtime-input-verification"></a>
+
+### Runtime input verification / 运行库输入核验
+
+2026-12-27 · RTX 5090 D · Windows Authenticode (`Get-AuthenticodeSignature`) and SHA-256. Input locks: [Streamline / DLSS-G](../host/xefg-streamline-lock.json), [DLSS SR](../host/temporal-lock.json), [independent NR](../host/dlssnr-runtime-lock.json). For an archive, compare the bytes of each extracted DLL rather than the ZIP hash or version label.
+
+| DLL | Authenticode | Locked SHA-256 / 锁定 SHA-256 |
+|---|---|---|
+| `sl.interposer.dll` | Valid · NVIDIA Corporation | `B1D7395AEBD7B9722841D64DCF7433680020B6A8E421F851C16D5BA0C2182EDF` |
+| `sl.common.dll` | Valid · NVIDIA Corporation | `38EEA3B4209AFC455636EA372B5933D65FCC13BECEC6C84D101DCFC4D8648F75` |
+| `sl.dlss_g.dll` | Valid · NVIDIA Corporation | `3ED9538DF724993BEA8A050195A6A78B9C8C8A566D5B05ADE477AAB3C390E90F` |
+| `sl.pcl.dll` | Valid · NVIDIA Corporation | `5698C38E722318681F215C9FE68E45B9BEDD51378ACC699D8EEE26E961E57770` |
+| `sl.reflex.dll` | Valid · NVIDIA Corporation | `443577E869352436FF7EC8F4D9C90418D3E95368436CE219261E0F4F07A38122` |
+| `nvngx_dlssg.dll` | Valid · NVIDIA Corporation | `8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7` |
+| `nvngx_dlssnr.dll` | NotSigned | `CDFA6C1EC784867182164C7836F324F087B5C9F374D0C9FE46F54999FEABF3ED` |
+| `nvngx_dlss.dll` | Valid · NVIDIA Corporation | `D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E` |
+
+The seven signed DLLs matched their locks in ordinary and DEV staging and in the retained v2.2.0 Full archive built from `f0373026`. The separate 276,162,560-byte NR DLL was already unsigned in the project's pinned v1.6.0 source archive; its bytes matched the retained Full. The inspected ordinary build directory contained a different, validly NVIDIA-signed NR DLL, and DEV staging contained no NR DLL. The [packager](../tools/package.ps1) selects NR from the pinned archive, not from either staging directory.
+
+The [historical RTX 40 multiplier feature](../THIRD_PARTY_NOTICES.md#ada-rtx-40-dlss-g--streamline-multiplier-unlock-profiles) concerns in-memory behavior on Ada. It did not run on the 5090 D in this check. Disk signatures and hashes identify file contents, not behavior after loading. Both local ordinary and DEV builds ran; no build tool denied execution in this check. The archive comparison covered v2.2.0, not a newly packaged cross-API build.
+
+以上七个有签名的 DLL，在普通版、DEV 暂存和保留的 v2.2.0 Full（`f0373026`）中都与各自锁定值一致。独立 NR 的锁定来源是项目 v1.6.0 归档：其中 276,162,560 字节的文件已是 `NotSigned`，与该 Full 内的 NR 逐字节一致。普通构建目录另有同版本号、有效 NVIDIA 签名的 NR（266,424,944 字节，SHA-256 `2BC19BC09A7B89DD44F73E2AC0108FCC586E2154BDD0830F242F4F040E28789F`）；DEV 暂存无 NR。打包器从锁定归档取 NR，并非取暂存中的同名文件。
+
+历史 RTX 40 倍率兼容功能涉及 Ada 上的运行时内存行为，本轮 5090 D 未触发。磁盘签名和哈希核对回答“文件是否相同”，与加载后的行为是两个问题。本轮本地普通版、DEV 均执行过构建，没有构建工具拒绝执行；上述已比对的实包是 v2.2.0，并非新的跨 API 候选包。
