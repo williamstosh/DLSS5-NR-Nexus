@@ -248,10 +248,11 @@ inline bool Matches(const Source& source, HGLRC context, HDC dc, uint32_t width,
 // with the original HGLRC current. No game-owned GL name survives this call.
 class Converter {
  public:
-  void Configure(bool clip_control, bool dsa) noexcept {
+  void Configure(bool clip_control, bool dsa, bool legacy_compatibility) noexcept {
     supported_ = true;
     clip_control_ = clip_control;
     dsa_ = dsa;
+    legacy_compatibility_ = legacy_compatibility;
   }
 
   bool Supported() const noexcept { return supported_; }
@@ -446,8 +447,11 @@ class Converter {
     GLint profile = 0, distances = 0;
     glGetIntegerv(0x9126 /* GL_CONTEXT_PROFILE_MASK */, &profile);
     glGetIntegerv(0x0D32 /* GL_MAX_CLIP_DISTANCES */, &distances);
-    if ((profile != 1 && profile != 2) || distances != 8) return false;
-    compatibility_ = profile == 2;
+    // A traditional wglCreateContext can expose modern GL and the
+    // compatibility extension without a profile mask (NVIDIA 4.6 legacy
+    // context). The extension supplies the fixed-function semantics.
+    compatibility_ = profile == 2 || (profile == 0 && legacy_compatibility_);
+    if ((profile != 1 && !compatibility_) || distances != 8) return false;
 
     program_ = f_.create_program();
     if (!program_) return false;
@@ -489,6 +493,7 @@ class Converter {
   bool compatibility_ = false;
   bool clip_control_ = false;
   bool dsa_ = false;
+  bool legacy_compatibility_ = false;
   GLuint program_ = 0, sampler_ = 0, vao_ = 0;
   Image scratch_;
   std::array<Image, SLOT_COUNT> outputs_{};

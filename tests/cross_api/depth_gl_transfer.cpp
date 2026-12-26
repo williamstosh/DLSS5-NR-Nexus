@@ -584,7 +584,7 @@ int main(int argc, char** argv) try {
   CHECK(argc == 2);
   const int requested = 43;
   const int requested_profile = std::atoi(argv[1]);
-  CHECK(requested_profile == 1 || requested_profile == 2);
+  CHECK(requested_profile >= 0 && requested_profile <= 2);
   const WNDCLASSW wc{.style = CS_OWNDC, .lpfnWndProc = DefWindowProcW, .hInstance = GetModuleHandleW(nullptr),
                      .lpszClassName = L"NrGlDepthProbe"};
   CHECK(RegisterClassW(&wc));
@@ -601,10 +601,13 @@ int main(int argc, char** argv) try {
   CHECK(actual.cDepthBits == 24 && actual.cStencilBits == 8 && (actual.dwFlags & PFD_DOUBLEBUFFER));
   const auto bootstrap = wglCreateContext(dc);
   CHECK(bootstrap && wglMakeCurrent(dc, bootstrap));
-  const auto create = Load<HGLRC(WINAPI*)(HDC, HGLRC, const int*)>("wglCreateContextAttribsARB");
-  const int attrs[]{0x2091, requested / 10, 0x2092, requested % 10, 0x9126, requested_profile, 0};
-  const auto context = create(dc, nullptr, attrs);
-  CHECK(context && wglMakeCurrent(dc, context) && wglDeleteContext(bootstrap));
+  auto context = bootstrap;
+  if (requested_profile) {
+    const auto create = Load<HGLRC(WINAPI*)(HDC, HGLRC, const int*)>("wglCreateContextAttribsARB");
+    const int attrs[]{0x2091, requested / 10, 0x2092, requested % 10, 0x9126, requested_profile, 0};
+    context = create(dc, nullptr, attrs);
+    CHECK(context && wglMakeCurrent(dc, context) && wglDeleteContext(bootstrap));
+  }
   const Functions f;
   GLint depth = 0, stencil = 0, samples = -1, profile = 0;
   f.GetFramebufferAttachmentParameteriv(FRAMEBUFFER, GL_DEPTH, 0x8216, &depth);
@@ -615,7 +618,26 @@ int main(int argc, char** argv) try {
               static_cast<UINT>(8 * sizeof(void*)), requested, glGetString(GL_VERSION), glGetString(GL_RENDERER),
               profile, f.viewport != nullptr, depth, stencil, samples);
   CheckGl("WGL default framebuffer");
-  CHECK((profile == requested_profile) && depth == 24 && stencil == 8 && !samples);
+  bool legacy_compatibility = false;
+  if (!requested_profile) {
+    const auto extension = Load<const GLubyte*(APIENTRY*)(GLenum, GLuint)>("glGetStringi");
+    GLint count = 0;
+    glGetIntegerv(0x821D, &count);
+    for (GLint i = 0; i < count; ++i) {
+      const auto* name = reinterpret_cast<const char*>(extension(GL_EXTENSIONS, static_cast<GLuint>(i)));
+      if (name && std::strcmp(name, "GL_ARB_compatibility") == 0) {
+        legacy_compatibility = true;
+        break;
+      }
+    }
+    CHECK(legacy_compatibility && (profile == 0 || profile == 2));
+    std::printf("Legacy WGL compatibility extension=%u actual_profile=%d\n",
+                static_cast<unsigned>(legacy_compatibility), profile);
+  } else {
+    CHECK(profile == requested_profile);
+  }
+  const bool compatibility = requested_profile != 1;
+  CHECK(depth == 24 && stencil == 8 && !samples);
   const Scene scene(f);
   GLuint query = 0;
   f.GenQueries(1, &query);
@@ -631,13 +653,13 @@ int main(int argc, char** argv) try {
         sink.frame = batch * 3 + i;
         std::printf("batch=%u slot=%u frame=%u\n", batch, i, sink.frame);
         scene.Draw(sink.frame, reversed);
-        if (profile == 2 && i != 0) {
+        if (compatibility && i != 0) {
           glPolygonMode(GL_FRONT, i == 1 ? GL_FILL : GL_POINT);
           glPolygonMode(GL_BACK, GL_LINE);
         }
         const State before(f);
-        CHECK(before.polygon[0] == (profile == 2 && i != 0 ? (i == 1 ? GL_FILL : GL_POINT) : GL_LINE));
-        if (profile == 2) CHECK(before.polygon[1] == GL_LINE);
+        CHECK(before.polygon[0] == (compatibility && i != 0 ? (i == 1 ? GL_FILL : GL_POINT) : GL_LINE));
+        if (compatibility) CHECK(before.polygon[1] == GL_LINE);
         CHECK(static_cast<GLuint>(before.pack) == scene.buffers[0] && static_cast<GLuint>(before.unpack) == scene.buffers[1]);
         using depth_gl::Kind;
         const Kind kinds[]{Kind::DEFAULT_D24S8, Kind::RENDERBUFFER_D24S8, Kind::TEXTURE_2D_D24S8};
@@ -654,7 +676,7 @@ int main(int argc, char** argv) try {
           glTexParameteri(GL_TEXTURE_2D, 0x8E42, GL_ONE);
           glBindTexture(GL_TEXTURE_2D, before.texture);
         }
-        if (profile == 2) {
+        if (compatibility) {
           glAlphaFunc(GL_NEVER, 0);
           glEnable(GL_ALPHA_TEST);
           glEnable(GL_POLYGON_STIPPLE);
@@ -675,7 +697,7 @@ int main(int argc, char** argv) try {
         CHECK(capture.GetRoute() == GlSource::Route::EXTERNAL_D3D12);
         CheckGl("depth and color capture");
         if (batch == 4 && !i) f.EndQuery(0x8914);
-        if (profile == 2) {
+        if (compatibility) {
           CHECK(glIsEnabled(GL_ALPHA_TEST) && glIsEnabled(GL_POLYGON_STIPPLE));
           glDisable(GL_ALPHA_TEST);
           glDisable(GL_POLYGON_STIPPLE);
@@ -712,7 +734,7 @@ int main(int argc, char** argv) try {
   ReleaseDC(window, dc);
   DestroyWindow(window);
   std::printf("PASS gl-depth-v8 profile=%d bits=%u frames=42 pairs=24 color_only=18 gl_errors=0\n",
-              profile, static_cast<UINT>(8 * sizeof(void*)));
+              requested_profile, static_cast<UINT>(8 * sizeof(void*)));
   return 0;
 } catch (const std::exception& ex) {
   std::fprintf(stderr, "FAIL %s\n", ex.what());

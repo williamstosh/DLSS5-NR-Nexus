@@ -190,7 +190,8 @@ class GlSource {
           if (version[0] > '4' || (version[0] == '4' && version[2] >= '3')) {
             const bool core45 = version[0] > '4' || version[2] >= '5';
             depth_.Configure(core45 || has_extension("GL_ARB_clip_control"),
-                             core45 || has_extension("GL_ARB_direct_state_access"));
+                             core45 || has_extension("GL_ARB_direct_state_access"),
+                             has_extension("GL_ARB_compatibility"));
           }
         }
       }

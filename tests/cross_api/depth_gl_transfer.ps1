@@ -2,7 +2,7 @@
 param(
     [switch]$Run,
     [ValidateSet('x86','x64')][string[]]$Arch = @('x86','x64'),
-    [ValidateSet('1','2')][string[]]$Profile = @('1','2')
+    [ValidateSet('0','1','2')][string[]]$Profile = @('0','1','2')
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
@@ -48,7 +48,8 @@ try {
         $trace.executables[$cpu] = (Get-FileHash -LiteralPath $exe).Hash
         if (!$Run) { continue }
         foreach ($case in $Profile) {
-            $name = "$cpu-43-$case"
+            $context = if ($case -eq "0") { "legacy" } else { 43 }
+            $name = "$cpu-$context-$case"
             $caseExit = $false
             try {
                 $null = @(Invoke-TestProcess -Executable $exe -Directory $output -Name $name -Arguments @($case) -TimeoutMilliseconds 45000 -DeferFailureCleanup)
@@ -59,7 +60,7 @@ try {
             $log = Join-Path $output "$name.stdout.log"
             $bits = if ($cpu -eq 'x86') { 32 } else { 64 }
             $passed = $caseExit -and (Select-String -LiteralPath $log -Pattern "^PASS gl-depth-v8 profile=$case bits=$bits frames=42 pairs=24 color_only=18 gl_errors=0$" -Quiet)
-            $trace.cases += @{ arch=$cpu; context=43; profile=$case; passed=$passed }
+            $trace.cases += @{ arch=$cpu; context=$context; profile=$case; passed=$passed }
             if (!$passed) { $failures += "$cpu/$case" }
         }
     }
