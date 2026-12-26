@@ -58,59 +58,59 @@ class Registry:
         winreg.DeleteKeyEx(winreg.HKEY_CURRENT_USER, path, view, 0)
 
 
-def snapshot(reg):
+def snapshot(reg, root_path=ROOT, values=VALUES):
     result = {}
     for name, view in VIEWS.items():
-        root = reg.read(ROOT, view)
+        root = reg.read(root_path, view)
         result[name] = {
             "parent_exists": reg.read(PARENT, view) is not None,
             "root": root,
-            "children": {child: reg.read(ROOT + "\\" + child, view)
-                         for child in (root["children"] if root else ()) if child in VALUES},
+            "children": {child: reg.read(root_path + "\\" + child, view)
+                         for child in (root["children"] if root else ()) if child in values},
         }
     return result
 
 
-def validate_new(state):
+def validate_new(state, values=VALUES, label="TR2"):
     for view in state.values():
         root = view["root"]
         if root is None:
             continue
-        if root["values"] or set(root["children"]) - VALUES.keys():
-            raise RuntimeError("TR2 test registry has unrecognized root values or subkeys; leave them intact")
+        if root["values"] or set(root["children"]) - values.keys():
+            raise RuntimeError(f"{label} test registry has unrecognized root values or subkeys; leave them intact")
         for child, data in view["children"].items():
             if (data is None or data["children"]
-                    or any(name.casefold() not in VALUES[child] for name, _, _ in data["values"])):
-                raise RuntimeError("TR2 test registry has unexpected content: " + child)
+                    or any(name.casefold() not in values[child] for name, _, _ in data["values"])):
+                raise RuntimeError(f"{label} test registry has unexpected content: " + child)
 
 
-def restore(reg, before, active):
+def restore(reg, before, active, *, root_path=ROOT, values=VALUES, label="TR2"):
     if active():
-        raise RuntimeError("TR2 process still running; preserve all settings")
-    observed = snapshot(reg)
-    validate_new(observed)
+        raise RuntimeError(f"{label} process still running; preserve all settings")
+    observed = snapshot(reg, root_path, values)
+    validate_new(observed, values, label)
     for name, view in VIEWS.items():
         # HKCU\Software is usually one shared registry view. Resample before
         # changing the second view and identify any different concurrent edit.
         previous = observed[name]
-        current = snapshot(reg)[name]
+        current = snapshot(reg, root_path, values)[name]
         if current["root"] is not None and current != previous:
-            raise RuntimeError("TR2 registry changed concurrently; leave the new data")
+            raise RuntimeError(f"{label} registry changed concurrently; leave the new data")
         if current["root"]:
             for child, data in current["children"].items():
-                path = ROOT + "\\" + child
+                path = root_path + "\\" + child
                 for entry in data["values"]:
                     reg.delete_matching_value(path, view, entry)
                 reg.delete_empty(path, view)
-            reg.delete_empty(ROOT, view)
+            reg.delete_empty(root_path, view)
         if not before[name]["parent_exists"]:
             parent = reg.read(PARENT, view)
             # A concurrently created unrelated Core Design sibling stays intact.
             if parent and not parent["children"] and not parent["values"]:
                 reg.delete_empty(PARENT, view)
-    after = snapshot(reg)
+    after = snapshot(reg, root_path, values)
     if any(x["root"] is not None for x in after.values()):
-        raise RuntimeError("TR2 test settings were not restored in both views")
+        raise RuntimeError(f"{label} test settings were not restored in both views")
     return observed, after
 
 
@@ -160,10 +160,10 @@ def protect_level_copy(item, out, stack):
 
 
 @contextmanager
-def registry_guard(out, active, reg=None):
+def registry_guard(out, active, reg=None, *, root_path=ROOT, values=VALUES, label="TR2"):
     reg = Registry() if reg is None else reg
-    receipt = out / "tr2-registry.json"
-    before = snapshot(reg)
+    receipt = out / (label.lower() + "-registry.json")
+    before = snapshot(reg, root_path, values)
     def record(*, status, **extra):
         receipt.write_text(json.dumps({"status": status, "before": before, **extra}, indent=2,
                                       default=lambda value: {"hex": value.hex()} if isinstance(value, bytes)
@@ -174,13 +174,13 @@ def registry_guard(out, active, reg=None):
                                        "present": {name: entry["root"] is not None
                                                    for name, entry in before.items()}}, indent=2),
                            encoding="utf-8")
-        raise RuntimeError("Existing TR2 settings or process; original registry untouched")
+        raise RuntimeError(f"Existing {label} settings or process; original registry untouched")
     record(status="protected_original_absent")
     try:
         yield
     finally:
         try:
-            observed, after = restore(reg, before, active)
+            observed, after = restore(reg, before, active, root_path=root_path, values=values, label=label)
         except Exception as error:
             record(status="preserved_unexpected_content", after=snapshot(reg), error=str(error))
             raise
@@ -216,7 +216,7 @@ def dialog_action(title, controls):
     return "manual_setup"
 
 
-def setup_controls(window):
+def setup_controls(window, check_ids=(1047, 1031)):
     """Read only relevant visible controls of the already verified owned HWND."""
     import ctypes as c
     import time
@@ -260,7 +260,7 @@ def setup_controls(window):
                 return True
         checked = c.c_size_t()
         value = None
-        if klass.value.casefold() == "button" and id in (1047, 1031):
+        if klass.value.casefold() == "button" and id in check_ids:
             if send(hwnd, 0x00F0, 0, 0, 2, 100, c.byref(checked)):
                 value = checked.value
         if owns(hwnd):
@@ -272,46 +272,49 @@ def setup_controls(window):
     return result if desktop.window_alive(window) else []
 
 
-def configure_dialog(window, action):
+def configure_dialog(window, action, *, classify=None, read_controls=None,
+                     hardware_id=1047, windowed_id=1031, label="TR2"):
     """Confirm only a matched setup; leave unknown or disabled controls to owner."""
     import ctypes as c
     import desktop
     u, w = desktop.u, desktop.W
+    classify = classify or dialog_action
+    read_controls = read_controls or setup_controls
     desktop.ensure_foreground(window)
 
     def click(id):
-        desktop.require_foreground(window, "TR2 setup")
-        controls = setup_controls(window)
-        if dialog_action(window["title"], controls) != action:
-            raise RuntimeError("TR2 dialog changed before input")
+        desktop.require_foreground(window, f"{label} setup")
+        controls = read_controls(window)
+        if classify(window["title"], controls) != action:
+            raise RuntimeError(f"{label} dialog changed before input")
         matches = [x for x in controls if x["id"] == id and x["kind"].casefold() == "button" and x["enabled"]]
         if len(matches) != 1:
-            raise RuntimeError("TR2 setup control cannot be uniquely verified")
+            raise RuntimeError(f"{label} setup control cannot be uniquely verified")
         hwnd = matches[0]["hwnd"]
         pid = w.DWORD()
         if (not u.GetWindowThreadProcessId(hwnd, c.byref(pid)) or pid.value != window["pid"]
                 or not u.IsChild(window["hwnd"], hwnd) or not u.IsWindowVisible(hwnd)
                 or not u.IsWindowEnabled(hwnd)):
-            raise RuntimeError("TR2 setup control lost identity")
-        desktop.require_foreground(window, "TR2 setup button")
+            raise RuntimeError(f"{label} setup control lost identity")
+        desktop.require_foreground(window, f"{label} setup button")
         result = c.c_size_t()
         if not u.SendMessageTimeoutW(hwnd, 0x00F5, 0, 0, 2, 1000, c.byref(result)):
-            raise RuntimeError("TR2 setup button did not return")
+            raise RuntimeError(f"{label} setup button did not return")
 
     if action == "demo_notice":
         click(1)
         return action
     if action != "graphics_setup":
-        raise ValueError("Only reviewed TR2 setup controls are actionable")
+        raise ValueError(f"Only reviewed {label} setup controls are actionable")
     def checked(id):
-        rows = [x for x in setup_controls(window) if x["id"] == id and x["kind"].casefold() == "button"]
+        rows = [x for x in read_controls(window) if x["id"] == id and x["kind"].casefold() == "button"]
         return len(rows) == 1 and rows[0]["checked"] == 1
-    if not checked(1047):
-        click(1047)
-    if not checked(1031):
-        click(1031)
-    if not checked(1047) or not checked(1031):
-        raise RuntimeError("TR2 hardware/windowed selection did not take effect")
+    if not checked(hardware_id):
+        click(hardware_id)
+    if not checked(windowed_id):
+        click(windowed_id)
+    if not checked(hardware_id) or not checked(windowed_id):
+        raise RuntimeError(f"{label} hardware/windowed selection did not take effect")
     click(1)
     return action
 

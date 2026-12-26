@@ -82,6 +82,63 @@ class RegistryTests(unittest.TestCase):
         plan["source"]["sha256"]="wrong"
         with self.assertRaises(ValueError): t.verify_profile(plan)
 
+class TR4Tests(unittest.TestCase):
+    def test_reviewed_original_and_title_level(self):
+        import tr4_game as tr4
+        row = dict(relative=str(tr4.TITLE), role="asset", sha256=tr4.TITLE_SHA256)
+        plan = dict(source={"sha256": tr4.EXE_SHA256}, links=[row],
+                    request=dict(legacy="dx6", adapter="dgVoodoo", api="dx11"))
+        self.assertEqual(tr4.verify_profile(plan)["title_level"], row)
+        for change in (dict(sha256="wrong"), dict(role="config"), dict(relative="game/data/other.tr4")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                tr4.verify_profile(dict(plan, links=[dict(row, **change)]))
+        with self.assertRaises(ValueError):
+            tr4.verify_profile(dict(plan, request=dict(plan["request"], legacy="dx2")))
+
+    def test_tr4_registry_scope_restore_and_existing_preserve(self):
+        import tr4_game as tr4
+        reg = FakeRegistry()
+        reg.make(t.PARENT)
+        reg.make(t.ROOT)
+        reg.make(t.ROOT + r"\System", [("RenderMode", 1, 4)])
+        original = copy.deepcopy(reg.keys)
+        with tempfile.TemporaryDirectory() as directory:
+            with tr4.registry_guard(Path(directory), lambda: False, reg):
+                reg.make(tr4.ROOT)
+                reg.make(tr4.ROOT + r"\System", [("D3D", 1, 4), ("Window", 1, 4)])
+                reg.make(tr4.ROOT + r"\Game", [("Key17", 1, 4)])
+            self.assertEqual(original, reg.keys)
+            reg.make(tr4.ROOT)
+            existing = copy.deepcopy(reg.keys)
+            with self.assertRaisesRegex(RuntimeError, "Existing TR4"):
+                with tr4.registry_guard(Path(directory), lambda: False, reg):
+                    self.fail("must not enter existing settings")
+            self.assertEqual(existing, reg.keys)
+
+    def test_tr4_unknown_setting_is_preserved(self):
+        import tr4_game as tr4
+        reg = FakeRegistry()
+        before = t.snapshot(reg, tr4.ROOT, tr4.VALUES)
+        reg.make(t.PARENT)
+        reg.make(tr4.ROOT)
+        reg.make(tr4.ROOT + r"\Game", [("UnknownSetting", 9, 4)])
+        existing = copy.deepcopy(reg.keys)
+        with self.assertRaisesRegex(RuntimeError, "unexpected content"):
+            t.restore(reg, before, lambda: False, root_path=tr4.ROOT, values=tr4.VALUES, label="TR4")
+        self.assertEqual(existing, reg.keys)
+
+    def test_tr4_setup_resource_roles(self):
+        import tr4_game as tr4
+        title = "Tomb Raider - The Last Revelation"
+        rows = [dict(id=i, kind=kind, text=text, enabled=True) for i, kind, text in (
+            (1000, "ComboBox", "dgVoodoo DX API Layer"), (1010, "Button", "Hardware"),
+            (1011, "Button", "Software"), (1025, "Button", "Windowed"), (1, "Button", "OK"))]
+        self.assertEqual(tr4.dialog_action(title, rows), "graphics_setup")
+        self.assertEqual(tr4.dialog_action("Unknown", rows), "manual_setup")
+        self.assertEqual(tr4.dialog_action(title, rows + [rows[1].copy()]), "manual_setup")
+        rows[0]["text"] = "Primary Display"
+        self.assertEqual(tr4.dialog_action(title, rows), "manual_setup")
+
 class LevelTests(unittest.TestCase):
     def test_only_reviewed_venice_asset(self):
         row = {"relative": str(t.LEVEL), "sha256": t.LEVEL_SHA256, "role": "asset"}

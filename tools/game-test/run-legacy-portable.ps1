@@ -6,7 +6,7 @@ param(
     [string]$GameRoot,
     [string[]]$GameArguments = @(),
     [string[]]$MutableFile = @(),
-    [Parameter(Mandatory)][ValidateSet('ddraw','dx2','dx7','dx8','dx8.1','glide2')][string]$LegacyApi,
+    [Parameter(Mandatory)][ValidateSet('ddraw','dx2','dx6','dx7','dx8','dx8.1','glide2')][string]$LegacyApi,
     [Parameter(Mandatory)][ValidateSet('dx9','dx11','dx12','vk')][string]$Api,
     [Parameter(Mandatory)][ValidateSet('dgVoodoo','d3d8to9','DXVK')][string]$Adapter,
     [Parameter(Mandatory)][string]$AdapterDirectory,

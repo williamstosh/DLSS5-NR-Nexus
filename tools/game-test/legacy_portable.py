@@ -23,7 +23,7 @@ ROOT = runner.ROOT
 GAMES = ROOT / "tmp/cross-api/legacy/games"
 PROFILES = {"doukutsu.exe": {"ddraw"}, "lfs.exe": {"dx8", "dx8.1"},
             "turok3dfxdemo.exe": {"glide2"}, "unrealtournament.exe": {"glide2", "dx7"},
-            "tomb2.exe": {"dx2"}}
+            "tomb2.exe": {"dx2"}, "tomb4.exe": {"dx6"}}
 HOST = {"dx9": "d3d9.dll", "dx11": "dxgi.dll", "dx12": "dxgi.dll", "vk": "ReShade32.dll"}
 BLOCKED = {"d3d8.dll", "d3d9.dll", "ddraw.dll", "d3dimm.dll", "glide2x.dll", "glide3x.dll",
            "dxgi.dll", "d3d11.dll", "d3d12.dll", "vulkan-1.dll", "reshade32.dll", "reshade.ini",
@@ -212,6 +212,9 @@ def make_plan(req):
         import tr2_demo
         plan["tr2_demo"] = tr2_demo.verify_profile(plan)
         tr2_demo.level_input(plan)["role"] = "exclusive-read-asset"
+    if exe.name.casefold() == "tomb4.exe":
+        import tr4_game
+        plan["tr4_game"] = tr4_game.verify_profile(plan)
     if req["region"]:
         import hdr_region
         plan["hdr_region"] = hdr_region.prepare(ROOT, req["region"])
@@ -367,26 +370,31 @@ def find_window(proc, owned, plan, out, deadline):
             details = carrier_guard.source_window_details(window)
             modules = adapter_modules(plan, desktop.modules(window))
             runner.dump(out / "startup.json", dict(window=window, details=details, modules=modules))
-            if "tr2_demo" in plan and details.get("available") and details["dialog"]:
-                import tr2_demo
-                controls = tr2_demo.setup_controls(window)
-                action = tr2_demo.dialog_action(window["title"], controls)
+            if ("tr2_demo" in plan or "tr4_game" in plan) and details.get("available") and details["dialog"]:
+                if "tr4_game" in plan:
+                    import tr4_game as classic
+                    history_name = "tr4-window-history.json"
+                else:
+                    import tr2_demo as classic
+                    history_name = "tr2-window-history.json"
+                controls = classic.setup_controls(window)
+                action = classic.dialog_action(window["title"], controls)
                 evidence = dict(window=window, controls=controls, action=action, modules=modules)
                 if not tr2_history or evidence != tr2_history[-1]["evidence"]:
                     tr2_history.append(dict(time=runner.stamp(), evidence=evidence))
-                    runner.dump(out / "tr2-window-history.json", tr2_history)
+                    runner.dump(out / history_name, tr2_history)
                 if action == "original_cd_required":
                     raise RuntimeError("Original Tomb Raider II demo requests its CD; no retry or patch")
                 attempt = (window["hwnd"], action)
                 if action in ("graphics_setup", "demo_notice") and attempt not in tr2_attempted:
                     tr2_attempted.add(attempt)
                     try:
-                        tr2_demo.configure_dialog(window, action)
+                        classic.configure_dialog(window, action)
                         tr2_history[-1]["configuration"] = "confirmed"
                     except (RuntimeError, OSError) as error:
                         # Leave the original configuration dialog for the owner.
                         tr2_history[-1]["configuration"] = str(error)
-                    runner.dump(out / "tr2-window-history.json", tr2_history)
+                    runner.dump(out / history_name, tr2_history)
             if details.get("available") and not details["dialog"] and not modules["missing"] and modules["renderer"]:
                 return window
         time.sleep(.25)
@@ -739,6 +747,10 @@ def run(req):
             import tr2_demo
             stack.enter_context(tr2_demo.registry_guard(
                 out, lambda: bool(runner.query_processes("Name='TOMB2.EXE' OR Name='nexus-carrier.exe'"))))
+        if "tr4_game" in plan:
+            import tr4_game
+            stack.enter_context(tr4_game.registry_guard(
+                out, lambda: bool(runner.query_processes("Name='tomb4.exe' OR Name='nexus-carrier.exe'"))))
         region = None
         if req["region"]:
             source = dict(plan["source"], path=str(Path(plan["cwd"]) / Path(plan["source"]["path"]).name))

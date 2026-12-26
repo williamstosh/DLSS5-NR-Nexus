@@ -157,6 +157,7 @@
 | --- | --- | --- |
 | Cave Story 日版 | `ddraw` · dgVoodoo → DX11 | 通过 `-ExpectedCloseStatus` 单独核对已知退出码 |
 | Tomb Raider II Venice Demo 原版 | `dx2`（DirectX 5.0） · dgVoodoo → DX11/DX12 | 仅核定 SHA 的原始 TOMB2.exe：保护 HKCU 两个视图下原本不存在的游戏设置键。首启使用原版 setup 选择已确认的 dgVoodoo 硬件3D与窗口模式；未知对话保留给实机执行者。实际渲染窗、DDraw（原版通过 `IDirect3D2`，不要求独立 D3DImm DLL）、DX11/12 转换和 Carrier 单独核对；原版独占读取 `DATA/BOAT.TR2`，只为该素材建立独立私有副本并持续保护原件、前后核对两份哈希。采集成功后按原版包 readme.txt 的 ALT-F4 快捷键退出，仅对已绑定前台源窗派发并释放按键。原渲染窗销毁后若同一原版进程留下资源 #129 的「Available Now」广告（唯一 IDOK 与 1096 图像控件），确认一次 IDOK，再核对原始进程句柄退出和实际退出码 0。超时、未知通知、普通关闭回退与强退均不计通过。证据见 `exit.json` 的 `tr2_exit`、`tr2-window-history.json`、`tr2-registry.json`、`tr2-level-input.json`；Alt-F4 与原版广告已实机观测；广告确认的完整退出链路待实机复验。 |
+| Tomb Raider IV: The Last Revelation 1999 原版 | `dx6`（DirectX 6.1 / IDirect3D3） · dgVoodoo → DX11/DX12 | 仅核定 Steam 原版 EXE 与 title.tr4 的 SHA，玩家安装独立复制至 D 盘 fixture。保护原本不存在的 Tomb Raider IV HKCU 设置；原版 #109 setup 只确认已核实的 dgVoodoo 适配器、硬件与窗口模式。实际模块、场景、退出码及恢复独立验收，未知对话留给执行者；实机待验。 |
 | Unreal Tournament 348 Demo | `dx7` 或 `glide2` · dgVoodoo → DX11 | `-UnrealTournamentDemo` 与 `-RequireModule` 确认实际渲染器、场景及重建 |
 | Live for Speed 0.2F | `dx8` · dgVoodoo、d3d8to9 或 DXVK | `-AdapterOnly` 做单层对照。区分 9 与 `-UpgradeD3D9` 的传输方式，DXVK 分开保留冷启动和 `-DxvkCacheFrom` 复用结果 |
 
