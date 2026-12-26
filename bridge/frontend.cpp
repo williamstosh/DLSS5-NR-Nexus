@@ -7,6 +7,7 @@
 #include <reshade.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstdint>
@@ -75,6 +76,13 @@ struct __declspec(uuid("7509c2cc-48cc-4207-9bdf-7cd3d114bef2")) Output {
   HRESULT error = S_OK;
 #if defined(NR_NEXUS_DEV_CONTROL)
   bridge::depth11::Window depth;
+  struct {
+    using Reason = bridge::depth9::SelectionResult;
+    std::array<uint32_t, static_cast<size_t>(Reason::COUNT)> reasons{};
+    uint64_t since = 0, generation = 0, first = 0;
+    uint64_t forwarded = 0, color_accepted = 0;
+    uint32_t requested = 0, converted = 0;
+  } depth9;
 #endif
 };
 
@@ -415,6 +423,12 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               const auto candidate = depth9_scope.GetCandidate(page->route.width, page->route.height);
               auto result = output->dx9.Depth().Convert(device, relay, plane, candidate,
                   source_depth_dx9 == 2 || sink.RequestedDepth() == bridge::DepthDemand::FLOAT32, __bridge_depth_sm3_ps);
+#if defined(NR_NEXUS_DEV_CONTROL)
+              auto& stats = output->depth9;
+              ++stats.requested;
+              ++stats.reasons[static_cast<size_t>(depth9_scope.Selection())];
+              if (result.texture) ++stats.converted;
+#endif
               result.route_generation = ticket.generation;
               result.sequence = ticket.sequence;
               return result;
@@ -523,6 +537,33 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
     ++output->attempts;
     const auto* page = sink.State();
 #if defined(NR_NEXUS_DEV_CONTROL)
+    if (source_depth_dx9 && api == api::device_api::d3d9 && page) {
+      auto& stats = output->depth9;
+      const auto& route_status = output->dx9.GetStatus();
+      const auto now = GetTickCount64();
+      const auto source_seq = static_cast<uint64_t>(page->source_sequence);
+      if (!stats.since || stats.generation != page->route.generation) {
+        stats = {.since = now, .generation = page->route.generation, .first = source_seq,
+                 .forwarded = route_status.depth_pairs_forwarded, .color_accepted = route_status.depth_pairs_color_accepted};
+      } else if (now - stats.since >= 1000) {
+        const auto n = [&](auto reason) { return stats.reasons[static_cast<size_t>(reason)]; };
+        using R = bridge::depth9::SelectionResult;
+        // 'accepted' refers to the accompanying color, not to consumer SR execution.
+        char text[640];
+        std::snprintf(text, sizeof(text),
+          "NR-BRIDGE depth9 evidence=cpu_events generation=%llu first=%llu last=%llu requested=%u "
+          "borrowed=%u converted=%u paired_forwarded=%llu paired_color_accepted=%llu "
+          "no_scope=%u unsupported=%u unarmed=%u no_clear=%u clear_mismatch=%u conflict=%u no_write=%u "
+          "wrong_thread=%u source_changed=%u borrow_failed=%u converter_hr=%08lx",
+          stats.generation, stats.first, source_seq, stats.requested, n(R::BORROWED), stats.converted,
+          route_status.depth_pairs_forwarded - stats.forwarded, route_status.depth_pairs_color_accepted - stats.color_accepted,
+          n(R::NO_SCOPE), n(R::UNSUPPORTED_DEVICE), n(R::UNARMED), n(R::NO_CLEAR), n(R::UNMATCHED_CLEAR),
+          n(R::CONFLICT), n(R::NO_WRITE), n(R::WRONG_THREAD), n(R::SOURCE_CHANGED), n(R::BORROW_FAILED), output->dx9.Depth().Error());
+        reshade::log::message(Level::info, text);
+        stats = {.since = now, .generation = page->route.generation, .first = source_seq + 1,
+                 .forwarded = route_status.depth_pairs_forwarded, .color_accepted = route_status.depth_pairs_color_accepted};
+      }
+    }
     if (bridge::depth10::cpu_enabled && api == api::device_api::d3d10 && page) {
       bridge::depth10::Associate(queue, chain, *page, output->dx10.Stats(), accepted);
     }
