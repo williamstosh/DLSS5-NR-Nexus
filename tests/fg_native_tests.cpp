@@ -1010,6 +1010,41 @@ int main(int argc, char** argv) {
         || native::last_emitted_card.load() != static_cast<uint8_t>(card.id)) return 8;
     if (captured_logs[2].second.find("trigger=shutdown") == std::string::npos
         || captured_logs[3].second.find("NR-CARD v1 ") == std::string::npos) return 9;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    auto& now = nr::output_framerate::test_now_ns;
+    const auto peak = [] {
+      std::ostringstream line;
+      native::telemetry_window_nr_peak.Write(line);
+      return line.str();
+    };
+    if (peak() != " nr_cpu_peak[unavailable]") return 10;
+    native::NrRecording recording;
+    now = 2000;
+    {
+      const native::NrEvaluateCpuScope timing{.sample = &recording.evaluate_cpu};
+      now = 3000;
+    }
+    now = 4000;
+    try {
+      const native::NrEvaluateCpuScope timing{.sample = &recording.evaluate_cpu};
+      now = 9000;
+      throw 42;
+    } catch (int code) {
+      if (code != 42) return 11;
+    }
+    now = 12000;
+    native::RecordInjectionCpu(1000, &recording.evaluate_cpu);
+    now = 20000;
+    native::RecordInjectionCpu(13000);
+    if (peak() != " nr_cpu_peak[begin_ns=1000 end_ns=12000 eval_count=2 eval_sum_us=6 eval_max_us=5 eval_begin_ns=4000 eval_end_ns=9000]") return 12;
+    now = 35000;
+    native::RecordInjectionCpu(21000, &recording.evaluate_cpu);
+    if (peak() != " nr_cpu_peak[begin_ns=21000 end_ns=35000 eval=unavailable]") return 13;
+    now = 55000;
+    native::RecordInjectionCpu(36000);
+    if (peak() != " nr_cpu_peak[begin_ns=36000 end_ns=55000 eval=unavailable]") return 14;
+    now = 0;
+#endif
     std::cout << "PASS case=lifecycle-log-routing evidence=CPU+MOCK\n";
     return 0;
   }

@@ -4825,6 +4825,55 @@ inline uint64_t telemetry_window_start_evals = 0;
 inline uint64_t telemetry_window_nr_calls = 0;
 inline int64_t telemetry_window_nr_ns = 0;
 inline int64_t telemetry_window_nr_max_ns = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+// CPU wall time inside the direct Evaluate calls of one Present recording.
+// A pass that throws still consumed time, independently of its NGX result.
+struct NrEvaluateCpu {
+  uint32_t count = 0;
+  int64_t sum_ns = 0;
+  int64_t begin_ns = 0;
+  int64_t end_ns = 0;
+};
+
+struct NrEvaluateCpuScope {
+  NrEvaluateCpu* sample = nullptr;
+  int64_t begin_ns = sample ? SteadyNowNs() : 0;
+
+  ~NrEvaluateCpuScope() {
+    if (!sample) return;
+    const auto end_ns = SteadyNowNs();
+    const auto elapsed = end_ns - begin_ns;
+    if (sample->count == 0 || elapsed > sample->end_ns - sample->begin_ns) {
+      sample->begin_ns = begin_ns;
+      sample->end_ns = end_ns;
+    }
+    ++sample->count;
+    sample->sum_ns += elapsed;
+  }
+};
+
+struct NrCpuPeak {
+  int64_t begin_ns = 0;
+  int64_t end_ns = 0;
+  NrEvaluateCpu evaluate;
+
+  void Write(std::ostream& line) const {
+    if (begin_ns == 0) {
+      line << " nr_cpu_peak[unavailable]";
+      return;
+    }
+    line << " nr_cpu_peak[begin_ns=" << begin_ns << " end_ns=" << end_ns;
+    if (evaluate.count == 0) {
+      line << " eval=unavailable]";
+      return;
+    }
+    line << " eval_count=" << evaluate.count << " eval_sum_us=" << evaluate.sum_ns / 1e3
+         << " eval_max_us=" << (evaluate.end_ns - evaluate.begin_ns) / 1e3
+         << " eval_begin_ns=" << evaluate.begin_ns << " eval_end_ns=" << evaluate.end_ns << ']';
+  }
+};
+inline NrCpuPeak telemetry_window_nr_peak;
+#endif
 // A lease taken at each emission and checked at the next: still pending a
 // whole interval later proves an idle tracked queue starves every-queue
 // leases, the retention class retired NR features depend on.
@@ -4833,8 +4882,21 @@ inline bool telemetry_probe_taken = false;
 
 // CPU cost of one injected chain (ProcessInline / ProcessInlinePreSR), timed
 // by the evaluate hooks while they hold runtime_mutex.
-inline void RecordInjectionCpu(int64_t started_ns) {
+inline void RecordInjectionCpu(int64_t started_ns
+#if defined(NR_NEXUS_DEV_CONTROL)
+                               , const NrEvaluateCpu* evaluate = nullptr
+#endif
+) {
   const int64_t elapsed = SteadyNowNs() - started_ns;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (telemetry_window_nr_calls == 0 || elapsed > telemetry_window_nr_max_ns) {
+    // Replace both together, including when an uninstrumented chain wins.
+    telemetry_window_nr_peak = {.begin_ns = started_ns, .end_ns = started_ns + elapsed};
+    if (evaluate && evaluate->begin_ns >= started_ns && evaluate->end_ns <= started_ns + elapsed) {
+      telemetry_window_nr_peak.evaluate = *evaluate;
+    }
+  }
+#endif
   ++telemetry_window_nr_calls;
   telemetry_window_nr_ns += elapsed;
   telemetry_window_nr_max_ns = std::max(telemetry_window_nr_max_ns, elapsed);
@@ -16837,6 +16899,7 @@ struct NrRecording {
   uint64_t inline_restore_serial = 0;
   uint64_t sr_marker_request = 0;
   bool direct_hdr_commit = false;
+  NrEvaluateCpu evaluate_cpu;
 #endif
 };
 
@@ -19972,7 +20035,14 @@ inline bool RecordInline(
                                   ? feature.slots[pass].evaluate_feature
                                   : (feature.slots[pass].via_core ? core_evaluate_feature : direct_api.evaluate);
         try {
-          nr_result = evaluate(command_list, feature.slots[pass].handle, feature.slots[pass].parameters, nullptr);
+          {
+#if defined(NR_NEXUS_DEV_CONTROL)
+            const NrEvaluateCpuScope timing{
+                .sample = present && recording && telemetry_seconds.load(std::memory_order_relaxed)
+                    ? &recording->evaluate_cpu : nullptr};
+#endif
+            nr_result = evaluate(command_list, feature.slots[pass].handle, feature.slots[pass].parameters, nullptr);
+          }
           nr_returned = true;
           ObserveOriginalNrEvaluation(command_list, &feature.slots[pass], evaluate, nr_result);
         } catch (...) {
@@ -33078,6 +33148,9 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
                ? telemetry_window_nr_ns / 1e3 / telemetry_window_nr_calls
                : 0.0)
        << " cpu_us_max=" << telemetry_window_nr_max_ns / 1e3 << "]";
+#if defined(NR_NEXUS_DEV_CONTROL)
+  telemetry_window_nr_peak.Write(line);
+#endif
   line << " frame_hist[bin_ms=0.25 bins=";
   bool first_bin = true;
   for (uint32_t bin = 0; bin < telemetry::kPacingBins; ++bin) {
@@ -33679,6 +33752,9 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
   telemetry_window_nr_calls = 0;
   telemetry_window_nr_ns = 0;
   telemetry_window_nr_max_ns = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  telemetry_window_nr_peak = {};
+#endif
 }
 
 // Seconds a command list's shadow entry may go unobserved before it is

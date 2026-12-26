@@ -55,6 +55,8 @@
   保留证明更可靠的专用入口（例如巫师3脚本桥）。Nexus 业务设置走 DEV 命令；
   菜单导航输入和 Nexus 配置操作是两件事。
 
+定位 NR 长帧时，DEV 设置 `NRTelemetrySeconds=1`。`nr_cpu_peak` 记录窗口内最慢一次 NR 命令录制的起止纳秒、模型调用次数、累计和最长耗时（微秒）及最长调用区间。按 QPC 和源帧核对 CPU 调用、GPU 完成和显示。`unavailable` 表示缺测。
+
 ### Stray 示例
 
 在仓库根目录运行。通常保持当前 Steam 会话，关闭正在游玩的 Stray；无需打开 Steam 属性、

@@ -52,6 +52,9 @@ void Run(Gpu* gpu) {
   restore.Value(&nr::telemetry_window_nr_calls);
   restore.Value(&nr::telemetry_window_nr_ns);
   restore.Value(&nr::telemetry_window_nr_max_ns);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  restore.Value(&nr::telemetry_window_nr_peak);
+#endif
   restore.Value(&captured_logs);
   restore.Atomic(&nr::ngx_loader_published);
   restore.Atomic(&nr::enabled);

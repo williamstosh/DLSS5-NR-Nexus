@@ -6052,7 +6052,11 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
             + std::to_string(guides != nullptr) + "\nguide_serial=" + std::to_string(target.guide_serial) + "\n";
       }
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    RecordInjectionCpu(started_ns, &recording.evaluate_cpu);
+#else
     RecordInjectionCpu(started_ns);
+#endif
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   handoff_capture.RecordFinal(target.output_state,
