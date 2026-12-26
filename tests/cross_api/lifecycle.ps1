@@ -29,7 +29,7 @@ $output = Initialize-TestOutput $OutputDirectory
 try {
     $env:TEMP = $env:TMP = $env:TMPDIR = $output
     $inputs = [ordered]@{ mode='CPU+MOCK'; dev=[bool]$DevControl }
-    New-CrossApiDepthShaders $output $hostSrc $ToolRoot $EmbedTool $inputs -BuildMissingTool:$buildMissingTool -Sm4 -Sm5
+    New-CrossApiDepthShaders $output $hostSrc $ToolRoot $EmbedTool $inputs -BuildMissingTool:$buildMissingTool -Sm3 -Sm4 -Sm5
     $inputs | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'inputs.json') -Encoding utf8
     foreach ($arch in 'x86','x64') {
         foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }

@@ -3,7 +3,7 @@ function New-CrossApiDepthShaders {
     param(
         [string]$Output, [string]$HostSrc, [string]$ToolRoot, [string]$EmbedTool,
         [System.Collections.IDictionary]$Inputs,
-        [switch]$BuildMissingTool, [switch]$Sm4, [switch]$Sm5
+        [switch]$BuildMissingTool, [switch]$Sm3, [switch]$Sm4, [switch]$Sm5
     )
     $fxc = (Resolve-Path -LiteralPath (Join-Path $ToolRoot 'fxc.exe')).Path
     if ($BuildMissingTool -and !(Test-Path -LiteralPath $EmbedTool -PathType Leaf)) {
@@ -27,6 +27,9 @@ function New-CrossApiDepthShaders {
     if ($Sm5) {
         foreach ($name in 'bridge_depth','bridge_sr_depth','bridge_sr_range') { $targets[$name] = 'cs_5_0' }
     }
+    if ($Sm3) {
+        $targets.bridge_depth_sm3_ps = 'ps_3_0'
+    }
     if ($Sm4) {
         $targets.bridge_depth_sm4_vs = 'vs_4_0'
         $targets.bridge_depth_sm4_ps = 'ps_4_0'
@@ -43,6 +46,9 @@ function New-CrossApiDepthShaders {
         if ($LASTEXITCODE) { throw "Shader compilation failed for $name." }
         & $embed $cso $header
         if ($LASTEXITCODE -or !(Test-Path -LiteralPath $header -PathType Leaf)) { throw "Shader embedding failed for $name." }
-        $Inputs[$name] = @{ source=(Get-FileHash -LiteralPath $source).Hash; cso=(Get-FileHash -LiteralPath $cso).Hash }
+        $Inputs[$name] = @{
+            source=(Get-FileHash -LiteralPath $source).Hash; cso=(Get-FileHash -LiteralPath $cso).Hash
+            header=(Get-FileHash -LiteralPath $header).Hash
+        }
     }
 }
