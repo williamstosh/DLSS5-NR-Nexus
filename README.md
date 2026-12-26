@@ -6,7 +6,7 @@
   <a href="https://github.com/williamstosh/DLSS5-NR-Nexus/releases"><img src="https://img.shields.io/github/downloads/williamstosh/DLSS5-NR-Nexus/total?style=for-the-badge&amp;logo=github&amp;label=Downloads&amp;color=007ec6" alt="NR Nexus Downloads"></a>
   <a href="https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest"><img src="https://img.shields.io/github/v/release/williamstosh/DLSS5-NR-Nexus?style=for-the-badge&amp;logo=github&amp;label=Release&amp;color=007ec6" alt="Download the latest NR Nexus release"></a>
   <a href="https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#gpu-compatibility"><img src="https://img.shields.io/badge/GPU-RTX%2020%E2%80%9350-76B900?style=for-the-badge&amp;logo=nvidia&amp;logoColor=white" alt="RTX 20–50 Series GPU compatibility"></a>
-  <a href="https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#graphics-api-compatibility"><img src="https://img.shields.io/badge/API-DX11%20%C2%B7%20DX12%20%C2%B7%20Vulkan-007ec6?style=for-the-badge" alt="Supported graphics APIs: DX11, DX12 and Vulkan"></a>
+  <a href="https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#en-legacy-bridge"><img src="https://img.shields.io/badge/API-DirectX%20%C2%B7%20OpenGL%20%C2%B7%20Vulkan-007ec6?style=for-the-badge" alt="DirectX, OpenGL, Vulkan — early APIs via compatible wrappers"></a>
   <a href="https://discord.com/channels/1408098019194310818/1543796222475767918/threads/1571133175827271833"><img src="https://img.shields.io/badge/Join%20us-on%20Discord-5865F2?style=for-the-badge&amp;logo=discord&amp;logoColor=white" alt="Open the NR Nexus discussion on Discord"></a>
 </p>
 <!-- github-badges:end -->
@@ -36,11 +36,12 @@ NR Nexus enhances compatible PC games through [ReShade](https://reshade.me/) wit
 | --- | --- |
 | **DLSS Neural Rendering (NR)** | Improve lighting, colour and detail; combine up to four passes with independent models, styles and working resolutions on compatible paths. |
 | **Frame generation** | Add smoother motion independently of NR. Choose NVIDIA VFG, XeSS-FG, DLSS-G, Frayxel-FG or AMD FSR FG, with fixed multipliers and automatic/dynamic modes where supported. Frayxel-FG offers enhanced HUD protection; VFG Medium/High offer an optional optimized DirectML backend. [Guide](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-frame-generation). |
-| **DLSS Super Resolution / DLAA** | Improve performance or antialiasing; adjust native DLSS or replace supported FSR/XeSS upscalers. |
+| **DLSS Super Resolution / DLAA** | Improve performance or antialiasing; adjust native DLSS or replace supported FSR/XeSS upscalers. Bridge also supports Present SR from a lower game resolution to a larger output, with optional experimental game depth and estimated motion. |
 | **RTX VSR** | Upscale or reduce blur in the finished game image, including compatible games without their own upscaler. |
 | **SDR to HDR** | Convert SDR games with RenoFX, RenoFX + HAnS, or NVIDIA TrueHDR, with automatic HDR10/scRGB output selection; works independently of NR. [Guide](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-sdr-hdr). |
 | **NVIDIA Reflex** | Reduce input latency and manage frame limits with supported frame-generation paths. |
 | **Presets & monitor** | Start with Lite, Balanced or Max, save personal profiles and check real-time performance. |
+| **Cross-API & 32-bit games** | A separate 64-bit Carrier brings compatible NR, SR, VSR, FG and HDR to older games and 32-bit renderers. Follow the game’s display mode or force borderless fullscreen. |
 
 <a id="en-comparisons"></a>
 ### In-game comparisons
@@ -67,18 +68,27 @@ The game overlay supports multiple languages and themes. See the [player Wiki](h
 
 | Method | Steps |
 | --- | --- |
-| **RHI (recommended)** | Download [RHI 2.9.7.2+](https://github.com/RankFTW/RHI/releases/latest), select the game, install full Add-on ReShade if needed, then install NR Nexus under Neural Rendering. Matching runtime files are reused for later updates. |
-| **Manual** | Download the [full Windows x64 ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets) and follow the included quick-start instructions or [player Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#english). |
+| **RHI (standard 64-bit DX11/DX12/Vulkan; recommended)** | Download [RHI 2.9.7.2+](https://github.com/RankFTW/RHI/releases/latest), select the game, install full Add-on ReShade if needed, then install NR Nexus under Neural Rendering. Matching runtime files are reused for later updates. |
+| **Manual (standard 64-bit DX11/DX12/Vulkan)** | Download the [full Windows x64 ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets) and follow the included quick-start instructions or [player Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#english). |
+| **Manual Bridge (older APIs / 32-bit)** | Download the same-version [Full + Bridge-Nexus ZIPs](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.3.0) and follow the [Bridge instructions](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-bridge-preview). Install the compatible wrapper separately where required. Public RHI Bridge integration is pending. |
 
-Open ReShade with **Home** (usually), then **Add-ons → NR Nexus**. Start with Balanced; compare NR with **F6**, toggle frame generation with **F7**, and open the monitor with **F10** (fresh-install defaults). Existing key bindings remain unchanged.
+Open ReShade with **Home** (usually), then **Add-ons → NR Nexus**. Start with Balanced; compare NR with **F6**, toggle frame generation with **F7**, and open the monitor with **F10** (fresh-install defaults). Existing key bindings remain unchanged. With the separate Bridge, press **Ctrl+Shift+Home** to switch control to or from its Carrier menu.
 
 <a id="en-compatibility"></a>
 <a id="en-gpu"></a>
 ### Compatibility
 
-**v2.3.0** supports compatible 64-bit DX11, DX12 and Vulkan games on Windows x64. GPU and runtime requirements vary by feature.
+**v2.3.0** supports these Cross-API routes on Windows x64. GPU and runtime requirements vary by feature.
 
-**[Legacy and 32-bit Bridge](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-bridge-preview).** The optional same-version Bridge kit uses a separate 64-bit process for DX9, DX10, OpenGL and 32-bit games. Use the manual Bridge install until RHI's new integration is released. Fullscreen follows the game by default, with an option to force borderless. For [Source games with DX9 and Vulkan](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-source-renderers), match the install to the renderer you launch.
+| Game renderer | Installation route |
+| --- | --- |
+| 64-bit DX11 / DX12 / Vulkan | Standard in-process Nexus |
+| 32- or 64-bit DX9 / 9Ex, DX10 / 10.1, OpenGL (WGL); 32-bit DX11 / DX12 / Vulkan | Same-version Full + Bridge → 64-bit Carrier |
+| DX8, DX1–7-era Direct3D / DirectDraw, Glide | Compatible wrapper to a supported renderer → Bridge; DX8 options include d3d8to9, DXVK and dgVoodoo2 |
+
+[![Cross-API and 32-bit rendering routes](https://raw.githubusercontent.com/wiki/williamstosh/DLSS5-NR-Nexus/images/releases/v2.3.0/bridge-architecture-en.png)](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#en-legacy-bridge)
+
+Use the [manual Bridge setup](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-bridge-preview) until the new RHI integration is released. For [Source games with DX9 and Vulkan](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-source-renderers), match the install to the renderer you launch. The compatibility table records the tested routes and limits; not every game and early API version has been individually validated.
 
 - [GPU & feature compatibility](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#english)
 - [Game compatibility & community results](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility#english)
@@ -129,11 +139,12 @@ NR Nexus 基于 [RenoDX](https://github.com/clshortfuse/renodx)，通过 [ReShad
 | --- | --- |
 | **DLSS 神经渲染（NR）** | 改善光影、色彩和细节；兼容路径支持最多四层 NR，逐层独立选择模型、风格和工作分辨率。 |
 | **补帧** | 可独立于 NR 使用，算法可选 NVIDIA VFG、XeSS-FG、DLSS-G、Frayxel-FG 或 AMD FSR FG，兼容路径支持固定倍率及自动／动态倍率。Frayxel-FG 支持增强 HUD 保护；VFG 中、高画质另有可选优化版 DirectML 推理后端。[使用指南](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-frame-generation)。 |
-| **DLSS 超分／DLAA** | 改善性能或抗锯齿效果；调整原生 DLSS 或替换受支持的 FSR／XeSS 超分。 |
+| **DLSS 超分／DLAA** | 改善性能或抗锯齿效果；调整原生 DLSS 或替换受支持的 FSR／XeSS 超分。Bridge 还可在 Present 阶段将较低游戏分辨率放大到更大的输出，并可选用实验性游戏深度和估算运动。 |
 | **RTX VSR** | 放大游戏最终画面或去模糊，包括兼容的无原生超分游戏。 |
 | **SDR 转 HDR** | 使用 RenoFX、RenoFX + HAnS 或 NVIDIA TrueHDR 转换 SDR 游戏，自动选择 HDR10／scRGB 输出，可独立于 NR 使用。[使用指南](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-sdr-hdr)。 |
 | **NVIDIA Reflex** | 在兼容补帧路径上降低输入延迟并管理帧率上限。 |
 | **预设与监视器** | 使用轻量、均衡、极致预设快速起步，保存个人方案并观察实时性能。 |
+| **跨 API 与 32 位游戏** | 独立 64 位 Carrier 为兼容老游戏和 32 位渲染器提供 NR、超分、VSR、补帧与 HDR。全屏可跟随游戏或强制无边框。 |
 
 <a id="zh-comparisons"></a>
 ### 实机画面对比
@@ -160,18 +171,27 @@ NR Nexus 基于 [RenoDX](https://github.com/clshortfuse/renodx)，通过 [ReShad
 
 | 方式 | 操作 |
 | --- | --- |
-| **RHI（推荐）** | 下载 [RHI 2.9.7.2+](https://github.com/RankFTW/RHI/releases/latest)，选中游戏，按需安装完整 Add-on 版 ReShade，再安装神经渲染方案 NR Nexus。后续更新复用匹配的运行库。 |
-| **手动安装** | 下载[完整 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)，按包内快速上手或[玩家 Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#简体中文)操作。 |
+| **RHI（常规 64 位 DX11／DX12／Vulkan，推荐）** | 下载 [RHI 2.9.7.2+](https://github.com/RankFTW/RHI/releases/latest)，选中游戏，按需安装完整 Add-on 版 ReShade，再安装神经渲染方案 NR Nexus。后续更新复用匹配的运行库。 |
+| **手动安装（常规 64 位 DX11／DX12／Vulkan）** | 下载[完整 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)，按包内快速上手或[玩家 Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#简体中文)操作。 |
+| **手动 Bridge（老 API／32 位）** | 下载[同版 Full + Bridge-Nexus 包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.3.0)，按 [Bridge 安装指南](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-bridge-preview)操作，必要时另装对应兼容层。RHI 新的 Bridge 集成尚待公开发行。 |
 
-通常按 **Home** 打开 ReShade，进入 **Add-ons → NR Nexus**。建议从均衡起步；默认快捷键 **F6** 比较 NR 开／关，**F7** 切换补帧，**F10** 打开监视器。已有快捷键保持原设置。
+通常按 **Home** 打开 ReShade，进入 **Add-ons → NR Nexus**。建议从均衡起步；默认快捷键 **F6** 比较 NR 开／关，**F7** 切换补帧，**F10** 打开监视器。已有快捷键保持原设置。使用独立 Bridge 时，按 **Ctrl+Shift+Home** 在游戏与 Carrier 菜单之间切换控制。
 
 <a id="zh-compatibility"></a>
 <a id="zh-gpu"></a>
 ### 兼容性
 
-**v2.3.0** 支持 Windows x64 上兼容的 64 位 DX11、DX12 和 Vulkan 游戏。各功能的显卡与运行库要求有所不同。
+**v2.3.0** 在 Windows x64 上支持以下跨 API 接入路线。各功能的显卡与运行库要求有所不同。
 
-**[老游戏与 32 位 Bridge](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-bridge-preview)。** 可选的同版 Bridge 包通过独立 64 位进程接入 DX9、DX10、OpenGL 和 32 位游戏。RHI 新集成公开发行前，请使用手动 Bridge 安装。全屏模式默认跟随游戏，也可强制无边框全屏。[提供 DX9 和 Vulkan 的 Source 游戏](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-source-renderers)请按启动时使用的渲染方式安装。
+| 游戏渲染接口 | 安装方式 |
+| --- | --- |
+| 64 位 DX11／DX12／Vulkan | 常规游戏内直连 |
+| 32／64 位 DX9／9Ex、DX10／10.1、OpenGL（WGL）；32 位 DX11／DX12／Vulkan | 同版 Full + Bridge → 64 位 Carrier |
+| DX8、DX1–7 时代的 Direct3D／DirectDraw、Glide | 兼容层转换成受支持的渲染器 → Bridge；DX8 可选 d3d8to9、DXVK、dgVoodoo2 |
+
+[![跨 API 与 32 位渲染接入路线](https://raw.githubusercontent.com/wiki/williamstosh/DLSS5-NR-Nexus/images/releases/v2.3.0/bridge-architecture-zh.png)](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#zh-legacy-bridge)
+
+RHI 新集成公开发行前，请按[手动 Bridge 指南](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-bridge-preview)安装。[提供 DX9 和 Vulkan 的 Source 游戏](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-source-renderers)按实际启动的渲染接口安装；兼容性表列出已验证路线与限制，未逐一验证所有游戏和早期 API 小版本。
 
 - [显卡与功能兼容表](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#简体中文)
 - [游戏兼容表及社区验证结果](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility#简体中文)
