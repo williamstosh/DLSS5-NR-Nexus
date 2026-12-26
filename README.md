@@ -78,7 +78,7 @@ Open ReShade with **Home** (usually), then **Add-ons → NR Nexus**. Start with 
 
 **v2.2.0** supports compatible 64-bit DX11 (Bridge), DX12 and Vulkan games on Windows x64. GPU and runtime requirements vary by feature.
 
-**[v2.3.0-dev.1 preview](docs/USER_GUIDE.md#en-bridge-preview) · unreleased.** The optional Bridge kit uses a separate 64-bit process for DX9, DX10, OpenGL and 32-bit games. Fullscreen follows the game by default, with an option to force borderless. For [Source games with DX9 and Vulkan](docs/USER_GUIDE.md#en-source-renderers), match the install to the renderer you launch.
+**[Starting with v2.3.0](docs/USER_GUIDE.md#en-bridge-preview).** The optional Bridge kit uses a separate 64-bit process for DX9, DX10, OpenGL and 32-bit games. Fullscreen follows the game by default, with an option to force borderless. For [Source games with DX9 and Vulkan](docs/USER_GUIDE.md#en-source-renderers), match the install to the renderer you launch.
 
 - [GPU & feature compatibility](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#english)
 - [Game compatibility & community results](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility#english)
@@ -171,7 +171,7 @@ NR Nexus 基于 [RenoDX](https://github.com/clshortfuse/renodx)，通过 [ReShad
 
 **v2.2.0** 支持 Windows x64 上兼容的 64 位 DX11（Bridge）、DX12 和 Vulkan 游戏。各功能的显卡与运行库要求有所不同。
 
-**[v2.3.0-dev.1 预览](docs/USER_GUIDE.md#zh-bridge-preview) · 未发布。** 可选的 Bridge 包通过独立 64 位进程接入 DX9、DX10、OpenGL 和 32 位游戏。全屏模式默认跟随游戏，也可强制无边框全屏。[提供 DX9 和 Vulkan 的 Source 游戏](docs/USER_GUIDE.md#zh-source-renderers)请按启动时使用的渲染方式安装。
+**[自 v2.3.0 起](docs/USER_GUIDE.md#zh-bridge-preview)。** 可选的 Bridge 包通过独立 64 位进程接入 DX9、DX10、OpenGL 和 32 位游戏。全屏模式默认跟随游戏，也可强制无边框全屏。[提供 DX9 和 Vulkan 的 Source 游戏](docs/USER_GUIDE.md#zh-source-renderers)请按启动时使用的渲染方式安装。
 
 - [显卡与功能兼容表](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#简体中文)
 - [游戏兼容表及社区验证结果](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility#简体中文)

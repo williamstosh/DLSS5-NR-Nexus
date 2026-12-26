@@ -2,7 +2,7 @@
 
 [English](#english) · [简体中文](#简体中文) · [Wiki Home](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki)
 
-**Stable version v2.2.0.** [Bridge and fullscreen modes](#en-bridge-preview) are an unreleased v2.3.0-dev.1 preview. Experimental features and hardware still needing community verification are marked in the relevant sections. [Previous v2.1.0 manual](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.1.0/docs/USER_GUIDE.md).
+**This guide describes v2.3.0.** [Bridge and fullscreen modes](#en-bridge-preview) require that version and its matching Bridge package. See the [v2.2.0 manual](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.2.0/docs/USER_GUIDE.md) for the prior version. Experimental features and hardware still needing community verification are marked in the relevant sections. [Previous v2.1.0 manual](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.1.0/docs/USER_GUIDE.md).
 
 ## English
 
@@ -63,7 +63,7 @@ RHI 2.9.7.2 or later uses the full package for a cold install and reuses matchin
 *Example interface from 0.7.0-dev.1. The remote version, folders and release notes are demonstration data. The current download folder and the completed file's folder can be opened separately.*
 
 <a id="en-bridge-preview"></a>
-#### Bridge and fullscreen modes · v2.3.0-dev.1 preview (unreleased)
+#### Bridge and fullscreen modes · v2.3.0
 
 Keep the standard install above for 64-bit DX11, DX12 and Vulkan. The separate Bridge kit targets **32- and 64-bit DX9/9Ex, DX10/10.1 and OpenGL (WGL)** plus **32-bit DX11, DX12 and Vulkan** on 64-bit Windows. The DX11 Bridge in v2.2.0 still runs inside the game.
 
@@ -92,9 +92,9 @@ The Bridge sends the final game image, including any HUD already drawn, to a sep
 
 **Auto** prefers FP16 and can fall back to FP32; **FP32** uses only 32-bit depth and **Off** (default) avoids the extra transfer and VRAM. DX9 needs the accelerated 9Ex path and a readable single-sample depth surface. DX10 requires the shared-context route; feature level 10.1 or higher can also read 2×, 4× or 8× MSAA at quality level 0. DX11 can retain matching single-sample depth before a game clears it. Check the actual SR status for each game.
 
-**RHI preview.** Use a Bridge-capable RHI build and a Nexus version with a matching Bridge package. Verify the game EXE, API and bitness. Install, update or remove **Neural Rendering → NR Nexus** on that game card. Skip the separate ReShade install. Under **Display**, **DPI awareness** applies only to direct EXE launches through RHI. For DX9, try **D3D9Ex acceleration** for resource sharing. Turn it off if rendering breaks.
+**RHI installation (requires a Bridge-capable RHI build).** Use a Nexus version with a matching Bridge package. Verify the game EXE, API and bitness. Install, update or remove **Neural Rendering → NR Nexus** on that game card. Skip the separate ReShade install. Under **Display**, **DPI awareness** applies only to direct EXE launches through RHI. For DX9, try **D3D9Ex acceleration** for resource sharing. Turn it off if rendering breaks.
 
-**Manual preview.** Close the game and Carrier, back up existing files and extract the same build's **Full** and **Bridge-Nexus** ZIPs together outside the game folder. Core alone lacks the runtimes. Open PowerShell 7.1+ there. Enter the full path to the actual game EXE.
+**Manual installation.** Close the game and Carrier, back up existing files and extract the same build's **Full** and **Bridge-Nexus** ZIPs together outside the game folder. Core alone lacks the runtimes. Open PowerShell 7.1+ there. Enter the full path to the actual game EXE.
 
 ```powershell
 $game = Read-Host "Game EXE"
@@ -1069,7 +1069,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 [玩家 Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki) 是现行在线手册。本文件是其版本化发布来源。
 
-**正式版 v2.2.0。** [Bridge 与全屏模式](#zh-bridge-preview)属于尚未发布的 v2.3.0-dev.1 预览版。实验性能力及待社区实机验证的硬件在相应章节标注。[v2.1.0 原版手册](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.1.0/docs/USER_GUIDE.md)。
+**本指南适用于 v2.3.0。** [Bridge 与全屏模式](#zh-bridge-preview)要求该版本及匹配的 Bridge 包；上一版请参考 [v2.2.0 手册](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.2.0/docs/USER_GUIDE.md)。实验性能力及待社区实机验证的硬件在相应章节标注。[v2.1.0 原版手册](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.1.0/docs/USER_GUIDE.md)。
 
 从安装、选方案和比较画面开始，再按需组合最多四层 NR、独立尺寸和结果编辑。**实验性**表示有特殊条件的试用路径，**暂不支持**表示不可用组合。[最新正式版下载及版本说明](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)
 
@@ -1126,7 +1126,7 @@ RHI 2.9.7.2 或更新版本冷安装使用完整包，后续更新可复用匹�
 *0.7.0-dev.1 开发界面示例；远端版本、目录和发布说明为演示内容。下载目录与已完成文件的保存位置可分别打开。*
 
 <a id="zh-bridge-preview"></a>
-#### Bridge 与全屏模式 · v2.3.0-dev.1 预览（未发布）
+#### Bridge 与全屏模式 · v2.3.0
 
 64 位 DX11、DX12 和 Vulkan 游戏继续按上面的常规方式安装。独立 Bridge 包面向 64 位 Windows 上的 **32／64 位 DX9／9Ex、DX10／10.1、OpenGL（WGL）游戏**，以及 **32 位 DX11、DX12、Vulkan 游戏**。v2.2.0 原有的 DX11 Bridge 仍在游戏进程内运行。
 
@@ -1155,9 +1155,9 @@ Bridge 把游戏最终画面（含已绘制的 HUD）交给独立进程处理，
 
 **自动**优先 FP16，可回退到 FP32；**FP32** 只用 32 位；**关**（默认）免去额外传输和显存占用。DX9 需要 9Ex 加速路径和可读的单采样深度图。DX10 需要共用设备上下文，功能级别 10.1 及以上还支持质量级别为 0 的 2×、4×、8× MSAA。DX11 可在游戏清除单采样深度图前保留匹配数据。每款游戏以 SR 状态为准。
 
-**RHI 预览版。** 使用支持 Bridge 的 RHI 构建和带有配套 Bridge 包的 Nexus 版本。核对游戏实际 EXE、API 和位数，在同一游戏卡片的**神经渲染 → NR Nexus** 安装、更新或卸载，无需另装 ReShade。**显示**下的 **DPI awareness**（DPI 感知）仅在 RHI 直接启动该 EXE 时生效。DX9 游戏可尝试开启 **D3D9Ex acceleration**（D3D9Ex 加速）来共享资源，画面异常时关闭。
+**RHI 安装（要求 RHI 已支持 Bridge）。** 使用带有配套 Bridge 包的 Nexus 版本。核对游戏实际 EXE、API 和位数，在同一游戏卡片的**神经渲染 → NR Nexus** 安装、更新或卸载，无需另装 ReShade。**显示**下的 **DPI awareness**（DPI 感知）仅在 RHI 直接启动该 EXE 时生效。DX9 游戏可尝试开启 **D3D9Ex acceleration**（D3D9Ex 加速）来共享资源，画面异常时关闭。
 
-**手动预览版。** 退出游戏和 Carrier，备份现有文件。将同一构建的 **Full** 和 **Bridge-Nexus** 两个 ZIP 解压到游戏目录外的同一文件夹。仅有 Core 包会缺少运行库。在该文件夹打开 PowerShell 7.1 或更高版本，按提示输入实际游戏 EXE 的完整路径。
+**手动安装。** 退出游戏和 Carrier，备份现有文件。将同一构建的 **Full** 和 **Bridge-Nexus** 两个 ZIP 解压到游戏目录外的同一文件夹。仅有 Core 包会缺少运行库。在该文件夹打开 PowerShell 7.1 或更高版本，按提示输入实际游戏 EXE 的完整路径。
 
 ```powershell
 $game = Read-Host "Game EXE"
