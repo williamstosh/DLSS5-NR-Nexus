@@ -10,7 +10,7 @@ ROOT = core.PARENT + r"\Tomb Raider IV"
 # System/Game key names. Permit only these names under the test's absent root;
 # their precise placement may differ across the game's setup and save paths.
 SETTINGS = frozenset(x.casefold() for x in (
-    "Setup", "D3D", "VMode", "TFormat", "Filter", "BumpMap", "HardWare",
+    "Setup", "DD", "D3D", "DS", "VMode", "TFormat", "Filter", "BumpMap", "HardWare",
     "DisableSound", "TextLow", "BumpLow", "Window", "Volumetric", "NoFMV",
     "ControlMethod", "MusicVolume", "SFXVolume", "SoundQuality", "AutoTarget",
     "WindowX", "WindowY", *(f"Key{i}" for i in range(18))))

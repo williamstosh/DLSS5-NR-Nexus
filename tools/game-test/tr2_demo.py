@@ -84,10 +84,12 @@ def validate_new(state, values=VALUES, label="TR2"):
                 raise RuntimeError(f"{label} test registry has unexpected content: " + child)
 
 
-def restore(reg, before, active, *, root_path=ROOT, values=VALUES, label="TR2"):
+def restore(reg, before, active, *, root_path=ROOT, values=VALUES, label="TR2", expected_observed=None):
     if active():
         raise RuntimeError(f"{label} process still running; preserve all settings")
     observed = snapshot(reg, root_path, values)
+    if expected_observed is not None and observed != expected_observed:
+        raise RuntimeError(f"{label} registry differs from the reviewed recovery snapshot")
     validate_new(observed, values, label)
     for name, view in VIEWS.items():
         # HKCU\Software is usually one shared registry view. Resample before
@@ -182,7 +184,7 @@ def registry_guard(out, active, reg=None, *, root_path=ROOT, values=VALUES, labe
         try:
             observed, after = restore(reg, before, active, root_path=root_path, values=values, label=label)
         except Exception as error:
-            record(status="preserved_unexpected_content", after=snapshot(reg), error=str(error))
+            record(status="preserved_unexpected_content", after=snapshot(reg, root_path, values), error=str(error))
             raise
         record(status="restored", created=observed, after=after)
 

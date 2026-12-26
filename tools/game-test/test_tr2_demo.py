@@ -105,7 +105,7 @@ class TR4Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with tr4.registry_guard(Path(directory), lambda: False, reg):
                 reg.make(tr4.ROOT)
-                reg.make(tr4.ROOT + r"\System", [("D3D", 1, 4), ("Window", 1, 4)])
+                reg.make(tr4.ROOT + r"\System", [("DD", 0, 4), ("DS", 1, 4), ("D3D", 1, 4), ("Window", 1, 4)])
                 reg.make(tr4.ROOT + r"\Game", [("Key17", 1, 4)])
             self.assertEqual(original, reg.keys)
             reg.make(tr4.ROOT)
@@ -126,6 +126,38 @@ class TR4Tests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "unexpected content"):
             t.restore(reg, before, lambda: False, root_path=tr4.ROOT, values=tr4.VALUES, label="TR4")
         self.assertEqual(existing, reg.keys)
+
+    def test_tr4_failed_receipt_reports_the_correct_game_and_recovery_snapshot(self):
+        import tr4_game as tr4
+        import json
+        reg = FakeRegistry()
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with self.assertRaisesRegex(RuntimeError, "unexpected content"):
+                with tr4.registry_guard(out, lambda: False, reg):
+                    reg.make(t.PARENT); reg.make(tr4.ROOT)
+                    reg.make(tr4.ROOT + r"\System", [("DD", 0, 4), ("DS", 1, 4), ("Unknown", 7, 4)])
+            record = json.loads((out / "tr4-registry.json").read_text())
+            self.assertEqual(record["status"], "preserved_unexpected_content")
+            self.assertEqual(record["after"]["32"]["root"]["children"], ["System"])
+            self.assertEqual(record["after"]["32"]["children"]["System"]["values"][-1][0], "Unknown")
+            self.assertIsNone(t.snapshot(reg)["32"]["root"])
+        # Exact previously reviewed snapshot is required for delayed recovery.
+        reg.keys[tr4.ROOT + r"\System"]["values"].remove(("Unknown", 7, 4))
+        observed = t.snapshot(reg, tr4.ROOT, tr4.VALUES)
+        reg.keys[tr4.ROOT + r"\System"]["values"][0] = ("DD", 2, 4)
+        changed = copy.deepcopy(reg.keys)
+        before = {"32": {"parent_exists": False, "root": None, "children": {}},
+                  "64": {"parent_exists": False, "root": None, "children": {}}}
+        with self.assertRaisesRegex(RuntimeError, "differs from the reviewed recovery snapshot"):
+            t.restore(reg, before, lambda: False, root_path=tr4.ROOT, values=tr4.VALUES,
+                      label="TR4", expected_observed=observed)
+        self.assertEqual(reg.keys, changed)
+        reg.keys[tr4.ROOT + r"\System"]["values"][0] = ("DD", 0, 4)
+        reg.make(t.PARENT + r"\Other")
+        t.restore(reg, before, lambda: False, root_path=tr4.ROOT, values=tr4.VALUES,
+                  label="TR4", expected_observed=observed)
+        self.assertEqual(set(reg.keys), {t.PARENT, t.PARENT + r"\Other"})
 
     def test_tr4_setup_resource_roles(self):
         import tr4_game as tr4
