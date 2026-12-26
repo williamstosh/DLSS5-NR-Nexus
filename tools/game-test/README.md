@@ -151,11 +151,12 @@
 
 #### 早期图形 API
 
-[run-legacy-portable.ps1](run-legacy-portable.ps1) 仅用于核定过文件写入范围的 x86 便携样本。游戏位于项目 `tmp/cross-api/legacy/games/`，先用 `-Preflight` 检查路径、冲突与转换组件，确认不写注册表或已知文件夹后再用 `-PortableVerified`。只向 `-MutableFile` 指定的可写文件应用受保护恢复。
+[run-legacy-portable.ps1](run-legacy-portable.ps1) 仅用于核定过文件写入范围的 x86 便携样本。游戏位于项目 `tmp/cross-api/legacy/games/`，先用 `-Preflight` 检查路径、冲突与转换组件，核定外部写入及已有保护后再用 `-PortableVerified`；只有已登记的 TR2 Demo 使用专门的注册表保护。只向 `-MutableFile` 指定的可写文件应用受保护恢复。
 
 | 样本 | 源 API 与转换层 | 观察点 |
 | --- | --- | --- |
 | Cave Story 日版 | `ddraw` · dgVoodoo → DX11 | 通过 `-ExpectedCloseStatus` 单独核对已知退出码 |
+| Tomb Raider II Venice Demo 原版 | `dx2`（DirectX 5.0） · dgVoodoo → DX11/DX12 | 仅核定 SHA 的原始 TOMB2.exe：保护 HKCU 两个视图下原本不存在的游戏设置键。首启使用原版 setup 选择已确认的 dgVoodoo 硬件3D与窗口模式；未知对话保留给实机执行者。实际渲染窗、转换模块与 Carrier 单独核对，结果见 `tr2-window-history.json` 和 `tr2-registry.json` |
 | Unreal Tournament 348 Demo | `dx7` 或 `glide2` · dgVoodoo → DX11 | `-UnrealTournamentDemo` 与 `-RequireModule` 确认实际渲染器、场景及重建 |
 | Live for Speed 0.2F | `dx8` · dgVoodoo、d3d8to9 或 DXVK | `-AdapterOnly` 做单层对照。区分 9 与 `-UpgradeD3D9` 的传输方式，DXVK 分开保留冷启动和 `-DxvkCacheFrom` 复用结果 |
 

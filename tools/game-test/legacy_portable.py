@@ -208,6 +208,9 @@ def make_plan(req):
     plan = dict(request=req, source=bridge.image(exe, 32), cwd=str(out / base), hosts=[], links=records)
     if req.get("unreal_tournament_demo"):
         plan["ut348"] = ut348_profile(plan, base)
+    if exe.name.casefold() == "tomb2.exe":
+        import tr2_demo
+        plan["tr2_demo"] = tr2_demo.verify_profile(plan)
     if req["region"]:
         import hdr_region
         plan["hdr_region"] = hdr_region.prepare(ROOT, req["region"])
@@ -348,12 +351,34 @@ def unique_window(owned):
 
 
 def find_window(proc, owned, plan, out, deadline):
+    tr2_history = []
+    tr2_attempted = set()
     while proc.poll() is None and time.monotonic() < deadline:
         window = unique_window(owned)
         if window:
             details = carrier_guard.source_window_details(window)
             modules = adapter_modules(plan, desktop.modules(window))
             runner.dump(out / "startup.json", dict(window=window, details=details, modules=modules))
+            if "tr2_demo" in plan and details.get("available") and details["dialog"]:
+                import tr2_demo
+                controls = tr2_demo.setup_controls(window)
+                action = tr2_demo.dialog_action(window["title"], controls)
+                evidence = dict(window=window, controls=controls, action=action, modules=modules)
+                if not tr2_history or evidence != tr2_history[-1]["evidence"]:
+                    tr2_history.append(dict(time=runner.stamp(), evidence=evidence))
+                    runner.dump(out / "tr2-window-history.json", tr2_history)
+                if action == "original_cd_required":
+                    raise RuntimeError("Original Tomb Raider II demo requests its CD; no retry or patch")
+                attempt = (window["hwnd"], action)
+                if action in ("graphics_setup", "demo_notice") and attempt not in tr2_attempted:
+                    tr2_attempted.add(attempt)
+                    try:
+                        tr2_demo.configure_dialog(window, action)
+                        tr2_history[-1]["configuration"] = "confirmed"
+                    except (RuntimeError, OSError) as error:
+                        # Leave the original configuration dialog for the owner.
+                        tr2_history[-1]["configuration"] = str(error)
+                    runner.dump(out / "tr2-window-history.json", tr2_history)
             if details.get("available") and not details["dialog"] and not modules["missing"] and modules["renderer"]:
                 return window
         time.sleep(.25)
@@ -649,6 +674,10 @@ def run(req):
         cfg = setup(plan, out, stack)
         if req["stage_only"]:
             return
+        if "tr2_demo" in plan:
+            import tr2_demo
+            stack.enter_context(tr2_demo.registry_guard(
+                out, lambda: bool(runner.query_processes("Name='TOMB2.EXE' OR Name='nexus-carrier.exe'"))))
         region = None
         if req["region"]:
             source = dict(plan["source"], path=str(Path(plan["cwd"]) / Path(plan["source"]["path"]).name))

@@ -1,0 +1,115 @@
+import copy
+import tempfile
+import unittest
+from pathlib import Path
+import tr2_demo as t
+
+class FakeRegistry:
+    def __init__(self):
+        # Alias 32 and 64 in the same dict, like HKCU\Software.
+        self.keys={}
+    def make(self,path,values=()):
+        self.keys[path]={"values":list(values),"children":[]}
+        if "\\" in path:
+            parent, child=path.rsplit("\\",1)
+            if parent in self.keys:
+                self.keys[parent]["children"].append(child)
+    def read(self,path,view):
+        return copy.deepcopy(self.keys.get(path))
+    def delete_matching_value(self,path,view,expected):
+        self.keys[path]["values"].remove(expected)
+    def delete_empty(self,path,view):
+        data=self.keys[path]
+        assert not data["values"] and not data["children"]
+        del self.keys[path]
+        parent,child=path.rsplit("\\",1)
+        if parent in self.keys:self.keys[parent]["children"].remove(child)
+
+class RegistryTests(unittest.TestCase):
+    def test_generated_settings_only(self):
+        reg=FakeRegistry()
+        before=t.snapshot(reg)
+        reg.make(t.PARENT)
+        reg.make(t.ROOT)
+        reg.make(t.ROOT+"\\System",[("RenderMode",1,4),("ZBuffer",1,4)])
+        reg.make(t.ROOT+"\\Game",[("Layout",b"x",3)])
+        observed,after=t.restore(reg,before,lambda:False)
+        self.assertFalse(reg.keys)
+        self.assertIsNotNone(observed["32"]["root"])
+        self.assertIsNone(after["32"]["root"])
+        self.assertIsNone(after["64"]["root"])
+
+    def test_existing_other_game_unchanged(self):
+        reg=FakeRegistry();reg.make(t.PARENT);reg.make(t.PARENT+"\\Other")
+        before=t.snapshot(reg)
+        reg.make(t.ROOT);reg.make(t.ROOT+"\\Game",[("Layout",b"x",3)])
+        t.restore(reg,before,lambda:False)
+        self.assertEqual(set(reg.keys),{t.PARENT,t.PARENT+"\\Other"})
+
+    def test_unknown_value_preserved(self):
+        reg=FakeRegistry();before=t.snapshot(reg);reg.make(t.PARENT);reg.make(t.ROOT)
+        reg.make(t.ROOT+"\\System",[("OtherValue",123,4)])
+        snapshot=copy.deepcopy(reg.keys)
+        with self.assertRaisesRegex(RuntimeError,"unexpected content"):
+            t.restore(reg,before,lambda:False)
+        self.assertEqual(reg.keys,snapshot)
+
+    def test_active_process_preserves_all(self):
+        reg=FakeRegistry();before=t.snapshot(reg);reg.make(t.PARENT);reg.make(t.ROOT)
+        with self.assertRaisesRegex(RuntimeError,"still running"):
+            t.restore(reg,before,lambda:True)
+        self.assertIn(t.ROOT,reg.keys)
+
+    def test_existing_TR2_settings_stop(self):
+        reg=FakeRegistry();reg.make(t.PARENT);reg.make(t.ROOT)
+        snapshot=copy.deepcopy(reg.keys)
+        with tempfile.TemporaryDirectory() as out:
+            with self.assertRaisesRegex(RuntimeError,"Existing TR2"):
+                with t.registry_guard(Path(out),lambda:False,reg): self.fail("must not launch")
+        self.assertEqual(reg.keys,snapshot)
+
+    def test_exact_reviewed_image(self):
+        plan={"source":{"sha256":t.EXE_SHA256},
+              "request":{"legacy":"dx2","adapter":"dgVoodoo","api":"dx11"}}
+        self.assertEqual(t.verify_profile(plan)["registry"],t.ROOT)
+        plan["source"]["sha256"]="wrong"
+        with self.assertRaises(ValueError): t.verify_profile(plan)
+
+class SetupTests(unittest.TestCase):
+    def controls(self):
+        return [{"id": id, "kind": kind, "text": text, "enabled": enabled}
+                for id, kind, text, enabled in (
+                    (1047, "Button", "&Hardware 3D Acceleration", True),
+                    (1031, "Button", "&Windowed", True),
+                    (1025, "ComboBox", "dgVoodoo Virtual 3D Accelerated Card", True),
+                    (1, "Button", "OK", True))]
+    def test_confirmed_hardware_card(self):
+        rows=self.controls()
+        self.assertEqual(t.dialog_action("Setup", rows),"graphics_setup")
+        rows[2]["text"]="Primary Display Driver"
+        self.assertEqual(t.dialog_action("Setup", rows),"manual_setup")
+    def test_disabled_or_ambiguous_hardware(self):
+        rows=self.controls()
+        rows[0]["enabled"]=False
+        self.assertEqual(t.dialog_action("Setup", rows),"manual_setup")
+        rows=self.controls()
+        rows.append(rows[0].copy())
+        self.assertEqual(t.dialog_action("Setup",rows),"manual_setup")
+    def test_original_demo_notice_and_cd(self):
+        ok={"id":1,"kind":"Button","text":"OK","enabled":True}
+        image={"id":1096,"kind":"Dude:TombRaiderII:DWWndClass","text":"","enabled":True}
+        self.assertEqual(t.dialog_action("Tomb Raider II Demo",[ok,image]),"demo_notice")
+        self.assertEqual(t.dialog_action("Tomb Raider II Demo",[ok]),"manual_setup")
+        self.assertEqual(t.dialog_action("Tomb Raider II",
+          [{"id":65535,"kind":"Static","text":"Please insert the Tomb Raider 2 CD","enabled":True}]),
+          "original_cd_required")
+    def test_new_unknown_value_keeps_original_state(self):
+        reg=FakeRegistry()
+        before=t.snapshot(reg)
+        reg.make(t.PARENT);reg.make(t.ROOT);reg.make(t.ROOT+r"\System",[("ZBuffer",1,4),("UserDifferent",2,4)])
+        state=copy.deepcopy(reg.keys)
+        with self.assertRaises(RuntimeError):t.restore(reg,before,lambda:False)
+        self.assertEqual(state,reg.keys)
+
+if __name__ == "__main__":
+    unittest.main()
