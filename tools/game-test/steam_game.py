@@ -1538,6 +1538,43 @@ class SteamSession(runner.Session):
             with prompt.open("xb") as output:
                 crop.save(output, "PNG")
         word = self.read_client_ocr(prompt)
+        if (name == "choices" and not word["fallback"] and word["language"].casefold() == "en-us"
+                and len(word["lines"]) == 1 and len(word["lines"][0]["words"]) == 1):
+            # The animated selection stripe can hide one label from OCR even
+            # though it remains legible in the original image. Isolate only
+            # the omitted row on this same frame, not a new observation.
+            observed = word["lines"][0]["words"][0]
+            label = observed["text"].casefold()
+            if label in ("yes", "no") and word["text"].strip().casefold() == word["lines"][0]["text"].casefold() == label:
+                index = int(label == "no")
+                w, h = crop.size
+                if (0 <= observed["x"] < observed["x"] + observed["width"] <= w
+                        and index * h / 2 <= observed["y"] < observed["y"] + observed["height"] <= (index + 1) * h / 2):
+                    missing = 1 - index
+                    # Exclude the horizontal separators at the text row edges.
+                    top, bottom = round(h * (missing / 2 + .04)), round(h * ((missing + 1) / 2 - .04))
+                    row = ImageOps.autocontrast(crop.crop((0, top, w, bottom)))
+                    margin = round(h * .07)
+                    isolated = work / (path.stem + "-choices-row.png")
+                    with isolated.open("xb") as output:
+                        ImageOps.expand(row, margin).save(output, "PNG")
+                    retry = self.read_client_ocr(isolated)
+                    expected = ("yes", "no")[missing]
+                    self.event("jc2_choice_row", source=path.name, observed=label, expected=expected,
+                               text=retry["text"][:64])
+                    if (not retry["fallback"] and retry["language"].casefold() == "en-us"
+                            and retry["text"].strip().casefold() == expected and len(retry["lines"]) == 1
+                            and retry["lines"][0]["text"].casefold() == expected
+                            and len(retry["lines"][0]["words"]) == 1):
+                        recovered = dict(retry["lines"][0]["words"][0])
+                        recovered["x"] -= margin
+                        recovered["y"] += top - margin
+                        if (recovered["text"].casefold() == expected
+                                and 0 <= recovered["x"] < recovered["x"] + recovered["width"] <= w
+                                and top <= recovered["y"] < recovered["y"] + recovered["height"] <= bottom):
+                            rows = [word["lines"][0]]
+                            rows.insert(missing, dict(text=recovered["text"], words=[recovered]))
+                            word = dict(word, text=" ".join(item["text"] for item in rows), lines=rows)
         # A moving beam can touch the prompt boundary. Never strip punctuation
         # to authorize input: require a fresh, complete reading of the strokes.
         prompt_edge = name == "word" and re.fullmatch(r"start[,.)]", word["text"].casefold())

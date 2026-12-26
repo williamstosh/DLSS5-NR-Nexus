@@ -3062,6 +3062,55 @@ class CarrierTests(unittest.TestCase):
             self.assertEqual(crop.getpixel((20, 30)), 255)
             self.assertEqual(crop.getpixel((1, 1)), 0)
 
+    def test_jc2_omitted_choice_is_read_from_its_own_row_in_the_same_frame(self):
+        from PIL import Image, ImageDraw
+        session = self.jc2_session()
+        size = (1280, 720)
+        screen = self.jc2_screen("ATTENTION", "Are you sure you want to exit the game?", "Yes", "Select")
+
+        def word(label, x, y):
+            return dict(text=label, language="en-US", fallback=False,
+                        lines=[dict(text=label, words=[dict(text=label, x=x, y=y, width=26, height=14)])])
+
+        # In the real omitted-label case OCR sees Yes, though No is highlighted.
+        # Exercise both choices, preserving their coordinates in the shared crop.
+        for selected, single, reread in (("no", word("Yes", 7, 7), word("No", 11, 10)),
+                                         ("yes", word("No", 7, 38), word("Yes", 11, 9))):
+            path = self.out / (selected + ".png")
+            frame = Image.new("RGB", size, (105, 24, 26))
+            draw = ImageDraw.Draw(frame)
+            y = 404 if selected == "yes" else 435
+            draw.rectangle((257, y - 12, 350, y + 12), fill=(119, 133, 145))
+            draw.polygon([(181, y - 7), (193, y), (181, y + 7)], fill="white")
+            frame.save(path)
+            session.read_client_ocr = Mock(side_effect=[single, reread])
+            self.assertEqual(steam_game.just_cause_selection(path, screen, size, session.just_cause_region),
+                             selected)
+            self.assertEqual(session.read_client_ocr.call_count, 2)
+            self.assertEqual(session.read_client_ocr.call_args.args[0].name, selected + "-choices-row.png")
+
+    def test_jc2_omitted_choice_does_not_use_conflicting_or_out_of_row_ocr(self):
+        from PIL import Image
+        session = self.jc2_session()
+        size = (1280, 720)
+
+        def word(label, y):
+            return dict(text=label, language="en-US", fallback=False,
+                        lines=[dict(text=label, words=[dict(text=label, x=7, y=y, width=26, height=14)])])
+
+        for index, (first, second, count) in enumerate((
+                (word("Yes", 7), word("Yes", 10), 2),
+                (word("Yes", 7), word("No", 0), 2),
+                (word("Yes", 7), word("No", 10) | dict(fallback=True), 2),
+                (word("Yes", 38), word("No", 10), 1),
+                (word("Cancel", 7), word("No", 10), 1))):
+            path = self.out / f"unverified-{index}.png"
+            Image.new("RGB", size, (70, 82, 90)).save(path)
+            session.read_client_ocr = Mock(side_effect=[first, second])
+            result, _ = session.just_cause_region(path, size, "choices")
+            self.assertEqual(result, first)
+            self.assertEqual(session.read_client_ocr.call_count, count)
+
     def test_jc2_partial_confirmation_needs_both_exact_local_labels(self):
         path, size = self.base / "must-not-open.png", (1280, 720)
         question = "Are you sure you want to exit the game?"
