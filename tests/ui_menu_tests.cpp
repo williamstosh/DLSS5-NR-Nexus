@@ -2397,9 +2397,14 @@ int main() {
       ImGui::NewFrame();
       ImGui::SetNextWindowPos(ImVec2(0.f, 0.f));
       ImGui::SetNextWindowSize(ImVec2(panel_width, panel_height));
+      // The Carrier fixture stands in for the production themed child; its host window is otherwise dark.
+      if (carrier_panel) {
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ui::GetTheme(runtime::ui_theme_choice.load()).bg_window);
+      }
       ImGui::Begin("NR Nexus menu fixture", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar
           | ((independent_hud_fixture || synthetic_monitor_standalone)
               ? ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav : 0));
+      if (carrier_panel) ImGui::PopStyleColor();
       auto& context = *ImGui::GetCurrentContext();
       const ImGuiStyle style_before = ImGui::GetStyle();
       const int color_depth = context.ColorStack.Size;
