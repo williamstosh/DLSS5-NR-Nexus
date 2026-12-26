@@ -96,6 +96,91 @@ $hash
         self.assertEqual(json.loads(data), {"schema": "nr-nexus-bridge-hot/1", "seconds": 10,
                                             "hot_settings": ["1:NRUnifiedDLSSSR=1"]})
 
+    def test_protected_capture_hot_hash_is_scoped_to_the_spawned_child(self):
+        # Execute the real environment wrapper with an actual Python child;
+        # only the game/window/collector calls in the Python tests are mocked.
+        script = r"""
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$path = Join-Path $PWD.Path 'tools/game-test/bridge_deploy.ps1'
+$errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
+if ($errors.Count) { throw $errors[0] }
+$fn = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                          $n.Name -eq 'Invoke-WithBridgeHotHash'}, $false)
+. ([scriptblock]::Create($fn.Extent.Text))
+$variable = 'Env:NR_NEXUS_BRIDGE_HOT_SHA256'
+$probe = @"
+import os
+import sys
+import unittest
+
+key = "NR_NEXUS_BRIDGE_HOT_SHA256"
+mode = sys.argv[1]
+expected = sys.argv[2] if len(sys.argv) > 2 else None
+assert (key in os.environ) == (expected is not None), repr(os.environ.get(key))
+assert os.environ.get(key) == expected
+sys.path.insert(0, os.path.join(os.getcwd(), "tools", "game-test"))
+if mode == "capture":
+    from test_carrier_capture import CaptureTests
+    if expected is None:
+        tests = ["test_runner_uses_actual_announced_child_and_reports_missing_reflex_samples"]
+    else:
+        tests = ["test_protected_hot_runner_keeps_ten_seconds_and_reflex_with_sealed_plan",
+                 "test_protected_hot_rejects_missing_or_changed_plan_even_with_well_formed_schedule"]
+    result = unittest.TextTestRunner().run(unittest.TestSuite(map(CaptureTests, tests)))
+    sys.exit(not result.wasSuccessful())
+if mode == "status":
+    sys.exit(17)
+"@
+$env:NR_NEXUS_BRIDGE_HOT_SHA256 = $null
+$hotHash = if ($false) { 'no requested plan' }
+Invoke-WithBridgeHotHash $hotHash {
+    & $env:HOT_TEST_PYTHON -B -E -c $probe capture
+    if ($LASTEXITCODE) { throw 'read-only capture failed' }
+}
+if (Test-Path -LiteralPath $variable) { throw 'Absent parent variable was not restored' }
+
+$env:NR_NEXUS_BRIDGE_HOT_SHA256 = 'original-value'
+Invoke-WithBridgeHotHash $hotHash {
+    & $env:HOT_TEST_PYTHON -B -E -c $probe status
+}
+if ($LASTEXITCODE -ne 17) { throw 'Runner exit code was lost' }
+if ($env:NR_NEXUS_BRIDGE_HOT_SHA256 -cne 'original-value') { throw 'Parent value was not restored' }
+
+$hash = 'a' * 64
+try {
+    Invoke-WithBridgeHotHash $hash {
+        & $env:HOT_TEST_PYTHON -B -E -c $probe capture $hash
+        if ($LASTEXITCODE) { throw 'hot capture authorization test failed' }
+        throw 'synthetic runner failure'
+    }
+} catch {
+    if ($_.Exception.Message -cne 'synthetic runner failure') { throw }
+}
+if ($env:NR_NEXUS_BRIDGE_HOT_SHA256 -cne 'original-value') { throw 'Failed runner did not restore parent value' }
+
+# PowerShell 7.5+ also distinguishes an intentionally empty parent value.
+$env:NR_NEXUS_BRIDGE_HOT_SHA256 = ''
+$hadEmpty = Test-Path -LiteralPath $variable
+Invoke-WithBridgeHotHash $hotHash {
+    & $env:HOT_TEST_PYTHON -B -E -c $probe status
+}
+if ((Test-Path -LiteralPath $variable) -ne $hadEmpty -or ($hadEmpty -and $env:NR_NEXUS_BRIDGE_HOT_SHA256 -cne '')) {
+    throw 'Empty parent state was not restored'
+}
+$env:NR_NEXUS_BRIDGE_HOT_SHA256 = $null
+Invoke-WithBridgeHotHash $hash {
+    & $env:HOT_TEST_PYTHON -B -E -c $probe status $hash
+}
+if (Test-Path -LiteralPath $variable) { throw 'Hot capture left an authorization in the parent' }
+"""
+        env = os.environ | {key: str(self.root) for key in ("TEMP", "TMP", "TMPDIR")}
+        env["HOT_TEST_PYTHON"] = sys.executable
+        run = subprocess.run(runner.PS + [script], cwd=Path(deploy.__file__).resolve().parents[2],
+                             env=env, capture_output=True, timeout=45)
+        self.assertEqual(run.returncode, 0, run.stderr.decode(errors="replace"))
+
     def test_carrier_capture_budget_is_checked_before_payload(self):
         from static_capture import CARRIER_CAPTURE_MIN_HOLD, CARRIER_CAPTURE_MIN_REMAINING
 

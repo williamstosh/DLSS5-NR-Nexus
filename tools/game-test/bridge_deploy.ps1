@@ -423,6 +423,26 @@ function Write-BridgeHotSettings([string]$Directory) {
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
 }
 
+function Invoke-WithBridgeHotHash([string]$HotHash, [scriptblock]$Action) {
+    $previous = Get-Item -LiteralPath 'Env:NR_NEXUS_BRIDGE_HOT_SHA256' -ErrorAction SilentlyContinue
+    try {
+        # PowerShell 7.5+ passes an empty string to the child as a present
+        # variable, which the collector treats as an attempted hot capture.
+        if ($HotHash) {
+            $env:NR_NEXUS_BRIDGE_HOT_SHA256 = $HotHash
+        } else {
+            $env:NR_NEXUS_BRIDGE_HOT_SHA256 = $null
+        }
+        & $Action
+    } finally {
+        if ($null -eq $previous) {
+            $env:NR_NEXUS_BRIDGE_HOT_SHA256 = $null
+        } else {
+            $env:NR_NEXUS_BRIDGE_HOT_SHA256 = $previous.Value
+        }
+    }
+}
+
 function Invoke-BridgeCaptureAnalysis([string]$Directory, [int]$RunnerCode) {
     . (Join-Path $PSScriptRoot 'resolve-python.ps1')
     $previous = @($env:TEMP, $env:TMP, $env:TMPDIR)
@@ -544,13 +564,12 @@ try {
     if ($HdrRegionDll) { $options.HdrRegionDll = $HdrRegionDll }
     if ($CaptureSeconds) { $options.CaptureSeconds = $CaptureSeconds }
     $runnerCode = -1
-    $previousHotHash = $env:NR_NEXUS_BRIDGE_HOT_SHA256
     try {
-        $env:NR_NEXUS_BRIDGE_HOT_SHA256 = $hotHash
-        & (Join-Path $PSScriptRoot 'run-steam-game.ps1') @options -CandidateDirectory $build -Preflight:$Preflight
+        Invoke-WithBridgeHotHash $hotHash {
+            & (Join-Path $PSScriptRoot 'run-steam-game.ps1') @options -CandidateDirectory $build -Preflight:$Preflight
+        }
         $runnerCode = $LASTEXITCODE
     } finally {
-        $env:NR_NEXUS_BRIDGE_HOT_SHA256 = $previousHotHash
         # Capture completion can precede a failed shutdown. Reduce any completed
         # measurements after the protected runner returns, keeping the exit status.
         if (-not $Preflight -and $CaptureScript -and (Test-Path -LiteralPath $journal -PathType Leaf)) {
