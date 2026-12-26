@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "bridge/carrier_latency.hpp"
 #include "temporal_fg_api.hpp"
 #include "temporal/dev_xefg_stage_timing.hpp"
 #include "temporal/native_sl_hdr_transport.hpp"
@@ -372,6 +373,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   backend::VideoExtent video_input, video_output;
   ComPtr<IDXGISwapChain4> swapchain;
   ComPtr<IDXGISwapChain2> application_latency_chain;
+  bridge::ResolveCarrierLatency carrier_latency = nullptr;
   backend::XeFGHandoffDx12 xefg_handoff;
   backend::XeFGSelectBaseWithFlagsDx12 xefg_select_base_with_flags = nullptr;
   backend::standalone_xefg_output::ResizeBuffersRouteDx12 xefg_resize_buffers;
@@ -555,6 +557,16 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       if (require_nvidia_vfg && !nvidia_vfg_output) return;
       if (nvidia_vfg_output && functions.present == nullptr) return;
       application_latency_chain = backend::TakeXeFGApplicationLatencyChain(swapchain.Get());
+      UINT carrier_latency_size = sizeof(carrier_latency);
+      if (FAILED(swapchain->GetPrivateData(bridge::XEFG_CARRIER_LATENCY_RESOLVER_DXGI,
+                                          &carrier_latency_size, &carrier_latency))
+          || carrier_latency_size != sizeof(carrier_latency)) {
+        carrier_latency = nullptr;
+      } else {
+        // The stable frontend owns this callback. A later owner must not
+        // rediscover a resolver attached to its retained physical chain.
+        if (FAILED(swapchain->SetPrivateData(bridge::XEFG_CARRIER_LATENCY_RESOLVER_DXGI, 0, nullptr))) return;
+      }
       UINT route_size = sizeof(xefg_handoff);
       if (FAILED(swapchain->GetPrivateData(backend::XEFG_SELECT_BASE_DXGI, &route_size, &xefg_handoff))
           || route_size != sizeof(xefg_handoff)) {
@@ -2069,6 +2081,9 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
   HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override { return swapchain->SetPrivateData(name, size, data); }
   HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID name, const IUnknown* value) override { return swapchain->SetPrivateDataInterface(name, value); }
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override {
+    if (name == bridge::CARRIER_LATENCY_OWNER_DXGI && carrier_latency != nullptr) {
+      return backend::ReadVideoProperty(size, data, carrier_latency(window_owner, nullptr));
+    }
     if (name == backend::HDR_METADATA_OUTPUT_DXGI) {
       std::shared_lock lock(present_mutex, std::try_to_lock);
       if (!lock) return DXGI_ERROR_WAS_STILL_DRAWING;
@@ -2283,17 +2298,33 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     }
     return result;
   }
+  uint64_t ResolveCarrierLatency(ComPtr<IDXGISwapChain2>* target) const noexcept {
+    return (carrier_latency != nullptr ? carrier_latency(window_owner, target->GetAddressOf())
+                                       : bridge::CARRIER_PHYSICAL_LATENCY);
+  }
   HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT value) override {
+    ComPtr<IDXGISwapChain2> current;
+    if (ResolveCarrierLatency(&current) != bridge::CARRIER_PHYSICAL_LATENCY) {
+      return (current != nullptr ? current->SetMaximumFrameLatency(value) : DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
+    }
     if (application_latency_chain == nullptr) return swapchain->SetMaximumFrameLatency(value);
     if (application_waitable_flag == 0) return DXGI_ERROR_INVALID_CALL;
     return application_latency_chain->SetMaximumFrameLatency(value);
   }
   HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT* value) override {
+    ComPtr<IDXGISwapChain2> current;
+    if (ResolveCarrierLatency(&current) != bridge::CARRIER_PHYSICAL_LATENCY) {
+      return (current != nullptr ? current->GetMaximumFrameLatency(value) : DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
+    }
     if (application_latency_chain == nullptr) return swapchain->GetMaximumFrameLatency(value);
     if (application_waitable_flag == 0) return DXGI_ERROR_INVALID_CALL;
     return application_latency_chain->GetMaximumFrameLatency(value);
   }
   HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override {
+    ComPtr<IDXGISwapChain2> current;
+    if (ResolveCarrierLatency(&current) != bridge::CARRIER_PHYSICAL_LATENCY) {
+      return (current != nullptr ? current->GetFrameLatencyWaitableObject() : nullptr);
+    }
     if (application_latency_chain == nullptr) return swapchain->GetFrameLatencyWaitableObject();
     if (application_waitable_flag == 0) return nullptr;
     return application_latency_chain->GetFrameLatencyWaitableObject();

@@ -23,6 +23,7 @@
 
 #define NR_NEXUS_CARRIER_HOST 1
 #include "../temporal/presentmon_writer.hpp"
+#include "carrier_latency.hpp"
 #include "color.hpp"
 #include "depth_delivery.hpp"
 #include "depth_import.hpp"
@@ -300,7 +301,18 @@ int Run(Session* session) {
   ComPtr<IDXGISwapChain3> chain;
   OwnedHandle pacing;
   OutputQueueLimit queue_limit;
+  CarrierLatencyBinding latency_binding;
   UINT requested_limit = 1;
+  bool can_present = false;
+  const auto refresh_pacing = [&](bool reset = false) {
+    if (!latency_binding.Rebind(ReadCarrierLatencyOwner(chain.Get()), reset)) return false;
+    queue_limit = {};
+    const auto handle = (latency_binding.UsesWaitable() ? chain->GetFrameLatencyWaitableObject() : nullptr);
+    pacing.reset(handle == INVALID_HANDLE_VALUE ? nullptr : handle);
+    identity.carrier_queue_limit = pacing ? queue_limit.Apply(chain.Get(), requested_limit) : 0;
+    can_present = !pacing;
+    return true;
+  };
   HdrDelivery hdr_delivery;
   DirectWriter direct_writer;
   auto open_output = [&]() -> HRESULT {
@@ -309,10 +321,7 @@ int Run(Session* session) {
     if (FAILED(result) || FAILED(result = created.As(&chain))) return result;
     factory->MakeWindowAssociation(display.Window(), DXGI_MWA_NO_ALT_ENTER);
     if (FAILED(result = SetCarrierColor(chain.Get(), route.color))) return result;
-    queue_limit = {};
-    const auto handle = chain->GetFrameLatencyWaitableObject();
-    pacing.reset(handle == INVALID_HANDLE_VALUE ? nullptr : handle);
-    identity.carrier_queue_limit = pacing ? queue_limit.Apply(chain.Get(), requested_limit) : 0;
+    refresh_pacing(true);
     return S_OK;
   };
   if (FAILED(hr = open_output())) return fail(chain ? Status::COLOR_UNSUPPORTED : Status::OUTPUT_FAILED, hr);
@@ -364,11 +373,13 @@ int Run(Session* session) {
   const auto query_output = std::bit_cast<QueryOutput>(GetProcAddress(addon_hold.get(), "NexusQueryCarrierOutputV1"));
   const auto query_limit = std::bit_cast<QueryQueueLimit>(GetProcAddress(addon_hold.get(), "NexusQueryCarrierQueueLimitV1"));
   const auto update_limit = [&]() {
-    if (!query_limit || !pacing) return;
+    if (!query_limit) return;
     const auto value = query_limit();
     if (value != 1 && value != 2) return;
     requested_limit = value;
-    identity.carrier_queue_limit = queue_limit.Apply(chain.Get(), requested_limit);
+    if (pacing) {
+      identity.carrier_queue_limit = queue_limit.Apply(chain.Get(), requested_limit);
+    }
   };
   update_limit();
   const auto begin_output = std::bit_cast<BeginOutput>(GetProcAddress(addon_hold.get(), "NexusBeginCarrierOutputV1"));
@@ -420,7 +431,6 @@ int Run(Session* session) {
   PresentedImage last_present;
   OutputReveal reveal;
   uint32_t retained = SLOT_COUNT;
-  bool can_present = !pacing;
   session->Report(Status::RUNNING);
 
   auto release_import = [&](uint32_t index, uint64_t completed) {
@@ -506,6 +516,15 @@ int Run(Session* session) {
     const auto completed = copied->GetCompletedValue();
     if (completed == UINT64_MAX) return fail(Status::DEVICE_LOST, device->GetDeviceRemovedReason());
     collect(completed);
+    // A retained SDK owner can change on the preceding Present without a
+    // physical swapchain rebuild. Refresh the application capacity before
+    // claiming a new source or consuming any previously cached permit.
+    const bool latency_changed = refresh_pacing();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (latency_changed) pacing_ready_qpc = 0;
+#else
+    (void)latency_changed;
+#endif
     // A borderless game can change only its client area or output monitor.
     // Give the temporal owner the original logical input again so it can
     // recompute the physical SR/HDR extent without reallocating the IPC ring.
@@ -563,7 +582,12 @@ int Run(Session* session) {
           return fail(Status::OUTPUT_FAILED, hr);
         }
         if (FAILED(hr = SetCarrierColor(chain.Get(), route.color))) return fail(Status::COLOR_UNSUPPORTED, hr);
-        identity.carrier_queue_limit = pacing ? queue_limit.Apply(chain.Get(), requested_limit, true) : 0;
+        if (latency_binding.owner != CARRIER_PHYSICAL_LATENCY
+            || ReadCarrierLatencyOwner(chain.Get()) != CARRIER_PHYSICAL_LATENCY) {
+          refresh_pacing(true);
+        } else {
+          identity.carrier_queue_limit = pacing ? queue_limit.Apply(chain.Get(), requested_limit, true) : 0;
+        }
         last_present.sequence = 0;
       }
       hdr_delivery = {};

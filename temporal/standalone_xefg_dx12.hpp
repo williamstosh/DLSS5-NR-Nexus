@@ -1269,7 +1269,8 @@ class Window {
   bool UsesNexusSoftwareOutput() const noexcept {
     return StagedPresenter() != nullptr && output_timing_->UsesNexusSoftwarePacing();
   }
-  bool CanResizeNativeInPlace() const noexcept { return UsesNativeOutput() && RelayPresenter() == nullptr; }
+  bool UsesDirectNativePacing() const noexcept { return UsesNativeOutput() && RelayPresenter() == nullptr; }
+  bool CanResizeNativeInPlace() const noexcept { return UsesDirectNativePacing(); }
   bool HasPendingRelayOutput() const noexcept {
     std::shared_lock lock(mutex_);
     const auto* relay = RelayPresenter();

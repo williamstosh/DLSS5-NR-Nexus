@@ -7,6 +7,7 @@
 #include <cstdlib>
 
 #include "../../bridge/carrier_environment.hpp"
+#include "../../bridge/carrier_latency.hpp"
 #include "../../bridge/display.hpp"
 #include "../../bridge/dx9.hpp"
 #include "../../bridge/dx10.hpp"
@@ -139,6 +140,14 @@ void CheckOutputChanges() {
   struct Chain {
     UINT value = 1, writes = 0;
     bool writable = true, readable = true;
+    uint64_t owner = bridge::CARRIER_PHYSICAL_LATENCY;
+    bool valid_owner = true;
+    HRESULT GetPrivateData(REFGUID name, UINT* size, void* data) {
+      if (name != bridge::CARRIER_LATENCY_OWNER_DXGI || !valid_owner) return E_NOINTERFACE;
+      if (*size != sizeof(owner)) return E_INVALIDARG;
+      std::memcpy(data, &owner, sizeof(owner));
+      return S_OK;
+    }
     HRESULT SetMaximumFrameLatency(UINT limit) {
       ++writes;
       if (!writable) return E_ACCESSDENIED;
@@ -151,6 +160,21 @@ void CheckOutputChanges() {
       return S_OK;
     }
   } queue;
+  bridge::CarrierLatencyBinding binding;
+  Check(binding.Rebind(bridge::CARRIER_PHYSICAL_LATENCY) && binding.UsesWaitable()
+            && !binding.Rebind(bridge::CARRIER_PHYSICAL_LATENCY), "bind ordinary application capacity only once");
+  queue.owner = 1;
+  Check(binding.Rebind(bridge::ReadCarrierLatencyOwner(&queue)) && binding.UsesWaitable()
+            && !binding.Rebind(bridge::ReadCarrierLatencyOwner(&queue)), "direct SDK application capacity owns a separate generation");
+  queue.owner = bridge::CARRIER_LATENCY_HANDOFF;
+  Check(binding.Rebind(bridge::ReadCarrierLatencyOwner(&queue)) && !binding.UsesWaitable()
+            && !binding.Rebind(bridge::CARRIER_LATENCY_HANDOFF), "handoff must not reserve the previous application's waitable");
+  queue.owner = 2;
+  Check(binding.Rebind(bridge::ReadCarrierLatencyOwner(&queue)) && binding.UsesWaitable() && binding.Rebind(2, true),
+        "fresh SDK generations and resize replace admission");
+  queue.valid_owner = false;
+  Check(binding.Rebind(bridge::ReadCarrierLatencyOwner(&queue)) && binding.UsesWaitable()
+            && binding.owner == bridge::CARRIER_PHYSICAL_LATENCY, "an ordinary output has no SDK routing property");
   bridge::OutputQueueLimit limit;
   Check(!limit.Apply(&queue, 3) && !queue.writes, "refuse an unsupported queue depth");
   Check(limit.Apply(&queue, 1) == 1 && limit.Apply(&queue, 2) == 2 && limit.Apply(&queue, 2) == 2

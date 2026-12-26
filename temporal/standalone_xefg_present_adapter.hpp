@@ -20,6 +20,7 @@
 #include "standalone_xefg_dx12.hpp"
 #include "standalone_xefg_dynamic_environment.hpp"
 #include "../adapter_identity.hpp"
+#include "../bridge/carrier_latency.hpp"
 #include "../fg_native_reflex.hpp"
 #include "../temporal_backend_api.hpp"
 #include "../temporal_depth_policy.hpp"
@@ -241,6 +242,7 @@ struct Owner {
   fg::input::Lease reflex_input;
   fg::native_reflex::FrameIds reflex_ids;
   uint64_t next_sequence = 1;
+  uint64_t carrier_latency_generation = 1;
   bool pending = false;
   std::optional<DeferredFrame> deferred;
   std::optional<HRESULT> prepare_failure;
@@ -490,6 +492,28 @@ inline IDXGISwapChain4* OutputControl(void* context) noexcept {
   auto& owner = *static_cast<Owner*>(context);
   std::shared_lock lock(owner.mutex);
   return (owner.window != nullptr ? owner.window->OutputControl() : nullptr);
+}
+
+inline uint64_t CarrierLatency(void* context, IDXGISwapChain2** application) noexcept {
+  if (application != nullptr) *application = nullptr;
+  if (context == nullptr) return bridge::CARRIER_PHYSICAL_LATENCY;
+  auto& owner = *static_cast<Owner*>(context);
+  std::shared_lock lock(owner.mutex);
+  if (const auto* handoff = owner.handoff.get(); handoff != nullptr && handoff->base_active) {
+    // The next Present may give the physical writer to a completed SDK
+    // receiver. Do not consume the previous owner's capacity in that case.
+    if (handoff->worker.joinable() || (handoff->ready.load(std::memory_order_acquire) && handoff->result >= 0)) {
+      return bridge::CARRIER_LATENCY_HANDOFF;
+    }
+    return bridge::CARRIER_PHYSICAL_LATENCY;
+  }
+  if (owner.window == nullptr || !owner.window->UsesDirectNativePacing()) return bridge::CARRIER_PHYSICAL_LATENCY;
+  if (application != nullptr) {
+    if (auto* chain = owner.window->SwapChain(); chain != nullptr) {
+      chain->QueryInterface(IID_PPV_ARGS(application));
+    }
+  }
+  return owner.carrier_latency_generation;
 }
 
 inline sdk::Settings SelectSourceSettings(Owner& owner, sdk::Settings requested) noexcept {
@@ -1275,6 +1299,7 @@ inline bool SelectBase(void* context, const sdk::Settings& settings, UINT flags 
           if (!replacement->TakeOutputFrom(base.Get(), accepted_bases)) return true;
         }
         owner.window = std::move(handoff.replacement);
+        ++owner.carrier_latency_generation;
         owner.reflex_input = {};
         owner.reflex_ids = {};
         owner.diagnostics.settings = selection;

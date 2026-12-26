@@ -4887,6 +4887,10 @@ inline temporal_backend::WindowResult CreateStandaloneXeFG(
           physical != nullptr) {
         latency_result = bind_application_latency(*output, physical->Chain());
       }
+      if (SUCCEEDED(latency_result) && !dx11 && managed_handoff && bridge::IsCarrierProcess()) {
+        const bridge::ResolveCarrierLatency resolver = &standalone_xefg_present::CarrierLatency;
+        latency_result = (*output)->SetPrivateData(bridge::XEFG_CARRIER_LATENCY_RESOLVER_DXGI, sizeof(resolver), &resolver);
+      }
       if (FAILED(latency_result)) {
         std::exchange(*output, nullptr)->Release();
         retirement_deferred = !standalone_xefg_present::TryDestroy(std::exchange(*owner, nullptr));
