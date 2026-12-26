@@ -12,6 +12,7 @@ A 32-bit game can keep rendering in its own process while a 64-bit **Carrier** p
 
 | Actual source | What was observed on an RTX 5090 D |
 |---|---|
+| Tomb Raider IV: The Last Revelation (1999) · 32-bit Direct3D 6.1 | The original 640×480 game ran through dgVoodoo2 to the Carrier with NR. The seven-second sample recorded 209 displayed base frames, about 30 FPS. |
 | Just Cause 2 · 32-bit DX10.1 | In the game benchmark, Present SR used optical-flow motion and real game depth to upscale 1920×1080 to 3840×2160. |
 | Xonotic · 32-bit OpenGL | The WGL source supplied real depth to Present SR, with 640×360 input and 1920×1080 output. |
 | Tomb Raider (2013) · 32-bit DX11 | NR, RTX Video Super Resolution (1080p→4K), TrueHDR and Streamline VFG 2× ran together. Independent display measurement recorded 598 base and 598 generated frames. |
@@ -47,6 +48,7 @@ Thanks to the [Veyra-NRVideo contributors](https://github.com/Likely7/Veyra-NRVi
 
 | 实机来源 | RTX 5090 D 上观察到的结果 |
 |---|---|
+| 《古墓丽影 4：最后的启示》（1999）· 32 位 Direct3D 6.1 | 原版 640×480 画面通过 dgVoodoo2 接入 Carrier 并开启 NR；7 秒采到 209 张实显基础帧，约 30 FPS。 |
 | 《正当防卫 2》· 32 位 DX10.1 | 游戏基准场景中，Present SR 使用光流运动矢量和游戏原生深度，将 1920×1080 放大到 3840×2160。 |
 | Xonotic · 32 位 OpenGL | WGL 源向 Present SR 提供实际深度，输入 640×360，输出 1920×1080。 |
 | 《古墓丽影》（2013）· 32 位 DX11 | NR、RTX 视频超分（1080p→4K）、TrueHDR、Streamline VFG 2× 同时运行。独立实显采集记录到 598 张基础帧、598 张生成帧。 |
