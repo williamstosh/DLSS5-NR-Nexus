@@ -104,9 +104,12 @@ function Resume-CoreParityFinalization {
     $changed = @(& git --no-optional-locks -C $Repository diff --name-only $previous $CurrentContext.commit)
     $allowedChangedPaths = if ($priorPassed) {
         # Completed-run reuse is deliberately narrower than failed
-        # finalization repair: no production, test or registration changes.
+        # finalization repair: no runtime, runtime-test or registration changes.
+        # Staged source-receipt serialization is exercised by the fresh publishing test.
         @('README.md','THIRD_PARTY_NOTICES.md','distribution/NR-Nexus-Quick-Start.txt',
-          'docs/BUILD.md','docs/USER_GUIDE.md','tools/ci-core.ps1','tools/release-all-resume.ps1','tests/run-release-ui-cache-tests.ps1')
+          'docs/BUILD.md','docs/USER_GUIDE.md','tools/ci-core.ps1','tools/release-all-resume.ps1','tests/run-release-ui-cache-tests.ps1',
+          'tests/run-ci-publishing-tests.ps1','tests/cross_api/package.ps1','tools/reshade-package/stage.ps1',
+          'tools/reshade-package/source-receipt.ps1')
     } else {
         @('README.md','tools/ci-core.ps1','tools/check-release-experiment-parity.ps1','tools/release-experiment-parity.json','tools/release-all-resume.ps1','tools/run-release-preflight.ps1')
     }

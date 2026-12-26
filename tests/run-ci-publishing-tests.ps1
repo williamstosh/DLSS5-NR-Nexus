@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot '../tools/check-publishing.ps1') -OutputDirectory $OutputDirectory
 . (Join-Path $PSScriptRoot 'test-support.ps1')
+. (Join-Path $PSScriptRoot '../tools/reshade-package/source-receipt.ps1')
 $OutputDirectory = Initialize-TestOutput $OutputDirectory
 $cache = Join-Path $OutputDirectory 'CMakeCache.txt'
 $command = Join-Path $OutputDirectory 'dlss5.dir/Release/dlss5.tlog/CL.command.1.tlog'
@@ -64,6 +65,26 @@ try {
             Assert-Rejected "$marker $($encoding.WebName)" 'development-only marker'
         }
     }
+    # A clean cloud build calls the same serializer as stage.ps1. Null options
+    # must not become patch markers, while actual adaptations remain visible.
+    foreach ($case in @(
+        @{ compatibility=$null; bridgeHdr=$null },
+        @{ compatibility=@{rule='compiler'}; bridgeHdr=$null },
+        @{ compatibility=$null; bridgeHdr=@{rule='hdr'} },
+        @{ compatibility=@{rule='compiler'}; bridgeHdr=@{rule='hdr'} }
+    )) {
+        $json = ConvertTo-ReShadeSourceReceiptJson -Receipt ([ordered]@{sourceTag='v6.9.1'}) `
+            -Compatibility $case.compatibility -BridgeHdr $case.bridgeHdr
+        $record = ConvertFrom-Json -InputObject $json -AsHashtable
+        foreach ($key in 'compatibility','bridgeHdr') {
+            if ($record.Contains($key) -ne ($null -ne $case[$key]) -or
+                ($record.Contains($key) -and $record[$key].rule -cne $case[$key].rule)) {
+                throw "Incorrect staged adaptation marker: $key"
+            }
+        }
+        if ($record.sourceTag -cne 'v6.9.1') { throw 'Staged source tag changed.' }
+    }
+    $checks.Add('clean ReShade source receipt omits null adaptations and preserves actual adaptations')
     $outcome='Passed'
 } finally {
     @{status=$outcome;checks=@($checks)} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'result.json') -Encoding utf8

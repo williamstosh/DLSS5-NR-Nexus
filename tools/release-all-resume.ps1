@@ -76,7 +76,8 @@ function Get-ReleaseAllResumeOrigin {
         $_ -cnotin @('tools/release-all-resume.ps1','tools/run-tests.ps1','tools/run-release-preflight.ps1','tools/ci-core.ps1','tools/check-release-experiment-parity.ps1','tools/release-experiment-parity.json',
             'tools/check-execution-policy-dependencies.ps1','tools/presentmon/README.md','tools/presentmon/build.ps1','tools/presentmon/released-collector.lock.json',
             'temporal/dx11_frontend.hpp','tests/test-support.ps1','tools/archive-test-output.ps1','tools/game-test/test-frameview-output.ps1','tools/new-candidate-acceptance-receipt.ps1','tools/package.ps1',
-            'tests/run-release-ui-cache-tests.ps1')
+            'tests/run-release-ui-cache-tests.ps1','tests/run-ci-publishing-tests.ps1','tests/cross_api/package.ps1',
+            'tools/reshade-package/stage.ps1','tools/reshade-package/source-receipt.ps1')
     })
     foreach ($path in $unexpected) {
         if (!(Test-ReleaseAllVfgTrailingBlankRepair $Repository $previous $current $path)) {
