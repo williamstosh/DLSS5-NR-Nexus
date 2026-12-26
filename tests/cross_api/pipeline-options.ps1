@@ -77,6 +77,11 @@ try {
                        @{ DepthScene=$true; DepthGapAt=4; DepthGapFrames=2; DepthGapAction='rewrite' },
                        @{ DepthScene=$true; DepthGapAt=4; DepthGapFrames=2; DepthGapAction='discard-other' },
                        @{ DepthScene=$true; AbruptAt=3 },
+                       @{ DpiUnaware=$true }, @{ Api='gl'; DpiUnaware=$true },
+                       @{ Api='gl'; DpiUnaware=$true; FullscreenMode='Borderless' },
+                       @{ Api='gl'; DpiUnaware=$true; FullscreenMode='Follow'; ResizeAt=20 },
+                       @{ Api='gl'; DpiUnaware=$true; FullscreenMode='Follow'; ClientWidth=960 },
+                       @{ Api='gl'; SourceDepthDX9=1 }, @{ Api='dx10'; SourceDepthGL=1 },
                        @{ FullscreenMode='Follow'; SourceWindowed=$true })) {
         try { $null = & $inspect -OutputDirectory $directory @bad }
         catch { continue }
@@ -98,6 +103,15 @@ try {
     if (($depth.arguments -join ' ') -cne '--depth-scene --depth-gap-at 3 --depth-gap-frames 2' -or
         ($depth.source -join ',') -cne 'SourceMaxFrameLatency=0,SourceDepthDX11=2,DevDepthDX11=1,DevDepthDX11Gpu=1,[RenoDX.DLSS5],NRFullscreenMode=0') {
         throw 'Unexpected DX11 depth controls or INI section.'
+    }
+    $glDepth = & $inspect -OutputDirectory $directory -Api gl -SourceDepthGL 1 -DepthScene -DepthGapAt 3 -DepthGapFrames 2 -DpiUnaware -FullscreenMode Follow
+    if (($glDepth.arguments -join ' ') -cne '--depth-scene --depth-gap-at 3 --depth-gap-frames 2 --dpi-unaware' -or
+        ($glDepth.source -join ',') -cne 'SourceMaxFrameLatency=0,SourceDepthGL=1,[RenoDX.DLSS5],NRFullscreenMode=0') {
+        throw 'DPI-unaware OpenGL fixture must preserve the geometry controls and source-only depth option.'
+    }
+    $glControl = & $inspect -OutputDirectory $directory -Api gl -SourceDepthGL 2
+    if ($glControl.arguments.Count -or ($glControl.source -join ',') -cne 'SourceMaxFrameLatency=0,SourceWindowed=0,SourceDepthGL=2') {
+        throw 'OpenGL FP32 request must not inject synthetic scenes or DPI overrides.'
     }
     $depthRows = @(
         @{event='started'; api='dx11'; depth_scene='D24S8'; depth_compare='LESS'; depth_clear=1

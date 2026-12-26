@@ -95,12 +95,6 @@ $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $Api = $Api.ToLowerInvariant()
 $legacy = Get-LegacyPipelinePlan
 $sourceApi = if ($legacy) { $legacy.receipt.source_api } else { $Api }
-if ($DpiUnaware -and ($Api -ne 'gl' -or $FullscreenMode -ne 'Follow' -or $legacy -or
-        $Exclusive -or $ExclusiveAt -or $WindowedAt -or $ModeProbe -or $WglCdsProbe -or $SourceBorderless -or
-        $PreserveSourceSize -or $AutoResizeClient -or $RepositionAt -or $ResizeAt -or $SwitchAt -or $AbruptAt -or
-        $ClientWidth -or $ClientHeight -or $ClientResizeAt -or $ClientRestoreAt)) {
-    throw 'DpiUnaware requires one stable OpenGL window with FullscreenMode Follow.'
-}
 if ($IdleProbe -and ($sourceApi -ne 'dx11' -or !$ModeProbe -or !$DevControl -or $CaptureSeconds -or $VisibleProbe -or
         $Exclusive -or $ExclusiveAt -or $SwitchAt -or $ResizeAt -or $AbruptAt -or $RepositionAt -or $ClientResizeAt -or
         $legacy -or $MetadataChangeAt -or $MetadataClearAt -or $Seconds -lt 10 -or $Seconds -gt 120)) {
@@ -328,7 +322,6 @@ try {
     $arguments = @('--api',$sourceApi,'--width',$Width,'--height',$Height,'--seconds',$Seconds,'--fps',$Fps,'--csv','source.csv')
     if ($legacy) { $arguments += $legacy.arguments }
     $arguments += $displayPlan.arguments
-    if ($DpiUnaware) { $arguments += '--dpi-unaware' }
     if ($IdleProbe) { $arguments += '--idle-probe' }
     if ($NoVulkanSemaphore) { $arguments += '--no-vk-semaphore' }
     if ($Vendor) { $arguments += @('--vendor', $Vendor) }

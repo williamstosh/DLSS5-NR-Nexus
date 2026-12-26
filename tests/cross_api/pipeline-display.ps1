@@ -2,6 +2,12 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
                                  [switch]$BridgeSource) {
     $options = @()
     $level = $null
+    if (($BridgeSource -and $DpiUnaware) -and ($Api -ne 'gl' -or $FullscreenMode -ne 'Follow' -or $LegacyApi -or
+            $Exclusive -or $ExclusiveAt -or $WindowedAt -or $ModeProbe -or $WglCdsProbe -or $SourceBorderless -or
+            $PreserveSourceSize -or $AutoResizeClient -or $RepositionAt -or $ResizeAt -or $SwitchAt -or $AbruptAt -or
+            $ClientWidth -or $ClientHeight -or $ClientResizeAt -or $ClientRestoreAt)) {
+        throw 'DpiUnaware requires one stable OpenGL window with FullscreenMode Follow.'
+    }
     if ($BridgeSource -and $SourceBorderless) {
         if ($FixtureApi -notin 'dx10','dx10.1','dx11','dx12') { throw 'SourceBorderless requires the native DXGI fixture.' }
         $options += '--borderless'
@@ -133,6 +139,7 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
         if ($DepthGapAt) { $options += @('--depth-gap-at',$DepthGapAt,'--depth-gap-frames',$DepthGapFrames) }
         if ($DepthGapAction) { $options += @('--depth-gap-action',$DepthGapAction.ToLowerInvariant()) }
     }
+    if ($BridgeSource -and $DpiUnaware) { $options += '--dpi-unaware' }
     if ($FullscreenMode) { $source += @('[RenoDX.DLSS5]',"NRFullscreenMode=$([int]($FullscreenMode -eq 'Borderless'))") }
     return @{ arguments=$options; source=$source; direct=$direct; dx10_feature_level=$level;
         foreground=($direct -or $FullscreenMode -eq 'Borderless' -or $VkFse -eq 'application') }
