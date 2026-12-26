@@ -51,3 +51,23 @@ foreach ($case in @(
     if (!$rejected) { throw 'A changed build or compiler identity was accepted.' }
 }
 'PASS UI-only preflight build identity: 2 same-input controls, 6 mismatch controls.'
+
+# A source-form release fix may remove only surplus, final Git LF bytes.
+. (Join-Path $PSScriptRoot '../tools/release-all-resume.ps1')
+$lfCases = @(
+    @{before=[byte[]]@(97,10,10);after=[byte[]]@(97,10);accept=$true},
+    @{before=[byte[]]@(97,10,98,10,10,10);after=[byte[]]@(97,10,98,10);accept=$true},
+    @{before=[byte[]]@(97,10,10);after=[byte[]]@(98,10);accept=$false},
+    @{before=[byte[]]@(97,10,10,98,10);after=[byte[]]@(97,10,98,10);accept=$false},
+    @{before=[byte[]]@(97,10,98,10);after=[byte[]]@(97,10);accept=$false},
+    @{before=[byte[]]@(97,10);after=[byte[]]@(97);accept=$false},
+    @{before=[byte[]]@(97,10);after=[byte[]]@(97,10,10);accept=$false},
+    @{before=[byte[]]@(97,10,10);after=[byte[]]@(97,10,10);accept=$false},
+    @{before=[byte[]]@(97,10,10);after=[byte[]]@();accept=$false}
+)
+foreach ($case in $lfCases) {
+    if ((Test-ReleaseAllTrailingLfRemoval $case.before $case.after) -ne $case.accept) {
+        throw 'Incorrect preflight scope decision for a trailing LF change.'
+    }
+}
+"PASS VFG release source-form scope: $($lfCases.Count) trailing-LF and changed-content checks."

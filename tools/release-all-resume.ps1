@@ -1,4 +1,39 @@
 # Reuse verified child suites of an ordinary Software Suite all.
+# A reviewed source-form cleanup may remove excess LF bytes at EOF from
+# the portable VFG companion files. Never accept a change to other bytes
+# or to the mandatory final newline. Actual suite manifests still match.
+function Test-ReleaseAllTrailingLfRemoval([byte[]]$Previous, [byte[]]$Current) {
+    if (!$Previous -or !$Current -or $Previous.Length -le $Current.Length -or
+        $Current[$Current.Length-1] -ne 10) { return $false }
+    for ($i=0; $i -lt $Current.Length; $i++) {
+        if ($Previous[$i] -ne $Current[$i]) { return $false }
+    }
+    for ($i=$Current.Length; $i -lt $Previous.Length; $i++) {
+        if ($Previous[$i] -ne 10) { return $false }
+    }
+    return $true
+}
+
+function Get-ReleaseAllCommitBlob([string]$Repository, [string]$Commit, [string]$Path) {
+    $proc = [Diagnostics.Process]::new()
+    $proc.StartInfo = [Diagnostics.ProcessStartInfo]::new('git')
+    $proc.StartInfo.WorkingDirectory = $Repository
+    $proc.StartInfo.UseShellExecute = $false
+    $proc.StartInfo.CreateNoWindow = $true
+    $proc.StartInfo.RedirectStandardOutput = $true
+    foreach ($arg in @('--no-optional-locks','cat-file','blob',($Commit + ':' + $Path))) {
+        $proc.StartInfo.ArgumentList.Add($arg)
+    }
+    $stream = [IO.MemoryStream]::new()
+    try {
+        if (!$proc.Start()) { throw 'Could not read the reviewed Git blob.' }
+        $proc.StandardOutput.BaseStream.CopyTo($stream)
+        $proc.WaitForExit()
+        if ($proc.ExitCode -ne 0) { throw 'Could not resolve the reviewed Git blob.' }
+        return ,$stream.ToArray()
+    } finally { $stream.Dispose(); $proc.Dispose() }
+}
+
 function Get-ReleaseAllResumeOrigin {
     param([string]$Checkpoint, [string]$Repository, [hashtable]$Setup, [hashtable]$Visited = @{})
     $Checkpoint = [IO.Path]::GetFullPath($Checkpoint)
@@ -28,12 +63,20 @@ function Get-ReleaseAllResumeOrigin {
     $dirty = @(& git --no-optional-locks -C $Repository status --porcelain=v1 --untracked-files=all)
     if ($LASTEXITCODE -ne 0 -or $dirty.Count) { throw 'Partial All resume requires a clean current checkout.' }
     $paths = @(& git --no-optional-locks -C $Repository diff --no-renames --name-only $previous $current)
-    if ($LASTEXITCODE -ne 0 -or @($paths | Where-Object {
+    if ($LASTEXITCODE -ne 0) { throw 'Could not resolve preflight scope changes.' }
+    $unexpected = @($paths | Where-Object {
         $_ -cnotmatch '^(README\.md|THIRD_PARTY_NOTICES\.md|distribution/NR-Nexus-Quick-Start\.txt|docs/(BUILD\.md|USER_GUIDE\.md|releases/[^/]+\.md)|tests/[^/]+\.(cpp|hpp)|dlssnr\.hpp|ui/independent_fg_panel\.hpp|ui/lang/zh-(Hans|Hant)\.hpp)$' -and
         $_ -cnotin @('tools/release-all-resume.ps1','tools/run-tests.ps1','tools/run-release-preflight.ps1','tools/ci-core.ps1','tools/check-release-experiment-parity.ps1','tools/release-experiment-parity.json',
             'tools/check-execution-policy-dependencies.ps1','tools/presentmon/README.md','tools/presentmon/build.ps1','tools/presentmon/released-collector.lock.json',
-            'temporal/dx11_frontend.hpp','tests/test-support.ps1','tools/archive-test-output.ps1','tools/game-test/test-frameview-output.ps1','tools/new-candidate-acceptance-receipt.ps1','tools/package.ps1')
-    }).Count) { throw 'Project preflight resume input scope has changed; partial reuse is limited to the reviewed file list.' }
+            'temporal/dx11_frontend.hpp','tests/test-support.ps1','tools/archive-test-output.ps1','tools/game-test/test-frameview-output.ps1','tools/new-candidate-acceptance-receipt.ps1','tools/package.ps1',
+            'tests/run-release-ui-cache-tests.ps1')
+    })
+    foreach ($path in $unexpected) {
+        if ($path -cnotin @('tools/vfg-portable/CMakeLists.txt','tools/vfg-portable/build.ps1','tools/vfg-portable/worker.cpp') -or
+            !(Test-ReleaseAllTrailingLfRemoval (Get-ReleaseAllCommitBlob $Repository $previous $path) (Get-ReleaseAllCommitBlob $Repository $current $path))) {
+            throw 'Project preflight resume input scope has changed; partial reuse is limited to the reviewed file list.'
+        }
+    }
     # Only the reviewed opt-in resume wiring may differ in the previous
     # run-tests manifest; do not exempt subsequent changes to that runner.
     $activation = [string](& git --no-optional-locks -C $Repository log -1 --diff-filter=A --format=%H HEAD -- tools/release-all-resume.ps1)
