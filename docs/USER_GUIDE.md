@@ -76,9 +76,9 @@ A small add-on starts the 64-bit Carrier automatically on the same GPU. The game
 | Change NR order | **NR passes before DLSS SR** and **NR passes before VSR** share one setting. With two Present passes, **0** runs both after upscaling, **1** runs one on each side and **2** runs both first. |
 | Frame generation | Choose **Nexus FG** input. Enable optical flow estimation for motion-based models. VFG and Frayxel-FG also support color-only input. |
 
-**Game depth for DX10 and DX11 SR (experimental).** Close the game. In the game’s `ReShade.ini`, under `[NR-Nexus-Bridge]`, set `SourceDepthDX10=1` for DX10/10.1 or `SourceDepthDX11=1` for DX11. Enable **DLSS SR at Present** and choose a larger output resolution. Check the depth source there. **Game depth** means SR used a matching D24 image from the current frame. If the image is missing or ambiguous, SR uses a plane. Motion remains estimated.
+**Game depth for Present DLSS SR (experimental).** In the Carrier menu, open **Quality → Source compatibility (experimental) → Game depth**, choose **Auto**, then restart the game. Enable **DLSS SR at Present** and set the output larger than the game image. The depth status there reports what SR actually used: **Game depth** is a depth image matched to the current source frame; a plane is used when no reliable match exists. Motion remains estimated. This control is shown on DX9, DX10/10.1, DX11 and OpenGL source routes; a menu entry alone does not establish game compatibility.
 
-DX10 needs a shared device context and depth that survives until Present. On feature level 10.1 or higher, it can also use 2×, 4× or 8× MSAA at quality level 0. DX11 supports single-sample depth and can retain it before a clear. Both paths use extra VRAM. Mode `1` prefers 16-bit depth and can fall back to 32-bit. Use `2` for 32-bit only, or `0` (default) to turn off the transfer. This affects SR only.
+**Auto** prefers FP16 and can fall back to FP32; **FP32** uses only 32-bit depth and **Off** (default) avoids the extra transfer and VRAM. DX9 needs the accelerated 9Ex path and a readable single-sample depth surface. DX10 requires the shared-context route; feature level 10.1 or higher can also read 2×, 4× or 8× MSAA at quality level 0. DX11 can retain matching single-sample depth before a game clears it. Check the actual SR status for each game.
 
 **RHI preview.** Use a Bridge-capable RHI build and a Nexus version with a matching Bridge package. Verify the game EXE, API and bitness. Install, update or remove **Neural Rendering → NR Nexus** on that game card. Skip the separate ReShade install. Under **Display**, **DPI awareness** applies only to direct EXE launches through RHI. For DX9, try **D3D9Ex acceleration** for resource sharing. Turn it off if rendering breaks.
 
@@ -109,7 +109,9 @@ If `Inspect` lists an unresolved renderer, choose `-Api` after checking which re
 
 **Fullscreen mode** in Nexus **Quality** or RHI **Display** offers **Follow the game** (default) and **Force borderless fullscreen** on the current display. Manual `Install` and `Update` accept `-FullscreenMode Follow` or `-FullscreenMode Borderless`. Set resolution and refresh rate separately. Back up the game's `ReShade.ini` for fullscreen mode and `NR-Nexus-Carrier/ReShade.ini` for processing settings.
 
-**Keep the game’s lower resolution (experimental).** If forcing borderless makes a DX10, DX11 or DX12 Bridge game switch to desktop resolution, close it and set `SourcePreserveSize=1` under `[NR-Nexus-Bridge]` in the game’s `ReShade.ini`. Select a smaller resolution with the same aspect ratio. Bridge keeps the game’s chosen size when it fills the display. It repeats this after a resolution change only when the new window and render sizes match on the same display. If menus or mouse clicks no longer line up, restore `0` (default) and restart.
+**Keep the game’s lower resolution (experimental).** In a DX10, DX11 or DX12 Bridge game, use **Quality → Source compatibility (experimental) → Preserve source resolution** and restart. Choose a smaller game resolution with the same aspect ratio, then force borderless fullscreen. The Bridge can keep that render size instead of following the larger desktop window. If menus or mouse clicks stop lining up, turn it off (default) and restart.
+
+The same menu shows **Game queue limit (frames)** on DX10/11, **Game V-Sync** on DX9–12 and **Prefer Direct3D 9Ex** on DX9. Leave queue and V-Sync at the game defaults unless testing a specific issue. These control the game side on the next launch; they are separate from Carrier pacing, frame generation and driver-wide settings. If enabling 9Ex prevents startup, close the game and set `UpgradeD3D9=0` under `[NR-Nexus-Bridge]` in the game's `ReShade.ini`.
 
 **Change Bridge settings while playing.** With the game in front, press **Ctrl+Shift+Home** to focus the Carrier and open its ReShade menu. If Windows keeps focus on the game, click the picture within two seconds. Use **Home** (default) only if you need to reopen the menu. Press **Ctrl+Shift+Home** again to return control to the game.
 
@@ -1125,9 +1127,9 @@ RHI 2.9.7.2 或更新版本冷安装使用完整包，后续更新可复用匹�
 | 调整 NR 顺序 | **DLSS 超分前的 NR 次数**和 **VSR 前的 NR 次数**共用同一设置。使用两次 Present NR 时，选 **0** 在超分后执行两次，选 **1** 在超分前后各执行一次，选 **2** 在超分前执行两次。 |
 | 补帧 | 输入选择 **Nexus 补帧**。依赖运动矢量的模型需要开启光流估算。VFG 和 Frayxel-FG 也支持仅用颜色帧。 |
 
-**DX10 和 DX11 超分使用游戏深度（实验性）。** 退出游戏，打开游戏目录的 `ReShade.ini`。在 `[NR-Nexus-Bridge]` 下，DX10/10.1 游戏设置 `SourceDepthDX10=1`，DX11 游戏设置 `SourceDepthDX11=1`。启用 **Present 阶段的 DLSS 超分**，选择更大的输出分辨率，并在该处查看深度来源。显示**游戏深度**时，SR 使用了与当前帧匹配的 D24 深度图。缺失或来源不明确时自动退回平面。运动仍由光流估算。
+**Present 阶段的 DLSS 超分使用游戏深度（实验性）。** 在 Carrier 菜单打开**画质 → 源端兼容选项（实验性）→ 游戏深度**，选**自动**，再重启游戏。启用 **Present 阶段的 DLSS 超分**，让输出分辨率高于游戏画面。该处的深度状态反映 SR 实际使用的输入：**游戏深度**表示读到了与本源帧匹配的深度图；没有可靠匹配就用平面。运动仍由光流估算。DX9、DX10/10.1、DX11 和 OpenGL 源会显示此项；具体游戏以实际读回为准。
 
-DX10 需要可共用的设备上下文，且深度须保留到 Present。功能级别 10.1 及以上还可读取质量级别为 0 的 2×、4× 或 8× MSAA 深度。DX11 支持单采样深度，可在游戏清除前保留。两条路径都会额外占用显存。设为 `1` 优先传输 16 位深度，必要时改用 32 位。设为 `2` 仅用 32 位，设为 `0`（默认）关闭传输。该设置仅影响 SR。
+**自动**优先 FP16，可回退到 FP32；**FP32** 只用 32 位；**关**（默认）免去额外传输和显存占用。DX9 需要 9Ex 加速路径和可读的单采样深度图。DX10 需要共用设备上下文，功能级别 10.1 及以上还支持质量级别为 0 的 2×、4×、8× MSAA。DX11 可在游戏清除单采样深度图前保留匹配数据。每款游戏以 SR 状态为准。
 
 **RHI 预览版。** 使用支持 Bridge 的 RHI 构建和带有配套 Bridge 包的 Nexus 版本。核对游戏实际 EXE、API 和位数，在同一游戏卡片的**神经渲染 → NR Nexus** 安装、更新或卸载，无需另装 ReShade。**显示**下的 **DPI awareness**（DPI 感知）仅在 RHI 直接启动该 EXE 时生效。DX9 游戏可尝试开启 **D3D9Ex acceleration**（D3D9Ex 加速）来共享资源，画面异常时关闭。
 
@@ -1158,7 +1160,9 @@ $game = Read-Host "Game EXE"
 
 **全屏模式**位于 Nexus **画质**或 RHI **显示**中，可选**跟随游戏**（默认）或在当前显示器上**强制无边框全屏**。手动 `Install` 和 `Update` 支持 `-FullscreenMode Follow` 或 `-FullscreenMode Borderless`。分辨率和刷新率单独设置。游戏目录的 `ReShade.ini` 保存全屏模式，`NR-Nexus-Carrier/ReShade.ini` 保存画面处理设置，备份时请保留两份文件。
 
-**保留游戏的较低分辨率（实验性）。** 通过 Bridge 运行 DX10、DX11 或 DX12 游戏时，如果强制无边框会让游戏自动切到桌面分辨率，请退出游戏，在游戏目录 `ReShade.ini` 的 `[NR-Nexus-Bridge]` 下设置 `SourcePreserveSize=1`，选择与桌面宽高比相同的较低分辨率。Bridge 铺满屏幕时保留游戏选择的尺寸。游戏切换分辨率后，只有在同一显示器上且新的窗口客户区和渲染尺寸相符时才会继续保留。如果菜单或鼠标点击位置偏移，请恢复为 `0`（默认）并重启游戏。
+**保留游戏的较低分辨率（实验性）。** 对于使用 Bridge 的 DX10、DX11 或 DX12 游戏，打开**画质 → 源端兼容选项（实验性）→ 保留游戏渲染分辨率**，再重启游戏。游戏选与桌面宽高比相同的较低分辨率，然后强制无边框全屏。Bridge 可以在铺满屏幕时保留该渲染尺寸。如果菜单或鼠标点击位置偏移，请恢复为关（默认）并重启。
+
+同一菜单还按当前游戏显示**游戏队列上限（帧）**（DX10/11）、**游戏垂直同步**（DX9–12）或**优先使用 Direct3D 9Ex**（DX9）。没有明确问题时，队列和垂直同步保持游戏默认。它们作用于下次启动时的游戏端，与 Carrier 排帧、补帧及驱动全局设置分开。若开启 9Ex 后无法启动，请退出游戏，在游戏目录 `ReShade.ini` 的 `[NR-Nexus-Bridge]` 下设 `UpgradeD3D9=0`。
 
 **游戏中调整 Bridge 设置。** 游戏位于前台时，按 **Ctrl+Shift+Home** 将键鼠焦点切到 Carrier 并打开它的 ReShade 菜单。如果焦点仍在游戏，请在两秒内单击画面。需要重新打开菜单时可按 **Home**（默认键）。再按 **Ctrl+Shift+Home** 即可继续操作游戏。
 
