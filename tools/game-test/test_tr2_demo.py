@@ -1,4 +1,8 @@
+from contextlib import ExitStack
 import copy
+import ctypes
+import hashlib
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -74,6 +78,59 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(t.verify_profile(plan)["registry"],t.ROOT)
         plan["source"]["sha256"]="wrong"
         with self.assertRaises(ValueError): t.verify_profile(plan)
+
+class LevelTests(unittest.TestCase):
+    def test_only_reviewed_venice_asset(self):
+        row = {"relative": str(t.LEVEL), "sha256": t.LEVEL_SHA256, "role": "asset"}
+        plan = {"source": {"sha256": t.EXE_SHA256}, "links": [row],
+                "request": {"legacy": "dx2", "adapter": "dgVoodoo", "api": "dx11"}}
+        self.assertIs(t.level_input(plan), row)
+        for key, invalid in (("sha256", "wrong"), ("relative", "game/DATA/OTHER.TR2"),
+                             ("role", "config")):
+            with self.subTest(key=key):
+                bad = dict(plan, links=[dict(row, **{key: invalid})])
+                with self.assertRaises(ValueError):
+                    t.level_input(bad)
+        with self.assertRaises(ValueError):
+            t.level_input(dict(plan, links=[row, row.copy()]))
+
+    def test_exclusive_read_private_copy_keeps_original_protected(self):
+        import guard
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            data = b"fixture level"
+            source, staged = out / "original.TR2", out / "private.TR2"
+            source.write_bytes(data)
+            staged.write_bytes(data)
+            row = {"source": str(source), "relative": staged.name,
+                   "sha256": hashlib.sha256(data).hexdigest()}
+
+            def original_loader_open(path):
+                ctypes.set_last_error(0)
+                handle = guard._kernel.CreateFileW(str(path), 0x80000000, 0, None, 3, 0x08000080, None)
+                if handle == guard.INVALID_HANDLE_VALUE:
+                    return ctypes.get_last_error()
+                try:
+                    return 0
+                finally:
+                    guard._kernel.CloseHandle(handle)
+
+            self.assertEqual(original_loader_open(source), 0)
+            with ExitStack() as stack:
+                before = t.protect_level_copy(row, out, stack)
+                self.assertEqual(original_loader_open(source), 32)
+                self.assertEqual(original_loader_open(staged), 0)
+                self.assertEqual(t.verify_level_copy(row, out), before)
+            self.assertEqual(original_loader_open(source), 0)
+            self.assertEqual(source.read_bytes(), data)
+            alias = out / "alias.TR2"
+            os.link(source, alias)
+            with self.assertRaisesRegex(ValueError, "independent"):
+                t.verify_level_copy(dict(row, relative=alias.name), out)
+            staged.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "contents changed"):
+                t.verify_level_copy(row, out)
+
 
 class SetupTests(unittest.TestCase):
     def controls(self):

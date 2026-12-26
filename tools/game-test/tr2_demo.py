@@ -5,9 +5,12 @@ Do not launch it under the ordinary no-registry-writes portable profile.
 """
 from contextlib import contextmanager
 import json
+from pathlib import Path
 import winreg
 
 EXE_SHA256 = "0811efa84bfab8c458b9e29976088152db4c14601a99ca4910c75a2d009233aa"
+LEVEL = Path("game/DATA/BOAT.TR2")
+LEVEL_SHA256 = "e710716fcaf039fb3462e26e33f0ead8eb45bd01c8bbfa036c455a1d19823d9e"
 PARENT = r"Software\Core Design"
 ROOT = PARENT + r"\Tomb Raider II"
 VIEWS = {"32": winreg.KEY_WOW64_32KEY, "64": winreg.KEY_WOW64_64KEY}
@@ -117,6 +120,41 @@ def verify_profile(plan):
             or req["adapter"].casefold() != "dgvoodoo" or req["api"] not in ("dx11", "dx12")):
         raise ValueError("Expected reviewed Tomb Raider II Venice demo and early Direct3D dgVoodoo path")
     return {"registry": ROOT, "views": ["32", "64"], "setup": "original dialog, verified hardware renderer"}
+
+
+def level_input(plan):
+    # Original LoadLevel uses CreateFileA(GENERIC_READ, shareMode=0).
+    # Its exact Venice level needs a separate file identity; a persistent
+    # GENERIC_READ handle on a hardlink blocks the game's exclusive read.
+    verify_profile(plan)
+    rows = [item for item in plan["links"] if Path(item["relative"]) == LEVEL]
+    if (len(rows) != 1 or rows[0]["sha256"] != LEVEL_SHA256
+            or rows[0]["role"] not in ("asset", "exclusive-read-asset")):
+        raise ValueError("Expected the reviewed TR2 Venice level")
+    return rows[0]
+
+
+def verify_level_copy(item, out):
+    import guard
+    import runner
+    source = guard._plain_path(Path(item["source"]), file=True)
+    staged = guard._plain_path(out / item["relative"], file=True)
+    if staged.samefile(source) or staged.stat().st_nlink != 1:
+        raise ValueError("TR2 level requires an independent private file")
+    source_digest, staged_digest = runner.sha(source), runner.sha(staged)
+    if source_digest != item["sha256"] or staged_digest != item["sha256"]:
+        raise ValueError("TR2 level contents changed")
+    return dict(source_sha256=source_digest, staged_sha256=staged_digest, distinct_identity=True)
+
+
+def protect_level_copy(item, out, stack):
+    import guard
+    handle, _ = guard._open_reader(Path(item["source"]))
+    stack.callback(guard._kernel.CloseHandle, handle)
+    if guard._stream(handle)[0] != item["sha256"]:
+        raise ValueError("TR2 original level changed before game launch")
+    # Keep the original protected; retain no open handle to the private copy.
+    return verify_level_copy(item, out)
 
 
 @contextmanager

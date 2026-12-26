@@ -122,11 +122,11 @@ try {
         [IO.File]::WriteAllText((Join-Path $directory 'inputs.json'), $json)
         foreach ($item in $plan.links) {
             $target = Join-Path $directory $item.relative
-            if ($item.role -in 'config','dxvk-cache') {
+            if ($item.role -in 'config','dxvk-cache','exclusive-read-asset') {
                 Register-TestDisposable $directory $target "portable-game-$($item.role)"
                 [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
-                # An extracted INI may be ReadOnly. Create an independent writable
-                # file without changing the original or copying its attributes.
+                # Create private configuration/cache or a reviewed exclusive-read
+                # game asset without changing the original or copying its attributes.
                 $reader = [IO.File]::OpenRead($item.source)
                 try {
                     $writer = [IO.File]::Open($target, 'CreateNew', 'Write', 'None')

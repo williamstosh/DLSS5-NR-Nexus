@@ -211,6 +211,7 @@ def make_plan(req):
     if exe.name.casefold() == "tomb2.exe":
         import tr2_demo
         plan["tr2_demo"] = tr2_demo.verify_profile(plan)
+        tr2_demo.level_input(plan)["role"] = "exclusive-read-asset"
     if req["region"]:
         import hdr_region
         plan["hdr_region"] = hdr_region.prepare(ROOT, req["region"])
@@ -244,6 +245,13 @@ def setup(plan, out, stack):
     bridge_links = []
     for item in plan["links"]:
         target = guard._plain_path(out / item["relative"], file=True)
+        if item["role"] == "exclusive-read-asset":
+            import tr2_demo
+            if item is not tr2_demo.level_input(plan):
+                raise ValueError("Unexpected exclusive-read game asset")
+            runner.dump(out / "tr2-level-input.json", dict(
+                before=tr2_demo.protect_level_copy(item, out, stack)))
+            continue
         if item["role"] in ("config", "dxvk-cache"):
             if target.samefile(item["source"]) or not os.access(target, os.W_OK) or runner.sha(target) != item["sha256"]:
                 raise ValueError("Invalid writable configuration copy")
@@ -688,6 +696,11 @@ def run(req):
         finally:
             if (out / "exit.json").is_file():
                 verified = make_plan(req) == plan
+                if "tr2_demo" in plan:
+                    import tr2_demo
+                    receipt = json.loads((out / "tr2-level-input.json").read_text("utf-8"))
+                    receipt["after"] = tr2_demo.verify_level_copy(tr2_demo.level_input(plan), out)
+                    runner.dump(out / "tr2-level-input.json", receipt)
                 runner.dump(out / "restoration.json", dict(time=runner.stamp(), inputs_unchanged=verified))
                 if region:
                     region.restored = verified
