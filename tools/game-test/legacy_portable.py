@@ -188,6 +188,11 @@ def dxvk_seed(plan, directory):
 
 def make_plan(req):
     root, exe = game_paths(req)
+    depth = req.get("source_depth_dx9", 0)
+    if type(depth) is not int or depth not in (0, 1, 2):
+        raise ValueError("SourceDepthDX9 requires 0, 1 or 2")
+    if depth and (req["only"] or req["api"] != "dx9"):
+        raise ValueError("SourceDepthDX9 requires a DX9 Bridge host")
     if req["only"] and req.get("official_carrier"):
         raise ValueError("AdapterOnly cannot select a Carrier host")
     if req.get("upgrade_d3d9") and (req["only"] or req["api"] != "dx9" or req["adapter"].lower() != "d3d8to9"):
@@ -260,7 +265,8 @@ def setup(plan, out, stack):
         return None
     with (cwd / "ReShade.ini").open("x", encoding="ascii") as stream:
         stream.write(bridge.source_ini(req["mode"], upgrade_d3d9=req.get("upgrade_d3d9", False),
-                                       wgl=req.get("wgl_component"), early_only=True))
+                                       wgl=req.get("wgl_component"), early_only=True,
+                                       depth_dx9=req.get("source_depth_dx9", 0)))
     with (cwd / bridge.PROCESSOR.parent / "ReShade.ini").open("x", encoding="ascii") as stream:
         stream.write(bridge.COMMON_INI + "[RenoDX.DLSS5.Update]\nAutoCheck=0\n[RenoDX.DLSS5]\n")
         for key, value in plan["settings"].items():

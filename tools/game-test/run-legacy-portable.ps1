@@ -22,6 +22,7 @@ param(
     [ValidateSet('Follow','Borderless')][string]$FullscreenMode = 'Follow',
     [switch]$ProcessDpiAware,
     [switch]$UpgradeD3D9,
+    [ValidateRange(0,2)][int]$SourceDepthDX9 = 0,
     [string]$DxvkCacheFrom,
     [ValidateRange(0,300)][int]$WarmupSeconds = 3,
     [ValidateRange(0,900)][int]$CaptureSeconds = 0,
@@ -56,6 +57,9 @@ try {
         throw 'AdapterOnly does not use Bridge, ReShade or Carrier inputs.'
     }
     if (!$AdapterOnly -and !$CandidateDirectory) { throw 'Supply CandidateDirectory or use AdapterOnly.' }
+    if ($SourceDepthDX9 -and ($AdapterOnly -or $Api -ne 'dx9')) {
+        throw 'SourceDepthDX9 requires a DX9 Bridge host.'
+    }
     if ($UpgradeD3D9 -and ($AdapterOnly -or $Api -ne 'dx9' -or $Adapter -ne 'd3d8to9')) {
         throw 'UpgradeD3D9 requires the d3d8to9 route and a DX9 Bridge host.'
     }
@@ -78,6 +82,7 @@ try {
         warmup=$WarmupSeconds; seconds=$CaptureSeconds; timeout=$TimeoutSeconds; region=$HdrRegionDll; output=$OutputDirectory
         stage_only=[bool]$StageOnly; verified=[bool]$PortableVerified; capture_window=[bool]$CaptureWindow
     }
+    if ($SourceDepthDX9) { $request.source_depth_dx9 = $SourceDepthDX9 }
     if ($PSBoundParameters.ContainsKey('ExpectedCloseStatus')) { $request.expected_close_status = $ExpectedCloseStatus }
     if ($OfficialCarrierDirectory) { $request.official_carrier = $OfficialCarrierDirectory }
     $officialVk = !$AdapterOnly -and $Api -eq 'vk' -and $ReShadeBridgeDirectory -and

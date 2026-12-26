@@ -47,6 +47,46 @@ class Portable(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "UpgradeD3D9"):
                 lp.make_plan(dict(self.req, upgrade_d3d9=True, **change))
 
+    def test_dx9_depth_request_stays_source_side_and_preserves_sr_settings(self):
+        ini = self.base / "carrier.ini"
+        ini.write_text("[RenoDX.DLSS5]\nNRUnifiedDLSSSR=1\nNRPresentGuides=2\n", encoding="ascii")
+        for change in (dict(source_depth_dx9=3), dict(source_depth_dx9=True),
+                       dict(source_depth_dx9=1), dict(source_depth_dx9=1, only=False, api="vk")):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "SourceDepthDX9"):
+                lp.make_plan(dict(self.req, **change))
+
+        def settings(req, base, plan):
+            plan["settings"] = lp.bridge.carrier_settings(Path(req["ini"]))
+            return []
+
+        req = dict(self.req, only=False, mode="borderless", source_depth_dx9=1,
+                   upgrade_d3d9=True, ini=str(ini))
+        with patch.object(lp, "bridge_inputs", side_effect=settings):
+            plan = lp.make_plan(req)
+        self.assertEqual(plan["request"]["source_depth_dx9"], 1)
+        self.assertNotIn("SourceDepthDX9", plan["settings"])
+        self.assertEqual(plan["settings"]["NRUnifiedDLSSSR"], "1")
+        # Only exercise the actual two configuration writers in a synthetic
+        # stage; the plan's real-game assets and candidate are checked separately.
+        cwd = Path(plan["cwd"])
+        (cwd / lp.bridge.PROCESSOR.parent).mkdir(parents=True)
+        plan["links"] = []
+        with (ExitStack() as stack,
+              patch.object(lp.bridge, "carrier_config", return_value={"carrier": {}}),
+              patch.object(lp.carrier_guard, "fixed_inputs", return_value=ExitStack())):
+            lp.setup(plan, self.out, stack)
+        source = (cwd / "ReShade.ini").read_text(encoding="ascii")
+        carrier = (cwd / lp.bridge.PROCESSOR.parent / "ReShade.ini").read_text(encoding="ascii")
+        self.assertIn("[NR-Nexus-Bridge]\nEnabled=1\nSourceDepthDX9=1\nUpgradeD3D9=1", source)
+        self.assertIn("NRFullscreenMode=1", source)
+        self.assertNotIn("NRUnifiedDLSSSR", source)
+        self.assertNotIn("SourceDepthDX9", carrier)
+        self.assertIn("NRUnifiedDLSSSR=1", carrier)
+        self.assertIn("NRPresentGuides=2", carrier)
+        self.assertIn("SourceDepthDX9=2", lp.bridge.source_ini("follow", depth_dx9=2))
+        self.assertNotIn("SourceDepthDX9", lp.bridge.source_ini("follow"))
+        self.assertIn("SourceDepthGL=2", lp.bridge.source_ini(None, depth_gl=2))
+
     def test_dxvk_seed_requires_the_same_restored_image_and_dlls(self):
         old = self.base / "previous"
         cache = old / "profile/Local/dxvk"

@@ -624,12 +624,16 @@ def carrier_config(plan, out):
                              addon=ADDON, hashes=hashes, optional=[p for p in hashes if Path(p).name in optional]))
 
 
-def source_ini(fullscreen_mode, *, upgrade_d3d9=False, wgl=None, early_only=False, depth_gl=0):
+def source_ini(fullscreen_mode, *, upgrade_d3d9=False, wgl=None, early_only=False, depth_gl=0, depth_dx9=0):
     ini = COMMON_INI + "[NR-Nexus-Bridge]\nEnabled=1\n"
     if depth_gl not in (0, 1, 2):
         raise ValueError("SourceDepthGL requires 0, 1 or 2")
     if depth_gl:
         ini += f"SourceDepthGL={depth_gl}\n"
+    if type(depth_dx9) is not int or depth_dx9 not in (0, 1, 2):
+        raise ValueError("SourceDepthDX9 requires 0, 1 or 2")
+    if depth_dx9:
+        ini += f"SourceDepthDX9={depth_dx9}\n"
     if upgrade_d3d9:
         ini += "UpgradeD3D9=1\n"
     if fullscreen_mode is not None:
