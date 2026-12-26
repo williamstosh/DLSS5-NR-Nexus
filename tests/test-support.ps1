@@ -100,12 +100,7 @@ function Remove-TestRegisteredDisposables {
             }
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
             $item = Get-Item -LiteralPath $path -Force
-            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse disposable refused.' }
-            if ($item.Attributes -band [IO.FileAttributes]::ReadOnly) { throw 'Read-only disposable retained.' }
-            if ($record.kind -eq 'read-only-input-link' -and $item.LinkType -ne 'HardLink') { throw 'Non-link occupant at registered fixture input retained.' }
-            $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
-            $stream.Dispose()
-            Remove-Item -LiteralPath $path -ErrorAction Stop
+            Remove-TestRegisteredFile $directoryPath $State $item $record
             $State.cleanup += @{ path=[IO.Path]::GetRelativePath($directoryPath,$path); bytes=$(if ($record.kind -eq 'read-only-input-link') { 0 } else { $item.Length }); kind=$record.kind }
         } catch {
             $State.cleanupErrors += @{ path=$path; error=$_.Exception.Message }
@@ -369,6 +364,125 @@ function Get-TestSharedNgxDepot {
     }
 }
 
+# ReadOnly is shared by every name of an NTFS file. Never clear that attribute,
+# even temporarily. Load the native helper only for inputs carrying this bit.
+function Initialize-TestReadOnlyLinkType {
+    if ('NexusTestReadOnlyLink' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class NexusTestReadOnlyLink {
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileInfo {
+        public uint Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Creation, Access, Write;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security,
+        uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileInfo info);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, uint size, uint flags);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool GetVolumeInformationByHandleW(SafeFileHandle file, IntPtr name, uint size, IntPtr serial,
+        IntPtr maxComponent, IntPtr flags, StringBuilder fileSystem, uint capacity);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool SetFileInformationByHandle(SafeFileHandle file, int kind, ref uint flags, uint size);
+
+    static SafeFileHandle Open(string path, bool exclusive) {
+        const uint DELETE = 0x10000, GENERIC_READ = 0x80000000, OPEN_REPARSE_POINT = 0x200000;
+        // A metadata-only source handle can coexist with an exclusive data handle.
+        var handle = CreateFileW(path, exclusive ? DELETE | GENERIC_READ : 0u, exclusive ? 0u : 7u,
+            IntPtr.Zero, 3, OPEN_REPARSE_POINT, IntPtr.Zero);
+        if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+        return handle;
+    }
+    static string Check(SafeFileHandle handle, string path, uint minimumLinks) {
+        if (!GetFileInformationByHandle(handle, out var info)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        // BY_HANDLE_FILE_INFORMATION's 64-bit file index suffices on NTFS,
+        // but is not guaranteed unique on filesystems with wider identifiers.
+        var fs = new StringBuilder(32);
+        if (!GetVolumeInformationByHandleW(handle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
+                fs, (uint)fs.Capacity) || fs.ToString() != "NTFS")
+            throw new IOException("Expected a local NTFS fixture.");
+        var name = new StringBuilder(path.Length + 5);
+        var length = GetFinalPathNameByHandleW(handle, name, (uint)name.Capacity, 0);
+        if (length == 0 || length >= name.Capacity || path.IndexOf(':', 2) >= 0 ||
+            !String.Equals(name.ToString(), @"\\?\" + path, StringComparison.OrdinalIgnoreCase) ||
+            (info.Attributes & (uint)(FileAttributes.ReadOnly | FileAttributes.Directory | FileAttributes.ReparsePoint)) != 1 ||
+            info.Links < minimumLinks || (info.IndexHigh | info.IndexLow) == 0)
+            throw new IOException("Unconfirmed read-only fixture path, type or link count.");
+        return $"{info.Volume:X8}-{info.IndexHigh:X8}{info.IndexLow:X8}";
+    }
+    public static string Identify(string source) {
+        using var handle = Open(source, false);
+        return Check(handle, source, 1);
+    }
+    public static void Unlink(string target, string source, string expected) {
+        using var link = Open(target, true);
+        using var original = Open(source, false);
+        if (String.Equals(target, source, StringComparison.OrdinalIgnoreCase) ||
+            Check(link, target, 2) != expected || Check(original, source, 2) != expected)
+            throw new IOException("Read-only fixture source or link identity changed.");
+        const int FileDispositionInfoEx = 21;
+        const uint DELETE = 1, IGNORE_READONLY_ATTRIBUTE = 0x10;
+        uint flags = DELETE | IGNORE_READONLY_ATTRIBUTE;
+        if (!SetFileInformationByHandle(link, FileDispositionInfoEx, ref flags, sizeof(uint)))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+}
+'@
+}
+
+function Resolve-TestReadOnlyInputSource([string]$Source) {
+    $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+    . (Join-Path $root 'tools/project-paths.ps1')
+    $path = Resolve-NexusProjectPath -Root $root -Path $Source
+    if ([IO.Path]::GetRelativePath($root, $path) -notmatch '^(\.local|build|tmp|artifacts)[\\/]') {
+        throw 'Not a project fixture source.'
+    }
+    Initialize-TestReadOnlyLinkType
+    return $path
+}
+
+function Get-TestReadOnlyInputIdentity([string]$Source) {
+    $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+    $path = Resolve-TestReadOnlyInputSource $Source
+    return @{ source=[IO.Path]::GetRelativePath($root, $path); fileId=[NexusTestReadOnlyLink]::Identify($path) }
+}
+
+function Remove-TestRegisteredFile([string]$Directory, $State, $Item, $Record) {
+    if ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse disposable refused.' }
+    if ($Record.kind -eq 'read-only-input-link' -and $Item.LinkType -ne 'HardLink') {
+        throw 'Non-link occupant at registered fixture input retained.'
+    }
+    $hasIdentity = $Record -is [Collections.IDictionary] -and $Record.Contains('inputIdentity')
+    if (($Item.Attributes -band [IO.FileAttributes]::ReadOnly) -or $hasIdentity) {
+        $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+        if ($Record.kind -cne 'read-only-input-link' -or !$hasIdentity -or
+            $State.disposables -notcontains $Record -or
+            [IO.Path]::GetRelativePath($root,$Item.FullName) -notmatch '^(tmp|artifacts)[\\/]' -or
+            [IO.Path]::GetRelativePath($Directory,$Item.FullName) -ine $Record.path.Replace('/','\')) {
+            throw 'Read-only disposable retained.'
+        }
+        $identity = $Record.inputIdentity
+        $source = Resolve-TestReadOnlyInputSource $identity.source
+        [NexusTestReadOnlyLink]::Unlink($Item.FullName, $source, $identity.fileId)
+        if (Test-Path -LiteralPath $Item.FullName) { throw 'Read-only link still present.' }
+        return
+    }
+    $stream = [IO.File]::Open($Item.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    $stream.Dispose()
+    Remove-Item -LiteralPath $Item.FullName -ErrorAction Stop
+}
+
 # Stage fixture assets that a loader must discover beside the test executable.
 # Only project-owned inputs are supported, never a player's installed file.
 function Add-TestReadOnlyInputLink {
@@ -381,7 +495,8 @@ function Add-TestReadOnlyInputLink {
     $owned = [IO.Path]::GetFullPath($Directory)
     $sourcePath = [IO.Path]::GetFullPath($Source, $root)
     $link = Resolve-NexusProjectPath -Root $root -Path $Destination
-    if ([IO.Path]::GetRelativePath($root, $sourcePath) -match '^(\.local|build|tmp|artifacts)[\\/]') {
+    $projectInput = [IO.Path]::GetRelativePath($root, $sourcePath) -match '^(\.local|build|tmp|artifacts)[\\/]'
+    if ($projectInput) {
         $sourcePath = Resolve-NexusProjectPath -Root $root -Path $sourcePath
     } elseif ($SharedFixtureRoot -and [IO.Path]::IsPathFullyQualified($SharedFixtureRoot) -and
               [IO.Path]::GetPathRoot($SharedFixtureRoot) -ieq [IO.Path]::GetPathRoot($link)) {
@@ -394,7 +509,10 @@ function Add-TestReadOnlyInputLink {
         throw "Fixture input missing, destination occupied or destination out of scope: $sourcePath -> $link"
     }
     # Register first so partial staging and interrupted runs can be recovered.
-    Register-TestDisposable -Directory $owned -Path $link -Kind 'read-only-input-link'
+    $identity = if ($projectInput -and ([IO.File]::GetAttributes($sourcePath) -band [IO.FileAttributes]::ReadOnly)) {
+        Get-TestReadOnlyInputIdentity $sourcePath
+    }
+    Register-TestDisposable -Directory $owned -Path $link -Kind 'read-only-input-link' -InputIdentity $identity
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($link))
     New-Item -ItemType HardLink -Path $link -Target $sourcePath -ErrorAction Stop | Out-Null
 }
@@ -406,17 +524,14 @@ function Remove-TestReadOnlyInputLink {
     if ($state -and (Test-TestOutputOwnerActive 0 $state $owned)) { return }
     Assert-TestArtifactPath $Path
     $relative = [IO.Path]::GetRelativePath($owned, $Path)
-    if (@($state.disposables | Where-Object { $_.kind -eq 'read-only-input-link' -and $_.path -ieq $relative }).Count -and
-        (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        if ((Get-Item -LiteralPath $Path).LinkType -ne 'HardLink') {
-            throw "Staged fixture input is not a hard link; leaving it untouched: $Path"
-        }
-        Remove-Item -LiteralPath $Path -ErrorAction Stop
+    $records = @($state.disposables | Where-Object { $_.kind -eq 'read-only-input-link' -and $_.path -ieq $relative })
+    if ($records.Count -eq 1 -and (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        Remove-TestRegisteredFile $owned $state (Get-Item -LiteralPath $Path -Force) $records[0]
     }
 }
 
 function Register-TestDisposable {
-    param([string]$Directory, [string]$Path, [string]$Kind = 'intermediate')
+    param([string]$Directory, [string]$Path, [string]$Kind = 'intermediate', [hashtable]$InputIdentity)
     $directoryPath = [IO.Path]::GetFullPath($Directory)
     $state = $global:NexusTestOutputs[$directoryPath]
     if (-not $state -or $state.status -ne 'Running') { throw 'Disposable requires an active owned test directory.' }
@@ -428,7 +543,9 @@ function Register-TestDisposable {
     }
     $relative = [IO.Path]::GetRelativePath($directoryPath, $absolute)
     if (-not (@($state.disposables | Where-Object { $_.path -eq $relative }).Count)) {
-        $state.disposables += @{ path=$relative; kind=$Kind }
+        $record = @{ path=$relative; kind=$Kind }
+        if ($InputIdentity) { $record.inputIdentity = $InputIdentity }
+        $state.disposables += $record
     }
     $state | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $directoryPath 'artifact-lifecycle.json') -Encoding utf8
 }
@@ -505,8 +622,9 @@ function Get-TestProjectInputs {
 
 function Invoke-TestProcess {
     param([string]$Executable, [string]$Directory, [string]$Name, [string[]]$Arguments = @(),
-        [ValidateRange(1,180000)][int]$TimeoutMilliseconds = 45000,
-        [switch]$DeferFailureCleanup, [hashtable]$Environment)
+        [ValidateRange(1,3640000)][int]$TimeoutMilliseconds = 45000,
+        [switch]$DeferFailureCleanup, [hashtable]$Environment, [scriptblock]$WhileRunning,
+        [int]$ExpectedExitCode = 0)
     $start = @{ FilePath=$Executable; WorkingDirectory=$Directory; WindowStyle='Hidden'; PassThru=$true
         RedirectStandardOutput=(Join-Path $Directory "$Name.stdout.log"); RedirectStandardError=(Join-Path $Directory "$Name.stderr.log") }
     $owner = $null
@@ -527,6 +645,13 @@ function Invoke-TestProcess {
     }
     $process = Start-Process @start
     $null = $process.Handle
+    $observerError = $null
+    if ($WhileRunning) {
+        $elapsed = [Diagnostics.Stopwatch]::StartNew()
+        try { & $WhileRunning $process } catch { $observerError = $_ }
+        # A failed observer must not outlive the fixture or release its inputs.
+        $TimeoutMilliseconds = [Math]::Max(1L, $TimeoutMilliseconds - $elapsed.ElapsedMilliseconds)
+    }
     if (-not $process.WaitForExit($TimeoutMilliseconds)) {
         $process.Kill(); $process.WaitForExit()
         if ($owner -and -not $DeferFailureCleanup) { Complete-TestOutput $owner -Outcome Failed }
@@ -535,7 +660,8 @@ function Invoke-TestProcess {
     $process.WaitForExit()
     Get-Content -LiteralPath $start.RedirectStandardOutput
     Get-Content -LiteralPath $start.RedirectStandardError
-    if ($null -eq $process.ExitCode -or $process.ExitCode -ne 0) {
+    if ($observerError) { throw $observerError }
+    if ($null -eq $process.ExitCode -or $process.ExitCode -ne $ExpectedExitCode) {
         if ($owner -and -not $DeferFailureCleanup) { Complete-TestOutput $owner -Outcome Failed }
         throw "Test failed: $Name exit=$($process.ExitCode)"
     }

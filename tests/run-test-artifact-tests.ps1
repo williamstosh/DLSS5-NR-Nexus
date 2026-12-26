@@ -38,6 +38,63 @@ $marker = Get-Content -Raw -LiteralPath (Join-Path $linkOwner 'artifact-lifecycl
 Assert-ArtifactTest (-not (Test-Path -LiteralPath $linkTarget) -and [IO.File]::ReadAllText($linkSource) -ceq 'synthetic immutable input') 'Failure cleanup did not remove only its link'
 Assert-ArtifactTest ($marker.cleanup[0].bytes -eq 0) 'Released link was reported as newly freed input bytes'
 
+# The NTFS ReadOnly attribute belongs to the file, including every hard link.
+# Use equal bytes in two files so a digest cannot stand in for file identity.
+$immutable = Initialize-TestOutput (Join-Path $OutputDirectory 'readonly-attribute')
+$assets = Join-Path $OutputDirectory 'readonly-source'
+[void][IO.Directory]::CreateDirectory($assets)
+$original = Join-Path $assets 'immutable.dat'
+$other = Join-Path $assets 'same-bytes.dat'
+foreach ($file in $original,$other) {
+    [IO.File]::WriteAllText($file, 'immutable source')
+    [IO.File]::SetAttributes($file, [IO.File]::GetAttributes($file) -bor [IO.FileAttributes]::ReadOnly)
+}
+$staged = Join-Path $immutable 'asset.dat'
+$peer = Join-Path $immutable 'peer.dat'
+Add-TestReadOnlyInputLink $immutable $original $staged
+Add-TestReadOnlyInputLink $immutable $original $peer
+$immutableMarker = Join-Path $immutable 'artifact-lifecycle.json'
+$saved = Get-Content -Raw -LiteralPath $immutableMarker | ConvertFrom-Json -AsHashtable
+Assert-ArtifactTest ($saved.disposables[0].inputIdentity.fileId -ceq (Get-TestReadOnlyInputIdentity $original).fileId) 'Missing read-only input identity'
+Remove-TestReadOnlyInputLink $immutable $peer
+Assert-ArtifactTest (!(Test-Path -LiteralPath $peer) -and (Test-Path -LiteralPath $staged)) 'Early release did not remove exactly the selected name'
+$held = [IO.File]::Open($original, 'Open', 'Read', [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+try { Complete-TestOutput $immutable -Outcome Failed } finally { $held.Dispose() }
+$saved = Get-Content -Raw -LiteralPath $immutableMarker | ConvertFrom-Json -AsHashtable
+Assert-ArtifactTest ($saved.cleanupErrors.Count -eq 1 -and $saved.disposables.Count -eq 1 -and (Test-Path -LiteralPath $staged)) 'Shared reader did not prevent exclusive removal'
+$record = $saved.disposables[0]
+$shortcut = Join-Path $immutable 'alias'
+try {
+    New-Item -ItemType Junction -Path $shortcut -Target $assets | Out-Null
+    $throughJunction = Get-TestReadOnlyInputIdentity $original
+    $throughJunction.source = Join-Path $shortcut 'immutable.dat'
+    foreach ($incorrect in @((Get-TestReadOnlyInputIdentity $other),(Get-TestReadOnlyInputIdentity $staged),$throughJunction,$null)) {
+        if ($incorrect) { $record.inputIdentity = $incorrect } else { $record.Remove('inputIdentity') }
+        Remove-TestRegisteredDisposables $immutable $saved
+        Assert-ArtifactTest ($saved.disposables.Count -eq 1 -and (Test-Path -LiteralPath $staged)) 'Changed, aliased or missing read-only source was accepted'
+    }
+} finally {
+    if (Test-Path -LiteralPath $shortcut) { (Get-Item -LiteralPath $shortcut -Force).Delete() }
+}
+$record.inputIdentity = Get-TestReadOnlyInputIdentity $original
+Remove-TestRegisteredDisposables $immutable $saved
+Assert-ArtifactTest (!$saved.disposables.Count -and $saved.cleanup.Count -eq 1 -and $saved.cleanup[0].bytes -eq 0 -and
+    !(Test-Path -LiteralPath $staged)) 'Verified read-only link was not released'
+$saved.retained = Get-TestOutputSize $immutable
+$saved | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $immutableMarker -Encoding utf8
+foreach ($file in $original,$other) {
+    Assert-ArtifactTest (([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReadOnly) -and
+        [IO.File]::ReadAllText($file) -ceq 'immutable source') 'Fixture altered an original input'
+}
+$ordinary = Initialize-TestOutput (Join-Path $OutputDirectory 'readonly-file')
+$keptFile = Join-Path $ordinary 'ordinary.bin'
+Register-TestDisposable $ordinary $keptFile 'raw-readback'
+[IO.File]::WriteAllText($keptFile, 'ordinary read-only file')
+[IO.File]::SetAttributes($keptFile, [IO.FileAttributes]::ReadOnly)
+Complete-TestOutput $ordinary
+Assert-ArtifactTest ((Test-Path -LiteralPath $keptFile) -and
+    ([IO.File]::GetAttributes($keptFile) -band [IO.FileAttributes]::ReadOnly)) 'Ordinary read-only file was removed or changed'
+
 $nonLinkOwner = Initialize-TestOutput (Join-Path $OutputDirectory 'failed-link-reservation')
 $nonLink = Join-Path $nonLinkOwner 'other.dll'
 Register-TestDisposable -Directory $nonLinkOwner -Path $nonLink -Kind 'read-only-input-link'
