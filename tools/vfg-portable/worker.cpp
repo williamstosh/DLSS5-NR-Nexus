@@ -428,4 +428,3 @@ int wmain(int argc, wchar_t** argv) try {
 } catch (...) {
   return 2;
 }
-

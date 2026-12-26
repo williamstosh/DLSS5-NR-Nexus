@@ -119,6 +119,3 @@ try {
     Pop-Location
     $env:TEMP,$env:TMP,$env:TMPDIR = $previous
 }
-
-
-

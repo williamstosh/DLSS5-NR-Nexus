@@ -18,4 +18,3 @@ target_include_directories(nexus-vfg-worker PRIVATE
 target_compile_options(nexus-vfg-worker PRIVATE /utf-8 /Zc:__cplusplus /FIformat)
 target_link_options(nexus-vfg-worker PRIVATE /STACK:33554432)
 target_link_libraries(nexus-vfg-worker PRIVATE d3d12 dxgi d3dcompiler bcrypt version dxguid)
-
