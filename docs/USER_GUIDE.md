@@ -67,7 +67,19 @@ RHI 2.9.7.2 or later uses the full package for a cold install and reuses matchin
 
 Keep the standard install above for 64-bit DX11, DX12 and Vulkan. The separate Bridge kit targets **32- and 64-bit DX9/9Ex, DX10/10.1 and OpenGL (WGL)** plus **32-bit DX11, DX12 and Vulkan** on 64-bit Windows. The DX11 Bridge in v2.2.0 still runs inside the game.
 
-A small add-on starts the 64-bit Carrier automatically on the same GPU. The game EXE stays unchanged. Carrier receives the final image at Present, including any HUD already drawn. Bridge estimates motion with optical flow and uses a flat depth plane by default. It has no game motion vectors, separate HUD or access to earlier rendering stages.
+**Choose by the renderer the game actually uses, not the DirectX version installed in Windows.**
+
+```mermaid
+flowchart TB
+    A["64-bit DX11, DX12 or Vulkan"] --> D["Standard install, inside the game"]
+    B["DX9 / DX10 / OpenGL, or a 32-bit DX11 / DX12 / Vulkan game"] --> E["Bridge: same-GPU 64-bit Carrier"]
+    C["Older Direct3D, DirectDraw or Glide"] --> W["Compatible wrapper"]
+    W -->|"if it exposes a supported API"| E
+    D --> F["Display"]
+    E --> F
+```
+
+The Bridge sends the final game image, including any HUD already drawn, to a separate process. The game EXE stays unchanged. Motion comes from optical flow; depth defaults to a plane. Where supported, Present DLSS SR can use matching game depth. Bridge does not receive engine motion vectors or a separate HUD layer.
 
 | Goal | Bridge settings |
 | --- | --- |
@@ -1118,7 +1130,19 @@ RHI 2.9.7.2 或更新版本冷安装使用完整包，后续更新可复用匹�
 
 64 位 DX11、DX12 和 Vulkan 游戏继续按上面的常规方式安装。独立 Bridge 包面向 64 位 Windows 上的 **32／64 位 DX9／9Ex、DX10／10.1、OpenGL（WGL）游戏**，以及 **32 位 DX11、DX12、Vulkan 游戏**。v2.2.0 原有的 DX11 Bridge 仍在游戏进程内运行。
 
-轻量插件会自动启动使用同一块显卡的独立 64 位进程（Carrier），游戏 EXE 保持不变。Carrier 接收 Present 时的完整画面，包括已绘制的 HUD。Bridge 用光流估算运动，默认使用固定深度平面。此路径拿不到游戏的运动矢量或单独的 HUD 图层，也无法介入更早的画面处理阶段。
+**按游戏实际使用的渲染接口选择，不看 Windows 安装的 DirectX 版本。**
+
+```mermaid
+flowchart TB
+    A["64 位 DX11、DX12 或 Vulkan"] --> D["常规安装：在游戏进程内处理"]
+    B["DX9、DX10、OpenGL；或 32 位 DX11、DX12、Vulkan"] --> E["Bridge：同一张显卡上的独立 64 位 Carrier"]
+    C["更早的 Direct3D、DirectDraw 或 Glide"] --> W["兼容层"]
+    W -->|"转换成已支持的接口后"| E
+    D --> F["显示器"]
+    E --> F
+```
+
+Bridge 把游戏最终画面（含已绘制的 HUD）交给独立进程处理，游戏 EXE 保持不变。运动由光流估算，深度默认用平面；支持的路径可将匹配到的游戏深度交给 Present DLSS 超分。该接法拿到的不是引擎运动矢量，也没有单独的 HUD 图层。
 
 | 目的 | Bridge 设置 |
 | --- | --- |
