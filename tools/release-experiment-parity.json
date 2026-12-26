@@ -128,7 +128,7 @@
           "receipt": "^PASS case=cross-api-bridge evidence=CPU\\+MOCK dev={dev}$",
           "scenarios": ["route", "mailbox", "disconnected", "identity", "hot", "environment", "depth"],
           "expect": {
-            "depth": "^api=dx11 format=16,32 alias=refused invalid=color-only$",
+            "depth": "^api=dx10,dx11 format=16,32 alias=refused invalid=color-only$",
             "route": "^admitted=12 bits=32,64 version=matched malformed=refused$",
             "mailbox": "^posted=replaced receiver=exclusive payload=64bit released=reusable fault=device-lost$",
             "disconnected": "^refused=dx9,dx10,gl,vk sink-calls=0$",
