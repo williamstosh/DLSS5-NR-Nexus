@@ -57,7 +57,7 @@ foreach ($taskDependency in $taskLock.dependencies) {
     if ($LASTEXITCODE -ne 0) { throw "Dependency inputs are modified: $($taskDependency.path)" }
 }
 $taskSourceFiles = @(Get-ChildItem -LiteralPath $taskRoot -File | Where-Object Extension -In @('.cpp','.hpp','.h') | ForEach-Object Name)
-$taskSourceFiles += @(Get-ChildItem -LiteralPath (Join-Path $taskRoot 'shaders'),(Join-Path $taskRoot 'ui'),(Join-Path $taskRoot 'sr'),(Join-Path $taskRoot 'temporal') -File -Recurse | ForEach-Object { [IO.Path]::GetRelativePath($taskRoot, $_.FullName) })
+$taskSourceFiles += @(Get-ChildItem -LiteralPath (Join-Path $taskRoot 'shaders'),(Join-Path $taskRoot 'ui'),(Join-Path $taskRoot 'sr'),(Join-Path $taskRoot 'temporal'),(Join-Path $taskRoot 'bridge') -File -Recurse | ForEach-Object { [IO.Path]::GetRelativePath($taskRoot, $_.FullName) })
 foreach ($taskFile in $taskSourceFiles + @('version.h', 'cmake/nexus-version.cmake')) {
     if ((Get-FileHash -LiteralPath (Join-Path $taskAddon $taskFile)).Hash -cne
         (Get-FileHash -LiteralPath (Join-Path $taskRoot $taskFile)).Hash) {
@@ -105,6 +105,7 @@ try {
     }
     & $taskCmake @taskBuildArguments
     if ($LASTEXITCODE -ne 0) { throw "dlss5 build failed: $LASTEXITCODE" }
+    & (Join-Path $PSScriptRoot 'build-bridge.ps1') -RenodxRoot $taskSource -BuildDirectory $taskBuild -Configuration $Configuration -DevControl:$DevControl
     if (-not $ForTest) {
         # Both ordinary and DEV candidates carry the same native, portable ETW collector.
         $taskMonitorDirectory = Resolve-NexusProjectPath -Root $taskRoot -Path (Join-Path $taskBuild "$Configuration/NR-Nexus/monitor")

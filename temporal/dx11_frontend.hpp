@@ -551,6 +551,7 @@ class Frontend final : public IDXGISwapChain4 {
   // application's color space. Only the final DXGI writer uses hdr_target.
   DXGI_SWAP_CHAIN_DESC1 physical_description{};
   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen{};
+  standalone_xefg_output::PhysicalFullscreen physical_mode;
   std::optional<bool> changing_to_fullscreen;
   DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   bool default_source_color_space = false;
@@ -733,10 +734,6 @@ class Frontend final : public IDXGISwapChain4 {
       vfg_clean_borrow = metadata_prepare
           && SUCCEEDED(physical->GetPrivateData(NVIDIA_VFG_DX11_CLEAN_BORROW, &size, &version))
           && size == sizeof(version) && version == NVIDIA_VFG_DX11_CLEAN_BORROW_VERSION;
-      BOOL exclusive = FALSE;
-      if (physical->GetFullscreenState(&exclusive, nullptr) == S_OK) {
-        fullscreen.Windowed = !exclusive;
-      }
     } else if (window_functions.prepare != &NexusTemporalPrepareWindowDx12) {
       uint32_t version = 0;
       UINT size = sizeof(version);
@@ -788,6 +785,7 @@ class Frontend final : public IDXGISwapChain4 {
         }
       }
     }
+    RefreshFullscreenMode();
     bool format_rejected = false;
     if (hdr && FAILED(initialization = SetPhysicalColorSpace(color_space, &format_rejected))) {
       if (IsUnsupportedHdrOutput(initialization) && SUCCEEDED(device12->GetDeviceRemovedReason())) {
@@ -1163,6 +1161,11 @@ class Frontend final : public IDXGISwapChain4 {
       if (requested->Height == 0) requested->Height = area.bottom;
     }
     return requested->Width != 0 && requested->Height != 0;
+  }
+
+  void RefreshFullscreenMode(HRESULT transition = S_OK) noexcept {
+    physical_mode.Observe(physical_mode.Read(physical.Get()), transition);
+    fullscreen.Windowed = !physical_mode.mode.exclusive;
   }
 
   bool ResolveOutputExtent(DXGI_SWAP_CHAIN_DESC1* output) const {
@@ -1725,9 +1728,13 @@ class Frontend final : public IDXGISwapChain4 {
     if (changing_to_fullscreen.has_value()) {
       return (flags & DXGI_PRESENT_DO_NOT_WAIT) != 0 ? DXGI_ERROR_WAS_STILL_DRAWING : DXGI_STATUS_MODE_CHANGE_IN_PROGRESS;
     }
+    if (physical_mode.recheck && (flags & DXGI_PRESENT_TEST) == 0) {
+      RefreshFullscreenMode();
+      physical_mode.recheck = false;
+    }
     frame_active = true;
     const auto current_color_space = color_space;
-    const auto current_windowed = fullscreen.Windowed;
+    const bool current_windowed = physical_mode.LastConfirmedWindowed();
     frame_lock.unlock();
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (timing != nullptr) {
@@ -1766,11 +1773,10 @@ class Frontend final : public IDXGISwapChain4 {
         return DXGI_ERROR_INVALID_CALL;
       }
       if (nvidia_vfg_output) {
-        BOOL exclusive = FALSE;
-        const auto result = physical->GetFullscreenState(&exclusive, nullptr);
-        if (FAILED(result) || exclusive) {
+        const auto mode = physical_mode.Read(physical.Get(), false);
+        if (mode.query != S_OK || mode.exclusive) {
           retain_source = true;
-          return (FAILED(result) ? result : DXGI_ERROR_INVALID_CALL);
+          return mode.query != S_OK ? mode.query : DXGI_ERROR_INVALID_CALL;
         }
       } else if (!current_windowed) {
         return DXGI_ERROR_INVALID_CALL;
@@ -2642,6 +2648,7 @@ class Frontend final : public IDXGISwapChain4 {
     auto output = physical_description;
     output.Width = requested.Width;
     output.Height = requested.Height;
+    if (video && !changing_to_fullscreen) RefreshFullscreenMode();
     if (!ResolveOutputExtent(&output)) return DXGI_ERROR_INVALID_CALL;
     output.BufferCount = std::max(2u, requested.BufferCount);
     if (resize_route.begin != nullptr && requested.BufferCount == description.BufferCount) {
@@ -2736,6 +2743,7 @@ class Frontend final : public IDXGISwapChain4 {
     lock.lock();
     if (SUCCEEDED(result) || !resize_preserves_retry) ClearApplicationAttempt();
     if (SUCCEEDED(result)) {
+      if (!changing_to_fullscreen) RefreshFullscreenMode(result);
       if (requested.Format != description.Format && (default_source_color_space || hdr)) {
         if (requested.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
           color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
@@ -2815,12 +2823,12 @@ class Frontend final : public IDXGISwapChain4 {
     if (changing_to_fullscreen.has_value()) return DXGI_STATUS_MODE_CHANGE_IN_PROGRESS;
     if (resize_route.begin != nullptr && !end_resize_pending && !enabled && output == nullptr) {
       auto* control = OutputControl();
-      BOOL current_fullscreen = TRUE;
-      if (control->GetFullscreenState(&current_fullscreen, nullptr) == S_OK && !current_fullscreen) {
+      standalone_xefg_output::PhysicalFullscreen receiver;
+      if (receiver.Read(control).Windowed()) {
         // A repeated windowed request does not change the layout. Keep the
         // receiver, pending application attempt and frame history together.
         const auto result = control->SetFullscreenState(FALSE, nullptr);
-        if (result == S_OK) fullscreen.Windowed = TRUE;
+        if (SUCCEEDED(result)) RefreshFullscreenMode(result);
         return result;
       }
     }
@@ -2842,14 +2850,8 @@ class Frontend final : public IDXGISwapChain4 {
       changing_to_fullscreen.reset();
     }
     if (SUCCEEDED(result)) {
-      if (result == S_OK) fullscreen.Windowed = !enabled;
+      RefreshFullscreenMode(result);
       hdr_signal_pending = hdr != nullptr;
-      if (nvidia_vfg_output || video || hdr) {
-        BOOL exclusive = FALSE;
-        if (chain->GetFullscreenState(&exclusive, nullptr) == S_OK) {
-          fullscreen.Windowed = !exclusive;
-        }
-      }
       ++generation;
       display_cadence.ClearAccepted();
     }

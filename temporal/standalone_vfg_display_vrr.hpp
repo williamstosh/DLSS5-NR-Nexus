@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <optional>
 
+#include "../bridge/identity.hpp"
+
 namespace renodx::addons::dlss5::temporal_backend::standalone_vfg {
 
 enum class DisplayVrrStatus {
@@ -145,9 +147,9 @@ class DisplayVrrProbe {
     const auto read = reinterpret_cast<int32_t(__cdecl*)(void*, void*, uint32_t, DrsSetting*)>(query_(0x73BF8338));
     if (!create || !destroy || !load || !find || !global || !read) return {};
     wchar_t path[2048]{};
-    const auto length = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
-    if (!length || length >= std::size(path)) return {};
-    std::replace(path, path + length, L'\\', L'/');
+    // A cap on the game's passthrough swapchain cannot bound generated
+    // frames from a different process. Probe the physical writer here.
+    if (!bridge::DriverImagePath(GetCurrentProcessId(), path, static_cast<DWORD>(std::size(path)))) return {};
     void* session = nullptr;
     if (create(&session) != 0) return {};
     std::optional<uint32_t> fps;

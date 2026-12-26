@@ -1,0 +1,31 @@
+{
+  "schema": "nr-nexus-reshade-official/1",
+  "edition": "full-addon",
+  "version": "6.9.1",
+  "setup": {
+    "url": "https://reshade.me/downloads/ReShade_Setup_6.9.1_Addon.exe",
+    "sha256": "BBC176D567B1C4F68B91F1362FB24F3F607104A494F431D99427C2D819551F5A",
+    "bytes": 4426008,
+    "zipOffset": 156160
+  },
+  "files": {
+    "ReShade32.dll": {
+      "sha256": "7010EA5137DC50973E03D355D201D02562A3CE07B9B09FA2A495203EB4F426A8",
+      "bytes": 4495360,
+      "fileVersion": "6.9.1.2250"
+    },
+    "ReShade32.json": {
+      "sha256": "DBFDBADB8C64B398B2F8BF30469841AB8C35E10C9DA40BA69B966559D5FA15F6",
+      "bytes": 526
+    },
+    "ReShade64.dll": {
+      "sha256": "DF86E94E6ED75C8CC19866A33064CA6467E6122F8BCDB595F8D234241540852B",
+      "bytes": 5757440,
+      "fileVersion": "6.9.1.2251"
+    },
+    "ReShade64.json": {
+      "sha256": "AA21713718843E531DA396E2BFC80772C9CB3C369D6C30B836BE6B0AE812D503",
+      "bytes": 526
+    }
+  }
+}

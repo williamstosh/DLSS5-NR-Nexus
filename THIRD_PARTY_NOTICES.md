@@ -203,17 +203,54 @@ repository does not. Before distributing one, check the exact versions' licenses
 and include the required copyright, license, and NOTICE files in the package.
 The root MIT license does not relicense NVIDIA SDKs, runtime DLLs, or models.
 
-## Vulkan software-test headers
+## Vulkan headers
 
 `tools/setup-vulkan-headers.ps1` downloads the unmodified
-[Khronos Vulkan-Headers v1.4.321](https://github.com/KhronosGroup/Vulkan-Headers/tree/v1.4.321)
+[Khronos Vulkan-Headers v1.4.321](https://github.com/KhronosGroup/Vulkan-Headers/tree/2cd90f9d20df57eac214c148f3aed885372ddcfe)
 archive pinned by commit and SHA-256 in `host/tools.lock.json`.
-The headers are used by the offline Vulkan tests and remain in the local tool
-directory with their original copyright and license files. They are not vendored
-or included in add-on packages. The upstream
-[license summary](https://github.com/KhronosGroup/Vulkan-Headers/blob/v1.4.321/LICENSE.md)
-identifies Apache-2.0 and MIT; MIT-licensed files also offer Apache-2.0 except
-for `parse_dependency.py`, which is MIT only.
+The offline Vulkan tests, Bridge frontends and Vulkan WSI layers use the API
+declarations. The headers remain in the local build tools directory.
+The [upstream license summary](https://github.com/KhronosGroup/Vulkan-Headers/blob/2cd90f9d20df57eac214c148f3aed885372ddcfe/LICENSE.md)
+lists Apache-2.0 and MIT. The headers used by `bridge/vulkan.hpp` carry
+Apache-2.0 notices, including `Copyright 2015-2025 The Khronos Group Inc.`
+in `vulkan.h`, `vulkan_core.h` and `vulkan_win32.h`, and
+`Copyright 2014-2025 The Khronos Group Inc.` in `vk_platform.h`.
+`bridge/vulkan_wsi/layer.cpp` also uses
+[`vk_layer.h`](https://github.com/KhronosGroup/Vulkan-Headers/blob/2cd90f9d20df57eac214c148f3aed885372ddcfe/include/vulkan/vk_layer.h)
+(Apache-2.0, Copyright 2015-2023 The Khronos Group Inc., Valve Corporation
+and LunarG, Inc.).
+The development Bridge Kit includes the unmodified
+[Apache License, Version 2.0](https://github.com/KhronosGroup/Vulkan-Headers/blob/2cd90f9d20df57eac214c148f3aed885372ddcfe/LICENSES/Apache-2.0.txt)
+as `licenses/Vulkan-Headers/Apache-2.0.txt`.
+
+## Cross-API Bridge references
+
+The Bridge implementation in `bridge/` was developed independently.
+The following projects informed the design. No source code, binaries or
+assets from these projects were incorporated into the Bridge.
+
+| Technical reference | Area studied | Upstream license |
+| --- | --- | --- |
+| [GITC Uplift 2.1.0](https://github.com/ghostinthecamera/GITC-Uplift/blob/82db9512097c50057676f134e1bbc45a002764ca/src/client/d3d9_client.cpp) | D3D9Ex texture sharing and D3D9 readback | [MIT](https://github.com/ghostinthecamera/GITC-Uplift/blob/82db9512097c50057676f134e1bbc45a002764ca/LICENSE) |
+| [DLSS5 ReShade AIO 2.2.4](https://github.com/kibblerz/DLSS5-Reshade-AIO/blob/5947a3d123f922cba0eb7de213e9f4cfe1989236/x86-host/src/aio-carrier-host64.cpp) | An x86 client and an x64 process presenting through its own swap chain | [Apache-2.0](https://github.com/kibblerz/DLSS5-Reshade-AIO/blob/5947a3d123f922cba0eb7de213e9f4cfe1989236/LICENSE) at the repository root. The linked file also credits the MIT-licensed Feeder implementation. |
+| [DLSS5 Feeder 2.0.0](https://github.com/jlrouzies-fr/DLSS5-Feeder/blob/9bd0af3dfe2d9e13537f737f45aea0daa97a6dcd/src/feed_gl.h) | OpenGL external memory and semaphores, [D3D10 relay and synchronization](https://github.com/jlrouzies-fr/DLSS5-Feeder/blob/9bd0af3dfe2d9e13537f737f45aea0daa97a6dcd/src/feed_d3d10.h) | [MIT](https://github.com/jlrouzies-fr/DLSS5-Feeder/blob/9bd0af3dfe2d9e13537f737f45aea0daa97a6dcd/LICENSE), including the upstream notice for NIGos |
+| [Special K](https://github.com/SpecialKO/SpecialK/blob/main/src/window.cpp) | Borderless window placement and input coordinates | [GPL-3.0-or-later](https://github.com/SpecialKO/SpecialK/blob/main/src/window.cpp#L3-L19) for the referenced source |
+
+## External legacy graphics adapters
+
+The Bridge Kit ships no translation DLLs. `distribution/bridge/Inspect.ps1`
+checks separately installed releases against known hashes.
+
+| Adapter | Upstream terms |
+| --- | --- |
+| d3d8to9 1.17.0 | [BSD-2-Clause](https://github.com/crosire/d3d8to9/blob/v1.17.0/LICENSE.md), Copyright (C) 2015 Patrick Mours |
+| DXVK 3.2.1 | [zlib/libpng](https://github.com/doitsujin/dxvk/blob/v3.2.1/LICENSE). The separate [DXVK Native](https://github.com/misyltoad/dxvk-native/blob/37690ddea4405a837db83ef74e6082ee23d3d496/LICENSE) renderer used by some games comes from the game installation. |
+| [dgVoodoo2 2.87.8](https://github.com/dege-diosg/dgVoodoo2/releases/tag/v2.87.8) | [Dege's redistribution terms, section 1](https://dege.freeweb.hu/dgVoodoo2/ReadmeGeneral/) prohibit bundling in general-purpose launchers or frameworks for multiple applications. Standalone redistribution requires the original, unmodified ZIP. |
+
+The local D3D8 test in `tests/cross_api/legacy_d3d8.ps1` uses unmodified
+[`d3d8.h`, `d3d8caps.h` and `d3d8types.h` from MinGW-w64 13.0.0](https://github.com/mingw-w64/mingw-w64/tree/v13.0.0/mingw-w64-headers/include)
+(Copyright (C) 2002 Jason Edmeades, LGPL-2.1-or-later). The headers and
+test executable stay outside the packages.
 
 ## Binary package notices
 
@@ -222,13 +259,78 @@ RenoDX, ReShade, Dear ImGui, nlohmann/json, Streamline and DLSS SDK headers.
 `tools/package.ps1` obtains the applicable license texts from the commits in
 `host/lock.json`, preserves additional header copyright notices and includes
 them under `licenses/` alongside this notice and the original project license.
-The package includes `dxgi.dll` at its root, an x64 full add-on build compiled from
-[ReShade v6.9.1 source](https://github.com/crosire/reshade/tree/v6.9.1) under
-the upstream BSD-3-Clause license. This is a project-built binary rather than an official prebuilt release; its `UNOFFICIAL` label is normal. `tools/setup-bundled-reshade.ps1` uses the
-pinned inputs in `host/reshade-build.lock.json`. The archive includes the
-source and build identity in `licenses/ReShade/SOURCE.json` and the exact
-upstream runtime notices under `licenses/ReShade/Runtime/`. The archive preserves the original upstream x64 layer manifest as `Vulkan/ReShade64.json`; the same source receipt records its locked source path and SHA-256. The manual Vulkan installer uses the root `dxgi.dll` only to compare bytes against an already installed host, not to install the Vulkan layer. The main package
-includes the redistributable NVIDIA DLSS SR DLL and the community-modified
+The project builds both full add-on hosts from the pinned
+[ReShade v6.9.1 source](https://github.com/crosire/reshade/tree/564c6c1b0c5fe5861ce3adc3ce8573ef9ecd492a)
+under the [BSD-3-Clause license](https://github.com/crosire/reshade/blob/564c6c1b0c5fe5861ce3adc3ce8573ef9ecd492a/LICENSE.md).
+The `UNOFFICIAL` label identifies these project builds.
+`tools/setup-bundled-reshade.ps1` uses `host/reshade-build.lock.json`.
+Both hosts share the upstream notices in `licenses/ReShade/Runtime/`.
+Each source receipt records the corresponding DLL and original Vulkan layer
+manifest, including their SHA-256 hashes.
+
+The Bridge Kit (schema 2) requires unmodified source builds for both bundled
+hosts. Users can instead supply [official ReShade 6.9.1 with full add-on support](https://reshade.me/#download).
+The kit includes `host/reshade-official.lock.json` as `Bridge/reshade-official.lock.json`.
+It excludes the official installer and prebuilt DLLs. The Bridge extracts
+the x86 and x64 DLLs and Vulkan manifests from a local installer without
+running it, or reads them from a local directory. It checks the inputs
+against the locked hashes. The DX10, WGL and Vulkan WSI companions are
+separate NR Nexus components. The DX9 and DXGI adapters and the DX11
+depth discard and context-state observer target the object identities
+in the pinned ReShade revision above.
+
+The DX9 frontend uses these unmodified ReShade headers during compilation.
+`tools/reshade-package/dx9-headers.ps1` extracts them from that source archive
+under the private include prefix `nexus_reshade_691/`.
+The original notices are retained. The BSD-3-Clause terms supplied with the
+ReShade runtime apply.
+
+| Upstream path | Copyright | Upstream license |
+| --- | --- | --- |
+| `source/com_ptr.hpp` | Copyright (C) 2014 Patrick Mours | BSD-3-Clause OR MIT |
+| `source/reshade_api_object_impl.hpp` | Copyright (C) 2021 Patrick Mours | BSD-3-Clause |
+| `source/d3d9/d3d9_impl_swapchain.hpp` | Copyright (C) 2014 Patrick Mours | BSD-3-Clause |
+| `source/d3d9/d3d9_swapchain.hpp` | Copyright (C) 2014 Patrick Mours | BSD-3-Clause OR MIT |
+
+The optional `-BridgeSupport` build modifies staged ReShade sources for local
+testing. In `source/hook_manager.cpp` it leaves the system D3D10 shader
+compiler in charge of `D3D10CompileShader`. In `source/dxgi/dxgi_swapchain.cpp`
+it tracks explicit color space and HDR10 metadata for participating swap chains.
+`deps/glad.vcxproj` includes the `VK_EXT_hdr_metadata` declarations in the
+generated Vulkan bindings. `source/vulkan/vulkan.cpp` observes HDR metadata on
+registered swap chains and forwards the original Vulkan call. It does not
+enable the extension for the application.
+
+The same optional build adds a per-chain borderless policy in
+`source/nexus_virtual_fullscreen.hpp`, the D3D9 and DXGI factory, device and
+swap-chain sources under `source/d3d9/` and `source/dxgi/`, and their
+swap-chain headers. With the policy enabled, the proxy can preserve the
+game's fullscreen view once the underlying swap chain confirms windowed
+operation. The Vulkan build adds surface queries to the generated bindings.
+`source/vulkan/vulkan_hooks_device.cpp`, `vulkan_hooks_swapchain.cpp` and
+`vulkan.cpp` use the Nexus policy from `bridge/vk_fullscreen.hpp` for
+applications that already enable the fullscreen extension.
+
+The optional WGL patch updates `source/dll_main.cpp` and `source/addon.cpp`
+for early display mode handling and configuration changes. It adapts
+`source/opengl/opengl_hooks_wgl.cpp` for pixel format selection and swap
+delegation to the Carrier. The patch stages the MIT-licensed Nexus headers
+`bridge/wgl_fullscreen.hpp` and `bridge/wgl_swap.hpp` as
+`source/nexus_wgl_fullscreen.hpp` and `source/nexus_wgl_swap.hpp`.
+The source receipts identify the adaptations and record the source hashes.
+The original ReShade copyright and license apply to the modified builds.
+
+| Host | Archive | DLL | Vulkan manifest | Source receipt |
+| --- | --- | --- | --- | --- |
+| x64 | Main Full package and development Bridge Kit | `dxgi.dll` | `Vulkan/ReShade64.json` | `licenses/ReShade/SOURCE.json` |
+| x86 | Development Bridge Kit only | `Bridge/ReShade32.dll` | `Bridge/ReShade32.json` | `Bridge/SOURCE32.json` |
+
+The separate Bridge Kit is an unpublished development candidate. Its Vulkan
+launcher selects a matching host and manifest for the game process. The main
+package's manual Vulkan installer compares the x64 DLL with the installed host
+and leaves Vulkan layer installation to that host's setup tool.
+
+The main package includes the redistributable NVIDIA DLSS SR DLL and the community-modified
 NR DLL. The latter is copied unchanged from the release attachment pinned in
 `host/dlssnr-runtime-lock.json`; it remains subject to its applicable terms and
 is not covered by the NR Nexus MIT license.

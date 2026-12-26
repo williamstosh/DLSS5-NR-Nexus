@@ -45,6 +45,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     for (int language : {1, 14}) {
       const std::string suffix = (language == 14 ? "-zh" : "-en");
+      scenarios.push_back({.id = "carrier-controls" + suffix, .action = "carrier-controls", .language = language,
+                           .width = (language == 14 ? 480.f : 760.f), .font = 22.f});
       scenarios.push_back({.id = "dlss-sr" + suffix, .action = "r7-dlss-sr", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 22.f, .passes = 1});
       scenarios.push_back({.id = "video-sr" + suffix, .action = "r7-video-sr", .language = language,
@@ -484,6 +486,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     check(items.contains(id), "snapshot requires the actual fixed-ID custom slot");
     return Item(items.at(id));
   };
+  const auto complete_driver_worker = [&](bool draw_page) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+      runtime::CompleteDriverSettings();
+      if (draw_page) { frame(); }
+      std::this_thread::yield();
+    } while (ui::driver_settings::state.Busy() && std::chrono::steady_clock::now() < deadline);
+    check(!ui::driver_settings::state.Busy(), "the mocked driver profile worker publishes its result");
+  };
   for (const auto& scenario : scenarios) {
     if (std::find(registry["expected"].begin(), registry["expected"].end(), scenario.id)
         == registry["expected"].end()) continue;
@@ -500,6 +511,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const auto saved_vulkan_ready = runtime::temporal_vulkan_present_ready.load();
     const bool edit_reuse_snapshot = scenario.action == "edit-reuse-enabled";
     const bool updates_snapshot = scenario.action.starts_with("updates-");
+    const bool carrier_snapshot = scenario.action == "carrier-controls";
     const bool fg_panel_snapshot = scenario.action == "frame-generation-restart";
     const bool fg_mfg_frayxel_snapshot = scenario.action == "frame-generation-frayxel";
     const bool fg_mfg_vfg_snapshot = fg_mfg_frayxel_snapshot || scenario.action == "frame-generation-dlss-mfg-vfg";
@@ -512,6 +524,40 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     std::shared_ptr<temporal_client::Module> saved_amd_flow_module;
     std::function<void()> restore_hotkey_fixture;
     update::Snapshot update_evidence;
+    std::optional<ui::driver_settings::State> saved_carrier_state;
+    if (carrier_snapshot) {
+      auto& control = ui::driver_settings::state;
+      // Reopening diagnostics on the previous page may have queued a profile read.
+      // Finish it without drawing the old page or consuming an unverified write.
+      if (control.Busy()) {
+        check(!control.pending->kind && !control.pending->management && !control.RestoringGlobal(),
+              "the synthetic Carrier panel cannot replace a pending driver edit");
+        complete_driver_worker(false);
+      }
+      saved_carrier_state.emplace(std::move(control));
+      // Keep the menu's synthetic read and write paths. A profile selection
+      // must never dispatch a real per-executable driver edit.
+      control = {.read = saved_carrier_state->read, .write = saved_carrier_state->write,
+          .write_endpoint = [](driver::Endpoint, const driver::Snapshot&, driver::Kind, std::optional<uint32_t>) -> int32_t {
+            return -1;
+          },
+          .endpoint = (scenario.language == 14 ? driver::Endpoint::SOURCE : driver::Endpoint::OUTPUT),
+          .snapshot = {.status = 0, .vsync = {driver::kVsyncOn, false, 0}, .fps = {116, false, 0},
+              .source_pid = 4242, .source_status = 0, .source_fps = {0, false, 0},
+              .source_vsync = {driver::kVsyncOff, false, 0},
+              .source_profile = {.access = driver::Access::SHARED, .pid = 4242,
+                  .vrr_mode = {0, false, 0}, .vrr_override = {0, false, 0},
+                  .vrr_request = {1, false, 0}, .vrr_state = {0, false, 0}},
+              .output_profile = {.access = driver::Access::DEDICATED, .pid = 8484,
+                  .vrr_mode = {1, false, 0}, .vrr_override = {1, false, 0},
+                  .vrr_request = {0, false, 0}, .vrr_state = {1, false, 0}}}};
+      carrier_panel.emplace();
+      if (scenario.language == 1) {
+        carrier_sr_fixture = {.state = video::State::ACTIVE, .input_width = 1920, .input_height = 1080,
+            .output_width = 3840, .output_height = 2160, .before = 1, .accepted = 16,
+            .sr_motion = "nvof", .sr_depth = "current_or_plane", .reason = "active"};
+      }
+    }
     if (updates_snapshot) {
       update_evidence.addon_directory = LR"(C:\Example Game\Addons)";
       if (scenario.action == "updates-checking") {
@@ -1240,7 +1286,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     settle();
     drain_workers();
     if (scenario.action != "doc-default" && scenario.action != "r7-common"
-        && !edit_reuse_snapshot && !synthetic_window && !updates_snapshot && !fg_runtime) {
+        && !edit_reuse_snapshot && !synthetic_window && !updates_snapshot && !carrier_snapshot && !fg_runtime) {
       // The manager inherits the page's fold scope; keep its custom tools folded until explicitly clicked.
       click(find(collapsed ? "collapse_all" : "expand_all"));
     }
@@ -1951,13 +1997,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
     };
     const auto wait_for_driver = [&](bool draw_page = true) {
-      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-      do {
-        runtime::CompleteDriverSettings();
-        if (draw_page) { frame(); }
-        std::this_thread::yield();
-      } while (ui::driver_settings::state.Busy() && std::chrono::steady_clock::now() < deadline);
-      check(!ui::driver_settings::state.Busy(), "the mocked driver profile worker publishes its result");
+      complete_driver_worker(draw_page);
       if (draw_page) { fit_settings_page(); }
     };
     const auto toggle_window_details = [&](bool opening) {
@@ -4098,7 +4138,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && summary.fg == ui::Tr("Pending confirmation")
                 && summary.fg_tip.find(ui::Tr("Waiting for first valid frame")) != std::string::npos,
             "the actual F11 monitor leaves the independent accepted rate pending during warm-up");
-      for (const auto& expected : {ui::CompactMetricLabel("FPS"), "—", ui::Tr("Nexus pacing")}) {
+      for (const auto& expected : {ui::CompactMetricLabel("FPS"), "—", ui::Tr("Pending"), ui::Tr("Nexus pacing")}) {
         check(std::ranges::any_of(rendered_text, [&](const auto& text) {
           return text.window == monitor && text.text == expected;
         }), "F11 keeps its compact FPS label and marks the unmeasured rate unavailable");
@@ -4115,6 +4155,62 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }), "F11 keeps application cadence, unmeasured output and menu-only details out of the accepted rate readout");
       interaction = "production passive OnHudOverlay with synthetic 45 FPS application cadence and an Intel "
                     "window with a submitted pacing owner and no accepted or displayed rate sample";
+    }
+    if (carrier_snapshot) {
+      const auto requested = runtime::carrier_queue_limit.load();
+      if (carrier_sr_fixture.state == video::State::NOT_ATTACHED) {
+        const auto* size_hint = ui::Tr("Waiting for the output. The game image must be smaller in both dimensions.");
+        check(shows_temporal_text(ui::Tr("Waiting for first valid frame")) && !shows_temporal_text(size_hint),
+              "a retired output does not diagnose an unsupported size");
+        carrier_sr_fixture = {.state = video::State::UNSUPPORTED, .reason = "no_larger_client_area"};
+        frame();
+        check(shows_temporal_text(size_hint), "the SR size warning needs an actual size rejection");
+        carrier_sr_fixture = {};
+        frame();
+      }
+      check((requested == 1 || requested == 2) && shows_temporal_text(ui::Tr("Pending confirmation")),
+            "the Carrier queue request is valid but remains pending without a display receipt");
+      const auto current = std::string(ui::Tr("Current")) + "  ";
+      carrier_panel->observed = requested;
+      frame();
+      check(!shows_temporal_text(ui::Tr("Pending confirmation")) && !shows_temporal_text(current + "1")
+                && !shows_temporal_text(current + "2"),
+            "a matching synthetic queue limit clears both pending and mismatch indicators");
+      carrier_panel->observed = 3u - requested;
+      frame();
+      check(!shows_temporal_text(ui::Tr("Pending confirmation"))
+                && shows_temporal_text(current + std::to_string(carrier_panel->observed)),
+            "a differing queue limit displays the observed value rather than the request");
+
+      const bool show_source = scenario.language == 14;
+      for (const bool source : {!show_source, show_source}) {
+        const auto name = std::string(ui::Tr(source ? "Game PID" : "Display PID")) + (source ? "  4242" : "  8484");
+        click(find("##driver_profile"));
+        click(popup_option(name.c_str()));
+        const auto& control = ui::driver_settings::state;
+        check(control.endpoint == (source ? driver::Endpoint::SOURCE : driver::Endpoint::OUTPUT)
+                  && !control.Busy() && !control.write_status && carrier_panel->previews.at("##driver_profile") == name,
+              "switching Carrier profiles selects the requested PID without writing driver settings");
+        const auto* window = find("##driver_profile").window;
+        const auto scope = ImHashStr(source ? "source_profile" : "output_profile", 0, window->ID);
+        for (const char* id : {"##driver_vsync", "##driver_fps"}) {
+          const auto& item = items.at(ImHashStr(id, 0, scope));
+          check(item.disabled == source && window->InnerClipRect.Contains(item.rect),
+                "the shared game profile is read-only and the dedicated display controls are editable");
+        }
+        check(shows_temporal_text(ui::Tr("This profile is read-only. Changes require a dedicated profile for this executable path.")) == source
+                  && shows_temporal_text(source ? "0 / 0 / 1 / 0" : "1 / 1 / 0 / 1")
+                  && carrier_panel->previews.at("##driver_vsync") == ui::Tr(source ? "Force off" : "Force on")
+                  && carrier_panel->previews.at("##driver_fps") == (source ? ui::Tr("Off") : "116 FPS (120 Hz)"),
+              "the Carrier selector changes the displayed VRR policy, V-Sync and cap together");
+      }
+      if (show_source) carrier_panel->observed = 0;
+      io.AddMousePosEvent(-100.f, -100.f);
+      settle();
+      panel_height = std::ceil(snapshot_regions.at("carrier_controls").Max.y + font_size);
+      io.DisplaySize.y = panel_height;
+      settle();
+      interaction = "Production Carrier queue control and driver profile selector with synthetic queue readback and PID profiles";
     }
     if (updates_snapshot) {
       interaction = "production update panel; synthetic update state without network or file actions";
@@ -5253,6 +5349,30 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(snapshot_regions.contains("updates") && snapshot_regions.at("updates").Max.y <= panel_height,
             "the captured update panel fits within the fixture viewport");
     }
+    if (carrier_snapshot) {
+      const auto selector = find("##driver_profile");
+      const auto& clip = selector.window->InnerClipRect;
+      check(!selector.disabled && clip.Contains(selector.rect) && clip.Contains(snapshot_regions.at("carrier_controls")),
+            "the Carrier controls fit inside the captured viewport");
+      for (const char* label : {"Carrier queue limit (frames)", "DLSS SR at Present", "Driver profile",
+                                "VRR policy", "Driver V-Sync", "Driver FPS limit"}) {
+        check(shows_temporal_text(ui::Tr(label)), "the production Carrier panel shows each complete translated row label");
+      }
+      const bool active = scenario.language == 1;
+      check(shows_temporal_text("1920x1080 -> 3840x2160 · NR x1 -> DLSS SR") == active
+                && shows_temporal_text(ui::Tr("DLSS SR depth and motion")) == active
+                && shows_temporal_text(std::string(ui::Tr("Current depth or flat plane")) + " · " + ui::Tr("NVIDIA Optical Flow")) == active
+                && shows_temporal_text(ui::Tr("Waiting for first valid frame")) != active,
+            "the Carrier SR panel distinguishes a simulated base-frame receipt from an unattached output");
+      const auto queue_id = setting_value_id(selector.window, runtime::kSetCarrierQueueLimit);
+      for (const char* value : {"1", "2"}) {
+        const auto& item = items.at(ImHashStr(value, 0, queue_id));
+        check(!item.disabled && clip.Contains(item.rect), "both queue depth buttons are visible and enabled");
+      }
+      check(carrier_panel->observed == 0 ? shows_temporal_text(ui::Tr("Pending confirmation"))
+                                        : shows_temporal_text(std::string(ui::Tr("Current")) + "  " + std::to_string(carrier_panel->observed)),
+            "the captured queue status corresponds to the selected synthetic readback");
+    }
     if (!scenario.doc_role.empty()) {
       const std::string region = (scenario.doc_role == "gpu-comparison" ? "gpu_comparison"
                                   : scenario.doc_role == "dlss-sr" ? "dlss_sr"
@@ -5329,6 +5449,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           {"background_opacity", scenario.monitor_opacity}, {"history_seconds", 30}};
     }
     if (long_page) entry["checks"]["zero_scroll"] = true;
+    if (carrier_snapshot) {
+      entry["checks"]["carrier_queue_pending_match_and_mismatch"] = true;
+      entry["checks"]["driver_profile_selection_and_editability"] = true;
+      entry["carrier"] = {{"synthetic", true}, {"queue_requested", runtime::carrier_queue_limit.load()},
+                          {"queue_observed", (carrier_panel->observed ? Json(carrier_panel->observed) : Json(nullptr))},
+                          {"present_sr", (carrier_sr_fixture.state == video::State::ACTIVE ? "active" : "not_attached")},
+                          {"endpoint", (ui::driver_settings::state.endpoint == driver::Endpoint::SOURCE ? "source" : "output")}};
+    }
     if (fg_panel_snapshot) {
       entry["checks"]["real_ui_save_and_revert"] = true;
       entry["checks"]["restart_survives_navigation"] = true;
@@ -5811,6 +5939,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     synthetic_monitor_independent = false;
     synthetic_monitor_summary_width = 0.f;
     update_fixture = nullptr;
+    if (carrier_snapshot) {
+      carrier_panel.reset();
+      carrier_sr_fixture = {};
+      ui::driver_settings::state = std::move(*saved_carrier_state);
+    }
     hud_fixture = false;
     independent_hud_fixture = false;
     overlay_runtime_fixture = nullptr;

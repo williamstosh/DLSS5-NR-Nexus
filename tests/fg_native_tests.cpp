@@ -1350,6 +1350,13 @@ int main(int argc, char** argv) {
     return control_mask_gpu_cases::RunNativeNgx(
         argv[2], false, renodx::addons::dlss5::internal::kControlMaskDepthFar, true);
   }
+  if (argc == 4 && std::strcmp(argv[1], "--nr-evaluate-cadence") == 0) {
+    const std::string_view hz(argv[3]);
+    if (hz != "60" && hz != "45") return 1;
+    return control_mask_gpu_cases::RunNativeNgx(
+        argv[2], false, renodx::addons::dlss5::internal::kControlMaskRgb, true,
+        false, false, false, false, false, false, (hz == "60" ? 60u : 45u));
+  }
   if (argc == 3 && std::strcmp(argv[1], "--control-mask-native-ngx") == 0) {
     return control_mask_gpu_cases::RunNativeNgx(argv[2]);
   }

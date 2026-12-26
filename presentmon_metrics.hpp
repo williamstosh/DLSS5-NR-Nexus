@@ -35,8 +35,11 @@ struct Metrics {
   uint32_t submitted = 0, presented = 0, discarded = 0, unresolved = 0;
   uint32_t displayed = 0, base = 0, generated = 0, repeated = 0, unknown = 0;
   uint32_t hardware_displays = 0, pcl_samples = 0, complete_groups = 0, intervals = 0, cadence_breaks = 0;
+  uint32_t hardware_base = 0, hardware_generated = 0, hardware_repeated = 0, hardware_unknown = 0;
   uint32_t raw_role_displays = 0, writer_role_displays = 0, withdrawn_roles = 0;
   std::optional<double> fps, one_percent_low, interval_p50_ms, interval_p95_ms, interval_p99_ms;
+  // Non-repeat whole-refresh receipts on the physical QPC timeline, including untyped content.
+  std::optional<double> hardware_fps;
   // Cadence of typed, displayed base images, distinct from game-loop or simulation FPS.
   std::optional<double> displayed_base_fps, effective_multiplier, pcl_median_ms;
   // PC Latency Stats: mean unique ping-to-simulation delay plus mean
@@ -234,7 +237,12 @@ class Aggregator {
           // multiple display receipts or the cardinality of a generated batch.
           if (pending_.outcome != 'S' || pending_.expected != 1 || writer_role > 2
               || (writer_role == 1 && frame.writer_phase) || (writer_role == 2 && !frame.writer_phase)
-              || !frame.writer_backend || frame.writer_backend > 3) return failed();
+              || !frame.writer_backend || frame.writer_backend > 6
+              || (frame.writer_backend == 4 && (!frame.writer_epoch || !frame.writer_sequence || frame.writer_phase > 1))) return failed();
+          if ((frame.writer_backend == 5 || frame.writer_backend == 6)
+              && (writer_role != 1 || !frame.writer_epoch || !frame.writer_sequence
+              || !pending_.hwnd || pending_.pcl_token || frame.token || frame.kind != 'B'
+              || raw_type > 2 || frame.source == -2)) return failed();
           frame.writer_kind = (writer_role == 1 ? 'B' : 'G');
         }
       }
@@ -284,7 +292,7 @@ class Aggregator {
     }
     return true;
   }
-  Metrics Snapshot(uint64_t now_qpc, bool detailed = true) const {
+  Metrics Snapshot(uint64_t now_qpc, bool detailed = true, bool local_input = true) const {
     Metrics result{.state = state_, .status_code = code_};
     result.collector_timing = timing_;
     if (state_ != SourceState::READY || !frequency_ || !now_qpc || now_qpc < target_begin_qpc_) return result;
@@ -334,6 +342,11 @@ class Aggregator {
     std::unordered_set<uint64_t> started_tokens;
     int64_t source = -1, layer = -1;
     bool incomplete_coverage = false;
+    struct ScanCadence {
+      uint64_t previous = 0, last_id = 0, first = 0, last = 0;
+      uint32_t intervals = 0;
+    } scans;
+    bool scans_valid = true;
     GroupSource group_source = GroupSource::NONE;
     struct WriterBoundary {
       uint64_t epoch = 0, sequence = 0, last_id = 0, last_stamp = 0, last_native_stamp = 0;
@@ -393,7 +406,7 @@ class Aggregator {
         if (p.outcome == 'U') ++result.unresolved;
       }
       if (p.outcome != 'S' || !p.received) {
-        if (detailed && p.outcome == 'D' && p.input && p.input != last_input
+        if (detailed && local_input && p.outcome == 'D' && p.input && p.input != last_input
             && (dropped_inputs.empty() || dropped_inputs.back() != p.input)) {
           dropped_inputs.push_back(p.input);
         } else if (p.outcome != 'D') {
@@ -402,6 +415,7 @@ class Aggregator {
         reset_writer();
         if (p.outcome != 'D' || p.received) {
           incomplete_coverage = true;
+          scans = {};
           begin_segment();
           active_token = 0;
           result.latest_complete_multiplier.reset();
@@ -418,6 +432,7 @@ class Aggregator {
           // to precede it. This is missing current-output evidence, not an
           // ordinary old sample at the rolling window's left edge.
           incomplete_coverage = true;
+          scans = {};
           begin_segment();
           active_token = 0;
           result.latest_complete_multiplier.reset();
@@ -514,7 +529,7 @@ class Aggregator {
               group_source = GroupSource::SDK_MARKERS;
               ++result.complete_groups;
               last_group = d.stamp;
-              if (detailed && d.hardware && d.input && d.input <= p.start && d.input < d.stamp) {
+              if (detailed && local_input && d.hardware && d.input && d.input <= p.start && d.input < d.stamp) {
                 latencies.push_back(d.stamp - d.input);
               }
             }
@@ -528,7 +543,7 @@ class Aggregator {
         // FrameView's P2D endpoint is the OS flip, not a later scan/DPC.
         // All correlated displayed phases use their originating simulation,
         // but a latency ping contributes I2FS once, never once per generated frame.
-        if (detailed && p.simulation && d.token == p.pcl_token && d.os_stamp >= p.start
+        if (detailed && local_input && p.simulation && d.token == p.pcl_token && d.os_stamp >= p.start
             && p.simulation >= target_begin_qpc_ && (d.kind == 'G' || d.kind == 'B')) {
           for (uint64_t input : dropped_inputs) {
             if (input != p.input) note_input(p.simulation, input);
@@ -543,7 +558,23 @@ class Aggregator {
           dropped_inputs.clear();
         }
         ++result.displayed;
-        if (d.hardware) ++result.hardware_displays;
+        // OS-only observations carry no scan timestamp. A missing or reversed
+        // auxiliary OS clock must not reset a valid hardware interval either.
+        const bool hardware = d.hardware && d.stamp > cutoff;
+        if (hardware) {
+          ++result.hardware_displays;
+          if (d.stamp < p.start || d.stamp <= scans.previous) scans_valid = false;
+          scans.previous = d.stamp;
+          if (d.kind != 'R') {
+            // A gap in native IDs need not represent another visible image.
+            // A reused ID cannot establish a second independent scan.
+            if (!d.present_id || *d.present_id <= scans.last_id) scans_valid = false;
+            scans.last_id = d.present_id.value_or(0);
+            if (scans.first) ++scans.intervals;
+            else scans.first = d.stamp;
+            scans.last = d.stamp;
+          }
+        }
         if (d.raw_kind != 'U') ++result.raw_role_displays;
         if (d.writer_kind != 'U') ++result.writer_role_displays;
         if (d.kind == 'U' && (d.raw_kind != 'U' || d.writer_kind != 'U')) ++result.withdrawn_roles;
@@ -551,6 +582,7 @@ class Aggregator {
           case 'B':
             ++packet_base;
             ++result.base;
+            if (hardware) ++result.hardware_base;
             if (detailed && stamp) {
               if (first_base) ++base_intervals;
               else first_base = stamp;
@@ -560,14 +592,17 @@ class Aggregator {
           case 'G':
             ++packet_generated;
             ++result.generated;
+            if (hardware) ++result.hardware_generated;
             break;
           case 'R':
             ++packet_other;
             ++result.repeated;
+            if (hardware) ++result.hardware_repeated;
             continue;
           default:
             ++packet_other;
             ++result.unknown;
+            if (hardware) ++result.hardware_unknown;
             first_base = last_base = 0;
             base_intervals = 0;
             break;
@@ -601,6 +636,9 @@ class Aggregator {
       return result;
     }
     result.hardware_only = result.displayed && result.hardware_displays == result.displayed;
+    if (scans_valid && scans.intervals && now_qpc - scans.last <= stale) {
+      result.hardware_fps = static_cast<double>(frequency_) * scans.intervals / (scans.last - scans.first);
+    }
     if (!last_group || now_qpc - last_group > stale) result.latest_complete_multiplier.reset();
     if (result.latest_complete_multiplier) result.latest_complete_group_source = group_source;
     result.pcl_samples = static_cast<uint32_t>(latencies.size());

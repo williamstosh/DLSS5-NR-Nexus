@@ -13,7 +13,6 @@ inline DWORD target_pid;
 inline bool pcl_enabled;
 inline uint64_t frequency, watermark;
 using PresentKey = std::pair<uint64_t, uint64_t>;        // swap chain, DXGI start QPC
-using Plane = std::tuple<uint64_t, uint32_t, uint32_t>;  // adapter, VidPn source, layer
 struct Batch {
   uint64_t ping{}, input{}, begin{}, simulation{};
   bool ambiguous_simulation{};

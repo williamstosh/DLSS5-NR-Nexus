@@ -13,6 +13,8 @@ struct PendingFgSetting {
   std::shared_ptr<std::optional<bool>> saved;
 };
 inline std::optional<PendingFgSetting> pending_fg_setting;
+inline Json pending_fullscreen;
+inline ULONGLONG fullscreen_deadline = 0;
 
 inline Json last_request;
 inline Json last_receipt;
@@ -24,7 +26,8 @@ inline bool IsFoveatedLayoutSetting(std::string_view key) {
 inline bool Allowed(std::string_view key) {
   constexpr std::string_view base[] = {
       "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
-      kSetIndependentDxgiBackend.key, kSetIndependentVfgMultiplier.key, kSetIndependentFgOutputFps.key,
+      kSetIndependentDxgiBackend.key, kSetDlssMfgModel.key, kSetIndependentVfgMultiplier.key, kSetIndependentFgOutputFps.key,
+      kSetFrayxelHudProtection.key,
       kSetDlssMfgMultiplier.key, kSetDlssMfgDynamic.key, kSetDlssMfgDynamicMaximum.key, kSetDlssMfgDynamicTarget.key,
       kSetStreamlineLimiter.key, kSetStreamlineLimitFps.key,
       kSetIndependentVfgDynamic.key, kSetIndependentVfgDynamicMaximum.key, kSetIndependentFgDynamicTarget.key,
@@ -52,7 +55,7 @@ inline bool Allowed(std::string_view key) {
 }
 
 inline bool IsReceiptOnlySetting(std::string_view key) noexcept {
-  if (key == kSetAmdFlowRefinement.key
+  if (key == kSetAmdFlowRefinement.key || key == kSetFrayxelHudProtection.key
       || IsDlssSrSetting(key) || IsHdrSetting(key)
       || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key
       || key == kSetIndependentXeFGDynamic.key || key == kSetIndependentXeFGDynamicMaximum.key
@@ -99,6 +102,11 @@ inline Json Snapshot(bool include_spatial = false) {
   const auto identity = Identity();
   const auto now = SteadyNowNs();
   Json settings = Json::object();
+  settings[kSetFullscreenMode.key] = static_cast<uint32_t>(kSetFullscreenMode.Get());
+  if (const auto source = bridge::ReadSourceIdentity()) {
+    settings[kSetCarrierQueueLimit.key] = static_cast<uint32_t>(kSetCarrierQueueLimit.Get());
+    state["carrier_queue_limit"] = source->carrier_queue_limit ? Json(source->carrier_queue_limit) : Json(nullptr);
+  }
   for (const auto& group : kSettingSections) {
     for (const auto* setting : group) {
       if (Allowed(setting->key) && !IsReceiptOnlySetting(setting->key)) {
@@ -244,6 +252,7 @@ inline Json Snapshot(bool include_spatial = false) {
         if (group && !group->disabled) {
           const auto& rate = *actual.dlss_rate;
           streamline = {{"output_generation", selected_output.generation}, {"sampled_ns", stream.temporal_fg_status_ns},
+              {"installed_model", actual.dlss ? Json(actual.dlss->model) : Json(nullptr)},
               {"sdk_group_multiplier", group->delivered ? Json(group->delivered) : Json(nullptr)},
               {"submitted_multiplier", group->submitted ? Json(group->submitted) : Json(nullptr)},
               {"dynamic", group->dynamic}, {"driver_dynamic", rate.driver_status_valid ? Json(rate.driver_dynamic) : Json(nullptr)},
@@ -1434,6 +1443,16 @@ inline Json Execute(const Json& request) {
             {"nr_motion", video.nr_motion}, {"guide_width", video.guide_width}, {"guide_height", video.guide_height},
             {"deferred_wait", video.flow_deferred},
             {"before", video.before}, {"after", video.after}, {"accepted", video.accepted}};
+        const auto present_sr = sr::video::SnapshotPresentSr();
+        response["present_sr"] = {
+            {"state", video_capture::StateName(present_sr.state)},
+            {"input_width", present_sr.input_width}, {"input_height", present_sr.input_height},
+            {"output_width", present_sr.output_width}, {"output_height", present_sr.output_height},
+            {"quality", present_sr.level}, {"preset", present_sr.preset},
+            {"motion", present_sr.sr_motion}, {"depth", present_sr.sr_depth}, {"reason", present_sr.reason},
+            {"sdk_result", present_sr.sdk_result},
+            {"guide_width", present_sr.guide_width}, {"guide_height", present_sr.guide_height},
+            {"before", present_sr.before}, {"after", present_sr.after}, {"accepted", present_sr.accepted}};
         const bool ngx_reported = status.active && status.ngx_preset > 0;
         response["sr"] = {
             {"token", status.token}, {"source", status.token == 0 ? "unknown" : source_name(status.source)},
@@ -1918,6 +1937,48 @@ inline Json Execute(const Json& request) {
   const auto key = (resource_strategy_command ? std::string(presets::ADAPTIVE_RESOURCE_STRATEGY_KEY) : request["key"].get<std::string>());
   const auto& value = *entry;
   response["requested"] = (resource_strategy_command ? Json{{"mode", value}} : Json{{"key", key}, {"value", value}});
+  if (key == kSetCarrierQueueLimit.key) {
+    if (!bridge::IsCarrierProcess() || !value.is_number_integer() || (value != 1 && value != 2)) {
+      response["reason"] = "invalid_value";
+      return finish();
+    }
+    const auto limit = value.get<uint32_t>();
+    const bool unchanged = static_cast<uint32_t>(kSetCarrierQueueLimit.Get()) == limit;
+    if (!unchanged) kSetCarrierQueueLimit.Commit(static_cast<float>(limit));
+    const bool accepted = static_cast<uint32_t>(kSetCarrierQueueLimit.Get()) == limit;
+    response["ok"] = accepted;
+    response["status"] = accepted ? (unchanged ? "unchanged" : "applied") : "rejected";
+    response["reason"] = accepted ? "configuration_committed" : "configuration_unconfirmed";
+    return finish();
+  }
+  if (key == kSetFullscreenMode.key) {
+    if (!value.is_number_integer() || (value != 0 && value != 1)) {
+      response["reason"] = "invalid_value";
+      return finish();
+    }
+    // The source acknowledges the preference independently of later HWND and
+    // physical present observations. Never block a render callback to wait.
+    const bool waiting = !pending_fullscreen.is_null() && pending_fullscreen["id"] == *id;
+    if (waiting && pending_fullscreen != request) {
+      return {{"id", *id}, {"ok", false}, {"status", "rejected"}, {"reason", "request_id_reused"}};
+    }
+    const auto mode = value.get<uint32_t>();
+    const bool unchanged = !waiting && static_cast<uint32_t>(kSetFullscreenMode.Get()) == mode;
+    if (!waiting && !unchanged) {
+      kSetFullscreenMode.Commit(static_cast<float>(mode));
+      fullscreen_deadline = GetTickCount64() + 1500;
+    }
+    const bool accepted = static_cast<uint32_t>(kSetFullscreenMode.Get()) == mode;
+    if (!accepted && bridge::IsCarrierProcess() && GetTickCount64() < fullscreen_deadline) {
+      pending_fullscreen = request;
+      return {{"status", "awaiting_configuration_receipt"}};
+    }
+    pending_fullscreen = nullptr;
+    response["ok"] = accepted;
+    response["status"] = accepted ? (unchanged ? "unchanged" : "applied") : "rejected";
+    response["reason"] = accepted ? "configuration_committed" : "source_preference_unconfirmed";
+    return finish();
+  }
   const auto* setting = preset_ui::FindSetting(key);
   const auto* rule = presets::FindRule(key);
   const bool is_foveated_toggle = setting == &kSetFoveatedEnabled;
@@ -2013,7 +2074,8 @@ inline Json Execute(const Json& request) {
       setting->Commit(value.get<bool>() ? 1.f : 0.f);
     }
     applied = preset_ui::ReadSetting(key) == value;
-  } else if (IsHdrSetting(key) || is_foveated_layout || setting == &kSetIndependentDxgiBackend
+  } else if (IsHdrSetting(key) || is_foveated_layout || setting == &kSetIndependentDxgiBackend || setting == &kSetDlssMfgModel
+             || setting == &kSetFrayxelHudProtection
              || setting == &kSetXeFGInterpolations || setting == &kSetXeFGHighMultiplierPacing
              || setting == &kSetDlssMfgMultiplier || setting == &kSetDlssMfgDynamic
              || setting == &kSetDlssMfgDynamicMaximum || setting == &kSetDlssMfgDynamicTarget

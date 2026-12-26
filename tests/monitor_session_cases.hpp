@@ -1680,16 +1680,26 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
                 && std::string_view(displayed.summary.fps_tip) == "PresentMon: hardware display timing",
             "current PM display FPS and PCL bypass the independent accepted-rate callback");
       measured.hardware_only = false;
+      measured.hardware_displays = 5;
+      measured.hardware_base = 2;
+      measured.hardware_generated = 1;
+      measured.hardware_repeated = 1;
+      measured.hardware_unknown = 1;
+      measured.hardware_fps = 59.95;
       set_measurement(measured);
       const auto& os = r::RefreshMonitorSnapshot(true).monitor;
       check(accepted_reads == 0 && os.summary.fps == "116"
+                && std::string_view(os.summary.fps_label) == "OS FPS"
+                && os.summary.hardware.fps == measured.hardware_fps
+                && ui::FpsTooltip(os.summary).find("2 / 1 / 1 / 1") != std::string::npos
                 && std::string_view(os.summary.fps_tip) == "PresentMon: OS display timing",
-            "repeated display rate bypasses fallback and still updates the timing source label");
+            "an unchanged OS rate keeps hardware-only timing and role evidence separate");
       const auto expect_fallback = [&] {
         const auto reads = accepted_reads;
         const auto& fallback = r::RefreshMonitorSnapshot(true).monitor;
         check(accepted_reads == reads + 1 && fallback.output_rates.accepted_output_fps == 93.
                   && fallback.summary.fps == "93"
+                  && !fallback.summary.hardware.fps && !fallback.summary.hardware.base
                   && std::string_view(fallback.summary.fps_label) == "Submitted FPS"
                   && std::string_view(fallback.summary.fps_tip) == "Physically accepted FPS",
               "missing, stale or retargeted display evidence immediately reads the owned submission fallback");

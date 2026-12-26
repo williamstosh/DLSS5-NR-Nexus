@@ -50,6 +50,10 @@ struct PresentInputDx12 {
   // through this pointer to avoid falling back to synchronous Feature Create.
   ContextDx12** prepared_feature = nullptr;
   uint64_t prepared_source_generation = 0;
+  // Present SR supplies a larger, prefilled RTV in COMMON. The original
+  // image remains the input and stays untouched, including its alpha.
+  ID3D12Resource* upscale_target = nullptr;
+  int upscale_preset = 0;
 };
 
 struct PresentRecordDx12 {
@@ -129,9 +133,10 @@ class PresentDx12 {
 
   // Render-resolution vectors are not externally dilated, even at 1:1.
   // The actual guide grid affects only material mapping, not Feature Create.
-  static ConfigurationDx12 FeatureConfiguration(uint32_t width, uint32_t height, bool hdr, bool mv_has_jitter) {
+  static ConfigurationDx12 FeatureConfiguration(uint32_t width, uint32_t height, bool hdr, bool mv_has_jitter,
+                                               UpscaleDx12 upscale = {}) {
     return {.width = width, .height = height, .hdr = hdr, .depth_inverted = true,
-            .motion_low_resolution = true, .motion_includes_jitter = mv_has_jitter, .auto_exposure = hdr};
+            .motion_low_resolution = true, .motion_includes_jitter = mv_has_jitter, .auto_exposure = hdr, .upscale = upscale};
   }
 
   PresentRecordDx12 Record(RuntimeDx12* runtime, const PresentInputDx12& input) {
@@ -165,6 +170,8 @@ class PresentDx12 {
     }
 
     const auto desc = source->color->GetDesc();
+    auto* destination = input.upscale_target ? input.upscale_target : source->color;
+    const auto target = input.upscale_target ? destination->GetDesc() : desc;
     const auto motion_desc = guides->motion->GetDesc();
     const auto depth_desc = guides->depth->GetDesc();
     const auto is_texture = [](const D3D12_RESOURCE_DESC& value) {
@@ -177,7 +184,7 @@ class PresentDx12 {
         || !runtime->CanRecord(input.commands) || !runtime->Owns(input.queue)
         || input.commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT
         || input.queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT
-        || (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0
+        || (target.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0
         || guides->width == 0 || guides->height == 0
         || motion_desc.Width != guides->width || depth_desc.Width != guides->width
         || motion_desc.Height != guides->height || depth_desc.Height != guides->height
@@ -196,6 +203,15 @@ class PresentDx12 {
     const auto source_width = static_cast<uint32_t>(desc.Width);
     const bool whole = source->visible_width == 0 && source->visible_height == 0
                        && source->visible_x == 0 && source->visible_y == 0;
+    UpscaleDx12 upscale;
+    if (input.upscale_target) {
+      if (!whole || !is_texture(target) || !runtime->Owns(destination) || target.Format != desc.Format
+          || target.Width <= desc.Width || target.Height <= desc.Height || target.Width > UINT32_MAX
+          || !sr::ValidPreset(static_cast<uint32_t>(input.upscale_preset))) {
+        return {.status = {.result = Result::INVALID_INPUT, .reason = "invalid_present_sr_target"}};
+      }
+      upscale = {static_cast<uint32_t>(target.Width), target.Height, input.upscale_preset};
+    }
     PresentConstantsDx12 constants{
         .width = (whole ? source_width : source->visible_width), .height = (whole ? desc.Height : source->visible_height), .x = source->visible_x, .y = source->visible_y, .source_width = source_width, .source_height = desc.Height, .guide_width = guides->width, .guide_height = guides->height};
     if (constants.width == 0 || constants.height == 0 || uint64_t(constants.x) + constants.width > desc.Width
@@ -232,15 +248,15 @@ class PresentDx12 {
     constants.flags = (prepare_color ? PREPARE_COLOR : 0u) | (expand_guides ? EXPAND_GUIDES : 0u)
                       | (hdr_pq ? PQ : 0u) | (IsSrgb(srv_format) ? SRGB_INPUT : 0u) | (IsSrgb(rtv_format) ? SRGB_OUTPUT : 0u)
                       | (use_conflict ? AMD_CURRENT_ONLY : 0u) | (sdr ? LDR : 0u);
-    const Shape shape{.source_width = source_width, .source_height = desc.Height, .guide_width = guides->width, .guide_height = guides->height, .width = constants.width, .height = constants.height, .x = constants.x, .y = constants.y, .source_format = desc.Format, .rtv_format = rtv_format, .space = source->color_space, .prepare_color = prepare_color, .expand_guides = expand_guides, .mv_has_jitter = input.estimated_motion_has_jitter, .jitter = input.jitter};
+    const Shape shape{.source_width = source_width, .source_height = desc.Height, .guide_width = guides->width, .guide_height = guides->height, .width = constants.width, .height = constants.height, .x = constants.x, .y = constants.y, .source_format = desc.Format, .rtv_format = rtv_format, .space = source->color_space, .prepare_color = prepare_color, .expand_guides = expand_guides, .mv_has_jitter = input.estimated_motion_has_jitter, .jitter = input.jitter, .upscale = upscale};
+    const auto configuration = FeatureConfiguration(shape.width, shape.height, !sdr, shape.mv_has_jitter, upscale);
     const bool material_changed = runtime_ != nullptr && (runtime_ != runtime || queue_.Get() != input.queue || shape_ != shape);
     if ((material_changed || context_ == nullptr) && input.prepared_feature != nullptr) {
       if (*input.prepared_feature == nullptr) {
         return {.status = {.result = Result::BUSY, .reason = "feature_preparation_pending"}};
       }
       if (input.prepared_source_generation != source->source_generation
-          || !(*input.prepared_feature)->PreparedFor(runtime,
-              FeatureConfiguration(shape.width, shape.height, !sdr, shape.mv_has_jitter), input.queue)) {
+          || !(*input.prepared_feature)->PreparedFor(runtime, configuration, input.queue)) {
         return {.status = {.result = Result::INVALID_INPUT, .reason = "feature_preparation_mismatch"}};
       }
     }
@@ -256,8 +272,7 @@ class PresentDx12 {
       if (input.prepared_feature != nullptr) {
         context_ = std::exchange(*input.prepared_feature, nullptr);
       } else {
-        const auto ready = ContextDx12::Create(
-            runtime, FeatureConfiguration(shape.width, shape.height, !sdr, shape.mv_has_jitter), &context_);
+        const auto ready = ContextDx12::Create(runtime, configuration, &context_);
         if (ready.result != Result::READY) return {.status = ready};
       }
     }
@@ -283,7 +298,7 @@ class PresentDx12 {
     };
     auto* commands = input.commands;
     auto& slot = *free;
-    slot = {.recording = input.recording, .generation = source->source_generation, .sequence = source->source_sequence, .estimated_motion = input.estimated_motion, .resources = {source->color, guides->motion, guides->depth, (use_conflict ? guides->confidence : nullptr)}};
+    slot = {.recording = input.recording, .generation = source->source_generation, .sequence = source->source_sequence, .estimated_motion = input.estimated_motion, .resources = {source->color, guides->motion, guides->depth, (use_conflict ? guides->confidence : nullptr), input.upscale_target}};
     pending_recording_ = input.recording;
     ID3D12DescriptorHeap* heaps[]{views_.Get()};
     Transition(commands, source->color, source->color_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -329,22 +344,31 @@ class PresentDx12 {
     const D3D12_RENDER_TARGET_VIEW_DESC rtv{.Format = rtv_format, .ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D, .Texture2D = {}};
     const D3D12_CPU_DESCRIPTOR_HANDLE render_view{targets_->GetCPUDescriptorHandleForHeapStart().ptr
                                                   + SIZE_T(index) * target_increment_};
-    runtime->device->CreateRenderTargetView(source->color, &rtv, render_view);
+    runtime->device->CreateRenderTargetView(destination, &rtv, render_view);
     Transition(commands, output_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     if (use_conflict) {
       Transition(commands, guides->confidence, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                  D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
-    Transition(commands, source->color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (input.upscale_target) {
+      Transition(commands, source->color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, source->color_state);
+      Transition(commands, destination, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+      // The pixel shader maps confidence in the output grid. The prepare
+      // dispatch above used the original image grid for motion and depth.
+      constants.width = constants.source_width = upscale.width;
+      constants.height = constants.source_height = upscale.height;
+    } else {
+      Transition(commands, destination, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
     commands->SetDescriptorHeaps(1, heaps);
     commands->SetGraphicsRootSignature(root_.Get());
     commands->SetPipelineState(present_.Get());
     commands->SetGraphicsRoot32BitConstants(0, sizeof(constants) / sizeof(uint32_t), &constants, 0);
     commands->SetGraphicsRootDescriptorTable(1, gpu(6));
     const D3D12_VIEWPORT viewport{static_cast<float>(shape.x), static_cast<float>(shape.y),
-                                  static_cast<float>(shape.width), static_cast<float>(shape.height), 0.f, 1.f};
+                                  static_cast<float>(constants.width), static_cast<float>(constants.height), 0.f, 1.f};
     const D3D12_RECT scissor{static_cast<LONG>(shape.x), static_cast<LONG>(shape.y),
-                             static_cast<LONG>(shape.x + shape.width), static_cast<LONG>(shape.y + shape.height)};
+                             static_cast<LONG>(shape.x + constants.width), static_cast<LONG>(shape.y + constants.height)};
     commands->RSSetViewports(1, &viewport);
     commands->RSSetScissorRects(1, &scissor);
     commands->OMSetRenderTargets(1, &render_view, FALSE, nullptr);
@@ -355,7 +379,8 @@ class PresentDx12 {
       Transition(commands, guides->confidence, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
-    Transition(commands, source->color, D3D12_RESOURCE_STATE_RENDER_TARGET, source->color_state);
+    Transition(commands, destination, D3D12_RESOURCE_STATE_RENDER_TARGET,
+               input.upscale_target ? D3D12_RESOURCE_STATE_COMMON : source->color_state);
     slot.rgb_recorded = true;
     return {.status = evaluated, .needs_resolution = true, .recorded_rgb = true,
             .experimental_zero_jitter = input.jitter == FrameJitterDx12::EXPERIMENTAL_ZERO,
@@ -440,12 +465,13 @@ class PresentDx12 {
     DXGI_COLOR_SPACE_TYPE space;
     bool prepare_color, expand_guides, mv_has_jitter;
     FrameJitterDx12 jitter;
+    UpscaleDx12 upscale;
     bool operator==(const Shape&) const = default;
   };
   struct Slot {
     uint64_t recording = 0, generation = 0, sequence = 0;
     EstimatedMotionDx12 estimated_motion = EstimatedMotionDx12::NONE;
-    std::array<Resource, 4> resources;
+    std::array<Resource, 5> resources;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     uint64_t value = 0;
     bool sdk_recorded = false, rgb_recorded = false;
@@ -514,13 +540,17 @@ class PresentDx12 {
     hr = device->CreateDescriptorHeap(&views, IID_PPV_ARGS(&views_));
     if (SUCCEEDED(hr)) hr = device->CreateDescriptorHeap(&targets, IID_PPV_ARGS(&targets_));
     if (FAILED(hr)) return {.hresult = hr, .reason = "dlaa_color_descriptors_failed"};
-    const auto make_texture = [&](DXGI_FORMAT format, Resource* image) {
+    const auto make_texture = [&](DXGI_FORMAT format, Resource* image, bool target = false) {
       const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
-      const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = shape.width, .Height = shape.height, .DepthOrArraySize = 1, .MipLevels = 1, .Format = format, .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+      const bool scale = target && shape.upscale.width != 0;
+      const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+          .Width = scale ? shape.upscale.width : shape.width, .Height = scale ? shape.upscale.height : shape.height,
+          .DepthOrArraySize = 1, .MipLevels = 1, .Format = format, .SampleDesc = {1, 0},
+          .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
       return device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
                                              nullptr, IID_PPV_ARGS(image->ReleaseAndGetAddressOf()));
     };
-    hr = make_texture(DXGI_FORMAT_R16G16B16A16_FLOAT, &output_);
+    hr = make_texture(DXGI_FORMAT_R16G16B16A16_FLOAT, &output_, true);
     if (SUCCEEDED(hr) && shape.prepare_color) hr = make_texture(DXGI_FORMAT_R16G16B16A16_FLOAT, &color_);
     if (SUCCEEDED(hr) && shape.expand_guides) hr = make_texture(DXGI_FORMAT_R16G16_FLOAT, &motion_);
     if (SUCCEEDED(hr) && shape.expand_guides) hr = make_texture(DXGI_FORMAT_R16_FLOAT, &depth_);

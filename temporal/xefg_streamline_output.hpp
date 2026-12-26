@@ -20,6 +20,8 @@
 #include "xefg_streamline_provider.hpp"
 
 #if defined(NR_NEXUS_DEV_CONTROL)
+#include <cstdio>
+
 #include "dev_xefg_stage_timing.hpp"
 #endif
 
@@ -65,6 +67,10 @@ class Session {
     return host.Supports(description, color_space, interpolations);
   }
   bool Unavailable() const noexcept { return unavailable_.load(std::memory_order_acquire) || host.ColorOnlyRejected(); }
+  // The outgoing writer owns its queue and all provider inputs. A successful
+  // SDK disable alone does not imply that those resources have retired.
+  void ReportInputRetirement(bool drained) noexcept { inputs_retired_ = drained; }
+  bool TakeInputRetirement() noexcept { return std::exchange(inputs_retired_, false); }
 #if defined(NR_NEXUS_DEV_CONTROL)
   struct FailureEvidence {
     const char* reason = "";
@@ -80,6 +86,7 @@ class Session {
     std::lock_guard lock(failure_mutex_);
     return failure_;
   }
+  void SetFailureLogger(sl::PFun_LogMessageCallback* logger) noexcept { failure_logger_ = logger; }
 #endif
 
   struct OutputEvidence {
@@ -227,13 +234,13 @@ class Session {
 
   HRESULT DisableForHandoff(bool nonblocking) noexcept {
     const auto hr = host.Disable(nonblocking);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ReportLateCallback();
+#endif
     if (FAILED(hr) && hr != DXGI_ERROR_WAS_STILL_DRAWING) {
 #if defined(NR_NEXUS_DEV_CONTROL)
-      {
-        std::lock_guard lock(failure_mutex_);
-        if (!*failure_.reason) failure_ = {.reason = "Disable", .stage = host.LastStage(), .present_result = hr,
-                                          .activation_result = host.LastResult()};
-      }
+      CaptureFirstFailure({.reason = "Disable", .stage = host.LastStage(), .present_result = hr,
+                           .activation_result = host.LastResult()}, {}, 0);
 #endif
       unavailable_.store(true, std::memory_order_release);
     }
@@ -250,7 +257,13 @@ class Session {
     return S_OK;
   }
 
-  virtual HRESULT Close() noexcept { return host.Close(); }
+  virtual HRESULT Close() noexcept {
+    const auto hr = host.Close();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ReportLateCallback();
+#endif
+    return hr;
+  }
 
   virtual HRESULT Present(IDXGISwapChain4* chain, UINT interval, UINT flags, const Inputs* inputs,
                           std::span<ID3D12Resource* const> images, Submission* submission) noexcept {
@@ -292,6 +305,9 @@ class Session {
     // callback. A missing phase invalidates this report, not future inference.
     if (!provider.NativeInference()) {
       CompleteProvider(requested, bound, recorded, receipt, result, batch.interpolations, frame.color_only);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ReportLateCallback();
+#endif
     }
     submission->interpolated = !host.ColorOnlyRejected() && submission->ConfirmedInterpolation(result);
     if (output_evidence_ != nullptr) {
@@ -350,6 +366,8 @@ class Session {
           TraceLoggingUInt32(recorded.evaluations, "Evaluations"), TraceLoggingUInt32(recorded.recorded_mask, "RecordedMask"),
           TraceLoggingUInt32(recorded.rejected, "Rejected"), TraceLoggingUInt32(recorded.disabled, "Disabled"),
           TraceLoggingString(recorded.disabled_by, "DisabledBy"),
+          TraceLoggingString(recorded.rejected_by, "RejectedBy"), TraceLoggingBool(recorded.callback_timeout, "CallbackTimeout"),
+          TraceLoggingUInt32(recorded.received_mask, "ReceivedMask"), TraceLoggingUInt64(recorded.binding_generation, "BindingGeneration"),
           TraceLoggingUInt64(receipt.input_value, "InputFenceValue"), TraceLoggingHResult(result, "Result"));
     }
 #endif
@@ -392,17 +410,13 @@ class Session {
     if (!failed_activation && (!requested || bound) && receipt.rejected == 0
         && (!receipt.incomplete || receipt.callbacks_retired)) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
-    {
-      std::lock_guard lock(failure_mutex_);
-      if (!*failure_.reason) {
-        failure_ = {.reason = failed_activation ? "Activation" : !bound ? "BatchUnbound"
-                              : receipt.rejected ? (*receipt.rejected_by ? receipt.rejected_by : "Rejected") : "IncompleteBatch",
-                    .stage = presentation.stage, .present_result = result,
-                    .activation_result = presentation.activation_result, .provider = receipt,
-                    .token = presentation.token, .presented = presentation.presented, .status = presentation.status,
-                    .state_valid = presentation.state_valid, .reset = presentation.reset, .input_value = presentation.input_value};
-      }
-    }
+    CaptureFirstFailure({.reason = failed_activation ? "Activation" : !bound ? "BatchUnbound"
+                                     : receipt.rejected ? (*receipt.rejected_by ? receipt.rejected_by : "Rejected") : "IncompleteBatch",
+                         .stage = presentation.stage, .present_result = result,
+                         .activation_result = presentation.activation_result, .provider = receipt,
+                         .token = presentation.token, .presented = presentation.presented, .status = presentation.status,
+                         .state_valid = presentation.state_valid, .reset = presentation.reset, .input_value = presentation.input_value},
+                        presentation, interpolations);
 #endif
     unavailable_.store(true, std::memory_order_release);
     // The VFG writer records the GPU read fences after Present returns.
@@ -420,11 +434,61 @@ class Session {
 #if defined(NR_NEXUS_DEV_CONTROL)
   mutable std::mutex failure_mutex_;
   FailureEvidence failure_;
+  sl::PFun_LogMessageCallback* failure_logger_ = nullptr;
+
+  template <typename... Args>
+  void ReportFailure(const char* format, Args... args) const noexcept {
+    const auto last_error = GetLastError();
+    char line[1024]{};
+    const auto length = std::snprintf(line, sizeof(line), format, args...);
+    if (length > 0 && static_cast<size_t>(length) < sizeof(line)) {
+      try {
+        failure_logger_(sl::LogType::eWarn, line);
+      } catch (...) {
+        // A diagnostic sink cannot interrupt the physical writer.
+      }
+    }
+    SetLastError(last_error);
+  }
+
+  void ReportLateCallback() noexcept {
+    if (!failure_logger_) return;
+    if (const auto late = provider.TakeLateCallback()) {
+      ReportFailure("late Evaluate without active batch qpc=%lld tid=%lu binding=%llu quarantined=%d last_closed_epoch=%llu last_closed_sequence=%llu",
+                    late->qpc, late->tid, late->generation, late->quarantined, late->last_epoch, late->last_sequence);
+    }
+  }
+
+  void CaptureFirstFailure(const FailureEvidence& evidence, const Receipt& actual, uint32_t configured) noexcept {
+    {
+      std::lock_guard lock(failure_mutex_);
+      if (*failure_.reason) return;
+      failure_ = evidence;
+    }
+    if (!failure_logger_) return;
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    const auto& p = evidence.provider;
+    ReportFailure("first provider failure reason=%s stage=%s qpc=%lld epoch=%llu sequence=%llu binding=%llu "
+                  "token=%u frame=%llu hr=0x%08lx sl=%d activation=%d enabled=%d state_valid=%d status=%u reset=%d "
+                  "configured=%u reported=%u requested=%u evaluations=%u received=0x%x recorded=0x%x "
+                  "disabled=%u disabled_by=%s rejected=%u rejected_by=%s bound=%d incomplete=%d retired=%d timeout=%d "
+                  "input_fence_value=%llu proxy_begin_qpc=%lld proxy_end_qpc=%lld sync=%u flags=0x%x",
+                  evidence.reason, evidence.stage, now.QuadPart, p.epoch, p.sequence, p.binding_generation,
+                  evidence.token, p.backbuffer_frame_id, static_cast<ULONG>(evidence.present_result),
+                  static_cast<int>(actual.result), static_cast<int>(evidence.activation_result), actual.enabled,
+                  evidence.state_valid, evidence.status, evidence.reset, configured, evidence.presented,
+                  p.requested_phases, p.evaluations, p.received_mask, p.recorded_mask, p.disabled,
+                  *p.disabled_by ? p.disabled_by : "-", p.rejected, *p.rejected_by ? p.rejected_by : "-",
+                  p.feature_bound, p.incomplete, p.callbacks_retired, p.callback_timeout, evidence.input_value,
+                  actual.present_begin_qpc, actual.present_end_qpc, actual.proxy_interval, actual.proxy_flags);
+  }
 #endif
   std::atomic_bool live_multiplier_{false};
   std::atomic_uint32_t rejected_interpolations_{0};
   // Installed before starting a physical writer; preserved across its runtime rate changes.
   std::shared_ptr<OutputEvidence> output_evidence_;
+  bool inputs_retired_ = false;
 };
 
 }  // namespace renodx::addons::dlss5::temporal_backend::standalone_xefg::streamline

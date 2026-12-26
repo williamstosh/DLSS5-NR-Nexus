@@ -4,9 +4,12 @@
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "dev_video_capture.hpp"
 #endif
+#include "present_dx12.hpp"
 
 // Included inside dlssnr.hpp's internal namespace, next to the foreground
 // Present owner. The companion supplies a closed image, never a game list.
+inline bool OtherFgOwnsTemporalOutput(const output_framerate::OutputIdentity& output);
+
 namespace video {
 
 using temporal_backend::VideoExtent;
@@ -81,22 +84,77 @@ struct DirectSubmission {
   }
 };
 
+// The ordinary ReShade chain and the non-FG temporal presenter share the
+// ownership checks. Only the latter has a distinct registered application.
+inline bool ReadCarrierStamp(IDXGISwapChain3* physical, uintptr_t application, REFGUID engine_key,
+                             bridge::DirectStamp* stamp) noexcept {
+  const auto revision = fg_route_state.revision.load(std::memory_order_acquire);
+  if (!revision || shutting_down.load(std::memory_order_acquire)
+      || fg::xefg::InProxyPresent()
+      || (independent_fg_enabled.load(std::memory_order_acquire) && RequestedIndependentFgEnabled())) return false;
+  const auto frame = bridge::ReadSourceIdentity();
+  HWND window = nullptr;
+  if (!frame || !frame->display_epoch || frame->publisher_thread != GetCurrentThreadId()
+      || !physical || physical->GetHwnd(&window) != S_OK || !bridge::OutputInForeground(window, *frame)) return false;
+  const auto absent = [&](REFGUID key) {
+    UINT bytes = 0;
+    return physical->GetPrivateData(key, &bytes, nullptr) == DXGI_ERROR_NOT_FOUND;
+  };
+  if (!absent(temporal_backend::APPLICATION_FRAME_IDENTITY_DXGI)
+      || !absent(temporal_backend::NVIDIA_VFG_PHYSICAL_OUTPUT) || !absent(engine_key)) return false;
+  if (!application) application = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(physical));
+  const auto output = output_framerate::MatchNativeSwapchain(application);
+  if (!output || !output_framerate::IsCurrentOutput(output) || OtherFgOwnsTemporalOutput(output)
+      || fg::xefg::ReadExternalOwner(output) != fg::xefg::ObservedOwner::NONE
+      || !CurrentFgRouteRevision(revision)) return false;
+  *stamp = {.physical = reinterpret_cast<uintptr_t>(physical), .registration = output.generation, .fg_revision = revision,
+            .generation = frame->generation, .display_epoch = frame->display_epoch, .sequence = frame->sequence};
+  return true;
+}
+
 struct DirectWindow {
   Microsoft::WRL::ComPtr<IDXGISwapChain4> chain;
   HWND window = nullptr;
   DirectSubmission* output = nullptr;
   HANDLE ready = nullptr;
+  temporal_backend::presentmon_writer::CarrierTemporalBinding carrier;
 
   ~DirectWindow() {
     if (ready) CloseHandle(ready);
   }
 
   HRESULT Present(UINT sync, UINT flags) noexcept {
+    return Finish(chain->Present(sync, flags), flags);
+  }
+
+  HRESULT PresentCarrier(UINT sync, UINT flags, const temporal_backend::WindowReceiptDx12* receipt,
+                         REFGUID engine_key) noexcept {
+    namespace writer = temporal_backend::presentmon_writer;
+    if (!TraceLoggingProviderEnabled(writer::Provider(), 5, 0) || !carrier.application
+        || !receipt || receipt->result != temporal_backend::WindowResult::DISABLED || receipt->generation_scheduled
+        || (flags & ~static_cast<UINT>(DXGI_PRESENT_ALLOW_TEARING))) return Present(sync, flags);
+    bridge::DirectStamp before, after;
+    if (!ReadCarrierStamp(chain.Get(), carrier.application, engine_key, &before)
+        || !carrier.Accepts(before.physical, before.generation, before.sequence)) return Present(sync, flags);
+    writer::PresentReceipt call;
+    call.Begin();
     const auto result = chain->Present(sync, flags);
+    call.End();
+    if (result == S_OK) {
+      carrier.last_sequence = before.sequence;
+      if (call && ReadCarrierStamp(chain.Get(), carrier.application, engine_key, &after) && before == after) {
+        call.Publish(before.physical, result, writer::Role::BASE, before.display_epoch, before.sequence, 0,
+                     writer::Backend::CARRIER_TEMPORAL_BASE);
+      }
+    }
+    return Finish(result, flags);
+  }
+
+  HRESULT Finish(HRESULT result, UINT flags) noexcept {
     if (!output) return result;
     // Submit first. Overlap the current frame with the next simulation,
     // but avoid accumulating older copies ahead of the display.
-    const auto wait = output->Presented(result, flags, GetForegroundWindow() == window && !IsIconic(window));
+    const auto wait = output->Presented(result, flags, bridge::OutputInForeground(window) && !IsIconic(window));
     if (wait && output->fence->GetCompletedValue() < wait) {
       if (!ready) ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
       // This is a pacing hint, not a resource lifetime wait. Give up after
@@ -159,6 +217,39 @@ inline constexpr temporal_backend::WindowFunctionsDx12 kDirectWindowFunctions{
       return static_cast<DirectWindow*>(owner)->Present(sync, flags);
     }};
 
+// CreateFrontend invokes create synchronously. Each HDR retry gets a fresh
+// binding. The companion retains neither the stack context nor the IDs.
+inline temporal_backend::WindowResult OpenCarrierDirect(
+    temporal_dxgi::CreateFrontendDx12 create, temporal_dxgi::CreateFrontendDx12Fn open, void** owner,
+    IDXGISwapChain4** frontend, temporal_backend::PresentWindowDx12Fn present) noexcept {
+  using temporal_backend::WindowResult;
+  const auto source = bridge::ReadSourceIdentity();
+  if (!source || source->publisher_thread != GetCurrentThreadId()
+      || source->output_window != reinterpret_cast<uintptr_t>(create.window.window)) return open(&create, owner, frontend);
+  struct Creation {
+    void* submission;
+    DirectWindow* physical = nullptr;
+  } creation{create.window.observer_context};
+  create.window.observer_context = &creation;
+  create.functions.create = +[](const temporal_backend::CreateWindowDx12* info, void** configured,
+                                IDXGISwapChain4** chain) noexcept {
+    auto& binding = *static_cast<Creation*>(info->observer_context);
+    auto request = *info;
+    request.observer_context = binding.submission;
+    const auto result = kDirectWindowFunctions.create(&request, configured, chain);
+    if (result == WindowResult::READY) binding.physical = static_cast<DirectWindow*>(*configured);
+    return result;
+  };
+  create.functions.present = present;
+  const auto result = open(&create, owner, frontend);
+  if (result == WindowResult::READY && *frontend && creation.physical) {
+    auto& window = *creation.physical;
+    window.carrier = {.application = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(*frontend)),
+                      .physical = reinterpret_cast<uintptr_t>(window.chain.Get()), .generation = source->generation};
+  }
+  return result;
+}
+
 // Vulkan has already transferred the matching pair to this DIRECT queue.
 // A nested Present must not inherit guides from a different swap chain.
 class GuideScope {
@@ -196,12 +287,13 @@ class Output final : public temporal_backend::VideoOutputDx12 {
   using Result = native_dlaa::Result;
 
  public:
-  Output(ID3D12Device* device, sr::Api api, Mode mode) : device_(device), api_(api), mode_(mode) {}
+  Output(ID3D12Device* device, sr::Api api, Mode mode, bool present_sr = false)
+      : device_(device), api_(api), mode_(mode), present_sr_(present_sr) {}
   ~Output() {
 #if defined(NR_NEXUS_DEV_CONTROL)
     video_capture::Retire(this);
 #endif
-    auto& published = sr::video::output;
+    auto& published = present_sr_ ? sr::video::present_sr : sr::video::output;
     std::unique_lock lock(published.mutex);
     if (published.owner == this) {
       published.latest = {};
@@ -216,7 +308,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
   }
 
   VideoExtent Destination(HWND window, VideoExtent source, bool windowed) const noexcept override {
-    if (mode_ != Mode::FIT || !window || !source.width || !source.height) return source;
+    if ((!present_sr_ && mode_ != Mode::FIT) || !window || !source.width || !source.height) return source;
     RECT rect{};
     if (windowed) {
       if (!GetClientRect(window, &rect)) return source;
@@ -253,7 +345,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
                      .nr_workload = written.workload};
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (SUCCEEDED(hr)) video_capture::Record(this, frame, api_, latest_);
+    if (SUCCEEDED(hr) && !present_sr_) video_capture::Record(this, frame, api_, latest_);
 #endif
     if (FAILED(hr)) Submitted(nullptr, 0);
     return hr;
@@ -265,6 +357,10 @@ class Output final : public temporal_backend::VideoOutputDx12 {
     // A busy resize can still retry the closed image retained by the frontend.
     pre_color_.Reset();
     colors_.RetireBuffers();
+    if (present_sr_) {
+      upscale_.Retire();
+      accepted_signature_ = 0;
+    }
   }
 
   void Submitted(ID3D12Fence* fence, uint64_t value) noexcept override {
@@ -273,11 +369,17 @@ class Output final : public temporal_backend::VideoOutputDx12 {
 #endif
     nr_.Submitted(fence, value);
     guides_.Submitted(fence, value);
-    submitted_ = fence && value != 0 && value != UINT64_MAX;
+    const bool resolved = !present_sr_ || upscale_.Submitted(fence, value, latest_);
+    submitted_ = resolved && fence && value != 0 && value != UINT64_MAX;
     if (direct_) direct_->Submitted(fence, value);
     if (!submitted_) {
       latest_.state = State::FAILED;
+      if (report_) report_->status.reason = latest_.reason = "submission_failed";
       Publish();
+    }
+    if (report_) {
+      Report(report_->previous, report_->format, report_->space, report_->status);
+      report_.reset();
     }
   }
 
@@ -298,7 +400,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
 
  private:
   void Publish() noexcept {
-    auto& published = sr::video::output;
+    auto& published = present_sr_ ? sr::video::present_sr : sr::video::output;
     std::unique_lock lock(published.mutex);
     published.owner = this;
     published.latest = latest_;
@@ -349,10 +451,17 @@ class Output final : public temporal_backend::VideoOutputDx12 {
                .input_height = input.Height, .output_width = static_cast<uint32_t>(output.Width),
                .output_height = output.Height, .level = QualityLevel(upscale, quality.load()),
                .accepted = previous.accepted};
-    const bool active = temporal_callbacks_active.load(std::memory_order_acquire)
-        && hooks_enabled.load(std::memory_order_relaxed) && !shutting_down.load(std::memory_order_acquire) && Requested();
+    const bool running = temporal_callbacks_active.load(std::memory_order_acquire)
+        && hooks_enabled.load(std::memory_order_relaxed) && !shutting_down.load(std::memory_order_acquire);
+    const bool active = running && (present_sr_ ? CarrierSrRequested() : Requested());
     Status status{};
-    if (active) {
+    if (present_sr_) {
+      if (!active) upscale_.Disable();
+      latest_.level = sr::QualityFromDimensions(latest_.input_width, latest_.input_height,
+                                                latest_.output_width, latest_.output_height);
+      latest_.preset = sr::ReadSettings().preset;
+      latest_.reason = "off";
+    } else if (active) {
       const auto hr = colors_.Prepare(frame);
       if (SUCCEEDED(hr)) {
         status = Prepare(frame, input.Format);
@@ -364,13 +473,15 @@ class Output final : public temporal_backend::VideoOutputDx12 {
       }
     }
     auto* source = frame.input;
-    const auto passes = active && OwnsNr() ? RequestedStagePlan().pass_count : 0u;
+    // While a different output filter is selected for the next startup,
+    // the installed frontend still owns its Present NR turn.
+    const auto passes = running && OwnsNr() ? RequestedStagePlan().pass_count : 0u;
     const auto split = (std::min)(passes, passes_before.load());
     const auto acquire = [&](bool after_video) -> const temporal_backend::client::Delivery* {
-      if (GuideMode() == kPresentGuidesNever) return nullptr;
+      if (!present_sr_ && GuideMode() == kPresentGuidesNever) return nullptr;
       return api_ == sr::Api::VULKAN ? GuideScope::For(frame.application) : guides_.Acquire(frame, after_video);
     };
-    const auto* guides = split ? acquire(false) : nullptr;
+    const auto* guides = split || (present_sr_ && active && upscale) ? acquire(false) : nullptr;
     if (!passes) nr_.Reset();
     if (split) {
       // Never edit the retained complete base: a later dirty update may
@@ -388,7 +499,22 @@ class Output final : public temporal_backend::VideoOutputDx12 {
         if (latest_.before != 0) source = pre_color_.Get();
       }
     }
-    if (active && status.result == Result::READY) {
+    if (present_sr_ && active) {
+      // Also supplies the unmodified alpha and current-only pixels that the
+      // RGB resolve intentionally leaves untouched. Never scale the NGX input.
+      if (const auto hr = colors_.Fallback(frame, source); FAILED(hr)) return hr;
+      status = upscale_.Record(frame, device_.Get(), source, guides, guides_.IntervalMs(),
+          !accepted_signature_ || previous.before != latest_.before, latest_);
+      latest_.reason = status.reason ? status.reason : "recorded";
+      if (status.result == Result::READY) {
+        latest_.state = State::ACTIVE;
+        signature_ = 0x80000000u | (latest_.level << 8u) | static_cast<uint32_t>(latest_.preset);
+      } else if (status.result == Result::BUSY || status.result == Result::REPEATED) {
+        latest_.state = State::BUSY;
+      } else {
+        latest_.state = status.result == Result::UNSUPPORTED ? State::UNAVAILABLE : State::FAILED;
+      }
+    } else if (active && status.result == Result::READY) {
       ID3D12Resource* in = nullptr;
       ID3D12Resource* out = nullptr;
       if (SUCCEEDED(colors_.Encode(frame, source, &in, &out))) {
@@ -410,11 +536,11 @@ class Output final : public temporal_backend::VideoOutputDx12 {
       }
     }
     if (active) latest_.sdk_result = static_cast<uint32_t>(status.sdk);
-    if (latest_.state != State::ACTIVE) {
+    if (latest_.state != State::ACTIVE && !(present_sr_ && active)) {
       if (const auto hr = colors_.Fallback(frame, source); FAILED(hr)) return hr;
     }
     if (split == latest_.before && passes > split) {
-      if (split == 0) {
+      if (split == 0 && !guides) {
         guides = acquire(latest_.state == State::ACTIVE);
         if (frame.prefix && FAILED(frame.prefix->result)) return frame.prefix->result;
       }
@@ -427,36 +553,63 @@ class Output final : public temporal_backend::VideoOutputDx12 {
       latest_.nr_motion = *motion == Motion::NATIVE ? "native" : *motion == Motion::NV_ESTIMATED ? "nvof"
           : *motion == Motion::AMD_ESTIMATED ? "amd" : "neutral";
       const auto grid = nr_.GuideSize();
-      latest_.guide_width = grid.width;
-      latest_.guide_height = grid.height;
+      if (!present_sr_) {
+        latest_.guide_width = grid.width;
+        latest_.guide_height = grid.height;
+      }
     }
+    // A borrowed guide is attributed only after the video queue has a
+    // submission receipt. Do not log the original guide as its replacement.
+    if (present_sr_ && latest_.state == State::ACTIVE && upscale_.ReadingDepth()) {
+      report_ = PendingReport{previous, input.Format, frame.color_space, status};
+    } else {
+      Report(previous, input.Format, frame.color_space, status);
+    }
+    return latest_.state == State::ACTIVE ? S_OK : S_FALSE;
+  }
+
+  struct PendingReport {
+    sr::video::Observation previous;
+    DXGI_FORMAT format;
+    DXGI_COLOR_SPACE_TYPE space;
+    Status status;
+  };
+
+  void Report(const sr::video::Observation& previous, DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE space,
+              const Status& status) noexcept {
     if (previous.state != latest_.state || previous.level != latest_.level
         || previous.input_width != latest_.input_width || previous.input_height != latest_.input_height
         || previous.output_width != latest_.output_width || previous.output_height != latest_.output_height
         || previous.before != latest_.before || previous.after != latest_.after
-        || previous.flow_deferred != latest_.flow_deferred) {
+        || previous.flow_deferred != latest_.flow_deferred || previous.reason != latest_.reason
+        || previous.preset != latest_.preset || previous.sr_motion != latest_.sr_motion || previous.sr_depth != latest_.sr_depth) {
       GuardHook([&] {
         const auto identity = feature_ ? feature_->Identity() : sr::RuntimeIdentity{};
         std::ostringstream message;
-        message << "VSR " << (api_ == sr::Api::DX12 ? "DX12" : api_ == sr::Api::DX11 ? "DX11" : "Vulkan")
-                << " " << input.Width << 'x' << input.Height << " -> " << output.Width << 'x' << output.Height
-                << " format=" << input.Format << " space=" << frame.color_space << " level=" << latest_.level
+        message << (present_sr_ ? "Present DLSS SR " : "VSR ")
+                << (api_ == sr::Api::DX12 ? "DX12" : api_ == sr::Api::DX11 ? "DX11" : "Vulkan")
+                << " " << latest_.input_width << 'x' << latest_.input_height << " -> "
+                << latest_.output_width << 'x' << latest_.output_height
+                << " format=" << format << " space=" << space << " level=" << latest_.level
                 << " NR=" << latest_.before << '+' << latest_.after
-                << " motion=" << latest_.nr_motion << " grid=" << latest_.guide_width << 'x' << latest_.guide_height
+                << " motion=" << (present_sr_ ? latest_.sr_motion : latest_.nr_motion)
+                << " grid=" << latest_.guide_width << 'x' << latest_.guide_height
                 << " deferred_wait=" << latest_.flow_deferred
                 << " result=" << (latest_.state == State::ACTIVE ? "recorded" : status.reason ? status.reason : "off")
                 << " sdk=0x" << std::hex << latest_.sdk_result << " hr=0x" << status.hresult << std::dec;
+        if (present_sr_) message << " depth=" << latest_.sr_depth << " jitter=experimental_zero preset=" << latest_.preset;
         if (identity) message << " runtime=" << identity.major << '.' << identity.minor << '.' << identity.patch;
         Log(reshade::log::level::info, message.str());
       });
     }
-    return latest_.state == State::ACTIVE ? S_OK : S_FALSE;
   }
 
   std::atomic<ULONG> references_{1};
   Microsoft::WRL::ComPtr<ID3D12Device> device_;
   const sr::Api api_;
   const Mode mode_;
+  const bool present_sr_;
+  PresentSr upscale_;
   std::shared_ptr<Session> session_;
   std::shared_ptr<Feature> feature_;
   bool native_recording_ = false;
@@ -464,6 +617,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
   std::optional<DirectSubmission> direct_;
   uint32_t signature_ = 0, accepted_signature_ = 0;
   sr::video::Observation latest_;
+  std::optional<PendingReport> report_;
   Microsoft::WRL::ComPtr<ID3D12Resource> pre_color_;
   ColorPass colors_;
   D3DGuides guides_;
@@ -481,7 +635,8 @@ inline Microsoft::WRL::ComPtr<Output> MakeOutput(ID3D12CommandQueue* queue, sr::
       NoteFirstDirectxInitialize();
       renodx::utils::directx::Initialize();
     }
-    output.Attach(new Output(device.Get(), api, static_cast<sr::video::Mode>(sr::video::mode.load())));
+    output.Attach(new Output(device.Get(), api, static_cast<sr::video::Mode>(sr::video::mode.load()),
+                             api == sr::Api::DX12 && CarrierSrRequested()));
   }
   return output;
 }

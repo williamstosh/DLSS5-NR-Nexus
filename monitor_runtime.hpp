@@ -208,11 +208,12 @@ struct MonitorCadence {
   }
   // Keep the previous source's own label if display events are missing, stale, or ambiguous.
   bool ApplyDisplayMeasurement(const presentmon::Metrics& measurement) {
-    if (!measurement.attributed || !measurement.fresh || !measurement.fps) return false;
+    if (!measurement.attributed || !measurement.fresh || measurement.ambiguous || !measurement.fps) return false;
     if (formatted_display_rate != measurement.fps) {
       FormatRate({}, {}, measurement.fps);
       formatted_display_rate = measurement.fps;
     }
+    fps_label = measurement.hardware_only ? "Displayed output FPS" : "OS FPS";
     fps_tip = measurement.hardware_only ? "PresentMon: hardware display timing" : "PresentMon: OS display timing";
     return true;
   }
@@ -585,8 +586,9 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   auto& cadence = monitor_cadence;
   const auto owner = monitor_runtime.load();
   const auto epoch = monitor_history_epoch.load();
+  const auto carrier = presentmon::client::CarrierOutput::Current();
   const auto& frame = cadence.selected;
-  const bool frame_current = frame.valid && now >= frame.time_ns
+  const bool frame_current = !carrier.output_pid && frame.valid && now >= frame.time_ns
       && now - frame.time_ns <= ui::frame_metrics::Stream::STALE_NS
       && frame.identity.runtime == reinterpret_cast<uint64_t>(owner)
       && frame.identity.epoch == epoch
@@ -865,7 +867,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     }
     const auto native_chain = output_rates.independent_attached ? 0 : cadence.native_address;
     external = presentmon::client::Observe({.chain = native_chain, .hwnd = hwnd, .epoch = epoch,
-                                            .detailed = true});
+                                            .detailed = true, .carrier = carrier});
   }
   const auto& measured = external.metrics;
   // Native Streamline may acknowledge the recording but omit its exact SDK
@@ -907,7 +909,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     confirmed_algorithm = ui::Tr(output_rate.native_fsr30 ? "Native FSR 3.0" : "Native FSR 3.1");
     fsr_pacing = true;
   }
-  output_rates.pcl_requested = external.requested;
+  output_rates.pcl_requested = external.requested && !carrier.output_pid;
   if (output_rates.pcl_requested && measured.fresh && measured.attributed) output_rates.pcl_ms = measured.pcl_ms;
   if (measured.state == presentmon::SourceState::DENIED || measured.state == presentmon::SourceState::FAILED) {
     output_rates.collector_error = measured.status_code;
@@ -919,6 +921,15 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     // The accepted-submission publication has its own clock and locks. Do
     // not enter that fallback while current display evidence covers this HUD.
     cadence.headline_rate.reset();
+  } else if (carrier.output_pid) {
+    // The carrier can repaint its menu without receiving a single game frame.
+    // Neither its Present callbacks nor SDK submission counts are game FPS.
+    output_rates.displayed = 0.;
+    cadence.headline_rate.reset();
+    cadence.formatted_display_rate.reset();
+    cadence.text.clear();
+    cadence.fps_label = "Displayed output FPS";
+    cadence.fps_tip = "No current completed sample";
   } else {
     if (read_accepted_dxgi) {
       std::shared_ptr<temporal_backend::client::Module> module;
@@ -979,7 +990,14 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       || previous_rates.xefg_base_only != output_rates.xefg_base_only
       || (previous_rates.accepted_multiplier > 0.) != (output_rates.accepted_multiplier > 0.);
   const auto update_display_fields = [&](ui::StatusSummaryFields& fields) {
+    fields.source_pid = carrier.source_pid;
+    fields.output_pid = carrier.output_pid;
     const bool current = measured.fresh && measured.attributed && !measured.ambiguous;
+    fields.hardware = {};
+    if (current && measured.hardware_displays) {
+      fields.hardware = {measured.hardware_fps, measured.hardware_base, measured.hardware_generated,
+                         measured.hardware_repeated, measured.hardware_unknown};
+    }
     const auto number = [&](size_t index, const std::optional<double>& reading) -> const std::string& {
       const auto value = current ? reading : std::nullopt;
       if (value != cadence.metric_values[index]) {
@@ -1001,6 +1019,9 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   };
   const auto refresh_cadence = [&] {
     update_display_fields(cached.summary);
+    cached.monitor.summary.source_pid = cached.summary.source_pid;
+    cached.monitor.summary.output_pid = cached.summary.output_pid;
+    cached.monitor.summary.hardware = cached.summary.hardware;
     cached.monitor.summary.low = cached.summary.low;
     cached.monitor.summary.base = cached.summary.base;
     cached.monitor.summary.p95 = cached.summary.p95;
@@ -1032,7 +1053,11 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     if (displayed_multiplier) {
       summary->fg = std::to_string(*displayed_multiplier) + "x";
       summary->fg_tip = "PresentMon";
-      append_submitted_multiplier();
+      if (!carrier.output_pid) append_submitted_multiplier();
+      return;
+    }
+    if (carrier.output_pid) {
+      summary->fg_tip = ui::Tr("FG output rate is unknown");
       return;
     }
     char multiplier[96]{};

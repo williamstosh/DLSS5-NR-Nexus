@@ -1,0 +1,297 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: MIT
+ */
+
+#pragma once
+
+#include <windows.h>
+#include <dxgi1_6.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <type_traits>
+
+#include "../version.h"
+#include "capture.hpp"
+#include "fullscreen_mode.hpp"
+#include "memory.hpp"
+
+namespace renodx::addons::dlss5::bridge {
+
+inline constexpr uint32_t WIRE_MAGIC = 0x4258524e;  // NRXB
+inline constexpr uint32_t WIRE_VERSION = 7;
+
+enum class DepthDemand : LONG { NONE = 0, AUTO = 1, FLOAT32 = 2 };
+
+// Values match the ReShade device API. Keep the receiver independent of the
+// add-on SDK (and its in-process virtual interfaces).
+enum class Api : uint32_t {
+  D3D9 = 0x9000,
+  D3D10 = 0xa000,
+  D3D11 = 0xb000,
+  D3D12 = 0xc000,
+  OPENGL = 0x10000,
+  VULKAN = 0x20000,
+};
+
+enum class Status : LONG {
+  STARTING,
+  OPENING,
+  RUNNING,
+  STOPPING,
+  STOPPED,
+  LAUNCH_FAILED,
+  INVALID_SESSION,
+  WRONG_ADAPTER,
+  IMPORT_FAILED,
+  COLOR_UNSUPPORTED,
+  OUTPUT_FAILED,
+  DEVICE_LOST,
+  HOST_MISSING,
+  UNRESPONSIVE,
+};
+
+// Only one owner at a time. Interlocked operations on state publish the entire
+// payload, including its 64-bit fields on x86. GPU completion is separate.
+enum class Owner : LONG { FREE, SOURCE, POSTED, RECEIVER };
+
+// Each frame carries a complete snapshot, not a delta. A dropped frame or an
+// asynchronous legacy readback must never move a metadata change to another image.
+enum class HdrMetadataKind : uint32_t { UNKNOWN, CLEAR, HDR10 };
+
+struct HdrMetadata {
+  HdrMetadataKind kind = HdrMetadataKind::UNKNOWN;
+  DXGI_HDR_METADATA_HDR10 value{};
+};
+
+// The handle is duplicated into this session's child once per color slot.
+// Its texture always stores near = 1. Reversed describes the source DSV.
+struct DepthFrame {
+  uint64_t texture = 0;
+  // Session-local source and depth mapping generation, independent of slot rotation.
+  uint64_t resource_generation = 0;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  uint8_t reversed = 0;
+  uint8_t before_clear = 0;
+  uint16_t reserved = 0;
+};
+
+struct Frame {
+  uint64_t sequence = 0;
+  uint64_t ready_value = 0;
+  int64_t source_qpc = 0;
+  int64_t input_qpc = 0;
+  int64_t submitted_qpc = 0;
+  uint32_t input_ping = 0;
+  uint32_t reserved = 0;
+  HdrMetadata hdr;
+  DepthFrame depth;
+};
+
+struct alignas(64) Mailbox {
+  volatile LONG owner = 0;
+  uint32_t reserved = 0;
+  Frame frame;
+  std::array<uint64_t, 2> padding{};
+
+  bool Claim(Owner from, Owner to) {
+    const auto expected = static_cast<LONG>(from);
+    return InterlockedCompareExchange(&owner, static_cast<LONG>(to), expected) == expected;
+  }
+
+  void Publish(Owner to) {
+    InterlockedExchange(&owner, static_cast<LONG>(to));
+  }
+};
+
+// All kernel object values in Route are explicitly inherited NT handles. Each
+// session is private to a single child and immutable for the resource generation.
+// KMT handles, API pointers and CPU virtual addresses never enter the mapping.
+struct Route {
+  uint32_t magic = WIRE_MAGIC;
+  uint32_t version = WIRE_VERSION;
+  uint32_t size = 0;
+  uint32_t source_pid = 0;
+  char product[48] = NR_NEXUS_VERSION;
+  AddressSpace source_space;
+  uint64_t generation = 0;
+  uint64_t source_window = 0;
+  int64_t frequency = 0;
+  LUID luid{};
+  Api api{};
+  uint32_t width = 0;
+  uint32_t height = 0;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  DXGI_COLOR_SPACE_TYPE color = DXGI_COLOR_SPACE_CUSTOM;
+  // Initial diagnostic snapshot only. Delivery always follows the chosen Frame.
+  uint32_t has_metadata = 0;
+  DXGI_HDR_METADATA_HDR10 metadata{};
+  uint32_t output_width = 0;
+  uint32_t output_height = 0;
+  uint64_t source = 0;
+  uint64_t stop = 0;
+  uint64_t wake = 0;
+  std::array<uint64_t, SLOT_COUNT> textures{};
+  std::array<uint64_t, SLOT_COUNT> fences{};
+  uint32_t depth_enabled = 0;
+};
+
+struct alignas(64) Session {
+  Route route;
+  FullscreenControl fullscreen;
+  volatile LONG status = 0;
+  volatile LONG error = 0;
+  volatile LONG processor_pid = 0;
+  volatile LONG heartbeat = 0;
+  volatile LONG presented = 0;
+  volatile LONG superseded = 0;
+  volatile LONG visible = 0;
+  volatile LONG editing = 0;
+  // The source announces each current Present, even if it cannot obtain a
+  // slot. An older asynchronous copy must never count as the latest image.
+  alignas(8) volatile LONG64 source_sequence = 0;
+  volatile LONG depth_requested = 0;
+  std::array<uint32_t, 3> padding{};
+  volatile LONG attempted = 0;
+  volatile LONG submitted = 0;
+  volatile LONG busy = 0;
+  volatile LONG replaced = 0;
+  volatile LONG source_us = 0;
+  mutable volatile LONG budget_lock = 0;
+  GpuMemory source_gpu;
+  std::array<Mailbox, SLOT_COUNT> slots{};
+
+  bool ReadBudget(GpuMemory* result) const {
+    if (!result || InterlockedCompareExchange(&budget_lock, 1, 0)) return false;
+    *result = source_gpu;
+    InterlockedExchange(&budget_lock, 0);
+    return result->valid != 0;
+  }
+
+  void WriteBudget(const GpuMemory& value) {
+    if (InterlockedCompareExchange(&budget_lock, 1, 0)) return;
+    source_gpu = value;
+    InterlockedExchange(&budget_lock, 0);
+  }
+
+  void Report(Status next, HRESULT reason = S_OK) {
+    InterlockedExchange(&error, reason);
+    InterlockedExchange(&status, static_cast<LONG>(next));
+  }
+};
+
+static_assert(sizeof(NR_NEXUS_VERSION) <= sizeof(Route::product));
+static_assert(sizeof(HdrMetadata) == 32 && offsetof(HdrMetadata, value) == 4);
+static_assert(sizeof(DepthFrame) == 24 && offsetof(DepthFrame, before_clear) == 21 && offsetof(Frame, depth) == 80);
+static_assert(sizeof(Frame) == 104 && offsetof(Frame, hdr) == 48 && sizeof(Mailbox) == 128);
+static_assert(std::is_standard_layout_v<Session> && std::is_trivially_copyable_v<Session>);
+static_assert(sizeof(Route) == 256 && offsetof(Session, status) == 264 && offsetof(Session, attempted) == 320);
+static_assert(offsetof(Session, fullscreen) == 256);
+static_assert(offsetof(Session, source_sequence) == 296 && offsetof(Session, depth_requested) == 304);
+static_assert(offsetof(Session, slots) == 384 && sizeof(Session) == 768);
+
+inline int64_t Counter() {
+  LARGE_INTEGER now{};
+  QueryPerformanceCounter(&now);
+  return now.QuadPart;
+}
+
+inline HANDLE Inherited(uint64_t value) {
+  return reinterpret_cast<HANDLE>(static_cast<uintptr_t>(value));
+}
+
+inline DXGI_FORMAT ShareFormat(DXGI_FORMAT format) {
+  switch (format) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_R10G10B10A2_UNORM: return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    default: return DXGI_FORMAT_UNKNOWN;
+  }
+}
+
+inline bool ValidColor(DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE color) {
+  if (format == DXGI_FORMAT_UNKNOWN || ShareFormat(format) != format) return false;
+  switch (color) {
+    case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709: return format != DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709: return format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: return format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    default: return false;
+  }
+}
+
+inline bool MetadataRoute(const Route& route) noexcept {
+  return (route.api == Api::D3D10 || route.api == Api::D3D11 || route.api == Api::D3D12 || route.api == Api::VULKAN)
+      && route.format == DXGI_FORMAT_R10G10B10A2_UNORM && route.color == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+}
+
+inline bool ValidFrameMetadata(const Route& route, const Frame& frame) noexcept {
+  if (frame.hdr.kind == HdrMetadataKind::HDR10) return MetadataRoute(route);
+  // VK_EXT_hdr_metadata replaces the current values and has no explicit NONE call.
+  if (frame.hdr.kind != HdrMetadataKind::UNKNOWN
+      && (frame.hdr.kind != HdrMetadataKind::CLEAR || route.api == Api::VULKAN || !MetadataRoute(route))) return false;
+  constexpr DXGI_HDR_METADATA_HDR10 empty{};
+  return std::memcmp(&frame.hdr.value, &empty, sizeof(empty)) == 0;
+}
+
+// An absent or malformed optional guide must not disqualify valid color.
+inline bool ValidDepth(const Route& route, const DepthFrame& depth) noexcept {
+  if ((route.api != Api::D3D11 && route.api != Api::D3D10) || (route.api == Api::D3D10 && depth.before_clear)
+      || route.depth_enabled != 1 || !depth.texture || depth.texture >= UINT32_MAX
+      || !depth.resource_generation || depth.reversed > 1 || depth.before_clear > 1 || depth.reserved
+      || (depth.format != DXGI_FORMAT_R16_FLOAT && depth.format != DXGI_FORMAT_R32_FLOAT)
+      || depth.texture == route.source || depth.texture == route.stop || depth.texture == route.wake) return false;
+  for (uint32_t i = 0; i < SLOT_COUNT; ++i) {
+    if (depth.texture == route.textures[i] || depth.texture == route.fences[i]) return false;
+  }
+  return true;
+}
+
+inline bool ValidRoute(const Route& route) {
+  if (route.magic != WIRE_MAGIC || route.version != WIRE_VERSION || route.size != sizeof(Session)
+      || std::memcmp(route.product, NR_NEXUS_VERSION, sizeof(NR_NEXUS_VERSION)) != 0
+      || !route.generation || !route.source_pid || !route.source_window || route.frequency <= 0
+      || (route.source_space.pointer_bits != 32 && route.source_space.pointer_bits != 64)
+      || !route.source || !route.stop || !route.wake || (!route.luid.HighPart && !route.luid.LowPart)
+      || !route.width || !route.height || route.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
+      || route.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || !ValidColor(route.format, route.color)
+      || !route.output_width || !route.output_height || route.output_width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
+      || route.output_height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
+      || route.depth_enabled > 1 || (route.depth_enabled && route.api != Api::D3D11 && route.api != Api::D3D10)
+      || route.has_metadata > 1 || (route.has_metadata && !MetadataRoute(route))) {
+    return false;
+  }
+  for (uint32_t i = 0; i < SLOT_COUNT; ++i) {
+    if (!route.textures[i] || !route.fences[i]) return false;
+  }
+  switch (route.api) {
+    case Api::D3D9:
+    case Api::D3D10:
+    case Api::D3D11:
+    case Api::D3D12:
+    case Api::OPENGL:
+    case Api::VULKAN: return true;
+    default: return false;
+  }
+}
+
+struct CloseHandleDeleter {
+  void operator()(void* handle) const noexcept { CloseHandle(handle); }
+};
+
+struct UnmapDeleter {
+  void operator()(Session* mapping) const noexcept { UnmapViewOfFile(mapping); }
+};
+
+using OwnedHandle = std::unique_ptr<void, CloseHandleDeleter>;
+using MappedSession = std::unique_ptr<Session, UnmapDeleter>;
+
+}  // namespace renodx::addons::dlss5::bridge

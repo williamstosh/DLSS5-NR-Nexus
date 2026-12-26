@@ -172,6 +172,22 @@ class Timing : public std::enable_shared_from_this<Timing> {
   }
 
   bool UsesNexusSoftwarePacing() const noexcept { return nexus_software_; }
+  bool UsesManagedLegacyWriter() const noexcept {
+    return sdk_relay_writer_ == nullptr && snapshot_count_ == 0 && foreground_writer_
+        && physical_ != nullptr && physical_->ManagedHandoff();
+  }
+
+  std::optional<presentmon_writer::Role> WriterRole(const ConfirmedOutput& confirmation, unsigned position,
+                                                   bool base, bool confirmed_interpolation) const noexcept {
+    // A managed 2x pair can have a confirmed writer even with its pacing timer off.
+    // Its last slot still needs an independent base receipt.
+    if (!UsesNexusSoftwarePacing() && !UsesManagedLegacyWriter()) return std::nullopt;
+    const bool generated = (UsesNexusSoftwarePacing() && confirmed_interpolation)
+        || (confirmation.nexus_legacy_pair && confirmation.batch.outputs == 2 && position == 0);
+    if (base == generated) return std::nullopt;
+    return base ? presentmon_writer::Role::BASE : presentmon_writer::Role::GENERATED;
+  }
+
   ID3D12CommandQueue* ApplicationQueue() const noexcept { return source_queue_.Get(); }
 
   std::optional<SdkRelaySetupFailure> ReadSdkRelaySetupFailure() noexcept {
@@ -286,8 +302,7 @@ class Timing : public std::enable_shared_from_this<Timing> {
     const auto pacing_epoch = pacing_evidence_.load(std::memory_order_relaxed) & ~PACING_EVIDENCE_MASK;
     // The managed legacy receiver owns physical release even when the optional
     // timer is off. The SDK-only path has no managed writer or confirmed range.
-    const bool nexus_legacy_pair = legacy_pair && sdk_relay_writer_ == nullptr && snapshot_count_ == 0 && foreground_writer_
-        && physical_ != nullptr && physical_->ManagedHandoff();
+    const bool nexus_legacy_pair = legacy_pair && UsesManagedLegacyWriter();
     for (const auto& stamp : sources_) {
       if (source_id != 0 && stamp.source_id == source_id && stamp.generation == generation_) {
         return {.batch = {.first = first, .generation = generation_, .source_id = source_id, .outputs = outputs,
@@ -1130,7 +1145,7 @@ class SwapChain final : public IDXGISwapChain4 {
       auto submission = output->LockSubmission();
       if (!output->CanPresent(this)) return DXGI_ERROR_INVALID_CALL;
       const auto entered = (base.physical != nullptr ? OutputQpc() : 0);
-      if (timing_->UsesNexusSoftwarePacing()) {
+      if (timing_->UsesNexusSoftwarePacing() || timing_->UsesManagedLegacyWriter()) {
         presentmon_receipt.Begin();
       }
       result = physical_->Present(base.interval, base.flags);
@@ -2148,6 +2163,9 @@ class SwapChain final : public IDXGISwapChain4 {
             .pScrollRect = item.scroll ? &item.scroll_rect : nullptr,
             .pScrollOffset = item.scroll ? &item.scroll_offset : nullptr};
         const UINT physical_flags = item.flags & ~DXGI_PRESENT_DO_NOT_WAIT;
+        const auto writer_role = timing_->WriterRole(confirmation, confirmed_position,
+            item.host_receipt != nullptr || recovered.image != nullptr || base_receipt.accepted != nullptr,
+            confirmed_interpolation);
         // Retry actual DXGI backpressure here, outside the ownership lock.
         // Closing an old lane must be able to cancel its unaccepted Present.
             const UINT flags = software_mode ? item.flags : physical_flags | (managed ? DXGI_PRESENT_DO_NOT_WAIT : 0u);
@@ -2191,7 +2209,7 @@ class SwapChain final : public IDXGISwapChain4 {
                 observed_entry = OutputQpc();
                 observed_flags = flags;
               }
-              if (software_mode) {
+              if (writer_role) {
                 presentmon_receipt.Begin();
               }
               result = (item.present1 ? physical_->Present1(item.interval, flags, item.parameters ? &damage : nullptr)
@@ -2216,22 +2234,14 @@ class SwapChain final : public IDXGISwapChain4 {
               }
             }
           }
-          if (presentmon_receipt) {
-            // Base receipts and confirmed SDK snapshot positions are independent
-            // evidence. Do not mark an unconfirmed slot or a conflicting role.
-            const bool base = item.host_receipt != nullptr || recovered.image != nullptr
-                || base_receipt.accepted != nullptr;
-            const bool generated = confirmed_interpolation
-                || (confirmation.nexus_legacy_pair && confirmed_batch.outputs == 2 && confirmed_position == 0);
-            if (base != generated) {
-              const auto* group = (item.host_receipt != nullptr ? item.host_receipt.get()
-                  : recovered.physical != nullptr ? recovered.physical.get()
-                  : base_receipt.physical != nullptr ? base_receipt.physical.get() : confirmation.physical.get());
-              presentmon_receipt.Publish(reinterpret_cast<uintptr_t>(physical_.Get()), result,
-                  base ? presentmon_writer::Role::BASE : presentmon_writer::Role::GENERATED,
-                  group != nullptr ? group->epoch : 0, group != nullptr ? group->sequence : 0,
-                  base ? 0 : confirmed_position + 1, presentmon_writer::Backend::XEFG_SOFTWARE);
-            }
+          if (presentmon_receipt && writer_role) {
+            const auto* group = (item.host_receipt != nullptr ? item.host_receipt.get()
+                : recovered.physical != nullptr ? recovered.physical.get()
+                : base_receipt.physical != nullptr ? base_receipt.physical.get() : confirmation.physical.get());
+            presentmon_receipt.Publish(reinterpret_cast<uintptr_t>(physical_.Get()), result, *writer_role,
+                group != nullptr ? group->epoch : 0, group != nullptr ? group->sequence : 0,
+                *writer_role == presentmon_writer::Role::BASE ? 0 : confirmed_position + 1,
+                presentmon_writer::Backend::XEFG_SOFTWARE);
           }
           if (wait_serial) {
             const auto limit = timing_->ArmDeadline(OutputQpc() + software_->StallTicks());

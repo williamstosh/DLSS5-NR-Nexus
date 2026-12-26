@@ -43,9 +43,104 @@ void Display(pm::Aggregator* a, uint64_t start, uint64_t display, char kind,
   Check(a->SubmitLine("NPM1 D " + to_string(chain) + " " + to_string(start) + " " + to_string(display)
                      + " " + kind + " " + to_string(input) + " " + to_string(raw) + " " + receipt + group), "display receipt");
 }
+
+void HardwareCadence() {
+  pm::Aggregator a;
+  const auto scan = [&](uint64_t start, uint64_t stamp, char kind, const char* receipt, uint64_t os) {
+    Present(&a, start, 'S', 1);
+    Display(&a, start, stamp, kind, receipt, 0, 42, " 0 0 0 " + to_string(os));
+  };
+  Start(&a);
+  scan(100, 200, 'B', "H 0 1 5", 150);
+  scan(210, 260, 'R', "H 0 1 5", 240);
+  Present(&a, 270, 'S', 1);
+  Display(&a, 270, 300, 'G');
+  auto m = a.Snapshot(305);
+  Check(m.fps && !m.hardware_fps && m.hardware_base == 1 && m.hardware_repeated == 1 && !m.hardware_generated,
+        "repeat and OS-only generated image cannot complete a scan interval");
+  scan(320, 400, 'G', "H 0 1 8", 360);
+  scan(430, 600, 'U', "H 0 1 9", 500);
+  m = a.Snapshot(610, false, false);
+  Check(!m.hardware_only && Near(m.fps, 3000000. / 350) && Near(m.hardware_fps, 5000)
+            && m.hardware_displays == 4 && m.hardware_generated == 1 && m.hardware_base == 1
+            && m.hardware_repeated == 1 && m.hardware_unknown == 1 && !m.effective_multiplier,
+        "mixed OS cadence and scan-only cadence retain distinct endpoints, counts and clocks on the basic HUD");
+  scan(630, 800, 'B', "H 0 1 10", 450);
+  Check(!a.Snapshot(810).fps && Near(a.Snapshot(810).hardware_fps, 5000),
+        "a reversed OS clock does not contaminate increasing physical scan stamps");
+  scan(840, 1000, 'G', "H 0 1 11", 0);
+  Check(!a.Snapshot(1010).fps && Near(a.Snapshot(1010).hardware_fps, 5000),
+        "missing OS clock cannot remove independent hardware evidence");
+  scan(1'600'000, 1'600'100, 'R', "H 0 1 11", 1'600'050);
+  Present(&a, 1'610'000, 'S', 1);
+  Display(&a, 1'610'000, 1'610'100, 'B');
+  Check(a.Snapshot(1'610'200).fresh && !a.Snapshot(1'610'200).hardware_fps,
+        "fresh repeats and OS receipts cannot renew stale hardware content");
+
+  for (const char gap : {'S', 'U', 'D'}) {
+    Start(&a);
+    scan(100, 200, 'B', "H 0 1 1", 180);
+    Present(&a, 210, gap, 0);
+    scan(300, 400, 'G', "H 0 1 3", 370);
+    Check(a.Snapshot(410).hardware_fps.has_value() == (gap == 'D'),
+          "known discard preserves elapsed time, every missing display breaks scan continuity");
+    scan(450, 500, 'B', "H 0 1 4", 470);
+    Check(Near(a.Snapshot(510).hardware_fps, gap == 'D' ? 2000000. / 300 : 10000.),
+          "a damaged run needs two new whole-refresh endpoints");
+  }
+  for (const char* id : {"H 0 1 0", "H 0 1 1", "H 0 1 2"}) {
+    Start(&a);
+    scan(100, 200, 'B', "H 0 1 2", 180);
+    scan(300, 400, 'G', id, 370);
+    Check(a.Snapshot(410).fps && !a.Snapshot(410).hardware_fps, "zero, inverted or reused physical ID");
+  }
+  for (const uint64_t bad : {149, 199, 200}) {
+    Start(&a);
+    scan(100, 200, 'B', "H 0 1 1", 120);
+    scan(150, bad, 'R', "H 0 1 1", 160);
+    Present(&a, 230, 'S', 1);
+    Display(&a, 230, 250, 'U');
+    scan(300, 400, 'G', "H 0 1 3", 360);
+    Check(a.Snapshot(410).fps && !a.Snapshot(410).hardware_fps,
+          "a repeat with an inverted or tied hardware stamp invalidates scan timing only");
+  }
+  Start(&a);
+  scan(100, 200, 'B', "H 0 1 1", 150);
+  scan(300, 290, 'G', "H 0 1 2", 350);
+  Check(!a.Snapshot(360).hardware_fps, "scan cannot precede its own submission");
+  scan(4'000'300, 4'000'400, 'B', "H 0 1 3", 4'000'380);
+  Check(!a.Snapshot(4'000'410).hardware_fps, "one new hardware sample after window eviction");
+  scan(4'000'500, 4'000'600, 'B', "H 0 1 4", 4'000'580);
+  Check(Near(a.Snapshot(4'000'610).hardware_fps, 5000), "bad hardware evidence ages out of the rolling window");
+  Present(&a, 4'000'620, 'S', 1, 42, 888);
+  Display(&a, 4'000'620, 4'000'650, 'B', "H 0 1 5");
+  Check(a.Snapshot(4'000'660).ambiguous && !a.Snapshot(4'000'660).hardware_fps,
+        "a conflicting output HWND invalidates the hardware rate");
+
+  Start(&a);
+  scan(100, 200, 'B', "H 0 1 1", 220);
+  Present(&a, 2'000'000, 'S', 1);
+  Display(&a, 2'000'000, 2'000'050, 'G');
+  scan(4'000'010, 4'000'110, 'U', "H 0 1 3", 4'000'090);
+  m = a.Snapshot(4'000'200);
+  Check(m.fps && m.displayed == 3 && !m.hardware_fps && m.hardware_displays == 1 && m.hardware_unknown == 1
+            && !m.hardware_base, "a newer OS estimate cannot retain an expired scan in the hardware window");
+  scan(4'000'220, 4'000'310, 'B', "H 0 1 4", 4'000'300);
+  Check(Near(a.Snapshot(4'000'320).hardware_fps, 5000) && a.SubmitLine("NPM1 STATUS lost 1")
+            && !a.Snapshot(4'000'330).hardware_fps && !a.Snapshot(4'000'330).hardware_displays,
+        "collector loss clears active hardware evidence");
+  scan(4'000'350, 4'000'410, 'B', "H 0 1 5", 4'000'400);
+  a.Retarget(42, 700, 4'000'420);
+  scan(4'000'415, 4'000'440, 'G', "H 0 1 6", 4'000'430);
+  scan(4'000'450, 4'000'520, 'B', "H 0 1 7", 4'000'510);
+  m = a.Snapshot(4'000'530);
+  Check(!m.hardware_fps && m.hardware_displays == 1 && m.hardware_base == 1,
+        "a delayed scan from the preceding output epoch cannot complete an interval");
+}
 }  // namespace
 
 int main() {
+  HardwareCadence();
   pm::Aggregator a;
   Start(&a);
   Check(a.SubmitLine("NPM1 P 42 10000 S 1 700 1 4 8000 6000"), "tagged simulation captured for generated frame");
@@ -118,7 +213,7 @@ int main() {
         "OS estimate cannot be physical PCL, standalone base frames do not establish a logical group");
   Present(&a, 70, 'S', 1);
   Display(&a, 70, 80, 'B', "H 0 1 22");
-  Check(a.Snapshot(90).ambiguous && !a.Snapshot(90).fps && !a.Snapshot(90).pcl_median_ms,
+  Check(a.Snapshot(90).ambiguous && !a.Snapshot(90).fps && !a.Snapshot(90).hardware_fps && !a.Snapshot(90).pcl_median_ms,
         "overlapping physical layers are not interleaved");
   Check(a.SubmitLine("NPM1 STATUS lost 3") && !a.Snapshot(95).attributed
             && a.Snapshot(95).state == pm::SourceState::LOST, "loss barrier invalidates all previous samples");
@@ -230,7 +325,7 @@ int main() {
   Check(a.SubmitLine("NPM1 D 42 1400 1500 B 1000 0 H 0 1 104 72 2 2 1500"), "new complete same-token base");
   m = a.Snapshot(1505);
   Check(m.attributed && m.submitted == 2 && m.displayed == 2 && m.latest_complete_multiplier == 2u
-            && Near(m.fps, 5000) && Near(m.pcl_median_ms, .5),
+            && Near(m.fps, 5000) && Near(m.hardware_fps, 5000) && m.hardware_displays == 2 && Near(m.pcl_median_ms, .5),
         "post-boundary submits rebuild only current output timing, group, and strict physical PCL");
   Present(&a, 1600, 'S', 2);
   Display(&a, 1600, 1610, 'G');
@@ -279,7 +374,7 @@ int main() {
   Present(&a, 1300, 'S', 1);
   Check(a.SubmitLine("NPM1 D 42 1300 1400 B 1050 0 H 0 1 12 77 2 2 1400"), "post-boundary tail after contradictory pre-boundary display timestamp");
   m = a.Snapshot(1405);
-  Check(m.cadence_breaks && !m.fps && !m.pcl_median_ms && !m.latest_complete_multiplier,
+  Check(m.cadence_breaks && !m.fps && !m.hardware_fps && !m.pcl_median_ms && !m.latest_complete_multiplier,
         "a new submit with a contradictory pre-epoch display endpoint cannot be silently bridged by FPS or a complete SDK token");
 
   Start(&a, 42);
@@ -404,8 +499,59 @@ int main() {
   Check(m.writer_role_displays == 2 && m.base == 1 && m.generated == 1 && !m.latest_complete_multiplier && !m.pcl_median_ms,
         "relay source provenance does not introduce an inferred multiplier or latency");
   Present(&a, 300, 'S', 1);
-  Check(!a.SubmitLine("NPM1 D 42 300 350 G 0 0 H 0 1 12 0 0 0 350 2 7 56 1 4"),
+  Check(a.SubmitLine("NPM1 D 42 300 350 G 0 0 H 0 1 12 0 0 0 350 2 7 56 1 4"),
+        "FFX composition and physical writer can attest a generated frame");
+  Present(&a, 400, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 400 450 B 0 0 H 0 1 13 0 0 0 450 1 7 56 0 4"),
+        "FFX physical base with matching source");
+  m = a.Snapshot(455);
+  Check(m.writer_role_displays == 4 && m.base == 2 && m.generated == 2 && !m.latest_complete_multiplier && !m.pcl_median_ms,
+        "FFX physical roles do not certify complete groups or input latency");
+  Present(&a, 500, 'S', 1);
+  Check(!a.SubmitLine("NPM1 D 42 500 550 G 0 0 H 0 1 14 0 0 0 550 2 7 0 1 4"),
+        "FFX role must identify the source");
+  Start(&a);
+  Present(&a, 300, 'S', 1);
+  Check(!a.SubmitLine("NPM1 D 42 300 350 G 0 0 H 0 1 12 0 0 0 350 2 7 56 1 7"),
         "unknown writer backend cannot attest a role");
+
+  Start(&a);
+  Present(&a, 100, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 100 150 B 0 0 H 0 1 10 0 0 0 149 1 7 55 0 5"), "direct Carrier scan");
+  Present(&a, 200, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 200 250 B 0 1 H 0 1 11 0 0 0 249 1 7 57 0 5"), "direct Carrier after source drop");
+  m = a.Snapshot(255);
+  Check(m.base == 2 && m.writer_role_displays == 2 && !m.raw_role_displays && !m.unknown && m.hardware_only
+      && Near(m.displayed_base_fps, 10000.) && !m.latest_complete_multiplier && !m.pcl_ms && !m.pcl_median_ms,
+      "direct Carrier can establish displayed bases without manufacturing SDK phases or latency");
+  Present(&a, 300, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 300 350 B 0 0 O -1 -1 -1 0 0 0 350 1 7 58 0 5"), "direct OS receipt");
+  m = a.Snapshot(355);
+  Check(!m.hardware_only && m.hardware_displays == 2 && m.base == 3, "direct OS does not upgrade to a scan");
+  for (const auto* suffix : {
+           "G 0 0 H 0 1 10 0 0 0 150 2 7 55 1 5", "B 0 0 H 0 1 10 0 0 0 150 1 0 55 0 5",
+           "B 0 0 H 0 1 10 0 0 0 150 1 7 0 0 5", "B 0 0 H 0 1 10 9 1 1 150 1 7 55 0 5",
+           "B 0 3 H 0 1 10 0 0 0 150 1 7 55 0 5", "B 0 0 O -2 -2 -1 0 0 0 150 1 7 55 0 5"}) {
+    Start(&a);
+    Present(&a, 100, 'S', 1);
+    Check(!a.SubmitLine(std::string("NPM1 D 42 100 150 ") + suffix), "invalid direct Carrier role must be rejected");
+  }
+  Start(&a);
+  Present(&a, 100, 'S', 1, 42, 0);
+  Check(!a.SubmitLine("NPM1 D 42 100 150 B 0 0 H 0 1 10 0 0 0 150 1 7 55 0 5"),
+        "direct Carrier needs a real output window");
+
+  Start(&a);
+  Present(&a, 100, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 100 150 B 0 0 H 0 1 10 0 0 0 149 1 7 55 0 6"), "filtered Carrier scan");
+  Present(&a, 200, 'S', 1);
+  Check(a.SubmitLine("NPM1 D 42 200 250 B 0 1 H 0 1 11 0 0 0 249 1 7 56 0 6"), "filtered Carrier next source");
+  m = a.Snapshot(255);
+  Check(m.base == 2 && m.writer_role_displays == 2 && m.hardware_only && Near(m.displayed_base_fps, 10000.)
+      && !m.generated && !m.latest_complete_multiplier && !m.pcl_ms, "filtered bases cannot attest an FG batch");
+  Present(&a, 300, 'S', 1);
+  Check(!a.SubmitLine("NPM1 D 42 300 350 G 0 0 H 0 1 12 0 0 0 350 2 7 56 1 6"),
+        "filtered Carrier cannot mark generated frames");
 
   Start(&a);
   Present(&a, 100, 'S', 1);

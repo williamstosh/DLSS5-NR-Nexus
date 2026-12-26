@@ -11,12 +11,16 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
+#include <cwchar>
 #include <optional>
 #include <iterator>
 #include <utility>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
+
+#include "bridge/identity.hpp"
 
 namespace renodx::addons::dlss5::driver_game_settings {
 
@@ -40,6 +44,25 @@ struct Setting {
   int32_t status = -3;
   bool operator==(const Setting&) const = default;
 };
+
+enum class Endpoint { SOURCE, OUTPUT };
+enum class Access { UNAVAILABLE, SHARED, DEDICATED, CREATABLE };
+
+// DRS binds an executable, not an individual process. PID and creation time
+// identify the live pair authorizing an edit, never the scope of the setting.
+struct EndpointProfile {
+  Access access = Access::UNAVAILABLE;
+  uint32_t pid = 0;
+  uint64_t generation = 0, creation = 0, window = 0;
+  std::wstring executable, identity;
+  // Driver policy only. None of these readings implies active VRR scan-out.
+  Setting vrr_mode, vrr_override, vrr_request, vrr_state;
+  bool operator==(const EndpointProfile&) const = default;
+};
+
+constexpr bool Editable(Access access) noexcept {
+  return access == Access::DEDICATED || access == Access::CREATABLE;
+}
 
 struct FpsProfile {
   int32_t status = -3;
@@ -94,6 +117,12 @@ struct Snapshot {
   Setting gsync;
   MfgProfile mfg;
   Setting global_fps;
+  // Separate source intent. The fields above describe the
+  // process that calls DXGI Present, including the carrier's own profile.
+  uint32_t source_pid = 0;
+  int32_t source_status = -3;
+  Setting source_fps, source_vsync, source_gsync;
+  EndpointProfile source_profile, output_profile;
 };
 
 constexpr bool ValidValue(Kind kind, uint32_t value) {
@@ -114,9 +143,11 @@ struct GsyncField {
 };
 inline constexpr GsyncField kGsyncRequestedState{0x10A879AC, 1};
 inline constexpr GsyncField kGsyncApplicationMode{0x1194F158, 0};
+inline constexpr GsyncField kGsyncAppOverride{0x10A879CF, 1};
+inline constexpr GsyncField kGsyncRequestState{0x1094F1F7, 0};
 inline constexpr std::array kGsyncFields{
     GsyncField{0x1094F157, 0}, kGsyncRequestedState,
-    GsyncField{0x10A879CF, 1}, kGsyncApplicationMode, GsyncField{0x1094F1F7, 0}};
+    kGsyncAppOverride, kGsyncApplicationMode, kGsyncRequestState};
 
 constexpr int32_t kNotFound = -166;  // NVAPI_EXECUTABLE_NOT_FOUND
 constexpr int32_t kSettingNotFound = -160;
@@ -140,6 +171,59 @@ struct Profile {
   uint32_t gpu_support, predefined, app_count, setting_count;
 };
 static_assert(sizeof(Application) == 20492 && sizeof(DrsSetting) == 12320 && sizeof(Profile) == 4116);
+
+inline bool SameImage(std::wstring_view left, std::wstring_view right) noexcept {
+  if (left.size() != right.size() || left.empty() || left.size() >= 2048) return false;
+  return CompareStringOrdinal(left.data(), static_cast<int>(left.size()), right.data(),
+                              static_cast<int>(right.size()), TRUE) == CSTR_EQUAL;
+}
+
+inline bool LocalImage(std::wstring_view image) noexcept {
+  if (image.size() < 8 || image.size() >= 2048 || image[1] != L':' || image[2] != L'/'
+      || !((image[0] >= L'A' && image[0] <= L'Z') || (image[0] >= L'a' && image[0] <= L'z'))
+      || image.find_first_of(L":*?\\", 2) != image.npos || image.find(L"//") != image.npos
+      || image.find(L"/../") != image.npos || image.find(L"/./") != image.npos) return false;
+  return SameImage(image.substr(image.size() - 4), L".exe");
+}
+
+inline bool DedicatedApplication(const Application& app, std::wstring_view image) {
+  if (app.predefined || app.flags || app.names[2][0] || app.names[3][0] || app.command_line[0]) return false;
+  std::wstring name(app.names[0], wcsnlen(app.names[0], std::size(app.names[0])));
+  std::replace(name.begin(), name.end(), L'\\', L'/');
+  return LocalImage(image) && SameImage(name, image);
+}
+
+inline bool LocalCarrier(std::wstring_view game, std::wstring_view output) {
+  // The launcher also supports an AddonPath shared across games. Even a
+  // single full-path association in that directory would affect all of them.
+  return LocalImage(game) && SameImage(output, std::wstring(game.substr(0, game.rfind(L'/') + 1))
+      + L"NR-Nexus-Carrier/nexus-carrier.exe");
+}
+
+inline EndpointProfile ResolveEndpoint(const bridge::SourceIdentity& frame, Endpoint endpoint) {
+  const bool source = endpoint == Endpoint::SOURCE;
+  EndpointProfile result{.pid = source ? frame.source_pid : GetCurrentProcessId(),
+                         .generation = frame.generation, .window = source ? frame.source_window : frame.output_window};
+  const auto process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, result.pid);
+  if (!process) return result;
+  FILETIME created{}, ended{}, kernel{}, user{};
+  wchar_t image[2048]{};
+  const bool valid = GetProcessTimes(process, &created, &ended, &kernel, &user)
+      && bridge::DriverImagePath(result.pid, image, static_cast<DWORD>(std::size(image)))
+      && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+  CloseHandle(process);
+  if (valid) {
+    result.creation = (uint64_t{created.dwHighDateTime} << 32) | created.dwLowDateTime;
+    result.executable = image;
+  }
+  return result;
+}
+
+struct Controls {
+  Setting global, base, sibling;
+  std::wstring sibling_profile;
+  bool operator==(const Controls&) const = default;
+};
 
 class Session {
  public:
@@ -168,12 +252,10 @@ class Session {
     if (status == 0) {
       status = load(session_);
     }
-    const auto length = GetModuleFileNameW(nullptr, path_, static_cast<DWORD>(std::size(path_)));
-    if (!length || length >= std::size(path_)) {
+    if (!bridge::DriverImagePath(GetCurrentProcessId(), path_, static_cast<DWORD>(std::size(path_)))) {
       status = -5;
       return;
     }
-    std::replace(path_, path_ + length, L'\\', L'/');
   }
 
   ~Session() {
@@ -190,11 +272,11 @@ class Session {
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
 
-  int32_t Find(Application* output = nullptr) {
+  int32_t Find(Application* output = nullptr, wchar_t* image = nullptr) {
     const auto find = Get<int32_t(__cdecl*)(void*, wchar_t*, void**, Application*)>(0xEEE566B2);
     if (!find) return -3;
     Application app{.version = sizeof(Application) | (4u << 16)};
-    const auto result = find(session_, path_, &profile_, &app);
+    const auto result = find(session_, (image ? image : path_), &profile_, &app);
     if (result == 0 && output) *output = app;
     return result;
   }
@@ -273,7 +355,7 @@ class Session {
     return global(session_, &profile_);
   }
 
-  int32_t Create() {
+  int32_t Create(const wchar_t* image = nullptr) {
     const auto create_profile = Get<int32_t(__cdecl*)(void*, Profile*, void**)>(0xCC176068);
     const auto create_application = Get<int32_t(__cdecl*)(void*, void*, Application*)>(0x4347A9DE);
     if (!create_profile || !create_application) return -3;
@@ -282,11 +364,16 @@ class Session {
     // Use the full path as the unique profile name rather than reusing a
     // similarly named profile belonging to another executable.
     Profile profile{.version = sizeof(Profile) | (1u << 16)};
-    std::copy_n(path_, std::size(path_), profile.name);
+    if (!image) {
+      image = path_;
+    }
+    const auto length = std::wcslen(image);
+    if (!length || length >= std::size(profile.name)) return -5;
+    std::copy_n(image, length + 1, profile.name);
     auto result = create_profile(session_, &profile, &profile_);
     if (result != 0) return result;
     Application app{.version = sizeof(Application) | (4u << 16)};
-    std::copy_n(path_, std::size(path_), app.names[0]);
+    std::copy_n(image, length + 1, app.names[0]);
     return create_application(session_, profile_, &app);
   }
 
@@ -313,7 +400,7 @@ class Session {
     return {.value = disabled ? kGsyncDisabled : kGsyncEnabled, .inherited = !disabled, .status = 0};
   }
 
-  int32_t Set(Kind kind, std::optional<uint32_t> value) {
+  int32_t RequireApplication() {
     // Only write an application profile, never the global or base profile.
     const auto global = Get<int32_t(__cdecl*)(void*, void**)>(0x617BFF9F);
     const auto base = Get<int32_t(__cdecl*)(void*, void**)>(0xDA8466A0);
@@ -324,7 +411,92 @@ class Session {
     if (result != 0) return result;
     result = base(session_, &base_profile);
     if (result != 0) return result;
-    if (profile_ == global_profile || profile_ == base_profile) return -5;
+    return profile_ == global_profile || profile_ == base_profile ? -5 : 0;
+  }
+
+  int32_t Inspect(EndpointProfile& endpoint, bool allow, Setting* fps = nullptr,
+                  Setting* vsync = nullptr, Setting* gsync = nullptr) {
+    wchar_t image[2048]{};
+    if (endpoint.executable.empty() || endpoint.executable.size() >= std::size(image)) return -5;
+    std::copy(endpoint.executable.begin(), endpoint.executable.end(), image);
+    Application app{};
+    auto result = Find(&app, image);
+    const bool missing = result == kNotFound;
+    if (missing) {
+      result = Global();
+    }
+    if (result != 0) return result;
+    if (fps && vsync && gsync) {
+      *fps = Read(Kind::FPS_LIMIT, missing);
+      *vsync = Read(Kind::VSYNC, missing);
+      *gsync = Read(Kind::GSYNC, missing);
+    }
+    endpoint.vrr_mode = ReadRaw(kGsyncApplicationMode.id, missing);
+    endpoint.vrr_override = ReadRaw(kGsyncAppOverride.id, missing);
+    endpoint.vrr_request = ReadRaw(kGsyncRequestedState.id, missing);
+    endpoint.vrr_state = ReadRaw(kGsyncRequestState.id, missing);
+    const bool eligible = allow && endpoint.creation && LocalImage(endpoint.executable);
+    if (missing) {
+      if (eligible) {
+        const auto lookup = Get<int32_t(__cdecl*)(void*, wchar_t*, void**)>(0x7E4A9A0B);
+        void* existing = nullptr;
+        if (lookup && lookup(session_, image, &existing) == -163) {  // NVAPI_PROFILE_NOT_FOUND
+          endpoint.access = Access::CREATABLE;
+        }
+      } else {
+        endpoint.access = Access::SHARED;
+      }
+      return 0;
+    }
+    Profile profile{};
+    if (ProfileInfo(&profile) != 0 || !profile.name[0]) return 0;
+    endpoint.identity = profile.name;
+    if (!eligible || profile.predefined || profile.app_count != 1 || !DedicatedApplication(app, endpoint.executable)) {
+      endpoint.access = Access::SHARED;
+      return 0;
+    }
+    const auto enumerate = Get<int32_t(__cdecl*)(void*, void*, uint32_t, uint32_t*, Application*)>(0x7FA2173A);
+    Application entry{.version = sizeof(Application) | (4u << 16)};
+    uint32_t count = 1;
+    if (enumerate && RequireApplication() == 0 && enumerate(session_, profile_, 0, &count, &entry) == 0
+        && count == 1 && DedicatedApplication(entry, endpoint.executable)) {
+      endpoint.access = Access::DEDICATED;
+    }
+    return 0;
+  }
+
+  std::optional<Controls> ReadControls(const std::wstring& image, Kind kind) {
+    // A driver that normalizes a full path to a basename must not silently
+    // create an override for every copy of nexus-carrier.exe.
+    const auto base = Get<int32_t(__cdecl*)(void*, void**)>(0xDA8466A0);
+    if (!base || Global() != 0) return {};
+    Controls controls{.global = Read(kind, true)};
+    if (base(session_, &profile_) != 0) return {};
+    controls.base = Read(kind, true);
+    auto probe = image.substr(0, 3) + L"NR-Nexus-DRS-Control" + image.substr(image.rfind(L'/'));
+    wchar_t path[2048]{};
+    if (probe.size() >= std::size(path) || SameImage(probe, image)) return {};
+    std::copy(probe.begin(), probe.end(), path);
+    const auto match = Find(nullptr, path);
+    if (match == 0) {
+      Profile profile{};
+      if (ProfileInfo(&profile) != 0 || !profile.name[0]) return {};
+      controls.sibling_profile = profile.name;
+      controls.sibling = Read(kind);
+    } else if (match == kNotFound) {
+      controls.sibling.status = kSettingNotFound;
+    } else {
+      return {};
+    }
+    for (const auto& setting : {controls.global, controls.base, controls.sibling}) {
+      if (setting.status != 0 && setting.status != kSettingNotFound) return {};
+    }
+    return controls;
+  }
+
+  int32_t Set(Kind kind, std::optional<uint32_t> value) {
+    auto result = RequireApplication();
+    if (result != 0) return result;
     if (kind == Kind::GSYNC) {
       // RHI leaves global and monitor G-SYNC policy untouched. Only the
       // current application's five correlated profile fields are updated.
@@ -484,9 +656,8 @@ constexpr bool CanEditFps(const Snapshot& snapshot) noexcept {
   return HasFpsValue(snapshot) || (snapshot.status == 0 && IsMissing(snapshot.fps));
 }
 
-// Read-only. Query on output setup or settings refresh, never per frame.
-inline Snapshot Read() {
-  internal::Session session;
+namespace internal {
+inline Snapshot ReadSnapshot(Session& session) {
   if (session.status != 0) return {.status = session.status, .mfg = {.status = session.status}};
   auto result = session.Find();
   const bool unregistered = result == internal::kNotFound;
@@ -512,7 +683,163 @@ inline Snapshot Read() {
   // The dropdown previews what clearing the application override would select.
   // A missing global value cannot replace the application's actual reading.
   if (unregistered || session.Global() == 0) snapshot.global_fps = session.Read(Kind::FPS_LIMIT, true);
+  if (const auto source = bridge::ReadSourceIdentity()) {
+    snapshot.source_pid = source->source_pid;
+    snapshot.source_profile = ResolveEndpoint(*source, Endpoint::SOURCE);
+    snapshot.output_profile = ResolveEndpoint(*source, Endpoint::OUTPUT);
+    snapshot.source_status = session.Inspect(snapshot.source_profile, true, &snapshot.source_fps,
+                                             &snapshot.source_vsync, &snapshot.source_gsync);
+    session.Inspect(snapshot.output_profile, LocalCarrier(snapshot.source_profile.executable,
+                                                         snapshot.output_profile.executable));
+  }
   return snapshot;
+}
+}  // namespace internal
+
+// Read-only. Query on output setup or settings refresh, never per frame.
+inline Snapshot Read() {
+  internal::Session session;
+  return internal::ReadSnapshot(session);
+}
+
+namespace internal {
+inline bool CanonicalImage(const std::wstring& path) {
+  if (!LocalImage(path)) return false;
+  auto name = path;
+  std::replace(name.begin(), name.end(), L'/', L'\\');
+  const auto file = CreateFileW(name.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return false;
+  wchar_t resolved[2052]{};
+  const auto size = GetFinalPathNameByHandleW(file, resolved, static_cast<DWORD>(std::size(resolved)), FILE_NAME_NORMALIZED);
+  CloseHandle(file);
+  return size > 4 && size < std::size(resolved) && std::wstring_view(resolved, 4) == L"\\\\?\\"
+      && SameImage(name, std::wstring_view(resolved + 4, size - 4));
+}
+
+struct EndpointEdit {
+  Endpoint endpoint;
+  const Snapshot& expected;
+  Kind kind;
+  std::optional<uint32_t> value;
+
+  const EndpointProfile& Target(const Snapshot& state) const noexcept {
+    return endpoint == Endpoint::SOURCE ? state.source_profile : state.output_profile;
+  }
+
+  const Setting& Field(const Snapshot& state) const noexcept {
+    if (endpoint == Endpoint::SOURCE) return kind == Kind::VSYNC ? state.source_vsync : state.source_fps;
+    return kind == Kind::VSYNC ? state.vsync : state.fps;
+  }
+
+  bool Valid() const noexcept {
+    const auto& field = Field(expected);
+    return (endpoint == Endpoint::SOURCE || endpoint == Endpoint::OUTPUT)
+        && (kind == Kind::VSYNC || kind == Kind::FPS_LIMIT) && (!value || ValidValue(kind, *value))
+        && Editable(Target(expected).access) && (field.status == 0 || IsMissing(field));
+  }
+
+  bool Applied(const Setting& field) const noexcept {
+    return value ? field.status == 0 && !field.inherited && field.value == *value
+                 : IsMissing(field) || (field.status == 0 && field.inherited);
+  }
+
+  // Never infer which application was edited from the setting's value.
+  // Verify both identities, the other application's readings and the new
+  // association, including when the two processes have equal limits.
+  bool Matches(const Snapshot& state, bool associated, bool changed) const {
+    if (expected.status || expected.source_status || state.status || state.source_status
+        || !state.source_pid || state.source_pid != expected.source_pid
+        || state.global_fps != expected.global_fps) return false;
+    const auto& target = Target(state);
+    const auto& original = Target(expected);
+    const auto& other = endpoint == Endpoint::SOURCE ? state.output_profile : state.source_profile;
+    const auto& prior = endpoint == Endpoint::SOURCE ? expected.output_profile : expected.source_profile;
+    if (other != prior || !other.creation || !other.window || other.access == Access::UNAVAILABLE
+        || !target.creation || !target.window || target.pid == other.pid || !target.generation
+        || target.generation != other.generation || SameImage(target.executable, other.executable)) return false;
+    if (endpoint == Endpoint::SOURCE) {
+      if (state.fps != expected.fps || state.vsync != expected.vsync) return false;
+    } else if (state.source_fps != expected.source_fps || state.source_vsync != expected.source_vsync) {
+      return false;
+    }
+    if (associated && original.access == Access::CREATABLE) {
+      auto created = original;
+      created.access = Access::DEDICATED;
+      created.identity = target.identity;
+      if (target != created || !SameImage(target.identity, target.executable)) return false;
+    } else if (target != original) {
+      return false;
+    }
+    return changed ? Applied(Field(state)) : Field(state) == Field(expected);
+  }
+};
+
+struct EndpointWriter {
+  const HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\NRNexus.DriverEndpoint");
+  const DWORD status = mutex ? WaitForSingleObject(mutex, 0) : WAIT_FAILED;
+  EndpointWriter() = default;
+  EndpointWriter(const EndpointWriter&) = delete;
+  EndpointWriter& operator=(const EndpointWriter&) = delete;
+  bool Owns() const noexcept { return status == WAIT_OBJECT_0 || status == WAIT_ABANDONED; }
+  ~EndpointWriter() {
+    if (Owns()) {
+      ReleaseMutex(mutex);
+    }
+    if (mutex) {
+      CloseHandle(mutex);
+    }
+  }
+};
+}  // namespace internal
+
+// Only the explicit edit worker calls this. The takeover journal and the
+// ordinary game Write paths remain unavailable to the Carrier.
+inline int32_t WriteEndpoint(Endpoint endpoint, const Snapshot& expected, Kind kind, std::optional<uint32_t> value) {
+  const internal::EndpointEdit edit{endpoint, expected, kind, value};
+  if (!bridge::IsCarrierProcess() || !edit.Valid()) return -5;
+  const internal::EndpointWriter writer;
+  if (!writer.Owns()) return -1;
+  std::optional<internal::Controls> controls;
+  const auto& target = edit.Target(expected);
+  {
+    internal::Session session;
+    if (session.status != 0) return session.status;
+    const auto current = internal::ReadSnapshot(session);
+    if (!edit.Matches(current, false, false)) return -5;
+    if (edit.Applied(edit.Field(current))) return 0;
+    if (!internal::CanonicalImage(current.source_profile.executable)
+        || !internal::CanonicalImage(current.output_profile.executable)) return -5;
+    controls = session.ReadControls(target.executable, kind);
+    if (!controls) return -5;
+    if (target.access == Access::CREATABLE) {
+      const auto status = session.Create(target.executable.c_str());
+      if (status != 0) return status;
+      if (!edit.Matches(internal::ReadSnapshot(session), true, false)) return -5;
+    }
+    // Reading the pair and the control paths changes the selected handle.
+    // Select this exact image again before Set, never the last lookup.
+    auto selected = target;
+    selected.access = Access::UNAVAILABLE;
+    if (session.Inspect(selected, true) != 0 || selected.access != Access::DEDICATED) return -5;
+    const auto status = session.Set(kind, value);
+    if (status != 0) return status;
+    if (session.ReadControls(target.executable, kind) != controls
+        || !edit.Matches(internal::ReadSnapshot(session), true, true)) return -5;
+    // Another settings application can edit the database while this worker
+    // validates a staged route. DRS has no compare-and-swap at SaveSettings.
+    {
+      internal::Session baseline;
+      if (baseline.status != 0 || baseline.ReadControls(target.executable, kind) != controls
+          || !edit.Matches(internal::ReadSnapshot(baseline), false, false)) return -5;
+    }
+    const auto saved = session.Save();
+    if (saved != 0) return saved;
+  }
+  internal::Session verify;
+  if (verify.status != 0) return verify.status;
+  return verify.ReadControls(target.executable, kind) == controls
+      && edit.Matches(internal::ReadSnapshot(verify), true, true) ? 0 : -1;
 }
 
 inline FpsProfile ReadFpsProfile() {
@@ -533,6 +860,7 @@ struct FpsWriteReceipt {
 // The expected profile and cap are checked in the DRS session that saves the
 // app-only override. No global setting or application association is changed.
 inline FpsWriteReceipt WriteFpsProfile(const FpsProfile& expected, std::optional<uint32_t> value) {
+  if (bridge::IsCarrierProcess()) return {.status = -3};
   if (value && !ValidValue(Kind::FPS_LIMIT, *value)) return {.status = -5};
   {
     internal::Session session;
@@ -557,6 +885,7 @@ inline FpsWriteReceipt WriteFpsProfile(const FpsProfile& expected, std::optional
 }
 
 inline int32_t Write(Kind kind, std::optional<uint32_t> value) {
+  if (bridge::IsCarrierProcess()) return -3;
   if (value && !ValidValue(kind, *value)) return -5;
   {
     internal::Session session;

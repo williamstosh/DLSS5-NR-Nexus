@@ -126,6 +126,10 @@ class Host {
     return device != nullptr && ngx_device_.load(std::memory_order_acquire) == device;
   }
   bool Initialized() const noexcept { return initialized_; }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  using CarrierTiming = void (*)(const char*, uint64_t, uint64_t, int32_t) noexcept;
+  void SetCarrierTiming(CarrierTiming report) noexcept { carrier_timing_ = report; }
+#endif
   const char* LastStage() const noexcept { return stage_; }
   sl::Result LastResult() const noexcept { return result_; }
   uint32_t MaximumInterpolations() const noexcept { return maximum_; }
@@ -290,7 +294,7 @@ class Host {
       }
       {
         const driver_game_settings::StreamlineStartupScope plugins(0, interposer ? module_ : nullptr);
-        const auto result = init(preferences, sl::kSDKVersion);
+        const auto result = Measure("slInit", [&] { return init(preferences, sl::kSDKVersion); });
         if (plugins.Isolated() && logger) logger(sl::LogType::eInfo, "Using local Streamline plugins alongside game Streamline");
         if (!Check("slInit", result)) return fail(E_FAIL);
       }
@@ -317,7 +321,7 @@ class Host {
       const void* consumer = nullptr;
       {
         const driver_game_settings::StreamlineStartupScope startup(startup_maximum);
-        device_result = set_device(device_.Get());
+        device_result = Measure("slSetD3DDevice", [&] { return set_device(device_.Get()); });
         consumer = startup.Consumer();
       }
       if (!Check("slSetD3DDevice", device_result)) {
@@ -357,7 +361,7 @@ class Host {
       // SDKs that do not write these newer fields have not reported a zero capacity or a dynamic refusal.
       state.numFramesToGenerateMax = UINT32_MAX;
       state.bIsDynamicMFGSupported = sl::eInvalid;
-      const auto state_result = get_state_(viewport_, state, nullptr);
+      const auto state_result = Measure("slDLSSGGetState", [&] { return get_state_(viewport_, state, nullptr); });
       if (!Check("slDLSSGGetState", state_result)) {
         if (initial && InitialXeSSAdmission::DeviceExcluded(state_result))
           return initial->Exclude(InitialXeSSAdmission::Reason::DEVICE_OR_RUNTIME);
@@ -377,17 +381,19 @@ class Host {
         const auto reason = initial->CheckState(state, *description);
         if (reason != InitialXeSSAdmission::Reason::NONE) return initial->Exclude(reason);
       }
-      if (!Check("slReflexSetOptions", SetReflex(true))) return fail(DXGI_ERROR_UNSUPPORTED);
+      if (!Check("slReflexSetOptions", Measure("slReflexSetOptions", [&] { return SetReflex(true); }))) {
+        return fail(DXGI_ERROR_UNSUPPORTED);
+      }
 
       ping_message_ = 0;
       PFun_slPCLGetState* pcl_state = nullptr;
       sl::PCLState status{};
       if (feature(sl::kFeaturePCL, &pcl_state, "slPCLGetState") && pcl_state(status) == sl::Result::eOk) {
-        if (!game_reflex_ && !game->images[sl_game::PCL]) {
+        if (!game_reflex_ && !game->images[sl_game::PCL] && !bridge::IsCarrierProcess()) {
           ping_message_ = status.statsWindowMessage;
         } else if (feature(sl::kFeaturePCL, &pcl_options_, "slPCLSetOptions")) {
-          // A second copy of PCL cannot share a window message with the
-          // game's copy. Keep the original message and marker path intact.
+          // A second copy of PCL cannot share the game's ping. A carrier
+          // also needs its own inbox before relaying to the source pump.
           if (!input_.StartReceiver(status.statsWindowMessage)) pcl_options_ = nullptr;
         }
       }
@@ -442,7 +448,9 @@ class Host {
                    const DXGI_SWAP_CHAIN_DESC1* description, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen,
                    IDXGIOutput* restrict_output, IDXGISwapChain1** output) noexcept {
     if (!initialized_ || factory_ || !factory || !queue || !window || !description || !output) return E_INVALIDARG;
-    if (!Check("slReflexSetOptions", SetReflex(true))) return DXGI_ERROR_UNSUPPORTED;
+    if (!Check("slReflexSetOptions", Measure("slReflexSetOptions", [&] { return SetReflex(true); }))) {
+      return DXGI_ERROR_UNSUPPORTED;
+    }
     return CreateOutput(factory, queue, window, description, fullscreen, restrict_output, output);
   }
 
@@ -951,7 +959,7 @@ class Host {
     const auto hr = ReleasePacing();
     factory_.Reset();
     if (initialized_) {
-      const auto result = shutdown_();
+      const auto result = Measure("slShutdown", [&] { return shutdown_(); });
       if (result != sl::Result::eOk) {
         Check("slShutdown", result);
         return E_FAIL;
@@ -994,6 +1002,23 @@ class Host {
 
  private:
   friend struct PacingRetirementTest;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  CarrierTiming carrier_timing_ = nullptr;
+#endif
+  template <class Call>
+  auto Measure(const char* stage, Call call) noexcept -> decltype(call()) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (carrier_timing_) {
+      const auto begin = xefg_stage_timing::Qpc();
+      const auto result = call();
+      carrier_timing_(stage, begin, xefg_stage_timing::Qpc(), static_cast<int32_t>(result));
+      return result;
+    }
+#else
+    (void)stage;
+#endif
+    return call();
+  }
   enum class ReflexState { OFF, ACTIVE, RETIRING };
   using ReflexSource = std::pair<uint64_t, uint64_t>;
 
@@ -1010,7 +1035,9 @@ class Host {
     factory_.Detach();
     factory_.Attach(static_cast<IDXGIFactory2*>(upgraded));
     stage_ = "CreateSwapChainForHwnd";
-    const auto hr = factory_->CreateSwapChainForHwnd(queue, window, description, fullscreen, restrict_output, output);
+    const auto hr = Measure("CreateSwapChainForHwnd", [&] {
+      return factory_->CreateSwapChainForHwnd(queue, window, description, fullscreen, restrict_output, output);
+    });
     if (FAILED(hr) || *output == nullptr) return FAILED(hr) ? hr : E_UNEXPECTED;
     // The writer owns Sleep even when the game still owns its PCL markers.
     output_window_ = window;

@@ -9,6 +9,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 #include "vulkan_test_api_stubs.hpp"
@@ -24,12 +25,21 @@ inline void Require(VkResult result, const char* operation) {
 
 template <typename T>
 T NativeHandle(uint64_t value) {
-  return reinterpret_cast<T>(static_cast<uintptr_t>(value));
+  if constexpr (std::is_pointer_v<T>) {
+    return reinterpret_cast<T>(static_cast<uintptr_t>(value));
+  } else {
+    // Win32 non-dispatchable Vulkan handles are still 64-bit integers.
+    return static_cast<T>(value);
+  }
 }
 
 template <typename T>
 uint64_t ApiHandle(T value) {
-  return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(value));
+  if constexpr (std::is_pointer_v<T>) {
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(value));
+  } else {
+    return static_cast<uint64_t>(value);
+  }
 }
 
 struct ProviderRequirements {
@@ -37,6 +47,9 @@ struct ProviderRequirements {
   uint32_t minimum_api = VK_API_VERSION_1_2;
   int32_t (*xess_features)(VkInstance, VkPhysicalDevice, void**) = nullptr;
   bool graphics = false;
+  bool transfer_only = false;
+  bool external_semaphore = true;
+  uint32_t vendor_id = 0x10de;
 };
 
 class VulkanContext {
@@ -124,13 +137,16 @@ class VulkanContext {
       VkPhysicalDeviceProperties properties{};
       InstanceProc<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties")(
           candidate, &properties);
-      if (properties.vendorID == 0x10de) {
+      if (properties.vendorID == provider.vendor_id) {
         physical = candidate;
         vendor_id = properties.vendorID;
         break;
       }
     }
-    if (physical == VK_NULL_HANDLE) throw std::runtime_error("NVIDIA Vulkan adapter unavailable");
+    if (physical == VK_NULL_HANDLE) {
+      throw std::runtime_error(provider.vendor_id == 0x10de ? "NVIDIA Vulkan adapter unavailable"
+                                                           : "requested Vulkan adapter unavailable");
+    }
 
     InstanceProc<PFN_vkGetPhysicalDeviceMemoryProperties>("vkGetPhysicalDeviceMemoryProperties")(
         physical, &memory_properties);
@@ -162,17 +178,21 @@ class VulkanContext {
       });
     };
     std::vector<const char*> enabled_extensions;
-    for (const char* required : {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
-                                 VK_NVX_BINARY_IMPORT_EXTENSION_NAME,
-                                 VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME}) {
-      if (!has_extension(required)) {
-        throw std::runtime_error(std::string("required Vulkan device extension unavailable: ") + required);
+    if (!provider.transfer_only) {
+      for (const char* required : {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
+                                   VK_NVX_BINARY_IMPORT_EXTENSION_NAME,
+                                   VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME}) {
+        if (!has_extension(required)) {
+          throw std::runtime_error(std::string("required Vulkan device extension unavailable: ") + required);
+        }
+        enabled_extensions.push_back(required);
       }
-      enabled_extensions.push_back(required);
     }
-    for (const char* optional : {"VK_KHR_external_memory_win32",
-                                 "VK_KHR_external_semaphore_win32"}) {
-      if (has_extension(optional)) enabled_extensions.push_back(optional);
+    if (has_extension("VK_KHR_external_memory_win32")) {
+      enabled_extensions.push_back("VK_KHR_external_memory_win32");
+    }
+    if (provider.external_semaphore && has_extension("VK_KHR_external_semaphore_win32")) {
+      enabled_extensions.push_back("VK_KHR_external_semaphore_win32");
     }
     const auto required_device = query ? query(instance, physical) : std::vector<std::string>{};
     for (const auto& name : required_device) {
@@ -185,10 +205,12 @@ class VulkanContext {
 
     VkPhysicalDeviceFeatures supported{};
     InstanceProc<PFN_vkGetPhysicalDeviceFeatures>("vkGetPhysicalDeviceFeatures")(physical, &supported);
-    if (supported.shaderStorageImageWriteWithoutFormat != VK_TRUE) {
-      throw std::runtime_error("shaderStorageImageWriteWithoutFormat unavailable");
+    if (!provider.transfer_only) {
+      if (supported.shaderStorageImageWriteWithoutFormat != VK_TRUE) {
+        throw std::runtime_error("shaderStorageImageWriteWithoutFormat unavailable");
+      }
+      enabled_features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
     }
-    enabled_features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
     if (require_formatless_storage_read) {
       if (supported.shaderStorageImageReadWithoutFormat != VK_TRUE) {
         throw std::runtime_error("shaderStorageImageReadWithoutFormat unavailable");

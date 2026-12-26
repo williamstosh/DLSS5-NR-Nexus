@@ -81,6 +81,9 @@ struct ProviderReceipt {
 #if defined(NR_NEXUS_DEV_CONTROL)
   const char* disabled_by = "";
   const char* rejected_by = "";
+  uint64_t epoch = 0, binding_generation = 0;
+  uint32_t received_mask = 0;
+  bool callback_timeout = false;
   struct ColorShape {
     uint64_t width = 0;
     uint32_t height = 0, format = 0, mip_levels = 0, layers = 0, samples = 0;
@@ -98,6 +101,20 @@ class Provider {
   ~Provider() { Close(); }
 
 #if defined(NR_NEXUS_DEV_CONTROL)
+  struct LateCallback {
+    int64_t qpc = 0;
+    uint64_t generation = 0, last_epoch = 0, last_sequence = 0;
+    DWORD tid = 0;
+    bool quarantined = false;
+  };
+
+  std::optional<LateCallback> TakeLateCallback() noexcept {
+    if (!late_pending_.load(std::memory_order_acquire)) return std::nullopt;
+    std::lock_guard lock(binding_.mutex);
+    if (!late_pending_.exchange(false, std::memory_order_relaxed)) return std::nullopt;
+    return late_;
+  }
+
   bool (*capturing)() noexcept = nullptr;
   void (*phase_probe)(uint64_t, uint64_t, uint32_t, uint32_t, ID3D12GraphicsCommandList*,
                       ID3D12Resource*, ID3D12Resource*) noexcept = nullptr;
@@ -185,9 +202,12 @@ class Provider {
       // A physical count can be smaller than the batch requested by NGX.
       // Once the evaluator gives us its phase count, wait for those distinct
       // callbacks too; the display count alone does not retire their inputs.
-      binding_.changed.wait_for(lock, std::chrono::milliseconds(100), [&] {
+      [[maybe_unused]] const bool notified = binding_.changed.wait_for(lock, std::chrono::milliseconds(100), [&] {
         return receipt_.evaluations >= (std::max)(expected, receipt_.requested_phases) || binding_.owner != this;
       });
+#if defined(NR_NEXUS_DEV_CONTROL)
+      receipt_.callback_timeout = !notified;
+#endif
       const auto requested = receipt_.requested_phases;
       receipt_.incomplete = receipt_.evaluations != expected || received_mask_ != ((1u << expected) - 1u)
                             || (expected != 0 && requested != expected);
@@ -203,6 +223,11 @@ class Provider {
     // timeout only a real Release can rule out a stale callback arriving
     // in the middle of the next Present for this handle.
     if (binding_.owner == this) binding_.incomplete = !native_inference_ && receipt_.incomplete && !receipt_.callbacks_retired;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    receipt_.epoch = batch_.epoch;
+    receipt_.received_mask = received_mask_;
+    receipt_.binding_generation = binding_.owner == this ? binding_.generation : 0;
+#endif
     recording_ = nullptr;
     batch_ = {};
     receipt_.feature_bound = (binding_.owner == this);
@@ -289,7 +314,23 @@ class Provider {
       if (binding_.handle != handle || binding_.owner != &provider || binding_.generation != generation || sequence == 0
           || provider.batch_.sequence != sequence) return native;
     }
-    if (provider.batch_.sequence == 0) return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    if (provider.batch_.sequence == 0) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      // A late Evaluate has no active source. Preserve the last closed
+      // batch only as context, never as ownership of the new callback.
+      if (!provider.late_.qpc) {
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        const bool same_binding = provider.receipt_.binding_generation == generation;
+        provider.late_ = {.qpc = now.QuadPart, .generation = generation,
+                          .last_epoch = same_binding ? provider.receipt_.epoch : 0,
+                          .last_sequence = same_binding ? provider.receipt_.sequence : 0,
+                          .tid = GetCurrentThreadId(), .quarantined = binding_.incomplete};
+        provider.late_pending_.store(true, std::memory_order_release);
+      }
+#endif
+      return NVSDK_NGX_Result_FAIL_InvalidParameter;
+    }
     const auto result = provider.Record(list, parameters, native, &lock);
     lock.unlock();
     binding_.changed.notify_all();
@@ -599,6 +640,10 @@ class Provider {
   int core_slot_ = -1;
   ProviderBatch batch_;
   ProviderReceipt receipt_;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  LateCallback late_;
+  std::atomic_bool late_pending_ = false;
+#endif
   uint32_t received_mask_ = 0;
   std::optional<uint64_t> frame_id_;
 };

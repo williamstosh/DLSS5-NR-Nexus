@@ -9,7 +9,7 @@ inline uint32_t GuideMode() {
 }
 
 inline bool UsesGuides() {
-  return OwnsNr() && GuideMode() != kPresentGuidesNever;
+  return CarrierSrRequested() || (OwnsNr() && GuideMode() != kPresentGuidesNever);
 }
 
 // The pre-effects reader and the later video copy have different colour
@@ -56,7 +56,7 @@ class D3DGuides {
       }
       if (!delivery.HasGuides(source.source_epoch, source.source_sequence) || !delivery.context
           || (!delivery.guides.motion_ready && !delivery.guides.depth_ready)
-          || (GuideMode() == kPresentGuidesRequired && (!delivery.guides.motion_ready
+          || (!CarrierSrRequested() && GuideMode() == kPresentGuidesRequired && (!delivery.guides.motion_ready
               || delivery.motion_source != temporal_backend::MotionSourceDx12::NATIVE))) return;
       const auto image = frame.input->GetDesc();
       if (delivery.context->width != image.Width || delivery.context->height != image.Height) return;
@@ -72,11 +72,14 @@ class D3DGuides {
       reader_ = producer.ReserveReader(delivery);
       if (reader_) {
         delivery_ = delivery;
+        interval_ms_ = stream.application_interval_ms;
         queue_ = frame.queue;
       }
     });
     return reader_ ? &delivery_ : nullptr;
   }
+
+  float IntervalMs() const noexcept { return interval_ms_; }
 
   void Submitted(ID3D12Fence* fence, uint64_t value) noexcept {
     if (!reader_) return;
@@ -106,6 +109,7 @@ class D3DGuides {
   std::shared_ptr<Submission::Reader> reader_;
   Delivery delivery_;
   ID3D12CommandQueue* queue_ = nullptr;  // Borrowed through Submitted.
+  float interval_ms_ = 0.f;
   bool awaiting_queue_tail_ = false;
 };
 

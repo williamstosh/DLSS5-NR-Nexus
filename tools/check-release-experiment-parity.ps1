@@ -38,7 +38,12 @@ function Get-ReleaseParityBuildContext([string]$SourceRoot, [string]$HostRoot) {
         $dependencies[$dependency.path] = $commit
     }
     $patterns = @('*.hpp','*.h','*.cpp','shaders/*.hlsl','shaders/*.hlsli','shaders/*.slang','shaders/*.cu',
-        'tools/*.ps1','tools/release-experiment-parity.json','tests/run-ui-layout-tests.ps1','host/*.json','host/*.patch')
+        'tools/*.ps1','tools/release-experiment-parity.json','tests/run-ui-layout-tests.ps1','tests/cross_api/parity.ps1',
+        'tests/cross_api/pipeline*.ps1','tests/cross_api/legacy-pipeline.ps1','tests/cross_api/stage.ps1','tests/cross_api/official_dx*.ps1',
+        'tests/cross_api/embedded_dx9.ps1','tests/cross_api/wgl_host.ps1','tests/cross_api/vulkan_wsi.ps1','bridge/*.def','bridge/*.rc',
+        'tests/cross_api/depth_events.ps1','tests/cross_api/depth_observer.ps1','tests/cross_api/depth_observer_dx10.ps1',
+        'distribution/bridge/Inspect.ps1',
+        'host/*.json','host/*.patch')
     $changedFiles = @(& git --no-optional-locks -C $SourceRoot -c core.quotePath=false diff --name-only HEAD -- @patterns)
     if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate changed test inputs.' }
     $changedFiles += @(& git --no-optional-locks -C $SourceRoot -c core.quotePath=false ls-files --others --exclude-standard -- @patterns)
@@ -395,9 +400,165 @@ function Get-ReleaseParityCatalogHash([string[]]$Keys) {
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($Keys -join "`n"))))
 }
 
+function Get-CrossApiParitySuites {
+    'cross-api-bridge','cross-api-color','cross-api-sr','cross-api-depth','cross-api-fullscreen','cross-api-borderless',
+        'cross-api-vk-fullscreen','cross-api-wgl-fullscreen'
+}
+
+function Test-CrossApiDisplayInputs([string]$OutputDirectory, [string]$ReShadeArchivePath,
+        [string]$ReShadeV3Directory, [string]$ReShadeV4Directory, [string]$ReShadeV5Directory, [string]$ReShadeV6Directory,
+        [string]$ReShadeUnmodifiedDirectory) {
+    $repo = Split-Path $PSScriptRoot -Parent
+    $tests = Join-Path $repo 'tests/cross_api'
+    # Exercise the parser and synthetic observations only. pipeline.ps1 itself starts a GPU application.
+    $pipeline = Join-Path $OutputDirectory 'pipeline-options'
+    $messages = @(& (Join-Path $tests 'pipeline-options.ps1') -OutputDirectory $pipeline 6>&1)
+    $receipt = 'STATIC: display modes, transition order, Vulkan FSE, GL viewport and frame binding passed.'
+    if (@($messages | Where-Object { "$_" -ceq $receipt }).Count -ne 1) { throw 'Missing display option receipt.' }
+    $legacy = 'STATIC: legacy adapter routing, foreground identity and API-specific receipts passed.'
+    if (@($messages | Where-Object { "$_" -ceq $legacy }).Count -ne 1) { throw 'Missing legacy pipeline receipt.' }
+    $checks = [ordered]@{
+        pipeline = @{status='Passed'; evidence='STATIC'; receipt=$receipt; legacy=$legacy
+            observationsSha256=(Get-FileHash -LiteralPath (Join-Path $pipeline 'display-mode.json')).Hash}
+        stage = @{status='NotRun'; reason='No locked ReShade archive supplied.'}
+    }
+    if (!$ReShadeArchivePath) {
+        $archive = Join-Path $repo '.local/reshade-package/archives/reshade.tar.gz'
+        if (Test-Path -LiteralPath $archive -PathType Leaf) { $ReShadeArchivePath = $archive }
+    }
+    if (!$ReShadeArchivePath) {
+        if ($ReShadeV3Directory -or $ReShadeV4Directory -or $ReShadeV5Directory -or $ReShadeV6Directory -or $ReShadeUnmodifiedDirectory) {
+            throw 'Supply -ReShadeArchivePath to verify the requested ReShade stage.'
+        }
+        Write-Host 'ReShade stage replay not run. Use -ReShadeArchivePath with the pinned source archive.'
+        return $checks
+    }
+    $stage = Join-Path $OutputDirectory 'reshade-stage'
+    $options = @{OutputDirectory=$stage; ArchivePath=$ReShadeArchivePath
+        V3Directory=$ReShadeV3Directory; V4Directory=$ReShadeV4Directory; V5Directory=$ReShadeV5Directory; V6Directory=$ReShadeV6Directory
+        UnmodifiedDirectory=$ReShadeUnmodifiedDirectory}
+    $messages = @(& (Join-Path $tests 'stage.ps1') @options 6>&1)
+    $receipt = 'STATIC: ReShade bridge v6 patch chain, round trip and negative checks passed.'
+    if (@($messages | Where-Object { "$_" -clike "$receipt Evidence: *" }).Count -ne 1) { throw 'Missing v6 patch receipt.' }
+    $checks.stage = @{status='Passed'; evidence='STATIC'; receipt=$receipt; hostSha256=@{}
+        rulesSha256=(Get-FileHash -LiteralPath (Join-Path $stage 'rules.json')).Hash
+        archiveSha256=(Get-FileHash -LiteralPath $ReShadeArchivePath).Hash
+        verifiedHosts=[bool]$ReShadeV6Directory; verifiedSchema2Hosts=[bool]$ReShadeUnmodifiedDirectory}
+    foreach ($version in 'V3','V4','V5','V6','Unmodified') {
+        $path = $options[$version + 'Directory']
+        if (!$path) { continue }
+        $checks.stage.hostSha256[$version] = @{
+            x86=(Get-FileHash -LiteralPath (Join-Path $path 'stage32/dxgi.dll')).Hash
+            x64=(Get-FileHash -LiteralPath (Join-Path $path 'stage/dxgi.dll')).Hash
+        }
+    }
+    return $checks
+}
+
+# The DX10 adapter must be an unmodified pass-through at the ABI boundary.
+# Inspect the PE without loading it. Shader creation needs a separate native run.
+function Test-CrossApiDx10Image([string]$Directory, [bool]$DevControl) {
+    . (Join-Path $PSScriptRoot 'bridge-package.ps1')
+    $repo = Split-Path $PSScriptRoot -Parent
+    $output = Initialize-TestOutput $Directory
+    $outcome = 'Failed'
+    $proof = [ordered]@{}
+    try {
+        foreach ($arch in 'x86','x64') {
+            $base = Join-Path $output "bridge/Release/DX10/$arch/dxgi"
+            Register-TestCompilerOutput $output "$base.obj" "$base.dll"
+            Register-TestDisposable $output "$base.res"
+            Register-TestDisposable $output (Join-Path $output "Release/bridge/DX10/$arch/nexus-dx10.dll") 'fixture'
+        }
+        $files = @(& (Join-Path $PSScriptRoot 'build-bridge-dx10.ps1') -BuildDirectory $output -DevControl:$DevControl)
+        if ($files.Count -ne 2) { throw 'Expected two DX10 adapter images.' }
+        $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio/Installer/vswhere.exe'
+        $inspector = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find (
+            'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe') | Sort-Object -Descending | Select-Object -First 1
+        if (!$inspector) { throw 'Missing MSVC PE inspector.' }
+        $expected = @(Get-Content -LiteralPath (Join-Path $repo 'bridge/dx10_host/dxgi.def') |
+            Where-Object { $_ -cmatch '^\s+\w+\s*$' } | ForEach-Object { $_.Trim() })
+        if (@('CreateDXGIFactory','CreateDXGIFactory1','CreateDXGIFactory2' | Where-Object { $_ -cnotin $expected }).Count) {
+            throw 'DX10 adapter factory contract is incomplete.'
+        }
+        foreach ($arch in 'x86','x64') {
+            $name = "DX10/$arch/nexus-dx10.dll"
+            $file = Join-Path $output "Release/bridge/$name"
+            $bytes = [IO.File]::ReadAllBytes($file)
+            Assert-BridgeImage $bytes $name ($arch -ceq 'x86') $true
+            $hash = Get-BridgeHash $bytes
+            if (@($files | Where-Object { $_.name -ceq $name -and $_.sha256 -ceq $hash }).Count -ne 1) {
+                throw "DX10 image differs from build record: $name"
+            }
+            $pe = @(& $inspector /nologo /exports /dependents $file)
+            if ($LASTEXITCODE -or ($pe -match '^\s*(?:d3d10(?:_1)?|dxgi)\.dll\s*$')) {
+                throw "Failed to inspect DX10 adapter or detected early graphics import: $name"
+            }
+            $exports = @(foreach ($line in $pe) {
+                if ($line -match '^\s*\d+\s+[0-9a-f]+\s+[0-9a-f]+\s+(\w+)') { $Matches[1] }
+            })
+            if ($exports.Count -ne $expected.Count -or (Compare-Object $expected $exports -CaseSensitive)) {
+                throw "Unexpected DX10 exports: $name"
+            }
+            $proof[$arch] = @{evidence='STATIC'; sha256=$hash; exports=$exports}
+        }
+        $outcome = 'Passed'
+        return $proof
+    } finally {
+        Complete-TestOutput $output -Outcome $outcome
+    }
+}
+
+# Companion DLLs require both PE architectures and their own mock loader or host.
+# Keep them separate from the single-executable x64 build pairs.
+function Test-CrossApiComponentPairs([string]$OutputDirectory, $Registration) {
+    $repo = Split-Path $PSScriptRoot -Parent
+    $directory = Join-Path $OutputDirectory 'cross-api-components'
+    if (!$directory.StartsWith((Join-Path $repo 'tmp\'), [StringComparison]::OrdinalIgnoreCase)) {
+        $directory = Join-Path $repo ('tmp/cross-api/components/' + [guid]::NewGuid().ToString('N'))
+    }
+    $reports = [ordered]@{directory=$directory}
+    $off = @{}
+    foreach ($mode in 'Off','On') {
+        $dev = $mode -ceq 'On'
+        $modeRoot = Join-Path $directory $mode
+        $reports[$mode] = [ordered]@{dx10=(Test-CrossApiDx10Image (Join-Path $modeRoot 'dx10') $dev)}
+        foreach ($name in 'official_dx9','embedded_dx9','official_dxgi','wgl_host','vulkan_wsi','depth_events','depth_observer','depth_observer_dx10') {
+            $spec = $Registration.crossApiComponents[$name]
+            if (!$spec.receipt -or !$spec.logs.Count) { throw "Missing component expectations for $name." }
+            $script = Join-Path $repo "tests/cross_api/$name.ps1"
+            $target = Join-Path $modeRoot $name
+            & $script -OutputDirectory $target -DevControl:$dev | Out-Host
+            $lifecycle = Get-Content -LiteralPath (Join-Path $target 'artifact-lifecycle.json') -Raw | ConvertFrom-Json
+            if ($lifecycle.status -cne 'Passed') { throw "$name $mode did not finish." }
+            $checks = [ordered]@{}
+            foreach ($arch in 'x86','x64') {
+                $bits = if ($arch -ceq 'x86') { '32' } else { '64' }
+                $expected = $spec.receipt.Replace('{dev}', [string][int]$dev).Replace('{bits}', $bits)
+                foreach ($pattern in $spec.logs) {
+                    $log = $pattern.Replace('{arch}', $arch)
+                    $path = Join-Path $target $log
+                    $lines = @(Get-Content -LiteralPath $path)
+                    if (@($lines -ceq $expected).Count -ne 1) { throw "Missing $mode $name receipt in $log." }
+                    $trace = ($lines -join [Environment]::NewLine) -creplace '(?m) dev=[01](?=\r?$)', ' dev={dev}'
+                    $key = "$name/$log"
+                    if (!$dev) { $off[$key] = $trace }
+                    elseif ($off[$key] -cne $trace) { throw "Different ordinary and DEV component results: $key" }
+                    $checks[$log] = @{receipt=$expected; sha256=(Get-FileHash -LiteralPath $path).Hash}
+                }
+            }
+            $reports[$mode][$name] = @{evidence='CPU+MOCK'; logs=$checks}
+        }
+    }
+    $reports.status = 'Passed'
+    return $reports
+}
+
 function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPending) {
     $manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'release-experiment-parity.json') -Raw | ConvertFrom-Json -AsHashtable
-    $requiredRows = @('bridge-adaptive','native-prefg-present-x2','dx12-upscaled-adaptive-x2',
+    $crossApiSuites = @(Get-CrossApiParitySuites)
+    $requiredRows = @('cross-api-bridge','cross-api-color','carrier-present-sr','cross-api-fullscreen',
+        'bridge-adaptive','native-prefg-present-x2','dx12-upscaled-adaptive-x2',
         'adaptive-resource-strategies','native-application-frame-count','nr-edit-accumulation','temporal-dlss-mfg')
     $rows = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $settings = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -427,7 +588,7 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
         }
         $caseNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         foreach ($case in $row.cases) {
-            if ($case.suite -cnotin @('fg-native','bridge-motion','adaptive-resolution','update','update-lifecycle','ui','look-motion-ring','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk') -or
+            if ($case.suite -cnotin $crossApiSuites -and $case.suite -cnotin @('fg-native','bridge-motion','adaptive-resolution','update','update-lifecycle','ui','look-motion-ring','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk') -or
                 -not $caseNames.Add("$($case.suite)/$($case.name)") -or $case.log -cnotmatch '^[a-z0-9-]+$' -or
                 -not $case.receipt.StartsWith('^') -or @($case.scenarios).Count -eq 0 -or
                 @($case.scenarios | Sort-Object -Unique).Count -ne $case.scenarios.Count -or
@@ -443,6 +604,10 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
     }
     foreach ($row in $requiredRows) {
         if (-not $rows.Contains($row)) { throw "Missing release parity registration: $row" }
+    }
+    $caseSuites = @($manifest.rows | ForEach-Object { $_.cases | ForEach-Object suite })
+    foreach ($suite in $crossApiSuites) {
+        if ($suite -cnotin $caseSuites) { throw "Missing cross-API parity case: $suite" }
     }
     foreach ($category in 'diagnosticCommands','testCommands','sharedOperationAdapters') {
         foreach ($command in $manifest[$category].Keys) {
@@ -466,6 +631,8 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
     # New gameplay keys join a parity row and new UI/diagnostic keys get an
     # explicit classification without modifying the grandfathered fingerprint.
     $config = Get-Content -LiteralPath (Join-Path $SourceRoot 'dlssnr.hpp') -Raw
+    # Resolve the shared key through the direct Setting and its actual INI loader.
+    $config += [Environment]::NewLine + (Get-Content -LiteralPath (Join-Path $SourceRoot 'bridge/fullscreen_mode.hpp') -Raw)
     $presets = Get-Content -LiteralPath (Join-Path $SourceRoot 'preset_fields.hpp') -Raw
     $presetRuntime = Get-Content -LiteralPath (Join-Path $SourceRoot 'preset_runtime.hpp') -Raw
     $iniSources = @(Get-ChildItem -LiteralPath $SourceRoot -File | Where-Object Extension -in @('.hpp','.cpp') |
@@ -519,7 +686,12 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
     }
 
     $macroSites = @{}
-    $adapterFiles = @('addon.cpp','d3d11_bridge.hpp','dlssnr.hpp','fg_native.hpp','fg_native_options.hpp','fg_xefg.hpp','present_path.hpp','vulkan_path.hpp')
+    $adapterFiles = @('addon.cpp','bridge/frontend.cpp','bridge/producer.hpp','bridge/carrier.cpp','bridge/identity.hpp',
+        'bridge/direct_fullscreen.hpp','bridge/fullscreen.hpp','bridge/fullscreen_mode.hpp',
+        'bridge/launcher.hpp','bridge/carrier_environment.hpp','bridge/official_dx9/compat.hpp','bridge/official_dxgi/compat.hpp',
+        'bridge/official_dx9/embedded.hpp','bridge/engine_display.hpp','bridge/wgl_host/display.hpp',
+        'bridge/wgl_host/proxy.cpp','bridge/vulkan_wsi/layer.cpp','bridge/dx10_host/dxgi.cpp',
+        'd3d11_bridge.hpp','dlssnr.hpp','fg_native.hpp','fg_native_options.hpp','fg_xefg.hpp','present_path.hpp','vulkan_path.hpp')
     $registrations = '\b((?:\w+::)*(?:[rR]egister(?:_event|\w+)|unregister_event|(?:Configure|Install|Uninstall|Attach|Detach)\w+))(?=\s*(?:<[^;]+?>)?\s*\()'
     $adapterProducers = '\b((?:\w+::)*(?:Forget|Observe|Publish|Track)\w+)(?=\s*(?:<[^;]+?>)?\s*\()'
     $productionFiles = @(Get-ChildItem -LiteralPath $SourceRoot -File | Where-Object Extension -in @('.cpp','.hpp') | ForEach-Object Name)
@@ -541,7 +713,8 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
                 }
                 continue
             }
-            if ($line -match '^\s*(//|\*)') { continue }
+            # A leading dereference can be an actual producer, e.g. *recheck = select_(...).
+            if ($line -match '^\s*(//|\*(?:\s|/|$))') { continue }
             $guarded = $guards.Contains($true)
             foreach ($site in $sourceSites[$file]) {
                 if ($line.Contains($site.anchor, [StringComparison]::Ordinal)) {

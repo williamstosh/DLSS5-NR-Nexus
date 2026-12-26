@@ -395,6 +395,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   bool default_video_color_space = false;
   DXGI_HDR_METADATA_TYPE hdr_metadata_type = DXGI_HDR_METADATA_TYPE_NONE;
+  std::atomic_uint64_t hdr_metadata_accepted{0};
   uint64_t submitted_value = 0, application_attempt = 1;
   std::atomic_uint64_t generation{1};
   uint32_t next_slot = 0;
@@ -409,7 +410,8 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   std::atomic_uintptr_t explicit_queue{0}, explicit_base{0};
   std::atomic_int32_t explicit_result{S_FALSE};
 #endif
-  bool begin_resize_failed = false, end_resize_pending = false, exclusive = false;
+  bool begin_resize_failed = false, end_resize_pending = false;
+  backend::standalone_xefg_output::PhysicalFullscreen fullscreen;
   bool preserve_native_output_pending = false;
   bool native_sl_hdr_transport = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -470,7 +472,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     return result;
   }
 
-  bool ResolveVideoSizes(backend::VideoExtent* input, backend::VideoExtent* output) const noexcept {
+  bool ResolveVideoSizes(backend::VideoExtent* input, backend::VideoExtent* output, bool windowed) const noexcept {
     // DXGI's zero refers to the client area, before applying the output scale.
     if (input->width == 0 || input->height == 0) {
       RECT client{};
@@ -478,7 +480,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       if (input->width == 0) input->width = static_cast<UINT>((std::max)(1L, client.right - client.left));
       if (input->height == 0) input->height = static_cast<UINT>((std::max)(1L, client.bottom - client.top));
     }
-    *output = video->Destination(video_window, *input, !exclusive);
+    *output = video->Destination(video_window, *input, windowed);
     return output->width != 0 && output->height != 0;
   }
 
@@ -491,7 +493,6 @@ class FrontendDx12 final : public IDXGISwapChain4 {
           || functions.destroy == nullptr || FAILED(queue->GetDevice(IID_PPV_ARGS(&device)))) return;
       application_format = info.window.description->Format;
       auto physical_description = *info.window.description;
-      exclusive = info.window.fullscreen != nullptr && !info.window.fullscreen->Windowed;
       if (backend::IsHdrFrontendAbi(info.abi_version)) {
         if (!info.hdr || !backend::SupportsHdrSource(color_space)) {
           creation_failure = backend::WindowResult::INVALID_INPUT;
@@ -508,7 +509,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
       if (video) {
         video_window = info.window.window;
         video_input = {physical_description.Width, physical_description.Height};
-        if (!ResolveVideoSizes(&video_input, &video_output)) return;
+        if (!ResolveVideoSizes(&video_input, &video_output, !info.window.fullscreen || info.window.fullscreen->Windowed)) return;
         physical_description.Width = video_output.width;
         physical_description.Height = video_output.height;
       }
@@ -553,7 +554,6 @@ class FrontendDx12 final : public IDXGISwapChain4 {
           && baked_size == sizeof(baked_version) && baked_version == backend::HOST_GUI_SEPARATE_FP16_DXGI_VERSION;
       if (require_nvidia_vfg && !nvidia_vfg_output) return;
       if (nvidia_vfg_output && functions.present == nullptr) return;
-      if (nvidia_vfg_output) UpdateFullscreenMode(exclusive);
       application_latency_chain = backend::TakeXeFGApplicationLatencyChain(swapchain.Get());
       UINT route_size = sizeof(xefg_handoff);
       if (FAILED(swapchain->GetPrivateData(backend::XEFG_SELECT_BASE_DXGI, &route_size, &xefg_handoff))
@@ -583,6 +583,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
         }
       }
       if (native_sl_hdr_transport && (nvidia_vfg_output || xefg_handoff.select_base || application_latency_chain)) return;
+      RefreshFullscreenMode();
       application_waitable_flag = info.window.description->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
       if (hdr) {
         bool format_rejected = false;
@@ -745,7 +746,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   uint64_t ObserveHostGui(const backend::HostGuiDrawDx12& draw) noexcept {
     if (native_sl_hdr_transport) return 0;
     std::unique_lock lock(present_mutex);
-    if (draw.frontend != this || !initialized || (exclusive && !nvidia_vfg_output) || begin_resize_failed || end_resize_pending
+    if (draw.frontend != this || !initialized || !AllowsPreparation() || begin_resize_failed || end_resize_pending
         || draw.buffer_index != GetCurrentBackBufferIndex()) return 0;
     if (pending) {
       if ((nvidia_vfg_output || hdr || host_video.source.application_attempt) && draw.buffer_index == pending_buffer_index) {
@@ -794,7 +795,7 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     // second read to publish or retire on the frame-generation consumer.
     if (host_gui_baked_color) return false;
     const auto& observed = host_gui_observation;
-    if (frame.draw.frontend != this || !initialized || (exclusive && !nvidia_vfg_output)
+    if (frame.draw.frontend != this || !initialized || !AllowsPreparation()
         || pending || begin_resize_failed || end_resize_pending
         || ticket == 0 || ticket != observed.ticket || host_gui_capture.reader != nullptr
         || observed.source.buffer_generation != generation.load(std::memory_order_relaxed)
@@ -1234,15 +1235,17 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     } else {
       present_lock.lock();
     }
+    if (fullscreen.recheck && (flags & DXGI_PRESENT_TEST) == 0) {
+      RefreshFullscreenMode();
+      fullscreen.recheck = false;
+    }
     if (nvidia_vfg_output && (flags & DXGI_PRESENT_ALLOW_TEARING) != 0) {
       if ((description.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) == 0 || sync != 0) {
         return DXGI_ERROR_INVALID_CALL;
       }
-      BOOL fullscreen = FALSE;
-      if (const auto result = swapchain->GetFullscreenState(&fullscreen, nullptr); FAILED(result)) {
-        return result;
-      }
-      if (fullscreen) return DXGI_ERROR_INVALID_CALL;
+      const auto mode = fullscreen.Read(swapchain.Get(), false);
+      if (mode.query != S_OK) return mode.query;
+      if (mode.exclusive) return DXGI_ERROR_INVALID_CALL;
     }
     if ((flags & DXGI_PRESENT_TEST) != 0) {
       if (native_sl_hdr_transport) return called_present1 ? swapchain->Present1(sync, flags, parameters) : swapchain->Present(sync, flags);
@@ -1641,7 +1644,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
       bool ready = false;
       {
         auto lease = lease_callbacks(&pending_callback_generation);
-        if ((!exclusive || nvidia_vfg_output) && lease.callbacks.prepare != nullptr) {
+        if (AllowsPreparation() && lease.callbacks.prepare != nullptr) {
           ready = lease.callbacks.prepare(&pending_source, &frame, lease.callbacks.context);
         }
       }
@@ -1936,7 +1939,10 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
       if (external_references > owned_references) return DXGI_ERROR_INVALID_CALL;
     }
     backend::VideoExtent input{width, height}, output = input;
-    if (video != nullptr && !ResolveVideoSizes(&input, &output)) return DXGI_ERROR_INVALID_CALL;
+    if (video != nullptr) {
+      RefreshFullscreenMode();
+      if (!ResolveVideoSizes(&input, &output, !fullscreen.mode.exclusive)) return DXGI_ERROR_INVALID_CALL;
+    }
     const auto requested_format = (format != DXGI_FORMAT_UNKNOWN ? format : application_format);
     const auto next_hdr_target = native_sl_hdr_transport ? native_sl_hdr::PhysicalTarget(requested_format) : hdr_target;
     // Refuse an unknown incompatible source before mutating the physical chain.
@@ -1967,7 +1973,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         if (native_sl_hdr_transport) hdr_target = next_hdr_target;
         ++generation;
       }
-      if (exclusive && xefg_handoff.select_base != nullptr) exclusive = !XeFGOutputMode().Windowed();
+      RefreshFullscreenMode(result);
       hdr_signal_pending = hdr != nullptr;
       initialized = ResetStorage();
     }
@@ -2063,6 +2069,18 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
   HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override { return swapchain->SetPrivateData(name, size, data); }
   HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID name, const IUnknown* value) override { return swapchain->SetPrivateDataInterface(name, value); }
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override {
+    if (name == backend::HDR_METADATA_OUTPUT_DXGI) {
+      std::shared_lock lock(present_mutex, std::try_to_lock);
+      if (!lock) return DXGI_ERROR_WAS_STILL_DRAWING;
+      DXGI_SWAP_CHAIN_DESC1 desc{};
+      auto* output = OutputControl();
+      if (!output) return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+      if (const auto result = output->GetDesc1(&desc); FAILED(result)) return result;
+      return backend::ReadVideoProperty(size, data, backend::HdrMetadataOutputDxgi{
+          .generation = generation.load(std::memory_order_relaxed),
+          .accepted = hdr_metadata_accepted.load(std::memory_order_acquire),
+          .format = desc.Format, .color_space = OutputColorSpace()});
+    }
     if (name == backend::HDR_OUTPUT_DXGI && hdr) {
       if (native_sl_hdr_transport) {
         std::shared_lock lock(identity_mutex);
@@ -2100,26 +2118,28 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     UINT size = sizeof(mode);
     if (swapchain->GetPrivateData(staged::FULLSCREEN_MODE_DXGI, &size, &mode) == S_OK && size == sizeof(mode)) return mode;
     // Older receivers expose only the DXGI query.
-    return staged::ReadFullscreenMode(swapchain.Get(), true);
+    return fullscreen.Read(swapchain.Get());
+  }
+  bool AllowsPreparation() const noexcept {
+    return nvidia_vfg_output || (xefg_handoff.select_base ? fullscreen.mode.Windowed() : fullscreen.LastConfirmedWindowed());
+  }
+  void RefreshFullscreenMode(HRESULT transition = S_OK) noexcept {
+    fullscreen.Observe(xefg_handoff.select_base ? XeFGOutputMode() : fullscreen.Read(swapchain.Get()), transition);
   }
   void UpdateFullscreenMode(bool requested, HRESULT set_result = S_OK) noexcept {
-    namespace staged = backend::standalone_xefg_output;
-    const bool managed_xefg = xefg_handoff.select_base != nullptr;
-    staged::FullscreenMode mode{.exclusive = requested};
-    if (SUCCEEDED(set_result)) {
-      if (managed_xefg) mode = XeFGOutputMode();
-      else if (nvidia_vfg_output) mode = staged::ReadFullscreenMode(swapchain.Get(), requested);
-      exclusive = managed_xefg ? !mode.Windowed() : mode.exclusive;
-    }
+    if (SUCCEEDED(set_result)) RefreshFullscreenMode(set_result);
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (managed_xefg) {
+    if (xefg_handoff.select_base) {
+      namespace staged = backend::standalone_xefg_output;
       staged::ObserveFullscreenDx12 observe = nullptr;
       UINT size = sizeof(observe);
       if (swapchain->GetPrivateData(staged::OBSERVE_FULLSCREEN_DXGI, &size, &observe) == S_OK
           && size == sizeof(observe) && observe != nullptr) {
-        observe(requested, set_result, mode.query, mode.exclusive);
+        observe(requested, set_result, SUCCEEDED(set_result) ? fullscreen.mode.query : E_PENDING, fullscreen.mode.exclusive);
       }
     }
+#else
+    (void)requested;
 #endif
   }
   HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL enabled, IDXGIOutput* output) override {
@@ -2169,7 +2189,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     if (xefg_handoff.output_control == nullptr && !video && !hdr) return swapchain->ResizeTarget(value);
     std::unique_lock lock(present_mutex);
     DXGI_MODE_DESC target{};
-    if (exclusive && value != nullptr && (video || hdr)) {
+    if (fullscreen.mode.exclusive && value != nullptr && (video || hdr)) {
       target = *value;
       if (video && value->Width != 0 && value->Height != 0) {
         const auto output = video->Destination(video_window, {value->Width, value->Height}, false);
@@ -2306,7 +2326,11 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
     return swapchain->CheckColorSpaceSupport(space, flags);
   }
   HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE type, UINT size, void* value) override {
-    if (!hdr && !nvidia_vfg_output && xefg_handoff.output_control == nullptr) return swapchain->SetHDRMetaData(type, size, value);
+    if (!hdr && !nvidia_vfg_output && xefg_handoff.output_control == nullptr) {
+      const auto result = swapchain->SetHDRMetaData(type, size, value);
+      if (result == S_OK) hdr_metadata_accepted.fetch_add(1, std::memory_order_release);
+      return result;
+    }
     std::unique_lock lock(present_mutex);
     if (hdr) {
       if (const auto valid = backend::ValidateHdrMetadata(type, size, value); FAILED(valid)) return valid;
@@ -2316,6 +2340,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
           || color_space != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) return S_OK;
     }
     const auto result = OutputControl()->SetHDRMetaData(type, size, value);
+    if (result == S_OK) hdr_metadata_accepted.fetch_add(1, std::memory_order_release);
     if (SUCCEEDED(result)) {
       hdr_metadata_type = type;
     }

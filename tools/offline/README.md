@@ -609,6 +609,38 @@ Reset、Fence、稳定模型／工作集身份及完整收尾。测量结束只�
 GPU 计时和静态有限输出检查仍沿用上述口径，动态转镜、遮挡、光照和帧节奏须另行验收。
 使用新输出目录，运行后恢复该环境变量；不改变插件的默认设置或正式兼容范围。
 
+## NR Evaluate 固定节拍
+
+`nr-evaluate-cadence` 用于检查同一 Feature 18 句柄在约 10 秒、20 秒时的评估停顿。
+它只按显式请求运行。为每档使用新进程和输出目录。先指定已有的自有 ProjectID 文件、
+含 `nvsdk_ngx_s.lib` 的 SDK 目录，以及与目标样本哈希一致的 `nvngx_dlssnr.dll`。
+
+~~~powershell
+foreach ($hz in 60, 45) {
+    $output = Join-Path 'tmp/offline' ("nr-cadence-$hz-" + [guid]::NewGuid().ToString('N'))
+    ./tools/run-tests.ps1 -Suite fg-native -NativeCase nr-evaluate-cadence -NativeNrCadenceHz $hz `
+        -NativeNgxProjectIdPath $projectIdPath -NativeNgxSdkLibraryDirectory $sdkLibraryDirectory `
+        -NativeNgxRuntimePath $runtimePath -DevControlMode Off -UiPreview None -OutputDirectory $output
+}
+~~~
+
+默认 60 Hz，另支持 45 Hz。每次运行使用 D3D12 Direct 队列、公开 SDK 初始化的借用 Core、
+生产 Upscaled 单 Pass 和 MOCK 宿主 SR。固定输入为 1920×1080 SDR RGBA8 渐变、反向深度、
+零运动向量，关闭 ControlMask，创建标志 0x8，模型请求 A。每次核对真实输入输出尺寸、
+句柄、配置代际与工作集。内部模型未知。此用例不经过游戏 Present、Carrier 或 FG。
+
+查看 `fg-native/nr-evaluate-cadence.json` 及同目录的 `native-ngx-runtime-inputs.json`。
+以首笔成功评估的起点为零，保留初始 Reset 及随后 22 秒的调用，共 1321 或 991 笔。
+初始化前缀使用夹具的同步提交。连续采样时每拍只检查前一笔 Fence，未完成就跳过本拍，
+计入 `busy_opportunities`。最后一笔统一解析 GPU 时间戳并等待完成，期间无每帧图像读回。
+连续采样上限 30 秒，测试进程超时 90 秒。超时、句柄变化、评估或回收失败均不记通过。
+
+按 `sequence` 和 `offset_ms` 比较不同节拍下的峰。若接近同一个秒数，优先查墙钟触发。
+若接近同一调用序号，优先查调用次数。用 `begin_qpc`、`end_qpc` 和 `qpc_hz` 复算调用
+墙时。`thread_cpu_100ns` 来自调用线程的累计内核及用户时间差，短调用可能因粒度而为零。
+`thread_cycles` 是该线程周期差，不能直接折算成毫秒。`gpu_ms` 仅覆盖 Core Evaluate 对应
+命令之间的 GPU 时间戳区间。评估序列完成与是否出现长峰分别判断。
+
 ## ControlMask 原生成本
 
 测试 DX12 原生 NR 能否记录及完成在独立 Compute 队列上时，仅此用例支持进程局部 `NR_NEXUS_TEST_NR_COST_QUEUE=compute`；不设置即为 Direct 对照。结果记录实际队列类型。选择 `present-direct`／`present-compute` 时，复用现有 XeFG 私有色面上的 Present 路径，核对两次真 NR、GPU 完成、4K HDR10 输出及 alpha，不跑原单 Pass 计时。两者都是串行夹具。`present-compute-handoff` 另用独立 Direct 生产者在 Compute 编辑前覆盖原图，检验已封存的 HDR10 画面及队列互不反等；`final-present-compute-handoff` 使用相同交接场景，改由生产 `ProcessInline` 明确按 FINAL_PRESENT 编辑私有输出，而非私有 Pre-FG 入口。两个交接夹具都不验证游戏实际重叠或送显性能。

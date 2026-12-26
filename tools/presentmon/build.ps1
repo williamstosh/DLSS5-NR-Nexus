@@ -1,6 +1,6 @@
 #requires -Version 7
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$OutputDirectory, [string]$SourceCache, [switch]$VerifyWriterMatch)
+param([Parameter(Mandatory)][string]$OutputDirectory, [string]$SourceCache, [switch]$VerifyWriterMatch, [switch]$DevControl)
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $output = [IO.Path]::GetFullPath($OutputDirectory)
@@ -18,7 +18,7 @@ try {
   # The collector has an independent build identity. Reuse a released binary only
   # when the complete local compiler-input set matches its pinned source recipe.
   $reuseLockPath = Join-Path $PSScriptRoot 'released-collector.lock.json'
-  if (-not $VerifyWriterMatch -and -not $PSBoundParameters.ContainsKey('SourceCache') -and (Test-Path -LiteralPath $reuseLockPath)) {
+  if (-not $DevControl -and -not $VerifyWriterMatch -and -not $PSBoundParameters.ContainsKey('SourceCache') -and (Test-Path -LiteralPath $reuseLockPath)) {
     $reuse = Get-Content -Raw -LiteralPath $reuseLockPath | ConvertFrom-Json -AsHashtable
     $inputs = @('build.ps1', 'upstream.lock.json', 'standalone.patch', '.gitattributes')
     $inputs += @(Get-ChildItem -LiteralPath $PSScriptRoot -File | Where-Object { $_.Extension -in '.cpp', '.hpp' -and $_.Name -notlike 'test-*' } | ForEach-Object Name)
@@ -90,6 +90,7 @@ try {
   $exe = Join-Path $work nexus-presentmon.exe
   $rsp = @('/nologo','/MP2','/utf-8','/EHsc','/O2','/Gy','/Gw','/MT','/std:c++latest','/DNDEBUG','/DUNICODE','/D_UNICODE',
     '/DWIN32_LEAN_AND_MEAN','/DNOMINMAX',('/I"{0}"' -f $PSScriptRoot),('/I"{0}\PresentData"' -f $stage))
+  if ($DevControl) { $rsp += '/DNR_NEXUS_DEV_CONTROL' }
   $rsp += $files | ForEach-Object { '"{0}"' -f $_ }
   $rsp += @('/link','/OPT:REF','/OPT:ICF','/INCREMENTAL:NO',('/OUT:"{0}"' -f $exe),
     'advapi32.lib','ole32.lib','tdh.lib','user32.lib')

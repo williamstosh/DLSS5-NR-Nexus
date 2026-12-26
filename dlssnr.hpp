@@ -93,6 +93,10 @@
 #include "../../utils/path.hpp"
 #include "../../utils/vtable.hpp"
 #include "arg_plausibility.hpp"
+#include "bridge/fullscreen.hpp"
+#include "bridge/identity.hpp"
+#include "bridge/depth_delivery.hpp"
+#include "bridge/output_request.hpp"
 #include "bridge_params.hpp"
 #include "sr/policy.hpp"
 #include "sr/video.hpp"
@@ -1432,6 +1436,7 @@ struct PresentTarget {
   ID3D12Resource* look_bound_motion = nullptr;
   std::array<uint32_t, 2> look_bound_source_size{};
   bool temporal_depth_bound = false;
+  bool temporal_depth_plane = false;
   // Borrowed from the Present slot through submission completion. Its first
   // uint is finalized under the queue's submit lock before ExecuteCommandLists.
   ID3D12Resource* control_mask_depth_proof = nullptr;
@@ -2689,24 +2694,30 @@ inline bool TemporalGuideEstimationEnabled() {
   return temporal_guide_estimation_enabled.load(std::memory_order_relaxed);
 }
 
-inline bool EstimatedIndependentFgEnabled() {
-  return fg::input::route.Selected() == fg::input::Source::NEXUS
-      && TemporalGuideEstimationEnabled() && independent_fg_enabled.load(std::memory_order_relaxed) != 0;
-}
-
-inline bool EffectiveIndependentFgEnabled() {
+inline bool EffectiveIndependentFgEnabled(bool color_only = false) {
   const auto request = independent_fg_enabled.load(std::memory_order_relaxed);
+  if (!request) return false;
+  if (bridge::IsCarrierProcess()) {
+    const auto input = static_cast<fg::input::Source>(requested_fg_input.load(std::memory_order_relaxed));
+    return fg::input::CarrierSupports(input, color_only, TemporalGuideEstimationEnabled());
+  }
   // Selecting a game protocol explicitly opts into native guides, even
   // when the switch was saved with estimation on. Preserve dormant old
   // profiles with no input selection on upgrade.
-  return request == ui::independent_fg_panel::kNativeFgRequest
-      || (request != 0 && (TemporalGuideEstimationEnabled() || fg::input::route.Selected() != fg::input::Source::NEXUS));
+  return color_only || request == ui::independent_fg_panel::kNativeFgRequest
+      || TemporalGuideEstimationEnabled() || fg::input::route.Selected() != fg::input::Source::NEXUS;
+}
+
+inline bool EstimatedIndependentFgEnabled() {
+  return fg::input::route.Selected() == fg::input::Source::NEXUS
+      && TemporalGuideEstimationEnabled() && EffectiveIndependentFgEnabled();
 }
 
 inline bool EffectiveNativeDlaaEnabled() {
   return TemporalGuideEstimationEnabled() && native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
 }
 inline std::atomic_uint32_t independent_dxgi_backend{defaults::kIndependentDxgiBackend};
+inline std::atomic_uint32_t carrier_queue_limit{1};
 // Vulkan reserves queues at startup. DX12 native recording must also
 // honor the engine selected for this process, not a pending restart choice.
 inline std::atomic_uint32_t independent_fg_startup_engine{defaults::kIndependentDxgiBackend};
@@ -2765,8 +2776,7 @@ inline bool UsesFrayxelGenerator(uint32_t engine) {
 }
 
 inline bool IndependentFgEnabledForEngine(uint32_t engine) {
-  return (UsesVfgGenerator(engine) || UsesFrayxelGenerator(engine)) ? independent_fg_enabled.load(std::memory_order_relaxed) != 0
-                                 : EffectiveIndependentFgEnabled();
+  return EffectiveIndependentFgEnabled(UsesVfgGenerator(engine) || UsesFrayxelGenerator(engine));
 }
 
 inline std::atomic_uint32_t independent_vfg_multiplier{ui::independent_fg_panel::kDefaultVfgMultiplier};
@@ -2958,8 +2968,7 @@ inline bool RequestedFrayxelGenerator() {
 }
 
 inline bool RequestedIndependentFgEnabled() {
-  return (RequestedVfgGenerator() || RequestedFrayxelGenerator()) ? independent_fg_enabled.load(std::memory_order_relaxed) != 0
-                                 : EffectiveIndependentFgEnabled();
+  return EffectiveIndependentFgEnabled(RequestedVfgGenerator() || RequestedFrayxelGenerator());
 }
 
 inline bool ExternalIndependentFgGuideFeedEnabled() {
@@ -3182,7 +3191,7 @@ inline std::atomic_bool xefg_sdk_detours_enabled = true;
 inline bool AllowsFgInput(fg::input::Source source) {
   using fg::input::Source;
   if (source == Source::NEXUS) return true;
-  if (!hooks_enabled.load(std::memory_order_relaxed)) return false;
+  if (bridge::IsCarrierProcess() || !hooks_enabled.load(std::memory_order_relaxed)) return false;
   if (source == Source::DLSS_G) {
     return streamline_hooks_enabled.load(std::memory_order_relaxed)
         || streamline_escalation_allowed.load(std::memory_order_relaxed);
@@ -3597,6 +3606,7 @@ inline void BindTemporalPresentGuides(PresentTarget* target, const temporal_back
   }
   if (depth_bound) {
     target->temporal_depth_bound = true;
+    target->temporal_depth_plane = bound_plane;
     target->synthetic_depth_inverted = true;
     SetControlMaskEstimatedDepth(target, guides, target->temporal_source_generation,
                                  target->temporal_source_sequence, bound_plane);
@@ -13818,7 +13828,8 @@ inline void ReportGuideContract(
     const D3D12_RESOURCE_DESC& motion_desc,
     const OutputRect* output_rect,
     uint32_t output_resource_width,
-    uint32_t output_resource_height) {
+    uint32_t output_resource_height,
+    const PresentTarget* carrier = nullptr) {
   const uint32_t flags = frame.create_flags;
   const bool jittered = (flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
   if (jittered) guide_mv_jittered_frames.fetch_add(1, std::memory_order_relaxed);
@@ -13875,7 +13886,7 @@ inline void ReportGuideContract(
           << (window.outside ? " (outside resource)" : "")
           << " scale=" << frame.motion_scale_x << ','
           << frame.motion_scale_y << " ("
-          << (scale_source == MotionScaleSource::kGame     ? "game"
+          << (scale_source == MotionScaleSource::kGame     ? (carrier ? "provided" : "game")
               : scale_source == MotionScaleSource::kAbsent ? "absent->1"
                                                            : "invalid->1")
           << ") depth_base=" << frame.depth_x << ',' << frame.depth_y
@@ -13900,6 +13911,14 @@ inline void ReportGuideContract(
             << exposure_desc.Width << 'x' << exposure_desc.Height << 'x'
             << exposure_desc.DepthOrArraySize
             << (exposure_readable ? " readable" : " unreadable");
+  }
+  if (carrier) {
+    using Motion = temporal_backend::MotionSourceDx12;
+    const auto motion = carrier->nr_motion_source;
+    message << " nr_motion=" << (!motion ? "unknown" : *motion == Motion::NV_ESTIMATED ? "nvof"
+        : *motion == Motion::AMD_ESTIMATED ? "amd" : *motion == Motion::NATIVE ? "native" : "neutral")
+            << " nr_depth=" << (carrier->temporal_depth_bound ? (carrier->temporal_depth_plane ? "plane" : "temporal")
+                : carrier->temporal_native_depth ? "native" : "neutral");
   }
   if (message.str() != feature->logged_guide_contract) {
     feature->logged_guide_contract = message.str();
@@ -16418,7 +16437,7 @@ __declspec(noinline) inline void LogNrEvaluationSuccess(
           << " (guides " << frame.input_width << 'x' << frame.input_height
           << "), output " << res.width << 'x' << res.height
           << ", " << requested_stack << " stack pass(es) ["
-          << (pre_sr ? "pre-SR" : "native") << "])";
+          << (pre_sr ? "pre-SR" : bridge::IsCarrierProcess() ? "present" : "native") << "])";
   Log(reshade::log::level::info, message.str());
 }
 
@@ -19214,9 +19233,10 @@ inline bool RecordInline(
   frame.exposure_scale =
       current.exposure.scale > 0.f ? current.exposure.scale : 1.f;
   frame.feed = FrameFeed(&feature, current, res, exposure, frame_feed_mode);
+  const auto* carrier = bridge::IsCarrierProcess() ? present : nullptr;
   ReportGuideContract(
-      &feature, "after", frame, motion_window, scale_source, motion_desc, &output_rect,
-      resource_width, resource_height);
+      &feature, carrier ? "present" : "after", frame, motion_window, scale_source, motion_desc, &output_rect,
+      resource_width, resource_height, carrier);
   frame.ui_correction = present != nullptr && present->ui_correction;
   frame.diagnostic_model_ui = (present != nullptr ? present->diagnostic.model_ui : 0u);
   DescribeLookSource(&look_chain, &feature, device, handle, frame, execution_stage, present, bridge_source,
@@ -29054,8 +29074,17 @@ inline bool Attached(IDXGISwapChain* chain) noexcept {
       && bytes == sizeof(marker) && marker == 1;
 }
 
+inline bool CarrierSrRequested() noexcept {
+  return sr::video::SelectPresentSr(bridge::IsCarrierProcess(), sr::enabled.load(std::memory_order_relaxed),
+      TemporalGuideEstimationEnabled(), EffectiveNativeDlaaEnabled(), sr::video::Requested());
+}
+
+inline bool OutputRequested() noexcept {
+  return sr::video::Requested() || CarrierSrRequested();
+}
+
 inline bool OwnsNr() noexcept {
-  if (!sr::video::Requested() || !enabled.load() || hook_point.load() != kHookPresent) return false;
+  if (!OutputRequested() || !enabled.load() || hook_point.load() != kHookPresent) return false;
   const auto plan = RequestedStagePlan();
   return plan.valid && !plan.mixed && plan.At(stage_plan::Stage::PRESENT).count == plan.pass_count;
 }
@@ -31041,10 +31070,8 @@ inline void PollHotkeys() {
   const FgRenderScope render_scope;
   const uint32_t toggle_key = toggle_hotkey.load(std::memory_order_relaxed);
   if (!hud_overlay_open.load()) {
-    DWORD foreground = 0;
-    GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
     PollBoundHotkeys([](uint32_t vk) { return (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0; },
-        foreground == GetCurrentProcessId() && hotkey_capture_target.load() == 0, false, true);
+        bridge::HotkeyForeground() && hotkey_capture_target.load() == 0, false, true);
   }
   // The e2e lanes' stand-ins for keys and overlay clicks (a test host cannot
   // drive GetAsyncKeyState without taking the desktop's focus, nor the
@@ -33093,7 +33120,9 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
        << "s win=" << window_s << "s presents=" << telemetry_pacing.count
        << " ticks=" << telemetry_window_ticks << " fps="
        << (telemetry_pacing.sum_ms > 0.0 ? 1000.0 * telemetry_pacing.count / telemetry_pacing.sum_ms : 0.0)
-       << " fps_source=present_callback fps_scope=present_stream fps_available=" << (telemetry_pacing.count != 0);
+       << " fps_source=present_callback fps_scope="
+       << (bridge::IsCarrierProcess() ? "carrier_present_stream" : "present_stream")
+       << " fps_available=" << (telemetry_pacing.count != 0);
   if (const auto publication = presentmon::client::Published()) {
     const auto& m = publication->reading.metrics;
     const char* source = "waiting";
@@ -33111,6 +33140,15 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
          << " base=" << m.base << " generated=" << m.generated << " physical_clock=" << m.hardware_only;
     line << " raw_roles=" << m.raw_role_displays << " writer_roles=" << m.writer_role_displays
          << " withdrawn_roles=" << m.withdrawn_roles << " wire_records=" << publication->records;
+    if (const auto& carrier = publication->carrier; carrier.output_pid) {
+      line << " source_pid=" << carrier.source_pid << " output_pid=" << carrier.output_pid
+           << " source_generation=" << carrier.generation << " display_epoch=" << carrier.display_epoch
+           << " output_chain=" << m.chain << " repeated=" << m.repeated << " unknown=" << m.unknown
+           << " discarded=" << m.discarded << " hardware_displays=" << m.hardware_displays;
+      if (m.displayed_base_fps) line << " displayed_base_fps=" << *m.displayed_base_fps;
+      if (m.one_percent_low) line << " low_1pct=" << *m.one_percent_low;
+      if (m.interval_p95_ms) line << " interval_p95_ms=" << *m.interval_p95_ms;
+    }
     const auto& timing = m.collector_timing;
     if (timing.callback_now_qpc)
       line << " transport_qpc=" << timing.callback_now_qpc << ',' << timing.event_watermark_qpc
@@ -35397,6 +35435,10 @@ struct Setting {
         effect(SettingEffect::kRecreate), spatial_field(field) {}
 
   float Get() const {
+    if (u == &bridge::fullscreen_mode && bridge::IsCarrierProcess()) {
+      uint32_t source = 0;
+      return bridge::SourceFullscreen(source) ? static_cast<float>(source) : fallback;
+    }
     if (u == &independent_fg_output_fps) return static_cast<float>(ConfiguredIndependentFgOutputFps());
     if (spatial_field != nullptr) return static_cast<float>(ReadFoveatedLayout().*spatial_field);
     if (f != nullptr) return f->load();
@@ -35481,6 +35523,7 @@ struct Setting {
   }
   // Always to the global config file, as PersistConfig explains.
   void Persist() const {
+    if (u == &bridge::fullscreen_mode && bridge::IsCarrierProcess()) return;
     if (fg_route_config::Groups(key)) {
       const std::string_view name(key);
       if (name == "NRIndependentXeFGStreamline" || name == "NRIndependentVFGPreferDriverPacing") return;
@@ -35527,6 +35570,18 @@ struct Setting {
   // A player's change: the value, its config write and its restart.
   void Commit(float value) const {
     if (!AcceptsValue(value)) return;
+    if (u == &bridge::fullscreen_mode) {
+      const auto mode = static_cast<uint32_t>(value);
+      if (bridge::IsCarrierProcess()) {
+        uint32_t source = 0;
+        bridge::SourceFullscreen(source, mode);
+      } else {
+        bridge::Fullscreen::Mode(mode);
+        Persist();
+        DropIniIssue(key);
+      }
+      return;
+    }
     const bool grouped = fg_route_config::Groups(key) != 0;
     if (grouped) {
       const auto name = std::string_view(key);
@@ -35604,6 +35659,8 @@ struct Setting {
   }
 
   bool AcceptsValue(float value) const noexcept {
+    if (u == &bridge::fullscreen_mode) return value == 0.f || value == 1.f;
+    if (u == &carrier_queue_limit) return value == 1.f || value == 2.f;
     if (f == &hdr_brightness_protection || f == &ffx_safety_margin || f == &ffx_variance) return value >= 0.f && value <= 1.f;
     if (spatial_field != nullptr) {
       const auto range = foveated_nr::RangeFor(ReadFoveatedLayout(), spatial_field);
@@ -35840,6 +35897,9 @@ inline constexpr bool IsDlssSrSetting(std::string_view key) noexcept {
   return std::ranges::any_of(kDlssSrSettings, [key](const Setting* setting) { return key == setting->key; });
 }
 
+// This game window preference stays independent of model and presentation presets.
+inline constexpr Setting kSetFullscreenMode{bridge::FULLSCREEN_KEY, &bridge::fullscreen_mode, 0u, SettingEffect::kNone};
+inline constexpr Setting kSetCarrierQueueLimit{"NRCarrierQueueLimit", &carrier_queue_limit, 1u, SettingEffect::kNone};
 inline constexpr Setting kSetHdrBackend{"NRHdrBackend", &hdr::backend, hdr::DEFAULT_BACKEND, SettingEffect::kNone};
 inline constexpr Setting kSetHdrPeakNits{"NRHdrPeakNits", &hdr::peak_nits, hdr::DEFAULT_PEAK_NITS, SettingEffect::kNone};
 inline constexpr Setting kSetHdrRhiPeakNits{hdr::RHI_PEAK_KEY, &hdr::rhi_peak_nits, 0u, SettingEffect::kNone};
@@ -38265,7 +38325,62 @@ inline std::string FormatDlssSrPercent(uint32_t value) {
   return buffer;
 }
 
+inline void DrawDlssSrPreset(const ui::PanelText& text) {
+  static constexpr const char* presets[] = {"Auto", "J", "K", "L", "M"};
+  static constexpr uint32_t hints[] = {0, 10, 11, 12, 13};
+  ChoiceSetting(text, kSetDlssSrPreset, "DLSS SR preset", presets,
+      "Request a DLSS model preset. Auto keeps the original choice.", {}, hints, true);
+}
+
+inline void DrawCarrierSrStatus(const ui::PanelText& text, const sr::video::Observation& status) {
+  using sr::video::State;
+  const std::string_view reason = status.reason ? status.reason : "";
+  ui::RowLabel("DLSS SR at Present", nullptr, true);
+  if (reason == "no_larger_client_area") {
+    ImGui::TextWrapped("%s", text.Tr("Waiting for the output. The game image must be smaller in both dimensions."));
+  } else if (status.state == State::FAILED || status.state == State::UNAVAILABLE || status.state == State::UNSUPPORTED) {
+    ImGui::TextWrapped("%s", text.Tr("DLSS SR could not process this frame."));
+    if (status.sdk_result) ui::ItemTooltip("0x%08X", status.sdk_result);
+  } else if (status.state != State::ACTIVE || !status.accepted) {
+    ImGui::TextWrapped("%s", text.Tr(status.state == State::OFF ? "Off" : "Waiting for first valid frame"));
+  } else {
+    std::string order = "DLSS SR";
+    if (status.before) order = "NR x" + std::to_string(status.before) + " -> " + order;
+    if (status.after) order += " -> NR x" + std::to_string(status.after);
+    ImGui::TextWrapped("%ux%u -> %ux%u · %s", status.input_width, status.input_height,
+                       status.output_width, status.output_height, order.c_str());
+    ui::ItemTooltip(text.Tr("Base frames accepted with DLSS SR: %llu"), static_cast<unsigned long long>(status.accepted));
+    // A guide binding describes what the consumer could read. For mixed
+    // bindings it cannot tell us whether a model or its plane was sampled.
+    const std::string_view motion = status.sr_motion ? status.sr_motion : "";
+    const std::string_view depth = status.sr_depth ? status.sr_depth : "";
+    ui::RowLabel("DLSS SR depth and motion", nullptr, true);
+    ImGui::TextWrapped("%s · %s",
+        text.Tr(depth == "native" || depth == "bridge_native" || depth == "bridge_before_clear" ? "Game depth"
+            : depth == "current_or_plane" ? "Current depth or flat plane"
+            : depth == "reprojected_or_plane" ? "Reprojected depth or flat plane"
+            : depth == "fixed_plane" ? "Flat depth plane"
+            : depth == "fallback_plane" ? "Fallback depth plane" : "Unconfirmed"),
+        text.Tr(motion == "nvof" ? "NVIDIA Optical Flow" : motion == "amd" ? "AMD FidelityFX" : "Unconfirmed"));
+  }
+}
+
 inline void DrawUnifiedDlssSr(const ui::PanelText& text) {
+  if (bridge::IsCarrierProcess()) {
+    ToggleSetting(text, kSetUnifiedDlssSr, "Unified DLSS SR",
+        "Upscale the final game image to the output window using estimated motion.", true);
+    if (!sr::enabled.load()) return;
+    if (!video::CarrierSrRequested()) {
+      ImGui::TextWrapped("%s", text.Tr("Enable optical flow estimation and turn off VSR and DLAA to use DLSS SR at Present."));
+      return;
+    }
+    DrawDlssSrPreset(text);
+    static constexpr const char* passes[] = {"0", "1", "2", "3", "4"};
+    ChoiceSetting(text, kSetVideoSrPassesBefore, "NR passes before DLSS SR", passes,
+        "Only Present passes count. Choose 0 for DLSS SR first. Values above the pass count put DLSS SR last.", {}, {}, true);
+    DrawCarrierSrStatus(text, sr::video::SnapshotPresentSr());
+    return;
+  }
   ToggleSetting(text, kSetUnifiedDlssSr, "Unified DLSS SR",
       "DLSS SR replaces compatible FSR or XeSS upscaling. Native DLSS SR shares these settings.",
       /*wrap_label=*/true);
@@ -38289,10 +38404,7 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text) {
 
   constexpr const char* modes[] = {"Auto", "Performance", "Balanced", "Quality", "Ultra Performance", "Ultra Quality", "DLAA"};
   if (requested) {
-    constexpr const char* presets[] = {"Auto", "J", "K", "L", "M"};
-    constexpr uint32_t hints[] = {0, 10, 11, 12, 13};
-    ChoiceSetting(text, kSetDlssSrPreset, "DLSS SR preset", presets,
-        "Request a DLSS model preset. Auto keeps the original choice.", {}, hints, true);
+    DrawDlssSrPreset(text);
     ToggleSetting(text, kSetDlssSrUnifiedRatio, "Unified ratio",
         "Use one ratio for all game modes. Turn this off to use the saved ratio for each mode.", true);
     const Setting* ratio = nullptr;
@@ -38551,6 +38663,30 @@ inline constexpr const char* kHdrOutputs[] = {"HDR10", "scRGB"};
 inline void DrawHdrHansStrength(const ui::PanelText& text) {
   SliderSetting(text, kSetHdrHansStrength, "HAnS strength", 0.f, 100.f, "%.0f%%",
                 "Lower values brighten larger areas. At 0%, HAnS matches RenoFX; at 100%, it favors small, bright highlights.");
+}
+
+inline void DrawCarrierQueueLimit(const ui::PanelText& text, uint32_t observed) {
+  static constexpr const char* depths[] = {"1", "2"};
+  static constexpr uint32_t values[] = {1, 2};
+  ChoiceSetting(text, kSetCarrierQueueLimit, "Carrier queue limit (frames)", depths,
+      "Use 1 for lower latency. With V-Sync on, 2 can improve frame rate at the cost of extra latency.",
+      {}, values, true);
+  if (!observed) {
+    ImGui::TextDisabled("%s", ui::Tr("Pending confirmation"));
+  } else if (observed != carrier_queue_limit.load(std::memory_order_relaxed)) {
+    ImGui::TextDisabled("%s  %u", ui::Tr("Current"), observed);
+  }
+}
+
+inline void DrawFullscreenMode(const ui::PanelText& text) {
+  static constexpr const char* choices[] = {"Follow the game", "Force borderless fullscreen"};
+  ChoiceSetting(text, kSetFullscreenMode, "Fullscreen mode", choices,
+      "Keep the game on its current display without exclusive mode. Resolution and refresh rate remain separate settings.",
+      {}, {}, true);
+  if (bridge::IsCarrierProcess()) {
+    const auto source = bridge::ReadSourceIdentity();
+    DrawCarrierQueueLimit(text, source ? source->carrier_queue_limit : 0);
+  }
 }
 
 inline void DrawHdrOutput(const ui::PanelText& text) {
@@ -38941,6 +39077,12 @@ struct FrameGenerationSwitch {
   ui::independent_fg_panel::Engine window_engine;
   bool vfg_controls, xefg_controls, dlss_controls, fsr_controls;
   bool vfg_mfg_available, vfg_mfg_requested, incompatible_vfg, vfg_for_window, native_only, available, disabled;
+
+  uint32_t OnValue() const noexcept {
+    // A color-only source can retain a request while waiting for estimation.
+    // Only a game-side output can opt into native motion and depth.
+    return native_only && !bridge::IsCarrierProcess() ? ui::independent_fg_panel::kNativeFgRequest : 1u;
+  }
 };
 
 inline FrameGenerationSwitch ProjectFrameGenerationSwitch(const reshade::api::device* display_device,
@@ -38971,13 +39113,14 @@ inline FrameGenerationSwitch ProjectFrameGenerationSwitch(const reshade::api::de
   const bool native_only = !game_input && !estimation
       && (xefg_controls || (dlss_controls && !vfg_mfg_requested && !frayxel_requested) || (fsr_controls && !vulkan_output));
   const bool fg_toggle_available = (game_input
-      ? panel::SupportsInputRoute(input, dx12_output, requested_engine, requested_dlss_model)
+      ? !bridge::IsCarrierProcess() && panel::SupportsInputRoute(input, dx12_output, requested_engine, requested_dlss_model)
       : (estimation || vfg_controls || vfg_mfg_requested || frayxel_requested || vfg_for_window || native_only));
   return {.window_engine = window_engine, .vfg_controls = vfg_controls, .xefg_controls = xefg_controls,
           .dlss_controls = dlss_controls, .fsr_controls = fsr_controls, .vfg_mfg_available = vfg_mfg_available,
           .vfg_mfg_requested = vfg_mfg_requested, .incompatible_vfg = incompatible_vfg, .vfg_for_window = vfg_for_window,
           .native_only = native_only, .available = fg_toggle_available,
-          .disabled = incompatible_vfg ? !requested : (!fg_toggle_available || (dlss_controls && !mfg_modes && !requested))};
+          .disabled = incompatible_vfg || (game_input && bridge::IsCarrierProcess()) ? !requested
+              : (!fg_toggle_available || (dlss_controls && !mfg_modes && !requested))};
 }
 
 inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
@@ -38994,7 +39137,7 @@ inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
   const auto current = static_cast<uint32_t>(kSetIndependentFg.Displayed());
   const auto policy = ProjectFrameGenerationSwitch(device, window.actual, engine, AvailableDlssMfgModes(device), current);
   if (policy.disabled) return;
-  const uint32_t on = (policy.native_only ? panel::kNativeFgRequest : 1u);
+  const uint32_t on = policy.OnValue();
   const bool checked = (on == 1 ? current != 0 : current == on);
   kSetIndependentFg.Commit(checked ? 0.f : static_cast<float>(on));
   Log(reshade::log::level::info, std::string("FG hotkey requested NRIndependentFG=") + std::to_string(checked ? 0u : on));
@@ -39055,7 +39198,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const bool dx12_output = display_device && display_device->get_api() == reshade::api::device_api::d3d12;
   constexpr auto* kVfgHelp = "NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time.";
   const auto requested_dlss_model = static_cast<uint32_t>(kSetDlssMfgModel.Displayed());
-  settings.input.creation_locked = true;
+  const bool carrier = bridge::IsCarrierProcess();
+  settings.input.creation_locked = !carrier;
   settings.input.adopted = static_cast<uint32_t>(fg::input::route.Selected());
   settings.input.requested = static_cast<uint32_t>(kSetFgInput.Displayed());
   const bool game_input = settings.input.requested != 0;
@@ -39083,16 +39227,18 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     if (settings.engine.confirmed == legacy) settings.engine.confirmed = static_cast<uint32_t>(panel::Engine::AMD_FSR);
   }
   const auto requested_engine = static_cast<panel::Engine>(settings.engine.requested);
-  const auto [window_engine, vfg_controls, xefg_controls, dlss_controls, fsr_controls, vfg_mfg_available,
-              vfg_mfg_requested, incompatible_vfg, vfg_for_window, native_only, fg_toggle_available, fg_toggle_disabled]
-      = ProjectFrameGenerationSwitch(display_device, actual, requested_engine, mfg_modes, settings.enabled.requested);
+  const auto policy = ProjectFrameGenerationSwitch(display_device, actual, requested_engine, mfg_modes, settings.enabled.requested);
+  const auto& [window_engine, vfg_controls, xefg_controls, dlss_controls, fsr_controls, vfg_mfg_available,
+               vfg_mfg_requested, incompatible_vfg, vfg_for_window, native_only, fg_toggle_available, fg_toggle_disabled] = policy;
   ImGui::BeginDisabled(fg_toggle_disabled);
   ToggleSetting(text, kSetIndependentFg, !game_input && external
       ? "Provide inputs to external FG" : "Enable frame generation",
-      vfg_controls || vfg_mfg_requested ? kVfgHelp
+      carrier && game_input ? "Bridge has no game FG input. Select Nexus FG to process the final image."
+          : vfg_controls || vfg_mfg_requested ? kVfgHelp
           : requested_dlss_model == panel::kDlssMfgFrayxelModel ? "Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm."
+          : carrier ? "Bridge needs optical flow estimation for this model. VFG and Frayxel-FG can also use color alone."
           : "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
-      false, native_only ? panel::kNativeFgRequest : 1u,
+      false, policy.OnValue(),
       external ? std::nullopt : std::optional{fg_toggle_hotkey.load()});
   ImGui::EndDisabled();
   const auto available = fg::input::available.load(std::memory_order_acquire);
@@ -39111,7 +39257,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       ids[count++] = i;
     }
     ChoiceSetting(text, kSetFgInput, "FG input", std::span(names).first(count),
-        RequestedVfgGenerator() ? kVfgHelp
+        carrier ? "Bridge has no game FG input. Select Nexus FG to process the final image."
+            : RequestedVfgGenerator() ? kVfgHelp
             : RequestedFrayxelGenerator() ? "Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm."
             : "Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.",
         {}, std::span(ids).first(count));
@@ -39275,7 +39422,11 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           ui::driver_settings::managed_reflex_fps.load(std::memory_order_relaxed),
           configured_reflex ? static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed()) : 0u)
           : static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed())) : std::nullopt);
-  if (incompatible_vfg) {
+  if (carrier && game_input) {
+    ImGui::TextWrapped("%s", text.Tr("Bridge has no game FG input. Select Nexus FG to process the final image."));
+  } else if (carrier && native_only) {
+    ImGui::TextWrapped("%s", text.Tr("Bridge needs optical flow estimation for this model. VFG and Frayxel-FG can also use color alone."));
+  } else if (incompatible_vfg) {
     ImGui::TextWrapped("%s", text.Tr("The NVIDIA VFG model requires Nexus FG input and a compatible DirectX or Vulkan window."));
   } else if (!fg_toggle_available && !game_input) {
     ImGui::TextWrapped("%s", text.Tr("Enable optical flow estimation to use this frame generation path."));
@@ -39286,13 +39437,15 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;
   // Engine changes wait for a new window. Report the installed engine
   // before translating a dormant saved request for the selected switch.
-  const bool native_for_window = !external && (!vulkan_output || window_engine == panel::Engine::NVIDIA_DLSS_MFG)
+  const bool native_for_window = !carrier && !external && (!vulkan_output || window_engine == panel::Engine::NVIDIA_DLSS_MFG)
       && settings.enabled.requested == panel::kNativeFgRequest;
   const bool frayxel_for_window = actual.dlss && actual.dlss->model == panel::kDlssMfgFrayxelModel;
-  const bool can_generate = settings.input.adopted != 0 ? dx12_output
+  const bool can_generate = carrier ? fg::input::CarrierSupports(static_cast<Input>(settings.input.requested),
+          vfg_for_window || frayxel_for_window || RequestedFrayxelGenerator(), estimation)
+      : settings.input.adopted != 0 ? dx12_output
       : (estimation || vfg_for_window || frayxel_for_window || RequestedFrayxelGenerator() || native_for_window);
   const auto status = panel::Project(settings, actual, can_generate);
-  if (native_only) {
+  if (native_only && !carrier) {
     if (settings.enabled.requested == 1) {
       settings.enabled.requested = 0;
     }
@@ -39370,7 +39523,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     }
     // Manual controls remain available after the player explicitly opts out.
     auto& profile = ui::driver_settings::state;
-    if (!profile.management.enabled && driver_game_settings::HasFpsValue(profile.snapshot) && profile.snapshot.fps.value) {
+    if (!bridge::IsCarrierProcess() && !profile.management.enabled && driver_game_settings::HasFpsValue(profile.snapshot)
+        && profile.snapshot.fps.value) {
       ImGui::BeginDisabled(profile.Busy());
       if (ImGui::SmallButton(std::format("{}###driver_limit_off", ui::Tr("Turn off the driver limit")).c_str())) {
         profile.Start(driver_game_settings::Kind::FPS_LIMIT, 0u);
@@ -40143,6 +40297,10 @@ inline void DrawSectionHookPoint(const ui::PanelText& text, reshade::api::effect
       ui::text::kHookTips, kHookValues);
 
   const auto plan = RequestedStagePlan();
+  if (bridge::IsCarrierProcess() && (hook_point.load() != kHookPresent || plan.mixed
+          || present_guides.load() == kPresentGuidesRequired)) {
+    ImGui::TextWrapped("%s", text.Tr("Bridge receives the final image. Choose Present for NR and Optional for depth and motion."));
+  }
   if (!plan.valid || plan.requested[0] != plan.effective[0]) {
     ImGui::TextWrapped("%s: %s", text.Tr(ui::text::kRequestedStage),
                        text.Tr(stage_plan::Name(plan.requested[0])));
@@ -43035,7 +43193,7 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
   const bool requested_streamline = routing.route.backend == kDlssMfgEngine;
   auto& driver_manager = ui::driver_settings::state;
   const auto driver_now = GetTickCount64();
-  if (driver_manager.ManagementTickDue(requested_streamline, driver_now)) {
+  if (!bridge::IsCarrierProcess() && driver_manager.ManagementTickDue(requested_streamline, driver_now)) {
     const auto actual = runtime ? ReadFrameGenerationWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs()).actual
                                 : ui::independent_fg_panel::Runtime{};
     const bool owns_output = actual.current_output && actual.owner == ui::independent_fg_panel::Owner::NEXUS_DLSS_MFG;
@@ -43053,10 +43211,8 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
   }
   SaveMonitorVisibility();
   if (const auto key = fg_toggle_key_request.exchange(0);
-      key != 0 && key == fg_toggle_hotkey.load() && hotkey_capture_target.load() == 0) {
-    DWORD foreground = 0;
-    GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
-    if (foreground == GetCurrentProcessId()) ApplyFrameGenerationHotkey(runtime);
+      key != 0 && key == fg_toggle_hotkey.load() && hotkey_capture_target.load() == 0 && bridge::HotkeyForeground()) {
+    ApplyFrameGenerationHotkey(runtime);
   }
   if (monitor_mode_cycle_request.exchange(0) != 0) CycleMonitorMode();
   profile_ui::capability_validator = ValidateConfigurationCapability;
@@ -43070,10 +43226,7 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
     manager_busy = preset_ui::worker.busy || preset_ui::worker.ready;
   }
   static int pending_feedback = -1;
-  DWORD foreground_process = 0;
-  GetWindowThreadProcessId(GetForegroundWindow(), &foreground_process);
-  if (request != 0 && !manager_busy && hotkey_capture_target.load() == 0
-      && foreground_process == GetCurrentProcessId()) {
+  if (request != 0 && !manager_busy && hotkey_capture_target.load() == 0 && bridge::HotkeyForeground()) {
     if (profile_ui::Cycle(request == 2)) {
       pending_feedback = (profile_ui::pending_index >= 0 ? profile_ui::pending_index : profile_ui::active);
     }
@@ -43229,6 +43382,7 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
   if (hdr::backend.load(std::memory_order_relaxed) == static_cast<uint32_t>(hdr::Backend::HANS)) {
     DrawHdrHansStrength(text);
   }
+  DrawFullscreenMode(text);
   // Sections default to open.
   static constexpr ImGuiTreeNodeFlags kSectionFlags = ImGuiTreeNodeFlags_CollapsingHeader | ImGuiTreeNodeFlags_DefaultOpen;
   if (ui::TreeNode("Neural Rendering", "Neural Rendering", kSectionFlags)) {
@@ -43366,6 +43520,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
       DrawUnifiedDlssSr(text);
       DrawVideoSr(text, runtime);
       DrawHdrOutput(text);
+      DrawFullscreenMode(text);
       DrawSectionHookPoint(text, runtime);
       if (ui::SectionCaption("Appearance & result", ui::text::kResetLook,
                              AnyModified({kLookSettings, kLookResultSettings}), true)) {
@@ -43996,6 +44151,14 @@ inline void OnUpdatePresent(reshade::api::effect_runtime* runtime) {
   {
     const std::unique_lock lock(overlay_listener_mutex);
     if (!live_effect_runtimes.empty() && runtime != live_effect_runtimes.front()) return;
+  }
+  if (bridge::IsCarrierProcess()) {
+    static std::atomic<bool> editing{false};
+    const auto source = bridge::ReadSourceIdentity();
+    if (source && source->output_window == reinterpret_cast<uintptr_t>(runtime->get_hwnd())
+        && editing.exchange(source->editing != 0) != (source->editing != 0)) {
+      runtime->open_overlay(source->editing != 0, reshade::api::input_source::none);
+    }
   }
   // Runtime callbacks can overlap; a newer snapshot must not be saved before an older one.
   const std::unique_lock lock(update_config_mutex);
@@ -45367,15 +45530,19 @@ inline void LoadConfiguration() {
   }
   // RHI owns this separate configuration input, outside preset/reset groups.
   load_explicit_setting(&kSetHdrRhiPeakNits);
+  if (bridge::IsCarrierProcess()) load_explicit_setting(&kSetCarrierQueueLimit);
+  else load_explicit_setting(&kSetFullscreenMode);
   load_explicit_setting(&kSetIndependentFg);
   load_explicit_setting(&kSetFgInput);
   load_explicit_setting(&kSetNativeReflexToXeLL);
   const auto input_source = static_cast<fg::input::Source>(requested_fg_input.load(std::memory_order_relaxed));
-  fg::input::route.Configure(hooks_enabled ? input_source : fg::input::Source::NEXUS);
+  // Preserve a saved game input as a dormant request. The carrier never
+  // owns the game's SDK hooks. Selecting Nexus input can take effect live.
+  fg::input::route.Configure(hooks_enabled && !bridge::IsCarrierProcess() ? input_source : fg::input::Source::NEXUS);
   fg::native_reflex::active.store(hooks_enabled && native_reflex_to_xell.load(), std::memory_order_release);
   fg::xefg::game_input.store(fg::input::route.Selected() == fg::input::Source::XESS_FG
       ? &native_fg_input::xe::kCallbacks : nullptr);
-  if (!hook_mode_stored && input_source == fg::input::Source::DLSS_G) streamline_hooks_enabled = true;
+  if (!hook_mode_stored && !bridge::IsCarrierProcess() && input_source == fg::input::Source::DLSS_G) streamline_hooks_enabled = true;
   for (const auto* setting : {&kSetIndependentDxgiBackend, &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel,
                               &kSetDlssMfgModel, &kSetDlssMfgMultiplier, &kSetFrayxelQuality, &kSetIndependentVfgInferenceBackend, &kSetIndependentVfgFlowShortSide}) {
     auto value = static_cast<uint32_t>(setting->fallback);

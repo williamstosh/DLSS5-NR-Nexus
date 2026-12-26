@@ -22,6 +22,7 @@
 #include "../temporal_fg_api.hpp"
 #include "ffx_output_limit.hpp"
 #include "ffx_pacing_settings.hpp"
+#include "ffx_present_writer.hpp"
 #include "fg_ui_composition_dx12.hpp"
 #include "fsr_prepare_depth_dx12.hpp"
 
@@ -94,6 +95,7 @@ struct Window {
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12CommandQueue> queue;
   ComPtr<IDXGIFactory> factory;
+  std::shared_ptr<ffx_present_writer::Pending> physical_writer;
   ComPtr<ID3D12Fence> fence;
   ComPtr<ID3D12Resource> reset_output;
   fsr_prepare::Plane fallback_depth;
@@ -486,6 +488,13 @@ static ffxReturnCode_t Present(ffxCallbackDescFrameGenerationPresent* parameters
     }
   }
   if (window->observer != nullptr) window->observer(&observation, window->observer_context);
+  if (window->physical_writer && TraceLoggingProviderEnabled(presentmon_writer::Provider(), 5, 0)) {
+    window->physical_writer->Record({.destination = reinterpret_cast<uintptr_t>(destination),
+                                    .thread = GetCurrentThreadId(),
+                                    .epoch = observation.source_epoch,
+                                    .sequence = observation.source_sequence,
+                                    .generated = observation.generated});
+  }
   {
     std::unique_lock lock(window->observation_mutex);
     if (parameters->isGeneratedFrame)
@@ -520,6 +529,7 @@ extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::Window
     if (QueryPerformanceFrequency(&frequency)) window->media_qpc_frequency = frequency.QuadPart;
     if (FAILED(window->queue->GetDevice(IID_PPV_ARGS(&window->device)))) return WindowResult::FAILED;
     if (!window->Load(information->library_path)) return WindowResult::FAILED;
+    window->physical_writer = ffx_present_writer::Observe(information->window, window->factory);
     window->swapchain_description = {.header = {.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12},
                                      .swapchain = &window->swapchain,
                                      .hwnd = information->window,

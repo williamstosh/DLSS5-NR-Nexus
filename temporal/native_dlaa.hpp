@@ -20,7 +20,9 @@
 
 #include "../brand.h"
 #include "../direct_call.hpp"
+#include "../sr/frame_dx12.hpp"
 #include "../sr/ngx_report.hpp"
+#include "../sr/policy.hpp"
 
 namespace renodx::addons::dlss5::native_dlaa {
 
@@ -275,6 +277,14 @@ struct RuntimeDx12 {
   }
 };
 
+// Present SR reuses the estimated-motion recorder. A zero target preserves
+// the 1:1 contract for DLAA and independently configured game providers.
+struct UpscaleDx12 {
+  uint32_t width = 0, height = 0;
+  int preset = 0;
+  bool operator==(const UpscaleDx12&) const = default;
+};
+
 struct ConfigurationDx12 {
   uint32_t width = 0, height = 0;
   bool hdr = true;
@@ -282,6 +292,7 @@ struct ConfigurationDx12 {
   bool motion_low_resolution = false;
   bool motion_includes_jitter = false;
   bool auto_exposure = true;
+  UpscaleDx12 upscale;
   bool operator==(const ConfigurationDx12&) const = default;
 };
 
@@ -361,8 +372,12 @@ struct ContextDx12 {
   template <typename Configure = std::nullptr_t>
   static Status Create(RuntimeDx12* runtime, const ConfigurationDx12& configuration, ContextDx12** output,
                        ScratchAllocation allocation = ScratchAllocation::INLINE, Configure configure = nullptr) {
+    const auto target = configuration.upscale;
+    const bool upscale = target.width != 0 || target.height != 0;
     if (runtime == nullptr || output == nullptr || *output != nullptr
-        || configuration.width == 0 || configuration.height == 0) {
+        || configuration.width == 0 || configuration.height == 0
+        || (upscale && (target.width <= configuration.width || target.height <= configuration.height
+                        || !sr::ValidPreset(static_cast<uint32_t>(target.preset))))) {
       return {.result = Result::INVALID_INPUT, .reason = "invalid_output_request"};
     }
     const ngx_serial::PresentTurn turn(true);
@@ -381,9 +396,12 @@ struct ContextDx12 {
     auto* parameters = context->parameters;
     parameters->Set(NVSDK_NGX_Parameter_Width, configuration.width);
     parameters->Set(NVSDK_NGX_Parameter_Height, configuration.height);
-    parameters->Set(NVSDK_NGX_Parameter_OutWidth, configuration.width);
-    parameters->Set(NVSDK_NGX_Parameter_OutHeight, configuration.height);
-    parameters->Set(NVSDK_NGX_Parameter_PerfQualityValue, int(NVSDK_NGX_PerfQuality_Value_DLAA));
+    parameters->Set(NVSDK_NGX_Parameter_OutWidth, upscale ? target.width : configuration.width);
+    parameters->Set(NVSDK_NGX_Parameter_OutHeight, upscale ? target.height : configuration.height);
+    parameters->Set(NVSDK_NGX_Parameter_PerfQualityValue, upscale
+        ? sr::QualityFromDimensions(configuration.width, configuration.height, target.width, target.height)
+        : int(NVSDK_NGX_PerfQuality_Value_DLAA));
+    if (upscale) sr::ApplySettings(parameters, {.enabled = true, .preset = target.preset});
     parameters->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
     parameters->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects, 1);
@@ -521,19 +539,21 @@ struct ContextDx12 {
     if (std::any_of(uses.begin(), uses.end(), [&](const Use& use) { return use.recording == frame.recording; })) {
       return {.result = Result::INVALID_INPUT, .reason = "recording_identity_reused"};
     }
-    const auto fits = [&](ID3D12Resource* resource, uint32_t x, uint32_t y, bool low_resolution) {
+    const auto fits = [&](ID3D12Resource* resource, uint32_t x, uint32_t y, bool low_resolution, bool destination = false) {
       if (!runtime->Owns(resource)) return false;
       const auto desc = resource->GetDesc();
+      const bool scaled = destination && configuration.upscale.width != 0;
+      const auto width = scaled ? configuration.upscale.width : configuration.width;
+      const auto height = scaled ? configuration.upscale.height : configuration.height;
       return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.SampleDesc.Count == 1
              && desc.DepthOrArraySize == 1 && desc.MipLevels >= 1
              && (low_resolution ? desc.Width > x && desc.Height > y
-                                : desc.Width >= uint64_t(x) + configuration.width
-                                      && uint64_t(desc.Height) >= uint64_t(y) + configuration.height);
+                                : desc.Width >= uint64_t(x) + width && uint64_t(desc.Height) >= uint64_t(y) + height);
     };
     if (!fits(frame.color, frame.color_x, frame.color_y, false)
         || !fits(frame.depth, frame.depth_x, frame.depth_y, false)
         || !fits(frame.motion, frame.motion_x, frame.motion_y, configuration.motion_low_resolution)
-        || !fits(frame.output, frame.output_x, frame.output_y, false)
+        || !fits(frame.output, frame.output_x, frame.output_y, false, true)
         || (frame.output->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0) {
       return {.result = Result::INVALID_INPUT, .reason = "resource_device_or_region_mismatch"};
     }

@@ -1,0 +1,481 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#include "../../bridge/depth_convert_dx11.hpp"
+
+#include <d3d11sdklayers.h>
+#include <d3d12sdklayers.h>
+#include <DirectXPackedVector.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "../d3d12_test_gpu.hpp"
+
+namespace {
+using d3d12_test::Check;
+using DirectX::PackedVector::XMConvertFloatToHalf;
+using DirectX::PackedVector::XMConvertHalfToFloat;
+using Microsoft::WRL::ComPtr;
+using renodx::addons::dlss5::bridge::DepthConvert11;
+using renodx::addons::dlss5::bridge::SLOT_COUNT;
+
+constexpr UINT WIDTH = 13, HEIGHT = 9;
+constexpr float FAR_DELTA = 1.0f / 16384.0f;
+constexpr std::array<float, 6> VALUES{0.0f, 1.0f, 0.25f, 0.75f, 1.0f - FAR_DELTA, FAR_DELTA};
+constexpr std::array RANGE_VALUES{0.0f, 1.0f, 0.25f, 0.75f, 0.98f - FAR_DELTA, 0.98f + FAR_DELTA,
+                                  0.125f - FAR_DELTA, 0.125f + FAR_DELTA, 0.875f - FAR_DELTA, 0.875f + FAR_DELTA,
+                                  0.5f, FAR_DELTA};
+
+struct Range {
+  float low = 0.0f, high = 1.0f;
+
+  float Reference(float z, bool reversed) const {
+    if (low == 0 && high == 1) return reversed ? z : 1.0f - z;
+    const float relative = z - (reversed ? low : high);
+    const float scale = (reversed ? 1.0f : -1.0f) / (high - low);
+    return std::clamp(relative * scale, 0.0f, 1.0f);
+  }
+};
+
+// D3D11.3 functional spec 3.2.2 requires round-to-zero for FP32 -> FP16
+// format stores. For nonnegative normalized depth, step down if the CPU's
+// nearest-even conversion selected the upper binary16 neighbor.
+uint16_t StoreHalf(float value) {
+  uint16_t code = XMConvertFloatToHalf(value);
+  if (XMConvertHalfToFloat(code) > value) --code;
+  return code;
+}
+
+void Cpu() {
+  DepthConvert11 convert;
+  ID3D11Texture2D* texture = reinterpret_cast<ID3D11Texture2D*>(&convert);
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  Check(DepthConvert11::CreateOutput(nullptr, WIDTH, HEIGHT, DXGI_FORMAT_R16_FLOAT, &texture, &handle) == E_POINTER
+            && !texture && !handle, "failed creation leaves no stale output");
+  Check(convert.Record(nullptr, nullptr, false, nullptr) == E_POINTER, "null input rejected");
+  Check(!DepthConvert11::SnapshotBeforeClear(nullptr, nullptr, nullptr), "null capture rejected");
+  convert.Reset();
+  convert.Reset();
+  const auto half = [](float value) { return XMConvertHalfToFloat(StoreHalf(value)); };
+  Check(1.0f - half(1.0f - FAR_DELTA) == 1.0f / 2048 && half(1.0f - (1.0f - FAR_DELTA)) == FAR_DELTA,
+        "far-plane sentinel must detect conversion after half truncation");
+  Check(StoreHalf(1.0f - FAR_DELTA) == 0x3bff && StoreHalf(FAR_DELTA) == 0x0400
+            && StoreHalf(0.0f) == 0 && StoreHalf(1.0f) == 0x3c00, "typed half store boundary codes");
+  const Range partial{0.125f, 0.875f};
+  Check(partial.Reference(0.0f, false) == 1 && partial.Reference(0.0f, true) == 0
+            && partial.Reference(1.0f, false) == 0 && partial.Reference(1.0f, true) == 1
+            && partial.Reference(0.5f, true) == 0.5f && partial.Reference(0.5f, false) == 0.5f,
+        "clamped viewport reference");
+  for (const auto shader : {__bridge_depth, __bridge_sr_depth, __bridge_sr_range}) {
+    Check(shader.size() > 4 && !std::memcmp(shader.data(), "DXBC", 4), "embedded compute shader");
+  }
+  Check(!std::ranges::equal(__bridge_depth, __bridge_sr_depth) && !std::ranges::equal(__bridge_depth, __bridge_sr_range)
+            && !std::ranges::equal(__bridge_sr_depth, __bridge_sr_range), "three distinct conversion shaders");
+  std::cout << "CPU arch=" << sizeof(void*) * 8 << " invalid arguments, reset, DXBC and precision sentinel passed\n";
+}
+
+void Require(HRESULT hr, const char* operation) {
+  if (FAILED(hr)) {
+    std::cerr << operation << " hr=0x" << std::hex << static_cast<unsigned long>(hr) << std::dec << '\n';
+    throw std::runtime_error(operation);
+  }
+}
+
+struct DepthFormat {
+  DXGI_FORMAT source, dsv;
+  UINT bytes;
+};
+constexpr DepthFormat FORMATS[]{
+    {DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT, 4},
+    {DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D24_UNORM_S8_UINT, 4},
+    {DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_D16_UNORM, 2},
+    {DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D16_UNORM, 2},
+    {DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT, 4},
+    {DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT, 4},
+    {DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 8},
+    {DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 8},
+};
+
+struct Quantization {
+  float max_error = 0;
+  float max_ulp = 0;
+};
+
+struct Source {
+  ComPtr<ID3D11Texture2D> texture;
+  ComPtr<ID3D11DepthStencilView> dsv;
+  std::array<float, WIDTH * HEIGHT> values{};
+
+  Source(ID3D11Device* device, DepthFormat format, UINT phase, std::span<const float> pattern = VALUES) {
+    std::array<uint8_t, WIDTH * HEIGHT * 8> pixels{};
+    for (size_t i = 0; i < values.size(); ++i) {
+      const float value = pattern[(i + phase) % pattern.size()];
+      uint8_t* pixel = pixels.data() + i * format.bytes;
+      if (format.dsv == DXGI_FORMAT_D16_UNORM || format.dsv == DXGI_FORMAT_D24_UNORM_S8_UINT) {
+        const UINT max_code = format.bytes == 2 ? 0xffff : 0xffffff;
+        UINT code = static_cast<UINT>(std::lround(value * static_cast<double>(max_code)));
+        values[i] = static_cast<float>(code) / static_cast<float>(max_code);
+        if (format.bytes == 4) code |= 0xa5000000;
+        std::memcpy(pixel, &code, format.bytes);
+      } else {
+        values[i] = value;
+        std::memcpy(pixel, &value, sizeof(value));
+        if (format.bytes == 8) pixel[4] = 0xa5;
+      }
+    }
+    const D3D11_TEXTURE2D_DESC desc{
+        .Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1, .Format = format.source,
+        .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_DEPTH_STENCIL};
+    const D3D11_SUBRESOURCE_DATA data{pixels.data(), WIDTH * format.bytes, 0};
+    Require(device->CreateTexture2D(&desc, &data, &texture), "create depth image");
+    const D3D11_DEPTH_STENCIL_VIEW_DESC view{.Format = format.dsv, .ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D};
+    Require(device->CreateDepthStencilView(texture.Get(), &view, &dsv), "create DSV");
+  }
+
+  void Verify(const std::vector<uint8_t>& pixels, bool reversed, bool half, Quantization* stats, Range range = {}) const {
+    const size_t stride = half ? 2 : 4;
+    Check(pixels.size() == stride * values.size(), "shared output byte size");
+    for (size_t i = 0; i < values.size(); ++i) {
+      const float reference = range.Reference(values[i], reversed);
+      const uint32_t expected = half ? StoreHalf(reference) : std::bit_cast<uint32_t>(reference);
+      uint32_t actual = 0;
+      std::memcpy(&actual, pixels.data() + i * stride, stride);
+      if (actual != expected) {
+        std::cerr << std::setprecision(10) << "index=" << i << " source=" << values[i]
+                  << " reversed=" << reversed << " min=" << range.low << " max=" << range.high
+                  << " fp32=" << reference << " expected=0x"
+                  << std::hex << expected << " actual=0x" << actual << std::dec << '\n';
+        throw std::runtime_error("near=1 depth bit mismatch");
+      }
+      if (half) {
+        const float stored = XMConvertHalfToFloat(static_cast<uint16_t>(actual));
+        const float step = XMConvertHalfToFloat(static_cast<uint16_t>(actual + 1)) - stored;
+        const float error = reference - stored;
+        Check(error >= 0 && error < step, "FP16 store must be the lower neighbor or exact");
+        stats->max_error = std::max(stats->max_error, error);
+        stats->max_ulp = std::max(stats->max_ulp, error / step);
+      }
+    }
+  }
+};
+
+struct Slot {
+  ComPtr<ID3D11Texture2D> texture;
+  ComPtr<ID3D12Resource> opened;
+  d3d12_test::TextureTransfer transfer;
+
+  void Create(ID3D11Device* device, d3d12_test::Gpu& gpu, DXGI_FORMAT format) {
+    HANDLE handle = nullptr;
+    Require(DepthConvert11::CreateOutput(device, WIDTH, HEIGHT, format, &texture, &handle), "create shared slot");
+    const HRESULT hr = gpu.device->OpenSharedHandle(handle, IID_PPV_ARGS(&opened));
+    CloseHandle(handle);
+    Require(hr, "open shared texture on D3D12");
+    const auto desc = opened->GetDesc();
+    Check(desc.Width == WIDTH && desc.Height == HEIGHT && desc.Format == format
+              && !(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE), "D3D12 SRV input");
+    transfer = gpu.CreateTextureTransfer(opened.Get());
+  }
+};
+
+// A real DSV stays bound. Independent private views must leave the application's
+// RTV, pixel UAV, CS bindings and occlusion predicate in place.
+struct GameState {
+  ComPtr<ID3D11Predicate> predicate;
+  ComPtr<ID3D11ComputeShader> shader;
+  ComPtr<ID3D11ShaderResourceView> srv;
+  ComPtr<ID3D11UnorderedAccessView> uav, pixel;
+  ComPtr<ID3D11RenderTargetView> rtv;
+
+  GameState(ID3D11Device* device, ID3D11DeviceContext* context) {
+    const D3D11_QUERY_DESC query{D3D11_QUERY_OCCLUSION_PREDICATE, 0};
+    Require(device->CreatePredicate(&query, &predicate), "create predicate");
+    context->Begin(predicate.Get());
+    context->End(predicate.Get());
+    Require(device->CreateComputeShader(__bridge_depth.data(), __bridge_depth.size(), nullptr, &shader), "game CS");
+    const auto texture = [&](UINT bind) {
+      const D3D11_TEXTURE2D_DESC desc{
+          .Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_R32_FLOAT,
+          .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = bind};
+      ComPtr<ID3D11Texture2D> result;
+      Require(device->CreateTexture2D(&desc, nullptr, &result), "create game texture");
+      return result;
+    };
+    Require(device->CreateRenderTargetView(texture(D3D11_BIND_RENDER_TARGET).Get(), nullptr, &rtv), "game RTV");
+    Require(device->CreateShaderResourceView(texture(D3D11_BIND_SHADER_RESOURCE).Get(), nullptr, &srv), "game SRV");
+    Require(device->CreateUnorderedAccessView(texture(D3D11_BIND_UNORDERED_ACCESS).Get(), nullptr, &uav), "game UAV");
+    Require(device->CreateUnorderedAccessView(texture(D3D11_BIND_UNORDERED_ACCESS).Get(), nullptr, &pixel), "pixel UAV");
+  }
+
+  void Bind(ID3D11DeviceContext* context, ID3D11DepthStencilView* dsv, BOOL expected) const {
+    context->OMSetRenderTargetsAndUnorderedAccessViews(1, rtv.GetAddressOf(), dsv, 1, 1, pixel.GetAddressOf(), nullptr);
+    context->CSSetShader(shader.Get(), nullptr, 0);
+    context->CSSetShaderResources(0, 1, srv.GetAddressOf());
+    context->CSSetUnorderedAccessViews(0, 1, uav.GetAddressOf(), nullptr);
+    context->SetPredication(predicate.Get(), expected);
+  }
+
+  void Verify(ID3D11DeviceContext* context, ID3D11DepthStencilView* dsv, BOOL expected) const {
+    ComPtr<ID3D11Predicate> active;
+    BOOL value = FALSE;
+    context->GetPredication(&active, &value);
+    Check(active.Get() == predicate.Get() && value == expected, "predicate restored");
+    ComPtr<ID3D11ComputeShader> cs;
+    ComPtr<ID3D11ShaderResourceView> input;
+    ComPtr<ID3D11UnorderedAccessView> output, om;
+    ComPtr<ID3D11RenderTargetView> target;
+    ComPtr<ID3D11DepthStencilView> depth;
+    context->CSGetShader(&cs, nullptr, nullptr);
+    context->CSGetShaderResources(0, 1, &input);
+    context->CSGetUnorderedAccessViews(0, 1, &output);
+    context->OMGetRenderTargetsAndUnorderedAccessViews(1, &target, &depth, 1, 1, &om);
+    Check(cs.Get() == shader.Get() && input.Get() == srv.Get() && output.Get() == uav.Get(), "CS restored");
+    Check(target.Get() == rtv.Get() && depth.Get() == dsv && om.Get() == pixel.Get(), "OM preserved");
+    context->SetPredication(nullptr, FALSE);
+    context->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH, 0.625f, 0);
+  }
+};
+
+struct Constants {
+  ComPtr<ID3D11Buffer> buffer;
+  bool offsets = false;
+  UINT sliced = 0;
+  ID3D11Buffer* expected = nullptr;
+  UINT first = 0, count = 0;
+
+  explicit Constants(ID3D11Device* device) {
+    const D3D11_BUFFER_DESC desc{.ByteWidth = 1024, .Usage = D3D11_USAGE_DEFAULT,
+                                .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
+    Require(device->CreateBuffer(&desc, nullptr, &buffer), "create game b0");
+    D3D11_FEATURE_DATA_D3D11_OPTIONS options{};
+    offsets = SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &options, sizeof(options)))
+        && options.ConstantBufferOffsetting;
+  }
+
+  void Bind(ID3D11DeviceContext1* context, UINT frame) {
+    const bool slice = offsets && frame % 3 == 2;
+    expected = frame % 3 ? buffer.Get() : nullptr;
+    if (slice) {
+      // Units are 16-byte constants, with 256-byte offset/size alignment.
+      constexpr UINT START = 16, LENGTH = 16;
+      context->CSSetConstantBuffers1(0, 1, &expected, &START, &LENGTH);
+      ++sliced;
+    } else {
+      context->CSSetConstantBuffers(0, 1, &expected);
+    }
+    if (offsets) {
+      ComPtr<ID3D11Buffer> bound;
+      context->CSGetConstantBuffers1(0, 1, &bound, &first, &count);
+      Check(bound.Get() == expected && (!slice || (first == 16 && count == 16)), "bind b0 subrange");
+    }
+  }
+
+  void Verify(ID3D11DeviceContext1* context) const {
+    ComPtr<ID3D11Buffer> actual;
+    if (offsets) {
+      UINT base = 0, length = 0;
+      context->CSGetConstantBuffers1(0, 1, &actual, &base, &length);
+      Check(!expected || (base == first && length == count), "restore b0 first constant and count");
+    } else {
+      context->CSGetConstantBuffers(0, 1, &actual);
+    }
+    Check(actual.Get() == expected, "restore b0 buffer");
+  }
+};
+
+template <typename Queue, typename Message>
+void CheckDebug(Queue* info, Message) {
+  for (UINT64 i = 0; i < info->GetNumStoredMessages(); ++i) {
+    SIZE_T size = 0;
+    Require(info->GetMessage(i, nullptr, &size), "message size");
+    std::vector<uint8_t> buffer(size);
+    auto* entry = reinterpret_cast<Message*>(buffer.data());
+    Require(info->GetMessage(i, entry, &size), "debug message");
+    if (entry->Severity <= 1) throw std::runtime_error(entry->pDescription);
+  }
+}
+
+void RejectInvalid(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* shared) {
+  ComPtr<ID3D11Texture2D> output;
+  HANDLE handle = nullptr;
+  Check(DepthConvert11::CreateOutput(device, 0, HEIGHT, DXGI_FORMAT_R16_FLOAT, &output, &handle) == E_INVALIDARG
+            && DepthConvert11::CreateOutput(device, WIDTH, HEIGHT, DXGI_FORMAT_R16_UNORM, &output, &handle) == E_INVALIDARG
+            && !output && !handle, "invalid output size and format rejected");
+  Source source(device, FORMATS[0], 0);
+  DepthConvert11 convert;
+  ComPtr<ID3D11DeviceContext> deferred;
+  Require(device->CreateDeferredContext(0, &deferred), "create deferred context");
+  Check(convert.Record(deferred.Get(), source.texture.Get(), false, shared) == E_INVALIDARG,
+        "deferred context rejected");
+  Check(convert.Record(context, shared, false, shared) == E_INVALIDARG, "non-depth source rejected");
+  D3D11_TEXTURE2D_DESC desc{};
+  source.texture->GetDesc(&desc);
+  ++desc.Width;
+  ComPtr<ID3D11Texture2D> resized;
+  Require(device->CreateTexture2D(&desc, nullptr, &resized), "create mismatched depth");
+  Check(convert.Record(context, resized.Get(), false, shared) == E_INVALIDARG, "size mismatch rejected");
+  Source typed(device, FORMATS[1], 0);
+  Check(!DepthConvert11::SnapshotBeforeClear(deferred.Get(), source.texture.Get(), nullptr)
+            && !DepthConvert11::SnapshotBeforeClear(context, typed.texture.Get(), nullptr)
+            && !DepthConvert11::SnapshotBeforeClear(context, source.texture.Get(), source.texture.Get())
+            && !DepthConvert11::SnapshotBeforeClear(context, source.texture.Get(), shared)
+            && !DepthConvert11::SnapshotBeforeClear(context, source.texture.Get(), resized.Get()),
+        "reject deferred, typed, aliased and incompatible pre-clear inputs");
+  Check(convert.Record(context, source.texture.Get(), false, shared, true) == E_INVALIDARG,
+        "DSV without SRV access is not a private snapshot");
+  auto snapshot = DepthConvert11::SnapshotBeforeClear(context, source.texture.Get(), nullptr);
+  Check(snapshot != nullptr, "capture valid snapshot for invalid viewport tests");
+  constexpr float NAN_VALUE = std::numeric_limits<float>::quiet_NaN();
+  constexpr float INFINITY_VALUE = std::numeric_limits<float>::infinity();
+  constexpr Range INVALID[]{{-0.01f, 0.98f}, {0, 1.01f}, {0, 0}, {0.8f, 0.2f}, {NAN_VALUE, 1}, {0, NAN_VALUE},
+                            {-INFINITY_VALUE, 1}, {0, INFINITY_VALUE}, {0, std::numeric_limits<float>::denorm_min()}};
+  for (const auto range : INVALID) {
+    Check(convert.Record(context, source.texture.Get(), false, shared, false, range.low, range.high) == E_INVALIDARG
+              && convert.Record(context, snapshot.Get(), true, shared, true, range.low, range.high) == E_INVALIDARG,
+          "invalid, non-finite or overflowing viewport rejected");
+  }
+}
+
+void Gpu(bool hardware, UINT vendor, bool debug) {
+  if (debug) {
+    ComPtr<ID3D12Debug> layer;
+    Require(D3D12GetDebugInterface(IID_PPV_ARGS(&layer)), "D3D12 debug layer");
+    layer->EnableDebugLayer();
+  }
+  d3d12_test::Gpu gpu(hardware, WIDTH, HEIGHT, &D3D12CreateDevice, D3D12_COMMAND_LIST_TYPE_DIRECT, vendor);
+  ComPtr<IDXGIAdapter1> adapter;
+  const auto luid = gpu.device->GetAdapterLuid();
+  Require(gpu.factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter)), "match D3D11 adapter");
+  ComPtr<ID3D11Device> base;
+  ComPtr<ID3D11DeviceContext> immediate;
+  Require(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, debug ? D3D11_CREATE_DEVICE_DEBUG : 0,
+                            nullptr, 0, D3D11_SDK_VERSION, &base, nullptr, &immediate), "D3D11 device");
+  ComPtr<ID3D11Device5> device;
+  ComPtr<ID3D11DeviceContext4> context;
+  Require(base.As(&device), "device5");
+  Require(immediate.As(&context), "context4");
+  ComPtr<ID3D11Fence> ready;
+  ComPtr<ID3D12Fence> opened;
+  Require(device->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&ready)), "shared ready fence");
+  HANDLE handle = nullptr;
+  Require(ready->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &handle), "export ready fence");
+  const HRESULT hr = gpu.device->OpenSharedHandle(handle, IID_PPV_ARGS(&opened));
+  CloseHandle(handle);
+  Require(hr, "open ready fence on D3D12");
+
+  GameState state(device.Get(), context.Get());
+  DepthConvert11 convert;
+  UINT serial = 0;
+  const auto read = [&](Slot& slot) {
+    Require(context->Signal(ready.Get(), ++serial), "producer signal");
+    context->Flush();
+    Require(gpu.queue->Wait(opened.Get(), serial), "consumer wait");
+    gpu.Transition(slot.opened.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu.RecordTextureReadback(slot.opened.Get(), slot.transfer);
+    gpu.Transition(slot.opened.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    gpu.Submit();
+    Check(opened->GetCompletedValue() == serial, "fence completion");
+    return gpu.ReadTexture(slot.transfer);
+  };
+  for (const auto format : {DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R32_FLOAT}) {
+    Quantization stats;
+    std::array<Slot, SLOT_COUNT> slots;
+    for (auto& slot : slots) slot.Create(device.Get(), gpu, format);
+    RejectInvalid(device.Get(), context.Get(), slots.front().texture.Get());
+    for (auto depth : FORMATS) {
+      for (bool reversed : {false, true}) {
+        auto& slot = slots[serial % SLOT_COUNT];
+        Source source(device.Get(), depth, serial);
+        state.Bind(context.Get(), source.dsv.Get(), reversed);
+        Require(convert.Record(context.Get(), source.texture.Get(), reversed, slot.texture.Get()), "record snapshot");
+        state.Verify(context.Get(), source.dsv.Get(), reversed);
+        source.Verify(read(slot), reversed, format == DXGI_FORMAT_R16_FLOAT, &stats);
+      }
+    }
+    convert.Reset();
+    std::cout << std::setprecision(10) << "format=" << format << " source_formats=" << std::size(FORMATS)
+              << " bit_mismatches=0 max_store_error=" << stats.max_error << " max_store_ulp=" << stats.max_ulp
+              << " directions=2 slots=" << SLOT_COUNT << " pixels, overwrite and CS/OM/predicate passed\n";
+  }
+  const UINT baseline = serial;
+  Check(baseline == 32, "original 32 frames");
+  Constants constants(device.Get());
+  for (const auto format : {DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R32_FLOAT}) {
+    Quantization stats;
+    std::array<Slot, SLOT_COUNT> slots;
+    for (auto& slot : slots) slot.Create(device.Get(), gpu, format);
+    ComPtr<ID3D11Texture2D> cached;
+    UINT captures = 0;
+    for (const Range range : {Range{0, 0.98f}, Range{0.125f, 0.875f}, Range{}}) {
+      for (const bool before_clear : {false, true}) {
+        if (!before_clear && range.high == 1) continue;  // Already covered by the baseline.
+        for (const bool reversed : {false, true}) {
+          auto& slot = slots[serial % SLOT_COUNT];
+          Source source(device.Get(), FORMATS[0], serial, RANGE_VALUES);
+          constants.Bind(context.Get(), serial - baseline);
+          state.Bind(context.Get(), source.dsv.Get(), reversed);
+          if (before_clear) {
+            auto captured = DepthConvert11::SnapshotBeforeClear(context.Get(), source.texture.Get(), cached.Get());
+            Check(captured && captured.Get() != source.texture.Get() && (!cached || cached.Get() == captured.Get()),
+                  "private pre-clear snapshot reused");
+            cached = std::move(captured);
+            ++captures;
+            constants.Verify(context.Get());
+            // Verify ends by disabling the predicate and clearing the live DSV.
+            // The following conversion must read the earlier, nonuniform image.
+            state.Verify(context.Get(), source.dsv.Get(), reversed);
+            state.Bind(context.Get(), source.dsv.Get(), reversed);
+          }
+          Require(convert.Record(context.Get(), before_clear ? cached.Get() : source.texture.Get(), reversed,
+                                 slot.texture.Get(), before_clear, range.low, range.high), "viewport conversion");
+          constants.Verify(context.Get());
+          state.Verify(context.Get(), source.dsv.Get(), reversed);
+          source.Verify(read(slot), reversed, format == DXGI_FORMAT_R16_FLOAT, &stats, range);
+        }
+      }
+    }
+    convert.Reset();
+    Check(captures == 6, "D24 pre-clear count");
+    std::cout << "format=" << format << " ranged=8 pre_clear=" << captures
+              << " bit_mismatches=0 max_store_error=" << stats.max_error << " max_store_ulp=" << stats.max_ulp
+              << " viewport, snapshot reuse, overwrite and b0 passed\n";
+  }
+  Check(serial == baseline + 20 && (!constants.offsets || constants.sliced != 0), "extended frame coverage");
+  context->ClearState();
+  if (debug) {
+    ComPtr<ID3D11InfoQueue> info11;
+    ComPtr<ID3D12InfoQueue> info12;
+    Require(device.As(&info11), "D3D11 debug messages");
+    Require(gpu.device.As(&info12), "D3D12 debug messages");
+    CheckDebug(info11.Get(), D3D11_MESSAGE{});
+    CheckDebug(info12.Get(), D3D12_MESSAGE{});
+  }
+  std::cout << (hardware ? "NATIVE_GPU" : "WARP") << " arch=" << sizeof(void*) * 8
+            << " debug=" << debug << " shared D3D11 to D3D12 frames=" << serial << " baseline=" << baseline
+            << " extended=" << serial - baseline << " cb_offsets=" << constants.offsets
+            << " cb_subranges=" << constants.sliced << " passed\n";
+}
+}  // namespace
+
+int main(int argc, char** argv) try {
+  Check(argc == 4, "expected mode, vendor ID and debug flag");
+  Cpu();
+  const std::string_view mode(argv[1]);
+  if (mode == "CPU") return 0;
+  Check(mode == "NATIVE_GPU" || mode == "WARP", "invalid test mode");
+  Gpu(mode == "NATIVE_GPU", static_cast<UINT>(std::stoul(argv[2])), std::string_view(argv[3]) == "1");
+  return 0;
+} catch (const std::exception& error) {
+  std::cerr << "Depth conversion failed: " << error.what() << '\n';
+  return 1;
+}

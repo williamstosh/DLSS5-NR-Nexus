@@ -1907,7 +1907,19 @@ inline bool EnsureOrdinaryPresentRing(ID3D12Resource* backbuffer, IUnknown* game
     return EnsurePresentRing(direct_device);
   }
   Microsoft::WRL::ComPtr<ID3D12Device> face;
-  return SUCCEEDED(backbuffer->GetDevice(IID_PPV_ARGS(&face))) && EnsurePresentRing(face.Get());
+  if (FAILED(backbuffer->GetDevice(IID_PPV_ARGS(&face)))) return false;
+  using Host = temporal_backend::standalone_xefg::streamline::Host;
+  // The Carrier's SR, HDR and Streamline paths share NGX on the native
+  // device. Init can reuse that binding even if a subsequent caller passes
+  // the ReShade proxy. Keep the NR list on the same interface from the
+  // first frame, including when those other paths are enabled later.
+  const bool carrier = bridge::IsCarrierProcess();
+  auto* native = face.Get();
+  if ((carrier || Host::Owned()) && renodx::utils::directx::NativeFromReShadeProxy(&native)
+      && (carrier || Host::UsesNgxDevice(native))) {
+    return EnsurePresentRing(native);
+  }
+  return EnsurePresentRing(face.Get());
 }
 
 inline bool WarmPresentSlotContractMatches(const NrFeatureSlot& slot, uint32_t pass,
@@ -8032,7 +8044,7 @@ inline void RunPresentPath(
   // can lend a same-size application image at the selected effects boundary.
   if (!auto_fallback && video::OwnsNr() && video::Attached(reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()))) {
     if (screenshot::WantsFinalPresent()) {
-      screenshot::FailRequest("unsupported_present", "VSR resolves the final image after the host capture point");
+      screenshot::FailRequest("unsupported_present", "Video output resolves the final image after the host capture point");
     }
     if (color_turn == OrdinaryPresentColorTurn::HOST_EFFECTS) {
       video::RunHostColor(queue, swapchain);

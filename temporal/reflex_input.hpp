@@ -13,6 +13,8 @@
 #include <optional>
 #include <utility>
 
+#include "../bridge/identity.hpp"
+
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "dev_xefg_stage_timing.hpp"
 #endif
@@ -326,6 +328,7 @@ class WindowInput {
     SetEvent(receiver_->stop);
     receiver_.reset();
     state_.reply = 0;
+    state_.carrier = {};
   }
 
   void Attach(HWND window, UINT ping, Schedule schedule = Schedule::REFLEX) noexcept {
@@ -335,8 +338,16 @@ class WindowInput {
     if (!thread || process != GetCurrentProcessId()) return;
     std::lock_guard lock(mutex_);
     if (active_) return;
-    hook_ = SetWindowsHookExW(WH_GETMESSAGE, OnMessage, nullptr, thread);
-    if (!hook_) return;
+    carrier_ = bridge::IsCarrierProcess();
+    if (carrier_) {
+      // The output window pumps UI messages, not the game's inputs. Its
+      // thread must neither supply a latency ping nor sleep for a game poll.
+      const auto source = bridge::ReadSourceIdentity();
+      if (!source || source->output_window != reinterpret_cast<uintptr_t>(window)) return;
+    } else {
+      hook_ = bridge::RegisterInputObserver(OnMessage, thread);
+      if (!hook_) return;
+    }
     window_ = window;
     thread_ = thread;
     ping_ = ping;
@@ -354,7 +365,7 @@ class WindowInput {
       state_ = {};
       wake_.notify_all();
     }
-    UnhookWindowsHookEx(hook);
+    if (hook) UnhookWindowsHookEx(hook);
   }
 
   void Cancel() noexcept {
@@ -413,6 +424,36 @@ class WindowInput {
       wake_.notify_one();
     }
     const auto start = early && schedule_ == Schedule::REFLEX ? Clock::now() : Clock::time_point{};
+    if (carrier_) {
+      if (sequence <= s.submitted) return false;
+      s.Submit(sequence, start);
+      // A late physical worker may submit B while the next game's color
+      // is already current. Only the thread publishing the source can bind
+      // the probe to this submission. Never echo an ordinary input timestamp.
+      auto& probe = s.carrier;
+      if (!probe.ticket) return false;
+      const auto frame = bridge::ReadSourceIdentity();
+      if (!frame || frame->display_epoch != probe.display_epoch || !bridge::OutputInForeground(window_, *frame)) {
+        probe = {};
+        return false;
+      }
+      if (frame->sequence <= probe.sequence || frame->source_qpc <= probe.sent_qpc || frame->input_ping != probe.ticket) {
+        return false;
+      }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (frame->publisher_thread == GetCurrentThreadId() && xefg_stage_timing::Enabled()) {
+        TraceLoggingWrite(xefg_stage_timing::Provider(), "StreamlineCarrierPing", TraceLoggingLevel(5),
+            TraceLoggingUInt64(epoch, "Epoch"), TraceLoggingUInt64(sequence, "Sequence"),
+            TraceLoggingUInt32(ReceiverThread(), "PingThread"), TraceLoggingUInt32(probe.ticket, "Ticket"),
+            TraceLoggingUInt32(frame->source_pid, "SourcePid"), TraceLoggingUInt64(frame->source_window, "SourceWindow"),
+            TraceLoggingUInt64(frame->output_window, "OutputWindow"), TraceLoggingUInt64(frame->generation, "Generation"),
+            TraceLoggingUInt64(frame->display_epoch, "DisplayEpoch"), TraceLoggingUInt64(frame->sequence, "SourceSequence"),
+            TraceLoggingInt64(probe.sent_qpc, "ForwardQpc"), TraceLoggingInt64(frame->source_qpc, "SourceQpc"));
+      }
+#endif
+      probe = {};
+      return frame->publisher_thread == GetCurrentThreadId();
+    }
     return s.Submit(sequence, start);
   }
 
@@ -420,7 +461,7 @@ class WindowInput {
               uint32_t limit_us = 0) noexcept {
     std::lock_guard lock(mutex_);
     auto& s = state_;
-    if (active_ != this || s.epoch != epoch || s.started != sequence || GetCurrentThreadId() == thread_) return false;
+    if (active_ != this || carrier_ || s.epoch != epoch || s.started != sequence || GetCurrentThreadId() == thread_) return false;
     const auto previous = std::exchange(s.previous, end);
     s.completed = (std::max)(s.completed, sequence);
     if (previous != Clock::time_point{} && previous < begin) {
@@ -471,6 +512,11 @@ class WindowInput {
 
   using Lead = InputProgress::Lead;
   struct State : InputProgress {
+    struct Probe {
+      uint64_t display_epoch = 0, sequence = 0;
+      int64_t sent_qpc = 0;
+      uint32_t ticket = 0;
+    } carrier;
     uint64_t epoch = 0;
     uint64_t source = 0, ticket = 0, reply = 0;
     uint32_t token = 0;
@@ -491,6 +537,7 @@ class WindowInput {
   HWND window_ = nullptr;
   HHOOK hook_ = nullptr;
   DWORD thread_ = 0;
+  bool carrier_ = false;
   UINT ping_ = 0;
   Schedule schedule_ = Schedule::REFLEX;
   State state_;
@@ -520,10 +567,55 @@ class WindowInput {
       receiver.thread.store(GetCurrentThreadId(), std::memory_order_release);
       while (MsgWaitForMultipleObjectsEx(1, &receiver.stop, INFINITE, QS_POSTMESSAGE, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 + 1) {
         if (!PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) continue;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        // PCLStatsInput is emitted before the SDK attempts PostThreadMessage.
+        // Record only the private queue's routing facts, never input contents.
+        if (xefg_stage_timing::Enabled()) {
+          TraceLoggingWrite(xefg_stage_timing::Provider(), "StreamlinePingInbox", TraceLoggingLevel(5),
+              TraceLoggingUInt32(receiver.message, "ExpectedMessage"), TraceLoggingUInt32(message.message, "Message"),
+              TraceLoggingBool(message.hwnd == nullptr, "ThreadMessage"));
+        }
+#endif
         if (message.hwnd || message.message != receiver.message) continue;
         std::lock_guard lock(mutex_);
         auto* owner = active_;
         if (!owner || owner->receiver_.get() != &receiver || !owner->state_.epoch) continue;
+        if (owner->carrier_) {
+          auto& probe = owner->state_.carrier;
+          probe = {};
+          const auto frame = bridge::ReadSourceIdentity();
+          const bool foreground = frame && frame->display_epoch && bridge::OutputInForeground(owner->window_, *frame);
+#if defined(NR_NEXUS_DEV_CONTROL)
+          if (xefg_stage_timing::Enabled()) {
+            TraceLoggingWrite(xefg_stage_timing::Provider(), "StreamlineCarrierRoute", TraceLoggingLevel(5),
+                TraceLoggingUInt64(owner->state_.epoch, "Epoch"), TraceLoggingBool(foreground, "Foreground"),
+                TraceLoggingUInt64(frame ? frame->display_epoch : 0, "DisplayEpoch"),
+                TraceLoggingUInt64(frame ? frame->sequence : 0, "SourceSequence"),
+                TraceLoggingUInt32(frame ? frame->input_ping : 0, "PreviousTicket"));
+          }
+#endif
+          if (!foreground) continue;
+          LARGE_INTEGER sent{};
+          QueryPerformanceCounter(&sent);
+          // The 32-bit front end can carry only a 32-bit ticket. Do not
+          // reuse a value still latched by a previous carrier generation.
+          const auto ticket = (sent.LowPart ^ GetCurrentProcessId()) | 1u;
+          if (ticket == frame->input_ping) continue;
+          const auto target = reinterpret_cast<HWND>(static_cast<uintptr_t>(frame->source_window));
+          const auto posted = PostMessageW(target, WM_NULL, bridge::CARRIER_PING, static_cast<LPARAM>(ticket));
+          if (posted) {
+            probe = {frame->display_epoch, frame->sequence, sent.QuadPart, ticket};
+          }
+#if defined(NR_NEXUS_DEV_CONTROL)
+          const auto error = posted ? ERROR_SUCCESS : GetLastError();
+          if (xefg_stage_timing::Enabled()) {
+            TraceLoggingWrite(xefg_stage_timing::Provider(), "StreamlineCarrierPost", TraceLoggingLevel(5),
+                TraceLoggingUInt32(frame->source_pid, "SourcePid"), TraceLoggingUInt64(frame->source_window, "SourceWindow"),
+                TraceLoggingUInt32(ticket, "Ticket"), TraceLoggingBool(posted, "Posted"), TraceLoggingUInt32(error, "Error"));
+          }
+#endif
+          continue;
+        }
         // Enqueue a private notification, never a second game PCL message.
         // The input consumer is still the window thread, not this thread.
         const auto ticket = ++ticket_;

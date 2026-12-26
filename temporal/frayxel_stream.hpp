@@ -523,9 +523,20 @@ class Stream {
     // original behavior remains unchanged; the current SDK applies this
     // once per real group, independently of genuine separate UI composition.
     if (!set_hud_protection_ || additional_hud_applied_ == additional_hud_requested_) return true;
-    if (set_hud_protection_(handle_, additional_hud_requested_ ? 1u : 0u) != FXRT_OK) return false;
-    additional_hud_applied_ = additional_hud_requested_;
-    return true;
+    const auto result = set_hud_protection_(handle_, additional_hud_requested_ ? 1u : 0u);
+    if (result == FXRT_OK) {
+      additional_hud_applied_ = additional_hud_requested_;
+    }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    // A rejected edit stops Configure before a source batch can be recorded.
+    if (xefg_stage_timing::Enabled()) {
+      TraceLoggingWrite(xefg_stage_timing::Provider(), "FrayxelHudApply", TraceLoggingLevel(5),
+          TraceLoggingPointer(this, "Producer"), TraceLoggingUInt64(epoch_, "Epoch"),
+          TraceLoggingUInt64(seq_, "Sequence"), TraceLoggingBool(additional_hud_requested_, "HudRequested"),
+          TraceLoggingBool(additional_hud_applied_, "HudApplied"), TraceLoggingInt32(result, "SdkResult"));
+    }
+#endif
+    return result == FXRT_OK;
   }
 
   bool Configure(D3D12_COMMAND_LIST_TYPE type, DXGI_COLOR_SPACE_TYPE space) noexcept {
@@ -740,6 +751,12 @@ class Stream {
           TraceLoggingUInt32(desc.Flags, "ResourceFlags"),
           TraceLoggingUInt32(static_cast<uint32_t>(input_path_), "InputPath"),
           TraceLoggingUInt32(sdk_version_, "SdkVersion"), TraceLoggingUInt32(sdk_caps_, "SdkCaps"),
+          TraceLoggingUInt32(static_cast<uint32_t>(quality_), "Quality"),
+          TraceLoggingBool(additional_hud_requested_, "HudRequested"),
+          TraceLoggingBool(SupportsAdditionalHudProtection(), "HudSupported"),
+          // Without both the cap and export, the cached default says nothing about the loaded SDK.
+          TraceLoggingInt32(SupportsAdditionalHudProtection() ? static_cast<int32_t>(AdditionalHudProtectionActive()) : -1,
+                            "HudApplied"),
           TraceLoggingBool(s.ui_layer != nullptr, "SeparatedUi"),
           TraceLoggingUInt32(s.ui_target_encoding, "UiTargetEncoding"),
           TraceLoggingUInt64(desc.Width, "Width"),

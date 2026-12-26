@@ -18,16 +18,43 @@
 #include <utility>
 #include <vector>
 
+#include "bridge/identity.hpp"
 #include "presentmon_metrics.hpp"
 #include "presentmon_trace_ownership.hpp"
 
 namespace renodx::addons::dlss5::presentmon::client {
+
+// The collector and its trace belong to the process making the DXGI calls.
+// Source identity scopes the measurement, but must never redirect that trace
+// to the game's own passthrough swapchain.
+struct CarrierOutput {
+  uint32_t source_pid = 0, output_pid = 0;
+  uint64_t source_window = 0, output_window = 0;
+  uint64_t generation = 0, display_epoch = 0;
+  bool operator==(const CarrierOutput&) const = default;
+
+  static CarrierOutput Current() {
+    if (!bridge::IsCarrierProcess()) return {};
+    CarrierOutput output{.output_pid = GetCurrentProcessId()};
+    if (const auto source = bridge::ReadSourceIdentity()) {
+      output.source_pid = source->source_pid;
+      output.source_window = source->source_window;
+      output.output_window = source->output_window;
+      output.generation = source->generation;
+      if (source->sequence && source->visible && !source->editing && !source->redraw) {
+        output.display_epoch = source->display_epoch;
+      }
+    }
+    return output;
+  }
+};
 
 struct Target {
   uint64_t chain = 0;
   uintptr_t hwnd = 0;
   uint64_t epoch = 0;
   bool detailed = false;
+  CarrierOutput carrier;
   bool operator==(const Target&) const = default;
 };
 
@@ -41,6 +68,7 @@ struct Publication {
   Reading reading;
   uint64_t records = 0;
   std::array<char, 240> rejected{};
+  CarrierOutput carrier;
 };
 
 namespace internal {
@@ -148,7 +176,9 @@ inline DWORD WINAPI Work(void* parameter) {
             const auto exe = std::filesystem::path(path).parent_path() / L"NR-Nexus" / L"monitor" / L"nexus-presentmon.exe";
             std::wstring command = L"\"" + exe.wstring() + L"\" --pid " + std::to_wstring(GetCurrentProcessId());
             command += L" --session-id " + ownership::Token(s.trace_id);
-            if (target.detailed) command += L" --pcl";
+            // The helper's own input pings do not measure the source game's
+            // input-to-display latency. SDK output markers are always enabled.
+            if (target.detailed && !target.carrier.output_pid) command += L" --pcl";
             SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
             Handle child_in, child_out, child_err;
             if (!CreatePipe(&child_in.value, &s.input.value, &sa, 0)
@@ -251,7 +281,9 @@ inline DWORD WINAPI Work(void* parameter) {
           s.sampled = now;
           LARGE_INTEGER qpc{};
           QueryPerformanceCounter(&qpc);
-          if (!s.failed) s.reading.metrics = s.metrics.Snapshot(qpc.QuadPart, target.detailed);
+          if (!s.failed) {
+            s.reading.metrics = s.metrics.Snapshot(qpc.QuadPart, target.detailed, !target.carrier.output_pid);
+          }
           AcquireSRWLockExclusive(&state.lock);
           if (state.sequence == sequence && state.target == target && state.target_begin_qpc == target_begin_qpc) {
             state.reading = s.reading;
@@ -295,11 +327,12 @@ inline void Stop(bool unload = false) {
 inline std::optional<Publication> Published() {
   auto& state = internal::state;
   if (!TryAcquireSRWLockShared(&state.lock)) return {};
-  const Publication sample{state.reading, state.records, state.rejected};
+  const Publication sample{state.reading, state.records, state.rejected, state.target.carrier};
   const bool current = state.running && sample.reading.requested && state.target.hwnd != 0
       && GetTickCount64() - state.heartbeat < internal::LEASE_MS;
   ReleaseSRWLockShared(&state.lock);
-  return current ? std::optional<Publication>(sample) : std::nullopt;
+  if (!current || sample.carrier != CarrierOutput::Current()) return {};
+  return sample;
 }
 
 inline Reading Observe(const Target& target) {
@@ -308,7 +341,8 @@ inline Reading Observe(const Target& target) {
   thread_local Target previous_target;
   thread_local Reading previous;
   thread_local uint64_t read_at = 0, read_revision = 0;
-  if (target.hwnd == 0) return {};
+  if (target.hwnd == 0 || (target.carrier.output_pid
+      && (!target.carrier.display_epoch || target.carrier.output_window != target.hwnd))) return {};
   if (!TryAcquireSRWLockExclusive(&state.lock)) {
     return target == previous_target && read_revision == state.target_revision.load(std::memory_order_relaxed)
         && GetTickCount64() - read_at <= 200 ? previous : Reading{};

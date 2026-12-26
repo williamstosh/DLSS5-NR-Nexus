@@ -34,7 +34,8 @@ $taskOldBrand = '(?i)\b(?:RenoDX[ _-]*DLSS[ _-]*5(?:[ _-]*Generic)?|DLSS[ _-]*5[
 # Old algorithm labels (for example Slew v6.1.2) and dependency paths are technical history.
 $taskOldVersion = '(?i)\b(?:v?8\.5\.0(?:-[0-9A-Za-z.-]+)?|v[0-9]+\.[0-9]+\.[0-9]+-(?:rc|dev|alpha|beta)[0-9A-Za-z.-]*)\b'
 # Existing loader, trace/report paths, schema and HTTP agent are compatibility contracts.
-$taskCompatibility = '(?i)renodx-dlss5(?=\.addon(?:32|64)\b|-crash\b|-debug\b|-edittrace\b|-normtrace\b|-report\b|\.workset\b|/|-$)'
+# The installer also matches the exact loader names in regular expressions.
+$taskCompatibility = '(?i)renodx-dlss5(?=(?:-bridge)?\\?\.addon(?:32|64)\b|-crash\b|-debug\b|-edittrace\b|-normtrace\b|-report\b|\.workset\b|/|-$)'
 $taskErrors = @()
 foreach ($taskFile in $taskFiles) {
     $taskFullPath = Join-Path $taskRoot $taskFile

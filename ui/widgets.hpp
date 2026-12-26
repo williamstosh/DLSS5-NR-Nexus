@@ -23,6 +23,8 @@
 #include <cstdint>
 #include <cmath>
 #include <cstdio>
+#include <format>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -239,7 +241,29 @@ struct StatusSummaryFields {
   const char* gpu_tip = "Recent valid NR GPU time. Shows — when no measurement is available.";
   bool gpu_reference = false;
   std::string low, pacing, pcl, base, p95, algorithm;
+  uint32_t source_pid = 0;
+  uint32_t output_pid = 0;
+  struct HardwareSamples {
+    std::optional<double> fps;
+    uint32_t base = 0, generated = 0, repeated = 0, unknown = 0;
+  } hardware;
 };
+
+inline std::string FpsTooltip(const StatusSummaryFields& fields) {
+  std::string text = Tr(fields.fps_tip);
+  const auto& samples = fields.hardware;
+  if (samples.fps || samples.base || samples.generated || samples.repeated || samples.unknown) {
+    text += std::format("\n{}  {}\n{}\n{} / {} / {} / {}", Tr("Hardware-timed FPS"),
+        samples.fps ? std::format("{:.1f}", *samples.fps) : "—",
+        Tr("Hardware samples (base / generated / repeated / unknown)"),
+        samples.base, samples.generated, samples.repeated, samples.unknown);
+  }
+  if (fields.source_pid && fields.output_pid) {
+    text += std::format("\n{}  {}\n{}  {}\n{}", Tr("Game PID"), fields.source_pid,
+        Tr("Display PID"), fields.output_pid, Tr("PCL requires a matching input event from the game."));
+  }
+  return text;
+}
 
 // Reserve representative widths instead of measuring live values, so the
 // three metric groups stay in place as their readings change.
@@ -278,7 +302,7 @@ inline SummaryMetricGeometry MeasureSummaryMetrics() {
       ImGui::CalcTextSize("NVIDIA VFG").x, ImGui::CalcTextSize("AMD FSR FG").x,
       ImGui::CalcTextSize(Tr("Native DLSS-G")).x, ImGui::CalcTextSize(Tr("Native XeSS-FG")).x,
       ImGui::CalcTextSize(Tr("Native FSR 3.0")).x, ImGui::CalcTextSize(Tr("Native FSR 3.1")).x});
-  return {{(std::max)({pair("FPS", "9999"), pair("1%L", "9999"), pair("Base", "9999")}),
+  return {{(std::max)({pair("FPS", "9999"), pair("OS FPS", "9999"), pair("1%L", "9999"), pair("Base", "9999")}),
       (std::max)({pair("PCL", "999.9ms"), pair("NR", "999.9ms"), pair("DFT", "999.9ms")}),
       (std::max)({fg, algorithm, (std::min)(pacing, font * 8.f)})},
       font * 1.15f, inner};
@@ -437,10 +461,17 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
     }
     ImGui::PopStyleColor();
     ImGui::EndGroup();
-    if (tip) ItemTooltip("%s", Tr(tip));
-    else if (measured > space) ItemTooltip("%s", display);
+    if (col == 0 && row == 0) {
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ItemTooltip("%s", FpsTooltip(fields).c_str());
+      }
+    } else if (tip) {
+      ItemTooltip("%s", Tr(tip));
+    } else if (measured > space) {
+      ItemTooltip("%s", display);
+    }
   };
-  cell(0, 0, "FPS", fields.fps, fields.fps_tip);
+  cell(0, 0, std::string_view(fields.fps_label) == "OS FPS" ? "OS FPS" : "FPS", fields.fps, fields.fps_tip);
   cell(0, 1, "1%L", fields.low, "1% LOW");
   cell(0, 2, "Base", fields.base);
   cell(1, 0, "PCL", fields.pcl);
@@ -449,6 +480,8 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
   const auto& fg = fields.fg;
   if (fg.size() > 1 && fg.back() == 'x' && fg.front() >= '0' && fg.front() <= '9') {
     cell(2, 0, "FG", fg.substr(0, fg.size() - 1) + "×", fields.fg_tip.c_str());
+  } else if (fg == Tr("Pending confirmation")) {
+    cell(2, 0, "FG", Tr("Pending"), fields.fg_tip.c_str());
   } else {
     cell(2, 0, "FG", fg, fields.fg_tip.c_str());
   }

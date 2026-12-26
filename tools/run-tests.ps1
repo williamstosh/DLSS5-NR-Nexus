@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('all','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','driver-limiter-policy','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')]
+    [ValidateSet('all','cross-api-bridge','cross-api-color','cross-api-sr','cross-api-depth','cross-api-fullscreen','cross-api-borderless','cross-api-vk-fullscreen','cross-api-wgl-fullscreen','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','driver-limiter-policy','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -14,8 +14,9 @@ param(
     [string]$PythonExecutable,
     [ValidateSet('Auto','Quick','Full','None')][string]$UiPreview = 'Auto',
     [ValidateSet('Auto','Off','On')][string]$DevControlMode = 'Auto',
-    [ValidateSet('inline-restore-roi','control-mask','control-mask-safety','control-mask-safety-hardware','control-mask-capture','control-mask-native-ngx','control-mask-native-ngx-toggle','control-mask-native-ngx-toggle-rgb','control-mask-native-ngx-cost','control-mask-native-ngx-motion','control-mask-native-ngx-resize','nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter','control-mask-native-ngx-fg','temporal-guides-native','sr-runtime-dx12','video-sr','sdr-hdr','video-runtime-dx12','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff','gpu-pass-diagnostics','native-required-menu','native-owner-idle','native-options-resume','native-options-delayed','native-reflex-shared-sleep','native-guide-contract','present-guide-models','late-bridge-ownership','core-parameter-family','xefg-present-handoff','xefg-ordinary-receipt-first-signal','adaptive-fg-service','adaptive-inline','adaptive-resource-strategy','adaptive-resource-strategy-native','adaptive-status','lifecycle-log-routing','output-framerate-registration','output-framerate-sdk','vulkan-recorded-use-contract','native-present-decision','native-renderer-source','native-mfg-ordering','private-streamline-retirement','trace-metadata','stage-chain','stage-resolution','foveated-stage-resolution','foveated-stage-hdr-relative','foveated-stage-hdr-scrgb','foveated-stage-hdr10','stage-resolution-hardware','same-stage-resolution','same-stage-resolution-hardware','render-stage-resolution','render-stage-resolution-hardware','present-stage-resolution','present-stage-resolution-hardware','hdr-brightness-protection','hdr-brightness-protection-hardware','native-prefg-resolution','native-prefg-resolution-hardware','native-frame-identity','same-stage-model-pair','same-stage-mixed-pair','source-lifecycle','feature-switch','feature-switch-hardware','f5-mixed','present-chain','present-chain-hardware','present-chain-scrgb','present-chain-hdr10','native-full','native-full-hardware','nr-edit-reuse-contracts','nr-edit-reuse-contracts-public','nr-edit-reuse-render-contracts','look-chain-exit','look-chain-exit-replay','look-chain-replay-capture','nr-edit-reuse-present-contracts','nr-edit-reuse-present-diagnostic','nr-edit-reuse-present-native','nr-edit-reuse-xefg-contracts','nr-edit-reuse-native-contracts','foveated-native-prefg','foveated-xefg-prefg','foveated-xefg-prefg-hdr10','native-frame-source','nr-fg-output-marker','fg-consumer-capture','xefg-present-probe','dlss-mfg-phase-probe','foveated-nr-native','foveated-nr-roi-native','foveated-nr-budget-native','foveated-nr-budget-paired-native','foveated-nr-global-coexist-native','foveated-nr-host-cost-native','foveated-nr-host-cost-v6-relative-native')]
+    [ValidateSet('inline-restore-roi','control-mask','control-mask-safety','control-mask-safety-hardware','control-mask-capture','control-mask-native-ngx','control-mask-native-ngx-toggle','control-mask-native-ngx-toggle-rgb','control-mask-native-ngx-cost','nr-evaluate-cadence','control-mask-native-ngx-motion','control-mask-native-ngx-resize','nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter','control-mask-native-ngx-fg','temporal-guides-native','sr-runtime-dx12','video-sr','sdr-hdr','video-runtime-dx12','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff','gpu-pass-diagnostics','native-required-menu','native-owner-idle','native-options-resume','native-options-delayed','native-reflex-shared-sleep','native-guide-contract','present-guide-models','late-bridge-ownership','core-parameter-family','xefg-present-handoff','xefg-ordinary-receipt-first-signal','adaptive-fg-service','adaptive-inline','adaptive-resource-strategy','adaptive-resource-strategy-native','adaptive-status','lifecycle-log-routing','output-framerate-registration','output-framerate-sdk','vulkan-recorded-use-contract','native-present-decision','native-renderer-source','native-mfg-ordering','private-streamline-retirement','trace-metadata','stage-chain','stage-resolution','foveated-stage-resolution','foveated-stage-hdr-relative','foveated-stage-hdr-scrgb','foveated-stage-hdr10','stage-resolution-hardware','same-stage-resolution','same-stage-resolution-hardware','render-stage-resolution','render-stage-resolution-hardware','present-stage-resolution','present-stage-resolution-hardware','hdr-brightness-protection','hdr-brightness-protection-hardware','native-prefg-resolution','native-prefg-resolution-hardware','native-frame-identity','same-stage-model-pair','same-stage-mixed-pair','source-lifecycle','feature-switch','feature-switch-hardware','f5-mixed','present-chain','present-chain-hardware','present-chain-scrgb','present-chain-hdr10','native-full','native-full-hardware','nr-edit-reuse-contracts','nr-edit-reuse-contracts-public','nr-edit-reuse-render-contracts','look-chain-exit','look-chain-exit-replay','look-chain-replay-capture','nr-edit-reuse-present-contracts','nr-edit-reuse-present-diagnostic','nr-edit-reuse-present-native','nr-edit-reuse-xefg-contracts','nr-edit-reuse-native-contracts','foveated-native-prefg','foveated-xefg-prefg','foveated-xefg-prefg-hdr10','native-frame-source','nr-fg-output-marker','fg-consumer-capture','xefg-present-probe','dlss-mfg-phase-probe','foveated-nr-native','foveated-nr-roi-native','foveated-nr-budget-native','foveated-nr-budget-paired-native','foveated-nr-global-coexist-native','foveated-nr-host-cost-native','foveated-nr-host-cost-v6-relative-native')]
     [string[]]$NativeCase = @(),
+    [ValidateSet('45','60')][string]$NativeNrCadenceHz = '60',
     [string]$LookChainReplayInput,
     [string]$LookChainReplayRois,
     [ValidateSet('Images','Timing')][string]$LookChainReplayMode = 'Images',
@@ -94,6 +95,14 @@ $sources = [ordered]@{
     'temporal-media'='temporal_media_tests'
     'temporal-opti-ffx'='temporal_opti_ffx_contract_tests'
     'temporal-ffx-vulkan'='temporal_ffx_vulkan_limit_tests'
+    'cross-api-bridge'='parity'
+    'cross-api-color'='color'
+    'cross-api-sr'='sr'
+    'cross-api-depth'='depth_delivery'
+    'cross-api-fullscreen'='lifecycle'
+    'cross-api-borderless'='source_borderless'
+    'cross-api-vk-fullscreen'='vk_fullscreen'
+    'cross-api-wgl-fullscreen'='wgl_fullscreen'
     'sr-policy'='sr_policy_tests'
     'sr-driver'='sr_driver_tests'
     'sr-provider-resolution'='sr_provider_resolution_tests'
@@ -108,7 +117,8 @@ $sources = [ordered]@{
 }
 $executionPolicySuites = @('edit-reuse-policy','present-frame-policy','capability-policy')
 $dependencyCheckedSuites = $executionPolicySuites + @('adaptive-resolution')
-$macroSuites = @('fg-native','look-motion-ring','bridge-motion','dx11-present-native','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')
+$crossApiSuites = @($sources.Keys -clike 'cross-api-*')
+$macroSuites = $crossApiSuites + @('fg-native','look-motion-ring','bridge-motion','dx11-present-native','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')
 $isAllRequest = $Suite.Count -eq 1 -and $Suite[0] -ceq 'all'
 if ($Suite -contains 'all') {
     $Suite = @($sources.Keys | Where-Object { $_ -notin @('vulkan-look-accumulation','dx11-present-native') -or $Suite -contains $_ })
@@ -127,6 +137,12 @@ if ($BuildOnly -and @($Suite | Where-Object { $_ -in @('config','constants','lif
     throw '-BuildOnly requires explicitly selecting native/policy/scope/fg-xefg/fg-native/bridge-motion suites.'
 }
 if ($NativeCase.Count -and $Suite -notcontains 'fg-native') { throw '-NativeCase requires -Suite fg-native (or all).' }
+if ($PSBoundParameters.ContainsKey('NativeNrCadenceHz') -and $NativeCase -notcontains 'nr-evaluate-cadence') {
+    throw '-NativeNrCadenceHz requires -NativeCase nr-evaluate-cadence.'
+}
+if ($SoftwareOnly -and $NativeCase -contains 'nr-evaluate-cadence') {
+    throw 'NR Evaluate cadence requires a hardware D3D12 device.'
+}
 $renderEditCache = $env:NR_NEXUS_TEST_NR_CACHE_ROUTE -ceq 'render' -and $NativeCase -contains 'nr-edit-reuse-cache'
 $presentEditNative = $NativeCase -contains 'nr-edit-reuse-present-native'
 if ($presentEditNative -and $SoftwareOnly) { throw 'Native NGX Present x2 requires a hardware D3D12 device.' }
@@ -249,6 +265,7 @@ if ($SoftwareOnly -and @($BridgeCase | Where-Object { $_ -in @('adaptive-hardwar
     throw 'Explicit Bridge hardware cases conflict with -SoftwareOnly; no hardware or WARP fallback is permitted.'
 }
 $nativeNgxCases = @('control-mask-native-ngx','control-mask-native-ngx-toggle','control-mask-native-ngx-toggle-rgb',
+    'nr-evaluate-cadence',
     'control-mask-native-ngx-cost','control-mask-native-ngx-motion','control-mask-native-ngx-resize','control-mask-native-ngx-fg','temporal-guides-native','sr-runtime-dx12','bridge-xefg-private-provider','bridge-xefg-original-warm','original-proxy-warm','present-original-handoff',
     'look-chain-exit-replay','nr-edit-reuse-history','nr-edit-reuse-cache','nr-edit-reuse-cost','nr-edit-reuse-jitter','nr-edit-reuse-present-native',
     'adaptive-resource-strategy-native','foveated-nr-native','foveated-nr-roi-native','foveated-nr-budget-native','foveated-nr-budget-paired-native','foveated-nr-global-coexist-native','foveated-nr-host-cost-native','foveated-nr-host-cost-v6-relative-native')
@@ -324,7 +341,7 @@ if ($ResumeSoftwareAll) {
 $vulkanGpuSuites = @('vulkan-control-mask','vulkan-look-accumulation')
 # The FFX and FSR 2 fixtures share dispatch code across APIs. The Vulkan
 # provider fixtures use mock resources and run under -SoftwareOnly.
-$vulkanHeaderSuites = @('temporal-ffx-vulkan','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-xess-vk')
+$vulkanHeaderSuites = @('cross-api-bridge','cross-api-color','cross-api-fullscreen','cross-api-vk-fullscreen','temporal-ffx-vulkan','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-xess-vk')
 if (@($Suite | Where-Object { $_ -in $productionHeaderSuites -or $_ -in $vulkanGpuSuites -or $_ -in $vulkanHeaderSuites }).Count -gt 0) {
     if (-not $PSBoundParameters.ContainsKey('VulkanIncludeDirectory') -and -not $env:VULKAN_SDK) {
         $VulkanIncludeDirectory = & (Join-Path $PSScriptRoot 'setup-vulkan-headers.ps1')
@@ -411,6 +428,9 @@ foreach ($item in $Suite) {
         & (Join-Path $testRoot 'run-branding-check-tests.ps1') -OutputDirectory $directory
     }
     $name = $sources[$item]
+    # The standalone cross-API fixtures resolve production headers relative to their source file.
+    $sourceFile = if ($item -in $crossApiSuites) { Join-Path $SourceRoot "tests/cross_api/$name.cpp" }
+        else { Join-Path $testRoot "$name.cpp" }
     $exe = Join-Path $directory "$name.exe"
     $arguments = $common + @($includes | ForEach-Object { "/I$_" })
     $explicitMode = $DevControlMode -ne 'Auto' -and $item -in $macroSuites
@@ -424,8 +444,28 @@ foreach ($item in $Suite) {
         $arguments += "/I$HostRoot/external/reshade/include"
     }
     $link = $libraries
-    if ($item -in @('temporal-ffx-vulkan','sr-policy','sr-driver')) { $link = @() }
-    if ($item -eq 'sr-policy') { $arguments += "/I$HostRoot/external/DLSS/include" }
+    if ($item -in @('cross-api-color','cross-api-sr','temporal-ffx-vulkan','sr-policy','sr-driver')) { $link = @() }
+    if ($item -in @('sr-policy','cross-api-sr')) { $arguments += "/I$HostRoot/external/DLSS/include" }
+    if ($item -in @('cross-api-bridge','cross-api-color')) { $arguments += "/I$HostRoot/external/reshade/include" }
+    if ($item -eq 'cross-api-bridge') {
+        $arguments += '/DNR_NEXUS_CARRIER_HOST'
+        $link = @('d3d11.lib','d3d12.lib','dxgi.lib','dxguid.lib','opengl32.lib','gdi32.lib','user32.lib')
+    }
+    if ($item -in @('cross-api-fullscreen','cross-api-borderless','cross-api-vk-fullscreen','cross-api-wgl-fullscreen')) {
+        $arguments += @('/permissive-','/WX','/DNDEBUG','/Zc:__cplusplus','/DUNICODE','/D_UNICODE')
+        $link = @('user32.lib')
+        if ($item -in 'cross-api-fullscreen','cross-api-vk-fullscreen') {
+            $arguments += @('/external:W0', "/external:I$SourceRoot/tests", "/external:I$HostRoot/external/reshade/include")
+        }
+        if ($item -eq 'cross-api-fullscreen') {
+            # The frontend is compiled into the lifecycle double. Do not load graphics drivers at startup.
+            . (Join-Path $PSScriptRoot 'reshade-package/dx9-headers.ps1')
+            $arguments += @("/external:I$(Resolve-BridgeD3D9Headers -Root $SourceRoot)",
+                            "/external:I$HostRoot/src", "/I$ShaderIncludeDirectory")
+            $link += @('gdi32.lib','opengl32.lib','d3d11.lib','d3d12.lib','dxgi.lib','version.lib','delayimp.lib',
+                '/DELAYLOAD:opengl32.dll','/DELAYLOAD:d3d11.dll','/DELAYLOAD:d3d12.dll','/DELAYLOAD:dxgi.dll')
+        }
+    }
     if ($item -in @('sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')) {
         $arguments += @('/DWIN32=1', "/I$HostRoot/external/gtl/include")
         $link += 'user32.lib'
@@ -525,7 +565,7 @@ foreach ($item in $Suite) {
     if ($explicitMode -and $DevControlMode -eq 'On') { $arguments += '/DNR_NEXUS_DEV_CONTROL' }
     if ($explicitMode -and $DevControlMode -eq 'Off') { $arguments += '/UNR_NEXUS_DEV_CONTROL' }
     if ($item -eq 'branding') { $arguments += '/DRENODX_DLSS5_DEBUG' }
-    $arguments += @((Join-Path $testRoot "$name.cpp"), "/Fo$directory/$name.obj", "/Fe$exe",
+    $arguments += @($sourceFile, "/Fo$directory/$name.obj", "/Fe$exe",
         '/sourceDependencies', "$directory/dependencies.json", '/link', '/OPT:REF', '/OPT:ICF') + $link
     $arguments | ConvertTo-Json | Set-Content -LiteralPath "$directory/arguments.json" -Encoding utf8
     Register-TestCompilerOutput $directory -ObjectPath @(Join-Path $directory "$name.obj") -ExecutablePath $exe
@@ -533,7 +573,7 @@ foreach ($item in $Suite) {
     if ($LASTEXITCODE -ne 0) { throw "Compile/link failed: $item; see $directory/compile.log" }
     if ($explicitMode) { $executableHash = (Get-FileHash -LiteralPath $exe).Hash }
     $dependencyFile = Join-Path $directory 'dependencies.json'
-    $inputPaths = @((Join-Path $testRoot "$name.cpp"), $PSCommandPath)
+    $inputPaths = @($sourceFile, $PSCommandPath)
     if ($item -in @('standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12')) { $inputPaths += $vfgFfxLibraries }
     if ($item -eq 'foveated-nr' -or ($item -eq 'fg-native' -and $foveatedNrNative)) {
         $inputPaths += @('shaders/foveated_nr_probe.hlsl','shaders/foveated_nr_math.hlsli') | ForEach-Object { Join-Path $SourceRoot $_ }
@@ -609,7 +649,7 @@ foreach ($item in $Suite) {
     if ($explicitMode) {
         $inputPaths += @((Join-Path $repositoryRoot 'host/lock.json'), (Join-Path $repositoryRoot 'host/tools.lock.json'),
             (Join-Path $PSScriptRoot 'check-release-experiment-parity.ps1'), (Join-Path $testRoot 'test-support.ps1'))
-        if ($item -notin @('adaptive-resolution','temporal-guides','temporal-ffx-vulkan','sr-policy','sr-driver')) { $inputPaths += $DetoursLibrary }
+        if ($item -notin $crossApiSuites -and $item -notin @('adaptive-resolution','temporal-guides','temporal-ffx-vulkan','sr-policy','sr-driver')) { $inputPaths += $DetoursLibrary }
     }
     if ($item -in $dependencyCheckedSuites) {
         $policyChecker = Join-Path $PSScriptRoot 'check-execution-policy-dependencies.ps1'
@@ -761,7 +801,9 @@ foreach ($item in $Suite) {
                             @{ path=$_; sha256=(Get-FileHash -LiteralPath $_).Hash }
                         } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $directory 'native-ngx-runtime-inputs.json') -Encoding utf8
                         $nativeArgument = "--$case"
-                        if ($case -in @('foveated-nr-native','foveated-nr-roi-native','foveated-nr-budget-native','foveated-nr-budget-paired-native','foveated-nr-global-coexist-native','foveated-nr-host-cost-native','foveated-nr-host-cost-v6-relative-native')) {
+                        if ($case -eq 'nr-evaluate-cadence') {
+                            Invoke-TestProcess $exe $directory $case @($nativeArgument, ('"' + $NativeNgxProjectIdPath + '"'), $NativeNrCadenceHz) -TimeoutMilliseconds 90000
+                        } elseif ($case -in @('foveated-nr-native','foveated-nr-roi-native','foveated-nr-budget-native','foveated-nr-budget-paired-native','foveated-nr-global-coexist-native','foveated-nr-host-cost-native','foveated-nr-host-cost-v6-relative-native')) {
                             $shaderPath = Join-Path $SourceRoot 'shaders/foveated_nr_probe.hlsl'
                             Invoke-TestProcess $exe $directory $case @($nativeArgument, ('"' + $NativeNgxProjectIdPath + '"'), ('"' + $shaderPath + '"')) -TimeoutMilliseconds 90000
                         } elseif ($case -eq 'present-original-handoff') {

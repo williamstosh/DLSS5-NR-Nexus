@@ -26,6 +26,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <windows.h>
 
 #include <utils/hash.hpp>
 
@@ -2939,6 +2940,15 @@ inline std::vector<ID3D12Resource*> native_runtime_masks;
 inline std::vector<NVSDK_NGX_Result> native_runtime_results;
 inline std::vector<int> native_runtime_resets;
 inline bool native_cost_observe = false;
+struct NativeCadenceFrame {
+  const NVSDK_NGX_Handle* handle = nullptr;
+  LARGE_INTEGER begin{}, end{};
+  uint64_t thread_100ns = 0, thread_cycles = 0;
+  uint64_t fence = 0;
+  uint32_t result = 0;
+  int reset = -1;
+};
+inline thread_local std::optional<NativeCadenceFrame> native_cadence_frame;
 inline Gpu* native_motion_gpu = nullptr;
 inline const d3d12_test::TextureTransfer* native_motion_sr_readback = nullptr;
 inline const d3d12_test::TextureTransfer* native_motion_proxy_readback = nullptr;
@@ -3376,7 +3386,8 @@ NVSDK_NGX_Result NVSDK_CONV ObserveNativeRuntimeEvaluate(
   const bool timed = native_cost_queries != nullptr && command_list == native_cost_list;
   const bool timed_evaluate = timed && (native_runtime_masks.size() == 1
       || (native_resize_ready && native_runtime_masks.size() == 2));
-  const UINT evaluate_interval = native_cost_interval + static_cast<UINT>(native_runtime_masks.size());
+  const UINT evaluate_interval = native_cost_interval
+      + (native_cadence_frame ? 0u : static_cast<UINT>(native_runtime_masks.size()));
   if (timed_evaluate) {
     native_cost_queries->Begin(command_list, evaluate_interval);
   }
@@ -3529,9 +3540,40 @@ NVSDK_NGX_Result NVSDK_CONV ObserveNativeRuntimeEvaluate(
   if (native_history_queries != nullptr) {
     native_history_queries->Begin(command_list, native_history_interval + 1);
   }
+  const auto thread_time = [] {
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    Check(GetThreadTimes(GetCurrentThread(), &creation, &exit, &kernel, &user) != FALSE,
+          "NR cadence caller thread CPU time");
+    return std::bit_cast<uint64_t>(kernel) + std::bit_cast<uint64_t>(user);
+  };
+  if (native_cadence_frame) {
+    auto& sample = *native_cadence_frame;
+    Check(timed_evaluate && sample.handle == nullptr && handle != nullptr,
+          "NR cadence observes exactly one timed Core call on the fixture list");
+    for (const auto* key : {"DLSSNR.Color", "DLSSNR.Output"}) {
+      auto* resource = addon::GetD3D12Resource(parameters, key);
+      Check(resource != nullptr && resource->GetDesc().Width == 1920 && resource->GetDesc().Height == 1080,
+            "NR cadence binds full 1080p input and output resources");
+    }
+    sample.handle = handle;
+    sample.reset = addon::GetInt(parameters, "DLSSNR.Reset", -1);
+    sample.thread_100ns = thread_time();
+    Check(QueryThreadCycleTime(GetCurrentThread(), &sample.thread_cycles) && QueryPerformanceCounter(&sample.begin),
+          "NR cadence start counters");
+  }
   const auto start = std::chrono::steady_clock::now();
   const NVSDK_NGX_Result result = native_runtime_evaluate(command_list, handle, parameters, progress);
   const double evaluate_cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  if (native_cadence_frame) {
+    auto& sample = *native_cadence_frame;
+    ULONG64 cycles = 0;
+    Check(QueryPerformanceCounter(&sample.end) && QueryThreadCycleTime(GetCurrentThread(), &cycles)
+              && sample.end.QuadPart >= sample.begin.QuadPart && cycles >= sample.thread_cycles,
+          "NR cadence end counters");
+    sample.thread_cycles = cycles - sample.thread_cycles;
+    sample.thread_100ns = thread_time() - sample.thread_100ns;
+    sample.result = static_cast<uint32_t>(result);
+  }
 #if defined(NR_NEXUS_TEST_COLD_CPU_TRACE)
   sdk_trace.End();
 #endif
@@ -3572,7 +3614,17 @@ NVSDK_NGX_Result NVSDK_CONV ObserveNativeRuntimeEvaluate(
 int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
                  uint32_t mask_mode = addon::kControlMaskDepthFar, bool cost = false,
                  bool motion_test = false, bool resize_test = false, bool history_test = false,
-                 bool cache_test = false, bool jitter_test = false, bool cache_cost = false) {
+                 bool cache_test = false, bool jitter_test = false, bool cache_cost = false, uint32_t cadence_hz = 0) {
+  const bool cadence = cadence_hz != 0;
+  const auto stop_cadence = [&] {
+    if (!cadence) return;
+    native_cadence_frame.reset();
+    native_cost_queries = nullptr;
+    native_cost_list = nullptr;
+    native_cost_observe = false;
+    suppress_control_mask_cost_logs = false;
+    addon::ngx_slot_real[0].evaluate = nullptr;
+  };
   const auto* preparation_cost_mode = (resize_test ? std::getenv("NR_NEXUS_TEST_RESIZE_PREPARATION_COST") : nullptr);
   const bool preparation_cost = preparation_cost_mode != nullptr;
   const bool on_demand_cost = preparation_cost && std::strcmp(preparation_cost_mode, "on-demand") == 0;
@@ -3784,7 +3836,7 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     Check(cache_route == "inline" || cache_route == "xefg-record" || cache_route == "render",
           "known NR cache recording route");
     const bool render_cache_test = cache_route == "render";
-    const auto* probe_queue = (cost ? std::getenv("NR_NEXUS_TEST_NR_COST_QUEUE") : nullptr);
+    const auto* probe_queue = (cost && !cadence ? std::getenv("NR_NEXUS_TEST_NR_COST_QUEUE") : nullptr);
     const std::string_view probe = (probe_queue != nullptr ? probe_queue : "");
     const bool final_present_handoff = probe == "final-present-compute-handoff";
     const bool present_handoff = probe == "present-compute-handoff" || final_present_handoff;
@@ -3803,14 +3855,14 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     // Resize reuses public SDK initialization and the real SR owner, without
     // running the independent paired ControlMask motion experiment.
     motion_test = motion_test || resize_test || sequence_test || jitter_test;
-    if (resize_test || sequence_test || jitter_test) {
+    if (resize_test || sequence_test || jitter_test || cadence) {
       // This headless fixture has no Present stream. Disable the production
       // game-exit heuristic so its normal submission-proven retirement runs.
       addon::shutdown_quiesce_enabled = false;
     }
     const bool single_stage = hot_toggle || cost || motion_test;
     const char* cost_mode_environment = std::getenv("NR_NEXUS_TEST_CONTROL_MASK_COST_MODE");
-    const std::string cost_mode = (cost_mode_environment != nullptr ? cost_mode_environment : "depthfar");
+    const std::string cost_mode = (cadence ? "off" : (cost_mode_environment != nullptr ? cost_mode_environment : "depthfar"));
     if (cost) {
       Check(cost_mode == "off" || cost_mode == "rgb" || cost_mode == "depthfar",
             "cost mode must be off, rgb or depthfar");
@@ -3826,20 +3878,22 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     addon::addon_module = GetModuleHandleW(nullptr);
     Gpu gpu(true, 8, 8, &D3D12CreateDevice,
             (on_compute_queue ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT));
-    const UINT width = (cost || cache_cost || preparation_cost ? 3840 : (resize_test ? 1920 : 960));
-    const UINT height = (cost || cache_cost || preparation_cost ? 2160 : (resize_test ? 1080 : 540));
+    const bool use_4k = (cost && !cadence) || cache_cost || preparation_cost;
+    const UINT width = (use_4k ? 3840 : (resize_test || cadence ? 1920 : 960));
+    const UINT height = (use_4k ? 2160 : (resize_test || cadence ? 1080 : 540));
     const UINT render_width = (cache_cost || preparation_cost ? 2560 : (motion_test ? (resize_test ? 1280 : 640) : width));
     const UINT render_height = (cache_cost || preparation_cost ? 1440 : (motion_test ? (resize_test ? 720 : 360) : height));
     Check(addon::InstallQueueCompletionHooks(gpu.queue.Get()), "native ControlMask queue completion hooks");
     Check(addon::InstallCommandListStateHooks(gpu.list.Get()), "native ControlMask command-list hooks");
     Check(addon::EnsureControlMaskPipeline(gpu.device.Get()), "native ControlMask production pipeline");
 
-    auto color = gpu.Texture(render_width, render_height, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const DXGI_FORMAT source_format = (cadence ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT);
+    auto color = gpu.Texture(render_width, render_height, source_format);
     auto depth = gpu.Texture(render_width, render_height, DXGI_FORMAT_R32_FLOAT);
     auto motion = gpu.Texture(render_width, render_height, DXGI_FORMAT_R16G16_FLOAT);
     D3D12_RESOURCE_DESC output_desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         .Width = width, .Height = height, .DepthOrArraySize = 1, .MipLevels = 1,
-        .Format = DXGI_FORMAT_R16G16B16A16_FLOAT, .SampleDesc = {1, 0},
+        .Format = source_format, .SampleDesc = {1, 0},
         .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
     const D3D12_HEAP_PROPERTIES default_heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
     ComPtr<ID3D12Resource> output;
@@ -3878,8 +3932,16 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     auto depth_transfer = gpu.CreateTextureTransfer(depth.Get());
     auto motion_transfer = gpu.CreateTextureTransfer(motion.Get());
     gpu.Transition(color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-    gpu.UploadTexture(color.Get(), color_transfer, reinterpret_cast<const uint8_t*>(color_data.data()),
-                      color_data.size() * sizeof(uint16_t), render_width * 8);
+    if (cadence) {
+      std::vector<uint8_t> sdr(color_data.size());
+      std::ranges::transform(color_data, sdr.begin(), [](uint16_t channel) {
+        return static_cast<uint8_t>(std::lround(DirectX::PackedVector::XMConvertHalfToFloat(channel) * 255.f));
+      });
+      gpu.UploadTexture(color.Get(), color_transfer, sdr.data(), sdr.size(), render_width * 4);
+    } else {
+      gpu.UploadTexture(color.Get(), color_transfer, reinterpret_cast<const uint8_t*>(color_data.data()),
+                        color_data.size() * sizeof(uint16_t), render_width * 8);
+    }
     gpu.Transition(color.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     gpu.Transition(depth.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -3942,6 +4004,12 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     addon::PrimeNgxLoaderSymbols(gpu.device.Get());
     Check(addon::NgxLoaderView().core_ready,
           "production loader observes the SDK-initialized public NGX Core");
+    // Core adoption validates the selected stage and pass count immediately.
+    // The player's default stage may be Present even for an Upscaled fixture.
+    addon::hook_point = (xefg_cache_test ? addon::kHookPresent
+        : (single_stage && !render_cache_test ? addon::kHookUpscaled : addon::kHookRender));
+    addon::stack_passes = (single_stage ? 1 : 2);
+    addon::pass_stage[0] = (xefg_cache_test ? 0u : 2u);
     {
       std::scoped_lock runtime_lock(addon::runtime_mutex);
       const bool borrow_host_core = single_stage && !motion_test && !present_queue_probe;
@@ -3979,10 +4047,6 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     }
     addon::enabled = !jitter_test;
     addon::hooks_enabled = true;
-    addon::hook_point = (xefg_cache_test ? addon::kHookPresent
-        : (single_stage && !render_cache_test ? addon::kHookUpscaled : addon::kHookRender));
-    addon::stack_passes = (single_stage ? 1 : 2);
-    addon::pass_stage[0] = (xefg_cache_test ? 0u : 2u);
     addon::configuration_generation.fetch_add(1);
     addon::nr_follow_input_res = false;
     addon::nr_resolution_scale = 1.f;
@@ -3993,7 +4057,7 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     addon::transfer_strength = 1.f;
     addon::color_strength = 1.f;
     addon::intensity = 1.f;
-    addon::preset = (single_stage ? 2u : 1u);
+    addon::preset = (single_stage && !cadence ? 2u : 1u);
     addon::codec_mode = 0u;
     const bool mask_enabled = !preparation_cost && !sequence_test && !jitter_test && (cost ? cost_mode != "off"
                                     : hot_toggle || std::getenv("NR_NEXUS_TEST_CONTROL_MASK_OFF") == nullptr);
@@ -4077,7 +4141,7 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     parameters.Set(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X, 0u);
     parameters.Set(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y, 0u);
     parameters.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
-        static_cast<uint32_t>(NVSDK_NGX_DLSS_Feature_Flags_MVLowRes));
+        static_cast<uint32_t>(cadence ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : NVSDK_NGX_DLSS_Feature_Flags_MVLowRes));
     parameters.Set(NVSDK_NGX_Parameter_MV_Scale_X, 1.f);
     parameters.Set(NVSDK_NGX_Parameter_MV_Scale_Y, 1.f);
     NVSDK_NGX_Handle* sr_handle = nullptr;
@@ -4419,6 +4483,18 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     nlohmann::json cost_report;
     nlohmann::json cost_prefix = nlohmann::json::array();
     constexpr uint32_t cost_prefix_frames = addon::kContractDebounceFrames + 8;
+    constexpr UINT CADENCE_SECONDS = 22;
+    const UINT cadence_count = cadence_hz * CADENCE_SECONDS + 1;
+    d3d12_test::TimestampQueries cadence_queries;
+    if (cadence) {
+      Check(cost && (cadence_hz == 60 || cadence_hz == 45), "supported native NR cadence");
+      parameters.Set(NVSDK_NGX_Parameter_FrameTimeDeltaInMsec, 1000.f / cadence_hz);
+      cadence_queries = d3d12_test::CreateTimestampQueries(gpu, cadence_count);
+      native_cost_interval = 0;
+      native_cost_list = gpu.list.Get();
+      native_cost_queries = &cadence_queries;
+      native_cadence_frame.emplace();
+    }
     bool production_chain_completed = false;
     uint32_t prefix_host_evaluates = 0;
     size_t prefix_nr_evaluates = 0;
@@ -4787,6 +4863,7 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
                   && native_runtime_masks[0] == addon::worksets.at({nr_owner, nr_workset_key, render_cache_test}).control_mask,
               "initial native frame binds and evaluates its production mask");
         production_chain_completed = true;
+        if (cadence) break;
         if (cost || (sequence_test && !render_cache_test)) continue;
         break;
       }
@@ -9118,7 +9195,130 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
       std::cout << "PASS motion dynamic pair frames=16 real_sr_evaluates=16 native_evaluates=16 moving_output_mae="
                 << moving_difference << " zero_prefix=reproduced stopped_mask=restored\n";
     }
-    if (cost) {
+    if (cadence) {
+      // The first real call, including the production Reset, is interval zero.
+      // Non-evaluating debounce opportunities never advance the query index.
+      const auto& initial = addon::features.at(owner).slots[0];
+      const auto generation = initial.configuration_generation;
+      const auto flags = initial.nr_create_flags;
+      const auto requested = initial.nr_preset;
+      const auto workset_id = addon::worksets.at({owner, output.Get(), false}).id;
+      Check(prefix_nr_evaluates == 1 && native_cadence_frame->handle == initial.handle
+                && initial.handle != nullptr && initial.via_core && !initial.failed && requested == 1
+                && initial.nr_hdr_mode == 0 && flags == NVSDK_NGX_DLSS_Feature_Flags_DepthInverted
+                && native_cadence_frame->reset == 1 && native_runtime_masks.at(0) == nullptr,
+            "NR cadence starts with one SDR A request and a real first reset");
+      LARGE_INTEGER frequency{};
+      Check(QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0, "NR cadence QPC frequency");
+      std::vector<NativeCadenceFrame> frames;
+      frames.reserve(cadence_count);
+      native_cadence_frame->fence = gpu.serial;
+      frames.push_back(*native_cadence_frame);
+      const auto period = std::chrono::nanoseconds(1'000'000'000 / cadence_hz);
+      auto deadline = std::chrono::steady_clock::now();
+      const auto limit = deadline + std::chrono::seconds(CADENCE_SECONDS + 8);
+      uint32_t busy = 0;
+      suppressed_control_mask_cost_logs = 0;
+      suppress_control_mask_cost_logs = true;
+      while (frames.size() < cadence_count) {
+        deadline = (std::max)(deadline + period, std::chrono::steady_clock::now());
+        Check(deadline < limit, "NR cadence exceeded the bounded steady window");
+        std::this_thread::sleep_until(deadline);
+        if (gpu.submission_pending) {
+          const auto completed = gpu.fence->GetCompletedValue();
+          Check(completed != UINT64_MAX, "NR cadence device removed");
+          if (completed < gpu.serial) {
+            ++busy;
+            continue;
+          }
+          // Queue and list hooks own the execution receipt and recording reset.
+          // Reuse the single allocator only when its actual fence is complete.
+          gpu.submission_pending = false;
+          Check(SUCCEEDED(gpu.allocator->Reset()) && SUCCEEDED(gpu.list->Reset(gpu.allocator.Get(), nullptr)),
+                "NR cadence completed list reset");
+          renodx::addons::dlss5::submission::PruneCompletedGenerations();
+          gpu.retained_resources.clear();
+        }
+        native_runtime_masks.clear();
+        native_runtime_results.clear();
+        native_runtime_resets.clear();
+        native_cadence_frame.emplace();
+        native_cost_interval = static_cast<UINT>(frames.size());
+        restore_cost_inputs();
+        parameters.Set(NVSDK_NGX_Parameter_Reset, 0);
+        addon::ngx_slot_real[0].evaluate = reinterpret_cast<void*>(SuccessfulHostEvaluate);
+        const auto result = addon::HookedEvaluateFeatureSlot<0>(gpu.list.Get(), owner, &parameters, nullptr);
+        addon::ngx_slot_real[0].evaluate = nullptr;
+        const auto& slot = addon::features.at(owner).slots[0];
+        Check(NVSDK_NGX_SUCCEED(result) && native_runtime_results.size() == 1
+                  && NVSDK_NGX_SUCCEED(native_runtime_results[0]) && native_runtime_masks.at(0) == nullptr
+                  && native_cadence_frame->handle == frames.front().handle && slot.handle == frames.front().handle
+                  && slot.configuration_generation == generation && slot.nr_preset == requested
+                  && slot.nr_create_flags == flags && slot.via_core && !slot.failed
+                  && addon::worksets.at({owner, output.Get(), false}).id == workset_id,
+              "NR cadence keeps one successful Core evaluation and the same model and workset per frame");
+        if (frames.size() + 1 == cadence_count) {
+          // All timestamps are resolved and read once, after recording the last call.
+          gpu.Retain(cadence_queries.readback.Get());
+          gpu.list->ResolveQueryData(cadence_queries.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                                     0, 2 * cadence_count, cadence_queries.readback.Get(), 0);
+          gpu.Submit(Gpu::SubmissionOwner::NATIVE_HOOK);
+        } else {
+          Check(SUCCEEDED(gpu.list->Close()), "NR cadence close");
+          ID3D12CommandList* lists[]{gpu.list.Get()};
+          gpu.queue->ExecuteCommandLists(1, lists);
+          gpu.submission_pending = true;
+          Check(SUCCEEDED(gpu.queue->Signal(gpu.fence.Get(), ++gpu.serial)), "NR cadence signal");
+        }
+        native_cadence_frame->fence = gpu.serial;
+        frames.push_back(*native_cadence_frame);
+      }
+      stop_cadence();
+      const auto completed = gpu.fence->GetCompletedValue();
+      Check(completed != UINT64_MAX && completed >= gpu.serial && SUCCEEDED(gpu.device->GetDeviceRemovedReason()),
+            "NR cadence final fence and healthy device");
+      const auto gpu_times = cadence_queries.ReadAll();
+      const auto origin = frames.front().begin.QuadPart;
+      const auto ms = [frequency](int64_t ticks) { return ticks * 1000.0 / frequency.QuadPart; };
+      const auto elapsed_ms = ms(frames.back().begin.QuadPart - origin);
+      Check(elapsed_ms >= 1000.0 * CADENCE_SECONDS, "NR cadence covers both ten-second boundaries");
+      ComPtr<IDXGIAdapter1> adapter;
+      DXGI_ADAPTER_DESC1 adapter_desc{};
+      Check(SUCCEEDED(gpu.factory->EnumAdapterByLuid(gpu.device->GetAdapterLuid(), IID_PPV_ARGS(&adapter)))
+                && SUCCEEDED(adapter->GetDesc1(&adapter_desc)), "NR cadence adapter identity");
+      LARGE_INTEGER driver_version{};
+      const HRESULT driver_status = adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &driver_version);
+      cost_report = {{"schema", "nr-nexus-nr-evaluate-cadence-v1"}, {"evidence", "NATIVE_NGX+NATIVE_GPU"},
+          {"stage", "Upscaled"}, {"host_sr", "MOCK"}, {"provider", "public SDK borrowed Core"},
+          {"requested_preset", requested}, {"internal_model", "unknown"}, {"feature_flags", flags},
+          {"configuration_generation", generation}, {"workset_id", workset_id}, {"single_handle", true},
+          {"source_format", "RGBA8_UNORM SDR"}, {"size", {width, height}}, {"target_hz", cadence_hz},
+          {"source", "fixed synthetic gradient, inverted depth, zero motion, ControlMask off"},
+          {"runtime_file_version", addon::NgxLoaderView().nr_requirements.file_version},
+          {"runtime_sha256", addon::NgxLoaderView().nr_sha256},
+          {"gpu", {{"vendor_id", adapter_desc.VendorId}, {"device_id", adapter_desc.DeviceId},
+              {"driver_status", driver_status}, {"driver_version_raw", driver_version.QuadPart}}},
+          {"qpc_hz", frequency.QuadPart}, {"gpu_hz", cadence_queries.frequency_hz},
+          {"thread_id", GetCurrentThreadId()}, {"first_evaluate_qpc", origin}, {"elapsed_ms", elapsed_ms},
+          {"busy_opportunities", busy}, {"completed_fence", completed}, {"prefix", std::move(cost_prefix)},
+          {"frames", nlohmann::json::array()}};
+      double peak_ms = 0.;
+      for (size_t index = 0; index < frames.size(); ++index) {
+        const auto& call = frames[index];
+        const auto& timing = gpu_times[index];
+        const auto wall_ms = ms(call.end.QuadPart - call.begin.QuadPart);
+        Check(timing.ticks > 0 && call.reset >= 0 && call.reset <= 1
+                  && (index == 0 || (call.begin.QuadPart > frames[index - 1].end.QuadPart
+                      && call.fence == frames[index - 1].fence + 1 && timing.begin_tick >= gpu_times[index - 1].end_tick)),
+              "NR cadence records ordered CPU, GPU and submission evidence");
+        peak_ms = (std::max)(peak_ms, wall_ms);
+        cost_report["frames"].push_back({{"sequence", index}, {"reset", call.reset}, {"result", call.result},
+            {"begin_qpc", call.begin.QuadPart}, {"end_qpc", call.end.QuadPart}, {"offset_ms", ms(call.begin.QuadPart - origin)},
+            {"wall_ms", wall_ms}, {"thread_cpu_100ns", call.thread_100ns}, {"thread_cycles", call.thread_cycles},
+            {"fence", call.fence}, {"gpu_begin", timing.begin_tick}, {"gpu_end", timing.end_tick}, {"gpu_ms", timing.gpu_ms}});
+      }
+      cost_report["peak_wall_ms"] = peak_ms;
+    } else if (cost) {
       constexpr uint32_t warmup_frames = 16;
       constexpr uint32_t sample_frames = 64;
       constexpr uint32_t total_frames = warmup_frames + sample_frames;
@@ -9405,7 +9605,7 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     std::vector<uint8_t> output_bytes;
     ComPtr<ID3D12Resource> output_readback;
     bool keep_raw_output = false;
-    if (!cold_components && !pipeline_steps && !cache_two_tiers && !render_cache_test && !preparation_cost) {
+    if (!cadence && !cold_components && !pipeline_steps && !cache_two_tiers && !render_cache_test && !preparation_cost) {
       const D3D12_RESOURCE_DESC final_output_desc = output->GetDesc();
       D3D12_PLACED_SUBRESOURCE_FOOTPRINT output_footprint{};
       UINT64 output_readback_size = 0;
@@ -9692,7 +9892,17 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
         std::cout << "PASS real SR disable/resume, source Release and public SDK shutdown; identity_bridge=unused\n";
       }
     }
-    if (cost) {
+    if (cadence) {
+      Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_Shutdown1(gpu.device.Get())),
+            "NR cadence shuts down its public SDK session after production teardown");
+      cost_report["production_teardown_completed"] = true;
+      std::ofstream file("nr-evaluate-cadence.json", std::ios::binary | std::ios::trunc);
+      file << cost_report.dump(2) << '\n';
+      file.close();
+      Check(!file.fail(), "NR cadence evidence saved");
+      std::cout << "PASS nr-evaluate-cadence evidence=NATIVE_GPU+NATIVE_NGX hz=" << cadence_hz
+                << " frames=" << cadence_count << " peak_wall_ms=" << cost_report.at("peak_wall_ms") << '\n';
+    } else if (cost) {
       cost_report["output_readback"] = {{"count", 1}, {"after_measurement", true},
           {"bytes", output_bytes.size()}, {"raw_retained", keep_raw_output}};
       cost_report["production_teardown_completed"] = true;
@@ -9714,6 +9924,7 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     }
     return 0;
   } catch (const std::exception& error) {
+    stop_cadence();
     if (preparation_cost) {
       preparation_cost_report["status"] = "Failed";
       preparation_cost_report["failure"] = error.what();
@@ -9765,6 +9976,7 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
     std::cerr << "FAIL ControlMask production NATIVE_NGX: " << error.what() << '\n';
     return 1;
   } catch (...) {
+    stop_cadence();
     if (preparation_cost) {
       preparation_cost_report["status"] = "Failed";
       preparation_cost_report["failure"] = "non-standard exception";

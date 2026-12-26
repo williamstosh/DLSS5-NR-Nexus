@@ -247,6 +247,7 @@ struct StreamDx12 {
     void (*report_release_failure)(const Status&) noexcept = nullptr;
     bool prepare_needed = true;
     bool unproven_submission = false;
+    uint64_t discarded_recording = 0;
 
     static void Retire(Output* retired) {
       if (retired->unproven_submission) return;
@@ -255,6 +256,20 @@ struct StreamDx12 {
         // The private context survives until the real queue point completes.
         std::thread worker([retired] {
           for (;;) {
+            // A discarded private list may have lost the NGX turn during
+            // cleanup. Settle it before polling its GPU retirement.
+            if (retired->discarded_recording) {
+              const auto discard = retired->edit.Discard(retired->discarded_recording);
+              if (discard.result == Result::BUSY) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                continue;
+              }
+              if (!discard.RetirementComplete()) return;
+              if (discard.result == Result::RELEASE_FAILED && retired->report_release_failure) {
+                retired->report_release_failure(discard);
+              }
+              retired->discarded_recording = 0;
+            }
             const auto preparation = retired->preparation.Retire();
             if (preparation.result == Result::BUSY) {
               std::this_thread::sleep_for(std::chrono::milliseconds(4));

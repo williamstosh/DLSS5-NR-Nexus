@@ -9,7 +9,22 @@
 namespace renodx::addons::dlss5::temporal_backend::presentmon_writer {
 
 enum class Role : uint8_t { BASE = 1, GENERATED = 2 };
-enum class Backend : uint8_t { VFG_SOFTWARE = 1, XEFG_SOFTWARE = 2, XEFG_SDK_RELAY = 3 };
+enum class Backend : uint8_t {
+  VFG_SOFTWARE = 1, XEFG_SOFTWARE = 2, XEFG_SDK_RELAY = 3, AMD_FFX = 4,
+  CARRIER_DIRECT = 5, CARRIER_TEMPORAL_BASE = 6,
+};
+
+// Owned by one non-FG DirectWindow, never by an HWND or a process-wide map.
+// A buffer resize can renew the registration while this chain remains live.
+struct CarrierTemporalBinding {
+  uintptr_t application = 0, physical = 0;
+  uint64_t generation = 0, last_sequence = 0;
+
+  bool Accepts(uintptr_t current, uint64_t source_generation, uint64_t sequence) const noexcept {
+    return application && physical && physical == current && generation && generation == source_generation
+        && sequence > last_sequence;
+  }
+};
 
 inline TraceLoggingHProvider Provider() noexcept {
   TRACELOGGING_DEFINE_PROVIDER_STORAGE(

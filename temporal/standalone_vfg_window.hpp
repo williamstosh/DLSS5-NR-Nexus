@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "../brand.h"
+#include "../bridge/identity.hpp"
 #include "../temporal_fg_api.hpp"
 #include "dev_xefg_stage_timing.hpp"
 #include "presentmon_writer.hpp"
@@ -1221,7 +1222,10 @@ class Window {
       return result;
     }
     ~StreamlineOutput() {
-      if (owns_session) session->Close();
+      if (owns_session) {
+        session->ReportInputRetirement(display_drained && !pending_reads);
+        session->Close();
+      }
     }
   };
   // Host reserves one live SL instance. Never run driver shutdown from DLL detach.
@@ -2755,9 +2759,8 @@ inline void Window::RefreshDisplayVrr() noexcept {
     output_link_reference_.store(auto_output_reference_.value, std::memory_order_release);
     AdvancePacingEpoch();
   };
-  const auto foreground = GetForegroundWindow();
   const bool was_foreground = display_foreground_;
-  display_foreground_ = (hwnd_ != nullptr && foreground == hwnd_ && monitor_ != nullptr);
+  display_foreground_ = (hwnd_ != nullptr && bridge::OutputInForeground(hwnd_) && monitor_ != nullptr);
   if (!display_foreground_) {
     if (was_foreground || display_vrr_.status == DisplayVrrStatus::OK) {
       display_vrr_ = {};

@@ -60,6 +60,7 @@ class Window {
       }
       chain_.Reset();
     }
+    session_->ReportInputRetirement(drained);
     const auto result = session_->Close();
     if (lifecycle_) lifecycle_->Retired(drained && SUCCEEDED(result));
   }

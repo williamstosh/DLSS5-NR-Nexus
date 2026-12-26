@@ -16,6 +16,12 @@ enum class Source : uint32_t { NEXUS = 0, DLSS_G = 1, FSR_FG = 2, FSR_30_FG = 3,
 inline constexpr char kKey[] = "NRFrameGenerationInput";
 inline constexpr auto kLastSource = static_cast<uint32_t>(Source::XESS_FG);
 
+// The bridge delivers a final color image. SDK callbacks in the other
+// process cannot supply a game protocol or its motion and depth here.
+constexpr bool CarrierSupports(Source requested, bool color_only, bool estimation) noexcept {
+  return requested == Source::NEXUS && (color_only || estimation);
+}
+
 // Published only by live SDK adapters, not by the mere presence of a DLL.
 inline std::atomic_uint32_t available = 1;
 inline void Expose(Source source, bool ready = true) {

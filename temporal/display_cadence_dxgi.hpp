@@ -13,6 +13,7 @@
 #include <optional>
 #include <thread>
 
+#include "../bridge/identity.hpp"
 #include "../output_framerate.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend {
@@ -166,7 +167,7 @@ class VisibleDisplayCadence {
       LARGE_INTEGER qpc{};
       bool have_clock = false;
       if (!accepted || sample_intervals) {
-        observed = (GetForegroundWindow() == window ? chain->GetFrameStatistics(&stats) : DXGI_STATUS_OCCLUDED);
+        observed = (bridge::OutputInForeground(window) ? chain->GetFrameStatistics(&stats) : DXGI_STATUS_OCCLUDED);
         have_clock = QueryPerformanceCounter(&qpc) != FALSE;
       }
       const output_framerate::NativeDisplayStamp stamp{

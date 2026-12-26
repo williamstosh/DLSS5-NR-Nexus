@@ -70,6 +70,20 @@
     }
     return reply;
   };
+  {
+    const auto& hud = runtime::kSetFrayxelHudProtection;
+    const auto saved = static_cast<uint32_t>(hud.Get());
+    const auto quality = runtime::kSetFrayxelQuality.Get();
+    const auto changed = set(hud.key, 1u - saved);
+    check(changed["ok"] && changed["state"]["settings"][hud.key] == 1u - saved
+              && hud.Get() == static_cast<float>(1u - saved) && runtime::kSetFrayxelQuality.Get() == quality,
+          "DEV commits the live Frayxel HUD preference without changing startup quality");
+    check(!control::Snapshot()["settings"].contains(hud.key) && set(hud.key, 2u)["reason"] == "invalid_value"
+              && hud.Get() == static_cast<float>(1u - saved),
+          "the HUD setting receipt is separate from SDK evidence and rejects invalid values");
+    check(set(hud.key, saved)["ok"] && hud.Get() == static_cast<float>(saved),
+          "the live Frayxel HUD command restores the initial preference");
+  }
   if (std::getenv("NR_NEXUS_VFG_CONTROL_ONLY") != nullptr) {
     const auto& multiplier = runtime::kSetIndependentVfgMultiplier;
     const auto previous = static_cast<uint32_t>(multiplier.Get());

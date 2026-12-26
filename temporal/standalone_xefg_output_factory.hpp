@@ -51,12 +51,51 @@ struct FullscreenMode {
 };
 inline constexpr GUID FULLSCREEN_MODE_DXGI{0xb776c6bb, 0x024b, 0x4f20, {0xa0, 0xac, 0x00, 0x54, 0xb9, 0x5a, 0x91, 0x51}};
 
-inline FullscreenMode ReadFullscreenMode(IDXGISwapChain4* chain, bool requested) noexcept {
+inline FullscreenMode ReadFullscreenMode(IDXGISwapChain* chain, bool requested) noexcept {
   // A successful fullscreen request can still leave the receiver windowed.
   BOOL actual = FALSE;
   const auto query = chain->GetFullscreenState(&actual, nullptr);
   return {.exclusive = query == S_OK ? actual != FALSE : requested, .query = query};
 }
+
+// A ReShade proxy can report virtual exclusive mode to the application.
+// Query its receiver at layout boundaries without retaining a second chain.
+struct PhysicalFullscreen {
+  FullscreenMode mode;
+  bool confirmed = false;
+  bool recheck = false;
+  bool proxied = false;
+
+  bool LastConfirmedWindowed() const noexcept { return confirmed && !mode.exclusive; }
+
+  FullscreenMode Read(IDXGISwapChain* chain, bool detect_proxy = true) noexcept {
+    if (detect_proxy || proxied) {
+      constexpr GUID unwrapped{0x7f2c9a11, 0x3b4e, 0x4d6a, {0x81, 0x2f, 0x5e, 0x9c, 0xd3, 0x7a, 0x1b, 0x42}};
+      Microsoft::WRL::ComPtr<IUnknown> original;
+      const auto lookup = chain->QueryInterface(unwrapped, reinterpret_cast<void**>(original.GetAddressOf()));
+      if (lookup == S_OK && original) {
+        Microsoft::WRL::ComPtr<IDXGISwapChain> receiver;
+        const auto result = original.As(&receiver);
+        if (result != S_OK || !receiver) return {.query = result == S_OK ? E_NOINTERFACE : result};
+        proxied = receiver.Get() != chain;
+        return ReadFullscreenMode(receiver.Get(), mode.exclusive);
+      }
+      if (proxied || lookup != E_NOINTERFACE) return {.query = lookup == S_OK ? E_NOINTERFACE : lookup};
+    }
+    return ReadFullscreenMode(chain, mode.exclusive);
+  }
+
+  void Observe(FullscreenMode actual, HRESULT transition = S_OK) noexcept {
+    // Only an actual S_OK query can replace the last confirmed state. A
+    // successful request may still be asynchronous or stay windowed.
+    mode.query = actual.query;
+    if (actual.query == S_OK) {
+      mode.exclusive = actual.exclusive;
+      confirmed = true;
+    }
+    recheck = transition == DXGI_STATUS_MODE_CHANGE_IN_PROGRESS || actual.query != S_OK;
+  }
+};
 
 #if defined(NR_NEXUS_DEV_CONTROL)
 using ObserveFullscreenDx12 = void (*)(bool requested, HRESULT set_result, HRESULT query_result, BOOL actual) noexcept;
@@ -139,6 +178,14 @@ struct RetainedFactoryResult {
 
 class Factory final : public IDXGIFactory7 {
  public:
+  // Other private SDKs may own their entire queue and pacing policy. In
+  // this mode only observe the native result of their HWND creation call.
+  using ObservePhysical = void (*)(IDXGISwapChain1**, const std::shared_ptr<void>&) noexcept;
+  Factory(HWND window, IDXGIFactory2* original_factory, ObservePhysical observe, std::shared_ptr<void> context) noexcept
+      : Factory(window, original_factory, nullptr, nullptr, nullptr, nullptr, std::move(context)) {
+    observe_physical_ = observe;
+  }
+
   // original_factory is the non-null native factory used by the physical callback.
   // Wrap returns S_OK with an owned virtual interface. On failure or S_FALSE
   // it leaves no physical chain reference in the callback context.
@@ -240,6 +287,11 @@ class Factory final : public IDXGIFactory7 {
                                                    const DXGI_SWAP_CHAIN_DESC1* description,
                                                    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen,
                                                    IDXGIOutput* restrict_output, IDXGISwapChain1** output) override {
+    if (observe_physical_ != nullptr) {
+      const auto result = original_->CreateSwapChainForHwnd(device_or_queue, window, description, fullscreen, restrict_output, output);
+      if (result == S_OK && window == window_ && output != nullptr && *output != nullptr) observe_physical_(output, wrap_context_);
+      return result;
+    }
     const auto finish = [&](const char* stage, HRESULT hr, std::optional<HRESULT> transport_hr = {}) noexcept {
       if (retaining_output_) {
         retained_result_.store({.stage = stage, .factory_hr = hr, .transport_hr = transport_hr},
@@ -631,6 +683,7 @@ class Factory final : public IDXGIFactory7 {
   const CreatePhysical create_physical_;
   const WrapOutput wrap_output_;
   const std::shared_ptr<void> wrap_context_;
+  ObservePhysical observe_physical_ = nullptr;
   const DeviceIdentity identify_;
   const bool high_priority_display_queue_;
   const std::shared_ptr<PhysicalOutput> physical_output_;

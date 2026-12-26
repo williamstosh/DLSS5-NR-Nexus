@@ -427,6 +427,7 @@ inline bool Finish(Session& s, const std::shared_ptr<Group>& group, bool accepte
     namespace trace = temporal_backend::xefg_stage_timing;
     if (trace::Enabled()) {
       TraceLoggingWrite(trace::Provider(), "FrayxelNativeGroup", TraceLoggingLevel(5),
+          TraceLoggingPointer(s.stream.get(), "Producer"),
           TraceLoggingUInt64(group->output.swapchain, "Output"), TraceLoggingUInt64(group->epoch, "Epoch"),
           TraceLoggingUInt64(group->sequence, "Sequence"), TraceLoggingUInt64(group->frame_id, "FrameId"),
           TraceLoggingUInt32(group->count, "RequestedPhases"), TraceLoggingUInt32(submitted_count, "SubmittedPhases"),

@@ -37,12 +37,11 @@ set_property(TARGET nexus_temporal PROPERTY MSVC_RUNTIME_LIBRARY MultiThreadedDL
 target_compile_definitions(nexus_temporal PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 if(NR_NEXUS_DEV_CONTROL)
   target_compile_definitions(nexus_temporal PRIVATE NR_NEXUS_DEV_CONTROL=1)
-  target_link_libraries(nexus_temporal PRIVATE advapi32)
 endif()
 target_compile_options(nexus_temporal PRIVATE /W4 /utf-8)
 target_include_directories(nexus_temporal SYSTEM PRIVATE "${ffx}/include" "${vulkan_stage}" "${vk_swapchain}"
   "${NEXUS_TEMPORAL_DEPENDENCIES}/fidelityfx-v1.1.4/ffx-api/include")
-target_link_libraries(nexus_temporal PRIVATE bcrypt d3d12 d3d11 d3dcompiler dxgi user32 winmm
+target_link_libraries(nexus_temporal PRIVATE advapi32 bcrypt d3d12 d3d11 d3dcompiler dxgi user32 winmm
   "${ffx}/bin/ffx_sdk/ffx_backend_dx12_x64.lib"
   "${ffx}/bin/ffx_sdk/ffx_opticalflow_x64.lib"
   "${ffx}/bin/ffx_sdk/ffx_frameinterpolation_x64.lib"

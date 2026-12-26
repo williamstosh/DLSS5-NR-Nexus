@@ -1,0 +1,420 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: MIT
+ */
+
+#pragma once
+
+#include <windows.h>
+#include <d3d11_4.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <type_traits>
+#include <utility>
+
+#include "identity.hpp"
+#include "launcher.hpp"
+
+namespace renodx::addons::dlss5::bridge {
+
+class DepthSend11;
+
+class Producer {
+  template <class T>
+  using ComPtr = Microsoft::WRL::ComPtr<T>;
+
+  struct Export {
+    OwnedHandle texture;
+    OwnedHandle fence;
+    ComPtr<ID3D11Texture2D> color11;
+    ComPtr<ID3D11Fence> ready11;
+    ComPtr<ID3D12Resource> color12;
+    ComPtr<ID3D12Fence> ready12;
+    uint64_t submitted = 0;
+
+    uint64_t Completed() const {
+      if (ready11) return ready11->GetCompletedValue();
+      return ready12->GetCompletedValue();
+    }
+  };
+
+  inline static std::atomic<uint64_t> next_generation{1};
+  Route route_;
+  std::array<Export, SLOT_COUNT> exports_;
+  std::array<Frame, 8> history_{};
+  Frame current_;
+  SourceInput input_;
+  std::shared_ptr<Channel> channel_;
+  std::shared_ptr<DepthSend11> depth11_;
+  ComPtr<ID3D11Device5> device11_;
+  ComPtr<ID3D11Texture2D> resolved_;
+  ComPtr<ID3D12Device> device12_;
+  ComPtr<IDXGIAdapter3> adapter_;
+  uint64_t next_value_ = 0;
+  uint32_t next_slot_ = 0;
+  uint32_t last11_ = SLOT_COUNT;
+  DWORD retry_at_ = 0;
+  ULONGLONG sample_at_ = 0;
+  uint32_t failures_ = 0;
+  HRESULT last_error_ = S_OK;
+
+  void Retire() {
+    if (channel_) {
+      channel_->Retire();
+      channel_.reset();
+    }
+    depth11_.reset();
+    exports_ = {};
+    resolved_.Reset();
+    device11_.Reset();
+    device12_.Reset();
+    adapter_.Reset();
+    last11_ = SLOT_COUNT;
+    route_.generation = 0;
+  }
+
+  bool Failed(HRESULT reason) {
+    last_error_ = reason;
+    Retire();
+    failures_ = (std::min)(failures_ + 1, 6u);
+    retry_at_ = GetTickCount() + (250u << failures_);
+    return false;
+  }
+
+  bool Prepare(ID3D11Device5* device11, ID3D12Device* device12, uint32_t width, uint32_t height, DXGI_FORMAT format) {
+    if (!route_.source_window || !width || !height || !ValidColor(format, route_.color)) return false;
+    if (channel_) {
+      const auto& session = *channel_->session;
+      if (session.status >= static_cast<LONG>(Status::STOPPING)) {
+        // The watchdog is the only other writer of stop. The child can
+        // already have replaced its timeout with a clean STOPPING report.
+        if (WaitForSingleObject(channel_->stop.get(), 0) == WAIT_OBJECT_0) return Failed(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+        return Failed(session.error ? session.error : E_ABORT);
+      }
+      if (session.presented > 30) failures_ = 0;
+      if (width == route_.width && height == route_.height && format == route_.format
+          && device11 == device11_.Get() && device12 == device12_.Get()) return true;
+      Retire();
+    }
+    if (Channel::active.test(std::memory_order_acquire)) return false;
+    if (failures_ && static_cast<LONG>(GetTickCount() - retry_at_) < 0) return false;
+
+    route_.generation = next_generation.fetch_add(1, std::memory_order_relaxed);
+    route_.width = route_.output_width = width;
+    route_.height = route_.output_height = height;
+    route_.format = format;
+    route_.has_metadata = current_.hdr.kind == HdrMetadataKind::HDR10;
+    route_.metadata = current_.hdr.value;
+    HRESULT hr = S_OK;
+    if (device11) {
+      device11_ = device11;
+      ComPtr<IDXGIDevice> dxgi;
+      ComPtr<IDXGIAdapter> adapter;
+      DXGI_ADAPTER_DESC desc{};
+      if (FAILED(hr = device11_.As(&dxgi)) || FAILED(hr = dxgi->GetAdapter(&adapter))
+          || FAILED(hr = adapter->GetDesc(&desc))) return Failed(hr);
+      route_.luid = desc.AdapterLuid;
+      adapter.As(&adapter_);
+    } else {
+      device12_ = device12;
+      route_.luid = device12->GetAdapterLuid();
+      ComPtr<IDXGIFactory4> factory;
+      if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+        factory->EnumAdapterByLuid(route_.luid, IID_PPV_ARGS(&adapter_));
+      }
+    }
+
+    std::array<CaptureSlot, SLOT_COUNT> handles{};
+    for (size_t i = 0; i < SLOT_COUNT; ++i) {
+      auto& slot = exports_[i];
+      HANDLE texture = nullptr;
+      HANDLE fence = nullptr;
+      if (device11) {
+        D3D11_TEXTURE2D_DESC desc{
+            .Width = width, .Height = height, .MipLevels = 1, .ArraySize = 1, .Format = format,
+            .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT,
+            .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
+            .MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED,
+        };
+        ComPtr<IDXGIResource1> resource;
+        if (FAILED(hr = device11->CreateTexture2D(&desc, nullptr, &slot.color11))
+            || FAILED(hr = slot.color11.As(&resource))
+            || FAILED(hr = resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                                                        nullptr, &texture))) return Failed(hr);
+        slot.texture.reset(texture);
+        if (FAILED(hr = device11->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&slot.ready11)))
+            || FAILED(hr = slot.ready11->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &fence))) return Failed(hr);
+      } else {
+        const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
+        const D3D12_RESOURCE_DESC desc{
+            .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = width, .Height = height, .DepthOrArraySize = 1,
+            .MipLevels = 1, .Format = format, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            .Flags = route_.api == Api::OPENGL ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE,
+        };
+        if (FAILED(hr = device12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &desc,
+                                                          D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&slot.color12)))
+            || FAILED(hr = device12->CreateSharedHandle(slot.color12.Get(), nullptr, GENERIC_ALL, nullptr, &texture))) {
+          return Failed(hr);
+        }
+        slot.texture.reset(texture);
+        if (FAILED(hr = device12->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&slot.ready12)))
+            || FAILED(hr = device12->CreateSharedHandle(slot.ready12.Get(), nullptr, GENERIC_ALL, nullptr, &fence))) {
+          return Failed(hr);
+        }
+      }
+      slot.fence.reset(fence);
+      handles[i] = {.texture_handle = texture, .ready_handle = fence};
+    }
+    channel_ = Channel::Open(route_, handles);
+    if (!channel_) return Failed(E_FAIL);
+    InterlockedExchange64(&channel_->session->source_sequence, static_cast<LONG64>(current_.sequence));
+    last_error_ = S_OK;
+    return true;
+  }
+
+  bool Acquire(CaptureSlot* target) {
+    auto& session = *channel_->session;
+    InterlockedIncrement(&session.attempted);
+    // Prefer a free slot. While inference or a present is in flight, replace
+    // only an unclaimed frame whose producer has already finished writing.
+    for (const auto from : {Owner::FREE, Owner::POSTED}) {
+      for (uint32_t offset = 0; offset < SLOT_COUNT; ++offset) {
+        const uint32_t index = (next_slot_ + offset) % SLOT_COUNT;
+        auto& box = session.slots[index];
+        if (!box.Claim(from, Owner::SOURCE)) continue;
+        auto& slot = exports_[index];
+        const auto completed = slot.Completed();
+        if (completed == UINT64_MAX) return Failed(DXGI_ERROR_DEVICE_REMOVED);
+        if (completed < slot.submitted) {
+          box.Publish(from);
+          continue;
+        }
+        if (from == Owner::POSTED) InterlockedIncrement(&session.replaced);
+        next_slot_ = (index + 1) % SLOT_COUNT;
+        *target = {
+            .texture = slot.color12.Get(), .ready = slot.ready12.Get(),
+            .texture_handle = slot.texture.get(), .ready_handle = slot.fence.get(),
+            .value = ++next_value_, .generation = route_.generation, .index = index,
+        };
+        return true;
+      }
+    }
+    InterlockedIncrement(&session.busy);
+    return false;
+  }
+
+  bool Post(const CaptureSlot& target, int64_t source_qpc, const DepthFrame& depth = {}) {
+    if (!channel_ || target.generation != route_.generation || target.index >= SLOT_COUNT) return false;
+    auto& session = *channel_->session;
+    auto& box = session.slots[target.index];
+    if (box.owner != static_cast<LONG>(Owner::SOURCE) || target.value <= exports_[target.index].submitted) return false;
+    exports_[target.index].submitted = target.value;
+    Frame frame = current_;
+    if (source_qpc > 0) {
+      for (const auto& sample : history_) {
+        if (sample.source_qpc && sample.source_qpc <= source_qpc && sample.sequence > 0
+            && (frame.source_qpc > source_qpc || sample.sequence > frame.sequence)) {
+          frame = sample;
+        }
+      }
+      if (frame.source_qpc > source_qpc) {
+        // The capture outlived the input history. Acquire still checks the
+        // submitted GPU value before this slot may be written again.
+        box.Publish(Owner::FREE);
+        return false;
+      }
+      frame.source_qpc = source_qpc;
+      if (frame.input_qpc > source_qpc) {
+        frame.input_qpc = 0;
+        frame.input_ping = 0;
+      }
+    }
+    // No guide from a later Present may accompany a delayed color capture.
+    if (!source_qpc) frame.depth = depth;
+    frame.ready_value = target.value;
+    frame.submitted_qpc = Counter();
+    box.frame = frame;
+    box.Publish(Owner::POSTED);
+    InterlockedIncrement(&session.submitted);
+    InterlockedExchange(&session.source_us, static_cast<LONG>(
+        (frame.submitted_qpc - current_.source_qpc) * 1000000 / session.route.frequency));
+    SetEvent(channel_->wake.get());
+    if (const auto now = GetTickCount64(); adapter_ && now >= sample_at_) {
+      session.WriteBudget(SampleGpuMemory(adapter_.Get()));
+      sample_at_ = now + 2000;
+    }
+    return true;
+  }
+
+ public:
+  Producer() = default;
+  Producer(const Producer&) = delete;
+  Producer& operator=(const Producer&) = delete;
+  ~Producer() { Reset(); }
+
+  void Reset() {
+    input_.Detach();
+    Retire();
+    history_ = {};
+    current_ = {};
+    route_ = {};
+    failures_ = 0;
+  }
+
+  void BeginFrame(HWND window, Api api, DXGI_COLOR_SPACE_TYPE color, HdrMetadata hdr = {}, bool depth = false,
+                  int64_t source_qpc = 0) {
+    const auto now = source_qpc > 0 ? source_qpc : Counter();
+    const uint32_t depth_enabled = (api == Api::D3D11 || api == Api::D3D10) && depth;
+    if (route_.source_window != reinterpret_cast<uintptr_t>(window) || route_.api != api || route_.color != color
+        || route_.depth_enabled != depth_enabled) {
+      Reset();
+      route_.source_window = reinterpret_cast<uintptr_t>(window);
+      route_.api = api;
+      route_.color = color;
+      route_.depth_enabled = depth_enabled;
+      input_.Attach(window);
+    }
+    const auto observed = input_.Latest(now);
+    current_ = {.sequence = current_.sequence + 1, .source_qpc = now, .input_qpc = observed.input_qpc,
+                .input_ping = observed.input_ping, .hdr = hdr};
+    if (channel_) InterlockedExchange64(&channel_->session->source_sequence, static_cast<LONG64>(current_.sequence));
+    history_[current_.sequence % history_.size()] = current_;
+  }
+
+  const Session* State() const { return channel_ ? channel_->session.get() : nullptr; }
+  DepthDemand RequestedDepth() const noexcept {
+    if (!route_.depth_enabled || !channel_) return DepthDemand::NONE;
+    const auto request = static_cast<DepthDemand>(channel_->session->depth_requested);
+    return request == DepthDemand::AUTO || request == DepthDemand::FLOAT32 ? request : DepthDemand::NONE;
+  }
+  template <class Apply>
+  void ReceiveFullscreen(Apply apply) noexcept {
+    if (channel_) channel_->session->fullscreen.Receive(apply);
+  }
+  HRESULT Error() const { return last_error_; }
+
+  bool LastSignal11(ID3D11Fence** fence, uint64_t* value) const {
+    if (last11_ >= SLOT_COUNT || !fence || !value) return false;
+    const auto& slot = exports_[last11_];
+    *value = slot.submitted;
+    return slot.ready11 && SUCCEEDED(slot.ready11.CopyTo(fence));
+  }
+
+  template <class WriteDepth = std::nullptr_t>
+  bool Submit11(ID3D11DeviceContext* immediate, ID3D11Texture2D* color, int64_t source_qpc = 0,
+                WriteDepth write_depth = nullptr) {
+    if (!immediate || !color || immediate->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    color->GetDesc(&desc);
+    if (desc.ArraySize != 1 || desc.MipLevels != 1) return false;
+    ComPtr<ID3D11Device> device;
+    immediate->GetDevice(&device);
+    ComPtr<ID3D11Device5> modern;
+    ComPtr<ID3D11DeviceContext4> commands;
+    HRESULT hr = S_OK;
+    if (FAILED(hr = device.As(&modern)) || FAILED(hr = immediate->QueryInterface(IID_PPV_ARGS(&commands)))) {
+      last_error_ = hr;
+      return false;
+    }
+    const auto format = ShareFormat(desc.Format);
+    if (!Prepare(modern.Get(), nullptr, desc.Width, desc.Height, format)) return false;
+    const bool srgb_resolve = desc.SampleDesc.Count > 1
+        && (desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+    if (srgb_resolve && !resolved_) {
+      const D3D11_TEXTURE2D_DESC typed{
+          .Width = desc.Width, .Height = desc.Height, .MipLevels = 1, .ArraySize = 1, .Format = desc.Format,
+          .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_RENDER_TARGET,
+      };
+      if (FAILED(hr = modern->CreateTexture2D(&typed, nullptr, &resolved_))) return Failed(hr);
+    }
+    CaptureSlot target;
+    if (!Acquire(&target)) return false;
+    auto& slot = exports_[target.index];
+    ComPtr<ID3D11Predicate> condition;
+    BOOL expected = FALSE;
+    immediate->GetPredication(&condition, &expected);
+    if (condition) immediate->SetPredication(nullptr, FALSE);
+    if (srgb_resolve) {
+      immediate->ResolveSubresource(resolved_.Get(), 0, color, 0, desc.Format);
+      immediate->CopyResource(slot.color11.Get(), resolved_.Get());
+    } else if (desc.SampleDesc.Count > 1) {
+      immediate->ResolveSubresource(slot.color11.Get(), 0, color, 0, format);
+    } else {
+      immediate->CopyResource(slot.color11.Get(), color);
+    }
+    DepthFrame depth;
+    if constexpr (!std::is_same_v<WriteDepth, std::nullptr_t>) {
+      if (const auto demand = RequestedDepth(); !source_qpc && (depth11_ || demand != DepthDemand::NONE)) {
+        depth = write_depth(depth11_, *channel_, target.index, device.Get(), demand);
+      }
+    }
+    if (condition) immediate->SetPredication(condition.Get(), expected);
+    if (FAILED(hr = commands->Signal(slot.ready11.Get(), target.value))) return Failed(hr);
+    immediate->Flush();
+    last11_ = target.index;
+    return Post(target, source_qpc, depth);
+  }
+
+  bool Acquire12(ID3D12Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format, CaptureSlot* slot) {
+    return device && slot && Prepare(nullptr, device, width, height, ShareFormat(format)) && Acquire(slot);
+  }
+
+  void Cancel12(const CaptureSlot& slot) {
+    if (channel_ && route_.generation == slot.generation && slot.index < SLOT_COUNT && slot.value == next_value_) {
+      channel_->session->slots[slot.index].Claim(Owner::SOURCE, Owner::FREE);
+    }
+  }
+
+  bool Publish12(const CaptureSlot& slot) { return Post(slot, 0); }
+
+  bool Submit12(ID3D12CommandQueue* queue, ID3D12Resource* color,
+                D3D12_RESOURCE_STATES original_state = D3D12_RESOURCE_STATE_PRESENT, int64_t source_qpc = 0) {
+    if (!queue || !color || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
+    const auto desc = color->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.MipLevels != 1 || desc.DepthOrArraySize != 1
+        || desc.Width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || desc.SampleDesc.Count != 1) return false;
+    ComPtr<ID3D12Device> device;
+    HRESULT hr = S_OK;
+    if (FAILED(hr = queue->GetDevice(IID_PPV_ARGS(&device)))) return Failed(hr);
+    CaptureSlot target;
+    if (!Acquire12(device.Get(), static_cast<uint32_t>(desc.Width), desc.Height, desc.Format, &target)) return false;
+    auto& slot = channel_->copies[target.index];
+    if (!slot.allocator) {
+      slot.texture = target.texture;
+      slot.ready = target.ready;
+      if (FAILED(hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)))
+          || FAILED(hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
+                                                    IID_PPV_ARGS(&slot.list)))) return Failed(hr);
+    } else if (FAILED(hr = slot.allocator->Reset()) || FAILED(hr = slot.list->Reset(slot.allocator.Get(), nullptr))) {
+      return Failed(hr);
+    }
+    D3D12_RESOURCE_BARRIER barriers[] = {
+        {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+         .Transition = {color, 0, original_state, D3D12_RESOURCE_STATE_COPY_SOURCE}},
+        {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+         .Transition = {target.texture, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST}},
+    };
+    const auto first = (original_state == D3D12_RESOURCE_STATE_COPY_SOURCE ? 1u : 0u);
+    slot.list->ResourceBarrier(2 - first, barriers + first);
+    slot.list->CopyResource(target.texture, color);
+    for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    slot.list->ResourceBarrier(2 - first, barriers + first);
+    if (FAILED(hr = slot.list->Close())) return Failed(hr);
+    ID3D12CommandList* lists[] = {slot.list.Get()};
+    slot.value = target.value;
+    queue->ExecuteCommandLists(1, lists);
+    if (FAILED(hr = queue->Signal(target.ready, target.value))) {
+      slot.recovery = queue;
+      return Failed(hr);
+    }
+    return Post(target, source_qpc);
+  }
+};
+
+}  // namespace renodx::addons::dlss5::bridge

@@ -1,0 +1,686 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <windows.h>
+#include <reshade.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <vector>
+
+#include "../brand.h"
+#include "color.hpp"
+#include "depth_send_dx11.hpp"
+#include "depth_source_dx10.hpp"
+#include "dx9.hpp"
+#include "dx10.hpp"
+#include "gl.hpp"
+#include "host_shutdown.hpp"
+#include "producer.hpp"
+#include "fullscreen.hpp"
+#include "official_dx9/compat.hpp"
+#include "official_dx11/depth_events.hpp"
+#include "source_latency.hpp"
+#include "vulkan.hpp"
+#include "wgl_presentation.hpp"
+
+namespace {
+namespace bridge = renodx::addons::dlss5::bridge;
+namespace api = reshade::api;
+using Event = reshade::addon_event;
+using Level = reshade::log::level;
+
+bool prefer_9ex = false;
+bool enabled = true;
+UINT source_max_frame_latency = 0;
+UINT source_depth_dx10 = 0;
+UINT source_depth_dx11 = 0;
+HMODULE depth_host = nullptr;
+bridge::SourcePresentation source_presentation;
+bridge::WglPresentation::Delegate delegate_wgl = nullptr;
+std::atomic_bool legacy_windowed{false};
+
+struct __declspec(uuid("7509c2cc-48cc-4207-9bdf-7cd3d114bef2")) Output {
+  std::shared_mutex mutex;
+  bridge::Producer producer;
+  bridge::Dx9Source dx9;
+  bridge::Dx10Source dx10;
+  bridge::GlSource gl;
+  bridge::WglPresentation wgl;
+  bridge::VulkanSource vk;
+  bridge::VulkanHdrMetadata vk_hdr;
+  bridge::SourceLatency latency;  // Serialized by registry, including peer creation.
+  HWND window = nullptr;
+  uint64_t last_source = 0;
+  ULONGLONG depth_retry = 0;
+  bridge::depth11::Retry depth_transfer;
+  uint64_t announced = 0;
+  uint32_t attempts = 0;
+  bool finish_vk = false;
+  HRESULT error = S_OK;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bridge::depth11::Window depth;
+#endif
+};
+
+// Only touch another chain's producer under both locks. The graphics API
+// objects (notably GL contexts) stay on their own swap chain and thread.
+std::shared_mutex registry;
+Output* selected = nullptr;
+bool accepting = false;
+std::vector<api::swapchain*> active_chains;
+std::vector<api::device*> active_devices;
+
+void InitDevice(api::device* device) {
+  if (!device || device->get_api() != api::device_api::vulkan) return;
+  try {
+    std::unique_lock gate(registry);
+    if (!accepting || std::find(active_devices.begin(), active_devices.end(), device) != active_devices.end()) return;
+    active_devices.push_back(device);
+    bridge::Fullscreen::Device(device, true);
+    bridge::VulkanSource::InitDevice(device);
+  } catch (...) {
+    // The Vulkan source also works without a device-level cache.
+  }
+}
+
+void DestroyDevice(api::device* device) {
+  if (!device || device->get_api() != api::device_api::vulkan) return;
+  {
+    std::unique_lock gate(registry);
+    std::erase(active_devices, device);
+  }
+  bridge::Fullscreen::Device(device, false);
+  bridge::VulkanSource::DestroyDevice(device);
+}
+
+bool Select(Output& next, HWND window) {
+  if (selected == &next) return true;
+  const auto now = GetTickCount64();
+  if (selected) {
+    std::unique_lock previous(selected->mutex, std::try_to_lock);
+    if (!previous || selected->finish_vk) return false;
+    const auto current = selected->window;
+    const auto root = GetAncestor(current, GA_ROOT);
+    const auto foreground = GetForegroundWindow();
+    if (IsWindowVisible(current) && !IsIconic(root) && now - selected->last_source < 750
+        && (root == foreground || GetAncestor(window, GA_ROOT) != foreground)) return false;
+    selected->producer.Reset();
+  }
+  next.window = window;
+  next.last_source = now;
+  selected = &next;
+  return true;
+}
+
+bool CreateDevice(api::device_api api, uint32_t& version) {
+  if (!enabled || !prefer_9ex || api != api::device_api::d3d9 || version != 0x9000) return false;
+  version = 0x9001;
+  bridge::Fullscreen::MarkD3D9Upgrade(version);
+  return true;
+}
+
+bool CreateSourceChain(api::device_api type, api::swapchain_desc& desc, void* window) {
+  if (type != api::device_api::d3d9 && !bridge::SourcePresentation::Dxgi(type)) return false;
+  const auto original = desc;
+  const bool changed = bridge::Fullscreen::Create(type, desc, window);
+  if (type == api::device_api::d3d9) bridge::official_dx9::Create(original, window, changed);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (original.fullscreen_state && bridge::Fullscreen::Forced()) {
+    const auto hwnd = static_cast<HWND>(window);
+    char message[320];
+    std::snprintf(message, sizeof(message),
+                  "NR-BRIDGE exclusive request hwnd=%p style=%08lx exstyle=%08lx source=%d "
+                  "size=%ux%u interval=%u windowed_request=%d",
+                  window, GetWindowLongW(hwnd, GWL_STYLE), GetWindowLongW(hwnd, GWL_EXSTYLE),
+                  int(bridge::SourcePresentation::SourceWindow(hwnd, true)), desc.back_buffer.texture.width,
+                  desc.back_buffer.texture.height, desc.sync_interval, int(!desc.fullscreen_state));
+    reshade::log::message(changed ? Level::info : Level::warning, message);
+  }
+#endif
+  auto policy = source_presentation;
+  policy.windowed = legacy_windowed.load(std::memory_order_relaxed);
+  if (policy.Enabled() && bridge::SourcePresentation::SourceWindow(static_cast<HWND>(window))) {
+    return policy.Modify(type, desc) || changed;
+  }
+  return changed;
+}
+
+bool SetSourceFullscreen(api::swapchain* chain, bool fullscreen, void* monitor) {
+  if (bridge::Fullscreen::Set(chain, fullscreen, monitor)) return true;
+  if (!legacy_windowed.load(std::memory_order_relaxed)) return false;
+  if (!fullscreen || !chain || !chain->get_device()) return false;
+  const auto type = chain->get_device()->get_api();
+  if (!bridge::SourcePresentation::Dxgi(type)
+      || !bridge::SourcePresentation::SourceWindow(static_cast<HWND>(chain->get_hwnd()))) return false;
+  return source_presentation.KeepWindowed(type, fullscreen, bridge::SourcePresentation::Observe(type, chain->get_native()));
+}
+
+void ReportSourcePresentation(api::swapchain* chain, const char* stage) {
+  const auto type = chain->get_device()->get_api();
+  if (type != api::device_api::d3d9 && !bridge::SourcePresentation::Dxgi(type)) return;
+  const auto window = static_cast<HWND>(chain->get_hwnd());
+  if (!bridge::SourcePresentation::SourceWindow(window)) return;
+  const auto actual = bridge::SourcePresentation::Observe(type, chain->get_native());
+  const auto requested = source_presentation.sync_interval;
+  const bool windowed = bridge::Fullscreen::Forced() || legacy_windowed.load();
+  char text[256];
+  std::snprintf(text, sizeof(text),
+                "NR-BRIDGE source_hwnd=%llu SourceWindowed=%u SourceSyncInterval=%s "
+                "native_windowed=%s native_sync_interval=%s hr=%08lx stage=%s",
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(window)), static_cast<UINT>(windowed),
+                requested == 0 ? "0" : requested == 1 ? "1" : "inherit",
+                actual.result != S_OK ? "unknown" : actual.windowed ? "1" : "0", actual.interval, actual.result, stage);
+  const bool verified = actual.result == S_OK && (!windowed || actual.windowed);
+  reshade::log::message(verified ? Level::info : Level::warning, text);
+}
+
+void InitMetadata(api::swapchain* chain, Output& output) noexcept {
+  const auto api = static_cast<bridge::Api>(chain->get_device()->get_api());
+  if (api == bridge::Api::VULKAN) output.vk_hdr.Attach(chain);
+  else bridge::SetSourceMetadataRole(api, chain->get_native(), true);
+}
+
+void DestroyMetadata(api::swapchain* chain, Output& output) noexcept {
+  output.vk_hdr.Detach(chain);
+  if (chain->get_device()) {
+    bridge::SetSourceMetadataRole(static_cast<bridge::Api>(chain->get_device()->get_api()), chain->get_native(), false);
+  }
+}
+
+bool ControlsLatency(api::device_api type) {
+  return source_max_frame_latency && (type == api::device_api::d3d10 || type == api::device_api::d3d11);
+}
+
+void Init(api::swapchain* chain, bool resize) {
+  if (!enabled || !chain || !chain->get_device()) return;
+  try {
+    std::unique_lock gate(registry);
+    if (!accepting || chain->get_private_data<Output>()) return;
+    // Include hidden and secondary windows. An adapter LUID alone cannot
+    // tell whether two swap chains share the same device policy.
+    bool shared = false;
+    if (ControlsLatency(chain->get_device()->get_api())) {
+      for (auto* peer : active_chains) {
+        if (peer->get_device() != chain->get_device()) continue;
+        shared = true;
+        if (auto* owner = peer->get_private_data<Output>()) owner->latency.SharedDevice();
+      }
+    }
+    auto state = std::make_unique<Output>();
+    if (shared) state->latency.SharedDevice();
+    active_chains.push_back(chain);
+    try {
+      chain->set_private_data(reinterpret_cast<const uint8_t*>(&__uuidof(Output)), reinterpret_cast<uintptr_t>(state.get()));
+    } catch (...) {
+      active_chains.pop_back();
+      throw;
+    }
+    auto* output = state.release();
+    std::unique_lock lock(output->mutex);
+    gate.unlock();
+    InitMetadata(chain, *output);
+    if (chain->get_device()->get_api() == api::device_api::d3d9 && bridge::official_dx9::Init(chain)) {
+      reshade::log::message(Level::info, "NR-BRIDGE D3D9 proxy attached");
+    }
+    bridge::Fullscreen::Init(chain, resize);
+    if (source_presentation.Enabled() || bridge::Fullscreen::Forced()) ReportSourcePresentation(chain, "init");
+  } catch (...) {
+    reshade::log::message(Level::error, "NR-BRIDGE could not allocate source state.");
+  }
+}
+
+void Destroy(api::swapchain* chain, bool resize) {
+  if (!chain) return;
+  std::unique_ptr<Output> output;
+  {
+    std::unique_lock gate(registry);
+    std::erase(active_chains, chain);
+    auto* current = chain->get_private_data<Output>();
+    if (!current) return;
+    chain->set_private_data(reinterpret_cast<const uint8_t*>(&__uuidof(Output)), 0);
+    if (chain->get_device()->get_api() == api::device_api::d3d9) bridge::official_dx9::Release(chain);
+    bridge::Fullscreen::Release(chain, resize);
+    if (selected == current) selected = nullptr;
+    output.reset(current);
+  }
+  // No new callback can borrow this output. A displaced Vulkan copy can
+  // require a queue submission on retirement. ReShade holds that same queue
+  // lock while other chains enter Finish, so neither wait may hold registry.
+  std::unique_lock lock(output->mutex);
+  DestroyMetadata(chain, *output);
+  lock.unlock();
+  bridge::depth11::Retire(chain);
+}
+
+void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*, const api::rect*, uint32_t,
+             const api::rect*) {
+  if (!chain || !queue || !chain->get_device() || queue->get_device() != chain->get_device()
+      || !chain->get_back_buffer_count()) return;
+  // Even a skipped Present ends the scope of this immediate context's draws.
+  std::optional<bridge::depth11::Sample> depth;
+  bridge::depth10::PresentScope depth10_scope;
+  if (bridge::depth11::enabled && chain->get_device()->get_api() == api::device_api::d3d11) {
+    depth = bridge::depth11::Seal(queue, chain);
+  } else if (bridge::depth10::enabled && chain->get_device()->get_api() == api::device_api::d3d10) {
+    depth = depth10_scope.Seal(queue, chain);
+  }
+  std::unique_lock gate(registry, std::try_to_lock);
+  if (!gate || !accepting) return;
+  auto* output = chain->get_private_data<Output>();
+  if (!output) return;
+  std::unique_lock lock(output->mutex, std::try_to_lock);
+  if (!lock.owns_lock()) return;
+  output->finish_vk = false;
+  const auto api = chain->get_device()->get_api();
+  // Release on the source's own callback, never via another device's Select.
+  if (selected != output) output->latency.Restore();
+  // D3D10's get_hwnd() already calls GetDesc. Read the format and HWND together.
+  IDXGISwapChain* dx10 = nullptr;
+  DXGI_SWAP_CHAIN_DESC desc10{};
+  if (api == api::device_api::d3d10) {
+    dx10 = reinterpret_cast<IDXGISwapChain*>(static_cast<uintptr_t>(chain->get_native()));
+    if (!dx10 || FAILED(dx10->GetDesc(&desc10))) return;
+  }
+  const auto window = dx10 ? desc10.OutputWindow : static_cast<HWND>(chain->get_hwnd());
+  DWORD pid = 0;
+  RECT client{};
+  if (!window || !GetWindowThreadProcessId(window, &pid) || pid != GetCurrentProcessId()
+      || !IsWindowVisible(window) || IsIconic(GetAncestor(window, GA_ROOT))
+      || !GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0) {
+    output->latency.Restore();
+    return;
+  }
+  try {
+    const auto reported = chain->get_color_space();
+    const auto color = dx10 ? bridge::Dx10Color(*dx10, desc10.BufferDesc.Format, reported)
+                            : bridge::SourceColor(static_cast<bridge::Api>(api), reported);
+    if (color == DXGI_COLOR_SPACE_CUSTOM) {
+      output->latency.Restore();
+      if (output->producer.State()) output->producer.Reset();
+      return;
+    }
+    if (!Select(*output, window)) return;
+    if (depth) {
+      depth->shared |= std::ranges::any_of(active_chains, [&](auto* peer) {
+        return peer != chain && peer->get_device() == chain->get_device();
+      });
+    }
+    output->window = window;
+    output->producer.ReceiveFullscreen([](uint32_t mode) {
+      renodx::addons::dlss5::configuration::Set(nullptr, "RenoDX.DLSS5", bridge::FULLSCREEN_KEY, mode);
+      legacy_windowed.store(false);
+      bridge::Fullscreen::Mode(mode);
+      bridge::official_dx9::Mode(mode != 0);
+      bridge::WglPresentation::Policy(mode != 0);
+      return true;
+    });
+    bridge::Fullscreen::Present(chain, window, bridge::official_dx9::VirtualExclusive);
+    if (ControlsLatency(api)) {
+      const auto* session = output->producer.State();
+      if (!session || session->status != static_cast<LONG>(bridge::Status::RUNNING)) {
+        output->latency.Restore();
+      } else if (const auto result = output->latency.Apply(
+                     dx10 ? dx10 : reinterpret_cast<IDXGISwapChain*>(static_cast<uintptr_t>(chain->get_native())),
+                     source_max_frame_latency)) {
+        char text[192];
+        std::snprintf(text, sizeof(text), "NR-BRIDGE SourceMaxFrameLatency=%u original=%u observed=%u hr=%08lx",
+                      source_max_frame_latency, result->original, result->observed, result->result);
+        reshade::log::message(FAILED(result->result) ? Level::warning : Level::info, text);
+      }
+    }
+    gate.unlock();
+    auto& sink = output->producer;
+    const auto source_api = static_cast<bridge::Api>(api);
+    const auto metadata = source_api == bridge::Api::VULKAN ? output->vk_hdr.Read(color)
+                                                           : bridge::SourceMetadata(source_api, color, chain->get_native());
+    if (source_api != bridge::Api::D3D10) {
+      sink.BeginFrame(window, source_api, color, metadata, source_api == bridge::Api::D3D11 && source_depth_dx11);
+    }
+    auto submit_current = [&](ID3D11DeviceContext* immediate, ID3D11Texture2D* image,
+                              const bridge::depth11::Candidate& candidate, UINT mode) {
+      return sink.Submit11(immediate, image, 0,
+          [&](std::shared_ptr<bridge::DepthSend11>& writer, const bridge::Channel& channel, uint32_t index,
+              ID3D11Device* device, bridge::DepthDemand demand) noexcept -> bridge::DepthFrame {
+            if (!candidate || demand == bridge::DepthDemand::NONE) {
+              if (writer) writer->Idle();
+              return {};
+            }
+            if (!writer) {
+              try {
+                writer = std::make_shared<bridge::DepthSend11>();
+              } catch (const std::bad_alloc&) {
+                output->depth_transfer.Failed(channel.session->route.generation);
+                return {};
+              }
+            }
+            if (source_api == bridge::Api::D3D10) {
+              // An unsupported MSAA mode can change on the next frame. Do not
+              // allocate shared planes or back off the whole depth channel.
+              const auto hr = writer->CheckDx10Samples(device, depth->representative.samples);
+              if (FAILED(hr)) {
+                writer->Idle();
+                if (hr != DXGI_ERROR_UNSUPPORTED) output->depth_transfer.Failed(channel.session->route.generation);
+                return {};
+              }
+            }
+            auto frame = writer->Record(channel, index, device, immediate, candidate, mode, demand);
+            if (!frame.texture) output->depth_transfer.Failed(channel.session->route.generation);
+            return frame;
+          });
+    };
+    const auto buffer = chain->get_current_back_buffer();
+    const char* name = nullptr;
+    const char* route = "direct";
+    bool accepted = false;
+    HDC gl_dc = nullptr;
+    LONG previous_busy = 0;
+    switch (api) {
+      case api::device_api::d3d9: {
+        name = "dx9";
+        auto* resource = reinterpret_cast<IDirect3DResource9*>(static_cast<uintptr_t>(buffer.handle));
+        accepted = output->dx9.Present(static_cast<IDirect3DSurface9*>(resource), &sink);
+        switch (output->dx9.GetStatus().path) {
+          case bridge::Dx9Source::Path::ON12: route = "9on12"; break;
+          case bridge::Dx9Source::Path::SHARED: route = "9ex"; break;
+          case bridge::Dx9Source::Path::READBACK: route = "readback"; break;
+          default: route = "unknown"; break;
+        }
+        break;
+      }
+      case api::device_api::d3d10: {
+        name = "dx10";
+        auto* resource = reinterpret_cast<ID3D10Resource*>(static_cast<uintptr_t>(buffer.handle));
+        accepted = output->dx10.Present(static_cast<ID3D10Texture2D*>(resource), &sink,
+            [&](bridge::Dx10Source::Route path, int64_t qpc) {
+              const bool direct = path == bridge::Dx10Source::Route::CONTEXT;
+              sink.BeginFrame(window, source_api, color, metadata, direct && source_depth_dx10, qpc);
+            },
+            [&](ID3D11DeviceContext* immediate, ID3D11Texture2D* image) {
+              bridge::depth11::Candidate candidate;
+              if (depth && sink.RequestedDepth() != bridge::DepthDemand::NONE
+                  && output->depth_transfer.Ready(sink.State()->route.generation, depth->plan)) {
+                candidate = bridge::depth10::GetCandidate(queue, chain, *depth);
+              }
+              return submit_current(immediate, image, candidate, source_depth_dx10);
+            });
+        switch (output->dx10.Stats().route) {
+          case bridge::Dx10Source::Route::CONTEXT: route = "context"; break;
+          case bridge::Dx10Source::Route::KEYED_MUTEX: route = "keyed"; break;
+          case bridge::Dx10Source::Route::EVENT_QUERY: route = "query"; break;
+          default: route = "unknown"; break;
+        }
+        break;
+      }
+      case api::device_api::d3d11: {
+        name = "dx11";
+        auto* resource = reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(buffer.handle));
+        auto* immediate = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(queue->get_native()));
+        // Keep demand warm even when the color slot is busy. A new session
+        // must receive its own request before it can export anything.
+        bridge::depth11::Candidate candidate;
+        if (depth && sink.RequestedDepth() != bridge::DepthDemand::NONE
+            && output->depth_transfer.Ready(sink.State()->route.generation, depth->plan)) {
+          bool observing = bridge::official_dx11::Attached(queue);
+          if (!observing && (!output->depth_retry || GetTickCount64() >= output->depth_retry)) {
+            // Calls made before the first attachment have no discard evidence.
+            // Renew the request, but never consume that preceding interval.
+            ++depth->missing;
+            observing = bridge::official_dx11::Attach(depth_host, queue, bridge::depth11::Invalidate);
+            if (!observing && !output->depth_retry) {
+              reshade::log::message(Level::warning,
+                  "NR-BRIDGE SourceDepthDX11 discard events unavailable, using SR depth fallback");
+            }
+            output->depth_retry = observing ? 0 : GetTickCount64() + 2000;
+            if (observing) reshade::log::message(Level::info, "NR-BRIDGE SourceDepthDX11 discard events attached");
+          }
+          if (observing) {
+            candidate = bridge::depth11::GetCandidate(queue, chain, *depth, bridge::DepthSend11::Capture,
+                                                       sink.State()->route.generation);
+          }
+        }
+        accepted = submit_current(immediate, static_cast<ID3D11Texture2D*>(resource), candidate, source_depth_dx11);
+        break;
+      }
+      case api::device_api::d3d12:
+        name = "dx12";
+        accepted = sink.Submit12(reinterpret_cast<ID3D12CommandQueue*>(static_cast<uintptr_t>(queue->get_native())),
+                                 reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(buffer.handle)));
+        break;
+      case api::device_api::opengl: {
+        name = "opengl";
+        gl_dc = wglGetCurrentDC();
+        if (!gl_dc || (reinterpret_cast<uintptr_t>(gl_dc) != chain->get_native() && WindowFromDC(gl_dc) != window)) return;
+        if (const auto* previous = sink.State()) previous_busy = previous->busy;
+        const auto desc = chain->get_device()->get_resource_desc(buffer);
+        accepted = output->gl.Present(desc.texture.width, desc.texture.height, &sink);
+        switch (output->gl.GetRoute()) {
+          case bridge::GlSource::Route::EXTERNAL_D3D12: route = "external12"; break;
+          case bridge::GlSource::Route::KEYED_D3D11: route = "keyed11"; break;
+          case bridge::GlSource::Route::NV_D3D11: route = "interop11"; break;
+          default: route = "unknown"; break;
+        }
+        break;
+      }
+      case api::device_api::vulkan:
+        name = "vulkan";
+        accepted = output->vk.Present(queue, chain, &sink);
+        output->finish_vk = accepted;
+        switch (output->vk.GetRoute()) {
+          case bridge::VulkanSource::Route::D3D12_FENCE: route = "semaphore"; break;
+          case bridge::VulkanSource::Route::LOCAL_FENCE: route = "local_fence"; break;
+          case bridge::VulkanSource::Route::POLLED_FENCE: route = "polled_fence"; break;
+          default: route = "pending"; break;
+        }
+        break;
+      default: return;
+    }
+
+    ++output->attempts;
+    const auto* page = sink.State();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (bridge::depth10::cpu_enabled && api == api::device_api::d3d10 && page) {
+      bridge::depth10::Associate(queue, chain, *page, output->dx10.Stats(), accepted);
+    }
+    if (bridge::depth11::cpu_enabled && api == api::device_api::d3d11 && depth && page) {
+      const auto now = GetTickCount64();
+      auto& stats = output->depth;
+      if (stats.generation != page->route.generation) {
+        stats = {.generation = page->route.generation, .since = now};
+        ++depth->missing;
+      }
+      stats.Add(*depth, static_cast<uint64_t>(page->source_sequence), accepted);
+      bridge::depth11::Associate(queue, chain, *depth, page->route.source_window, page->route.generation,
+                                 static_cast<uint64_t>(page->source_sequence), accepted);
+      stats.Report(page->route.source_window, page->route.width, page->route.height, now);
+    }
+#endif
+    if (accepted) output->last_source = GetTickCount64();
+    if (page && page->processor_pid && page->route.generation != output->announced
+        && page->status == static_cast<LONG>(bridge::Status::RUNNING)) {
+      output->announced = page->route.generation;
+      // DXGI games can request exclusive mode after creation. Observe the
+      // native chain again when this output actually starts presenting.
+      ReportSourcePresentation(chain, "running");
+      char text[384];
+      std::snprintf(text, sizeof(text),
+                    "NR-BRIDGE source_pid=%lu source_hwnd=%llu api=%s carrier_pid=%lu generation=%llu route=%s "
+                    "bits=%u size=%ux%u format=%u space=%u adapter=%08lx:%08lx",
+                    pid, page->route.source_window, name, static_cast<DWORD>(page->processor_pid),
+                    page->route.generation, route, static_cast<unsigned>(page->route.source_space.pointer_bits),
+                    page->route.width, page->route.height, static_cast<unsigned>(page->route.format),
+                    static_cast<unsigned>(page->route.color), page->route.luid.HighPart, page->route.luid.LowPart);
+      reshade::log::message(Level::info, text);
+    } else if (!accepted && (sink.Error() != output->error || (!page && output->attempts == 120))) {
+      output->error = sink.Error();
+      char text[256];
+      std::snprintf(text, sizeof(text), "NR-BRIDGE source retained api=%s route=%s hr=%08lx dx9=%08lx dx10=%08lx",
+                    name, route, output->error, output->dx9.GetStatus().error, output->dx10.Stats().last_result);
+      reshade::log::message(Level::warning, text);
+    }
+    if (gl_dc && delegate_wgl) {
+      const bool previous = output->wgl.Delegated();
+      const auto flags = output->gl.PixelFlags();
+      const auto interval = output->gl.SwapInterval();
+      const auto delay = output->wgl.Handoff(delegate_wgl, chain, gl_dc, window, client, page, accepted,
+                                             previous_busy, flags, interval);
+      if (output->wgl.Delegated() != previous || output->attempts == 1) {
+        char text[224];
+        std::snprintf(text, sizeof(text), "NR-BRIDGE WGL delegated=%u flags=%08lx interval=%d refresh=%lu "
+                                         "generation=%llu presented=%ld visible=%ld",
+                      unsigned(output->wgl.Delegated()), flags, interval, output->wgl.Refresh(),
+                      page ? page->route.generation : 0ull, page ? page->presented : 0L, page ? page->visible : 0L);
+        reshade::log::message(Level::info, text);
+      }
+      lock.unlock();
+      delay.Wait();
+    }
+  } catch (...) {
+    output->producer.Reset();
+    reshade::log::message(Level::error, "NR-BRIDGE capture failed. The source owns presentation.");
+  }
+}
+
+void Finish(api::command_queue* queue, api::swapchain* chain) {
+  if (!chain || !queue || !chain->get_device()) return;
+  const auto api = chain->get_device()->get_api();
+  if (api != api::device_api::vulkan && api != api::device_api::d3d9) return;
+  std::shared_lock gate(registry);
+  if (!accepting) return;
+  if (auto* output = chain->get_private_data<Output>(); output && selected == output) {
+    std::unique_lock lock(output->mutex);
+    gate.unlock();
+    try {
+      if (api == api::device_api::d3d9) {
+        if (output->dx9.FinishPresent(&output->producer)) output->last_source = GetTickCount64();
+      } else if (std::exchange(output->finish_vk, false)) {
+        output->vk.FinishPresent(queue, chain, &output->producer);
+      }
+    } catch (...) {
+      output->producer.Reset();
+      reshade::log::message(Level::error, "NR-BRIDGE capture completion failed.");
+    }
+  }
+}
+template <class Parser>
+UINT SourceOption(const char* key, Parser parse) {
+  char value[32]{};
+  size_t bytes = sizeof(value);
+  if (!reshade::get_config_value(nullptr, "NR-Nexus-Bridge", key, value, &bytes) || bytes >= sizeof(value) - 1) {
+    return parse({});
+  }
+  return parse({value, bytes});
+}
+}  // namespace
+
+extern "C" __declspec(dllexport) constexpr const char* NAME = NR_NEXUS_ADDON_NAME " Bridge";
+extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = NR_NEXUS_DESCRIPTION;
+
+extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE host) {
+  if (!reshade::register_addon(module, host)) return false;
+  // A draining carrier thread may still retain the module on a later load.
+  enabled = true;
+  prefer_9ex = false;
+  reshade::get_config_value(nullptr, "NR-Nexus-Bridge", "Enabled", enabled);
+  reshade::get_config_value(nullptr, "NR-Nexus-Bridge", "UpgradeD3D9", prefer_9ex);
+  source_max_frame_latency = SourceOption("SourceMaxFrameLatency", bridge::SourceLatency::Parse);
+  constexpr auto depth_mode = [](std::string_view text) -> UINT {
+    if (!text.empty() && text.back() == '\0') text.remove_suffix(1);
+    return text == "1" ? 1u : text == "2" ? 2u : 0u;
+  };
+  source_depth_dx10 = SourceOption("SourceDepthDX10", depth_mode);
+  source_depth_dx11 = SourceOption("SourceDepthDX11", depth_mode);
+  bridge::Fullscreen::Initialize(host, true, SourceOption("SourcePreserveSize", bridge::SourcePresentation::ParseSwitch) == 1);
+  if (!bridge::Fullscreen::Configured() && SourceOption("SourceBorderless", bridge::SourcePresentation::ParseSwitch) == 1) {
+    bridge::Fullscreen::Mode(1);
+  }
+  delegate_wgl = bridge::WglPresentation::Bind(module, host, enabled, bridge::Fullscreen::Forced());
+  if (enabled && bridge::official_dx9::Initialize(host)) bridge::official_dx9::Mode(bridge::Fullscreen::Forced());
+  source_presentation.windowed = !bridge::Fullscreen::Configured() && !bridge::Fullscreen::Forced()
+      && SourceOption("SourceWindowed", bridge::SourcePresentation::ParseSwitch) == 1;
+  legacy_windowed.store(source_presentation.windowed);
+  source_presentation.sync_interval = SourceOption("SourceSyncInterval", bridge::SourcePresentation::ParseSwitch);
+  {
+    std::unique_lock gate(registry);
+    accepting = enabled;
+  }
+  reshade::register_event<Event::create_device>(CreateDevice);
+  if (enabled) {
+    if (source_depth_dx11) {
+      depth_host = host;
+      reshade::register_event<Event::destroy_command_queue>(bridge::official_dx11::Detach);
+    }
+    bool observe10 = false, observe = false, sample = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    observe10 = SourceOption("DevDepthDX10", bridge::SourcePresentation::ParseSwitch) == 1;
+    observe = SourceOption("DevDepthDX11", bridge::SourcePresentation::ParseSwitch) == 1;
+    sample = observe && SourceOption("DevDepthDX11Gpu", bridge::SourcePresentation::ParseSwitch) == 1;
+#endif
+    if (source_depth_dx10 || observe10) bridge::depth10::Events(true, source_depth_dx10 != 0, observe10);
+    if (source_depth_dx11 || observe) bridge::depth11::Events(true, sample, observe, source_depth_dx11 != 0);
+    reshade::register_event<Event::init_device>(InitDevice);
+    reshade::register_event<Event::destroy_device>(DestroyDevice);
+    reshade::register_event<Event::create_swapchain>(CreateSourceChain);
+    reshade::register_event<Event::set_fullscreen_state>(SetSourceFullscreen);
+  }
+  reshade::register_event<Event::init_swapchain>(Init);
+  reshade::register_event<Event::present>(Present);
+  reshade::register_event<Event::finish_present>(Finish);
+  reshade::register_event<Event::destroy_swapchain>(Destroy);
+  return true;
+}
+
+extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE host) {
+  // At process exit another source thread may have died holding the registry
+  // or a graphics lock. ReShade removes the callbacks. The process handle
+  // signals the carrier independently of the source's per-chain retirement.
+  if (bridge::HostTerminating()) {
+    reshade::unregister_addon(module, host);
+    return;
+  }
+  // ReShade unloads after its final manager reference, with event dispatch
+  // quiescent. An external host detaching earlier must keep its objects alive
+  // through this call. Retire swapchains before their Vulkan device caches.
+  std::vector<api::swapchain*> chains;
+  std::vector<api::device*> devices;
+  {
+    std::unique_lock gate(registry);
+    accepting = false;
+    chains.swap(active_chains);
+    devices.swap(active_devices);
+  }
+  reshade::unregister_event<Event::create_device>(CreateDevice);
+  if (enabled) {
+    if (source_depth_dx11) {
+      bridge::official_dx11::Shutdown();
+      reshade::unregister_event<Event::destroy_command_queue>(bridge::official_dx11::Detach);
+      depth_host = nullptr;
+    }
+    if (bridge::depth11::enabled) bridge::depth11::Events(false);
+    if (bridge::depth10::enabled) bridge::depth10::Events(false);
+    reshade::unregister_event<Event::init_device>(InitDevice);
+    reshade::unregister_event<Event::destroy_device>(DestroyDevice);
+    reshade::unregister_event<Event::create_swapchain>(CreateSourceChain);
+    reshade::unregister_event<Event::set_fullscreen_state>(SetSourceFullscreen);
+  }
+  reshade::unregister_event<Event::init_swapchain>(Init);
+  reshade::unregister_event<Event::present>(Present);
+  reshade::unregister_event<Event::finish_present>(Finish);
+  reshade::unregister_event<Event::destroy_swapchain>(Destroy);
+  for (auto* chain : chains) Destroy(chain, false);
+  for (auto* device : devices) DestroyDevice(device);
+  bridge::WglPresentation::Unbind();
+  bridge::official_dx9::Shutdown();
+  delegate_wgl = nullptr;
+  bridge::Fullscreen::Shutdown();
+  reshade::unregister_addon(module, host);
+}

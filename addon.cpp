@@ -14,11 +14,14 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <vector>
 
 #include "brand.h"
 #include "dlssnr.hpp"
 
+#include "bridge/direct_fullscreen.hpp"
+#include "bridge/host_shutdown.hpp"
 #include "lastgasp.hpp"
 #include "output_framerate.hpp"
 
@@ -26,10 +29,6 @@ namespace {
 namespace nr = renodx::addons::dlss5;
 
 bool addon_registered = false;
-// Resolve while loading. A late AddonUninit can run inside another DLL's
-// process detach, before our DllMain receives its own termination flag.
-const auto process_shutdown_in_progress = reinterpret_cast<BOOLEAN(NTAPI*)()>(
-    GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlDllShutdownInProgress"));
 
 void ObserveOutputInit(reshade::api::swapchain* swapchain, bool) {
   if (swapchain == nullptr) return;
@@ -96,6 +95,89 @@ bool RegisterAddon(HMODULE module, HMODULE reshade_module = nullptr) {
 extern "C" __declspec(dllexport) constexpr const char* NAME = NR_NEXUS_ADDON_NAME;
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION = NR_NEXUS_DESCRIPTION;
 
+extern "C" __declspec(dllexport) BOOL WINAPI NexusQueryCarrierOutputV1(
+    uint32_t size, uint32_t width, uint32_t height, nr::bridge::OutputRequest* output) noexcept {
+  if (!output || size != sizeof(*output) || !width || !height || !nr::bridge::IsCarrierProcess()
+      || nr::internal::shutting_down.load(std::memory_order_acquire)) return FALSE;
+  const auto frame = nr::bridge::ReadSourceIdentity();
+  if (!frame || frame->publisher_thread != GetCurrentThreadId()) return FALSE;
+  RECT client{};
+  if (!GetClientRect(reinterpret_cast<HWND>(frame->output_window), &client) || client.right <= 0 || client.bottom <= 0) {
+    return FALSE;
+  }
+  nr::bridge::OutputRequest value;
+  if (nr::internal::hooks_enabled.load(std::memory_order_acquire)) {
+    value.video = nr::sr::video::mode.load(std::memory_order_relaxed);
+    if (nr::internal::video::CarrierSrRequested()
+        && nr::sr::video::CanUpscale(width, height, client.right, client.bottom)) value.video = 3;
+    value.hdr = nr::hdr::Requested();
+    if (nr::internal::RequestedIndependentFgEnabled()) {
+      const auto pending = nr::internal::pending_fg_startup_algorithm.load(std::memory_order_acquire);
+      const auto engine = pending == UINT32_MAX ? nr::internal::independent_dxgi_backend.load(std::memory_order_acquire)
+                                               : nr::internal::independent_fg_startup_engine.load(std::memory_order_acquire);
+      value.fg = engine + 1;
+      if (engine == nr::internal::kDlssMfgEngine) {
+        const auto model = pending == UINT32_MAX ? nr::internal::dlss_mfg_model.load(std::memory_order_acquire)
+                                                 : nr::internal::dlss_mfg_startup.load(std::memory_order_acquire).model;
+        value.model = static_cast<uint16_t>(model);
+        if (model == nr::ui::independent_fg_panel::kDlssMfgFrayxelModel) {
+          value.quality = static_cast<uint16_t>(nr::internal::independent_frayxel_quality.load(std::memory_order_acquire));
+        }
+      }
+    }
+  }
+  *output = value;
+  return TRUE;
+}
+static_assert(std::is_same_v<decltype(&NexusQueryCarrierOutputV1), nr::bridge::QueryOutput>);
+
+extern "C" __declspec(dllexport) UINT WINAPI NexusQueryCarrierQueueLimitV1() noexcept {
+  if (!nr::bridge::IsCarrierProcess() || nr::internal::shutting_down.load(std::memory_order_acquire)) return 0;
+  const auto frame = nr::bridge::ReadSourceIdentity();
+  if (!frame || frame->publisher_thread != GetCurrentThreadId()) return 0;
+  return nr::internal::carrier_queue_limit.load(std::memory_order_relaxed);
+}
+static_assert(std::is_same_v<decltype(&NexusQueryCarrierQueueLimitV1), nr::bridge::QueryQueueLimit>);
+
+extern "C" __declspec(dllexport) BOOL WINAPI NexusBeginCarrierOutputV1(
+    uint32_t size, const nr::bridge::OutputRequest* request, IDXGISwapChain3* previous, ID3D12CommandQueue* queue) noexcept {
+  if (size != sizeof(*request) || !request || !nr::bridge::IsCarrierProcess()) return FALSE;
+  const bool accepted = nr::internal::BeginCarrierOutputRebind(previous, queue, request->fg, request->model);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  char text[128];
+  std::snprintf(text, sizeof(text), "Carrier output rebind begin fg=%u model=%u accepted=%u",
+                request->fg, unsigned(request->model), unsigned(accepted));
+  reshade::log::message(reshade::log::level::info, text);
+#endif
+  return accepted;
+}
+
+extern "C" __declspec(dllexport) BOOL WINAPI NexusEndCarrierOutputV1(IDXGISwapChain3* created) noexcept {
+  if (!nr::bridge::IsCarrierProcess()) return FALSE;
+  const bool installed = nr::internal::EndCarrierOutputRebind(created);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  char text[96];
+  std::snprintf(text, sizeof(text), "Carrier output rebind end created=%u installed=%u",
+                unsigned(created != nullptr), unsigned(installed));
+  reshade::log::message(reshade::log::level::info, text);
+#endif
+  return installed;
+}
+static_assert(std::is_same_v<decltype(&NexusBeginCarrierOutputV1), nr::bridge::BeginOutput>);
+static_assert(std::is_same_v<decltype(&NexusEndCarrierOutputV1), nr::bridge::EndOutput>);
+
+extern "C" __declspec(dllexport) BOOL WINAPI NexusQueryCarrierDirectV1(
+    uint32_t size, IDXGISwapChain3* application, nr::bridge::DirectStamp* stamp) noexcept {
+  if (!application || !stamp || size != sizeof(*stamp) || !nr::bridge::IsCarrierProcess()
+      || nr::internal::shutting_down.load(std::memory_order_acquire) || nr::fg::xefg::InProxyPresent()) return FALSE;
+  // ReShade calls Present on this exact interface. The canonical IUnknown
+  // used for registration may have a different ETW address.
+  auto* physical = application;
+  return renodx::utils::directx::NativeFromReShadeProxy(&physical)
+      && nr::internal::video::ReadCarrierStamp(physical, 0, nr::internal::kIndependentFrontendEngine, stamp);
+}
+static_assert(std::is_same_v<decltype(&NexusQueryCarrierDirectV1), nr::bridge::QueryCarrierDirect>);
+
 extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_module) {
   if (!addon_registered) {  // DllMain may already have registered this load.
     if (!RegisterAddon(module, reshade_module)) return false;
@@ -106,6 +188,9 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
     reshade::register_overlay(NR_NEXUS_NAME " IME diagnostics", nr_ime_trace::Draw);
 #endif
   }
+  // Host configuration and fullscreen exports are ready after LoadLibrary,
+  // with the original fullscreen observers already registered.
+  nr::bridge::DirectFullscreen::Attach(reshade_module);
   // This optional lane cannot make the add-on fail to initialize.
   nr::internal::RefreshNvidiaStreamlineUnlock(true);
   nr::internal::frame_contract_writer.Start(reshade_module);
@@ -120,7 +205,8 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshad
   if (!addon_registered) return;
   // ReShade still owns its callbacks during termination, but the dynamically
   // loaded companion may already have destroyed both frontend registries.
-  const bool terminating = process_shutdown_in_progress != nullptr && process_shutdown_in_progress();
+  const bool terminating = nr::bridge::HostTerminating();
+  nr::bridge::DirectFullscreen::Detach(terminating);
   if (terminating) {
     nr::temporal_backend::client::BeginProcessTermination();
     nr::temporal_backend::standalone_camera_source::UnregisterEvents();

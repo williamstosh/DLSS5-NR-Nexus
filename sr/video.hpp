@@ -30,6 +30,14 @@ inline constexpr uint32_t QualityLevel(bool upscale, uint32_t level) noexcept {
   return (upscale ? 1u : 12u) + std::clamp(level, 1u, 4u) - 1u;
 }
 
+inline constexpr bool SelectPresentSr(bool carrier, bool unified_sr, bool estimate, bool dlaa, bool video_sr) noexcept {
+  return carrier && unified_sr && estimate && !dlaa && !video_sr;
+}
+
+inline constexpr bool CanUpscale(uint32_t width, uint32_t height, uint32_t target_width, uint32_t target_height) noexcept {
+  return width && height && target_width > width && target_height > height;
+}
+
 enum class State : uint8_t { NOT_ATTACHED, PREPARING, ACTIVE, UNAVAILABLE, UNSUPPORTED, FAILED, BUSY, OFF };
 
 struct Observation {
@@ -42,6 +50,10 @@ struct Observation {
   uint32_t guide_width = 0, guide_height = 0;
   bool flow_deferred = false;
   uint64_t accepted = 0;
+  int preset = 0;
+  const char* sr_motion = "none";
+  const char* sr_depth = "none";
+  const char* reason = "not_attached";
 };
 
 struct OutputStatus {
@@ -50,6 +62,14 @@ struct OutputStatus {
   Observation latest;
 };
 inline OutputStatus output;
+// Present SR evaluates a final image. It neither owns a game SR binding
+// nor counts as an RTX Video Super Resolution evaluation.
+inline OutputStatus present_sr;
+
+inline Observation SnapshotPresentSr() {
+  std::shared_lock lock(present_sr.mutex);
+  return present_sr.latest;
+}
 
 inline Observation Snapshot() {
   std::shared_lock lock(output.mutex);

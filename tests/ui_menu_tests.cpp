@@ -7,8 +7,10 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -72,9 +74,15 @@ HANDLE WINAPI Set(UINT format, HANDLE memory) {
 }
 }  // namespace clipboard_fixture
 std::string fg_method_preview;
+struct CarrierPanelFixture {
+  uint32_t observed = 0;
+  std::map<std::string, std::string> previews;
+};
+std::optional<CarrierPanelFixture> carrier_panel;
 namespace ImGui {
 inline bool ObservedBeginCombo(const char* id, const char* preview, ImGuiComboFlags flags = 0) {
   if (std::string_view(id) == "##fg_method") fg_method_preview = preview;
+  if (carrier_panel && preview != nullptr) carrier_panel->previews.insert_or_assign(id, preview);
   return BeginCombo(id, preview, flags);
 }
 inline void ObservedTextV(const char* fmt, va_list args) {
@@ -403,6 +411,116 @@ extern "C" __declspec(dllexport) void ReShadeSetConfigValue(
   if (!WritePrivateProfileStringA(section, key, value, ".\\ReShade.ini")) {
     std::abort();
   }
+}
+
+static void CheckDriverEndpointControls(const auto& check) {
+  namespace drs = renodx::addons::dlss5::driver_game_settings;
+  using drs::Access;
+  using drs::Endpoint;
+  using drs::Kind;
+  // State::Start submits the real worker. Replace both write paths and the
+  // database read so that even an incorrect dispatch cannot edit a profile.
+  struct Fixture {
+    drs::Snapshot reply;
+    std::atomic_bool reading{false}, resume{false};
+    unsigned writes = 0, ordinary = 0, reads = 0;
+    Endpoint target = Endpoint::OUTPUT;
+    std::optional<uint32_t> value;
+    drs::Setting expected;
+    int32_t result = 0;
+  };
+  static Fixture fixture;
+  ui::driver_settings::State state;
+  state.read = [] {
+    ++fixture.reads;
+    fixture.reading.store(true, std::memory_order_release);
+    const auto deadline = GetTickCount64() + 5000;
+    while (!fixture.resume.load(std::memory_order_acquire)) {
+      if (GetTickCount64() >= deadline) throw std::runtime_error("Endpoint readback was not released");
+      Sleep(1);
+    }
+    return fixture.reply;
+  };
+  state.write = [](Kind, std::optional<uint32_t>) -> int32_t {
+    ++fixture.ordinary;
+    return -5;
+  };
+  state.write_endpoint = [](Endpoint target, const drs::Snapshot& expected, Kind kind,
+                            std::optional<uint32_t> value) -> int32_t {
+    ++fixture.writes;
+    fixture.target = target;
+    fixture.value = value;
+    fixture.expected = target == Endpoint::SOURCE ? expected.source_fps : expected.fps;
+    return kind == Kind::FPS_LIMIT ? fixture.result : -5;
+  };
+  const auto complete = [&] {
+    const auto deadline = GetTickCount64() + 5000;
+    while (state.pending && !state.pending->done.load(std::memory_order_acquire) && GetTickCount64() < deadline) {
+      Sleep(1);
+    }
+    check(state.Busy() && !state.RestoringGlobal() && !state.Poll() && !state.Busy(),
+          "endpoint readback completes without switching the Streamline limiter");
+  };
+
+  state.endpoint = Endpoint::SOURCE;
+  state.snapshot = {.status = 0, .fps = {116, false, 0}, .source_pid = 11, .source_status = 0,
+                    .source_fps = {90, false, 0}, .source_profile = {.access = Access::SHARED},
+                    .output_profile = {.access = Access::DEDICATED}};
+  state.Start(Kind::FPS_LIMIT, 97, false, Endpoint::SOURCE);
+  check(!state.Busy() && state.write_status == -1, "a shared source cannot queue a manual write");
+  state.snapshot.source_profile.access = Access::CREATABLE;
+  state.Start(Kind::GSYNC, 0, false, Endpoint::SOURCE);
+  check(!state.Busy() && state.write_status == -1, "the combined VRR policy stays read-only on both endpoints");
+
+  const auto saved = drs::saved_limit.exchange(116);
+  state.source_limit.editing = state.limit.editing = state.reflex_limit.editing = true;
+  fixture.reply = state.snapshot;
+  fixture.reply.source_fps.value = 97;
+  fixture.reply.source_profile.access = Access::DEDICATED;
+  state.Start(Kind::FPS_LIMIT, 97, false, Endpoint::SOURCE);
+  const auto deadline = GetTickCount64() + 5000;
+  while (!fixture.reading.load(std::memory_order_acquire) && GetTickCount64() < deadline) {
+    Sleep(1);
+  }
+  const bool waiting = fixture.reading.load(std::memory_order_acquire) && !state.Poll() && state.Busy()
+      && state.snapshot.source_fps.value == 90 && state.source_limit.editing && drs::saved_limit.load() == 116;
+  state.endpoint = Endpoint::OUTPUT;
+  state.Start(Kind::FPS_LIMIT, 138, false, Endpoint::OUTPUT);
+  fixture.resume.store(true, std::memory_order_release);
+  complete();
+  check(waiting && fixture.writes == 1 && fixture.target == Endpoint::SOURCE && fixture.value == 97
+            && fixture.expected == drs::Setting{90, false, 0} && !state.write_status
+            && state.snapshot.source_fps.value == 97 && !state.source_limit.editing && state.limit.editing
+            && state.reflex_limit.editing && drs::saved_limit.load() == 116,
+        "a delayed source receipt cannot overwrite an output edit or show success on the other endpoint");
+
+  state.endpoint = Endpoint::SOURCE;
+  state.source_limit.editing = true;
+  state.Start(Kind::FPS_LIMIT, 116, false, Endpoint::SOURCE);
+  complete();
+  check(state.write_status == -1 && state.source_limit.editing && drs::saved_limit.load() == 116,
+        "a matching output value cannot confirm a mismatched source cap");
+  fixture.reply.source_fps = {.status = drs::internal::kSettingNotFound};
+  state.Start(Kind::FPS_LIMIT, std::nullopt, true, Endpoint::SOURCE);
+  complete();
+  check(state.write_status == 0 && !state.source_limit.editing && drs::saved_limit.load() == 116,
+        "restoring source inheritance preserves the presenting process's saved cap");
+
+  state.endpoint = Endpoint::OUTPUT;
+  fixture.reply.fps = {0, false, 0};
+  fixture.result = -5;
+  state.Start(Kind::FPS_LIMIT, 0, false, Endpoint::OUTPUT);
+  complete();
+  check(state.write_status == -5 && state.limit.editing && drs::saved_limit.load() == 116,
+        "a coincidentally matching read cannot turn a rejected output edit into success");
+  fixture.result = 0;
+  state.Start(Kind::FPS_LIMIT, 0, false, Endpoint::OUTPUT);
+  complete();
+  check(state.write_status == 0 && !state.limit.editing && state.reflex_limit.editing && drs::saved_limit.load() == 0
+            && fixture.target == Endpoint::OUTPUT && fixture.writes == 5 && fixture.reads == 5 && !fixture.ordinary,
+        "only a verified output edit updates the Streamline cap without changing the Reflex draft");
+  drs::saved_limit.store(saved);
+  std::puts("PASS driver endpoint controls evidence=CPU+MOCK delayed-readback=isolated");
 }
 
 void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
@@ -819,6 +937,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         check(clear.write_status == 0 && driver::saved_limit.load() == 0,
               "a confirmed inherited Off value remains a valid saved cap");
         driver::saved_limit.store(previous_saved);
+        CheckDriverEndpointControls(check);
 
         check(mfg::VrrPresetFps(60) == 59 && mfg::VrrPresetFps(120) == 116 && mfg::VrrPresetFps(144) == 138
                   && mfg::VrrPresetFps(480) == 416 && mfg::VrrPresetFps(500) == 0 && mfg::VrrPresetFps(0) == 0
@@ -828,6 +947,18 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                   && !mfg::PreferNativeVrr(std::nullopt, 116) && !mfg::PreferNativeVrr(0, 0),
               "only the current display's matching Reflex preset can yield to native dynamic VRR");
         std::puts("PASS Streamline limits evidence=CPU startup bounds interval driver-handoff");
+      }
+      {
+        namespace input = renodx::addons::dlss5::fg::input;
+        check(!input::CarrierSupports(input::Source::NEXUS, false, false)
+                  && input::CarrierSupports(input::Source::NEXUS, false, true)
+                  && input::CarrierSupports(input::Source::NEXUS, true, false),
+              "Carrier guided models require estimation and color-only models can run without it");
+        for (uint32_t i = 1; i <= input::kLastSource; ++i) {
+          const auto source = static_cast<input::Source>(i);
+          check(!input::CarrierSupports(source, false, true) && !input::CarrierSupports(source, true, true),
+                "a saved game input cannot acquire a Carrier output");
+        }
       }
       {
         namespace panel = ui::independent_fg_panel;
@@ -2186,6 +2317,7 @@ int main() {
     bool preset_latin_font = false;
     const ui::MonitorInputs* monitor_fixture = nullptr;
     const update::Snapshot* update_fixture = nullptr;
+    renodx::addons::dlss5::sr::video::Observation carrier_sr_fixture;
     const ui::MonitorInputs* resolution_observed_fixture = nullptr;
     float resolution_observed_bottom = 0.f;
     bool adaptive_editor_fixture = false;
@@ -2323,6 +2455,19 @@ int main() {
         }
         runtime::preset_ui::DrawManager();
         if (preset_latin_font) ImGui::PopFont();
+      } else if (carrier_panel) {
+        runtime::RefreshUiLanguage();
+        ui::SetTheme(runtime::ui_theme_choice.load());
+        ui::StyleScope theme;
+        ui::PushPanelTheme(theme);
+        carrier_panel->previews.clear();
+        ImGui::BeginGroup();
+        runtime::DrawCarrierQueueLimit(ui::kModernText, carrier_panel->observed);
+        runtime::DrawCarrierSrStatus(ui::kModernText, carrier_sr_fixture);
+        ImGui::Spacing();
+        ui::driver_settings::DrawCarrierProfile(true);
+        ImGui::EndGroup();
+        snapshot_regions.insert_or_assign("carrier_controls", ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
       } else if (update_fixture != nullptr) {
         runtime::RefreshUiLanguage();
         ui::SetTheme(runtime::ui_theme_choice.load());

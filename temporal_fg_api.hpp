@@ -27,6 +27,14 @@ inline constexpr bool IsHdrFrontendAbi(uint32_t version) noexcept {
   return version == HDR_FRONTEND_ABI_VERSION || version == HDR_HOST_GUI_FRONTEND_ABI_VERSION;
 }
 inline constexpr GUID HDR_OUTPUT_DXGI{0x518e148e, 0x77c0, 0x463d, {0xbf, 0xf7, 0x1a, 0x06, 0x28, 0x9e, 0xa9, 0xac}};
+// Optional owner receipt. A frontend may absorb an inapplicable metadata
+// call with S_OK, so only a successful call on its output advances accepted.
+inline constexpr GUID HDR_METADATA_OUTPUT_DXGI{0xd499698c, 0x232a, 0x4001, {0xb8, 0xe0, 0xb8, 0xce, 0xe4, 0x77, 0x82, 0xcc}};
+struct HdrMetadataOutputDxgi {
+  uint64_t generation = 0, accepted = 0;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_CUSTOM;
+};
 inline constexpr wchar_t INDEPENDENT_FFX_DX12_DLL[] = L"nexus-ffx-dx12.dll";
 inline constexpr GUID VIDEO_OUTPUT_DXGI{0x674d7c35, 0x24b7, 0x4238, {0x8b, 0x41, 0x9d, 0x62, 0x7d, 0x2a, 0xb7, 0x78}};
 

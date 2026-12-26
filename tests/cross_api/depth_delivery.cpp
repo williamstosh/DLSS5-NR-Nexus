@@ -1,0 +1,198 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+
+// CPU-only x64 fixture. COM addresses are opaque identity tokens. No device,
+// window, shared texture or real queue is created by this test.
+#define NR_NEXUS_CARRIER_HOST 1
+#include "../../bridge/depth_delivery.hpp"
+#include "../../bridge/depth_import.hpp"
+#include "parity_receipt.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <thread>
+
+namespace {
+using namespace renodx::addons::dlss5::bridge;
+
+void Check(bool condition, const char* reason) {
+  if (!condition) {
+    std::fprintf(stderr, "depth_delivery: %s\n", reason);
+    std::exit(1);
+  }
+}
+
+template <class T>
+T* Token(uintptr_t id) {
+  return reinterpret_cast<T*>(id);
+}
+
+constexpr auto SAME = [](auto* a, auto* b) { return a && a == b; };
+
+void CheckImports() {
+  // Real, harmless kernel objects exercise duplicate-handle alias detection.
+  // Format queries and D3D12 opens are the only simulated operations here.
+  OwnedHandle first(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+  OwnedHandle second(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+  OwnedHandle third(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+  HANDLE duplicate = nullptr;
+  Check(first && second && third && DuplicateHandle(GetCurrentProcess(), first.get(), GetCurrentProcess(),
+                                                   &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS), "fixture handles");
+  OwnedHandle alias(duplicate);
+  const auto frame = [](const OwnedHandle& handle, DXGI_FORMAT format) {
+    return DepthFrame{.texture = reinterpret_cast<uintptr_t>(handle.get()), .resource_generation = 4, .format = format};
+  };
+  const auto half = frame(first, DXGI_FORMAT_R16_FLOAT);
+  const auto full = frame(third, DXGI_FORMAT_R32_FLOAT);
+  uint64_t now = 1000;
+  uint32_t probes = 0, opens = 0, warnings = 0;
+  HRESULT half_support = S_OK, full_support = S_OK;
+  const auto probe = [&](DXGI_FORMAT format) {
+    ++probes;
+    return format == DXGI_FORMAT_R16_FLOAT ? half_support : full_support;
+  };
+  const auto report = [&](uint32_t, DXGI_FORMAT, DepthImportResult failed, DepthDemand next, uint32_t delay) {
+    Check(FAILED(failed.hr) && failed.stage && ((next == DepthDemand::NONE && delay)
+          || (next == DepthDemand::FLOAT32 && !delay)), "diagnostic distinguishes retry from upgrade");
+    ++warnings;
+  };
+  DepthImportPlan plan;
+  const auto demand = [&](bool active = true) { return plan.Demand(active, now, probe, report); };
+  const auto offer = [&](uint32_t slot, const DepthFrame& source, HRESULT hr = S_OK, bool reading = false) {
+    return plan.Offer(slot, source, reading, now, probe, [&] {
+      ++opens;
+      return DepthImportResult{hr, "open"};
+    }, report);
+  };
+
+  Check(demand(false) == DepthDemand::NONE && !probes, "no probe while idle");
+  Check(demand() == DepthDemand::AUTO && demand() == DepthDemand::AUTO && probes == 1, "cached support");
+  Check(offer(0, half) && offer(0, half) && opens == 1, "one open per usable binding");
+  Check(!offer(1, half) && opens == 1, "same number cannot span slots");
+  now += 250;
+  Check(!offer(1, frame(alias, DXGI_FORMAT_R16_FLOAT)) && opens == 1, "duplicate object cannot span slots");
+  now += 500;
+  Check(!offer(1, frame(second, DXGI_FORMAT_R16_FLOAT), DXGI_ERROR_UNSUPPORTED)
+            && demand() == DepthDemand::FLOAT32 && opens == 2, "permanent R16 open rejection");
+  Check(!offer(0, half) && !offer(0, full, S_OK, true) && opens == 2, "stale half and outstanding read");
+  Check(offer(0, full) && offer(0, full) && opens == 3 && !offer(0, half), "one replacement after receipt");
+  Check(!offer(0, frame(second, DXGI_FORMAT_R32_FLOAT)) && opens == 3, "cannot replace the R32 handle");
+  now += 250;
+  Check(!offer(2, frame(alias, DXGI_FORMAT_R32_FLOAT)) && opens == 3, "retired half remains reserved");
+  now += 250;
+  Check(demand(false) == DepthDemand::NONE && demand() == DepthDemand::FLOAT32, "hot enable keeps precision");
+
+  plan = {};
+  opens = 0;
+  Check(demand() == DepthDemand::AUTO && !offer(0, half, E_OUTOFMEMORY), "new generation, transient R16");
+  now += 249;
+  Check(demand() == DepthDemand::NONE && !offer(0, half) && opens == 1, "no conversion or import during backoff");
+  ++now;
+  Check(demand() == DepthDemand::AUTO && offer(0, half) && opens == 2, "retry same R16 without upgrade");
+
+  plan = {};
+  half_support = E_OUTOFMEMORY;
+  Check(demand() == DepthDemand::NONE, "unavailable R16 probe");
+  half_support = S_OK;
+  now += 249;
+  Check(demand() == DepthDemand::NONE, "transient probe pauses producer");
+  ++now;
+  Check(demand() == DepthDemand::AUTO, "retry half probe without forcing R32");
+
+  plan = {};
+  half_support = DXGI_ERROR_UNSUPPORTED;
+  full_support = E_OUTOFMEMORY;
+  Check(demand() == DepthDemand::NONE, "unsupported half and temporarily unavailable full");
+  full_support = S_OK;
+  now += 250;
+  Check(demand() == DepthDemand::FLOAT32 && !offer(0, half), "retry capability without downgrade");
+  warnings = opens = 0;
+  for (const auto delay : {250u, 500u, 1000u, 2000u, 4000u, 4000u}) {
+    Check(!offer(0, full, E_INVALIDARG), "failed full import");
+    now += delay - 1;
+    Check(demand() == DepthDemand::NONE && !offer(0, full), "bounded silence");
+    ++now;
+    Check(demand() == DepthDemand::FLOAT32, "retry enabled");
+    Check(offer(1, frame(second, DXGI_FORMAT_R32_FLOAT)), "neighbor can recover independently");
+  }
+  Check(opens == 7 && warnings > 0 && warnings < 6 && offer(0, full) && opens == 8, "bounded retries and warnings");
+}
+}  // namespace
+
+int main() {
+  CheckImports();
+  const DepthKey key{13, 45, 7};
+  const SourceIdentity source{.generation = key.generation, .sequence = key.sequence,
+                              .display_epoch = key.display_epoch, .publisher_thread = GetCurrentThreadId()};
+  const DepthDelivery offer{
+      .key = key, .application = Token<IUnknown>(1), .application_color = Token<IUnknown>(2),
+      .queue = Token<ID3D12CommandQueue>(3), .device = Token<ID3D12Device>(4),
+      .width = 1920, .height = 1080};
+  const auto request = [&](DepthDelivery& view, const SourceIdentity& identity) {
+    return view.Request(identity, offer.application, offer.application_color, offer.queue, offer.device,
+                        offer.width, offer.height, SAME);
+  };
+  Check(!CurrentDepth(key), "outside Present");
+  auto view = offer;
+  {
+    const DepthScope scope(view);
+    Check(CurrentDepth(key) == &view, "current frame lookup");
+    Check(!NexusQueryCarrierDepthV1(sizeof(DepthDelivery) - 1, &key), "ABI size");
+    Check(!CurrentDepth({14, 45, 7}) && !CurrentDepth({13, 46, 7}) && !CurrentDepth({13, 45, 8}),
+          "source generation, sequence and display epoch");
+    std::thread other([&] { Check(!CurrentDepth(key), "wrong thread"); });
+    other.join();
+    auto nested = offer;
+    ++nested.key.sequence;
+    {
+      const DepthScope repeat(nested);
+      Check(!CurrentDepth(key) && CurrentDepth(nested.key) == &nested, "nested Present isolation");
+    }
+    Check(CurrentDepth(key) == &view, "restored scope");
+    auto other_source = source;
+    other_source.redraw = 1;
+    Check(!request(view, other_source), "editor redraw");
+    other_source = source;
+    other_source.editing = 1;
+    Check(!request(view, other_source), "editing");
+    other_source = source;
+    ++other_source.publisher_thread;
+    Check(!request(view, other_source), "publisher identity");
+    other_source = source;
+    ++other_source.sequence;
+    Check(!request(view, other_source) && !view.requested, "stale source");
+    Check(request(view, source) && view.requested && !view.BeginRead(), "request before first allocation");
+  }
+  Check(!CurrentDepth(key), "expired scope");
+  for (unsigned i = 0; i < 6; ++i) {
+    view = offer;
+    switch (i) {
+      case 0: view.application = Token<IUnknown>(5); break;
+      case 1: view.application_color = Token<IUnknown>(6); break;
+      case 2: view.queue = Token<ID3D12CommandQueue>(7); break;
+      case 3: view.device = Token<ID3D12Device>(8); break;
+      case 4: ++view.width; break;
+      case 5: ++view.height; break;
+    }
+    Check(!request(view, source) && !view.requested, "foreign application, buffer, queue, device or size");
+  }
+  const DepthHistory native{6, DXGI_FORMAT_R16_FLOAT, 0};
+  for (bool discard : {true, false}) {
+    view = offer;
+    view.image = Token<ID3D12Resource>(9);
+    view.history = native;
+    Check(!view.BeginRead() && request(view, source) && view.BeginRead(), "only a requested image can be read");
+    Check(!view.BeginRead() && !request(view, source) && view.value == UINT64_MAX, "one reader per image");
+    Check(view.Resolve(nullptr, discard ? 0 : UINT64_MAX, SAME) == discard, "discard versus failed Signal");
+    Check(view.value == (discard ? 0 : UINT64_MAX) && !view.Resolve(nullptr, 0, SAME), "one resolution");
+  }
+  Check(native == DepthHistory{6, DXGI_FORMAT_R16_FLOAT, 0}
+            && native != DepthHistory{7, DXGI_FORMAT_R16_FLOAT, 0}
+            && native != DepthHistory{6, DXGI_FORMAT_R16_FLOAT, 1}
+            && native != DepthHistory{6, DXGI_FORMAT_R16_FLOAT, 0, 1}
+            && native != DepthHistory{6, DXGI_FORMAT_R32_FLOAT, 0}
+            && native != DepthHistory{}, "history ignores slot rotation, tracks generation, capture point, direction and format");
+  std::puts("NR_RELEASE_PARITY carrier-present-sr depth frame=matched demand=explicit foreign=refused "
+            "read=once discard=allowed failed-signal=pending history=source");
+  nr::test::cross_api::Receipt("carrier-present-sr");
+  return 0;
+}

@@ -3,7 +3,10 @@
 param(
     [Parameter(Mandatory)][string]$PythonExe,
     [string]$WorkDirectory = (Join-Path $PSScriptRoot '../.local/reshade-package'),
-    [string[]]$ArchiveCache = @()
+    [string[]]$ArchiveCache = @(),
+    [ValidateSet('x64','x86')][string]$Architecture = 'x64',
+    [switch]$D3D10Compatibility,
+    [switch]$BridgeSupport
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,6 +18,9 @@ if ((Get-Item -LiteralPath $root).Attributes -band [IO.FileAttributes]::ReparseP
 }
 $lockPath = Join-Path $PSScriptRoot '../host/reshade-build.lock.json'
 $lock = Get-Content -Raw -LiteralPath $lockPath | ConvertFrom-Json
+$Architecture = $Architecture.ToLowerInvariant()
+$solutionPlatform = if ($Architecture -eq 'x86') { '32-bit' } else { $lock.solutionPlatform }
+$stageName = if ($Architecture -eq 'x86') { 'stage32' } else { 'stage' }
 $python = (Resolve-Path -LiteralPath $PythonExe).Path
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
 $msbuild = & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild/**/Bin/amd64/MSBuild.exe' |
@@ -22,7 +28,7 @@ $msbuild = & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuil
 $vsRoot = & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -property installationPath |
     Select-Object -First 1
 if (-not $msbuild -or -not $vsRoot) { throw 'Visual Studio x64 MSBuild was not found.' }
-$vcBin = Join-Path $vsRoot "VC/Tools/MSVC/$($lock.toolchain.msvc)/bin/Hostx64/x64"
+$vcBin = Join-Path $vsRoot "VC/Tools/MSVC/$($lock.toolchain.msvc)/bin/Hostx64/$Architecture"
 if (-not (Test-Path -LiteralPath (Join-Path $vcBin 'cl.exe') -PathType Leaf)) { throw 'The locked MSVC toolset is missing.' }
 $sdkHeaders = Join-Path ${env:ProgramFiles(x86)} "Windows Kits/10/Include/$($lock.toolchain.windowsSdk)/um/windows.h"
 if (-not (Test-Path -LiteralPath $sdkHeaders -PathType Leaf)) { throw 'The locked Windows SDK is missing.' }
@@ -37,8 +43,8 @@ foreach ($name in 'TEMP','TMP','TMPDIR','LOCALAPPDATA','APPDATA','MSBUILDDISABLE
 }
 $setupLock = [IO.File]::Open((Join-Path $root '.setup.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 try {
-    if (Test-Path -LiteralPath (Join-Path $root 'stage')) {
-        throw 'A ReShade package is already staged. Use it or choose a fresh WorkDirectory.'
+    if (Test-Path -LiteralPath (Join-Path $root $stageName)) {
+        throw "A ReShade $Architecture package is already staged. Use it or choose a fresh WorkDirectory."
     }
     $env:TEMP = $env:TMP = $env:TMPDIR = $childTemp
     $env:LOCALAPPDATA = Join-Path $childTemp 'local'
@@ -59,6 +65,29 @@ try {
     foreach ($cache in $ArchiveCache) { $prepare += @('--cache', (Resolve-Path -LiteralPath $cache).Path) }
     & $python -I -B (Join-Path $PSScriptRoot 'reshade-package/prepare_sources.py') @prepare
     if ($LASTEXITCODE -ne 0) { throw 'Pinned source preparation failed.' }
+
+    # DX10 and 10.1 can both supply the shader compiler. Leave that utility
+    # with the system DLL chosen by the game. Keep proxy exports and device
+    # creation intact. This only changes the freshly extracted build input.
+    $compatibility = $null
+    if ($D3D10Compatibility -or $BridgeSupport) {
+        $manager = Join-Path $source 'source/hook_manager.cpp'
+        $before = (Get-FileHash -LiteralPath $manager).Hash
+        if ($before -cne '926B0A0D376A9A985E0E809D68F670BBDE27041722AFC5573B413E13D9F89A83') {
+            throw 'Review the D3D10 compiler compatibility rule against the new ReShade revision.'
+        }
+        $original = [IO.File]::ReadAllText($manager)
+        $anchor = 'std::strcmp(symbol.name, "CompatValue") != 0 &&'
+        $filter = '(method != hook_method::function_hook || std::strcmp(symbol.name, "D3D10CompileShader") != 0) &&'
+        if ([regex]::Matches($original, [regex]::Escape($anchor)).Count -ne 1) { throw 'Unexpected ReShade source.' }
+        [IO.File]::WriteAllText($manager, $original.Replace($anchor, $filter + "`n`t`t`t" + $anchor))
+        $compatibility = [ordered]@{ rule='d3d10-system-compiler/1'; file='source/hook_manager.cpp'
+            original=$before; effective=(Get-FileHash -LiteralPath $manager).Hash }
+    }
+    $bridgeHdr = if ($BridgeSupport) {
+        . (Join-Path $PSScriptRoot 'reshade-package/bridge-rules.ps1')
+        New-BridgeReShadeReceipt -RunDirectory $run -Revision $lock.source.revision -Compatibility $compatibility
+    }
 
     # The generated header is absent from the official archive. Seed the tag
     # version as git describe would so the unmodified Release prebuild sets .1.
@@ -86,19 +115,20 @@ try {
     }
 
     $buildArgs = @((Join-Path $source 'ReShade.sln'), '/t:ReShade', "/p:Configuration=$($lock.configuration)",
-        "/p:Platform=$($lock.solutionPlatform)", "/p:VCToolsVersion=$($lock.toolchain.msvc)",
+        "/p:Platform=$solutionPlatform", "/p:VCToolsVersion=$($lock.toolchain.msvc)",
         "/p:WindowsTargetPlatformVersion=$($lock.toolchain.windowsSdk)", '/p:CL_MPCount=4', '/m:2', '/nr:false',
         '/nologo', '/v:minimal', "/bl:$run/build.binlog")
     [ordered]@{schema='nr-nexus-reshade-local-build/1'; revision=$lock.source.revision; temp=$childTemp;
+        architecture=$Architecture; solutionPlatform=$solutionPlatform; compatibility=$compatibility; bridgeHdr=$bridgeHdr;
         lockSha256=(Get-FileHash -LiteralPath $lockPath).Hash; python=$python; pythonVersion=$pythonVersion;
         msbuild=$msbuild; msbuildFileVersion=(Get-Item -LiteralPath $msbuild).VersionInfo.FileVersion;
         compiler=(Join-Path $vcBin 'cl.exe'); dumpbin=(Join-Path $vcBin 'dumpbin.exe'); buildArgs=$buildArgs; gladArgs=$gladArgs;
         khronos=@($specifications | ForEach-Object { @{ name=$_.Name; sha256=(Get-FileHash -LiteralPath $_.FullName).Hash } })
-    } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $run 'build-inputs.json') -Encoding utf8NoBOM
+    } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $run 'build-inputs.json') -Encoding utf8NoBOM
     Write-Output "Build evidence: $run"
     & $msbuild @buildArgs 2>&1 | Tee-Object -FilePath (Join-Path $run 'build.log')
     if ($LASTEXITCODE -ne 0) { throw "ReShade build failed ($LASTEXITCODE)." }
-    & (Join-Path $PSScriptRoot 'reshade-package/stage.ps1') -WorkDirectory $root -BuildRun $run
+    & (Join-Path $PSScriptRoot 'reshade-package/stage.ps1') -WorkDirectory $root -BuildRun $run -StageName $stageName -ArchiveCache $ArchiveCache
 } finally {
     $setupLock.Dispose()
     foreach ($name in $savedEnvironment.Keys) {

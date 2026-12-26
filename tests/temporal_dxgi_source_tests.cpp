@@ -11,6 +11,7 @@
 
 #include "../temporal_dxgi_native.hpp"
 #include "../temporal_guides.hpp"
+#include "../temporal/standalone_xefg_output_factory.hpp"
 
 namespace dxgi = renodx::addons::dlss5::temporal_dxgi;
 namespace guides = renodx::addons::dlss5::temporal_guides;
@@ -28,12 +29,18 @@ struct SourceSwapchain : IDXGISwapChain2 {
   ULONG references = 1;
   HRESULT query_result = S_OK;
   HRESULT size_result = S_OK;
+  SourceSwapchain* receiver = nullptr;
+  BOOL exclusive = FALSE;
+  HRESULT fullscreen_result = S_OK;
+  unsigned fullscreen_queries = 0;
   UINT width = 96, height = 64;
   unsigned size_queries = 0;
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** output) override {
     if (output == nullptr) return E_POINTER;
     *output = nullptr;
-    if (iid != IID_IUnknown && iid != __uuidof(IDXGISwapChain2)) return E_NOINTERFACE;
+    constexpr GUID unwrapped{0x7f2c9a11, 0x3b4e, 0x4d6a, {0x81, 0x2f, 0x5e, 0x9c, 0xd3, 0x7a, 0x1b, 0x42}};
+    if (iid == unwrapped && receiver) return receiver->QueryInterface(IID_IUnknown, output);
+    if (iid != IID_IUnknown && iid != __uuidof(IDXGISwapChain) && iid != __uuidof(IDXGISwapChain2)) return E_NOINTERFACE;
     if (FAILED(query_result)) return query_result;
     *output = static_cast<IDXGISwapChain2*>(this);
     AddRef();
@@ -49,7 +56,11 @@ struct SourceSwapchain : IDXGISwapChain2 {
   HRESULT STDMETHODCALLTYPE Present(UINT, UINT) override { return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE GetBuffer(UINT, REFIID, void**) override { return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL, IDXGIOutput*) override { return E_NOTIMPL; }
-  HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL*, IDXGIOutput**) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL* actual, IDXGIOutput**) override {
+    ++fullscreen_queries;
+    *actual = exclusive;
+    return fullscreen_result;
+  }
   HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC*) override { return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT, UINT, UINT, DXGI_FORMAT, UINT) override { return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC*) override { return E_NOTIMPL; }
@@ -89,6 +100,41 @@ guides::Frame Frame(dxgi::SourceSize size, uint64_t sequence) {
 }
 
 void MockCases() {
+  {
+    using renodx::addons::dlss5::temporal_backend::standalone_xefg_output::PhysicalFullscreen;
+    SourceSwapchain proxy, receiver;
+    proxy.receiver = &receiver;
+    proxy.exclusive = TRUE;
+    PhysicalFullscreen physical;
+    receiver.fullscreen_result = DXGI_STATUS_MODE_CHANGE_IN_PROGRESS;
+    physical.Observe(physical.Read(&proxy));
+    Check(!physical.LastConfirmedWindowed() && !physical.mode.Windowed() && physical.recheck,
+          "an unavailable initial reading cannot establish a windowed receiver");
+    receiver.fullscreen_result = S_OK;
+    physical.Observe(physical.Read(&proxy), DXGI_STATUS_MODE_CHANGE_IN_PROGRESS);
+    Check(physical.mode.Windowed() && physical.recheck && !proxy.fullscreen_queries && receiver.fullscreen_queries == 2,
+          "an in-progress virtual exclusive request still has a windowed physical receiver");
+    receiver.exclusive = TRUE;
+    physical.Observe(physical.Read(&proxy, false));
+    Check(physical.mode.exclusive && !physical.recheck && !proxy.fullscreen_queries, "the receiver completed a real transition");
+    receiver.exclusive = FALSE;
+    receiver.fullscreen_result = E_FAIL;
+    physical.Observe(physical.Read(&proxy));
+    Check(physical.mode.query == E_FAIL && physical.mode.exclusive && physical.recheck,
+          "failed readback preserves the last confirmed exclusive state");
+    receiver.fullscreen_result = S_OK;
+    physical.Observe(physical.Read(&proxy));
+    Check(physical.mode.Windowed() && !physical.recheck, "the receiver confirms windowed recovery");
+    proxy.receiver = nullptr;
+    physical.Observe(physical.Read(&proxy));
+    Check(physical.mode.query == E_NOINTERFACE && !physical.mode.Windowed() && physical.LastConfirmedWindowed()
+              && !proxy.fullscreen_queries,
+          "lost receiver never falls back to the application's virtual fullscreen report");
+    PhysicalFullscreen direct;
+    direct.Observe(direct.Read(&proxy));
+    Check(direct.mode.exclusive && proxy.fullscreen_queries == 1 && receiver.references == 1 && proxy.references == 1,
+          "direct readback works without retaining an extra swapchain reference");
+  }
   SourceSwapchain chain;
   auto size = dxgi::ReadSourceSize(&chain, 96, 64);
   Check(size && size->width == 96 && size->height == 64, "initial full source");

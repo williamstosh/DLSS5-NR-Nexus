@@ -382,6 +382,9 @@ Result Update(const std::filesystem::path& path, Request request, Reader read, W
 }
 
 inline Result Update(const std::filesystem::path& path, Request request) {
+  // The carrier executable can represent many games. Its profile and the
+  // source's independent cap are not a single game's migration journal.
+  if (bridge::IsCarrierProcess()) return {.status = Status::DISABLED, .enabled = false};
   return Update(path, std::move(request), drs::ReadFpsProfile, drs::WriteFpsProfile);
 }
 }  // namespace renodx::addons::dlss5::streamline_driver_takeover

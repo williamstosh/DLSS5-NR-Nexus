@@ -9,7 +9,13 @@ param(
     [switch]$RefreshChangedInputs,
     [string]$UiRefreshOriginCommit,
     [string]$PartialAllCheckpoint,
-    [hashtable]$PartialAllSetup = @{}
+    [hashtable]$PartialAllSetup = @{},
+    [string]$ReShadeArchivePath,
+    [string]$ReShadeV3Directory,
+    [string]$ReShadeV4Directory,
+    [string]$ReShadeV5Directory,
+    [string]$ReShadeV6Directory,
+    [string]$ReShadeUnmodifiedDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,9 +30,10 @@ $previousCl = $env:CL
 $outcome = 'Failed'
 $policySuites = @('edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution')
 $srSuites = @('sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')
-$suites = @('native','sdr-policy','hdr-policy','scope','config','constants','stage-plan') +
+$crossApiSuites = @(Get-CrossApiParitySuites)
+$suites = $crossApiSuites + @('native','sdr-policy','hdr-policy','scope','config','constants','stage-plan') +
     $policySuites + $srSuites + @('driver-limiter-policy','copy-slots','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','host-gui-dx12','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','lifecycle','fg-native','look-motion-ring','update','update-lifecycle')
-$explicitOffSuites = $srSuites + @('fg-native','look-motion-ring','adaptive-resolution','update','update-lifecycle','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan')
+$explicitOffSuites = $crossApiSuites + $srSuites + @('fg-native','look-motion-ring','adaptive-resolution','update','update-lifecycle','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan')
 $independentCases = [ordered]@{
     'native-prefg-resolution'='^PASS native-prefg-resolution hardware=0 steady_pairs_observed='
     'present-chain'='^PASS B1 WARP format=DXGI_FORMAT_R8G8B8A8_UNORM source_input='
@@ -289,6 +296,7 @@ try {
     })
     if ($monitorSessionReceipt.Count -ne 1) { throw 'PresentMon CPU helper lifecycle contracts did not complete.' }
     $summary['presentMonSession'] = @{status='Passed'; evidence='CPU+MOCK'; receipt=$monitorSessionReceipt[0]}
+    $summary['crossApiDisplayInputs'] = Test-CrossApiDisplayInputs $OutputDirectory $ReShadeArchivePath $ReShadeV3Directory $ReShadeV4Directory $ReShadeV5Directory $ReShadeV6Directory $ReShadeUnmodifiedDirectory
 
     $registration = Get-ReleaseParityRegistration -SourceRoot $repo -AllowPending
     $summary['releaseParity'] = [ordered]@{ status='Running'; pending=$registration.pending; rows=@(); builds=@{} }
@@ -298,6 +306,7 @@ try {
     }
     $hostRoot = Join-Path $repo '.local/renodx'
     $buildContext = Get-ReleaseParityBuildContext $repo $hostRoot
+    $summary['crossApiComponents'] = Test-CrossApiComponentPairs $OutputDirectory $registration
     $parityCases = @($registration.rows | ForEach-Object { $_.cases })
     $pairedFgCases = @($parityCases | Where-Object suite -CEQ 'fg-native' | ForEach-Object name | Select-Object -Unique)
     $pairedBridgeCases = @($parityCases | Where-Object suite -CEQ 'bridge-motion' | ForEach-Object name | Select-Object -Unique)

@@ -1,0 +1,570 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+
+#define VK_NO_PROTOTYPES
+#define VK_USE_PLATFORM_WIN32_KHR
+#include <vulkan/vulkan.h>
+#include <vulkan/vk_layer.h>
+
+#include <algorithm>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+
+#include "contract.hpp"
+#define NR_NEXUS_VK_WSI_LAYER 1
+#include "../vk_fullscreen.hpp"
+
+namespace renodx::addons::dlss5::bridge::vulkan_wsi {
+namespace {
+
+using Fse = VulkanFullscreen;
+using Handle = uint64_t;
+
+template <typename T>
+Handle Id(T value) {
+  if constexpr (std::is_pointer_v<T>) return reinterpret_cast<uintptr_t>(value);
+  else return value;
+}
+
+// Physical devices share their instance dispatch table. Queues share their
+// device dispatch table. Only the loader's dispatchable handles are read here.
+template <typename T>
+void* Key(T dispatchable) {
+  return *reinterpret_cast<void* const*>(dispatchable);
+}
+
+struct Instance {
+  VkInstance native{};
+  PFN_vkGetInstanceProcAddr gipa{};
+  PFN_GetPhysicalDeviceProcAddr gppa{};
+  PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR capabilities{};
+  std::unordered_map<Handle, HWND> windows;
+};
+
+struct Swapchain {
+  uint64_t generation = 0;
+  HWND window = nullptr;
+  Fse::Status status{};
+  bool ambiguous = false;
+  bool pq = false;
+  VkHdrMetadataEXT metadata{};
+};
+
+struct Device {
+  std::shared_ptr<Instance> instance;
+  VkPhysicalDevice physical{};
+  VkDevice native{};
+  PFN_vkGetDeviceProcAddr gdpa{};
+  PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR GetPhysicalDeviceSurfaceCapabilities2KHR{};
+  PFN_vkGetPhysicalDeviceSurfaceFormats2KHR GetPhysicalDeviceSurfaceFormats2KHR{};
+  PFN_vkGetPhysicalDeviceSurfacePresentModes2EXT GetPhysicalDeviceSurfacePresentModes2EXT{};
+  PFN_vkGetDeviceGroupSurfacePresentModes2EXT GetDeviceGroupSurfacePresentModes2EXT{};
+  PFN_vkAcquireNextImageKHR acquire{};
+  PFN_vkAcquireNextImage2KHR acquire2{};
+  PFN_vkQueuePresentKHR present{};
+  PFN_vkWaitForPresentKHR wait{};
+  PFN_vkWaitForPresent2KHR wait2{};
+  PFN_vkGetSwapchainStatusKHR status{};
+  PFN_vkAcquireFullScreenExclusiveModeEXT enter{};
+  PFN_vkReleaseFullScreenExclusiveModeEXT leave{};
+  PFN_vkSetHdrMetadataEXT set_hdr{};
+  bool fse = false;
+  bool hdr = false;
+  bool attached = false;
+  struct Policy {
+    bool enabled = false;
+    uint32_t target = 0;
+  } owners[2]{};
+  std::unordered_map<Handle, Swapchain> chains;
+
+  bool Forced(HWND window) const {
+    for (const auto& policy : owners) {
+      if (policy.enabled && (!policy.target || policy.target == HandleToULong(window))) return true;
+    }
+    return false;
+  }
+};
+
+// Serialize registry changes and receipt copies only. Never hold this lock
+// across a downstream command, a call into the loader or a Win32 window query.
+std::mutex registry;
+std::unordered_map<void*, std::shared_ptr<Instance>> instances;
+std::unordered_map<void*, std::shared_ptr<Device>> devices;
+uint64_t serial = 0;
+
+template <typename T, typename Dispatchable>
+std::shared_ptr<T> Find(const std::unordered_map<void*, std::shared_ptr<T>>& objects, Dispatchable object) {
+  std::lock_guard lock(registry);
+  const auto it = objects.find(Key(object));
+  return it != objects.end() ? it->second : nullptr;
+}
+
+template <typename Link>
+Link* NextLink(const void* next, VkStructureType type) {
+  for (auto* node = static_cast<const VkBaseInStructure*>(next); node; node = node->pNext) {
+    if (node->sType != type) continue;
+    auto* link = reinterpret_cast<Link*>(const_cast<VkBaseInStructure*>(node));
+    if (link->function == VK_LAYER_LINK_INFO && link->u.pLayerInfo) return link;
+  }
+  return nullptr;
+}
+
+VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info, const VkAllocationCallbacks* allocator,
+                                   VkInstance* out) {
+  auto* link = NextLink<VkLayerInstanceCreateInfo>(info->pNext, VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO);
+  if (!link) return VK_ERROR_INITIALIZATION_FAILED;
+  auto* next = link->u.pLayerInfo;
+  const auto gipa = next->pfnNextGetInstanceProcAddr;
+  const auto gppa = next->pfnNextGetPhysicalDeviceProcAddr;
+  const auto create = std::bit_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+  if (!create) return VK_ERROR_INITIALIZATION_FAILED;
+  link->u.pLayerInfo = next->pNext;
+  const auto result = create(info, allocator, out);
+  if (result != VK_SUCCESS) return result;
+  try {
+    auto state = std::make_shared<Instance>();
+    state->native = *out;
+    state->gipa = gipa;
+    state->gppa = gppa;
+    state->capabilities = std::bit_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
+        gipa(*out, "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
+    std::lock_guard lock(registry);
+    instances.emplace(Key(*out), std::move(state));
+  } catch (const std::bad_alloc&) {
+    std::bit_cast<PFN_vkDestroyInstance>(gipa(*out, "vkDestroyInstance"))(*out, allocator);
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+  }
+  return result;
+}
+
+void VKAPI_CALL DestroyInstance(VkInstance instance, const VkAllocationCallbacks* allocator) {
+  if (!instance) return;
+  auto state = Find(instances, instance);
+  const auto destroy = std::bit_cast<PFN_vkDestroyInstance>(state->gipa(instance, "vkDestroyInstance"));
+  {
+    std::lock_guard lock(registry);
+    instances.erase(Key(instance));
+  }
+  destroy(instance, allocator);
+}
+
+VkResult VKAPI_CALL CreateWin32SurfaceKHR(VkInstance instance, const VkWin32SurfaceCreateInfoKHR* info,
+                                         const VkAllocationCallbacks* allocator, VkSurfaceKHR* out) {
+  auto state = Find(instances, instance);
+  const auto create = std::bit_cast<PFN_vkCreateWin32SurfaceKHR>(state->gipa(instance, "vkCreateWin32SurfaceKHR"));
+  const auto result = create(instance, info, allocator, out);
+  if (result == VK_SUCCESS) {
+    try {
+      std::lock_guard lock(registry);
+      state->windows.emplace(Id(*out), info->hwnd);
+    } catch (const std::bad_alloc&) {
+      // Missing attribution must not break native presentation.
+    }
+  }
+  return result;
+}
+
+void VKAPI_CALL DestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks* allocator) {
+  auto state = Find(instances, instance);
+  const auto destroy = std::bit_cast<PFN_vkDestroySurfaceKHR>(state->gipa(instance, "vkDestroySurfaceKHR"));
+  {
+    std::lock_guard lock(registry);
+    state->windows.erase(Id(surface));
+  }
+  destroy(instance, surface, allocator);
+}
+
+VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
+                                 const VkAllocationCallbacks* allocator, VkDevice* out) {
+  auto* link = NextLink<VkLayerDeviceCreateInfo>(info->pNext, VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO);
+  const auto parent = Find(instances, physical);
+  if (!link || !parent) return VK_ERROR_INITIALIZATION_FAILED;
+  auto* next = link->u.pLayerInfo;
+  const auto gipa = next->pfnNextGetInstanceProcAddr;
+  const auto gdpa = next->pfnNextGetDeviceProcAddr;
+  const auto create = std::bit_cast<PFN_vkCreateDevice>(gipa(parent->native, "vkCreateDevice"));
+  if (!create || !gdpa) return VK_ERROR_INITIALIZATION_FAILED;
+  link->u.pLayerInfo = next->pNext;
+  const auto result = create(physical, info, allocator, out);
+  if (result != VK_SUCCESS) return result;
+  try {
+    auto state = std::make_shared<Device>();
+    state->instance = parent;
+    state->physical = physical;
+    state->native = *out;
+    state->gdpa = gdpa;
+    for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
+      const auto* name = info->ppEnabledExtensionNames[i];
+      state->fse |= std::strcmp(name, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME) == 0;
+      state->hdr |= std::strcmp(name, VK_EXT_HDR_METADATA_EXTENSION_NAME) == 0;
+    }
+    state->acquire = std::bit_cast<PFN_vkAcquireNextImageKHR>(gdpa(*out, "vkAcquireNextImageKHR"));
+    state->acquire2 = std::bit_cast<PFN_vkAcquireNextImage2KHR>(gdpa(*out, "vkAcquireNextImage2KHR"));
+    state->present = std::bit_cast<PFN_vkQueuePresentKHR>(gdpa(*out, "vkQueuePresentKHR"));
+    state->wait = std::bit_cast<PFN_vkWaitForPresentKHR>(gdpa(*out, "vkWaitForPresentKHR"));
+    state->wait2 = std::bit_cast<PFN_vkWaitForPresent2KHR>(gdpa(*out, "vkWaitForPresent2KHR"));
+    state->status = std::bit_cast<PFN_vkGetSwapchainStatusKHR>(gdpa(*out, "vkGetSwapchainStatusKHR"));
+    state->enter = std::bit_cast<PFN_vkAcquireFullScreenExclusiveModeEXT>(gdpa(*out, "vkAcquireFullScreenExclusiveModeEXT"));
+    state->leave = std::bit_cast<PFN_vkReleaseFullScreenExclusiveModeEXT>(gdpa(*out, "vkReleaseFullScreenExclusiveModeEXT"));
+    state->set_hdr = std::bit_cast<PFN_vkSetHdrMetadataEXT>(gdpa(*out, "vkSetHdrMetadataEXT"));
+    state->fse = state->fse && state->enter && state->leave;
+    state->hdr = state->hdr && state->set_hdr;
+    if (state->fse) {
+      state->GetPhysicalDeviceSurfaceCapabilities2KHR = std::bit_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
+          gipa(parent->native, "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
+      state->GetPhysicalDeviceSurfaceFormats2KHR = std::bit_cast<PFN_vkGetPhysicalDeviceSurfaceFormats2KHR>(
+          gipa(parent->native, "vkGetPhysicalDeviceSurfaceFormats2KHR"));
+      state->GetPhysicalDeviceSurfacePresentModes2EXT = std::bit_cast<PFN_vkGetPhysicalDeviceSurfacePresentModes2EXT>(
+          gipa(parent->native, "vkGetPhysicalDeviceSurfacePresentModes2EXT"));
+      state->GetDeviceGroupSurfacePresentModes2EXT = std::bit_cast<PFN_vkGetDeviceGroupSurfacePresentModes2EXT>(
+          gdpa(*out, "vkGetDeviceGroupSurfacePresentModes2EXT"));
+    }
+    std::lock_guard lock(registry);
+    devices.emplace(Key(*out), std::move(state));
+  } catch (const std::bad_alloc&) {
+    std::bit_cast<PFN_vkDestroyDevice>(gdpa(*out, "vkDestroyDevice"))(*out, allocator);
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
+  }
+  return result;
+}
+
+void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCallbacks* allocator) {
+  if (!device) return;
+  const auto state = Find(devices, device);
+  const auto destroy = std::bit_cast<PFN_vkDestroyDevice>(state->gdpa(device, "vkDestroyDevice"));
+  {
+    std::lock_guard lock(registry);
+    devices.erase(Key(device));
+  }
+  destroy(device, allocator);
+}
+
+// The borderless policy is scoped to a top-level source window in this process.
+bool SourceWindow(HWND window) {
+  DWORD pid = 0;
+  return window && GetWindowThreadProcessId(window, &pid) && pid == GetCurrentProcessId()
+      && GetAncestor(window, GA_ROOT) == window && !(GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD)
+      && !(GetWindowLongPtrW(window, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE));
+}
+
+// Report the actual availability of exclusive access before a game allocates
+// an application-controlled chain. The query has no logical device argument.
+// Preserve the driver's answer before attach or when possible owners differ.
+VkResult VKAPI_CALL GetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice physical,
+    const VkPhysicalDeviceSurfaceInfo2KHR* info, VkSurfaceCapabilities2KHR* caps) {
+  const auto instance = Find(instances, physical);
+  if (!instance || !instance->capabilities) return VK_ERROR_EXTENSION_NOT_PRESENT;
+  const auto result = instance->capabilities(physical, info, caps);
+  if (result != VK_SUCCESS) return result;
+  auto* output = static_cast<VkBaseOutStructure*>(caps->pNext);
+  while (output && output->sType != VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_FULL_SCREEN_EXCLUSIVE_EXT) {
+    output = output->pNext;
+  }
+  if (!output) return result;
+  auto* fse = reinterpret_cast<VkSurfaceCapabilitiesFullScreenExclusiveEXT*>(output);
+  if (!fse->fullScreenExclusiveSupported) return result;
+  HWND target = nullptr;
+  {
+    std::lock_guard lock(registry);
+    const auto surface = instance->windows.find(Id(info->surface));
+    if (surface == instance->windows.end()) return result;
+    for (const auto& [key, device] : devices) {
+      if (device->instance != instance || device->physical != physical || !device->fse) continue;
+      if (!device->attached || !device->Forced(surface->second)) return result;
+      target = surface->second;
+    }
+  }
+  if (SourceWindow(target)) fse->fullScreenExclusiveSupported = VK_FALSE;
+  return result;
+}
+
+VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* info,
+                                      const VkAllocationCallbacks* allocator, VkSwapchainKHR* out) {
+  const auto state = Find(devices, device);
+  const auto create = std::bit_cast<PFN_vkCreateSwapchainKHR>(state->gdpa(device, "vkCreateSwapchainKHR"));
+  Swapchain chain{};
+  bool force = false;
+  {
+    std::lock_guard lock(registry);
+    // oldSwapchain is retired on *attempt*, even when the next create fails.
+    // An acquired image can still be presented, but its receipt cannot be reused.
+    if (info->oldSwapchain) state->chains.erase(Id(info->oldSwapchain));
+    if (state->attached && !(info->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR)) {
+      const auto it = state->instance->windows.find(Id(info->surface));
+      if (it != state->instance->windows.end()) chain.window = it->second;
+      force = state->Forced(chain.window);
+    }
+  }
+  if (!chain.window) return create(device, info, allocator, out);
+  chain.pq = state->hdr && info->imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+  Fse::Request request{};
+  auto local = *info;
+  if (state->fse) {
+    request.Prepare(local, force && SourceWindow(chain.window));
+    request.Apply(*state, state->physical, device, local);
+    chain.status = request.status;
+    chain.status.available = request.known;
+  }
+  const auto result = create(device, chain.status.applied ? &local : info, allocator, out);
+  if (result == VK_SUCCESS && (chain.pq || chain.status.available)) {
+    try {
+      std::lock_guard lock(registry);
+      chain.generation = ++serial;
+      state->chains.insert_or_assign(Id(*out), chain);
+    } catch (const std::bad_alloc&) {
+      // With no receipt, do not report a mode or synthesize metadata.
+    }
+  }
+  return result;
+}
+
+void VKAPI_CALL DestroySwapchainKHR(VkDevice device, VkSwapchainKHR chain, const VkAllocationCallbacks* allocator) {
+  const auto state = Find(devices, device);
+  const auto destroy = std::bit_cast<PFN_vkDestroySwapchainKHR>(state->gdpa(device, "vkDestroySwapchainKHR"));
+  {
+    std::lock_guard lock(registry);
+    state->chains.erase(Id(chain));
+  }
+  destroy(device, chain, allocator);
+}
+
+void VKAPI_CALL SetHdrMetadataEXT(VkDevice device, uint32_t count, const VkSwapchainKHR* chains,
+                                  const VkHdrMetadataEXT* metadata) {
+  const auto state = Find(devices, device);
+  state->set_hdr(device, count, chains, metadata);
+  std::lock_guard lock(registry);
+  for (uint32_t i = 0; i < count; ++i) {
+    auto it = state->chains.find(Id(chains[i]));
+    if (it == state->chains.end() || !it->second.pq) continue;
+    // A void Vulkan call supplies a request, not proof of display acceptance.
+    it->second.metadata = metadata[i].sType == VK_STRUCTURE_TYPE_HDR_METADATA_EXT && !metadata[i].pNext
+        ? metadata[i] : VkHdrMetadataEXT{};
+  }
+}
+
+VkResult Exclusive(VkDevice device, VkSwapchainKHR chain, bool acquire) {
+  const auto state = Find(devices, device);
+  HWND candidate = nullptr;
+  if (acquire) {
+    std::lock_guard lock(registry);
+    auto it = state->chains.find(Id(chain));
+    if (it != state->chains.end() && Fse::Block(it->second.status, state->Forced(it->second.window))) {
+      candidate = it->second.window;
+    }
+  }
+  const bool blocked = candidate && SourceWindow(candidate);
+  const auto result = blocked ? VK_ERROR_INITIALIZATION_FAILED :
+      acquire ? state->enter(device, chain) : state->leave(device, chain);
+  std::lock_guard lock(registry);
+  auto it = state->chains.find(Id(chain));
+  if (it != state->chains.end()) {
+    auto& status = it->second.status;
+    status.blocked = status.applied = blocked;
+    status.result = result;
+    if (acquire) status.intent = true;
+    if (result == VK_SUCCESS) {
+      it->second.ambiguous = false;
+      status.acquired = status.intent = acquire;
+    }
+  }
+  return result;
+}
+
+VkResult VKAPI_CALL AcquireFullScreenExclusiveModeEXT(VkDevice device, VkSwapchainKHR chain) {
+  return Exclusive(device, chain, true);
+}
+
+VkResult VKAPI_CALL ReleaseFullScreenExclusiveModeEXT(VkDevice device, VkSwapchainKHR chain) {
+  return Exclusive(device, chain, false);
+}
+
+VkResult Observe(Device& state, VkSwapchainKHR chain, VkResult result) {
+  if (result != VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) return result;
+  std::lock_guard lock(registry);
+  auto it = state.chains.find(Id(chain));
+  if (it != state.chains.end()) {
+    it->second.ambiguous = false;
+    it->second.status.acquired = false;
+    it->second.status.result = result;
+  }
+  return result;
+}
+
+VkResult VKAPI_CALL AcquireNextImageKHR(VkDevice device, VkSwapchainKHR chain, uint64_t timeout, VkSemaphore semaphore,
+                                       VkFence fence, uint32_t* index) {
+  const auto state = Find(devices, device);
+  return Observe(*state, chain, state->acquire(device, chain, timeout, semaphore, fence, index));
+}
+
+VkResult VKAPI_CALL AcquireNextImage2KHR(VkDevice device, const VkAcquireNextImageInfoKHR* info, uint32_t* index) {
+  const auto state = Find(devices, device);
+  return Observe(*state, info->swapchain, state->acquire2(device, info, index));
+}
+
+VkResult VKAPI_CALL GetSwapchainStatusKHR(VkDevice device, VkSwapchainKHR chain) {
+  const auto state = Find(devices, device);
+  return Observe(*state, chain, state->status(device, chain));
+}
+
+VkResult VKAPI_CALL WaitForPresentKHR(VkDevice device, VkSwapchainKHR chain, uint64_t id, uint64_t timeout) {
+  const auto state = Find(devices, device);
+  return Observe(*state, chain, state->wait(device, chain, id, timeout));
+}
+
+VkResult VKAPI_CALL WaitForPresent2KHR(VkDevice device, VkSwapchainKHR chain, const VkPresentWait2InfoKHR* info) {
+  const auto state = Find(devices, device);
+  return Observe(*state, chain, state->wait2(device, chain, info));
+}
+
+VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
+  const auto state = Find(devices, queue);
+  const auto result = state->present(queue, info);
+  // A surface loss or out-of-date image outranks an exclusive loss in the
+  // aggregate. Never read pResults after failures to enqueue (e.g. OOM).
+  if (!state->fse || (result != VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
+      && result != VK_ERROR_SURFACE_LOST_KHR && result != VK_ERROR_OUT_OF_DATE_KHR)) return result;
+  if (info->pResults) {
+    for (uint32_t i = 0; i < info->swapchainCount; ++i) {
+      Observe(*state, info->pSwapchains[i], info->pResults[i]);
+    }
+  } else if (info->swapchainCount == 1) {
+    Observe(*state, info->pSwapchains[0], result);
+  } else {
+    // Aggregate failure alone does not identify a chain. Suppress stale
+    // "acquired" claims without converting this to a per-chain loss.
+    std::lock_guard lock(registry);
+    for (uint32_t i = 0; i < info->swapchainCount; ++i) {
+      auto it = state->chains.find(Id(info->pSwapchains[i]));
+      if (it != state->chains.end() && it->second.status.acquired) it->second.ambiguous = true;
+    }
+  }
+  return result;
+}
+
+PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char* name);
+
+// Both entry points can return device commands. Keep the downstream
+// availability check for optional extensions and forward every unknown name.
+PFN_vkVoidFunction DeviceEntry(const char* name, PFN_vkVoidFunction next) {
+  if (!next) return nullptr;
+#define NR_WSI_ENTRY(fn) if (std::strcmp(name, "vk" #fn) == 0) return std::bit_cast<PFN_vkVoidFunction>(&fn)
+  NR_WSI_ENTRY(GetDeviceProcAddr);
+  NR_WSI_ENTRY(DestroyDevice);
+  NR_WSI_ENTRY(CreateSwapchainKHR);
+  NR_WSI_ENTRY(DestroySwapchainKHR);
+  NR_WSI_ENTRY(SetHdrMetadataEXT);
+  NR_WSI_ENTRY(AcquireFullScreenExclusiveModeEXT);
+  NR_WSI_ENTRY(ReleaseFullScreenExclusiveModeEXT);
+  NR_WSI_ENTRY(QueuePresentKHR);
+  NR_WSI_ENTRY(AcquireNextImageKHR);
+  NR_WSI_ENTRY(AcquireNextImage2KHR);
+  NR_WSI_ENTRY(GetSwapchainStatusKHR);
+  NR_WSI_ENTRY(WaitForPresentKHR);
+  NR_WSI_ENTRY(WaitForPresent2KHR);
+  return next;
+}
+
+PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char* name) {
+  if (!device || !name) return nullptr;
+  const auto state = Find(devices, device);
+  return state ? DeviceEntry(name, state->gdpa(device, name)) : nullptr;
+}
+
+PFN_vkVoidFunction VKAPI_CALL GetInstanceProcAddr(VkInstance instance, const char* name) {
+  if (!name) return nullptr;
+  NR_WSI_ENTRY(GetInstanceProcAddr);
+  NR_WSI_ENTRY(CreateInstance);
+  NR_WSI_ENTRY(CreateDevice);
+  if (!instance) return nullptr;
+  const auto state = Find(instances, instance);
+  if (!state) return nullptr;
+  const auto next = state->gipa(instance, name);
+  if (!next) return nullptr;
+  NR_WSI_ENTRY(DestroyInstance);
+  NR_WSI_ENTRY(CreateWin32SurfaceKHR);
+  NR_WSI_ENTRY(DestroySurfaceKHR);
+  NR_WSI_ENTRY(GetPhysicalDeviceSurfaceCapabilities2KHR);
+#undef NR_WSI_ENTRY
+  return DeviceEntry(name, next);
+}
+
+PFN_vkVoidFunction VKAPI_CALL GetPhysicalDeviceProcAddr(VkInstance instance, const char* name) {
+  if (!instance || !name) return nullptr;
+  const auto state = Find(instances, instance);
+  const auto next = state && state->gppa ? state->gppa(instance, name) : nullptr;
+  if (next && state->capabilities && std::strcmp(name, "vkGetPhysicalDeviceSurfaceCapabilities2KHR") == 0) {
+    return std::bit_cast<PFN_vkVoidFunction>(&GetPhysicalDeviceSurfaceCapabilities2KHR);
+  }
+  return next;
+}
+
+}  // namespace
+
+extern "C" BOOL WINAPI NRNexusVulkanWsiV1(Request* request, uint32_t size) {
+  if (!request || size != sizeof(Request)) return FALSE;
+  std::lock_guard lock(registry);
+  // Client-provided identities are values, not dispatchable pointers.
+  for (const auto& [key, device] : devices) {
+    if (Id(device->native) != request->device) continue;
+    if (request->action == Request::Action::POLICY) {
+      if (request->frontend > 1 || request->mode > 1) return FALSE;
+      device->attached = true;
+      device->owners[request->frontend] = {request->mode != 0, request->window};
+      return TRUE;
+    }
+    if (!device->attached) return FALSE;
+    const auto it = device->chains.find(request->chain);
+    if (it == device->chains.end()) return FALSE;
+    const auto& chain = it->second;
+    if (HandleToULong(chain.window) != request->window) return FALSE;
+    if (request->action == Request::Action::METADATA) {
+      if (!chain.pq || request->generation != chain.generation) return FALSE;
+      request->flags = Request::PQ;
+      if (chain.metadata.sType == VK_STRUCTURE_TYPE_HDR_METADATA_EXT) {
+        request->flags |= Request::HDR;
+        static_assert(sizeof(chain.metadata) - offsetof(VkHdrMetadataEXT, displayPrimaryRed) == sizeof(request->metadata));
+        std::memcpy(request->metadata, &chain.metadata.displayPrimaryRed, sizeof(request->metadata));
+      }
+      return TRUE;
+    }
+    if (request->action != Request::Action::INSPECT || request->generation) return FALSE;
+    request->generation = chain.generation;
+    const auto& status = chain.status;
+    request->flags = chain.pq ? Request::PQ : 0u;
+    if (status.available && !chain.ambiguous) {
+      request->flags |= Request::FSE | (status.intent ? Request::INTENT : 0u) | (status.applied ? Request::APPLIED : 0u)
+          | (status.acquired ? Request::ACQUIRED : 0u) | (status.blocked ? Request::BLOCKED : 0u);
+    }
+    request->requested = status.requested;
+    request->effective = status.effective;
+    request->result = status.result;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+}  // namespace renodx::addons::dlss5::bridge::vulkan_wsi
+
+extern "C" VkResult VKAPI_CALL vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* version) {
+  using namespace renodx::addons::dlss5::bridge::vulkan_wsi;
+  if (!version || version->sType != LAYER_NEGOTIATE_INTERFACE_STRUCT || version->loaderLayerInterfaceVersion < 2) {
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+  version->loaderLayerInterfaceVersion = 2;
+  version->pfnGetInstanceProcAddr = GetInstanceProcAddr;
+  version->pfnGetDeviceProcAddr = GetDeviceProcAddr;
+  version->pfnGetPhysicalDeviceProcAddr = GetPhysicalDeviceProcAddr;
+  return VK_SUCCESS;
+}
+
+#ifdef _WIN64
+#pragma comment(linker, "/EXPORT:vkNegotiateLoaderLayerInterfaceVersion")
+#pragma comment(linker, "/EXPORT:NRNexusVulkanWsiV1")
+#else
+#pragma comment(linker, "/EXPORT:vkNegotiateLoaderLayerInterfaceVersion=_vkNegotiateLoaderLayerInterfaceVersion@4")
+#pragma comment(linker, "/EXPORT:NRNexusVulkanWsiV1=_NRNexusVulkanWsiV1@8")
+#endif

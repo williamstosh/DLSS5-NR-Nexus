@@ -9,7 +9,11 @@
 #include <shared_mutex>
 #include <utility>
 
+#if __has_include(<include/reshade.hpp>)
 #include <include/reshade.hpp>
+#else
+#include <reshade.hpp>
+#endif
 
 namespace renodx::addons::dlss5::configuration {
 
