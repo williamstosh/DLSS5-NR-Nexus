@@ -19,6 +19,7 @@
 #include "capture.hpp"
 #include "fullscreen_mode.hpp"
 #include "memory.hpp"
+#include "source_tuning.hpp"
 
 namespace renodx::addons::dlss5::bridge {
 
@@ -164,6 +165,7 @@ struct alignas(64) Session {
   mutable volatile LONG budget_lock = 0;
   GpuMemory source_gpu;
   std::array<Mailbox, SLOT_COUNT> slots{};
+  SourceTuningControl source_tuning;
 
   bool ReadBudget(GpuMemory* result) const {
     if (!result || InterlockedCompareExchange(&budget_lock, 1, 0)) return false;
@@ -192,7 +194,7 @@ static_assert(std::is_standard_layout_v<Session> && std::is_trivially_copyable_v
 static_assert(sizeof(Route) == 256 && offsetof(Session, status) == 264 && offsetof(Session, attempted) == 320);
 static_assert(offsetof(Session, fullscreen) == 256);
 static_assert(offsetof(Session, source_sequence) == 296 && offsetof(Session, depth_requested) == 304);
-static_assert(offsetof(Session, slots) == 384 && sizeof(Session) == 768);
+static_assert(offsetof(Session, slots) == 384 && offsetof(Session, source_tuning) == 768 && sizeof(Session) == 960);
 
 inline int64_t Counter() {
   LARGE_INTEGER now{};

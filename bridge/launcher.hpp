@@ -278,13 +278,16 @@ struct Channel {
     FreeLibraryAndExitThread(hold, 0);
   }
 
-  static std::shared_ptr<Channel> Open(const Route& description, const std::array<CaptureSlot, SLOT_COUNT>& shared) {
+  template <class Initialize>
+  static std::shared_ptr<Channel> Open(const Route& description, const std::array<CaptureSlot, SLOT_COUNT>& shared,
+                                       Initialize initialize) {
     auto channel = std::make_shared<Channel>();
     if (!channel->mapping || !channel->stop || !channel->wake) return {};
     auto* address = MapViewOfFile(channel->mapping.get(), FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, sizeof(Session));
     if (!address) return {};
     channel->session.reset(::new (address) Session{});
     channel->session->route = description;
+    initialize(channel->session->source_tuning);
     channel->session->fullscreen.preference = static_cast<LONG>(fullscreen_mode.load(std::memory_order_relaxed));
     auto& route = channel->session->route;
     route.source_pid = GetCurrentProcessId();

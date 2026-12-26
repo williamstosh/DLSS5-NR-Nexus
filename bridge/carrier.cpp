@@ -239,6 +239,7 @@ int Run(Session* session) {
     return fail(Status::INVALID_SESSION, E_ABORT);
   }
   FullscreenBinding fullscreen(session->fullscreen);
+  SourceTuningBinding source_tuning(session->source_tuning);
   session->Report(Status::OPENING);
   CarrierDisplay display;
   if (!display.Open(source_window, route.source_pid)) return fail(Status::OUTPUT_FAILED, E_HANDLE);

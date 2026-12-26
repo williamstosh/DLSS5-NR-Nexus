@@ -18,10 +18,10 @@
 #include <shared_mutex>
 #include <vector>
 
-#include "../brand.h"
-#include "color.hpp"
 #include <embed/bridge_depth_sm3_ps.h>
 
+#include "../brand.h"
+#include "color.hpp"
 #include "depth_events_dx9.hpp"
 #include "depth_events_gl.hpp"
 #include "depth_send_dx11.hpp"
@@ -55,6 +55,24 @@ HMODULE depth_host = nullptr;
 bridge::SourcePresentation source_presentation;
 bridge::WglPresentation::Delegate delegate_wgl = nullptr;
 std::atomic_bool legacy_windowed{false};
+bridge::SourceTuningValues source_active{}, source_saved{};
+std::mutex tuning_mutex;
+
+void InitializeSourceTuning(bridge::SourceTuningControl& control, bridge::Api source) {
+  std::lock_guard lock(tuning_mutex);
+  control.Initialize(static_cast<uint32_t>(source), source_active, source_saved);
+}
+
+bool SaveSourceTuning(bridge::SourceTuningField field, uint32_t value) {
+  const auto* key = bridge::SourceTuningKey(field);
+  if (!key || !bridge::SourceTuningValueAllowed(field, value)) return false;
+  const std::lock_guard lock(tuning_mutex);
+  reshade::set_config_value(nullptr, "NR-Nexus-Bridge", key, value);
+  uint32_t actual = 0;
+  if (!reshade::get_config_value(nullptr, "NR-Nexus-Bridge", key, actual) || actual != value) return false;
+  source_saved[static_cast<size_t>(field)] = actual;
+  return true;
+}
 
 struct __declspec(uuid("7509c2cc-48cc-4207-9bdf-7cd3d114bef2")) Output {
   std::shared_mutex mutex;
@@ -231,6 +249,7 @@ void Init(api::swapchain* chain, bool resize) {
       }
     }
     auto state = std::make_unique<Output>();
+    state->producer.SetTuningInitializer(InitializeSourceTuning);
     if (shared) state->latency.SharedDevice();
     active_chains.push_back(chain);
     try {
@@ -337,6 +356,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
       });
     }
     output->window = window;
+    output->producer.ReceiveSourceTuning(SaveSourceTuning);
     output->producer.ReceiveFullscreen([](uint32_t mode) {
       renodx::addons::dlss5::configuration::Set(nullptr, "RenoDX.DLSS5", bridge::FULLSCREEN_KEY, mode);
       legacy_windowed.store(false);
@@ -681,7 +701,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE host) {
   source_depth_gl = SourceOption("SourceDepthGL", depth_mode);
   source_depth_dx10 = SourceOption("SourceDepthDX10", depth_mode);
   source_depth_dx11 = SourceOption("SourceDepthDX11", depth_mode);
-  bridge::Fullscreen::Initialize(host, true, SourceOption("SourcePreserveSize", bridge::SourcePresentation::ParseSwitch) == 1);
+  const bool preserve_size = SourceOption("SourcePreserveSize", bridge::SourcePresentation::ParseSwitch) == 1;
+  bridge::Fullscreen::Initialize(host, true, preserve_size);
   if (!bridge::Fullscreen::Configured() && SourceOption("SourceBorderless", bridge::SourcePresentation::ParseSwitch) == 1) {
     bridge::Fullscreen::Mode(1);
   }
@@ -691,6 +712,12 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE host) {
       && SourceOption("SourceWindowed", bridge::SourcePresentation::ParseSwitch) == 1;
   legacy_windowed.store(source_presentation.windowed);
   source_presentation.sync_interval = SourceOption("SourceSyncInterval", bridge::SourcePresentation::ParseSwitch);
+  {
+    const std::lock_guard lock(tuning_mutex);
+    source_active = source_saved = {source_depth_dx9, source_depth_dx10, source_depth_dx11, source_depth_gl,
+                                   uint32_t(preserve_size), source_max_frame_latency, source_presentation.sync_interval,
+                                   uint32_t(prefer_9ex)};
+  }
   {
     std::unique_lock gate(registry);
     accepting = enabled;

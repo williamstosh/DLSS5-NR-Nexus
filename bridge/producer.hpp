@@ -65,6 +65,8 @@ class Producer {
   ULONGLONG sample_at_ = 0;
   uint32_t failures_ = 0;
   HRESULT last_error_ = S_OK;
+  using InitializeTuning = void (*)(SourceTuningControl&, Api);
+  InitializeTuning init_tuning_ = nullptr;
 
   void Retire() {
     if (channel_) {
@@ -174,7 +176,9 @@ class Producer {
       slot.fence.reset(fence);
       handles[i] = {.texture_handle = texture, .ready_handle = fence};
     }
-    channel_ = Channel::Open(route_, handles);
+    channel_ = Channel::Open(route_, handles, [&](SourceTuningControl& control) {
+      if (init_tuning_) init_tuning_(control, route_.api);
+    });
     if (!channel_) return Failed(E_FAIL);
     InterlockedExchange64(&channel_->session->source_sequence, static_cast<LONG64>(current_.sequence));
     last_error_ = S_OK;
@@ -261,6 +265,13 @@ class Producer {
   Producer(const Producer&) = delete;
   Producer& operator=(const Producer&) = delete;
   ~Producer() { Reset(); }
+
+  void SetTuningInitializer(InitializeTuning init) noexcept { init_tuning_ = init; }
+
+  template <class Apply>
+  void ReceiveSourceTuning(Apply apply) noexcept {
+    if (channel_) channel_->session->source_tuning.Receive(apply);
+  }
 
   void Reset() {
     input_.Detach();
