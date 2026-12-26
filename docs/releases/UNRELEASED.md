@@ -22,6 +22,8 @@ These are specific configurations, not a claim about every game, GPU or feature 
 
 Original CUDA remains the default. Optimized DirectML is an alternative for Medium and High; Low still uses CUDA. **Streamline and Nexus pacing are separate choices from the inference backend.**
 
+![The Bridge Curse: CUDA versus DirectML, displayed FPS, 1% low, latency and board power](../images/releases/v2.3.0/vfg-same-scene-en.png)
+
 | The Bridge Curse · same still scene | Original CUDA | Optimized DirectML |
 |---|---:|---:|
 | Displayed FPS | 92.58 | 115.80 |
@@ -50,6 +52,8 @@ RTX 5090 D, DX12, 1440p→4K DLSS SR, VSR, two NR passes, High 4×, Streamline. 
 ### 可选的 VFG 推理后端
 
 原版 CUDA 仍是默认；中、高画质可选优化版 DirectML，低画质继续使用 CUDA。**推理后端与排帧方式独立选择**，Streamline 和 Nexus 排帧均可搭配。
+
+![《女鬼桥》实测：CUDA 与 DirectML 两种推理后端，比较实显帧率、1% Low、延迟和功耗](../images/releases/v2.3.0/vfg-same-scene-zh.png)
 
 | 《女鬼桥》· 同一静止场景 | 原版 CUDA | 优化版 DirectML |
 |---|---:|---:|
