@@ -9,9 +9,12 @@
 #include <wrl/client.h>
 #include <reshade.hpp>
 
+#include <array>
 #include <atomic>
+#include <cstdio>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -104,27 +107,160 @@ inline bool SameObject(IUnknown* left, IUnknown* right) noexcept {
       && a && a.Get() == b.Get();
 }
 
+enum class BoundStage : uint8_t {
+  NONE, DEPTH_GET, DEPTH_VIEW, DEPTH_DESC, DEPTH_UNSUPPORTED,
+  COLOR_GET, COLOR_NOT_BACKBUFFER, COLOR_DESC, COLOR_UNSUPPORTED,
+  CONTAINER, LEVELS, LEVEL_ZERO, DEVICE, CAPS, EXTRA_RT, MATCHED, COUNT
+};
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+// These are first-failing native conditions, counted per clear attempt, not
+// per source frame. Descriptors are only the ones the selector already read.
+struct BoundProbe {
+  BoundStage stage = BoundStage::NONE;
+  HRESULT hr = S_OK;
+  UINT width = 0, height = 0;
+  bool depth_known = false, color_known = false;
+  D3DSURFACE_DESC depth{}, color{};
+  DWORD detail = 0;
+};
+
+struct BoundReport {
+  struct Bucket {
+    uint32_t count = 0;
+    BoundProbe sample;
+  };
+  std::array<Bucket, static_cast<size_t>(BoundStage::COUNT)> stages{};
+  uint64_t since = 0, first = 0, last = 0;
+
+  void Add(const BoundProbe& probe, uint64_t ticket, uint64_t now) noexcept {
+    if (probe.stage == BoundStage::NONE) return;
+    if (!since) {
+      since = now;
+      first = ticket;
+    }
+    last = ticket;
+    auto& bucket = stages[static_cast<size_t>(probe.stage)];
+    if (!bucket.count++) bucket.sample = probe;
+  }
+
+  void Report() const noexcept {
+    constexpr std::array names = {"none", "depth_get", "depth_view", "depth_desc", "depth_unsupported",
+        "color_get", "color_not_backbuffer", "color_desc", "color_unsupported", "container",
+        "levels", "level_zero", "device", "caps", "extra_rt", "matched"};
+    static_assert(names.size() == static_cast<size_t>(BoundStage::COUNT));
+    for (size_t i = 1; i != stages.size(); ++i) {
+      const auto& bucket = stages[i];
+      if (!bucket.count) continue;
+      const auto& probe = bucket.sample;
+      const auto& depth = probe.depth;
+      const auto& color = probe.color;
+      char text[480];
+      std::snprintf(text, sizeof(text),
+          "NR-BRIDGE depth9_bound evidence=clear_attempts first_ticket=%llu last_ticket=%llu stage=%s count=%u "
+          "hr=%08lx target=%ux%u depth_known=%u depth_format=%08x depth_size=%ux%u depth_type=%u "
+          "depth_pool=%u depth_usage=%08lx depth_samples=%u depth_quality=%lu "
+          "color_known=%u color_format=%08x color_size=%ux%u color_samples=%u color_quality=%lu detail=%lu",
+          first, last, names[i], bucket.count, static_cast<unsigned long>(probe.hr), probe.width, probe.height,
+          static_cast<unsigned>(probe.depth_known), static_cast<unsigned>(depth.Format), depth.Width, depth.Height,
+          static_cast<unsigned>(depth.Type), static_cast<unsigned>(depth.Pool), depth.Usage,
+          static_cast<unsigned>(depth.MultiSampleType), depth.MultiSampleQuality,
+          static_cast<unsigned>(probe.color_known), static_cast<unsigned>(color.Format), color.Width, color.Height,
+          static_cast<unsigned>(color.MultiSampleType), color.MultiSampleQuality, probe.detail);
+      reshade::log::message(reshade::log::level::info, text);
+    }
+  }
+};
+#endif
+
 // The public DSV is a surface, not a texture. Reacquire the bound surface
 // from the original device, never dereference a saved event handle.
-inline ComPtr<IDirect3DTexture9> Bound(IDirect3DDevice9* native, Target target, uint64_t view) noexcept {
+inline ComPtr<IDirect3DTexture9> Bound(IDirect3DDevice9* native, Target target, uint64_t view
+#if defined(NR_NEXUS_DEV_CONTROL)
+                                        , BoundProbe* probe = nullptr
+#endif
+                                        ) noexcept {
+  const auto reject = [&](BoundStage stage, HRESULT hr = S_OK) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (probe) {
+      probe->stage = stage;
+      probe->hr = hr;
+    }
+#else
+    (void)stage;
+    (void)hr;
+#endif
+    return ComPtr<IDirect3DTexture9>{};
+  };
   ComPtr<IDirect3DSurface9> depth, color, level;
   ComPtr<IDirect3DTexture9> texture;
   ComPtr<IDirect3DDevice9> owner;
   D3DSURFACE_DESC desc{};
-  if (!view || FAILED(native->GetDepthStencilSurface(&depth)) || !depth
-      || reinterpret_cast<uintptr_t>(depth.Get()) != view || FAILED(depth->GetDesc(&desc)) || !Supported(desc, target)
-      || FAILED(native->GetRenderTarget(0, &color)) || !color || reinterpret_cast<uintptr_t>(color.Get()) != target.color
-      || FAILED(color->GetDesc(&desc)) || desc.Width != target.width || desc.Height != target.height
-      || desc.MultiSampleType != D3DMULTISAMPLE_NONE || desc.MultiSampleQuality
-      || FAILED(depth->GetContainer(IID_PPV_ARGS(&texture))) || !texture || texture->GetLevelCount() != 1
-      || FAILED(texture->GetSurfaceLevel(0, &level)) || !SameObject(level.Get(), depth.Get())
-      || FAILED(texture->GetDevice(&owner)) || !SameObject(owner.Get(), native)) return {};
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (probe) {
+    *probe = {.width = target.width, .height = target.height};
+  }
+#endif
+  if (!view) return reject(BoundStage::DEPTH_VIEW);
+  HRESULT hr = native->GetDepthStencilSurface(&depth);
+  if (FAILED(hr) || !depth) return reject(BoundStage::DEPTH_GET, hr);
+  if (reinterpret_cast<uintptr_t>(depth.Get()) != view) return reject(BoundStage::DEPTH_VIEW);
+  hr = depth->GetDesc(&desc);
+  if (FAILED(hr)) return reject(BoundStage::DEPTH_DESC, hr);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (probe) {
+    probe->depth_known = true;
+    probe->depth = desc;
+  }
+#endif
+  if (!Supported(desc, target)) return reject(BoundStage::DEPTH_UNSUPPORTED);
+  hr = native->GetRenderTarget(0, &color);
+  if (FAILED(hr) || !color) return reject(BoundStage::COLOR_GET, hr);
+  if (reinterpret_cast<uintptr_t>(color.Get()) != target.color) return reject(BoundStage::COLOR_NOT_BACKBUFFER);
+  hr = color->GetDesc(&desc);
+  if (FAILED(hr)) return reject(BoundStage::COLOR_DESC, hr);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (probe) {
+    probe->color_known = true;
+    probe->color = desc;
+  }
+#endif
+  if (desc.Width != target.width || desc.Height != target.height
+      || desc.MultiSampleType != D3DMULTISAMPLE_NONE || desc.MultiSampleQuality)
+    return reject(BoundStage::COLOR_UNSUPPORTED);
+  hr = depth->GetContainer(IID_PPV_ARGS(&texture));
+  if (FAILED(hr) || !texture) return reject(BoundStage::CONTAINER, hr);
+  if (const auto levels = texture->GetLevelCount(); levels != 1) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (probe) { probe->detail = levels; }
+#endif
+    return reject(BoundStage::LEVELS);
+  }
+  hr = texture->GetSurfaceLevel(0, &level);
+  if (FAILED(hr) || !SameObject(level.Get(), depth.Get())) return reject(BoundStage::LEVEL_ZERO, hr);
+  hr = texture->GetDevice(&owner);
+  if (FAILED(hr) || !SameObject(owner.Get(), native)) return reject(BoundStage::DEVICE, hr);
   D3DCAPS9 caps{};
-  if (FAILED(native->GetDeviceCaps(&caps)) || !caps.NumSimultaneousRTs || caps.NumSimultaneousRTs > 4) return {};
+  hr = native->GetDeviceCaps(&caps);
+  if (FAILED(hr) || !caps.NumSimultaneousRTs || caps.NumSimultaneousRTs > 4) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (probe) { probe->detail = caps.NumSimultaneousRTs; }
+#endif
+    return reject(BoundStage::CAPS, hr);
+  }
   for (DWORD index = 1; index < caps.NumSimultaneousRTs; ++index) {
     ComPtr<IDirect3DSurface9> extra;
-    if (native->GetRenderTarget(index, &extra) != D3DERR_NOTFOUND || extra) return {};
+    hr = native->GetRenderTarget(index, &extra);
+    if (hr != D3DERR_NOTFOUND || extra) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (probe) { probe->detail = index; }
+#endif
+      return reject(BoundStage::EXTRA_RT, hr);
+    }
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (probe) { probe->stage = BoundStage::MATCHED; }
+#endif
   return texture;
 }
 
@@ -173,6 +309,9 @@ struct Owner {
   api::command_list* list = nullptr;
   std::unordered_set<api::swapchain*> chains;
   Frame frame;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  BoundReport bound_report;
+#endif
   Target next;
   uint64_t ticket = 0;
   uint64_t texture = 0;
@@ -185,6 +324,9 @@ struct Owner {
   void Stop() noexcept {
     ticket = texture = generation = 0;
     frame = {};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    bound_report = {};
+#endif
     next = {};
     active = reading = stream = false;
   }
@@ -316,7 +458,11 @@ inline void Stream(api::command_list* list, uint32_t, uint32_t count, const api:
 // No COM call, lock acquisition by another subsystem, or object release is
 // allowed under the registry lock. An overlapping mutation spoils this frame.
 template <class Read>
-void Sample(api::command_list* list, bool clear, Read read) noexcept {
+void Sample(api::command_list* list, bool clear, Read read
+#if defined(NR_NEXUS_DEV_CONTROL)
+            , const BoundProbe* probe = nullptr
+#endif
+            ) noexcept {
   if (!recording.load(std::memory_order_acquire)) return;
   auto* device = list->get_device();
   uint64_t ticket = 0;
@@ -339,13 +485,23 @@ void Sample(api::command_list* list, bool clear, Read read) noexcept {
   With(device, [&](Owner& owner) {
     if (owner.ticket != ticket || !owner.reading) return;
     owner.reading = false;
-    if (!owner.frame.invalid) owner.frame = frame;
+    if (!owner.frame.invalid) {
+      owner.frame = frame;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (probe) {
+        owner.bound_report.Add(*probe, ticket, GetTickCount64());
+      }
+#endif
+    }
   });
 }
 
 inline bool Clear(api::command_list* list, api::resource_view view, const float* depth, const uint8_t*,
                   uint32_t count, const api::rect*) noexcept {
   if (!depth) return false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  BoundProbe probe;
+#endif
   Sample(list, true, [&](IDirect3DDevice9* native, Frame* frame) {
 #if defined(NR_NEXUS_DEV_CONTROL)
     frame->clear_seen = true;
@@ -354,12 +510,20 @@ inline bool Clear(api::command_list* list, api::resource_view view, const float*
       frame->invalid = true;
       return;
     }
-    auto texture = Bound(native, frame->target, view.handle);
+    auto texture = Bound(native, frame->target, view.handle
+#if defined(NR_NEXUS_DEV_CONTROL)
+                         , &probe
+#endif
+                         );
     if (!texture) return;
     D3DVIEWPORT9 viewport{};
     const bool full = !count && SUCCEEDED(native->GetViewport(&viewport)) && Full(viewport, frame->target);
     frame->Clear(view.handle, reinterpret_cast<uintptr_t>(texture.Get()), *depth, full);
-  });
+  }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  , &probe
+#endif
+  );
   return false;
 }
 
@@ -461,11 +625,25 @@ class PresentScope {
     const internal::Target next{chain_->get_current_back_buffer().handle, width, height};
     if (!next.color) return reject(SelectionResult::SOURCE_CHANGED);
     internal::Frame frame;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    std::optional<internal::BoundReport> report;
+    const auto now = GetTickCount64();
+#endif
     internal::With(device_, [&](internal::Owner& owner) {
       if (owner.ticket != ticket || !owner.Single(chain_)) return;
       owner.next = next;
       frame = owner.frame;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (owner.bound_report.since && now - owner.bound_report.since >= 1000) {
+        report = std::exchange(owner.bound_report, {});
+      }
+#endif
     });
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (report) {
+      report->Report();
+    }
+#endif
     if (!frame.Ready(next)) {
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (!frame.target.color) return reject(SelectionResult::UNARMED);

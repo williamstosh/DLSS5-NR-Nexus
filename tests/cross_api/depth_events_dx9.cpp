@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <string>
+#include <vector>
 #include <thread>
 
 namespace {
@@ -16,6 +18,9 @@ namespace depth = renodx::addons::dlss5::bridge::depth9;
 namespace api = reshade::api;
 using Event = reshade::addon_event;
 std::map<Event, void*> callbacks;
+#if defined(NR_NEXUS_DEV_CONTROL)
+std::vector<std::string> bound_logs;
+#endif
 
 void Check(bool pass, const char* reason) {
   if (pass) return;
@@ -38,7 +43,8 @@ struct Face {
 void* device_table[77]{};
 void* surface_table[13]{};
 void* texture_table[19]{};
-Face native_face{device_table}, foreign_face{device_table}, color{surface_table}, surface{surface_table}, texture{texture_table};
+Face native_face{device_table}, foreign_face{device_table}, color{surface_table}, offscreen{surface_table},
+    surface{surface_table}, texture{texture_table};
 
 struct Scene {
   D3DSURFACE_DESC desc{depth::internal::INTZ, D3DRTYPE_SURFACE, D3DUSAGE_DEPTHSTENCIL,
@@ -46,6 +52,9 @@ struct Scene {
   D3DVIEWPORT9 viewport{0, 0, 1280, 720, 0, 1};
   DWORD z = D3DZB_TRUE, write = TRUE, compare = D3DCMP_LESSEQUAL, scissor = FALSE;
   bool pure = false, extended = true, getters = true, bound = true, multi = false, foreign = false;
+  bool indirect_color = false, missing_color = false, depth_desc_fails = false, color_desc_fails = false,
+      color_extent_differs = false;
+  unsigned color_desc_reads = 0;
   UINT levels = 1;
   unsigned reads = 0;
 } scene;
@@ -76,7 +85,11 @@ HRESULT STDMETHODCALLTYPE Creation(Face*, D3DDEVICE_CREATION_PARAMETERS* params)
   return S_OK;
 }
 HRESULT STDMETHODCALLTYPE Target(Face*, DWORD index, Face** result) {
-  return Borrow(!index || scene.multi ? &color : nullptr, result);
+  if (!index) {
+    if (scene.missing_color) return Borrow(nullptr, result);
+    return Borrow(scene.indirect_color ? &offscreen : &color, result);
+  }
+  return Borrow(scene.multi ? &color : nullptr, result);
 }
 HRESULT STDMETHODCALLTYPE Bound(Face*, Face** result) {
   ++scene.reads;
@@ -104,7 +117,15 @@ HRESULT STDMETHODCALLTYPE State(Face*, D3DRENDERSTATETYPE state, DWORD* value) {
 }
 HRESULT STDMETHODCALLTYPE Describe(Face* face, D3DSURFACE_DESC* desc) {
   *desc = scene.desc;
-  if (face == &color) desc->Format = D3DFMT_X8R8G8B8;
+  if (face == &surface && scene.depth_desc_fails) return D3DERR_INVALIDCALL;
+  if (face == &color || face == &offscreen) {
+    ++scene.color_desc_reads;
+    if (scene.color_desc_fails) return D3DERR_INVALIDCALL;
+    desc->Format = D3DFMT_X8R8G8B8;
+    if (scene.color_extent_differs) {
+      --desc->Width;
+    }
+  }
   return S_OK;
 }
 HRESULT STDMETHODCALLTYPE Container(Face* face, REFIID id, Face** result) {
@@ -205,7 +226,7 @@ uint64_t Present(bool expect, bool reversed = false, bool demand = true) {
   }
   Callback<Event::finish_present>()(&queue, &chain);
   Check(native_face.references == 1 && foreign_face.references == 1 && color.references == 1
-            && surface.references == 1 && texture.references == 1, "references escaped the frame");
+            && offscreen.references == 1 && surface.references == 1 && texture.references == 1, "references escaped the frame");
   return generation;
 }
 }  // namespace
@@ -216,6 +237,15 @@ extern "C" __declspec(dllexport) void ReShadeRegisterEvent(Event event, void* ca
 extern "C" __declspec(dllexport) void ReShadeUnregisterEvent(Event event, void* callback) {
   Check(callbacks.at(event) == callback, "wrong callback removed");
   callbacks.erase(event);
+}
+
+extern "C" __declspec(dllexport) void ReShadeLogMessage(void*, int, const char* message) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bound_logs.emplace_back(message);
+#else
+  (void)message;
+  Check(false, "unexpected production depth diagnostic");
+#endif
 }
 
 int main() {
@@ -231,6 +261,80 @@ int main() {
   Draw();
   Check(!scene.reads, "no native polling before demand");
   Present(false);
+  using Stage = depth::internal::BoundStage;
+  const auto verify_bound = [](Stage expected, auto change, bool depth_known, bool color_known) {
+    scene = {};
+    change();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    depth::internal::BoundProbe probe;
+#endif
+    const auto view = depth::internal::Bound(reinterpret_cast<IDirect3DDevice9*>(&native_face),
+        {color.Id(), 1280, 720}, surface.Id()
+#if defined(NR_NEXUS_DEV_CONTROL)
+        , &probe
+#else
+        // The same candidate path without DEV descriptors or logging.
+#endif
+        );
+    Check(bool(view) == (expected == Stage::MATCHED), "bound candidate eligibility");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    Check(probe.stage == expected && probe.depth_known == depth_known && probe.color_known == color_known,
+          "wrong first-failure stage or unreached descriptor reported");
+    Check(probe.width == 1280 && probe.height == 720, "wrong requested depth extent");
+    if (depth_known) {
+      Check(probe.depth.Width == scene.desc.Width && probe.depth.Format == scene.desc.Format,
+            "depth descriptor fabricated or replaced by requested format");
+    }
+#else
+    (void)depth_known;
+    (void)color_known;
+#endif
+    Check(scene.color_desc_reads == (color_known || scene.color_desc_fails ? 1u : 0u),
+          "unexpected native color query after rejected identity or descriptor");
+  };
+  verify_bound(Stage::DEPTH_GET, [] { scene.bound = false; }, false, false);
+  verify_bound(Stage::DEPTH_DESC, [] { scene.depth_desc_fails = true; }, false, false);
+  verify_bound(Stage::DEPTH_UNSUPPORTED, [] { scene.desc.Format = D3DFMT_D24S8; }, true, false);
+  verify_bound(Stage::DEPTH_UNSUPPORTED, [] { --scene.desc.Width; }, true, false);
+  verify_bound(Stage::COLOR_GET, [] { scene.missing_color = true; }, true, false);
+  verify_bound(Stage::COLOR_NOT_BACKBUFFER, [] { scene.indirect_color = true; }, true, false);
+  verify_bound(Stage::COLOR_DESC, [] { scene.color_desc_fails = true; }, true, false);
+  verify_bound(Stage::COLOR_UNSUPPORTED, [] { scene.color_extent_differs = true; }, true, true);
+  verify_bound(Stage::LEVELS, [] { scene.levels = 2; }, true, true);
+  verify_bound(Stage::DEVICE, [] { scene.foreign = true; }, true, true);
+  verify_bound(Stage::EXTRA_RT, [] { scene.multi = true; }, true, true);
+  verify_bound(Stage::MATCHED, [] {}, true, true);
+
+  // Multiple clear attempts can fail different conditions in one frame.
+  scene = {};
+  scene.indirect_color = true;
+  Clear();
+  Clear();
+  scene.indirect_color = false;
+  scene.desc.Format = D3DFMT_D24S8;
+  Clear();
+  Draw();
+#if defined(NR_NEXUS_DEV_CONTROL)
+  auto& report = depth::internal::devices.at(&fixture_device).bound_report;
+  const auto offscreen_count = report.stages[static_cast<size_t>(Stage::COLOR_NOT_BACKBUFFER)].count;
+  const auto format_count = report.stages[static_cast<size_t>(Stage::DEPTH_UNSUPPORTED)].count;
+  Check(offscreen_count == 2 && format_count == 1 && report.first == report.last,
+        "per-clear count must retain distinct rejection conditions and actual ticket");
+  report.since = GetTickCount64() - 1001;
+#endif
+  Present(false);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto has = [](const char* stage, const char* descriptor) {
+    for (const auto& line : bound_logs) {
+      if (line.find(stage) != std::string::npos && line.find(descriptor) != std::string::npos) return true;
+    }
+    return false;
+  };
+  Check(has("stage=color_not_backbuffer count=2", "color_known=0"), "missing offscreen mismatch receipt");
+  Check(has("stage=depth_unsupported count=1", "depth_format=0000004b"), "missing D24S8 mismatch receipt");
+  Check(!report.first, "diagnostic counters not reset after reporting");
+#endif
+  scene = {};
   Clear();
   Draw();
   const auto generation = Present(true);
