@@ -326,6 +326,7 @@ void CheckRoute() {
     Check(!bridge::ValidRoute(invalid), reason);
   };
   refuse([](auto& r) { ++r.version; }, "wire version");
+  refuse([](auto& r) { r.version = 7; }, "previous wire lacks source preferences and additional depth routes");
   refuse([](auto& r) { r.version = 6; }, "previous wire lacks DX10 depth negotiation");
   refuse([](auto& r) { r.version = 5; }, "previous wire lacks pre-clear and format renegotiation");
   refuse([](auto& r) { r.version = 4; }, "previous wire has no depth");
@@ -348,6 +349,13 @@ void CheckRoute() {
   Check(!bridge::ValidDepth(route, depth), "no depth opt-in");
   route.depth_enabled = 1;
   Check(bridge::ValidRoute(route) && bridge::ValidDepth(route, depth), "FP16 depth");
+  for (const auto api : {bridge::Api::D3D9, bridge::Api::OPENGL}) {
+    route.api = api;
+    Check(bridge::ValidRoute(route) && bridge::ValidDepth(route, depth), "normalized source-native depth");
+    depth.before_clear = 1;
+    Check(!bridge::ValidDepth(route, depth) && bridge::ValidRoute(route), "unsupported pre-clear retains color");
+    depth.before_clear = 0;
+  }
   route.api = bridge::Api::D3D10;
   Check(bridge::ValidRoute(route) && bridge::ValidDepth(route, depth), "DX10 context depth");
   depth.before_clear = 1;

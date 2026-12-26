@@ -18,6 +18,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "depth_normalized_exports.hpp"
 #include "identity.hpp"
 #include "launcher.hpp"
 
@@ -52,6 +53,7 @@ class Producer {
   SourceInput input_;
   std::shared_ptr<Channel> channel_;
   std::shared_ptr<DepthSend11> depth11_;
+  NormalizedDepthExports normalized_;
   ComPtr<ID3D11Device5> device11_;
   ComPtr<ID3D11Texture2D> resolved_;
   ComPtr<ID3D12Device> device12_;
@@ -70,6 +72,7 @@ class Producer {
       channel_.reset();
     }
     depth11_.reset();
+    normalized_ = {};
     exports_ = {};
     resolved_.Reset();
     device11_.Reset();
@@ -209,7 +212,7 @@ class Producer {
     return false;
   }
 
-  bool Post(const CaptureSlot& target, int64_t source_qpc, const DepthFrame& depth = {}) {
+  bool Post(const CaptureSlot& target, int64_t source_qpc, const DepthFrame& depth = {}, uint64_t depth_sequence = 0) {
     if (!channel_ || target.generation != route_.generation || target.index >= SLOT_COUNT) return false;
     auto& session = *channel_->session;
     auto& box = session.slots[target.index];
@@ -235,8 +238,9 @@ class Producer {
         frame.input_ping = 0;
       }
     }
-    // No guide from a later Present may accompany a delayed color capture.
-    if (!source_qpc) frame.depth = depth;
+    // Direct capture uses the current frame; a relay must have submitted an
+    // exact source sequence from its own completed color slot.
+    if (!source_qpc || (depth_sequence && frame.sequence == depth_sequence)) frame.depth = depth;
     frame.ready_value = target.value;
     frame.submitted_qpc = Counter();
     box.frame = frame;
@@ -270,7 +274,7 @@ class Producer {
   void BeginFrame(HWND window, Api api, DXGI_COLOR_SPACE_TYPE color, HdrMetadata hdr = {}, bool depth = false,
                   int64_t source_qpc = 0) {
     const auto now = source_qpc > 0 ? source_qpc : Counter();
-    const uint32_t depth_enabled = (api == Api::D3D11 || api == Api::D3D10) && depth;
+    const uint32_t depth_enabled = SourceDepthApi(api) && depth;
     if (route_.source_window != reinterpret_cast<uintptr_t>(window) || route_.api != api || route_.color != color
         || route_.depth_enabled != depth_enabled) {
       Reset();
@@ -291,8 +295,18 @@ class Producer {
   DepthDemand RequestedDepth() const noexcept {
     if (!route_.depth_enabled || !channel_) return DepthDemand::NONE;
     const auto request = static_cast<DepthDemand>(channel_->session->depth_requested);
+    if (request == DepthDemand::AUTO && normalized_.FullPrecision()) return DepthDemand::FLOAT32;
     return request == DepthDemand::AUTO || request == DepthDemand::FLOAT32 ? request : DepthDemand::NONE;
   }
+  struct DepthTicket {
+    uint64_t generation = 0, sequence = 0;
+  };
+
+  DepthTicket GetDepthTicket(int64_t qpc) const noexcept {
+    if (qpc <= 0 || qpc != current_.source_qpc || !current_.sequence || RequestedDepth() == DepthDemand::NONE) return {};
+    return {.generation = route_.generation, .sequence = current_.sequence};
+  }
+
   template <class Apply>
   void ReceiveFullscreen(Apply apply) noexcept {
     if (channel_) channel_->session->fullscreen.Receive(apply);
@@ -308,7 +322,7 @@ class Producer {
 
   template <class WriteDepth = std::nullptr_t>
   bool Submit11(ID3D11DeviceContext* immediate, ID3D11Texture2D* color, int64_t source_qpc = 0,
-                WriteDepth write_depth = nullptr) {
+                WriteDepth write_depth = nullptr, DepthTicket delayed_depth = {}) {
     if (!immediate || !color || immediate->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return false;
     D3D11_TEXTURE2D_DESC desc{};
     color->GetDesc(&desc);
@@ -350,7 +364,12 @@ class Producer {
     }
     DepthFrame depth;
     if constexpr (!std::is_same_v<WriteDepth, std::nullptr_t>) {
-      if (const auto demand = RequestedDepth(); !source_qpc && (depth11_ || demand != DepthDemand::NONE)) {
+      // Prepare may recreate the route. An old guide never follows the new
+      // generation or an imprecise fallback match in the source-input ring.
+      const auto& captured = history_[delayed_depth.sequence % history_.size()];
+      const bool same_frame = !source_qpc || (delayed_depth.sequence && captured.sequence == delayed_depth.sequence
+          && captured.source_qpc == source_qpc && delayed_depth.generation == route_.generation);
+      if (const auto demand = RequestedDepth(); same_frame && (depth11_ || demand != DepthDemand::NONE)) {
         depth = write_depth(depth11_, *channel_, target.index, device.Get(), demand);
       }
     }
@@ -358,7 +377,18 @@ class Producer {
     if (FAILED(hr = commands->Signal(slot.ready11.Get(), target.value))) return Failed(hr);
     immediate->Flush();
     last11_ = target.index;
-    return Post(target, source_qpc, depth);
+    return Post(target, source_qpc, depth, delayed_depth.sequence);
+  }
+
+  template <class Ready>
+  bool Submit9(ID3D11DeviceContext* immediate, ID3D11Texture2D* color, int64_t source_qpc, const Ready& depth) {
+    if (route_.api != Api::D3D9 || !source_qpc || depth.source_qpc != source_qpc
+        || !depth.sequence || !depth.route_generation) return Submit11(immediate, color, source_qpc);
+    return Submit11(immediate, color, source_qpc, [&](auto&, const Channel& channel, uint32_t index,
+                                                      ID3D11Device* device, DepthDemand demand) -> DepthFrame {
+      if (demand == DepthDemand::NONE || (demand == DepthDemand::FLOAT32 && depth.format != DXGI_FORMAT_R32_FLOAT)) return {};
+      return normalized_.Copy11(channel, index, device, immediate, depth.texture, depth.format, depth.generation, depth.reversed);
+    }, {.generation = depth.route_generation, .sequence = depth.sequence});
   }
 
   bool Acquire12(ID3D12Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format, CaptureSlot* slot) {
@@ -371,7 +401,20 @@ class Producer {
     }
   }
 
+  NormalizedDepthExports::External Depth12(const CaptureSlot& slot, UINT mode) noexcept {
+    const auto demand = RequestedDepth();
+    if (!channel_ || route_.api != Api::OPENGL || !device12_ || slot.generation != route_.generation
+        || slot.index >= SLOT_COUNT || slot.value != next_value_ || mode < 1 || mode > 2 || demand == DepthDemand::NONE
+        || channel_->session->slots[slot.index].owner != static_cast<LONG>(Owner::SOURCE)) return {};
+    return normalized_.Get12(*channel_, device12_.Get(), slot.index, mode == 2 || demand == DepthDemand::FLOAT32);
+  }
+
   bool Publish12(const CaptureSlot& slot) { return Post(slot, 0); }
+
+  bool Publish12(const CaptureSlot& slot, uint64_t source_generation, bool reversed) {
+    if (route_.api != Api::OPENGL) return Post(slot, 0);
+    return Post(slot, 0, normalized_.Frame12(slot.index, source_generation, reversed));
+  }
 
   bool Submit12(ID3D12CommandQueue* queue, ID3D12Resource* color,
                 D3D12_RESOURCE_STATES original_state = D3D12_RESOURCE_STATE_PRESENT, int64_t source_qpc = 0) {

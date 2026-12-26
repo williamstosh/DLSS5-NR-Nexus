@@ -1,0 +1,126 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <d3d11_4.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+#include <array>
+#include <cstdint>
+#include <utility>
+
+#include "launcher.hpp"
+
+namespace renodx::addons::dlss5::bridge {
+
+// The source capture already produced a near=1 single-channel texture. These
+// planes share the color mailbox's ownership/ready signal; neither an engine
+// resource nor a per-process object address is published.
+class NormalizedDepthExports {
+  struct Plane {
+    OwnedHandle texture_handle;
+    uint64_t recipient = 0;
+    uint64_t generation = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture11;
+    Microsoft::WRL::ComPtr<ID3D12Resource> texture12;
+  };
+
+  std::array<Plane, SLOT_COUNT> planes_;
+  uint64_t generation_ = 0;
+  ULONGLONG retry_at_ = 0;
+  bool full_ = false;
+
+  Plane* Prepare(const Channel& channel, uint32_t slot, DXGI_FORMAT format,
+                 ID3D11Device* device11, ID3D12Device* device12) noexcept {
+    if (slot >= SLOT_COUNT || (format != DXGI_FORMAT_R16_FLOAT && format != DXGI_FORMAT_R32_FLOAT)
+        || (full_ && format != DXGI_FORMAT_R32_FLOAT)) return nullptr;
+    if (format == DXGI_FORMAT_R32_FLOAT) full_ = true;
+    auto& plane = planes_[slot];
+    if (plane.format == format && plane.recipient) return &plane;
+    if (GetTickCount64() < retry_at_) return nullptr;
+    const auto& route = channel.session->route;
+    Plane next{};
+    HANDLE handle = nullptr;
+    HRESULT hr = E_POINTER;
+    if (device12) {
+      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
+      const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = route.width,
+          .Height = route.height, .DepthOrArraySize = 1, .MipLevels = 1, .Format = format, .SampleDesc = {1, 0},
+          .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN, .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+      hr = device12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &desc, D3D12_RESOURCE_STATE_COMMON,
+                                             nullptr, IID_PPV_ARGS(&next.texture12));
+      if (SUCCEEDED(hr)) hr = device12->CreateSharedHandle(next.texture12.Get(), nullptr, GENERIC_ALL, nullptr, &handle);
+    } else if (device11) {
+      const D3D11_TEXTURE2D_DESC desc{.Width = route.width, .Height = route.height, .MipLevels = 1, .ArraySize = 1,
+          .Format = format, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_SHADER_RESOURCE,
+          .MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED};
+      hr = device11->CreateTexture2D(&desc, nullptr, &next.texture11);
+      Microsoft::WRL::ComPtr<IDXGIResource1> resource;
+      if (SUCCEEDED(hr)) hr = next.texture11.As(&resource);
+      if (SUCCEEDED(hr)) hr = resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                                                           nullptr, &handle);
+    }
+    next.texture_handle.reset(handle);
+    if (SUCCEEDED(hr)) hr = channel.ShareDepth(handle, &next.recipient);
+    if (FAILED(hr)) {
+      if (format == DXGI_FORMAT_R16_FLOAT && (hr == E_INVALIDARG || hr == DXGI_ERROR_UNSUPPORTED)) {
+        full_ = true;
+      } else {
+        retry_at_ = GetTickCount64() + 1000;
+      }
+      return nullptr;
+    }
+    next.format = format;
+    next.generation = ++generation_;
+    // Only the slot just acquired can be replaced. Imports still in flight
+    // for other slots retain their own allocation and handle.
+    plane = std::move(next);
+    return &plane;
+  }
+
+ public:
+  struct External {
+    HANDLE texture_handle = nullptr;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint64_t generation = 0;
+  };
+
+  bool FullPrecision() const noexcept { return full_; }
+
+  External Get12(const Channel& channel, ID3D12Device* device, uint32_t slot, bool full_precision) noexcept {
+    const auto format = (full_precision || full_ ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_FLOAT);
+    if (auto* plane = Prepare(channel, slot, format, nullptr, device)) {
+      return {.texture_handle = plane->texture_handle.get(), .format = format, .generation = plane->generation};
+    }
+    return {};
+  }
+
+  DepthFrame Frame12(uint32_t slot, uint64_t source_generation, bool reversed) const noexcept {
+    if (slot >= SLOT_COUNT || !source_generation) return {};
+    const auto& plane = planes_[slot];
+    if (!plane.texture12 || !plane.recipient) return {};
+    return {.texture = plane.recipient, .resource_generation = source_generation, .format = plane.format,
+            .reversed = static_cast<uint8_t>(reversed)};
+  }
+
+  DepthFrame Copy11(const Channel& channel, uint32_t slot, ID3D11Device* device, ID3D11DeviceContext* immediate,
+                    ID3D11Texture2D* texture, DXGI_FORMAT format, uint64_t source_generation, bool reversed) noexcept {
+    if (!texture || !source_generation) return {};
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    Microsoft::WRL::ComPtr<ID3D11Device> parent;
+    texture->GetDevice(&parent);
+    const auto& route = channel.session->route;
+    if (parent.Get() != device || desc.Width != route.width || desc.Height != route.height || desc.Format != format
+        || desc.ArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality != 0) return {};
+    auto* plane = Prepare(channel, slot, format, device, nullptr);
+    if (!plane) return {};
+    immediate->CopyResource(plane->texture11.Get(), texture);
+    return {.texture = plane->recipient, .resource_generation = source_generation, .format = format,
+            .reversed = static_cast<uint8_t>(reversed)};
+  }
+};
+
+}  // namespace renodx::addons::dlss5::bridge

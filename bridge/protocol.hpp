@@ -23,7 +23,7 @@
 namespace renodx::addons::dlss5::bridge {
 
 inline constexpr uint32_t WIRE_MAGIC = 0x4258524e;  // NRXB
-inline constexpr uint32_t WIRE_VERSION = 7;
+inline constexpr uint32_t WIRE_VERSION = 8;
 
 enum class DepthDemand : LONG { NONE = 0, AUTO = 1, FLOAT32 = 2 };
 
@@ -242,9 +242,13 @@ inline bool ValidFrameMetadata(const Route& route, const Frame& frame) noexcept 
   return std::memcmp(&frame.hdr.value, &empty, sizeof(empty)) == 0;
 }
 
+inline bool SourceDepthApi(Api api) noexcept {
+  return api == Api::D3D9 || api == Api::D3D10 || api == Api::D3D11 || api == Api::OPENGL;
+}
+
 // An absent or malformed optional guide must not disqualify valid color.
 inline bool ValidDepth(const Route& route, const DepthFrame& depth) noexcept {
-  if ((route.api != Api::D3D11 && route.api != Api::D3D10) || (route.api == Api::D3D10 && depth.before_clear)
+  if (!SourceDepthApi(route.api) || (route.api != Api::D3D11 && depth.before_clear)
       || route.depth_enabled != 1 || !depth.texture || depth.texture >= UINT32_MAX
       || !depth.resource_generation || depth.reversed > 1 || depth.before_clear > 1 || depth.reserved
       || (depth.format != DXGI_FORMAT_R16_FLOAT && depth.format != DXGI_FORMAT_R32_FLOAT)
@@ -265,7 +269,7 @@ inline bool ValidRoute(const Route& route) {
       || route.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || !ValidColor(route.format, route.color)
       || !route.output_width || !route.output_height || route.output_width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
       || route.output_height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
-      || route.depth_enabled > 1 || (route.depth_enabled && route.api != Api::D3D11 && route.api != Api::D3D10)
+      || route.depth_enabled > 1 || (route.depth_enabled && !SourceDepthApi(route.api))
       || route.has_metadata > 1 || (route.has_metadata && !MetadataRoute(route))) {
     return false;
   }

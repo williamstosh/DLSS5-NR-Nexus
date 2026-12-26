@@ -142,7 +142,7 @@ def analyze(run):
     # v4 introduced source activity. The later depth negotiations did not
     # change the source, window, or Present evidence used by this check.
     version = session["wire_version"]
-    compatible = type(version) is int and version in (4, 5, 6, 7)
+    compatible = type(version) is int and version in (4, 5, 6, 7, 8)
     return dict(ok=compatible and all(p["ok"] for p in pauses),
                 wire_version=session["wire_version"], evidence="NATIVE_GPU", scope="HWND samples and Present returns",
                 source_pid=start["pid"], source_window=start["hwnd"], frequency=hz,

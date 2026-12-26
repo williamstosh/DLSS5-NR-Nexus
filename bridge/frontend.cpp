@@ -19,6 +19,10 @@
 
 #include "../brand.h"
 #include "color.hpp"
+#include <embed/bridge_depth_sm3_ps.h>
+
+#include "depth_events_dx9.hpp"
+#include "depth_events_gl.hpp"
 #include "depth_send_dx11.hpp"
 #include "depth_source_dx10.hpp"
 #include "dx9.hpp"
@@ -42,7 +46,9 @@ using Level = reshade::log::level;
 bool prefer_9ex = false;
 bool enabled = true;
 UINT source_max_frame_latency = 0;
+UINT source_depth_dx9 = 0;
 UINT source_depth_dx10 = 0;
+UINT source_depth_gl = 0;
 UINT source_depth_dx11 = 0;
 HMODULE depth_host = nullptr;
 bridge::SourcePresentation source_presentation;
@@ -268,7 +274,14 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
       || !chain->get_back_buffer_count()) return;
   // Even a skipped Present ends the scope of this immediate context's draws.
   std::optional<bridge::depth11::Sample> depth;
+  bridge::depth9::PresentScope depth9_scope;
   bridge::depth10::PresentScope depth10_scope;
+  bridge::depth_gl::Source gl_depth;
+  if (bridge::depth9::enabled && chain->get_device()->get_api() == api::device_api::d3d9) {
+    depth9_scope.Begin(queue, chain);
+  } else if (bridge::depth_gl::enabled && chain->get_device()->get_api() == api::device_api::opengl) {
+    gl_depth = bridge::depth_gl::Seal(queue, chain);
+  }
   if (bridge::depth11::enabled && chain->get_device()->get_api() == api::device_api::d3d11) {
     depth = bridge::depth11::Seal(queue, chain);
   } else if (bridge::depth10::enabled && chain->get_device()->get_api() == api::device_api::d3d10) {
@@ -343,7 +356,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
     const auto source_api = static_cast<bridge::Api>(api);
     const auto metadata = source_api == bridge::Api::VULKAN ? output->vk_hdr.Read(color)
                                                            : bridge::SourceMetadata(source_api, color, chain->get_native());
-    if (source_api != bridge::Api::D3D10) {
+    if (source_api != bridge::Api::D3D10 && source_api != bridge::Api::D3D9 && source_api != bridge::Api::OPENGL) {
       sink.BeginFrame(window, source_api, color, metadata, source_api == bridge::Api::D3D11 && source_depth_dx11);
     }
     auto submit_current = [&](ID3D11DeviceContext* immediate, ID3D11Texture2D* image,
@@ -388,7 +401,24 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
       case api::device_api::d3d9: {
         name = "dx9";
         auto* resource = reinterpret_cast<IDirect3DResource9*>(static_cast<uintptr_t>(buffer.handle));
-        accepted = output->dx9.Present(static_cast<IDirect3DSurface9*>(resource), &sink);
+        int64_t captured_qpc = 0;
+        accepted = output->dx9.Present(static_cast<IDirect3DSurface9*>(resource), &sink,
+            [&](bridge::Dx9Source::Path path, int64_t qpc) {
+              captured_qpc = qpc;
+              sink.BeginFrame(window, source_api, color, metadata,
+                  path == bridge::Dx9Source::Path::SHARED && source_depth_dx9, qpc);
+            },
+            [&](IDirect3DDevice9* device, ID3D11Device* relay, bridge::depth9::Plane& plane) -> bridge::depth9::Ready {
+              const auto ticket = sink.GetDepthTicket(captured_qpc);
+              if (!ticket.sequence) return {};
+              const auto* page = sink.State();
+              const auto candidate = depth9_scope.GetCandidate(page->route.width, page->route.height);
+              auto result = output->dx9.Depth().Convert(device, relay, plane, candidate,
+                  source_depth_dx9 == 2 || sink.RequestedDepth() == bridge::DepthDemand::FLOAT32, __bridge_depth_sm3_ps);
+              result.route_generation = ticket.generation;
+              result.sequence = ticket.sequence;
+              return result;
+            });
         switch (output->dx9.GetStatus().path) {
           case bridge::Dx9Source::Path::ON12: route = "9on12"; break;
           case bridge::Dx9Source::Path::SHARED: route = "9ex"; break;
@@ -462,7 +492,12 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
         if (!gl_dc || (reinterpret_cast<uintptr_t>(gl_dc) != chain->get_native() && WindowFromDC(gl_dc) != window)) return;
         if (const auto* previous = sink.State()) previous_busy = previous->busy;
         const auto desc = chain->get_device()->get_resource_desc(buffer);
-        accepted = output->gl.Present(desc.texture.width, desc.texture.height, &sink);
+        bridge::depth_gl::ScopedIgnore ignore;
+        accepted = output->gl.Present(desc.texture.width, desc.texture.height, &sink, gl_depth, source_depth_gl,
+            [&](bridge::GlSource::Route path, bool can_export_depth) {
+              sink.BeginFrame(window, source_api, color, metadata,
+                  path == bridge::GlSource::Route::EXTERNAL_D3D12 && can_export_depth && source_depth_gl);
+            });
         switch (output->gl.GetRoute()) {
           case bridge::GlSource::Route::EXTERNAL_D3D12: route = "external12"; break;
           case bridge::GlSource::Route::KEYED_D3D11: route = "keyed11"; break;
@@ -553,7 +588,8 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
 void Finish(api::command_queue* queue, api::swapchain* chain) {
   if (!chain || !queue || !chain->get_device()) return;
   const auto api = chain->get_device()->get_api();
-  if (api != api::device_api::vulkan && api != api::device_api::d3d9) return;
+  if (api != api::device_api::vulkan && api != api::device_api::d3d9
+      && !(api == api::device_api::opengl && bridge::depth_gl::enabled)) return;
   std::shared_lock gate(registry);
   if (!accepting) return;
   if (auto* output = chain->get_private_data<Output>(); output && selected == output) {
@@ -562,6 +598,9 @@ void Finish(api::command_queue* queue, api::swapchain* chain) {
     try {
       if (api == api::device_api::d3d9) {
         if (output->dx9.FinishPresent(&output->producer)) output->last_source = GetTickCount64();
+      } else if (api == api::device_api::opengl) {
+        if (output->gl.GetRoute() == bridge::GlSource::Route::EXTERNAL_D3D12
+            && output->producer.RequestedDepth() != bridge::DepthDemand::NONE) bridge::depth_gl::Request(queue, chain);
       } else if (std::exchange(output->finish_vk, false)) {
         output->vk.FinishPresent(queue, chain, &output->producer);
       }
@@ -597,6 +636,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE host) {
     if (!text.empty() && text.back() == '\0') text.remove_suffix(1);
     return text == "1" ? 1u : text == "2" ? 2u : 0u;
   };
+  source_depth_dx9 = SourceOption("SourceDepthDX9", depth_mode);
+  source_depth_gl = SourceOption("SourceDepthGL", depth_mode);
   source_depth_dx10 = SourceOption("SourceDepthDX10", depth_mode);
   source_depth_dx11 = SourceOption("SourceDepthDX11", depth_mode);
   bridge::Fullscreen::Initialize(host, true, SourceOption("SourcePreserveSize", bridge::SourcePresentation::ParseSwitch) == 1);
@@ -625,6 +666,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE host) {
     observe = SourceOption("DevDepthDX11", bridge::SourcePresentation::ParseSwitch) == 1;
     sample = observe && SourceOption("DevDepthDX11Gpu", bridge::SourcePresentation::ParseSwitch) == 1;
 #endif
+    if (source_depth_dx9) bridge::depth9::Events(true);
+    if (source_depth_gl) bridge::depth_gl::Events(true, true);
     if (source_depth_dx10 || observe10) bridge::depth10::Events(true, source_depth_dx10 != 0, observe10);
     if (source_depth_dx11 || observe) bridge::depth11::Events(true, sample, observe, source_depth_dx11 != 0);
     reshade::register_event<Event::init_device>(InitDevice);
@@ -667,6 +710,8 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE host) 
     }
     if (bridge::depth11::enabled) bridge::depth11::Events(false);
     if (bridge::depth10::enabled) bridge::depth10::Events(false);
+    if (bridge::depth9::enabled) bridge::depth9::Events(false);
+    if (bridge::depth_gl::enabled) bridge::depth_gl::Events(false);
     reshade::unregister_event<Event::init_device>(InitDevice);
     reshade::unregister_event<Event::destroy_device>(DestroyDevice);
     reshade::unregister_event<Event::create_swapchain>(CreateSourceChain);
