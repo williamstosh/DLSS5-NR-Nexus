@@ -34,6 +34,27 @@ class ProtectedFilesTests(unittest.TestCase):
         with self.source.open("ab") as output:
             output.write(b"released")
 
+    def test_held_validation_can_reject_overwrite_and_deletion_after_verified_backup(self):
+        fresh = self.root / "new.log"
+        checked = []
+
+        def reject(entry, record, handle):
+            path = Path(entry["path"])
+            self.assertIsNotNone(handle)
+            with self.assertRaises(PermissionError):
+                path.write_bytes(b"writer arriving during validation")
+            self.assertEqual(Path(record["observed_backup_path"]).read_bytes(), b"concurrent change")
+            checked.append(path)
+            raise RuntimeError("unowned change")
+
+        with self.assertRaisesRegex(RuntimeError, "recovery incomplete"):
+            with guard.restorable_settings([self.source, fresh], self.backups, verify_held=reject):
+                for path in (self.source, fresh):
+                    path.write_bytes(b"concurrent change")
+        self.assertEqual(checked, [self.source, fresh])
+        for path in checked:
+            self.assertEqual(path.read_bytes(), b"concurrent change")
+
     def test_restorable_settings_allows_writes_replacement_and_new_config(self):
         second = self.root / "settings.ini"
         second.write_bytes(b"original settings")

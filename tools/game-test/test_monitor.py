@@ -373,6 +373,111 @@ class MonitorTests(unittest.TestCase):
         self.assertLessEqual(self.now, 175 + 211 + 2)
         self.assert_recovered_under_guard()
 
+    def test_jc2_watchdog_only_accepts_one_fresh_confirmation_from_its_retained_game(self):
+        self.out.mkdir()
+        self.cfg.update(game="just-cause-2", jc2_long_exit=True)
+        parent = self.runner.DirectSteamExit(self.cfg, self.out, self.stack)
+        parent.handle = 81
+        parent.identity = self.owner["pid"], self.owner["created"], Path(self.owner["path"])
+        self.desktop._same_handle = mock.Mock(return_value=True)
+        wait = self.out / "jc2-exit-wait.json"
+        valid = dict(identity=self.owner, selected="yes", seconds=150, button_readback=True, confirmed_monotonic=20)
+        self.runner.dump(wait, valid)
+        self.assertFalse(parent.waiting_for_jc2_exit(self.owner, 10, 50))
+        self.runner.dump(self.out / "capture-complete.json", dict(pid=self.owner["pid"], completed=True))
+        self.runner.dump(self.out / "capture-script-result.json", dict(pid=self.owner["pid"], exit_code=0))
+        for changed in (dict(selected="no"), dict(button_readback=False), dict(seconds=151),
+                        dict(confirmed_monotonic=9), dict(confirmed_monotonic=51),
+                        dict(identity=self.owner | dict(created=21))):
+            self.runner.dump(wait, valid | changed)
+            self.assertFalse(parent.waiting_for_jc2_exit(self.owner, 10, 50))
+        self.runner.dump(wait, valid)
+        self.desktop._same_handle.return_value = False
+        self.assertFalse(parent.waiting_for_jc2_exit(self.owner, 10, 50))
+        self.desktop._same_handle.return_value = True
+        self.assertTrue(parent.waiting_for_jc2_exit(self.owner, 10, 170))
+        self.assertFalse(parent.waiting_for_jc2_exit(self.owner, 10, 176))
+        self.runner.dump(wait, valid | dict(confirmed_monotonic=100))
+        self.assertFalse(parent.waiting_for_jc2_exit(self.owner, 10, 176))
+
+    def test_jc2_confirmed_exit_survives_hang_and_run_budget_under_guard(self):
+        self.steam_fixture()
+        self.cfg.update(game="just-cause-2", direct_steam_environment=True, bridge_root=str(self.root),
+                        jc2_long_exit=True, run_timeout=60)
+        self.publish_owned = True
+        self.child.returncode = None
+        self.desktop.u.IsHungAppWindow.return_value = True
+        self.desktop.QUERY_SYNC = 17
+        self.desktop.k = mock.Mock()
+        self.desktop.k.OpenProcess.return_value = 81
+        self.desktop._same_handle = mock.Mock(side_effect=lambda h, w: h == 81 and w == self.owner and self.alive)
+
+        def launch(*args, **kwargs):
+            self.runner.dump(self.out / "startup-pending.json", dict(direct_child=True))
+            self.runner.dump(self.out / "capture-complete.json", dict(pid=self.owner["pid"], completed=True))
+            self.runner.dump(self.out / "capture-script-result.json", dict(pid=self.owner["pid"], exit_code=0))
+            self.runner.dump(self.out / "jc2-exit-wait.json", dict(identity=self.owner, selected="yes",
+                            seconds=150, button_readback=True, confirmed_monotonic=2))
+            return self.launch_worker()
+
+        def poll():
+            if self.now >= 146 and self.alive:
+                self.assertTrue(self.locked)
+                self.alive = False
+                self.child.returncode = 0
+                self.runner.dump(self.out / "steam-direct-exit.json", dict(identity=self.owner,
+                                 exit_code=0, exited=456789))
+            return self.child.returncode
+
+        self.child.poll.side_effect = poll
+        self.popen.side_effect = launch
+        self.assertEqual(self.run_and_read()["result"], "passed")
+        self.assertEqual(self.now, 146)
+        self.desktop.terminate.assert_not_called()
+        self.hang_capture.assert_not_called()
+        self.desktop.k.CloseHandle.assert_called_once_with(81)
+
+    def test_watchdog_preserves_direct_game_exit_time_after_stopping_worker(self):
+        import _winapi
+
+        self.steam_fixture()
+        self.cfg.update(direct_steam_environment=True, bridge_root=str(self.root))
+        self.publish_owned = True
+        self.child.returncode = self.worker_result = None
+        self.desktop.u.IsHungAppWindow.return_value = True
+        self.desktop.QUERY_SYNC = 17
+        self.desktop.W = types.SimpleNamespace(HANDLE=int, DWORD=int)
+        self.desktop.k = mock.Mock()
+        self.desktop.k.OpenProcess.return_value = 81
+        self.desktop.k.GetProcessId.return_value = self.owner["pid"]
+        self.desktop._same_handle = mock.Mock(side_effect=lambda h, w: h == 81 and w == self.owner and self.alive)
+        self.desktop._wait_exit = mock.Mock(side_effect=lambda h, ms: not self.alive)
+
+        def process_times(handle):
+            self.assertEqual(handle, 81)
+            self.assertTrue(self.locked)
+            self.assertFalse(self.alive)
+            self.assertIn(("stop_worker", True), self.events)
+            self.desktop.k.CloseHandle.assert_not_called()
+            return self.owner["created"], 456789, 0, 0
+
+        def launch(*args, **kwargs):
+            self.runner.dump(self.out / "startup-pending.json", dict(direct_child=True, deadline=80))
+            return self.launch_worker()
+
+        self.desktop._process_times = process_times
+        self.popen.side_effect = launch
+        with mock.patch.object(_winapi, "GetExitCodeProcess", return_value=1) as code:
+            final = self.run_and_read()
+        self.assertEqual(final["result"], "failed")
+        self.assertEqual(final["parent_problem"], "persistent_unresponsive")
+        self.assert_recovered_under_guard()
+        self.desktop.k.OpenProcess.assert_called_once_with(17, False, self.owner["pid"])
+        self.desktop.k.CloseHandle.assert_called_once_with(81)
+        code.assert_called_once_with(81)
+        self.assertEqual(json.loads((self.out / "steam-direct-exit.json").read_text()),
+                         dict(identity=self.owner, exit_code=1, exited=456789, source="parent_retained_handle"))
+
     def test_worker_failure_during_steam_queue_holds_original_locks_until_late_child_exits(self):
         steam = self.steam_fixture()
         self.now = 67

@@ -36,6 +36,17 @@ FIRST_TURN_SAMPLE_SECONDS = .45
 TRACE_NOT_FOUND = 0x80300002  # PLA_E_DCS_NOT_FOUND
 TRACE_STOP_TRANSIENT = 0x80071068
 
+# Additional event IDs consumed by the pinned PresentData decoder. Restrict
+# Win32k to composition tokens, including on Win11 where DWM uses Scheduling.
+SCAN_PROVIDERS = (
+    ("802EC45A-1E99-4B83-9920-87C98277BA9D", 0x8000001, 5,
+     (17, 116, 166, 168, 171, 172, 178, 180, 184, 215, 252, 259, 266, 273, 382, 386, 501)),
+    ("8C416C79-D49B-4F01-A467-E56D3AA8234C", 0x1000, 4, (201, 301)),
+    ("9E9BBA3C-2E38-40CB-99F4-9E8281425164", 0x81, 5, (15, 64, 69, 70, 101, 196)),
+    ("AE4F8626-8265-40D1-A70B-11B64240E8E9", 0x1000000000000000, 4, (1,)),
+)
+SCAN_LIMIT_MIB = 256
+
 
 def clock(name="QueryPerformanceCounter"):
     value = ct.c_longlong()
@@ -112,14 +123,76 @@ def ensure_trace_stopped(out, owner, *, expected_session=None):
         stops.append(stop.returncode & 0xFFFFFFFF)
 
 
+def enable_scan_providers(session, etl):
+    """Add event ID filters only to the bounded file session we just created."""
+    guid = ct.c_ubyte * 16
+    u32, u64 = ct.c_uint32, ct.c_uint64
+
+    class Properties(ct.Structure):
+        _fields_ = [("size", u32), ("provider_id", u32), ("handle", u64), ("timestamp", u64),
+                    ("guid", guid), ("client", u32), ("flags", u32), ("buffers", u32 * 3),
+                    ("limit", u32), ("counters", u32 * 10), ("thread", ct.c_void_p),
+                    ("file_offset", u32), ("name_offset", u32), ("names", ct.c_wchar * 2048)]
+
+    class Filter(ct.Structure):
+        _fields_ = [("address", u64), ("size", u32), ("type", u32)]
+
+    class EnableParameters(ct.Structure):
+        _fields_ = [("version", u32), ("property", u32), ("flags", u32), ("source", guid),
+                    ("filters", ct.POINTER(Filter)), ("count", u32)]
+
+    api = ct.WinDLL("advapi32")
+    query = api.ControlTraceW
+    query.argtypes = [u64, ct.c_wchar_p, ct.POINTER(Properties), u32]
+    query.restype = u32
+    props = Properties(size=ct.sizeof(Properties), name_offset=Properties.names.offset,
+                       file_offset=Properties.names.offset + 1024 * ct.sizeof(ct.c_wchar))
+    status = query(0, session, ct.byref(props), 0)
+    if status or not props.handle or props.limit != SCAN_LIMIT_MIB:
+        raise RuntimeError(f"Cannot verify bounded scan trace ({status})")
+
+    def text_at(offset):
+        if not Properties.names.offset <= offset < ct.sizeof(props) or offset % ct.sizeof(ct.c_wchar):
+            raise RuntimeError("Unexpected ETW session name offset")
+        remaining = (ct.sizeof(props) - offset) // ct.sizeof(ct.c_wchar)
+        return ct.wstring_at(ct.addressof(props) + offset, remaining).partition("\0")[0]
+
+    path = text_at(props.file_offset).removeprefix("\\??\\").removeprefix("\\\\?\\")
+    if text_at(props.name_offset) != session or Path(path) != etl:
+        raise RuntimeError("Scan logger name or output path changed")
+    enable = api.EnableTraceEx2
+    enable.argtypes = [u64, ct.POINTER(guid), u32, ct.c_ubyte, u64, u64, u32, ct.POINTER(EnableParameters)]
+    enable.restype = u32
+    for name, mask, level, ids in SCAN_PROVIDERS:
+        provider = guid.from_buffer_copy(uuid.UUID(name).bytes_le)
+        # EVENT_FILTER_EVENT_ID contains FilterIn=1, Reserved=0 and a USHORT count.
+        selected = (ct.c_uint16 * (2 + len(ids)))(1, len(ids), *ids)
+        descriptor = Filter(ct.addressof(selected), ct.sizeof(selected), 0x80000200)
+        params = EnableParameters(version=2, source=props.guid, filters=ct.pointer(descriptor), count=1)
+        status = enable(props.handle, ct.byref(provider), 1, level, mask, 0, 1000, ct.byref(params))
+        if status:
+            raise OSError(status, f"Cannot enable filtered scan provider {name}")
+
+
 @contextmanager
-def trace(out, owner, size_mib, *, providers_text=None):
+def trace(out, owner, size_mib, *, providers_text=None, diagnose_scan=False):
+    diagnose_scan = diagnose_scan and os.environ.get("NR_NEXUS_DIAGNOSE_SCAN") == "1"
+    if diagnose_scan:
+        if not providers_text or any(name in providers_text.upper() for name, *_ in SCAN_PROVIDERS):
+            raise ValueError("Use only the base Carrier providers before enabling scan filters")
+        if not out.is_relative_to(runner.ROOT / "tmp"):
+            raise ValueError("Scan diagnostics must stay in project tmp")
+        runner.local_output_root(out)
+        size_mib = SCAN_LIMIT_MIB
     etl = out / "vfg-display.etl"
     providers = out / "vfg-providers.txt"
     providers.write_text(PROVIDERS if providers_text is None else providers_text, encoding="ascii")
     session = "NexusVfg-" + uuid.uuid4().hex
     receipt = dict(session=session, **owner, qpc_frequency=clock("QueryPerformanceFrequency"),
                    providers_sha256=runner.sha(providers), etl=str(etl), size_limit_mib=size_mib)
+    if diagnose_scan:
+        receipt["scan_filters"] = [dict(provider=name, keywords=hex(mask), level=level, event_ids=list(ids))
+                                   for name, mask, level, ids in SCAN_PROVIDERS]
     runner.dump(out / "vfg-trace-intent.json", receipt)
 
     started = False
@@ -128,6 +201,9 @@ def trace(out, owner, size_mib, *, providers_text=None):
                       "-ct", "perf", "-bs", "128", "-nb", "32", "128", "-max", str(size_mib),
                       "-pf", str(providers)).check_returncode()
         started = True
+        if diagnose_scan:
+            enable_scan_providers(session, etl)
+            receipt["scan_filters_enabled"] = True
         receipt["start_qpc"] = clock()
         yield receipt
     finally:

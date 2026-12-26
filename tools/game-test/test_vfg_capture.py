@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+import ctypes as ct
 import subprocess
 import tempfile
 from pathlib import Path
@@ -31,6 +32,67 @@ class VfgTraceShutdownTests(unittest.TestCase):
 
     def commands(self):
         return [call.args[2] for call in self.run.call_args_list]
+
+    def test_scan_filters_need_both_opt_ins_and_are_bounded(self):
+        baseline = "{CA11C036-0102-4A2D-A6AD-F03CFED5D3C9} 0x2 5\n"
+        for environment, flag in (("1", False), ("0", True), ("1", True)):
+            self.run.side_effect = [self.result(), self.gone]
+            with (mock.patch.dict(vfg_capture.os.environ, NR_NEXUS_DIAGNOSE_SCAN=environment),
+                  mock.patch.object(vfg_capture, "clock", return_value=123),
+                  mock.patch.object(vfg_capture, "enable_scan_providers") as enable,
+                  vfg_capture.trace(self.out, self.owner, 128, providers_text=baseline, diagnose_scan=flag) as receipt):
+                active = environment == "1" and flag
+                self.assertEqual(receipt["size_limit_mib"], 256 if active else 128)
+                self.assertEqual(receipt.get("scan_filters_enabled", False), active)
+                if active:
+                    enable.assert_called_once_with(receipt["session"], self.etl)
+                    self.assertEqual(receipt["scan_filters"][1]["event_ids"], [201, 301])
+                else:
+                    enable.assert_not_called()
+                self.assertEqual((self.out / "vfg-providers.txt").read_text(), baseline)
+            self.assertTrue(receipt["stopped"])
+
+    def test_scan_enable_failure_still_stops_the_owned_trace(self):
+        self.run.side_effect = [self.result(), self.active, self.result(), self.gone]
+        with (mock.patch.dict(vfg_capture.os.environ, NR_NEXUS_DIAGNOSE_SCAN="1"),
+              mock.patch.object(vfg_capture, "clock", return_value=123),
+              mock.patch.object(vfg_capture.uuid, "uuid4", return_value=mock.Mock(hex="a" * 32)),
+              mock.patch.object(vfg_capture, "enable_scan_providers", side_effect=OSError("filter")),
+              self.assertRaisesRegex(OSError, "filter"),
+              vfg_capture.trace(self.out, self.owner, 128, providers_text="base", diagnose_scan=True)):
+            self.fail("Unfiltered capture was started")
+        self.assertEqual(self.commands(), ["create", "query", "stop", "query"])
+        self.assertTrue(self.closed.exists())
+
+    def test_scan_event_ids_only_on_the_named_session(self):
+        matched = []
+        def query(_, name, result, code):
+            props = result._obj
+            self.assertEqual((name, code), (self.session, 0))
+            props.handle, props.limit = 99, 256
+            for field, offset in ((name, props.name_offset), (str(self.etl), props.file_offset)):
+                buf = ct.create_unicode_buffer(field)
+                ct.memmove(ct.addressof(props) + offset, buf, ct.sizeof(buf))
+            return 0
+
+        def enable(handle, provider, action, level, mask, all_mask, timeout, parameters):
+            p = parameters._obj
+            self.assertEqual((handle, action, all_mask, p.version, p.count), (99, 1, 0, 2, 1))
+            desc = p.filters.contents
+            self.assertEqual(desc.type, 0x80000200)
+            flag, count, *ids = (ct.c_uint16 * (desc.size // 2)).from_address(desc.address)
+            self.assertEqual((flag, count), (1, len(ids)))
+            matched.append((str(vfg_capture.uuid.UUID(bytes_le=bytes(provider._obj))).upper(), mask, level, tuple(ids)))
+            return 0
+
+        with mock.patch.object(vfg_capture.ct, "WinDLL") as dll:
+            dll.return_value.ControlTraceW.side_effect = query
+            dll.return_value.EnableTraceEx2.side_effect = enable
+            vfg_capture.enable_scan_providers(self.session, self.etl)
+            self.assertEqual(tuple(matched), vfg_capture.SCAN_PROVIDERS)
+            with self.assertRaisesRegex(RuntimeError, "output path"):
+                vfg_capture.enable_scan_providers(self.session, self.out / "unrelated.etl")
+            self.assertEqual(len(matched), 4)
 
     def test_transient_failure_rechecks_the_same_session_and_closes_before_sealing(self):
         self.run.side_effect = [self.result(), self.active, self.failed, self.active, self.result(), self.gone]

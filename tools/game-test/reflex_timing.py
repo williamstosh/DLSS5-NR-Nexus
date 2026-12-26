@@ -63,8 +63,23 @@ def _outputs(frames, batches, oob, multiplier, rejected):
                 rejected["missing_or_ambiguous_output"] += 1
                 break
             frame = by_thread[tid][i]
-            if not a <= (frame.get("dxgi_start") or 0) <= frame["native"] <= (frame.get("dxgi_end") or 0) <= b:
+            begin, finish = frame.get("dxgi_start") or 0, frame.get("dxgi_end") or 0
+            phase = frame.get("pcl_phase")
+            if phase is None:
+                linked = a <= begin <= frame["native"] <= finish <= b
+            else:
+                # Independent ETW sessions stamp Present_Start separately.
+                # Both raw starts must be in this exact SDK phase, before Stop.
+                linked = (phase == (token, len(scans) + 1, count)
+                          and a <= begin < finish <= b and a <= frame["native"] < finish)
+            if not linked:
                 rejected["unmatched_dxgi"] += 1
+                break
+            # Even an exact Present_Start match cannot turn an unclassified
+            # or conflicting Carrier receipt into the final application frame.
+            role = frame.get("carrier_pcl_role")
+            if role is not None and role != ("B" if len(scans) + 1 == count else "G"):
+                rejected["carrier_role_mismatch"] += 1
                 break
             scan = _screen(frame)
             if scan is None or (scans and scan <= scans[-1]):
@@ -216,11 +231,26 @@ def _timeline(group, stages, hosts, scale, rejected):
     group["ms"] = spans
 
 
-def _routed_probes(senders, route, pings, hosts, groups):
+def _carrier_identity(event):
+    p = event["properties"]
+    return dict(output_pid=event["pid"], output_window=p.get("OutputWindow"),
+                source_pid=p.get("SourcePid"), source_window=p.get("SourceWindow"),
+                generation=p.get("Generation"), display_epoch=p.get("DisplayEpoch"))
+
+
+def _routed_probes(senders, route, pings, hosts, groups, carrier):
     """Join only the private thread stream with explicit DEV delivery receipts."""
     threads = [target for _, msg, target in senders if target and msg is None]
-    if (len(senders) != 2 or len(threads) != 1
-            or not any(msg and target is None for _, msg, target in senders)):
+    if len(threads) != 1:
+        return {}
+    if carrier is not None:
+        if (len(senders) != 1 or carrier.get("source_pid") == carrier.get("output_pid")
+                or carrier.get("source_window") == carrier.get("output_window")):
+            return {}
+        receipts = [e["properties"] for e in route if e["name"] == "StreamlineCarrierPing"]
+        tickets = Counter(p.get("Ticket") for p in receipts)
+        frames = Counter((p.get("Generation"), p.get("SourceSequence")) for p in receipts)
+    elif len(senders) != 2 or not any(msg and target is None for _, msg, target in senders):
         return {}
 
     echoes = {token: (q, tid) for q, token, tid in pings}
@@ -232,7 +262,7 @@ def _routed_probes(senders, route, pings, hosts, groups):
         if e["name"] == "PCLStatsInput":
             posts.append(e["qpc"])
             continue
-        if e["name"] == "StreamlineWindowInput":
+        if e["name"] in ("StreamlineWindowInput", "StreamlineCarrierPing"):
             removals.append(e)
             continue
 
@@ -249,10 +279,10 @@ def _routed_probes(senders, route, pings, hosts, groups):
             continue
         echo, tid = echoes[token]
         removal = taken["properties"]
-        source = removal.get("Epoch"), removal.get("PingSource")
+        source = removal.get("Epoch"), removal.get("Sequence" if carrier is not None else "PingSource")
         host = hosts[token][0]
         stamps = group["qpc"]
-        if (removal.get("PingThread") != threads[0] or removal.get("Message") != 0
+        if (removal.get("PingThread") != threads[0]
                 or not all(source) or source != (p.get("Epoch"), p.get("Sequence"))
                 or source != (group["epoch"], group["sequence"]) or sources[source] != 1
                 or not host.get("Confirmed") or host.get("Result") != 0 or host.get("Reported") != len(group["screens"])
@@ -260,11 +290,25 @@ def _routed_probes(senders, route, pings, hosts, groups):
                 or "simulation" not in stamps or "simulation_end" not in stamps
                 or not stamps["simulation"] <= echo <= e["qpc"] <= stamps["simulation_end"]):
             continue
-        found[token] = dict(input_qpc=sent, ping_thread=threads[0], removed_qpc=taken["qpc"])
+        if carrier is not None:
+            identity = _carrier_identity(taken)
+            ticket, sequence = removal.get("Ticket"), removal.get("SourceSequence")
+            forward, capture = removal.get("ForwardQpc"), removal.get("SourceQpc")
+            if (taken["name"] != "StreamlineCarrierPing" or tid != taken["tid"] or carrier != identity
+                    or not all(isinstance(v, int) and v > 0 for v in (*identity.values(), ticket, sequence, forward, capture))
+                    or tickets[ticket] != 1 or frames[identity["generation"], sequence] != 1
+                    or not sent <= forward < capture <= taken["qpc"] or stamps["simulation"] > taken["qpc"]):
+                continue
+            # Capture bounds game-thread removal from above. Do not report it
+            # as a timestamp for the actual dequeue, simulation or input device.
+            found[token] = dict(input_qpc=sent, ping_thread=threads[0], carrier=identity, ticket=ticket,
+                                source_sequence=sequence, forward_qpc=forward, source_qpc=capture)
+        elif taken["name"] == "StreamlineWindowInput" and removal.get("Message") == 0:
+            found[token] = dict(input_qpc=sent, ping_thread=threads[0], removed_qpc=taken["qpc"])
     return found
 
 
-def analyze(frames, events, pcl, periods, hz, *, multiplier=None):
+def analyze(frames, events, pcl, periods, hz, *, multiplier=None, carrier=None):
     """Reduce one PID/HWND and one QPC trace after the caller checks identity and ETW loss.
 
     frames are uniquely attributed native presents with DXGI bounds and corrected
@@ -274,6 +318,9 @@ def analyze(frames, events, pcl, periods, hz, *, multiplier=None):
     native Present. Last-in-batch is the SL base position, not a pixel test.
     With two senders, only a verified private thread route can supply latency
     samples. Game echoes remain in the totals and are not directly comparable.
+    For Carrier captures supply the independently verified source_pid, source_window,
+    output_pid, output_window, generation and display_epoch as a dict, even if
+    the expected DEV delivery events are missing.
     """
     if hz <= 0:
         raise ValueError("QPC frequency must be positive")
@@ -284,6 +331,7 @@ def analyze(frames, events, pcl, periods, hz, *, multiplier=None):
     bounds, presents = defaultdict(list), defaultdict(list)
     stages = defaultdict(lambda: defaultdict(list))
     pids, senders = set(), set()
+    carrier_trace = carrier is not None
     for e in sorted(pcl, key=lambda row: row["qpc"]):
         pids.add(e["pid"])
         p = e["properties"]
@@ -311,8 +359,9 @@ def analyze(frames, events, pcl, periods, hz, *, multiplier=None):
         if e["name"] == "StandaloneXeFGStreamline":
             pids.add(e["pid"])
             hosts[e["properties"]["Token"]].append(e["properties"])
-        elif (e["name"] == "StreamlineLatencyPing"
+        elif (e["name"] in ("StreamlineLatencyPing", "StreamlineCarrierPing")
               or (e["name"] == "StreamlineWindowInput" and e["properties"].get("PingThread"))):
+            carrier_trace |= e["name"] == "StreamlineCarrierPing"
             pids.add(e["pid"])
             route.append(e)
         elif e.get("provider") == "DXGI" and e.get("id") in (42, 43) and e["tid"] in threads:
@@ -328,8 +377,8 @@ def analyze(frames, events, pcl, periods, hz, *, multiplier=None):
         _timeline(group, stages[token], hosts[token], scale, rejected)
 
     # PCLStatsInput has no FrameID. Never pick the closest sender.
-    private = _routed_probes(senders, route, pings, hosts, groups)
-    samples = []
+    private = _routed_probes(senders, route, pings, hosts, groups, carrier)
+    samples, rejected_probes = [], []
     previous = -1
     ping_counts = Counter(token for _, token, _ in pings)
     for ping, token, _ in pings:
@@ -337,14 +386,20 @@ def analyze(frames, events, pcl, periods, hz, *, multiplier=None):
         previous = ping
         group = groups.get(token)
         routed = private.get(token)
-        if len(senders) > 1 and not routed:
-            rejected["multiple_input_senders"] += 1
+        if carrier_trace and token not in batches:
+            reason = "no_carrier_batch"
+        elif carrier_trace and not group:
+            reason = "incomplete_carrier_output"
+        elif carrier_trace and (not routed or "carrier" not in routed):
+            reason = "unverified_carrier_input"
+        elif len(senders) > 1 and not routed:
+            reason = "multiple_input_senders"
         elif ping_counts[token] != 1:
-            rejected["ambiguous_ping"] += 1
+            reason = "ambiguous_ping"
         elif not routed and bisect_left(inputs, ping) != i + 1:
-            rejected["missing_or_ambiguous_input"] += 1
+            reason = "missing_or_ambiguous_input"
         elif not group or ping >= group["batch_qpc"]:
-            rejected["no_subsequent_group"] += 1
+            reason = "no_subsequent_group"
         else:
             sent = routed["input_qpc"] if routed else inputs[i]
             samples.append(dict(token=token, input_qpc=sent, ping_qpc=ping,
@@ -354,11 +409,15 @@ def analyze(frames, events, pcl, periods, hz, *, multiplier=None):
                                 ping_to_base=(group["screens"][-1] - ping) * scale))
             if routed:
                 samples[-1].update(routed)
+            if routed and not carrier_trace:
                 # Describe competing sends without reassigning the private probe.
                 first = bisect_right(game_posts, sent)
                 count = bisect_left(game_posts, ping) - first
                 samples[-1].update(intervening_game_inputs=count,
                                    game_input_delta_ms=(game_posts[first] - sent) * scale if count == 1 else None)
+            continue
+        rejected[reason] += 1
+        rejected_probes.append(dict(token=token, ping_qpc=ping, reason=reason))
 
     windows = {}
     for period in periods:
@@ -393,4 +452,4 @@ def analyze(frames, events, pcl, periods, hz, *, multiplier=None):
     counts = dict(inputs=len(inputs), pings=len(pings), linked=len(samples), groups=len(groups),
                   batches=sum(map(len, batches.values())), unbatched_oob_tokens=len(unbatched))
     return dict(qpc_frequency=hz, counts=counts, rejected=dict(rejected), periods=windows,
-                groups=list(groups.values()), samples=samples, unbatched_oob=gaps)
+                groups=list(groups.values()), samples=samples, rejected_probes=rejected_probes, unbatched_oob=gaps)

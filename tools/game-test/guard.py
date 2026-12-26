@@ -316,14 +316,19 @@ def _capture_post_run(handle, destination, record, publish):
     publish()
 
 
-def _restore_config(entry, destination, record, publish):
+def _restore_config(entry, destination, record, publish, verify_held=None):
+    def capture(handle):
+        _capture_post_run(handle, destination, record, publish)
+        if verify_held is not None:
+            verify_held(entry, record, handle)
+
     path = _plain_path(entry["path"])
     exists = path.exists()
     if entry["status"] == "absent":
         if exists:
             handle = _config_handle(path, DELETE | GENERIC_READ, OPEN_EXISTING)
             try:
-                _capture_post_run(handle, destination, record, publish)
+                capture(handle)
                 # Mark the identity we actually hold, not a subsequent
                 # pathname that another process might have replaced.
                 delete = ctypes.c_ubyte(1)
@@ -334,7 +339,7 @@ def _restore_config(entry, destination, record, publish):
             if path.exists():
                 raise RuntimeError(f"New configuration was recreated during recovery: {path}")
         else:
-            _capture_post_run(None, destination, record, publish)
+            capture(None)
         record.update(restored=True, status="absent")
         return
 
@@ -342,7 +347,7 @@ def _restore_config(entry, destination, record, publish):
     if _backup_hash(backup) != entry["sha256"] or backup.stat().st_size != entry["size"]:
         raise RuntimeError(f"Game configuration backup changed: {backup}")
     if not exists:
-        _capture_post_run(None, destination, record, publish)
+        capture(None)
         # The configuration and its directory existed before this run.
         # Recreate only that original path if the game removed it.
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -351,7 +356,7 @@ def _restore_config(entry, destination, record, publish):
         # An unchanged player-locked config needs verification, not write access.
         handle = _config_handle(path, GENERIC_READ, OPEN_EXISTING)
         try:
-            _capture_post_run(handle, destination, record, publish)
+            capture(handle)
             if (record["observed_sha256"], record["observed_size"], record["observed_mtime_ns"]) != (
                     entry["sha256"], entry["size"], entry["mtime_ns"]):
                 raise RuntimeError(f"Read-only game configuration differs from its backup: {path}")
@@ -364,7 +369,7 @@ def _restore_config(entry, destination, record, publish):
     handle = _config_handle(path, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING if exists else CREATE_NEW)
     try:
         if exists:
-            _capture_post_run(handle, destination, record, publish)
+            capture(handle)
         if (record["observed_sha256"], record["observed_size"]) != (entry["sha256"], entry["size"]):
             if not _kernel.SetFilePointerEx(handle, 0, None, 0):
                 raise ctypes.WinError(ctypes.get_last_error())
@@ -396,11 +401,13 @@ def _restore_config(entry, destination, record, publish):
 
 
 @contextmanager
-def restorable_settings(paths, directory, before_restore=None):
+def restorable_settings(paths, directory, before_restore=None, *, verify_held=None):
     """Back up explicitly identified game settings; permit normal game writes.
 
     Unlike mutable cloud/launcher metadata, these settings are restored to the
     exact pre-run contents (or absence). The caller owns process exit recovery.
+    Optional verify_held(entry, record, handle) runs after preserving the current
+    bytes, before mutation, while the exclusive handle (None for absence) is held.
     """
     if not paths:
         try:
@@ -453,7 +460,7 @@ def restorable_settings(paths, directory, before_restore=None):
         publish()
         for index, (item, record) in enumerate(zip(entries, results)):
             try:
-                _restore_config(item, post_run / f"{index:06d}.bin", record, publish)
+                _restore_config(item, post_run / f"{index:06d}.bin", record, publish, verify_held)
             except Exception as error:
                 record.update(error=repr(error), status="recovery_failed")
                 errors.append(error)

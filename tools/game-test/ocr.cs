@@ -28,13 +28,19 @@ internal static class Program
         Console.OutputEncoding = new UTF8Encoding(false);
         try
         {
-            if (args.Length != 1 || !IsAbsolutePath(args[0]) ||
+            bool preferEnglish = args.Length == 2 && args[1] == "--prefer-en-US";
+            if ((!preferEnglish && args.Length != 1) || !IsAbsolutePath(args[0]) ||
                 !string.Equals(Path.GetExtension(args[0]), ".png", StringComparison.OrdinalIgnoreCase))
-                throw new ArgumentException("Usage: ocr.exe <absolute PNG path>");
+                throw new ArgumentException("Usage: ocr.exe <absolute PNG path> [--prefer-en-US]");
 
-            OcrEngine engine = OcrEngine.TryCreateFromLanguage(new Language("zh-Hans"));
+            OcrEngine engine = preferEnglish ? OcrEngine.TryCreateFromLanguage(new Language("en-US")) : null;
+            bool fallback = preferEnglish && engine == null;
             if (engine == null)
-                throw new InvalidOperationException("Windows Chinese OCR language is not installed");
+                engine = OcrEngine.TryCreateFromLanguage(new Language("zh-Hans"));
+            if (engine == null)
+                throw new InvalidOperationException(preferEnglish
+                    ? "Neither en-US nor zh-Hans Windows OCR is installed"
+                    : "Windows Chinese OCR language is not installed");
 
             StorageFile file = Await(StorageFile.GetFileFromPathAsync(Path.GetFullPath(args[0])));
             using (var stream = Await(file.OpenAsync(FileAccessMode.Read)))
@@ -56,7 +62,11 @@ internal static class Program
                         lines.Add(new { text = line.Text, words = words });
                     }
                     var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-                    Console.WriteLine(serializer.Serialize(new { text = result.Text, lines = lines }));
+                    if (preferEnglish)
+                        Console.WriteLine(serializer.Serialize(new { text = result.Text, lines = lines,
+                            language = engine.RecognizerLanguage.LanguageTag, fallback = fallback }));
+                    else
+                        Console.WriteLine(serializer.Serialize(new { text = result.Text, lines = lines }));
                 }
             }
             return 0;

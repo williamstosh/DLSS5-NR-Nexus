@@ -47,6 +47,18 @@ def dual_trace():
     return frames, [host, receipt, removed], pcl
 
 
+CARRIER = dict(source_pid=456, source_window=56, output_pid=123, output_window=78, generation=3, display_epoch=4)
+
+
+def carrier_trace():
+    frames, events, pcl = dual_trace()
+    events[2] = dict(pid=123, tid=5, name="StreamlineCarrierPing", qpc=4,
+                     properties=dict(PingThread=22, Ticket=811, Epoch=2, Sequence=50, SourcePid=456,
+                                     SourceWindow=56, OutputWindow=78, Generation=3, DisplayEpoch=4,
+                                     SourceSequence=150, ForwardQpc=2, SourceQpc=3))
+    return frames, events, pcl[:-2]
+
+
 def unbatched(count=1, reported=2, token=42, offset=0):
     frames, events, pcl = trace(count, token, offset)
     events[0]["properties"].update(Confirmed=1, Reported=reported, Result=0, Stage="present")
@@ -152,6 +164,19 @@ class TimingTests(unittest.TestCase):
         self.assertIsNone(window["sleep"]["mean_ms"])
         self.assertEqual(window["simulation_to_base"]["n"], 1)
 
+    def test_independent_present_start_requires_the_exact_pcl_phase(self):
+        frames, events, pcl = trace()
+        frames[0].update(native=13, dxgi_start=15)
+        self.assertEqual(analyze(frames, events, pcl, PERIODS, 1000)["groups"], [])
+        for key in ((42, 1, 3), (41, 2, 3), (41, 1, 4)):
+            frames[0]["pcl_phase"] = key
+            self.assertEqual(analyze(frames, events, pcl, PERIODS, 1000)["groups"], [])
+        frames[0]["pcl_phase"] = (41, 1, 3)
+        self.assertEqual(len(analyze(frames, events, pcl, PERIODS, 1000)["groups"]), 1)
+        for change in (dict(native=12), dict(dxgi_start=12), dict(dxgi_end=18), dict(native=16)):
+            bad = [dict(frames[0], **change), *frames[1:]]
+            self.assertEqual(analyze(bad, events, pcl, PERIODS, 1000)["groups"], [])
+
     def test_ping_and_batch_window_boundaries_are_independent(self):
         first = trace()
         second = trace(token=42, offset=30)
@@ -223,6 +248,54 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(sample["ping_thread"], 22)
         self.assertEqual(sample["input_to_outputs"], [23, 33, 43])
         self.assertEqual(analyze(frames, [], pcl, PERIODS, 1000)["samples"], [])
+
+    def test_carrier_binds_game_capture_to_private_marker_and_complete_output(self):
+        frames, events, pcl = carrier_trace()
+        result = analyze(frames, events[::-1], pcl[::-1], PERIODS, 1000, carrier=CARRIER)
+        sample, = result["samples"]
+        self.assertEqual(sample["carrier"], CARRIER)
+        self.assertEqual((sample["ticket"], sample["source_sequence"], sample["token"]), (811, 150, 41))
+        self.assertEqual((sample["input_qpc"], sample["forward_qpc"], sample["source_qpc"], sample["ping_qpc"]),
+                         (1, 2, 3, 5))
+        self.assertEqual(sample["input_to_base"], 43)
+        self.assertNotIn("removed_qpc", sample)
+        self.assertNotIn("intervening_game_inputs", sample)
+        incomplete = analyze(frames[:-1], events, pcl, PERIODS, 1000, carrier=CARRIER)
+        self.assertEqual(incomplete["samples"], [])
+        self.assertEqual(incomplete["rejected_probes"], [dict(token=41, ping_qpc=5, reason="incomplete_carrier_output")])
+        warmup = analyze(frames, events, [e for e in pcl if e["properties"].get("Marker") != 22],
+                         PERIODS, 1000, carrier=CARRIER)
+        self.assertEqual(warmup["rejected_probes"], [dict(token=41, ping_qpc=5, reason="no_carrier_batch")])
+
+    def test_carrier_rejects_unverified_identity_lost_receipt_and_wrong_source(self):
+        frames, events, pcl = carrier_trace()
+        for identity in [None, {}] + [dict(CARRIER, **{k: v + 1}) for k, v in CARRIER.items()]:
+            with self.subTest(identity=identity):
+                result = analyze(frames, events, pcl, PERIODS, 1000, carrier=identity)
+                self.assertEqual(result["rejected"], {"unverified_carrier_input": 1})
+                self.assertEqual((result["counts"]["linked"], result["counts"]["groups"]), (0, 1))
+        host, echo, receipt = events
+        for bad in ([echo, receipt], [host, echo], [host, receipt], events + [receipt], events + [echo],
+                    [host, echo, dict(receipt, tid=7)], [host, echo, dict(receipt, qpc=3)], dual_trace()[1]):
+            with self.subTest(evidence=bad):
+                self.assertEqual(analyze(frames, bad, pcl, PERIODS, 1000, carrier=CARRIER)["samples"], [])
+        for index, key, value in ((0, "Confirmed", 0), (0, "Reported", 2), (1, "Result", 1),
+                                  (2, "Epoch", 3), (2, "Sequence", 51), (2, "PingThread", 23), (2, "Ticket", 0),
+                                  (2, "SourceSequence", 0), (2, "SourceQpc", 2), (2, "SourceQpc", 5),
+                                  (2, "ForwardQpc", 0), (2, "ForwardQpc", 3)):
+            with self.subTest(field=key, value=value):
+                frames, events, pcl = carrier_trace()
+                events[index]["properties"][key] = value
+                self.assertEqual(analyze(frames, events, pcl, PERIODS, 1000, carrier=CARRIER)["samples"], [])
+
+    def test_carrier_rejects_duplicate_tickets_or_replayed_game_frames(self):
+        for field in ("Ticket", "SourceSequence"):
+            with self.subTest(duplicate=field):
+                frames, events, pcl = carrier_trace()
+                duplicate = dict(events[2], qpc=35, properties=dict(Ticket=910, SourceSequence=208, Generation=3))
+                duplicate["properties"][field] = events[2]["properties"][field]
+                result = analyze(frames, events + [duplicate], pcl, PERIODS, 1000, carrier=CARRIER)
+                self.assertEqual(result["samples"], [])
 
     def test_intervening_game_send_never_changes_the_private_probe(self):
         frames, events, pcl = dual_trace()

@@ -19,7 +19,7 @@ import traceback
 import uuid
 from datetime import datetime, timezone
 import winreg
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import msvcrt
 from PIL import Image, ImageDraw, ImageFont, ImageChops, ImageStat
 import desktop
@@ -234,6 +234,17 @@ def pending_startup_deadline(out, owned):
     except OSError:
         pass  # An unverifiable receipt cannot skip the startup window.
     pending = json.loads(pending_path.read_text(encoding='utf-8'))
+    # A directly created child has no pending Steam launch once its original
+    # Popen handle signaled exit. Still check the PID and both inventories.
+    receipt = out / 'steam-direct-exit.json'
+    if owned and pending.get('direct_child') is True and receipt.is_file():
+        try:
+            exited = json.loads(receipt.read_text(encoding='utf-8'))
+            if (isinstance(exited, dict) and type(exited.get('exit_code')) is int
+                    and exited.get('identity') == owned):
+                return None
+        except (OSError, ValueError):
+            pass
     return pending['deadline']
 
 
@@ -347,13 +358,34 @@ def protected_game_run(cfg, out, protected, verify_exit=None):
     def before_restore():
         if verify_exit is not None:
             verify_exit()
-        launched = (out / 'startup-pending.json').exists() or (out / 'owned-process.json').exists()
-        if fixture or (launched and (restorable or cfg.get('luto_launcher'))):
+        launched = ((out / 'startup-pending.json').exists() or (out / 'owned-process.json').exists()
+                    or (out / 'batman-preset' / 'start.json').exists())
+        if fixture or (launched and (restorable or cfg.get('luto_launcher') or cfg.get('batman'))):
             wait_for_fixture_exit(cfg, out)
+            if cfg.get('carrier'):
+                dump(out / 'carrier-inventory-exit.json', dict(time=stamp(), game=cfg['executable'],
+                     carrier=cfg['carrier']['executable'], empty=True))
 
-    with (bg3_external_addon_config(cfg, out), ProtectedFiles(protected, out / 'protected') as guard,
+    fixed = nullcontext()
+    if cfg.get('bridge_root') and cfg.get('carrier'):
+        from carrier_guard import fixed_inputs
+        fixed = fixed_inputs(cfg)
+    native_logs = nullcontext()
+    if cfg.get('crysis_logs'):
+        from steam_game import protected_crysis_logs
+        native_logs = protected_crysis_logs(cfg, out, before_restore)
+    elif cfg.get('batman'):
+        from steam_game import protected_batman_settings
+        native_logs = protected_batman_settings(cfg, out, before_restore)
+    with (fixed, bg3_external_addon_config(cfg, out), ProtectedFiles(protected, out / 'protected') as guard,
           snapshot_updates(cfg.get('snapshot_files'), out / 'mutable-files'),
+          native_logs,
           restorable_settings(restorable, out / 'restorable-settings', before_restore=before_restore)):
+        if cfg.get('carrier') and not cfg.get('bridge_root'):
+            locked = {Path(item['path']): item['sha256'] for item in guard.manifest}
+            for path, digest in cfg['carrier']['hashes'].items():
+                if locked.get(Path(path)) != digest:
+                    raise ValueError('Carrier input changed before protected launch: ' + path)
         if fixture:
             backup_entry = next(entry for entry in guard.manifest if Path(entry['path']) == backup)
             if (backup_entry['sha256'] != fixture['original_sha256']
@@ -446,7 +478,8 @@ def prepare_ocr(cfg, output_root):
     ImageDraw.Draw(img).text((15, 15), 'Load Game 123', fill='black',
         font=ImageFont.truetype(str(Path(os.environ['WINDIR']) / 'Fonts/arial.ttf'), 40))
     img.save(fixture)
-    check = subprocess.run([executable, str(fixture)], capture_output=True, encoding='utf-8', timeout=25, check=True)
+    args = [executable, str(fixture)] + (['--prefer-en-US'] if cfg.get('batman') else [])
+    check = subprocess.run(args, capture_output=True, encoding='utf-8', timeout=25, check=True)
     if '123' not in json.loads(check.stdout)['text']:
         raise RuntimeError('OCR self-test did not recognize the fixture')
     return executable
@@ -567,16 +600,39 @@ def freeze_logs(cfg, out):
     records = []
     for name in cfg['logs']:
         source = Path(cfg['executable']).parent / name
+        policy = cfg.get('carrier') or cfg.get('bridge_control') or {}
+        if name == 'ReShade.log' and policy.get('source_log'):
+            source = Path(policy['source_log'])
         if source.exists():
             try:
+                offset = 0
+                prefix = cfg.get('log_prefixes', {}).get(name)
+                if prefix and prefix['exists'] is not False:
+                    if not prefix.get('sha256') or script_log_prefix_sha256(source, prefix['size']) != prefix['sha256']:
+                        records.append(dict(name=name, error='append_prefix_unconfirmed'))
+                        continue
+                    offset = prefix['size']
                 with source.open('rb') as stream:
+                    if offset:
+                        stream.seek(offset)
                     content = stream.read(32 * 1024 * 1024)
+                if prefix and not content:
+                    records.append(dict(name=name, bytes=0, offset=offset))
+                    continue
                 (out / name).write_bytes(content)
                 records.append(dict(name=name, bytes=len(content), sha256=hashlib.sha256(content).hexdigest(),
-                                    truncated=source.stat().st_size > len(content)))
+                                    truncated=source.stat().st_size > offset + len(content)))
+                if prefix:
+                    records[-1]['offset'] = offset
             except OSError as error:
                 records.append(dict(name=name, error=str(error)))
     dump(out / 'files.json', records)
+    if cfg.get('carrier'):
+        child = dict(executable=cfg['carrier']['executable'], logs=cfg['logs'])
+        if out.name == 'final-logs' and 'trace_prefix' in cfg['carrier']:
+            trace = 'NR-Nexus-Bridge.jsonl'
+            child.update(logs=[*cfg['logs'], trace], log_prefixes={trace: cfg['carrier']['trace_prefix']})
+        freeze_logs(child, out / 'NR-Nexus-Carrier')
 
 def script_log_identity(path):
     try:
@@ -1307,6 +1363,9 @@ class Session:
                     diagnostics=getattr(error, 'diagnostics', None), no_game_input_sent=True))
                 raise
             ready.update(automatic_foreground=True, foreground=foreground)
+        if self.cfg.get('carrier'):
+            self.carrier.require_current()
+            ready['carrier'] = self.carrier.identity
         dump(self.out / 'capture-ready.json', ready)
         self.status['capture_hold'] = 'waiting'
         self.event('capture_hold_ready', pid=self.window['pid'], seconds=seconds, identity=identity,
@@ -1317,6 +1376,8 @@ class Session:
                 self.status['capture_hold'] = 'process_exited'
                 self.event('capture_hold_process_exit', pid=self.window['pid'])
                 raise RuntimeError('capture_hold_process_exited')
+            if self.cfg.get('carrier'):
+                self.carrier.require_current()
             capture_failure = self.out / 'capture-failed.json'
             if capture_failure.exists():
                 try:
@@ -1722,14 +1783,109 @@ def worker(out):
 def confirm_capture_shutdown(out, owned, capture_process_stopped, final):
     if not capture_process_stopped:
         return False
-    if (out / 'vfg-trace-intent.json').exists():
-        try:
+    try:
+        if (out / 'vfg-trace-intent.json').exists():
             from vfg_capture import ensure_trace_stopped
             ensure_trace_stopped(out, owned)
-        except Exception as error:
-            final['trace_stop_error'] = repr(error)
-            return False
+        if (out / 'carrier-capture').is_dir():
+            from carrier_capture import ensure_runner_stopped
+            ensure_runner_stopped(out, owned)
+    except Exception as error:
+        final['trace_stop_error'] = repr(error)
+        return False
     return True
+
+
+JC2_EXIT_SECONDS = 150
+
+
+class DirectSteamExit:
+    """Keep the game's identity independently of a worker the watchdog may have to stop."""
+    def __init__(self, cfg, out, handles):
+        self.executable = Path(cfg['executable'])
+        self.out, self.handles = out, handles
+        self.handle, self.identity = None, None
+        self.jc2_wait = cfg.get('game') == 'just-cause-2' and cfg.get('jc2_long_exit') is True
+        self.jc2_confirmed = None
+
+    def bind(self, owned):
+        if not owned or (self.out / 'steam-direct-exit.json').exists():
+            return
+        identity = (owned['pid'], owned['created'], Path(owned['path']))
+        if (owned.get('termination_authorized') is not True or identity[2] != self.executable
+                or (self.identity is not None and self.identity != identity)):
+            raise RuntimeError('Changed or unverified direct Steam game identity')
+        if self.handle is not None:
+            return
+        launch = json.loads((self.out / 'startup-pending.json').read_text(encoding='utf-8'))
+        if launch.get('direct_child') is not True:
+            raise RuntimeError('Expected a protected direct Steam launch')
+        handle = desktop.k.OpenProcess(desktop.QUERY_SYNC, False, identity[0])
+        if not handle:
+            if not desktop.same_process(owned):
+                return
+            raise RuntimeError('Cannot retain direct Steam game handle')
+        try:
+            if desktop._same_handle(handle, owned):
+                self.handles.callback(desktop.k.CloseHandle, handle)
+                self.handle, self.identity = handle, identity
+        finally:
+            if self.handle is None:
+                desktop.k.CloseHandle(handle)
+
+    def waiting_for_jc2_exit(self, owned, started, now):
+        """Defer only the hang/timeout watchdog for this one acknowledged game exit."""
+        if (not self.jc2_wait or not owned or self.handle is None
+                or self.identity != (owned['pid'], owned['created'], Path(owned['path']))):
+            return False
+        try:
+            request = json.loads((self.out / 'jc2-exit-wait.json').read_text(encoding='utf-8'),
+                                 object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant)
+        except (OSError, UnicodeError, ValueError):
+            return False
+        if (not isinstance(request, dict) or request.get('identity') != owned
+                or request.get('selected') != 'yes' or request.get('button_readback') is not True
+                or request.get('seconds') != JC2_EXIT_SECONDS):
+            return False
+        confirmed = request.get('confirmed_monotonic')
+        if type(confirmed) not in (int, float) or not started <= confirmed <= now:
+            return False
+        if self.jc2_confirmed is None:
+            if (not desktop._same_handle(self.handle, owned) or not capture_complete(self.out, owned['pid'])
+                    or not capture_script_complete(self.out, owned['pid'])):
+                return False
+            self.jc2_confirmed = confirmed
+        # The worker ends the wait at 150 s. Allow desktop.terminate's five-second
+        # handle wait to finish before invoking the existing parent recovery.
+        return confirmed == self.jc2_confirmed and now - confirmed <= JC2_EXIT_SECONDS + 5
+
+    def publish(self, owned):
+        import _winapi
+
+        target = self.out / 'steam-direct-exit.json'
+        if self.handle is None or target.exists():
+            return False
+        if (not owned or owned.get('termination_authorized') is not True
+                or self.identity != (owned['pid'], owned['created'], Path(owned['path']))
+                or owned != json.loads((self.out / 'owned-process.json').read_text(encoding='utf-8'))):
+            raise RuntimeError('Recovery owner differs from retained Steam game')
+        if not desktop._wait_exit(self.handle, 1000):
+            raise RuntimeError('Retained Steam game has not signaled exit')
+        created, exited, _, _ = desktop._process_times(self.handle)
+        get_pid = desktop.k.GetProcessId
+        get_pid.argtypes, get_pid.restype = [desktop.W.HANDLE], desktop.W.DWORD
+        if get_pid(self.handle) != owned['pid'] or created != owned['created'] or not 0 < created <= exited:
+            raise RuntimeError('Invalid Steam game exit lifetime on retained handle')
+        # The full image path was verified while alive on this very handle.
+        # Some systems cannot query the image after the address space is gone.
+        code = _winapi.GetExitCodeProcess(self.handle)
+        candidate = self.out / 'steam-parent-direct-exit.json'
+        dump(candidate, dict(identity=owned, exit_code=code, exited=exited, source='parent_retained_handle'))
+        try:
+            candidate.rename(target)  # Windows refuses to replace a late worker receipt.
+        except FileExistsError:
+            return False
+        return True
 
 
 def recover_owned(cfg, out, owned, *, capture_stopped=False):
@@ -1906,6 +2062,14 @@ def run_attempt(cfg, out):
     if cfg.get('steam_scene'):
         worker_sources += ('steam_game.py', 'stray_scene.py', 'virtual_controller.py', 'steam_tracking.py',
                            'ffxv_scene.py', 'bridge_curse_scene.py')
+        if cfg.get('carrier') or cfg.get('bridge_control'):
+            worker_sources += ('carrier_guard.py',)
+        if cfg.get('private_vulkan_layer'):
+            # The isolated launch worker revalidates the WSI manifest and
+            # builds the process-local layer environment just before launch.
+            worker_sources += ('bridge_deploy.py',)
+        if cfg.get('hdr_region'):
+            worker_sources += ('hdr_region.py',)
         if cfg.get('game') == 'pal7':
             worker_sources += ('pal7_scene.py',)
         if cfg.get('game') == 'forest':
@@ -1956,7 +2120,10 @@ def run_attempt(cfg, out):
             dump(out / 'temporary-mod.json', dict(time=stamp(), name='modNRNexusTestBridge',
                 installed_by_runner=mod_lease.owned,
                 files=[dict(path=str(path), sha256=sha(path)) for path in mod_files]))
-        with protected_game_run(cfg, out, protected, verify_exit=verify_restore_exit) as guard:
+        with (protected_game_run(cfg, out, protected, verify_exit=verify_restore_exit) as guard,
+              ExitStack() as handles):
+            direct_exit = (DirectSteamExit(cfg, out, handles) if cfg.get('direct_steam_environment')
+                           and cfg.get('bridge_root') else None)
             dump(out / 'protected-files.json', guard.manifest)
             freeze_logs(cfg, out / 'logs-before')
             crash_evidence.configurations(cfg, out / 'deployment-config')
@@ -1965,6 +2132,12 @@ def run_attempt(cfg, out):
                 with (out / 'worker.log').open('w', encoding='utf-8') as log:
                     child = subprocess.Popen([sys.executable, '-B', str(source / 'runner.py'), '--worker', str(out)], stdout=log, stderr=log, creationflags=0x08000000)
                     foreground_permission = desktop.grant_foreground_permission(child.pid)
+                    if cfg.get('batman', {}).get('seeds'):
+                        # A Windows venv may redirect this held process to the
+                        # interpreter that actually runs the protected worker.
+                        handle = int(child._handle)
+                        foreground_permission['worker_root'] = dict(pid=child.pid, path=desktop._path(handle),
+                                                                   created=desktop._process_times(handle)[0])
                     dump(out / 'foreground-grant.json', dict(time=stamp(), process_id=child.pid,
                                                              **foreground_permission))
                     started, hung_since = time.monotonic(), None
@@ -2007,6 +2180,8 @@ def run_attempt(cfg, out):
                         ownership = out / 'owned-process.json'
                         if ownership.exists():
                             owned = json.loads(ownership.read_text(encoding='utf-8'))
+                            if direct_exit:
+                                direct_exit.bind(owned)
                             alive = desktop.same_process(owned)
                             hung = alive and desktop.window_alive(owned) and bool(desktop.u.IsHungAppWindow(owned['hwnd']))
                             hung_since = (hung_since or time.monotonic()) if hung else None
@@ -2023,6 +2198,9 @@ def run_attempt(cfg, out):
                                 preparation = preparation_seconds(out, now)
                             if overrun > preparation:
                                 problem = 'run_timeout'
+                        if (problem in ('run_timeout', 'persistent_unresponsive') and direct_exit
+                                and direct_exit.waiting_for_jc2_exit(owned, started, now)):
+                            problem = None
                         if problem:
                             hang_capture_reason = problem
                             freeze_logs(cfg, out / 'watchdog-logs')
@@ -2121,6 +2299,12 @@ def run_attempt(cfg, out):
                     owned = recovery_owner(cfg, out, owned, final)
                     if 'startup_attribution_error' in final:
                         problem = problem or 'startup_attribution_failed'
+                    if direct_exit:
+                        try:
+                            direct_exit.bind(owned)
+                        except Exception as error:
+                            final['direct_exit_bind_error'] = repr(error)
+                            problem = problem or 'direct_exit_bind_failed'
                     startup_deadline = pending_startup_deadline(out, owned)
                     if hang_capture_reason and owned:
                         try:
@@ -2144,6 +2328,13 @@ def run_attempt(cfg, out):
                     if not capture_stopped:
                         problem = problem or 'capture_stop_failed'
                     recovery_method = recover_owned(cfg, out, owned, capture_stopped=capture_stopped)
+                    if direct_exit:
+                        try:
+                            if direct_exit.publish(owned):
+                                startup_deadline = None
+                        except Exception as error:
+                            final['direct_exit_receipt_error'] = repr(error)
+                            problem = problem or 'direct_exit_receipt_failed'
                     game_exited = confirm_game_exit(cfg, out, owned, startup_deadline)
 
                     if recovery_method:

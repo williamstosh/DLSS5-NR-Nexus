@@ -14,6 +14,10 @@
   已实测预检、窗口及插件加载、启动采集、正常退出与文件恢复核验。若 REDEngine 报告队列新出现本次进程的崩溃目录，结果记为失败，`crashes` 仅记录目录名。
 - **巫师3 Steam／DX12**：继续使用下文的 `tools/run-game-test.ps1` 或 `tools/run-fg-acceptance.ps1`。
   支持精确存档、脚本桥进场、指定时段自动采集和受保护退出。
+- **Portal 2、正当防卫 2、古墓丽影（2013）、孤岛危机（2007）、蝙蝠侠：阿卡姆之城 GOTY** 用 [Steam 临时部署](#steam-临时部署) 做原生、ReShade 或跨进程对照。**Xonotic** 走[隔离的 OpenGL 录像回放](#xonotic-录像回放)。[通用 API 测试](#通用-api-测试)可独立验证资源桥接和输入队列。
+- **DOOM 3（Xbox PC 增强版，x64 OpenGL）** 使用 [run-doom3.ps1](run-doom3.ps1)。先运行 `./tools/game-test/run-doom3.ps1 -ContentDirectory '<盘符>:\XboxGames\DOOM 3\Content' -Native -Preflight`。检查注册包、安装清单、数据范围和现有配置。通过后去掉 `-Preflight`，依 AUMID 启动并观察 8 秒（`-CaptureSeconds` 可选 3–30 秒）。仅控制本轮绑定的游戏。新数据保留并列入 `exit.json`，复核后才能再测。
+  纯官方对照将 `-Native` 换成 `-ReShadeOnly -ReShadeBridgeDirectory <官方目录>`。测试 Bridge 改用 `-CandidateDirectory build/dev-control/Release -ReShadeBridgeDirectory <官方目录> -FullscreenMode Borderless`，可加 `-CarrierReShadeIni <数值设置文件>` 和 `-Reflex`。每组单独预检。仅在普通 Content 目录部署，依据包身份和实际加载记录核对路径别名。
+  可用 `-Width 3840 -Height 2160` 临时选择窗口尺寸。另加 `-SetWindowArgs` 时核对 `child-arguments.json`。参数抵达进程仍可能没有改变窗口。用 `window-timeline.jsonl`、`official-wgl.json`、`window-display.json` 和 `carrier-capture/capture.json` 分别核实主窗、像素格式、两端尺寸和上屏。可用 `-HdrRegionDll` 采集已核实、无遮挡的完整客户区。退出与恢复检查 `process-exit.json`、`profile/after.json` 及适用的 `deployment.json`。`-PreRollSeconds 35` 在采集前继续核验源和 Carrier 身份，避开启动过场。官方双端实机已在 4K 无边框主菜单的账户状态页取得 NR、RenoFX HDR10、SL VFG 2× 硬件刷新记录，退出码 0，配置和部署已恢复。战斗画面待验。
 - **RDR2 / Skyrim Special Edition（Steam 窗口）**：分别用 `./tools/game-test/run-steam-game.ps1 -Game rdr2 -Scene window -Preflight` 或 `-Game skyrim-se`，预检通过后移除 `-Preflight`。须已按测试计划部署候选；RDR2 经 Steam 启动并验证启动标记，Skyrim SE 从正在运行的 Steam 环境直接启动并绑定 `SkyrimSE.exe`。只验证游戏窗口和候选模块，不代表已进档或已验证 NR。沿用受保护流程，备份核对已存在的游戏配置与存档；不变更普通缓存目录。RDR2 允许正常写入 `system.xml`、`ProfileSettings`，确认游戏及已登记的 PlayRDR2.exe 同步进程退出后恢复；已有 `SRDR*` 剧情存档仍锁定保护。`cfg.dat`、`cloudsave*.dat`、`Player` 允许 Rockstar 更新；启动前的副本及退出时的哈希核对在该次运行的 `mutable-files/`，不自动回写旧版本。
 - **Stray Steam／DX11**：使用 [run-steam-game.ps1](run-steam-game.ps1)。它将原先成功的
   Steam 直发启动参数和死城视觉导航迁入同一套保护／采集流程。`window` 验证本次实际启动、
@@ -30,7 +34,7 @@
   可在 `-Scene continue` 追加 `-BridgeCurseFsr2`，同目录另需 `settings-menu.png`、`graphics-menu.png`、`fsr-on.png` 和 `resume-menu.png`。
   四张图分别对应游戏设定页、画面设定页、选中且开启 AMD FSR 2.0 的行、退出后高亮设定的主菜单。
   脚本只在识别到关闭且焦点在首行时下移六行，复核焦点与开关后才按一次 D。已开启时跳过调整，保留当前质量档，不改写 Engine.ini。
-  进档后 `scene.json` 的 `fsr2` 记录菜单初态、终态和是否按键调整。`api` 取自本局 ReShade.log 已呈现帧的 NR-VERDICT，缺失或与请求不符时停止采集。
+  进档后 `scene.json` 的 `fsr2` 记录菜单初态、终态和是否按键调整。`api` 取自本局 ReShade.log 已呈现帧的 NR-VERDICT，跨进程测试取游戏端 NR-BRIDGE。缺失或与请求不符时停止采集。
   超分实际调用、替换与交付需另查采集回执。进档和菜单截图仅作对应场景与选项的证据。
   `python -B tools/game-test/test_bridge_curse_scene.py` 离线检查匹配和拒绝分支。DX11、DX12 均已验证 1080p → 4K 进档与恢复，DX12 也验证了原生 1080p 和未知弹窗停止。可选菜单流程及已知警告的自动确认待实机复核。
   进档后可传 `-CaptureScript` 和 `-CaptureSeconds` 启动采集。
@@ -55,7 +59,177 @@
   保留证明更可靠的专用入口（例如巫师3脚本桥）。Nexus 业务设置走 DEV 命令；
   菜单导航输入和 Nexus 配置操作是两件事。
 
-定位 NR 长帧时，DEV 设置 `NRTelemetrySeconds=1`。`nr_cpu_peak` 记录窗口内最慢一次 NR 命令录制的起止纳秒、模型调用次数、累计和最长耗时（微秒）及最长调用区间。按 QPC 和源帧核对 CPU 调用、GPU 完成和显示。`unavailable` 表示缺测。
+### 跨进程送显
+
+**已部署的 x64 前端**可用 `-Carrier` 在授权测试目录中核对两端。入口覆盖 Stray DX11、女鬼桥 DX11／DX12 和已注册 x64 ReShade Vulkan Layer 的博德之门 3。可先执行以下预检。
+
+```powershell
+./tools/game-test/run-steam-game.ps1 -Game stray -Scene window -Carrier -CandidateDirectory ./build/Release -Preflight
+```
+
+- 游戏 EXE 旁放 `renodx-dlss5-bridge.addon64` 和对应 ReShade 宿主。子目录 `NR-Nexus-Carrier/` 放 `nexus-carrier.exe`、`dxgi.dll`、`renodx-dlss5.addon64` 和常规 `NR-Nexus/` 依赖。保持两端 ReShade 基目录各自独立，不重定向。传入候选目录时从其 `bridge/` 核对前端和 Carrier，再从候选根核对处理插件与已登记的配套 DLL。入口不安装或撤销二进制，不改 Vulkan 注册，不与 `-ExternalAddonPath`、`-NativeGameControl` 或 `-NativeCaptureEncoding` 合用。
+
+#### Steam 临时部署
+
+[bridge_deploy.ps1](bridge_deploy.ps1) 在项目 `tmp/` 下建立独占的 D 盘测试目录。预检核对候选、位数、现有安装和进程，不写入游戏目录。实跑去掉 `-Preflight` 并另选全新 `-BridgeRoot`，使用已运行的 Steam 及其已核对的安装，直接创建并持有目标子进程，不改 Steam 启动项。
+
+```powershell
+./tools/game-test/bridge_deploy.ps1 -Game portal2 -BridgeRoot tmp/cross-api/portal2-check -DevControl -Windowed -UpgradeD3D9 -Preflight
+```
+
+| `-Game` | 入口与预期 API | 场景和可选窗口参数 |
+| --- | --- | --- |
+| `portal2`、`portal2-vulkan` | x86 `portal2.exe`，DX9 或游戏自带的 `-vulkan` 转换路径 | `-Scene window` 传 `-game portal2 -steam -novid`。`-Scene laser-intro` 追加单人地图 `+map sp_a2_laser_intro`。加 `-Windowed` 请求 1280×720 |
+| `just-cause-2` | x86 `JustCause2.exe`，DX10 | `-Scene window` 可加 `-Windowed` 请求 `/windowed`。完整基准用 `-Scene benchmark -CompleteBenchmark` |
+| `tomb-raider-2013` | x86 `TombRaider.exe`，DX11 | `-Scene window` 传 `-nolauncher`。Steam 9573671 的基准仅用 `-Scene benchmark -CompleteBenchmark`，不加 `-Windowed` |
+| `crysis-dx9`、`crysis-dx10` | x86 `Bin32/Crysis.exe`，分别传 `-dx9`、`-dx10` | `-Scene window` 或 `-Scene gpu-benchmark`。后者追加 `-DEVMODE +map island +exec benchmark_gpu`，使用随游戏提供的配置和录像。均可加 `-Windowed` 请求 1280×720 |
+| `crysis64-dx9`、`crysis64-dx10` | 原装 x86 启动程序 `Bin64/Crysis.exe` 创建 x64 `Crysis64.exe` | 场景和窗口参数同 x86。DX10 的 `window` 未加 `-Windowed` 时用游戏默认渲染参数。仅接受已核验的 x64 子进程 |
+| `batman-dx9`、`batman-dx11` | 阿卡姆之城 GOTY，x86 `Binaries/Win32/BatmanAC.exe`，分别使用 `d3d9.dll`、`dxgi.dll` | `-Scene window` 或 `-Scene benchmark`，可加 `-Windowed`。仅基准场景可请求 `-CompleteBenchmark` |
+
+- `window` 为默认场景，不发送菜单操作。快速场景只记录启动请求和目标渲染窗口，进菜单、跑到目标场景、实际分辨率须另行取证。实际游戏进程与 API 必须符合表中目标。
+- 正当防卫 2 从菜单选择 The Dark Tower，连续核验计时 HUD 后才开始采集。完成时核对结算页两列字段、游戏内计时和分辨率，成绩写入 `jc2-result.json`。`width/height` 为游戏报告的分辨率，`client_width/client_height` 是客户区，`game_fullscreen` 为游戏报告的开关。`launch_resolution_matched` 为是否命中启动申请，无申请时为空。`resolution_matches_client=false` 时分列两种尺寸，另以真实交换链核对渲染输入。4K 桌面可显示被拉伸的 1024×768 窗口。仅在同帧确认退出提示和前台归属后发送一次 ESC，后续菜单另行验证。
+- 对照 JC2 的 251893 版启动参数时，使用 `-Jc2SizeSyntax common` 为 `/width` 和 `/height`，或 `mixed` 为 `/WidthW` 和 `/HeightW`，全屏时后缀为 `FS`。省略选项沿用小写后缀。需有明确的窗口模式和 `-Width`、`-Height`。对照 `startup-pending.json`、源端 `ReShade.log` 的初建与 ResizeBuffers、`jc2-result.json` 的实际报告。参数由游戏解释。
+- 古墓丽影的单次 `-benchmark` 最长等 180 秒，原生对照加 `-Native`。工作目录必须是 EXE 所在目录，游戏按相对路径读取 `bigfile.000.tiger`。只接收本轮新增的一份 `benchmarkresults*.txt`，备份核对后恢复。Steam 9573671 禁用循环和 `-benchmarkini`，桥接窗口对照用 `-SourceWindowed -SourceSyncInterval 0`。
+- Crysis 的 `-Scene gpu-benchmark -CompleteBenchmark` 核对随游戏提供的四轮自动退出配置，最长等 360 秒。只收集原版 `benchmark_gpu.log` 本轮新增或重写的结果，游戏退出后恢复该日志。`crysis-logs/` 记录游戏根目录日志与轮转文件的保护。仅排查浮点异常时加 `-CrysisFloatExceptionsOff`，向本轮 32／64 位游戏传 `+sys_float_exceptions 0`。`crysis-launcher.json` 的 `float_exceptions_off_in_child_argv` 只确认 x64 子进程收到参数。
+- `-CrysisCompatibility WIN8RTM`（兼容 `-CrysisWin8Compatibility`）或 `-CrysisCompatibility VISTASP2` 仅用于原版 Crysis 的新启动对照，默认关闭。向本轮原版启动器或游戏的环境副本添加所选 `__COMPAT_LAYER`，已有非空值时拒绝。包括 Carrier 在内的子进程可能继承该值。`target.json` 中的 `crysis_compatibility` 只记录请求。核对实际渲染进程、模块及退出状态。不写系统兼容性设置。
+- 古墓丽影和孤岛危机的完整基准由原始进程句柄确认游戏自行退出。超时按保护流程收尾并记失败。核对 `benchmark/source.json` 的哈希、偏移和 `benchmark/result.json` 的逐轮最低、平均、最高 FPS。游戏成绩与实际显示帧率、补帧倍率分别取证。非零退出、报告缺失、过期、计数不符或解析失败均不通过。
+- `-UpgradeD3D9` 仅用于 DX9。`-CarrierIni` 从项目内模板导入 `[RenoDX.DLSS5]` 数字设置，`-Settings @{...}` 可覆盖。`-DevControl` 选 DEV 候选并打开 Carrier 统计。采集成对传入 `-CaptureScript` 和 `-CaptureSeconds`，见[采集和分析](#采集和分析)。不接受临时追加的游戏参数。
+- 新建临时 `-DevControl` 会话时，可给 `bridge_deploy.ps1` 传 `-CaptureScript ./tools/game-test/carrier_capture.py -CaptureSeconds 95 -HotSettings '1:NRUnifiedDLSSSR=1','8:NRUnifiedDLSSSR=0'`。`CaptureSeconds` 为保护时限，最少 25 秒。热切按 10 秒实测窗内的秒数安排。预检和实跑分目录，分别核验 `bridge-hot-settings.json` 与采集回执的 SHA-256。以配置回读、实际处理日志和各可见输出的帧记录分别核实热切，不能把含重建的窗口当作稳态性能。
+- 若要定位刷新时间来源，在本次测试进程临时设置 `NR_NEXUS_DIAGNOSE_SCAN=1`。`carrier_capture.py` 会启用 PresentMon 的 `--diagnose-scan`，跟踪时通过 `vfg_capture.py` 附加扫描事件筛选，在 `presentmon.log` 中按交换链和帧核对扫描、校正与硬件时间。不要把启用详细记录的对照混入基准，也不要用排序或插值填补倒序回执。
+- 默认从 `.local/reshade-package/` 选宿主。测试官方完整 Add-on 版时，先用 [official.ps1](../reshade-package/official.ps1) 的 `-SetupPath <本地安装器> -Directory tmp/official-input` 核验并提取两种位数的 DLL 和清单，全程不运行安装器。将 `-ReShadeBridgeDirectory tmp/official-input` 传给启动脚本。此选择覆盖两端，不能与单独的 `-ReShadePackageDirectory`、`-ReShade32PackageDirectory` 混用。DX10 的早期兼容组件只在本次已核对的代理链中生效。检查 `bridge-inputs.json` 中的宿主及候选哈希、`nrRuntime.matchesRelease`，区分本地测试依赖与发行锁。
+- 历史自编译对照可用 `-BridgeSupport` 校验定制宿主的 `compatibility` 和 `bridgeHdr`，传 `-ReShadePackageDirectory` 指定 x64 的 `stage`，`-ReShade32PackageDirectory` 指定 x86 的 `stage32`。官方预编译、未修改源码自编译和旧定制宿主分别记录。
+- 阿卡姆之城按同一 EXE 做两种 API 对照。部署和恢复前均排除 `BatmanAC.exe`、`BmLauncher.exe` 和 `BatmanAC.com` 存活，任一路径的已有代理都会阻止临时部署。DX9 可单独对照 `-UpgradeD3D9`。完整的跨进程 DDA 基准从第 62 秒起核对正在运行的 HUD 和三项有效数值，再采集同一段场景。初始化和切景期间的源帧停顿另记。退出前保留同帧标题识别和退出问题原图。只在核实同一游戏及输出窗口、退出问句和选中的 Yes 后确认退出。若选用 V2 宿主，两端显式指定 `-BridgeSupport -ReShadePackageDirectory .local/reshade-bridge-v2/stage -ReShade32PackageDirectory .local/reshade-bridge-v2/stage32`，在 `bridge-inputs.json` 中核对 `bridgeHdr.rule` 为 `bridge-hdr-metadata/2`。
+- DX11 源可在新建的 `-DevControl` 桥接会话加 `-DevDepthDX11`。游戏端 `ReShade.log` 的 `NR-BRIDGE depth11` 按窗口和代次统计绘制、写深度、同尺寸候选、候选冲突、后续清除、采样数及深度比较方向线索。`discard_observed` 计入受跟踪资源的丢弃次数，`context_swap_observed` 是上下文状态交换次数，`preclear_failed` 记录尝试但未能保存的快照。`depth11_preclear` 另列完整视口中清除前的写入、重复清除、多候选及清除后重写。`depth11_interval` 记录清除前的样例视图代号、同向比较和异常比较次数、首个不同的深度区间及其他区间写入次数。`whole_interval` 只判这段写入，不包含后续重写、退役和传输结果。基础观察只使用 CPU 事件。即使 `unique` 与 `posted` 一致，也要另证深度方向、内容和 GPU 完成。改用 `-DevDepthDX11Gpu` 额外尝试低频异步整面复制，限单采样 R24G8、32 MiB 以内的一张 staging，每两秒最多一次，勿与性能基线混用。只在 `depth11_gpu` 的 `evidence=gpu_readback` 和 `reason=sampled` 均成立时读取 16×9 样点范围与变化量，区分 `before_clear` 与 `at_present`。`observed_qpc` 是 CPU 确认时刻。定向回归用 [depth_observer.ps1](../../tests/cross_api/depth_observer.ps1)。
+- DX10、10.1 在 `-SourceDepthDX10 1` 或 `2` 下分别允许按需提供 FP16 优先或 FP32 深度，默认不传。仅 CONTEXT 同设备路径提供 Present 时仍有效的深度，多采样限 FL10.1+ 的 D24、2/4/8×、质量 0。可在新的 `-DevControl` 桥接会话中加 `-DevDepthDX10`。`NR-BRIDGE depth10` 和 `depth10_segments` 每秒报告原始纹理和 DSV 格式、采样数、写入区间、颜色提交序号与中继延后。单独启用诊断仅记录事件，无 GPU 回读。`depth10_threads` 的 `armed_frames` 统计上一轮已请求深度的帧，`wrong_*` 表示与请求线程不同，`mixed_*` 表示单帧同类事件跨线程，`split_frames` 表示第一次清除和写入来自不同线程。`handoff_frames` 是尝试交接的帧数，`unclosed_frames`、`mixed_handoff_frames`、`overlap_frames` 分别记录最后一次写入缺返回证据、混合线程和领取前的状态交叠。线程不同的计数本身不判失败。结合示例的 `demand_tid`、`present_tid`、`clear_tid` 与 `draw_tid` 排查线程交接。`requested` 仅计清除时申请保留深度的帧，`retained` 和 `borrowed` 分别记录保留和借用。确认交付须另查接收端同段 SR 的 `depth=bridge_native`。运行 [depth_observer_dx10.ps1](../../tests/cross_api/depth_observer_dx10.ps1) 检验两种构建的资源准入、普通版排除诊断、DEV 事件与中继关联。运行 [depth_sm4.ps1](../../tests/cross_api/depth_sm4.ps1) 对照 D3D10/10.1 上下文与 D3D12 的像素、格式和状态恢复，`-CpuOnly` 只核对构建与参数。
+- 非 Vulkan 入口可另选 `-Native` 或 `-ReShadeOnly` 对照。前者不部署任何游戏文件，后者只加载对应 ReShade 宿主。两组均保留进程和存档保护，检查没有桥或其他插件。查看 `control-startup.json`、`control-modules.json` 和 `steam-direct-exit.json`。系统图形模块出现只作为启动证据。
+- 仅在无冲突文件时临时独占创建匹配位数的代理与指向 D 盘的 `ReShade.ini`，默认放在游戏 EXE 旁。Portal 2 同时检查根目录和 `bin`，默认将 `d3d9.dll` 放在 `bin`，用 `-PortalExeProxy` 对照 EXE 根目录加载。`ReShade.ini` 始终放在 EXE 旁。对应位数的前端、x64 处理目录和日志留在 `-BridgeRoot`。
+- Portal 2 的 Vulkan 入口仅给游戏子进程添加 `VK_ADD_IMPLICIT_LAYER_PATH`，把 DXVK 日志和状态缓存指向本轮 `-BridgeRoot`。官方宿主配合 `VK_ADD_LAYER_PATH` 和 `VK_LOADER_LAYERS_ENABLE` 加载同位数的独立 Nexus WSI 层，强制无边框时还通过 `[ADDON] LoadFromDllMain` 处理 DXVK 早期显示模式请求。核对本轮实际模块以及游戏自带的 shaderapivk.dll 和 dxvk_d3d9.dll。无需修改层注册或全局环境。
+- 验证普通版 RHI 实装输出时，可向同一 PowerShell 生命周期内的 `bridge_deploy.ps1` 传入 `-RhiServicePlan <本轮 plan.json>`。仅适用于已由安装服务写入独立临时目录的 Source DX9 或内置 Vulkan 场景，须为官方完整双宿主，传 `-Fullscreen -Width 3840 -Height 2160 -FullscreenMode Borderless`，DX9 同时传 `-UpgradeD3D9`。以 `-BridgeRoot` 指定该会话的 `game` 子目录，核对 `nr-nexus-rhi-source/1` 的会话、清单、实际渲染文件和启动参数。独占 `session.lock`，读取原配置，拒绝额外文件和替换设置。服务不得直接操作玩家安装，实际游戏仍走受保护的临时重定向与恢复。预检和实跑各使用独立会话。离线核验见 [installed_source.ps1](../../tests/cross_api/installed_source.ps1)。
+- Portal 2 的 `-Scene laser-intro` 要求活动账号已有配置和云存档目录。锁定已有存档，保护自动存档轮换位置，启动时请求关闭存档、自动存档和存档截图。核对云端、本体和 DLC 配置及备份，不改原按键绑定。使用[受保护的画面采集](#采集和分析)时，采集完成且 `after-capture` 核验通过才允许按一次 ESC。启动脚本或 ESC 绑定无法核实时跳过菜单输入。
+- 简中退出流程在 `capture-review/` 依次留存 `portal-pause`、`portal-pause-hover`、`portal-return`、`portal-main`、`portal-main-hover`、`portal-exit` 的 PNG 与 JSON。离场前核对本轮禁用存档的地图命令、地图哈希、备份和丢失进度提示。主菜单核对标题、六行和页脚，悬停后复核各行字形、唯一高亮和“退出”行位置。最后单独识别“PORTAL 2”和“是否确定要离开？”。两次确认都要在同帧读到顺序正确的“退出”“取消”按钮。核验失败停止菜单输入，按原有关闭和有界恢复流程收尾。
+- `-TestAffinityMask` 只供《正当防卫 2》和《孤岛危机》新启动对照。使用单处理器组内、当前进程可用的非零 32 位掩码，支持十进制和 `0x` 前缀。临时设置隔离 worker 的亲和性供子进程继承，创建后恢复 worker。核对 `launch-affinity.json` 的 `requested`、`game.mask`、`window.mask`、`worker_restored`。Carrier 也可能继承，不能将差异单独归因于游戏。
+- 《正当防卫 2》延迟退出对照需同时传 `-HdrRegionDll`、`-CaptureScript` 和 `-CaptureSeconds`。基线保持默认约 15 秒。另一轮只加 `-Jc2LongExit`，采集成功、退出框选中 Yes 且手柄确认回读通过后，从该次确认起最多等 150 秒，不重复发输入。正常和加长等待均在确认后复核手柄中立，保持连接至进程退出或等待结束。核对 `jc2-exit-wait.json` 的源进程身份和单调时钟、`monitor.jsonl` 的无响应记录及真实退出码。未获得确认时沿用默认等待。超时强制结束仍判失败，锁定和恢复要求不变。
+- 锁定存档，备份并恢复已登记的设置，Steam 云元数据只核对。部署回执 `bridge-deployment.json` 记录原始 EXE 哈希、LAA 标志与恢复状态，不修改 EXE。若恢复中断，确认两端退出后用相同 `-Game` 和原 `-BridgeRoot` 执行 `bridge_deploy.ps1 -Recover`，保留身份或哈希不符的现场。
+
+#### Steam 运行回执
+
+- `carrier-process.json` 记录实际父子进程、源 Present 的 API、资源代际、已加载模块路径和文件哈希。采集器仍以 `capture-ready.json` 的 `pid`、`identity` 核对源游戏前台并写完成凭据，另读 `carrier.pid`、`carrier.created`、`carrier.path` 定位处理进程。采集期间原进程退出或被替换会结束本轮。模块绑定只验接入，模型执行、物理交换链和上屏结果须由采集器另证。
+- 绑定失败时在游戏退出前写 `carrier-bind-failure.json`，记录进程与窗口是否匹配、图形模块实际路径、目标映射状态和两端日志是否存在。直接启动的游戏退出时另存 `steam-direct-exit.json`，核对本次持有的进程句柄终态。异常结束仍记失败。
+- 正常退出检查原始子进程句柄并保存 `carrier-exit.json`。异常恢复也要等两端进程清单均为空，再恢复并核对两端现有 INI、ReShade 配置和默认预设。处理端日志单列于 `final-logs/NR-Nexus-Carrier/`。DEV 开启统计后只归档本次追加的 `NR-Nexus-Bridge.jsonl`。用该目录内的 `files.json` 检查偏移、截断和前缀校验，再按源 PID、处理 PID、代际和会话 QPC 关联。
+- 离线回归从 `tools/game-test/` 运行 `python -B -m unittest test_carrier_guard test_bridge_deploy test_steam_affinity test_bridge_control_capture test_hdr_region`。Xonotic 单独运行 `python -B -m unittest test_xonotic`。
+
+| 已跑场景 | 已有证据 | 验收边界 |
+| --- | --- | --- |
+| 古墓丽影（2013）DX11 | 原生与桥接单次基准均取得成绩并自行正常退出。桥接录得 NR 接收、4K 客户区硬件刷新和恢复回执 | 仅覆盖单次基准 |
+| Portal 2 DX9、内置 Vulkan | 激光关两路均录得 3840×2160 客户区、NR 接收、生成帧提交和硬件刷新，返回主菜单、退出码 0、恢复通过 | 已验简中菜单。其他语言、地图及显示模式另验 |
+| 正当防卫 2 DX10 | 已有跨进程采集和原生对照，原生亲和性 `0xFE` 在启动及建窗时均读回 254。基准已采到动作场景 | 已核验 The Dark Tower 完整成绩。正常退出尚未验收 |
+| 阿卡姆之城 GOTY | DX9 基准取得游戏成绩、NR 接收和硬件刷新回执，受保护终止后恢复。DX11 也已在动态场景取得完整成绩与硬件刷新 | 两种 API 均需另验正常退出。自动识别缺项时不跨帧补数 |
+| 孤岛危机（2007） | 原版 x64 DX9、DX10 在 WIN8RTM 下建窗并识别图形模块，延长 DX10 窗口观察后退出码 0xC000000D | 两条 4K 原版基准均未进关。x86 DX9 也在启动时异常退出 |
+
+#### Xonotic 录像回放
+
+[run-xonotic.ps1](run-xonotic.ps1) 使用原版 OpenGL 入口和 `demos/the-big-keybench.dem`，用 `-userdir` 将配置和输出隔离在本轮项目 `tmp/` 目录。使用 ASCII 路径，先用 `-Preflight` 核对输入，实跑时去掉该参数。`-Architecture` 选 `x86` 或 `x64`。
+
+| `-VideoBackend` | x86 | x64 |
+| --- | --- | --- |
+| `WGL`（默认） | `xonotic-x86-wgl.exe` | `xonotic-wgl.exe` |
+| `SDL` | `xonotic-x86.exe` | `xonotic.exe` |
+
+```powershell
+./tools/game-test/run-xonotic.ps1 -GameDirectory '<游戏目录>' -Architecture x86 -Native -Preflight
+./tools/game-test/run-xonotic.ps1 -GameDirectory '<游戏目录>' -Architecture x64 -VideoBackend SDL -DisplayMode DesktopFullscreen -Native -Preflight
+./tools/game-test/run-xonotic.ps1 -GameDirectory '<游戏目录>' -Architecture x86 -CandidateDirectory build/dev-control/Release -CaptureSeconds 10 -Reflex -Preflight
+```
+
+- `-Native` 只做原生对照。桥接时可加 `-BridgeSupport` 核验桥接版宿主，`-CarrierReShadeIni` 指定配置。`-BridgeStats` 和定时采集均要求 DEV 候选。`-CaptureSeconds` 取 1–900 且小于 `-TimeoutSeconds` 时自动开启统计，`-Reflex` 要求定时采集。`-CaptureWindow` 单独采集窗口图。
+- 默认 timedemo 跑三轮。`-BenchmarkRuns` 调整轮数，多轮时排除首轮预热再汇总。`-BenchmarkPackets` 为 0 使用完整录像，正数只跑开头指定包数。引擎在 timedemo 中跳过限帧并关闭垂直同步，成绩只用于比较回放吞吐量。
+- 比较 `-VSync on` 和 `-VSync off` 时使用 `-Realtime` 单次正常速度回放，可加 `-SourceFps` 请求源端限帧。在 `result.json` 中分别核对 `playback`、`gl.vsync`、`source_rate` 与实测回调速率。`bridge-metrics.json` 汇总整段诊断，`carrier-capture/bridge-metrics.json` 只看采集窗口。WGL 的 x86 和 x64 均已实机采集正常速度回放。驱动强制同步可覆盖游戏请求，单独记录实际交换间隔。
+- SDL2 2.0.10 的 x86、x64 回放均录得 4K 客户区、NR 和 HDR 接收、生成帧提交、硬件刷新及自动退出。核对 `result.json` 的 `video_backend`、`gl.sdl`、最后一次 GL 初始化和视频模式，以及 `source-modules.json` 的实载驱动。原版内置 SDL2，拒绝额外的 `SDL2.dll`。临时上下文像素格式不能归给游戏窗口。
+- `-DisplayMode DesktopFullscreen` 沿用桌面分辨率，不计作独占虚拟化。用 `-DisplayMode Fullscreen -FullscreenMode Borderless` 请求游戏独占和 Nexus 虚拟化。核验同位数 WGL 组件、同一显示器的 `virtual-enter`／`virtual-leave`、源端首次交换及 Carrier 可见交接。对照可用 `-NoWglProxy`。窗口覆盖范围、实际显示模式和上屏回执分别验收。
+
+#### 早期图形 API
+
+[run-legacy-portable.ps1](run-legacy-portable.ps1) 仅用于核定过文件写入范围的 x86 便携样本。游戏位于项目 `tmp/cross-api/legacy/games/`，先用 `-Preflight` 检查路径、冲突与转换组件，确认不写注册表或已知文件夹后再用 `-PortableVerified`。只向 `-MutableFile` 指定的可写文件应用受保护恢复。
+
+| 样本 | 源 API 与转换层 | 观察点 |
+| --- | --- | --- |
+| Cave Story 日版 | `ddraw` · dgVoodoo → DX11 | 通过 `-ExpectedCloseStatus` 单独核对已知退出码 |
+| Unreal Tournament 348 Demo | `dx7` 或 `glide2` · dgVoodoo → DX11 | `-UnrealTournamentDemo` 与 `-RequireModule` 确认实际渲染器、场景及重建 |
+| Live for Speed 0.2F | `dx8` · dgVoodoo、d3d8to9 或 DXVK | `-AdapterOnly` 做单层对照。区分 9 与 `-UpgradeD3D9` 的传输方式，DXVK 分开保留冷启动和 `-DxvkCacheFrom` 复用结果 |
+
+传入 `-AdapterDirectory`、对应目标 `-Api` 及适用的 `-AdapterConfig`。开启处理时同时指定 `-CandidateDirectory` 和 `-ReShadeBridgeDirectory`。核对原始分辨率、实际源纹理、物理目标和已加载模块，避免把转换层或桌面缩放计为 Nexus 超分。
+
+#### 通用 API 测试
+
+[pipeline.ps1](../../tests/cross_api/pipeline.ps1) 用合成源独立验证跨进程路径。[identity.ps1](../../tests/cross_api/identity.ps1) 的 `-QueueOnly` 在 x86、x64 的真实 Win32 线程消息队列分别测试输入钩子派发与并发卸载，结果见 `queue-x86.log` 和 `queue-x64.log`。去掉该开关再覆盖跨进程身份测试。两类测试各自记账，游戏接入须另验。
+
+```powershell
+./tests/cross_api/pipeline.ps1 -Architecture x86 -Api dx10.1 -DevControl -Seconds 20 -CaptureSeconds 10 -Reflex
+./tests/cross_api/identity.ps1 -QueueOnly
+./tests/cross_api/wgl_host.ps1 -NativeBootstrap
+./tests/cross_api/carrier_recovery.ps1 -Mode Close -Fixture <x86源程序> -ReShadeBridgeDirectory <官方目录>
+./tests/cross_api/carrier_startup.ps1 -Fixture <x86源程序> -ReShadeBridgeDirectory <官方目录> -Settings $settings
+./tests/cross_api/pipeline.ps1 -Architecture x86 -Api dx11 -ModeProbe -IdleProbe -DevControl -Seconds 22 -Fps 60
+python tests/cross_api/source_idle.py <上一步输出目录>
+./tests/cross_api/pipeline.ps1 -Architecture x86 -Api dx11 -DepthScene -DepthGapAt 240 -DepthGapFrames 90 -ResizeAt 540 -SourceDepthDX11 1 -DevControl -DevDepthDX11Gpu -ModeProbe -Seconds 18 -Fps 60
+```
+
+- DX9Ex 查询交接对照用 [sources.ps1](../../tests/cross_api/sources.ps1) 的 `-Architecture x86 -Api dx9 -Transfer -Route 9ex -Dx9ABBA -TransferFrames 900 -TransferWidth 3840 -TransferHz 120`。同一测试程序交错运行原策略 A 和生产策略 B。先取自然时序，再单独用 `-BeforePresentUs 400` 制造延后或用 `-HoldPresent` 覆盖慢 Present。核对 `accepted`、`delayed_timed`、`delayed_run_max`、`recovery_flushes`、`cpu_p95`、`source_p95`。后两项单位为毫秒，传输测试止于接收端，不测显示延迟。
+- [carrier_startup.ps1](../../tests/cross_api/carrier_startup.ps1) 在合成 DX11 源与 Carrier 冷启动时同步采集两路 PresentMon。在 `startup/capture.json` 核对各自 PID、交换链、首轮接管和可观测扫描间隙。保留两份 NPM1，不把采集开始前的时间或 `gap_available=false` 当作零延迟。`-StageOnly` 只检查部署与收尾。
+- `-IdleProbe` 用合成 DX11 源在继续处理窗口消息时分别暂停提交 1.6 秒和 3.2 秒。配合 `-ModeProbe -DevControl` 单独运行 10–120 秒，不混用其他采集或切换尺寸。[source_idle.py](../../tests/cross_api/source_idle.py) 联合源帧、前台窗口采样和 Carrier 回执核对短暂停留、超时隐藏、恢复和显示代际。它验证窗口及 Present 行为，硬件刷新需另采。
+- `-DepthScene` 在单窗口 DX10、DX10.1 或 DX11 源上附加 D24S8 深度绘制，颜色图案不变。每帧先全幅清到 1，再以 LESS 写近景 0.2 和远景 0.8。示例中从 0 开始计帧，240–329 帧解绑深度并继续提交颜色，330 帧恢复，540 帧随缓冲区重建深度。核对 `source.csv` 的 `depth_bound` 和 `depth_generation`，以及 `source.stdout.log` 的 `depth_scene` 事件。DX10.1 可用 `-Dx10FeatureLevel 10.0` 明确请求 FL10_0，默认请求 10.1。以 `source.stdout.log` 中的 `dx10_feature_level_requested` 和 `dx10_feature_level` 核对实际值，40960 和 41216 分别对应 10.0 和 10.1。FL10_0 选多采样、启用诊断和 SR 时必须有颜色送达且无深度导出。DX10/10.1 可用 `-DepthSamples 4 -DepthReversed` 对照多采样反向深度，诊断用 `-DevControl -DevDepthDX10`。DX11 加 `-DevControl -DevDepthDX11` 观察源端绘制，改用 `-DevDepthDX11Gpu` 复核 `depth11_gpu` 在 Present 的原始 D24 样点，预期范围约 3355443–13421772。性能对照关闭采样。
+- D3D11.1 干预测试沿用上述帧段，移除 `-DevDepthDX11Gpu`，另加 `-DepthGapAction discard-view`、`discard-resource` 或 `swap-state`。此时持续绘制深度，绘制后分别丢弃 DSV 内容、丢弃其资源内容，或切到无 DSV 的临时状态再恢复。核对 CSV 的 `depth_action` 和 `depth_action_qpc` 至 `depth_action_return_qpc` 位于 Present 前。三种情形的 `depth_bound` 均应为 1。丢弃后内容未定义，不按采样值判定有效；交换状态本身不丢弃像素，单独核对状态跟踪和恢复。
+- 提前整清测试在 `-DepthScene` 上加 `-DepthClearBeforePresent -DepthViewportMax 0.98`。视口上限可设 0–1，默认 1。上限为 0.98 时，近远值约 0.196 和 0.784，写完后在 Present 前整面清回 1，颜色不变。配合 `-DepthGapAt 240 -DepthGapFrames 90 -DepthGapAction rewrite` 仅在这一段清后重绘全屏近景，检查歧义期间的回退和后续恢复。核对 CSV 的 `depth_viewport_max` 回读及 `depth_clear_qpc`、`depth_clear_return_qpc`、重绘和 Present 顺序。源端清前内容看 `depth11_gpu` 的 `point=before_clear` 与 `write_vp`。
+- 在清除前测试上加 `-DepthComplementary`，要求 `0 < -DepthViewportMax < 1`。左右半屏绘制分别使用全尺寸 XY 与相邻深度范围 `[0,c]` 和 `[c,1]`。`c=0.98` 时深度约 0.196 和 0.996。核对源 `depth_complementary_frames`、视口回读、`depth11_gpu` 取样与 SR 记录，动态时域稳定性另验。
+- 按源 API 选择 `-SourceDepthDX10 1` 或 `-SourceDepthDX11 1`，允许按需传输 FP16，格式不可用时后备 FP32。改为 `2` 强制 FP32 对照。省略此项可单测源端绘制，省略 `-DepthScene` 及两个 `-DepthGap*` 参数可测全程无深度。验证接收和回退还需通过 `-Settings` 开启 Present DLSS SR 和光流估算，确保输出宽高都大于源图。按源 Present 的 QPC 区间匹配同一会话的 Carrier 帧，另查 Carrier 的 `ReShade.log` 中 `Present DLSS SR` 的 `depth=bridge_native`（Present 时有效）、`depth=bridge_before_clear`（清除前快照）、回退和恢复记录，DEV 状态快照看 `present_sr.depth`。该读数只归属 SR。源端绑定与 GPU 样点只验证源图。
+- DX10/10.1、DX11 的合成源加 `-AutoResizeClient -ModeProbe -FullscreenMode Borderless`，用小于桌面且同宽高比的 `-Width`、`-Height`。再次运行加 `-PreserveSourceSize`。对照源日志 `size_scoped`、`size_observed`、`size_filtered`、夹具 `wm_size_count`、`auto_resize_count` 与实际交换链尺寸。`-ResizeAt 195 -ResizeRestoreAt 395` 验证两次主动重建。加 `-SourceBorderless` 覆盖原有弹出窗口，或以 `-UseStartupResizeStyle` 建立原带框样式与新实际客户区错配的反例。正例核对每次主动变化只收到一次通知、没有再次升到桌面分辨率、退出恢复及逐代实际送帧。切换到 `-FullscreenMode Follow` 时去掉 `-PreserveSourceSize`，配合 `-ClientResizeAt` 和 `-ClientRestoreAt` 验证窗口消息。`bridge_deploy.ps1` 的 `-PreserveSourceSize` 用于对应 DXGI 游戏实测，单独核对源、客户区和真实输出尺寸。
+- [depth_events.ps1](../../tests/cross_api/depth_events.ps1) 和 [depth_observer.ps1](../../tests/cross_api/depth_observer.ps1) 默认检查 x86、x64 的普通及 DEV 观察路径。运行 [depth_convert.ps1](../../tests/cross_api/depth_convert.ps1) 时，`-CpuOnly` 仅编译和校验参数，`-Warp -DebugLayer` 和 `-DebugLayer` 分别验证 WARP 和实际 GPU 的格式、方向、视口归一化、清前快照、谓词与计算状态恢复。`-VendorId` 选择硬件厂商。使用已准备的编译器、宿主和普通构建的 `embed_file.exe`。
+- [wgl_host.ps1](../../tests/cross_api/wgl_host.ps1) 默认只测 ABI。`-NativeBootstrap` 另起 x86、x64 原生进程，比较临时上下文销毁前保存的驱动与代理函数能否在新窗口选择并设置相容格式。检查 `*-native-bootstrap.stdout.log` 的 RGBA、深度、模板、`applied=1` 和 `cleanup=1`。
+- [carrier_recovery.ps1](../../tests/cross_api/carrier_recovery.ps1) 只对合成 x86 DX11／DX12 源的第一代测试 Carrier 注入受控退出。`-CpuOnly` 检查回执拒绝逻辑，`-StageOnly` 仅暂存。`Close` 和 `Abort` 分别请求正常关闭和异常退出。核对 `recovery.json` 两代进程和会话、退出码、间隙内源提交数以及第二代可见 Present 延迟。两种模式均已在 DX11 实测，可见提交与实际硬件刷新分开统计。
+- `-Architecture` 可选 `x86`、`x86-laa`、`x64`。`-Api` 可选 `dx9`、`dx9ex`、`dx9on12`、`dx10`、`dx10.1`、`dx11`、`dx12`、`gl`、`vk`。按场景选择 `-Vendor`、`-VSync`、`-Signal`（`sdr8`、`sdr10`、`scrgb`、`hdr10`）和 `-NoVulkanSemaphore`。`-ReShadeBridgeDirectory` 指向官方四文件目录或含 `stage` 与 `stage32` 的自编目录。定时采集要求 DEV，`-Seconds` 至少比 `-CaptureSeconds` 多 6 秒。
+- 用 [direct.ps1](../../tests/cross_api/direct.ps1) 对照 x64 原有单进程 DX11、DX12 和 Vulkan。用 `-FullscreenMode Follow` 保留游戏偏好，`-FullscreenMode Borderless` 强制无边框。DXGI 首建与重建分别核对独占查询、窗口和实际桌面。Vulkan 通过 `-VkFse` 选择扩展请求，按交换链代次检查重建、实际尺寸和 HDR 元数据。
+- 复核直连 VFG 启动时，在上述直连命令中加入 `-DevControl -Seconds 33 -CaptureSeconds 21 -VfgTrace`。ETW 早于正式采集开始。对照 `capture/capture.json` 的 `vfg_trace` 及 `capture/vfg-timeline.json` 中同进程、同链的工作线程事件、调度与 Present 尝试。以正式窗口 QPC 筛统计，排查首 G 时另看窗口之前的数据。用同窗 PresentMon 上屏回执区分生成提交与显示。原始 ETL 按测试生命周期清理。
+- 测试 Carrier 热切时给定 `-HotSettings '2:NRIndependentFG=1','12:NRDLSSMFGModel=3'` 等按采集秒数递增的操作。模型编号对应 0 DLSS-G、1 XeSS-FG、2 VFG、3 Frayxel。需使用 Streamline 路径并预留足够的初始化时间。`-ObserveRebind` 通过同一个 DEV 控制和配置回执跟踪交接，和 `-Reflex` 分轮采集。核对 `capture.json` 的请求、状态、输出代次及每段硬件显示。仅有配置回执不能确定实际运行的模型。双进程旁路见 [PresentMon 工具](../presentmon/README.md)，源窗接管期单列，隐藏阶段从稳态统计中排除。
+- **Frayxel 增强 HUD 保护。** `-DevControl -Reflex` 时查看 `capture.json` 的 `reflex.frayxel`。模型 3 的 `NRIndependentFGFrayxelQuality` 为 0 标准、1 均衡、2 性能。用 `-HotSettings '3:NRIndependentFGFrayxelHudProtection=0','8:NRIndependentFGFrayxelHudProtection=1'` 对照。`states` 的 `requested/supported/applied` 分别是请求、运行库支持和应用状态。缺少接口时应用状态为 `null`。`setter_calls` 只计实际调用。`verified_groups` 核对同一来源的源批次、GPU 退役和 SDK 组，`hot_settings[].observed_groups` 只计设置回执后的匹配组，`display_groups` 另需上屏证据。无有效组时保留未验收。HUD 画质另验。
+- Direct3D 桥接可用 `-SourceWindowed` 向源端交换链请求窗口模式。`-Windowed` 走游戏自己的启动选项。`-SourceSyncInterval` 省略时继承，可指定 0 或 1，保留已明确设置的间隔。查源端日志 `native_windowed`、`native_sync_interval` 和 `hr`。DXGI 在 Present 时提供间隔，交换链状态读回为 `unknown` 时不能推断实际同步。
+- `-SourceMaxFrameLatency` 适用于合成 DX10／10.1／11 和 Steam 的正当防卫 2、Crysis DX10、古墓丽影及阿卡姆之城 DX11 桥接。默认 0 保持原策略，1–16 只请求下调源设备的 DXGI 排队上限。共享设备多链、可等待交换链或缺少 `IDXGIDevice1` 时不接管。释放时仅在值仍等于本轮写入值时恢复。核对源端日志 `SourceMaxFrameLatency` 的原值、读回值和 HRESULT，实际排队深度与延迟需另测。
+
+- **送显端排队。** `-Settings @{NRCarrierQueueLimit=1}` 设置 Carrier 应用交换链上限，默认 1，可选 2。DEV 用 `-HotSettings '4:NRCarrierQueueLimit=2','9:NRCarrierQueueLimit=1'` 往返。对照 `hot_settings[].readback.observed` 的 DXGI 回读、交换链代次和逐帧 `pacing`。上限不等于实时排队深度。A/B 保持源端 `SourceMaxFrameLatency`、同步和负载一致。
+- **长稳。** 非独占且不切桌面模式的合成会话可用 `-Seconds 1800 -CaptureSeconds 60`。会话最多 3600 秒，计时采集最多 900 秒。短窗 CPU、功耗和显示速率不能外推到全程。
+
+#### 采集和分析
+
+**受保护的画面采集。** 从仓库根运行 `$reader = ./tests/cross_api/hdr_region.ps1`，将 `-HdrRegionDll $reader` 传给支持的场景。Desktop Duplication（DDA）只读取本轮游戏的可见客户区或指定区域。核对源进程、前台 HWND、客户区、目标显示器和遮挡。跨进程时还要核对 Carrier 身份及唯一输出 HWND，确认输出窗口位于源窗口上方、完全不透明、允许输入穿透且不抢焦点。截图与同名 JSON 保存在 `capture-review/`，查看源端和输出端身份、`desktop_qpc`、色彩格式及 SHA-256。预览图不能证明显示器实际亮度。
+
+**原生与仅 ReShade 对照。** 在支持上述采集的 DX9／DX10／DX11 场景选择 `-Native` 或 `-ReShadeOnly`，加 `-HdrRegionDll $reader -CaptureScript tools/game-test/bridge_control_capture.py -CaptureSeconds 65`。[bridge_control_capture.py](bridge_control_capture.py) 在保护期内复核游戏模块和前台，不发游戏输入。检查 `control-capture/capture.json`、`capture-review/control-client.png` 和同名 JSON。该回执只证明单次非纯色客户区采集，不能用来计算帧率或补帧倍率。
+
+Steam 受保护采集可在 `bridge_deploy.ps1` 增加 `-DevControl -CaptureScript tools/game-test/carrier_capture.py -CaptureSeconds 60`。[carrier_capture.py](carrier_capture.py) 启动时要求剩余保护时长至少 25 秒，预热 30 个不同源帧后采集 10 秒，同步采集 DEV 状态、PresentMon 和 Reflex。这里的 60 秒是 runner 保护预算。只有同一轮 `capture-complete.json` 与采集器零退出码同时成立，才放行后续退出。
+
+| 角色 | 必须核验的证据 |
+| --- | --- |
+| 游戏源端 | 实际 EXE、PID、创建时间、前台窗口、回调帧序号。`source_callback_fps` 是源回调速率，`retained_sources` 统计处理端接收的有效源帧 |
+| x64 处理端 | Carrier 身份、父子关系、资源代际和会话 QPC。DEV 前后计数差可能含窗口边界外的调用，需另验 GPU 完成 |
+| 物理输出 | 绑定当前可见输出窗口、交换链和显示代际。仅统计归属于这条链的 PresentMon 回执，排除源端及内部链 |
+
+独立观察已运行的会话时给采集器传 `--source-pid`、`--source-created`（十进制原始 FILETIME）、`--carrier`（EXE 绝对路径）和 `--output`（项目 `tmp/` 下新目录）。按需指定 `--generation`、`--seconds`、`--warmup-frames`、`--dev required`、`--reflex`。此入口不负责启动或退出游戏。
+
+- **同窗口核验。** Steam 每次尝试在 `carrier-capture/` 写 `capture.json`、`presentmon.npm1` 及 Reflex 证据，合成源使用 `capture/`。Steam 包装脚本在 runner 返回后，按同一会话、物理链和 QPC 左闭右开区间关联归档的 `NR-Nexus-Bridge.jsonl`，在 `-BridgeRoot` 下写 `bridge-metrics.json` 和 `bridge-analysis.json`。分别看 `metrics`、`capture_verified`、`normal_exit`、`guard_verified`、`deployment` 和 `passed`。即使数据可用且保护恢复成功，非正常退出仍记整轮失败。
+- **上屏。** [bridge_metrics.py](bridge_metrics.py) 按基础帧 B、生成帧 G、重复帧 R、未知 U 分列。`clock_domains.hardware`（H，硬件整刷新）和 `os_only`（O，仅 OS 时间）互斥。纯 H 用硬件时钟，混合时显示 FPS 统一用 OS 时间。`hardware_fps` 仅按同一可见段内、硬件时间和 ID 递增的 H 计算，排除 R。混合时只反映 H 采样覆盖。时钟无效时保留计数，证据不足留空。`cadence` 排除 R，有 U 或覆盖中断不报基础帧 FPS。1% Low 取最慢 1% 间隔均值的倒数，至少需 100 个间隔。`complete_sdk_groups` 只计同一 token 下阶段齐全的连续组。
+- **输入延迟。** `reflex.json` 的 `software_probe` 跟踪 NVIDIA PCL 软件探针。按 Ticket 关联源端从消息队列取出探针、采帧、Marker 8 和硬件整刷新的 B，对已核验 G→B 的组另报首个 G 至 B。源端取消息缺证时对应分段留空。检查 `counts.linked`、拒绝原因和 DXGI 关联，未关联不能按零延迟计。该口径不含物理鼠标和面板响应时间。
+- **离线比较。** [bridge_summary.py](bridge_summary.py) 接收 Steam 临时部署根目录（多次尝试时指定单次目录）、Xonotic 或合成源目录。给每轮唯一短标签，写入新文件。仅对同场景、候选、时长和时钟口径做单变量对照。CPU 以单个逻辑处理器满载为 100%，整卡功耗、频率和利用率含其他进程。
+- **尺寸。** `route.width/height` 是源共享纹理，`output_width/height` 是 Carrier 应用交换链。`client_size` 统计合格可见帧的客户区尺寸、缺测和段内变化。这些尺寸均不能确定物理送显缓冲区大小。`processing_snapshots` 只列 DEV 活动的 Present SR、VSR 输入输出及其前后 NR 遍数，`accepted_total` 累计到查询时，不能按段分摊或证明 GPU 完成。
+- **热切。** E 标识可见输出代次，命令发出至回读之间、隐藏交接和跨段帧均排除。段内仍可能有预热或排队尾帧。核对 `hot_settings[].runtime` 和同段显示回执，勿把设置回读当作整段生效。
+- **内存。** `resources` 看采集窗口或热切段，`memory_trend` 从 DEV 逐次采样核对同一进程、会话和资源代际的全段变化。退出样本单列。检查覆盖时间、样本数、最大间隔和第 60 秒起至少两个有效样本的增量。关注 x86 地址空间最大空闲块、碎片率（‰）、两端 Commit、工作集与进程显存（MiB）。增长本身不能判定泄漏。
+
+```powershell
+python -B tools/game-test/bridge_summary.py --run A=tmp/cross-api/a --run B=tmp/cross-api/b --json tmp/cross-api/ab.json --markdown tmp/cross-api/ab.md
+```
+
+需要单独重算时用 `python -B tools/game-test/bridge_metrics.py <诊断.jsonl> --wire <原始.npm1>`，按 `capture.json` 指定 `--source-pid`、`--processor-pid`、`--generation`、`--session-qpc`、`--chain`、`--start-qpc` 和 `--end-qpc`。不传 `--output` 时写到标准输出。
+
+定位 NR 长帧时，DEV 设置 `NRTelemetrySeconds=1`。`nr_cpu_peak` 记录窗口内最慢一次 NR 命令录制的起止纳秒、模型调用次数、累计和最长耗时（微秒）及最长调用区间。按 QPC 和源帧核对 CPU 调用、GPU 完成和显示。`unavailable` 表示缺测。Carrier 引导日志分别看运动 `nr_motion`（`native/nvof/amd/neutral/unknown`）与深度 `nr_depth`（`native/temporal/plane/neutral`），不能由估算运动推断使用原生深度。
+
+**驱动垂直同步对照。** 用 64 位 Python 运行 `carrier_capture.py --profiles <游戏EXE绝对路径> <CarrierEXE绝对路径>` 只读查询 NVIDIA DRS。[bridge_vsync.py](bridge_vsync.py) 的 `--preview --vsync on --image <EXE绝对路径>` 只读预检，可重复 `--image`，关闭用 `--vsync off`。改用 `--probe` 在未保存的会话中试设后丢弃。仅在另有驱动配置授权时去掉预检选项并追加 `--run <项目tmp下新目录> -- <测试命令及参数>`，创建并在命令结束后回收本轮临时配置，不修改全局或已有配置。若中断，核对 `vsync.json` 后用 `--recover --run <原目录>`。驱动策略和物理送显分别核验。
 
 ### Stray 示例
 
