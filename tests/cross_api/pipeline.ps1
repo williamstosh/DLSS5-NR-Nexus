@@ -21,6 +21,7 @@ param(
     [ValidateRange(1,16777215)][int]$WindowedAt,
     [switch]$ModeProbe,
     [switch]$AutoResizeClient,
+    [switch]$DpiUnaware,
     [switch]$PreserveSourceSize,
     [switch]$SourceBorderless,
     [switch]$UseStartupResizeStyle,
@@ -94,6 +95,12 @@ $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $Api = $Api.ToLowerInvariant()
 $legacy = Get-LegacyPipelinePlan
 $sourceApi = if ($legacy) { $legacy.receipt.source_api } else { $Api }
+if ($DpiUnaware -and ($Api -ne 'gl' -or $FullscreenMode -ne 'Follow' -or $legacy -or
+        $Exclusive -or $ExclusiveAt -or $WindowedAt -or $ModeProbe -or $WglCdsProbe -or $SourceBorderless -or
+        $PreserveSourceSize -or $AutoResizeClient -or $RepositionAt -or $ResizeAt -or $SwitchAt -or $AbruptAt -or
+        $ClientWidth -or $ClientHeight -or $ClientResizeAt -or $ClientRestoreAt)) {
+    throw 'DpiUnaware requires one stable OpenGL window with FullscreenMode Follow.'
+}
 if ($IdleProbe -and ($sourceApi -ne 'dx11' -or !$ModeProbe -or !$DevControl -or $CaptureSeconds -or $VisibleProbe -or
         $Exclusive -or $ExclusiveAt -or $SwitchAt -or $ResizeAt -or $AbruptAt -or $RepositionAt -or $ClientResizeAt -or
         $legacy -or $MetadataChangeAt -or $MetadataClearAt -or $Seconds -lt 10 -or $Seconds -gt 120)) {
@@ -321,6 +328,7 @@ try {
     $arguments = @('--api',$sourceApi,'--width',$Width,'--height',$Height,'--seconds',$Seconds,'--fps',$Fps,'--csv','source.csv')
     if ($legacy) { $arguments += $legacy.arguments }
     $arguments += $displayPlan.arguments
+    if ($DpiUnaware) { $arguments += '--dpi-unaware' }
     if ($IdleProbe) { $arguments += '--idle-probe' }
     if ($NoVulkanSemaphore) { $arguments += '--no-vk-semaphore' }
     if ($Vendor) { $arguments += @('--vendor', $Vendor) }
@@ -349,6 +357,7 @@ try {
     if ($NoDx10Proxy) { $request.no_dx10_proxy = $true }
     if ($displayPlan.dx10_feature_level) { $request.dx10_feature_level = $displayPlan.dx10_feature_level }
     if ($AutoResizeClient) { $request.auto_resize_client = $true }
+    if ($DpiUnaware) { $request.dpi_unaware = $true }
     if ($PreserveSourceSize) { $request.preserve_source_size = $true }
     if ($SourceBorderless) { $request.source_borderless = $true }
     if ($UseStartupResizeStyle) { $request.use_startup_resize_style = $true }
@@ -410,6 +419,12 @@ try {
     if ($legacy) { Assert-LegacyFixture $events $directory $bits }
     if ($sourceApi -eq 'dx10.1') {
         Assert-PipelineDx10FeatureLevel $started $displayPlan.dx10_feature_level
+    }
+    if ($DpiUnaware -and (!$started.dpi_unaware -or $started.system_dpi -le 96 -or
+            $started.drawable_width -ne $Width -or $started.drawable_height -ne $Height -or
+            $started.logical_client_width -ne $Width -or $started.logical_client_height -ne $Height -or
+            $started.physical_client_width -le $Width -or $started.physical_client_height -le $Height)) {
+        throw 'Missing smaller WGL drawable and larger physical client evidence.'
     }
     if ($SourceBorderless -and !$started.borderless) { throw 'Source did not start as a popup window.' }
     if ($AutoResizeClient) {
@@ -488,6 +503,18 @@ try {
             }
             $batch = @($run | Where-Object { $_.type -eq 'frame' -and !$_.redraw -and $_.session_qpc -eq $binding[0].session_qpc })
             if ($batch.Count -lt 2) { throw "No carrier transfer recorded for generation $($match.Groups[3].Value)." }
+            if ($DpiUnaware) {
+                if ($binding[0].api -ne 0x10000 -or $binding[0].width -ne $started.drawable_width -or
+                        $binding[0].height -ne $started.drawable_height) {
+                    throw 'Carrier source does not match the actual smaller WGL drawable.'
+                }
+                $physical = @($batch | Where-Object { $_.visible -and $_.present_result -eq 0 -and
+                    $_.client_width -eq $started.physical_client_width -and $_.client_height -eq $started.physical_client_height })
+                if (!$physical.Count) { throw 'No verified frame matched the DPI-virtualized physical output target.' }
+                [ordered]@{ hwnd=$started.hwnd; source_pid=$started.pid; generation=$binding[0].generation;
+                    drawable=@($started.drawable_width,$started.drawable_height); physical=@($started.physical_client_width,$started.physical_client_height);
+                    matched_frames=$physical.Count } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $directory 'dpi-geometry.json')
+            }
             # Several GPU slots may retire in one poll, in slot order. Rebuild
             # the single publisher's timeline within this session before
             # checking sequence numbers, including the final drain.

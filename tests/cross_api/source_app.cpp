@@ -516,6 +516,7 @@ int RunSource(int argc, wchar_t** argv) {
     bool still = false;
     bool idle_probe = false;
     bool auto_resize_client = false;
+    bool dpi_unaware = false;
     bool startup_resize_style = false;
     bool vk_semaphore = true;
     char wgl_cds = 0;
@@ -554,6 +555,9 @@ int RunSource(int argc, wchar_t** argv) {
       } else if (option == L"--idle-probe") {
         Check(!idle_probe, "duplicate --idle-probe");
         idle_probe = true;
+      } else if (option == L"--dpi-unaware") {
+        Check(!dpi_unaware, "duplicate --dpi-unaware");
+        dpi_unaware = true;
       } else if (option == L"--auto-resize-client") {
         Check(!auto_resize_client, "duplicate --auto-resize-client");
         auto_resize_client = true;
@@ -727,6 +731,9 @@ int RunSource(int argc, wchar_t** argv) {
     Check(!scheduled || !metadata.disabled, "--no-metadata conflicts with scheduled metadata");
     Check(metadata.change == UINT32_MAX || metadata.change < metadata.clear, "metadata change must precede clear");
     const bool fixed_client = client.width || client.height || client_resize_at != UINT32_MAX;
+    Check(!dpi_unaware || (api == L"gl" && !fixed_client && !switch_at && !modes.Enabled() && !wgl_cds
+                           && resize_at == UINT32_MAX && abrupt_at == UINT32_MAX && !hidden && !auto_resize_client),
+          "--dpi-unaware requires one stable visible OpenGL window without forced-mode or size transitions");
     Check(!startup_resize_style || (auto_resize_client && resize_at != UINT32_MAX && !fixed_client),
           "--use-startup-resize-style requires --auto-resize-client and --resize-at without a fixed client");
     const Size original_size = size;
@@ -783,7 +790,13 @@ int RunSource(int argc, wchar_t** argv) {
                    extra, action, viewport, complement);
     }
 
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (dpi_unaware) {
+      SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+      Check(GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) == DPI_AWARENESS_UNAWARE,
+            "requested DPI-unaware process unavailable");
+    } else {
+      SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     const WNDCLASSW registration{.style = CS_OWNDC, .lpfnWndProc = WindowProc, .cbWndExtra = sizeof(WindowSample*),
                                  .hInstance = GetModuleHandleW(nullptr),
                                  .lpszClassName = L"NexusSourceFixture"};
@@ -943,6 +956,33 @@ int RunSource(int argc, wchar_t** argv) {
     if (!modes.Enabled() && !auto_resize_client) {
       verify_size(window.get(), client);
     }
+    RECT logical_client{}, physical_client{};
+    Size drawable{};
+    UINT system_dpi = 0;
+    if (dpi_unaware) {
+      drawable = static_cast<Gl*>(renderer.get())->InitialDrawable();
+      Check(GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(window.get())) == DPI_AWARENESS_UNAWARE
+                && GetClientRect(window.get(), &logical_client),
+            "DPI-unaware logical client identity");
+      const auto previous_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+      Check(previous_dpi != nullptr, "query physical client");
+      SetLastError(ERROR_SUCCESS);
+      bool ok = GetClientRect(window.get(), &physical_client)
+          && (MapWindowPoints(window.get(), nullptr, reinterpret_cast<POINT*>(&physical_client), 2)
+              || GetLastError() == ERROR_SUCCESS);
+      MONITORINFO monitor{.cbSize = sizeof(monitor)};
+      ok = ok && GetMonitorInfoW(MonitorFromWindow(window.get(), MONITOR_DEFAULTTONULL), &monitor);
+      system_dpi = GetDpiForSystem();
+      SetThreadDpiAwarenessContext(previous_dpi);
+      Check(ok && drawable.width == size.width && drawable.height == size.height
+                && logical_client.right == static_cast<LONG>(size.width)
+                && logical_client.bottom == static_cast<LONG>(size.height)
+                && physical_client.right - physical_client.left > logical_client.right
+                && physical_client.bottom - physical_client.top > logical_client.bottom
+                && physical_client.left >= monitor.rcMonitor.left && physical_client.top >= monitor.rcMonitor.top
+                && physical_client.right <= monitor.rcMonitor.right && physical_client.bottom <= monitor.rcMonitor.bottom,
+            "DPI virtualization did not yield a larger, on-monitor physical client and genuine smaller WGL drawable");
+    }
     Check(!requested || requested == renderer->vendor_id, "actual render device vendor mismatch");
     const bool on12 = api == L"dx9on12" && static_cast<Dx9*>(renderer.get())->HasOn12Device();
     const Pattern pattern(api == L"dx10");
@@ -966,6 +1006,14 @@ int RunSource(int argc, wchar_t** argv) {
                 sizeof(void*) * 8U, size.width, size.height, fps, seconds, frame_limit,
                 static_cast<unsigned>(hidden), static_cast<unsigned>(still), static_cast<unsigned>(borderless),
                 static_cast<unsigned>(api == L"vk" && vk_semaphore), Encoding(signal, api == L"dx10"), hz);
+    if (dpi_unaware) {
+      std::printf(",\"dpi_unaware\":true,\"system_dpi\":%u,\"drawable_width\":%u,\"drawable_height\":%u,"
+                  "\"logical_client_width\":%ld,\"logical_client_height\":%ld,\"physical_client_width\":%ld,"
+                  "\"physical_client_height\":%ld,\"physical_client_rect\":[%ld,%ld,%ld,%ld]",
+                  system_dpi, drawable.width, drawable.height, logical_client.right, logical_client.bottom,
+                  physical_client.right - physical_client.left, physical_client.bottom - physical_client.top,
+                  physical_client.left, physical_client.top, physical_client.right, physical_client.bottom);
+    }
     if (signal != Signal::SDR8) {
       std::printf(",\"reference_white_nits\":%u,\"patch_nits\":[", signal == Signal::SDR10 ? 100U : 203U);
       const auto& levels = signal == Signal::SDR10 ? SignalPattern::SDR_NITS : SignalPattern::HDR_NITS;

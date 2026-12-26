@@ -26,6 +26,11 @@ class Gl final : public Renderer {
       Check(format != 0 && SetPixelFormat(dc_, format, &desc), "OpenGL pixel format");
       context_ = wglCreateContext(dc_);
       Check(context_ && wglMakeCurrent(dc_, context_), "wglMakeCurrent");
+      GLint viewport[4]{};
+      glGetIntegerv(GL_VIEWPORT, viewport);
+      if (viewport[2] > 0 && viewport[3] > 0) {
+        initial_drawable_ = {static_cast<uint32_t>(viewport[2]), static_cast<uint32_t>(viewport[3])};
+      }
       const auto extension = [](const char* name) {
         const auto address = wglGetProcAddress(name);
         const auto value = reinterpret_cast<uintptr_t>(address);
@@ -120,6 +125,7 @@ class Gl final : public Renderer {
   }
 
   const DepthScene& Depth() const { return depth_; }
+  Size InitialDrawable() const { return initial_drawable_; }
 
   HRESULT Present() override { return (SwapBuffers(dc_) ? S_OK : E_FAIL); }
 
@@ -152,7 +158,7 @@ class Gl final : public Renderer {
   HGLRC context_ = nullptr;
   const char* set_result_ = "null";
   int(WINAPI* get_interval_)() = nullptr;
-  Size size_{};
+  Size size_{}, initial_drawable_{};
   bool verify_ = false;
   std::vector<uint32_t> pixels_;
   DepthSchedule depth_schedule_;
