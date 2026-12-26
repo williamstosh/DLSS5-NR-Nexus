@@ -33,6 +33,10 @@ Original CUDA remains the default. Optimized DirectML is an alternative for Medi
 
 RTX 5090 D, DX12, 1440p→4K DLSS SR, VSR, two NR passes, High 4×, Streamline. Frame attribution was complete in 232/232 CUDA groups and 290/291 DirectML groups. Different loads and caps can give a different result. [Conditions and other comparisons](../VFG_PORTABLE.md).
 
+### Contributors and references
+
+Thanks to the [Veyra-NRVideo contributors](https://github.com/Likely7/Veyra-NRVideo/tree/41c34fad845625b09c5c553c6abf6a50da7d90f3): the optional DirectML worker and its shaders are derived from their implementation. GITC Uplift, DLSS5 ReShade AIO, DLSS5 Feeder and Special K informed the independently implemented Bridge's legacy API, display and window handling. [Design references and acknowledgments](../../THIRD_PARTY_NOTICES.md#cross-api-bridge-references).
+
 ## 简体中文
 
 这是本地开发预览，尚未发行安装包。当前公开版见 [v2.2.0](v2.2.0.md)。
@@ -63,3 +67,7 @@ RTX 5090 D, DX12, 1440p→4K DLSS SR, VSR, two NR passes, High 4×, Streamline. 
 | 平均整卡功耗（W） | 593.79 | 536.06 |
 
 RTX 5090 D，DX12，1440p→4K DLSS SR，叠加 VSR、双 Pass NR、高画质 4×、Streamline 排帧。能完整归属的 4× 帧组分别为 CUDA 232/232、DirectML 290/291。其他负载或限帧条件下，收益可能不同。[详细条件与其他对照数据](../VFG_PORTABLE.md)。
+
+### 贡献者与技术参考
+
+感谢 [Veyra-NRVideo 的贡献者](https://github.com/Likely7/Veyra-NRVideo/tree/41c34fad845625b09c5c553c6abf6a50da7d90f3)：可选 DirectML 推理进程及其着色器基于该项目实现。Nexus 独立开发了跨 API 桥接，并在旧 API 接入、送显和窗口处理上参考了 GITC Uplift、DLSS5 ReShade AIO、DLSS5 Feeder 与 Special K。[技术来源与致谢](../../THIRD_PARTY_NOTICES.md#cross-api-bridge-references)。
