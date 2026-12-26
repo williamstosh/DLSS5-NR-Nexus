@@ -324,7 +324,9 @@ try {
     $devOutput = Join-Path $OutputDirectory 'dev-suites'
     $previousDev = @{}
     $completedRefreshContext = $null
-    if ($RefreshChangedInputs -and $ResumeFrom) {
+    # A previous Software preflight may have stopped before reaching Core.
+    # Only consult its complete-Core refresh receipt if that receipt exists.
+    if ($RefreshChangedInputs -and $ResumeFrom -and (Test-Path -LiteralPath (Join-Path $ResumeFrom 'result.json'))) {
         $priorCore = Get-Content -LiteralPath (Join-Path $ResumeFrom 'result.json') -Raw | ConvertFrom-Json -AsHashtable
         $priorCommit = [string]$priorCore.sourceCommit
         if ($priorCore.schema -ceq 'nr-nexus-ci-core/1' -and $priorCore.status -ceq 'Passed' -and
