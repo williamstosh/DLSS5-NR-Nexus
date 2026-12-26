@@ -37,6 +37,9 @@ using namespace std::chrono_literals;
 struct VulkanDevice final : nr::test::vk::DeviceApiStubs {
   uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(this); }
   reshade::api::device_api get_api() const override { return reshade::api::device_api::vulkan; }
+  // No Vulkan WSI layer data is installed in this host fixture. ReShade's
+  // get_private_data contract returns zero for a missing GUID.
+  void get_private_data(const uint8_t[16], uint64_t* value) const override { *value = 0; }
 };
 
 constexpr Event VULKAN_DEVICE_EVENTS[] = {
@@ -58,6 +61,7 @@ struct HostRegistration {
   unsigned registered = 0;
   unsigned unregistered = 0;
   std::map<Event, std::vector<void*>> events;
+  std::map<Event, void*> fullscreen_callbacks;
   std::vector<Overlay> overlays;
 };
 
@@ -192,11 +196,41 @@ std::string_view Transfer(const AddonApi& addon) {
 }
 
 void StartRuntime(const AddonApi& addon, VulkanDevice* device) {
-  Check(host.events[Event::init_device].size() == 1
-          && host.events[Event::destroy_device].size() == (dev_destroy_probe == nullptr ? 2u : 3u)
-          && host.events[Event::init_effect_runtime].size() == 2
+  // The direct fullscreen observer attaches last, after the permanent NR,
+  // output and camera callbacks. Its lifecycle is independent of EnableHooks.
+  struct FullscreenRegistration {
+    Event event;
+    const char* name;
+    size_t common_before_attach;
+    size_t dev_before_attach;
+  };
+  constexpr FullscreenRegistration fullscreen_events[] = {
+      {Event::init_device, "init_device", 1, 0},
+      {Event::destroy_device, "destroy_device", 2, 1},
+      {Event::create_swapchain, "create_swapchain", 0, 0},
+      {Event::init_swapchain, "init_swapchain", 2, 0},
+      {Event::set_fullscreen_state, "set_fullscreen_state", 0, 1},
+      {Event::present, "present", 2, 0},
+      {Event::destroy_swapchain, "destroy_swapchain", 2, 0},
+  };
+  Check(host.fullscreen_callbacks.empty(), "previous fullscreen observers still tracked");
+  for (const auto& registration : fullscreen_events) {
+    const auto& callbacks = host.events[registration.event];
+    const size_t expected = registration.common_before_attach + 1
+        + (dev_destroy_probe == nullptr ? 0 : registration.dev_before_attach);
+    if (callbacks.size() != expected) {
+      std::fprintf(stderr, "%s: expected %zu callbacks, found %zu\n", registration.name, expected, callbacks.size());
+    }
+    Check(callbacks.size() == expected, "expected existing and direct fullscreen callbacks");
+    for (auto* callback : callbacks) {
+      Check(std::count(callbacks.begin(), callbacks.end(), callback) == 1,
+          "a permanent or fullscreen callback was registered twice");
+    }
+    host.fullscreen_callbacks.emplace(registration.event, callbacks.back());
+    std::printf("fullscreen lifecycle %s: %zu distinct callbacks\n", registration.name, callbacks.size());
+  }
+  Check(host.events[Event::init_effect_runtime].size() == 2
           && host.events[Event::destroy_effect_runtime].size() == 2
-          && host.events[Event::present].size() == 2
           && host.events[Event::reshade_present].size() == 4
           && host.events[Event::reshade_overlay].size() == 1
           && host.overlays.size() == 1,
@@ -273,6 +307,15 @@ extern "C" __declspec(dllexport) void ReShadeUnregisterAddon(void* module) {
           "camera or Vulkan callbacks were not explicitly released before add-on unregister");
     }
   }
+  // Live unload must detach the independent window observer before the SDK
+  // retires all callbacks. The dedicated process-exit path has no live runtime.
+  for (const auto& [event, callback] : host.fullscreen_callbacks) {
+    const auto callbacks = host.events.find(event);
+    Check(callbacks == host.events.end()
+              || std::find(callbacks->second.begin(), callbacks->second.end(), callback) == callbacks->second.end(),
+        "fullscreen callback remained before add-on unregister");
+  }
+  host.fullscreen_callbacks.clear();
   host.module = nullptr;
   host.external = false;
   host.events.clear();
