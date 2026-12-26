@@ -35,10 +35,10 @@ NR Nexus enhances compatible PC games through [ReShade](https://reshade.me/) wit
 | Feature | What it does for you |
 | --- | --- |
 | **DLSS Neural Rendering (NR)** | Improve lighting, colour and detail; combine up to four passes with independent models, styles and working resolutions on compatible paths. |
-| **Frame generation** | Add smoother motion independently of NR. Choose NVIDIA VFG, XeSS-FG, DLSS-G, Frayxel-FG or AMD FSR FG, with fixed multipliers and automatic/dynamic modes where supported. Frayxel-FG offers enhanced HUD protection. [Guide](docs/USER_GUIDE.md#en-frame-generation). |
+| **Frame generation** | Add smoother motion independently of NR. Choose NVIDIA VFG, XeSS-FG, DLSS-G, Frayxel-FG or AMD FSR FG, with fixed multipliers and automatic/dynamic modes where supported. Frayxel-FG offers enhanced HUD protection; VFG Medium/High offer an optional optimized DirectML backend. [Guide](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-frame-generation). |
 | **DLSS Super Resolution / DLAA** | Improve performance or antialiasing; adjust native DLSS or replace supported FSR/XeSS upscalers. |
 | **RTX VSR** | Upscale or reduce blur in the finished game image, including compatible games without their own upscaler. |
-| **SDR to HDR** | Convert SDR games with RenoFX, RenoFX + HAnS, or NVIDIA TrueHDR, with automatic HDR10/scRGB output selection; works independently of NR. [Guide](docs/USER_GUIDE.md#en-sdr-hdr). |
+| **SDR to HDR** | Convert SDR games with RenoFX, RenoFX + HAnS, or NVIDIA TrueHDR, with automatic HDR10/scRGB output selection; works independently of NR. [Guide](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-sdr-hdr). |
 | **NVIDIA Reflex** | Reduce input latency and manage frame limits with supported frame-generation paths. |
 | **Presets & monitor** | Start with Lite, Balanced or Max, save personal profiles and check real-time performance. |
 
@@ -76,9 +76,9 @@ Open ReShade with **Home** (usually), then **Add-ons → NR Nexus**. Start with 
 <a id="en-gpu"></a>
 ### Compatibility
 
-**v2.2.0** supports compatible 64-bit DX11 (Bridge), DX12 and Vulkan games on Windows x64. GPU and runtime requirements vary by feature.
+**v2.3.0** supports compatible 64-bit DX11, DX12 and Vulkan games on Windows x64. GPU and runtime requirements vary by feature.
 
-**[Starting with v2.3.0](docs/USER_GUIDE.md#en-bridge-preview).** The optional Bridge kit uses a separate 64-bit process for DX9, DX10, OpenGL and 32-bit games. Fullscreen follows the game by default, with an option to force borderless. For [Source games with DX9 and Vulkan](docs/USER_GUIDE.md#en-source-renderers), match the install to the renderer you launch.
+**[Legacy and 32-bit Bridge](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-bridge-preview).** The optional same-version Bridge kit uses a separate 64-bit process for DX9, DX10, OpenGL and 32-bit games. Use the manual Bridge install until RHI's new integration is released. Fullscreen follows the game by default, with an option to force borderless. For [Source games with DX9 and Vulkan](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-source-renderers), match the install to the renderer you launch.
 
 - [GPU & feature compatibility](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#english)
 - [Game compatibility & community results](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility#english)
@@ -128,10 +128,10 @@ NR Nexus 基于 [RenoDX](https://github.com/clshortfuse/renodx)，通过 [ReShad
 | 功能 | 玩家用途 |
 | --- | --- |
 | **DLSS 神经渲染（NR）** | 改善光影、色彩和细节；兼容路径支持最多四层 NR，逐层独立选择模型、风格和工作分辨率。 |
-| **补帧** | 可独立于 NR 使用，算法可选 NVIDIA VFG、XeSS-FG、DLSS-G、Frayxel-FG 或 AMD FSR FG，兼容路径支持固定倍率及自动／动态倍率。Frayxel-FG 提供增强 HUD 保护。[使用指南](docs/USER_GUIDE.md#zh-frame-generation)。 |
+| **补帧** | 可独立于 NR 使用，算法可选 NVIDIA VFG、XeSS-FG、DLSS-G、Frayxel-FG 或 AMD FSR FG，兼容路径支持固定倍率及自动／动态倍率。Frayxel-FG 支持增强 HUD 保护；VFG 中、高画质另有可选优化版 DirectML 推理后端。[使用指南](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-frame-generation)。 |
 | **DLSS 超分／DLAA** | 改善性能或抗锯齿效果；调整原生 DLSS 或替换受支持的 FSR／XeSS 超分。 |
 | **RTX VSR** | 放大游戏最终画面或去模糊，包括兼容的无原生超分游戏。 |
-| **SDR 转 HDR** | 使用 RenoFX、RenoFX + HAnS 或 NVIDIA TrueHDR 转换 SDR 游戏，自动选择 HDR10／scRGB 输出，可独立于 NR 使用。[使用指南](docs/USER_GUIDE.md#zh-sdr-hdr)。 |
+| **SDR 转 HDR** | 使用 RenoFX、RenoFX + HAnS 或 NVIDIA TrueHDR 转换 SDR 游戏，自动选择 HDR10／scRGB 输出，可独立于 NR 使用。[使用指南](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-sdr-hdr)。 |
 | **NVIDIA Reflex** | 在兼容补帧路径上降低输入延迟并管理帧率上限。 |
 | **预设与监视器** | 使用轻量、均衡、极致预设快速起步，保存个人方案并观察实时性能。 |
 
@@ -169,9 +169,9 @@ NR Nexus 基于 [RenoDX](https://github.com/clshortfuse/renodx)，通过 [ReShad
 <a id="zh-gpu"></a>
 ### 兼容性
 
-**v2.2.0** 支持 Windows x64 上兼容的 64 位 DX11（Bridge）、DX12 和 Vulkan 游戏。各功能的显卡与运行库要求有所不同。
+**v2.3.0** 支持 Windows x64 上兼容的 64 位 DX11、DX12 和 Vulkan 游戏。各功能的显卡与运行库要求有所不同。
 
-**[自 v2.3.0 起](docs/USER_GUIDE.md#zh-bridge-preview)。** 可选的 Bridge 包通过独立 64 位进程接入 DX9、DX10、OpenGL 和 32 位游戏。全屏模式默认跟随游戏，也可强制无边框全屏。[提供 DX9 和 Vulkan 的 Source 游戏](docs/USER_GUIDE.md#zh-source-renderers)请按启动时使用的渲染方式安装。
+**[老游戏与 32 位 Bridge](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-bridge-preview)。** 可选的同版 Bridge 包通过独立 64 位进程接入 DX9、DX10、OpenGL 和 32 位游戏。RHI 新集成公开发行前，请使用手动 Bridge 安装。全屏模式默认跟随游戏，也可强制无边框全屏。[提供 DX9 和 Vulkan 的 Source 游戏](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-source-renderers)请按启动时使用的渲染方式安装。
 
 - [显卡与功能兼容表](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Compatibility#简体中文)
 - [游戏兼容表及社区验证结果](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/Game-Compatibility#简体中文)

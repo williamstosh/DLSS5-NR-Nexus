@@ -92,7 +92,7 @@ The Bridge sends the final game image, including any HUD already drawn, to a sep
 
 **Auto** prefers FP16 and can fall back to FP32; **FP32** uses only 32-bit depth and **Off** (default) avoids the extra transfer and VRAM. DX9 needs the accelerated 9Ex path and a readable single-sample depth surface. DX10 requires the shared-context route; feature level 10.1 or higher can also read 2×, 4× or 8× MSAA at quality level 0. DX11 can retain matching single-sample depth before a game clears it. Check the actual SR status for each game.
 
-**RHI installation (requires a Bridge-capable RHI build).** Use a Nexus version with a matching Bridge package. Verify the game EXE, API and bitness. Install, update or remove **Neural Rendering → NR Nexus** on that game card. Skip the separate ReShade install. Under **Display**, **DPI awareness** applies only to direct EXE launches through RHI. For DX9, try **D3D9Ex acceleration** for resource sharing. Turn it off if rendering breaks.
+**RHI installation (upcoming).** Current public RHI versions do not yet implement the new Bridge mechanism; use the manual installation below. Once a Bridge-capable RHI release is available, use a Nexus version with a matching Bridge package. Verify the game EXE, API and bitness. Install, update or remove **Neural Rendering → NR Nexus** on that game card. Skip the separate ReShade install. Under **Display**, **DPI awareness** applies only to direct EXE launches through RHI. For DX9, try **D3D9Ex acceleration** for resource sharing. Turn it off if rendering breaks.
 
 **Manual installation.** Close the game and Carrier, back up existing files and extract the same build's **Full** and **Bridge-Nexus** ZIPs together outside the game folder. Core alone lacks the runtimes. Open PowerShell 7.1+ there. Enter the full path to the actual game EXE.
 
@@ -260,7 +260,7 @@ This feature converts the finished SDR game image into an HDR output, with or wi
 | Saturation / Contrast | 100% each; 0–200%. Neutral starting values. |
 | HUD protection | 50%; 0–100%. Limits boosting bright text and UI-like edges; similar scene details may also be affected. |
 
-**Peak brightness integration with RHI:** Select **Auto** in RHI and apply the brightness setting to let Nexus follow the actual game display, while RenoDX and Luma continue to use RHI's detected value. Entering a global value or selecting an explicit per-game display-mode value in RHI overrides the display value. Your **Custom** choice inside Nexus always takes priority. In older RHI settings where the origin of a saved number is unknown, select Auto once to restore display-following behavior. Technically, `NRHdrPeakNits=0` enables automatic selection, and `NRHdrRhiPeakNits=0` clears the RHI override; if Windows has no valid reading, Nexus uses 1000 nits. Windows reports the effective peak, including available calibration. The selected method's supported peak range still applies. Nexus detects the game display without RHI. RHI synchronization requires an RHI version supporting these settings; the new RHI adapter has not yet shipped upstream.
+**Peak brightness integration with RHI:** Select **Auto** in RHI and apply the brightness setting to let Nexus follow the actual game display, while RenoDX and Luma continue to use RHI's detected value. Entering a global value or selecting an explicit per-game display-mode value in RHI overrides the display value. Your **Custom** choice inside Nexus always takes priority. In older RHI settings where the origin of a saved number is unknown, select Auto once to restore display-following behavior. Technically, `NRHdrPeakNits=0` enables automatic selection, and `NRHdrRhiPeakNits=0` clears the RHI override; if Windows has no valid reading, Nexus uses 1000 nits. Windows reports the effective peak, including available calibration. The selected method's supported peak range still applies. Nexus detects the game display without RHI. RHI synchronization requires an RHI version supporting these settings.
 
 **Recovery:** if the image looks over-bright, lower reference white and highlights, or select Off and restart the game. If an HDR output surface is already active, Off preserves SDR near the chosen reference white on that surface until restart. A recognized native HDR source or external HDR converter is passed through without a second expansion; not every external filter declares or identifies its output. Disable competing converters manually if detection is uncertain, and check the actual output status after restarting. Nexus SDR-to-HDR controls are separate from NR's HDR source and brightness-protection controls.
 
@@ -321,7 +321,7 @@ With **Bridge**, choose **Game PID** for the original game or **Display PID** fo
 | FG algorithm | Output method | When to choose it |
 | --- | --- | --- |
 | NVIDIA VFG | NVIDIA Streamline or Nexus | Both need only color frames. Choose Nexus for software Auto, 7×–8× or FP16 scRGB on a compatible DirectX window. |
-| XeSS-FG (default) | NVIDIA Streamline, Intel SDK or Nexus | Streamline uses its reported multiplier range. Independent XeSS-FG uses Nexus at 2×; at 3×–6× it uses the selected higher-rate method. |
+| XeSS-FG (default) | NVIDIA Streamline, Intel SDK or Nexus | Streamline uses its reported multiplier range. Independent XeSS-FG uses Nexus at 2×; at 3×–6× it uses the selected higher-rate method where supported. On the tested RTX 5090 D standalone Carrier route, the unmodified native Intel SDK rejected 3× (−4); use the compatible Nexus or Streamline output. |
 | DLSS-G | NVIDIA Streamline | Fixed 2×–6× within device capability; native Dynamic requires separate session support. |
 | Frayxel-FG | NVIDIA Streamline | Color-only optical flow with three quality levels; no game motion or depth needed. |
 | AMD FSR FG | AMD FSR | Fixed 2× on compatible inputs. |
@@ -434,7 +434,7 @@ The standalone NVIDIA VFG engine uses two consecutive color frames to generate i
 
 1. [Install the main ZIP](#en-install) and keep `nvidia-vfg/nvvfx/libs` inside the matching companion folder beside the add-on. The runtime and model are included. VFG needs no separate SDK or manual path.
 2. In **Frame generation**, select **NVIDIA VFG**, then select **Nexus pacing** under **Output method**. Enable frame generation and restart.
-3. Choose **FG multiplier** (`NRIndependentVFGMultiplier`, default **2×**) and **NVIDIA VFG model** (`NRIndependentVFGModel`), with **Low (0)**, **Medium (1, default)** or **High (2)**. Choose **VFG inference backend** (`NRIndependentVFGInferenceBackend`): **Original CUDA (0, default)** or **Optimized DirectML (1)**. The latter is an optional development feature; selecting it does not change the model or pacing method. **Low** continues to use Original CUDA. For optimized Medium or High, **Optical flow short side (px)** (`NRIndependentVFGFlowShortSide`) controls internal motion estimation, not output resolution. Auto (0) uses 540; Medium offers 540/720/864/1080, High offers 384/416/448/480/540. Check **This window** for the active settings.
+3. Choose **FG multiplier** (`NRIndependentVFGMultiplier`, default **2×**) and **NVIDIA VFG model** (`NRIndependentVFGModel`), with **Low (0)**, **Medium (1, default)** or **High (2)**. Choose **VFG inference backend** (`NRIndependentVFGInferenceBackend`): **Original CUDA (0, default)** or **Optimized DirectML (1)**. The latter is an available optional backend; selecting it does not change the model or pacing method. **Low** continues to use Original CUDA. For optimized Medium or High, **Optical flow short side (px)** (`NRIndependentVFGFlowShortSide`) controls internal motion estimation, not output resolution. Auto (0) uses 540; Medium offers 540/720/864/1080, High offers 384/416/448/480/540. Check **This window** for the active settings.
 
 **Dynamic multiplier.** Select **Dynamic** in the VFG or XeSS-FG multiplier row. Each backend remembers its own maximum and fixed choice; neither automatically chooses below **2×**. Leave **Target output FPS** at **Auto** or enter a value. The target guides multiplier selection unless you turn on **Use target as Nexus cap**, which defaults to off for each backend. Auto links only to a verified output reference. If a driver limit is already configured or confirmed in use, Nexus does not add a linked limit. The original independent limit is saved and returns when you turn off linkage or select a fixed multiplier. Leave linkage off when limiting FPS in the driver or RTSS. **This window** shows the confirmed multiplier or reports when only game frames are being delivered. XeSS-FG uses its existing 2× route at 2× and the chosen high-multiplier pacing at higher settings. Select a fixed multiplier to exit.
 
@@ -1155,7 +1155,7 @@ Bridge 把游戏最终画面（含已绘制的 HUD）交给独立进程处理，
 
 **自动**优先 FP16，可回退到 FP32；**FP32** 只用 32 位；**关**（默认）免去额外传输和显存占用。DX9 需要 9Ex 加速路径和可读的单采样深度图。DX10 需要共用设备上下文，功能级别 10.1 及以上还支持质量级别为 0 的 2×、4×、8× MSAA。DX11 可在游戏清除单采样深度图前保留匹配数据。每款游戏以 SR 状态为准。
 
-**RHI 安装（要求 RHI 已支持 Bridge）。** 使用带有配套 Bridge 包的 Nexus 版本。核对游戏实际 EXE、API 和位数，在同一游戏卡片的**神经渲染 → NR Nexus** 安装、更新或卸载，无需另装 ReShade。**显示**下的 **DPI awareness**（DPI 感知）仅在 RHI 直接启动该 EXE 时生效。DX9 游戏可尝试开启 **D3D9Ex acceleration**（D3D9Ex 加速）来共享资源，画面异常时关闭。
+**RHI 安装（待上游发行）。** 目前公开 RHI 尚未支持新的 Bridge 安装机制，请先按下方手动安装。待支持 Bridge 的 RHI 发行后，使用带有配套 Bridge 包的 Nexus 版本。核对游戏实际 EXE、API 和位数，在同一游戏卡片的**神经渲染 → NR Nexus** 安装、更新或卸载，无需另装 ReShade。**显示**下的 **DPI awareness**（DPI 感知）仅在 RHI 直接启动该 EXE 时生效。DX9 游戏可尝试开启 **D3D9Ex acceleration**（D3D9Ex 加速）来共享资源，画面异常时关闭。
 
 **手动安装。** 退出游戏和 Carrier，备份现有文件。将同一构建的 **Full** 和 **Bridge-Nexus** 两个 ZIP 解压到游戏目录外的同一文件夹。仅有 Core 包会缺少运行库。在该文件夹打开 PowerShell 7.1 或更高版本，按提示输入实际游戏 EXE 的完整路径。
 
@@ -1323,7 +1323,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 | 饱和度／对比度 | 各 100%；0–200%。默认是中性起点。 |
 | HUD 保护 | 50%；0–100%。限制文字及类似 UI 边缘的增亮，也可能影响相似的场景细节。 |
 
-**RHI 峰值亮度联动：** 在 RHI 选择**自动**并应用亮度设置，Nexus 将跟随游戏实际送显的显示器，RenoDX 和 Luma 则继续使用 RHI 检测到的数值。RHI 手动输入的全局数值或单游戏显示模式的明确设置可覆盖显示器检测值，Nexus 内的**自定义**值始终优先。旧版 RHI 保存的数值无法区分来源，选择一次自动即可恢复跟随显示器。配置上，`NRHdrPeakNits=0` 表示自动选择，`NRHdrRhiPeakNits=0` 清除 RHI 覆盖；Windows 无有效读数时使用 1000 尼特。Windows 报告的有效峰值包含可用的校准信息，实际范围受算法支持约束。Nexus 无需 RHI 即可自动检测游戏显示器。RHI 同步需要支持该配置的版本；新版 RHI 适配尚未在上游正式发行。
+**RHI 峰值亮度联动：** 在 RHI 选择**自动**并应用亮度设置，Nexus 将跟随游戏实际送显的显示器，RenoDX 和 Luma 则继续使用 RHI 检测到的数值。RHI 手动输入的全局数值或单游戏显示模式的明确设置可覆盖显示器检测值，Nexus 内的**自定义**值始终优先。旧版 RHI 保存的数值无法区分来源，选择一次自动即可恢复跟随显示器。配置上，`NRHdrPeakNits=0` 表示自动选择，`NRHdrRhiPeakNits=0` 清除 RHI 覆盖；Windows 无有效读数时使用 1000 尼特。Windows 报告的有效峰值包含可用的校准信息，实际范围受算法支持约束。Nexus 无需 RHI 即可自动检测游戏显示器。RHI 同步需要支持该配置的版本。
 
 **恢复：** 画面过亮时先降低参考白和高光，也可选择关闭后重启游戏。若已建立 HDR 输出表面，关闭后 SDR 会暂时按所选参考白显示，直至重启。识别到原生 HDR 或外部 HDR 转换器时直接传递，不再次扩展亮度；部分外部滤镜没有明确标记输出，识别不确定时请手动关闭重复转换器，并重启核对实际输出状态。SDR 转 HDR 的设置与神经渲染的 HDR 来源、亮度保护设置相互独立。
 
@@ -1384,7 +1384,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 | 补帧算法 | 输出方式 | 适用场景 |
 | --- | --- | --- |
 | NVIDIA VFG | NVIDIA Streamline 或 Nexus | 都只需要颜色帧。兼容的 DirectX 窗口需要软件 Auto、7×–8× 或 FP16 scRGB 时，选择 Nexus。 |
-| XeSS-FG（默认） | NVIDIA Streamline、Intel SDK 或 Nexus | Streamline 按会话报告的倍率范围工作。独立路径固定 2× 由 Nexus 排帧；3×–6× 遵循高倍率输出偏好。 |
+| XeSS-FG（默认） | NVIDIA Streamline、Intel SDK 或 Nexus | Streamline 按会话报告的倍率范围工作。独立路径固定 2× 由 Nexus 排帧；支持的 3×–6× 遵循高倍率输出偏好。本机 RTX 5090 D 独立 Carrier 路径的未修改原厂 Intel SDK 拒绝 3×（−4）；可选择兼容的 Nexus 或 Streamline 输出。 |
 | DLSS-G | NVIDIA Streamline | 支持的设备可选固定 2×–6×；原生动态还需当前会话支持。 |
 | Frayxel-FG | NVIDIA Streamline | 纯颜色帧光流补帧，三个画质档位，不需要游戏的运动与深度数据。 |
 | AMD FSR FG | AMD FSR | 在兼容输入上以固定 2× 补帧。 |
@@ -1497,7 +1497,7 @@ Intel 引擎需要与当前游戏帧匹配的相机和运动输入。仅缺深�
 
 1. 按[安装说明](#zh-install)放好主包，在插件旁对应版本的配套文件夹内保留 `nvidia-vfg/nvvfx/libs` 目录结构。主包已带运行库和模型，不用另装 SDK 或手填路径。
 2. 在「补帧」选择 **NVIDIA VFG** 算法，再在下方的「输出方式」选择 **Nexus 排帧**，开启补帧并重启。
-3. 设置**补帧倍率**（`NRIndependentVFGMultiplier`，默认 **2×**）和 **NVIDIA VFG 模型**（`NRIndependentVFGModel`）。模型可选**低（0）**、**中（1，默认）**或**高（2）**。选择 **VFG 推理后端**（`NRIndependentVFGInferenceBackend`）：**原版 CUDA（0，默认）**或**优化版 DirectML（1）**。后者为可选开发功能，不改变模型或排帧方式；低档仍使用原版 CUDA。优化版中、高档可设置**光流短边（像素）**（`NRIndependentVFGFlowShortSide`），仅影响内部运动估算，不改变输出分辨率。自动（0）使用 540；中档可选 540/720/864/1080，高档可选 384/416/448/480/540。在**本局**查看实际生效的设置。
+3. 设置**补帧倍率**（`NRIndependentVFGMultiplier`，默认 **2×**）和 **NVIDIA VFG 模型**（`NRIndependentVFGModel`）。模型可选**低（0）**、**中（1，默认）**或**高（2）**。选择 **VFG 推理后端**（`NRIndependentVFGInferenceBackend`）：**原版 CUDA（0，默认）**或**优化版 DirectML（1）**。后者为可选推理后端，不改变模型或排帧方式；低档仍使用原版 CUDA。优化版中、高档可设置**光流短边（像素）**（`NRIndependentVFGFlowShortSide`），仅影响内部运动估算，不改变输出分辨率。自动（0）使用 540；中档可选 540/720/864/1080，高档可选 384/416/448/480/540。在**本局**查看实际生效的设置。
 
 **动态倍率。** 在 VFG 或 XeSS-FG 的**补帧倍率**中选择**动态**。两个后端各自记住最高倍率和固定档，最低自动选择 **2×**。**目标输出帧率**可手填，也可留为**自动**。它只影响选档，开启**同时用作 Nexus 限帧**才会联动限帧。各后端的开关默认关闭。自动只采用已确认的输出参考。驱动已配置或确认正在限帧时，Nexus 不会叠加联动限帧。原独立上限会保留，关掉联动或返回固定倍率后继续使用。用驱动或 RTSS 限帧时，请关闭联动。**本局**显示已确认的倍率，也会提示暂时只交付基础帧。XeSS-FG 在 2× 沿用原 2× 路径，更高倍率沿用所选高倍排帧方案。选择固定档即可退出动态。
 

@@ -6,7 +6,7 @@ Release downloads / 版本下载: https://github.com/williamstosh/DLSS5-NR-Nexus
 
 English
 -------
-1. Close the game. Recommended: install RHI from https://github.com/RankFTW/RHI/releases/latest
+1. Close the game. For standard 64-bit DX11/DX12/Vulkan games, install RHI from https://github.com/RankFTW/RHI/releases/latest
    Select the game, install full Add-on ReShade if needed and choose NR Nexus under Neural Rendering.
    RHI normally installs the shader too; if it leaves a player-managed shader folder unchanged,
    follow the manual shader-folder step below.
@@ -40,8 +40,9 @@ English
    F8   - monitor mode       F10 - show/hide monitor
    Existing user bindings are kept; check Advanced > Hotkeys & screenshots for your actual keys.
 
-Optional Bridge preview (v2.3.0-dev.1, unreleased)
-For DX9, DX10, OpenGL or 32-bit games, skip step 2. Extract the matching Full and
+Optional Bridge companion (v2.3.0)
+The new Bridge mechanism is not yet supported by public RHI releases. For DX9, DX10,
+OpenGL or 32-bit games, use the manual Bridge route instead of steps 1–2. Extract the matching Full and
 Bridge-Nexus ZIPs into one folder outside the game. Open PowerShell 7.1+ there and run
 ./Bridge/Manage.ps1 Inspect "full path to game EXE" before installing.
 For Source games, choose D3D9 for native DX9 or Vulkan for the game's -vulkan option.
@@ -55,7 +56,7 @@ For detailed installation, updates, uninstall, settings and troubleshooting, ope
 
 简体中文
 --------
-1. 退出游戏。首选安装 RHI：https://github.com/RankFTW/RHI/releases/latest
+1. 退出游戏。常规 64 位 DX11／DX12／Vulkan 游戏首选安装 RHI：https://github.com/RankFTW/RHI/releases/latest
    选中游戏，按需安装完整 Add-on 版 ReShade，在神经渲染方案中选择 NR Nexus 并安装。
    RHI 通常一并安装着色器；若 RHI 保留了玩家自行管理的着色器目录，请按下方手动复制步骤安装。
 2. 手动安装（Windows x64 完整主包）：
@@ -85,8 +86,9 @@ For detailed installation, updates, uninstall, settings and troubleshooting, ope
    F8   - 切换监视器模式    F10 - 显示／隐藏监视器
    升级保留已有键位；实际绑定见高级 > 快捷键与截图。
 
-可选 Bridge 预览版（v2.3.0-dev.1，未发布）
-DX9、DX10、OpenGL 或 32 位游戏可跳过第 2 步，将配套的 Full 和 Bridge-Nexus 两个 ZIP
+可选 Bridge 伴随包（v2.3.0）
+当前公开 RHI 尚未支持新的 Bridge 安装机制。DX9、DX10、OpenGL 或 32 位游戏请跳过第 1、2 步，
+采用手动 Bridge 安装，将配套的 Full 和 Bridge-Nexus 两个 ZIP
 解压到游戏目录外的同一文件夹。在该文件夹用 PowerShell 7.1 或更高版本运行
 ./Bridge/Manage.ps1 Inspect "游戏 EXE 的完整路径"，核对结果后再安装。
 Source 游戏使用原生 DX9 时选 D3D9，使用游戏的 -vulkan 启动参数时选 Vulkan。
