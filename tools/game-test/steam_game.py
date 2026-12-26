@@ -3251,6 +3251,9 @@ def display_arguments(cfg, profile, args):
 
 
 def validate_target(args):
+    if getattr(args, "portal_no_msaa", False) and (
+            args.game != "portal2" or getattr(args, "recover_bridge", False)):
+        raise ValueError("--portal-no-msaa requires a new Portal 2 Direct3D launch")
     profile = PROFILES[args.game]
     if getattr(args, "crysis_compatibility", None) is not None:
         if (args.game not in CRYSIS_GAMES or getattr(args, "recover_bridge", False)
@@ -5235,6 +5238,11 @@ def configure_portal(cfg, args, install):
             cfg["lock_files"].extend(configs)
             cfg["restorable_files"] = [p for p in cfg["restorable_files"] if str(p) not in configs]
             cfg["portal_configs"] = configs
+    if getattr(args, "portal_no_msaa", False):
+        # Source applies these game-local console variables before the map
+        # command. The ordinary video configuration is protected above.
+        # Device creation/reset and its actual sample count remain evidence.
+        cfg["steam_args"] += ["+mat_antialias", "1", "+mat_aaquality", "0"]
     if args.scene == "laser-intro":
         if not cfg.get("portal_profile"):
             raise ValueError("Portal 2 map requires the active Steam profile")
@@ -5728,6 +5736,8 @@ def main():
                         const="WIN8RTM", help=argparse.SUPPRESS)
     parser.add_argument("--test-affinity-mask", type=parse_test_affinity,
                         help="JC2/Crysis worker launch mask, decimal or 0x-prefixed. Carrier may inherit it.")
+    parser.add_argument("--portal-no-msaa", action="store_true",
+                        help="Request no multisample AA for a new Portal 2 Direct3D session")
     parser.add_argument("--jc2-long-exit", action="store_true",
                         help="Allow JC2 150 seconds to exit after a confirmed Yes and controller readback")
     parser.add_argument("--jc2-size-syntax", choices=JC2_SIZE_SYNTAX,

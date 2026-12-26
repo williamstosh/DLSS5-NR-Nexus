@@ -32,6 +32,7 @@ param(
     [switch]$Preflight,
     [ValidatePattern('^(?:0[xX][0-9a-fA-F]{1,8}|[0-9]{1,10})$')][string]$TestAffinityMask,
     [ValidateSet('common','mixed')][string]$Jc2SizeSyntax,
+    [switch]$PortalNoMSAA,
     [switch]$Jc2LongExit
 )
 $ErrorActionPreference = 'Stop'
@@ -76,6 +77,7 @@ try {
     if ($CrysisFloatExceptionsOff) { $arguments += '--crysis-float-exceptions-off' }
     if ($CrysisCompatibility) { $arguments += @('--crysis-compatibility', $CrysisCompatibility.ToUpperInvariant()) }
     if ($PSBoundParameters.ContainsKey('TestAffinityMask')) { $arguments += @('--test-affinity-mask', $TestAffinityMask) }
+    if ($PortalNoMSAA) { $arguments += '--portal-no-msaa' }
     if ($Jc2LongExit) { $arguments += '--jc2-long-exit' }
     if ($Jc2SizeSyntax) { $arguments += @('--jc2-size-syntax', $Jc2SizeSyntax.ToLowerInvariant()) }
     if ($ExternalAddonPath) { $arguments += @('--external-addon-path', $ExternalAddonPath) }

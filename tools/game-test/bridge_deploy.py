@@ -401,6 +401,8 @@ def _validate(args, executable, context):
         # SourceBorderless is an add-on option, never an implicit game launch argument.
         launch = {key: value for key in ("Windowed", "Fullscreen", "Borderless", "Width", "Height")
                   if (value := getattr(args, key.lower(), None))}
+        if getattr(args, "portal_no_msaa", False):
+            launch["PortalNoMSAA"] = True
         if inputs["displayRequest"]["launch"] != launch:
             raise ValueError("Game display arguments differ from the requested deployment")
     mode = control_mode(root)

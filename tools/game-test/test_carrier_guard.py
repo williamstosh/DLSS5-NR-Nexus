@@ -154,6 +154,29 @@ class CarrierTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "bridge root"):
             steam_game.resolve_target(self.args, location=self.location)
 
+    def test_portal_no_msaa_preserves_video_configuration(self):
+        self.legacy_files()
+        self.args.portal_no_msaa = True
+        self.args.width, self.args.height = 1920, 1080
+        video = self.exe.parent / "portal2/cfg/video.txt"
+        video.parent.mkdir(parents=True)
+        video.write_bytes(b'"setting.mat_antialias" "4"\n')
+        cfg = steam_game.resolve_target(self.args, location=self.location)
+        self.assertEqual(cfg["steam_args"], [
+            "-game", "portal2", "-steam", "-novid", "-windowed", "-w", "1920", "-h", "1080",
+            "+mat_antialias", "1", "+mat_aaquality", "0"])
+        self.assertIn(str(video), cfg["restorable_files"])
+        self.assertNotIn(str(video), cfg["lock_files"])
+        with runner.protected_game_run(cfg, self.out, runner.protected_game_files(cfg)):
+            video.write_bytes(b'"setting.mat_antialias" "1"\n')
+        self.assertEqual(video.read_bytes(), b'"setting.mat_antialias" "4"\n')
+        self.args.game = "portal2-vulkan"
+        with self.assertRaisesRegex(ValueError, "portal-no-msaa"):
+            steam_game.validate_target(self.args)
+        self.args.game, self.args.recover_bridge = "portal2", True
+        with self.assertRaisesRegex(ValueError, "portal-no-msaa"):
+            steam_game.validate_target(self.args)
+
     def test_4k_launch_modes_are_explicit_and_api_specific(self):
         self.legacy_files()
         self.args.width, self.args.height, self.args.windowed = 3840, 2160, False

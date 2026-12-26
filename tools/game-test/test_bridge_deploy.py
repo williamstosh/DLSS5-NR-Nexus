@@ -124,12 +124,19 @@ $cases = @(
     & $resolve -Game just-cause-2 -BridgeRoot unused -DevControl -DevDepthDX10
     & $resolve -Game just-cause-2 -BridgeRoot unused -SourceDepthDX10 1
     & $resolve -Game just-cause-2 -BridgeRoot unused -FullscreenMode Borderless -PreserveSourceSize
+    & $resolve -Game portal2 -BridgeRoot unused -SourceDepthDX9 1 -PortalNoMSAA -Width 1920 -Height 1080 -Fullscreen
+    & $resolve -Game portal2 -BridgeRoot unused -PortalNoMSAA -Native
+    & $resolve -Game batman-dx9 -BridgeRoot unused -SourceDepthDX9 2
 )
 foreach ($bad in @(@{ Width=3840 }, @{ Height=2160 }, @{ Width=3840; Height=0 },
                    @{ DevControl=$true; DevDepthDX11=$true },
                    @{ DevControl=$true; DevDepthDX11Gpu=$true },
                    @{ DevControl=$true; DevDepthDX10=$true },
                    @{ SourceDepthDX10=2 },
+                   @{ PortalNoMSAA=$true; Recover=$true },
+                   @{ SourceDepthDX9=1; Native=$true },
+                   @{ SourceDepthDX9=1; ReShadeOnly=$true },
+                   @{ SourceDepthDX9=1; Recover=$true },
                    @{ PreserveSourceSize=$true },
                    @{ PreserveSourceSize=$true; FullscreenMode='Borderless' },
                    @{ SourceDepthDX11=1 },
@@ -157,6 +164,13 @@ foreach ($bad in @(@{ Native=$true }, @{ ReShadeOnly=$true }, @{ Recover=$true }
     catch { continue }
     throw 'Source depth requires a new DX11 bridge session'
 }
+foreach ($api in 'portal2-vulkan','batman-dx11','just-cause-2') {
+    foreach ($bad in @(@{PortalNoMSAA=$true}, @{SourceDepthDX9=1})) {
+        try { $null = & $resolve -Game $api -BridgeRoot unused @bad }
+        catch { continue }
+        throw 'DX9-specific test request accepted by another API'
+    }
+}
 try { $null = & $resolve -Game portal2-vulkan -BridgeRoot unused -SourceBorderless; throw 'Vulkan request accepted' }
 catch { if ($_.Exception.Message -notmatch 'Direct3D bridge') { throw } }
 $cases | ConvertTo-Json -Depth 4
@@ -166,12 +180,17 @@ $cases | ConvertTo-Json -Depth 4
                              env=env, capture_output=True, timeout=30)
         self.assertEqual(run.returncode, 0, run.stderr.decode(errors="replace"))
         (full, source, native, windowed, size, follow, borderless, observed, sampled,
-         half, single, dx10, dx10_half, preserved) = json.loads(run.stdout)
+         half, single, dx10, dx10_half, preserved, dx9, portal_native, dx9_full) = json.loads(run.stdout)
         self.assertEqual(preserved["NRFullscreenMode"], 1)
         self.assertEqual(preserved["source"], {"SourceMaxFrameLatency": 0, "SourcePreserveSize": 1})
         defaults = {"SourceMaxFrameLatency": 0, "SourceWindowed": 0}
         self.assertEqual(dx10["source"], defaults | {"DevDepthDX10": 1})
         self.assertEqual(dx10_half["source"], defaults | {"SourceDepthDX10": 1})
+        self.assertEqual(dx9["source"], defaults | {"SourceDepthDX9": 1})
+        self.assertEqual(dx9["launch"], {"PortalNoMSAA": True, "Width": 1920, "Height": 1080, "Fullscreen": True})
+        self.assertEqual(portal_native, {"launch": {"PortalNoMSAA": True}, "source": {}})
+        self.assertEqual(dx9_full["source"], defaults | {"SourceDepthDX9": 2})
+        self.assertEqual(dx9_full["launch"], {})
         self.assertEqual(half["source"], defaults | {"SourceDepthDX11": 1})
         self.assertEqual(single["source"], defaults | {"SourceDepthDX11": 2})
         self.assertNotIn("SourceDepthDX11", sampled["source"])
@@ -199,6 +218,20 @@ $cases | ConvertTo-Json -Depth 4
         self.args.borderless = True
         with self.assertRaisesRegex(ValueError, "display arguments"), self.transaction():
             self.fail()
+        self.assertFalse(self.proxy.exists() or self.ini.exists())
+
+    def test_portal_msaa_request_is_bound_to_launch_receipt(self):
+        manifest = self.root / "bridge-inputs.json"
+        existing = json.loads(manifest.read_text())
+        request = {"source": {"SourceDepthDX9": 1}, "launch": {
+            "PortalNoMSAA": True, "Width": 1920, "Height": 1080, "Fullscreen": True}}
+        runner.dump(manifest, existing | {"displayRequest": request})
+        self.args.width, self.args.height, self.args.fullscreen = 1920, 1080, True
+        self.args.portal_no_msaa = True
+        self.assertEqual(deploy.preview(self.args, self.exe, self.context), self.source)
+        self.args.portal_no_msaa = False
+        with self.assertRaisesRegex(ValueError, "display arguments"):
+            deploy.preview(self.args, self.exe, self.context)
         self.assertFalse(self.proxy.exists() or self.ini.exists())
 
     def test_fullscreen_policy_is_read_from_the_source_game_only(self):

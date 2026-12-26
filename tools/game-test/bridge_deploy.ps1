@@ -14,9 +14,11 @@ param(
     [switch]$CrysisWin8Compatibility,
     [ValidateSet('WIN8RTM','VISTASP2')][string]$CrysisCompatibility,
     [switch]$PortalExeProxy,
+    [switch]$PortalNoMSAA,
     [switch]$Native,
     [switch]$ReShadeOnly,
     [switch]$DevControl,
+    [ValidateRange(0,2)][int]$SourceDepthDX9 = 0,
     [ValidateRange(0,2)][int]$SourceDepthDX10 = 0,
     [ValidateRange(0,2)][int]$SourceDepthDX11 = 0,
     [switch]$DevDepthDX10,
@@ -91,6 +93,10 @@ function Get-BridgeDisplayRequest {
     if ($Borderless) { $launch.Borderless = $true }
     if ($launch.Count -gt 1) { throw 'Windowed, Fullscreen and Borderless are mutually exclusive.' }
     if ($Width) { $launch.Width = $Width; $launch.Height = $Height }
+    if ($PortalNoMSAA) {
+        if ($Recover -or $Game -ne 'portal2') { throw 'PortalNoMSAA requires a new Portal 2 Direct3D launch.' }
+        $launch.PortalNoMSAA = $true
+    }
 
     # A game can start in its own fullscreen mode and still request a windowed source chain.
     $source = [ordered]@{}
@@ -100,6 +106,12 @@ function Get-BridgeDisplayRequest {
             throw 'PreserveSourceSize requires a new forced-borderless DXGI bridge session.'
         }
         $source.SourcePreserveSize = 1
+    }
+    if ($SourceDepthDX9) {
+        if ($Native -or $ReShadeOnly -or $Recover -or $Game -notin 'portal2','crysis-dx9','crysis64-dx9','batman-dx9') {
+            throw 'SourceDepthDX9 requires a new DX9 source bridge session.'
+        }
+        $source.SourceDepthDX9 = $SourceDepthDX9
     }
     if ($SourceDepthDX11) {
         if ($Native -or $ReShadeOnly -or $Recover -or $Game -notin 'tomb-raider-2013','batman-dx11') {
@@ -428,7 +440,7 @@ if ([IO.Path]::GetPathRoot($directory) -ine 'D:\' -or
 Assert-TestArtifactPath $directory
 $displayRequest = Get-BridgeDisplayRequest
 if ($RhiServicePlan -and ($Game -notin 'portal2','portal2-vulkan' -or $Scene -ne 'laser-intro' -or $Recover -or $DevControl -or
-    $Native -or $ReShadeOnly -or $PortalExeProxy -or !$ReShadeBridgeDirectory -or $Settings.Count -or
+    $Native -or $ReShadeOnly -or $PortalExeProxy -or $PortalNoMSAA -or $SourceDepthDX9 -or !$ReShadeBridgeDirectory -or $Settings.Count -or
     $CarrierIni -or $FullscreenMode -ne 'Borderless' -or !$Fullscreen -or $Width -ne 3840 -or $Height -ne 2160 -or
     $SourceSyncInterval -ge 0 -or $UpgradeD3D9.IsPresent -ne ($Game -eq 'portal2'))) {
     throw 'Supply a dedicated official release Source session with matching launch parameters and no settings overrides.'
