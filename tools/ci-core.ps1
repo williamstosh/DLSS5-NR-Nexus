@@ -210,7 +210,28 @@ function Resume-CoreParityFinalization {
                 $partialTree = (& git --no-optional-locks -C $Repository rev-parse "$($suiteOrigin.commit)^{tree}").Trim()
                 $offContext = Get-ReleaseUiPriorBuildContext $CurrentContext @{commit=$suiteOrigin.commit;tree=$partialTree}
             }
-            $pair = Assert-ReleaseParityBuildPair $suite $off $on $previousContext $offContext $reader.runnerHashes
+            try {
+                $pair = Assert-ReleaseParityBuildPair $suite $off $on $previousContext $offContext $reader.runnerHashes
+            } catch {
+                # A resumed Core may have separately built a suite without the
+                # Vulkan include used by the original All and the DEV batch.
+                # If finalization failed on argument parity, verify the actual
+                # completed All alternative against DEV instead of repeating
+                # the entire pair. Never relax the compiler/evidence checks.
+                if (!$priorFinalizationFailed -or $_.Exception.Message -cne
+                    "$suite builds require distinct EXEs and matching compiler, source and non-DEV arguments.") { throw }
+                $allDirectory = [IO.Path]::GetFullPath($setup.directory)
+                Assert-TestArtifactPath $allDirectory
+                $allReceipt = Get-Content -LiteralPath (Join-Path $allDirectory 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
+                if ($allReceipt.status -cne 'Passed' -or $allReceipt.sourceCommit -cne $previous) { throw }
+                $alternate = Join-Path $allDirectory $suite
+                Assert-TestArtifactPath $alternate
+                $alternateReceipt = Get-Content -LiteralPath (Join-Path $alternate 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
+                if ($alternateReceipt.status -cne 'Passed' -or $alternateReceipt.sourceCommit -cne $previous) { throw }
+                $pair = Assert-ReleaseParityBuildPair $suite $alternate $on $previousContext $previousContext $reader.runnerHashes
+                $ordinary[$suite] = $alternate
+                Write-Host "Core finalization reused the matching completed All ordinary build: $suite"
+            }
             Assert-ReleaseUiCompilerIdentity $pair.Off $compiler
             Assert-ReleaseUiCompilerIdentity $pair.On $compiler
             $builds[$suite] = $pair
