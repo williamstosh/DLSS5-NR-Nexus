@@ -6,6 +6,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 import tr2_demo as t
 
 class FakeRegistry:
@@ -76,6 +77,8 @@ class RegistryTests(unittest.TestCase):
         plan={"source":{"sha256":t.EXE_SHA256},
               "request":{"legacy":"dx2","adapter":"dgVoodoo","api":"dx11"}}
         self.assertEqual(t.verify_profile(plan)["registry"],t.ROOT)
+        with self.assertRaises(ValueError):
+            t.verify_profile(dict(plan, request=dict(plan["request"], expected_close_status=1)))
         plan["source"]["sha256"]="wrong"
         with self.assertRaises(ValueError): t.verify_profile(plan)
 
@@ -179,6 +182,52 @@ class SetupTests(unittest.TestCase):
         state=copy.deepcopy(reg.keys)
         with self.assertRaises(RuntimeError):t.restore(reg,before,lambda:False)
         self.assertEqual(state,reg.keys)
+
+
+class QuitShortcutTests(unittest.TestCase):
+    def test_single_ordered_chord_and_partial_release(self):
+        import desktop
+        window = dict(hwnd=44, pid=55, path="fixture", created=100)
+        expected = [(desktop.KEYS["LALT"], 8), (desktop.KEYS["F4"], 8),
+                    (desktop.KEYS["F4"], 10), (desktop.KEYS["LALT"], 10)]
+        for inserted in range(5):
+            with self.subTest(inserted=inserted), ExitStack() as stack:
+                actions = []
+                focus = stack.enter_context(patch.object(desktop, "require_foreground"))
+                user = stack.enter_context(patch.object(desktop, "u"))
+                def send(count, inputs, size):
+                    focus.assert_called_once_with(window, "TR2 Alt-F4")
+                    self.assertEqual(size, ctypes.sizeof(desktop.INPUT))
+                    actions.append([(event.ki.wScan, event.ki.dwFlags) for event in inputs])
+                    return inserted if len(actions) == 1 else count
+                user.SendInput.side_effect = send
+                receipt = {}
+                if inserted == 4:
+                    t.quit_shortcut(window, receipt)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                        t.quit_shortcut(window, receipt)
+                self.assertEqual(receipt["events_inserted"], inserted)
+                self.assertEqual(actions, [expected] + ([expected[2:]] if inserted == 2
+                                 else [expected[3:]] if inserted in (1, 3) else []))
+                user.PostMessageW.assert_not_called()
+
+    def test_focus_loss_prevents_sending_and_failed_release_is_visible(self):
+        import desktop
+        window = dict(hwnd=44, pid=55, path="fixture", created=100)
+        with (patch.object(desktop, "require_foreground", side_effect=RuntimeError("lost focus")),
+              patch.object(desktop, "u") as user):
+            with self.assertRaisesRegex(RuntimeError, "lost focus"):
+                t.quit_shortcut(window, {})
+            user.SendInput.assert_not_called()
+        with (patch.object(desktop, "require_foreground"),
+              patch.object(desktop, "u") as user):
+            user.SendInput.side_effect = [2, 0]
+            receipt = {}
+            with self.assertRaisesRegex(RuntimeError, "key release failed"):
+                t.quit_shortcut(window, receipt)
+            self.assertEqual(receipt, dict(events_inserted=2, release_events_inserted=0))
+
 
 if __name__ == "__main__":
     unittest.main()

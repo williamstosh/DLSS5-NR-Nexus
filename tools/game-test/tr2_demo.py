@@ -119,6 +119,8 @@ def verify_profile(plan):
     if (plan["source"]["sha256"] != EXE_SHA256 or req["legacy"] != "dx2"
             or req["adapter"].casefold() != "dgvoodoo" or req["api"] not in ("dx11", "dx12")):
         raise ValueError("Expected reviewed Tomb Raider II Venice demo and early Direct3D dgVoodoo path")
+    if req.get("expected_close_status", 0) != 0:
+        raise ValueError("TR2 shortcut verification requires exit status 0")
     return {"registry": ROOT, "views": ["32", "64"], "setup": "original dialog, verified hardware renderer"}
 
 
@@ -308,3 +310,31 @@ def configure_dialog(window, action):
         raise RuntimeError("TR2 hardware/windowed selection did not take effect")
     click(1)
     return action
+
+
+def quit_shortcut(window, receipt):
+    """Use the original demo readme's Alt-F4 shortcut on the verified source."""
+    import ctypes as c
+    import desktop
+    # One SendInput batch preserves the chord and releases both keys without
+    # sending a second close request to a subsequently foreground window.
+    def event(key, up=False):
+        flags = 8 | (1 if key in desktop.EXTENDED_KEYS else 0) | (2 if up else 0)
+        return desktop.INPUT(type=1, ki=desktop.KEYBDINPUT(0, desktop.KEYS[key], flags, 0, 0))
+
+    actions = (event("LALT"), event("F4"), event("F4", True), event("LALT", True))
+    events = (desktop.INPUT * len(actions))(*actions)
+    desktop.require_foreground(window, "TR2 Alt-F4")
+    inserted = desktop.u.SendInput(len(events), events, c.sizeof(desktop.INPUT))
+    receipt["events_inserted"] = inserted
+    if inserted == len(events):
+        return
+    # Only release the potentially still pressed keys; do not re-send a down
+    # event after partial input or deliver a second quit request.
+    releases = actions[2:] if inserted == 2 else actions[3:] if inserted in (1, 3) else ()
+    if releases:
+        ups = (desktop.INPUT * len(releases))(*releases)
+        receipt["release_events_inserted"] = desktop.u.SendInput(len(ups), ups, c.sizeof(desktop.INPUT))
+        if receipt["release_events_inserted"] != len(ups):
+            raise RuntimeError("TR2 Alt-F4 key release failed")
+    raise RuntimeError("TR2 Alt-F4 input was incomplete")

@@ -561,6 +561,34 @@ def ut348_log(cwd):
                 engine_stopped=b"Exit: Game engine shut down" in lines, exiting=b"Exit: Exiting." in lines)
 
 
+def tr2_exit(proc, owned, window, carrier, plan, receipt):
+    import tr2_demo
+    try:
+        tr2_demo.verify_profile(plan)
+        if (not window or proc.pid != owned["pid"] or not desktop._same_handle(int(proc._handle), owned)
+                or any(window[k] != owned[k] for k in ("pid", "path", "created"))
+                or (unique_window(owned) or {}).get("hwnd") != window["hwnd"]):
+            raise RuntimeError("TR2 render window identity changed")
+        if carrier:
+            require_bound_source(carrier)
+        receipt["hwnd"] = window["hwnd"]
+        tr2_demo.quit_shortcut(window, receipt)
+        receipt["sent"] = True
+        receipt["confirmed"] = desktop._wait_exit(int(proc._handle), 8000)
+        if not receipt["confirmed"]:
+            # Any new dialog is only observed here. Unknown game or demo
+            # notices are not grounds to confirm a successful quit.
+            remaining = unique_window(owned)
+            if remaining:
+                details = carrier_guard.source_window_details(remaining)
+                receipt["remaining_window"] = dict(window=remaining, details=details)
+                if details.get("available") and details["dialog"]:
+                    receipt["remaining_window"]["controls"] = tr2_demo.setup_controls(remaining)
+    except (OSError, ValueError, RuntimeError) as error:
+        receipt["error"] = str(error)
+    return receipt["confirmed"]
+
+
 def close_source(proc, owned, window, close):
     handle = int(proc._handle)
     if proc.pid != owned["pid"] or not desktop._same_handle(handle, owned):
@@ -630,11 +658,14 @@ def execute(plan, out, cfg, stack, region):
         recovery = "no_process"
         close = dict(hwnd=None, posted=False, confirmed=False, fallback=False)
         engine = dict(sent=False, confirmed=False) if "ut348" in plan else None
+        tr2 = dict(method="Alt-F4", sent=False, confirmed=False) if "tr2_demo" in plan else None
         if proc:
             recovery = "automatic_exit"
             if owned and proc.poll() is None:
                 if engine and sampled and ut348_exit(proc, owned, window, carrier, engine):
                     recovery = "engine_exit_confirmed"
+                elif tr2 and sampled and tr2_exit(proc, owned, window, carrier, plan, tr2):
+                    recovery = "tr2_alt_f4_confirmed"
                 elif proc.poll() is None:
                     recovery = close_source(proc, owned, window, close)
             proc.wait(timeout=5)
@@ -651,9 +682,15 @@ def execute(plan, out, cfg, stack, region):
             engine["log"] = log = ut348_log(cwd)
             accepted = bool(accepted and engine["confirmed"] and log and log["version_348"]
                             and log["engine_stopped"] and log["exiting"])
-        runner.dump(out / "exit.json", dict(time=runner.stamp(), recovery=recovery, source=owned,
-                                            status=status, expected_close_status=expected, wm_close=close,
-                                            ut348_exit=engine, sample_completed=sampled, close_status_accepted=accepted))
+        if tr2:
+            accepted = bool(sampled and status == 0 and tr2["sent"] and tr2["confirmed"]
+                            and recovery == "tr2_alt_f4_confirmed")
+        receipt = dict(time=runner.stamp(), recovery=recovery, source=owned, status=status,
+                       expected_close_status=expected, wm_close=close, ut348_exit=engine,
+                       sample_completed=sampled, close_status_accepted=accepted)
+        if tr2 is not None:
+            receipt["tr2_exit"] = tr2
+        runner.dump(out / "exit.json", receipt)
         displays["after_exit"] = display_snapshot()
         displays["restored"] = display_restored(displays["before_launch"], displays["after_exit"])
         runner.dump(out / "display-boundaries.json", displays)

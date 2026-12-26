@@ -351,6 +351,66 @@ class Portable(unittest.TestCase):
                 self.assertEqual(receipt["close_status_accepted"], case == "normal")
                 self.assertEqual(receipt["ut348_exit"]["confirmed"], case in ("normal", "bad_log"))
 
+    def test_tr2_requires_real_shortcut_and_zero_exit_without_fallback(self):
+        import tr2_demo
+        for case in ("normal", "failed_sample", "changed_window", "wrong_image", "lost_focus",
+                     "timeout", "forced", "wrong_status", "automatic", "unknown_notice"):
+            with self.subTest(case=case), ExitStack() as stack:
+                out = self.base / case
+                cwd = out / "game"
+                cwd.mkdir(parents=True)
+                source = cwd / "TOMB2.EXE"
+                window = dict(pid=55, created=100, hwnd=44, path=str(source))
+                other = dict(window, hwnd=45, title="Unknown notice")
+                status = 1 if case in ("forced", "wrong_status") else 0
+                proc = Mock(pid=55, _handle=121, returncode=status)
+                proc.poll.return_value = status if case == "automatic" else None
+                req = dict(self.req, legacy="dx2", adapter="dgVoodoo", api="dx11")
+                plan = dict(request=req, cwd=str(cwd), source={"path": str(source),
+                            "sha256": "wrong" if case == "wrong_image" else tr2_demo.EXE_SHA256},
+                            tr2_demo={})
+
+                def fake(obj, name, **kwargs):
+                    return stack.enter_context(patch.object(obj, name, **kwargs))
+
+                fake(lp.runner, "query_processes", return_value=[])
+                fake(lp.subprocess, "Popen", return_value=proc)
+                fake(lp.desktop, "_process_times", side_effect=[(100, 0, 0, 0), (100, 200, 0, 0)])
+                fake(lp.desktop, "_path", return_value=str(source))
+                fake(lp.desktop, "_same_handle", return_value=True)
+                fake(lp.desktop, "grant_foreground_permission", return_value={})
+                fake(lp.desktop, "ensure_foreground", return_value={})
+                fake(lp, "find_window", return_value=window)
+                fake(lp, "unique_window", side_effect=[window, other] if case == "unknown_notice"
+                     else [None] if case == "changed_window" else [window, None])
+                fake(lp, "observe", side_effect=RuntimeError("failed sample") if case == "failed_sample" else None)
+                fake(lp, "display_snapshot", return_value={})
+                fake(lp, "display_restored", return_value=True)
+                fake(lp.desktop, "_wait_exit", return_value=case not in ("timeout", "forced", "unknown_notice"))
+                fake(lp.carrier_guard, "source_window_details", return_value=dict(available=True, dialog=True))
+                fake(tr2_demo, "setup_controls", return_value=[dict(id=1, kind="Button", text="Unknown")])
+                key = fake(tr2_demo, "quit_shortcut",
+                           side_effect=RuntimeError("lost focus") if case == "lost_focus" else None)
+                action = fake(tr2_demo, "configure_dialog")
+                recovery = fake(lp, "close_source", return_value=(
+                    "owned_process_terminated" if case == "forced" else "normal_exit_confirmed"))
+                if case == "normal":
+                    lp.execute(plan, out, None, stack, None)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        lp.execute(plan, out, None, stack, None)
+                receipt = json.loads((out / "exit.json").read_text("utf-8"))
+                self.assertEqual(receipt["status"], status)
+                self.assertEqual(receipt["close_status_accepted"], case == "normal")
+                shortcut = receipt["tr2_exit"]
+                self.assertEqual(shortcut["confirmed"], case in ("normal", "wrong_status"))
+                self.assertEqual(shortcut["sent"], case in ("normal", "timeout", "forced", "wrong_status",
+                                                            "unknown_notice"))
+                self.assertEqual(key.called, shortcut["sent"] or case == "lost_focus")
+                self.assertEqual(recovery.called, case not in ("normal", "wrong_status", "automatic"))
+                self.assertEqual("remaining_window" in shortcut, case == "unknown_notice")
+                action.assert_not_called()
+
     def test_changed_handle_prevents_termination(self):
         plan = lp.make_plan(self.req)
         fake = Mock(pid=55, _handle=121)
