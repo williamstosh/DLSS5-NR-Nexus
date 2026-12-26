@@ -2,7 +2,7 @@
 
 [English](#english) · [简体中文](#简体中文) · [Wiki Home](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki)
 
-**Version: v2.2.0.** Experimental features and hardware still needing community verification are marked in the relevant sections. [Previous v2.1.0 manual](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.1.0/docs/USER_GUIDE.md).
+**Stable version v2.2.0.** [Bridge and fullscreen modes](#en-bridge-preview) are an unreleased v2.3.0-dev.1 preview. Experimental features and hardware still needing community verification are marked in the relevant sections. [Previous v2.1.0 manual](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.1.0/docs/USER_GUIDE.md).
 
 ## English
 
@@ -61,6 +61,65 @@ RHI 2.9.7.2 or later uses the full package for a cold install and reuses matchin
 ![Built-in update checks and downloads](images/ui/updates.webp)
 
 *Example interface from 0.7.0-dev.1. The remote version, folders and release notes are demonstration data. The current download folder and the completed file's folder can be opened separately.*
+
+<a id="en-bridge-preview"></a>
+#### Bridge and fullscreen modes · v2.3.0-dev.1 preview (unreleased)
+
+Keep the standard install above for 64-bit DX11, DX12 and Vulkan. The separate Bridge kit targets **32- and 64-bit DX9/9Ex, DX10/10.1 and OpenGL (WGL)** plus **32-bit DX11, DX12 and Vulkan** on 64-bit Windows. The DX11 Bridge in v2.2.0 still runs inside the game.
+
+A small add-on starts the 64-bit Carrier automatically on the same GPU. The game EXE stays unchanged. Carrier receives the final image at Present, including any HUD already drawn. Bridge estimates motion with optical flow and uses a flat depth plane by default. It has no game motion vectors, separate HUD or access to earlier rendering stages.
+
+| Goal | Bridge settings |
+| --- | --- |
+| NR | Select **Present** and **Optional** depth and motion. **Required** waits for game data that this route does not receive. |
+| DLSS SR at Present | Choose a game resolution smaller than the output window in **both** dimensions. Enable optical flow estimation and **Unified DLSS SR**. Turn off VSR and DLAA. Check the actual sizes and order in **DLSS SR at Present**. The game’s own upscaler stays in place. |
+| Change NR order | **NR passes before DLSS SR** and **NR passes before VSR** share one setting. With two Present passes, **0** runs both after upscaling, **1** runs one on each side and **2** runs both first. |
+| Frame generation | Choose **Nexus FG** input. Enable optical flow estimation for motion-based models. VFG and Frayxel-FG also support color-only input. |
+
+**Game depth for DX10 and DX11 SR (experimental).** Close the game. In the game’s `ReShade.ini`, under `[NR-Nexus-Bridge]`, set `SourceDepthDX10=1` for DX10/10.1 or `SourceDepthDX11=1` for DX11. Enable **DLSS SR at Present** and choose a larger output resolution. Check the depth source there. **Game depth** means SR used a matching D24 image from the current frame. If the image is missing or ambiguous, SR uses a plane. Motion remains estimated.
+
+DX10 needs a shared device context and depth that survives until Present. On feature level 10.1 or higher, it can also use 2×, 4× or 8× MSAA at quality level 0. DX11 supports single-sample depth and can retain it before a clear. Both paths use extra VRAM. Mode `1` prefers 16-bit depth and can fall back to 32-bit. Use `2` for 32-bit only, or `0` (default) to turn off the transfer. This affects SR only.
+
+**RHI preview.** Use a Bridge-capable RHI build and a Nexus version with a matching Bridge package. Verify the game EXE, API and bitness. Install, update or remove **Neural Rendering → NR Nexus** on that game card. Skip the separate ReShade install. Under **Display**, **DPI awareness** applies only to direct EXE launches through RHI. For DX9, try **D3D9Ex acceleration** for resource sharing. Turn it off if rendering breaks.
+
+**Manual preview.** Close the game and Carrier, back up existing files and extract the same build's **Full** and **Bridge-Nexus** ZIPs together outside the game folder. Core alone lacks the runtimes. Open PowerShell 7.1+ there. Enter the full path to the actual game EXE.
+
+```powershell
+$game = Read-Host "Game EXE"
+./Bridge/Manage.ps1 Inspect $game
+./Bridge/Manage.ps1 Install $game -Api D3D9 -WhatIf
+```
+
+`Inspect` checks bitness and suggests renderers from file dependencies. A game can choose a different renderer at launch. Choose `D3D9`, `D3D10` (including DX10.1), `D3D11`, `D3D12`, `OpenGL` or `Vulkan` to match it. Check the proposed files and `hostSource`, then repeat without `-WhatIf`.
+
+<a id="en-source-renderers"></a>
+**Source engine games.** Choose the renderer you launch. Portal 2 offers native DX9 and a built-in Vulkan option. To switch a manual Bridge install, close the game and Carrier and use `Update` in place of `Install` with the new `-Api`. Select the same renderer in the game or its launch options.
+
+| Renderer | What to check | Install option and launch |
+| --- | --- | --- |
+| Native DX9 | `Inspect` finds `shaderapidx9.dll` using `d3d9.dll` and proposes `d3d9.dll` beside the renderer. | Use `-Api D3D9`. Launch normally without `-vulkan`. |
+| Native DX11 | `Inspect` checks `shaderapidx11.dll` or `rendersystemdx11.dll` and proposes `dxgi.dll` or `d3d11.dll` based on its imports. | Use `-Api D3D11` for a 32-bit game. Prefer the standard installation for 64-bit DX11. |
+| Built-in Vulkan | Run `./Bridge/Manage.ps1 Inspect $game -Api Vulkan`. For the verified `shaderapivk.dll` and `dxvk_d3d9.dll` pair, `builtInDxvk` is `True`. | Use `-Api Vulkan` without converter options. If the game needs `-vulkan`, run `./Bridge/Manage.ps1 LaunchVulkan $game -GameArguments '-vulkan'`. |
+
+If `Inspect` lists an unresolved renderer, choose `-Api` after checking which renderer the game uses. A module name alone cannot locate the proxy. If `bridgeDisabled` is `True`, installation and updates keep your setting. To use Bridge again, set `Enabled=1` under `[NR-Nexus-Bridge]` in the game's `ReShade.ini` before launching.
+
+**Vulkan and DXVK.** For every manual Bridge Vulkan launch, run `./Bridge/Manage.ps1 LaunchVulkan $game` without elevation. Add the game's renderer option only if needed. RHI users can launch the EXE directly from RHI. The private layers apply to that launch only. Store shortcuts may skip them.
+
+**Separately installed converters.** Specify all three options, e.g. `-LegacyApi dx8 -Adapter DXVK -Api Vulkan`. DX8 via DXVK requires matching `d3d8.dll` and `d3d9.dll`. Other routes include DX8 via d3d8to9 and DirectDraw or Glide via dgVoodoo. Uninstall Bridge before changing converters.
+
+**Fullscreen mode** in Nexus **Quality** or RHI **Display** offers **Follow the game** (default) and **Force borderless fullscreen** on the current display. Manual `Install` and `Update` accept `-FullscreenMode Follow` or `-FullscreenMode Borderless`. Set resolution and refresh rate separately. Back up the game's `ReShade.ini` for fullscreen mode and `NR-Nexus-Carrier/ReShade.ini` for processing settings.
+
+**Keep the game’s lower resolution (experimental).** If forcing borderless makes a DX10, DX11 or DX12 Bridge game switch to desktop resolution, close it and set `SourcePreserveSize=1` under `[NR-Nexus-Bridge]` in the game’s `ReShade.ini`. Select a smaller resolution with the same aspect ratio. Bridge keeps the game’s chosen size when it fills the display. It repeats this after a resolution change only when the new window and render sizes match on the same display. If menus or mouse clicks no longer line up, restore `0` (default) and restart.
+
+**Change Bridge settings while playing.** With the game in front, press **Ctrl+Shift+Home** to focus the Carrier and open its ReShade menu. If Windows keeps focus on the game, click the picture within two seconds. Use **Home** (default) only if you need to reopen the menu. Press **Ctrl+Shift+Home** again to return control to the game.
+
+**Carrier queue limit (frames)** is on the **Quality** page. Start with **1** (default) for lower latency. Try **2** if V-Sync drops the displayed rate to half the refresh rate under load. This can add a frame of delay and increase GPU power use. You can switch while playing. The limit applies to the Carrier's application swap chain. The game and frame generation may have their own queues.
+
+Bridge looks for matching renderer modules beside the EXE, in `bin` and, for 64-bit games, in `bin/win64`. The installer sets `[INSTALL] BasePath` to `..` or `../..` for nested proxies so the configuration stays beside the EXE. For Source DX9 and built-in DXVK it adds `nexus-wgl32.dll` or `nexus-wgl64.dll` to `[ADDON] LoadFromDllMain` to handle early display changes. Keep this entry even in Follow mode.
+
+**ReShade builds.** The installer reuses a matching official ReShade 6.9.1 full Add-on DLL already at the proxy path and leaves it in place on uninstall. RHI also checks its cache. To supply official prebuilt files for manual `Install` or `Update`, add `-OfficialSetupPath` with the full path to [the official full Add-on setup](https://reshade.me/) (`ReShade_Setup_6.9.1_Addon.exe`). The script verifies the file's hash and extracts it without running it. Alternatively, use `-OfficialInputDirectory` with both ReShade32 and ReShade64 DLL/JSON pairs. The bundled fallback displays `UNOFFICIAL` because it is built separately from unmodified ReShade source. Nexus supplies Bridge in separate files. Keep older custom Bridge DLLs out of this installation.
+
+**Update and recovery.** Close the game and Carrier. Run `./Bridge/Manage.ps1 Update $game` from a new matching Full + Bridge folder. Replace `Update` with `Uninstall` to remove managed files or `Recover` after an interrupted transaction. If the script flags a custom `AddonPath`, conflicting proxy or duplicate renderer files, check the reported paths and resolve conflicts with the original installer. Keep game DLLs intact. Uninstall with the original manager before switching installers.
 
 <a id="en-start"></a>
 ### Quick start
@@ -224,7 +283,9 @@ Choose a location for your goal: **Upscaled**, after DLSS upscaling, is useful f
 
 Use **Frame generation** as its own tab. It separates saved settings from the engine actually attached to this window. Changing the attached engine, or enabling frame generation for a window that was created without it, requires a game restart. The warning stays on the relevant control until the setting is reverted or the new window adopts it. If a game or OptiScaler already owns presentation, **Provide inputs to external FG** controls only Nexus’s contribution on a supported route. **External frame input submitted** confirms the handoff, while the external generator’s use of the input and actual display remain unconfirmed.
 
-**NVIDIA driver settings.** The frame generation tab changes the current game’s NVIDIA profile. Executables sharing that profile share these changes. **Driver G-SYNC** allows or disables G-SYNC for the game. Enable it on the display first. **Driver V-Sync** offers Global, App controlled, Force off, Force on and Fast Sync. For other engines, **Driver FPS limit** sets the per-game cap.
+**NVIDIA driver settings.** For in-process installations the frame generation tab changes the current game’s NVIDIA profile. Executables sharing that profile share these changes. **Driver G-SYNC** allows or disables G-SYNC for the game. Enable it on the display first. **Driver V-Sync** offers Global, App controlled, Force off, Force on and Fast Sync. For other engines, **Driver FPS limit** sets the per-game cap.
+
+With **Bridge**, choose **Game PID** for the original game or **Display PID** for the Carrier under **Driver profile**. Each V-Sync or FPS limit change applies to all instances of that executable path after restart. **Global** restores inheritance. Shared or ambiguous profiles are read-only. **VRR policy** reports the driver's mode, override, request and state values. Check actual VRR on the display. Reflex controls apply to Streamline output. Automatic driver limit takeover is reserved for in-process installations.
 
 **Automatic V-Sync**. With **NVIDIA Streamline** output, **Driver V-Sync** shows **On by default** for the driver’s **App controlled** setting. When Streamline supports V-Sync, Nexus enables it even if it’s off in the game. Choose **Force off** and restart the game to disable it. Driver overrides take priority. Opening this page leaves the profile unchanged.
 
@@ -478,7 +539,7 @@ Read NR status, reasons, dimensions, GPU cost and reporting here. Address status
 - It accepts no gameplay mouse/keyboard input. Press **Home** to open ReShade, then move, resize or lock position/size. Dragging saves a custom position.
 - **Compact/Details** show NR state, GPU cost, FPS and FG status; Details adds pass costs and issues. **Minimal** shows running status and the three metric groups, without the execution chain; it is the default for fresh installs and monitor/default resets. Existing mode preferences are retained. Use F8 or the Minimal button to change modes; Trends remains an independent option. Changing the view or trends fits content once. Manual resizing retains your size preference; **Fit to content** recalculates it on demand. The pass chain shows stage, configured model and actual size. Each view can show optional **Trends** for the last **10/30/60 seconds**; select FPS, frame interval (ms), NR GPU or individual pass GPU curves. Independently toggle 1% LOW on the FPS chart and PCL on the frame-interval chart.
 - Changing hook point, pass count, model or working ratio starts a new trend segment while retaining earlier valid history. Gaps remain empty and old GPU samples are never presented as current for the new configuration.
-- Hover over FPS to see its source. FPS and its trend prioritize attributable display measurements; when unavailable, the monitor identifies the game or submitted-frame source. GPU curves use completed timing samples in **50 ms** buckets that preserve peaks and leave missing data empty.
+- Hover over FPS to check the source and, with Bridge, the game and display PIDs. **OS FPS** includes frames with only an operating system timestamp. **Hardware-timed FPS** uses frames with hardware display timestamps and excludes repeats. A difference between these rates can be significant with tearing. When display timing is unavailable, the monitor identifies game or submitted frames. GPU curves use completed samples in **50 ms** buckets that preserve peaks and leave missing data empty.
 - **Compact metrics.** The settings status bar and performance HUD use adaptive widths and theme-coordinated numeric colors. They share three groups: FPS / 1% low / base FPS; PCL / NR GPU time / DFT; FG multiplier / active algorithm / active pacing method. Game-native **DLSS-G** or **FSR 3.0** is identified separately from Nexus frame generation, even when Nexus frame generation is off. FSR 3.1 and native XeSS-FG identification await real-game validation. If displayed base and generated frames cannot be distinguished, the multiplier and base FPS stay blank. DFT means the 95th-percentile displayed frame time: 95% of displayed intervals are at or below it, not an instantaneous or average value. Hover over FG for requested, submitted or window-average multipliers when no output group has been confirmed. Conflicting driver-submission and SDK-presented counts remain separately identified there. Hover over FPS for its source; submitted FPS is distinct from measured display FPS. Missing measurements show a dash. 1% low requires at least 100 measured intervals. PCL combines average input sampling delay and simulation-to-OS-display time across attributable frames, including generated ones; NR measures GPU work only.
 - NR Nexus includes the [open-source monitor collector](https://github.com/williamstosh/DLSS5-NR-Nexus/tree/v2.1.0/tools/presentmon), `NR-Nexus/monitor/nexus-presentmon.exe`. It runs only when the monitor requests it; no separate installation or service is needed. If it is missing, quarantined, or denied ETW access, FPS falls back to game/submitted FPS; 1% low, base FPS, PCL and displayed frame time show `—`. NR GPU time, rendering, DLSS super resolution and frame generation remain functional. Check **Diagnostics** for any PresentMon error code (5 means access denied). Keep the complete NR-Nexus directory when updating. If a file is missing, reinstall through RHI or [official Releases](https://github.com/williamstosh/DLSS5-NR-Nexus/releases) and check your security software's quarantine. Do not disable protection.
 - **Optional file verification:** Normal installations through RHI or official GitHub Releases require no additional checks or tools. If your security software flags the collector, or you want to verify a copy obtained elsewhere, use [NanaZip from Microsoft Store](https://www.microsoft.com/store/apps/9N8G7TSCL18R) or [7-Zip from its official site](https://www.7-zip.org/). Right-click the EXE and choose SHA-256 in the checksum/CRC SHA menu (Windows 11 may require Show more options). Compare the result with the matching version's official release manifest. For [v2.1.0](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.1.0), the [manifest](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v2.1.0/RHI-Nexus-v2.1.0-manifest.json) gives SHA-256 `083ddc5252cecfe8991a221cd44641fc4918b355ea1b868145b04e5a8ddb314e`. Matching means this EXE is identical to the official release, not that every file in a third-party package is trusted. [VirusTotal report](https://www.virustotal.com/gui/file/083ddc5252cecfe8991a221cd44641fc4918b355ea1b868145b04e5a8ddb314e): 1/70 vendors flagged it on 2026-12-25 (SecureAge; Microsoft Defender did not detect it). If your security software flags the verified file, report its detection to the project.
@@ -994,7 +1055,7 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 [玩家 Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki) 是现行在线手册。本文件是其版本化发布来源。
 
-**版本：v2.2.0。** 实验性能力及待社区实机验证的硬件在相应章节标注。[v2.1.0 原版手册](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.1.0/docs/USER_GUIDE.md)。
+**正式版 v2.2.0。** [Bridge 与全屏模式](#zh-bridge-preview)属于尚未发布的 v2.3.0-dev.1 预览版。实验性能力及待社区实机验证的硬件在相应章节标注。[v2.1.0 原版手册](https://github.com/williamstosh/DLSS5-NR-Nexus/blob/v2.1.0/docs/USER_GUIDE.md)。
 
 从安装、选方案和比较画面开始，再按需组合最多四层 NR、独立尺寸和结果编辑。**实验性**表示有特殊条件的试用路径，**暂不支持**表示不可用组合。[最新正式版下载及版本说明](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest)
 
@@ -1049,6 +1110,65 @@ RHI 2.9.7.2 或更新版本冷安装使用完整包，后续更新可复用匹�
 ![内置更新检查与下载](images/ui/updates-zh.webp)
 
 *0.7.0-dev.1 开发界面示例；远端版本、目录和发布说明为演示内容。下载目录与已完成文件的保存位置可分别打开。*
+
+<a id="zh-bridge-preview"></a>
+#### Bridge 与全屏模式 · v2.3.0-dev.1 预览（未发布）
+
+64 位 DX11、DX12 和 Vulkan 游戏继续按上面的常规方式安装。独立 Bridge 包面向 64 位 Windows 上的 **32／64 位 DX9／9Ex、DX10／10.1、OpenGL（WGL）游戏**，以及 **32 位 DX11、DX12、Vulkan 游戏**。v2.2.0 原有的 DX11 Bridge 仍在游戏进程内运行。
+
+轻量插件会自动启动使用同一块显卡的独立 64 位进程（Carrier），游戏 EXE 保持不变。Carrier 接收 Present 时的完整画面，包括已绘制的 HUD。Bridge 用光流估算运动，默认使用固定深度平面。此路径拿不到游戏的运动矢量或单独的 HUD 图层，也无法介入更早的画面处理阶段。
+
+| 目的 | Bridge 设置 |
+| --- | --- |
+| NR | 选择 **Present**，将深度和运动设为**可选**。选**必需**时会等待此路径拿不到的游戏数据。 |
+| Present 阶段的 DLSS 超分 | 将游戏分辨率的**宽和高**都设为小于输出窗口。开启光流估算和**统一 DLSS 超分**，关闭 VSR 和 DLAA。在 **Present 阶段的 DLSS 超分**查看实际尺寸和处理顺序。游戏自己的超分仍保持原样。 |
+| 调整 NR 顺序 | **DLSS 超分前的 NR 次数**和 **VSR 前的 NR 次数**共用同一设置。使用两次 Present NR 时，选 **0** 在超分后执行两次，选 **1** 在超分前后各执行一次，选 **2** 在超分前执行两次。 |
+| 补帧 | 输入选择 **Nexus 补帧**。依赖运动矢量的模型需要开启光流估算。VFG 和 Frayxel-FG 也支持仅用颜色帧。 |
+
+**DX10 和 DX11 超分使用游戏深度（实验性）。** 退出游戏，打开游戏目录的 `ReShade.ini`。在 `[NR-Nexus-Bridge]` 下，DX10/10.1 游戏设置 `SourceDepthDX10=1`，DX11 游戏设置 `SourceDepthDX11=1`。启用 **Present 阶段的 DLSS 超分**，选择更大的输出分辨率，并在该处查看深度来源。显示**游戏深度**时，SR 使用了与当前帧匹配的 D24 深度图。缺失或来源不明确时自动退回平面。运动仍由光流估算。
+
+DX10 需要可共用的设备上下文，且深度须保留到 Present。功能级别 10.1 及以上还可读取质量级别为 0 的 2×、4× 或 8× MSAA 深度。DX11 支持单采样深度，可在游戏清除前保留。两条路径都会额外占用显存。设为 `1` 优先传输 16 位深度，必要时改用 32 位。设为 `2` 仅用 32 位，设为 `0`（默认）关闭传输。该设置仅影响 SR。
+
+**RHI 预览版。** 使用支持 Bridge 的 RHI 构建和带有配套 Bridge 包的 Nexus 版本。核对游戏实际 EXE、API 和位数，在同一游戏卡片的**神经渲染 → NR Nexus** 安装、更新或卸载，无需另装 ReShade。**显示**下的 **DPI awareness**（DPI 感知）仅在 RHI 直接启动该 EXE 时生效。DX9 游戏可尝试开启 **D3D9Ex acceleration**（D3D9Ex 加速）来共享资源，画面异常时关闭。
+
+**手动预览版。** 退出游戏和 Carrier，备份现有文件。将同一构建的 **Full** 和 **Bridge-Nexus** 两个 ZIP 解压到游戏目录外的同一文件夹。仅有 Core 包会缺少运行库。在该文件夹打开 PowerShell 7.1 或更高版本，按提示输入实际游戏 EXE 的完整路径。
+
+```powershell
+$game = Read-Host "Game EXE"
+./Bridge/Manage.ps1 Inspect $game
+./Bridge/Manage.ps1 Install $game -Api D3D9 -WhatIf
+```
+
+`Inspect` 会检查位数，并根据文件依赖提示可能的渲染方式。游戏启动时可能选择另一种方式。按实际情况指定 `D3D9`、`D3D10`（含 DX10.1）、`D3D11`、`D3D12`、`OpenGL` 或 `Vulkan`。核对预览中的文件及 ReShade 来源（`hostSource`）后，去掉 `-WhatIf` 再执行。
+
+<a id="zh-source-renderers"></a>
+**Source 引擎游戏。** 按实际启动的渲染方式选择。例如《传送门 2》可选原生 DX9 或内置 Vulkan。手动安装 Bridge 后如需切换，退出游戏和 Carrier，把 `Install` 换成 `Update` 并指定新的 `-Api`，同时在游戏或启动参数中选择对应的渲染方式。
+
+| 渲染方式 | 如何识别 | 安装参数与启动方式 |
+| --- | --- | --- |
+| 原生 DX9 | `Inspect` 识别到使用 `d3d9.dll` 的 `shaderapidx9.dll`，建议将 `d3d9.dll` 放在渲染器旁。 | 指定 `-Api D3D9`，正常启动游戏，去掉 `-vulkan`。 |
+| 原生 DX11 | `Inspect` 根据 `shaderapidx11.dll` 或 `rendersystemdx11.dll` 实际导入的库，推荐 `dxgi.dll` 或 `d3d11.dll`。 | 32 位游戏指定 `-Api D3D11`。64 位 DX11 优先使用常规安装方式。 |
+| 游戏内置 Vulkan | 运行 `./Bridge/Manage.ps1 Inspect $game -Api Vulkan`。若 `shaderapivk.dll` 和 `dxvk_d3d9.dll` 通过配对检查，`builtInDxvk` 会显示 `True`。 | 指定 `-Api Vulkan`，无需另加转换层参数。游戏需要 `-vulkan` 时，运行 `./Bridge/Manage.ps1 LaunchVulkan $game -GameArguments '-vulkan'`。 |
+
+如果 `Inspect` 列出无法确认的渲染模块，请核对游戏实际使用的渲染方式，再指定 `-Api`。仅凭模块文件名无法确定代理位置。`bridgeDisabled` 为 `True` 时，安装和更新都会保留停用设置。如需重新使用 Bridge，请在启动前将游戏 `ReShade.ini` 中 `[NR-Nexus-Bridge]` 下的 `Enabled` 改为 `1`。
+
+**Vulkan 和 DXVK。** 手动安装 Bridge 后，每次使用 Vulkan 都以普通权限运行 `./Bridge/Manage.ps1 LaunchVulkan $game`，按需追加游戏支持的渲染参数。RHI 用户可从 RHI 直接启动游戏 EXE。专用层仅对本次启动生效，通过商店快捷方式启动可能无法加载。
+
+**另行安装的转换层。** 同时指定原 API、转换层和输出，例如 `-LegacyApi dx8 -Adapter DXVK -Api Vulkan`。DX8 经 DXVK 转换需要同版同位数的 `d3d8.dll` 和 `d3d9.dll`。其他路线包括 DX8 经 d3d8to9、DirectDraw 或 Glide 经 dgVoodoo。更换转换层前先卸载 Bridge。
+
+**全屏模式**位于 Nexus **画质**或 RHI **显示**中，可选**跟随游戏**（默认）或在当前显示器上**强制无边框全屏**。手动 `Install` 和 `Update` 支持 `-FullscreenMode Follow` 或 `-FullscreenMode Borderless`。分辨率和刷新率单独设置。游戏目录的 `ReShade.ini` 保存全屏模式，`NR-Nexus-Carrier/ReShade.ini` 保存画面处理设置，备份时请保留两份文件。
+
+**保留游戏的较低分辨率（实验性）。** 通过 Bridge 运行 DX10、DX11 或 DX12 游戏时，如果强制无边框会让游戏自动切到桌面分辨率，请退出游戏，在游戏目录 `ReShade.ini` 的 `[NR-Nexus-Bridge]` 下设置 `SourcePreserveSize=1`，选择与桌面宽高比相同的较低分辨率。Bridge 铺满屏幕时保留游戏选择的尺寸。游戏切换分辨率后，只有在同一显示器上且新的窗口客户区和渲染尺寸相符时才会继续保留。如果菜单或鼠标点击位置偏移，请恢复为 `0`（默认）并重启游戏。
+
+**游戏中调整 Bridge 设置。** 游戏位于前台时，按 **Ctrl+Shift+Home** 将键鼠焦点切到 Carrier 并打开它的 ReShade 菜单。如果焦点仍在游戏，请在两秒内单击画面。需要重新打开菜单时可按 **Home**（默认键）。再按 **Ctrl+Shift+Home** 即可继续操作游戏。
+
+**Carrier 排队上限（帧）**位于**画质**页。优先用默认的 **1** 降低延迟。开启垂直同步后，如果高负载下的实显帧率降到刷新率的一半，可试用 **2**。这样可能多出一帧延迟并增加显卡功耗。可在游戏中直接切换。此项控制 Carrier 的应用交换链，游戏和补帧后端还有各自的队列。
+
+Bridge 会在 EXE 旁、`bin` 和 64 位游戏的 `bin/win64` 中查找同位数渲染模块。代理位于子目录时，脚本会把 `[INSTALL] BasePath` 设为 `..` 或 `../..`，将配置保留在 EXE 旁。对于 Source 的 DX9 和内置 DXVK，脚本会按位数将 `nexus-wgl32.dll` 或 `nexus-wgl64.dll` 加入 `[ADDON] LoadFromDllMain`，以处理游戏早期的显示模式切换。选择“跟随游戏”时也请保留该条目。
+
+**ReShade 版本。** 如果代理位置已有匹配的官方 ReShade 6.9.1 完整 Add-on 版 DLL，脚本会复用它并在卸载时保留。RHI 还会检查自身缓存。手动 `Install` 或 `Update` 时，可用 `-OfficialSetupPath` 指定[官方完整 Add-on 安装器](https://reshade.me/)（`ReShade_Setup_6.9.1_Addon.exe`）的完整路径。脚本核对哈希后直接提取文件，不运行安装器。也可改用 `-OfficialInputDirectory` 指定包含 ReShade32、ReShade64 两套 DLL 和 JSON 的目录。随包备用版由项目自行编译，使用未修改的 ReShade 源码，显示 `UNOFFICIAL`。Bridge 功能由独立的 Nexus 文件提供，请勿混用旧版 Bridge 定制 DLL。
+
+**更新与恢复。** 退出游戏和 Carrier，在新的配套 Full + Bridge 文件夹运行 `./Bridge/Manage.ps1 Update $game`。将 `Update` 换成 `Uninstall` 可移除受管文件，安装事务意外中断后换成 `Recover` 恢复。遇到自定义 `AddonPath`、代理冲突或重复的渲染器文件时，先核对提示中的路径，用原安装工具处理冲突，保留游戏自带 DLL。更换安装方式前先用原工具卸载。
 
 <a id="zh-start"></a>
 ### 快速上手
@@ -1212,7 +1332,9 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 使用独立**补帧**页签，分开显示已保存的设置与当前窗口实际接入的引擎。更换引擎，或窗口创建时未装配补帧而现在开启，需要重启游戏。对应控件会持续提示，改回当前值或新窗口采用设置后才撤下。若游戏或 OptiScaler 已经负责出画，**向外部补帧提供输入**只控制 Nexus 在可用路径上的供帧。**已向外部补帧提交输入**表示 Nexus 已经提交，外部补帧方是否使用、生成画面是否实际显示仍未确认。
 
-**NVIDIA 驱动设置。** 补帧页修改当前游戏的 NVIDIA 配置，共用此配置的程序也会受影响。**驱动 G-SYNC** 可允许或禁止游戏使用 G-SYNC，请先在显示器上启用该功能。**驱动垂直同步**可选继承全局、由应用程序控制、强制关闭、强制开启或快速同步。其他引擎可用**驱动帧率限制**设置当前游戏的上限。
+**NVIDIA 驱动设置。** 进程内安装时，补帧页修改当前游戏的 NVIDIA 配置，共用此配置的程序也会受影响。**驱动 G-SYNC** 可允许或禁止游戏使用 G-SYNC，请先在显示器上启用该功能。**驱动垂直同步**可选继承全局、由应用程序控制、强制关闭、强制开启或快速同步。其他引擎可用**驱动帧率限制**设置当前游戏的上限。
+
+使用 **Bridge** 时，在**驱动配置**中选择**游戏进程 PID** 修改原游戏，或选择**送显进程 PID** 修改 Carrier。垂直同步和帧率限制在重启后生效，适用于同一可执行文件路径的所有实例。选**继承全局**可恢复继承。共用配置或归属不明确时只读。**VRR 策略**依次显示驱动的模式、覆盖、请求和状态值，实际 VRR 请在显示器上核对。Reflex 控制作用于 Streamline 输出，只有进程内安装才会自动接管驱动限帧。
 
 **自动垂直同步**。使用 **NVIDIA Streamline** 输出时，驱动的**由应用程序控制**在**驱动垂直同步**中显示为**默认开启**。只要 Streamline 支持，游戏内关掉垂直同步后 Nexus 也会请求开启。要关闭，请选**强制关闭**并重启游戏。驱动强制设置优先。仅打开此页面不会改写驱动配置。
 
@@ -1465,7 +1587,7 @@ DX11／DX12 支持跨 Render／Upscaled 阶段独立尺寸，以及同一 Render
 - **F8** 循环切换监视器视图，可改绑或取消。顺序为精简、详细、精简＋趋势、详细＋趋势、最简。F8 与宿主快捷键冲突时会提示，不会屏蔽游戏或 Steam 输入。
 - 游戏中不接收鼠标或键盘输入；按 **Home** 打开 ReShade 主菜单后可拖动、缩放、锁定位置与尺寸。拖动后记忆自定义位置。
 - **精简／详细（Compact／Details）**显示 NR 状态、GPU 开销、帧率和 FG 状态；详细视图增加逐层开销与异常。**最简**只保留运行状态和三组指标，隐藏执行链；新装及恢复监视器／高级／全部默认时默认最简，已有模式保留。按 F8 或「最简」按钮切换，趋势仍可单独开启。切换视图或趋势时自动适应一次，手动缩放后保留尺寸偏好；也可主动点击**适应内容**。逐层链显示渲染、超分后、呈现等位置、模型配置和实际尺寸。视图均可选开**趋势（Trends）**，查看最近 **10／30／60 秒**，并选择帧率、帧间隔（ms）、NR GPU 或各 Pass GPU 曲线。还可分别开启 1% LOW 与 PCL：前者与帧率同图，后者与帧间隔同图。
-- 悬停帧率可查看数据来源。帧率与趋势优先采用可归属的实显数据；缺少实显测量时标注游戏或提交帧率来源。GPU 曲线使用已完成的计时样本，以 **50 ms** 分桶并保留峰值，缺测时留空。
+- 悬停帧率可查看数据来源，使用 Bridge 时还可核对游戏和送显进程 PID。**系统帧率**包括仅有操作系统时间戳的帧，**硬件计时帧率**使用硬件显示时间戳并排除重复帧。允许撕裂时两者可能相差很大。缺少显示计时数据时标注游戏或提交帧率来源。GPU 曲线使用已完成的计时样本，以 **50 ms** 分桶并保留峰值，缺测时留空。
 - **紧凑指标。** 设置页顶部状态栏和性能监视器按容器宽度自适应，数字颜色与当前主题协调。三组为：帧率／1% LOW／基础帧，PCL／NR GPU 耗时／帧间隔（DFT），补帧倍率／当前生效算法／当前送显方式。即使关闭 Nexus 补帧，游戏自身运行的 DLSS-G 或 FSR 3.0 仍分别显示为「原生 DLSS-G」或「原生 FSR 3.0」，便于区别 Nexus 补帧。原生 FSR 3.1 和 XeSS-FG 识别待实机验证；无法区分实显基础帧和生成帧时，倍率与基础帧留空。95% 的实显帧间隔不超过此值（P95），并非瞬时或平均帧时。倍率尚无帧组确认时，悬停补帧可查看请求值、提交倍率或窗口平均值；驱动提交和 SDK 的呈现计数冲突时，也在这里分别标明；悬停帧率可查看实显或提交来源。缺少有效样本显示「—」；1% LOW 至少需要 100 个有效间隔。PCL 合并平均输入采样延迟和模拟开始至系统显示的时长，包括可归属的生成帧；NR 仅指 GPU 工作耗时。
 - NR Nexus 随包提供[开源监视器采集器](https://github.com/williamstosh/DLSS5-NR-Nexus/tree/v2.1.0/tools/presentmon) `NR-Nexus/monitor/nexus-presentmon.exe`，只在监视器请求时运行，无需单独安装或常驻服务。如果文件缺失、被隔离或 ETW 权限不足，帧率回退为游戏／提交帧率，1% LOW、基础帧、PCL、帧间隔显示 `—`。NR GPU 耗时、神经渲染、DLSS 超分和补帧仍可正常工作。可以在**诊断**中查看 PresentMon 错误码（5 表示拒绝访问）。更新时请保留完整 NR-Nexus 目录。文件缺失时，请通过 RHI 或 [GitHub 官方发布页](https://github.com/williamstosh/DLSS5-NR-Nexus/releases) 重新安装，并检查安全软件的隔离记录。无需关闭安全软件。
 - **可选文件核验：** 通过 RHI 或 GitHub 官方发布页正常安装的玩家，无需额外核验或安装其他工具。只有安全软件报警，或希望核验其他渠道获取的文件时，才需要使用[微软商店官方 NanaZip](https://www.microsoft.com/store/apps/9N8G7TSCL18R) 或 [7-Zip 官网版](https://www.7-zip.org/)。右键 EXE，在校验和／CRC SHA 菜单中选择 SHA-256（Windows 11 可能需要先选择「显示更多选项」）。将结果与相应版本的官方发布清单比对。[v2.1.0](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.1.0) 的[官方清单](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/download/v2.1.0/RHI-Nexus-v2.1.0-manifest.json)中，该 EXE 的 SHA-256 为 `083ddc5252cecfe8991a221cd44641fc4918b355ea1b868145b04e5a8ddb314e`。一致即表示此 EXE 与正式版原件完全相同，不能据此判断第三方安装包中的其他文件。[VirusTotal 检测报告](https://www.virustotal.com/gui/file/083ddc5252cecfe8991a221cd44641fc4918b355ea1b868145b04e5a8ddb314e)：2026-12-25 为 1/70（SecureAge 标记，Microsoft Defender 未检出）。若安全软件对核验一致的文件报警，请向项目反馈检测结果。

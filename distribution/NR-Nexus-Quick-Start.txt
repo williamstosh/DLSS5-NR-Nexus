@@ -40,6 +40,12 @@ English
    F8   - monitor mode       F10 - show/hide monitor
    Existing user bindings are kept; check Advanced > Hotkeys & screenshots for your actual keys.
 
+Optional Bridge preview (v2.3.0-dev.1, unreleased)
+For DX9, DX10, OpenGL or 32-bit games, skip step 2. Extract the matching Full and
+Bridge-Nexus ZIPs into one folder outside the game. Open PowerShell 7.1+ there and run
+./Bridge/Manage.ps1 Inspect "full path to game EXE" before installing.
+For Source games, choose D3D9 for native DX9 or Vulkan for the game's -vulkan option.
+
 NVIDIA VFG, VSR and TrueHDR use proprietary NVIDIA components. Before using them,
 review and comply with the NVIDIA agreements in NR-Nexus/licenses/temporal/NVIDIA-VFG/.
 These components are not under the NR Nexus MIT license.
@@ -78,6 +84,12 @@ For detailed installation, updates, uninstall, settings and troubleshooting, ope
    F6   - 切换 NR           F7  - 切换补帧
    F8   - 切换监视器模式    F10 - 显示／隐藏监视器
    升级保留已有键位；实际绑定见高级 > 快捷键与截图。
+
+可选 Bridge 预览版（v2.3.0-dev.1，未发布）
+DX9、DX10、OpenGL 或 32 位游戏可跳过第 2 步，将配套的 Full 和 Bridge-Nexus 两个 ZIP
+解压到游戏目录外的同一文件夹。在该文件夹用 PowerShell 7.1 或更高版本运行
+./Bridge/Manage.ps1 Inspect "游戏 EXE 的完整路径"，核对结果后再安装。
+Source 游戏使用原生 DX9 时选 D3D9，使用游戏的 -vulkan 启动参数时选 Vulkan。
 
 NVIDIA VFG、VSR 和 TrueHDR 使用 NVIDIA 专有组件。使用前请阅读并遵守
 NR-Nexus/licenses/temporal/NVIDIA-VFG/ 中随附的 NVIDIA 许可条款；这些组件不适用 NR Nexus 的 MIT 许可。
