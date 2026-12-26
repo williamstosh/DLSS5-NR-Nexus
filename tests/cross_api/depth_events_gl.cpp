@@ -388,6 +388,19 @@ void CheckScope() {
   f.Reject("same-address swap chain rebuild");
 }
 
+void CheckHostHandles() {
+  // Official ReShade returns (uint64_t)_orig, not uintptr_t. The sign-extended
+  // x86 representation of a GDI HDC still names the same native handle.
+  const auto dc = reinterpret_cast<HDC>(uintptr_t{0xBF0129F9});
+  const auto rc = reinterpret_cast<HGLRC>(uintptr_t{0x10000});
+  Check(depth::NativeEquals(dc, 0x00000000BF0129F9ULL), "zero-extended native HDC");
+  Check(depth::NativeEquals(rc, 0x10000), "native WGL context");
+  Check(depth::NativeEquals(dc, 0xFFFFFFFFBF0129F9ULL) == (sizeof(uintptr_t) == 4),
+        "ReShade x86 sign extension, preserving x64 handle width");
+  Check(!depth::NativeEquals(dc, 0xFFFFFFFFBF0129F8ULL), "foreign native HDC");
+  Check(!depth::NativeEquals(rc, 0x20000), "foreign WGL context");
+}
+
 void CheckNative() {
   Fixture f;
   f.scope.thread = GetCurrentThreadId();
@@ -464,6 +477,7 @@ int main() {
   CheckStorage();
   CheckIdentity();
   CheckScope();
+  CheckHostHandles();
   CheckNative();
   std::printf("PASS case=depth-events-gl evidence=CPU+MOCK bits=%zu dev=%d\n", sizeof(void*) * 8,
 #if defined(NR_NEXUS_DEV_CONTROL)

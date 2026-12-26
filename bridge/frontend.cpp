@@ -525,7 +525,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
       case api::device_api::opengl: {
         name = "opengl";
         gl_dc = wglGetCurrentDC();
-        if (!gl_dc || (reinterpret_cast<uintptr_t>(gl_dc) != chain->get_native() && WindowFromDC(gl_dc) != window)) return;
+        if (!gl_dc || (!bridge::depth_gl::NativeEquals(gl_dc, chain->get_native()) && WindowFromDC(gl_dc) != window)) return;
         if (const auto* previous = sink.State()) previous_busy = previous->busy;
         const auto desc = chain->get_device()->get_resource_desc(buffer);
         bridge::depth_gl::ScopedIgnore ignore;

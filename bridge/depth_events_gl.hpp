@@ -38,6 +38,14 @@ class ScopedIgnore {
   static bool Active() noexcept { return current_ && current_ == wglGetCurrentContext(); }
 };
 
+// ReShade's OpenGL api_object_impl casts native pointer handles directly to
+// uint64_t. MSVC x86 sign-extends high-bit GDI handles; restore the native
+// pointer width before comparing either HGLRC or HDC.
+template <class Handle>
+bool NativeEquals(Handle current, uint64_t encoded) noexcept {
+  return current == reinterpret_cast<Handle>(static_cast<uintptr_t>(encoded));
+}
+
 namespace internal {
 inline constexpr GLenum DEFAULT_FRAMEBUFFER = 0x8218, DEPTH_STENCIL = 0x821A, RENDERBUFFER = 0x8D41;
 inline constexpr GLenum DEPTH_ATTACHMENT = 0x8D00;
@@ -600,8 +608,8 @@ inline Scope Identify(api::command_queue* queue, api::swapchain* chain) {
       || queue->get_device()->get_api() != api::device_api::opengl || !chain->get_back_buffer_count()) return {};
   const auto context = wglGetCurrentContext();
   const auto dc = wglGetCurrentDC();
-  if (!context || !dc || reinterpret_cast<uintptr_t>(context) != queue->get_native()
-      || reinterpret_cast<uintptr_t>(dc) != chain->get_native() || !chain->get_hwnd()
+  if (!context || !dc || !NativeEquals(context, queue->get_native())
+      || !NativeEquals(dc, chain->get_native()) || !chain->get_hwnd()
       || WindowFromDC(dc) != chain->get_hwnd()) return {};
   const auto desc = queue->get_device()->get_resource_desc(chain->get_current_back_buffer());
   return {queue, queue->get_immediate_command_list(), chain, context, dc, GetCurrentThreadId(),
