@@ -161,7 +161,9 @@
 | Unreal Tournament 348 Demo | `dx7` 或 `glide2` · dgVoodoo → DX11 | `-UnrealTournamentDemo` 与 `-RequireModule` 确认实际渲染器、场景及重建 |
 | Live for Speed 0.2F | `dx8` · dgVoodoo、d3d8to9 或 DXVK | `-AdapterOnly` 做单层对照。区分 9 与 `-UpgradeD3D9` 的传输方式，DXVK 分开保留冷启动和 `-DxvkCacheFrom` 复用结果 |
 
-当验证 DX8 经 d3d8to9 转为 DX9Ex 的真实深度时，可组合 `-UpgradeD3D9 -SourceDepthDX9 1`（2 为强制 R32F）以及 Carrier 的 `-CarrierReShadeIni` 中的 `NRUnifiedDLSSSR=1`、`NRPresentGuides=2`，配合 `-FullscreenMode Borderless`。`SourceDepthDX9` 只写入源端临时 INI；用 DEV 源日志 `NR-BRIDGE depth9` 与 Carrier 的 SR `depth=bridge_native` 实际执行记录分别验证。该组合的真实游戏深度消费仍待验收；转换层样本单独记账。
+当验证 DX8 经 d3d8to9 转为 DX9Ex 的真实深度时，可组合 `-UpgradeD3D9 -SourceDepthDX9 1`（2 为强制 R32F）以及 Carrier 的 `-CarrierReShadeIni` 中的 `NRUnifiedDLSSSR=1`、`NRPresentGuides=2`，配合 `-FullscreenMode Borderless`。`SourceDepthDX9` 只写入源端临时 INI；用 DEV 源日志 `NR-BRIDGE depth9` 与 Carrier 的 SR `depth=bridge_native` 实际执行记录分别验证。LFS 0.2F 已在这条转换路径实测由真 SR 消费游戏深度，转换层样本仍与直接 DX9 游戏分别记账。
+
+DEV 源端的 `NR-BRIDGE depth9_bound` 按清除事件记录首个拒绝条件（如 `depth_unsupported`、`color_not_backbuffer`、`extra_rt`）；同一帧可多次发生，不是帧数或成功使用深度的次数。`color_known=0` 表示在核验资源身份时已返回，没有额外查询颜色描述。
 
 传入 `-AdapterDirectory`、对应目标 `-Api` 及适用的 `-AdapterConfig`。开启处理时同时指定 `-CandidateDirectory` 和 `-ReShadeBridgeDirectory`。核对原始分辨率、实际源纹理、物理目标和已加载模块，避免把转换层或桌面缩放计为 Nexus 超分。
 
