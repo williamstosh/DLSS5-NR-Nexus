@@ -16,8 +16,12 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
+
+#include "depth_source_dx9.hpp"
 
 namespace renodx::addons::dlss5::bridge {
 
@@ -48,6 +52,11 @@ class Dx9Source {
     uint64_t recovery_eligible = 0;
     uint64_t recovery_flushes = 0;
     uint64_t recovery_ready = 0;
+    uint64_t depth_captured = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    uint64_t depth_pairs_forwarded = 0;
+    uint64_t depth_pairs_color_accepted = 0;
+#endif
     uint64_t readback_bytes = 0;
     int64_t readback_qpc = 0;
   };
@@ -59,6 +68,7 @@ class Dx9Source {
   Dx9Source& operator=(Dx9Source&&) = default;
 
   const Status& GetStatus() const { return status_; }
+  depth9::Converter& Depth() noexcept { return depth_; }
   void Reset() { *this = Dx9Source{}; }
 
   template <class Sink>
@@ -150,7 +160,24 @@ class Dx9Source {
     }
     if (latest == nullptr) return false;
     latest->owner = Slot::READING;
-    const bool accepted = sink->Submit11(context_.Get(), latest->color.Get(), latest->capture_qpc);
+    // The EVENT covers both images. A delayed completion may only consume
+    // its own plane, never a candidate from the current Present.
+    const auto submit = [&] {
+      if constexpr (requires { sink->Submit9(context_.Get(), latest->color.Get(), latest->capture_qpc, latest->depth); }) {
+        if (latest->depth.source_qpc == latest->capture_qpc && latest->plane.Owns(latest->depth)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+          ++status_.depth_pairs_forwarded;
+#endif
+          const bool submitted = sink->Submit9(context_.Get(), latest->color.Get(), latest->capture_qpc, latest->depth);
+#if defined(NR_NEXUS_DEV_CONTROL)
+          status_.depth_pairs_color_accepted += submitted;
+#endif
+          return submitted;
+        }
+      }
+      return sink->Submit11(context_.Get(), latest->color.Get(), latest->capture_qpc);
+    };
+    const bool accepted = submit();
     if (accepted) {
       if (latest->capture_qpc == current_qpc_) {
         ++status_.same_frame;
@@ -182,8 +209,8 @@ class Dx9Source {
   }
 
  public:
-  template <class Sink, bool FLUSH_AFTER_DELAY = true>
-  bool Present(IDirect3DSurface9* back_buffer, Sink* sink) {
+  template <class Sink, bool FLUSH_AFTER_DELAY = true, class Begin = std::nullptr_t, class Capture = std::nullptr_t>
+  bool Present(IDirect3DSurface9* back_buffer, Sink* sink, Begin begin_frame = nullptr, Capture capture_depth = nullptr) {
     if (back_buffer == nullptr || sink == nullptr) {
       status_.error = E_POINTER;
       return false;
@@ -250,6 +277,9 @@ class Dx9Source {
     }
 
     status_.error = S_OK;
+    if constexpr (!std::is_same_v<Begin, std::nullptr_t>) {
+      begin_frame(status_.path, capture.QuadPart);
+    }
     if (status_.path == Path::SHARED) {
       poll_until_ = 0;
       before_present_ = 0;
@@ -261,13 +291,23 @@ class Dx9Source {
       Slot* next = nullptr;
       for (auto& slot : slots_) {
         if (slot.owner == Slot::FREE) {
-          next = &slot;
-          break;
+          slot.depth = {};
+          slot.plane.ReleaseIfIdle();
+          if (!next) {
+            next = &slot;
+          }
         }
       }
       if (next != nullptr) {
         hr = device->StretchRect(back_buffer, nullptr, next->surface.Get(), nullptr, D3DTEXF_NONE);
         if (SUCCEEDED(hr)) {
+          if constexpr (!std::is_same_v<Capture, std::nullptr_t>) {
+            auto depth = capture_depth(device.Get(), relay_.Get(), next->plane);
+            if (next->plane.Owns(depth)) {
+              depth.source_qpc = capture.QuadPart;
+              next->depth = depth;
+            }
+          }
           hr = next->ready->Issue(D3DISSUE_END);
         }
         if (hr == D3DERR_INVALIDCALL || hr == D3DERR_NOTAVAILABLE) {
@@ -277,6 +317,9 @@ class Dx9Source {
           return submitted;
         }
         if (FAILED(hr)) return Fail(hr);
+        if (next->depth.texture) {
+          ++status_.depth_captured;
+        }
         next->capture_qpc = capture.QuadPart;
         next->owner = Slot::WRITING;
         if (previous_qpc != 0 && current_qpc_ >= resume_at_) {
@@ -418,6 +461,8 @@ class Dx9Source {
     Ptr<IDirect3DSurface9> surface;
     Ptr<IDirect3DQuery9> ready;
     Ptr<ID3D11Texture2D> color;
+    depth9::Plane plane;
+    depth9::Ready depth;
     Ptr<ID3D11Fence> consumed;
     uint64_t consumed_value = 0;
   };
@@ -503,6 +548,7 @@ class Dx9Source {
       }
       if (SUCCEEDED(hr)) {
         status_.path = Path::SHARED;
+        depth_ = depth9::Converter(desc_.Width, desc_.Height);
         LARGE_INTEGER frequency{};
         QueryPerformanceFrequency(&frequency);
         frequency_ = frequency.QuadPart;
@@ -515,6 +561,7 @@ class Dx9Source {
 
   HRESULT OpenReadback(IDirect3DDevice9* device, bool try_lockable) {
     slots_ = {};
+    depth_ = {};
     consumed_.Reset();
     converted_.Reset();
     readback_.Reset();
@@ -567,6 +614,7 @@ class Dx9Source {
   Ptr<ID3D11DeviceContext4> context_;
   Ptr<ID3D11Fence> consumed_;
   std::array<Slot, 2> slots_;
+  depth9::Converter depth_;
   int64_t retired_qpc_ = 0;
   int64_t frequency_ = 0;
   int64_t current_qpc_ = 0;

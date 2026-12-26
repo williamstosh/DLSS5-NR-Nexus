@@ -1,0 +1,526 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+
+#include <windows.h>
+#include <d3d9.h>
+#include <wrl/client.h>
+#include <reshade.hpp>
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+
+namespace renodx::addons::dlss5::bridge::depth9 {
+namespace api = reshade::api;
+using Microsoft::WRL::ComPtr;
+
+struct Candidate {
+  ComPtr<IDirect3DTexture9> texture;
+  uint64_t generation = 0;
+  bool reversed = false;
+  float min_depth = 0.f;
+  float max_depth = 1.f;
+  explicit operator bool() const noexcept { return texture && generation; }
+};
+
+inline bool enabled = false;
+
+enum class SelectionResult : uint8_t {
+  NO_SCOPE,
+  UNSUPPORTED_DEVICE,
+  UNARMED,
+  NO_CLEAR,
+  UNMATCHED_CLEAR,
+  CONFLICT,
+  NO_WRITE,
+  WRONG_THREAD,
+  SOURCE_CHANGED,
+  BORROW_FAILED,
+  BORROWED,
+  COUNT
+};
+
+namespace internal {
+constexpr auto INTZ = static_cast<D3DFORMAT>(MAKEFOURCC('I', 'N', 'T', 'Z'));
+
+struct Target {
+  uint64_t color = 0;
+  UINT width = 0;
+  UINT height = 0;
+};
+
+enum class Write { NONE, FORWARD, REVERSED, UNKNOWN };
+
+inline bool Full(const D3DVIEWPORT9& view, const Target& target) noexcept {
+  return !view.X && !view.Y && view.Width == target.width && view.Height == target.height
+      && view.MinZ == 0.f && view.MaxZ == 1.f;
+}
+
+inline bool Supported(const D3DSURFACE_DESC& desc, const Target& target) noexcept {
+  return desc.Format == INTZ && desc.Type == D3DRTYPE_SURFACE && desc.Pool == D3DPOOL_DEFAULT
+      && desc.Usage == D3DUSAGE_DEPTHSTENCIL && desc.MultiSampleType == D3DMULTISAMPLE_NONE
+      && !desc.MultiSampleQuality && desc.Width == target.width && desc.Height == target.height;
+}
+
+// StateBlock::Apply can change depth state and viewport without a public
+// bind event. Read the effective state only for draws after a matching clear.
+template <class Device>
+Write ObserveWrite(Device* native, const Target& target) noexcept {
+  DWORD test = 0, write = 0, compare = 0, scissor = 0;
+  D3DVIEWPORT9 view{};
+  if (FAILED(native->GetRenderState(D3DRS_ZENABLE, &test))
+      || FAILED(native->GetRenderState(D3DRS_ZWRITEENABLE, &write))) return Write::UNKNOWN;
+  if (!write || test == D3DZB_FALSE) return Write::NONE;
+  if (test != D3DZB_TRUE || write != TRUE || FAILED(native->GetRenderState(D3DRS_ZFUNC, &compare))
+      || FAILED(native->GetViewport(&view)) || !Full(view, target)
+      || FAILED(native->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissor))) return Write::UNKNOWN;
+  if (scissor) {
+    RECT area{};
+    if (FAILED(native->GetScissorRect(&area)) || area.left || area.top
+        || area.right != static_cast<LONG>(target.width) || area.bottom != static_cast<LONG>(target.height)) {
+      return Write::UNKNOWN;
+    }
+  }
+  switch (compare) {
+    case D3DCMP_LESS:
+    case D3DCMP_LESSEQUAL: return Write::FORWARD;
+    case D3DCMP_GREATER:
+    case D3DCMP_GREATEREQUAL: return Write::REVERSED;
+    default: return Write::UNKNOWN;
+  }
+}
+
+inline bool SameObject(IUnknown* left, IUnknown* right) noexcept {
+  if (!left || !right) return false;
+  if (left == right) return true;
+  ComPtr<IUnknown> a, b;
+  return SUCCEEDED(left->QueryInterface(IID_PPV_ARGS(&a))) && SUCCEEDED(right->QueryInterface(IID_PPV_ARGS(&b)))
+      && a && a.Get() == b.Get();
+}
+
+// The public DSV is a surface, not a texture. Reacquire the bound surface
+// from the original device, never dereference a saved event handle.
+inline ComPtr<IDirect3DTexture9> Bound(IDirect3DDevice9* native, Target target, uint64_t view) noexcept {
+  ComPtr<IDirect3DSurface9> depth, color, level;
+  ComPtr<IDirect3DTexture9> texture;
+  ComPtr<IDirect3DDevice9> owner;
+  D3DSURFACE_DESC desc{};
+  if (!view || FAILED(native->GetDepthStencilSurface(&depth)) || !depth
+      || reinterpret_cast<uintptr_t>(depth.Get()) != view || FAILED(depth->GetDesc(&desc)) || !Supported(desc, target)
+      || FAILED(native->GetRenderTarget(0, &color)) || !color || reinterpret_cast<uintptr_t>(color.Get()) != target.color
+      || FAILED(color->GetDesc(&desc)) || desc.Width != target.width || desc.Height != target.height
+      || desc.MultiSampleType != D3DMULTISAMPLE_NONE || desc.MultiSampleQuality
+      || FAILED(depth->GetContainer(IID_PPV_ARGS(&texture))) || !texture || texture->GetLevelCount() != 1
+      || FAILED(texture->GetSurfaceLevel(0, &level)) || !SameObject(level.Get(), depth.Get())
+      || FAILED(texture->GetDevice(&owner)) || !SameObject(owner.Get(), native)) return {};
+  D3DCAPS9 caps{};
+  if (FAILED(native->GetDeviceCaps(&caps)) || !caps.NumSimultaneousRTs || caps.NumSimultaneousRTs > 4) return {};
+  for (DWORD index = 1; index < caps.NumSimultaneousRTs; ++index) {
+    ComPtr<IDirect3DSurface9> extra;
+    if (native->GetRenderTarget(index, &extra) != D3DERR_NOTFOUND || extra) return {};
+  }
+  return texture;
+}
+
+struct Frame {
+  Target target;
+  uint64_t view = 0;
+  uint64_t texture = 0;
+  DWORD thread = 0;
+  bool reversed = false;
+  bool written = false;
+  bool invalid = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bool clear_seen = false;
+#endif
+
+  void Clear(uint64_t surface, uint64_t resource, float depth, bool full) noexcept {
+    if (view || !full || !surface || !resource || (depth != 0.f && depth != 1.f)) {
+      invalid = true;
+      return;
+    }
+    view = surface;
+    texture = resource;
+    // DX9 callbacks announce writes before the native command. Without a
+    // proven handoff between render threads, only one thread can attest
+    // that its depth writes are ordered before this Present.
+    thread = GetCurrentThreadId();
+    reversed = depth == 0.f;
+  }
+  void Draw(Write state) noexcept {
+    if (!view || state == Write::NONE) return;
+    if (thread != GetCurrentThreadId() || state != (reversed ? Write::REVERSED : Write::FORWARD)) invalid = true;
+    else written = true;
+  }
+  void Bind(uint64_t rt, uint64_t ds) noexcept {
+    if (view && (rt != target.color || ds != view)) invalid = true;
+  }
+  bool Ready(const Target& next) const noexcept {
+    return !invalid && written && view && texture && thread == GetCurrentThreadId()
+        && target.color && target.color == next.color
+        && target.width == next.width && target.height == next.height;
+  }
+};
+
+struct Owner {
+  api::command_queue* queue = nullptr;
+  api::command_list* list = nullptr;
+  std::unordered_set<api::swapchain*> chains;
+  Frame frame;
+  Target next;
+  uint64_t ticket = 0;
+  uint64_t texture = 0;
+  uint64_t generation = 0;
+  bool active = false;
+  bool reading = false;
+  bool stream = false;
+
+  bool Single(api::swapchain* chain) const noexcept { return chains.size() == 1 && chains.contains(chain); }
+  void Stop() noexcept {
+    ticket = texture = generation = 0;
+    frame = {};
+    next = {};
+    active = reading = stream = false;
+  }
+  void Seal(uint64_t serial) noexcept {
+    if (!active || reading) frame = {};
+    active = reading = false;
+    next = {};
+    ticket = serial;
+  }
+  void Finish() noexcept {
+    if (!next.color) {
+      Stop();
+      return;
+    }
+    frame = {next};
+    next = {};
+    active = true;
+  }
+  void Retire(uint64_t handle) noexcept {
+    if (!handle) return;
+    if (frame.texture == handle || frame.view == handle || frame.target.color == handle || reading) frame.invalid = true;
+    if (texture == handle || frame.view == handle) texture = generation = 0;
+    if (next.color == handle) next = {};
+  }
+};
+
+inline std::mutex mutex;
+inline std::unordered_map<api::device*, Owner> devices;
+inline std::atomic<bool> recording = false;
+inline uint64_t serial = 0;
+
+inline uint64_t Next() noexcept {
+  if (!++serial) ++serial;
+  return serial;
+}
+
+inline void Refresh() noexcept {
+  for (const auto& [device, owner] : devices) {
+    if (owner.active) {
+      recording.store(true, std::memory_order_release);
+      return;
+    }
+  }
+  recording.store(false, std::memory_order_release);
+}
+
+template <class Callback>
+void With(api::device* device, Callback callback) noexcept {
+  std::lock_guard lock(mutex);
+  const auto it = devices.find(device);
+  if (it != devices.end()) callback(it->second);
+}
+
+inline void Init(api::command_queue* queue) noexcept {
+  auto* device = queue->get_device();
+  if (device->get_api() != api::device_api::d3d9) return;
+  auto* list = queue->get_immediate_command_list();
+  std::lock_guard lock(mutex);
+  devices.erase(device);
+  try {
+    auto& owner = devices[device];
+    owner.queue = queue;
+    owner.list = list;
+  } catch (...) {
+    // No owner means no observation or candidate for this device.
+  }
+  Refresh();
+}
+
+inline void Destroy(api::command_queue* queue) noexcept {
+  auto* device = queue->get_device();
+  std::lock_guard lock(mutex);
+  auto it = devices.find(device);
+  if (it != devices.end() && it->second.queue == queue) devices.erase(it);
+  Refresh();
+}
+
+inline void InitChain(api::swapchain* chain, bool) noexcept {
+  With(chain->get_device(), [&](Owner& owner) {
+    owner.Stop();
+    try {
+      owner.chains.insert(chain);
+    } catch (...) {
+      owner.queue = nullptr;  // The complete set is no longer knowable.
+    }
+    Refresh();
+  });
+}
+
+inline void DestroyChain(api::swapchain* chain, bool) noexcept {
+  With(chain->get_device(), [&](Owner& owner) {
+    owner.Stop();
+    owner.chains.erase(chain);
+    Refresh();
+  });
+}
+
+inline void DestroyView(api::device* device, api::resource_view view) noexcept {
+  if (device->get_api() != api::device_api::d3d9) return;
+  With(device, [&](Owner& owner) { owner.Retire(view.handle); });
+}
+inline void DestroyResource(api::device* device, api::resource resource) noexcept {
+  if (device->get_api() != api::device_api::d3d9) return;
+  With(device, [&](Owner& owner) { owner.Retire(resource.handle); });
+}
+
+template <class Callback>
+void Observe(api::command_list* list, Callback callback) noexcept {
+  if (!recording.load(std::memory_order_acquire)) return;
+  With(list->get_device(), [&](Owner& owner) {
+    if (owner.active && owner.list == list) {
+      if (owner.reading) owner.frame.invalid = true;
+      else callback(owner);
+    }
+  });
+}
+
+inline void Bind(api::command_list* list, uint32_t count, const api::resource_view* targets,
+                 api::resource_view view) noexcept {
+  Observe(list, [&](Owner& owner) { owner.frame.Bind(count == 1 && targets ? targets->handle : 0, view.handle); });
+}
+
+inline void Stream(api::command_list* list, uint32_t, uint32_t count, const api::resource* buffers, const uint64_t*,
+                   const uint64_t*, const api::resource*, const uint64_t*) noexcept {
+  // D3D9 ProcessVertices is also reported as a draw, but never rasterizes.
+  Observe(list, [&](Owner& owner) { owner.stream = count && buffers && buffers->handle; });
+}
+
+// No COM call, lock acquisition by another subsystem, or object release is
+// allowed under the registry lock. An overlapping mutation spoils this frame.
+template <class Read>
+void Sample(api::command_list* list, bool clear, Read read) noexcept {
+  if (!recording.load(std::memory_order_acquire)) return;
+  auto* device = list->get_device();
+  uint64_t ticket = 0;
+  Frame frame;
+  With(device, [&](Owner& owner) {
+    if (!owner.active || owner.list != list || owner.frame.invalid) return;
+    if (owner.reading) {
+      owner.frame.invalid = true;
+      return;
+    }
+    if (!clear && (!owner.frame.view || owner.stream)) return;
+    ticket = owner.ticket;
+    frame = owner.frame;
+    owner.reading = true;
+  });
+  if (!ticket) return;
+  auto* native = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(device->get_native()));
+  if (native) read(native, &frame);
+  else frame.invalid = true;
+  With(device, [&](Owner& owner) {
+    if (owner.ticket != ticket || !owner.reading) return;
+    owner.reading = false;
+    if (!owner.frame.invalid) owner.frame = frame;
+  });
+}
+
+inline bool Clear(api::command_list* list, api::resource_view view, const float* depth, const uint8_t*,
+                  uint32_t count, const api::rect*) noexcept {
+  if (!depth) return false;
+  Sample(list, true, [&](IDirect3DDevice9* native, Frame* frame) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    frame->clear_seen = true;
+#endif
+    if (frame->view) {
+      frame->invalid = true;
+      return;
+    }
+    auto texture = Bound(native, frame->target, view.handle);
+    if (!texture) return;
+    D3DVIEWPORT9 viewport{};
+    const bool full = !count && SUCCEEDED(native->GetViewport(&viewport)) && Full(viewport, frame->target);
+    frame->Clear(view.handle, reinterpret_cast<uintptr_t>(texture.Get()), *depth, full);
+  });
+  return false;
+}
+
+inline bool Draw(api::command_list* list, uint32_t vertices, uint32_t instances, uint32_t, uint32_t) noexcept {
+  if (vertices && instances) {
+    Sample(list, false, [](IDirect3DDevice9* native, Frame* frame) {
+      frame->Draw(ObserveWrite(native, frame->target));
+    });
+  }
+  return false;
+}
+
+inline bool Indexed(api::command_list* list, uint32_t vertices, uint32_t instances, uint32_t first, int32_t,
+                    uint32_t base) noexcept {
+  return Draw(list, vertices, instances, first, base);
+}
+
+inline bool Copy(api::command_list* list, api::resource, api::resource dest) noexcept {
+  Observe(list, [&](Owner& owner) {
+    if (dest.handle && (dest.handle == owner.frame.texture || dest.handle == owner.frame.view)) {
+      owner.frame.invalid = true;
+    }
+  });
+  return false;
+}
+
+inline bool Region(api::command_list* list, api::resource source, uint32_t, const api::subresource_box*,
+                   api::resource dest, uint32_t, const api::subresource_box*, api::filter_mode) noexcept {
+  return Copy(list, source, dest);
+}
+inline bool Resolve(api::command_list* list, api::resource source, uint32_t, const api::subresource_box*,
+                    api::resource dest, uint32_t, uint32_t, uint32_t, uint32_t, api::format) noexcept {
+  return Copy(list, source, dest);
+}
+
+inline void Finish(api::command_queue* queue, api::swapchain* chain) noexcept {
+  With(queue->get_device(), [&](Owner& owner) {
+    if (owner.queue != queue) return;
+    if (owner.Single(chain)) owner.Finish();
+    else owner.Stop();
+    Refresh();
+  });
+}
+}  // namespace internal
+
+// Begin at the top of the source Present callback, before any try-lock or
+// early return. Only a demanded, selected source can arm a new interval.
+// Recording resumes at finish_present, after other add-ons have rendered.
+class PresentScope {
+  api::device* device_ = nullptr;
+  api::swapchain* chain_ = nullptr;
+  uint64_t ticket_ = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  SelectionResult selection_ = SelectionResult::NO_SCOPE;
+#endif
+
+ public:
+#if defined(NR_NEXUS_DEV_CONTROL)
+  SelectionResult Selection() const noexcept { return selection_; }
+#endif
+  PresentScope() = default;
+  PresentScope(const PresentScope&) = delete;
+  PresentScope& operator=(const PresentScope&) = delete;
+
+  void Begin(api::command_queue* queue, api::swapchain* chain) noexcept {
+    if (device_ || !enabled || !queue || !chain || queue->get_device() != chain->get_device()) return;
+    auto* device = queue->get_device();
+    if (device->get_api() != api::device_api::d3d9) return;
+    internal::With(device, [&](internal::Owner& owner) {
+      if (owner.queue == queue && owner.Single(chain)) {
+        device_ = device;
+        chain_ = chain;
+        ticket_ = internal::Next();
+        owner.Seal(ticket_);
+      } else {
+        owner.Stop();
+      }
+      internal::Refresh();
+    });
+  }
+
+  Candidate GetCandidate(UINT width, UINT height) noexcept {
+    const auto reject = [&](SelectionResult reason) -> Candidate {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      selection_ = reason;
+#else
+      (void)reason;
+#endif
+      return {};
+    };
+    const auto ticket = std::exchange(ticket_, 0);
+    if (!ticket || !width || !height) return reject(SelectionResult::NO_SCOPE);
+    auto* native = reinterpret_cast<IDirect3DDevice9*>(static_cast<uintptr_t>(device_->get_native()));
+    ComPtr<IDirect3DDevice9Ex> ex;
+    D3DDEVICE_CREATION_PARAMETERS params{};
+    if (!native || FAILED(native->QueryInterface(IID_PPV_ARGS(&ex))) || !ex
+        || FAILED(native->GetCreationParameters(&params)) || (params.BehaviorFlags & D3DCREATE_PUREDEVICE))
+      return reject(SelectionResult::UNSUPPORTED_DEVICE);
+    const internal::Target next{chain_->get_current_back_buffer().handle, width, height};
+    if (!next.color) return reject(SelectionResult::SOURCE_CHANGED);
+    internal::Frame frame;
+    internal::With(device_, [&](internal::Owner& owner) {
+      if (owner.ticket != ticket || !owner.Single(chain_)) return;
+      owner.next = next;
+      frame = owner.frame;
+    });
+    if (!frame.Ready(next)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (!frame.target.color) return reject(SelectionResult::UNARMED);
+      if (frame.invalid) return reject(SelectionResult::CONFLICT);
+      if (!frame.view) return reject(frame.clear_seen ? SelectionResult::UNMATCHED_CLEAR : SelectionResult::NO_CLEAR);
+      if (!frame.written) return reject(SelectionResult::NO_WRITE);
+      if (frame.thread != GetCurrentThreadId()) return reject(SelectionResult::WRONG_THREAD);
+#endif
+      return reject(SelectionResult::SOURCE_CHANGED);
+    }
+    auto texture = internal::Bound(native, next, frame.view);
+    if (!texture || reinterpret_cast<uintptr_t>(texture.Get()) != frame.texture) return reject(SelectionResult::BORROW_FAILED);
+    uint64_t generation = 0;
+    internal::With(device_, [&](internal::Owner& owner) {
+      if (owner.ticket != ticket || !owner.frame.Ready(next)) return;
+      if (owner.texture != frame.texture) {
+        owner.texture = frame.texture;
+        owner.generation = internal::Next();
+      }
+      generation = owner.generation;
+    });
+    if (!generation) return reject(SelectionResult::BORROW_FAILED);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    selection_ = SelectionResult::BORROWED;
+#endif
+    return {std::move(texture), generation, frame.reversed};
+  }
+};
+
+inline void Events(bool install) {
+  if (enabled == install) return;
+  enabled = install;
+#define NR_DEPTH9_EVENT(event, callback) \
+  if (install) reshade::register_event<reshade::addon_event::event>(&internal::callback); \
+  else reshade::unregister_event<reshade::addon_event::event>(&internal::callback)
+  NR_DEPTH9_EVENT(init_command_queue, Init);
+  NR_DEPTH9_EVENT(destroy_command_queue, Destroy);
+  NR_DEPTH9_EVENT(init_swapchain, InitChain);
+  NR_DEPTH9_EVENT(destroy_swapchain, DestroyChain);
+  NR_DEPTH9_EVENT(destroy_resource_view, DestroyView);
+  NR_DEPTH9_EVENT(destroy_resource, DestroyResource);
+  NR_DEPTH9_EVENT(bind_render_targets_and_depth_stencil, Bind);
+  NR_DEPTH9_EVENT(bind_stream_output_buffers, Stream);
+  NR_DEPTH9_EVENT(clear_depth_stencil_view, Clear);
+  NR_DEPTH9_EVENT(draw, Draw);
+  NR_DEPTH9_EVENT(draw_indexed, Indexed);
+  NR_DEPTH9_EVENT(copy_resource, Copy);
+  NR_DEPTH9_EVENT(copy_texture_region, Region);
+  NR_DEPTH9_EVENT(resolve_texture_region, Resolve);
+  NR_DEPTH9_EVENT(finish_present, Finish);
+#undef NR_DEPTH9_EVENT
+  if (!install) {
+    std::lock_guard lock(internal::mutex);
+    internal::devices.clear();
+    internal::Refresh();
+  }
+}
+}  // namespace renodx::addons::dlss5::bridge::depth9

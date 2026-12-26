@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "source_depth_dx9.hpp"
 #include "source_depth_dx10.hpp"
 #include "source_depth_dx11.hpp"
 #include "source_display.hpp"
@@ -121,8 +122,8 @@ class Dx9 final : public Renderer {
  public:
   enum class Api { CLASSIC, EX, ON12 };
 
-  Dx9(HWND window, Api api, Vsync sync, HMONITOR monitor = nullptr)
-      : Renderer(sync), extended_(api != Api::CLASSIC) {
+  Dx9(HWND window, Api api, Vsync sync, HMONITOR monitor = nullptr, DepthSchedule depth = {})
+      : Renderer(sync), extended_(api != Api::CLASSIC), schedule_(depth) {
     parameters_.hDeviceWindow = window;
     parameters_.Windowed = TRUE;
     parameters_.SwapEffect = D3DSWAPEFFECT_DISCARD;
@@ -156,6 +157,12 @@ class Dx9 final : public Renderer {
       CheckHr(ex->GetAdapterLUID(ordinal_, &luid), "GetAdapterLUID");
       vendor_id = adapter.VendorId;
       device_id = adapter.DeviceId;
+    }
+  }
+
+  ~Dx9() override {
+    if (device_ && schedule_.enabled) {
+      device_->SetDepthStencilSurface(nullptr);
     }
   }
 
@@ -240,6 +247,7 @@ class Dx9 final : public Renderer {
     };
     trace("release_staging");
     staging_.Reset();
+    if (device_ && schedule_.enabled) depth_.ReleaseView(device_.Get());
     parameters_.PresentationInterval = Interval() ? D3DPRESENT_INTERVAL_ONE : D3DPRESENT_INTERVAL_IMMEDIATE;
     parameters_.BackBufferWidth = size.width;
     parameters_.BackBufferHeight = size.height;
@@ -275,8 +283,11 @@ class Dx9 final : public Renderer {
           "unexpected D3D9 back buffer");
     CheckHr(device_->CreateOffscreenPlainSurface(size.width, size.height, parameters_.BackBufferFormat,
                                                 D3DPOOL_SYSTEMMEM, &staging_, nullptr), "CreateOffscreenPlainSurface");
+    if (schedule_.enabled) depth_.Resize(device_.Get(), size);
     size_ = size;
   }
+
+  const DepthScene& Depth() const { return depth_; }
 
   HRESULT result = E_PENDING;
   bool trace_reset = false;
@@ -343,6 +354,10 @@ class Dx9 final : public Renderer {
     ComPtr<IDirect3DSurface9> target;
     CheckHr(device_->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &target), "GetBackBuffer");
     CheckHr(device_->UpdateSurface(staging_.Get(), nullptr, target.Get(), nullptr), "UpdateSurface");
+    if (schedule_.enabled) {
+      const auto box = DepthScene::Foreground(Signal::SDR8, size_, still ? 0 : frame);
+      depth_.Draw(device_.Get(), target.Get(), size_, box, schedule_, frame);
+    }
   }
 
   HRESULT Present() override {
@@ -399,6 +414,8 @@ class Dx9 final : public Renderer {
   ComPtr<IDirect3DDevice9> device_;
   ComPtr<IDirect3DDevice9Ex> device_ex_;
   ComPtr<IDirect3DSurface9> staging_;
+  DepthSchedule schedule_;
+  Dx9DepthScene depth_;
 };
 
 class DxgiSource final : public DxgiRenderer {
