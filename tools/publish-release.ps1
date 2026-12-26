@@ -32,25 +32,24 @@ if ([IO.File]::ReadAllText($taskChecksum).Trim() -cne $taskExpectedLine) { throw
 $taskFiles = @($taskArchive)
 # The exact tag checkout opts into split publication only after a stable RHI
 # release has shipped support. Old tags lacking this file stay full-only.
-$taskPolicyPath = Join-Path $taskSourceRoot 'host/rhi-release-assets.json'
-if (Test-Path -LiteralPath $taskPolicyPath -PathType Leaf) {
-    $taskPolicy = Get-Content -LiteralPath $taskPolicyPath -Raw | ConvertFrom-Json
-    if ($taskPolicy.PSObject.Properties.Name -cnotcontains 'minimumReleasedRhiVersion') { throw 'Invalid RHI publication policy.' }
-    $taskMinimumRhi = $taskPolicy.minimumReleasedRhiVersion
-    if ($null -ne $taskMinimumRhi) {
-        if ($taskMinimumRhi -isnot [string] -or $taskMinimumRhi -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?\z') {
-            throw 'RHI publication policy requires a released stable version.'
-        }
-        $taskDirectory = Split-Path -Parent $taskArchive
-        $taskCoreName = "RHI-Nexus-v$($taskVersion.Version)-core.zip"
-        $taskManifestPath = Join-Path $taskDirectory "RHI-Nexus-v$($taskVersion.Version)-manifest.json"
-        $taskManifest = Get-Content -LiteralPath $taskManifestPath -Raw | ConvertFrom-Json
-        if ($taskManifest.version -cne $taskVersion.Version -or $taskManifest.full.name -cne $taskName -or
-            $taskManifest.full.sha256 -ine $taskHash -or $taskManifest.core.name -cne $taskCoreName) {
-            throw 'RHI manifest does not match the verified release archive and version.'
-        }
+$taskPolicy = & (Join-Path $PSScriptRoot 'release-assets-policy.ps1') -SourceRoot $taskSourceRoot
+if ($null -ne $taskPolicy.MinimumReleasedRhiVersion) {
+    $taskDirectory = Split-Path -Parent $taskArchive
+    $taskCoreName = "RHI-Nexus-v$($taskVersion.Version)-core.zip"
+    $taskManifestPath = Join-Path $taskDirectory "RHI-Nexus-v$($taskVersion.Version)-manifest.json"
+    $taskManifest = Get-Content -LiteralPath $taskManifestPath -Raw | ConvertFrom-Json
+    if ($taskManifest.version -cne $taskVersion.Version -or $taskManifest.full.name -cne $taskName -or
+        $taskManifest.full.sha256 -ine $taskHash -or $taskManifest.core.name -cne $taskCoreName) {
+        throw 'RHI manifest does not match the verified release archive and version.'
+    }
+    $taskFiles += (Join-Path $taskDirectory $taskCoreName), $taskManifestPath
+    if ($taskPolicy.BridgePayloadSchema -eq 2) {
+        $taskBridge = Join-Path $taskDirectory "Bridge-Nexus-v$($taskVersion.Version)-$($taskSource.Substring(0,8)).zip"
+        & (Join-Path $PSScriptRoot 'check-bridge-release.ps1') -ManifestPath $taskManifestPath -ArchivePath $taskBridge `
+            -Version $taskVersion.Version -Tag $Tag -Source $taskSource -SourceRoot $taskSourceRoot | Out-Null
+        $taskFiles += $taskBridge
+    } else {
         & (Join-Path $PSScriptRoot 'check-rhi-package.ps1') -ManifestPath $taskManifestPath
-        $taskFiles += (Join-Path $taskDirectory $taskCoreName), $taskManifestPath
     }
 }
 $taskHeaders = @{

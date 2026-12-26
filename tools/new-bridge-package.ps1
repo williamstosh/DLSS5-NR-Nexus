@@ -1,5 +1,5 @@
-# Build a companion asset for an already verified Full/Core pair. No changes
-# to the RHI manifest, release workflow or automatic local Core staging.
+# Build a companion asset for an already verified Full/Core pair without
+# changing the RHI manifest or automatic local Core staging.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$ManifestPath,

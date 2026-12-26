@@ -1,3 +1,4 @@
 {
-  "minimumReleasedRhiVersion": "2.9.7.2"
+  "minimumReleasedRhiVersion": "2.9.7.2",
+  "bridgePayloadSchema": 2
 }

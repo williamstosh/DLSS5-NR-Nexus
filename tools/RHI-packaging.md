@@ -37,6 +37,20 @@ release full-package-only. Once a stable RHI version shipping schema 1 has been
 verified, commit its version string there before freezing the next release tag.
 The same draft preparation and final promotion commands then automatically
 verify and publish the complete ZIP, Core ZIP and manifest as one asset set.
+
+The independent `bridgePayloadSchema: 2` opt-in adds
+`Bridge-Nexus-v<version>-<source>.zip` to that release. It does
+not change the existing schema 1 Full/Core manifest or assert that the minimum
+Core-compatible RHI version supports Bridge. The Windows tag build prepares
+unmodified x64 and x86 ReShade inputs, builds the companion with
+`tools/new-bridge-package.ps1`, and verifies it against the exact
+Full/Core and ordinary Bridge build inputs with `tools/check-bridge-package.ps1`.
+The publisher independently verifies the companion identity, sidecar, exact
+file set, payload hashes, shared Full entries and tag scripts before uploading
+the four assets. A Bridge-capable RHI build (or the companion's manual tools)
+is required for this optional installation path.
+
 Draft retries use the same tag and artifacts rather than replacing any uploaded
-asset. An older tag without the policy remains full-only, including during
-recovery with a newer publisher. The full ZIP SHA-256 sidecar stays internal.
+asset. Older tags without the Bridge opt-in keep their original asset set,
+including during recovery with a newer publisher. Both ZIP SHA-256 sidecars
+stay internal to the verified build artifact.

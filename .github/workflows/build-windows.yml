@@ -38,6 +38,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Check version and release tag
+        id: version
         env:
           EXPECTED_TAG: ${{ inputs.expected_tag }}
         run: |
@@ -47,6 +48,9 @@ jobs:
           } else {
             ./tools/check-version.ps1
           }
+          $policy = ./tools/release-assets-policy.ps1
+          $bridge = [bool]($env:EXPECTED_TAG -and $policy.BridgePayloadSchema -eq 2)
+          "bridge_package=$($bridge.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - name: Prepare pinned shader compilers
         run: ./tools/setup-build-tools.ps1
       - name: Prepare pinned RenoDX host and dependencies
@@ -59,6 +63,8 @@ jobs:
         with:
           enable-cache: false
       - name: Build the pinned full add-on ReShade package input
+        env:
+          BRIDGE_PACKAGE: ${{ steps.version.outputs.bridge_package }}
         run: |
           $pythonVersion = (Get-Content ./host/reshade-build.lock.json -Raw | ConvertFrom-Json).toolchain.python
           uv python install $pythonVersion --no-bin
@@ -66,6 +72,9 @@ jobs:
           $python = uv python find $pythonVersion --managed-python
           if ($LASTEXITCODE -ne 0 -or -not $python) { throw 'Pinned Python was not prepared.' }
           ./tools/setup-bundled-reshade.ps1 -PythonExe $python
+          if ($env:BRIDGE_PACKAGE -eq 'true') {
+            ./tools/setup-bundled-reshade.ps1 -PythonExe $python -Architecture x86
+          }
       - name: Build clean Publishing Release x64
         run: |
           if (Test-Path -LiteralPath build) { throw 'Publishing requires a fresh build directory.' }
@@ -88,6 +97,7 @@ jobs:
         id: package
         env:
           EXPECTED_TAG: ${{ inputs.expected_tag }}
+          BRIDGE_PACKAGE: ${{ steps.version.outputs.bridge_package }}
         run: |
           $packageInputs = @{ RhiCore = [bool]$env:EXPECTED_TAG }
           $downloadDir = Join-Path $PWD.Path 'tmp/release-package'
@@ -108,6 +118,14 @@ jobs:
           ./tools/setup-xefg-streamline.ps1 -OutputDirectory $streamlineDirectory | Out-Null
           $package = ./tools/check-publishing.ps1 -ExpectedTag $env:EXPECTED_TAG `
             -XeFgTensorDirectory $tensorDirectory -XeFgStreamlineDirectory $streamlineDirectory @packageInputs
+          if ($env:BRIDGE_PACKAGE -eq 'true') {
+            $bridge = ./tools/new-bridge-package.ps1 -ManifestPath $package.RhiAssets.ManifestPath
+            $source = (git rev-parse HEAD).Trim()
+            if ($LASTEXITCODE -ne 0 -or $bridge.Tag -cne $env:EXPECTED_TAG -or $bridge.Source -cne $source) {
+              throw 'Bridge package differs from the exact release tag and source.'
+            }
+            ./tools/check-bridge-package.ps1 -ManifestPath $package.RhiAssets.ManifestPath -ArchivePath $bridge.ArchivePath
+          }
           "artifact_name=windows-x64-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
           "archive_name=$([IO.Path]::GetFileName($package.ArchivePath))" >> $env:GITHUB_OUTPUT
       - name: Upload installable archives and verification files
