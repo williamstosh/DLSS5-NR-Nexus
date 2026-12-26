@@ -2397,7 +2397,7 @@ class SteamSession(runner.Session):
                 settled = self.batman_startup_resize(original)
             if settled is None:
                 raise RuntimeError("Batman client identity or geometry changed before observation")
-        if label != "exit-choice":
+        if label not in ("exit-choice", "exit-choice-retry"):
             self.activate()
         child, window = self.steam_game_child, self.window
         if child.pid != window["pid"] or not desktop._same_handle(int(child._handle), window):
@@ -2453,7 +2453,7 @@ class SteamSession(runner.Session):
                     self.event("batman_hud_glyphs", sample=label, sha256=receipt["sha256"], **screen["benchmark_glyphs"])
                 self.event("batman_hud_ocr", sample=label, accepted="benchmark_hud" in screen, text=hud,
                            activity_only=bool(screen.get("benchmark_activity")))
-        if self.cfg.get("hdr_region") and label in ("close", "title-escape", "system-close", "exit-choice"):
+        if self.cfg.get("hdr_region") and label in ("close", "title-escape", "system-close", "exit-choice", "exit-choice-retry"):
             selected = self.batman_confirm_buttons(screen, path, size)
             title = not selected and label == "close" and self.batman_title_region(screen, path, size)
             if selected or title:
@@ -2517,7 +2517,21 @@ class SteamSession(runner.Session):
                 # Do not confirm a default choice, a stale frame or a replaced output.
                 desktop.require_foreground(window, "Batman exit selection")
                 started = time.monotonic()
-                fresh, _ = self.batman_screen("exit-choice")
+                final_sample = "exit-choice"
+                fresh, _ = self.batman_screen(final_sample)
+                # A transient distorted frame can lose only "sure" in OCR
+                # while the already verified exit dialog remains visible.
+                # Observe once more, without changing the selection or
+                # accepting the incomplete question as a confirmation.
+                if (fresh.get("exit_selection") is None and fresh.get("language") == "en-US"
+                        and fresh.get("fallback") is False
+                        and " ".join(fresh["text"].casefold().split()) ==
+                        "confirm are you you wish to exit to desktop? yes no click to start select enter"):
+                    self.event("batman_exit_selection_retry", sample=final_sample, reason="missing_question_word")
+                    desktop.require_foreground(window, "Batman exit selection retry")
+                    started = time.monotonic()
+                    final_sample = "exit-choice-retry"
+                    fresh, _ = self.batman_screen(final_sample)
                 if fresh.get("exit_selection") != "yes":
                     self.event("batman_exit_selection_unverified", selected=fresh.get("exit_selection"))
                     return
@@ -2529,7 +2543,7 @@ class SteamSession(runner.Session):
                     raise RuntimeError("Batman exit display identity, geometry or timing changed")
                 require_input(started, fresh)
                 desktop.key(window, "ENTER", seconds=.12, activate=False)
-                self.event("batman_exit_requested", sample="exit-choice", selected="yes", sha256=after["sha256"])
+                self.event("batman_exit_requested", sample=final_sample, selected="yes", sha256=after["sha256"])
                 return
             # Widely spaced letters in the logo can become separate words.
             # Require the entire prompt and at least the ARKHAM wordmark.

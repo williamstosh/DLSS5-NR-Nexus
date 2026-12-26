@@ -973,7 +973,16 @@ class CarrierTests(unittest.TestCase):
               patch.object(hdr_region, "_output_window", return_value=90) as hwnd):
             screen, path = session.batman_screen("exit-choice")
             self.assertEqual((path, screen["exit_selection"], screen["exit_receipt"]), (image, "yes", receipt))
+            retry_image = directory / "batman-exit-choice-retry.png"
+            retry_image.write_bytes(image.read_bytes())
+            runner.dump(retry_image.with_suffix(".json"), receipt)
+            session.activate = Mock()
+            screen, path = session.batman_screen("exit-choice-retry")
+            self.assertEqual((path, screen["exit_selection"], screen["exit_receipt"]), (retry_image, "yes", receipt))
+            session.activate.assert_not_called()
             hwnd.return_value = 91
+            with self.assertRaisesRegex(RuntimeError, "Carrier"):
+                session.batman_screen("exit-choice-retry")
             with self.assertRaisesRegex(RuntimeError, "Carrier"):
                 session.batman_screen("exit-choice")
             hwnd.return_value = 90
@@ -1067,11 +1076,16 @@ class CarrierTests(unittest.TestCase):
               patch.object(desktop, "client_screen_rect", return_value=bounds), patch.object(desktop, "wait_exit", return_value=False),
               patch.object(desktop, "key") as key, patch.object(desktop, "click") as click,
               patch.object(desktop.u, "PostMessageW") as post):
-            def observe(initial, final):
+            def observe(initial, final, retry=None):
                 key.reset_mock()
-                session.batman_screen = Mock(side_effect=[(initial, None), (final, None)])
+                frames = [(initial, None), (final, None)]
+                labels = ["close", "exit-choice"]
+                if retry is not None:
+                    frames.append((retry, None))
+                    labels.append("exit-choice-retry")
+                session.batman_screen = Mock(side_effect=frames)
                 session.batman_close_prompt(True)
-                self.assertEqual([c.args[0] for c in session.batman_screen.call_args_list], ["close", "exit-choice"])
+                self.assertEqual([c.args[0] for c in session.batman_screen.call_args_list], labels)
                 self.assertTrue(all(c.kwargs == dict(seconds=.12, activate=False) for c in key.call_args_list))
                 return [c.args[1] for c in key.call_args_list]
 
@@ -1079,6 +1093,18 @@ class CarrierTests(unittest.TestCase):
             self.assertEqual(observe(first | dict(exit_selection="yes"), second), ["ENTER"])
             self.assertEqual(observe(first, dict(text="Save?")), ["UP"])
             self.assertEqual(observe(first, second | dict(exit_selection="no")), ["UP"])
+            missing = dict(text="CONFIRM Are you you wish to exit to desktop? Yes No Click to Start Select Enter",
+                           language="en-US", fallback=False)
+            self.assertEqual(observe(first, missing, second), ["UP", "ENTER"])
+            session.event.assert_any_call("batman_exit_selection_retry", sample="exit-choice", reason="missing_question_word")
+            session.event.assert_any_call("batman_exit_requested", sample="exit-choice-retry", selected="yes", sha256="after")
+            self.assertEqual(observe(first, missing, missing), ["UP"])
+            self.assertEqual(observe(first, missing, second | dict(exit_selection="no")), ["UP"])
+            self.assertEqual(observe(first, missing | dict(fallback=True)), ["UP"])
+            self.assertEqual(observe(first, missing | dict(text=missing["text"].replace("exit", "save"))), ["UP"])
+            with self.assertRaisesRegex(RuntimeError, "identity"):
+                observe(first, missing, second | dict(exit_receipt=later | dict(generation=9)))
+            self.assertEqual([c.args[1] for c in key.call_args_list], ["UP"])
             for change in (dict(output_pid=311), dict(hwnd=12), dict(output_hwnd=99), dict(generation=5),
                            dict(client_width=1920), dict(created=51), dict(output_created=88), dict(desktop_qpc=102)):
                 with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, "identity"):
