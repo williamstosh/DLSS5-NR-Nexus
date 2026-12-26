@@ -259,20 +259,50 @@ inline void RunWorkerPairResults() {
   measuring.queued_behind_model = true;
   measuring.dispatch_at.store(queued + 14ms);
   const auto& service = worker.Timings(measuring).playout_service_times[0];
+  const auto& publication = worker.Timings(measuring).phase_publication[0];
   Check(!worker.RecordOvertakenExport(measuring, 9, 10, 9, queued + 26ms)
             && !worker.RecordOvertakenExport(measuring, 9, 10, UINT64_MAX, queued + 26ms)
             && !worker.RecordOvertakenExport(measuring, 8, 10, 10, queued + 26ms)
-            && !worker.RecordOvertakenExport(measuring, 9, 0, 11, queued + 40ms) && service.Durations().empty(),
+            && !worker.RecordOvertakenExport(measuring, 9, 0, 11, queued + 40ms) && service.Durations().empty()
+            && publication.from_run.Durations().empty() && publication.from_submit.Durations().empty(),
         "VFG excludes unfinished, stale and ambiguous exports from recovery and timing");
   const bool late_export = worker.RecordOvertakenExport(measuring, 9, 10, 10, queued + 26ms);
   measuring.phases[0].Enter(vfg::ModelStage::PUBLISHING, queued + 12ms);
   Check(late_export && worker.RecordOvertakenExport(measuring, 9, 10, 10, queued + 30ms)
-            && service.Durations().size() == 1 && service.Durations().front() == 26. && measuring.ready_phases.load() == 0,
+            && service.Durations().size() == 1 && service.Durations().front() == 26. && measuring.ready_phases.load() == 0
+            && publication.from_run.Durations().size() == 1 && publication.from_submit.Durations().size() == 1,
         "VFG learns the late, fence-confirmed first export without publishing twice or extending the closed pair");
   const auto& measured = worker.Timings(measuring);
   Check(measured.first_from_dispatch.Durations().size() == 1 && measured.first_from_dispatch.Durations().front() == 12.
             && measured.first_from_busy_queue.Durations().size() == 1 && measured.first_from_busy_queue.Durations().front() == 26.,
         "VFG separates actual model occupation from time the source spent behind its predecessor");
+
+  // A slow calibration can make B close every subsequent pair during Run.
+  // Two warm completions must move the upper median even without a live I.
+  worker.ResetPhaseTiming(generation);
+  vfg::PhaseProgress cold;
+  cold.Enter(vfg::ModelStage::SUBMITTING, queued);
+  cold.Enter(vfg::ModelStage::CUDA, queued + 4ms);
+  worker.Timings(measuring).phase_publication[0].Observe(cold, queued + 16500us);
+  worker.Timings(measuring).first_phase_timed = true;
+  for (const auto start : {queued + 20ms, queued + 40ms}) {
+    vfg::Batch closed{.generation = generation, .queued_at = start - 1ms};
+    closed.phases[0].Enter(vfg::ModelStage::SUBMITTING, start);
+    closed.phases[0].Enter(vfg::ModelStage::CUDA, start + 750us);
+    closed.output_closed = closed.cancelled = true;
+    Check(!worker.RecordOvertakenExport(closed, 9, 11, 11, start + 2ms), "VFG requires an accepted B for closed timing");
+    closed.base_presented = true;
+    Check(worker.RecordOvertakenExport(closed, 9, 11, 11, start + 2ms)
+              && closed.output_closed && !closed.ready_phases && !closed.ready_values[0],
+          "VFG a fence-confirmed completion cannot reopen a closed output");
+  }
+  vfg::PhaseProgress next;
+  next.Enter(vfg::ModelStage::SUBMITTING, queued + 60ms);
+  Check(publication.from_run.Durations().size() == 3 && publication.Project(next, queued + 60ms).at == position(62),
+        "VFG overtaken exports displace cold Run timing before the next submission completes");
+  next.Enter(vfg::ModelStage::CUDA, queued + 61ms);
+  Check(publication.from_submit.Durations().size() == 3 && publication.Project(next, queued + 61ms).at == position(62) + .25,
+        "VFG the actual submission reanchors the remaining service to warm export timing");
 
   vfg::Batch four_busy{.generation = generation, .multiplier = 4, .queued_at = queued,
                        .queued_behind_model = true, .variable_timing = true};

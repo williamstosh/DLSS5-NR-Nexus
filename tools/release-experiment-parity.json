@@ -988,6 +988,7 @@
         ["temporal/standalone_vfg_window.hpp", "const bool graphics_context = admit && (fixed_two || streamline_ != nullptr)"],
         ["temporal/standalone_vfg_window.hpp", "pending.playout = playout::Admit({"],
         ["temporal/standalone_vfg_window.hpp", "choice = playout::Choose(group, {"],
+        ["temporal/standalone_vfg_window.hpp", "timing.phase_publication[index].Observe(batch.phases[index], observed);"],
         ["temporal/standalone_vfg_window.hpp", "playout::StaleDriverBaseCost(group, choice,"],
         ["temporal/standalone_vfg_async_window.hpp", "if (feedback.Observe(generated, multiplier, clock, slot.flags, stale)) output_.DiscardStaleDriverCost(clock);"],
         ["monitor_runtime.hpp", "stream->second.temporal_vfg_pacing.owner"],

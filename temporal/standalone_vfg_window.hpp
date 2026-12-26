@@ -289,15 +289,15 @@ struct ReportedBaseTiming {
   }
 };
 
-// Correlate each observed SDK milestone with the actual readable publication
-// of that phase. Capturing the whole remaining service preserves CPU/GPU overlap.
+// Correlate each SDK milestone with the time by which a phase was readable.
+// Capturing the whole remaining service preserves CPU/GPU overlap.
 struct PhasePublicationHistory {
   pacing::SampleHistory from_run, from_submit;
 
-  void Observe(const PhaseProgress& phase, Clock::time_point published) noexcept {
+  void Observe(const PhaseProgress& phase, Clock::time_point readable_by) noexcept {
     const auto record = [&](ModelStage stage, pacing::SampleHistory& samples) {
       const auto entered = phase.entered[static_cast<size_t>(stage)].load(std::memory_order_acquire);
-      if (entered != Clock::time_point{} && entered < published) samples.Record(Milliseconds(published - entered));
+      if (entered != Clock::time_point{} && entered < readable_by) samples.Record(Milliseconds(readable_by - entered));
     };
     record(ModelStage::SUBMITTING, from_run);
     record(ModelStage::CUDA, from_submit);
@@ -604,7 +604,11 @@ struct Worker {
     if (batch.queued_at != Clock::time_point{}
         && batch.phases[index].entered[static_cast<size_t>(ModelStage::PUBLISHING)].load(std::memory_order_acquire)
                == Clock::time_point{}) {
-      Timings(batch).playout_service_times[index].Record(Milliseconds(observed - batch.queued_at));
+      auto& timing = Timings(batch);
+      timing.playout_service_times[index].Record(Milliseconds(observed - batch.queued_at));
+      // Run and CUDA projections supersede the queue estimate. Without the
+      // same bound here, a cold projection can keep closing every warm pair.
+      timing.phase_publication[index].Observe(batch.phases[index], observed);
       RecordFirstService(batch, observed);
     }
     return true;
