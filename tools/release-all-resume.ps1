@@ -15,7 +15,9 @@ function Get-ReleaseAllResumeOrigin {
     $state = Get-Content -LiteralPath (Join-Path $all 'artifact-lifecycle.json') -Raw | ConvertFrom-Json -AsHashtable
     $previous = [string]$run.sourceCommit
     $current = [string](& git --no-optional-locks -C $Repository rev-parse HEAD)
-    if ($state.status -cne $run.status -or $state.sourceCommit -cne $previous -or
+    # All may have completed before a later independent/Core preflight step failed.
+    if ($state.status -cnotin @('Failed','Passed') -or ($run.status -ceq 'Passed' -and $state.status -cne 'Passed') -or
+        $state.sourceCommit -cne $previous -or
         $state.entry -ine (Join-Path $Repository 'tools/run-tests.ps1') -or
         $previous -cnotmatch '^[0-9a-f]{40}$' -or $current -cnotmatch '^[0-9a-f]{40}$') {
         throw 'Partial All resume has no exact terminal All source receipt.'
