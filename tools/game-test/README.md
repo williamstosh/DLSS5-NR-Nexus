@@ -143,7 +143,7 @@
 ```
 
 - `-Native` 只做原生对照。桥接时可加 `-BridgeSupport` 核验桥接版宿主，`-CarrierReShadeIni` 指定配置。`-BridgeStats` 和定时采集均要求 DEV 候选。`-CaptureSeconds` 取 1–900 且小于 `-TimeoutSeconds` 时自动开启统计，`-Reflex` 要求定时采集。`-CaptureWindow` 单独采集窗口图。
-- 在桥接测试中加 `-SourceDepthGL 1`（FP16 优先，允许 FP32 后备）或 `2`（FP32 对照），省略或 `0` 保持关闭。它仅写入源端 `[NR-Nexus-Bridge]`，不能与 `-Native` 原生对照同时使用。仅当 Carrier 请求且实际采用 EXTERNAL_D3D12 路径、同帧源深度有效时传输；验证 Present SR 消费需开启 SR 和估算光流、确认输出宽高均大于源图，并核对 Carrier 的 `depth=bridge_native`。全屏设置本身不证明源图分辨率低于输出。已验证 CPU+MOCK 与真实 GPU 的深度传输；Xonotic 实际消费仍需实机验收。
+- 在桥接测试中加 `-SourceDepthGL 1`（FP16 优先，允许 FP32 后备）或 `2`（FP32 对照），省略或 `0` 保持关闭。它仅写入源端 `[NR-Nexus-Bridge]`，不能与 `-Native` 原生对照同时使用。仅当 Carrier 请求且实际采用 EXTERNAL_D3D12 路径、同帧源深度有效时传输；验证 Present SR 消费需开启 SR 和估算光流、确认输出宽高均大于源图，并核对 Carrier 的 `depth=bridge_native`。全屏设置本身不证明源图分辨率低于输出。已验证 CPU+MOCK 与真实 GPU 的深度传输；Xonotic 实际消费仍需实机验收。DEV 版在源进程 `ReShade.log` 中按秒记录 `NR-BRIDGE depth_gl` 两组诊断：`cpu_events` 记录当前上下文归属、有效 clear/draw 和选择结果；`source_export` 记录配置、消费端需求和导出阶段（0 未尝试、1 无同帧来源、2 无目标 plane、3 转换失败、4 已成对导出）。源端导出仍需核对 Carrier 的 SR 实际消费。
 - 默认 timedemo 跑三轮。`-BenchmarkRuns` 调整轮数，多轮时排除首轮预热再汇总。`-BenchmarkPackets` 为 0 使用完整录像，正数只跑开头指定包数。引擎在 timedemo 中跳过限帧并关闭垂直同步，成绩只用于比较回放吞吐量。
 - 比较 `-VSync on` 和 `-VSync off` 时使用 `-Realtime` 单次正常速度回放，可加 `-SourceFps` 请求源端限帧。在 `result.json` 中分别核对 `playback`、`gl.vsync`、`source_rate` 与实测回调速率。`bridge-metrics.json` 汇总整段诊断，`carrier-capture/bridge-metrics.json` 只看采集窗口。WGL 的 x86 和 x64 均已实机采集正常速度回放。驱动强制同步可覆盖游戏请求，单独记录实际交换间隔。
 - SDL2 2.0.10 的 x86、x64 回放均录得 4K 客户区、NR 和 HDR 接收、生成帧提交、硬件刷新及自动退出。核对 `result.json` 的 `video_backend`、`gl.sdl`、最后一次 GL 初始化和视频模式，以及 `source-modules.json` 的实载驱动。原版内置 SDL2，拒绝额外的 `SDL2.dll`。临时上下文像素格式不能归给游戏窗口。
