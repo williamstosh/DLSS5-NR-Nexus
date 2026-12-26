@@ -84,17 +84,20 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
     }
     if (!$FullscreenMode) { $source += "SourceWindowed=$([int]$SourceWindowed.IsPresent)" }
     if ($SourceSyncInterval -ge 0) { $source += "SourceSyncInterval=$SourceSyncInterval" }
-    if ($BridgeSource -and ($SourceDepthDX10 -or $DevDepthDX10 -or $DepthSamples -or $DepthReversed -or
+    if ($BridgeSource -and ($SourceDepthDX9 -or $SourceDepthGL -or $SourceDepthDX10 -or $DevDepthDX10 -or $DepthSamples -or $DepthReversed -or
             $SourceDepthDX11 -or $DepthScene -or $DepthGapAt -or $DepthGapFrames -or $DepthGapAction -or
             $DepthClearBeforePresent -or $null -ne $DepthViewportMax -or $DepthComplementary -or $DevDepthDX11 -or $DevDepthDX11Gpu)) {
         $dx10 = $FixtureApi -in 'dx10','dx10.1'
-        if (!$dx10 -and $FixtureApi -ne 'dx11') { throw 'Depth controls require the native DX10, DX10.1 or DX11 fixture.' }
-        if (!$dx10 -and ($SourceDepthDX10 -or $DevDepthDX10 -or $DepthSamples -or $DepthReversed)) {
-            throw 'DX10 depth settings require a DX10 or DX10.1 source.'
+        $old = $FixtureApi -in 'dx9ex','gl'
+        if (!$dx10 -and !$old -and $FixtureApi -ne 'dx11') { throw 'Depth controls require a DX9Ex, DX10/10.1, DX11 or OpenGL source.' }
+        if (($SourceDepthDX9 -and $FixtureApi -ne 'dx9ex') -or ($SourceDepthGL -and $FixtureApi -ne 'gl') -or
+            (($SourceDepthDX10 -or $DevDepthDX10) -and !$dx10)) { throw 'Source depth settings must match the fixture API.' }
+        if (!$dx10 -and (($DepthSamples -and (!$old -or $DepthSamples -ne 1)) -or ($DepthReversed -and !$old))) {
+            throw 'This source does not support the requested depth samples/direction.'
         }
-        if ($dx10 -and ($SourceDepthDX11 -or $DevDepthDX11 -or $DevDepthDX11Gpu -or $DepthGapAction -or
-                $DepthClearBeforePresent -or $null -ne $DepthViewportMax -or $DepthComplementary)) {
-            throw 'DX11 depth controls, viewport, closing clear, partitions and gap actions require DX11.'
+        if ($FixtureApi -ne 'dx11' -and ($SourceDepthDX11 -or $DevDepthDX11 -or $DevDepthDX11Gpu -or $DepthGapAction -or
+                ($DepthClearBeforePresent -and $FixtureApi -ne 'gl') -or $null -ne $DepthViewportMax -or $DepthComplementary)) {
+            throw 'Viewport, partition, gap action and DX11 diagnostics require DX11; a closing clear requires DX11 or OpenGL.'
         }
         if (($DepthSamples -or $DepthReversed) -and !$DepthScene) { throw 'DepthSamples and DepthReversed require DepthScene.' }
         if (($DevDepthDX10 -or $DevDepthDX11 -or $DevDepthDX11Gpu) -and !$DevControl) { throw 'Depth diagnostics require DevControl.' }
@@ -111,6 +114,8 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
             (!$DepthScene -or !$DepthGapAt -or !$DepthGapFrames -or $IdleProbe)) {
             throw 'Specify DepthScene, DepthGapAt and DepthGapFrames together, without IdleProbe.'
         }
+        if ($SourceDepthDX9) { $source += "SourceDepthDX9=$SourceDepthDX9" }
+        if ($SourceDepthGL) { $source += "SourceDepthGL=$SourceDepthGL" }
         if ($SourceDepthDX10) { $source += "SourceDepthDX10=$SourceDepthDX10" }
         if ($DevDepthDX10) { $source += 'DevDepthDX10=1' }
         if ($SourceDepthDX11) { $source += "SourceDepthDX11=$SourceDepthDX11" }
@@ -343,10 +348,11 @@ function Assert-PipelineDepthScene($Events, [int]$GapAt, [int]$GapFrames, [int]$
     $dx10 = $FixtureApi -in 'dx10','dx10.1'
     $expectedSamples = if ($DepthSamples) { $DepthSamples } else { 1 }
     $compare = if ($Reversed) { 'GREATER' } else { 'LESS' }
-    if ($dx10 -and ($first.depth_samples -ne $expectedSamples -or
+    $sampleReceipt = $dx10 -or $FixtureApi -in 'dx9ex','gl'
+    if ($sampleReceipt -and ($first.depth_samples -ne $expectedSamples -or
             $first.depth_near -ne $(if ($Reversed) { 0.8 } else { 0.2 }) -or
             $first.depth_far -ne $(if ($Reversed) { 0.2 } else { 0.8 }))) {
-        throw 'Unexpected DX10 depth sample count or planes.'
+        throw 'Unexpected source depth sample count or planes.'
     }
     if ($Complementary -and (!$ClosingClear -or $null -eq $ViewportMax -or $first.depth_complementary -isnot [bool] -or
         !$first.depth_complementary -or $last.depth_complementary_frames -ne $expectedDraws)) {
@@ -358,10 +364,10 @@ function Assert-PipelineDepthScene($Events, [int]$GapAt, [int]$GapFrames, [int]$
     if ($observeViewport) {
         $maxDepth = [single]($ViewportMax ?? 1.0)
         $clears = if ($ClosingClear) { $expectedDraws } else { 0 }
-        $far = if ($Complementary) { $maxDepth + 0.8 * (1.0 - $maxDepth) } else { 0.8 * $maxDepth }
+        $far = if ($Complementary) { $maxDepth + 0.8 * (1.0 - $maxDepth) } else { $(if ($Reversed) { 0.2 } else { 0.8 }) * $maxDepth }
         if ($first.depth_clear_before_present -ne [int]$ClosingClear -or $last.depth_closing_clears -ne $clears -or
             $null -eq $first.depth_viewport_max -or [single]$first.depth_viewport_max -ne $maxDepth -or
-            [math]::Abs($first.depth_near - 0.2 * $maxDepth) -gt 1e-7 -or
+            [math]::Abs($first.depth_near - $(if ($Reversed) { 0.8 } else { 0.2 }) * $maxDepth) -gt 1e-7 -or
             [math]::Abs($first.depth_far - $far) -gt 1e-7) {
             throw 'Unexpected DX11 viewport depth range or closing clear count.'
         }

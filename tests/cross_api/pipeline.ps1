@@ -29,6 +29,8 @@ param(
     [ValidateSet('none','default','allowed','disallowed','application')][string]$VkFse,
     [ValidateRange(0,1)][int]$SourceSyncInterval = -1,
     [ValidateSet('10','10.0','10.1')][string]$Dx10FeatureLevel,
+    [ValidateRange(1,2)][int]$SourceDepthDX9,
+    [ValidateRange(1,2)][int]$SourceDepthGL,
     [ValidateRange(1,2)][int]$SourceDepthDX10,
     [ValidateRange(1,2)][int]$SourceDepthDX11,
     [switch]$DepthScene,
@@ -353,6 +355,8 @@ try {
     if ($ResizeRestoreAt) { $request.resize_restore_at = $ResizeRestoreAt }
     if ($NoWglProxy) { $request.no_wgl_proxy = $true }
     if ($WglCdsProbe) { $request.wgl_cds_probe = $WglCdsProbe.ToUpperInvariant() }
+    if ($SourceDepthDX9) { $request.source_depth_dx9 = $SourceDepthDX9 }
+    if ($SourceDepthGL) { $request.source_depth_gl = $SourceDepthGL }
     if ($SourceDepthDX10) { $request.source_depth_dx10 = $SourceDepthDX10 }
     if ($DevDepthDX10) { $request.dev_depth_dx10 = 'cpu' }
     if ($SourceDepthDX11) { $request.source_depth_dx11 = $SourceDepthDX11 }

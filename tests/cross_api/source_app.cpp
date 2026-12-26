@@ -678,12 +678,16 @@ int RunSource(int argc, wchar_t** argv) {
     Check(!level10 || api == L"dx10.1", "--dx10-feature-level requires --api dx10.1");
     Check(!auto_resize_client || ((dx10 || api == L"dx11") && !switch_at && !idle_probe),
           "--auto-resize-client requires one DX10, DX10.1 or DX11 window without an idle probe");
-    Check(!depth.enabled || ((dx10 || api == L"dx11") && !switch_at && abrupt_at == UINT32_MAX),
-          "--depth-scene requires a single DX10, DX10.1 or DX11 window and a clean exit");
-    Check((!depth.samples && !depth.reversed) || (depth.enabled && dx10),
-          "--depth-samples and --depth-reversed require a DX10 or DX10.1 depth scene");
-    Check(!dx10 || (!depth.ObserveViewport() && !depth.complementary && depth.action == DepthAction::NONE),
-          "depth viewport, closing clear, partition and gap actions require DX11");
+    const bool depth9 = api == L"dx9ex", depth_gl = api == L"gl";
+    Check(!depth.enabled || ((dx10 || api == L"dx11" || depth9 || depth_gl) && !switch_at && abrupt_at == UINT32_MAX),
+          "--depth-scene requires one DX9Ex, DX10/10.1, DX11 or OpenGL source and a clean exit");
+    Check(!depth.samples || (depth.enabled && (dx10 || ((depth9 || depth_gl) && depth.samples == 1))),
+          "this source supports only its own depth sample counts");
+    Check(!depth.reversed || (depth.enabled && (dx10 || depth9 || depth_gl)),
+          "--depth-reversed requires a DX9Ex, DX10/10.1 or OpenGL depth scene");
+    Check(api == L"dx11" || (!depth.viewport_set && !depth.complementary && depth.action == DepthAction::NONE
+                               && (!depth.clear_before_present || depth_gl)),
+          "viewport, partitions and gap actions require DX11; a closing clear requires DX11 or OpenGL");
     Check(!depth.ObserveViewport() || depth.enabled, "depth viewport and closing clear require --depth-scene");
     Check(!depth.complementary || (depth.clear_before_present && depth.viewport_set
                                     && depth.viewport_max > 0 && depth.viewport_max < 1),
@@ -726,7 +730,9 @@ int RunSource(int argc, wchar_t** argv) {
     Check(!startup_resize_style || (auto_resize_client && resize_at != UINT32_MAX && !fixed_client),
           "--use-startup-resize-style requires --auto-resize-client and --resize-at without a fixed client");
     const Size original_size = size;
-    Check(dxgi_api || !fixed_client, "independent client size requires DXGI");
+    // Windowed D3D9/Ex can render a fixed back buffer into a larger client, just like DXGI.
+    Check(dxgi_api || (d3d9 && !modes.Exclusive()) || !fixed_client,
+          "independent client size requires DXGI or a windowed D3D9 swapchain");
     if (client.width || client.height) {
       Check(client.width && client.height, "--client-width and --client-height must both be set");
     } else {
@@ -895,14 +901,14 @@ int RunSource(int argc, wchar_t** argv) {
     const auto create_renderer = [&](HWND hwnd) -> std::unique_ptr<Renderer> {
       if (d3d9) {
         const auto version = api == L"dx9" ? Dx9::Api::CLASSIC : (api == L"dx9ex" ? Dx9::Api::EX : Dx9::Api::ON12);
-        auto source = std::make_unique<Dx9>(hwnd, version, sync, (modes.Exclusive() ? desktop.monitor : nullptr));
+        auto source = std::make_unique<Dx9>(hwnd, version, sync, (modes.Exclusive() ? desktop.monitor : nullptr), depth);
         source->trace_reset = diagnose_reset;
         if (initial) {
           source->SetDesktop(initial);
         }
         return source;
       }
-      if (api == L"gl") return std::make_unique<Gl>(hwnd, sync);
+      if (api == L"gl") return std::make_unique<Gl>(hwnd, sync, depth);
       if (api == L"vk") {
         return std::make_unique<Vulkan>(hwnd, vk_semaphore, requested, sync, signal,
                                         signal == Signal::HDR10 && !metadata.disabled, vk_fse);
@@ -921,6 +927,11 @@ int RunSource(int argc, wchar_t** argv) {
                                           level10 ? level10 : D3D10_FEATURE_LEVEL_10_1, auto_resize_client);
     };
     const auto create_start = Qpc();
+    const auto scene_depth = [&](Renderer* source) -> const DepthScene& {
+      if (depth9) return static_cast<Dx9*>(source)->Depth();
+      if (depth_gl) return static_cast<Gl*>(source)->Depth();
+      return static_cast<DxgiSource*>(source)->Depth();
+    };
     auto renderer = create_renderer(window.get());
     Window secondary(nullptr, &DestroyWindow);
     std::unique_ptr<Renderer> alternate;
@@ -982,7 +993,7 @@ int RunSource(int argc, wchar_t** argv) {
                   "\"depth_near\":%.9g,\"depth_far\":%.9g,\"depth_gap_at\":%u,\"depth_gap_frames\":%u",
                   depth.reversed ? "GREATER" : "LESS", depth.reversed ? 0u : 1u,
                   depth.NearDepth(), depth.FarDepth(), depth.gap_at, depth.gap_frames);
-      if (dx10) std::printf(",\"depth_samples\":%u", static_cast<DxgiSource*>(renderer.get())->Depth().samples);
+      if (dx10 || depth9 || depth_gl) std::printf(",\"depth_samples\":%u", scene_depth(renderer.get()).samples);
       if (depth.complementary) std::printf(",\"depth_complementary\":true");
       if (depth.ObserveViewport()) {
         std::printf(",\"depth_clear_before_present\":%u,\"depth_viewport_max\":%.9g",
@@ -1456,13 +1467,13 @@ int RunSource(int argc, wchar_t** argv) {
       });
       const auto rendered = api == L"vk" ? static_cast<Vulkan*>(active)->Extent() : size;
       if (depth.enabled) {
-        const auto& actual = static_cast<DxgiSource*>(active)->Depth();
+        const auto& actual = scene_depth(active);
         if (actual.generation != depth_generation || actual.bound != depth_bound || actual.performed != depth_action) {
           std::printf("{\"event\":\"depth_scene\",\"frame\":%u,\"hwnd\":%llu,\"generation\":%u,"
                       "\"bound\":%u,\"width\":%u,\"height\":%u,\"present_qpc\":%lld,\"return_qpc\":%lld,\"hr\":%ld",
                       frame, window_id(window.get()), actual.generation, static_cast<unsigned>(actual.bound),
                       rendered.width, rendered.height, presenting, done, result);
-          if (dx10) std::printf(",\"depth_samples\":%u", actual.samples);
+          if (dx10 || depth9 || depth_gl) std::printf(",\"depth_samples\":%u", actual.samples);
           if (depth.action != DepthAction::NONE) {
             std::printf(",\"action\":\"%s\",\"action_qpc\":%lld,\"action_return_qpc\":%lld",
                         DepthActionName(actual.performed), actual.action_qpc, actual.action_return_qpc);
@@ -1519,7 +1530,7 @@ int RunSource(int argc, wchar_t** argv) {
           const auto id = window_id(use_secondary ? secondary.get() : window.get());
           Check(std::fprintf(csv.get(), ",%llu,%u", id, stamp) > 0, "write CSV window");
         } else if (depth.enabled) {
-          const auto& actual = static_cast<DxgiSource*>(active)->Depth();
+          const auto& actual = scene_depth(active);
           Check(std::fprintf(csv.get(), ",%u,%u", depth_generation, static_cast<unsigned>(depth_bound)) > 0,
                 "write CSV depth");
           if (depth.action != DepthAction::NONE) {
