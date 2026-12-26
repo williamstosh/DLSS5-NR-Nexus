@@ -122,6 +122,23 @@ class Selection {
     invalid_ = false;
   }
   bool Watching() const noexcept { return frame && !invalid_; }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  struct Evidence {
+    uint64_t chosen = 0;
+    size_t targets = 0;
+    bool invalid = false, pending = false, known = false, supported = false;
+    int direction = 0;
+  };
+  Evidence InspectCurrent() const noexcept {
+    Evidence e{.chosen = chosen_, .targets = targets_.size(), .invalid = invalid_, .pending = pending_};
+    if (const auto it = targets_.find(DEFAULT_DEPTH); it != targets_.end()) {
+      e.known = true;
+      e.supported = it->second.supported;
+      e.direction = it->second.frame == frame ? it->second.direction : 0;
+    }
+    return e;
+  }
+#endif
   void Reject() noexcept { if (frame) invalid_ = true; }
   void Destroy(uint64_t handle) {
     const auto it = targets_.find(InvalidationKey(handle));
@@ -362,6 +379,9 @@ struct Device {
 #if defined(NR_NEXUS_DEV_CONTROL)
   ColorHint color;
   ULONGLONG next_hint = 0;
+  uint32_t clear_events = 0, draw_events = 0, rejected_reads = 0, whole_clears = 0, whole_draws = 0;
+  uint64_t last_clear = 0, last_draw = 0;
+  ULONGLONG next_report = 0;
 #endif
 
   bool Owns(const Scope& scope) const {
@@ -483,6 +503,18 @@ inline void Inspect(api::command_list* list, api::resource_view view, const floa
   bool inspect_color = false;
 #endif
   Visit(device, [&](Device& owner) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (clear) {
+      ++owner.clear_events;
+      owner.whole_clears += valid && state.whole && !rects;
+      owner.last_clear = view.handle;
+    } else {
+      ++owner.draw_events;
+      owner.whole_draws += valid && state.whole;
+      owner.last_draw = state.handle;
+    }
+    owner.rejected_reads += !valid;
+#endif
     if (!valid || owner.pick.frame != frame) owner.pick.Reject();
     else if (clear) {
       state.whole &= rects == 0;
@@ -583,16 +615,35 @@ inline Source Seal(api::command_queue* queue, api::swapchain* chain) noexcept {
   Source result;
 #if defined(NR_NEXUS_DEV_CONTROL)
   internal::ColorHint hint;
+  char diagnostic[512]{};
 #endif
   internal::Visit(queue->get_device(), [&](internal::Device& owner) {
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (owner.color.frame == owner.pick.frame) hint = owner.color;
+    const auto now = GetTickCount64();
+    if (now >= owner.next_report) {
+      owner.next_report = now + 1000;
+      const auto e = owner.pick.InspectCurrent();
+      std::snprintf(diagnostic, sizeof(diagnostic),
+          "NR-BRIDGE depth_gl evidence=cpu_events identified=%u owner=%u queues=%zu chains=%zu frame=%llu "
+          "pending=%u invalid=%u targets=%zu default_known=%u default_supported=%u default_direction=%d "
+          "chosen=0x%llx clears=%u whole_clears=%u draws=%u whole_draws=%u failed_reads=%u "
+          "clear_handle=0x%llx draw_handle=0x%llx size=%ux%u",
+          static_cast<unsigned>(scope.context != nullptr), static_cast<unsigned>(owner.Owns(scope)),
+          owner.queues.size(), owner.chains.size(), owner.pick.frame,
+          static_cast<unsigned>(e.pending), static_cast<unsigned>(e.invalid), e.targets, static_cast<unsigned>(e.known),
+          static_cast<unsigned>(e.supported), e.direction, e.chosen, owner.clear_events, owner.whole_clears,
+          owner.draw_events, owner.whole_draws, owner.rejected_reads, owner.last_clear, owner.last_draw,
+          scope.width, scope.height);
+      owner.clear_events = owner.whole_clears = owner.draw_events = owner.whole_draws = owner.rejected_reads = 0;
+    }
 #endif
     if (scope.context && owner.Owns(scope)) result = owner.pick.Seal(scope);
     else owner.pick.Reset();
     internal::Refresh();
   });
 #if defined(NR_NEXUS_DEV_CONTROL)
+  if (diagnostic[0]) reshade::log::message(reshade::log::level::info, diagnostic);
   if (hint.frame && result.generation) hint.Report(result);
 #endif
   return result;

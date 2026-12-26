@@ -101,6 +101,8 @@ struct __declspec(uuid("7509c2cc-48cc-4207-9bdf-7cd3d114bef2")) Output {
     uint64_t forwarded = 0, color_accepted = 0;
     uint32_t requested = 0, converted = 0;
   } depth9;
+  uint64_t depth_gl_report = 0;
+  uint32_t depth_gl_finish_calls = 0, depth_gl_armed = 0;
 #endif
 };
 
@@ -532,6 +534,23 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               sink.BeginFrame(window, source_api, color, metadata,
                   path == bridge::GlSource::Route::EXTERNAL_D3D12 && can_export_depth && source_depth_gl);
             });
+#if defined(NR_NEXUS_DEV_CONTROL)
+        const auto tick = GetTickCount64();
+        if (tick >= output->depth_gl_report) {
+          output->depth_gl_report = tick + 1000;
+          const auto* page = sink.State();
+          char text[320]{};
+          std::snprintf(text, sizeof(text),
+              "NR-BRIDGE depth_gl evidence=source_export mode=%u supported=%u route_enabled=%u demand=%u "
+              "sealed=%llu export_stage=%u finishes=%u armed=%u accepted=%u",
+              source_depth_gl, static_cast<unsigned>(output->gl.DepthSupported()), page ? page->route.depth_enabled : 0,
+              static_cast<unsigned>(sink.RequestedDepth()), gl_depth.generation,
+              static_cast<unsigned>(output->gl.LastDepthResult()), output->depth_gl_finish_calls,
+              output->depth_gl_armed, static_cast<unsigned>(accepted));
+          reshade::log::message(Level::info, text);
+          output->depth_gl_finish_calls = output->depth_gl_armed = 0;
+        }
+#endif
         switch (output->gl.GetRoute()) {
           case bridge::GlSource::Route::EXTERNAL_D3D12: route = "external12"; break;
           case bridge::GlSource::Route::KEYED_D3D11: route = "keyed11"; break;
@@ -660,8 +679,13 @@ void Finish(api::command_queue* queue, api::swapchain* chain) {
       if (api == api::device_api::d3d9) {
         if (output->dx9.FinishPresent(&output->producer)) output->last_source = GetTickCount64();
       } else if (api == api::device_api::opengl) {
-        if (output->gl.GetRoute() == bridge::GlSource::Route::EXTERNAL_D3D12
-            && output->producer.RequestedDepth() != bridge::DepthDemand::NONE) bridge::depth_gl::Request(queue, chain);
+        [[maybe_unused]] const bool armed = output->gl.GetRoute() == bridge::GlSource::Route::EXTERNAL_D3D12
+            && output->producer.RequestedDepth() != bridge::DepthDemand::NONE
+            && bridge::depth_gl::Request(queue, chain);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        ++output->depth_gl_finish_calls;
+        output->depth_gl_armed += armed;
+#endif
       } else if (std::exchange(output->finish_vk, false)) {
         output->vk.FinishPresent(queue, chain, &output->producer);
       }

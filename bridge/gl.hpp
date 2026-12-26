@@ -35,6 +35,11 @@ class GlSource {
   ~GlSource() { Reset(); }
 
   Route GetRoute() const { return route_; }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bool DepthSupported() const noexcept { return depth_.Supported(); }
+  enum class DepthResult { NONE, MISSING_SOURCE, MISSING_PLANE, CONVERSION_FAILED, PAIRED };
+  DepthResult LastDepthResult() const noexcept { return depth_result_; }
+#endif
   uint64_t ReleaseDisagreements() const { return release_disagreements_; }
   DWORD PixelFlags() const { return pixel_flags_; }
   int SwapInterval() const { return api_.swap_interval ? api_.swap_interval() : 1; }
@@ -68,6 +73,9 @@ class GlSource {
   template <class Sink, class BeginCapture = std::nullptr_t>
   bool Present(uint32_t width, uint32_t height, Sink* sink, const depth_gl::Source& source = {},
                UINT depth_mode = 0, BeginCapture begin = nullptr) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    depth_result_ = DepthResult::NONE;
+#endif
     const auto context = wglGetCurrentContext();
     const auto dc = wglGetCurrentDC();
     if (sink == nullptr || !context || !dc || (context_ && context_ != context)
@@ -326,15 +334,26 @@ class GlSource {
         };
         GLuint depth = 0;
         if constexpr (depth_capable) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+          if (depth_mode) depth_result_ = DepthResult::MISSING_SOURCE;
+#endif
           if (depth_mode && depth_.Supported() && depth_gl::Matches(source, context, dc, width, height)) {
             const auto plane = sink->Depth12(slot, depth_mode);
             depth = depth_.Record(api_, source, slot, plane.texture_handle, plane.format, plane.generation);
+#if defined(NR_NEXUS_DEV_CONTROL)
+            depth_result_ = depth ? DepthResult::PAIRED
+                : plane.texture_handle ? DepthResult::CONVERSION_FAILED : DepthResult::MISSING_PLANE;
+#endif
             // A GL attachment/import may reject a half-float allocation even
             // when D3D12 accepts it. Before any signal, try the same slot in
             // full precision once; never substitute a plane after publication.
             if (!depth && plane.format == DXGI_FORMAT_R16_FLOAT && depth_.ImportFailed()) {
               const auto fallback = sink->Depth12(slot, 2);
               depth = depth_.Record(api_, source, slot, fallback.texture_handle, fallback.format, fallback.generation);
+#if defined(NR_NEXUS_DEV_CONTROL)
+              depth_result_ = depth ? DepthResult::PAIRED
+                  : fallback.texture_handle ? DepthResult::CONVERSION_FAILED : DepthResult::MISSING_PLANE;
+#endif
             }
           }
           if (!depth) depth_.OnColorOnly(api_);
@@ -567,6 +586,9 @@ class GlSource {
   HGLRC context_ = nullptr;
   gl::Api api_;
   depth_gl::Converter depth_;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  DepthResult depth_result_ = DepthResult::NONE;
+#endif
   Route route_ = Route::NONE;
   bool srgb_ = false;
   bool rasterizer_discard_ = false;
