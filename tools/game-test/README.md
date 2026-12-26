@@ -94,7 +94,7 @@
 - `-CrysisCompatibility WIN8RTM`（兼容 `-CrysisWin8Compatibility`）或 `-CrysisCompatibility VISTASP2` 仅用于原版 Crysis 的新启动对照，默认关闭。向本轮原版启动器或游戏的环境副本添加所选 `__COMPAT_LAYER`，已有非空值时拒绝。包括 Carrier 在内的子进程可能继承该值。`target.json` 中的 `crysis_compatibility` 只记录请求。核对实际渲染进程、模块及退出状态。不写系统兼容性设置。
 - 古墓丽影和孤岛危机的完整基准由原始进程句柄确认游戏自行退出。超时按保护流程收尾并记失败。核对 `benchmark/source.json` 的哈希、偏移和 `benchmark/result.json` 的逐轮最低、平均、最高 FPS。游戏成绩与实际显示帧率、补帧倍率分别取证。非零退出、报告缺失、过期、计数不符或解析失败均不通过。
 - `-UpgradeD3D9` 仅用于 DX9。`-CarrierIni` 从项目内模板导入 `[RenoDX.DLSS5]` 数字设置，`-Settings @{...}` 可覆盖。`-DevControl` 选 DEV 候选并打开 Carrier 统计。采集成对传入 `-CaptureScript` 和 `-CaptureSeconds`，见[采集和分析](#采集和分析)。不接受临时追加的游戏参数。
-- 新建临时 `-DevControl` 会话时，可给 `bridge_deploy.ps1` 传 `-CaptureScript ./tools/game-test/carrier_capture.py -CaptureSeconds 95 -HotSettings '1:NRUnifiedDLSSSR=1','8:NRUnifiedDLSSSR=0'`。`CaptureSeconds` 为保护时限，最少 25 秒。热切按 10 秒实测窗内的秒数安排。预检和实跑分目录，分别核验 `bridge-hot-settings.json` 与采集回执的 SHA-256。以配置回读、实际处理日志和各可见输出的帧记录分别核实热切，不能把含重建的窗口当作稳态性能。
+- 新建临时 `-DevControl` 会话时，可给 `bridge_deploy.ps1` 传 `-CaptureScript ./tools/game-test/carrier_capture.py -CaptureSeconds 95 -HotSettings '1:NRUnifiedDLSSSR=1','8:NRUnifiedDLSSSR=0'`。`CaptureSeconds` 为保护时限，最少 30 秒（采集器入口至少剩余 25 秒，另留 5 秒启动时间）。热切按 10 秒实测窗内的秒数安排。预检和实跑分目录，分别核验 `bridge-hot-settings.json` 与采集回执的 SHA-256。以配置回读、实际处理日志和各可见输出的帧记录分别核实热切，不能把含重建的窗口当作稳态性能。
 - 若要定位刷新时间来源，在本次测试进程临时设置 `NR_NEXUS_DIAGNOSE_SCAN=1`。`carrier_capture.py` 会启用 PresentMon 的 `--diagnose-scan`，跟踪时通过 `vfg_capture.py` 附加扫描事件筛选，在 `presentmon.log` 中按交换链和帧核对扫描、校正与硬件时间。不要把启用详细记录的对照混入基准，也不要用排序或插值填补倒序回执。
 - 默认从 `.local/reshade-package/` 选宿主。测试官方完整 Add-on 版时，先用 [official.ps1](../reshade-package/official.ps1) 的 `-SetupPath <本地安装器> -Directory tmp/official-input` 核验并提取两种位数的 DLL 和清单，全程不运行安装器。将 `-ReShadeBridgeDirectory tmp/official-input` 传给启动脚本。此选择覆盖两端，不能与单独的 `-ReShadePackageDirectory`、`-ReShade32PackageDirectory` 混用。DX10 的早期兼容组件只在本次已核对的代理链中生效。检查 `bridge-inputs.json` 中的宿主及候选哈希、`nrRuntime.matchesRelease`，区分本地测试依赖与发行锁。
 - 历史自编译对照可用 `-BridgeSupport` 校验定制宿主的 `compatibility` 和 `bridgeHdr`，传 `-ReShadePackageDirectory` 指定 x64 的 `stage`，`-ReShade32PackageDirectory` 指定 x86 的 `stage32`。官方预编译、未修改源码自编译和旧定制宿主分别记录。
@@ -205,7 +205,7 @@ python tests/cross_api/source_idle.py <上一步输出目录>
 
 **原生与仅 ReShade 对照。** 在支持上述采集的 DX9／DX10／DX11 场景选择 `-Native` 或 `-ReShadeOnly`，加 `-HdrRegionDll $reader -CaptureScript tools/game-test/bridge_control_capture.py -CaptureSeconds 65`。[bridge_control_capture.py](bridge_control_capture.py) 在保护期内复核游戏模块和前台，不发游戏输入。检查 `control-capture/capture.json`、`capture-review/control-client.png` 和同名 JSON。该回执只证明单次非纯色客户区采集，不能用来计算帧率或补帧倍率。
 
-Steam 受保护采集可在 `bridge_deploy.ps1` 增加 `-DevControl -CaptureScript tools/game-test/carrier_capture.py -CaptureSeconds 60`。[carrier_capture.py](carrier_capture.py) 启动时要求剩余保护时长至少 25 秒，预热 30 个不同源帧后采集 10 秒，同步采集 DEV 状态、PresentMon 和 Reflex。这里的 60 秒是 runner 保护预算。只有同一轮 `capture-complete.json` 与采集器零退出码同时成立，才放行后续退出。
+Steam 受保护采集可在 `bridge_deploy.ps1` 增加 `-DevControl -CaptureScript tools/game-test/carrier_capture.py -CaptureSeconds 60`。[carrier_capture.py](carrier_capture.py) 启动时要求剩余保护时长至少 25 秒，启动前预检要求本脚本的保护预算至少 30 秒，预热 30 个不同源帧后采集 10 秒，同步采集 DEV 状态、PresentMon 和 Reflex。这里的 60 秒是 runner 保护预算。只有同一轮 `capture-complete.json` 与采集器零退出码同时成立，才放行后续退出。
 
 | 角色 | 必须核验的证据 |
 | --- | --- |

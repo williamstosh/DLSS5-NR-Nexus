@@ -41,7 +41,7 @@ from dev_control import Client, ProtocolError
 from guard import _plain_path
 from output_lifecycle import finish, initialize, recover_orphaned_work, register_disposable, register_private_scratch, retain
 from receipt_json import write_json
-from static_capture import context, read
+from static_capture import CARRIER_CAPTURE_MIN_REMAINING, context, read
 
 
 PCL = "{0d216f06-82a6-4d49-bc4f-8f38ae56efab}"
@@ -1789,7 +1789,7 @@ class ProtectedHot:
 
 def capture_runner(run):
     run, source, _, remaining = context(run, __file__, static_budget=False)
-    if remaining < 25:
+    if remaining < CARRIER_CAPTURE_MIN_REMAINING:
         raise TimeoutError("Insufficient runner hold for ten seconds plus startup and cleanup")
     binding = runner_binding(run, source)
     protected = None

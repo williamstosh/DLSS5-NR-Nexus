@@ -85,6 +85,18 @@ function Get-VerifiedBridgeHost([string]$Stage, [string]$Architecture) {
     }
 }
 
+function Assert-BridgeCaptureBudget {
+    if (!$CaptureScript) { return }
+    $actual = (Resolve-Path -LiteralPath $CaptureScript).Path
+    $carrier = (Resolve-Path -LiteralPath (Join-Path $project 'tools/game-test/carrier_capture.py')).Path
+    # static_capture.CARRIER_CAPTURE_MIN_HOLD: 25 seconds remaining at
+    # collector entry plus five seconds for launching the Python process.
+    # A different capture script owns its own measurement and budget.
+    if ($actual -ieq $carrier -and $CaptureSeconds -lt 30) {
+        throw 'carrier_capture.py requires at least 30 seconds of protected hold (25 seconds remaining plus startup time).'
+    }
+}
+
 function Get-BridgeDisplayRequest {
     if ([bool]$Width -ne [bool]$Height) { throw 'Supply both Width and Height or leave both unspecified.' }
     $launch = @{}
@@ -388,7 +400,7 @@ function Write-BridgeHotSettings([string]$Directory) {
     # always ten seconds, including any runtime transitions in the schedule.
     $capture = Join-Path $project 'tools/game-test/carrier_capture.py'
     if (!$DevControl -or $Native -or $ReShadeOnly -or $RhiServicePlan -or $Recover -or
-        $CaptureSeconds -lt 25 -or !$CaptureScript -or
+        $CaptureSeconds -lt 30 -or !$CaptureScript -or
         (Resolve-Path -LiteralPath $CaptureScript).Path -ine $capture) {
         throw 'HotSettings requires a new temporary DEV Carrier and a timed carrier_capture.py run.'
     }
@@ -427,6 +439,7 @@ function Invoke-BridgeCaptureAnalysis([string]$Directory, [int]$RunnerCode) {
 }
 
 $Game = $Game.ToLowerInvariant()
+Assert-BridgeCaptureBudget
 if ($ReShadeBridgeDirectory) {
     if ($ReShadePackageDirectory -or $ReShade32PackageDirectory) {
         throw 'Choose ReShadeBridgeDirectory or individual ReShade package directories.'

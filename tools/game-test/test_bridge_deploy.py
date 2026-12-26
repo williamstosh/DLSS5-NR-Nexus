@@ -75,7 +75,7 @@ $plan = [scriptblock]::Create(($ast.ParamBlock.Extent.Text, $fn.Extent.Text,
 $base = @{Game='tomb-raider-2013'; BridgeRoot=$env:TMPDIR; DevControl=$true; Python=$env:HOT_TEST_PYTHON;
           CaptureScript='tools/game-test/carrier_capture.py'; CaptureSeconds=65; HotSettings=@('1:NRUnifiedDLSSSR=1')}
 foreach ($change in @(@{DevControl=$false}, @{ReShadeOnly=$true}, @{Native=$true}, @{Recover=$true},
-        @{RhiServicePlan='owned'}, @{CaptureSeconds=24}, @{CaptureScript='tools/game-test/bridge_control_capture.py'},
+        @{RhiServicePlan='owned'}, @{CaptureSeconds=24}, @{CaptureSeconds=29}, @{CaptureScript='tools/game-test/bridge_control_capture.py'},
         @{HotSettings=@('10:NRUnifiedDLSSSR=1')}, @{HotSettings=@('3:NRUnifiedDLSSSR=1','2:NRUnifiedDLSSSR=0')})) {
     $bad = $base.Clone()
     foreach ($key in $change.Keys) { $bad[$key] = $change[$key] }
@@ -95,6 +95,45 @@ $hash
         self.assertEqual(run.stdout.decode().strip().lower(), hashlib.sha256(data).hexdigest())
         self.assertEqual(json.loads(data), {"schema": "nr-nexus-bridge-hot/1", "seconds": 10,
                                             "hot_settings": ["1:NRUnifiedDLSSSR=1"]})
+
+    def test_carrier_capture_budget_is_checked_before_payload(self):
+        from static_capture import CARRIER_CAPTURE_MIN_HOLD, CARRIER_CAPTURE_MIN_REMAINING
+
+        # Exercise the exact option check without entering deployment or Steam.
+        (self.root / "carrier_capture.py").write_text("# unrelated collector", encoding="utf8")
+        script = r"""
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$project = $PWD.Path
+$path = Join-Path $project 'tools/game-test/bridge_deploy.ps1'
+$errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
+if ($errors.Count) { throw $errors[0] }
+$fn = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                          $n.Name -eq 'Assert-BridgeCaptureBudget'}, $false)
+$check = [scriptblock]::Create(($ast.ParamBlock.Extent.Text, $fn.Extent.Text,
+                               'Assert-BridgeCaptureBudget' -join [Environment]::NewLine))
+$base = @{Game='portal2'; BridgeRoot=$env:TMPDIR; CaptureScript='tools/game-test/carrier_capture.py'}
+$minimum = [int]$env:TEST_CARRIER_MIN_HOLD
+foreach ($hold in 0, 10, 25, ($minimum - 1)) {
+    try { & $check @base -CaptureSeconds $hold; throw 'unexpected success' }
+    catch { if ($_.Exception.Message -notmatch "requires at least $minimum seconds") { throw } }
+}
+foreach ($hold in $minimum, 60, 65) {
+    & $check @base -CaptureSeconds $hold
+}
+$base.CaptureScript = 'tools/game-test/bridge_control_capture.py'
+& $check @base -CaptureSeconds 10
+$base.CaptureScript = Join-Path $env:TMPDIR 'carrier_capture.py'
+& $check @base -CaptureSeconds 10
+& $check -Game portal2 -BridgeRoot $env:TMPDIR
+"""
+        self.assertEqual(CARRIER_CAPTURE_MIN_HOLD, CARRIER_CAPTURE_MIN_REMAINING + 5)
+        env = os.environ | {key: str(self.root) for key in ("TEMP", "TMP", "TMPDIR")}
+        env["TEST_CARRIER_MIN_HOLD"] = str(CARRIER_CAPTURE_MIN_HOLD)
+        run = subprocess.run(runner.PS + [script], cwd=Path(deploy.__file__).resolve().parents[2],
+                             env=env, capture_output=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr.decode(errors="replace"))
 
     def test_display_request_binds_the_launch_without_forwarding_source_controls(self):
         # Parse only the parameter block and pure option resolver. The Steam entry point never runs.

@@ -1069,6 +1069,42 @@ with (patch.object(runner.normal_process, 'require_normal_context', report_conte
         worker_result = json.loads((source.parent / 'result.json').read_text(encoding='utf-8'))
         self.assertEqual(worker_result['error'], 'synthetic worker stop')
 
+    def test_frozen_steam_worker_imports_capture_budget_from_sealed_source(self):
+        cfg = self.session.cfg | dict(game='portal2', steam_scene='window', scenario='window',
+                                     lock_files=[], restorable_files=[], carrier=True)
+        with (mock.patch('guard.ProtectedFiles', side_effect=RuntimeError('synthetic stop before launch')),
+              mock.patch.object(runner, 'crash_reports', return_value={}),
+              mock.patch.object(runner.crash_evidence, 'collect', return_value={})):
+            runner.run_attempt(cfg, self.out / 'attempt')
+        source = self.out / 'attempt/source'
+        # The isolated worker must resolve its own import graph, not the
+        # checkout on PYTHONPATH. Exercise the exact import in runner.worker.
+        code = '''
+from pathlib import Path
+from unittest.mock import patch
+import runner
+import steam_game
+import static_capture
+
+assert Path(static_capture.__file__).resolve().parent == Path.cwd()
+assert steam_game.CARRIER_CAPTURE_MIN_HOLD == static_capture.CARRIER_CAPTURE_MIN_HOLD
+with patch.object(steam_game, 'SteamSession', side_effect=RuntimeError('synthetic stop before launch')):
+    try:
+        runner.worker(Path.cwd().parent)
+    except RuntimeError as error:
+        assert str(error) == 'synthetic stop before launch'
+    else:
+        raise AssertionError('worker did not construct SteamSession')
+'''
+        env = os.environ | {name: str(self.out) for name in ('TEMP', 'TMP', 'TMPDIR')}
+        result = runner.subprocess.run([sys.executable, '-B', '-E', '-c', code],
+                                       cwd=source, env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads((source.parent / 'source-manifest.json').read_text(encoding='utf-8'))
+        files = {item['name']: item['sha256'] for item in manifest['files']}
+        self.assertEqual(files['static_capture.py'], runner.sha(source / 'static_capture.py'))
+        self.assertEqual(files['static_capture.py'], runner.sha(runner.HERE / 'static_capture.py'))
+
     def test_transient_failure_retries_at_most_twice_and_keeps_attempt_records(self):
         cfg = dict(executable='game.exe', scenario='smoke')
         failure = dict(result='failed', guard='verified_original_hashes_and_released', error='scene_load_timeout')

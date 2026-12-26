@@ -2061,7 +2061,7 @@ def run_attempt(cfg, out):
                       'hang_evidence.py', 'temporary_mod.py', 'witcher_debug.py')
     if cfg.get('steam_scene'):
         worker_sources += ('steam_game.py', 'stray_scene.py', 'virtual_controller.py', 'steam_tracking.py',
-                           'ffxv_scene.py', 'bridge_curse_scene.py')
+                           'ffxv_scene.py', 'bridge_curse_scene.py', 'static_capture.py')
         if cfg.get('carrier') or cfg.get('bridge_control'):
             worker_sources += ('carrier_guard.py',)
         if cfg.get('private_vulkan_layer'):

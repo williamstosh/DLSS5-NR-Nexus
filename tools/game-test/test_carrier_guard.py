@@ -154,6 +154,28 @@ class CarrierTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "bridge root"):
             steam_game.resolve_target(self.args, location=self.location)
 
+    def test_carrier_capture_hold_rejects_short_budget_without_other_script_restrictions(self):
+        from static_capture import CARRIER_CAPTURE_MIN_HOLD
+
+        self.args.capture_script = Path(steam_game.__file__).with_name("carrier_capture.py")
+        for hold in (10, 25, CARRIER_CAPTURE_MIN_HOLD - 1):
+            with self.subTest(hold=hold):
+                self.args.capture_seconds = hold
+                with self.assertRaisesRegex(ValueError, f"requires at least {CARRIER_CAPTURE_MIN_HOLD} seconds"):
+                    steam_game.validate_target(self.args)
+        for hold in (CARRIER_CAPTURE_MIN_HOLD, 65):
+            self.args.capture_seconds = hold
+            steam_game.validate_target(self.args)
+        self.args.capture_seconds = 10
+        self.args.capture_script = Path(steam_game.__file__).with_name("bridge_control_capture.py")
+        steam_game.validate_target(self.args)
+        same_name = self.base / "carrier_capture.py"
+        same_name.write_text("# unrelated collector", encoding="utf8")
+        self.args.capture_script = same_name
+        steam_game.validate_target(self.args)
+        self.args.capture_script, self.args.capture_seconds = None, 0
+        steam_game.validate_target(self.args)
+
     def test_portal_no_msaa_preserves_video_configuration(self):
         self.legacy_files()
         self.args.portal_no_msaa = True

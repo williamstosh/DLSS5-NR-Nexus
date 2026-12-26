@@ -22,6 +22,7 @@ import runner
 import stray_scene
 import ffxv_scene
 import steam_tracking
+from static_capture import CARRIER_CAPTURE_MIN_HOLD, CARRIER_CAPTURE_MIN_REMAINING
 import virtual_controller
 import bridge_curse_scene
 
@@ -3251,6 +3252,11 @@ def display_arguments(cfg, profile, args):
 
 
 def validate_target(args):
+    script = getattr(args, "capture_script", None)
+    if (script and Path(script).resolve() == Path(__file__).with_name("carrier_capture.py").resolve()
+            and args.capture_seconds < CARRIER_CAPTURE_MIN_HOLD):
+        raise ValueError(f"carrier_capture.py requires at least {CARRIER_CAPTURE_MIN_HOLD} seconds "
+                         f"of protected hold ({CARRIER_CAPTURE_MIN_REMAINING} seconds remaining plus startup time)")
     if getattr(args, "portal_no_msaa", False) and (
             args.game != "portal2" or getattr(args, "recover_bridge", False)):
         raise ValueError("--portal-no-msaa requires a new Portal 2 Direct3D launch")

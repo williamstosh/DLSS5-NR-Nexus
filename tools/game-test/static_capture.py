@@ -11,6 +11,10 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 STAGES = ('Render', 'Upscaled', 'Present')
+# Carrier's ten-second measured interval, warmup and cleanup require 25
+# seconds remaining at entry. Reserve five more for the Python process startup.
+CARRIER_CAPTURE_MIN_REMAINING = 25
+CARRIER_CAPTURE_MIN_HOLD = CARRIER_CAPTURE_MIN_REMAINING + 5
 
 
 def read(path):
