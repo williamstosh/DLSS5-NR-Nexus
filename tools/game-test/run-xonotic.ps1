@@ -17,6 +17,7 @@ param(
     [string]$CandidateDirectory,
     [string]$CarrierReShadeIni,
     [switch]$BridgeSupport,
+    [ValidateRange(0,2)][int]$SourceDepthGL = 0,
     [string]$ReShadeBridgeDirectory,
     [string]$OfficialCarrierDirectory,
     [switch]$NoWglProxy,
@@ -108,6 +109,7 @@ try {
         $arguments += @('--wgl-component', ($component | ConvertTo-Json -Depth 4 -Compress))
     }
     if ($BridgeSupport) { $arguments += '--bridge-support' }
+    if ($SourceDepthGL) { $arguments += @('--source-depth-gl', "$SourceDepthGL") }
     if ($BridgeStats) { $arguments += '--stats' }
     if ($CaptureWindow) { $arguments += '--capture' }
 

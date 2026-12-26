@@ -379,8 +379,11 @@ def make_plan(args):
     official_carrier = getattr(args, "official_carrier_directory", None)
     wgl = getattr(args, "wgl_component", None)
     no_wgl = getattr(args, "no_wgl_proxy", False)
+    depth_gl = getattr(args, "source_depth_gl", 0)
+    if depth_gl not in (0, 1, 2):
+        raise ValueError("SourceDepthGL requires 0, 1 or 2")
     if args.native and (args.candidate or args.ini or args.stats or args.capture_seconds or bridge_support or official_carrier
-                        or args.fullscreen_mode or wgl or no_wgl):
+                        or args.fullscreen_mode or wgl or no_wgl or depth_gl):
         raise ValueError("Native control cannot use carrier inputs or telemetry")
     if not args.native and not args.candidate:
         raise ValueError("Select -Native or provide -CandidateDirectory")
@@ -429,6 +432,7 @@ def make_plan(args):
                 output_directory=str(out), staging_executable=str(out / PROCESSOR) if candidate else None,
                 bridge_support=bridge_support and not stock, hosts=hosts, bridge=bridge,
                 **({"wgl_component": wgl} if wgl else {}), **({"no_wgl_proxy": True} if no_wgl else {}),
+                **({"source_depth_gl": depth_gl} if depth_gl else {}),
                 assets=assets,
                 width=args.width, height=args.height, display_mode=args.display_mode, runs=args.runs, timeout=args.timeout,
                 fullscreen_mode=args.fullscreen_mode, process_dpi_aware=args.process_dpi_aware, hdr_region=region,
@@ -620,8 +624,12 @@ def carrier_config(plan, out):
                              addon=ADDON, hashes=hashes, optional=[p for p in hashes if Path(p).name in optional]))
 
 
-def source_ini(fullscreen_mode, *, upgrade_d3d9=False, wgl=None, early_only=False):
+def source_ini(fullscreen_mode, *, upgrade_d3d9=False, wgl=None, early_only=False, depth_gl=0):
     ini = COMMON_INI + "[NR-Nexus-Bridge]\nEnabled=1\n"
+    if depth_gl not in (0, 1, 2):
+        raise ValueError("SourceDepthGL requires 0, 1 or 2")
+    if depth_gl:
+        ini += f"SourceDepthGL={depth_gl}\n"
     if upgrade_d3d9:
         ini += "UpgradeD3D9=1\n"
     if fullscreen_mode is not None:
@@ -658,7 +666,8 @@ def setup(out, plan, stack):
     cfg = carrier_config(plan, out)
     stack.enter_context(carrier_guard.fixed_inputs(cfg))
     with (out / "ReShade.ini").open("x", encoding="ascii") as stream:
-        stream.write(source_ini(plan["fullscreen_mode"], wgl=plan.get("wgl_component")))
+        stream.write(source_ini(plan["fullscreen_mode"], wgl=plan.get("wgl_component"),
+                                depth_gl=plan.get("source_depth_gl", 0)))
     with (out / PROCESSOR.parent / "ReShade.ini").open("x", encoding="ascii") as stream:
         stream.write(COMMON_INI + "[RenoDX.DLSS5.Update]\nAutoCheck=0\n[RenoDX.DLSS5]\n")
         for key, value in plan["settings"].items():
@@ -1365,6 +1374,7 @@ def main():
     parser.add_argument("--realtime", action="store_true")
     parser.add_argument("--source-fps", type=int, default=0)
     parser.add_argument("--bridge-support", action="store_true")
+    parser.add_argument("--source-depth-gl", type=int, choices=(0, 1, 2), default=0)
     parser.add_argument("--reshade-bridge-directory", type=Path)
     parser.add_argument("--official-carrier-directory", type=Path)
     parser.add_argument("--wgl-component", type=json.loads)

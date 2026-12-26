@@ -205,6 +205,14 @@ class Xonotic(unittest.TestCase):
             self.assertEqual(plan["staging_executable"], str(target / x.PROCESSOR))
             self.assertEqual(plan["output_directory"], str(target))
             self.assertNotIn("hot_settings", plan)
+            self.assertNotIn("source_depth_gl", plan)
+            for mode in (1, 2):
+                self.args.source_depth_gl = mode
+                depth = x.make_plan(self.args)
+                self.assertEqual(depth["source_depth_gl"], mode)
+                self.assertIn(f"Enabled=1\nSourceDepthGL={mode}\n", x.source_ini(None, depth_gl=mode))
+                self.assertNotIn("SourceDepthGL", depth["settings"])
+            self.args.source_depth_gl = 0
             import carrier_capture
             links.append(dict(relative=str(x.PROCESSOR.parent / carrier_capture.MONITOR), source="npm", sha256="c"))
             self.args.capture_seconds = 5
@@ -261,6 +269,21 @@ class Xonotic(unittest.TestCase):
         self.assertNotIn("[PROXY]", dxvk)
         self.assertIn("[ADDON]\nLoadFromDllMain=nexus-wgl32.dll", dxvk)
         self.assertNotIn("nexus-wgl", x.source_ini("borderless"))
+
+    def test_source_depth_gl_is_optional_source_only_and_not_a_native_control(self):
+        self.assertNotIn("SourceDepthGL", x.source_ini(None))
+        for mode in (1, 2):
+            self.args.source_depth_gl = mode
+            with self.assertRaisesRegex(ValueError, "Native control"):
+                x.make_plan(self.args)
+            ini = x.source_ini("borderless", wgl=dict(dll="nexus-wgl32.dll"), depth_gl=mode)
+            self.assertIn(f"[NR-Nexus-Bridge]\nEnabled=1\nSourceDepthGL={mode}\n", ini)
+            self.assertNotIn("SourceDepthGL", ini.split("[RenoDX.DLSS5]", 1)[1])
+        self.args.source_depth_gl = 3
+        with self.assertRaisesRegex(ValueError, "SourceDepthGL"):
+            x.make_plan(self.args)
+        with self.assertRaisesRegex(ValueError, "SourceDepthGL"):
+            x.source_ini(None, depth_gl=3)
 
     def test_proxy_checks_cds_only_for_fullscreen_and_handoff_only_for_covered_sample(self):
         plan = dict(self.plan, wgl_component=dict(dll="nexus-wgl32.dll"), fullscreen_mode="borderless",
