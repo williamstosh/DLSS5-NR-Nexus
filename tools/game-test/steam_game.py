@@ -2167,30 +2167,34 @@ class SteamSession(runner.Session):
         hud = batman_hud_text(first, packed)
         if hud or first["language"] != "en-US" or first["fallback"]:
             return hud
+        complete = batman_completed_rows(first, packed, read, frame, scale=3840 / width) if frame else None
+        if complete and batman_benchmark_screen(complete)[1]:
+            return complete
         # Windows OCR sometimes drops one isolated integer in column mode.
         # Lift the black point once, preserving the bright strokes' grayscale.
         # Require a complete second reading, checked against the original pixels.
         if not re.fullmatch(r"benchmark (?:active|complete - press esc) minimum maximum average"
                             r"(?: [1-9][0-9]{0,3}){2}", " ".join(first["text"].casefold().split())):
-            return batman_hud_column(first, packed, read, frame=frame, scale=3840 / width)
+            return batman_hud_column(first, packed, read, frame=frame, scale=3840 / width) or complete
         second = read(packed.point(lambda v: max(0, round((v - 128) * 255 / 127))), "-hud-contrast")
         hud = batman_hud_text(second, packed)
         if not hud:
-            return batman_hud_column(first, packed, read, second)
+            return batman_hud_column(first, packed, read, second) or complete
         # Keep the heading and both existing values in their original rows.
         # No text or digit from the first pass is spliced into the result.
         before = [w for line in first["lines"] for w in line["words"]]
         after = [w for line in second["lines"] for w in line["words"]]
         if first["text"].split() != [w["text"] for w in before]:
-            return None
+            return complete
         for word in before:
             match = next((w for w in after if w["text"].casefold() == word["text"].casefold()
                           and abs(w["x"] - word["x"]) <= 10 and abs(w["y"] - word["y"]) <= 12), None)
             if match is None:
-                return None
+                return complete
             after.remove(match)
         if len(after) == 1 and after[0]["text"].isdigit():
             return hud
+        return complete
 
     def batman_title_region(self, screen, path, size):
         """Resolve a displaced CITY word against the entire title and prompt in this DDA frame."""
@@ -2610,8 +2614,8 @@ class SteamSession(runner.Session):
             elif state == "complete":
                 if rows:
                     role = "result"
-                elif not unreadable:
-                    role = "unreadable-result"
+                else:
+                    role = "unreadable-result-retry" if unreadable else "unreadable-result"
                 unreadable |= not rows
             elif (steady and not active and not steady_diagnostic and sampled >= comparison_start
                   and (state == "warming" or (state == "unverified" and batman_activity_candidate(label, hud_text)
@@ -2640,16 +2644,33 @@ class SteamSession(runner.Session):
                 if not plan["complete"]:
                     self.status["functionality"] = "benchmark_active_observed"
                     return
-            if state == "complete" and rows:
+            if state == "complete":
+                score_status = "verified" if rows else "unreadable"
                 runner.dump(self.out / "batman-result.json", dict(identity=self.window, active_observed=active,
+                            completion_observed=True, capture_completed=captured if self.cfg.get("capture_hold_seconds") else None,
+                            score_status=score_status, score_method=screen.get("benchmark_score_method"),
                             units="game_reported_fps", runs=rows, image=path.name, image_sha256=runner.sha(path),
                             renderer=actual))
+                self.status.update(benchmark_completion="observed", benchmark_score_status=score_status,
+                                   benchmark_game_fps=rows if rows else None,
+                                   functionality=("engine_benchmark_results_observed" if rows
+                                                  else "engine_benchmark_completion_observed"))
                 if self.cfg.get("capture_hold_seconds") and not captured:
                     raise RuntimeError("Benchmark ended before the requested capture")
-                self.status.update(benchmark_game_fps=rows, functionality="engine_benchmark_results_observed")
                 if self.cfg.get("hdr_region"):
                     self.batman_completed_at = time.monotonic()
-                return
+                if rows:
+                    return
+                # One immediate read of the same result page is sufficient.
+                # Keep the capture and completion independently of score OCR;
+                # the completion prompt still authorizes the normal ESC route.
+                if label != "probe-result-retry":
+                    label = "probe-result-retry"
+                    time.sleep(.25)
+                    continue
+                raise RuntimeError("Batman completed but its FPS values could not be verified")
+            if unreadable:
+                raise RuntimeError("Batman completed but its FPS values could not be verified")
             if self.cfg.get("hdr_region"):
                 elapsed = time.monotonic() - self.launch_started
                 offset = next((value for value in schedule if value > elapsed), None)
@@ -3471,6 +3492,139 @@ def batman_average_glyphs(column):
             return None
         indexes.append(matches[0])
     return spans, indexes
+
+
+def batman_completed_rows(screen, packed, read, frame, *, scale=1):
+    """Read the completed HUD's distinct rows without relying on whole-column OCR."""
+    from PIL import Image, ImageFilter, ImageOps
+
+    def words(result):
+        if result.get("language") != "en-US" or result.get("fallback"):
+            return []
+        tokens = [w for line in result.get("lines", []) for w in line["words"]]
+        return tokens if result["text"].split() == [w["text"] for w in tokens] else []
+
+    caption = "Benchmark complete - press ESC Minimum Maximum Average"
+    centers = (136, 200, 265)
+    initial = words(screen)
+    title = [w for w in initial if w["y"] < 102]
+    labels = [w for w in initial if w["y"] >= 102 and w["x"] < 271]
+    if ([w["text"].casefold() for w in title + labels] != caption.casefold().split()
+            or not all(16 <= w["y"] < w["y"] + w["height"] <= 102 for w in title)
+            or any(not 50 <= w["x"] < w["x"] + w["width"] <= 268
+                   or abs(w["y"] + w["height"] / 2 - y) > 12 for w, y in zip(labels, centers))):
+        return None
+
+    # Validate the entire original number column before cropping a row. Missing
+    # digits are not evidence of a different number. A sign, touching glyphs
+    # or stray bright component falls back to the existing full-HUD reader.
+    column = packed.crop((271, 102, 392, 300))
+    ink = column.point(lambda v: 255 if v >= 160 else 0)
+    rows, counts, canonical_bounds = [], [], []
+    for y in (34, 98, 163):
+        row = ink.crop((0, y - 25, 121, y + 25))
+        box = row.getbbox()
+        runs = list(re.finditer(b"\x01+", bytes(row.getprojection()[0])))
+        if (not box or not (8 <= box[0] < box[2] and 96 <= box[2] <= 110)
+                or not 1 <= len(runs) <= 4):
+            return caption
+        for run in runs:
+            _, top, _, bottom = row.crop((run.start(), 0, run.end(), 50)).getbbox()
+            if not (15 <= run.end() - run.start() <= 26 and 29 <= bottom - top <= 38
+                    and abs(top + bottom - 50) <= 8):
+                return caption
+        rows.append(column.crop((0, y - 25, 121, y + 25)))
+        counts.append(len(runs))
+        canonical_bounds.append(box)
+        ink.paste(0, (0, y - 25, 121, y + 25))
+    if ink.getbbox():
+        return caption
+
+    # Existing full/packed OCR can supply corroborating individual digits,
+    # even if it missed another number. Never contradict an intact token.
+    known = {}
+    raw = [dict(w, x=w["x"] * scale - 948, y=w["y"] * scale - 26,
+                width=w["width"] * scale, height=w["height"] * scale) for w in words(frame)]
+    for word in initial + raw:
+        if not (271 <= word["x"] < word["x"] + word["width"] <= 395):
+            continue
+        center = word["y"] + word["height"] / 2
+        index = next((i for i, y in enumerate(centers) if abs(center - y) <= 12), None)
+        if index is None:
+            continue
+        value = word["text"]
+        if not re.fullmatch(r"[0-9A-Za-z]{1,4}", value) or len(value) != counts[index]:
+            # Geometry can expose an incomplete OCR token; it cannot establish
+            # which of the original digits was omitted.
+            if re.search(r"[-−–]", value):
+                return caption
+            continue
+        for pos, digit in enumerate(value):
+            if digit.isdigit() and known.setdefault((index, pos), digit) != digit:
+                return caption
+
+    def compatible(value, index):
+        return (re.fullmatch(r"[1-9][0-9]{0,3}", value) and len(value) == counts[index]
+                and all(known.get((index, pos), digit) == digit for pos, digit in enumerate(value)))
+
+    def recognize(index):
+        # Opposite polarity, aspect ratios and two thresholds preserve weak
+        # strokes while removing the unrelated scene/background. Require both
+        # scans to cover the whole glyph span and agree.
+        previous = None
+        for attempt, (threshold, sx, sy, invert, soften) in enumerate(
+                ((160, 1.25, 1.5, True, True), (155, .7, 1, False, True), (175, 1.5, 1.8, True, False))):
+            image = rows[index].point(lambda v: 255 if v >= threshold else 0)
+            bounds = image.getbbox()
+            if not bounds or any(abs(a - b) > 3 for a, b in zip(bounds, canonical_bounds[index])):
+                continue
+            image = image.crop(bounds)
+            if soften:
+                image = image.filter(ImageFilter.GaussianBlur(.6))
+            size = round(image.width * sx), round(image.height * sy)
+            image = image.resize(size, Image.Resampling.LANCZOS)
+            image = ImageOps.expand(image, 16)
+            if invert:
+                image = ImageOps.invert(image)
+            result = words(read(image, f"-hud-row-{index}-{attempt}"))
+            if len(result) != 1:
+                continue
+            token = result[0]
+            if (abs(token["x"] - 16) > 3 or abs(token["y"] - 16) > 3
+                    or abs(token["width"] - size[0]) > 3 or abs(token["height"] - size[1]) > 3
+                    or not compatible(token["text"], index)):
+                continue
+            value = token["text"]
+            if previous is not None:
+                return value if value == previous else None
+            previous = value
+
+    values = [recognize(index) for index in (0, 1)]
+    if None in values:
+        return caption
+    shape = batman_average_glyphs(column)
+    if shape:
+        # A stylized 9 can be OCR-read as 3. In this same frame, a uniquely
+        # matching complete glyph from the independently read min/max rows
+        # supplies stronger evidence than another lower-contrast OCR pass.
+        _, indexes = shape
+        anchors = "".join(values)
+        average = "".join(anchors[i] for i in indexes)
+        if not compatible(average, 2):
+            return caption
+        frame["benchmark_score_method"] = "same_frame_row_ocr_and_glyph_match"
+        frame["benchmark_glyphs"] = dict(minimum=values[0], maximum=values[1], average=average,
+                                         anchor_indices=indexes)
+    else:
+        average = recognize(2)
+        if average is None:
+            return caption
+        frame["benchmark_score_method"] = "same_frame_independent_row_ocr"
+    if int(values[0]) <= int(average) <= int(values[1]):
+        return caption + " " + " ".join(values + [average])
+    frame.pop("benchmark_score_method", None)
+    frame.pop("benchmark_glyphs", None)
+    return caption
 
 
 def batman_hud_column(screen, packed, read, contrast=None, *, frame=None, scale=1):

@@ -720,6 +720,49 @@ class CarrierTests(unittest.TestCase):
         ambiguous.paste(panel.crop((330, 248, 350, 282)), (330, 119))
         self.assertEqual(parse([good, good], image=ambiguous), (None, None))
 
+    def test_batman_completed_rows_with_missing_first_score_and_same_frame_glyph_match(self):
+        from PIL import Image, ImageDraw
+
+        title = "Benchmark complete - press ESC"
+        caption = title + " Minimum Maximum Average"
+        panel = Image.new("L", (907, 316))
+        draw = ImageDraw.Draw(panel)
+        for count, y in zip((2, 3, 2), (136, 200, 265)):
+            for pos in range(count):
+                x = 374 - (count - pos) * 24
+                draw.rectangle((x, y-17, x+20, y+16), fill=230)
+        first = self.batman_hud_reading(title, (None, "120", None))
+        frame = self.batman_hud_reading(title, ("5S", "120", None))
+        for word in frame["lines"][0]["words"][8:]:
+            word["x"] += 948
+            word["y"] += 26
+        def parse(values, *, source=first, glyph=None):
+            evidence = dict(frame)
+            def read(image, suffix):
+                row, attempt = map(int, suffix.rsplit("-", 2)[1:])
+                value = values[row][attempt]
+                tokens = [dict(text=value, x=16, y=16, width=image.width-32,
+                               height=image.height-32)] if value else []
+                return dict(text=value, language="en-US", fallback=False, lines=[dict(words=tokens)])
+            with patch.object(steam_game, "batman_average_glyphs", return_value=glyph):
+                result = steam_game.batman_completed_rows(source, panel, read, evidence)
+            return result, evidence
+        good = (("59", "59", ""), ("120", "120", ""), ("89", "89", ""))
+        read, proof = parse(good)
+        self.assertEqual(read, caption + " 59 120 89")
+        self.assertEqual(proof["benchmark_score_method"], "same_frame_independent_row_ocr")
+        read, proof = parse(good[:2], glyph=([], [1, 2]))
+        self.assertEqual(read, caption + " 59 120 91")
+        self.assertEqual(proof["benchmark_glyphs"]["average"], "91")
+        for bad in ((("59", "58", ""), *good[1:]), (good[0], ("12", "12", ""), good[2]),
+                    (*good[:2], ("89", "85", "")), (*good[:2], ("31", "31", ""))):
+            self.assertEqual(parse(bad)[0], caption)
+        self.assertIsNone(parse(good, source=self.batman_hud_reading("Benchmark Active", (None, "120", None)))[0])
+        # A sign or other bright component outside the expected three rows
+        # must not become a plausible positive score.
+        panel.paste(255, (282, 172, 295, 175))
+        self.assertEqual(parse(good)[0], caption)
+
     def test_batman_only_fresh_completed_result_can_request_one_escape_before_close(self):
         for age in (1, 5):
             session = steam_game.SteamSession.__new__(steam_game.SteamSession)
@@ -1650,7 +1693,7 @@ class CarrierTests(unittest.TestCase):
                 frame = {"probe-37s": activity, "probe-75s": dict(text=complete + "120 IOS") if already_finished else
                          dict(text="YR.a8enc@nark Rctive Minimum Maximum Average 120 104"),
                          "probe-95s": activity, "probe-115s": dict(text=complete + "120 IOS"),
-                         "probe-135s": dict(text=complete + "47 182 113")}.get(label, dict(text=""))
+                         "probe-result-retry": dict(text=complete + "47 182 113")}.get(label, dict(text=""))
                 path = self.out / f"{already_finished}-{label}.png"
                 path.write_bytes(label.encode("ascii"))
                 return frame, path
@@ -1666,6 +1709,42 @@ class CarrierTests(unittest.TestCase):
                     session.capture_hold.assert_called_once()
                     self.assertEqual(session.status["benchmark_game_fps"],
                                      [dict(run=1, minimum=47, maximum=182, average=113)])
+
+    def test_batman_unreadable_score_preserves_completion_capture_and_fresh_escape(self):
+        session = steam_game.SteamSession.__new__(steam_game.SteamSession)
+        session.out, session.window, session.event, session.status = self.out, self.source, Mock(), {}
+        session.cfg = dict(steam_scene="benchmark", capture_hold_seconds=10,
+                           hdr_region=True, batman=dict(api="dx11", complete=True, vsync_requested=False))
+        session.carrier = Mock(identity=dict(api="dx11"))
+        session.launch_started, clock = 100, [100]
+        session.capture_hold = Mock()
+        session.batman_sample_path = Mock(side_effect=lambda path, role: path)
+        caption = "Benchmark complete - press ESC Minimum Maximum Average 120"
+        frames = []
+        def observe(label):
+            frames.append(label)
+            data = {"probe-62s": "Benchmark Active Minimum Maximum Average 59 120 80",
+                    "probe-75s": caption, "probe-result-retry": caption}.get(label, "")
+            path = self.out / (label + ".png")
+            path.write_bytes(label.encode("ascii"))
+            return dict(text=data), path
+        session.batman_screen = observe
+        with (patch.object(steam_game.time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(steam_game.time, "sleep", side_effect=lambda d: clock.__setitem__(0, clock[0] + d))):
+            with self.assertRaisesRegex(RuntimeError, "FPS values could not be verified"):
+                session.batman_scene()
+        session.capture_hold.assert_called_once()
+        self.assertEqual(frames[-2:], ["probe-75s", "probe-result-retry"])
+        self.assertEqual(session.status["functionality"], "engine_benchmark_completion_observed")
+        self.assertEqual(session.status["benchmark_score_status"], "unreadable")
+        self.assertIsNone(session.status["benchmark_game_fps"])
+        self.assertEqual(session.batman_completed_at, clock[0])
+        result = json.loads((self.out / "batman-result.json").read_text("utf-8"))
+        self.assertTrue(result["completion_observed"])
+        self.assertTrue(result["capture_completed"])
+        self.assertEqual(result["runs"], [])
+        self.assertEqual(result["score_status"], "unreadable")
+        self.assertEqual(result["image_sha256"], runner.sha(self.out / "probe-result-retry.png"))
 
     def test_batman_region_uses_full_verified_client_and_paired_review_lifecycle(self):
         import hdr_region
