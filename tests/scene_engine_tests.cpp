@@ -1,0 +1,140 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <string_view>
+#include <type_traits>
+
+#include "temporal/scene_engine.hpp"
+
+namespace {
+
+namespace engine = renodx::addons::dlss5::scene_feed::engine;
+namespace probe = engine::internal;
+using engine::Confidence;
+using engine::Family;
+using engine::Id;
+using probe::Observation;
+using probe::Place;
+static_assert(std::is_trivially_copyable_v<engine::Result>);
+static_assert(std::is_trivially_copyable_v<engine::Cache>);
+
+void Check(bool ok, const char* message) {
+  if (!ok) throw std::runtime_error(message);
+}
+
+void CheckVersionResource() {
+  constexpr wchar_t KEY[] = L"VS_VERSION_INFO";
+  std::array<uint8_t, 40 + sizeof(VS_FIXEDFILEINFO)> bytes{};
+  const WORD header[]{static_cast<WORD>(bytes.size()), sizeof(VS_FIXEDFILEINFO), 0};
+  const VS_FIXEDFILEINFO version{
+      .dwSignature = VS_FFI_SIGNATURE, .dwFileVersionMS = MAKELONG(27, 4), .dwFileVersionLS = MAKELONG(0, 2)};
+  std::memcpy(bytes.data(), header, sizeof(header));
+  std::memcpy(bytes.data() + sizeof(header), KEY, sizeof(KEY));
+  std::memcpy(bytes.data() + 40, &version, sizeof(version));
+  Check(probe::FileVersion(bytes) == "4.27.2.0", "fixed version");
+  for (size_t size = 0; size < bytes.size(); ++size) {
+    Check(probe::FileVersion({bytes.data(), size}).empty(), "partial version");
+  }
+  for (size_t invalid : {0, 2, 4, 6, 40}) {
+    bytes[invalid] ^= 1;
+    Check(probe::FileVersion(bytes).empty(), "malformed version");
+    bytes[invalid] ^= 1;
+  }
+}
+
+void CheckWindowCache() {
+  // A message-only window belongs to this test process and never appears on
+  // the desktop. A title is unnecessary for both creation and identification.
+  WNDCLASSW descriptor{};
+  descriptor.lpfnWndProc = DefWindowProcW;
+  descriptor.hInstance = GetModuleHandleW(nullptr);
+  descriptor.lpszClassName = L"UnrealWindow";
+  const auto atom = RegisterClassW(&descriptor);
+  Check(atom != 0, "register local class");
+  const auto window = CreateWindowExW(0, descriptor.lpszClassName, nullptr, 0, 0, 0, 0, 0,
+                                      HWND_MESSAGE, nullptr, descriptor.hInstance, nullptr);
+  Check(window != nullptr, "create message window");
+  Observation observed;
+  probe::AddWindow(observed, GetDesktopWindow());
+  Check(observed[Place::eWindow].empty(), "ignore foreign window");
+  probe::AddWindow(observed, window);
+  Check(observed[Place::eWindow].size() == 1 && observed[Place::eWindow][0] == "unrealwindow", "local class");
+  engine::Cache cache;
+  Check(cache.Get(0, window) == engine::Result{}, "no device");
+  const auto local = cache.Get(1, window);
+  Check(local.modules_complete && local.id == Id::UNREAL && local == cache.Get(1, window), "current process and cache");
+  const auto headless = cache.Get(1, nullptr);
+  Check(headless.modules_complete && headless.score < local.score, "window identity change");
+  Check(cache.Get(1, window) == local, "window reacquisition");
+  Check(DestroyWindow(window) && UnregisterClassW(descriptor.lpszClassName, descriptor.hInstance), "release window");
+  Check(cache.Get(2, window) == headless, "new device ignores a stale window");
+  cache.Reset();
+  Check(cache.Get(1, window) == headless, "output lifecycle reset");
+}
+
+}  // namespace
+
+int main() try {
+  for (const auto& entry : engine::fingerprint::kEngineNames) {
+    const auto id = probe::Token(entry.key);
+    Check(id != Id::UNKNOWN && std::string_view(engine::Name(id)) == entry.key, "stable engine token");
+  }
+  Check(probe::Token("arbitrary") == Id::UNKNOWN && std::string_view(engine::Name(static_cast<Id>(255))) == "unknown",
+        "unclassified names stay private");
+  CheckVersionResource();
+  Observation game;
+  game.fileVersion = "5.4.4.0";
+  probe::AddExecutable(game, LR"(Q:\Synthetic\Binaries\NotTheParent\Bin\Example.exe)");
+  Check(probe::Classify(game, true).id == Id::UNKNOWN, "file version alone cannot identify an engine");
+  game = {};
+  probe::AddExecutable(game, LR"(Q:\Synthetic\BinaRIES\Win64\Example-Win64-Shipping.exe)");
+  game.fileVersion = "4.27.2.0";
+  const auto ue4 = probe::Classify(game, true);
+  Check(ue4.id == Id::UNREAL && ue4.confidence == Confidence::eKnown && ue4.family == Family::eUnreal4
+        && ue4.major == 4 && ue4.minor == 27 && ue4.score == 4 && ue4.strong == 2 && !ue4.weak
+        && !ue4.ambiguous && !ue4.ContradictsUe4(), "UE4 layout, executable and version");
+  game.fileVersion = "5.0.0.0";
+  const auto generic = probe::Classify(game, true);
+  Check(generic.family == Family::eUnreal && !generic.major && !generic.ContradictsUe4(), "unknown Unreal generation");
+  game.fileVersion = "5.4.4.0";
+  const auto ue5 = probe::Classify(game, true);
+  Check(ue5.family == Family::eUnreal5 && ue5.major == 5 && ue5.minor == 4 && ue5.ContradictsUe4()
+        && !probe::Classify(game, false).ContradictsUe4(), "known UE5 and incomplete module snapshot");
+  game[Place::eModule] = {"unityplayer.dll"};
+  const auto mixed = probe::Classify(game, true);
+  Check(mixed.id == Id::UNREAL && mixed.runner_up == Id::UNITY && mixed.runner_up_score == 2
+        && mixed.ambiguous && !mixed.ContradictsUe4(), "strong competing signal survives a lower score");
+  game = {};
+  game[Place::eModule] = {"unityplayer.dll", "gameassembly.dll", "unityplayer.dll"};
+  const auto unity = probe::Classify(game, true);
+  Check(unity.id == Id::UNITY && unity.confidence == Confidence::eLikely && unity.score == 2 && unity.strong == 1
+        && unity.family == Family::eNone && !unity.ContradictsUe4(), "Unity module does not prove a pipeline");
+  game[Place::eWindow] = {"unrealwindow"};
+  const auto tie = probe::Classify(game, true);
+  Check(tie.ambiguous && tie.score == tie.runner_up_score && !tie.ContradictsUe4(), "equal engine scores");
+  game = {};
+  game[Place::eModule] = {"tier0.dll"};
+  Check(probe::Classify(game, true).confidence == Confidence::eNone, "weak evidence alone");
+  game[Place::eModule].push_back("engine.dll");
+  game[Place::eModule].push_back("materialsystem_dx11.dll");
+  const auto source = probe::Classify(game, true);
+  Check(source.id == Id::SOURCE && source.strong == 1 && source.weak == 1 && source.score == 3
+        && source.family == Family::eRespawn && source.ContradictsUe4(), "upstream family selection");
+  CheckWindowCache();
+  std::printf("NR_RELEASE_PARITY scene-engine identify ue4=%u.%u ue5=%u.%u unity=%s competing=%d veto=%d\n",
+              static_cast<unsigned>(ue4.major), static_cast<unsigned>(ue4.minor),
+              static_cast<unsigned>(ue5.major), static_cast<unsigned>(ue5.minor),
+              engine::ConfidenceName(unity.confidence), mixed.ambiguous, ue5.ContradictsUe4());
+  std::puts("PASS scene-engine");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  std::puts("PASS scene-engine dev=1");
+#else
+  std::puts("PASS scene-engine dev=0");
+#endif
+  return 0;
+} catch (const std::exception& error) {
+  std::fprintf(stderr, "FAIL scene-engine: %s\n", error.what());
+  return 1;
+}
