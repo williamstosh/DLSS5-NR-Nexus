@@ -194,7 +194,9 @@ namespace NexusSetup
                         }
                         var field=f;var row=new Grid{Margin=new Thickness(5,3,5,3)};
                         row.ColumnDefinitions.Add(new ColumnDefinition());row.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(230)});
-                        var label=Label(T(f.Label??f.Key),14);label.ToolTip=f.Owner+" · "+f.Key+" · "+f.Availability;Col(row,label,0);
+                        var caption=T(f.Label??f.Key);
+                        if(doc.SingleProfiles&&f.Key=="NRDLSSMFGModel")caption+=" (Streamline)";
+                        var label=Label(caption,14);label.ToolTip=f.Owner+" · "+f.Key+" · "+f.Availability;Col(row,label,0);
                         string v=changes.ContainsKey(f.Key)?changes[f.Key]:f.Value??"";
                         bool enabled=f.Availability=="Available";
                         if(f.Kind=="boolean"||NnmConfigService.FgSwitch(doc,f)){

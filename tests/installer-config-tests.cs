@@ -19,6 +19,8 @@ class NnmConfigHarness {
     File.WriteAllText(ini,"; preserved\r\n[RenoDX.DLSS5]\r\nNRIntensity=0.75\r\nNRHdrBackend=2\r\nFutureUnknown=42\r\n[Other]\r\nfoo=bar\r\n",new UTF8Encoding(true));
     var d=svc.Open(exe,"2.3.0",ini);
     Check(d.Fields.Count>200,"historical field contract");
+    Check(Field(d,"NRIndependentFGBackend").Choices["3"]=="NVIDIA DLSS-MFG"&&Field(d,"NRDLSSMFGModel").Choices.Count==0,
+        "2.3 retains historical output label and numeric model editor");
     Check(Field(d,"NRIntensity").Value=="0.75","read live native value");
     Check(Field(d,"NRFullscreenMode").Availability=="NotApplicable","native no source-only fullscreen");
     Check(!d.Fields.Any(x=>x.Key=="NRSceneMotionPolicy"),"historical no unreleased scene policy");
@@ -229,6 +231,14 @@ class NnmConfigHarness {
         Check(Field(d,"NRDLSSSRPreset").Choices["100"]=="Recommended"&&Field(d,"NRDLSSSRPreset").Choices["0"]=="Auto","preserve Auto and add Recommended");
         var draft=svc.Open(exe,version,null);
         Check(draft.RequestedPreset==null&&Field(draft,sr).Value=="1"&&!Field(draft,sr).Explicit,"new draft recommendation does not stage a profile");
+        var outputMethod=Field(draft,"NRIndependentFGBackend");
+        var streamModel=Field(draft,"NRDLSSMFGModel");
+        Check(Field(draft,input).Choices[Field(draft,input).Value]=="Auto"
+            &&outputMethod.Value=="3"&&outputMethod.Choices["3"]=="NVIDIA Streamline"
+            &&streamModel.Value=="1"&&streamModel.Choices["1"]=="XeSS-FG"
+            &&!outputMethod.Explicit&&!streamModel.Explicit,"draft separates Auto input, Streamline output and implicit XeSS-FG");
+        Check(streamModel.Choices["0"]=="DLSS-G"&&streamModel.Choices["2"]=="NVIDIA VFG"
+            &&streamModel.Choices["3"]=="Frayxel-FG","algorithm IDs are independent of display order");
         const string strategyKey="NRAdaptiveResourceStrategy";
         var strategyIni=Path.Combine(root,"strategy-v4.ini");
         File.WriteAllText(strategyIni,"[RenoDX.DLSS5]\nNRAdaptiveResourceStrategy=2\n");
@@ -317,7 +327,7 @@ class NnmConfigHarness {
             var request=svc.PresetValues(isolated,id);
             Check(request[feed]=="1"&&request[sr]=="1"&&request[mode]=="0"&&request[unified]=="1"&&request[globalScale]=="0"
                &&request["NRDLSSSRPreset"]=="100"&&request["NRIndependentFG"]=="1"&&request[input]=="5"&&request["NeuralUplift"]=="1","official request "+id);
-            Check(!new[]{native,"NRAdaptiveTargetFPS","NRStreamlineLimiter","NRVideoSRMode","NRHdrBackend","NRIndependentFGBackend"}.Any(request.ContainsKey),"independent preferences and hardware selections remain unchanged");
+            Check(!new[]{native,"NRAdaptiveTargetFPS","NRStreamlineLimiter","NRVideoSRMode","NRHdrBackend","NRIndependentFGBackend","NRDLSSMFGModel"}.Any(request.ContainsKey),"independent preferences and hardware selections remain unchanged");
         }
         var manualIni=Path.Combine(root,"manual-v5.ini");
         File.WriteAllText(manualIni,"[RenoDX.DLSS5]\nNRDLSSSRRatioNativeAA=5500\nNRIndependentFGBackend=2\nNRAdaptiveTargetFPS=101\n");

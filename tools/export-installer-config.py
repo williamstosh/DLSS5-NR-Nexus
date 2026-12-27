@@ -256,6 +256,13 @@ def export(ref,version):
         profile_data=dict(singleProfiles=True,slotCreator=marker[1],recommendedModes=dict(zip(presets,hints)),
                           mfgRateKeys=rate_keys("rate_keys"),localRateKeys=rate_keys("local_rates"))
         choices["NRDLSSSRPreset"][recommended]="Recommended"
+        # Streamline is the output method. Its algorithm uses a separate numeric domain.
+        models=re.search(r'\bkDlssMfgModels\s*\{([^}]+)\}',cleaned(texts["ui/independent_fg_panel.hpp"]))
+        names=re.findall(r'"([^"]+)"',models[1]) if models else []
+        if not names or len(names)!=fields["NRDLSSMFGModel"]["max"]+1:
+            raise ValueError("Incomplete Streamline algorithm labels")
+        choices["NRIndependentFGBackend"]["3"]="NVIDIA Streamline"
+        choices["NRDLSSMFGModel"]=dict(enumerate(names))
         for key in re.findall(r'"(\w+)"',pipeline[1]):
             fields[key]["slotManaged"]=True
         metadata=re.search(r'\bSLOT_METADATA_KEYS\s*\[\]\s*=\s*\{([^}]+)\}',template)
