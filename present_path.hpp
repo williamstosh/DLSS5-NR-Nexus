@@ -912,7 +912,7 @@ struct PresentStream {
       uint32_t writes = 0, submitted_writes = 0;
       const char* reason = nullptr;
       bool in_window = false, single_sr = false, reader = false, forwarded = false;
-      bool same_queue = false, game_waited = false, ordered_scene = false, picked = false;
+      bool same_queue = false, game_waited = false, sdk_frame = false, ordered_scene = false, picked = false;
     } nr_reader;
   } present_work;
 #endif

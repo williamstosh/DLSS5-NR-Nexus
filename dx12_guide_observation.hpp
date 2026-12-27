@@ -14,7 +14,7 @@ struct Dx12GuideObservation {
   int64_t last_evaluation_ns = 0;
   const StandaloneSceneWrite* write = nullptr;
   bool forwarded = false, current_frontend = false, same_queue = false, game_waited = false;
-  bool single_sr = false, ordered_scene = false;
+  bool single_sr = false, sdk_frame = false, ordered_scene = false;
   uint32_t signals = 0;
   uint64_t ordered_capture = 0;
   const char* reason = "no_capture";
@@ -60,8 +60,8 @@ struct Dx12GuideObservation {
       }
     }
     if (write) ordered_capture = write->recording->ordered_guide_capture.load(std::memory_order_acquire);
-    ordered_scene = ordered && capture->HasOrderedScene(buffer, buffer_generation,
-        OrdinaryGuideFrameMatches12(*capture, stream, color));
+    sdk_frame = ordered && OrdinaryGuideFrameMatches12(*capture, stream, color);
+    ordered_scene = ordered && capture->HasOrderedScene(buffer, buffer_generation, sdk_frame);
     // The selected serial is authoritative. On rejection expose the first
     // missing prerequisite for the candidate along with independent facts.
     reason = [&]() -> const char* {
@@ -146,7 +146,7 @@ inline void TraceDx12GuideDecision(PresentStream& stream, ID3D12Resource* color,
             && capture->captured_ns <= stream.application_time_ns,
         .single_sr = event.single_sr, .reader = read != nullptr, .forwarded = event.forwarded,
         .same_queue = event.same_queue, .game_waited = event.game_waited,
-        .ordered_scene = event.ordered_scene, .picked = nr_picked};
+        .sdk_frame = event.sdk_frame, .ordered_scene = event.ordered_scene, .picked = nr_picked};
     return;
   }
   const auto* recording = capture ? capture->sr_recording.get() : nullptr;

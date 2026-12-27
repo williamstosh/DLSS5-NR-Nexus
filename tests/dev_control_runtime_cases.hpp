@@ -831,11 +831,12 @@
           "an older rejected reader retains its own sequence and queue facts");
       window.work.nr_reader = {.sequence = 11, .candidate = 24, .sr_sequence = 8, .selected = 24,
           .ordered_capture = 24, .writes = 1, .submitted_writes = 1, .reason = "selected", .in_window = true,
-          .single_sr = true, .reader = true, .forwarded = true, .same_queue = true, .ordered_scene = true, .picked = true};
+          .single_sr = true, .reader = true, .forwarded = true, .same_queue = true, .sdk_frame = true,
+          .ordered_scene = true, .picked = true};
       const auto picked = read();
       check(picked.at("same_sequence") && picked.at("selected") == 24 && picked.at("picked")
                 && picked.at("forwarded") && picked.at("same_queue") && !picked.at("game_waited")
-                && picked.at("ordered_capture") == 24 && !picked.contains("guides_accepted"),
+                && picked.at("sdk_frame") && picked.at("ordered_capture") == 24 && !picked.contains("guides_accepted"),
           "an ordinary reader pick does not assert NR consumption");
     }
     for (const auto* key : {"armed", "closed", "registered", "reused", "rejected_pending", "rejected_content", "confirmed", "delivered"}) {

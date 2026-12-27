@@ -848,7 +848,8 @@ struct NativeSrSnapshot12 {
                     {"in_window", reader.in_window}, {"single_sr", reader.single_sr}, {"reader", reader.reader},
                     {"forwarded", reader.forwarded}, {"same_queue", reader.same_queue}, {"game_waited", reader.game_waited},
                     {"writes", reader.writes}, {"submitted_writes", reader.submitted_writes},
-                    {"ordered_capture", reader.ordered_capture}, {"ordered_scene", reader.ordered_scene},
+                    {"sdk_frame", reader.sdk_frame}, {"ordered_capture", reader.ordered_capture},
+                    {"ordered_scene", reader.ordered_scene},
                     {"selected", reader.selected}, {"picked", reader.picked}};
       }
       const auto& audit = work.depth;
