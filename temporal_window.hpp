@@ -2197,6 +2197,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
 #if defined(NR_NEXUS_DEV_CONTROL)
       const bool host_flush = ordinary_queue && camera_turn && camera_order->host_flush_seen;
       const uint32_t dxgi_calls = ordinary_queue && camera_turn ? camera_order->dxgi_calls : 0;
+      const auto turn_end = ordinary_queue && camera_turn ? camera_order->turn_end : camera_source::SubmitSite{};
 #endif
       if (camera_turn && (!ordinary_queue || !stream.ordinary_depth_pause)) {
         bool observe_matrices = !ordinary_queue;
@@ -2221,6 +2222,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           camera_order->host_flush_seen = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
           camera_order->dxgi_calls = 0;
+          camera_order->watch_thread = camera_order->ordinary_present_thread;
+          camera_order->submit = {};
+          camera_order->turn_end = {};
 #endif
           auto* immediate = queue->get_immediate_command_list();
           camera_source::RegisterPrivateImmediateList(queue, immediate);
@@ -2249,6 +2253,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               audit.surfaces = info.summary_surfaces;
               audit.matched = info.matching_views;
               audit.native_lists = info.native_lists;
+              audit.native_lists.turn_end = turn_end;
               audit.list_budget = info.replayed_list_budget_hits;
               audit.surface_budget = info.summary_budget_hits;
               audit.host_flush = host_flush;

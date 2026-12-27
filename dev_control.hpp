@@ -929,6 +929,31 @@ struct NativeSrSnapshot12 {
             {"known", lists.known}, {"unmapped", lists.unmapped}, {"open", lists.open}, {"wrong_device", lists.wrong_device},
             {"incomplete", lists.incomplete}, {"unordered", lists.unordered}, {"depth_draws", lists.draws},
             {"list_budget", audit.list_budget}, {"surface_budget", audit.surface_budget}};
+        const auto site = [](const auto& observed) -> Json {
+          if (!observed.call) return nullptr;
+          return {{"call", observed.call}, {"count", observed.count}, {"dxgi", observed.dxgi},
+                  {"same_thread", observed.same_thread}, {"pending", observed.pending},
+                  {"single", observed.single}, {"host", observed.host}};
+        };
+        auto& submission = depth["last_unarmed"]["submission"];
+        submission["first_unmapped"] = site(lists.first_unmapped);
+        if (lists.first_unmapped.call) submission["first_unmapped"]["index"] = lists.first_unmapped.index;
+        submission["turn_end"] = site(lists.turn_end);
+        if (lists.turn_end.call) submission["turn_end"]["neutral"] = lists.turn_end.neutral;
+        if (lists.views[0].layout.width) {
+          auto& views = depth["last_unarmed"]["depth_views"];
+          views["scope"] = audit.matched ? "matched" : "observed";
+          for (const auto& sample : lists.views) {
+            const auto& layout = sample.layout;
+            if (!layout.width) continue;
+            const auto& vp = sample.viewport;
+            Json view{{"format", layout.format}, {"resource_format", layout.resource_format},
+                      {"allocation", {layout.width, layout.height}}, {"viewport", {vp.x, vp.y, vp.width, vp.height}}};
+            if (sample.states) view["draw_states"] = sample.states;
+            views["samples"].push_back(std::move(view));
+          }
+          if (audit.matched == 2) views["same_resource"] = lists.same_resource;
+        }
       }
       const auto& link = item.confirmed;
       const auto& observed = link.observation;

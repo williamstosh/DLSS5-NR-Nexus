@@ -155,6 +155,10 @@ inline void CheckSystemPresentOrder(Gpu& gpu, ID3D12CommandList* game) {
   const auto begin = [&] {
     order.ordinary_present_thread = GetCurrentThreadId();
     order.host_flush_seen = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    order.watch_thread = order.ordinary_present_thread;
+    order.submit = order.turn_end = {};
+#endif
   };
   begin();
   Check(!order.TakeSystemPresent(other, host) && order.TakeSystemPresent(dxgi, game)
@@ -162,6 +166,11 @@ inline void CheckSystemPresentOrder(Gpu& gpu, ID3D12CommandList* game) {
   begin();
   Check(!order.TakeSystemPresent(other, host) && !order.TakeSystemPresent(other, host)
             && !order.TakeSystemPresent(dxgi, game), "a second host flush consumes the pending turn");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(order.turn_end.call == 2 && order.turn_end.host && order.turn_end.same_thread && order.turn_end.pending
+            && order.submit.call == 3 && order.submit.dxgi && order.submit.single && !order.submit.pending,
+        "a rejected system call retains the earlier host submission that spent its turn");
+#endif
   begin();
   Check(!order.TakeSystemPresent(other, host) && !order.TakeSystemPresent(other, game)
             && !order.TakeSystemPresent(dxgi, game), "application work cannot defer the system turn");
@@ -173,6 +182,10 @@ inline void CheckSystemPresentOrder(Gpu& gpu, ID3D12CommandList* game) {
   std::thread different([&] { granted = order.TakeSystemPresent(dxgi, game); });
   different.join();
   Check(!granted && !order.TakeSystemPresent(dxgi, game), "another thread cannot inherit the system turn");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(order.turn_end.call == 1 && order.turn_end.dxgi && !order.turn_end.same_thread
+            && order.submit.same_thread && !order.submit.pending, "retain caller thread attribution after the turn ends");
+#endif
   begin();
   std::thread foreign_host([&] { order.TakeSystemPresent(other, host); });
   foreign_host.join();
@@ -409,6 +422,10 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
                 && audit.native_lists.unmapped != 0 && audit.native_lists.first_failure
                 && std::string_view(audit.native_lists.first_failure) == "unmapped",
             "unarmed diagnostic records the rejected frame without reviving its depth");
+      const auto& missing = audit.native_lists.first_unmapped;
+      Check(missing.call && missing.index == 1 && missing.count == 1 && missing.single && !missing.dxgi && !missing.host
+                && missing.same_thread && audit.native_lists.turn_end.call < missing.call && !missing.pending,
+            "the unmapped application list follows the system turn and carries its own submission site");
 #endif
     }
     if (mode == Mode::OFF || mode == Mode::FLAT || mode == Mode::UNTRACKED) {

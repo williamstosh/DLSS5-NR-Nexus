@@ -53,12 +53,21 @@ struct Dx11DepthSubresource {
   bool operator==(const Dx11DepthSubresource&) const = default;
 };
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct DsvLayout12 {
+  uint32_t format = 0, resource_format = 0, width = 0, height = 0;
+};
+#endif
+
 struct Surface {
   uint64_t depth_view = 0;
   uint64_t depth_resource = 0;
   Viewport viewport;
   std::shared_ptr<void> depth_owner;
   std::optional<Dx11DepthSubresource> dx11_subresource;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  DsvLayout12 dsv;
+#endif
 
   bool operator==(const Surface& other) const {
     return depth_view == other.depth_view && depth_resource == other.depth_resource && viewport == other.viewport
@@ -126,11 +135,26 @@ struct FrameProvenanceDiagnostics {
 };
 
 #if defined(NR_NEXUS_DEV_CONTROL)
+// One native queue call before the observer splits the batch into single lists.
+// No addresses, handles, or thread IDs cross into the snapshot.
+struct SubmitSite {
+  uint32_t call = 0, count = 0, index = 0, neutral = 0;
+  bool dxgi = false, same_thread = false, pending = false, single = false, host = false;
+};
+
 // One camera interval. Count the submitted recordings even after the first
 // invalidation, when CollectDraw can no longer use their geometry as proof.
 struct NativeListDiagnostics {
   uint32_t known = 0, unmapped = 0, open = 0, wrong_device = 0, incomplete = 0;
   uint32_t unordered = 0, draws = 0, ignored_dxgi = 0;
+  SubmitSite first_unmapped, turn_end;
+  struct Sample {
+    DsvLayout12 layout;
+    Viewport viewport;
+    uint32_t states = 0;
+  };
+  std::array<Sample, 2> views{};
+  bool same_resource = false;
   const char* first_failure = nullptr;
 
   void Reject(uint32_t& hits, const char* reason) {
@@ -789,6 +813,12 @@ class Observer {
       if (surface.viewport != target.viewport
           || (target.depth_resource != 0 && surface.depth_resource != target.depth_resource)
           || (target.depth_view != 0 && !internal::HasDepthView(summary.depth_views, target.depth_view))) continue;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      auto& samples = queue.diagnostics.native_lists;
+      if (!selected) samples.views = {};
+      samples.views[selected ? 1 : 0] = {surface.dsv, surface.viewport, summary.draw_count};
+      if (selected) samples.same_resource = surface.depth_resource == selected->surface.depth_resource;
+#endif
       if (selected != nullptr) {
         queue.diagnostics.matching_views = 2;
         return reject(CaptureStatus::AMBIGUOUS_DEPTH);
@@ -1393,13 +1423,20 @@ class Observer {
   }
 
   void BindDepth(uint64_t list, uint64_t depth_view, uint64_t depth_resource, std::shared_ptr<void> depth_owner = {},
+#if defined(NR_NEXUS_DEV_CONTROL)
+                 std::optional<Dx11DepthSubresource> dx11_subresource = {}, DsvLayout12 dsv = {}) {
+#else
                  std::optional<Dx11DepthSubresource> dx11_subresource = {}) {
+#endif
     const internal::ObservationLock lock(mutex_);
     if (const auto entry = lists_.find(list); entry != lists_.end()) {
       entry->second.surface.depth_view = depth_view;
       entry->second.surface.depth_resource = depth_resource;
       entry->second.surface.depth_owner = std::move(depth_owner);
       entry->second.surface.dx11_subresource = dx11_subresource;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      entry->second.surface.dsv = dsv;
+#endif
     }
   }
   void BindViewport(uint64_t list, const Viewport& viewport) {
@@ -1566,7 +1603,11 @@ class Observer {
   // The native caller must keep forwarding and this publication in the same
   // queue order. Unordered submissions go through InvalidateNativeSubmission.
   void NativeSubmit(DeviceQueue source, bool graphics, std::span<ID3D12CommandList* const> lists,
+#if defined(NR_NEXUS_DEV_CONTROL)
+                    bool system_present = false, const SubmitSite& site = {}) {
+#else
                     bool system_present = false) {
+#endif
     const internal::ObservationLock lock(mutex_);
     const auto watched = queues_.find(source.queue);
     const bool foreign = watched == queues_.end() || watched->second.source != source;
@@ -1577,7 +1618,14 @@ class Observer {
 #endif
       return;
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    auto* audit = !foreign && watched->second.token && lists.size() == 1 ? &watched->second.native_lists : nullptr;
+    const bool first = audit && !audit->unmapped;
+#endif
     ObserveNativeSubmission(source, graphics, lists, foreign);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (first && audit->unmapped) audit->first_unmapped = site;
+#endif
   }
 
   void NativeForeignSubmit(DeviceQueue source, std::span<ID3D12CommandList* const> lists) {
@@ -1876,6 +1924,12 @@ class Observer {
     auto& queue = entry->second;
 #if defined(NR_NEXUS_DEV_CONTROL)
     ++queue.native_lists.draws;
+    // A submission failure can precede every depth draw. Keep only the first
+    // and last direct samples until SealFrame has actual matching surfaces.
+    if (!draw.indirect && draw.surface.dsv.width) {
+      auto& views = queue.native_lists.views;
+      views[views[0].layout.width ? 1 : 0] = {draw.surface.dsv, draw.surface.viewport};
+    }
 #endif
     if (queue.incomplete) return;
     const auto surface_budget_exhausted = [&queue] {

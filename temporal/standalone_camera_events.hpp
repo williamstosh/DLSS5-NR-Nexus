@@ -404,6 +404,13 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
     const uint64_t resource = (depth.handle == 0 ? 0 : device->get_resource_from_view(depth).handle);
     uint64_t watched = 0;
     const auto cached = observer.DepthBinding(id, depth.handle, &watched);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    DsvLayout12 layout;
+    const auto describe = [](api::format format, const D3D12_RESOURCE_DESC& desc) {
+      return DsvLayout12{static_cast<uint32_t>(format), static_cast<uint32_t>(desc.Format),
+                         static_cast<uint32_t>(desc.Width), desc.Height};
+    };
+#endif
     if (watched && SceneDepthArmed()) {
       auto color = (count == 1 && colors && colors->handle ? device->get_resource_from_view(*colors).handle : 0);
       internal::DepthRecording::Attachments attachments;
@@ -436,6 +443,9 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
         const auto dsv = device->get_resource_view_desc(depth);
         const auto rtv = device->get_resource_view_desc(*colors);
         const auto desc = reinterpret_cast<ID3D12Resource*>(resource)->GetDesc();
+#if defined(NR_NEXUS_DEV_CONTROL)
+        layout = describe(dsv.format, desc);
+#endif
         if (dsv.type == api::resource_view_type::texture_2d && dsv.format == api::format::d32_float
             && rtv.type == api::resource_view_type::texture_2d && WholeDepthTarget(desc, reinterpret_cast<ID3D12Resource*>(color)->GetDesc())) {
           width = static_cast<uint32_t>(desc.Width);
@@ -449,7 +459,14 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
     }
     if (cached && cached->depth_resource == resource) return;
     auto* dsv = (device->get_api() == api::device_api::d3d11 ? reinterpret_cast<ID3D11DepthStencilView*>(depth.handle) : nullptr);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (resource && !layout.width && device->get_api() == api::device_api::d3d12) {
+      layout = describe(device->get_resource_view_desc(depth).format, reinterpret_cast<ID3D12Resource*>(resource)->GetDesc());
+    }
+    observer.BindDepth(id, depth.handle, resource, HoldDepth(resource), ReadDx11DepthSubresource(dsv), layout);
+#else
     observer.BindDepth(id, depth.handle, resource, HoldDepth(resource), ReadDx11DepthSubresource(dsv));
+#endif
   });
 }
 
@@ -710,12 +727,20 @@ inline std::optional<DepthSource> CloseDepth(ID3D12GraphicsCommandList* list) no
 // Call on the native queue only after the ordered forward actually submits
 // every list and before another submit can overtake this publication.
 inline void NativeSubmit(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists,
+#if defined(NR_NEXUS_DEV_CONTROL)
+                         bool system_present = false, const SubmitSite& site = {}) noexcept {
+#else
                          bool system_present = false) noexcept {
+#endif
   if (queue == nullptr || count == 0 || lists == nullptr) return;
   internal::Observe([&] {
     const auto source = internal::NativeQueueIdentity(queue);
     if (source.device == 0) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    observer.NativeSubmit(source, queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT, {lists, count}, system_present, site);
+#else
     observer.NativeSubmit(source, queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT, {lists, count}, system_present);
+#endif
   });
 }
 

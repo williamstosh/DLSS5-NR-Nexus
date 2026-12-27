@@ -1293,6 +1293,41 @@ void TestD12ExecutionAndNativeDepth() {
   Check(!capture(9, 0.50f, true, true), "D12 Reset discards earlier draw and root values before execute");
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+void TestD12DepthDiagnostics() {
+  camera::Observer observe;
+  const auto capture = [&](uint64_t sequence, bool incomplete, uint64_t other_depth) {
+    const auto token = observe.Activate(SOURCE, false);
+    if (sequence == 1) observe.AddList(LIST, 1000, SOURCE.device, ListKind::D12_DIRECT);
+    else observe.ResetList(LIST);
+    observe.BindViewport(LIST, MAIN_VIEW);
+    observe.BindDepth(LIST, MAIN_DSV, MAIN_DEPTH, {}, {}, {DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_TYPELESS, 1920, 1080});
+    observe.DrawGeometry(LIST);
+    observe.BindDepth(LIST, ALT_DSV, other_depth, {}, {}, {DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_TYPELESS, 1920, 1080});
+    observe.DrawGeometry(LIST);
+    observe.BindViewport(LIST, SHADOW_VIEW);
+    observe.BindDepth(LIST, SHADOW_DSV, SHADOW_DEPTH, {}, {}, {DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R24G8_TYPELESS, 1024, 1024});
+    observe.DrawGeometry(LIST);
+    observe.CloseList(LIST);
+    if (incomplete) NativeBatch(&observe, SOURCE, true, 1001);
+    NativeBatch(&observe, SOURCE, true, 1000);
+    Check(!observe.SealFrame(token, Target(sequence)), "diagnostics cannot make ambiguous or incomplete depth valid");
+    return observe.Diagnostics(SOURCE);
+  };
+  const auto invalid = capture(1, true, ALT_DEPTH);
+  Check(invalid.status == camera::CaptureStatus::INCOMPLETE && !invalid.matching_views && !invalid.summary_surfaces
+            && invalid.native_lists.views[0].layout.width == 1920 && !invalid.native_lists.views[0].states
+            && invalid.native_lists.views[1].layout.format == DXGI_FORMAT_D24_UNORM_S8_UINT,
+        "first and last direct samples survive early rejection without claiming matches");
+  const auto ambiguous = capture(2, false, ALT_DEPTH);
+  Check(ambiguous.status == camera::CaptureStatus::AMBIGUOUS_DEPTH && ambiguous.matching_views == 2
+            && !ambiguous.native_lists.same_resource && ambiguous.native_lists.views[0].states == 1
+            && ambiguous.native_lists.views[1].viewport == MAIN_VIEW && ambiguous.native_lists.views[1].layout.resource_format == DXGI_FORMAT_R32_TYPELESS,
+        "matched views override the unrelated last draw and retain their allocation description");
+  Check(capture(3, false, MAIN_DEPTH).native_lists.same_resource, "two DSVs can refer to one depth allocation");
+}
+#endif
+
 void TestD12FiniteBufferProvenance() {
   camera::Observer observe;
   const auto capture = [&observe](uint64_t sequence, float position, bool finite_range, bool same_queue,
@@ -1620,6 +1655,9 @@ int main() {
   TestUnprovenSecondaryDiagnostics();
   TestReplayedListBudgetDiagnostics();
   TestD12ExecutionAndNativeDepth();
+#if defined(NR_NEXUS_DEV_CONTROL)
+  TestD12DepthDiagnostics();
+#endif
   TestD12DepthObserver();
   TestD12DepthColorCopy();
   TestD12FiniteBufferProvenance();

@@ -2404,6 +2404,8 @@ struct StandaloneCameraQueueOrder {
   bool host_flush_seen = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint32_t dxgi_calls = 0;
+  DWORD watch_thread = 0;
+  temporal_backend::standalone_camera_source::SubmitSite submit, turn_end;
 #endif
 
   bool IsSystemDxgi(const void* caller) const {
@@ -2415,12 +2417,21 @@ struct StandaloneCameraQueueOrder {
   // and DXGI Present. Only one such forward on this thread can precede DXGI.
   // The list itself still goes through normal submission validation.
   bool TakeSystemPresent(const void* caller, ID3D12CommandList* single) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    submit = {.call = submit.call + 1, .dxgi = IsSystemDxgi(caller), .same_thread = watch_thread == GetCurrentThreadId(),
+              .pending = ordinary_present_thread != 0, .single = single != nullptr,
+              .host = single && single == host_immediate_commands.Get()};
+    if (submit.dxgi) ++dxgi_calls;
+#endif
     if (!ordinary_present_thread) return false;
     const bool same_thread = ordinary_present_thread == GetCurrentThreadId();
     if (same_thread && single && single == host_immediate_commands.Get() && !host_flush_seen) {
       host_flush_seen = true;
       return false;
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    turn_end = submit;
+#endif
     ordinary_present_thread = 0;
     return same_thread && single && single != host_immediate_commands.Get() && IsSystemDxgi(caller);
   }
@@ -27369,13 +27380,26 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
         count == 1 && ordered.forwarded_lists == 1 && ordered.forward_calls == 1 && ordered.unsafe_lists == 0
             && unordered_recorder_lists.empty() && command_lists ? command_lists[0] : nullptr);
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (observe_camera && camera_order->IsSystemDxgi(_ReturnAddress())) ++camera_order->dxgi_calls;
+    if (observe_camera) {
+      camera_order->submit.count = count;
+      if (camera_order->turn_end.call == camera_order->submit.call) camera_order->turn_end.count = count;
+    }
 #endif
     if (observe_camera) GuardHook([&] {
       if (unordered_recorder_lists.empty() && ordered.forward_calls != 0 && ordered.unsafe_lists == 0) {
         for (UINT index = 0; index < count; ++index) {
-          if (temporal_backend::IsCameraNeutralCommandsDx12(command_lists[index])) continue;
+          if (temporal_backend::IsCameraNeutralCommandsDx12(command_lists[index])) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+            if (camera_order->turn_end.call == camera_order->submit.call) ++camera_order->turn_end.neutral;
+#endif
+            continue;
+          }
+#if defined(NR_NEXUS_DEV_CONTROL)
+          camera_order->submit.index = index + 1;
+          temporal_backend::standalone_camera_source::NativeSubmit(queue, 1, command_lists + index, system_present, camera_order->submit);
+#else
           temporal_backend::standalone_camera_source::NativeSubmit(queue, 1, command_lists + index, system_present);
+#endif
         }
       } else {
         temporal_backend::standalone_camera_source::InvalidateNativeSubmission(queue);
