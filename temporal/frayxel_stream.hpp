@@ -93,7 +93,9 @@ class Stream {
     if (caps.flags & FXRT_CAP_TYPED_VIEWS) {
       views_ = reinterpret_cast<FxRtRecordViews12Fn>(GetProcAddress(module_, "fxRecordViewsD3D12"));
     }
-    if (caps.flags & FXRT_CAP_NEXUS_HUD_PROTECTION) {
+    // The 0.8.3 Nexus extension used bit 12 before upstream assigned it to Vulkan BGRA output.
+    const uint32_t hud_cap = (sdk_version_ == 0x00080003u ? 4096u : FXRT_CAP_NEXUS_HUD_PROTECTION);
+    if (caps.flags & hud_cap) {
       set_hud_protection_ = reinterpret_cast<FxRtSetNexusHudProtection12Fn>(GetProcAddress(module_, "fxSetNexusHudProtectionD3D12"));
     }
     capacity_ = std::min<uint32_t>(FX_MAX_OUTPUTS, caps.maxFlowMultiplier ? caps.maxFlowMultiplier - 1 : 0);

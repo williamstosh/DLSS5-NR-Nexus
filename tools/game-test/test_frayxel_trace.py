@@ -11,7 +11,7 @@ def event(name, qpc, **fields):
 def batch(producer=7, seq=11, frame=5, stamp=120, hud=1, *, native=False):
     source = dict(Producer=producer, Epoch=3, Sequence=seq)
     key = dict(source, FrameId=frame, RequestedPhases=2, ValidMask=3, Quality=0)
-    record = event("FrayxelSourceBatch", stamp+1, **key, SdkResult=0, SdkVersion=91, SdkCaps=fx.HUD_CAP,
+    record = event("FrayxelSourceBatch", stamp+1, **key, SdkResult=0, SdkVersion=0x00080004, SdkCaps=fx.HUD_CAP,
                    HudRequested=hud, HudSupported=1, HudApplied=hud, Reset=0, SeparatedUi=0,
                    PreviousId=frame-1, ExpectedPrevious=frame-1, CurrentId=frame)
     retire = event("FrayxelGpuBatch", stamp+60, **key, Accepted=1, RecordQpc=stamp,
@@ -57,6 +57,14 @@ class FrayxelTrace(unittest.TestCase):
         records = batch()
         records[0]["properties"].update(HudApplied=0, SeparatedUi=1)
         self.assertFalse(analyze(records)["available"])
+
+    def test_version_scopes_historical_hud_bit(self):
+        for version, caps, expected in ((0x00080003, fx.HUD_CAP_083, True),
+                                        (0x00080004, fx.HUD_CAP_083, False),
+                                        (0x00080004, fx.HUD_CAP_083 | fx.HUD_CAP, True)):
+            records = batch()
+            records[0]["properties"].update(SdkVersion=version, SdkCaps=caps)
+            self.assertEqual(analyze(records)["states"][0]["supported"], expected)
 
     def test_refuse_incomplete_or_cross_boundaries(self):
         for index, fields in (

@@ -15,11 +15,12 @@ The production fixture exercises `frayxel::Stream` directly through Begin, its r
 
 ## Integration choices
 
-The development build uses the [upstream 0.8.3 source revision](https://github.com/shiquc/Frayxel-Frame-Generation/tree/c521d94e5938d9e748e6fac88414f76c2985f93e) and its real-time V2 contract. It supplies images to the active Streamline session; it does not present additional frames itself. The historical 0.8.1 measurements below describe the initial Nexus integration.
+The development build uses the [upstream 0.8.4 source revision](https://github.com/shiquc/Frayxel-Frame-Generation/tree/ea8e3e5a688866ae757e3d17a2b884f34adbb737) and its real-time V2 contract. It supplies images to the active Streamline session; it does not present additional frames itself. The historical 0.8.1 measurements below describe the initial Nexus integration.
 
 | Upstream feature | How Nexus uses it |
 |---|---|
 | Three flow qualities | Standard is the default. Balanced reduces work at full motion resolution; Performance uses half-resolution motion with full-size output. |
+| Fixed HUD edges (0.8.4) | Standard and Balanced SDR retain upstream fixed-edge protection even when the separate Nexus enhanced HUD option is off. HDR and Performance retain their own paths. The Vulkan BGRA output option belongs to the upstream Vulkan SDK; Nexus uses its D3D12 SDK even when game input is Vulkan. |
 | Typed D3D12 input views (0.8.3) | The SDK can consume an explicit compatible view of a typeless color resource directly. Nexus keeps its existing copies when inputs require a color conversion or a queue-ownership transfer, and retains compatibility with SDKs that do not export the view API. The actual format and ownership determine the route. |
 | HUD, occlusion edges and fast pans | When ReShade supplies a real separate GUI layer, Frayxel estimates motion from the clean scene and composites the current premultiplied FP16 GUI onto each generated phase. Baked game HUD and other overlays use the locked screen-space edge-protection shader. New targeted GPU and in-game HUD validation are pending. |
 | Scene cuts / arbitrary phases | The three profiles retain upstream cut detection; the caller also resets on actual input discontinuity. The provider generates the phase count the real output group requested. The separate [nonuniform phase study](#explicit-nonuniform-phase-study) measures the value of a real timing request and the missing production scheduler contract. |
