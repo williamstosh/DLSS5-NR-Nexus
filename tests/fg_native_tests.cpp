@@ -8779,6 +8779,40 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                 renodx::utils::directx::NativeIdentity(secondary.Get()))});
             sl::Resource alt(sl::ResourceType::eTex2d, secondary.Get());
             const sl::ResourceTag other_tag(&alt, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent);
+#if defined(NR_NEXUS_DEV_CONTROL)
+            {
+              namespace options = renodx::addons::dlss5::fg::native_options;
+              const auto chain = rate::MatchNativeSwapchain(other);
+              const auto bb = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(secondary.Get()));
+              auto expired = chain;
+              ++expired.generation;
+              options::internal::ViewDiagnostics diag;
+              diag.ObserveSdk(chain, bb, 0, true);
+              diag.ObserveSdk(chain, reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color.Get())), 0, true);
+              diag.ObserveSdk(expired, bb, 0, true);
+              Check(diag.unbound == 2 && diag.invalid == 1 && diag.owner_bb == 1 && diag.unbound_marker_bb == 1,
+                  "zero is a live binding state but a different output buffer or expired generation is ineligible");
+              diag.ObserveNgx(true, false, chain, chain, secondary.Get(), uint64_t{0});
+              diag.ObserveNgx(true, true, chain, chain, secondary.Get(), uint64_t{7});
+              diag.ObserveNgx(false, false, {}, {}, secondary.Get(), std::nullopt);
+              Check(diag.ngx_input == 3 && diag.ngx_owner == 2 && diag.ngx_receipt == 2 && diag.ngx_original_bb == 1
+                        && diag.ngx_ok == 2 && diag.ngx_replaced == 1 && diag.ngx_known == 2 && diag.ngx_zero == 1,
+                  "raw FG input, successful original, receipt and optional generation are separate observations");
+              const sl::ResourceTag hud(&alt, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent);
+              constexpr uint32_t PROBE_VIEW = 0x5A913;
+              const auto& counters = options::internal::view_diagnostics;
+              const auto hud_hit = counters.hudless_owner.load();
+              const auto valid = counters.scaling_valid.load();
+              const auto direct = counters.scaling_owner.load();
+              options::ObserveBackBufferTags(PROBE_VIEW, &hud, 1);
+              options::ObserveBackBufferTags(PROBE_VIEW, &hud, 1, 0u);
+              options::ObserveBackBufferTags(PROBE_VIEW, &tags[1], 1, 0u, 1);
+              Check(counters.hudless_owner == hud_hit + 1 && counters.scaling_valid == valid + 1
+                        && counters.scaling_owner == direct && !rate::NativeViewportOutput(PROBE_VIEW)
+                        && rate::CurrentNativeBindingGeneration(chain) == 0,
+                  "a frame-zero HUD alias and offscreen SR output produce counters without binding the output");
+            }
+#endif
             inputs[1] = &other_tag;
             Check(evaluate_public(3) == Choice::DLAA, "a public call for another window cannot veto this output");
             inputs[1] = &tags[0];

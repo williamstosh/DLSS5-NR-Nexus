@@ -28429,6 +28429,10 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
                        prefg_backbuffer_replaced, &prefg_bindings);
   }
   if (frame_generation && source_scope.owner) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    fg::native_options::internal::view_diagnostics.ObserveNgx(NVSDK_NGX_SUCCEED(result), prefg_backbuffer_replaced,
+        native_output, native_receipt_output, native_source_identity, native_binding_generation);
+#endif
     const bool original = NVSDK_NGX_SUCCEED(result) && !prefg_backbuffer_replaced && native_receipt_output == native_output;
     streamline_output_context.fg_view.Observe(original, native_output, reinterpret_cast<uintptr_t>(native_source_identity),
                                               native_binding_generation.value_or(0));
@@ -28836,6 +28840,10 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
                        prefg_backbuffer_replaced, &prefg_bindings);
   }
   if (frame_generation && source_scope.owner) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    fg::native_options::internal::view_diagnostics.ObserveNgx(NVSDK_NGX_SUCCEED(result), prefg_backbuffer_replaced,
+        native_output, native_receipt_output, native_source_identity, native_binding_generation);
+#endif
     const bool original = NVSDK_NGX_SUCCEED(result) && !prefg_backbuffer_replaced && native_receipt_output == native_output;
     streamline_output_context.fg_view.Observe(original, native_output, reinterpret_cast<uintptr_t>(native_source_identity),
                                               native_binding_generation.value_or(0));
