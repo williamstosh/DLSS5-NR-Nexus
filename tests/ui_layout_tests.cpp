@@ -333,6 +333,63 @@ int main() {
   }
   io.AddMouseButtonEvent(0, false);
   io.AddMousePosEvent(-100.f, -100.f);
+  // Movement is cosmetic: time-based, reversible, and explicitly retired.
+  ui::SetInteractionMotionAllowed(true);
+  ui::ResetInteractionMotion();
+  constexpr ImGuiID motion_id = 1234u;
+  const auto motion = [&](bool before, bool target, bool pressed, int tick, double time) {
+    return ui::SwitchVisualPosition(motion_id, before, target, pressed, tick, time);
+  };
+  check(motion(false, true, true, 10, 1.) == 0.f, "switch begins from its previous value");
+  check(std::abs(motion(true, true, false, 11, 1.07) - .5f) < .001f,
+        "switch transition follows elapsed time, not frame count");
+  check(std::abs(motion(true, false, true, 11, 1.07) - .5f) < .001f,
+        "reversing a live switch continues from its visible position");
+  check(std::abs(motion(false, false, false, 12, 1.14) - .25f) < .001f,
+        "reversed animation converges without a position jump");
+  check(motion(false, false, false, 13, 1.22) == 0.f && ui::switch_motion.empty(),
+        "completed animations leave no retained entry");
+  motion(false, true, true, 20, 2.);
+  ui::PruneInteractionMotion(22);
+  check(ui::switch_motion.empty(), "hidden controls retire their motion state within visible frames");
+  ui::SetInteractionMotionAllowed(false);
+  check(motion(false, true, true, 30, 3.) == 1.f && ui::switch_motion.empty(),
+        "reduced motion makes cosmetic transitions immediate");
+  ui::SetInteractionMotionAllowed(true);
+  motion(false, true, true, 31, 3.1);
+  ui::ResetInteractionMotion();
+  check(ui::switch_motion.empty(), "menu closure releases every transition");
+  bool switch_value = false;
+  ImVec2 switch_center;
+  bool pressed = false;
+  for (int tick = 0; tick < 5; ++tick) {
+    if (tick > 0) io.AddMousePosEvent(switch_center.x, switch_center.y);
+    if (tick == 2) io.AddMouseButtonEvent(0, true);
+    if (tick == 3) io.AddMouseButtonEvent(0, false);
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0.f, 0.f));
+    ImGui::SetNextWindowSize(ImVec2(500.f, 250.f));
+    ImGui::Begin("actual animated switch", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar);
+    {
+      ui::StyleScope theme;
+      ui::PushPanelTheme(theme);
+      const bool changed = ui::Switch("##animated", &switch_value);
+      const auto lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
+      switch_center = ImVec2((lo.x + hi.x) * .5f, (lo.y + hi.y) * .5f);
+      if (changed) {
+        pressed = true;
+        check(switch_value && ui::switch_motion.contains(ImGui::GetItemID()),
+              "the native switch updates actual value on the input frame, while its thumb animates");
+      }
+      check(hi.y - lo.y == ImGui::GetFrameHeight(), "animation never changes the real hit region");
+    }
+    ImGui::End();
+    ImGui::Render();
+  }
+  check(pressed && switch_value, "the actual widget accepts the synthetic click");
+  ui::ResetInteractionMotion();
+  io.AddMousePosEvent(-100.f, -100.f);
+
   const auto frame = [&](const ui::StatusCard& card, float panel_width, float font,
                          unsigned warnings, bool summary, bool popup) {
     ImGui::GetStyle().FontSizeBase = font;

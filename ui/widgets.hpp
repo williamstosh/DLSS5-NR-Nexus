@@ -964,10 +964,10 @@ inline bool Slider(const char* id, float* value, float min, float max,
   const ImGuiID item = ImGui::GetID(id);
   const bool was_typing = typing == item;
   const float height = ImGui::GetFrameHeight();
-  const float knob = height * 0.32f;
+  const float knob = height * 0.25f;
   char text[32];
   std::snprintf(text, sizeof(text), format, *value);
-  const float text_width = ImGui::CalcTextSize(text).x;
+  float text_width = ImGui::CalcTextSize(text).x;
   const float value_width = (std::max)(ImGui::GetFontSize() * tokens::kValueEm,
                                         text_width + ImGui::GetStyle().ItemSpacing.x);
   const float width = ImGui::CalcItemWidth();
@@ -1012,18 +1012,22 @@ inline bool Slider(const char* id, float* value, float min, float max,
   const float t = max > min ? std::clamp((*value - min) / (max - min), 0.f, 1.f) : 0.f;
   const float x = x0 + t * (x1 - x0);
   const float y = (lo.y + hi.y) * 0.5f;
-  const float rail = (std::max)(2.f, height * 0.14f);
+  const float rail = (std::max)(1.5f, height * 0.10f);
   ImDrawList* draw = ImGui::GetWindowDrawList();
   draw->AddRectFilled(ImVec2(x0, y - rail * 0.5f), ImVec2(x1, y + rail * 0.5f),
                       ToU32(CurrentTheme().slider_rail), rail);
   draw->AddRectFilled(ImVec2(x0, y - rail * 0.5f), ImVec2(x, y + rail * 0.5f),
                       ToU32(CurrentTheme().accent), rail);
-  if (active || ImGui::IsItemHovered()) {
+  if (active || ImGui::IsItemHovered() || ImGui::IsItemFocused()) {
     draw->AddCircleFilled(ImVec2(x, y), knob + 3.f, ToU32(ImVec4(CurrentTheme().accent.x,
                           CurrentTheme().accent.y, CurrentTheme().accent.z, 0.35f)));
   }
   draw->AddCircleFilled(ImVec2(x, y), knob, ToU32(CurrentTheme().slider_knob));
 
+  if (changed) {
+    std::snprintf(text, sizeof(text), format, *value);
+    text_width = ImGui::CalcTextSize(text).x;
+  }
   ImGui::SameLine(0.f, 0.f);
   ImGui::SetCursorScreenPos(
       ImVec2(hi.x + value_width - text_width, ImGui::GetCursorScreenPos().y));
@@ -1320,24 +1324,89 @@ inline void EndOverviewRow(const OverviewRowEnd& row) {
   ImGui::Dummy(ImVec2(0.f, 0.f));
 }
 
-// An on/off switch: a rounded track in the accent colour when on, the knob
-// at the end it points to.  Returns true on the frame it flipped *value.
+// Only controls currently transitioning have state. A hidden menu needs no
+// animation work; its close callback drops every in-flight transition.
+inline constexpr double kSwitchMotionSeconds = .140;
+struct SwitchMotion {
+  float from;
+  bool target;
+  double started;
+  int last_frame;
+};
+
+static thread_local bool interaction_motion_allowed = true;
+static thread_local std::unordered_map<ImGuiID, SwitchMotion> switch_motion;
+
+inline void ResetInteractionMotion() { switch_motion.clear(); }
+inline void SetInteractionMotionAllowed(bool allowed) {
+  interaction_motion_allowed = allowed;
+  if (!allowed) ResetInteractionMotion();
+}
+
+inline void PruneInteractionMotion(int frame) {
+  if (!switch_motion.empty()) {
+    std::erase_if(switch_motion, [frame](const auto& entry) {
+      return frame < entry.second.last_frame || frame > entry.second.last_frame + 1;
+    });
+  }
+}
+
+inline float SwitchVisualPosition(ImGuiID id, bool before, bool target, bool pressed, int frame, double time) {
+  const float final = target ? 1.f : 0.f;
+  if (!interaction_motion_allowed || (!pressed && switch_motion.empty())) return final;
+  auto found = switch_motion.find(id);
+  if (found != switch_motion.end() && (frame < found->second.last_frame || frame > found->second.last_frame + 1)) {
+    switch_motion.erase(found);
+    found = switch_motion.end();
+  }
+  if (found == switch_motion.end()) {
+    if (!pressed) return final;
+    found = switch_motion.emplace(id, SwitchMotion{.from = before ? 1.f : 0.f,
+        .target = target, .started = time, .last_frame = frame}).first;
+  }
+  auto& motion = found->second;
+  const float elapsed = static_cast<float>(std::clamp((time - motion.started) / kSwitchMotionSeconds, 0., 1.));
+  const float easing = elapsed * elapsed * (3.f - 2.f * elapsed);
+  const float position = std::lerp(motion.from, motion.target ? 1.f : 0.f, easing);
+  if (motion.target != target) {
+    // A reversed click or rejected request starts from the current displayed
+    // position, while the real configuration request changes immediately.
+    motion = {.from = position, .target = target, .started = time, .last_frame = frame};
+  } else if (elapsed >= 1.f) {
+    switch_motion.erase(found);
+    return final;
+  } else {
+    motion.last_frame = frame;
+  }
+  return position;
+}
+
+// The native control changes the requested value immediately. Only its
+// track and thumb use a short, time-based transition.
 inline bool Switch(const char* id, bool* value) {
   const float height = ImGui::GetFrameHeight();
   const float width = SwitchWidth();
   const float radius = height * 0.5f;
   const ImVec2 at = ImGui::GetCursorScreenPos();
+  const bool before = *value;
   const bool pressed = ImGui::InvisibleButton(id, ImVec2(width, height), ImGuiButtonFlags_EnableNav);
   if (pressed) *value = !*value;
+  if (!ImGui::IsItemVisible()) return pressed;
   const bool hovered = ImGui::IsItemHovered();
-  const ImVec4& track = *value ? (hovered ? CurrentTheme().accent_hover : CurrentTheme().accent)
-                               : (hovered ? CurrentTheme().bg_control_hover : CurrentTheme().bg_control);
+  const float position = SwitchVisualPosition(ImGui::GetItemID(), before, *value, pressed,
+                                              ImGui::GetFrameCount(), ImGui::GetTime());
+  const auto mix = [position](const ImVec4& off, const ImVec4& on) {
+    return ImVec4(std::lerp(off.x, on.x, position), std::lerp(off.y, on.y, position),
+                  std::lerp(off.z, on.z, position), std::lerp(off.w, on.w, position));
+  };
+  const auto& theme = CurrentTheme();
+  const ImVec4 track = mix(hovered ? theme.bg_control_hover : theme.bg_control,
+                           hovered ? theme.accent_hover : theme.accent);
   ImDrawList* draw = ImGui::GetWindowDrawList();
   draw->AddRectFilled(at, ImVec2(at.x + width, at.y + height), ToU32(track), radius);
-  draw->AddRect(at, ImVec2(at.x + width, at.y + height), ToU32(CurrentTheme().node_border), radius);
-  draw->AddCircleFilled(
-      ImVec2(*value ? at.x + width - radius : at.x + radius, at.y + radius),
-      radius - 3.f, ToU32(*value ? CurrentTheme().switch_knob : CurrentTheme().slider_knob));
+  draw->AddRect(at, ImVec2(at.x + width, at.y + height), ToU32(theme.node_border), radius);
+  draw->AddCircleFilled(ImVec2(at.x + radius + position * (width - height), at.y + radius),
+      (std::max)(1.f, radius - height * .13f), ToU32(mix(theme.slider_knob, theme.switch_knob)));
   return pressed;
 }
 

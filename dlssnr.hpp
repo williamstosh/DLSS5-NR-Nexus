@@ -33496,6 +33496,14 @@ inline bool OnReshadeOpenOverlay(reshade::api::effect_runtime* runtime,
   RefreshHostOverlayHotkey(runtime);
   hud_overlay_open.store(open, std::memory_order_relaxed);
   monitor_observation_epoch.fetch_add(1);
+  if (open) {
+    BOOL animations = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0)) {
+      ui::SetInteractionMotionAllowed(animations != FALSE);
+    }
+  } else {
+    ui::ResetInteractionMotion();
+  }
   if (open && monitor_visible_preference.load()) {
     monitor_requested = true;
   }
@@ -45298,6 +45306,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
 }
 
 inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
+  ui::PruneInteractionMotion(ImGui::GetFrameCount());
   profile_ui::capability_validator = ValidateConfigurationCapability;
   UpdateMonitorCadence(runtime);
   const auto& snapshot = RefreshMonitorSnapshot(true);
