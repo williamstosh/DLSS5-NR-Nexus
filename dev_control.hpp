@@ -724,6 +724,47 @@ inline Json Snapshot(bool include_spatial = false) {
   return state;
 }
 
+// The pipe worker formats the bounded snapshot after releasing the registry.
+inline Json SrChangesDx11(const sr::internal::ChangesDx11& history) {
+  const auto describe = [](const sr::internal::KeyDx11& key) {
+    return Json{{"width", key.width}, {"height", key.height}, {"output_width", key.output_width},
+                {"output_height", key.output_height}, {"game_mode", static_cast<uint32_t>(key.game_mode)},
+                {"hdr", key.hdr}, {"auto_exposure", key.auto_exposure}, {"motion_low_res", key.motion_low_res},
+                {"motion_jittered", key.motion_jittered}, {"depth_inverted", key.depth_inverted},
+                {"enabled", key.settings.enabled}, {"preset", key.settings.preset}};
+  };
+  const auto input = [](sr::RenderExtent render, const sr::internal::KeyDx11& key) {
+    return Json{{"width", render.width}, {"height", render.height},
+                {"inferred_quality", sr::QualityFromDimensions(render.width, render.height,
+                                                               key.output_width, key.output_height)}};
+  };
+  Json events = Json::array();
+  const auto first = history.count > history.events.size() ? history.count - history.events.size() : 0;
+  for (auto i = first; i < history.count; ++i) {
+    const auto& event = history.events[i % history.events.size()];
+    const auto* source = event.source == sr::Source::TEMPORAL ? "temporal" : event.source == sr::Source::FFX ? "ffx"
+        : event.source == sr::Source::XESS ? "xess" : "native";
+    Json item{{"serial", event.serial}, {"observed_ns", event.observed_ns}, {"reason", event.reason}, {"source", source},
+              {"lifetime", event.lifetime}, {"old_token", event.old_token}, {"token", event.token},
+              {"requested", {{"enabled", event.requested.enabled}, {"preset", event.requested.preset},
+                             {"mode", event.mode_request}}},
+              {"key", describe(event.key)}, {"input", input(event.render, event.key)}};
+    if (event.previous.output_width) {
+      item["previous_key"] = describe(event.previous);
+      item["previous_input"] = input(event.previous_render, event.previous);
+      item["changed"] = Json::array();
+      for (const auto& [name, value] : item.at("previous_key").items()) {
+        if (value != item.at("key").at(name)) item.at("changed").push_back(name);
+      }
+    }
+    if (event.create_ns) item["create_ns"] = event.create_ns;
+    if (event.retry_after_ns) item["retry_after_ns"] = event.retry_after_ns;
+    if (event.result) item["sdk_result"] = event.result;
+    events.push_back(std::move(item));
+  }
+  return {{"count", history.count}, {"events", std::move(events)}};
+}
+
 // Only the control pipe worker calls this command. It owns the path and
 // writes CPU copies. Immediate-context work stays in the DX11 callbacks.
 inline Json SceneCapture(const Json& request) {
@@ -841,6 +882,7 @@ inline Json SceneCapture(const Json& request) {
             {"game", pass.native_pixels}, {"reconstructed", pass.reconstructed_pixels}, {"unknown", pass.unknown_pixels}};
       }
     }
+    result["dx11"]["sr_changes"] = SrChangesDx11(sr::internal::ReadChangesDx11());
     for (const auto& slot : outputs) {
       if (!slot.frame.output) continue;
       const auto& plan = slot.plan;

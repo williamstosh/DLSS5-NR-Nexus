@@ -15,6 +15,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -58,6 +59,15 @@ struct KeyDx11 {
   bool operator==(const KeyDx11&) const = default;
 };
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+// The registry owns this copy. Retire can race a recording and may not
+// inspect the callback's live SDK handle or its registration token.
+struct TraceDx11 {
+  uint64_t lifetime = 0, token = 0;
+  RenderExtent render{};
+};
+#endif
+
 struct StreamDx11 {
   Source source;
   uintptr_t context;
@@ -73,6 +83,9 @@ struct StreamDx11 {
   bool retired = false;
   bool failed = false;
   bool reset = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  TraceDx11 trace;
+#endif
 
   uint64_t RegisteredTokenLocked() const {
     const auto found = nexus11::create_contracts.find(handle);
@@ -195,14 +208,76 @@ struct DeviceDx11 {
   }
 };
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct ChangeDx11 {
+  uint64_t serial = 0, lifetime = 0, old_token = 0, token = 0;
+  int64_t observed_ns = 0, create_ns = 0, retry_after_ns = 0;
+  std::string_view reason;
+  Source source = Source::NATIVE;
+  uint32_t result = 0, mode_request = 0;
+  Settings requested;
+  KeyDx11 key{}, previous{};
+  RenderExtent render{}, previous_render{};
+};
+
+// Event-only writes under registry11.mutex. All reason strings are static.
+// Replacing a key preserves the lifetime. An explicit retirement ends it,
+// even if the caller later reuses the same context address.
+struct ChangesDx11 {
+  std::array<ChangeDx11, 12> events{};
+  uint64_t count = 0, lifetimes = 0;
+
+  ChangeDx11& RecordLocked(const StreamDx11& stream, std::string_view reason) {
+    auto& event = events[count % events.size()];
+    event = {.serial = ++count, .lifetime = stream.trace.lifetime, .old_token = stream.trace.token,
+             .observed_ns = nexus11::SteadyNowNs(), .reason = reason, .source = stream.source,
+             .mode_request = requested_mode.load(std::memory_order_relaxed), .requested = ReadSettings(),
+             .key = stream.key, .render = stream.trace.render};
+    return event;
+  }
+
+  void BeginLocked(StreamDx11& stream, RenderExtent render, const StreamDx11* previous) {
+    stream.trace = {.lifetime = previous ? previous->trace.lifetime : ++lifetimes, .render = render};
+    auto& event = RecordLocked(stream, previous ? "key_changed" : "begin");
+    if (!previous) return;
+    event.old_token = previous->trace.token;
+    event.previous = previous->key;
+    event.previous_render = previous->trace.render;
+  }
+};
+#endif
+
 // Stable addresses while a host callback is active. A process detach under
 // loader lock never runs SDK shutdown or COM teardown.
 struct RegistryDx11 {
   std::shared_mutex mutex;
   std::list<DeviceDx11>* devices = nullptr;
   bool pending = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  ChangesDx11 changes;
+#endif
 };
 inline RegistryDx11 registry11;
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline ChangesDx11 ReadChangesDx11() {
+  std::shared_lock lock(registry11.mutex);
+  return registry11.changes;
+}
+
+// Called only on preparation, creation and failure paths, never on reuse.
+inline void RecordOperationDx11(StreamDx11& stream, std::string_view reason, const FrameDx11& frame,
+                                uint32_t result = 0, int64_t create_ns = 0, uint64_t token = 0) {
+  std::unique_lock lock(registry11.mutex);
+  const RenderExtent render{frame.render_width, frame.render_height};
+  if (!stream.trace.token) stream.trace.render = render;
+  auto& event = registry11.changes.RecordLocked(stream, reason);
+  event.result = result;
+  event.create_ns = create_ns;
+  event.retry_after_ns = stream.retry_after_ns;
+  if (token) stream.trace.token = event.token = token;
+}
+#endif
 
 }  // namespace internal
 
@@ -221,6 +296,9 @@ inline void RetireDx11(Source source, uintptr_t context) noexcept {
   for (auto& device : *registry.devices) {
     for (auto& stream : device.streams) {
       if (stream.source == source && stream.context == context) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (!stream.retired) registry.changes.RecordLocked(stream, "retire");
+#endif
         stream.retired = true;
         registry.pending = true;
       }
@@ -244,6 +322,9 @@ inline void CollectDx11() noexcept {
         const bool expired = device.phase.load(std::memory_order_acquire) == Phase::EXPIRED;
         if (expired || !enabled.load(std::memory_order_relaxed)) {
           for (auto& stream : device.streams) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+            if (!stream.retired) registry.changes.RecordLocked(stream, expired ? "device_expired" : "disabled");
+#endif
             stream.retired = true;
           }
         }
@@ -462,10 +543,16 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
     internal::StreamDx11* stream = nullptr;
     {
       std::unique_lock lock(registry.mutex);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const internal::StreamDx11* previous = nullptr;
+#endif
       for (auto& candidate : owner->streams) {
         if (candidate.retired || candidate.source != frame.source || candidate.context != frame.context) continue;
         if (candidate.recording) return DispatchResult::BYPASS;
         if (candidate.key != key) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+          previous = &candidate;
+#endif
           candidate.retired = true;
           registry.pending = true;
           continue;
@@ -479,6 +566,9 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
       if (!stream) {
         stream = &owner->streams.emplace_back(internal::StreamDx11{
             .source = frame.source, .context = frame.context, .key = key});
+#if defined(NR_NEXUS_DEV_CONTROL)
+        registry.changes.BeginLocked(*stream, {frame.render_width, frame.render_height}, previous);
+#endif
       }
       stream->recording = true;
     }
@@ -498,6 +588,9 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
       if (stream->handle) {
         if (!stream->token || stream->RegisteredTokenLocked() != stream->token) {
           // A replacement game handle at this address belongs to the game.
+#if defined(NR_NEXUS_DEV_CONTROL)
+          internal::RecordOperationDx11(*stream, "token_lost", frame);
+#endif
           stream->handle = nullptr;
           stream->token = 0;
           RetireDx11(frame.source, frame.context);
@@ -538,6 +631,9 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
     const SourceScope source(frame.source, settings, UINT32_MAX, owner->runtime_identity, frame.game_mode, &frame);
     if (!stream->handle) {
       size_t bytes = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (stream->retry_after_ns) internal::RecordOperationDx11(*stream, "retry", frame);
+#endif
       auto result = api.allocate(&stream->parameters);
       if (NVSDK_NGX_SUCCEED(result) && stream->parameters) {
         auto* params = stream->parameters;
@@ -583,6 +679,9 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
         stream->Release(api);
         stream->prepare_delay_ns = std::clamp(2 * stream->prepare_delay_ns, nexus::kFeatureRetryFirstNs, nexus::kFeatureRetryMaxNs);
         stream->retry_after_ns = nexus::SteadyNowNs() + stream->prepare_delay_ns;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        internal::RecordOperationDx11(*stream, "prepare_failed", frame, static_cast<uint32_t>(result));
+#endif
         failure("parameters or scratch unavailable", result);
         return DispatchResult::BYPASS;
       }
@@ -608,14 +707,28 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
     owner->immediate->SwapDeviceContextState(owner->private_state.Get(), &restore.previous);
     auto* params = stream->parameters;
     if (!stream->handle) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const auto create_begin_ns = nexus::SteadyNowNs();
+#endif
       const auto created = api.create(context, NVSDK_NGX_Feature_SuperSampling, params, &stream->handle);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const auto create_ns = nexus::SteadyNowNs() - create_begin_ns;
+#endif
       if (NVSDK_NGX_FAILED(created) || !stream->handle) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        internal::RecordOperationDx11(*stream, "create_failed", frame, static_cast<uint32_t>(created),
+                                      create_ns);
+#endif
         stream->failed = true;
         failure("create failed", created);
         return DispatchResult::BYPASS;
       }
       RuntimeLock lock(nexus::runtime_mutex);
       stream->token = stream->RegisteredTokenLocked();
+#if defined(NR_NEXUS_DEV_CONTROL)
+      internal::RecordOperationDx11(*stream, stream->token ? "created" : "unregistered", frame,
+                                    static_cast<uint32_t>(created), create_ns, stream->token);
+#endif
       if (!stream->token) {
         stream->failed = true;
         nexus::Log(reshade::log::level::warning, "DLSS SR D3D11 creation did not reach the NGX observer");
@@ -653,6 +766,9 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
     const auto result = api.evaluate(context, stream->handle, params, nullptr);
     if (NVSDK_NGX_FAILED(result)) {
       stream->failed = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      internal::RecordOperationDx11(*stream, "evaluate_failed", frame, static_cast<uint32_t>(result));
+#endif
       failure("evaluate failed", result);
       return DispatchResult::FAILED;
     }

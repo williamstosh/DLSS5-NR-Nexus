@@ -736,6 +736,42 @@
     };
     const auto initial_snapshot = read_scene();
     const auto& initial_scene = initial_snapshot.at("requested");
+    {
+      const auto& changes = initial_snapshot.at("dx11").at("sr_changes");
+      check(changes.at("count").is_number_unsigned() && changes.at("events").is_array(),
+          "scene reads include the DX11 SR change history without a capture request");
+      sr::internal::ChangesDx11 history;
+      sr::internal::StreamDx11 original{.source = sr::Source::TEMPORAL, .context = 7,
+          .key = {.width = 1280, .height = 720, .output_width = 1920, .output_height = 1080,
+                  .motion_low_res = true, .settings = {.enabled = true, .preset = 11}}};
+      for (size_t i = 0; i < history.events.size(); ++i) history.BeginLocked(original, {1280, 720}, nullptr);
+      original.trace.token = 41;
+      sr::internal::StreamDx11 next{.source = original.source, .context = original.context, .key = original.key};
+      next.key.width = next.key.height = 0;
+      next.key.motion_jittered = true;
+      next.key.settings.preset = 13;
+      history.BeginLocked(next, {960, 540}, &original);
+      next.trace.token = 42;
+      history.RecordLocked(next, "retire");
+      history.BeginLocked(next, {960, 540}, nullptr);
+      const auto snapshot = control::SrChangesDx11(history);
+      const auto& events = snapshot.at("events");
+      const auto& change = events.at(events.size() - 3);
+      const auto& fields = change.at("changed");
+      check(events.size() == history.events.size() && events.front().at("serial") == 4
+                && events.back().at("serial") == history.count && snapshot.at("count") == history.count,
+          "recent DX11 SR changes wrap in chronological order");
+      check(change.at("old_token") == 41 && change.at("reason") == "key_changed" && change.at("observed_ns") > 0
+                && change.at("previous_input").at("inferred_quality") == 2 && change.at("input").at("inferred_quality") == 0
+                && change.at("input").at("width") == 960 && change.at("key").at("width") == 0
+                && fields.size() == 4 && std::find(fields.begin(), fields.end(), "motion_jittered") != fields.end()
+                && std::find(fields.begin(), fields.end(), "preset") != fields.end() && !change.contains("context"),
+          "key differences include preset and flags, while dynamic input retains the actual sampled size");
+      const auto& retired = events.at(events.size() - 2);
+      check(retired.at("old_token") == 42 && retired.at("lifetime") == change.at("lifetime")
+                && retired.at("lifetime") != events.back().at("lifetime") && events.back().at("old_token") == 0,
+          "a recreated source starts a new lifetime even at the same address");
+    }
     const auto& depth12 = initial_snapshot.at("dx12").at("scene_depth");
     for (const auto* key : {"armed", "closed", "registered", "reused", "rejected_pending", "rejected_content", "confirmed", "delivered"}) {
       check(depth12.at(key).is_number_unsigned(), "DX12 depth observation and delivery counters are available separately");

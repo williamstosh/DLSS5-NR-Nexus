@@ -232,6 +232,20 @@ inline int Run(const char* project_id_path) {
   Check(first.token != sr::Snapshot().token, "switching preset recreates the feature");
   sr::RetireDx11(frame.source, frame.context);
   sr::CollectDx11();
+#if defined(NR_NEXUS_DEV_CONTROL)
+  {
+    const auto history = sr::internal::ReadChangesDx11();
+    Check(history.count >= 3, "DEV observed a recreation and retirement");
+    const auto& changed = history.events[(history.count - 3) % history.events.size()];
+    const auto& created = history.events[(history.count - 2) % history.events.size()];
+    const auto& retired = history.events[(history.count - 1) % history.events.size()];
+    Check(changed.reason == "key_changed" && changed.previous.settings.preset == 11 && changed.key.settings.preset == 10
+              && changed.old_token == first.token && changed.lifetime == created.lifetime && created.reason == "created"
+              && created.token && created.token != first.token && created.create_ns > 0
+              && retired.reason == "retire" && retired.old_token == created.token,
+          "an observed SDK token change and a later explicit retirement have distinct causes");
+  }
+#endif
   Check(!sr::Snapshot().active && native::create_contracts.empty(), "completed streams retire on the D3D11 fence");
   for (const bool upscale : {false, true}) {
     // Exercise real DLAA and SR on synthetic engine bindings.
@@ -262,6 +276,9 @@ inline int Run(const char* project_id_path) {
       scene::OnPresent(context.Get(), i, fixture.pass.frame.epoch, true, true, sr::DispatchDx11, sr::RetireDx11);
       const bool handled = scene::OnPass(context.Get(), fixture.pass, fixture.resources);
       Check(handled == (i != 0), "warm history before replacing the temporal pass");
+      // Complete the same downstream copy before polling the decoded camera.
+      // Production reads are non-blocking and discard an unconfirmed motion field.
+      const auto resolved = handled ? read_output(fixture.resources.outputs[0].Get()) : std::vector<Pixel>{};
       bool delivered = false, continuous = false;
       const auto fields = scene::Read(context.Get(), i + 1, fixture.pass.frame.epoch, &delivered, &continuous);
       Check(fields && fields->motion && fields->depth && fields->scene_linear == conditional
@@ -291,7 +308,6 @@ inline int Run(const char* project_id_path) {
                 && addon::bridge::GetD3D11Resource(params, NVSDK_NGX_Parameter_Depth) == fields->depth.Get()
                 && addon::bridge::GetD3D11Resource(params, NVSDK_NGX_Parameter_Output) != fixture.resources.outputs[0].Get(),
             "NGX consumes the decoded guides and writes a private target");
-      const auto resolved = read_output(fixture.resources.outputs[0].Get());
       Check(std::ranges::all_of(resolved, [](const Pixel& pixel) { return pixel[3] == 0; }),
             "the application receives RGB with the original temporal alpha convention");
       if (conditional) {
