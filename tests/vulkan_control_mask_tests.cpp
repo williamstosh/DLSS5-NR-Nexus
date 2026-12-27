@@ -1735,6 +1735,37 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
   constexpr float original[4]{.551f, .222f, .101f, .76f};
   uint64_t frame_id = 0;
 
+  // Prepare a game depth view in a different recording from the SR call.
+  resource sdk_depth{};
+  resource_view sdk_view{};
+  Check(device.create_resource({extent.width, extent.height, 1, 1, format::d24_unorm_s8_uint, 1,
+            memory_heap::gpu_only, resource_usage::depth_stencil | sampled | clear | copy},
+            nullptr, resource_usage::undefined, &sdk_depth)
+            && device.create_resource_view(sdk_depth, sampled, resource_view_desc(format::d24_unorm_s8_uint, 0, 1, 0, 1), &sdk_view),
+        "create the game D24S8 sampled depth view");
+  auto sdk_z = addon::vk::ImageResource(sdk_view, sdk_depth, extent.width, extent.height, false, VK_FORMAT_D24_UNORM_S8_UINT);
+  auto& sdk_image = sdk_z.Resource.ImageViewInfo;
+  sdk_image.SubresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+  constexpr VkImageSubresourceRange joint{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+  const auto barrier = context.DeviceProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+  begin();
+  VkImageMemoryBarrier transition{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+      .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = sdk_image.Image, .subresourceRange = joint};
+  barrier(context.command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+          0, 0, nullptr, 0, nullptr, 1, &transition);
+  constexpr VkClearDepthStencilValue depth_value{.25f, 7};
+  context.DeviceProc<PFN_vkCmdClearDepthStencilImage>("vkCmdClearDepthStencilImage")(
+      context.command_buffer, sdk_image.Image, transition.newLayout, &depth_value, 1, &joint);
+  transition.oldLayout = transition.newLayout;
+  transition.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  transition.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  transition.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  barrier(context.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+          0, 0, nullptr, 0, nullptr, 1, &transition);
+  SubmitAndWait(context);
+  bool use_sdk_depth = false;
   resource read_only_depth{};
   resource_view read_only_view{};
   Check(device.create_resource({extent.width, extent.height, 1, 1, format::r32_float, 1,
@@ -1751,7 +1782,7 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
     constexpr float stationary[] = {0.f, 0.f, 0.f, 0.f};
     constexpr float depth[] = {.25f, 0.f, 0.f, 0.f};
     const bool read_only = frame_id == 2;
-    parameters.Set(NVSDK_NGX_Parameter_Depth, read_only ? &sampled_z : &game_z);
+    parameters.Set(NVSDK_NGX_Parameter_Depth, use_sdk_depth ? &sdk_z : read_only ? &sampled_z : &game_z);
     for (const auto [image, view] : {std::pair{game_motion.image, game_motion.view},
                                     read_only ? std::pair{read_only_depth, read_only_view}
                                               : std::pair{game_depth.image, game_depth.view}}) {
@@ -1805,6 +1836,40 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
               && native.depth.extent.width == render.width && native.depth.extent.height == render.height
               && upstream && !upstream->size.Valid(),
           "missing and zero subrects use the feature grid without reporting a measured viewport");
+    if (use_sdk_depth) {
+      const auto* shadow = addon::vk::Shadow(&list);
+      Check(!window.mfg && shadow && !shadow->image_states.contains(sdk_depth.handle)
+                && shadow->native_depth_pass.ended.image != sdk_image.Image
+                && native.depth.buffer && native.depth.format == DXGI_FORMAT_R32_FLOAT,
+            "ordinary Present sampled the SDK D24S8 view without a transfer layout in this recording");
+      begin();
+      addon::vk::ComputeShadow blocked{};
+      addon::vk::PresentNativeRecording scratch{.api = &device};
+      const auto snapshot = addon::vk::SnapshotGuidePlanes(&window, scratch, &list, &blocked, context.command_buffer,
+          mock.game_output, barrier, context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer"));
+      for (const auto& conflict : {addon::vk::ComputeShadow::ImageState{VK_IMAGE_LAYOUT_UNDEFINED, joint.aspectMask},
+                                   addon::vk::ComputeShadow::ImageState{VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, joint.aspectMask, true}}) {
+        blocked.image_states[sdk_depth.handle] = conflict;
+        Check(!snapshot(&sdk_image, 1, 0, 0, render.width, render.height).buffer,
+              "explicit discard and queue ownership transfer veto SDK sampling");
+      }
+      const VkBufferMemoryBarrier readable{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+          .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+          .buffer = native.depth.buffer, .size = sizeof(float)};
+      barrier(context.command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              0, 0, nullptr, 1, &readable, 0, nullptr);
+      constexpr VkBufferCopy one_sample{.size = sizeof(float)};
+      context.DeviceProc<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(
+          context.command_buffer, native.depth.buffer, output.buffer, 1, &one_sample);
+      const VkMemoryBarrier host{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+          .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+      barrier(context.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+              0, 1, &host, 0, nullptr, 0, nullptr);
+      SubmitAndWait(context);
+      Check(std::abs(*static_cast<const float*>(output_bytes_cpu) - depth_value.depth) < 1e-5f,
+            "GPU snapshot contains the SDK depth sample");
+    }
     const auto identity = vk_test::ApiHandle(mock.game_output);
     window.timeline.Observe({.output = {identity, vk_test::ApiHandle(context.device), 0, 1},
         .source = {.kind = addon::present_frame_policy::SourceKind::APPLICATION, .source = identity,
@@ -1894,7 +1959,9 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
   addon::present_guides = 2u;
   mock.evaluates.clear();
   mock.observe_spatial = true;
+  use_sdk_depth = true;
   const auto [positive_status, positive_pixels] = sample_current(.581f, false);
+  use_sdk_depth = false;
   mock.observe_spatial = false;
   Check(mock.evaluates.size() == 1 && window.nr_guide_mask == 12u
             && window.native_motion_read && window.native_depth_read
@@ -1918,6 +1985,8 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
   queue.wait_idle();
   context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, output.memory);
   DestroyBuffer(context, &output);
+  device.destroy_resource_view(sdk_view);
+  device.destroy_resource(sdk_depth);
   device.destroy_resource_view(read_only_view);
   device.destroy_resource(read_only_depth);
   addon::vk::ForgetCommandList(&list);

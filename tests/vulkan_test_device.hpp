@@ -298,6 +298,7 @@ inline VkFormat ToVkFormat(reshade::api::format value) {
     case format::r16g16b16a16_float: return VK_FORMAT_R16G16B16A16_SFLOAT;
     case format::r32_uint: return VK_FORMAT_R32_UINT;
     case format::r32_float: return VK_FORMAT_R32_SFLOAT;
+    case format::d24_unorm_s8_uint: return VK_FORMAT_D24_UNORM_S8_UINT;
     case format::r32g32_float: return VK_FORMAT_R32G32_SFLOAT;
     case format::r32g32b32a32_float: return VK_FORMAT_R32G32B32A32_SFLOAT;
     case format::r32g32b32a32_uint: return VK_FORMAT_R32G32B32A32_UINT;
@@ -370,8 +371,9 @@ class Device final : public DeviceApiStubs {
     info.arrayLayers = std::max(1u, static_cast<uint32_t>(desc.texture.depth_or_layers));
     info.samples = VK_SAMPLE_COUNT_1_BIT;
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
-    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT
-        | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    info.usage |= (format == VK_FORMAT_D24_UNORM_S8_UINT ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                                                        : VK_IMAGE_USAGE_STORAGE_BIT);
     if ((desc.usage & reshade::api::resource_usage::render_target) != reshade::api::resource_usage::undefined) {
       info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
@@ -461,6 +463,7 @@ class Device final : public DeviceApiStubs {
     info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, desc.texture.first_level,
                              std::max(1u, desc.texture.level_count), desc.texture.first_layer,
                              std::max(1u, desc.texture.layer_count)};
+    if (info.format == VK_FORMAT_D24_UNORM_S8_UINT) info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
     VkImageView view = VK_NULL_HANDLE;
     if (context->DeviceProc<PFN_vkCreateImageView>("vkCreateImageView")(
             context->device, &info, nullptr, &view) != VK_SUCCESS) return false;

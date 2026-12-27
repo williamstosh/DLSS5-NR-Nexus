@@ -369,8 +369,10 @@ inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& re
     const bool sampled_only = !transferable && state && state->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
         && (state->aspects & subresource.aspectMask) == subresource.aspectMask
         && (ControlMaskDepthFormat(input->Format) || input->Format == VK_FORMAT_R16_UNORM);
-    const bool mfg_depth = !state && owner->mfg && (subresource.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
-    const bool sample_depth = index == 1 && (sampled_only || mfg_depth) && input->ImageView
+    // Another recording may have prepared the exact sampled depth view
+    // just consumed by NGX. Reuse it without guessing a transfer layout.
+    const bool sdk_depth = !state && (subresource.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+    const bool sample_depth = index == 1 && (sampled_only || sdk_depth) && input->ImageView
         && desc.type == resource_type::texture_2d && desc.texture.samples == 1
         && (desc.usage & resource_usage::shader_resource) != 0
         && state_restore.load(std::memory_order_relaxed) != 0 && owner->sr_depth.Ensure(api);
