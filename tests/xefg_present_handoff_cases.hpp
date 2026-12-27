@@ -572,10 +572,51 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
   const auto calls_before_first = model_calls;
   const auto submissions_before_first = xefg::SubmittedFrames();
   const auto frames_before_first = session.context->application_frame;
-  Check(Hooks::Enable(session.handle, 0) == 0 && Hooks::Enable(session.handle, 1) == 0
-            && session.context->enabled && rate::MatchPresentOutput(reinterpret_cast<uintptr_t>(&route),
-                reinterpret_cast<uintptr_t>(back.Get())) == output_of(session),
-        "actual SDK enable is tied to the current Present output");
+  Check(Hooks::Enable(session.handle, 0) == 0, "the game disables its registered SDK proxy");
+  {
+    namespace input = addon::fg::input;
+    const auto previous_request = input::route.Requested();
+    input::route.Configure(input::Request::AUTO);
+    const auto receiver = output_of(session);
+    const auto now = rate::NowNs();
+    const auto probe = [&] { return native::ProbeGameInput(&route, receiver, now); };
+    auto& context = *session.context;
+    const auto saved_policy = adapter::requested.exchange(+[]() noexcept { return false; });
+    const auto off = probe();
+    adapter::requested.store(saved_policy);
+    Check(receiver.view && off.binding.output == rate::FindPresentColorOwnerForRoute(receiver)
+              && !xefg::ReadStatus(receiver) && !off.observed.BlocksIndependent() && !off.BlocksPrepare(now),
+          "Auto distinguishes this receiver's confirmed Off from an unresolved proxy");
+    const auto access = xefg::QueryOrdinaryPresent(receiver.swapchain, reinterpret_cast<uintptr_t>(back.Get()), receiver);
+    Check(access.requires_off_turn && !access.call && !xefg::CurrentOrdinaryOffPresent(),
+          "Off ownership evidence alone cannot supply an ordinary Present turn");
+    context.ordinary_off_epoch = context.epoch + 1;
+    Check(probe().observed.competing, "an Off receipt from a different epoch is unresolved");
+    context.ordinary_off_epoch = context.epoch;
+    context.receiver_changing = true;
+    Check(probe().observed.competing, "a replacement receiver cannot inherit Off");
+    context.receiver_changing = false;
+    context.bridge_enable_inflight = 1;
+    Check(probe().observed.competing, "an in-flight SetEnabled revokes Off");
+    context.bridge_enable_inflight = 0;
+    context.bridge_enable_ambiguous = true;
+    Check(probe().observed.competing, "overlapping SetEnabled calls cannot prove Off");
+    context.bridge_enable_ambiguous = false;
+    context.bridge_present_fg_on = true;
+    Check(probe().observed.competing, "a positive SDK status contradicts Off");
+    context.bridge_present_fg_on = false;
+    const auto alternate = rate::RegisterXeFGOutput(receiver.swapchain, receiver.device, 0xA875,
+                                                     off.binding.native_output);
+    Check(alternate && probe().observed.competing && off.BlocksPrepare(now),
+          "another receiver invalidates the previously unique Off proof");
+    rate::ReleaseXeFGOutput(alternate);
+    Check(!probe().BlocksPrepare(now) && Hooks::Enable(session.handle, 1) == 0
+              && session.context->enabled && off.BlocksPrepare(now)
+              && rate::MatchPresentOutput(reinterpret_cast<uintptr_t>(&route),
+                  reinterpret_cast<uintptr_t>(back.Get())) == output_of(session),
+          "actual SDK enable revokes Off and is tied to the current Present output");
+    input::route.Configure(previous_request);
+  }
   CheckAutomaticGameInput(output_of(session), rate::MatchPresentOutput(
       reinterpret_cast<uintptr_t>(&other_route), reinterpret_cast<uintptr_t>(other_back.Get())), session.context);
   check_waiting("first-enable-before-real-present", session);

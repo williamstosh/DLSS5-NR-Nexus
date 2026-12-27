@@ -2813,7 +2813,10 @@ inline void EndPresent(PresentFrame* present, HRESULT present_result = E_FAIL,
       if (status_current && status.enabled != 0 && present->game_input_lease) {
         input::route.Complete(present->game_input_lease, true, false);
       }
-      if (!context.bridge_present_fg_on) ++context.bridge_write_epoch;
+      if (!context.bridge_present_fg_on) {
+        ++context.bridge_write_epoch;
+        if (!context.enabled) ownership_revision.fetch_add(1, std::memory_order_release);
+      }
       context.bridge_present_fg_on = true;
       context.bridge_off_observed = false;
       context.bridge_off_reason = (fg_consumed ? "sdk_present_consumed" : "sdk_present_enabled");
@@ -2829,7 +2832,10 @@ inline void EndPresent(PresentFrame* present, HRESULT present_result = E_FAIL,
       // A cold-start proxy need not receive SetEnabled(false). Its own successful
       // base-only Present can certify Off for subsequent calls in this epoch.
       // Same-call source/consumer geometry and pre-effects write authority still apply.
-      context.ordinary_off_epoch = context.epoch;
+      if (context.ordinary_off_epoch != context.epoch) {
+        context.ordinary_off_epoch = context.epoch;
+        ownership_revision.fetch_add(1, std::memory_order_release);
+      }
     }
     // Intel updates LastPresentStatus on each proxy Present. A separate
     // successful call can therefore report output for a repeated Present ID.
@@ -4555,6 +4561,7 @@ inline bool SetSdkDetoursEnabled(bool enabled, bool wait) {
     return false;
   }
   internal::sdk_detours_enabled.store(enabled, std::memory_order_release);
+  internal::ownership_revision.fetch_add(1, std::memory_order_release);
   return true;
 }
 
@@ -5312,6 +5319,7 @@ struct StatusSnapshot {
   bool continuing_submission = false;
   std::optional<bool> single_color_preference;
   std::optional<uintptr_t> game_context;
+  bool game_off = false;
   bool operator==(const StatusSnapshot&) const = default;
 
   Result DisplayOutcome() const {
@@ -5325,8 +5333,8 @@ inline std::optional<StatusSnapshot> ReadStatus(const output_framerate::OutputId
                                                bool observe_game = false) {
   // An automatic input query only observes the game's SDK receiver. It can
   // precede any NR request and must never opt in to the NR service.
-  if (!internal::Requested() && !(observe_game && input::route.Automatic()
-                                 && !internal::stopped.load(std::memory_order_acquire))) return std::nullopt;
+  const bool automatic = observe_game && input::route.Automatic() && !internal::stopped.load(std::memory_order_acquire);
+  if (!internal::Requested() && !automatic) return std::nullopt;
   // Vulkan and private DXGI presenters may have no ReShade output mapping.
   // That is only an unresolved external XeFG frame when a public SDK proxy
   // actually owns a stream; otherwise keep the source's own NR verdict.
@@ -5337,7 +5345,7 @@ inline std::optional<StatusSnapshot> ReadStatus(const output_framerate::OutputId
   if (!output || output.view == 0) return std::nullopt;
   std::shared_lock lock(internal::state.mutex);
   for (const auto& [handle, context] : internal::state.contexts) {
-    if (context->output_identity != output || !context->enabled
+    if (context->output_identity != output || (!context->enabled && !automatic)
         || context->queue == nullptr || context->proxy_identity == 0) continue;
     if (!internal::UniqueProxyLocked(context->proxy_identity) || !output_framerate::IsCurrentOutput(output)) {
       return StatusSnapshot{};
@@ -5348,6 +5356,15 @@ inline std::optional<StatusSnapshot> ReadStatus(const output_framerate::OutputId
         && context->bridge_context_ready && context->bridge_proxy_ready
         && context->bridge_enable_inflight == 0 && !context->bridge_enable_ambiguous && !context->receiver_changing) {
       game_context = reinterpret_cast<uintptr_t>(handle);
+    }
+    if (!context->enabled) {
+      // A retained proxy can prove game FG inactive without authorizing a
+      // write. The ordinary path still needs its own exact Present turn.
+      if (!game_context || !*game_context || context->proxy_identity != output.swapchain
+          || output.view != reinterpret_cast<uintptr_t>(context.get()) || context->bridge_present_fg_on
+          || !context->epoch || context->ordinary_off_epoch != context->epoch
+          || !internal::sdk_detours_enabled.load(std::memory_order_acquire)) return std::nullopt;
+      return StatusSnapshot{.output = output, .epoch = context->epoch, .game_context = game_context, .game_off = true};
     }
     const bool recording = status.pending_call != 0;
     return StatusSnapshot{

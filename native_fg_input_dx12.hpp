@@ -29,7 +29,13 @@ struct GameInputProbe {
     if (!binding.output) return false;
     const auto current = output_framerate::ReadGameInputBinding(binding.output.swapchain, now);
     if (!fg::input::route.Automatic()) return current.output != binding.output || current.fsr_epoch != 0;
-    return current != binding || (xe_revision != fg::xefg::OwnershipRevision() && !output_framerate::IsCurrentOutput(receiver));
+    if (current != binding) return true;
+    if (receiver.view) {
+      // A new SetEnabled can invalidate Off without replacing the proxy.
+      return output_framerate::FindPresentColorOwnerForRoute(receiver) != binding.output
+          || xe_revision != fg::xefg::OwnershipRevision();
+    }
+    return xe_revision != fg::xefg::OwnershipRevision() && !output_framerate::IsCurrentOutput(receiver);
   }
 };
 
@@ -62,9 +68,10 @@ inline GameInputObservation ReadAutomaticGameInput(const output_framerate::Outpu
   if (receiver.view) {
     if (result.source) return unresolved;
     const auto xe = fg::xefg::ReadStatus(receiver, false, true);
-    if (!xe || !xe->owned || !xe->game_context || !*xe->game_context || xe->output != receiver
+    if (!xe || !xe->game_context || !*xe->game_context || xe->output != receiver
         || output_framerate::FindPresentColorOwnerForRoute(receiver) != application) return unresolved;
-    result.source = Source::XESS_FG;
+    if (!xe->owned && !xe->game_off) return unresolved;
+    if (xe->owned) result.source = Source::XESS_FG;
   }
   // A proxy makes IsCurrentOutput(application) false by construction.
   // Recheck the physical registration and its exact receiver after reading
