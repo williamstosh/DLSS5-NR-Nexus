@@ -8238,6 +8238,45 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             native::ReleaseCom(set.depth);
             set = {};
           }
+          const auto old_dlaa = native::native_dlaa_enabled.exchange(1);
+          const auto dlaa_stream = std::make_unique<native::PresentStream>();
+          dlaa_stream->application_output = output;
+          dlaa_stream->standalone_source = {.application_color = back, .complete_scene = true};
+          const auto dlaa_depth = [&] {
+            dlaa_stream->application_time_ns = native::SteadyNowNs();
+            return native::SelectStandaloneNativeGuides(*dlaa_stream, color.Get(), gpu.queue.Get(), false, true);
+          };
+          for (const bool nr : {false, true}) {
+            native::enabled.store(nr);
+            native::present_guides.store(nr ? native::kPresentGuidesNever : native::kPresentGuidesOptional);
+            const auto previous = native::present_capture_serial;
+            const auto nr_captures = native::present_captures.load();
+            dlaa_stream->standalone_source_begin_ns = native::SteadyNowNs();
+            for (const bool conditional : {true, false}) {
+              gpu.list->SetPredication(conditional ? predicate.Get() : nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+              const renodx::addons::dlss5::ngx_serial::PresentTurn turn;
+              const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+              const renodx::addons::dlss5::EvaluateChainScope chain;
+              auto& inputs = native::FillPresentBlock(&owner, color.Get(), native_motion.Get(), native_depth.Get(),
+                                                       contracts[1], 8, 8, 1.f, 0, true);
+              ++sr.sr_sequence;
+              native::CapturePresentGuides(gpu.list.Get(), source, &inputs, NATIVE_INPUT_STATE, NATIVE_INPUT_STATE,
+                                           false, true, false);
+              Check(turn.owns() && native::present_capture_serial == previous + !conditional
+                        && native::present_captures.load() == nr_captures && !dlaa_depth(),
+                  "DLAA rejects conditional depth and cannot read a recorded but unsubmitted copy");
+            }
+            submit();
+            auto* selected = dlaa_depth();
+            Check(selected && selected->standalone_only && !selected->motion && selected->depth
+                      && selected->native_depth_source == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(native_depth.Get()))
+                      && selected->sr_sequence == sr.sr_sequence && !selected->dx12_guide_read_required
+                      && submission::ResourceReleasable(selected->marker),
+                "standalone DLAA reuses direct SR depth after submission with NR off or Never and no FG");
+            native::ReleaseCom(selected->depth);
+            *selected = {};
+          }
+          native::native_dlaa_enabled.store(old_dlaa);
           native::features.erase(source);
           native::create_contracts.erase(source);
           native::scene_motion_policy.store(old_policy);
@@ -8246,6 +8285,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           native::hook_point.store(old_hook);
           native::enabled.store(old_enabled);
           std::cout << "PASS DX12 direct NR depth capture, predication and exact producer retirement\n";
+          std::cout << "PASS standalone DX12 DLAA depth with NR off and Never, no FG\n";
         }
         const auto sequence = ++owner.application_sequence;
         const auto epoch = ++owner.temporal_epoch;

@@ -3141,13 +3141,17 @@ inline void CapturePresentGuides(
   // SDK tags supply this output's guides while it is owned by XeFG. Copies
   // for an independent output have their own lifetime and remain useful.
   if (!mixed_predecessor && capture_output && !fg::xefg::QueryOrdinaryPresent(0, output_resource, capture_output).allowed) return;
-  if (standalone_only && !standalone_admitted) return;
+  // Standalone DLAA estimates its own motion. Without a second reader, lend
+  // it only depth from an exact application buffer, never an inferred route.
+  const bool dlaa_only = standalone_only && !standalone_admitted;
+  if (dlaa_only && (!dlaa_admitted || !output_framerate::MatchPresentColorOwner(capture_output, output_resource)
+                    || submission::list_identity_fallbacks.load(std::memory_order_relaxed) != 0)) return;
   // A base-frame proof, an external consumer or a comparison may still need
   // the original pair even when ordinary NR requests only the game's depth.
   const bool depth_only = nr_wants_guides && guide_mode == kPresentGuidesOptional && PreferEstimatedMotion()
       && !mixed_predecessor && !screenshot::WantsFinalPresent() && !WantsPresentBaseFrames()
       && !observe_standalone && !dlaa_admitted;
-  ID3D12Resource* motion = (depth_only ? nullptr : GetD3D12Resource(parameters, NVSDK_NGX_Parameter_MotionVectors));
+  ID3D12Resource* motion = (depth_only || dlaa_only ? nullptr : GetD3D12Resource(parameters, NVSDK_NGX_Parameter_MotionVectors));
   ID3D12Resource* depth = GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Depth);
   if ((!standalone_only && motion == nullptr && depth == nullptr) || output == nullptr
       || (mixed_predecessor && (motion == nullptr || depth == nullptr))) return;
@@ -3185,7 +3189,8 @@ inline void CapturePresentGuides(
           && (!output_subrect || (contract.output_x == 0 && contract.output_y == 0));
     }
   }
-  if ((owner_stream != nullptr || nr_wants_guides) && full_sr_output) {
+  if (dlaa_only && (!full_sr_output || depth == nullptr || depth == output)) return;
+  if ((owner_stream != nullptr || nr_wants_guides || dlaa_only) && full_sr_output) {
     const bool low_res_motion = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
     const auto motion_width = (low_res_motion ? contract.input_width : static_cast<uint32_t>(output_desc.Width));
     const auto motion_height = (low_res_motion ? contract.input_height : output_desc.Height);
@@ -3214,7 +3219,7 @@ inline void CapturePresentGuides(
   if (standalone_only && !direct_owner && copy_owner == nullptr && !dlaa_admitted) return;
   bool exact_guide_states = true;
   if (const auto* states = streamline_output_context.guide_states;
-      states != nullptr && (direct_owner || copy_owner != nullptr || direct_nr)) {
+      states != nullptr && (direct_owner || copy_owner != nullptr || direct_nr || dlaa_only)) {
     // The NGX contract alone does not describe Streamline's outer transitions.
     std::optional<D3D12_RESOURCE_STATES> motion_read;
     std::optional<D3D12_RESOURCE_STATES> depth_read;
@@ -3241,6 +3246,7 @@ inline void CapturePresentGuides(
       depth_state = depth_read.value_or(depth_state);
     }
   }
+  if (dlaa_only && depth == nullptr) return;
   PresentBaseFrame base_frame;
   if (!standalone_only && successful_dlss_sr && !mixed_predecessor && motion != nullptr && depth != nullptr
       && ObservesPresentBaseFrames()
@@ -3284,6 +3290,18 @@ inline void CapturePresentGuides(
   if (standalone_only && (output_resource == 0 || output_generation == 0
                           || (copy_owner != nullptr ? owner.device : capture_output.device) != reinterpret_cast<uintptr_t>(device_identity)
                           || source->second.source_device12_identity.Get() != device_identity)) {
+    device->Release();
+    return;
+  }
+  auto* native_list = command_list;
+  const bool unpredicated_clones = [&] {
+    if (!exact_guide_states || (!direct_owner && !direct_nr && copy_owner == nullptr && !dlaa_only)
+        || (motion == nullptr && depth == nullptr)) return false;
+    renodx::utils::directx::NativeFromReShadeProxy(&native_list);
+    return InstallCommandListStateHooks(native_list) && InstallNativeCmdReset(native_list)
+        && InstallPresentSourceHooks(native_list) && PresentSourceUnpredicated(native_list);
+  }();
+  if (dlaa_only && !unpredicated_clones) {
     device->Release();
     return;
   }
@@ -3349,14 +3367,6 @@ inline void CapturePresentGuides(
   target->device_identity = device_identity;
   target->source_handle = handle;
   device->Release();
-  auto* native_list = command_list;
-  const bool unpredicated_clones = [&] {
-    if (!exact_guide_states || (!direct_owner && !direct_nr && copy_owner == nullptr)
-        || (motion == nullptr && depth == nullptr)) return false;
-    renodx::utils::directx::NativeFromReShadeProxy(&native_list);
-    return InstallCommandListStateHooks(native_list) && InstallNativeCmdReset(native_list)
-        && InstallPresentSourceHooks(native_list) && PresentSourceUnpredicated(native_list);
-  }();
   if (copy_owner != nullptr && !unpredicated_clones && !nr_enabled && !capture_output) return;
   {
     // DLSS guide 3.4: the inputs are in NON_PIXEL_SHADER_RESOURCE at the
@@ -3617,6 +3627,11 @@ inline bool CapturePresentGuides11(
       return false;
     }
   }
+  const bool dlaa_only = standalone_only && dlaa && (!fg_owner || WriterUsesColorOnly(stream->second.temporal_fg_ui));
+  if (dlaa_only) {
+    if (ordered_output || depth == nullptr || depth == output) return false;
+    motion = nullptr;
+  }
   const bool allow_partial_guides = standalone_only || fg_owner || require_camera || !screenshot::WantsFinalPresent();
   D3D11_TEXTURE2D_DESC motion_desc = {};
   D3D11_TEXTURE2D_DESC depth_desc = {};
@@ -3660,7 +3675,8 @@ inline bool CapturePresentGuides11(
   }
   bool ordered_motion = false;
   bool ordered_depth = false;
-  if ((fg_owner || nr_wants_guides) && full_sr_output) {
+  if (dlaa_only && !full_sr_output) return false;
+  if ((fg_owner || nr_wants_guides || dlaa_only) && full_sr_output) {
     const bool low_res_motion = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
     const auto motion_width = (low_res_motion ? contract.input_width : output_desc.Width);
     const auto motion_height = (low_res_motion ? contract.input_height : output_desc.Height);
@@ -3675,6 +3691,7 @@ inline bool CapturePresentGuides11(
       if (!ordered_depth) depth = nullptr;
     }
   }
+  if (dlaa_only && depth == nullptr) return false;
   const auto& receipt = sr_attempt.camera;
   const bool camera_matches = require_camera && receipt && receipt->constants && !receipt->pending_write
       && receipt->configuration == configuration_generation.load(std::memory_order_relaxed)
@@ -3741,7 +3758,7 @@ inline bool CapturePresentGuides11(
   }
   if (!motion_cloned) motion = nullptr;
   if (!depth_cloned) depth = nullptr;
-  if (motion == nullptr && depth == nullptr && !require_camera && (fg_owner || nr_wants_guides)) {
+  if (motion == nullptr && depth == nullptr && !require_camera && (fg_owner || nr_wants_guides || dlaa_only)) {
     device->Release();
     return false;
   }

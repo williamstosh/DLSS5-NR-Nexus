@@ -28001,9 +28001,13 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
     CountNrDecline(NrDeclineReason::kTeardownPending);
     return result;
   }
-  if (!StagePlanAdmitted(EvaluationStagePlan(handle))) return result;
-  if (PreSrTakes(handle) && !EvaluationStagePlan(handle).mixed) {
-    if (source_scope.owner && (streamline_output_context.camera || EffectiveIndependentFgEnabled())) {
+  const auto plan = EvaluationStagePlan(handle);
+  if (!StagePlanAdmitted(plan)) return result;
+  const bool independent_capture = source_scope.owner && (EffectiveIndependentFgEnabled()
+      || ((streamline_output_context.camera || EffectiveNativeDlaaEnabled())
+          && (!plan.mixed || plan.At(stage_plan::Stage::PRESENT).count == 0)));
+  if (PreSrTakes(handle) && !plan.mixed) {
+    if (independent_capture) {
       CapturePresentGuides(command_list, handle, parameters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true, true);
     }
@@ -28026,7 +28030,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, source_scope.owner);
     return result;
   }
-  if (source_scope.owner && (streamline_output_context.camera || EffectiveIndependentFgEnabled())) {
+  if (independent_capture) {
     CapturePresentGuides(command_list, handle, parameters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true, true);
   }
@@ -28391,9 +28395,13 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
     CountNrDecline(NrDeclineReason::kTeardownPending);
     return result;
   }
-  if (!StagePlanAdmitted(EvaluationStagePlan(handle))) return result;
-  if (PreSrTakes(handle) && !EvaluationStagePlan(handle).mixed) {
-    if (source_scope.owner && (streamline_output_context.camera || EffectiveIndependentFgEnabled())) {
+  const auto plan = EvaluationStagePlan(handle);
+  if (!StagePlanAdmitted(plan)) return result;
+  const bool independent_capture = source_scope.owner && (EffectiveIndependentFgEnabled()
+      || ((streamline_output_context.camera || EffectiveNativeDlaaEnabled())
+          && (!plan.mixed || plan.At(stage_plan::Stage::PRESENT).count == 0)));
+  if (PreSrTakes(handle) && !plan.mixed) {
+    if (independent_capture) {
       CapturePresentGuides(command_list, handle, parameters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true, true);
     }
@@ -28416,7 +28424,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, source_scope.owner);
     return result;
   }
-  if (source_scope.owner && (streamline_output_context.camera || EffectiveIndependentFgEnabled())) {
+  if (independent_capture) {
     CapturePresentGuides(command_list, handle, parameters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true, true);
   }

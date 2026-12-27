@@ -3118,7 +3118,8 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
       sr_attempt.exposure = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_ExposureTexture);
     }
     const bool independent_only = NVSDK_NGX_SUCCEED(result) && sr_attempt.sequence != 0
-        && sr_section->OwnsSection() && EffectiveIndependentFgEnabled() && !PresentHookServes(false);
+        && sr_section->OwnsSection() && !PresentHookServes(false)
+        && (EffectiveIndependentFgEnabled() || (enabled.load(std::memory_order_relaxed) && EffectiveNativeDlaaEnabled()));
     if (NVSDK_NGX_SUCCEED(result) && observe_camera) {
       auto& source = streamline_output_context;
       if (std::exchange(source.camera_source_observed, true)) {

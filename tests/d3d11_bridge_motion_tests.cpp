@@ -2685,6 +2685,29 @@ int main(int argc, char** argv) {
       stream.temporal_fg_ui.installed_engine = fg_panel::Engine::INTEL_XEFG;
       native::independent_fg_enabled.store(0);
       stream.temporal_fg_owner = false;
+      native::temporal_guide_estimation_enabled.store(true);
+      native::native_dlaa_enabled.store(1);
+      const auto saved_mode = native::present_guides.exchange(native::kPresentGuidesNever);
+      for (const auto [nr, hook] : {std::pair{false, native::kHookPresent}, std::pair{true, native::kHookRender},
+                                    std::pair{true, native::kHookUpscaled}, std::pair{true, native::kHookPresent}}) {
+        native::enabled.store(nr);
+        native::hook_point.store(hook);
+        stream.standalone_source_begin_ns = native::SteadyNowNs();
+        const auto before = native::present_captures.load();
+        Check(captures(intermediate.Get()) == 0 && captures(backbuffer) == 1 && native::present_captures.load() == before,
+            "independent DLAA captures only the direct SR output once, outside NR accounting");
+        stream.application_time_ns = native::SteadyNowNs();
+        const auto* depth = native::SelectStandaloneNativeGuides(stream, backbuffer,
+            renodx::utils::directx::NativeIdentity(raw_context), true, true);
+        Check(depth && depth->standalone_only && !depth->motion11 && depth->depth11
+                  && depth->native_depth_source == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(present_depth.Get()))
+                  && !select(),
+            "standalone DLAA gets real depth without enabling FG or copying game motion");
+      }
+      native::present_guides.store(saved_mode);
+      native::native_dlaa_enabled.store(0);
+      native::temporal_guide_estimation_enabled.store(false);
+      std::cout << "PASS standalone DX11 DLAA depth with NR off, Before, After and Present Never, no FG\n";
       const auto sr_generation = native::features.at(sr_handle).source_generation;
       const auto sr_sequence = native::features.at(sr_handle).sr_sequence;
       WaitForGpu(native::bridge.fence_done12, native::bridge_submitted_value.load());
