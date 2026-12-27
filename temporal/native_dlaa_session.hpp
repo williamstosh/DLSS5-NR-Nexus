@@ -95,7 +95,7 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
   // An estimated DLAA output and a translated SR context can coexist on
   // one game device. Neither may shut down NGX while the other still owns
   // a feature. Private bridge devices have their own explicit owner.
-  static std::shared_ptr<SessionDx12> ForDevice(const void* identity) {
+  static std::shared_ptr<SessionDx12> ForDevice(const void* identity, bool create = true) {
     struct Entry {
       const void* identity;
       std::weak_ptr<SessionDx12> session;
@@ -106,6 +106,13 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
       std::vector<Entry> entries;
     };
     static Registry registry;
+    if (!create) {
+      std::shared_lock lock(registry.mutex);
+      for (const auto& entry : registry.entries) {
+        if (entry.identity == identity) return entry.session.lock();
+      }
+      return {};
+    }
     std::unique_lock lock(registry.mutex);
     for (auto it = registry.entries.begin(); it != registry.entries.end();) {
       if (it->identity == identity) {
@@ -124,6 +131,18 @@ class SessionDx12 final : public std::enable_shared_from_this<SessionDx12> {
     session->device_lease_ = std::make_shared<DeviceLease>();
     registry.entries.push_back({identity, session, session->device_lease_});
     return session;
+  }
+
+  // A borrowed Core supplies no evidence of the device interface used for Init.
+  // Only inspect a published runtime. Never create a session or take over its lifetime.
+  static Microsoft::WRL::ComPtr<ID3D12Device> OwnedRecordingDevice(const void* identity) {
+    if (!identity) return {};
+    const auto session = ForDevice(identity, false);
+    if (!session) return {};
+    const std::scoped_lock lock(session->mutex_);
+    const auto* runtime = session->runtime_;
+    if (session->retired_ || !runtime || !runtime->initialized_here || runtime->device_identity != identity) return {};
+    return runtime->device;
   }
 
   // May only be requested once by a current device owner. Filesystem work,

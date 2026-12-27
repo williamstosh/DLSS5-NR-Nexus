@@ -2321,6 +2321,11 @@ inline bool EnsureOrdinaryPresentRing(ID3D12Resource* backbuffer, IUnknown* game
       && (carrier || Host::UsesNgxDevice(native))) {
     return EnsurePresentRing(native);
   }
+  // DLAA or translated SR may already have opened the shared Core on the
+  // underlying device. Its descriptor heaps require that exact list interface.
+  if (const auto owned = native_dlaa::SessionDx12::OwnedRecordingDevice(renodx::utils::directx::NativeIdentity(face.Get()))) {
+    return EnsurePresentRing(owned.Get());
+  }
   return EnsurePresentRing(face.Get());
 }
 

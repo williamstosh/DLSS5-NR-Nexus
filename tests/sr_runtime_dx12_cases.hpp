@@ -426,6 +426,20 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
       Check(runtime != nullptr && runtime->initialized_here == owned && runtime->outputs == 1
                 && runtime->CanRecord(gpu.list.Get()) != owned && runtime->CanRecord(native_list) == owned,
             "one live SDK session and only its matching recording face");
+      {
+        const addon::ngx_serial::PresentTurn turn;
+        Check(turn.owns(), "ordinary Present can inspect the live SR session");
+        const addon::RuntimeLock lock(native::runtime_mutex);
+        const auto owner = dlss::SessionDx12::OwnedRecordingDevice(identity);
+        Check(owner.Get() == (owned ? native_device : nullptr),
+              "only a successful local Core Init proves the device interface");
+        Check(native::direct_device == nullptr && native::EnsureOrdinaryPresentRing(output.Get(), gpu.device.Get())
+                  && native::present_ring.device == (owned ? native_device : gpu.device.Get())
+                  && runtime->CanRecord(native::present_ring.slots[0].list),
+              "cold ordinary NR uses a private list matching the existing Core recording device");
+        Check(native::ReleasePresentRing() && session->Read(nullptr) == runtime && runtime->outputs == 1,
+              "ring retirement leaves the SR session and its feature intact");
+      }
       dlss::Status video_status;
       Check(session->ReadVideo(&video_status) == (runtime->video_available ? runtime : nullptr)
                 && video_status.result == (runtime->video_available ? dlss::Result::READY : dlss::Result::UNSUPPORTED),
