@@ -199,7 +199,9 @@ Auto uses RHI’s optional peak if set, otherwise the game display’s reported 
 
 **Restore automatic sources** enables Scene Feed and keeps the FG input, algorithm and pending manual selections. The motion estimator and its AMD and NVIDIA settings belong to the game. Full backups include them. New NR profiles and quality resets leave them alone.
 
-**Upgrading DLAA.** An old game configuration moves to `NRUnifiedDLSSSR=true` and `NRDLSSSRMode=6` only when both `NRNativeDlaa=1` and `NRTemporalGuideEstimation=1` were set. An explicit `NRSceneFeed` or `NRDLSSSRMode`, including false or zero, prevents repeat migration. For an old Full backup imported with compatibility enabled, the same check uses the file’s values. A missing estimation flag uses the previous local setting. Quality files and Slots never enable SR this way. New Full backups omit these two old switches, `NRSceneTAA` and `NRSceneMotionPolicy`. None of these retired settings restricts which inputs can be used.
+**Upgrading DLAA.** Migration requires both `NRNativeDlaa=1` and `NRTemporalGuideEstimation=1`. Explicit `NRSceneFeed` or `NRDLSSSRMode` values, including false or zero, take priority. If SR was already on, it keeps its ratios and follows the game's quality mode. Otherwise SR turns on with Native AA / DLAA (`6`). If the active global ratio would reduce the image, SR switches to per-mode ratios. If the Native AA ratio would still reduce the image, Game default (`0`) allows DLAA at Present. Both sets of ratio values are preserved.
+
+An old Full backup imported with compatibility enabled uses the same rules. A missing estimation flag uses the previous local value. Missing ratios keep their local values. If the SR switch is missing and SR is already on, the current target stays selected. Quality files and Slots never enable SR this way. New Full backups omit both old switches, `NRSceneTAA` and `NRSceneMotionPolicy`.
 
 **Import and export in the overlay.** Missing keys keep the destination value. Explicit zero is preserved. New NR profiles and ordinary quality captures omit scene settings.
 
@@ -225,7 +227,9 @@ For an official Slot, an explicit `overrides` value takes precedence over `snaps
 
 **恢复自动取源**开启场景输入，保留补帧入口、算法和待确认的手动选择。运动估算器及其 AMD、NVIDIA 参数按游戏保存，完整备份会携带这些设置。新建 NR 方案或重置画质时保留当前设置。
 
-**旧版 DLAA 迁移。** 游戏配置只有同时设置 `NRNativeDlaa=1` 和 `NRTemporalGuideEstimation=1` 时，才迁移为 `NRUnifiedDLSSSR=true`、`NRDLSSSRMode=6`。已有显式 `NRSceneFeed` 或 `NRDLSSSRMode` 就不会重复迁移，包括关闭和零值。勾选兼容设置导入旧完整备份时，按文件中的值判断。若文件省略估算开关，则沿用本机旧值。画质文件和槽位不会通过这条规则开启超分。新完整备份不再导出这两个旧开关、`NRSceneTAA` 或 `NRSceneMotionPolicy`。这些退役设置不再限制取源。
+**旧版 DLAA 迁移。** 仅当 `NRNativeDlaa=1` 和 `NRTemporalGuideEstimation=1` 同时成立时迁移。若已显式设置 `NRSceneFeed` 或 `NRDLSSSRMode`，包括关闭和零值，则优先使用新设置。原本已开启的超分会保留比例并跟随游戏档位。原本关闭超分时，会开启超分并优先选用原生抗锯齿 / DLAA（`6`）。若启用的统一比例低于 100%，则转为分档比例。若此时原生抗锯齿档位仍要求缩小画面，则选择游戏默认（`0`），让呈现阶段仍可使用 DLAA。两套比例的数值均保留。
+
+勾选兼容设置导入旧完整备份时，按同样规则处理。缺少估算开关时沿用本机旧值，缺少比例时沿用本机比例。若备份省略超分开关且本机超分已开启，则保留本机目标画质。画质文件和槽位不会通过这条规则开启超分。新完整备份不再导出上述两个旧开关、`NRSceneTAA` 和 `NRSceneMotionPolicy`。
 
 **在游戏内导入与导出。** 缺键时保留目标原值，显式零值按原值保存。新建 NR 方案和常规画质导出均不携带场景设置。
 

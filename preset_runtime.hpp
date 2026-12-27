@@ -145,7 +145,7 @@ inline bool IsHotkeyBindingField(std::string_view key) {
 }
 
 inline bool PreserveKeyPresence(std::string_view key) {
-  return key == kSetSceneFeed.key || key == kSetDlssSrMode.key || key == kSetUnifiedDlssSr.key || key == kSetPresentGuides.key;
+  return PreserveSrRequestPresence(key) || key == kSetPresentGuides.key;
 }
 
 inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
@@ -377,9 +377,27 @@ inline void ResolveLegacyFull(Json& settings) {
     const auto estimation = settings.find("NRTemporalGuideEstimation");
     const bool estimation_enabled = estimation == settings.end() ? LegacyEstimationWasEnabled()
         : (estimation->is_boolean() ? estimation->get<bool>() : estimation->is_number_integer() && *estimation == 1u);
-    if (estimation_enabled) {
-      settings[kSetUnifiedDlssSr.key] = true;
-      settings[kSetDlssSrMode.key] = static_cast<uint32_t>(sr::GameMode::NATIVE_AA) + 1u;
+    // A partial file without an SR switch must not retarget the running SR configuration.
+    if (estimation_enabled && (settings.contains(kSetUnifiedDlssSr.key) || !sr::enabled.load())) {
+      const auto incoming = [&](const Setting& field) {
+        const auto item = settings.find(field.key);
+        return item == settings.end() ? ReadSetting(field.key) : *item;
+      };
+      const auto& native = kSetDlssSrRatios[static_cast<size_t>(sr::GameMode::NATIVE_AA)];
+      const auto active = incoming(kSetUnifiedDlssSr);
+      const auto unified = incoming(kSetDlssSrUnifiedRatio);
+      const auto global = incoming(kSetDlssSrGlobalRatio);
+      const auto local = incoming(native);
+      // Leave malformed fields for Preview to reject without masking the error.
+      if (active.is_boolean() && unified.is_boolean()
+          && ValidateValue(*presets::FindRule(kSetDlssSrGlobalRatio.key), global)
+          && ValidateValue(*presets::FindRule(native.key), local)) {
+        const auto selection = sr::MigrateLegacyDlaa(active.get<bool>(), unified.get<bool>(),
+            global.get<uint32_t>(), local.get<uint32_t>());
+        settings[kSetUnifiedDlssSr.key] = true;
+        settings[kSetDlssSrMode.key] = selection.mode;
+        if (selection.unified != unified.get<bool>()) settings[kSetDlssSrUnifiedRatio.key] = selection.unified;
+      }
     }
   }
   // Old estimator backups predate the optional high-quality refinement.

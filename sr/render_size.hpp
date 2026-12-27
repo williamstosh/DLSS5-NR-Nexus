@@ -101,6 +101,21 @@ inline RatioSelection ResolveRatio(Source source, uint32_t raw_mode) noexcept {
   return ResolveRatio(GameModeFor(source, raw_mode));
 }
 
+struct LegacyDlaaSelection {
+  uint32_t mode;
+  bool unified;
+};
+
+// Old standalone DLAA did not consult dormant SR ratios. Leave active SR
+// alone. Otherwise keep the scales saved and avoid activating a reduced size.
+inline constexpr LegacyDlaaSelection MigrateLegacyDlaa(bool sr_active, bool unified,
+                                                       uint32_t global, uint32_t native_aa) noexcept {
+  if (sr_active) return {.mode = 0u, .unified = unified};
+  const bool keep_global = unified && (global == 0u || global == 10000u);
+  const bool use_native = keep_global || native_aa == 0u || native_aa == 10000u;
+  return {.mode = use_native ? static_cast<uint32_t>(GameMode::NATIVE_AA) + 1u : 0u, .unified = keep_global};
+}
+
 // A final image has no game quality query. With no requested mode only an
 // active global ratio applies, regardless of which profile the UI last edited.
 inline bool AllowPresentDlaa() noexcept {

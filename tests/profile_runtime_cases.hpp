@@ -438,14 +438,16 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
           "FG accepts the original explicit inputs and the separate Auto request.");
     const files::Document old_dlaa{.scope = FULL, .settings = {{"NRNativeDlaa", 1u}, {"NRTemporalGuideEstimation", true}}};
     const Json migrated = {{"NRUnifiedDLSSSR", true}, {"NRDLSSSRMode", 6u}};
-    Check(supplied(old_dlaa) == migrated && supplied(old_dlaa, false).empty()
+    auto standalone = old_dlaa;
+    standalone.settings["NRUnifiedDLSSSR"] = false;
+    Check(supplied(standalone) == migrated && supplied(old_dlaa, false).empty()
               && supplied({.scope = QUALITY, .settings = old_dlaa.settings}).empty(),
           "Only an opted-in legacy Full backup can move active standalone DLAA to the native SR target.");
     auto inactive = old_dlaa;
     inactive.settings["NRTemporalGuideEstimation"] = false;
     Check(supplied(inactive).empty(), "A disabled legacy estimator cannot turn on SR.");
     inactive.settings.erase("NRTemporalGuideEstimation");
-    Check(supplied(inactive) == (runtime::LegacyEstimationWasEnabled() ? migrated : Json::object()),
+    Check(supplied(inactive) == (runtime::LegacyEstimationWasEnabled() && !sr ? migrated : Json::object()),
           "A missing flag uses only the old local estimation setting.");
     auto modern = old_dlaa;
     modern.settings["NRDLSSSRMode"] = 0u;
@@ -456,8 +458,31 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
     Check(supplied(modern) == Json{{"NRSceneFeed", false}}, "Scene Feed identifies a modern sparse backup.");
     const auto raw_sr = runtime::ReadPresentRestoreRaw("NRUnifiedDLSSSR");
     const auto raw_mode = runtime::ReadPresentRestoreRaw("NRDLSSSRMode");
-    Check(adapter::Apply(old_dlaa, true, true, &error) && runtime::kSetUnifiedDlssSr.Get() == 1.f
+    auto reduced = standalone;
+    reduced.settings.update({{"NRDLSSSRUnifiedRatio", true}, {"NRDLSSSRGlobalRatio", 5000u}, {"NRDLSSSRRatioNativeAA", 7500u}});
+    auto expected_sr = reduced.settings;
+    expected_sr.erase("NRNativeDlaa");
+    expected_sr.erase("NRTemporalGuideEstimation");
+    expected_sr.update({{"NRUnifiedDLSSSR", true}, {"NRDLSSSRMode", 0u}, {"NRDLSSSRUnifiedRatio", false}});
+    Check(supplied(reduced) == expected_sr && supplied(reduced, false).empty(),
+          "Full preview keeps both reduced scales but selects per-mode game quality for Present DLAA.");
+    const auto raw_unified = runtime::ReadPresentRestoreRaw("NRDLSSSRUnifiedRatio");
+    const auto raw_global = runtime::ReadPresentRestoreRaw("NRDLSSSRGlobalRatio");
+    const auto raw_native = runtime::ReadPresentRestoreRaw("NRDLSSSRRatioNativeAA");
+    Check(adapter::Apply(reduced, true, true, &error) && runtime::EffectiveNativeDlaaEnabled()
+              && runtime::kSetDlssSrUnifiedRatio.Get() == 0.f && runtime::kSetDlssSrMode.Get() == 0.f
+              && runtime::ReadPresentRestoreRaw("NRDLSSSRGlobalRatio") == "5000"
+              && runtime::ReadPresentRestoreRaw("NRDLSSSRRatioNativeAA") == "7500"
+              && adapter::Undo(&error) && runtime::ReadPresentRestoreRaw("NRDLSSSRUnifiedRatio") == raw_unified
+              && runtime::ReadPresentRestoreRaw("NRDLSSSRGlobalRatio") == raw_global
+              && runtime::ReadPresentRestoreRaw("NRDLSSSRRatioNativeAA") == raw_native,
+          "Applying and undoing a reduced legacy Full restores the original scope and scale keys exactly.");
+    reduced.settings["NRUnifiedDLSSSR"] = true;
+    expected_sr["NRDLSSSRUnifiedRatio"] = true;
+    Check(supplied(reduced) == expected_sr, "An explicitly active SR request keeps the original global scope.");
+    Check(adapter::Apply(standalone, true, true, &error) && runtime::kSetUnifiedDlssSr.Get() == 1.f
               && runtime::kSetDlssSrMode.Get() == 6.f && runtime::ReadFgRouteRaw() == fg
+              && supplied(old_dlaa).empty()
               && adapter::Undo(&error) && runtime::kSetUnifiedDlssSr.Get() == sr && runtime::kSetDlssSrMode.Get() == target_mode
               && runtime::ReadPresentRestoreRaw("NRUnifiedDLSSSR") == raw_sr
               && runtime::ReadPresentRestoreRaw("NRDLSSSRMode") == raw_mode,

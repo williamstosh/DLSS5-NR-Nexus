@@ -37406,6 +37406,11 @@ inline bool LoadedFgGroupsStillWritable() {
       fg_route_state.disk, fg_route_state.raw, *disk, UINT32_MAX, kConfigVersion);
 }
 
+inline bool PreserveSrRequestPresence(std::string_view key) {
+  return key == kSetSceneFeed.key || key == kSetDlssSrMode.key || key == kSetUnifiedDlssSr.key
+      || key == kSetDlssSrPreset.key || key == kSetDlssSrUnifiedRatio.key || IsDlssSrRatioValue(key);
+}
+
 inline void PersistConfig(bool persist_present_restore = true) {
   if (!LoadedFgGroupsStillWritable()) {
     NoteIniIssue("NRIndependentFGBackend", "Configuration changed or is read-only; reload before saving frame generation.");
@@ -37439,7 +37444,8 @@ inline void PersistConfig(bool persist_present_restore = true) {
       // would turn an unselected route or a missing limiter into an explicit choice.
       if (fg_route_config::Groups(setting->key)) continue;
       if (setting == &kSetPresentGuides) continue;
-      if (setting == &kSetSceneFeed && !setting->Modified() && !ReadPresentRestoreRaw(setting->key)) continue;
+      // Only a player action or an explicit migration may create an absent SR override at its default.
+      if (PreserveSrRequestPresence(setting->key) && !setting->Modified() && !ReadPresentRestoreRaw(setting->key)) continue;
       // An unavailable default is not an explicit Clear. Do not turn a missing FG binding into a stored zero.
       if (setting == &kSetFgToggleKey && fg_toggle_hotkey.load() == 0 && !ReadPresentRestoreRaw(setting->key)) continue;
       setting->Persist();
@@ -46076,9 +46082,19 @@ inline void LoadConfiguration() {
   // the new mode last so a later explicit SR-off survives the next load.
   if (saved_guide_estimation && ReadPresentRestoreRaw("NRNativeDlaa") == "1"
       && !ReadPresentRestoreRaw(kSetDlssSrMode.key) && !ReadPresentRestoreRaw(kSetSceneFeed.key)) {
-    sr::enabled.store(true);
-    sr::requested_mode.store(static_cast<uint32_t>(sr::GameMode::NATIVE_AA) + 1u);
-    kSetUnifiedDlssSr.Persist();
+    const bool sr_active = sr::enabled.load();
+    const bool unified = sr::unified_ratio.load();
+    const auto selection = sr::MigrateLegacyDlaa(sr_active, unified, sr::global_ratio.load(),
+        sr::game_ratios[static_cast<size_t>(sr::GameMode::NATIVE_AA)].load());
+    if (selection.unified != unified) {
+      sr::unified_ratio.store(selection.unified);
+      kSetDlssSrUnifiedRatio.Persist();
+    }
+    if (!sr_active) {
+      sr::enabled.store(true);
+      kSetUnifiedDlssSr.Persist();
+    }
+    sr::requested_mode.store(selection.mode);
     kSetDlssSrMode.Persist();
   }
   if (bridge::IsCarrierProcess()) load_explicit_setting(&kSetCarrierQueueLimit);

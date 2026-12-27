@@ -1694,6 +1694,28 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       check(!runtime::kSetUnifiedDlssSr.Get() && !runtime::kSetDlssSrMode.Get() && !runtime::EffectiveNativeDlaaEnabled()
                 && runtime::kSetIndependentFg.Get() == 1.f && runtime::EffectiveIndependentFgEnabled(),
             "A dormant DLAA request cannot enable SR. The saved FG request remains independent.");
+      const auto migrate_dlaa = [&](const char* saved, unsigned mode, bool unified, bool present) {
+        load_theme_case((section + controls + "NRTemporalGuideEstimation=1\n" + saved).c_str(), ui::ThemeId::CYBER_NEON);
+        check(runtime::kSetUnifiedDlssSr.Get() == 1.f && runtime::kSetDlssSrMode.Get() == mode
+                  && runtime::ReadPresentRestoreRaw("NRDLSSSRMode") == std::to_string(mode)
+                  && runtime::kSetDlssSrUnifiedRatio.Get() == (unified ? 1.f : 0.f)
+                  && runtime::EffectiveNativeDlaaEnabled() == present,
+              "Legacy SR keeps its active ratios. Dormant ratios cannot block standalone DLAA.");
+      };
+      migrate_dlaa("NRUnifiedDLSSSR=0\nNRDLSSSRUnifiedRatio=1\nNRDLSSSRGlobalRatio=5000\n", 6u, false, true);
+      check(runtime::ReadPresentRestoreRaw("NRDLSSSRUnifiedRatio") == "0"
+                && runtime::ReadPresentRestoreRaw("NRDLSSSRGlobalRatio") == "5000"
+                && !runtime::ReadPresentRestoreRaw("NRDLSSSRRatioNativeAA"),
+            "Retire only the conflicting scope and never create a missing scale");
+      migrate_dlaa("NRDLSSSRRatioNativeAA=5000\n", 0u, false, true);
+      check(!runtime::ReadPresentRestoreRaw("NRDLSSSRUnifiedRatio") && !runtime::ReadPresentRestoreRaw("NRDLSSSRGlobalRatio")
+                && runtime::ReadPresentRestoreRaw("NRDLSSSRRatioNativeAA") == "5000",
+            "A reduced Native AA scale cannot activate the unused global switch");
+      migrate_dlaa("NRDLSSSRUnifiedRatio=1\nNRDLSSSRGlobalRatio=10000\nNRDLSSSRRatioNativeAA=5000\n", 6u, true, true);
+      migrate_dlaa("NRUnifiedDLSSSR=1\nNRDLSSSRUnifiedRatio=1\nNRDLSSSRGlobalRatio=5000\n", 0u, true, false);
+      migrate_dlaa("NRUnifiedDLSSSR=1\nNRDLSSSRRatioQuality=6667\n", 0u, false, true);
+      check(renodx::addons::dlss5::sr::ResolveRatio(renodx::addons::dlss5::sr::GameMode::QUALITY).basis_points == 6667u,
+            "An active per-mode SR request still follows the game's quality query");
       load_theme_case((section + controls + "NRTemporalGuideEstimation=1\n").c_str(), ui::ThemeId::CYBER_NEON);
       check(runtime::kSetUnifiedDlssSr.Get() == 1.f && runtime::kSetDlssSrMode.Get() == 6.f
                 && runtime::EffectiveNativeDlaaEnabled() && runtime::ReadPresentRestoreRaw("NRDLSSSRMode") == "6",

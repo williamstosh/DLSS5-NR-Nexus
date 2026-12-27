@@ -185,12 +185,38 @@ class NnmConfigHarness {
     }
     File.WriteAllText(ini,effective.Replace("Estimation=1","Estimation=0"));
     Check(!open().LegacyDlaa,"dormant legacy request stays dormant");
+    const string unified="NRDLSSSRUnifiedRatio",globalScale="NRDLSSSRGlobalRatio",native="NRDLSSSRRatioNativeAA";
+    const string reduced="NRDLSSSRUnifiedRatio=1\nNRDLSSSRGlobalRatio=5000\nNRDLSSSRRatioNativeAA=7500\n";
+    File.WriteAllText(ini,effective+reduced);d=open();
+    Check(Field(d,sr).Value=="1"&&Field(d,mode).Value=="0"&&Field(d,unified).Value=="0"
+        &&File.ReadAllText(ini)==effective+reduced,"preview standalone DLAA with both scales reduced without writing");
+    Check(svc.Save(d,Change(feed,"1")).Status=="Saved","save projected scene controls");
+    var projected=open();
+    Check(projected.Baseline[unified]=="0"&&projected.Baseline[mode]=="0"&&projected.Baseline[globalScale]=="5000"
+        &&projected.Baseline[native]=="7500","both scale values survive the scope change");
+    File.WriteAllText(ini,effective.Replace("NRUnifiedDLSSSR=0","NRUnifiedDLSSSR=1")+reduced);d=open();
+    Check(Field(d,mode).Value=="0"&&Field(d,unified).Value=="1"&&Field(d,globalScale).Value=="5000",
+          "enabled SR keeps its global ratio and game target");
+    Check(!import(d,"full",new Dictionary<string,object>{{old,1}}).Any(),
+          "a sparse legacy Full does not retarget local SR");
+    File.WriteAllText(ini,effective+reduced);d=open();
+    File.AppendAllText(ini,"NRDLSSSRMode=2\n");
+    Check(svc.Save(d,Change(feed,"1")).Status=="Conflict"&&open().Baseline[mode]=="2",
+          "a concurrent player edit survives a pending migration");
     File.WriteAllText(ini,effective);d=open();
     Check(d.LegacyDlaa&&Field(d,sr).Value=="1"&&Field(d,mode).Value=="6"&&Field(d,"NRDLSSSRQuality").Value=="3"&&File.ReadAllText(ini)==effective,"project legacy DLAA without writing");
     Check(svc.Save(d,Change(sr,"0")).Status=="Saved"&&!open().LegacyDlaa&&Field(open(),sr).Value=="0","explicit SR off survives restart");
     var backup=new Dictionary<string,object>{{old,1}};
     Check(!import(d,"quality",backup).Any()&&!import(d,"quality-multipass",backup).Any(),"old Slot files cannot enable SR");
     Check(import(d,"full",backup)[mode]=="6","old Full may use the original local estimation setting");
+    var full=new Dictionary<string,object>{{old,1},{estimation,true},{sr,false},{unified,true},{globalScale,5000},{native,7500}};
+    var migrated=import(d,"full",full);
+    Check(migrated[sr]=="1"&&migrated[mode]=="0"&&migrated[unified]=="0"&&migrated[globalScale]=="5000"&&migrated[native]=="7500",
+          "Full imports preserve the two ratio numbers while allowing Present DLAA");
+    full[sr]=true;
+    Check(import(d,"full",full)[unified]=="1"&&import(d,"full",full)[mode]=="0","Full keeps active SR settings");
+    full[sr]=false;full[globalScale]=10000;
+    Check(import(d,"full",full)[mode]=="6"&&import(d,"full",full)[unified]=="1","a native global scale remains selected");
     backup[estimation]=false;
     Check(!import(d,"full",backup).Any(),"explicit old off overrides inherited estimation");
     backup[estimation]=true;backup[mode]=0;

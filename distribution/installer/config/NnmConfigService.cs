@@ -222,8 +222,9 @@ namespace NexusSetup
                     &&d.Baseline["NRSceneFeed"]==null&&d.Baseline["NRDLSSSRMode"]==null;
                 // Project the runtime upgrade for preview without writing on open.
                 if(d.LegacyDlaa){
-                    d.Fields.Single(f=>f.Key=="NRUnifiedDLSSSR").Value="1";
-                    d.Fields.Single(f=>f.Key=="NRDLSSSRMode").Value="6";
+                    var projection=new Dictionary<string,string>();
+                    MigrateLegacyDlaa(d,projection,true);
+                    foreach(var pair in projection)d.Fields.Single(f=>f.Key==pair.Key).Value=pair.Value;
                 }
             }
             d.Running=running||IsRunning(d);
@@ -461,11 +462,15 @@ namespace NexusSetup
                 if(File.Exists(JournalPath(d)))return new NnmConfigResult{Status="RecoveryRequired",Reason="Recover the interrupted configuration save first."};
                 var validated=new Dictionary<string,string>(StringComparer.Ordinal);
                 foreach(var pair in changes){var f=d.Fields.FirstOrDefault(x=>x.Key==pair.Key);if(f==null)throw new InvalidDataException("Unknown configuration field: "+pair.Key); validated[pair.Key]=Validate(f,pair.Value);}
-                // A new explicit control ends legacy detection. Save the other
-                // half of the inherited DLAA pair in the same existing transaction.
-                if(d.LegacyDlaa&&validated.Keys.Any(IsSceneControl)){
-                    if(!validated.ContainsKey("NRUnifiedDLSSSR"))validated["NRUnifiedDLSSSR"]="1";
-                    if(!validated.ContainsKey("NRDLSSSRMode"))validated["NRDLSSSRMode"]="6";
+                // Persist the preview only when a player edits the affected controls.
+                // These are ordinary changes, including baseline conflict checks.
+                if(d.LegacyDlaa&&validated.Keys.Any(k=>IsSceneControl(k)||k==UnifiedRatio||k==GlobalRatio||k==NativeRatio)){
+                    foreach(var key in new[]{"NRUnifiedDLSSSR","NRDLSSSRMode",UnifiedRatio}){
+                        if(validated.ContainsKey(key))continue;
+                        var field=d.Fields.Single(f=>f.Key==key);
+                        if(key!=UnifiedRatio||Equal(d.Baseline[key],"1")&&field.Value=="0")
+                            validated[key]=Validate(field,field.Value);
+                    }
                 }
                 if(d.IsDraft||d.Running||IsRunning(d))
                 {
@@ -683,6 +688,25 @@ namespace NexusSetup
         internal static bool SwitchOn(NnmConfigDocument d,NnmConfigField f,string raw){
             return raw=="1"||String.Equals(raw,"true",StringComparison.OrdinalIgnoreCase)||(raw=="2"&&FgSwitch(d,f));
         }
+        const string UnifiedRatio="NRDLSSSRUnifiedRatio",GlobalRatio="NRDLSSSRGlobalRatio",NativeRatio="NRDLSSSRRatioNativeAA";
+        static bool ReducedRatio(string value){
+            uint points;
+            return UInt32.TryParse(value,NumberStyles.None,Inv,out points)&&points>=3333&&points<10000;
+        }
+        // Mirror sr::MigrateLegacyDlaa. A sparse import inherits missing values
+        // from the current projection and never replaces an active local target.
+        static void MigrateLegacyDlaa(NnmConfigDocument d,IDictionary<string,string> changes,bool opening){
+            Func<string,string> read=key=>changes.ContainsKey(key)?changes[key]:d.Fields.Single(f=>f.Key==key).Value;
+            bool active=read("NRUnifiedDLSSSR")=="1";
+            if(active&&!opening&&!changes.ContainsKey("NRUnifiedDLSSSR"))return;
+            bool unified=read(UnifiedRatio)=="1";
+            if(!active&&unified&&ReducedRatio(read(GlobalRatio))){
+                changes[UnifiedRatio]="0";
+                unified=false;
+            }
+            changes["NRUnifiedDLSSSR"]="1";
+            changes["NRDLSSSRMode"]=active||(!unified&&ReducedRatio(read(NativeRatio)))?"0":"6";
+        }
         static bool IsSceneControl(string key){return key=="NRSceneFeed"||key=="NRDLSSSRMode"||key=="NRUnifiedDLSSSR";}
         internal static bool ExplicitChoice(NnmConfigDocument d,NnmConfigField f){
             return d.UnifiedScene&&((IsSceneControl(f.Key)&&(!f.Explicit||d.LegacyDlaa))||(f.Key=="NRFrameGenerationInput"&&!f.Explicit));
@@ -745,8 +769,7 @@ namespace NexusSetup
                 object estimation;
                 if(settings.TryGetValue("NRTemporalGuideEstimation",out estimation)
                     ?Object.Equals(estimation,true)||Object.Equals(estimation,1):d.LegacyEstimation){
-                    changes["NRUnifiedDLSSSR"]="1";
-                    changes["NRDLSSSRMode"]="6";
+                    MigrateLegacyDlaa(d,changes,false);
                 }
             }
             return changes;
