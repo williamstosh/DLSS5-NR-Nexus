@@ -709,7 +709,9 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       create_source();
       const auto other_view = std::tuple{color, motion, depth, sr_output, base, sr_handle};
       create_source();
-      const auto evaluate_source = [&](ID3D12GraphicsCommandList* commands) { evaluate_sr(false, true, true, false, commands); };
+      const auto evaluate_source = [&](ID3D12GraphicsCommandList* commands, bool jitter) {
+        evaluate_sr(false, jitter, jitter, false, commands);
+      };
       ordinary_sr_guides_dx12_cases::Run(
           gpu, output, sr_handle, sr_output.Get(), motion.Get(), depth.Get(), evaluate_source, finish, submit, swap, reopen);
       reopen();

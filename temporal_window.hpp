@@ -259,7 +259,7 @@ inline bool HasSingleStandaloneSr(const PresentGuideSet& capture, const PresentS
 }
 
 inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const PresentStream& stream,
-                                           IUnknown* queue, IUnknown* application_color) {
+                                           IUnknown* queue, IUnknown* application_color, bool ordinary_nr) {
   const auto& read = capture.dx12_guide_read;
   const auto& source = stream.standalone_source;
   const auto& tail = capture.native_copy_tail;
@@ -294,8 +294,10 @@ inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const
         && current.content == temporal_guides::Content::APPLICATION && temporal_guides::Known(current)
         && source.source_epoch == stream.temporal_epoch && source.source_sequence == current.source.sequence
         && current.region.x == 0 && current.region.y == 0 && current.region.width == capture.output_width
-        && current.region.height == capture.output_height && capture.native_motion_source != 0
-        && capture.native_depth_source != 0 && capture.contract.has_jitter && read->motion && read->depth;
+        && current.region.height == capture.output_height
+        && (ordinary_nr && stream.OrdinarySrReader() && !stream.temporal_fg_owner ? capture.NrSnapshots().Any()
+            : capture.native_motion_source && capture.native_depth_source && capture.contract.has_jitter
+                && read->motion && read->depth);
     if (!same_scene) return false;
     if (capture.HasOrderedScene(application_buffer, generation)) return true;
     // A game may draw its final composite directly to the application
@@ -394,7 +396,8 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
       }
     } else {
       if (stream.temporal_fg_owner && !candidate.dx12_full_sr_output) continue;
-      if (candidate.dx12_guide_read_required && !MatchesStandaloneDx12GuideRead(candidate, stream, queue, color)) continue;
+      if (candidate.dx12_guide_read_required
+          && !MatchesStandaloneDx12GuideRead(candidate, stream, queue, color, ordinary)) continue;
       const auto [fence, value] = StandaloneDx12GuideSubmission(candidate);
       if (value == 0) continue;
       std::shared_lock completions(queue_completion_mutex);

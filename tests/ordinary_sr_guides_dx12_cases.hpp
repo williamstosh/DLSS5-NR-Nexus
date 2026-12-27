@@ -87,11 +87,27 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
           "the actual ordinary application owns its attempt without an FG frontend");
     native::OnFinishPresent(&output.queue, &output);
   };
-  const auto warm = [&] {
+  enum class Inputs { PAIR, MOTION, DEPTH, NO_JITTER };
+  const auto capture_sr = [&](ID3D12GraphicsCommandList* list, Inputs inputs) {
+    if (inputs == Inputs::PAIR || inputs == Inputs::NO_JITTER) {
+      evaluate_sr(list, inputs != Inputs::NO_JITTER);
+      return;
+    }
+    // Both game resources still reach the SR substitute. Only one has a
+    // known outer read state, so Nexus must leave its sibling untouched.
+    native::StreamlineDx12GuideStates states{.list = list};
+    const auto known = inputs == Inputs::MOTION ? game_motion : game_depth;
+    states.Record(renodx::utils::directx::NativeIdentity(known), NATIVE_INPUT_STATE);
+    funnel_accounting_tests::Restore restore;
+    restore.Value(&native::streamline_output_context.guide_states);
+    native::streamline_output_context.guide_states = &states;
+    evaluate_sr(list, true);
+  };
+  const auto warm = [&](Inputs inputs = Inputs::PAIR) {
     for (uint32_t frame = 0; frame < native::kContractDebounceFrames + 8; ++frame) {
       const auto calls = model_calls;
       const auto captures = native::present_capture_serial;
-      evaluate_sr(gpu.list.Get());
+      capture_sr(gpu.list.Get(), inputs);
       compose();
       submit();
       present();
@@ -114,22 +130,44 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
   };
 
   uint64_t signal_value = 0;
-  const auto check_delivery = [&](bool application_wait) {
+  const auto check_delivery = [&](bool application_wait, Inputs inputs = Inputs::PAIR) {
+    const bool expect_motion = inputs != Inputs::DEPTH;
+    const bool expect_depth = inputs != Inputs::MOTION;
     const auto previous_capture = native::present_capture_serial;
     const auto previous_calls = model_calls;
     const auto previous_writes = native::present_streams.at(&output).nr_presents;
     ++signal_value;
     producer_list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
-    evaluate_sr(producer_list.Get());
+    capture_sr(producer_list.Get(), inputs);
     const auto capture = std::ranges::find_if(native::present_guide_sets, [&](const auto& candidate) {
       return candidate.serial > previous_capture && candidate.source_handle == source;
     });
-    Check(capture != std::end(native::present_guide_sets) && capture->native_motion_source == identity(game_motion)
-              && capture->native_depth_source == identity(game_depth) && capture->dx12_guide_read,
-          "a successful wrapped NGX call captures the original pair and prepares the ordinary private reader");
+    Check(capture != std::end(native::present_guide_sets) && capture->dx12_guide_read
+              && capture->native_motion_source == (expect_motion ? identity(game_motion) : 0)
+              && capture->native_depth_source == (expect_depth ? identity(game_depth) : 0)
+              && capture->contract.has_jitter == (inputs != Inputs::NO_JITTER),
+          "only state-proven game fields enter the private reader after wrapped SR");
     const auto capture_serial = capture->serial;
     const auto reader = capture->dx12_guide_read;
-    Check(reader->motion && reader->depth && reader->present_queue.Get() == gpu.queue.Get()
+    if (inputs == Inputs::NO_JITTER) {
+      // These checks do not execute the recording with altered metadata.
+      const auto flags = capture->contract.create_flags;
+      capture->contract.create_flags |= NVSDK_NGX_DLSS_Feature_Flags_MVJittered;
+      Check(!capture->NrSnapshots().motion && capture->NrSnapshots().depth,
+            "jittered motion without its phase cannot authorize M");
+      capture->contract.create_flags = flags;
+      const auto depth = std::move(reader->depth);
+      Check(capture->depth && capture->NrSnapshots().motion && !capture->NrSnapshots().depth,
+            "an original clone cannot stand in for a missing snapshot");
+      reader->depth = depth;
+      const auto clone = std::move(reader->motion_clone);
+      reader->motion_clone = reader->depth_clone;
+      Check(!capture->NrSnapshots().motion && capture->NrSnapshots().depth,
+            "a snapshot must match the exact current clone");
+      reader->motion_clone = clone;
+    }
+    Check((reader->motion != nullptr) == expect_motion && (reader->depth != nullptr) == expect_depth
+              && reader->present_queue.Get() == gpu.queue.Get()
               && reader->motion.Get() != game_motion && reader->depth.Get() != game_depth
               && SUCCEEDED(producer_list->Close()), "private guide snapshots belong to this producer recording");
     Check(SUCCEEDED(producer_queue->Wait(gate.Get(), signal_value)), "hold the actual SR queue before its private reader");
@@ -154,6 +192,8 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     producer_queue->ExecuteCommandLists(1, source_lists);
     Check(reader->forwarded_with_receipt.load() && reader->producer_queue.Get() == producer_queue.Get(),
           "native Execute appends the reader and proves the actual producer queue");
+    Check(capture->SingleViewPacket() == (inputs == Inputs::PAIR) && capture->SingleViewPacket(true),
+          "only ordinary NR admits a partial or phase-less reader, never the independent FG proof");
     Check(SUCCEEDED(producer_queue->Signal(game_fence.Get(), value)), "observe the original game queue Signal");
 
     if (!application_wait) {
@@ -189,6 +229,7 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     const auto& stream = native::present_streams.at(&output);
     std::cout << "PRESENT_ORDERED_NATIVE application_wait=" << application_wait
               << " discovery=" << scene::Enabled() << " native=" << stream.real_guides
+              << " game_m=" << expect_motion << " game_d=" << expect_depth << " jitter=" << capture->contract.has_jitter
               << " reader=" << reader->private_ordered << " calls=" << model_calls - previous_calls
               << " written=" << stream.nr_presents - previous_writes << " timed_out=" << gate_timed_out.load() << '\n';
     Check(model_calls == previous_calls + 1 && stream.nr_presents == previous_writes + 1 && nr_motion && nr_depth,
@@ -199,14 +240,19 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     Check(observed.frame.source.sequence == stream.application_sequence && nr.sequence == stream.application_sequence,
           "the guide plan and NR receipt belong to the application frame just delivered");
     if (application_wait) {
-      Check(plan.native_motion && plan.native_depth && !plan.estimate_motion
-                && plan.evidence.motion_source == scene::Source::GAME && plan.evidence.depth_source == scene::Source::GAME
-                && nr.motion == scene::Source::GAME && nr.depth == scene::Source::GAME,
-            "ordinary native receipt refines both fields without requiring discovery or scheduling estimation");
+      Check(plan.native_motion == expect_motion && plan.native_depth == expect_depth && !plan.estimate_motion
+                && (!expect_motion || plan.evidence.motion_source == scene::Source::GAME)
+                && (!expect_depth || plan.evidence.depth_source == scene::Source::GAME)
+                && (inputs == Inputs::PAIR || !plan.reliable_pair)
+                && nr.motion == (expect_motion ? scene::Source::GAME : scene::Source::NEUTRAL)
+                && nr.depth == (expect_depth ? scene::Source::GAME : scene::Source::PLANE),
+            "the receipt distinguishes each game field from its fallback without inventing a verified pair");
       Check(game_fence->GetCompletedValue() < value && reader->private_ordered
                 && stream.consumed_serial == capture_serial
-                && nr_motion == reader->motion.Get() && nr_depth == reader->depth.Get(),
-            "NR takes the current privately ordered game pair while the producer is genuinely in flight");
+                && nr_motion == (expect_motion ? reader->motion.Get() : stream.fixed_guides.motion)
+                && nr_depth == (expect_depth ? reader->depth.Get() : stream.fixed_guides.depth)
+                && (expect_depth || stream.fixed_guides.depth_source == scene::Source::PLANE),
+            "NR binds only the privately ordered snapshots and the missing field's fixed guide in flight");
     } else {
       Check(!plan.native_motion && !plan.native_depth && nr.motion != scene::Source::GAME && nr.depth != scene::Source::GAME,
             "an unordered intermediate cannot advertise native inputs to other consumers");
@@ -230,6 +276,11 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     warm();
     check_delivery(true);
     check_delivery(false);
+  }
+  for (const auto inputs : {Inputs::MOTION, Inputs::DEPTH, Inputs::NO_JITTER, Inputs::PAIR}) {
+    warm(inputs);
+    check_delivery(true, inputs);
+    if (inputs == Inputs::DEPTH) check_delivery(false, inputs);
   }
   Check(SUCCEEDED(producer_list->Close()), "retire the unused final producer recording");
   Check(SUCCEEDED(gpu.list->Close()), "retire the unused final application recording");
