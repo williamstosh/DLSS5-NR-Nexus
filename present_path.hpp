@@ -850,6 +850,14 @@ struct PresentStream {
   }
   native_fg_input::Receipt native_input;
   uint64_t application_sequence = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  // Per-output totals survive Scene Feed retirement. No scene record is
+  // required when the SDK already owns every physical colour callback.
+  struct PresentWork {
+    uint64_t sdk_physical = 0, sdk_base = 0;
+    uint64_t selected = 0, guides = 0, written = 0, accepted = 0;
+  } present_work;
+#endif
   reshade::api::color_space temporal_application_color_space = reshade::api::color_space::unknown;
   uint8_t temporal_guide_sources = 0;
   int64_t application_time_ns = 0;
@@ -1680,6 +1688,9 @@ inline void ResolveOrdinaryMonitorColor(fg::xefg::OrdinaryPresentAttempt attempt
     stream->second.dlaa_amd_analysis = (stream->second.dlaa.accepted
         ? stream->second.prepared_dlaa_amd_analysis : temporal_backend::AmdAnalysisUse{});
     if (stream->second.dlaa.accepted) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++stream->second.present_work.accepted;
+#endif
       stream->second.dlaa.accepted_ns = SteadyNowNs();
     }
   }
@@ -10169,6 +10180,20 @@ inline void OnLateBridgeOverlay(reshade::api::effect_runtime* runtime, const pre
   if (!gap_named && pending.had_nr) present_gaps.fetch_add(1, std::memory_order_relaxed);
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline void DescribeNativeViewRoute(native_ui_alpha_observation::Json& event,
+    const output_framerate::OutputIdentity& owner, uintptr_t chain, uintptr_t buffer) {
+  output_framerate::NativePhysicalCalls calls;
+  const bool handles = output_framerate::NativeSdkOwnsPhysicalPresent(owner, chain, buffer, &calls);
+  if (!calls.registered) return;
+  // These are the latest SDK calls when sampled, not the identity of the
+  // application frame that triggered a worker-thread presentation.
+  event["sdk_present_call"] = calls.entered;
+  event["sdk_color_call"] = calls.settled;
+  event["sdk_handles_color"] = handles;
+}
+#endif
+
 inline void OnNativePresentObserved(IDXGISwapChain* swapchain, UINT flags,
                                     fg::native_options::PresentPhase phase) noexcept {
   if ((flags & DXGI_PRESENT_TEST) != 0) return;
@@ -10187,6 +10212,8 @@ inline void OnNativePresentObserved(IDXGISwapChain* swapchain, UINT flags,
         const auto binding = output_framerate::CurrentNativeBindingGeneration(output);
         event["output_generation"] = output.generation;
         event["call"] = scope->present_call;
+        event["physical_call"] = scope->physical_call;
+        DescribeNativeViewRoute(event, output, identity, scope->sdk_back_buffer);
         event["buffer_identity"] = scope->sdk_back_buffer;
         event["registered_buffer"] = output_framerate::MatchPresentColorOwner(output, scope->sdk_back_buffer) == output;
         event["entered_binding"] = scope->binding_generation;

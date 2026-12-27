@@ -27990,6 +27990,28 @@ inline NVSDK_NGX_Result PassSourceOther(Real&& real) {
 }
 
 #if defined(NR_NEXUS_DEV_CONTROL)
+namespace native_game_frayxel {
+inline IUnknown* NativeFace(IUnknown* object) noexcept;
+}
+
+// Match the entire registered ring while the SDK resource is still live.
+// Neither a proxy alias nor a hit alone proves that a write was presented.
+inline native_ui_alpha_observation::Json ObserveNativeViewColor(ID3D12Resource* resource) {
+  auto row = native_ui_alpha_observation::Resource(resource);
+  if (!resource) return row;
+  const auto face = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
+      native_game_frayxel::NativeFace(resource)));
+  const auto canonical = row.at("identity").get<uintptr_t>();
+  bool ambiguous = false;
+  const auto owner = output_framerate::FindPresentOwner(0, canonical, &ambiguous);
+  const auto base = face == canonical ? owner : output_framerate::FindPresentOwner(0, face, &ambiguous);
+  row["base_identity"] = face;
+  row["owner_generation"] = owner.generation;
+  row["base_owner_generation"] = face ? base.generation : 0;
+  row["owner_conflict"] = ambiguous || (owner && base && owner != base);
+  return row;
+}
+
 // Caller holds runtime_mutex at the same input boundary as RunNativePreFg.
 // The observation is available with NR off and sees only the typed getters.
 inline native_ui_alpha_observation::ConsumerCall ObserveNativeUiAlphaInput(
@@ -28026,10 +28048,10 @@ inline native_ui_alpha_observation::ConsumerCall ObserveNativeUiAlphaInput(
       {"recording", Recording(generation, list)}, {"sdk_scope_output", sdk.active ? sdk.output : 0},
       {"sdk_scope_token", sdk_frame.available ? Json(sdk_frame.frame) : Json(nullptr)},
       {"sdk_scope_reason", sdk_frame.reason},
-      {"bb", Resource(GetD3D12Resource(parameters, NVSDK_NGX_DLSSG_Parameter_Backbuffer))},
-      {"output_real", Resource(GetD3D12Resource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputReal))},
-      {"output_interpolated", Resource(GetD3D12Resource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputInterpolated))},
-      {"hudless", Resource(GetD3D12Resource(parameters, NVSDK_NGX_DLSSG_Parameter_HUDLess))},
+      {"bb", ObserveNativeViewColor(GetD3D12Resource(parameters, NVSDK_NGX_DLSSG_Parameter_Backbuffer))},
+      {"output_real", ObserveNativeViewColor(GetD3D12Resource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputReal))},
+      {"output_interpolated", ObserveNativeViewColor(GetD3D12Resource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputInterpolated))},
+      {"hudless", ObserveNativeViewColor(GetD3D12Resource(parameters, NVSDK_NGX_DLSSG_Parameter_HUDLess))},
       {"ui", Resource(GetD3D12Resource(parameters, NVSDK_NGX_DLSSG_Parameter_UI))},
       {"ui_alpha", Resource(GetD3D12Resource(parameters, NVSDK_NGX_DLSSG_Parameter_UIAlpha))},
       {"depth", Resource(GetD3D12Resource(parameters, NVSDK_NGX_DLSSG_Parameter_Depth))},
@@ -35194,6 +35216,24 @@ inline void OnPresent(
     if (chain != nullptr && SUCCEEDED(chain->GetPrivateData(temporal_backend::NVIDIA_VFG_RETRY_DXGI, &size, &retry))
         && size == sizeof(retry) && retry.application_attempt != 0) return;
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (const auto generation = native_ui_alpha_observation::Active();
+      generation && !enabled.load() && api == reshade::api::device_api::d3d12) {
+    GuardHook([&] {
+      if (!swapchain->get_back_buffer_count()) return;
+      const auto raw = static_cast<uintptr_t>(swapchain->get_current_back_buffer().handle);
+      const auto chain = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
+          reinterpret_cast<IUnknown*>(swapchain->get_native())));
+      const auto buffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(raw)));
+      const auto owner = output_framerate::FindPresentOwner(0, buffer);
+      native_ui_alpha_observation::Json event = {{"kind", "reshade_present"}, {"native_swapchain", chain},
+          {"buffer_identity", buffer}, {"output_generation", owner.generation},
+          {"evidence", "ReShade_Present_callback_only"}};
+      DescribeNativeViewRoute(event, owner, chain, buffer);
+      native_ui_alpha_observation::Emit(generation, std::move(event));
+    });
+  }
+#endif
   ServiceD3D12DeviceMaintenance();
   CancelLateBridgePresent(swapchain);
   CancelDx12HostColor(swapchain);

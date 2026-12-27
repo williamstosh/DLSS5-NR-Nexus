@@ -494,7 +494,9 @@ $out = & $pythonPath -B $script prepare --mode read --sr-status --samples static
 
 只在《巫师 3》的受保护 `smoke` 存档中，可在上述 `prepare --mode read --sr-status` 后加 `--native-view`。先确认 NR 已关闭，观察统一 SR 时保持其开启。该选项不改设置，不能与进档启用 NR、配置槽、设置切换或性能测量并用。每个样本通过现有 DEV `native_ui_alpha_preflight` 独立观察，遇到正在采集的实例或代次变化即中止。采集期间不要从另一客户端启停同一探针。
 
-`scene-feed.json` 的 `samples[].native_view` 保存 `before`、`arm`、`status` 及必要时的 `stop`，按 `generation` 对照本轮游戏日志中的 `NR_UIALPHA`。最多采集 12 次消费者调用或 256 个事件，达到上限时保留自动停止原因。用 `events` 和 `consumer_calls` 核对实际观察量。资源标签、CPU 调用、提交和物理呈现分别核对，不凭帧号或计数认定窗口归属。
+`scene-feed.json` 的 `samples[].native_view` 保存 `before`、`arm`、`status` 及必要时的 `stop`，按 `generation` 对照本轮游戏日志中的 `NR_UIALPHA`。最多采集 12 次消费者调用或 256 个事件，达到上限时保留自动停止原因。用停止后的 `stop`（已自动停止时用 `status`）的 `events` 和 `consumer_calls` 核对实际观察量。`reshade_present` 给出物理回调识别到的 SDK 决策和输出代次，`consumer` 的颜色资源记录给出全部已注册后缓冲的匹配或冲突。资源标签、CPU 调用、提交和物理呈现分别核对，不凭帧号或计数认定窗口归属。
+
+普通 `--sr-status` 采样也可按同一输出代次比较 `dx12.sr.windows[].present_work` 的累计值。即使 Scene Feed 已退役，仍能核对 SDK 物理回调排除次数 `sdk_physical`、其中用新游戏调用更新基础帧间隔的次数 `sdk_base`，以及 Present DLAA 选择次数 `selected`、共享导引发布次数 `guides`、写色成功次数 `written` 和实际 Present 返回成功的次数 `accepted`。导引可能由其他消费者使用。缺少窗口、字段或可比区间时不能断言没有额外处理。
 
 ### Scene Feed 同场性能采集
 

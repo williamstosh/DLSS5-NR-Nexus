@@ -606,7 +606,7 @@ inline scene_feed::Source StandaloneDepthSource(const temporal_backend::client::
       ? scene_feed::Source::PLANE : scene_feed::Source::NONE;
 }
 
-inline void ObserveStandaloneGuides(const PresentStream& stream) {
+inline void ObserveStandaloneGuides(PresentStream& stream) {
   using scene_feed::Source;
   const auto& output = stream.application_output;
   const auto& delivery = stream.standalone_guides;
@@ -623,6 +623,9 @@ inline void ObserveStandaloneGuides(const PresentStream& stream) {
         {.motion = motion == Source::GAME, .depth = depth == Source::GAME && delivery.native_depth_convention_known,
          .jitter = pair, .exact_view = pair});
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  ++stream.present_work.guides;
+#endif
   scene_feed::Record(output, output.generation, sequence, scene_feed::Consumer::GUIDES, motion, depth);
 }
 
@@ -1134,6 +1137,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       }
       stream.application_output = output;
       stream.application_sequence = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      stream.present_work = {};
+#endif
       stream.application_time_ns = 0;
       stream.application_interval_ms = 0.f;
       stream.temporal_source.Reset();
@@ -1163,6 +1169,12 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           && owner->second.output == output && SdkPhysicalColorTurn(owner->second, frontend);
     }
     const bool advanced = AdvanceApplicationInterval(stream, sdk_physical, now);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (sdk_physical) {
+      ++stream.present_work.sdk_physical;
+      if (advanced) ++stream.present_work.sdk_base;
+    }
+#endif
     stream.temporal_activity = false;
     stream.nr_scene_view = false;
     stream.present_sr_attempt = 0;
@@ -1492,6 +1504,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       demand.sr_requires_flow = selected;
       demand.sr = temporal_pass || selected;
       if (selected) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        ++stream.present_work.selected;
+#endif
         stream.present_sr_attempt = attempt.serial;
         return;
       }
@@ -2719,6 +2734,9 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         }};
   }
   const auto record_dlaa = [&] {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++stream.present_work.written;
+#endif
     const auto& delivery = stream.standalone_guides;
     if (!delivery.HasGuides(frame.source_generation, frame.source_sequence)) return;
     stream.prepared_dlaa_amd_analysis = delivery.scene_edit_amd_analysis;

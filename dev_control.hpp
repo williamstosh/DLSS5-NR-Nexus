@@ -783,6 +783,7 @@ struct NativeSrSnapshot12 {
     int64_t begin_ns = 0, present_ns = 0, returned_ns = 0;
     bool owner = false, exact = false, current = false, fresh = false, upstream = false;
     SrOutputStatus display;
+    PresentStream::PresentWork work;
     NativeOutput12 confirmed;
   };
   NativeSrTrace12 native;
@@ -811,7 +812,8 @@ struct NativeSrSnapshot12 {
           .fresh = stream.application_time_ns > 0 && sampled_ns >= stream.application_time_ns
               && sampled_ns - stream.application_time_ns <= scene_feed::MAX_AGE_NS,
           .upstream = stream.present_sr == PresentSrChoice::GAME_SR,
-          .display = DescribeSrOutput(scene_feed::Read(route), sampled_ns, &stream, nullptr)};
+          .display = DescribeSrOutput(scene_feed::Read(route), sampled_ns, &stream, nullptr),
+          .work = stream.present_work};
       if (const auto* confirmed = LastConfirmedNativeOutput12(stream, sampled_ns)) windows[count - 1].confirmed = *confirmed;
       if (count == windows.size()) break;
     }
@@ -830,6 +832,10 @@ struct NativeSrSnapshot12 {
           {"last_call", status.last_call}, {"control_token", status.sr_token},
           {"render", {status.size.render_width, status.size.render_height}},
           {"output", {status.size.output_width, status.size.output_height}}});
+      const auto& work = item.work;
+      active.back()["present_work"] = {
+          {"sdk_physical", work.sdk_physical}, {"sdk_base", work.sdk_base}, {"selected", work.selected},
+          {"guides", work.guides}, {"written", work.written}, {"accepted", work.accepted}};
       const auto& link = item.confirmed;
       const auto& observed = link.observation;
       if (link.sequence) {

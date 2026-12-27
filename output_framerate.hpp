@@ -1401,14 +1401,31 @@ inline bool AcceptNativeWorkerEvaluation(const NativeWorkerEvaluation& evaluatio
   return true;
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct NativePhysicalCalls {
+  uint64_t entered = 0, settled = 0;
+  bool registered = false;
+};
+#endif
+
 // An SDK decision applies to the physical output, not to an individual NR
 // submission. A separate worker receipt can describe a source without
 // deciding whether the SDK's output may run another colour stack.
 inline bool NativeSdkOwnsPhysicalPresent(const OutputIdentity& identity, uintptr_t native_swapchain,
+#if defined(NR_NEXUS_DEV_CONTROL)
+    uintptr_t backbuffer, NativePhysicalCalls* calls = nullptr) {
+  if (calls) *calls = {};
+#else
     uintptr_t backbuffer) {
+#endif
   if (!identity || identity.view != 0 || native_swapchain == 0) return false;
   std::shared_lock lock(internal::state.mutex);
   const auto* output = internal::FindOutput(identity);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (calls && output && output->native_swapchain == native_swapchain && internal::OwnsBackBuffer(*output, backbuffer)) {
+    *calls = {.entered = output->sdk_present_call, .settled = output->sdk_color_call, .registered = true};
+  }
+#endif
   return output != nullptr && output->sdk_handles_color && output->native_swapchain == native_swapchain
       && internal::OwnsBackBuffer(*output, backbuffer);
 }

@@ -812,6 +812,12 @@
                 && result.at("ngx").at("last_success_ns") > 0 && result.at("windows").empty()
                 && result.at("rr").at("generation") == 17 && result.at("rr").at("size_valid") == true,
           "a native SR API success alone cannot establish an application window");
+      sample.windows[0].work = {12, 3, 7, 6, 5, 4};
+      sample.count = 1;
+      const auto work = sample.Report().at("windows").at(0).at("present_work");
+      check(work.at("sdk_physical") == 12 && work.at("sdk_base") == 3 && work.at("selected") == 7
+                && work.at("guides") == 6 && work.at("written") == 5 && work.at("accepted") == 4,
+          "the output separates SDK callbacks and base intervals from Present DLAA work");
     }
     for (const auto* key : {"armed", "closed", "registered", "reused", "rejected_pending", "rejected_content", "confirmed", "delivered"}) {
       check(depth12.at(key).is_number_unsigned(), "DX12 depth observation and delivery counters are available separately");
