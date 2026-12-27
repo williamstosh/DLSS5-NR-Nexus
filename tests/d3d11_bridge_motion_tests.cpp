@@ -6063,9 +6063,20 @@ int main(int argc, char** argv) {
                   && native::bridge.fence_out12->GetCompletedValue() >= pending
                   && native::bridge.fence_done12->GetCompletedValue() < pending,
             "WARP Bridge has a recorded submission stalled after the watchdog advanced out");
-        const auto recording = submission::ObserveRecording(pending_list);
-        Check(recording != nullptr && !recording->closed.load(), "the pending Bridge recording must be observed");
+        // Execute ends replay for the private list. Only GPU completion allows
+        // the owner to reset its command allocator and start another generation.
+        auto owner = submission::RecordingOwner::kUnknown;
+        const auto recording = submission::ObserveRecording(pending_list, &owner);
         const auto recording_identity = submission::RecordingIdentity(pending_list);
+        Check(recording && owner == submission::RecordingOwner::kBridge && recording->submitted.load()
+                  && recording->closed.load() && recording->close_reason.load() == submission::CloseReason::kOwnerDiscarded
+                  && recording_identity == std::pair{recording->list, recording->generation},
+            "the stalled Bridge generation is submitted and closed against replay by its owner");
+        const auto completed = [&] {
+          renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+          native::PruneCompletedSubmissionUses();
+          return recording->completed_healthy;
+        };
 
         // The Render twins return to COMMON. Keep them alive through the handoff
         // even after this fixture retires their Bridge source set.
@@ -6079,6 +6090,8 @@ int main(int argc, char** argv) {
           service_adapter::SdkSlot saved_module = service_adapter::modules[0];
           service_adapter::ProxySlot saved_proxy = service_adapter::proxies[0];
           decltype(service_adapter::retire.load()) saved_retire = service_adapter::retire.load();
+          decltype(service_adapter::service.load()) saved_service = service_adapter::service.load();
+          decltype(service_adapter::requested.load()) saved_requested = service_adapter::requested.load();
           IDXGISwapChain3* saved_sdk_proxy = service_sdk_proxy;
           ComPtr<ReceiptSwapchain> proxy;
           void* handle = reinterpret_cast<void*>(uintptr_t{0xD11F});
@@ -6087,6 +6100,8 @@ int main(int argc, char** argv) {
             if (registered) Hooks::Destroy(handle);
             service_sdk_proxy = saved_sdk_proxy;
             service_adapter::retire.store(saved_retire);
+            service_adapter::service.store(saved_service);
+            service_adapter::requested.store(saved_requested);
             service_adapter::proxies[0] = saved_proxy;
             service_adapter::modules[0] = saved_module;
           }
@@ -6102,12 +6117,19 @@ int main(int argc, char** argv) {
         service_adapter::modules[0].real[2] = reinterpret_cast<void*>(+[](void*, REFIID iid, void** output) -> int32_t {
           return service_sdk_proxy != nullptr && SUCCEEDED(service_sdk_proxy->QueryInterface(iid, output)) ? 0 : -1;
         });
+        service_adapter::modules[0].real[3] = reinterpret_cast<void*>(&FakeResource);
+        service_adapter::modules[0].real[4] = reinterpret_cast<void*>(&FakeConstants);
+        service_adapter::modules[0].real[5] = reinterpret_cast<void*>(&FakeId);
         service_adapter::modules[0].real[6] = reinterpret_cast<void*>(+[](void*, uint32_t) -> int32_t { return 0; });
         service_adapter::modules[0].real[8] = reinterpret_cast<void*>(+[](void*) -> int32_t { return 0; });
         service_adapter::proxies[0].installed = service_adapter::proxies[0].complete = true;
         service_adapter::proxies[0].records[0].target = static_cast<uint8_t*>(
             (*reinterpret_cast<void***>(sdk_owner.proxy.Get()))[8]);
+        service_adapter::proxies[0].real[4] = reinterpret_cast<void*>(
+            +[](IDXGISwapChain3*, DXGI_COLOR_SPACE_TYPE) -> HRESULT { return S_OK; });
         service_adapter::retire.store(&native::fg_service::Retire);
+        service_adapter::service.store(&native::fg_service::Service);
+        service_adapter::requested.store(&native::fg_service::Requested);
         const xefg::abi::Init sdk_init{.application_swapchain = sdk_owner.proxy.Get()};
         Check(Hooks::Init(sdk_owner.handle, native::bridge.queue, &sdk_init) == 0, "Bridge Service SDK owner Init");
         sdk_owner.registered = true;
@@ -6115,52 +6137,75 @@ int main(int argc, char** argv) {
         Check(Hooks::GetSwapchain(sdk_owner.handle, IID_PPV_ARGS(&observed_proxy)) == 0
                   && observed_proxy.Get() == sdk_owner.proxy.Get() && Hooks::Enable(sdk_owner.handle, 1) == 0,
             "Bridge Service SDK owner GetSwapchain and Enable");
-        fg::FrameInput input{.queue = native::bridge.queue, .backbuffer = color12.Get(),
-            .depth = depth12.Get(), .motion = motion12.Get(),
-            .color_width = width, .color_height = height, .guide_width = width, .guide_height = height,
-            .context = 0xD11F, .epoch = 1, .application_frame = 1,
-            .color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, .fg_enabled = true};
-        input.epoch = service_adapter::state.contexts.at(sdk_owner.handle)->epoch;
-        Check(xefg::ServiceContextCurrent(input.context, input.epoch), "Bridge handoff starts with a live SDK owner epoch");
+        Check(SUCCEEDED(service_adapter::ProxyHooks<0>::Color(sdk_owner.proxy.Get(), DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)),
+            "Bridge Service SDK owner declares the scRGB source");
+        const auto sdk_context = reinterpret_cast<uintptr_t>(sdk_owner.handle);
+        const auto sdk_epoch = service_adapter::state.contexts.at(sdk_owner.handle)->epoch;
+        Check(xefg::ServiceContextCurrent(sdk_context, sdk_epoch), "Bridge handoff starts with a live SDK owner epoch");
         Check(!native::direct_api.private_instance && native::direct_device == bridge_device,
             "Bridge handoff reuses the ready original model on the WARP device");
         const auto saved_hooks = native::hooks_enabled.exchange(true);
         const auto saved_hook_point = native::hook_point.exchange(native::kHookPresent);
         Check(native::fg_service::Requested(), "XeFG Service is selected for the Bridge handoff");
         const auto calls_before_service = model_calls;
-        Check(native::fg_service::Service(input) == fg::Result::NOT_SERVED && model_calls == calls_before_service
-                  && !recording->closed.load() && pending_slot.value == pending && pending_slot.list == pending_list
+        // Preparation and color submission both need a live SDK Present with
+        // this frame's resources. The mock SDK only supplies tags and returns.
+        uint32_t present_id = 0;
+        uint64_t service_submitted = 0;
+        const auto service = [&] {
+          ++present_id;
+          const auto tag = [&](int32_t type, ID3D12Resource* resource) {
+            const xefg::abi::Resource data{.type = type, .validity = UNTIL_NEXT_PRESENT,
+                .size = {width, height}, .resource = resource, .state = D3D12_RESOURCE_STATE_COMMON};
+            Check(Hooks::Resource(sdk_owner.handle, nullptr, present_id, &data) == 0, "Bridge Service SDK resource tag");
+          };
+          tag(BACKBUFFER, color12.Get());
+          tag(DEPTH, depth12.Get());
+          tag(MOTION, motion12.Get());
+          const xefg::abi::Constants constants{.motion_scale_x = 1.f, .motion_scale_y = 1.f};
+          Check(Hooks::Constants(sdk_owner.handle, present_id, &constants) == 0
+                    && Hooks::PresentId(sdk_owner.handle, present_id) == 0, "Bridge Service SDK constants and application ID");
+          auto present = service_adapter::BeginPresent(sdk_owner.proxy.Get(), 0);
+          const auto result = present.service_result;
+          const bool submitted = result == fg::Result::SUBMITTED;
+          if (const auto stream = native::fg_service::streams.find({false, sdk_context}); stream != native::fg_service::streams.end()) {
+            service_submitted = stream->second.submitted;
+            if (service_submitted != 0) WaitForGpu(stream->second.fence, service_submitted);
+          }
+          const bool awaiting = submitted && native::fg_service::streams.at({false, sdk_context}).awaiting_xefg_delivery;
+          service_adapter::EndPresent(&present, FakePresent(sdk_owner.proxy.Get(), 0, 0));
+          Check(present.service_eligible && present.completed && present.input.epoch == sdk_epoch
+                    && present.input.backbuffer == color12.Get() && present.input.motion == motion12.Get()
+                    && present.input.depth == depth12.Get(), "Bridge Service uses this SDK frame and its real shared textures");
+          if (submitted) {
+            Check(awaiting && !native::fg_service::streams.at({false, sdk_context}).awaiting_xefg_delivery,
+                "the SDK Present return settles the submitted Service frame");
+          }
+          return result;
+        };
+        Check(service() == fg::Result::NOT_SERVED && model_calls == calls_before_service
+                  && native::bridge.fence_done12->GetCompletedValue() < pending
+                  && pending_slot.value == pending && pending_slot.list == pending_list && pending_slot.allocator == pending_allocator
+                  && !completed() && submission::ObserveRecording(pending_list) == recording
                   && submission::RecordingIdentity(pending_list) == recording_identity,
             "Service refuses before GPU-only done and preserves the same Bridge slot and recording");
 
         finish_stall();
-        Check(!recording->closed.load() && pending_slot.value == pending,
-            "GPU-only done leaves the old Bridge recording replayable until Reset");
+        Check(completed() && pending_slot.value == pending && submission::RecordingIdentity(pending_list) == recording_identity,
+            "GPU-only done retires the submission without resetting the slot or advancing the generation");
         auto result = fg::Result::NOT_SERVED;
-        uint64_t service_submitted = 0;
         for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 8 && result != fg::Result::SUBMITTED; ++attempt) {
-          ++input.application_frame;
-          result = native::fg_service::Service(input);
-          Check(recording->closed.load() && pending_slot.value == 0 && pending_slot.list == pending_list
+          result = service();
+          const auto current = submission::RecordingIdentity(pending_list);
+          Check(current.first == recording_identity.first && current.second == recording_identity.second + 1
+                    && pending_slot.value == 0 && pending_slot.list == pending_list
                     && pending_slot.allocator == pending_allocator && native::bridge.device12 == bridge_device,
               "Service resets the completed recording and keeps the Bridge allocator, list and device");
           Check(result != fg::Result::FAILED, "Service can record after Bridge retirement");
-          const auto& stream = native::fg_service::streams.at({false, input.context});
-          service_submitted = stream.submitted;
-          if (service_submitted != 0) {
-            WaitForGpu(stream.fence, service_submitted);
-          }
         }
         Check(result == fg::Result::SUBMITTED && service_submitted != 0 && model_calls > calls_before_service,
             "Service submits real WARP work using the model substitute after Bridge retirement");
-        Check(native::fg_service::streams.at({false, input.context}).awaiting_xefg_delivery,
-            "completed Service work still awaits its separate SDK consumer receipt");
-        // This direct-Service test explicitly models SDK consumption only after
-        // the real private fence above completes; it never advances that fence.
-        native::fg_service::OnXeFGPresentDelivery(input, true);
-        Check(!native::fg_service::streams.at({false, input.context}).awaiting_xefg_delivery,
-            "the explicit mock consumer receipt settles the submitted Service frame");
-        Check(Hooks::Destroy(sdk_owner.handle) == 0 && !xefg::ServiceContextCurrent(input.context, input.epoch),
+        Check(Hooks::Destroy(sdk_owner.handle) == 0 && !xefg::ServiceContextCurrent(sdk_context, sdk_epoch),
             "public SDK Destroy ends the Bridge Service owner before retirement");
         sdk_owner.registered = false;
         native::fg_service::Retire();
