@@ -2500,6 +2500,7 @@ int main() {
     bool adaptive_pass_fixture = false;
     const renodx::addons::dlss5::sr::SizeCapability* sr_resolution_fixture = nullptr;
     constexpr renodx::addons::dlss5::scene_feed::SrSize sr_resolution_size{2200, 1250, 3840, 2160};
+    runtime::SrOutputStatus sr_resolution_output{.size = sr_resolution_size};
     bool hook_editor_fixture = false;
     bool summary_fixture = false;
     bool fg_route_fixture = false;
@@ -2595,7 +2596,7 @@ int main() {
       const auto panel_start = std::chrono::steady_clock::now();
       if (sr_resolution_fixture) {
         runtime::DrawSrResolution(ui::kModernText, *sr_resolution_fixture,
-                                  renodx::addons::dlss5::sr::Source::NATIVE, sr_resolution_size);
+                                  renodx::addons::dlss5::sr::Source::NATIVE, sr_resolution_output);
       } else if (hook_editor_fixture) {
         runtime::DrawSectionHookPoint(ui::kModernText, false);
         runtime::stage_edit::Draw();
@@ -2650,7 +2651,8 @@ int main() {
         carrier_panel->previews.clear();
         ImGui::BeginGroup();
         runtime::DrawCarrierQueueLimit(ui::kModernText, carrier_panel->observed);
-        runtime::DrawCarrierSrStatus(ui::kModernText, carrier_sr_fixture);
+        const auto size = runtime::video::ConfirmedCarrierSize(carrier_sr_fixture, {42, 2, 3, 17}, 501);
+        runtime::DrawCarrierSrStatus(ui::kModernText, carrier_sr_fixture, size);
         ui::source_tuning_panel::Draw(ui::kModernText, carrier_panel->tuning.Read(),
             [](renodx::addons::dlss5::bridge::SourceTuningField field, uint32_t value) {
               return carrier_panel->tuning.Request(field, value);

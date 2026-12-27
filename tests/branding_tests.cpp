@@ -244,6 +244,8 @@ int main() {
       "Recommended uses the active quality mode. Auto keeps the game's choice. A driver override can take priority.",
       "Render resolution",
       "Actual render ratio",
+      "Render ratio at last call",
+      "The last successful DLSS SR call supplied both sizes. Its output has not been linked to this window.",
       "Saved per-mode ratios",
       "Follows the game",
       "The game sets the render size. Only the current ratio is shown.",

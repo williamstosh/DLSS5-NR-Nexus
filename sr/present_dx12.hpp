@@ -18,10 +18,16 @@ inline sr::video::CarrierFrame CarrierFrameFor(const bridge::SourceIdentity& sou
   return {source.output_window, source.generation, source.display_epoch, source.sequence};
 }
 
+inline scene_feed::SrSize ConfirmedCarrierSize(const sr::video::Observation& status,
+                                               const sr::video::CarrierFrame& current, int64_t now) noexcept {
+  if (!status.CurrentCarrier(current, now, scene_feed::MAX_AGE_NS)) return {};
+  return {status.input_width, status.input_height, status.output_width, status.output_height};
+}
+
 inline scene_feed::SrSize ConfirmedCarrierSize(const sr::video::Observation& status) noexcept {
   const auto source = bridge::ReadSourceIdentity();
-  if (!source || !status.CurrentCarrier(CarrierFrameFor(*source), SteadyNowNs(), scene_feed::MAX_AGE_NS)) return {};
-  return {status.input_width, status.input_height, status.output_width, status.output_height};
+  if (!source) return {};
+  return ConfirmedCarrierSize(status, CarrierFrameFor(*source), SteadyNowNs());
 }
 
 class PresentSr {

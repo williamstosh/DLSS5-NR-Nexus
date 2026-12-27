@@ -696,7 +696,7 @@
       "fallback": "Preserve existing VSR and native-resolution DLAA behavior. Unavailable estimates do not become native guides.",
       "sources": [
         ["dlssnr.hpp", "sr::video::SelectPresentSr(bridge::IsCarrierProcess()"],
-        ["dlssnr.hpp", "DrawCarrierSrStatus(text, present);"],
+        ["dlssnr.hpp", "DrawCarrierSrStatus(text, present, size);"],
         ["dlssnr.hpp", "ChoiceSetting(text, kSetVideoSrPassesBefore, \"NR passes before DLSS SR\", passes,"],
         ["sr/video.hpp", "return carrier && unified_sr && !video_sr;"],
         ["temporal_window.hpp", "video::CarrierSrRequested() && video::CanAttachPresentSr("],
@@ -756,7 +756,8 @@
         ["dlssnr.hpp", "const auto size = video::ConfirmedCarrierSize(present);"],
         ["sr/video_output.hpp", "if (source && CarrierFrameFor(*source) == latest_.carrier) latest_.accepted_ns = SteadyNowNs();"],
         ["sr/video_output.hpp", "latest_.preset = sr::ResolveSettings(sr::ReadSettings(), sr::GameMode::UNKNOWN,"],
-        ["sr/present_dx12.hpp", "if (!source || !status.CurrentCarrier(CarrierFrameFor(*source), SteadyNowNs(), scene_feed::MAX_AGE_NS)) return {};"]
+        ["sr/present_dx12.hpp", "return ConfirmedCarrierSize(status, CarrierFrameFor(*source), SteadyNowNs());"],
+        ["sr/present_dx12.hpp", "if (!status.CurrentCarrier(current, now, scene_feed::MAX_AGE_NS)) return {};"]
       ],
       "cases": [
         {
@@ -896,8 +897,8 @@
         ["sr/render_size.hpp", "inline constexpr GameMode GameModeFor("],
         ["sr/render_size.hpp", "inline constexpr float TargetUpscaleRatio("],
         ["present_path.hpp", "RecordUnlinkedFfxCall12(handle, observed, reinterpret_cast<uintptr_t>(identity), color);"],
-        ["dlssnr.hpp", "const auto current_size = output.last_call && !output.sr_token ? scene_feed::SrSize{} : output.size;"],
-        ["dlssnr.hpp", "DrawSrResolution(text, capability, status.source, current_size);"],
+        ["dlssnr.hpp", "const bool unlinked_call = output.last_call && !output.sr_token;"],
+        ["dlssnr.hpp", "DrawSrResolution(text, capability, status.source, output);"],
         ["sr/render_size.hpp", "inline constexpr RenderExtent TargetRenderSize("],
         ["dlssnr.hpp", "sr::provider_resolution::Install(module, Kind::FFX,"],
         ["sr/fsr2.hpp", "provider_resolution::Install(module, provider_resolution::Kind::FSR2, internal::QueryEnabled)"],
@@ -978,7 +979,7 @@
         ["sr/query_size_capability.hpp", "if (first >= end || TargetRenderSize(first, output) == TargetRenderSize(end - 1, output)) return {};"],
         ["dlssnr.hpp", "const auto preset = sr::ResolveSettings(settings, quality).preset;"],
         ["dlssnr.hpp", "return sr::SizingFor(status, output.sr_token, output.device,"],
-        ["dlssnr.hpp", "const bool controllable = capability.modes && (range || source == sr::Source::FFX);"],
+        ["dlssnr.hpp", "const bool controllable = !unlinked_call && capability.modes && (range || source == sr::Source::FFX);"],
         ["dlssnr.hpp", "if (!CommitSrResolution(target, ratio, &error) && error.empty()) error = \"Invalid value\";"],
         ["dlssnr.hpp", ".settings = {{kSetDlssSrMode.key, mode}, {kSetDlssSrUnifiedRatio.key, true},"],
         ["sr/runtime_dx11.hpp", "ApplySettings(params, ResolveFrameSettings(settings, frame));"],

@@ -159,6 +159,8 @@ inline constexpr Translation kKo[] = {
     {"Recommended uses the active quality mode. Auto keeps the game's choice. A driver override can take priority.", "‘권장’은 현재 화질 모드에 맞는 모델을 선택합니다. ‘자동’은 게임의 선택을 유지합니다. 드라이버의 재정의 설정이 우선할 수 있습니다."},
     {"Render resolution", "렌더링 해상도"},
     {"Actual render ratio", "실제 렌더링 비율"},
+    {"Render ratio at last call", "마지막 호출 시 렌더링 비율"},
+    {"The last successful DLSS SR call supplied both sizes. Its output has not been linked to this window.", "두 크기 모두 마지막으로 성공한 DLSS SR 호출에서 가져왔습니다. 해당 출력이 이 창에 표시되는지는 아직 확인되지 않았습니다."},
     {"Saved per-mode ratios", "모드별 저장 비율"},
     {"Follows the game", "게임 설정 따름"},
     {"The game sets the render size. Only the current ratio is shown.", "게임이 렌더링 크기를 결정합니다. 현재 비율만 표시됩니다."},

@@ -159,6 +159,8 @@ inline constexpr Translation kSl[] = {
     {"Recommended uses the active quality mode. Auto keeps the game's choice. A driver override can take priority.", "»Priporočeno« izbere model glede na aktivni način kakovosti. »Samodejno« ohrani izbiro igre. Nastavitev gonilnika ima lahko prednost."},
     {"Render resolution", "Ločljivost izrisa"},
     {"Actual render ratio", "Dejansko merilo izrisa"},
+    {"Render ratio at last call", "Merilo izrisa ob zadnjem klicu"},
+    {"The last successful DLSS SR call supplied both sizes. Its output has not been linked to this window.", "Obe velikosti izhajata iz zadnjega uspešnega klica DLSS SR. Ni še potrjeno, da izhod pripada temu oknu."},
     {"Saved per-mode ratios", "Shranjena merila po načinih"},
     {"Follows the game", "Sledi igri"},
     {"The game sets the render size. Only the current ratio is shown.", "Velikost izrisa določa igra. Prikazano je samo trenutno merilo."},

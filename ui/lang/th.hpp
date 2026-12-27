@@ -159,6 +159,8 @@ inline constexpr Translation kTh[] = {
     {"Recommended uses the active quality mode. Auto keeps the game's choice. A driver override can take priority.", "“แนะนำ” เลือกโมเดลตามโหมดคุณภาพที่ใช้อยู่ “อัตโนมัติ” คงตัวเลือกของเกมไว้ การตั้งค่าที่ไดรเวอร์กำหนดอาจมีผลก่อน"},
     {"Render resolution", "ความละเอียดในการเรนเดอร์"},
     {"Actual render ratio", "สัดส่วนการเรนเดอร์จริง"},
+    {"Render ratio at last call", "สัดส่วนการเรนเดอร์เมื่อเรียกใช้ครั้งล่าสุด"},
+    {"The last successful DLSS SR call supplied both sizes. Its output has not been linked to this window.", "ขนาดทั้งสองมาจากการเรียกใช้ DLSS SR ครั้งล่าสุดที่สำเร็จ ยังไม่ยืนยันว่าผลลัพธ์นั้นตรงกับหน้าต่างนี้"},
     {"Saved per-mode ratios", "สัดส่วนที่บันทึกไว้แต่ละโหมด"},
     {"Follows the game", "ตามเกม"},
     {"The game sets the render size. Only the current ratio is shown.", "เกมกำหนดขนาดการเรนเดอร์ จึงแสดงเฉพาะสัดส่วนปัจจุบัน"},

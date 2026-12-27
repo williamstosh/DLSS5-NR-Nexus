@@ -159,6 +159,8 @@ inline constexpr Translation kRu[] = {
     {"Recommended uses the active quality mode. Auto keeps the game's choice. A driver override can take priority.", "«Рекомендуемая» выбирает модель по текущему режиму качества. «Авто» сохраняет выбор игры. Настройки драйвера могут иметь приоритет."},
     {"Render resolution", "Разрешение рендеринга"},
     {"Actual render ratio", "Фактический масштаб рендеринга"},
+    {"Render ratio at last call", "Масштаб рендеринга при последнем вызове"},
+    {"The last successful DLSS SR call supplied both sizes. Its output has not been linked to this window.", "Оба размера получены при последнем успешном вызове DLSS SR. Пока не подтверждено, что результат относится к этому окну."},
     {"Saved per-mode ratios", "Сохранённые масштабы по режимам"},
     {"Follows the game", "Как в игре"},
     {"The game sets the render size. Only the current ratio is shown.", "Размер рендеринга задаёт игра. Отображается только текущий масштаб."},

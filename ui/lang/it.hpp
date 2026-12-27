@@ -159,6 +159,8 @@ inline constexpr Translation kIt[] = {
     {"Recommended uses the active quality mode. Auto keeps the game's choice. A driver override can take priority.", "«Consigliato» sceglie il modello in base alla modalità di qualità attiva. «Auto» mantiene la scelta del gioco. Il driver può avere la precedenza."},
     {"Render resolution", "Risoluzione di rendering"},
     {"Actual render ratio", "Scala di rendering effettiva"},
+    {"Render ratio at last call", "Scala di rendering all’ultima chiamata"},
+    {"The last successful DLSS SR call supplied both sizes. Its output has not been linked to this window.", "Entrambe le dimensioni provengono dall’ultima chiamata a DLSS SR riuscita. Non è ancora confermato che l’uscita corrisponda a questa finestra."},
     {"Saved per-mode ratios", "Scale salvate per modalità"},
     {"Follows the game", "Segui il gioco"},
     {"The game sets the render size. Only the current ratio is shown.", "Il gioco determina le dimensioni di rendering. Viene mostrata solo la scala attuale."},

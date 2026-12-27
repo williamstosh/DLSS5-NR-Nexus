@@ -159,6 +159,8 @@ inline constexpr Translation kZhHans[] = {
     {"Recommended uses the active quality mode. Auto keeps the game's choice. A driver override can take priority.", "「推荐」按当前画质档位选择模型。「自动」保留游戏的选择。驱动覆盖设置可能优先生效。"},
     {"Render resolution", "渲染分辨率"},
     {"Actual render ratio", "实际渲染比例"},
+    {"Render ratio at last call", "上次调用渲染比例"},
+    {"The last successful DLSS SR call supplied both sizes. Its output has not been linked to this window.", "尺寸来自同一次成功的 DLSS 超分调用，尚未确认这次输出对应当前窗口。"},
     {"Saved per-mode ratios", "各档已保存比例"},
     {"Follows the game", "跟随游戏"},
     {"The game sets the render size. Only the current ratio is shown.", "游戏决定渲染尺寸。这里只显示当前比例。"},

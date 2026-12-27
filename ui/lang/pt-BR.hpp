@@ -159,6 +159,8 @@ inline constexpr Translation kPtBr[] = {
     {"Recommended uses the active quality mode. Auto keeps the game's choice. A driver override can take priority.", "“Recomendado” escolhe o modelo de acordo com o modo de qualidade ativo. “Auto” mantém a escolha do jogo. O driver pode impor outro ajuste."},
     {"Render resolution", "Resolução de renderização"},
     {"Actual render ratio", "Escala real de renderização"},
+    {"Render ratio at last call", "Escala de renderização na última chamada"},
+    {"The last successful DLSS SR call supplied both sizes. Its output has not been linked to this window.", "Os dois tamanhos vêm da última chamada bem-sucedida ao DLSS SR. Ainda não foi confirmado se a saída corresponde a esta janela."},
     {"Saved per-mode ratios", "Escalas salvas por modo"},
     {"Follows the game", "Seguir o jogo"},
     {"The game sets the render size. Only the current ratio is shown.", "O jogo define o tamanho da renderização. Apenas a escala atual é exibida."},

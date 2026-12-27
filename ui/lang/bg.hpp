@@ -159,6 +159,8 @@ inline constexpr Translation kBg[] = {
     {"Recommended uses the active quality mode. Auto keeps the game's choice. A driver override can take priority.", "„Препоръчителен“ избира модела според активния режим на качество. „Авто“ запазва избора на играта. Настройките на драйвера може да имат предимство."},
     {"Render resolution", "Разделителна способност на рендиране"},
     {"Actual render ratio", "Реален мащаб на рендиране"},
+    {"Render ratio at last call", "Мащаб при последното извикване"},
+    {"The last successful DLSS SR call supplied both sizes. Its output has not been linked to this window.", "И двата размера са от последното успешно извикване на DLSS SR. Все още не е потвърдено, че резултатът е за този прозорец."},
     {"Saved per-mode ratios", "Запазени мащаби по режим"},
     {"Follows the game", "Според играта"},
     {"The game sets the render size. Only the current ratio is shown.", "Играта определя размера на рендиране. Показва се само текущият мащаб."},

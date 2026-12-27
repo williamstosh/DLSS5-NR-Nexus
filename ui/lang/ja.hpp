@@ -159,6 +159,8 @@ inline constexpr Translation kJa[] = {
     {"Recommended uses the active quality mode. Auto keeps the game's choice. A driver override can take priority.", "「推奨」は現在の画質モードに合わせてモデルを選びます。「自動」はゲームの選択を維持します。ドライバーの上書き設定が優先される場合があります。"},
     {"Render resolution", "描画解像度"},
     {"Actual render ratio", "実際の描画倍率"},
+    {"Render ratio at last call", "前回の描画倍率"},
+    {"The last successful DLSS SR call supplied both sizes. Its output has not been linked to this window.", "入力と出力のサイズは、前回成功した DLSS SR 処理のものです。その出力がこのウィンドウに対応するかは未確認です。"},
     {"Saved per-mode ratios", "モード別の保存済み倍率"},
     {"Follows the game", "ゲームに従う"},
     {"The game sets the render size. Only the current ratio is shown.", "描画サイズはゲームが決めます。ここには現在の倍率のみ表示されます。"},

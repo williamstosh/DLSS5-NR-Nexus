@@ -39223,7 +39223,8 @@ inline void DrawDlssSrPreset(const ui::PanelText& text) {
       {}, hints, true);
 }
 
-inline void DrawCarrierSrStatus(const ui::PanelText& text, const sr::video::Observation& status) {
+inline void DrawCarrierSrStatus(const ui::PanelText& text, const sr::video::Observation& status,
+                                const scene_feed::SrSize& size) {
   using sr::video::State;
   const std::string_view reason = status.reason ? status.reason : "";
   ui::RowLabel("DLSS SR at Present", nullptr, true);
@@ -39232,14 +39233,14 @@ inline void DrawCarrierSrStatus(const ui::PanelText& text, const sr::video::Obse
   } else if (status.state == State::FAILED || status.state == State::UNAVAILABLE || status.state == State::UNSUPPORTED) {
     ImGui::TextWrapped("%s", text.Tr("DLSS SR could not process this frame."));
     if (status.sdk_result) ui::ItemTooltip("0x%08X", status.sdk_result);
-  } else if (!video::ConfirmedCarrierSize(status).Valid()) {
+  } else if (!size.Valid()) {
     ImGui::TextWrapped("%s", text.Tr(status.state == State::OFF ? "Off" : "Waiting for first valid frame"));
   } else {
     std::string order = "DLSS SR";
     if (status.before) order = "NR x" + std::to_string(status.before) + " -> " + order;
     if (status.after) order += " -> NR x" + std::to_string(status.after);
-    ImGui::TextWrapped("%ux%u -> %ux%u · %s", status.input_width, status.input_height,
-                       status.output_width, status.output_height, order.c_str());
+    ImGui::TextWrapped("%ux%u -> %ux%u · %s", size.render_width, size.render_height,
+                       size.output_width, size.output_height, order.c_str());
     ui::ItemTooltip(text.Tr("Base frames accepted with DLSS SR: %llu"), static_cast<unsigned long long>(status.accepted));
     // A guide binding describes what the consumer could read. For mixed
     // bindings it cannot tell us whether a model or its plane was sampled.
@@ -39441,9 +39442,11 @@ inline sr::SizeCapability CurrentSizeCapability(const sr::Status& status, const 
 }
 
 inline void DrawSrResolution(const ui::PanelText& text, const sr::SizeCapability& capability,
-                             sr::Source source, const scene_feed::SrSize& size) {
+                             sr::Source source, const SrOutputStatus& output) {
+  const auto& size = output.size;
+  const bool unlinked_call = output.last_call && !output.sr_token;
   const auto range = capability.PreciseRange();
-  const bool controllable = capability.modes && (range || source == sr::Source::FFX);
+  const bool controllable = !unlinked_call && capability.modes && (range || source == sr::Source::FFX);
   const auto mode = sr::requested_mode.load();
   const bool uniform = sr::unified_ratio.load();
   const auto points = uniform ? sr::global_ratio.load() : 0u;
@@ -39459,6 +39462,11 @@ inline void DrawSrResolution(const ui::PanelText& text, const sr::SizeCapability
       : mode && mode < std::size(kDlssSrTargetModes) ? text.Tr(kDlssSrTargetModes[mode]) : text.Tr("Follows the game");
   const auto actual = RenderRatioLabel(size);
   const auto* label = controllable ? "Render resolution" : "Actual render ratio";
+  if (unlinked_call) {
+    label = "Render ratio at last call";
+    tip = actual.empty() ? "Render size not reported"
+                         : "The last successful DLSS SR call supplied both sizes. Its output has not been linked to this window.";
+  }
   ImGui::PushID(kSetDlssSrMode.key);
   if (text.modern) ui::RowLabel(label, tip, true);
   else {
@@ -39471,7 +39479,8 @@ inline void DrawSrResolution(const ui::PanelText& text, const sr::SizeCapability
     if (!CommitSrResolution(target, ratio, &error) && error.empty()) error = "Invalid value";
   };
   if (!controllable) {
-    ImGui::TextWrapped("%s", actual.empty() ? text.Tr("Waiting for first valid frame") : actual.c_str());
+    const char* missing = unlinked_call ? "Render size not reported" : "Waiting for first valid frame";
+    ImGui::TextWrapped("%s", actual.empty() ? text.Tr(missing) : actual.c_str());
     if (manual) {
       ui::RowLabel("Manual override", nullptr, true);
       ImGui::TextWrapped("%s", preview.c_str());
@@ -39527,7 +39536,7 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text, reshade::api::effect_ru
     static constexpr const char* passes[] = {"0", "1", "2", "3", "4"};
     ChoiceSetting(text, kSetVideoSrPassesBefore, "NR passes before DLSS SR", passes,
         "Only Present passes count. Choose 0 for DLSS SR first. Values above the pass count put DLSS SR last.", {}, {}, true);
-    DrawCarrierSrStatus(text, present);
+    DrawCarrierSrStatus(text, present, size);
     return;
   }
   NativeOutput12 native{};
@@ -39574,8 +39583,7 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text, reshade::api::effect_ru
   const auto capability = CurrentSizeCapability(status, output, now);
   if (requested) {
     DrawDlssSrPreset(text);
-    const auto current_size = output.last_call && !output.sr_token ? scene_feed::SrSize{} : output.size;
-    DrawSrResolution(text, capability, status.source, current_size);
+    DrawSrResolution(text, capability, status.source, output);
   }
   if (output.path && !last_rr_only && !output.last_call) {
     ui::RowLabel("Current SR path", "Present cannot lower the game's rendering resolution.", true);

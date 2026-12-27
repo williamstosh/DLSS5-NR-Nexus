@@ -159,6 +159,8 @@ inline constexpr Translation kTr[] = {
     {"Recommended uses the active quality mode. Auto keeps the game's choice. A driver override can take priority.", "“Önerilen” modeli etkin kalite moduna göre seçer. “Otomatik” oyunun seçimini korur. Sürücünün geçersiz kılma ayarı öncelikli olabilir."},
     {"Render resolution", "İşleme çözünürlüğü"},
     {"Actual render ratio", "Gerçek işleme oranı"},
+    {"Render ratio at last call", "Son çağrıdaki işleme oranı"},
+    {"The last successful DLSS SR call supplied both sizes. Its output has not been linked to this window.", "Her iki boyut da son başarılı DLSS SR çağrısından alındı. Çıktının bu pencereye ait olduğu henüz doğrulanmadı."},
     {"Saved per-mode ratios", "Modlara göre kayıtlı oranlar"},
     {"Follows the game", "Oyunu izle"},
     {"The game sets the render size. Only the current ratio is shown.", "İşleme boyutunu oyun belirler. Yalnızca geçerli oran gösterilir."},

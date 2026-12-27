@@ -159,6 +159,8 @@ inline constexpr Translation kEs[] = {
     {"Recommended uses the active quality mode. Auto keeps the game's choice. A driver override can take priority.", "«Recomendado» elige el modelo según el modo de calidad activo. «Auto» conserva la elección del juego. Los ajustes del controlador pueden tener prioridad."},
     {"Render resolution", "Resolución de renderizado"},
     {"Actual render ratio", "Escala de renderizado real"},
+    {"Render ratio at last call", "Escala de renderizado en la última llamada"},
+    {"The last successful DLSS SR call supplied both sizes. Its output has not been linked to this window.", "Ambos tamaños proceden de la última llamada correcta a DLSS SR. Aún no se ha confirmado que la salida corresponda a esta ventana."},
     {"Saved per-mode ratios", "Escalas guardadas por modo"},
     {"Follows the game", "Según el juego"},
     {"The game sets the render size. Only the current ratio is shown.", "El juego determina el tamaño de renderizado. Solo se muestra la escala actual."},

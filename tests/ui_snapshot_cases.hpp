@@ -567,7 +567,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       if (scenario.language == 1) {
         carrier_sr_fixture = {.state = video::State::ACTIVE, .input_width = 1920, .input_height = 1080,
             .output_width = 3840, .output_height = 2160, .before = 1, .accepted = 16,
-            .sr_motion = "nvof", .sr_depth = "current_or_plane", .reason = "active"};
+            .sr_motion = "nvof", .sr_depth = "current_or_plane", .reason = "active",
+            .carrier = {42, 2, 3, 16}, .accepted_ns = 500};
       }
     }
     if (updates_snapshot) {
@@ -632,11 +633,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       runtime::d3d12_present_seen = false;
       runtime::d3d12_swapchain_seen = false;
       if (!round_seven) {
-        for (const auto* setting : {&runtime::kSetUnifiedDlssSr, &runtime::kSetDlssSrMode, &runtime::kSetSceneFeed}) {
+        for (const auto* setting : {&runtime::kSetUnifiedDlssSr, &runtime::kSetDlssSrMode, &runtime::kSetSceneFeed,
+                                    &runtime::kSetDlssSrUnifiedRatio, &runtime::kSetDlssSrGlobalRatio}) {
           round_seven_restore.emplace_back(setting, setting->Get());
         }
       }
       runtime::kSetUnifiedDlssSr.Store(1.f);
+      runtime::kSetDlssSrUnifiedRatio.Store(1.f);
+      runtime::kSetDlssSrGlobalRatio.Store(0.f);
       runtime::kSetDlssSrMode.Store(scenario.language == 14 ? 6.f : 0.f);
       runtime::kSetSceneFeed.Store(1.f);
     }
@@ -719,6 +723,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT*) override { return E_NOTIMPL; }
     };
     std::optional<UnboundDxgiChain> fg_native;
+    std::unique_ptr<OutputRuntimeFixture> sr_runtime;
     std::optional<OutputRuntimeFixture> fg_runtime;
     fg_panel::Settings saved_fg_confirmation;
     decltype(runtime::independent_fg_saved.parameters) saved_fg_parameters;
@@ -1316,6 +1321,24 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     for (auto& scope : ui::fold_scopes) scope = {};
     settle();
     drain_workers();
+    std::optional<profile::UndoState> quality_undo;
+    if (scenario.doc_role == "quality") {
+      // Use the first-install switch path without saving an association to the fixture's profile library.
+      check(profile::loaded && !profile::applying && profile::pending_action == profile::Action::NONE,
+            "the profile library is ready for the Balanced example");
+      quality_undo.emplace(std::move(profile::undo));
+      profile::state = profile::data::EmptyState(profile::state.owner);
+      profile::pending_action = profile::Action::SWITCH;
+      profile::pending_index = 1;
+      profile::ExecuteAction(false);
+      settle();
+      check(profile::active == 1 && profile::SlotLabel(1) == ui::Tr("Balanced")
+                && runtime::enabled.load() && runtime::preset.load() == 2 && runtime::stack_passes.load() == 1
+                && runtime::hook_point.load() == runtime::kHookPresent && !runtime::edit_reuse_enabled.load()
+                && runtime::nr_resolution_scale.load() == profile::data::kBalancedResolutionScale
+                && runtime::kSetUnifiedDlssSr.Get() && runtime::kSetSceneFeed.Get(),
+            "the Quality guide shows the unmodified Balanced profile on a fresh synthetic game");
+    }
     if (scenario.action != "doc-default" && scenario.action != "r7-common"
         && !edit_reuse_snapshot && !synthetic_window && !updates_snapshot && !carrier_snapshot && !fg_runtime) {
       // The manager inherits the page's fold scope; keep its custom tools folded until explicitly clicked.
@@ -1696,6 +1719,25 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && runtime::profile_commit_epoch.load() == epoch + 1,
               "losing size control distinguishes the measured ratio from the saved mode without a write");
 
+        sr_resolution_output.last_call = true;
+        settle();
+        check(!items.contains(combo) && shows_temporal_text(ui::Tr("Render ratio at last call"))
+                  && shows_temporal_text(runtime::RenderRatioLabel(sr_resolution_size))
+                  && !shows_temporal_text(ui::Tr("Actual render ratio"))
+                  && !shows_temporal_text(ui::Tr("Waiting for first valid frame"))
+                  && runtime::profile_commit_epoch.load() == epoch + 1,
+              "a successful unlinked call shows both measured axes without claiming this window or enabling size control");
+        sr_resolution_output.size = {};
+        settle();
+        check(!items.contains(combo) && shows_temporal_text(ui::Tr("Render size not reported"))
+                  && !shows_temporal_text(runtime::RenderRatioLabel(sr_resolution_size)),
+              "an unreported size never reuses the previous call or implies DLAA");
+        sr_resolution_output.last_call = false;
+        settle();
+        check(!items.contains(combo) && shows_temporal_text(ui::Tr("Waiting for first valid frame"))
+                  && runtime::profile_commit_epoch.load() == epoch + 1,
+              "no current or historical call retains the original waiting state without a config write");
+        sr_resolution_output.size = sr_resolution_size;
         sr_resolution_fixture = &live;
         settle();
         click(items.at(combo));
@@ -1744,7 +1786,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         renodx::addons::dlss5::bridge::OwnedParameters input;
         input.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, width);
         input.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, height);
-        sr::ObserveEvaluation(binding, &input, NVSDK_NGX_Result_Success);
+        sr::ObserveEvaluation(binding, &input, NVSDK_NGX_Result_Success, runtime::SteadyNowNs());
       };
       binding.runtime = {.major = 310, .minor = 9, .patch = 16};
       const auto report_row = [&](const char* label, const std::string& value) {
@@ -1805,6 +1847,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && report_row("Driver report", std::string(ui::Tr("DLSS SR preset")) + " M")
                 && report_row("Driver override", std::string(ui::Tr("DLSS SR mode")) + " " + ui::Tr("Quality")),
             "a quality override neither hides the reported preset nor marks it as overridden");
+      check(runtime::CommitSrResolution(0, 0, &error) && sr::unified_ratio && per_mode.Get() == 6667.f,
+            "the final size example follows the game without deleting the tested legacy ratio");
       ++binding.token;
       binding.ngx_preset = 13;
       binding.ngx_preset_override = true;
@@ -1814,6 +1858,26 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       evaluate(2560, 1440);
       check(cache.Begin(cache.next_query_ms), "the driver feedback can refresh");
       cache.Publish({.available = true, .evaluated = scenario.language != 14, .preset_overridden = true, .preset = 13});
+      // Link only the final evaluation to this synthetic window. Earlier calls deliberately lack an output.
+      sr_runtime = std::make_unique<OutputRuntimeFixture>();
+      overlay_runtime_fixture = sr_runtime.get();
+      const auto evaluated = sr::Snapshot();
+      check(sr_runtime->output && evaluated.render_confirmed, "the final SR example has an output and an evaluated subrect");
+      {
+        renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+        const auto [entry, inserted] = runtime::present_streams.try_emplace(
+            reinterpret_cast<const void*>(sr_runtime->output.swapchain));
+        check(inserted, "the SR example owns its output stream");
+        auto& stream = entry->second;
+        stream.application_output = sr_runtime->output;
+        stream.application_sequence = 1;
+        stream.application_time_ns = evaluated.evaluated_ns;
+        stream.present_sr_activity.observation = {
+            .owner = sr_runtime->output, .configuration = runtime::configuration_generation.load(),
+            .returned_ns = evaluated.evaluated_ns,
+            .size = {evaluated.render_width, evaluated.render_height, evaluated.output_width, evaluated.output_height},
+            .source = evaluated.source, .exact_output = true, .sr_token = evaluated.token};
+      }
       fit_settings_page();
       check(shows_temporal_text(fsr
                 ? "DX12 · FSR -> DLSS SR · 2560x1440 -> 3840x2160"
@@ -4082,35 +4146,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "seed an existing game with an explicit legacy value");
       const auto legacy_writes = legacy_guide_writes.load();
       const auto route = runtime::ReadFgRouteRaw();
-      const auto quality = profile::Snapshot();
-      const auto pipeline = ImHashStr("pipeline_preset", 0, settings->ID);
-      const auto action = [&](const char* name) {
-        return items.at(ImHashStr(name, 0, ImHashStr("pipeline", 0, settings->ID)));
-      };
-      const bool folded = !(items.at(pipeline).status & ImGuiItemStatusFlags_Opened);
-      if (folded) {
-        click(items.at(pipeline));
-        fit_settings_page();
-      }
-      click(action("###restore_sources"));
+      auto expected = profile::Snapshot();
+      expected[discovery.key] = true;
+      click(items.at(scene_toggle));
       check(discovery.Get() == 1.f && runtime::TemporalGuideEstimationEnabled()
                 && runtime::ReadPresentRestoreRaw(discovery.key) == "1"
                 && runtime::ReadPresentRestoreRaw("NRPresentGuides") == "2" && legacy_guide_writes.load() == legacy_writes
-                && profile::Snapshot() == quality && runtime::ReadFgRouteRaw() == route,
-            "Restore automatic sources preserves legacy guide data, NR positions and the FG route");
-      click(action("###undo_pipeline"));
-      check(discovery.Get() == 0.f && runtime::ReadPresentRestoreRaw(discovery.key) == "0"
-                && profile::Snapshot() == quality && runtime::ReadFgRouteRaw() == route
-                && runtime::ReadPresentRestoreRaw("NRPresentGuides") == "2" && legacy_guide_writes.load() == legacy_writes,
-            "Undo restores Scene Feed without rewriting legacy guide data");
-      manager::notice.clear();
-      if (folded) click(items.at(pipeline));
+                && profile::Snapshot() == expected && runtime::ReadFgRouteRaw() == route,
+            "restoring Scene Feed changes only that profile field and preserves legacy guide data and the FG route");
       check(WritePrivateProfileStringA(runtime::kConfigSection, "NRPresentGuides", legacy ? legacy->c_str() : nullptr,
                                        ".\\ReShade.ini") != FALSE, "restore legacy data in the synthetic game");
-      fit_settings_page();
-      click(items.at(scene_toggle));
-      check(discovery.Get() == 1.f && runtime::ReadPresentRestoreRaw(discovery.key) == "1",
-            "Scene Feed can be restored from the advanced controls");
       discovery.Store(previous_source);
       check(WritePrivateProfileStringA(runtime::kConfigSection, discovery.key,
                                        saved_source ? saved_source->c_str() : nullptr, ".\\ReShade.ini") != FALSE,
@@ -4392,6 +4437,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         frame();
         check(shows_temporal_text(size_hint), "the SR size warning needs an actual size rejection");
         carrier_sr_fixture = {};
+        frame();
+      } else {
+        const auto accepted = carrier_sr_fixture;
+        --carrier_sr_fixture.carrier.display_epoch;
+        frame();
+        check(shows_temporal_text(ui::Tr("Waiting for first valid frame"))
+                  && !shows_temporal_text("1920x1080 -> 3840x2160 · NR x1 -> DLSS SR")
+                  && !shows_temporal_text(ui::Tr("DLSS SR depth and motion")),
+              "a successful base from a previous display epoch cannot supply current dimensions or guides");
+        carrier_sr_fixture = accepted;
         frame();
       }
       check((requested == 1 || requested == 2) && shows_temporal_text(ui::Tr("Pending confirmation")),
@@ -5456,27 +5511,30 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     Json regions = Json::object();
     if (scene_quality) {
       check_scene_data(settings);
-      const auto& pipeline = items.at(ImHashStr("pipeline_preset", 0, settings->ID)).rect;
-      const auto& restore = items.at(ImHashStr("###restore_sources", 0, ImHashStr("pipeline", 0, settings->ID))).rect;
-      const auto profiles = custom_slot_button(5).rect;
+      const auto manage = find("open_presets").rect;
+      const auto lite = find(ui::Tr("Lite")).rect;
+      const auto custom = custom_slot_button(5).rect;
       const auto& feed = items.at(setting_value_id(settings, runtime::kSetSceneFeed));
-      const auto mode = setting_value_id(settings, runtime::kSetDlssSrMode);
-      const auto& target = items.at(items.contains(mode) ? mode : ImHashStr(ui::Tr("Game default"), 0, mode));
+      const auto& sr = items.at(setting_value_id(settings, runtime::kSetUnifiedDlssSr));
       // Equal-width slots can end a fraction of a pixel past the integer scissor edge.
       auto visible = settings->InnerClipRect;
       visible.Expand(.5f);
-      check(pipeline.Max.y <= restore.Min.y && restore.Max.y < profiles.Min.y
-                && visible.Contains(restore) && visible.Contains(profiles),
-            "game preset actions and NR profiles coexist on the expanded quality page");
+      check(manage.Max.y <= lite.Min.y && lite.Max.y <= custom.Min.y
+                && visible.Contains(manage) && visible.Contains(lite) && visible.Contains(custom),
+            "official and custom slots share one visible profile selector");
       check(runtime::Dx11NativeRoute() && runtime::D3D11OnlySession() && !feed.disabled
                 && runtime::kSetSceneFeed.Get() == 1.f && visible.Contains(feed.rect),
             "Scene Feed is visible and enabled in the DX11 Quality menu");
-      check(!target.disabled && visible.Contains(target.rect)
-                && runtime::kSetDlssSrMode.Get() == (scenario.language == 14 ? 6.f : 0.f),
-            "The production SR target is visible for both follow-game and DLAA requests");
-      regions["game_preset"] = {settings->InnerRect.Min.x, pipeline.Min.y, settings->InnerRect.Max.x, profiles.Max.y};
-      regions["scene_controls"] = {settings->InnerRect.Min.x, (std::min)(target.rect.Min.y, feed.rect.Min.y),
-                                   settings->InnerRect.Max.x, (std::max)(target.rect.Max.y, feed.rect.Max.y)};
+      const bool manual = scenario.language == 14;
+      check(!sr.disabled && visible.Contains(sr.rect) && shows_temporal_text(ui::Tr("Actual render ratio"))
+                && !items.contains(setting_value_id(settings, runtime::kSetDlssSrMode))
+                && shows_temporal_text(ui::Tr("Manual override")) == manual
+                && (!manual || shows_temporal_text(ui::Tr("Native AA / DLAA")))
+                && runtime::kSetDlssSrMode.Get() == (manual ? 6.f : 0.f),
+            "without size control the ratio is read-only and a saved DLAA request is shown separately");
+      regions["game_preset"] = {settings->InnerRect.Min.x, manage.Min.y, settings->InnerRect.Max.x, custom.Max.y};
+      regions["scene_controls"] = {settings->InnerRect.Min.x, (std::min)(sr.rect.Min.y, feed.rect.Min.y),
+                                   settings->InnerRect.Max.x, (std::max)(sr.rect.Max.y, feed.rect.Max.y)};
     }
     if (hans_advanced) {
       const auto label = std::ranges::find_if(rendered_text, [&](const auto& text) {
@@ -5500,6 +5558,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "the HDR switch and current output fit the visible area");
       regions["sdr_hdr"] = {first->rect.Min.x, first->rect.Min.y - font_size * .4f,
                             settings->InnerRect.Max.x, last->rect.Max.y + font_size * .3f};
+    }
+    if (sr_snapshot) {
+      check(shows_temporal_text(ui::Tr("Current SR path")) && shows_temporal_text(ui::Tr("Actual render ratio"))
+                && shows_temporal_text("66.67% x 66.67%") && !shows_temporal_text(ui::Tr("Waiting for first valid frame")),
+            "the captured ratio and the final successful SR call belong to the same window");
     }
     if (sr_snapshot || video_sr_snapshot) {
       const auto heading = std::ranges::find_if(rendered_text, [&](const auto& text) {
@@ -6231,6 +6294,19 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     hud_fixture = false;
     independent_hud_fixture = false;
     overlay_runtime_fixture = nullptr;
+    if (sr_runtime) {
+      renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
+      runtime::present_streams.erase(reinterpret_cast<const void*>(sr_runtime->output.swapchain));
+    }
+    if (quality_undo) {
+      profile::active = -1;
+      std::string error;
+      check(profile::undo.edits.empty() || manager::Undo(&error, &profile::undo.edits), "restore pre-Balanced settings after the guide capture");
+      settle();
+      profile::undo = std::move(*quality_undo);
+      profile::state = profile_state_before;
+      profile::observed_snapshot = profile::Snapshot();
+    }
     if (amd_flow_snapshot) {
       std::unique_lock lock(temporal_client::modules.mutex);
       temporal_client::modules.current = std::move(saved_amd_flow_module);
