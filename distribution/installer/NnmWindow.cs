@@ -112,7 +112,7 @@ namespace NexusSetup
         }
         Button Btn(string title,string id,Action click,bool primary=false)
         {
-            var b=new Button{Content=T(title),Name=id,Padding=new Thickness(12,8,12,8),Margin=new Thickness(0,3,6,3),MinHeight=36,
+            var b=new Button{Content=T(title),Name=id,Padding=new Thickness(12,4,12,4),Margin=new Thickness(0,2,6,2),MinHeight=primary?34:30,VerticalAlignment=VerticalAlignment.Center,
                 Foreground=primary?WindowBg:Text,Background=primary?Accent:Surface,BorderBrush=primary?Accent:BorderBrushColor,
                 FontWeight=primary?FontWeights.SemiBold:FontWeights.Normal,Cursor=Cursors.Hand};
             AutomationProperties.SetName(b,T(title)); b.Template=ButtonTemplate();
@@ -141,7 +141,7 @@ namespace NexusSetup
         static void Col(Grid g,UIElement e,int c){Grid.SetColumn(e,c);g.Children.Add(e);}
         ComboBox Combo(IEnumerable<string> items,string name)
         {
-            var box=new ComboBox{Name=name,MinHeight=34,Margin=new Thickness(3),Padding=new Thickness(8,3,8,3),Background=Surface,Foreground=Text,BorderBrush=BorderBrushColor,ItemsSource=items.ToArray()}; box.ItemContainerStyle=ComboItemStyle();box.Template=ComboTemplate();
+            var box=new ComboBox{Name=name,MinHeight=30,Margin=new Thickness(3,2,3,2),Padding=new Thickness(8,2,8,2),VerticalAlignment=VerticalAlignment.Center,Background=Surface,Foreground=Text,BorderBrush=BorderBrushColor,ItemsSource=items.ToArray()}; box.ItemContainerStyle=ComboItemStyle();box.Template=ComboTemplate();
             AutomationProperties.SetName(box,name);WindowChrome.SetIsHitTestVisibleInChrome(box,true);return box;
         }
         Style ComboItemStyle()
@@ -159,7 +159,7 @@ namespace NexusSetup
             toggle.SetBinding(System.Windows.Controls.Primitives.ToggleButton.IsCheckedProperty,new System.Windows.Data.Binding("IsDropDownOpen"){RelativeSource=System.Windows.Data.RelativeSource.TemplatedParent,Mode=System.Windows.Data.BindingMode.TwoWay});
             var toggleTemplate=new ControlTemplate(typeof(System.Windows.Controls.Primitives.ToggleButton));
             var border=new FrameworkElementFactory(typeof(Border));border.SetValue(Border.BackgroundProperty,Surface);border.SetValue(Border.BorderBrushProperty,BorderBrushColor);border.SetValue(Border.BorderThicknessProperty,new Thickness(1));border.SetValue(Border.CornerRadiusProperty,new CornerRadius(4));
-            var presenter=new FrameworkElementFactory(typeof(ContentPresenter));presenter.SetValue(ContentPresenter.MarginProperty,new Thickness(7,3,17,3));presenter.SetValue(ContentPresenter.VerticalAlignmentProperty,VerticalAlignment.Center);
+            var presenter=new FrameworkElementFactory(typeof(ContentPresenter));presenter.SetValue(ContentPresenter.MarginProperty,new Thickness(7,2,17,2));presenter.SetValue(ContentPresenter.VerticalAlignmentProperty,VerticalAlignment.Center);
             border.AppendChild(presenter);toggleTemplate.VisualTree=border;toggle.SetValue(Control.TemplateProperty,toggleTemplate);
             toggle.SetBinding(ContentControl.ContentProperty,new System.Windows.Data.Binding("SelectionBoxItem"){RelativeSource=System.Windows.Data.RelativeSource.TemplatedParent});grid.AppendChild(toggle);
             var glyph=new FrameworkElementFactory(typeof(TextBlock));glyph.SetValue(TextBlock.TextProperty,"⌄");glyph.SetValue(TextBlock.ForegroundProperty,Muted);glyph.SetValue(FrameworkElement.HorizontalAlignmentProperty,HorizontalAlignment.Right);glyph.SetValue(FrameworkElement.VerticalAlignmentProperty,VerticalAlignment.Center);glyph.SetValue(FrameworkElement.MarginProperty,new Thickness(0,0,6,0));glyph.SetValue(UIElement.IsHitTestVisibleProperty,false);grid.AppendChild(glyph);
@@ -182,7 +182,7 @@ namespace NexusSetup
             var title=new Grid{Background=Panel};title.ColumnDefinitions.Add(new ColumnDefinition());title.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});Row(layout,title,0);
             var brand=Stack(true);brand.Margin=new Thickness(17,0,0,0);brand.VerticalAlignment=VerticalAlignment.Center;brand.Children.Add(Logo());
             var name=Label("NR Nexus Manager",20);name.Margin=new Thickness(10,0,0,0);name.FontWeight=FontWeights.SemiBold;brand.Children.Add(name);Col(title,brand,0);
-            var windowControls=Stack(true);var minimize=Btn("–","MinimizeWindow",()=>WindowState=WindowState.Minimized);AutomationProperties.SetName(minimize,"Minimize");windowControls.Children.Add(minimize);
+            var windowControls=Stack(true);windowControls.VerticalAlignment=VerticalAlignment.Center;var minimize=Btn("–","MinimizeWindow",()=>WindowState=WindowState.Minimized);AutomationProperties.SetName(minimize,"Minimize");windowControls.Children.Add(minimize);
             windowControls.Children.Add(Btn("□","MaximizeWindow",()=>WindowState=WindowState==WindowState.Maximized?WindowState.Normal:WindowState.Maximized));
             windowControls.Children.Add(Btn("×","CloseWindow",()=>Close()));Col(title,windowControls,1);
             hero=new Grid{Background=Paint("#18232B")};hero.ColumnDefinitions.Add(new ColumnDefinition());hero.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(375)});
@@ -202,7 +202,7 @@ namespace NexusSetup
             var scroll=new ScrollViewer{Content=components,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};Row(card,scroll,1);
             controls=Stack();progress=new ProgressBar{Height=5,Visibility=Visibility.Collapsed,Foreground=Accent,Margin=new Thickness(0,4,0,2)};
             downloadLabel=Label(T("Download size")+": "+T("Unknown"),13,Muted);controls.Children.Add(downloadLabel);controls.Children.Add(progress);
-            action=Btn("Install","InstallNexus",async()=>await Primary(),true);action.FontSize=19;action.MinHeight=48;action.IsEnabled=false;controls.Children.Add(action);
+            action=Btn("Install","InstallNexus",async()=>await Primary(),true);action.FontSize=19;action.MinHeight=40;action.IsEnabled=false;controls.Children.Add(action);
             var small=new WrapPanel();configure=Btn("Settings and presets","GameSettings",async()=>await OpenSettings());
             advanced=Btn("Advanced","AdvancedRoute",()=>Advanced());remove=Btn("Uninstall","UninstallNexus",async()=>await Operate("Uninstall"));cancelButton=Btn("Cancel","CancelOperation",()=>{if(cancel!=null)cancel.Cancel();});
             configure.IsEnabled=advanced.IsEnabled=remove.IsEnabled=false;cancelButton.Visibility=Visibility.Collapsed;
@@ -211,7 +211,7 @@ namespace NexusSetup
             var library=new Grid{Background=WindowBg};library.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});library.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});library.RowDefinitions.Add(new RowDefinition());Row(layout,library,2);
             var bar=new Grid{Margin=new Thickness(24,8,24,7)};bar.ColumnDefinitions.Add(new ColumnDefinition());bar.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});Row(library,bar,0);
             var my=Label(T("My games"),22);my.FontWeight=FontWeights.SemiBold;Col(bar,my,0);
-            var tools=Stack(true);tools.VerticalAlignment=VerticalAlignment.Center;search=new TextBox{Name="GameSearch",Text=query,Width=180,MinHeight=32,Padding=new Thickness(7,4,7,4),Background=Surface,Foreground=Text,CaretBrush=Text,BorderBrush=BorderBrushColor,Margin=new Thickness(3),ToolTip=T("Search games")};
+            var tools=Stack(true);tools.VerticalAlignment=VerticalAlignment.Center;search=new TextBox{Name="GameSearch",Text=query,Width=180,MinHeight=30,Padding=new Thickness(7,3,7,3),VerticalAlignment=VerticalAlignment.Center,Background=Surface,Foreground=Text,CaretBrush=Text,BorderBrush=BorderBrushColor,Margin=new Thickness(3,2,3,2),ToolTip=T("Search games")};
             AutomationProperties.SetName(search,T("Search games"));search.TextChanged+=(s,e)=>{query=search.Text;page=0;RenderWall();};
             filter=Combo(new[]{T("All games"),T("Installed"),T("Update available"),T("Needs attention")},"FilterGames");filter.SelectedIndex=filterIndex;
             filter.SelectionChanged+=(s,e)=>{filterIndex=filter.SelectedIndex;page=0;RenderWall();};tools.Children.Add(search);tools.Children.Add(filter);
@@ -223,7 +223,7 @@ namespace NexusSetup
             wall=Stack(true);wall.HorizontalAlignment=HorizontalAlignment.Center;var wallScroll=new ScrollViewer{Content=wall,HorizontalContentAlignment=HorizontalAlignment.Center,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled};Col(wallGrid,wallScroll,1);Row(library,wallGrid,2);
             var footer=new Grid{Background=Panel};footer.ColumnDefinitions.Add(new ColumnDefinition());footer.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
             activity=Label(T("Ready"),13,Muted);activity.Margin=new Thickness(18,0,8,0);Col(footer,activity,0);
-            var options=Stack(true);languages=Combo(NnmLanguage.Names,"ManagerLanguage");languages.SelectedIndex=Array.IndexOf(NnmLanguage.Codes,lang.Code);
+            var options=Stack(true);options.VerticalAlignment=VerticalAlignment.Center;languages=Combo(NnmLanguage.Names,"ManagerLanguage");languages.SelectedIndex=Array.IndexOf(NnmLanguage.Codes,lang.Code);
             languages.SelectionChanged+=(s,e)=>{if(languages.SelectedIndex>=0&&!busy){lang.Set(NnmLanguage.Codes[languages.SelectedIndex]);File.WriteAllText(Path.Combine(stateRoot,"language.txt"),lang.Code);var oldImage=heroImage.Source;var oldChoices=renderer.ItemsSource;var oldSelected=renderer.SelectedItem;Build();RenderWall();heroImage.Source=oldImage;renderer.ItemsSource=oldChoices;renderer.SelectedItem=oldSelected;renderer.Visibility=renderer.Items.Count>1?Visibility.Visible:Visibility.Collapsed;ShowSelection();}};
             options.Children.Add(languages);options.Children.Add(Btn("Settings","ManagerSettings",ManagerSettings));feedback=Btn("Feedback","Feedback",ShowFeedback);options.Children.Add(feedback);Col(footer,options,1);Row(layout,footer,3); layout.SizeChanged+=(s,e)=>ResizeLibrary(e.NewSize.Width,e.NewSize.Height);
         }
@@ -412,7 +412,7 @@ namespace NexusSetup
             var dlg=Dialog(T("Advanced"),520,500);var panel=Stack();panel.Margin=new Thickness(18);dlg.Content=panel;
             panel.Children.Add(Label(T("Choose renderer"),16));var api=Combo(new[]{"Auto","D3D9","D3D10","D3D11","D3D12","OpenGL","Vulkan"},"ApiChoice");api.SelectedItem=apiChoice;panel.Children.Add(api);
             panel.Children.Add(Label(T("Components"),16));var routes=Combo(new[]{"Auto","dgvoodoo-dx11","dgvoodoo-dx12","dgvoodoo-glide-dx11","dgvoodoo-glide-dx12","d3d8to9","dxvk-dx8","dgvoodoo-dx9-dx11","dgvoodoo-dx9-dx12"},"RouteChoice");routes.SelectedItem=routeChoice??"Auto";panel.Children.Add(routes);
-            panel.Children.Add(Label(T("Version"),16));var version=new TextBox{Text=versionChoice??"",Margin=new Thickness(3),MinHeight=32};panel.Children.Add(version);
+            panel.Children.Add(Label(T("Version"),16));var version=new TextBox{Text=versionChoice??"",Margin=new Thickness(3),MinHeight=30};panel.Children.Add(version);
             panel.Children.Add(Btn("Confirm","ConfirmAdvanced",async()=>{apiChoice=(string)api.SelectedItem??"Auto";routeChoice=(string)routes.SelectedItem;routeChoice=routeChoice=="Auto"?null:routeChoice;if(routeChoice!=null)apiChoice="Auto";versionChoice=String.IsNullOrWhiteSpace(version.Text)?null:version.Text.Trim();dlg.Close();await RefreshPlan(true);},true));
             dlg.ShowDialog();
         }

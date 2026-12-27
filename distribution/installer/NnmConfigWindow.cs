@@ -94,7 +94,7 @@ namespace NexusSetup
             var slotBar=new WrapPanel();
             var slotChoice=Combo(new[]{T("Custom")+" 1",T("Custom")+" 2",T("Custom")+" 3"},"CustomSlotChoice");
             slotChoice.SelectedIndex=0;slotChoice.IsEnabled=!doc.IsDraft&&!doc.Running;slotBar.Children.Add(slotChoice);
-            var slotName=new TextBox{Margin=new Thickness(3),MinWidth=150,MinHeight=32,Background=Surface,Foreground=Text,CaretBrush=Text,BorderBrush=BorderBrushColor};
+            var slotName=new TextBox{Margin=new Thickness(3,2,3,2),MinWidth=150,MinHeight=30,VerticalAlignment=VerticalAlignment.Center,Background=Surface,Foreground=Text,CaretBrush=Text,BorderBrush=BorderBrushColor};
             AutomationName(slotName,"CustomSlotName");slotBar.Children.Add(slotName);
             Func<string> slotId=()=> "custom_slot_"+(slotChoice.SelectedIndex+1);
             Action refreshSlot=()=>{var current=doc.Presets.FirstOrDefault(x=>x.Id==slotId());slotName.Text=current==null?"":current.Label;};
