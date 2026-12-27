@@ -16,6 +16,8 @@ namespace NexusSetup
         public string Key, Label, Group, Kind, Owner, Value, Default, Availability, Scope;
         public int Stage;
         public double? Minimum, Maximum;
+        public double? MinimumNonzero;
+        public List<double> Allowed = new List<double>();
         public Dictionary<string,string> Choices = new Dictionary<string,string>();
     }
     public sealed class NnmConfigPreset
@@ -34,8 +36,8 @@ namespace NexusSetup
     }
     public sealed class NnmConfigDocument
     {
-        public string GameExe, Version, NativeIni, SourceIni, CarrierIni, Reason;
-        public bool IsDraft, Running;
+        public string GameExe, Version, NativeIni, SourceIni, CarrierIni, Reason, PipelineStatus;
+        public bool IsDraft, Running, RecoveryRequired;
         public List<NnmConfigField> Fields = new List<NnmConfigField>();
         public List<NnmConfigPreset> Presets = new List<NnmConfigPreset>();
         internal IDictionary<string,object> Contract;
@@ -186,6 +188,9 @@ namespace NexusSetup
                 var f=Obj(entry);
                 var field=new NnmConfigField{Key=Str(Get(f,"key")),Label=Str(Get(f,"label")),Group=Str(Get(f,"group")),Kind=Str(Get(f,"kind")),Owner=Str(Get(f,"owner")),Scope=Str(Get(f,"scope")),Stage=Convert.ToInt32(Get(f,"stage"),Inv),Minimum=Num(Get(f,"min")),Maximum=Num(Get(f,"max"))};
                 field.Default=ValueString(Get(f,"default"),field.Kind);
+                field.MinimumNonzero=Num(Get(f,"minNonzero"));
+                var allowed=Get(f,"allowed") as System.Collections.IEnumerable;
+                if(allowed!=null)foreach(var item in allowed)field.Allowed.Add(Convert.ToDouble(item,Inv));
                 var choices=Obj(Get(f,"choices"));if(choices!=null)foreach(var choice in choices)field.Choices[choice.Key]=Str(choice.Value);
                 field.Availability=field.Kind=="unknown"?"RuntimeOnly":"Available";
                 if(!d.IsDraft&&field.Owner=="source"&&d.SourceIni==null)field.Availability="NotApplicable";
@@ -206,8 +211,18 @@ namespace NexusSetup
                 d.Fields.Add(field);
             }
             d.Running=running||IsRunning(d);
+            d.RecoveryRequired=File.Exists(JournalPath(d));
+            if(d.RecoveryRequired)d.Reason="A configuration save was interrupted. Recover the changed configuration before editing.";
             if(d.IsDraft)ReadDraft(d);
             else ReadProfile(d,docs);
+            if(Object.Equals(Get(d.Contract,"pipelineRequest"),true)) {
+                var pipelineIni=d.CarrierIni??d.NativeIni;
+                var request=pipelineIni!=null&&docs.ContainsKey(pipelineIni)?docs[pipelineIni].Read(RuntimeSection,"NNMPipelinePresetRequest"):null;
+                var receipt=pipelineIni!=null&&docs.ContainsKey(pipelineIni)?docs[pipelineIni].Read(RuntimeSection,"NNMPipelinePresetResult"):null;
+                if(request!=null&&request.Length>33)d.PipelineStatus=receipt!=null&&receipt.StartsWith(request.Substring(0,33),StringComparison.Ordinal)?receipt.Substring(33):"pending";
+                foreach(var spec in new[]{new[]{"pipeline_low_latency","Low latency"},new[]{"pipeline_balanced","Balanced"},new[]{"pipeline_smooth","Smoother motion"},new[]{"restore_sources","Restore automatic sources"}})
+                    d.Presets.Add(new NnmConfigPreset{Id=spec[0],Label=spec[1],Kind="pipeline",Available=true});
+            }
             var presets=Obj(Get(d.Contract,"presets"));
             if(presets!=null)foreach(var id in new[]{"official_lite","official_balanced","official_max"})
                 if(presets.ContainsKey(id))d.Presets.Add(new NnmConfigPreset{Id=id,Kind="quality",Label=id=="official_lite"?"NR Lite":id=="official_balanced"?"NR Balanced":"NR Max",Available=true});
@@ -219,6 +234,7 @@ namespace NexusSetup
             return d;
         }
         string DraftPath(NnmConfigDocument d){return Path.Combine(stateRoot,"config-drafts",Hash(Encoding.Unicode.GetBytes(d.GameExe.ToLowerInvariant()))+".json");}
+        string JournalPath(NnmConfigDocument d){return Path.Combine(stateRoot,"config-pending",Hash(Encoding.Unicode.GetBytes(d.GameExe.ToLowerInvariant()))+".json");}
         void ReadDraft(NnmConfigDocument d)
         {
             var path=DraftPath(d);if(!File.Exists(path))return;
@@ -315,6 +331,15 @@ namespace NexusSetup
 
         public Dictionary<string,string> PresetValues(NnmConfigDocument d,string id)
         {
+            if(id.StartsWith("pipeline_",StringComparison.Ordinal)){
+                if(!Object.Equals(Get(d.Contract,"pipelineRequest"),true))throw new InvalidOperationException("This installed version does not support offline pipeline requests.");
+                var goal=id.Substring(9);if(!new[]{"low_latency","balanced","smooth"}.Contains(goal))throw new InvalidOperationException("Unknown pipeline goal.");
+                return new Dictionary<string,string>{{"NNMPipelinePresetRequest",Guid.NewGuid().ToString("N")+":"+goal}};
+            }
+            if(id=="restore_sources"){
+                var sources=Obj(Get(d.Contract,"automaticSources"));if(sources==null)throw new InvalidOperationException("Automatic source settings are unavailable in this release.");
+                return sources.ToDictionary(x=>x.Key,x=>ValueString(x.Value,d.Fields.First(f=>f.Key==x.Key).Kind));
+            }
             var presets=Obj(Get(d.Contract,"presets"));
             var values=Obj(Get(presets,id));
             var result=new Dictionary<string,string>(StringComparer.Ordinal);
@@ -355,10 +380,18 @@ namespace NexusSetup
                 return raw;
             }
             if(f.Kind=="string"){
+                if(f.Key=="NNMPipelinePresetRequest"&&!Regex.IsMatch(raw,"^[a-f0-9]{32}:(low_latency|balanced|smooth)$"))throw new InvalidDataException("Invalid pipeline preset request.");
                 if(raw.IndexOfAny(new[]{'\r','\n','\0'})>=0||raw.Length>256)throw new InvalidDataException("Invalid text: "+f.Key);return raw;
             }
             double value;
             if(!Double.TryParse(raw,NumberStyles.Float,Inv,out value)||Double.IsNaN(value)||Double.IsInfinity(value)||(f.Minimum.HasValue&&value<f.Minimum)||(f.Maximum.HasValue&&value>f.Maximum)||(f.Kind=="integer"&&Math.Floor(value)!=value))throw new InvalidDataException("Invalid range or type: "+f.Key);
+            if(f.MinimumNonzero.HasValue&&value!=0&&value<f.MinimumNonzero)throw new InvalidDataException("Invalid nonzero range: "+f.Key);
+            if(f.Allowed.Count>0&&!f.Allowed.Contains(value))throw new InvalidDataException("Unsupported value: "+f.Key);
+            if(f.Group=="Hotkeys"&&value!=0){
+                var binding=(int)value;var vk=binding&255;var modifiers=binding&~255;
+                bool modifier=vk==0x10||vk==0x11||vk==0x12||vk==0x5b||vk==0x5c||(vk>=0xa0&&vk<=0xa5);
+                if(!((vk>=8&&vk<=254&&!modifier&&(modifiers&~0x700)==0)||(modifier&&modifiers==0)))throw new InvalidDataException("Invalid key binding: "+f.Key);
+            }
             if(f.Key=="NRHdrPeakNits"&&value!=0&&(value<400||value>4000))throw new InvalidDataException("Peak brightness must be automatic or 400–4000 nits.");
             return f.Kind=="integer"?value.ToString("0",Inv):value.ToString("G",Inv);
         }
@@ -370,6 +403,7 @@ namespace NexusSetup
         public NnmConfigResult Save(NnmConfigDocument d,IDictionary<string,string> changes,bool preferEdits=false)
         {
             try {
+                if(File.Exists(JournalPath(d)))return new NnmConfigResult{Status="RecoveryRequired",Reason="Recover the interrupted configuration save first."};
                 var validated=new Dictionary<string,string>(StringComparer.Ordinal);
                 foreach(var pair in changes){var f=d.Fields.FirstOrDefault(x=>x.Key==pair.Key);if(f==null)throw new InvalidDataException("Unknown configuration field: "+pair.Key); validated[pair.Key]=Validate(f,pair.Value);}
                 if(d.IsDraft||d.Running||IsRunning(d))
@@ -413,6 +447,19 @@ namespace NexusSetup
                 return result;
             }catch(Exception ex){return new NnmConfigResult{Status="Error",Reason=ex.Message};}
         }
+        public Dictionary<string,string> PreviewDraft(NnmConfigDocument d)
+        {
+            var path=DraftPath(d);if(!File.Exists(path))return new Dictionary<string,string>();
+            var doc=Obj(Json().DeserializeObject(File.ReadAllText(path,Encoding.UTF8)));
+            if(Str(Get(doc,"version"))!=d.Version||Str(Get(doc,"exe"))!=d.GameExe)throw new InvalidOperationException("Pending configuration belongs to a different installed version.");
+            var result=new Dictionary<string,string>();
+            foreach(var pair in Obj(Get(doc,"changes"))??new Dictionary<string,object>()){
+                var field=d.Fields.FirstOrDefault(f=>f.Key==pair.Key);
+                if(field==null)throw new InvalidOperationException("Pending field is not available: "+pair.Key);
+                result[pair.Key]=Validate(field,Str(pair.Value));
+            }
+            return result;
+        }
         NnmConfigResult SaveInstalled(NnmConfigDocument d,Dictionary<string,string> changes,bool preferEdits)
         {
             if(d.Contract==null)throw new InvalidOperationException("No verified version contract.");
@@ -424,6 +471,8 @@ namespace NexusSetup
                 if(path==null)throw new InvalidOperationException("No verified configuration owner: "+f.Key);
                 if(!docs.ContainsKey(path))docs[path]=new NnmIni(path);
                 var ini=docs[path];var current=ini.Read(OwnerSection(f),OwnerKey(f));string before;d.Baseline.TryGetValue(f.Key,out before);
+                int configVersion;var savedVersion=ini.Read(RuntimeSection,"ConfigVersion");
+                if(savedVersion!=null&&(!Int32.TryParse(savedVersion,out configVersion)||configVersion>Convert.ToInt32(Get(d.Contract,"configVersion"),Inv)))throw new InvalidOperationException("The game configuration now belongs to a newer or invalid schema; reload before saving.");
                 if(!preferEdits&&!Equal(before,current)&&!Equal(current,pair.Value))conflicts.Add(new NnmConfigConflict{Key=f.Key,Baseline=before,Current=current,Proposed=pair.Value});
             }
             if(conflicts.Count>0)return new NnmConfigResult{Status="Conflict",Reason="Game configuration changed. Review the conflicting settings.",Conflicts=conflicts};
@@ -437,17 +486,30 @@ namespace NexusSetup
             }
             var written=new List<Tuple<string,byte[],string>>();
             var staged=new List<Tuple<string,byte[],string>>();FileStream profileLock=null;
+            string journal=JournalPath(d);bool journalCreated=false;
             try{
                 PrepareProfile(d,docs,staged,out profileLock);
                 foreach(var ini in docs.Values){
                     var after=ini.Bytes();if(ini.Hash==Hash(after))continue;
                     staged.Add(Tuple.Create(ini.Path,after,ini.Hash));
                 }
+                if(staged.Count>0){
+                    var entries=new List<object>();
+                    foreach(var item in staged){
+                        var prior=File.Exists(item.Item1)?File.ReadAllBytes(item.Item1):null;
+                        if((prior==null?null:Hash(prior))!=item.Item3)throw new IOException("Configuration changed before transaction preparation; reload.");
+                        entries.Add(new Dictionary<string,object>{{"path",item.Item1},{"beforeHash",item.Item3},{"before",prior==null?null:Convert.ToBase64String(prior)},{"afterHash",Hash(item.Item2)}});
+                    }
+                    Directory.CreateDirectory(Path.GetDirectoryName(journal));
+                    var record=new Dictionary<string,object>{{"format","nr-nexus-nnm-config-transaction"},{"exe",d.GameExe},{"version",d.Version},{"entries",entries}};
+                    WriteAtomic(journal,new UTF8Encoding(false).GetBytes(Json().Serialize(record)),null);journalCreated=true;
+                }
                 foreach(var item in staged){
                     var prior=File.Exists(item.Item1)?File.ReadAllBytes(item.Item1):null;
                     WriteAtomic(item.Item1,item.Item2,item.Item3);
                     written.Add(Tuple.Create(item.Item1,prior,Hash(item.Item2)));
                 }
+                if(journalCreated)File.Delete(journal);
             }catch(Exception ex){
                 var failure=new List<string>();
                 foreach(var x in written.AsEnumerable().Reverse()){
@@ -458,10 +520,46 @@ namespace NexusSetup
                     }catch(Exception re){failure.Add(re.Message);}
                 }
                 if(failure.Count>0)throw new IOException(ex.Message+"; rollback requires attention: "+String.Join("; ",failure));
+                if(journalCreated&&File.Exists(journal))File.Delete(journal);
                 throw;
             }finally{if(profileLock!=null)profileLock.Dispose();}
             foreach(var pair in changes){d.Baseline[pair.Key]=pair.Value;d.Fields.First(x=>x.Key==pair.Key).Value=pair.Value;}
+            if(changes.ContainsKey("NNMPipelinePresetRequest"))d.PipelineStatus="pending";
+            if(!String.IsNullOrEmpty(d.RequestedPreset)){d.RequestedPreset=null;ReadProfile(d,docs);}
             return new NnmConfigResult{Status="Saved",Reason="Saved. Settings are read at the next game launch."};
+        }
+        public NnmConfigResult RecoverConfiguration(NnmConfigDocument d)
+        {
+            var path=JournalPath(d);
+            if(!File.Exists(path))return new NnmConfigResult{Status="Ready",Reason="No interrupted configuration save."};
+            if(d.Running||IsRunning(d))return new NnmConfigResult{Status="Pending",Reason="Wait for the game to exit before recovery."};
+            try{
+                var record=Obj(Json().DeserializeObject(File.ReadAllText(path,Encoding.UTF8)));
+                if(Str(Get(record,"format"))!="nr-nexus-nnm-config-transaction"||Str(Get(record,"exe"))!=d.GameExe||Str(Get(record,"version"))!=d.Version)throw new InvalidDataException("Interrupted configuration does not match the selected game and version.");
+                var entries=(Get(record,"entries") as System.Collections.IEnumerable).Cast<object>().Select(Obj).ToList();
+                var permitted=new[]{d.NativeIni,d.SourceIni,d.CarrierIni}.Where(x=>x!=null).ToList();
+                var unique=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach(var e in entries){
+                    var target=Path.GetFullPath(Str(Get(e,"path")));
+                    if(!unique.Add(target))throw new InvalidDataException("Duplicate configuration recovery destination.");
+                    bool direct=permitted.Contains(target,StringComparer.OrdinalIgnoreCase);
+                    var rel=target.StartsWith(profileRoot.TrimEnd(Path.DirectorySeparatorChar)+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase)?target.Substring(profileRoot.TrimEnd(Path.DirectorySeparatorChar).Length+1):"";
+                    if(!direct&&!Regex.IsMatch(rel,@"^[a-f0-9]{32}\\slots\.json(?:\.resource-strategy\.json)?$",RegexOptions.IgnoreCase))throw new InvalidDataException("Interrupted configuration contains an unexpected destination.");
+                    var current=File.Exists(target)?Hash(File.ReadAllBytes(target)):null;
+                    if(current!=Str(Get(e,"beforeHash"))&&current!=Str(Get(e,"afterHash")))throw new IOException("Configuration was edited after the interruption. No recovery files were changed.");
+                    var backup=Str(Get(e,"before"));
+                    if((backup==null?null:Hash(Convert.FromBase64String(backup)))!=Str(Get(e,"beforeHash")))throw new InvalidDataException("Configuration recovery backup does not match its receipt.");
+                }
+                foreach(var e in entries.AsEnumerable().Reverse()){
+                    var target=Path.GetFullPath(Str(Get(e,"path")));var current=File.Exists(target)?Hash(File.ReadAllBytes(target)):null;
+                    var beforeHash=Str(Get(e,"beforeHash"));if(current==beforeHash)continue;
+                    var encoded=Str(Get(e,"before"));
+                    if(encoded==null)File.Delete(target);
+                    else {var bytes=Convert.FromBase64String(encoded);if(Hash(bytes)!=beforeHash)throw new InvalidDataException("Configuration recovery backup does not match its receipt.");WriteAtomic(target,bytes,current);}
+                }
+                File.Delete(path);d.RecoveryRequired=false;
+                return new NnmConfigResult{Status="Restored",Reason="Interrupted configuration save recovered. Reopen settings."};
+            }catch(Exception ex){return new NnmConfigResult{Status="Error",Reason=ex.Message};}
         }
         static void WriteAtomic(string path,byte[] bytes,string before)
         {
@@ -476,7 +574,7 @@ namespace NexusSetup
         }
         static bool Scope(NnmConfigField f,string scope,int passes)
         {
-            return scope=="full"||f.Scope=="quality"||scope=="quality-multipass"&&f.Scope=="multipass"&&f.Stage<=passes;
+            return f.Scope!="internal"&&(scope=="full"||f.Scope=="quality"||scope=="quality-multipass"&&f.Scope=="multipass"&&f.Stage<=passes);
         }
         public Dictionary<string,string> ImportPreset(NnmConfigDocument d,string path)
         {

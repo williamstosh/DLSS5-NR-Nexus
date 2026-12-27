@@ -19,4 +19,3 @@ try{
     if($LASTEXITCODE -ne 0){throw "Config tests failed. $target"}
     Write-Host "Evidence: $target"
 }finally{$env:TEMP=$old[0];$env:TMP=$old[1];$env:TMPDIR=$old[2]}
-

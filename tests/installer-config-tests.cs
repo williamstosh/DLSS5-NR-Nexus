@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Web.Script.Serialization;
 using NexusSetup;
 class NnmConfigHarness {
  static int count=0;
@@ -62,7 +63,17 @@ class NnmConfigHarness {
     Check(svc.Save(fresh,imported).Status=="Saved","imported known values save");
     var outFile=Path.Combine(root,"export.nrnexus.json");svc.ExportPreset(fresh,outFile,"quality");Check(File.ReadAllText(outFile).Contains("UnknownFuture"),"preserve unknown preset field");
     Check(File.ReadAllText(outFile).Contains("NRIntensity"),"preset scope export");
+    var previewDraft=svc.PreviewDraft(svc.Open(bexe,"2.3.0",null,src,carrier));Check(previewDraft.Count==0,"applied draft removed");
+    var pre=File.ReadAllBytes(carrier);var after=Encoding.UTF8.GetBytes(File.ReadAllText(carrier)+"\nInterrupted=1\n");File.WriteAllBytes(carrier,after);
+    var pending=Path.Combine(state,"config-pending",NnmConfigService.Hash(Encoding.Unicode.GetBytes(bexe.ToLowerInvariant()))+".json");Directory.CreateDirectory(Path.GetDirectoryName(pending));
+    var record=new Dictionary<string,object>{{"format","nr-nexus-nnm-config-transaction"},{"exe",bexe},{"version","2.3.0"},{"entries",new[]{new Dictionary<string,object>{{"path",carrier},{"beforeHash",NnmConfigService.Hash(pre)},{"before",Convert.ToBase64String(pre)},{"afterHash",NnmConfigService.Hash(after)}}}}};
+    File.WriteAllText(pending,new JavaScriptSerializer().Serialize(record));
+    var recover=svc.Open(bexe,"2.3.0",null,src,carrier);Check(recover.RecoveryRequired,"interrupted configuration detected");
+    Check(svc.Save(recover,Change("NRIntensity","0.5")).Status=="RecoveryRequired","pending transaction not overwritten");
+    Check(svc.RecoverConfiguration(recover).Status=="Restored"&&pre.SequenceEqual(File.ReadAllBytes(carrier)),"configuration recovery restores exact bytes");
+    Check(svc.Save(svc.Open(exe,"2.3.0",ini),Change("NRDLSSSRPreset","4")).Status=="Error","SR preset discrete validation");
+    Check(svc.Save(svc.Open(exe,"2.3.0",ini),Change("NRDLSSSRGlobalRatio","1000")).Status=="Error","SR ratio validation");
+    Check(svc.Save(svc.Open(exe,"2.3.0",ini),Change("NRIndependentXeFGHighMultiplierPacing","2")).Status=="Error","pacing discrete validation");
     Console.WriteLine("PASS TOTAL "+count);
  }
 }
-

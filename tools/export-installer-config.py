@@ -5,17 +5,17 @@ Historical refs use git show and never change the worktree. A dev export uses th
 current files; packaging can provide a frozen ref. Unresolved declarations are
 reported, not guessed. This tool edits neither game configuration nor profiles.
 """
-import argparse, json, pathlib, re, subprocess
+import argparse, ast, json, pathlib, re, subprocess
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FILES = [
  "dlssnr.hpp","preset_fields.hpp","preset_runtime.hpp","profile_templates.hpp",
  "ui/independent_fg_panel.hpp","ui/hotkey_chord.hpp","fg_route_config.hpp",
- "hdr/config.hpp","sr/video.hpp","bridge/fullscreen_mode.hpp","profile_store.hpp",
+ "hdr/config.hpp","sr/video.hpp","sr/policy.hpp","sr/render_size.hpp","bridge/fullscreen_mode.hpp","profile_store.hpp",
  "adaptive_resolution.hpp","foveated_nr_dx12.hpp","temporal/ffx_pacing_settings.hpp",
- "pipeline_preset.hpp","version.h","fg_input.hpp","look_stage.hpp","look_accumulation.hpp","look_accumulation_config.hpp","present_sdr_restore_policy.hpp","present_restore_scope.hpp","temporal/vfg_configuration.hpp","temporal_backend_api.hpp","temporal_xefg_pacing_api.hpp","temporal/ffx_pacing_types.hpp","ui/i18n.hpp","ui/theme.hpp","present_hdr_pedestal.hpp",
+ "pipeline_preset.hpp","version.h","fg_input.hpp","look_stage.hpp","look_accumulation.hpp","look_accumulation_config.hpp","present_sdr_restore_policy.hpp","present_restore_scope.hpp","temporal/vfg_configuration.hpp","temporal/frayxel_configuration.hpp","temporal_backend_api.hpp","temporal_xefg_pacing_api.hpp","temporal/ffx_pacing_types.hpp","ui/i18n.hpp","ui/theme.hpp","present_hdr_pedestal_policy.hpp","nnm_pipeline_request.hpp",
 ]
 def read(path, ref):
-    if not ref: return (ROOT/path).read_text(encoding="utf-8")
+    if not ref: return (ROOT/path).read_text(encoding="utf-8") if (ROOT/path).exists() else ""
     p = subprocess.run(["git","-C",str(ROOT),"show",ref+":"+path],capture_output=True)
     return p.stdout.decode("utf-8") if p.returncode == 0 else ""
 def cleaned(s):
@@ -24,9 +24,11 @@ def cleaned(s):
 def literals(s):
     s=s.strip()
     if s in ("true","false"): return s=="true"
-    if s.startswith('"'): 
+    if s.startswith('"'):
         try: return json.loads(s)
         except ValueError: return None
+    s=s.replace("'","")
+    if re.fullmatch(r"0[xX][0-9a-fA-F]+[uUlL]*",s):return int(re.sub(r"[uUlL]+$","",s),16)
     if re.fullmatch(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?[fFuUlL]*",s):
         n=re.sub(r"[fFuUlL]+$","",s); return float(n) if "." in n or "e" in n.lower() or s.lower().endswith("f") else int(n)
     return None
@@ -35,8 +37,10 @@ def consts(texts):
     for name,text in texts.items():
         text=cleaned(text)
         vals={}
-        for m in re.finditer(r'\bconstexpr\s+(?:const\s+)?[\w:<>]+\s+([A-Za-z_]\w*)\s*(?:\[\])?\s*=\s*([^;\n]+)\s*;',text):
+        for m in re.finditer(r'\bconstexpr\s+(?:const\s+)?[\w:<>]+\s+([A-Za-z_]\w*)\s*(?:\[\])?\s*=\s*([^;{}]+)\s*;',text):
             vals[m[1]]=m[2].strip()
+        for m in re.finditer(r'\bconstexpr\s+std::array(?:<[^>]+>)?\s+(\w+)\s*\{([^{}]+)\};',text):
+            vals[m[1]+".size()"]=str(len(m[2].split(",")))
         # Enumerators have exact numeric identities if their enum is simple.
         for en in re.finditer(r'enum(?:\s+class|\s+struct)?\s+(\w+)(?:\s*:\s*[\w:]+)?\s*\{([^{}]+)\}',text):
             val=-1
@@ -71,8 +75,8 @@ def consts(texts):
     return maps
 PREFIXES = {
  "defaults":"dlssnr.hpp","profiles":"profile_templates.hpp","presets":"preset_fields.hpp",
- "ui::independent_fg_panel":"ui/independent_fg_panel.hpp","ui::hotkey_chord":"ui/hotkey_chord.hpp",
- "fg::input":"fg_input.hpp","look":"look_accumulation.hpp","present_sdr_restore":"present_sdr_restore_policy.hpp","temporal_backend::standalone_xefg":"temporal_xefg_pacing_api.hpp","temporal_backend::vfg":"temporal/vfg_configuration.hpp","temporal_backend":"temporal_backend_api.hpp","hdr":"hdr/config.hpp","sr::video":"sr/video.hpp","bridge":"bridge/fullscreen_mode.hpp",
+ "ui::independent_fg_panel":"ui/independent_fg_panel.hpp","ui::hotkey_chord":"ui/hotkey_chord.hpp","ui::hotkey":"ui/hotkey_chord.hpp","adaptive_resolution":"adaptive_resolution.hpp",
+ "fg::input":"fg_input.hpp","look":"look_accumulation.hpp","present_sdr_restore":"present_sdr_restore_policy.hpp","temporal_backend::standalone_xefg":"temporal_xefg_pacing_api.hpp","temporal_backend::vfg":"temporal/vfg_configuration.hpp","temporal_backend::frayxel":"temporal/frayxel_configuration.hpp","temporal_backend":"temporal_backend_api.hpp","hdr":"hdr/config.hpp","sr::video":"sr/video.hpp","bridge":"bridge/fullscreen_mode.hpp",
 }
 def resolve(s,maps,file="dlssnr.hpp",seen=()):
     s=s.strip()
@@ -84,7 +88,31 @@ def resolve(s,maps,file="dlssnr.hpp",seen=()):
     if m: return resolve(m[1],maps,file,seen)
     # Some constexpr aliases are private to the module containing the declaration.
     s=s.replace("'","")
-    if not re.fullmatch(r"[\w:.\[\]]+",s): return None
+    if not re.fullmatch(r"[\w:.\[\]]+(?:\.size\(\))?",s):
+        # Only constant arithmetic from the production declaration; no eval or
+        # arbitrary function execution. Recursive symbols are bounded above.
+        try:
+            token=re.compile(r'0[xX][a-fA-F0-9]+[uUlL]*|\d[\d\']*(?:\.\d*)?[fFuUlL]*|[A-Za-z_][\w:.]*\.size\(\)|[A-Za-z_][\w:.]*')
+            def constant(m):
+                value=resolve(m[0],maps,file,seen)
+                if not isinstance(value,(int,float)):raise ValueError()
+                return repr(value)
+            expression=token.sub(constant,s)
+            if not re.fullmatch(r"[\d.eE+*/%()|&<>\-\s]+",expression):return None
+            def calculate(node):
+                if isinstance(node,ast.Constant) and isinstance(node.value,(int,float)):return node.value
+                if not isinstance(node,ast.BinOp):raise ValueError()
+                a,b=calculate(node.left),calculate(node.right)
+                if isinstance(node.op,ast.Add):return a+b
+                if isinstance(node.op,ast.Sub):return a-b
+                if isinstance(node.op,ast.Mult):return a*b
+                if isinstance(node.op,ast.Div):return int(a/b) if isinstance(a,int) and isinstance(b,int) else a/b
+                if isinstance(node.op,ast.BitOr):return a|b
+                if isinstance(node.op,ast.BitAnd):return a&b
+                if isinstance(node.op,ast.LShift):return a<<b
+                raise ValueError()
+            return calculate(ast.parse(expression,mode="eval").body)
+        except (ValueError,SyntaxError,TypeError,ZeroDivisionError):return None
     name=s
     if s.startswith("defaults::kLook."):file="look_stage.hpp"; name=s[len("defaults::"):]
     if s.startswith("look::kAccumulationKeys["):file="look_accumulation_config.hpp"; name=s[len("look::"):]
@@ -183,7 +211,35 @@ def export(ref,version):
     for f in result:
         if f["key"] in choices:
             f["choices"]=choices[f["key"]]
-    return dict(format="nr-nexus-config-contract",schema=1,version=version,source=ref or "working-tree",configVersion=resolve("kConfigVersion",maps),templateVersion=resolve("TEMPLATE_VERSION",maps,"profile_templates.hpp"),fields=result,presets=presets,issues=issues)
+        # Each special domain uses the same declaration as preset_ui::ValidateValue
+        # and Setting::AcceptsValue. Keeping these rules separate from labels lets
+        # old enum values remain readable without making unsupported ones selectable.
+        validation=f["key"]
+        if validation=="NRIndependentXeFGHighMultiplierPacing":
+            f["allowed"]=[int(x) for x in re.findall(r'value == (\d+)',re.search(r'constexpr bool ValidPacing\([^)]*\)\s*\{([^}]+)\}',texts["fg_route_config.hpp"])[1])]
+        elif validation=="NRIndependentVFGFlowShortSide":
+            arrays=re.findall(r'kVfg(?:Medium|High)FlowSizes\{([^}]+)\}',texts["ui/independent_fg_panel.hpp"])
+            f["allowed"]=sorted({int(x) for a in arrays for x in a.split(',') if x.strip().isdigit()})
+        elif validation=="NRDLSSSRPreset":
+            f["allowed"]=[0,10,11,12,13]  # sr/policy.hpp::ValidPreset
+        elif validation.startswith("NRDLSSSRRatio") or validation=="NRDLSSSRGlobalRatio":
+            f["minNonzero"]=3333  # sr/render_size.hpp::ValidRenderRatio
+        elif validation=="NRNvofOutputGrid":f["allowed"]=[1,2,4]
+        elif validation=="NRHdrPeakNits":f["minNonzero"]=400
+        elif validation=="NRDLSSMFGDynamicMaximum":f["minNonzero"]=2
+        elif validation in ("NRDLSSMFGDynamicTarget","NRStreamlineLimitFps"):f["minNonzero"]=20
+        elif validation in ("NRAmdAnalysisWidth","NRNvofAnalysisWidth"):f["minNonzero"]=64
+    pipeline_request=bool(texts["nnm_pipeline_request.hpp"] and "ConsumeNnmPipelineRequest(runtime)" in texts["dlssnr.hpp"])
+    sources={}
+    if pipeline_request:
+        result.append(dict(key="NNMPipelinePresetRequest",label="Pipeline preset request",group="Pipeline",scope="internal",stage=0,kind="string",default=None,min=None,max=None,owner="runtime"))
+        auto=re.search(r'inline presets::Json AutomaticSources\(\)\s*\{\s*return\s*\{(.*?)\};',texts["pipeline_preset.hpp"],re.S)
+        if auto:
+            for m in re.finditer(r'\{\s*"([\w]+)"\s*,\s*([^}]+)\}',auto[1]):
+                v=resolve(m[2],maps)
+                if v is not None:sources[m[1]]=v
+    source_commit=subprocess.check_output(["git","-C",str(ROOT),"rev-parse",ref or "HEAD"],text=True).strip()
+    return dict(format="nr-nexus-config-contract",schema=1,version=version,source=ref or "working-tree",sourceCommit=source_commit,configVersion=resolve("kConfigVersion",maps),templateVersion=resolve("TEMPLATE_VERSION",maps,"profile_templates.hpp"),fields=result,presets=presets,pipelineRequest=pipeline_request,automaticSources=sources,issues=issues)
 def make_cs(docs):
     import base64
     out=["// SPDX-License-Identifier: MIT","// Generated by tools/export-installer-config.py; do not hand edit.","using System;","using System.Text;","namespace NexusSetup { internal static class NnmGeneratedContract {"," internal static string Get(string version) { switch(version) {"]
