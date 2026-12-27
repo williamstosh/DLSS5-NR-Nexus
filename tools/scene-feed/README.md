@@ -47,13 +47,19 @@ GPU completion, final image quality or a game's compatibility.
 `view_identified` may be absent, and `suppress_original` is always false. The Python tests check
 capture metadata and reprojection.
 
-For the recognized native-resolution Stray shader, the analyzer checks history continuity, projection,
+For the recognized Stray TAA and TAAU shaders, the analyzer checks history continuity, projection,
 depth and jitter before evaluating a separate `stray-ue4-camera` rule. This rule uses positive device Z
 and the clip-to-previous transform only where `t3.r == 0`. Comparing jittered input colors adds previous
 minus current raster jitter. The timing, sign, jitter-only and reversed-jitter controls use matching pixels.
 Jitter alone cannot establish camera motion. `motion_sources` counts game-written pixels over the full
 captured region, including explicitly encoded zero. Residuals above half a pixel distinguish disagreement
 with the camera prediction. A moving object needs separate evidence. A camera rule cannot verify it.
+
+For TAAU, scene color, depth, velocity and jitter use the active render grid. The history texture
+uses the output grid. Equal file dimensions may cover different regions of these grids. The analyzer
+checks the input bounds, history allocation and output size against the bound constants. Replaying a rule
+requires the same dimensions and shader signature. Record a separate moving sequence for each configuration.
+Use a static sequence to check history continuity and rejection of jitter-only motion.
 
 ### Capture contract
 
@@ -108,7 +114,11 @@ or a manifest with `schema` and `frames`. Manifest-level fields can be shared. A
 `temporal_passes` 按 UE4 调用结构标注 `read_only_match`、`unverified` 或 `incompatible`。
 `view_identified` 可能缺失，`suppress_original` 恒为 false。上方 Python 测试核对采集元数据和重投影。
 
-对已识别的《迷失》原生分辨率着色器，先核对历史链、投影、深度和抖动，再单独评估 `stray-ue4-camera` 规则。
+对已识别的《迷失》TAA 和 TAAU 着色器，先核对历史链、投影、深度和抖动，再单独评估 `stray-ue4-camera` 规则。
 仅在 `t3.r == 0` 的空洞内使用正值设备深度和前帧变换矩阵。比较两张带光栅抖动的输入色时叠加前帧减当帧的抖动差，
 同区域比较错帧、反向、仅抖动和抖动反向。仅抖动的帧对不计入相机运动。`motion_sources` 按整个采样区域统计游戏写入的速度，
 包括显式编码的零速度。与相机预测相差半像素以上的数量单列，动态物体仍需独立验证。
+
+TAAU 的场景色、深度、速度及抖动按有效渲染尺寸计算，历史纹理使用输出尺寸。即使文件尺寸相同，裁片对应的画面范围也可能不同。
+分析器会根据绑定常量核对输入边界、历史纹理分配尺寸和有效输出尺寸。规则回放要求尺寸和着色器签名一致，
+每种配置需单独录制运动片段。静止片段用于检查历史连续性和排除仅有抖动的误判。

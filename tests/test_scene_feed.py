@@ -199,7 +199,7 @@ class SceneFeedTests(unittest.TestCase):
         save(self.src, rows)
         self.assertEqual(len(load_frames(self.src)), 4)
 
-    def test_camera_rule_requires_taa_layout_and_excludes_written_velocity(self):
+    def camera_rows(self):
         rows = burst(self.src, "camera")
         for i, row in enumerate(rows):
             dx, dy = ((3, -2), (-4, -1), (2, 3), (-1, -3))[i]
@@ -241,6 +241,10 @@ class SceneFeedTests(unittest.TestCase):
                 name = f"{i}-{slot}.cb"
                 data.tofile(self.src / name)
                 row["constant_buffers"].append(dict(file=name, slot=slot, size=data.nbytes, offset=0))
+        return rows
+
+    def test_camera_rule_requires_taa_layout_and_excludes_written_velocity(self):
+        rows = self.camera_rows()
         save(self.src, rows)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
@@ -257,6 +261,52 @@ class SceneFeedTests(unittest.TestCase):
             row["shader_bytes"] += 1
         save(self.src, rows)
         self.assertEqual(analyze(self.src, self.root / "other-shader")["status"], "insufficient")
+
+    def test_taau_uses_render_grid_and_checks_history_output_and_time(self):
+        rows = self.camera_rows()
+        for i, row in enumerate(rows):
+            row.update(shader="0x0F76BA02", shader_bytes=10292, groups=[32, 20, 1])
+            row["outputs"][0].update(width=256, height=160)
+            history = row["inputs"][5]
+            history.update(width=256, height=160, kind="color")
+            # Equal saved dimensions, different coverage of the render and history grids.
+            name = f"{i}-history.bin"
+            np.zeros((64, 96, 4), "<f2").tofile(self.src / name)
+            row["candidates"].append(dict(history, source="d3d11.srv", file=name, frame=row["frame"],
+                                          source_width=256, source_height=160, x=80, y=48, width=96, height=64))
+            path = self.src / row["constant_buffers"][0]["file"]
+            g = np.fromfile(path, "<f4").reshape(-1, 4)
+            g[20].view("<u4")[:] = [0, 0, 127, 79]
+            g[21] = g[23] = [256, 160, 1 / 256, 1 / 160]
+            g[24, 2:] = [256, 160]
+            g[27] = g[19]
+            g[28, 2:] = [.5, 2.]
+            g.tofile(path)
+        save(self.src, rows)
+        result = analyze(self.src, self.out)
+        self.assertEqual(result["status"], "candidate")
+        match = result["motion"][0]["match"]
+        self.assertEqual(match["color"]["binding"], "cs.srv.1")
+        self.assertEqual(match["render_size"], [128, 80])
+        self.assertEqual(match["output_size"], [256, 160])
+        self.assertLess(result["motion"][0]["ratio"], .05)
+        for case in ("misplaced_depth", "different_shader", "stale_history", "wrong_extent"):
+            with self.subTest(case=case):
+                changed = json.loads(json.dumps(rows))
+                for row in changed:
+                    if case == "misplaced_depth":
+                        row["candidates"][2]["x"] -= 1
+                    elif case == "different_shader":
+                        row["shader"] = "0x37A2D4CA"
+                    elif case == "stale_history":
+                        row["inputs"][5]["id"] = row["candidates"][3]["id"] = 99
+                    else:
+                        path = self.src / row["constant_buffers"][0]["file"]
+                        g = np.fromfile(path, "<f4").reshape(-1, 4)
+                        g[27, 0] -= 1
+                        g.tofile(path)
+                save(self.src, changed)
+                self.assertEqual(analyze(self.src, self.root / case)["status"], "insufficient")
 
     def test_storage_and_bilinear_masks(self):
         data = self.root / "packed.bin"

@@ -69,10 +69,29 @@ def _grid(h, w, limit=32000):
 
 
 def _attach_camera(f, temporal):
-    """Check the native-resolution layout also used by scene_ue4_dx11.hpp. Never infer it from motion fit."""
-    if (temporal["status"] != "read_only_match" and temporal["reasons"] != ["missing_adjacent_dispatch"]
-            or temporal["shader"] != "0x3de48fae" or f.get("shader_bytes") != 10864
-            or temporal.get("rendered_size") != temporal.get("output_size")):
+    """Keep native TAA and TAAU permutations separate, even with identical input formats."""
+    if temporal["status"] != "read_only_match" and temporal["reasons"] != ["missing_adjacent_dispatch"]:
+        return
+    signature = (temporal["shader"], f.get("shader_bytes"))
+    upscaling = signature == ("0x0f76ba02", 10292)
+    if upscaling:
+        if not temporal["lower_resolution"]:
+            return
+        # TAAU keeps scene guides on the render grid and previous history on the output grid.
+        # Independently check the two rectangles before assigning a pixel scale to camera motion.
+        globals_file, = (cb["file"] for cb in f["constant_buffers"] if cb["slot"] == 0)
+        g = np.fromfile(globals_file, "<f4", count=29 * 4).reshape(-1, 4)
+        render = np.array(temporal["rendered_size"])
+        target = np.array(temporal["output_size"])
+        history = np.array(temporal["output_allocation"])
+        if (not np.array_equal(g[20].view("<u4"), [0, 0, *(render - 1)])
+                or not np.array_equal(g[21, :2], history) or not np.array_equal(g[27, :2], render)
+                or not np.allclose(g[21, 2:] * history, 1) or not np.allclose(g[27, 2:] * render, 1)
+                or np.any(g[26, :2] != 0)
+                or not np.allclose(g[28, 2:], [render[0] / target[0], target[0] / render[0]], rtol=1e-5)):
+            temporal["camera_rejection"] = "inconsistent_taau_extents"
+            return
+    elif signature != ("0x3de48fae", 10864) or temporal["rendered_size"] != temporal["output_size"]:
         return
     views = {t.get("binding"): t for t in f["candidates"]}
     if any(f"cs.srv.{i}" not in views for i in (1, 2, 3)):
@@ -117,6 +136,12 @@ def _attach_camera(f, temporal):
     residual = np.linalg.norm(game - project(wx, wy)[0], axis=-1)
     f["_ue4"] = dict(field=camera, predicted_z=predicted_z, jitter=np.array(temporal["jitter_px_candidate"]), depth=depth,
                      adjacent=temporal["status"] == "read_only_match", size=size.astype(int).tolist())
+    if upscaling:
+        f["_ue4"]["taau"] = dict(output_size=target.tolist(), history_allocation=history.tolist(),
+                                 history_binding="cs.srv.5", output_binding="cs.uav.0")
+        temporal["camera_profile"] = "stray-taau"
+    else:
+        temporal["camera_profile"] = "stray-taa"
     temporal["motion_sources"] = dict(near=near, reversed=True, roi_pixels=z.size, game_pixels=int(written.sum()),
                                       invalid_depth=int((~valid).sum()), camera_pixels=int((valid & ~written).sum()),
                                       game_gt_half_px=int((np.linalg.norm(game, axis=-1) > .5).sum()),
@@ -316,7 +341,7 @@ def _scan(groups, issues, frozen):
                     if ("_ue4" in f and f["_ue4"]["adjacent"] and color.get("binding") == "cs.srv.1"
                             and t.get("binding") == "cs.srv.3"):
                         match.update(depth=_binding(f, f["_ue4"]["depth"]), source="depth_and_view",
-                                     render_size=f["_ue4"]["size"])
+                                     render_size=f["_ue4"]["size"], **f["_ue4"].get("taau", {}))
                         candidates[_key(match)].append(dict(t, _camera=True))
             if not candidates:
                 issues.append(dict(frame=frame, reason="no_motion"))
@@ -333,7 +358,8 @@ def _scan(groups, issues, frozen):
                     continue
                 old, prev_color, prior, prev_content = previous
                 reason = _boundary(old, f, prev_color, color)
-                if t.get("_camera") and ("_ue4" not in old or old["_ue4"]["size"] != f["_ue4"]["size"]):
+                if t.get("_camera") and ("_ue4" not in old or old["_ue4"]["size"] != f["_ue4"]["size"]
+                                          or old["_ue4"].get("taau") != f["_ue4"].get("taau")):
                     reason = "missing_matching_camera"
                 if reason:
                     track["issues"].append(dict(frame=frame, reason=reason))
