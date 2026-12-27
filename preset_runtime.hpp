@@ -335,8 +335,9 @@ inline presets::Document DefaultsDocument(int target) {
           || key == "UiHudOffsetX" || key == "UiHudOffsetY";
       // Scene and display settings are owned here. Old UI geometry, startup
       // policies and external driver/source configuration aren't reset by this document.
+      // Fullscreen/Carrier preferences have their own row reset, outside FieldRules.
       owned = (setting != nullptr && (group == "Motion estimation" || group == "Scene data"
-          || IsHdrSetting(key) || calibration || key == "NRFullscreenMode"
+          || IsHdrSetting(key) || calibration
           || (rule.category == presets::FieldRule::GENERAL && group != "Diagnostics"
               && key != "NeuralUplift"))) || ui_preference;
     } else if (target == ui::menu_navigation::kResetNr) {

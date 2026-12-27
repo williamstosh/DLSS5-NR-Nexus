@@ -269,9 +269,12 @@
             && !upscale_defaults.contains("NRSceneFeed") && !upscale_defaults.contains("NRHdrBackend"),
         "Upscaling owns SR and VSR, not the scene feed or HDR converter.");
   Check(general_defaults.contains("NRSceneFeed") && general_defaults.contains("NRHdrBackend")
-            && general_defaults.contains("NRFullscreenMode") && !general_defaults.contains("NRCodecMode")
-            && !general_defaults.contains("NRIndependentFG"),
-        "General owns scene data, HDR output and fullscreen rather than NR or FG internals.");
+            && !general_defaults.contains("NRCodecMode") && !general_defaults.contains("NRIndependentFG"),
+        "General owns scene data and HDR output rather than NR or FG internals.");
+  Check(presets::FindRule(runtime::kSetFullscreenMode.key) == nullptr
+            && !general_defaults.contains(runtime::kSetFullscreenMode.key)
+            && runtime::kSetFullscreenMode.fallback == 0.f,
+        "Fullscreen is a separately persisted Bridge preference with its original Follow reset.");
   Check(nr_defaults.contains("NRCodecMode") && nr_defaults.contains("NRPasses")
             && !nr_defaults.contains("NRMVecScaleX") && !nr_defaults.contains("NRUnifiedDLSSSR"),
         "NR uses the Balanced picture and restores its own compatibility fields.");
