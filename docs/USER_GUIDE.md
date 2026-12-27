@@ -92,18 +92,44 @@ The Bridge sends the final game image, including any HUD already drawn, to a sep
 
 **Auto** prefers FP16 and can fall back to FP32; **FP32** uses only 32-bit depth and **Off** (default) avoids the extra transfer and VRAM. DX9 needs the accelerated 9Ex path and a readable single-sample depth surface. DX10 requires the shared-context route; feature level 10.1 or higher can also read 2×, 4× or 8× MSAA at quality level 0. DX11 can retain matching single-sample depth before a game clears it. Check the actual SR status for each game.
 
-**RHI installation (upcoming).** Current public RHI versions do not yet implement the new Bridge mechanism; use the manual installation below. Once a Bridge-capable RHI release is available, use a Nexus version with a matching Bridge package. Verify the game EXE, API and bitness. Install, update or remove **Neural Rendering → NR Nexus** on that game card. Skip the separate ReShade install. Under **Display**, **DPI awareness** applies only to direct EXE launches through RHI. For DX9, try **D3D9Ex acceleration** for resource sharing. Turn it off if rendering breaks.
+**RHI installation (upcoming).** Until a Bridge-capable RHI version is published, follow the manual installation below. The new RHI integration will select the appropriate converter when needed and install it with NR Nexus from the same **Neural Rendering → NR Nexus** entry. Verify the actual game EXE; no separate API Upgrades step is needed for the recommended route. Under **Display**, **DPI awareness** applies only to direct EXE launches through RHI. For DX9, try **D3D9Ex acceleration** for resource sharing. Turn it off if rendering breaks.
 
-**Manual installation.** Close the game and Carrier, back up existing files and extract the same build's **Full** and **Bridge-Nexus** ZIPs together outside the game folder. Core alone lacks the runtimes. Open PowerShell 7.1+ there. Enter the full path to the actual game EXE.
+**Manual installation.** Close the game and Carrier, back up existing files and extract the same build's **Full** and **Bridge-Nexus** ZIPs together outside the game folder. Core alone lacks the runtimes. Open PowerShell 7.1+ there and enter the full path to the actual game EXE.
 
-```powershell
+~~~powershell
 $game = Read-Host "Game EXE"
+~~~
+
+**One-command converter setup (pending release).** With a matching kit that includes this new installer, use the commands below. It detects the game's original API and bitness, recommends a supported route, and installs the needed official converter, Bridge and Carrier together. Complete verified converters are reused. For published v2.3.0, use the existing manual commands below.
+
+~~~powershell
+pwsh -File Bridge/Manage.ps1 Inspect $game
+pwsh -File Bridge/Manage.ps1 Install $game -WhatIf
+pwsh -File Bridge/Manage.ps1 Install $game
+~~~
+
+Inspect and WhatIf are read-only previews. Check the source/effective API, bitness, required components, download size and startup method; confirm once if a new converter is needed. Use standard installation for native 64-bit DX11/DX12/Vulkan. If several renderers are offered, select the actual one with `-Api D3D9`, `D3D10` (including DX10.1), `D3D11`, `D3D12`, `OpenGL` or `Vulkan`.
+
+| Game renderer | Recommended clean-install route | Advanced alternatives |
+| --- | --- | --- |
+| DirectDraw / early Direct3D, 32-bit | dgVoodoo2 → DX11 | dgVoodoo2 → DX12 |
+| DX8, 32-bit | dgVoodoo2 → DX11 | d3d8to9 → DX9, DXVK → Vulkan, dgVoodoo2 → DX12 |
+| DX8, 64-bit | DXVK → Vulkan | Existing compatible route where verified |
+| Glide, 32/64-bit | dgVoodoo2 → DX11 | dgVoodoo2 → DX12 |
+| DX9/DX10/OpenGL; 32-bit DX11/DX12/Vulkan | Native API via Bridge | Existing compatible converter where verified |
+
+For advanced options, use `-GraphicsRoute dgvoodoo-dx11` or `dgvoodoo-dx12` for DX8/DirectDraw, `dgvoodoo-glide-dx11` or `dgvoodoo-glide-dx12` for Glide, and `d3d8to9` or `dxvk-dx8` for supported DX8 bitness. DX9 remains native by default; `dgvoodoo-dx9-dx11` and `dgvoodoo-dx9-dx12` are explicit alternate routes. Use `-GraphicsRoute` on its own for automatic route selection; do not combine it with `-Api` or the older `-LegacyApi` / `-Adapter` / `-Api` options. Existing verified converters take priority; uninstall using the original manager before changing routes.
+
+**Cached/offline inputs and automation.** Use `-ConverterCache "X:\NexusCache"` or `-ConverterArchive "X:\Downloads\dgVoodoo2_87_8.zip"` for verified official archives outside the game directory. The installer checks the pinned version, archive and member hashes. After reviewing the plan, `-AcceptDependencies` permits unattended installation; `-Json` without confirmation reports a pending plan rather than prompting.
+
+**Existing v2.3.0 manual Bridge installation (no separate converter required).** For a game that already uses an API supported by Bridge, these commands still work:
+
+~~~powershell
 ./Bridge/Manage.ps1 Inspect $game
 ./Bridge/Manage.ps1 Install $game -Api D3D9 -WhatIf
-```
+~~~
 
-`Inspect` checks bitness and suggests renderers from file dependencies. A game can choose a different renderer at launch. Choose `D3D9`, `D3D10` (including DX10.1), `D3D11`, `D3D12`, `OpenGL` or `Vulkan` to match it. Check the proposed files and `hostSource`, then repeat without `-WhatIf`.
-
+Replace D3D9 with the actual rendering API. Check the proposed files and ReShade source (`hostSource`), then remove `-WhatIf` and run the installation command.
 <a id="en-source-renderers"></a>
 **Source engine games.** Choose the renderer you launch. Portal 2 offers native DX9 and a built-in Vulkan option. To switch a manual Bridge install, close the game and Carrier and use `Update` in place of `Install` with the new `-Api`. Select the same renderer in the game or its launch options.
 
@@ -117,7 +143,7 @@ If `Inspect` lists an unresolved renderer, choose `-Api` after checking which re
 
 **Vulkan and DXVK.** For every manual Bridge Vulkan launch, run `./Bridge/Manage.ps1 LaunchVulkan $game` without elevation. Add the game's renderer option only if needed. RHI users can launch the EXE directly from RHI. The private layers apply to that launch only. Store shortcuts may skip them.
 
-**Separately installed converters.** Specify all three options, e.g. `-LegacyApi dx8 -Adapter DXVK -Api Vulkan`. DX8 via DXVK requires matching `d3d8.dll` and `d3d9.dll`. Other routes include DX8 via d3d8to9 and DirectDraw or Glide via dgVoodoo. Uninstall Bridge before changing converters.
+**Separately installed converters (including v2.3.0).** For a kit without automatic converter setup, first install a compatible converter and check the route explicitly; e.g. `./Bridge/Manage.ps1 Install $game -LegacyApi dx8 -Adapter DXVK -Api Vulkan -WhatIf`, then remove `-WhatIf` to install. DX8 via DXVK requires matching `d3d8.dll` and `d3d9.dll`. Other routes include DX8 via d3d8to9 and DirectDraw or Glide via dgVoodoo. This explicit three-parameter mode borrows already-installed, verified files; it does not download a converter. Uninstall Bridge before changing converters.
 
 **Fullscreen mode** in Nexus **Quality** or RHI **Display** offers **Follow the game** (default) and **Force borderless fullscreen** on the current display. Manual `Install` and `Update` accept `-FullscreenMode Follow` or `-FullscreenMode Borderless`. Set resolution and refresh rate separately. Back up the game's `ReShade.ini` for fullscreen mode and `NR-Nexus-Carrier/ReShade.ini` for processing settings.
 
@@ -133,7 +159,7 @@ Bridge looks for matching renderer modules beside the EXE, in `bin` and, for 64-
 
 **ReShade builds.** The installer reuses a matching official ReShade 6.9.1 full Add-on DLL already at the proxy path and leaves it in place on uninstall. RHI also checks its cache. To supply official prebuilt files for manual `Install` or `Update`, add `-OfficialSetupPath` with the full path to [the official full Add-on setup](https://reshade.me/) (`ReShade_Setup_6.9.1_Addon.exe`). The script verifies the file's hash and extracts it without running it. Alternatively, use `-OfficialInputDirectory` with both ReShade32 and ReShade64 DLL/JSON pairs. The bundled fallback displays `UNOFFICIAL` because it is built separately from unmodified ReShade source. Nexus supplies Bridge in separate files. Keep older custom Bridge DLLs out of this installation.
 
-**Update and recovery.** Close the game and Carrier. Run `./Bridge/Manage.ps1 Update $game` from a new matching Full + Bridge folder. Replace `Update` with `Uninstall` to remove managed files or `Recover` after an interrupted transaction. If the script flags a custom `AddonPath`, conflicting proxy or duplicate renderer files, check the reported paths and resolve conflicts with the original installer. Keep game DLLs intact. Uninstall with the original manager before switching installers.
+**Update and recovery.** Close the game and Carrier. Run `./Bridge/Manage.ps1 Update $game` from a new matching Full + Bridge folder. Updates preserve the installed route and settings. Replace `Update` with `Uninstall` to remove matching files owned by this installation or `Recover` after an interrupted transaction. With the upcoming one-command setup, a converter installed exclusively by this operation is removed when still verified and unshared; borrowed, shared or externally changed converter files are kept. Resolve reported conflicts using the original installer before switching installers.
 
 <a id="en-start"></a>
 ### Quick start
@@ -1155,18 +1181,44 @@ Bridge 把游戏最终画面（含已绘制的 HUD）交给独立进程处理，
 
 **自动**优先 FP16，可回退到 FP32；**FP32** 只用 32 位；**关**（默认）免去额外传输和显存占用。DX9 需要 9Ex 加速路径和可读的单采样深度图。DX10 需要共用设备上下文，功能级别 10.1 及以上还支持质量级别为 0 的 2×、4×、8× MSAA。DX11 可在游戏清除单采样深度图前保留匹配数据。每款游戏以 SR 状态为准。
 
-**RHI 安装（待上游发行）。** 目前公开 RHI 尚未支持新的 Bridge 安装机制，请先按下方手动安装。待支持 Bridge 的 RHI 发行后，使用带有配套 Bridge 包的 Nexus 版本。核对游戏实际 EXE、API 和位数，在同一游戏卡片的**神经渲染 → NR Nexus** 安装、更新或卸载，无需另装 ReShade。**显示**下的 **DPI awareness**（DPI 感知）仅在 RHI 直接启动该 EXE 时生效。DX9 游戏可尝试开启 **D3D9Ex acceleration**（D3D9Ex 加速）来共享资源，画面异常时关闭。
+**RHI 安装（待上游发行）。** 支持 Bridge 的 RHI 公开发行前，请先按下方手动安装。新集成将在同一游戏卡片的**神经渲染 → NR Nexus**中按需推荐兼容层，并与 NR Nexus 一次安装；核对实际游戏 EXE，无需另外到 API Upgrades 操作推荐路线。**显示**下的 **DPI awareness**（DPI 感知）仅在 RHI 直接启动该 EXE 时生效。DX9 游戏可尝试开启 **D3D9Ex acceleration**（D3D9Ex 加速）来共享资源，画面异常时关闭。
 
 **手动安装。** 退出游戏和 Carrier，备份现有文件。将同一构建的 **Full** 和 **Bridge-Nexus** 两个 ZIP 解压到游戏目录外的同一文件夹。仅有 Core 包会缺少运行库。在该文件夹打开 PowerShell 7.1 或更高版本，按提示输入实际游戏 EXE 的完整路径。
 
-```powershell
+~~~powershell
 $game = Read-Host "Game EXE"
+~~~
+
+**一键兼容层安装（尚待发布）。** 使用包含新安装器的配套安装包时，按下方命令操作。脚本检查游戏原始 API、位数，据此推荐适用路线，并一次安装所需官方兼容层、Bridge 和 Carrier。已有完整且校验通过的兼容层会被复用。已发布的 v2.3.0 仍按下方现有手动命令操作。
+
+~~~powershell
+pwsh -File Bridge/Manage.ps1 Inspect $game
+pwsh -File Bridge/Manage.ps1 Install $game -WhatIf
+pwsh -File Bridge/Manage.ps1 Install $game
+~~~
+
+Inspect 和 WhatIf 都是只读预览。核对原始／实际接入 API、位数、所需组件、下载大小和游戏启动方式，如需安装新兼容层，仅确认一次即可。原生 64 位 DX11／DX12／Vulkan 游戏采用常规安装。若存在多种渲染方式，按实际所用接口指定 `-Api D3D9`、`D3D10`（含 DX10.1）、`D3D11`、`D3D12`、`OpenGL` 或 `Vulkan`。
+
+| 游戏渲染接口 | 全新安装推荐路线 | 高级备选 |
+| --- | --- | --- |
+| DirectDraw／早期 Direct3D，32 位 | dgVoodoo2 → DX11 | dgVoodoo2 → DX12 |
+| DX8，32 位 | dgVoodoo2 → DX11 | d3d8to9 → DX9、DXVK → Vulkan、dgVoodoo2 → DX12 |
+| DX8，64 位 | DXVK → Vulkan | 已校验可用的既有路线 |
+| Glide，32／64 位 | dgVoodoo2 → DX11 | dgVoodoo2 → DX12 |
+| DX9／DX10／OpenGL；32 位 DX11／DX12／Vulkan | 原生 API 经 Bridge | 已校验可用的既有兼容层 |
+
+需要高级备选时，DX8／DirectDraw 可指定 `-GraphicsRoute dgvoodoo-dx11` 或 `dgvoodoo-dx12`；Glide 选 `dgvoodoo-glide-dx11` 或 `dgvoodoo-glide-dx12`；DX8 还可根据位数选 `d3d8to9` 或 `dxvk-dx8`。DX9 默认原生接入，确需兼容层时可显式选 `dgvoodoo-dx9-dx11` 或 `dgvoodoo-dx9-dx12`。自动选择高级路线时单独使用 `-GraphicsRoute`，不要与 `-Api` 或旧的 `-LegacyApi`／`-Adapter`／`-Api` 三参数混用。已有且校验通过的兼容层优先复用，更换路线前通过原安装工具卸载。
+
+**缓存、离线输入与自动化。** 使用 `-ConverterCache "X:\NexusCache"` 或 `-ConverterArchive "X:\Downloads\dgVoodoo2_87_8.zip"` 复用游戏目录外的官方原包。安装器会校验固定版本、归档与内部文件哈希。无人值守安装时先核对方案，再用 `-AcceptDependencies` 确认；`-Json` 下未确认时返回待确认方案，不弹出交互提示。
+
+**已发布 v2.3.0 的手动 Bridge 安装（无需另装兼容层）。** 游戏已经使用 Bridge 可直接接入的 API 时，仍可使用以下命令：
+
+~~~powershell
 ./Bridge/Manage.ps1 Inspect $game
 ./Bridge/Manage.ps1 Install $game -Api D3D9 -WhatIf
-```
+~~~
 
-`Inspect` 会检查位数，并根据文件依赖提示可能的渲染方式。游戏启动时可能选择另一种方式。按实际情况指定 `D3D9`、`D3D10`（含 DX10.1）、`D3D11`、`D3D12`、`OpenGL` 或 `Vulkan`。核对预览中的文件及 ReShade 来源（`hostSource`）后，去掉 `-WhatIf` 再执行。
-
+将 D3D9 换成实际使用的渲染接口。核对拟安装文件及 ReShade 来源（`hostSource`）后，去掉 `-WhatIf` 再执行安装命令。
 <a id="zh-source-renderers"></a>
 **Source 引擎游戏。** 按实际启动的渲染方式选择。例如《传送门 2》可选原生 DX9 或内置 Vulkan。手动安装 Bridge 后如需切换，退出游戏和 Carrier，把 `Install` 换成 `Update` 并指定新的 `-Api`，同时在游戏或启动参数中选择对应的渲染方式。
 
@@ -1180,7 +1232,7 @@ $game = Read-Host "Game EXE"
 
 **Vulkan 和 DXVK。** 手动安装 Bridge 后，每次使用 Vulkan 都以普通权限运行 `./Bridge/Manage.ps1 LaunchVulkan $game`，按需追加游戏支持的渲染参数。RHI 用户可从 RHI 直接启动游戏 EXE。专用层仅对本次启动生效，通过商店快捷方式启动可能无法加载。
 
-**另行安装的转换层。** 同时指定原 API、转换层和输出，例如 `-LegacyApi dx8 -Adapter DXVK -Api Vulkan`。DX8 经 DXVK 转换需要同版同位数的 `d3d8.dll` 和 `d3d9.dll`。其他路线包括 DX8 经 d3d8to9、DirectDraw 或 Glide 经 dgVoodoo。更换转换层前先卸载 Bridge。
+**另行安装的转换层（含 v2.3.0）。** 使用不含一键安装功能的已发布包时，先装兼容层并显式核对路线，例如 `./Bridge/Manage.ps1 Install $game -LegacyApi dx8 -Adapter DXVK -Api Vulkan -WhatIf`，确认后去掉 `-WhatIf` 执行。DX8 经 DXVK 转换需要同版同位数的 `d3d8.dll` 和 `d3d9.dll`。其他路线包括 DX8 经 d3d8to9、DirectDraw 或 Glide 经 dgVoodoo。三个显式参数只借用已经安装且校验通过的兼容层，不自动下载。更换兼容层前先卸载 Bridge。
 
 **全屏模式**位于 Nexus **画质**或 RHI **显示**中，可选**跟随游戏**（默认）或在当前显示器上**强制无边框全屏**。手动 `Install` 和 `Update` 支持 `-FullscreenMode Follow` 或 `-FullscreenMode Borderless`。分辨率和刷新率单独设置。游戏目录的 `ReShade.ini` 保存全屏模式，`NR-Nexus-Carrier/ReShade.ini` 保存画面处理设置，备份时请保留两份文件。
 
@@ -1196,7 +1248,7 @@ Bridge 会在 EXE 旁、`bin` 和 64 位游戏的 `bin/win64` 中查找同位数
 
 **ReShade 版本。** 如果代理位置已有匹配的官方 ReShade 6.9.1 完整 Add-on 版 DLL，脚本会复用它并在卸载时保留。RHI 还会检查自身缓存。手动 `Install` 或 `Update` 时，可用 `-OfficialSetupPath` 指定[官方完整 Add-on 安装器](https://reshade.me/)（`ReShade_Setup_6.9.1_Addon.exe`）的完整路径。脚本核对哈希后直接提取文件，不运行安装器。也可改用 `-OfficialInputDirectory` 指定包含 ReShade32、ReShade64 两套 DLL 和 JSON 的目录。随包备用版由项目自行编译，使用未修改的 ReShade 源码，显示 `UNOFFICIAL`。Bridge 功能由独立的 Nexus 文件提供，请勿混用旧版 Bridge 定制 DLL。
 
-**更新与恢复。** 退出游戏和 Carrier，在新的配套 Full + Bridge 文件夹运行 `./Bridge/Manage.ps1 Update $game`。将 `Update` 换成 `Uninstall` 可移除受管文件，安装事务意外中断后换成 `Recover` 恢复。遇到自定义 `AddonPath`、代理冲突或重复的渲染器文件时，先核对提示中的路径，用原安装工具处理冲突，保留游戏自带 DLL。更换安装方式前先用原工具卸载。
+**更新与恢复。** 退出游戏和 Carrier，在新的配套 Full + Bridge 文件夹运行 `./Bridge/Manage.ps1 Update $game`，更新保留原有路线和玩家设置。将 `Update` 换成 `Uninstall` 可移除本次管理且哈希匹配的文件，安装事务意外中断后换成 `Recover` 恢复。待发布的一键安装中，独占安装且仍校验通过的兼容层会随 Bridge 卸载；借用、共享或外部修改的兼容层文件会保留。更换安装方式前通过原工具卸载受管文件，按提示处理冲突。
 
 <a id="zh-start"></a>
 ### 快速上手
