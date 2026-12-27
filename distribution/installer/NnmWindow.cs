@@ -85,7 +85,9 @@ namespace NexusSetup
         string query="";
         int filterIndex;
         string apiChoice="Auto",routeChoice=null,versionChoice=null;
-        int pageSize=6;
+        const double CaptionHeight=48, BadgeHeight=20;
+        double coverWidth=108,coverHeight=162;
+        int pageSize=9;
         string T(string key){return lang.T(key);}
         string Version{get{return FileVersionInfo.GetVersionInfo(typeof(NnmWindow).Assembly.Location).ProductVersion;}}
         public NnmWindow(string cache,string testStore,string engineRoot,bool runtimeOnly,string offline,string startExe,string profileOverride=null,bool privateVulkanTest=false)
@@ -175,7 +177,7 @@ namespace NexusSetup
         {
             layout=new Grid();layout.RowDefinitions.Add(new RowDefinition{Height=new GridLength(48)});
             layout.RowDefinitions.Add(new RowDefinition{Height=new GridLength(1,GridUnitType.Star)});
-            layout.RowDefinitions.Add(new RowDefinition{Height=new GridLength(270)});
+            layout.RowDefinitions.Add(new RowDefinition{Height=new GridLength(315)});
             layout.RowDefinitions.Add(new RowDefinition{Height=new GridLength(48)});Content=layout;
             var title=new Grid{Background=Panel};title.ColumnDefinitions.Add(new ColumnDefinition());title.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});Row(layout,title,0);
             var brand=Stack(true);brand.Margin=new Thickness(17,0,0,0);brand.VerticalAlignment=VerticalAlignment.Center;brand.Children.Add(Logo());
@@ -218,12 +220,22 @@ namespace NexusSetup
             var wallGrid=new Grid{Margin=new Thickness(18,4,18,8)};wallGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});wallGrid.ColumnDefinitions.Add(new ColumnDefinition());wallGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
             prev=Btn("‹","PreviousGames",()=>{if(page>0){page--;RenderWall();}});next=Btn("›","NextGames",()=>{page++;RenderWall();});
             AutomationProperties.SetName(prev,"Previous games");AutomationProperties.SetName(next,"Next games");prev.VerticalAlignment=next.VerticalAlignment=VerticalAlignment.Center;Col(wallGrid,prev,0);Col(wallGrid,next,2);
-            wall=Stack(true);var wallScroll=new ScrollViewer{Content=wall,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled};Col(wallGrid,wallScroll,1);Row(library,wallGrid,2);
+            wall=Stack(true);wall.HorizontalAlignment=HorizontalAlignment.Center;var wallScroll=new ScrollViewer{Content=wall,HorizontalContentAlignment=HorizontalAlignment.Center,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled};Col(wallGrid,wallScroll,1);Row(library,wallGrid,2);
             var footer=new Grid{Background=Panel};footer.ColumnDefinitions.Add(new ColumnDefinition());footer.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
             activity=Label(T("Ready"),13,Muted);activity.Margin=new Thickness(18,0,8,0);Col(footer,activity,0);
             var options=Stack(true);languages=Combo(NnmLanguage.Names,"ManagerLanguage");languages.SelectedIndex=Array.IndexOf(NnmLanguage.Codes,lang.Code);
             languages.SelectionChanged+=(s,e)=>{if(languages.SelectedIndex>=0&&!busy){lang.Set(NnmLanguage.Codes[languages.SelectedIndex]);File.WriteAllText(Path.Combine(stateRoot,"language.txt"),lang.Code);var oldImage=heroImage.Source;var oldChoices=renderer.ItemsSource;var oldSelected=renderer.SelectedItem;Build();RenderWall();heroImage.Source=oldImage;renderer.ItemsSource=oldChoices;renderer.SelectedItem=oldSelected;renderer.Visibility=renderer.Items.Count>1?Visibility.Visible:Visibility.Collapsed;ShowSelection();}};
-            options.Children.Add(languages);options.Children.Add(Btn("Settings","ManagerSettings",ManagerSettings));feedback=Btn("Feedback","Feedback",ShowFeedback);options.Children.Add(feedback);Col(footer,options,1);Row(layout,footer,3); layout.SizeChanged+=(s,e)=>{int count=Math.Max(2,Math.Min(6,(int)((e.NewSize.Width-120)/184)));if(count!=pageSize){pageSize=count;page=0;RenderWall();}};
+            options.Children.Add(languages);options.Children.Add(Btn("Settings","ManagerSettings",ManagerSettings));feedback=Btn("Feedback","Feedback",ShowFeedback);options.Children.Add(feedback);Col(footer,options,1);Row(layout,footer,3); layout.SizeChanged+=(s,e)=>ResizeLibrary(e.NewSize.Width,e.NewSize.Height);
+        }
+        void ResizeLibrary(double width,double height)
+        {
+            double nextWidth=height<670?90:108;
+            bool changed=coverWidth!=nextWidth;
+            coverWidth=nextWidth;coverHeight=coverWidth*1.5;
+            double libraryHeight=height<670?290:315;
+            if(layout.RowDefinitions[2].Height.Value!=libraryHeight)layout.RowDefinitions[2].Height=new GridLength(libraryHeight);
+            int count=Math.Max(2,Math.Min(12,(int)((width-120)/(coverWidth+12))));
+            if(changed||count!=pageSize){pageSize=count;page=0;RenderWall();}
         }
         async Task Reload()
         {
@@ -260,10 +272,11 @@ namespace NexusSetup
             }).ToList();
             if(page*pageSize>=list.Count)page=Math.Max(0,(list.Count-1)/pageSize);prev.IsEnabled=page>0;next.IsEnabled=(page+1)*pageSize<list.Count;
             foreach(var game in list.Skip(page*pageSize).Take(pageSize)){
-                var grid=new Grid{Width=176,Height=190};grid.RowDefinitions.Add(new RowDefinition());grid.RowDefinitions.Add(new RowDefinition{Height=new GridLength(40)});
+                var grid=new Grid{Width=coverWidth,Height=coverHeight+CaptionHeight+BadgeHeight};grid.RowDefinitions.Add(new RowDefinition{Height=new GridLength(coverHeight)});grid.RowDefinitions.Add(new RowDefinition{Height=new GridLength(CaptionHeight)});grid.RowDefinitions.Add(new RowDefinition{Height=new GridLength(BadgeHeight)});
                 var cover=new Image{Stretch=Stretch.Uniform,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};Row(grid,cover,0);
                 var placeholder=Label(game.Name,21,Muted);placeholder.TextAlignment=TextAlignment.Center;placeholder.Margin=new Thickness(12);Row(grid,placeholder,0);
-                var caption=Label(game.Name,13);caption.TextTrimming=TextTrimming.CharacterEllipsis;caption.MaxHeight=40;caption.Margin=new Thickness(9,0,5,0);Row(grid,caption,1); NnmInstallPlan gp;plans.TryGetValue(game,out gp);var badge=Label(CardStatus(gp),11,Text);badge.HorizontalAlignment=HorizontalAlignment.Right;badge.VerticalAlignment=VerticalAlignment.Top;var chip=Box(badge,Paint("#E020282F"),7);chip.HorizontalAlignment=HorizontalAlignment.Right;chip.VerticalAlignment=VerticalAlignment.Top;chip.Padding=new Thickness(5,2,5,2);chip.Margin=new Thickness(4);Row(grid,chip,0);wallStatus[game]=badge;
+                var caption=Label(game.Name,12);caption.TextTrimming=TextTrimming.CharacterEllipsis;caption.LineHeight=15;caption.LineStackingStrategy=LineStackingStrategy.BlockLineHeight;caption.MaxHeight=CaptionHeight;caption.Margin=new Thickness(6,0,6,0);caption.ToolTip=game.Name;Row(grid,caption,1);
+                NnmInstallPlan gp;plans.TryGetValue(game,out gp);var badge=Label(CardStatus(gp),11,Muted);badge.TextWrapping=TextWrapping.NoWrap;badge.TextTrimming=TextTrimming.CharacterEllipsis;badge.Margin=new Thickness(6,0,6,0);badge.SetBinding(FrameworkElement.ToolTipProperty,new System.Windows.Data.Binding("Text"){Source=badge});Row(grid,badge,2);wallStatus[game]=badge;
                 double outline=game==selected?2:1;var frame=Box(grid,Panel,9);frame.BorderBrush=game==selected?Accent:BorderBrushColor;frame.BorderThickness=new Thickness(outline);
                 grid.Clip=new RectangleGeometry(new Rect(0,0,grid.Width,grid.Height),9-outline,9-outline);
                 var button=new Button{Content=frame,Margin=new Thickness(4),Padding=new Thickness(0),Background=WindowBg,BorderThickness=new Thickness(0),Cursor=Cursors.Hand};
