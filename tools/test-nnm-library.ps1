@@ -53,9 +53,10 @@ class Harness {
         var bad=NnmManifest.Parse("{\"version\":1,\"installPathOverrides\":{\"Steam Game\":\"..\"},\"launchExeOverrides\":{\"Steam Game\":\"game.exe\"}}");
         Check(bad.CandidateHints(g1).Count==0,"reject escaping manifest path");
         var contract=(IDictionary<string,object>)new System.Web.Script.Serialization.JavaScriptSerializer{MaxJsonLength=8000000}.DeserializeObject(NnmGeneratedContract.Get("2.3.0"));
+        var historical=new NnmConfigDocument{Contract=contract};
         var labels=new HashSet<string>();
         foreach(object raw in (object[])contract["fields"]){var field=(IDictionary<string,object>)raw;labels.Add(Convert.ToString(field["label"]));labels.Add(Convert.ToString(field["group"]));object choices;if(field.TryGetValue("choices",out choices)&&choices is IDictionary<string,object>)foreach(var choice in (IDictionary<string,object>)choices)labels.Add(Convert.ToString(choice.Value));}
-        foreach(string lang in NnmLanguage.Codes){var l=new NnmLanguage(lang);Check(l.Count>=50&&l.T("Install").Length>0&&l.T("Feedback").Length>0,"language "+lang);var missing=labels.Where(x=>x.Length>0&&!l.Has(x)).ToArray();Check(missing.Length==0,"Configuration labels "+lang+": "+String.Join(", ",missing));}
+        foreach(string lang in NnmLanguage.Codes){var l=new NnmLanguage(lang);Check(l.Count>=50&&l.T("Install").Length>0&&l.T("Feedback").Length>0,"language "+lang);var missing=labels.Where(x=>x.Length>0&&NnmConfigService.Translate(historical,lang,x)==null&&!l.Has(x)).ToArray();Check(missing.Length==0,"Historical configuration labels "+lang+": "+String.Join(", ",missing));Check(new[]{"Pending","Applying","Saved","Failed","Interrupted"}.All(x=>l.Has(x)&&l.T(x).Length>0),"runtime receipt labels "+lang);}
         var privacy=new Dictionary<string,string>{{"Game","Test"},{"Error",@"C:\Users\private\file.ini token=ab123 ghp_privateToken private@example.com"},{"Password","not-public"}};
         var report=NnmFeedback.Preview(privacy);
         Check(!report.Contains("private")&&!report.Contains("ab123")&&!report.Contains("not-public"),"redaction and allowlist");
@@ -69,7 +70,7 @@ class Harness {
     $csc=Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
     $wpf=Join-Path (Split-Path $csc -Parent) 'WPF'
     $src=Join-Path $repo 'distribution/installer'
-    $files=@('Catalog.cs','CatalogSteamTypes.cs','CatalogSteamLabels.cs','GameSelection.cs','NnmLibrary.cs','NnmLanguage.cs','NnmManifest.cs','NnmFeedback.cs','config/NnmGeneratedContract.cs')|ForEach-Object {Join-Path $src $_}
+    $files=@('Catalog.cs','CatalogSteamTypes.cs','CatalogSteamLabels.cs','GameSelection.cs','NnmLibrary.cs','NnmLanguage.cs','NnmManifest.cs','NnmFeedback.cs','config/NnmGeneratedContract.cs','config/NnmConfigService.cs')|ForEach-Object {Join-Path $src $_}
     $arguments=@('/nologo','/platform:x64','/target:exe','/langversion:5','/codepage:65001',('/out:'+$exe),'/r:System.Xaml.dll','/r:System.Web.Extensions.dll','/r:System.Xml.Linq.dll',('/r:'+$wpf+'/WindowsBase.dll'),('/r:'+$wpf+'/PresentationCore.dll'),('/resource:'+$src+'/data/NnmStrings.tsv,NNM.Strings'))
     foreach($lang in Get-ChildItem (Join-Path $repo 'ui/lang') -Filter '*.hpp'){$arguments+=('/resource:'+$lang.FullName+',NNM.Lang.'+$lang.BaseName)}
     & $csc @arguments @files $harness
