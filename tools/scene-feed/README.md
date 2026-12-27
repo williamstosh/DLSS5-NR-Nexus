@@ -63,6 +63,24 @@ checks the input bounds, history allocation and output size against the bound co
 requires the same dimensions and shader signature. Record a separate moving sequence for each configuration.
 Use a static sequence to check history continuity and rejection of jitter-only motion.
 
+#### Native five-tap camera evidence
+
+The read-only `ue4-sm5-native-gaussian5/1` profile checks a second UE4 SM5 layout observed in
+*The Bridge Curse*. Discovery uses the dispatch and constants without a game
+or shader allowlist. It requires a common native grid, six SRVs (DXGI 2/10/21/11/22/10), one
+RGBA16F UAV, and matching scene, depth, velocity and history crops. In this layout `b0.c28` holds
+the render extent. The normalized Gaussian weights in `b0.c10..14.x` (up, left, center, right,
+down) must agree with a coefficient of 2.29 and match the raster and view phase to 0.00001 px.
+The report includes `filter_phase_px` and the independently observed `jitter_px_candidate`.
+
+The `ue4-native-gaussian5-camera/1` rule freezes the observed shader, resource bindings and
+dimensions. On at least two distinguishable pairs it requires a median gain of at least 5% over
+the earlier motion, jitter alone, omitted jitter and reversed jitter. The history must favor the
+earlier unjittered transform over the current one (`history_lag`). Short windows, missing history,
+other filter kernels and conflicting phase evidence cannot establish an independent pass.
+The motion test covers the empty-red camera region. The game-written velocity encoding remains
+a hypothesis until it has separate evidence.
+
 ### MFG-Unlocker cross-check
 
 For a recognized UE4 camera track the same command also runs the
@@ -147,6 +165,17 @@ PowerShell 入口在普通与 DEV 两种配置下用 D3D11 WARP 检查合成采�
 TAAU 的场景色、深度、速度及抖动按有效渲染尺寸计算，历史纹理使用输出尺寸。即使文件尺寸相同，裁片对应的画面范围也可能不同。
 分析器会根据绑定常量核对输入边界、历史纹理分配尺寸和有效输出尺寸。规则回放要求尺寸和着色器签名一致，
 每种配置需单独录制运动片段。静止片段用于检查历史连续性和排除仅有抖动的误判。
+
+#### 原生分辨率五点滤波相机证据
+
+在《女鬼桥》中观察到另一种 UE4 SM5 布局。`ue4-sm5-native-gaussian5/1` 根据调用与常量只读识别，
+发现阶段不需要指定游戏或着色器。要求原生输入输出网格一致、六个 SRV（DXGI 2/10/21/11/22/10）、单个 RGBA16F UAV，
+且场景色、深度、速度、历史裁片匹配。此布局的 `b0.c28` 存放渲染尺寸。由 `b0.c10..14.x` 的上、左、中、右、下五个归一化权重
+核验高斯系数 2.29，并要求反推相位与光栅和视图相位误差不超过 0.00001 像素。报告分别列出 `filter_phase_px` 与 `jitter_px_candidate`。
+
+`ue4-native-gaussian5-camera/1` 固定实际着色器、绑定及尺寸。与上一帧运动、仅抖动、忽略抖动和反向抖动分别对照，
+每项至少要有两对能区分的样本，误差改善中位数至少 5%。历史色还应更符合前一帧的无抖动变换（`history_lag`）。
+短窗口、历史缺失、其他滤波器及相位矛盾均无法通过独立验证。相机评估限于红通道为零的区域，游戏写入的速度编码仍需另证。
 
 ### MFG-Unlocker 交叉核验
 

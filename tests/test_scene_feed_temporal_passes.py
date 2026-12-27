@@ -1,6 +1,7 @@
 """Synthetic D3D11 metadata and captured-range checks. No game or GPU is required."""
 
 import json
+import math
 from pathlib import Path
 from struct import pack_into
 import sys
@@ -114,6 +115,56 @@ class TemporalPasses(unittest.TestCase):
         self.assertIn("inconsistent_projection_jitter", self.analyze()[-1]["reasons"])
         path.write_bytes(data[:-1])
         self.assertIn("missing_or_incomplete_constants", self.analyze()[-1]["reasons"])
+
+    def native_filter(self, coefficient=2.29, phase_sign=1):
+        for index, row in enumerate(self.rows, 1):
+            row["groups"] = [6, 4, 1]
+            row["inputs"][1]["format"] = 10
+            for slot in (row["inputs"][5], row["outputs"][0]):
+                slot.update(width=48, height=32)
+            paths = [self.directory / cb["file"] for cb in row["constant_buffers"]]
+            globals_cb, view = [bytearray(p.read_bytes()) for p in paths]
+            for data, reg in ((globals_cb, 21), (globals_cb, 23), (globals_cb, 28), (view, 130), (view, 132)):
+                pack_into("<4f", data, reg * 16, 48, 32, 1 / 48, 1 / 32)
+            pack_into("<4I", globals_cb, 20 * 16, 0, 0, 47, 31)
+            pack_into("<4f", globals_cb, 24 * 16, 0, 0, 48, 32)
+            dx, dy = (-1)**index * .25, .125
+            for reg in (30, 126):
+                pack_into("<2f", view, reg * 16, dx / 24, -dy / 16)
+            pack_into("<2f", view, 126 * 16 + 8, -dx / 24, -dy / 16)
+            taps = [(0, -1), (-1, 0), (0, 0), (1, 0), (0, 1)]
+            weights = [math.exp(-coefficient * ((x - phase_sign * dx)**2 + (y - dy)**2)) for x, y in taps]
+            for reg, weight in enumerate(weights, 10):
+                pack_into("<f", globals_cb, reg * 16, weight / sum(weights))
+            paths[0].write_bytes(globals_cb)
+            paths[1].write_bytes(view)
+
+    def test_native_filter_phase_and_reject_other_kernels(self):
+        self.native_filter()
+        first, second = self.analyze()
+        self.assertEqual(second["status"], "read_only_match")
+        self.assertEqual(second["profile"], "ue4-sm5-native-gaussian5/1")
+        self.assertAlmostEqual(second["filter_phase_px"][0], .25, places=6)
+        self.assertAlmostEqual(second["filter_phase_px"][1], .125, places=6)
+        self.native_filter(coefficient=2.0)
+        self.assertIn("different_filter_kernel", self.analyze()[-1]["reasons"])
+        self.native_filter(phase_sign=-1)
+        self.assertIn("inconsistent_projection_jitter", self.analyze()[-1]["reasons"])
+
+    def test_native_filter_rejects_forged_weights_and_view(self):
+        for slot, reg, fmt, value, reason in (
+                (0, 10, "f", float("nan"), "invalid_filter_weights"),
+                (0, 12, "f", .125, "invalid_filter_weights"),
+                (0, 20, "I", 1, "different_native_filter_layout"),
+                (1, 132, "f", 47, "different_native_filter_layout"),
+                (1, 30, "f", .02, "inconsistent_projection_jitter")):
+            with self.subTest(slot=slot, reg=reg):
+                self.native_filter()
+                path = self.directory / f"2-{slot}.cb"
+                data = bytearray(path.read_bytes())
+                pack_into("<" + fmt, data, reg * 16, value)
+                path.write_bytes(data)
+                self.assertIn(reason, self.analyze()[-1]["reasons"])
 
     def test_reused_history_with_different_phase_or_exposure(self):
         path = self.directory / "2-0.cb"

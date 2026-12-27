@@ -15,7 +15,7 @@ from PIL import Image, ImageDraw
 
 from dash_census import audit_camera, load_analyzer
 from scene_feed import REPLAY, bilinear, extent, format_id, load_frames, read_texture, sample_guide, ue4_project, ue4_velocity
-from temporal_passes import assess_temporal_passes
+from temporal_passes import FIVE_TAP_PROFILE, assess_temporal_passes
 
 
 REPORT = "scene-feed-analysis/1"
@@ -26,6 +26,8 @@ MIN_PAIRS = 2
 LONG_WINDOW = 12
 CAMERA = {"encoding": "stray-ue4-camera", "matrix": "b1.c122", "projection": "b1.c32",
           "mask": "t3.r == 0", "raster_offset": "previous_minus_current_b1.c126", "jittered": False}
+FILTER_CAMERA = dict(CAMERA, encoding="ue4-native-gaussian5-camera/1", phase_check="b0.c10..14.x")
+CAMERA_DECODES = (CAMERA, FILTER_CAMERA)
 
 
 def _key(obj):
@@ -74,8 +76,13 @@ def _attach_camera(f, temporal):
     if temporal["status"] != "read_only_match" and temporal["reasons"] != ["missing_adjacent_dispatch"]:
         return
     signature = (temporal["shader"], f.get("shader_bytes"))
-    upscaling = signature == ("0x0f76ba02", 10292)
-    if upscaling:
+    five_tap = temporal["profile"] == FIVE_TAP_PROFILE
+    upscaling = not five_tap and signature == ("0x0f76ba02", 10292)
+    if five_tap:
+        if type(signature[1]) is not int or signature[1] <= 0:
+            temporal["camera_rejection"] = "missing_shader_length"
+            return
+    elif upscaling:
         if not temporal["lower_resolution"]:
             return
         # TAAU keeps scene guides on the render grid and previous history on the output grid.
@@ -99,6 +106,13 @@ def _attach_camera(f, temporal):
         return
     color, depth, motion = [views[f"cs.srv.{i}"] for i in (1, 2, 3)]
     size = np.asarray(temporal["rendered_size"], np.float64)
+    if five_tap:
+        history = views.get("cs.srv.5")
+        crop = ("x", "y", "width", "height", "rect")
+        if (len(views) != len(f["candidates"]) or not history or history.get("source") != "d3d11.srv"
+                or history.get("kind") != "color" or any(history.get(k) != color.get(k) for k in crop)):
+            temporal["camera_rejection"] = "missing_matching_history_crop"
+            return
     if (not depth.get("depth_stencil") or any(t.get("source") != "d3d11.srv" for t in (color, depth, motion))
             or any(t.get(k) != color.get(k) for t in (depth, motion) for k in ("x", "y", "width", "height", "rect"))
             or np.any(extent(color)[1] + [color["width"], color["height"]] > size)):
@@ -112,12 +126,17 @@ def _attach_camera(f, temporal):
     near = float(projection[3, 2])
     if (not np.array_equal(raster, projection) or not np.isfinite(projection).all()
             or min(projection[0, 0], projection[1, 1], near, matrix[3, 3], np.linalg.det(matrix)) <= 0
+            or (five_tap and not np.allclose(matrix[:, 2], [0, 0, 1, 0], atol=1e-6))
             or not np.array_equal(projection, [[projection[0, 0], 0, 0, 0], [0, projection[1, 1], 0, 0],
                                                [0, 0, 0, 1], [0, 0, near, 0]])):
+        temporal["camera_rejection"] = "inconsistent_reversed_projection"
         return
     z = read_texture(depth)[..., 0]
     packed = read_texture(motion)[..., :2]
     valid = (z > 0) & (z <= 1)
+    if five_tap and (valid.sum() < MIN_POINTS or np.ptp(z[valid]) < 1e-6):
+        temporal["camera_rejection"] = "insufficient_depth_variation"
+        return
     written = valid & (packed[..., 0] > 0)
     # Count full-ROI writes separately from sampled camera evidence. Encoded zero is a real write.
     x, y = _grid(*z.shape)
@@ -131,7 +150,11 @@ def _attach_camera(f, temporal):
     f["_ue4"] = dict(field=camera, matrix=matrix, predicted_z=predicted_z,
                      jitter=np.array(temporal["jitter_px_candidate"]), depth=depth,
                      adjacent=temporal["status"] == "read_only_match", size=size.astype(int).tolist())
-    if upscaling:
+    if five_tap:
+        f["_ue4"]["history"] = history
+        temporal["camera_profile"] = FIVE_TAP_PROFILE
+        temporal["velocity_decode"] = "ue4_hypothesis_only"
+    elif upscaling:
         f["_ue4"]["taau"] = dict(output_size=target.tolist(), history_allocation=history.tolist(),
                                  history_binding="cs.srv.5", output_binding="cs.uav.0")
         temporal["camera_profile"] = "stray-taau"
@@ -146,7 +169,7 @@ def _attach_camera(f, temporal):
 
 def _scales(t, color):
     if t.get("_camera"):
-        yield CAMERA
+        yield t["_camera"]
         return
     full = extent(color)[0]
     if "motion_scale" in t:
@@ -170,7 +193,7 @@ def _scales(t, color):
 
 
 def _decode(raw, option, previous, current):
-    if option == CAMERA:
+    if option in CAMERA_DECODES:
         return current["_ue4"]["field"] + (previous["_ue4"]["jitter"] - current["_ue4"]["jitter"])
     if raw.shape[-1] < 2:
         raise ValueError("motion requires at least two channels")
@@ -337,7 +360,10 @@ def _scan(groups, issues, frozen):
                             and t.get("binding") == "cs.srv.3"):
                         match.update(depth=_binding(f, f["_ue4"]["depth"]), source="depth_and_view",
                                      render_size=f["_ue4"]["size"], **f["_ue4"].get("taau", {}))
-                        candidates[_key(match)].append(dict(t, _camera=True))
+                        history = f["_ue4"].get("history")
+                        if history:
+                            match.update(profile=FIVE_TAP_PROFILE, history=_binding(f, history), output_binding="cs.uav.0")
+                        candidates[_key(match)].append(dict(t, _camera=FILTER_CAMERA if history else CAMERA))
             if not candidates:
                 issues.append(dict(frame=frame, reason="no_motion"))
             for match, textures in candidates.items():
@@ -354,6 +380,7 @@ def _scan(groups, issues, frozen):
                 old, prev_color, prior, prev_content = previous
                 reason = _boundary(old, f, prev_color, color)
                 if t.get("_camera") and ("_ue4" not in old or old["_ue4"]["size"] != f["_ue4"]["size"]
+                                          or ("history" in old["_ue4"]) != ("history" in f["_ue4"])
                                           or old["_ue4"].get("taau") != f["_ue4"].get("taau")):
                     reason = "missing_matching_camera"
                 if reason:
@@ -380,7 +407,7 @@ def _scan(groups, issues, frozen):
                 for option in options:
                     delta = _decode(raw, option, old, f)
                     stats = _measure(prior, image, x, y, delta)
-                    if option == CAMERA:
+                    if option in CAMERA_DECODES:
                         movement = np.linalg.norm(f["_ue4"]["field"], axis=-1)
                         physical = movement[np.isfinite(movement)]
                         if physical.size:
@@ -444,10 +471,10 @@ def _audit(best, observations, preview):
         prev, _ = _luma(old_color)
         curr, _ = _luma(color)
         x, y = _grid(*curr.shape)
-        raw = None if option == CAMERA else sample_guide(
+        raw = None if option in CAMERA_DECODES else sample_guide(
             t, color, x, y, f["jitter"] if f["schema"] == REPLAY else None)
         delta = _decode(raw, option, old, f)
-        offset = old["_ue4"]["jitter"] - f["_ue4"]["jitter"] if option == CAMERA else 0
+        offset = old["_ue4"]["jitter"] - f["_ue4"]["jitter"] if option in CAMERA_DECODES else 0
         if preview and not best["preview"] and np.isfinite(delta).all(-1).sum() >= MIN_POINTS:
             _preview(preview, prev, curr, x, y, delta)
             best["preview"] = {"file": preview.name, "frame": f["frame"]}
@@ -456,12 +483,20 @@ def _audit(best, observations, preview):
             if control:
                 controls[name].append(dict(frame=f["frame"], **control))
         prior = [u for u in old["candidates"] if u["kind"] == "motion" and _binding(old, u) == _binding(f, t)]
-        if option == CAMERA:
+        if option in CAMERA_DECODES:
             for name, other in (("previous_motion", old["_ue4"]["field"] + offset), ("jitter_only", offset),
                                 ("no_raster_offset", delta - offset), ("opposite_raster_offset", delta - 2 * offset)):
                 control = _versus(prev, curr, x, y, delta, other)
                 if control:
                     controls[name].append(dict(frame=f["frame"], **control))
+            if option == FILTER_CAMERA:
+                # Previous output should follow the earlier unjittered transform. A second
+                # current-frame image or a static placeholder cannot validate the history role.
+                older, _ = _luma(old["_ue4"]["history"])
+                history, _ = _luma(f["_ue4"]["history"])
+                control = _versus(older, history, x, y, old["_ue4"]["field"], f["_ue4"]["field"])
+                if control:
+                    controls["history_lag"].append(dict(frame=f["frame"], **control))
         elif len(prior) == 1 and option["jittered"] is not True:
             raw_lag = sample_guide(prior[0], old_color, x, y, old["jitter"] if f["schema"] == REPLAY else None)
             lag = _versus(prev, curr, x, y, delta, _decode(raw_lag, option, old, f))
@@ -474,7 +509,7 @@ def _audit(best, observations, preview):
                 continue
             jitter = f["jitter"] if f["schema"] == REPLAY else None
             old_jitter = old["jitter"] if old["schema"] == REPLAY else None
-            z = f["_ue4"]["predicted_z"] if option == CAMERA else sample_guide(depth, color, x, y, jitter)[..., 0]
+            z = f["_ue4"]["predicted_z"] if option in CAMERA_DECODES else sample_guide(depth, color, x, y, jitter)[..., 0]
             unwarped = sample_guide(other[0], old_color, x, y, old_jitter)[..., 0]
             valid_delta = np.isfinite(delta).all(axis=-1)
             safe = np.where(valid_delta[..., None], delta, 0)
@@ -488,16 +523,20 @@ def _audit(best, observations, preview):
                 controls["depth"].append(dict(frame=f["frame"], binding=binding, points=int(valid.sum()),
                                               zero_mae=zero, warp_mae=moved, ratio=moved / zero if zero > 1e-8 else None))
     best["controls"] = dict(controls)
-    for name in ("opposite", "previous_motion", "flip_x", "flip_y", "jitter_only"):
-        if name == "jitter_only" and option != CAMERA:
+    extra = ("no_raster_offset", "opposite_raster_offset", "history_lag") if option == FILTER_CAMERA else ()
+    for name in ("opposite", "previous_motion", "flip_x", "flip_y", "jitter_only", *extra):
+        if name == "jitter_only" and option not in CAMERA_DECODES:
             continue
         trials = controls.get(name, [])
         if len(trials) < MIN_PAIRS:
             best[name] = "indistinguishable_or_missing"
+            if option == FILTER_CAMERA and name in ("previous_motion", "jitter_only", *extra):
+                best["status"] = "insufficient"
+                best["reasons"].append(f"insufficient_{name}_evidence")
             continue
         gain = float(np.median([row["relative_gain"] for row in trials]))
         best[name] = {"median_gain": gain, "pairs": len(trials)}
-        if name in ("opposite", "previous_motion", "jitter_only") and gain < .05 and best["status"] == "pass":
+        if name in ("opposite", "previous_motion", "jitter_only", *extra) and gain < .05 and best["status"] == "pass":
             best["status"] = "insufficient"
             best["reasons"].append(f"cannot_beat_{name}")
     best["resolved_axes"] = [axis for axis in "xy" if isinstance(best[f"flip_{axis}"], dict)
@@ -652,13 +691,13 @@ def analyze(path, out, rules_path=None):
             elif entry["decode"]["encoding"] != "declared" and not isinstance(entry["previous_motion"], dict):
                 entry["status"] = "insufficient"
                 entry["reasons"].append("timing_not_distinguishable")
-            elif entry["decode"] == CAMERA and not isinstance(entry["jitter_only"], dict):
+            elif entry["decode"] in CAMERA_DECODES and not isinstance(entry["jitter_only"], dict):
                 entry["status"] = "insufficient"
                 entry["reasons"].append("camera_not_distinguishable_from_jitter")
             elif entry["ratio"] > .72 or entry["wins"] / n < .75:
                 entry["status"] = "insufficient"
                 entry["reasons"].append("weak_long_window_gain")
-        if dash is not None and entry["decode"] == CAMERA:
+        if dash is not None and entry["decode"] in CAMERA_DECODES:
             entry["dash"] = audit_camera(dash, entry, track["observations"])
             if entry["dash"]["status"] == "measured":
                 census["status"] = "measured"

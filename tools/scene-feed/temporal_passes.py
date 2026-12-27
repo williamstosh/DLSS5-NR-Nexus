@@ -14,6 +14,9 @@ import re
 from struct import unpack_from
 
 
+FIVE_TAP_PROFILE = "ue4-sm5-native-gaussian5/1"
+
+
 class _Incompatible(Exception):
     """Profile failure with a diagnostic identifier safe for the report."""
 
@@ -48,6 +51,31 @@ def _texture_size(view):
     if not all(type(v) is int and 1 <= v <= 16384 for v in size):
         raise _Incompatible("invalid_texture_extent")
     return size
+
+
+def _filter_phase(globals_cb, view_cb, slots, render, output):
+    """Check the native-grid permutation in which b0.c28 contains an extent, not pixel jitter."""
+    if ([slot["format"] for slot in slots] != [2, 10, 21, 11, 22, 10]
+            or _texture_size(output) != render or _texture_size(slots[1]) != render
+            or any(_extent(globals_cb, i) != render for i in (19, 21, 23, 28))
+            or _extent(view_cb, 132) != render
+            or unpack_from("<4I", globals_cb, 20 * 16) != (0, 0, render[0] - 1, render[1] - 1)):
+        raise _Incompatible("different_native_filter_layout")
+
+    # Opposite taps of exp(-k * distance^2) give k from their product relative to
+    # the center and the subpixel phase from their ratio. Reject a different kernel
+    # even if it would produce precisely the offset declared by the view.
+    weights = [unpack_from("<f", globals_cb, i * 16)[0] for i in range(10, 15)]
+    if not all(0 < w < 1 for w in weights) or abs(sum(weights) - 1) > 1e-5:
+        raise _Incompatible("invalid_filter_weights")
+    up, left, center, right, down = weights
+    phase = []
+    for negative, positive in ((left, right), (up, down)):
+        coefficient = -.5 * math.log(negative * positive / (center * center))
+        if abs(coefficient - 2.29) > 1e-5:
+            raise _Incompatible("different_filter_kernel")
+        phase.append(math.log(positive / negative) / (4 * coefficient))
+    return phase
 
 
 def assess_temporal_passes(manifests: list[dict]) -> list[dict]:
@@ -151,7 +179,11 @@ def assess_temporal_passes(manifests: list[dict]) -> list[dict]:
             jitter = unpack_from("<4f", view_cb, 126 * 16)
             jitter_px = [jitter[0] * render[0] / 2, -jitter[1] * render[1] / 2]
             previous_px = [jitter[2] * render[0] / 2, -jitter[3] * render[1] / 2]
-            pixel_phase = unpack_from("<2f", globals_cb, 28 * 16)
+            if _extent(globals_cb, 28):
+                pixel_phase = _filter_phase(globals_cb, view_cb, slots, render, output)
+                row.update(profile=FIVE_TAP_PROFILE, filter_phase_px=pixel_phase)
+            else:
+                pixel_phase = unpack_from("<2f", globals_cb, 28 * 16)
             if (jitter[:2] != projection or not all(abs(v) <= 1 for v in (*jitter_px, *previous_px))
                     or not all(abs(v - p) < 1e-5 for v, p in zip(jitter_px, pixel_phase))):
                 raise _Incompatible("inconsistent_projection_jitter")
@@ -189,6 +221,8 @@ def assess_temporal_passes(manifests: list[dict]) -> list[dict]:
             prior, prior_output = records[previous]
             if prior_output != history:
                 row["reasons"].append("previous_output_not_bound_as_history")
+            elif prior["profile"] != row["profile"]:
+                row["reasons"].append("temporal_profile_change")
             elif prior["rendered_size"] != row["rendered_size"] or prior["output_size"] != row["output_size"]:
                 row["reasons"].append("resolution_transition")
             elif prior["jitter_px_candidate"] != row["previous_jitter_px_candidate"]:

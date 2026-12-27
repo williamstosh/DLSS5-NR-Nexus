@@ -343,6 +343,80 @@ class SceneFeedTests(unittest.TestCase):
         self.assertFalse(source["verified"])
         self.assertEqual(source["reason"], "analyzer_hash_mismatch")
 
+    def native_filter_rows(self, jittered=True):
+        rows = self.camera_rows()
+        previous = None
+        for index, row in enumerate(rows):
+            row.update(shader="0x136A00B7", shader_bytes=8192)
+            color, motion, depth = row["candidates"]
+            motion.update(format=11, row_pitch=96 * 8)
+            row["inputs"][3]["format"] = 11
+            np.zeros((64, 96, 4), "<u2").tofile(self.src / motion["file"])
+            np.linspace(.01, .08, 96 * 64 * 2, dtype="<f4").tofile(self.src / depth["file"])
+            gpath, vpath = [self.src / cb["file"] for cb in row["constant_buffers"]]
+            g, v = [np.fromfile(p, "<f4").reshape(-1, 4) for p in (gpath, vpath)]
+            g[21] = g[28] = v[132] = g[19]
+            g[20].view("<u4")[:] = [0, 0, 127, 79]
+            jitter = (-1)**index * .5
+            v[30, 0] = v[126, 0] = jitter / 64
+            v[126, 2] = -jitter / 64
+            taps = [(0, -1), (-1, 0), (0, 0), (1, 0), (0, 1)]
+            weights = np.exp([-2.29 * ((x - jitter)**2 + y*y) for x, y in taps])
+            g[10:15, 0] = weights / weights.sum()
+            g.tofile(gpath)
+            v.tofile(vpath)
+            # The input's raster phase alternates by a whole pixel relative to the
+            # preceding frame. The history stores the previous unjittered image.
+            world = np.fromfile(self.src / color["file"], "<f2").reshape(64, 96, 4)
+            if previous is None:
+                previous = np.roll(world, (2, -3), axis=(0, 1))
+            if jittered and jitter > 0:
+                np.roll(world, 1, axis=1).tofile(self.src / color["file"])
+            history = row["inputs"][5]
+            history.update(kind="color")
+            name = f"{index}-history.bin"
+            previous.tofile(self.src / name)
+            row["candidates"].append(dict(history, source="d3d11.srv", file=name, frame=row["frame"],
+                                          source_width=128, source_height=80, x=16, y=8, width=96, height=64))
+            previous = world
+        return rows
+
+    def test_native_filter_candidate_binds_history_and_rejects_false_timing(self):
+        rows = self.native_filter_rows()
+        save(self.src, rows)
+        result = analyze(self.src, self.out)
+        candidate = result["motion"][0]
+        self.assertEqual(candidate["status"], "candidate")
+        self.assertEqual(candidate["decode"]["encoding"], "ue4-native-gaussian5-camera/1")
+        self.assertEqual(candidate["match"]["history"]["binding"], "cs.srv.5")
+        self.assertGreater(candidate["history_lag"]["median_gain"], .9)
+        self.assertGreater(candidate["no_raster_offset"]["median_gain"], .9)
+        self.assertTrue(result["dash"]["source"]["verified"])
+        for case in ("foreign_view", "reused_output", "current_as_history", "missing_history", "other_crop"):
+            with self.subTest(case=case):
+                changed = json.loads(json.dumps(rows))
+                for i, row in enumerate(changed):
+                    if case == "foreign_view":
+                        row["view"] = f"other-{i}"
+                    elif case == "reused_output":
+                        row["inputs"][5]["id"] = row["candidates"][3]["id"] = 99
+                    elif case == "current_as_history":
+                        row["candidates"][3]["file"] = row["candidates"][0]["file"]
+                    elif case == "missing_history":
+                        row["candidates"].pop()
+                    else:
+                        row["candidates"][3]["x"] -= 1
+                save(self.src, changed)
+                bad = analyze(self.src, self.root / case)
+                self.assertNotEqual(bad["status"], "candidate")
+                if case == "current_as_history":
+                    self.assertIn("cannot_beat_history_lag", next(t for t in bad["motion"] if "dash" in t)["reasons"])
+
+    def test_native_filter_needs_measurable_jitter_improvement(self):
+        rows = self.native_filter_rows(jittered=False)
+        save(self.src, rows)
+        self.assertNotEqual(analyze(self.src, self.out)["status"], "candidate")
+
     def test_dash_active_grid_crop_transform(self):
         # Off-center capture on an active grid smaller than its padded allocation.
         size, roi = np.array([2573, 1448]), np.array([1024, 576])
