@@ -284,9 +284,9 @@ inline bool OnResolveTexture(api::command_list* list, api::resource, uint32_t, c
   return false;
 }
 
-inline bool OnDepthClear(api::command_list* list, api::resource_view view, const float*, const uint8_t*,
+inline bool OnDepthClear(api::command_list* list, api::resource_view view, const float* depth, const uint8_t*,
                          uint32_t, const api::rect*) noexcept {
-  if (SceneDepthArmed()) Observe([&] {
+  if (depth && SceneDepthArmed()) Observe([&] {
     observer.DepthClearView(ListKey(list), list->get_device()->get_resource_from_view(view).handle, view.handle);
   });
   return false;
@@ -324,7 +324,9 @@ inline std::optional<bool> DepthWriteDirection(std::span<const api::pipeline_sub
         break;
       }
       case Type::depth_stencil_state: state = static_cast<const api::depth_stencil_desc*>(part.data); break;
-      case Type::depth_stencil_format: d32 = *static_cast<const api::format*>(part.data) == api::format::d32_float; break;
+      case Type::depth_stencil_format:
+        d32 = scene_feed::dx12::FloatDepthView(static_cast<DXGI_FORMAT>(*static_cast<const api::format*>(part.data)));
+        break;
       case Type::render_target_formats: color = *static_cast<const api::format*>(part.data) != api::format::unknown; break;
       case Type::blend_state: rgb = (static_cast<const api::blend_desc*>(part.data)->render_target_write_mask[0] & 7) == 7; break;
       case Type::sample_mask:
@@ -380,7 +382,7 @@ inline bool WholeDepthTarget(const D3D12_RESOURCE_DESC& depth, const D3D12_RESOU
                              | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER));
   };
   return whole(depth) && whole(color) && depth.Width == color.Width && depth.Height == color.Height
-         && (depth.Format == DXGI_FORMAT_D32_FLOAT || depth.Format == DXGI_FORMAT_R32_TYPELESS)
+         && scene_feed::dx12::FloatDepthCopy(depth.Format) != DXGI_FORMAT_UNKNOWN
          && (depth.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && (color.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
 }
 
@@ -446,7 +448,9 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
 #if defined(NR_NEXUS_DEV_CONTROL)
         layout = describe(dsv.format, desc);
 #endif
-        if (dsv.type == api::resource_view_type::texture_2d && dsv.format == api::format::d32_float
+        const auto view = static_cast<DXGI_FORMAT>(dsv.format);
+        if (dsv.type == api::resource_view_type::texture_2d && scene_feed::dx12::FloatDepthView(view)
+            && scene_feed::dx12::FloatDepthCopy(view) == scene_feed::dx12::FloatDepthCopy(desc.Format)
             && rtv.type == api::resource_view_type::texture_2d && WholeDepthTarget(desc, reinterpret_cast<ID3D12Resource*>(color)->GetDesc())) {
           width = static_cast<uint32_t>(desc.Width);
           height = desc.Height;
@@ -710,10 +714,10 @@ inline void NativeDepthDraw(ID3D12GraphicsCommandList* list, UINT count, UINT in
 
 inline void NativeDepthClear(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE dsv,
                              D3D12_CLEAR_FLAGS flags, float depth, UINT rect_count) noexcept {
-  if (!SceneDepthArmed()) return;
+  if (!SceneDepthArmed() || !(flags & D3D12_CLEAR_FLAG_DEPTH)) return;
   internal::Observe([&] {
     std::optional<bool> reversed;
-    if (flags == D3D12_CLEAR_FLAG_DEPTH && !rect_count && (depth == 0.f || depth == 1.f)) reversed = depth == 0.f;
+    if (!rect_count && (depth == 0.f || depth == 1.f)) reversed = depth == 0.f;
     observer.DepthClear(reinterpret_cast<uintptr_t>(list), dsv.ptr, reversed);
   });
 }

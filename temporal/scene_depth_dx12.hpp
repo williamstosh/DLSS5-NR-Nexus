@@ -15,6 +15,7 @@
 
 #include "../scene_feed.hpp"
 #include "../submission_tracker.hpp"
+#include "scene_depth_copy_dx12.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/frame_snapshot.h"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
 
@@ -68,6 +69,7 @@ struct DepthSamples {
     D3D12_TEXTURE_COPY_LOCATION dst{};
     dst.pResource = packet.depth_samples.Get();
     dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    // D32 and D32S8 both place their depth plane in 32-bit float texels.
     dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R32_TYPELESS, EDGE, EDGE, 1, PITCH};
     for (UINT row = 0; row < rows; ++row) {
       const UINT y = ((2 * row + 1) * height / rows - EDGE) / 2;
@@ -177,7 +179,7 @@ class DepthPool {
       const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
       const D3D12_RESOURCE_DESC target{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
           .Width = desc.Width, .Height = desc.Height, .DepthOrArraySize = 1, .MipLevels = 1,
-          .Format = DXGI_FORMAT_R32_TYPELESS, .SampleDesc = {1, 0}};
+          .Format = FloatDepthCopy(desc.Format), .SampleDesc = {1, 0}};
       if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &target,
               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&packet->depth)))
           || FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&packet->allocator)))
@@ -268,7 +270,7 @@ inline DepthRead RegisterDepthRead(ID3D12GraphicsCommandList* producer, ID3D12Co
   const auto desc = source->GetDesc();
   if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.MipLevels != 1
       || desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality != 0 || desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
-      || (desc.Format != DXGI_FORMAT_D32_FLOAT && desc.Format != DXGI_FORMAT_R32_TYPELESS)
+      || FloatDepthCopy(desc.Format) == DXGI_FORMAT_UNKNOWN
       || !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
       || (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER))
       || ((desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) && state != D3D12_RESOURCE_STATE_DEPTH_READ)) return {};

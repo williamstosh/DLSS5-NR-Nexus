@@ -629,13 +629,23 @@ int wmain(int argc, wchar_t** argv) try {
     Check(create(&native_info, &mixed_raw) == backend::Result::READY && mixed_raw != nullptr,
           "create an estimating context with native depth normalization");
     const std::unique_ptr<void, backend::DestroyDx12Fn> mixed(mixed_raw, destroy);
+    // Match the non-DSV private snapshot. The companion must create the
+    // R32_FLOAT_X8X24_TYPELESS SRV and consume depth from plane zero.
+    auto packed = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_STATE_COPY_DEST);
+    auto packed_upload = gpu.CreateTextureTransfer(packed.Get());
+    const std::vector<float> packed_values(WIDTH * HEIGHT, .125f);
+    gpu.UploadTexture(packed.Get(), packed_upload, reinterpret_cast<const uint8_t*>(packed_values.data()),
+                      packed_values.size() * sizeof(float), WIDTH * sizeof(float));
+    gpu.Transition(packed.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    gpu.Submit();
     backend::FrameDx12 ordinary{.commands = gpu.list.Get(), .color = color.Get(), .source_generation = 3,
         .visible_width = WIDTH, .visible_height = HEIGHT};
     for (uint32_t sequence = 1; sequence <= 10; ++sequence) {
       ordinary.source_sequence = sequence;
       ordinary.slot = (sequence - 1) % backend::RING_SIZE;
-      ordinary.native_depth = sequence == 9 ? nullptr : native_depth.Get();
-      ordinary.native_depth_inverted = sequence != 8;
+      const bool packed_frame = sequence == 6 || sequence == 7;
+      ordinary.native_depth = packed_frame ? packed.Get() : sequence == 9 ? nullptr : native_depth.Get();
+      ordinary.native_depth_inverted = sequence != 7 && sequence != 8;
       backend::OutputDx12 delivered;
       backend::MotionSourceDx12 origin;
       backend::AmdFlowReceiptDx12 flow{};
@@ -661,7 +671,7 @@ int wmain(int argc, wchar_t** argv) try {
           .source_generation = ordinary.source_generation, .source_sequence = sequence, .slot = ordinary.slot};
       commit_mixed(mixed.get(), &submitted);
       const auto pixels = gpu.ReadTexture(transfer);
-      const auto high = sequence == 9 ? 0x38 : sequence == 8 ? 0x3a : 0x34;
+      const auto high = packed_frame ? (sequence == 7 ? 0x3b : 0x30) : sequence == 9 ? 0x38 : sequence == 8 ? 0x3a : 0x34;
       Check(pixels.size() == WIDTH * HEIGHT * 2, "ordinary full frame depth coverage");
       for (size_t index = 0; index < pixels.size(); index += 2) {
         Check(pixels[index] == 0 && pixels[index + 1] == high, "expected device Z, inverted Z or fallback plane");

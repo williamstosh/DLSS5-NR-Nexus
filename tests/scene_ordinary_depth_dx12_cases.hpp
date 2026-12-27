@@ -35,21 +35,24 @@ struct Geometry {
   ComPtr<ID3D12RootSignature> signature;
   ComPtr<ID3D12PipelineState> pipeline;
   bool first = true;
+  bool packed;
   UINT size;
 
-  Geometry(Gpu& gpu, UINT extent) : size(extent) {
+  Geometry(Gpu& gpu, UINT extent, bool stencil = false) : packed(stencil), size(extent) {
     auto* device = gpu.device.Get();
     const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
     const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         .Width = size, .Height = size, .DepthOrArraySize = 1, .MipLevels = 1,
-        .Format = DXGI_FORMAT_R32_TYPELESS, .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+        .Format = packed ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R32_TYPELESS,
+        .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
     const D3D12_DESCRIPTOR_HEAP_DESC dsv{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV, .NumDescriptors = 1};
     const D3D12_DESCRIPTOR_HEAP_DESC rtv{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1};
     Check(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
               D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&depth)))
           && SUCCEEDED(device->CreateDescriptorHeap(&dsv, IID_PPV_ARGS(&dsv_heap)))
           && SUCCEEDED(device->CreateDescriptorHeap(&rtv, IID_PPV_ARGS(&rtv_heap))), "ordinary DSV and RTV heaps");
-    const D3D12_DEPTH_STENCIL_VIEW_DESC view{.Format = DXGI_FORMAT_D32_FLOAT, .ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D};
+    const D3D12_DEPTH_STENCIL_VIEW_DESC view{.Format = packed ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT : DXGI_FORMAT_D32_FLOAT,
+                                            .ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D};
     device->CreateDepthStencilView(depth.Get(), &view, dsv_heap->GetCPUDescriptorHandleForHeapStart());
 
     constexpr char source[] = R"(
@@ -114,7 +117,17 @@ struct Geometry {
     if (active) observer.ResetList(id);
     list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
     Check(native::PresentSourceUnpredicated(list.Get()), "native list is unpredicated");
-    if (!first) native::Transition(list.Get(), depth.Get(), resting, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    const auto change = [&](bool writing) {
+      D3D12_RESOURCE_BARRIER planes[2]{};
+      planes[0].Transition = {depth.Get(), packed ? 0u : D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                              D3D12_RESOURCE_STATE_DEPTH_WRITE, resting};
+      planes[1].Transition = {depth.Get(), 1, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE};
+      if (writing) {
+        for (auto& plane : planes) std::swap(plane.Transition.StateBefore, plane.Transition.StateAfter);
+      }
+      list->ResourceBarrier(packed ? 2 : 1, planes);
+    };
+    if (!first) change(true);
     first = false;
     native::Transition(list.Get(), color, fixture::PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
     list->SetGraphicsRootSignature(signature.Get());
@@ -124,7 +137,8 @@ struct Geometry {
     list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     if (active) observer.DepthClearView(id, resource, dsv.ptr);
-    list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.f, 0, 0, nullptr);
+    const auto flags = packed ? D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL : D3D12_CLEAR_FLAG_DEPTH;
+    list->ClearDepthStencilView(dsv, flags, 0.f, 0x17, 0, nullptr);
     if (active) {
       observer.DepthPipeline(id, true);
       observer.DepthScissor(id, size, size);
@@ -134,7 +148,11 @@ struct Geometry {
       observer.DrawGeometry(id);
     }
     list->DrawInstanced(3, 1, 0, 0);
-    native::Transition(list.Get(), depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, resting);
+    if (packed) {
+      const D3D12_RECT right{static_cast<LONG>(size / 2), 0, static_cast<LONG>(size), static_cast<LONG>(size)};
+      list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_STENCIL, 0.f, 0xe3, 1, &right);
+    }
+    change(false);
     native::Transition(list.Get(), color, D3D12_RESOURCE_STATE_RENDER_TARGET, fixture::PRESENT);
     if (active) observer.CloseList(id);
     Check(SUCCEEDED(list->Close()), "ordinary game producer close");
@@ -206,6 +224,7 @@ struct Companion {
   ID3D12Resource* plane = nullptr;
   ID3D12Resource* normalized = nullptr;
   d3d12_test::TextureTransfer* readback = nullptr;
+  DXGI_FORMAT expected = DXGI_FORMAT_R32_TYPELESS;
   backend::FrameDx12 input{};
   UINT observed = 0;
   bool warming = false;
@@ -215,7 +234,7 @@ struct Companion {
       ++observed;
       input = frame;
       const auto desc = frame.native_depth->GetDesc();
-      if (!frame.commands || desc.Format != DXGI_FORMAT_R32_TYPELESS
+      if (!frame.commands || desc.Format != expected
           || desc.Width != frame.visible_width || desc.Height != frame.visible_height) return backend::Result::INVALID_INPUT;
       const D3D12_TEXTURE_COPY_LOCATION from{.pResource = frame.native_depth, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
       const D3D12_TEXTURE_COPY_LOCATION to{.pResource = readback->readback.Get(),
@@ -536,9 +555,47 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
   scene::SetEnabled(false);
   present(Mode::OFF);
   Check(retired && !retired->current.load(), "the old generation cannot authorize a reader after disable");
+  camera::observer.RemoveList(reinterpret_cast<uintptr_t>(geometry.list.Get()));
+  geometry = Geometry(gpu, size, true);
+  probe.expected = DXGI_FORMAT_R32G8X24_TYPELESS;
+  readback = gpu.CreateTextureTransfer(geometry.depth.Get());
   scene::SetEnabled(true);
   reach(Mode::READY, "reactivated discovery must reacquire D from new producer submissions");
   Check(retired != native::present_streams.at(&output).ordinary_depth_owner, "restart uses a different live owner");
+
+  Check(present(Mode::READY), "the next D32S8 draw can reuse the independent plane states");
+  {
+    // The original stencil remains in COPY_SOURCE while the private depth
+    // reader transitions plane zero. Read both after the actual NR submission.
+    const native::InjectedCommandScope injected;
+    Check(SUCCEEDED(gpu.allocator->Reset()) && SUCCEEDED(gpu.list->Reset(gpu.allocator.Get(), nullptr)),
+          "reopen for original D32S8 readback");
+    const auto desc = geometry.depth->GetDesc();
+    d3d12_test::TextureTransfer stencil{};
+    gpu.device->GetCopyableFootprints(&desc, 1, 1, 0, &stencil.footprint, &stencil.rows, &stencil.row_bytes,
+                                      &stencil.allocation_bytes);
+    Check(stencil.row_bytes == size && stencil.rows == size, "D32S8 plane one is stencil");
+    stencil.readback = gpu.Buffer(stencil.allocation_bytes, D3D12_HEAP_TYPE_READBACK);
+    const D3D12_TEXTURE_COPY_LOCATION from{.pResource = geometry.depth.Get(),
+        .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 1};
+    const D3D12_TEXTURE_COPY_LOCATION to{.pResource = stencil.readback.Get(),
+        .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = stencil.footprint};
+    gpu.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    auto original = gpu.CreateTextureTransfer(geometry.depth.Get());
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Transition = {geometry.depth.Get(), 0, D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                          D3D12_RESOURCE_STATE_COPY_SOURCE};
+    gpu.list->ResourceBarrier(1, &barrier);
+    gpu.RecordTextureReadback(geometry.depth.Get(), original);
+    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    gpu.list->ResourceBarrier(1, &barrier);
+    submit();
+    Check(gpu.ReadTexture(original) == gpu.ReadTexture(readback), "the original and private float planes agree pixel-for-pixel");
+    const auto bytes = gpu.ReadTexture(stencil);
+    for (UINT i = 0; i < size * size; ++i) {
+      Check(bytes[i] == (i % size < size / 2 ? 0x17 : 0xe3), "the game stencil survives the depth reader unchanged");
+    }
+  }
 
   const auto before_warming = receipts;
   for (unsigned i = 0; i < 12 && !native::present_streams.at(&output).ordinary_depth_pause; ++i) {

@@ -6,6 +6,23 @@
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/scene_graph.h"
 
+namespace renodx::addons::dlss5::scene_feed::dx12 {
+
+inline bool FloatDepthView(DXGI_FORMAT format) noexcept {
+  return format == DXGI_FORMAT_D32_FLOAT || format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+}
+
+// The content probe reads plane zero as floats. A packed D24 image has
+// the same placed pixel size but a different representation.
+inline DXGI_FORMAT FloatDepthCopy(DXGI_FORMAT format) noexcept {
+  if (!FloatDepthView(format) && format != DXGI_FORMAT_R32_TYPELESS && format != DXGI_FORMAT_R32G8X24_TYPELESS) {
+    return DXGI_FORMAT_UNKNOWN;
+  }
+  return ::scene_feed::live_policy::DepthCopyFormat(format);
+}
+
+}  // namespace renodx::addons::dlss5::scene_feed::dx12
+
 namespace renodx::addons::dlss5::temporal_backend::standalone_camera_source {
 
 using ColorAllocation = uint64_t (*)(ID3D12Resource*);

@@ -133,8 +133,8 @@ AMD 和 Intel 用例可分别运行。`sr-provider-vk` 的 `$ffxVkDir` 需包含
 ./tools/run-tests.ps1 -Suite temporal-submission -DevControlMode Off -TemporalCompanionPath build/Release/NR-Nexus/nexus-temporal.dll -ShaderIncludeDirectory build/dlss5.include
 ```
 
-- `ordinary-scene-depth` 使用 WARP、双缓冲 DXGI 和生产 Present 回调，模拟 ReShade 元数据、伴随模块与 NR。核对交替深度、预热、NR 绑定与写回、透明度、未知游戏提交、恒定深度、关闭、退避及恢复。SR 只核对输入交付。
-- 指定 `-TemporalCompanionPath` 时先跑普通 `temporal-submission`，再以实装格式读取对应着色器，在 WARP 上执行 `resolved-depth`。单独验证伴随模块输出、原生 M 和 D 的独立转换、可选平面与估算运动混合，不执行 NGX。两个用例均沿用测试目录的依赖哈希与自动收尾。
+- `ordinary-scene-depth` 使用 WARP、双缓冲 DXGI 和生产 Present 回调，模拟 ReShade 元数据、伴随模块与 NR。核对交替深度、预热、NR 绑定与写回、透明度、未知游戏提交、恒定深度、关闭、退避及恢复。重启观察时从 D32 切换到 D32S8，比较游戏深度与当帧快照的每个像素，确认分开转换状态的模板面仍保留两区原值。SR 只核对输入交付。
+- 指定 `-TemporalCompanionPath` 时先跑普通 `temporal-submission`，再以实装格式读取对应着色器，在 WARP 上执行 `resolved-depth`。单独验证伴随模块输出、原生 M 和 D 的独立转换、可选平面与估算运动混合，包含 D32S8 快照经深度视图归一化到 R16 的正反向读回，不执行 NGX。两个用例均沿用测试目录的依赖哈希与自动收尾。
 
 ## NVIDIA VSR（D3D12）
 

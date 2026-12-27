@@ -1228,6 +1228,9 @@ class Observer {
       }
       const auto& transition = barrier.Transition;
       if (reinterpret_cast<uintptr_t>(transition.pResource) != resource) continue;
+      // Accepted DSVs have one mip and one layer. Subresource 1, when
+      // present, can only change stencil. The reader touches plane 0 alone.
+      if (transition.Subresource == 1) continue;
       if (barrier.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE
           || (transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && transition.Subresource != 0)) {
         depth.invalid = true;
