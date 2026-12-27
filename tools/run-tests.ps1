@@ -20,7 +20,7 @@ param(
     [string]$LookChainReplayInput,
     [string]$LookChainReplayRois,
     [ValidateSet('Images','Timing')][string]$LookChainReplayMode = 'Images',
-    [ValidateSet('foveated-upscaled','foveated-upscaled-monitor','present-fx','mixed-present','render-stage','uniform-cost','sr-runtime-vk','sr-provider-vk','sr-xess-provider-vk')][string]$VulkanCase,
+    [ValidateSet('foveated-upscaled','foveated-upscaled-monitor','present-fx','mixed-present','render-stage','present-guide-return-failure','uniform-cost','sr-runtime-vk','sr-provider-vk','sr-xess-provider-vk')][string]$VulkanCase,
     [switch]$VulkanNativeNgx,
     [string]$VulkanFfxDirectory,
     [string]$NativeNgxProjectIdPath,
@@ -57,9 +57,13 @@ if ($SourceRoot.TrimEnd('\','/') -ne $repositoryRoot.TrimEnd('\','/') -and $UiPr
 }
 $HostRoot = [IO.Path]::GetFullPath($HostRoot)
 $ShaderIncludeDirectory = [IO.Path]::GetFullPath($ShaderIncludeDirectory)
+$vulkanGuideReturn = $Suite -contains 'vulkan-control-mask' -and $VulkanCase -eq 'present-guide-return-failure'
+if ($vulkanGuideReturn -and !$BuildOnly -and (!$TemporalCompanionPath -or $SoftwareOnly)) {
+    throw 'Vulkan guide return uses a native GPU and the matching -TemporalCompanionPath.'
+}
 if ($TemporalCompanionPath) {
-    if ($Suite -notcontains 'temporal-submission') {
-        throw '-TemporalCompanionPath requires the temporal-submission suite.'
+    if ($Suite -notcontains 'temporal-submission' -and !$vulkanGuideReturn) {
+        throw '-TemporalCompanionPath requires temporal-submission or the Vulkan present-guide-return-failure case.'
     }
     $TemporalCompanionPath = (Resolve-Path -LiteralPath $TemporalCompanionPath).Path
     $temporalGuidesShader = (Resolve-Path -LiteralPath (Join-Path $ShaderIncludeDirectory 'embed/temporal_guides.cso')).Path
@@ -637,7 +641,7 @@ foreach ($item in $Suite) {
     if ($explicitMode) { $executableHash = (Get-FileHash -LiteralPath $exe).Hash }
     $dependencyFile = Join-Path $directory 'dependencies.json'
     $inputPaths = @($sourceFile, $PSCommandPath) + $auditInputs
-    if ($item -eq 'temporal-submission' -and $TemporalCompanionPath) {
+    if ($TemporalCompanionPath -and ($item -eq 'temporal-submission' -or ($item -eq 'vulkan-control-mask' -and $vulkanGuideReturn))) {
         $inputPaths += @($TemporalCompanionPath, $temporalGuidesShader)
     }
     if ($item -in @('standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12')) { $inputPaths += $vfgFfxLibraries }
@@ -1143,7 +1147,11 @@ foreach ($item in $Suite) {
             $depthShader = Join-Path $SourceRoot 'shaders/bridge_depth.cs_5_0.hlsl'
             Invoke-TestProcess $exe $directory 'test' @($depthShader, (Join-Path $SourceRoot 'shaders/bridge_motion.cs_5_0.hlsl'))
         } elseif ($item -eq 'vulkan-control-mask' -and $VulkanCase) {
-            if (-not $vulkanSr -and $VulkanCase -ne 'uniform-cost') { Invoke-TestProcess $exe $directory $VulkanCase @("--$VulkanCase") }
+            if ($vulkanGuideReturn) {
+                Invoke-TestProcess $exe $directory $VulkanCase @("--$VulkanCase", ('"' + $TemporalCompanionPath + '"'))
+            } elseif (-not $vulkanSr -and $VulkanCase -ne 'uniform-cost') {
+                Invoke-TestProcess $exe $directory $VulkanCase @("--$VulkanCase")
+            }
         } elseif ($item -eq 'host-gui-dx12' -and $HostGuiShaderDirectory) {
             Invoke-TestProcess $exe $directory 'test' @($HostGuiShaderDirectory)
         } else {
