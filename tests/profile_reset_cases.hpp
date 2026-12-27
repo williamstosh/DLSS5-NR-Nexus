@@ -276,7 +276,7 @@
       Check(profile::state.slots[1].overrides.at("NRIntensity") == 0.375f,
             "The user's Balanced Slot has a personal edit, not the original recipe.");
       Check(adapter::Apply({.scope = presets::Scope::FULL,
-                            .settings = {{"NRDLSSMFGMultiplier", 4u}, {"NRIndependentFGFrayxelHudProtection", 0u},
+                            .settings = {{"NRDLSSMFGMultiplier", 4u}, {"NRIndependentFGFrayxelHudProtection", 1u},
                                          {"UiHudAnchor", 8}, {"UiHudOffsetX", 23.f}}}, true, false, &error),
             "Keep explicitly changed frame-generation and monitor settings across the picture reset.");
       const auto before = profile::state;
@@ -291,12 +291,12 @@
                 && adapter::ReadSetting("NRPreset") == data::kBalancedPreset,
             "Max/custom returns to exact built-in Balanced single Pass 67%, with all inactive-pass settings reset.");
       Check(adapter::ReadSetting("NRDLSSMFGMultiplier") == 4u
-                && adapter::ReadSetting("NRIndependentFGFrayxelHudProtection") == 0u
+                && adapter::ReadSetting("NRIndependentFGFrayxelHudProtection") == 1u
                 && adapter::ReadSetting("UiHudOffsetX") == 23.f,
             "Picture reset preserves the separate frame generation and monitor settings.");
       runtime::LoadConfiguration();
       Check(profile::Snapshot() == standard_balanced && adapter::ReadSetting("NRDLSSMFGMultiplier") == 4u
-                && adapter::ReadSetting("NRIndependentFGFrayxelHudProtection") == 0u
+                && adapter::ReadSetting("NRIndependentFGFrayxelHudProtection") == 1u
                 && adapter::ReadSetting("UiHudOffsetX") == 23.f && disk().selected.empty(),
             "Configuration reload preserves standard Balanced, other pages, and the detached saved selection.");
     }

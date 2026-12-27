@@ -1,6 +1,6 @@
 # Frayxel native D3D12 verification
 
-`-Production` checks whether the production consumer discovers the optional HUD setter on its actual SDK and, when present, applies it while submitted frame slots are in flight. Supply `-SdkPath` to compare the 0.8.3 extension, 0.8.4 extension or an unmodified upstream SDK. `-HudProtection` supports either enhanced SDK when the matching unmodified version is supplied in `-StockSdkPath`; it checks the named export and the version-specific capability bit. See the [0.8.4 fixed-HUD, GPU cost and real-display measurements](frayxel-084-update.md).
+`-Production` checks whether the production consumer discovers the optional HUD setter on its actual SDK and, when present, applies the Nexus default-off preference before recording the first group and exercises explicit switching while submitted frame slots are in flight. Supply `-SdkPath` to compare the 0.8.3 extension, 0.8.4 extension or an unmodified upstream SDK. `-HudProtection` supports either enhanced SDK when the matching unmodified version is supplied in `-StockSdkPath`; it checks the named export and the version-specific capability bit. See the [0.8.4 fixed-HUD, GPU cost and real-display measurements](frayxel-084-update.md).
 
 Run from the NR Nexus source directory after preparing the locked redistributable SDK with `tools/setup-frayxel.ps1`. The isolated executable is built and retired using the existing fixture lifecycle. Its input identity, GPU and output are recorded under the selected project `tmp` directory.
 
@@ -17,7 +17,7 @@ The production fixture exercises `frayxel::Stream` directly through Begin, its r
 
 ## Integration choices
 
-The development build uses the [upstream 0.8.4 source revision](https://github.com/shiquc/Frayxel-Frame-Generation/tree/ea8e3e5a688866ae757e3d17a2b884f34adbb737) and its real-time V2 contract. It supplies images to the active Streamline session; it does not present additional frames itself. The historical 0.8.1 measurements below describe the initial Nexus integration.
+The development build uses the [upstream 0.8.4 source revision](https://github.com/shiquc/Frayxel-Frame-Generation/tree/ea8e3e5a688866ae757e3d17a2b884f34adbb737) and its real-time V2 contract. It supplies images to the active Streamline session; it does not present additional frames itself. The historical 0.8.1 measurements below describe the initial Nexus integration. The recorded-image benchmark (test-frayxel-quality.ps1) explicitly retains the enhanced arm for reproducibility across product defaults.
 
 | Upstream feature | How Nexus uses it |
 |---|---|

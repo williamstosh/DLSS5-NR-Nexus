@@ -140,6 +140,7 @@
 #include "presentmon_client.hpp"
 #include "ui/fg_route.hpp"
 #include "ui/independent_fg_panel.hpp"
+#include "temporal/frayxel_configuration.hpp"
 #include "ui/frame_metrics.hpp"
 #include "ui/state_card.hpp"
 #include "ui/strings.hpp"
@@ -2729,7 +2730,7 @@ inline constexpr uint32_t kNvidiaVfgEngine = static_cast<uint32_t>(ui::independe
 inline std::atomic<ui::independent_fg_panel::DlssMfgChoice> dlss_mfg_startup{};
 inline std::atomic_uint32_t dlss_mfg_model{ui::independent_fg_panel::kDefaultDlssMfgModel};
 inline std::atomic_uint32_t independent_frayxel_quality{0};
-inline std::atomic_uint32_t independent_frayxel_hud_protection{1};
+inline std::atomic_uint32_t independent_frayxel_hud_protection{temporal_backend::frayxel::DEFAULT_HUD_PROTECTION};
 inline std::atomic_uint32_t frayxel_startup_quality{0};
 inline std::atomic_uint32_t dlss_mfg_multiplier{3};
 inline std::atomic_uint32_t dlss_mfg_dynamic{1}, dlss_mfg_dynamic_target{0}, dlss_mfg_dynamic_maximum{0};
@@ -35826,7 +35827,8 @@ inline constexpr Setting kSetDlssMfgModel{
 inline constexpr Setting kSetFrayxelQuality{
     ui::independent_fg_panel::kFrayxelQualityKey, &independent_frayxel_quality, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetFrayxelHudProtection{
-    ui::independent_fg_panel::kFrayxelHudProtectionKey, &independent_frayxel_hud_protection, 1u, SettingEffect::kNone};
+    ui::independent_fg_panel::kFrayxelHudProtectionKey, &independent_frayxel_hud_protection,
+    temporal_backend::frayxel::DEFAULT_HUD_PROTECTION, SettingEffect::kNone};
 inline constexpr Setting kSetDlssMfgMultiplier{
     ui::independent_fg_panel::kDlssMfgMultiplierKey, &dlss_mfg_multiplier, 3u, SettingEffect::kNone};
 inline constexpr Setting kSetDlssMfgDynamic{

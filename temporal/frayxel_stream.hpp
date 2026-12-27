@@ -16,6 +16,7 @@
 
 #include "../third_party/temporal/Frayxel/frayxel_rt_d3d12.h"
 #include "frayxel_bgra.hpp"
+#include "frayxel_configuration.hpp"
 #include "frayxel_ui.hpp"
 #include "host_gui_hdr_layer.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -122,7 +123,7 @@ class Stream {
   void Invalidate() noexcept { previous_epoch_ = previous_real_ordinal_ = previous_id_ = 0; }
   bool Begin(uint64_t epoch, uint64_t seq, uint64_t time_ns, DXGI_COLOR_SPACE_TYPE space,
              bool reset, bool nonblocking = false, uint64_t real_ordinal = 0,
-             bool additional_hud_protection = true) noexcept {
+             bool additional_hud_protection = DEFAULT_HUD_PROTECTION) noexcept {
     if (!capacity_ || active_ || !seq || !epoch || !Collect()) return false;
     const auto free = [&]() -> Slot* {
       for (uint32_t i = 0; i < slots_.size(); ++i) {
@@ -571,6 +572,8 @@ class Stream {
                                                                               : FXRT_STANDARD;
     const FxRtConfig config{sizeof(config), FXRT_FLOW, variant, 0, nullptr, options, FX_LUMA_FLOAT16};
     if (api_.create(lane_.Get(), &config, 0, &handle_) != FXRT_OK || !handle_) return false;
+    // Creating the SDK stream restores its own extension default (on).
+    // ApplyAdditionalHudProtection synchronizes it with the Nexus preference before recording.
     additional_hud_applied_ = true;
     verified_format_ = DXGI_FORMAT_UNKNOWN;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -808,7 +811,7 @@ class Stream {
   FxRtRecordPhases12Fn phases_ = nullptr;
   FxRtRecordViews12Fn views_ = nullptr;
   FxRtSetNexusHudProtection12Fn set_hud_protection_ = nullptr;
-  bool additional_hud_requested_ = true, additional_hud_applied_ = true;
+  bool additional_hud_requested_ = DEFAULT_HUD_PROTECTION, additional_hud_applied_ = true;
   uint32_t sdk_version_ = 0, sdk_caps_ = 0;
   InputPath input_path_ = InputPath::DIRECT;
   FxRtStream12* handle_ = nullptr;

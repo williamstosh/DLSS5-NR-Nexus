@@ -526,7 +526,7 @@ class Window {
     if (!frayxel_->Begin(source.source_epoch, source.source_sequence,
                          source.source_time_ns > 0 ? static_cast<uint64_t>(source.source_time_ns) : 0,
                          source.color_space, source.discontinuity, source.do_not_wait, 0,
-                         !read_frayxel_hud_ || read_frayxel_hud_())) return receipt->result;
+                         (read_frayxel_hud_ ? read_frayxel_hud_() : frayxel::DEFAULT_HUD_PROTECTION))) return receipt->result;
     if (++present_id_ == 0) ++present_id_;
     const bool separate = source.ui && frayxel_->SetUiLayer(base, source.final_color, source.ui, source.color_state,
                                                              source.premultiplied_ui);

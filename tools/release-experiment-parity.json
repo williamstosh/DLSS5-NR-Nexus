@@ -1725,7 +1725,7 @@
         ["dlssnr.hpp", "inline constexpr Setting kSetFrayxelQuality{"],
         ["dlssnr.hpp", "inline constexpr Setting kSetFrayxelHudProtection{"],
         ["temporal/frayxel_stream.hpp", "bool ApplyAdditionalHudProtection() noexcept"],
-        ["temporal/standalone_dlss_mfg.hpp", "!read_frayxel_hud_ || read_frayxel_hud_()"],
+        ["temporal/standalone_dlss_mfg.hpp", "read_frayxel_hud_ ? read_frayxel_hud_() : frayxel::DEFAULT_HUD_PROTECTION"],
         ["game_native_frayxel.hpp", "group.real_ordinal, independent_frayxel_hud_protection.load"],
         ["temporal/standalone_dlss_mfg.hpp", "WindowResult PrepareFrayxel("],
         ["temporal/frayxel_stream.hpp", "result.currentId == id_ ? result.validMask : 0;"],

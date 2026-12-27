@@ -3,6 +3,7 @@
 
 #include "../fg_route_disk.hpp"
 #include "../fg_route_demand.hpp"
+#include "../temporal/frayxel_configuration.hpp"
 
 namespace fg_route_tests {
 
@@ -47,6 +48,13 @@ void CheckRawCompatibility(Check check) {
               && Groups("NRIndependentFGFrayxelQuality") == MFG,
           "Frayxel keeps its append-only saved ID and quality in the MFG transaction");
     const auto wanted = demand::Read(raw, route.route, routes::Algorithm::FRAYXEL);
+    constexpr auto fallback = renodx::addons::dlss5::temporal_backend::frayxel::DEFAULT_HUD_PROTECTION;
+    constexpr const char* hud_key = "NRIndependentFGFrayxelHudProtection";
+    check(Number(raw, hud_key, 0, 1).value_or(fallback) == 0u, "absent enhancement keeps the light default");
+    auto legacy = raw;
+    legacy[hud_key] = "1";
+    check(Number(legacy, hud_key, 0, 1).value_or(fallback) == 1u,
+          "explicit legacy enhancement is not replaced by the new default");
     auto toggled = raw;
     toggled["NRIndependentFGFrayxelHudProtection"] = "0";
     check(Groups("NRIndependentFGFrayxelHudProtection") == MFG

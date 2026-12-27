@@ -144,7 +144,8 @@ int wmain(int argc, wchar_t** argv) {
         }
       } else {
         const auto time_ns = capture_ns.empty() ? (serial+1)*16666667ull : capture_ns[right]-capture_ns.front()+1;
-        Check(fx.Begin(1,serial+1,time_ns,space,false),"Frayxel group");
+        // Historical same-input benchmark explicitly measures the enhanced SDK arm.
+        Check(fx.Begin(1,serial+1,time_ns,space,false,false,0,true),"Frayxel group");
         const auto producer_start=clock_type::now();
         for(unsigned j=1;j<factor;++j) {
           const auto phase=fx.Acquire({gpu.list.Get(),source.Get(),targets[j-1].Get(),factor-1,j,false});

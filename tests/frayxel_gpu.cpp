@@ -381,6 +381,9 @@ void Production(Gpu& gpu, const wchar_t* dll, Encoding encoding, bool bgra,
     for (unsigned phase = 1; phase <= count; ++phase) {
       const fx::sl_output::PhaseRequest request{gpu.list.Get(), input.Get(), targets[phase-1].Get(), count, phase, reset};
       const auto output = stream.Acquire(request);
+      if (stream.SupportsAdditionalHudProtection()) {
+        Check(!stream.AdditionalHudProtectionActive(), "product enhancement off before first and all recorded phases");
+      }
       if (warmup) {
         Check(!output.image, "production warmup must decline output");
         continue;
@@ -756,13 +759,18 @@ void TypedViewSlots(Gpu& gpu, const wchar_t* dll, bool exercise_hud = false) {
   unsigned submitted = 0;
   for (unsigned i = 0; i < work.size(); ++i) {
     auto& w = work[i];
-    if (!stream.Begin(1, i + 1, 16666667ull * (i + 1), space, false, true, 0, !exercise_hud || i % 2 == 0)) {
+    const bool began = (i == 0
+        ? stream.Begin(1, i + 1, 16666667ull * (i + 1), space, false, true)
+        : stream.Begin(1, i + 1, 16666667ull * (i + 1), space, false, true, 0, exercise_hud && i % 2 == 1));
+    if (!began) {
       all_recorded = false;
       break;
     }
     const auto output = stream.Acquire({w.list.Get(), w.source.Get(), w.target.Get(), 1, 1, false});
-    if (exercise_hud) all_recorded &= stream.SupportsAdditionalHudProtection()
-        && stream.AdditionalHudProtectionActive() == (i % 2 == 0);
+    if (exercise_hud) {
+      all_recorded &= stream.SupportsAdditionalHudProtection()
+          && stream.AdditionalHudProtectionActive() == (i % 2 == 1);
+    }
     all_recorded &= stream.Recorded() && stream.LastInputPath() == fx::Stream::InputPath::TYPED_VIEW
         && (i == 0 ? !output.image : output.image && stream.ValidGroup());
     if (output.image) {
