@@ -579,6 +579,57 @@ inline ui::MonitorOutputRates ReadIndependentMonitorRates(const output_framerate
           .accepted_multiplier = cadence.accepted.Read(now), .independent_attached = true};
 }
 
+inline std::string SceneUsage(const scene_feed::Snapshot& snapshot, int64_t now) {
+  if (!snapshot.frame.output || now < snapshot.observed_ns || now - snapshot.observed_ns > kPresentGuideMaxAgeNs) return {};
+  using scene_feed::Source;
+  const auto source_name = [](Source source) {
+    switch (source) {
+      case Source::GAME: return ui::Tr("Game or mod");
+      case Source::DISCOVERED: return ui::Tr("Discovered");
+      case Source::RECONSTRUCTED: return ui::Tr("Reconstructed");
+      case Source::AMD: return ui::Tr("AMD FidelityFX");
+      case Source::NVOF: return ui::Tr("NVIDIA Optical Flow");
+      case Source::PLANE: return ui::Tr("Depth plane");
+      case Source::NEUTRAL: return ui::Tr("Neutral input");
+      default: return ui::Tr("No current input");
+    }
+  };
+  // Only actual readers belong in the monitor. An earlier completed base
+  // can still be the most recent delivery when this frame begins.
+  constexpr std::array readers{"NR", "SR", "FG"};
+  std::string usage;
+  for (size_t index = 0; index < readers.size(); ++index) {
+    const auto reader = static_cast<scene_feed::Consumer>(index);
+    if (reader == scene_feed::Consumer::SR && snapshot.LatestGameTaa()
+        && snapshot.Recent(scene_feed::Consumer::GAME_TAA, now)) {
+      if (!usage.empty()) usage += "\n";
+      usage += ui::Tr("Using game TAA");
+      continue;
+    }
+    const auto& receipt = snapshot.consumers[index];
+    if (!receipt.count || !snapshot.Recent(reader, now) || receipt.sequence > snapshot.frame.source.sequence
+        || (reader != scene_feed::Consumer::SR && snapshot.frame.source.sequence - receipt.sequence > 1)
+        || (receipt.motion == Source::NONE && receipt.depth == Source::NONE)) continue;
+    if (!usage.empty()) usage += "\n";
+    usage += readers[index];
+    usage += "  ";
+    usage += ui::Tr("Motion");
+    usage += " ";
+    usage += source_name(receipt.motion);
+    usage += " · ";
+    usage += ui::Tr("Depth");
+    usage += " ";
+    usage += source_name(receipt.depth);
+  }
+  if (snapshot.plan.availability == scene_feed::Availability::LOST) {
+    if (!usage.empty()) usage += "\n";
+    usage += ui::Tr("Input lost");
+  } else if (usage.empty() && snapshot.plan.availability == scene_feed::Availability::INSUFFICIENT) {
+    return ui::Tr("Waiting for evidence");
+  }
+  return usage;
+}
+
 inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     const std::optional<fg::xefg::StatusSnapshot>* observed_xefg = nullptr, bool include_chain = true) {
   auto& cached = monitor_snapshot;
@@ -599,6 +650,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       ? cadence.output : output_framerate::OutputIdentity{});
   auto output_rate = output_framerate::Read(matched_output, now);
   const auto& output = output_rate.output;
+  auto scene_output = output;
   const bool adaptive_sizing = nr_adaptive_enabled.load();
   std::array<uint64_t, 3> adaptive_sources{};
   if (adaptive_sizing && output) {
@@ -638,6 +690,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     if (device != nullptr && device->get_api() == reshade::api::device_api::vulkan && owner->get_back_buffer_count() != 0) {
       const auto observation = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(device->get_native()),
           reinterpret_cast<VkImage>(owner->get_current_back_buffer().handle));
+      scene_output = observation.output_identity;
       if (observation.independent_attached && (observation.mfg ? vk::VulkanFgRequested() : EstimatedIndependentFgEnabled())) {
         output_rates = {.submitted = observation.submitted_fps, .accepted_multiplier = observation.accepted_multiplier,
                         .independent_attached = true};
@@ -1441,6 +1494,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   summary.resolution_tip = ui::Tr("No current completed sample");
   ui::MonitorInputs monitor{.card = card, .now_ns = now, .output_rates = output_rates, .fg_pacing_owner = pacing_owner};
   monitor.summary = summary;
+  if (need_monitor && scene_output) monitor.scene = SceneUsage(scene_feed::Read(scene_output), now);
   if (dlaa_requested) {
     const auto selected = std::ranges::find_if(present_streams, [&](const auto& entry) {
       return output && entry.second.application_output == output;

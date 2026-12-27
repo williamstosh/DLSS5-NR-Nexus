@@ -1,6 +1,38 @@
 {
   "rows": [
     {
+      "id": "scene-feed",
+      "state": "ready",
+      "intent": ["NRSceneMotionPolicy", "NRTemporalGuideEstimation"],
+      "commands": [],
+      "producer": "The application frame identifies the output, generation and sequence. DX11 also recognizes matching UE4 dispatches. Native and reconstructed motion carry distinct provenance.",
+      "consumer": "NR, SR and guide-dependent FG select fields per consumer on DXGI and Vulkan. The detailed monitor reads their receipts.",
+      "success": "A current native pair can avoid estimation. Forced flow preserves available depth and can coexist with Required NR on native motion. Only a verified native pair qualifies for recommendations.",
+      "refusal": "Stale, repeated, generated and unrelated media inputs cannot prove a current native pair. Reconstructed motion cannot satisfy Required NR.",
+      "fallback": "Estimate missing motion only when enabled. Preserve valid depth independently and leave unavailable consumers unconfirmed.",
+      "sources": [
+        ["dlssnr.hpp", "return TemporalGuideEstimationEnabled() && scene_motion_policy.load(std::memory_order_relaxed) == 1;"],
+        ["dlssnr.hpp", "scene_feed::dx11::InstallConstantEvents();"],
+        ["addon.cpp", "nr::scene_feed::dx11::UninstallConstantEvents();"],
+        ["temporal/scene_constants_dx11.hpp", "inline void InstallConstantEvents()"],
+        ["scene_feed.hpp", "plan.native_motion = motion && (require || (optional && !plan.forced_flow));"],
+        ["scene_feed.hpp", "plan.reliable_pair = motion && depth && evidence.jitter && evidence.exact_view && !frame.discontinuity;"],
+        ["present_path.hpp", "const auto selection = scene_feed::Resolve(application, {"],
+        ["temporal_window.hpp", "const bool interested = full && (demand.nr || demand.fg || temporal_pass || dlaa_consumer)"],
+        ["temporal/vk_native_guides.hpp", "const auto plan = scene_feed::Resolve(frame, demand, {"],
+        ["temporal/vk_window.hpp", "scene_feed::Observe(scene_frame, window->source_epoch, selection, now);"],
+        ["temporal/vk_window.hpp", "scene_feed::MotionSource(receipt.GenerationSource()), SceneDepth(generated.depth_source)"],
+        ["monitor_runtime.hpp", "monitor.scene = SceneUsage(scene_feed::Read(scene_output), now);"]
+      ],
+      "cases": [
+        {"suite": "scene-feed-dx11", "name": "test", "log": "test", "existingTrace": true, "receipt": "^PASS scene-feed-dx11 dev={dev}$", "scenarios": ["dispatch"], "expect": {"dispatch": "^DX11 scene feed WARP passed$"}},
+        {"suite": "scene-ue4-dx11", "name": "test", "log": "test", "existingTrace": true, "receipt": "^PASS scene-ue4-dx11 dev={dev}$", "scenarios": ["fields"], "expect": {"fields": "^WARP UE4 pass, constants, motion, depth, state and history write OK$"}},
+        {"suite": "ui", "name": "monitor-session", "log": "monitor-session", "existingTrace": true, "receipt": "^PASS production guide estimation master configuration and effective requests$", "scenarios": ["policy"], "expect": {"policy": "^PASS scene TAA and motion policy configuration$"}},
+        {"suite": "bridge-motion", "name": "ordinary-present-watchdog", "log": "warp-ordinary-present-watchdog", "existingTrace": true, "receipt": "^PASS case=ordinary-present-watchdog evidence=WARP\\+MOCK dev={dev} contract=strict_pair async_pending_next_frame=NOT_APPLICABLE$", "scenarios": ["decoded", "grids", "split-video", "reconstructed"], "expect": {"decoded": "^PASS DX11 NR decoded UV motion, reversed depth, stale frame, required and forced flow$", "grids": "^PASS DX11 NR TAAU output and guide grids, game priority and mixed-field receipts$", "split-video": "^PASS Required video NR and forced FG share one depth and two motion fields$", "reconstructed": "^PASS DX11 scene FG reconstructed and forced motion over discovered depth$"}},
+        {"suite": "fg-native", "name": "present-guide-models", "log": "present-guide-models", "existingTrace": true, "receipt": "^PASS present-guide-models evidence=WARP\\+MOCK real_neutral=warm slots=3 model_recording=actual_warp real_Service_submission=actual_warp original_provider=mock$", "scenarios": ["direct", "split"], "expect": {"direct": "^PASS DX12 direct NR depth capture, predication and exact producer retirement$", "split": "^PASS DX12 NR forced flow with native FG motion and shared game depth$"}}
+      ]
+    },
+    {
       "id": "scene-taa-dx11",
       "state": "ready",
       "intent": ["NRSceneTAA", "NRUnifiedDLSSSR"],

@@ -39156,6 +39156,15 @@ inline FrameGenerationSwitch ProjectFrameGenerationSwitch(const reshade::api::de
               : (!fg_toggle_available || (dlss_controls && !mfg_modes && !requested))};
 }
 
+inline output_framerate::OutputIdentity SceneOutput(reshade::api::effect_runtime* runtime) {
+  const auto* device = runtime ? runtime->get_device() : nullptr;
+  if (device && device->get_api() == reshade::api::device_api::vulkan && runtime->get_back_buffer_count() != 0) {
+    return vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(device->get_native()),
+        reinterpret_cast<VkImage>(runtime->get_current_back_buffer().handle)).output_identity;
+  }
+  return MatchRuntimeOutput(runtime);
+}
+
 inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
   namespace panel = ui::independent_fg_panel;
   const auto* device = runtime ? runtime->get_device() : nullptr;
@@ -42827,6 +42836,13 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
   }
   ui::SectionCaption(ui::text::kResources, nullptr, false);
   DrawHdrSignalDiagnostics(hdr::Snapshot());
+  if (const auto output = SceneOutput(runtime)) {
+    const auto snapshot = scene_feed::Read(output);
+    if (const auto usage = SceneUsage(snapshot, SteadyNowNs()); !usage.empty()) {
+      ui::RowLabel("Scene data");
+      ImGui::TextWrapped("%s", usage.c_str());
+    }
+  }
   if (TemporalGuideEstimationEnabled()) {
     DrawAmdMotionAnalysis(ObserveMotionEstimator(runtime).amd, /*show_status=*/true, /*diagnostics=*/true);
   }

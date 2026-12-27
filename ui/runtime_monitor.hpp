@@ -107,6 +107,7 @@ struct MonitorInputs {
   const MonitorHistory* history = nullptr;
   std::string gpu_notice;
   std::string dlaa;
+  std::string scene;
   std::string hotkey;
   std::string mode_hotkey;
 };
@@ -514,6 +515,9 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       } else {
         field("DLAA", inputs.dlaa);
       }
+    }
+    if (state->detailed && !inputs.scene.empty()) {
+      DrawHudText(inputs.scene.c_str(), contrast_text, true);
     }
     if (!inputs.edit_reuse_effective.empty()) {
       if (contrast_text) {
