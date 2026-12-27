@@ -789,29 +789,46 @@ inline void RetirePresentWindows(VkDevice device, VkSwapchainKHR swapchain = VK_
 
 #include "vk_present_native.hpp"
 
-// The application's list can be recorded before it acquires an image.
-// Protect a direct destination exactly. An unbound intermediate can only
-// veto work, never supply its guides or a successful delivery receipt.
-inline void ReserveLiteRenderVk(VkDevice device, VkCommandBuffer commands, VkImage output) {
-  std::shared_lock registry(present_windows.mutex);
-  const bool direct = output && std::ranges::any_of(present_windows.windows, [&](const auto& entry) {
-    return entry.second->device.device == device
-        && std::ranges::find(entry.second->images, output, &PresentSlot::image) != entry.second->images.end();
+// A successful SR can consume an edited private color before acquisition.
+// Only the matching output and an actual queue submission can veto fallback.
+inline void RecordLiteRenderVk(const PresentSrTarget& target, VkCommandBuffer commands) {
+  auto& window = *target.owner;
+  std::shared_lock calls(window.calls);
+  if (!window.accepting) return;
+  std::unique_lock lock(window.native_guides_mutex);
+  const auto destination = target.slot ? target.slot->image : VK_NULL_HANDLE;
+  auto& records = window.lite_recordings;
+  const auto reusable = std::ranges::find_if(records, [&](const auto& item) {
+    return item.destination == destination && item.proof->recording_ended.load(std::memory_order_acquire);
   });
-  for (const auto& [_, window] : present_windows.windows) {
-    if (window->device.device != device || !window->CanPresentNr()) continue;
-    if (direct && std::ranges::find(window->images, output, &PresentSlot::image) == window->images.end()) continue;
-    std::unique_lock lock(window->native_guides_mutex);
-    auto proof = std::make_shared<GuideSubmitProof>();
-    proof->expected = window->device.game_queue;
-    guide_submissions.Register(commands, proof);
-    auto& records = window->lite_recordings;
-    const auto reusable = std::ranges::find_if(records, [&](const auto& item) {
-      return item.destination == (direct ? output : VK_NULL_HANDLE)
-          && item.proof->recording_ended.load(std::memory_order_acquire);
-    });
-    auto& next = reusable == records.end() ? records.emplace_back() : *reusable;
-    next = {.proof = std::move(proof), .destination = direct ? output : VK_NULL_HANDLE};
+  if (reusable != records.end()) {
+    // Retiring a command buffer can precede Present. Keep the last successful
+    // submission and its observation together until this output consumes it.
+    reusable->proof->recording_ended.store(false, std::memory_order_release);
+    guide_submissions.Register(commands, reusable->proof);
+    return;
+  }
+  auto proof = std::make_shared<GuideSubmitProof>();
+  proof->expected = window.device.game_queue;
+  guide_submissions.Register(commands, proof);
+  records.push_back({.proof = std::move(proof), .destination = destination});
+}
+
+// Caller holds native_guides_mutex. A manual or disabled Present also
+// closes its image's submitted Before SR work, without taking a Lite attempt.
+// Unsubmitted recordings and later replays keep their original queue proofs.
+inline bool ObserveLiteRenderVk(PresentWindow& window, const PresentSlot& slot) {
+  bool pending = false;
+  for (auto& item : window.lite_recordings) {
+    if (item.destination && item.destination != slot.image) continue;
+    pending |= item.execution.Pending(item.proof->latest.load(std::memory_order_acquire));
+  }
+  return pending;
+}
+
+inline void CloseLiteIntervalVk(PresentWindow& window, const PresentSlot& slot) {
+  if (slot.acquire_id && slot.presented_acquire != slot.acquire_id && slot.lite_acquire != slot.acquire_id) {
+    ObserveLiteRenderVk(window, slot);
   }
 }
 
@@ -819,14 +836,7 @@ inline bool TakeLitePresentVk(PresentWindow& window, PresentSlot& slot) {
   std::unique_lock lock(window.native_guides_mutex);
   if (!slot.acquire_id || slot.presented_acquire == slot.acquire_id || slot.lite_acquire == slot.acquire_id) return false;
   slot.lite_acquire = slot.acquire_id;
-  bool pending = false;
-  auto& records = window.lite_recordings;
-  for (auto& item : records) {
-    if (item.destination && item.destination != slot.image) continue;
-    const bool closed = item.proof->recording_ended.load(std::memory_order_acquire);
-    pending |= item.execution.Pending(item.proof->latest.load(std::memory_order_acquire), closed);
-  }
-  return !pending;
+  return !ObserveLiteRenderVk(window, slot);
 }
 
 inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* queue,
@@ -1888,6 +1898,7 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
         if (slot.acquire_id == item.acquire) {
           // An ordinary multi-window call may pass through below us without
           // invoking the per-window native service.
+          CloseLiteIntervalVk(owner, slot);
           slot.presented_acquire = item.acquire;
         }
       }
@@ -2125,6 +2136,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
       game_sr = SubmittedGameSr(slot);
       game_acquire = slot.acquire_id;
     }
+    CloseLiteIntervalVk(*window, slot);
     slot.presented_acquire = slot.acquire_id;
     if (source.color != VK_NULL_HANDLE) {
       using temporal_backend::MotionSourceDx12;
@@ -2445,6 +2457,13 @@ inline const vulkan_backend::Services PRESENT_SERVICES{
         });
         const bool all_observed = std::ranges::all_of(windows, [](const auto& window) { return window != nullptr; });
         if (!has_proxy && (!all_observed || !enabled.load(std::memory_order_relaxed) || (hook_point.load() != kHookPresent && !LiteAutomatic()))) {
+          // An unsplit native batch never reaches PresentTemporalFrame.
+          for (uint32_t i = 0; i < info->swapchainCount; ++i) {
+            const auto& window = windows[i];
+            if (!window || queue != window->device.game_queue || info->pImageIndices[i] >= window->images.size()) continue;
+            std::unique_lock lock(window->native_guides_mutex);
+            CloseLiteIntervalVk(*window, window->images[info->pImageIndices[i]]);
+          }
           if (!EffectiveNativeDlaaEnabled()
               || !temporal_callbacks_active.load(std::memory_order_acquire)) {
             for (const auto& window : windows) {

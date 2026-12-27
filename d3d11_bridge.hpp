@@ -1757,7 +1757,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                       const fg::xefg::OrdinaryPresentAccess* ordinary_access = nullptr,
                       temporal_backend::AmdAnalysisUse* nr_amd_analysis = nullptr,
                       const BridgeSrAttempt* pre_look_source = nullptr,
-                      std::shared_ptr<look::ColorDelivery>* pre_look_delivery = nullptr) {
+                      std::shared_ptr<look::ColorDelivery>* pre_look_delivery = nullptr,
+                      output_framerate::OutputIdentity* pre_lite_owner = nullptr) {
   using bridge::ResourceKey;
   stage_plan::Plan plan;
   {
@@ -2613,6 +2614,9 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         }
         if (LiteAutomatic()) {
           swap.lite_output = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output));
+          UINT size = sizeof(look_source.game_output_generation);
+          if (FAILED(output->GetPrivateData(kAdaptiveOutputIdentityGuid, &size, &look_source.game_output_generation))
+              || size != sizeof(look_source.game_output_generation)) look_source.game_output_generation = 0;
         }
         swap.look_bridge_source = &look_source;
         swapped = ProcessInlinePreSR(slot.list, handle, &view, swap, &touched);
@@ -2620,6 +2624,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         if (plan.mixed && !completed) swapped = false;
         if (swapped) {
           render_look_delivery = std::move(swap.look_delivery);
+          if (pre_lite_owner) *pre_lite_owner = swap.lite_owner;
           // NR's result into the Color twin, which the game's DLSS reads.
           Transition(slot.list, set->color12, nr_twin_state,
                      D3D12_RESOURCE_STATE_COPY_DEST);
@@ -3162,7 +3167,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
   std::optional<BridgeDeviceLock> sr_section;
   // Preserve device section -> NGX turn. In the ready Upscaled route the
   // same section also prevents a later SR from overwriting our inputs.
-  const auto call_real = [&](bool keep_section = false) {
+  const auto call_real = [&](bool keep_section = false, bool lite_fallback = false) {
     if (!sr_section.has_value()) sr_section.emplace(context);
     bool ordered_sr = false;
     bool observe_camera = false;
@@ -3247,7 +3252,11 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
         source.camera_source_dx11 = captured_guides;
       }
     }
-    if (independent_only && !captured_guides) {
+    if (lite_fallback && !captured_guides && NVSDK_NGX_SUCCEED(result) && sr_attempt.sequence && sr_section->OwnsSection()) {
+      RuntimeLock lock(runtime_mutex);
+      GuardHook([&] { captured_guides = CapturePresentGuides11(context, handle, parameters, sr_attempt); });
+    }
+    if (independent_only && !captured_guides && !lite_fallback) {
       // Render and Upscaled do not lend guides to Present NR. Freeze the
       // successful SR inputs while this immediate-context turn still owns them.
       RuntimeLock lock(runtime_mutex);
@@ -3326,9 +3335,15 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     const auto recorded_source = sr_attempt;
     const auto* original = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Color);
     std::shared_ptr<look::ColorDelivery> look_delivery;
-    RunBridge(context, handle, parameters, &redirect, nullptr, nullptr, nullptr, nullptr, &recorded_source, &look_delivery);
-    const NVSDK_NGX_Result result = call_real();
+    output_framerate::OutputIdentity lite_owner;
+    const bool delivered = RunBridge(context, handle, parameters, &redirect, nullptr, nullptr, nullptr, nullptr,
+                                     &recorded_source, &look_delivery, &lite_owner);
+    const NVSDK_NGX_Result result = call_real(false, LitePresentCandidate() && !(delivered && lite_owner));
     redirect.Restore();
+    if (delivered && lite_owner && NVSDK_NGX_SUCCEED(result)) {
+      RuntimeLock lock(runtime_mutex);
+      CommitLiteRender(lite_owner);
+    }
     if (look_delivery != nullptr) {
       look_delivery->Resolve(NVSDK_NGX_SUCCEED(result) && recorded_source.sequence == sr_attempt.sequence
           && recorded_source.generation == sr_attempt.generation

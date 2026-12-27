@@ -920,6 +920,7 @@ void CheckInlineGuideSelection(Gpu& gpu, const NVSDK_NGX_Handle* owner,
     ID3D12Resource* motion = nullptr;
     ID3D12Resource* depth = nullptr;
     uint32_t calls = 0;
+    bool reject = false;
   };
   static thread_local SourceRead sr;
   const auto mock_sr = +[](ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle*,
@@ -928,6 +929,7 @@ void CheckInlineGuideSelection(Gpu& gpu, const NVSDK_NGX_Handle* owner,
     sr.input = native::GetD3D12Resource(block, NVSDK_NGX_Parameter_Color);
     sr.motion = native::GetD3D12Resource(block, NVSDK_NGX_Parameter_MotionVectors);
     sr.depth = native::GetD3D12Resource(block, NVSDK_NGX_Parameter_Depth);
+    if (sr.reject) return NVSDK_NGX_Result_Fail;
     native::fg_service::CopyColor(list, native::GetD3D12Resource(block, NVSDK_NGX_Parameter_Output),
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS, sr.input, sr.input == sr.original ? NATIVE_INPUT_STATE : native::kPreSrReadable);
     return NVSDK_NGX_Result_Success;
@@ -1009,6 +1011,61 @@ void CheckInlineGuideSelection(Gpu& gpu, const NVSDK_NGX_Handle* owner,
   native::scene_motion_comparison.store(saved_motion);
   native::temporal_guide_estimation_enabled.store(saved_estimation);
   native::present_guides.store(saved_legacy);
+  if (before_sr) {
+    namespace rate = addon::output_framerate;
+    const auto device = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(gpu.device.Get()));
+    const auto attach = [&](const void* key, ID3D12Resource* resource) {
+      const auto chain = reinterpret_cast<uintptr_t>(key);
+      const std::array buffers{reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(resource))};
+      rate::RegisterPresentOutput(chain, device, chain, buffers);
+      native::present_streams[key].application_output = rate::FindPresentOwner(device, buffers[0]);
+    };
+    attach(&sr, output);
+    Check(rate::UniquePresentOwner(device) == native::present_streams.at(&sr).application_output,
+          "only the sole application window can exclude a duplicate for an intermediate");
+    attach(&parameters, color);
+    Check(!rate::UniquePresentOwner(device), "one device does not identify two windows");
+    const auto saved_scale = native::nr_resolution_scale.exchange(.75f);
+    native::lite_automatic_requested.store(true);
+    const auto turn = [&](const void* key, bool expected) {
+      const addon::fg::xefg::OrdinaryPresentAttempt attempt{reinterpret_cast<uintptr_t>(key),
+                                                           ++native::ordinary_present_attempt_serial};
+      {
+        addon::RuntimeLock lock(native::runtime_mutex);
+        auto& stream = native::present_streams.at(key);
+        native::ordinary_present_attempts[key] = {.attempt = attempt,
+            .monitor_configuration = native::configuration_generation.load(), .output = stream.application_output,
+            .pre_effects_full_color = true};
+        native::ordinary_present_event_attempts.push_back(attempt);
+        Check(native::BeginLiteTurn(stream, key) == expected && native::TakeLitePresent(attempt) == expected
+                  && !native::TakeLitePresent(attempt), "DX12 Lite admits one fallback on the right output");
+      }
+      native::EndOrdinaryPresentAttempt(attempt);
+    };
+    const auto evaluate = [&](bool reject) {
+      sr = {.original = color, .reject = reject};
+      evaluations.clear();
+      ++native::present_generation;
+      const auto result = native::HookedEvaluateFeatureSlot<0>(gpu.list.Get(), owner, &parameters, nullptr);
+      Check(sr.calls == 1 && NVSDK_NGX_SUCCEED(result) == !reject, "Lite preserves the original SR result");
+      const bool edited = sr.input != color && evaluations.size() == 1;
+      turn(&sr, true);  // recorded, not executed
+      gpu.Submit(Gpu::SubmissionOwner::NATIVE_HOOK);
+      turn(&parameters, true);
+      turn(&sr, !edited || reject);
+      turn(&sr, true);
+      return edited;
+    };
+    bool delivered = false;
+    for (uint32_t i = 0; i < native::kContractDebounceFrames + 8 && !delivered; ++i) delivered = evaluate(false);
+    Check(delivered && evaluate(true) && evaluate(false), "DX12 Lite exercises SR success, failure and recovery");
+    native::lite_automatic_requested.store(false);
+    native::nr_resolution_scale.store(saved_scale);
+    for (const void* key : {static_cast<const void*>(&sr), static_cast<const void*>(&parameters)}) {
+      native::RetirePresentStream(key);
+      rate::DestroyPresentOutput(reinterpret_cast<uintptr_t>(key));
+    }
+  }
   inspect_spatial_guides = saved_inspection;
   model_parameter_observer = std::move(saved_observer);
   native::ngx_slot_real[0].evaluate = saved_sr;

@@ -3892,11 +3892,15 @@ inline bool LitePresentCandidate() noexcept {
       && !vulkan_present_seen.load(std::memory_order_relaxed) && (!D3D11OnlySession() || Dx11NativeRoute());
 }
 
-inline void ReserveLiteRender(const void* device, uintptr_t output, ID3D12GraphicsCommandList* list);
+inline void CommitLiteRender(const output_framerate::OutputIdentity& owner,
+                             const std::shared_ptr<submission::RecordingStatus>& recording = {});
+inline bool AllowsLitePresent(fg::xefg::OrdinaryPresentAttempt attempt, bool take);
 inline bool TakeLitePresent(fg::xefg::OrdinaryPresentAttempt attempt);
 
 inline bool NeedsPresentNrGroup() {
   if (!enabled.load(std::memory_order_relaxed)) return false;
+  // Arm the reader before we know whether this frame's Before SR edit will reach the game.
+  if (LitePresentCandidate()) return true;
   const auto plan = RequestedStagePlan();
   return plan.valid && (plan.At(stage_plan::Stage::PRESENT).count != 0 || PresentHookServes());
 }
@@ -17824,9 +17828,15 @@ inline bool RecordInline(
   auto plan = (present != nullptr && present->stage_execution_plan != nullptr
       ? *present->stage_execution_plan : EvaluationStagePlan(handle, present == nullptr));
   if (present != nullptr && present->lite_attempt) {
-    if (!LiteAutomatic() || prepare_models_only || !TakeLitePresent(present->lite_attempt)) return false;
+    if (!LiteAutomatic()) return false;
     plan = stage_plan::LitePresent(plan);
     if (!stage_plan::UsesLitePresent(plan)) return false;
+    // Initial model creation can span multiple calls before the color pass.
+    // Adaptive preparation runs inside that pass after it took the attempt.
+    if (preparing_adaptive_frame == nullptr) {
+      const auto attempt = present->lite_attempt;
+      if (prepare_models_only ? !AllowsLitePresent(attempt, false) : !TakeLitePresent(attempt)) return false;
+    }
   } else if (LiteAutomatic() && (present == nullptr || !present->video_group)) {
     // No implicit Upscaled fallback, including the Streamline-only route.
     return false;
@@ -21830,6 +21840,8 @@ inline constexpr D3D12_RESOURCE_STATES kPreSrReadable =
 // RestorePreSrColor immediately after real() returns.
 struct PreSrSwap {
   uintptr_t lite_output = 0;
+  output_framerate::OutputIdentity lite_owner;
+  std::shared_ptr<submission::RecordingStatus> lite_recording;
   ID3D12Resource* color = nullptr;
   // NR's result, the stand-in `color` was swapped for (kPreSrReadable).  The
   // D3D11 bridge copies it into its color twin: a D3D11 block cannot be
@@ -21880,9 +21892,13 @@ inline void RestorePreSrColor(
 #endif
     swap.color = nullptr;
   }
-  if (swap.look_list == nullptr && swap.adaptive_list == nullptr && swap.monitor_source == nullptr && (sr_succeeded || swap.edit_source == nullptr)) return;
+  if (!swap.lite_recording && swap.look_list == nullptr && swap.adaptive_list == nullptr
+      && swap.monitor_source == nullptr && (sr_succeeded || swap.edit_source == nullptr)) return;
   // A rejected SR input cannot publish a candidate.
   RuntimeLock lock(runtime_mutex);
+  if (auto recording = std::move(swap.lite_recording); recording && sr_succeeded) {
+    CommitLiteRender(swap.lite_owner, recording);
+  }
   if (swap.look_list != nullptr) {
     if (sr_succeeded && restored_color) StageBorrowedLookDelivery(swap.look_list, std::move(swap.look_delivery));
     else swap.look_delivery.reset();
@@ -22153,18 +22169,6 @@ inline bool RecordInlinePreSR(
     }
     device->Release();
     return false;
-  }
-
-  // The actual Render node has passed input, region and format checks.
-  // Own it before model creation, edit reuse or a partial recording.
-  if (preparing_adaptive_frame == nullptr && LiteAutomatic()) {
-    if (swap.look_bridge_source != nullptr) {
-      ReserveLiteRender(swap.look_bridge_source->device11_identity, swap.lite_output, nullptr);
-    } else {
-      const auto output = GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_Output);
-      ReserveLiteRender(renodx::utils::directx::NativeIdentity(device),
-                        reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output)), command_list);
-    }
   }
 
   // Evidence probe: does this title anchor its color buffer through NGX?  A
@@ -23925,6 +23929,36 @@ inline bool RecordInlinePreSR(
   if (count == 1 || count == 60 || count == 600) {
     LogNrEvaluationSuccess("pre-SR", count, res, frame, requested_stack, true);
   }
+  // The DX11 ParameterView ignores Set. Its adapter verifies the actual
+  // redirect after submitting the bridge. Both paths still need SR success.
+  const auto* bridge_source = swap.look_bridge_source;
+  if (stage_scope.complete && !adaptive.preparing && LiteAutomatic()
+      && (bridge_source || GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_Color) == swap.result)) {
+    auto* target = bridge_source ? nullptr : GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_Output);
+    const auto identity = reinterpret_cast<uintptr_t>(
+        bridge_source ? bridge_source->device11_identity : renodx::utils::directx::NativeIdentity(device));
+    const auto resource = bridge_source ? swap.lite_output
+        : reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(target));
+    bool ambiguous = false;
+    auto owner = output_framerate::FindPresentOwner(identity, resource, &ambiguous);
+    if (!owner && !ambiguous && identity && resource) {
+      const auto generation = bridge_source ? bridge_source->game_output_generation : AdaptiveResourceGeneration(target);
+      const auto& context = streamline_output_context;
+      if (!bridge_source && generation && !context.source_ambiguous && context.local_output
+          && context.local_output->resource == resource && context.local_output->resource_generation == generation) {
+        owner = context.local_output->owner;
+      } else if (generation) {
+        const auto route = output_framerate::FindSourceOutput({.handle = reinterpret_cast<uintptr_t>(handle),
+            .generation = feature.source_generation, .device = identity, .resource = resource, .resource_generation = generation});
+        if (route) owner = output_framerate::FindPresentColorOwnerForRoute(route);
+      }
+      if (!owner) owner = output_framerate::UniquePresentOwner(identity);
+    }
+    if (owner && owner.device == identity) {
+      swap.lite_owner = owner;
+      if (!bridge_source) swap.lite_recording = submission::ObserveRecording(command_list);
+    }
+  }
   if (timers_active) {
     gpu_timers::End(command_list);
   }
@@ -24692,8 +24726,7 @@ inline bool ObservesNativeSrGuides() {
 }
 
 inline bool WantsOrdinarySr11() {
-  return enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent
-      && Dx11NativeRoute() && !EffectiveIndependentFgEnabled()
+  return NeedsPresentNrGroup() && Dx11NativeRoute()
       && !screenshot::WantsFinalPresent() && !bridge::IsCarrierProcess();
 }
 
@@ -27468,7 +27501,8 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
     submission::CompleteSubmission(
         pending_submissions, completion_fence.fence, completion_value,
         (retirement_only ? submission::QueueOrderProof{} : queue_order), healthy_native_forward && !retirement_only,
-        retirement_only, ordered_guide_capture, guide_order);
+        retirement_only, ordered_guide_capture, guide_order,
+        ordered.forward_calls != 0 && ordered.forwarded_lists == count, unordered_recorder_lists);
     if (guide_receipt && healthy_native_forward && !completion_fence.empty()) {
       appended_guide->producer_queue = queue;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -28669,9 +28703,10 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
       || ((streamline_output_context.camera || EffectiveNativeDlaaEnabled())
           && (!plan.mixed || plan.At(stage_plan::Stage::PRESENT).count == 0)));
   if (PreSrTakes(handle) && !plan.mixed) {
-    if (independent_capture) {
+    const bool lite_fallback = source_scope.owner && LitePresentCandidate() && !pre_sr.lite_owner;
+    if (independent_capture || lite_fallback) {
       CapturePresentGuides(command_list, handle, parameters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true, true);
+                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true, !lite_fallback);
     }
     if (source_scope.owner && pre_sr.result != nullptr) {
       CaptureAdaptivePresentSource(command_list, handle, parameters);
@@ -29060,9 +29095,10 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
       || ((streamline_output_context.camera || EffectiveNativeDlaaEnabled())
           && (!plan.mixed || plan.At(stage_plan::Stage::PRESENT).count == 0)));
   if (PreSrTakes(handle) && !plan.mixed) {
-    if (independent_capture) {
+    const bool lite_fallback = source_scope.owner && LitePresentCandidate() && !pre_sr.lite_owner;
+    if (independent_capture || lite_fallback) {
       CapturePresentGuides(command_list, handle, parameters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true, true);
+                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true, !lite_fallback);
     }
     if (source_scope.owner && pre_sr.result != nullptr) {
       CaptureAdaptivePresentSource(command_list, handle, parameters);

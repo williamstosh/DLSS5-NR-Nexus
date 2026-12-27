@@ -2160,7 +2160,33 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       void* color_pixels = nullptr;
       vk_test::Require(context.DeviceProc<PFN_vkMapMemory>("vkMapMemory")(
           context.device, full_colors.memory, 0, full_colors.size, 0, &color_pixels), "map render stage color evidence");
+      const auto install_window = [&](uintptr_t id, VkImage image, VkExtent2D extent) {
+        auto window = std::make_shared<addon::vk::PresentWindow>();
+        window->device.device = context.device;
+        window->device.game_queue = context.queue;
+        window->device.device_proc = context.InstanceProc<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
+        window->identity = {context.device, vk_test::NativeHandle<VkSwapchainKHR>(id), 1};
+        window->extent = extent;
+        window->nr_capable = true;
+        auto& acquired = window->images.emplace_back();
+        acquired.image = image;
+        acquired.acquire_id = 1;
+        addon::vk::present_windows.windows.emplace(window->identity.native, window);
+        return window;
+      };
+      // Only WSI ownership and acquisition are synthetic. The SR callback,
+      // queue, recording retirement and guide snapshots use the regular path.
+      auto primary = install_window(0xF19001, mock.game_output, {width, height});
+      const auto sibling = install_window(0xF19002, vk_test::NativeHandle<VkImage>(uintptr_t{0xF19012}), {width, height});
+      const auto small_window = install_window(0xF19003, vk_test::NativeHandle<VkImage>(uintptr_t{0xF19013}), {width / 2, height});
+      const bool prior_lite = addon::lite_automatic_requested.exchange(true);
+      const bool prior_ready = addon::temporal_vulkan_present_ready.exchange(true);
       const auto destroy_color = [&] {
+        addon::lite_automatic_requested = prior_lite;
+        addon::temporal_vulkan_present_ready = prior_ready;
+        for (const auto& window : {primary, sibling, small_window}) {
+          addon::vk::present_windows.windows.erase(window->identity.native);
+        }
         context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, full_colors.memory);
         DestroyBuffer(context, &full_colors);
         device.destroy_resource_view(color.view);
@@ -2203,10 +2229,30 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         void* game_motion = &motion.ngx;
         void* game_depth = &depth.ngx;
         std::span<const VkImageMemoryBarrier> observed_barriers;
+        const auto check_lite = [](const auto& window, bool fallback) {
+          auto& acquired = window->images.front();
+          Check(addon::vk::TakeLitePresentVk(*window, acquired) == fallback,
+                "Lite fallback reflects a delivered Render group on this acquisition only");
+          Check(!addon::vk::TakeLitePresentVk(*window, acquired), "no second Lite attempt for one acquisition");
+          acquired.presented_acquire = acquired.acquire_id;
+          ++acquired.acquire_id;
+        };
+        std::optional<bool> before_submit;
         const auto frame = [&](bool expect_replacement, const NVSDK_NGX_Handle* failed = nullptr,
                                bool fail_native = false, bool expect_post = false,
                                bool zero_motion = false, std::optional<uint16_t> fixed_depth = std::nullopt) {
           begin_frame();
+          if (addon::LiteAutomatic() && !expect_replacement) {
+            for (const auto* guide : {&motion, &depth}) {
+              command_list.barrier(1, &guide->image, &sampled, &copy_dest);
+              command_list.barrier(1, &guide->image, &copy_dest, &sampled);
+              const VkImageMemoryBarrier transition{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                  .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                  .image = guide->ngx.Resource.ImageViewInfo.Image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+              addon::vk::ObserveImageBarriers(context.command_buffer, 1, &transition);
+            }
+          }
           if (!observed_barriers.empty()) {
             addon::vk::ObserveImageBarriers(context.command_buffer,
                 static_cast<uint32_t>(observed_barriers.size()), observed_barriers.data());
@@ -2292,7 +2338,13 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           context.DeviceProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(
               context.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
               0, 1, &host_read, 0, nullptr, 0, nullptr);
+          if (before_submit.has_value()) {
+            addon::vk::guide_submissions.Submitted(VK_NULL_HANDLE, context.command_buffer);
+            check_lite(primary, *before_submit);
+            before_submit.reset();
+          }
           SubmitAndWait(context);
+          if (addon::LiteAutomatic()) addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
           verify_color(expect_replacement);
           const auto* constants = original_color + 2 * output_size;
           const uint32_t zero = 0;
@@ -2307,14 +2359,75 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           }
         };
 
+        // The real SR and queue have already consumed the private color.
+        // Switch placement only for the WSI call that presents that image.
+        const auto present_without_lite = [&](bool disable_nr) {
+          const auto enabled = addon::enabled.exchange(!disable_nr);
+          const auto automatic = addon::lite_automatic_requested.exchange(disable_nr);
+          auto& slot = primary->images.front();
+          const auto prior_attempt = slot.lite_acquire;
+          const uint32_t index = 0;
+          const VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1,
+              .pSwapchains = &primary->identity.native, .pImageIndices = &index};
+          const auto proc = primary->device.device_proc;
+          primary->device.device_proc = +[](VkDevice, const char* name) -> PFN_vkVoidFunction {
+            if (std::string_view(name) != "vkQueuePresentKHR") return nullptr;
+            return reinterpret_cast<PFN_vkVoidFunction>(
+                +[](VkQueue, const VkPresentInfoKHR*) -> VkResult { return VK_SUCCESS; });
+          };
+          const auto result = addon::vk::PresentTemporalFrame(primary.get(), context.queue, nullptr, present);
+          primary->device.device_proc = proc;
+          addon::enabled = enabled;
+          addon::lite_automatic_requested = automatic;
+          Check(result == VK_SUCCESS && slot.presented_acquire == slot.acquire_id && slot.lite_acquire == prior_attempt,
+                "manual Before SR or NR Off closes the acquisition without taking the Lite fallback");
+          ++slot.acquire_id;
+          check_lite(primary, true);
+          SubmitRecordedAndWait(context, true);
+          check_lite(primary, false);
+        };
+
+        Check(addon::LiteAutomatic(), "automatic Lite single Render pass");
         frame(false);   // Feature creation is not a completed pre-SR group.
+        bool exact_view = false;
+        const auto warmup = addon::vk::SubmittedPresentGuides(primary->images.front(), exact_view);
+        Check(exact_view && warmup.HasMotion() && warmup.depth.buffer != VK_NULL_HANDLE,
+              "successful game SR retains native M/D for the warm-up fallback");
+        check_lite(primary, true);
+        before_submit = true;  // A recording and a foreign queue are not delivery.
         frame(true);
+        check_lite(primary, false);
+        check_lite(sibling, true);
+        check_lite(small_window, true);
         Check(feature.render != nullptr && feature.render->slots[0].handle != nullptr,
               "Render slot lives independently of native SR feature slots");
+        SubmitRecordedAndWait(context, true);
+        before_submit = false;  // The replay survives command retirement and re-recording.
+        frame(true);
+        check_lite(primary, false);
         frame(true, nullptr, true);
+        check_lite(primary, true);
         Check(feature.render->slots[0].pending_reset,
               "native SR failure withdraws the old pre-SR temporal history");
+        frame(true);
+        present_without_lite(false);
+
+        addon::vk::present_windows.windows.erase(primary->identity.native);
+        primary = install_window(0xF19004, vk_test::NativeHandle<VkImage>(uintptr_t{0xF19014}), {width, height});
+        auto& idle = sibling->images.front();
+        idle.presented_acquire = idle.acquire_id;
+        frame(true);  // Private SR output with one matching acquired window.
+        check_lite(primary, false);
+        frame(true);
+        present_without_lite(true);
+        check_lite(small_window, true);
+        ++idle.acquire_id;
+        check_lite(sibling, true);
+        Check(!addon::vk::FindSrTarget(context.device, mock.game_output, {width, height},
+                                       {.nr = true}, false, false, true).owner,
+              "two matching acquisitions cannot confer ownership of a private output");
         addon::stack_passes = 2;
+        Check(!addon::LiteAutomatic(), "a mixed chain cannot inherit Lite fallback");
         addon::pass_stage[0] = 2u;  // Render then Upscaled.
         addon::pass_resolution_mode[0] = 2u;
         addon::pass_resolution_scale[0] = .5f;

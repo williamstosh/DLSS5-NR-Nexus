@@ -142,6 +142,10 @@ struct RecordingStatus {
   // objects whose last recording is no longer in live_uses.
   native_guide_queue::SubmissionOrder guide_order;
   uint64_t last_execute = 0;
+  // CPU forwards, independent of GPU retirement. A reservation alone may
+  // be skipped by the recorder dependency check.
+  uint64_t native_forwards = 0;
+  size_t pending_forwards = 0;
   bool completed_healthy = false;
   size_t completed_submission_count = 0;
   bool completed_native_forward = false;
@@ -573,6 +577,7 @@ inline std::vector<PendingSubmission> BeginSubmission(
     if (generation.first_execute == execute && generation.first_submission_index == SIZE_MAX) {
       generation.first_submission_index = submission_index;
     }
+    if (generation.status) ++generation.status->pending_forwards;
     --generation.unreserved_submissions;
   }
   return pending;
@@ -639,7 +644,8 @@ inline void CompleteSubmission(
     QueueOrderProof queue_order = {},
     bool healthy_native_forward = false,
     bool retirement_only = false,
-    uint64_t ordered_guide_capture = 0, native_guide_queue::SubmissionOrder guide_order = {}) {
+    uint64_t ordered_guide_capture = 0, native_guide_queue::SubmissionOrder guide_order = {},
+    bool forwarded = false, std::span<const std::pair<uint64_t, uint64_t>> omitted = {}) {
   if (pending.empty()) return;
   std::lock_guard<std::mutex> lock(tracker_mutex);
   for (const PendingSubmission& reservation : pending) {
@@ -652,6 +658,12 @@ inline void CompleteSubmission(
     auto& submission = submissions[reservation.submission_index];
     if (!submission.pending) continue;
     submission.pending = false;
+    if (auto& status = gen_it->second.status; status && status->pending_forwards) {
+      --status->pending_forwards;
+      if (forwarded && std::ranges::find(omitted, std::pair{reservation.list, reservation.generation}) == omitted.end()) {
+        ++status->native_forwards;
+      }
+    }
     submission.healthy_native_forward = healthy_native_forward;
     submission.retirement_only = retirement_only;
     submission.fence = FenceRef(fence);

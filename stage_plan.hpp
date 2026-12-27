@@ -170,31 +170,33 @@ inline Resolution StageResolution(const Plan& plan, Resolution resolution) {
   return resolution;
 }
 
-// Only the recording owner supplies these values. Pending work, its
-// first execution and each replay reserve the corresponding interval.
+// Only a new execution can carry a previously recorded Before SR edit.
 struct LiteExecution {
   uint64_t observed = 0;
-  bool Pending(uint64_t submitted, bool closed) {
-    const bool reserved = (!closed && !submitted) || submitted != observed;
+  bool Pending(uint64_t submitted) {
+    if (!submitted || submitted == observed) return false;
     observed = submitted;
-    return reserved;
+    return true;
   }
 };
 
-// One application output. A new owner first has to observe a whole source
-// interval. A Render reservation vetoes fallback even if its delivery fails.
+// One ordinary application output. A completed Render delivery consumes
+// one interval, including when it arrives before the first Present.
 struct LiteTurn {
   uint64_t generation = 0, configuration = 0, interval = 0, attempt = 0;
   bool render = false;
 
-  void ReserveRender() {
-    render = true;
-    attempt = 0;
+  void Delivered(uint64_t live) {
+    if (live && live == interval) attempt = 0;
+    else render = true;
   }
   void Advance(uint64_t output, uint64_t settings, uint64_t serial, bool pending) {
-    if (serial && interval == serial && generation == output && configuration == settings) return;
+    if (serial && interval == serial && generation == output && configuration == settings) {
+      if (pending) attempt = 0;
+      return;
+    }
     interval = serial;
-    attempt = (output && generation == output && configuration == settings && !render && !pending ? serial : 0);
+    attempt = (output && !render && !pending ? serial : 0);
     generation = output;
     configuration = settings;
     render = false;

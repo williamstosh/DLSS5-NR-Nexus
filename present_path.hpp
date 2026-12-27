@@ -1798,26 +1798,6 @@ inline fg::xefg::OrdinaryPresentAttempt CurrentOrdinaryPresentAttempt(const void
   return found != ordinary_present_event_attempts.rend() ? *found : fg::xefg::OrdinaryPresentAttempt{};
 }
 
-// runtime_mutex. The game's SR destination can be an intermediate. In
-// that case veto same-device fallbacks without assigning a display owner.
-inline void ReserveLiteRender(const void* device, uintptr_t output, ID3D12GraphicsCommandList* list) {
-  const auto identity = reinterpret_cast<uintptr_t>(device);
-  const auto owner = output_framerate::FindPresentOwner(identity, output);
-  const auto recording = list ? submission::ObserveRecording(list) : nullptr;
-  for (auto& [_, stream] : present_streams) {
-    if (!stream.application_output || (identity && stream.application_output.device != identity)) continue;
-    if (owner && output_framerate::FindPresentColorOwnerForRoute(stream.application_output) != owner) continue;
-    stream.lite.ReserveRender();
-    if (!recording) continue;
-    std::erase_if(stream.lite_recordings, [](const auto& item) { return item.recording->closed.load(); });
-    if (std::ranges::none_of(stream.lite_recordings, [&](const auto& observed) {
-          return observed.recording == recording;
-        })) stream.lite_recordings.push_back({recording});
-  }
-}
-
-// Replays of a D3D12 producer also own the next base. A worker may record
-// it ahead of Present, so neither a frame counter nor a timeout retires it.
 inline bool LiteRenderPending(PresentStream& stream) {
   if (stream.lite_recordings.empty()) return false;
   bool pending = false;
@@ -1825,12 +1805,34 @@ inline bool LiteRenderPending(PresentStream& stream) {
     const std::lock_guard lock(submission::tracker_mutex);
     for (auto& observed : stream.lite_recordings) {
       const auto& recording = *observed.recording;
-      observed.closed = recording.closed.load();
-      pending |= observed.execution.Pending(recording.last_execute, observed.closed);
+      observed.closed = recording.closed.load() && !recording.pending_forwards;
+      pending |= observed.execution.Pending(recording.native_forwards);
     }
   }
   std::erase_if(stream.lite_recordings, [](const auto& observed) { return observed.closed; });
   return pending;
+}
+
+// runtime_mutex. DX11 already submitted the bridge and handed its Color
+// to the game. A DX12 list can still be discarded, submitted later or replayed.
+inline void CommitLiteRender(const output_framerate::OutputIdentity& owner,
+                             const std::shared_ptr<submission::RecordingStatus>& recording) {
+  if (!owner || owner.view || !output_framerate::IsCurrentOutput(owner)) return;
+  const auto* key = reinterpret_cast<const void*>(owner.swapchain);
+  auto& stream = present_streams[key];
+  if (stream.lite.generation != owner.generation) {
+    stream.lite = {.generation = owner.generation};
+    stream.lite_recordings.clear();
+  }
+  // Fold earlier executions before pruning closed lists, including while
+  // SDK physical callbacks bypass the ordinary Present path.
+  if (!recording || LiteRenderPending(stream)) {
+    const auto event = ordinary_present_attempts.find(key);
+    stream.lite.Delivered(event == ordinary_present_attempts.end() ? 0 : event->second.attempt.serial);
+  }
+  if (recording && std::ranges::none_of(stream.lite_recordings, [&](const auto& item) { return item.recording == recording; })) {
+    stream.lite_recordings.push_back({recording});
+  }
 }
 
 inline bool BeginLiteTurn(PresentStream& stream, const void* swapchain) {
@@ -4180,7 +4182,7 @@ inline void CapturePresentGuides12(
       && output_framerate::MatchPresentColorOwner(capture_output, output_resource) == owner
       ? owner : output_framerate::OutputIdentity{});
   const bool direct_nr = full_sr_output && nr_enabled && !owner && output != motion && output != depth
-      && !screenshot::WantsFinalPresent() && hook_point.load(std::memory_order_relaxed) == kHookPresent
+      && !screenshot::WantsFinalPresent() && NeedsPresentNrGroup()
       && command_list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT && capture_output
       && output_framerate::FindPresentOutput(0, output_resource) == capture_output;
   if (standalone_only && !direct_owner && copy_owner == nullptr) return;
@@ -4247,7 +4249,7 @@ inline void CapturePresentGuides12(
     }
   }
   const bool ordinary_dx12_nr = identified_sr && nr_output_pass && nr_admitted && !observe_standalone
-      && !screenshot::WantsFinalPresent() && hook_point.load(std::memory_order_relaxed) == kHookPresent;
+      && !screenshot::WantsFinalPresent() && NeedsPresentNrGroup();
   PresentGuideSet* const target = NextPresentCaptureSet(ordinary_dx12_nr || owner_stream != nullptr);
   if (target == nullptr) return;
   ID3D12Device* device = nullptr;
@@ -4962,7 +4964,7 @@ inline void ObserveOriginalGuides11(const sr::FrameDx11& frame, const sr::provid
     if (source->generation != frame.context) return;
     const BridgeSrAttempt attempt{.generation = source->generation, .sequence = call.sequence,
         .original = &frame, .original_device = identity, .ticket = call};
-    const bool nr = enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent;
+    const bool nr = WantsOrdinarySr11();
     CapturePresentGuides11(frame.immediate, nullptr, nullptr, attempt, false, !nr);
   });
 }

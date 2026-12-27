@@ -5713,6 +5713,7 @@ inline NVSDK_NGX_Result EvaluateBody(
   NrGroupReceipt render_receipt;
   NrDeclineReason render_decline = NrDeclineReason::kStagePlanUnavailable;
   bool render_evaluated = false, render_consumed = false;
+  PresentSrTarget lite_target;
   std::optional<PreparedRender> prepared_render;
   if (enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookRender
       && command_buffer != VK_NULL_HANDLE && handle != nullptr && parameters != nullptr && !NrYieldsToForeign()) {
@@ -5739,17 +5740,6 @@ inline NVSDK_NGX_Result EvaluateBody(
         render_decline = NrDeclineReason::kNgxOutputGeometry;
         return;
       }
-      if (LiteAutomatic()) {
-        void* pointer = nullptr;
-        auto* block = const_cast<NVSDK_NGX_Parameter*>(parameters);
-        VkImage output = VK_NULL_HANDLE;
-        if (NVSDK_NGX_SUCCEED(block->Get(NVSDK_NGX_Parameter_Output, &pointer)) && pointer) {
-          const auto& destination = *static_cast<NVSDK_NGX_Resource_VK*>(pointer);
-          if (destination.Type == NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW) output = destination.Resource.ImageViewInfo.Image;
-        }
-        const auto native = reinterpret_cast<VkDevice>(prepared_render->commands->get_device()->get_native());
-        ReserveLiteRenderVk(native, command_buffer, output);
-      }
       NrGroupReceipt completed;
       render_decline = ProcessNr(command_buffer, handle, parameters, *render_input, nullptr, {}, &render_evaluated,
           &completed, render_configuration, &prepared_render->target);
@@ -5757,6 +5747,18 @@ inline NVSDK_NGX_Result EvaluateBody(
           && completed.configuration == configuration_generation.load(std::memory_order_relaxed)) {
         FinishRenderColor(*prepared_render);
         render_receipt = completed;
+        if (render_evaluated && LiteAutomatic()) {
+          auto* block = const_cast<NVSDK_NGX_Parameter*>(parameters);
+          void* pointer = nullptr;
+          if (NVSDK_NGX_FAILED(block->Get(NVSDK_NGX_Parameter_Output, &pointer)) || !pointer) return;
+          const auto& output = *static_cast<NVSDK_NGX_Resource_VK*>(pointer);
+          if (output.Type != NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW) return;
+          const auto& image = output.Resource.ImageViewInfo;
+          const auto native = reinterpret_cast<VkDevice>(prepared_render->commands->get_device()->get_native());
+          if (image.Image) {
+            lite_target = FindSrTarget(native, image.Image, {image.Width, image.Height}, {.nr = true}, false, false, true);
+          }
+        }
       }
     });
   }
@@ -5781,13 +5783,14 @@ inline NVSDK_NGX_Result EvaluateBody(
     render_consumed = NVSDK_NGX_SUCCEED(evaluated);
     return evaluated;
   }();
+  const bool render_delivered = render_consumed && render_evaluated;
   {
     RuntimeLock lock(runtime_mutex);
     if (const auto feature = features.find(handle); feature != features.end()) {
       ObserveNativeGameSrEvaluationLocked(&feature->second.ngx, feature->second.id, parameters, result,
           streamline_hooks_installed.load(std::memory_order_relaxed), sr::Api::VULKAN);
 #if defined(NR_NEXUS_DEV_CONTROL)
-      if (render_consumed && render_evaluated) ++dev_render_consumed;
+      if (render_delivered) ++dev_render_consumed;
 #endif
       if (render_evaluated && !render_consumed && feature->second.render != nullptr) {
         for (auto& slot : feature->second.render->slots) slot.pending_reset = true;
@@ -5796,7 +5799,8 @@ inline NVSDK_NGX_Result EvaluateBody(
       }
     }
   }
-  if (render_consumed && render_evaluated) {
+  if (render_delivered) {
+    if (lite_target.owner) GuardHook([&] { RecordLiteRenderVk(lite_target, command_buffer); });
     ++successful_evaluations;
     static std::atomic_uint64_t accepted{0};
     const auto count = accepted.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -5921,7 +5925,7 @@ inline NVSDK_NGX_Result EvaluateBody(
   if (!mixed_present || !nr_requested) {
     GuardHook([&] {
       RecordNativePresentGuides(command_buffer, parameters, native_contract, native_create_flags, nullptr, 0, true,
-                                LiteAutomatic() && !prepared_render);
+                                LiteAutomatic() && !render_delivered);
     });
   }
   if (!nr_requested) {

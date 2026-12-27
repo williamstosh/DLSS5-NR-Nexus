@@ -1058,6 +1058,19 @@ inline OutputIdentity FindPresentOwner(uintptr_t device, uintptr_t back_buffer, 
   return (owner != nullptr ? owner->identity : OutputIdentity{});
 }
 
+// A game may compose an intermediate SR target without ever tagging its
+// backbuffer. A device alone cannot distinguish two application windows.
+inline OutputIdentity UniquePresentOwner(uintptr_t device) {
+  std::shared_lock lock(internal::state.mutex);
+  OutputIdentity owner;
+  for (const auto& [_, output] : internal::state.present) {
+    if (output.identity.device != device) continue;
+    if (owner) return {};
+    owner = output.identity;
+  }
+  return owner;
+}
+
 // A view may change on each SDK enable. The underlying registered Present
 // owner survives only while the same application buffer is still mapped.
 inline OutputIdentity MatchPresentColorOwner(const OutputIdentity& route, uintptr_t back_buffer) {

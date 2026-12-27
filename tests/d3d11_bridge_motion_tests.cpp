@@ -3331,11 +3331,10 @@ int main(int argc, char** argv) {
           }
           native::EndOrdinaryPresentAttempt(attempt);
         };
-        lite_turn(false);
+        lite_turn(true);
         {
           renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
-          native::ReserveLiteRender(reinterpret_cast<const void*>(identity.device),
-              reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(backbuffer)), nullptr);
+          native::CommitLiteRender(identity);
         }
         lite_turn(false);
         lite_turn(true);
@@ -4021,6 +4020,33 @@ int main(int argc, char** argv) {
         before_sr(true, false, true);
         Check(before_sr(true, true, true).second == per_frame,
             "the next original SR recovers the same ordinary Color delivery after an SR rejection");
+        {
+          namespace rate = renodx::addons::dlss5::output_framerate;
+          const auto chain = reinterpret_cast<uintptr_t>(&parameters);
+          const auto adapter = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(device.Get()));
+          const std::array buffers{reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output.Get()))};
+          rate::RegisterPresentOutput(chain, adapter, chain, buffers);
+          auto& stream = native::present_streams[&parameters];
+          stream.application_output = rate::FindPresentOwner(adapter, buffers[0]);
+          const auto saved_scale = native::nr_resolution_scale.exchange(.75f);
+          native::lite_automatic_requested.store(true);
+          const auto check_lite = [&](bool succeeds) {
+            const auto calls = model_calls;
+            const bool redirected = before_sr(false, succeeds, false).first;
+            const bool edited = redirected && model_calls == calls + 1;
+            stream.lite.Advance(stream.application_output.generation, 1, native::present_generation, false);
+            Check(stream.lite.Take(stream.application_output.generation, 1, native::present_generation) == !(edited && succeeds),
+                "DX11 Lite excludes Present only after the bridge edit reached a successful original SR");
+            return edited;
+          };
+          bool delivered = false;
+          for (uint32_t i = 0; i < native::kContractDebounceFrames + 8 && !delivered; ++i) delivered = check_lite(true);
+          Check(delivered && check_lite(false) && check_lite(true), "DX11 Lite exercises SR success, failure and recovery");
+          native::lite_automatic_requested.store(false);
+          native::nr_resolution_scale.store(saved_scale);
+          native::RetirePresentStream(&parameters);
+          rate::DestroyPresentOutput(chain);
+        }
         Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeature11Slot<0>(handle)), "Before-SR source releases through its real wrapper");
 
         // Compare the same real shader and copy-back with and without the

@@ -1302,8 +1302,11 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.present_sr_activity = {};
       stream.pending_native12 = {};
       stream.last_native12 = {};
-      stream.lite = {};
-      stream.lite_recordings.clear();
+      // Before SR may have delivered to this registered output before its first Present.
+      if (stream.lite.generation != output.generation) {
+        stream.lite = {};
+        stream.lite_recordings.clear();
+      }
       ForgetStandaloneCameraSource(stream.standalone_camera_source);
       stream.standalone_camera_source = {};
       stream.standalone_camera_token = 0;
@@ -1672,6 +1675,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.temporal_media_source = {};
       if (std::exchange(stream.scene_active, false)) scene_feed::Forget(output);
       RetirePresentSrEdit(stream);
+      if (advanced && stream.lite.generation) {
+        stream.lite.Advance(output.generation, configuration_generation.load(), 0, LiteRenderPending(stream));
+      }
       if (advanced && PresentSrRequested()) stream.present_sr = PresentSrChoice::GAME_SR;
       return;
     }

@@ -606,28 +606,31 @@ int main() {
     planner::LiteTurn owner, other;
     owner.Advance(5, 6, 100, false);
     other.Advance(7, 6, 101, false);
-    check(!owner.Take(5, 6, 100), "a new output needs a complete application interval");
-    owner.ReserveRender();
+    check(owner.Take(5, 6, 100) && !owner.Take(5, 6, 100), "first complete Present can fall back once");
+    owner.Delivered(0);
     owner.Advance(5, 6, 102, false);
     other.Advance(7, 6, 103, false);
     check(!owner.Take(5, 6, 102) && other.Take(7, 6, 103) && !other.Take(7, 6, 103),
-          "an admitted Render blocks a second writer only on the affected output");
+          "a delivered Render blocks a second writer only on the affected output");
     owner.Advance(5, 6, 104, false);
     check(!owner.Take(5, 6, 102) && !owner.Take(5, 7, 104) && !owner.Take(7, 6, 104) && owner.Take(5, 6, 104),
           "a new base without Render allows one exact fallback");
     owner.Advance(5, 6, 104, false);
     check(!owner.Take(5, 6, 104), "revisiting a deferred color turn cannot grant another pass");
     owner.Advance(5, 6, 105, false);
-    owner.ReserveRender();
+    owner.Delivered(105);
     check(!owner.Take(5, 6, 105), "a late Render excludes an already scheduled fallback");
+    owner.Advance(5, 6, 106, false);
+    check(owner.Take(5, 6, 106), "a late delivery does not claim the following frame");
     planner::LiteExecution recording;
-    check(recording.Pending(0, false) && recording.Pending(11, false) && !recording.Pending(11, false)
-              && recording.Pending(17, true) && !recording.Pending(17, true)
-              && !planner::LiteExecution{}.Pending(0, true),
-          "open, submitted, replayed and abandoned recordings retain their own execution proof");
-    owner.Advance(5, 6, 106, true);
-    owner.Advance(5, 6, 107, true);
-    check(!owner.Take(5, 6, 107), "in-flight renderer ownership survives the earlier application interval");
+    check(!recording.Pending(0) && recording.Pending(11) && !recording.Pending(11)
+              && recording.Pending(17) && !recording.Pending(17),
+          "only an execution or replay carries the edit, once per execution");
+    owner.Advance(5, 7, 107, false);
+    owner.Advance(5, 7, 107, true);
+    check(!owner.Take(5, 7, 107), "a late execution excludes this interval");
+    owner.Advance(5, 7, 108, false);
+    check(owner.Take(5, 7, 108), "the next interval can fall back");
   }
 
   context = "mixed source terminal accounting";

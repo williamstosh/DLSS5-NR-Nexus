@@ -240,15 +240,15 @@ struct PresentSrTarget {
 // A game SR call may write a private image. An ordinary Present NR reader
 // can use its fields on the single matching output and acquisition.
 inline PresentSrTarget FindSrTarget(VkDevice device, VkImage color, VkExtent2D extent,
-                                   const scene_feed::Demand& demand, bool observe_sr, bool mixed) {
+                                   const scene_feed::Demand& demand, bool observe_sr, bool mixed, bool lite = false) {
   std::shared_lock lock(present_windows.mutex);
-  PresentSrTarget target;
-  size_t matching_outputs = 0;
+  PresentSrTarget target, acquired;
+  size_t matching_outputs = 0, acquired_outputs = 0;
   for (const auto& [identity, window] : present_windows.windows) {
     if (window->device.device != device) continue;
     const auto slot = std::ranges::find(window->images, color, &PresentSlot::image);
     const bool same_size = window->extent.width == extent.width && window->extent.height == extent.height;
-    if (!same_size) {
+    if (!same_size && !(lite && slot != window->images.end())) {
       if (slot != window->images.end()) return {};
       continue;
     }
@@ -266,8 +266,22 @@ inline PresentSrTarget FindSrTarget(VkDevice device, VkImage color, VkExtent2D e
     const bool associated = (route.dxgi && ((demand.fg && route.fg) || (demand.nr && route.video)))
         || (mixed && window->CanPresentNr()) || (demand.nr && window->nr_capable);
     if (observe || associated) target = {.owner = window, .copy_guides = associated};
+    // Lite needs only a delivery owner. A second registered window with no
+    // outstanding image cannot consume this acquisition or veto its fallback.
+    if (lite && copy && associated && present_windows.windows.size() > 1) {
+      std::shared_lock slots(window->native_guides_mutex);
+      if (std::ranges::any_of(window->images, [](const auto& image) {
+            return image.acquire_id && image.acquire_id != image.presented_acquire;
+          })) {
+        acquired = target;
+        ++acquired_outputs;
+      }
+    }
   }
-  if (!target.slot && matching_outputs != 1) return {};
+  if (!target.slot && matching_outputs != 1) {
+    if (acquired_outputs != 1) return {};
+    target = acquired;
+  }
   if (!target.owner || !target.owner->device.game_queue) return {};
   return target;
 }
