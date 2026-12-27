@@ -2,6 +2,7 @@
 #pragma once
 
 #include <d3dcompiler.h>
+#include <thread>
 
 // Included by the ordinary Present fixture after the model and host adapters.
 namespace ordinary_depth_dx12_cases {
@@ -142,6 +143,42 @@ struct Geometry {
   }
 };
 
+// Exercise the address and thread predicate in isolation. Only the physical
+// swap below goes through the real DXGI return address in the queue hook.
+inline void CheckSystemPresentOrder(Gpu& gpu, ID3D12CommandList* game) {
+  native::StandaloneCameraQueueOrder order(gpu.queue.Get());
+  auto* host = gpu.list.Get();
+  order.host_immediate_commands = host;
+  const auto* dxgi = order.dxgi.lpBaseOfDll;
+  const auto* other = &order;
+  Check(dxgi && order.IsSystemDxgi(dxgi) && !order.IsSystemDxgi(other), "system DXGI address range");
+  const auto begin = [&] {
+    order.ordinary_present_thread = GetCurrentThreadId();
+    order.host_flush_seen = false;
+  };
+  begin();
+  Check(!order.TakeSystemPresent(other, host) && order.TakeSystemPresent(dxgi, game)
+            && !order.TakeSystemPresent(dxgi, game), "one identified host flush preserves one DXGI turn");
+  begin();
+  Check(!order.TakeSystemPresent(other, host) && !order.TakeSystemPresent(other, host)
+            && !order.TakeSystemPresent(dxgi, game), "a second host flush consumes the pending turn");
+  begin();
+  Check(!order.TakeSystemPresent(other, host) && !order.TakeSystemPresent(other, game)
+            && !order.TakeSystemPresent(dxgi, game), "application work cannot defer the system turn");
+  begin();
+  Check(!order.TakeSystemPresent(dxgi, nullptr) && !order.TakeSystemPresent(dxgi, game),
+        "an ambiguous or failed forward consumes the turn");
+  begin();
+  bool granted = false;
+  std::thread different([&] { granted = order.TakeSystemPresent(dxgi, game); });
+  different.join();
+  Check(!granted && !order.TakeSystemPresent(dxgi, game), "another thread cannot inherit the system turn");
+  begin();
+  std::thread foreign_host([&] { order.TakeSystemPresent(other, host); });
+  foreign_host.join();
+  Check(!order.TakeSystemPresent(dxgi, game), "a host flush on another thread cannot extend the turn");
+}
+
 // The companion and the NR model are the only substituted processing stages.
 // The independent companion WARP case covers R32 -> R16 normalization. Here
 // the companion must actually read the current snapshot on the submitted GPU
@@ -185,6 +222,8 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
         "ordinary NR demand, queue tracking and scene discovery");
   Immediate immediate(output, gpu.list.Get());
   Geometry geometry(gpu, size);
+  CheckSystemPresentOrder(gpu, geometry.list.Get());
+  bool host_flushed = false;
   auto motion = gpu.Texture(size, size, DXGI_FORMAT_R16G16_FLOAT, NATIVE_INPUT_STATE);
   auto plane = gpu.Texture(size, size, DXGI_FORMAT_R16_FLOAT, NATIVE_INPUT_STATE);
   const std::array normalized{
@@ -428,6 +467,20 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
       Check(SUCCEEDED(gpu.list->Close()), "private readback returns to closed state");
       ++nr_writes;
     }
+    if (!host_flushed && mode == Mode::WARM && stream.ordinary_depth_owner && stream.standalone_camera_token) {
+      // Match ReShade: one actual private immediate submission between the
+      // addon callback and the real swap. No injected scope masks this list.
+      const auto order = native::standalone_camera_queue_order.load();
+      Check(order && order->host_immediate_commands.Get() == gpu.list.Get()
+                && order->ordinary_present_thread == GetCurrentThreadId() && !order->host_flush_seen,
+            "ordinary turn owns the host immediate list");
+      Check(SUCCEEDED(gpu.allocator->Reset()) && SUCCEEDED(gpu.list->Reset(gpu.allocator.Get(), nullptr)),
+            "the registered immediate list can record a fresh flush");
+      submit();
+      Check(order->host_flush_seen && order->ordinary_present_thread == GetCurrentThreadId(),
+            "the forwarded host immediate list preserves DXGI qualification");
+      host_flushed = true;
+    }
     native::OnFinishPresent(&output.queue, &output);
     swap();
     return sr ? sr_offer : mode == Mode::WARM ? probe.observed != 0 : used;
@@ -440,6 +493,7 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
     Check(false, reason);
   };
   reach(Mode::WARM, "ordinary NR must offer a current private D during WARMING");
+  Check(host_flushed, "ordinary WARMING included the host flush before DXGI");
   reach(Mode::READY, "ordinary NR must consume scene depth after warmup");
   Check(present(Mode::READY), "the next backbuffer must receive a distinct current receipt");
   present(Mode::UNTRACKED);

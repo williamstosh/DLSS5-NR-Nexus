@@ -2398,13 +2398,25 @@ struct StandaloneCameraQueueOrder {
   MODULEINFO dxgi{};
   std::mutex submit_mutex;
   DWORD ordinary_present_thread = 0;
+  bool host_flush_seen = false;
 
-  // System DXGI can submit one private list after our Present callback has
-  // opened the next observation. No application submit can inherit this slot.
-  bool TakeSystemPresent(const void* caller) {
-    const DWORD thread = std::exchange(ordinary_present_thread, 0u);
-    return thread != 0 && thread == GetCurrentThreadId() && dxgi.lpBaseOfDll != nullptr
+  bool IsSystemDxgi(const void* caller) const {
+    return dxgi.lpBaseOfDll != nullptr
         && reinterpret_cast<uintptr_t>(caller) - reinterpret_cast<uintptr_t>(dxgi.lpBaseOfDll) < dxgi.SizeOfImage;
+  }
+
+  // ReShade may flush its registered immediate list between the addon callback
+  // and DXGI Present. Only one such forward on this thread can precede DXGI.
+  // The list itself still goes through normal submission validation.
+  bool TakeSystemPresent(const void* caller, ID3D12CommandList* single) {
+    if (!ordinary_present_thread) return false;
+    const bool same_thread = ordinary_present_thread == GetCurrentThreadId();
+    if (same_thread && single && single == host_immediate_commands.Get() && !host_flush_seen) {
+      host_flush_seen = true;
+      return false;
+    }
+    ordinary_present_thread = 0;
+    return same_thread && single && single != host_immediate_commands.Get() && IsSystemDxgi(caller);
   }
 
   Microsoft::WRL::ComPtr<ID3D12CommandList> host_immediate_commands;
@@ -27270,8 +27282,9 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
             appended_guide = std::move(packet);
           });
     }
-    const bool system_present = observe_camera && camera_order->TakeSystemPresent(_ReturnAddress())
-        && count == 1 && ordered.forwarded_lists == 1;
+    const bool system_present = observe_camera && camera_order->TakeSystemPresent(_ReturnAddress(),
+        count == 1 && ordered.forwarded_lists == 1 && ordered.forward_calls == 1 && ordered.unsafe_lists == 0
+            && unordered_recorder_lists.empty() && command_lists ? command_lists[0] : nullptr);
     if (observe_camera) GuardHook([&] {
       if (unordered_recorder_lists.empty() && ordered.forward_calls != 0 && ordered.unsafe_lists == 0) {
         for (UINT index = 0; index < count; ++index) {

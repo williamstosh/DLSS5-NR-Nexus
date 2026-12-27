@@ -2179,6 +2179,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             camera_queue, observe_matrices, reinterpret_cast<uintptr_t>(device11_identity));
         if (api == reshade::api::device_api::d3d12) {
           camera_order->ordinary_present_thread = ordinary_queue && stream.standalone_camera_token ? GetCurrentThreadId() : 0;
+          camera_order->host_flush_seen = false;
           auto* immediate = queue->get_immediate_command_list();
           camera_source::RegisterPrivateImmediateList(queue, immediate);
           const auto& watched = stream.standalone_camera_frames[sequence % stream.standalone_camera_frames.size()];
