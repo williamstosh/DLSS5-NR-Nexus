@@ -501,6 +501,8 @@ $out = & $pythonPath -B $script prepare --mode read --sr-status --samples static
 
 普通 `--sr-status` 采样也可按同一输出代次比较 `dx12.sr.windows[].present_work` 的累计值。即使 Scene Feed 已退役，仍能核对 SDK 物理回调排除次数 `sdk_physical`、其中用新游戏调用更新基础帧间隔的次数 `sdk_base`，以及 Present DLAA 选择次数 `selected`、共享导引发布次数 `guides`、写色成功次数 `written` 和实际 Present 返回成功的次数 `accepted`。导引可能由其他消费者使用。缺少窗口、字段或可比区间时不能断言没有额外处理。
 
+同一 `--mode read --sr-status` 可在 `scene-feed.json` 每个样本的 `before/after.dx12.sr.windows[].present_work.nr_reader` 查看最近一次普通 DX12 Present NR 的有序读取决策，无需 ETW。没有到达该选择点时初值为 `null`。先看窗口代次、`fresh` 和 `same_sequence`。SDK 物理回调本身不产生该记录。`sequence` 是应用帧序号，`candidate` 与 `sr_sequence` 是候选捕获和 SR 序号，`in_window` 仅表示候选时间落在该帧区间。`reason` 对应选择器，`selected` 是返回的捕获序号，`picked` 表示通过后续筛选。`forwarded` 表示私有读包随提交取得回执，结合 `same_queue`、`game_waited` 和 `submitted_writes` 判断队列与写入条件。实际 NR 引导绑定另查 `nr_stages.Present.guides_accepted` 及其来源。
+
 ### Scene Feed 同场性能采集
 
 《巫师 3》Steam DX12 可用下方 `--measure --samples static turn` 计划，沿用受保护的 `run-fg-acceptance.ps1`、`-Scenario smoke -UnifiedSr -SrProvider DLSS -GameDlssG On`（或 `Off`）、`-RestoreInstallation` 和原有配置。指定 `-OutputRoot $out -CaptureScript tools/game-test/scene_feed_capture.py -CaptureHoldSeconds 45`。测量不与进档改设置、配置槽或 `--native-view` 并用。完整退出并恢复后，将本次 `acceptance-*/game-runs/<运行目录>` 传给同一离线归约器。归约会复核安装、配置、读档及恢复凭据，也会复核已有的本地封存记录。

@@ -109,12 +109,15 @@ struct Dx12GuideObservation {
 };
 
 inline void TraceDx12GuideDecision(PresentStream& stream, ID3D12Resource* color, ID3D12CommandQueue* queue,
-                                   const PresentGuideSet* selected, const char* consumer) {
+                                   const PresentGuideSet* selected, const char* consumer, bool nr_picked) {
   namespace trace = temporal_backend::xefg_stage_timing;
-  if (!stream.temporal_fg_owner || !stream.temporal_source_new || !trace::Enabled()) return;
+  const bool ordinary_nr = !stream.temporal_fg_owner && std::string_view(consumer) == "PresentNR";
+  if (!stream.temporal_source_new || (!ordinary_nr && (!stream.temporal_fg_owner || !trace::Enabled()))) return;
   const auto key = std::pair{stream.temporal_epoch, stream.temporal_source.pair.current.source.sequence};
-  if (stream.dx12_guide_decision == key) return;
-  stream.dx12_guide_decision = key;
+  if (!ordinary_nr) {
+    if (stream.dx12_guide_decision == key) return;
+    stream.dx12_guide_decision = key;
+  }
   const PresentGuideSet* capture = selected;
   uint32_t captures = 0;
   for (const auto& set : present_guide_sets) {
@@ -125,6 +128,20 @@ inline void TraceDx12GuideDecision(PresentStream& stream, ID3D12Resource* color,
   Dx12GuideObservation event;
   event.Inspect(stream, color, queue, capture, selected != nullptr);
   const auto* read = capture ? capture->dx12_guide_read.get() : nullptr;
+  if (ordinary_nr) {
+    // Selection precedes NR binding. A rejected candidate may belong to an older application interval.
+    stream.present_work.nr_reader = {
+        .sequence = stream.application_sequence, .candidate = capture ? capture->serial : 0,
+        .sr_sequence = capture ? capture->sr_sequence : 0, .selected = selected ? selected->serial : 0,
+        .ordered_capture = event.ordered_capture, .writes = event.writes, .submitted_writes = event.submitted_writes,
+        .reason = event.reason,
+        .in_window = capture && capture->captured_ns > stream.standalone_source_begin_ns
+            && capture->captured_ns <= stream.application_time_ns,
+        .single_sr = event.single_sr, .reader = read != nullptr, .forwarded = event.forwarded,
+        .same_queue = event.same_queue, .game_waited = event.game_waited,
+        .ordered_scene = event.ordered_scene, .picked = nr_picked};
+    return;
+  }
   const auto* recording = capture ? capture->sr_recording.get() : nullptr;
   const auto* write = event.write;
   uint64_t producer_end = 0, copy_begin = 0;

@@ -840,6 +840,17 @@ struct NativeSrSnapshot12 {
       active.back()["present_work"] = {
           {"sdk_physical", work.sdk_physical}, {"sdk_base", work.sdk_base}, {"selected", work.selected},
           {"guides", work.guides}, {"written", work.written}, {"accepted", work.accepted}};
+      const auto& reader = work.nr_reader;
+      auto& decision = active.back()["present_work"]["nr_reader"];
+      if (reader.reason) {
+        decision = {{"sequence", reader.sequence}, {"same_sequence", reader.sequence == item.sequence},
+                    {"reason", reader.reason}, {"candidate", reader.candidate}, {"sr_sequence", reader.sr_sequence},
+                    {"in_window", reader.in_window}, {"single_sr", reader.single_sr}, {"reader", reader.reader},
+                    {"forwarded", reader.forwarded}, {"same_queue", reader.same_queue}, {"game_waited", reader.game_waited},
+                    {"writes", reader.writes}, {"submitted_writes", reader.submitted_writes},
+                    {"ordered_capture", reader.ordered_capture}, {"ordered_scene", reader.ordered_scene},
+                    {"selected", reader.selected}, {"picked", reader.picked}};
+      }
       const auto& audit = work.depth;
       auto& depth = active.back()["ordinary_depth"];
       depth = {{"attempts", audit.attempts}, {"admitted", audit.admitted}, {"active", audit.active},

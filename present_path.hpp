@@ -863,6 +863,14 @@ struct PresentStream {
       uint8_t status = 0;
       bool selected = false, hooks = false;
     } depth;
+    struct NrReader {
+      uint64_t sequence = 0, candidate = 0, sr_sequence = 0, selected = 0;
+      uint64_t ordered_capture = 0;
+      uint32_t writes = 0, submitted_writes = 0;
+      const char* reason = nullptr;
+      bool in_window = false, single_sr = false, reader = false, forwarded = false;
+      bool same_queue = false, game_waited = false, ordered_scene = false, picked = false;
+    } nr_reader;
   } present_work;
 #endif
   reshade::api::color_space temporal_application_color_space = reshade::api::color_space::unknown;
@@ -1301,7 +1309,7 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
 inline bool OrderStandaloneDx12GuideRead(const PresentGuideSet& capture, ID3D12CommandQueue* queue);
 #if defined(NR_NEXUS_DEV_CONTROL)
 inline void TraceDx12GuideDecision(PresentStream& stream, ID3D12Resource* color, ID3D12CommandQueue* queue,
-                                   const PresentGuideSet* selected, const char* consumer);
+                                   const PresentGuideSet* selected, const char* consumer, bool nr_picked = false);
 #endif
 
 struct PresentRetired {
@@ -9673,13 +9681,13 @@ inline void RunPresentPath(
   if (!d3d11 && guides == nullptr && application_frame && (stream.temporal_fg_owner || stream.OrdinarySrReader())) {
     renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
     auto* current = SelectStandaloneNativeGuides(stream, back, native_queue, false);
-#if defined(NR_NEXUS_DEV_CONTROL)
-    GuardHook([&] { TraceDx12GuideDecision(stream, back, native_queue, current, "PresentNR"); });
-#endif
     // The final copy was submitted after this private reader. The app has
     // already ordered the two queues; never wait for an unrelated producer.
     if (current != nullptr && current->dx12_ordered_sr_output && !current->native_copy_tail.sealed
         && fresh(*current)) guides = current;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    GuardHook([&] { TraceDx12GuideDecision(stream, back, native_queue, current, "PresentNR", guides != nullptr); });
+#endif
   }
   if (guides == nullptr) {
     const ID3D12Fence* own_fence = nullptr;
