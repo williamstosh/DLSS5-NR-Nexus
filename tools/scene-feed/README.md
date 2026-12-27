@@ -1,0 +1,113 @@
+# Scene Feed capture analysis
+
+[English](#offline-replay) · [简体中文](#离线回放)
+
+## Offline replay
+
+Use Python 3.10+ with NumPy and Pillow. Point the analyzer at **one** sample directory, such as the
+folder containing the D3D11 `<frame>-<pass>.json` records. A native Upscaled
+`nr-nexus-upscaled-replay-v1` directory with `frame-0.meta` also works. Keep captures and receipts local.
+
+```powershell
+python -B tools/scene-feed/analyze.py tmp/scene-feed/turn-a --out tmp/scene-feed/fit
+python -B tools/scene-feed/analyze.py tmp/scene-feed/turn-b --out tmp/scene-feed/check --rules tmp/scene-feed/fit/rules.json
+python -B tests/test_scene_feed.py -v
+python -B tests/test_scene_feed_temporal_passes.py -v
+```
+
+1. Capture movement with changing speed or direction. Use at least three consecutive frames for discovery
+   and at least 13 for validation. A static sample is useful as a negative control.
+2. Review `report.json` and the numbered previews. The first row shows previous, current and reprojected
+   luminance. The second shows zero-displacement error, warp error and XY motion in RG. Purple marks
+   invalid projections. The previews use relative brightness and nearest-neighbor upsampling.
+3. Replay the frozen `rules.json` on disjoint frames. Validation does not fit another direction, scale or binding.
+   Repeated RGB content or source-frame identities invalidate that test. Exit code 0 means discovery finished
+   or at least one frozen motion rule passed. Exit code 1 means no rule passed replay. Code 2 indicates bad input.
+
+| Report field | Interpretation |
+| --- | --- |
+| `motion` | One color and motion binding per track. The signed scale converts `(raw.xy - bias)` to **current-to-previous color pixels**. The UE-style RG hypothesis masks clear values. A declared scale takes precedence. `resolved_axes` lists directions supported by a sign-flip comparison. |
+| `pairs`, `controls` | Compare bilinear reprojection with zero displacement on the same valid pixels. Separate controls use reversed motion, individual axis flips, one-frame-old vectors and optional depth. The ratio is warped MAE divided by unwarped MAE in the supplied color encoding. |
+| `depth` | Unit-range support, percentiles and visible-edge agreement. Orientation stays unknown without a declared convention. The analyzer cannot certify scene depth solely from these statistics. |
+| `frames`, `constant_buffers`, `temporal_passes` | Observed scope and bindings, possible jitter or projection offsets in the original buffer, and a read-only UE4 SM5 dispatch check. Structural hints alone do not assign camera semantics, identify a main view or enable pass replacement. |
+
+The scan tests pixel, guide-pixel, UV, NDC and applicable packed interpretations on a regular grid.
+Each informative pair needs at least 2,000 valid points, 12% grid coverage and four active tiles.
+A win requires a ratio below 0.90 and at least 55% of active tiles improving by over 5%.
+Two informative pairs, a median ratio at most 0.85 and 75% wins can produce a `candidate`.
+Independent `pass` requires at least 12 informative pairs, a median ratio at most 0.72 and 75% wins.
+For inferred motion, the previous-motion control must distinguish timing on at least two pairs.
+These are screening thresholds for motion reprojection only. They do not qualify runtime consumption,
+GPU completion, final image quality or a game's compatibility.
+
+### D3D11 temporal dispatch
+
+`temporal_passes` reports `read_only_match`, `unverified` or `incompatible` for the UE4 profile.
+`view_identified` may be absent, and `suppress_original` is always false. The Python tests check
+capture metadata and reprojection.
+
+For the recognized native-resolution Stray shader, the analyzer checks history continuity, projection,
+depth and jitter before evaluating a separate `stray-ue4-camera` rule. This rule uses positive device Z
+and the clip-to-previous transform only where `t3.r == 0`. Comparing jittered input colors adds previous
+minus current raster jitter. The timing, sign, jitter-only and reversed-jitter controls use matching pixels.
+Jitter alone cannot establish camera motion. `motion_sources` counts game-written pixels over the full
+captured region, including explicitly encoded zero. Residuals above half a pixel distinguish disagreement
+with the camera prediction. A moving object needs separate evidence. A camera rule cannot verify it.
+
+### Capture contract
+
+The shared [reader](scene_feed.py) accepts one `scene-feed/1` JSON object per pass, a JSONL file,
+or a manifest with `schema` and `frames`. Manifest-level fields can be shared. A minimal pass looks like this.
+
+```json
+{
+  "schema": "scene-feed/1", "api": "d3d11", "session": "sample-a", "stream": "1",
+  "frame": 42, "pass": 78, "stage": "cs", "shader": "0x12345678",
+  "candidates": [
+    {"frame": 42, "kind": "color", "binding": "cs.srv.1", "format": 26,
+     "width": 1280, "height": 720, "file": "42-color.bin"},
+    {"frame": 42, "kind": "motion", "binding": "cs.srv.3", "format": 35,
+     "width": 1280, "height": 720, "file": "42-motion.bin"}
+  ]
+}
+```
+
+- Use relative paths under the capture directory. Store little-endian texels with a DXGI number or
+  typed DXGI name. `row_pitch` is in bytes and defaults to tightly packed. For cropped captures, set
+  `source_width`, `source_height`, `x`, `y` on each texture. `width` and `height` describe the file.
+  Other APIs may supply equivalent storage explicitly while retaining their own `api` and binding identities.
+- Set `view`, `reset`, `qpc`, `qpc_frequency`, `jitter` (xy in color pixels) and `camera` matrices when known.
+  A declared top-level `color` takes precedence over color candidates. Optional motion metadata includes
+  `previous_frame`, `motion_scale` and `jittered`. Optional depth metadata includes `reversed`.
+  For declared jittered vectors, the analyzer adds current minus previous jitter. Native Upscaled replay
+  also shifts guide sampling by current jitter on the input grid.
+- Skip gaps, resets, ambiguous passes and possible previous-output color aliases. Use stable shader
+  and binding metadata across samples. Resource IDs and pass order are transient. Raw CB files contain
+  the bound slice and carry `slot`, original byte `offset`, `size` and `file`.
+
+## 离线回放
+
+使用安装了 NumPy 和 Pillow 的 Python 3.10 或更高版本。按[上方命令](#offline-replay)分别传入两段采集的单个样本目录。
+支持每次调用一份 JSON 的 DX11 采集、同一协议的 JSONL 或清单，以及已有的原生 Upscaled 回放目录。
+输入字段和裁剪示例见[采集契约](#capture-contract)。采集及分析产物留在本地。
+
+1. 先录制至少 3 帧连续且速度或方向有变化的画面，另录至少 13 帧用于验证。静止片段可作为反例。
+2. 检查 `report.json` 和预览图。上排为前帧、当前帧、重投影亮度，下排为零位移误差、重投影误差和用 RG 表示的 XY 运动，紫色表示无效区域。预览使用相对亮度。
+3. 用 `--rules` 在独立样本回放已固定的绑定、方向和尺度。重复的 RGB 内容或来源帧身份会导致验证失败。退出码 0 表示分析完成或至少一条规则通过独立回放，1 表示独立回放没有通过项，2 表示输入错误。
+
+方向统一为当前像素指向前帧的颜色像素位移。`resolved_axes` 标明有符号对照支持的轴。
+每对有效帧至少需要 2,000 个有效点、12% 网格覆盖和 4 个活跃区块。
+以相同有效区域上重投影与零位移平均绝对误差之比为依据。比值低于 0.90 且至少 55% 活跃区块改善超过 5% 时计为胜出。
+两对有效帧、比值中位数不高于 0.85 且胜率达到 75% 可成为候选。独立通过要求至少 12 对有效帧、比值中位数不高于 0.72、胜率达到 75%。
+推断出的运动还需至少两对样本能区分当帧与上一帧运动。静止、重置、断帧、重复调用和疑似历史颜色会单独记录。
+
+通过范围仅限该组运动重投影。深度范围和边缘、常量缓冲区中的抖动或投影矩阵偏移、UE4 SM5 时域调用结构分别记录。
+缺少来源证据时保留未知，不据此认定主视图、深度方向、真实相机、游戏接管、GPU 完成或最终画质。
+
+`temporal_passes` 按 UE4 调用结构标注 `read_only_match`、`unverified` 或 `incompatible`。
+`view_identified` 可能缺失，`suppress_original` 恒为 false。上方 Python 测试核对采集元数据和重投影。
+
+对已识别的《迷失》原生分辨率着色器，先核对历史链、投影、深度和抖动，再单独评估 `stray-ue4-camera` 规则。
+仅在 `t3.r == 0` 的空洞内使用正值设备深度和前帧变换矩阵。比较两张带光栅抖动的输入色时叠加前帧减当帧的抖动差，
+同区域比较错帧、反向、仅抖动和抖动反向。仅抖动的帧对不计入相机运动。`motion_sources` 按整个采样区域统计游戏写入的速度，
+包括显式编码的零速度。与相机预测相差半像素以上的数量单列，动态物体仍需独立验证。
