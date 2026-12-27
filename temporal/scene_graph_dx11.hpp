@@ -63,6 +63,12 @@ struct ViewReader {
   };
   bool reuse = false;
   uint64_t hits = 0;
+  // State::CollectReads in MFG Unlocker v1.8.2 live_d3d11.cpp (MIT,
+  // Copyright (c) 2026 Michael Robles) follows 2D images. A null SRV, a
+  // buffer or a volume LUT cannot alias such an image. Other omissions
+  // still break the path, and any omission rules out replacing this pass.
+  uint32_t auxiliary = 0;
+  bool missing_image = false;
 
   template <class Desc, class View, class Dimension>
   bool Read(View* view, Dimension dimension, const Frame& frame, uint32_t slot, Surface* surface,
@@ -88,7 +94,22 @@ struct ViewReader {
     }
     Desc desc{};
     view->GetDesc(&desc);
-    if (desc.ViewDimension != dimension) return false;
+    if (desc.ViewDimension != dimension) {
+      if constexpr (std::is_same_v<Desc, D3D11_SHADER_RESOURCE_VIEW_DESC>) {
+        switch (desc.ViewDimension) {
+          case D3D11_SRV_DIMENSION_BUFFER:
+          case D3D11_SRV_DIMENSION_BUFFEREX:
+          case D3D11_SRV_DIMENSION_TEXTURE1D:
+          case D3D11_SRV_DIMENSION_TEXTURE1DARRAY:
+          case D3D11_SRV_DIMENSION_TEXTURE3D:
+            ++auxiliary;
+            break;
+          default:
+            break;
+        }
+      }
+      return false;
+    }
     if constexpr (std::is_same_v<Desc, D3D11_DEPTH_STENCIL_VIEW_DESC>) {
       if (desc.Flags & D3D11_DSV_READ_ONLY_DEPTH) return false;
     }
@@ -226,14 +247,16 @@ class Tracker {
     *use = next;
   }
 
-  void Record(Pass* pass, bool preserves = false) noexcept {
+  void Record(Pass* pass, bool preserves = false, const ViewReader* reader = nullptr) noexcept {
     if (!pass->output_count || pass->output_count > graph::kWrites) return;
     std::array<policy::EffectRead, graph::kReads> reads{};
     std::array<policy::EffectWrite, graph::kWrites> writes{};
     std::array<uint32_t, graph::kReads> indices{};
     bool whole[graph::kWrites]{};
     uint32_t count = 0;
-    bool clipped = pass->other_views || !pass->shader.reflected;
+    const bool missing = pass->other_views && (!reader || !reader->auxiliary || reader->missing_image);
+    const bool unknown_shader = !pass->shader.reflected && (!reader || pass->input_count);
+    bool clipped = missing || unknown_shader;
     auto& role = pass->graph;
     role = {};
     const Use* depth = nullptr;
@@ -284,6 +307,7 @@ class Tracker {
     // DispatchIndirect exposes the bindings, not the dispatch extent. Follow
     // its dependencies without treating the pass as a substitution point.
     if (pass->compute && !pass->groups[2]) step.temporal = false;
+    if (pass->other_views) step.other = true;
     step.clipped |= clipped;
     step.preserves = preserves;
     scene.trace.Record(step);
@@ -545,7 +569,7 @@ inline void Record(ID3D11DeviceContext* context, Pass* pass, const ViewReader& r
       preserves |= desc.RenderTarget[0].BlendEnable || desc.RenderTarget[0].RenderTargetWriteMask != D3D11_COLOR_WRITE_ENABLE_ALL;
     }
   }
-  window.tracker->Record(pass, preserves);
+  window.tracker->Record(pass, preserves, &reader);
   if (pass->graph.temporal) ++window.probes;
   if (pass->graph.accepted) ++window.matches;
 }

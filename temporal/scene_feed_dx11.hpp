@@ -130,6 +130,7 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
       if (!reader.Read<Desc>(view.Get(), dimension, pass.frame, slot, &pass.outputs[pass.output_count],
                              &resources.outputs[pass.output_count])) {
         pass.other_views = true;
+        reader.missing_image = true;
         continue;
       }
       ++pass.output_count;
@@ -157,13 +158,18 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
     view.Attach(views[slot]);
     if (pass.shader.reflected && !pass.shader.textures[slot]) continue;
     if (view == nullptr) {
-      if (pass.shader.reflected) pass.other_views = true;
+      if (pass.shader.reflected) {
+        pass.other_views = true;
+        ++reader.auxiliary;
+      }
       continue;
     }
     auto& surface = pass.inputs[pass.input_count];
+    const auto auxiliary = reader.auxiliary;
     if (!reader.Read<D3D11_SHADER_RESOURCE_VIEW_DESC>(view.Get(), D3D11_SRV_DIMENSION_TEXTURE2D, pass.frame, slot,
                                                      &surface, &resources.inputs[pass.input_count])) {
       pass.other_views = true;
+      if (auxiliary == reader.auxiliary) reader.missing_image = true;
       continue;
     }
     ++pass.input_count;

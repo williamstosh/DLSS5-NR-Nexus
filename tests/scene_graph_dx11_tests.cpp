@@ -23,7 +23,7 @@ Surface Color(uint64_t id) {
 }
 
 enum class Fault { NONE, AMBIGUOUS_MOTION, MISSING_OUTPUT, CLIPPED, OUTSIDE_VIEWPORT, UNSIZED_GROUP, CHANGED_SHADER,
-                   SWITCH_DISPLAY, LATE_OVERWRITE, LATE_DUPLICATE, LATE_UNKNOWN };
+                   SWITCH_DISPLAY, LATE_OVERWRITE, LATE_DUPLICATE, LATE_UNKNOWN, AUXILIARY, LOST_IMAGE };
 
 void Replay(bool compute, bool scaled, Fault fault = Fault::NONE) {
   const UINT width = scaled ? WIDTH / 2 : WIDTH;
@@ -70,6 +70,25 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE) {
     if (n == 9) tracker.scene.trace.Invalidate("unobserved_commands");
     tracker.Record(&pass);
     const auto& role = pass.graph;
+    if (fault == Fault::AUXILIARY || fault == Fault::LOST_IMAGE) {
+      // A later colour transform reads the selected image and a volume LUT.
+      // A missing image as well must still invalidate the displayed path.
+      Pass tonemap{.frame = frame, .index = 2, .shader = {.crc32 = 27, .reflected = true, .generation = 11},
+                   .input_count = 1, .output_count = 1, .other_views = true};
+      tonemap.inputs[0] = pass.outputs[0];
+      tonemap.outputs[0] = Color(20);
+      const bool missing = n == 4 && fault == Fault::LOST_IMAGE;
+      discovery::ViewReader reader{.auxiliary = 1, .missing_image = missing};
+      tracker.Record(&tonemap, false, &reader);
+      Check(!tonemap.graph.accepted && !tonemap.graph.temporal, "auxiliary shader became a TAA candidate");
+      const auto proof = tracker.Finish(20);
+      Check(role.accepted == (n >= 4) && proof.confirmed == (n == 4 && !missing)
+            && tracker.scene.last.incomplete == missing, "wrong distinction between LUT and unreadable image");
+      if (n == 4) {
+        return;
+      }
+      continue;
+    }
     if (n == 4 && (fault == Fault::SWITCH_DISPLAY || fault == Fault::LATE_OVERWRITE
                    || fault == Fault::LATE_DUPLICATE || fault == Fault::LATE_UNKNOWN)) {
       Check(role.accepted, "regression requires a provisionally selected pass");
@@ -139,6 +158,18 @@ void Warp() {
                                    nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)), "WARP");
   ComPtr<ID3D11InfoQueue> info;
   Check(SUCCEEDED(device.As(&info)), "debug info");
+  {
+    D3D11_TEXTURE3D_DESC desc{.Width = 16, .Height = 16, .Depth = 16, .MipLevels = 1,
+                              .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+    ComPtr<ID3D11Texture3D> lut;
+    ComPtr<ID3D11ShaderResourceView> view;
+    Check(SUCCEEDED(device->CreateTexture3D(&desc, nullptr, &lut))
+          && SUCCEEDED(device->CreateShaderResourceView(lut.Get(), nullptr, &view)), "volume LUT");
+    discovery::ViewReader reader;
+    Surface ignored;
+    Check(!reader.Read<D3D11_SHADER_RESOURCE_VIEW_DESC>(view.Get(), D3D11_SRV_DIMENSION_TEXTURE2D, {}, 2, &ignored)
+          && reader.auxiliary == 1 && !ignored.id, "volume LUT treated as a missing scene image");
+  }
   constexpr char source[] = R"(
 Texture2D<float4> scene : register(t0);
 Texture2D<float> depth : register(t1);
@@ -317,6 +348,8 @@ int main() {
     for (bool compute : {true, false}) {
       Replay(compute, false);
       Replay(compute, true);
+      Replay(compute, false, Fault::AUXILIARY);
+      Replay(compute, false, Fault::LOST_IMAGE);
       for (auto fault : {Fault::SWITCH_DISPLAY, Fault::LATE_OVERWRITE, Fault::LATE_DUPLICATE, Fault::LATE_UNKNOWN}) {
         Replay(compute, false, fault);
       }
