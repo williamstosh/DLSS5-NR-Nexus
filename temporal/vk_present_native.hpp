@@ -286,18 +286,23 @@ inline PresentSrTarget FindSrTarget(VkDevice device, VkImage color, VkExtent2D e
   return target;
 }
 
+// Caller holds native_guides_mutex. A private SR output can identify one
+// acquired image even though it is not itself a swapchain image.
+inline PresentSlot* UniqueSrAcquisition(PresentWindow& window) {
+  PresentSlot* slot = nullptr;
+  for (auto& image : window.images) {
+    if (!image.acquire_id || image.acquire_id == image.presented_acquire) continue;
+    if (slot) return nullptr;
+    slot = &image;
+  }
+  return slot;
+}
+
 // Both the translated NGX path and a successful game SDK fallback use the
 // owner's acquisition and queue proof. Caller holds calls and native_guides_mutex.
 inline PresentNativeRecording* TrackSrWrite(const PresentSrTarget& target, reshade::api::device* api,
                                            VkCommandBuffer commands, VkImage color, bool success, PresentSlot** reservation = nullptr) {
-  auto* slot = target.slot;
-  if (!slot) {
-    for (auto& image : target.owner->images) {
-      if (!image.acquire_id || image.acquire_id == image.presented_acquire) continue;
-      if (slot) return nullptr;
-      slot = &image;
-    }
-  }
+  auto* slot = target.slot ? target.slot : UniqueSrAcquisition(*target.owner);
   if (!slot || !slot->acquire_id || slot->acquire_id == slot->presented_acquire) return nullptr;
   auto proof = std::make_shared<GuideSubmitProof>();
   proof->expected = target.owner->device.game_queue;

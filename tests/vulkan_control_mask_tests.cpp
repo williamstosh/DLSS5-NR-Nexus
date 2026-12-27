@@ -2518,7 +2518,14 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         primary = install_window(0xF19004, vk_test::NativeHandle<VkImage>(uintptr_t{0xF19014}), {width, height});
         auto& idle = sibling->images.front();
         idle.presented_acquire = idle.acquire_id;
-        frame(true);  // Private SR output with one matching acquired window.
+        auto& next_image = primary->images.emplace_back();
+        next_image.image = vk_test::NativeHandle<VkImage>(uintptr_t{0xF19015});
+        frame(true);  // Private SR output with one matching acquired image.
+        next_image.acquire_id = primary->images.front().acquire_id + 1;
+        Check(addon::vk::TakeLitePresentVk(*primary, next_image)
+                  && !addon::vk::TakeLitePresentVk(*primary, next_image),
+              "presenting a later acquisition first cannot consume the first image's Before SR work");
+        next_image.presented_acquire = next_image.acquire_id;
         check_lite(primary, false);
         frame(true);
         present_without_lite(true);

@@ -796,7 +796,10 @@ inline void RecordLiteRenderVk(const PresentSrTarget& target, VkCommandBuffer co
   std::shared_lock calls(window.calls);
   if (!window.accepting) return;
   std::unique_lock lock(window.native_guides_mutex);
-  const auto destination = target.slot ? target.slot->image : VK_NULL_HANDLE;
+  // A later acquisition may be presented first. Keep this submission with
+  // the same image as its guide reader whenever the image is known.
+  const auto* slot = target.slot ? target.slot : UniqueSrAcquisition(window);
+  const auto destination = slot ? slot->image : VK_NULL_HANDLE;
   auto& records = window.lite_recordings;
   const auto reusable = std::ranges::find_if(records, [&](const auto& item) {
     return item.destination == destination && item.proof->recording_ended.load(std::memory_order_acquire);
