@@ -1033,8 +1033,12 @@ struct PresentStream {
     return OrdinarySrReader() ? standalone_dx12_guide_frontend->frontend : temporal_frontend;
   }
 
+  void RetireOrdinarySrReader();
+
   void RetireDx12GuideFrontend() {
-    if (!OrdinarySrReader()) {
+    if (OrdinarySrReader()) {
+      RetireOrdinarySrReader();
+    } else {
       standalone_depth_request.reset();
       standalone_depth12 = {};
       standalone_depth_hooks = false;
@@ -1372,6 +1376,7 @@ struct StandaloneSrWatch {
   std::atomic<ID3D12Resource*> alias{nullptr};
   std::atomic<uintptr_t> identity{0};
   std::atomic_uint64_t extent{0};
+  std::atomic_bool has_intermediate_copy{false};
   PresentGuideSet* target = nullptr;  // Stable slot, only under runtime_mutex.
   uint64_t serial = 0, generation = 0;
   StandaloneSrRead pending;
@@ -1382,6 +1387,7 @@ struct StandaloneSrWatch {
   }
   void Reset() {
     extent.store(0, std::memory_order_release);
+    has_intermediate_copy.store(false, std::memory_order_release);
     native.store(nullptr, std::memory_order_release);
     alias.store(nullptr, std::memory_order_release);
     identity.store(0, std::memory_order_release);
@@ -1430,6 +1436,7 @@ struct StandaloneSrWatch {
     capture.dx12_sr_overwrites = submission::PendingSceneOverwrites(generation, capture.sr_recording.get());
     target = &capture;
     serial = capture.serial;
+    has_intermediate_copy.store(false, std::memory_order_release);
     identity.store(capture.sr_source.resource, std::memory_order_release);
     alias.store(output, std::memory_order_release);
     native.store(resource, std::memory_order_release);
@@ -1437,6 +1444,20 @@ struct StandaloneSrWatch {
   }
 };
 inline StandaloneSrWatch standalone_sr_watch;
+
+inline void PresentStream::RetireOrdinarySrReader() {
+  // A new FG reader can retire another window's observer without that
+  // window presenting again. Its in-flight work retains its own queue.
+  auto& watch = standalone_sr_watch;
+  if (watch.target) {
+    const auto& read = watch.target->dx12_guide_read;
+    if (watch.target->serial != watch.serial || !read || read->frontend_owner.lock() == standalone_dx12_guide_frontend) {
+      watch.Reset();
+    }
+  }
+  standalone_dx12_buffer_generation = 0;
+  standalone_dx12_queue.Reset();
+}
 
 // Called under the runtime lock on a successful outer Streamline return.
 // This frame belongs to a specific private read, never to a global SR mode.
@@ -3707,7 +3728,10 @@ inline void ObserveStandaloneSceneWrite(ID3D12GraphicsCommandList* list, ID3D12R
         watch.RecordWrite(list, generation, stream->second.standalone_source_begin_ns);
         if (frontend && frontend->ordinary_nr) {
           auto& transfer = capture->dx12_sr_copy;
-          if (resource == transfer.destination) transfer = {};
+          if (resource == transfer.destination) {
+            transfer = {};
+            watch.has_intermediate_copy.store(false, std::memory_order_release);
+          }
           if (native_whole && generation && watch.Matches(full_copy_source) && PresentSourceUnpredicated(list)
               && AdaptiveResourceGeneration(full_copy_source) == capture->sr_source.resource_generation) {
             const auto from = full_copy_source->GetDesc();
@@ -3722,6 +3746,7 @@ inline void ObserveStandaloneSceneWrite(ID3D12GraphicsCommandList* list, ID3D12R
               if (auto recording = submission::ObserveRecording(list)) {
                 submission::TrackUse(list, recording.get());
                 transfer = {resource, generation, std::move(recording), native_guide_queue::NextOperation()};
+                watch.has_intermediate_copy.store(true, std::memory_order_release);
               }
             }
           }
@@ -7422,15 +7447,18 @@ inline void ObserveStandaloneSrTransition(ID3D12GraphicsCommandList* list, const
 }
 
 inline void InvalidateOrdinarySrCopy(ID3D12Resource* before, ID3D12Resource* after, bool unknown) {
-  if (SuppressCommandStateObservation()) return;
+  auto& watch = standalone_sr_watch;
+  if (!watch.has_intermediate_copy.load(std::memory_order_acquire) || SuppressCommandStateObservation()) return;
   std::optional<RuntimeLock> lock;
   if (!HoldingRuntimeLock()) lock.emplace(runtime_mutex);
-  auto& watch = standalone_sr_watch;
   if (!watch.target || watch.target->serial != watch.serial) return;
   auto& copy = watch.target->dx12_sr_copy;
   if (copy.destination && (unknown
       || copy.destination == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(before))
-      || copy.destination == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(after)))) copy = {};
+      || copy.destination == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(after)))) {
+    copy = {};
+    watch.has_intermediate_copy.store(false, std::memory_order_release);
+  }
 }
 
 inline void ObserveStandaloneSrEnhanced(ID3D12GraphicsCommandList7* list, UINT32 count, const D3D12_BARRIER_GROUP* groups) {

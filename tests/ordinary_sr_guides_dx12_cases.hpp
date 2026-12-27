@@ -348,6 +348,17 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     check_delivery(true, inputs);
     if (inputs == Inputs::DEPTH) check_delivery(false, inputs);
   }
+  {
+    const addon::RuntimeLock lock(native::runtime_mutex);
+    auto& owner = native::present_streams.at(&output);
+    Check(owner.OrdinarySrReader() && owner.standalone_dx12_queue && native::standalone_sr_watch.target,
+          "the reader still owns its ordinary queue and observation at the last real frame");
+    owner.RetireDx12GuideFrontend();
+    Check(!owner.OrdinarySrReader() && !owner.standalone_dx12_queue && !owner.standalone_dx12_buffer_generation
+              && !native::standalone_sr_watch.target && !native::standalone_sr_watch.native.load()
+              && !native::standalone_sr_watch.has_intermediate_copy.load(),
+          "retiring a reader drops its observation without needing another application callback");
+  }
   Check(SUCCEEDED(producer_list->Close()), "retire the unused final producer recording");
   Check(SUCCEEDED(gpu.list->Close()), "retire the unused final application recording");
 }
