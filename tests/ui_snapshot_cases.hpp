@@ -47,6 +47,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             .width = language == 14 ? 450.f : 1000.f, .font = 20.f, .passes = 2});
       }
     }
+    // Each public theme gets the same real Overview and both viewport widths.
+    // Use the normal page interaction fixture, not a second presentation UI.
+    for (const auto& theme : ui::kThemes) {
+      for (int language : {1, 14}) {
+        scenarios.push_back({.id = std::string("six-page-theme-") + theme.slug + (language == 14 ? "-zh" : "-en"),
+            .page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW), .action = "six-page",
+            .theme = theme.id, .language = language,
+            .width = language == 14 ? 450.f : 1080.f, .font = 20.f, .passes = 2});
+      }
+    }
     for (const char* action : {"updates-checking", "updates-available", "updates-error",
                                "updates-downloading", "updates-complete"}) {
       scenarios.push_back({.id = action, .page = 3, .action = action});
