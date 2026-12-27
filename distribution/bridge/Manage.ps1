@@ -601,6 +601,7 @@ function Invoke-BridgeManagement {
             route=if ($banned) { 'Blocked' }
                 elseif ($ownership.method) { 'RhiManaged' }
                 elseif (!$selected) { 'SelectApi' }
+                elseif ($autoPlan) { if ($autoPlan.startup -eq 'Standard') { 'NativeX64' } else { 'Bridge' } }
                 elseif ($Api -eq 'Auto' -and $image.bits -eq 64 -and $selected -in 'D3D11','D3D12','Vulkan') { 'NativeX64' }
                 else { 'Bridge' }
         }

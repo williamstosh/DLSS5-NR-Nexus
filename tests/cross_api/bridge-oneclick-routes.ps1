@@ -106,6 +106,13 @@ try {
         Assert-Route ($plan.original -eq $row[3] -and $plan.bits -eq $row[1]) "Original API family and bitness $($row[0])"
         Assert-Plan $plan $row[4] $row[5] $row[6] $row[7] $row[0]
         Assert-Route (@(Get-ChildItem -LiteralPath $case.dir -Force).Count -eq 1) "Read-only plan $($row[0])"
+        if ($row[0] -in 'glide64','dx8_64','dx11_64') {
+            $manage = Join-Path $PSScriptRoot '../../distribution/bridge/Manage.ps1'
+            $inspect = & $manage Inspect $case.exe -TestStoreRoot $fixture -Json | ConvertFrom-Json
+            $expectedRoute = if ($row[7] -eq 'Standard') { 'NativeX64' } else { 'Bridge' }
+            Assert-Route ($inspect.route -eq $expectedRoute -and $inspect.graphicsPlan.startup -eq $row[7] -and
+                $inspect.selectedApi -eq $row[5] -and ![IO.Directory]::Exists((Join-Path $fixture 'state'))) "Inspect reports actual x64 route $($row[0])"
+        }
     }
 
     $multi=New-RouteCase 'glide-multi' 32 'glide2x.dll' 'glide3x.dll'
