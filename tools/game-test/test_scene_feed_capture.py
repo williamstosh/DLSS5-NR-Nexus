@@ -30,10 +30,12 @@ class SceneFeedTests(unittest.TestCase):
     def prepare(self, *args):
         return capture.prepare(['--output-root', str(self.base), *args])
 
-    def start(self, mode='dx11', samples=('static',), game='stray', enable_nr=False, measure=False, toggle=None):
+    def start(self, mode='dx11', samples=('static',), game='stray', enable_nr=False, measure=False, toggle=None, sr_status=False):
         extra = ['--shader', '0x3DE48FAE', '--frames', '2'] if mode == 'dx11' else []
         if measure:
             extra.append('--measure')
+        if sr_status:
+            extra.append('--sr-status')
         if enable_nr:
             extra.append('--enable-nr-after-entry')
         if toggle:
@@ -42,12 +44,19 @@ class SceneFeedTests(unittest.TestCase):
                                   NRIndependentFG=1, NRUnifiedDLSSSR=False, NRFrameGenerationInput=0,
                                   NRIndependentFGBackend=1, NRDLSSMFGModel=2)
         output = self.prepare('--mode', mode, '--samples', *samples, *extra)
+        if game == 'witcher3':
+            output = output / 'acceptance-20261227T093000Z' / 'game-runs'
+            output.mkdir(parents=True)
         self.out = capture.runner.output_lifecycle.open_game_capture(capture.ROOT, output / 'run')
         scene = 'dead-city' if game == 'stray' else 'continue'
         script = Path(capture.__file__)
         target = dict(game=game, steam_scene=scene, executable=self.owner['path'],
                       capture_script=str(script), capture_script_sha256=capture.runner.sha(script),
                       capture_hold_seconds=30)
+        if game == 'witcher3':
+            del target['steam_scene']
+            target.update(scenario='smoke', save_sha256='a' * 64, witcher_upscaler_probe=True)
+            self.save('game-upscaler.json', dict(pid=42, enabled=dict(dlss=True, dlss_fg=True, rr=False)))
         self.save('target.json', target)
         self.save('source-manifest.json', dict(target_sha256=capture.runner.sha(self.out / 'target.json')))
         self.save('owned-process.json', self.owner)
@@ -92,6 +101,12 @@ class SceneFeedTests(unittest.TestCase):
                 reply['state']['settings']['NeuralUplift'] = False
             return json.dumps(reply).encode()
         if request['op'] == 'status':
+            return json.dumps(reply).encode()
+        if request['op'] == 'sr_output_marker':
+            self.assertEqual(request['action'], 'status')
+            reply['sr'] = dict(active=True, api='DX12', source='DLSS', token=3, successes=len(self.requests),
+                               render_confirmed=True, render_width=2560, render_height=1440,
+                               output_width=3840, output_height=2160, create_preset=11)
             return json.dumps(reply).encode()
         action = request['action']
         if action == 'compare':
@@ -499,6 +514,30 @@ class SceneFeedTests(unittest.TestCase):
         self.move.assert_called_once()
         self.assertEqual(self.requests[-1]['action'], 'arm')
         self.assertFalse(capture.runner.capture_complete(self.out, 42))
+
+    def test_witcher_sr_status_is_read_only_and_belongs_to_the_same_game(self):
+        self.start('read', game='witcher3', sr_status=True)
+        result = self.run_capture()
+        self.assertEqual(result['game_upscaler'], dict(dlss=True, dlss_fg=True, rr=False))
+        self.assertEqual(result['scene'], 'smoke')
+        sample = result['samples'][0]
+        self.assertEqual(sample['before_dlss']['sr']['render_width'], 2560)
+        self.assertGreater(sample['after_dlss']['sr']['successes'], sample['before_dlss']['sr']['successes'])
+        self.assertIsNone(sample['after_dlss']['reported_preset'])
+        self.assertEqual([r['action'] for r in self.requests if 'action' in r], ['read', 'status'] * 2)
+        self.move.assert_not_called()
+
+    def test_witcher_rejects_wrong_upscaler_process(self):
+        self.start('read', game='witcher3', sr_status=True)
+        self.save('game-upscaler.json', dict(pid=43, enabled=dict(dlss=True)))
+        with self.assertRaisesRegex(ValueError, 'not from the captured game'):
+            self.run_capture()
+        self.assertFalse(self.requests)
+
+    def test_witcher_rejects_arm_and_replay(self):
+        self.start('replay', game='witcher3')
+        with self.assertRaisesRegex(ValueError, 'graphics API'):
+            capture.load_plan(self.out, 'witcher3')
 
     def test_plan_must_match_output_and_game(self):
         self.start()

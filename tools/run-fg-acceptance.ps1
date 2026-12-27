@@ -15,11 +15,13 @@ param(
     [switch]$StartNrDisabled,
     [switch]$EnableStreamlineFallback,
     [switch]$SrOnly,
+    [ValidateSet('On','Off')][string]$GameDlssG,
+    [ValidateSet('On','Off')][string]$GameDlssRR,
     [ValidateSet('Game','FSR','XeSS','DLSS')][string]$SrProvider = 'Game',
     [switch]$SceneFeed,
     [switch]$UnifiedSr,
     [ValidateRange(0,7)][int]$SrMode = -1,
-    [ValidateSet(0,10,11,12,13)][int]$SrPreset = -1,
+    [ValidateSet(0,10,11,12,13,100)][int]$SrPreset = -1,
     [ValidateRange(0,7)][int]$SrQuality = -1,
     [ValidateRange(0,100)][double]$SrRatioPercent,
     [switch]$SrUnifiedRatio,
@@ -92,6 +94,14 @@ if ($PSBoundParameters.ContainsKey('SrUnifiedRatio') -or $PSBoundParameters.Cont
         }
     }
 }
+if ($GameDlssG -or $GameDlssRR) {
+    if (-not $GameDlssG -or $SrOnly -or -not $RestoreInstallation -or $InstallOnly -or -not $UnifiedSr -or $SrProvider -ne 'DLSS' -or
+            $StandaloneXeFg3x -or $NvidiaVfgSdkDirectory -or $CleanEnvironment -or $DisableOptiScalerFg -or
+            $ControlMaskCase -or $XeFGUiComposition -ge 0) {
+        throw 'GameDlssG requires -RestoreInstallation -UnifiedSr -SrProvider DLSS without -SrOnly or another FG override.'
+    }
+    $taskSrOverrides.NRIndependentFG = 0
+}
 if ($StandaloneXeFg3x) {
     if (-not $SrOnly -or -not $RestoreInstallation -or $InstallOnly -or $NrHookPoint -ne 2 -or $NrPasses -ne 1 -or
             $NvidiaVfgSdkDirectory -or $StartNrDisabled) {
@@ -103,8 +113,8 @@ if ($StandaloneXeFg3x) {
     $taskSrOverrides.NRIndependentXeFGFrames = 2
     $taskSrOverrides.NRIndependentXeFGDynamic = 0
 }
-if (($SrProvider -ne 'Game' -or $taskSrOverrides.Count) -and -not $SrOnly) {
-    throw 'SR overrides require -SrOnly and -RestoreInstallation.'
+if (($SrProvider -ne 'Game' -or $taskSrOverrides.Count) -and -not ($SrOnly -or $GameDlssG)) {
+    throw 'SR overrides require -RestoreInstallation and either -SrOnly or -GameDlssG.'
 }
 if ($taskSrOverrides.Count -and $AddonAbsentControl) {
     throw 'Nexus SR settings require the add-on to be present.'
@@ -412,10 +422,16 @@ function Set-WitcherFpsLimit([string]$Text, [uint32]$Limit) {
     }
     return [regex]::Replace($Text, '(?m)^LimitFPS=[0-9]+(?=\r?$)', "LimitFPS=$Limit")
 }
-function Get-WitcherSrSettings([string]$Provider, [string]$Resolution, [bool]$RequestSdr) {
-    $settings = [ordered]@{
-        EnableDLSSRR='false'; DLSSGMode='0'; XessFrameGeneration='false'; FSRFramegen='0'
+function Get-WitcherSrSettings([string]$Provider, [string]$Resolution, [bool]$RequestSdr,
+        [string]$GameFg = '', [string]$GameRr = '') {
+    if (($GameFg -and $Provider -ne 'DLSS') -or ($GameRr -and -not $GameFg)) {
+        throw 'Game DLSS controls require DLSS SR and an explicit DLSS-G arm.'
     }
+    $settings = [ordered]@{
+        DLSSGMode=[string][int]($GameFg -eq 'On'); XessFrameGeneration='false'; FSRFramegen='0'
+    }
+    # SR-only runs disable RR. Game FG comparison leaves it untouched unless explicitly selected.
+    if (-not $GameFg -or $GameRr) { $settings.EnableDLSSRR = ($GameRr -eq 'On').ToString().ToLowerInvariant() }
     # graphics.xml stores PostProcess values independently of the UI option indices.
     switch ($Provider) {
         'FSR'  { $settings.AAMode = '5'; $settings.FSR2Quality = '2' }
@@ -565,6 +581,45 @@ function Set-OptiFgDisabled([string]$Text, [switch]$PassThrough) {
         }
     }
     return $Text.Substring(0,$section.Index) + $updated + $Text.Substring($section.Index+$section.Length)
+}
+function Assert-WitcherOptiRoute([bool]$Present, [bool]$PassThrough) {
+    if ($Present -ne $PassThrough) {
+        throw 'GameDlssG requires -PassThroughOptiScalerFg exactly when OptiScaler.ini is present.'
+    }
+}
+function Get-WitcherDlssReadback([string]$GameText, [string]$NexusText, $GameSettings, $NexusSettings, $OptiText) {
+    function Read-SelectedSettings([string]$Text, $Expected) {
+        $values = [ordered]@{}
+        foreach ($entry in $Expected.GetEnumerator()) {
+            $pattern = '(?im)^[ \t]*' + [regex]::Escape($entry.Key) + '[ \t]*=([^\r\n]*)'
+            $lines = [regex]::Matches($Text, $pattern)
+            if ($lines.Count -ne 1 -or $lines[0].Groups[1].Value -cne [string]$entry.Value) {
+                throw "Unexpected staged value or duplicate setting: $($entry.Key)"
+            }
+            $values[$entry.Key] = $lines[0].Groups[1].Value
+        }
+        return $values
+    }
+    $sections = [regex]::Matches($NexusText, '(?ims)^[ \t]*\[RenoDX\.DLSS5\][ \t]*\r?\n(?:(?!^[ \t]*\[).)*')
+    if ($sections.Count -ne 1) { throw 'Expected a unique staged RenoDX.DLSS5 section.' }
+    if ($null -ne $OptiText -and (Set-OptiFgDisabled $OptiText -PassThrough) -cne $OptiText) {
+        throw 'Staged OptiScaler configuration does not pass through game FG.'
+    }
+    $game = Read-SelectedSettings $GameText $GameSettings
+    foreach ($key in 'EnableDLSSRR','EnableRT') {
+        if ($game.Contains($key)) { continue }
+        $lines = [regex]::Matches($GameText, '(?im)^[ \t]*' + $key + '[ \t]*=([^\r\n]*)')
+        if ($lines.Count -gt 1) { throw "Ambiguous staged game setting: $key" }
+        $game[$key] = if ($lines.Count -eq 1 -and $lines[0].Groups[1].Value -in 'true','false') {
+            $lines[0].Groups[1].Value
+        } else { 'unknown' }
+    }
+    return [ordered]@{
+        source='prelaunch_config_readback'
+        game_settings=$game
+        nexus_settings=(Read-SelectedSettings $sections[0].Value $NexusSettings)
+        optiscaler_fg=$(if ($null -eq $OptiText) { 'config_absent' } else { 'NoFG' })
+    }
 }
 function Copy-ControlMaskGpuEvidence([string]$Directory, [string]$OutputDirectory, [string[]]$BeforeNames, [int]$Target, [switch]$XeFg) {
     $files = @(Get-ChildItem -LiteralPath $Directory -Filter 'control-mask-*.json' -File -ErrorAction SilentlyContinue |
@@ -856,6 +911,7 @@ if ($NrRuntimePath) {
     if (-not $taskRuntimePlan.reused) { $taskBackupFiles += Join-Path $taskGame 'nvngx_dlssnr.dll' }
 }
 $taskOptiPath = Join-Path $taskGame 'OptiScaler.ini'
+if ($GameDlssG) { Assert-WitcherOptiRoute (Test-Path -LiteralPath $taskOptiPath) $PassThroughOptiScalerFg }
 if ($DisableOptiScalerFg -or $PassThroughOptiScalerFg -or $CleanEnvironment -or $XeFGUiComposition -ge 0 -or
     ($ControlMaskCase -and $ControlMaskCase -notin @('DepthFar','DepthFarOff'))) {
     $taskBackupFiles += $taskOptiPath
@@ -863,13 +919,13 @@ if ($DisableOptiScalerFg -or $PassThroughOptiScalerFg -or $CleanEnvironment -or 
 if ($CleanEnvironment) {
     $taskBackupFiles += Join-Path $taskGame 'ReShadePreset.ini'
 }
-if ($SdrGameOutput -or $ShowGameHud -or $SrOnly -or $null -ne $taskGameFpsLimit) {
+if ($SdrGameOutput -or $ShowGameHud -or $SrOnly -or $GameDlssG -or $null -ne $taskGameFpsLimit) {
     if (-not (Test-Path -LiteralPath $taskGameConfig -PathType Leaf)) { throw 'Missing game HDR settings file' }
     $taskBackupFiles += $taskGameConfig
 }
 $taskSrSettings = $null
-if ($SrOnly) {
-    $taskSrSettings = Get-WitcherSrSettings $SrProvider $LookReplaySourceResolution ([bool]$SdrGameOutput)
+if ($SrOnly -or $GameDlssG) {
+    $taskSrSettings = Get-WitcherSrSettings $SrProvider $LookReplaySourceResolution ([bool]$SdrGameOutput) $GameDlssG $GameDlssRR
     $null = Set-WitcherGameSettings ([IO.File]::ReadAllText($taskGameConfig)) $taskSrSettings
 }
 if ($SdrGameOutput) {
@@ -952,7 +1008,9 @@ $taskReceipt = [ordered]@{
     game_fps_limit=$(if ($null -ne $taskGameFpsLimit) { @{original=$taskOriginalFpsLimit; requested=$taskGameFpsLimit; configured=$false} } else { $null })
     start_nr_disabled=[bool]$StartNrDisabled
     requested_sr_only=[bool]$SrOnly
-    sr_test=$(if ($SrOnly) { @{provider=$SrProvider; game_settings=$taskSrSettings; nexus_settings=$taskSrOverrides} } else { $null })
+    requested_game_dlssg=$(if ($GameDlssG) { $GameDlssG })
+    requested_game_dlssrr=$(if ($GameDlssRR) { $GameDlssRR })
+    sr_test=$(if ($taskSrSettings) { @{provider=$SrProvider; game_settings=$taskSrSettings; nexus_settings=$taskSrOverrides} } else { $null })
     nvidia_vfg_test=$(if ($NvidiaVfgSdkDirectory) { @{multiplier=$NvidiaVfgMultiplier; model=$NvidiaVfgModel} } else { $null })
     pass_through_optiscaler_fg_requested=[bool]$PassThroughOptiScalerFg
     clean_environment=[bool]$CleanEnvironment
@@ -1234,6 +1292,12 @@ try {
     if ($taskUpdatePreferences -and $taskReceipt.test_config_sha256 -ne
         [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($taskConfigBytes))) {
         throw 'Update preferences configuration copy hash mismatch'
+    }
+    if ($GameDlssG) {
+        Assert-WitcherOptiRoute (Test-Path -LiteralPath $taskOptiPath) $PassThroughOptiScalerFg
+        $taskOptiReadback = if ($PassThroughOptiScalerFg) { [IO.File]::ReadAllText($taskOptiPath) }
+        $taskReceipt.sr_test.readback = Get-WitcherDlssReadback ([IO.File]::ReadAllText($taskGameConfig)) `
+            ([IO.File]::ReadAllText($taskConfig)) $taskSrSettings $taskSrOverrides $taskOptiReadback
     }
     $taskReceipt.installation_verified = $true
     $taskReceipt | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $taskReceiptPath -Encoding utf8

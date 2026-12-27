@@ -471,6 +471,17 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 
 离线执行 `& $pythonPath -B tools/game-test/test_scene_feed_capture.py`。采集合同已做 CPU／MOCK 验证。进档、实际录制、模型使用和画质分别核对本次运行证据。
 
+#### 同一游戏实例的超分回执
+
+`--mode read --sr-status` 只读 Scene Feed 与当前 SR 状态，可用于上述两款游戏及《巫师 3》Steam 版的脚本进档。测试《巫师 3》时将 `prepare` 返回的目录直接作为受保护的 `run-fg-acceptance.ps1 -RestoreInstallation -Scenario smoke` 的 `-OutputRoot`，并传入同一采集脚本、候选和存档。该入口不启用标记绘制或 ETW。
+
+```powershell
+$script = 'tools/game-test/scene_feed_capture.py'
+$out = & $pythonPath -B $script prepare --mode read --sr-status --samples static turn --output-root tmp/scene-feed/sr
+```
+
+`scene-feed.json` 的 `game_upscaler` 记录可用的进档脚本查询，`before_dlss` 和 `after_dlss` 记录采样时刻、实例、成功计数、实际尺寸和模型来源。核实同一 PID、实例和有效输出后比较计数。仅有游戏设置、创建参数或驱动覆盖时，不据此推定游戏实际执行的模型。
+
 ### Scene Feed 同场性能采集
 
 只在 `prepare --mode read` 时选用 `--measure`，沿用上方受保护入口并建议 `-CaptureSeconds 45`。普通 `read` 保持短观察。性能采集在 10 秒预热后开启一场有界 ETW 追踪，每段在测量窗外保存前后两张原尺寸截图与 DEV 读回。`static` 观察 10 秒，`turn` 复用 [VFG 固定转镜](vfg_capture.py) 的三次 +180 和三次 −180，实际时长与输入以 QPC 为准。
@@ -1105,7 +1116,7 @@ IME 等交互专项可在 `menu` 场景显式传 `-CaptureHoldSeconds 900`，只
 `-SrProvider Game` 为默认值。指定 `FSR`、`XeSS` 或 `DLSS` 时，切换游戏的超分入口并选择该入口的质量档。
 例如 `-SrProvider XeSS -UnifiedSr -SrPreset 11 -SrQuality 3 -SrRatioPercent 66.67` 请求由 Nexus 用 DLSS SR 接管 XeSS，采用 K 预设，只将游戏的质量档改为输出宽高的 2/3。实际查询档位以 SDK 的原始枚举为准。
 `-UnifiedSr` 核验并部署候选的 `NR-Nexus/nvngx_dlss.dll`，沿用伴件的备份与恢复流程，保留游戏根目录的同名文件。实际采用的运行库由 NGX 和驱动选择，核对 `sr.runtime`。
-`-UnifiedSr:$false` 可显式关闭统一入口做对照。预设值 0／10／11／12／13 分别为继承、J、K、L、M。
+`-UnifiedSr:$false` 可显式关闭统一入口做对照。预设值 0／10／11／12／13 分别为继承、J、K、L、M。`-SrPreset 100` 为 Recommended 请求，仅在确认候选插件已支持该值后使用。
 `-SceneFeed` 或 `-SceneFeed:$false` 可单独启闭场景发现、推导和接管。`-SrMode 0..7` 指定 `NRDLSSSRMode` 模式请求，省略时沿用现有配置。关闭 Scene Feed 后仍可能使用估算引导。
 `-SrQuality` 只选要编辑的游戏档位，0–7 分别为未选择、性能、平衡、质量、超级性能、超级质量、原生抗锯齿／DLAA、超级质量+。指定 1–7 和 `-SrRatioPercent` 时使用按档模式。传 `-SrUnifiedRatio -SrRatioPercent 50` 才把所有有效档位统一为 50%。比例接受 33.33–100，最多两位小数，0 恢复游戏默认。未传选项保留原设置。
 退出后核对 `receipt.json` 的 `sr_test` 请求和游戏配置恢复哈希。实际执行者、设置生效值以及游戏使用的输出需另查运行回执。
@@ -1129,6 +1140,10 @@ DEV `status.nvidia_vfg` 记录当前窗口的倍率、模型和呈现代。按�
 
 实际 HDR 以该窗口的 DXGI 格式和色彩空间为准。画面内容和显示时刻由对应捕获判定。
 同源逐 Pass／链尾对照的《巫师3》FP16 补证可用 `-LookReplaySourceResolution 1920x1080`，须配合受保护的 `-CaptureScript`、`-SrOnly -DisableOptiScalerFg -RestoreInstallation -NrHookPoint 0 -NrPasses 2 -NrPass2Stage 0 -NrCodecMode 3 -NrFeedMode 1`。仅暂调游戏内分辨率和两层 NR 设置，保留无边框和 Windows HDR；实际颜色格式、可读辅助面及逐帧尺寸由 DEV 录制清单核对。结束恢复本次配置；并发新值保留并留证。
+
+《巫师 3》游戏原生 DLSS SR 和 DLSS-G 对照使用 `-RestoreInstallation -UnifiedSr -SrProvider DLSS -GameDlssG On`，另一轮只将 `On` 换成 `Off`。两轮沿用同一候选、目标目录、存档和采集脚本，关闭游戏 XeFG、FSR FG 与 Nexus 独立补帧。不可叠加 `-SrOnly`、独立 XeFG 或 VFG。默认保留游戏 RR 和光追设置，只有显式传 `-GameDlssRR On` 或 `-GameDlssRR Off` 时才调整 RR。游戏目录有 `OptiScaler.ini` 时必须加 `-PassThroughOptiScalerFg`，无此文件时省略，脚本不会创建它。
+
+`receipt.json` 的 `requested_game_dlssg`、`requested_game_dlssrr` 记录显式请求，`sr_test.readback` 只记录启动前回读的相关设置。`config_absent` 表示未发现配置，`NoFG` 表示配置已设为直通，两者都不能确认 OptiScaler 是否加载。实机需另核游戏开关、同段 SR 入口和实际执行回执、`NativeGameMfgEvaluate` 的成功调用及送显，退出后核对恢复状态与哈希。
 
 实测目标是游戏自己的 DLSS-G 时，使用 `-PassThroughOptiScalerFg -RestoreInstallation` 临时把 OptiScaler 的补帧输入和输出都设为 `NoFG`。只关 `Enabled` 会保留其已选的 DLSS-G 输入拦截。此模式保留 OptiScaler 的 DLL 和其他设置，退出后按原哈希恢复 INI；用实际 SDK 回执确认游戏启用了原生 DLSS-G。DEV 的 `fg_consumer_capture` 用 `native_receiver` 返回当次已登记的唯一句柄及代次；`armed` 表示等待实际消费。读取完成后以原始 SDK 采样中的 `feature_handle`、API 返回及 GPU 回执核对。
 `-TelemetrySeconds 1` 可为短场景临时请求逐秒性能／阶段遥测，沿用完整恢复保护；默认不覆盖游戏现有值。

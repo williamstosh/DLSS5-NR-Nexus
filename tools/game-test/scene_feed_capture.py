@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -45,7 +46,8 @@ def validate_plan(mode, samples, options):
             if options['toggle'] not in tuple(TOGGLE_KEYS):
                 raise ValueError('Expected a feed, sr or motion toggle')
         elif keys:
-            if keys != {'measure', 'sampler_sha256'} or options['measure'] is not True:
+            if (keys not in ({'measure', 'sampler_sha256'}, {'sr_status', 'sampler_sha256'})
+                    or options.get('measure', options.get('sr_status')) is not True):
                 raise ValueError('Unexpected read options')
             if options['sampler_sha256'] != runner.sha(Path(__file__).with_name('scene_feed_performance.py')):
                 raise ValueError('Scene Feed measurement helper changed. Prepare a new plan')
@@ -59,6 +61,7 @@ def prepare(argv):
     parser.add_argument('--samples', choices=('static', 'turn'), nargs='+', default=['static'])
     read_action = parser.add_mutually_exclusive_group()
     read_action.add_argument('--measure', action='store_true', help='Measure protected read stages with one bounded ETL')
+    read_action.add_argument('--sr-status', action='store_true', help='Read SR instance counters and driver reports without an ETL')
     read_action.add_argument('--toggle', choices=tuple(TOGGLE_KEYS),
                              help='Change and restore Scene Feed (taa alias), unified SR, or DEV motion source')
     parser.add_argument('--frames', type=int)
@@ -69,10 +72,11 @@ def prepare(argv):
     args = parser.parse_args(argv)
     options = {key: value for key, value in vars(args).items()
                if key in ('frames', 'shader', 'crop_width', 'crop_height') and value is not None}
-    if args.measure:
+    if args.measure or args.sr_status:
         if args.mode != 'read':
-            parser.error('--measure requires --mode read')
-        options.update(measure=True, sampler_sha256=runner.sha(Path(__file__).with_name('scene_feed_performance.py')))
+            parser.error('SR status and measurement require --mode read')
+        options['measure' if args.measure else 'sr_status'] = True
+        options['sampler_sha256'] = runner.sha(Path(__file__).with_name('scene_feed_performance.py'))
     if args.toggle:
         if args.mode != 'read':
             parser.error('--toggle requires --mode read')
@@ -105,13 +109,19 @@ def prepare(argv):
 
 
 def load_plan(run, game):
-    path = run.parent / 'scene-feed-plan.json'
+    folder = run.parent
+    # The Witcher acceptance wrapper always creates these two directories under -OutputRoot.
+    if game == 'witcher3' and folder.name == 'game-runs' and re.fullmatch(r'acceptance-\d{8}T\d{6}Z', folder.parent.name):
+        folder = folder.parent.parent
+    path = folder / 'scene-feed-plan.json'
     if run.drive.upper() != CAPTURE_DRIVE or not run.is_relative_to(ROOT / 'tmp') or path.resolve(strict=True) != path:
         raise ValueError('Expected the original Scene Feed plan below project tmp/')
     data = path.read_bytes()
-    if run.parent.name != 'plan-' + hashlib.sha256(data).hexdigest()[:16]:
+    if folder.name != 'plan-' + hashlib.sha256(data).hexdigest()[:16]:
         raise ValueError('Expected the original Scene Feed plan for this run')
     plan = validate_plan(**json.loads(data))
+    if game == 'witcher3' and plan['mode'] == 'read' and plan['options'].get('sr_status'):
+        return plan
     if (game not in ('stray', 'bridge-curse-dx11', 'bridge-curse-dx12')
             or (plan['mode'] != 'read' and (game == 'bridge-curse-dx12') != (plan['mode'] == 'replay'))):
         raise ValueError('Unexpected target game or graphics API for this plan')
@@ -292,9 +302,19 @@ def capture(run):
     receipt = out / 'scene-feed.json'
     if receipt.exists() or (out / 'capture-complete.json').exists():
         raise FileExistsError('Scene Feed capture already attempted')
-    meta = dict(identity=owner, game=target['game'], scene=target['steam_scene'], plan=plan,
+    scene = target.get('steam_scene') or target['scenario']
+    meta = dict(identity=owner, game=target['game'], scene=scene, plan=plan,
                 script_sha256=target['capture_script_sha256'], qpc_frequency=clock('QueryPerformanceFrequency'),
                 commands=[], samples=[], complete=False)
+    if target['game'] == 'witcher3':
+        if scene != 'smoke' or not target.get('save_sha256'):
+            raise ValueError('Witcher SR observations require the protected smoke save')
+        meta['save_sha256'] = target['save_sha256']
+        if target.get('witcher_upscaler_probe'):
+            probe = read(out / 'game-upscaler.json')
+            if probe.get('pid') != owner['pid'] or not isinstance(probe.get('enabled'), dict):
+                raise ValueError('Witcher upscaler report is not from the captured game')
+            meta['game_upscaler'] = {k: v for k, v in probe['enabled'].items() if type(v) is bool}
 
     def check(deadline=stop):
         if time.monotonic() >= deadline or (out / 'capture-cancel.json').exists():
@@ -348,6 +368,14 @@ def capture(run):
         sample[label] = command('read')
         if not isinstance(sample[label].get('outputs'), list):
             raise RuntimeError('Missing Scene Feed outputs')
+        if options.get('sr_status'):
+            from scene_feed_performance import preset_evidence
+            check()
+            start = clock()
+            response = client.sr_output_marker('status', deadline=min(stop, time.monotonic() + client.timeout))
+            if not response['ok']:
+                raise RuntimeError('SR status request failed')
+            sample[label + '_dlss'] = dict(begin_qpc=start, end_qpc=clock(), **preset_evidence(response))
 
     def turn(pulses=36, *, end=stop):
         # Match the continuous phase probe, retaining actual input times independently of frame time.
