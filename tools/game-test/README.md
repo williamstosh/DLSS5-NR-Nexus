@@ -490,6 +490,21 @@ $out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode rea
 
 离线测试用 `& $pythonPath -B tools/game-test/test_scene_feed_performance.py`。Stray DX11 既有实机测量已取得静止与转镜的显示事件、进程 CPU 时间及整卡功耗，完成 H／O 分组。统一设置和 DEV 来源对照已做 CPU／MOCK 验证。新版单项热切和进档后启用 NR 的性能采集待实机核验。
 
+### Scene Feed 消费摘录 / Consumption receipts
+
+```powershell
+& $pythonPath -B tools/game-test/scene_feed_comparison.py --consumption @trials
+& $pythonPath -B tools/game-test/test_scene_feed_consumption.py
+```
+
+Pass completed protected trial roots in argument order. This command reads only the receipts for `read` or `dx11`. It needs no INI map or ETL. In `scene-feed-consumption/1`, each `delta` measures activity between two DEV reads, including time outside the timed interval. `last` describes one observation. It cannot establish the source used by every frame, GPU completion or display.
+
+按参数顺序传入各场已完成恢复的受保护根目录。仅输出 JSON，序号从 1 开始。拒绝项列在 `rejected` 并返回非零码。无需游戏、驱动调用、INI 比例映射或 ETL 归约。每个窗口是两次读回之间的计数差，热切另列切换到恢复的窗口。两次读回可能跨过测量窗边界，不能用增量计算窗内帧率。
+
+- `stages` 分别摘录进程内 Render、Upscaled、Present 的 NR 接受次数，只有 `last.guides_accepted=true` 才列该次引导来源。阶段序号和输出序号各自独立。
+- `outputs` 按唯一 generation 和 epoch 匹配，分别列 NR、SR、FG 消费。`no_demand` 表示两端均无需求且无增量。`not_observed` 表示未观察到增量。`busy`、`stale`、`unavailable`、序号异常或代次变化不能当作本窗消费。`last` 只描述末次回执，来源可能在窗口内变化。
+- `sr_feature` 单列统一 SR 的实际 API、接入方式、已确认的输入输出尺寸与成功次数。游戏 FSR 等入口可能有成功调用但没有 Scene Feed SR 消费。功能重建、算法或入口变化时不跨代归因。配置请求、输出可用性和实际消费分别核实。
+
 ### Scene Feed 的 K、M 与游戏 TAA 对照
 
 [scene_feed_comparison.py](scene_feed_comparison.py) 只读已归约的 Stray DX11 试验。传入各场包含 `test-inputs.json` 的受保护根目录，以及独立核定的游戏 INI 映射。映射为 JSON 对象，键是本场实际使用的 `GameUserSettings.ini` 小写 SHA-256，值为整数百分比。游戏默认比例经核定后也可登记，例如默认 100%。脚本优先核对本场暂存文件，沿用原件时核对原哈希。缺少匹配时拒绝该场。不要从试验名、DLSS 模式或输出尺寸猜测比例。

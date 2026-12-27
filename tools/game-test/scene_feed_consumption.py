@@ -1,0 +1,233 @@
+"""Summarize DEV boundary reads without emitting paths, settings or raw capture data."""
+import re
+
+
+def number(value):
+    return type(value) is int and value >= 0
+
+
+def positive(value):
+    return number(value) and value > 0
+
+
+def size(row, prefix=''):
+    values = [row.get(prefix + axis) for axis in ('width', 'height')]
+    return values if all(map(positive, values)) else None
+
+
+def guides(row):
+    allowed = ('game', 'native', 'reconstructed', 'discovered', 'estimated', 'nvof', 'amd', 'neutral', 'plane', 'none')
+    return {key: row[key] if row.get(key) in allowed else 'unknown' for key in ('motion', 'depth')}
+
+
+def increment(first, last, key):
+    a, b = first.get(key), last.get(key)
+    if not number(a) or not number(b):
+        return dict(status='unavailable')
+    if b < a:
+        return dict(status='counter_reset')
+    return dict(status='advanced' if b > a else 'not_observed', delta=b - a)
+
+
+def freshness(first, last, bounds):
+    # NR timestamps and output timestamps share QPC, their sequences do not.
+    for key in ('sequence', 'observed_ns'):
+        a, b = first.get(key), last.get(key)
+        if not number(a) or not positive(b):
+            return 'unavailable'
+        if b <= a:
+            return 'stale' if b == a else 'regressed'
+    if bounds is None:
+        return 'missing_clock'
+    begin, prior_end, end, hz = bounds
+    if (first['observed_ns'] * hz > prior_end * 10**9
+            or not begin * 10**9 < last['observed_ns'] * hz <= end * 10**9):
+        return 'outside_reads'
+    return None
+
+
+def stage(a, b, key, bounds):
+    if any('nr_stages' not in edge for edge in (a, b)):
+        return dict(status='unavailable')
+    if any(edge['nr_stages'] is None for edge in (a, b)):
+        return dict(status='busy')
+    first, last = (edge['nr_stages'].get(key, {}) for edge in (a, b))
+    if last.get('released') is True:
+        return dict(status='released')
+    result = increment(first, last, 'accepted')
+    if (result['status'] == 'not_observed' and last['accepted'] and bounds
+            and positive(last.get('observed_ns')) and last['observed_ns'] * bounds[3] <= bounds[0] * 10**9):
+        return dict(status='stale', delta=0)
+    if result['status'] != 'advanced':
+        return result
+    problem = freshness(first, last, bounds)
+    if problem or first.get('released') is not False or last.get('released') is not False:
+        return dict(status=problem or 'lifetime_changed')
+    accepted = last.get('guides_accepted')
+    result['last'] = dict(sequence=last['sequence'], guides_accepted=accepted if type(accepted) is bool else None)
+    if positive(last.get('pass')):
+        result['last']['pass'] = last['pass']
+    if last.get('guides_accepted') is True:
+        result['last'].update(guides(last))
+    if first['accepted']:
+        result['pass_edges_differ'] = first.get('pass') != last.get('pass')
+        if first.get('guides_accepted') is True and last.get('guides_accepted') is True:
+            result['source_edges_differ'] = guides(first) != guides(last)
+    return result
+
+
+def consumer(a, b, key):
+    first, last = (edge.get('consumers', {}).get(key, {}) for edge in (a, b))
+    demand = [edge.get('demand', {}).get(key) for edge in (a, b)]
+    result = increment(first, last, 'count')
+    if result['status'] == 'not_observed' and all(x is False for x in demand):
+        return dict(status='no_demand', delta=0)
+    if result['status'] == 'not_observed' and last['count'] and last.get('recent') is False:
+        return dict(status='stale', delta=0)
+    if result['status'] != 'advanced':
+        return result
+    if not number(first.get('sequence')) or not positive(last.get('sequence')):
+        return dict(status='unavailable')
+    if not first['sequence'] <= a['sequence'] < last['sequence'] <= b['sequence']:
+        return dict(status='sequence_mismatch')
+    if last.get('recent') is not True:
+        return dict(status='stale' if last.get('recent') is False else 'unavailable')
+    result['last'] = dict(sequence=last['sequence'], **guides(last))
+    if first['count'] and first.get('recent') is True:
+        result['source_edges_differ'] = guides(first) != guides(last)
+    if all(type(x) is bool for x in demand):
+        result['demand_edges_differ'] = demand[0] != demand[1]
+    return result
+
+
+def outputs(a, b, bounds):
+    edges = a.get('outputs'), b.get('outputs')
+    if not all(isinstance(rows, list) and rows for rows in edges):
+        return [dict(status='unavailable')]
+    indexed = []
+    for rows in edges:
+        group = {}
+        for row in rows:
+            key = row.get('generation'), row.get('epoch')
+            if not all(map(positive, key)) or key in group:
+                return [dict(status='ambiguous_output')]
+            group[key] = row
+        indexed.append(group)
+    before, after = indexed
+    result = [] if before.keys() == after.keys() else [dict(status='generation_or_epoch_changed')]
+    for key in sorted(before.keys() & after.keys()):
+        first, last = before[key], after[key]
+        problem = freshness(first, last, bounds)
+        if problem or not size(first) or size(first) != size(last):
+            result.append(dict(status=problem or 'size_unconfirmed'))
+            continue
+        result.append(dict(status='matched', generation=key[0], epoch=key[1], size=size(last),
+                           sequence=last['sequence'], consumers={role: consumer(first, last, role)
+                                                                for role in ('nr', 'sr', 'fg')}))
+    return result
+
+
+def feature(sample, left, right):
+    # The SR feature can process a game FSR/XeSS input with no Scene Feed SR demand.
+    edges = [sample.get(side + '_dlss', {}) for side in (left, right)]
+    if not all(edge.get('available') is True for edge in edges):
+        return dict(status='unavailable')
+    first, last = (edge.get('sr', {}) for edge in edges)
+    if any(row.get('pending') is True for row in (first, last)):
+        return dict(status='pending')
+    if any(type(row.get(k)) is not bool for row in (first, last) for k in ('active', 'pending')):
+        return dict(status='unavailable')
+    if any(row['active'] is not True for row in (first, last)):
+        return dict(status='inactive')
+    if last.get('api') not in ('DX11', 'DX12', 'Vulkan') or last.get('source') not in ('FSR', 'XeSS', 'Scene Feed', 'DLSS'):
+        return dict(status='entry_unknown')
+    current = dict(api=last['api'], entry=last['source'])
+    if positive(last.get('ngx_preset')) and last['ngx_preset'] <= 15:
+        current['ngx_preset'] = last['ngx_preset']
+    if last.get('render_confirmed') is True and size(last, 'render_') and size(last, 'output_'):
+        current.update(render=size(last, 'render_'), output=size(last, 'output_'))
+    if not positive(first.get('token')) or not positive(last.get('token')):
+        return dict(status='identity_unknown', last=current)
+    if first['token'] != last['token']:
+        return dict(status='feature_changed', last=current)
+    if any(first.get(k) != last.get(k) for k in ('api', 'source', 'create_quality', 'create_preset', 'ngx_preset',
+                                                 'game_mode', 'ngx_preset_override')):
+        return dict(status='entry_or_algorithm_changed', last=current)
+    if ('render' not in current or first.get('render_confirmed') is not True
+            or any(size(first, k + '_') != current[k] for k in ('render', 'output'))):
+        return dict(status='size_unconfirmed', last=current)
+    result = increment(first, last, 'successes')
+    evaluations = increment(first, last, 'evaluations')
+    if 'delta' in result and ('delta' not in evaluations or result['delta'] > evaluations['delta']
+                              or any(row['successes'] > row['evaluations'] for row in (first, last))):
+        return dict(status='counter_mismatch', last=current)
+    return dict(result, last=current)
+
+
+def read_clocks(raw):
+    # Short reads have no *_evidence block. Pair only successful adjacent request/receipt records.
+    records = raw.get('commands', [])
+    spans = []
+    for request, reply in zip(records, records[1:]):
+        call = request.get('request', {})
+        if call.get('op') == 'scene_feed' and call.get('action') == 'read':
+            if (request.get('kind') != 'dev_control_request' or reply.get('kind') != 'dev_control_receipt'
+                    or reply.get('ok') is not True or not call.get('id') or call['id'] != reply.get('id')):
+                return []
+            spans.append((request['qpc'], reply['qpc']))
+    return spans
+
+
+def extract(raw):
+    plan = raw['plan']
+    samples = raw['samples']
+    hz = raw['qpc_frequency']
+    if (raw.get('complete') is not True or not positive(hz) or plan['mode'] not in ('read', 'dx11')
+            or not samples or len(samples) != len(plan['samples'])):
+        raise ValueError('incomplete samples')
+    measured = plan['options'].get('measure')
+    toggle = 'toggle' in plan['options']
+    clocks = read_clocks(raw) if not measured and not toggle else []
+    windows = []
+    version = None
+    for i, (sample, motion) in enumerate(zip(samples, plan['samples'])):
+        if (sample.get('complete') is not True or motion not in ('static', 'turn')
+                or sample['name'] != f'{i + 1:02}-{motion}'):
+            raise ValueError('sample mismatch')
+        labels = ('before', 'after', 'restored') if toggle else ('before', 'after')
+        spans = []
+        for n, label in enumerate(labels):
+            feed = sample[label]
+            if feed['schema'] != 'scene-feed/1' or not re.fullmatch(r'v?\d+\.\d+\.\d+(?:-(?:dev|rc)\.\d+)?', feed['version']):
+                raise ValueError('unsupported feed')
+            if version and version != feed['version']:
+                raise ValueError('version changed')
+            version = feed['version']
+            if measured or toggle:
+                edge = sample[label + '_evidence']
+                if measured:
+                    marker = sample[label + '_dlss']
+                    start, end = marker['begin_qpc'], marker['end_qpc']
+                    if not (positive(start) and positive(end) and start <= end
+                            and (end <= sample['start'] if n == 0 else sample['end'] <= edge['read_qpc'])
+                            and sample['start'] < sample['end']):
+                        raise ValueError('unbound SR observation')
+                spans.append((edge['read_qpc'], start if measured else edge['end_qpc']))
+            elif len(clocks) == 2 * len(samples):
+                spans.append(clocks[i * 2 + n])
+        for j, (left, right) in enumerate(zip(labels, labels[1:])):
+            bounds = None
+            if spans:
+                lo, hi = spans[j], spans[j + 1]
+                if not all(map(positive, lo + hi)) or not lo[0] <= lo[1] < hi[0] <= hi[1]:
+                    raise ValueError('invalid read order')
+                bounds = lo[0], lo[1], hi[1], hz
+            a, b = sample[left], sample[right]
+            requested = 'unknown'
+            if all(isinstance(edge.get('requested'), dict) for edge in (a, b)):
+                changed = a['requested'] != b['requested'] or a.get('comparison') != b.get('comparison')
+                requested = 'changed' if changed else 'equal_at_edges'
+            windows.append(dict(sample=sample['name'], edges=[left, right], controls=requested,
+                                stages={name: stage(a, b, name, bounds) for name in ('Render', 'Upscaled', 'Present')},
+                                outputs=outputs(a, b, bounds), sr_feature=feature(sample, left, right)))
+    return dict(version=version, windows=windows)

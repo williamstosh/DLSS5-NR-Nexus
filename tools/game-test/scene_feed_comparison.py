@@ -429,12 +429,59 @@ def markdown(report):
     return '\n'.join(lines)
 
 
+def consumption(roots):
+    """Read sealed captures directly. No ETL, INI percentage or game-specific method constraint."""
+    from scene_feed_consumption import extract
+
+    trials, rejected = [], []
+    for index, root in enumerate(roots, 1):
+        try:
+            game, = root.glob('plan-*/game')
+            inputs = read(root / 'test-inputs.json')
+            verify_restore(root, game, inputs)
+            raw = read(game / 'scene-feed.json')
+            target = read(game / 'target.json')
+            owner = read(game / 'owned-process.json')
+            capture = read(game / 'capture-complete.json')
+            script = read(game / 'capture-script-result.json')
+            path = game.parent / 'scene-feed-plan.json'
+            require(inputs['id'] == root.name and read(game / 'result.json')['result'] == 'passed'
+                    and capture['completed'] is True and script['exit_code'] == 0
+                    and owner['pid'] == capture['pid'] == script['pid']
+                    and all(owner[k] == raw['identity'][k] for k in ('pid', 'created', 'hwnd', 'path')),
+                    'unverified capture')
+            require(raw['plan'] == inputs['request'] == read(path)
+                    and one_file(inputs['scripts'], path.name) == hashlib.sha256(path.read_bytes()).hexdigest()
+                    and raw['script_sha256'] == target['capture_script_sha256']
+                    == one_file(inputs['scripts'], 'scene_feed_capture.py')
+                    and raw['game'] == target['game'] == inputs['game']
+                    and raw['scene'] == target['steam_scene'] == inputs['scene']
+                    and target['module_sha256'] == inputs['expected'], 'changed capture')
+            if raw['plan']['options'].get('measure'):
+                require(raw['plan']['options']['sampler_sha256'] == one_file(inputs['scripts'], 'scene_feed_performance.py'),
+                        'changed measurement helper')
+            trials.append(dict(index=index, **extract(raw)))
+        except (KeyError, TypeError, AttributeError, IndexError, OSError, ValueError, ArithmeticError):
+            # Filesystem and decoder errors can contain the original path or input bytes.
+            rejected.append(dict(index=index, reason='incomplete_or_unverified_capture'))
+    return dict(schema='scene-feed-consumption/1', scope='between_reads', trials=trials, rejected=rejected)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('trials', nargs='+', type=Path, help='Protected trial roots containing test-inputs.json')
-    parser.add_argument('--ini-map', required=True, type=Path, help='Verified GameUserSettings.ini SHA-256 to percent JSON')
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument('--ini-map', type=Path, help='Verified GameUserSettings.ini SHA-256 to percent JSON')
+    action.add_argument('--consumption', action='store_true',
+                        help='Summarize observed NR stages and SR/FG consumers between DEV reads as JSON')
     parser.add_argument('--format', choices=('json', 'markdown'), default='json')
     args = parser.parse_args()
+    if args.consumption:
+        if args.format != 'json':
+            parser.error('--consumption supports JSON only')
+        report = consumption(args.trials)
+        print(json.dumps(report, indent=2, allow_nan=False))
+        return 1 if report['rejected'] else 0
     ini_map = read(args.ini_map)
     if not isinstance(ini_map, dict):
         parser.error('Expected an object mapping INI hashes to percentages')
