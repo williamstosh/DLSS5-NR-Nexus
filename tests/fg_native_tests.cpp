@@ -6714,7 +6714,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                   && inputs.motion.extent.x == width && inputs.motion.extent.y == height
                   && inputs.guides_fence == gpu.fence.Get() && inputs.guides_value == 8
                   && inputs.depth.producer_fence == nullptr && inputs.depth.producer_value == 0,
-              native motion and fixed plane share the same ordered guide dependency");
+              "native motion and fixed plane share the same ordered guide dependency");
       }
       {
         namespace xefg = backend::standalone_xefg;
