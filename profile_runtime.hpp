@@ -95,6 +95,7 @@ inline uint64_t observed_epoch = 0;
 inline uint64_t observed_reload_epoch = 0;
 inline Action pending_action = Action::NONE;
 inline int pending_index = -1;
+inline std::function<void(bool)> pending_completion;
 inline int edit_index = 3;
 inline int copy_official = 0;
 inline char rename[129] = {};
@@ -653,6 +654,7 @@ inline void ExecuteAction(bool persist = true) {
   const auto action = pending_action;
   const int index = pending_index;
   const auto context = std::exchange(pending_context, data::OfficialContext{});
+  auto completion = std::exchange(pending_completion, {});
   pending_action = Action::NONE;
   pending_index = -1;
   const auto before = state;
@@ -700,6 +702,7 @@ inline void ExecuteAction(bool persist = true) {
   }
   if (index < 0 || index >= 6 || !state.slots[index].populated) {
     notice = "Empty slot. Save current settings or copy an official profile to create it.";
+    if (completion) completion(false);
     return;
   }
   auto slot = state.slots[index];
@@ -711,6 +714,7 @@ inline void ExecuteAction(bool persist = true) {
     target = ResolveSlot(index, slot, context);
   } catch (const std::exception& exception) {
     notice = exception.what();
+    if (completion) completion(false);
     return;
   }
   // Managing an inactive official slot must not select or apply it.
@@ -727,10 +731,11 @@ inline void ExecuteAction(bool persist = true) {
   Submit([&](const auto& batch, auto* message) {
     batch->lite_placement = LitePlacement(index, slot);
     return ApplySnapshot(target, message, batch);
-  }, [action, index, slot, target, before, running_before, previous_active, persist](
+  }, [action, index, slot, target, before, running_before, previous_active, persist, completion = std::move(completion)](
           bool ok, const std::string& message, std::vector<preset_ui::Difference> edits) {
     if (!ok) {
       notice = message;
+      if (completion) completion(false);
       return;
     }
     active = index;
@@ -749,6 +754,7 @@ inline void ExecuteAction(bool persist = true) {
     if (persist) Changed(true);
     notice = action == Action::RESTORE ? "Official defaults restored."
                                        : "Profile applied. Runtime execution is pending confirmation.";
+    if (completion) completion(true);
   });
 }
 
@@ -797,17 +803,18 @@ inline bool TryInitializeBalanced(FirstInstallEvidence evidence,
   return true;
 }
 
-inline void Request(Action action, int index = -1, reshade::api::effect_runtime* runtime = nullptr) {
-  if (applying || first_install.pending) return;
-  if (Resetting() || reset.recovery_failed) return;
-  if (interaction_busy && interaction_busy()) return;
-  if (!loaded || !writable || pending_action != Action::NONE) return;
+inline bool Request(Action action, int index = -1, reshade::api::effect_runtime* runtime = nullptr,
+                    std::function<void(bool)> completion = {}) {
+  if (applying || first_install.pending) return false;
+  if (Resetting() || reset.recovery_failed) return false;
+  if (interaction_busy && interaction_busy()) return false;
+  if (!loaded || !writable || pending_action != Action::NONE) return false;
   SettleSlider(true);
   Observe();
   if (action == Action::SWITCH && (index < 0 || index >= 6 || !state.slots[index].populated)) {
     if (index >= 3 && index < 6) edit_index = index;
     notice = "Empty slot. Save current settings or copy an official profile to create it.";
-    return;
+    return false;
   }
   pending_context = {};
   if (runtime && index >= 0 && index < 3 && (action == Action::SWITCH || active == index)) {
@@ -816,10 +823,15 @@ inline void Request(Action action, int index = -1, reshade::api::effect_runtime*
   }
   pending_action = action;
   pending_index = index;
+  pending_completion = std::move(completion);
   if (dirty || Busy()) {
     Schedule(true);
-    if (save_failed) pending_action = Action::NONE;
+    if (save_failed) {
+      pending_action = Action::NONE;
+      if (auto callback = std::exchange(pending_completion, {})) callback(false);
+    }
   } else ExecuteAction();
+  return true;
 }
 
 inline bool SlotAvailable(int index, std::string* error) {
@@ -957,6 +969,7 @@ inline void Tick() {
         if (!worker.loading) state.revision = worker.pending.revision;
         if (worker.loading) writable = false;
         pending_action = Action::NONE;
+        if (auto completion = std::exchange(pending_completion, {})) completion(false);
       } else if (worker.loading) {
         defaults_snapshot = Snapshot(true);
         state = std::move(worker.result);

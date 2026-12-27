@@ -17,6 +17,8 @@ int main() {
   fail(r.has_value() && r->goal == Goal::BALANCED, "balanced request");
   fail(Parse("0123456789abcdef0123456789abcdef:low_latency")->goal == Goal::LOW_LATENCY, "low latency request");
   fail(Parse("0123456789abcdef0123456789abcdef:smooth")->goal == Goal::SMOOTH, "smooth request");
+  fail(OfficialSlot(Goal::LOW_LATENCY) == 0 && OfficialSlot(Goal::BALANCED) == 1
+           && OfficialSlot(Goal::SMOOTH) == 2, "unified Lite, Balanced and Max slot mapping");
   fail(!Parse("UNTRUSTED:balanced"), "invalid id");
   fail(!Parse("0123456789abcdef0123456789abcdef:unknown"), "unknown goal");
   fail(ReceiptState(*r, Receipt(*r, State::SAVED)) == State::SAVED, "saved receipt");
@@ -30,5 +32,5 @@ int main() {
   fail(Ready(true, true, false, Availability::VALID, 1'000'000'000LL), "actual guide available");
   fail(Ready(true, true, false, Availability::ABSENT, 1'000'000'000LL), "actual absent");
   fail(Ready(true, true, false, Availability::UNKNOWN, 4'000'000'000LL), "bounded unknown, no fabricated evidence");
-  std::cout << "15/15 pipeline request contract tests passed\n";
+  std::cout << "16/16 pipeline request contract tests passed\n";
 }

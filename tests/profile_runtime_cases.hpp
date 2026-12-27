@@ -125,8 +125,12 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
     profile::Tick();
   };
   const auto select = [&](int index) {
-    profile::Request(profile::Action::SWITCH, index);
+    std::optional<bool> completed;
+    Check(profile::Request(profile::Action::SWITCH, index, nullptr,
+                           [&](bool success) { completed = success; }),
+          "Profile switch request is accepted by the ordinary transaction.");
     settle();
+    Check(completed == true, "Profile switch reports actual transaction completion.");
     Check(profile::active == index, ("Requested populated Slot becomes active: " + profile::notice).c_str());
   };
 
@@ -849,10 +853,13 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
   profile::state.slots[1].overrides["NRIntensity"] = 0.125f;
   const auto target_before_failure = encoded(profile::state);
   failed_key = "NRIntensity";
-  profile::Request(profile::Action::SWITCH, 1);
+  std::optional<bool> failed_completion;
+  profile::Request(profile::Action::SWITCH, 1, nullptr,
+                   [&](bool success) { failed_completion = success; });
   Check(WasWritten("NRIntensity"), "Apply failure injection reaches real configuration writer.");
   failed_key.clear();
   settle();
+  Check(failed_completion == false, "Profile apply error is reported to the external request.");
   Check(encoded(profile::state) == target_before_failure && profile::active == 0,
         "Failed Apply does not publish target Slot state or selection.");
   Check(profile::Snapshot() == running_before_failure, "Failed Apply preserves runtime snapshot.");
@@ -869,8 +876,11 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
         lock_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr));
     if (held.value == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot acquire failure-injection storage lock.");
     commit(runtime::kSetIntensity, 0.625f);
-    profile::Request(profile::Action::SWITCH, 2);
+    std::optional<bool> failed_save_completion;
+    profile::Request(profile::Action::SWITCH, 2, nullptr,
+                     [&](bool success) { failed_save_completion = success; });
     settle();
+    Check(failed_save_completion == false, "Storage failure cancels and acknowledges queued external request.");
     Check(profile::save_failed && profile::dirty && profile::active == 0,
           "Pending save failure blocks queued profile switch.");
     Check(profile::pending_action == profile::Action::NONE, "Failed save cancels queued switch.");

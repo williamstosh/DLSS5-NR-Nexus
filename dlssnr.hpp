@@ -231,6 +231,7 @@
 #include "preset_store.hpp"
 #include "preset_fields.hpp"
 #include "pipeline_preset.hpp"
+#include "nnm_pipeline_request.hpp"
 #include "profile_store.hpp"
 #include "profile_templates.hpp"
 #include "preset_dialog.hpp"
@@ -44684,6 +44685,8 @@ inline void CompleteDriverSettings() {
   }
 }
 
+#include "nnm_pipeline_apply.hpp"
+
 // ReShade's frame callback owns profile transactions even with the add-on panel
 // closed. Key readers only queue an action; no JSON/file work is added to hooks.
 inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
@@ -44789,6 +44792,7 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
     }
   }
   profile_ui::Tick();
+  ConsumeNnmPipelineRequest(runtime);
 #if defined(NR_NEXUS_DEV_CONTROL)
   dev_control_pipe::Tick(addon_module, dev_control::Execute, dev_control::SceneCapture, runtime);
 #endif

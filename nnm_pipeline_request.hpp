@@ -21,6 +21,17 @@ struct Request {
   Goal goal;
 };
 
+// The original NNM wire names remain readable, but now designate the three
+// unified official profiles, not a separate frame-generation preset.
+constexpr int OfficialSlot(Goal goal) {
+  switch (goal) {
+    case Goal::LOW_LATENCY: return 0;
+    case Goal::BALANCED: return 1;
+    case Goal::SMOOTH: return 2;
+  }
+  return -1;
+}
+
 inline std::optional<Request> Parse(std::string_view raw) {
   if (raw.size() < 34 || raw[32] != ':') return {};
   const auto id = raw.substr(0, 32);
