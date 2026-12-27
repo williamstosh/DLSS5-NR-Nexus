@@ -262,6 +262,25 @@ class NnmConfigHarness {
         var legacyRates=import(isolated,"full",new Dictionary<string,object>{{"NRDLSSMFGMultiplier",2},{"NRIndependentXeFGFrames",1},{"NRIndependentVFGMultiplier",2}});
         Check(legacyRates["NRDLSSMFGDynamic"]=="0"&&legacyRates["NRIndependentXeFGDynamic"]=="0"&&legacyRates["NRIndependentVFGDynamic"]=="0","old Full multiplier-only imports mean fixed cadence");
         Check(svc.ResetValues(isolated,"quality").Keys.All(k=>Field(isolated,k).Scope=="quality")&&isolated.RequestedPreset==null,"quality reset cannot select a pipeline");
+        var resetIni=Path.Combine(root,"reset-v5.ini");
+        File.WriteAllText(resetIni,"[RenoDX.DLSS5]\nNRHdrBackend=2\nNRAdaptiveTargetFPS=119\n");
+        var resetDoc=svc.Open(exe,version,resetIni);
+        var originalBalanced=svc.PresetValues(resetDoc,"official_balanced");
+        Check(svc.Save(resetDoc,originalBalanced).Status=="Saved","create Balanced for reset comparison");
+        var editedBalanced=NnmConfigService.Obj(NnmConfigService.Obj(resetDoc.Profile["slots"])["official_balanced"]);
+        var slotOverrides=NnmConfigService.Obj(editedBalanced["overrides"]);
+        slotOverrides["NRIntensity"]=.375;
+        slotOverrides["NRPass2Intensity"]=.625;
+        Check(svc.PresetValues(resetDoc,"official_balanced")["NRIntensity"]=="0.375","selection uses personal Balanced edits");
+        svc.PresetValues(resetDoc,"official_max");
+        var pictureReset=svc.ResetValues(resetDoc,"quality");
+        var layersReset=svc.ResetValues(resetDoc,"quality-multipass");
+        Check(pictureReset["NRIntensity"]==originalBalanced["NRIntensity"]&&!pictureReset.ContainsKey("NRPass2Intensity")
+            &&layersReset["NRPass2Intensity"]==originalBalanced["NRPass2Intensity"]&&resetDoc.RequestedPreset=="official_max"
+            &&!layersReset.ContainsKey("NRAdaptiveTargetFPS")&&!layersReset.ContainsKey("NRHdrBackend")
+            &&!layersReset.ContainsKey(sr)&&!layersReset.ContainsKey("NRIndependentFG")
+            &&svc.PresetValues(resetDoc,"official_balanced")["NRPass2Intensity"]=="0.625",
+            "reset reads factory picture values without replacing the selected profile, personal edits or independent preferences");
         foreach(var id in new[]{"official_lite","official_balanced","official_max"}){
             var request=svc.PresetValues(isolated,id);
             Check(request[feed]=="1"&&request[sr]=="1"&&request[mode]=="0"&&request[unified]=="1"&&request[globalScale]=="0"

@@ -424,6 +424,17 @@ namespace NexusSetup
             ini.Edit(RuntimeSection,"ProfileGameId",profileId);ini.Edit(RuntimeSection,"ProfileBalancedInitialized","1");
         }
 
+        // Reset and comparison use the shipped recipe. Selection also applies the player's overrides.
+        static Dictionary<string,string> OfficialRecipe(NnmConfigDocument d,string id)
+        {
+            var values=Obj(Get(Obj(Get(d.Contract,"presets")),id));
+            var result=new Dictionary<string,string>(StringComparer.Ordinal);
+            if(values==null)throw new InvalidOperationException("Unsupported preset in this version.");
+            foreach(var f in d.Fields.Where(x=>(d.SingleProfiles?x.SharedMotion||(PictureField(x)&&x.SlotManaged):PictureField(x)||x.Key=="NRPresentGuides"&&values.ContainsKey(x.Key))&&x.Availability=="Available"&&x.Default!=null))
+                result[f.Key]=f.Default;
+            foreach(var pair in values){var f=d.Fields.FirstOrDefault(x=>x.Key==pair.Key);if(f!=null&&f.Availability=="Available")result[f.Key]=ValueString(pair.Value,f.Kind);}
+            return result;
+        }
         public Dictionary<string,string> PresetValues(NnmConfigDocument d,string id)
         {
             if(d.SingleProfiles&&!SlotIds.Contains(id))throw new InvalidOperationException("Unsupported preset in this version.");
@@ -441,10 +452,7 @@ namespace NexusSetup
             var result=new Dictionary<string,string>(StringComparer.Ordinal);
             if(id.StartsWith("official_",StringComparison.Ordinal))
             {
-                if(values==null)throw new InvalidOperationException("Unsupported preset in this version.");
-                foreach(var f in d.Fields.Where(x=>(d.SingleProfiles?x.SharedMotion||(PictureField(x)&&x.SlotManaged):PictureField(x)||x.Key=="NRPresentGuides"&&values.ContainsKey(x.Key))&&x.Availability=="Available"&&x.Default!=null))
-                    result[f.Key]=f.Default;
-                foreach(var pair in values){var f=d.Fields.FirstOrDefault(x=>x.Key==pair.Key);if(f!=null&&f.Availability=="Available")result[f.Key]=ValueString(pair.Value,f.Kind);}
+                result=OfficialRecipe(d,id);
                 var slot=Slot(d,id);var overrides=Obj(Get(slot,"overrides"));if(overrides!=null)foreach(var pair in overrides){var f=d.Fields.FirstOrDefault(x=>x.Key==pair.Key&&x.Availability=="Available");if(f!=null)result[f.Key]=ValueString(pair.Value,f.Kind);}
             }
             else if(id.StartsWith("custom_slot_",StringComparison.Ordinal))
@@ -466,12 +474,9 @@ namespace NexusSetup
         {
             if(scope=="quality"||scope=="quality-multipass"){
                 if(!d.SingleProfiles)return PresetValues(d,"official_balanced");
-                var prior=d.RequestedPreset;
-                try{
-                    var balanced=PresetValues(d,"official_balanced");
-                    return d.Fields.Where(f=>balanced.ContainsKey(f.Key)&&(f.Scope=="quality"||scope=="quality-multipass"&&f.Scope=="multipass"))
-                        .ToDictionary(f=>f.Key,f=>balanced[f.Key],StringComparer.Ordinal);
-                }finally{d.RequestedPreset=prior;}
+                var balanced=OfficialRecipe(d,"official_balanced");
+                return d.Fields.Where(f=>f.SlotManaged&&balanced.ContainsKey(f.Key)&&(f.Scope=="quality"||scope=="quality-multipass"&&f.Scope=="multipass"))
+                    .ToDictionary(f=>f.Key,f=>balanced[f.Key],StringComparer.Ordinal);
             }
             return d.Fields.Where(f=>f.Availability=="Available"&&f.Default!=null&&(scope=="full"||f.Scope==scope)).ToDictionary(f=>f.Key,f=>f.Default,StringComparer.Ordinal);
         }
