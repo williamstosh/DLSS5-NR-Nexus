@@ -530,7 +530,7 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
   }
   enum class SameQueueTurn {
     CURRENT, TWO_EVALUATES, OTHER_PROVIDER, OTHER_OUTPUT, SDK_CONFLICT, FULL_CLEAR, UNFORWARDED,
-    SDK_NO_MARKER, SDK_WITHDRAWN, SDK_PENDING, BOUND_VIEW, POST_PROCESS, AUTO_TAG,
+    SDK_NO_MARKER, SDK_WITHDRAWN, SDK_PENDING, BOUND_VIEW, POST_PROCESS, AUTO_TAG, AUTO_TAG_NO_NATIVE,
   };
   const auto check_same_queue = [&](SameQueueTurn turn) {
     std::cout << "PRESENT_SAME_QUEUE turn=" << static_cast<unsigned>(turn) << '\n';
@@ -562,7 +562,7 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
       rate::RegisterPresentOutput(foreign, identity(gpu.device.Get()), foreign, foreign_buffers);
     }
     constexpr uint32_t sdk_viewport = 83;
-    const bool auto_tag = turn == SameQueueTurn::AUTO_TAG;
+    const bool auto_tag = turn == SameQueueTurn::AUTO_TAG || turn == SameQueueTurn::AUTO_TAG_NO_NATIVE;
     const bool bound = turn == SameQueueTurn::SDK_CONFLICT || turn == SameQueueTurn::BOUND_VIEW || auto_tag;
     if (auto_tag) {
       native::independent_fg_enabled.store(1);
@@ -620,6 +620,7 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     const auto& stream = native::present_streams.at(&output);
     if (auto_tag) {
       Check(stream.game_input_probe.binding.output == output_owner && !stream.game_input_probe.observed.BlocksIndependent()
+                && (stream.game_input_probe.binding.native_output == 0) == (turn == SameQueueTurn::AUTO_TAG_NO_NATIVE)
                 && stream.OrdinarySrReader(), "requested Auto FG leaves the actual ordinary reader in place");
       native::independent_fg_enabled.store(0);
     }
@@ -661,6 +662,12 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
                           SameQueueTurn::AUTO_TAG}) {
     check_same_queue(turn);
   }
+  // Keep the physical DXGI fixture alive but withhold only the native
+  // chain alias from the output registry. Rewarm each actual registration.
+  rate::RegisterPresentOutput(window, identity(gpu.device.Get()), 0, output.BackbufferIdentities());
+  check_same_queue(SameQueueTurn::AUTO_TAG_NO_NATIVE);
+  rate::RegisterPresentOutput(window, identity(gpu.device.Get()), identity(output.swapchain.Get()),
+                              output.BackbufferIdentities());
   // Leave a fresh reader armed for the retirement check below.
   warm();
 

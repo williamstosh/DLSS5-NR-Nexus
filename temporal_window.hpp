@@ -1033,11 +1033,13 @@ inline native_fg_input::GameInputProbe ProbeGameInput(reshade::api::swapchain* s
     probe.observed.competing = probe.binding.fsr_epoch != 0;
     return probe;
   }
+  // The application's registered buffers can identify this Present even
+  // when the optional native chain identity could not be obtained.
+  if (output && !output.view && probe.binding.output == output && !probe.binding.HasCandidate()) return probe;
   if (!probe.binding.native_output || (!output.view && probe.binding.output != output)) {
     probe.observed.competing = true;
     return probe;
   }
-  if (!output.view && !probe.binding.HasCandidate()) return probe;
   {
     RuntimeLock lock(runtime_mutex);
     if (const auto it = present_streams.find(swapchain); it != present_streams.end()) {

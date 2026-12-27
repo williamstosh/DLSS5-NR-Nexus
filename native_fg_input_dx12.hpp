@@ -44,7 +44,9 @@ inline GameInputObservation ReadAutomaticGameInput(const output_framerate::Outpu
   if (!output) return unresolved;
   const auto application = (output.view != 0 ? output_framerate::FindPresentColorOwnerForRoute(output) : output);
   const auto binding = output_framerate::ReadGameInputBinding(application.swapchain, now);
-  if (binding.output != application || !binding.native_output) return unresolved;
+  if (binding.output != application || (!binding.native_output && (output.view || binding.HasCandidate()))) {
+    return unresolved;
+  }
 
   bool ambiguous = false;
   const auto receiver = output_framerate::ResolveRegisteredPresentOutput(application, &ambiguous);

@@ -80,6 +80,31 @@ inline void CheckAutomaticGameInput(const rate::OutputIdentity& receiver, const 
   rate::ObserveNativeOptions(viewport, 1, 1, 2);
   Check(blocked(receiver), "a native Streamline binding overlapping XeFG blocks both");
   rate::ReleaseNativeViewport(viewport);
+  {
+    constexpr uintptr_t window = 0xA877, color = 0xA878;
+    const std::array buffers{color};
+    rate::RegisterPresentOutput(window, other.device, 0, buffers);
+    const auto current = rate::MatchPresentOutput(window, color);
+    const auto passive = probe(current, current);
+    Check(current && !current.view && passive.binding.output == current && !passive.binding.native_output
+              && !passive.observed.BlocksIndependent() && !passive.BlocksPrepare(now)
+              && !read(current).BlocksIndependent(),
+          "a present-only registration without a native chain is not a competing writer");
+    rate::BindNativeOutput(current, viewport);
+    Check(!probe(current, current).observed.BlocksIndependent() && !read(current).BlocksIndependent(),
+          "a passive shared viewport does not require a native chain");
+    rate::ObserveNativeOptions(viewport, 1, 1, 2);
+    Check(blocked(current) && probe(current, current).observed.competing && passive.BlocksPrepare(now),
+          "a positive FG option still excludes submission without a native chain");
+    rate::ReleaseNativeViewport(viewport);
+    rate::RegisterPresentOutput(window, other.device, 0, buffers);
+    const auto next = rate::MatchPresentOutput(window, color);
+    Check(next && next != current && blocked(current) && probe(current, current).observed.competing
+              && passive.BlocksPrepare(now) && !probe(next, next).BlocksPrepare(now),
+          "a reused buffer does not authorize the previous registration");
+    rate::DestroyPresentOutput(window);
+    Check(blocked(next) && probe(next, next).observed.competing, "a destroyed registration remains invalid");
+  }
   const auto before_tag = probe(other, other);
   rate::BindNativeOutput(other, viewport);
   const auto tagged = probe(other, other);
