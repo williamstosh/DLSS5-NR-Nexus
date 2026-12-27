@@ -21,6 +21,7 @@
 #include "../temporal/vk_interop.hpp"
 #include "../temporal/vk_native_depth_layout.hpp"
 #include "../temporal/vk_native_render_pass_depth.hpp"
+#include "../temporal/vk_attachment_depth.hpp"
 #include "../temporal/vk_estimator.hpp"
 
 namespace {
@@ -58,6 +59,50 @@ static_assert(!NativeDepthAttachmentFinal(kNativeD24, kNativeD24, kNativeFinal, 
 static_assert(!NativeDepthAttachmentFinal(kNativeD24, kNativeD24, VK_IMAGE_LAYOUT_UNDEFINED, kNativeD24Range, false, true));
 static_assert(!NativeDepthAttachmentFinal(kNativeD24, kNativeD24, kNativeFinal, kNativeWrongMip, false, true));
 static_assert(!NativeDepthAttachmentFinal(kNativeD24, VK_FORMAT_D32_SFLOAT, kNativeFinal, kNativeD24Range, false, true));
+static_assert(AttachmentDepthLayout(VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_LAYOUT_GENERAL, kJoint));
+static_assert(!AttachmentDepthLayout(VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_LAYOUT_GENERAL, kDepth));
+static_assert(AttachmentDepthLayout(VK_FORMAT_D16_UNORM, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, kDepth));
+static_assert(AttachmentDepthLayout(VK_FORMAT_D32_SFLOAT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, kDepth));
+static_assert(!AttachmentDepthLayout(VK_FORMAT_D32_SFLOAT, VK_IMAGE_LAYOUT_UNDEFINED, kDepth));
+
+void CheckAttachmentDepthCensus() {
+  AttachmentDepthCensus census;
+  constexpr VkExtent2D output{1920, 1080};
+  const AttachmentDepthUse depth{.key = 1, .extent = {1280, 720}, .draws = 180, .clear = 0.f};
+  const AttachmentDepthUse shadow{.key = 2, .extent = {1024, 1024}, .draws = 800, .clear = 1.f};
+  census.Advance(output, false);
+  if (!census.Ready() || census.End(depth).wanted) {
+    throw std::runtime_error("attachment discovery needs a presented recording before copying");
+  }
+  census.Advance(output, false);
+  if (census.End(depth).wanted) {
+    throw std::runtime_error("draws recorded but unsubmitted cannot train the picker");
+  }
+  const std::array submitted{depth, shadow};
+  census.Advance(output, false, submitted);
+  if (census.End(shadow).wanted || !census.End(depth).reversed.value_or(false)) {
+    throw std::runtime_error("the selected scene depth must have the output's shape and preserve reversed depth");
+  }
+  auto ambiguous_clear = depth;
+  ambiguous_clear.clear = .5f;
+  if (const auto copy = census.End(ambiguous_clear); !copy.wanted || copy.reversed) {
+    throw std::runtime_error("an intermediate clear cannot identify depth direction");
+  }
+  census.Forget(depth.key);
+  if (census.End(depth).wanted) {
+    throw std::runtime_error("a reused image handle cannot inherit the prior scene attachment");
+  }
+  census.Advance(output, true, submitted);
+  for (uint32_t frame = 1; frame < AttachmentDepthCensus::kSdkSilence; ++frame) {
+    census.Advance(output, false);
+    if (census.Ready()) throw std::runtime_error("the SDK fed an independently verified depth recently");
+  }
+  census.Advance(output, false);
+  if (!census.Ready() || census.End(depth).wanted) {
+    throw std::runtime_error("after losing SDK depth the observer must learn a new application interval");
+  }
+}
+
 void CheckNativeDepthBarrierLifetime() {
   NativeDepthPassState state;
   const auto image = reinterpret_cast<VkImage>(uintptr_t{1});
@@ -214,6 +259,7 @@ int wmain(int argument_count, wchar_t** arguments) {
   };
   try {
     CheckNativeDepthBarrierLifetime();
+    CheckAttachmentDepthCensus();
     CheckDirectPresentWait();
     CheckMfgWindowTeardown();
     namespace scene = renodx::addons::dlss5::scene_feed;

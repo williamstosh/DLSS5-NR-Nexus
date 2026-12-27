@@ -449,8 +449,9 @@ void Native(dlaa::RuntimeVk* runtime, dlaa::ScratchVk& scratch,
 // These are the production import formats. Only the input pixels and their
 // provenance are synthetic. The graphics commands and NGX calls are real.
 void CheckPresentSr(vk_test::Device& device, const std::shared_ptr<dlaa::RuntimeVk>& runtime,
-                    const dlaa::ApiVk& core, const std::array<Image, 3>& colors,
-                    const Image& depth, const Image& plane, const Image& flow) {
+                    const dlaa::ApiVk& core, const std::array<Image, 4>& colors,
+                    const Image& depth, const Image& plane, const Image& flow, const Image& attachment) {
+  namespace scene = renodx::addons::dlss5::scene_feed;
   namespace backend = renodx::addons::dlss5::temporal_backend;
   namespace input = backend::vulkan;
   const auto& owner = runtime->device;
@@ -509,8 +510,8 @@ void CheckPresentSr(vk_test::Device& device, const std::shared_ptr<dlaa::Runtime
     }
     Check(status.result == dlaa::ResultVk::READY, "prepare the actual Vulkan Present DLAA session");
     for (size_t i = 0; i < colors.size(); ++i) {
-      const auto& motion_image = i == 2 ? flow : probe->motion;
-      const auto& depth_image = i == 1 ? plane : depth;
+      const auto& motion_image = i >= 2 ? flow : probe->motion;
+      const auto& depth_image = i == 1 ? plane : i == 3 ? attachment : depth;
       source.color = colors[i].Native();
       source.source_sequence = i + 1;
       binding = {.next = core.evaluate, .motion = &motion_image, .depth = &depth_image};
@@ -520,9 +521,13 @@ void CheckPresentSr(vk_test::Device& device, const std::shared_ptr<dlaa::Runtime
           .extent = extent, .motion_layout = source.layout, .depth_layout = source.layout,
           .source_epoch = source.source_epoch, .source_sequence = source.source_sequence,
           .motion_ready = true, .depth_ready = true},
-          .motion_source = i == 2 ? backend::MotionSourceDx12::AMD_ESTIMATED : backend::MotionSourceDx12::NATIVE,
-          .guides_submitted = true, .native_motion = i != 2, .native_depth = i != 1,
-          .depth = {.source = i == 1 ? input::DepthSource::FIXED_PLANE : input::DepthSource::NATIVE}};
+          .motion_source = i >= 2 ? backend::MotionSourceDx12::AMD_ESTIMATED : backend::MotionSourceDx12::NATIVE,
+          .guides_submitted = true, .native_motion = i < 2, .native_depth = i != 1,
+          .depth = {.source = i == 1 ? input::DepthSource::FIXED_PLANE : input::DepthSource::NATIVE,
+                    .native_source = i == 3 ? scene::Source::DISCOVERED : scene::Source::GAME}};
+      const auto origin = vk::SceneDepth(receipt.depth);
+      Check(origin == (i == 1 ? scene::Source::PLANE : i == 3 ? scene::Source::DISCOVERED : scene::Source::GAME),
+            "a normalized attachment keeps its own origin at Present SR");
       if (i == 1) {
         auto stale = receipt;
         --stale.guides.source_sequence;
@@ -530,7 +535,7 @@ void CheckPresentSr(vk_test::Device& device, const std::shared_ptr<dlaa::Runtime
               "a previous source cannot cause a second SR evaluation");
       }
       const auto write = window.Record(&device, source, receipt, 16.f);
-      std::cout << "VK_SR Present NATIVE_NGX synthetic_input=" << (i == 0 ? "game+game" : i == 1 ? "game+plane" : "flow+game")
+      std::cout << "VK_SR Present NATIVE_NGX synthetic_input=" << (i >= 2 ? "flow+" : "game+") << scene::Name(origin)
                 << " calls=" << binding.calls << " exact_views_and_scale=" << binding.matched
                 << " sdk=" << write.status.sdk << " vk=" << write.status.native
                 << " reason=" << (write.status.reason ? write.status.reason : "ready") << std::endl;
@@ -724,7 +729,7 @@ void Run(const wchar_t* project_id_path, Case test) {
     upload(state.motion, motion);
     upload(state.depth, depth);
     if (use_core) {
-      std::array<Image, 3> targets{};
+      std::array<Image, 4> targets{};
       for (auto& target : targets) {
         target = image(api::format::r16g16b16a16_float, VK_FORMAT_R16G16B16A16_SFLOAT, false, true);
         upload(target, colors);
@@ -732,6 +737,7 @@ void Run(const wchar_t* project_id_path, Case test) {
       auto normalized = image(api::format::r16_float, VK_FORMAT_R16_SFLOAT);
       auto plane = image(api::format::r16_float, VK_FORMAT_R16_SFLOAT);
       auto flow = image(api::format::r16g16_float, VK_FORMAT_R16G16_SFLOAT);
+      auto attachment = image(api::format::r16_float, VK_FORMAT_R16_SFLOAT);
       std::vector<uint16_t> z(depth.size());
       std::ranges::transform(depth, z.begin(), [](float value) {
         return DirectX::PackedVector::XMConvertFloatToHalf(1.f - value);
@@ -739,8 +745,11 @@ void Run(const wchar_t* project_id_path, Case test) {
       upload(normalized, z);
       upload(plane, std::vector<uint16_t>(depth.size(), 0x3800));
       upload(flow, std::vector<uint16_t>(motion.size(), 0));
+      // A distinct synthetic view exercises the real SDK binding. The D24S8
+      // transfer and AMD producer are covered by the guide-return fixture.
+      upload(attachment, std::vector<uint16_t>(depth.size(), 0x3600u));
       SubmitAndWait(*gpu);
-      CheckPresentSr(device, runtime, core_api, targets, normalized, plane, flow);
+      CheckPresentSr(device, runtime, core_api, targets, normalized, plane, flow, attachment);
     } else {
       SubmitAndWait(*gpu);
     }

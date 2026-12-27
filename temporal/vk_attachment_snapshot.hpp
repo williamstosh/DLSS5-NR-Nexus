@@ -1,0 +1,89 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+// Called after the game has ended its pass. The observer owns attachment
+// selection and the final layout. No game image is retained for Present.
+inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFormat format,
+                                  VkImageSubresourceRange range, VkImageLayout layout, VkRect2D area,
+                                  std::optional<bool> reversed, uint32_t draws, const AttachmentDepthUse* observation) noexcept try {
+  if (!scene_feed::Enabled() || !image || area.offset.x < 0 || area.offset.y < 0) return false;
+  const auto generation = scene_feed::Generation();
+  const auto demand = RequestedAttachmentDepth();
+  if (!demand.Any()) return false;
+  reshade::api::command_list* list = nullptr;
+  {
+    std::shared_lock lock(command_lists_mutex);
+    const auto found = command_lists.find(commands);
+    if (found == command_lists.end()) return false;
+    list = found->second.list;
+  }
+  if (!list) return false;
+  auto* api = list->get_device();
+  const auto device = reinterpret_cast<VkDevice>(api->get_native());
+  const auto target = FindSrTarget(device, VK_NULL_HANDLE, {}, demand, demand.sr, false);
+  const auto& window = target.owner;
+  if (!window) return false;
+  std::shared_lock calls(window->calls);
+  if (!window->accepting || !window->device.device_proc) return false;
+  std::unique_lock lock(window->native_guides_mutex);
+  auto* slot = UniqueSrAcquisition(*window);
+  if (!slot || !AttachmentDepthConsumers(*window, *slot, demand).Any()) return false;
+  if (observation) {
+    // The same existing output/acquire selection governs training and the
+    // private GPU snapshot. Neither can join the next window's interval.
+    auto* shadow = list->get_private_data<ComputeShadow>();
+    if (!shadow) return false;
+    {
+      std::scoped_lock census_lock(attachment_depth_mutex);
+      const auto entry = attachment_depth_windows.find({device, window->identity.generation});
+      if (entry == attachment_depth_windows.end()) return false;
+      auto& state = entry->second;
+      if (!state.census.Covers(observation->extent) || state.pending.size() >= 512
+          || state.configuration != configuration_generation.load(std::memory_order_relaxed)
+          || state.discovery_generation != generation) return false;
+      auto& recording = shadow->attachment_depth_recording;
+      if (!recording) {
+        auto proof = std::make_shared<GuideSubmitProof>();
+        proof->expected = window->device.game_queue;
+        proof->attachment_depth = true;
+        guide_submissions.Register(commands, proof);
+        recording = std::move(proof);
+      }
+      state.pending.push_back({*observation, recording, slot->acquire_id});
+      const auto copy = state.census.End(*observation);
+      if (!copy.wanted) return false;
+      reversed = copy.reversed;
+      draws = copy.draws;
+    }
+  }
+  const auto direction = depth_mode.load(std::memory_order_relaxed);
+  if (!reversed && direction != 1 && direction != 2) return false;
+  const auto get = window->device.device_proc;
+  const auto barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(get(device, "vkCmdPipelineBarrier"));
+  const auto copy = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(get(device, "vkCmdCopyImageToBuffer"));
+  if (!barrier || !copy) return false;
+  const auto desc = api->get_resource_desc({reinterpret_cast<uint64_t>(image)});
+  if (desc.type != reshade::api::resource_type::texture_2d || desc.texture.samples != 1) return false;
+  NVSDK_NGX_ImageViewInfo_VK input{};
+  input.Image = image;
+  input.Format = format;
+  input.Width = desc.texture.width;
+  input.Height = desc.texture.height;
+  input.SubresourceRange = range;
+
+  auto* record = TrackSrWrite(target, api, commands, VK_NULL_HANDLE, false, &slot);
+  if (!record) return false;
+  const auto snapshot = SnapshotGuidePlanes(window.get(), *record, list, nullptr, commands, VK_NULL_HANDLE, barrier, copy,
+                                           ComputeShadow::ImageState{layout, range.aspectMask});
+  auto& guides = record->guides;
+  guides.depth = snapshot(&input, 1, static_cast<uint32_t>(area.offset.x), static_cast<uint32_t>(area.offset.y),
+                           area.extent.width, area.extent.height);
+  if (!guides.depth.buffer) return false;
+  guides.depth_inverted = ResolveDepthInverted(reversed.value_or(false) ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0u);
+  record->discovery_generation = generation;
+  record->depth_draws = draws;
+  record->acquire = slot->acquire_id;
+  return true;
+} catch (...) {
+  return false;
+}

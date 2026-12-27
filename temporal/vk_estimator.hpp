@@ -34,6 +34,7 @@ struct DepthUse {
   DepthPolicy policy = DepthPolicy::FIXED_PLANE;
   DepthSource source = DepthSource::UNAVAILABLE;
   const char* unavailable_reason = nullptr;
+  scene_feed::Source native_source = scene_feed::Source::GAME;
 
   constexpr std::optional<DepthPolicy> RelativePolicy() const noexcept {
     if (source == DepthSource::NATIVE || source == DepthSource::UNAVAILABLE) return std::nullopt;
@@ -753,6 +754,7 @@ struct Estimator {
     }
     receipt.completion_value = value;
     receipt.depth.source = depth_source;
+    if (depth_source == DepthSource::NATIVE) receipt.depth.native_source = native->depth_source;
     receipt.depth.unavailable_reason = (!receipt.dx12.depth_ready ? depth_unavailable : nullptr);
     const AnalysisExtent full{.width = extent.width, .height = extent.height};
     receipt.amd_analysis = ObserveAmdAnalysis(grid, full, input, receipt.motion_source, receipt.dx12, main_amd_flow);

@@ -11,12 +11,16 @@ inline output_framerate::OutputIdentity SceneOutput(const vulkan_backend::Window
           .device = reinterpret_cast<uintptr_t>(window.device), .generation = window.generation};
 }
 
-inline scene_feed::Source SceneDepth(vulkan_backend::DepthSource depth) noexcept {
+inline scene_feed::Source SceneDepth(vulkan_backend::DepthSource depth, scene_feed::Source native) noexcept {
   switch (depth) {
-    case vulkan_backend::DepthSource::NATIVE: return scene_feed::Source::GAME;
+    case vulkan_backend::DepthSource::NATIVE: return native;
     case vulkan_backend::DepthSource::FIXED_PLANE: return scene_feed::Source::PLANE;
     default: return scene_feed::Source::NONE;
   }
+}
+
+inline scene_feed::Source SceneDepth(const vulkan_backend::DepthUse& depth) noexcept {
+  return SceneDepth(depth.source, depth.native_source);
 }
 
 struct PresentTexture {
@@ -108,6 +112,8 @@ struct PresentNativeRecording {
   std::array<reshade::api::resource, 2> buffers{};
   std::array<uint64_t, 2> capacity{};
   vulkan_backend::NativeGuides guides;
+  uint64_t discovery_generation = 0;
+  uint32_t depth_draws = 0;
 
   vulkan_backend::NativeGuides SubmittedGuides() const noexcept {
     // A replay or competing submission can overwrite a pre-SDK snapshot.
@@ -133,6 +139,8 @@ struct MixedColorTransfer {
 
 struct PresentSlot {
   std::vector<std::shared_ptr<PresentNativeRecording>> native_guides;
+  // An attachment has no SR output. Keep it out of the SDK writer and mixed-prefix counts.
+  std::vector<std::shared_ptr<PresentNativeRecording>> attachment_depth;
   std::vector<MixedColorTransfer> mixed_transfers;
   VkImage image = VK_NULL_HANDLE;
   VkSemaphore gate = VK_NULL_HANDLE;
@@ -142,6 +150,26 @@ struct PresentSlot {
   uint64_t presented_acquire = 0;
   uint64_t lite_acquire = 0;
 };
+
+inline void FillAttachmentDepth(const PresentSlot& slot, vulkan_backend::NativeGuides& native) {
+  if (native.depth.buffer || slot.attachment_depth.empty() || slot.acquire_id == slot.presented_acquire
+      || !scene_feed::Enabled()) return;
+  const auto generation = scene_feed::Generation();
+  const PresentNativeRecording* best = nullptr;
+  uint64_t latest = 0;
+  for (const auto& candidate : slot.attachment_depth) {
+    if (candidate->acquire != slot.acquire_id || candidate->discovery_generation != generation) continue;
+    const auto submitted = candidate->proof->latest.load(std::memory_order_acquire);
+    if (!submitted || (best && (candidate->depth_draws < best->depth_draws
+        || (candidate->depth_draws == best->depth_draws && submitted <= latest)))) continue;
+    best = candidate.get();
+    latest = submitted;
+  }
+  if (!best) return;
+  native.depth = best->guides.depth;
+  native.depth_inverted = best->guides.depth_inverted;
+  native.depth_source = scene_feed::Source::DISCOVERED;
+}
 
 // Caller holds the owner's native_guides_mutex. A successful intermediate
 // supplies the same fields. Only a direct write sets exact_view.
@@ -167,6 +195,7 @@ inline vulkan_backend::NativeGuides SubmittedPresentGuides(const PresentSlot& sl
   if (!exact_view && views == 1) {
     native = scene->SubmittedGuides();
   }
+  FillAttachmentDepth(slot, native);
   return native;
 }
 
@@ -475,6 +504,15 @@ struct PresentWindow {
   VulkanOutput Output() const noexcept;
   bool CanPresentNr() const noexcept { return nr_capable || (Output().video && sr::video::Requested()); }
 
+  // The same output capability governs actual Present SR and its demand
+  // for attachment discovery. SDK input collection is independent.
+  bool CanPresentDlaa() const noexcept {
+    constexpr VkQueueFlags queues = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+    return module && dlaa_color && !dlaa_revoked
+        && dlaa_device == temporal::vulkan::DlaaDeviceAvailability::READY
+        && (dlaa_queue_flags & queues) == queues;
+  }
+
   void StopAcceptedOutputSampling() {
     // Device shutdown and swapchain replacement can both retire this reader.
     std::lock_guard stop(fg_sampler_stop_mutex);
@@ -485,6 +523,7 @@ struct PresentWindow {
   }
 
   ~PresentWindow() {
+    ForgetAttachmentDepthWindow(identity);
     StopAcceptedOutputSampling();
     if (proxy != nullptr) {
       sdk.destroy(proxy);
@@ -787,7 +826,17 @@ inline void RetirePresentWindows(VkDevice device, VkSwapchainKHR swapchain = VK_
   }
 }
 
+inline scene_feed::Demand RequestedAttachmentDepth() noexcept {
+  return {.nr = NeedsPresentNrGroup() && temporal_vulkan_present_ready.load(std::memory_order_relaxed),
+          .sr = EffectiveNativeDlaaEnabled(), .fg = VulkanFgGuidesRequested()};
+}
+
+// Defined below VulkanMfg because the output owner exposes its input route.
+inline scene_feed::Demand AttachmentDepthConsumers(const PresentWindow& window, const PresentSlot& slot,
+                                                    scene_feed::Demand requested) noexcept;
+
 #include "vk_present_native.hpp"
+#include "vk_attachment_snapshot.hpp"
 
 // A successful SR can consume an edited private color before acquisition.
 // Only the matching output and an actual queue submission can veto fallback.
@@ -861,7 +910,7 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
   const bool depth_ready = current && guides.depth_ready && guides.depth && guides.depth_view
       && guides.depth_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   const auto motion_source = (motion_ready ? scene_feed::MotionSource(receipt.motion_source) : Source::NONE);
-  const auto depth_source = (depth_ready ? SceneDepth(receipt.depth.source) : Source::NONE);
+  const auto depth_source = (depth_ready ? SceneDepth(receipt.depth) : Source::NONE);
   const auto selected = scene_feed::Select(scene_feed::Consumer::NR, motion_source, depth_source, prefer_flow);
   guides.motion_ready = motion_ready && selected.motion == motion_source && motion_source != Source::NONE;
   guides.depth_ready = depth_ready && selected.depth == depth_source && depth_source != Source::NONE;
@@ -875,7 +924,7 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
   }
   const auto buffer = reinterpret_cast<VkCommandBuffer>(command->get_native());
   const uint32_t guide_mask = (guides.motion_ready ? (receipt.native_motion ? 4u : 1u) : 0u)
-      | (guides.depth_ready ? (selected.depth == Source::GAME ? 8u : 2u) : 0u);
+      | (guides.depth_ready ? (scene_feed::Native(selected.depth) ? 8u : 2u) : 0u);
   constexpr uint32_t motion_mask = 1u | 4u;
   const bool reset = source.reset || window->nr_guide_mask != guide_mask;
   guides.extent = source.extent;
@@ -963,7 +1012,7 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
   }
   const bool estimated_visibility = (guide_mask & 1u) != 0 && guides.confidence != VK_NULL_HANDLE
                                     && guides.confidence_view != VK_NULL_HANDLE;
-  const auto mask_depth = (selected.depth == Source::GAME ? PresentGuideEvidence::Depth::NATIVE
+  const auto mask_depth = (scene_feed::Native(selected.depth) ? PresentGuideEvidence::Depth::NATIVE
       : PresentGuideEvidence::Depth::UNAVAILABLE);
   ControlMaskDepthFrame mask_depth_frame;
   bool evaluated_model = false;
@@ -1058,6 +1107,18 @@ inline ID3D12Device* UnwrapPresentInteropDevice(ID3D12Device* device) {
 
 inline VulkanOutput PresentWindow::Output() const noexcept {
   return (mfg != nullptr ? mfg->Output() : VulkanOutput{.fg = proxy != nullptr});
+}
+
+// Caller holds native_guides_mutex for this actual acquisition. A successful
+// game SR excludes Present SR even when the game supplied no readable D.
+inline scene_feed::Demand AttachmentDepthConsumers(const PresentWindow& window, const PresentSlot& slot,
+                                                    scene_feed::Demand requested) noexcept {
+  const auto route = window.Output();
+  if (route.video) return {};
+  requested.nr &= window.CanPresentNr();
+  requested.sr = requested.sr && window.CanPresentDlaa() && !HasSubmittedSr(slot);
+  requested.fg &= route.fg && (!window.mfg || window.mfg->UsesGuides());
+  return requested;
 }
 
 inline void PresentOutputReceipt::ReadMfgDelivery(VulkanMfg& output, bool current_group, int64_t bound_ns) noexcept {
@@ -1470,7 +1531,10 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
   if (mixed_present) {
     std::shared_lock lock(window->native_guides_mutex);
     const auto* record = SubmittedMixedPrefix(slot, configuration, present_group.begin, &exact_mixed_view);
-    if (record != nullptr) mixed_guides = record->guides;
+    if (record != nullptr) {
+      mixed_guides = record->guides;
+      FillAttachmentDepth(slot, *mixed_guides);
+    }
   }
   const bool video_nr = active && window->Output().video && video::OwnsNr();
   const bool nr_requested = active && (video_nr || window->nr_capable)
@@ -1712,7 +1776,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
         if (receipt.dx12.motion_ready || receipt.dx12.depth_ready) {
           scene_feed::Record(output, source.source_epoch, source.source_sequence, scene_feed::Consumer::GUIDES,
               (receipt.dx12.motion_ready ? scene_feed::MotionSource(receipt.motion_source) : scene_feed::Source::NONE),
-              SceneDepth(receipt.depth.source));
+              SceneDepth(receipt.depth));
         }
       }
       if (receipt.guides_submitted) {
@@ -1812,11 +1876,7 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
     std::shared_lock calls(window->calls);
     if (!window->accepting) continue;
     auto& image = window->images[index];
-    const bool dlaa = request_dlaa && window->dlaa_color && !window->dlaa_revoked
-        && window->dlaa_device == temporal::vulkan::DlaaDeviceAvailability::READY
-        && (window->dlaa_queue_flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))
-            == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)
-        && !PresentDlaaBlock(*window, image);
+    const bool dlaa = request_dlaa && window->CanPresentDlaa() && !PresentDlaaBlock(*window, image);
     const bool prepare_nr = nr && ((window->Output().video && video::OwnsNr()) || window->nr_capable);
     if (!(prepare_nr || (fg && window->Output().fg) || dlaa)) continue;
     if (image.acquire_id == 0 || image.acquire_id == image.presented_acquire || image.delivered == VK_NULL_HANDLE) continue;
@@ -1884,7 +1944,7 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
         if (receipt.size.Valid()) {
           scene_feed::Record(SceneOutput(item.frame.source.window), receipt.source_epoch, receipt.source_sequence,
               scene_feed::Consumer::SR, scene_feed::MotionSource(item.frame.guides.motion_source),
-              SceneDepth(item.frame.guides.depth.source), receipt.size);
+              SceneDepth(item.frame.guides.depth), receipt.size);
         }
       } else {
         receipt.status = {.native = output_status, .reason = "vulkan_dlaa_base_present_failed"};
@@ -2043,12 +2103,17 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   const auto& source = prepared.source;
   const auto& receipt = prepared.guides;
   const auto& fg_input = receipt.dx12;
+  uint64_t depth_acquire = 0;
+  bool attachment_depth_wanted = false, sdk_depth_fed = false;
   const auto accept_look = [&](VkResult result, bool complete_base = true) {
-    if (!game_sr && !prepared.look_delivery) return result;
+    if (!game_sr && !prepared.look_delivery && !depth_acquire) return result;
     const bool batch_accepted = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
     const auto accepted = (batch_accepted && request.pResults != nullptr ? request.pResults[0] : result);
     const bool delivered = complete_base && (accepted == VK_SUCCESS || accepted == VK_SUBOPTIMAL_KHR);
     if (prepared.look_delivery) prepared.look_delivery->Resolve(delivered);
+    if (delivered && depth_acquire) {
+      AdvanceAttachmentDepthFrame(window->identity, window->extent, depth_acquire, attachment_depth_wanted, sdk_depth_fed);
+    }
     if (game_sr && delivered) {
       std::unique_lock lock(window->native_guides_mutex);
       if (slot.acquire_id == game_acquire && slot.presented_acquire == game_acquire) {
@@ -2139,6 +2204,16 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
       game_sr = SubmittedGameSr(slot);
       game_acquire = slot.acquire_id;
     }
+    if (native_queue == window->device.game_queue && slot.acquire_id && slot.acquire_id != slot.presented_acquire
+        && !route.video && !source.media_identified) {
+      depth_acquire = slot.acquire_id;
+      attachment_depth_wanted = scene_feed::Enabled() && AttachmentDepthConsumers(*window, slot, RequestedAttachmentDepth()).Any();
+      if (attachment_depth_wanted && !slot.native_guides.empty()) {
+        bool exact = false;
+        const auto submitted = SubmittedPresentGuides(slot, exact);
+        sdk_depth_fed = submitted.depth.buffer && submitted.depth_source == scene_feed::Source::GAME;
+      }
+    }
     CloseLiteIntervalVk(*window, slot);
     slot.presented_acquire = slot.acquire_id;
     if (source.color != VK_NULL_HANDLE) {
@@ -2203,7 +2278,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
         && receipt.motion_source != temporal_backend::MotionSourceDx12::UNAVAILABLE;
     if (accepted && used_guides) {
       scene_feed::Record(SceneOutput(source.window), source.source_epoch, source.source_sequence, scene_feed::Consumer::FG,
-          scene_feed::MotionSource(receipt.motion_source), SceneDepth(generated.depth_source));
+          scene_feed::MotionSource(receipt.motion_source), SceneDepth(generated.depth_source, receipt.depth.native_source));
     }
     {
       std::unique_lock lock(window->native_guides_mutex);

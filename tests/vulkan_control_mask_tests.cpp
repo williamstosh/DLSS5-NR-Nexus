@@ -1607,6 +1607,237 @@ void RunPresentFxMarker(VkColorSpaceKHR space) {
             << " scene_rgba=" << std::hex << original.second << " corrected_rgba=" << mature.second << std::dec << '\n';
 }
 
+void CheckAttachmentOutputIsolation(const addon::vk::PresentWindow& window) {
+  namespace owner = addon::vk;
+  using renodx::addons::dlss5::temporal_backend::vulkan::Window;
+
+  owner::PresentSlot slot;
+  slot.acquire_id = 11;
+  auto sr = std::make_shared<owner::PresentNativeRecording>();
+  sr->acquire = slot.acquire_id;
+  sr->intermediate = true;
+  sr->sr_success = true;
+  sr->proof = std::make_shared<owner::GuideSubmitProof>();
+  slot.native_guides.push_back(sr);
+  owner::PresentWindow display;
+  display.device = window.device;
+  display.module = std::make_shared<renodx::addons::dlss5::temporal_backend::client::Module>();
+  display.dlaa_color = true;
+  display.dlaa_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+  Check(!owner::AttachmentDepthConsumers(display, slot, {.sr = true}).Any(),
+        "a device requiring restart has no Present SR depth demand");
+  display.dlaa_device = renodx::addons::dlss5::temporal::vulkan::DlaaDeviceAvailability::READY;
+  display.dlaa_color = false;
+  Check(!owner::AttachmentDepthConsumers(display, slot, {.sr = true}).Any(),
+        "an unsupported output cannot consume an SR depth copy");
+  display.dlaa_color = true;
+  Check(owner::AttachmentDepthConsumers(display, slot, {.sr = true}).sr,
+        "an unsubmitted game SR cannot stop attachment demand");
+  sr->proof->latest.store(1);
+  bool exact = false;
+  Check(owner::HasSubmittedSr(slot) && !owner::SubmittedPresentGuides(slot, exact).depth.buffer
+            && !owner::AttachmentDepthConsumers(display, slot, {.sr = true}).Any(),
+        "a real submitted game SR vetoes SR-only attachment demand even without a depth snapshot");
+  Check(owner::AttachmentDepthConsumers(window, slot, {.nr = true, .sr = true}).nr,
+        "the same successful SDK output does not remove the independent NR depth reader");
+  sr->acquire = slot.acquire_id - 1;
+  Check(owner::AttachmentDepthConsumers(display, slot, {.sr = true}).sr,
+        "the preceding acquisition cannot veto the current Present SR reader");
+
+  {
+    const auto commands = vk_test::NativeHandle<VkCommandBuffer>(0xA011u);
+    const auto other = vk_test::NativeHandle<VkQueue>(0xA012u);
+    const auto queue = window.device.game_queue;
+    auto binding = std::make_shared<owner::PresentWindow>();
+    binding->device = window.device;
+    owner::PresentSlot* reserved = nullptr;
+    auto* copy = owner::TrackSrWrite({binding, &slot}, nullptr, commands, VK_NULL_HANDLE, false, &reserved);
+    Check(copy && reserved == &slot, "reserved an attachment copy for the current acquisition");
+    copy->acquire = slot.acquire_id;
+    copy->discovery_generation = scene::Generation();
+    copy->guides.depth.buffer = vk_test::NativeHandle<VkBuffer>(0xA013u);
+    owner::guide_submissions.Submitted(queue, commands);
+    Check(owner::SubmittedPresentGuides(slot, exact).depth.buffer, "the intended queue submitted the attachment");
+    owner::guide_submissions.Submitted(other, commands);
+    Check(!owner::SubmittedPresentGuides(slot, exact).depth.buffer, "a later write by another queue replaces the snapshot");
+    owner::guide_submissions.Submitted(queue, commands);
+    Check(owner::SubmittedPresentGuides(slot, exact).depth.buffer, "a fresh expected-queue write owns the buffer again");
+    owner::guide_submissions.Retire(commands);
+  }
+
+  for (const bool same_size : {false, true}) {
+    const auto device = window.device.device;
+    const Window a{device, vk_test::NativeHandle<VkSwapchainKHR>(0x910001u), 0xAC1001u};
+    const Window b{device, vk_test::NativeHandle<VkSwapchainKHR>(0x910002u), 0xAC1002u};
+    constexpr VkExtent2D a_size{1920, 1080};
+    const VkExtent2D b_size = (same_size ? a_size : VkExtent2D{1920, 1200});
+    const auto key_a = std::pair{device, a.generation};
+    const auto key_b = std::pair{device, b.generation};
+    const owner::AttachmentDepthUse use{.key = 42, .extent = b_size, .draws = 130, .clear = 0.f};
+    auto accepted = std::make_shared<owner::GuideSubmitProof>();
+    accepted->latest.store(2);
+    owner::AdvanceAttachmentDepthFrame(a, a_size, 1, true, false);
+    owner::AdvanceAttachmentDepthFrame(b, b_size, 1, true, false);
+    {
+      std::scoped_lock lock(owner::attachment_depth_mutex);
+      Check(owner::attachment_depth_windows.at(key_a).census.Covers(a_size)
+                && owner::attachment_depth_windows.at(key_b).census.Covers(b_size),
+            "same-device Present alternation preserves both registered extents");
+      owner::attachment_depth_windows.at(key_b).pending.push_back({use, accepted, 2});
+    }
+    owner::AdvanceAttachmentDepthFrame(a, a_size, 2, true, true);
+    {
+      std::scoped_lock lock(owner::attachment_depth_mutex);
+      Check(!owner::attachment_depth_windows.at(key_a).census.Ready()
+                && owner::attachment_depth_windows.at(key_b).pending.size() == 1,
+            "accepted SDK D on A keeps B's current submitted attachment work");
+    }
+    owner::AdvanceAttachmentDepthFrame(b, b_size, 2, true, false);
+    {
+      std::scoped_lock lock(owner::attachment_depth_mutex);
+      auto& state = owner::attachment_depth_windows.at(key_b);
+      const auto chosen = state.census.End(use);
+      Check(state.pending.empty() && chosen.wanted && chosen.reversed.value_or(false),
+            "B learns its real attachment while A is fed by the SDK");
+      const owner::AttachmentDepthUse future{.key = 43, .extent = b_size, .draws = 400, .clear = 1.f};
+      state.pending.push_back({future, accepted, 4});
+    }
+    owner::AdvanceAttachmentDepthFrame(b, b_size, 3, true, false);
+    owner::AdvanceAttachmentDepthFrame(a, a_size, 3, false, false);
+    {
+      std::scoped_lock lock(owner::attachment_depth_mutex);
+      const auto& state = owner::attachment_depth_windows.at(key_b);
+      Check(!owner::attachment_depth_windows.contains(key_a) && state.pending.size() == 1 && state.pending[0].acquire == 4,
+            "retiring A's demand and completing B's prior acquisition preserve B's later work");
+    }
+    owner::AdvanceAttachmentDepthFrame(a, a_size, 4, true, false);
+    {
+      std::scoped_lock lock(owner::attachment_depth_mutex);
+      Check(owner::attachment_depth_windows.at(key_a).census.Ready(),
+            "ending a no-consumer SDK veto starts observation without a new SDK-depth holdoff");
+    }
+    owner::ForgetAttachmentDepthWindow(a);
+    owner::ForgetAttachmentDepthWindow(b);
+  }
+}
+
+// The offscreen harness dispatches the production observers explicitly. The
+// entry points behind them, the render pass, all draws and submission are native.
+struct ClassicAttachmentPass {
+  vk_test::VulkanContext& context;
+  VkExtent2D extent;
+  VkImageView view = VK_NULL_HANDLE;
+  VkRenderPass pass = VK_NULL_HANDLE;
+  VkFramebuffer framebuffer = VK_NULL_HANDLE;
+  VkShaderModule module = VK_NULL_HANDLE;
+  VkPipelineLayout layout = VK_NULL_HANDLE;
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  bool wired = false;
+
+  ClassicAttachmentPass(vk_test::VulkanContext& gpu, VkExtent2D size) : context(gpu), extent(size) {}
+  ClassicAttachmentPass(const ClassicAttachmentPass&) = delete;
+  ClassicAttachmentPass& operator=(const ClassicAttachmentPass&) = delete;
+
+  void Create(const std::shared_ptr<addon::vk::NativeWsiDevice>& owner, VkImage image,
+              VkFormat format, VkImageSubresourceRange range) {
+    const auto device = context.device;
+    {
+      std::unique_lock lock(addon::vk::native_wsi_mutex);
+      Check(addon::vk::native_wsi_hooks.empty() && addon::vk::native_wsi_devices.emplace(device, owner).second,
+            "isolated Vulkan callback dispatch");
+      wired = true;
+      owner->dispatch.device = device;
+      owner->dispatch.game_queue = context.queue;
+      for (const auto* name : {"vkCreateImageView", "vkDestroyImageView", "vkCreateRenderPass", "vkDestroyRenderPass",
+                               "vkCreateFramebuffer", "vkDestroyFramebuffer", "vkCmdBeginRenderPass", "vkCmdEndRenderPass"}) {
+        auto entry = std::make_unique<addon::vk::NativeWsiHook>();
+        entry->name = name;
+        entry->original = context.DeviceProc<void*>(name);
+        Check(entry->original != nullptr, name);
+        addon::vk::native_wsi_hooks.push_back(std::move(entry));
+      }
+    }
+    constexpr auto target = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    const VkImageViewCreateInfo info{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format, .subresourceRange = range};
+    vk_test::Require(addon::vk::HookedNativeCreateImageView<0>(device, &info, nullptr, &view), "depth target view");
+    const VkAttachmentDescription depth{.format = format, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = target};
+    const VkAttachmentReference reference{0, target};
+    const VkSubpassDescription subpass{.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+        .pDepthStencilAttachment = &reference};
+    const VkRenderPassCreateInfo render{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+        .attachmentCount = 1, .pAttachments = &depth, .subpassCount = 1, .pSubpasses = &subpass};
+    vk_test::Require(addon::vk::HookedNativeCreateRenderPass<0>(device, &render, nullptr, &pass), "classic depth pass");
+    const VkFramebufferCreateInfo frame{.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = pass,
+        .attachmentCount = 1, .pAttachments = &view, .width = extent.width, .height = extent.height, .layers = 1};
+    vk_test::Require(addon::vk::HookedNativeCreateFramebuffer<0>(device, &frame, nullptr, &framebuffer), "depth framebuffer");
+
+    const auto& words = addon::vk::DlaaVertexShader;
+    const VkShaderModuleCreateInfo shader{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof(words), .pCode = words.data()};
+    vk_test::Require(context.DeviceProc<PFN_vkCreateShaderModule>("vkCreateShaderModule")(
+        device, &shader, nullptr, &module), "fullscreen vertex shader");
+    const VkPipelineLayoutCreateInfo empty{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    vk_test::Require(context.DeviceProc<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(
+        device, &empty, nullptr, &layout), "depth pipeline layout");
+    const VkPipelineShaderStageCreateInfo stage{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = module, .pName = "main"};
+    const VkPipelineVertexInputStateCreateInfo vertices{.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    const VkPipelineInputAssemblyStateCreateInfo assembly{.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    // The shader emits z=0. Map that to a value distinct from both the clear and the direct-copy fixture.
+    const VkViewport viewport{0.f, 0.f, float(extent.width), float(extent.height), .25f, 1.f};
+    const VkRect2D area{.extent = extent};
+    const VkPipelineViewportStateCreateInfo screen{.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        .viewportCount = 1, .pViewports = &viewport, .scissorCount = 1, .pScissors = &area};
+    const VkPipelineRasterizationStateCreateInfo raster{.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1.f};
+    const VkPipelineMultisampleStateCreateInfo samples{.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    const VkPipelineDepthStencilStateCreateInfo test{.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_TRUE, .depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL};
+    const VkPipelineColorBlendStateCreateInfo blend{.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    const VkGraphicsPipelineCreateInfo graphics{.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .stageCount = 1, .pStages = &stage, .pVertexInputState = &vertices, .pInputAssemblyState = &assembly,
+        .pViewportState = &screen, .pRasterizationState = &raster, .pMultisampleState = &samples,
+        .pDepthStencilState = &test, .pColorBlendState = &blend, .layout = layout, .renderPass = pass};
+    vk_test::Require(context.DeviceProc<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(
+        device, VK_NULL_HANDLE, 1, &graphics, nullptr, &pipeline), "depth-only graphics pipeline");
+  }
+
+  void Draw(vk_test::CommandList& list) const {
+    const VkClearValue clear{.depthStencil = {0.f, 7}};
+    const VkRenderPassBeginInfo begin{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass,
+        .framebuffer = framebuffer, .renderArea = {.extent = extent}, .clearValueCount = 1, .pClearValues = &clear};
+    const auto commands = context.command_buffer;
+    addon::vk::HookedNativeCmdBeginRenderPass<0>(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);
+    context.DeviceProc<PFN_vkCmdBindPipeline>("vkCmdBindPipeline")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    const auto draw = context.DeviceProc<PFN_vkCmdDraw>("vkCmdDraw");
+    for (uint32_t i = 0; i < ::scene_feed::live_policy::kMinSceneDraws; ++i) {
+      Check(!addon::vk::ObserveAttachmentDraw(&list, 3, 1, 0, 0), "observation leaves the application draw intact");
+      draw(commands, 3, 1, 0, 0);
+    }
+    addon::vk::HookedNativeEndDepthPass<0>(commands);
+  }
+
+  ~ClassicAttachmentPass() {
+    if (!wired) return;
+    const auto device = context.device;
+    if (pipeline) context.DeviceProc<PFN_vkDestroyPipeline>("vkDestroyPipeline")(device, pipeline, nullptr);
+    if (layout) context.DeviceProc<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(device, layout, nullptr);
+    if (module) context.DeviceProc<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(device, module, nullptr);
+    if (framebuffer) addon::vk::HookedNativeDestroyFramebuffer<0>(device, framebuffer, nullptr);
+    if (pass) addon::vk::HookedNativeDestroyRenderPass<0>(device, pass, nullptr);
+    if (view) addon::vk::HookedNativeDestroyImageView<0>(device, view, nullptr);
+    std::unique_lock lock(addon::vk::native_wsi_mutex);
+    addon::vk::native_wsi_devices.erase(device);
+    addon::vk::native_wsi_hooks.clear();
+  }
+};
+
 void RunPresentGuideReturnFailure(const wchar_t* module_path) {
   using namespace reshade::api;
   using namespace renodx::addons::dlss5;
@@ -1622,10 +1853,14 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
       .record = reinterpret_cast<backend::RecordDx12Fn>(symbol("NexusTemporalRecordDx12")),
       .commit = reinterpret_cast<backend::CommitDx12Fn>(symbol("NexusTemporalCommitDx12")),
       .destroy = reinterpret_cast<backend::DestroyDx12Fn>(symbol("NexusTemporalDestroyDx12")),
+      .record_motion_source = reinterpret_cast<backend::RecordWithMotionSourceDx12Fn>(
+          symbol("NexusTemporalRecordWithMotionSourceDx12")),
+      .record_shared_guides = reinterpret_cast<backend::RecordSharedGuidesDx12Fn>(
+          symbol("NexusTemporalRecordResolvedGuidesDx12")),
       .create_native_guides = reinterpret_cast<backend::CreateDx12Fn>(symbol("NexusTemporalCreateNativeGuidesDx12")),
       .record_native_guides = reinterpret_cast<backend::RecordWithMotionSourceDx12Fn>(
           symbol("NexusTemporalRecordNativeGuidesDx12"))};
-  vk_test::VulkanContext context(true);
+  vk_test::VulkanContext context(true, {}, {.graphics = true});
   vk_test::Device device(&context);
   vk_test::CommandList list(&context, &device);
   PresentImmediateQueue queue(&context, &list);
@@ -1773,7 +2008,54 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
             && device.create_resource_view(read_only_depth, sampled, resource_view_desc(format::r32_float), &read_only_view),
         "create a sampled SR depth image without transfer-source usage");
   auto sampled_z = addon::vk::ImageResource(read_only_view, read_only_depth, extent.width, extent.height, false, VK_FORMAT_R32_SFLOAT);
-  const auto sample_current = [&](float neural_red, bool fail_return) {
+  namespace scene = renodx::addons::dlss5::scene_feed;
+  resource attachment{};
+  // Model the producer's selected end-of-pass event. The D24S8 image,
+  // transitions, copy, submission and import are real; no game pass is inferred.
+  const auto record_attachment = [&] {
+    const auto image = device.NativeImage(attachment);
+    VkImageMemoryBarrier attachment_transition{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = image, .subresourceRange = joint};
+    barrier(context.command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &attachment_transition);
+    const VkClearDepthStencilValue value{.375f, 7};
+    context.DeviceProc<PFN_vkCmdClearDepthStencilImage>("vkCmdClearDepthStencilImage")(
+        context.command_buffer, image, attachment_transition.newLayout, &value, 1, &joint);
+    attachment_transition.oldLayout = attachment_transition.newLayout;
+    attachment_transition.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    attachment_transition.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    attachment_transition.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    barrier(context.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &attachment_transition);
+    return addon::vk::RecordAttachmentDepth(context.command_buffer, image, VK_FORMAT_D24_UNORM_S8_UINT,
+        joint, attachment_transition.newLayout, {.extent = extent}, true, 1);
+  };
+  const auto readback = [&](resource image) {
+    begin();
+    list.barrier(1, &image, &sampled, &copy);
+    const VkBufferImageCopy region{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .imageExtent = {extent.width, extent.height, 1}};
+    context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(context.command_buffer,
+        device.NativeImage(image), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, output.buffer, 1, &region);
+    list.barrier(1, &image, &copy, &sampled);
+    const VkMemoryBarrier host{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+    context.DeviceProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(context.command_buffer,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
+    SubmitAndWait(context);
+  };
+  // Simulate successful WSI delivery after the offscreen color write.
+  // Use the accepted guide source and the real output's demand, as at Present.
+  const auto advance = [&](const vk::NativeGuides& guides) {
+    const bool wanted = scene::Enabled()
+        && addon::vk::AttachmentDepthConsumers(window, acquired, addon::vk::RequestedAttachmentDepth()).Any();
+    addon::vk::AdvanceAttachmentDepthFrame(window.identity, extent, acquired.acquire_id, wanted,
+        guides.depth.buffer && guides.depth_source == scene::Source::GAME);
+  };
+  const auto sample_current = [&](float neural_red, bool fail_return, bool with_attachment = false) {
     ++frame_id;
     mock.present_test_red = neural_red;
     begin();
@@ -1790,24 +2072,25 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
       list.barrier(1, &image, &initial, &clear);
       list.clear_unordered_access_view_float(view, image.handle == game_motion.image.handle ? stationary : depth, 0, nullptr);
       list.barrier(1, &image, &clear, &sampled);
-      const VkImageMemoryBarrier transition{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+      const VkImageMemoryBarrier guide_transition{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
           .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
           .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
           .image = device.NativeImage(image), .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-      addon::vk::ObserveImageBarriers(context.command_buffer, 1, &transition);
+      addon::vk::ObserveImageBarriers(context.command_buffer, 1, &guide_transition);
     }
     if (frame_id == 2) {
       parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, 0u);
       parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 0u);
     }
     const auto idle = std::make_shared<addon::vk::PresentWindow>();
-    idle->identity = {context.device, vk_test::NativeHandle<VkSwapchainKHR>(uintptr_t{0xF18006}), 1};
+    idle->identity = {context.device, vk_test::NativeHandle<VkSwapchainKHR>(uintptr_t{0xF18006}), 2};
     idle->device = window.device;
     idle->extent = window.extent;
     idle->nr_capable = true;
     idle->images.emplace_back().image = vk_test::NativeHandle<VkImage>(uintptr_t{0xF18016});
     addon::vk::present_windows.windows.emplace(window.identity.native, active);
     if (frame_id == 2) addon::vk::present_windows.windows.emplace(idle->identity.native, idle);
+    const bool recorded = !with_attachment || record_attachment();
     const auto result = addon::vk::EvaluateBody(context.command_buffer, feature, &parameters, 0, [&] {
       const auto storage = resource_usage::unordered_access;
       const auto state = frame_id == 1 ? resource_usage::undefined : storage;
@@ -1818,6 +2101,7 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
     });
     if (frame_id == 2) addon::vk::present_windows.windows.erase(idle->identity.native);
     addon::vk::present_windows.windows.erase(window.identity.native);
+    Check(recorded, "record attachment before the SDK supplies its own depth");
     Check(result == NVSDK_NGX_Result_Success && !addon::vk::HasSubmittedSr(acquired),
           "intermediate SR returns before its queue accepts the game recording");
     // The game composites independently. No copy links its intermediate to the WSI image.
@@ -1830,6 +2114,10 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
     bool exact = false;
     auto native = addon::vk::SubmittedPresentGuides(acquired, exact);
     const auto upstream = addon::vk::SubmittedGameSr(acquired);
+    if (with_attachment) {
+      Check(native.depth_source == scene::Source::GAME && native.depth.format == DXGI_FORMAT_R32_FLOAT,
+            "submitted SDK depth takes precedence over the same-frame discovered D24S8");
+    }
     Check(!exact && addon::vk::HasSubmittedSr(acquired) && native.HasMotion() && native.depth.buffer,
           "one submitted game SR supplies motion and depth without a final copy");
     Check(native.motion.extent.width == render.width && native.motion.extent.height == render.height
@@ -1837,6 +2125,7 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
               && upstream && !upstream->size.Valid(),
           "missing and zero subrects use the feature grid without reporting a measured viewport");
     if (use_sdk_depth) {
+      Check(native.depth_source == scene::Source::GAME, "sampling preserves the game SDK depth origin");
       const auto* shadow = addon::vk::Shadow(&list);
       Check(!window.mfg && shadow && !shadow->image_states.contains(sdk_depth.handle)
                 && shadow->native_depth_pass.ended.image != sdk_image.Image
@@ -1952,18 +2241,8 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
             "failed import preserves the current-color delivery without advancing motion history");
     }
     if (!written) return std::pair{status, std::vector<uint8_t>{}};
-    begin();
-    list.barrier(1, &source_color.image, &sampled, &copy);
-    const VkBufferImageCopy region{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-        .imageExtent = {extent.width, extent.height, 1}};
-    context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(context.command_buffer,
-        mock.game_output, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, output.buffer, 1, &region);
-    list.barrier(1, &source_color.image, &copy, &sampled);
-    const VkMemoryBarrier host{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
-    context.DeviceProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(context.command_buffer,
-        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
-    SubmitAndWait(context);
+    if (with_attachment) advance(native);
+    readback(source_color.image);
     const auto* first = static_cast<const uint8_t*>(output_bytes_cpu);
     return std::pair{status, std::vector<uint8_t>(first, first + color_bytes)};
   };
@@ -2000,6 +2279,155 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
             << " D3D12 ready, Vulkan fence unsignaled, no Look candidate, " << color_bytes / 4
             << " bit-identical current NR RGBA pixels; positive history=1\n";
   queue.wait_idle();
+
+  Check(device.create_resource({extent.width, extent.height, 1, 1, format::d24_unorm_s8_uint, 1,
+            memory_heap::gpu_only, resource_usage::depth_stencil | clear | copy},
+            nullptr, resource_usage::undefined, &attachment), "allocate real transferable D24S8 attachment");
+  scene::SetEnabled(true);
+  CheckAttachmentOutputIsolation(window);
+  mock.evaluates.clear();
+  Check(!sample_current(.581f, false, true).second.empty(), "delivered SDK guides start the discovery holdoff");
+  Check(api.record_motion_source && api.record_shared_guides && window.estimator->SetAnalysisSettings({}),
+        "enable AMD motion on the same native-only estimator and WSI owner");
+  sr::enabled = true;
+  sr::requested_mode = 6;
+  mock.observe_spatial = true;
+  const auto output_id = addon::vk::SceneOutput(window.identity);
+  std::optional<ClassicAttachmentPass> renderer(std::in_place, context, extent);
+  renderer->Create(owner, device.NativeImage(attachment), VK_FORMAT_D24_UNORM_S8_UINT, joint);
+  enum class Attachment { ACTIVE, DISABLED, REOPENED, UNOBSERVED, LEARN, DRAWN, OBSERVER_OFF };
+  const auto sample_attachment = [&](Attachment state, DXGI_FORMAT expected_format = DXGI_FORMAT_R24G8_TYPELESS) {
+    const bool observing = state == Attachment::LEARN || state == Attachment::DRAWN;
+    const bool draw_pass = observing || state == Attachment::UNOBSERVED || state == Attachment::OBSERVER_OFF;
+    const bool discovered = state == Attachment::ACTIVE || state == Attachment::DRAWN;
+    scene::SetEnabled(state != Attachment::DISABLED && state != Attachment::OBSERVER_OFF);
+    ++frame_id;
+    ++acquired.acquire_id;
+    begin();
+    bool exact = false;
+    Check(!addon::vk::SubmittedPresentGuides(acquired, exact).depth.buffer,
+          "a new acquisition cannot reuse the prior depth");
+    addon::vk::present_windows.windows.emplace(window.identity.native, active);
+    if (draw_pass) {
+      renderer->Draw(list);
+    } else {
+      Check(record_attachment() == scene::Enabled(), "the discovery switch controls attachment recording");
+    }
+    addon::vk::present_windows.windows.erase(window.identity.native);
+    const auto* shadow = draw_pass ? addon::vk::Shadow(&list) : nullptr;
+    if (draw_pass) {
+      Check(shadow && shadow->attachment_depth_draws == (observing ? ::scene_feed::live_policy::kMinSceneDraws : 0u)
+                && bool(shadow->attachment_depth_recording) == observing
+                && (!observing || !shadow->attachment_depth_recording->latest.load()),
+            "only enabled non-SDK observation records draws and waits for this queue");
+    }
+    Check(!addon::vk::SubmittedPresentGuides(acquired, exact).depth.buffer,
+          "an unsubmitted attachment cannot supply depth");
+    list.barrier(1, &source_color.image, &sampled, &clear);
+    list.clear_unordered_access_view_float(source_color.view, original, 0, nullptr);
+    list.barrier(1, &source_color.image, &clear, &sampled);
+    queue.flush_immediate_command_list();
+    if (observing) {
+      Check(shadow->attachment_depth_recording->latest.load() != 0, "native submission accepts the observed depth pass");
+    }
+    if (state == Attachment::REOPENED) {
+      Check(addon::vk::SubmittedPresentGuides(acquired, exact).depth.buffer, "attachment submitted before toggle");
+      scene::SetEnabled(false);
+      Check(!addon::vk::SubmittedPresentGuides(acquired, exact).depth.buffer, "disable withdraws in-flight discovery");
+      scene::SetEnabled(true);
+    }
+    auto native = addon::vk::SubmittedPresentGuides(acquired, exact);
+    Check(!exact && !native.HasMotion() && !addon::vk::HasSubmittedSr(acquired)
+              && !addon::vk::SubmittedGameSr(acquired) && !addon::vk::PresentDlaaBlock(window, acquired),
+          "depth alone never claims motion, an SDK write or an upstream veto of Present SR");
+    Check((native.depth.buffer != VK_NULL_HANDLE) == discovered
+              && (!discovered || (native.depth_source == scene::Source::DISCOVERED
+                                   && native.depth.format == expected_format && native.depth_inverted)),
+          "only an enabled current-generation attachment supplies depth");
+    const auto identity = vk_test::ApiHandle(mock.game_output);
+    window.timeline.Observe({.output = output_id,
+        .source = {.kind = addon::present_frame_policy::SourceKind::APPLICATION, .source = identity,
+            .generation = 2, .sequence = frame_id, .output_epoch = 2},
+        .time = {.ticks = static_cast<int64_t>(frame_id * 16'666'667), .clock = identity},
+        .region = {0, 0, extent.width, extent.height}});
+    const auto& base = window.timeline.pair.current;
+    const auto selection = native.Select(base, {.nr = true, .sr = true, .allow_estimation = true, .sr_at_present = true}, exact);
+    Check(selection.estimate_motion && !selection.native_motion && selection.native_depth == discovered
+              && (!discovered || selection.evidence.depth_source == scene::Source::DISCOVERED),
+          "Present NR and SR retain current depth while requesting one estimated motion field");
+    const vk::Source source{.window = window.identity, .queue = context.queue, .color = mock.game_output,
+        .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .extent = extent, .format = window.format,
+        .source_epoch = 2, .source_sequence = frame_id, .visible = {.extent = extent}};
+    scene::Observe(base, source.source_epoch, selection, addon::SteadyNowNs());
+    const VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    const auto receipt = window.estimator->Record(source, window.targets, present, true, &native,
+        nullptr, nullptr, {}, nullptr, backend::AmdFlowRefinement::STANDARD, backend::DepthPolicy::FIXED_PLANE);
+    const auto expected = discovered ? scene::Source::DISCOVERED : scene::Source::PLANE;
+    Check(receipt.source_submitted && receipt.completion_value && receipt.guides_submitted
+              && receipt.guides.depth_ready && receipt.guides.depth == device.NativeImage(imported_depth.image)
+              && receipt.guides.source_epoch == source.source_epoch && receipt.guides.source_sequence == frame_id
+              && receipt.native_depth == discovered && addon::vk::SceneDepth(receipt.depth) == expected,
+          "the imported guide and its depth origin belong to this application frame");
+    window.targets = receipt.guides;
+    readback(imported_depth.image);
+    const auto* samples = static_cast<const uint16_t*>(output_bytes_cpu);
+    const uint16_t expected_bits = state == Attachment::DRAWN ? 0x3400u : (discovered ? 0x3600u : 0x3800u);
+    Check(std::all_of(samples, samples + extent.width * extent.height,
+                      [=](uint16_t value) { return value == expected_bits; }),
+          "R16 import reads back 0.25 from drawing, 0.375 from direct D24S8 or 0.5 from the fallback plane");
+    if (!receipt.guides.motion_ready) return false;
+    const auto sr_inputs = scene::Select(scene::Consumer::SR, scene::MotionSource(receipt.motion_source),
+                                         addon::vk::SceneDepth(receipt.depth));
+    Check(!receipt.native_motion && sr_inputs.usable && sr_inputs.motion == scene::Source::AMD && sr_inputs.depth == expected,
+          "the imported AMD field and selected depth are eligible together at Present SR");
+    begin();
+    mock.evaluates.clear();
+    std::shared_ptr<look::ColorDelivery> delivery;
+    const bool written = addon::vk::RecordPresentNr(&window, &queue, source, receipt, plan, false, false, &delivery);
+    if (delivery) delivery->Resolve(written);
+    const auto nr = scene::Read(output_id).consumers[static_cast<size_t>(scene::Consumer::NR)];
+    const auto& evaluated = addon::vk::features.at(window.nr_key);
+    Check(written && mock.evaluates.size() == 1 && window.nr_guide_mask == (discovered ? 9u : 3u)
+              && evaluated.nr_motion == scene::Source::AMD && evaluated.nr_depth == expected
+              && mock.spatial.images[2].Image == device.NativeImage(imported_motion.image)
+              && mock.spatial.images[3].Image == receipt.guides.depth && nr.sequence == frame_id
+              && nr.motion == scene::Source::AMD && nr.depth == expected,
+          "actual NR submission binds both imports and reports the selected depth source");
+    advance(native);
+    return true;
+  };
+  bool flow_ready = false;
+  for (uint32_t i = 0; i < 12 && !flow_ready; ++i) flow_ready = sample_attachment(Attachment::ACTIVE);
+  Check(flow_ready, "actual AMD warm-up completes with discovered D24S8");
+  Check(sample_attachment(Attachment::UNOBSERVED), "submitted SDK depth suspends attachment observation");
+  Check(sample_attachment(Attachment::DISABLED) && sample_attachment(Attachment::REOPENED)
+            && sample_attachment(Attachment::ACTIVE),
+        "AMD motion survives discovery off, stale generation rejection and depth recovery");
+  const auto check_drawn_depth = [&](DXGI_FORMAT expected) {
+    Check(sample_attachment(Attachment::LEARN) && sample_attachment(Attachment::DRAWN, expected)
+              && sample_attachment(Attachment::OBSERVER_OFF),
+          "first delivered pass trains selection, next supplies drawn depth, disable stops observing");
+    queue.wait_idle();
+    renderer.reset();
+    device.destroy_resource(attachment);
+  };
+  check_drawn_depth(DXGI_FORMAT_R24G8_TYPELESS);
+  std::cout << "PASS Vulkan classic D24S8 evidence=NATIVE_GPU draws=" << ::scene_feed::live_policy::kMinSceneDraws
+            << " clear=0 written=0.25 SDK-holdoff/off=plane, explicit callbacks and simulated WSI delivery\n";
+  for (const auto plain : {format::d16_unorm, format::d32_float}) {
+    Check(device.create_resource({extent.width, extent.height, 1, 1, plain, 1,
+              memory_heap::gpu_only, resource_usage::depth_stencil | clear | copy},
+              nullptr, resource_usage::undefined, &attachment), "allocate transferable single-aspect depth");
+    renderer.emplace(context, extent);
+    renderer->Create(owner, device.NativeImage(attachment), vk_test::ToVkFormat(plain),
+                     {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1});
+    Check(sample_attachment(Attachment::UNOBSERVED), "first delivered frame restarts discovery after disable");
+    check_drawn_depth(plain == format::d16_unorm ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R32_FLOAT);
+  }
+  std::cout << "PASS Vulkan classic D16/D32 evidence=NATIVE_GPU clear=0 drawn=0.25 R16 readback, simulated WSI delivery\n";
+  scene::Forget(output_id);
+  std::cout << "PASS Vulkan attachment D24S8 evidence=NATIVE_GPU+MOCK AMD motion, R16 readback, NR binding,"
+               " Present SR selection, SDK priority and off/reopen fallback\n";
   context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, output.memory);
   DestroyBuffer(context, &output);
   device.destroy_resource_view(sdk_view);

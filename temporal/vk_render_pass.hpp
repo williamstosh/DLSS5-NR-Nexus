@@ -17,7 +17,15 @@ struct RenderPassAlternates {
 inline RenderPassAlternates render_pass_alternates;
 
 struct NativeDepthPassMetadata {
-  struct Attachment { uint32_t index; VkFormat format; VkImageLayout final_layout; bool separate_stencil; };
+  struct Attachment {
+    uint32_t index;
+    VkFormat format;
+    VkImageLayout final_layout;
+    bool separate_stencil;
+    VkAttachmentLoadOp load;
+    VkSampleCountFlagBits samples;
+    bool writable;
+  };
   struct View { VkImage image; VkFormat format; VkImageSubresourceRange range; };
   std::shared_mutex mutex;
   std::map<std::pair<VkDevice,VkRenderPass>,std::vector<Attachment>> passes;
@@ -30,12 +38,20 @@ inline void EndNativeDepthPass(VkCommandBuffer);
 template <typename Barrier>
 inline void ObserveNativeDepthImageBarriers(VkCommandBuffer, uint32_t, const Barrier*, bool publish_layout = true);
 
+// Defined with the Vulkan command observations below the native WSI entry points.
+inline void ForgetAttachmentDepthDevice(VkDevice device);
+
 inline void ForgetNativeDepthDevice(VkDevice device) {
+  ForgetAttachmentDepthDevice(device);
   std::unique_lock lock(native_depth_pass.mutex);
   const auto same=[&](const auto& entry) {return entry.first.first==device;};
   std::erase_if(native_depth_pass.passes,same);
   std::erase_if(native_depth_pass.buffers,same);
   std::erase_if(native_depth_pass.views,same);
+}
+
+constexpr bool NativeDepthPassFormat(VkFormat format) noexcept {
+  return format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_D32_SFLOAT;
 }
 
 template <typename Info>
@@ -44,23 +60,46 @@ inline void RememberNativeDepthPass(VkDevice device,VkRenderPass pass,const Info
   // No claimed proof for multiview or separate depth/stencil layouts.
   if (source.pNext || !source.pAttachments || !source.attachmentCount || source.attachmentCount>32 || !source.pSubpasses)
     return;
+  uint32_t depth_index = VK_ATTACHMENT_UNUSED;
+  bool single_depth = true;
   for(uint32_t sub=0;sub<source.subpassCount;++sub) {
     if constexpr (requires { source.pSubpasses[sub].viewMask; }) {
       if (source.pSubpasses[sub].viewMask || source.pSubpasses[sub].pNext) return;
     }
     const auto* ref=source.pSubpasses[sub].pDepthStencilAttachment;
     if (!ref || ref->attachment==VK_ATTACHMENT_UNUSED || ref->attachment>=source.attachmentCount) continue;
+    const auto& a = source.pAttachments[ref->attachment];
+    single_depth &= depth_index == VK_ATTACHMENT_UNUSED || depth_index == ref->attachment;
+    depth_index = ref->attachment;
+    if (!NativeDepthPassFormat(a.format)) continue;
+    const bool packed = a.format == VK_FORMAT_D24_UNORM_S8_UINT;
     if constexpr (requires { ref->aspectMask; }) {
-      if (ref->pNext || (ref->aspectMask != 0 && ref->aspectMask != (VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT))) continue;
+      const auto aspects = (packed ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT);
+      if (ref->pNext || (ref->aspectMask && ref->aspectMask != aspects)) continue;
     }
-    const auto& a=source.pAttachments[ref->attachment];
-    if (a.format!=VK_FORMAT_D24_UNORM_S8_UINT) continue;
-    if (a.storeOp!=VK_ATTACHMENT_STORE_OP_STORE) return;
-    if (a.flags & VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT) return;
-    bool separate=false;
-    if constexpr (requires { a.pNext; }) separate=a.pNext!=nullptr;
-    if (std::ranges::none_of(stored,[&](const auto& x){return x.index==ref->attachment;}))
-      stored.push_back({ref->attachment,a.format,a.finalLayout,separate});
+    if (a.storeOp != VK_ATTACHMENT_STORE_OP_STORE || (a.flags & VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT)) {
+      if (packed) return;
+      continue;
+    }
+    bool separate = false;
+    if constexpr (requires { a.pNext; }) separate = a.pNext != nullptr;
+    const bool writable = ref->layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        || ref->layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL || ref->layout == VK_IMAGE_LAYOUT_GENERAL
+        || ref->layout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+    const auto previous = std::ranges::find(stored, ref->attachment, &NativeDepthPassMetadata::Attachment::index);
+    if (previous == stored.end()) {
+      stored.push_back({ref->attachment, a.format, a.finalLayout, separate, a.loadOp, a.samples, writable});
+    } else {
+      previous->writable |= writable;
+    }
+  }
+  if (!single_depth) {
+    // The existing SDK reader knows its D24S8 image. Discovery cannot pick
+    // a depth role across a pass with more than one actual attachment.
+    std::erase_if(stored, [](const auto& attachment) { return attachment.format != VK_FORMAT_D24_UNORM_S8_UINT; });
+    if (stored.size() == 1) {
+      stored.front().writable = false;
+    }
   }
   std::unique_lock lock(native_depth_pass.mutex);
   if (stored.size()==1 && native_depth_pass.passes.size()<4096)
@@ -187,11 +226,10 @@ inline VkResult VKAPI_CALL HookedNativeCreateFramebuffer(VkDevice device, const 
     try {
       std::unique_lock lock(native_depth_pass.mutex);
       const auto attachments = std::span(info->pAttachments, info->attachmentCount);
-      // Only D24S8 render passes produce a final-layout witness. Other
-      // packed views are tracked for SR sampling, not framebuffer matching.
+      // D32S8 views are tracked for SR sampling only.
       const bool has_depth = std::ranges::any_of(attachments, [device](VkImageView view) {
         const auto found = native_depth_pass.views.find({device, view});
-        return found != native_depth_pass.views.end() && found->second.format == VK_FORMAT_D24_UNORM_S8_UINT;
+        return found != native_depth_pass.views.end() && NativeDepthPassFormat(found->second.format);
       });
       if (has_depth && native_depth_pass.buffers.size() < 8192) {
         native_depth_pass.buffers.emplace(std::make_pair(device, *framebuffer),
@@ -234,7 +272,7 @@ inline VkResult VKAPI_CALL HookedNativeCreateImageView(VkDevice device, const Vk
   if (create == nullptr) return VK_ERROR_INITIALIZATION_FAILED;
   const auto result = create(device, info, allocator, view);
   if (result == VK_SUCCESS && info && view
-      && (info->format == VK_FORMAT_D24_UNORM_S8_UINT || info->format == VK_FORMAT_D32_SFLOAT_S8_UINT)) {
+      && (NativeDepthPassFormat(info->format) || info->format == VK_FORMAT_D32_SFLOAT_S8_UINT)) {
     try {
       std::unique_lock lock(native_depth_pass.mutex);
       if (native_depth_pass.views.size()<4096)

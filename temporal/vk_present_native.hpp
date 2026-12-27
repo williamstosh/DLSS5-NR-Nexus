@@ -246,8 +246,10 @@ inline PresentSrTarget FindSrTarget(VkDevice device, VkImage color, VkExtent2D e
   size_t matching_outputs = 0, acquired_outputs = 0;
   for (const auto& [identity, window] : present_windows.windows) {
     if (window->device.device != device) continue;
-    const auto slot = std::ranges::find(window->images, color, &PresentSlot::image);
-    const bool same_size = window->extent.width == extent.width && window->extent.height == extent.height;
+    // A selected attachment has no output color and may be render-sized.
+    // Only a single outstanding output on this device can own its snapshot.
+    const auto slot = color ? std::ranges::find(window->images, color, &PresentSlot::image) : window->images.end();
+    const bool same_size = !color || (window->extent.width == extent.width && window->extent.height == extent.height);
     if (!same_size && !(lite && slot != window->images.end())) {
       if (slot != window->images.end()) return {};
       continue;
@@ -268,12 +270,12 @@ inline PresentSrTarget FindSrTarget(VkDevice device, VkImage color, VkExtent2D e
     if (observe || associated) target = {.owner = window, .copy_guides = associated};
     // The SR observer and its guide readers share the Lite delivery owner.
     // An idle swapchain cannot own a write for this acquisition.
-    if ((observe || (copy && associated)) && present_windows.windows.size() > 1) {
+    if ((!color || observe || (copy && associated)) && present_windows.windows.size() > 1) {
       std::shared_lock slots(window->native_guides_mutex);
       if (std::ranges::any_of(window->images, [](const auto& image) {
             return image.acquire_id && image.acquire_id != image.presented_acquire;
           })) {
-        acquired = target;
+        acquired = (observe || associated) ? target : PresentSrTarget{};
         ++acquired_outputs;
       }
     }
@@ -306,11 +308,13 @@ inline PresentNativeRecording* TrackSrWrite(const PresentSrTarget& target, resha
   if (!slot || !slot->acquire_id || slot->acquire_id == slot->presented_acquire) return nullptr;
   auto proof = std::make_shared<GuideSubmitProof>();
   proof->expected = target.owner->device.game_queue;
-  auto reuse = std::ranges::find_if(slot->native_guides, [&](const auto& record) {
+  proof->attachment_depth = !color;
+  auto& recordings = color ? slot->native_guides : slot->attachment_depth;
+  auto reuse = std::ranges::find_if(recordings, [&](const auto& record) {
     return record->acquire != slot->acquire_id && record->proof->recording_ended.load(std::memory_order_acquire);
   });
-  if (reuse == slot->native_guides.end()) {
-    reuse = slot->native_guides.emplace(slot->native_guides.end(), std::make_shared<PresentNativeRecording>());
+  if (reuse == recordings.end()) {
+    reuse = recordings.emplace(recordings.end(), std::make_shared<PresentNativeRecording>());
   }
   auto& record = **reuse;
   record.api = api;
@@ -332,12 +336,13 @@ inline PresentNativeRecording* TrackSrWrite(const PresentSrTarget& target, resha
   return &record;
 }
 
-// Shared by NGX and by original SDK calls, both while the command is still recording.
-// A caller with only an SDK image must prove its layout before requesting a transfer.
+// SDK calls use the tracked layout. A discovered attachment supplies its
+// actual final layout directly after the game ends the render pass.
 inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& record,
                                 reshade::api::command_list* list, const ComputeShadow* shadow,
                                 VkCommandBuffer commands, VkImage color,
-                                PFN_vkCmdPipelineBarrier barrier, PFN_vkCmdCopyImageToBuffer copy) {
+                                PFN_vkCmdPipelineBarrier barrier, PFN_vkCmdCopyImageToBuffer copy,
+                                std::optional<ComputeShadow::ImageState> attachment = {}) {
   using namespace reshade::api;
   auto* api = record.api;
   return [=, &record](const NVSDK_NGX_ImageViewInfo_VK* input, uint32_t index, uint32_t x, uint32_t y,
@@ -357,13 +362,13 @@ inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& re
       if (subresource.layerCount == VK_REMAINING_ARRAY_LAYERS) subresource.layerCount = desc.texture.depth_or_layers - subresource.baseArrayLayer;
     }
     if (subresource.levelCount != 1 || subresource.layerCount != 1) return vulkan_backend::NativeGuidePlane{};
-    std::optional<ComputeShadow::ImageState> state;
-    if (const auto explicit_state=shadow->image_states.find(image.handle); explicit_state!=shadow->image_states.end()) {
-      state = explicit_state->second;
-    } else if (index==1 && input->Format==VK_FORMAT_D24_UNORM_S8_UINT) {
-      const auto& final = shadow->native_depth_pass.ended;
-      if (final.image == input->Image) {
-        state = ComputeShadow::ImageState{final.state.layout, final.state.aspects};
+    auto state = attachment;
+    if (shadow) {
+      if (const auto found = shadow->image_states.find(image.handle); found != shadow->image_states.end()) {
+        state = found->second;
+      } else if (index == 1 && input->Format == VK_FORMAT_D24_UNORM_S8_UINT) {
+        const auto& final = shadow->native_depth_pass.ended;
+        if (final.image == input->Image) state = ComputeShadow::ImageState{final.state.layout, final.state.aspects};
       }
     }
     if (state && (state->ownership_transfer || state->layout == VK_IMAGE_LAYOUT_UNDEFINED

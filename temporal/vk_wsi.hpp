@@ -260,6 +260,7 @@ struct GuideSubmitProof {
   std::atomic_uint64_t latest{0};
   std::atomic_bool recording_ended{false};
   std::atomic_uint32_t original_submissions{0};
+  bool attachment_depth = false;
 };
 struct GuideSubmissions {
   std::shared_mutex mutex;
@@ -304,7 +305,12 @@ struct GuideSubmissions {
       for (const auto& candidate : entry->second) {
         if (const auto proof = candidate.proof.lock()) {
           if (candidate.original) proof->original_submissions.fetch_add(1, std::memory_order_release);
-          if (queue != proof->expected) continue;
+          if (queue != proof->expected) {
+            // Replaying the attachment copy overwrites its buffer. The
+            // previous queue receipt no longer describes those contents.
+            if (proof->attachment_depth) proof->latest.store(0, std::memory_order_release);
+            continue;
+          }
           proof->latest.store(sequence.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_release);
         }
       }
