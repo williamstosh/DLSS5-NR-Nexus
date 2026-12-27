@@ -46537,19 +46537,23 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
   if (swapchain != nullptr) {
     RuntimeLock lock(runtime_mutex);
     InvalidateOrdinaryPresentAttemptsLocked(reinterpret_cast<uintptr_t>(swapchain));
-    // An auto-selected external owner may never have registered a Nexus presenter.
-    const bool automatic = fg::input::route.Automatic();
-    if (automatic) fg::input::route.Detach(static_cast<uintptr_t>(swapchain->get_native()), resize);
-    if (auto stream = present_streams.find(swapchain); stream != present_streams.end()) {
-      const auto frontend = stream->second.temporal_registered_frontend;
-      if (frontend && (automatic || fg::input::route.Selected() != fg::input::Source::NEXUS)) {
-        if (!automatic) fg::input::route.Detach(frontend, resize);
-        if (native_fg_input::batch.lease.frontend == frontend) native_fg_input::batch = {};
-        stream->second.native_input = {};
+    const auto stream = present_streams.find(swapchain);
+    if (fg::input::route.Automatic() || fg::input::route.Selected() != fg::input::Source::NEXUS) {
+      // The factory can attach a manual input and receive SDK tags before
+      // the first Present. An external Auto owner may never register here.
+      const auto registered = stream != present_streams.end() ? stream->second.temporal_registered_frontend : 0;
+      const auto frontend = registered ? registered : static_cast<uintptr_t>(swapchain->get_native());
+      fg::input::route.Detach(frontend, resize);
+      const bool owns_batch = frontend && native_fg_input::batch.lease.frontend == frontend;
+      if (owns_batch) native_fg_input::batch = {};
+      if (registered) stream->second.native_input = {};
+      if (owns_batch || registered) {
         for (auto& pool : native_fg_input::pools) {
           std::erase_if(pool, [](const auto& item) { return item.use_count() == 1 && item->Reusable(); });
         }
       }
+    }
+    if (stream != present_streams.end()) {
       if (!resize && stream->second.standalone_depth11 != nullptr) {
         stream->second.standalone_depth11->Retire(depth_section && depth_section->OwnsSection() ? bridge.context_native : nullptr);
       }

@@ -5847,6 +5847,51 @@ struct PresentRingFaceProbe final : reshade::api::swapchain {
   }
   reshade::api::color_space get_color_space() const override { return reshade::api::color_space::srgb; }
 };
+
+void CheckManualInputDestruction(Gpu& gpu) {
+  namespace input = renodx::addons::dlss5::fg::input;
+  auto& route = input::route;
+  auto& batch = native::native_fg_input::batch;
+  const auto previous = route.Requested();
+  const auto first_chain = gpu.Swapchain();
+  const auto next_chain = gpu.Swapchain();
+  PresentRingFaceProbe first(&gpu, nullptr, first_chain.Get(), PresentRingFaceProbe::Mode::NATIVE_ROUTE);
+  PresentRingFaceProbe next(&gpu, nullptr, next_chain.Get(), PresentRingFaceProbe::Mode::NATIVE_ROUTE);
+  constexpr auto source = input::Source::FSR_FG;
+  constexpr uintptr_t window = 0xF701, context = 0xF702;
+  route.Configure(source);
+  route.Attach(first.get_native(), window);
+  const auto original = route.Begin(source, context, window);
+  route.Complete(original, true, true);
+  batch.For(original, 1);
+  Check(original && route.Current() == original && !native::present_streams.contains(&first),
+        "manual game input can be active before the first Present");
+  native::OnDestroySwapchain(&next, false);
+  Check(route.Current() == original && batch.lease == original && batch.frames.size() == 1,
+        "an unrelated swapchain cannot retire the input or its tags");
+  native::OnDestroySwapchain(&first, false);
+  Check(!route.Current() && !batch.lease && batch.frames.empty(),
+        "destroy before Present retires the manual input and its tags");
+
+  route.Attach(next.get_native(), window);
+  const auto replacement = route.Begin(source, context, window);
+  route.Complete(replacement, true, true);
+  route.Complete(original, false, true);
+  Check(replacement && replacement.frontend == next.get_native() && route.Current() == replacement,
+        "the replacement owns the same window despite a late SDK return");
+  auto& stream = native::present_streams[&next];
+  stream.temporal_registered_frontend = replacement.frontend;
+  stream.native_input.lease = replacement;
+  batch.For(replacement, 2);
+  native::OnDestroySwapchain(&next, true);
+  const auto resized = route.Current();
+  Check(resized.frontend == replacement.frontend && resized.generation == replacement.generation + 1
+            && !stream.native_input.lease && !batch.lease,
+        "resize invalidates old tags and advances the registered lease exactly once");
+  native::OnDestroySwapchain(&next, false);
+  Check(!route.Current(), "destroy after resize releases the registered lease");
+  route.Configure(previous);
+}
 }  // namespace
 
 void ResizeNativeTestOutput(Gpu& gpu, IDXGISwapChain3* output, ID3D12Resource* old_input) {
@@ -5920,6 +5965,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       Check(project_id_path != nullptr, "native FG ProjectID path");
     }
     Gpu gpu(native_ngx, native_ngx ? 960u : 8u, native_ngx ? 540u : 8u);
+    if (handoff_only && !ordinary_signal_loss_only) CheckManualInputDestruction(gpu);
     model_gpu = &gpu;
     ComPtr<ID3D12InfoQueue> info;
     if (debug != nullptr) Check(SUCCEEDED(gpu.device.As(&info)), "Present models debug queue");
