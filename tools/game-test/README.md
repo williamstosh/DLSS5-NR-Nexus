@@ -476,10 +476,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 仅在受保护的 Stray 或《女鬼桥》DEV 试验中使用。部署端在本轮独立 D 盘测试目录创建 `reshade-runtime/nr-nexus-dev-isolated-output`，使其与重定向的 ReShade.ini 同级，并在该副本的 `[NR.Nexus.Development]` 设置 `IsolateProfiles=1`。启动前封签计划原始字节的 SHA-256，核对实际执行的 DEV 版本、隔离目录归属和无链接；保护持续至游戏和采集进程退出。将 `ordinary_runtime_directory` 和 `profile_slot_scope` 交给 runner，后者包含 `plan_sha256`、`volume` 和 `file_id`，分别对应计划文件摘要及隔离目录的 `st_dev`、`st_ino`。缺少本轮 runner、配置或目录证据时停止。普通部署和游戏同级的旧隔离目录均不能授权本项写入。
 
 ```powershell
-$out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode read --profile-slots status switch:1 switch:2 switch:3 restore:1 --confirm-restore --samples static turn --output-root tmp/scene-feed/profiles
+$out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode read --sr-status --profile-slots status switch:1 switch:2 switch:3 restore:1 --confirm-restore --samples static turn --output-root tmp/scene-feed/profiles
 ```
 
-每个动作执行一次，保存完成后依次采集所选 `--samples`。`switch:1` 到 `switch:6` 可使用已填充槽，`restore:1` 到 `restore:3` 还需明确 `--confirm-restore`。未修改的官方槽只记 `unchanged`。不能与设置切换、进档启用 NR、性能或 SR 专项采集混用。`scene-feed.json` 的 `profile_steps` 记录每步的起止 QPC、原始状态、变更回执和保存读回；每个样本的 `profile_step` 从 1 起算，关联 `profile`、`configuration` 及 `before`、`after` 实际观测。版本不符、失焦、取消或超时不继续操作。保留隔离末态供重启核对，测试结束后的文件恢复由部署端负责，不向玩家目录复制。
+每个动作执行一次，保存完成后依次采集所选 `--samples`。`switch:1` 到 `switch:6` 可使用已填充槽，`restore:1` 到 `restore:3` 还需明确 `--confirm-restore`。未修改的官方槽只记 `unchanged`。可加只读的 `--sr-status` 核对同一实例的调用增量、尺寸与模型回报。不能与设置切换、进档启用 NR 或性能采集混用。`scene-feed.json` 的 `profile_steps` 记录每步的起止 QPC、原始状态、变更回执和保存读回；每个样本的 `profile_step` 从 1 起算，关联 `profile`、`configuration` 及 `before`、`after` 实际观测。配置回执同时保留基础帧计数、Streamline 与输出帧率，缺失时记为未知。Windows 虚拟环境按 runner 验证的启动器父子关系核对采集进程。版本不符、失焦、取消或超时不继续操作。保留隔离末态供重启核对，测试结束后的文件恢复由部署端负责，不向玩家目录复制。
 
 #### 同一游戏实例的超分回执
 
@@ -527,6 +527,7 @@ Pass completed protected trial roots in argument order. This command reads only 
 
 - `stages` 分别摘录进程内 Render、Upscaled、Present 的 NR 接受次数，只有 `last.guides_accepted=true` 才列该次引导来源。阶段序号和输出序号各自独立。
 - `outputs` 按唯一 generation 和 epoch 匹配，分别列 NR、SR、FG 消费。`no_demand` 表示两端均无需求且无增量。`not_observed` 表示未观察到增量。`busy`、`stale`、`unavailable`、序号异常或代次变化不能当作本窗消费。`last` 只描述末次回执，来源可能在窗口内变化。
+- 在受保护的多槽位采集中，`profile` 标明动作、活动槽号和保存版本。只统计该操作完成后且下次切换前的样本。顺序、进程、隔离目录或槽位版本不一致时拒绝对应试验。
 - `sr_feature` 单列统一 SR 的实际 API、接入方式、已确认的输入输出尺寸与成功次数。游戏 FSR 等入口可能有成功调用但没有 Scene Feed SR 消费。功能重建、算法或入口变化时不跨代归因。配置请求、输出可用性和实际消费分别核实。
 
 ### Scene Feed 的 K、M 与游戏 TAA 对照

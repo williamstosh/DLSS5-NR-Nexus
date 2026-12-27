@@ -457,8 +457,15 @@ def consumption(roots):
                     and raw['game'] == target['game'] == inputs['game']
                     and raw['scene'] == target['steam_scene'] == inputs['scene']
                     and target['module_sha256'] == inputs['expected'], 'changed capture')
-            if raw['plan']['options'].get('measure'):
-                require(raw['plan']['options']['sampler_sha256'] == one_file(inputs['scripts'], 'scene_feed_performance.py'),
+            options = raw['plan']['options']
+            if 'profile_slots' in options:
+                scope = target['profile_slot_scope']
+                final = read(root / 'slot-verified.json')
+                require(scope['plan_sha256'] == one_file(inputs['scripts'], path.name)
+                        and all(scope[k] == final[k] for k in ('plan_sha256', 'volume', 'file_id')),
+                        'changed Profile Slot scope')
+            if options.get('measure') or ('profile_slots' in options and options.get('sr_status')):
+                require(options['sampler_sha256'] == one_file(inputs['scripts'], 'scene_feed_performance.py'),
                         'changed measurement helper')
             trials.append(dict(index=index, **extract(raw)))
         except (KeyError, TypeError, AttributeError, IndexError, OSError, ValueError, ArithmeticError):

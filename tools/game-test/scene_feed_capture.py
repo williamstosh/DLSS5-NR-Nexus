@@ -42,7 +42,13 @@ def validate_plan(mode, samples, options):
             if keys != {'frames'}:
                 raise ValueError('Replay requires frames and takes no other recorder options')
             integer(options['frames'], 'frames', 24, 48)
-        elif keys == {'profile_slots', 'confirm_restore'} and 'enable_nr_after_entry' not in options:
+        elif {'profile_slots', 'confirm_restore'} <= keys:
+            extra = keys - {'profile_slots', 'confirm_restore'}
+            if 'enable_nr_after_entry' in options or (extra and extra != {'sr_status', 'sampler_sha256'}):
+                raise ValueError('Only the read-only SR sample can accompany Profile Slot actions')
+            if extra and (options['sr_status'] is not True
+                          or options['sampler_sha256'] != runner.sha(Path(__file__).with_name('scene_feed_performance.py'))):
+                raise ValueError('Invalid SR sample or changed helper. Prepare a new plan')
             actions = options['profile_slots']
             if (not isinstance(actions, list) or not actions
                     or any(not isinstance(a, str) or not re.fullmatch(r'status|switch:[1-6]|restore:[1-3]', a)
@@ -69,8 +75,8 @@ def prepare(argv):
     read_action = parser.add_mutually_exclusive_group()
     read_action.add_argument('--measure', action='store_true', help='Measure protected read stages with one bounded ETL')
     read_action.add_argument('--sr-status', action='store_true', help='Read SR instance counters and driver reports without an ETL')
-    read_action.add_argument('--profile-slots', nargs='+', metavar='ACTION',
-                             help='Observe status, switch:1..6 or restore:1..3 before each group of read samples')
+    parser.add_argument('--profile-slots', nargs='+', metavar='ACTION',
+                        help='Observe status, switch:1..6 or restore:1..3 before each group of read samples')
     parser.add_argument('--confirm-restore', action='store_true', help='Confirm isolated official Slot restores')
     read_action.add_argument('--toggle', choices=tuple(TOGGLE_KEYS),
                              help='Change and restore Scene Feed (taa alias), unified SR, or DEV motion source')
@@ -88,8 +94,8 @@ def prepare(argv):
         options['measure' if args.measure else 'sr_status'] = True
         options['sampler_sha256'] = runner.sha(Path(__file__).with_name('scene_feed_performance.py'))
     if args.profile_slots or args.confirm_restore:
-        if not args.profile_slots or args.mode != 'read' or args.enable_nr_after_entry:
-            parser.error('Profile actions require --mode read --profile-slots without --enable-nr-after-entry')
+        if not args.profile_slots or args.mode != 'read' or args.enable_nr_after_entry or args.toggle or args.measure:
+            parser.error('Profile actions require --mode read --profile-slots and accept only optional --sr-status')
         options.update(profile_slots=args.profile_slots, confirm_restore=args.confirm_restore)
     if args.toggle:
         if args.mode != 'read':
@@ -134,7 +140,8 @@ def load_plan(run, game):
     if folder.name != 'plan-' + hashlib.sha256(data).hexdigest()[:16]:
         raise ValueError('Expected the original Scene Feed plan for this run')
     plan = validate_plan(**json.loads(data))
-    if game == 'witcher3' and plan['mode'] == 'read' and plan['options'].get('sr_status'):
+    if (game == 'witcher3' and plan['mode'] == 'read' and plan['options'].get('sr_status')
+            and 'profile_slots' not in plan['options']):
         return plan
     if (game not in ('stray', 'bridge-curse-dx11', 'bridge-curse-dx12')
             or (plan['mode'] != 'read' and (game == 'bridge-curse-dx12') != (plan['mode'] == 'replay'))):
@@ -557,7 +564,9 @@ def capture(run):
                 live = client.status(deadline=min(stop, time.monotonic() + client.timeout))
                 if not live['ok'] or live['state'].get('available') is False:
                     raise RuntimeError('Profile Slot configuration unavailable during observation')
-                sample['configuration'] = {k: live['state'].get(k) for k in ('settings', 'plan', 'configuration_generation')}
+                sample['configuration'] = {k: live['state'].get(k) for k in (
+                    'settings', 'plan', 'configuration_generation', 'presents', 'successful_source_frames',
+                    'independent_fg', 'nvidia_vfg', 'streamline', 'output_framerate')}
                 latest = sample['profile'] = read_profile(client, check, stop)
                 if any(latest[k] != step['after'][k] for k in ('active', 'serial', 'revision', 'modified')):
                     raise RuntimeError('Profile Slot changed during scene observation')

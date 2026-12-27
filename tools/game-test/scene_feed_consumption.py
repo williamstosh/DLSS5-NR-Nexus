@@ -178,19 +178,50 @@ def read_clocks(raw):
     return spans
 
 
+def slot_read(sample, step, ordinal, action, previous_end, first):
+    # Compare the saved association, not volatile capabilities or player settings.
+    state, saved = sample['profile'], step['after']
+    start = step['end_qpc'] if first else previous_end
+    if (step['action'] != action or not re.fullmatch(r'status|switch:[1-6]|restore:[1-3]', action)
+            or not positive(sample['profile_step']) or sample['profile_step'] != ordinal
+            or not all(map(positive, (step['begin_qpc'], step['end_qpc'], sample['begin_qpc'], sample['end_qpc'])))
+            or first and not previous_end < step['begin_qpc'] <= step['end_qpc']
+            or not start <= sample['begin_qpc'] < sample['end_qpc']):
+        raise ValueError('invalid Profile Slot interval')
+    for row in (state, saved):
+        slot = row['active']
+        if (row['isolated'] is not True or row['loaded'] is not True or row['dirty'] is not False
+                or row['pending'] is not False or row['save_failed'] is not False
+                or not number(row['serial']) or not number(row['revision'])
+                or slot is not None and not (positive(slot) and slot <= 6)):
+            raise ValueError('invalid Profile Slot state')
+    if (any(state[k] != saved[k] for k in ('active', 'serial', 'revision', 'modified'))
+            or action.startswith('switch:') and (state['active'] != int(action[-1]) or state['saved'] is not True)):
+        raise ValueError('Profile Slot changed')
+    return dict(step=ordinal, action=action, slot=state['active'], revision=state['revision'])
+
+
 def extract(raw):
     plan = raw['plan']
     samples = raw['samples']
     hz = raw['qpc_frequency']
+    actions = plan['options'].get('profile_slots')
+    if actions is not None:
+        if (not isinstance(actions, list) or not actions or plan['mode'] != 'read'
+                or len(actions) != len(raw['profile_steps'])
+                or plan['options'].keys() - {'profile_slots', 'confirm_restore', 'sr_status', 'sampler_sha256'}):
+            raise ValueError('invalid Profile Slot plan')
     if (raw.get('complete') is not True or not positive(hz) or plan['mode'] not in ('read', 'dx11')
-            or not samples or len(samples) != len(plan['samples'])):
+            or not samples or len(samples) != len(plan['samples']) * (len(actions) if actions else 1)):
         raise ValueError('incomplete samples')
     measured = plan['options'].get('measure')
     toggle = 'toggle' in plan['options']
     clocks = read_clocks(raw) if not measured and not toggle else []
     windows = []
     version = None
-    for i, (sample, motion) in enumerate(zip(samples, plan['samples'])):
+    for i, sample in enumerate(samples):
+        group, offset = divmod(i, len(plan['samples']))
+        motion = plan['samples'][offset]
         if (sample.get('complete') is not True or motion not in ('static', 'turn')
                 or sample['name'] != f'{i + 1:02}-{motion}'):
             raise ValueError('sample mismatch')
@@ -222,6 +253,11 @@ def extract(raw):
                 if not all(map(positive, lo + hi)) or not lo[0] <= lo[1] < hi[0] <= hi[1]:
                     raise ValueError('invalid read order')
                 bounds = lo[0], lo[1], hi[1], hz
+            if actions:
+                slot = slot_read(sample, raw['profile_steps'][group], group + 1, actions[group],
+                                 samples[i - 1]['end_qpc'] if i else 0, offset == 0)
+                if not spans or not sample['begin_qpc'] <= lo[0] < hi[1] <= sample['end_qpc']:
+                    raise ValueError('unbound Profile Slot sample')
             a, b = sample[left], sample[right]
             requested = 'unknown'
             if all(isinstance(edge.get('requested'), dict) for edge in (a, b)):
@@ -230,4 +266,6 @@ def extract(raw):
             windows.append(dict(sample=sample['name'], edges=[left, right], controls=requested,
                                 stages={name: stage(a, b, name, bounds) for name in ('Render', 'Upscaled', 'Present')},
                                 outputs=outputs(a, b, bounds), sr_feature=feature(sample, left, right)))
+            if actions:
+                windows[-1]['profile'] = slot
     return dict(version=version, windows=windows)

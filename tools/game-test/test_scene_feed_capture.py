@@ -158,6 +158,9 @@ class SceneFeedTests(unittest.TestCase):
                 reply['state']['settings']['NeuralUplift'] = False
             return json.dumps(reply).encode()
         if request['op'] == 'status':
+            if hasattr(self, 'profile'):
+                reply['state'].update(presents=121, successful_source_frames=61,
+                                      independent_fg={'fresh': False}, streamline=None, output_framerate={'available': False})
             return json.dumps(reply).encode()
         if request['op'] == 'sr_output_marker':
             self.assertEqual(request['action'], 'status')
@@ -617,6 +620,21 @@ class SceneFeedTests(unittest.TestCase):
             self.assertIn('settings', sample['configuration'])
         self.assertEqual([r['slot'] for r in self.requests if 'slot' in r], [1, 6, 1, 1, 2])
         self.assertFalse(any(r['op'] == 'set' for r in self.requests))
+
+    def test_slot_accompanies_read_only_sr_without_inventing_output(self):
+        self.start(mode='read', profile_slots=['switch:1'], sr_status=True)
+        sample, = self.run_capture()['samples']
+        config = sample['configuration']
+        self.assertEqual((config['presents'], config['successful_source_frames']), (121, 61))
+        self.assertFalse(config['independent_fg']['fresh'])
+        self.assertIsNone(config['streamline'])
+        self.assertFalse(config['output_framerate']['available'])
+        self.assertEqual(sample['profile']['active'], 1)
+        self.assertEqual(sample['before_dlss']['sr']['token'], sample['after_dlss']['sr']['token'])
+        self.assertGreater(sample['after_dlss']['sr']['successes'], sample['before_dlss']['sr']['successes'])
+        with self.assertRaisesRegex(ValueError, 'changed helper'):
+            capture.validate_plan('read', ['static'], dict(profile_slots=['status'], confirm_restore=False,
+                                                          sr_status=True, sampler_sha256='0' * 64))
 
     def test_profile_steps_bind_the_runner_child_through_a_venv_redirector(self):
         self.start(mode='read', profile_slots=['switch:1'])

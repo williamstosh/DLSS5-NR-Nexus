@@ -142,6 +142,34 @@ class ConsumptionTests(unittest.TestCase):
         self.raw['commands'][-1]['id'] = 'different'
         self.assertEqual(self.window()['outputs'][0]['status'], 'missing_clock')
 
+    def test_multi_slot_reads_repeat_the_sequence_without_crossing_a_switch(self):
+        self.raw['plan'].update(samples=['static', 'turn'], options=dict(
+            profile_slots=['status', 'switch:1'], confirm_restore=False))
+        self.raw.update(profile_steps=[], samples=[], commands=[])
+        for i, action in enumerate(self.raw['plan']['options']['profile_slots']):
+            state = dict(active=2 - i, revision=2 + i, serial=i, modified=[False] * 3, saved=True, loaded=True,
+                         isolated=True, dirty=False, pending=False, save_failed=False, private='secret')
+            self.raw['profile_steps'].append(dict(action=action, after=state, begin_qpc=80*i+1, end_qpc=80*i+2))
+            for n, motion in enumerate(('static', 'turn')):
+                index = i*2 + n
+                t = index*40
+                sample = deepcopy(self.sample)
+                for side, tick in [('before', t+10), ('after', t+31)]:
+                    del sample[side + '_dlss']
+                    self.raw['commands'].extend([dict(kind='dev_control_request', qpc=tick,
+                        request=dict(op='scene_feed', action='read', id=str(tick))),
+                        dict(kind='dev_control_receipt', qpc=tick+1, id=str(tick), ok=True)])
+                sample.update(name=f'{index + 1:02}-{motion}', profile=state.copy(), profile_step=i+1,
+                              begin_qpc=t+3, end_qpc=t+39)
+                self.raw['samples'].append(sample)
+        windows = extract(self.raw)['windows']
+        self.assertEqual([row['profile']['slot'] for row in windows], [2, 2, 1, 1])
+        self.assertNotIn('secret', json.dumps(windows))
+        for bad in (dict(profile_step=1), dict(begin_qpc=1), dict(profile=dict(state, revision=4)),
+                    dict(profile=dict(state, isolated=False)), dict(end_qpc=121)):
+            with self.subTest(bad=bad), patch.dict(self.raw['samples'][3], bad), self.assertRaises(ValueError):
+                extract(self.raw)
+
     def test_mismatched_boundaries_or_protection_do_not_pass(self):
         self.sample['end'] = 32
         with self.assertRaises(ValueError):
