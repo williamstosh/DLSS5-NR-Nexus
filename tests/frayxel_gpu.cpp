@@ -892,7 +892,9 @@ void HudProtection(Runtime& rt, Gpu& gpu, const wchar_t* dll, const wchar_t* sto
   Runtime stock(stock_path);
   FxRtCaps caps{sizeof(caps)};
   rt.Expect(rt.api.getCaps(gpu.queue.Get(), &caps), FXRT_OK, "HUD protection capability");
-  Check(rt.hud && (caps.flags & FXRT_CAP_NEXUS_HUD_PROTECTION) != 0, "HUD protection extension");
+  // The legacy Nexus 0.8.3 extension predates the upstream use of bit 12.
+  const uint32_t hud_cap = (rt.version == 0x00080003u ? (1u << 12) : FXRT_CAP_NEXUS_HUD_PROTECTION);
+  Check(rt.hud && (caps.flags & hud_cap) != 0, "HUD protection extension");
   unsigned phases = 0, different = 0;
   for (const auto encoding : {Encoding::SDR, Encoding::PQ, Encoding::SCRGB}) {
     Stream switched(rt, gpu, 512, 256, encoding, FXRT_STANDARD, true);
