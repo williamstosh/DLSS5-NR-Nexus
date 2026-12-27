@@ -2801,7 +2801,7 @@ int main() {
     };
     const auto find = [&](const std::string& label) {
       for (const auto& [id, item] : items) {
-        if (item.label == label || item.label.starts_with(label + "\n") || item.label.starts_with(label + " (") || item.label.ends_with("###" + label)) {
+        if (item.label == label || item.label.starts_with(label + "\n") || item.label.starts_with(label + " (") || item.label.starts_with(label + "###") || item.label.ends_with("###" + label)) {
           return item;
         }
       }

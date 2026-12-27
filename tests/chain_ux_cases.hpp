@@ -151,7 +151,8 @@ void RunChainUxCases(const Check& check) {
         for (const auto* label : future_pages) {
           longest = (std::max)(longest, ImGui::CalcTextSize(ui::Tr(label)).x);
         }
-        const bool wrapped = longest + ImGui::GetStyle().FramePadding.x * 2.f > full_width;
+        const bool wrapped = longest + ImGui::GetFontSize() * 1.21f
+            + ImGui::GetStyle().FramePadding.x * 2.f > full_width;
         const int columns = (wrapped ? 3 : 6);
         const float cell = (item_width - 2.f * (columns - 1)) / columns;
         check(ui::NavigationTabs("##navigation", future_pages, 6, 0) == -1,
@@ -163,8 +164,8 @@ void RunChainUxCases(const Check& check) {
         check(std::abs(hi.x - lo.x - cell) <= 1.f && (wrapped ? lo.y > start.y : std::abs(lo.y - start.y) <= 1.f),
               "primary pages appear in one row or two equal-width rows, never a collapsed dropdown");
         ImGui::PushID("##navigation");
-        check(ImGui::GetItemID() == ImGui::GetID(ui::Tr(future_pages[5])),
-              "wrapped tabs retain individual keyboard and mouse item identities");
+        check(ImGui::GetItemID() == ImGui::GetID("###Diagnostics"),
+              "wrapped tabs retain stable locale-independent item identities");
         ImGui::PopID();
         ImGui::End();
         ImGui::Render();

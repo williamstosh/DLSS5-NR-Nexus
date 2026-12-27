@@ -976,9 +976,19 @@ inline bool SectionCaption(const char* caption, const char* reset_label, bool mo
         ToU32(CurrentTheme().bg_card), tokens::kRadiusSmall);
     ImGui::SetCursorScreenPos(ImVec2(at.x + padding, at.y + padding));
   }
-  const bool words = !modified || ImGui::CalcTextSize(title).x + ImGui::CalcTextSize(reset_label).x + ImGui::GetFontSize() <= width;
+  const float mark_width = ImGui::GetFontSize() * .75f;
+  const bool words = !modified || ImGui::CalcTextSize(title).x + ImGui::CalcTextSize(reset_label).x
+      + ImGui::GetFontSize() + mark_width <= width;
   const char* shown_reset = (words ? reset_label : icons::kUndo);
-  const float title_width = width - (modified ? ImGui::CalcTextSize(shown_reset).x + ImGui::GetFontSize() : 0.f);
+  const float title_width = width - mark_width - (modified ? ImGui::CalcTextSize(shown_reset).x + ImGui::GetFontSize() : 0.f);
+  const ImVec2 mark = ImGui::GetCursorScreenPos();
+  const float font = ImGui::GetFontSize();
+  ImGui::GetWindowDrawList()->AddQuadFilled(
+      ImVec2(mark.x + font * .04f, mark.y + font * .87f),
+      ImVec2(mark.x + font * .23f, mark.y + font * .87f),
+      ImVec2(mark.x + font * .59f, mark.y + font * .13f),
+      ImVec2(mark.x + font * .40f, mark.y + font * .13f), ToU32(CurrentTheme().accent));
+  ImGui::SetCursorScreenPos(ImVec2(mark.x + mark_width, mark.y));
   bool clicked = false;
   {
     StyleScope caption_text;
@@ -1162,7 +1172,8 @@ inline int Segmented(const char* id, const char* const* english, int count,
   return clicked;
 }
 
-// Primary pages must remain directly accessible even when the panel is narrow.
+// Primary pages always keep six full names and an icon in the same visual row.
+// The actual font metrics decide when to reflow, not the game or language ID.
 inline int NavigationTabs(const char* id, const char* const* english, int count, int current) {
   constexpr int kMaxTabs = 8;
   constexpr float kGap = 2.f;
@@ -1174,13 +1185,17 @@ inline int NavigationTabs(const char* id, const char* const* english, int count,
     widest = (std::max)(widest, ImGui::CalcTextSize(labels[index], nullptr, false).x);
   }
   const float available = ImGui::CalcItemWidth();
+  const float font = ImGui::GetFontSize();
   const ImVec2 padding = ImGui::GetStyle().FramePadding;
+  const float icon_size = font * .88f;
+  const float icon_gap = font * .33f;
+  const float leading = icon_size + icon_gap;
   const auto width_for = [&](int columns) {
     return (std::max)(1.f, (available - kGap * static_cast<float>(columns - 1)) / static_cast<float>(columns));
   };
-  const int columns = (widest + padding.x * 2.f <= width_for(count) ? count : (count + 1) / 2);
+  const int columns = (widest + leading + padding.x * 2.f <= width_for(count) ? count : (count + 1) / 2);
   const float width = width_for(columns);
-  const float wrap_width = (std::max)(1.f, width - padding.x * 2.f);
+  const float wrap_width = (std::max)(1.f, width - leading - padding.x * 2.f);
   std::array<ImVec2, kMaxTabs> sizes{};
   float row_height = ImGui::GetFrameHeight();
   for (int index = 0; index < count; ++index) {
@@ -1196,24 +1211,91 @@ inline int NavigationTabs(const char* id, const char* const* english, int count,
     if (index % columns != 0) ImGui::SameLine();
     StyleScope selected;
     if (index == current) {
-      selected.Color(ImGuiCol_Button, CurrentTheme().accent)
-          .Color(ImGuiCol_ButtonHovered, CurrentTheme().accent_hover)
-          .Color(ImGuiCol_ButtonActive, CurrentTheme().accent_active)
-          .Color(ImGuiCol_Text, CurrentTheme().on_accent);
+      selected.Color(ImGuiCol_Button, CurrentTheme().node_selected)
+          .Color(ImGuiCol_ButtonHovered, CurrentTheme().bg_control_active)
+          .Color(ImGuiCol_ButtonActive, CurrentTheme().node_selected)
+          .Color(ImGuiCol_Border, CurrentTheme().accent)
+          .Var(ImGuiStyleVar_FrameBorderSize, 1.f);
     }
     {
       StyleScope hidden;
       hidden.Color(ImGuiCol_Text, ImVec4(0.f, 0.f, 0.f, 0.f));
-      // The translated visible label retains the existing ImGui item identity.
-      if (ImGui::Button(labels[index], ImVec2(width, row_height))) clicked = index;
+      // Full display names are separate from stable English item identity, so
+      // a language change cannot move keyboard focus to an unrelated tab.
+      char button_id[256];
+      const int length = std::snprintf(button_id, sizeof(button_id), "%s###%s", labels[index], english[index]);
+      if (length < 0 || length >= static_cast<int>(sizeof(button_id))) {
+        std::snprintf(button_id, sizeof(button_id), "###%s", english[index]);
+      }
+      if (ImGui::Button(button_id, ImVec2(width, row_height))) clicked = index;
     }
     const auto begin = ImGui::GetItemRectMin();
-    auto* draw = ImGui::GetWindowDrawList();
     const auto end = ImGui::GetItemRectMax();
+    if (!ImGui::IsItemVisible()) continue;
+    auto* draw = ImGui::GetWindowDrawList();
     draw->PushClipRect(begin, end, true);
-    draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
-                  ImVec2(begin.x + (width - sizes[index].x) * .5f,
-                         begin.y + (row_height - sizes[index].y) * .5f),
+    const float x = begin.x + (width - sizes[index].x - leading) * .5f;
+    const float center_y = begin.y + row_height * .5f;
+    const ImVec2 origin(x, center_y - icon_size * .5f);
+    const auto point = [&](float px, float py) {
+      return ImVec2(origin.x + px * icon_size, origin.y + py * icon_size);
+    };
+    const ImU32 ink = ToU32(index == current ? CurrentTheme().accent : CurrentTheme().text_primary);
+    const float stroke = (std::max)(1.f, icon_size * .085f);
+    const auto line = [&](float ax, float ay, float bx, float by) {
+      draw->AddLine(point(ax, ay), point(bx, by), ink, stroke);
+    };
+    // Draw the six compact outline symbols with primitives already exported by
+    // official ReShade; the host's font and locale need no new glyph atlas.
+    switch (menu_navigation::PageAt(index)) {
+      case menu_navigation::Page::OVERVIEW:
+        line(.07f, .47f, .5f, .08f); line(.5f, .08f, .93f, .47f);
+        line(.19f, .38f, .19f, .9f); line(.81f, .38f, .81f, .9f);
+        line(.19f, .9f, .42f, .9f); line(.59f, .9f, .81f, .9f);
+        line(.42f, .9f, .42f, .59f); line(.42f, .59f, .59f, .59f); line(.59f, .59f, .59f, .9f);
+        break;
+      case menu_navigation::Page::NEURAL_RENDERING: {
+        const ImVec2 top[]{point(.5f,.1f), point(.94f,.34f), point(.5f,.58f), point(.06f,.34f)};
+        draw->AddPolyline(top, 4, ink, ImDrawFlags_Closed, stroke);
+        const ImVec2 bottom[]{point(.06f,.57f), point(.5f,.82f), point(.94f,.57f)};
+        draw->AddPolyline(bottom, 3, ink, ImDrawFlags_None, stroke);
+        break;
+      }
+      case menu_navigation::Page::UPSCALING:
+        line(.85f, .54f, .85f, .88f); line(.85f, .88f, .11f, .88f);
+        line(.11f, .88f, .11f, .14f); line(.11f, .14f, .45f, .14f);
+        line(.39f, .61f, .89f, .11f); line(.55f, .11f, .89f, .11f); line(.89f, .11f, .89f, .45f);
+        break;
+      case menu_navigation::Page::FRAME_GENERATION: {
+        const ImVec2 first[]{point(.08f,.14f), point(.47f,.5f), point(.08f,.86f)};
+        const ImVec2 second[]{point(.52f,.14f), point(.91f,.5f), point(.52f,.86f)};
+        draw->AddPolyline(first, 3, ink, ImDrawFlags_Closed, stroke);
+        draw->AddPolyline(second, 3, ink, ImDrawFlags_Closed, stroke);
+        break;
+      }
+      case menu_navigation::Page::GENERAL: {
+        draw->AddCircle(point(.5f,.5f), icon_size * .33f, ink, 16, stroke);
+        draw->AddCircle(point(.5f,.5f), icon_size * .12f, ink, 12, stroke);
+        for (int tooth = 0; tooth < 8; ++tooth) {
+          const float angle = static_cast<float>(tooth) * 0.78539816f;
+          const float dx = std::cos(angle), dy = std::sin(angle);
+          line(.5f+dx*.32f, .5f+dy*.32f, .5f+dx*.46f, .5f+dy*.46f);
+        }
+        break;
+      }
+      case menu_navigation::Page::DIAGNOSTICS: {
+        const ImVec2 pulse[]{point(.03f,.53f), point(.23f,.53f), point(.36f,.1f),
+                            point(.56f,.9f), point(.69f,.53f), point(.97f,.53f)};
+        draw->AddPolyline(pulse, 6, ink, ImDrawFlags_None, stroke);
+        break;
+      }
+    }
+    if (index == current) {
+      draw->AddLine(ImVec2(begin.x + padding.x, end.y - 2.f),
+                    ImVec2(end.x - padding.x, end.y - 2.f), ToU32(CurrentTheme().accent), 2.f);
+    }
+    draw->AddText(ImGui::GetFont(), font,
+                  ImVec2(x + leading, center_y - sizes[index].y * .5f),
                   ImGui::GetColorU32(ImGuiCol_Text), labels[index], nullptr, wrap_width);
     draw->PopClipRect();
   }
