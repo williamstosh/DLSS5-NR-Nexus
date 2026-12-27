@@ -34,6 +34,22 @@ Omit `-Suite` for all paired DX11 scene tests. With the current Release project 
 
 Each run uses a fresh output directory. Inspect `result.json`, `inputs.json`, compile logs and stdout there. Keep the source tree stable during paired runs. These checks cover synthetic inputs. Real games, native model execution and visual quality require separate evidence.
 
+### Optional Vulkan checks
+
+Both suites require Vulkan headers and run only when selected explicitly. The CPU fixture exits before loading Vulkan. It checks attachment selection after submission, depth direction, resource reuse and the pause after SDK depth arrives.
+
+```powershell
+./tools/run-tests.ps1 -Suite scene-vulkan-cpu -SoftwareOnly
+./tools/run-tests.ps1 -Suite scene-vulkan-estimator -TemporalCompanionPath ./build/Release/NR-Nexus/nexus-temporal.dll -ShaderIncludeDirectory ./build/dlss5.include
+```
+
+The estimator requires an NVIDIA GPU with Vulkan and D3D12 interop. Supply the companion and shaders from the same build. It reads the assets beside the DLL directly. `-SoftwareOnly` skips GPU execution.
+
+* `scene-feed` checks that switching between native motion and AMD optical flow preserves depth 0.75 across all 32,768 pixels, including with discovery off.
+* `mixed-native` checks both estimated motion with native depth and native motion with a fixed depth plane.
+
+These GPU checks use synthetic fields. The classic render-pass draw and import exercise is separate. Run `-Suite vulkan-control-mask -VulkanCase present-guide-return-failure` with the same companion and shader parameters and the matching `-BuildProject`.
+
 ## 简体中文
 
 在仓库根目录用 PowerShell 7 和[常规 Windows 工具链](../../README.md)执行下列命令。全部输入来自本地。[上游锁](../../third_party/mfg-unlocker/upstream.lock.json)记录来源版本、原始与本地哈希。CPU 编译选项来自[上游 CMake 项目](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/tests/scene_feed/CMakeLists.txt)。
@@ -59,3 +75,19 @@ python -I -B tools/scene-feed/vendor.py
 省略 `-Suite` 可执行全部 DX11 场景配对测试。当前 Release 工程和着色器生成头就绪后，运行 `./tests/run-scene-feed-dx11-tests.ps1 -IncludeConsumers` 可追加 DX11 Bridge 与 DX12 NR/FG 的 WARP 及模拟提供方消费验证。
 
 每次运行使用独立的新目录，可在其中查看 `result.json`、`inputs.json`、编译日志与标准输出。配对运行期间保持源码不变。上述测试使用合成输入，游戏实测、原生模型执行和视觉质量需分别验证。
+
+### 按需运行 Vulkan 测试
+
+两个套件都需要 Vulkan 头文件，仅在明确选用时运行。CPU 夹具在加载 Vulkan 前退出，验证提交后的附件选择、深度方向、资源复用和 SDK 提供深度后暂停观察的行为。
+
+```powershell
+./tools/run-tests.ps1 -Suite scene-vulkan-cpu -SoftwareOnly
+./tools/run-tests.ps1 -Suite scene-vulkan-estimator -TemporalCompanionPath ./build/Release/NR-Nexus/nexus-temporal.dll -ShaderIncludeDirectory ./build/dlss5.include
+```
+
+估算器需要支持 Vulkan 与 D3D12 互操作的 NVIDIA 显卡。请指定同一次构建的伴随 DLL 和着色器，夹具直接读取 DLL 同目录的资源。`-SoftwareOnly` 跳过 GPU 执行。
+
+* `scene-feed` 验证原生运动与 AMD 光流切换后，全部 32,768 个像素的深度仍为 0.75，覆盖关闭发现的情况。
+* `mixed-native` 分别验证估算运动搭配原生深度、原生运动搭配固定深度平面。
+
+这两项 GPU 验证使用合成输入。经典 RenderPass 的绘制与导入另用 `-Suite vulkan-control-mask -VulkanCase present-guide-return-failure`，沿用同一组 DLL、着色器参数，并指定相应的 `-BuildProject`。
