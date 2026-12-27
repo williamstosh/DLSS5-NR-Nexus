@@ -2001,7 +2001,7 @@ inline constexpr Translation kZhHans[] = {
      "控制 NR 模型生成的结构；“细节”在模型之后调整输出。开启角色遮罩和独立肤色时，发送给模型的结构值上限为 1。修改会重置 NR 历史。"},
     {"Character mask and Independent skin cap the sent structure at 1.00; the stored value is preserved.",
      "角色遮罩和独立肤色将结构发送值限制为 1.00；已保存的值保持不变。"},
-    {"Nexus selects motion and depth separately for each feature. Optical flow fills missing motion when needed.", "Nexus 为各项功能分别选择运动和深度来源，必要时用光流补足缺失的运动。"},
+    {"Nexus selects motion and depth separately for each feature. Optical flow fills missing motion when needed.", "按各项功能的需要，分别选择运动矢量和深度来源。缺少运动矢量时，用光流补足。"},
     {"Process the game image after upscaling. Scene data settings stay the same.", "在超分后处理游戏画面。场景数据设置保持不变。"},
     {"Process the game image before upscaling. Ray Reconstruction uses After SR.", "在超分前处理游戏画面。启用光线重建时使用「超分后」。"},
     {"Process the finished frame after post-processing and the HUD. Scene data settings stay the same.", "处理游戏完成后处理并绘制 HUD 后的最终画面。场景数据设置保持不变。"},
