@@ -23,6 +23,7 @@
 #include "fsr2_dx12.hpp"
 #include "fsr2_vk.hpp"
 #include "module_hooks.hpp"
+#include "provider_activity.hpp"
 #include "provider_resolution.hpp"
 #include "scene_dx11.hpp"
 
@@ -179,14 +180,33 @@ int32_t Dispatch(void* context, const void* description) {
   const auto forward = [&](const void* input) {
     hooks.Count(&ProviderCounters::forwarded);
     const auto status = original(context, input);
-    if (status == 0 && entry.native11) {
+    if (status != 0 || !entry.device) return status;
+    const auto observe = [&](auto frame, auto map) {
+      const auto notify = provider_activity::fallback<decltype(frame)>.load();
+      if (!notify || !entry.display.width || !entry.display.height) return;
+      const auto stride = entry.stride ? entry.stride : abi::Request::Identify(input);
+      if (!stride) return;
+      const abi::Request submitted{static_cast<const std::byte*>(input), stride};
+      if (map(submitted, abi::Parameters{}, entry.device, &frame, true)) {
+        notify(frame);
+      }
+    };
+    if (entry.dispatch11) {
       // All dispatch layouts start with the command handle. Compare it
       // without dereferencing an unrecognized or mismatched backend.
       const void* commands = nullptr;
       std::memcpy(&commands, input, sizeof(commands));
-      if (commands == entry.immediate11 || commands == entry.native11) {
+      if (entry.native11 && (commands == entry.immediate11 || commands == entry.native11)) {
         scene_dx11::ObserveUpstream(entry.native11, Source::FFX, upstream_output);
+        observe(Describe<FrameDx11>(entry, {}), dx11::MapFrame);
       }
+    } else if (entry.vulkan.dispatch) {
+      auto frame = Describe<FrameVk>(entry, {});
+      frame.physical_device = entry.vulkan.physical;
+      frame.get_device_proc_addr = entry.vulkan.proc;
+      observe(frame, vk::MapFrame);
+    } else {
+      observe(Describe<FrameDx12>(entry, {}), dx12::MapFrame);
     }
     return status;
   };
@@ -228,7 +248,7 @@ int32_t Dispatch(void* context, const void* description) {
   DispatchResult result = DispatchResult::BYPASS;
   if (requested) {
     const auto submit = [&](auto frame, auto map, auto evaluate) {
-      if (!abi::Valid(values, entry.maximum, entry.display) || !map(request, values, entry.device, &frame)) {
+      if (!abi::Valid(values, entry.maximum, entry.display) || !map(request, values, entry.device, &frame, false)) {
         hooks.Count(&ProviderCounters::invalid_input);
         return DispatchResult::BYPASS;
       }

@@ -936,7 +936,7 @@ void CheckInlineGuideSelection(Gpu& gpu, const NVSDK_NGX_Handle* owner,
   auto saved_observer = std::move(model_parameter_observer);
   const auto saved_legacy = native::present_guides.load();
   const auto saved_estimation = native::temporal_guide_estimation_enabled.exchange(true);
-  const auto saved_motion = native::scene_motion_policy.exchange(1);
+  const auto saved_motion = native::scene_motion_comparison.exchange(1);
   const bool saved_inspection = std::exchange(inspect_spatial_guides, true);
   Snapshot model_motion, model_depth;
   model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* block) {
@@ -990,14 +990,14 @@ void CheckInlineGuideSelection(Gpu& gpu, const NVSDK_NGX_Handle* owner,
   // changes motion alone, regardless of legacy NRPresentGuides values.
   run(owner, 1, 1, 0, game_z);
   run(owner, 2, 0, 0, game_z);
-  native::scene_motion_policy.store(0);
+  native::scene_motion_comparison.store(0);
   run(owner, 2, 1, game_mv, game_z);
   run(owner, 0, 0, game_mv, game_z);
   run(owner, 1, 0, game_mv, game_z);
   parameters.Set(NVSDK_NGX_Parameter_Depth, static_cast<ID3D12Resource*>(nullptr));
   run(owner, 1, 1, game_mv, plane);
   run(owner, 2, 0, game_mv, plane);
-  native::scene_motion_policy.store(1);
+  native::scene_motion_comparison.store(1);
   run(owner, 0, 1, 0, plane);
   const auto* unknown = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0x5D012});
   run(unknown, 2, -1);
@@ -1006,7 +1006,7 @@ void CheckInlineGuideSelection(Gpu& gpu, const NVSDK_NGX_Handle* owner,
   parameters.Set(NVSDK_NGX_Parameter_MotionVectors, static_cast<ID3D12Resource*>(nullptr));
   run(owner, 0, -1);
   parameters.Set(NVSDK_NGX_Parameter_MotionVectors, motion);
-  native::scene_motion_policy.store(saved_motion);
+  native::scene_motion_comparison.store(saved_motion);
   native::temporal_guide_estimation_enabled.store(saved_estimation);
   native::present_guides.store(saved_legacy);
   inspect_spatial_guides = saved_inspection;

@@ -760,16 +760,32 @@
     check(!initial_scene.contains("NRPresentGuides")
               && set("NRPresentGuides", 2u)["reason"] == "invalid_setting",
           "legacy NR fields cannot influence scene controls");
-    const Json scene_changes{{"NRSceneMotionPolicy", 1u}, {"NRTemporalGuideEstimation", true},
-                             {"NRNativeDlaa", 1u}, {"NRMotionEstimator", 0u}, {"NRSceneTAA", true}};
+    for (const auto* key : {"NRNativeDlaa", "NRSceneTAA", "NRSceneMotionPolicy", "NRTemporalGuideEstimation"}) {
+      check(!initial_scene.contains(key) && set(key, 1u)["reason"] == "invalid_setting",
+            "retired toggles do not affect delivery");
+    }
+    const auto compare = [](const Json& source) {
+      return control::SceneCapture({{"id", "scene-ab"}, {"action", "compare"}, {"source", source}});
+    };
+    check(initial_snapshot.at("comparison") == "auto" && !compare("other")["ok"] && !compare(1)["ok"],
+          "comparison defaults to automatic and rejects invalid sources");
+    for (const auto* source : {"estimated", "native", "auto"}) {
+      const auto reply = compare(source);
+      const auto scene = read_scene();
+      check(reply["ok"] && reply["scene_feed"]["comparison"] == source && scene.at("comparison") == source
+                && scene.at("requested") == initial_scene
+                && runtime::TemporalGuideEstimationEnabled() == (std::string_view(source) != "native")
+                && runtime::PreferEstimatedMotion() == (std::string_view(source) == "estimated"),
+            "DEV comparisons are process-only and never replace a requested setting");
+    }
+    const Json scene_changes{{"NRSceneFeed", false}, {"NRDLSSSRMode", 6u}, {"NRMotionEstimator", 0u}};
     for (const auto& [key, value] : scene_changes.items()) {
       const auto reply = set(key.c_str(), value);
       check(reply["ok"] && reply["state"]["settings"][key] == value && read_scene()["requested"][key] == value,
             "scene controls return per-key player settings independently of delivery");
     }
-    check(set("NRSceneMotionPolicy", 2u)["reason"] == "invalid_value"
-              && set("NRTemporalGuideEstimation", 1u)["reason"] == "invalid_value"
-              && set("NRSceneTAA", 1u)["reason"] == "invalid_value",
+    check(set("NRDLSSSRMode", 8u)["reason"] == "invalid_value"
+              && set("NRSceneFeed", 1u)["reason"] == "invalid_value",
           "scene controls reject unknown modes and non-boolean toggles");
     for (const auto& [key, value] : scene_changes.items()) {
       check(set(key.c_str(), initial_scene.at(key)).at("ok").get<bool>(), "scene control restoration");
@@ -797,7 +813,9 @@
               && settings["NRUnifiedDLSSSR"] == true
               && settings["NRDLSSSRPreset"] == 11u && settings["NRDLSSSRQuality"] == 7u
               && settings["NRDLSSSRGlobalRatio"] == 5000u && settings["NRDLSSSRUnifiedRatio"] == false
-              && settings.size() == runtime::kDlssSrSettings.size(),
+              && settings["NRSceneFeed"] == initial_scene.at("NRSceneFeed")
+              && settings["NRDLSSSRMode"] == initial_scene.at("NRDLSSSRMode")
+              && settings.size() == runtime::kDlssSrSettings.size() + 1,
           "the development channel reads saved compatibility settings in each receipt and the compact SR query");
     check(set("NRUnifiedDLSSSR", 1)["reason"] == "invalid_value"
               && set("NRDLSSSRPreset", 9u)["reason"] == "invalid_value"

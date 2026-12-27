@@ -54,7 +54,7 @@ inline const char* WriteFailureName(WriteFailure failure) noexcept {
 struct Fields {
   Frame frame;  // Output extent. All private inputs use the active render extent below.
   uint32_t pass_index = 0, width = 0, height = 0;
-  uint64_t color_id = 0, history_id = 0, output_id = 0;
+  uint64_t color_id = 0, history_id = 0, output_id = 0, depth_id = 0;
   uint64_t layout = 0, shader_generation = 0;
   bool packed_globals = false;
   // Raster offset in input pixels, +Y down. Both matrices use row vectors.
@@ -188,6 +188,7 @@ inline bool ReadView(const Pass& pass, const Resources& resources, Fields* field
   }
   Fields result{.frame = pass.frame, .pass_index = pass.index, .width = width, .height = height,
                 .color_id = pass.inputs[1].id, .history_id = history.id, .output_id = pass.outputs[0].id,
+                .depth_id = pass.inputs[2].id,
                 .layout = engine ? pass.graph.layout : 0, .shader_generation = pass.shader.generation,
                 .packed_globals = packed, .jitter_x = jitter_x, .jitter_y = jitter_y,
                 .history_pre_exposure_scale = globals[0][0]};

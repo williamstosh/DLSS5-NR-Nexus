@@ -20,6 +20,7 @@
 #include "frame_dx11.hpp"
 #include "fsr3_abi.hpp"
 #include "module_hooks.hpp"
+#include "provider_activity.hpp"
 #include "provider_resolution.hpp"
 #include "scene_dx11.hpp"
 
@@ -108,7 +109,7 @@ inline bool MatchBackend(const auto& request, Context* entry) noexcept {
 }
 
 template <typename Request>
-bool MapFrame(const Context& entry, const Request& request, FrameDx11* frame) noexcept {
+bool MapFrame(const Context& entry, const Request& request, FrameDx11* frame, bool output_only = false) noexcept {
   if (request.commands != entry.immediate && request.commands != entry.native) return false;
   const auto& values = request.values;
   const auto render = values.render;
@@ -116,7 +117,8 @@ bool MapFrame(const Context& entry, const Request& request, FrameDx11* frame) no
   auto output = entry.max_upscale;
   if constexpr (std::is_same_v<Request, abi::UpscalerDispatch>) {
     // These are caller-owned outputs, not optional inputs to DLSS.
-    if (request.dilated_depth.resource || request.dilated_motion.resource || request.reconstructed_depth.resource) return false;
+    if (!output_only && (request.dilated_depth.resource || request.dilated_motion.resource
+                         || request.reconstructed_depth.resource)) return false;
     if (values.upscale.width || values.upscale.height) output = values.upscale;
   } else if (entry.sdk == abi::SDK_1_0_1 && (values.upscale.width || values.upscale.height)
              && (values.upscale.width != output.width || values.upscale.height != output.height)) {
@@ -124,15 +126,8 @@ bool MapFrame(const Context& entry, const Request& request, FrameDx11* frame) no
     // which rectangle is live when its two declarations disagree.
     return false;
   }
-  if (values.flags != 0 || values.reset > 1 || render.width == 0 || render.height == 0
-      || render.width > entry.max_render.width || render.height > entry.max_render.height
-      || output.width < render.width || output.height < render.height
-      || output.width > entry.max_upscale.width || output.height > entry.max_upscale.height
-      || !std::isfinite(values.scale_x) || !std::isfinite(values.scale_y)
-      || values.scale_x == 0.f || values.scale_y == 0.f
-      || !std::isfinite(values.jitter_x) || !std::isfinite(values.jitter_y)
-      || !std::isfinite(values.pre_exposure) || values.pre_exposure < 0.f
-      || !std::isfinite(values.milliseconds) || values.milliseconds < 0.f) return false;
+  if (!output.width || !output.height || output.width > entry.max_upscale.width
+      || output.height > entry.max_upscale.height) return false;
 
   *frame = {.source = Source::FFX, .context = entry.lifetime,
             .immediate = static_cast<ID3D11DeviceContext*>(request.commands),
@@ -154,12 +149,21 @@ bool MapFrame(const Context& entry, const Request& request, FrameDx11* frame) no
     *target = {.resource = static_cast<ID3D11Resource*>(image.resource)};
     return true;
   };
+  if (!bind(request.output, output, &frame->output)) return false;
+  if (output_only) return true;
+  if (values.flags != 0 || values.reset > 1 || render.width == 0 || render.height == 0
+      || render.width > entry.max_render.width || render.height > entry.max_render.height
+      || output.width < render.width || output.height < render.height
+      || !std::isfinite(values.scale_x) || !std::isfinite(values.scale_y)
+      || values.scale_x == 0.f || values.scale_y == 0.f
+      || !std::isfinite(values.jitter_x) || !std::isfinite(values.jitter_y)
+      || !std::isfinite(values.pre_exposure) || values.pre_exposure < 0.f
+      || !std::isfinite(values.milliseconds) || values.milliseconds < 0.f) return false;
   // The runtime validates the actual textures, device, aliases and UAV.
   // Ignore a dummy reactive mask that does not cover the active region.
   bind(request.reactive, render, &frame->bias);
   return bind(request.color, render, &frame->color) && bind(request.depth, render, &frame->depth)
       && bind(request.motion, frame->motion_low_res ? render : output, &frame->motion)
-      && bind(request.output, output, &frame->output)
       && (frame->auto_exposure || !request.exposure.resource || bind(request.exposure, {1, 1}, &frame->exposure));
 }
 
@@ -269,6 +273,10 @@ struct Provider {
       if (result == 0 && entry.lifetime && entry.native
           && (input->commands == entry.immediate || input->commands == entry.native)) {
         scene_dx11::ObserveUpstream(entry.native, Source::FFX, upstream_output);
+        FrameDx11 frame;
+        if (MapFrame(entry, *input, &frame, true)) {
+          provider_activity::Observe(frame);
+        }
       }
       return result;
     };

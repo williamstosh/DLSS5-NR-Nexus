@@ -25,10 +25,10 @@ struct Evidence {
   Adapter adapter = Adapter::UNKNOWN;
   bool game_fg = false;
   Availability availability = Availability::UNKNOWN;
+  // A development comparison may deliberately withhold valid game motion.
   bool estimated_only = false;
   bool vulkan = false;
   bool dlss_sr = false;
-  bool dlaa = false;
   bool hdr_sdr_output = false;
   uint32_t streamline_max_generated = 5;
   routes::RouteCapabilities xess;
@@ -36,7 +36,6 @@ struct Evidence {
 };
 
 constexpr const char* InputHint(const Evidence& evidence) {
-  if (evidence.estimated_only) return "Estimated only";
   switch (evidence.availability) {
     case Availability::VALID: return nullptr;
     case Availability::LOST: return "Input lost";
@@ -68,7 +67,7 @@ inline std::optional<Choice> Recommend(const Evidence& evidence, Goal goal) {
   using enum routes::Algorithm;
   using enum routes::Support;
   if (evidence.game_fg || goal == Goal::LOW_LATENCY || evidence.adapter == Adapter::UNKNOWN) return {};
-  const bool native = evidence.availability == Availability::VALID && !evidence.estimated_only;
+  const bool native = !evidence.estimated_only && evidence.availability == Availability::VALID;
   const auto preferred = (native ? XESS : VFG);
   for (auto algorithm : {preferred, (native ? VFG : XESS)}) {
     auto caps = (algorithm == XESS ? evidence.xess : evidence.vfg);
@@ -100,7 +99,7 @@ inline std::optional<Choice> Recommend(const Evidence& evidence, Goal goal) {
 }
 
 inline presets::Json AutomaticSources() {
-  return {{"NRSceneMotionPolicy", 0u}, {"NRTemporalGuideEstimation", true}};
+  return {{"NRSceneFeed", true}};
 }
 
 // Resolve only on an explicit action. Full documents are sparse: absent keys retain their existing value.
@@ -109,10 +108,8 @@ inline presets::Json Settings(Goal goal, const Evidence& evidence, const std::op
   const bool low_latency = goal == Goal::LOW_LATENCY;
   if (evidence.adapter == Adapter::NVIDIA) {
     settings["NeuralUplift"] = !low_latency;
-    if (!evidence.dlaa) {
-      settings["NRUnifiedDLSSSR"] = evidence.dlss_sr;
-      settings["NRVideoSRMode"] = (!evidence.dlss_sr && goal == Goal::BALANCED ? 1u : 0u);
-    }
+    settings["NRUnifiedDLSSSR"] = evidence.dlss_sr;
+    settings["NRVideoSRMode"] = (!evidence.dlss_sr && goal == Goal::BALANCED ? 1u : 0u);
   }
   if (evidence.hdr_sdr_output) settings["NRHdrBackend"] = (low_latency ? 0u : 1u);
   if (evidence.game_fg) return settings;

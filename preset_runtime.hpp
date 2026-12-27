@@ -116,9 +116,8 @@ inline Json ReadSetting(std::string_view key) {
 inline bool InScope(const presets::FieldRule& rule, presets::Scope scope, unsigned passes) {
   using Category = presets::FieldRule::Category;
   if (scope == presets::Scope::LOCAL_PIPELINE) {
-    if (std::string_view(rule.key) == kSetPresentGuides.key) return false;
-    return rule.category == Category::COMPATIBILITY || std::string_view(rule.key) == kSetEnabled.key
-        || std::string_view(rule.key) == kSetTemporalGuideEstimation.key;
+    if (profiles::SlotMetadata(rule.key)) return false;
+    return rule.category == Category::COMPATIBILITY || std::string_view(rule.key) == kSetEnabled.key;
   }
   if (rule.category == Category::EXCLUDED) {
     return false;
@@ -146,7 +145,7 @@ inline bool IsHotkeyBindingField(std::string_view key) {
 }
 
 inline bool PreserveKeyPresence(std::string_view key) {
-  return key == kSetSceneMotionPolicy.key || key == kSetPresentGuides.key;
+  return key == kSetSceneFeed.key || key == kSetDlssSrMode.key || key == kSetUnifiedDlssSr.key || key == kSetPresentGuides.key;
 }
 
 inline bool ValidateValue(const presets::FieldRule& rule, const Json& value) {
@@ -238,7 +237,7 @@ inline presets::Document Capture(presets::Scope scope, const Json& metadata) {
   const auto fg = ReadFgRouteRaw();
   for (const auto& rule : presets::FieldRules()) {
     const std::string_view name(rule.key);
-    if (PreserveKeyPresence(name) && !ReadPresentRestoreRaw(rule.key)) continue;
+    if (name == kSetPresentGuides.key && !ReadPresentRestoreRaw(rule.key)) continue;
     if ((name == kSetIndependentFg.key || name == kSetFgInput.key)
         && !fg.contains(name)) continue;
     if (name == "NRIndependentXeFGStreamline" || name == "NRIndependentVFGPreferDriverPacing") continue;
@@ -369,6 +368,31 @@ inline presets::Document DefaultsDocument(int target) {
   return document;
 }
 
+// Only a legacy Full backup can carry the former stand-alone DLAA request
+// into SR. A missing estimation flag can use the pre-migration local setting,
+// never Scene Feed's new default or a value copied from a picture Slot.
+inline void ResolveLegacyFull(Json& settings) {
+  if (settings.contains(kSetSceneFeed.key) || settings.contains(kSetDlssSrMode.key)) return;
+  if (const auto dlaa = settings.find("NRNativeDlaa"); dlaa != settings.end() && dlaa->is_number_integer() && *dlaa == 1u) {
+    const auto estimation = settings.find("NRTemporalGuideEstimation");
+    const bool estimation_enabled = estimation == settings.end() ? LegacyEstimationWasEnabled()
+        : (estimation->is_boolean() ? estimation->get<bool>() : estimation->is_number_integer() && *estimation == 1u);
+    if (estimation_enabled) {
+      settings[kSetUnifiedDlssSr.key] = true;
+      settings[kSetDlssSrMode.key] = static_cast<uint32_t>(sr::GameMode::NATIVE_AA) + 1u;
+    }
+  }
+  // Old estimator backups predate the optional high-quality refinement.
+  // Sparse documents unrelated to motion must not reset it.
+  if (std::ranges::any_of(profiles::SHARED_MOTION_KEYS, [&](const char* key) { return settings.contains(key); })) {
+    const auto* refinement = presets::FindRule(kSetAmdFlowRefinement.key);
+    const auto value = settings.find(refinement->key);
+    if (value == settings.end() || !ValidateValue(*refinement, *value)) {
+      settings[refinement->key] = static_cast<uint32_t>(kSetAmdFlowRefinement.fallback);
+    }
+  }
+}
+
 inline std::vector<Difference> Preview(const presets::Document& document, bool compatibility,
                                        bool builtin_reset = false, bool restore_missing = false,
                                        bool include_inactive_passes = false) {
@@ -377,6 +401,7 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
   Json settings = document.settings;
   const auto fg = ReadFgRouteRaw();
   if (!restore_missing) {
+    if (compatibility && !builtin_reset && document.scope == presets::Scope::FULL) ResolveLegacyFull(settings);
     for (const auto* setting : {&kSetOfficialCycleKey, &kSetCustomCycleKey}) {
       const auto flag = settings.find(LegacyCycleFlag(setting->key));
       if (flag == settings.end() || !flag->is_boolean()) continue;
@@ -427,6 +452,7 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
   }
   if (include_inactive_passes) passes = kMaxNrPasses;
   for (const auto& [key, value] : settings.items()) {
+    if (key == "NRNativeDlaa" || key == "NRTemporalGuideEstimation" || key == "NRSceneTAA" || key == "NRSceneMotionPolicy") continue;
     const auto* rule = presets::FindRule(key);
     Difference row{.key = key, .before = ReadSetting(key), .after = value, .rule = rule, .supplied = true};
     row.source_was_missing = PreserveKeyPresence(key) && !ReadPresentRestoreRaw(key.c_str());
@@ -451,7 +477,8 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
       row.status = "Skipped (compatibility)";
     } else if (restore_missing && PreserveKeyPresence(key) && value.is_null()) {
       row.restore_source_absence = true;
-      row.after = static_cast<uint32_t>(FindSetting(key)->fallback);
+      const auto* setting = FindSetting(key);
+      row.after = setting->b != nullptr ? Json(setting->fallback != 0.f) : Json(static_cast<uint32_t>(setting->fallback));
       row.apply = !row.source_was_missing || row.before != row.after;
     } else if (!ValidateValue(*rule, value)) {
       row.status = "Invalid value";
@@ -700,23 +727,6 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
   std::shared_ptr<FgGroupUndo> fg_history = std::move(confirmed_history);
   if (confirmed_rows) fg_changes.clear();
   const auto fg_before = fg_changes.empty() ? fg_route_config::Raw{} : ReadFgRouteRaw();
-  // The local estimation switch participates in the unfinished algorithm's stamp.
-  // Keep an owned selection and its undo in the same transaction as the switch.
-  if (!restore_fg && document.scope == presets::Scope::LOCAL_PIPELINE
-      && fg_changes.contains(kSetTemporalGuideEstimation.key) && !fg_changes.contains(fg_route_config::PENDING_EDIT)
-      && fg_before.contains(fg_route_config::PENDING_EDIT)) {
-    const auto& owner = profiles::ExecutableOwner();
-    if (const auto pending = fg_route_config::Decode(fg_before, owner).pending_algorithm) {
-      auto updated = fg_before;
-      fg_route_config::Overlay(&updated, fg_changes);
-      auto stamp = fg_route_config::PendingEdit(updated, *pending, owner);
-      if (stamp.empty()) {
-        *error = "Cannot save the unfinished output selection.";
-        return false;
-      }
-      fg_changes[fg_route_config::PENDING_EDIT] = std::move(stamp);
-    }
-  }
   if ((remember || fg_render_callback) && !fg_changes.empty()) {
     fg_history = std::make_shared<FgGroupUndo>();
     fg_history->expected = fg_before;
@@ -996,7 +1006,6 @@ inline bool Undo(std::string* error, std::vector<Difference>* history = &undo) {
   for (const auto& row : *history) {
     if (fg_route_config::Groups(row.key) && (!restore_fg.contains(row.key) || row.key == "NRIndependentXeFGStreamline")) continue;
     if (ReadSetting(row.key) == row.after) {
-      if (row.key == kSetTemporalGuideEstimation.key) document.scope = presets::Scope::LOCAL_PIPELINE;
       if (row.scope_before) {
         std::shared_lock config_lock(present_restore_configuration.mutex);
         if (present_restore_configuration.scope.inherited) {
@@ -1113,8 +1122,11 @@ inline presets::Document ExportSnapshot(presets::Scope scope, const Json& metada
   // Saved Slots retain the player's selections for inactive passes, too.
   for (auto item = document.settings.begin(); item != document.settings.end();) {
     const auto* rule = presets::FindRule(item.key());
-    if (rule == nullptr || !StoredInScope(*rule, scope, kMaxNrPasses)) item = document.settings.erase(item);
-    else ++item;
+    if (rule == nullptr || (!profiles::SlotMetadata(item.key()) && !InScope(*rule, scope, kMaxNrPasses))) {
+      item = document.settings.erase(item);
+    } else {
+      ++item;
+    }
   }
   return document;
 }
@@ -1296,12 +1308,6 @@ inline void Pump() {
     notice = "Preset folder opened.";
   } else if (worker.job == Job::READ || worker.job == Job::PARSE || worker.job == Job::CHOOSE_IMPORT) {
     preview = std::move(worker.document);
-    // Legacy preset imports predate the opt-in. Normalize before preview and slot assignment.
-    const auto* refinement = presets::FindRule(kSetAmdFlowRefinement.key);
-    const auto value = preview.settings.find(refinement->key);
-    if (value == preview.settings.end() || !ValidateValue(*refinement, *value)) {
-      preview.settings[refinement->key] = static_cast<uint32_t>(kSetAmdFlowRefinement.fallback);
-    }
     have_preview = true;
     compatibility = confirm_full = false;
     show_kept = false;
@@ -1349,8 +1355,8 @@ inline bool Dirty() {
 inline std::string PreviewValue(const presets::FieldRule* rule, const Json& value) {
   if (rule) {
     const std::string_view key(rule->key);
-    if (key == kSetSceneMotionPolicy.key && ValidateValue(*rule, value)) {
-      return ui::Tr(value == 1u ? "Estimated only" : "Auto");
+    if (key == kSetDlssSrMode.key && ValidateValue(*rule, value)) {
+      return ui::Tr(kDlssSrTargetModes[value.get<uint32_t>()]);
     }
     if (key == kSetHookPoint.key && ValidateValue(*rule, value)) {
       const auto plan = stage_plan::Build({.hook_point = value.get<uint32_t>()});
@@ -1399,7 +1405,7 @@ inline void DrawRows(const std::vector<Difference>& differences) {
   ui::Checkbox(ui::Tr("Show unchanged fields"), &show_kept);
   if (ImGui::BeginChild("##preset_differences", ImVec2(0.f, ImGui::GetFontSize() * 13.f), ImGuiChildFlags_Borders)) {
     for (const auto& row : differences) {
-      const bool retired = row.key == kSetPresentGuides.key;
+      const bool retired = row.key == kSetPresentGuides.key || row.key == "NRNativeDlaa";
       if (retired && std::string_view(row.status) != "Invalid value") continue;
       if (!show_kept && (std::string_view(row.status) == "Unchanged" || std::string_view(row.status) == "Kept (not in preset)")) {
         continue;
@@ -1437,12 +1443,18 @@ inline void DrawRows(const std::vector<Difference>& differences) {
 inline std::vector<Difference> SlotPreview(int index, bool direct = true) {
   // Only the dedicated Slot importer restores inactive layers. Full backups describe
   // game settings and must never introduce or replace a Slot's scene preferences.
-  const bool legacy_guides = preview.scope != presets::Scope::FULL && (direct || compatibility);
-  auto differences = Preview(preview, legacy_guides, false, false, direct);
-  std::erase_if(differences, [legacy_guides](const auto& row) {
-    return !profile_ui::Managed(row.key)
-        && !(legacy_guides && row.supplied && row.key == kSetPresentGuides.key);
-  });
+  auto differences = Preview(preview, false, false, false, direct);
+  std::erase_if(differences, [](const auto& row) { return !profile_ui::Managed(row.key); });
+  // A saved picture can carry archived values, including the retired DLAA
+  // switch. They never go through a Full backup migration or a live setter.
+  if (preview.scope != presets::Scope::FULL && (direct || compatibility)) {
+    for (const auto& [key, value] : preview.settings.items()) {
+      if (!profiles::SlotMetadata(key)) continue;
+      differences.push_back({.key = key, .after = value, .rule = presets::FindRule(key),
+                             .status = profile_ui::Validate(key, value) ? "Unchanged" : "Invalid value",
+                             .supplied = true});
+    }
+  }
   const auto baseline = (profile_ui::state.slots[index].populated
                              ? profile_ui::state.slots[index].snapshot
                              : profile_ui::Snapshot());
@@ -1464,14 +1476,22 @@ inline bool AssignPreviewToSlot(int index, bool direct = true) {
                        ? profile_ui::state.slots[index].snapshot
                        : profile_ui::Snapshot());
   const auto differences = SlotPreview(index, direct);
-  for (const auto &row : differences) {
+  bool eligible = false;
+  for (const auto& row : differences) {
     if (std::string_view(row.status) == "Invalid value") {
       notice =
           "Profile contains unsupported settings. Current settings were kept.";
       return false;
     }
-    if (row.apply || std::string_view(row.status) == "Unchanged")
+    if (row.supplied && (row.apply || std::string_view(row.status) == "Unchanged")) {
       settings[row.key] = row.after;
+      eligible = true;
+    }
+  }
+  const auto& target = profile_ui::state.slots[index];
+  if (!eligible || (target.populated && target.snapshot == settings)) {
+    notice = "Unchanged";
+    return eligible;
   }
   const auto serial = profile_ui::serial;
   profile_ui::Assign(index, settings);
@@ -1894,8 +1914,7 @@ inline void DrawPipelinePreset(reshade::api::effect_runtime* runtime) {
   const auto goal = static_cast<pipeline::Goal>(selected);
   const FgMenuScope menu;
   const auto window = ReadFrameGenerationMenuWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs());
-  auto evidence = ReadPipelineEvidence(runtime, window.actual);
-  evidence.estimated_only = false;  // This preview includes restoring automatic sources.
+  const auto evidence = ReadPipelineEvidence(runtime, window.actual);
   const auto choice = pipeline::Recommend(evidence, goal);
   auto settings = pipeline::Settings(goal, evidence, choice);
   ImGui::TextWrapped("%s", ui::Tr("Apply once. Your NR profiles and pass settings stay unchanged."));
@@ -1921,7 +1940,7 @@ inline void DrawPipelinePreset(reshade::api::effect_runtime* runtime) {
     ImGui::TextWrapped("%s · %s", ui::Tr("Frame generation"), ui::Tr(evidence.game_fg ? "Keep game FG"
         : goal == pipeline::Goal::LOW_LATENCY ? "Off" : "Unchanged"));
   }
-  ImGui::TextWrapped("%s · %s", ui::Tr("Depth and motion"), ui::Tr("Auto"));
+  ImGui::TextWrapped("%s · %s", ui::Tr("Scene Feed"), state(kSetSceneFeed));
   const bool saving = fg_route_state.menu_save.load(std::memory_order_acquire) == FgMenuSave::PENDING;
   ImGui::BeginDisabled(saving || profile_ui::Resetting() || profile_ui::reset.recovery_failed
                        || profile_ui::first_install.pending || profile_ui::pending_action != profile_ui::Action::NONE);

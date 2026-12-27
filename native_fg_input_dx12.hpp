@@ -11,6 +11,70 @@ using fg::input::Source;
 using temporal_backend::client::GuideSubmission;
 using Microsoft::WRL::ComPtr;
 
+struct GameInputObservation {
+  std::optional<Source> source;
+  bool competing = false;
+
+  bool BlocksIndependent() const noexcept { return competing || source.has_value(); }
+};
+
+struct GameInputProbe {
+  output_framerate::GameInputBinding binding;
+  output_framerate::OutputIdentity receiver;
+  uint64_t xe_revision = 0;
+  GameInputObservation observed;
+
+  bool BlocksPrepare(int64_t now) const {
+    if (observed.BlocksIndependent()) return true;
+    if (!binding.output) return false;
+    const auto current = output_framerate::ReadGameInputBinding(binding.output.swapchain, now);
+    if (!fg::input::route.Automatic()) return current.output != binding.output || current.fsr_epoch != 0;
+    return current != binding || (xe_revision != fg::xefg::OwnershipRevision() && !output_framerate::IsCurrentOutput(receiver));
+  }
+};
+
+inline GameInputObservation ReadAutomaticGameInput(const output_framerate::OutputIdentity& output, int64_t now) {
+  constexpr GameInputObservation unresolved{.competing = true};
+  if (!output) return unresolved;
+  const auto application = (output.view != 0 ? output_framerate::FindPresentColorOwnerForRoute(output) : output);
+  const auto binding = output_framerate::ReadGameInputBinding(application.swapchain, now);
+  if (binding.output != application || !binding.native_output) return unresolved;
+
+  bool ambiguous = false;
+  const auto receiver = output_framerate::ResolveRegisteredPresentOutput(application, &ambiguous);
+  if (ambiguous || !receiver || (output.view && output != receiver)) return unresolved;
+  const auto viewport = output_framerate::NativeViewport(application);
+  const auto mode = output_framerate::NativeMode(application);
+  uintptr_t viewport_output = 0;
+  if (viewport && (!mode || output_framerate::NativeViewportOutput(*viewport, &viewport_output) != application
+                   || viewport_output != binding.native_output)) return unresolved;
+  GameInputObservation result;
+  if (mode.value_or(0) != 0) {
+    if (!viewport) return unresolved;
+    result.source = Source::DLSS_G;
+  }
+  if (binding.fsr_epoch) {
+    if (result.source) return unresolved;
+    const auto fsr = output_framerate::Read(application, now);
+    if (fsr.output != application || !fsr.native_fsr_submitted || fsr.native_fsr_multiplier < 2) return unresolved;
+    result.source = fsr.native_fsr30 ? Source::FSR_30_FG : Source::FSR_FG;
+  }
+  if (receiver.view) {
+    if (result.source) return unresolved;
+    const auto xe = fg::xefg::ReadStatus(receiver, false, true);
+    if (!xe || !xe->owned || !xe->game_context || !*xe->game_context || xe->output != receiver
+        || output_framerate::FindPresentColorOwnerForRoute(receiver) != application) return unresolved;
+    result.source = Source::XESS_FG;
+  }
+  // A proxy makes IsCurrentOutput(application) false by construction.
+  // Recheck the physical registration and its exact receiver after reading
+  // the SDK state, without holding the output registry across SDK locks.
+  if (output_framerate::ReadGameInputBinding(application.swapchain, now) != binding
+      || output_framerate::ResolveRegisteredPresentOutput(application, &ambiguous) != receiver
+      || ambiguous) return unresolved;
+  return result;
+}
+
 struct Copy {
   ComPtr<ID3D12Resource> image;
   ComPtr<ID3D12DescriptorHeap> heap;

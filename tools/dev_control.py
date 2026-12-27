@@ -445,11 +445,17 @@ class Client:
         return self._mutation(request, deadline)
 
     def scene_feed(self, action, *, output_directory=None, frames=None, shader=None,
-                   crop_width=None, crop_height=None, deadline=None):
-        """Read live Scene Feed selections, or capture a bounded D3D11 sample."""
-        if action not in ('arm', 'status', 'cancel', 'read'):
-            raise ValueError('scene_feed requires arm, status, cancel, or read')
+                   crop_width=None, crop_height=None, source=None, deadline=None):
+        """Inspect Scene Feed, select a process-local DEV comparison, or capture a D3D11 sample."""
+        if action not in ('arm', 'status', 'cancel', 'read', 'compare'):
+            raise ValueError('scene_feed requires arm, status, cancel, read, or compare')
         request = dict(id=str(uuid.uuid4()), op='scene_feed', action=action)
+        if action == 'compare':
+            if source not in ('auto', 'estimated', 'native'):
+                raise ValueError('compare requires source auto, estimated, or native')
+            request['source'] = source
+        elif source is not None:
+            raise ValueError('source applies only to compare')
         if action == 'arm':
             if not isinstance(output_directory, str) or not output_directory or '\0' in output_directory:
                 raise ValueError('arm requires an output_directory')

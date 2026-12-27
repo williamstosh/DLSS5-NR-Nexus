@@ -203,11 +203,13 @@ class PresentDx12 {
     const auto source_width = static_cast<uint32_t>(desc.Width);
     const bool whole = source->visible_width == 0 && source->visible_height == 0
                        && source->visible_x == 0 && source->visible_y == 0;
-    UpscaleDx12 upscale;
+    UpscaleDx12 upscale{.preset = input.upscale_preset};
+    if (!sr::ValidPreset(static_cast<uint32_t>(upscale.preset))) {
+      return {.status = {.result = Result::INVALID_INPUT, .reason = "invalid_present_sr_preset"}};
+    }
     if (input.upscale_target) {
       if (!whole || !is_texture(target) || !runtime->Owns(destination) || target.Format != desc.Format
-          || target.Width <= desc.Width || target.Height <= desc.Height || target.Width > UINT32_MAX
-          || !sr::ValidPreset(static_cast<uint32_t>(input.upscale_preset))) {
+          || target.Width <= desc.Width || target.Height <= desc.Height || target.Width > UINT32_MAX) {
         return {.status = {.result = Result::INVALID_INPUT, .reason = "invalid_present_sr_target"}};
       }
       upscale = {static_cast<uint32_t>(target.Width), target.Height, input.upscale_preset};

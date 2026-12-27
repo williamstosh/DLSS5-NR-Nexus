@@ -6,6 +6,7 @@
 #include <memory>
 #include <utility>
 
+#include "../scene_feed.hpp"
 #include "scene_depth_dx12.hpp"
 #include "standalone_camera_source.hpp"
 #include "standalone_source_frame.hpp"
@@ -20,10 +21,11 @@ struct FrameDepth {
   camera::DepthSource source;
   DepthRead read;
   temporal_backend::StandaloneSourceFrame frame;
+  bool Current() const noexcept { return read.Current(); }
 
   ID3D12Resource* Resolve(ID3D12CommandQueue* queue, ID3D12Resource* color, uint64_t configuration,
                           const temporal_backend::StandaloneSourceFrame& current) const {
-    if (!read || !color || !frame.Matches(current.frontend, current.application_color, current.buffer_generation,
+    if (!Current() || !read || !color || !frame.Matches(current.frontend, current.application_color, current.buffer_generation,
                                          current.application_attempt, current.source_epoch, current.source_sequence)
         || !current.complete_scene || read.packet->frontend != frame.frontend
         || read.packet->buffer_generation != frame.buffer_generation
@@ -44,14 +46,16 @@ struct DepthRequest {
   std::shared_ptr<native_guide_queue::GuideFrontend> frontend;
   std::shared_ptr<DepthPool> pool;
   uint64_t configuration = 0;
+  const uint64_t scene_generation = scene_feed::Generation();
 
   void Seal(ID3D12GraphicsCommandList* list, const camera::DepthSource& source, uint64_t current) {
-    if (configuration != current || !frontend || !queue || !pool || source.producer != reinterpret_cast<uintptr_t>(list)
+    if (!scene_feed::Enabled() || scene_generation != scene_feed::Generation()
+        || configuration != current || !frontend || !queue || !pool || source.producer != reinterpret_cast<uintptr_t>(list)
         || source.request.lock().get() != this || source.surface.depth_owner.get() == nullptr
         || reinterpret_cast<uintptr_t>(source.surface.depth_owner.get()) != source.surface.depth_resource) return;
     // CloseDepth grants at most one producer for this token.
     auto read = RegisterDepthRead(list, queue.Get(), frontend, static_cast<ID3D12Resource*>(source.surface.depth_owner.get()),
-                                  source.state, source.token, configuration, *pool);
+                                  source.state, source.token, configuration, *pool, scene_generation);
     if (!read) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
     depth_diagnostics::registered.fetch_add(1, std::memory_order_relaxed);
@@ -64,7 +68,7 @@ struct DepthRequest {
 
   FrameDepth Confirm(const camera::FrameView& view, uint64_t generation, ID3D12Resource* color,
                      const temporal_backend::StandaloneSourceFrame& frame, uint64_t current) {
-    if (!ready_.load(std::memory_order_acquire) || current != configuration
+    if (!ready_.load(std::memory_order_acquire) || !result_.Current() || current != configuration
         || !camera::observer.ConfirmDepth(result_.source, view, generation, reinterpret_cast<uintptr_t>(color))) return {};
     result_.frame = frame;
     if (!result_.Resolve(queue.Get(), color, current, frame) || !result_.read.HasSceneContent()) return {};

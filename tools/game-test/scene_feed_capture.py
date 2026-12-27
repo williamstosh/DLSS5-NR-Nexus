@@ -14,9 +14,8 @@ from static_capture import ROOT, context, development_client, integer, read
 from vfg_capture import clock
 
 CAPTURE_DRIVE = 'D:'
-TOGGLE_KEYS = {'taa': 'NRSceneTAA', 'motion': 'NRSceneMotionPolicy'}
-SCENE_SETTINGS = ('NRSceneTAA', 'NRSceneMotionPolicy', 'NRTemporalGuideEstimation',
-                  'NRMotionEstimator', 'NRNativeDlaa', 'NRIndependentFG', 'NRUnifiedDLSSSR',
+TOGGLE_KEYS = {'feed': 'NRSceneFeed', 'sr': 'NRUnifiedDLSSSR', 'motion': 'comparison', 'taa': 'NRSceneFeed'}
+SCENE_SETTINGS = ('NRSceneFeed', 'NRUnifiedDLSSSR', 'NRDLSSSRMode', 'NRMotionEstimator', 'NRIndependentFG',
                   'NRFrameGenerationInput', 'NRIndependentFGBackend', 'NRDLSSMFGModel')
 
 
@@ -44,7 +43,7 @@ def validate_plan(mode, samples, options):
             integer(options['frames'], 'frames', 24, 48)
         elif keys == {'toggle'}:
             if options['toggle'] not in tuple(TOGGLE_KEYS):
-                raise ValueError('Expected a taa or motion toggle')
+                raise ValueError('Expected a feed, sr or motion toggle')
         elif keys:
             if keys != {'measure', 'sampler_sha256'} or options['measure'] is not True:
                 raise ValueError('Unexpected read options')
@@ -60,7 +59,8 @@ def prepare(argv):
     parser.add_argument('--samples', choices=('static', 'turn'), nargs='+', default=['static'])
     read_action = parser.add_mutually_exclusive_group()
     read_action.add_argument('--measure', action='store_true', help='Measure protected read stages with one bounded ETL')
-    read_action.add_argument('--toggle', choices=tuple(TOGGLE_KEYS), help='Change and restore one setting during read')
+    read_action.add_argument('--toggle', choices=tuple(TOGGLE_KEYS),
+                             help='Change and restore Scene Feed (taa alias), unified SR, or DEV motion source')
     parser.add_argument('--frames', type=int)
     parser.add_argument('--enable-nr-after-entry', action='store_true')
     parser.add_argument('--shader', type=lambda value: int(value, 0))
@@ -76,7 +76,7 @@ def prepare(argv):
     if args.toggle:
         if args.mode != 'read':
             parser.error('--toggle requires --mode read')
-        options['toggle'] = args.toggle
+        options['toggle'] = 'feed' if args.toggle == 'taa' else args.toggle
     if args.enable_nr_after_entry:
         if args.mode not in ('replay', 'read'):
             parser.error('--enable-nr-after-entry requires --mode replay or read')
@@ -183,6 +183,7 @@ def check_replay_settings(settings):
 
 def toggle_read(sample, choice, client, check, stop, turn):
     key = TOGGLE_KEYS[choice]
+    comparison = choice == 'motion'
     limit = stop - 4  # Reserve a separate bounded restore window before any outer NR restoration.
 
     def deadline(end):
@@ -193,14 +194,17 @@ def toggle_read(sample, choice, client, check, stop, turn):
         if label != 'before':
             check(end)
             time.sleep(.45)
+        check(end)
+        begin, first = clock(), len(sample['inputs'])
         if turn:
-            turn()
+            turn(end=end)
         start = clock()
         reply = client.scene_feed('read', deadline=deadline(end))
         feed = sample[label] = reply.get('scene_feed', {})
         live = client.status(deadline=deadline(end))
         state = live['state']
-        sample[label + '_evidence'] = dict(read_qpc=start, end_qpc=clock(), counters={
+        sample[label + '_evidence'] = dict(begin_qpc=begin, first_input=first, input_count=len(sample['inputs']) - first,
+                                          read_qpc=start, end_qpc=clock(), counters={
             k: state.get(k) for k in ('presents', 'successful_source_frames', 'configuration_generation')})
         if (not reply['ok'] or not isinstance(feed.get('outputs'), list)
                 or not live['ok'] or state.get('available') is False):
@@ -208,24 +212,31 @@ def toggle_read(sample, choice, client, check, stop, turn):
         requested = feed.get('requested')
         if not isinstance(requested, dict) or not all(k in requested for k in SCENE_SETTINGS):
             raise RuntimeError('Toggle requires complete Scene Feed requested settings')
-        if (type(requested['NRSceneTAA']) is not bool or type(requested['NRSceneMotionPolicy']) is not int
-                or requested['NRSceneMotionPolicy'] not in (0, 1)):
+        if (type(requested['NRSceneFeed']) is not bool or type(requested['NRUnifiedDLSSSR']) is not bool
+                or type(requested['NRDLSSSRMode']) is not int or not 0 <= requested['NRDLSSSRMode'] <= 7
+                or feed.get('comparison') not in ('auto', 'estimated', 'native') or 'comparison' in requested):
             raise RuntimeError('Invalid Scene Feed toggle setting type or value')
-        if choice == 'motion' and requested['NRTemporalGuideEstimation'] is not True:
-            raise RuntimeError('Motion toggle requires NRTemporalGuideEstimation=true')
         settings = state['settings']
-        for k in SCENE_SETTINGS:
+        for k in requested:
             if k in settings and json.dumps(settings[k]) != json.dumps(requested[k]):
                 raise RuntimeError(f'Conflicting {k} at {label}')
-        return requested
+        return requested | {'comparison': feed['comparison']}
 
     def verify(label, expected):
         actual = snapshot(label, stop if label == 'restored' else limit)
-        changed = [k for k in SCENE_SETTINGS if json.dumps(actual[k]) != json.dumps(expected[k])]
+        changed = sorted(k for k in actual.keys() | expected.keys() if k not in actual or k not in expected
+                         or json.dumps(actual[k], sort_keys=True) != json.dumps(expected[k], sort_keys=True))
         if changed:
             raise RuntimeError(f'Unexpected requested settings at {label}: {changed}')
 
     def change(label, value, end):
+        if comparison:
+            reply = sample[label] = client.scene_feed('compare', source=value, deadline=deadline(end))
+            if not reply['ok']:
+                raise RuntimeError(f"comparison={value} rejected: {reply.get('reason')}")
+            if reply.get('scene_feed', {}).get('comparison') != value:
+                raise RuntimeError('Unexpected comparison business receipt')
+            return
         reply = sample[label] = client.set(key, value, deadline=deadline(end))
         if not reply['ok'] or reply.get('status') != 'applied':
             raise RuntimeError(f"{key}={value} rejected: {reply.get('status')}")
@@ -235,19 +246,25 @@ def toggle_read(sample, choice, client, check, stop, turn):
 
     before = snapshot('before', limit)
     old = before[key]
-    new = not old if choice == 'taa' else 1 - old
+    if comparison:
+        if old not in ('auto', 'estimated'):
+            raise RuntimeError('Motion toggle requires auto or estimated as its initial comparison')
+        new = 'estimated' if old == 'auto' else 'auto'
+    else:
+        new = not old
     try:
         change('set', new, limit)
         verify('after', before | {key: new})
     finally:
         # Never repeat a lost mutation or overwrite a value no longer held by this trial.
         receipt = sample.get('set', {})
-        if receipt.get('ok') and receipt.get('status') == 'applied':
+        if receipt.get('ok') and (comparison or receipt.get('status') == 'applied'):
             try:
                 guard = client.scene_feed('read', deadline=deadline(stop))
-                current = guard.get('scene_feed', {}).get('requested', {})
-                sample['restore_guard'] = current
-                if not guard['ok'] or json.dumps(current.get(key)) != json.dumps(new):
+                feed = guard.get('scene_feed', {})
+                current = sample['restore_guard'] = feed.get('requested', {})
+                source = sample['restore_guard_comparison'] = feed.get('comparison')
+                if not guard['ok'] or json.dumps(source if comparison else current.get(key)) != json.dumps(new):
                     raise RuntimeError(f'Cannot confirm ownership of {key} before restoration')
                 change('restore', old, stop)
                 verify('restored', before)
@@ -332,10 +349,10 @@ def capture(run):
         if not isinstance(sample[label].get('outputs'), list):
             raise RuntimeError('Missing Scene Feed outputs')
 
-    def turn(pulses=36):
+    def turn(pulses=36, *, end=stop):
         # Match the continuous phase probe, retaining actual input times independently of frame time.
         for _ in range(pulses):
-            check()
+            check(end)
             before = clock()
             desktop.move_camera(owner, 4, 0)
             sample['inputs'].append(dict(dx=4, begin_qpc=before, end_qpc=clock()))

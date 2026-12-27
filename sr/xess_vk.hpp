@@ -13,6 +13,7 @@
 
 #include "../../utils/data.hpp"
 #include "frame_vk.hpp"
+#include "provider_activity.hpp"
 #include "xess_common.hpp"
 
 namespace renodx::addons::dlss5::sr::xess::vk {
@@ -117,7 +118,8 @@ int32_t Init(void* context, const Configuration* config) noexcept {
   return result;
 }
 
-inline bool Map(const Execution& input, const sdk::Scales& scales, const sdk::History& history, FrameVk* frame) noexcept {
+inline bool Map(const Execution& input, const sdk::Scales& scales, const sdk::History& history,
+                FrameVk* frame, bool output_only = false) noexcept {
   const auto flags = history.flags;
   const bool automatic = (flags & sdk::AUTO_EXPOSURE) != 0;
   const bool textured = !automatic && (flags & sdk::EXPOSURE_TEXTURE) != 0;
@@ -125,7 +127,6 @@ inline bool Map(const Execution& input, const sdk::Scales& scales, const sdk::Hi
   const bool low = (flags & sdk::HIGH_RES_MOTION) == 0;
   const auto render = input.render;
   const auto output = history.output;
-  if (!render.x || !render.y || render.x > output.x || render.y > output.y) return false;
   const auto bind = [&](const Image& image, Point base, Point extent, ResourceVk& target, bool write = false) {
     if (!image.view || !image.image || image.format == VK_FORMAT_UNDEFINED || !image.range.aspectMask
         || !image.range.levelCount || !image.range.layerCount || (!write && image.image == input.output.image)
@@ -136,19 +137,21 @@ inline bool Map(const Execution& input, const sdk::Scales& scales, const sdk::Hi
               .width = image.width, .height = image.height, .x = base.x, .y = base.y};
     return true;
   };
+  if (!output.x || !output.y || !bind(input.output, input.output_base, output, frame->output, true)) return false;
+  frame->output_width = output.x;
+  frame->output_height = output.y;
+  if (output_only) return true;
+  if (!render.x || !render.y || render.x > output.x || render.y > output.y) return false;
   // The high-resolution XeSS path can omit depth. DLSS cannot reconstruct
   // that missing input, so leave the complete invocation with XeSS.
   if (!bind(input.color, input.color_base, render, frame->color)
       || !bind(input.motion, input.motion_base, low ? render : output, frame->motion)
       || !bind(input.depth, input.depth_base, render, frame->depth)
-      || !bind(input.output, input.output_base, output, frame->output, true)
       || (textured && (input.exposure.width != 1 || input.exposure.height != 1
                       || !bind(input.exposure, {}, {1, 1}, frame->exposure)))
       || (masked && !bind(input.mask, input.mask_base, render, frame->bias))) return false;
   frame->render_width = render.x;
   frame->render_height = render.y;
-  frame->output_width = output.x;
-  frame->output_height = output.y;
   frame->jitter_x = input.jitter_x * scales.jitter_x;
   frame->jitter_y = input.jitter_y * scales.jitter_y;
   frame->mv_scale_x = scales.motion_x;
@@ -192,12 +195,21 @@ int32_t Execute(void* context, VkCommandBuffer commands, const Execution* input)
       pair.second.active = active;
     });
   };
-  const auto fallback = [&] {
+  FrameVk frame{.source = Source::XESS, .context = key, .command_buffer = commands, .device = entry.device,
+                .physical_device = entry.physical, .instance = entry.instance, .get_device_proc_addr = entry.proc};
+  const auto forward = [&](const Execution* request) {
     hooks.Count(&ProviderCounters::forwarded);
-    if (entry.history.last == DispatchResult::BYPASS) return original(context, commands, input);
+    const auto result = original(context, commands, request);
+    if (result >= 0 && (frame.output.image || Map(*request, {}, entry.history, &frame, true))) {
+      provider_activity::Observe(frame);
+    }
+    return result;
+  };
+  const auto fallback = [&] {
+    if (entry.history.last == DispatchResult::BYPASS) return forward(input);
     auto restart = *input;
     restart.reset = 1;
-    const auto result = original(context, commands, &restart);
+    const auto result = forward(&restart);
     if (result < 0) {
       update(DispatchResult::FAILED, true);
     } else {
@@ -214,8 +226,6 @@ int32_t Execute(void* context, VkCommandBuffer commands, const Execution* input)
     hooks.Count(&ProviderCounters::unknown_context);
     return fallback();
   }
-  FrameVk frame{.source = Source::XESS, .context = key, .command_buffer = commands, .device = entry.device,
-                .physical_device = entry.physical, .instance = entry.instance, .get_device_proc_addr = entry.proc};
   if (!Map(*input, scales, entry.history, &frame)) {
     hooks.Count(&ProviderCounters::invalid_input);
     return fallback();

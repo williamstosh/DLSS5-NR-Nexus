@@ -903,7 +903,7 @@ struct GuideSubmission {
   }
 
   void ReleaseCompletedSceneDepth() noexcept {
-    if (!fence) return;
+    if (!fence || std::ranges::none_of(slots, [](const auto& slot) { return slot && slot->scene_depth_input; })) return;
     const auto completed = fence->GetCompletedValue();
     if (completed == UINT64_MAX) return;
     for (const auto& slot : slots) {
@@ -972,7 +972,8 @@ struct GuideSubmission {
               std::optional<DepthPolicy> depth_policy = std::nullopt, bool snapshot_for_xefg = false,
               bool early_camera_completion = false, bool native_only = false,
               const NativeStates* native_states = nullptr, const StagedNvof* staged = nullptr,
-              bool separate_flow = false, const std::shared_ptr<ID3D12Resource>& confirmed_scene_depth = {}) {
+              bool separate_flow = false, const std::shared_ptr<ID3D12Resource>& confirmed_scene_depth = {},
+              bool video_nr = false) {
     if (read_point != nullptr) *read_point = {};
     if (owner == nullptr || frame.color == nullptr || delivery == nullptr) return false;
     if (staged_.context && !staged) {
@@ -980,11 +981,18 @@ struct GuideSubmission {
           && frame.source_sequence == staged_.frame.source_sequence) return false;
       CancelStaged();
     }
+    const bool video_flow = native_only && video_nr && separate_flow && native_states != nullptr;
+    const auto flow_nvof = nvof;
     if (native_only) {
-      if (frame.native_motion == nullptr || frame.native_depth == nullptr || edit != nullptr
-          || frame.media_body.sample != 0
-          || (frame.motion_includes_jitter && (!frame.native_jitter_known
-              || !std::isfinite(frame.native_jitter_u) || !std::isfinite(frame.native_jitter_v)))) return false;
+      // A video NR reader can normalize either current field. SDK tags
+      // always require the original pair and both declared resource states.
+      const bool partial = video_nr && native_states == nullptr;
+      if (frame.motion_includes_jitter && (!frame.native_jitter_known
+          || !std::isfinite(frame.native_jitter_u) || !std::isfinite(frame.native_jitter_v))) {
+        frame.native_motion = nullptr;
+      }
+      if (edit != nullptr || frame.media_body.sample != 0
+          || (partial ? !frame.native_motion && !frame.native_depth : !frame.native_motion || !frame.native_depth)) return false;
       frame.want_estimated_depth = false;
       nvof = {};
       camera = nullptr;
@@ -1096,7 +1104,7 @@ struct GuideSubmission {
     if (FAILED(guide_open)) return false;
     const auto desc = frame.color->GetDesc();
     const auto& current = delivery->context;
-    const auto settings = (body_only ? AmdAnalysisSettings{} : amd_settings);
+    const auto settings = (body_only || video_flow ? AmdAnalysisSettings{} : amd_settings);
     const auto active = AnalysisSourceExtent(static_cast<uint32_t>(desc.Width), desc.Height,
         frame.visible_x, frame.visible_y, frame.visible_width, frame.visible_height);
     const auto analysis = AmdAnalysisExtent(static_cast<uint32_t>(desc.Width), desc.Height, settings, active);
@@ -1176,14 +1184,16 @@ struct GuideSubmission {
     const bool use_native_motion = frame.native_motion != nullptr
         && (!frame.motion_includes_jitter || (frame.native_jitter_known && std::isfinite(frame.native_jitter_u)
                                               && std::isfinite(frame.native_jitter_v)));
-    if (use_native_motion && (edit || (separate_flow && !native_only && motion_source == MotionSourceDx12::NATIVE))) {
+    if (use_native_motion && (edit || video_flow || (separate_flow && !native_only && motion_source == MotionSourceDx12::NATIVE))) {
       // DLAA and forced-flow consumers can share this estimate while a
       // separate reader keeps game motion from the same source.
+      const auto flow_analysis = video_flow
+          ? AmdAnalysisExtent(producer->width, producer->height, amd_settings, active) : analysis;
       if (scene_motion_context == nullptr || scene_motion_context->width != producer->width
           || scene_motion_context->height != producer->height || scene_motion_context->format != producer->format
-          || scene_motion_context->requested_analysis != analysis) {
+          || scene_motion_context->requested_analysis != flow_analysis) {
         scene_motion_context = std::make_shared<Dx12Context>(device.Get(), producer->width, producer->height,
-            producer->format, shader, 0, 0, false, false, false, settings, active);
+            producer->format, shader, 0, 0, false, false, false, amd_settings, active);
       }
       const auto opened = (slot.scene_motion_commands != nullptr
           ? slot.scene_motion_commands->Reset(slot.allocator.Get(), nullptr)
@@ -1195,17 +1205,20 @@ struct GuideSubmission {
         auto scene_frame = frame;
         scene_frame.commands = slot.scene_motion_commands.Get();
         scene_frame.native_motion = nullptr;
+        // SDK tags have returned to the game's declared states. The NR
+        // estimate reads only color and reuses the normalized depth later.
+        if (video_flow) scene_frame.native_depth = nullptr;
         scene_frame.want_estimated_depth = false;
         slot.scene_nvof = {};
         slot.scene_nvof_settings = {};
-        if (nvof) {
-          slot.scene_nvof = scene_motion_context->StageNvof(scene_frame, queue.Get(), nvof, input_fence,
+        if (flow_nvof) {
+          slot.scene_nvof = scene_motion_context->StageNvof(scene_frame, queue.Get(), flow_nvof, input_fence,
                                                            input_value, &slot.scene_nvof_settings);
           ordered_by_nvof |= (slot.scene_nvof.result == Result::READY || slot.scene_nvof.result == Result::WARMING);
         }
         AmdFlowReceiptDx12 flow;
         const auto result = scene_motion_context->Record(scene_frame, &slot.scene_motion, nullptr,
-            &slot.scene_motion_provenance, settings.refinement, &flow);
+            &slot.scene_motion_provenance, amd_settings.refinement, &flow);
         const auto closed = slot.scene_motion_commands->Close();
         if (SUCCEEDED(closed) && (result == Result::READY || result == Result::WARMING)) {
           slot.scene_motion_source = scene_motion_context;

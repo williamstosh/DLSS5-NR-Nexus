@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "../output_framerate.hpp"
+#include "../scene_feed.hpp"
 #include "../temporal/scene_audit_dx11.hpp"
 #include "../temporal/scene_camera_dx11.hpp"
 #include "../temporal/scene_engine.hpp"
@@ -102,15 +103,20 @@ struct Window {
   std::shared_mutex mutex;
   ID3D11DeviceContext* context = nullptr;
   uint64_t sequence = 0, epoch = 0, generation = 0;
+  uint64_t scene_generation = 0;
   output_framerate::OutputIdentity output;
   FgOwnerFn fg_owner = nullptr;
   int64_t started_ns = 0, upstream_ns = 0;
   bool blocked = false, needs_fields = false, needs_motion = false;
-  bool seen = false;
+  bool seen = false, temporal_activity = false;
   DispatchFnDx11 dispatch = nullptr;
   RetireFn retire = nullptr;
   Stream* stream = nullptr;
   Counts counts;
+
+  bool Current() const noexcept {
+    return scene_feed::Enabled() && scene_generation == scene_feed::Generation();
+  }
 };
 inline Window window;
 
@@ -128,6 +134,7 @@ inline void Reset() noexcept {
     std::unique_lock lock(window.mutex);
     ++window.generation;
     window.context = nullptr;
+    window.temporal_activity = false;
     window.counts.audit_active = false;
     window.counts.engine = {};
     window.dispatch = nullptr;
@@ -144,7 +151,8 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t sequence, uint64_t 
   // The in-engine edit needs scene motion even if the only downstream
   // request is for depth. A depth-only watch must not suppress the game.
   const bool requested = takeover && needs_motion && dispatch && retire && enabled.load(std::memory_order_relaxed);
-  if (!context || sequence == UINT64_MAX || (!needs_fields && !requested)) {
+  const auto scene_generation = scene_feed::Generation();
+  if (!scene_feed::Enabled() || !context || sequence == UINT64_MAX || (!needs_fields && !requested)) {
     Reset();
     return;
   }
@@ -152,7 +160,7 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t sequence, uint64_t 
   auto& window = internal::window;
   std::unique_lock lock(window.mutex);
   const bool same_window = window.context == context && window.epoch == epoch && window.sequence == sequence
-      && window.output == output;
+      && window.output == output && window.scene_generation == scene_generation;
   // A provider can run after TAA. Only the immediately preceding application
   // interval can suppress a later attempt. An allocated feature is not a vote.
   window.blocked = blocked || (same_window && window.upstream_ns > window.started_ns && window.upstream_ns <= now_ns);
@@ -172,6 +180,8 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t sequence, uint64_t 
   }
   window.counts.engine = engine;
   ++window.generation;
+  window.scene_generation = scene_generation;
+  window.temporal_activity = false;
   window.context = context;
   window.sequence = sequence + 1;
   window.epoch = epoch;
@@ -184,23 +194,33 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t sequence, uint64_t 
 // captured. Offscreen SDK targets can precede an arbitrary game compositor.
 // Decline takeover for that context unless a different owner is proven.
 inline void ObserveUpstream(const ID3D11DeviceContext* native, Source source, ID3D11Resource* target) noexcept {
-  if (!native || source == Source::TEMPORAL || !enabled.load(std::memory_order_relaxed)) return;
+  if (!native || source == Source::TEMPORAL || !enabled.load(std::memory_order_relaxed) || !scene_feed::Enabled()) return;
   auto& window = internal::window;
   uint64_t generation = 0;
   {
     std::shared_lock lock(window.mutex);
     // Provider contexts retain borrowed identities, never a dereferenceable
     // immediate context. The producer has already resolved its proxy.
-    if (window.context != native || !window.dispatch || !window.output || window.started_ns <= 0) return;
+    if (window.context != native || !window.dispatch || !window.output || window.started_ns <= 0 || !window.Current()) return;
     generation = window.generation;
   }
   const auto now = output_framerate::NowNs();
   const auto color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(target));
   const auto owner = color ? output_framerate::FindPresentOutput(0, color) : output_framerate::OutputIdentity{};
   std::unique_lock lock(window.mutex);
-  if (window.generation != generation || now <= window.started_ns
+  if (window.generation != generation || !window.Current() || now <= window.started_ns
       || (owner && owner != window.output)) return;
   window.upstream_ns = now;
+}
+
+// The presenting fallback must not run a second temporal edit when the game
+// retained its own pass or an indirect write is still awaiting a receipt.
+inline bool TemporalActivity(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch,
+                             const output_framerate::OutputIdentity& output) noexcept {
+  auto& window = internal::window;
+  std::shared_lock lock(window.mutex);
+  return context && window.context == context && window.sequence == sequence && window.epoch == epoch
+      && window.output == output && window.Current() && (window.temporal_activity || window.upstream_ns > window.started_ns);
 }
 
 enum class PairCamera { NONE, NATIVE_PHASE, STREAMLINE };
@@ -242,8 +262,12 @@ inline DisplayStatus QualifyDisplay(ID3D11DeviceContext* context, uint64_t seque
   std::unique_ptr<feed::MotionAudit> retired_audit;
   ue4::Fields retired_fields;
   std::unique_lock lock(window.mutex);
-  if (!context || window.context != context || window.sequence != sequence || window.epoch != epoch
+  if (!context || !window.Current() || window.context != context || window.sequence != sequence || window.epoch != epoch
       || window.output != output) return DisplayStatus::UNRELATED;
+  if (window.seen && proof.confirmed && proof.frame.sequence == sequence && proof.frame.epoch == epoch
+      && (!window.stream || !window.stream->fields.frame.sequence || proof.Matches(window.stream->fields))) {
+    window.temporal_activity = true;
+  }
   if (!window.seen || !window.stream) return DisplayStatus::UNAVAILABLE;
   auto& stream = *window.stream;
   const auto& fields = stream.fields;
@@ -276,7 +300,7 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
   auto& window = internal::window;
   std::unique_ptr<internal::Stream> stream;
   std::unique_lock lock(window.mutex);
-  if (!context || window.context != context || window.sequence != sequence || window.epoch != epoch
+  if (!context || !window.Current() || window.context != context || window.sequence != sequence || window.epoch != epoch
       || !window.seen || !window.stream) return std::nullopt;
   if (window.stream->motion_pending && !window.stream->audit) {
     const auto generation = window.generation;
@@ -290,7 +314,7 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
     }
     stream->motion_pending = false;
     lock.lock();
-    if (window.generation != generation) return std::nullopt;
+    if (window.generation != generation || !window.Current()) return std::nullopt;
     window.stream = stream.release();
   }
   if (window.stream->motion_pending) {
@@ -302,7 +326,7 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
     auto receipt = stream->audit->Poll(context, sequence, epoch);
     stream->motion_pending = false;
     lock.lock();
-    if (window.generation != generation) return std::nullopt;
+    if (window.generation != generation || !window.Current()) return std::nullopt;
     auto& counts = window.counts;
     ++counts.motion_checks;
     auto& fields = stream->fields;
@@ -344,13 +368,13 @@ inline std::optional<Receipt> Poll(ID3D11DeviceContext* context, uint64_t epoch)
   uint64_t generation = 0;
   {
     std::unique_lock lock(window.mutex);
-    if (!context || context != window.context || epoch != window.epoch || !window.stream) return std::nullopt;
+    if (!context || !window.Current() || context != window.context || epoch != window.epoch || !window.stream) return std::nullopt;
     stream.reset(std::exchange(window.stream, nullptr));
     generation = window.generation;
   }
   const auto receipt = stream->receipts.Poll(context);
   std::unique_lock lock(window.mutex);
-  if (window.generation != generation) return std::nullopt;
+  if (window.generation != generation || !window.Current()) return std::nullopt;
   if (receipt) {
     if (receipt->committed) {
       window.counts.Delivered(*receipt);
@@ -381,10 +405,10 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   FgOwnerFn fg_owner = nullptr;
   bool engine_layout = false;
   bool needs_motion = false;
-  uint64_t generation = 0;
+  uint64_t generation = 0, scene_generation = 0;
   {
     std::unique_lock lock(window.mutex);
-    if (window.context != context || window.epoch != pass.frame.epoch || window.sequence != pass.frame.sequence) {
+    if (!window.Current() || window.context != context || window.epoch != pass.frame.epoch || window.sequence != pass.frame.sequence) {
       return false;
     }
     const bool upstream = window.blocked || window.upstream_ns != 0;
@@ -392,6 +416,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     const auto& engine = window.counts.engine;
     engine_layout = pass.compute && !engine.ContradictsUe4() && ue4::Matches(pass);
     if (!engine_layout && (!pass.graph.accepted || !window.needs_fields)) return false;
+    if (engine_layout && known) window.temporal_activity = true;
     needs_motion = window.needs_motion;
     if (!known && engine_layout) ++window.counts.engine_matches;
     ++window.counts.matches;
@@ -403,6 +428,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     }
     window.seen = true;
     generation = window.generation;
+    scene_generation = window.scene_generation;
     const bool identified = engine.id == scene_feed::engine::Id::UNREAL && !engine.ambiguous
         && engine.confidence == scene_feed::engine::Confidence::eKnown && engine.modules_complete;
     dispatch = !upstream && engine_layout && (known || identified) ? window.dispatch : nullptr;
@@ -466,7 +492,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
       }
     }
     std::unique_lock lock(window.mutex);
-    if (window.generation != generation) return false;
+    if (window.generation != generation || !window.Current()) return false;
     auto& counts = window.counts;
     ++counts.audited;
     if (stream->fields.depth) ++counts.depth_deliveries;
@@ -498,10 +524,11 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   const auto current_output = [&] {
     // The owner inspects live SDK state. Do not hold the observer lock
     // while asking it, either before evaluation or before publication.
-    return !output || (output.generation == pass.frame.epoch && output_framerate::IsCurrentOutput(output)
-                       && !(fg_owner ? fg_owner(output) : output_framerate::NativeMode(output).value_or(0) != 0));
+    return enabled.load(std::memory_order_relaxed) && scene_feed::Enabled() && scene_generation == scene_feed::Generation()
+        && (!output || (output.generation == pass.frame.epoch && output_framerate::IsCurrentOutput(output)
+                        && !(fg_owner ? fg_owner(output) : output_framerate::NativeMode(output).value_or(0) != 0)));
   };
-  const bool translate = dispatch && enabled.load(std::memory_order_relaxed) && current_output();
+  const bool translate = dispatch && current_output();
   ue4::Fields fields;
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto decode_start = output_framerate::NowNs();
@@ -598,6 +625,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
 #if defined(NR_NEXUS_DEV_CONTROL)
       const auto evaluate_start = output_framerate::NowNs();
 #endif
+      if (!scene_feed::Enabled() || scene_generation != scene_feed::Generation()) return false;
       result = dispatch(request);
 #if defined(NR_NEXUS_DEV_CONTROL)
       evaluate_us = (output_framerate::NowNs() - evaluate_start) / 1000;
@@ -673,7 +701,8 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
           break;
       }
     }
-    if (window.generation == generation) {
+    if (window.generation == generation && window.Current()) {
+      window.temporal_activity |= result.has_value();
       window.stream = stream.release();
     }
   }

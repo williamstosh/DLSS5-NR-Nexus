@@ -881,6 +881,16 @@ inline void BindNativeFeature(Output* output, uintptr_t feature) {
       .tagged_source = native.tagged_source, .tagged_source_frame = native.tagged_source_frame};
 }
 
+inline bool CurrentFsrReceipt(const NativeFsrBinding& fsr, int64_t now_ns) {
+  return Fresh(fsr.receipt_ns, now_ns, PresenterCadence::STALE_NS)
+      && (!fsr.pending_submission || !fsr.pending_submission->Rejected());
+}
+
+inline bool SubmittedFsrReceipt(const NativeFsrBinding& fsr, int64_t now_ns) {
+  return (fsr.pending_submission && fsr.pending_submission->Submitted())
+      || Fresh(fsr.submitted_ns, now_ns, PresenterCadence::STALE_NS);
+}
+
 inline Snapshot ReadOutput(const Output& output, int64_t now_ns) {
   if (!output.native.routed && output.independent_variable) {
     auto snapshot = *output.independent_variable;
@@ -951,12 +961,10 @@ inline Snapshot ReadOutput(const Output& output, int64_t now_ns) {
     snapshot.declared_multiplier = native.worker_declaration.multiplier;
   }
   const auto& fsr = output.fsr;
-  if (Fresh(fsr.receipt_ns, now_ns, PresenterCadence::STALE_NS)
-      && (!fsr.pending_submission || !fsr.pending_submission->Rejected())) {
+  if (CurrentFsrReceipt(fsr, now_ns)) {
     snapshot.native_fsr_multiplier = fsr.multiplier;
     snapshot.native_fsr30 = fsr.legacy;
-    snapshot.native_fsr_submitted = (fsr.pending_submission && fsr.pending_submission->Submitted())
-        || Fresh(fsr.submitted_ns, now_ns, PresenterCadence::STALE_NS);
+    snapshot.native_fsr_submitted = SubmittedFsrReceipt(fsr, now_ns);
   }
   return snapshot;
 }
@@ -1172,6 +1180,35 @@ inline uint64_t ObserveNativeFsrConfiguration(uint64_t provider, uintptr_t conte
     }
   }
   return fsr.epoch;
+}
+
+// Query one application registration without resolving SDK proxies or
+// measuring cadence. A game can bind before its first queue submission.
+struct GameInputBinding {
+  OutputIdentity output;
+  uintptr_t native_output = 0;
+  uint64_t viewport_generation = 0;
+  std::optional<uint32_t> mode;
+  uint64_t fsr_epoch = 0;
+  bool fsr_submitted = false;
+  bool operator==(const GameInputBinding&) const = default;
+
+  bool HasCandidate() const { return fsr_epoch || (viewport_generation && (!mode || *mode != 0)); }
+};
+
+inline GameInputBinding ReadGameInputBinding(uintptr_t swapchain, int64_t now) {
+  std::shared_lock lock(internal::state.mutex);
+  const auto it = internal::state.present.find(swapchain);
+  if (it == internal::state.present.end()) return {};
+  const auto& output = it->second;
+  const auto* options = internal::Options(output.native);
+  const auto& fsr = output.fsr;
+  return {.output = output.identity, .native_output = output.native_swapchain,
+          .viewport_generation = output.native.viewport ? output.native.generation : 0,
+          .mode = options ? std::optional(options->mode) : std::nullopt,
+          .fsr_epoch = fsr.epoch,
+          .fsr_submitted = fsr.epoch && (output.native.routed || !output.independent_variable)
+              && internal::CurrentFsrReceipt(fsr, now) && internal::SubmittedFsrReceipt(fsr, now)};
 }
 
 inline uint64_t BeginNativeFsrGenerate(uint64_t provider, uintptr_t context, bool legacy, uintptr_t source, uint64_t frame) {

@@ -305,17 +305,19 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
           "A new Present recipe keeps the game's archived guide value.");
   }
   auto old_guides = profile::Snapshot();
-  old_guides["NRPresentGuides"] = 0u;
-  const auto prior_taa = runtime::kSetSceneTaa.Get();
-  commit(runtime::kSetSceneTaa, 1.f);
+  old_guides.update({{"NRPresentGuides", 0u}, {"NRNativeDlaa", 1u}, {"NRMotionEstimator", 1u}, {"NRAmdFlowRefinement", 0u}});
+  const auto prior_motion = runtime::kSetMotionEstimator.Get();
+  const auto prior_sr = runtime::kSetUnifiedDlssSr.Get();
+  commit(runtime::kSetMotionEstimator, 0.f);
   profile::Assign(3, old_guides);
   settle();
   select(3);
   Check(runtime::ReadPresentRestoreRaw("NRPresentGuides") == "2" && disk().slots[3].snapshot.at("NRPresentGuides") == 0u,
         "The saved Slot retains zero without replacing the game's archived value.");
-  Check(runtime::kSetSceneTaa.Get() == 1.f && !disk().slots[3].snapshot.contains("NRSceneTAA"),
-        "A legacy Slot does not overwrite or absorb the game's experimental TAA preference.");
-  commit(runtime::kSetSceneTaa, prior_taa);
+  Check(runtime::kSetMotionEstimator.Get() == 0.f && runtime::kSetUnifiedDlssSr.Get() == prior_sr
+            && !profile::Snapshot().contains("NRMotionEstimator") && disk().slots[3].snapshot.at("NRMotionEstimator") == 1u,
+        "A legacy Slot cannot change the shared motion estimator or enable SR from its archived DLAA request.");
+  commit(runtime::kSetMotionEstimator, prior_motion);
   profile::Request(profile::Action::UNDO);
   settle();
   Check(runtime::preset_ui::ReadSetting("NRPresentGuides") == 2u,
@@ -334,8 +336,11 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
   settle();
   profile::Assign(3, profile::Snapshot(), true);
   settle();
-  Check(disk().slots[3].snapshot.at("NRPresentGuides") == 0u && !runtime::ReadPresentRestoreRaw("NRPresentGuides"),
-        "Editing and saving the picture preserves the Slot's archived zero.");
+  const auto saved_picture = disk().slots[3].snapshot;
+  Check(saved_picture.at("NRPresentGuides") == 0u && !runtime::ReadPresentRestoreRaw("NRPresentGuides")
+            && saved_picture.at("NRNativeDlaa") == 1u && saved_picture.at("NRMotionEstimator") == 1u
+            && saved_picture.at("NRAmdFlowRefinement") == 0u,
+        "Editing and saving the picture preserves the Slot's archived zero and motion choices.");
   seed();
 
   if (test_case == "profiles") {
@@ -355,46 +360,43 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
     const auto original = runtime::ReadFgRouteRaw();
     const auto route = runtime::ReadFgRouteIntent().route;
     const auto guides = Read("NRPresentGuides");
-    const auto motion = Read("NRSceneMotionPolicy");
+    const auto saved_feed = runtime::ReadPresentRestoreRaw("NRSceneFeed");
+    const auto original_feed = runtime::kSetSceneFeed.Get();
+    commit(runtime::kSetSceneFeed, 0.f);
     const runtime::FgRenderScope render;
     for (const auto algorithm : {pipeline::routes::Algorithm::VFG, pipeline::routes::Algorithm::XESS}) {
       const auto selected = static_cast<uint32_t>(algorithm);
-      if (algorithm == pipeline::routes::Algorithm::XESS) {
-        Check(runtime::WriteFgRouteGroup({{"NRTemporalGuideEstimation", "0"}}), "Set an explicit disabled estimation switch.");
-      }
       Check(runtime::RememberPendingFgAlgorithm(selected), "Save the player's unfinished algorithm selection.");
       pump();
       const auto pending = runtime::ReadFgRouteRaw();
-      if (algorithm == pipeline::routes::Algorithm::VFG) {
-        // A participating field changed on disk after the player's selection.
-        const char* field = "NRIndependentVFGMultiplier";
+      constexpr const char* field = "NRIndependentVFGMultiplier";
+      const bool edit_rate = algorithm == pipeline::routes::Algorithm::VFG;
+      if (edit_rate) {
         Check(WritePrivateProfileStringA(runtime::kConfigSection, field, "4", ini_path.c_str()) != FALSE,
               "Stage an external rate edit.");
-        Check(adapter::Apply(automatic, true, true, &error), "Queue automatic sources against a changed disk revision.");
-        pump();
-        Check(Read(field) == "4" && runtime::ReadFgRouteRaw() == pending && !runtime::TemporalGuideEstimationEnabled()
-                  && Read("NRPresentGuides") == guides && Read("NRSceneMotionPolicy") == motion,
-              "A conflicting rate edit prevents both the replacement stamp and the source changes.");
+      }
+      Check(adapter::Apply(automatic, true, true, &error), "Restore Scene Feed with a pending algorithm.");
+      pump();
+      Check(runtime::kSetSceneFeed.Get() == 1.f && Read("NRPresentGuides") == guides
+                && runtime::ReadFgRouteRaw() == pending && cfg::Decode(pending, data::ExecutableOwner()).pending_algorithm == selected
+                && runtime::ReadFgRouteIntent().route == route && Read(cfg::PENDING_EDIT) == pending.at(cfg::PENDING_EDIT),
+            "Restoring Scene Feed keeps the exact pending stamp and the selected FG route.");
+      Check(adapter::Undo(&error), "Undo the Scene Feed change.");
+      pump();
+      Check(runtime::ReadFgRouteRaw() == pending && runtime::kSetSceneFeed.Get() == 0.f
+                && Read(cfg::PENDING_EDIT) == pending.at(cfg::PENDING_EDIT) && Read("NRPresentGuides") == guides,
+            "Undo restores the disabled Scene Feed without rewriting the FG stamp or retired metadata.");
+      if (edit_rate) {
+        Check(Read(field) == "4", "An unrelated external rate edit survives both operations.");
         const auto saved = cfg::Value(pending, field);
         Check(WritePrivateProfileStringA(runtime::kConfigSection, field, saved ? saved->c_str() : nullptr, ini_path.c_str()) != FALSE,
               "Restore the isolated rate fixture.");
       }
-      Check(adapter::Apply(automatic, true, true, &error), "Queue automatic sources with a pending algorithm.");
-      pump();
-      const auto applied = runtime::ReadFgRouteRaw();
-      Check(runtime::TemporalGuideEstimationEnabled() && Read("NRSceneMotionPolicy") == "0" && Read("NRPresentGuides") == guides
-                && cfg::Decode(applied, data::ExecutableOwner()).pending_algorithm == selected
-                && runtime::ReadFgRouteIntent().route == route && Read(cfg::PENDING_EDIT) == applied.at(cfg::PENDING_EDIT),
-            "Automatic sources preserve the pending algorithm on disk without adopting a new route.");
-      Check(adapter::Undo(&error), "Queue automatic source undo.");
-      pump();
-      Check(runtime::ReadFgRouteRaw() == pending && !runtime::TemporalGuideEstimationEnabled()
-                && Read(cfg::PENDING_EDIT) == pending.at(cfg::PENDING_EDIT)
-                && Read("NRPresentGuides") == guides && Read("NRSceneMotionPolicy") == motion,
-            "Undo restores the original stamp and the missing or disabled source settings.");
     }
-    Check(runtime::WriteFgRouteGroup({{cfg::PENDING_EDIT, cfg::Value(original, cfg::PENDING_EDIT)},
-                                      {"NRTemporalGuideEstimation", cfg::Value(original, "NRTemporalGuideEstimation")}})
+    runtime::kSetSceneFeed.Store(original_feed);
+    Check(WritePrivateProfileStringA(runtime::kConfigSection, "NRSceneFeed", saved_feed ? saved_feed->c_str() : nullptr,
+                                     ini_path.c_str()) != FALSE, "Restore Scene Feed including its original key presence.");
+    Check(runtime::WriteFgRouteGroup({{cfg::PENDING_EDIT, cfg::Value(original, cfg::PENDING_EDIT)}})
               && runtime::ReadFgRouteRaw() == original, "Restore the initial FG selection.");
   }
 
@@ -420,12 +422,57 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
     const auto baseline = profile::Snapshot();
     const auto fg = runtime::ReadFgRouteRaw();
     const auto sr = runtime::kSetUnifiedDlssSr.Get();
-    const auto motion = runtime::kSetSceneMotionPolicy.Get();
+    const auto motion = runtime::kSetMotionEstimator.Get();
+    const auto feed = runtime::kSetSceneFeed.Get();
+    const auto target_mode = runtime::kSetDlssSrMode.Get();
+    const auto supplied = [](const files::Document& document, bool include_game = true) {
+      Json values = Json::object();
+      for (const auto& row : adapter::Preview(document, include_game)) {
+        if (row.supplied && (row.apply || std::string_view(row.status) == "Unchanged")) values[row.key] = row.after;
+      }
+      return values;
+    };
+    const auto* input_rule = files::FindRule("NRFrameGenerationInput");
+    Check(input_rule && adapter::ValidateValue(*input_rule, 0u) && adapter::ValidateValue(*input_rule, 4u)
+              && adapter::ValidateValue(*input_rule, 5u) && !adapter::ValidateValue(*input_rule, 6u),
+          "FG accepts the original explicit inputs and the separate Auto request.");
+    const files::Document old_dlaa{.scope = FULL, .settings = {{"NRNativeDlaa", 1u}, {"NRTemporalGuideEstimation", true}}};
+    const Json migrated = {{"NRUnifiedDLSSSR", true}, {"NRDLSSSRMode", 6u}};
+    Check(supplied(old_dlaa) == migrated && supplied(old_dlaa, false).empty()
+              && supplied({.scope = QUALITY, .settings = old_dlaa.settings}).empty(),
+          "Only an opted-in legacy Full backup can move active standalone DLAA to the native SR target.");
+    auto inactive = old_dlaa;
+    inactive.settings["NRTemporalGuideEstimation"] = false;
+    Check(supplied(inactive).empty(), "A disabled legacy estimator cannot turn on SR.");
+    inactive.settings.erase("NRTemporalGuideEstimation");
+    Check(supplied(inactive) == (runtime::LegacyEstimationWasEnabled() ? migrated : Json::object()),
+          "A missing flag uses only the old local estimation setting.");
+    auto modern = old_dlaa;
+    modern.settings["NRDLSSSRMode"] = 0u;
+    Check(supplied(modern) == Json{{"NRDLSSSRMode", 0u}},
+          "An explicit follow-game target wins over stale DLAA metadata without turning on SR.");
+    modern.settings.erase("NRDLSSSRMode");
+    modern.settings["NRSceneFeed"] = false;
+    Check(supplied(modern) == Json{{"NRSceneFeed", false}}, "Scene Feed identifies a modern sparse backup.");
+    const auto raw_sr = runtime::ReadPresentRestoreRaw("NRUnifiedDLSSSR");
+    const auto raw_mode = runtime::ReadPresentRestoreRaw("NRDLSSSRMode");
+    Check(adapter::Apply(old_dlaa, true, true, &error) && runtime::kSetUnifiedDlssSr.Get() == 1.f
+              && runtime::kSetDlssSrMode.Get() == 6.f && runtime::ReadFgRouteRaw() == fg
+              && adapter::Undo(&error) && runtime::kSetUnifiedDlssSr.Get() == sr && runtime::kSetDlssSrMode.Get() == target_mode
+              && runtime::ReadPresentRestoreRaw("NRUnifiedDLSSSR") == raw_sr
+              && runtime::ReadPresentRestoreRaw("NRDLSSSRMode") == raw_mode,
+          "Applying and undoing a DLAA migration preserves key presence and never changes FG.");
+    const auto initial_serial = profile::serial;
+    adapter::preview = {.scope = FULL, .settings = {{"NRPresentGuides", 2u}, {"NRNativeDlaa", 1u},
+                                                   {"NRTemporalGuideEstimation", true}, {"NRMotionEstimator", 0u}}};
+    Check(!adapter::AssignPreviewToSlot(3) && !profile::state.slots[3].populated && profile::serial == initial_serial,
+          "A Full backup without any NR picture fields cannot create an empty Slot from the current game.");
     for (int index = 3; index < 6; ++index) {
       const auto value = static_cast<unsigned>(index - 3);
       auto stored = baseline;
       stored.update({{"NRHookPoint", value}, {"NRPasses", 1u}, {"NRPass2Stage", 1u}, {"NRPass3Stage", 2u},
-                     {"NRPass4Stage", 3u}, {"NRPass4Intensity", 0.375f}, {"NRPresentGuides", value}});
+                     {"NRPass4Stage", 3u}, {"NRPass4Intensity", 0.375f}, {"NRPresentGuides", value},
+                     {"NRNativeDlaa", 1u}, {"NRMotionEstimator", 0u}, {"NRNvofPreset", value}, {"NRAmdFlowRefinement", 1u}});
       adapter::export_document = files::Document{.scope = QUALITY_MULTIPASS, .settings = stored};
       const auto shared = adapter::ExportSnapshot(QUALITY_MULTIPASS, {{"name", "Legacy Slot"}});
       Check(files::Parse(files::Serialize(shared), &adapter::preview, &error)
@@ -438,18 +485,30 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
       settle();
       Check(disk().slots[index].snapshot == stored, "Slot assignment persists the complete saved profile.");
       select(index);
-      stored.erase("NRPresentGuides");
+      data::RemoveSlotMetadata(stored);
       Check(profile::Snapshot() == stored && runtime::ReadPresentRestoreRaw("NRPresentGuides") == original_guides
                 && profile::ResolveSlot(index, disk().slots[index]).at("NRPresentGuides") == value
                 && runtime::ReadFgRouteRaw() == fg && runtime::kSetUnifiedDlssSr.Get() == sr
-                && runtime::kSetSceneMotionPolicy.Get() == motion,
+                && runtime::kSetMotionEstimator.Get() == motion && runtime::kSetSceneFeed.Get() == feed
+                && runtime::kSetDlssSrMode.Get() == target_mode,
             "Selecting a saved Slot restores stages and keeps archived metadata separate from the game.");
-      Check(!adapter::Capture(QUALITY_MULTIPASS, {}).settings.contains("NRPresentGuides"),
-            "New quality captures never absorb an active legacy override.");
+      const auto captured = adapter::Capture(QUALITY_MULTIPASS, {}).settings;
+      Check(!captured.contains("NRPresentGuides") && !captured.contains("NRNativeDlaa")
+                && !captured.contains("NRSceneFeed") && !captured.contains("NRMotionEstimator")
+                && !captured.contains("NRAmdFlowRefinement") && !captured.contains("NRNvofPreset"),
+            "New quality captures never absorb shared settings or an active legacy override.");
     }
+    const auto active_state = encoded(profile::state);
+    const auto active_serial = profile::serial;
+    adapter::compatibility = false;
+    adapter::preview = {.scope = QUALITY, .settings = {{"NRPresentGuides", 0u}, {"NRMotionEstimator", 1u}}};
+    Check(!adapter::AssignPreviewToSlot(5, false) && profile::active == 5 && encoded(profile::state) == active_state
+              && profile::serial == active_serial && profile::undo.available && profile::undo.configuration,
+          "An assignment with every field skipped preserves selection and the pending Slot Undo.");
     const auto original_slot = disk().slots[3].snapshot;
-    adapter::preview = {.scope = FULL, .settings = {{"NRPresentGuides", 2u}, {"NRSceneMotionPolicy", 1u},
-                                                  {"NRSceneTAA", true}, {"NRIntensity", 0.5f}}};
+    adapter::preview = {.scope = FULL, .settings = {{"NRPresentGuides", 2u}, {"NRSceneFeed", false},
+                                                  {"NRDLSSSRMode", 6u}, {"NRMotionEstimator", 1u},
+                                                  {"NRAmdFlowRefinement", 0u}, {"NRIntensity", 0.5f}}};
     adapter::compatibility = true;
     Check(adapter::AssignPreviewToSlot(3), "Assign NR fields from a Full backup.");
     settle();

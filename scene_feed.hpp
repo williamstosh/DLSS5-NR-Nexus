@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <mutex>
@@ -20,6 +21,20 @@ namespace renodx::addons::dlss5::scene_feed {
 using temporal_guides::Frame;
 using temporal_guides::Rect;
 using output_framerate::OutputIdentity;
+
+// This switch belongs to discovery. SDK imports, flow, and the FG input
+// protocol keep their own owners. Never reuse a candidate across off/on.
+inline std::atomic_bool enabled{true};
+inline std::atomic_uint64_t discovery_generation{1};
+
+inline bool Enabled() noexcept { return enabled.load(std::memory_order_acquire); }
+inline uint64_t Generation() noexcept { return discovery_generation.load(std::memory_order_acquire); }
+
+inline void SetEnabled(bool value) noexcept {
+  if (enabled.exchange(value, std::memory_order_acq_rel) != value) {
+    discovery_generation.fetch_add(1, std::memory_order_release);
+  }
+}
 
 enum class Source : uint8_t { NONE, GAME, DISCOVERED, RECONSTRUCTED, AMD, NVOF, PLANE, NEUTRAL };
 enum class Consumer : uint8_t { NR, SR, FG, GUIDES, GAME_TAA };
@@ -187,6 +202,15 @@ inline Plan Resolve(const Frame& frame, Demand demand, Evidence evidence) {
   return plan;
 }
 
+struct SrSize {
+  uint32_t render_width = 0, render_height = 0, output_width = 0, output_height = 0;
+
+  bool Valid() const {
+    return render_width && render_height && render_width <= output_width && render_height <= output_height;
+  }
+  bool NativeSize() const { return Valid() && render_width == output_width && render_height == output_height; }
+};
+
 struct Receipt {
   uint64_t sequence = 0, count = 0;
   Source motion = Source::NONE, depth = Source::NONE;
@@ -197,6 +221,7 @@ inline constexpr int64_t MAX_AGE_NS = 250'000'000;
 struct ObservedBase {
   uint64_t sequence = 0;
   int64_t observed_ns = 0;
+  uint32_t width = 0, height = 0;
 };
 
 // Metadata only. The API owner retains every resource, fence and lifetime.
@@ -207,11 +232,30 @@ struct Snapshot {
   int64_t observed_ns = 0;
   Plan plan;
   std::array<Receipt, 5> consumers{};
+  std::array<uint64_t, 5> active_since{};
+  SrSize sr_size;
   std::array<ObservedBase, temporal_backend::RING_SIZE> bases{};
+
+  // An output can keep advancing for other readers. Preserve historical
+  // counters but don't revive an earlier admission after a toggle or a
+  // change between an in-game pass and the final output.
+  void UpdateReaders(const Demand& next, uint64_t sequence) {
+    const std::array active{next.nr, next.sr, next.fg, next.Any(), next.sr && !next.sr_requires_flow};
+    for (size_t index = 0; index < active.size(); ++index) {
+      if (!active[index]) {
+        active_since[index] = 0;
+      } else if (!active_since[index] || (index == static_cast<size_t>(Consumer::SR)
+                 && next.sr_requires_flow != plan.demand.sr_requires_flow)) {
+        active_since[index] = sequence;
+      }
+    }
+  }
 
   // Advancing after a long pause must not refresh a previous reader's age.
   bool Recent(Consumer reader, int64_t now_ns) const {
-    const auto sequence = consumers[static_cast<size_t>(reader)].sequence;
+    const auto index = static_cast<size_t>(reader);
+    const auto sequence = consumers[index].sequence;
+    if (!active_since[index] || sequence < active_since[index]) return false;
     const auto& base = bases[sequence % bases.size()];
     return sequence && sequence == base.sequence && now_ns >= base.observed_ns && now_ns - base.observed_ns <= MAX_AGE_NS;
   }
@@ -254,11 +298,13 @@ inline void Observe(const Frame& frame, uint64_t epoch, const Plan& plan, int64_
   slot.frame = frame;
   slot.epoch = epoch;
   slot.observed_ns = now_ns;
+  slot.UpdateReaders(plan.demand, frame.source.sequence);
   slot.plan = plan;
   if (had_pair && !plan.reliable_pair && plan.availability != Availability::ABSENT) {
     slot.plan.availability = Availability::LOST;
   }
-  slot.bases[frame.source.sequence % slot.bases.size()] = {frame.source.sequence, now_ns};
+  slot.bases[frame.source.sequence % slot.bases.size()] = {
+      frame.source.sequence, now_ns, frame.region.width, frame.region.height};
 }
 
 // Actual resource ordering is sometimes known only at the SR/NR/FG read
@@ -301,7 +347,7 @@ inline void Refine(const OutputIdentity& output, uint64_t epoch, uint64_t sequen
 }
 
 inline void Record(const OutputIdentity& output, uint64_t epoch, uint64_t sequence,
-                   Consumer consumer, Source motion, Source depth) {
+                   Consumer consumer, Source motion, Source depth, SrSize size = {}) {
   if (!output || !sequence || !epoch) return;
   const std::unique_lock lock(diagnostics.mutex);
   for (auto& slot : diagnostics.outputs) {
@@ -309,6 +355,15 @@ inline void Record(const OutputIdentity& output, uint64_t epoch, uint64_t sequen
         || slot.bases[sequence % slot.bases.size()].sequence != sequence) continue;
     auto& receipt = slot.consumers[static_cast<size_t>(consumer)];
     if (receipt.sequence > sequence && slot.frame.source.sequence != sequence) return;
+    if (consumer == Consumer::SR) {
+      const auto& base = slot.bases[sequence % slot.bases.size()];
+      // A Present edit operates at the final input size. In-game sizes
+      // belong to the confirmed writer, which may finish several frames late.
+      if (slot.plan.demand.sr_requires_flow && !size.Valid()) {
+        size = {base.width, base.height, base.width, base.height};
+      }
+      slot.sr_size = size;
+    }
     receipt = {.sequence = sequence, .count = receipt.count + (receipt.sequence != sequence),
                .motion = motion, .depth = depth};
     return;

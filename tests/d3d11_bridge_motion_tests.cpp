@@ -80,6 +80,7 @@ int main() { return ProbeFormats(); }
 #include <d3dcompiler.h>
 #include <DirectXPackedVector.h>
 #include <nlohmann/json.hpp>
+#define NR_NEXUS_TEST_SCENE_INPUTS
 #include <dlssnr.hpp>
 #include "inline_execution_trace.hpp"
 // Reuse the established host types and checks, without executing its matrix.
@@ -446,7 +447,7 @@ void CheckInlineGuideSelection(ID3D11DeviceContext* context, const NVSDK_NGX_Han
   auto* depth = params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_Depth);
   const auto old_legacy = native::present_guides.load();
   const auto old_estimation = native::temporal_guide_estimation_enabled.load();
-  const auto old_policy = native::scene_motion_policy.load();
+  const auto old_policy = native::scene_motion_comparison.load();
   const auto verify = [](ID3D12Resource* texture, ID3D12Resource* twin, uint32_t expected) {
     Check(texture != nullptr, "an inline NR guide has a real D3D12 binding");
     const auto bytes = Read12(texture, 4, texture == twin ? D3D12_RESOURCE_STATE_COMMON
@@ -506,17 +507,17 @@ void CheckInlineGuideSelection(ID3D11DeviceContext* context, const NVSDK_NGX_Han
   constexpr uint32_t game_depth = 0x3ec00000;   // R32F 0.375.
   constexpr uint32_t plane = 0x3f000000;        // R32F 0.5.
   native::temporal_guide_estimation_enabled.store(true);
-  native::scene_motion_policy.store(0);
+  native::scene_motion_comparison.store(0);
   for (uint32_t legacy : {2u, 1u, 0u}) {
     native::present_guides.store(legacy);
     evaluate(handle, true, game_motion, game_depth, 0);
   }
-  native::scene_motion_policy.store(1);
+  native::scene_motion_comparison.store(1);
   native::present_guides.store(1);
   evaluate(handle, true, 0, game_depth, 1);
   native::present_guides.store(2);
   evaluate(handle, true, 0, game_depth, 0);
-  native::scene_motion_policy.store(0);
+  native::scene_motion_comparison.store(0);
   evaluate(handle, true, game_motion, game_depth, 1);
   sr::FrameDx11 temporal{.source = sr::Source::TEMPORAL, .immediate = context, .color = {color},
                          .motion = {motion}, .depth = {depth}, .output = {output}};
@@ -533,7 +534,7 @@ void CheckInlineGuideSelection(ID3D11DeviceContext* context, const NVSDK_NGX_Han
   parameters.Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, 5u);
   evaluate(reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xd588}), false);
   evaluate(handle, true, game_motion, plane);
-  native::scene_motion_policy.store(1);
+  native::scene_motion_comparison.store(1);
   evaluate(handle, true, 0, plane);
   native::present_guides.store(2);
   evaluate(handle, true, 0, plane, 0);
@@ -544,7 +545,7 @@ void CheckInlineGuideSelection(ID3D11DeviceContext* context, const NVSDK_NGX_Han
   parameters.Set(NVSDK_NGX_Parameter_MotionVectors, motion);
   parameters.Set(NVSDK_NGX_Parameter_Depth, depth);
   parameters.Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, 0u);
-  native::scene_motion_policy.store(old_policy);
+  native::scene_motion_comparison.store(old_policy);
   native::temporal_guide_estimation_enabled.store(old_estimation);
   native::present_guides.store(old_legacy);
   std::cout << "PASS mixed DX11 NR guides, native SR isolation, temporal provenance and depth-only fallback\n";
@@ -2084,16 +2085,30 @@ int main(int argc, char** argv) {
           D3D11_BIND_SHADER_RESOURCE, uv_pixels.data(), width * sizeof(uint32_t));
       const auto low_depth = make_texture(width, height, DXGI_FORMAT_R32_FLOAT,
           D3D11_BIND_SHADER_RESOURCE, reversed_z.data(), width * sizeof(float));
+      namespace upscaler = renodx::addons::dlss5::sr;
+      enum class Link { NONE, EXACT, COLOR, DEPTH, PHASE, SECOND, CUT };
+      const auto private_output = make_texture(full.width, full.height, DXGI_FORMAT_R16G16B16A16_FLOAT,
+          D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, output_pixels.data(), full.width * 8);
+      NVSDK_NGX_Handle* translated_handle = nullptr;
+      auto translated = sr;
+      translated.Set(NVSDK_NGX_Parameter_Output, static_cast<ID3D11Resource*>(private_output.Get()));
+      translated.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,
+          int(NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes
+              | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted));
+      translated.Set(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X, 0u);
+      translated.Set(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y, 0u);
+      translated.Set(NVSDK_NGX_Parameter_Reset, 0);
       struct DecodedCase {
         uint32_t legacy = 0;
         bool stale = false, wrong_output = false, force_flow = false, taau = false;
         bool game_motion = false, game_depth = false;
         bool audited = false, no_motion = false, no_depth = false;
+        Link link = Link::NONE;
       };
       const auto decoded_frame = [&](DecodedCase test) {
         native::present_guides.store(test.legacy);
         native::temporal_guide_estimation_enabled.store(test.force_flow);
-        native::scene_motion_policy.store(test.force_flow ? 1u : 0u);
+        native::scene_motion_comparison.store(test.force_flow ? 1u : 0u);
         const auto grid = (test.taau ? render : full);
         const auto& motion = (test.taau ? low_motion : present_motion);
         const auto& depth = (test.taau ? low_depth : present_depth);
@@ -2113,19 +2128,38 @@ int main(int argc, char** argv) {
           };
           ID3D11Texture2D* game_motion = nullptr;
           ID3D11Texture2D* game_depth = nullptr;
-          if (test.game_motion || test.game_depth) {
-            auto inputs = sr;
+          const bool offscreen = test.link != Link::NONE;
+          if (test.game_motion || test.game_depth || offscreen) {
+            const auto* const handle = offscreen ? translated_handle : sr_handle;
+            std::optional<upscaler::SourceScope> scope;
+            if (offscreen) scope.emplace(upscaler::Source::FFX, upscaler::ReadSettings());
+            auto inputs = offscreen ? translated : sr;
             inputs.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, .25f);
             inputs.Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, -.25f);
-            if (!test.game_motion) inputs.Set(NVSDK_NGX_Parameter_MotionVectors, static_cast<ID3D11Resource*>(nullptr));
-            if (!test.game_depth) inputs.Set(NVSDK_NGX_Parameter_Depth, static_cast<ID3D11Resource*>(nullptr));
-            Check(NVSDK_NGX_SUCCEED(native::Ngx11Evaluate(0, "Present mixed guides", context.Get(), sr_handle, &inputs, write)),
-                "the game writes this application's SR output before Present");
-            const auto sequence = native::features.at(sr_handle).sr_sequence;
+            if (!offscreen && !test.game_motion) inputs.Set(NVSDK_NGX_Parameter_MotionVectors, static_cast<ID3D11Resource*>(nullptr));
+            if (!offscreen && !test.game_depth) inputs.Set(NVSDK_NGX_Parameter_Depth, static_cast<ID3D11Resource*>(nullptr));
+            Check(NVSDK_NGX_SUCCEED(native::Ngx11Evaluate(0, "Present mixed guides", context.Get(), handle, &inputs, [&] {
+              if (!offscreen) return write();
+              raw_context->UpdateSubresource(private_output.Get(), 0, nullptr, output_pixels.data(), full.width * 8, 0);
+              return NVSDK_NGX_Result_Success;
+            })), "the game writes this application's SR output before Present");
+            if (offscreen) {
+              scope.reset();
+              write();
+              if (test.link == Link::SECOND) {
+                native::ObserveUpstreamDx11({.source = upscaler::Source::XESS,
+                    .context = reinterpret_cast<uintptr_t>(handle), .immediate = raw_context,
+                    .output = {.resource = private_output.Get()}, .output_width = full.width, .output_height = full.height});
+              }
+            }
+            const auto sequence = native::features.at(handle).sr_sequence;
             const auto capture = std::ranges::find_if(native::present_guide_sets, [&](const auto& set) {
-              return set.source_handle == sr_handle && set.sr_sequence == sequence && set.serial != 0;
+              return set.source_handle == handle && set.sr_sequence == sequence && set.serial != 0;
             });
             Check(capture != std::ranges::end(native::present_guide_sets), "the SR observation captures individual fields");
+            if (offscreen) Check(!capture->output && !capture->dx11_ordered_sr_output
+                    && capture->dx11_scene.color && capture->dx11_scene.depth,
+                "the translated scene owns no presentation color or FG guide route");
             game_motion = capture->motion11;
             game_depth = capture->depth11;
           } else {
@@ -2139,6 +2173,16 @@ int main(int argc, char** argv) {
                         .width = full.width + test.wrong_output, .height = full.height},
               .width = grid.width, .height = grid.height, .jitter_x = -.375f, .jitter_y = .125f,
               .motion = motion, .depth = depth, .discovered_motion = test.audited, .jitter_known = !test.audited};
+          if (offscreen) {
+            // Supply only the observer's same-frame UE4 pass evidence. The
+            // model must still use the actual, independently cloned resources.
+            auto& fields = *stream.scene_fields;
+            fields.color_id = scene::dx11::internal::SurfaceId(test.link == Link::COLOR ? private_output.Get() : output.Get());
+            fields.depth_id = scene::dx11::internal::SurfaceId(test.link == Link::DEPTH ? low_depth.Get() : present_depth.Get());
+            fields.jitter_x = test.link == Link::PHASE ? -.25f : .25f;
+            fields.jitter_y = -.25f;
+            stream.nr_scene_view = test.link != Link::CUT;
+          }
           if (test.no_motion) stream.scene_fields->motion.Reset();
           if (test.no_depth) stream.scene_fields->depth.Reset();
           native::RunPresentPath(&application.queue, &application, false, native::OrdinaryPresentColorTurn::PRESENT);
@@ -2171,8 +2215,8 @@ int main(int argc, char** argv) {
               "the DX11 bridge preserves both unpadded guide grids and the output-size color");
           Check(model.motion_scale_x == (use_game_motion ? 1.f : static_cast<float>(expected_motion.width))
                     && model.motion_scale_y == (use_game_motion ? 1.f : static_cast<float>(expected_motion.height))
-                    && model.jitter_x == 0.f && model.jitter_y == 0.f && model.depth_inverted == !test.game_depth,
-              "UV motion scales by the bound grid, current color has no jitter and only game depth is forward Z");
+                    && model.jitter_x == 0.f && model.jitter_y == 0.f && model.depth_inverted == (offscreen || !test.game_depth),
+              "UV motion scales by the bound grid, current color has no jitter and the current depth convention is preserved");
           if (test.taau && supplied) {
             Check(std::memcmp(Read11(twins.motion11, 4).data(), uv_pixels.data(), uv_pixels.size() * sizeof(uint32_t)) == 0,
                 "the shared motion texture retains both signed UV channels through the last texel");
@@ -2226,6 +2270,26 @@ int main(int argc, char** argv) {
       decoded_frame({.taau = true, .game_depth = true});
       decoded_frame({.legacy = 2, .taau = true, .game_motion = true});
       decoded_frame({.taau = true, .game_motion = true, .game_depth = true});
+      {
+        const auto was_enabled = upscaler::enabled.exchange(true);
+        source_create_result = reinterpret_cast<NVSDK_NGX_Handle*>(uintptr_t{0xD524});
+        {
+          const upscaler::SourceScope scope(upscaler::Source::FFX, upscaler::ReadSettings());
+          Check(NVSDK_NGX_SUCCEED(native::HookedCreateFeature11Slot<0>(context.Get(), native::kFeatureDlss,
+                    &translated, &translated_handle)) && translated_handle == source_create_result,
+              "the translated SR source has a live generation");
+        }
+        decoded_frame({.game_motion = true, .game_depth = true, .link = Link::EXACT});
+        for (const auto reason : {Link::COLOR, Link::DEPTH, Link::PHASE, Link::SECOND, Link::CUT}) {
+          decoded_frame({.link = reason});
+        }
+        decoded_frame({.stale = true, .link = Link::EXACT});
+        decoded_frame({.game_motion = true, .game_depth = true, .link = Link::EXACT});
+        Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeature11Slot<0>(translated_handle)), "release translated SR");
+        upscaler::enabled.store(was_enabled);
+        source_create_result = sr_handle;
+        std::cout << "PASS FG-off Present uses a translated SR pair only for the same verified UE4 scene\n";
+      }
       companion::modules.current->create = +[](const renodx::addons::dlss5::temporal_backend::CreateDx12*, void**) noexcept {
         return renodx::addons::dlss5::temporal_backend::Result::UNSUPPORTED;
       };
@@ -2233,7 +2297,7 @@ int main(int argc, char** argv) {
       decoded_frame({.legacy = 1, .force_flow = true, .taau = true});
       // The downstream FG fixture borrows these twins as full-size game guides.
       decoded_frame({.force_flow = true});
-      native::scene_motion_policy.store(0);
+      native::scene_motion_comparison.store(0);
       native::temporal_guide_estimation_enabled.store(false);
       stream.scene_fields.reset();
       std::cout << "PASS DX11 NR decoded UV motion, reversed depth, stale frame, legacy values and forced flow\n";
@@ -2389,6 +2453,18 @@ int main(int argc, char** argv) {
           *result = &substitute;
           return backend::Result::READY;
         };
+        reader->create_native_guides = reader->create;
+        reader->record_native_guides = +[](void*, const backend::FrameDx12* frame, backend::OutputDx12* result,
+            backend::MotionSourceDx12* origin) noexcept {
+          if (frame->want_estimated_depth || (!frame->native_motion && !frame->native_depth)) return backend::Result::INVALID_INPUT;
+          *origin = frame->native_motion ? backend::MotionSourceDx12::NATIVE : backend::MotionSourceDx12::UNAVAILABLE;
+          *result = {.result = frame->native_motion ? backend::Result::READY : backend::Result::WARMING,
+              .motion = frame->native_motion, .depth = frame->native_depth, .source_color = frame->color,
+              .source_generation = frame->source_generation, .source_sequence = frame->source_sequence,
+              .width = frame->visible_width, .height = frame->visible_height,
+              .motion_ready = frame->native_motion != nullptr, .depth_ready = frame->native_depth != nullptr};
+          return result->result;
+        };
         reader->destroy = +[](void*) noexcept {};
         reader->commit = +[](void*, const backend::SubmittedDx12*) noexcept {};
         static uint32_t shared_records = 0, secondary_records = 0;
@@ -2425,7 +2501,7 @@ int main(int argc, char** argv) {
         {
           namespace video = renodx::addons::dlss5::sr::video;
           const auto previous_mode = video::mode.exchange(static_cast<uint32_t>(video::Mode::ENHANCE));
-          const auto previous_policy = native::scene_motion_policy.exchange(1);
+          const auto previous_policy = native::scene_motion_comparison.exchange(1);
           const auto previous_estimation = native::temporal_guide_estimation_enabled.exchange(true);
           const auto previous_guides = native::present_guides.exchange(1);
           trial.temporal_source_new = true;
@@ -2519,9 +2595,32 @@ int main(int argc, char** argv) {
           Check(!stale.HasGuides(trial.temporal_epoch, sequence), "an estimate cannot cross source sequences");
           video_guides.Submitted(video_tail.Get(), 1);
           Check(!video_guides.Scene().output, "retiring the video reader removes the previous scene identity");
+          auto tagged = input_frame;
+          tagged.native_motion = twins.motion12;
+          tagged.source_sequence = trial.application_sequence = trial.standalone_source.source_sequence
+              = trial.standalone_dx11_early.source_sequence = ++sequence;
+          const companion::GuideSubmission::NativeStates states;
+          Check(trial.standalone_submission.Submit(native::bridge.queue, tagged, {}, &primary,
+                    scene.producer_fence, scene.producer_value, nullptr, {}, nullptr, nullptr, {}, nullptr,
+                    nullptr, false, false, std::nullopt, false, false, true, &states, nullptr, true, {}, true)
+                    && primary.StampNativePair(7, reinterpret_cast<uintptr_t>(twins.motion12),
+                        reinterpret_cast<uintptr_t>(twins.depth12), trial.temporal_epoch, sequence, {.25f, jitter_y}),
+                "game tags and video NR submit separate motion on the same queue tail");
+          WaitForGpu(primary.fence.Get(), primary.value);
+          const auto* override_flow = video_guides.Acquire({.application = frontend.Get(), .application_color = backbuffer,
+              .queue = native::bridge.queue, .input = scene.color, .color_space = scene.color_space,
+              .buffer_generation = source.buffer_generation, .application_attempt = source.application_attempt}, false);
+          Check(override_flow && override_flow->guides.motion == scene_motion.Get()
+                    && override_flow->motion_source == backend::MotionSourceDx12::AMD_ESTIMATED
+                    && override_flow->guides.depth == twins.depth12 && override_flow->native_depth
+                    && !override_flow->HasNativePair(trial.temporal_epoch, sequence)
+                    && primary.HasNativePair(trial.temporal_epoch, sequence) && primary.guides.motion == twins.motion12
+                    && override_flow->fence == primary.fence && override_flow->value == primary.value && secondary_records == 1,
+                "forced video NR reads only alternate motion while the FG protocol retains its original pair");
+          video_guides.Submitted(nullptr, 0);
           native::present_guides.store(previous_guides);
           native::temporal_guide_estimation_enabled.store(previous_estimation);
-          native::scene_motion_policy.store(previous_policy);
+          native::scene_motion_comparison.store(previous_policy);
           video::mode.store(previous_mode);
           std::cout << "PASS video NR and FG share one motion estimate and the current game depth\n";
         }
@@ -2567,6 +2666,51 @@ int main(int argc, char** argv) {
                           renodx::utils::directx::NativeIdentity(present_depth.Get())),
                 "the partial scene estimates motion while retaining the original SR depth");
           }
+        }
+        {
+          namespace video = renodx::addons::dlss5::sr::video;
+          const auto previous_mode = video::mode.exchange(static_cast<uint32_t>(video::Mode::ENHANCE));
+          const auto previous_estimation = native::temporal_guide_estimation_enabled.exchange(false);
+          const auto full_records = shared_records;
+          const auto flow_records = secondary_records;
+          constexpr UINT video_attached = 1;
+          Check(native::video::OwnsNr()
+                    && SUCCEEDED(frontend->SetPrivateData(backend::VIDEO_OUTPUT_DXGI, sizeof(video_attached), &video_attached)),
+              "the video frontend owns Present NR without optical flow");
+          for (const bool motion_only : {true, false}) {
+            auto partial = sr;
+            partial.Set(motion_only ? NVSDK_NGX_Parameter_Depth : NVSDK_NGX_Parameter_MotionVectors,
+                        static_cast<ID3D11Resource*>(nullptr));
+            Check(NVSDK_NGX_SUCCEED(native::Ngx11Evaluate(0, "video native field", context.Get(), sr_handle,
+                      &partial, [] { return NVSDK_NGX_Result_Success; })), "capture a single SR field before video NR");
+            scene.application_attempt = ++source.application_attempt;
+            const backend::ApplicationFrameIdentityDxgi current{source.buffer_generation, source.application_attempt};
+            Check(SUCCEEDED(frontend->SetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, sizeof(current), &current)),
+                  "publish the video frame identity");
+            native::Dx11PreEffectsFallback fallback;
+            native::ObserveTemporalApplication(&application.queue, &application, 0, &fallback, true);
+            native::video::D3DGuides video_guides;
+            const auto* field = video_guides.Acquire({.application = frontend.Get(), .application_color = backbuffer,
+                .queue = native::bridge.queue, .input = scene.color, .color_space = scene.color_space,
+                .buffer_generation = source.buffer_generation, .application_attempt = source.application_attempt}, false);
+            Check(field && field->context->native_only && field->guides.motion_ready == motion_only
+                      && field->guides.depth_ready == !motion_only && field->native_depth == !motion_only
+                      && !field->HasNativePair(stream.temporal_epoch, stream.application_sequence)
+                      && shared_records == full_records && secondary_records == flow_records,
+                  "a single video NR field requires neither a complete FG pair nor an estimate");
+            WaitForGpu(field->fence.Get(), field->value);
+            Check(!Read12(motion_only ? field->guides.motion : field->guides.depth,
+                          motion_only ? sizeof(velocities[0]) : sizeof(float)).empty(),
+                  "the single video NR field reaches a readable Bridge texture");
+            video_guides.Submitted(nullptr, 0);
+          }
+          Check(SUCCEEDED(frontend->SetPrivateData(backend::VIDEO_OUTPUT_DXGI, 0, nullptr))
+                    && SUCCEEDED(frontend->SetPrivateData(backend::APPLICATION_FRAME_IDENTITY_DXGI, 0, nullptr)),
+                "retire the video-only frame association");
+          companion::modules.current->create_native_guides = nullptr;
+          companion::modules.current->record_native_guides = nullptr;
+          native::temporal_guide_estimation_enabled.store(previous_estimation);
+          video::mode.store(previous_mode);
         }
         {
           // A translated FSR call can supply the entire SR pair through an
@@ -2707,7 +2851,7 @@ int main(int argc, char** argv) {
           fg_panel::DlssMfgChoice installed{fg_panel::kDlssMfgFrayxelModel, 3};
           Check(SUCCEEDED(frontend->SetPrivateData(native::kIndependentFrontendEngine, sizeof(mfg_engine), &mfg_engine))
                     && SUCCEEDED(frontend->SetPrivateData(native::kIndependentFrontendMfgChoice, sizeof(installed), &installed))
-                    && !native::EffectiveIndependentFgEnabled(),
+                    && native::EffectiveIndependentFgEnabled() && !native::EstimatedIndependentFgEnabled(),
                 "the real DXGI object carries a Frayxel owner that does not require estimated motion");
           const auto choice = native::InstalledMfgChoice(frontend.Get(), mfg_engine);
           Check(choice && choice->model == installed.model && choice->multiplier == installed.multiplier,
@@ -2800,10 +2944,12 @@ int main(int argc, char** argv) {
       const auto previous_engine = native::independent_dxgi_backend.exchange(native::kNvidiaVfgEngine);
       stream.temporal_fg_ui.installed_engine = fg_panel::Engine::AMD_FSR;
       native::temporal_guide_estimation_enabled.store(true);
-      native::native_dlaa_enabled.store(1);
+      auto& unified_sr = renodx::addons::dlss5::sr::enabled;
+      const auto previous_sr = unified_sr.exchange(true);
       const auto* shared_capture = inline_source(native::kHookUpscaled);
-      Check(select_dlaa() == shared_capture,
-          "Present DLAA shares the installed FSR writer's ordered pair while the selected next engine is VFG");
+      Check(select_dlaa() == shared_capture
+                && native::ChoosePresentSr(stream, true, true) == native::PresentSrChoice::GAME_SR,
+          "the installed FSR writer retains its ordered pair while the game SR blocks a second temporal edit");
       stream.temporal_fg_owner = false;
       Check(!select_dlaa(), "DLAA alone cannot acquire a standalone intermediate");
       stream.temporal_fg_owner = true;
@@ -2823,7 +2969,7 @@ int main(int argc, char** argv) {
       };
       Check(captures(intermediate.Get()) == 1 && !select() && !select_dlaa(),
           "two successes on one handle do not identify an intermediate scene");
-      native::native_dlaa_enabled.store(0);
+      unified_sr.store(false);
       native::temporal_guide_estimation_enabled.store(false);
       const auto single = inline_source(native::kHookUpscaled)->serial;
       source_create_result = reinterpret_cast<NVSDK_NGX_Handle*>(uintptr_t{0xD517});
@@ -2858,10 +3004,10 @@ int main(int argc, char** argv) {
       Check(captures(intermediate.Get()) == 0 && captures(backbuffer) == 0,
           "VFG captures neither intermediate nor direct guides while an Intel switch is pending");
       native::temporal_guide_estimation_enabled.store(true);
-      native::native_dlaa_enabled.store(1);
-      Check(captures(backbuffer) == 1 && captures(intermediate.Get()) == 0,
-          "DLAA retains its direct capture on VFG and cannot borrow an intermediate SR output");
-      native::native_dlaa_enabled.store(0);
+      unified_sr.store(true);
+      Check(captures(backbuffer) == 0 && captures(intermediate.Get()) == 0,
+          "VFG does not copy guides for an already temporal application image");
+      unified_sr.store(false);
       native::temporal_guide_estimation_enabled.store(false);
       native::enabled.store(true);
       native::hook_point.store(native::kHookPresent);
@@ -2873,7 +3019,7 @@ int main(int argc, char** argv) {
       native::independent_fg_enabled.store(0);
       stream.temporal_fg_owner = false;
       native::temporal_guide_estimation_enabled.store(true);
-      native::native_dlaa_enabled.store(1);
+      unified_sr.store(true);
       const auto saved_legacy = native::present_guides.exchange(2);
       for (const auto [nr, hook] : {std::pair{false, native::kHookPresent}, std::pair{true, native::kHookRender},
                                     std::pair{true, native::kHookUpscaled}, std::pair{true, native::kHookPresent}}) {
@@ -2882,20 +3028,38 @@ int main(int argc, char** argv) {
         stream.standalone_source_begin_ns = native::SteadyNowNs();
         const auto before = native::present_captures.load();
         const bool present_nr = nr && hook == native::kHookPresent;
-        Check(captures(intermediate.Get()) == (present_nr ? 1u : 0u) && captures(backbuffer) == 1
+        Check(captures(intermediate.Get()) == (present_nr ? 1u : 0u) && captures(backbuffer) == (present_nr ? 1u : 0u)
                   && native::present_captures.load() == before + (present_nr ? 2u : 0u),
-            "only Present NR captures the intermediate, and the direct SR capture serves both consumers");
+            "only Present NR needs a copy of the intermediate or direct game SR inputs");
         stream.application_time_ns = native::SteadyNowNs();
         const auto* depth = select_dlaa();
-        Check(depth && depth->standalone_only == !present_nr && (depth->motion11 != nullptr) == present_nr && depth->depth11
-                  && depth->native_depth_source == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(present_depth.Get()))
-                  && !select(),
-            "DLAA gets real depth without enabling FG, and only Present NR also needs game motion");
+        Check(native::ChoosePresentSr(stream, true, true) == native::PresentSrChoice::GAME_SR && !select()
+                  && (present_nr ? depth && !depth->standalone_only && depth->motion11 && depth->depth11
+                          && depth->native_depth_source == reinterpret_cast<uintptr_t>(
+                              renodx::utils::directx::NativeIdentity(present_depth.Get()))
+                                : depth == nullptr),
+            "game SR blocks Present DLAA without FG, preserving the independent NR inputs");
       }
+      stream.standalone_source_begin_ns = stream.application_time_ns;
+      stream.temporal_activity = true;
+      Check(native::ChoosePresentSr(stream, true, true) == native::PresentSrChoice::GAME_TEMPORAL,
+          "retained game TAA or a pending conditional resolve prevents a second temporal pass");
+      stream.temporal_activity = false;
+      Check(native::ChoosePresentSr(stream, true, true) == native::PresentSrChoice::DLAA,
+          "the next unclaimed application image can use the same-size edit");
+      const auto fg_activity = stream.standalone_sr_activity.size();
+      native::ObserveUpstreamDx11({.source = renodx::addons::dlss5::sr::Source::FFX,
+                                   .context = reinterpret_cast<uintptr_t>(sr_handle), .immediate = raw_context,
+                                   .output = {.resource = intermediate.Get()},
+                                   .output_width = adaptive_output_width, .output_height = adaptive_output_height});
+      stream.application_time_ns = native::SteadyNowNs();
+      Check(native::ChoosePresentSr(stream, true, true) == native::PresentSrChoice::GAME_SR
+                && stream.standalone_sr_activity.size() == fg_activity && !select_dlaa(),
+          "the original FSR pass suppresses an extra edit without creating a guide or an FG observation");
       native::present_guides.store(saved_legacy);
-      native::native_dlaa_enabled.store(0);
+      unified_sr.store(previous_sr);
       native::temporal_guide_estimation_enabled.store(false);
-      std::cout << "PASS standalone DX11 DLAA depth with NR off, Before, After and Present, no FG\n";
+      std::cout << "PASS DX11 Present SR veto with NR off, Before, After and Present, no FG\n";
       const auto sr_generation = native::features.at(sr_handle).source_generation;
       const auto sr_sequence = native::features.at(sr_handle).sr_sequence;
       WaitForGpu(native::bridge.fence_done12, native::bridge_submitted_value.load());

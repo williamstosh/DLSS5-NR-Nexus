@@ -24,8 +24,7 @@ inline bool IsFoveatedLayoutSetting(std::string_view key) {
 }
 
 inline bool IsSceneSetting(std::string_view key) noexcept {
-  return key == kSetSceneMotionPolicy.key || key == kSetTemporalGuideEstimation.key
-      || key == kSetNativeDlaa.key || key == kSetMotionEstimator.key;
+  return key == kSetSceneFeed.key || key == kSetMotionEstimator.key || key == kSetAmdFlowRefinement.key;
 }
 
 inline bool Allowed(std::string_view key) {
@@ -36,7 +35,7 @@ inline bool Allowed(std::string_view key) {
       kSetDlssMfgMultiplier.key, kSetDlssMfgDynamic.key, kSetDlssMfgDynamicMaximum.key, kSetDlssMfgDynamicTarget.key,
       kSetStreamlineLimiter.key, kSetStreamlineLimitFps.key,
       kSetIndependentVfgDynamic.key, kSetIndependentVfgDynamicMaximum.key, kSetIndependentFgDynamicTarget.key,
-      kSetAmdFlowRefinement.key, kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
+      kSetXeFGInterpolations.key, kSetXeFGHighMultiplierPacing.key,
       kSetIndependentXeFGDynamic.key, kSetIndependentXeFGDynamicMaximum.key,
       kSetIndependentVfgTargetLimit.key, kSetIndependentXeFGTargetLimit.key,
       "NRAdaptiveEnabled", "NRAdaptiveTargetFPS", "NRAdaptiveMinScale", "NRAdaptiveLevelCount", "NRAdaptiveLimitedResidency",
@@ -60,7 +59,7 @@ inline bool Allowed(std::string_view key) {
 }
 
 inline bool IsReceiptOnlySetting(std::string_view key) noexcept {
-  if (key == kSetAmdFlowRefinement.key || key == kSetFrayxelHudProtection.key
+  if (key == kSetFrayxelHudProtection.key
       || IsDlssSrSetting(key) || IsSceneSetting(key) || IsHdrSetting(key)
       || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key
       || key == kSetIndependentXeFGDynamic.key || key == kSetIndependentXeFGDynamicMaximum.key
@@ -737,26 +736,45 @@ inline Json SceneCapture(const Json& request) {
   const auto action = request.value("action", Json(nullptr));
   bool accepted = false;
   Json result;
-  if (action == "read") {
+  constexpr std::array<std::string_view, 3> comparisons{"auto", "estimated", "native"};
+  if (action == "compare") {
+    const auto source = request.find("source");
+    if (source == request.end() || !source->is_string()) return {{"ok", false}, {"reason", "invalid_comparison"}};
+    const auto match = std::ranges::find(comparisons, source->get_ref<const std::string&>());
+    if (match == comparisons.end()) return {{"ok", false}, {"reason", "invalid_comparison"}};
+    scene_motion_comparison.store(static_cast<uint32_t>(match - comparisons.begin()), std::memory_order_release);
+    result["comparison"] = *match;
+    accepted = true;
+  } else if (action == "read") {
     const auto outputs = [] {
       const std::shared_lock lock(scene_feed::diagnostics.mutex);
       return scene_feed::diagnostics.outputs;
     }();
-    result = {{"outputs", Json::array()}, {"schema", "scene-feed/1"}, {"version", kAddonVersion}};
+    result = {{"outputs", Json::array()}, {"schema", "scene-feed/1"}, {"version", kAddonVersion},
+              {"comparison", comparisons.at(scene_motion_comparison.load(std::memory_order_acquire))},
+              {"discovery_generation", scene_feed::Generation()},
+              {"fg_input", {{"request", static_cast<uint32_t>(fg::input::route.Requested())},
+                            {"selected", static_cast<uint32_t>(fg::input::route.Adopted())}}}};
     // These controls only read atomic settings. Keep requested values separate
     // from the delivered inputs and from the live FG owner's route.
     for (const auto* setting : {&kSetHookPoint, &kSetStackPasses, &kSetPassStage[0], &kSetPassStage[1], &kSetPassStage[2],
-                                 &kSetSceneMotionPolicy, &kSetTemporalGuideEstimation, &kSetNativeDlaa,
-                                 &kSetMotionEstimator, &kSetUnifiedDlssSr, &kSetSceneTaa, &kSetIndependentFg, &kSetFgInput,
+                                 &kSetSceneFeed, &kSetMotionEstimator, &kSetUnifiedDlssSr, &kSetDlssSrMode,
+                                 &kSetIndependentFg, &kSetFgInput,
                                  &kSetIndependentDxgiBackend, &kSetDlssMfgModel}) {
       result["requested"][setting->key] = preset_ui::ReadSetting(setting->key);
     }
     // Process-wide last SDK acceptance per D3D stage. Do not attribute it to
     // any swapchain or turn it into a GPU, delivery or display receipt.
     const auto stages = []() -> std::optional<decltype(stage_telemetry)> {
-      RuntimeTryLock lock(runtime_mutex);
-      if (!lock.owns_lock()) return {};
-      return stage_telemetry;
+      // Only this DEV pipe worker waits. A double NR pass can occupy most
+      // of a frame. Never wait on the renderer or synthesize an old snapshot.
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+      do {
+        RuntimeTryLock lock(runtime_mutex);
+        if (lock.owns_lock()) return stage_telemetry;
+        Sleep(1);
+      } while (std::chrono::steady_clock::now() < deadline);
+      return {};
     }();
     const auto now = SteadyNowNs();
     result["nr_stages"] = nullptr;
@@ -834,6 +852,13 @@ inline Json SceneCapture(const Json& request) {
             {"recent", slot.Recent(static_cast<scene_feed::Consumer>(i), now)},
             {"motion", scene_feed::Name(receipt.motion)}, {"depth", scene_feed::Name(receipt.depth)}};
       }
+      if (slot.sr_size.Valid() && slot.Recent(scene_feed::Consumer::SR, now)
+          && !(slot.LatestGameTaa() && slot.Recent(scene_feed::Consumer::GAME_TAA, now))) {
+        auto& sr_read = consumers["sr"];
+        sr_read["stage"] = plan.demand.sr_requires_flow ? "present" : "pre_postprocess";
+        sr_read["render"] = {slot.sr_size.render_width, slot.sr_size.render_height};
+        sr_read["output"] = {slot.sr_size.output_width, slot.sr_size.output_height};
+      }
       result["outputs"].push_back({{"generation", slot.frame.output.generation}, {"epoch", slot.epoch},
           {"sequence", slot.frame.source.sequence}, {"observed_ns", slot.observed_ns},
           {"width", slot.frame.region.width}, {"height", slot.frame.region.height},
@@ -854,6 +879,7 @@ inline Json SceneCapture(const Json& request) {
     accepted = true;
   } else {
     if (action == "arm") {
+      if (!scene_feed::Enabled()) return {{"ok", false}, {"reason", "scene_feed_disabled"}};
       const auto path = request.find("output_directory");
       const auto frames = request.value("frames", Json(nullptr));
       const auto shader = request.value("shader", Json(0u));
@@ -1612,6 +1638,7 @@ inline Json Execute(const Json& request) {
         for (const auto* setting : kDlssSrSettings) {
           response["settings"][setting->key] = preset_ui::ReadSetting(setting->key);
         }
+        response["settings"][kSetSceneFeed.key] = preset_ui::ReadSetting(kSetSceneFeed.key);
         const auto video = sr::video::Snapshot();
         response["video_sr"] = {
             {"state", video_capture::StateName(video.state)}, {"mode", static_cast<uint32_t>(video.mode)},

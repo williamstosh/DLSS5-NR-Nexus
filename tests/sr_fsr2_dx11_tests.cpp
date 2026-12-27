@@ -107,6 +107,12 @@ __declspec(dllexport) __declspec(noinline) int ffxFsr2ContextDestroy(int* contex
 #define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "FSR2 DX11 failed at %d: %s\n", __LINE__, #condition); return 1; } } while (false)
 
 int main() {
+  static sr::FrameDx11 upstream;
+  static int observations = 0;
+  sr::provider_activity::fallback<sr::FrameDx11> = [](const sr::FrameDx11& frame) noexcept {
+    upstream = frame;
+    ++observations;
+  };
   ComPtr<ID3D11Device> device, second;
   ComPtr<ID3D11DeviceContext> commands, other, deferred;
   CHECK(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
@@ -177,11 +183,14 @@ int main() {
   CHECK(factory(&creation.backend, device.Get(), &context, sizeof(context)) == 0);
   ++creation.backend.callbacks[4];
   CHECK(create(&context, &creation) == 0 && dispatch(&context, &graph) == 0 && originals == 3);
+  CHECK(observations == 0);
   CHECK(destroy(&context) == 0 && retired_count == 0);
   CHECK(!observed());
   --creation.backend.callbacks[4];
   enabled = false;
   CHECK(create(&context, &creation) == 0 && dispatch(&context, &frame) == 0 && originals == 4);
+  CHECK(observations == 1 && upstream.source == sr::Source::FFX && upstream.immediate == commands.Get()
+        && upstream.output.resource == output.Get() && upstream.output_width == 144 && upstream.output_height == 81);
   CHECK(observed());
   arm(2);
   enabled = true;
@@ -195,6 +204,7 @@ int main() {
   invalid.output.descriptor = 1;
   CHECK(dispatch(&context, &invalid) == 0 && originals == 7);
   CHECK(observed());
+  CHECK(observations == 1);  // Same immediate, but the destination is not a texture descriptor.
   CHECK(dispatch(&context, &frame) == 0 && replacements == 1 && originals == 7);
   CHECK(accepted.source == sr::Source::FFX && accepted.context != 0 && accepted.immediate == commands.Get());
   CHECK(accepted.color.resource == color.Get() && accepted.depth.resource == depth.Get()
@@ -223,6 +233,7 @@ int main() {
   CHECK(dispatch(&context, &frame) == 0 && replacements == 2 && !accepted.reset);
   enabled = false;
   CHECK(dispatch(&context, &frame) == 0 && originals == 8 && original_reset && !frame.reset && retired_count == 1);
+  CHECK(observations == 2 && upstream.context == first);
   CHECK(destroy(&context) == 0 && retired_count == 2);
   creation.flags = 2 | 32;
   enabled = true;
@@ -233,6 +244,8 @@ int main() {
         && accepted.motion.resource == high.Get());
   fail = true;
   CHECK(dispatch(&context, &frame) == sr::fsr2::abi::BACKEND_ERROR && failures == 1 && originals == 9);
+  CHECK(observations == 3 && upstream.context == accepted.context);
+  sr::provider_activity::fallback<sr::FrameDx11> = nullptr;
   CHECK(destroy(&context) == 0 && retired_count == 3 && wrong_api == 0 && context == 0);
   CHECK(sr::fsr2::internal::contexts.empty());
   rate::DestroyPresentOutput(1);

@@ -323,7 +323,7 @@ int main() {
     namespace feed = renodx::addons::dlss5::scene_feed;
     using feed::Source;
     const feed::Evidence complete{.motion = true, .depth = true, .jitter = true, .exact_view = true};
-    const feed::Demand guided{.nr = true, .fg = true, .allow_estimation = true};
+    feed::Demand guided{.nr = true, .fg = true, .allow_estimation = true};
     const auto idle = feed::Resolve(first, {.allow_estimation = true}, {});
     check(!idle.estimate_motion && !idle.native_depth && !idle.nr_usable, "color-only FG has no guide work");
     check(!idle.demand.WantsGameMotion() && idle.availability == feed::Availability::UNKNOWN
@@ -336,7 +336,7 @@ int main() {
     forced.prefer_estimated_motion = true;
     plan = feed::Resolve(first, forced, complete);
     check(!plan.native_motion && plan.native_depth && plan.estimate_motion && plan.forced_flow,
-          "player flow override is local to motion and retains real depth");
+          "a flow comparison is local to motion and retains real depth");
     auto nr_only = forced;
     nr_only.fg = false;
     plan = feed::Resolve(first, nr_only, complete);
@@ -376,6 +376,7 @@ int main() {
             "generated, repeated and media frames never borrow game guides");
     }
     sample = first;
+    guided.sr = true;
     feed::Observe(first, 1, feed::Resolve(first, guided, {}), 1234);
     feed::Refine(first.output, 1, 1, {.motion = true, .jitter = true, .exact_view = true});
     feed::Refine(first.output, 1, 1, {.depth = true, .jitter = true, .exact_view = true});
@@ -440,6 +441,34 @@ int main() {
     check(!read.Recent(feed::Consumer::NR, read.observed_ns) && !read.Recent(feed::Consumer::SR, read.observed_ns)
               && !read.Recent(feed::Consumer::GAME_TAA, read.observed_ns),
           "a newly observed base does not refresh deliveries recorded before or during a pause");
+    const auto observe_next = [&](feed::Demand next) {
+      ++sample.source.sequence;
+      feed::Observe(sample, 1, feed::Resolve(sample, next, complete), 1265 + feed::MAX_AGE_NS + sample.source.sequence);
+      return feed::Read(first.output);
+    };
+    feed::Record(first.output, 1, 14, feed::Consumer::NR, Source::GAME, Source::GAME);
+    feed::Record(first.output, 1, 14, feed::Consumer::SR, Source::RECONSTRUCTED, Source::DISCOVERED);
+    read = observe_next({.nr = true, .fg = true});
+    check(read.Recent(feed::Consumer::NR, read.observed_ns) && !read.Recent(feed::Consumer::SR, read.observed_ns),
+          "a disabled reader retires without hiding another reader on the same output");
+    feed::Record(first.output, 1, 14, feed::Consumer::GAME_TAA, Source::NONE, Source::NONE);
+    read = observe_next(guided);
+    check(!read.Recent(feed::Consumer::SR, read.observed_ns) && !read.Recent(feed::Consumer::GAME_TAA, read.observed_ns)
+              && read.consumers[1].count == 2,
+          "re-enabling SR preserves history without showing late or previous deliveries");
+    feed::Record(first.output, 1, 16, feed::Consumer::SR, Source::RECONSTRUCTED, Source::DISCOVERED,
+                 {1280, 720, 1920, 1080});
+    read = feed::Read(first.output);
+    check(read.sr_size.Valid() && !read.sr_size.NativeSize() && read.sr_size.render_width == 1280,
+          "an in-game writer provides its own measured input and output");
+    guided.sr_requires_flow = true;
+    read = observe_next(guided);
+    check(!read.Recent(feed::Consumer::SR, read.observed_ns), "Present cannot claim an earlier in-game SR delivery");
+    feed::Record(first.output, 1, 17, feed::Consumer::SR, Source::NVOF, Source::PLANE);
+    read = feed::Read(first.output);
+    check(read.Recent(feed::Consumer::SR, read.observed_ns) && read.consumers[1].motion == Source::NVOF
+              && read.sr_size.NativeSize() && read.sr_size.render_width == sample.region.width,
+          "Present becomes current after its own delivery");
     feed::Forget(first.output);
     check(!feed::HasReliableNativePair(first.output, 1265), "retiring a window retires all suggestions");
     renodx::addons::dlss5::temporal_backend::FrameDx12 frame{};

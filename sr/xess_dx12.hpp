@@ -13,6 +13,7 @@
 
 #include "../../utils/data.hpp"
 #include "frame_dx12.hpp"
+#include "provider_activity.hpp"
 #include "xess_common.hpp"
 
 namespace renodx::addons::dlss5::sr::xess {
@@ -98,12 +99,25 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
     previous = {};
     tracked = false;
   }
-  const auto fallback = [&] {
+  Configuration config{.output = previous.output, .flags = previous.flags};
+  bool configured = tracked;
+  const ResourceDx12 output{input->output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            input->output_base.x, input->output_base.y};
+  const auto forward = [&](const Execution* request) {
     hooks.Count(&ProviderCounters::forwarded);
-    if (previous.last == DispatchResult::BYPASS) return original(context, commands, input);
+    const auto result = original(context, commands, request);
+    if (result >= 0 && configured && output.resource && config.output.x && config.output.y) {
+      provider_activity::Observe(FrameDx12{.source = Source::XESS, .context = key, .command_list = commands,
+                                           .output = output, .output_width = config.output.x,
+                                           .output_height = config.output.y});
+    }
+    return result;
+  };
+  const auto fallback = [&] {
+    if (previous.last == DispatchResult::BYPASS) return forward(input);
     auto restart = *input;
     restart.reset = 1;
-    const auto result = original(context, commands, &restart);
+    const auto result = forward(&restart);
     if (result < 0) {
       history.modify_if(key, [](auto& entry) { entry.second.last = DispatchResult::FAILED; });
     } else if (previous.last == DispatchResult::SUCCESS) {
@@ -120,9 +134,9 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
   // Initialization is fixed until a successful re-init. Scale setters can
   // change at any time, including after the first replacement.
   const auto get_config = reinterpret_cast<int32_t (*)(void*, Configuration*)>(slot.optional[0]);
-  Configuration config{.output = previous.output, .flags = previous.flags};
   Scales scales;
-  if ((!tracked && (!get_config || get_config(context, &config) != 0))
+  if (!tracked) configured = get_config && get_config(context, &config) == 0;
+  if (!configured
       || !scales.Read(context, slot.optional.data() + 1, config.flags, input->render, config.output)) {
     hooks.Count(&ProviderCounters::unknown_context);
     return fallback();
@@ -163,7 +177,7 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
       .depth = {input->depth, READ, input->depth_base.x, input->depth_base.y},
       .exposure = {(textured ? input->exposure : nullptr), READ},
       .bias = {(masked ? input->mask : nullptr), READ, input->mask_base.x, input->mask_base.y},
-      .output = {input->output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, input->output_base.x, input->output_base.y},
+      .output = output,
       .render_width = input->render.x,
       .render_height = input->render.y,
       .output_width = config.output.x,

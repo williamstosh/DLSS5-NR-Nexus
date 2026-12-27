@@ -92,21 +92,22 @@ class D3DGuides {
       reader_ = producer.ReserveReader(delivery);
       if (reader_) {
         delivery_ = delivery;
-        if (CarrierSrRequested() && delivery.HasNativeMotion()) {
-          carrier_flow_ = producer.EstimatedMotion(delivery);
+        if (delivery.HasNativeMotion() && (CarrierSrRequested() || (OwnsNr() && PreferEstimatedMotion()))) {
+          estimated_motion_ = producer.EstimatedMotion(delivery);
         }
         interval_ms_ = stream.application_interval_ms;
         queue_ = frame.queue;
       }
     });
-    return reader_ ? &delivery_ : nullptr;
+    if (!reader_) return nullptr;
+    return estimated_motion_ && PreferEstimatedMotion() ? &*estimated_motion_ : &delivery_;
   }
 
   float IntervalMs() const noexcept { return interval_ms_; }
   SceneBase Scene() const noexcept { return scene_; }
 
   const Delivery* ForUpscale(const Delivery* guides) const noexcept {
-    return guides == &delivery_ && carrier_flow_ ? &*carrier_flow_ : guides;
+    return guides == &delivery_ && estimated_motion_ ? &*estimated_motion_ : guides;
   }
 
   void Submitted(ID3D12Fence* fence, uint64_t value) noexcept {
@@ -127,7 +128,7 @@ class D3DGuides {
       }
     }
     delivery_ = {};
-    carrier_flow_.reset();
+    estimated_motion_.reset();
     queue_ = nullptr;
     awaiting_queue_tail_ = !fence && value == UINT64_MAX;
     if (awaiting_queue_tail_) return;
@@ -138,7 +139,7 @@ class D3DGuides {
  private:
   std::shared_ptr<Submission::Reader> reader_;
   Delivery delivery_;
-  std::optional<Delivery> carrier_flow_;
+  std::optional<Delivery> estimated_motion_;
   SceneBase scene_;
   ID3D12CommandQueue* queue_ = nullptr;  // Borrowed through Submitted.
   float interval_ms_ = 0.f;

@@ -320,7 +320,7 @@ int Run(bool hardware, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) {
     };
     if (!hardware) {
       const auto saved_estimation = native::temporal_guide_estimation_enabled.exchange(true);
-      const auto saved_policy = native::scene_motion_policy.load();
+      const auto saved_policy = native::scene_motion_comparison.load();
       const auto write = [&](ID3D12Resource* texture, uint8_t value) {
         gpu.Transition(texture, NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COMMON);
         gpu.Write(texture, value);
@@ -337,7 +337,7 @@ int Run(bool hardware, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) {
         }
       };
       const auto check_guides = [&](bool force_flow, bool game_depth) {
-        native::scene_motion_policy.store(force_flow ? 1u : 0u);
+        native::scene_motion_comparison.store(force_flow ? 1u : 0u);
         parameters.Set(NVSDK_NGX_Parameter_Depth, game_depth ? depth.Get() : nullptr);
         {
           // The fixture's successful SR stand-in writes Output in begin().
@@ -407,7 +407,7 @@ int Run(bool hardware, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) {
       Check(stages::evaluations.back().reset == 1, "B1 restoring game motion resets the Present model");
       write(motion.Get(), 0);
       write(depth.Get(), 0);
-      native::scene_motion_policy.store(saved_policy);
+      native::scene_motion_comparison.store(saved_policy);
       native::temporal_guide_estimation_enabled.store(saved_estimation);
       std::cout << "PASS B1 motion override, unsubmitted rejection, missing-depth plane and native restoration\n";
     }

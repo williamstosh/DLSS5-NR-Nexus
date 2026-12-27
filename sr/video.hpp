@@ -30,8 +30,8 @@ inline constexpr uint32_t QualityLevel(bool upscale, uint32_t level) noexcept {
   return (upscale ? 1u : 12u) + std::clamp(level, 1u, 4u) - 1u;
 }
 
-inline constexpr bool SelectPresentSr(bool carrier, bool unified_sr, bool estimate, bool dlaa, bool video_sr) noexcept {
-  return carrier && unified_sr && estimate && !dlaa && !video_sr;
+inline constexpr bool SelectPresentSr(bool carrier, bool unified_sr, bool video_sr) noexcept {
+  return carrier && unified_sr && !video_sr;
 }
 
 inline constexpr bool CanUpscale(uint32_t width, uint32_t height, uint32_t target_width, uint32_t target_height) noexcept {

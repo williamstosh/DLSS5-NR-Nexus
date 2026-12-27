@@ -162,6 +162,12 @@ __declspec(dllexport) __declspec(noinline) int ffxFsr3UpscalerContextDestroy(int
 #define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "FSR3 DX11 failed at %d: %s\n", __LINE__, #condition); return 1; } } while (false)
 
 int main() {
+  static sr::FrameDx11 upstream;
+  static int observations = 0;
+  sr::provider_activity::fallback<sr::FrameDx11> = [](const sr::FrameDx11& frame) noexcept {
+    upstream = frame;
+    ++observations;
+  };
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> commands, deferred;
   CHECK(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
@@ -301,9 +307,13 @@ int main() {
   combined_status = 17;
   CHECK(dispatch(&context, &frame) == 17 && last_combined.options.reset && retirements == 0);
   CHECK(!observed());
+  CHECK(observations == 0);
   combined_status = 0;
   CHECK(dispatch(&context, &frame) == 0 && last_combined.options.reset && retirements == 1);
   CHECK(observed());
+  CHECK(observations == 1 && upstream.source == sr::Source::FFX && upstream.context == first
+        && upstream.immediate == commands.Get() && upstream.output.resource == output.Get()
+        && upstream.output_width == 144 && upstream.output_height == 81);
   rate::DestroyPresentOutput(1);
   sr::scene_dx11::Reset();
   last_combined.options.reset = false;
@@ -321,11 +331,13 @@ int main() {
   CHECK(direct_create(&direct, &standalone) == 0);
   CHECK(direct_ratio(1) == 2.f);
   CHECK(direct_dispatch(&direct, &request) == 0 && direct_calls == 1);
+  CHECK(observations == 3 && upstream.context != first && upstream.output_width == 128 && upstream.output_height == 72);
   request.inputs.motion = bind(high.Get());
   nested_context = &direct;
   nested_frame = &request;
   frame.options.flags = 1;
   CHECK(dispatch(&context, &frame) == 0 && combined_calls == 12 && direct_calls == 2 && replacements == 3);
+  CHECK(observations == 4 && upstream.context == first);  // The outer SDK owns the nested dispatch.
   nested_context = nullptr;
   CHECK(direct_dispatch(&direct, &request) == 0 && replacements == 4 && accepted.reset);
   CHECK(accepted.context && accepted.context != first && !accepted.motion_low_res && accepted.auto_exposure
@@ -345,6 +357,8 @@ int main() {
   request.options.output_width = request.options.output_height = 0;
   mode = sr::DispatchResult::FAILED;
   CHECK(direct_dispatch(&direct, &request) == static_cast<int>(0x8000000du) && failures == 1 && direct_calls == 5);
+  CHECK(observations == 7 && upstream.context == accepted.context && upstream.output_width == 128);
+  sr::provider_activity::fallback<sr::FrameDx11> = nullptr;
   CHECK(accepted.output_width == 144 && accepted.output_height == 81);
   mode = sr::DispatchResult::BYPASS;
   CHECK(direct_dispatch(&direct, &request) == 0 && direct_calls == 6 && last_direct.options.reset && accepted.reset);

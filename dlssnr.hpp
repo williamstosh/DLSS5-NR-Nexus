@@ -99,6 +99,9 @@
 #include "bridge/output_request.hpp"
 #include "bridge_params.hpp"
 #include "sr/policy.hpp"
+#include "sr/provider_activity.hpp"
+#include "sr/frame_dx11.hpp"
+#include "sr/frame_dx12.hpp"
 #include "sr/video.hpp"
 #include "hdr/config.hpp"
 #include "hdr/display.hpp"
@@ -2708,35 +2711,50 @@ inline constexpr PreSrSelection nr_before_upscale{};
 // Compatibility storage only. Scene Feed never reads this value.
 inline std::atomic_uint32_t present_guides = defaults::kPresentGuides;
 inline std::atomic_uint32_t independent_fg_enabled{0};
-inline std::atomic_uint32_t requested_fg_input{0};
-inline std::atomic_uint32_t native_dlaa_enabled{0};
-inline std::atomic_bool scene_taa_enabled{false};
-inline std::atomic_bool temporal_guide_estimation_enabled{false};
+inline std::atomic_uint32_t requested_fg_input{fg::input::kLastRequest};
+
+// Read once from pre-migration configuration. This bit is evidence for
+// importing an older Full document, never a present-day input restriction.
+inline std::atomic_bool legacy_estimation{false};
+inline bool LegacyEstimationWasEnabled() noexcept { return legacy_estimation.load(std::memory_order_relaxed); }
+
 #if defined(NR_NEXUS_DEV_CONTROL)
 inline std::atomic_bool scene_capture_active{false};
 #endif
-inline std::atomic_uint32_t scene_motion_policy{0};
+#if defined(NR_NEXUS_DEV_CONTROL) || defined(NR_NEXUS_TEST_SCENE_INPUTS)
+// Process-local comparisons only. Neither INI nor a player preset can set it.
+inline std::atomic_uint32_t scene_motion_comparison{0};
+#endif
+#if defined(NR_NEXUS_TEST_SCENE_INPUTS)
+inline std::atomic_bool temporal_guide_estimation_enabled{true};
+#endif
 
-inline bool TemporalGuideEstimationEnabled() {
-  return temporal_guide_estimation_enabled.load(std::memory_order_relaxed);
+inline bool TemporalGuideEstimationEnabled() noexcept {
+#if defined(NR_NEXUS_TEST_SCENE_INPUTS)
+  if (!temporal_guide_estimation_enabled.load(std::memory_order_relaxed)) return false;
+#endif
+#if defined(NR_NEXUS_DEV_CONTROL) || defined(NR_NEXUS_TEST_SCENE_INPUTS)
+  return scene_motion_comparison.load(std::memory_order_relaxed) != 2;
+#else
+  return true;
+#endif
 }
 
-inline bool PreferEstimatedMotion() {
-  return TemporalGuideEstimationEnabled() && scene_motion_policy.load(std::memory_order_relaxed) == 1;
+inline bool PreferEstimatedMotion() noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL) || defined(NR_NEXUS_TEST_SCENE_INPUTS)
+  return TemporalGuideEstimationEnabled() && scene_motion_comparison.load(std::memory_order_relaxed) == 1;
+#else
+  return false;
+#endif
 }
 
 inline bool EffectiveIndependentFgEnabled(bool color_only = false) {
-  const auto request = independent_fg_enabled.load(std::memory_order_relaxed);
-  if (!request) return false;
+  if (!independent_fg_enabled.load(std::memory_order_relaxed)) return false;
   if (bridge::IsCarrierProcess()) {
-    const auto input = static_cast<fg::input::Source>(requested_fg_input.load(std::memory_order_relaxed));
+    const auto input = fg::input::ReadRequest(requested_fg_input.load(std::memory_order_relaxed));
     return fg::input::CarrierSupports(input, color_only, TemporalGuideEstimationEnabled());
   }
-  // Selecting a game protocol explicitly opts into native guides, even
-  // when the switch was saved with estimation on. Preserve dormant old
-  // profiles with no input selection on upgrade.
-  return color_only || request == ui::independent_fg_panel::kNativeFgRequest
-      || TemporalGuideEstimationEnabled() || fg::input::route.Selected() != fg::input::Source::NEXUS;
+  return true;
 }
 
 inline bool EstimatedIndependentFgEnabled() {
@@ -2744,8 +2762,14 @@ inline bool EstimatedIndependentFgEnabled() {
       && TemporalGuideEstimationEnabled() && EffectiveIndependentFgEnabled();
 }
 
+inline bool PresentSrRequested() noexcept {
+  return sr::enabled.load(std::memory_order_relaxed) && !bridge::IsCarrierProcess() && !sr::video::Requested();
+}
+
 inline bool EffectiveNativeDlaaEnabled() {
-  return TemporalGuideEstimationEnabled() && native_dlaa_enabled.load(std::memory_order_relaxed) != 0;
+  // Candidate only. The output owner excludes an existing temporal pass
+  // for this base before recording a same-size Present evaluation.
+  return PresentSrRequested() && sr::AllowPresentDlaa() && TemporalGuideEstimationEnabled();
 }
 inline std::atomic_uint32_t independent_dxgi_backend{defaults::kIndependentDxgiBackend};
 inline std::atomic_uint32_t carrier_queue_limit{1};
@@ -2827,8 +2851,8 @@ inline std::atomic_bool standalone_xefg_present_pacing{defaults::kStandaloneXeFG
 inline std::atomic_bool standalone_xefg_dx11_copy_order{defaults::kStandaloneXeFGDx11CopyOrder};
 inline std::atomic_bool standalone_xefg_high_priority_display_queue{defaults::kStandaloneXeFGHighPriorityDisplayQueue};
 inline std::atomic_uint32_t standalone_xefg_high_multiplier_pacing{defaults::kStandaloneXeFGHighMultiplierPacing};
-inline constexpr std::array<std::string_view, 43> independent_temporal_parameters{
-    "NRNativeDlaa", "NRMotionEstimator", "NRAmdAnalysisDetail", "NRAmdAnalysisSize",
+inline constexpr std::array<std::string_view, 42> independent_temporal_parameters{
+    "NRMotionEstimator", "NRAmdAnalysisDetail", "NRAmdAnalysisSize",
     "NRAmdAnalysisWidth", "NRAmdAnalysisPercent", "NRAmdFlowRefinement", "NRNvofPreset", "NRNvofOutputGrid",
     "NRNvofAnalysisWidth", "NRNvofTemporalHints", "NRNvofAnalysisSize", "NRNvofSourcePercent",
     "NRPresentFrames", "NRPresentFgSource", "NRIndependentXeFGFrames", "NRIndependentXeLLOutputFps",
@@ -2846,7 +2870,7 @@ inline constexpr std::array<std::string_view, 43> independent_temporal_parameter
     ui::independent_fg_panel::kDlssMfgDynamicMaximumKey,
     ui::independent_fg_panel::kStreamlineLimiterKey, ui::independent_fg_panel::kStreamlineLimitFpsKey,
     ui::independent_fg_panel::kFrayxelHudProtectionKey};
-inline constexpr size_t kMotionPersistenceCount = 13;
+inline constexpr size_t kMotionPersistenceCount = 12;
 inline constexpr std::array independent_fg_config_keys{
     "NRIndependentFG", "NRIndependentFGBackend", "NRPresentBlockHudless", "EnableHooks",
     ui::independent_fg_panel::kVfgMultiplierKey, ui::independent_fg_panel::kVfgModelKey, fg::input::kKey,
@@ -24290,6 +24314,22 @@ struct StandaloneSrObservation {
   output_framerate::OutputIdentity owner;
   uint64_t configuration = 0;
   int64_t returned_ns = 0;
+  scene_feed::SrSize size;
+  sr::Source source = sr::Source::NATIVE;
+  bool exact_output = false, original_sdk = false;
+
+  // The public create descriptor may describe a dynamic upper bound.
+  // Only an evaluated subrect identifies the game's actual render size.
+  void Describe(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters) {
+    const auto entry = create_contracts.find(handle);
+    if (entry == create_contracts.end()) return;
+    const auto& binding = entry->second.sr_binding;
+    if (!binding.token) return;
+    source = binding.source;
+    const auto render = sr::ReadExtent(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,
+                                       NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height);
+    size = {render.width, render.height, binding.output_width, binding.output_height};
+  }
 
   void Finish(NVSDK_NGX_Result result) {
     if (configuration != 0 && NVSDK_NGX_SUCCEED(result)) returned_ns = SteadyNowNs();
@@ -24297,7 +24337,7 @@ struct StandaloneSrObservation {
 };
 
 inline StandaloneSrObservation BeginStandaloneSrObservation(bool source_owner) {
-  if (!source_owner || !EffectiveIndependentFgEnabled()) return {};
+  if (!source_owner || (!EffectiveIndependentFgEnabled() && !PresentSrRequested())) return {};
   if (const auto* scope = sr::SourceScope::current; scope && scope->source == sr::Source::TEMPORAL) return {};
   // The successful recording's device identifies the physical owner for
   // both Intel and AMD, including when SR writes an intermediate texture.
@@ -25158,7 +25198,7 @@ inline HRESULT STDMETHODCALLTYPE HookedNativeCmdClose(ID3D12GraphicsCommandList*
       real_native_cmd_close)(list);
   if (SUCCEEDED(result)) {
     GuardHook([&] { SealStandaloneCopyGuideRead(list); });
-    if (!SuppressCommandStateObservation() && temporal_backend::standalone_camera_source::observer.DepthArmed()) {
+    if (scene_feed::Enabled() && !SuppressCommandStateObservation() && temporal_backend::standalone_camera_source::observer.DepthArmed()) {
       GuardHook([&] {
         const auto source = temporal_backend::standalone_camera_source::CloseDepth(list);
         if (!source || !RendererWritesCovered(list)) return;
@@ -26807,7 +26847,9 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
               auto* producer = pending.guide_read->producer;
               // A scene DSV is still owned by the game. Only the exact tail
               // producer has a known final state, and SR readers take priority.
-              if (pending.guide_read->scene_depth && (packet || actual_lists[actual_count - 1] != producer)) continue;
+              if (pending.guide_read->scene_depth
+                  && (!scene_feed::Enabled() || pending.guide_read->scene_generation != scene_feed::Generation()
+                      || packet || actual_lists[actual_count - 1] != producer)) continue;
               if (producer == nullptr || std::count(actual_lists, actual_lists + actual_count, producer) != 1
                   || !submission::CanForwardGuideRead(pending, actual, producer, configuration)) continue;
               if (packet && !packet->scene_depth) {
@@ -26822,7 +26864,8 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
             }
             if (packet->scene_depth) {
               bool readable = false;
-              if (observe_camera && camera_lock.owns_lock() && actual == queue && actual_count == count
+              if (scene_feed::Enabled() && packet->scene_generation == scene_feed::Generation()
+                  && observe_camera && camera_lock.owns_lock() && actual == queue && actual_count == count
                   && unordered_recorder_lists.empty() && std::equal(actual_lists, actual_lists + actual_count, command_lists)) {
                 GuardHook([&] {
                   readable = temporal_backend::standalone_camera_source::observer.CanReadDepth(
@@ -29261,7 +29304,7 @@ inline bool Attached(IDXGISwapChain* chain) noexcept {
 
 inline bool CarrierSrRequested() noexcept {
   return sr::video::SelectPresentSr(bridge::IsCarrierProcess(), sr::enabled.load(std::memory_order_relaxed),
-      TemporalGuideEstimationEnabled(), EffectiveNativeDlaaEnabled(), sr::video::Requested());
+      sr::video::Requested());
 }
 
 inline bool OutputRequested() noexcept {
@@ -29346,6 +29389,9 @@ inline bool UnifiedSrDx12Requested() noexcept {
 }
 
 inline void InstallUpscalerHooks(HMODULE module, bool dx11, bool dx12, bool vulkan) noexcept {
+  if (dx11) sr::provider_activity::fallback<sr::FrameDx11>.store(&ObserveUpstreamDx11);
+  if (dx12) sr::provider_activity::fallback<sr::FrameDx12>.store(&ObserveUpstreamDx12);
+  if (vulkan) sr::provider_activity::fallback<sr::FrameVk>.store(&sr::ObserveUpstreamVk);
   using Kind = sr::provider_resolution::Kind;
   const auto exports = [module](const char* name) { return GetProcAddress(module, name) != nullptr; };
   // A factory can be exported separately from the FSR 2 context API. The
@@ -29403,6 +29449,7 @@ inline void InstallHooks(bool initializing_dx12 = false, bool initializing_dx11 
   // inspect already mapped SDK entry points. The normal device-time scan
   // covers late loads and renamed libraries without a snapshot in DllMain.
   if (InsideDllMain() && (sr::enabled.load(std::memory_order_relaxed)
+                          || (fg::input::route.Automatic() && independent_fg_enabled.load(std::memory_order_relaxed))
                           || fg::input::route.Selected() == fg::input::Source::FSR_FG
                           || fg::input::route.Selected() == fg::input::Source::FSR_30_FG)) {
     static constexpr const wchar_t* upscalers[]{
@@ -29592,7 +29639,10 @@ inline void InstallHooks(bool initializing_dx12 = false, bool initializing_dx11 
   std::vector<HMODULE> upscalers;
   if (do_full_scan) {
     sr::ffx::Sweep();
-    if (fg::input::route.Selected() == fg::input::Source::FSR_FG) native_fg_input::ffx::Sweep();
+    if (fg::input::route.Selected() == fg::input::Source::FSR_FG
+        || (fg::input::route.Automatic() && independent_fg_enabled.load(std::memory_order_relaxed))) {
+      native_fg_input::ffx::Sweep();
+    }
     native_fg_input::fsr30::Sweep();
     sr::fsr2::Sweep();
     sr::fsr3::dx11::Sweep();
@@ -35664,6 +35714,10 @@ struct Setting {
   }
   // Caller owns the configuration lock; preset batches publish one epoch.
   void StoreLocked(float value) const {
+    if (b == &scene_feed::enabled) {
+      scene_feed::SetEnabled(value != 0.f);
+      return;
+    }
     if (b == &enabled && value == 0.f) CancelAsyncAutoscalePreparation();
     if (spatial_field != nullptr) {
       std::unique_lock lock(foveated_layout.mutex);
@@ -35825,7 +35879,7 @@ struct Setting {
   }
 
   bool AcceptsValue(float value) const noexcept {
-    if (u == &bridge::fullscreen_mode || u == &scene_motion_policy) return value == 0.f || value == 1.f;
+    if (u == &bridge::fullscreen_mode) return value == 0.f || value == 1.f;
     if (u == &carrier_queue_limit) return value == 1.f || value == 2.f;
     if (f == &hdr_brightness_protection || f == &ffx_safety_margin || f == &ffx_variance) return value >= 0.f && value <= 1.f;
     if (spatial_field != nullptr) {
@@ -35850,7 +35904,8 @@ struct Setting {
     if (u == &hdr::peak_nits || u == &hdr::rhi_peak_nits) {
       return value == 0.f || (value >= 400.f && value <= 4000.f && std::floor(value) == value);
     }
-    if (u == &sr::preset || u == &dlss_sr_edit_mode || b == &sr::enabled || b == &sr::unified_ratio
+    if (u == &sr::preset || u == &dlss_sr_edit_mode || u == &sr::requested_mode || b == &sr::enabled
+        || b == &scene_feed::enabled || b == &sr::unified_ratio
         || u == &sr::video::mode || u == &sr::video::quality || u == &sr::video::strength || u == &sr::video::passes_before
         || u == &sr::video::vulkan_input_percent
         || u == &hdr::backend || u == &hdr::peak_nits || u == &hdr::paper_white_nits
@@ -35981,7 +36036,7 @@ inline constexpr Setting kSetPresentGuides{
 inline constexpr Setting kSetIndependentFg{
     "NRIndependentFG", &independent_fg_enabled, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetFgInput{
-    fg::input::kKey, &requested_fg_input, 0u, SettingEffect::kNone};
+    fg::input::kKey, &requested_fg_input, fg::input::kLastRequest, SettingEffect::kNone};
 inline constexpr Setting kSetDlssMfgModel{
     ui::independent_fg_panel::kDlssMfgModelKey, &dlss_mfg_model,
     ui::independent_fg_panel::kDefaultDlssMfgModel, SettingEffect::kNone};
@@ -36026,12 +36081,9 @@ inline constexpr Setting kSetIndependentVfgInferenceBackend{
     ui::independent_fg_panel::kDefaultVfgInferenceBackend, SettingEffect::kNone};
 inline constexpr Setting kSetIndependentVfgFlowShortSide{
     ui::independent_fg_panel::kVfgFlowShortSideKey, &independent_vfg_flow_short_side, 0u, SettingEffect::kNone};
-inline constexpr Setting kSetTemporalGuideEstimation{
-    "NRTemporalGuideEstimation", &temporal_guide_estimation_enabled, false, SettingEffect::kNone};
-inline constexpr Setting kSetSceneMotionPolicy{
-    "NRSceneMotionPolicy", &scene_motion_policy, 0u, SettingEffect::kHistory};
+inline constexpr Setting kSetSceneFeed{"NRSceneFeed", &scene_feed::enabled, true, SettingEffect::kHistory};
 inline constexpr Setting kSetUnifiedDlssSr{"NRUnifiedDLSSSR", &sr::enabled, false, SettingEffect::kNone};
-inline constexpr Setting kSetSceneTaa{"NRSceneTAA", &scene_taa_enabled, false, SettingEffect::kNone};
+inline constexpr Setting kSetDlssSrMode{"NRDLSSSRMode", &sr::requested_mode, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetVideoSrMode{"NRVideoSRMode", &sr::video::mode, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetVideoSrVulkanInput{
     "NRVideoSRVulkanInput", &sr::video::vulkan_input_percent, 100u, SettingEffect::kNone};
@@ -36058,7 +36110,7 @@ inline constexpr std::array kDlssSrSettings{
     &kSetVideoSrMode, &kSetVideoSrVulkanInput, &kSetVideoSrQuality, &kSetVideoSrStrength, &kSetVideoSrPassesBefore,
     &kSetDlssSrPreset, &kSetDlssSrQuality, &kSetDlssSrGlobalRatio,
     &kSetDlssSrRatios[0], &kSetDlssSrRatios[1], &kSetDlssSrRatios[2], &kSetDlssSrRatios[3],
-    &kSetDlssSrRatios[4], &kSetDlssSrRatios[5], &kSetDlssSrRatios[6], &kSetDlssSrUnifiedRatio, &kSetSceneTaa, &kSetUnifiedDlssSr};
+    &kSetDlssSrRatios[4], &kSetDlssSrRatios[5], &kSetDlssSrRatios[6], &kSetDlssSrUnifiedRatio, &kSetDlssSrMode, &kSetUnifiedDlssSr};
 
 inline constexpr bool IsDlssSrSetting(std::string_view key) noexcept {
   return std::ranges::any_of(kDlssSrSettings, [key](const Setting* setting) { return key == setting->key; });
@@ -36087,7 +36139,6 @@ inline constexpr bool IsHdrSetting(std::string_view key) noexcept {
   return std::ranges::any_of(kHdrSettings, [key](const Setting* setting) { return key == setting->key; });
 }
 
-inline constexpr Setting kSetNativeDlaa{"NRNativeDlaa", &native_dlaa_enabled, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetMotionEstimator{
     "NRMotionEstimator", &motion_estimator, defaults::kMotionEstimator, SettingEffect::kNone};
 inline constexpr Setting kSetAmdAnalysisDetail{
@@ -36734,7 +36785,7 @@ inline constexpr const Setting* kLookResultSettings[] = {
 // the link reset a control drawn outside it.
 inline constexpr const Setting* kHookPointSettings[] = {
     &kSetHookPoint, &kSetPresentGuides, &kSetPresentEncoding,
-    &kSetTemporalGuideEstimation, &kSetSceneMotionPolicy, &kSetNativeDlaa, &kSetMotionEstimator,
+    &kSetSceneFeed, &kSetMotionEstimator,
     &kSetAmdAnalysisDetail, &kSetAmdAnalysisSize,
     &kSetAmdAnalysisWidth, &kSetAmdAnalysisPercent, &kSetAmdFlowRefinement, &kSetNvofPreset,
     &kSetNvofOutputGrid, &kSetNvofInputWidth, &kSetNvofTemporalHints, &kSetNvofAnalysisSize, &kSetNvofSourcePercent,
@@ -37263,7 +37314,7 @@ inline void PersistConfig(bool persist_present_restore = true) {
       // would turn an unselected route or a missing limiter into an explicit choice.
       if (fg_route_config::Groups(setting->key)) continue;
       if (setting == &kSetPresentGuides) continue;
-      if (setting == &kSetSceneMotionPolicy && !setting->Modified() && !ReadPresentRestoreRaw(setting->key)) continue;
+      if (setting == &kSetSceneFeed && !setting->Modified() && !ReadPresentRestoreRaw(setting->key)) continue;
       // An unavailable default is not an explicit Clear. Do not turn a missing FG binding into a stored zero.
       if (setting == &kSetFgToggleKey && fg_toggle_hotkey.load() == 0 && !ReadPresentRestoreRaw(setting->key)) continue;
       setting->Persist();
@@ -37450,7 +37501,7 @@ inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
   }
   // Selecting a displayed fallback is an explicit source preference, even on a fresh install.
   const bool changed = clicked >= 0 && (clicked != index
-      || ((&setting == &kSetSceneMotionPolicy || &setting == &kSetFgInput)
+      || ((&setting == &kSetDlssSrMode || &setting == &kSetFgInput)
           && !ReadPresentRestoreRaw(setting.key)));
   if (changed) index = clicked;
   if (&setting == &kSetHookPoint && index >= 0 && index < count && disabled[index]
@@ -38440,7 +38491,7 @@ inline bool DrawMotionEstimatorObservation(const MotionEstimatorObservation& obs
     shown_amd_refinement = true;
   }
   if (dlaa && observation.dlaa_amd.grid.width != 0) {
-    draw_source("DLAA (Estimated Motion)", MotionSourceDx12::AMD_ESTIMATED, observation.dlaa_amd);
+    draw_source("Present DLAA", MotionSourceDx12::AMD_ESTIMATED, observation.dlaa_amd);
   } else if (!nr && !independent && !external_hq) {
     ImGui::TextUnformatted(ui::Tr(dlaa ? "Unconfirmed" : "Not used"));
   }
@@ -38485,6 +38536,10 @@ inline constexpr const char* kDlssSrGameModes[] = {
     "Select a mode", "Performance", "Balanced", "Quality", "Ultra Performance",
     "Ultra Quality", "Native AA / DLAA", "Ultra Quality+"};
 static_assert(std::size(kDlssSrGameModes) == sr::GAME_MODE_COUNT + 1);
+inline constexpr const char* kDlssSrTargetModes[] = {
+    "Game default", "Performance", "Balanced", "Quality", "Ultra Performance",
+    "Ultra Quality", "Native AA / DLAA", "Ultra Quality+"};
+static_assert(std::size(kDlssSrTargetModes) == sr::GAME_MODE_COUNT + 1);
 
 inline std::string FormatDlssSrPercent(uint32_t value) {
   char buffer[32];
@@ -38532,27 +38587,188 @@ inline void DrawCarrierSrStatus(const ui::PanelText& text, const sr::video::Obse
   }
 }
 
-inline void DrawUnifiedDlssSr(const ui::PanelText& text) {
+// Report a path only on its own output. An NGX success inside a tentative
+// replacement does not tell us which of the two GPU writers ran.
+struct SrOutputStatus {
+  const char* path = nullptr;
+  const char* detail = nullptr;
+  scene_feed::SrSize size;
+  bool in_game_write = false;
+
+  std::string FormatLine() const {
+    std::string line = path ? ui::Tr(path) : "";
+    if (size.Valid()) {
+      line += " · " + std::to_string(size.render_width) + "x" + std::to_string(size.render_height)
+          + " -> " + std::to_string(size.output_width) + "x" + std::to_string(size.output_height);
+    }
+    if (detail) {
+      if (!line.empty()) line += " · ";
+      line += ui::Tr(detail);
+    }
+    return line;
+  }
+};
+
+inline const char* PresentSrReason(std::string_view reason, bool pending) {
+  if (reason == "present_scale_unavailable") return "No lower-resolution input";
+  if (reason == "vulkan_dlaa_device_restart_required" || reason == "vulkan_dlaa_requires_device_restart") {
+    return "Restart the game.";
+  }
+  if (reason == "official_sr_unavailable" || reason == "official_vulkan_sr_unavailable") return "DLSS SR runtime unavailable";
+  if (reason == "current_guides_not_ready") return "Waiting for motion and depth";
+  if (reason == "output_has_no_color_access" || reason == "vulkan_dlaa_no_color_input") return "No writable color input";
+  if (pending || reason.empty()) return "Waiting for evidence";
+  return "DLSS SR could not process this frame.";
+}
+
+inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_t now, const PresentStream* stream,
+                                        const vk::PresentDlaaReceipt* vulkan) {
+  using scene_feed::Consumer;
+  const bool recent_sr = scene.Recent(Consumer::SR, now);
+  if (stream && stream->scene_generation == scene_feed::Generation() && scene_feed::Enabled()
+      && scene.frame.output == stream->application_output && !scene.plan.demand.sr_requires_flow) {
+    if (scene.LatestGameTaa() && scene.Recent(Consumer::GAME_TAA, now)) return {"Using game TAA"};
+    if (recent_sr && scene.sr_size.Valid()) {
+      return {scene.sr_size.NativeSize() ? "In-game DLAA" : "In-game DLSS SR", nullptr, scene.sr_size, true};
+    }
+  }
+  const auto recent = [&](int64_t time) {
+    return time > 0 && now >= time && now - time <= scene_feed::MAX_AGE_NS;
+  };
+  if (stream && recent(stream->application_time_ns)) {
+    const auto& activity = stream->present_sr_activity;
+    const auto& game = activity.observation;
+    if (game.exact_output && CurrentSrActivity(*stream, activity, game.owner, activity.d3d11, configuration_generation.load())) {
+      const auto* label = game.original_sdk ? (game.source == sr::Source::XESS ? "XeSS" : "FSR")
+          : game.source == sr::Source::FFX ? "FSR -> DLSS SR" : game.source == sr::Source::XESS ? "XeSS -> DLSS SR"
+          : !game.size.Valid() ? "DLSS SR" : game.size.NativeSize() ? "In-game DLAA" : "In-game DLSS SR";
+      return {label, game.size.Valid() ? nullptr : "Render size not reported", game.size};
+    }
+    if (stream->present_sr == PresentSrChoice::GAME_SR) return {"Game or mod", "Waiting for evidence"};
+    if (stream->present_sr == PresentSrChoice::GAME_TEMPORAL) return {"Temporal pass unconfirmed"};
+    if (stream->present_sr == PresentSrChoice::DLAA && stream->dlaa.accepted && recent(stream->dlaa.accepted_ns)) {
+      return {"Present DLAA", nullptr, recent_sr && scene.plan.demand.sr_requires_flow ? scene.sr_size : scene_feed::SrSize{}};
+    }
+  }
+  if (vulkan) {
+    const std::string_view reason = vulkan->status.reason ? vulkan->status.reason : "";
+    if (reason == "vulkan_dlaa_upstream_sr") return {"Game upscaling"};
+    if (recent(vulkan->accepted_ns)) {
+      const bool matching = recent_sr && scene.epoch == vulkan->source_epoch
+          && scene.consumers[static_cast<size_t>(Consumer::SR)].sequence == vulkan->source_sequence;
+      return {"Present DLAA", nullptr, matching ? scene.sr_size : scene_feed::SrSize{}};
+    }
+  }
+  if (sr::video::Requested()) return {"VSR uses this output."};
+  if (!sr::AllowPresentDlaa()) return {"Present SR", "No lower-resolution input"};
+  if (vulkan) {
+    return {"Present DLAA", PresentSrReason(vulkan->status.reason ? vulkan->status.reason : "",
+        vulkan->status.result == native_dlaa::ResultVk::BUSY || vulkan->status.result == native_dlaa::ResultVk::READY)};
+  }
+  if (stream && recent(stream->application_time_ns) && stream->present_sr != PresentSrChoice::OFF) {
+    const auto& call = stream->dlaa.status;
+    return {"Present DLAA", PresentSrReason(call.reason ? call.reason : "",
+        call.result == native_dlaa::Result::BUSY || call.result == native_dlaa::Result::READY)};
+  }
+  return {"Waiting for first valid frame"};
+}
+
+inline const PresentStream* SrOutputStream(const output_framerate::OutputIdentity& output) {
+  if (!output) return nullptr;
+  const auto entry = std::ranges::find_if(present_streams, [&](const auto& item) { return item.second.application_output == output; });
+  return entry != present_streams.end() ? &entry->second : nullptr;
+}
+
+inline SrOutputStatus ReadSrOutput(reshade::api::effect_runtime* runtime) {
+  const auto* device = runtime ? runtime->get_device() : nullptr;
+  if (device && device->get_api() == reshade::api::device_api::vulkan && runtime->get_back_buffer_count()) {
+    const auto sample = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(device->get_native()),
+        reinterpret_cast<VkImage>(runtime->get_current_back_buffer().handle));
+    if (!sample.output_identity) return {};
+    return DescribeSrOutput(scene_feed::Read(sample.output_identity), SteadyNowNs(), nullptr, &sample.dlaa);
+  }
+  if (const auto output = MatchRuntimeOutput(runtime)) {
+    RuntimeTryLock lock(runtime_mutex);
+    if (lock.owns_lock()) return DescribeSrOutput(scene_feed::Read(output), SteadyNowNs(), SrOutputStream(output), nullptr);
+  }
+  return {};
+}
+
+inline void DrawDlssSrOptions(const ui::PanelText& text) {
+  DrawDlssSrPreset(text);
+  ChoiceSetting(text, kSetDlssSrMode, "Target quality", kDlssSrTargetModes,
+      "Choose the desired rendering quality. The game controls which sizes it supports.", {}, {}, true);
+  ToggleSetting(text, kSetDlssSrUnifiedRatio, "Unified ratio",
+      "Use one ratio for all game modes. Turn this off to use the saved ratio for each mode.", true);
+  const Setting* ratio = nullptr;
+  if (sr::unified_ratio.load()) {
+    ratio = &kSetDlssSrGlobalRatio;
+  } else {
+    ChoiceSetting(text, kSetDlssSrQuality, "Game mode to edit", kDlssSrGameModes,
+        "Select the game mode to adjust. This does not change the mode selected in the game.", {}, {}, true);
+    if (const auto edit = dlss_sr_edit_mode.load(); edit > 0 && edit < std::size(kDlssSrGameModes)) {
+      ratio = &kSetDlssSrRatios[edit - 1];
+    }
+  }
+  if (ratio) {
+    const auto* label = presets::FindRule(ratio->key)->label;
+    constexpr auto* tip = "Percentage of output width and height. The game may need to query the size again after you reselect upscaling or restart.";
+    ImGui::PushID(ratio->key);
+    if (text.modern) {
+      ui::RowLabel(label, tip, true);
+    } else {
+      ui::ControlLabel(text.Tr(label));
+      ui::ItemTooltip("%s", text.Tr(tip));
+    }
+    const auto stored = static_cast<uint32_t>(ratio->Get());
+    const auto preview = (stored ? FormatDlssSrPercent(stored) : std::string(text.Tr("Game default")));
+    if (ImGui::BeginCombo("##value", preview.c_str(), ImGuiComboFlags_HeightLarge)) {
+      if (ImGui::Selectable(text.Tr("Game default"), stored == 0)) {
+        ratio->Commit(0.f);
+      }
+      for (uint32_t choice : {3333u, 5000u, 5800u, 6667u, 7692u, 10000u}) {
+        if (ImGui::Selectable(FormatDlssSrPercent(choice).c_str(), choice == stored)) {
+          ratio->Commit(static_cast<float>(choice));
+        }
+      }
+      ImGui::Separator();
+      ImGui::TextWrapped("%s", text.Tr("Custom ratio"));
+      ImGui::SetNextItemWidth(-1.f);
+      float value = (stored ? static_cast<float>(stored) / 100.f : 66.67f);
+      if (ImGui::SliderFloat("##percent", &value, 33.33f, 100.f, "%.2f%%", ImGuiSliderFlags_AlwaysClamp)) {
+        if (slider_pending != ratio) SettleSlider(true);
+        ratio->Store(std::round(value * 100.f));
+        slider_pending = ratio;
+      }
+      SettleSlider(false);
+      ImGui::EndCombo();
+    }
+    if (text.modern && ratio->Modified() && ui::ResetButton("reset", "Game default")) {
+      ratio->Commit(0.f);
+    }
+    ImGui::PopID();
+  }
+}
+
+inline void DrawUnifiedDlssSr(const ui::PanelText& text, reshade::api::effect_runtime* runtime) {
+  ToggleSetting(text, kSetUnifiedDlssSr, "Unified DLSS SR",
+      "Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", true);
+  const bool requested = sr::enabled.load();
+  if (requested) DrawDlssSrOptions(text);
   if (bridge::IsCarrierProcess()) {
-    ToggleSetting(text, kSetUnifiedDlssSr, "Unified DLSS SR",
-        "Upscale the final game image to the output window using estimated motion.", true);
-    if (!sr::enabled.load()) return;
+    if (!requested) return;
     if (!video::CarrierSrRequested()) {
-      ImGui::TextWrapped("%s", text.Tr("Enable optical flow estimation and turn off VSR and DLAA to use DLSS SR at Present."));
+      ImGui::TextWrapped("%s", text.Tr("VSR uses this output."));
       return;
     }
-    DrawDlssSrPreset(text);
+    ImGui::TextWrapped("%s", text.Tr("Present cannot lower the game's rendering resolution."));
     static constexpr const char* passes[] = {"0", "1", "2", "3", "4"};
     ChoiceSetting(text, kSetVideoSrPassesBefore, "NR passes before DLSS SR", passes,
         "Only Present passes count. Choose 0 for DLSS SR first. Values above the pass count put DLSS SR last.", {}, {}, true);
     DrawCarrierSrStatus(text, sr::video::SnapshotPresentSr());
     return;
   }
-  ToggleSetting(text, kSetUnifiedDlssSr, "Unified DLSS SR",
-      "DLSS SR replaces compatible FSR or XeSS upscaling. Native DLSS SR shares these settings.",
-      /*wrap_label=*/true);
   const auto status = sr::Snapshot();
-  const bool requested = sr::enabled.load();
   const auto draw_version = [&] {
     ui::RowLabel("DLSS SR version", nullptr, true);
     const auto& version = status.runtime;
@@ -38570,75 +38786,21 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text) {
   }
 
   constexpr const char* modes[] = {"Auto", "Performance", "Balanced", "Quality", "Ultra Performance", "Ultra Quality", "DLAA"};
-  if (requested) {
-    DrawDlssSrPreset(text);
-    if (Dx11NativeRoute() && D3D11OnlySession()) {
-      ToggleSetting(text, kSetSceneTaa, "Replace game TAA (experimental)",
-          "Use DLAA or DLSS SR in a verified game pass. Turn off DLAA (Estimated Motion). Other passes keep the game's TAA.", true);
-      if (scene_taa_enabled.load() && PreferEstimatedMotion()) {
-        ImGui::TextWrapped("%s", text.Tr("Set Motion source to Auto to replace game TAA."));
-      } else if (scene_taa_enabled.load() && (!status.active || status.source != sr::Source::TEMPORAL)) {
-        ImGui::TextWrapped("%s", text.Tr("Waiting for evidence"));
-      }
-    }
-    ToggleSetting(text, kSetDlssSrUnifiedRatio, "Unified ratio",
-        "Use one ratio for all game modes. Turn this off to use the saved ratio for each mode.", true);
-    const Setting* ratio = nullptr;
-    if (sr::unified_ratio.load()) {
-      ratio = &kSetDlssSrGlobalRatio;
-    } else {
-      ChoiceSetting(text, kSetDlssSrQuality, "Game mode to edit", kDlssSrGameModes,
-          "Select the game mode to adjust. This does not change the mode selected in the game.", {}, {}, true);
-      if (const auto edit = dlss_sr_edit_mode.load(); edit > 0 && edit < std::size(kDlssSrGameModes)) {
-        ratio = &kSetDlssSrRatios[edit - 1];
-      }
-    }
-    if (ratio) {
-      const auto* label = presets::FindRule(ratio->key)->label;
-      constexpr auto* tip = "Percentage of output width and height. The game may need to query the size again after you reselect upscaling or restart.";
-      ImGui::PushID(ratio->key);
-      if (text.modern) {
-        ui::RowLabel(label, tip, true);
-      } else {
-        ui::ControlLabel(text.Tr(label));
-        ui::ItemTooltip("%s", text.Tr(tip));
-      }
-      const auto stored = static_cast<uint32_t>(ratio->Get());
-      const auto preview = (stored ? FormatDlssSrPercent(stored) : std::string(text.Tr("Game default")));
-      if (ImGui::BeginCombo("##value", preview.c_str(), ImGuiComboFlags_HeightLarge)) {
-        if (ImGui::Selectable(text.Tr("Game default"), stored == 0)) {
-          ratio->Commit(0.f);
-        }
-        for (uint32_t choice : {3333u, 5000u, 5800u, 6667u, 7692u, 10000u}) {
-          if (ImGui::Selectable(FormatDlssSrPercent(choice).c_str(), choice == stored)) {
-            ratio->Commit(static_cast<float>(choice));
-          }
-        }
-        ImGui::Separator();
-        ImGui::TextWrapped("%s", text.Tr("Custom ratio"));
-        ImGui::SetNextItemWidth(-1.f);
-        float value = (stored ? static_cast<float>(stored) / 100.f : 66.67f);
-        if (ImGui::SliderFloat("##percent", &value, 33.33f, 100.f, "%.2f%%", ImGuiSliderFlags_AlwaysClamp)) {
-          if (slider_pending != ratio) SettleSlider(true);
-          ratio->Store(std::round(value * 100.f));
-          slider_pending = ratio;
-        }
-        SettleSlider(false);
-        ImGui::EndCombo();
-      }
-      if (text.modern && ratio->Modified() && ui::ResetButton("reset", "Game default")) {
-        ratio->Commit(0.f);
-      }
-      ImGui::PopID();
-    }
-  }
   if (status.pending) {
     ImGui::TextWrapped("%s", text.Tr("Changes apply when DLSS restarts. Toggle upscaling in the game or restart the game."));
   }
+  const auto output = requested ? ReadSrOutput(runtime) : SrOutputStatus{};
+  if (output.path) {
+    ui::RowLabel("Current SR path", "Present cannot lower the game's rendering resolution.", true);
+    ImGui::TextWrapped("%s", output.FormatLine().c_str());
+  }
   if (!status.active) {
-    ImGui::TextWrapped("%s", text.Tr("Waiting for a successful DLSS SR call."));
+    if (!output.path) ImGui::TextWrapped("%s", text.Tr("Waiting for a successful DLSS SR call."));
     return;
   }
+  if (status.source == sr::Source::TEMPORAL && (!output.in_game_write || !status.render_confirmed
+      || status.render_width != output.size.render_width || status.render_height != output.size.render_height
+      || status.output_width != output.size.output_width || status.output_height != output.size.output_height)) return;
 
   const auto preset_name = [&](int hint) -> std::string {
     if (hint == 0) return text.Tr("Auto");
@@ -38673,6 +38835,7 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text) {
         notice.Color(ImGuiCol_Text, ui::CurrentTheme().warn);
         ui::RowLabel("Target render size", nullptr, true);
         ImGui::TextWrapped("%ux%u · %s", target.width, target.height, text.Tr("Actual size differs"));
+        ui::ItemTooltip("%s", text.Tr("Output size controlled by the game"));
         if (status.game_mode < sr::GameMode::COUNT) {
           const auto query = sr::SizeQuerySnapshot(status.source, status.game_mode);
           if (query.size_queries && query.size_unified == unified && query.size_basis_points == value
@@ -38948,19 +39111,7 @@ inline void DrawHdrOutput(const ui::PanelText& text) {
   if (notice) ImGui::TextWrapped("%s", text.Tr(notice));
 }
 
-inline void DrawTemporalGuideEstimationToggle(const ui::PanelText& text) {
-  ToggleSetting(text, kSetTemporalGuideEstimation, "Optical flow estimation",
-      "Estimate motion with Nexus optical flow when game motion vectors are unavailable.",
-      /*wrap_label=*/true);
-}
-
 inline void DrawGuideEstimationSettings(const ui::PanelText& text, reshade::api::effect_runtime* runtime) {
-  constexpr const char* motion_sources[] = {"Auto", "Estimated only"};
-  ChoiceSetting(text, kSetSceneMotionPolicy, "Motion source", motion_sources,
-      "Use estimated motion even when game motion is available. Keep usable game depth.");
-  constexpr const char* kFgToggleValues[] = {"Off", "On"};
-  ChoiceSetting(text, kSetNativeDlaa, "DLAA (Estimated Motion)", kFgToggleValues,
-      "Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.");
   if (ui_open_motion_settings) {
     ImGui::SetScrollHereY(0.f);
     ui_open_motion_settings = false;
@@ -39056,16 +39207,16 @@ inline void DrawGuideEstimationSettings(const ui::PanelText& text, reshade::api:
 }
 
 inline void DrawSceneDataSettings(const ui::PanelText& text, reshade::api::effect_runtime* runtime) {
-  const bool modified = kSetSceneMotionPolicy.Modified() || kSetTemporalGuideEstimation.Modified()
-      || kSetMotionEstimator.Modified();
+  const bool modified = kSetSceneFeed.Modified() || kSetMotionEstimator.Modified();
   if (text.modern) {
     if (ui_open_motion_settings) ImGui::SetNextItemOpen(true);
     if (!ui::TreeNode("scene_data", ui::Tr("Scene data"), ImGuiTreeNodeFlags_CollapsingHeader, modified)) return;
   }
   ImGui::TextWrapped("%s", text.Tr(ui::text::kSceneDataTip));
-  DrawTemporalGuideEstimationToggle(text);
-  if (TemporalGuideEstimationEnabled()) DrawGuideEstimationSettings(text, runtime);
-  else ui_open_motion_settings = false;
+  ToggleSetting(text, kSetSceneFeed, "Scene Feed",
+      "Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.",
+      /*wrap_label=*/true);
+  DrawGuideEstimationSettings(text, runtime);
 }
 
 inline void DrawPresentControls(const ui::PanelText& text) {
@@ -39276,23 +39427,18 @@ inline size_t AvailableDlssMfgModes(const reshade::api::device* display_device) 
 struct FrameGenerationSwitch {
   ui::independent_fg_panel::Engine window_engine;
   bool vfg_controls, xefg_controls, dlss_controls, fsr_controls;
-  bool vfg_mfg_available, vfg_mfg_requested, incompatible_vfg, vfg_for_window, native_only, available, disabled;
+  bool vfg_mfg_available, vfg_mfg_requested, incompatible_vfg, vfg_for_window, disabled;
 
-  uint32_t OnValue() const noexcept {
-    // A color-only source can retain a request while waiting for estimation.
-    // Only a game-side output can opt into native motion and depth.
-    return native_only && !bridge::IsCarrierProcess() ? ui::independent_fg_panel::kNativeFgRequest : 1u;
-  }
 };
 
 inline FrameGenerationSwitch ProjectFrameGenerationSwitch(const reshade::api::device* display_device,
     const ui::independent_fg_panel::Runtime& actual, ui::independent_fg_panel::Engine requested_engine,
     size_t mfg_modes, uint32_t requested) {
   namespace panel = ui::independent_fg_panel;
-  const auto input = static_cast<fg::input::Source>(requested_fg_input.load(std::memory_order_relaxed));
+  const auto request = fg::input::ReadRequest(requested_fg_input.load(std::memory_order_relaxed));
+  const auto input = fg::input::InitialSource(request);
   const bool game_input = input != fg::input::Source::NEXUS;
   const bool external = panel::IsExternalOwner(actual.owner) && !game_input;
-  const bool estimation = TemporalGuideEstimationEnabled();
   const bool vulkan_output = display_device && display_device->get_api() == reshade::api::device_api::vulkan;
   const bool dx12_output = display_device && display_device->get_api() == reshade::api::device_api::d3d12;
   const uint32_t requested_dlss_model = dlss_mfg_model.load(std::memory_order_relaxed);
@@ -39304,21 +39450,16 @@ inline FrameGenerationSwitch ProjectFrameGenerationSwitch(const reshade::api::de
       && (!display_device || dx12_output || vulkan_output || display_device->get_api() == reshade::api::device_api::d3d11);
   const bool vfg_mfg_requested = dlss_controls && requested_dlss_model == panel::kDlssMfgVfgModel;
   const bool incompatible_vfg = vfg_mfg_requested && !vfg_mfg_available;
-  const bool frayxel_requested = dlss_controls && requested_dlss_model == panel::kDlssMfgFrayxelModel;
   const auto window_engine = actual.installed_engine.value_or(
       actual.vfg_failure ? panel::Engine::NVIDIA_VFG : requested_engine);
   const bool vfg_for_window = !external
       && ((!vulkan_output && window_engine == panel::Engine::NVIDIA_VFG) || actual.UsesVfgStreamline()
           || (!actual.installed_engine && vfg_mfg_requested && vfg_mfg_available));
-  const bool native_only = !game_input && !estimation
-      && (xefg_controls || (dlss_controls && !vfg_mfg_requested && !frayxel_requested) || (fsr_controls && !vulkan_output));
-  const bool fg_toggle_available = (game_input
-      ? !bridge::IsCarrierProcess() && panel::SupportsInputRoute(input, dx12_output, requested_engine, requested_dlss_model)
-      : (estimation || vfg_controls || vfg_mfg_requested || frayxel_requested || vfg_for_window || native_only));
+  const bool fg_toggle_available = !game_input || (!bridge::IsCarrierProcess()
+      && panel::SupportsInputRoute(input, dx12_output, requested_engine, requested_dlss_model));
   return {.window_engine = window_engine, .vfg_controls = vfg_controls, .xefg_controls = xefg_controls,
           .dlss_controls = dlss_controls, .fsr_controls = fsr_controls, .vfg_mfg_available = vfg_mfg_available,
           .vfg_mfg_requested = vfg_mfg_requested, .incompatible_vfg = incompatible_vfg, .vfg_for_window = vfg_for_window,
-          .native_only = native_only, .available = fg_toggle_available,
           .disabled = incompatible_vfg || (game_input && bridge::IsCarrierProcess()) ? !requested
               : (!fg_toggle_available || (dlss_controls && !mfg_modes && !requested))};
 }
@@ -39349,14 +39490,14 @@ inline pipeline_preset::Evidence ReadPipelineEvidence(reshade::api::effect_runti
   return {
       .adapter = (actual.nvidia ? Adapter::NVIDIA : actual.nonnvidia ? Adapter::OTHER : Adapter::UNKNOWN),
       .game_fg = panel::IsExternalOwner(actual.owner) || actual.dlss_game_streamline
-          || kSetFgInput.Displayed() != 0.f || fg::input::route.Selected() != fg::input::Source::NEXUS
+          || fg::input::InitialSource(fg::input::ReadRequest(static_cast<uint32_t>(kSetFgInput.Displayed()))) != fg::input::Source::NEXUS
+          || (!fg::input::route.Automatic() && fg::input::route.Selected() != fg::input::Source::NEXUS)
           || (output && OtherFgOwnsTemporalOutput(output)),
       .availability = (output ? scene_feed::AvailabilityAt(scene_feed::Read(output), SteadyNowNs())
                               : scene_feed::Availability::UNKNOWN),
       .estimated_only = PreferEstimatedMotion(),
       .vulkan = vulkan,
       .dlss_sr = bridge::IsCarrierProcess() || sr::enabled.load() || sr::Snapshot().active,
-      .dlaa = native_dlaa_enabled.load() != 0,
       .hdr_sdr_output = signal.display.hdr_active && signal.state != hdr::State::NATIVE
           && signal.state != hdr::State::EXTERNAL && signal.state != hdr::State::PRESERVED,
       .streamline_max_generated = actual.streamline_max_generated,
@@ -39369,9 +39510,7 @@ inline void EnableFrameGeneration(const pipeline_preset::Evidence& evidence, uin
   if (fresh && pipeline_preset::FirstEnable(fresh, displayed_fg_request ? displayed_fg_request->raw : ReadFgRouteRaw())) {
     const auto choice = pipeline_preset::Recommend(evidence, pipeline_preset::Goal::BALANCED);
     if (choice) {
-      const bool native_only = choice->algorithm == fg_route_recommendation::Algorithm::XESS
-          && !TemporalGuideEstimationEnabled() && !bridge::IsCarrierProcess();
-      requested = (native_only ? ui::independent_fg_panel::kNativeFgRequest : 1u);
+      requested = 1u;
       auto changes = FgRouteSelectionChanges(choice->route, {});
       changes[kSetIndependentFg.key] = std::to_string(requested);
       // The route writer commits the selected model/backend together. Keep implicit Auto and any saved cap.
@@ -39391,17 +39530,16 @@ inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
   }
   const auto window = ReadFrameGenerationWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs());
   // An external owner's settings row supplies guides; it is not a frame-generation switch.
-  if (panel::IsExternalOwner(window.actual.owner) && requested_fg_input.load() == 0) return;
+  if (panel::IsExternalOwner(window.actual.owner)
+      && fg::input::InitialSource(fg::input::ReadRequest(requested_fg_input.load())) == fg::input::Source::NEXUS) return;
   const FgMenuScope menu;
   const auto current = static_cast<uint32_t>(kSetIndependentFg.Displayed());
   const auto policy = ProjectFrameGenerationSwitch(device, window.actual, engine, AvailableDlssMfgModes(device), current);
   if (policy.disabled) return;
-  const uint32_t on = policy.OnValue();
-  const bool checked = (on == 1 ? current != 0 : current == on);
-  if (checked) {
+  if (current != 0) {
     kSetIndependentFg.Commit(0.f);
   } else {
-    EnableFrameGeneration(ReadPipelineEvidence(runtime, window.actual), on);
+    EnableFrameGeneration(ReadPipelineEvidence(runtime, window.actual), 1u);
   }
 }
 
@@ -39461,13 +39599,13 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   constexpr auto* kVfgHelp = "NVIDIA VFG uses consecutive color frames. Restart the game after enabling it for the first time.";
   const auto requested_dlss_model = static_cast<uint32_t>(kSetDlssMfgModel.Displayed());
   const bool carrier = bridge::IsCarrierProcess();
-  settings.input.creation_locked = !carrier;
-  settings.input.adopted = static_cast<uint32_t>(fg::input::route.Selected());
-  settings.input.requested = static_cast<uint32_t>(kSetFgInput.Displayed());
-  const bool game_input = settings.input.requested != 0;
+  const auto input_owner = output.view ? output_framerate::FindPresentColorOwnerForRoute(output) : output;
+  const auto protocol = fg::input::route.Adopted(output_framerate::NativeSwapchain(input_owner));
+  settings.ObserveInput(fg::input::route.Requested(),
+                        fg::input::ReadRequest(static_cast<uint32_t>(kSetFgInput.Displayed())), !carrier);
+  const bool game_input = fg::input::InitialSource(fg::input::ReadRequest(settings.input.requested)) != Input::NEXUS;
   const bool game_sl = settings.input.requested == static_cast<uint32_t>(Input::DLSS_G);
   const bool external = panel::IsExternalOwner(actual.owner) && !game_input;
-  const bool estimation = TemporalGuideEstimationEnabled();
   namespace routes = fg_route_recommendation;
   const auto intent = menu.request ? menu.request->intent : ReadFgRouteIntent();
   // The first run can choose a compatible writer without saving a backend preference.
@@ -39491,7 +39629,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const auto requested_engine = static_cast<panel::Engine>(settings.engine.requested);
   const auto policy = ProjectFrameGenerationSwitch(display_device, actual, requested_engine, mfg_modes, settings.enabled.requested);
   const auto& [window_engine, vfg_controls, xefg_controls, dlss_controls, fsr_controls, vfg_mfg_available,
-               vfg_mfg_requested, incompatible_vfg, vfg_for_window, native_only, fg_toggle_available, fg_toggle_disabled] = policy;
+               vfg_mfg_requested, incompatible_vfg, vfg_for_window, fg_toggle_disabled] = policy;
   const auto evidence = ReadPipelineEvidence(runtime, actual);
   ImGui::BeginDisabled(fg_toggle_disabled);
   ToggleSetting(text, kSetIndependentFg, !game_input && external
@@ -39499,38 +39637,33 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       carrier && game_input ? "Bridge has no game FG input. Select Nexus FG to process the final image."
           : vfg_controls || vfg_mfg_requested ? kVfgHelp
           : requested_dlss_model == panel::kDlssMfgFrayxelModel ? "Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm."
-          : carrier ? "Bridge needs optical flow estimation for this model. VFG and Frayxel-FG can also use color alone."
           : "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
-      false, policy.OnValue(),
+      false, 1u,
       external ? std::nullopt : std::optional{fg_toggle_hotkey.load()},
-      [&] { EnableFrameGeneration(evidence, policy.OnValue()); });
+      [&] { EnableFrameGeneration(evidence, 1u); });
   ImGui::EndDisabled();
   const auto available = fg::input::available.load(std::memory_order_acquire);
   if (!text.modern || ui::TreeNode("fg_input_protocol", ui::Tr("FG input (advanced)"),
                                    ImGuiTreeNodeFlags_CollapsingHeader)) {
-    std::array<const char*, fg::input::kLastSource + 1> names{};
-    std::array<uint32_t, fg::input::kLastSource + 1> ids{};
-    size_t count = 0;
+    std::array<const char*, fg::input::kLastRequest + 1> names{"Auto"};
+    std::array<uint32_t, fg::input::kLastRequest + 1> ids{fg::input::kLastRequest};
+    size_t count = 1;
     for (uint32_t i = 0; i <= fg::input::kLastSource; ++i) {
       const auto source = static_cast<Input>(i);
-      if (!AllowsFgInput(source)
+      if (i != settings.input.requested && (!AllowsFgInput(source)
           || !panel::SupportsInput(source, dx12_output, static_cast<panel::Engine>(settings.engine.requested),
-                                   available, requested_dlss_model)) {
+                                   available, requested_dlss_model))) {
         continue;
       }
       names[count] = panel::InputLabel(source);
       ids[count++] = i;
     }
     ChoiceSetting(text, kSetFgInput, "FG input", std::span(names).first(count),
-        carrier ? "Bridge has no game FG input. Select Nexus FG to process the final image."
-            : RequestedVfgGenerator() ? kVfgHelp
-            : RequestedFrayxelGenerator() ? "Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm."
-            : "Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.",
+        "Auto uses the available FG path at startup. An input override requires a restart.",
         {}, std::span(ids).first(count));
   } else if (game_input) {
-    ImGui::TextWrapped("%s · %s", ui::Tr("FG input"), ui::Tr(panel::InputLabel(static_cast<Input>(settings.input.requested))));
+    ImGui::TextWrapped("%s · %s", ui::Tr("FG input"), ui::Tr(panel::InputLabel(fg::input::ReadRequest(settings.input.requested))));
   }
-  if (!game_input) DrawTemporalGuideEstimationToggle(text);
   auto algorithm = selected_algorithm;
   auto requested_method = actual.SelectedMethod(algorithm, shown_backend, intent.legacy_xefg_streamline,
       game_sl, static_cast<uint32_t>(kSetXeFGHighMultiplierPacing.Displayed()));
@@ -39592,7 +39725,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     if (suggested && pending < 0) {
       const auto* algorithm_label = ui::Tr(panel::kAlgorithmLabels[static_cast<size_t>(suggested->algorithm)]);
       if (const auto* hint = pipeline_preset::InputHint(evidence)) {
-        const bool fallback = suggested->algorithm == panel::Algorithm::VFG && !evidence.estimated_only;
+        const bool fallback = suggested->algorithm == panel::Algorithm::VFG;
         ImGui::TextWrapped("%s · %s · %s", ui::Tr(hint),
             ui::Tr(fallback ? "Recommended for compatibility" : "Recommended algorithm"), algorithm_label);
       } else if (suggested->algorithm != algorithm) {
@@ -39706,35 +39839,14 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           : static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed())) : std::nullopt);
   if (carrier && game_input) {
     ImGui::TextWrapped("%s", text.Tr("Bridge has no game FG input. Select Nexus FG to process the final image."));
-  } else if (carrier && native_only) {
-    ImGui::TextWrapped("%s", text.Tr("Bridge needs optical flow estimation for this model. VFG and Frayxel-FG can also use color alone."));
   } else if (incompatible_vfg) {
     ImGui::TextWrapped("%s", text.Tr("The NVIDIA VFG model requires Nexus FG input and a compatible DirectX or Vulkan window."));
-  } else if (!fg_toggle_available && !game_input) {
-    ImGui::TextWrapped("%s", text.Tr("Enable optical flow estimation to use this frame generation path."));
-  } else if (native_only) {
-    ImGui::TextWrapped("%s", text.Tr("With estimation off, only frames with game motion and depth can generate extra frames."));
   }
   settings.enabled.requested = static_cast<uint32_t>(kSetIndependentFg.Displayed());
   settings.xefg_single_color.requested = present_block_hudless.load() ? 1u : 0u;
-  // Engine changes wait for a new window. Report the installed engine
-  // before translating a dormant saved request for the selected switch.
-  const bool native_for_window = !carrier && !external && (!vulkan_output || window_engine == panel::Engine::NVIDIA_DLSS_MFG)
-      && settings.enabled.requested == panel::kNativeFgRequest;
   const bool frayxel_for_window = actual.dlss && actual.dlss->model == panel::kDlssMfgFrayxelModel;
-  const bool can_generate = carrier ? fg::input::CarrierSupports(static_cast<Input>(settings.input.requested),
-          vfg_for_window || frayxel_for_window || RequestedFrayxelGenerator(), estimation)
-      : settings.input.adopted != 0 ? dx12_output
-      : (estimation || vfg_for_window || frayxel_for_window || RequestedFrayxelGenerator() || native_for_window);
+  const bool can_generate = carrier ? !game_input : protocol == Input::NEXUS || dx12_output;
   const auto status = panel::Project(settings, actual, can_generate);
-  if (native_only && !carrier) {
-    if (settings.enabled.requested == 1) {
-      settings.enabled.requested = 0;
-    }
-    if (settings.enabled.confirmed == 1) {
-      settings.enabled.confirmed = 0;
-    }
-  }
   const auto draw_setting_status = [](const char* requested, const char* saved, const char* current) {
     ImGui::TextWrapped("%s: %s | %s: %s | %s: %s",
         ui::Tr("Requested"), requested, ui::Tr("Saved"), saved, ui::Tr("This window"), current);
@@ -40343,7 +40455,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           || settings.hook_policy.save_failed || settings.vfg_multiplier.save_failed || settings.vfg_model.save_failed
           || settings.vfg_inference_backend.save_failed || settings.vfg_flow_short_side.save_failed,
       fg_route_state.menu_save.load(std::memory_order_acquire));
-  if (estimation && ui::ActionButton(ui::Tr("Motion estimation settings"), "open_motion_settings")) {
+  if (ui::ActionButton(ui::Tr("Motion estimation settings"), "open_motion_settings")) {
     ui_menu_page = static_cast<int>(panel::Page::QUALITY);
     ui_open_motion_settings = true;
   }
@@ -40360,7 +40472,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const auto draw_saved = [&](const char* label, const panel::SettingState& setting, const char* current) {
       ui::RowLabel(label);
       const auto value_text = [&](uint32_t value) {
-        if (std::string_view(label) == "FG input") return panel::InputLabel(static_cast<Input>(value));
+        if (std::string_view(label) == "FG input") return panel::InputLabel(fg::input::ReadRequest(value));
         return (std::string_view(label) == "FG engine"
             ? panel::EngineLabel(static_cast<panel::Engine>(value)) : (value != 0 ? "On" : "Off"));
       };
@@ -43432,7 +43544,7 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
   PumpFgConfiguration();
   const auto routing = ReadInitialMfgPreferences();
   if (runtime && routing.pending_algorithm && !FgConfigurationPending()
-      && fg::input::route.Selected() == static_cast<fg::input::Source>(requested_fg_input.load(std::memory_order_acquire))) {
+      && fg::input::route.Requested() == fg::input::ReadRequest(requested_fg_input.load(std::memory_order_acquire))) {
     namespace rec = fg_route_recommendation;
     namespace panel = ui::independent_fg_panel;
     const auto algorithm = static_cast<rec::Algorithm>(*routing.pending_algorithm);
@@ -43657,7 +43769,7 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
   // steer is the first thing this view answers.
   DrawSectionHookPoint(text);
   DrawSceneDataSettings(text, runtime);
-  DrawUnifiedDlssSr(text);
+  DrawUnifiedDlssSr(text, runtime);
   DrawVideoSr(text, runtime);
   DrawHdrOutput(text);
   if (hdr::backend.load(std::memory_order_relaxed) == static_cast<uint32_t>(hdr::Backend::HANS)) {
@@ -43799,7 +43911,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
         ImGui::EndTable();
       }
       ui::SectionCaption("Processing & compatibility", nullptr, false, true);
-      DrawUnifiedDlssSr(text);
+      DrawUnifiedDlssSr(text, runtime);
       DrawVideoSr(text, runtime);
       DrawHdrOutput(text);
       DrawFullscreenMode(text);
@@ -44702,7 +44814,6 @@ inline void LoadConfiguration() {
   bool saved_enabled = defaults::kEnabled;
   bool saved_pre_upscale = defaults::kPreSr;
   uint32_t saved_present_guides = defaults::kPresentGuides;
-  uint32_t saved_native_dlaa = 0;
   uint32_t saved_motion_estimator = defaults::kMotionEstimator;
   uint32_t saved_amd_analysis_detail = defaults::kAmdAnalysisDetail;
   uint32_t saved_amd_analysis_size = defaults::kAmdAnalysisSize;
@@ -44836,7 +44947,7 @@ inline void LoadConfiguration() {
   configuration::Get(nullptr, kConfigSection, "NRHookPoint", saved_hook_point);
   configuration::Get(
       nullptr, kConfigSection, "NRPresentGuides", saved_present_guides);
-  const bool saved_guide_estimation = fg_route_config::Number(fg_raw, kSetTemporalGuideEstimation.key, 0, 1) == 1;
+  const bool saved_guide_estimation = fg_route_config::Number(fg_raw, "NRTemporalGuideEstimation", 0, 1) == 1;
   // The host's typed getter accepts a numeric prefix, such as "2" in
   // "2.5". The startup request must accept the same complete scalar as
   // preset import and independent persistence confirmation.
@@ -44853,7 +44964,6 @@ inline void LoadConfiguration() {
     *output = static_cast<Value>(*parsed);
     return true;
   };
-  read_temporal_setting(kSetNativeDlaa, &saved_native_dlaa);
   read_temporal_setting(kSetMotionEstimator, &saved_motion_estimator);
   read_temporal_setting(kSetAmdAnalysisDetail, &saved_amd_analysis_detail);
   read_temporal_setting(kSetAmdAnalysisSize, &saved_amd_analysis_size);
@@ -45783,7 +45893,7 @@ inline void LoadConfiguration() {
       saved_hook_point, defaults::kHookPoint, 0u, 2u, "NRHookPoint");
   present_guides = SanitizeEnumKey(
       saved_present_guides, defaults::kPresentGuides, 0u, 2u, "NRPresentGuides");
-  temporal_guide_estimation_enabled.store(saved_guide_estimation);
+  legacy_estimation.store(saved_guide_estimation, std::memory_order_relaxed);
   // Both the new SR switch and the native-only FG request must be explicit.
   // A partial numeric parse could otherwise turn a malformed INI into an opt-in.
   const auto load_explicit_setting = [&fg_raw](const Setting* setting) {
@@ -45794,10 +45904,12 @@ inline void LoadConfiguration() {
       const auto parsed = std::from_chars(raw->data(), end, value);
       if (parsed.ec != std::errc{} || parsed.ptr != end || !setting->AcceptsValue(static_cast<float>(value))) {
         NoteIniIssue(setting->key, *raw);
-        value = static_cast<uint32_t>(setting->fallback);
+        value = setting == &kSetFgInput ? 0u : static_cast<uint32_t>(setting->fallback);
       }
     }
-    if (setting->b != nullptr) {
+    if (setting == &kSetSceneFeed) {
+      scene_feed::SetEnabled(value != 0);
+    } else if (setting->b != nullptr) {
       setting->b->store(value != 0);
     } else {
       setting->u->store(value);
@@ -45811,20 +45923,34 @@ inline void LoadConfiguration() {
   }
   // RHI owns this separate configuration input, outside preset/reset groups.
   load_explicit_setting(&kSetHdrRhiPeakNits);
-  load_explicit_setting(&kSetSceneMotionPolicy);
+  load_explicit_setting(&kSetSceneFeed);
+  // The former DLAA switch ran only with local estimation enabled. The
+  // shared SR key could legitimately be off in that configuration. Store
+  // the new mode last so a later explicit SR-off survives the next load.
+  if (saved_guide_estimation && ReadPresentRestoreRaw("NRNativeDlaa") == "1"
+      && !ReadPresentRestoreRaw(kSetDlssSrMode.key) && !ReadPresentRestoreRaw(kSetSceneFeed.key)) {
+    sr::enabled.store(true);
+    sr::requested_mode.store(static_cast<uint32_t>(sr::GameMode::NATIVE_AA) + 1u);
+    kSetUnifiedDlssSr.Persist();
+    kSetDlssSrMode.Persist();
+  }
   if (bridge::IsCarrierProcess()) load_explicit_setting(&kSetCarrierQueueLimit);
   else load_explicit_setting(&kSetFullscreenMode);
   load_explicit_setting(&kSetIndependentFg);
   load_explicit_setting(&kSetFgInput);
   load_explicit_setting(&kSetNativeReflexToXeLL);
-  const auto input_source = static_cast<fg::input::Source>(requested_fg_input.load(std::memory_order_relaxed));
-  // Preserve a saved game input as a dormant request. The carrier never
-  // owns the game's SDK hooks. Selecting Nexus input can take effect live.
-  fg::input::route.Configure(hooks_enabled && !bridge::IsCarrierProcess() ? input_source : fg::input::Source::NEXUS);
+  const auto input_request = fg::input::ReadRequest(requested_fg_input.load(std::memory_order_relaxed));
+  // Carrier cannot bind the other process's SDK. Preserve the preference.
+  const bool game_hooks = hooks_enabled && !bridge::IsCarrierProcess();
+  fg::input::route.Configure(game_hooks ? input_request : fg::input::Request::NEXUS);
   fg::native_reflex::active.store(hooks_enabled && native_reflex_to_xell.load(), std::memory_order_release);
-  fg::xefg::game_input.store(fg::input::route.Selected() == fg::input::Source::XESS_FG
+  const bool auto_discovery = game_hooks && input_request == fg::input::Request::AUTO
+      && independent_fg_enabled.load(std::memory_order_relaxed) != 0;
+  fg::xefg::game_input.store(fg::input::route.Selected() == fg::input::Source::XESS_FG || auto_discovery
       ? &native_fg_input::xe::kCallbacks : nullptr);
-  if (!hook_mode_stored && !bridge::IsCarrierProcess() && input_source == fg::input::Source::DLSS_G) streamline_hooks_enabled = true;
+  if (!hook_mode_stored && game_hooks && (input_request == fg::input::Request::DLSS_G || auto_discovery)) {
+    streamline_hooks_enabled = true;
+  }
   for (const auto* setting : {&kSetIndependentDxgiBackend, &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel,
                               &kSetDlssMfgModel, &kSetDlssMfgMultiplier, &kSetFrayxelQuality, &kSetIndependentVfgInferenceBackend, &kSetIndependentVfgFlowShortSide}) {
     auto value = static_cast<uint32_t>(setting->fallback);
@@ -45873,7 +45999,6 @@ inline void LoadConfiguration() {
   const auto mfg_rate = fg_route_config::MfgRate(fg_raw);
   dlss_mfg_dynamic.store(mfg_rate.dynamic, std::memory_order_relaxed);
   dlss_mfg_implicit_auto.store(mfg_rate.implicit_auto, std::memory_order_release);
-  native_dlaa_enabled = SanitizeEnumKey(saved_native_dlaa, 0u, 0u, 1u, kSetNativeDlaa.key);
   motion_estimator = SanitizeEnumKey(saved_motion_estimator, defaults::kMotionEstimator, 0u, 1u, kSetMotionEstimator.key);
   amd_analysis_detail = SanitizeEnumKey(saved_amd_analysis_detail, defaults::kAmdAnalysisDetail, 0u, 1u, kSetAmdAnalysisDetail.key);
   amd_analysis_size = SanitizeEnumKey(saved_amd_analysis_size, defaults::kAmdAnalysisSize, 0u, 4u, kSetAmdAnalysisSize.key);
@@ -46412,10 +46537,13 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
   if (swapchain != nullptr) {
     RuntimeLock lock(runtime_mutex);
     InvalidateOrdinaryPresentAttemptsLocked(reinterpret_cast<uintptr_t>(swapchain));
+    // An auto-selected external owner may never have registered a Nexus presenter.
+    const bool automatic = fg::input::route.Automatic();
+    if (automatic) fg::input::route.Detach(static_cast<uintptr_t>(swapchain->get_native()), resize);
     if (auto stream = present_streams.find(swapchain); stream != present_streams.end()) {
       const auto frontend = stream->second.temporal_registered_frontend;
-      if (frontend && fg::input::route.Selected() != fg::input::Source::NEXUS) {
-        fg::input::route.Detach(frontend, resize);
+      if (frontend && (automatic || fg::input::route.Selected() != fg::input::Source::NEXUS)) {
+        if (!automatic) fg::input::route.Detach(frontend, resize);
         if (native_fg_input::batch.lease.frontend == frontend) native_fg_input::batch = {};
         stream->second.native_input = {};
         for (auto& pool : native_fg_input::pools) {
@@ -46621,6 +46749,9 @@ inline void DetachLite(bool terminating) {
   // Process termination may have killed a thread holding the provider's
   // table lock. Only a live add-on unload needs to unhook those exports.
   if (!terminating) {
+    sr::provider_activity::fallback<sr::FrameDx11>.store(nullptr);
+    sr::provider_activity::fallback<sr::FrameDx12>.store(nullptr);
+    sr::provider_activity::fallback<sr::FrameVk>.store(nullptr);
     sr::provider_resolution::Uninstall();
     sr::ffx::internal::frame_callbacks.store(nullptr);
     fg::xefg::game_input.store(nullptr);

@@ -14,6 +14,7 @@
 
 namespace backend = renodx::addons::dlss5::temporal_backend;
 namespace vk = backend::vulkan;
+namespace scene = renodx::addons::dlss5::scene_feed;
 namespace guides = renodx::addons::dlss5::temporal_guides;
 using nr::test::vk::Require;
 
@@ -193,6 +194,7 @@ int wmain(int argc, wchar_t** argv) {
         bool upgraded = false;
         if (scene_feed) {
           const bool force_flow = (frame > 12 && frame <= 30) || frame > 40;
+          if (frame == 31) scene::SetEnabled(false);
           fields.jitter_known = true;
           const guides::Frame current{.output = {.swapchain = 1, .device = 2, .generation = 3},
               .source = {.kind = guides::frame_policy::SourceKind::APPLICATION, .source = 1, .generation = 3, .sequence = frame},
@@ -368,7 +370,7 @@ int wmain(int argc, wchar_t** argv) {
         for (size_t i = 0; i < size_t{extent.width} * extent.height; ++i) {
           if (from_half(depth_pixels[i]) != .75f) throw std::runtime_error("native depth replaced by a plane");
         }
-        std::printf("PASS Vulkan native -> forced AMD -> native -> forced AMD, native depth=0.75 pixels=%u\n",
+        std::printf("PASS Vulkan native -> forced AMD -> discovery off: native -> forced AMD, native depth=0.75 pixels=%u\n",
             extent.width * extent.height);
       }
       if (dual_motion) {

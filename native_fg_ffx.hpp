@@ -229,21 +229,23 @@ inline uint32_t Configure(HMODULE module, api::DispatchApiFn original, void** co
     return passive();
   }
   if (fg::input::route.Selected() != Source::FSR_FG) return passive();
-  const auto ticket = fg::input::route.Begin(Source::FSR_FG, key, window);
+  const bool automatic = fg::input::route.Automatic();
+  const auto ticket = fg::input::route.Begin(Source::FSR_FG, key, window, automatic ? chain_identity : 0);
   if (!ticket) return passive();
-  const bool enabled = request.enabled;
-  request.enabled = false;
-  request.only_generated = false;
-  const auto result = original(context, reinterpret_cast<const Header*>(&request));
+  auto forwarded = request;
+  forwarded.enabled = false;
+  forwarded.only_generated = false;
+  const auto result = original(context, reinterpret_cast<const Header*>(&forwarded));
   if (result == 0) output_framerate::ObserveNativeFsrConfiguration(entry.generation, key, 0, false, false, request.frame_id);
-  fg::input::route.Complete(ticket, enabled, result == 0 && key == reinterpret_cast<uintptr_t>(*context));
+  fg::input::route.Complete(ticket, request.enabled, result == 0 && key == reinterpret_cast<uintptr_t>(*context));
+  if (automatic && result != 0) return passive();
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace trace = temporal_backend::xefg_stage_timing;
   if (trace::Enabled()) {
     TraceLoggingWrite(trace::Provider(), "NativeFgFfxConfigure", TraceLoggingLevel(5),
         TraceLoggingUInt64(entry.generation, "ApiGeneration"), TraceLoggingUInt64(key, "Context"),
         TraceLoggingUInt64(ticket.generation, "Generation"), TraceLoggingUInt64(request.frame_id, "FrameToken"),
-        TraceLoggingUInt32(enabled, "Requested"), TraceLoggingUInt32(request.enabled, "Forwarded"),
+        TraceLoggingUInt32(request.enabled, "Requested"), TraceLoggingUInt32(forwarded.enabled, "Forwarded"),
         TraceLoggingUInt32(result, "Result"), TraceLoggingUInt32(entry.flags, "Flags"),
         TraceLoggingUInt32(entry.display.width, "Width"), TraceLoggingUInt32(entry.display.height, "Height"),
         TraceLoggingPointer(request.hudless.resource, "Hudless"),

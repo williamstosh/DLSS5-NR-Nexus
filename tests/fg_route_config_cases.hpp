@@ -11,6 +11,90 @@ template <class Check>
 void CheckRawCompatibility(Check check) {
   using namespace renodx::addons::dlss5::fg_route_config;
   {
+    namespace input = renodx::addons::dlss5::fg::input;
+    const Raw empty;
+    check(Decode(empty).input == input::Request::AUTO && !empty.contains(input::kKey),
+          "missing input requests automatic admission without writing a key");
+    for (uint32_t i = 0; i <= input::kLastSource; ++i) {
+      const Raw manual{{input::kKey, std::to_string(i)}};
+      check(Decode(manual).input == static_cast<input::Request>(i), "old input values stay explicit");
+      check(input::InitialSource(Decode(manual).input) == static_cast<input::Source>(i),
+            "explicit input keeps its active source");
+    }
+    namespace panel = renodx::addons::dlss5::ui::independent_fg_panel;
+    panel::Settings settings;
+    settings.ObserveInput(input::Request::AUTO, input::Request::AUTO, true);
+    check(!settings.input.NeedsRestart() && std::string_view(panel::InputLabel(input::ReadRequest(settings.input.requested))) == "Auto",
+          "automatic admission reports the saved request without prompting for a restart");
+    settings.ObserveInput(input::Request::AUTO, input::Request::NEXUS, true);
+    check(settings.input.NeedsRestart(), "a manual override differs from an automatic choice of the same protocol");
+    settings.ObserveInput(input::Request::NEXUS, input::Request::AUTO, true);
+    check(settings.input.NeedsRestart(), "restoring automatic startup differs from a manual request");
+    const Raw automatic{{input::kKey, "5"}};
+    check(Decode(automatic).input == input::Request::AUTO, "input 5 round-trips as Auto");
+    check(Decode({{input::kKey, "5.0"}}).input == input::Request::NEXUS,
+          "invalid legacy input cannot authorize automatic ownership");
+    check(PendingEdit(empty, 0, "game") != PendingEdit(automatic, 0, "game"),
+          "pending edit distinguishes a missing input from explicitly saved Auto");
+  }
+  {
+    namespace input = renodx::addons::dlss5::fg::input;
+    using enum input::Source;
+    input::Router routing;
+    routing.Configure(input::Request::AUTO);
+    const bool was_visible = (input::available.load() & (1u << static_cast<uint32_t>(DLSS_G))) != 0;
+    input::Expose(DLSS_G);
+    check(routing.Selected() == NEXUS && !routing.AutomaticAdmitted() && !routing.Begin(DLSS_G, 0, 11, 12),
+          "exposure alone cannot select an automatic route or suppress a writer");
+    input::Expose(DLSS_G, was_visible);
+    check(!routing.AdoptAutomatic({.source = DLSS_G, .frontend = 10, .window = 11}),
+          "a swapchain candidate is not an admitted native route");
+    check(!routing.AdoptAutomatic({.frontend = 10, .window = 11, .game_owned = true})
+              && !routing.AdoptAutomatic({.frontend = 10, .window = 11, .context = 0u}),
+          "an independent input cannot claim a game receiver or borrow a viewport");
+    const input::AutomaticAdmission original{.source = DLSS_G, .frontend = 10, .window = 11,
+                                             .native_output = 12, .game_owned = true};
+    check(routing.AdoptAutomatic(original) && routing.AutomaticAdmitted()
+              && routing.Adopted() == DLSS_G && routing.Adopted(12) == DLSS_G
+              && routing.Adopted(0) == NEXUS && routing.Adopted(13) == NEXUS
+              && routing.AutomaticGameOwner(10) && !routing.AutomaticGameOwner(13),
+          "only a matching output can display the observed protocol");
+    check(routing.Selected() == NEXUS && routing.FactorySource() == NEXUS
+              && routing.ForFrontend(10) == NEXUS && routing.ForFrontend(13) == NEXUS,
+          "a passive observer cannot authorize SDK interception, factory reentry or game tags on another window");
+    check(!routing.Begin(DLSS_G, 0, 11, 12) && !routing.Current(),
+          "automatic observation cannot ask an existing game writer to yield");
+    routing.Detach(10, true);
+    check(routing.AutomaticGameOwner(10) && !routing.AdoptAutomatic(original),
+          "resize cannot switch protocols within the same frontend");
+    routing.Detach(10);
+    check(routing.Selected() == NEXUS && !routing.AutomaticGameOwner(10) && !routing.AutomaticAdmitted(),
+          "destroy clears the adopted input");
+    const input::AutomaticAdmission handoff{.source = DLSS_G, .frontend = 10, .window = 11,
+                                            .native_output = 12, .context = 0u};
+    check(routing.AdoptAutomatic(handoff) && routing.ForFrontend(10) == DLSS_G
+              && routing.ForFrontend(13) == NEXUS && routing.FactorySource() == NEXUS,
+          "an exact authorized context admits a handoff only for its own frontend");
+    check(!routing.Begin(DLSS_G, 1, 11, 12) && !routing.Begin(DLSS_G, 0, 11, 13),
+          "a wrong viewport or native output cannot yield");
+    const auto ticket = routing.Begin(DLSS_G, 0, 11, 12);
+    check(static_cast<bool>(ticket), "Streamline viewport zero is a valid, confirmed context");
+    routing.Complete(ticket, true, true);
+    check(routing.Current() == ticket, "only successful yield activates the input lease");
+    routing.Forget(DLSS_G, 0);
+    check(!routing.Current() && !routing.Begin(DLSS_G, 0, 11, 12),
+          "a destroyed context cannot regain an automatic output lease by reusing its identity");
+    routing.Detach(10);
+    const input::AutomaticAdmission independent{.frontend = 20, .window = 21};
+    check(routing.AdoptAutomatic(independent) && routing.AutomaticAdmitted() && !routing.AdoptAutomatic(original),
+          "an admitted independent output cannot change to a late provider");
+    routing.Configure(input::Request::FSR_FG);
+    check(routing.Selected() == FSR_FG && routing.FactorySource() == FSR_FG && !routing.AdoptAutomatic(original),
+          "automatic evidence cannot replace a manual request");
+    routing.Attach(20, 21);
+    check(static_cast<bool>(routing.Begin(FSR_FG, 22, 21)), "the existing manual route remains usable");
+  }
+  {
     namespace routes = renodx::addons::dlss5::fg_route_recommendation;
     namespace demand = renodx::addons::dlss5::fg_route_demand;
     const auto read = [&](const Raw& raw) {

@@ -92,7 +92,7 @@ struct PresentNativeRecording {
   // A source attempt is tracked even without successful NR. Counting only
   // completed prefixes would hide competing or incomplete SR producers.
   uint64_t mixed_configuration = 0;
-  bool mixed_source_success = false;
+  bool sr_success = false;
   std::optional<NrGroupReceipt> mixed_prefix;
   VkImage prefix_color = VK_NULL_HANDLE;
   std::shared_ptr<std::atomic_bool> prefix_color_live;
@@ -125,6 +125,18 @@ struct PresentSlot {
   uint64_t acquire_id = 0;
   uint64_t presented_acquire = 0;
 };
+
+// A submitted native or translated SR on this acquisition owns the upscale,
+// regardless of whether any of its guide images were readable. Intermediates
+// are registered only for one matching output and one acquired image.
+inline bool HasSubmittedSr(const PresentSlot& slot) {
+  if (slot.acquire_id == 0 || slot.acquire_id == slot.presented_acquire) return false;
+  return std::ranges::any_of(slot.native_guides, [&](const auto& record) {
+    return record->acquire == slot.acquire_id && record->sr_success
+        && (record->intermediate || record->prefix_color == slot.image)
+        && record->proof->latest.load(std::memory_order_acquire) != 0;
+  });
+}
 
 // The caller protects native_guides with the window's mutex. Prefer exact
 // direct/transfer delivery; otherwise associate a single full-size native SR
@@ -193,7 +205,7 @@ inline const PresentNativeRecording* SubmittedMixedPrefix(const PresentSlot& slo
     }
     unique = record.get();
   }
-  if (unique == nullptr || !unique->intermediate || !unique->mixed_source_success || !unique->mixed_prefix
+  if (unique == nullptr || !unique->intermediate || !unique->sr_success || !unique->mixed_prefix
       || unique->mixed_prefix->configuration != configuration
       || unique->mixed_prefix->completed_passes != required_passes
       || unique->mixed_prefix->source_generation == 0 || unique->mixed_prefix->source_sequence == 0) {
@@ -1167,7 +1179,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
         && !NrYieldsToForeign();
     if (window->proxy != nullptr || estimate_nr || (window->dlaa_color && window->module != nullptr
         && window->dlaa_device == temporal::vulkan::DlaaDeviceAvailability::READY
-        && EffectiveNativeDlaaEnabled())) {
+        && EffectiveNativeDlaaEnabled() && !window->Output().video)) {
       try {
         // The real lower WSI create already runs outside ReShade's D3D12
         // wrapping path. Extension resources and model work remain lazy.
@@ -1263,6 +1275,14 @@ inline void CollectDisabledVulkanDlaa(PresentWindow* window, VkQueue queue) {
   }
 }
 
+inline const char* PresentDlaaBlock(PresentWindow& window, const PresentSlot& slot) {
+  if (window.Output().video) return "vulkan_dlaa_video_owns_output";
+  if (!sr::AllowPresentDlaa()) return "vulkan_sr_render_input_required";
+  std::shared_lock lock(window.native_guides_mutex);
+  if (HasSubmittedSr(slot)) return "vulkan_dlaa_upstream_sr";
+  return nullptr;
+}
+
 struct PreparedPresent {
   struct NrRequest {
     stage_plan::Plan plan;
@@ -1336,13 +1356,16 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
   }
   const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(window->device.device_proc(window->device.device, "vkQueueSubmit"));
   const auto api = host_queue != nullptr ? host_queue->get_device() : nullptr;
-  const bool dlaa_requested = active && allow_estimation && EffectiveNativeDlaaEnabled();
-  const bool dlaa = dlaa_requested && before_effects && dlaa_color_access && !window->dlaa_revoked;
+  const bool dlaa_requested = active && allow_estimation && PresentSrRequested();
+  const auto* dlaa_block = dlaa_requested ? PresentDlaaBlock(*window, slot) : nullptr;
+  const bool dlaa = dlaa_requested && !dlaa_block && before_effects && dlaa_color_access && !window->dlaa_revoked;
   if (dlaa_requested) {
     using Dlaa = temporal::vulkan::DlaaDeviceAvailability;
     using Result = native_dlaa::ResultVk;
     auto reason = "vulkan_dlaa_no_color_input";
-    if (window->dlaa_revoked) {
+    if (dlaa_block) {
+      reason = dlaa_block;
+    } else if (window->dlaa_revoked) {
       reason = "vulkan_dlaa_previous_session_unretired";
     } else if (window->dlaa_device == Dlaa::NOT_REQUESTED) {
       reason = "vulkan_dlaa_device_restart_required";
@@ -1356,13 +1379,14 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       reason = "vulkan_dlaa_foreign_color_owner";
     }
     prepared.dlaa = PresentDlaaWrite{.status = {.result = Result::UNSUPPORTED, .reason = reason}};
-  } else {
+  }
+  if (!dlaa_requested || dlaa_block) {
     CollectDisabledVulkanDlaa(window, native_queue);
   }
   const bool new_acquire = slot.acquire_id != 0 && slot.acquire_id != slot.presented_acquire;
-  if (!allow_estimation && !nr && !fg && new_acquire) {
-    // There is no analyzed source for this actual present. A retained proxy
-    // must warm up again rather than pair two sources across the OFF interval.
+  if (!dlaa && !nr && !fg && new_acquire) {
+    // No consumer observed this base. A retained estimator must warm up
+    // again after an upstream SR interval instead of pairing across it.
     window->timeline.Reset();
   }
   const bool transfer = (window->usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))
@@ -1500,12 +1524,15 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       if (dlaa_estimate_allowed) {
         using native_dlaa::ResultVk;
         if (dlaa_runtime != nullptr) {
-          const bool needs_replacement = window->dlaa != nullptr && window->dlaa->NeedsReplacement(dlaa_runtime, source.visible);
+          const auto settings = sr::ReadSettings();
+          const bool needs_replacement = window->dlaa != nullptr
+              && window->dlaa->NeedsReplacement(dlaa_runtime, source.visible, settings);
           if (needs_replacement && window->dlaa->Retire(false)) {
             window->dlaa.reset();
           }
           if (window->dlaa == nullptr) {
-            window->dlaa = std::make_unique<NativeDlaaWindow>(window->device, window->usage, window->dlaa_queue_flags);
+            window->dlaa = std::make_unique<NativeDlaaWindow>(
+                window->device, window->usage, window->dlaa_queue_flags, settings);
             dlaa_status = window->dlaa->Prepare(dlaa_runtime, api, source);
           } else if (!needs_replacement) {
             dlaa_status = window->dlaa->Prepare(dlaa_runtime, api, source);
@@ -1681,7 +1708,7 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
   }
   const bool nr = enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent;
   const bool fg = VulkanFgRequested();
-  const bool request_dlaa = EffectiveNativeDlaaEnabled() && !NrYieldsToForeign();
+  const bool request_dlaa = PresentSrRequested() && TemporalGuideEstimationEnabled() && !NrYieldsToForeign();
   if (!nr && !fg && !request_dlaa) return real(queue, original);
   HostPresentScope scoped{.queue = queue};
   VkSemaphore gate = VK_NULL_HANDLE;
@@ -1692,13 +1719,14 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
     if (window == nullptr || index >= window->images.size() || window->module == nullptr) continue;
     std::shared_lock calls(window->calls);
     if (!window->accepting) continue;
+    auto& image = window->images[index];
     const bool dlaa = request_dlaa && window->dlaa_color && !window->dlaa_revoked
         && window->dlaa_device == temporal::vulkan::DlaaDeviceAvailability::READY
         && (window->dlaa_queue_flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))
-            == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT);
+            == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)
+        && !PresentDlaaBlock(*window, image);
     const bool prepare_nr = nr && ((window->Output().video && video::OwnsNr()) || window->nr_capable);
     if (!(prepare_nr || (fg && window->Output().fg) || dlaa)) continue;
-    auto& image = window->images[index];
     if (image.acquire_id == 0 || image.acquire_id == image.presented_acquire || image.delivered == VK_NULL_HANDLE) continue;
     if (gate == VK_NULL_HANDLE) {
       if (image.host_gate == VK_NULL_HANDLE) {

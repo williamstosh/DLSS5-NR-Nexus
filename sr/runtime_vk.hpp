@@ -624,6 +624,37 @@ inline DispatchResult RecordVk(const FrameVk& input, const std::shared_ptr<nativ
   }
 }
 
+// A successful call to the original SDK owns its own output. It need not
+// satisfy DLSS input requirements, and grants no permission to copy fields.
+inline void ObserveUpstreamVk(const FrameVk& frame) noexcept {
+  using namespace vk_runtime;
+  const auto& color = frame.output;
+  if (!nexus::EffectiveNativeDlaaEnabled() || InsideDirectCall() || SourceScope::current
+      || (frame.source != Source::FFX && frame.source != Source::XESS)
+      || !frame.device || !frame.command_buffer || !color.image || !frame.output_width || !frame.output_height
+      || color.x || color.y || color.width != frame.output_width || color.height != frame.output_height
+      || color.range.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || color.range.baseMipLevel || color.range.baseArrayLayer
+      || color.range.levelCount != 1 || color.range.layerCount != 1) return;
+  const nexus::CallbackScope callback;
+  if (!callback) return;
+  nexus::GuardHook([&] {
+    reshade::api::device* api = nullptr;
+    {
+      std::shared_lock lock(owner::command_lists_mutex);
+      const auto found = owner::command_lists.find(frame.command_buffer);
+      if (found == owner::command_lists.end()) return;
+      api = found->second.device;
+    }
+    if (!api || api->get_native() != reinterpret_cast<uint64_t>(frame.device)) return;
+    const auto target = owner::FindSrTarget(frame.device, color.image, {color.width, color.height}, {}, true, false);
+    if (!target.owner) return;
+    std::shared_lock calls(target.owner->calls);
+    if (!target.owner->accepting) return;
+    std::unique_lock lock(target.owner->native_guides_mutex);
+    owner::TrackSrWrite(target, api, frame.command_buffer, color.image, true);
+  });
+}
+
 inline DispatchResult DispatchVk(const FrameVk& frame) noexcept {
   using namespace vk_runtime;
   if (!enabled.load(std::memory_order_relaxed) || !Valid(frame) || InsideDirectCall() || SourceScope::current != nullptr) {

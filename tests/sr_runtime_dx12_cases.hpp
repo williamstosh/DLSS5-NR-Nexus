@@ -989,7 +989,7 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
       waiting->device = native_device;
       native::create_contracts.at(feature->feature).waiting_dlaa_output = waiting;
       native::temporal_guide_estimation_enabled = true;
-      native::native_dlaa_enabled = 1;
+      sr::enabled = true;
     }
     int caller_quality = -1;
     uint32_t caller_preset = 0;
@@ -1012,7 +1012,7 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
                 && contract.waiting_dlaa_output.expired() && waiting->recording_device.Get() == gpu.device.Get(),
             "a real game SR evaluation hands its precise device face to the waiting output");
       waiting.reset();
-      native::native_dlaa_enabled = 0;
+      sr::enabled = false;
       native::temporal_guide_estimation_enabled = false;
     }
     gpu.Transition(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, OUTPUT);

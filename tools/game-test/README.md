@@ -435,7 +435,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 
 | 字段 | 如何判断 |
 | --- | --- |
-| `requested`、`outputs[].demand` | `NRHookPoint` 和 `NRPass2Stage` 到 `NRPass4Stage` 保留请求的执行位置。`nr`、`sr`、`fg` 分别声明当前输出的场景输入需求。`allow_estimation`、`prefer_estimated_motion`、`sr_requires_flow` 区分允许估算、优先使用估算运动和 SR 独立光流需求。`NRPresentGuides` 只用于旧配置往返，不再属于运行设置或测试开关。 |
+| `requested`、`outputs[].demand` | `NRSceneFeed` 默认开启，`NRUnifiedDLSSSR` 控制统一超分，`NRDLSSSRMode` 是模式请求（整数 0–7）。`NRHookPoint` 和 `NRPass2Stage` 到 `NRPass4Stage` 保留请求的执行位置。`nr`、`sr`、`fg` 分别声明当前输出的场景输入需求。`allow_estimation`、`prefer_estimated_motion`、`sr_requires_flow` 区分允许估算、优先使用估算运动和 SR 独立光流需求。`NRPresentGuides` 只用于旧配置往返。 |
+| `comparison` | DEV 进程内的运动来源对照。用 `Client.scene_feed('compare', source='estimated')` 请求估算，也可传 `'native'` 或 `'auto'`。核对回复 `ok` 和 `scene_feed.comparison`，再用 `read` 独立复核。该字段不写入配置，所选来源与实际交付分开核实。 |
 | `dx12.scene_depth` | 进程内的 DX12 场景深度计数，覆盖直接绘制和同一 Direct 命令列表内经一次整图复制送达的颜色。`armed` 记录武装下一帧，`closed` 记录符合条件的游戏命令列表，`registered` 是读回登记量，其中 `reused` 复用了已退役的快照资源。`rejected_pending` 指读取时尚未完成，`rejected_content` 指采样未证实真实场景内容。`confirmed` 已核对当帧视角、资源与内容，`delivered` 已交给共享引导。具体 NR／FG 消费仍看 `outputs` 的同帧回执。 |
 | `nr_stages` | 计时窗口外的边界读取遇到运行时忙时，最多读取三次，保留最后一份完整回执。`before_evidence` 和 `after_evidence` 中的 `scene_reads` 记录次数，`nr_stages_available` 标明是否取得阶段计数。 分别比较进程内 Render（Before SR）、Upscaled（After SR）、Present 的 `accepted` 增量和末次 `sequence`、`observed_ns`。`guides_accepted` 有效时 `motion` 与 `depth` 是该次 D3D NR 模型调用接受的输入。无回执、特征已释放或运行时忙（`nr_stages=null`）时不推断当前来源。该记录不归属某条交换链，GPU 完成、输出消费和实际送显另查对应凭据。 |
 | `dx11.engine`、`dx11.graph` | 分别记录引擎证据与显示链候选。引擎有竞争或模块不完整时，单靠布局无法接管。已有有效输入时图可不活动。 |
@@ -447,9 +448,15 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 
 采集拒绝时检查 `samples[].rejected.scene_feed.error`。DX11 最多排队 4 个未完成的 GPU 样本，暂存和待写数据共用 512 MiB 预算，单次文件数据上限 2 GiB。遇到 `texture_budget` 时缩小区域或减少帧数，完整重采后再分析。对照臂保持有效区域和规则一致，保留证据不足的独立样本。
 
-进档后验证单项热切时，准备 `--mode read --toggle taa --samples static` 或 `--mode read --toggle motion --samples static`。每个样本依据 `scene_feed.requested` 中的初值反向切换一次再恢复，不能同时使用 `--measure`。前者切换 `NRSceneTAA`，启用后按合格 Pass 的实际尺寸选择 DLAA 或 DLSS SR。后者在 `NRSceneMotionPolicy` 的自动（0）与只用估算（1）之间切换，要求 `NRTemporalGuideEstimation=true`。脚本不会自行开启估算。
+进档后验证单项热切时，准备 `--mode read --toggle feed --samples static`。每个样本只切换一项再恢复，不能同时使用 `--measure`。
 
-核对 `scene-feed.json` 每个样本的 `before`、`after`、`restored`，以及 `set` 和 `restore` 的业务回执。每个阶段均保留原始读回、累计计数和 QPC，选 `turn` 时各阶段均转镜一次。缺少完整请求值、其余算法／输入／后端发生变化、失去保护或恢复未确认均无法完成。等待稳定和设置确认只用于核实请求值，实际交付另查累计变化与输出记录。
+| `--toggle` | 对照内容 |
+| --- | --- |
+| `feed` | 反转 `NRSceneFeed`。旧命令 `taa` 是 `feed` 的别名，生成新计划时统一写入 `feed`。 |
+| `sr` | 反转 `NRUnifiedDLSSSR`。对照游戏 TAA 时保持 `NRSceneFeed=true`，用统一 SR 开关控制接管。 |
+| `motion` | 通过 DEV `compare` 在 `auto` 和 `estimated` 间切换。初始值为 `native` 或来源缺失时停止，保留初态。 |
+
+核对 `scene-feed.json` 每个样本的 `before`、`after`、`restored`，以及 `set` 和 `restore` 的业务回执。每个阶段的 `*_evidence` 记录开始、读取和结束 QPC、累计计数及 `inputs` 中从零起算的 `first_input` 与 `input_count`。选 `turn` 时各阶段均转镜一次。脚本只恢复已获成功回执、且读回仍为本次目标的项。丢失回执时只查询原请求。缺少完整请求值、其余算法／输入／后端发生变化、失去保护或恢复未确认均无法完成。实际交付另查累计变化与输出记录。
 
 若需进档后再启用 NR，初始配置保持 NR 关闭，准备 `--mode replay`、`--mode read` 或 `--mode read --measure` 时加 `--enable-nr-after-entry`。脚本核对场景和关闭初态，用 DEV 业务命令开启 NR 并单独读回。`scene-feed.json` 的 `pre_enable_state` 记录开启前状态，`initial_state` 使用生效后的读回作为采集基线。完成或失败时，在进程和前台保护仍有效的条件下关闭 NR 并再次读回。检查 `enable_nr` 和 `restore_nr` 的命令回执及读回，恢复未确认时采集失败。
 
@@ -481,7 +488,7 @@ $out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode rea
 - `cpu_percent_one_logical` 用测量窗两端的本次游戏进程累计 CPU 时间计算，一个逻辑处理器满载为 100%。`board` 通过活动设备 LUID 和 PCI 身份匹配 NVML，记录整卡功耗、频率与利用率。缺少 NR 运行库设备记录时，只接受当前插件实例中唯一的活动设备、对应游戏窗口和已发生的 Present。缺少唯一匹配时留空。功耗读数可能覆盖约一秒的重叠时间窗。逐帧 GPU Busy 缺少可靠来源，维持不可用。
 - `--compare-with` 使用两份已保存报告，列出候选、场景、GPU、采集计划和设置差异。各边界的 `requested` 一致时合入 `baseline.settings`，另核对运动来源并单列 `baseline.comparison`。用 `--vary` 声明 `NRSceneFeed`、`NRUnifiedDLSSSR`、`NRDLSSSRMode` 或 `NRIndependentFG`。旧报告保留原有基线与旧键名，仍可按 `NRSceneTAA`、`NRNativeDlaa` 或 `NRSceneMotionPolicy` 比对。游戏 INI 的 `ScreenPercentage` 需另核，各比例分别保留报告。复核结束后按上节释放本场 ETL 与截图。
 
-离线测试用 `& $pythonPath -B tools/game-test/test_scene_feed_performance.py`。Stray DX11 实机已取得静止与转镜的显示事件、进程 CPU 时间及整卡功耗，完成 H／O 分组。进档后启用 NR 的性能采集和单项热切待实机核验。
+离线测试用 `& $pythonPath -B tools/game-test/test_scene_feed_performance.py`。Stray DX11 既有实机测量已取得静止与转镜的显示事件、进程 CPU 时间及整卡功耗，完成 H／O 分组。统一设置和 DEV 来源对照已做 CPU／MOCK 验证。新版单项热切和进档后启用 NR 的性能采集待实机核验。
 
 ### Scene Feed 的 K、M 与游戏 TAA 对照
 

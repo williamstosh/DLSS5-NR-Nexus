@@ -231,11 +231,87 @@ inline void UninstallMixedColorObservers() {
   mixed_color_observers_attempted = false;
 }
 
-// This helper is included inside vk after the active Present owner is known.
+struct PresentSrTarget {
+  std::shared_ptr<PresentWindow> owner;
+  PresentSlot* slot = nullptr;
+  bool copy_guides = false;
+};
+
+// Only an existing DXGI or mixed association authorizes guide copies from
+// intermediates. A unique output can still establish an upstream SR write.
+inline PresentSrTarget FindSrTarget(VkDevice device, VkImage color, VkExtent2D extent,
+                                   const scene_feed::Demand& demand, bool observe_sr, bool mixed) {
+  std::shared_lock lock(present_windows.mutex);
+  PresentSrTarget target;
+  size_t matching_outputs = 0;
+  for (const auto& [identity, window] : present_windows.windows) {
+    if (window->device.device != device) continue;
+    const auto slot = std::ranges::find(window->images, color, &PresentSlot::image);
+    const bool same_size = window->extent.width == extent.width && window->extent.height == extent.height;
+    if (!same_size) {
+      if (slot != window->images.end()) return {};
+      continue;
+    }
+    ++matching_outputs;
+    // A retired window can outlive its borrowed DXGI presenter. Inspect the
+    // installed route while the registry still protects that presenter.
+    const auto route = window->Output();
+    const bool observe = observe_sr && window->dlaa_color && !route.video;
+    const bool copy = ((demand.nr || mixed) && window->CanPresentNr()) || (demand.fg && route.fg);
+    if (slot != window->images.end()) {
+      if (!copy && !observe) return {};
+      target = {.owner = window, .slot = &*slot, .copy_guides = copy};
+      break;
+    }
+    const bool associated = (route.dxgi && ((demand.fg && route.fg) || (demand.nr && route.video)))
+        || (mixed && window->CanPresentNr());
+    if (observe || associated) target = {.owner = window, .copy_guides = associated};
+  }
+  if (!target.slot && matching_outputs != 1) return {};
+  if (!target.owner || !target.owner->device.game_queue) return {};
+  return target;
+}
+
+// Both the translated NGX path and a successful game SDK fallback use the
+// owner's acquisition and queue proof. Caller holds calls and native_guides_mutex.
+inline PresentNativeRecording* TrackSrWrite(const PresentSrTarget& target, reshade::api::device* api,
+                                           VkCommandBuffer commands, VkImage color, bool success) {
+  auto* slot = target.slot;
+  if (!slot) {
+    for (auto& image : target.owner->images) {
+      if (!image.acquire_id || image.acquire_id == image.presented_acquire) continue;
+      if (slot) return nullptr;
+      slot = &image;
+    }
+  }
+  if (!slot || !slot->acquire_id || slot->acquire_id == slot->presented_acquire) return nullptr;
+  auto proof = std::make_shared<GuideSubmitProof>();
+  proof->expected = target.owner->device.game_queue;
+  guide_submissions.Register(commands, proof);
+  auto reuse = std::ranges::find_if(slot->native_guides, [&](const auto& record) {
+    return record->acquire != slot->acquire_id && record->proof->recording_ended.load(std::memory_order_acquire);
+  });
+  if (reuse == slot->native_guides.end()) {
+    reuse = slot->native_guides.emplace(slot->native_guides.end(), std::make_unique<PresentNativeRecording>());
+  }
+  auto& record = **reuse;
+  record.api = api;
+  record.acquire = slot->acquire_id;
+  record.intermediate = !target.slot;
+  record.guides = {};
+  record.mixed_configuration = 0;
+  record.sr_success = success;
+  record.mixed_prefix.reset();
+  record.prefix_color = color;
+  record.prefix_color_live.reset();
+  record.proof = std::move(proof);
+  return &record;
+}
+
 inline uint32_t RecordNativePresentGuides(
     VkCommandBuffer commands, const NVSDK_NGX_Parameter* parameters,
     const FeatureState& feature, uint32_t create_flags, const NrGroupReceipt* prefix = nullptr,
-    uint64_t mixed_configuration = 0, bool mixed_source_success = true) {
+    uint64_t mixed_configuration = 0, bool sr_success = true) {
   using namespace reshade::api;
   const bool fg = VulkanFgGuidesRequested();
   const bool mixed_observation = mixed_configuration != 0
@@ -243,19 +319,20 @@ inline uint32_t RecordNativePresentGuides(
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (mixed_observation) ++dev_mixed_association.attempts;
 #endif
-  const bool mixed_prefix = mixed_observation && mixed_source_success && prefix != nullptr
+  const bool mixed_prefix = mixed_observation && sr_success && prefix != nullptr
       && prefix->configuration == mixed_configuration
       && prefix->source_generation != 0 && prefix->source_generation == feature.source_generation
       && prefix->source_sequence != 0 && prefix->source_sequence == feature.sr_sequence
       && prefix->completed_passes != 0;
-  const bool dlaa = EffectiveNativeDlaaEnabled();
+  // A successful upstream SR write excludes a second Present SR on that output.
+  // Its queue proof is useful even when no consumer needs a guide copy.
+  const bool observe_sr = EffectiveNativeDlaaEnabled();
   const scene_feed::Demand demand{
       .nr = enabled.load(std::memory_order_relaxed) && temporal_vulkan_present_ready.load(std::memory_order_relaxed)
           && (hook_point.load(std::memory_order_relaxed) == kHookPresent || mixed_prefix),
-      .sr = dlaa, .fg = fg, .allow_estimation = TemporalGuideEstimationEnabled(),
-      .prefer_estimated_motion = PreferEstimatedMotion(), .sr_requires_flow = true};
-  const bool nr = demand.nr;
-  if (!demand.Any() && !mixed_observation) return 0;
+      .fg = fg, .allow_estimation = TemporalGuideEstimationEnabled(),
+      .prefer_estimated_motion = PreferEstimatedMotion()};
+  if (!demand.Any() && !mixed_observation && !observe_sr) return 0;
 
   auto* block = const_cast<NVSDK_NGX_Parameter*>(parameters);
   const auto get_resource = [&](const char* name) -> const NVSDK_NGX_ImageViewInfo_VK* {
@@ -280,7 +357,7 @@ inline uint32_t RecordNativePresentGuides(
   }
   if (list == nullptr || api == nullptr) return 0;
   const auto* shadow = list->get_private_data<ComputeShadow>();
-  if (shadow == nullptr) return 0;
+  if (shadow == nullptr && !observe_sr) return 0;
   const auto native = reinterpret_cast<VkDevice>(api->get_native());
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto diagnose_depth = [&](bool has_owner) {
@@ -334,42 +411,13 @@ inline uint32_t RecordNativePresentGuides(
     } catch (...) {}
   };
 #endif
-  std::shared_ptr<PresentWindow> owner;
-  PresentSlot* slot = nullptr;
-  bool has_owner = false;
-  {
-    std::shared_lock lock(present_windows.mutex);
-    size_t matching_outputs = 0;
-    for (const auto& [identity, window] : present_windows.windows) {
-      if (window->device.device != native
-          || (!window->CanPresentNr() && !window->Output().fg && (!dlaa || !window->dlaa_color))) continue;
-      const auto image = std::ranges::find_if(window->images, [&](const PresentSlot& item) { return item.image == output->Image; });
-      if (image != window->images.end()) {
-        owner = window;
-        slot = &*image;
-        break;
-      }
-      if ((fg || nr || mixed_observation) && window->extent.width == output->Width && window->extent.height == output->Height) {
-        ++matching_outputs;
-        const auto route = window->Output();
-        if ((route.dxgi && ((fg && route.fg) || (nr && route.video)))
-            || (mixed_observation && window->CanPresentNr())) {
-          owner = window;
-        }
-      }
-    }
-    // A full-size SR intermediate can feed a single active DXGI output.
-    // The acquisition below and its actual queue submission delimit use.
-    if (!slot && matching_outputs != 1) owner.reset();
-    // A retired window can outlive its borrowed DXGI presenter. Read the
-    // installed route while the registry still protects that presenter.
-    has_owner = owner != nullptr && owner->device.game_queue != VK_NULL_HANDLE
-        && (((nr || mixed_observation) && owner->CanPresentNr()) || (fg && owner->Output().fg) || (dlaa && owner->dlaa_color));
-  }
+  const auto target = FindSrTarget(native, output->Image, {output->Width, output->Height}, demand,
+                                   observe_sr, mixed_observation);
+  const auto& owner = target.owner;
 #if defined(NR_NEXUS_DEV_CONTROL)
-  diagnose_depth(has_owner);
+  if (shadow != nullptr) diagnose_depth(owner != nullptr);
 #endif
-  if (!has_owner) return 0;
+  if (!owner) return 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (mixed_observation) ++dev_mixed_association.owners;
 #endif
@@ -386,54 +434,29 @@ inline uint32_t RecordNativePresentGuides(
       || (cropped_output && (GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X) != 0
                          || GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y) != 0))) return 0;
 
-  const auto barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(owner->device.device_proc(native, "vkCmdPipelineBarrier"));
-  const auto copy = reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(owner->device.device_proc(native, "vkCmdCopyImageToBuffer"));
-  if (barrier == nullptr || copy == nullptr) return 0;
+  const bool want_fields = sr_success && target.copy_guides && demand.Any() && shadow != nullptr;
+  const auto barrier = want_fields ? reinterpret_cast<PFN_vkCmdPipelineBarrier>(
+      owner->device.device_proc(native, "vkCmdPipelineBarrier")) : nullptr;
+  const auto copy = want_fields ? reinterpret_cast<PFN_vkCmdCopyImageToBuffer>(
+      owner->device.device_proc(native, "vkCmdCopyImageToBuffer")) : nullptr;
+  const bool copy_fields = barrier != nullptr && copy != nullptr;
+  const auto motion = (copy_fields && demand.WantsGameMotion() ? get_resource(NVSDK_NGX_Parameter_MotionVectors) : nullptr);
+  const auto depth = (copy_fields ? get_resource(NVSDK_NGX_Parameter_Depth) : nullptr);
+  if (!mixed_observation && !observe_sr && motion == nullptr && depth == nullptr) return 0;
+
   std::unique_lock lock(owner->native_guides_mutex);
-  const bool intermediate = slot == nullptr;
-  if (intermediate) {
-    for (auto& image : owner->images) {
-      if (!image.acquire_id || image.acquire_id == image.presented_acquire) continue;
-      if (slot) {
-#if defined(NR_NEXUS_DEV_CONTROL)
-        if (mixed_observation) ++dev_mixed_association.acquire_misses;
-#endif
-        return 0;
-      }
-      slot = &image;
-    }
-  }
-  if (!slot || !slot->acquire_id || slot->acquire_id == slot->presented_acquire) {
+  auto* tracked = TrackSrWrite(target, api, commands, output->Image,
+                              sr_success && feature.source_generation && feature.sr_sequence);
+  if (!tracked) {
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (mixed_observation) ++dev_mixed_association.acquire_misses;
 #endif
     return 0;
   }
-  // Present DLAA consumes estimated motion, but can reuse the game's depth.
-  const auto motion = (demand.WantsGameMotion() ? get_resource(NVSDK_NGX_Parameter_MotionVectors) : nullptr);
-  const auto depth = (demand.Any() ? get_resource(NVSDK_NGX_Parameter_Depth) : nullptr);
-  if (!mixed_observation && motion == nullptr && depth == nullptr) return 0;
-
-  auto reuse = std::ranges::find_if(slot->native_guides, [&](const auto& record) {
-    return record->acquire != slot->acquire_id && record->proof->recording_ended.load(std::memory_order_acquire);
-  });
-  if (reuse == slot->native_guides.end()) {
-    reuse = slot->native_guides.emplace(slot->native_guides.end(), std::make_unique<PresentNativeRecording>());
-  }
-  auto& record = **reuse;
-  record.api = api;
-  record.acquire = slot->acquire_id;
-  record.intermediate = intermediate;
-  record.guides = {};
+  auto& record = *tracked;
   record.mixed_configuration = mixed_observation ? mixed_configuration : 0;
-  record.mixed_source_success = mixed_observation && mixed_source_success
-      && feature.source_generation != 0 && feature.sr_sequence != 0;
-  record.mixed_prefix.reset();
-  record.prefix_color = VK_NULL_HANDLE;
-  record.prefix_color_live.reset();
   if (mixed_prefix) {
     record.mixed_prefix = *prefix;
-    record.prefix_color = output->Image;
     record.prefix_color_live = std::make_shared<std::atomic_bool>(true);
     {
       std::lock_guard lifetimes(mixed_color_lifetimes_mutex);
@@ -441,18 +464,14 @@ inline uint32_t RecordNativePresentGuides(
       std::erase_if(entries, [](const auto& ref) { return ref.expired(); });
       entries.emplace_back(record.prefix_color_live);
     }
-
   }
-  record.proof = std::make_shared<GuideSubmitProof>();
-  record.proof->expected = owner->device.game_queue;
-  guide_submissions.Register(commands, record.proof);
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (mixed_observation) {
     ++dev_mixed_association.records;
     if (mixed_prefix) ++dev_mixed_association.completed_prefixes;
   }
 #endif
-  if (!mixed_source_success || !demand.Any()) return 0;
+  if (!copy_fields) return 0;
   const auto snapshot = [&](const NVSDK_NGX_ImageViewInfo_VK* input, uint32_t index, uint32_t x, uint32_t y,
                              uint32_t width, uint32_t height) {
     if (input == nullptr || width == 0 || height == 0 || x > input->Width || width > input->Width - x

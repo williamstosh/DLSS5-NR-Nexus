@@ -28,14 +28,42 @@ constexpr bool ManagedField(const presets::FieldRule& rule) noexcept {
   return rule.category == presets::FieldRule::QUALITY || rule.category == presets::FieldRule::MULTIPASS;
 }
 
-// The retired guide value travels with the serialized Slot, even across a picture reset.
-inline void KeepLegacyGuides(Json& target, const Json& saved) {
-  if (const auto it = saved.find("NRPresentGuides"); it != saved.end()) target.emplace(it.key(), *it);
+// These settings used to be captured with the picture. Archived values stay
+// in their original Slot, independent of the game's current Scene Feed.
+inline constexpr const char* SHARED_MOTION_KEYS[] = {
+    "NRMotionEstimator", "NRAmdFlowRefinement", "NRAmdAnalysisDetail", "NRAmdAnalysisSize",
+    "NRAmdAnalysisWidth", "NRAmdAnalysisPercent", "NRNvofPreset", "NRNvofAnalysisSize",
+    "NRNvofAnalysisWidth", "NRNvofSourcePercent"};
+
+constexpr bool SlotMetadata(std::string_view key) noexcept {
+  if (key == "NRPresentGuides" || key == "NRNativeDlaa") return true;
+  for (const auto* field : SHARED_MOTION_KEYS) {
+    if (key == field) return true;
+  }
+  return false;
+}
+
+inline void RemoveSlotMetadata(Json& settings) {
+  settings.erase("NRPresentGuides");
+  settings.erase("NRNativeDlaa");
+  for (const auto* key : SHARED_MOTION_KEYS) settings.erase(key);
+}
+
+inline void KeepSlotMetadata(Json& target, const Json& saved) {
+  for (const auto& [key, value] : saved.items()) {
+    if (SlotMetadata(key)) target.emplace(key, value);
+  }
+}
+
+inline void UpdatePicture(Slot& slot, Json settings) {
+  RemoveSlotMetadata(settings);
+  KeepSlotMetadata(settings, slot.snapshot);
+  slot.snapshot = std::move(settings);
 }
 
 inline void ResetPictureOverrides(Slot& slot) {
   auto retained = Json::object();
-  KeepLegacyGuides(retained, slot.overrides);
+  KeepSlotMetadata(retained, slot.overrides);
   slot.overrides = std::move(retained);
 }
 
@@ -55,7 +83,7 @@ inline Json Template(std::size_t index, const Json& registered_defaults) {
   auto settings = registered_defaults;
   // dlssnr.hpp: Upscaled=0, Render=1, Present=2; requested model A=1, B=2.
   settings["NRHookPoint"] = (index == 0 ? 1u : kBalancedHookPoint);
-  settings.erase("NRPresentGuides");
+  RemoveSlotMetadata(settings);
   settings["NRPasses"] = (index == 2 ? 2u : 1u);
   settings["NRPreset"] = (index == 2 ? 1u : kBalancedPreset);
   settings["NRFollowInputRes"] = false;
@@ -89,14 +117,10 @@ inline Json Resolve(std::size_t index, const Slot& slot, const Json& registered_
   Json settings;
   if (index < 3) {
     settings = Template(index, registered_defaults);
-    KeepLegacyGuides(settings, slot.snapshot);
+    KeepSlotMetadata(settings, slot.snapshot);
     settings.update(slot.overrides);
   } else {
     settings = slot.snapshot;
-    // An older custom Slot predates this opt-in and must resolve to Standard.
-    if (const auto refinement = registered_defaults.find("NRAmdFlowRefinement"); refinement != registered_defaults.end()) {
-      settings.emplace(refinement.key(), *refinement);
-    }
   }
   if (!internal::ValidateSettings(settings, validator, &error)) throw std::invalid_argument(error);
   // Strict encoding also rejects malformed UTF-8 in caller-owned JSON values/keys.
@@ -186,7 +210,7 @@ inline bool MigrateEditAccumulation(State* state, const Json& registered_default
         }
       }
     }
-    slot.snapshot = Resolve(index, slot, registered_defaults, validator);
+    UpdatePicture(slot, Resolve(index, slot, registered_defaults, validator));
     slot.template_version = TEMPLATE_VERSION;
     changed = true;
   }

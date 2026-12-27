@@ -11,12 +11,10 @@ namespace addon = renodx::addons::dlss5;
 namespace dlss = addon::native_dlaa;
 namespace video = addon::sr::video;
 
-static_assert(video::SelectPresentSr(true, true, true, false, false));
-static_assert(!video::SelectPresentSr(false, true, true, false, false));
-static_assert(!video::SelectPresentSr(true, false, true, false, false));
-static_assert(!video::SelectPresentSr(true, true, false, false, false));
-static_assert(!video::SelectPresentSr(true, true, true, true, false));
-static_assert(!video::SelectPresentSr(true, true, true, false, true));
+static_assert(video::SelectPresentSr(true, true, false));
+static_assert(!video::SelectPresentSr(false, true, false));
+static_assert(!video::SelectPresentSr(true, false, false));
+static_assert(!video::SelectPresentSr(true, true, true));
 static_assert(video::CanUpscale(1152, 648, 1920, 1080));
 static_assert(!video::CanUpscale(1152, 648, 1152, 648));
 static_assert(!video::CanUpscale(1152, 648, 1920, 640));
@@ -62,7 +60,8 @@ NVSDK_NGX_Result NVSDK_CONV Scratch(NVSDK_NGX_Feature feature, const NVSDK_NGX_P
       || Read(parameters, NVSDK_NGX_Parameter_OutHeight) != (upscale ? 1080 : 648)
       || Read(parameters, NVSDK_NGX_Parameter_PerfQualityValue)
           != (upscale ? NVSDK_NGX_PerfQuality_Value_Balanced : NVSDK_NGX_PerfQuality_Value_DLAA)
-      || Read(parameters, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced) != (upscale ? 11 : -1)) {
+      || Read(parameters, upscale ? NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced
+                                 : NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA) != (upscale ? 11 : 13)) {
     return NVSDK_NGX_Result_FAIL_InvalidParameter;
   }
   *bytes = 0;
@@ -93,12 +92,12 @@ int main() {
       || !dlss::ContextDx12::Destroy(&next).RetirementComplete() || next || runtime.outputs) return 8;
   runtime.api.scratch_size = Scratch;
   std::puts("PASS case=carrier-present-sr-resize evidence=MOCK contexts=2 quality=2 jitter=0 sharpness=0 retired=2");
-  for (const dlss::UpscaleDx12 invalid : {dlss::UpscaleDx12{1152, 648}, {1152, 1080}, {1920, 0}, {1920, 1080, 8}}) {
+  for (const dlss::UpscaleDx12 invalid : {dlss::UpscaleDx12{1152, 648}, {1152, 1080}, {1920, 0}, {1920, 1080, 8}, {0, 0, 8}}) {
     config.upscale = invalid;
     if (dlss::ContextDx12::Create(&runtime, config, &context).result != dlss::Result::INVALID_INPUT
         || context || probes != 1 || runtime.outputs) return 3;
   }
-  config.upscale = {};
+  config.upscale = {.preset = 13};
   if (dlss::ContextDx12::Create(&runtime, config, &context).result != dlss::Result::READY || !context) return 4;
   if (!dlss::ContextDx12::Destroy(&context).RetirementComplete() || runtime.outputs || probes != 2) return 5;
   video::present_sr.latest = {.state = video::State::ACTIVE, .accepted = 4};

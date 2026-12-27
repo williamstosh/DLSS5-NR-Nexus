@@ -75,7 +75,7 @@ inline bool Lookup(const abi::Creation& request, uintptr_t* device, DispatchFnDx
 }
 
 inline bool MapFrame(const abi::Request& request, const abi::Parameters& values,
-                     uintptr_t device, FrameDx11* frame) noexcept {
+                     uintptr_t device, FrameDx11* frame, bool output_only = false) noexcept {
   if (request.stride != abi::NAMED || device == 0) return false;
   const auto bind = [&](size_t index, abi::Extent size, ResourceDx11* target) {
     const auto image = request.Read(index);
@@ -88,18 +88,17 @@ inline bool MapFrame(const abi::Request& request, const abi::Parameters& values,
   };
   const abi::Extent display{frame->output_width, frame->output_height};
   std::memcpy(&frame->immediate, request.bytes, sizeof(void*));
-  if (frame->immediate == nullptr || !bind(0, values.render, &frame->color)
-      || !bind(1, values.render, &frame->depth)
-      || !bind(2, frame->motion_low_res ? values.render : display, &frame->motion)
-      || !bind(6, display, &frame->output)
-      || (!frame->auto_exposure && request.Read(3).resource != nullptr && !bind(3, {1, 1}, &frame->exposure))) {
-    return false;
+  if (!frame->immediate || !bind(6, display, &frame->output)) return false;
+  if (!output_only) {
+    if (!bind(0, values.render, &frame->color) || !bind(1, values.render, &frame->depth)
+        || !bind(2, frame->motion_low_res ? values.render : display, &frame->motion)
+        || (!frame->auto_exposure && request.Read(3).resource && !bind(3, {1, 1}, &frame->exposure))) return false;
+    bind(4, values.render, &frame->bias);
   }
   if (frame->immediate->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return false;
   Microsoft::WRL::ComPtr<ID3D11Device> owner;
   frame->immediate->GetDevice(&owner);
   if (reinterpret_cast<uintptr_t>(utils::directx::NativeIdentity(owner.Get())) != device) return false;
-  bind(4, values.render, &frame->bias);
   return true;
 }
 

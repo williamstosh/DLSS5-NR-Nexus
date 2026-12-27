@@ -11,6 +11,8 @@
 #include <string_view>
 #include <vector>
 
+#include "fg_input.hpp"
+
 namespace renodx::addons::dlss5::fg_route_config {
 
 struct Route {
@@ -50,6 +52,7 @@ struct Intent {
   bool legacy_xefg_streamline = false;
   uint64_t revision = 0;
   LegacyMfgCandidate candidate;
+  fg::input::Request input = fg::input::Request::AUTO;
 
   constexpr bool ImplicitXeSS() const noexcept {
     return !explicit_route && route.backend == 3 && route.model == 1;
@@ -220,6 +223,10 @@ inline Intent Decode(const Raw& raw, std::string_view owner = {}) {
   Intent intent;
   const auto backend = Number(raw, "NRIndependentFGBackend", 0, 3);
   const auto model = Number(raw, "NRDLSSMFGModel", 0, 3);
+  if (raw.contains(fg::input::kKey)) {
+    const auto input = Number(raw, fg::input::kKey, 0, fg::input::kLastRequest);
+    intent.input = fg::input::ReadRequest(input.value_or(0u));
+  }
   if (const auto saved = raw.find(PENDING_EDIT); saved != raw.end() && !saved->second.empty() && !owner.empty()) {
     const uint32_t algorithm = saved->second.front() == '2' ? 2u : 0u;
     if (saved->second == PendingEdit(raw, algorithm, owner)) intent.pending_algorithm = algorithm;

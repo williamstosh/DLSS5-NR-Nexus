@@ -360,7 +360,7 @@ inline constexpr Row kRows[] = {
         .actor = Actor::kMod,
         .title = "NR temporal stability lost usable motion",
         .body = "These frames used current-frame NR edits because matching motion was unavailable.",
-        .fix = "Use game motion or enable optical flow estimation where supported.",
+        .fix = "Check the active motion source and the selected estimator.",
         .fix2 = kModDefectFix,
         .measure = "Matching motion unavailable for %.0f s",
     },

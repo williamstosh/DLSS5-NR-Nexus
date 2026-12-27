@@ -15,7 +15,7 @@ inline bool Managed(std::string_view key) {
 
 inline bool Validate(std::string_view key, const Json& value) {
   const auto* rule = presets::FindRule(key);
-  return rule != nullptr && (profiles::ManagedField(*rule) || key == "NRPresentGuides")
+  return rule != nullptr && (profiles::ManagedField(*rule) || data::SlotMetadata(key))
       && preset_ui::ValidateValue(*rule, value);
 }
 
@@ -470,7 +470,7 @@ inline bool ValidateSnapshotFields(const Json& settings, std::string* error) {
     return false;
   }
   for (const auto& [key, value] : settings.items()) {
-    if (!Validate(key, value) || preset_ui::FindSetting(key) == nullptr) {
+    if (!Validate(key, value) || (!data::SlotMetadata(key) && preset_ui::FindSetting(key) == nullptr)) {
       *error = "Profile contains unsupported settings. Current settings were kept.";
       return false;
     }
@@ -499,7 +499,7 @@ inline bool ValidateSnapshotCapability(const Json& settings, std::string* error)
     }
     auto proposed = (complete ? settings : Snapshot());
     if (!complete) proposed.update(settings);
-    proposed.erase("NRPresentGuides");
+    data::RemoveSlotMetadata(proposed);
     try {
       if (!capability_validator(proposed, error)) {
         if (error->empty()) {
@@ -522,7 +522,7 @@ inline bool ValidateSnapshot(const Json& settings, std::string* error) {
 inline bool ApplySnapshot(const Json& settings, std::string* error) {
   if (!ValidateSnapshot(settings, error)) return false;
   presets::Document document{.metadata = Json::object(), .scope = presets::Scope::FULL, .settings = settings};
-  document.settings.erase("NRPresentGuides");
+  data::RemoveSlotMetadata(document.settings);
   return document.settings.empty() || preset_ui::Apply(document, true, false, error);
 }
 
@@ -599,7 +599,7 @@ inline void ExecuteAction(bool persist = true) {
   // Managing an inactive official slot must not select or apply it.
   if (action == Action::RESTORE && active != index) {
     state.slots[index].overrides = slot.overrides;
-    state.slots[index].snapshot = target;
+    data::UpdatePicture(state.slots[index], std::move(target));
     state.slots[index].template_version = data::TEMPLATE_VERSION;
     undo = {.before = before, .after = state, .previous_active = previous_active, .available = true,
             .action_label = "Restore official defaults", .action_index = index};
@@ -614,8 +614,7 @@ inline void ExecuteAction(bool persist = true) {
   active = index;
   state.selected = std::string(data::SLOT_IDS[index]);
   state.last_applied = Snapshot();
-  state.slots[index].snapshot = state.last_applied;
-  data::KeepLegacyGuides(state.slots[index].snapshot, target);
+  data::UpdatePicture(state.slots[index], state.last_applied);
   state.slots[index].overrides = slot.overrides;
   state.slots[index].template_version = data::TEMPLATE_VERSION;
   observed_snapshot = state.last_applied;
@@ -841,8 +840,7 @@ inline void Tick() {
           }
         };
         restore_resource_strategy_default(&state.last_applied);
-        state.last_applied.erase("NRPresentGuides");
-        restore_invalid_refinement(&state.last_applied);
+        data::RemoveSlotMetadata(state.last_applied);
         for (auto& slot : state.slots) {
           restore_resource_strategy_default(&slot.snapshot);
           restore_invalid_refinement(&slot.snapshot);
@@ -982,7 +980,7 @@ inline void Tick() {
           for (int index = 0; index < 3; ++index) {
             auto& slot = reset.detached.slots[index];
             data::ResetPictureOverrides(slot);
-            slot.snapshot = ResolveSlot(index, slot);
+            data::UpdatePicture(slot, ResolveSlot(index, slot));
             slot.template_version = data::TEMPLATE_VERSION;
           }
         }
@@ -1116,7 +1114,7 @@ inline void Assign(int index, const Json& settings, bool select = false) {
   const auto before = state;
   const int previous_active = active;
   auto replacement = settings;
-  data::KeepLegacyGuides(replacement, state.slots[index].snapshot);
+  data::KeepSlotMetadata(replacement, state.slots[index].snapshot);
   state.slots[index].snapshot = std::move(replacement);
   state.slots[index].populated = true;
   state.slots[index].template_version = data::TEMPLATE_VERSION;
@@ -1145,7 +1143,10 @@ inline const char* SaveStatus() {
 }
 
 inline bool HasOverrides(const data::Slot& slot) {
-  return slot.overrides.size() > slot.overrides.count("NRPresentGuides");
+  for (auto it = slot.overrides.begin(); it != slot.overrides.end(); ++it) {
+    if (!data::SlotMetadata(it.key())) return true;
+  }
+  return false;
 }
 
 inline std::string Summary() {

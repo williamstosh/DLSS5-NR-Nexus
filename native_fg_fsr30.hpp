@@ -162,7 +162,8 @@ int32_t Configure(void* context, const Configuration* descriptor) {
     return passive();
   }
   if (fg::input::route.Selected() != Source::FSR_30_FG) return passive();
-  const auto ticket = fg::input::route.Begin(Source::FSR_30_FG, key, window);
+  const bool automatic = fg::input::route.Automatic();
+  const auto ticket = fg::input::route.Begin(Source::FSR_30_FG, key, window, automatic ? chain_identity : 0);
   if (!ticket) return passive();
   auto request = *descriptor;
   request.enabled = false;
@@ -174,6 +175,7 @@ int32_t Configure(void* context, const Configuration* descriptor) {
   legacy_trace.result = result;
 #endif
   fg::input::route.Complete(ticket, descriptor->enabled, result == 0);
+  if (automatic && result != 0) return passive();
   if (ticket != fg::input::route.Current()) return result;
   RuntimeLock lock(runtime_mutex);
   const auto it = contexts.find(key);

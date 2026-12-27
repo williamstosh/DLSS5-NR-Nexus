@@ -519,6 +519,11 @@ struct PresentGuideSet {
   ID3D11Texture2D* depth11 = nullptr;
   bool d3d11 = false;
   bool standalone_only = false;
+  // Equal raw scene inputs can identify a translated SR view without
+  // granting ownership of its color or borrowing an FG source.
+  struct Dx11Scene {
+    uint64_t color = 0, depth = 0, generation = 0;
+  } dx11_scene;
   bool dx11_full_sr_output = false;
   output_framerate::OutputIdentity dx11_ordered_sr_output;
   bool dx11_ordered_motion = false;
@@ -813,6 +818,10 @@ struct OrdinaryRecordingFace {
   }
 };
 
+// A choice belongs to this application turn. It is not a receipt for a
+// successful feature evaluation or for the physical Present.
+enum class PresentSrChoice : uint8_t { OFF, UNSUPPORTED_RATIO, GAME_SR, GAME_TEMPORAL, COLOR_UNAVAILABLE, DLAA };
+
 // One NR stream per swapchain: its temporal history is the NR feature
 // registered under Handle(), an address no NGX handle can have (the
 // Streamline path keys its synthetic streams the same way; never
@@ -823,6 +832,14 @@ struct PresentStream {
   scene_feed::engine::Cache scene_engine;
   bool scene_observing = false;
   bool scene_active = false;
+  uint64_t scene_generation = scene_feed::Generation();
+  bool temporal_activity = false;
+  bool nr_scene_view = false;
+  PresentSrChoice present_sr = PresentSrChoice::OFF;
+  uint64_t present_sr_attempt = 0;
+  bool UsesPresentDlaa(fg::xefg::OrdinaryPresentAttempt attempt) const noexcept {
+    return attempt && present_sr == PresentSrChoice::DLAA && present_sr_attempt == attempt.serial;
+  }
   native_fg_input::Receipt native_input;
   uint64_t application_sequence = 0;
   reshade::api::color_space temporal_application_color_space = reshade::api::color_space::unknown;
@@ -848,7 +865,7 @@ struct PresentStream {
   // game resource identity only for a submitted read of this snapshot.
   bool AttributeSceneDepth12(temporal_backend::client::Delivery& delivery) const {
     const auto& proof = standalone_depth12;
-    if (!proof.read || !proof.source.surface.depth_owner || !delivery.native_depth || !delivery.native_depth_convention_known
+    if (!proof.Current() || !proof.read || !proof.source.surface.depth_owner || !delivery.native_depth || !delivery.native_depth_convention_known
         || delivery.native_depth_inverted != proof.source.reversed || !delivery.guides.depth_ready || !delivery.guides.depth
         || !delivery.HasGuides(proof.source.frame.epoch, proof.source.frame.sequence)
         || delivery.depth_binding != temporal_backend::client::DepthBindingDx12::NATIVE
@@ -869,7 +886,7 @@ struct PresentStream {
         || !delivery.HasGuides(epoch, sequence) || !delivery.guides.depth_ready || !delivery.guides.depth) return false;
     const auto& proof = standalone_depth12;
     const auto& current = standalone_source;
-    if (!proof.read || !current.complete_scene || !current.Matches(temporal_frontend, proof.frame.application_color,
+    if (!proof.Current() || !proof.read || !current.complete_scene || !current.Matches(temporal_frontend, proof.frame.application_color,
           standalone_dx12_buffer_generation, proof.frame.application_attempt, epoch, sequence)
         || proof.source.frame != temporal_backend::standalone_xefg_camera::FrameId{epoch, sequence}
         || proof.read.packet->frontend_owner.lock() != standalone_dx12_guide_frontend
@@ -914,8 +931,12 @@ struct PresentStream {
   struct StandaloneSrActivity {
     StandaloneSrObservation observation;
     bool d3d11 = false;
+    bool multiple = false;
   };
   std::deque<StandaloneSrActivity> standalone_sr_activity;
+  // This observation can only veto a second temporal pass. It confers no
+  // guide access and survives an independent FG frontend being retired.
+  StandaloneSrActivity present_sr_activity;
   int64_t standalone_source_begin_ns = 0;
   output_framerate::SourceIdentity dx11_ordered_sr_primary;
   std::optional<temporal_backend::standalone_camera_source::Snapshot> standalone_camera;
@@ -957,6 +978,7 @@ struct PresentStream {
   uintptr_t temporal_registered_frontend = 0;
   HWND temporal_registered_window = nullptr;
   bool temporal_fg_owner = false;
+  native_fg_input::GameInputProbe game_input_probe;
   bool temporal_provider_consumer = false;
   uintptr_t temporal_frontend = 0;
   temporal_backend::VideoExtent temporal_video_input;
@@ -1147,6 +1169,36 @@ inline bool SceneFieldsMatchDx11(const scene_feed::dx11::ue4::Fields& fields, ui
   return epoch != 0 && sequence != 0 && fields.frame.epoch == epoch && fields.frame.sequence == sequence
       && fields.frame.width == width && fields.frame.height == height
       && fields.width != 0 && fields.height != 0 && fields.width <= width && fields.height <= height;
+}
+
+inline bool CurrentSrActivity(const PresentStream& stream, const PresentStream::StandaloneSrActivity& activity,
+                              output_framerate::OutputIdentity owner, bool d3d11, uint64_t configuration);
+
+// A private SR destination is not a backbuffer alias. Here the independent
+// UE4 decoder and the translated SDK must identify both of the same original
+// textures, the same active grid, and the same current render-pixel phase.
+inline bool MatchesNrSceneDx11(const PresentStream& stream, const PresentGuideSet& capture,
+                               uintptr_t buffer, uint32_t width, uint32_t height) {
+  const auto& fields = stream.scene_fields;
+  const auto& scene = capture.dx11_scene;
+  const auto& contract = capture.contract;
+  const auto& activity = stream.present_sr_activity;
+  if (!scene.color || !scene.depth || !stream.nr_scene_view || !fields || !fields->depth || fields->layout
+      || !stream.temporal_source_new || stream.temporal_media_source.associated || stream.temporal_source_pending
+      || !fields->jitter_known || !stream.temporal_source.pair.continuous || stream.temporal_game_reset
+      || stream.temporal_fg_owner || stream.temporal_provider_consumer || stream.fg_multiplier != 1
+      || !scene_feed::Enabled() || stream.scene_generation != scene_feed::Generation()
+      || scene.generation != stream.scene_generation || fields->color_id != scene.color || fields->depth_id != scene.depth
+      || fields->width != width || fields->height != height
+      || !SceneFieldsMatchDx11(*fields, stream.application_output.generation, stream.application_sequence, width, height)
+      || stream.temporal_source.pair.current.region != temporal_guides::Rect{.width = width, .height = height}
+      || !(std::abs(fields->jitter_x - contract.jitter_x) < 1.e-5f && std::abs(fields->jitter_y - contract.jitter_y) < 1.e-5f)
+      || activity.multiple || activity.observation.original_sdk || activity.observation.exact_output
+      || activity.observation.returned_ns > capture.captured_ns) return false;
+  const auto owner = output_framerate::MatchPresentColorOwner(stream.application_output, buffer);
+  return CurrentSrActivity(stream, activity, owner, true, capture.sr_configuration)
+      && sr::scene_dx11::CompletePair(capture, width, height, true, true,
+                                      sr::scene_dx11::PairCamera::NONE, stream.standalone_source_begin_ns);
 }
 
 inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const PresentStream& stream,
@@ -2530,12 +2582,65 @@ inline std::pair<output_framerate::OutputIdentity, PresentStream*> FindStandalon
   return result;
 }
 
-// A successful evaluate can keep the source unknown even when no guide was captured.
-// It cannot grant ownership of the application color or deliver guides.
+// An offscreen result may be composed into the application backbuffer without
+// leaving a readable guide. Exclude owners known to be unrelated. This veto
+// never grants access to the application color or any guide.
+inline void ObservePresentSrActivity(StandaloneSrObservation observation, const void* device,
+                                      output_framerate::OutputIdentity source_owner, bool d3d11) {
+  for (auto& [_, stream] : present_streams) {
+    if (stream.application_output.device != reinterpret_cast<uintptr_t>(device)
+        || observation.returned_ns <= stream.application_time_ns) continue;
+    const auto physical = output_framerate::FindPresentColorOwnerForRoute(stream.application_output);
+    if (!physical || (source_owner && source_owner != physical)) continue;
+    observation.owner = physical;
+    observation.exact_output = static_cast<bool>(source_owner);
+    const auto& previous = stream.present_sr_activity;
+    const bool multiple = d3d11 && previous.d3d11 && previous.observation.owner == physical
+        && previous.observation.returned_ns > stream.application_time_ns;
+    stream.present_sr_activity = {observation, d3d11, multiple};
+  }
+}
+
+// FSR/XeSS completed in the original SDK. Its output can veto a duplicate
+// Present edit, but is not evidence of an NGX evaluation or a submission.
+template <typename Frame>
+inline void ObserveProviderSrOutput(const Frame& frame, const void* device, bool d3d11) noexcept {
+  if (!device || !frame.context || !frame.output.resource || !frame.output_width || !frame.output_height
+      || (frame.source != sr::Source::FFX && frame.source != sr::Source::XESS)) return;
+  const StandaloneSrObservation observation{.configuration = configuration_generation.load(std::memory_order_relaxed),
+      .returned_ns = SteadyNowNs(), .size = {frame.render_width, frame.render_height, frame.output_width, frame.output_height},
+      .source = frame.source, .original_sdk = true};
+  const auto color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(frame.output.resource));
+  if (!color) return;
+  std::optional<RuntimeLock> lock;
+  if (!HoldingRuntimeLock()) lock.emplace(runtime_mutex);
+  if (observation.configuration != configuration_generation.load(std::memory_order_relaxed)) return;
+  bool ambiguous = false;
+  const auto owner = output_framerate::FindPresentOwner(reinterpret_cast<uintptr_t>(device), color, &ambiguous);
+  if (!ambiguous) ObservePresentSrActivity(observation, device, owner, d3d11);
+}
+
+inline void ObserveUpstreamDx11(const sr::FrameDx11& frame) noexcept {
+  if (!frame.immediate || !PresentSrRequested()) return;
+  Microsoft::WRL::ComPtr<ID3D11Device> device;
+  frame.immediate->GetDevice(device.GetAddressOf());
+  ObserveProviderSrOutput(frame, renodx::utils::directx::NativeIdentity(device.Get()), true);
+}
+
+inline void ObserveUpstreamDx12(const sr::FrameDx12& frame) noexcept {
+  if (!frame.command_list || !PresentSrRequested()) return;
+  Microsoft::WRL::ComPtr<ID3D12Device> device;
+  if (SUCCEEDED(frame.command_list->GetDevice(IID_PPV_ARGS(device.GetAddressOf())))) {
+    ObserveProviderSrOutput(frame, renodx::utils::directx::NativeIdentity(device.Get()), false);
+  }
+}
+
 inline void ObserveStandaloneSrActivity(StandaloneSrObservation observation, const void* device,
                                          output_framerate::OutputIdentity source_owner, bool d3d11) {
-  if (observation.returned_ns == 0 || device == nullptr || !EffectiveIndependentFgEnabled()
+  if (observation.returned_ns == 0 || device == nullptr
       || observation.configuration != configuration_generation.load(std::memory_order_relaxed)) return;
+  if (PresentSrRequested()) ObservePresentSrActivity(observation, device, source_owner, d3d11);
+  if (!EffectiveIndependentFgEnabled()) return;
   const auto [owner, target] = FindStandaloneGuideOwner(reinterpret_cast<uintptr_t>(device), {}, d3d11);
   if (!target || (source_owner && source_owner != owner)) return;
   observation.owner = owner;
@@ -2572,7 +2677,9 @@ inline void ObserveSuccessfulD3D12SrOutput(const NVSDK_NGX_Handle* handle, const
       if (!owner) return;
     }
   }
-  ObserveStandaloneSrActivity(observation, identity, owner, false);
+  auto observed = observation;
+  if (owner && PresentSrRequested()) observed.Describe(handle, parameters);
+  ObserveStandaloneSrActivity(observed, identity, owner, false);
 }
 
 inline bool NativeOwnsPresentOutput(const output_framerate::OutputIdentity& output,
@@ -2787,6 +2894,7 @@ inline void StampPresentCapture(PresentGuideSet* set, const FeatureState& contra
   set->output_height = output_height;
   set->d3d11 = d3d11;
   set->standalone_only = standalone_only;
+  set->dx11_scene = {};
   set->dx11_full_sr_output = false;
   set->dx11_ordered_sr_output = {};
   set->dx11_ordered_motion = false;
@@ -3124,9 +3232,6 @@ inline void CapturePresentGuides(
   const bool identified_sr = successful_dlss_sr && !mixed_predecessor && source != features.end()
       && EditReuseSourceConfirmed(handle, source->second) && source->second.sr_sequence != 0;
   auto capture_output = ResolvePresentSourceOutput(handle, output);
-  const bool dlaa_admitted = identified_sr && EffectiveNativeDlaaEnabled()
-      && capture_output && output_framerate::FindPresentColorOwnerForRoute(capture_output)
-      && queue_tracking_active.load(std::memory_order_relaxed) && command_list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT;
   const bool observe_standalone = identified_sr && EffectiveIndependentFgEnabled()
       && queue_tracking_active.load(std::memory_order_relaxed)
       && command_list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -3163,7 +3268,9 @@ inline void CapturePresentGuides(
     }
     standalone_admitted = copy_owner != nullptr || owner == output_framerate::FindPresentColorOwnerForRoute(capture_output);
   }
-  if (!nr_enabled && !standalone_admitted && !dlaa_admitted) return;
+  // The successful game SR is itself the temporal writer. Only independent
+  // readers can justify copying its guides.
+  if (!nr_enabled && !standalone_admitted) return;
   if (successful_dlss_sr && output != nullptr) {
     const auto resource = reinterpret_cast<const void*>(output_resource);
     if (!SuppressCommandStateObservation()) {
@@ -3186,7 +3293,7 @@ inline void CapturePresentGuides(
   // here, so the mirror is not also counted as lending its guides.
   const bool nr_output_pass = nr_enabled && output != nullptr && !mixed_predecessor;
   const bool nr_admitted = !nr_output_pass || AdmitOutputPass(output, handle);
-  if (!nr_admitted && !standalone_admitted && !dlaa_admitted) return;
+  if (!nr_admitted && !standalone_admitted) return;
   if (nr_output_pass && nr_admitted) {
     RecordOutputPass(output, handle);
     if (successful_dlss_sr && ObservesPresentBaseFrames() && present_base_capture_active.load(std::memory_order_relaxed)) {
@@ -3202,17 +3309,12 @@ inline void CapturePresentGuides(
   // SDK tags supply this output's guides while it is owned by XeFG. Copies
   // for an independent output have their own lifetime and remain useful.
   if (!mixed_predecessor && capture_output && !fg::xefg::QueryOrdinaryPresent(0, output_resource, capture_output).allowed) return;
-  // Standalone DLAA estimates its own motion. Without a second reader, lend
-  // it only depth from an exact application buffer, never an inferred route.
-  const bool dlaa_only = standalone_only && !standalone_admitted;
-  if (dlaa_only && (!dlaa_admitted || !output_framerate::MatchPresentColorOwner(capture_output, output_resource)
-                    || submission::list_identity_fallbacks.load(std::memory_order_relaxed) != 0)) return;
   // A base-frame proof, an external consumer or a comparison may still need
   // the original pair even when ordinary NR requests only the game's depth.
   const bool depth_only = nr_enabled && PreferEstimatedMotion()
       && !mixed_predecessor && !screenshot::WantsFinalPresent() && !WantsPresentBaseFrames()
       && !observe_standalone;
-  ID3D12Resource* motion = (depth_only || dlaa_only ? nullptr : GetD3D12Resource(parameters, NVSDK_NGX_Parameter_MotionVectors));
+  ID3D12Resource* motion = (depth_only ? nullptr : GetD3D12Resource(parameters, NVSDK_NGX_Parameter_MotionVectors));
   ID3D12Resource* depth = GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Depth);
   if (output == nullptr || (mixed_predecessor && motion == nullptr)
       || (!standalone_only && motion == nullptr && depth == nullptr)) return;
@@ -3250,8 +3352,7 @@ inline void CapturePresentGuides(
           && (!output_subrect || (contract.output_x == 0 && contract.output_y == 0));
     }
   }
-  if (dlaa_only && (!full_sr_output || depth == nullptr || depth == output)) return;
-  if ((owner_stream != nullptr || nr_enabled || dlaa_only) && full_sr_output) {
+  if ((owner_stream != nullptr || nr_enabled) && full_sr_output) {
     const bool low_res_motion = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
     const auto motion_width = (low_res_motion ? contract.input_width : static_cast<uint32_t>(output_desc.Width));
     const auto motion_height = (low_res_motion ? contract.input_height : output_desc.Height);
@@ -3277,10 +3378,10 @@ inline void CapturePresentGuides(
       && !screenshot::WantsFinalPresent() && hook_point.load(std::memory_order_relaxed) == kHookPresent
       && command_list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT && capture_output
       && output_framerate::FindPresentOutput(0, output_resource) == capture_output;
-  if (standalone_only && !direct_owner && copy_owner == nullptr && !dlaa_admitted) return;
+  if (standalone_only && !direct_owner && copy_owner == nullptr) return;
   bool exact_guide_states = true;
   if (const auto* states = streamline_output_context.guide_states;
-      states != nullptr && (direct_owner || copy_owner != nullptr || direct_nr || dlaa_only)) {
+      states != nullptr && (direct_owner || copy_owner != nullptr || direct_nr)) {
     // The NGX contract alone does not describe Streamline's outer transitions.
     std::optional<D3D12_RESOURCE_STATES> motion_read;
     std::optional<D3D12_RESOURCE_STATES> depth_read;
@@ -3307,7 +3408,6 @@ inline void CapturePresentGuides(
       depth_state = depth_read.value_or(depth_state);
     }
   }
-  if (dlaa_only && depth == nullptr) return;
   PresentBaseFrame base_frame;
   if (!standalone_only && successful_dlss_sr && !mixed_predecessor && motion != nullptr && depth != nullptr
       && ObservesPresentBaseFrames()
@@ -3341,7 +3441,7 @@ inline void CapturePresentGuides(
     }
   }
   const bool ordinary_dx12_nr = identified_sr && nr_output_pass && nr_admitted && !observe_standalone
-      && !dlaa_admitted && !screenshot::WantsFinalPresent() && hook_point.load(std::memory_order_relaxed) == kHookPresent;
+      && !screenshot::WantsFinalPresent() && hook_point.load(std::memory_order_relaxed) == kHookPresent;
   PresentGuideSet* const target = NextPresentCaptureSet(ordinary_dx12_nr || owner_stream != nullptr);
   if (target == nullptr) return;
   ID3D12Device* device = nullptr;
@@ -3356,15 +3456,14 @@ inline void CapturePresentGuides(
   }
   auto* native_list = command_list;
   const bool unpredicated_clones = [&] {
-    if (!exact_guide_states || (!direct_owner && !direct_nr && copy_owner == nullptr && !dlaa_only)
+    if (!exact_guide_states || (!direct_owner && !direct_nr && copy_owner == nullptr)
         || (motion == nullptr && depth == nullptr)) return false;
     renodx::utils::directx::NativeFromReShadeProxy(&native_list);
     return InstallCommandListStateHooks(native_list) && InstallNativeCmdReset(native_list)
         && InstallPresentSourceHooks(native_list) && PresentSourceUnpredicated(native_list);
   }();
-  // DLAA and NR may now share this direct capture. A predicated copy
-  // cannot prove that either consumer will see this frame's contents.
-  if ((dlaa_only || direct_nr) && !unpredicated_clones) {
+  // A predicated copy cannot prove that NR will see this frame's contents.
+  if (direct_nr && !unpredicated_clones) {
     device->Release();
     return;
   }
@@ -3469,8 +3568,7 @@ inline void CapturePresentGuides(
     target->sr_sequence = source->second.sr_sequence;
     target->sr_configuration = configuration_generation.load(std::memory_order_relaxed);
     target->sr_recording = submission::ObserveRecording(command_list);
-    if (target->sr_recording != nullptr && !target->mixed_predecessor
-        && (dlaa_admitted || owner_stream != nullptr)) {
+    if (target->sr_recording != nullptr && !target->mixed_predecessor && owner_stream != nullptr) {
       target->observes_scene_writes = InstallMixedPresentCopyHooks(command_list) && InstallPresentSourceHooks(command_list);
       if (target->observes_scene_writes) {
         submission::TrackUse(command_list, target->sr_recording.get());
@@ -3624,9 +3722,7 @@ inline bool CapturePresentGuides11(
   const bool require_owner = standalone_only || require_camera;
   const auto frontend = (require_owner ? standalone_xefg_frontend.load(std::memory_order_acquire) : 0);
   const bool standalone = frontend != 0 && EffectiveIndependentFgEnabled();
-  const bool dlaa = !require_camera && EffectiveNativeDlaaEnabled();
-  if (require_owner && ((!EffectiveIndependentFgEnabled() && !dlaa)
-                        || sr_attempt.sequence == 0)) return false;
+  if (require_owner && (!EffectiveIndependentFgEnabled() || sr_attempt.sequence == 0)) return false;
   if (context->GetType() == D3D11_DEVICE_CONTEXT_DEFERRED) {
     static bool said = false;  // runtime_mutex
     if (!std::exchange(said, true)) {
@@ -3676,20 +3772,13 @@ inline bool CapturePresentGuides11(
       && stream->second.application_output == capture_output;
   if (require_owner) {
     if (!owner || !identified_sr) return false;
-    // A pending engine change does not change the installed window. VFG
-    // consumes only color; DLAA can still read an exact backbuffer capture.
-    if (fg_owner && WriterUsesColorOnly(stream->second.temporal_fg_ui)
-        && (!dlaa || ordered_output)) return false;
+    // A pending engine change does not change the installed window.
+    if (fg_owner && WriterUsesColorOnly(stream->second.temporal_fg_ui)) return false;
     if (require_camera) {
       if (!standalone || owner != output_framerate::MatchNativeSwapchain(frontend)) return false;
-    } else if (!dlaa && !fg_owner) {
+    } else if (!fg_owner) {
       return false;
     }
-  }
-  const bool dlaa_only = standalone_only && dlaa && (!fg_owner || WriterUsesColorOnly(stream->second.temporal_fg_ui));
-  if (dlaa_only) {
-    if (ordered_output || depth == nullptr || depth == output) return false;
-    motion = nullptr;
   }
   const bool allow_partial_guides = standalone_only || fg_owner || require_camera || !screenshot::WantsFinalPresent();
   D3D11_TEXTURE2D_DESC motion_desc = {};
@@ -3699,9 +3788,8 @@ inline bool CapturePresentGuides11(
   if (motion != nullptr) motion->GetDesc(&motion_desc);
   if (depth != nullptr) depth->GetDesc(&depth_desc);
   output->GetDesc(&output_desc);
-  if (ID3D11Texture2D* const color = texture(NVSDK_NGX_Parameter_Color); color != nullptr) {
-    color->GetDesc(&color_desc);
-  }
+  auto* const color = texture(NVSDK_NGX_Parameter_Color);
+  if (color) color->GetDesc(&color_desc);
   for (const auto& [resource, desc] : {std::pair{&motion, &motion_desc}, std::pair{&depth, &depth_desc}}) {
     if (*resource != nullptr && (desc->ArraySize != 1 || desc->SampleDesc.Count != 1)) {
       if (!allow_partial_guides) return false;
@@ -3734,8 +3822,7 @@ inline bool CapturePresentGuides11(
   }
   bool ordered_motion = false;
   bool ordered_depth = false;
-  if (dlaa_only && !full_sr_output) return false;
-  if ((fg_owner || nr_wants_guides || dlaa_only) && full_sr_output) {
+  if ((fg_owner || nr_wants_guides) && full_sr_output) {
     const bool low_res_motion = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
     const auto motion_width = (low_res_motion ? contract.input_width : output_desc.Width);
     const auto motion_height = (low_res_motion ? contract.input_height : output_desc.Height);
@@ -3750,7 +3837,6 @@ inline bool CapturePresentGuides11(
       if (!ordered_depth) depth = nullptr;
     }
   }
-  if (dlaa_only && depth == nullptr) return false;
   const auto& receipt = sr_attempt.camera;
   const bool camera_matches = require_camera && receipt && receipt->constants && !receipt->pending_write
       && receipt->configuration == configuration_generation.load(std::memory_order_relaxed)
@@ -3817,7 +3903,7 @@ inline bool CapturePresentGuides11(
   }
   if (!motion_cloned) motion = nullptr;
   if (!depth_cloned) depth = nullptr;
-  if (motion == nullptr && depth == nullptr && !require_camera && (fg_owner || nr_wants_guides || dlaa_only)) {
+  if (motion == nullptr && depth == nullptr && !require_camera && (fg_owner || nr_wants_guides)) {
     device->Release();
     return false;
   }
@@ -3860,7 +3946,31 @@ inline bool CapturePresentGuides11(
     target->native_motion_source = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(motion));
     target->native_depth_source = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(depth));
   }
-  if (capture_output && identified_sr && unpredicated && source->second.source_device11_identity.Get() == device_identity) {
+  const auto* scope = sr::SourceScope::current;
+  if (!capture_output && nr_wants_guides && !require_camera && !EffectiveIndependentFgEnabled() && !screenshot::WantsFinalPresent()
+      && scope && !scope->previous && (scope->source == sr::Source::FFX || scope->source == sr::Source::XESS)
+      && identified_sr && unpredicated && full_sr_output && ordered_motion && ordered_depth && motion && depth && color
+      && source->second.source_device11_identity.Get() == device_identity && scene_feed::Enabled() && PresentSrRequested()
+      && !contract.frame_reset && contract.has_jitter && contract.has_motion_scale_x && contract.has_motion_scale_y
+      && !contract.motion_x && !contract.motion_y && !contract.depth_x && !contract.depth_y
+      && !contract.output_x && !contract.output_y
+      && !GetUInt(&view, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X, UINT32_MAX)
+      && !GetUInt(&view, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y, UINT32_MAX)
+      && (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted)
+      && !(contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered)
+      && color_desc.Width == contract.input_width && color_desc.Height == contract.input_height
+      && motion_desc.Width == color_desc.Width && motion_desc.Height == color_desc.Height
+      && depth_desc.Width == color_desc.Width && depth_desc.Height == color_desc.Height
+      && output_desc.Width == color_desc.Width && output_desc.Height == color_desc.Height) {
+    bool ambiguous = false;
+    const auto owner = output_framerate::FindPresentOwner(0, output_resource, &ambiguous);
+    if (!owner && !ambiguous) {
+      target->dx11_scene = {scene_feed::dx11::internal::SurfaceId(color),
+                            scene_feed::dx11::internal::SurfaceId(depth), scene_feed::Generation()};
+    }
+  }
+  if ((capture_output || target->dx11_scene.color) && identified_sr && unpredicated
+      && source->second.source_device11_identity.Get() == device_identity) {
     if (!ordered_output) target->output = capture_output;
     target->sr_source = {.handle = reinterpret_cast<uintptr_t>(handle), .generation = sr_attempt.generation,
         .device = reinterpret_cast<uintptr_t>(device_identity), .resource = output_resource,
@@ -5869,12 +5979,13 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   const auto& shared_source = stream.standalone_guides;
   const auto guide_configuration = DeriveFeatureState(&block);
   const auto& early_source = stream.standalone_source;
-  const bool dlaa_source_matches = target.ordinary_attempt && stream.dlaa.owner_attempt == target.ordinary_attempt.serial;
+  const bool dlaa_source_matches = stream.UsesPresentDlaa(target.ordinary_attempt)
+      && stream.dlaa.owner_attempt == target.ordinary_attempt.serial;
   const bool early_source_matches = early_source.complete_scene && early_source.application_color == backbuffer_identity
       && early_source.source_epoch == source_generation && early_source.source_sequence == source_sequence
       && stream.application_output == target.adaptive_output;
   const bool legacy_shared = !shared_source.depth_policy.has_value()
-      && EffectiveNativeDlaaEnabled()
+      && dlaa_source_matches
       && shared_source.guides.width == guide_configuration.input_width
       && shared_source.guides.height == guide_configuration.input_height
       && (guides == nullptr || (guides->motion == nullptr && guides->depth == nullptr));
@@ -9031,17 +9142,23 @@ inline void RunPresentPath(
   }
   if (guides != nullptr && application_frame) {
     const auto source = features.find(guides->source_handle);
-    const bool direct_capture = guides->output == output && guides->sr_sequence != 0
+    const bool current_capture = guides->sr_sequence != 0
         && guides->sr_configuration == configuration_generation.load(std::memory_order_relaxed)
         && guides->captured_ns > stream.standalone_source_begin_ns && guides->captured_ns <= stream.application_time_ns
         && source != features.end() && source->second.source_generation == guides->sr_source.generation
         && source->second.sr_sequence == guides->sr_sequence;
+    const bool direct_capture = current_capture && guides->output == output;
     if (d3d11) {
       auto* context = reinterpret_cast<IUnknown*>(queue->get_native());
       target.temporal_native_current = direct_capture && guides->dx11_full_sr_output
           && guides->sr_source.resource == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(back11))
           && guides->sr_source.resource_generation == output.generation
           && guides->sr_context == renodx::utils::directx::NativeIdentity(context);
+      if (current_capture && guides->dx11_scene.color && !comparing_clean_frame
+          && stream.application_output == output && guides->sr_context == renodx::utils::directx::NativeIdentity(context)) {
+        target.temporal_native_current = MatchesNrSceneDx11(stream, *guides,
+            reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(back11)), back_width, back_height);
+      }
       if (guides->dx11_ordered_sr_output && (guides->dx11_ordered_motion || guides->dx11_ordered_depth)
           && stream.temporal_fg_owner) {
         // The SR output may be an intermediate. Apply the same immediate-
@@ -9056,8 +9173,9 @@ inline void RunPresentPath(
               && (guides == identified.guides || guides == SelectStandaloneNativeGuides(stream, back, native_queue, false)));
     }
   }
-  if (!comparing_clean_frame && guides != nullptr && !target.temporal_native_current
-      && (present_temporal_source || stream.temporal_source_pending || stream.temporal_media_source.associated)) {
+  if (guides != nullptr && !target.temporal_native_current
+      && (guides->dx11_scene.color || (!comparing_clean_frame
+          && (present_temporal_source || stream.temporal_source_pending || stream.temporal_media_source.associated)))) {
     // A recent capture can belong to another view, an older application
     // frame or the scene behind a video. It cannot fill a missing field.
     guides = nullptr;
@@ -9071,6 +9189,7 @@ inline void RunPresentPath(
       && (!ordered_dx11 || guides->dx11_ordered_depth);
   const auto& fields = stream.scene_fields;
   const bool aligned = application_frame && d3d11 && fields
+      && scene_feed::Enabled() && stream.scene_generation == scene_feed::Generation()
       && application.region == temporal_guides::Rect{.width = back_width, .height = back_height}
       && SceneFieldsMatchDx11(*fields, output.generation, stream.application_sequence, back_width, back_height);
   const bool have_scene_motion = aligned && temporal_pair.continuous && !stream.temporal_game_reset && fields->motion
@@ -9406,7 +9525,7 @@ inline void RunPresentPath(
     const bool native_color_turn = (shared_guides || captured_pair) && early.output == output
         && early.source_epoch == target.temporal_source_generation && early.source_sequence == target.temporal_source_sequence
         && early.application_color == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(back11));
-    const bool dlaa_color_turn = monitor_attempt && stream.dlaa.owner_attempt == monitor_attempt.serial
+    const bool dlaa_color_turn = stream.UsesPresentDlaa(monitor_attempt) && stream.dlaa.owner_attempt == monitor_attempt.serial
         && stream.application_output == output;
     if ((target.reusable_dx11_neutral_guides || stream.standalone_guides.depth_policy.has_value())
         && (native_color_turn || dlaa_color_turn)

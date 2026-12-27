@@ -199,6 +199,14 @@ struct Settings {
   SettingState frayxel_quality;
   SettingState vfg_inference_backend;
   SettingState vfg_flow_short_side;
+
+  // A resolved protocol is per output. Only a change to the startup
+  // request itself warrants a restart, even when both resolve identically.
+  void ObserveInput(fg::input::Request startup, fg::input::Request displayed, bool locked) {
+    input.creation_locked = locked;
+    input.adopted = static_cast<uint32_t>(startup);
+    input.requested = static_cast<uint32_t>(displayed);
+  }
 };
 
 struct VfgOutputLimitObservation {
@@ -398,6 +406,10 @@ constexpr const char* InputLabel(fg::input::Source source) {
     case Source::XESS_FG: return "XeSS-FG";
   }
   return "Unconfirmed";
+}
+
+constexpr const char* InputLabel(fg::input::Request request) {
+  return request == fg::input::Request::AUTO ? "Auto" : InputLabel(fg::input::InitialSource(request));
 }
 
 constexpr bool SupportsInputRoute(fg::input::Source source, bool dx12, Engine engine,

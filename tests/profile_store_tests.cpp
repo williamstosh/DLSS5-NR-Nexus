@@ -58,6 +58,7 @@ bool Validate(std::string_view key, const Json& value) {
   if (key == "NRSkinStructure" || key == "NRPass2Skin") return value.is_number() && value >= -1 && value <= 1;
   if (!value.is_number_integer()) return false;
   if (key == "NRHookPoint" || key == "NRPresentGuides") return value >= 0 && value <= 2;
+  if (key == "NRNativeDlaa" || key == "NRMotionEstimator" || key == "NRAmdFlowRefinement") return value >= 0 && value <= 1;
   if (key == "NRPasses") return value >= 1 && value <= 4;
   if (key == "NRStyle" || key == "NRPass2Style") return value >= 0 && value <= 2;
   if (key == "NRPreset" || key == "NRPass2Preset") return value >= 0 && value <= 3;
@@ -386,9 +387,15 @@ int wmain(int argc, wchar_t** argv) {
       Check(rule && profiles::ManagedField(*rule), "Picture profile includes NR and pass settings");
     }
     for (const auto* key : {"NeuralUplift", "NRDLSSMFGMultiplier", "NRIndependentFGFrayxelHudProtection",
-                            "NRHdrBackend", "UiHudOffsetX", "NRPresentGuides", "NRSceneMotionPolicy", "NRTemporalGuideEstimation"}) {
+                            "NRHdrBackend", "UiHudOffsetX", "NRPresentGuides", "NRSceneFeed", "NRDLSSSRMode",
+                            "NRNativeDlaa", "NRSceneTAA", "NRSceneMotionPolicy", "NRTemporalGuideEstimation"}) {
       const auto* rule = presets::FindRule(key);
       Check(rule && !profiles::ManagedField(*rule), "Independent preferences do not become saved NR profile fields");
+    }
+    for (const auto* key : profiles::SHARED_MOTION_KEYS) {
+      const auto* rule = presets::FindRule(key);
+      Check(rule && rule->category == presets::FieldRule::COMPATIBILITY && !profiles::ManagedField(*rule)
+                && profiles::SlotMetadata(key), "Shared motion settings remain importable outside NR picture management");
     }
     Check(maximum["NRPasses"] == 2u && maximum["NRResolutionScale"] == 1.f
               && maximum["NRPass2ResolutionScale"] == 1.f && balanced["NRPasses"] == 1u
@@ -432,8 +439,9 @@ int wmain(int argc, wchar_t** argv) {
     updated_defaults.erase("NRPresentGuides");
     for (std::size_t index = 0; index < profiles::SLOT_IDS.size(); ++index) {
       profiles::Slot slot{.populated = true};
-      Check(!profiles::Resolve(index, slot, updated_defaults, Validate).contains("NRPresentGuides"),
-            "Missing legacy guide key is never synthesized");
+      const auto resolved = profiles::Resolve(index, slot, updated_defaults, Validate);
+      Check(!resolved.contains("NRPresentGuides") && !resolved.contains("NRAmdFlowRefinement")
+                && !resolved.contains("NRNativeDlaa"), "Missing archived scene settings are never synthesized");
       auto& positions = (index < 3 ? slot.overrides : slot.snapshot);
       positions = {{"NRHookPoint", index % 3}, {"NRPass2Stage", 1u}, {"NRPass3Stage", 2u}, {"NRPass4Stage", 3u}};
       const auto resolved_positions = profiles::Resolve(index, slot, updated_defaults, Validate);
@@ -445,14 +453,23 @@ int wmain(int argc, wchar_t** argv) {
         Check(profiles::Resolve(index, slot, updated_defaults, Validate).at("NRPresentGuides") == guides,
               "A legacy Slot with explicit depth/motion retains even zero");
       }
+      slot.snapshot.update({{"NRNativeDlaa", 1u}, {"NRMotionEstimator", 0u}, {"NRAmdFlowRefinement", 1u}});
+      const auto archived = profiles::Resolve(index, slot, updated_defaults, Validate);
+      Check(archived.at("NRNativeDlaa") == 1u && archived.at("NRMotionEstimator") == 0u
+                && archived.at("NRAmdFlowRefinement") == 1u, "All six Slots retain explicit historical scene values");
       if (index < 3) {
         slot.overrides["NRPresentGuides"] = 0u;
+        slot.overrides["NRAmdFlowRefinement"] = 0u;
         Check(profiles::Resolve(index, slot, updated_defaults, Validate).at("NRPresentGuides") == 0u,
               "Explicit legacy override takes precedence over the derived snapshot");
         profiles::ResetPictureOverrides(slot);
-        Check(slot.overrides == Json{{"NRPresentGuides", 0u}}
-                  && profiles::Resolve(index, slot, updated_defaults, Validate).at("NRPresentGuides") == 0u,
-              "Restoring the official picture keeps the explicit legacy value for export");
+        const auto restored = profiles::Resolve(index, slot, updated_defaults, Validate);
+        Check(slot.overrides == Json{{"NRPresentGuides", 0u}, {"NRAmdFlowRefinement", 0u}}
+                  && restored.at("NRPresentGuides") == 0u && restored.at("NRAmdFlowRefinement") == 0u,
+              "Restoring the official picture keeps explicit archived overrides for export");
+        profiles::UpdatePicture(slot, restored);
+        Check(slot.snapshot.at("NRAmdFlowRefinement") == 1u && slot.snapshot.at("NRPresentGuides") == 2u,
+              "Refreshing an official picture does not replace the stored snapshot with its override");
       }
     }
     {
@@ -476,9 +493,9 @@ int wmain(int argc, wchar_t** argv) {
             "Balanced uses fixed 2x, Reflex and VSR when no game SR or HDR display is known");
       for (const auto& [key, value] : fallback.items()) {
         const auto* rule = presets::FindRule(key);
-        Check(rule && !profiles::ManagedField(*rule)
-                  && (rule->category != presets::FieldRule::EXCLUDED || key == "NRTemporalGuideEstimation"),
-              "Pipeline owns only non-Slot settings plus the local optical flow switch");
+        Check(rule && !profiles::ManagedField(*rule) && !profiles::SlotMetadata(key)
+                  && rule->category != presets::FieldRule::EXCLUDED,
+              "Game presets leave NR positions and optical flow parameters untouched");
       }
       bool rejected = false;
       try {
@@ -507,16 +524,18 @@ int wmain(int argc, wchar_t** argv) {
       choice = pipeline::Recommend(facts, SMOOTH);
       Check(choice && choice->algorithm == Algorithm::XESS && choice->dynamic && choice->output.multiplier == 3,
             "Confirmed native pair and dynamic-capable output allow XeSS Auto");
+      auto comparison = facts;
+      comparison.estimated_only = true;
+      const auto estimated = pipeline::Recommend(comparison, SMOOTH);
+      Check(estimated && estimated->algorithm == Algorithm::VFG && comparison.availability == Availability::VALID,
+            "An estimated-only comparison changes recommendations without discarding the evidence");
       const auto smooth = pipeline::Settings(SMOOTH, facts, choice);
       Check(smooth.at("NRDLSSMFGModel") == 1u && smooth.at("NRDLSSMFGDynamic") == 1u
                 && smooth.at("NRVideoSRMode") == 0u && smooth.at("NRUnifiedDLSSSR") == true
                 && smooth.at("NRHdrBackend") == 1u && fallback.at("NRDLSSMFGModel") == 2u,
             "New evidence changes only the suggestion and never enables SR and VSR together");
-      facts.estimated_only = true;
-      Check(pipeline::Recommend(facts, SMOOTH)->algorithm == Algorithm::VFG
-                && facts.availability == Availability::VALID && pipeline::InputHint(facts) == std::string_view("Estimated only"),
-            "Estimated-only requests do not promote a real pair to XeSS");
-      facts.estimated_only = false;
+      Check(smooth.at("NRSceneFeed") == true && !smooth.contains("NRSceneMotionPolicy") && !smooth.contains("NRNativeDlaa"),
+            "Game presets enable Scene Feed without restoring retired motion or DLAA overrides");
       facts.streamline_max_generated = 1;
       facts.xess.streamline.dynamic = UNSUPPORTED;
       choice = pipeline::Recommend(facts, SMOOTH);
@@ -543,8 +562,7 @@ int wmain(int argc, wchar_t** argv) {
                 && !responsive.contains("NRUnifiedDLSSSR") && !responsive.contains("NRVideoSRMode"),
             "Low latency disables independent FG without changing its algorithm or requesting unsupported SR");
       const auto automatic = pipeline::AutomaticSources();
-      Check(automatic.size() == 2 && !automatic.contains("NRPresentGuides") && automatic.at("NRSceneMotionPolicy") == 0u
-                && automatic.at("NRTemporalGuideEstimation") == true, "Restore sources leaves other pipeline settings untouched");
+      Check(automatic == Json{{"NRSceneFeed", true}}, "Restoring Scene Feed leaves SR, FG, and estimator choices untouched");
     }
     updated_defaults["NRIntensity"] = 0.6;
     auto override_slot = state.slots[0];

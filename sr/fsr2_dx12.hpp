@@ -59,7 +59,7 @@ inline uintptr_t Lookup(const abi::Creation& request, uint64_t* generation = nul
 }
 
 inline bool MapFrame(const abi::Request& request, const abi::Parameters& values,
-                     uintptr_t identity, FrameDx12* frame) noexcept {
+                     uintptr_t identity, FrameDx12* frame, bool output_only = false) noexcept {
   // Standalone FSR2 leaves its inputs in compute-read and its output in
   // UAV. Accept the matching DX12 contract so restoring the caller's
   // states in the common SR runtime also gives the expected final states.
@@ -77,16 +77,16 @@ inline bool MapFrame(const abi::Request& request, const abi::Parameters& values,
   };
   const abi::Extent display{frame->output_width, frame->output_height};
   std::memcpy(&frame->command_list, request.bytes, sizeof(void*));
-  if (frame->command_list == nullptr || !bind(0, values.render, &frame->color)
-      || !bind(1, values.render, &frame->depth) || !bind(2, frame->motion_low_res ? values.render : display, &frame->motion)
-      || !bind(6, display, &frame->output)
-      || (!frame->auto_exposure && request.Read(3).resource != nullptr && !bind(3, {1, 1}, &frame->exposure))) {
-    return false;
+  if (!frame->command_list || !bind(6, display, &frame->output)) return false;
+  if (!output_only) {
+    if (!bind(0, values.render, &frame->color) || !bind(1, values.render, &frame->depth)
+        || !bind(2, frame->motion_low_res ? values.render : display, &frame->motion)
+        || (!frame->auto_exposure && request.Read(3).resource && !bind(3, {1, 1}, &frame->exposure))) return false;
+    bind(4, values.render, &frame->bias);
   }
   Microsoft::WRL::ComPtr<IUnknown> device;
   if (FAILED(frame->command_list->GetDevice(IID_PPV_ARGS(&device)))
       || reinterpret_cast<uintptr_t>(utils::directx::NativeIdentity(device.Get())) != identity) return false;
-  bind(4, values.render, &frame->bias);
   return true;
 }
 

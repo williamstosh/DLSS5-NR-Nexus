@@ -1,6 +1,7 @@
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WIN32_KHR
 #define DEBUG_LEVEL_0
+#define NR_NEXUS_TEST_SCENE_INPUTS
 #include <windows.h>
 #include <vulkan/vulkan.h>
 #include <dlssnr.hpp>
@@ -2244,11 +2245,11 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           game_depth = &depth.ngx;
         }
         addon::temporal_guide_estimation_enabled = true;
-        addon::scene_motion_policy = 1;
+        addon::scene_motion_comparison = 1;
         frame(true, nullptr, false, true, true);  // No later Present flow is available inline.
         addon::temporal_guide_estimation_enabled = false;
         frame(true, nullptr, false, true);
-        addon::scene_motion_policy = 0;
+        addon::scene_motion_comparison = 0;
         addon::present_guides = 0u;
         frame(false, feature.render->slots[0].handle);
         destroy_color();
@@ -2352,7 +2353,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       record->acquire = slot.acquire_id;
       record->prefix_color = slot.image;
       record->mixed_configuration = configuration;
-      record->mixed_source_success = true;
+      record->sr_success = true;
       record->mixed_prefix = receipt;
       record->proof = std::make_shared<addon::vk::GuideSubmitProof>();
       record->proof->expected = context.queue;
@@ -2377,9 +2378,9 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       slot.acquire_id = 1;
       auto& current = *slot.native_guides.front();
       current.intermediate = true;
-      current.mixed_source_success = false;
+      current.sr_success = false;
       Check(addon::vk::SubmittedMixedPrefix(slot, configuration, 1) == nullptr, "unsuccessful offscreen source rejects prefix");
-      current.mixed_source_success = true;
+      current.sr_success = true;
       current.intermediate = false;
       current.prefix_color = VK_NULL_HANDLE;
       Check(addon::vk::SubmittedMixedPrefix(slot, configuration, 1) == nullptr, "different color rejects prefix");
@@ -2442,8 +2443,18 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       transferred.acquire_id = 42;
       addon::vk::present_windows.windows.emplace(window->identity.native, window);
       addon::vk::ArmMixedColorObservation(context.device, configuration);
+      namespace sr = renodx::addons::dlss5::sr;
+      const auto other_chain = vk_test::NativeHandle<VkSwapchainKHR>(uintptr_t{0xF18004});
+      const auto previous_sr = sr::ReadSettings();
+      const auto previous_mode = sr::requested_mode.load();
+      const auto previous_scene = scene::Enabled();
       const auto release_transfer_resources = [&] {
+        sr::requested_mode = previous_mode;
+        sr::preset = previous_sr.preset;
+        sr::enabled = previous_sr.enabled;
+        scene::SetEnabled(previous_scene);
         addon::vk::mixed_color_configuration.store(UINT64_MAX);
+        addon::vk::present_windows.windows.erase(other_chain);
         addon::vk::present_windows.windows.erase(window->identity.native);
         window.reset();
         for (const auto* image : {&target, &other, &competing_color}) {
@@ -2473,7 +2484,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         color_record->prefix_color = mock.game_output;
         color_record->prefix_color_live = std::make_shared<std::atomic_bool>(true);
         color_record->mixed_configuration = configuration;
-        color_record->mixed_source_success = true;
+        color_record->sr_success = true;
         color_record->mixed_prefix = receipt;
         color_record->proof = std::make_shared<addon::vk::GuideSubmitProof>();
         color_record->proof->expected = context.queue;
@@ -2521,7 +2532,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           attempt->acquire = transferred.acquire_id;
           attempt->intermediate = true;
           attempt->mixed_configuration = configuration;
-          attempt->mixed_source_success = success;
+          attempt->sr_success = success;
           if (completed) {
             attempt->mixed_prefix = receipt;
             ++attempt->mixed_prefix->source_sequence;
@@ -2648,7 +2659,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         later_record->acquire = transferred.acquire_id;
         later_record->intermediate = true;
         later_record->mixed_configuration = configuration;
-        later_record->mixed_source_success = true;
+        later_record->sr_success = true;
         later_record->mixed_prefix = receipt;
         later_record->prefix_color = mock.game_output;
         later_record->prefix_color_live = std::make_shared<std::atomic_bool>(true);
@@ -2666,6 +2677,93 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == nullptr,
               "early-recorded but later-submitted unrelated whole overwrite rejects unique prefix");
         context.command_buffer = submit_buffer;
+
+        // No NR, guide copies or scene discovery. The successful SDK write
+        // still owns SR, but only on its submitted acquisition.
+        addon::enabled = false;
+        scene::SetEnabled(false);
+        sr::enabled = true;
+        sr::preset = 11;
+        window->dlaa_color = true;
+        ++transferred.acquire_id;
+        const auto settings = sr::ReadSettings();
+        addon::vk::NativeDlaaWindow session(window->device, window->usage, window->dlaa_queue_flags, settings);
+        Check(!session.NeedsReplacement({}, {}, settings), "unchanged Vulkan SR preset reuses the window");
+        sr::preset = 12;
+        Check(session.NeedsReplacement({}, {}, sr::ReadSettings()), "changed SR preset replaces the DLAA feature");
+        const uint32_t index = 0;
+        const VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .swapchainCount = 1,
+            .pSwapchains = &window->identity.native, .pImageIndices = &index};
+        const auto blocked = [&](std::string_view reason) {
+          const auto result = addon::vk::PrepareTemporalFrame(window.get(), context.queue, nullptr, present);
+          return result.dlaa && !result.dlaa->submitted_rgb && result.dlaa->status.reason
+              && result.dlaa->status.reason == reason;
+        };
+        sr::requested_mode = 3;  // Quality needs real render input.
+        Check(blocked("vulkan_sr_render_input_required"), "the NR work scale cannot supply a game render grid");
+        sr::requested_mode = 6;
+        Check(!addon::vk::PresentDlaaBlock(*window, transferred) && addon::EffectiveNativeDlaaEnabled(),
+              "the unified 1:1 mode remains eligible with scene discovery off");
+        parameters.Set(NVSDK_NGX_Parameter_Depth, static_cast<void*>(nullptr));
+        parameters.Set(NVSDK_NGX_Parameter_MotionVectors, static_cast<void*>(nullptr));
+        parameters.Set(NVSDK_NGX_Parameter_Output, &target.ngx);
+        begin_frame();
+        Check(addon::vk::EvaluateBody(context.command_buffer, owner, &parameters, 0, [] {
+          return NVSDK_NGX_Result_FAIL_InvalidParameter;
+        }) == NVSDK_NGX_Result_FAIL_InvalidParameter, "failed game SR keeps the original SDK result");
+        SubmitAndWait(context);
+        addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+        Check(!addon::vk::HasSubmittedSr(transferred), "a failed SDK call does not own the output");
+        begin_frame();
+        Check(addon::vk::EvaluateBody(context.command_buffer, owner, &parameters, 0, [&] {
+          command_list.barrier(1, &target.image, &storage, &copy_dest);
+          command_list.clear_unordered_access_view_float(target.view, game_clear, 0, nullptr);
+          command_list.barrier(1, &target.image, &copy_dest, &storage);
+          return NVSDK_NGX_Result_Success;
+        }) == NVSDK_NGX_Result_Success, "the upstream game pass keeps its original result");
+        addon::vk::guide_submissions.Submitted(VK_NULL_HANDLE, context.command_buffer);
+        Check(!addon::vk::HasSubmittedSr(transferred), "an unaccepted recording cannot suppress Present SR");
+        SubmitAndWait(context);
+        addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+        addon::vk::PresentSlot unrelated{.image = other.ngx.Resource.ImageViewInfo.Image,
+            .acquire_id = transferred.acquire_id};
+        Check(blocked("vulkan_dlaa_upstream_sr") && !addon::vk::HasSubmittedSr(unrelated),
+              "submitted game SR suppresses only the matching output without M/D");
+        ++transferred.acquire_id;
+        Check(!addon::vk::HasSubmittedSr(transferred), "a later acquisition cannot borrow the SDK write");
+        auto second = std::make_shared<addon::vk::PresentWindow>();
+        second->device = window->device;
+        second->extent = window->extent;
+        second->dlaa_color = true;
+        second->images.emplace_back(std::move(unrelated));
+        addon::vk::present_windows.windows.emplace(other_chain, second);
+        sr::FrameVk fallback{.source = sr::Source::FFX, .command_buffer = context.command_buffer, .device = context.device,
+            .output = {.image = mock.game_output, .range = output.ngx.Resource.ImageViewInfo.SubresourceRange,
+                       .width = width, .height = height},
+            .output_width = width, .output_height = height};
+        begin_frame();
+        sr::ObserveUpstreamVk(fallback);
+        SubmitAndWait(context);
+        addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+        addon::vk::present_windows.windows.erase(other_chain);
+        Check(!addon::vk::HasSubmittedSr(transferred) && !addon::vk::HasSubmittedSr(second->images.front()),
+              "a same-size SDK intermediate cannot choose between two outputs");
+        begin_frame();
+        fallback.output.x = 1;
+        sr::ObserveUpstreamVk(fallback);
+        SubmitAndWait(context);
+        addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+        Check(!addon::vk::HasSubmittedSr(transferred), "partial SDK output does not own a whole presentation");
+        begin_frame();
+        fallback.output.x = 0;
+        command_list.barrier(1, &output.image, &storage, &copy_dest);
+        command_list.clear_unordered_access_view_float(output.view, game_clear, 0, nullptr);
+        command_list.barrier(1, &output.image, &copy_dest, &storage);
+        sr::ObserveUpstreamVk(fallback);
+        Check(!addon::vk::HasSubmittedSr(transferred), "original SDK success still requires queue acceptance");
+        SubmitAndWait(context);
+        addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+        Check(blocked("vulkan_dlaa_upstream_sr"), "a submitted original SDK write excludes a second upscale");
         release_transfer_resources();
       } catch (...) {
         release_transfer_resources();
@@ -2676,7 +2774,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       std::cout << "PASS NATIVE_GPU+MOCK Vulkan mixed AfterSR->Present groups 12x12 + 8x8, actual output 16x16;"
                    " same-color/acquire/config/queue receipt, unique submitted source after post-processing,"
                    " competing/incomplete/failed sources, whole-copy ordering, reverse-recorded overwrite and logical-pass settings;"
-                   " simulated WSI slot\n";
+                   " unified SR preset and SDK ownership with scene discovery off; simulated WSI slot\n";
       return;
     }
 

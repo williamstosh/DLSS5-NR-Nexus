@@ -10,6 +10,7 @@ inline void Run(const VkDeviceCreateInfo& info, std::array<VkQueueFamilyProperti
   namespace device = renodx::addons::dlss5::temporal::vulkan;
   namespace hdr = renodx::addons::dlss5::hdr;
   namespace runtime = renodx::addons::dlss5::internal;
+  namespace sr = renodx::addons::dlss5::sr;
   namespace video = renodx::addons::dlss5::sr::video;
   using Engine = renodx::addons::dlss5::ui::independent_fg_panel::Engine;
   using Queues = device::PresentationQueues;
@@ -29,10 +30,17 @@ inline void Run(const VkDeviceCreateInfo& info, std::array<VkQueueFamilyProperti
           "Vulkan HDR alone selects one bridge without temporal guides");
   }
   runtime::independent_fg_enabled = 1;
+  const auto sr_enabled = sr::enabled.exchange(true);
   video::mode = static_cast<uint32_t>(video::Mode::FIT);
   const auto combined = runtime::vk::RequestedVulkanOutput();
   Check(combined.hdr && combined.video && combined.mfg && !combined.FsrBridge() && combined.Queues() == Queues::ACQUIRE,
         "Vulkan HDR, MFG and VSR share one DXGI owner");
+  Check(runtime::vk::NeedsSuperSamplingDevice() && !runtime::PresentSrRequested(),
+        "VSR keeps its own output while the game can still use unified Vulkan SR");
+  sr::enabled = false;
+  Check(runtime::vk::RequestedVulkanOutput().video && !runtime::vk::NeedsSuperSamplingDevice(),
+        "disabling game SR does not turn off VSR");
+  sr::enabled = sr_enabled;
   runtime::independent_fg_startup_engine = static_cast<uint32_t>(Engine::AMD_FSR);
   const auto fsr = runtime::vk::RequestedVulkanOutput();
   Check(fsr.hdr && fsr.video && fsr.FsrBridge() && fsr.Queues() == Queues::PRESENT_AND_ACQUIRE,

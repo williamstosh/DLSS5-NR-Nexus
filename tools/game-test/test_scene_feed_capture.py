@@ -25,6 +25,7 @@ class SceneFeedTests(unittest.TestCase):
         self.enabled = False
         self.stage = 2
         self.requested = None
+        self.comparison = 'auto'
 
     def prepare(self, *args):
         return capture.prepare(['--output-root', str(self.base), *args])
@@ -37,8 +38,7 @@ class SceneFeedTests(unittest.TestCase):
             extra.append('--enable-nr-after-entry')
         if toggle:
             extra.extend(['--toggle', toggle])
-            self.requested = dict(NRSceneTAA=False, NRSceneMotionPolicy=0,
-                                  NRTemporalGuideEstimation=True, NRMotionEstimator=0, NRNativeDlaa=0,
+            self.requested = dict(NRSceneFeed=toggle not in ('taa', 'feed'), NRDLSSSRMode=0, NRMotionEstimator=0,
                                   NRIndependentFG=1, NRUnifiedDLSSSR=False, NRFrameGenerationInput=0,
                                   NRIndependentFGBackend=1, NRDLSSMFGModel=2)
         output = self.prepare('--mode', mode, '--samples', *samples, *extra)
@@ -66,7 +66,7 @@ class SceneFeedTests(unittest.TestCase):
                                 settings=dict(NRPasses=2, NRHookPoint=0, NRPass2Stage=self.stage,
                                               NeuralUplift=self.enabled)))
         if request['op'] == 'set':
-            if request['key'] in ('NRSceneTAA', 'NRSceneMotionPolicy'):
+            if request['key'] in ('NRSceneFeed', 'NRUnifiedDLSSSR'):
                 key, value = request['key'], request['value']
                 self.assertIs(type(value), type(self.requested[key]))
                 if self.fault == 'toggle-lost':
@@ -94,16 +94,29 @@ class SceneFeedTests(unittest.TestCase):
         if request['op'] == 'status':
             return json.dumps(reply).encode()
         action = request['action']
+        if action == 'compare':
+            if self.fault == 'toggle-denied':
+                reply.update(ok=False, reason='denied')
+            else:
+                self.comparison = request['source']
+                if self.fault == 'cancel-comparison':
+                    (self.out / 'capture-cancel.json').touch()
+                value = 'native' if self.fault == 'toggle-ack' and self.comparison == 'estimated' else self.comparison
+                reply.update(scene_feed=dict(comparison=value))
+            return json.dumps(reply).encode()
         if action == 'read':
             reply['scene_feed'] = dict(outputs=[dict(source=7)])
             if self.requested is not None:
                 feed = reply['scene_feed']
                 feed['requested'] = self.requested.copy()
+                feed['comparison'] = self.comparison
                 feed['dx11'] = dict(commits=3)
-                if self.fault == 'toggle-drift' and self.requested['NRSceneTAA']:
+                if self.fault == 'toggle-drift' and self.requested['NRSceneFeed']:
                     feed['requested']['NRIndependentFGBackend'] = 2
-                if self.fault == 'toggle-reverted' and self.requested['NRSceneTAA']:
-                    self.requested['NRSceneTAA'] = False
+                if self.fault == 'toggle-reverted' and self.requested['NRSceneFeed']:
+                    self.requested['NRSceneFeed'] = False
+                if self.fault == 'comparison-reverted' and self.comparison == 'estimated':
+                    self.comparison = 'native'
             return json.dumps(reply).encode()
         if action == 'arm':
             if self.fault == 'lost-arm':
@@ -265,32 +278,84 @@ class SceneFeedTests(unittest.TestCase):
         result = self.run_capture()
         sample = result['samples'][0]
         self.assertEqual([(r['key'], r['value']) for r in self.requests if r['op'] == 'set'],
-                         [('NeuralUplift', True), ('NRSceneTAA', True), ('NRSceneTAA', False), ('NeuralUplift', False)])
-        self.assertEqual([sample[s]['requested']['NRSceneTAA'] for s in ('before', 'after', 'restored')],
+                         [('NeuralUplift', True), ('NRSceneFeed', True), ('NRSceneFeed', False), ('NeuralUplift', False)])
+        self.assertEqual(result['plan']['options']['toggle'], 'feed')
+        self.assertEqual([sample[s]['requested']['NRSceneFeed'] for s in ('before', 'after', 'restored')],
                          [False, True, False])
         self.assertEqual(sample['before']['dx11'], sample['after']['dx11'])
         self.assertEqual(sample['set']['status'], 'applied')
         self.assertEqual(sample['restore']['status'], 'applied')
         self.move.assert_not_called()
 
-    def test_toggle_motion_reverses_integer_and_records_each_turn(self):
+    def test_toggle_motion_is_process_local_and_records_each_turn(self):
         self.start('read', samples=['turn'], toggle='motion')
-        self.requested['NRSceneMotionPolicy'] = 1
+        self.comparison = 'estimated'
         sample = self.run_capture()['samples'][0]
-        self.assertEqual([r['value'] for r in self.requests if r['op'] == 'set'], [0, 1])
+        self.assertFalse(any(r['op'] == 'set' for r in self.requests))
+        self.assertEqual([r['source'] for r in self.requests if r.get('action') == 'compare'], ['auto', 'estimated'])
         self.assertEqual(self.move.call_count, 3 * 36)
-        self.assertEqual(sample['restored']['requested']['NRSceneMotionPolicy'], 1)
+        for i, label in enumerate(('before', 'after', 'restored')):
+            self.assertEqual(sample[label]['comparison'], 'auto' if i == 1 else 'estimated')
+            self.assertEqual(sample[label]['requested'], self.requested)
+            edge = sample[label + '_evidence']
+            self.assertEqual((edge['first_input'], edge['input_count']), (i * 36, 36))
+            self.assertLessEqual(edge['begin_qpc'], sample['inputs'][i * 36]['begin_qpc'])
+            self.assertLessEqual(sample['inputs'][i * 36 + 35]['end_qpc'], edge['read_qpc'])
 
-    def test_toggle_strict_types_and_motion_estimation_gate(self):
+    def test_toggle_refuses_native_initial_comparison_without_mutation(self):
         self.start('read', toggle='motion')
-        self.requested['NRTemporalGuideEstimation'] = 1
-        with self.assertRaisesRegex(RuntimeError, 'NRTemporalGuideEstimation'):
+        self.comparison = 'native'
+        with self.assertRaisesRegex(RuntimeError, 'auto or estimated'):
+            self.run_capture()
+        self.assertFalse(any(r['op'] == 'set' or r.get('action') == 'compare' for r in self.requests))
+
+    def test_toggle_sr_does_not_change_feed_or_mode(self):
+        self.start('read', toggle='sr')
+        self.requested['NRDLSSSRMode'] = 7
+        sample = self.run_capture()['samples'][0]
+        self.assertEqual([(r['key'], r['value']) for r in self.requests if r['op'] == 'set'],
+                         [('NRUnifiedDLSSSR', True), ('NRUnifiedDLSSSR', False)])
+        self.assertEqual(sample['after']['requested'], self.requested | {'NRUnifiedDLSSSR': True})
+        self.assertEqual(sample['restored']['requested'], sample['before']['requested'])
+
+    def test_toggle_rejects_invalid_unified_mode_without_mutation(self):
+        self.start('read', toggle='sr')
+        self.requested['NRDLSSSRMode'] = True
+        with self.assertRaisesRegex(RuntimeError, 'type or value'):
             self.run_capture()
         self.assertFalse(any(r['op'] == 'set' for r in self.requests))
 
+    def test_motion_wrong_business_receipt_restores_the_verified_change(self):
+        self.start('read', toggle='motion')
+        self.fault = 'toggle-ack'
+        with self.assertRaisesRegex(RuntimeError, 'business receipt'):
+            self.run_capture()
+        self.assertEqual(self.comparison, 'auto')
+        self.assertFalse(capture.runner.capture_complete(self.out, 42))
+
+    def test_motion_does_not_overwrite_an_external_source(self):
+        self.start('read', toggle='motion')
+        self.fault = 'comparison-reverted'
+        with self.assertRaisesRegex(RuntimeError, 'ownership'):
+            self.run_capture()
+        self.assertEqual(self.comparison, 'native')
+        self.assertEqual([r['source'] for r in self.requests if r.get('action') == 'compare'], ['estimated'])
+        self.assertFalse(capture.runner.capture_complete(self.out, 42))
+
+    def test_motion_cancellation_blocks_all_remaining_requests_and_marks_restore_incomplete(self):
+        self.start('read', toggle='motion')
+        self.fault = 'cancel-comparison'
+        with self.assertRaisesRegex(TimeoutError, 'cancelled'):
+            self.run_capture()
+        self.assertEqual(self.requests[-1]['source'], 'estimated')
+        result = read(self.out / 'scene-feed.json')
+        self.assertFalse(result['complete'])
+        self.assertIn('restore_error', result['samples'][0])
+        self.assertFalse(capture.runner.capture_complete(self.out, 42))
+
     def test_toggle_json_integer_is_not_a_bool(self):
-        self.start('read', toggle='taa')
-        self.requested['NRSceneTAA'] = 0
+        self.start('read', toggle='feed')
+        self.requested['NRSceneFeed'] = 0
         with self.assertRaisesRegex(RuntimeError, 'type or value'):
             self.run_capture()
         self.assertFalse(any(r['op'] == 'set' for r in self.requests))
@@ -307,7 +372,7 @@ class SceneFeedTests(unittest.TestCase):
         self.fault = 'toggle-drift'
         with self.assertRaisesRegex(RuntimeError, 'NRIndependentFGBackend'):
             self.run_capture()
-        self.assertFalse(self.requested['NRSceneTAA'])
+        self.assertFalse(self.requested['NRSceneFeed'])
         self.assertFalse(capture.runner.capture_complete(self.out, 42))
 
     def test_toggle_wrong_typed_business_receipt_restores_then_fails(self):
@@ -315,7 +380,7 @@ class SceneFeedTests(unittest.TestCase):
         self.fault = 'toggle-ack'
         with self.assertRaisesRegex(RuntimeError, 'business receipt'):
             self.run_capture()
-        self.assertFalse(self.requested['NRSceneTAA'])
+        self.assertFalse(self.requested['NRSceneFeed'])
 
     def test_toggle_does_not_repeat_lost_mutation(self):
         self.start('read', toggle='taa')
@@ -330,7 +395,7 @@ class SceneFeedTests(unittest.TestCase):
         self.fault = 'toggle-denied'
         with self.assertRaisesRegex(RuntimeError, 'rejected'):
             self.run_capture()
-        self.assertEqual([r['value'] for r in self.requests if r['op'] == 'set'], [1])
+        self.assertEqual([r['source'] for r in self.requests if r.get('action') == 'compare'], ['estimated'])
 
     def test_toggle_cannot_overwrite_external_change(self):
         self.start('read', toggle='taa')

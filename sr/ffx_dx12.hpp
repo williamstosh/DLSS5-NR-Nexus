@@ -21,6 +21,7 @@
 #endif
 #include "frame_dx12.hpp"
 #include "module_hooks.hpp"
+#include "provider_activity.hpp"
 
 namespace renodx::addons::dlss5::sr::ffx {
 namespace internal {
@@ -221,10 +222,14 @@ inline bool Bind(const Resource& input, Dimensions region, ResourceDx12* output)
   return true;
 }
 
+inline Dimensions OutputSize(const Context& entry, const DispatchInfo& request) noexcept {
+  return request.upscale.width == 0 && request.upscale.height == 0 ? entry.max_output : request.upscale;
+}
+
 template <typename Frame>
 bool Describe(const Context& entry, const DispatchInfo& request, Frame* frame) noexcept {
   const auto render = request.render;
-  const auto output = (request.upscale.width == 0 && request.upscale.height == 0 ? entry.max_output : request.upscale);
+  const auto output = OutputSize(entry, request);
   // FFX already supplies a signed current-to-previous multiplier in pixels
   // on the selected motion grid. There is no additional UV or Y inversion.
   *frame = {.source = Source::FFX, .context = entry.lifetime,
@@ -260,8 +265,7 @@ bool Describe(const Context& entry, const DispatchInfo& request, Frame* frame) n
   return true;
 }
 
-inline bool MapFrame(const Context& entry, const DispatchInfo& request, FrameDx12* frame) noexcept {
-  if (!Describe(entry, request, frame)) return false;
+inline bool Commands(const Context& entry, const DispatchInfo& request, FrameDx12* frame) noexcept {
   frame->command_list = static_cast<ID3D12GraphicsCommandList*>(request.commands);
   Microsoft::WRL::ComPtr<IUnknown> device;
   return SUCCEEDED(frame->command_list->GetDevice(IID_PPV_ARGS(&device)))
@@ -269,8 +273,8 @@ inline bool MapFrame(const Context& entry, const DispatchInfo& request, FrameDx1
 }
 
 #if __has_include(<vulkan/vulkan.h>)
-inline bool MapFrame(const Context& entry, const DispatchInfo& request, FrameVk* frame) noexcept {
-  if ((request.output.usage & USAGE_UAV) == 0 || !Describe(entry, request, frame)) return false;
+inline bool Commands(const Context& entry, const DispatchInfo& request, FrameVk* frame) noexcept {
+  if ((request.output.usage & USAGE_UAV) == 0) return false;
   frame->command_buffer = static_cast<VkCommandBuffer>(request.commands);
   frame->device = entry.vk.device;
   frame->physical_device = entry.vk.physical_device;
@@ -278,6 +282,25 @@ inline bool MapFrame(const Context& entry, const DispatchInfo& request, FrameVk*
   return true;
 }
 #endif
+
+template <typename Frame>
+bool MapFrame(const Context& entry, const DispatchInfo& request, Frame* frame, bool output_only = false) noexcept {
+  if (output_only) {
+    // The SDK may accept a different motion grid or an optional input
+    // that DLSS cannot translate. Only identify the destination here.
+    const auto extent = OutputSize(entry, request);
+    if (!request.commands || !extent.width || !extent.height
+        || extent.width > entry.max_output.width || extent.height > entry.max_output.height
+        || !Bind(request.output, extent, &frame->output)) return false;
+    frame->source = Source::FFX;
+    frame->context = entry.lifetime;
+    frame->output_width = extent.width;
+    frame->output_height = extent.height;
+  } else if (!Describe(entry, request, frame)) {
+    return false;
+  }
+  return Commands(entry, request, frame);
+}
 
 template <size_t Index>
 uint32_t Dispatch(void** context, const Header* description) {
@@ -303,12 +326,31 @@ uint32_t Dispatch(void** context, const Header* description) {
     return result;
   }
   hooks.Count(&ProviderCounters::calls);
-  const auto forward = [&](const Header* input) {
-    hooks.Count(&ProviderCounters::forwarded);
-    return original(context, input);
-  };
   const Key key{slot.generation, *context};
   Context entry;
+  const auto forward = [&](const Header* input) {
+    hooks.Count(&ProviderCounters::forwarded);
+    const auto status = original(context, input);
+    if (status != 0 || *context != key.second || !entry.lifetime) return status;
+    const auto observe = [&](auto frame) {
+      const auto notify = provider_activity::fallback<decltype(frame)>.load();
+      if (!notify) return;
+      DispatchInfo submitted;
+      std::memcpy(&submitted, input, sizeof(submitted));
+      if (MapFrame(entry, submitted, &frame, true)) {
+        notify(frame);
+      }
+    };
+#if __has_include(<vulkan/vulkan.h>)
+    if (entry.vk.device) {
+      observe(FrameVk{});
+    } else
+#endif
+    {
+      observe(FrameDx12{});
+    }
+    return status;
+  };
   if (!contexts.if_contains(key, [&](const auto& pair) { entry = pair.second; })) {
     hooks.Count(&ProviderCounters::unknown_context);
     return forward(description);

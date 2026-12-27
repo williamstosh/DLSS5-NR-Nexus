@@ -3145,7 +3145,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     // Translator-owned calls report their result at DispatchDx11, including
     // runtimes whose evaluate export does not reenter this detour.
     if (sr_attempt.sequence && NVSDK_NGX_SUCCEED(result) && !sr::SourceScope::current
-        && scene_taa_enabled.load(std::memory_order_relaxed) && sr::enabled.load(std::memory_order_relaxed)) {
+        && scene_feed::Enabled() && sr::enabled.load(std::memory_order_relaxed)) {
       auto* native = context;
       renodx::utils::directx::NativeFromReShadeProxy(&native);
       sr::scene_dx11::ObserveUpstream(native, sr::Source::NATIVE,
@@ -3174,7 +3174,10 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
         bool ambiguous = false;
         const auto owner = output_framerate::FindPresentOwner(reinterpret_cast<uintptr_t>(device),
                                                              reinterpret_cast<uintptr_t>(color), &ambiguous);
-        if (!ambiguous) ObserveStandaloneSrActivity(sr_observation, device, owner, true);
+        if (!ambiguous) {
+          if (owner && PresentSrRequested()) sr_observation.Describe(handle, parameters);
+          ObserveStandaloneSrActivity(sr_observation, device, owner, true);
+        }
       }
     }
     if (NVSDK_NGX_SUCCEED(result) && (ordered_sr || observe_camera)) {

@@ -102,6 +102,12 @@ __declspec(dllexport) __declspec(noinline) int32_t xessD3D12Execute(void*, ID3D1
 #define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "XeSS test failed at %d: %s\n", __LINE__, #condition); return 1; } } while (false)
 
 int main() {
+  static sr::FrameDx12 upstream;
+  static int observations = 0;
+  sr::provider_activity::fallback<sr::FrameDx12> = [](const sr::FrameDx12& frame) noexcept {
+    upstream = frame;
+    ++observations;
+  };
   const auto module = GetModuleHandleW(nullptr);
   const auto execute = reinterpret_cast<decltype(&xessD3D12Execute)>(GetProcAddress(module, "xessD3D12Execute"));
   const auto init = reinterpret_cast<decltype(&xessD3D12Init)>(GetProcAddress(module, "xessD3D12Init"));
@@ -157,9 +163,14 @@ int main() {
   dispatch_result = sr::DispatchResult::BYPASS;
   native_result = -6;
   CHECK(execute(&a, commands, &input) == -6 && bypass == 1 && native_calls == 2);
+  CHECK(observations == 0);
   CHECK(received.reset && native_reset == 1 && !unmodified && input.reset == 0);
   native_result = 0;
   CHECK(execute(&a, commands, &input) == 0 && native_reset == 1 && !unmodified && native_calls == 3);
+  CHECK(observations == 1 && upstream.source == sr::Source::XESS && upstream.command_list == commands
+        && upstream.context == reinterpret_cast<uintptr_t>(&a) && upstream.output.resource == input.output
+        && upstream.output.x == 9 && upstream.output.y == 10 && upstream.output_width == 1920
+        && upstream.output_height == 1080);
   CHECK(retirements == 0 && bypass == 2 && received.context == reinterpret_cast<uintptr_t>(&a));
   a.query_error = -4;
   CHECK(execute(&a, commands, &input) == 0 && unmodified && !native_reset && native_calls == 4);
@@ -172,6 +183,7 @@ int main() {
   b.config.flags = sdk::HIGH_RES_MOTION;
   input.depth = nullptr;
   CHECK(execute(&b, commands, &input) == 0 && native_calls == 6 && unmodified && bypass == 2);
+  CHECK(observations == 4 && upstream.context == reinterpret_cast<uintptr_t>(&b));
   input.depth = texture(3);
   dispatch_result = sr::DispatchResult::SUCCESS;
   CHECK(execute(&a, commands, &input) == 0 && received.reset && replaced == 3);
@@ -205,6 +217,8 @@ int main() {
   enabled = false;
   input.reset = 0;
   CHECK(execute(&a, commands, &input) == 0 && native_reset && native_calls == 7 && !input.reset);
+  CHECK(observations == 5 && upstream.context == reinterpret_cast<uintptr_t>(&a));
+  sr::provider_activity::fallback<sr::FrameDx12> = nullptr;
   CHECK(retirements == 4 && last_retired == reinterpret_cast<uintptr_t>(&a));
   CHECK(destroy(&a) == 0 && retirements == 4);
   CHECK(replaced == 8 && failures == 1 && bypass == 2);

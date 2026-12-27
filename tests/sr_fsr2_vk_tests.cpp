@@ -130,6 +130,12 @@ __declspec(dllexport) __declspec(noinline) int ffxFsr2ContextDestroy(int* contex
 #define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "FSR2 VK failed at %d: %s\n", __LINE__, #condition); return 1; } } while (false)
 
 int main() {
+  static sr::FrameVk upstream;
+  static int observations = 0;
+  sr::provider_activity::fallback<sr::FrameVk> = [](const sr::FrameVk& frame) noexcept {
+    upstream = frame;
+    ++observations;
+  };
   const auto module = GetModuleHandleW(nullptr);
   const auto factory = reinterpret_cast<decltype(&ffxFsr2GetInterfaceVK)>(GetProcAddress(module, "ffxFsr2GetInterfaceVK"));
   const auto create = reinterpret_cast<decltype(&ffxFsr2ContextCreate)>(GetProcAddress(module, "ffxFsr2ContextCreate"));
@@ -164,12 +170,18 @@ int main() {
   auto invalid = input;
   invalid.output.description.view = VK_NULL_HANDLE;
   CHECK(dispatch(&context, &invalid) == 0 && forwarded == &invalid);
+  CHECK(observations == 0);
   invalid = input;
   invalid.depth.description.state = 1;
   CHECK(dispatch(&context, &invalid) == 0);
   invalid = input;
   --invalid.motion.description.width;
   CHECK(dispatch(&context, &invalid) == 0 && attempts == 0 && originals == 6);
+  CHECK(observations == 2 && upstream.source == sr::Source::FFX && upstream.command_buffer == input.commands
+        && upstream.device == config.device && upstream.output.image == input.output.image
+        && upstream.output.view == input.output.description.view && upstream.output.range.layerCount == 1
+        && upstream.output.range.levelCount == 1 && upstream.output.range.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT
+        && upstream.output_width == 144 && upstream.output_height == 81);
   invalid = input;
   invalid.output.description.view = input.color.description.view;
   CHECK(dispatch(&context, &invalid) == 0 && attempts == 1 && originals == 7);
@@ -189,9 +201,12 @@ int main() {
   enabled = false;
   original_result = -5;
   CHECK(dispatch(&context, &input) == -5 && original_reset && !input.reset && retired_count == 0);
+  CHECK(observations == 3 && upstream.context == first);
   original_result = 0;
   CHECK(dispatch(&context, &input) == 0 && original_reset && !input.reset && retired_count == 1);
   CHECK(dispatch(&context, &input) == 0 && !original_reset && forwarded == &input && originals == 10);
+  CHECK(observations == 5 && upstream.output.view == input.output.description.view);
+  sr::provider_activity::fallback<sr::FrameVk> = nullptr;
   CHECK(destroy(&context) == 0);
 
   enabled = true;

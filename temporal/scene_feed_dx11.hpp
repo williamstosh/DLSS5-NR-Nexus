@@ -34,6 +34,7 @@ struct ShaderFilter {
 
 struct Observation {
   Frame frame;
+  uint64_t scene_generation = 0;
   PassObserver observer = nullptr;
   ShaderFilter filter;
   bool discover = false, tracing = false, reuse_views = false;
@@ -55,7 +56,7 @@ inline std::atomic<ID3D11DeviceContext*> active_context{nullptr};
 inline std::atomic_bool active_draws{false};
 
 inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint32_t, 3> groups = {}) noexcept {
-  if (context == nullptr || active_context.load(std::memory_order_acquire) != context) return false;
+  if (context == nullptr || active_context.load(std::memory_order_acquire) != context || !scene_feed::Enabled()) return false;
   static thread_local bool inside = false;
   if (inside) return false;
   struct Guard {
@@ -70,7 +71,7 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
   uint32_t index = 0;
   {
     std::unique_lock lock(state.mutex);
-    if (context != state.context) return false;
+    if (context != state.context || state.current.scene_generation != scene_feed::Generation()) return false;
     window = state.current;
     index = ++state.index;
   }
@@ -204,6 +205,7 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
   if (!match) return false;
   CpuSample observer(&cpu_trace.observer);
 #endif
+  if (!scene_feed::Enabled() || window.scene_generation != scene_feed::Generation()) return false;
   return window.observer(context, pass, resources) && compute;
 }
 
@@ -265,7 +267,8 @@ inline discovery::DisplayProof FinishGraph(ID3D11DeviceContext* context, uint64_
   if (!context || !displayed || !sequence || !epoch) return {};
   const auto& state = internal::state;
   std::lock_guard state_lock(internal::state.mutex);
-  if (context != state.context || !state.current.tracing) return {};
+  if (context != state.context || !state.current.tracing || !scene_feed::Enabled()
+      || state.current.scene_generation != scene_feed::Generation()) return {};
   auto& graph = discovery::window;
   std::lock_guard graph_lock(graph.mutex);
   if (!graph.tracker) return {};
@@ -278,7 +281,8 @@ inline discovery::DisplayProof FinishGraph(ID3D11DeviceContext* context, uint64_
 // repeat must not open another observation window.
 inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t width, uint32_t height,
                       bool enabled, uint64_t epoch = 0, ID3D11Texture2D* displayed = nullptr, bool discover = false) {
-  if (context == nullptr || width == 0 || height == 0 || frame == UINT64_MAX
+  const auto generation = scene_feed::Generation();
+  if (!scene_feed::Enabled() || context == nullptr || width == 0 || height == 0 || frame == UINT64_MAX
       || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) {
     Reset(context);
     return;
@@ -287,9 +291,10 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t wid
   std::unique_lock lock(state.mutex);
   internal::active_context.store(nullptr, std::memory_order_release);
   internal::Observation next{.frame = {.sequence = frame + 1, .epoch = epoch, .width = width, .height = height},
+                             .scene_generation = generation,
                              .observer = (enabled ? state.observer : nullptr), .filter = state.filter};
   const auto& previous = state.current.frame;
-  const bool continuous = context == state.context && previous.epoch == epoch
+  const bool continuous = state.current.scene_generation == generation && context == state.context && previous.epoch == epoch
                           && previous.sequence == frame && previous.width == width && previous.height == height;
   next.discover = next.observer && discover && displayed && epoch;
   if (next.discover || state.current.discover) {
@@ -322,7 +327,7 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t wid
 }
 
 inline bool OnDraw(reshade::api::command_list* list, uint32_t vertices, uint32_t instances, uint32_t, uint32_t) noexcept {
-  if (!internal::active_draws.load(std::memory_order_relaxed)) return false;
+  if (!internal::active_draws.load(std::memory_order_relaxed) || !scene_feed::Enabled()) return false;
   if (list != nullptr && instances == 1 && vertices >= 3 && vertices <= 6) {
     internal::Observe(reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native())), false);
   } else if (vertices && instances) {
@@ -350,7 +355,7 @@ namespace discovery {
 // and HookDispatchIndirect. Copyright (c) 2026 Michael Robles (MIT).
 // Keep the argument buffer on the GPU. A zero group count means unknown.
 inline bool Indirect(ID3D11DeviceContext* context, api::indirect_command type) noexcept {
-  if (!context || context != window.active.load(std::memory_order_acquire)) return false;
+  if (!context || context != window.active.load(std::memory_order_acquire) || !scene_feed::Enabled()) return false;
   NoteCommand(context, type, false);
   using Type = api::indirect_command;
   if (type == Type::draw || type == Type::draw_indexed) {

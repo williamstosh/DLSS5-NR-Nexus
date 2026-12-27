@@ -168,6 +168,12 @@ static int CheckFrameClock() {
 }
 
 int main() {
+  static sr::FrameDx12 upstream;
+  static int observations = 0;
+  sr::provider_activity::fallback<sr::FrameDx12> = [](const sr::FrameDx12& frame) noexcept {
+    upstream = frame;
+    ++observations;
+  };
   CHECK(CheckFrameClock() == 0);
   ComPtr<IDXGIFactory4> factory;
   ComPtr<IDXGIAdapter> warp;
@@ -268,6 +274,7 @@ int main() {
   CHECK(ratio(1) == 1.5f);
   unmatched.commands = &context;
   CHECK(dispatch(unmatched) == 0 && original_count == 3 && replaced_count == 0 && original_argument == &unmatched);
+  CHECK(observations == 0);
   CHECK(destroy(&context) == 0 && retired_count == 0);
   --creation.table.functions[5];
   fixture_requested = false;
@@ -285,6 +292,9 @@ int main() {
   CHECK(mapped.color.state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
         && mapped.output.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   CHECK(dispatch(compact) == 0 && original_count == 4);
+  CHECK(observations == 1 && upstream.source == sr::Source::FFX && upstream.context == created.lifetime
+        && upstream.command_list == commands.Get() && upstream.output.resource == output.Get()
+        && upstream.output_width == 144 && upstream.output_height == 81);
   fixture_requested = true;
   CHECK(ratio(1) == 2.f);
   Frame<56> invalid{};
@@ -301,15 +311,18 @@ int main() {
   CHECK(accepted.jitter_x == 0.125f && accepted.jitter_y == -0.25f && accepted.pre_exposure == 2.f
         && accepted.exposure_scale == 1.f && accepted.mv_scale_x == 96.f && accepted.mv_scale_y == -54.f);
   CHECK(dispatch(compact) == 0 && replaced_count == 2 && !accepted.reset);
+  CHECK(observations == 1);
   auto bad_motion = compact;
   bad_motion.Bind(2, motion.Get(), 1);
   CHECK(dispatch(bad_motion) == 0 && original_count == 6 && observed_reset && !bad_motion.reset);
   CHECK(retired_count == 1 && retired_id == first_id);
   dispatch_result = sr::DispatchResult::FAILED;
   CHECK(dispatch(compact) == sr::fsr2::abi::BACKEND_ERROR && failed_count == 1 && original_count == 6);
+  CHECK(observations == 2 && upstream.context == first_id);
   dispatch_result = sr::DispatchResult::BYPASS;
   CHECK(dispatch(compact) == 0 && original_count == 7 && observed_reset && retired_count == 1);
   CHECK(dispatch(compact) == 0 && original_count == 8 && !observed_reset && bypass_count == 2);
+  CHECK(observations == 4);
   CHECK(destroy(&context) == 0 && retired_count == 2);
   dispatch_result = sr::DispatchResult::SUCCESS;
   creation.flags = 2 | 32;
@@ -321,6 +334,8 @@ int main() {
         && accepted.motion.resource == full_motion.Get() && accepted.pre_exposure == 1.f);
   fixture_requested = false;
   CHECK(dispatch(named) == 0 && original_count == 9 && observed_reset && !named.reset && retired_count == 3);
+  CHECK(observations == 5 && upstream.context == accepted.context && upstream.output.resource == output.Get());
+  sr::provider_activity::fallback<sr::FrameDx12> = nullptr;
   CHECK(destroy(&context) == 0 && retired_count == 4);
   Extended extended{.input = named, .meters = 0.01f, .reactive = true};
   fixture_requested = true;

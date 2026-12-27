@@ -657,7 +657,7 @@ inline void VKAPI_CALL HookedDlaaLoaderDestroyInstance(VkInstance instance, cons
 }
 
 inline bool NeedsSuperSamplingDevice() {
-  return EffectiveNativeDlaaEnabled() || sr::enabled.load(std::memory_order_relaxed);
+  return sr::enabled.load(std::memory_order_relaxed);
 }
 
 inline VkResult VKAPI_CALL HookedDlaaLoaderCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,

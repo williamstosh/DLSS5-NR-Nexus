@@ -328,11 +328,11 @@ std::string dropped_key;
 unsigned rejected_writes = 0;
 // Locked by the production configuration wrapper around the add-on API.
 bool defer_fg_switch = false;
-std::optional<std::string> deferred_fg_switch, deferred_guide;
+std::optional<std::string> deferred_fg_switch, deferred_input;
 std::optional<std::string>* DeferredFgKey(std::string_view key) {
   if (!defer_fg_switch) return nullptr;
   if (key == "NRIndependentFG") return &deferred_fg_switch;
-  if (key == "NRTemporalGuideEstimation") return &deferred_guide;
+  if (key == "NRFrameGenerationInput") return &deferred_input;
   return nullptr;
 }
 
@@ -573,6 +573,14 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       const auto& preset = runtime::kSetDlssSrPreset;
       const auto& quality = runtime::kSetDlssSrQuality;
       const auto& enabled = runtime::kSetUnifiedDlssSr;
+      const auto* target = presets::FindRule(runtime::kSetDlssSrMode.key);
+      for (unsigned mode = 0; mode <= 7; ++mode) {
+        check(target && adapter::ValidateValue(*target, mode)
+                  && adapter::PreviewValue(target, mode) == ui::Tr(runtime::kDlssSrTargetModes[mode]),
+              "The player target and import preview use identical SR mode values");
+      }
+      check(!adapter::ValidateValue(*target, 8u) && !adapter::ValidateValue(*target, 3.5),
+            "An invalid SR target cannot select a quality mode");
       const auto previous = runtime::profile_ui::Snapshot();
       enabled.Commit(1.f);
       preset.Commit(11.f);
@@ -648,7 +656,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                          "NRDLSSSRRatioBalanced=6600.1\nNRIndependentFG=2.5\n").c_str(), ui::ThemeId::CYBER_NEON);
       check(sr::ReadSettings() == sr::Settings{} && runtime::kSetIndependentFg.Get() == 0.f
                 && !sr::unified_ratio && !sr::global_ratio && !balanced.Get() && !quality.Get(),
-            "malformed preferences cannot opt in to SR or native-only FG");
+            "malformed preferences cannot opt in to SR or FG");
       std::puts("PASS unified DLSS SR settings and game-specific preset scope");
       check(video_defaults(), "malformed VSR keys never opt in and revert each invalid value to its default");
       std::puts("PASS NVIDIA VSR settings and game-specific preset scope");
@@ -781,7 +789,8 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                   && vfg_inference_backend.Get() == 0.f && vfg_inference_backend.fallback == 0.f
                   && vfg_flow.Get() == 0.f && vfg_flow.fallback == 0.f,
               "missing NVIDIA VFG preferences start at 2x, Medium and Original CUDA");
-        check(!runtime::TemporalGuideEstimationEnabled(), "a missing master setting starts estimation Off");
+        check(runtime::kSetSceneFeed.Get() == 1.f && runtime::TemporalGuideEstimationEnabled()
+                  && !runtime::PreferEstimatedMotion(), "Scene Feed and automatic motion selection are the defaults");
       };
       load_theme_case(nullptr, ui::ThemeId::CYBER_NEON);
       check_defaults();
@@ -974,28 +983,29 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         check(installed.model == panel::kDlssMfgVfgModel && installed.multiplier == 5u
                   && runtime::UsesVfgGenerator(runtime::kDlssMfgEngine) && runtime::RequestedIndependentFgEnabled()
                   && runtime::IndependentFgEnabledForEngine(runtime::kDlssMfgEngine)
-                  && !runtime::TemporalGuideEstimationEnabled() && !runtime::EffectiveIndependentFgEnabled()
+                  && runtime::TemporalGuideEstimationEnabled() && runtime::EffectiveIndependentFgEnabled()
                   && runtime::vk::VulkanFgRequested() && !runtime::vk::VulkanFgGuidesRequested()
                   && !runtime::ExternalIndependentFgGuideFeedEnabled(),
-              "DLSS MFG VFG takes Nexus color on Vulkan and DirectX with guide estimation off");
+              "DLSS MFG VFG takes Nexus color on Vulkan and DirectX without requiring scene guides");
         runtime::kSetDlssMfgMultiplier.Commit(6.f);
         runtime::kSetDlssMfgModel.Commit(1.f);
-        check(!runtime::RequestedIndependentFgEnabled() && runtime::IndependentFgEnabledForEngine(runtime::kDlssMfgEngine)
+        check(runtime::RequestedIndependentFgEnabled() && runtime::IndependentFgEnabledForEngine(runtime::kDlssMfgEngine)
                   && runtime::vk::VulkanFgRequested() && !runtime::vk::VulkanFgGuidesRequested()
                   && runtime::kSetDlssMfgMultiplier.Get() == 6.f && vfg_multiplier.Get() == 7.f && vfg_model.Get() == 2.f
                   && runtime::kSetIndependentVfgDynamic.Get() == 1.f && vfg_inference_backend.Get() == 1.f && vfg_flow.Get() == 384.f,
               "a pending model edit keeps the installed generator active and preserves standalone pacing choices");
-        load_theme_case((config + "NRSceneMotionPolicy=1\n").c_str(), ui::ThemeId::CYBER_NEON);
-        check(!runtime::PreferEstimatedMotion() && runtime::scene_motion_policy == 1u,
-              "Disabling optical flow keeps the saved motion preference dormant");
-        const auto scene_config = config + "NRTemporalGuideEstimation=1\nNRUnifiedDLSSSR=1\n";
-        load_theme_case((scene_config + "NRSceneMotionPolicy=1x\nNRSceneTAA=1x\n").c_str(), ui::ThemeId::CYBER_NEON);
-        check(!runtime::PreferEstimatedMotion() && runtime::scene_motion_policy == 0u && !runtime::scene_taa_enabled.load(),
-              "Malformed scene preferences cannot force estimation or opt into TAA replacement");
-        load_theme_case((scene_config + "NRSceneMotionPolicy=1\nNRSceneTAA=1\nNRPresentGuides=2\n").c_str(), ui::ThemeId::CYBER_NEON);
-        check(runtime::PreferEstimatedMotion() && runtime::kSetSceneMotionPolicy.Get() == 1.f
-                  && runtime::kSetUnifiedDlssSr.Get() == 1.f && runtime::kSetSceneTaa.Get() == 1.f,
-              "The two scene controls expose the loaded opt-ins with optical flow and unified SR enabled");
+        const auto scene_config = config + "NRSceneMotionPolicy=1\nNRSceneTAA=1\nNRTemporalGuideEstimation=0\n";
+        load_theme_case((scene_config + "NRSceneFeed=0x\nNRDLSSSRMode=6x\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(runtime::kSetSceneFeed.Get() == 1.f && runtime::kSetDlssSrMode.Get() == 0.f
+                  && !runtime::kSetUnifiedDlssSr.Get() && runtime::TemporalGuideEstimationEnabled()
+                  && !runtime::PreferEstimatedMotion(),
+              "Invalid values fall back to discovery and game quality. Retired switches cannot force a motion policy or SR.");
+        load_theme_case((scene_config + "NRSceneFeed=0\nNRUnifiedDLSSSR=1\nNRDLSSSRMode=3\nNRPresentGuides=2\n").c_str(),
+                        ui::ThemeId::CYBER_NEON);
+        check(runtime::kSetSceneFeed.Get() == 0.f && runtime::kSetUnifiedDlssSr.Get() == 1.f
+                  && runtime::kSetDlssSrMode.Get() == 3.f && runtime::TemporalGuideEstimationEnabled()
+                  && runtime::RequestedIndependentFgEnabled(),
+              "Turning discovery off retains optical flow and both independent SR and FG requests");
         const bool paired_session = std::getenv("NR_NEXUS_MONITOR_SESSION_ONLY") != nullptr;
         if (paired_session) {
           namespace pipeline = renodx::addons::dlss5::pipeline_preset;
@@ -1020,13 +1030,11 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
           constexpr int64_t first_ns = 100;
           check(feed::AvailabilityAt(feed::Read(scene_output), first_ns) == feed::Availability::UNKNOWN,
                 "An unobserved game output does not prove the absence of native inputs");
-          observe_pair(1, first_ns);
           pipeline::Evidence evidence{.adapter = pipeline::Adapter::NVIDIA,
                                       .availability = feed::AvailabilityAt(feed::Read(scene_output), first_ns),
-                                      .estimated_only = runtime::PreferEstimatedMotion(),
                                       .dlss_sr = runtime::kSetUnifiedDlssSr.Get() != 0.f};
-          const auto estimated = pipeline::Recommend(evidence, BALANCED);
-          evidence.estimated_only = false;
+          const auto pending = pipeline::Recommend(evidence, BALANCED);
+          observe_pair(1, first_ns);
           const int64_t current_ns = first_ns + feed::MAX_AGE_NS + 1;
           evidence.availability = feed::AvailabilityAt(feed::Read(scene_output), current_ns);
           const auto stale = pipeline::Recommend(evidence, BALANCED);
@@ -1037,10 +1045,10 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
           evidence.availability = feed::AvailabilityAt(feed::Read(scene_output), current_ns);
           feed::Forget(scene_output);
           const auto native = pipeline::Recommend(evidence, BALANCED);
-          check(estimated && estimated->algorithm == pipeline::routes::Algorithm::VFG
+          check(pending && pending->algorithm == pipeline::routes::Algorithm::VFG
                     && native && native->algorithm == pipeline::routes::Algorithm::XESS
-                    && runtime::ReadFgRouteRaw() == route && runtime::PreferEstimatedMotion(),
-                "A recommendation can change without changing the saved route or effective source policy");
+                    && runtime::ReadFgRouteRaw() == route && runtime::kSetSceneFeed.Get() == 0.f,
+                "A recommendation can change without changing the saved route or discovery setting");
           evidence.game_fg = true;
           const auto target = pipeline::Settings(LOW_LATENCY, evidence, pipeline::Recommend(evidence, LOW_LATENCY));
           const auto legacy_writes = legacy_guide_writes.load();
@@ -1048,16 +1056,17 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
           check(!target.contains("NRIndependentFG") && !target.contains("NRSceneTAA") && !target.contains("NRPresentGuides")
                     && runtime::preset_ui::Apply({.scope = presets::Scope::LOCAL_PIPELINE, .settings = target},
                                                  true, false, &error)
-                    && !runtime::PreferEstimatedMotion() && runtime::kSetSceneTaa.Get() == 1.f
+                    && runtime::kSetSceneFeed.Get() == 1.f && runtime::kSetDlssSrMode.Get() == 3.f
                     && runtime::ReadPresentRestoreRaw("NRPresentGuides") == "2" && legacy_guide_writes.load() == legacy_writes
                     && !profile.empty() && runtime::profile_ui::Snapshot() == profile && runtime::ReadFgRouteRaw() == route,
-                "The game preset restores automatic motion and preserves game FG, TAA, the NR profile and legacy guide data");
+                "The game preset restores Scene Feed and preserves game FG, SR target, the NR profile and legacy guide data");
           std::puts("PASS game preset recommendations and NR profile isolation");
         }
         load_theme_case((config + "NRTemporalGuideEstimation=1\n").c_str(), ui::ThemeId::CYBER_NEON);
-        check(!runtime::PreferEstimatedMotion() && runtime::kSetSceneTaa.Get() == 0.f,
-              "Missing scene preferences restore automatic motion with experimental TAA replacement off");
-        if (paired_session) std::puts("PASS scene TAA and motion policy configuration");
+        check(runtime::kSetSceneFeed.Get() == 1.f && runtime::kSetDlssSrMode.Get() == 0.f
+                  && !runtime::kSetUnifiedDlssSr.Get() && !runtime::PreferEstimatedMotion(),
+              "Missing scene preferences use automatic inputs without enabling SR");
+        if (paired_session) std::puts("PASS scene feed and unified SR controls");
         check(runtime::TemporalGuideEstimationEnabled() && !runtime::ExternalIndependentFgGuideFeedEnabled()
                   && runtime::vk::VulkanFgRequested() && !runtime::vk::VulkanFgGuidesRequested(),
               "estimation for another feature does not make Vulkan VFG consume guides");
@@ -1159,7 +1168,13 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       check(engine.Get() == 0.f && motion.Get() == 0.f && nvof_preset.Get() == 1.f
                 && saved_amd.quality == temporal::AmdAnalysisQuality::STANDARD && saved_amd.size == temporal::AmdAnalysisSize::PRESET,
             "older explicit FSR, AMD Standard and Preset, and NVOF Balanced selections survive an upgrade");
-      check(runtime::kSetFgInput.Get() == 0.f, "old profiles keep Nexus FG as input");
+      check(runtime::kSetFgInput.Get() == 5.f && !runtime::ReadPresentRestoreRaw("NRFrameGenerationInput"),
+            "a missing FG input keeps Auto without materializing a key");
+      for (unsigned i : {0u, 2u, 3u, 4u, 5u}) {
+        load_theme_case((old_choices + "NRFrameGenerationInput=" + std::to_string(i) + "\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(runtime::kSetFgInput.Get() == i && runtime::kSetIndependentFg.Get() == 0.f,
+              "an explicit FG input survives a reload without starting FG");
+      }
       load_theme_case((old_choices + "NRFrameGenerationInput=1\n").c_str(), ui::ThemeId::CYBER_NEON);
       check(runtime::kSetFgInput.Get() == 1.f && engine.Get() == 0.f && runtime::kSetIndependentFg.Get() == 0.f,
             "selecting a game's FG protocol does not change the engine or turn on generation");
@@ -1467,7 +1482,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                   && !runtime::ParseIndependentFgConfigurationValue(*flow_index, "385"),
               "unselectable VFG flow targets are rejected");
         const auto captured = runtime::preset_ui::Capture(presets::Scope::FULL, runtime::preset_ui::Json::object());
-        check(captured.settings.value(runtime::kSetFgInput.key, 0u) == 4u
+        check(captured.settings.value(runtime::kSetFgInput.key, 0u) == renodx::addons::dlss5::fg::input::kLastRequest
                   && captured.settings.value(engine.key, 0u) == 3u
                   && captured.settings.value(runtime::kSetDlssMfgModel.key, 0u) == 3u
                   && captured.settings.value(runtime::kSetFrayxelQuality.key, 0u) == 2u
@@ -1482,8 +1497,8 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                         ui::ThemeId::CYBER_NEON);
         check(runtime::UsesFrayxelGenerator(runtime::kDlssMfgEngine)
                   && runtime::IndependentFgEnabledForEngine(runtime::kDlssMfgEngine)
-                  && runtime::frayxel_startup_quality.load() == 2u && !runtime::TemporalGuideEstimationEnabled(),
-              "the Frayxel window adopts the selected quality with guide estimation disabled");
+                  && runtime::frayxel_startup_quality.load() == 2u && runtime::TemporalGuideEstimationEnabled(),
+              "the Frayxel window adopts the selected quality without inheriting a retired optical flow restriction");
         check(runtime::ReadFgRouteDemand(ui::independent_fg_panel::Algorithm::FRAYXEL).multiplier == 6u
                   && runtime::ReadFgRouteDemand(ui::independent_fg_panel::Algorithm::FSR).multiplier == 2u,
               "the installed five-algorithm demand cache independently preserves the Frayxel multiplier");
@@ -1676,36 +1691,42 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
           "NRIndependentFfxHybridSpin=7\nNRIndependentFfxFenceEvent=1\n"
           "NRIndependentFGBackend=1\nNRIndependentXeFGFrames=3\nNRIndependentXeLLOutputFps=125\n";
       load_theme_case((section + controls).c_str(), ui::ThemeId::CYBER_NEON);
-      check(runtime::kSetNativeDlaa.Get() == 1.f && runtime::kSetIndependentFg.Get() == 1.f
-                && !runtime::EffectiveNativeDlaaEnabled() && !runtime::EffectiveIndependentFgEnabled(),
-            "an older INI preserves DLAA and FG requests without enabling their runtime paths");
-      const auto& master = runtime::kSetTemporalGuideEstimation;
-      const auto* master_rule = renodx::addons::dlss5::presets::FindRule(master.key);
-      check(master_rule != nullptr && !runtime::preset_ui::InScope(*master_rule, renodx::addons::dlss5::presets::Scope::FULL, 1),
-            "the master remains local when applying even a full preset");
-      master.Commit(1.f);
+      check(!runtime::kSetUnifiedDlssSr.Get() && !runtime::kSetDlssSrMode.Get() && !runtime::EffectiveNativeDlaaEnabled()
+                && runtime::kSetIndependentFg.Get() == 1.f && runtime::EffectiveIndependentFgEnabled(),
+            "A dormant DLAA request cannot enable SR. The saved FG request remains independent.");
+      load_theme_case((section + controls + "NRTemporalGuideEstimation=1\n").c_str(), ui::ThemeId::CYBER_NEON);
+      check(runtime::kSetUnifiedDlssSr.Get() == 1.f && runtime::kSetDlssSrMode.Get() == 6.f
+                && runtime::EffectiveNativeDlaaEnabled() && runtime::ReadPresentRestoreRaw("NRDLSSSRMode") == "6",
+            "Previously active standalone DLAA migrates to Unified SR with a native target");
+      runtime::kSetUnifiedDlssSr.Commit(0.f);
       runtime::LoadConfiguration();
-      check(runtime::TemporalGuideEstimationEnabled() && runtime::EffectiveNativeDlaaEnabled()
-                && runtime::EffectiveIndependentFgEnabled() && runtime::ReadPresentRestoreRaw(master.key) == "1",
-            "explicit master On persists and restores the saved requests");
+      check(!runtime::kSetUnifiedDlssSr.Get() && runtime::kSetDlssSrMode.Get() == 6.f && !runtime::EffectiveNativeDlaaEnabled(),
+            "After migration the old DLAA request cannot reverse a player turning SR off");
+      const auto& master = runtime::kSetSceneFeed;
+      const auto* master_rule = renodx::addons::dlss5::presets::FindRule(master.key);
+      check(master_rule && runtime::preset_ui::InScope(*master_rule, renodx::addons::dlss5::presets::Scope::FULL, 1)
+                && !runtime::profile_ui::Managed(master.key), "Scene Feed belongs to Full backups and stays outside NR Slots");
       master.Commit(0.f);
       runtime::LoadConfiguration();
-      check(!runtime::TemporalGuideEstimationEnabled() && !runtime::EffectiveIndependentFgEnabled()
-                && !runtime::EffectiveNativeDlaaEnabled() && runtime::ReadPresentRestoreRaw(master.key) == "0"
-                && runtime::kSetNativeDlaa.Get() == 1.f && runtime::kSetIndependentFg.Get() == 1.f,
-            "explicit master Off persists without overwriting either request");
-      std::puts("PASS production guide estimation master configuration and effective requests");
+      check(master.Get() == 0.f && runtime::ReadPresentRestoreRaw(master.key) == "0"
+                && runtime::TemporalGuideEstimationEnabled() && runtime::EffectiveIndependentFgEnabled(),
+            "Disabling discovery preserves optical flow and the independent FG request");
+      master.Commit(1.f);
+      runtime::LoadConfiguration();
+      check(master.Get() == 1.f && runtime::ReadPresentRestoreRaw(master.key) == "1" && !runtime::EffectiveNativeDlaaEnabled(),
+            "Scene Feed persists without enabling SR");
+      std::puts("PASS production scene data defaults and effective requests");
       runtime::kSetIndependentFg.Commit(2.f);
       runtime::LoadConfiguration();
-      check(!runtime::TemporalGuideEstimationEnabled() && runtime::RequestedIndependentFgEnabled()
-                && !runtime::EffectiveNativeDlaaEnabled() && !runtime::ExternalIndependentFgGuideFeedEnabled()
-                && runtime::ReadPresentRestoreRaw("NRIndependentFG") == "2",
-            "NRIndependentFG=2 enables native DXGI guides without turning on estimation");
+      check(runtime::TemporalGuideEstimationEnabled() && runtime::RequestedIndependentFgEnabled()
+                && runtime::ExternalIndependentFgGuideFeedEnabled() && runtime::ReadPresentRestoreRaw("NRIndependentFG") == "2",
+            "An explicit legacy FG request retains its value while allowing the automatic guide path");
       runtime::kSetIndependentFg.Commit(1.f);
       runtime::LoadConfiguration();
-      check(!runtime::RequestedIndependentFgEnabled() && !runtime::TemporalGuideEstimationEnabled(),
-            "the old request stays dormant without estimation");
-      std::puts("PASS NRIndependentFG=2 enables native DXGI guides without turning on estimation");
+      check(runtime::RequestedIndependentFgEnabled() && runtime::TemporalGuideEstimationEnabled(),
+            "Both older enabled values retain automatic motion selection");
+      std::puts("PASS NRIndependentFG=2 keeps automatic guide selection");
+      runtime::kSetIndependentFg.Commit(0.f);
       {
         namespace presets = renodx::addons::dlss5::presets;
         namespace panel = ui::independent_fg_panel;
@@ -1745,8 +1766,8 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                 "seed the old preference in the isolated INI");
           runtime::LoadConfiguration();
           check(runtime::ReadPresentRestoreRaw(retired) == value && !runtime::RequestedIndependentFgEnabled()
-                    && !runtime::TemporalGuideEstimationEnabled(),
-                "loading a legacy preference preserves its bytes without activating FG or estimation");
+                    && runtime::TemporalGuideEstimationEnabled(),
+                "loading a legacy preference preserves its bytes without activating FG or changing automatic estimation");
         }
         const presets::Document legacy{.scope = presets::Scope::FULL,
                                        .settings = {{retired, false}, {"NRIndependentFG", 0u}}};
@@ -1964,7 +1985,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       load_theme_case((section + alternate).c_str(), ui::ThemeId::CYBER_NEON);
       const auto nv = runtime::RequestedTemporalNvof();
       const auto fallback = runtime::RequestedAmdAnalysisSettings();
-      check(runtime::kSetNativeDlaa.Get() == 0, "turning off DLAA clears its requested state");
+      check(!runtime::kSetUnifiedDlssSr.Get() && !runtime::kSetDlssSrMode.Get(), "a disabled legacy DLAA request leaves SR off");
       check(nv.shader.data != nullptr && static_cast<unsigned>(nv.quality) == 2
                 && nv.size == temporal::NvofAnalysisSize::FIXED_WIDTH && nv.source_percent == 60
                 && nv.tuning.analysis_width_limit == 1280 && nv.tuning.output_grid == 2 && !nv.tuning.temporal_hints,
@@ -2777,11 +2798,15 @@ int main() {
       throw std::runtime_error("menu settings window is missing");
     };
     const auto check_scene_data = [&](const ImGuiWindow* window) {
-      const auto toggle = ImHashStr("##value", 0, ImHashStr(runtime::kSetTemporalGuideEstimation.key, 0, window->ID));
-      const auto retired = ImHashStr("##value", 0, ImHashStr("NRPresentGuides", 0, window->ID));
-      check(items.contains(toggle) && !items.at(toggle).disabled
-                && !items.contains(retired) && !items.contains(ImHashStr(ui::Tr("Auto"), 0, retired)),
-            "Scene data exposes shared optical flow without an NR-specific combo or segmented selector");
+      const auto control = [&](const char* key) { return ImHashStr("##value", 0, ImHashStr(key, 0, window->ID)); };
+      const auto toggle = control(runtime::kSetSceneFeed.key);
+      check(items.contains(toggle) && !items.at(toggle).disabled, "Scene Feed remains available at every Hook Point");
+      for (const char* key : {"NRPresentGuides", "NRSceneMotionPolicy", "NRTemporalGuideEstimation", "NRNativeDlaa", "NRSceneTAA"}) {
+        const auto* archived = std::string_view(key) == runtime::kSetPresentGuides.key ? &runtime::kSetPresentGuides : nullptr;
+        check(runtime::preset_ui::FindSetting(key) == archived && !items.contains(control(key))
+                  && !items.contains(ImHashStr(ui::Tr("Auto"), 0, control(key))),
+              "No retired scene switch is shown; only NRPresentGuides retains a round-trip binding");
+      }
     };
     const auto open_resolution_choices = [&]() {
       // Hovering Scene data may have scrolled the Quality table out of view.
@@ -3825,8 +3850,7 @@ int main() {
     check(render_choice.rect.Min.x < upscaled_choice.rect.Min.x && upscaled_choice.rect.Min.x < present_choice.rect.Min.x,
           "Hook Point display order is Before SR, After SR, Present");
     {
-      const auto saved_estimation = runtime::temporal_guide_estimation_enabled.exchange(true);
-      const auto& source = runtime::kSetSceneMotionPolicy;
+      const auto& source = runtime::kSetSceneFeed;
       const auto saved_source = runtime::ReadPresentRestoreRaw(source.key);
       const auto saved_value = source.Get();
       const auto legacy = runtime::ReadPresentRestoreRaw("NRPresentGuides");
@@ -3834,21 +3858,17 @@ int main() {
       const auto independent_settings = [] {
         auto values = runtime::profile_ui::Snapshot();
         for (const auto* setting : runtime::kDlssSrSettings) values[setting->key] = setting->Get();
-        for (const auto* setting : {&runtime::kSetFgInput, &runtime::kSetIndependentFg, &runtime::kSetTemporalGuideEstimation}) {
+        for (const auto* setting : {&runtime::kSetFgInput, &runtime::kSetIndependentFg, &runtime::kSetMotionEstimator}) {
           values[setting->key] = setting->Get();
         }
         return values;
       };
-      const auto scene_choice = [&](const char* label) {
+      const auto scene_choice = [&]() {
         auto* window = menu_settings_window();
         const auto header = items.at(ImHashStr("scene_data", 0, window->ID));
         if (!(header.status & ImGuiItemStatusFlags_Opened)) click(header);
         check_scene_data(window);
-        // Other settings on this page also have an Auto button.
-        const auto scope = ImHashStr("##value", 0, ImHashStr(source.key, 0, window->ID));
-        const auto id = ImHashStr(label, 0, scope);
-        check(items.contains(id) && !items.at(id).disabled, "Motion source is available at every Hook Point");
-        return items.at(id);
+        return items.at(ImHashStr("##value", 0, ImHashStr(source.key, 0, window->ID)));
       };
       for (const auto& [label, hook] : {std::pair{"Before SR", 1u}, {"After SR", 0u}, {"Present", 2u}}) {
         const auto previous = runtime::ReadPresentRestoreRaw(source.key);
@@ -3857,17 +3877,15 @@ int main() {
         if (runtime::stage_edit::pending) click(find("confirm_stage_change"));
         check(runtime::hook_point.load() == hook && source.Get() == previous_value
                   && runtime::ReadPresentRestoreRaw(source.key) == previous,
-              "Quality changes the Hook Point without changing the shared motion preference");
+              "Quality changes the Hook Point without changing Scene Feed");
         const auto before = independent_settings();
         const auto route = runtime::ReadFgRouteRaw();
-        const bool estimated = !runtime::PreferEstimatedMotion();
-        const char* choice = estimated ? "Estimated only" : "Auto";
-        hover(scene_choice(choice), choice, estimated ? "Auto" : "Estimated only");
-        click(scene_choice(choice));
-        check(runtime::PreferEstimatedMotion() == estimated && runtime::ReadPresentRestoreRaw(source.key) == (estimated ? "1" : "0")
+        const bool next = previous_value == 0.f;
+        click(scene_choice());
+        check(source.Get() == (next ? 1.f : 0.f) && runtime::ReadPresentRestoreRaw(source.key) == (next ? "1" : "0")
                   && independent_settings() == before && runtime::ReadFgRouteRaw() == route
                   && runtime::ReadPresentRestoreRaw("NRPresentGuides") == legacy && legacy_guide_writes.load() == legacy_writes,
-              "Motion source preserves every execution position, NR quality, SR, FG and legacy guide data");
+              "Scene Feed preserves execution positions, NR quality, SR, FG and legacy guide data");
         if (hook == runtime::kHookUpscaled) {
           click(find("Multi-Pass"));
           check(runtime::ui_selected_pass == 1, "the Multi-Pass editor keeps Pass 2 selected");
@@ -3882,8 +3900,8 @@ int main() {
             auto expected = before;
             expected[runtime::kSetPassStage[pass - 1].key] = inherited ? 2u : 0u;
             check(!runtime::stage_edit::pending && independent_settings() == expected && runtime::ReadFgRouteRaw() == route
-                      && runtime::PreferEstimatedMotion() == estimated,
-                  "Passes 2-4 can select or inherit After SR without changing the root, other passes or motion preference");
+                      && source.Get() == (next ? 1.f : 0.f),
+                  "Passes 2-4 can select or inherit After SR without changing the root, other passes or Scene Feed");
             std::string error;
             check(runtime::preset_ui::Undo(&error, &runtime::stage_edit::undo) && independent_settings() == before,
                   "Undo restores the independent pass position");
@@ -3895,11 +3913,10 @@ int main() {
         click(find("nr_resolution_follow"));
         check(runtime::nr_follow_input_res.load(), "Follow input is unavailable at a supported Hook Point");
       }
-      runtime::temporal_guide_estimation_enabled.store(saved_estimation);
       source.Store(saved_value);
       check(WritePrivateProfileStringA(runtime::kConfigSection, source.key, saved_source ? saved_source->c_str() : nullptr,
                                        ".\\ReShade.ini") != FALSE,
-            "Restore the original shared motion preference, including an absent key");
+            "Restore the original Scene Feed preference, including an absent key");
     }
     runtime::pass_resolution_mode[0] = 0;
     runtime::pass_resolution_scale[0] = 1.f;

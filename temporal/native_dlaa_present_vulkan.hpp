@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include "../sr/policy.hpp"
+
 namespace renodx::addons::dlss5::native_dlaa {
 enum class FrameJitterVk : uint8_t { UNAVAILABLE,
                                      RESOLVED_ZERO,
@@ -39,6 +41,7 @@ struct PresentInputVk {
   VkQueueFlags queue_flags = 0;
   bool estimated_motion_has_jitter = false;
   float code_black = 0.f, code_range = 1.f;
+  sr::Settings settings;
 };
 
 struct PresentRecordVk {
@@ -389,14 +392,18 @@ class PresentVk {
       return {.result = ResultVk::UNSUPPORTED, .reason = "vulkan_dlaa_color_grid_or_sampling_unsupported"};
     }
     const Shape shape{.width = input.width, .height = input.height, .x = frame.color_x, .y = frame.color_y, .source_width = frame.color.extent.width, .source_height = frame.color.extent.height, .guide_width = frame.motion.extent.width, .guide_height = frame.motion.extent.height, .format = frame.color.format, .target_format = target.format, .black = input.code_black, .range = input.code_range, .space = input.color_space, .jitter = input.jitter, .mv_jitter = input.estimated_motion_has_jitter, .sdr = sdr, .pq = pq, .prepare_color = pq || IsSrgb(frame.color.format) || input.code_black != 0.f || input.code_range != 1.f, .expand_guides = frame.motion.extent.width != frame.color.extent.width || frame.motion.extent.height != frame.color.extent.height || frame.color_x != 0 || frame.color_y != 0};
-    if (runtime_ == runtime && pipeline_ != nullptr && context_ != nullptr && shape_ == shape) {
+    if (runtime_ == runtime && pipeline_ != nullptr && context_ != nullptr && shape_ == shape && settings_ == input.settings) {
       return {.result = ResultVk::READY, .sdk = NVSDK_NGX_Result_Success};
     }
     const auto destroyed = Destroy();
     if (destroyed.result != ResultVk::READY) return destroyed;
     runtime_ = runtime;
     shape_ = shape;
-    auto status = ContextVk::Create(runtime, {.width = shape.width, .height = shape.height, .hdr = !sdr, .depth_inverted = true, .motion_low_resolution = true, .motion_includes_jitter = shape.mv_jitter, .auto_exposure = !sdr}, &context_);
+    settings_ = input.settings;
+    auto status = ContextVk::CreateConfigured(runtime, {
+        .width = shape.width, .height = shape.height, .hdr = !sdr, .depth_inverted = true,
+        .motion_low_resolution = true, .motion_includes_jitter = shape.mv_jitter, .auto_exposure = !sdr},
+        &context_, [&](NVSDK_NGX_Parameter* parameters) { sr::ApplySettings(parameters, settings_); });
     if (status.result != ResultVk::READY) return status;
     pipeline_ = std::make_unique<internal::PresentPipelineVk>(runtime);
     const auto result = pipeline_->Initialize(shape.target_format, shaders);
@@ -637,6 +644,7 @@ class PresentVk {
   RuntimeVk* runtime_ = nullptr;
   ContextVk* context_ = nullptr;
   Shape shape_{};
+  sr::Settings settings_;
   std::unique_ptr<internal::PresentPipelineVk> pipeline_;
   std::vector<std::shared_ptr<internal::PresentSlotVk>> slots_;
   std::shared_ptr<internal::PresentSlotVk> pending_slot_;

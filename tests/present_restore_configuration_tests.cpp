@@ -1008,23 +1008,22 @@ int main(int argc, char** argv) {
         std::string error;
         Check(adapter::Apply(automatic, false, false, &error) && Bytes() == before_capture,
               "A compatibility opt-out leaves missing source choices absent.");
-        Check(adapter::Apply(automatic, true, true, &error) && !runtime::TemporalGuideEstimationEnabled()
+        Check(initial.settings.at("NRSceneFeed") == true && initial.settings.at("NRDLSSSRMode") == 0u
+                  && !initial.settings.at("NRUnifiedDLSSSR").get<bool>()
+                  && runtime::TemporalGuideEstimationEnabled() && !runtime::PreferEstimatedMotion(),
+              "A fresh configuration allows discovery and estimation, with super resolution still off.");
+        Check(adapter::Apply(automatic, true, true, &error) && Read("NRSceneFeed") == "1"
                   && !runtime::ReadPresentRestoreRaw("NRTemporalGuideEstimation") && adapter::Undo(&error),
-              "An external Full preset cannot enable the local optical-flow master.");
+              "An explicit Full default does not recreate the local optical-flow switch.");
         automatic.scope = presets::Scope::LOCAL_PIPELINE;
-        Check(adapter::Apply(automatic, true, true, &error) && Read("NRSceneMotionPolicy") == "0"
+        Check(adapter::Apply(automatic, true, true, &error) && Read("NRSceneFeed") == "1"
                   && Read("NRPresentGuides") == "<absent>" && runtime::TemporalGuideEstimationEnabled(),
-              "Restoring sources stores Auto without creating the retired NR guide key.");
+              "The pipeline restores discovery without creating a retired preference.");
         const auto configured = adapter::Capture(presets::Scope::FULL, {});
-        for (const auto& [key, value] : automatic.settings.items()) {
-          if (key == "NRTemporalGuideEstimation") {
-            Check(!configured.settings.contains(key), "A local optical-flow opt-in is never shared.");
-            continue;
-          }
-          Check(configured.settings.at(key) == value, "Full capture retains explicit source defaults.");
-        }
-        Check(adapter::Undo(&error) && !runtime::TemporalGuideEstimationEnabled()
-                  && !runtime::ReadPresentRestoreRaw("NRTemporalGuideEstimation")
+        Check(configured.settings.at("NRSceneFeed") == true && !configured.settings.contains("NRTemporalGuideEstimation"),
+              "Full capture retains explicit defaults and omits retired switches.");
+        Check(adapter::Undo(&error) && runtime::TemporalGuideEstimationEnabled()
+                  && !runtime::ReadPresentRestoreRaw("NRSceneFeed")
                   && adapter::Capture(presets::Scope::FULL, {}).settings == initial.settings,
               "Undo restores absent values and leaves unrelated settings unchanged.");
         for (int target = 0; target <= 4; ++target) {
@@ -1041,13 +1040,13 @@ int main(int argc, char** argv) {
             const auto generation = runtime::configuration_generation.load();
             const auto fg = runtime::ReadFgRouteRaw();
             const auto revision = runtime::ReadFgRouteIntent().revision;
-            const auto motion = runtime::kSetSceneMotionPolicy.Get();
+            const auto feed = runtime::kSetSceneFeed.Get();
             Check(adapter::Apply(stored, false, false, &error) && !runtime::ReadPresentRestoreRaw("NRPresentGuides"),
                   "Ordinary import keeps the missing NR guide preference without compatibility opt-in.");
             Check(adapter::Apply(stored, true, true, &error) && Read("NRPresentGuides") == std::to_string(value)
                       && adapter::Capture(presets::Scope::FULL, {}).settings.at("NRPresentGuides") == value,
                   "A retired guide value survives compatible import and Full capture.");
-            Check(runtime::kSetSceneMotionPolicy.Get() == motion && !runtime::TemporalGuideEstimationEnabled()
+            Check(runtime::kSetSceneFeed.Get() == feed && runtime::TemporalGuideEstimationEnabled() && !runtime::PreferEstimatedMotion()
                       && runtime::ReadFgRouteRaw() == fg && runtime::ReadFgRouteIntent().revision == revision,
                   "Legacy values cannot select a motion policy, estimation mode or FG route.");
             Check(adapter::Undo(&error) && adapter::Capture(presets::Scope::FULL, {}).settings == initial.settings,
@@ -1125,14 +1124,16 @@ int main(int argc, char** argv) {
         };
         if (!reload()) throw std::runtime_error(profile::notice);
         runtime::kSetAmdAnalysisWidth.Commit(1280.f);
-        switch_slot(4, 1u, "Explicit high-quality Slot applies its saved choice.");
-        switch_slot(3, 0u, "Activating a legacy Slot resets high quality to Standard.");
+        runtime::kSetAmdFlowRefinement.Commit(0.f);
+        switch_slot(4, 0u, "A saved Slot cannot replace the selected estimator's shared refinement.");
+        runtime::kSetAmdFlowRefinement.Commit(1.f);
+        switch_slot(3, 1u, "Missing Slot refinement keeps the active high quality setting.");
         Check(runtime::kSetIntensity.Get() == 0.5f && runtime::kSetAmdAnalysisWidth.Get() == 1280.f,
               "Legacy Slot applies its saved intensity and inherits the missing AMD analysis width.");
         profile::Request(profile::Action::UNDO);
         settle();
         Check(profile::active == 4 && runtime::kSetAmdFlowRefinement.Get() == 1.f && Read(refinement_key) == "1",
-              "Undo restores the preceding high-quality Slot and its saved setting.");
+              "Undo restores the previous Slot without changing shared motion settings.");
 
         manifest = profile::state;
         manifest.slots[3].snapshot[refinement_key] = 2u;
@@ -1141,14 +1142,14 @@ int main(int argc, char** argv) {
         std::cout << "AMD_SLOT invalid manifest loaded=" << invalid_loaded << " notice=" << profile::notice << '\n';
         Check(invalid_loaded, "Invalid refinement values do not prevent loading the Slot manifest.");
         if (invalid_loaded) {
-          switch_slot(3, 0u, "An out-of-range refinement in a Slot applies Standard.");
+          switch_slot(3, 1u, "Invalid Slot metadata cannot change the active refinement.");
           data::State persisted;
           Check(data::Read(fixture_path, profile::Validate, &persisted)
                     && persisted.slots[3].snapshot.value(refinement_key, 1u) == 0u
                     && persisted.slots[5].snapshot.value(refinement_key, 1u) == 0u,
                 "The next Slot save persists valid refinement values for both malformed fields.");
           switch_slot(4, 1u, "An invalid value in another Slot preserves an explicit high-quality choice.");
-          switch_slot(5, 0u, "A string refinement in a Slot applies Standard.");
+          switch_slot(5, 1u, "A string refinement in a Slot cannot disable high quality.");
         }
         profile::loaded = false;
         profile::active = -1;
@@ -1217,8 +1218,9 @@ int main(int argc, char** argv) {
         const char* refinement_key = runtime::kSetAmdFlowRefinement.key;
         runtime::kSetAmdFlowRefinement.Commit(1.f);
         auto saved = adapter::Capture(presets::Scope::QUALITY, {{"name", "AMD refinement"}});
-        Check(saved.settings.value(refinement_key, 0u) == 1u && Read(refinement_key) == "1",
-              "High quality is saved to INI and captured in a Quality preset");
+        Check(!saved.settings.contains(refinement_key) && Read(refinement_key) == "1"
+                  && adapter::Capture(presets::Scope::FULL, {}).settings.at(refinement_key) == 1u,
+              "Shared motion settings are persisted and belong to Full, separately from NR quality.");
         const auto preview_import = [&](const presets::Document& document) {
           std::string error;
           Check(presets::Parse(presets::Serialize(document), &adapter::worker.document, &error), "read AMD refinement preset");
@@ -1227,21 +1229,25 @@ int main(int argc, char** argv) {
           adapter::Pump();
         };
         preview_import(saved);
-        Check(adapter::preview.settings.value(refinement_key, 0u) == 1u, "preset import keeps explicit High quality");
+        Check(!adapter::preview.settings.contains(refinement_key), "Quality import omits shared refinement.");
         std::string error;
         Check(adapter::Apply({.scope = presets::Scope::QUALITY}, false, false, &error)
                   && adapter::ReadSetting(refinement_key) == 1u,
               "a partial settings transaction keeps the current refinement");
-        for (const auto& settings : {Json::object(), Json{{refinement_key, 2u}}, Json{{refinement_key, "1"}}}) {
+        for (const auto& settings : {Json{{"NRAmdAnalysisDetail", 0u}}, Json{{refinement_key, 2u}}, Json{{refinement_key, "1"}}}) {
           preview_import({.scope = presets::Scope::QUALITY, .settings = settings});
-          const auto row = std::ranges::find_if(adapter::rows, [&](const auto& item) { return item.key == refinement_key; });
-          Check(row != adapter::rows.end() && row->apply && row->before == 1u && row->after == 0u && Read(refinement_key) == "1",
-                "missing or invalid imported refinement previews Standard before writing");
-          Check(adapter::Apply(adapter::preview, false, true, &error) && Read(refinement_key) == "0"
+          Check(adapter::Apply(adapter::preview, false, true, &error) && adapter::ReadSetting(refinement_key) == 1u,
+                "Older picture presets do not change shared motion settings.");
+          const presets::Document legacy{.scope = presets::Scope::FULL, .settings = settings};
+          const auto rows = adapter::Preview(legacy, true);
+          const auto row = std::ranges::find_if(rows, [&](const auto& item) { return item.key == refinement_key; });
+          Check(row != rows.end() && row->apply && row->before == 1u && row->after == 0u && Read(refinement_key) == "1",
+                "A legacy Full estimator selection previews Standard for missing or invalid refinement.");
+          Check(adapter::Apply(legacy, true, true, &error) && Read(refinement_key) == "0"
                     && adapter::ReadSetting(refinement_key) == 0u,
-                "applying an old or invalid preset replaces the live High quality choice with Standard");
+                "A compatible Full import restores the old estimator defaults.");
           Check(adapter::Undo(&error) && adapter::ReadSetting(refinement_key) == 1u,
-                "undo restores the previous High quality choice");
+                "Undo restores the previous high quality choice.");
         }
         runtime::kSetAmdFlowRefinement.Commit(0.f);
         adapter::have_preview = false;
@@ -1361,7 +1367,7 @@ int main(int argc, char** argv) {
               && (key == "NRDLSSMFGMultiplier" || key == "NRDLSSMFGDynamic"
                   || key == "NRDLSSMFGDynamicTarget" || key == "NRDLSSMFGDynamicMaximum");
           const bool omitted = key == "NRIndependentXeFGStreamline" || key == "NRIndependentVFGPreferDriverPacing"
-              || ((key == "NRPresentGuides" || key == "NRSceneMotionPolicy") && !runtime::ReadPresentRestoreRaw(rule.key))
+              || (key == "NRPresentGuides" && !runtime::ReadPresentRestoreRaw(rule.key))
               || ((key == "NRIndependentFGBackend" || key == "NRDLSSMFGModel" || key == "NRStreamlineLimiter"
                    || key == "NRStreamlineLimitFps" || key == "NRIndependentFG" || key == "NRFrameGenerationInput")
                   && !raw.contains(key));
@@ -2087,8 +2093,8 @@ int main(int argc, char** argv) {
       Check(runtime::kLookResult[0].accumulation_mode.Get() == static_cast<float>(AccumulationMode::OFF)
                 && after_sr[0].accumulation == AccumulationMode::OFF && after_sr[0].accumulation_ms == 80.f
                 && before_sr[0].accumulation == AccumulationMode::OFF
-                && !runtime::temporal_guide_estimation_enabled.load(),
-            "first install defaults to Off at 80 ms without enabling guide estimation or pre-SR");
+                && runtime::TemporalGuideEstimationEnabled(),
+            "first install defaults to Off at 80 ms without requesting pre-SR or restricting fallback motion");
     }
     if (test_case.starts_with("accumulation-")) {
       const auto check = [&] {
@@ -2297,7 +2303,7 @@ int main(int argc, char** argv) {
                      return pass.accumulation_mode.Get() == static_cast<float>(AccumulationMode::OFF);
                    })
                 && runtime::LookSettingsSnapshots(true)[0].accumulation == AccumulationMode::OFF
-                && !runtime::temporal_guide_estimation_enabled.load(),
+                && runtime::TemporalGuideEstimationEnabled(),
             "factory reset saves Off for persisted passes and resets the dormant defaults");
       for (const auto& event : writes) {
         if (event.key == "ConfigVersion") Check(event.pair_present_at_global, "reset verifies restore defaults before stamp");

@@ -632,16 +632,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       runtime::d3d12_present_seen = false;
       runtime::d3d12_swapchain_seen = false;
       if (!round_seven) {
-        for (const auto* setting : {&runtime::kSetUnifiedDlssSr, &runtime::kSetSceneTaa, &runtime::kSetNativeDlaa,
-                                    &runtime::kSetTemporalGuideEstimation, &runtime::kSetSceneMotionPolicy}) {
+        for (const auto* setting : {&runtime::kSetUnifiedDlssSr, &runtime::kSetDlssSrMode, &runtime::kSetSceneFeed}) {
           round_seven_restore.emplace_back(setting, setting->Get());
         }
       }
       runtime::kSetUnifiedDlssSr.Store(1.f);
-      runtime::kSetSceneTaa.Store(0.f);
-      runtime::kSetNativeDlaa.Store(0.f);
-      runtime::kSetTemporalGuideEstimation.Store(1.f);
-      runtime::kSetSceneMotionPolicy.Store(scenario.language == 14 ? 1.f : 0.f);
+      runtime::kSetDlssSrMode.Store(scenario.language == 14 ? 6.f : 0.f);
+      runtime::kSetSceneFeed.Store(1.f);
     }
     monitor_fixture = nullptr;
     synthetic_monitor_standalone = false;
@@ -760,7 +757,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     constexpr std::array fg_settings{&runtime::kSetIndependentFg, &runtime::kSetIndependentDxgiBackend,
                                      &runtime::kSetMotionEstimator, &runtime::kSetNvofInputWidth,
                                      &runtime::kSetNvofAnalysisSize, &runtime::kSetNvofSourcePercent,
-                                     &runtime::kSetTemporalGuideEstimation,
+                                     &runtime::kSetSceneFeed,
                                      &runtime::kSetIndependentVfgMultiplier, &runtime::kSetIndependentVfgModel, &runtime::kSetIndependentVfgInferenceBackend, &runtime::kSetIndependentVfgFlowShortSide,
                                      &runtime::kSetIndependentVfgDynamic, &runtime::kSetIndependentVfgDynamicMaximum,
                                      &runtime::kSetIndependentFgDynamicTarget,
@@ -1557,8 +1554,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         fit_settings_page();
       }
       check_scene_data(settings);
-      check(shows_temporal_text(ui::Tr("Motion source")) && shows_temporal_text(ui::Tr("Motion estimator")),
-            "Scene data shows the shared motion source and estimator");
+      check(shows_temporal_text(ui::Tr("Scene Feed")) && shows_temporal_text(ui::Tr("Motion estimator")),
+            "Scene data shows the discovery switch and estimator");
     };
     const auto setting_value_id = [](const ImGuiWindow* window, const runtime::Setting& setting) {
       return ImHashStr("##value", 0, ImHashStr(setting.key, 0, window->ID));
@@ -1624,12 +1621,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && !shows_temporal_text(ui::Tr("DLSS SR version"))
                 && !shows_temporal_text(ui::Tr("NGX preset report")),
             "an SR request alone does not claim a successful evaluation");
+      const auto& target = runtime::kSetDlssSrMode;
+      check(target.Get() == 0.f && shows_temporal_text(ui::Tr("Target quality")),
+            "The SR target initially follows the game");
+      choose_setting(settings, target, "Native AA / DLAA");
+      check(target.Get() == 6.f && runtime::ReadPresentRestoreRaw(target.key) == "6" && quality.Get() == 0.f,
+            "Choosing DLAA as the SR target preserves the separate ratio editor");
+      choose_setting(settings, target, "Quality");
       choose_setting(settings, preset, "K");
       choose_setting(settings, quality, "Balanced");
       const auto& per_mode = runtime::kSetDlssSrRatios[static_cast<size_t>(sr::GameMode::BALANCED)];
       choose_setting(settings, per_mode, "66.67%");
       check(sr::ReadSettings() == sr::Settings{.enabled = true, .preset = 11}
                 && runtime::ReadPresentRestoreRaw(toggle.key) == "1" && runtime::ReadPresentRestoreRaw(preset.key) == "11"
+                && runtime::ReadPresentRestoreRaw(target.key) == "3"
                 && runtime::ReadPresentRestoreRaw(quality.key) == "2" && profile::Snapshot() == initial
                 && runtime::ReadPresentRestoreRaw(per_mode.key) == "6667" && !sr::unified_ratio
                 && !sr::ResolveRatio(sr::GameMode::QUALITY).basis_points,
@@ -1642,6 +1647,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && !shows_temporal_text(ui::Tr("Game mode to edit"))
                 && shows_temporal_text(ui::Tr("Global render ratio")) && per_mode.Get() == 6667.f,
             "the explicit global control replaces the editor and keeps per-mode settings");
+      choose_setting(settings, target, "Game default");
+      check(target.Get() == 0.f && runtime::ReadPresentRestoreRaw(target.key) == "0" && quality.Get() == 2.f,
+            "Returning to the game target leaves the selected ratio editor intact");
       click(items.at(scope_id));
       fit_settings_page();
       check(!sr::unified_ratio && sr::ResolveRatio(sr::GameMode::BALANCED).basis_points == 6667
@@ -2351,11 +2359,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         return ImHashStr("##value", 0, ImHashStr(setting.key, 0, fg_window->ID));
       };
       check(!items.at(toggle_id(runtime::kSetIndependentFg)).disabled
-                && shows(ui::Tr("Optical flow estimation"))
-                && !shows(ui::Tr("Depth estimator"))
-                && !shows(cap_guidance) && !shows(vfg_guidance)
-                && shows(ui::Tr("With estimation off, only frames with game motion and depth can generate extra frames.")),
-            "without estimation the player can explicitly request native-only FG");
+                && !items.contains(toggle_id(runtime::kSetSceneFeed))
+                && !items.contains(ImHashStr("##value", 0, ImHashStr("NRTemporalGuideEstimation", 0, fg_window->ID)))
+                && !shows(cap_guidance) && !shows(vfg_guidance),
+            "The FG switch is independent of the scene controls on Quality");
+      choose_setting(fg_window, runtime::kSetFgInput, "Auto", "Nexus FG");
+      check(runtime::kSetFgInput.Get() == 5.f && runtime::ReadPresentRestoreRaw("NRFrameGenerationInput") == "5",
+            "The advanced FG input picker saves Auto independently of the available protocols");
       {
         namespace input = renodx::addons::dlss5::fg::input;
         const auto prior = input::available.load();
@@ -2377,6 +2387,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         choose_setting(fg_window, runtime::kSetFgInput, "DLSS-G");
         fit_settings_page();
         check(runtime::kSetFgInput.Get() == 1.f, "native input selection stores DLSS-G");
+        runtime::streamline_escalation_allowed = false;
+        settle();
+        check(!runtime::AllowsFgInput(input::Source::DLSS_G) && shows(ui::Tr("DLSS-G"))
+                  && runtime::ReadPresentRestoreRaw("NRFrameGenerationInput") == "1",
+              "A saved game protocol stays visible if its producer becomes unavailable");
+        runtime::streamline_escalation_allowed = true;
+        settle();
         check(runtime::kSetIndependentDxgiBackend.Get() == static_cast<float>(fg_panel::Engine::INTEL_XEFG),
               "choosing the native input preserves the selected XeSS-FG output method");
         check(shows(std::string(ui::Tr("Restart required")) + ": " + ui::Tr("FG input")),
@@ -2401,7 +2418,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         runtime::streamline_hooks_enabled = sl;
         runtime::hooks_enabled = hooks;
         settle();
-        check(runtime::kSetFgInput.Get() == 0.f && shows(ui::Tr("Optical flow estimation")) && !items.contains(reflex_toggle),
+        check(runtime::kSetFgInput.Get() == 0.f && !items.contains(toggle_id(runtime::kSetSceneFeed)) && !items.contains(reflex_toggle),
               "switching back to Nexus FG restores independent controls and hides native Reflex translation");
         choose_engine(fg_panel::Engine::AMD_FSR);
       }
@@ -2423,11 +2440,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(shortcut_shares_switch_row(runtime::fg_toggle_hotkey.load()), "FG switch stays beside its shortcut when disabled");
         toggle_fg(true);
         choose_engine(fg_panel::Engine::AMD_FSR);
-        check(!runtime::RequestedIndependentFgEnabled(), "the VFG request does not opt into native-only AMD FG");
-        click(items.at(toggle_id(runtime::kSetIndependentFg)));
-        check(runtime::RequestedIndependentFgEnabled() && !runtime::TemporalGuideEstimationEnabled()
-                  && runtime::ReadPresentRestoreRaw("NRIndependentFG") == "2",
-              "the FG switch requests game motion and depth without enabling estimation");
+        check(runtime::RequestedIndependentFgEnabled() && runtime::TemporalGuideEstimationEnabled()
+                  && runtime::ReadPresentRestoreRaw("NRIndependentFG") == "1",
+              "Switching VFG to AMD preserves the enabled request and automatic guide selection");
         if (scenario.language == 1) {
           const auto old_binding = runtime::fg_toggle_hotkey.exchange(VK_F7);
           const auto visible_request = [&] {
@@ -2446,23 +2461,22 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             }
           };
           click_in_overlay(items.at(toggle_id(runtime::kSetIndependentFg)));
-          check(visible_request() == 0.f && runtime::kSetIndependentFg.Get() == 2.f,
-                "the native-only FG switch shows off before its worker receipt is consumed");
+          check(visible_request() == 0.f && runtime::kSetIndependentFg.Get() == 1.f,
+                "the FG switch shows off before its worker receipt is consumed");
           press_f7();
-          check(visible_request() == 2.f, "F7 immediately reverses the last mouse request");
+          check(visible_request() == 1.f, "F7 immediately reverses the last mouse request");
           press_f7();
           check(visible_request() == 0.f, "a second F7 reverses the first outstanding key request");
           press_f7();
           settle();
-          check(runtime::kSetIndependentFg.Get() == 2.f && runtime::ReadPresentRestoreRaw("NRIndependentFG") == "2",
-                "mouse and F7 preserve the last native-only request through disk confirmation");
+          check(runtime::kSetIndependentFg.Get() == 1.f && runtime::ReadPresentRestoreRaw("NRIndependentFG") == "1",
+                "mouse and F7 preserve the last FG request through disk confirmation");
           runtime::fg_toggle_hotkey = old_binding;
         }
       }
-      click(items.at(toggle_id(runtime::kSetTemporalGuideEstimation)));
       settle();
       check(runtime::EffectiveIndependentFgEnabled() && !items.at(toggle_id(runtime::kSetIndependentFg)).disabled,
-            "enabling estimation preserves the native-capable independent FG request");
+            "The selected AMD route retains its enabled state");
       check(shows(engine_line("AMD FSR FG")) && !shows(restart_line) && shows(ui::Tr("FG output FPS limit")),
             "the installed AMD engine shows the shared output cap");
       if (scenario.language == 1) {
@@ -2547,53 +2561,62 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(exact_line(failed_line) && !exact_line(saved_line) && !exact_line(pending_line),
               "a rejected write reports its failure rather than claiming the restored value was the requested save");
 
-        // Three real gestures before one host flush: guide estimation off, native-only FG on, then estimation back on.
-        // Read the add-on's generator and guide requests, independently of its rendered pending projection.
+        // Three real gestures before one host flush: Auto input, FG on, then explicit Nexus input.
+        const auto input_choice = [&](const char* label) {
+          const auto group = toggle_id(runtime::kSetFgInput);
+          if (items.contains(group)) {
+            click_in_overlay(items.at(group));
+            return popup_option(label);
+          }
+          return items.at(ImHashStr(ui::Tr(label), 0, group));
+        };
         const auto burst = [&](bool flush) {
-          const auto old_guide = runtime::ReadPresentRestoreRaw("NRTemporalGuideEstimation");
-          check(old_guide == "1" && runtime::kSetIndependentFg.Get() == 0.f, "known starting state for burst");
+          const auto old_input = runtime::ReadPresentRestoreRaw("NRFrameGenerationInput");
+          check(old_input == "0" && runtime::kSetIndependentFg.Get() == 0.f, "known starting state for burst");
           {
             std::unique_lock lock(renodx::addons::dlss5::configuration::internal::mutex);
             configuration_fixture::deferred_fg_switch.reset();
-            configuration_fixture::deferred_guide.reset();
+            configuration_fixture::deferred_input.reset();
             configuration_fixture::defer_fg_switch = true;
           }
           const auto begin = Clock::now();
-          const auto gesture = [&](const runtime::Setting& setting, const auto& reached) {
+          const auto gesture = [&](Item target, const char* name, const auto& reached) {
             const auto start = Clock::now();
-            click_in_overlay(items.at(toggle_id(setting)));
+            click_in_overlay(target);
             while (!reached() && Clock::now() - start < std::chrono::milliseconds(750)) {
               runtime::PumpFgConfiguration();
               std::this_thread::yield();
             }
             if (!reached() || !runtime::FgConfigurationPending())
-              std::fprintf(stderr, "burst key=%s reached=%d pending=%d FG=%g guides=%d\n", setting.key, reached(),
-                           runtime::FgConfigurationPending(), runtime::kSetIndependentFg.Get(), runtime::TemporalGuideEstimationEnabled());
+              std::fprintf(stderr, "burst key=%s reached=%d pending=%d FG=%g input=%g\n", name, reached(),
+                           runtime::FgConfigurationPending(), runtime::kSetIndependentFg.Get(), runtime::kSetFgInput.Get());
             check(reached() && runtime::FgConfigurationPending(), "each live request precedes the outstanding disk receipt");
             return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
           };
-          const double first = gesture(runtime::kSetTemporalGuideEstimation, [] { return !runtime::TemporalGuideEstimationEnabled(); });
-          const double second = gesture(runtime::kSetIndependentFg, [] { return runtime::RequestedIndependentFgEnabled(); });
-          const double third = gesture(runtime::kSetTemporalGuideEstimation, [] { return runtime::TemporalGuideEstimationEnabled(); });
+          const double first = gesture(input_choice("Auto"), "Auto", [] { return runtime::kSetFgInput.Get() == 5.f; });
+          const double second = gesture(items.at(toggle_id(runtime::kSetIndependentFg)), "FG", [] {
+            return runtime::RequestedIndependentFgEnabled();
+          });
+          const double third = gesture(input_choice("Nexus FG"), "Nexus FG", [] { return runtime::kSetFgInput.Get() == 0.f; });
           namespace cfg = renodx::addons::dlss5::fg_route_config;
           const auto disk = cfg::ReadDisk(std::filesystem::current_path() / "ReShade.ini", runtime::kConfigSection);
           check(disk && cfg::Value(disk->raw, "NRIndependentFG") == "0"
-                    && cfg::Value(disk->raw, "NRTemporalGuideEstimation") == old_guide,
+                    && cfg::Value(disk->raw, "NRFrameGenerationInput") == old_input,
                 "original physical file unchanged through both distinct and repeated clicks");
           if (flush) std::this_thread::sleep_until(begin + std::chrono::milliseconds(1050));
           {
             std::unique_lock lock(renodx::addons::dlss5::configuration::internal::mutex);
-            check(configuration_fixture::deferred_fg_switch == "2" && configuration_fixture::deferred_guide == "1",
+            check(configuration_fixture::deferred_fg_switch == "1" && configuration_fixture::deferred_input == "0",
                   "one host cache holds latest request for both controls");
-            if (flush) check(WritePrivateProfileStringA(runtime::kConfigSection, "NRIndependentFG", "2", ".\\ReShade.ini") != 0,
-                             "flush final native FG request; the guide value finished at its initial state");
+            if (flush) check(WritePrivateProfileStringA(runtime::kConfigSection, "NRIndependentFG", "1", ".\\ReShade.ini") != 0,
+                             "Flush the final FG request. The input returned to its original value.");
             configuration_fixture::defer_fg_switch = false;
             configuration_fixture::deferred_fg_switch.reset();
-            configuration_fixture::deferred_guide.reset();
+            configuration_fixture::deferred_input.reset();
           }
           settle();
-          check(runtime::kSetIndependentFg.Get() == (flush ? 2.f : 0.f) && runtime::TemporalGuideEstimationEnabled()
-                    && runtime::ReadPresentRestoreRaw("NRIndependentFG") == (flush ? "2" : "0"),
+          check(runtime::kSetIndependentFg.Get() == (flush ? 1.f : 0.f) && runtime::kSetFgInput.Get() == 0.f
+                    && runtime::ReadPresentRestoreRaw("NRIndependentFG") == (flush ? "1" : "0"),
                 "successful burst retains final choices; rejected burst unwinds same-key and distinct changes");
           std::printf("FG burst %s: actual requests %.2f / %.2f / %.2f ms; final disk/result %.2f ms\n",
                       flush ? "saved" : "rejected", first, second, third,
@@ -2606,14 +2629,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           {
             std::unique_lock lock(mutex);
             configuration_fixture::defer_fg_switch = true;
-            configuration_fixture::dropped_key = "NRTemporalGuideEstimation";
+            configuration_fixture::dropped_key = "NRFrameGenerationInput";
             rejected = configuration_fixture::rejected_writes;
           }
           click_in_overlay(items.at(toggle_id(runtime::kSetIndependentFg)));
           const auto until = Clock::now() + std::chrono::milliseconds(750);
           while (!runtime::RequestedIndependentFgEnabled() && Clock::now() < until) runtime::PumpFgConfiguration();
           check(runtime::RequestedIndependentFgEnabled(), "first edit accepted before the unrelated refusal");
-          click_in_overlay(items.at(toggle_id(runtime::kSetTemporalGuideEstimation)));
+          click_in_overlay(input_choice("Auto"));
           for (;;) {
             { std::unique_lock lock(mutex); if (configuration_fixture::rejected_writes > rejected) break; }
             if (Clock::now() >= until) { check(false, "host refused second control without waiting for the first to flush"); break; }
@@ -2629,7 +2652,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           }
           settle();
           { std::unique_lock lock(mutex); configuration_fixture::dropped_key.clear(); }
-          check(runtime::RequestedIndependentFgEnabled() && runtime::TemporalGuideEstimationEnabled(),
+          check(runtime::RequestedIndependentFgEnabled() && runtime::kSetFgInput.Get() == 0.f,
                 "host refusal of the later edit preserves the preceding accepted switch");
           click(items.at(toggle_id(runtime::kSetIndependentFg)));
           settle();
@@ -2937,7 +2960,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       select_route(fg_panel::Algorithm::VFG, "NVIDIA Streamline");
       fit_settings_page();
       check(wait_for_fg_disk(2u, &fg_panel::Settings::dlss_model)
-                && !runtime::TemporalGuideEstimationEnabled() && runtime::RequestedIndependentFgEnabled()
+                && !runtime::kSetSceneFeed.Get() && runtime::RequestedIndependentFgEnabled()
                 && shows_temporal_text(ui::Tr("NVIDIA VFG model")) && shows_temporal_text(ui::Tr("VFG inference backend"))
                 && !shows_temporal_text(ui::Tr("Frame pacing"))
                 && !shows_temporal_text(ui::Tr("Maximum FG multiplier")) && !shows_temporal_text(ui::Tr("FG output FPS limit")),
@@ -3052,11 +3075,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         fg_native->rate = original_rate;
         fit_settings_page();
       }
-      // A color-only producer has no need to force the separate guide estimator on.
+      // A color-only producer has no need to force game discovery on.
       // Selecting it keeps the shared Streamline rate and the quality remains model-specific.
       select_route(fg_panel::Algorithm::FRAYXEL, "NVIDIA Streamline");
       check(wait_for_fg_disk(fg_panel::kDlssMfgFrayxelModel, &fg_panel::Settings::dlss_model)
-                && runtime::RequestedIndependentFgEnabled() && !runtime::TemporalGuideEstimationEnabled()
+                && runtime::RequestedIndependentFgEnabled() && !runtime::kSetSceneFeed.Get()
                 && shows_temporal_text(ui::Tr("Frayxel-FG quality"))
                 && !shows_temporal_text(ui::Tr("NVIDIA VFG model"))
                 && runtime::kSetDlssMfgMultiplier.Get() == 4.f,
@@ -3076,7 +3099,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         const auto action = ImHashStr("###restore_fg_output", 0, scope);
         check(items.contains(action) && !items.contains(scope), "documentation shows the always-visible FG output choice");
       }
-      interaction = "DLSS MFG VFG, estimation Off, High quality and 4x saved, synthetic Streamline group";
+      interaction = "DLSS MFG VFG, Scene Feed off, High quality and 4x saved, synthetic Streamline group";
       if (fg_mfg_frayxel_snapshot) {
         select_route(fg_panel::Algorithm::FRAYXEL, "NVIDIA Streamline");
         choose_setting(window, runtime::kSetFrayxelQuality, "Standard");
@@ -3100,7 +3123,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         fg_native->rate->delivered = 4;
         fit_settings_page();
         check_streamline_diagnostics({{"Frayxel-FG · 4x · Streamline", true}});
-        interaction = "Frayxel-FG, estimation Off, Standard quality and 4x saved, synthetic Streamline group";
+        interaction = "Frayxel-FG, Scene Feed off, Standard quality and 4x saved, synthetic Streamline group";
       }
     } else if (fg_dlss_mfg_snapshot) {
       fit_settings_page();
@@ -3676,14 +3699,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           fg_runtime->device.api = api;
           fit_settings_page();
           const auto group = setting_value_id(settings, runtime::kSetFgInput);
-          check(fg_input_visible(settings), "the expanded FG input picker works on DX11, DX12 and Vulkan");
+          check(fg_input_visible(settings) && (items.contains(group)
+                    || (items.contains(ImHashStr(ui::Tr("Auto"), 0, group)) && items.contains(ImHashStr(ui::Tr("Nexus FG"), 0, group)))),
+                "Auto and explicit Nexus input are available on DX11, DX12 and Vulkan");
           if (api != reshade::api::device_api::d3d12) {
             check(!items.contains(ImHashStr(ui::Tr("DLSS-G"), 0, group))
                       && !items.contains(ImHashStr(ui::Tr("FSR FG"), 0, group)),
                   "a single-source API does not offer game-native FG input buttons");
           }
         }
-        check(runtime::ReadFgRouteRaw() == before_input, "displaying the single input on each API does not rewrite the game configuration");
+        check(runtime::ReadFgRouteRaw() == before_input, "displaying the available inputs on each API does not rewrite the game configuration");
         check(fg_method_preview.empty() && shows_temporal_text(ui::Tr("AMD FSR")),
               "Vulkan legacy B1 renders AMD FSR as its sole output method");
         fg_runtime->device.api = reshade::api::device_api::d3d12;
@@ -3717,14 +3742,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(wait_for_fg_disk(4u, &fg_panel::Settings::vfg_multiplier)
                 && wait_for_fg_disk(2u, &fg_panel::Settings::vfg_model)
                 && wait_for_fg_disk(1u, &fg_panel::Settings::vfg_inference_backend),
-            "the production controls save both VFG choices with estimation Off");
+            "the production controls save both VFG choices with Scene Feed off");
       settle();
       const auto setting_line = [](const char* requested, const char* current) {
         return std::string(ui::Tr("Requested")) + ": " + ui::Tr(requested)
             + " | " + ui::Tr("Saved") + ": " + ui::Tr(requested)
             + " | " + ui::Tr("This window") + ": " + ui::Tr(current);
       };
-      check(!shows(restart_line) && !runtime::TemporalGuideEstimationEnabled()
+      check(!shows(restart_line) && !runtime::kSetSceneFeed.Get()
                 && shows(ui::Tr(fg_panel::OwnerLabel(fg_panel::Owner::NEXUS_VFG)))
                 && shows(setting_line("4x", "2x")) && shows(setting_line("High", "Medium"))
                 && shows(setting_line("Optimized DirectML", "Original CUDA"))
@@ -3768,13 +3793,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && shows(ui::Tr("XeSS-FG display queue priority")) && !shows(ui::Tr("NVIDIA VFG model"))
                 && !items.contains(fsr_pacing_id),
             "VFG to Intel switches the editor immediately and preserves the actual VFG owner");
-      check(!runtime::RequestedIndependentFgEnabled() && runtime::IndependentFgEnabledForEngine(runtime::kNvidiaVfgEngine)
+      check(runtime::RequestedIndependentFgEnabled() && runtime::IndependentFgEnabledForEngine(runtime::kNvidiaVfgEngine)
                 && shows(ui::Tr(fg_panel::ProgressLabel(fg_panel::Progress::PREPARING))),
-            "a dormant Intel request cannot stop the installed color-only window");
+            "The Intel request keeps the installed color-only window active");
       click(items.at(ImHashStr("##value", 0, ImHashStr(runtime::kSetIndependentFg.key, 0, window->ID))));
-      check(wait_for_fg_disk(fg_panel::kNativeFgRequest, &fg_panel::Settings::enabled)
-                && !runtime::TemporalGuideEstimationEnabled() && runtime::RequestedIndependentFgEnabled(),
-            "opting into native motion and depth survives the pending engine switch");
+      check(wait_for_fg_disk(0u, &fg_panel::Settings::enabled) && !runtime::RequestedIndependentFgEnabled(),
+            "The FG switch can disable the pending engine");
+      click(items.at(ImHashStr("##value", 0, ImHashStr(runtime::kSetIndependentFg.key, 0, window->ID))));
+      check(wait_for_fg_disk(1u, &fg_panel::Settings::enabled)
+                && !runtime::kSetSceneFeed.Get() && runtime::RequestedIndependentFgEnabled(),
+            "The pending engine can be re-enabled without turning on discovery");
       {
         renodx::addons::dlss5::RuntimeLock lock(runtime::runtime_mutex);
         auto& actual = runtime::present_streams.at(stream_key).temporal_fg_ui;
@@ -3948,20 +3976,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     } else if (fg_motion_snapshot) {
       using Size = renodx::addons::dlss5::temporal_backend::NvofAnalysisSize;
       const auto& estimator = runtime::kSetMotionEstimator;
-      const auto& motion_source = runtime::kSetSceneMotionPolicy;
-      const auto previous_source = motion_source.Get();
-      const auto saved_source = runtime::ReadPresentRestoreRaw(motion_source.key);
-      motion_source.Store(motion_source.fallback);
-      check(WritePrivateProfileStringA(runtime::kConfigSection, motion_source.key, nullptr, ".\\ReShade.ini")
-                && !runtime::ReadPresentRestoreRaw(motion_source.key),
+      const auto& discovery = runtime::kSetSceneFeed;
+      const auto previous_source = discovery.Get();
+      const auto saved_source = runtime::ReadPresentRestoreRaw(discovery.key);
+      discovery.Store(discovery.fallback);
+      check(WritePrivateProfileStringA(runtime::kConfigSection, discovery.key, nullptr, ".\\ReShade.ini")
+                && !runtime::ReadPresentRestoreRaw(discovery.key),
             "the synthetic game starts with no source override");
       reveal_motion_controls();
-      choose_setting(settings, motion_source, "Auto");
-      check(!runtime::PreferEstimatedMotion() && runtime::ReadPresentRestoreRaw(motion_source.key) == "0",
-            "clicking implicit Auto stores an explicit default");
-      choose_setting(settings, motion_source, "Estimated only");
-      check(runtime::PreferEstimatedMotion() && runtime::ReadPresentRestoreRaw(motion_source.key) == "1",
-            "estimated motion is an independent opt-in");
+      const auto scene_toggle = setting_value_id(settings, discovery);
+      check(discovery.Get() == 1.f && items.contains(scene_toggle), "Scene Feed defaults on");
+      click(items.at(scene_toggle));
+      check(discovery.Get() == 0.f && runtime::ReadPresentRestoreRaw(discovery.key) == "0"
+                && runtime::TemporalGuideEstimationEnabled() && shows_temporal_text(ui::Tr("Motion estimator")),
+            "Scene Feed can be disabled without hiding or disabling optical flow");
       const auto legacy = runtime::ReadPresentRestoreRaw("NRPresentGuides");
       check(WritePrivateProfileStringA(runtime::kConfigSection, "NRPresentGuides", "2", ".\\ReShade.ini")
                 && runtime::ReadPresentRestoreRaw("NRPresentGuides") == "2",
@@ -3979,25 +4007,26 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         fit_settings_page();
       }
       click(action("###restore_sources"));
-      check(runtime::TemporalGuideEstimationEnabled() && !runtime::PreferEstimatedMotion()
-                && runtime::ReadPresentRestoreRaw(motion_source.key) == "0"
+      check(discovery.Get() == 1.f && runtime::TemporalGuideEstimationEnabled()
+                && runtime::ReadPresentRestoreRaw(discovery.key) == "1"
                 && runtime::ReadPresentRestoreRaw("NRPresentGuides") == "2" && legacy_guide_writes.load() == legacy_writes
                 && profile::Snapshot() == quality && runtime::ReadFgRouteRaw() == route,
             "Restore automatic sources preserves legacy guide data, NR positions and the FG route");
       click(action("###undo_pipeline"));
-      check(runtime::PreferEstimatedMotion() && runtime::ReadPresentRestoreRaw(motion_source.key) == "1"
+      check(discovery.Get() == 0.f && runtime::ReadPresentRestoreRaw(discovery.key) == "0"
+                && profile::Snapshot() == quality && runtime::ReadFgRouteRaw() == route
                 && runtime::ReadPresentRestoreRaw("NRPresentGuides") == "2" && legacy_guide_writes.load() == legacy_writes,
-            "Undo restores motion selection without rewriting legacy guide data");
+            "Undo restores Scene Feed without rewriting legacy guide data");
       manager::notice.clear();
       if (folded) click(items.at(pipeline));
       check(WritePrivateProfileStringA(runtime::kConfigSection, "NRPresentGuides", legacy ? legacy->c_str() : nullptr,
                                        ".\\ReShade.ini") != FALSE, "restore legacy data in the synthetic game");
       fit_settings_page();
-      choose_setting(settings, motion_source, "Auto");
-      check(!runtime::PreferEstimatedMotion() && runtime::ReadPresentRestoreRaw(motion_source.key) == "0",
-            "automatic motion can be restored from the advanced controls");
-      motion_source.Store(previous_source);
-      check(WritePrivateProfileStringA(runtime::kConfigSection, motion_source.key,
+      click(items.at(scene_toggle));
+      check(discovery.Get() == 1.f && runtime::ReadPresentRestoreRaw(discovery.key) == "1",
+            "Scene Feed can be restored from the advanced controls");
+      discovery.Store(previous_source);
+      check(WritePrivateProfileStringA(runtime::kConfigSection, discovery.key,
                                        saved_source ? saved_source->c_str() : nullptr, ".\\ReShade.ini") != FALSE,
             "restore the synthetic game's source preference");
       const auto expect_estimator = [&](uint32_t stored, const char* active_key) {
@@ -4965,7 +4994,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "FG chord is recorded, displayed and persisted under its own key");
       const auto old_input = runtime::requested_fg_input.exchange(0);
       const auto old_engine = runtime::independent_dxgi_backend.exchange(static_cast<unsigned>(ui::independent_fg_panel::Engine::INTEL_XEFG));
-      const auto old_estimation = runtime::temporal_guide_estimation_enabled.exchange(false);
+      const auto old_discovery = runtime::kSetSceneFeed.Get();
+      runtime::kSetSceneFeed.Store(0.f);
       const auto multiplier = runtime::kSetDlssMfgMultiplier.Get();
       const auto model = runtime::kSetDlssMfgModel.Get();
       runtime::kSetIndependentFg.Store(0);
@@ -4986,22 +5016,22 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(settings[7]->Get() == 0, "wrong modifiers never change the FG request");
         dispatch(false, 0, overlay); dispatch(true, 0x700, overlay);
         dispatch(true, 0x700, overlay);
-        check(settings[7]->Get() == ui::independent_fg_panel::kNativeFgRequest
-                  && GetPrivateProfileIntA(runtime::kConfigSection, settings[7]->key, 0, ".\\ReShade.ini") == 2,
-              "game and overlay FG edges commit the native-only menu request once, not a boolean value");
+        check(settings[7]->Get() == 1.f && !runtime::kSetSceneFeed.Get()
+                  && GetPrivateProfileIntA(runtime::kConfigSection, settings[7]->key, 0, ".\\ReShade.ini") == 1,
+              "Game and overlay shortcuts enable FG once without changing Scene Feed");
         dispatch(false, 0, overlay); dispatch(true, 0x700, overlay);
         check(settings[7]->Get() == 0, "the next complete chord disables that same FG route");
       }
-      runtime::temporal_guide_estimation_enabled = true;
+      runtime::kSetSceneFeed.Store(1.f);
       dispatch(false, 0, true); dispatch(true, 0x700, true);
       check(settings[7]->Get() == 1 && runtime::kSetDlssMfgModel.Get() == model
                 && runtime::kSetDlssMfgMultiplier.Get() == multiplier && runtime::requested_fg_input.load() == 0
                 && runtime::independent_dxgi_backend.load() == static_cast<unsigned>(ui::independent_fg_panel::Engine::INTEL_XEFG),
-            "estimated-input FG uses the same 1 as the menu without replacing engine, model, multiplier or input");
+            "The FG shortcut also preserves engine, model, multiplier and input with Scene Feed enabled");
       dispatch(false, 0, true);
       runtime::requested_fg_input = old_input;
       runtime::independent_dxgi_backend = old_engine;
-      runtime::temporal_guide_estimation_enabled = old_estimation;
+      runtime::kSetSceneFeed.Store(old_discovery);
       click(find("clear_NRToggleFGKey"));
       check(settings[6]->Get() == 0 && GetPrivateProfileIntA(runtime::kConfigSection, settings[6]->key, 999,
                 ".\\ReShade.ini") == 0 && find("NRToggleFGKey").label.starts_with(ui::Tr("Unbound")),
@@ -5343,24 +5373,24 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto& pipeline = items.at(ImHashStr("pipeline_preset", 0, settings->ID)).rect;
       const auto& restore = items.at(ImHashStr("###restore_sources", 0, ImHashStr("pipeline", 0, settings->ID))).rect;
       const auto profiles = custom_slot_button(5).rect;
-      const auto& taa = items.at(setting_value_id(settings, runtime::kSetSceneTaa));
-      const auto source = setting_value_id(settings, runtime::kSetSceneMotionPolicy);
-      const auto& automatic = items.at(ImHashStr(ui::Tr("Auto"), 0, source)).rect;
-      const auto& estimated = items.at(ImHashStr(ui::Tr("Estimated only"), 0, source)).rect;
+      const auto& feed = items.at(setting_value_id(settings, runtime::kSetSceneFeed));
+      const auto mode = setting_value_id(settings, runtime::kSetDlssSrMode);
+      const auto& target = items.at(items.contains(mode) ? mode : ImHashStr(ui::Tr("Game default"), 0, mode));
       // Equal-width slots can end a fraction of a pixel past the integer scissor edge.
       auto visible = settings->InnerClipRect;
       visible.Expand(.5f);
       check(pipeline.Max.y <= restore.Min.y && restore.Max.y < profiles.Min.y
                 && visible.Contains(restore) && visible.Contains(profiles),
             "game preset actions and NR profiles coexist on the expanded quality page");
-      check(runtime::Dx11NativeRoute() && runtime::D3D11OnlySession() && !taa.disabled
-                && runtime::kSetSceneTaa.Get() == 0.f && visible.Contains(taa.rect),
-            "the DX11 TAA replacement switch is visible, interactive and off by default");
-      check(visible.Contains(automatic) && visible.Contains(estimated)
-                && automatic.Max.x <= estimated.Min.x && runtime::PreferEstimatedMotion() == (scenario.language == 14),
-            "both automatic and estimated motion choices are visible in the production control");
+      check(runtime::Dx11NativeRoute() && runtime::D3D11OnlySession() && !feed.disabled
+                && runtime::kSetSceneFeed.Get() == 1.f && visible.Contains(feed.rect),
+            "Scene Feed is visible and enabled in the DX11 Quality menu");
+      check(!target.disabled && visible.Contains(target.rect)
+                && runtime::kSetDlssSrMode.Get() == (scenario.language == 14 ? 6.f : 0.f),
+            "The production SR target is visible for both follow-game and DLAA requests");
       regions["game_preset"] = {settings->InnerRect.Min.x, pipeline.Min.y, settings->InnerRect.Max.x, profiles.Max.y};
-      regions["scene_controls"] = {settings->InnerRect.Min.x, taa.rect.Min.y, settings->InnerRect.Max.x, estimated.Max.y};
+      regions["scene_controls"] = {settings->InnerRect.Min.x, (std::min)(target.rect.Min.y, feed.rect.Min.y),
+                                   settings->InnerRect.Max.x, (std::max)(target.rect.Max.y, feed.rect.Max.y)};
     }
     if (hans_advanced) {
       const auto label = std::ranges::find_if(rendered_text, [&](const auto& text) {

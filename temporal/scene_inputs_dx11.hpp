@@ -14,6 +14,8 @@
 #include <optional>
 
 #include <include/reshade.hpp>
+
+#include "../scene_feed.hpp"
 #if __has_include(<utils/hash.hpp>)
 #include <utils/hash.hpp>
 #else
@@ -115,7 +117,6 @@ inline void TagShader(ID3D11DeviceChild* native, const void* code, size_t size, 
   static std::atomic_uint64_t next_generation{1};
   shader.generation = next_generation.fetch_add(1, std::memory_order_relaxed);
   shader.size = static_cast<uint32_t>(size);
-  shader.crc32 = utils::hash::ComputeCRC32(static_cast<const uint8_t*>(code), size);
   // A stripped SM4/5 shader can report successful reflection and zero bound
   // resources. Its executable declarations still carry the register numbers.
   const auto word = [code](size_t offset) {
@@ -173,6 +174,11 @@ inline void TagShader(ID3D11DeviceChild* native, const void* code, size_t size, 
       }
       break;
     }
+  }
+  // D3D11 has no bytecode getter. Retain declarations and the identity
+  // needed by the UE4 matcher if discovery starts after shader creation.
+  if (scene_feed::Enabled() || (compute && shader.taa_srvs == 6 && shader.buffers == 3u)) {
+    shader.crc32 = utils::hash::ComputeCRC32(static_cast<const uint8_t*>(code), size);
   }
   native->SetPrivateData(SHADER_KEY, sizeof(shader), &shader);
 }

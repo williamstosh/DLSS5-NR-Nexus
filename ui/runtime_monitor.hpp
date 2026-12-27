@@ -106,7 +106,7 @@ struct MonitorInputs {
   std::optional<temporal_backend::PacingOwner> fg_pacing_owner;
   const MonitorHistory* history = nullptr;
   std::string gpu_notice;
-  std::string dlaa;
+  std::string super_resolution;
   std::string scene;
   std::string hotkey;
   std::string mode_hotkey;
@@ -509,11 +509,11 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
     if (state->detailed && inputs.output_rates.collector_error) {
       ImGui::TextDisabled("PresentMon: Win32 %u", inputs.output_rates.collector_error);
     }
-    if (!inputs.dlaa.empty()) {
+    if (!inputs.super_resolution.empty()) {
       if (contrast_text) {
-        DrawHudText((std::string(Tr("DLAA")) + ": " + inputs.dlaa).c_str(), true, true);
+        DrawHudText((std::string(Tr("DLSS SR")) + ": " + inputs.super_resolution).c_str(), true, true);
       } else {
-        field("DLAA", inputs.dlaa);
+        field("DLSS SR", inputs.super_resolution);
       }
     }
     if (state->detailed && !inputs.scene.empty()) {

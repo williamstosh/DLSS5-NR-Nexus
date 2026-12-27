@@ -277,8 +277,9 @@
             "The user's Balanced Slot has a personal edit, not the original recipe.");
       Check(adapter::Apply({.scope = presets::Scope::FULL,
                             .settings = {{"NRDLSSMFGMultiplier", 4u}, {"NRIndependentFGFrayxelHudProtection", 1u},
+                                         {"NRSceneFeed", false}, {"NRMotionEstimator", 0u}, {"NRAmdFlowRefinement", 1u},
                                          {"UiHudAnchor", 8}, {"UiHudOffsetX", 23.f}}}, true, false, &error),
-            "Keep explicitly changed frame-generation and monitor settings across the picture reset.");
+            "Change Scene Feed, motion estimation, frame generation and monitor settings before resetting the NR picture.");
       const auto before = profile::state;
       const auto running = config_values();
       // These page-level entry points can never overwrite stored profiles.
@@ -292,12 +293,14 @@
             "Max/custom returns to exact built-in Balanced single Pass 67%, with all inactive-pass settings reset.");
       Check(adapter::ReadSetting("NRDLSSMFGMultiplier") == 4u
                 && adapter::ReadSetting("NRIndependentFGFrayxelHudProtection") == 1u
-                && adapter::ReadSetting("UiHudOffsetX") == 23.f,
-            "Picture reset preserves the separate frame generation and monitor settings.");
+                && adapter::ReadSetting("NRSceneFeed") == false && adapter::ReadSetting("NRMotionEstimator") == 0u
+                && adapter::ReadSetting("NRAmdFlowRefinement") == 1u && adapter::ReadSetting("UiHudOffsetX") == 23.f,
+            "Picture reset preserves scene input, estimation, frame generation and monitor settings.");
       runtime::LoadConfiguration();
       Check(profile::Snapshot() == standard_balanced && adapter::ReadSetting("NRDLSSMFGMultiplier") == 4u
                 && adapter::ReadSetting("NRIndependentFGFrayxelHudProtection") == 1u
-                && adapter::ReadSetting("UiHudOffsetX") == 23.f && disk().selected.empty(),
+                && adapter::ReadSetting("NRSceneFeed") == false && adapter::ReadSetting("NRMotionEstimator") == 0u
+                && adapter::ReadSetting("NRAmdFlowRefinement") == 1u && adapter::ReadSetting("UiHudOffsetX") == 23.f && disk().selected.empty(),
             "Configuration reload preserves standard Balanced, other pages, and the detached saved selection.");
     }
   }
@@ -328,13 +331,16 @@
           "Quality reset preserves explicit HDR conversion.");
   }
   {
+    const auto saved_mode = adapter::ReadSetting("NRDLSSSRMode");
+    const auto saved_feed = adapter::ReadSetting("NRSceneFeed");
     const presets::Document legacy{.scope = presets::Scope::FULL, .settings = {{"NRDLSSSRQuality", 3u}}};
     Check(adapter::Apply(legacy, true, false, &error) && adapter::ReadSetting("NRDLSSSRQuality") == 3u
+              && adapter::ReadSetting("NRDLSSSRMode") == saved_mode
               && adapter::ReadSetting("NRDLSSSRUnifiedRatio") == false && adapter::ReadSetting("NRDLSSSRGlobalRatio") == 0u,
           "A legacy mode selects the editor without enabling a global ratio.");
     const presets::Document ratios{
         .scope = presets::Scope::FULL,
-        .settings = {{"NRUnifiedDLSSSR", true}, {"NRSceneTAA", true},
+        .settings = {{"NRUnifiedDLSSSR", true}, {"NRDLSSSRMode", 3u}, {"NRSceneFeed", false},
                      {"NRDLSSSRPreset", 11u}, {"NRDLSSSRQuality", 7u},
                      {"NRDLSSSRUnifiedRatio", true}, {"NRDLSSSRGlobalRatio", 6000u},
                      {"NRDLSSSRRatioPerformance", 5000u}, {"NRDLSSSRRatioBalanced", 0u},
@@ -344,16 +350,17 @@
                      {"NRVideoSRMode", 1u}, {"NRVideoSRQuality", 4u}, {"NRVideoSRVulkanInput", 50u},
                      {"NRVideoSRStrength", 0u}, {"NRVideoSRPassesBefore", 4u}}};
     Check(adapter::Apply(ratios, false, false, &error) && adapter::ReadSetting("NRDLSSSRQuality") == 3u
-              && adapter::ReadSetting("NRSceneTAA") == false
+              && adapter::ReadSetting("NRSceneFeed") == saved_feed && adapter::ReadSetting("NRDLSSSRMode") == saved_mode
               && adapter::ReadSetting("NRDLSSSRUnifiedRatio") == false && adapter::ReadSetting("NRVideoSRMode") == 0u
               && adapter::ReadSetting("NRVideoSRVulkanInput") == 100u,
           "A full import without compatibility settings keeps the game's SR configuration.");
     Check(adapter::Apply(ratios, true, false, &error), "Apply independent SR ratios and the explicit global switch.");
-    Check(full_defaults.settings.at("NRSceneTAA") == false && adapter::ReadSetting("NRSceneTAA") == true
+    Check(full_defaults.settings.at("NRSceneFeed") == true && full_defaults.settings.at("NRDLSSSRMode") == 0u
+              && full_defaults.settings.at("NRFrameGenerationInput") == 5u && !full_defaults.settings.contains("NRSceneTAA")
               && adapter::Apply({.scope = presets::Scope::FULL, .settings = {{"NRUnifiedDLSSSR", true}}},
                                 true, false, &error)
-              && adapter::ReadSetting("NRSceneTAA") == true,
-          "TAA replacement defaults off and an old Full document without the key preserves an explicit opt-in.");
+              && adapter::ReadSetting("NRSceneFeed") == false && adapter::ReadSetting("NRDLSSSRMode") == 3u,
+          "Defaults select automatic sources. Sparse Full imports preserve explicit Scene Feed and SR target choices.");
     {
       namespace sr = renodx::addons::dlss5::sr;
       auto individual = ratios;

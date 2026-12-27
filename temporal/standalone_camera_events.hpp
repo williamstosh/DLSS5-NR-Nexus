@@ -9,6 +9,7 @@
 #include <d3d12.h>
 #include <include/reshade.hpp>
 
+#include "../scene_feed.hpp"
 #include "standalone_camera_source.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_camera_source {
@@ -23,6 +24,10 @@ struct Dx11CpuEventCounts {
 inline DeviceQueue SourceIdentity(reshade::api::command_queue* queue) {
   if (queue == nullptr) return {};
   return {.device = queue->get_device()->get_native(), .queue = queue->get_native()};
+}
+
+inline bool SceneDepthArmed() noexcept {
+  return observer.DepthArmed() && scene_feed::Enabled();
 }
 
 namespace internal {
@@ -256,45 +261,45 @@ inline bool OnCopyBuffer(api::command_list* list, api::resource, uint64_t, api::
 }
 
 inline bool OnCopyResource(api::command_list* list, api::resource src, api::resource dest) noexcept {
-  if (observer.DepthArmed()) Observe([&] { observer.DepthOverwrite(ListKey(list), dest.handle); });
+  if (SceneDepthArmed()) Observe([&] { observer.DepthOverwrite(ListKey(list), dest.handle); });
   return OnCopyBuffer(list, src, 0, dest, 0, UINT64_MAX);
 }
 
 inline bool OnCopyTexture(api::command_list* list, api::resource, uint32_t, const api::subresource_box*,
                           api::resource dest, uint32_t, const api::subresource_box*, api::filter_mode) noexcept {
-  if (observer.DepthArmed()) Observe([&] { observer.DepthOverwrite(ListKey(list), dest.handle); });
+  if (SceneDepthArmed()) Observe([&] { observer.DepthOverwrite(ListKey(list), dest.handle); });
   return false;
 }
 
 inline bool OnBufferToTexture(api::command_list* list, api::resource, uint64_t, uint32_t, uint32_t,
                               api::resource dest, uint32_t, const api::subresource_box*) noexcept {
-  if (observer.DepthArmed()) Observe([&] { observer.DepthOverwrite(ListKey(list), dest.handle); });
+  if (SceneDepthArmed()) Observe([&] { observer.DepthOverwrite(ListKey(list), dest.handle); });
   return false;
 }
 
 inline bool OnResolveTexture(api::command_list* list, api::resource, uint32_t, const api::subresource_box*,
                              api::resource dest, uint32_t, uint32_t, uint32_t, uint32_t, api::format) noexcept {
-  if (observer.DepthArmed()) Observe([&] { observer.DepthOverwrite(ListKey(list), dest.handle); });
+  if (SceneDepthArmed()) Observe([&] { observer.DepthOverwrite(ListKey(list), dest.handle); });
   return false;
 }
 
 inline bool OnDepthClear(api::command_list* list, api::resource_view view, const float*, const uint8_t*,
                          uint32_t, const api::rect*) noexcept {
-  if (observer.DepthArmed()) Observe([&] {
+  if (SceneDepthArmed()) Observe([&] {
     observer.DepthClearView(ListKey(list), list->get_device()->get_resource_from_view(view).handle, view.handle);
   });
   return false;
 }
 
 inline bool OnColorClear(api::command_list* list, api::resource_view view, const float*, uint32_t, const api::rect*) noexcept {
-  if (observer.DepthArmed()) Observe([&] {
+  if (SceneDepthArmed()) Observe([&] {
     observer.DepthOverwrite(ListKey(list), list->get_device()->get_resource_from_view(view).handle);
   });
   return false;
 }
 
 inline void OnScissors(api::command_list* list, uint32_t first, uint32_t count, const api::rect* rects) noexcept {
-  if (!observer.DepthArmed()) return;
+  if (!SceneDepthArmed()) return;
   Observe([&] {
     const bool full = first == 0 && count == 1 && rects && rects->left == 0 && rects->top == 0;
     observer.DepthScissor(ListKey(list), full ? rects->right : 0, full ? rects->bottom : 0);
@@ -337,6 +342,8 @@ inline std::optional<bool> DepthWriteDirection(std::span<const api::pipeline_sub
   }
 }
 
+// D3D12 exposes the immutable depth comparison only at PSO creation.
+// Keep this tag even if discovery starts after the game has loaded.
 inline void OnInitDepthPipeline(api::device* device, api::pipeline_layout, uint32_t count,
                                 const api::pipeline_subobject* parts, api::pipeline pipeline) noexcept {
   if (device->get_api() != api::device_api::d3d12 || !pipeline.handle || !parts) return;
@@ -350,7 +357,7 @@ inline void OnInitDepthPipeline(api::device* device, api::pipeline_layout, uint3
 }
 
 inline void OnBindDepthPipeline(api::command_list* list, api::pipeline_stage stages, api::pipeline pipeline) noexcept {
-  if (!observer.DepthArmed() || list->get_device()->get_api() != api::device_api::d3d12) return;
+  if (!SceneDepthArmed() || list->get_device()->get_api() != api::device_api::d3d12) return;
   Observe([&] {
     std::optional<bool> reversed;
     if (pipeline.handle && (stages & api::pipeline_stage::depth_stencil) != api::pipeline_stage{}) {
@@ -396,7 +403,7 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
     const uint64_t resource = (depth.handle == 0 ? 0 : device->get_resource_from_view(depth).handle);
     uint64_t watched = 0;
     const auto cached = observer.DepthBinding(id, depth.handle, &watched);
-    if (watched && observer.DepthArmed()) {
+    if (watched && SceneDepthArmed()) {
       const auto color = (count == 1 && colors && colors->handle ? device->get_resource_from_view(*colors).handle : 0);
       uint32_t width = 0, height = 0;
       uint64_t allocation = 0;
@@ -423,7 +430,7 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
 
 inline void OnBeginRenderPass(api::command_list* list, uint32_t, const api::render_pass_render_target_desc*,
                               const api::render_pass_depth_stencil_desc* depth) noexcept {
-  if (observer.DepthArmed()) Observe([&] { observer.InvalidateDepthRecording(list->get_native()); });
+  if (SceneDepthArmed()) Observe([&] { observer.InvalidateDepthRecording(list->get_native()); });
   OnRenderTargets(list, 0, nullptr, depth != nullptr ? depth->view : api::resource_view{});
 }
 
@@ -599,11 +606,11 @@ inline Dx11CpuEventCounts ReadDx11CpuEventCounts() noexcept {
 }
 
 inline void InvalidateDepthRecording(ID3D12GraphicsCommandList* list) noexcept {
-  if (observer.DepthArmed()) internal::Observe([&] { observer.InvalidateDepthRecording(reinterpret_cast<uintptr_t>(list)); });
+  if (SceneDepthArmed()) internal::Observe([&] { observer.InvalidateDepthRecording(reinterpret_cast<uintptr_t>(list)); });
 }
 
 inline void NativeDepthOverwrite(ID3D12GraphicsCommandList* list, ID3D12Resource* destination) noexcept {
-  if (!observer.DepthArmed()) return;
+  if (!SceneDepthArmed()) return;
   internal::Observe([&] { observer.NativeDepthOverwrite(reinterpret_cast<uintptr_t>(list), reinterpret_cast<uintptr_t>(destination)); });
 }
 
@@ -611,7 +618,7 @@ inline void NativeDepthOverwrite(ID3D12GraphicsCommandList* list, ID3D12Resource
 // cancellable copy events remain useful for rejecting unrelated overwrites.
 inline void NativeDepthCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* source, ID3D12Resource* destination,
                             bool unpredicated, const D3D12_BOX* box = nullptr) noexcept {
-  if (!observer.DepthArmed()) return;
+  if (!SceneDepthArmed()) return;
   if (!unpredicated || !source || !destination || source == destination) return NativeDepthOverwrite(list, destination);
   internal::Observe([&] {
     const auto query = observer.BeginDepthCopy(reinterpret_cast<uintptr_t>(list), reinterpret_cast<uintptr_t>(source),
@@ -631,7 +638,7 @@ inline void NativeDepthCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* sou
 inline void NativeDepthCopyRegion(ID3D12GraphicsCommandList* list, const D3D12_TEXTURE_COPY_LOCATION* source,
                                   const D3D12_TEXTURE_COPY_LOCATION* destination, UINT x, UINT y, UINT z,
                                   const D3D12_BOX* box, bool unpredicated) noexcept {
-  if (!observer.DepthArmed()) return;
+  if (!SceneDepthArmed()) return;
   if (!internal::BaseColorRegion(source, destination, x, y, z)) {
     return NativeDepthOverwrite(list, destination ? destination->pResource : nullptr);
   }
@@ -639,19 +646,19 @@ inline void NativeDepthCopyRegion(ID3D12GraphicsCommandList* list, const D3D12_T
 }
 
 inline void NativeDepthBarriers(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers) noexcept {
-  if (!observer.DepthArmed() || count == 0) return;
+  if (!SceneDepthArmed() || count == 0) return;
   if (!barriers) return InvalidateDepthRecording(list);
   internal::Observe([&] { observer.DepthBarriers(reinterpret_cast<uintptr_t>(list), {barriers, count}); });
 }
 
 inline void NativeDepthDraw(ID3D12GraphicsCommandList* list, UINT count, UINT instances, bool unpredicated) noexcept {
-  if (!observer.DepthArmed() || !count || !instances) return;
+  if (!SceneDepthArmed() || !count || !instances) return;
   internal::Observe([&] { observer.DepthDraw(reinterpret_cast<uintptr_t>(list), unpredicated); });
 }
 
 inline void NativeDepthClear(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE dsv,
                              D3D12_CLEAR_FLAGS flags, float depth, UINT rect_count) noexcept {
-  if (!observer.DepthArmed()) return;
+  if (!SceneDepthArmed()) return;
   internal::Observe([&] {
     std::optional<bool> reversed;
     if (flags == D3D12_CLEAR_FLAG_DEPTH && !rect_count && (depth == 0.f || depth == 1.f)) reversed = depth == 0.f;
@@ -661,7 +668,7 @@ inline void NativeDepthClear(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPT
 
 inline std::optional<DepthSource> CloseDepth(ID3D12GraphicsCommandList* list) noexcept {
   std::optional<DepthSource> result;
-  if (observer.DepthArmed()) internal::Observe([&] { result = observer.CloseDepth(reinterpret_cast<uintptr_t>(list)); });
+  if (SceneDepthArmed()) internal::Observe([&] { result = observer.CloseDepth(reinterpret_cast<uintptr_t>(list)); });
   return result;
 }
 

@@ -1038,6 +1038,8 @@ inline void RecordServiceStats(uintptr_t context_value, uint32_t process_calls,
   context->interval_nr_composed_frames.fetch_add(composed, std::memory_order_relaxed);
 }
 
+inline std::atomic_uint64_t ownership_revision{0};
+
 inline void RefreshOwnership() {
   bool active = false;
   {
@@ -1047,6 +1049,7 @@ inline void RefreshOwnership() {
     }
   }
   owns_stream.store(active, std::memory_order_release);
+  ownership_revision.fetch_add(1, std::memory_order_release);
 }
 
 inline uintptr_t Identity(IUnknown* object) {
@@ -1162,6 +1165,7 @@ inline uint64_t InvalidateBridgeOff(void* handle, const char* reason, ReceiverOp
         context.observed_receiver_lifetime.reset();
       }
     }
+    ownership_revision.fetch_add(1, std::memory_order_release);
     return context.bridge_declaration;
   }
   return 0;
@@ -1173,6 +1177,7 @@ inline void FinishReceiverChange(void* handle, uint64_t declaration) {
   if (const auto it = state.contexts.find(handle); it != state.contexts.end()
       && it->second->receiver_lifecycle == declaration) {
     it->second->receiver_changing = false;
+    ownership_revision.fetch_add(1, std::memory_order_release);
   }
 }
 
@@ -3892,6 +3897,7 @@ struct SdkHooks {
     if (!stopped.load()) PinRuntimeCallback();
     std::shared_ptr<Context> attempt;
     input::Lease ticket;
+    const uint32_t requested_enabled = enabled;
     const bool intended = enabled != 0;
     uint64_t declaration = 0;
     uint64_t epoch = 0;
@@ -3925,11 +3931,16 @@ struct SdkHooks {
         initial_link_generation = attempt->bridge_link_generation;
 #endif
         overlapping_enable = ++attempt->bridge_enable_inflight > 1;
+        ownership_revision.fetch_add(1, std::memory_order_release);
         const auto window = attempt->game_input_window ? attempt->game_input_window : attempt->observed_receiver_window;
-        if (window && game_input.load() && !attempt->opti_init_origin && !attempt->bridge_application_device11
+        const bool automatic = input::route.Automatic();
+        if ((!automatic || !overlapping_enable) && window && game_input.load()
+            && !attempt->opti_init_origin && !attempt->bridge_application_device11
             && !attempt->bridge_proxy_device11 && !attempt->receiver_changing) {
+          const auto native_output = (attempt->application_swapchain_identity != 0
+              ? attempt->application_swapchain_identity : proxy);
           ticket = input::route.Begin(input::Source::XESS_FG, reinterpret_cast<uintptr_t>(handle),
-                                      reinterpret_cast<uintptr_t>(window));
+                                      reinterpret_cast<uintptr_t>(window), automatic ? native_output : 0);
           if (ticket) enabled = 0;
         }
         if (overlapping_enable) {
@@ -3979,7 +3990,14 @@ struct SdkHooks {
           .enabled_request = enabled});
     }
 #endif
-    const auto status = reinterpret_cast<int32_t (*)(void*, uint32_t)>(modules[Index].real[6])(handle, enabled);
+    const auto original = reinterpret_cast<int32_t (*)(void*, uint32_t)>(modules[Index].real[6]);
+    auto status = original(handle, enabled);
+    if (status != 0 && ticket && input::route.Automatic()) {
+      input::route.Complete(ticket, intended, false);
+      ticket = {};
+      enabled = requested_enabled;
+      status = original(handle, enabled);
+    }
     const auto sdk_return_ns = output_framerate::NowNs();
     const bool service_requested = Requested();
     PresentHandoff transition;
@@ -3992,6 +4010,8 @@ struct SdkHooks {
       std::unique_lock lock(state.mutex);
       if (attempt != nullptr && attempt->bridge_enable_inflight != 0) {
         --attempt->bridge_enable_inflight;
+        // A failed SetEnabled also ends the temporary ownership ambiguity.
+        if (status != 0) ownership_revision.fetch_add(1, std::memory_order_release);
       }
       const auto it = state.contexts.find(handle);
       const bool same_context = it != state.contexts.end() && it->second == attempt;
@@ -5254,6 +5274,10 @@ inline bool WithHostWritePermission(const output_framerate::OutputIdentity& outp
 }
 
 // Public SDK enable state, independent of whether NR requested ownership.
+inline uint64_t OwnershipRevision() noexcept {
+  return internal::ownership_revision.load(std::memory_order_acquire);
+}
+
 inline bool Enabled() noexcept {
   return internal::owns_stream.load(std::memory_order_acquire);
 }
@@ -5287,6 +5311,7 @@ struct StatusSnapshot {
   bool recording = false;
   bool continuing_submission = false;
   std::optional<bool> single_color_preference;
+  std::optional<uintptr_t> game_context;
   bool operator==(const StatusSnapshot&) const = default;
 
   Result DisplayOutcome() const {
@@ -5296,8 +5321,12 @@ struct StatusSnapshot {
 
 // No value means this observation has no XeFG owner. A snapshot without an
 // outcome is not a refused frame, and never borrows another owner's result.
-inline std::optional<StatusSnapshot> ReadStatus(const output_framerate::OutputIdentity& output, bool ambiguous = false) {
-  if (!internal::Requested()) return std::nullopt;
+inline std::optional<StatusSnapshot> ReadStatus(const output_framerate::OutputIdentity& output, bool ambiguous = false,
+                                               bool observe_game = false) {
+  // An automatic input query only observes the game's SDK receiver. It can
+  // precede any NR request and must never opt in to the NR service.
+  if (!internal::Requested() && !(observe_game && input::route.Automatic()
+                                 && !internal::stopped.load(std::memory_order_acquire))) return std::nullopt;
   // Vulkan and private DXGI presenters may have no ReShade output mapping.
   // That is only an unresolved external XeFG frame when a public SDK proxy
   // actually owns a stream; otherwise keep the source's own NR verdict.
@@ -5314,6 +5343,12 @@ inline std::optional<StatusSnapshot> ReadStatus(const output_framerate::OutputId
       return StatusSnapshot{};
     }
     const auto& status = context->status;
+    std::optional<uintptr_t> game_context;
+    if (!context->opti_init_origin && !context->bridge_application_device11 && !context->bridge_proxy_device11
+        && context->bridge_context_ready && context->bridge_proxy_ready
+        && context->bridge_enable_inflight == 0 && !context->bridge_enable_ambiguous && !context->receiver_changing) {
+      game_context = reinterpret_cast<uintptr_t>(handle);
+    }
     const bool recording = status.pending_call != 0;
     return StatusSnapshot{
         .output = output,
@@ -5325,6 +5360,7 @@ inline std::optional<StatusSnapshot> ReadStatus(const output_framerate::OutputId
                                            : status.outcome.has_value() && Submitted(*status.outcome)),
         .single_color_preference = (context->init.ui_mode == internal::kUiModeAuto
             ? std::optional(context->omit_optional_hudless) : std::nullopt),
+        .game_context = game_context,
     };
   }
   return std::nullopt;

@@ -86,6 +86,7 @@ void CheckMetadata(const Fixture& fixture) {
   Check(fields.frame.sequence == pass.frame.sequence && fields.frame.epoch == pass.frame.epoch
             && fields.pass_index == pass.index && fields.width == pass.frame.width && fields.height == pass.frame.height
             && fields.output_id == pass.outputs[0].id && fields.history_id == pass.inputs[5].id
+            && fields.depth_id == pass.inputs[2].id
             && fields.color_id == pass.inputs[1].id, "frame and surface identity");
   Check(std::abs(fields.jitter_x - 0.25f) < 1e-6f && std::abs(fields.jitter_y + 0.5f) < 1e-6f
             && fields.view_to_clip[8] == 0 && fields.view_to_clip[9] == 0

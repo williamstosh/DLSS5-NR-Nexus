@@ -1911,9 +1911,15 @@ int main(int argc, char** argv) {
           Check(run_source() == S_OK && rate::MatchPresentOutput(SOURCE_OWNER, buffers[1]) == view,
               "input selection alone cannot replace the SDK view");
           receipt_sdk_status = -19;
+          static uint64_t inflight_revision = 0;
+          const auto before_revision = xefg::OwnershipRevision();
+          receipt_during_sdk = +[] { inflight_revision = xefg::OwnershipRevision(); };
           Check(Hooks::Enable(context_handle, 1) == -19 && !input::route.Current()
                     && rate::MatchPresentOutput(SOURCE_OWNER, buffers[1]) == view,
               "rejected yield leaves the SDK attribution in place");
+          receipt_during_sdk = nullptr;
+          Check(inflight_revision != before_revision && xefg::OwnershipRevision() != inflight_revision,
+                "a failed Enable retires an in-flight automatic input observation");
           receipt_sdk_status = 0;
           const auto yield_input = [&] {
             Check(Hooks::Enable(context_handle, 1) == 0 && !context->enabled

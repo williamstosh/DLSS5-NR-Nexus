@@ -19,6 +19,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 namespace sr = renodx::addons::dlss5::sr;
 namespace scene = sr::scene_dx11;
+namespace discovery_gate = renodx::addons::dlss5::scene_feed;
 namespace rate = renodx::addons::dlss5::output_framerate;
 namespace engine = renodx::addons::dlss5::scene_feed::engine;
 
@@ -29,6 +30,7 @@ uintptr_t active = 0;
 unsigned calls = 0, retires = 0;
 uint32_t render_width = 32, render_height = 24;
 bool reset = false, private_request = false, interrupt = false, unbind_exposure = false;
+bool toggle_during_evaluate = false;
 bool upstream_during_evaluate = false;
 bool fg_during_evaluate = false;
 
@@ -159,6 +161,10 @@ sr::DispatchResult Evaluate(const sr::FrameDx11& frame) noexcept {
     frame.immediate->CSSetShaderResources(0, 1, &empty);
   }
   if (interrupt) scene::Reset();
+  if (toggle_during_evaluate) {
+    discovery_gate::SetEnabled(false);
+    discovery_gate::SetEnabled(true);
+  }
   if (upstream_during_evaluate) scene::ObserveUpstream(frame.immediate, sr::Source::NATIVE, nullptr);
   if (fg_during_evaluate) rate::ObserveNativeOptions(9, 1, 1, 2);
   return next_result;
@@ -287,12 +293,16 @@ void CheckDisplayProof(ID3D11DeviceContext* context) {
     if (n == 3) ++proof.output_id;
     const auto status = scene::QualifyDisplay(context, frame.sequence, frame.epoch, {}, proof);
     if (n == 3) {
-      Check(status == Status::UNAVAILABLE, "same-frame display switch must discard inferred guides");
+      Check(status == Status::UNAVAILABLE && !scene::TemporalActivity(context, frame.sequence, frame.epoch, {}),
+            "same-frame display switch must discard inferred guides and cannot claim the temporal pass");
       continue;
     }
     bool continuous = false;
     Check(status == Status::READY && scene::Read(context, frame.sequence, frame.epoch, nullptr, &continuous)
           && continuous == (n == 2 || n == 5), "display rejection must reseed adjacent history");
+    Check(scene::TemporalActivity(context, frame.sequence, frame.epoch, {})
+          && !scene::TemporalActivity(context, frame.sequence + 1, frame.epoch, {}),
+          "verified game TAA blocks Present SR only for the matching application frame");
   }
   scene::Reset();
   source = {};
@@ -650,6 +660,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
   Check(calls == 27 && reset, "unrelated output, context and own SDK calls cannot block");
   scoped_present();
   scene::ObserveUpstream(immediate.Get(), sr::Source::NATIVE, resources.inputs[0].Get());
+  Check(scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, output)
+        && !scene::TemporalActivity(other.Get(), pass.frame.sequence, pass.frame.epoch, output)
+        && !scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}),
+        "SDK activity belongs to the current output and immediate context");
   observe(false);
   Check(read() && !delivered && continuous && calls == 27, "native SR wins, missing guides still decoded");
   scoped_present();
@@ -706,6 +720,32 @@ void main(uint3 tid : SV_DispatchThreadID) {
   scene::Reset();
   rate::DestroyPresentOutput(1);
   rate::DestroyPresentOutput(2);
+
+  {
+    const auto start = calls;
+    discovery_gate::SetEnabled(false);
+    advance();
+    observe(false);
+    Check(!read() && calls == start, "disabled discovery leaves the game's temporal pass untouched");
+    discovery_gate::SetEnabled(true);
+    advance();
+    observe(false);
+    Check(read() && !continuous && scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}),
+          "known game TAA is active while history is still warming");
+    advance();
+    toggle_during_evaluate = true;
+    observe(false);
+    toggle_during_evaluate = false;
+    Check(!read() && calls == start + 1 && !scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}),
+          "rapid toggle invalidates a private edit before write-back");
+    advance();
+    observe(false);
+    Check(read() && !continuous && calls == start + 1, "a new discovery generation must seed its own history");
+    advance();
+    observe(true);
+    Check(read() && delivered && reset && calls == start + 2, "takeover resumes only after adjacent fresh frames");
+    scene::Reset();
+  }
 
   // An unlisted shader needs both a proven temporal pass and a compatible
   // engine. Exercise both UE4 history slots through the production scheduler.
@@ -835,6 +875,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
     for (auto i : {30, 126}) std::memcpy(resources.view.data() + 16 * i, &conflicting, sizeof(conflicting));
     fixture.Bind();
     Check(scene::OnPass(immediate.Get(), pass, resources), "conditional game writer was not submitted");
+    Check(scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}),
+          "a pending GPU writer blocks a second SR edit without claiming delivery");
     immediate->CopyResource(readback.Get(), resources.outputs[0].Get());
     D3D11_MAPPED_SUBRESOURCE mapped{};
     Check(SUCCEEDED(immediate->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "finish original packed TAA");

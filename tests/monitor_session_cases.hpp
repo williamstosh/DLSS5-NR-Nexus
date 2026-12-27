@@ -167,6 +167,63 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
   const auto configuration = r::configuration_generation.load();
   const auto* key = reinterpret_cast<const void*>(output_a.swapchain);
   const addon::fg::xefg::OrdinaryPresentAttempt attempt{output_a.swapchain, 71};
+  {
+    namespace feed = addon::scene_feed;
+    const bool saved_feed = feed::Enabled();
+    feed::SetEnabled(true);
+    auto stream = std::make_unique<r::PresentStream>();
+    stream->application_output = output_a;
+    stream->application_time_ns = 44;
+    stream->present_sr = r::PresentSrChoice::GAME_TEMPORAL;
+    feed::Snapshot sample;
+    sample.frame.output = output_a;
+    sample.frame.source.sequence = 9;
+    sample.observed_ns = 44;
+    sample.epoch = output_a.generation;
+    sample.plan.demand.sr = true;
+    sample.UpdateReaders(sample.plan.demand, 8);
+    const auto sr_index = static_cast<size_t>(feed::Consumer::SR);
+    const auto taa_index = static_cast<size_t>(feed::Consumer::GAME_TAA);
+    sample.bases[8 % sample.bases.size()] = {8, 43, 1920, 1080};
+    sample.bases[9 % sample.bases.size()] = {9, 44, 1920, 1080};
+    const auto current = [&] { return r::DescribeSrOutput(sample, 44, stream.get(), nullptr); };
+    check(!current().in_game_write, "temporal activity alone cannot confirm an in-game replacement");
+    sample.consumers[sr_index] = {8, 1, feed::Source::RECONSTRUCTED, feed::Source::DISCOVERED};
+    sample.sr_size = {1280, 720, 1920, 1080};
+    check(current().in_game_write && std::string_view(current().path) == "In-game DLSS SR"
+              && current().FormatLine().find("1280x720 -> 1920x1080") != std::string::npos,
+          "the current path uses the delayed conditional writer's own dimensions");
+    sample.sr_size = {1920, 1080, 1920, 1080};
+    check(current().in_game_write && std::string_view(current().path) == "In-game DLAA",
+          "a confirmed native-size in-game writer is DLAA");
+    sample.frame.output = output_b;
+    check(!current().in_game_write, "the other output cannot reuse a successful SR call");
+    sample.frame.output = output_a;
+    sample.consumers[taa_index] = {9, 1};
+    check(!current().in_game_write && std::string_view(current().path) == "Using game TAA",
+          "a newer game fallback supersedes SDK success");
+    feed::SetEnabled(false);
+    check(std::string_view(current().path) != "Using game TAA", "disabling discovery retires takeover diagnostics");
+    feed::SetEnabled(true);
+    check(!current().in_game_write, "an old discovery generation does not resume on enable");
+    stream->present_sr = r::PresentSrChoice::DLAA;
+    stream->dlaa.accepted_ns = 43;
+    stream->dlaa.written = true;
+    sample.plan.demand.sr_requires_flow = true;
+    check(!current().size.Valid(), "a pending Present write cannot report a delivered size");
+    stream->dlaa.accepted = true;
+    check(std::string_view(current().path) == "Present DLAA" && current().size.NativeSize(),
+          "an accepted Present is distinct from replacement inside the game");
+    stream->dlaa.accepted = false;
+    stream->present_sr_activity.observation = {.owner = output_a, .configuration = configuration,
+        .returned_ns = 42, .size = {960, 540, 1920, 1080}, .source = addon::sr::Source::FFX, .exact_output = true};
+    stream->present_sr = r::PresentSrChoice::GAME_SR;
+    check(std::string_view(current().path) == "FSR -> DLSS SR" && current().size.render_width == 960,
+          "the confirmed replacement retains the actual source and input size");
+    stream->present_sr_activity.observation.exact_output = false;
+    check(!current().size.Valid(), "a conservative duplicate veto cannot certify a specific output");
+    feed::SetEnabled(saved_feed);
+  }
   r::present_streams.try_emplace(key);
   r::ordinary_present_attempts[key] = {.attempt = attempt,
       .monitor_configuration = configuration, .output = output_a, .pre_effects_full_color = true};
@@ -1536,7 +1593,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
     const auto saved_cadence = std::make_unique<r::MonitorCadence>(r::monitor_cadence);
     const auto saved_snapshot = std::make_unique<r::MonitorSnapshot>(r::monitor_snapshot);
     const auto saved_fg = r::independent_fg_enabled.exchange(1);
-    const auto saved_guides = r::temporal_guide_estimation_enabled.exchange(true);
+    check(r::TemporalGuideEstimationEnabled(), "Automatic guide estimation is available to the pacing fixture");
     const auto key = reinterpret_cast<const void*>(output_a.swapchain);
     {
       const addon::RuntimeLock lock(r::runtime_mutex);
@@ -1571,7 +1628,6 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
       r::present_streams.erase(key);
     }
     r::independent_fg_enabled.store(saved_fg);
-    r::temporal_guide_estimation_enabled.store(saved_guides);
     r::monitor_cadence = std::move(*saved_cadence);
     r::monitor_snapshot = std::move(*saved_snapshot);
     check(active_owner == backend::PacingOwner::NVIDIA_DRIVER && !other_owner

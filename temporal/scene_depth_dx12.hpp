@@ -13,6 +13,7 @@
 #include <mutex>
 #include <utility>
 
+#include "../scene_feed.hpp"
 #include "../submission_tracker.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/frame_snapshot.h"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
@@ -203,8 +204,12 @@ struct DepthRead {
 
   explicit operator bool() const noexcept { return packet && recording; }
 
+  bool Current() const noexcept {
+    return packet && packet->scene_depth && scene_feed::Enabled() && packet->scene_generation == scene_feed::Generation();
+  }
+
   bool HasSceneContent() const {
-    if (!packet || !recording || !packet->depth_samples || !packet->depth
+    if (!Current() || !recording || !packet->depth_samples || !packet->depth
         || !packet->forwarded_with_receipt.load(std::memory_order_acquire)) return false;
     const auto receipt = submission::NativeRecordingReceipt(*recording, packet.get());
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -228,7 +233,7 @@ struct DepthRead {
   // The current camera/output owner has already matched the frame, geometry
   // and depth convention. This receipt establishes only the ordered GPU copy.
   ID3D12Resource* Resolve(ID3D12CommandQueue* queue, ID3D12Resource* source, uint64_t configuration) const {
-    if (!packet || !recording || !packet->scene_depth || !packet->HasCurrentFrontend()
+    if (!Current() || !recording || !packet->HasCurrentFrontend()
         || packet->configuration != configuration || packet->recording != std::pair{recording->list, recording->generation}
         || !packet->forwarded_with_receipt.load(std::memory_order_acquire)
         || packet->present_queue.Get() != queue || packet->producer_queue.Get() != queue
@@ -246,12 +251,14 @@ struct DepthRead {
 inline DepthRead RegisterDepthRead(ID3D12GraphicsCommandList* producer, ID3D12CommandQueue* queue,
                                    const std::shared_ptr<native_guide_queue::GuideFrontend>& frontend,
                                    ID3D12Resource* source, D3D12_RESOURCE_STATES state,
-                                   uint64_t serial, uint64_t configuration, DepthPool& pool) {
+                                   uint64_t serial, uint64_t configuration, DepthPool& pool,
+                                   uint64_t scene_generation = scene_feed::Generation()) {
   using Microsoft::WRL::ComPtr;
   using renodx::utils::directx::NativeFromReShadeProxy;
   using renodx::utils::directx::NativeIdentity;
   using renodx::utils::directx::SameNativeObject;
-  if (!producer || !queue || !source || !frontend || !frontend->frontend || !frontend->generation || !serial
+  if (!scene_feed::Enabled() || scene_generation != scene_feed::Generation()
+      || !producer || !queue || !source || !frontend || !frontend->frontend || !frontend->generation || !serial
       || !frontend->current.load(std::memory_order_acquire) || !DepthReadState(state)
       || producer->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
     return {};
@@ -278,6 +285,7 @@ inline DepthRead RegisterDepthRead(ID3D12GraphicsCommandList* producer, ID3D12Co
 
   auto packet = std::make_shared<native_guide_queue::GuideReadPacket>();
   packet->scene_depth = true;
+  packet->scene_generation = scene_generation;
   packet->present_queue = queue;
   packet->device = NativeIdentity(native);
   packet->producer = producer;

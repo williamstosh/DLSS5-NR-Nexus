@@ -31,6 +31,98 @@ struct ExternalList {
   std::shared_ptr<submission::RecordingStatus> recording;
 };
 
+inline void CheckAutomaticGameInput(const rate::OutputIdentity& receiver, const rate::OutputIdentity& other,
+                                    const std::shared_ptr<adapter::Context>& context) {
+  namespace input = addon::fg::input;
+  using enum input::Source;
+  const auto now = rate::NowNs();
+  const auto read = [&](const rate::OutputIdentity& output) {
+    return native::native_fg_input::ReadAutomaticGameInput(output, now);
+  };
+  const auto blocked = [&](const rate::OutputIdentity& output) {
+    const auto result = read(output);
+    return result.competing && !result.source;
+  };
+  const auto application = rate::FindPresentColorOwnerForRoute(receiver);
+  Check(application && !rate::IsCurrentOutput(application) && receiver.view && other && !other.view,
+        "Auto uses a physical application, its proxy and a second independent swapchain");
+  const auto probe = [&](const rate::OutputIdentity& owner, const rate::OutputIdentity& output) {
+    return native::ProbeGameInput(reinterpret_cast<reshade::api::swapchain*>(owner.swapchain), output, now);
+  };
+  const auto physical = rate::NativeSwapchain(application);
+  const auto chain = rate::NativeSwapchain(other);
+  const auto previous_request = input::route.Requested();
+  input::route.Configure(input::Request::AUTO);
+  const auto previous_policy = adapter::requested.exchange(+[]() noexcept { return false; });
+  Check(!xefg::ReadStatus(receiver) && read(receiver).source == XESS_FG && read(application).source == XESS_FG
+            && !read(other).source && !read(other).competing && !input::route.AutomaticAdmitted(),
+        "Auto observes the game's exact XeFG owner without requesting NR, a handoff or a second writer");
+  Check(input::route.AdoptAutomatic({.source = XESS_FG, .frontend = physical, .window = 1,
+                                    .native_output = physical, .game_owned = true})
+            && probe(application, receiver).observed.source == XESS_FG
+            && input::route.Adopted(physical) == XESS_FG && input::route.Adopted(chain) == NEXUS
+            && input::route.FactorySource() == NEXUS && input::route.ForFrontend(chain) == NEXUS
+            && !probe(other, other).BlocksPrepare(now) && !input::route.Current(),
+        "a game-owned XeFG view leaves the independent writer and factory on the other output untouched");
+  input::route.Detach(physical);
+  context->receiver_changing = true;
+  Check(blocked(receiver), "an unresolved game receiver still excludes an independent writer");
+  context->receiver_changing = false;
+  const auto alternate = rate::RegisterXeFGOutput(receiver.swapchain, receiver.device, 0xA871,
+                                                   rate::NativeSwapchain(application));
+  Check(blocked(application) && blocked(receiver), "two receivers cannot claim the application");
+  rate::ReleaseXeFGOutput(alternate);
+  Check(blocked(alternate), "a retired receiver cannot resolve through the surviving one");
+  constexpr uint32_t viewport = 0xA872;
+  rate::BindNativeOutput(application, viewport);
+  rate::ObserveNativeOptions(viewport, 1, 1, 2);
+  Check(blocked(receiver), "a native Streamline binding overlapping XeFG blocks both");
+  rate::ReleaseNativeViewport(viewport);
+  rate::BindNativeOutput(other, viewport);
+  Check(blocked(other), "a new viewport without confirmed options excludes independent startup");
+  rate::ObserveNativeOptions(viewport, 1, 1, 2);
+  Check(read(other).source == DLSS_G && read(receiver).source == XESS_FG, "native game protocols stay on their outputs");
+  Check(input::route.AdoptAutomatic({.source = DLSS_G, .frontend = chain, .window = 2,
+                                    .native_output = chain, .game_owned = true})
+            && probe(other, other).BlocksPrepare(now), "a live game viewport blocks independent submission");
+  rate::ObserveNativeOptions(viewport, 1, 0, 1);
+  Check(input::route.Adopted(chain) == DLSS_G && !probe(other, other).BlocksPrepare(now),
+        "an explicit native Off releases the writer without changing the locked protocol");
+  input::route.Detach(chain);
+  rate::ObserveNativeOptions(viewport, 1, 1, 2);
+  for (bool legacy : {false, true}) {
+    input::route.Configure(NEXUS);
+    const auto before_configure = probe(other, other);
+    const auto epoch = rate::ObserveNativeFsrConfiguration(0xA873, 0xA874, chain, true, legacy, 7);
+    Check(epoch && before_configure.BlocksPrepare(now) && probe(other, other).observed.competing
+              && !probe(application, receiver).observed.competing,
+          "manual Nexus also yields to later FSR configuration on this output alone");
+    input::route.Configure(input::Request::AUTO);
+    Check(blocked(other), "configured FSR competes with a live Streamline binding");
+    rate::ObserveNativeOptions(viewport, 1, 0, 1);
+    Check(blocked(other), "configured FSR owns startup before its first Generate");
+    const auto pending = std::make_shared<submission::PassiveNativeForward>();
+    rate::ObserveNativeFsrGenerate(epoch, 1, now, pending);
+    Check(blocked(other) && pending->Reserve(), "FSR Generate without a queue forward cannot select an owner");
+    pending->Complete(true);
+    Check(read(other).source == (legacy ? FSR_30_FG : FSR_FG)
+              && native::native_fg_input::ReadAutomaticGameInput(other, now + rate::PresenterCadence::STALE_NS + 1).competing,
+          "only a fresh FSR submission confirms its own protocol");
+    const auto source = legacy ? FSR_30_FG : FSR_FG;
+    Check(input::route.AdoptAutomatic({.source = source, .frontend = chain, .window = 2,
+                                      .native_output = chain, .game_owned = true})
+              && probe(other, other).BlocksPrepare(now), "a confirmed game FSR stream retains its own output");
+    rate::ObserveNativeFsrConfiguration(0xA873, 0xA874, chain, false, legacy, 8);
+    Check(!probe(other, other).BlocksPrepare(now) && input::route.Adopted(chain) == source,
+          "explicitly disabled FSR releases the independent path without selecting a new protocol");
+    input::route.Detach(chain);
+    rate::ObserveNativeOptions(viewport, 1, 1, 2);
+  }
+  rate::ReleaseNativeViewport(viewport);
+  adapter::requested.store(previous_policy);
+  input::route.Configure(previous_request);
+}
+
 inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordinary_signal_loss_only = false) {
   using stage_execution_cases::Capture;
   using Pixel = std::array<uint8_t, 4>;
@@ -484,6 +576,8 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
             && session.context->enabled && rate::MatchPresentOutput(reinterpret_cast<uintptr_t>(&route),
                 reinterpret_cast<uintptr_t>(back.Get())) == output_of(session),
         "actual SDK enable is tied to the current Present output");
+  CheckAutomaticGameInput(output_of(session), rate::MatchPresentOutput(
+      reinterpret_cast<uintptr_t>(&other_route), reinterpret_cast<uintptr_t>(other_back.Get())), session.context);
   check_waiting("first-enable-before-real-present", session);
   {
     funnel_accounting_tests::Restore test_present_restore;

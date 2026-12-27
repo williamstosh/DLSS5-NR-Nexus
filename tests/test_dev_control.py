@@ -55,6 +55,32 @@ class ClientTests(unittest.TestCase):
         client.status()
         self.assertNotIn('spatial', self.transport.requests[-1])
 
+    def test_scene_feed_comparison_is_a_dedicated_mutation_with_no_setting_write(self):
+        client = self.client(lambda r: response(r, scene_feed=dict(comparison=r['source'])))
+        for source in ('auto', 'estimated', 'native'):
+            self.assertEqual(client.scene_feed('compare', source=source)['scene_feed']['comparison'], source)
+            sent = self.transport.requests[-1]
+            self.assertEqual(sent, dict(op='scene_feed', action='compare', id=sent['id'], source=source))
+        for action, args in [('compare', {}), ('compare', dict(source=1)), ('compare', dict(source='both')),
+                             ('read', dict(source='native')), ('compare', dict(source='auto', frames=8)),
+                             ('arm', dict(source='auto', output_directory='test', frames=1))]:
+            with self.subTest(action=action, args=args), self.assertRaises(ValueError):
+                client.scene_feed(action, **args)
+        self.assertEqual(len(self.transport.requests), 3)
+
+    def test_scene_feed_lost_comparison_queries_only_the_original_receipt(self):
+        def handle(request):
+            if request['op'] == 'scene_feed':
+                raise TimeoutError()
+            return response(request, receipt=response(self.transport.requests[0], scene_feed=dict(comparison='auto')))
+
+        client = self.client(handle)
+        reply = client.scene_feed('compare', source='auto')
+        self.assertEqual(reply['scene_feed']['comparison'], 'auto')
+        original, query = self.transport.requests
+        self.assertEqual((query['op'], query['query_id']), ('status', original['id']))
+        self.assertEqual(*self.transport.deadlines)
+
     def test_status_and_typed_single_setting_have_distinct_ids_and_bound_deadlines(self):
         client = self.client()
         client.status()

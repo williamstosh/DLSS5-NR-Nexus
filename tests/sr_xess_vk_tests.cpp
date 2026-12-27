@@ -131,6 +131,12 @@ __declspec(dllexport) __declspec(noinline) int32_t xessD3D12Execute(Handle* hand
 #define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "XeSS Vulkan failed at %d: %s\n", __LINE__, #condition); return 1; } } while (false)
 
 int main() {
+  static sr::FrameVk upstream;
+  static int observations = 0;
+  sr::provider_activity::fallback<sr::FrameVk> = [](const sr::FrameVk& frame) noexcept {
+    upstream = frame;
+    ++observations;
+  };
   const auto module = GetModuleHandleW(nullptr);
   const auto create = reinterpret_cast<decltype(&xessVKCreateContext)>(GetProcAddress(module, "xessVKCreateContext"));
   const auto init = reinterpret_cast<decltype(&xessVKInit)>(GetProcAddress(module, "xessVKInit"));
@@ -169,6 +175,7 @@ int main() {
   next = &game;
   CHECK(create(instance, physical, device, &handle) == 0 && handle == &game);
   CHECK(execute(handle, commands, &input) == 2 && native == 2);
+  CHECK(observations == 0);
   enabled = false;
   CHECK(init(handle, &config) == 0 && execute(handle, commands, &input) == 2 && native == 3);
   enabled = true;
@@ -197,6 +204,10 @@ int main() {
   CHECK(execute(handle, commands, &input) == 0 && replaced == 2 && !received.reset);
   input.output_base.x = -1;
   CHECK(execute(handle, commands, &input) == 2 && native == 4 && last_reset && !input.reset && !untouched && retired_count == 1);
+  CHECK(observations == 1 && upstream.source == sr::Source::XESS && upstream.command_buffer == commands
+        && upstream.device == device && upstream.context == reinterpret_cast<uintptr_t>(&game)
+        && upstream.output_width == 1920 && upstream.output_height == 1080
+        && matches(upstream.output, input.output, {9, 10}, VK_IMAGE_LAYOUT_GENERAL));
   input.output_base.x = 9;
   input.depth.range.layerCount = 0;
   CHECK(execute(handle, commands, &input) == 2 && native == 5 && untouched && !last_reset);
@@ -218,6 +229,7 @@ int main() {
   const auto depth = input.depth;
   input.depth = {};
   CHECK(execute(handle, commands, &input) == 2 && native == 8);
+  CHECK(observations == 5 && matches(upstream.output, input.output, input.output_base, VK_IMAGE_LAYOUT_GENERAL));
   input.depth = depth;
   CHECK(execute(handle, commands, &input) == 0 && replaced == 5 && received.reset);
   CHECK(received.game_mode == sr::GameMode::ULTRA_QUALITY_PLUS && received.render_width == 960);
@@ -226,9 +238,12 @@ int main() {
         && received.exposure_scale == 0.25f);
   outcome = sr::DispatchResult::FAILED;
   CHECK(execute(handle, commands, &input) == -1000 && failed_count == 1 && native == 8);
+  CHECK(observations == 5);
   outcome = sr::DispatchResult::BYPASS;
   CHECK(execute(handle, commands, &input) == 2 && native == 9 && last_reset && !untouched);
   CHECK(execute(handle, commands, &input) == 2 && native == 10 && !last_reset && untouched && retired_count == 2);
+  CHECK(observations == 7);
+  sr::provider_activity::fallback<sr::FrameVk> = nullptr;
   game.destroy_result = -2;
   CHECK(destroy(handle) == -2 && retired_count == 2);
   game.destroy_result = 0;

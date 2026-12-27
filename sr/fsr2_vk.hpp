@@ -83,7 +83,7 @@ inline bool Lookup(const abi::Creation& request, Binding* binding, RetireFn* ret
 }
 
 inline bool MapFrame(const abi::Request& request, const abi::Parameters& values,
-                     uintptr_t device, FrameVk* frame) noexcept {
+                     uintptr_t device, FrameVk* frame, bool output_only = false) noexcept {
   std::memcpy(&frame->command_buffer, request.bytes, sizeof(frame->command_buffer));
   frame->device = reinterpret_cast<VkDevice>(device);
   if (!frame->command_buffer || !frame->device || !frame->physical_device) return false;
@@ -111,9 +111,10 @@ inline bool MapFrame(const abi::Request& request, const abi::Parameters& values,
     return true;
   };
   const abi::Extent display{frame->output_width, frame->output_height};
+  if (!bind(6, display, &frame->output)) return false;
+  if (output_only) return true;
   return bind(0, values.render, &frame->color) && bind(1, values.render, &frame->depth)
       && bind(2, frame->motion_low_res ? values.render : display, &frame->motion)
-      && bind(6, display, &frame->output)
       && (frame->auto_exposure || bind(3, {1, 1}, &frame->exposure, true))
       && bind(4, values.render, &frame->bias, true);
 }

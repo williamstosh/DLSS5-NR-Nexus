@@ -601,11 +601,7 @@ inline std::string SceneUsage(const scene_feed::Snapshot& snapshot, int64_t now)
   for (size_t index = 0; index < readers.size(); ++index) {
     const auto reader = static_cast<scene_feed::Consumer>(index);
     if (reader == scene_feed::Consumer::SR && snapshot.LatestGameTaa()
-        && snapshot.Recent(scene_feed::Consumer::GAME_TAA, now)) {
-      if (!usage.empty()) usage += "\n";
-      usage += ui::Tr("Using game TAA");
-      continue;
-    }
+        && snapshot.Recent(scene_feed::Consumer::GAME_TAA, now)) continue;
     const auto& receipt = snapshot.consumers[index];
     if (!receipt.count || !snapshot.Recent(reader, now) || receipt.sequence > snapshot.frame.source.sequence
         || (reader != scene_feed::Consumer::SR && snapshot.frame.source.sequence - receipt.sequence > 1)
@@ -674,7 +670,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   output_framerate::OutputIdentity headline_output;
   uint64_t headline_generation = 0;
   const bool fg_requested = independent_fg_enabled.load(std::memory_order_relaxed) != 0;
-  const bool dlaa_requested = need_monitor && EffectiveNativeDlaaEnabled();
+  const bool sr_requested = need_monitor && sr::enabled.load(std::memory_order_relaxed);
   const auto vfg_confirmed = [&] {
     const auto& vfg = cadence.vfg;
     return vfg.multiplier > 0 && vfg.observed_ns > 0 && now >= vfg.observed_ns
@@ -710,7 +706,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       output_rates.accepted_output_owner = observation.accepted_output_owner;
       output_rates.accepted_output_fps = observation.accepted_output_fps;
       headline_output = observation.accepted_output_identity;
-      if (dlaa_requested) vulkan_dlaa = observation.dlaa;
+      if (sr_requested) vulkan_dlaa = observation.dlaa;
     } else if (independent_registration) {
       {
         RuntimeTryLock lock(runtime_mutex);
@@ -1494,39 +1490,25 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   summary.resolution_tip = ui::Tr("No current completed sample");
   ui::MonitorInputs monitor{.card = card, .now_ns = now, .output_rates = output_rates, .fg_pacing_owner = pacing_owner};
   monitor.summary = summary;
-  if (need_monitor && scene_output) monitor.scene = SceneUsage(scene_feed::Read(scene_output), now);
-  if (dlaa_requested) {
-    const auto selected = std::ranges::find_if(present_streams, [&](const auto& entry) {
-      return output && entry.second.application_output == output;
-    });
-    const char* status = "No DLAA color input on this output";
-    if (vulkan_dlaa.has_value()) {
-      const auto& dlaa = *vulkan_dlaa;
-      const std::string_view reason = (dlaa.status.reason != nullptr ? dlaa.status.reason : "");
-      if (dlaa.accepted_ns > 0 && now >= dlaa.accepted_ns && now - dlaa.accepted_ns <= ui::RecentHealthWindow::kStaleNs) {
-        status = (dlaa.experimental_jitter ? "Active (experimental)" : "Active");
-      } else if (reason == "vulkan_dlaa_device_restart_required" || reason == "vulkan_dlaa_requires_device_restart") {
-        status = "Restart the game.";
-      } else if (reason == "official_vulkan_sr_unavailable") {
-        status = "Official DLSS Super Resolution runtime unavailable";
-      } else if (reason == "current_guides_not_ready") {
-        status = "Waiting for motion and depth";
-      } else if (dlaa.status.result == native_dlaa::ResultVk::BUSY || dlaa.status.result == native_dlaa::ResultVk::READY) {
-        status = "Pending confirmation";
-      }
-    } else if (selected != present_streams.end()) {
-      const auto& dlaa = selected->second.dlaa;
-      if (dlaa.accepted && now >= dlaa.accepted_ns && now - dlaa.accepted_ns <= ui::RecentHealthWindow::kStaleNs) {
-        status = (dlaa.experimental_jitter ? "Active (experimental)" : "Active");
-      } else if (dlaa.status.reason != nullptr && std::string_view(dlaa.status.reason) == "official_sr_unavailable") {
-        status = "Official DLSS Super Resolution runtime unavailable";
-      } else if (dlaa.status.reason != nullptr && std::string_view(dlaa.status.reason) == "current_guides_not_ready") {
-        status = "Waiting for motion and depth";
-      } else if (dlaa.status.result == native_dlaa::Result::BUSY || dlaa.status.result == native_dlaa::Result::READY) {
-        status = "Pending confirmation";
-      }
+  if (need_monitor && scene_output) {
+    const auto scene = scene_feed::Read(scene_output);
+    monitor.scene = SceneUsage(scene, now);
+    if (sr_requested && !bridge::IsCarrierProcess()) {
+      monitor.super_resolution = DescribeSrOutput(scene, now, vulkan_dlaa ? nullptr : SrOutputStream(scene_output),
+          vulkan_dlaa ? &*vulkan_dlaa : nullptr).FormatLine();
     }
-    monitor.dlaa = ui::Tr(status);
+  }
+  if (sr_requested && bridge::IsCarrierProcess()) {
+    const auto present = sr::video::SnapshotPresentSr();
+    if (!video::CarrierSrRequested()) {
+      monitor.super_resolution = ui::Tr("VSR uses this output.");
+    } else if (present.state == sr::video::State::ACTIVE && present.accepted) {
+      const scene_feed::SrSize size{present.input_width, present.input_height, present.output_width, present.output_height};
+      monitor.super_resolution = SrOutputStatus{size.NativeSize() ? "Present DLAA" : "Present SR", nullptr, size}.FormatLine();
+    } else {
+      monitor.super_resolution = ui::Tr(present.state == sr::video::State::FAILED ? "DLSS SR could not process this frame."
+                                                                                : "Waiting for first valid frame");
+    }
   }
   if (need_monitor) {
     if (edit_reuse_enabled.load()) {

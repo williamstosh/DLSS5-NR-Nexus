@@ -138,13 +138,16 @@ struct DlaaWindowCommands {
 
 class NativeDlaaWindow {
  public:
-  explicit NativeDlaaWindow(const vulkan_backend::Device& device, VkImageUsageFlags usage, VkQueueFlags queue_flags)
-      : commands_(std::make_shared<DlaaWindowCommands>(device)), usage_(usage), queue_flags_(queue_flags) {}
+  NativeDlaaWindow(const vulkan_backend::Device& device, VkImageUsageFlags usage, VkQueueFlags queue_flags,
+                   sr::Settings settings)
+      : commands_(std::make_shared<DlaaWindowCommands>(device)), usage_(usage), queue_flags_(queue_flags),
+        settings_(settings) {}
   NativeDlaaWindow(const NativeDlaaWindow&) = delete;
   NativeDlaaWindow& operator=(const NativeDlaaWindow&) = delete;
 
-  bool NeedsReplacement(const std::shared_ptr<native_dlaa::RuntimeVk>& runtime, const VkRect2D& region) const noexcept {
-    return runtime_ != runtime
+  bool NeedsReplacement(const std::shared_ptr<native_dlaa::RuntimeVk>& runtime, const VkRect2D& region,
+                        const sr::Settings& settings) const noexcept {
+    return runtime_ != runtime || settings_ != settings
            || (phase_.load(std::memory_order_acquire) == Phase::FAILED && startup_.result == native_dlaa::ResultVk::BUSY)
            || (region_.extent.width != 0 && (region_.offset.x != region.offset.x || region_.offset.y != region.offset.y || region_.extent.width != region.extent.width || region_.extent.height != region.extent.height));
   }
@@ -240,6 +243,9 @@ class NativeDlaaWindow {
                           const vulkan_backend::EstimatedMotionReceipt& receipt, float frame_ms) {
     using native_dlaa::ResultVk;
     using temporal_backend::MotionSourceDx12;
+    if (!EffectiveNativeDlaaEnabled() || sr::ReadSettings() != settings_) {
+      return {.status = {.result = ResultVk::BUSY, .reason = "vulkan_dlaa_settings_changed"}};
+    }
     if (unresolved_ != 0 || phase_.load(std::memory_order_acquire) != Phase::LIVE) {
       return {.status = {.result = ResultVk::BUSY, .reason = "vulkan_dlaa_feature_preparing"}};
     }
@@ -398,6 +404,7 @@ class NativeDlaaWindow {
   native_dlaa::StatusVk startup_{.result = native_dlaa::ResultVk::BUSY, .reason = "vulkan_dlaa_feature_preparing"};
   const VkImageUsageFlags usage_;
   const VkQueueFlags queue_flags_;
+  const sr::Settings settings_;
   VkRect2D region_{};
   static constexpr uint64_t COLD_RECORDING = 1;
   uint64_t unresolved_ = 0, next_recording_ = COLD_RECORDING;
@@ -410,7 +417,8 @@ class NativeDlaaWindow {
             .color_space = source.color_space,
             .jitter = native_dlaa::FrameJitterVk::EXPERIMENTAL_ZERO,
             .storage_image_write_without_format = true,
-            .queue_flags = queue_flags_};
+            .queue_flags = queue_flags_,
+            .settings = settings_};
   }
 
   native_dlaa::StatusVk Color(reshade::api::device* host, const vulkan_backend::Source& source, native_dlaa::PresentInputVk* input) {

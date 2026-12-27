@@ -15,6 +15,7 @@
 #include <thread>
 #include <tuple>
 #include <type_traits>
+#define NR_NEXUS_TEST_SCENE_INPUTS
 #include <dlssnr.hpp>
 // The shared FG runner uses the parent ReShade include root.
 #pragma include_alias(<reshade_api.hpp>, <include/reshade_api.hpp>)
@@ -907,12 +908,12 @@ int RunNativeMenuGuideTest() {
                 && stream.cached == nullptr, "MFG cannot replay a depth-only base after its SDK field was withdrawn");
       submit();
       const auto estimation = native::temporal_guide_estimation_enabled.exchange(true);
-      const auto motion_policy = native::scene_motion_policy.exchange(1);
+      const auto motion_policy = native::scene_motion_comparison.exchange(1);
       for (const auto legacy : {0u, 1u, 2u}) {
         verify(legacy, true, true, false, true, depth_words.front());
       }
       native::present_guides.store(previous_guides);
-      native::scene_motion_policy.store(motion_policy);
+      native::scene_motion_comparison.store(motion_policy);
       native::temporal_guide_estimation_enabled.store(estimation);
       std::cout << "PASS native pre-FG automatic NR bindings, partial input replay guard, unchanged SDK bindings and GPU pixels\n";
     }
@@ -6794,13 +6795,17 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         namespace xefg = backend::standalone_xefg;
         namespace panel = renodx::addons::dlss5::ui::independent_fg_panel;
         const bool previous_estimation = native::temporal_guide_estimation_enabled.exchange(false);
-        const auto previous_request = native::independent_fg_enabled.exchange(1);
-        Check(!native::EffectiveIndependentFgEnabled() && native::IndependentFgEnabledForEngine(native::kNvidiaVfgEngine),
-              "upgrading leaves a dormant request dormant and preserves the color-only backend");
+        const auto previous_request = native::independent_fg_enabled.exchange(0);
+        Check(!native::EffectiveIndependentFgEnabled() && !native::IndependentFgEnabledForEngine(native::kNvidiaVfgEngine),
+              "a comparison cannot enable either guided or color-only FG");
+        native::independent_fg_enabled.store(1);
+        Check(native::EffectiveIndependentFgEnabled() && !native::EstimatedIndependentFgEnabled()
+                  && native::IndependentFgEnabledForEngine(native::kNvidiaVfgEngine),
+              "a comparison can withhold estimates without changing the requested FG switch");
         native::independent_fg_enabled.store(panel::kNativeFgRequest);
         Check(native::EffectiveIndependentFgEnabled() && !native::EstimatedIndependentFgEnabled()
                   && !native::ExternalIndependentFgGuideFeedEnabled() && !native::EffectiveNativeDlaaEnabled(),
-              "native-only DXGI does not enable estimation, external provisioning or standalone DLAA");
+              "a legacy FG request cannot override the current comparison or enable Present DLAA");
         {
           backend::client::GuideSubmission submitter;
           backend::client::Delivery adapted;
@@ -6842,11 +6847,36 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           // first submission. A perpetually reset producer never reaches FG.
           namespace input = renodx::addons::dlss5::fg::input;
           namespace game = native::native_fg_input;
+          const auto alternate_motion = gpu.Texture(width, height, DXGI_FORMAT_R16G16_FLOAT);
+          static ID3D12Resource* video_motion = nullptr;
+          static ID3D12Resource* video_color = nullptr;
+          static unsigned video_records = 0;
+          video_motion = alternate_motion.Get();
+          video_color = application_color.Get();
+          video_records = 0;
+          companion->create = +[](const backend::CreateDx12* info, void** output) noexcept {
+            if (info->normalize_native_depth || info->estimate_depth) return backend::Result::INVALID_INPUT;
+            *output = info->device;
+            return backend::Result::READY;
+          };
+          companion->record_motion_source = +[](void*, const backend::FrameDx12* frame, backend::OutputDx12* result,
+              backend::MotionSourceDx12* origin) noexcept {
+            if (frame->native_motion || frame->native_depth || frame->want_estimated_depth || frame->color != video_color) {
+              return backend::Result::INVALID_INPUT;
+            }
+            ++video_records;
+            *result = {.result = frame->reset ? backend::Result::WARMING : backend::Result::READY,
+                       .motion = video_motion, .source_generation = frame->source_generation, .source_sequence = frame->source_sequence,
+                       .width = frame->visible_width, .height = frame->visible_height, .motion_ready = !frame->reset};
+            if (!frame->reset) *origin = backend::MotionSourceDx12::AMD_ESTIMATED;
+            return result->result;
+          };
           companion->record_native_guides = +[](void*, const backend::FrameDx12* frame, backend::OutputDx12* result,
               backend::MotionSourceDx12* origin) noexcept {
             *result = {.result = frame->reset ? backend::Result::WARMING : backend::Result::READY,
                        .motion = frame->native_motion, .depth = frame->native_depth,
                        .source_generation = frame->source_generation, .source_sequence = frame->source_sequence,
+                       .width = frame->visible_width, .height = frame->visible_height,
                        .motion_ready = !frame->reset, .depth_ready = true};
             if (!frame->reset) *origin = backend::MotionSourceDx12::NATIVE;
             return result->result;
@@ -6860,7 +6890,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           input::route.Attach(frontend);
           const auto lease = input::route.Begin(input::Source::DLSS_G, 0);
           input::route.Complete(lease, true, true);
-          const auto submit = [&](uint64_t sequence, uint64_t token) {
+          const auto submit = [&](uint64_t sequence, uint64_t token, bool video_nr = false) {
             auto& packet = game::batch.For(lease, token);
             packet.motion = game::Capture(game::Role::MOTION, motion.Get(),
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0, 0, width, height, true, nullptr);
@@ -6869,14 +6899,31 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             packet.parameters = game::Parameters{.scale_x = 1.f, .scale_y = 1.f, .jittered = true};
             packet.prepared = true;
             source.source_sequence = sequence;
-            native::SubmitGameFgGuides(converted, gpu.queue.Get(), source, false);
+            source.visible_width = width;
+            source.visible_height = height;
+            native::SubmitGameFgGuides(converted, gpu.queue.Get(), source, false, video_nr);
             auto& output = converted.standalone_guides;
             if (output.HasGuides(7, sequence)) wait_present_fence(output.fence.Get(), output.value);
             return converted.native_input.Matches(frontend, 7, sequence) && output.HasNativePair(7, sequence);
           };
           Check(!submit(1, 0) && converted.standalone_guides.HasGuides(7, 1)
-                    && submit(2, 1) && !submit(3, 1) && !submit(4, 2) && submit(5, 3),
-                "native FG warms once, consumes each SDK token once and warms again after a gap");
+                    && submit(2, 1, true) && !submit(3, 1) && !video_records,
+                "native FG warms once, consumes each SDK token once and shares its pair without extra flow");
+          const auto previous_policy = native::scene_motion_comparison.exchange(1);
+          native::temporal_guide_estimation_enabled.store(true);
+          Check(!submit(4, 2, true) && submit(5, 3, true) && video_records == 2,
+                "the video estimate warms with the game pair after a gap");
+          const auto& original = converted.standalone_guides;
+          const auto alternate = converted.standalone_submission.EstimatedMotion(original);
+          Check(alternate && alternate->guides.motion == alternate_motion.Get() && alternate->guides.depth == depth.Get()
+                    && alternate->motion_source == backend::MotionSourceDx12::AMD_ESTIMATED
+                    && !alternate->HasNativePair(7, 5) && original.HasNativePair(7, 5)
+                    && original.context->native_only && original.guides.motion == motion.Get()
+                    && original.fence == alternate->fence && original.value == alternate->value,
+                "video NR can read an estimate without changing any original FG tag or its submission");
+          native::scene_motion_comparison.store(previous_policy);
+          native::temporal_guide_estimation_enabled.store(false);
+          video_motion = video_color = nullptr;
           auto layer = game::Capture(game::Role::HUDLESS, motion.Get(),
               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0, 0, width, height, true, nullptr);
           auto base_shape = motion->GetDesc();
@@ -8246,7 +8293,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           const auto old_hook = native::hook_point.exchange(native::kHookPresent);
           const auto old_fg = native::independent_fg_enabled.exchange(0);
           const auto saved_legacy = native::present_guides.load();
-          const auto old_policy = native::scene_motion_policy.exchange(1);
+          const auto old_policy = native::scene_motion_comparison.exchange(1);
           Check(SUCCEEDED(gpu.device.As(&sr.source_device12_identity)) && native::InstallPresentSourceHooks(gpu.list.Get()),
               "observe predication at the game's direct SR output");
           auto predicate = gpu.Buffer(8, D3D12_HEAP_TYPE_DEFAULT);
@@ -8282,20 +8329,22 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             native::ReleaseCom(set.depth);
             set = {};
           }
-          const auto old_dlaa = native::native_dlaa_enabled.exchange(1);
-          const auto dlaa_stream = std::make_unique<native::PresentStream>();
-          dlaa_stream->application_output = output;
-          dlaa_stream->standalone_source = {.application_color = back, .complete_scene = true};
-          const auto dlaa_depth = [&] {
-            dlaa_stream->application_time_ns = native::SteadyNowNs();
-            return native::SelectStandaloneNativeGuides(*dlaa_stream, color.Get(), gpu.queue.Get(), false, true);
-          };
+          const auto old_sr = renodx::addons::dlss5::sr::enabled.exchange(true);
+          const auto old_estimate = native::temporal_guide_estimation_enabled.exchange(true);
+          const auto [entry, added] = native::present_streams.try_emplace(&face);
+          Check(added, "a fresh physical output owns the Present SR decision");
+          auto& current = entry->second;
+          current.application_output = output;
+          using Choice = native::PresentSrChoice;
+          Check(native::ChoosePresentSr(current, false, true) == Choice::DLAA
+                    && native::ChoosePresentSr(current, false, false) == Choice::COLOR_UNAVAILABLE,
+              "the same-size edit requires unclaimed application color");
           for (const auto [nr, legacy] : {std::pair{false, 0u}, {true, 0u}, {true, 1u}, {true, 2u}}) {
             native::enabled.store(nr);
             native::present_guides.store(legacy);
             const auto previous = native::present_capture_serial;
             const auto nr_captures = native::present_captures.load();
-            dlaa_stream->standalone_source_begin_ns = native::SteadyNowNs();
+            current.standalone_source_begin_ns = current.application_time_ns;
             for (const bool conditional : {true, false}) {
               gpu.list->SetPredication(conditional ? predicate.Get() : nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
               const renodx::addons::dlss5::ngx_serial::PresentTurn turn;
@@ -8304,32 +8353,57 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
               auto& inputs = native::FillPresentBlock(&owner, color.Get(), native_motion.Get(), native_depth.Get(),
                                                        contracts[1], 8, 8, 1.f, 0, true);
               ++sr.sr_sequence;
+              auto activity = native::BeginStandaloneSrObservation(true);
+              activity.Finish(NVSDK_NGX_Result_Success);
+              native::ObserveStandaloneSrActivity(activity, owner.device_identity, rate::FindPresentColorOwnerForRoute(output), false);
               native::CapturePresentGuides(gpu.list.Get(), source, &inputs, NATIVE_INPUT_STATE, NATIVE_INPUT_STATE,
                                            false, true, false);
-              Check(turn.owns() && native::present_capture_serial == previous + !conditional
-                        && native::present_captures.load() == nr_captures + (nr && !conditional) && !dlaa_depth(),
-                  "DLAA rejects conditional depth and cannot read a recorded but unsubmitted copy");
+              current.application_time_ns = native::SteadyNowNs();
+              Check(turn.owns() && native::present_capture_serial == previous + (nr && !conditional)
+                        && native::present_captures.load() == nr_captures + (nr && !conditional)
+                        && native::ChoosePresentSr(current, false, true) == Choice::GAME_SR,
+                  "a successful SDK call vetoes Present even without readable guides, only NR copies depth");
             }
             submit();
-            auto* selected = dlaa_depth();
-            Check(selected && selected->standalone_only == !nr && selected->dx12_direct_nr_guides == nr && !selected->motion && selected->depth
+            if (!nr) continue;
+            auto selected = std::ranges::find_if(native::present_guide_sets, [&](const auto& capture) {
+              return capture.source_handle == source && capture.sr_sequence == sr.sr_sequence;
+            });
+            Check(selected != std::ranges::end(native::present_guide_sets)
+                      && !selected->standalone_only && selected->dx12_direct_nr_guides && !selected->motion && selected->depth
                       && selected->native_depth_source == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(native_depth.Get()))
                       && selected->sr_sequence == sr.sr_sequence && !selected->dx12_guide_read_required
                       && submission::ResourceReleasable(selected->marker),
-                "standalone DLAA reuses direct SR depth with NR off or on and no FG");
+                "the direct SR depth remains available to NR after the producer submission");
             native::ReleaseCom(selected->depth);
             *selected = {};
           }
-          native::native_dlaa_enabled.store(old_dlaa);
+          current.standalone_source_begin_ns = current.application_time_ns;
+          Check(native::ChoosePresentSr(current, false, true) == Choice::DLAA,
+              "a preceding application frame does not block later Present DLAA");
+          native::ObserveUpstreamDx12({.source = renodx::addons::dlss5::sr::Source::XESS,
+                                       .context = frontend, .command_list = gpu.list.Get(),
+                                       .output = {.resource = color.Get()}, .output_width = 8, .output_height = 8});
+          current.application_time_ns = native::SteadyNowNs();
+          Check(native::ChoosePresentSr(current, false, true) == Choice::GAME_SR
+                    && native::ChoosePresentSr(current, true, true) == Choice::DLAA
+                    && current.standalone_sr_activity.empty(),
+              "the original XeSS output suppresses only this API's Present edit and supplies no FG evidence");
+          ++current.present_sr_activity.observation.owner.generation;
+          Check(native::ChoosePresentSr(current, false, true) == Choice::DLAA,
+              "an old swapchain generation cannot veto the current application frame");
+          native::present_streams.erase(entry);
+          native::temporal_guide_estimation_enabled.store(old_estimate);
+          renodx::addons::dlss5::sr::enabled.store(old_sr);
           native::features.erase(source);
           native::create_contracts.erase(source);
-          native::scene_motion_policy.store(old_policy);
+          native::scene_motion_comparison.store(old_policy);
           native::present_guides.store(saved_legacy);
           native::independent_fg_enabled.store(old_fg);
           native::hook_point.store(old_hook);
           native::enabled.store(old_enabled);
           std::cout << "PASS DX12 direct NR depth capture, predication and exact producer retirement\n";
-          std::cout << "PASS standalone DX12 DLAA depth with NR off and on, no FG\n";
+          std::cout << "PASS DX12 Present SR veto with NR off and on, no FG, and recovery\n";
         }
         const auto sequence = ++owner.application_sequence;
         const auto epoch = ++owner.temporal_epoch;
@@ -8480,6 +8554,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           proof.source.surface.depth_owner = backend::standalone_camera_source::internal::HoldDepth(
               proof.source.surface.depth_resource);
           const auto copy = std::make_shared<guide_queue::GuideReadPacket>();
+          copy->scene_generation = scene::Generation();
           copy->frontend_owner = owner.standalone_dx12_guide_frontend;
           copy->frontend = frontend;
           copy->buffer_generation = 1;

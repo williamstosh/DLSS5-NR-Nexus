@@ -99,6 +99,12 @@ __declspec(noinline) ffxReturnCode_t ffxDispatch(ffxContext*, const ffxDispatchD
 #define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "FFX Vulkan test failed at %d: %s\n", __LINE__, #condition); return 1; } } while (false)
 
 int main() {
+  static sr::FrameVk upstream;
+  static int observations = 0;
+  sr::provider_activity::fallback<sr::FrameVk> = [](const sr::FrameVk& frame) noexcept {
+    upstream = frame;
+    ++observations;
+  };
   const auto module = GetModuleHandleW(nullptr);
   const auto create = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(module, "ffxCreateContext"));
   const auto dispatch = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(module, "ffxDispatch"));
@@ -128,6 +134,7 @@ int main() {
   CHECK(sr::ffx::Install(module, EvaluateDx12, RetireDx12, Enabled));
   CHECK(create(&context, &init.header, nullptr) == 0 && abi::contexts.empty());
   CHECK(dispatch(&context, &frame.header) == 0 && forwarded == 1);
+  CHECK(observations == 0);
   CHECK(destroy(&context, nullptr) == 0);
   sr::ffx::Uninstall();
 
@@ -163,6 +170,11 @@ int main() {
   ffxApiHeader prepare{FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE};
   CHECK(dispatch(&context, &prepare) == 0 && external == 1);
   CHECK(dispatch(&context, &frame.header) == 0 && replaced == 2 && !received.reset && forwarded == 2);
+  CHECK(observations == 1 && upstream.source == sr::Source::FFX && upstream.context == lifetime
+        && upstream.device == backend.vkDevice && upstream.command_buffer == frame.commandList
+        && upstream.output.image == frame.output.resource && upstream.output_width == 960
+        && upstream.output_height == 540 && upstream.output.range.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT
+        && upstream.output.range.levelCount == 1 && upstream.output.range.layerCount == 1);
 
   const auto fallback = [&](const auto& mutate) {
     auto invalid = frame;
@@ -172,21 +184,27 @@ int main() {
         && replaced == 2 && retired_count == 1;
   };
   CHECK(fallback([](auto& f) { f.depth.state = FFX_API_RESOURCE_STATE_INDIRECT_ARGUMENT; }) && game_reset);
+  CHECK(observations == 2);
   CHECK(fallback([](auto& f) { f.depth.description.depth = 0; }) && !game_reset);
   CHECK(fallback([](auto& f) { f.color.description.depth = 2; }));
   CHECK(fallback([](auto& f) { f.motionVectors.description.usage |= FFX_API_RESOURCE_USAGE_ARRAYVIEW; }));
   CHECK(fallback([](auto& f) { f.color.description.flags = FFX_API_RESOURCE_FLAGS_UNDEFINED; }));
+  const int before_bad_output = observations;
   CHECK(fallback([](auto& f) { f.output.description.usage = FFX_API_RESOURCE_USAGE_READ_ONLY; }));
+  CHECK(observations == before_bad_output);
   CHECK(fallback([](auto& f) { f.motionVectors.description.format = FFX_API_SURFACE_FORMAT_UNKNOWN; }));
   CHECK(fallback([](auto& f) { f.flags = FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ; }));
   CHECK(fallback([](auto& f) { f.commandList = nullptr; }));
   CHECK(fallback([](auto& f) { f.exposure.description.format = FFX_API_SURFACE_FORMAT_UNKNOWN; }));
   CHECK(forwarded == 12 && last_retired == lifetime);
+  const int before_error = observations;
 
   outcome = sr::DispatchResult::FAILED;
   CHECK(dispatch(&context, &frame.header) == FFX_API_RETURN_ERROR_RUNTIME_ERROR && failed_count == 1 && forwarded == 12);
+  CHECK(observations == before_error);
   outcome = sr::DispatchResult::BYPASS;
   CHECK(dispatch(&context, &frame.header) == 0 && bypassed == 1 && forwarded == 13 && game_reset && retired_count == 1);
+  CHECK(observations == before_error + 1);
   outcome = sr::DispatchResult::SUCCESS;
   CHECK(dispatch(&context, &frame.header) == 0 && received.reset && replaced == 3);
 
@@ -197,6 +215,8 @@ int main() {
   CHECK(create(&context, &init.header, nullptr) == 0 && retired_count == 2 && last_retired == lifetime);
   frame.upscaleSize = {800, 450};
   CHECK(dispatch(&context, &frame.header) == 0 && forwarded == 14 && !game_reset);
+  CHECK(upstream.context != lifetime && upstream.output_width == 800 && upstream.output_height == 450);
+  sr::provider_activity::fallback<sr::FrameVk> = nullptr;
   frame.motionVectors = Image(7, VK_FORMAT_R32G32_SFLOAT, 800, 450, FFX_API_RESOURCE_STATE_COMPUTE_READ);
   frame.motionVectorScale = {800.f, -450.f};
   frame.reactive = frame.exposure;

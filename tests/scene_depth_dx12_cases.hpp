@@ -19,6 +19,7 @@ inline void Run(d3d12_test::Gpu& gpu) {
   namespace runtime = renodx::addons::dlss5::internal;
   namespace queue = renodx::addons::dlss5::native_guide_queue;
   namespace scene = renodx::addons::dlss5::scene_feed::dx12;
+  namespace discovery_gate = renodx::addons::dlss5::scene_feed;
   namespace tracker = renodx::addons::dlss5::submission;
   using Microsoft::WRL::ComPtr;
   using d3d12_test::Check;
@@ -125,7 +126,7 @@ inline void Run(d3d12_test::Gpu& gpu) {
   ComPtr<ID3D12GraphicsCommandList> flat_reader;
   ComPtr<ID3D12Resource> offscreen;
   const auto identify = +[](ID3D12Resource* target) -> uint64_t { return runtime::native_renderer::Texture(target).image; };
-  enum class Case { REVOKED, TRAILING, SDK, FLAT, SCENE, ROTATE, COPY, REGION, PARTIAL, OVERWRITE };
+  enum class Case { REVOKED, TRAILING, TOGGLED, SDK, FLAT, SCENE, ROTATE, COPY, REGION, PARTIAL, OVERWRITE };
   const auto forward_color = [&](Case test) {
     auto* list = producer.Get();
     Check(runtime::PresentSourceUnpredicated(list), "native Reset establishes unpredicated color writes");
@@ -266,10 +267,13 @@ inline void Run(d3d12_test::Gpu& gpu) {
 #endif
     }
     if (test == Case::REVOKED) observer.InvalidateDepthRecording(list);
+    if (test == Case::TOGGLED || test == Case::SDK) discovery_gate::SetEnabled(false);
+    if (test == Case::TOGGLED) discovery_gate::SetEnabled(true);
     gpu.queue->ExecuteCommandLists(test == Case::TRAILING ? 2 : 1, batch);
+    if (test == Case::SDK) discovery_gate::SetEnabled(true);
     const bool copied = test == Case::SCENE || test == Case::FLAT || test == Case::ROTATE || transfer;
     Check(packet->forwarded_with_receipt.load() == (copied || test == Case::SDK),
-          "Execute revalidates the recording and batch tail, preserving SDK priority");
+          "Execute revalidates the recording, generation and batch tail while preserving SDK priority even when disabled");
     target.frame.sequence = frame.source_sequence;
     const auto current = observer.SealFrame(token, target);
     if (!copied) {
@@ -305,7 +309,7 @@ inline void Run(d3d12_test::Gpu& gpu) {
           && confirmed.source.frame == current->frame, "confirm the current frame's real depth receipt and convention");
     return confirmed;
   };
-  for (const auto test : {Case::REVOKED, Case::TRAILING, Case::SDK, Case::FLAT}) {
+  for (const auto test : {Case::REVOKED, Case::TRAILING, Case::TOGGLED, Case::SDK, Case::FLAT}) {
     observe(test);
     gpu.Transition(depth.Get(), state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     gpu.Submit(Submission::NATIVE_HOOK);
@@ -525,6 +529,12 @@ inline void Run(d3d12_test::Gpu& gpu) {
     gpu.Transition(color.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
     gpu.Submit(Submission::NATIVE_HOOK);
     if (accepted) check_pixels(copied, .25f);
+    if (test == Case::REGION) {
+      discovery_gate::SetEnabled(false);
+      discovery_gate::SetEnabled(true);
+      Check(!result.Resolve(gpu.queue.Get(), color.Get(), configuration, frame),
+            "reactivating discovery cannot revive a confirmed depth copy from an earlier generation");
+    }
     const auto bytes = gpu.ReadTexture(pixels);
     Check(bytes.size() == 8 * 8 * 4, "forwarded color extent");
     for (size_t i = 0; i < bytes.size(); ++i) {

@@ -376,8 +376,8 @@ struct ContextDx12 {
     const bool upscale = target.width != 0 || target.height != 0;
     if (runtime == nullptr || output == nullptr || *output != nullptr
         || configuration.width == 0 || configuration.height == 0
-        || (upscale && (target.width <= configuration.width || target.height <= configuration.height
-                        || !sr::ValidPreset(static_cast<uint32_t>(target.preset))))) {
+        || !sr::ValidPreset(static_cast<uint32_t>(target.preset))
+        || (upscale && (target.width <= configuration.width || target.height <= configuration.height))) {
       return {.result = Result::INVALID_INPUT, .reason = "invalid_output_request"};
     }
     const ngx_serial::PresentTurn turn(true);
@@ -401,7 +401,7 @@ struct ContextDx12 {
     parameters->Set(NVSDK_NGX_Parameter_PerfQualityValue, upscale
         ? sr::QualityFromDimensions(configuration.width, configuration.height, target.width, target.height)
         : int(NVSDK_NGX_PerfQuality_Value_DLAA));
-    if (upscale) sr::ApplySettings(parameters, {.enabled = true, .preset = target.preset});
+    sr::ApplySettings(parameters, {.enabled = true, .preset = target.preset});
     parameters->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
     parameters->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects, 1);
