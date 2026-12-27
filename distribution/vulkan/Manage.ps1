@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Install','Uninstall','Plan','Apply','List')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Install','Uninstall','Plan','Apply','List','HostPlan','Status','Recover','LaunchNativeVulkan')][string]$Action,
     [string]$GameExe,
     [ValidateSet('Install','Uninstall')][string]$Operation,
     [ValidateSet('Vulkan','DX')][string]$Mode = 'Vulkan',
@@ -11,6 +11,11 @@ param(
     [switch]$UpgradeExisting,
     [switch]$WhatIf,
     [string]$TestStoreRoot,
+    [switch]$ManagedNative,
+    [string]$PackageRoot,
+    [string]$OfficialSetupPath,
+    [string]$OfficialInputDirectory,
+    [string[]]$GameArguments=@(),
     [int]$TestFailAfter = 0
 )
 $ErrorActionPreference = 'Stop'
@@ -19,15 +24,127 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'Layer.ps1')
 . (Join-Path $PSScriptRoot 'FindLayer.ps1')
 if ($TestFailAfter -and -not $TestStoreRoot) { throw 'Failure injection requires an isolated test store.' }
-$packageRoot = Split-Path -Parent $PSScriptRoot
+$packageRoot = if ($PackageRoot) { Get-NexusFullPath $PackageRoot } else { Split-Path -Parent $PSScriptRoot }
 $request = $Action
-$structured = $Json -or $request -in 'Plan','Apply','List'
+$structured = $Json -or $request -in 'Plan','Apply','List','HostPlan','Status','Recover','LaunchNativeVulkan'
+if($ManagedNative){
+    . (Join-Path $PSScriptRoot '../Bridge/Inspect.ps1')
+} elseif($request -in 'HostPlan','Status','Recover','LaunchNativeVulkan'){
+    throw 'This operation requires the managed native installer.'
+}
+
+# NNM uses the same native payload and file transaction as the manual installer.
+# The optional host is part of the same journal, never copied ahead of it.
+function Get-NnmNativeHost([string]$Exe,[string]$Mode,$Previous,[switch]$Prepare) {
+    $dir=[IO.Path]::GetDirectoryName($Exe)
+    $privateDir=Join-Path $dir 'NR-Nexus-Vulkan'
+    $localDll=Join-Path $privateDir 'ReShade64.dll'
+    $localJson=Join-Path $privateDir 'ReShade64.json'
+    $pin=Read-BridgeOfficialLock ([IO.File]::ReadAllBytes((Join-Path $PSScriptRoot '../Bridge/reshade-official.lock.json')))
+    $hostItems=@()
+    $local=$false
+    $layer=$null
+    if ($Mode -eq 'Vulkan' -and ($Previous.Count -and $Previous[0].host -ieq $localDll)) {
+        $local=$true
+    } else {
+        try {
+            $layer=if($Mode-eq 'Vulkan'){Find-NexusVulkanHost $Exe (Join-Path $packageRoot 'Vulkan')}
+                else {Find-NexusDirectXHost $Exe (Join-Path $packageRoot 'Vulkan')}
+        } catch [System.Management.Automation.ItemNotFoundException] {
+            if($Mode-eq 'Vulkan'){$local=$true}
+        }
+    }
+    if ($layer) {
+        $layer|Add-Member -NotePropertyName HostAction -NotePropertyValue 'Reuse' -Force
+        $layer|Add-Member -NotePropertyName Startup -NotePropertyValue 'Normal' -Force
+        $layer|Add-Member -NotePropertyName HostItems -NotePropertyValue @() -Force
+        return $layer
+    }
+    if($Mode-eq 'DX'){
+        $module=Get-BridgeSourceRenderer $dir 64 D3D11 -Optional
+        $proxy=if($module){$module.proxy}else{'dxgi.dll'}
+        $destination=Get-NexusFullPath (Join-Path $dir $proxy)
+        # Native Source routes may have a nested module. If its proxy already
+        # exists it must match the verified host, not a foreign graphics DLL.
+        $actual=Get-NexusHash $destination
+        if($actual){
+            $identity=Test-NexusReShadeHost $destination (Join-Path $packageRoot 'Vulkan')
+            if(!$identity.Compatible -and $identity.Status-ne 'PackageConsistent'){throw "Conflicting native renderer proxy: $destination"}
+            return [pscustomobject]@{Path=$destination;Evidence=$identity.Reason;HostAction='Reuse';Startup='Normal';HostItems=@()}
+        }
+        $hostItems+= [pscustomobject]@{path=$destination;name='ReShade64.dll';hash=$pin.files['ReShade64.dll'].sha256;relative='OfficialReShade64.dll';ini=$false;source=$null}
+    } elseif($local) {
+        $destination=Get-NexusFullPath $localDll
+        $manifest=Get-NexusFullPath $localJson
+        $existingDll=Get-NexusHash $destination
+        $existingJson=Get-NexusHash $manifest
+        if(($existingDll-or $existingJson) -and ($existingDll-ne $pin.files['ReShade64.dll'].sha256 -or $existingJson-ne $pin.files['ReShade64.json'].sha256)){
+            throw "Incomplete or changed native Vulkan private layer at $privateDir."
+        }
+        if($existingDll){
+            return [pscustomobject]@{Path=$destination;Evidence='Verified per-game official Vulkan layer';HostAction='Reuse';Startup='LaunchNativeVulkan';HostItems=@()}
+        }
+        foreach($pair in @(@($destination,'ReShade64.dll'),@($manifest,'ReShade64.json'))){
+            $hostItems+=[pscustomobject]@{path=$pair[0];name=$pair[1];hash=$pin.files[$pair[1]].sha256;relative=$pair[1];ini=$false;source=$null}
+        }
+    }
+    if ($Prepare) {
+        if (!$OfficialSetupPath -and !$OfficialInputDirectory){throw 'Supply the verified official full Add-on Setup or input directory.'}
+        $prepared=Read-BridgeOfficialInput $pin $OfficialInputDirectory $OfficialSetupPath
+        foreach($item in $hostItems){
+            $data=$prepared[$item.name]
+            if(!$data -or $data.hash-ne $item.hash){throw "Missing official host input $($item.name)"}
+            if($data.origin-eq 'OfficialSetup'){$item|Add-Member -NotePropertyName HostData -NotePropertyValue $data.data}
+            else{$item.source=$data.source}
+        }
+    }
+    return [pscustomobject]@{Path=$destination;Evidence='Official ReShade 6.9.1 full Add-on';HostAction='Install';Startup=if($local){'LaunchNativeVulkan'}else{'Normal'};HostItems=$hostItems}
+}
+
+function Assert-NnmNativeOwnership($Ownership,[string]$GameDir,[string[]]$Paths){
+    if(!$Ownership){return}
+    if(Get-BridgeRhiMarker $GameDir $false){throw 'RHI ownership changed; use RHI.'}
+    foreach($record in $Ownership.records){if((Get-NexusHash $record.path)-ine $record.hash -or [IO.Directory]::Exists($record.path)){throw 'RHI ownership changed during the operation.'}}
+    foreach($path in $Paths){
+        $relative=[IO.Path]::GetRelativePath($GameDir,$path).Replace('\','/')
+        if(Test-BridgeRhiClaim $Ownership $relative){throw "RHI owns destination $path."}
+    }
+}
+function Get-NnmNativeStatus($State,[string]$Exe,[string]$JournalPath) {
+    $rows=@($State.games|Where-Object exe -IEQ $Exe)
+    $pending=$false
+    if([IO.File]::Exists($JournalPath)){
+        $j=Get-Content -Raw -LiteralPath $JournalPath|ConvertFrom-Json
+        $pending=$j.PSObject.Properties['exe'] -and $j.exe-ieq $Exe
+    }
+    if($rows.Count -gt 1){return [pscustomobject]@{status='Conflict';exe=$Exe;reason='Multiple native installation routes.'}}
+    if(!$rows.Count){
+        $dir=[IO.Path]::GetDirectoryName($Exe)
+        return [pscustomobject]@{status=if($pending){'Pending'}elseif(Test-Path -LiteralPath (Join-Path $dir 'renodx-dlss5.addon64')){'External'}else{'NotInstalled'};exe=$Exe;pending=$pending}
+    }
+    $game=$rows[0]
+    $intact=$true
+    foreach($path in @($game.paths)){
+        $record=@($State.files|Where-Object path -IEQ $path)
+        if($record.Count-ne 1){$intact=$false;continue}
+        if($path -like '*ReShade.ini'){continue}
+        if((Get-NexusHash (Get-NexusFullPath $path))-ine $record[0].hash){$intact=$false}
+    }
+    $version=''
+    $vf=Join-Path $game.addonDir 'NR-Nexus/VERSION.txt'
+    if([IO.File]::Exists($vf) -and ([IO.File]::ReadAllLines($vf)[0] -match '^Version: (.+)$')){$version=$Matches[1]}
+    $hostHash=Get-NexusHash $game.host
+    if(!$hostHash){$intact=$false}
+    $startup=if($game.host -ieq (Join-Path ([IO.Path]::GetDirectoryName($Exe)) 'NR-Nexus-Vulkan/ReShade64.dll')){'LaunchNativeVulkan'}else{'Normal'}
+    [pscustomobject]@{status=if($pending){'Pending'}elseif($intact){'Installed'}else{'Incomplete'};exe=$Exe;mode=(Get-NexusLedgerMode $game);version=$version;pending=$pending;startup=$startup;config=$game.config;addonDir=$game.addonDir;host=$game.host;hostHash=$hostHash;installedAddonSha256=(Get-NexusHash (Join-Path $game.addonDir 'renodx-dlss5.addon64'))}
+}
+
 function Invoke-NexusManagement {
 if ($request -in 'Plan','Apply') {
     if (-not $Operation) { throw 'Specify -Operation Install or Uninstall.' }
     if ($request -eq 'Apply' -and -not $ExpectedPlan -and -not $WhatIf) { throw 'Apply requires the confirmed plan token.' }
     $Action = $Operation
-} elseif ($structured -and $request -ne 'List' -and -not $WhatIf) {
+} elseif ($structured -and $request -notin 'List','HostPlan','Status','Recover','LaunchNativeVulkan' -and -not $WhatIf) {
     throw 'Structured execution requires -Action Apply, explicit operation and confirmed plan token.'
 }
 if ($request -ne "List" -and -not $GameExe) {
@@ -63,11 +180,73 @@ if ($request -eq 'List') {
     })}
 }
 $exe = Assert-NexusGameExe $GameExe
+$gameDirNative=[IO.Path]::GetDirectoryName($exe)
+if($ManagedNative -and $TestStoreRoot -and !$exe.StartsWith($TestStoreRoot.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Test isolation requires a game within the sandbox.'}
+$nnmOwnership=$null
+if($ManagedNative){
+    $nnmOwnership=Read-BridgeRhiOwnership $gameDirNative -IncludeBin -IncludeWin64
+    $null=Read-BridgeGraphicsLinks $gameDirNative $nnmOwnership 'Inspect'
+    $marker=Get-BridgeRhiMarker $gameDirNative $false
+    if($marker){$nnmOwnership.method=$marker}
+    if($nnmOwnership.method){return [pscustomobject]@{status='RhiManaged';exe=$exe;reason=("RHI owns the installation: "+$nnmOwnership.method)}}
+    if($request -eq 'Status'){return Get-NnmNativeStatus $state $exe $journalPath}
+    if($request -eq 'HostPlan'){
+        $prior=@($state.games|Where-Object{$_.exe-ieq $exe -and (Get-NexusLedgerMode $_)-eq $Mode})
+        $hostPlan=Get-NnmNativeHost $exe $Mode $prior
+        return [pscustomobject]@{status='Ready';exe=$exe;host=[pscustomobject]@{path=$hostPlan.Path;action=$hostPlan.HostAction;evidence=$hostPlan.Evidence};startup=$hostPlan.Startup;targetToken=(Get-NexusPlanToken ([ordered]@{exeHash=(Get-NexusHash $exe);hostHash=(Get-NexusHash $hostPlan.Path);hostPath=$hostPlan.Path;ledger=$initialLedgerHash;journal=$initialJournalHash;ownership=$nnmOwnership.records;config=(Get-NexusHash (Join-Path $gameDirNative 'ReShade.ini'))}))}
+    }
+    if($request -eq 'LaunchNativeVulkan'){
+        if($TestStoreRoot){throw 'Test native launch is disabled.'}
+        $status=Get-NnmNativeStatus $state $exe $journalPath
+        if($status.status-ne 'Installed' -or $status.startup-ne 'LaunchNativeVulkan'){throw 'No verified local native Vulkan layer is installed.'}
+        $manifest=Join-Path ([IO.Path]::GetDirectoryName($status.host)) 'ReShade64.json'
+        $pin=Read-BridgeOfficialLock ([IO.File]::ReadAllBytes((Join-Path $PSScriptRoot '../Bridge/reshade-official.lock.json')))
+        if((Get-NexusHash $status.host)-ne $pin.files['ReShade64.dll'].sha256 -or (Get-NexusHash $manifest)-ne $pin.files['ReShade64.json'].sha256){throw 'Local Vulkan layer verification failed.'}
+        $start=[Diagnostics.ProcessStartInfo]::new($exe)
+        $start.WorkingDirectory=$gameDirNative;$start.UseShellExecute=$false
+        Set-BridgeLayerEnvironment $start ([IO.Path]::GetDirectoryName($status.host)) ''
+        foreach($argument in $GameArguments){$start.ArgumentList.Add($argument)}
+        $process=[Diagnostics.Process]::Start($start)
+        try{return [pscustomobject]@{status='Launched';pid=$process.Id;exe=$exe}}finally{$process.Dispose()}
+    }
+}
 $compatibility = Join-Path $PSScriptRoot 'Compatibility.ini'
 if ($Action -eq 'Install' -and (Get-NexusIniValue $compatibility ([IO.Path]::GetFileName($exe)) 'Banned') -eq '1') {
     throw "ReShade upstream explicitly does not support installation in this game: $exe (Compatibility.ini Banned=1)."
 }
 $previous = @($state.games | Where-Object { $_.exe -ieq $exe -and (Get-NexusLedgerMode $_) -eq $Mode })
+if($request -eq 'Recover'){
+    if(!$initialJournalHash){return [pscustomobject]@{status='NoInterruptedTransaction';exe=$exe}}
+    $pending=Get-Content -LiteralPath $journalPath -Raw|ConvertFrom-Json
+    if(!$pending.PSObject.Properties['exe'] -or $pending.exe-ine $exe -or (Get-NexusLedgerMode $pending)-ne $Mode -or $pending.id-notmatch '^[a-f0-9]{32}$'){throw 'Interrupted transaction belongs to a different game or mode.'}
+    if(@(Get-CimInstance Win32_Process -Filter ("Name='"+[IO.Path]::GetFileName($exe).Replace("'","''")+"'")|Where-Object ExecutablePath -IEQ $exe).Count){throw 'Close the game before recovery.'}
+    if(!$pending.PSObject.Properties['allowedPaths']){throw 'Use the original Plan/Apply recovery for this older native transaction.'}
+    $allowed=@($pending.allowedPaths)
+    foreach($op in $pending.ops){
+        $opPath=Get-NexusFullPath $op.path
+        if($opPath-notin $allowed -or $opPath-ine $op.path){throw "Unexpected recovery path $opPath"}
+        if($op.before -and $state.lastTransaction-ne $pending.id){
+            $expectedDir=Join-Path $stateRoot ('transaction-'+$pending.id)
+            if((Split-Path (Get-NexusFullPath $op.backup) -Parent)-ine $expectedDir -or
+               [IO.Path]::GetFileName($op.backup)-notmatch '^backup-[a-f0-9]{32}$' -or (Get-NexusHash $op.backup)-ine $op.before){throw 'Recovery backup missing or changed.'}
+        }elseif(!$op.before -and $op.backup){throw 'Unexpected recovery backup.'}
+    }
+    foreach($dir in $pending.dirs){$prefix=(Get-NexusFullPath $dir).TrimEnd('\')+'\';if(!@($allowed|Where-Object{$_.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)}).Count){throw 'Unexpected recovery directory.'}}
+    $lock=[IO.File]::Open((Join-Path $stateRoot 'transaction.lock'),'OpenOrCreate','ReadWrite','None')
+    try {
+        if((Get-NexusHash $journalPath)-ne $initialJournalHash -or (Get-NexusHash $ledgerPath)-ne $initialLedgerHash){throw 'Recovery state changed.'}
+        Assert-NnmNativeOwnership $nnmOwnership $gameDirNative $allowed
+        if($state.lastTransaction-ne $pending.id){
+            Undo-NexusFiles $pending
+            foreach($op in $pending.ops){if((Get-NexusHash $op.path)-ine $op.before){throw "Recovery needs review: $($op.path)"}}
+            Remove-NexusRollbackBackups $stateRoot $pending
+        } else {
+            foreach($op in $pending.ops){if($op.backup -and !@($state.files|Where-Object{$_.PSObject.Properties['originalBackup'] -and $_.originalBackup-ieq $op.backup}).Count){Remove-NexusVerifiedBackup $stateRoot $op.backup $op.before}}
+        }
+        [IO.File]::Delete($journalPath)
+        return [pscustomobject]@{status='Recovered';exe=$exe}
+    }finally{$lock.Dispose()}
+}
 $otherGames = @($state.games | Where-Object { $_.exe -ine $exe -or (Get-NexusLedgerMode $_) -ne $Mode })
 if ($previous.Count -gt 1) { throw 'Duplicate game ledger entries.' }
 $plan = $null
@@ -75,8 +254,11 @@ $changes = @()
 $legacy = @{}
 $details = @()
 if ($Action -eq 'Install') {
-    $layer = if ($Mode -eq 'Vulkan') { Find-NexusVulkanHost -GameExe $exe -PackageVulkan $PSScriptRoot } else { Find-NexusDirectXHost -GameExe $exe -PackageVulkan $PSScriptRoot }
+    $layer = if($ManagedNative){Get-NnmNativeHost $exe $Mode $previous -Prepare}
+        elseif ($Mode -eq 'Vulkan') { Find-NexusVulkanHost -GameExe $exe -PackageVulkan $PSScriptRoot } else { Find-NexusDirectXHost -GameExe $exe -PackageVulkan $PSScriptRoot }
     $plan = Get-NexusGamePlan $exe $layer.Path $packageRoot $Mode
+    if($ManagedNative -and $layer.HostItems.Count){$plan.items=@($layer.HostItems)+@($plan.items)}
+    if($ManagedNative){Assert-NnmNativeOwnership $nnmOwnership $gameDirNative @($plan.items.path)}
     if ($previous.Count -and ($previous[0].config -ine $plan.config -or $previous[0].addonDir -ine $plan.addonDir)) {
         throw 'Current ReShade paths differ from the previous installation. Uninstall that ledger entry first.'
     }
@@ -154,6 +336,7 @@ if ($Action -eq 'Install') {
         }
     }
 }
+if($ManagedNative){Assert-NnmNativeOwnership $nnmOwnership $gameDirNative @($details|ForEach-Object path)}
 $allowedRecoveryPaths = @($details | ForEach-Object path)
 if ($previous.Count) { $allowedRecoveryPaths = @($allowedRecoveryPaths + @($previous[0].paths) | Select-Object -Unique) }
 if ($initialJournalHash) {
@@ -176,8 +359,11 @@ if ($structured) {
     $running = @(Get-CimInstance Win32_Process -Filter ("Name='" + [IO.Path]::GetFileName($exe).Replace("'","''") + "'") | Where-Object { $_.ExecutablePath -ieq $exe }).Count -gt 0
     $protectedProxies = @(if ($layer.PSObject.Properties["ProtectedProxies"]) { $layer.ProtectedProxies })
     $tokenData = [ordered]@{operation=$Action;mode=$Mode;exe=$exe;exeHash=(Get-NexusHash $exe);ledgerHash=$initialLedgerHash;journalHash=$initialJournalHash;host=$layer.Path;hostHash=(Get-NexusHash $layer.Path);config=$plan.config;configHash=(Get-NexusHash $plan.config);addonDir=$plan.addonDir;items=$details;shared=$shared;access=$access;protectedProxies=$protectedProxies}
-    $result = [pscustomobject]@{status=if ($running -or $blockedPaths.Count) {'Conflict'} else {'Ready'};reason=if ($running) {'Close the selected game before installing or uninstalling.'} elseif ($blockedPaths.Count) {'One or more destinations are read-only or cannot be inspected.'} elseif ($initialJournalHash) {'An interrupted transaction must be recovered before this action. Refresh after recovery.'} else {''};operation=$Action;mode=$Mode;exe=$exe;host=[pscustomobject]@{path=$layer.Path;sha256=$tokenData.hostHash;action='Reuse';evidence=$layer.Evidence;protectedProxies=@($protectedProxies)};config=$plan.config;addonDir=$plan.addonDir;requiresElevation=($elevationPaths.Count -gt 0);elevationPaths=$elevationPaths;blockedPaths=$blockedPaths;requiresUpgrade=($legacy.Count -gt 0);requiresSharedConfirmation=$shared;recoveryPending=[bool]$initialJournalHash;items=$details;token=(Get-NexusPlanToken $tokenData)}
+    $result = [pscustomobject]@{status=if ($running -or $blockedPaths.Count) {'Conflict'} else {'Ready'};reason=if ($running) {'Close the selected game before installing or uninstalling.'} elseif ($blockedPaths.Count) {'One or more destinations are read-only or cannot be inspected.'} elseif ($initialJournalHash) {'An interrupted transaction must be recovered before this action. Refresh after recovery.'} else {''};operation=$Action;mode=$Mode;exe=$exe;host=[pscustomobject]@{path=$layer.Path;sha256=$tokenData.hostHash;action=if($ManagedNative -and $layer.PSObject.Properties['HostAction']){$layer.HostAction}else{'Reuse'};evidence=$layer.Evidence;protectedProxies=@($protectedProxies)};config=$plan.config;addonDir=$plan.addonDir;requiresElevation=($elevationPaths.Count -gt 0);elevationPaths=$elevationPaths;blockedPaths=$blockedPaths;requiresUpgrade=($legacy.Count -gt 0);requiresSharedConfirmation=$shared;recoveryPending=[bool]$initialJournalHash;items=$details;token=(Get-NexusPlanToken $tokenData)}
     if ($Action -eq 'Install' -and $plan.effectNotice -and -not $result.reason) { $result.reason = $plan.effectNotice }
+    if($ManagedNative){
+        $result|Add-Member -NotePropertyName startup -NotePropertyValue $(if($layer.PSObject.Properties['Startup']){$layer.Startup}else{'Normal'})
+    }
     if ($request -eq 'Plan' -or $WhatIf) { return $result }
     if ($result.status -ne 'Ready') { return $result }
     if ($request -eq 'Apply' -and $ExpectedPlan -ne $result.token) { throw 'Plan changed. Refresh the preview before continuing.' }
@@ -223,10 +409,16 @@ try {
             if ((Get-NexusHash (Get-NexusFullPath $detail.path)) -ne $detail.before) { throw "File changed since preview: $($detail.path)" }
         }
     }
+    if($ManagedNative){
+        Assert-NnmNativeOwnership $nnmOwnership $gameDirNative $allowedRecoveryPaths
+        if($previous.Count -and $Action-eq 'Install' -and !$changes.Count){
+            $result.status='Completed';return $result
+        }
+    }
     $tx = [guid]::NewGuid().ToString('N')
     $txDir = Join-Path $stateRoot "transaction-$tx"
     [void][IO.Directory]::CreateDirectory($txDir)
-    $journal = [pscustomobject]@{id=$tx; exe=$exe; mode=$Mode; ops=@(); dirs=@()}
+    $journal = [pscustomobject]@{id=$tx; exe=$exe; mode=$Mode; ops=@(); dirs=@();allowedPaths=$allowedRecoveryPaths}
     Save-NexusJson $journalPath $journal
     try {
         $mutations = 0
@@ -243,7 +435,14 @@ try {
                 (-not $record.Count -or -not $record[0].owned -or $actual -ne $record[0].hash)) {
                 throw "File changed since preview: $($item.path)"
             }
-            Invoke-NexusFileMutation $state $journal $journalPath $txDir $item ($Action -eq 'Uninstall')
+            if($ManagedNative){Assert-NnmNativeOwnership $nnmOwnership $gameDirNative @($item.path)}
+            $hostStage=$null
+            if($item.PSObject.Properties['HostData']){
+                $hostStage=Join-Path $txDir ('official-'+[guid]::NewGuid().ToString('N'))
+                [IO.File]::WriteAllBytes($hostStage,$item.HostData);$item.source=$hostStage
+            }
+            try { Invoke-NexusFileMutation $state $journal $journalPath $txDir $item ($Action -eq 'Uninstall') }
+            finally { if($hostStage){[IO.File]::Delete($hostStage)} }
             $mutations++
             if ($TestFailAfter -gt 0 -and $mutations -eq $TestFailAfter) { throw 'Injected test failure.' }
         }
@@ -287,6 +486,7 @@ try {
                 @($state.games | Where-Object { @($_.paths) -contains $path }).Count -gt 0
             })
         }
+        if($ManagedNative){Assert-NnmNativeOwnership $nnmOwnership $gameDirNative $allowedRecoveryPaths}
         $state.lastTransaction = $tx
         Save-NexusJson $ledgerPath $state
         [IO.File]::Delete($journalPath)
@@ -335,7 +535,9 @@ try {
         }
     } catch {
         if ([IO.File]::Exists($journalPath)) {
+            if($ManagedNative){Assert-NnmNativeOwnership $nnmOwnership $gameDirNative $allowedRecoveryPaths}
             Undo-NexusFiles $journal
+            if($ManagedNative){foreach($op in $journal.ops){if((Get-NexusHash $op.path)-ine $op.before){throw "Recovery needs manual review: $($op.path)"}}}
             Remove-NexusRollbackBackups $stateRoot $journal
             [IO.File]::Delete($journalPath)
         }

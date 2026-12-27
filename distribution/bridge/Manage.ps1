@@ -20,6 +20,7 @@ param(
     [string]$ConverterCache,
     [string]$ConverterArchive,
     [switch]$AcceptDependencies,
+    [string]$ExpectedPlan,
     [ValidateSet('Download','ConverterFirst','ConverterLast','BridgeFirst','BeforeCommit','AfterCommit')][string]$TestFailureStep,
     [switch]$TestInterrupt
 )
@@ -178,60 +179,6 @@ function Test-BridgeWglReference([string]$Entry) {
     # LoadLibraryEx can supply the extension. Detect aliases before requiring
     # the exact filename. ReShade preserves spaces inside a comma-separated list.
     return $Entry.Trim() -match '(^|[/\\])nexus-wgl(32|64)(\.dll)?$'
-}
-
-function Get-BridgeRhiMarker([string]$Directory, [bool]$Converted) {
-    # The RHI bridge can have a valid receipt even if its shared manifest is lost.
-    $markers = @('.rhi-nexus-bridge-pending.json','NR-Nexus-Carrier/rhi-bridge-install.json','NR-Nexus-Carrier/NR-Nexus/rhi-nr-nexus.txt')
-    if ($Converted) {
-        $markers += 'rhi_install.txt','.rhi-legacy-graphics.json','.rhi-legacy-graphics.pending','RDXC_VULKAN_FOOTPRINT'
-    }
-    foreach ($name in $markers) {
-        if (Test-Path -LiteralPath (Join-Path $Directory $name)) { return $name }
-    }
-}
-
-function Read-BridgeGraphicsLinks([string]$Directory, $Ownership) {
-    $path = Get-NexusFullPath (Join-Path $Directory '.rhi-graphics-dependencies.json')
-    $hash = Get-NexusHash $path
-    $links = @()
-    if ($hash) {
-        $links = @(Get-Content -Raw -LiteralPath $path | ConvertFrom-Json)
-        foreach ($link in $links) {
-            if (!$link.Plugin -or $link.Executable -ne [IO.Path]::GetFileName($link.Executable) -or
-                $link.Bits -notin 32,64 -or $link.Route -notin 'dgvoodoo-dx11','dgvoodoo-glide-dx11','d3d8to9','dxvk-dx8',
-                    'dgvoodoo-dx12','dgvoodoo-glide-dx12','dgvoodoo-dx9-dx11','dgvoodoo-dx9-dx12' -or
-                $link.Pending -isnot [bool]) { throw 'Invalid RHI graphics dependency link.' }
-            if ($link.Pending) {
-                if ($Action -ne 'Inspect') { throw 'RHI owns a pending graphics dependency operation. Finish recovery in RHI.' }
-                $Ownership.method = 'RHI pending graphics dependency operation'
-            }
-            if ($link.Plugin -eq 'NrNexus') { $Ownership.method = 'NrNexus' }
-            if ($link.PSObject.Properties['Files'] -and $link.Files) {
-                foreach ($file in $link.Files.PSObject.Properties) {
-                    $relative = $file.Name.Replace('\','/')
-                    Assert-BridgeRelativePath $relative
-                    if ($file.Value -notmatch '^[0-9a-f]{64}$') { throw 'Invalid RHI graphics dependency hash.' }
-                    $Ownership.claims[$relative] = $true
-                }
-            }
-        }
-    } elseif ([IO.Directory]::Exists($path)) { throw 'Expected an RHI graphics dependency file.' }
-    $Ownership.records += [pscustomobject]@{path=$path;hash=$hash}
-    foreach ($name in '.rhi-legacy-graphics.json','.rhi-legacy-graphics.pending','RDXC_VULKAN_FOOTPRINT') {
-        $receipt = Get-NexusFullPath (Join-Path $Directory $name)
-        if ([IO.Directory]::Exists($receipt)) {
-            if ($Action -ne 'Inspect') { throw "RHI owns a graphics installation. $name" }
-            $Ownership.method = $name
-        }
-        $receiptHash = Get-NexusHash $receipt
-        if ($receiptHash -and $name -eq '.rhi-legacy-graphics.pending') {
-            if ($Action -ne 'Inspect') { throw 'RHI owns a pending graphics installation.' }
-            $Ownership.method = $name
-        }
-        $Ownership.records += [pscustomobject]@{path=$receipt;hash=$receiptHash}
-    }
-    return ,$links
 }
 
 function Assert-BridgeRhiUnchanged {
@@ -490,7 +437,7 @@ function Invoke-BridgeManagement {
     $includeBin = $Action -eq 'Recover' -or (Test-BridgeRendererFolder (Join-Path $gameDir 'bin'))
     $includeWin64 = $Action -eq 'Recover' -or ($image.bits -eq 64 -and (Test-BridgeRendererFolder (Join-Path $gameDir 'bin/win64')))
     $ownership = Read-BridgeRhiOwnership $gameDir -IncludeBin:$includeBin -IncludeWin64:$includeWin64
-    $graphicsLinks = Read-BridgeGraphicsLinks $gameDir $ownership
+    $graphicsLinks = Read-BridgeGraphicsLinks $gameDir $ownership $Action
     $marker = Get-BridgeRhiMarker $gameDir ([bool]$LegacyApi)
     if ($marker) { $ownership.method = $marker }
     $renderer = $null
@@ -585,6 +532,41 @@ function Invoke-BridgeManagement {
         elseif ($unresolved.ContainsKey($selected)) { $modules = $unresolved[$selected] }
         $proxy = Get-BridgeProxy $selected $renderer
         Show-BridgeNotices $modules $proxy
+        $installation = [pscustomobject]@{status='NotInstalled';version='';api='';startup='';pending=$false;source='';sourceConfig=$ini;carrierConfig=(Join-Path $carrierDir 'ReShade.ini');installedAddonSha256=(Get-NexusHash (Join-Path $carrierDir 'renodx-dlss5.addon64'))}
+        if ([IO.File]::Exists($journalPath)) {
+            $installation.status='Pending'; $installation.pending=$true
+        }
+        if ([IO.File]::Exists($ledger)) {
+            $installed=Get-Content -LiteralPath $ledger -Raw|ConvertFrom-Json
+            if ($installed.schema -ne 1 -or $installed.exe -ine $exe) {
+                $installation.status='Conflict'
+            } else {
+                $installation.api=$installed.api; $installation.version=$installed.version; $installation.source=$installed.source
+                $installation.startup=if($installed.api -eq 'Vulkan'){'LaunchVulkan'}else{'Normal'}
+                if (!$installation.pending) {
+                    $intact=$true
+                    foreach($row in $installed.files){
+                        $path=Get-BridgeDestination $row.relative
+                        # Player-edited configuration remains valid; other owned payload must match.
+                        if($row.relative -like '*ReShade.ini'){continue}
+                        if ((Get-NexusHash $path) -ine $row.hash){$intact=$false}
+                    }
+                    if($installed.PSObject.Properties['dependency'] -and $installed.dependency){
+                        $ownedMembers=Assert-BridgeDependencyRecord $installed.dependency
+                        foreach($member in $ownedMembers.Keys){
+                            if($member -eq 'dgVoodoo.conf'){continue}
+                            if((Get-NexusHash (Get-BridgeConverterDestination $member $installed.dependency)) -ine $ownedMembers[$member]){$intact=$false}
+                        }
+                    }
+                    $installation.status=if($installed.api -and $intact){'Installed'}elseif($installed.api){'Incomplete'}else{'NotInstalled'}
+                }
+            }
+        } elseif (!$installation.pending -and (Test-Path -LiteralPath (Join-Path $gameDir $addon))) { $installation.status='External' }
+        if($ownership.method){$installation.status='RhiManaged'}
+        $observedNames=@('dxgi.dll','d3d9.dll','d3d10.dll','d3d11.dll','d3d12.dll','opengl32.dll','ddraw.dll','d3dimm.dll','d3d8.dll','dgVoodoo.conf','glide.dll','glide2x.dll','glide3x.dll','renodx-dlss5.addon64','ReShade.ini')
+        if($proxy){$observedNames+=$proxy}
+        $targetFacts=@(foreach($name in ($observedNames|Sort-Object -Unique)){[pscustomobject]@{relative=$name;hash=(Get-NexusHash (Get-NexusFullPath (Join-Path $gameDir $name)))}})
+        $targetToken=Get-NexusPlanToken ([ordered]@{exe=$exe;exeHash=$exeHash;bits=$image.bits;selected=$selected;route=if($autoPlan){$autoPlan.route};ledger=(Get-NexusHash $ledger);journal=(Get-NexusHash $journalPath);ownership=$ownership.records;facts=$targetFacts})
         return [pscustomobject]@{
             game=$exe; bits=$image.bits; largeAddressAware=$image.largeAddressAware
             x86AddressSpaceGiB=$image.x86AddressSpaceGiB; banned=$banned
@@ -596,7 +578,7 @@ function Invoke-BridgeManagement {
             builtInDxvk=[bool]$builtInDxvk
             proxy=$proxy
             legacy=$legacy
-            graphicsPlan=$autoPlan
+            graphicsPlan=$autoPlan;installation=$installation;targetToken=$targetToken
             rhiMethod=$ownership.method
             route=if ($banned) { 'Blocked' }
                 elseif ($ownership.method) { 'RhiManaged' }
@@ -683,7 +665,7 @@ function Invoke-BridgeManagement {
         # of an installed proxy must still be checked at its original location.
         if (!$includeWin64 -and @($old.Keys -like 'bin/win64/*').Count) {
             $ownership = Read-BridgeRhiOwnership $gameDir -IncludeWin64
-            $graphicsLinks = Read-BridgeGraphicsLinks $gameDir $ownership
+            $graphicsLinks = Read-BridgeGraphicsLinks $gameDir $ownership $Action
             if ($ownership.method -and $Action -eq 'Update') {
                 throw "RHI already manages neural rendering ($($ownership.method)). Use RHI to change it."
             }
@@ -1195,6 +1177,9 @@ function Invoke-BridgeManagement {
             rhiInputFiles=if ($mode) { $payload.rhiInputFiles } else { 0 }
             rhiInputBytes=if ($mode) { $payload.rhiInputBytes } else { 0 }
         }
+        $confirmData=[ordered]@{action=$Action;exe=$exe;exeHash=$exeHash;api=$result.api;bits=$image.bits;version=$result.version;source=$result.source;ledger=(Get-NexusHash $ledger);journal=(Get-NexusHash $journalPath);ownership=$ownership.records;host=$result.hostSource;legacy=if($result.legacy){[ordered]@{api=$result.legacy.api;adapter=$result.legacy.adapter;renderer=$result.legacy.renderer;bits=$result.legacy.bits;hashes=@((Get-BridgeHashTable $result.legacy.hashes).GetEnumerator()|Sort-Object Key|ForEach-Object{[ordered]@{name=$_.Key;hash=$_.Value}})}};changes=@($changes|Sort-Object relative|ForEach-Object{[ordered]@{relative=$_.relative;before=$_.before;hash=$_.hash;remove=$_.remove}})}
+        $result|Add-Member -NotePropertyName token -NotePropertyValue (Get-NexusPlanToken $confirmData)
+        if($ExpectedPlan -and $result.token -cne $ExpectedPlan){throw 'Plan changed. Refresh the preview before continuing.'}
         Assert-BridgeRhiUnchanged
         Assert-BridgeAdapterUnchanged -BeforeDeployment
         if ($WhatIf) {

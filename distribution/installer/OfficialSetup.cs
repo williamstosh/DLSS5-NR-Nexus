@@ -146,7 +146,7 @@ namespace NexusSetup
         [DllImport("wintrust.dll", ExactSpelling = true)]
         private static extern uint WinVerifyTrust(IntPtr hwnd, ref Guid action, ref TrustData data);
 
-        private static uint VerifyAuthenticode(string path)
+        internal static uint VerifyAuthenticode(string path)
         {
             var file = new TrustFile { Size = (uint)Marshal.SizeOf(typeof(TrustFile)), Path = path };
             IntPtr buffer = Marshal.AllocHGlobal((int)file.Size);

@@ -689,6 +689,60 @@ function Read-BridgeRhiOwnership([string]$Directory, [switch]$IncludeBin, [switc
     return [pscustomobject]@{records=$records;claims=$claims;method=$method}
 }
 
+function Get-BridgeRhiMarker([string]$Directory, [bool]$Converted) {
+    # The RHI bridge can have a valid receipt even if its shared manifest is lost.
+    $markers = @('.rhi-nexus-bridge-pending.json','NR-Nexus-Carrier/rhi-bridge-install.json','NR-Nexus-Carrier/NR-Nexus/rhi-nr-nexus.txt')
+    if ($Converted) {
+        $markers += 'rhi_install.txt','.rhi-legacy-graphics.json','.rhi-legacy-graphics.pending','RDXC_VULKAN_FOOTPRINT'
+    }
+    foreach ($name in $markers) {
+        if (Test-Path -LiteralPath (Join-Path $Directory $name)) { return $name }
+    }
+}
+
+function Read-BridgeGraphicsLinks([string]$Directory, $Ownership, [string]$ActionName='Inspect') {
+    $path = Get-NexusFullPath (Join-Path $Directory '.rhi-graphics-dependencies.json')
+    $hash = Get-NexusHash $path
+    $links = @()
+    if ($hash) {
+        $links = @(Get-Content -Raw -LiteralPath $path | ConvertFrom-Json)
+        foreach ($link in $links) {
+            if (!$link.Plugin -or $link.Executable -ne [IO.Path]::GetFileName($link.Executable) -or
+                $link.Bits -notin 32,64 -or $link.Route -notin 'dgvoodoo-dx11','dgvoodoo-glide-dx11','d3d8to9','dxvk-dx8',
+                    'dgvoodoo-dx12','dgvoodoo-glide-dx12','dgvoodoo-dx9-dx11','dgvoodoo-dx9-dx12' -or
+                $link.Pending -isnot [bool]) { throw 'Invalid RHI graphics dependency link.' }
+            if ($link.Pending) {
+                if ($ActionName -ne 'Inspect') { throw 'RHI owns a pending graphics dependency operation. Finish recovery in RHI.' }
+                $Ownership.method = 'RHI pending graphics dependency operation'
+            }
+            if ($link.Plugin -eq 'NrNexus') { $Ownership.method = 'NrNexus' }
+            if ($link.PSObject.Properties['Files'] -and $link.Files) {
+                foreach ($file in $link.Files.PSObject.Properties) {
+                    $relative = $file.Name.Replace('\','/')
+                    Assert-BridgeRelativePath $relative
+                    if ($file.Value -notmatch '^[0-9a-f]{64}$') { throw 'Invalid RHI graphics dependency hash.' }
+                    $Ownership.claims[$relative] = $true
+                }
+            }
+        }
+    } elseif ([IO.Directory]::Exists($path)) { throw 'Expected an RHI graphics dependency file.' }
+    $Ownership.records += [pscustomobject]@{path=$path;hash=$hash}
+    foreach ($name in '.rhi-legacy-graphics.json','.rhi-legacy-graphics.pending','RDXC_VULKAN_FOOTPRINT') {
+        $receipt = Get-NexusFullPath (Join-Path $Directory $name)
+        if ([IO.Directory]::Exists($receipt)) {
+            if ($ActionName -ne 'Inspect') { throw "RHI owns a graphics installation. $name" }
+            $Ownership.method = $name
+        }
+        $receiptHash = Get-NexusHash $receipt
+        if ($receiptHash -and $name -eq '.rhi-legacy-graphics.pending') {
+            if ($ActionName -ne 'Inspect') { throw 'RHI owns a pending graphics installation.' }
+            $Ownership.method = $name
+        }
+        $Ownership.records += [pscustomobject]@{path=$receipt;hash=$receiptHash}
+    }
+    return ,$links
+}
+
 function Test-BridgeRhiClaim($Ownership, [string]$Relative) {
     while ($Relative) {
         if ($Ownership.claims.ContainsKey($Relative)) { return $true }
