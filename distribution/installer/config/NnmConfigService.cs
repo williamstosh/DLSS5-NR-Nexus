@@ -326,7 +326,7 @@ namespace NexusSetup
             if(field.Kind=="number")return (double)(float)Double.Parse(raw,Inv);
             return raw;
         }
-        void PrepareProfile(NnmConfigDocument d,Dictionary<string,NnmIni> docs,List<Tuple<string,byte[],string>> staged,out FileStream profileLock,string customId=null,string customName=null,Dictionary<string,string> customChanges=null,bool renameOnly=false,Dictionary<string,object> importedSlot=null){
+        void PrepareProfile(NnmConfigDocument d,Dictionary<string,NnmIni> docs,List<Tuple<string,byte[],string>> staged,Dictionary<string,string> gameChanges,out FileStream profileLock,string customId=null,string customName=null,Dictionary<string,string> customChanges=null,bool renameOnly=false,Dictionary<string,object> importedSlot=null){
             profileLock=null;var id=customId??d.RequestedPreset;if(String.IsNullOrEmpty(id)||!SlotIds.Contains(id))return;
             if(d.ProfileConflict)throw new InvalidOperationException("The saved profile belongs to another executable or was not recognized. Reload the game profile before saving.");
             string runtime=d.CarrierIni??d.NativeIni;if(runtime==null||String.IsNullOrEmpty(d.ProfileOwner))throw new InvalidOperationException("The installed runtime owner could not be verified.");
@@ -394,8 +394,21 @@ namespace NexusSetup
                 // The official Slot stores its request, including any explicit overrides.
                 if(d.SingleProfiles&&customId==null){
                     var savedOverrides=Obj(Get(slot,"overrides"));
+                    if(savedOverrides==null)throw new InvalidDataException("Invalid official profile overrides.");
+                    var recipe=OfficialRecipe(d,id);
+                    // Only the staged settings can be edits. A dense live snapshot also
+                    // contains dormant ratios and the machine's current FG preferences.
+                    foreach(var field in d.Fields.Where(x=>x.SlotManaged&&gameChanges.ContainsKey(x.Key))){
+                        object previousOverride;string shipped;
+                        var value=snapshot[field.Key];
+                        if(savedOverrides.TryGetValue(field.Key,out previousOverride)
+                           &&Object.Equals(value,TypedValue(field,Validate(field,ValueString(previousOverride,field.Kind)))))continue;
+                        if(recipe.TryGetValue(field.Key,out shipped)&&Object.Equals(value,TypedValue(field,Validate(field,shipped))))
+                            savedOverrides.Remove(field.Key);
+                        else savedOverrides[field.Key]=value;
+                    }
                     foreach(var field in d.Fields.Where(x=>x.InheritMissing||x.Key.StartsWith("NRDLSSSRRatio",StringComparison.Ordinal)))
-                        if(savedOverrides==null||!savedOverrides.ContainsKey(field.Key))stored.Remove(field.Key);
+                        if(!savedOverrides.ContainsKey(field.Key))stored.Remove(field.Key);
                 }
                 if(importedSlot!=null)slot["overrides"]=new Dictionary<string,object>();
                 if(importedSlot==null&&ArchivesGuides(d)){
@@ -611,7 +624,7 @@ namespace NexusSetup
             var staged=new List<Tuple<string,byte[],string>>();FileStream profileLock=null;
             string journal=JournalPath(d);bool journalCreated=false;
             try{
-                PrepareProfile(d,docs,staged,out profileLock,customId,customName,customChanges,renameOnly,importedSlot);
+                PrepareProfile(d,docs,staged,changes,out profileLock,customId,customName,customChanges,renameOnly,importedSlot);
                 foreach(var ini in docs.Values){
                     var after=ini.Bytes();if(ini.Hash==Hash(after))continue;
                     staged.Add(Tuple.Create(ini.Path,after,ini.Hash));

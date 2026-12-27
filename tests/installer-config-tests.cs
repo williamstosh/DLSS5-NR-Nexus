@@ -38,6 +38,8 @@ class NnmConfigHarness {
     var fresh=svc.Open(exe,"2.3.0",ini);
     Check(Field(fresh,"NRHdrBackend").Value=="2"&&Field(fresh,"NRPasses").Value=="2","quality saved and independent");
     Check(Directory.GetFiles(profiles,"slots.json",SearchOption.AllDirectories).Length==1,"slot metadata actual owner");
+    var historicalMax=NnmConfigService.Obj(NnmConfigService.Obj(fresh.Profile["slots"])["official_max"]);
+    Check(!fresh.SingleProfiles&&NnmConfigService.Obj(historicalMax["overrides"]).Count==0,"historical 2.3 selection retains its profile semantics");
     var bridge=Path.Combine(root,"bridge");Directory.CreateDirectory(bridge);var bexe=Path.Combine(bridge,"nnmfixture-bridge.exe");File.WriteAllBytes(bexe,new byte[]{2});var src=Path.Combine(bridge,"ReShade.ini");var cdir=Path.Combine(bridge,"NR-Nexus-Carrier");Directory.CreateDirectory(cdir);File.WriteAllBytes(Path.Combine(cdir,"nexus-carrier.exe"),new byte[]{3});var carrier=Path.Combine(cdir,"ReShade.ini");
     File.WriteAllText(src,"[RenoDX.DLSS5]\nNRFullscreenMode=0\nOtherSource=keep\n[NR-Nexus-Bridge]\nEnabled=1\n");
     File.WriteAllText(carrier,"[RenoDX.DLSS5]\nNRIntensity=0.5\nOtherCarrier=keep\n");
@@ -287,6 +289,38 @@ class NnmConfigHarness {
                &&request["NRDLSSSRPreset"]=="100"&&request["NRIndependentFG"]=="1"&&request[input]=="5"&&request["NeuralUplift"]=="1","official request "+id);
             Check(!new[]{native,"NRAdaptiveTargetFPS","NRStreamlineLimiter","NRVideoSRMode","NRHdrBackend","NRIndependentFGBackend"}.Any(request.ContainsKey),"independent preferences and hardware selections remain unchanged");
         }
+        var manualIni=Path.Combine(root,"manual-v5.ini");
+        File.WriteAllText(manualIni,"[RenoDX.DLSS5]\nNRDLSSSRRatioNativeAA=5500\nNRIndependentFGBackend=2\nNRAdaptiveTargetFPS=101\n");
+        var manualDoc=svc.Open(exe,version,manualIni);
+        var editedLite=svc.PresetValues(manualDoc,"official_lite");
+        editedLite["NRResolutionScale"]="0.625";editedLite["NRDLSSSRPreset"]="10";editedLite[globalScale]="5000";
+        editedLite["NRHdrBackend"]="2";
+        Check(svc.Save(manualDoc,editedLite).Status=="Saved","save edited Lite from the Manager preview");
+        var manualSlot=NnmConfigService.Obj(NnmConfigService.Obj(manualDoc.Profile["slots"])["official_lite"]);
+        var manualOverrides=NnmConfigService.Obj(manualSlot["overrides"]);
+        Check(manualOverrides.Count==3&&new[]{"NRResolutionScale","NRDLSSSRPreset",globalScale}.All(manualOverrides.ContainsKey)
+            &&!NnmConfigService.Obj(manualSlot["snapshot"]).ContainsKey(native)
+            &&!NnmConfigService.Obj(manualSlot["snapshot"]).ContainsKey("NRIndependentFGBackend"),
+            "only edited profile settings become overrides, excluding device defaults, inactive ratios and HDR");
+        Check(svc.Save(manualDoc,svc.PresetValues(manualDoc,"official_balanced")).Status=="Saved","switch away from edited Lite");
+        manualDoc=svc.Open(exe,version,manualIni);
+        var beforeCancel=File.ReadAllBytes(manualDoc.ProfilePath);
+        var cancelledLite=svc.PresetValues(manualDoc,"official_lite");
+        Check(cancelledLite["NRResolutionScale"]=="0.625"&&cancelledLite["NRDLSSSRPreset"]=="10"&&cancelledLite[globalScale]=="5000",
+            "reselecting Lite restores manual size, model and ratio");
+        cancelledLite["NRResolutionScale"]="0.5";
+        manualDoc=svc.Open(exe,version,manualIni);
+        var revertedLite=svc.PresetValues(manualDoc,"official_lite");
+        Check(revertedLite["NRResolutionScale"]=="0.625"&&beforeCancel.SequenceEqual(File.ReadAllBytes(manualDoc.ProfilePath)),
+            "abandoning a preview leaves the saved overrides unchanged");
+        revertedLite["NRResolutionScale"]="0.75";
+        Check(svc.Save(manualDoc,revertedLite).Status=="Saved","return Lite scale to its shipped value");
+        manualSlot=NnmConfigService.Obj(NnmConfigService.Obj(manualDoc.Profile["slots"])["official_lite"]);
+        manualOverrides=NnmConfigService.Obj(manualSlot["overrides"]);
+        Check(manualOverrides.Count==2&&!manualOverrides.ContainsKey("NRResolutionScale")
+            &&Field(manualDoc,"NRAdaptiveTargetFPS").Value=="101"&&Field(manualDoc,"NRHdrBackend").Value=="2"
+            &&Field(manualDoc,"NRIndependentFGBackend").Value=="2"&&Field(manualDoc,native).Value=="5500",
+            "returning to the shipped scale clears only that override and leaves independent preferences alone");
         Check(svc.SaveCustomSlot(d,"custom_slot_1","Scene",Change(input,"3")).Status=="Saved","store explicit FG input");
         Check(svc.PresetValues(d,"custom_slot_1")[input]=="3","custom profile restores an explicit FG request");
         var slot=NnmConfigService.Obj(NnmConfigService.Obj(d.Profile["slots"])["custom_slot_1"]);

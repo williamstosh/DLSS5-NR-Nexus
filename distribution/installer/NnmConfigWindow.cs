@@ -89,14 +89,18 @@ namespace NexusSetup
             var groups=Stack();var scroll=new ScrollViewer{Content=groups,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};Row(root,scroll,1);
             var changes=new Dictionary<string,string>(StringComparer.Ordinal);
             var editors=new Dictionary<string,Action<string>>(StringComparer.Ordinal);
-            Action<NnmConfigField,string> update=(f,v)=>{if(v==f.Value&&!NnmConfigService.ExplicitChoice(doc,f))changes.Remove(f.Key);else changes[f.Key]=v;};
+            var previewBaseline=new Dictionary<string,string>();
+            var previewValues=new Dictionary<string,string>();
+            Action<NnmConfigField,string> update=(f,v)=>{
+                // Returning to the original game value can still override the selected recipe.
+                if(v==f.Value&&!previewValues.ContainsKey(f.Key)&&!NnmConfigService.ExplicitChoice(doc,f))changes.Remove(f.Key);
+                else changes[f.Key]=v;
+            };
             Action<IDictionary<string,string>> preview=values=>{
                 if(values==null)return;
                 foreach(var kv in values){var f=doc.Fields.FirstOrDefault(x=>x.Key==kv.Key);if(f!=null){update(f,kv.Value);Action<string> set;if(editors.TryGetValue(kv.Key,out set))set(kv.Value);}}
                 status.Text=T("Preview")+" · "+changes.Count;
             };
-            var previewBaseline=new Dictionary<string,string>();
-            var previewValues=new Dictionary<string,string>();
             Action<string> previewProfile=id=>{
                 var values=config.PresetValues(doc,id);
                 if(!doc.SingleProfiles){preview(values);return;}
