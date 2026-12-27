@@ -190,7 +190,10 @@ class SceneFeedPerformanceTests(unittest.TestCase):
             meta = dict(plan=dict(mode='read', options={'measure': True}, samples=['static', 'turn']),
                         qpc_frequency=1000, initial_state=state, samples=[])
             client = Mock(timeout=3)
-            client.scene_feed.return_value = dict(ok=True, scene_feed=dict(outputs=[]))
+            busy = dict(ok=True, scene_feed=dict(outputs=[{'id': 'busy'}], nr_stages=None))
+            ready = dict(ok=True, scene_feed=dict(outputs=[{'id': 'ready'}], nr_stages={'Present': {}}))
+            old = dict(ok=True, scene_feed=dict(outputs=[]))
+            client.scene_feed.side_effect = [busy, ready, busy, busy, busy, old, ready]
             client.status.return_value = dict(ok=True, state=state)
             marker = dict(ok=True, sr=dict(active=True, ngx_preset=13, ngx_preset_override=True))
             client.sr_output_marker.side_effect = [dict(ok=False, reason='runtime_busy')] + [marker] * 4
@@ -231,6 +234,15 @@ class SceneFeedPerformanceTests(unittest.TestCase):
                 self.assertLess(item['before_dlss']['end_qpc'], item['start'])
                 self.assertLess(item['end'], item['after_dlss']['begin_qpc'])
                 self.assertEqual(item['before_dlss']['preset_name'], 'M')
+            first, second = meta['samples']
+            self.assertEqual(first['before'], ready['scene_feed'])
+            self.assertEqual(first['before_evidence']['scene_reads'], 2)
+            self.assertTrue(first['before_evidence']['nr_stages_available'])
+            self.assertEqual(first['after'], busy['scene_feed'])
+            self.assertEqual(first['after_evidence']['scene_reads'], 3)
+            self.assertFalse(first['after_evidence']['nr_stages_available'])
+            self.assertEqual(second['before_evidence']['scene_reads'], 1)
+            self.assertFalse(second['before_evidence']['nr_stages_available'])
             self.assertEqual([call.args for call in client.sr_output_marker.call_args_list], [('status',)] * 5)
             client.set.assert_not_called()
 

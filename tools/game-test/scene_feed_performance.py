@@ -168,10 +168,26 @@ def measure(out, owner, target, meta, client, check, stop):
             check()
             time.sleep(min(.1, max(0, end - time.monotonic())))
 
+    def snapshot(read, busy):
+        deadline = min(stop, time.monotonic() + client.timeout)
+        result = read(deadline)
+        attempts = 1
+        while attempts < 3 and busy(result):
+            time.sleep(.02)
+            check()
+            if time.monotonic() >= deadline:
+                break
+            result = read(deadline)
+            attempts += 1
+        return result, attempts
+
     def boundary(sample, side):
         check()
         start = vfg.clock()
-        result = client.scene_feed('read', deadline=min(stop, time.monotonic() + client.timeout))
+        # A busy render lock leaves the stage telemetry null. Retain one whole
+        # response outside the measured interval, never fields from two reads.
+        result, reads = snapshot(lambda end: client.scene_feed('read', deadline=end),
+                                 lambda reply: reply['ok'] and reply['scene_feed'].get('nr_stages', {}) is None)
         sample[side] = result.get('scene_feed', {})
         if not result['ok'] or not isinstance(sample[side].get('outputs'), list):
             raise RuntimeError('Scene Feed boundary read failed')
@@ -183,16 +199,8 @@ def measure(out, owner, target, meta, client, check, stop):
             raise RuntimeError('Measurement settings changed or unavailable')
         check()
         marker_start = vfg.clock()
-        deadline = min(stop, time.monotonic() + client.timeout)
-        for attempt in range(3):
-            if attempt:
-                time.sleep(.02)
-                check()
-                if time.monotonic() >= deadline:
-                    break
-            reply = client.sr_output_marker('status', deadline=deadline)
-            if reply.get('reason') != 'runtime_busy':
-                break
+        reply, _ = snapshot(lambda end: client.sr_output_marker('status', deadline=end),
+                            lambda response: response.get('reason') == 'runtime_busy')
         sample[side + '_dlss'] = dict(begin_qpc=marker_start, end_qpc=vfg.clock(), **preset_evidence(reply))
         check()
         shot = review / f"{sample['name']}-{side}.png"
@@ -201,7 +209,9 @@ def measure(out, owner, target, meta, client, check, stop):
         end = vfg.clock()
         if [stats['width'], stats['height']] != facts['client']:
             raise RuntimeError('Measurement client size changed')
-        sample[side + '_evidence'] = dict(read_qpc=start, screenshot_begin=begin, screenshot_end=end,
+        sample[side + '_evidence'] = dict(read_qpc=start, scene_reads=reads,
+                                         nr_stages_available=isinstance(sample[side].get('nr_stages'), dict),
+                                         screenshot_begin=begin, screenshot_end=end,
                                          file=shot.name, sha256=runner.sha(shot), stats=stats,
                                          counters={k: state.get(k) for k in ('presents', 'successful_source_frames',
                                                   'nvidia_vfg', 'streamline', 'output_framerate')})
