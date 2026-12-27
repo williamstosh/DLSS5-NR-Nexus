@@ -11,6 +11,18 @@ namespace NexusSetup
 {
     public sealed partial class NnmWindow
     {
+        sealed class ConfigChoice
+        {
+            public string Key {get;private set;}
+            public string Value {get;private set;}
+            public ConfigChoice(string key,string value){Key=key;Value=value;}
+            public override string ToString(){return Value;}
+        }
+        void StyleConfigCombo(ComboBox combo)
+        {
+            combo.Foreground=Text;combo.Background=Surface;combo.BorderBrush=BorderBrushColor;
+            combo.ItemContainerStyle=ComboItemStyle();combo.Template=ComboTemplate();
+        }
         static string Value(IDictionary<string,object> raw,string key)
         {object value;return raw!=null&&raw.TryGetValue(key,out value)?Convert.ToString(value):null;}
         static bool IsRunning(string exe,string carrierIni)
@@ -124,12 +136,12 @@ namespace NexusSetup
                             check.Checked+=(o,a)=>{if(!initializing)update(field,"1");};check.Unchecked+=(o,a)=>{if(!initializing)update(field,"0");};
                             editors[f.Key]=str=>{initializing=true;check.IsChecked=str=="1"||str=="true";initializing=false;};Col(row,check,1);
                         }else if(f.Choices!=null&&f.Choices.Count>0){
-                            var combo=new ComboBox{ItemsSource=f.Choices.Select(x=>new KeyValuePair<string,string>(x.Key,T(x.Value))).ToList(),DisplayMemberPath="Value",SelectedValuePath="Key",SelectedValue=v,IsEnabled=enabled,Margin=new Thickness(2),MinHeight=30};
-                            AutomationName(combo,f.Key);bool initializing=false;
+                            var combo=new ComboBox{ItemsSource=f.Choices.Select(x=>new ConfigChoice(x.Key,T(x.Value))).ToList(),DisplayMemberPath="Value",SelectedValuePath="Key",SelectedValue=v,IsEnabled=enabled,Margin=new Thickness(2),MinHeight=30};
+                            StyleConfigCombo(combo);AutomationName(combo,f.Key);bool initializing=false;
                             combo.SelectionChanged+=(o,a)=>{if(!initializing&&combo.SelectedValue!=null)update(field,Convert.ToString(combo.SelectedValue));};
                             editors[f.Key]=str=>{initializing=true;combo.SelectedValue=str;initializing=false;};Col(row,combo,1);
                         }else{
-                            var input=new TextBox{Text=v,IsReadOnly=!enabled,Margin=new Thickness(2),MinHeight=28,ToolTip=f.Minimum.HasValue?f.Minimum+" – "+f.Maximum:f.Availability};
+                            var input=new TextBox{Text=v,IsReadOnly=!enabled,Margin=new Thickness(2),MinHeight=28,Background=Surface,Foreground=Text,CaretBrush=Text,BorderBrush=BorderBrushColor,Padding=new Thickness(6,3,6,3),ToolTip=f.Minimum.HasValue?f.Minimum+" – "+f.Maximum:f.Availability};
                             AutomationName(input,f.Key);bool initializing=false;
                             input.TextChanged+=(o,a)=>{if(!initializing)update(field,input.Text);};
                             editors[f.Key]=str=>{initializing=true;input.Text=str;initializing=false;};Col(row,input,1);
@@ -139,7 +151,7 @@ namespace NexusSetup
                 };
                 groups.Children.Add(expander);
             }
-            var bar=new WrapPanel(); var scopes=new[]{new KeyValuePair<string,string>("quality",T("Quality")),new KeyValuePair<string,string>("quality-multipass",T("Quality + Multi-Pass")),new KeyValuePair<string,string>("full",T("Full backup"))};var scopeBox=new ComboBox{ItemsSource=scopes,DisplayMemberPath="Value",SelectedValuePath="Key",SelectedIndex=0,MinWidth=130,Margin=new Thickness(3)}; AutomationName(scopeBox,"PresetScope");bar.Children.Add(scopeBox);Func<string> scope=()=>Convert.ToString(scopeBox.SelectedValue??"quality");
+            var bar=new WrapPanel(); var scopes=new[]{new ConfigChoice("quality",T("Quality")),new ConfigChoice("quality-multipass",T("Quality + Multi-Pass")),new ConfigChoice("full",T("Full backup"))};var scopeBox=new ComboBox{ItemsSource=scopes,DisplayMemberPath="Value",SelectedValuePath="Key",SelectedIndex=0,MinWidth=130,Margin=new Thickness(3)}; StyleConfigCombo(scopeBox);AutomationName(scopeBox,"PresetScope");bar.Children.Add(scopeBox);Func<string> scope=()=>Convert.ToString(scopeBox.SelectedValue??"quality");
             bar.Children.Add(Btn("Save","SaveGameSettings",async()=>{
                 try{
                     var saved=await Task.Run(()=>config.Save(doc,changes));

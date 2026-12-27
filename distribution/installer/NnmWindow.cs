@@ -401,7 +401,7 @@ namespace NexusSetup
             dlg.ShowDialog();
         }
         Window Dialog(string title,double width,double height)
-        {return new Window{Title=title,Owner=this,Width=width,Height=height,MinWidth=360,MinHeight=300,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=WindowBg,Foreground=Text,FontFamily=FontFamily,FontSize=14};}
+        {return new Window{Title=title,Owner=this,Width=Math.Min(width,SystemParameters.WorkArea.Width-24),Height=Math.Min(height,SystemParameters.WorkArea.Height-32),MaxWidth=SystemParameters.WorkArea.Width-16,MaxHeight=SystemParameters.WorkArea.Height-16,MinWidth=360,MinHeight=300,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=WindowBg,Foreground=Text,FontFamily=FontFamily,FontSize=14};}
         void ManagerSettings()
         {
             var dlg=Dialog(T("Settings"),470,330);var p=Stack();p.Margin=new Thickness(18);dlg.Content=p;
