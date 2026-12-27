@@ -284,8 +284,8 @@ namespace NexusSetup
             if(field.Kind=="number")return (double)(float)Double.Parse(raw,Inv);
             return raw;
         }
-        void PrepareProfile(NnmConfigDocument d,Dictionary<string,NnmIni> docs,List<Tuple<string,byte[],string>> staged,out FileStream profileLock){
-            profileLock=null;if(String.IsNullOrEmpty(d.RequestedPreset)||!SlotIds.Contains(d.RequestedPreset))return;
+        void PrepareProfile(NnmConfigDocument d,Dictionary<string,NnmIni> docs,List<Tuple<string,byte[],string>> staged,out FileStream profileLock,string customId=null,string customName=null,Dictionary<string,string> customChanges=null,bool renameOnly=false){
+            profileLock=null;var id=customId??d.RequestedPreset;if(String.IsNullOrEmpty(id)||!SlotIds.Contains(id))return;
             if(d.ProfileConflict)throw new InvalidOperationException("The saved profile belongs to another executable or was not recognized. Reload the game profile before saving.");
             string runtime=d.CarrierIni??d.NativeIni;if(runtime==null||String.IsNullOrEmpty(d.ProfileOwner))throw new InvalidOperationException("The installed runtime owner could not be verified.");
             if(!docs.ContainsKey(runtime))docs[runtime]=new NnmIni(runtime);
@@ -304,18 +304,24 @@ namespace NexusSetup
                 for(int i=0;i<SlotIds.Length;i++)slots[SlotIds[i]]=new Dictionary<string,object>{{"name",""},{"populated",i<3},{"template_version",Get(d.Contract,"templateVersion")},{"snapshot",new Dictionary<string,object>()},{"overrides",new Dictionary<string,object>()}};
                 profile=new Dictionary<string,object>{{"format","nr-nexus-profiles"},{"schema_version",1},{"revision",0},{"owner",d.ProfileOwner},{"selected",""},{"last_applied",new Dictionary<string,object>()},{"slots",slots}};
             }
-            var slot=Obj(Get(Obj(Get(profile,"slots")),d.RequestedPreset));
-            if(slot==null||!Object.Equals(Get(slot,"populated"),true))throw new InvalidOperationException("The requested slot is no longer available.");
+            var slot=Obj(Get(Obj(Get(profile,"slots")),id));
+            if(slot==null||((customId==null||renameOnly)&&!Object.Equals(Get(slot,"populated"),true)))throw new InvalidOperationException("The requested slot is no longer available.");
             var snapshot=new Dictionary<string,object>();
             var recipes=Obj(Get(d.Contract,"presets"));var template=Obj(Get(recipes,"official_balanced"));
-            foreach(var f in d.Fields.Where(x=>x.Scope=="quality"||x.Scope=="multipass"||x.Key=="NRPresentGuides"&&template!=null&&template.ContainsKey(x.Key))) {
+            if(!renameOnly)foreach(var f in d.Fields.Where(x=>x.Scope=="quality"||x.Scope=="multipass"||x.Key=="NRPresentGuides"&&template!=null&&template.ContainsKey(x.Key))) {
                 if(f.Availability!="Available"||f.Default==null)throw new InvalidOperationException("The selected profile requires an unresolved setting: "+f.Key);
-                var raw=ini.Read(RuntimeSection,f.Key)??f.Default;
+                string raw;if(customChanges==null||!customChanges.TryGetValue(f.Key,out raw))raw=ini.Read(RuntimeSection,f.Key)??f.Default;
                 snapshot[f.Key]=TypedValue(f,Validate(f,raw));
             }
-            profile["selected"]=d.RequestedPreset;profile["last_applied"]=snapshot;
+            if(customId==null){profile["selected"]=id;profile["last_applied"]=snapshot;}
+            else {
+                slot["name"]=customName;
+                // Match profile_ui::Assign: replacing the selected slot without
+                // applying it leaves the game settings intact and clears selection.
+                if(!renameOnly&&Str(Get(profile,"selected"))==id)profile["selected"]="";
+            }
             profile["revision"]=checked(Convert.ToInt64(Get(profile,"revision"),Inv)+1);
-            slot["snapshot"]=new Dictionary<string,object>(snapshot);slot["template_version"]=Get(d.Contract,"templateVersion");
+            if(!renameOnly){slot["snapshot"]=new Dictionary<string,object>(snapshot);slot["template_version"]=Get(d.Contract,"templateVersion");slot["populated"]=true;}
             // Keep the digest-bound resource-strategy extension exactly as the runtime does.
             var strategies=new List<object>();bool any=false;
             foreach(var f in ProfileFields(profile)){object value=null;if(f!=null&&f.TryGetValue("NRAdaptiveResourceStrategy",out value)){f.Remove("NRAdaptiveResourceStrategy");any=true;}strategies.Add(value);}
@@ -460,7 +466,7 @@ namespace NexusSetup
             }
             return result;
         }
-        NnmConfigResult SaveInstalled(NnmConfigDocument d,Dictionary<string,string> changes,bool preferEdits)
+        NnmConfigResult SaveInstalled(NnmConfigDocument d,Dictionary<string,string> changes,bool preferEdits,string customId=null,string customName=null,Dictionary<string,string> customChanges=null,bool renameOnly=false)
         {
             if(d.Contract==null)throw new InvalidOperationException("No verified version contract.");
             var docs=new Dictionary<string,NnmIni>(StringComparer.OrdinalIgnoreCase);
@@ -488,7 +494,7 @@ namespace NexusSetup
             var staged=new List<Tuple<string,byte[],string>>();FileStream profileLock=null;
             string journal=JournalPath(d);bool journalCreated=false;
             try{
-                PrepareProfile(d,docs,staged,out profileLock);
+                PrepareProfile(d,docs,staged,out profileLock,customId,customName,customChanges,renameOnly);
                 foreach(var ini in docs.Values){
                     var after=ini.Bytes();if(ini.Hash==Hash(after))continue;
                     staged.Add(Tuple.Create(ini.Path,after,ini.Hash));
@@ -525,8 +531,41 @@ namespace NexusSetup
             }finally{if(profileLock!=null)profileLock.Dispose();}
             foreach(var pair in changes){d.Baseline[pair.Key]=pair.Value;d.Fields.First(x=>x.Key==pair.Key).Value=pair.Value;}
             if(changes.ContainsKey("NNMPipelinePresetRequest"))d.PipelineStatus="pending";
-            if(!String.IsNullOrEmpty(d.RequestedPreset)){d.RequestedPreset=null;ReadProfile(d,docs);}
-            return new NnmConfigResult{Status="Saved",Reason="Saved. Settings are read at the next game launch."};
+            if(customId!=null||!String.IsNullOrEmpty(d.RequestedPreset)){d.RequestedPreset=null;ReadProfile(d,docs);}
+            return new NnmConfigResult{Status="Saved",Reason=customId!=null?"Custom slot saved. Select it to apply its settings.":"Saved. Settings are read at the next game launch."};
+        }
+        public NnmConfigResult SaveCustomSlot(NnmConfigDocument d,string slotId,string name,IDictionary<string,string> changes=null,bool preferEdits=false)
+        {
+            return UpdateCustomSlot(d,slotId,name,changes,preferEdits,false);
+        }
+        public NnmConfigResult RenameCustomSlot(NnmConfigDocument d,string slotId,string name)
+        {
+            return UpdateCustomSlot(d,slotId,name,null,false,true);
+        }
+        NnmConfigResult UpdateCustomSlot(NnmConfigDocument d,string slotId,string name,IDictionary<string,string> changes,bool preferEdits,bool renameOnly)
+        {
+            try{
+                if(d.Contract==null||d.IsDraft)return new NnmConfigResult{Status="Error",Reason="Install this game before creating custom profile slots."};
+                if(d.Running||IsRunning(d))return new NnmConfigResult{Status="Pending",Reason="Close the game before editing its profile slots."};
+                if(File.Exists(JournalPath(d)))return new NnmConfigResult{Status="RecoveryRequired",Reason="Recover the interrupted configuration save first."};
+                if(!SlotIds.Skip(3).Contains(slotId)||String.IsNullOrWhiteSpace(name)||new UTF8Encoding(false,true).GetByteCount(name)>128)throw new InvalidDataException("Enter a valid custom slot name within 128 UTF-8 bytes.");
+                var runtime=d.CarrierIni??d.NativeIni;
+                var current=new NnmIni(runtime);
+                int cfgVersion;var stored=current.Read(RuntimeSection,"ConfigVersion");
+                if(stored!=null&&(!Int32.TryParse(stored,out cfgVersion)||cfgVersion>Convert.ToInt32(Get(d.Contract,"configVersion"),Inv)))throw new InvalidDataException("The game configuration is newer than this contract.");
+                var preset=Obj(Get(Obj(Get(d.Contract,"presets")),"official_balanced"));
+                var quality=d.Fields.Where(f=>f.Scope=="quality"||f.Scope=="multipass"||f.Key=="NRPresentGuides"&&preset!=null&&preset.ContainsKey(f.Key)).ToDictionary(f=>f.Key);
+                var edited=new Dictionary<string,string>();var conflicts=new List<NnmConfigConflict>();
+                if(changes!=null)foreach(var pair in changes){
+                    NnmConfigField field;if(!quality.TryGetValue(pair.Key,out field))throw new InvalidDataException("Not an NR quality setting: "+pair.Key);
+                    var value=Validate(field,pair.Value);var actual=current.Read(RuntimeSection,pair.Key);string baseline;d.Baseline.TryGetValue(pair.Key,out baseline);
+                    if(!preferEdits&&!Equal(baseline,actual)&&!Equal(actual,value))conflicts.Add(new NnmConfigConflict{Key=pair.Key,Baseline=baseline,Current=actual,Proposed=value});
+                    edited[pair.Key]=value;
+                }
+                if(conflicts.Count>0)return new NnmConfigResult{Status="Conflict",Reason="Game configuration changed. Review the conflicting settings.",Conflicts=conflicts};
+                // Snapshot only. Do not apply any settings to the game until the player selects this slot.
+                return SaveInstalled(d,new Dictionary<string,string>(),false,slotId,name,edited,renameOnly);
+            }catch(Exception e){return new NnmConfigResult{Status="Error",Reason=e.Message};}
         }
         public NnmConfigResult RecoverConfiguration(NnmConfigDocument d)
         {

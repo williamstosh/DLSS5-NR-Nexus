@@ -74,6 +74,25 @@ class NnmConfigHarness {
     Check(svc.Save(svc.Open(exe,"2.3.0",ini),Change("NRDLSSSRPreset","4")).Status=="Error","SR preset discrete validation");
     Check(svc.Save(svc.Open(exe,"2.3.0",ini),Change("NRDLSSSRGlobalRatio","1000")).Status=="Error","SR ratio validation");
     Check(svc.Save(svc.Open(exe,"2.3.0",ini),Change("NRIndependentXeFGHighMultiplierPacing","2")).Status=="Error","pacing discrete validation");
+    var csdoc=svc.Open(exe,"2.3.0",ini);
+    var iniBefore=File.ReadAllBytes(ini);
+    Check(svc.SaveCustomSlot(csdoc,"custom_slot_1","My quality",Change("NRIntensity","1.4")).Status=="Saved","create custom profile from edited NR values");
+    Check(iniBefore.SequenceEqual(File.ReadAllBytes(ini)),"custom slot does not apply settings");
+    csdoc=svc.Open(exe,"2.3.0",ini);
+    Check(csdoc.Presets.Any(x=>x.Id=="custom_slot_1"&&x.Available&&x.Label=="My quality"),"custom profile appears on re-open");
+    var slotValues=svc.PresetValues(csdoc,"custom_slot_1");
+    Check(Math.Abs(Double.Parse(slotValues["NRIntensity"],System.Globalization.CultureInfo.InvariantCulture)-1.4)<0.00001&&!slotValues.ContainsKey("NRHdrBackend"),"custom quality scope");
+    Check(svc.RenameCustomSlot(csdoc,"custom_slot_1","My renamed quality").Status=="Saved","rename populated slot");
+    csdoc=svc.Open(exe,"2.3.0",ini);
+    Check(Math.Abs(Double.Parse(svc.PresetValues(csdoc,"custom_slot_1")["NRIntensity"],System.Globalization.CultureInfo.InvariantCulture)-1.4)<0.00001,"rename preserves snapshot");
+    Check(svc.SaveCustomSlot(csdoc,"custom_slot_2","Invalid",Change("NRHdrBackend","1")).Status=="Error","reject nonquality custom settings");
+    var stale=svc.Open(exe,"2.3.0",ini);
+    Check(svc.SaveCustomSlot(csdoc,"custom_slot_2","Other quality").Status=="Saved","second slot saves independently");
+    Check(svc.RenameCustomSlot(stale,"custom_slot_1","Stale").Status=="Error","stale profile transaction protected");
+    var renamed=svc.Open(exe,"2.3.0",ini);
+    Check(renamed.Presets.Any(x=>x.Id=="custom_slot_1"&&x.Label=="My renamed quality")&&renamed.Presets.Any(x=>x.Id=="custom_slot_2"&&x.Available),"independent slot names and snapshots");
+    Check(svc.SaveCustomSlot(svc.Open(exe,"2.3.0",ini,null,null,true),"custom_slot_3","Running").Status=="Pending","running slot edit requires close");
+    Check(svc.SaveCustomSlot(svc.Open(exe,"2.3.0",ini),"official_max","Invalid").Status=="Error","official slot cannot be replaced");
     Console.WriteLine("PASS TOTAL "+count);
  }
 }

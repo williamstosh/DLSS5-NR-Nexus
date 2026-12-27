@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "profile_store.hpp"
 
+#include <cmath>
 #include <iostream>
 
 int main(int argc, char** argv) {
@@ -21,5 +22,9 @@ int main(int argc, char** argv) {
       || state.last_applied["NRResolutionScale"] != 1.0
       || state.last_applied.contains("NRHdrBackend")
       || !state.slots[2].populated || state.last_applied["NRAdaptiveResourceStrategy"] != 0) return 3;
-  std::cout << "Production profile reader accepted Manager's Max slot, independent HDR, resource strategy and ownership.\n";
+  if (!state.slots[3].populated || state.slots[3].name != "My renamed quality"
+      || std::abs(state.slots[3].snapshot["NRIntensity"].get<double>() - 1.4) > 0.00001
+      || state.slots[3].snapshot.contains("NRHdrBackend") || !state.slots[4].populated
+      || state.slots[4].name != "Other quality" || state.slots[5].populated) return 4;
+  std::cout << "Production profile reader accepted Manager's Max and custom slots, independent HDR, resource strategy and ownership.\n";
 }
