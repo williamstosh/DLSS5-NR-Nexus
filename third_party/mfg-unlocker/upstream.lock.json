@@ -1,0 +1,143 @@
+{
+  "repo": "https://github.com/dashdogy/MFG-Unlocker",
+  "version": "v1.8.2",
+  "commit": "1f02ce2b23b32855deae0174b1b5995e3531b483",
+  "files": {
+    "LICENSE": {
+      "upstream_sha256": "433da96087fd9b91afd44c6350ca92da53167c9636a0a71e428f71036d8c372f",
+      "sha256": "433da96087fd9b91afd44c6350ca92da53167c9636a0a71e428f71036d8c372f"
+    },
+    "source/native/dynamic_resolution_policy.h": {
+      "upstream_sha256": "8c16755bee5e8e5ecfde25e271327d29b7adb9e31545c21cb13fc6e547093b42",
+      "sha256": "8c16755bee5e8e5ecfde25e271327d29b7adb9e31545c21cb13fc6e547093b42"
+    },
+    "source/native/overlay_graphics_api.h": {
+      "upstream_sha256": "09cd9bf9b69d1809a7cbf38a71f4b1c8530ca60482a4bedc6c592e7b90afef57",
+      "sha256": "09cd9bf9b69d1809a7cbf38a71f4b1c8530ca60482a4bedc6c592e7b90afef57"
+    },
+    "source/native/scene_feed/camera_matrix.h": {
+      "upstream_sha256": "cfb3318fff071b9252dd8d612d30492f576d816bf1ef0aff27e7c42bb9f2f9ba",
+      "sha256": "edf8da5d957934f44dc9803dda619f4819a0dec2cab009a3647d3c52e42c99dd"
+    },
+    "source/native/scene_feed/capture_order.h": {
+      "upstream_sha256": "72a50ab383f768fb0e84d2f8b6206e1f3a4a53e992a16425ef81277e35ef9d62",
+      "sha256": "72a50ab383f768fb0e84d2f8b6206e1f3a4a53e992a16425ef81277e35ef9d62"
+    },
+    "source/native/scene_feed/census_policy.h": {
+      "upstream_sha256": "9f40b39fc65e30dd59a947930f813ea35c41ab8e051391ef320863d645b4b3b4",
+      "sha256": "9f40b39fc65e30dd59a947930f813ea35c41ab8e051391ef320863d645b4b3b4"
+    },
+    "source/native/scene_feed/constant_copies.h": {
+      "upstream_sha256": "81dbee77beb66c133530e11e73776421ba6641f6c5f8182983dca9d267199c55",
+      "sha256": "81dbee77beb66c133530e11e73776421ba6641f6c5f8182983dca9d267199c55"
+    },
+    "source/native/scene_feed/creation_policy.h": {
+      "upstream_sha256": "6684ba9eaf57791b6a8544a701c70fc68fb148408f771fceb51b84024d0faa51",
+      "sha256": "2491527fd01be7a487c52fffe0155be67c7a7d7be20578a5ffa973003b94937d"
+    },
+    "source/native/scene_feed/discovery_status.h": {
+      "upstream_sha256": "67099add5b75ae06e6014416bcf4f9ebd57eb45bd0dd2c2bd8755d79e6456907",
+      "sha256": "67099add5b75ae06e6014416bcf4f9ebd57eb45bd0dd2c2bd8755d79e6456907"
+    },
+    "source/native/scene_feed/dunia_policy.h": {
+      "upstream_sha256": "f5bd85254e23769f6cc5e1d3fb8e4c0ef11c3c6b3dd03ae4e14a992245a9948b",
+      "sha256": "f5bd85254e23769f6cc5e1d3fb8e4c0ef11c3c6b3dd03ae4e14a992245a9948b"
+    },
+    "source/native/scene_feed/dynamic_size.h": {
+      "upstream_sha256": "2e3b74c3e4913ecf0a9ecd986462584c401800cb2d4632fb21504cdab52ccb21",
+      "sha256": "ed9cb443e5c92eebfe921140742a2bae756f5cc28d6fb571f064e394b64920c6"
+    },
+    "source/native/scene_feed/engine_fingerprint.h": {
+      "upstream_sha256": "f0b6dc0b7508415b938a37ec3c77d295299d2ad77d45b0999654f8c75394265d",
+      "sha256": "f0b6dc0b7508415b938a37ec3c77d295299d2ad77d45b0999654f8c75394265d"
+    },
+    "source/native/scene_feed/engine_motion.h": {
+      "upstream_sha256": "860f581b4847b8333ad6a3040f2658d5116f7230783ba5736172e0f4a2122613",
+      "sha256": "e7e088b5ecd599138d60cdb72704cf3ae8df67570da2a3b28e9396a7b0c77154"
+    },
+    "source/native/scene_feed/fromsoft_policy.h": {
+      "upstream_sha256": "8577d992c08e6437952b7648f36373ef929603d5bc79c415bf01880256a911a1",
+      "sha256": "8577d992c08e6437952b7648f36373ef929603d5bc79c415bf01880256a911a1"
+    },
+    "source/native/scene_feed/fullscreen_policy.h": {
+      "upstream_sha256": "1ee6959b440e95c80c38853cc7bd77c8125d9f21a3ff114cdd90c7a1f278d573",
+      "sha256": "1ee6959b440e95c80c38853cc7bd77c8125d9f21a3ff114cdd90c7a1f278d573"
+    },
+    "source/native/scene_feed/game_clock.h": {
+      "upstream_sha256": "dd61954e4b82bbdb51af28127ea8b0ed144fdb5ff19a8af486a1553a95e4c2d9",
+      "sha256": "dd61954e4b82bbdb51af28127ea8b0ed144fdb5ff19a8af486a1553a95e4c2d9"
+    },
+    "source/native/scene_feed/layer_policy.h": {
+      "upstream_sha256": "96585df67f8800d0fffc8c75fd10e876ddd4dac84fee8a6e72e645a5ec3cb459",
+      "sha256": "96585df67f8800d0fffc8c75fd10e876ddd4dac84fee8a6e72e645a5ec3cb459"
+    },
+    "source/native/scene_feed/live_policy.h": {
+      "upstream_sha256": "e99bbba803e4097f697d28df6e0824aae8581bc214b54e379bbb9561b14364c4",
+      "sha256": "88cdca6beb848043c2712008b195f8c5fe8362ff11400c59a3dc9d3a225d5766"
+    },
+    "source/native/scene_feed/mip_bias_policy.h": {
+      "upstream_sha256": "1b1da7ac11e716a2160a0d78e1bec80a127ca101202ea1e30c5935b8e422b6dc",
+      "sha256": "1b1da7ac11e716a2160a0d78e1bec80a127ca101202ea1e30c5935b8e422b6dc"
+    },
+    "source/native/scene_feed/respawn_policy.h": {
+      "upstream_sha256": "0792a51fa17b6a13c5cb9c8d8603466c7bd47d0509036d3b931ab6da4fe19cd3",
+      "sha256": "0792a51fa17b6a13c5cb9c8d8603466c7bd47d0509036d3b931ab6da4fe19cd3"
+    },
+    "source/native/scene_feed/scene_graph.h": {
+      "upstream_sha256": "1f5837afeb9896211e075d03a04700c01ed6f30398004d630c4395283853a231",
+      "sha256": "aaced4c85058ba9c23fe2b421f4c305197478c4d1dd64378ca5904d2e0fdb4b9"
+    },
+    "source/native/scene_feed/shader_threads.h": {
+      "upstream_sha256": "62e4429c731335461420804870b4e454cafc17ec3ed347c8f2b833eb8bf8700c",
+      "sha256": "62e4429c731335461420804870b4e454cafc17ec3ed347c8f2b833eb8bf8700c"
+    },
+    "source/native/scene_feed/shaders/compose.hlsl": {
+      "upstream_sha256": "3e4486efdf26b5aff6a98f2b0c23e349c3b2684c4fd701fbaff22d3b9f7ca1ea",
+      "sha256": "3e4486efdf26b5aff6a98f2b0c23e349c3b2684c4fd701fbaff22d3b9f7ca1ea"
+    },
+    "source/native/scene_feed/shaders/compose_layout.hlsli": {
+      "upstream_sha256": "9eceddc4988f2b146a5b5186d901ea47a6a5b435b814623341f4720920ee8510",
+      "sha256": "9eceddc4988f2b146a5b5186d901ea47a6a5b435b814623341f4720920ee8510"
+    },
+    "source/native/scene_feed/view_table.h": {
+      "upstream_sha256": "c5c7ac141889a1b67289c577a8f1ee5800feb8a8793db9ba6a4d7ced003185a7",
+      "sha256": "c5c7ac141889a1b67289c577a8f1ee5800feb8a8793db9ba6a4d7ced003185a7"
+    },
+    "source/native/ui_status_json.h": {
+      "upstream_sha256": "e492384666c8dc2ca3b076584e95d9510895e1fa95814ad17677d662bcb4ef44",
+      "sha256": "e492384666c8dc2ca3b076584e95d9510895e1fa95814ad17677d662bcb4ef44"
+    },
+    "source/native/xess/standalone_policy.h": {
+      "upstream_sha256": "d2349e94822d1cfc68e49d272bce7aa5dbcb3c0c043877583afa423284cf2c3a",
+      "sha256": "d2349e94822d1cfc68e49d272bce7aa5dbcb3c0c043877583afa423284cf2c3a"
+    },
+    "tests/analyze_scenefeed_census.py": {
+      "upstream_sha256": "9507eaf6ff8d81284194cc4a4016f84de20594c42e0ba2c71fc4c162dc5c3e53",
+      "sha256": "9507eaf6ff8d81284194cc4a4016f84de20594c42e0ba2c71fc4c162dc5c3e53"
+    },
+    "tests/scene_feed/census_policy_tests.cpp": {
+      "upstream_sha256": "f4ed9eaca12ff1cb0ca4ba0cdc4277132277e8939ad4f952df00eca3b7248df1",
+      "sha256": "f4ed9eaca12ff1cb0ca4ba0cdc4277132277e8939ad4f952df00eca3b7248df1"
+    },
+    "tests/scene_feed/constant_copies_tests.cpp": {
+      "upstream_sha256": "a49eaf4661e7daae151b2012e84f594ed345bd7b97f4c6d5ad099d0e176d1331",
+      "sha256": "a49eaf4661e7daae151b2012e84f594ed345bd7b97f4c6d5ad099d0e176d1331"
+    },
+    "tests/scene_feed/engine_fingerprint_tests.cpp": {
+      "upstream_sha256": "2c91b1ddd9150862bddd34271ca2ef55dcfee9198c778595a209f40493a0a31b",
+      "sha256": "2c91b1ddd9150862bddd34271ca2ef55dcfee9198c778595a209f40493a0a31b"
+    },
+    "tests/scene_feed/live_policy_tests.cpp": {
+      "upstream_sha256": "a7d0f94fef5e705e91f9fa25f9a29464b2d0ec497670ede2572f1cc57900f3a4",
+      "sha256": "a7d0f94fef5e705e91f9fa25f9a29464b2d0ec497670ede2572f1cc57900f3a4"
+    },
+    "tests/scene_feed/mip_bias_policy_tests.cpp": {
+      "upstream_sha256": "ddcbdea9814fae31bba71198855a94b989c8190ffbe57704a68d52ce559cbf2f",
+      "sha256": "ddcbdea9814fae31bba71198855a94b989c8190ffbe57704a68d52ce559cbf2f"
+    },
+    "tests/scene_feed/scene_graph_tests.cpp": {
+      "upstream_sha256": "0431672c51f6116dc8a252c5389b4a53cab27803d5040ac7bdc05fe09c92d588",
+      "sha256": "0431672c51f6116dc8a252c5389b4a53cab27803d5040ac7bdc05fe09c92d588"
+    }
+  }
+}

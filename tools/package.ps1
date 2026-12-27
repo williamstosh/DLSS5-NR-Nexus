@@ -382,6 +382,11 @@ foreach ($taskNotice in $taskReShadeNoticeLock.notices) {
 Assert-PinnedRepository $taskHost $taskLock.host.commit
 $taskFiles['NR-Nexus/licenses/RenoFX/LICENSE'] = [IO.File]::ReadAllBytes((Join-Path $taskRoot 'third_party/renofx/LICENSE'))
 if (-not $taskFiles['NR-Nexus/licenses/RenoFX/LICENSE'].Length) { throw 'Empty RenoFX license.' }
+foreach ($taskSceneSource in 'mfg-unlocker','visage-dlss','stray-dlss') {
+    $taskSceneNotice = [IO.File]::ReadAllBytes((Join-Path $taskRoot "third_party/$taskSceneSource/LICENSE"))
+    if (-not $taskSceneNotice.Length) { throw "Empty Scene Feed license text for $taskSceneSource." }
+    $taskFiles["NR-Nexus/licenses/$taskSceneSource/LICENSE"] = $taskSceneNotice
+}
 $taskFiles['licenses/RenoDX/LICENSE'] = Read-PinnedFile $taskHost $taskLock.host.commit 'LICENSE'
 $taskHostNotices = foreach ($taskHeader in @(
     'src/utils/directx.hpp', 'src/utils/float16.hpp', 'src/utils/path.hpp', 'src/utils/vtable.hpp',

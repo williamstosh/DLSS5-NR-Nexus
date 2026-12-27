@@ -1,5 +1,15 @@
 # Third-party notices
 
+## Scene Feed
+
+| Project and pinned source | Copyright and license | Files and adaptations |
+| --- | --- | --- |
+| [MFG Unlocker v1.8.2](https://github.com/dashdogy/MFG-Unlocker/tree/1f02ce2b23b32855deae0174b1b5995e3531b483) | Copyright (c) 2026 Michael Robles. [MIT](third_party/mfg-unlocker/LICENSE). | [File inventory and original hashes](third_party/mfg-unlocker/upstream.lock.json). Scene graph, engine recognition, live policies, shader code, corresponding CPU tests and Census Analyzer. Six headers use relative include paths. Nexus binds the graph to ReShade events in `temporal/scene_graph_dx11.hpp`, adapts D3D11 motion verification from `live_compose.cpp` in `temporal/scene_audit_dx11.hpp` and `shaders/scene_audit_*.hlsl`, and supplies captured inputs to the upstream analyzer. |
+| [VisageDLSS v1.0.0](https://github.com/GreatDanish1026/VisageDLSS/tree/74979dfe60e0181c54533af5ff387b972a49a765) | Copyright (c) 2026 GreatDanish. [MIT](third_party/visage-dlss/LICENSE). | DXBC declarations and TAA register layout from `src/dxbc.hpp` and `src/main.cpp`, adapted in `temporal/scene_inputs_dx11.hpp`. View, resource and jitter checks from `src/upscaler11.cpp` adapted in `temporal/scene_ue4_layout_dx11.hpp` with per-pass bounds and display history validation. |
+| [StrayDLSS v1.2.1](https://github.com/GreatDanish1026/StrayDLSS/tree/74ab9ac12973f5182c1809b86be742c97be33c8e) | Copyright (c) 2026 Scott Dinwiddie. [MIT](third_party/stray-dlss/LICENSE). | View register, resource and jitter conventions from `src/upscaler11.cpp` adapted in `temporal/scene_ue4_layout_dx11.hpp` for the current shader and bound constant-buffer range. |
+
+The package includes these license texts under `NR-Nexus/licenses/`. The Scene Feed import excludes upstream DLLs, Intel-derived frame generation programs, third-party SDKs, swapchain management and input hooks. [RenoDX MFG Unlock](https://github.com/mavismmg/MFGAdaUnlock-RenoDx/blob/069406c58848c7e30b2ed96481260f4c5c33ec2c/src/addons/mfgunlock/scene_feed/PROVENANCE.md) informed the source integration. [Luma](https://github.com/Filoppi/Luma-Framework) and [iMMERSE Launchpad](https://guides.martysmods.com/shaders/immerse/launchpad/) were technical references. Their code is not included in this import.
+
 ## Frayxel Frame Generation
 
 - Source: [shiquc/Frayxel-Frame-Generation](https://github.com/shiquc/Frayxel-Frame-Generation/tree/c521d94e5938d9e748e6fac88414f76c2985f93e). The original D3D12 SDK is v0.8.1; its official archive and runtime hashes are recorded in [host/frayxel-lock.json](host/frayxel-lock.json).
