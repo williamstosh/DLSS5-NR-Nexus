@@ -47942,6 +47942,14 @@ inline void Use(DWORD reason, HMODULE module, LPVOID reserved) {
       debug::Init(module);
       debug::Mark("attach:begin");
       lastgasp::Mark("attach:begin");
+#if defined(NR_NEXUS_DEV_CONTROL)
+      {
+        bool isolate = false;
+        if (configuration::Get(nullptr, "NR.Nexus.Development", "IsolateProfiles", isolate) && isolate) {
+          dev_artifact_scope::IsolateRedirectedProfiles(internal::ReShadeBaseDirectory());
+        }
+      }
+#endif
       internal::LoadConfiguration();
       gpu_timers::comparison_settings = internal::comparison_ui::CaptureSettings;
       gpu_timers::completed_observer = internal::ObserveAdaptiveCompletion;

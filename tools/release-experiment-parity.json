@@ -3133,6 +3133,7 @@
     "NRNativeGuideSingleView": { "catalogs": ["presets"], "purpose": "Recognize the retired view matching option without applying it to automatic matching." },
     "NRMissingDepthPolicy": { "catalogs": ["presets"], "purpose": "Recognize a retired key in legacy presets without applying it." },
     "NRDepthModelInput": { "catalogs": ["presets"], "purpose": "Recognize a retired DA2 input size in legacy presets without applying it." },
+    "IsolateProfiles": { "catalogs": ["ini"], "purpose": "DEV-only test storage in the redirected ReShade directory. No changes to player settings or rendering policy." },
     "AutoCheck": { "catalogs": ["ini"], "purpose": "Startup release checks in the independent RenoDX.DLSS5.Update section." },
     "DownloadDirectory": { "catalogs": ["ini"], "purpose": "Player-selected release ZIP directory, independent of image presets." },
     "NextAutoCheckUtc": { "catalogs": ["ini"], "purpose": "Persisted startup check cooldown in complete UTC Unix seconds." },

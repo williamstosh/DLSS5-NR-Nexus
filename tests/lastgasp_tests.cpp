@@ -133,6 +133,27 @@ void TestOutputScope() {
             && contents(run / log_name).find("scope-isolated") == std::string::npos
             && contents(run / log_name).find("scope-invalid") == std::string::npos,
         "neither isolated nor invalid DEV attach wrote the ordinary crash log");
+  namespace scope = renodx::addons::dlss5::dev_artifact_scope;
+  const auto redirected = run / L"redirected";
+  const auto sandbox = redirected / isolated.filename();
+  Check(fs::create_directory(redirected), "create isolated INI base");
+  scope::IsolateRedirectedProfiles(redirected);
+  Check(scope::requested && !scope::redirected_profiles && scope::directory == isolated,
+        "a second opt-in cannot redirect an existing attachment");
+  scope::requested = false;
+  scope::directory.clear();
+  scope::IsolateRedirectedProfiles(redirected);
+  Check(scope::requested && !scope::redirected_profiles && !profiles::StoragePath(id, &profile),
+        "a missing explicit profiles directory cannot reach the player store");
+  Check(fs::create_directory(sandbox), "provision the test storage beside the redirected INI");
+  scope::requested = false;
+  scope::IsolateRedirectedProfiles(redirected);
+  Check(scope::redirected_profiles && profiles::StoragePath(id, &profile)
+            && profile == sandbox / L"Profiles" / id / L"slots.json",
+        "an explicit test INI scopes profiles independently of crash logging");
+  scope::Initialize(module);
+  Check(!scope::redirected_profiles && scope::directory == isolated,
+        "a new attachment forgets the previous redirect");
   std::cout << "DEV isolated crash and profile destinations verified\n";
 #endif
 }
