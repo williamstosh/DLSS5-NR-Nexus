@@ -78,7 +78,7 @@ namespace NexusSetup {
  bool hb=bs=="Installed"||bs=="Incomplete"||bs=="Pending",hn=ns=="Installed"||ns=="Incomplete"||ns=="Pending";
  p.Native=!hb&&(hn||b.Str("route")=="NativeX64"||(b.Str("bits")=="64"&&(g.Str("route")==""||g.Str("route")=="native")&&(selected=="D3D11"||selected=="D3D12"||selected=="Vulkan")));
  if(p.Native){foreach(var kv in n)p.Raw[kv.Key]=kv.Value;p.Route=n.Str("mode")=="Vulkan"||selected=="Vulkan"?"NativeVulkan":"NativeDX";p.Startup=Or(n.Str("startup"),"Normal");p.InstalledVersion=n.Str("version");p.State=Or(ns,"NotInstalled");}
- else{p.Startup=Or(i.Str("startup"),Or(g.Str("startup"),"Normal"));if(p.Startup=="Standard")p.Startup="Normal";p.InstalledVersion=i.Str("version");p.State=Or(bs,"NotInstalled");}
+ else{if(hb&&g.Str("action")=="needs-choice"&&!String.IsNullOrEmpty(i.Str("api"))){p.EffectiveApi=i.Str("api");p.Reason=null;}p.Startup=Or(i.Str("startup"),Or(g.Str("startup"),"Normal"));if(p.Startup=="Standard")p.Startup="Normal";p.InstalledVersion=i.Str("version");p.State=Or(bs,"NotInstalled");}
  if(hb&&hn){p.State="Conflict";p.Reason="Multiple installation routes.";}
  else if(b.Flag("banned")||b.Str("route")=="Blocked"){p.State="Unsupported";p.Reason="Blocked by compatibility list.";}
  else if(bs=="RhiManaged"||!String.IsNullOrEmpty(b.Str("rhiMethod"))){p.State="RhiManaged";p.Reason="Manage this installation in RHI.";}

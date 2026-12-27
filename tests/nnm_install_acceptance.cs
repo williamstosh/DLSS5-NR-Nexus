@@ -73,7 +73,7 @@ namespace NexusSetup {
                 var ambiguous=Path.Combine(args[1],"ambiguous","game.exe");var ambiguousDir=Path.GetDirectoryName(ambiguous);var ambiguousBefore=Snapshot(ambiguousDir);
                 var noRenderer=manager.Plan(ambiguous,"2.3.0");Check(noRenderer.State=="NeedsChoice","delayed renderer requires explicit selection");
                 var selected=manager.Plan(ambiguous,"2.3.0","D3D11");Check(manager.Execute(selected,"Install").Success,"delayed renderer explicit bridge installation");
-                var existing=manager.Plan(ambiguous,"2.3.0");Check(existing.State=="Installed","owned bridge supplies renderer on another Manager launch");
+                var existing=manager.Plan(ambiguous,"2.3.0");Check(existing.State=="Installed"&&existing.EffectiveApi=="D3D11"&&String.IsNullOrEmpty(existing.Reason),"owned bridge supplies renderer on another Manager launch");
                 var removed=manager.Execute(existing,"Uninstall");Check(removed.Success&&removed.Status=="NotInstalled"&&removed.Plan.State=="NeedsChoice","uninstall success despite renewed renderer choice");
                 Check(Equal(ambiguousBefore,Snapshot(ambiguousDir)),"delayed import preimage restored");
         }
