@@ -1341,7 +1341,8 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
     target.capture_display = false;
     target.warm_neutral_guides = warm_neutral;
     target.ui_correction = i == 0 && base.ui_correction;
-    target.guide_serial = (use_app_motion ? input.application_frame + 1 : 0u);
+    // ControlMask checks depth and motion separately. Either borrowed field belongs to this input.
+    target.guide_serial = (use_window ? input.application_frame + 1 : 0u);
     target.domain = (i == 0 ? present_restore_scope::Domain::PRE_FG_BACKBUFFER
                             : present_restore_scope::Domain::PRE_FG_HUDLESS);
     target.original_identity = reinterpret_cast<uintptr_t>(i == 0 ? input.backbuffer : input.hudless);
@@ -3402,7 +3403,9 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     if (guide_identity == nullptr || guide_identity == backbuffer_identity
         || guide_identity == renodx::utils::directx::NativeIdentity(hudless)
         || guide_identity == renodx::utils::directx::NativeIdentity(ui)
-        || guide_identity == renodx::utils::directx::NativeIdentity(ui_alpha)) return false;
+        || guide_identity == renodx::utils::directx::NativeIdentity(ui_alpha)
+        || renodx::utils::directx::SameNativeObject(resource, PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputReal))
+        || renodx::utils::directx::SameNativeObject(resource, PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputInterpolated))) return false;
     Microsoft::WRL::ComPtr<ID3D12Device> guide_device;
     if (FAILED(resource->GetDevice(IID_PPV_ARGS(&guide_device)))) return false;
     const auto* device_identity = renodx::utils::directx::NativeIdentity(guide_device.Get());
@@ -3418,20 +3421,19 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
   // Never infer a depth-only window from a missing or stale motion tag.
   // It is private to NR and does not authorize any full-pair feature.
   uint32_t depth_width = 0, depth_height = 0;
-  bool native_depth_only = false;
+  bool verified_native_depth = false;
   if (current_motion == nullptr && current_depth != nullptr
-      && identified_frame && no_game == 0 && index >= 1 && !regional_color && !resolution_pair) {
+      && no_game == 0 && index >= 1 && !regional_color && !resolution_pair) {
     const auto surface = current_depth->GetDesc();
     const auto x = GetUInt(parameters, NVSDK_NGX_DLSSG_Parameter_DepthSubrectBaseX);
     const auto y = GetUInt(parameters, NVSDK_NGX_DLSSG_Parameter_DepthSubrectBaseY);
     const bool full = x == 0 && y == 0 && surface.Width == color_width && surface.Height == color_height;
     depth_width = GetUInt(parameters, NVSDK_NGX_DLSSG_Parameter_DepthSubrectWidth, full ? color_width : 0u);
     depth_height = GetUInt(parameters, NVSDK_NGX_DLSSG_Parameter_DepthSubrectHeight, full ? color_height : 0u);
-    native_depth_only = ControlMaskDepthViewFormat(surface.Format) != DXGI_FORMAT_UNKNOWN
-        && !renodx::utils::directx::SameNativeObject(current_depth, PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputReal))
-        && !renodx::utils::directx::SameNativeObject(current_depth, PreFgResource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputInterpolated))
+    verified_native_depth = ControlMaskDepthViewFormat(surface.Format) != DXGI_FORMAT_UNKNOWN
         && verified_guide(current_depth, surface, x, y, depth_width, depth_height);
   }
+  const bool native_depth_only = verified_native_depth && identified_frame;
   const auto source_feature = created_feature_ids.find(handle);
   const auto uir = native_fg_ui_recomposition.find(handle);
   const bool ui_recomposition = uir != native_fg_ui_recomposition.end() && uir->second;
@@ -3992,10 +3994,12 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     input.color_y = color_y;
     input.color_width = color_width;
     input.color_height = color_height;
-    if (current_guides || native_depth_fallback) {
+    // Record reads the current SDK arguments on this list. Frame identity is still required
+    // for replay and edit reuse, which never borrow this current-call permission.
+    if (current_guides || verified_native_motion) {
       input.guide_width = guide_width;
       input.guide_height = guide_height;
-    } else if (native_depth_only) {
+    } else if (verified_native_depth) {
       input.guide_width = depth_width;
       input.guide_height = depth_height;
     }

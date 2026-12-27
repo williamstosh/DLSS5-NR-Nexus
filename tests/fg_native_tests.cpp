@@ -579,10 +579,10 @@ int RunNativeMenuGuideTest() {
       std::cout << (passed ? "PASS " : "FAIL ") << message << '\n';
     };
     unsigned long long frame_id = 0;
-    const auto record_base = [&](bool warmup) {
+    const auto record_base = [&](bool warmup, bool frame_identified = true) {
       write_inputs(64, 96);
       parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 1u);
-      parameters.Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, ++frame_id);
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, frame_identified ? ++frame_id : 0ull);
       parameters.Set(NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames, 0u);
       const auto before_calls = model_calls;
       const auto before_submitted = native::native_fg_submitted_frames.load();
@@ -867,7 +867,7 @@ int RunNativeMenuGuideTest() {
       using Source = renodx::addons::dlss5::scene_feed::Source;
       const auto& stage = native::stage_telemetry[static_cast<size_t>(renodx::addons::dlss5::stage_plan::Stage::PRESENT)];
       const auto verify = [&](uint32_t legacy, bool supply_motion, bool supply_depth,
-                              bool read_motion, bool read_depth, uint32_t expected_depth) {
+                              bool read_motion, bool read_depth, uint32_t expected_depth, bool frame_identified = true) {
         native::present_guides.store(legacy);
         auto* sdk_motion = supply_motion ? motion.Get() : nullptr;
         auto* sdk_depth = supply_depth ? depth.Get() : nullptr;
@@ -879,7 +879,7 @@ int RunNativeMenuGuideTest() {
                                 native::GetD3D12Resource(block, "DLSSNR.Depth"));
         };
         const auto accepted = stage.accepted;
-        record_base(false);
+        record_base(false, frame_identified);
         model_parameter_observer = {};
         Check(bindings.size() == 2 && bindings[0] == bindings[1]
                   && bindings[0].first != nullptr && bindings[0].second != nullptr
@@ -918,6 +918,14 @@ int RunNativeMenuGuideTest() {
       Check(native::RunNativePreFg(gpu.list.Get(), &parameters, handle) == nullptr && model_calls == before_repeat
                 && stream.cached == nullptr, "MFG cannot replay a depth-only base after its SDK field was withdrawn");
       Check(stage.last_evaluate.sequence == last_nr, "a rejected MFG repeat cannot renew an NR observation");
+      submit();
+      // A same-call field remains valid without a repeatable frame. Do not change its SDK binding.
+      verify(0, true, false, true, false, 0x3f000000u, false);
+      verify(0, false, true, false, true, depth_words.front(), false);
+      const auto before_unidentified_repeat = model_calls;
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 2u);
+      Check(native::RunNativePreFg(gpu.list.Get(), &parameters, handle) == nullptr && model_calls == before_unidentified_repeat,
+            "an unnumbered native field does not authorize an MFG repeat");
       submit();
       const auto estimation = native::temporal_guide_estimation_enabled.exchange(true);
       const auto motion_policy = native::scene_motion_comparison.exchange(1);
