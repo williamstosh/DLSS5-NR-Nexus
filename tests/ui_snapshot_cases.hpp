@@ -673,7 +673,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     runtime::ui_theme_choice = scenario.theme;
     runtime::ui_language_choice = scenario.language;
     runtime::RefreshUiLanguage();
-    runtime::ui_menu_page = (fg_panel_snapshot ? static_cast<int>(ui::menu_navigation::Page::QUALITY) : scenario.page);
+    const auto production_page = [&] {
+      using Page = ui::menu_navigation::Page;
+      if (sr_snapshot || video_sr_snapshot) return Page::UPSCALING;
+      if (carrier_snapshot) return Page::GENERAL;
+      if (scenario.action.starts_with("updates-")) return Page::DIAGNOSTICS;
+      if (scenario.action.starts_with("profile") || scenario.action.starts_with("preset")
+          || scenario.id.find("presets") != std::string::npos) return Page::OVERVIEW;
+      if (scenario.page == 0 || scenario.page == 1) return Page::NEURAL_RENDERING;
+      return static_cast<Page>(scenario.page);
+    }();
+    runtime::ui_menu_page = static_cast<int>(fg_panel_snapshot ? ui::menu_navigation::Page::OVERVIEW : production_page);
     struct UnboundDxgiChain final : IDXGISwapChain {
       unsigned live_rate_reads = 0;
       std::optional<renodx::addons::dlss5::temporal_backend::dlss_mfg::LiveRateStatus> rate;
@@ -1546,8 +1556,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 "snapshot tree/header disagrees with real expand/collapse command");
         }
       }
-      const int scope = scenario.page * 8 + (scenario.page == 0 ? static_cast<int>(runtime::hook_point.load())
-                                           : scenario.page == 1 ? runtime::ui_selected_pass : 0);
+      const int scope = static_cast<int>(production_page) * 8
+          + (production_page == ui::menu_navigation::Page::NEURAL_RENDERING ? runtime::ui_selected_pass : 0);
       if (scenario.action != "doc-default" && scenario.action != "r7-common" && !hdr_snapshot && !edit_reuse_snapshot) {
         check(ui::fold_scopes[scope].target == !collapsed, "snapshot fold scope target mismatch");
       }
@@ -2100,7 +2110,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(!shows_temporal_text(pq) && shows_temporal_text(std::string(ui::Tr("Output")) + ": " + ui::Tr("Unconfirmed")),
               "a requested target is not shown as a delivered color signal");
         publish(quality_status);
-        visit(ui::menu_navigation::Page::QUALITY);
+        visit(ui::menu_navigation::Page::NEURAL_RENDERING);
         check(!items.contains(setting_value_id(settings, runtime::kSetHdrBackend))
                   && !hans_visible(), "NR Quality no longer repeats HDR conversion settings");
         visit(ui::menu_navigation::Page::GENERAL);
@@ -4403,7 +4413,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "Diagnostics shows reserved and requested guide sample counts");
       check(shows_visible_row(std::string(ui::Tr("Guide revisits executed / requested")) + ": 11 / 29"),
             "Diagnostics shows executed and requested guide revisit counts");
-      runtime::ui_menu_page = scenario.page;
+      runtime::ui_menu_page = static_cast<int>(production_page);
       check_feedback({.actual = Refinement::HIGH, .write_status = WriteStatus::WRITTEN, .product_id = limited_product},
                      "High quality active", "高质量已生效");
       interaction = "production Quality page with High quality selected and synthetic AMD motion receipts; "
@@ -4990,7 +5000,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         hover_hint(find("NRCustomCycleKey"), "Shortcut: %s. Cycle through saved custom profiles, skipping empty slots.", custom_key);
         hover_hint(Item(items.at(setting_value_id(menu_settings_window(), runtime::kSetMonitorKeepVisible))), "Shortcut: %s. Show or hide the monitor. Open the menu to move or resize it.", monitor_key);
 
-        visit_page(ui::menu_navigation::Page::QUALITY);
+        visit_page(ui::menu_navigation::Page::OVERVIEW);
         const Item toggle = find("##nr_enable");
         check(std::ranges::any_of(rendered_text, [&](const auto& item) {
           return item.window == toggle.window && item.text == nr_key && item.rect.Min.x >= toggle.rect.Max.x
@@ -6029,7 +6039,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       runtime::monitor_requested = false;
       calls.intervals = 0;
       publish_groups(0);
-      for (const auto page : {ui::menu_navigation::Page::QUALITY, ui::menu_navigation::Page::MULTIPASS}) {
+      for (const auto page : {ui::menu_navigation::Page::OVERVIEW, ui::menu_navigation::Page::NEURAL_RENDERING}) {
         runtime::ui_menu_page = static_cast<int>(page);
         settle();
         check(calls.intervals == 0, "Home Quality and Multi-Pass do not renew display intervals with F11 hidden");

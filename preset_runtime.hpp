@@ -326,6 +326,8 @@ inline presets::Document DefaultsDocument(int target) {
       owned = !runtime_policy && !game_quality && !ui::independent_fg_panel::OwnsSetting(key) && key != "NeuralUplift"
           && (rule.category == presets::FieldRule::COMPATIBILITY
           || (rule.category == presets::FieldRule::GENERAL && std::string_view(rule.group) != "Diagnostics"));
+    } else if (target == 5) {
+      owned = setting != nullptr && (IsDlssSrSetting(key) || key.starts_with("NRVideoSR"));
     } else if (target == 4) {
       owned = setting != nullptr && ui::independent_fg_panel::OwnsSetting(key);
     } else if (target == 3) {

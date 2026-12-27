@@ -3192,7 +3192,7 @@ int main() {
       edit::Cancel();
       runtime::ui_language_choice = 1;
       runtime::ui_classic_layout = false;
-      runtime::ui_menu_page = 0;
+      runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING); runtime::ui_selected_pass = 0;
       panel_height = 2400.f;
       io.DisplaySize = ImVec2(panel_width, panel_height);
       frame(); frame();
@@ -3401,11 +3401,11 @@ int main() {
         click(find("1"));
         check(runtime::stack_passes.load() == 1 && runtime::pass_stage[0].load() == 1,
               "real single-pass click preserves the dormant explicit Render stage");
-        click(find("Quality"));
+        click(find("Neural Rendering"));
         click(find(target));
         check(runtime::hook_point.load() == hook && runtime::pass_stage[0].load() == 1 && !edit::pending,
               "single-pass root edits preserve dormant stage settings without a collateral preview");
-        click(find("Multi-Pass"));
+        click(find("Neural Rendering"));
         const auto single = profile::Snapshot();
         const auto ini = ini_bytes();
         const auto write_count = configuration_writes;
@@ -3611,7 +3611,7 @@ int main() {
       check(std::abs(expand.rect.Min.y - collapse.rect.Min.y) <= 0.5f,
             "page tools share one row");
       Item last = collapse;
-      if (page_id != static_cast<int>(ui::menu_navigation::Page::DIAGNOSTICS)) {
+      if (ui::menu_navigation::ResetTarget(ui::menu_navigation::PageAt(page)).has_value()) {
         last = find("reset_page");
         check(std::abs(last.rect.Min.y - collapse.rect.Min.y) <= 0.5f, "page reset shares the fold toolbar row");
         click(last);
@@ -3625,7 +3625,7 @@ int main() {
         click(find("cancel_page_reset"));
       } else {
         check(std::ranges::none_of(items, [](const auto& entry) { return entry.second.label.ends_with("###reset_page"); }),
-              "Diagnostics has no page reset command");
+              "Overview and Diagnostics have no page reset command");
       }
       const auto* window = last.window;
       check(std::abs(last.rect.Max.x - (window->WorkRect.Max.x - ImGui::GetStyle().ScrollbarSize)) <= 1.f,
@@ -3724,7 +3724,7 @@ int main() {
     click(find("status_open_diagnostics"));
     check(runtime::ui_menu_page == 2, "status details did not navigate to Diagnostics");
     if (runtime::ui_runtime_monitor_state.open) click(find("status_close"));
-    click(find("Quality"));
+    click(find("Overview"));
     const bool enabled_before = runtime::enabled.load();
     click(find("##nr_enable"));
     check(runtime::enabled.load() != enabled_before, "NR switch failed");
@@ -3782,6 +3782,9 @@ int main() {
     }
 #include "profile_ux_cases.hpp"
 #include "profile_menu_cases.hpp"
+    runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING);
+    runtime::ui_selected_pass = 0;
+    frame(); frame();
     const uint32_t old_hook = runtime::hook_point.load();
     const uint32_t old_multiplier = runtime::present_fg_multiplier.load();
     runtime::hook_point = runtime::kHookPresent;
@@ -3849,7 +3852,7 @@ int main() {
     click(find("expand_all"));
     check(fold_open(ui::text::kHotkeys), "SectionHeader ignores the bulk command");
     click(find("collapse_all"));
-    runtime::ui_menu_page = 0;
+    runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING); runtime::ui_selected_pass = 0;
     frame();
     check(fold_open(ui::text::kResultLimits), "another page changed Quality fold state");
     check(runtime::kLookResult[0].max_brighten.Get() == 0.6f, "fold controls changed a parameter");
@@ -3924,7 +3927,7 @@ int main() {
       runtime::pass_resolution_mode[pass - 1] = 0;
     }
     runtime::ui_selected_pass = 1;
-    runtime::ui_menu_page = 0;
+    runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING); runtime::ui_selected_pass = 0;
     frame();
     check(runtime::nr_resolution_scale.load() == .67f, "Quality does not retain the Pass 1 edit");
     // Clipped ImGui buttons have a stable ItemAdd ID even when their label
@@ -3979,12 +3982,13 @@ int main() {
                   && independent_settings() == before && runtime::ReadFgRouteRaw() == route
                   && runtime::ReadPresentRestoreRaw("NRPresentGuides") == legacy && legacy_guide_writes.load() == legacy_writes,
               "Scene Feed preserves execution positions, NR quality, SR, FG and legacy guide data");
-        click(find("Quality"));
+        click(find("Neural Rendering"));
         check(!items.contains(ImHashStr("##value", 0, ImHashStr(source.key, 0, menu_settings_window()->ID))),
               "NR Quality no longer repeats the scene discovery setting");
         if (hook == runtime::kHookUpscaled) {
-          click(find("Multi-Pass"));
-          check(runtime::ui_selected_pass == 1, "the Multi-Pass editor keeps Pass 2 selected");
+          runtime::ui_selected_pass = 1;
+          frame(); frame();
+          check(runtime::ui_selected_pass == 1, "the single NR editor selects Pass 2");
           for (int pass = 1; pass < 4; ++pass) {
             runtime::ui_selected_pass = pass;
             frame(); frame();
@@ -4002,8 +4006,8 @@ int main() {
             check(runtime::preset_ui::Undo(&error, &runtime::stage_edit::undo) && independent_settings() == before,
                   "Undo restores the independent pass position");
           }
-          runtime::ui_selected_pass = 1;
-          click(find("Quality"));
+          runtime::ui_selected_pass = 0;
+          frame(); frame();
         }
         open_resolution_choices();
         click(find("nr_resolution_follow"));
@@ -4028,7 +4032,7 @@ int main() {
     click(find(ui::text::kOpenPresentSettings));
     frame();
     frame();
-    check(runtime::ui_menu_page == 0 && !runtime::ui_open_present_settings,
+    check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING) && !runtime::ui_open_present_settings,
           "Present shortcut did not reach the Quality group");
     const float tooltip_panel_width = panel_width;
     const float tooltip_panel_height = panel_height;
@@ -4042,12 +4046,12 @@ int main() {
     frame();
     hover(find("Present"), ui::text::kHookPresentTip, ui::text::kHookRenderTip);
     hover(find("Natural"), ui::text::kStyleNaturalTip, ui::text::kStyleCinematicTip);
-    click(find("Frame generation"));
+    click(find("Frame Gen"));
     click(find("With game or OptiScaler frame generation"));
     hover(find("Every frame"), ui::text::kFgEveryTip, ui::text::kFgGameTip);
     hover(find("Game frames"), ui::text::kFgGameTip, ui::text::kFgEveryTip);
     hover(find("Stable timing"), ui::text::kFgDetectStableTip, ui::text::kFgDetectAutoTip);
-    click(find("Quality"));
+    click(find("Neural Rendering"));
     const auto has_text = [&](const char* value) {
       for (const auto& text : rendered_text) {
         if (text.text == value) return true;
@@ -4085,7 +4089,7 @@ int main() {
     frame();
     check(!has_text(ui::text::kNetwork) && has_text(ui::text::kResolved),
           "Multi-Pass must retain resolved configuration without runtime-network readback");
-    runtime::ui_menu_page = 0;
+    runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING); runtime::ui_selected_pass = 0;
     frame();
     frame();
     runtime::look_mode = false;
@@ -4103,7 +4107,7 @@ int main() {
     panel_height = tooltip_panel_height;
     io.DisplaySize = tooltip_display_size;
     frame();
-    click(find("Multi-Pass"));
+    click(find("Neural Rendering"));
     const auto chain_nodes = [&]() {
       std::vector<Item> nodes;
       for (const auto& [id, item] : items) {
@@ -4480,7 +4484,7 @@ int main() {
           panel_width = width;
           for (int language = 1; language <= ui::kLanguageCount; ++language) {
             runtime::ui_language_choice = language;
-            for (int page = 0; page < 4; ++page) {
+            for (int page = 0; page < static_cast<int>(ui::menu_navigation::kPageOrder.size()); ++page) {
               runtime::ui_menu_page = page;
               ui::expand_all_sections = (page == 3 || page == 1);
               runtime::pass_look_result[0].follow = false;
@@ -4557,7 +4561,7 @@ int main() {
         font_size = size.y;
         for (int language : {1, 4, 14}) {
           runtime::ui_language_choice = language;
-          for (int page = 0; page < 4; ++page) {
+          for (int page = 0; page < static_cast<int>(ui::menu_navigation::kPageOrder.size()); ++page) {
             runtime::ui_menu_page = page;
             frame();
             frame();
@@ -4568,7 +4572,7 @@ int main() {
       font_size = 18.f;
       for (float width : {450.f, 1400.f}) {
         panel_width = width;
-        for (int page = 0; page < 4; ++page) {
+        for (int page = 0; page < static_cast<int>(ui::menu_navigation::kPageOrder.size()); ++page) {
           runtime::ui_menu_page = page;
           for (bool expanded : {false, true}) {
             // Remove prior interaction/matrix fold state to capture genuine
@@ -4599,7 +4603,7 @@ int main() {
         capture(name.c_str(), &fault);
         ++themed_captures;
       }
-      runtime::ui_menu_page = 0;
+      runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING); runtime::ui_selected_pass = 0;
       ui::expand_all_sections = false;
       frame();
       frame();
@@ -4627,14 +4631,14 @@ int main() {
       ++themed_captures;
       io.AddMousePosEvent(-100.f, -100.f);
     }
-    check(themed_captures == 140, "seven themes must each capture four pages, both widths/fold states, faults, popup and tooltip");
+    check(themed_captures == 196, "seven themes must each capture six pages, both widths/fold states, faults, popup and tooltip");
     std::printf("all-theme capture scenarios=%u; persistence follows retention mode; synthetic fixture, no game/GPU/visual acceptance inferred\n", themed_captures);
     runtime::StoreUiTheme(ui::ThemeId::CYBER_NEON);
     runtime::ui_language_choice = 14;
     ui::expand_all_sections = false;
     panel_width = 1400.f;
     font_size = 18.f;
-    runtime::ui_menu_page = 0;
+    runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING); runtime::ui_selected_pass = 0;
     capture("quality-wide");
     panel_width = 450.f;
     capture("quality-narrow");

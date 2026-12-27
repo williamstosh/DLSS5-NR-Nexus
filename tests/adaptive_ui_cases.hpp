@@ -553,7 +553,7 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
   }
   hook_editor_fixture = false;
   runtime::stack_passes = 1;
-  runtime::ui_menu_page = 0;
+  runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING);
   runtime::ui_classic_layout = false;
   for (const bool minimum_reached : {false, true}) {
     for (const auto& [label, stored] : {std::pair{"After SR", 0u}, {"Before SR", 1u}}) {

@@ -908,14 +908,14 @@ inline void RequestReset(int target, bool restore_official = false, bool clear_c
     reset_notice = "Another profile action is pending. Reset was not started.";
     return;
   }
-  if (target < 0 || target > 4 || !ResetWritable()) {
+  if (target < 0 || target > 5 || !ResetWritable()) {
     reset_error.clear();
     reset_notice = "Reset unavailable: profile storage or game configuration is read-only.";
     return;
   }
   SettleSlider(true);
   Observe();
-  const bool reset_slots = !profiles::UsesBalancedPageReset(target);
+  const bool reset_slots = target != 5 && !profiles::UsesBalancedPageReset(target);
   reset = {.phase = ResetPhase::FLUSH, .target = target,
            .restore_official = reset_slots && restore_official, .clear_custom = reset_slots && clear_custom};
   reset_error.clear();

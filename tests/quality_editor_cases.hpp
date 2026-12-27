@@ -21,7 +21,7 @@
   const auto saved_active = profile::active;
   profile::active = -1;
   runtime::ui_language_choice = 1;
-  runtime::ui_menu_page = 0;
+  runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING);
   runtime::ui_selected_pass = 0;
   runtime::hook_point = runtime::kHookRender;
   runtime::stack_passes = 4;

@@ -42099,6 +42099,47 @@ inline void DrawResolutionControls(const ui::PanelText& text) {
   DrawResolutionObserved(text);
 }
 
+inline void DrawNrBaseEditor(const ui::PanelText& text) {
+  ui::SectionCaption("Core quality", nullptr, false, true);
+  ui::StyleScope columns_style;
+  columns_style.Var(ImGuiStyleVar_CellPadding, ImVec2(ui::tokens::kCardPadding, 2.f));
+  const int columns = (ImGui::GetContentRegionAvail().x >= ImGui::GetFontSize() * ui::tokens::kWideEm ? 2 : 1);
+  if (ImGui::BeginTable("##quality_columns", columns, ImGuiTableFlags_SizingStretchSame)) {
+    ImGui::TableNextColumn();
+    DrawNrModelSetting(text, kSetPreset, false);
+    {
+      RuntimeLock lock(runtime_mutex);
+      const auto request = static_cast<uint32_t>(kSetPreset.Get());
+      const auto resolved = nr_model::ResolvePreset(request, request, direct_runtime_requirements.dual_models);
+      ui::RowLabel(ui::text::kResolved, ui::text::kModelNote);
+      const char* model = resolved == 1 ? "A (Legacy)" : resolved == 2 ? "B (Small FP8)"
+          : resolved == 0 ? "Runtime default" : "Custom";
+      ImGui::TextWrapped("%s", text.Tr(direct_runtime_requirements.file_version.empty() ? ui::text::kNoneYet : model));
+    }
+    DrawSectionNrCore(text);
+    if (columns > 1) {
+      ImGui::TableNextColumn();
+    }
+    DrawResolutionControls(text);
+    ImGui::EndTable();
+  }
+  ui::SectionCaption("Processing & compatibility", nullptr, false, true);
+  DrawSectionHookPoint(text);
+  if (ui::SectionCaption("Appearance & result", ui::text::kResetLook,
+                         AnyModified({kLookSettings, kLookResultSettings}), true)) {
+    ResetSettings({kLookSettings, kLookResultSettings});
+  }
+  if (ImGui::BeginTable("##appearance_columns", columns, ImGuiTableFlags_SizingStretchSame)) {
+    ImGui::TableNextColumn();
+    ui::SubCaption("Model styling");
+    DrawModelSteering(text, 0);
+    DrawControlMaskSettings(text);
+    ImGui::TableNextColumn();
+    DrawSectionLookResult(text);
+    ImGui::EndTable();
+  }
+}
+
 inline void DrawSectionStackingResolution(const ui::PanelText& text) {
   // Pass 1 uses the global settings. Navigation only selects an editor;
   // reducing the active pass count leaves every stored pass setting intact.
@@ -42310,8 +42351,15 @@ inline void DrawSectionStackingResolution(const ui::PanelText& text) {
       }
       // Selection is an editor context change, not a configuration mutation.
       // Apply its fold scope before drawing any of the newly selected controls.
-      ui::fold_scope = 8 + ui_selected_pass;
+      ui::fold_scope = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING) * 8 + ui_selected_pass;
     }
+  }
+  if (text.modern && ui_selected_pass == 0) {
+    char caption[64];
+    std::snprintf(caption, sizeof(caption), text.Tr("Editing Pass %u"), 1u);
+    ui::SectionCaption(caption, nullptr, false, true);
+    DrawNrBaseEditor(text);
+    return;
   }
   for (uint32_t pass = (text.modern ? 0u : 1u); pass < stack_passes.load() && pass < kMaxNrPasses;
        ++pass) {
@@ -44783,7 +44831,8 @@ inline void DrawRuntimeStatus(const ui::StatusCard& card) {
   }
   if (hook_point.load() == kHookPresent && !ui_classic_layout.load()) {
     if (ui::ActionButton(ui::Tr(ui::text::kOpenPresentSettings))) {
-      ui_menu_page = 0;
+      ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING);
+      ui_selected_pass = 0;
       ui_open_present_settings = true;
     }
   }
@@ -44877,7 +44926,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
   const ui::PanelText& text = ui::kModernText;
   const bool jump_to_diagnostics = ui_open_diagnostics;
   if (ui_open_diagnostics) {
-    ui_menu_page = 2;
+    ui_menu_page = static_cast<int>(ui::menu_navigation::Page::DIAGNOSTICS);
     ui_open_diagnostics = false;
   }
   ImGui::SetNextItemWidth(-1.f);
@@ -44888,9 +44937,9 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
   if (page >= 0) {
     ui_menu_page = static_cast<int>(ui::menu_navigation::PageAt(page));
   }
-  if (ui_menu_page == 1) ui_selected_pass = std::clamp(ui_selected_pass, 0, static_cast<int>(stack_passes.load()) - 1);
-  ui::fold_scope = ui_menu_page * 8 + (ui_menu_page == 0 ? static_cast<int>(hook_point.load()) : ui_menu_page == 1 ? ui_selected_pass
-                                                                                                                   : 0);
+  if (ui_menu_page == static_cast<int>(PanelPage::NEURAL_RENDERING))
+    ui_selected_pass = std::clamp(ui_selected_pass, 0, static_cast<int>(stack_passes.load()) - 1);
+  ui::fold_scope = ui_menu_page * 8 + (ui_menu_page == static_cast<int>(PanelPage::NEURAL_RENDERING) ? ui_selected_pass : 0);
   ImGui::PushID(ui_menu_page);
   // Commands share the scroller's right content edge; left space remains free
   // for page tools without adding inactive controls.
@@ -44942,51 +44991,23 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
       ImGui::SetScrollY(0.f);
     }
     bool reset = false;
-    if (ui_menu_page == 0) {
+    if (ui_menu_page == static_cast<int>(PanelPage::OVERVIEW)) {
       preset_ui::DrawEntry(false, false, runtime);
       DrawNrToggle(text);
-      ui::SectionCaption("Core quality", nullptr, false, true);
-      ui::StyleScope columns_style;
-      columns_style.Var(ImGuiStyleVar_CellPadding, ImVec2(ui::tokens::kCardPadding, 2.f));
-      const int columns = (ImGui::GetContentRegionAvail().x >= ImGui::GetFontSize() * ui::tokens::kWideEm ? 2 : 1);
-      if (ImGui::BeginTable("##quality_columns", columns, ImGuiTableFlags_SizingStretchSame)) {
-        ImGui::TableNextColumn();
-        DrawNrModelSetting(text, kSetPreset, false);
-        DrawSectionNrCore(text);
-        if (columns > 1) {
-          ImGui::TableNextColumn();
-        }
-        DrawResolutionControls(text);
-        ImGui::EndTable();
-      }
-      ui::SectionCaption("Processing & compatibility", nullptr, false, true);
+      DrawRuntimeStatus(card);
+    } else if (ui_menu_page == static_cast<int>(PanelPage::UPSCALING)) {
       DrawUnifiedDlssSr(text, runtime);
       DrawVideoSr(text, runtime);
-      DrawFullscreenMode(text);
-      DrawSectionHookPoint(text);
-      if (ui::SectionCaption("Appearance & result", ui::text::kResetLook,
-                             AnyModified({kLookSettings, kLookResultSettings}), true)) {
-        ResetSettings({kLookSettings, kLookResultSettings});
-      }
-      if (ImGui::BeginTable("##appearance_columns", columns, ImGuiTableFlags_SizingStretchSame)) {
-        ImGui::TableNextColumn();
-        ui::SubCaption("Model styling");
-        DrawModelSteering(text, 0);
-        DrawControlMaskSettings(text);
-        ImGui::TableNextColumn();
-        DrawSectionLookResult(text);
-        ImGui::EndTable();
-      }
     } else if (ui_menu_page == static_cast<int>(PanelPage::FRAME_GENERATION)) {
       DrawFrameGenerationSettings(runtime, text);
-    } else if (ui_menu_page == 1) {
-      preset_ui::DrawEntry(true, false, runtime);
+    } else if (ui_menu_page == static_cast<int>(PanelPage::NEURAL_RENDERING)) {
+      DrawNrToggle(text);
       if (ui::SectionCaption("Execution chain", ui::text::kResetPerformance,
                              AnyModified({kStackingSettings, kPassLookResultSettings}), true)) {
         ResetSettings({kStackingSettings, kPassLookResultSettings});
       }
       DrawSectionStackingResolution(text);
-    } else if (ui_menu_page == 2) {
+    } else if (ui_menu_page == static_cast<int>(PanelPage::DIAGNOSTICS)) {
       if (ui::SectionCaption(ui::text::kDiagnostics, ui::text::kResetDiagnostics,
                              AnyModified({kDiagnosticsSettings}))) {
         ResetSettings({kDiagnosticsSettings});
@@ -44995,7 +45016,9 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
       DrawRuntimeStatus(card);
       DrawDiagnostics(verdict, runtime);
       DrawIssueReport(runtime);
+      DrawAbout();
     } else {
+      DrawFullscreenMode(text);
       DrawSceneDataSettings(text, runtime);
       DrawHdrOutput(text);
       if (hdr::backend.load(std::memory_order_relaxed) == static_cast<uint32_t>(hdr::Backend::HANS)) {
@@ -45053,7 +45076,6 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
         ImGui::PushID("restore_action");
         DrawSectionRestoreDefaults(runtime, text);
         ImGui::PopID();
-        DrawAbout();
       }
     }
     ImGui::PopTextWrapPos();
@@ -45075,10 +45097,12 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
                                               | static_cast<unsigned>(card.id)), std::memory_order_relaxed);
   }
   const auto monitor_binding = monitor_hotkey.load();
-  if (ui::DrawStatusSummary(card, snapshot.warnings, snapshot.summary,
-      !MonitorKeyConflict(monitor_binding) ? VirtualKeyName(monitor_binding) : "")) ToggleMonitor();
+  if (ui_classic_layout.load() || ui_menu_page == static_cast<int>(ui::menu_navigation::Page::OVERVIEW)) {
+    if (ui::DrawStatusSummary(card, snapshot.warnings, snapshot.summary,
+        !MonitorKeyConflict(monitor_binding) ? VirtualKeyName(monitor_binding) : "")) ToggleMonitor();
+    ui::SectionGap();
+  }
   DrawIndependentMonitor(runtime, true);
-  ui::SectionGap();
   if (profile_ui::Resetting()) {
     ImGui::TextWrapped("%s", ui::Tr("Saving profiles and restoring defaults..."));
   } else if (!profile_ui::reset_notice.empty()
@@ -45119,14 +45143,15 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
     ui_reset_open = false;
   }
   const char* titles[] = {"Restore Quality and Multi-Pass defaults?", "Restore Quality and Multi-Pass defaults?",
-                          "Restore Advanced defaults?", "Restore all defaults?", "Restore frame generation defaults?"};
+                          "Restore Advanced defaults?", "Restore all defaults?", "Restore frame generation defaults?", "Restore page defaults"};
   const char* descriptions[] = {
       "Restore NR Balanced settings on this page. Keep saved profiles and other features.",
       "Restore NR Balanced settings on this page. Keep saved profiles and other features.",
       "Restore compatibility, HDR/depth/motion, hotkeys, screenshots and interface preferences. Quality, independent passes and diagnostic controls are kept.",
       "Restore this game's NR settings, compatibility, hotkeys, interface and diagnostics. The profile choices below are optional and apply in the same transaction. Attach-time support policies and unknown keys are kept.",
-      "Restore only frame generation support, its engine and compatibility settings. NR, motion estimation and pass settings are kept."};
-  const int target = std::clamp(ui_reset_target, 0, 4);
+      "Restore only frame generation support, its engine and compatibility settings. NR, motion estimation and pass settings are kept.",
+      "Restore page defaults"};
+  const int target = std::clamp(ui_reset_target, 0, 5);
   const auto reset_display = ImGui::GetIO().DisplaySize;
   const float width = (std::max)(1.f, (std::min)(ImGui::GetFontSize() * 34.f, reset_display.x * 0.94f));
   ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.f), ImVec2(width, reset_display.y * 0.9f));
@@ -45136,7 +45161,7 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
     ImGui::PushTextWrapPos(0.f);
     ImGui::TextWrapped("%s", ui::Tr(descriptions[target]));
     ImGui::Separator();
-    if (!profiles::UsesBalancedPageReset(target)) {
+    if (target != 5 && !profiles::UsesBalancedPageReset(target)) {
       ImGui::Checkbox(ui::Tr("Restore all official profiles"), &ui_reset_restore_official);
       ui::ItemTooltip("%s", ui::Tr("Restore Lite, Balanced and Max to the latest official recipes and clear their personal changes."));
       ImGui::Checkbox(ui::Tr("Clear all custom profiles"), &ui_reset_clear_custom);
