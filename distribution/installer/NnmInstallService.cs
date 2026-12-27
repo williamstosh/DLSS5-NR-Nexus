@@ -24,11 +24,11 @@ namespace NexusSetup {
  internal sealed class NnmInstallService {
  readonly NnmAssets assets;
  readonly string store,engineOverride;
- readonly bool privateOnly;
+ readonly bool privateOnly,testPrivateVulkan;
  readonly object gate=new object();
  string engine,shell;
- internal NnmInstallService(string cacheRoot=null,string testStoreRoot=null,string engineRoot=null,bool privateRuntimeOnly=false,string offlineAssets=null){
- store=testStoreRoot;engineOverride=engineRoot;privateOnly=privateRuntimeOnly;
+ internal NnmInstallService(string cacheRoot=null,string testStoreRoot=null,string engineRoot=null,bool privateRuntimeOnly=false,string offlineAssets=null,bool testPrivateVulkan=false){
+ store=testStoreRoot;engineOverride=engineRoot;privateOnly=privateRuntimeOnly;this.testPrivateVulkan=testPrivateVulkan;if(testPrivateVulkan&&String.IsNullOrWhiteSpace(store))throw new ArgumentException("Private Vulkan fixture option requires a test store.");
  assets=new NnmAssets(cacheRoot??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"NR Nexus Manager","Cache"),offlineAssets,testStoreRoot!=null);
  }
  string EnsureEngine(){
@@ -63,7 +63,7 @@ namespace NexusSetup {
  List<string> BridgeArgs(string action,string exe,string api,string route,string package){
  var a=new List<string>{"-Action",action,"-GameExe",exe,"-Api",api??"Auto","-PackageRoot",package??EnsureEngine(),"-ConverterCache",NnmAssets.Inside(assets.Root,"converters")};if(!String.IsNullOrEmpty(route))a.AddRange(new[]{"-GraphicsRoute",route});return a;
  }
- List<string> NativeArgs(string action,string exe,string mode,string package){return new List<string>{"-Action",action,"-GameExe",exe,"-ManagedNative","-Mode",mode,"-PackageRoot",package??EnsureEngine()};}
+ List<string> NativeArgs(string action,string exe,string mode,string package){var args=new List<string>{"-Action",action,"-GameExe",exe,"-ManagedNative","-Mode",mode,"-PackageRoot",package??EnsureEngine()};if(testPrivateVulkan&&mode=="Vulkan")args.Add("-TestPrivateVulkan");return args;}
  static string Or(string a,string b){return String.IsNullOrWhiteSpace(a)?b:a;}
  static bool Same(string a,string b){return String.Equals(a,b,StringComparison.OrdinalIgnoreCase);}
  static bool Newer(string requested,string installed){Version a,b; if(!Version.TryParse((requested??"").Split('-')[0],out a)||!Version.TryParse((installed??"").Split('-')[0],out b))return false;int cmp=a.CompareTo(b);return cmp>0||(cmp==0&&!requested.Contains("-")&&installed.Contains("-"));}
@@ -118,6 +118,6 @@ namespace NexusSetup {
  var s=Inspect(p.Exe,p.RequestedApi,p.GraphicsRoute,progress,CancellationToken.None);s.Raw["operationResult"]=raw;bool ok=install?s.State=="Installed":uninstall?s.State=="NotInstalled":s.State!="Pending";return Result(s,ok,s.State,ok?"":Or(raw.Str("message"),s.Reason),s.Raw);
  }catch(OperationCanceledException){return Result(plan,false,"Cancelled","Cancelled before game files were changed.",null);}catch(Exception e){return Result(plan,false,"Error",e.Message,null);}}
  internal NnmInstallResult Launch(NnmInstallPlan plan,Action<NnmInstallProgress> progress=null,CancellationToken cancellation=default(CancellationToken)){
- try{var p=Inspect(plan.Exe,plan.RequestedApi,plan.GraphicsRoute,progress,cancellation);if(p.State!="Installed")return Result(p,false,p.State,p.Reason,p.Raw);if(p.Startup=="LaunchVulkan"||p.Startup=="PrivateVulkan")Run(false,BridgeArgs("LaunchVulkan",p.Exe,p.RequestedApi,p.GraphicsRoute,null),progress,cancellation);else if(p.Startup=="LaunchNativeVulkan")Run(true,NativeArgs("LaunchNativeVulkan",p.Exe,"Vulkan",null),progress,cancellation);else{cancellation.ThrowIfCancellationRequested();using(var proc=Process.Start(new ProcessStartInfo(p.Exe){WorkingDirectory=Path.GetDirectoryName(p.Exe),UseShellExecute=true})){} }return Result(p,true,"Launched","",p.Raw);}catch(Exception e){return Result(plan,false,"Error",e.Message,null);}}
+ try{var p=Inspect(plan.Exe,plan.RequestedApi,plan.GraphicsRoute,progress,cancellation);if(p.State!="Installed")return Result(p,false,p.State,p.Reason,p.Raw);IDictionary<string,object> launch;if(p.Startup=="LaunchVulkan"||p.Startup=="PrivateVulkan")launch=Run(false,BridgeArgs("LaunchVulkan",p.Exe,p.RequestedApi,p.GraphicsRoute,null),progress,cancellation);else if(p.Startup=="LaunchNativeVulkan")launch=Run(true,NativeArgs("LaunchNativeVulkan",p.Exe,"Vulkan",null),progress,cancellation);else{cancellation.ThrowIfCancellationRequested();using(var proc=Process.Start(new ProcessStartInfo(p.Exe){WorkingDirectory=Path.GetDirectoryName(p.Exe),UseShellExecute=true})){if(proc==null)return Result(p,false,"Error","No game process was created.",p.Raw);launch=new Dictionary<string,object>{{"pid",proc.Id},{"exe",p.Exe},{"status","Launched"}};}}p.Raw["launchResult"]=launch;p.Raw["pid"]=Long(launch.Str("pid"));if(Long(launch.Str("pid"))<=0)return Result(p,false,Or(launch.Str("status"),"Error"),Or(launch.Str("reason"),"No game process was created."),p.Raw);return Result(p,true,"Launched","",p.Raw);}catch(Exception e){return Result(plan,false,"Error",e.Message,null);}}
  }
 }

@@ -17,11 +17,12 @@ namespace NexusSetup {
         static bool Equal(Dictionary<string,string> a,Dictionary<string,string> b) {
             return a.Count==b.Count&&a.All(x=>b.ContainsKey(x.Key)&&b[x.Key]==x.Value);
         }
-        static void Test(NnmInstallService manager,string exe,bool native) {
+        static void Test(NnmInstallService manager,string exe,bool native,bool vulkan=false) {
             string dir=Path.GetDirectoryName(exe);var before=Snapshot(dir);
             var status=manager.Status(exe);Check(status.Success&&status.Status=="NotInstalled","clean status");
             var plan=manager.Plan(exe,"2.3.0");Check(plan.State=="NotInstalled"&&plan.Native==native,"correct route");
             Check(Equal(before,Snapshot(dir)),"preview zero game changes");
+            if(vulkan)Check(plan.Route=="NativeVulkan"&&plan.Startup=="LaunchNativeVulkan"&&plan.NeedsHost,"private Vulkan route and startup");
             var stop=new CancellationTokenSource();stop.Cancel();
             var cancelled=manager.Execute(plan,"Install",null,stop.Token);
             Check(!cancelled.Success&&Equal(before,Snapshot(dir)),"cancel zero game changes");
@@ -29,6 +30,7 @@ namespace NexusSetup {
             Check(r.Success&&r.Status=="Installed","actual installation "+r.Reason);
             Check(File.Exists(Path.Combine(dir,native?"renodx-dlss5.addon64":"renodx-dlss5-bridge.addon32")),"correct addon");
             Check(native?!Directory.Exists(Path.Combine(dir,"NR-Nexus-Carrier")):File.Exists(Path.Combine(dir,"ddraw.dll")),"correct direct or converter route");
+            if(vulkan)Check(File.Exists(Path.Combine(dir,"NR-Nexus-Vulkan","ReShade64.dll"))&&File.Exists(Path.Combine(dir,"NR-Nexus-Vulkan","ReShade64.json")),"official private Vulkan layer");
             var installed=Snapshot(dir);var again=manager.Plan(exe,"2.3.0");
             Check(again.State=="Installed"&&again.Raw.Str("installedVersion")=="2.3.0"&&again.Raw.Str("installedAddonSha256").Length==64,"actual owned version metadata");
             var noop=manager.Execute(again,"Update");
@@ -72,6 +74,8 @@ namespace NexusSetup {
                 var manager=new NnmInstallService(args[0],args[1],args[2],args[4]=="1",args[3]);
                 Test(manager,Path.Combine(args[1],"native","game.exe"),true);
                 Test(manager,Path.Combine(args[1],"bridge","game.exe"),false);
+                var privateVulkan=new NnmInstallService(args[0],args[1],args[2],args[4]=="1",args[3],true);
+                Test(privateVulkan,Path.Combine(args[1],"native-vulkan","game.exe"),true,true);
                 if(args[4]=="1")RecoverNative(manager,args);Console.WriteLine("PASSED "+tests);return 0;
             }catch(Exception e){Console.Error.WriteLine(e);return 1;}
         }

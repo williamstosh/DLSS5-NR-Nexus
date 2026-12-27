@@ -17,7 +17,8 @@ param(
     [string]$OfficialInputDirectory,
     [string[]]$GameArguments=@(),
     [int]$TestFailAfter = 0,
-    [int]$TestInterruptAfter = 0
+    [int]$TestInterruptAfter = 0,
+    [switch]$TestPrivateVulkan
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -25,6 +26,7 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'Layer.ps1')
 . (Join-Path $PSScriptRoot 'FindLayer.ps1')
 if (($TestFailAfter -or $TestInterruptAfter) -and -not $TestStoreRoot) { throw 'Failure injection requires an isolated test store.' }
+if ($TestPrivateVulkan -and (!$ManagedNative -or !$TestStoreRoot -or $Mode -ne 'Vulkan')) { throw 'The private Vulkan fixture option requires managed Vulkan and an isolated test store.' }
 $packageRoot = if ($PackageRoot) { Get-NexusFullPath $PackageRoot } else { Split-Path -Parent $PSScriptRoot }
 $request = $Action
 $structured = $Json -or $request -in 'Plan','Apply','List','HostPlan','Status','Recover','LaunchNativeVulkan'
@@ -45,7 +47,7 @@ function Get-NnmNativeHost([string]$Exe,[string]$Mode,$Previous,[switch]$Prepare
     $hostItems=@()
     $local=$false
     $layer=$null
-    if ($Mode -eq 'Vulkan' -and ($Previous.Count -and $Previous[0].host -ieq $localDll)) {
+    if ($Mode -eq 'Vulkan' -and ($TestPrivateVulkan -or ($Previous.Count -and $Previous[0].host -ieq $localDll))) {
         $local=$true
     } else {
         try {
@@ -197,16 +199,21 @@ if($ManagedNative){
         return [pscustomobject]@{status='Ready';exe=$exe;host=[pscustomobject]@{path=$hostPlan.Path;action=$hostPlan.HostAction;evidence=$hostPlan.Evidence};startup=$hostPlan.Startup;targetToken=(Get-NexusPlanToken ([ordered]@{exeHash=(Get-NexusHash $exe);hostHash=(Get-NexusHash $hostPlan.Path);hostPath=$hostPlan.Path;ledger=$initialLedgerHash;journal=$initialJournalHash;ownership=$nnmOwnership.records;config=(Get-NexusHash (Join-Path $gameDirNative 'ReShade.ini'))}))}
     }
     if($request -eq 'LaunchNativeVulkan'){
-        if($TestStoreRoot){throw 'Test native launch is disabled.'}
+        # The verified installation receipt and contained EXE check above also apply to test launches.
+        if($TestStoreRoot -and !$TestPrivateVulkan){throw 'Select the explicit private Vulkan fixture launch option.'}
         $status=Get-NnmNativeStatus $state $exe $journalPath
         if($status.status-ne 'Installed' -or $status.startup-ne 'LaunchNativeVulkan'){throw 'No verified local native Vulkan layer is installed.'}
-        $manifest=Join-Path ([IO.Path]::GetDirectoryName($status.host)) 'ReShade64.json'
+        $manifest=Get-NexusFullPath (Join-Path ([IO.Path]::GetDirectoryName($status.host)) 'ReShade64.json')
+        $null=Get-NexusFullPath $status.host
+        if($status.host -ine (Join-Path $gameDirNative 'NR-Nexus-Vulkan/ReShade64.dll')){throw 'Unexpected local Vulkan host path.'}
         $pin=Read-BridgeOfficialLock ([IO.File]::ReadAllBytes((Join-Path $PSScriptRoot '../Bridge/reshade-official.lock.json')))
         if((Get-NexusHash $status.host)-ne $pin.files['ReShade64.dll'].sha256 -or (Get-NexusHash $manifest)-ne $pin.files['ReShade64.json'].sha256){throw 'Local Vulkan layer verification failed.'}
         $start=[Diagnostics.ProcessStartInfo]::new($exe)
         $start.WorkingDirectory=$gameDirNative;$start.UseShellExecute=$false
         Set-BridgeLayerEnvironment $start ([IO.Path]::GetDirectoryName($status.host)) ''
         foreach($argument in $GameArguments){$start.ArgumentList.Add($argument)}
+        $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+        if($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Start this Vulkan game without elevation. Elevated Vulkan loaders ignore layer path overrides.'}
         $process=[Diagnostics.Process]::Start($start)
         try{return [pscustomobject]@{status='Launched';pid=$process.Id;exe=$exe}}finally{$process.Dispose()}
     }

@@ -35,6 +35,7 @@ function New-ManagerImage([string]$Path,[int]$Bits,[string]$Import){
 }
 New-ManagerImage (Join-Path $store 'native/game.exe') 64 d3d11.dll
 New-ManagerImage (Join-Path $store 'bridge/game.exe') 32 ddraw.dll
+New-ManagerImage (Join-Path $store 'native-vulkan/game.exe') 64 vulkan-1.dll
 $testFile=Join-Path $repo 'tests/nnm_install_acceptance.cs'
 $csc=Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 $exe=Join-Path $output 'InstallAcceptance.exe'
