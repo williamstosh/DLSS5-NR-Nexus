@@ -312,6 +312,19 @@ namespace NexusSetup
                 if(values!=null&&values.Count==fields.Count)for(int i=0;i<fields.Count;i++)
                     if(values[i]!=null&&fields[i]!=null)fields[i]["NRAdaptiveResourceStrategy"]=values[i];
             }
+            // Pre-v5 local snapshots used the preparation mode when no strategy
+            // survived the digest check. New snapshots and shared files stay sparse.
+            if(d.SingleProfiles)foreach(var id in SlotIds){
+                var slot=Slot(d,id);
+                var version=Convert.ToInt32(Get(slot,"template_version"),Inv);
+                if(version<1||version>=5)continue;
+                RestoreLegacyStrategy(Obj(Get(slot,"snapshot")));
+                if(Str(Get(d.Profile,"selected"))==id)RestoreLegacyStrategy(Obj(Get(d.Profile,"last_applied")));
+            }
+        }
+        static void RestoreLegacyStrategy(IDictionary<string,object> values){
+            const string key="NRAdaptiveResourceStrategy";
+            if(values!=null&&values.Count!=0&&!values.ContainsKey(key))values[key]=0;
         }
 
         static readonly string[] SlotIds={"official_lite","official_balanced","official_max","custom_slot_1","custom_slot_2","custom_slot_3"};

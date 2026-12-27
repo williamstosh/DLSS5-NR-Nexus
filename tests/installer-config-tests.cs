@@ -229,6 +229,36 @@ class NnmConfigHarness {
         Check(Field(d,"NRDLSSSRPreset").Choices["100"]=="Recommended"&&Field(d,"NRDLSSSRPreset").Choices["0"]=="Auto","preserve Auto and add Recommended");
         var draft=svc.Open(exe,version,null);
         Check(draft.RequestedPreset==null&&Field(draft,sr).Value=="1"&&!Field(draft,sr).Explicit,"new draft recommendation does not stage a profile");
+        const string strategyKey="NRAdaptiveResourceStrategy";
+        var strategyIni=Path.Combine(root,"strategy-v4.ini");
+        File.WriteAllText(strategyIni,"[RenoDX.DLSS5]\nNRAdaptiveResourceStrategy=2\n");
+        var strategyDoc=svc.Open(exe,version,strategyIni);
+        Check(svc.SaveCustomSlot(strategyDoc,"custom_slot_1","Legacy").Status=="Saved","create a local profile with a strategy extension");
+        var legacyManifest=NnmConfigService.Obj(json.DeserializeObject(File.ReadAllText(strategyDoc.ProfilePath)));
+        var legacySlots=NnmConfigService.Obj(legacyManifest["slots"]);
+        var olderSlot=NnmConfigService.Obj(legacySlots["custom_slot_1"]);
+        olderSlot["template_version"]=4;
+        olderSlot["snapshot"]=new Dictionary<string,object>{{"NRIntensity",.5},{"NRAdaptiveLimitedResidency",1}};
+        var latestSlot=NnmConfigService.Obj(legacySlots["custom_slot_2"]);
+        latestSlot["populated"]=true;latestSlot["template_version"]=5;
+        latestSlot["snapshot"]=new Dictionary<string,object>{{"NRIntensity",.75}};
+        legacyManifest["selected"]="custom_slot_1";
+        legacyManifest["last_applied"]=new Dictionary<string,object>{{"NRIntensity",.5}};
+        // An older writer changed the manifest without updating its strategy extension.
+        File.WriteAllText(strategyDoc.ProfilePath,json.Serialize(legacyManifest),new UTF8Encoding(false));
+        var strategyBytes=File.ReadAllBytes(strategyDoc.ProfilePath);
+        strategyDoc=svc.Open(exe,version,strategyIni);
+        var currentSlot=svc.PresetValues(strategyDoc,"custom_slot_2");
+        var oldRequest=svc.PresetValues(strategyDoc,"custom_slot_1");
+        Check(!currentSlot.ContainsKey(strategyKey)&&oldRequest[strategyKey]=="0"&&oldRequest["NRAdaptiveLimitedResidency"]=="1"
+            &&(int)NnmConfigService.Obj(strategyDoc.Profile["last_applied"])[strategyKey]==0&&Field(strategyDoc,strategyKey).Value=="2"
+            &&strategyBytes.SequenceEqual(File.ReadAllBytes(strategyDoc.ProfilePath)),
+            "older local snapshots restore preparation mode without applying it or expanding a v5 snapshot");
+        Check(svc.Save(strategyDoc,oldRequest).Status=="Saved"&&Field(strategyDoc,strategyKey).Value=="0","activate the old preparation mode");
+        var savedLegacy=NnmConfigService.Obj(NnmConfigService.Obj(strategyDoc.Profile["slots"])["custom_slot_1"]);
+        NnmConfigService.Obj(savedLegacy["snapshot"])[strategyKey]=3;
+        Check(svc.RenameCustomSlot(strategyDoc,"custom_slot_1","Renamed").Status=="Saved"
+            &&svc.PresetValues(svc.Open(exe,version,strategyIni),"custom_slot_1")[strategyKey]=="3","a matching extension wins over the legacy fallback");
         var isolated=open();
         Check(d.Presets.Select(p=>p.RecommendedMode).SequenceEqual(new string[]{"2","3","3",null,null,null}),"offline SR hints stay separate from the requested mode");
         var sizeIni=Path.Combine(root,"size-preview.ini");
@@ -327,10 +357,10 @@ class NnmConfigHarness {
         var offline=NnmConfigService.Obj(slot["snapshot"]);
         var hardwareKeys=new[]{"NRIndependentFGBackend","NRDLSSMFGModel","NRDLSSMFGMultiplier","NRDLSSMFGDynamic","NRIndependentXeFGFrames","NRIndependentXeFGDynamic"};
         Check(!hardwareKeys.Any(offline.ContainsKey)&&offline.ContainsKey(native),"Custom keeps dormant ratios and skips only implicit FG device settings");
-        var sparse=new Dictionary<string,object>{{old,1},{"NRPresentGuides",2},{"NRAdaptiveTargetFPS",59.94},{"NRIntensity",1.0},{"NRMotionEstimator",1}};
+        var sparse=new Dictionary<string,object>{{old,1},{"NRPresentGuides",2},{"NRAdaptiveTargetFPS",59.94},{"NRIntensity",1.0},{"NRMotionEstimator",1},{strategyKey,2}};
         slot["snapshot"]=sparse;slot["template_version"]=4;
         var apply=svc.PresetValues(d,"custom_slot_1");
-        Check(apply.Count==2&&apply["NRMotionEstimator"]=="1"&&apply.ContainsKey("NRIntensity"),"explicit old motion survives, old policies and target FPS stay archived");
+        Check(apply.Count==3&&apply[strategyKey]=="2"&&apply["NRMotionEstimator"]=="1"&&apply.ContainsKey("NRIntensity"),"explicit old motion survives, old policies and target FPS stay archived");
         Check(svc.Save(d,apply).Status=="Saved","apply sparse custom");
         var last=NnmConfigService.Obj(d.Profile["last_applied"]);
         Check(hardwareKeys.All(last.ContainsKey)&&last.ContainsKey(native),"last_applied stores the complete live projection for startup comparison");
@@ -359,7 +389,9 @@ class NnmConfigHarness {
         svc.ExportPreset(d,file,"quality-multipass",null,"custom_slot_2");
         var narrow=NnmConfigService.Obj(json.DeserializeObject(File.ReadAllText(file)));
         var picture=NnmConfigService.Obj(narrow["settings"]);
-        Check((string)NnmConfigService.Get(NnmConfigService.Obj(narrow["metadata"]),"created_with")==version&&picture.Count==2&&picture.ContainsKey("NRPasses")&&picture.ContainsKey("NRIntensity"),"narrow slot export omits disabled layers and the creator marker");
+        Check((string)NnmConfigService.Get(NnmConfigService.Obj(narrow["metadata"]),"created_with")==version
+            &&picture.Count==3&&picture.ContainsKey("NRPasses")&&picture.ContainsKey("NRIntensity")&&(int)picture[strategyKey]==2,
+            "narrow slot export keeps the explicit strategy and omits disabled layers and the Slot marker");
         shared["settings"]=new Dictionary<string,object>{{input,4},{"NRPresentGuides",0}};
         File.WriteAllText(file,json.Serialize(shared));
         Check(svc.ImportCustomSlot(d,file,"custom_slot_2","Updated").Status=="Saved","merge a sparse profile into a populated slot");
