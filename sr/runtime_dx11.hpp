@@ -535,7 +535,7 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
       owner->phase.store(Phase::EXPIRED, std::memory_order_release);
       registry.pending = true;
     };
-    const SourceScope source(frame.source, settings, UINT32_MAX, owner->runtime_identity, frame.game_mode);
+    const SourceScope source(frame.source, settings, UINT32_MAX, owner->runtime_identity, frame.game_mode, &frame);
     if (!stream->handle) {
       size_t bytes = 0;
       auto result = api.allocate(&stream->parameters);

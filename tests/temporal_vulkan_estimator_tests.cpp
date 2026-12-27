@@ -254,7 +254,9 @@ int wmain(int argc, wchar_t** argv) {
           const guides::Frame current{.output = {.swapchain = 1, .device = 2, .generation = 3},
               .source = {.kind = guides::frame_policy::SourceKind::APPLICATION, .source = 1, .generation = 3, .sequence = frame},
               .time = {.ticks = frame}, .region = {.width = extent.width, .height = extent.height}};
-          const auto plan = fields.Select(current, {.nr = true, .require_native_motion = require_native, .fg = true, .allow_estimation = true,
+          const auto plan = fields.Select(current, {.nr = true,
+              .nr_policy = (require_native ? guides::Policy::REQUIRE_NATIVE : guides::Policy::ALLOW_ESTIMATED),
+              .fg = true, .allow_estimation = true,
               .prefer_estimated_motion = force_flow}, true);
           independent_fg = plan.native_motion && plan.forced_flow;
           if (!plan.reliable_pair || plan.native_motion != (require_native || !force_flow)

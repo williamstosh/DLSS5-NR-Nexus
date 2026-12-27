@@ -849,6 +849,63 @@ int RunNativeRequiredMenuTest() {
     std::cout << "BEGIN Required supplied-clear guides must retain NR\n";
     record_base(false);
     std::cout << "PASS Required supplied-clear depth/MV reach both NR consumers; no content scan\n";
+    {
+      depth_words.fill(0x3f400000u);  // 0.75, distinct from either private fallback.
+      motion_words.fill(0x00003c00u);  // (1, 0) in RG16F.
+      write_words(depth.Get(), depth_words);
+      write_words(motion.Get(), motion_words);
+      submit();
+      const auto verify = [&](uint32_t mode, bool supply_motion, bool supply_depth,
+                              bool read_motion, bool read_depth, uint32_t expected_depth) {
+        native::present_guides.store(mode);
+        auto* sdk_motion = supply_motion ? motion.Get() : nullptr;
+        auto* sdk_depth = supply_depth ? depth.Get() : nullptr;
+        parameters.Set(NVSDK_NGX_DLSSG_Parameter_MVecs, sdk_motion);
+        parameters.Set(NVSDK_NGX_DLSSG_Parameter_Depth, sdk_depth);
+        std::vector<std::pair<ID3D12Resource*, ID3D12Resource*>> bindings;
+        model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* block) {
+          bindings.emplace_back(native::GetD3D12Resource(block, "DLSSNR.MVec"),
+                                native::GetD3D12Resource(block, "DLSSNR.Depth"));
+        };
+        record_base(false);
+        model_parameter_observer = {};
+        Check(bindings.size() == 2 && bindings[0] == bindings[1]
+                  && bindings[0].first != nullptr && bindings[0].second != nullptr
+                  && (bindings[0].first == motion.Get()) == read_motion
+                  && (bindings[0].second == depth.Get()) == read_depth,
+              "both native NR roles receive only the selected current SDK fields");
+        Check(native::PreFgResource(&parameters, NVSDK_NGX_DLSSG_Parameter_MVecs) == sdk_motion
+                  && native::PreFgResource(&parameters, NVSDK_NGX_DLSSG_Parameter_Depth) == sdk_depth,
+              "NR partial and neutral bindings leave the FG SDK fields untouched");
+        const auto uniform = [&](ID3D12Resource* resource, uint32_t word) {
+          const auto image = pixels(resource);
+          for (size_t offset = 0; offset < image.size(); offset += sizeof(word)) {
+            if (std::memcmp(image.data() + offset, &word, sizeof(word)) != 0) return false;
+          }
+          return true;
+        };
+        Check(uniform(bindings[0].first, read_motion ? motion_words.front() : 0u)
+                  && uniform(bindings[0].second, expected_depth),
+              "native NR readback distinguishes SDK fields, zero, and the 0.5 plane");
+      };
+      verify(native::kPresentGuidesRequired, true, false, true, false, 0x3f000000u);
+      verify(native::kPresentGuidesOptional, false, true, false, true, depth_words.front());
+      const auto before_repeat = model_calls;
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 2u);
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_Depth, static_cast<ID3D12Resource*>(nullptr));
+      Check(native::RunNativePreFg(gpu.list.Get(), &parameters, handle) == nullptr && model_calls == before_repeat
+                && stream.cached == nullptr, "MFG cannot replay a depth-only base after its SDK field was withdrawn");
+      submit();
+      verify(native::kPresentGuidesOptional, false, false, false, false, 0x3f000000u);
+      verify(native::kPresentGuidesNever, true, true, false, false, 0u);
+      const auto estimation = native::temporal_guide_estimation_enabled.exchange(true);
+      const auto motion_policy = native::scene_motion_policy.exchange(1);
+      verify(native::kPresentGuidesOptional, true, true, false, true, depth_words.front());
+      verify(native::kPresentGuidesRequired, true, true, true, true, depth_words.front());
+      native::scene_motion_policy.store(motion_policy);
+      native::temporal_guide_estimation_enabled.store(estimation);
+      std::cout << "PASS native pre-FG NR policy, partial input replay guard, unchanged SDK bindings and GPU pixels\n";
+    }
     native::RetirePresentStream(nullptr);
     native::ForgetSourceHandleLocked(handle);
     if (info != nullptr) {
@@ -4306,8 +4363,8 @@ int RunNativeOwnerIdleTest() {
     contract.has_motion_scale_x = contract.has_motion_scale_y = true;
     contract.motion_scale_x = contract.motion_scale_y = 8.f;
     const auto record_control = [&](native::PresentStream* stream, ID3D12Resource* color, bool neutral = false) {
-      native::FillPresentBlock(stream, color, resident.roles[0].neutral_motion,
-          resident.roles[0].neutral_depth, contract, 8, 8, 1.f, 0, neutral);
+      native::FillPresentBlock(stream, color, resident.roles[0].fixed_guides.motion,
+          resident.roles[0].fixed_guides.depth, contract, 8, 8, 1.f, 0, neutral);
       auto target = owner.prefg_target;
       target.workset_key = reinterpret_cast<const ID3D12Resource*>(stream);
       target.output_state = NATIVE_INPUT_STATE;

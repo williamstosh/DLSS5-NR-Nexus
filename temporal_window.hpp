@@ -1245,22 +1245,22 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.standalone_source = {};
     stream.temporal_game_reset = false;
     stream.standalone_camera.reset();
-    const bool nr_present = enabled.load(std::memory_order_relaxed)
-                            && hook_point.load(std::memory_order_relaxed) == kHookPresent;
+    const bool nr_present = NeedsPresentNrGroup();
     const bool dlaa_consumer = EffectiveNativeDlaaEnabled();
-    const auto guide_mode = present_guides.load(std::memory_order_relaxed);
+    const auto nr_policy = CurrentNrGuidePolicy();
+    const bool carrier_sr = video_output && video::CarrierSrRequested();
     const bool temporal_pass = api == reshade::api::device_api::d3d11 && scene_taa_enabled.load(std::memory_order_relaxed)
         && sr::enabled.load(std::memory_order_relaxed) && !dlaa_consumer && !foreign && !external_native
         && !bridge::IsCarrierProcess() && !video_output;
     const scene_feed::Demand demand{
-        .nr = nr_present && guide_mode != kPresentGuidesNever,
-        .require_native_motion = guide_mode == kPresentGuidesRequired,
-        .sr = temporal_pass || dlaa_consumer || video_guides,
+        .nr = nr_present || (video_output && video::OwnsNr()),
+        .nr_policy = nr_policy,
+        .sr = temporal_pass || dlaa_consumer || carrier_sr,
         .fg = (stream.temporal_fg_owner && !color_only) || stream.temporal_provider_consumer,
         .allow_estimation = TemporalGuideEstimationEnabled(),
         .prefer_estimated_motion = PreferEstimatedMotion(),
-        .sr_requires_flow = dlaa_consumer};
-    const bool scene_requested = demand.nr || demand.sr || demand.fg;
+        .sr_requires_flow = dlaa_consumer || carrier_sr};
+    const bool scene_requested = demand.Any();
     const auto observe_scene = [&](const temporal_guides::Frame* application) {
       const bool eligible = application && application->content == temporal_guides::Content::APPLICATION;
       bool committed = false;
@@ -1272,7 +1272,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         capture = scene_capture_active.load(std::memory_order_acquire);
 #endif
         const bool full = eligible && full_dx11_pre_effects_event && !fg::xefg::InProxyPresent();
-        const bool interested = full && (demand.nr || demand.fg || temporal_pass || dlaa_consumer)
+        const bool interested = full && (demand.NeedsNrData() || demand.fg || temporal_pass || dlaa_consumer)
             && hooks_enabled.load(std::memory_order_acquire) && Dx11NativeRoute() && D3D11OnlySession();
         bool discover = false;
         if (interested || stream.scene_observing || capture) {
@@ -1318,7 +1318,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                                     && candidate.sr_source.resource_generation == output.generation);
               upstream = true;
               pair = sr::scene_dx11::CompletePair(candidate, application->region.width, application->region.height,
-                                                  exact_view, demand.nr, camera, stream.standalone_source_begin_ns);
+                                                  exact_view, demand.NeedsNrData(), camera, stream.standalone_source_begin_ns);
             }
             if (stream.scene_observing) {
               auto proof = scene_feed::dx11::FinishGraph(context, stream.application_sequence, output.generation,
@@ -1353,7 +1353,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                 stream.scene_fields = std::move(fields);
               }
             }
-            const bool fields = !pair && (demand.nr || demand.fg || dlaa_consumer);
+            const bool fields = !pair && (demand.NeedsNrData() || demand.fg || dlaa_consumer);
             const auto engine = (fields || temporal_pass)
                 ? stream.scene_engine.Get(output.device, static_cast<HWND>(swapchain->get_hwnd()))
                 : scene_feed::engine::Result{};
@@ -1492,7 +1492,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         stream.standalone_depth_sources = {};
         if (TemporalGuideEstimationEnabled() && api == reshade::api::device_api::d3d12
             && ((stream.temporal_fg_owner && !color_only) || stream.temporal_provider_consumer || dlaa_consumer
-                || (nr_present && present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional))
+                || (nr_present && nr_policy == temporal_guides::Policy::ALLOW_ESTIMATED))
             && body_delivery.guides.body_readback == nullptr) {
           auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
           renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
@@ -1715,7 +1715,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           reinterpret_cast<IUnknown*>(queue->get_device()->get_native()));
       bool share_with_nr = false;
       if (nr_present && !video_guides && dx11_pre_effects != nullptr && bridge.queue != nullptr
-          && present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional
+          && nr_policy == temporal_guides::Policy::ALLOW_ESTIMATED
           && bridge_state.load(std::memory_order_acquire) == BridgeState::kUp) {
         // A neutral estimate cannot take priority over native guides.
         share_with_nr = device != nullptr && std::ranges::none_of(present_guide_sets, [device](const auto& guides) {
@@ -2506,11 +2506,11 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   const auto* captured = SelectStandaloneNativeGuides(stream, color11, NativeIdentity(dx11), true, true);
   // DLAA itself requires flow. Preserve a supplied motion field only for a
   // second reader, while retaining the real depth in both guide products.
-  const bool nr_guides = enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent
-      && present_guides.load(std::memory_order_relaxed) != kPresentGuidesNever;
+  const auto nr_policy = CurrentNrGuidePolicy();
+  const bool nr_guides = NeedsPresentNrGroup() && nr_policy != temporal_guides::Policy::NEUTRAL_ONLY;
   const bool other_motion = fg_guides || nr_guides;
   if (!ReadStandaloneFieldsDx11(&stream, &frame, captured, StandaloneSceneFieldsDx11(stream), other_motion,
-          !other_motion || PreferEstimatedMotion(), [&] {
+          !other_motion || (PreferEstimatedMotion() && !(nr_guides && nr_policy == temporal_guides::Policy::REQUIRE_NATIVE)), [&] {
             result = submit_bridge();
             return result.guides_submitted;
           })) {

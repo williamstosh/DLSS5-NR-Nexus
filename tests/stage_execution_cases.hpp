@@ -16,6 +16,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 
 // Included by fg_native_tests.cpp after its WARP host and model stand-ins.
@@ -896,6 +897,121 @@ int RunFoveatedStage(FoveatedTestColor color = FoveatedTestColor::SDR) {
   }
 }
 
+// Exercise the exported SR wrapper on a warm single-pass session. Capture the
+// actual model parameters on its command list, before the next source can
+// overwrite a shared workset or replace a fixed plane with zero depth.
+void CheckInlineGuideSelection(Gpu& gpu, const NVSDK_NGX_Handle* owner,
+                               addon::bridge::OwnedParameters& parameters, bool before_sr) {
+  auto* color = native::GetD3D12Resource(&parameters, NVSDK_NGX_Parameter_Color);
+  auto* output = native::GetD3D12Resource(&parameters, NVSDK_NGX_Parameter_Output);
+  auto* motion = native::GetD3D12Resource(&parameters, NVSDK_NGX_Parameter_MotionVectors);
+  auto* depth = native::GetD3D12Resource(&parameters, NVSDK_NGX_Parameter_Depth);
+  const auto seed = [&](ID3D12Resource* resource, uint8_t value) {
+    gpu.Transition(resource, NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COMMON);
+    gpu.Write(resource, value);
+    gpu.Transition(resource, D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE);
+  };
+  seed(motion, 0x34);
+  seed(depth, 0x3e);
+
+  struct SourceRead {
+    ID3D12Resource* original = nullptr;
+    ID3D12Resource* input = nullptr;
+    ID3D12Resource* motion = nullptr;
+    ID3D12Resource* depth = nullptr;
+    uint32_t calls = 0;
+  };
+  static thread_local SourceRead sr;
+  const auto mock_sr = +[](ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle*,
+                           const NVSDK_NGX_Parameter* block, PFN_NVSDK_NGX_ProgressCallback) {
+    ++sr.calls;
+    sr.input = native::GetD3D12Resource(block, NVSDK_NGX_Parameter_Color);
+    sr.motion = native::GetD3D12Resource(block, NVSDK_NGX_Parameter_MotionVectors);
+    sr.depth = native::GetD3D12Resource(block, NVSDK_NGX_Parameter_Depth);
+    native::fg_service::CopyColor(list, native::GetD3D12Resource(block, NVSDK_NGX_Parameter_Output),
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, sr.input, sr.input == sr.original ? NATIVE_INPUT_STATE : native::kPreSrReadable);
+    return NVSDK_NGX_Result_Success;
+  };
+  const auto saved_sr = std::exchange(native::ngx_slot_real[0].evaluate, reinterpret_cast<void*>(mock_sr));
+  auto saved_observer = std::move(model_parameter_observer);
+  const auto saved_mode = native::present_guides.load();
+  const auto saved_estimation = native::temporal_guide_estimation_enabled.exchange(false);
+  const bool saved_inspection = std::exchange(inspect_spatial_guides, true);
+  Snapshot model_motion, model_depth;
+  model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* block) {
+    auto* mv = native::GetD3D12Resource(block, "DLSSNR.MVec");
+    auto* z = native::GetD3D12Resource(block, "DLSSNR.Depth");
+    if (mv && !model_motion.readback) model_motion = Capture(gpu, mv, NATIVE_INPUT_STATE);
+    if (z && !model_depth.readback) model_depth = Capture(gpu, z, NATIVE_INPUT_STATE);
+  };
+  const auto verify = [](const Snapshot& snapshot, DXGI_FORMAT format, uint32_t value) {
+    Check(snapshot.readback && snapshot.format == format && snapshot.width == 8 && snapshot.height == 8,
+        "D3D12 inline NR binds the active guide grid");
+    const auto bytes = snapshot.Pixels();
+    for (size_t offset = 0; offset < bytes.size(); offset += sizeof(value)) {
+      Check(std::memcmp(bytes.data() + offset, &value, sizeof(value)) == 0, "D3D12 inline NR guide pixel mismatch");
+    }
+  };
+  constexpr uint32_t game_mv = 0x34343434, game_z = 0x3e3e3e3e, plane = 0x3f000000;
+  const auto run = [&](const NVSDK_NGX_Handle* source, uint32_t mode, int expected_reset,
+                       uint32_t expected_motion = 0, uint32_t expected_depth = 0) {
+    native::present_guides.store(mode);
+    const auto* game_motion = native::GetD3D12Resource(&parameters, NVSDK_NGX_Parameter_MotionVectors);
+    const auto* game_depth = native::GetD3D12Resource(&parameters, NVSDK_NGX_Parameter_Depth);
+    sr = {.original = color};
+    model_motion = {};
+    model_depth = {};
+    evaluations.clear();
+    ++native::present_generation;
+    const auto result = native::HookedEvaluateFeatureSlot<0>(gpu.list.Get(), source, &parameters, nullptr);
+    gpu.Submit();
+    Check(NVSDK_NGX_SUCCEED(result) && sr.calls == 1 && sr.motion == game_motion && sr.depth == game_depth
+              && native::GetD3D12Resource(&parameters, NVSDK_NGX_Parameter_Color) == color
+              && native::GetD3D12Resource(&parameters, NVSDK_NGX_Parameter_Output) == output
+              && native::GetD3D12Resource(&parameters, NVSDK_NGX_Parameter_MotionVectors) == game_motion
+              && native::GetD3D12Resource(&parameters, NVSDK_NGX_Parameter_Depth) == game_depth,
+        "D3D12 inline NR preserves the game's SR call and original guide bindings");
+    if (expected_reset < 0) {
+      Check(evaluations.empty() && sr.input == color, "rejected guide input only executes the original SR");
+      return;
+    }
+    Check(evaluations.size() == 1 && (sr.input != color) == before_sr,
+        "one model Evaluate runs at the selected side of SR");
+    Check((evaluations.front().actual_motion == motion) == (expected_motion == game_mv)
+              && (evaluations.front().actual_depth == depth) == (expected_depth == game_z),
+        "only native guides reuse the game resources");
+    Check(evaluations.front().reset == expected_reset, "inline guide replacement resets once at the source change");
+    verify(model_motion, DXGI_FORMAT_R16G16_FLOAT, expected_motion);
+    verify(model_depth, DXGI_FORMAT_R32_FLOAT, expected_depth);
+  };
+
+  run(owner, native::kPresentGuidesNever, 1);
+  run(owner, native::kPresentGuidesNever, 0);
+  run(owner, native::kPresentGuidesRequired, 1, game_mv, game_z);
+  run(owner, native::kPresentGuidesRequired, 0, game_mv, game_z);
+  parameters.Set(NVSDK_NGX_Parameter_Depth, static_cast<ID3D12Resource*>(nullptr));
+  run(owner, native::kPresentGuidesRequired, 1, game_mv, plane);
+  run(owner, native::kPresentGuidesOptional, 0, game_mv, plane);
+  run(owner, native::kPresentGuidesNever, 1);
+  const auto* unknown = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0x5D012});
+  run(unknown, native::kPresentGuidesNever, -1);
+  Check(!native::features.contains(unknown), "neutral input cannot promote an unknown partial SR call");
+  parameters.Set(NVSDK_NGX_Parameter_Depth, depth);
+  parameters.Set(NVSDK_NGX_Parameter_MotionVectors, static_cast<ID3D12Resource*>(nullptr));
+  run(owner, native::kPresentGuidesRequired, -1);
+  parameters.Set(NVSDK_NGX_Parameter_MotionVectors, motion);
+  native::temporal_guide_estimation_enabled.store(saved_estimation);
+  native::present_guides.store(saved_mode);
+  inspect_spatial_guides = saved_inspection;
+  model_parameter_observer = std::move(saved_observer);
+  native::ngx_slot_real[0].evaluate = saved_sr;
+  sr = {};
+  seed(motion, 0);
+  seed(depth, 0);
+  std::cout << "PASS inline D3D12 NR " << (before_sr ? "Before" : "After")
+            << " SR WARP+MOCK native/zero/plane readback, source reset and SR isolation\n";
+}
+
 int Run(bool resolution_only = false, bool hardware = false, bool mixed_pair_only = false) {
   try {
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
@@ -1608,6 +1724,10 @@ int Run(bool resolution_only = false, bool hardware = false, bool mixed_pair_onl
       native::pass_transfer_strength[pass].store(1.f);
       native::pass_color_strength[pass].store(1.f);
     }
+    // The additional SR wrapper calls use this process's existing model stand-in.
+    native::ngx_loader_staging.nr_ready = true;
+    native::ngx_loader_staging.core_ready = true;
+    native::PublishNgxLoaderSymbols();
     // Every legal two-stage grouping is one boundary: zero through count
     // Render passes followed by the remaining Upscaled passes.
     for (uint32_t count = 1; count <= 4; ++count) {
@@ -1820,6 +1940,9 @@ int Run(bool resolution_only = false, bool hardware = false, bool mixed_pair_onl
             Check(stable_frames == 2, "complete chain reaches two steady submitted frames within bounded warmup");
             Check(render_count == 0 || render_count == count || isolated_reset_checked,
                   "mixed history isolation was exercised after full model warmup");
+            if (!hardware && count == 1 && models == 0) {
+              CheckInlineGuideSelection(gpu, handle, parameters, render_count != 0);
+            }
             native::ForgetSourceHandleLocked(handle);
             gpu.Submit();
           }

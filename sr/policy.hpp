@@ -22,6 +22,8 @@
 
 namespace renodx::addons::dlss5::sr {
 
+struct FrameDx11;
+
 enum class Api : uint8_t { DX12, DX11, VULKAN };
 
 inline std::atomic_uint32_t preset{0};
@@ -48,12 +50,15 @@ struct SourceScope {
   uint32_t output_state;
   RuntimeIdentity runtime;
   GameMode game_mode;
+  // Borrowed only for this translated call, never part of the saved binding.
+  const FrameDx11* temporal_dx11;
   const SourceScope* previous;
   static inline thread_local const SourceScope* current = nullptr;
 
   SourceScope(Source origin, const Settings& requested, uint32_t output = UINT32_MAX, RuntimeIdentity identity = {},
-              GameMode mode = GameMode::UNKNOWN)
+              GameMode mode = GameMode::UNKNOWN, const FrameDx11* temporal = nullptr)
       : source(origin), settings(requested), output_state(output), runtime(identity), game_mode(mode),
+        temporal_dx11(origin == Source::TEMPORAL ? temporal : nullptr),
         previous(std::exchange(current, this)) {}
   ~SourceScope() { current = previous; }
   SourceScope(const SourceScope&) = delete;

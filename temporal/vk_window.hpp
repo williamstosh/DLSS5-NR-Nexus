@@ -703,12 +703,33 @@ inline void RetirePresentWindows(VkDevice device, VkSwapchainKHR swapchain = VK_
 #include "vk_present_native.hpp"
 
 inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* queue,
-    const vulkan_backend::Source& source, vulkan_backend::Guides guides, const stage_plan::Plan& plan,
-    bool native_motion, vulkan_backend::DepthSource produced_depth, bool use_depth_plane, bool before_host_flush,
-    temporal_backend::MotionSourceDx12 estimated_source,
-    const temporal_backend::AmdAnalysisUse& amd_analysis, bool guides_submitted,
+    const vulkan_backend::Source& source, const vulkan_backend::EstimateReceipt& receipt, const stage_plan::Plan& plan,
+    temporal_guides::Policy policy, bool prefer_flow, bool before_host_flush,
     std::shared_ptr<look::ColorDelivery>* output_look_delivery, uint64_t expected_configuration = 0) {
   using namespace reshade::api;
+  using scene_feed::Source;
+  using MotionSource = temporal_backend::MotionSourceDx12;
+  // A D3D12 producer can succeed without returning a readable Vulkan field.
+  // Select on the import receipt, leaving any independent FG/SR reads intact.
+  auto guides = receipt.guides;
+  const bool current = receipt.guides_submitted && source.source_epoch && source.source_sequence
+      && guides.source_epoch == source.source_epoch && guides.source_sequence == source.source_sequence
+      && guides.extent.width == source.extent.width && guides.extent.height == source.extent.height;
+  const bool motion_ready = current && guides.motion_ready && guides.motion && guides.motion_view
+      && guides.motion_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+      && receipt.native_motion == (receipt.motion_source == MotionSource::NATIVE);
+  const bool depth_ready = current && guides.depth_ready && guides.depth && guides.depth_view
+      && guides.depth_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  const auto motion_source = (motion_ready ? scene_feed::MotionSource(receipt.motion_source) : Source::NONE);
+  const auto depth_source = (depth_ready ? SceneDepth(receipt.depth.source) : Source::NONE);
+  const auto selected = scene_feed::SelectNr(policy, motion_source, depth_source, prefer_flow);
+  if (!selected.usable) {
+    CountNrDecline(NrDeclineReason::kNgxMissingGuides);
+    return false;
+  }
+  guides.motion_ready = motion_ready && selected.motion == motion_source && motion_source != Source::NONE;
+  guides.depth_ready = depth_ready && selected.depth == depth_source && depth_source != Source::NONE;
+  const bool use_depth_plane = selected.depth == Source::PLANE;
   auto* command = queue->get_immediate_command_list();
   if (command == nullptr) return false;
   auto* device = command->get_device();
@@ -718,17 +739,12 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
     window->color = std::make_unique<PresentTexture>(device, source.extent, view_format, true);
   }
   const auto buffer = reinterpret_cast<VkCommandBuffer>(command->get_native());
-  const bool matching_source = guides.source_epoch == source.source_epoch && guides.source_sequence == source.source_sequence;
-  using vulkan_backend::DepthSource;
-  const auto depth_source = (matching_source && guides.depth_ready ? produced_depth : DepthSource::UNAVAILABLE);
-  const uint32_t guide_mask = (matching_source
-      ? (guides.motion_ready ? (native_motion ? 4u : 1u) : 0u)
-          | (guides.depth_ready ? (depth_source == DepthSource::NATIVE ? 8u : 2u) : 0u)
-      : 0u);
+  const uint32_t guide_mask = (guides.motion_ready ? (receipt.native_motion ? 4u : 1u) : 0u)
+      | (guides.depth_ready ? (selected.depth == Source::GAME ? 8u : 2u) : 0u);
   constexpr uint32_t motion_mask = 1u | 4u;
-  const bool reset = source.reset || (window->nr_guide_mask & motion_mask) != (guide_mask & motion_mask);
+  const bool reset = source.reset || window->nr_guide_mask != guide_mask;
   guides.extent = source.extent;
-  if (!matching_source || !guides.motion_ready || !guides.depth_ready) {
+  if (!guides.motion_ready || !guides.depth_ready) {
     const auto clear = reinterpret_cast<PFN_vkCmdClearColorImage>(
         window->device.device_proc(window->device.device, "vkCmdClearColorImage"));
     if (clear == nullptr) return false;
@@ -743,12 +759,12 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
       command->barrier(image, resource_usage::copy_dest, resource_usage::shader_resource);
       return field->get();
     };
-    if (!matching_source || !guides.motion_ready) {
+    if (!guides.motion_ready) {
       const auto* motion = constant_guide(&window->neutral_motion, format::r16g16_float, 0.f);
       guides.motion = reinterpret_cast<VkImage>(motion->image.handle);
       guides.motion_view = reinterpret_cast<VkImageView>(motion->view.handle);
     }
-    if (!matching_source || !guides.depth_ready) {
+    if (!guides.depth_ready) {
       const auto* depth = constant_guide(use_depth_plane ? &window->plane_depth : &window->neutral_depth,
                                          format::r16_float, use_depth_plane ? 0.5f : 0.f);
       guides.depth = reinterpret_cast<VkImage>(depth->image.handle);
@@ -812,7 +828,7 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
   }
   const bool estimated_visibility = (guide_mask & 1u) != 0 && guides.confidence != VK_NULL_HANDLE
                                     && guides.confidence_view != VK_NULL_HANDLE;
-  const auto mask_depth = (depth_source == DepthSource::NATIVE ? PresentGuideEvidence::Depth::NATIVE
+  const auto mask_depth = (selected.depth == Source::GAME ? PresentGuideEvidence::Depth::NATIVE
       : PresentGuideEvidence::Depth::UNAVAILABLE);
   ControlMaskDepthFrame mask_depth_frame;
   bool evaluated_model = false;
@@ -820,17 +836,15 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
   auto look_source = window->timeline.pair.current;
   look_source.discontinuity |= reset;
   auto look_origin = look::AccumulationMotion::NONE;
-  if (guides_submitted && matching_source && guides.motion_ready && guides.motion != VK_NULL_HANDLE
-      && guides.motion_view != VK_NULL_HANDLE && look_source.source.sequence == source.source_sequence) {
-    using MotionSource = temporal_backend::MotionSourceDx12;
-    if (native_motion) look_origin = look::AccumulationMotion::NATIVE;
-    else if (estimated_source == MotionSource::AMD_ESTIMATED) look_origin = look::AccumulationMotion::AMD;
-    else if (estimated_source == MotionSource::NV_ESTIMATED) look_origin = look::AccumulationMotion::NVIDIA;
+  if (guides.motion_ready && look_source.source.sequence == source.source_sequence) {
+    if (receipt.native_motion) look_origin = look::AccumulationMotion::NATIVE;
+    else if (receipt.motion_source == MotionSource::AMD_ESTIMATED) look_origin = look::AccumulationMotion::AMD;
+    else if (receipt.motion_source == MotionSource::NV_ESTIMATED) look_origin = look::AccumulationMotion::NVIDIA;
   }
   const auto result = ProcessNr(buffer, window->nr_key, &parameters, capability, command, {
       .color_space = window->color_space,
       .visibility = (estimated_visibility ? resource_view{reinterpret_cast<uint64_t>(guides.confidence_view)} : resource_view{}),
-      .width = guides.extent.width, .height = guides.extent.height, .depth = mask_depth,
+      .width = guides.extent.width, .height = guides.extent.height, .depth = mask_depth, .inputs = selected,
       .depth_frame = mask_depth_frame, .accepted_depth_frame = window->control_mask_depth_frame,
       .look_source = look_source, .look_queue = source.queue, .look_motion = guides.motion,
       .look_origin = look_origin, .look_delivery = &look_delivery}, &evaluated_model, nullptr,
@@ -872,23 +886,18 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
     window->native_depth_read += evaluated_model && (guide_mask & 8u) != 0;
     const auto now = SteadyNowNs();
     window->nr_last_submitted_ns.store(now, std::memory_order_relaxed);
-    using MotionSource = temporal_backend::MotionSourceDx12;
     std::optional<MotionSource> consumed = MotionSource::UNAVAILABLE;
     if (evaluated_model) {
-      if ((guide_mask & 4u) != 0) {
-        consumed = MotionSource::NATIVE;
-      } else if ((guide_mask & 1u) != 0) {
-        consumed = (estimated_source != MotionSource::UNAVAILABLE ? std::optional{estimated_source} : std::nullopt);
+      if ((guide_mask & motion_mask) != 0) {
+        consumed = receipt.motion_source;
       }
-      using scene_feed::Source;
       scene_feed::Record(SceneOutput(source.window), source.source_epoch, source.source_sequence, scene_feed::Consumer::NR,
-          ((guide_mask & motion_mask) != 0 ? scene_feed::MotionSource(consumed.value_or(MotionSource::UNAVAILABLE)) : Source::NEUTRAL),
-          (depth_source != DepthSource::UNAVAILABLE ? SceneDepth(depth_source) : use_depth_plane ? Source::PLANE : Source::NEUTRAL));
+          selected.motion, selected.depth);
     }
     {
       std::unique_lock lock(window->native_guides_mutex);
       window->nr_motion = {.source = consumed, .observed_ns = now, .configuration = configuration_generation.load(),
-          .amd_analysis = (consumed == MotionSource::AMD_ESTIMATED ? amd_analysis : temporal_backend::AmdAnalysisUse{})};
+          .amd_analysis = (consumed == MotionSource::AMD_ESTIMATED ? receipt.amd_analysis : temporal_backend::AmdAnalysisUse{})};
     }
     submitted_injections.fetch_add(1, std::memory_order_relaxed);
     window->nr_guide_mask = guide_mask;
@@ -1161,7 +1170,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
     }
     const bool estimate_nr = TemporalGuideEstimationEnabled() && window->nr_capable && enabled.load(std::memory_order_relaxed)
         && hook_point.load(std::memory_order_relaxed) == kHookPresent
-        && present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional
+        && CurrentNrGuidePolicy() == temporal_guides::Policy::ALLOW_ESTIMATED
         && !NrYieldsToForeign();
     if (window->proxy != nullptr || estimate_nr || (window->dlaa_color && window->module != nullptr
         && window->dlaa_device == temporal::vulkan::DlaaDeviceAvailability::READY
@@ -1264,7 +1273,8 @@ inline void CollectDisabledVulkanDlaa(PresentWindow* window, VkQueue queue, bool
 struct PreparedPresent {
   struct NrRequest {
     stage_plan::Plan plan;
-    bool use_guides = false, use_depth_plane = false;
+    temporal_guides::Policy policy = temporal_guides::Policy::ALLOW_ESTIMATED;
+    bool prefer_flow = false;
     uint64_t configuration = 0, runtime_generation = 0;
     reshade::api::effect_technique marker{};
   };
@@ -1286,10 +1296,8 @@ struct PreparedPresent {
     // NR recorder borrows the intermediate layout at the selected technique.
     auto color = source;
     color.layout = layout;
-    nr_edited = RecordPresentNr(window, queue, color, request.use_guides ? guides.guides : vulkan_backend::Guides{},
-        request.plan, request.use_guides && guides.native_motion, guides.depth.source, request.use_depth_plane,
-        before_host_flush, guides.motion_source, guides.amd_analysis, request.use_guides && guides.guides_submitted,
-        &look_delivery, request.plan.mixed ? request.configuration : 0);
+    nr_edited = RecordPresentNr(window, queue, color, guides, request.plan, request.policy,
+        request.prefer_flow, before_host_flush, &look_delivery, request.configuration);
   }
 };
 
@@ -1327,9 +1335,9 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
     if (record != nullptr) mixed_guides = record->guides;
   }
   const bool video_nr = active && window->Output().video && video::OwnsNr();
-  const auto guide_policy = (video_nr ? video::GuideMode() : present_guides.load(std::memory_order_relaxed));
-  const bool optional_guides = guide_policy == kPresentGuidesOptional;
-  const bool require_native = guide_policy == kPresentGuidesRequired;
+  const auto guide_policy = CurrentNrGuidePolicy();
+  const bool optional_guides = guide_policy == temporal_guides::Policy::ALLOW_ESTIMATED;
+  const bool require_native = guide_policy == temporal_guides::Policy::REQUIRE_NATIVE;
   const bool nr_requested = active && (video_nr ? optional_guides || require_native : window->nr_capable)
       && enabled.load(std::memory_order_relaxed) && !NrYieldsToForeign() && plan.valid && present_group.count != 0;
   const bool nr = nr_requested && (!mixed_present || mixed_guides.has_value());
@@ -1448,11 +1456,12 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       auto scene_frame = pair.current;
       scene_frame.discontinuity |= !pair.continuous;
       const auto selection = native.Select(scene_frame, {
-          .nr = nr && (optional_guides || require_native), .require_native_motion = require_native,
+          .nr = nr, .nr_policy = guide_policy,
           .sr = dlaa_guides, .fg = fg_guides, .allow_estimation = allow_estimation,
           .prefer_estimated_motion = prefer_flow, .sr_requires_flow = true}, exact_view);
       const bool split_fg = fg_guides && selection.native_motion && selection.forced_flow;
-      const bool nr_guides = selection.nr_usable && (selection.native_motion || selection.native_depth || selection.estimate_motion);
+      const bool nr_guides = selection.demand.NeedsNrData() && selection.nr_usable
+          && (selection.native_motion || selection.native_depth || selection.estimate_motion);
       const bool need_guides = nr_guides || fg_guides || dlaa_guides;
       const auto& module = *window->module;
       const bool native_api = module.create_native_guides != nullptr && module.record_native_guides != nullptr;
@@ -1636,11 +1645,10 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       prepared.waits_consumed = waits_consumed;
       prepared.nvof_requested = static_cast<bool>(nvof);
       prepared.fg_requested = fg;
-      if (nr && !video_nr && (!mixed_present || (full_view && !resolved.associated))
-          && (!require_native || (receipt.native_motion && receipt.guides.motion_ready))) {
+      if (nr && !video_nr && (!mixed_present || (full_view && !resolved.associated))) {
         present_frames_seen.fetch_add(1, std::memory_order_relaxed);
         auto& pending = prepared.pending_nr.emplace(PreparedPresent::NrRequest{
-            .plan = plan, .use_guides = nr_guides, .use_depth_plane = optional_guides || require_native,
+            .plan = plan, .policy = guide_policy, .prefer_flow = prefer_flow,
             .configuration = configuration});
         if (before_effects) {
           const auto match = present_fx::FindRuntime(host_queue, effects_output);

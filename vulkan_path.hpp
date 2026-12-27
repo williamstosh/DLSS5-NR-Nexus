@@ -230,6 +230,8 @@ enum Surface : uint32_t {
   kControlMaskDepthRange,
   kSpatialDepth,
   kSpatialMotion,
+  kFallbackDepth,
+  kFallbackMotion,
   kChainRaw,  // Encoded, exact-format local result before the chain history.
   kSurfaceCount,
 };
@@ -334,6 +336,8 @@ struct Feature {
   NrFeatureSlot slots[kMaxNrPasses];
   std::array<capability::Size, kMaxNrPasses> nr_grids{};
   uint8_t nr_hdr_mode = 0;
+  uint32_t nr_flags = 0;
+  scene_feed::Source nr_motion = scene_feed::Source::NONE, nr_depth = scene_feed::Source::NONE;
   uint64_t configuration = 0;
   VkQueue spatial_queue = VK_NULL_HANDLE;
   std::shared_ptr<GuideSubmitProof> spatial_create;
@@ -3028,6 +3032,7 @@ struct PresentGuideEvidence {
   reshade::api::resource_view visibility{};
   uint32_t width = 0, height = 0;
   Depth depth = Depth::UNAVAILABLE;
+  scene_feed::NrInputs inputs;
   ControlMaskDepthFrame depth_frame;
   ControlMaskDepthFrame accepted_depth_frame;
   temporal_guides::Frame look_source;
@@ -3109,6 +3114,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   const auto found = features.find(handle);
   if (found == features.end()) return NrDeclineReason::kNgxNotDlssEvaluation;
   Feature& parent = found->second;
+  if (parent.id != kFeatureDlss && parent.id != kFeatureDlssd) return NrDeclineReason::kNgxNotDlssEvaluation;
   if (parent.device == nullptr) parent.device = api_device;
   if (render != nullptr && parent.render == nullptr) return NrDeclineReason::kMalformedEvaluate;
   Feature& feature = render != nullptr ? *parent.render : parent;
@@ -3129,7 +3135,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   auto* const parameter_block = const_cast<NVSDK_NGX_Parameter*>(parameters);
   const auto resource_vk = [&](const char* name) {
     void* pointer = nullptr;
-    parameter_block->Get(name, &pointer);
+    if (NVSDK_NGX_FAILED(parameter_block->Get(name, &pointer))) return static_cast<NVSDK_NGX_Resource_VK*>(nullptr);
     auto* const resource = static_cast<NVSDK_NGX_Resource_VK*>(pointer);
     return resource != nullptr && resource->Type == NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW
                    && resource->Resource.ImageViewInfo.Image != nullptr
@@ -3138,9 +3144,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                : nullptr;
   };
   const NVSDK_NGX_Resource_VK* const output = render != nullptr ? &render->output : resource_vk(NVSDK_NGX_Parameter_Output);
-  NVSDK_NGX_Resource_VK* const depth = resource_vk(NVSDK_NGX_Parameter_Depth);
-  NVSDK_NGX_Resource_VK* const motion = resource_vk(NVSDK_NGX_Parameter_MotionVectors);
-  if (depth == nullptr || motion == nullptr) return NrDeclineReason::kNgxMissingGuides;
+  const auto guide_policy = CurrentNrGuidePolicy();
+  const bool read_guides = input.vulkan_present_route || guide_policy != temporal_guides::Policy::NEUTRAL_ONLY;
+  auto* const depth = (read_guides ? resource_vk(NVSDK_NGX_Parameter_Depth) : nullptr);
+  auto* const motion = (read_guides ? resource_vk(NVSDK_NGX_Parameter_MotionVectors) : nullptr);
+  if (input.vulkan_present_route && (!depth || !motion)) return NrDeclineReason::kNgxMissingGuides;
   if (output == nullptr || !output->ReadWrite) return NrDeclineReason::kNgxOutputGeometry;
   const NVSDK_NGX_ImageViewInfo_VK& out = output->Resource.ImageViewInfo;
   const resource output_image = {reinterpret_cast<uint64_t>(out.Image)};
@@ -3260,32 +3268,25 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     Log(reshade::log::level::info, text.str());
   }
 #endif
-  if (const NrDeclineReason decline = EnsureRuntime(
-          game_device.load(std::memory_order_relaxed), input.vulkan_present_route);
-      decline != NrDeclineReason::kCount) {
-    return decline;
-  }
-  if (!EnsureCodec(api_device)) return NrDeclineReason::kWorksetSetupFailed;
-  DrainRetiredFeature(&feature);
-
+  const NVSDK_NGX_ImageViewInfo_VK empty_view{};
+  const auto& depth_info = (depth ? depth->Resource.ImageViewInfo : empty_view);
+  const auto& motion_info = (motion ? motion->Resource.ImageViewInfo : empty_view);
   const uint32_t render_width =
       GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,
-              depth->Resource.ImageViewInfo.Width);
+              depth_info.Width != 0 ? depth_info.Width : width);
   const uint32_t render_height =
       GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height,
-              depth->Resource.ImageViewInfo.Height);
+              depth_info.Height != 0 ? depth_info.Height : height);
   const uint32_t depth_base_x =
       GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X);
   const uint32_t depth_base_y =
       GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y);
-  const NVSDK_NGX_ImageViewInfo_VK& depth_info = depth->Resource.ImageViewInfo;
   const uint32_t motion_x = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X);
   const uint32_t motion_y = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y);
-  const NVSDK_NGX_ImageViewInfo_VK& motion_info = motion->Resource.ImageViewInfo;
-  const MotionWindow motion_window = ResolveMotionWindow(
+  const MotionWindow motion_window = (motion ? ResolveMotionWindow(
       feature.create_flags, motion_x, motion_y, render_width, render_height,
       render != nullptr ? render->display_width : width,
-      render != nullptr ? render->display_height : height, motion_info.Width, motion_info.Height);
+      render != nullptr ? render->display_height : height, motion_info.Width, motion_info.Height) : MotionWindow{});
   const uint32_t motion_width = motion_window.width;
   const uint32_t motion_height = motion_window.height;
   FeatureState motion_contract;
@@ -3293,7 +3294,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       parameters, NVSDK_NGX_Parameter_MV_Scale_X, motion_contract.motion_scale_x);
   motion_contract.has_motion_scale_y = GetFloatIfPresent(
       parameters, NVSDK_NGX_Parameter_MV_Scale_Y, motion_contract.motion_scale_y);
-  ResolveMotionScale(&motion_contract);
+  const bool finite_scale = (!motion_contract.has_motion_scale_x || std::isfinite(motion_contract.motion_scale_x))
+      && (!motion_contract.has_motion_scale_y || std::isfinite(motion_contract.motion_scale_y));
+  if (motion) {
+    ResolveMotionScale(&motion_contract);
+  }
   const float motion_scale_x = motion_contract.motion_scale_x;
   const float motion_scale_y = motion_contract.motion_scale_y;
   const auto read_jitter = [&] {
@@ -3305,19 +3310,67 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     return LookJitter(native_jitter);
   };
   const bool spatial_requested = nr_foveated_enabled.load(std::memory_order_relaxed) && !input.vulkan_present_route;
-  const auto jitter = (spatial_requested ? read_jitter() : std::nullopt);
+  const bool jittered = (feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
+  const auto jitter = (spatial_requested || jittered ? read_jitter() : std::nullopt);
+  const bool motion_format = motion_info.Format == VK_FORMAT_R16G16_SFLOAT
+      || motion_info.Format == VK_FORMAT_R32G32_SFLOAT
+      || motion_info.Format == VK_FORMAT_R16G16_SNORM
+      || motion_info.Format == VK_FORMAT_R16G16_UNORM
+      || motion_info.Format == VK_FORMAT_R16G16B16A16_SFLOAT
+      || motion_info.Format == VK_FORMAT_R32G32B32A32_SFLOAT;
+  const auto* shadow = cmd->get_private_data<ComputeShadow>();
+  const auto current_view = [&](const NVSDK_NGX_ImageViewInfo_VK& view) {
+    if (view.Image == VK_NULL_HANDLE || view.Image == out.Image || view.SubresourceRange.layerCount != 1
+        || view.SubresourceRange.levelCount != 1 || view.SubresourceRange.aspectMask == 0) return false;
+    if (shadow != nullptr) {
+      const auto state = shadow->image_states.find(reinterpret_cast<uint64_t>(view.Image));
+      if (state != shadow->image_states.end()
+          && (state->second.ownership_transfer || state->second.layout == kLayoutUndefined)) return false;
+    }
+    return true;
+  };
+  // Inline groups only see the game's current Evaluate. A later WSI
+  // observation or estimated field cannot establish a reader here.
+  using scene_feed::Source;
+  auto selected = present_guides.inputs;
+  if (!input.vulkan_present_route) {
+    const bool game_motion = motion_format && current_view(motion_info) && finite_scale && (!jittered || jitter)
+        && motion_width && motion_height && !motion_window.outside;
+    const bool game_depth = (ControlMaskDepthFormat(depth_info.Format) || depth_info.Format == VK_FORMAT_R16_UNORM)
+        && current_view(depth_info)
+        && depth_info.Image != motion_info.Image && render_width && render_height
+        && SubrectFits(depth_base_x, depth_base_y, render_width, render_height, depth_info.Width, depth_info.Height);
+    selected = scene_feed::SelectNr(guide_policy, game_motion ? Source::GAME : Source::NONE,
+        game_depth ? Source::GAME : Source::NONE, PreferEstimatedMotion());
+  }
+  if (!selected.usable) {
+    for (auto& slot : feature.slots) {
+      slot.pending_reset = true;
+    }
+    return NrDeclineReason::kNgxMissingGuides;
+  }
+  if (const NrDeclineReason decline = EnsureRuntime(
+          game_device.load(std::memory_order_relaxed), input.vulkan_present_route);
+      decline != NrDeclineReason::kCount) {
+    return decline;
+  }
+  if (!EnsureCodec(api_device)) return NrDeclineReason::kWorksetSetupFailed;
+  DrainRetiredFeature(&feature);
+
+  // Present has already bound its own current, imported or constant views.
+  const bool fallback_motion = !input.vulkan_present_route && selected.motion != Source::GAME;
+  const bool fallback_depth = !input.vulkan_present_route && selected.depth != Source::GAME;
   const temporal_guides::Rect spatial_region{output_x, output_y, width, height};
   const auto spatial_settings = (spatial_requested ? ReadFoveatedLayout() : foveated_nr::kDefaultLayout);
   const auto spatial_work_axes = (spatial_requested ? foveated_nr::MakeCenterAxes(spatial_settings)
                                                     : std::array<foveated_nr::FoveatedAxis, 2>{});
   const auto compact = (spatial_requested ? FoveatedWorkSize({width, height}, spatial_work_axes)
                                           : adaptive_resolution::Sizes::value_type{});
-  const auto* shadow = cmd->get_private_data<ComputeShadow>();
   VkQueue spatial_queue = VK_NULL_HANDLE;
   std::optional<look::AccumulationMotionMap> spatial_mapping;
   bool spatial_history_ready = false;
   // A replay can discard an initialized layout or overwrite a newer model history.
-  if (spatial_requested && hdr_mode == 0
+  if (spatial_requested && !fallback_motion && !fallback_depth && hdr_mode == 0
       && group.count == 1 && group.stage == stage_plan::Stage::UPSCALED && !control_mask_enabled.load()
       && !look_mode.load() && look_upsample.load() == look::kUpsampleClassic && !edit_reuse_enabled.load()
       && shadow != nullptr && shadow->one_time_submit && feature.ngx.sr_sequence != 0
@@ -3422,7 +3475,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     model_groups_x = (model_size.width + 15) / 16;
     model_groups_y = (model_size.height + 15) / 16;
   };
-  const uint32_t model_flags = (spatial ? feature.create_flags
+  const uint32_t model_flags = (spatial || fallback_motion ? feature.create_flags
       & ~(NVSDK_NGX_DLSS_Feature_Flags_MVJittered | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) : feature.create_flags);
   const auto current_units = FrameSourceUnits(static_cast<uint8_t>(hdr_mode), present_guides.color_space);
   auto workset = std::find_if(feature.worksets.begin(), feature.worksets.end(),
@@ -3518,7 +3571,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   // (EnsureNrFeature, frame-ahead maturation).  Pass 0 missing keeps the
   // game's image this frame; pass p missing runs the p matured passes.
   if (feature.nr_grids != pass_grids
-      || feature.nr_hdr_mode != hdr_mode || feature.spatial_queue != spatial_queue
+      || feature.nr_hdr_mode != hdr_mode || feature.nr_flags != model_flags || feature.spatial_queue != spatial_queue
       || feature.configuration != configuration_generation.load()) {
     for (uint32_t pass = 0; pass < kMaxNrPasses; ++pass) {
       RetireNrHandle(&feature, pass);
@@ -3527,6 +3580,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       slot.fail_count = 0;
     }
     feature.nr_grids = pass_grids;
+    feature.nr_flags = model_flags;
     feature.spatial_queue = spatial_queue;
     feature.spatial_create.reset();
     feature.spatial_previous.reset();
@@ -3697,6 +3751,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       case kSpatialDepth:
         image_format = format::r32_float;
         break;
+      case kFallbackDepth:
+      case kFallbackMotion:
+        image_format = (surface == kFallbackDepth ? format::r16_float : format::r16g16_float);
+        usage |= resource_usage::copy_dest;
+        break;
       case kControlMaskDepthRange:
         image_width = 2;
         image_height = 1;
@@ -3732,7 +3791,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     scratch_state(surface) = resource_usage::undefined;
     return true;
   };
-  bool made = ensure(kOriginal);
+  bool made = ensure(kOriginal) && (!fallback_motion || ensure(kFallbackMotion))
+      && (!fallback_depth || ensure(kFallbackDepth));
   for (uint32_t pass = 0; made && pass < passes; ++pass) {
     select_grid(pass);
     made = ensure(kProxy) && ensure(kNeural);
@@ -3916,6 +3976,22 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     Barrier(cmd, 1, &scratch_image(surface), &state, &usage);
     state = usage;
   };
+  // A borrowed recording can be discarded or replayed. Establish constants
+  // on this command buffer before any pass can read the private views.
+  const auto constant_guide = [&](Surface surface, VkFormat format, float value) {
+    const float color[4] = {value, 0.f, 0.f, 0.f};
+    transition(surface, resource_usage::general);
+    cmd->clear_unordered_access_view_float(scratch_view(surface), color, 0, nullptr);
+    transition(surface, resource_usage::shader_resource);
+    return ImageResource(scratch_view(surface), scratch_image(surface), width, height, false, format);
+  };
+  NVSDK_NGX_Resource_VK zero_motion{}, flat_depth{};
+  if (fallback_motion) {
+    zero_motion = constant_guide(kFallbackMotion, VK_FORMAT_R16G16_SFLOAT, 0.f);
+  }
+  if (fallback_depth) {
+    flat_depth = constant_guide(kFallbackDepth, VK_FORMAT_R16_SFLOAT, selected.depth == Source::PLANE ? .5f : 0.f);
+  }
   // A global memory barrier (ReShade's barrier on a null resource): the look
   // stage's dispatch-to-dispatch order on the bands and the history buffers,
   // as D3D12's UavBarrierAll.
@@ -4188,7 +4264,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       && depth_frame.view.x >= depth_base_x && depth_frame.view.y >= depth_base_y
       && depth_frame.view.x <= depth_info.Width && depth_frame.view.width <= depth_info.Width - depth_frame.view.x
       && depth_frame.view.y <= depth_info.Height && depth_frame.view.height <= depth_info.Height - depth_frame.view.y;
-  const bool control_mask_depth_usable = (!mask_uses_estimated_depth || estimated_view_valid)
+  const bool control_mask_depth_usable = !fallback_depth && (!mask_uses_estimated_depth || estimated_view_valid)
       && (!input.vulkan_present_route
       || present_guides.depth != PresentGuideEvidence::Depth::UNAVAILABLE)
       && ControlMaskDepthFormat(depth_info.Format) && depth_info.ImageView != 0 && depth_info.Image != 0
@@ -4197,19 +4273,14 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       && depth_base_x <= depth_info.Width && render_width <= depth_info.Width - depth_base_x
       && depth_base_y <= depth_info.Height && render_height <= depth_info.Height - depth_base_y;
   const bool any_control_mask_eligible = std::ranges::any_of(control_mask_surface_ready, [](bool ready) { return ready; });
-  const int32_t frame_reset = GetInt(parameters, NVSDK_NGX_Parameter_Reset, 0);
+  const bool guides_changed = feature.nr_motion != selected.motion || feature.nr_depth != selected.depth;
+  const int32_t frame_reset = (guides_changed ? 1 : GetInt(parameters, NVSDK_NGX_Parameter_Reset, 0));
   // Every pass of this frame resets against the same epoch (ProcessInline).
   const uint64_t chain_reset_epoch = history_reset_epoch.load(std::memory_order_relaxed);
   const resource_view output_view = {reinterpret_cast<uint64_t>(out.ImageView)};
-  const bool control_mask_motion_format = motion_info.Format == VK_FORMAT_R16G16_SFLOAT
-      || motion_info.Format == VK_FORMAT_R32G32_SFLOAT
-      || motion_info.Format == VK_FORMAT_R16G16_SNORM
-      || motion_info.Format == VK_FORMAT_R16G16_UNORM
-      || motion_info.Format == VK_FORMAT_R16G16B16A16_SFLOAT
-      || motion_info.Format == VK_FORMAT_R32G32B32A32_SFLOAT;
   const float scaled_motion_x = motion_scale_x * motion_scale_x_multiplier.load();
   const float scaled_motion_y = motion_scale_y * motion_scale_y_multiplier.load();
-  const bool control_mask_motion_usable = control_mask_motion_format
+  const bool control_mask_motion_usable = selected.motion != Source::NEUTRAL && motion_format
       && motion_info.ImageView != 0 && motion_info.Image != 0
       && motion_info.SubresourceRange.layerCount == 1
       && motion_width != 0 && motion_height != 0 && !motion_window.outside
@@ -4243,7 +4314,9 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
               .generation = generation, .sequence = feature.ngx.sr_sequence, .output_epoch = generation},
           .time = {.ticks = SteadyNowNs(), .clock = id},
           .region = {.x = output_x, .y = output_y, .width = width, .height = height}};
-      look_origin = look::AccumulationMotion::NATIVE;
+      if (!fallback_motion) {
+        look_origin = look::AccumulationMotion::NATIVE;
+      }
       look_jitter = (spatial ? std::optional{std::array{0.f, 0.f}} : spatial_requested ? jitter : read_jitter());
     }
   }
@@ -4662,7 +4735,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     transition(kProxy, resource_usage::shader_resource);
     transition(kNeural, resource_usage::unordered_access);
 
-    // 3. Feature 18: proxy -> neural, with the game's own guides.
+    // 3. Only Feature 18 sees the selected guides. The game's parameter
+    // block remains unchanged for SR and later captures on this recording.
     NrFeatureSlot& slot = feature.slots[pass];
     NVSDK_NGX_Parameter* const nr = slot.parameters;
     NVSDK_NGX_Resource_VK control_mask_vk{};
@@ -4687,8 +4761,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     auto neural_vk = ImageResource(scratch_view(kNeural), scratch_image(kNeural), model_size.width, model_size.height, true);
     nr->Set("DLSSNR.Color", static_cast<void*>(&proxy_vk));
     nr->Set("DLSSNR.Output", static_cast<void*>(&neural_vk));
-    nr->Set("DLSSNR.MVec", static_cast<void*>(spatial ? &compact_motion : motion));
-    nr->Set("DLSSNR.Depth", static_cast<void*>(spatial ? &compact_depth : depth));
+    nr->Set("DLSSNR.MVec", static_cast<void*>(spatial ? &compact_motion : fallback_motion ? &zero_motion : motion));
+    nr->Set("DLSSNR.Depth", static_cast<void*>(spatial ? &compact_depth : fallback_depth ? &flat_depth : depth));
     for (const auto& [key, value] : std::initializer_list<std::pair<const char*, uint32_t>>{
              {NVSDK_NGX_Parameter_Width, model_size.width},
              {NVSDK_NGX_Parameter_Height, model_size.height},
@@ -4699,15 +4773,15 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
              {"DLSSNR.ColorSubrectWidth", model_size.width},
              {"DLSSNR.ColorSubrectHeight", model_size.height},
              {"DLSSNR.DepthSubrectBaseX",
-              spatial ? 0u : depth_base_x},
+              spatial || fallback_depth ? 0u : depth_base_x},
              {"DLSSNR.DepthSubrectBaseY",
-              spatial ? 0u : depth_base_y},
-             {"DLSSNR.DepthSubrectWidth", spatial ? model_size.width : render_width},
-             {"DLSSNR.DepthSubrectHeight", spatial ? model_size.height : render_height},
-             {"DLSSNR.MVecSubrectBaseX", spatial ? 0u : motion_x},
-             {"DLSSNR.MVecSubrectBaseY", spatial ? 0u : motion_y},
-             {"DLSSNR.MVecSubrectWidth", spatial ? model_size.width : motion_width},
-             {"DLSSNR.MVecSubrectHeight", spatial ? model_size.height : motion_height},
+              spatial || fallback_depth ? 0u : depth_base_y},
+             {"DLSSNR.DepthSubrectWidth", spatial ? model_size.width : fallback_depth ? width : render_width},
+             {"DLSSNR.DepthSubrectHeight", spatial ? model_size.height : fallback_depth ? height : render_height},
+             {"DLSSNR.MVecSubrectBaseX", spatial || fallback_motion ? 0u : motion_x},
+             {"DLSSNR.MVecSubrectBaseY", spatial || fallback_motion ? 0u : motion_y},
+             {"DLSSNR.MVecSubrectWidth", spatial ? model_size.width : fallback_motion ? width : motion_width},
+             {"DLSSNR.MVecSubrectHeight", spatial ? model_size.height : fallback_motion ? height : motion_height},
              {"DLSSNR.OutputSubrectBaseX", 0},
              {"DLSSNR.OutputSubrectBaseY", 0},
              {"DLSSNR.OutputSubrectWidth", model_size.width},
@@ -4722,10 +4796,10 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     NVSDK_NGX_Parameter_SetF(nr, "DLSSNR.ScalingRatio", 1.f);
     NVSDK_NGX_Parameter_SetF(nr, "DLSSNR.Scale", 1.f);
     NVSDK_NGX_Parameter_SetF(nr, "DLSSNR.MVecScaleX",
-                             spatial ? 1.f : motion_scale_x * motion_scale_x_multiplier.load());
+                             spatial || fallback_motion ? 1.f : motion_scale_x * motion_scale_x_multiplier.load());
     NVSDK_NGX_Parameter_SetF(nr, "DLSSNR.MVecScaleY",
-                             spatial ? 1.f : motion_scale_y * motion_scale_y_multiplier.load());
-    if (spatial) {
+                             spatial || fallback_motion ? 1.f : motion_scale_y * motion_scale_y_multiplier.load());
+    if (spatial || fallback_motion) {
       nr->Set("DLSSNR.JitterOffsetX", 0.f);
       nr->Set("DLSSNR.JitterOffsetY", 0.f);
     } else if (render != nullptr) {
@@ -4739,7 +4813,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       }
     }
     SetModelParameters(slot, group.begin + pass, chain_reset_epoch, model_flags,
-        (spatial && !spatial_history_ready ? 1 : frame_reset), false);
+        (spatial && !spatial_history_ready ? 1 : frame_reset), false, 0,
+        (fallback_depth ? std::optional{true} : std::nullopt));
     NVSDK_NGX_Result result = NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
     TrackRecordedUse(cmd, feature.nr_use[pass]);
     if (record_spatial_monitor && spatial_monitor.pending.samples != 0) spatial_monitor.Mark(command_buffer, 1);
@@ -4926,6 +5001,10 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   if (evaluated_model != nullptr) {
     *evaluated_model = (recorded_passes != 0);
   }
+  if (recorded_passes != 0) {
+    feature.nr_motion = selected.motion;
+    feature.nr_depth = selected.depth;
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (completed_passes == stack && recorded_passes != 0) {
     auto& evidence = dev_group_samples[static_cast<uint32_t>(group.stage)];
@@ -4950,6 +5029,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
          << 'x' << height << ", codec " << (hdr_mode != 0 ? "v6" : "legacy") << ", "
          << passes << (passes == 1 ? " pass" : " passes")
          << ", stage=" << stage_plan::Name(group.stage)
+          << ", motion=" << scene_feed::Name(selected.motion) << ", depth=" << scene_feed::Name(selected.depth)
          << (any_look_shaped ? ", look shaped" : "") << ')';
     Log(reshade::log::level::info, text.str());
   }
@@ -5791,9 +5871,8 @@ inline NVSDK_NGX_Result EvaluateBody(
   const auto after_group = input.plan.At(stage_plan::Stage::UPSCALED);
   const bool mixed_present = nr_requested && input.plan.valid && input.plan.mixed
       && input.plan.At(stage_plan::Stage::PRESENT).count != 0;
-  uint32_t captured = 0;
   if (!mixed_present || !nr_requested) {
-    GuardHook([&] { captured = RecordNativePresentGuides(command_buffer, parameters, native_contract, native_create_flags); });
+    GuardHook([&] { RecordNativePresentGuides(command_buffer, parameters, native_contract, native_create_flags); });
   }
   if (!nr_requested) {
     nr_off_seen_ns.store(SteadyNowNs(), std::memory_order_relaxed);
@@ -5815,9 +5894,7 @@ inline NVSDK_NGX_Result EvaluateBody(
         }
       }
       bool present_owns_nr = false;
-      const auto guide_policy = present_guides.load(std::memory_order_relaxed);
-      if (evaluating_device != VK_NULL_HANDLE && (guide_policy == kPresentGuidesOptional || guide_policy == kPresentGuidesNever
-          || (guide_policy == kPresentGuidesRequired && (captured & 1u) != 0))) {
+      if (evaluating_device != VK_NULL_HANDLE) {
         std::shared_lock lock(present_windows.mutex);
         present_owns_nr = std::ranges::any_of(present_windows.windows, [&](const auto& entry) {
           const auto& [identity, window] = entry;

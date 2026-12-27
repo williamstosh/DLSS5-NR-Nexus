@@ -337,7 +337,7 @@ int main() {
     plan = feed::Resolve(first, forced, complete);
     check(!plan.native_motion && plan.native_depth && plan.estimate_motion && plan.forced_flow,
           "player flow override is local to motion and retains real depth");
-    forced.require_native_motion = true;
+    forced.nr_policy = feed::Policy::REQUIRE_NATIVE;
     plan = feed::Resolve(first, forced, complete);
     check(plan.native_motion && plan.estimate_motion && plan.forced_flow && plan.nr_usable,
           "Required NR and estimated-only FG retain separate motion requests on one base");
@@ -361,7 +361,7 @@ int main() {
     plan = feed::Resolve(first, guided, untrusted);
     check(plan.reconstructed_motion && !plan.estimate_motion && !plan.native_motion && !plan.reliable_pair,
           "reconstruction supplies optional guides without a fake native pair");
-    plan = feed::Resolve(first, {.nr = true, .require_native_motion = true}, untrusted);
+    plan = feed::Resolve(first, {.nr = true, .nr_policy = feed::Policy::REQUIRE_NATIVE}, untrusted);
     check(!plan.nr_usable && !plan.reconstructed_motion, "reconstruction cannot authorize Required");
     plan = feed::Resolve(first, {.nr = true, .allow_estimation = true, .prefer_estimated_motion = true}, untrusted);
     check(!plan.reconstructed_motion && plan.estimate_motion && plan.native_depth, "flow override retains discovered depth");
@@ -473,21 +473,49 @@ int main() {
   check(slot && std::abs(slot->display_seconds - .06L) < 1e-8L, "content time maps into bounded delayed output clock");
   check(!temporal::Interpolate(sequence.pair, .5f, 0.L, .04L, .04L), "missed intermediate is not replayed late");
   check(!temporal::Interpolate(sequence.pair, .5f, .04L, .04L, .07L), "late computation does not displace timely base frame");
-  temporal::Signals native, estimated;
-  estimated.motion = {.origin = temporal::Origin::ESTIMATED, .frame = second, .region = second.region, .ready = true};
-  native.depth = {.origin = temporal::Origin::NATIVE, .frame = second, .region = second.region, .ready = true};
-  auto selected = temporal::Select(second, native, estimated, temporal::Policy::ALLOW_ESTIMATED);
-  check(selected.motion == temporal::Origin::ESTIMATED && selected.depth == temporal::Origin::NATIVE && selected.usable, "estimate only missing motion, preserve true depth");
-  check(!temporal::Select(second, native, estimated, temporal::Policy::REQUIRE_NATIVE).usable, "estimated input does not relax Required");
-  selected = temporal::Select(second, native, estimated, temporal::Policy::NEUTRAL_ONLY);
-  check(selected.motion == temporal::Origin::NEUTRAL && selected.depth == temporal::Origin::NEUTRAL, "Never preserves neutral NR intent");
-  auto demand = temporal::Missing(second, native, {.nr_policy = temporal::Policy::NEUTRAL_ONLY, .nr = true, .fg = true});
-  check(demand.motion == temporal::Origin::ESTIMATED && demand.depth == temporal::Origin::UNKNOWN, "FG independently requests missing motion under NR Never");
-  demand = temporal::Missing(second, native, {.nr = true, .fg = false});
-  check(demand.motion == temporal::Origin::ESTIMATED && demand.usable, "turning FG off retains NR estimator demand");
-  check(!temporal::Missing(second, native, {}).usable, "no consumers means no estimator work");
-  estimated.motion.frame = first;
-  check(temporal::Select(second, native, estimated, temporal::Policy::ALLOW_ESTIMATED).motion == temporal::Origin::NEUTRAL, "an old-frame field cannot be relabelled current");
+  {
+    namespace feed = renodx::addons::dlss5::scene_feed;
+    using feed::Policy;
+    using feed::Source;
+    constexpr auto automatic = feed::NrPolicy(0);
+    constexpr auto required = feed::NrPolicy(1);
+    constexpr auto neutral = feed::NrPolicy(2);
+    static_assert(automatic == Policy::ALLOW_ESTIMATED && required == Policy::REQUIRE_NATIVE
+                  && neutral == Policy::NEUTRAL_ONLY);
+    temporal::Signal estimate{.origin = temporal::Origin::ESTIMATED, .frame = second, .region = second.region, .ready = true};
+    const auto estimate_source = [&] { return temporal::Current(estimate, second) ? Source::NVOF : Source::NONE; };
+    auto selected = feed::SelectNr(automatic, estimate_source(), Source::GAME);
+    check(selected.motion == Source::NVOF && selected.depth == Source::GAME && selected.usable,
+          "estimate only missing motion, preserve true depth");
+    check(!feed::SelectNr(required, estimate_source(), Source::GAME).usable
+              && !feed::SelectNr(required, Source::RECONSTRUCTED, Source::DISCOVERED).usable,
+          "real depth cannot qualify estimated or reconstructed motion for Required");
+    selected = feed::SelectNr(required, Source::DISCOVERED, Source::NONE, true);
+    check(selected.usable && selected.motion == Source::DISCOVERED && selected.depth == Source::PLANE,
+          "Required accepts validated game motion without depth even when another reader prefers flow");
+    selected = feed::SelectNr(automatic, Source::GAME, Source::DISCOVERED, true);
+    check(selected.usable && selected.motion == Source::NEUTRAL && selected.depth == Source::DISCOVERED,
+          "an inline reader without flow honours the motion override without dropping depth");
+    selected = feed::SelectNr(neutral, Source::GAME, Source::DISCOVERED);
+    check(selected.usable && selected.motion == Source::NEUTRAL && selected.depth == Source::NEUTRAL,
+          "Never preserves neutral NR intent");
+    const feed::Evidence depth{.depth = true};
+    auto plan = feed::Resolve(second, {.nr = true, .nr_policy = neutral, .allow_estimation = true}, depth);
+    check(!plan.demand.Any() && !plan.native_depth && !plan.estimate_motion && !plan.demand.WantsGameMotion(),
+          "neutral NR alone creates no scene data work");
+    plan = feed::Resolve(second, {.nr = true, .nr_policy = neutral, .fg = true, .allow_estimation = true}, depth);
+    check(plan.estimate_motion && plan.native_depth && !plan.demand.NeedsNrData(),
+          "FG independently requests missing motion under NR Never");
+    plan = feed::Resolve(second, {.nr = true, .nr_policy = neutral, .sr = true, .allow_estimation = true,
+                                  .sr_requires_flow = true}, {.motion = true, .depth = true});
+    check(plan.estimate_motion && plan.native_depth && !plan.native_motion,
+          "SR retains its own data under neutral NR");
+    plan = feed::Resolve(second, {.nr = true, .allow_estimation = true}, depth);
+    check(plan.estimate_motion && plan.nr_usable, "turning FG off retains NR estimator demand");
+    estimate.frame = first;
+    check(feed::SelectNr(automatic, estimate_source(), Source::NONE).motion == Source::NEUTRAL,
+          "an old-frame field cannot be relabelled current");
+  }
   const auto scaled = temporal::ScaleMotion({.x = -4.f, .y = 3.f}, 960, 540, 1920, 2160);
   check(scaled.x == -8.f && scaled.y == 12.f, "motion grid displacement scales once independently on each axis");
   const auto nearest = temporal::DeviceDepth(1.f, {}), farthest = temporal::DeviceDepth(0.f, {});

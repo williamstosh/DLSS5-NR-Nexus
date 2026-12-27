@@ -35,6 +35,9 @@ struct FrameDx11 {
   bool depth_inverted = false;
   bool dynamic_resolution = false;
   bool reset = false;
+  // TEMPORAL only. A complete game field can be native even after format
+  // conversion. A field filled by camera reprojection is reconstructed.
+  bool discovered_motion = false;
 };
 
 using DispatchFnDx11 = DispatchResult (*)(const FrameDx11&) noexcept;

@@ -436,6 +436,111 @@ std::vector<unsigned char> Read12(ID3D12Resource* texture, UINT pixel_bytes,
   readback->Unmap(0, nullptr);
   return result;
 }
+
+void CheckInlineGuideSelection(ID3D11DeviceContext* context, const NVSDK_NGX_Handle* handle,
+                               params::OwnedParameters& parameters) {
+  namespace sr = renodx::addons::dlss5::sr;
+  auto* color = params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_Color);
+  auto* output = params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_Output);
+  auto* motion = params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_MotionVectors);
+  auto* depth = params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_Depth);
+  const auto old_mode = native::present_guides.load();
+  const auto old_estimation = native::temporal_guide_estimation_enabled.load();
+  const auto old_policy = native::scene_motion_policy.load();
+  const auto verify = [](ID3D12Resource* texture, ID3D12Resource* twin, uint32_t expected) {
+    Check(texture != nullptr, "an inline NR guide has a real D3D12 binding");
+    const auto bytes = Read12(texture, 4, texture == twin ? D3D12_RESOURCE_STATE_COMMON
+                                                        : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    Check(!bytes.empty(), "an inline NR guide has a nonempty GPU image");
+    for (size_t offset = 0; offset < bytes.size(); offset += 4) {
+      Check(std::memcmp(bytes.data() + offset, &expected, 4) == 0, "inline NR reads the requested guide pixels");
+    }
+  };
+  const auto evaluate = [&](const NVSDK_NGX_Handle* source, bool accept, uint32_t expected_motion = 0,
+                            uint32_t expected_depth = 0) {
+    auto* game_motion = params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_MotionVectors);
+    auto* game_depth = params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_Depth);
+    for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 12; ++attempt) {
+      ++native::present_generation;
+      const auto before = model_calls;
+      uint32_t sr_calls = 0;
+      bool redirected = false;
+      const auto result = native::Ngx11Evaluate(0, "inline guide policy", context, source, &parameters, [&] {
+        ++sr_calls;
+        auto* input = params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_Color);
+        redirected = input != color;
+        Check(params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_MotionVectors) == game_motion
+                  && params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_Depth) == game_depth,
+            "SR keeps its game guides while NR substitutes its own guides");
+        context->CopySubresourceRegion(output, 0, 0, 0, 0, input, 0, nullptr);
+        return NVSDK_NGX_Result_Success;
+      });
+      Check(NVSDK_NGX_SUCCEED(result) && sr_calls == 1
+                && params::GetD3D11Resource(&parameters, NVSDK_NGX_Parameter_Color) == color,
+          "inline guide selection preserves SR and restores its Color");
+      WaitForGpu(native::bridge.fence_done12, native::bridge_submitted_value.load());
+      if (!accept) {
+        Check(model_calls == before && !redirected, "ineligible input runs SR alone in a mixed chain");
+        return;
+      }
+      if (model_calls != before + 2 || !redirected) continue;
+      for (uint32_t pass = 0; pass < 2; ++pass) {
+        const auto& set = native::bridge_sets.at(handle)[1 - pass];
+        const auto& observed = model_observations[before + pass];
+        Check((set.depth11 == nullptr) == !game_depth && (set.depth12 == nullptr) == !game_depth,
+            "missing game depth allocates no bridge twin");
+        Check(observed.motion_view.x == 0 && observed.motion_view.y == 0
+                  && observed.depth_view.x == 0 && observed.depth_view.y == 0,
+            "a synthetic guide cannot inherit stale subrect bases");
+        verify(observed.motion, set.motion12, expected_motion);
+        verify(observed.depth, set.depth12, expected_depth);
+      }
+      return;
+    }
+    Check(false, "both NR stages reach their model with the selected guides");
+  };
+
+  constexpr uint32_t game_motion = 0x34003400;  // RG16F (0.25, 0.25).
+  constexpr uint32_t game_depth = 0x3ec00000;   // R32F 0.375.
+  constexpr uint32_t plane = 0x3f000000;        // R32F 0.5.
+  native::present_guides.store(native::kPresentGuidesNever);
+  evaluate(handle, true);
+  native::present_guides.store(native::kPresentGuidesOptional);
+  native::scene_motion_policy.store(1);
+  native::temporal_guide_estimation_enabled.store(true);
+  evaluate(handle, true, 0, game_depth);
+  native::present_guides.store(native::kPresentGuidesRequired);
+  evaluate(handle, true, game_motion, game_depth);
+  sr::FrameDx11 temporal{.source = sr::Source::TEMPORAL, .immediate = context, .color = {color},
+                         .motion = {motion}, .depth = {depth}, .output = {output}};
+  {
+    const sr::SourceScope scope(temporal.source, {}, UINT32_MAX, {}, sr::GameMode::UNKNOWN, &temporal);
+    evaluate(handle, false);
+    temporal.discovered_motion = true;
+    evaluate(handle, true, game_motion, game_depth);
+    temporal.motion.resource = color;
+    evaluate(handle, false);
+  }
+  parameters.Set(NVSDK_NGX_Parameter_Depth, static_cast<ID3D11Resource*>(nullptr));
+  parameters.Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, 5u);
+  evaluate(reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xd588}), false);
+  evaluate(handle, true, game_motion, plane);
+  native::present_guides.store(native::kPresentGuidesOptional);
+  evaluate(handle, true, 0, plane);
+  native::present_guides.store(native::kPresentGuidesNever);
+  evaluate(handle, true);
+  parameters.Set(NVSDK_NGX_Parameter_MotionVectors, color);
+  evaluate(handle, false);
+  parameters.Set(NVSDK_NGX_Parameter_MotionVectors, static_cast<ID3D11Resource*>(nullptr));
+  evaluate(handle, false);
+  parameters.Set(NVSDK_NGX_Parameter_MotionVectors, motion);
+  parameters.Set(NVSDK_NGX_Parameter_Depth, depth);
+  parameters.Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, 0u);
+  native::scene_motion_policy.store(old_policy);
+  native::temporal_guide_estimation_enabled.store(old_estimation);
+  native::present_guides.store(old_mode);
+  std::cout << "PASS mixed DX11 NR guides, native SR isolation, temporal provenance and depth-only fallback\n";
+}
 }
 #include "d3d11_present_stage_resolution_cases.hpp"
 #include "d3d11_bridge_adaptive_cases.hpp"
@@ -2349,7 +2454,7 @@ int main(int argc, char** argv) {
           Check(!native::video::SceneBase::Current(trial).output, "pending color cannot supply a neutral NR receipt");
           trial.temporal_source_pending = false;
           feed::Observe(source_pair.current, scene_base.output.generation,
-              feed::Resolve(source_pair.current, {.nr = true, .require_native_motion = true, .sr = true, .fg = true}, {}),
+              feed::Resolve(source_pair.current, {.nr = true, .nr_policy = feed::Policy::REQUIRE_NATIVE, .sr = true, .fg = true}, {}),
               native::SteadyNowNs());
           const auto video_use = [&](feed::Consumer consumer) {
             return feed::Read(scene_base.output).consumers[static_cast<size_t>(consumer)];
@@ -5029,7 +5134,8 @@ int main(int argc, char** argv) {
         parameters.Set(NVSDK_NGX_Parameter_MV_Scale_Y, 1.f);
         const auto* handle = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0xD500} + scenario);
         const params::ParameterView create_view(&parameters, nullptr);
-        native::RegisterCreatedFeatureLocked(handle, native::kFeatureDlss, &create_view);
+        native::RegisterCreatedFeatureLocked(handle, native::kFeatureDlss, &create_view,
+            renodx::utils::directx::NativeIdentity(device.Get()));
         const auto timer_start = renodx::addons::dlss5::gpu_timers::measured_total_us;
         const auto samples_start = renodx::addons::dlss5::gpu_timers::published_segments;
         std::array<uint64_t, 2> resident{};
@@ -5139,6 +5245,7 @@ int main(int argc, char** argv) {
           if (first.reset == 0 && second.reset == 0) ++steady;
         }
         Check(steady == 2, "resolution bridge reaches two steady frames");
+        if (warp && mixed && scenario == 0) CheckInlineGuideSelection(context.Get(), handle, parameters);
         if (render_stage_resolution) {
           ++native::present_generation;
           const auto before = model_calls;

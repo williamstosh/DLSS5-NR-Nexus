@@ -141,8 +141,7 @@ enum class NrDeclineReason : uint8_t {
   // ELIGIBLE (the frame keeps the game's image):
   //   present_busy      - every present submission in the ring is still on
   //                       the GPU;
-  //   present_no_guides - NRPresentGuides=Required and no guide capture
-  //                       matches this present.
+  //   present_no_guides - stable counter for NR's native motion requirement.
   kPresentHook,
   kPresentBusy,
   kPresentFormat,
@@ -214,7 +213,7 @@ inline std::atomic_uint64_t nr_decline_counts[
 inline const char* const kNrDeclineNames[
     static_cast<size_t>(NrDeclineReason::kCount)] = {
     "NGX evaluate is not DLSS/DLSSD",
-    "NGX DLSS parameter block missing Output/Motion/Depth guides",
+    "NR lacks a valid output or the requested guide inputs for this SR operation",
     "NGX output geometry unsupported (dimension/array/samples)",
     "pre-SR color geometry unsupported (dimension/mips/array/samples)",
     "Streamline capture missing color/output/motion/depth",
@@ -258,7 +257,7 @@ inline const char* const kNrDeclineNames[
     " (colour space, format, the present ring, or frame generation NR cannot"
     " reach before it interpolates); the DLSS evaluates run the Upscaled hook"
     " point instead",
-    "NRPresentGuides=Required and no DLSS guide capture matches this present",
+    "NR requires native motion and none is valid for this execution stage",
     "NRPresentFrames=1: this present repeats a game frame (frame generation);"
     " NR ran on the first present of the frame",
     "NR's runtime waits to re-initialize for another device or device face"

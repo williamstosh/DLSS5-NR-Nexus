@@ -18,6 +18,7 @@
 namespace renodx::addons::dlss5::scene_feed {
 
 using temporal_guides::Frame;
+using temporal_guides::Policy;
 using temporal_guides::Rect;
 using output_framerate::OutputIdentity;
 
@@ -39,6 +40,35 @@ constexpr const char* Name(Source source) {
 
 constexpr bool Native(Source source) {
   return source == Source::GAME || source == Source::DISCOVERED;
+}
+
+// NRPresentGuides is the persisted encoding, including explicit values in old slots.
+// Decode it independently of which stage owns the NR read.
+constexpr Policy NrPolicy(uint32_t value) {
+  return value == 1 ? Policy::REQUIRE_NATIVE
+       : value == 2 ? Policy::NEUTRAL_ONLY : Policy::ALLOW_ESTIMATED;
+}
+
+struct NrInputs {
+  bool usable = false;
+  Source motion = Source::NONE;
+  Source depth = Source::NONE;
+};
+
+constexpr Source NrFallbackDepth(Policy policy) {
+  return policy == Policy::NEUTRAL_ONLY ? Source::NEUTRAL : Source::PLANE;
+}
+
+// The owner supplies only fields valid at this read point. A neutral choice
+// affects NR's private bindings, never the resources given to the game's SR.
+constexpr NrInputs SelectNr(Policy policy, Source motion, Source depth, bool prefer_estimated = false) {
+  if (policy == Policy::NEUTRAL_ONLY) return {true, Source::NEUTRAL, Source::NEUTRAL};
+  if (policy == Policy::REQUIRE_NATIVE && !Native(motion)) return {};
+  const bool flow = motion == Source::AMD || motion == Source::NVOF;
+  const bool use_motion = flow || ((policy == Policy::REQUIRE_NATIVE || !prefer_estimated)
+                                   && (Native(motion) || motion == Source::RECONSTRUCTED));
+  return {true, use_motion ? motion : Source::NEUTRAL,
+          Native(depth) || depth == Source::RECONSTRUCTED ? depth : NrFallbackDepth(policy)};
 }
 
 constexpr Source MotionSource(temporal_backend::MotionSourceDx12 value) {
@@ -93,16 +123,18 @@ struct Mapping {
 // consumer may need its own flow even when another reader can use game MV.
 struct Demand {
   bool nr = false;
-  bool require_native_motion = false;
+  Policy nr_policy = Policy::ALLOW_ESTIMATED;
   bool sr = false;
   bool fg = false;
   bool allow_estimation = false;
   bool prefer_estimated_motion = false;
   bool sr_requires_flow = false;
 
+  bool NeedsNrData() const { return nr && nr_policy != Policy::NEUTRAL_ONLY; }
+  bool Any() const { return NeedsNrData() || sr || fg; }
   bool WantsGameMotion() const {
-    if (nr && require_native_motion) return true;
-    return (nr || fg || (sr && !sr_requires_flow)) && !(allow_estimation && prefer_estimated_motion);
+    if (nr && nr_policy == Policy::REQUIRE_NATIVE) return true;
+    return (NeedsNrData() || fg || (sr && !sr_requires_flow)) && !(allow_estimation && prefer_estimated_motion);
   }
 };
 
@@ -142,11 +174,11 @@ inline Plan Resolve(const Frame& frame, Demand demand, Evidence evidence) {
   plan.evidence = evidence;
   const bool motion = evidence.motion && Native(evidence.motion_source);
   const bool depth = evidence.depth && Native(evidence.depth_source);
-  const bool require = demand.nr && demand.require_native_motion;
-  const bool guided = demand.nr || demand.sr || demand.fg;
+  const bool guided = demand.Any();
   // A single base may need two motions. Required applies to NR alone. An
   // explicit flow preference can still apply to FG on the same submission.
-  const bool optional = (demand.nr && !require) || demand.fg || (demand.sr && !demand.sr_requires_flow);
+  const bool optional = (demand.nr && demand.nr_policy == Policy::ALLOW_ESTIMATED)
+      || demand.fg || (demand.sr && !demand.sr_requires_flow);
   plan.forced_flow = optional && demand.allow_estimation && demand.prefer_estimated_motion;
   plan.native_motion = motion && demand.WantsGameMotion();
   plan.reconstructed_motion = evidence.motion && evidence.motion_source == Source::RECONSTRUCTED
@@ -154,7 +186,9 @@ inline Plan Resolve(const Frame& frame, Demand demand, Evidence evidence) {
   plan.native_depth = depth && guided;
   plan.estimate_motion = demand.allow_estimation && (plan.forced_flow || (demand.sr && demand.sr_requires_flow)
       || (optional && !plan.native_motion && !plan.reconstructed_motion));
-  plan.nr_usable = demand.nr && (!require || plan.native_motion);
+  plan.nr_usable = demand.nr && SelectNr(demand.nr_policy,
+      plan.native_motion ? evidence.motion_source : Source::NONE,
+      plan.native_depth ? evidence.depth_source : Source::NONE).usable;
   plan.reliable_pair = motion && depth && evidence.jitter && evidence.exact_view && !frame.discontinuity;
   if (plan.reliable_pair) {
     plan.availability = Availability::VALID;

@@ -636,6 +636,9 @@ inline BridgeSurfaceSet* EnsureBridgeSet(const NVSDK_NGX_Handle* handle,
   const D3D11_TEXTURE2D_DESC& output = descs[key(ResourceKey::kOutput)];
   const D3D11_TEXTURE2D_DESC& motion = descs[key(ResourceKey::kMotionVectors)];
   const D3D11_TEXTURE2D_DESC& depth = descs[key(ResourceKey::kDepth)];
+  // Only a confirmed inline SR call can omit D. Its NR model binds a private
+  // plane, so this layout has no depth twin to copy, convert or transition.
+  const bool has_depth = textures[key(ResourceKey::kDepth)] != nullptr;
   const char* failure = nullptr;
   std::string identities;
   // LIFE-11: E_INVALIDARG and DXGI_ERROR_UNSUPPORTED are the runtime saying
@@ -659,6 +662,7 @@ inline BridgeSurfaceSet* EnsureBridgeSet(const NVSDK_NGX_Handle* handle,
   for (const ResourceKey copied :
        {pre ? ResourceKey::kColor : ResourceKey::kOutput,
         ResourceKey::kMotionVectors, ResourceKey::kDepth}) {
+    if (copied == ResourceKey::kDepth && !has_depth) continue;
     ID3D11Device* owner = nullptr;
     textures[key(copied)]->GetDevice(&owner);
     if (failure == nullptr
@@ -682,7 +686,7 @@ inline BridgeSurfaceSet* EnsureBridgeSet(const NVSDK_NGX_Handle* handle,
     }
     ReleaseCom(owner);
   }
-  if (failure == nullptr && (motion.SampleDesc.Count != 1 || depth.SampleDesc.Count != 1)) {
+  if (failure == nullptr && (motion.SampleDesc.Count != 1 || (has_depth && depth.SampleDesc.Count != 1))) {
     failure = "multisampled motion vectors or depth cannot be copied into a"
               " single-sample twin";
   }
@@ -802,7 +806,7 @@ inline BridgeSurfaceSet* EnsureBridgeSet(const NVSDK_NGX_Handle* handle,
                    set.depth11, &uav, &set.depth_uav))) {
       failure = "the depth conversion surfaces could not be created";
     }
-  } else if (failure == nullptr) {
+  } else if (failure == nullptr && has_depth) {
     bool made = false;
     for (UINT bind : kGuideBinds) {
       if ((made = created(CreateSharedTwin(depth, depth.Format, bind,
@@ -900,8 +904,8 @@ inline BridgeSurfaceSet* EnsureBridgeSet(const NVSDK_NGX_Handle* handle,
                  : "output " + DescribeSurface(output))
           + ", motion " + DescribeSurface(motion)
           + (set.motion_convert ? " (expanded to RGBA32_FLOAT)" : " (copied)") + ", depth "
-          + DescribeSurface(depth)
-          + (set.depth_convert ? " (converted to R32_FLOAT)" : " (copied)")
+          + (has_depth ? DescribeSurface(depth) + (set.depth_convert ? " (converted to R32_FLOAT)" : " (copied)")
+                       : "absent")
           + exposure_note
           + ", " + std::to_string((set.bytes + (1u << 20) - 1) >> 20)
           + " MiB shared, mode="
@@ -1791,9 +1795,15 @@ inline bool RunBridge(ID3D11DeviceContext* context,
     if (resources[at(ResourceKey::kMotionVectors)] == nullptr) {
       CountMotionPresence(false);
     }
+    const bool missing_depth = resources[at(ResourceKey::kDepth)] == nullptr;
+    bool allow_missing_depth = false;
+    if (missing_depth && present == nullptr) {
+      RuntimeLock lock(runtime_mutex);
+      allow_missing_depth = CreatedSrHandle(handle);
+    }
     if (resources[at(ResourceKey::kOutput)] == nullptr
         || resources[at(ResourceKey::kMotionVectors)] == nullptr
-        || resources[at(ResourceKey::kDepth)] == nullptr) {
+        || (missing_depth && !allow_missing_depth)) {
       decline(NrDeclineReason::kNgxMissingGuides,
               "the D3D11 DLSS parameter block lacks Output/Motion/Depth"
               " pointers");
@@ -1810,7 +1820,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       return;
     }
     if (textures[at(ResourceKey::kMotionVectors)] == nullptr
-        || textures[at(ResourceKey::kDepth)] == nullptr) {
+        || (!missing_depth && textures[at(ResourceKey::kDepth)] == nullptr)) {
       decline(NrDeclineReason::kBridgeFormat,
               "the motion vectors or the depth are not 2D textures");
       return;
@@ -1869,6 +1879,59 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                   : "DLSS was evaluated on a second D3D11 immediate context;"
                     " the bridge serves the first one");
       return;
+    }
+    const auto created = create_contracts.find(handle);
+    IUnknown* const device11_identity = bridge_device11_identity.load(std::memory_order_acquire);
+    using SceneSource = scene_feed::Source;
+    SceneSource motion_origin = SceneSource::GAME;
+    SceneSource depth_origin = missing_depth ? SceneSource::NONE : SceneSource::GAME;
+    if (present == nullptr) {
+      const auto* scope = sr::SourceScope::current;
+      if ((scope && scope->source == sr::Source::TEMPORAL)
+          || (created != create_contracts.end() && created->second.sr_binding.source == sr::Source::TEMPORAL)) {
+        const auto* frame = scope ? scope->temporal_dx11 : nullptr;
+        if (!frame || frame->source != sr::Source::TEMPORAL || missing_depth
+            || frame->motion.resource != resources[at(ResourceKey::kMotionVectors)]
+            || frame->depth.resource != resources[at(ResourceKey::kDepth)] || frame->output.resource != output
+            || frame->color.resource != resources[at(ResourceKey::kColor)]) {
+          decline(NrDeclineReason::kNgxMissingGuides, "the translated SR guides do not match this evaluate");
+          return;
+        }
+        motion_origin = frame->discovered_motion ? SceneSource::DISCOVERED : SceneSource::RECONSTRUCTED;
+        depth_origin = SceneSource::DISCOVERED;
+      }
+      if (!scene_feed::SelectNr(CurrentNrGuidePolicy(), motion_origin, depth_origin).usable) {
+        decline(NrDeclineReason::kNgxMissingGuides, "NR requires current game motion for this SR evaluate");
+        return;
+      }
+      if (missing_depth) {
+        // Late-hook classification can adopt unknown handles. A motion-only
+        // call must have an observed Create and the original device owner.
+        const auto source = features.find(handle);
+        if (!device_lock.OwnsSection() || !CreatedSrHandle(handle) || created == create_contracts.end()
+            || source == features.end() || !EditReuseSourceConfirmed(handle, source->second)
+            || !device11_identity || source->second.source_device11_identity.Get() != device11_identity
+            || created->second.source_device11_identity.Get() != device11_identity) {
+          decline(NrDeclineReason::kNgxMissingGuides, "missing SR depth without a confirmed D3D11 source");
+          return;
+        }
+        auto* const motion = textures[at(ResourceKey::kMotionVectors)];
+        D3D11_TEXTURE2D_DESC desc{};
+        motion->GetDesc(&desc);
+        if (motion == output || motion == textures[at(ResourceKey::kColor)]
+            || desc.ArraySize != 1 || desc.SampleDesc.Count != 1) {
+          decline(NrDeclineReason::kBridgeFormat, "the SR motion field is not a distinct single-sample 2D texture");
+          return;
+        }
+        for (const auto key : {ResourceKey::kColor, ResourceKey::kOutput, ResourceKey::kMotionVectors}) {
+          Microsoft::WRL::ComPtr<ID3D11Device> owner;
+          textures[at(key)]->GetDevice(&owner);
+          if (renodx::utils::directx::NativeIdentity(owner.Get()) != device11_identity) {
+            decline(NrDeclineReason::kBridgeFormat, "a motion-only SR input belongs to a different D3D11 device");
+            return;
+          }
+        }
+      }
     }
     independent_present_pair = present != nullptr && present->d3d11_bridge && !pre
         && !plan.mixed && plan.pass_count == 2 && plan.At(stage_plan::Stage::PRESENT).count == 2
@@ -1934,8 +1997,6 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                     " the step)");
       return;
     }
-    const auto created = create_contracts.find(handle);
-    IUnknown* const device11_identity = bridge_device11_identity.load(std::memory_order_acquire);
     bool trusted_sr = false;
     if (ordered_sr != nullptr && !pre && present == nullptr && !plan.mixed) {
       if (const auto source = features.find(handle);
@@ -1952,7 +2013,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         // that the actual copies in this evaluate belong to the immediate device.
         for (const auto key : {ResourceKey::kOutput, ResourceKey::kMotionVectors, ResourceKey::kDepth,
                                ResourceKey::kExposureTexture}) {
-          if (key == ResourceKey::kExposureTexture && set->exposure11 == nullptr) continue;
+          if ((key == ResourceKey::kExposureTexture && set->exposure11 == nullptr)
+              || (key == ResourceKey::kDepth && missing_depth)) continue;
           Microsoft::WRL::ComPtr<ID3D11Device> owner;
           textures[at(key)]->GetDevice(&owner);
           if (renodx::utils::directx::NativeIdentity(owner.Get()) != device11_identity) {
@@ -2002,12 +2064,13 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         .device11_identity = device11_identity,
         .device_generation = bridge_adaptive_device_generation.load(std::memory_order_relaxed),
         .source_generation = (created != create_contracts.end() ? created->second.source_generation : 0),
-        .shared_layout = set->layout_generation, .stage = stage_plan::Stage::UPSCALED,
+        .shared_layout = set->layout_generation, .stage = pre ? stage_plan::Stage::RENDER : stage_plan::Stage::UPSCALED,
         .sr_sequence = (trusted_sr ? ordered_sr->sequence : 0),
         .output_twin = (trusted_sr ? set->output12 : nullptr),
         .game_output = game_output,
         .game_output_generation = (set->present_source.resource == game_output ? set->present_source.resource_generation : 0),
         .look_bridge_expanded_motion = (set->motion_convert ? set->motion12 : nullptr),
+        .scene_motion = motion_origin, .scene_depth = depth_origin,
 #if defined(NR_NEXUS_DEV_CONTROL)
         .sr_marker_current = sr_output_marker.window.enabled && !pre && present == nullptr
             && sr_output_marker.api == sr::Api::DX11 && !sr_output_marker.at_present
@@ -2099,7 +2162,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                                    textures[at(ResourceKey::kExposureTexture)], 0,
                                    nullptr);
       }
-      if (copy_guides) {
+      if (copy_guides && set->depth11 != nullptr) {
         ctx->CopySubresourceRegion(set->depth_convert ? set->depth_stage : set->depth11, 0, 0, 0, 0,
                                    textures[at(ResourceKey::kDepth)], 0, nullptr);
       }
@@ -2218,8 +2281,10 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       Transition(slot.list, nr_twin, D3D12_RESOURCE_STATE_COMMON, nr_twin_state);
       Transition(slot.list, set->motion12, D3D12_RESOURCE_STATE_COMMON,
                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      Transition(slot.list, set->depth12, D3D12_RESOURCE_STATE_COMMON,
-                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      if (set->depth12 != nullptr) {
+        Transition(slot.list, set->depth12, D3D12_RESOURCE_STATE_COMMON,
+                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      }
       if (set->exposure12 != nullptr) {
         Transition(slot.list, set->exposure12, D3D12_RESOURCE_STATE_COMMON,
                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -2236,7 +2301,6 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       const bool native_current = present != nullptr && (!shared_policy_source || present->temporal_native_current);
       const bool native_motion = native_current && present->temporal_native_motion;
       const bool native_depth = native_current && present->temporal_native_depth;
-      using SceneSource = scene_feed::Source;
       const bool reconstructed = native_current && present->scene_motion == SceneSource::RECONSTRUCTED;
       const bool discovered_motion = native_motion && present->scene_motion == SceneSource::DISCOVERED;
       const bool discovered_depth = native_depth && present->scene_depth == SceneSource::DISCOVERED;
@@ -2511,8 +2575,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         auto look_source = bridge_source;
         if (pre_look_source != nullptr && pre_look_source->generation == look_source.source_generation) {
           look_source.sr_sequence = pre_look_source->sequence;
-          swap.look_bridge_source = &look_source;
         }
+        swap.look_bridge_source = &look_source;
         swapped = ProcessInlinePreSR(slot.list, handle, &view, swap, &touched);
         completed = evaluate_chain.render_complete;
         if (plan.mixed && !completed) swapped = false;
@@ -2548,6 +2612,11 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           const bool bound_plane = recorded_depth_policy == DepthPolicy::FIXED_PLANE
               && !(early_guides && early_guides->native_depth);
           BindTemporalPresentGuides(&at_present, slot.temporal_output, bound_motion, bound_depth, bound_plane);
+          at_present.scene_motion = (uses_discovered_motion ? SceneSource::DISCOVERED
+              : (uses_reconstructed ? SceneSource::RECONSTRUCTED
+                  : (bound_motion ? scene_feed::MotionSource(used_motion_source) : present->scene_motion)));
+          at_present.scene_depth = (uses_discovered_depth ? SceneSource::DISCOVERED
+              : (bound_depth ? SceneSource::PLANE : present->scene_depth));
           // Each unpadded scene field spans the full view on its own grid.
           // The other field may still use the game's SR crop and convention.
           if (uses_reconstructed || uses_discovered_motion) {
@@ -2590,11 +2659,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
 #endif
         if (present && present->nr_color_write && present->scene_motion != SceneSource::NONE) {
           auto& written = *present->nr_color_write;
-          written.scene_motion = (uses_discovered_motion ? SceneSource::DISCOVERED
-              : (uses_reconstructed ? SceneSource::RECONSTRUCTED
-                  : (bound_motion ? scene_feed::MotionSource(used_motion_source) : present->scene_motion)));
-          written.scene_depth = (uses_discovered_depth ? SceneSource::DISCOVERED
-              : (bound_depth ? SceneSource::PLANE : present->scene_depth));
+          written.scene_motion = at_present.scene_motion;
+          written.scene_depth = at_present.scene_depth;
         }
       }
       touched |= slot.temporal_output.source_sequence != 0;
@@ -2603,9 +2669,11 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       Transition(slot.list, set->motion12,
                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                  D3D12_RESOURCE_STATE_COMMON);
-      Transition(slot.list, set->depth12,
-                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                 D3D12_RESOURCE_STATE_COMMON);
+      if (set->depth12 != nullptr) {
+        Transition(slot.list, set->depth12,
+                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                   D3D12_RESOURCE_STATE_COMMON);
+      }
       if (set->exposure12 != nullptr) {
         Transition(slot.list, set->exposure12,
                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,

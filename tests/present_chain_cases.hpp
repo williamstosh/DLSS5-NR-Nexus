@@ -318,6 +318,97 @@ int Run(bool hardware, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM) {
       for (uint32_t i = 0; i < 4; ++i) { begin(); submit(); applied = tail(); finish(); }
       Check(applied, "B1 returns to a complete chain after rejection");
     };
+    if (!hardware) {
+      const auto saved_mode = native::present_guides.load();
+      const auto write = [&](ID3D12Resource* texture, uint8_t value) {
+        gpu.Transition(texture, NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COMMON);
+        gpu.Write(texture, value);
+        gpu.Transition(texture, D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE);
+      };
+      write(motion.Get(), 0x34);
+      write(depth.Get(), 0x3e);
+      const auto verify = [](const stages::Snapshot& image, DXGI_FORMAT format, uint32_t pixel) {
+        Check(image.readback && image.format == format && image.width == 8 && image.height == 8,
+            "B1 Present model receives a complete guide texture");
+        const auto bytes = image.Pixels();
+        for (size_t i = 0; i < bytes.size(); i += sizeof(pixel)) {
+          Check(std::memcmp(bytes.data() + i, &pixel, sizeof(pixel)) == 0, "B1 Present guide readback");
+        }
+      };
+      const auto check_guides = [&](bool neutral, bool game_depth) {
+        native::present_guides.store(neutral ? native::kPresentGuidesNever : native::kPresentGuidesRequired);
+        parameters.Set(NVSDK_NGX_Parameter_Depth, game_depth ? depth.Get() : nullptr);
+        {
+          // The fixture's successful SR stand-in writes Output in begin().
+          // Use the same device identity as the successful native SR wrapper.
+          const native::SuccessfulSrCoreScope successful(gpu.list.Get(), handle);
+          begin();
+        }
+        const auto serial = stream.mixed_capture;
+        const auto* capture = std::ranges::find(native::present_guide_sets, serial, &native::PresentGuideSet::serial);
+        Check(serial && capture != std::end(native::present_guide_sets) && capture->marker
+                  && capture->mixed_predecessor && capture->source_handle == handle
+                  && capture->captured_at == stream.mixed_source_tick
+                  && stream.mixed_recording == submission::RecordingIdentity(gpu.list.Get())
+                  && stages::evaluations.size() == 1,
+            "B1 records the current predecessor identity even without game guides");
+        Check((capture->motion != nullptr) == !neutral && (capture->depth != nullptr) == (!neutral && game_depth)
+                  && (capture->native_motion_source != 0) == !neutral
+                  && (capture->native_depth_source != 0) == (!neutral && game_depth),
+            "B1 captures only the current game fields selected by the tail");
+        auto* const captured_motion = capture->motion;
+        auto* const captured_depth = capture->depth;
+        submit();
+        stages::Snapshot vectors, z;
+        auto saved_observer = std::move(model_parameter_observer);
+        model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* block) {
+          auto* mv = native::GetD3D12Resource(block, "DLSSNR.MVec");
+          auto* d = native::GetD3D12Resource(block, "DLSSNR.Depth");
+          if (mv && mv == (neutral ? stream.fixed_guides.motion : captured_motion)) {
+            vectors = stages::Capture(gpu, mv, NATIVE_INPUT_STATE);
+          }
+          if (d && d == (neutral || !game_depth ? stream.fixed_guides.depth : captured_depth)) {
+            z = stages::Capture(gpu, d, NATIVE_INPUT_STATE);
+          }
+        };
+        const auto previous = native::present_ring.submitted;
+        const auto real_before = native::present_guides_real.load();
+        const auto neutral_before = native::present_guides_neutral.load();
+        const bool applied = tail();
+        model_parameter_observer = std::move(saved_observer);
+        finish();
+        if (!applied || stream.consumed_serial != serial || stages::evaluations.size() != 2) {
+          std::cerr << "B1 guide selection neutral=" << neutral << " have_depth=" << game_depth
+                    << " status=" << native::mixed_present_status << " evaluated=" << stages::evaluations.size()
+                    << " submitted=" << native::present_ring.submitted - previous
+                    << " serial_match=" << (stream.consumed_serial == serial) << '\n';
+        }
+        Check(applied && native::present_ring.submitted == previous + 1 && stream.consumed_serial == serial
+                  && !stream.mixed_capture && stream.mixed_consumed_source == handle
+                  && stream.mixed_consumed_generation == stream.mixed_source_generation
+                  && stages::evaluations.size() == 2,
+            "B1 Present consumes exactly the submitted source once");
+        Check(native::present_guides_real.load() == real_before + !neutral
+                  && native::present_guides_neutral.load() == neutral_before + neutral,
+            "B1 counts the actual Present fields independently of the submission marker");
+        verify(vectors, DXGI_FORMAT_R16G16_FLOAT, neutral ? 0u : 0x34343434u);
+        verify(z, DXGI_FORMAT_R32_FLOAT, neutral ? 0u : game_depth ? 0x3e3e3e3eu : 0x3f000000u);
+      };
+      check_guides(true, true);
+      begin();
+      Check(stream.mixed_capture != 0, "B1 neutral produces a marker before queue submission");
+      rejected("source_not_submitted");
+      submit();
+      recover();
+      check_guides(false, false);
+      check_guides(true, false);
+      check_guides(false, true);
+      Check(stages::evaluations.back().reset == 1, "B1 restoring game motion resets the Present model");
+      write(motion.Get(), 0);
+      write(depth.Get(), 0);
+      native::present_guides.store(saved_mode);
+      std::cout << "PASS B1 neutral marker, unsubmitted rejection, missing-depth plane and native restoration\n";
+    }
     begin(true, true);
     submit();
     Check(tail(), "B1 actual full-mip native CopyTextureRegion handoff");

@@ -145,48 +145,6 @@ struct Signals {
   Signal depth;
 };
 
-struct Demand {
-  Policy nr_policy = Policy::ALLOW_ESTIMATED;
-  bool nr = false;
-  bool fg = false;
-  bool fg_motion = true;
-  bool fg_depth = true;
-};
-
-struct Selection {
-  Origin motion = Origin::NEUTRAL;
-  Origin depth = Origin::NEUTRAL;
-  bool usable = true;
-};
-
-inline Selection Select(const Frame& frame, const Signals& native, const Signals& estimated, Policy policy) {
-  Selection selection;
-  if (policy == Policy::NEUTRAL_ONLY) return selection;
-  const auto choose = [&](const Signal& actual, const Signal& inferred) {
-    if (actual.origin == Origin::NATIVE && Current(actual, frame)) return Origin::NATIVE;
-    if (policy == Policy::ALLOW_ESTIMATED && inferred.origin == Origin::ESTIMATED && Current(inferred, frame)) {
-      return Origin::ESTIMATED;
-    }
-    return Origin::NEUTRAL;
-  };
-  selection.motion = choose(native.motion, estimated.motion);
-  selection.depth = choose(native.depth, estimated.depth);
-  selection.usable = policy != Policy::REQUIRE_NATIVE
-                     || (selection.motion == Origin::NATIVE && selection.depth == Origin::NATIVE);
-  return selection;
-}
-
-inline Selection Missing(const Frame& frame, const Signals& native, const Demand& demand) {
-  const bool optional_nr = demand.nr && demand.nr_policy == Policy::ALLOW_ESTIMATED;
-  return {.motion = ((optional_nr || (demand.fg && demand.fg_motion)) && !(native.motion.origin == Origin::NATIVE && Current(native.motion, frame))
-                         ? Origin::ESTIMATED
-                         : Origin::UNKNOWN),
-          .depth = ((optional_nr || (demand.fg && demand.fg_depth)) && !(native.depth.origin == Origin::NATIVE && Current(native.depth, frame))
-                        ? Origin::ESTIMATED
-                        : Origin::UNKNOWN),
-          .usable = optional_nr || demand.fg};
-}
-
 struct Motion {
   float x = 0.f, y = 0.f;
 };

@@ -237,7 +237,6 @@ inline uint32_t RecordNativePresentGuides(
     const FeatureState& feature, uint32_t create_flags, const NrGroupReceipt* prefix = nullptr,
     uint64_t mixed_configuration = 0, bool mixed_source_success = true) {
   using namespace reshade::api;
-  const auto policy = present_guides.load(std::memory_order_relaxed);
   const bool fg = VulkanFgGuidesRequested();
   const bool mixed_observation = mixed_configuration != 0
       && mixed_configuration == configuration_generation.load(std::memory_order_relaxed);
@@ -249,11 +248,14 @@ inline uint32_t RecordNativePresentGuides(
       && prefix->source_generation != 0 && prefix->source_generation == feature.source_generation
       && prefix->source_sequence != 0 && prefix->source_sequence == feature.sr_sequence
       && prefix->completed_passes != 0;
-  const bool nr = enabled.load(std::memory_order_relaxed)
-      && (hook_point.load(std::memory_order_relaxed) == kHookPresent || mixed_prefix)
-      && policy != kPresentGuidesNever && temporal_vulkan_present_ready.load(std::memory_order_relaxed);
   const bool dlaa = EffectiveNativeDlaaEnabled();
-  if (!fg && !nr && !dlaa && !mixed_observation) return 0;
+  const scene_feed::Demand demand{
+      .nr = enabled.load(std::memory_order_relaxed) && temporal_vulkan_present_ready.load(std::memory_order_relaxed)
+          && (hook_point.load(std::memory_order_relaxed) == kHookPresent || mixed_prefix),
+      .nr_policy = CurrentNrGuidePolicy(), .sr = dlaa, .fg = fg, .allow_estimation = TemporalGuideEstimationEnabled(),
+      .prefer_estimated_motion = PreferEstimatedMotion(), .sr_requires_flow = true};
+  const bool nr = demand.NeedsNrData();
+  if (!demand.Any() && !mixed_observation) return 0;
 
   auto* block = const_cast<NVSDK_NGX_Parameter*>(parameters);
   const auto get_resource = [&](const char* name) -> const NVSDK_NGX_ImageViewInfo_VK* {
@@ -409,9 +411,8 @@ inline uint32_t RecordNativePresentGuides(
   }
   // Present DLAA consumes estimated motion, but can reuse the game's depth.
   // A required native NR binding takes priority on the shared NR/FG path.
-  const bool capture_motion = (nr || fg) && ((nr && policy == kPresentGuidesRequired) || !PreferEstimatedMotion());
-  const auto motion = (capture_motion ? get_resource(NVSDK_NGX_Parameter_MotionVectors) : nullptr);
-  const auto depth = get_resource(NVSDK_NGX_Parameter_Depth);
+  const auto motion = (demand.WantsGameMotion() ? get_resource(NVSDK_NGX_Parameter_MotionVectors) : nullptr);
+  const auto depth = (demand.Any() ? get_resource(NVSDK_NGX_Parameter_Depth) : nullptr);
   if (!mixed_observation && motion == nullptr && depth == nullptr) return 0;
 
   auto reuse = std::ranges::find_if(slot->native_guides, [&](const auto& record) {
@@ -452,7 +453,7 @@ inline uint32_t RecordNativePresentGuides(
     if (mixed_prefix) ++dev_mixed_association.completed_prefixes;
   }
 #endif
-  if (!mixed_source_success || (!fg && !nr && !dlaa)) return 0;
+  if (!mixed_source_success || !demand.Any()) return 0;
   const auto snapshot = [&](const NVSDK_NGX_ImageViewInfo_VK* input, uint32_t index, uint32_t x, uint32_t y,
                              uint32_t width, uint32_t height) {
     if (input == nullptr || width == 0 || height == 0 || x > input->Width || width > input->Width - x

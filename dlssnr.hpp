@@ -191,6 +191,7 @@
 #include "temporal/native_dlaa_present_vulkan.hpp"
 #include "temporal_guides.hpp"
 #include "scene_feed.hpp"
+#include "temporal/nr_inline_dx12.hpp"
 #include "temporal/opti_ffx.hpp"
 #include "temporal/media_mf.hpp"
 #include "temporal_media_commands.hpp"
@@ -475,6 +476,7 @@ struct NrFeatureSlot {
   bool spatial_model = false;
   bool jitter_bound = false;
   std::optional<DepthReadLayout> depth_read_layout;
+  scene_feed::NrInputs last_scene;
   uint8_t nr_hdr_mode = 0;  // hdr_mode the NR feature was created with
   uint32_t nr_create_flags = 0;  // effective flags sent when this handle was created
   uint32_t nr_preset = 0;  // Resolved creation request, not a runtime confirmation.
@@ -1118,6 +1120,7 @@ struct FinalResources {
   uint32_t adaptive_slot = 0;
   std::shared_ptr<uint8_t> adaptive_recording_token;
   std::unique_ptr<foveated_nr::GuideWorkset> spatial_guides;
+  std::unique_ptr<scene_feed::FixedNrGuidesDx12> inline_guides;
   // Optional second-pass working surfaces. Full-stage images are held by COM
   // references; this owned child has its own immutable descriptor heap.
   FinalResources* resolution_tail = nullptr;
@@ -1311,6 +1314,8 @@ struct BridgeAdaptiveSource {
   uintptr_t game_output = 0;
   uint64_t game_output_generation = 0;
   const ID3D12Resource* look_bridge_expanded_motion = nullptr;
+  scene_feed::Source scene_motion = scene_feed::Source::GAME;
+  scene_feed::Source scene_depth = scene_feed::Source::GAME;
 #if defined(NR_NEXUS_DEV_CONTROL)
   bool sr_marker_current = false;
 #endif
@@ -1359,6 +1364,7 @@ struct EvaluationContract {
   uint32_t diagnostic_model_ui = 0;
   std::optional<bool> synthetic_depth_inverted;
   bool spatial_motion_in_model_pixels = false;
+  scene_feed::NrInputs scene;
 
   uint32_t DepthWidth() const { return (depth_width != 0 ? depth_width : input_width); }
   uint32_t DepthHeight() const { return (depth_height != 0 ? depth_height : input_height); }
@@ -3187,6 +3193,10 @@ inline std::atomic<present_hdr_pedestal::Reason> present_hdr_pedestal_reason = p
 inline std::atomic_bool debug_bypass_host_look = false;
 inline std::atomic_uint32_t present_model_ui = 0;
 inline std::atomic_uint32_t debug_guide_mode = 0;
+inline temporal_guides::Policy CurrentNrGuidePolicy() {
+  return scene_feed::NrPolicy(diagnostics::GuideMode(debug_guide_mode.load(std::memory_order_relaxed),
+                                                    present_guides.load(std::memory_order_relaxed)));
+}
 // The Present hook point as the evaluate hooks and the reporting sites ask
 // for it: selected AND in a session it serves.  A Direct3D 11 session is
 // served on the native route only (present_path.hpp RunPresentPath, through
@@ -3772,6 +3782,11 @@ inline stage_plan::Plan RequestedStagePlan(bool ray_reconstruction, capability::
 }
 inline stage_plan::Plan RequestedStagePlan() {
   return RequestedStagePlan(stage_source_rr.load(std::memory_order_relaxed));
+}
+inline bool NeedsPresentNrGroup() {
+  if (!enabled.load(std::memory_order_relaxed)) return false;
+  const auto plan = RequestedStagePlan();
+  return plan.valid && (plan.At(stage_plan::Stage::PRESENT).count != 0 || PresentHookServes());
 }
 inline std::atomic<float> pass_intensity[kMaxNrPasses - 1] = {
     defaults::kPassStrength, defaults::kPassStrength, defaults::kPassStrength};
@@ -7170,6 +7185,7 @@ inline const std::vector<const void*>& CollectWorksetGpuObjects(const FinalResou
       if (look_object != nullptr) objects.push_back(look_object);
     }
     if (res.spatial_guides != nullptr) objects.push_back(res.spatial_guides.get());
+    if (res.inline_guides != nullptr) objects.push_back(res.inline_guides.get());
     if (res.proxy != nullptr) objects.push_back(res.proxy);
     if (res.nr_output != nullptr) objects.push_back(res.nr_output);
     if (res.control_mask != nullptr) objects.push_back(res.control_mask);
@@ -11295,6 +11311,12 @@ inline void SetEvaluationParameters(
     NVSDK_NGX_Parameter_SetF(parameters, "DLSSNR.JitterOffsetY", (frame.has_jitter ? frame.jitter_y : 0.f));
     slot.jitter_bound = frame.has_jitter;
   }
+  if (slot.last_scene.usable && frame.scene.usable
+      && (slot.last_scene.motion != frame.scene.motion || slot.last_scene.depth != frame.scene.depth)) {
+    slot.pending_reset = true;
+    slot.pending_reset_reasons |= kResetSourceChange;
+  }
+  slot.last_scene = frame.scene;
   auto depth_inverted = frame.synthetic_depth_inverted;
   if (track_depth_layout) {
     if (!depth_inverted.has_value()) {
@@ -13131,7 +13153,8 @@ inline void DescribeLookSource(
   } else {
     const uint64_t source_generation = (bridge != nullptr ? bridge->source_generation : owner->source_generation);
     const uint64_t sequence = (bridge != nullptr ? bridge->sr_sequence : owner->sr_sequence);
-    if (source_generation == 0 || sequence == 0 || frame.motion == nullptr) return;
+    if (source_generation == 0 || sequence == 0 || frame.motion == nullptr
+        || (frame.scene.usable && !scene_feed::Native(frame.scene.motion))) return;
     source.output = output ? output : output_framerate::OutputIdentity{
         .swapchain = reinterpret_cast<uintptr_t>(handle), .device = reinterpret_cast<uintptr_t>(device),
         .generation = source_generation};
@@ -14166,6 +14189,7 @@ struct NrEvaluationDiagnostic {
   bool api_returned = false;
   bool reset_sent = false;
   uint32_t reset_reasons = 0;
+  scene_feed::NrInputs scene;
 };
 struct LocalResetDiagnostic {
   uint64_t sequence = 0;
@@ -14413,6 +14437,7 @@ inline void ObserveNrEvaluation(stage_plan::Stage stage, const NVSDK_NGX_Handle*
     observed.source_feature = present->diagnostic_source_feature;
   }
   if (api_returned && NVSDK_NGX_SUCCEED(result)) {
+    observed.scene = slot.last_scene;
     stats.pass_resolutions[pass].model_recorded = true;
     ++stats.accepted;
     stats.reset_accepted += slot.model_reset;
@@ -14421,6 +14446,7 @@ inline void ObserveNrEvaluation(stage_plan::Stage stage, const NVSDK_NGX_Handle*
   const bool changed = previous.sequence == 0 || previous.source_generation != observed.source_generation
       || previous.source_feature != observed.source_feature || previous.result != observed.result
       || previous.api_returned != observed.api_returned
+      || previous.scene.motion != observed.scene.motion || previous.scene.depth != observed.scene.depth
       || previous.reset_reasons != observed.reset_reasons || previous.requested != observed.requested
       || previous.plan_reason != observed.plan_reason;
   stats.diagnostic_log_pending |= changed;
@@ -14432,6 +14458,7 @@ inline void ObserveNrEvaluation(stage_plan::Stage stage, const NVSDK_NGX_Handle*
                 << (observed.source_generation != 0 ? std::to_string(observed.source_generation) : "Unverified")
                 << " type=" << (observed.source_feature == NVSDK_NGX_Feature_Reserved_Unknown ? "Unknown" : SourceFeatureName(observed.source_feature))
                 << " actual=" << stage_plan::Name(stage) << " pass=" << pass + 1
+                << " nr_mv=" << scene_feed::Name(observed.scene.motion) << " nr_depth=" << scene_feed::Name(observed.scene.depth)
                 << " requested=" << stage_plan::Name(observed.requested)
                 << " planned=" << stage_plan::Name(observed.planned)
                 << " reset_sent=" << observed.reset_sent << " reset_reason=" << HistoryResetReasonsText(observed.reset_reasons)
@@ -17010,6 +17037,78 @@ inline bool EditReuseSourceConfirmed(const NVSDK_NGX_Handle* handle, const Featu
       && created->second.source_generation == feature.source_generation;
 }
 
+// A missing depth field is recoverable only for an SR we actually created.
+// Do not weaken the general NGX feature recognizer for unrelated evaluations.
+inline bool CanFillInlineDepth(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
+                               const NVSDK_NGX_Parameter* parameters, const BridgeAdaptiveSource* bridge) {
+  auto* const color = GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Color);
+  auto* const output = GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Output);
+  auto* const motion = GetD3D12Resource(parameters, NVSDK_NGX_Parameter_MotionVectors);
+  if (GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Depth) != nullptr
+      || !color || !output || !motion || motion == color || motion == output) return false;
+  const auto registered = created_feature_ids.find(handle);
+  const auto source = features.find(handle);
+  if (registered == created_feature_ids.end() || source == features.end()
+      || (registered->second != kFeatureDlss && registered->second != kFeatureDlssd)
+      || registered->second != source->second.source_feature
+      || !EditReuseSourceConfirmed(handle, source->second)) return false;
+  const auto& created = create_contracts.at(handle);
+  Microsoft::WRL::ComPtr<ID3D12Device> device;
+  if (list == nullptr || FAILED(list->GetDevice(IID_PPV_ARGS(&device))) || !device) return false;
+  const auto list_identity = renodx::utils::directx::NativeIdentity(device.Get());
+  if (!list_identity) return false;
+  for (auto* texture : {color, output, motion}) {
+    Microsoft::WRL::ComPtr<ID3D12Device> owner;
+    if (FAILED(texture->GetDevice(IID_PPV_ARGS(&owner))) || !owner
+        || renodx::utils::directx::NativeIdentity(owner.Get()) != list_identity) return false;
+  }
+  if (bridge != nullptr) {
+    return bridge->api == capability::Api::DX11 && bridge->backend == capability::Backend::DX11_BRIDGE
+        && bridge->scene_depth == scene_feed::Source::NONE && bridge->list == list && bridge->device == device.Get()
+        && bridge->handle == handle && bridge->source_generation == created.source_generation
+        && bridge->device11_identity != nullptr && bridge->device11_identity == created.source_device11_identity.Get();
+  }
+  return created.source_device12_identity.Get() == list_identity;
+}
+
+inline scene_feed::NrInputs InlineNrInputs(const BridgeAdaptiveSource* bridge, bool has_depth) {
+  using scene_feed::Source;
+  const auto motion = bridge != nullptr ? bridge->scene_motion : Source::GAME;
+  const auto depth = !has_depth ? Source::NONE : bridge != nullptr ? bridge->scene_depth : Source::GAME;
+  return scene_feed::SelectNr(CurrentNrGuidePolicy(), motion, depth, PreferEstimatedMotion());
+}
+
+inline bool EnsureInlineGuides(ID3D12Device* device, FinalResources& resources, const scene_feed::NrInputs& inputs) {
+  if (!scene_feed::FixedNrGuidesDx12::Needed(inputs)) return true;
+  if (!resources.inline_guides) resources.inline_guides = std::make_unique<scene_feed::FixedNrGuidesDx12>();
+  return resources.inline_guides->Ensure(device, resources.width, resources.height, inputs);
+}
+
+inline void BindInlineGuides(const FinalResources& resources, const scene_feed::NrInputs& inputs,
+                             EvaluationContract& frame, D3D12_RESOURCE_DESC& motion, D3D12_RESOURCE_DESC& depth,
+                             MotionWindow& window) {
+  using scene_feed::Source;
+  frame.scene = inputs;
+  if (inputs.motion == Source::NEUTRAL) {
+    frame.motion = resources.inline_guides->motion.Get();
+    motion = frame.motion->GetDesc();
+    window = {.width = resources.width, .height = resources.height};
+    frame.motion_x = frame.motion_y = 0;
+    frame.motion_width = resources.width;
+    frame.motion_height = resources.height;
+    frame.motion_scale_x = frame.motion_scale_y = 1.f;
+    frame.create_flags &= ~NVSDK_NGX_DLSS_Feature_Flags_MVJittered;
+    frame.spatial_motion_in_model_pixels = true;
+  }
+  if (inputs.depth == Source::NEUTRAL || inputs.depth == Source::PLANE) {
+    frame.depth = resources.inline_guides->depth.Get();
+    depth = frame.depth->GetDesc();
+    frame.depth_x = frame.depth_y = 0;
+    frame.depth_width = resources.width;
+    frame.depth_height = resources.height;
+  }
+}
+
 inline EditReuseMonitorFrame ObserveEditReuseMonitorFrame(
     const FeatureState& source, const void* device_identity, stage_plan::Stage stage, uint32_t width, uint32_t height) {
   return {.stage = stage, .configuration = configuration_generation.load(), .reset_epoch = history_reset_epoch.load(),
@@ -17568,7 +17667,8 @@ inline bool RecordInline(
   // The path's name in the failure and success lines, the frame contract and
   // the capture meta (log_verdict.py reads the first two).
   const char* const path_name = present != nullptr ? "present" : "inline";
-  if (!IsDlssEvaluation(game_parameters)) {
+  if (!IsDlssEvaluation(game_parameters)
+      && (present != nullptr || !CanFillInlineDepth(command_list, handle, game_parameters, bridge_source))) {
     if (!logged_native_decline.exchange(true)) {
       LogNonDlssEvaluation(game_parameters);
     }
@@ -17582,7 +17682,7 @@ inline bool RecordInline(
   auto* depth = GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_Depth);
   auto* exposure =
       GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_ExposureTexture);
-  if (output == nullptr || motion == nullptr || depth == nullptr) {
+  if (output == nullptr || motion == nullptr) {
     CountNrDecline(NrDeclineReason::kNgxMissingGuides);
     streamline_escalation_deficits.fetch_add(1, std::memory_order_relaxed);
     if (!logged_ngx_missing_guides.exchange(true)) {
@@ -17594,6 +17694,15 @@ inline bool RecordInline(
     return false;
   }
 
+  // Present carries already selected fields from the output owner.
+  const auto inline_inputs = present == nullptr ? InlineNrInputs(bridge_source, depth != nullptr)
+                                                : scene_feed::NrInputs{true};
+  if (!inline_inputs.usable) {
+    CountNrDecline(NrDeclineReason::kNgxMissingGuides);
+    return false;
+  }
+  const bool fixed_inputs = scene_feed::FixedNrGuidesDx12::Needed(inline_inputs);
+
   // Multi-pass: a different pass from the same source family may chain into
   // the same output in one present; mirrored duplicates and NGX/SL mirror
   // pairs are declined (see OutputPassAllowed).  The pass is recorded on
@@ -17601,8 +17710,8 @@ inline bool RecordInline(
   if (preparing_adaptive_frame == nullptr && !prepare_models_only && !AdmitOutputPass(output, handle)) return false;
 
   const D3D12_RESOURCE_DESC output_desc = output->GetDesc();
-  const D3D12_RESOURCE_DESC motion_desc = motion->GetDesc();
-  const D3D12_RESOURCE_DESC depth_desc = depth->GetDesc();
+  auto motion_desc = motion->GetDesc();
+  auto depth_desc = depth != nullptr ? depth->GetDesc() : output_desc;
   if (output_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
       || output_desc.DepthOrArraySize != 1
       || output_desc.SampleDesc.Count != 1) {
@@ -17914,7 +18023,8 @@ inline bool RecordInline(
           && hdr_mode == 2 && spatial_v6))
       && requested_stack == 1 && !present->warm_neutral_guides
       && !present->temporal_motion_bound && !present->temporal_depth_bound;
-  const bool spatial_inline = present == nullptr && execution_stage == stage_plan::Stage::UPSCALED
+  const bool spatial_inline = present == nullptr && scene_feed::Native(inline_inputs.motion)
+      && scene_feed::Native(inline_inputs.depth) && execution_stage == stage_plan::Stage::UPSCALED
       && (bridge_source == nullptr || current_sr_color) && (hdr_mode == 0 || spatial_v6)
       && (requested_stack == 1 || (requested_stack == 2 && hdr_mode == 0));
   const auto spatial_frame = (spatial_present ? present->spatial_frame : present_frame_policy::Frame{
@@ -18016,7 +18126,7 @@ inline bool RecordInline(
   const bool bridge_adaptive = bridge_source != nullptr
       && BridgeAdaptiveEligible(*bridge_source, command_list, device, handle, plan, &bridge_adaptive_output);
   auto adaptive_output_owner = (present != nullptr ? present->adaptive_output : bridge_adaptive_output);
-  const bool edit_reuse_requested = edit_reuse_enabled.load(std::memory_order_relaxed);
+  const bool edit_reuse_requested = !fixed_inputs && edit_reuse_enabled.load(std::memory_order_relaxed);
   if (!adaptive_output_owner && present == nullptr
       && (edit_reuse_requested || nr_adaptive_enabled.load() || feature.adaptive_session != nullptr)) {
     const output_framerate::SourceIdentity source{
@@ -18133,9 +18243,11 @@ inline bool RecordInline(
     device->Release();
     return false;
   }
-  const bool control_mask_guides_have_provenance = present == nullptr || present->guide_serial != 0;
-  const bool control_mask_motion_has_provenance = control_mask_guides_have_provenance
-      || (present != nullptr && present->temporal_motion_bound);
+  const bool control_mask_guides_have_provenance = present == nullptr ? scene_feed::Native(inline_inputs.depth)
+      : present->guide_serial != 0 && (present->scene_depth == scene_feed::Source::NONE || scene_feed::Native(present->scene_depth));
+  const bool control_mask_motion_has_provenance = present == nullptr ? scene_feed::Native(inline_inputs.motion)
+      : present->temporal_motion_bound || (present->guide_serial != 0
+          && (present->scene_motion == scene_feed::Source::NONE || scene_feed::Native(present->scene_motion)));
   const bool mask_uses_estimated_depth = present != nullptr && depth != nullptr
       && present->control_mask_present_estimated_depth.value_or(nullptr) == depth;
   const bool control_mask_depth_has_provenance = mask_uses_estimated_depth || (control_mask_guides_have_provenance
@@ -18804,7 +18916,7 @@ inline bool RecordInline(
   } else if (workset != nullptr && workset->resolution_tail != nullptr) {
     RetireSecondResolutionResources(workset);
   }
-  const bool setup_ok = workset != nullptr && (!independent_pair
+  const bool setup_ok = workset != nullptr && EnsureInlineGuides(device, *workset, inline_inputs) && (!independent_pair
       || (pass_widths[1] == nr_input_width && pass_heights[1] == nr_input_height) || second_workset != nullptr);
   if (setup_ok && present_snapshot.has_value()) {
     auto& snapshot = *present_snapshot;
@@ -19069,6 +19181,7 @@ inline bool RecordInline(
   const bool timers_active = BeginChainTimers(
       command_list, device, present != nullptr ? "present" : "after", width, height, group);
   if (timers_active) BindComparisonContext(feature, current, hdr_mode, width, height, output_format, plan, present);
+  if (fixed_inputs) res.inline_guides->Record(command_list, inline_inputs);
   // The first group owns the sampling cadence. Capture execution geometry
   // across the filter, never a timestamp interval spanning the filter.
   auto* video_completion = (present != nullptr && !adaptive.preparing ? present->video_completion : nullptr);
@@ -19230,7 +19343,7 @@ inline bool RecordInline(
     }
   }
   // The display grid of the after path is the DLSS output rect.
-  const MotionWindow motion_window = (temporal_motion_bound
+  auto motion_window = (temporal_motion_bound
       ? MotionWindow{.width = static_cast<uint32_t>(motion_desc.Width), .height = motion_desc.Height}
       : (spatial_source_motion ? *spatial_source_motion
       : ResolveMotionWindow(frame.create_flags, frame.motion_x, frame.motion_y, frame.input_width,
@@ -19254,6 +19367,11 @@ inline bool RecordInline(
   frame.exposure_scale =
       current.exposure.scale > 0.f ? current.exposure.scale : 1.f;
   frame.feed = FrameFeed(&feature, current, res, exposure, frame_feed_mode);
+  if (present != nullptr) {
+    frame.scene = {present->scene_motion != scene_feed::Source::NONE, present->scene_motion, present->scene_depth};
+  } else {
+    BindInlineGuides(res, inline_inputs, frame, motion_desc, depth_desc, motion_window);
+  }
   const auto* carrier = bridge::IsCarrierProcess() ? present : nullptr;
   ReportGuideContract(
       &feature, carrier ? "present" : "after", frame, motion_window, scale_source, motion_desc, &output_rect,
@@ -21608,7 +21726,8 @@ inline bool RecordInlinePreSR(
   auto* color = GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_Color);
   auto* motion = GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_MotionVectors);
   if (color != nullptr) CountMotionPresence(motion != nullptr);
-  if (!IsDlssEvaluation(game_parameters)) {
+  if (!IsDlssEvaluation(game_parameters)
+      && !CanFillInlineDepth(command_list, handle, game_parameters, swap.look_bridge_source)) {
     CountNrDecline(NrDeclineReason::kNgxMissingGuides);
     return false;
   }
@@ -21616,10 +21735,17 @@ inline bool RecordInlinePreSR(
   auto* depth = GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_Depth);
   auto* exposure =
       GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_ExposureTexture);
-  if (color == nullptr || motion == nullptr || depth == nullptr) {
+  if (color == nullptr || motion == nullptr) {
     CountNrDecline(NrDeclineReason::kNgxMissingGuides);
     return false;
   }
+
+  const auto inline_inputs = InlineNrInputs(swap.look_bridge_source, depth != nullptr);
+  if (!inline_inputs.usable) {
+    CountNrDecline(NrDeclineReason::kNgxMissingGuides);
+    return false;
+  }
+  const bool fixed_inputs = scene_feed::FixedNrGuidesDx12::Needed(inline_inputs);
 
   // One NR pass per color surface per present per source handle
   // (mirrors the after path's admission; pre-SR never mixes with the
@@ -21627,8 +21753,8 @@ inline bool RecordInlinePreSR(
   if (preparing_adaptive_frame == nullptr && !AdmitOutputPass(color, handle, admission_stage)) return false;
 
   const D3D12_RESOURCE_DESC color_desc = color->GetDesc();
-  const D3D12_RESOURCE_DESC motion_desc = motion->GetDesc();
-  const D3D12_RESOURCE_DESC depth_desc = depth->GetDesc();
+  auto motion_desc = motion->GetDesc();
+  auto depth_desc = depth != nullptr ? depth->GetDesc() : color_desc;
   if (color_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
       || color_desc.MipLevels != 1
       || color_desc.DepthOrArraySize != 1
@@ -21772,7 +21898,7 @@ inline bool RecordInlinePreSR(
     current.depth_x = feature.depth_x;
     current.depth_y = feature.depth_y;
   }
-  const bool edit_reuse_requested = edit_reuse_enabled.load(std::memory_order_relaxed);
+  const bool edit_reuse_requested = !fixed_inputs && edit_reuse_enabled.load(std::memory_order_relaxed);
   const bool valid_edit_motion_scale = edit_reuse_requested
       && (!current.has_motion_scale_x || (std::isfinite(current.motion_scale_x) && current.motion_scale_x != 0.f))
       && (!current.has_motion_scale_y || (std::isfinite(current.motion_scale_y) && current.motion_scale_y != 0.f));
@@ -21839,7 +21965,7 @@ inline bool RecordInlinePreSR(
       && control_mask_route_eligible;
   // Use the same MV window the NR model will consume. Display-sized or
   // inferred motion cannot be reprojected as if it were on the Color grid.
-  const MotionWindow motion_window = ResolveMotionWindow(feature.create_flags, current.motion_x, current.motion_y,
+  auto motion_window = ResolveMotionWindow(feature.create_flags, current.motion_x, current.motion_y,
       width, height,
       (current.declared_output_width != 0 ? current.declared_output_width : feature.declared_output_width),
       (current.declared_output_height != 0 ? current.declared_output_height : feature.declared_output_height),
@@ -22320,7 +22446,8 @@ inline bool RecordInlinePreSR(
   } else if (workset != nullptr && workset->resolution_tail != nullptr) {
     RetireSecondResolutionResources(workset);
   }
-  if (workset == nullptr || (split_working_sizes && second_workset == nullptr)) {
+  if (workset == nullptr || (split_working_sizes && second_workset == nullptr)
+      || !EnsureInlineGuides(device, *workset, inline_inputs)) {
     std::ostringstream message;
     message << "NR setup failed path=pre-SR"
             << " reason=" << (workset_rejection != nullptr ? workset_rejection
@@ -22434,6 +22561,7 @@ inline bool RecordInlinePreSR(
   frame.exposure_scale =
       current.exposure.scale > 0.f ? current.exposure.scale : 1.f;
   frame.feed = feed;
+  BindInlineGuides(res, inline_inputs, frame, motion_desc, depth_desc, motion_window);
   ReportGuideContract(
       &feature, "preSR", frame, motion_window, scale_source, motion_desc, nullptr, 0, 0);
   DescribeLookSource(&look_chain, &feature, device, handle, frame, stage_plan::Stage::RENDER, nullptr, swap.look_bridge_source,
@@ -22464,6 +22592,7 @@ inline bool RecordInlinePreSR(
   // and SDR.
   const bool timers_active = BeginChainTimers(command_list, device, "preSR", width, height, group);
   if (timers_active) BindComparisonContext(feature, current, hdr_mode, width, height, color_desc.Format, plan);
+  if (fixed_inputs) res.inline_guides->Record(command_list, inline_inputs);
 #if defined(NR_NEXUS_DEV_CONTROL)
   namespace sr_benchmark = control_mask_capture::benchmark;
   if (tracked_sr_call && !adaptive.preparing && !plan.mixed && sr_benchmark::current_scope != nullptr
@@ -22915,7 +23044,8 @@ inline bool RecordInlinePreSR(
       if (pass_control_mask_eligible) {
         pass_control_mask_eligible = DispatchControlMask(
             device, command_list, res, frame.depth, depth_desc, frame,
-            nr_input_width, nr_input_height, mask_parameters, true, true,
+            nr_input_width, nr_input_height, mask_parameters,
+            scene_feed::Native(inline_inputs.depth), scene_feed::Native(inline_inputs.motion),
             adaptive.enabled ? adaptive.upper[group.begin + pass].width : 0u,
             adaptive.enabled ? adaptive.upper[group.begin + pass].height : 0u, nullptr,
             (measure_mask_settings || look_chain.gpu_ordered) ? &mask_measurement_identity : nullptr);
@@ -33099,7 +33229,8 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
                      + d3d11_bytes(set.motion11) + d3d11_bytes(set.depth11);
   }
   for (const auto& [_, stream] : present_streams) {
-    present_bytes += d3d12_bytes(stream.neutral_motion) + d3d12_bytes(stream.neutral_depth)
+    present_bytes += d3d12_bytes(stream.fixed_guides.motion) + d3d12_bytes(stream.fixed_guides.depth)
+                     + d3d12_bytes(stream.warm_neutral_guides.motion) + d3d12_bytes(stream.warm_neutral_guides.depth)
                      + d3d11_bytes(stream.neutral_motion11)
                      + d3d11_bytes(stream.neutral_depth11);
   }
@@ -33381,6 +33512,7 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
            << " lifetime=" << (observed.source_generation == 0 ? "Unverified" : (observed.source_released ? "released" : "observed"))
            << " actual_pass=" << observed.pass + 1 << " requested=" << stage_plan::Name(observed.requested)
            << " planned=" << stage_plan::Name(observed.planned) << " plan_reason=" << stage_plan::ReasonText(observed.plan_reason)
+           << " nr_mv=" << scene_feed::Name(observed.scene.motion) << " nr_depth=" << scene_feed::Name(observed.scene.depth)
            << " api_returned=" << observed.api_returned << " ngx_result=";
       if (observed.api_returned) {
         line << "0x" << std::hex << static_cast<uint32_t>(observed.result) << std::dec;

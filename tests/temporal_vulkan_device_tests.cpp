@@ -243,11 +243,17 @@ int wmain(int argument_count, wchar_t** arguments) {
     require(dlaa.estimate_motion && !selected.motion.buffer && selected.depth.buffer == pair.depth.buffer,
             "standalone DLAA keeps matching game depth without importing unused native motion");
     selected = pair;
-    const auto required_nr = selected.Select(source, {.nr = true, .require_native_motion = true, .fg = true,
+    const auto required_nr = selected.Select(source, {.nr = true, .nr_policy = guides::Policy::REQUIRE_NATIVE, .fg = true,
         .allow_estimation = true, .prefer_estimated_motion = true}, true);
     require(required_nr.nr_usable && required_nr.native_motion && required_nr.estimate_motion
             && required_nr.forced_flow && selected.HasMotion() && selected.depth.buffer,
             "required NR keeps native motion while FG requests an independent estimate");
+    selected = pair;
+    const auto neutral_nr = selected.Select(source, {.nr = true, .nr_policy = guides::Policy::NEUTRAL_ONLY,
+        .sr = true, .fg = true, .allow_estimation = true, .sr_requires_flow = true}, true);
+    require(neutral_nr.nr_usable && !neutral_nr.demand.NeedsNrData() && neutral_nr.estimate_motion
+            && selected.HasMotion() && selected.depth.buffer == pair.depth.buffer,
+            "neutral NR leaves FG's native pair and SR's flow demand intact");
     using Motion = renodx::addons::dlss5::temporal_backend::MotionSourceDx12;
     EstimateReceipt receipt{.dx12 = {.motion_ready = true}, .motion_source = Motion::NATIVE};
     require(&receipt.GenerationInput() == &receipt.dx12 && receipt.GenerationSource() == Motion::NATIVE,

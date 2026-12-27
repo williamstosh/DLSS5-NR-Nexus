@@ -22,6 +22,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -41,6 +42,7 @@ extern "C" __declspec(dllexport) void ReShadeLogMessage(void*, int, const char*)
 namespace addon = renodx::addons::dlss5::internal;
 namespace capability = renodx::addons::dlss5::capability;
 namespace stage_plan = renodx::addons::dlss5::stage_plan;
+namespace scene = renodx::addons::dlss5::scene_feed;
 namespace vk_test = nr::test::vk;
 
 namespace {
@@ -1467,6 +1469,26 @@ void RunPresentFxMarker(VkColorSpaceKHR space) {
           "only an enabled marker defers the current acquired image");
     if (marker) {
       Check(queue.flushes == before && mock.evaluates.empty(), "no NR before the marker");
+      if (owner->neutral_motion && mode == Mode::MARKER) {
+        auto stale_import = frame.guides;
+        stale_import.native_motion = true;
+        stale_import.motion_source = backend::MotionSourceDx12::NATIVE;
+        stale_import.guides_submitted = true;
+        stale_import.guides = {.motion = device.NativeImage(owner->neutral_motion->image),
+            .motion_view = vk_test::NativeHandle<VkImageView>(owner->neutral_motion->view.handle),
+            .extent = extent, .motion_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .source_epoch = frame.source.source_epoch, .source_sequence = frame.source.source_sequence - 1,
+            .motion_ready = true};
+        const auto required = renodx::addons::dlss5::temporal_guides::Policy::REQUIRE_NATIVE;
+        Check(!addon::vk::RecordPresentNr(owner.get(), &queue, frame.source, stale_import, frame.pending_nr->plan,
+                  required, false, true, nullptr),
+              "required NR rejects a submitted motion import from a previous frame");
+        stale_import.guides.source_sequence = frame.source.source_sequence;
+        stale_import.guides_submitted = false;
+        Check(!addon::vk::RecordPresentNr(owner.get(), &queue, frame.source, stale_import, frame.pending_nr->plan,
+                  required, false, true, nullptr) && queue.flushes == before && mock.evaluates.empty(),
+              "required NR rejects unsubmitted Vulkan imports without consuming the deferred color");
+      }
       list.barrier(1, &image, &sampled, &attachment);
       const auto previous = host.marker;
       ++host.marker.handle;
@@ -1720,9 +1742,8 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
 
     begin();
     std::shared_ptr<look::ColorDelivery> delivery;
-    const bool written = addon::vk::RecordPresentNr(&window, &queue, source, receipt.guides, plan,
-        receipt.native_motion, receipt.depth.source, true, false, receipt.motion_source, receipt.amd_analysis,
-        receipt.guides_submitted, &delivery);
+    const bool written = addon::vk::RecordPresentNr(&window, &queue, source, receipt, plan,
+        renodx::addons::dlss5::temporal_guides::Policy::ALLOW_ESTIMATED, false, false, &delivery);
     auto status = look::Status::NONE;
     if (delivery != nullptr) {
       status = delivery->statuses[0];
@@ -2043,7 +2064,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       parameters.Set(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y, 2u);
       parameters.Set(NVSDK_NGX_Parameter_OutWidth, width);
       parameters.Set(NVSDK_NGX_Parameter_OutHeight, height);
-      Buffer full_colors = CreateHostBuffer(context, 2 * output_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+      Buffer full_colors = CreateHostBuffer(context, 2 * output_size + 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
       void* color_pixels = nullptr;
       vk_test::Require(context.DeviceProc<PFN_vkMapMemory>("vkMapMemory")(
           context.device, full_colors.memory, 0, full_colors.size, 0, &color_pixels), "map render stage color evidence");
@@ -2087,11 +2108,16 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           }
           Check(edited ? changed != 0 : changed == 0, "native SR consumes the correct edited or original color sheet");
         };
+        void* game_motion = &motion.ngx;
+        void* game_depth = &depth.ngx;
         const auto frame = [&](bool expect_replacement, const NVSDK_NGX_Handle* failed = nullptr,
-                               bool fail_native = false, bool expect_post = false) {
+                               bool fail_native = false, bool expect_post = false,
+                               bool zero_motion = false, std::optional<uint16_t> fixed_depth = std::nullopt) {
           begin_frame();
           mock.evaluates.clear();
           mock.fail_handle = failed;
+          parameters.Set(NVSDK_NGX_Parameter_MotionVectors, game_motion);
+          parameters.Set(NVSDK_NGX_Parameter_Depth, game_depth);
           uint32_t calls = 0;
           size_t pre_calls = 0;
           const auto result = addon::vk::EvaluateBody(context.command_buffer, owner, &parameters, 0, [&] {
@@ -2110,17 +2136,14 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
             void* motion_ptr = nullptr;
             parameters.Get(NVSDK_NGX_Parameter_Depth, &depth_ptr);
             parameters.Get(NVSDK_NGX_Parameter_MotionVectors, &motion_ptr);
-            Check(depth_ptr == &depth.ngx && motion_ptr == &motion.ngx
+            Check(depth_ptr == game_depth && motion_ptr == game_motion
                       && addon::GetUInt(&parameters, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X) == render_x
                       && addon::GetUInt(&parameters, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y) == render_y,
                   "native SR original motion/depth and sheet offsets are unchanged");
             pre_calls = mock.evaluates.size();
             if (expect_replacement) {
-              Check(pre_calls == 1 && mock.last_grid == capability::Size{9, 8} && mock.output_grid == mock.last_grid
-                        && mock.spatial.images[2].Image == motion.ngx.Resource.ImageViewInfo.Image
-                        && mock.spatial.images[3].Image == depth.ngx.Resource.ImageViewInfo.Image
-                        && mock.spatial.images[2].Width == width && mock.spatial.images[3].Height == height,
-                    "pre-SR actually evaluates the independent model grid with untouched native M/D backing");
+              Check(pre_calls == 1 && mock.last_grid == capability::Size{9, 8} && mock.output_grid == mock.last_grid,
+                    "pre-SR evaluates the independent model grid");
             }
             copy_color(*delivered, output_size);
             // The test native-SR stand-in produces a full output on the
@@ -2136,6 +2159,37 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
                     && result == (fail_native ? NVSDK_NGX_Result_FAIL_InvalidParameter : NVSDK_NGX_Result_Success),
                 "native operation and return code preserved; original Color parameter restored");
           copy_color(color.ngx, 0);
+          if (expect_replacement) {
+            for (size_t index = 0; index < mock.evaluates.size(); ++index) {
+              const auto& guides = mock.grids[index].images;
+              Check((guides[2].Image != motion.ngx.Resource.ImageViewInfo.Image) == zero_motion
+                        && (guides[3].Image != depth.ngx.Resource.ImageViewInfo.Image) == fixed_depth.has_value(),
+                    "before and after SR independently bind only the selected NR fields");
+              const auto* block = (index == 0 ? feature.render.get() : &feature)->slots[0].parameters;
+              const auto w = (index == 0 ? render_w : width);
+              const auto h = (index == 0 ? render_h : height);
+              Check(addon::GetUInt(block, "DLSSNR.MVecSubrectBaseX") == (zero_motion ? 0u : 1u)
+                        && addon::GetUInt(block, "DLSSNR.DepthSubrectBaseY") == (fixed_depth ? 0u : 2u)
+                        && guides[2].Width == (zero_motion ? w : width) && guides[3].Height == (fixed_depth ? h : height),
+                    "private constants never inherit game sheet offsets or dimensions");
+            }
+            const auto sample_guide = [&](size_t field, VkDeviceSize offset) {
+              const auto image = mock.grids[0].images[field].Image;
+              const resource handle{vk_test::ApiHandle(image)};
+              command_list.barrier(1, &handle, &sampled, &copy_source);
+              const VkBufferImageCopy region{.bufferOffset = 2 * output_size + offset,
+                  .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {1, 1, 1}};
+              context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(
+                  context.command_buffer, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, full_colors.buffer, 1, &region);
+              command_list.barrier(1, &handle, &copy_source, &sampled);
+            };
+            if (zero_motion) {
+              sample_guide(2, 0);
+            }
+            if (fixed_depth) {
+              sample_guide(3, 4);
+            }
+          }
           const VkMemoryBarrier host_read{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
           context.DeviceProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(
@@ -2143,6 +2197,11 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
               0, 1, &host_read, 0, nullptr, 0, nullptr);
           SubmitAndWait(context);
           verify_color(expect_replacement);
+          const auto* constants = original_color + 2 * output_size;
+          const uint32_t zero = 0;
+          Check(!zero_motion || std::memcmp(constants, &zero, sizeof(zero)) == 0, "zero-motion RG16 GPU readback");
+          Check(!fixed_depth || std::memcmp(constants + 4, &*fixed_depth, sizeof(uint16_t)) == 0,
+                "fixed-depth R16 GPU readback matches the selected NR policy");
           if (expect_post) {
             Check(mock.evaluates.size() == pre_calls + 1 && mock.last_grid == capability::Size{8, 8},
                   "after-SR group evaluates after actual native callback using its own model grid");
@@ -2166,6 +2225,25 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         // but only a subsequent native callback may record the suffix.
         frame(true);
         frame(true, nullptr, false, true);
+        addon::present_guides = addon::kPresentGuidesRequired;
+        game_motion = nullptr;
+        frame(false);
+        Check(mock.evaluates.empty(), "missing current motion declines both NR groups and preserves native SR");
+        game_motion = &motion.ngx;
+        game_depth = nullptr;
+        frame(true, nullptr, false, true, false, 0x3800u);  // half(0.5)
+        game_depth = &depth.ngx;
+        addon::temporal_guide_estimation_enabled = true;
+        addon::scene_motion_policy = 1;
+        frame(true, nullptr, false, true);  // Required overrides a flow preference.
+        addon::present_guides = addon::kPresentGuidesOptional;
+        frame(true, nullptr, false, true, true);  // No later Present flow is available inline.
+        addon::scene_motion_policy = 0;
+        addon::temporal_guide_estimation_enabled = false;
+        addon::present_guides = addon::kPresentGuidesNever;
+        frame(true, nullptr, false, true, true, 0u);
+        addon::present_guides = addon::kPresentGuidesOptional;
+        frame(true, nullptr, false, true);
         frame(false, feature.render->slots[0].handle);
         destroy_color();
       } catch (...) {
@@ -2175,7 +2253,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       cleanup();
       std::cout << "PASS NATIVE_GPU+MOCK Vulkan Render actual native callback color replacement and restore;"
                    " sheet subrect/unchanged original, 9x8 independent guide grid, warmup/failure;"
-                   " Render->AfterSR 8x8 actual second group\n";
+                   " Render->AfterSR 8x8 actual second group; Auto/Required/Neutral M/D GPU readback\n";
       return;
     }
 
@@ -2231,7 +2309,8 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           command_list.barrier(1, &output.image, &copy_dest, &storage);
         }
         return addon::vk::ProcessNr(context.command_buffer, source, &parameters, input, &command_list,
-            {.width = width, .height = height, .depth = addon::vk::PresentGuideEvidence::Depth::NATIVE},
+            {.width = width, .height = height, .depth = addon::vk::PresentGuideEvidence::Depth::NATIVE,
+             .inputs = {.usable = true, .motion = scene::Source::GAME, .depth = scene::Source::GAME}},
             nullptr, receipt, expected_configuration);
       };
       const auto read_pixels = [&] {
@@ -2969,6 +3048,21 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
     addon::stack_passes = 2;
     addon::hook_point = addon::kHookRender;
     addon::pass_stage[0] = 2u;
+    const auto rr_plan = addon::vk::UpscaledExecutionInput(true).plan;
+    Check(rr_plan.valid && rr_plan.reason == stage_plan::Reason::RR_AFTER
+              && rr_plan.requested[0] == stage_plan::Stage::RENDER && rr_plan.At(stage_plan::Stage::RENDER).count == 0
+              && rr_plan.At(stage_plan::Stage::UPSCALED).count == 2,
+          "RR preserves the Before SR request and maps both forward passes to After SR");
+    for (unsigned frame = 0; frame < 3; ++frame) {
+      submitted_frame(nullptr, true);
+    }
+    const auto rr_recorded = read_configuration();
+    Check(rr_recorded.group.stage == stage_plan::Stage::UPSCALED && rr_recorded.recorded_passes == 2
+              && feature.render == nullptr && mock.evaluates.size() == 2 && !unchanged_output(),
+          "a real RR callback records the mapped pair without a Before SR color replacement");
+
+    addon::hook_point = addon::kHookUpscaled;
+    addon::pass_stage[0] = 1u;
     addon::stage_source_api = capability::Api::DX12;
     addon::stage_source_rr = false;
     auto& mixed_declines = renodx::addons::dlss5::nr_decline_counts[static_cast<size_t>(NrDeclineReason::kStagePlanUnavailable)];
@@ -2980,7 +3074,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           "a rejected mixed request still replaces a stale D3D12 source with the current Vulkan source");
     Check(mixed_declines.load() == before_mixed + 1 && observed.recorded_passes == 0
               && observed.geometry.reference_width == 0 && mock.evaluates.empty() && unchanged_output(),
-          "the mixed Vulkan request declines once without NR recording or writeback");
+          "a backward Vulkan request declines once without NR recording or writeback");
     addon::pass_stage[0] = 0u;
     addon::pass_resolution_mode[1] = 2u;
     addon::hook_point = addon::kHookPresent;

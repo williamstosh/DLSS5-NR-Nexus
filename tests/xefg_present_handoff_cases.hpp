@@ -318,11 +318,11 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
       const auto stream = native::fg_service::streams.find({false, reinterpret_cast<uintptr_t>(session.handle)});
       if (stream != native::fg_service::streams.end() && model_depth != nullptr && model_motion != nullptr) {
         const auto& role = stream->second.roles[0];
-        neutral_guides = model_depth == role.neutral_depth && model_motion == role.neutral_motion;
+        neutral_guides = model_depth == role.fixed_guides.depth && model_motion == role.fixed_guides.motion;
       }
     } else if (const auto stream = native::present_streams.find(output); stream != native::present_streams.end()
                && model_depth != nullptr && model_motion != nullptr) {
-      neutral_guides = model_depth == stream->second.neutral_depth && model_motion == stream->second.neutral_motion;
+      neutral_guides = model_depth == stream->second.fixed_guides.depth && model_motion == stream->second.fixed_guides.motion;
     }
     const bool pixels_match = consumed == expected_pixels(pixel, edited);
     const bool delivered = evaluations == static_cast<unsigned>(edited)
@@ -1630,10 +1630,10 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
                   && std::ranges::all_of(current.guides, [&](const auto& binding) { return binding.reset == reset; }),
               "mature two-pass XeFG keeps both models, resets only as expected, and delivers exact current RGBA");
       };
-      const auto verify_guides = [&](const LoadReceipt& use, bool real, bool interpreted_inverted) {
+      const auto verify_guides = [&](const LoadReceipt& use, bool real, bool interpreted_inverted, bool never = false) {
         Check(use.guides.size() == 2, "both model evaluations expose their actual consumed guides");
         for (const auto& binding : use.guides) {
-          const float expected_depth = (real ? .75f : (interpreted_inverted ? 0.f : 1.f));
+          const float expected_depth = (real ? .75f : (never ? 0.f : .5f));
           const std::array<uint16_t, 2> expected_motion{static_cast<uint16_t>(real ? 0x3c00u : 0u), 0};
           Check((binding.create_flags & guide_flags) == sdk_flags
                     && binding.depth_inverted == static_cast<int>(interpreted_inverted),
@@ -1641,7 +1641,7 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
           Check((binding.depth.Get() == depths[1].Get()) == real && (binding.motion.Get() == motions[1].Get()) == real
                     && uniform(binding.depth_bytes, expected_depth, size * size)
                     && uniform(binding.motion_bytes, expected_motion, size * size),
-                "WARP readback at SDK consumption proves the bound far-plane depth/zero motion or unchanged real guides");
+                "WARP readback proves real guides, zero motion with a 0.5 plane, or two private zero fields");
           std::cout << "XEFG_LOAD_BOUND_GUIDE " << nlohmann::json{
               {"real", real}, {"depth", expected_depth}, {"motion_bits", expected_motion},
               {"create_flags", binding.create_flags}, {"depth_inverted", binding.depth_inverted},
@@ -1683,6 +1683,16 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
       const auto automatic = present_load("restore-auto-depth-on-same-neutral-pair", scene_b, -1, false, true);
       stable(automatic, scene_b, 1, 0);
       verify_guides(automatic, false, sdk_inverted);
+      native::present_guides = native::kPresentGuidesNever;
+      const auto disabled = present_load("never-with-current-sdk-fields", scene_a, 1, false, true);
+      Check(delivered(disabled, scene_a) && disabled.creates == 0 && load.context->last_handoff_write.has_guides,
+            "Never changes only NR bindings, retaining the SDK input and both XeFG model handles");
+      verify_guides(disabled, false, sdk_inverted, true);
+      native::present_guides = native::kPresentGuidesOptional;
+      const auto after_never = present_load("auto-plane-after-never", scene_b, -1, false, true);
+      Check(delivered(after_never, scene_b) && after_never.creates == 0,
+            "Auto reinstates its depth plane without rebuilding either pass");
+      verify_guides(after_never, false, sdk_inverted);
 
       if (!sdk_inverted) {
         const auto game_pixel = expected_pixels(scene_a, false);
