@@ -9283,6 +9283,7 @@ inline void RunPresentPath(
     return;
   }
   bool native_passthrough = false;
+  bool sdk_forwarded = false;
   bool sdk_worker_owns_output = false;
   if (!d3d11 && fg::native_options::ObservesPresentDecisions()) {
     auto* const object = reinterpret_cast<IUnknown*>(swapchain->get_native());
@@ -9299,6 +9300,7 @@ inline void RunPresentPath(
       native_passthrough = true;
     } else if (TakeNativePassthrough(identity, base_identity, deferred, &input)) {
       native_passthrough = true;
+      sdk_forwarded = true;
       // A successful FG call may leave its enhanced input for a later real-
       // frame copy. Only this SDK decision's exact, submitted image can avoid
       // a second NR pass; a persistent owner or last frame's buffer cannot.
@@ -10021,7 +10023,10 @@ inline void RunPresentPath(
         && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire)
         && !stream.temporal_media_source.associated;
     target.temporal_delivery = &stream.temporal_delivery;
-    if (!present_frame_policy::Known(target.base_frame)) {
+    // SDK_FORWARD permits a color turn. It cannot attest that an unrelated
+    // write to this buffer is the game's next base frame. A proven SR copy
+    // keeps its own identity, as does the SDK's explicit base-only route.
+    if (!sdk_forwarded && !present_frame_policy::Known(target.base_frame)) {
       const auto group = PresentExecutionPlan().At(stage_plan::Stage::PRESENT);
       target.base_frame = temporal_pair.current.source;
       target.base_frame.pass_begin = group.begin;
