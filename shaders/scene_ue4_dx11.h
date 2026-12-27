@@ -25,6 +25,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
 #if defined(GPU_VIEW_ONLY)
 groupshared uint cameraValid;
 #endif
+#if defined(MOTION_RECEIPT)
+RWByteAddressBuffer previousPhase : register(u4);
+#endif
 Texture2D<float> sceneDepth : register(t2);
 Texture2D<float2> velocity : register(t3);
 RWTexture2D<float2> motion : register(u0);
@@ -44,6 +47,16 @@ void main(uint3 tid : SV_DispatchThreadID) {
   // including the unused lanes of a partially covered edge tile.
   if (all((tid.xy & 7u) == 0)) {
     cameraValid = ValidCamera(extent) ? 1 : 0;
+#if defined(MOTION_RECEIPT)
+    // A failed camera leaves both words at the invalid value. The owner
+    // compares the measured phase with the preceding history's actual b0.
+    if (all(tid.xy == 0) && cameraValid != 0) {
+#if defined(INFERRED_LAYOUT)
+      if (ValidEngineView())
+#endif
+        previousPhase.Store2(0, asuint(temporalJitter.zw * float2(0.5, -0.5) * extent));
+    }
+#endif
   }
   GroupMemoryBarrierWithGroupSync();
   bool useCamera = cameraValid != 0;

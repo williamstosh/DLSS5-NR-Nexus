@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -19,6 +20,7 @@
 
 #include "../shaders/scene_ue4_dx11.h"
 #include "scene_inputs_dx11.hpp"
+#include "scene_motion_evidence_dx11.hpp"
 #include "scene_ue4_layout_dx11.hpp"
 
 namespace renodx::addons::dlss5::scene_feed::dx11::ue4 {
@@ -114,11 +116,12 @@ inline bool Matches(const Pass& pass) noexcept {
 inline bool ReadView(const Pass& pass, const Resources& resources, Fields* fields) noexcept {
   if (!fields) return false;
   *fields = {};
+  const bool engine = !KnownShader(pass.shader.crc32);
+  const auto view_bytes = engine ? sizeof(internal::ViewRegisters) : sizeof(resources.view);
   if (!Matches(pass) || !resources.globals_valid || resources.constants_valid != resources.view_valid
       || !resources.view_bound || !resources.view_buffer || resources.view_offset > resources.view_bytes
-      || resources.view_size < sizeof(resources.view)
+      || resources.view_size < view_bytes
       || resources.view_size > resources.view_bytes - resources.view_offset) return false;
-  const bool engine = !KnownShader(pass.shader.crc32);
   if (engine && !internal::BoundConstants(pass.shader, resources)) return false;
   std::array<std::array<float, 4>, 29> globals;
   std::memcpy(globals.data(), resources.globals.data(), sizeof(globals));
@@ -334,9 +337,20 @@ class Decoder {
   void Reset() noexcept { *this = {}; }
   WriteFailure LastFailure() const noexcept { return last_failure_; }
 
+  // Only a synchronized observation of this dispatch can authorize a GPU-only
+  // camera for another consumer. The independent TAA writer uses its own gate.
+  bool VerifyMotion(ID3D11DeviceContext* context, const Fields& fields) noexcept {
+    if (!fields.motion || fields.motion != targets_[0].texture || fields.coverage != targets_[2].texture
+        || fields.width != width_ || fields.height != height_) return false;
+    const auto words = phase_.PollWords(context, fields.frame.sequence, fields.frame.epoch);
+    return words && std::abs(std::bit_cast<float>((*words)[0]) - expected_x_) < 1.e-5f
+           && std::abs(std::bit_cast<float>((*words)[1]) - expected_y_) < 1.e-5f;
+  }
+
   bool Decode(ID3D11DeviceContext* context, const Pass& pass, const Resources& resources,
-              Fields* fields, bool copy_color = false, bool gpu_color = false) noexcept {
+              Fields* fields, bool copy_color = false, bool gpu_color = false, const Fields* previous = nullptr) noexcept {
     pending_ = {};
+    phase_.Expire();
     if (!fields) return false;
     *fields = {};
     Fields result;
@@ -354,9 +368,11 @@ class Decoder {
     }
     // WRL's overloaded address-of clears a ComPtr when it is passed as an
     // output. Keep the cached shader alive until a new device needs it.
-    const auto compile = [&](const char* option, ComPtr<ID3D11ComputeShader>& shader) {
+    const auto compile = [&](const char* option, ComPtr<ID3D11ComputeShader>& shader, bool receipt = false) {
       if (shader) return true;
-      const D3D_SHADER_MACRO macros[]{{option, "1"}, {(gpu_view ? "GPU_VIEW_ONLY" : nullptr), "1"}, {nullptr, nullptr}};
+      const D3D_SHADER_MACRO macros[]{{option, "1"}, {(gpu_view ? "GPU_VIEW_ONLY" : nullptr), "1"},
+                                     {(receipt ? "MOTION_RECEIPT" : nullptr), "1"},
+                                     {(result.layout ? "INFERRED_LAYOUT" : nullptr), "1"}, {nullptr, nullptr}};
       std::array<char, sizeof(internal::GPU_VIEW) + sizeof(internal::PROGRAM) - 2> source;
       std::memcpy(source.data(), internal::GPU_VIEW, sizeof(internal::GPU_VIEW) - 1);
       std::memcpy(source.data() + sizeof(internal::GPU_VIEW) - 1, internal::PROGRAM, sizeof(internal::PROGRAM) - 1);
@@ -366,9 +382,15 @@ class Decoder {
           && SUCCEEDED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
                                                    shader.GetAddressOf()));
     };
-    auto& compute = (copy_color ? (gpu_view ? gpu_color_ : with_color_) : (gpu_view ? gpu_guides_ : guides_));
+    const auto* option = copy_color ? "COPY_COLOR" : "GUIDES";
+    auto& checked = checked_[result.layout != 0][copy_color];
+    const bool verify = gpu_view && previous && previous->jitter_known
+        && previous->frame.epoch == result.frame.epoch && previous->frame.sequence + 1 == result.frame.sequence
+        && previous->output_id == result.history_id && previous->width == result.width && previous->height == result.height
+        && phase_.Prepare(device.Get(), context, pass.frame) && compile(option, checked, true);
+    auto& compute = verify ? checked : (copy_color ? (gpu_view ? gpu_color_ : with_color_) : (gpu_view ? gpu_guides_ : guides_));
     auto& complete = (gpu_view ? gpu_complete_ : complete_);
-    if (!compile((copy_color ? "COPY_COLOR" : "GUIDES"), compute)
+    if (!compile(option, compute)
         || (copy_color && !compile("COMPLETE_TAA", complete))) return false;
     if (width_ != result.width || height_ != result.height) {
       targets_ = {};
@@ -390,11 +412,25 @@ class Decoder {
       }
       outputs[slot] = target.uav.Get();
     }
+    ComPtr<ID3D11UnorderedAccessView> prior;
+    if (verify) {
+      expected_x_ = previous->jitter_x;
+      expected_y_ = previous->jitter_y;
+      constexpr UINT INVALID[4]{0x7fc00000u, 0x7fc00000u, 0x7fc00000u, 0x7fc00000u};
+      auto* receipt = phase_.View();
+      context->ClearUnorderedAccessViewUint(receipt, INVALID);
+      context->CSGetUnorderedAccessViews(4, 1, &prior);
+      context->CSSetUnorderedAccessViews(4, 1, &receipt, nullptr);
+    }
     context->CSSetShader(compute.Get(), nullptr, 0);
     context->CSSetUnorderedAccessViews(0, count, outputs, nullptr);
     context->Dispatch((width_ + 7) / 8, (height_ + 7) / 8, 1);
     ID3D11UnorderedAccessView* restore[4]{original.output.Get()};
     context->CSSetUnorderedAccessViews(0, count, restore, nullptr);
+    if (verify) {
+      context->CSSetUnorderedAccessViews(4, 1, prior.GetAddressOf(), nullptr);
+      phase_.Submit(context);
+    }
     context->CSSetShader(original.shader.Get(), nullptr, 0);
     result.motion = targets_[0].texture;
     result.depth = targets_[1].texture;
@@ -505,6 +541,9 @@ class Decoder {
   } pending_;
   WriteFailure last_failure_ = WriteFailure::NONE;
   ComPtr<ID3D11Device> device_;
+  dx11::internal::MotionReadback phase_;
+  float expected_x_ = 0, expected_y_ = 0;
+  std::array<std::array<ComPtr<ID3D11ComputeShader>, 2>, 2> checked_;
   ComPtr<ID3D11ComputeShader> guides_, gpu_guides_, with_color_, gpu_color_, complete_, gpu_complete_;
   std::array<internal::Target, 4> targets_;
   uint32_t width_ = 0, height_ = 0;

@@ -73,9 +73,9 @@ class MotionConvention {
   }
 };
 
-// The compact buffer belongs to the decoder. Count only positively identified
-// native pixels. Every other pixel stays unknown; no camera fill is inferred.
-class MotionCoverage {
+// Two words from a single decoder dispatch. Consumers interpret them only
+// within the originating immediate context and application frame.
+class MotionReadback {
   struct Slot {
     ComPtr<ID3D11Buffer> staging;
     ComPtr<ID3D11Query> ready;
@@ -85,8 +85,10 @@ class MotionCoverage {
   ComPtr<ID3D11Buffer> gpu_;
   ComPtr<ID3D11UnorderedAccessView> view_;
   ComPtr<ID3D11DeviceContext> owner_;
+  std::optional<std::array<uint32_t, 2>> completed_;
+
+ protected:
   Frame frame_;
-  std::optional<uint32_t> completed_;
   uint32_t ticket_ = 0;
 
  public:
@@ -136,12 +138,8 @@ class MotionCoverage {
     owner_ = context;
   }
 
-  std::optional<MotionReceipt> Poll(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch,
-                                     ID3D11Texture2D* motion, ID3D11Texture2D* coverage,
-                                     uint32_t width, uint32_t height) noexcept {
-    if (!context || owner_.Get() != context || sequence != frame_.sequence || epoch != frame_.epoch
-        || !motion || !coverage) return std::nullopt;
-    const auto total = width * height;
+  std::optional<std::array<uint32_t, 2>> PollWords(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch) noexcept {
+    if (!context || owner_.Get() != context || sequence != frame_.sequence || epoch != frame_.epoch) return std::nullopt;
     if (!completed_) {
       auto& slot = slots_[sequence % slots_.size()];
       if (!slot.busy || context->GetData(slot.ready.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
@@ -152,14 +150,29 @@ class MotionCoverage {
         return std::nullopt;
       }
       const auto* words = static_cast<const uint32_t*>(mapped.pData);
-      const uint32_t native = words[0], ticket = words[1];
+      completed_ = std::array{words[0], words[1]};
       context->Unmap(slot.staging.Get(), 0);
       slot.busy = false;
-      if (ticket != ticket_ || native > total) return std::nullopt;
-      completed_ = native;
     }
+    return completed_;
+  }
+};
+
+// Count only positively identified native pixels. Every other pixel stays
+// unknown; a camera check alone never identifies native velocity.
+class MotionCoverage : public MotionReadback {
+ public:
+  std::optional<MotionReceipt> Poll(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch,
+                                     ID3D11Texture2D* motion, ID3D11Texture2D* coverage,
+                                     uint32_t width, uint32_t height) noexcept {
+    if (!motion || !coverage) return std::nullopt;
+    const auto words = PollWords(context, sequence, epoch);
+    if (!words) return std::nullopt;
+    const auto [native, ticket] = *words;
+    const auto total = width * height;
+    if (ticket != ticket_ || native > total) return std::nullopt;
     MotionReceipt result{.frame = frame_, .width = width, .height = height,
-                         .native_pixels = *completed_, .unknown_pixels = total - *completed_};
+                         .native_pixels = native, .unknown_pixels = total - native};
     if (!result.unknown_pixels) {
       result.discovered_motion = true;
       result.motion = motion;

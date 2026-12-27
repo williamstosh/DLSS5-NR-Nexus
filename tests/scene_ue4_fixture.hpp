@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -106,7 +107,7 @@ struct Fixture {
 
   // Exercise the real declaration parser with original synthetic bytecode.
   // The graph evidence is supplied separately by the discovery tests.
-  bool SetupEngine(ID3D11DeviceContext* immediate, bool stencil, bool upscale) {
+  bool SetupEngine(ID3D11DeviceContext* immediate, bool stencil, bool upscale, UINT view_registers = 145) {
     constexpr UINT W = 32, H = 24;
     if (!(upscale ? SetupTaau(immediate, W, H, W * 2, H * 2) : Setup(immediate, W, H))) return false;
     ComPtr<ID3D11Device> device;
@@ -145,7 +146,7 @@ struct Fixture {
       Texture2D<float4> history : register(t4);
 #endif
       cbuffer TemporalParams : register(b0) { float4 a : packoffset(c28); }
-      cbuffer ViewParams : register(b1) { float4 b : packoffset(c144); }
+      cbuffer ViewParams : register(b1) { float4 b : packoffset(LAST_VIEW_REGISTER); }
       RWTexture2D<float4> output : register(u0);
       [numthreads(8,8,1)]
       void main(uint3 id : SV_DispatchThreadID) {
@@ -157,7 +158,8 @@ struct Fixture {
         output[id.xy] = value;
       }
     )hlsl";
-    const D3D_SHADER_MACRO definitions[]{{"STENCIL", stencil ? "1" : "0"}, {nullptr, nullptr}};
+    const auto last = "c" + std::to_string(view_registers - 1);
+    const D3D_SHADER_MACRO definitions[]{{"STENCIL", stencil ? "1" : "0"}, {"LAST_VIEW_REGISTER", last.c_str()}, {nullptr, nullptr}};
     ComPtr<ID3DBlob> code, errors;
     if (FAILED(D3DCompile(source, sizeof(source) - 1, nullptr, definitions, nullptr, "main", "cs_5_0",
                           0, 0, &code, &errors))) {

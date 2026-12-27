@@ -368,7 +368,7 @@ int main() try {
         && !counts.write_rejected, "dispatch and delivery counters");
 
   // A GPU-only b1 must not invent a CPU camera or feed placeholder exposure
-  // into the SDK. The b0 phase and game history still authorize reading M/D.
+  // into the SDK. Its motion needs the GPU's own camera and phase check.
   fixture.UseGpuView();
   advance(false);
   observe(false);
@@ -382,6 +382,20 @@ int main() try {
         && gpu_fields->coverage && !gpu_fields->color && !gpu_fields->camera_known
         && !gpu_fields->previous_jitter_known && !gpu_fields->pre_exposure_known
         && gpu_fields->history_pre_exposure_scale != 1.f, "GPU b1 preserves M/D and leaves CPU evidence unknown");
+  advance(false);
+  const auto saved_view = resources.view;
+  std::memset(resources.view.data() + 123 * 16, 0, 16);
+  fixture.Bind();
+  observe(false);
+  const auto invalid_camera = read();
+  const auto repeated_read = read();
+  Check(invalid_camera && invalid_camera->depth && !invalid_camera->motion && !invalid_camera->coverage
+            && repeated_read && !repeated_read->motion, "a singular GPU view cannot deliver zero-filled motion to NR or FG");
+  resources.view = saved_view;
+  advance(false);
+  observe(false);
+  const auto recovered_camera = read();
+  Check(recovered_camera && recovered_camera->motion && recovered_camera->depth, "fresh camera evidence restores motion");
   advance(false);
   const uint64_t actual_history = pass.inputs[5].id;
   pass.inputs[5].id = UINT64_MAX;
@@ -449,6 +463,9 @@ void main(uint3 tid : SV_DispatchThreadID) {
   fixture.Bind();
   observe(true, GREEN);
   Check(calls == 8 && !reset, "GPU previous jitter mismatch chooses original TAA");
+  const auto phase_rejected = read();
+  Check(phase_rejected && phase_rejected->depth && !phase_rejected->motion && !phase_rejected->coverage,
+        "a rejected previous phase cannot escape through the present guides");
   advance();
   observe(true, GREEN);
   Check(calls == 9 && !reset, "do not publish contaminated history before noticing rejection");

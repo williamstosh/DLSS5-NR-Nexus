@@ -43,6 +43,10 @@ inline bool IsTaa(const Pass& pass) noexcept {
       && out.width >= d[1].width && out.height >= d[1].height;
 }
 
+// The last register consumed by the decoder is c135 (pre-exposure).
+inline constexpr uint32_t VIEW_REGISTERS = 136;
+using ViewRegisters = std::array<std::array<float, 4>, VIEW_REGISTERS>;
+
 // A shader's declared slots are only the first filter. The graph owner
 // has to establish the history feedback, unique display and active viewport.
 inline bool EngineEvidence(const Pass& pass) noexcept {
@@ -51,7 +55,7 @@ inline bool EngineEvidence(const Pass& pass) noexcept {
   return graph.accepted && graph.temporal && graph.layout && shader.generation
       && shader.taa_srvs == pass.input_count && IsTaa(pass)
       && shader.globals_registers >= 29 && shader.globals_registers <= D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT
-      && shader.view_registers >= 136 && shader.view_registers <= D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT
+      && shader.view_registers >= VIEW_REGISTERS && shader.view_registers <= D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT
       && graph.color == 1 && graph.depth == 2 && graph.motion == 3
       && graph.history == pass.input_count - 1 && graph.output == 0
       && graph.width >= 16 && graph.height >= 16
@@ -69,7 +73,6 @@ inline bool BoundConstants(const Shader& shader, const Resources& resources) noe
 
 // Both upstream titles locate the same b1 registers. A different layout
 // would also need matching GPU reconstruction and write-back constants.
-using ViewRegisters = std::array<std::array<float, 4>, 145>;
 inline constexpr size_t VIEW_TO_CLIP_JITTER_ROW = 480 / 16;
 inline constexpr size_t CLIP_TO_PREV_CLIP = 1952 / 16;
 inline constexpr size_t TEMPORAL_AA_JITTER = 2016 / 16;

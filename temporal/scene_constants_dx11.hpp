@@ -16,6 +16,7 @@
 #endif
 
 #include "scene_inputs_dx11.hpp"
+#include "scene_ue4_layout_dx11.hpp"
 
 namespace renodx::addons::dlss5::scene_feed::dx11 {
 namespace internal {
@@ -274,7 +275,7 @@ struct Constants {
     const bool globals_read = globals.Read(identity[0], ranges[0], resources ? &resources->globals : nullptr);
     const bool view_read = view.Read(identity[1], ranges[1], resources ? &resources->view : nullptr);
     const bool b0 = globals_read && ranges[0].size >= sizeof(Resources::globals);
-    const bool view_bound = ranges[1].size >= sizeof(Resources::view);
+    const bool view_bound = ranges[1].size >= sizeof(ue4::internal::ViewRegisters);
     const bool b1 = view_bound && view_read;
     if (device && (globals.range.bytes || view.range.bytes)) {
       active_device.store(reinterpret_cast<uintptr_t>(device.Get()), std::memory_order_release);

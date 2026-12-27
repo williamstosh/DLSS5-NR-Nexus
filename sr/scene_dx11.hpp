@@ -234,6 +234,21 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
   std::unique_lock lock(window.mutex);
   if (!context || window.context != context || window.sequence != sequence || window.epoch != epoch
       || !window.seen || !window.stream) return std::nullopt;
+  if (window.stream->motion_pending && !window.stream->audit) {
+    const auto generation = window.generation;
+    stream.reset(std::exchange(window.stream, nullptr));
+    lock.unlock();
+    // The SR writer and present guides have different consumers. A private
+    // decode or an indirect submission does not certify the camera for NR/FG.
+    if (!stream->decoder.VerifyMotion(context, stream->fields)) {
+      stream->fields.motion.Reset();
+      stream->fields.coverage.Reset();
+    }
+    stream->motion_pending = false;
+    lock.lock();
+    if (window.generation != generation) return std::nullopt;
+    window.stream = stream.release();
+  }
   if (window.stream->motion_pending) {
     const auto generation = window.generation;
     stream.reset(std::exchange(window.stream, nullptr));
@@ -447,7 +462,8 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto decode_start = output_framerate::NowNs();
 #endif
-  const bool decoded = stream->decoder.Decode(context, pass, resources, &fields, translate, translate);
+  const bool decoded = stream->decoder.Decode(context, pass, resources, &fields, translate, translate,
+                                               needs_motion ? &stream->fields : nullptr);
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto decode_us = (output_framerate::NowNs() - decode_start) / 1000;
   uint64_t evaluate_us = 0, write_us = 0;
@@ -567,6 +583,11 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     }
   }
   stream->qpc = pass.qpc;
+  stream->motion_pending = needs_motion && continuous && !fields.camera_known;
+  if (!fields.camera_known && !stream->motion_pending) {
+    fields.motion.Reset();
+    fields.coverage.Reset();
+  }
   stream->fields = std::move(fields);
   stream->committed = committed;
   stream->continuous = continuous;

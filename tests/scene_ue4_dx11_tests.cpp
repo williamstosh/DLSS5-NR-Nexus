@@ -19,6 +19,7 @@ static unsigned shader_compiles = 0;
 #define D3DCompile(...) (++shader_compiles, ::D3DCompile(__VA_ARGS__))
 #include "../temporal/scene_ue4_dx11.hpp"
 #undef D3DCompile
+#include "../temporal/scene_constants_dx11.hpp"
 #include "../sr/scene_gate_dx11.hpp"
 #include "scene_ue4_fixture.hpp"
 
@@ -443,6 +444,48 @@ void CheckUpsampling(ID3D11DeviceContext* context) {
   context->ClearState();
 }
 
+void CheckViewRange(ID3D11DeviceContext* context, UINT registers) {
+  Fixture fixture;
+  Check(fixture.SetupEngine(context, false, false, registers), "short inferred declaration");
+  auto& pass = fixture.pass;
+  auto& resources = fixture.resources;
+  ComPtr<ID3D11Device> device;
+  context->GetDevice(&device);
+  D3D11_BUFFER_DESC desc{.ByteWidth = registers * 16, .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
+  Check(SUCCEEDED(device->CreateBuffer(&desc, nullptr, fixture.view.ReleaseAndGetAddressOf())), "short View buffer");
+  fixture.Bind();
+  internal::Constants mirror;
+  mirror.Begin(context, false);
+  mirror.Read(context, &resources);
+  const auto owner = reinterpret_cast<uintptr_t>(device.Get());
+  mirror.Write(owner, reinterpret_cast<uintptr_t>(fixture.globals.Get()), resources.globals_bytes, 0, UINT64_MAX,
+               resources.globals.data());
+  mirror.Write(owner, reinterpret_cast<uintptr_t>(fixture.view.Get()), desc.ByteWidth, 0, UINT64_MAX, resources.view.data());
+  mirror.Read(context, &resources);
+  ue4::Decoder decoder;
+  ue4::Fields fields;
+  Check(pass.shader.view_registers == registers && resources.view_size == desc.ByteWidth
+            && resources.view_valid_bytes == desc.ByteWidth && resources.constants_valid
+            && decoder.Decode(context, pass, resources, &fields) && fields.camera_known,
+        "inferred layout accepts a live b1 ending at or beyond c135");
+  const auto previous = fields;
+  mirror.Invalidate(reinterpret_cast<uintptr_t>(fixture.view.Get()), internal::ConstantSource::MAP);
+  mirror.Read(context, &resources);
+  Check(fixture.Advance() && !resources.view_valid_bytes
+            && decoder.Decode(context, pass, resources, &fields, false, false, &previous) && !fields.camera_known
+            && Read<uint8_t>(context, fields.coverage.Get()).back() == 1, "short write-mapped View remains GPU-only");
+  auto foreign = fields;
+  ++foreign.frame.sequence;
+  Check(!decoder.VerifyMotion(context, foreign), "wrong frame cannot claim camera evidence");
+  foreign = fields;
+  ++foreign.frame.epoch;
+  Check(!decoder.VerifyMotion(context, foreign) && decoder.VerifyMotion(context, fields),
+        "GPU evidence belongs to the current pass and epoch");
+  Check(decoder.Decode(context, pass, resources, &fields) && !decoder.VerifyMotion(context, fields),
+        "unrequested readback cannot reuse a previous dispatch");
+  context->ClearState();
+}
+
 void CheckEngine(ID3D11DeviceContext* context, bool stencil, bool upscale) {
   Fixture fixture;
   Check(fixture.SetupEngine(context, stencil, upscale), "synthetic UE4 permutation");
@@ -578,6 +621,8 @@ int main() try {
   CheckDispatch(context.Get());
   CheckIndirect(context.Get());
   CheckUpsampling(context.Get());
+  CheckViewRange(context.Get(), 136);
+  CheckViewRange(context.Get(), 144);
   for (bool stencil : {false, true}) {
     for (bool upscale : {false, true}) {
       CheckEngine(context.Get(), stencil, upscale);
