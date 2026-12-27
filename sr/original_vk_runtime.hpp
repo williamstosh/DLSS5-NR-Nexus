@@ -30,12 +30,18 @@ inline bool GameInputsWanted() noexcept { return vulkan_front::TakesInputs(); }
 
 namespace renodx::addons::dlss5::sr::vk_runtime {
 
-inline bool WantsOriginalGuides() noexcept {
-  return nexus::hooks_enabled.load(std::memory_order_acquire) && !nexus::shutting_down.load(std::memory_order_acquire)
-      && !InsideDirectCall() && !SourceScope::current && nexus::enabled.load(std::memory_order_relaxed)
-      && (nexus::hook_point.load(std::memory_order_relaxed) == nexus::kHookPresent || nexus::LiteAutomatic())
-      && nexus::temporal_vulkan_present_ready.load(std::memory_order_relaxed);
+inline scene_feed::Demand OriginalGuideDemand() noexcept {
+  if (!nexus::hooks_enabled.load(std::memory_order_acquire) || nexus::shutting_down.load(std::memory_order_acquire)
+      || !nexus::temporal_callbacks_active.load(std::memory_order_acquire) || InsideDirectCall() || SourceScope::current) return {};
+  // Present readiness describes NR-capable windows only. The installed FG
+  // writer can independently consume these same SDK inputs.
+  return {.nr = nexus::enabled.load(std::memory_order_relaxed)
+              && nexus::temporal_vulkan_present_ready.load(std::memory_order_relaxed)
+              && (nexus::hook_point.load(std::memory_order_relaxed) == nexus::kHookPresent || nexus::LiteAutomatic()),
+          .fg = owner::VulkanFgGuidesRequested()};
 }
+
+inline bool WantsOriginalGuides() noexcept { return OriginalGuideDemand().Any(); }
 
 // A successful provider call gives a color identity, not a license to invent
 // an image layout. Use only a single owned, transferable subresource that this
@@ -88,7 +94,8 @@ inline provider_activity::FinishVk PrepareOriginalGuides(const FrameVk& frame, c
   const auto& color = frame.output;
   const auto commands = frame.command_buffer;
   const scene_feed::SrSize size{frame.render_width, frame.render_height, frame.output_width, frame.output_height};
-  if (!WantsOriginalGuides() || !size.Valid() || !call.flagsKnown || !commands || call.command != commands
+  const auto demand = OriginalGuideDemand();
+  if (!demand.Any() || !size.Valid() || !call.flagsKnown || !commands || call.command != commands
       || !frame.device || !frame.context || !color.image || front::active_call
       || call.renderWidth != frame.render_width || call.renderHeight != frame.render_height
       || call.outputWidth != frame.output_width || call.outputHeight != frame.output_height
@@ -99,10 +106,11 @@ inline provider_activity::FinishVk PrepareOriginalGuides(const FrameVk& frame, c
   // Only the output identity and active SDK area select the owner. The
   // game can store this region in a padded intermediate or an atlas.
   const auto target = owner::FindSrTarget(frame.device, color.image, {size.output_width, size.output_height},
-                                          {.nr = true}, false, false, nexus::LiteAutomatic());
+                                          demand, false, false, demand.nr && nexus::LiteAutomatic());
   if (!target.owner || !target.copy_guides) return {};
   std::shared_lock calls(target.owner->calls);
   if (!target.owner->accepting || !target.owner->device.device_proc) return {};
+  if (target.owner->mfg && !target.owner->mfg->UsesGuides() && !(demand.nr && target.owner->CanPresentNr())) return {};
   reshade::api::command_list* list = nullptr;
   {
     std::shared_lock lock(owner::command_lists_mutex);

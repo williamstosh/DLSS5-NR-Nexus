@@ -3240,11 +3240,12 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         const auto prepare = [&](const auto& call) {
           // Run the host callback, keeping real detour installation disabled on reset.
           const auto hooks = addon::hooks_enabled.exchange(true);
-          auto finish = sr::original_inputs_vk.prepare(fallback, call);
+          auto finish = sr::original_inputs_vk.wanted() ? sr::original_inputs_vk.prepare(fallback, call)
+                                                        : sr::provider_activity::FinishVk{};
           addon::hooks_enabled = hooks;
           return finish;
         };
-        enum class FieldCase { PAIR, NO_SCALE, NO_MOTION, NO_DEPTH, BAD_JITTER, NOT_JITTERED };
+        enum class FieldCase { PAIR, NO_SCALE, NO_MOTION, NO_DEPTH, BAD_JITTER, NOT_JITTERED, FG_ONLY };
         struct SdkCase { bool success, intermediate, xess = false; FieldCase fields = FieldCase::PAIR; };
         addon::vk::PresentTexture padded(&device, {width + 8, height + 8}, format::r8g8b8a8_unorm, true);
         const auto prior_lite = addon::lite_automatic_requested.load();
@@ -3252,6 +3253,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         const auto prior_scale = addon::nr_resolution_scale.load();
         const auto prior_follow = addon::nr_follow_input_res.load();
         for (const auto [success, intermediate, xess, fields] : {SdkCase{false, false}, SdkCase{true, false},
+            SdkCase{true, false, false, FieldCase::FG_ONLY},
             SdkCase{false, true}, SdkCase{true, true}, SdkCase{true, true, false, FieldCase::NO_SCALE},
             SdkCase{true, true, false, FieldCase::NO_MOTION}, SdkCase{true, true, false, FieldCase::NO_DEPTH},
             SdkCase{true, true, false, FieldCase::BAD_JITTER}, SdkCase{true, true, false, FieldCase::NOT_JITTERED},
@@ -3327,6 +3329,27 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
             request.jitterX = std::numeric_limits<float>::quiet_NaN();
             request.jitteredMotion = fields == FieldCase::BAD_JITTER;
           }
+          const bool fg_only = fields == FieldCase::FG_ONLY;
+          const auto saved_engine = addon::independent_fg_startup_engine.load();
+          const auto saved_model = addon::dlss_mfg_startup.load();
+          const auto saved_fg = addon::independent_fg_enabled.load();
+          if (fg_only) {
+            namespace panel = renodx::addons::dlss5::ui::independent_fg_panel;
+            addon::enabled = false;
+            addon::temporal_vulkan_present_ready = window->nr_capable = false;
+            addon::independent_fg_enabled = true;
+            addon::independent_fg_startup_engine = addon::kDlssMfgEngine;
+            addon::dlss_mfg_startup.store({.model = 1});
+            Check(!prepare(request), "a requested XeSS-FG writer cannot collect fields on an unattached output");
+            // Simulate the installed WSI proxy alone. No generator or display is needed.
+            window->sdk.destroy = +[](void*) noexcept {};
+            window->proxy = window.get();
+            for (const auto model : {panel::kDlssMfgVfgModel, panel::kDlssMfgFrayxelModel}) {
+              addon::dlss_mfg_startup.store({.model = model});
+              Check(!prepare(request), "a color-only writer cannot reserve original SDK inputs");
+            }
+            addon::dlss_mfg_startup.store({.model = 1});
+          }
           auto finish = prepare(request);
           Check(bool(finish), "reserve one SDK copy on the active acquisition");
           const auto at = std::ranges::find_if(transferred.native_guides, [&](const auto& record) {
@@ -3374,6 +3397,24 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
                       && guides.jitter_known == std::isfinite(request.jitterX)
                       && (!guides.jitter_known || guides.jitter_u == .03125f),
                   "upstream motion units, jitter availability and depth direction survive transfer");
+            if (fg_only) {
+              auto selected = guides;
+              const auto key = addon::vk::SceneOutput(window->identity);
+              const auto plan = selected.Select({.output = key,
+                  .source = {.kind = addon::present_frame_policy::SourceKind::APPLICATION, .source = key.swapchain,
+                      .generation = key.generation, .sequence = transferred.acquire_id, .output_epoch = key.generation},
+                  .region = {0, 0, width, height}}, {.fg = true, .allow_estimation = true}, exact);
+              Check(plan.native_motion && plan.native_depth && !plan.estimate_motion && !plan.nr_usable
+                        && selected.HasMotion() && selected.depth.buffer,
+                    "without NR the active FG reader can select the original FFX pair after queue acceptance");
+              window->proxy = nullptr;
+              window->sdk.destroy = nullptr;
+              addon::dlss_mfg_startup.store(saved_model);
+              addon::independent_fg_startup_engine = saved_engine;
+              addon::independent_fg_enabled = saved_fg;
+              addon::temporal_vulkan_present_ready = window->nr_capable = true;
+              addon::enabled = true;
+            }
             if (xess) Check(addon::vk::TakeLitePresentVk(*window, transferred),
                             "the padded original XeSS output has no pre-SR NR delivery to veto Lite");
             SubmitRecordedAndWait(context, true);
