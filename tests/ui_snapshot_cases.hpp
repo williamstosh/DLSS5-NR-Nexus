@@ -2156,13 +2156,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         runtime::kSetHdrBackend.Commit(2.f);
         runtime::kSetHdrHansStrength.Commit(50.f);
         fit_settings_page();
-        if (!hans_visible()) {
-          click(items.at(section));
-          fit_settings_page();
-        }
         check(hans_visible() && one_label() && profile::Snapshot() == initial,
-              "returning to HAnS preserves one visible advanced control without changing NR profiles");
-        interaction = "real Advanced HAnS only control, persisted zero/midpoint/default and actual per-row reset";
+              "returning to HAnS preserves one visible General control without changing NR profiles");
+        interaction = "real General HAnS control, persisted zero/midpoint/default and actual per-row reset";
       }
     }
     ImGuiID fg_switch_id = 0;
