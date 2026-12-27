@@ -11,6 +11,7 @@
 
 #include "../scene_feed.hpp"
 #include "standalone_camera_source.hpp"
+#include "scene_depth_mrt_dx12.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_camera_source {
 
@@ -404,7 +405,31 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
     uint64_t watched = 0;
     const auto cached = observer.DepthBinding(id, depth.handle, &watched);
     if (watched && SceneDepthArmed()) {
-      const auto color = (count == 1 && colors && colors->handle ? device->get_resource_from_view(*colors).handle : 0);
+      auto color = (count == 1 && colors && colors->handle ? device->get_resource_from_view(*colors).handle : 0);
+      internal::DepthRecording::Attachments attachments;
+      if (count > 1 && observer.AllowsDepthMrt(id)) {
+        attachments.unresolved = true;
+        if (count == 2 && colors && colors[0].handle && colors[1].handle) {
+          const auto first = device->get_resource_from_view(colors[0]).handle;
+          const auto second = device->get_resource_from_view(colors[1]).handle;
+          if (first && second && first != second) {
+            const auto a = device->get_resource_view_desc(colors[0]);
+            const auto b = device->get_resource_view_desc(colors[1]);
+            const auto a_desc = reinterpret_cast<ID3D12Resource*>(first)->GetDesc();
+            const auto b_desc = reinterpret_cast<ID3D12Resource*>(second)->GetDesc();
+            const auto base = [](const api::resource_view_desc& view, const D3D12_RESOURCE_DESC& allocation) {
+              return view.type == api::resource_view_type::texture_2d && view.texture.first_level == 0
+                  && view.texture.first_layer == 0 && view.format == static_cast<api::format>(allocation.Format)
+                  && mrt::Whole(allocation);
+            };
+            if (base(a, a_desc) && base(b, b_desc) && mrt::Color(a_desc.Format) && mrt::Auxiliary(b_desc.Format)
+                && a_desc.Width == b_desc.Width && a_desc.Height == b_desc.Height) {
+              color = first;
+              attachments = {second, a_desc.Format, b_desc.Format};
+            }
+          }
+        }
+      }
       uint32_t width = 0, height = 0;
       uint64_t allocation = 0;
       if (resource == watched && color && resource != color) {
@@ -420,7 +445,7 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
           }
         }
       }
-      observer.DepthTargets(id, resource, depth.handle, color, width, height, allocation);
+      observer.DepthTargets(id, resource, depth.handle, color, width, height, allocation, attachments);
     }
     if (cached && cached->depth_resource == resource) return;
     auto* dsv = (device->get_api() == api::device_api::d3d11 ? reinterpret_cast<ID3D11DepthStencilView*>(depth.handle) : nullptr);
@@ -649,6 +674,16 @@ inline void NativeDepthBarriers(ID3D12GraphicsCommandList* list, UINT count, con
   if (!SceneDepthArmed() || count == 0) return;
   if (!barriers) return InvalidateDepthRecording(list);
   internal::Observe([&] { observer.DepthBarriers(reinterpret_cast<uintptr_t>(list), {barriers, count}); });
+}
+
+inline void NativeDepthMrtPipeline(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pipeline, bool clear_state = false) noexcept {
+  if (!observer.DepthMrtArmed()) return;
+  internal::Observe([&] {
+    const auto metadata = mrt::Binding(pipeline);
+    const auto formats = metadata.value_or(mrt::Pipeline{});
+    observer.DepthMrtPipeline(reinterpret_cast<uintptr_t>(list), metadata ? std::optional{formats.reversed} : std::nullopt,
+                              formats.color, formats.auxiliary, clear_state);
+  });
 }
 
 inline void NativeDepthDraw(ID3D12GraphicsCommandList* list, UINT count, UINT instances, bool unpredicated) noexcept {

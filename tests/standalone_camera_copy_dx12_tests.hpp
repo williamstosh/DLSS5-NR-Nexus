@@ -3,6 +3,27 @@
 
 // Included in standalone_camera_source_tests.cpp with the camera fixtures.
 void TestD12DepthColorCopy() {
+  // The fixed upstream token decoder reads the executed declaration, with
+  // no RDEF part to substitute for it. Keep the ordinary MRT write guard wired.
+  std::array<uint32_t, 18> code{};
+  code[0] = camera::mrt::shader::FourCC('D', 'X', 'B', 'C');
+  code[6] = static_cast<uint32_t>(sizeof(code));
+  code[7] = 1;
+  code[8] = 36;
+  code[9] = camera::mrt::shader::FourCC('S', 'H', 'E', 'X');
+  code[10] = 28;
+  code[11] = 0x50;
+  code[12] = 7;
+  code[13] = 0x04001858u;  // dcl_resource, Texture2D
+  code[14] = 0x00107e46u;
+  code[16] = 0x5555u;
+  code[17] = 0x0100003eu;  // ret
+  Check(camera::mrt::NoStorageWrites({code.data(), sizeof(code)}), "ordinary MRT recognises an executable SRV declaration");
+  code[13] = 0x0400189cu;  // dcl_uav_typed
+  code[14] = 0x0011ee46u;
+  Check(!camera::mrt::NoStorageWrites({code.data(), sizeof(code)}), "ordinary MRT rejects an executable UAV declaration");
+  Check(!camera::mrt::NoStorageWrites({code.data(), sizeof(code) - 4}), "ordinary MRT rejects truncated bytecode");
+
   using camera::internal::BaseColorRegion;
   using camera::internal::WholeColorCopy;
   const D3D12_RESOURCE_DESC color{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = 1280, .Height = 720,
@@ -50,7 +71,8 @@ void TestD12DepthColorCopy() {
 
   enum class Case { COPY, UNRELATED, PRE_EVENT, NO_GENERATION, STALE_SOURCE, SAME_ALLOCATION, STALE_OUTPUT,
                     OTHER_LIST, RERECORD, OTHER_DESTINATION, REPEATED, OVERWRITE, TARGET_DRAW, EXTRA_DEPTH_DRAW,
-                    SOURCE_RETIRED, OUTPUT_RETIRED, REPLAY, OTHER_DISPLAY };
+                    SOURCE_RETIRED, OUTPUT_RETIRED, REPLAY, OTHER_DISPLAY,
+                    MRT, MRT_NO_PSO, MRT_DISABLED, MRT_UNKNOWN_LATE };
   const auto accepted = [=](Case test) {
     constexpr camera::Viewport full_view{.width = 1280.f, .height = 720.f};
     const auto identify = +[](ID3D12Resource* value) -> uint64_t {
@@ -75,14 +97,20 @@ void TestD12DepthColorCopy() {
     const std::array<uintptr_t, 2> buffers{displayed, rotated};
     // CanReadDepth checks only the weak owner. No real reader is submitted here.
     const std::shared_ptr<renodx::addons::dlss5::scene_feed::dx12::DepthRequest> request(owner, nullptr);
-    if (!observe.ArmDepth(token, *previous, 12, buffers, request, identify)) return false;
+    const bool mrt = test == Case::MRT || test == Case::MRT_NO_PSO || test == Case::MRT_DISABLED || test == Case::MRT_UNKNOWN_LATE;
+    if (!observe.ArmDepth(token, *previous, 12, buffers, request, identify, mrt && test != Case::MRT_DISABLED)) return false;
     observe.ResetList(LIST);
     if (observe.OffscreenAllocation(LIST, displayed) || observe.OffscreenAllocation(LIST, origin) != identify) return false;
     observe.DepthClearView(LIST, MAIN_DEPTH, MAIN_DSV);
     observe.DepthClear(native, MAIN_DSV, true);
+    constexpr auto color_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    constexpr auto auxiliary_format = DXGI_FORMAT_R16G16_FLOAT;
     observe.DepthPipeline(LIST, true);
+    if (mrt && test != Case::MRT_NO_PSO) observe.DepthMrtPipeline(native, true, color_format, auxiliary_format, false);
     observe.DepthScissor(LIST, 1280, 720);
-    observe.DepthTargets(LIST, MAIN_DEPTH, MAIN_DSV, origin, 1280, 720, test == Case::NO_GENERATION ? 0 : 7);
+    const auto attachments = mrt ? camera::internal::DepthRecording::Attachments{2400, color_format, auxiliary_format}
+                                 : camera::internal::DepthRecording::Attachments{};
+    observe.DepthTargets(LIST, MAIN_DEPTH, MAIN_DSV, origin, 1280, 720, test == Case::NO_GENERATION ? 0 : 7, attachments);
     draw();
     observe.DepthDraw(native, true);
     observe.DepthOverwrite(LIST, displayed);
@@ -102,6 +130,11 @@ void TestD12DepthColorCopy() {
       observe.DepthDraw(native, true);
     }
     if (test == Case::EXTRA_DEPTH_DRAW) observe.DepthDraw(native, true);
+    if (test == Case::MRT_UNKNOWN_LATE) {
+      observe.BindDepth(LIST, 0, 0);
+      observe.DepthTargets(LIST, 0, 0, 0, 0, 0, 0, {.unresolved = true});
+      observe.DepthDraw(native, true);
+    }
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition = {reinterpret_cast<ID3D12Resource*>(MAIN_DEPTH), 0, D3D12_RESOURCE_STATE_DEPTH_WRITE,
@@ -123,6 +156,9 @@ void TestD12DepthColorCopy() {
            && proof->MatchesColor(reinterpret_cast<ID3D12Resource*>(presented));
   };
   Check(accepted(Case::COPY), "D12 actual copy after ReShade pre-event binds current depth to the displayed buffer");
+  Check(accepted(Case::MRT), "ordinary D12 whole color copy may follow a typed two-target geometry draw");
+  Check(!accepted(Case::MRT_NO_PSO) && !accepted(Case::MRT_DISABLED) && !accepted(Case::MRT_UNKNOWN_LATE),
+        "ordinary D12 second target requires recorded formats, opt-in and coverage of later draw destinations");
   Check(accepted(Case::UNRELATED), "D12 writes to another buffer preserve a certified copy");
   Check(!accepted(Case::PRE_EVENT), "D12 a cancelled ReShade copy does not establish a transfer");
   Check(!accepted(Case::STALE_SOURCE) && !accepted(Case::NO_GENERATION), "D12 offscreen allocation must survive to copy");

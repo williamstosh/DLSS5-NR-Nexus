@@ -598,7 +598,7 @@ inline void ArmStandaloneDepthDx12(PresentStream& stream, reshade::api::command_
   request->configuration = configuration_generation.load(std::memory_order_relaxed);
   if (temporal_backend::standalone_camera_source::observer.ArmDepth(
           stream.standalone_camera_token, view, generation, std::span(buffers).first(count), request,
-          +[](ID3D12Resource* resource) -> uint64_t { return native_renderer::Texture(resource).image; })) {
+          +[](ID3D12Resource* resource) -> uint64_t { return native_renderer::Texture(resource).image; }, ordinary_queue != nullptr)) {
     stream.standalone_depth_request = std::move(request);
 #if defined(NR_NEXUS_DEV_CONTROL)
     scene_feed::dx12::depth_diagnostics::armed.fetch_add(1, std::memory_order_relaxed);
@@ -1742,10 +1742,12 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         const bool interested = discovery_enabled && full && (demand.nr || demand.fg || temporal_pass || dlaa_consumer)
             && hooks_enabled.load(std::memory_order_acquire) && Dx11NativeRoute() && D3D11OnlySession();
         bool discover = false;
+        auto motion_family = scene_feed::engine::Family::eNone;
         if (interested || stream.scene_observing || capture) {
           auto* context = reinterpret_cast<ID3D11DeviceContext*>(queue->get_native());
           renodx::utils::directx::NativeFromReShadeProxy(&context);
           if (discovery_changed && stream.scene_observing) {
+            stream.scene_engine.Reset();
             sr::scene_dx11::Reset();
             scene_feed::dx11::Reset(context);
             stream.scene_observing = false;
@@ -1845,7 +1847,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               }
             }
             const bool fields = !pair && (demand.nr || demand.fg || dlaa_consumer);
-            const auto engine = (fields || temporal_pass)
+            const bool inspect = !competing && !pair && (fields || (temporal_pass && !upstream));
+            const auto engine = inspect
                 ? stream.scene_engine.Get(output.device, static_cast<HWND>(swapchain->get_hwnd()))
                 : scene_feed::engine::Result{};
             sr::scene_dx11::OnPresent(context, stream.application_sequence, output.generation, fields, temporal_pass,
@@ -1854,8 +1857,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             stream.scene_observing = fields || temporal_pass;
             // Only the owner of the displayed surface can close a scene graph.
             // A trusted engine permutation stays on its cheap binding checks.
-            discover = !competing && !pair && (fields || (temporal_pass && !upstream))
-                && (!stream.scene_fields || stream.scene_fields->layout != 0);
+            discover = inspect && (!stream.scene_fields || stream.scene_fields->layout != 0);
+            if (discover) motion_family = engine.VerifiedFamily();
           } else if (stream.scene_observing) {
             sr::scene_dx11::Reset();
             stream.scene_engine.Reset();
@@ -1864,7 +1867,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           if (full && discovery_enabled && discovery_generation == scene_feed::Generation()) {
             scene_feed::dx11::OnPresent(context, stream.application_sequence, application->region.width,
                                         application->region.height, stream.scene_observing, output.generation,
-                                        reinterpret_cast<ID3D11Texture2D*>(color.handle), discover);
+                                        reinterpret_cast<ID3D11Texture2D*>(color.handle), discover, motion_family);
           } else {
             scene_feed::dx11::Reset(context);
           }

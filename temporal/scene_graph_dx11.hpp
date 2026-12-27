@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "scene_inputs_dx11.hpp"
+#include "scene_family_dx11.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/scene_graph.h"
 
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -33,6 +34,9 @@ struct Use {
   bool depth = false, conflicting = false;
   policy::DepthDirection direction;
   bool unclear = false;
+  uint64_t partner = 0;
+
+  uint64_t Key() const noexcept { return partner ? std::min(id, partner) : id; }
 };
 
 struct Writes {
@@ -310,7 +314,8 @@ class Tracker {
     auto& role = pass->graph;
     role = {};
     const Use* depth = nullptr;
-    const Use* motion = nullptr;
+    Use* motion = nullptr;
+    const bool temporal_vectors = ::scene_feed::engine_motion::FromTemporalPass(frame.family);
     bool multiple = false;
     for (uint32_t i = 0; i < pass->input_count; ++i) {
       const auto& input = pass->inputs[i];
@@ -321,7 +326,9 @@ class Tracker {
       auto* current = writes_[current_].Find(input.id);
       auto* previous = writes_[current_ ^ 1].Find(input.id);
       const bool written = current && current->id == input.id;
-      const bool vectors = written && current->rank && current->draws && policy::VelocityRank(input.format);
+      const bool vectors = written && current->rank && current->draws && policy::VelocityRank(input.format)
+          && !::scene_feed::engine_motion::NeverVelocity(frame.family, input.format)
+          && (!temporal_vectors || input.slot == 0);
       if (vectors) {
         if (motion) multiple = true;
         motion = current;
@@ -358,6 +365,27 @@ class Tracker {
     // its dependencies without treating the pass as a substitution point.
     if (pass->compute && !pass->groups[2]) step.temporal = false;
     if (pass->other_views) step.other = true;
+    bool adjacent = !temporal_vectors;
+    if (step.temporal && temporal_vectors) {
+      const auto partner = depth ? internal::TemporalPartner(*pass, depth->width, depth->height) : UINT32_MAX;
+      if (!motion || !depth || multiple || step.clipped || step.other || preserves || clipped || partner == UINT32_MAX) {
+        step.other = true;
+      } else {
+        const auto id = pass->inputs[partner].id;
+        const auto* written = writes_[current_].Find(id);
+        const auto* prior = writes_[current_ ^ 1].Find(id);
+        // Dunia alternates two vector textures. Preserve both generations,
+        // and reject any write to t1 or another use of t0 in this picture.
+        if (!written || written->id || motion->partner) {
+          scene.trace.Invalidate("ambiguous_vector_pair");
+          step.other = true;
+        } else {
+          role.motion_previous = partner;
+          motion->partner = id;
+          adjacent = prior && prior->id == id && prior->partner == motion->id;
+        }
+      }
+    }
     step.clipped |= clipped;
     step.preserves = preserves;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -380,7 +408,7 @@ class Tracker {
       const auto verdict = pass->compute
           ? policy::JudgeComputeEffect(reads.data(), count, writes.data(), pass->output_count, vector.width, vector.height)
           : policy::JudgePixelEffect(reads.data(), count, writes.data(), pass->output_count, vector.width, vector.height,
-                                     scene.Accepts(step, depth->id, motion->id));
+                                     scene.Accepts(step, depth->id, motion->Key()));
       if (verdict.effect == policy::GameEffect::eTemporalAa && verdict.pictures == 1 && verdict.picture >= 0
           && z.width == vector.width && z.height == vector.height && pass->output_count == 1) {
         const auto& threads = pass->shader.threads;
@@ -408,8 +436,8 @@ class Tracker {
           role.temporal = true;
           role.output = 0;
           role.accepted = !accepted && !multiple && role.layout && role.history != UINT32_MAX && !scene.trace.Incomplete()
-                          && scene.Depth() == depth->id && scene.Motion() == motion->id
-                          && scene.last.displayedSlot == role.output && scene.Accepts(step, depth->id, motion->id);
+                          && scene.Depth() == depth->id && adjacent && scene.Motion() == motion->Key()
+                          && scene.last.displayedSlot == role.output && scene.Accepts(step, depth->id, motion->Key());
 #if defined(NR_NEXUS_DEV_CONTROL)
           if (++summary.probes == 1 || role.accepted) {
             summary.pass = pass->index;
@@ -420,7 +448,7 @@ class Tracker {
             summary.compute = pass->compute;
             summary.history = !multiple && role.history != UINT32_MAX;
             summary.depth = scene.Depth() == depth->id;
-            summary.motion = scene.Motion() == motion->id;
+            summary.motion = adjacent && scene.Motion() == motion->Key();
             summary.layout = scene.Layout() == role.layout && scene.last.pipeline == step.pipeline
                              && scene.last.displayedSlot == role.output;
           }
@@ -431,7 +459,7 @@ class Tracker {
                      .layout = role.layout, .color_id = pass->inputs[role.color].id,
                      .history_id = pass->inputs[role.history].id, .output_id = out.id};
             depth_ = depth->id;
-            motion_ = motion->id;
+            motion_ = motion->Key();
             slot_ = role.output;
             if (depth->direction.known && !depth->unclear) role.reversed = depth->direction.reversed;
           }
@@ -439,7 +467,7 @@ class Tracker {
       }
     }
     if (step.temporal && !step.other && !step.clipped && step.pipeline && motion && at < scene.trace.Size()) {
-      Remember(*pass, step, at, reads.data(), count, !multiple && depth ? depth->id : 0, motion->id);
+      Remember(*pass, step, at, reads.data(), count, !multiple && depth ? depth->id : 0, motion->Key());
     }
     for (uint32_t i = 0; i < pass->output_count; ++i) {
       const auto& out = pass->outputs[i];
@@ -455,11 +483,12 @@ class Tracker {
     candidates = 0;
     for (const auto& use : writes_[current_].table) {
       if (!use.id || !use.draws || (!use.depth && !use.rank)) continue;
+      if (!use.depth && ::scene_feed::engine_motion::FromTemporalPass(frame.family) && !use.partner) continue;
       if (candidates == pool.size()) {
         scene.trace.Invalidate("candidate_capacity");
         break;
       }
-      pool[candidates++] = {use.id, use.id, !use.depth, use.draws, use.rank};
+      pool[candidates++] = {use.id, use.Key(), !use.depth, use.draws, use.rank};
     }
     FollowHistories(displayed, pool.data());
     scene.Finish(displayed, pool.data(), candidates, frame.sequence);
@@ -645,7 +674,9 @@ class Tracker {
     use->id = target.id;
     use->order = ++order_;
     use->draws += draws;
-    use->rank = depth ? 0 : policy::VelocityRank(target.format);
+    use->rank = depth || ::scene_feed::engine_motion::NeverVelocity(frame.family, target.format)
+        ? 0 : policy::VelocityRank(target.format);
+    use->partner = 0;
     use->depth = depth;
     if (!depth) return;
     const auto region = policy::RegionOf(viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height,

@@ -444,6 +444,15 @@ struct Resource {
 // A DSV from the last completed frame is only a search hint. All writing,
 // binding and transition evidence must come from one new Direct recording.
 struct DepthRecording {
+  struct Attachments {
+    uint64_t auxiliary = 0;
+    DXGI_FORMAT color_format = DXGI_FORMAT_UNKNOWN, auxiliary_format = DXGI_FORMAT_UNKNOWN;
+    bool unresolved = false;
+  };
+  Attachments attachments;
+  uint64_t drawn_auxiliary = 0;
+  DXGI_FORMAT pipeline_color = DXGI_FORMAT_UNKNOWN, pipeline_auxiliary = DXGI_FORMAT_UNKNOWN;
+  std::optional<bool> pipeline_mrt;
   uint64_t token = 0, resource = 0, target = 0, color = 0;
   uint64_t pending_clear = 0, unrelated_clear = 0;
   std::optional<bool> pipeline, clear;
@@ -467,6 +476,7 @@ struct DepthWindow {
   uint64_t color = 0, geometry = 0;
   ColorAllocation allocation = nullptr;
   bool submitted = false, invalid = false;
+  bool allow_mrt = false;
 
   bool HasBuffer(uint64_t id) const { return id && std::ranges::find(buffers, id) != buffers.end(); }
 };
@@ -619,8 +629,11 @@ class Observer {
 
   bool DepthArmed() const noexcept { return depth_queue_.load(std::memory_order_acquire) != 0; }
 
+  bool DepthMrtArmed() const noexcept { return DepthArmed() && depth_mrt_armed_.load(std::memory_order_acquire); }
+
   bool ArmDepth(uint64_t token, const FrameView& previous, uint64_t generation, std::span<const uintptr_t> buffers,
-                std::weak_ptr<scene_feed::dx12::DepthRequest> request = {}, ColorAllocation allocation = nullptr) {
+                std::weak_ptr<scene_feed::dx12::DepthRequest> request = {}, ColorAllocation allocation = nullptr,
+                bool allow_mrt = false) {
     const auto& surface = previous.surface;
     const auto& viewport = surface.viewport;
     if (token == 0 || generation == 0 || previous.frame.sequence == UINT64_MAX
@@ -637,6 +650,8 @@ class Observer {
     if (buffers.empty() || buffers.size() > window.buffers.size()) return false;
     std::ranges::copy(buffers, window.buffers.begin());
     window.allocation = allocation;
+    window.allow_mrt = allow_mrt;
+    depth_mrt_armed_.store(allow_mrt, std::memory_order_release);
     window.source = {.source = previous.source,
                      .frame = {.epoch = previous.frame.epoch, .sequence = previous.frame.sequence + 1},
                      .token = token, .generation = generation, .surface = surface,
@@ -996,6 +1011,24 @@ class Observer {
     if (auto* state = DepthList(list)) state->depth.pipeline = reversed;
   }
 
+  bool AllowsDepthMrt(uint64_t list) {
+    if (!DepthMrtArmed()) return false;
+    const std::shared_lock lock(mutex_);
+    const auto* state = DepthList(list);
+    return state && ActiveDepth(state->source.device)->allow_mrt;
+  }
+
+  void DepthMrtPipeline(uint64_t native, std::optional<bool> reversed, DXGI_FORMAT color, DXGI_FORMAT auxiliary,
+                        bool clear_state) {
+    const internal::ObservationLock lock(mutex_);
+    if (auto* state = NativeDepthList(native); state && ActiveDepth(state->source.device)->allow_mrt) {
+      state->depth.pipeline_mrt = reversed;
+      state->depth.pipeline_color = color;
+      state->depth.pipeline_auxiliary = auxiliary;
+      if (clear_state && (state->depth.attachments.auxiliary || state->depth.drawn_auxiliary)) state->depth.invalid = true;
+    }
+  }
+
   void DepthScissor(uint64_t list, uint32_t width, uint32_t height) {
     const internal::ObservationLock lock(mutex_);
     if (auto* state = DepthList(list)) {
@@ -1013,13 +1046,15 @@ class Observer {
   }
 
   void DepthTargets(uint64_t list, uint64_t resource, uint64_t view, uint64_t color, uint32_t width, uint32_t height,
-                    uint64_t allocation = 0) {
+                    uint64_t allocation = 0, internal::DepthRecording::Attachments attachments = {}) {
     const internal::ObservationLock lock(mutex_);
     auto* state = DepthList(list);
     if (!state) return;
     const auto& target = ActiveDepth(state->source.device)->source;
     auto& depth = state->depth;
     depth.target = color;
+    depth.attachments = attachments;
+    if (!ActiveDepth(state->source.device)->allow_mrt && (attachments.auxiliary || attachments.unresolved)) depth.invalid = true;
     depth.copy.target_generation = allocation;
     if (resource == target.surface.depth_resource
         && (view != target.surface.depth_view || width != target.width || height != target.height)) depth.invalid = true;
@@ -1113,10 +1148,20 @@ class Observer {
     depth.unrelated_clear = 0;
     const auto& target = ActiveDepth(state->source.device)->source;
     if (state->surface.depth_resource != target.surface.depth_resource) {
-      if (depth.drawn) depth.Overwrite(depth.target);
+      if (depth.drawn) {
+        depth.Overwrite(depth.target);
+        if (depth.attachments.auxiliary) depth.Overwrite(depth.attachments.auxiliary);
+        if (depth.attachments.unresolved) depth.invalid = true;
+      }
       return;
     }
-    if (!unpredicated || !depth.clear || depth.clear != depth.pipeline || !depth.full_scissor
+    const auto& attachments = depth.attachments;
+    const bool known_attachments = !attachments.unresolved
+        && (!attachments.auxiliary || (attachments.auxiliary != depth.resource && attachments.auxiliary != depth.target
+            && attachments.color_format == depth.pipeline_color && attachments.auxiliary_format == depth.pipeline_auxiliary))
+        && (!depth.drawn || attachments.auxiliary == depth.drawn_auxiliary);
+    const auto& pipeline = attachments.auxiliary ? depth.pipeline_mrt : depth.pipeline;
+    if (!known_attachments || !unpredicated || !depth.clear || depth.clear != pipeline || !depth.full_scissor
         || depth.copy.displayed || (depth.drawn && depth.copy.target_generation != depth.copy.origin_generation)
         || !depth.target || (depth.drawn && depth.target != depth.color)
         || state->surface != target.surface || state->surface.depth_owner != target.surface.depth_owner
@@ -1129,6 +1174,7 @@ class Observer {
       depth.copy.Geometry(depth.resource, depth.target);
     }
     depth.color = depth.target;
+    depth.drawn_auxiliary = attachments.auxiliary;
     depth.drawn = true;
   }
 
@@ -1745,7 +1791,8 @@ class Observer {
       if (list.source.device != device) continue;
       // A recycled RTV pointer must not bridge a draw to an unrelated present.
       if (member == &Surface::depth_resource && identity && list.depth.token
-          && (list.depth.target == identity || list.depth.color == identity || list.depth.copy.displayed == identity)) {
+          && (list.depth.target == identity || list.depth.color == identity || list.depth.copy.displayed == identity
+              || list.depth.attachments.auxiliary == identity || list.depth.drawn_auxiliary == identity)) {
         list.depth.invalid = true;
       }
       if (list.surface.*member == identity) {
@@ -2110,6 +2157,7 @@ class Observer {
   mutable std::shared_mutex mutex_;
   std::atomic_bool enabled_ = false;
   std::atomic_uint64_t depth_queue_ = 0;
+  std::atomic_bool depth_mrt_armed_ = false;
   std::unordered_map<uint64_t, internal::Device> devices_;
   std::unordered_map<uint64_t, internal::List> lists_;
   std::unordered_map<uint64_t, uint64_t> native_lists_;

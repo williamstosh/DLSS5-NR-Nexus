@@ -1,5 +1,6 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -18,7 +19,8 @@ using engine::Id;
 using probe::Observation;
 using probe::Place;
 static_assert(std::is_trivially_copyable_v<engine::Result>);
-static_assert(std::is_trivially_copyable_v<engine::Cache>);
+// A cache can now own an asynchronous result. The published value stays POD.
+static_assert(std::is_nothrow_move_constructible_v<engine::Cache>);
 
 void Check(bool ok, const char* message) {
   if (!ok) throw std::runtime_error(message);
@@ -42,6 +44,42 @@ void CheckVersionResource() {
     Check(probe::FileVersion(bytes).empty(), "malformed version");
     bytes[invalid] ^= 1;
   }
+}
+
+void CheckDirectories() {
+  namespace layout = probe::layout;
+  using Folder = layout::Folder;
+  const auto inspect = [](std::vector<std::string> files, std::vector<std::string> root,
+                          std::vector<std::string> managed = {}) {
+    Observation observation;
+    const std::wstring image = LR"(Q:\Synthetic\Example\bin\x64\Sample.exe)";
+    probe::AddExecutable(observation, image);
+    layout::GatherLayout(observation, image, [&](const std::wstring& dir) {
+      if (dir == LR"(Q:\Synthetic\Example\bin\x64)") return Folder{true, files};
+      if (dir == LR"(Q:\Synthetic\Example)") return Folder{true, root};
+      if (!managed.empty()) {
+        if (dir == LR"(Q:\Synthetic\Example\bin\x64\Sample_Data)") {
+          return Folder{true, {"globalgamemanagers", "managed\\"}};
+        }
+        if (dir == LR"(Q:\Synthetic\Example\bin\x64\Sample_Data\Managed)") return Folder{true, managed};
+      }
+      return Folder{};
+    });
+    return probe::Classify(observation, true);
+  };
+  Check(layout::Root(LR"(Q:\Library\common\Game)") == LR"(Q:\Library\common\Game)", "never scan the library's common directory");
+  Check(inspect({"stage.bdt", "stage.bhd"}, {}).VerifiedFamily() == Family::eFromSoftware, "FromSoftware archives");
+  Check(inspect({"fc_m64.dll"}, {"data_final\\"}).VerifiedFamily() == Family::eDunia, "Dunia parent root");
+  Check(inspect({"items.ccc", "sample_default.ini"}, {}).VerifiedFamily() == Family::eCreation, "Creation directory");
+  Check(inspect({"fc_m64.dll"}, {}).VerifiedFamily() == Family::eNone, "one directory signature remains provisional");
+  Check(inspect({"stage.bdt", "stage.bhd", "other.ccc"}, {}).VerifiedFamily() == Family::eNone,
+        "competing engines do not supply an encoding hint");
+  Check(inspect({"sample_data\\"}, {}, {"assembly-csharp.dll"}).VerifiedFamily() == Family::eUnityBuiltIn, "Unity built-in");
+  for (const auto* runtime : {"unity.renderpipelines.highdefinition.runtime.dll", "unity.renderpipelines.universal.runtime.dll"}) {
+    Check(inspect({"sample_data\\"}, {}, {runtime}).VerifiedFamily() == Family::eNone, "SRP is not built-in");
+  }
+  Check(inspect({"sample_data\\", "gameassembly.dll"}, {}, {"assembly-csharp.dll"}).VerifiedFamily() == Family::eNone,
+        "IL2CPP deployment does not prove a managed pipeline");
 }
 
 void CheckWindowCache() {
@@ -84,6 +122,7 @@ int main() try {
   Check(probe::Token("arbitrary") == Id::UNKNOWN && std::string_view(engine::Name(static_cast<Id>(255))) == "unknown",
         "unclassified names stay private");
   CheckVersionResource();
+  CheckDirectories();
   Observation game;
   game.fileVersion = "5.4.4.0";
   probe::AddExecutable(game, LR"(Q:\Synthetic\Binaries\NotTheParent\Bin\Example.exe)");

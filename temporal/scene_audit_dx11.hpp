@@ -77,10 +77,13 @@ class MotionAudit {
   static_assert(offsetof(Constants, hypothesis) == 304 && sizeof(Constants) == 304 + 32 * HYPOTHESES);
 
   struct Route {
-    uint64_t epoch, layout, shader, motion;
+    uint64_t epoch, layout, shader;
+    std::array<uint64_t, 2> motion;
     UINT width, height, output_width, output_height;
     DXGI_FORMAT color_format, motion_format;
     bool compute;
+    MotionFamily family;
+    bool valid_motion;
     bool operator==(const Route&) const = default;
   };
   struct Target {
@@ -169,19 +172,22 @@ class MotionAudit {
     if (!color.id || !motion.id || color.id == motion.id || motion.width != graph.width || motion.height != graph.height
         || color.width != graph.width || color.height != graph.height || !graph.width || !graph.height) return invalidate();
 
+    const auto profile = internal::ReadMotionProfile(pass, resources);
+    want_motion = want_motion && profile.valid;
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
     const Route route{.epoch = pass.frame.epoch, .layout = graph.layout, .shader = pass.shader.generation,
-                      .motion = motion.id, .width = graph.width, .height = graph.height,
+                      .motion = internal::MotionIdentity(pass), .width = graph.width, .height = graph.height,
                       .output_width = pass.frame.width, .output_height = pass.frame.height,
-                      .color_format = color.format, .motion_format = motion.format, .compute = pass.compute};
+                      .color_format = color.format, .motion_format = motion.format, .compute = pass.compute,
+                      .family = pass.frame.family, .valid_motion = profile.valid};
     if (device == device_ && route == route_ && pass.frame.sequence <= sequence_) return invalidate();
     if (device != device_ || route != route_ || pass.frame.sequence != sequence_ + 1) {
       Reset();
       device_ = device;
       route_ = route;
-      count_ = policy::BuildHypotheses(motion.format, hypotheses_);
-      audit_.Start(count_, hypotheses_);
+      count_ = profile.Build(motion.format, hypotheses_);
+      profile.Start(audit_, motion.format, count_, hypotheses_);
     }
     sequence_ = pass.frame.sequence;
     receipts_.Expire();
@@ -189,7 +195,7 @@ class MotionAudit {
     if (want_motion != want_motion_) {
       want_motion_ = want_motion;
       if (!audit_.FlipKnown()) {
-        audit_.Start(count_, hypotheses_);
+        profile.Start(audit_, motion.format, count_, hypotheses_);
       }
       work.history = work.phase_signs = 0;
       work.compared = false;
@@ -295,8 +301,10 @@ class MotionAudit {
              && desc.Format == input.format && resource.Get() == resources.inputs[index].Get()
              && internal::SurfaceId(resource.Get()) == input.id;
     };
-    ComPtr<ID3D11ShaderResourceView> scene, velocity, depth;
-    if (!binding(graph.motion, &velocity) || !binding(graph.color, &scene)) return invalidate();
+    ComPtr<ID3D11ShaderResourceView> scene, velocity, depth, partner;
+    if (!binding(graph.motion, &velocity) || !binding(graph.color, &scene)
+        || (graph.motion_previous != UINT32_MAX && (graph.motion_previous >= pass.input_count
+            || !binding(graph.motion_previous, &partner)))) return invalidate();
     const bool depth_bound = z && z->kind == Kind::DEPTH && z->id != motion.id && z->id != color.id
                              && z->width == graph.width && z->height == graph.height && binding(graph.depth, &depth);
     if (!want_motion && !depth_bound) return invalidate();
@@ -311,7 +319,7 @@ class MotionAudit {
           orientation_.Reset();
           work.oriented = false;
         }
-        audit_.Start(count_, hypotheses_);
+        profile.Start(audit_, motion.format, count_, hypotheses_);
         work.compared = false;
         work.history = 0;
       }
@@ -339,7 +347,7 @@ class MotionAudit {
       output->width = graph.width;
       output->height = graph.height;
     }
-    const auto reading = (proven ? policy::DecodeOf(hypotheses_[audit_.Best()], motion.width, motion.height)
+    const auto reading = (proven ? profile.Decode(hypotheses_[audit_.Best()], motion.width, motion.height)
                                  : policy::Decode{});
     const auto edges = orientation_.Verdict();
     const auto flip = policy::DecideFlip(policy::Flip::eAuto, proven, reading.flipped != 0, edges);
@@ -482,7 +490,7 @@ class MotionAudit {
       cb.grid = {width / spacing, height / spacing, spacing};
       cb.modes[3] = (compare ? count_ : 0u);
       for (UINT i = 0; i < cb.modes[3]; ++i) {
-        const auto candidate = policy::DecodeOf(hypotheses_[i], motion.width, motion.height);
+        const auto candidate = profile.Decode(hypotheses_[i], motion.width, motion.height);
         cb.hypothesis[i] = {candidate.biasX, candidate.biasY, candidate.scaleX * width / motion.width,
                             candidate.scaleY * height / motion.height};
         cb.flags[i] = {candidate.marker, candidate.flipped, candidate.curve};

@@ -145,6 +145,7 @@ void CheckHistory() {
     Check(!e.continuous && e.history_frames <= 1 && !e.phase_known && !e.camera_pair, "route or history break");
   };
   discontinuity([](Fixture& f) { ++f.pass.frame.epoch; });
+  discontinuity([](Fixture& f) { f.pass.frame.family = MotionFamily::eCreation; });
   discontinuity([](Fixture& f) { ++f.pass.frame.sequence; });
   discontinuity([](Fixture& f) { --f.pass.frame.sequence; });
   discontinuity([](Fixture& f) { ++f.pass.shader.generation; });
@@ -158,6 +159,142 @@ void CheckHistory() {
   discontinuity([](Fixture& f) { f.pass.compute = f.resources.constants_compute = false; });
   discontinuity([](Fixture& f) { f.pass.shader.buffers.reset(); });
   discontinuity([](Fixture& f) { f.resources.view_valid_bytes = 0; });
+}
+
+void CheckFamilyProfiles() {
+  namespace policy = ::scene_feed::live_policy;
+  namespace motion = ::scene_feed::engine_motion;
+  policy::Hypothesis readings[policy::kMaxHypotheses]{};
+  Fixture f(false);
+  auto& pass = f.pass;
+  auto& vectors = pass.inputs[2];
+  for (const auto family : {MotionFamily::eNone, MotionFamily::eFromSoftware, MotionFamily::eUnityBuiltIn,
+                            MotionFamily::eCreation, MotionFamily::eUnreal4, MotionFamily::eUnreal5}) {
+    pass.frame.family = family;
+    vectors.format = family == MotionFamily::eUnreal4 || family == MotionFamily::eUnreal5
+        ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R16G16_FLOAT;
+    const auto profile = internal::ReadMotionProfile(pass, f.resources);
+    const auto count = profile.Build(vectors.format, readings);
+    Check(profile.valid && count, "missing generic motion candidates");
+    policy::Audit audit;
+    profile.Start(audit, vectors.format, count, readings);
+    Check(!audit.FlipKnown() && audit.Hinted() == (family != MotionFamily::eNone), "hints do not prove readings");
+    if (family == MotionFamily::eNone) continue;
+    policy::Hypothesis expected;
+    Check(motion::UsualReading(family, vectors.format, expected)
+              && motion::IndexOf(readings, count, expected) < count, "family reading not in audit");
+  }
+  pass.frame.family = MotionFamily::eCreation;
+  vectors.format = DXGI_FORMAT_R16G16_UNORM;
+  Check(!internal::ReadMotionProfile(pass, f.resources).valid, "Creation normals cannot be motion");
+
+  pass.frame.family = MotionFamily::eDunia;
+  pass.shader.textures.set(0).set(1).set(2);
+  pass.inputs[0].slot = 2;
+  pass.inputs[0].format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  pass.inputs[1].slot = 3;
+  pass.inputs[3].slot = 4;
+  vectors.slot = 0;
+  vectors.format = DXGI_FORMAT_R8G8_UNORM;
+  pass.graph.motion_previous = pass.input_count;
+  auto& previous = pass.inputs[pass.input_count++];
+  previous = vectors;
+  previous.slot = 1;
+  previous.id = 500;
+  const auto profile = internal::ReadMotionProfile(pass, f.resources);
+  Check(profile.Build(vectors.format, readings) && readings[0].bias == policy::Bias::eDunia
+            && profile.Decode(readings[0], WIDTH, HEIGHT).curve == 2, "Dunia full-size vector pair");
+  previous.id = vectors.id;
+  Check(!internal::ReadMotionProfile(pass, f.resources).valid, "aliased motion pair");
+  previous.id = 500;
+  previous.width = vectors.width = WIDTH / 2;
+  previous.height = vectors.height = HEIGHT / 2;
+  Check(!internal::ReadMotionProfile(pass, f.resources).valid, "half-size vectors need a different coordinate mapping");
+}
+
+void CheckRespawn() {
+  namespace policy = ::scene_feed::live_policy;
+  Fixture f(false);
+  auto& pass = f.pass;
+  pass.frame.family = MotionFamily::eRespawn;
+  pass.inputs[3].width = pass.outputs[0].width = pass.frame.width = WIDTH;
+  pass.inputs[3].height = pass.outputs[0].height = pass.frame.height = HEIGHT;
+  pass.inputs[2].format = DXGI_FORMAT_R16G16_FLOAT;
+  std::array<float, 16> values{};
+  values[0] = .25f / WIDTH;
+  values[1] = -.125f / HEIGHT;
+  values[14] = 1.f - .5f / WIDTH;
+  values[15] = 1.f - .5f / HEIGHT;
+  const auto observe = [&](uint32_t n) {
+    f.Frame(n);
+    std::memcpy(f.resources.view.data(), values.data(), sizeof(values));
+    return f.history.Observe(pass, f.resources);
+  };
+  Check(!observe(0).phase_known, "Respawn needs an adjacent phase");
+  values[0] *= -1;
+  const auto e = observe(1);
+  Check(e.continuous && e.phase_known && !e.camera_pair && std::abs(e.jitter_x - .25f) < 1.e-6f
+            && std::abs(e.jitter_y - .125f) < 1.e-6f && std::abs(e.previous_jitter_x + .25f) < 1.e-6f,
+        "Respawn reports raster displacement in pixels");
+  const auto profile = internal::ReadMotionProfile(pass, f.resources);
+  policy::Hypothesis readings[policy::kMaxHypotheses]{}, expected;
+  const auto count = profile.Build(pass.inputs[2].format, readings);
+  Check(count && readings[0].bias == policy::Bias::eRespawn
+            && ::scene_feed::engine_motion::UsualReading(pass.frame.family, pass.inputs[2].format, expected),
+        "Respawn motion candidates");
+  const auto decode = profile.Decode(expected, WIDTH, HEIGHT);
+  Check(decode.biasX == -1024.f * values[0] && decode.biasY == -1024.f * values[1]
+            && decode.scaleX == -float(WIDTH) / 1024.f, "Respawn decoder uses this frame's unmodified UV offset");
+  f.resources.view_valid_bytes = 0;
+  Check(!observe(2).phase_known && !internal::ReadMotionProfile(pass, f.resources).valid, "write-only pass buffer");
+  f.resources.view_valid_bytes = 64;
+  Check(!observe(3).phase_known, "missing offset breaks adjacency");
+  values[14] -= .5f;
+  values[15] -= .5f;
+  Check(!observe(4).phase_known && !internal::ReadMotionProfile(pass, f.resources).valid, "smaller active area");
+}
+
+void CheckUnrealView() {
+  Fixture f;
+  f.pass.frame.family = MotionFamily::eUnreal4;
+  f.pass.shader.view_registers = 64;
+  f.resources.view_size = f.resources.view_bytes = f.resources.view_valid_bytes = 1024;
+  std::array<float, 256> values{};
+  values[0] = values[5] = values[11] = 1;
+  values[14] = .1f;
+  std::copy_n(values.begin(), 16, values.begin() + 16);
+  values[32] = values[37] = values[42] = values[47] = 1;
+  values[44] = .03125f;
+  values[60] = WIDTH;
+  values[61] = HEIGHT;
+  values[62] = 1.f / WIDTH;
+  values[63] = 1.f / HEIGHT;
+  std::copy_n(values.begin() + 60, 4, values.begin() + 64);
+  const auto observe = [&](uint32_t n) {
+    f.Frame(n);
+    values[8] = values[48] = (n % 2 ? -.5f : .5f) / WIDTH;
+    values[9] = values[49] = .25f / HEIGHT;
+    std::memcpy(f.resources.view.data(), values.data(), sizeof(values));
+    values[50] = values[48];
+    values[51] = values[49];
+    return f.history.Observe(f.pass, f.resources);
+  };
+  Check(!observe(0).phase_known, "unconfirmed UE phase");
+  const auto e = observe(1);
+  Check(e.camera_pair && e.phase_known && std::abs(e.jitter_x + .25f) < 1.e-6f
+            && std::abs(e.jitter_y + .125f) < 1.e-6f && e.clip_to_previous[3] == .03125f
+            && e.clip_to_previous_full[3] == .03125, "UE projection pair and ClipToPrevClip");
+  values[50] = 1;
+  Check(!observe(2).phase_known, "wrong UE previous offset");
+  values[60] = WIDTH / 2;
+  values[62] = 2.f / WIDTH;
+  Check(!observe(3).phase_known, "partial viewport");
+  values[60] = WIDTH;
+  values[62] = 1.f / WIDTH;
+  Check(!observe(4).phase_known, "view must be re-established");
+  Check(observe(5).phase_known, "adjacent full view");
+  f.pass.frame.family = MotionFamily::eUnreal5;
+  Check(!observe(6).phase_known && !observe(7).phase_known, "UE5 cannot inherit the UE4 layout");
 }
 
 void CheckShortConstants() {
@@ -181,6 +318,9 @@ void CheckShortConstants() {
 
 int main() {
   try {
+    CheckFamilyProfiles();
+    CheckRespawn();
+    CheckUnrealView();
     CheckShortConstants();
     CheckTransform(true, false);
     CheckTransform(false, true);

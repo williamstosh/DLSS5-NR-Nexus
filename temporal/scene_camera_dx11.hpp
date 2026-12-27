@@ -12,9 +12,11 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <utility>
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
 #include "scene_inputs_dx11.hpp"
+#include "scene_family_dx11.hpp"
 
 namespace renodx::addons::dlss5::scene_feed::dx11 {
 
@@ -46,11 +48,13 @@ class SceneCameraHistory {
     bool operator==(const Range&) const = default;
   };
   struct Route {
-    uint64_t epoch, shader, layout, depth, motion;
+    uint64_t epoch, shader, layout, depth;
+    std::array<uint64_t, 2> motion;
     uint32_t width, height, output_width, output_height;
     bool compute;
     std::optional<bool> reversed;
     Range globals, view;
+    MotionFamily family;
     bool operator==(const Route&) const = default;
   };
 
@@ -59,6 +63,8 @@ class SceneCameraHistory {
   std::unique_ptr<float[]> rows_;
   uint32_t next_ = 0, count_ = 0;
   Jitter jitter_, remembered_;
+  ::scene_feed::live_policy::UnrealView unreal_;
+  ::scene_feed::respawn_policy::Pass respawn_;
 
   static Range ReadRange(bool declared, uint32_t registers, uint32_t bytes, uint32_t offset,
                          uint32_t size, uint32_t available, uint32_t capacity) noexcept {
@@ -120,6 +126,39 @@ class SceneCameraHistory {
       if ((!x && !minus_x) || (!y && !minus_y)) return false;
     }
     return x != minus_x && y != minus_y;
+  }
+
+  // MFG Unlocker ReadView: ViewToClip minus ViewToClipNoAA supplies the
+  // phase. Require the exact full-size view, TemporalAAJitter echo, known
+  // matrix layout and this pass's own adjacent history before publishing.
+  bool ReadUnreal(const float* values, SceneCameraEvidence* result) noexcept {
+    namespace policy = ::scene_feed::live_policy;
+    if (route_.family != MotionFamily::eUnreal4
+        || route_.view.floats < policy::kUnrealViewBytes / sizeof(float)) return false;
+    const auto prior = std::exchange(unreal_, policy::UnrealView{});
+    policy::SceneRegion region;
+    if (!policy::UnrealViewRegion(values, route_.view.floats, route_.width, route_.height, region)
+        || region.part || region.x || region.y) return false;
+    const auto view = policy::ReadUnrealView(values, route_.view.floats, route_.width, route_.height, prior);
+    if (!view.found || !view.withoutOffset || !view.cameraKnown || view.cameraRow < 0 || view.jitterRow < 0) return false;
+    unreal_ = view;
+    if (!result->continuous || !prior.found || view.cameraRow != prior.cameraRow || view.projection != prior.projection
+        || !policy::SameBits(values[4 * view.jitterRow + 2], prior.clipX)
+        || !policy::SameBits(values[4 * view.jitterRow + 3], prior.clipY)) return true;
+    result->phase_known = true;
+    result->jitter_x = view.pixelsX;
+    result->jitter_y = view.pixelsY;
+    result->previous_jitter_x = prior.pixelsX;
+    result->previous_jitter_y = prior.pixelsY;
+    if (!route_.reversed.has_value()) return true;
+    const auto* matrix = values + 4 * view.cameraRow;
+    if (matrix[15] <= 1.e-6f) return true;
+    std::copy_n(view.camera, result->clip_to_previous.size(), result->clip_to_previous.begin());
+    for (unsigned i = 0; i < 16; ++i) {
+      result->clip_to_previous_full[4 * (i % 4) + i / 4] = double(matrix[i]) / matrix[15];
+    }
+    result->camera_pair = true;
+    return true;
   }
 
   void Resolve(SceneCameraEvidence* result) const noexcept {
@@ -185,12 +224,12 @@ class SceneCameraHistory {
         || depth.width != graph.width || depth.height != graph.height
         || motion.width != graph.width || motion.height != graph.height) return invalid();
 
-    Route route{frame.epoch, shader.generation, graph.layout, depth.id, motion.id,
+    Route route{frame.epoch, shader.generation, graph.layout, depth.id, internal::MotionIdentity(pass),
                 graph.width, graph.height, frame.width, frame.height, pass.compute, graph.reversed,
                 ReadRange(shader.buffers[0], shader.globals_registers, resources.globals_bytes,
                           resources.globals_offset, resources.globals_size, resources.globals_valid_bytes, sizeof(resources.globals)),
                 ReadRange(shader.buffers[1], shader.view_registers, resources.view_bytes,
-                          resources.view_offset, resources.view_size, resources.view_valid_bytes, sizeof(resources.view))};
+                          resources.view_offset, resources.view_size, resources.view_valid_bytes, sizeof(resources.view)), frame.family};
     if (!route.globals.floats && !route.view.floats) return invalid();
     // Two registers can bind overlapping ranges of the same buffer. One
     // projection seen at both registers cannot verify its own jitter.
@@ -202,14 +241,32 @@ class SceneCameraHistory {
     result.continuous = route == route_ && sequence_ + 1 == frame.sequence && qpc_ < pass.qpc && output_ == history.id;
     if (!result.continuous) {
       route_ = route;
+      unreal_ = {};
+      respawn_ = {};
       jitter_ = remembered_ = {};
       count_ = next_ = 0;
     }
-    if (!rows_) rows_.reset(new (std::nothrow) float[FRAMES * STRIDE]);
-    if (!rows_) return invalid();
     sequence_ = frame.sequence;
     output_ = output.id;
     qpc_ = pass.qpc;
+    if (frame.family == MotionFamily::eRespawn) {
+      const auto offset = internal::RespawnPass(pass, resources);
+      if (!offset.found || motion.format != DXGI_FORMAT_R16G16_FLOAT) return invalid();
+      result.history_frames = count_ = std::min(FRAMES, count_ + 1);
+      if (result.continuous && respawn_.found) {
+        // The pass samples at location minus offset. Nexus reports raster
+        // displacement, not the positive offset passed to the decoder.
+        result.phase_known = true;
+        result.jitter_x = -offset.offsetX * graph.width;
+        result.jitter_y = -offset.offsetY * graph.height;
+        result.previous_jitter_x = -respawn_.offsetX * graph.width;
+        result.previous_jitter_y = -respawn_.offsetY * graph.height;
+      }
+      respawn_ = offset;
+      return result;
+    }
+    if (!rows_) rows_.reset(new (std::nothrow) float[FRAMES * STRIDE]);
+    if (!rows_) return invalid();
     auto* row = rows_.get() + next_ * STRIDE;
     std::fill_n(row, STRIDE, std::numeric_limits<float>::quiet_NaN());
     std::memcpy(row, resources.globals.data(), route.globals.floats * sizeof(float));
@@ -217,6 +274,16 @@ class SceneCameraHistory {
     next_ = (next_ + 1) % FRAMES;
     count_ = std::min(FRAMES, count_ + 1);
     result.history_frames = count_;
+    const bool typed_view = unreal_.found;
+    if (ReadUnreal(row + GLOBALS, &result)) {
+      jitter_ = remembered_ = {};
+      return result;
+    }
+    // A changed typed layout cannot seed the generic periodicity check.
+    if (typed_view) {
+      next_ = count_ = 0;
+      return {};
+    }
     Learn(row);
     result.jitter = jitter_;
     if (jitter_.found) Resolve(&result);

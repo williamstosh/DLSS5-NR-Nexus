@@ -280,7 +280,8 @@ inline discovery::DisplayProof FinishGraph(ID3D11DeviceContext* context, uint64_
 // Called at the end of an actual application frame. A generated image or a
 // repeat must not open another observation window.
 inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t width, uint32_t height,
-                      bool enabled, uint64_t epoch = 0, ID3D11Texture2D* displayed = nullptr, bool discover = false) {
+                      bool enabled, uint64_t epoch = 0, ID3D11Texture2D* displayed = nullptr, bool discover = false,
+                      MotionFamily family = MotionFamily::eNone) {
   const auto generation = scene_feed::Generation();
   if (!scene_feed::Enabled() || context == nullptr || width == 0 || height == 0 || frame == UINT64_MAX
       || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) {
@@ -290,12 +291,14 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t wid
   auto& state = internal::state;
   std::unique_lock lock(state.mutex);
   internal::active_context.store(nullptr, std::memory_order_release);
-  internal::Observation next{.frame = {.sequence = frame + 1, .epoch = epoch, .width = width, .height = height},
+  internal::Observation next{.frame = {.sequence = frame + 1, .epoch = epoch, .width = width, .height = height,
+                                       .family = enabled && discover ? family : MotionFamily::eNone},
                              .scene_generation = generation,
                              .observer = (enabled ? state.observer : nullptr), .filter = state.filter};
   const auto& previous = state.current.frame;
   const bool continuous = state.current.scene_generation == generation && context == state.context && previous.epoch == epoch
-                          && previous.sequence == frame && previous.width == width && previous.height == height;
+                          && previous.sequence == frame && previous.width == width && previous.height == height
+                          && previous.family == next.frame.family;
   next.discover = next.observer && discover && displayed && epoch;
   if (next.discover || state.current.discover) {
     next.tracing = discovery::Advance(context, next.frame, displayed, next.discover, continuous, &next.reuse_views);

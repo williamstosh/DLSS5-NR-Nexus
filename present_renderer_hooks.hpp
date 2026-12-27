@@ -35,7 +35,7 @@ inline void OnStreamPipeline(ID3D12PipelineState* state, const D3D12_PIPELINE_ST
     bool ok = false;
     switch (field) {
       case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE: ok = skip.operator()<ID3D12RootSignature*>(); break;
-      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:             ok = skip.operator()<D3D12_SHADER_BYTECODE>(); break;
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:             ok = read(&graphics.VS); break;
       case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:             ok = read(&graphics.PS); break;
       case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS:
       case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
@@ -47,7 +47,7 @@ inline void OnStreamPipeline(ID3D12PipelineState* state, const D3D12_PIPELINE_ST
         ok = read(&code) && code.BytecodeLength == 0;
         break;
       }
-      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT:  ok = skip.operator()<D3D12_STREAM_OUTPUT_DESC>(); break;
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT:  ok = read(&graphics.StreamOutput); break;
       case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND:          ok = saw_blend = read(&graphics.BlendState); break;
       case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK:    ok = read(&graphics.SampleMask); break;
       case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER:     ok = skip.operator()<D3D12_RASTERIZER_DESC>(); break;
@@ -58,6 +58,8 @@ inline void OnStreamPipeline(ID3D12PipelineState* state, const D3D12_PIPELINE_ST
         D3D12_DEPTH_STENCIL_DESC1 depth{};
         ok = saw_depth = read(&depth);
         graphics.DepthStencilState.DepthEnable = depth.DepthEnable;
+        graphics.DepthStencilState.DepthWriteMask = depth.DepthWriteMask;
+        graphics.DepthStencilState.DepthFunc = depth.DepthFunc;
         graphics.DepthStencilState.StencilEnable = depth.StencilEnable;
         break;
       }
@@ -65,6 +67,8 @@ inline void OnStreamPipeline(ID3D12PipelineState* state, const D3D12_PIPELINE_ST
         D3D12_DEPTH_STENCIL_DESC2 depth{};
         ok = saw_depth = read(&depth);
         graphics.DepthStencilState.DepthEnable = depth.DepthEnable;
+        graphics.DepthStencilState.DepthWriteMask = depth.DepthWriteMask;
+        graphics.DepthStencilState.DepthFunc = depth.DepthFunc;
         graphics.DepthStencilState.StencilEnable = depth.StencilEnable;
         break;
       }
@@ -76,9 +80,10 @@ inline void OnStreamPipeline(ID3D12PipelineState* state, const D3D12_PIPELINE_ST
         ok = read(&targets);
         graphics.NumRenderTargets = targets.NumRenderTargets;
         graphics.RTVFormats[0] = targets.RTFormats[0];
+        graphics.RTVFormats[1] = targets.RTFormats[1];
         break;
       }
-      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT: ok = skip.operator()<DXGI_FORMAT>(); break;
+      case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT: ok = read(&graphics.DSVFormat); break;
       case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC:          ok = read(&graphics.SampleDesc); break;
       case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK:            ok = skip.operator()<UINT>(); break;
       case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO:           ok = skip.operator()<D3D12_CACHED_PIPELINE_STATE>(); break;
@@ -93,6 +98,9 @@ inline void OnStreamPipeline(ID3D12PipelineState* state, const D3D12_PIPELINE_ST
     if (!ok) return;
   }
   if (saw_blend && saw_depth && !graphics.BlendState.AlphaToCoverageEnable) {
+    if (graphics.NumRenderTargets == 2 && scene_feed::Enabled()) {
+      temporal_backend::standalone_camera_source::mrt::Register(state, graphics);
+    }
     OnGraphicsPipeline(state, graphics.PS, graphics.BlendState.RenderTarget[0], graphics.NumRenderTargets,
                        graphics.RTVFormats[0], graphics.DepthStencilState, graphics.SampleMask,
                        graphics.SampleDesc.Count, graphics.PrimitiveTopologyType);
@@ -118,6 +126,9 @@ struct DeviceMethod {
           if (desc && !desc->BlendState.AlphaToCoverageEnable && desc->GS.BytecodeLength == 0
               && desc->HS.BytecodeLength == 0 && desc->DS.BytecodeLength == 0
               && returned && *returned && std::get<1>(data) == __uuidof(ID3D12PipelineState)) {
+            if (desc->NumRenderTargets == 2 && scene_feed::Enabled()) {
+              temporal_backend::standalone_camera_source::mrt::Register(static_cast<ID3D12PipelineState*>(*returned), *desc);
+            }
             OnGraphicsPipeline(static_cast<ID3D12PipelineState*>(*returned), desc->PS, desc->BlendState.RenderTarget[0],
                                desc->NumRenderTargets, desc->RTVFormats[0], desc->DepthStencilState, desc->SampleMask,
                                desc->SampleDesc.Count, desc->PrimitiveTopologyType);

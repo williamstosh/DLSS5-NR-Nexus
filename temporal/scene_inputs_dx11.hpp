@@ -16,6 +16,7 @@
 #include <include/reshade.hpp>
 
 #include "../scene_feed.hpp"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/engine_motion.h"
 #if __has_include(<utils/hash.hpp>)
 #include <utils/hash.hpp>
 #else
@@ -25,6 +26,7 @@
 namespace renodx::addons::dlss5::scene_feed::dx11 {
 
 using Microsoft::WRL::ComPtr;
+using MotionFamily = ::scene_feed::engine_motion::Family;
 
 enum class Kind : uint8_t { OTHER, COLOR, DEPTH, MOTION };
 
@@ -52,6 +54,7 @@ struct Shader {
 struct Frame {
   uint64_t sequence = 0, epoch = 0;
   uint32_t width = 0, height = 0;
+  MotionFamily family = MotionFamily::eNone;
 };
 
 // Indices address the compact arrays in Pass and Resources, not register
@@ -63,6 +66,7 @@ struct GraphEvidence {
   uint32_t history = UINT32_MAX, output = UINT32_MAX;
   uint32_t width = 0, height = 0, depth_draws = 0, motion_draws = 0;
   std::optional<bool> reversed;
+  uint32_t motion_previous = UINT32_MAX;
 };
 
 // A format and a binding identify candidates only. Neither proves how the shader

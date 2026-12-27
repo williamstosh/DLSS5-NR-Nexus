@@ -25761,6 +25761,7 @@ inline void STDMETHODCALLTYPE HookedCmdClearState(
   });
   reinterpret_cast<CmdClearStateFn>(real_cmd_clear_state)(
       command_list, pipeline_state);
+  temporal_backend::standalone_camera_source::NativeDepthMrtPipeline(command_list, nullptr, true);
   if (native_renderer::has_renderer.load(std::memory_order_relaxed) && !SuppressCommandStateObservation()) {
     GuardHook([&] { native_renderer::Boundary(command_list); });
   }
@@ -25782,6 +25783,10 @@ inline void STDMETHODCALLTYPE HookedCmdSetPipelineState(
   });
   reinterpret_cast<CmdSetPipelineStateFn>(real_cmd_set_pipeline_state)(
       command_list, pipeline_state);
+  if (temporal_backend::standalone_camera_source::observer.DepthMrtArmed()) {
+    temporal_backend::standalone_camera_source::NativeDepthMrtPipeline(command_list,
+        SuppressCommandStateObservation() ? nullptr : pipeline_state);
+  }
   host_gui_dx12::ObservePipelineBound(command_list, pipeline_state);
   if (native_renderer::has_renderer.load(std::memory_order_relaxed) && !SuppressCommandStateObservation()) {
     GuardHook([&] { native_renderer::OnPipeline(command_list, pipeline_state); });

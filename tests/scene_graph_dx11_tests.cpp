@@ -22,10 +22,10 @@ Surface Color(uint64_t id) {
   return {.id = id, .width = WIDTH, .height = HEIGHT, .format = DXGI_FORMAT_R16G16B16A16_FLOAT, .kind = Kind::COLOR};
 }
 
-enum class Fault { NONE, AMBIGUOUS_MOTION, MISSING_OUTPUT, CLIPPED, OUTSIDE_VIEWPORT, UNSIZED_GROUP, CHANGED_SHADER,
+enum class Fault { NONE, REPLACED_PARTNER, OVERWRITTEN_PARTNER, AMBIGUOUS_MOTION, MISSING_OUTPUT, CLIPPED, OUTSIDE_VIEWPORT, UNSIZED_GROUP, CHANGED_SHADER,
                    SWITCH_DISPLAY, LATE_OVERWRITE, LATE_DUPLICATE, LATE_UNKNOWN, AUXILIARY, LOST_IMAGE };
 
-void Replay(bool compute, bool scaled, Fault fault = Fault::NONE) {
+void Replay(bool compute, bool scaled, Fault fault = Fault::NONE, MotionFamily family = MotionFamily::eNone) {
   const UINT width = scaled ? WIDTH / 2 : WIDTH;
   const UINT height = scaled ? HEIGHT / 2 : HEIGHT;
   discovery::Geometry geometry;
@@ -38,10 +38,19 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE) {
   discovery::Tracker tracker;
   const float normal = 1, reversed = 0;
   for (UINT n = 1; n <= 9; ++n) {
-    Frame frame{n, 23, WIDTH, HEIGHT};
+    Frame frame{n, 23, WIDTH, HEIGHT, family};
     tracker.Begin(frame);
     if (n != 7) tracker.Transfer(3, 0, Operation::Clear, n == 5 ? &normal : &reversed);
     if (n == 6) tracker.Transfer(3, 0, Operation::Clear, &normal);
+    if (family == MotionFamily::eDunia) {
+      geometry.colors[1].id = n % 2 ? 4 : 2;
+      geometry.colors[1].format = DXGI_FORMAT_R8G8_UNORM;
+    }
+    if (family == MotionFamily::eCreation) {
+      geometry.colors[2] = geometry.colors[1];
+      geometry.colors[2].id = 4;
+      geometry.colors[2].format = DXGI_FORMAT_R16G16_UNORM;
+    }
     if (n == 4 && fault == Fault::AMBIGUOUS_MOTION) {
       geometry.colors[2] = geometry.colors[1];
       geometry.colors[2].id = 4;
@@ -59,6 +68,19 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE) {
     pass.inputs[1].kind = Kind::DEPTH;
     pass.inputs[2] = geometry.colors[1];
     pass.inputs[3] = Color(10 + (n + 1) % 2);
+    if (family == MotionFamily::eCreation) pass.inputs[pass.input_count++] = geometry.colors[2];
+    if (family == MotionFamily::eDunia) {
+      pass.shader.textures.set(4);
+      pass.inputs[0].slot = 2;
+      pass.inputs[1].slot = 3;
+      pass.inputs[3].slot = 4;
+      auto& previous = pass.inputs[pass.input_count++];
+      previous = pass.inputs[2];
+      previous.slot = 1;
+      previous.id = n % 2 ? 2 : 4;
+      if (n == 4 && fault == Fault::REPLACED_PARTNER) previous.id = 5;
+      if (n == 4 && fault == Fault::OVERWRITTEN_PARTNER) tracker.Transfer(previous.id, 0, Operation::Clear);
+    }
     pass.outputs[0] = Color(10 + n % 2);
     if (n == 4) {
       if (fault == Fault::AMBIGUOUS_MOTION) pass.inputs[pass.input_count++] = geometry.colors[2];
@@ -120,6 +142,10 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE) {
             && role.history == 3 && role.output == 0, "graph selected incorrect resources");
       Check(role.width == width && role.height == height && role.depth_draws == 18 && role.motion_draws == 18,
             "wrong active area or usage");
+      if (family == MotionFamily::eDunia) {
+        Check(role.motion_previous == 4 && internal::MotionIdentity(pass) == std::array<uint64_t, 2>{2, 4},
+              "alternating temporal vectors retain both resource generations");
+      }
       if (n <= 5) Check(role.reversed == (n == 4), "clear direction");
       else Check(!role.reversed.has_value(), "unknown or conflicting depth direction");
     }
@@ -435,6 +461,10 @@ int main() {
       for (auto fault : {Fault::SWITCH_DISPLAY, Fault::LATE_OVERWRITE, Fault::LATE_DUPLICATE, Fault::LATE_UNKNOWN}) {
         Replay(compute, false, fault);
       }
+    }
+    Replay(false, false, Fault::NONE, MotionFamily::eCreation);
+    for (auto fault : {Fault::NONE, Fault::REPLACED_PARTNER, Fault::OVERWRITTEN_PARTNER}) {
+      Replay(false, false, fault, MotionFamily::eDunia);
     }
     CheckFeedback(true, true, FeedbackCase::BORROWED);
     for (auto scenario : {FeedbackCase::OVERWRITTEN, FeedbackCase::FORMAT, FeedbackCase::REORDERED, FeedbackCase::RESIZED}) {

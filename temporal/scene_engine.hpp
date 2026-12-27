@@ -5,7 +5,9 @@
 #include <tlhelp32.h>
 #include <winver.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
@@ -14,6 +16,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/engine_fingerprint.h"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/engine_motion.h"
@@ -55,6 +59,9 @@ struct Result {
   bool ContradictsUe4() const noexcept {
     return modules_complete && !ambiguous && confidence == Confidence::eKnown && id != Id::UNKNOWN
         && (id != Id::UNREAL || family == Family::eUnreal5);
+  }
+  Family VerifiedFamily() const noexcept {
+    return modules_complete && !ambiguous && confidence == Confidence::eKnown ? family : Family::eNone;
   }
   bool operator==(const Result&) const = default;
 };
@@ -179,15 +186,117 @@ inline bool AddModules(Observation& observation) {
   return GetLastError() == ERROR_NO_MORE_FILES;
 }
 
-inline Result Inspect(HWND window) {
+namespace layout {
+namespace fp = fingerprint;
+struct Folder {
+  bool read = false;
+  std::vector<std::string> names;
+};
+
+inline std::string LowerNarrow(std::wstring_view name) { return LowerName(name); }
+
+// Compile the upstream path and GatherCard logic without linking its logger,
+// settings writers, probe thread or the unrelated host.
+#include "../third_party/mfg-unlocker/source/native/scene_feed/discovery_layout.inl"
+
+// Adapted from MFG Unlocker v1.8.2 discovery.cpp (MIT, Michael Robles).
+// Directory entries are short-lived evidence. Do not inspect file contents,
+// follow child junctions, log names or publish an incomplete directory.
+inline Folder List(const std::wstring& path) {
+  constexpr size_t LIST_CAP = 400;
+  if (path.size() <= 3 || path[1] != L':') return {};
+  const auto attributes = GetFileAttributesW(path.c_str());
+  if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+      || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) return {};
+  WIN32_FIND_DATAW data{};
+  HANDLE find = FindFirstFileExW((path + L"\\*").c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr,
+                                 FIND_FIRST_EX_LARGE_FETCH);
+  if (find == INVALID_HANDLE_VALUE) return {};
+  const std::unique_ptr<void, decltype(&FindClose)> close_find(find, &FindClose);
+  Folder folder;
+  do {
+    if (!wcscmp(data.cFileName, L".") || !wcscmp(data.cFileName, L"..") || (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+    if (folder.names.size() == LIST_CAP) return {};
+    auto name = LowerNarrow(data.cFileName);
+    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) name.push_back('\\');
+    folder.names.push_back(std::move(name));
+  } while (FindNextFileW(find, &data));
+  if (GetLastError() != ERROR_NO_MORE_FILES) return {};
+  std::sort(folder.names.begin(), folder.names.end());
+  folder.read = true;
+  return folder;
+}
+
+struct Evidence {
+  std::atomic<bool> ready = false;
+  Result result;
+};
+
+struct Request {
+  HMODULE module = nullptr;
+  std::wstring path;
+  Observation observation;
+  std::weak_ptr<Evidence> target;
+
+  static void CALLBACK Inspect(PTP_CALLBACK_INSTANCE caller, void* context) noexcept {
+    std::unique_ptr<Request> request(static_cast<Request*>(context));
+    FreeLibraryWhenCallbackReturns(caller, request->module);
+    if (request->target.expired()) return;
+    try {
+      const auto& path = request->path;
+      if (path.size() < 4 || path[1] != L':' || GetDriveTypeW(path.substr(0, 3).c_str()) != DRIVE_FIXED) return;
+      GatherLayout(request->observation, path, List);
+      if (const auto target = request->target.lock()) {
+        target->result = Classify(request->observation, true);
+        target->ready.store(true, std::memory_order_release);
+      }
+    } catch (...) {
+      // Retain the immediate window and module evidence.
+    }
+  }
+};
+
+inline std::shared_ptr<Evidence> Query(std::wstring path, Observation observation) {
+  auto result = std::make_shared<Evidence>();
+  auto request = std::make_unique<Request>();
+  request->path = std::move(path);
+  request->observation = std::move(observation);
+  request->target = result;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&Request::Inspect),
+                          &request->module)) return {};
+  auto* raw = request.release();
+  if (!TrySubmitThreadpoolCallback(&Request::Inspect, raw, nullptr)) {
+    request.reset(raw);
+    FreeLibrary(request->module);
+    return {};
+  }
+  return result;
+}
+}  // namespace layout
+
+inline Result Inspect(HWND window, std::shared_ptr<layout::Evidence>& pending) {
   Observation observation;
   std::wstring path(32768, L'\0');
   const auto length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-  if (length && length < path.size()) AddExecutable(observation, std::wstring_view(path).substr(0, length));
+  if (length && length < path.size()) {
+    path.resize(length);
+    AddExecutable(observation, path);
+  } else {
+    path.clear();
+  }
   AddWindow(observation, window);
   const bool complete = AddModules(observation);
   observation.fileVersion = ExecutableVersion();
-  return Classify(observation, complete);
+  const Result initial = Classify(observation, complete);
+  if (!path.empty() && complete && !initial.ambiguous
+      && (initial.confidence != Confidence::eKnown || initial.id == Id::UNITY)) {
+    try {
+      pending = layout::Query(std::move(path), std::move(observation));
+    } catch (...) {
+      // A missing worker must not discard known engine evidence.
+    }
+  }
+  return initial;
 }
 
 }  // namespace internal
@@ -201,11 +310,15 @@ class Cache {
     if (device != device_ || window != window_) {
       device_ = device;
       window_ = window;
+      pending_.reset();
       try {
-        result_ = internal::Inspect(window);
+        result_ = internal::Inspect(window, pending_);
       } catch (...) {
         result_ = {};
       }
+    } else if (pending_ && pending_->ready.load(std::memory_order_acquire)) {
+      result_ = pending_->result;
+      pending_.reset();
     }
     return result_;
   }
@@ -216,6 +329,7 @@ class Cache {
   uintptr_t device_ = 0;
   HWND window_ = nullptr;
   Result result_;
+  std::shared_ptr<internal::layout::Evidence> pending_;
 };
 
 }  // namespace renodx::addons::dlss5::scene_feed::engine
