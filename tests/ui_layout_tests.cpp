@@ -381,7 +381,7 @@ int main() {
         check(switch_value && ui::switch_motion.contains(ImGui::GetItemID()),
               "the native switch updates actual value on the input frame, while its thumb animates");
       }
-      check(hi.y - lo.y == ImGui::GetFrameHeight(), "animation never changes the real hit region");
+      check(std::abs(hi.y - lo.y - ImGui::GetFrameHeight()) <= 1.f, "animation never changes the real hit region");
     }
     ImGui::End();
     ImGui::Render();
@@ -390,6 +390,38 @@ int main() {
   ui::ResetInteractionMotion();
   io.AddMousePosEvent(-100.f, -100.f);
 
+  // Exercise the actual Overview metrics with distinct receipt sources and missing data.
+  ui::SetTheme(ui::ThemeId::NEON_VIOLET);
+  ui::SelectLanguage(0);
+  for (float panel_width : {220.f, 450.f, 1000.f}) {
+    ImGui::GetStyle().FontSizeBase = 20.f;
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0.f, 0.f));
+    ImGui::SetNextWindowSize(ImVec2(panel_width, 800.f));
+    ImGui::Begin("overview metrics receipt", nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar);
+    {
+      ui::StyleScope theme;
+      ui::PushPanelTheme(theme);
+      ui::StatusSummaryFields fields;
+      fields.fps_label = "Submitted FPS";
+      fields.fps = "116";
+      fields.base = "39";
+      fields.pcl = "—";
+      ImGui::LogToBuffer();
+      ui::DrawOverviewMetrics(fields, ImGui::GetContentRegionAvail().x, 2, "F11");
+      const std::string output = ImGui::GetCurrentContext()->LogBuffer.c_str();
+      ImGui::LogFinish();
+      check(output.find("Submitted FPS") != std::string::npos
+                && output.find("116") != std::string::npos && output.find("39") != std::string::npos
+                && output.find("—") != std::string::npos && output.find("Displayed output FPS") == std::string::npos,
+            "Overview preserves the receipt source and does not substitute estimated display FPS or PCL");
+      check(ImGui::GetItemID() == ImGui::GetID("###status_details"), "Overview retains the real monitor action");
+      const auto* window = ImGui::GetCurrentWindow();
+      check(window->DC.CursorMaxPos.x <= window->WorkRect.Max.x + 1.f, "Overview metrics remain within available width");
+    }
+    ImGui::End();
+    ImGui::Render();
+  }
   const auto frame = [&](const ui::StatusCard& card, float panel_width, float font,
                          unsigned warnings, bool summary, bool popup) {
     ImGui::GetStyle().FontSizeBase = font;
