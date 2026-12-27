@@ -1573,6 +1573,26 @@ inline void BindNativeOutput(const OutputIdentity& identity, uint32_t viewport,
   }
 }
 
+// A successful framed tag identifies an output candidate, never a completed
+// evaluation. Callers compare the same frame's receipt across Evaluate.
+struct NativeFramedSourceTag {
+  OutputIdentity output;
+  uintptr_t resource = 0;
+  uint64_t resource_generation = 0;
+  bool operator==(const NativeFramedSourceTag&) const = default;
+};
+
+inline std::optional<NativeFramedSourceTag> CaptureNativeFramedSourceTag(uint32_t viewport, uint32_t frame) {
+  std::shared_lock lock(internal::state.mutex);
+  const auto it = internal::state.native_options.find(viewport);
+  if (it == internal::state.native_options.end()) return std::nullopt;
+  const auto* output = internal::FindOutput(it->second.output);
+  if (!output || output->native.viewport != viewport || output->native.tagged_source_frame != frame) {
+    return std::nullopt;
+  }
+  return NativeFramedSourceTag{output->identity, output->native.tagged_source, output->native.tagged_source_generation};
+}
+
 inline bool BindNativeTaggedSourceOutput(uint32_t viewport, uint32_t frame, const SourceIdentity& source) {
   if (!internal::ValidSource(source)) return false;
   std::unique_lock lock(internal::state.mutex);

@@ -2586,14 +2586,15 @@ inline std::pair<output_framerate::OutputIdentity, PresentStream*> FindStandalon
 // leaving a readable guide. Exclude owners known to be unrelated. This veto
 // never grants access to the application color or any guide.
 inline void ObservePresentSrActivity(StandaloneSrObservation observation, const void* device,
-                                      output_framerate::OutputIdentity source_owner, bool d3d11) {
+                                      output_framerate::OutputIdentity source_owner, bool d3d11,
+                                      bool direct_output = true) {
   for (auto& [_, stream] : present_streams) {
     if (stream.application_output.device != reinterpret_cast<uintptr_t>(device)
         || observation.returned_ns <= stream.application_time_ns) continue;
     const auto physical = output_framerate::FindPresentColorOwnerForRoute(stream.application_output);
     if (!physical || (source_owner && source_owner != physical)) continue;
     observation.owner = physical;
-    observation.exact_output = static_cast<bool>(source_owner);
+    observation.exact_output = direct_output && source_owner;
     const auto& previous = stream.present_sr_activity;
     const bool multiple = d3d11 && previous.d3d11 && previous.observation.owner == physical
         && previous.observation.returned_ns > stream.application_time_ns;

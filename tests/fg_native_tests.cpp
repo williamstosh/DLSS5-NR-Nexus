@@ -11,6 +11,7 @@
 #include <cmath>
 #include <future>
 #include <limits>
+#include <memory>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -8438,6 +8439,92 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           ++current.present_sr_activity.observation.owner.generation;
           Check(native::ChoosePresentSr(current, false, true) == Choice::DLAA,
               "an old swapchain generation cannot veto the current application frame");
+          {
+            // Public Streamline, with no intercepted inner NGX call.
+            struct Token final : sl::FrameToken {
+              uint32_t index = 41;
+              operator uint32_t() const override { return index; }
+            } token;
+            funnel_accounting_tests::Restore restore;
+            restore.Atomic(&native::enabled);
+            restore.Atomic(&native::vulkan_device_seen);
+            restore.Value(&native::real_streamline_evaluate);
+            restore.Value(&native::real_streamline_dlss_options);
+            native::enabled = false;
+            native::vulkan_device_seen = false;
+            static sl::Result result;
+            static bool inner;
+            result = sl::Result::eOk;
+            inner = false;
+            native::real_streamline_evaluate = +[](sl::Feature, const sl::FrameToken&,
+                const sl::BaseStructure**, uint32_t, sl::CommandBuffer*) {
+              native::streamline_output_context.native_sr_observed = inner;
+              return result;
+            };
+            native::real_streamline_dlss_options = +[](const sl::ViewportHandle&, const sl::DLSSOptions&) {
+              return sl::Result::eOk;
+            };
+            constexpr uint32_t view = 0x5A911;
+            const sl::ViewportHandle viewport(view);
+            const auto mode = [&](sl::DLSSMode value) {
+              sl::DLSSOptions options{};
+              options.mode = value;
+              Check(native::HookedStreamlineSrOptions<sl::DLSSOptions, sl::kFeatureDLSS,
+                        &native::real_streamline_dlss_options>(viewport, options) == sl::Result::eOk,
+                  "SL mode accepted");
+            };
+            sl::Resource buffer(sl::ResourceType::eTex2d, color.Get());
+            sl::Resource intermediate(sl::ResourceType::eTex2d, native_motion.Get());
+            const sl::ResourceTag tags[] = {
+                {&buffer, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent},
+                {&intermediate, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilEvaluate}};
+            const sl::BaseStructure* inputs[] = {&viewport, &tags[0], &tags[1]};
+            const auto evaluate_public = [&](uint32_t count) {
+              current.standalone_source_begin_ns = current.application_time_ns;
+              Check(native::HookedStreamlineEvaluate(sl::kFeatureDLSS, token, inputs, count, gpu.list.Get()) == result,
+                  "public SL result is unchanged");
+              current.application_time_ns = native::SteadyNowNs();
+              return native::ChoosePresentSr(current, false, true);
+            };
+            Check(evaluate_public(3) == Choice::DLAA, "an unknown SL mode cannot claim execution");
+            mode(sl::DLSSMode::eOff);
+            Check(evaluate_public(3) == Choice::DLAA, "an Off no-op cannot veto Present");
+            mode(sl::DLSSMode::eDLAA);
+            result = sl::Result::eErrorInvalidParameter;
+            Check(evaluate_public(3) == Choice::DLAA, "failed SL Evaluate cannot veto Present");
+            result = sl::Result::eOk;
+            inner = true;
+            Check(evaluate_public(3) == Choice::DLAA, "an inner NGX observer owns its own receipt");
+            inner = false;
+            Check(evaluate_public(3) == Choice::GAME_SR && !current.present_sr_activity.observation.exact_output
+                      && current.standalone_sr_activity.empty()
+                      && native::ChoosePresentSr(current, true, true) == Choice::DLAA,
+                "a public SL intermediate vetoes only the matching Present without claiming a direct write or FG");
+            Check(evaluate_public(1) == Choice::DLAA, "public SR activity expires at the next application boundary");
+            const auto secondary = gpu.Texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM);
+            const auto other = reinterpret_cast<uintptr_t>(std::addressof(secondary));
+            rate::RegisterPresentOutput(other, output.device, other, std::array{reinterpret_cast<uintptr_t>(
+                renodx::utils::directx::NativeIdentity(secondary.Get()))});
+            sl::Resource alt(sl::ResourceType::eTex2d, secondary.Get());
+            const sl::ResourceTag other_tag(&alt, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent);
+            inputs[1] = &other_tag;
+            Check(evaluate_public(3) == Choice::DLAA, "a public call for another window cannot veto this output");
+            inputs[1] = &tags[0];
+            rate::DestroyPresentOutput(other);
+            const auto generation = native::AdaptiveStreamlineTagGeneration(tags, 2);
+            renodx::addons::dlss5::fg::native_options::ObserveBackBufferTags(view, tags, 2, token.index, generation);
+            Check(native::ChoosePresentSr(current, false, true) == Choice::DLAA, "tags alone are not execution");
+            Check(evaluate_public(1) == Choice::GAME_SR, "a matching framed SL pair can veto after Evaluate succeeds");
+            Check(evaluate_public(2) == Choice::DLAA, "a partial local override cannot borrow a framed scaling tag");
+            ++token.index;
+            Check(evaluate_public(1) == Choice::DLAA, "a tagged frame cannot supply the next frame's output");
+            renodx::addons::dlss5::fg::native_options::ObserveBackBufferTags(view, tags, 2, std::nullopt, generation);
+            Check(rate::CaptureNativeLegacySourceTag(view).has_value() && evaluate_public(1) == Choice::DLAA,
+                "even a bound legacy pair cannot prove this Evaluate's output without a frame or inner resource");
+            Check(evaluate_public(3) == Choice::GAME_SR, "this Evaluate's own pair supersedes the legacy binding");
+            rate::ReleaseNativeViewport(view);
+            native::UpdateStreamlineSrViewport(sl::kFeatureDLSS, view, native::StreamlineSrEvent::RELEASED);
+          }
           native::present_streams.erase(entry);
           native::temporal_guide_estimation_enabled.store(old_estimate);
           renodx::addons::dlss5::sr::enabled.store(old_sr);

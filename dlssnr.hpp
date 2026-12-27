@@ -1909,6 +1909,7 @@ struct StreamlineOutputContext {
   bool camera_source_observed = false;
   bool camera_source_dx11 = false;
   bool native_sr_observed = false;
+  bool local_output_tagged = false;
   sl::Feature sr_feature = sl::kFeatureCommon;
   std::optional<uint32_t> sr_viewport;
   StreamlineDx12GuideStates* guide_states = nullptr;
@@ -1916,8 +1917,8 @@ struct StreamlineOutputContext {
 inline thread_local StreamlineOutputContext streamline_output_context;
 // Public SR sources are guarded by runtime_mutex. Cache invalidation is event-driven.
 inline std::unordered_set<uint64_t> streamline_sr_viewports;
-inline std::unordered_set<uint64_t> streamline_sr_disabled_viewports;
 enum class StreamlineSrEvent { ENABLED, DISABLED, RELEASED };
+inline std::unordered_map<uint64_t, StreamlineSrEvent> streamline_sr_modes;
 inline std::atomic<uint64_t> streamline_sr_revision{1};
 
 struct StreamlineOutputScope {
@@ -5503,6 +5504,7 @@ inline StreamlineOutputScope::StreamlineOutputScope(
   if (ambiguous_viewport) current.viewport.reset();
   if (current.viewport) {
     current.frame = static_cast<uint32_t>(frame);
+    current.local_output_tagged = back_buffer || scaling_output;
     if (ambiguous_tags || (back_buffer != nullptr && scaling_output != nullptr)) {
       auto& local = current.local_output.emplace();
       if (!ambiguous_tags) {
@@ -24577,7 +24579,8 @@ inline void ObservePublicStreamlineSr(sl::Feature feature, uint32_t viewport, bo
   }
   RuntimeLock lock(runtime_mutex);
   // An outer SDK Evaluate may return success without invoking SR in Off mode.
-  const bool confirmed = active && !streamline_sr_disabled_viewports.contains(key);
+  const auto mode = streamline_sr_modes.find(key);
+  const bool confirmed = active && (mode == streamline_sr_modes.end() || mode->second != StreamlineSrEvent::DISABLED);
   const bool changed = confirmed ? streamline_sr_viewports.insert(key).second : streamline_sr_viewports.erase(key) != 0;
   if (changed) streamline_sr_revision.fetch_add(1, std::memory_order_release);
   revision = streamline_sr_revision.load(std::memory_order_relaxed);
@@ -29337,8 +29340,13 @@ inline void UpdateStreamlineSrViewport(sl::Feature feature, uint32_t viewport, S
   thread_local uint64_t last_revision = 0;
   if (last_key == key && last_event == event && last_revision == streamline_sr_revision.load(std::memory_order_acquire)) return;
   RuntimeLock lock(runtime_mutex);
-  bool changed = event == StreamlineSrEvent::DISABLED
-      ? streamline_sr_disabled_viewports.insert(key).second : streamline_sr_disabled_viewports.erase(key) != 0;
+  bool changed = false;
+  if (event == StreamlineSrEvent::RELEASED) {
+    changed = streamline_sr_modes.erase(key) != 0;
+  } else {
+    const auto [mode, inserted] = streamline_sr_modes.try_emplace(key, event);
+    changed = inserted || std::exchange(mode->second, event) != event;
+  }
   if (event != StreamlineSrEvent::ENABLED) {
     changed |= streamline_sr_viewports.erase(key) != 0;
     const auto invalidate = [&](FeatureState* contract) {
@@ -30009,6 +30017,13 @@ inline sl::Result HookedStreamlineEvaluate(
     ++intercepted_streamline_dlss_evaluations;
   }
   const uint64_t nr_before = successful_evaluations.load();
+  const auto& sr_context = streamline_output_context;
+  const bool observe_public = observe_output && command_buffer && sr_context.viewport && PresentSrRequested()
+      && !InsideDirectCall() && !sr::SourceScope::current;
+  const auto configuration = observe_public ? configuration_generation.load(std::memory_order_relaxed) : 0;
+  const auto revision = observe_public ? streamline_sr_revision.load(std::memory_order_acquire) : 0;
+  const auto framed = observe_public && !sr_context.local_output_tagged
+      ? output_framerate::CaptureNativeFramedSourceTag(*sr_context.viewport, sr_context.frame) : std::nullopt;
   // Its NGX turn (ngx_serial.hpp): sl.dlss evaluates NGX inside.
   const sl::Result result = [&] {
     auto& context = streamline_output_context;
@@ -30075,6 +30090,40 @@ inline sl::Result HookedStreamlineEvaluate(
     return result;
   }();
   if (result == sl::Result::eOk) {
+    if (observe_public && (sr_context.local_output || framed) && !sr_context.native_sr_observed
+        && !sr_context.source && !sr_context.source_ambiguous) {
+      const auto returned = SteadyNowNs();
+      GuardHook([&] {
+        // With no nested NGX receipt, only a successful, explicitly enabled
+        // public call may veto Present. An unframed legacy binding can outlive
+        // Evaluate and cannot prove this frame without its inner resource.
+        StreamlineLocalOutput target;
+        if (sr_context.local_output_tagged) {
+          if (!sr_context.local_output) return;
+          target = *sr_context.local_output;
+        } else if (framed) {
+          if (framed != output_framerate::CaptureNativeFramedSourceTag(*sr_context.viewport, sr_context.frame)) return;
+          target = {framed->output, framed->resource, framed->resource_generation};
+        }
+        if (!target.owner || !target.resource || !target.resource_generation) return;
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+        list.Attach(NativeStreamlineCommandList(command_buffer));
+        Microsoft::WRL::ComPtr<ID3D12Device> device;
+        if (!list || FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return;
+        const auto* identity = renodx::utils::directx::NativeIdentity(device.Get());
+        if (reinterpret_cast<uintptr_t>(identity) != target.owner.device) return;
+        RuntimeLock lock(runtime_mutex);
+        const auto mode = streamline_sr_modes.find(StreamlineStreamKey(feature, *sr_context.viewport));
+        if (configuration != configuration_generation.load(std::memory_order_relaxed)
+            || revision != streamline_sr_revision.load(std::memory_order_acquire)
+            || mode == streamline_sr_modes.end() || mode->second != StreamlineSrEvent::ENABLED) return;
+        bool ambiguous = false;
+        const auto direct = output_framerate::FindPresentOwner(0, target.resource, &ambiguous);
+        if (ambiguous || (direct && direct != target.owner)) return;
+        ObservePresentSrActivity({.configuration = configuration, .returned_ns = returned},
+                                 identity, target.owner, false, static_cast<bool>(direct));
+      });
+    }
     GuardHook([&] { ConfirmAdaptiveSourceOutput(streamline_output_context); });
   }
   if (sr_call && streamline_output_context.sr_viewport) {
@@ -47062,7 +47111,7 @@ inline bool Shutdown(bool proof_gated) {
     synthetic_handles.clear();
     streamline_viewports.clear();
     streamline_sr_viewports.clear();
-    streamline_sr_disabled_viewports.clear();
+    streamline_sr_modes.clear();
     streamline_sr_revision.fetch_add(1, std::memory_order_release);
     streamline_handle_keys.clear();
     direct_runtime_sha256.clear();
