@@ -116,7 +116,8 @@ struct Geometry {
     }
   }
 
-  void Submit(Gpu& gpu, ID3D12Resource* color, UINT phase) {
+  void Submit(Gpu& gpu, ID3D12Resource* color, UINT phase,
+              const std::function<void(ID3D12GraphicsCommandList*)>& tag = {}) {
     const auto id = reinterpret_cast<uintptr_t>(list.Get());
     const auto resource = reinterpret_cast<uintptr_t>(depth.Get());
     const auto dsv = dsv_heap->GetCPUDescriptorHandleForHeapStart();
@@ -172,6 +173,7 @@ struct Geometry {
     }
     change(false);
     native::Transition(list.Get(), color, D3D12_RESOURCE_STATE_RENDER_TARGET, fixture::PRESENT);
+    if (tag) tag(list.Get());
     if (active) observer.CloseList(id);
     Check(SUCCEEDED(list->Close()), "ordinary game producer close");
     ID3D12CommandList* batch[]{list.Get()};
@@ -244,7 +246,7 @@ struct Companion {
   d3d12_test::TextureTransfer* readback = nullptr;
   DXGI_FORMAT expected = DXGI_FORMAT_R32_TYPELESS;
   backend::FrameDx12 input{};
-  UINT observed = 0;
+  UINT observed = 0, flow_attempts = 0;
   bool warming = false;
 
   backend::Result Record(const backend::FrameDx12& frame, backend::OutputDx12& output) noexcept {
@@ -284,6 +286,10 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
   const std::array normalized{
       gpu.Texture(size, size, DXGI_FORMAT_R16_FLOAT, NATIVE_INPUT_STATE),
       gpu.Texture(size, size, DXGI_FORMAT_R16_FLOAT, NATIVE_INPUT_STATE)};
+  auto tag_motion = gpu.Texture(size + 4, size + 4, DXGI_FORMAT_R16G16_FLOAT, NATIVE_INPUT_STATE);
+  auto tag_depth = gpu.Texture(size, size, DXGI_FORMAT_R32_FLOAT, NATIVE_INPUT_STATE);
+  upload(tag_motion.Get(), std::vector<uint32_t>((size + 4) * (size + 4), 0), NATIVE_INPUT_STATE);
+  upload(tag_depth.Get(), std::vector<float>(size * size, .625f), NATIVE_INPUT_STATE);
   auto raw_shape = gpu.Texture(size, size, DXGI_FORMAT_R32_TYPELESS);
   auto readback = gpu.CreateTextureTransfer(raw_shape.Get());
   upload(motion.Get(), std::vector<uint32_t>(size * size, 0), NATIVE_INPUT_STATE);
@@ -305,12 +311,19 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
   companion->record_shared_guides = +[](void*, const backend::FrameDx12* frame, backend::AmdFlowRefinement,
       backend::OutputDx12* guides, backend::MotionSourceDx12* origin, backend::AmdFlowReceiptDx12*,
       backend::StandaloneDepthPrefixDx12*, backend::DepthPolicy) noexcept {
-    *origin = backend::MotionSourceDx12::AMD_ESTIMATED;
+    *origin = frame->native_motion ? backend::MotionSourceDx12::NATIVE : backend::MotionSourceDx12::AMD_ESTIMATED;
     return probe.Record(*frame, *guides);
   };
   companion->record = +[](void*, const backend::FrameDx12*, backend::OutputDx12*) noexcept {
     return backend::Result::UNSUPPORTED;
   };
+  companion->stage_nvof_tuned = +[](void*, const backend::StageNvofDx12*, const backend::NvofTuningDx12*,
+                                     backend::NvofOutcomeDx12* result, backend::NvofSettingsReceiptDx12*) noexcept {
+    ++probe.flow_attempts;
+    result->result = backend::Result::UNSUPPORTED;
+    return result->result;
+  };
+  companion->discard_nvof = +[](void*, const backend::FrameDx12*) noexcept {};
   companion->commit = +[](void*, const backend::SubmittedDx12*) noexcept {};
   companion->destroy = +[](void*) noexcept {};
   std::shared_ptr<backend::client::Module> previous;
@@ -335,6 +348,7 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
     {
       addon::RuntimeLock lock(native::runtime_mutex);
       native::RetirePresentStream(&output);
+      native::ordinary_sl_guides::Clear();
       released = native::ReleasePresentPath();
     }
     addon::output_framerate::DestroyPresentOutput(key);
@@ -367,13 +381,31 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
       reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(gpu.device.Get())),
       reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output.swapchain.Get())),
       output.BackbufferIdentities());
+  funnel_accounting_tests::Restore hooks;
+  hooks.Value(&native::real_streamline_set_tag_for_frame);
+  hooks.Value(&native::real_streamline_set_constants);
+  native::real_streamline_set_tag_for_frame = +[](const sl::FrameToken&, const sl::ViewportHandle&,
+      const sl::ResourceTag*, uint32_t, sl::CommandBuffer*) { return sl::Result::eOk; };
+  native::real_streamline_set_constants = +[](const sl::Constants&, const sl::FrameToken&, const sl::ViewportHandle&) {
+    return sl::Result::eOk;
+  };
+  bool correct_view = false;
+  int bound_inverted = -1;
+  float bound_scale = 0.f;
   model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* block) {
     bound_depth = native::GetD3D12Resource(block, "DLSSNR.Depth");
     bound_motion = native::GetD3D12Resource(block, "DLSSNR.MVec");
+    bound_inverted = native::GetInt(block, "DLSSNR.DepthInverted", -1);
+    bound_scale = native::GetFloat(block, "DLSSNR.MVecScaleX");
+    correct_view = native::GetUInt(block, "DLSSNR.MVecSubrectBaseX", 0) == 2
+        && native::GetUInt(block, "DLSSNR.MVecSubrectBaseY", 0) == 1
+        && native::GetUInt(block, "DLSSNR.MVecSubrectWidth", 0) == size
+        && native::GetUInt(block, "DLSSNR.DepthSubrectWidth", 0) == size;
   };
   unsigned frame = 0, nr_writes = 0, receipts = 0;
   enum class Mode { WARM, READY, FLAT, OFF, SR, UNTRACKED };
-  const auto present = [&](Mode mode) {
+  enum class Tags { NONE, MOTION, NO_CONSTANTS, PAIR };
+  const auto present = [&](Mode mode, Tags tags = Tags::NONE) {
     const bool sr = mode == Mode::SR;
     const auto phase = mode == Mode::FLAT ? 2u : frame & 1u;
     ++frame;
@@ -382,12 +414,38 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
     probe.normalized = normalized[phase & 1].Get();
     probe.warming = mode == Mode::WARM;
     probe.input = {};
-    probe.observed = 0;
+    probe.observed = probe.flow_attempts = 0;
     const auto prior_calls = model_calls;
     const auto observed_queue = camera::SourceIdentity(&output.queue);
     const auto last = native::present_streams.find(&output);
     const auto token = last != native::present_streams.end() ? last->second.standalone_camera_token : 0;
-    geometry.Submit(gpu, color, phase);
+    const auto tag_begin = last != native::present_streams.end() ? last->second.application_time_ns : 0;
+    const bool constants_known = tags != Tags::NO_CONSTANTS;
+    const bool tagged = tags != Tags::NONE && !native::PreferEstimatedMotion();
+    constexpr uint32_t viewport = 201;
+    geometry.Submit(gpu, color, phase, [&](ID3D12GraphicsCommandList* list) {
+      if (tags == Tags::NONE) return;
+      const sl::ViewportHandle view(viewport);
+      const fixture::OutputFrameToken token(frame);
+      sl::Constants constants;
+      constants.motionVectors3D = sl::eFalse;
+      constants.cameraMotionIncluded = sl::eTrue;
+      constants.motionVectorsJittered = sl::eTrue;
+      constants.depthInverted = sl::eFalse;
+      constants.reset = sl::eFalse;
+      constants.mvecScale = {.5f, -.25f};
+      constants.jitterOffset = {.25f, -.25f};
+      sl::Resource vectors(sl::ResourceType::eTex2d, tag_motion.Get()), depth(sl::ResourceType::eTex2d, tag_depth.Get());
+      vectors.state = depth.state = NATIVE_INPUT_STATE;
+      const sl::Extent mv_rect{.top = 1, .left = 2, .width = size, .height = size};
+      const sl::Extent depth_rect{.width = size, .height = size};
+      const sl::ResourceTag resources[]{
+          {&vectors, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &mv_rect},
+          {&depth, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &depth_rect}};
+      Check((!constants_known || native::HookedStreamlineSetConstants(constants, token, view) == sl::Result::eOk)
+                && native::HookedStreamlineSetTagForFrame(token, view, resources, tags == Tags::PAIR ? 2 : 1, list)
+                    == sl::Result::eOk, "ordinary tag-only application turn");
+    });
     ComPtr<ID3D12GraphicsCommandList> untracked;
     if (mode == Mode::UNTRACKED) {
       // A second, unknown application recording must still revoke this D.
@@ -401,6 +459,21 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
       gpu.queue->ExecuteCommandLists(1, extra);
     }
     finish();
+    // Prove the original submission before NR adds a second recording that
+    // uses the same image. Keep the snapshot to verify both consumers below.
+    const auto tag_end = tagged ? native::SteadyNowNs() : 0;
+    const auto tagged_fields = [&]() -> std::optional<native::ordinary_sl_guides::Receipt> {
+      if (!tagged) return {};
+      const addon::RuntimeLock lock(native::runtime_mutex);
+      const auto owner = addon::output_framerate::MatchPresentOutput(key,
+          reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color)));
+      return native::ordinary_sl_guides::ReadApplicationTags(owner, gpu.queue.Get(), tag_begin, tag_end);
+    }();
+    if (tagged) {
+      Check(tagged_fields && tagged_fields->key.viewport == viewport && tagged_fields->key.frame == frame
+                && tagged_fields->motion.snapshot && tagged_fields->motion.texture.Get() != tag_motion.Get()
+                && !!tagged_fields->depth.texture == (tags == Tags::PAIR), "current application owns this exact private tag");
+    }
     const auto recorded_views = camera::observer.ObservedViews(observed_queue, token);
     const bool matching_view = recorded_views.size() == 1 && recorded_views.front().depth_owner.get() == geometry.depth.Get();
     const bool registered = camera::observer.HasList(reinterpret_cast<uintptr_t>(geometry.list.Get()));
@@ -436,8 +509,47 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
               << " attributed=" << delivery.discovered_depth << " delivered=" << used
               << " nr=" << model_calls - prior_calls << " pause=" << static_cast<int>(stream.ordinary_depth_pause)
               << std::endl;
-    Check(!stream.temporal_fg_owner && !stream.temporal_provider_consumer && !stream.real_guides,
-          "ordinary Present has no SDK or FG owner");
+    Check(!stream.temporal_fg_owner && !stream.temporal_provider_consumer && stream.real_guides == (!sr && tagged),
+          "ordinary Present distinguishes accepted tags from FG ownership");
+    if (tagged) {
+      Check(tag_begin == stream.standalone_source_begin_ns && tag_end <= stream.application_time_ns,
+            "the private tag was accepted in the current application interval");
+      if (!sr) {
+        const auto status = scene::Read(stream.application_output);
+        const auto& nr = status.consumers[static_cast<size_t>(scene::Consumer::NR)];
+        std::cout << "ordinary_scene_sl frame=" << frame << " constants=" << constants_known
+                  << " native_m=" << (bound_motion == tagged_fields->motion.texture.Get())
+                  << " view=" << correct_view << " scale=" << bound_scale << " inverted=" << bound_inverted
+                  << " guide_m=" << (probe.input.native_motion == bound_motion)
+                  << " read=" << tagged_fields->motion.snapshot->read.value << " fence=" << delivery.value
+                  << " flow=" << probe.flow_attempts << " sources=" << static_cast<unsigned>(nr.motion)
+                  << '/' << static_cast<unsigned>(nr.depth) << std::endl;
+        Check(nr.sequence == stream.application_sequence && nr.motion == scene::Source::GAME
+                  && bound_motion == tagged_fields->motion.texture.Get() && correct_view && !probe.flow_attempts
+                  && bound_scale == (constants_known ? .5f * size : 1.f),
+              "native M reaches NR unchanged without requesting another flow");
+        if (tags == Tags::PAIR) {
+          Check(nr.depth == scene::Source::GAME && bound_depth == tagged_fields->depth.texture.Get()
+                    && !bound_inverted && !proof.read && !probe.observed && !used,
+                "the game's own forward depth supersedes the observed reverse-Z D");
+        } else {
+          const auto& read = tagged_fields->motion.snapshot->read;
+          Check(nr.depth == scene::Source::DISCOVERED && bound_inverted == 1 && used
+                    && read && read.fence == delivery.fence && read.value == delivery.value
+                    && delivery.motion_source == backend::MotionSourceDx12::NATIVE
+                    && delivery.native_motion_source == tagged_fields->motion.identity
+                    && !delivery.HasNativePair(source.source_epoch, source.source_sequence)
+                    && probe.input.native_motion == bound_motion
+                    && probe.input.motion_view_offset_x == 2.f / (size + 4) && probe.input.motion_view_offset_y == 1.f / (size + 4)
+                    && probe.input.motion_view_scale_x == static_cast<float>(size) / (size + 4)
+                    && probe.input.motion_to_uv_x == (constants_known ? .5f : 1.f / size)
+                    && probe.input.motion_to_uv_y == (constants_known ? -.25f : 1.f / size)
+                    && probe.input.motion_includes_jitter == constants_known && probe.input.native_jitter_known == constants_known
+                    && (!constants_known || (probe.input.native_jitter_u == .25f / size && probe.input.native_jitter_v == -.25f / size)),
+                "the depth producer reads the same SL motion view and phase without claiming a game pair");
+        }
+      }
+    }
     bool sr_offer = false;
     if (sr) {
       Check(!native::NeedsPresentNrGroup() && native::EffectiveNativeDlaaEnabled()
@@ -447,6 +559,11 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
         const auto& owner = native::ordinary_present_attempts.at(&output);
         backend::FrameDx12 offered{.color = color, .source_generation = source.source_epoch,
             .source_sequence = source.source_sequence, .visible_width = size, .visible_height = size};
+        if (tagged_fields) {
+          native::BindApplicationTagsDx12(offered, *tagged_fields, false);
+          Check(offered.native_motion == tagged_fields->motion.texture.Get() && !offered.native_depth,
+                "the ordinary SR reader receives only this frame's tagged M");
+        }
         sr_offer = native::ResolveOrdinaryDepth12(stream, owner, gpu.queue.Get(), offered) == proof.read.packet->depth.Get();
         Check(sr_offer && proof.read.packet->depth.Get() != geometry.depth.Get(), "SR-only ordinary receiver sees current private D");
         offered.native_depth = geometry.depth.Get();
@@ -482,7 +599,7 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
       ++receipts;
       Check(probe.observed == 1 && proof.read && source.complete_scene && probe.input.color == color
                 && probe.input.native_depth == proof.read.packet->depth.Get() && probe.input.native_depth != geometry.depth.Get()
-                && probe.input.native_depth_inverted && !probe.input.native_motion
+                && probe.input.native_depth_inverted && !!probe.input.native_motion == tagged
                 && probe.input.source_sequence == stream.application_sequence
                 && probe.input.source_sequence == source.source_sequence && probe.input.source_generation == source.source_epoch
                 && delivery.HasGuides(source.source_epoch, source.source_sequence) && delivery.native_depth
@@ -504,8 +621,9 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
     if (used) {
       Check(mode == Mode::READY && probe.observed && delivery.discovered_depth
                 && delivery.guides.result == backend::Result::READY && delivery.guides.depth == probe.normalized
-                && model_calls == prior_calls + 1 && bound_depth == probe.normalized && bound_motion == motion.Get(),
-            "NR model receives exactly this normalized D and the companion M");
+                && model_calls == prior_calls + 1 && bound_depth == probe.normalized
+                && bound_motion == (tagged ? tagged_fields->motion.texture.Get() : motion.Get()),
+            "NR model receives this normalized D and the selected M");
 #if defined(NR_NEXUS_DEV_CONTROL)
       const auto& audit = stream.present_work.depth;
       Check(audit.attempts >= audit.admitted && audit.admitted >= audit.active && audit.active >= audit.armed
@@ -565,6 +683,24 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
   Check(addon::fg::input::route.Automatic() && native::RequestedIndependentFgEnabled() && present(Mode::READY),
         "Auto requested without an attached FG writer still supplies the NR model with current scene depth");
   native::independent_fg_enabled.store(0);
+  {
+    funnel_accounting_tests::Restore flow;
+    flow.Atomic(&native::motion_estimator);
+    flow.Atomic(&native::nvof_analysis_size);
+    flow.Atomic(&native::scene_motion_comparison);
+    native::motion_estimator = 1;
+    native::nvof_analysis_size = static_cast<uint32_t>(backend::NvofAnalysisSize::COMPATIBLE);
+    Check(present(Mode::READY, Tags::MOTION) && present(Mode::READY, Tags::MOTION),
+          "consecutive motion-only turns retain the same Direct depth watch");
+    Check(present(Mode::READY, Tags::NO_CONSTANTS), "absent SL constants keep the tag's pixel units and unknown phase");
+    Check(present(Mode::READY) && probe.flow_attempts == 1, "missing M requests optical flow again");
+    native::scene_motion_comparison = 1;
+    Check(present(Mode::READY, Tags::MOTION) && probe.flow_attempts == 1,
+          "explicit comparison estimates M and still uses this turn's discovered D");
+    native::scene_motion_comparison = 0;
+    present(Mode::READY, Tags::PAIR);
+  }
+  reach(Mode::READY, "ordinary D recovers after the tagged pair");
   present(Mode::UNTRACKED);
   reach(Mode::READY, "ordinary protection recovers after an unknown submission");
   present(Mode::FLAT);
@@ -669,6 +805,7 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
   native::enabled = false;
   addon::sr::enabled = true;
   reach(Mode::SR, "SR-only selection must resolve the genuine current reader");
+  Check(present(Mode::SR, Tags::MOTION), "an accepted SL M still permits the current SR depth read");
   native::independent_fg_enabled.store(1);
   Check(present(Mode::SR), "an unattached Auto request preserves the current ordinary SR depth reader");
   native::independent_fg_enabled.store(0);

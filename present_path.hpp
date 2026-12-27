@@ -1394,6 +1394,8 @@ inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const
 inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream, IUnknown* color,
                                                    IUnknown* queue, bool d3d11, bool dlaa_source = false);
 inline bool OrderStandaloneDx12GuideRead(const PresentGuideSet& capture, ID3D12CommandQueue* queue);
+inline void BindApplicationTagsDx12(temporal_backend::FrameDx12& frame, const ordinary_sl_guides::Receipt& tags,
+                                    bool force_flow);
 #if defined(NR_NEXUS_DEV_CONTROL)
 inline void TraceDx12GuideDecision(PresentStream& stream, ID3D12Resource* color, ID3D12CommandQueue* queue,
                                    const PresentGuideSet* selected, const char* consumer, bool nr_picked = false);
@@ -1554,7 +1556,7 @@ inline ID3D12Resource* ResolveOrdinaryDepth12(const PresentStream& stream, const
   const auto& lease = stream.ordinary_depth_owner;
   const auto& proof = stream.standalone_depth12;
   const auto configuration = configuration_generation.load(std::memory_order_relaxed);
-  if (!lease || !proof.read || !frame.color || !queue || frame.reset || frame.native_depth || frame.native_motion
+  if (!lease || !proof.read || !frame.color || !queue || frame.reset || frame.native_depth
       || !owner.AdmitsNativeDlaa() || owner.effects_may_have_written || owner.monitor_configuration != configuration
       || owner.output != stream.application_output || owner.swapchain != lease->frontend
       || owner.output.generation != lease->generation || proof.read.packet->frontend_owner.lock() != lease
@@ -7110,8 +7112,14 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         }
       }
     }
+    // The NR block keeps the original tagged M. Let the depth producer use
+    // that same view and phase instead of running a second motion pass.
+    if (!guides && sl_guides && target.ordinary_sl_motion && !needs_motion && !target.temporal_native_depth) {
+      BindApplicationTagsDx12(source_frame, *sl_guides, target.scene_force_flow);
+    }
+    const bool tagged_motion = !guides && sl_guides && source_frame.native_motion;
     source_frame.want_estimated_depth = needs_depth || (target.temporal_fg_consumer && !separate_flow);
-    const auto nvof = RequestedTemporalNvof();
+    const auto nvof = tagged_motion ? temporal_backend::NvofOptionDx12{} : RequestedTemporalNvof();
     const auto owner = ordinary_present_attempts.find(reinterpret_cast<const void*>(target.ordinary_attempt.owner));
     const bool same_attempt = target.ordinary_attempt && owner != ordinary_present_attempts.end()
         && owner->second.attempt == target.ordinary_attempt;
@@ -7145,6 +7153,9 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
               nullptr, 0, nullptr, nvof, target.temporal_xefg_camera && !separate_flow ? &kStandaloneCameraShader : nullptr,
               nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, false, depth_policy,
               false, false, native_only, nullptr, nullptr, false, depth_input)) {
+        if (tagged_motion && stream.temporal_nr_guides.motion_source == temporal_backend::MotionSourceDx12::NATIVE) {
+          stream.temporal_nr_guides.native_motion_source = sl_guides->motion.identity;
+        }
         if (depth_input) stream.PublishOrdinaryDepth12(stream.temporal_nr_guides);
         if (separate_flow) {
           const auto& flow = stream.temporal_nr_guides;
@@ -7158,6 +7169,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
           if (target.temporal_delivery != nullptr) *target.temporal_delivery = *guide_delivery;
         }
       }
+      if (tagged_motion && read_point) sl_guides->motion.MarkRead(read_point);
       if (native_guides_match && read_point) {
         guides->standalone_readers.emplace_back(std::move(read_point.fence), read_point.value);
       }

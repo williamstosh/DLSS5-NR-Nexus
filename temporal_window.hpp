@@ -1100,7 +1100,7 @@ inline ID3D12CommandQueue* BeginOrdinaryDepth12(PresentStream& stream, reshade::
   const auto& current = stream.temporal_source.pair.current;
   if (!stream.temporal_source_new || stream.temporal_source_pending || !stream.temporal_source.pair.continuous
       || stream.temporal_media_source.associated || stream.temporal_game_reset || stream.fg_multiplier != 1
-      || stream.real_guides || stream.temporal_activity || stream.temporal_fg_owner || stream.temporal_provider_consumer
+      || stream.temporal_activity || stream.temporal_fg_owner || stream.temporal_provider_consumer
       || current.output != stream.application_output || current.output.view || current.content != temporal_guides::Content::APPLICATION
       || current.source.kind != present_frame_policy::SourceKind::APPLICATION
       || current.source.generation != current.output.generation || current.source.sequence != stream.application_sequence
@@ -1125,6 +1125,11 @@ inline ID3D12CommandQueue* BeginOrdinaryDepth12(PresentStream& stream, reshade::
       || owner.queue != reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(direct))
       || owner.backbuffer != reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color))
       || output_framerate::MatchPresentColorOwner(current.output, owner.backbuffer) != current.output) return nullptr;
+  // real_guides describes the previous NR turn and includes motion-only
+  // tags. Only a current, readable depth tag can fill this role.
+  const auto tags = ordinary_sl_guides::ReadApplicationTags(current.output, direct,
+      stream.standalone_source_begin_ns, stream.application_time_ns);
+  if (tags && tags->depth.texture) return nullptr;
   const auto order = standalone_camera_queue_order.load(std::memory_order_acquire);
   if (order && (!stream.ordinary_depth_owner || order->queue != direct)) return nullptr;
   if (!order && stream.ordinary_depth_owner) return nullptr;

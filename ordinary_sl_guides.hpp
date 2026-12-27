@@ -400,7 +400,7 @@ inline std::optional<Receipt> Read(uint32_t viewport, std::optional<uint32_t> fr
 inline std::optional<Receipt> ReadApplication(output_framerate::OutputIdentity owner, ID3D12CommandQueue* queue,
                                               int64_t begin, int64_t end,
                                               const output_framerate::SourceIdentity* native_source = nullptr) {
-  if (!owner || !queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return std::nullopt;
+  if (frames.empty() || !owner || !queue || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return std::nullopt;
   const auto physical = output_framerate::FindPresentColorOwnerForRoute(owner);
   if (!physical) return std::nullopt;
   const auto in_turn = [&](int64_t stamp) { return stamp > begin && stamp <= end; };
