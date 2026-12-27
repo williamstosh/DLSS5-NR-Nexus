@@ -8,7 +8,9 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <vector>
 
+#include "scene_camera_fixture.hpp"
 #include "scene_ue4_fixture.hpp"
 #include "sr/scene_dx11.hpp"
 
@@ -18,6 +20,7 @@ using Microsoft::WRL::ComPtr;
 namespace sr = renodx::addons::dlss5::sr;
 namespace scene = sr::scene_dx11;
 namespace rate = renodx::addons::dlss5::output_framerate;
+namespace engine = renodx::addons::dlss5::scene_feed::engine;
 
 scene::ue4::test::Fixture fixture;
 ComPtr<ID3D11Device> device;
@@ -115,7 +118,8 @@ sr::DispatchResult Evaluate(const sr::FrameDx11& frame) noexcept {
   reset = frame.reset;
   private_request = frame.source == sr::Source::TEMPORAL && frame.context && (!active || frame.context == active)
       && frame.immediate == fixture.context.Get() && frame.render_width == render_width && frame.render_height == render_height
-      && frame.output_width == 32 && frame.output_height == 24 && frame.frame_time_ms > 0
+      && frame.output_width == fixture.pass.frame.width && frame.output_height == fixture.pass.frame.height
+      && frame.frame_time_ms > 0
       && frame.mv_scale_x == render_width && frame.mv_scale_y == render_height && !frame.motion_jittered && frame.motion_low_res
       && frame.depth_inverted && frame.hdr && frame.auto_exposure && !frame.exposure.resource
       && frame.pre_exposure == (fixture.resources.constants_valid ? (fixture.pass.frame.sequence % 2 ? .25f : .5f) : 1.f)
@@ -152,6 +156,110 @@ sr::DispatchResult Evaluate(const sr::FrameDx11& frame) noexcept {
   return next_result;
 }
 
+// Exercise the real owner and its single-consumption GPU ticket. The shader
+// has no game-specific identity. Independent motion in two bands disambiguates
+// a row reflection from a sign change. All samples initially have game MV.
+void CheckAuditedMotion(ID3D11DeviceContext* context) {
+  namespace feed = renodx::addons::dlss5::scene_feed::dx11;
+  using namespace feed::camera_test;
+  scene::Reset();
+  Check(fixture.Setup(context, WIDTH, HEIGHT), "generic temporal fixture");
+  auto& pass = fixture.pass;
+  auto& resources = fixture.resources;
+  pass.shader.crc32 = 0xABCDEF;
+  pass.shader.generation = 1901;
+  pass.shader.globals_registers = 1;
+  pass.shader.view_registers = 4;
+  pass.graph = {.temporal = true, .accepted = true, .layout = 3, .color = 1, .depth = 2, .motion = 3,
+                .history = 5, .output = 0, .width = WIDTH, .height = HEIGHT, .depth_draws = 2,
+                .motion_draws = 1, .reversed = true};
+  fixture.UseCpuView();
+  resources.globals_valid_bytes = 16;
+  resources.view_valid_bytes = 64;
+  auto& texture = resources.inputs[3];
+  auto& view = fixture.srvs[3];
+  D3D11_TEXTURE2D_DESC desc{};
+  texture->GetDesc(&desc);
+  desc.Format = DXGI_FORMAT_R32G32_FLOAT;
+  ComPtr<ID3D11Texture2D> actual;
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, texture.ReleaseAndGetAddressOf()))
+            && SUCCEEDED(device->CreateShaderResourceView(texture.Get(), nullptr, view.ReleaseAndGetAddressOf()))
+            && feed::internal::ReadSurface(view.Get(), pass.frame, 3, 0, desc.Format, &pass.inputs[3], &actual),
+        "generic velocity binding");
+  desc.Width = desc.Height = 1;
+  desc.Usage = D3D11_USAGE_STAGING;
+  desc.BindFlags = desc.MiscFlags = 0;
+  desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  ComPtr<ID3D11Texture2D> sync;
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &sync)), "test-only completion sample");
+  std::vector<uint32_t> color(WIDTH * HEIGHT);
+  std::vector<std::array<float, 2>> motion(WIDTH * HEIGHT);
+  const auto before = scene::Snapshot();
+  const auto original_calls = calls;
+  bool saw_motion = false, saw_depth = false;
+  const auto draw = [&](UINT n, bool hole, bool needs_motion) {
+    if (n) Check(fixture.Advance(), "generic history exchange");
+    WriteProjection(resources, n);
+    fixture.Bind();
+    for (UINT y = 0; y < HEIGHT; ++y) {
+      const int dx = y < HEIGHT / 2 ? 4 : -6;
+      const int dy = y < HEIGHT / 2 ? 2 : 4;
+      for (UINT x = 0; x < WIDTH; ++x) {
+        UINT key = ((x + n * dx) >> 1) * 0x219C8975u ^ ((y + n * dy) >> 1) * 0xF32119DBu;
+        key ^= key >> 13;
+        color[y * WIDTH + x] = (key * 0x85EBCA6Bu) >> 31 ? 0x781e03c0u : 0u;
+        motion[y * WIDTH + x] = {float(dx) / WIDTH, float(dy) / HEIGHT};
+      }
+    }
+    if (hole) motion[WIDTH + 1][0] = std::numeric_limits<float>::quiet_NaN();
+    context->UpdateSubresource(resources.inputs[1].Get(), 0, nullptr, color.data(), WIDTH * 4, 0);
+    context->UpdateSubresource(texture.Get(), 0, nullptr, motion.data(), WIDTH * 8, 0);
+    scene::OnPresent(context, pass.frame.sequence - 1, pass.frame.epoch, true, true, Evaluate, Retire,
+                     {}, 0, false, nullptr, {}, needs_motion);
+    Check(!scene::OnPass(context, pass, resources) && calls == original_calls, "generic evidence preserves original TAA");
+    const D3D11_BOX box{0, 0, 0, 1, 1, 1};
+    context->CopySubresourceRegion(sync.Get(), 0, 0, 0, 0, texture.Get(), 0, &box);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    Check(SUCCEEDED(context->Map(sync.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "finish test commands");
+    context->Unmap(sync.Get(), 0);
+    const auto frame = pass.frame.sequence;
+    Check(!scene::Read(context, frame + 1, pass.frame.epoch), "wrong sequence cannot claim motion");
+    auto fields = scene::Read(context, frame, pass.frame.epoch);
+    if (fields && fields->depth) saw_depth = true;
+    if (fields && fields->motion) {
+      const auto stats = scene::Snapshot();
+      Check(!hole && needs_motion && fields->discovered_motion && fields->coverage && fields->previous_jitter_known
+                && fields->jitter_known && stats.convention_known && stats.raw_includes_jitter
+                && stats.native_pixels == WIDTH * HEIGHT && !stats.unknown_pixels,
+            "only full game coverage and proven raster convention authorize motion");
+      Check(scene::Read(context, frame, pass.frame.epoch) && scene::Snapshot().motion_checks == stats.motion_checks,
+            "a second reader shares the same ticket");
+      saw_motion = true;
+    }
+    return fields;
+  };
+  UINT n = 0;
+  for (; n < 240 && !saw_motion; ++n) draw(n, false, true);
+  const auto learned = scene::Snapshot();
+  if (!saw_motion) {
+    std::fprintf(stderr, "graph history=%u jitter=%u motion=%u convention=%u checks=%llu receipts=%llu\n",
+                 learned.camera_frames, learned.jitter_period, learned.audit_pairs, learned.convention_votes,
+                 static_cast<unsigned long long>(learned.motion_checks), static_cast<unsigned long long>(learned.motion_receipts));
+  }
+  Check(saw_motion && saw_depth && learned.motion_deliveries == before.motion_deliveries + 1, "graph to consumer");
+  const auto sparse = draw(n++, true, true);
+  Check(sparse && sparse->depth && !sparse->motion && scene::Snapshot().unknown_pixels == 1,
+        "one invalid pixel withholds motion and retains verified depth");
+  const auto recovered = draw(n++, false, true);
+  Check(recovered && recovered->motion && recovered->depth, "coverage recovery uses the new base");
+  const auto checks = scene::Snapshot().motion_checks;
+  const auto depth_only = draw(n++, false, false);
+  Check(depth_only && depth_only->depth && !depth_only->motion && scene::Snapshot().motion_checks == checks,
+        "depth-only demand retains verified row order without dispatching motion");
+  scene::Reset();
+  std::puts("PASS DX11 graph, motion convention, full coverage, sparse rejection and recovery");
+}
+
 }  // namespace
 
 int main() try {
@@ -184,9 +292,10 @@ int main() try {
     ComPtr<ID3D11ShaderResourceView> history;
     immediate->CSGetShader(&shader, nullptr, nullptr);
     immediate->CSGetUnorderedAccessViews(0, 1, &output);
-    immediate->CSGetShaderResources(5, 1, &history);
+    const auto history_slot = pass.input_count - 1;
+    immediate->CSGetShaderResources(history_slot, 1, &history);
     Check(shader.Get() == fixture.shader.Get() && output.Get() == fixture.output.Get()
-          && history.Get() == fixture.srvs[5].Get(), "CS, u0 and t5 restored");
+          && history.Get() == fixture.srvs[history_slot].Get(), "CS, output and history restored");
     immediate->CopyResource(readback.Get(), resources.outputs[0].Get());
     D3D11_MAPPED_SUBRESOURCE mapped{};
     Check(SUCCEEDED(immediate->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "read committed color");
@@ -534,6 +643,97 @@ void main(uint3 tid : SV_DispatchThreadID) {
   scene::Reset();
   rate::DestroyPresentOutput(1);
   rate::DestroyPresentOutput(2);
+
+  // An unlisted shader needs both a proven temporal pass and a compatible
+  // engine. Exercise both UE4 history slots through the production scheduler.
+  constexpr engine::Result unreal{.id = engine::Id::UNREAL, .family = engine::Family::eUnreal4,
+                                  .confidence = engine::Confidence::eKnown, .modules_complete = true};
+  auto incompatible = unreal;
+  incompatible.family = engine::Family::eUnreal5;
+  for (bool stencil : {false, true}) {
+    fixture = {};
+    Check(fixture.SetupEngine(immediate.Get(), stencil, stencil) && !scene::ue4::KnownShader(pass.shader.crc32),
+          "compile unlisted five-input TAA or six-input TAAU");
+    desc.Width = pass.frame.width;
+    desc.Height = pass.frame.height;
+    Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, readback.ReleaseAndGetAddressOf())), "engine staging target");
+    const auto start = calls;
+    const auto step = [&](engine::Result evidence, bool blocked = false, bool needs_fields = true) {
+      Check(fixture.Advance(pass.frame.sequence % 2 ? .5f : .25f), "exchange discovered history");
+      scene::OnPresent(immediate.Get(), pass.frame.sequence - 1, pass.frame.epoch, needs_fields, true,
+                       Evaluate, Retire, {}, 0, blocked, nullptr, evidence);
+    };
+    step({});
+    observe(false);
+    step({});
+    observe(false);
+    Check(read() && continuous && !delivered && calls == start, "unknown engine cannot replace a matching pass");
+    step(incompatible, false, false);
+    observe(false);
+    Check(!read() && calls == start, "known UE5 contradicts the UE4 decoder");
+    step(unreal);
+    observe(false);
+    Check(read() && !continuous && !delivered, "identity change starts fresh history");
+    step(unreal);
+    observe(true);
+    const auto direct = read();
+    Check(direct && delivered && continuous && reset && private_request && calls == start + 1
+          && direct->layout == pass.graph.layout && direct->shader_generation == pass.shader.generation
+          && direct->history_id == pass.inputs[pass.graph.history].id, "confirmed engine and graph authorize direct SR");
+    step(unreal, true);
+    observe(false);
+    Check(read() && continuous && !delivered && calls == start + 1, "upstream keeps ownership and still gets guides");
+    step(unreal);
+    observe(true);
+    Check(reset && calls == start + 2, "upstream exit resets engine SR");
+    step(unreal);
+    pass.graph.accepted = false;
+    observe(false);
+    Check(!read() && calls == start + 2, "unproven graph cannot publish guides or write output");
+    pass.graph.accepted = true;
+    step(unreal);
+    observe(false);
+    Check(read() && !continuous, "missing pass breaks engine history");
+    step(unreal);
+    ++pass.graph.layout;
+    observe(false);
+    Check(read() && !continuous && calls == start + 2, "changed graph invalidates recycled history");
+    step(unreal);
+    const auto history = pass.graph.history;
+    const auto saved_id = pass.inputs[history].id;
+    pass.inputs[history].id = UINT64_MAX;
+    observe(false);
+    Check(read() && !continuous && calls == start + 2, "same layout with unrelated history cannot take over");
+    pass.inputs[history].id = saved_id;
+    step(unreal);
+    std::memcpy(resources.view.data() + 126 * 16 + 8, &wrong_phase, sizeof(wrong_phase));
+    fixture.Bind();
+    observe(false);
+    Check(read() && !continuous && calls == start + 2, "history identity cannot override a phase mismatch");
+    step(unreal);
+    observe(true);
+    Check(reset && calls == start + 3, "new layout recovers on its own adjacent history");
+    step(unreal);
+    resources.globals[8] = std::byte{1};
+    fixture.Bind();
+    observe(false);
+    Check(!read() && calls == start + 3, "camera cut preserves the original dispatch");
+    resources.globals[8] = std::byte{};
+    step(unreal);
+    observe(false);
+    Check(read() && !continuous, "first post-cut frame seeds new history");
+    fixture.UseGpuView();
+    step(unreal);
+    observe(true, red());
+    Check(read() && continuous && !delivered && private_request && reset && calls == start + 4,
+          "GPU engine gate requires a delivery receipt");
+    receipt(pass.frame.sequence, true);
+    Check(!scene::Poll(immediate.Get(), pass.frame.epoch) && read() && !delivered,
+          "one GPU confirmation without double-counting as a direct commit");
+    scene::Reset();
+  }
+  CheckAuditedMotion(immediate.Get());
+  std::puts("PASS DX11 unlisted UE4 TAA and TAAU engine evidence, fallback and recovery");
   std::puts("PASS DX11 upstream ownership, incomplete guides and recovery");
   std::printf("NR_RELEASE_PARITY scene-taa-dx11 upstream calls=%llu commits=%llu yielded=%llu skipped=%llu\n",
               static_cast<unsigned long long>(attempts), static_cast<unsigned long long>(commits),

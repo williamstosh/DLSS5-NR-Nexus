@@ -1977,6 +1977,7 @@ int main(int argc, char** argv) {
         uint32_t mode = native::kPresentGuidesOptional;
         bool stale = false, wrong_output = false, force_flow = false, taau = false;
         bool game_motion = false, game_depth = false;
+        bool audited = false, no_motion = false, no_depth = false;
       };
       const auto decoded_frame = [&](DecodedCase test) {
         native::present_guides.store(test.mode);
@@ -1986,8 +1987,8 @@ int main(int argc, char** argv) {
         const auto& motion = (test.taau ? low_motion : present_motion);
         const auto& depth = (test.taau ? low_depth : present_depth);
         const bool aligned = !test.stale && !test.wrong_output;
-        const bool reconstruct = aligned && !test.game_motion && !test.force_flow;
-        const bool discover = aligned && !test.game_depth;
+        const bool supplied = aligned && !test.game_motion && !test.force_flow && !test.no_motion;
+        const bool discover = aligned && !test.game_depth && !test.no_depth;
         const auto before = nr_receipt();
         const auto outside = native::guide_depth_window_outside_frames.load();
         for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 8; ++attempt) {
@@ -2025,11 +2026,13 @@ int main(int argc, char** argv) {
               .frame = {.sequence = stream.application_sequence - test.stale, .epoch = identity.generation,
                         .width = full.width + test.wrong_output, .height = full.height},
               .width = grid.width, .height = grid.height, .jitter_x = -.375f, .jitter_y = .125f,
-              .motion = motion, .depth = depth};
+              .motion = motion, .depth = depth, .discovered_motion = test.audited, .jitter_known = !test.audited};
+          if (test.no_motion) stream.scene_fields->motion.Reset();
+          if (test.no_depth) stream.scene_fields->depth.Reset();
           native::RunPresentPath(&application.queue, &application, false, native::OrdinaryPresentColorTurn::PRESENT);
           native::EndOrdinaryPresentAttempt(present);
           const auto receipt = nr_receipt();
-          if (test.mode == native::kPresentGuidesRequired && !test.game_motion) {
+          if (test.mode == native::kPresentGuidesRequired && !test.game_motion && !(test.audited && supplied)) {
             Check(model_calls == calls && copies == copy_backs && receipt.sequence == before.sequence,
                 "a decoded field cannot satisfy required game motion or create a consumption receipt");
             return;
@@ -2050,7 +2053,7 @@ int main(int argc, char** argv) {
                     << " calls=" << model_calls - calls << " copies=" << copy_backs - copies << '\n';
           Check(model_calls == calls + 1 && copy_backs == copies + 1 && model.motion && model.depth,
               "decoded guides reach a single D3D11 bridge model and color write");
-          const auto expected_motion = (reconstruct ? grid : full);
+          const auto expected_motion = (supplied ? grid : full);
           const auto expected_depth = (discover ? grid : full);
           Check(model.motion == twins.motion12 && model.depth == twins.depth12
                     && model.motion_view == expected_motion && model.depth_view == expected_depth
@@ -2063,7 +2066,7 @@ int main(int argc, char** argv) {
                     && model.motion_scale_y == (test.game_motion ? 1.f : static_cast<float>(expected_motion.height))
                     && model.jitter_x == 0.f && model.jitter_y == 0.f && model.depth_inverted == !test.game_depth,
               "UV motion scales by the bound grid, current color has no jitter and only game depth is forward Z");
-          if (test.taau && reconstruct) {
+          if (test.taau && supplied) {
             Check(std::memcmp(Read11(twins.motion11, 4).data(), uv_pixels.data(), uv_pixels.size() * sizeof(uint32_t)) == 0,
                 "the shared motion texture retains both signed UV channels through the last texel");
           }
@@ -2072,13 +2075,14 @@ int main(int argc, char** argv) {
                 "the shared depth texture retains the reversed Z field through the last texel");
           }
           Check(params::GetD3D11Resource(&stream.parameters, NVSDK_NGX_Parameter_MotionVectors)
-                    == (test.game_motion ? game_motion : (reconstruct ? motion.Get() : stream.neutral_motion11))
+                    == (test.game_motion ? game_motion : (supplied ? motion.Get() : stream.neutral_motion11))
                     && params::GetD3D11Resource(&stream.parameters, NVSDK_NGX_Parameter_Depth)
                     == (test.game_depth ? game_depth : (discover ? depth.Get() : stream.neutral_depth11)),
               "the selected DX11 textures match the frame, independently of source diagnostics");
           Check(receipt.count == before.count + 1 && receipt.sequence == stream.application_sequence
                     && receipt.motion == (test.game_motion ? scene::Source::GAME
-                        : (reconstruct ? scene::Source::RECONSTRUCTED : scene::Source::NEUTRAL))
+                        : (supplied ? (test.audited ? scene::Source::DISCOVERED : scene::Source::RECONSTRUCTED)
+                                    : scene::Source::NEUTRAL))
                     && receipt.depth == (test.game_depth ? scene::Source::GAME
                         : (discover ? scene::Source::DISCOVERED : scene::Source::NEUTRAL)),
               "the actual NR receipt follows each verified field independently");
@@ -2088,6 +2092,12 @@ int main(int argc, char** argv) {
       };
       decoded_frame({});
       decoded_frame({.mode = native::kPresentGuidesRequired});
+      decoded_frame({.mode = native::kPresentGuidesRequired, .taau = true, .audited = true, .no_depth = true});
+      decoded_frame({.mode = native::kPresentGuidesRequired, .stale = true, .audited = true});
+      decoded_frame({.mode = native::kPresentGuidesRequired, .audited = true, .no_motion = true});
+      decoded_frame({.audited = true, .no_motion = true});
+      decoded_frame({.taau = true, .game_depth = true, .audited = true});
+      decoded_frame({.taau = true, .game_motion = true, .audited = true});
       decoded_frame({.stale = true});
       decoded_frame({.taau = true});
       decoded_frame({.wrong_output = true, .taau = true});
@@ -2456,9 +2466,16 @@ int main(int argc, char** argv) {
           fields.depth = present_depth;
           const native::BridgeDeviceLock section(context.Get());
           Check(section.OwnsSection(), "the fixture owns the immediate context for decoded fields");
-          for (const auto& [force, phase_x] : {std::pair{false, .25f}, std::pair{true, .25f}, std::pair{false, .75f}}) {
+          struct SceneCase {
+            bool force = false, audited = false, missing_phase = false;
+            float phase_x = .25f;
+          };
+          for (const auto& [force, audited, missing_phase, phase_x] : {SceneCase{}, SceneCase{.force = true},
+                   SceneCase{.phase_x = .75f}, SceneCase{.audited = true}, SceneCase{.audited = true, .missing_phase = true}}) {
+            fields.discovered_motion = audited;
+            fields.jitter_known = !missing_phase;
             fields.jitter_x = phase_x;
-            const bool flow = force || phase_x > .5f;
+            const bool flow = force || missing_phase || phase_x > .5f;
             pair.previous = pair.current;
             sample.application_sequence = ++pair.current.source.sequence;
             Check(!native::StandaloneSceneFieldsDx11(sample), "an older decode cannot supply the current source");
@@ -2470,9 +2487,9 @@ int main(int argc, char** argv) {
                 .source_sequence = sample.application_sequence, .visible_width = fields.width, .visible_height = fields.height};
             auto& scene_delivery = sample.standalone_guides;
             Check(native::ReadStandaloneFieldsDx11(&sample, &scene_input, nullptr, selected, true, force, [&] {
-                    Check(scene_input.native_depth && scene_input.native_depth_inverted && scene_input.native_jitter_known
-                              && scene_input.native_jitter_u == fields.jitter_x / fields.width
-                              && scene_input.native_jitter_v == fields.jitter_y / fields.height
+                    Check(scene_input.native_depth && scene_input.native_depth_inverted && scene_input.native_jitter_known == !missing_phase
+                              && (missing_phase || (scene_input.native_jitter_u == fields.jitter_x / fields.width
+                                  && scene_input.native_jitter_v == fields.jitter_y / fields.height))
                               && (scene_input.native_motion != nullptr) == !flow && !scene_input.motion_includes_jitter
                               && scene_input.motion_to_uv_x == 1.f && scene_input.motion_to_uv_y == 1.f,
                         "decoded device depth and unjittered UV vectors keep their field units");
@@ -2484,7 +2501,9 @@ int main(int argc, char** argv) {
             WaitForGpu(scene_delivery.fence.Get(), scene_delivery.value);
             Check(scene_delivery.discovered_depth && !scene_delivery.HasGameMotion() && !scene_delivery.native_pair_capture
                       && native::StandaloneDepthSource(scene_delivery) == feed::Source::DISCOVERED
-                      && native::StandaloneMotionSource(scene_delivery) == (flow ? feed::Source::AMD : feed::Source::RECONSTRUCTED),
+                      && scene_delivery.HasNativeMotion() == (audited && !flow)
+                      && native::StandaloneMotionSource(scene_delivery) == (flow ? feed::Source::AMD
+                          : (audited ? feed::Source::DISCOVERED : feed::Source::RECONSTRUCTED)),
                 "forcing optical flow replaces only motion and clears the previous reconstruction receipt");
             const backend::WindowFrameDx12 guided_frame{.motion = scene_delivery.guides.motion, .depth = scene_delivery.guides.depth,
                 .source_epoch = sample.temporal_epoch, .source_sequence = sample.application_sequence};

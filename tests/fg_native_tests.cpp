@@ -6950,9 +6950,24 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                   && !resolve().camera.available,
               "a reconstructed texture cannot authorize native-only FG or an unrelated camera");
         delivery.reconstructed_motion = false;
+        delivery.discovered_motion = true;
+        Check(delivery.HasNativeMotion() && !delivery.HasGameMotion() && !stamp(4, {.25f, -.125f})
+                  && !delivery.HasNativePair(7, 4),
+            "audited game motion is real but cannot claim a captured SDK pair");
+        delivery.discovered_motion = false;
         delivery.discovered_depth = true;
         Check(delivery.HasGameMotion() && !stamp(4, {.25f, -.125f}) && !delivery.HasNativePair(7, 4),
               "a discovered depth texture cannot borrow the SR pair receipt");
+        auto mixed = delivery;
+        mixed.native_depth_inverted = true;
+        const auto stamp_phase = [&](uintptr_t depth_source, uint64_t sequence, float phase) {
+          return mixed.StampGameMotionPhase(capture.native_motion_source, depth_source, 7, sequence, {phase, -.125f});
+        };
+        Check(!stamp_phase(mixed.native_depth_source, 3, .25f) && !stamp_phase(mixed.native_depth_source + 1, 4, .25f)
+                  && !stamp_phase(mixed.native_depth_source, 4, .625f) && !mixed.game_motion_phase_known
+                  && stamp_phase(mixed.native_depth_source, 4, .25f) && mixed.game_motion_phase_known
+                  && mixed.native_jitter_pixels == std::array{.25f, -.125f} && !mixed.HasNativePair(7, 4),
+            "current SDK motion keeps its own phase beside discovered depth without acquiring SDK pair ownership");
         delivery.discovered_depth = false;
         const bool stamped = stamp(4, {.25f, -.125f});
         const auto pending = resolve();

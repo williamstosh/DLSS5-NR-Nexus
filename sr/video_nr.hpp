@@ -95,7 +95,7 @@ class D3DGuides {
       if (!delivery.HasGuides(source.source_epoch, source.source_sequence) || !delivery.context
           || (!delivery.guides.motion_ready && !delivery.guides.depth_ready)
           || (!CarrierSrRequested() && GuideMode() == kPresentGuidesRequired && (!delivery.guides.motion_ready
-              || !delivery.HasGameMotion()))) return;
+              || !delivery.HasNativeMotion()))) return;
       const auto image = frame.input->GetDesc();
       if (delivery.context->width != image.Width || delivery.context->height != image.Height) return;
       const auto completed = delivery.fence->GetCompletedValue();
@@ -109,7 +109,7 @@ class D3DGuides {
       reader_ = producer.ReserveReader(delivery);
       if (reader_) {
         delivery_ = delivery;
-        if (CarrierSrRequested() && delivery.HasGameMotion()) {
+        if (CarrierSrRequested() && delivery.HasNativeMotion()) {
           carrier_flow_ = producer.EstimatedMotion(delivery);
         }
         interval_ms_ = stream.application_interval_ms;
@@ -460,7 +460,7 @@ class NrStages {
         && guides->motion_ready && guides->motion != nullptr;
     const bool depth_ready = guides && (guides->result == temporal_backend::Result::READY
         || guides->result == temporal_backend::Result::WARMING) && guides->depth_ready && guides->depth != nullptr;
-    const bool native_motion = motion_ready && delivery->HasGameMotion();
+    const bool native_motion = motion_ready && delivery->HasNativeMotion();
     if (target.guide_mode == kPresentGuidesRequired && !native_motion) {
       CountNrDecline(NrDeclineReason::kPresentNoGuides);
       return false;

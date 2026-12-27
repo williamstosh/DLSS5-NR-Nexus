@@ -805,6 +805,7 @@ struct OrdinaryRecordingFace {
 struct PresentStream {
   output_framerate::OutputIdentity application_output;
   std::optional<scene_feed::dx11::ue4::Fields> scene_fields;
+  scene_feed::engine::Cache scene_engine;
   bool scene_observing = false;
   bool scene_active = false;
   native_fg_input::Receipt native_input;
@@ -8945,7 +8946,14 @@ inline void RunPresentPath(
       && (!ordered_dx11 || guides->dx11_ordered_motion);
   bool native_depth_present = guides != nullptr && (d3d11 ? guides->depth11 != nullptr : guides->depth != nullptr)
       && (!ordered_dx11 || guides->dx11_ordered_depth);
-  const bool required_guides_ready = game_pair || (comparing_clean_frame ? native_motion_present && native_depth_present
+  const auto& fields = stream.scene_fields;
+  const bool aligned = application_frame && d3d11 && fields
+      && application.region == temporal_guides::Rect{.width = back_width, .height = back_height}
+      && SceneFieldsMatchDx11(*fields, output.generation, stream.application_sequence, back_width, back_height);
+  const bool have_scene_motion = aligned && temporal_pair.continuous && !stream.temporal_game_reset && fields->motion
+      && (!guides || !guides->contract.frame_reset);
+  const bool required_guides_ready = game_pair || (have_scene_motion && fields->discovered_motion)
+      || (comparing_clean_frame ? native_motion_present && native_depth_present
       : native_motion_present && (present_temporal_source ? target.temporal_native_current : native_depth_present));
   if (guides_mode == kPresentGuidesRequired && !required_guides_ready) {
     if (comparing_clean_frame) {
@@ -9011,9 +9019,6 @@ inline void RunPresentPath(
   using SceneSource = scene_feed::Source;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> scene_motion, scene_depth;
   if (application_frame) {
-    const auto& fields = stream.scene_fields;
-    const bool aligned = d3d11 && fields && application.region == temporal_guides::Rect{.width = back_width, .height = back_height}
-        && SceneFieldsMatchDx11(*fields, output.generation, stream.application_sequence, back_width, back_height);
     const bool game_motion = game_pair || native_motion_present;
     const bool game_depth = game_pair || native_depth_present;
     const bool jitter = game_pair || (guides != nullptr && LookJitter(guides->contract).has_value()
@@ -9021,10 +9026,11 @@ inline void RunPresentPath(
     const bool stable_pair = temporal_pair.continuous && !stream.temporal_game_reset && target.temporal_native_current
         && (game_pair ? !stream.standalone_guides.reset : new_frame && !guides->contract.frame_reset);
     const scene_feed::Evidence evidence{
-        .motion = game_motion || (aligned && temporal_pair.continuous && fields->motion != nullptr),
+        .motion = game_motion || have_scene_motion,
         .depth = game_depth || (aligned && fields->depth != nullptr),
-        .jitter = jitter || aligned, .exact_view = stable_pair && game_motion && game_depth && jitter,
-        .motion_source = (game_motion ? SceneSource::GAME : SceneSource::RECONSTRUCTED),
+        .jitter = jitter || (aligned && fields->jitter_known), .exact_view = stable_pair && game_motion && game_depth && jitter,
+        .motion_source = (game_motion ? SceneSource::GAME
+            : (have_scene_motion && fields->discovered_motion ? SceneSource::DISCOVERED : SceneSource::RECONSTRUCTED)),
         .depth_source = (game_depth ? SceneSource::GAME : SceneSource::DISCOVERED)};
     const auto selection = scene_feed::Resolve(application, {
         .nr = guides_mode != kPresentGuidesNever, .require_native_motion = guides_mode == kPresentGuidesRequired,
@@ -9036,9 +9042,9 @@ inline void RunPresentPath(
     native_motion_present &= selection.native_motion;
     native_depth_present &= selection.native_depth;
     // Retain the exact decoded fields through the bridge's runtime lock handoff.
-    if (selection.reconstructed_motion) scene_motion = fields->motion;
+    if (!game_motion && (selection.reconstructed_motion || selection.native_motion)) scene_motion = fields->motion;
     if (selection.native_depth && !game_depth) scene_depth = fields->depth;
-    target.scene_motion = (selection.native_motion ? SceneSource::GAME
+    target.scene_motion = (selection.native_motion ? evidence.motion_source
         : (scene_motion ? SceneSource::RECONSTRUCTED : SceneSource::NEUTRAL));
     target.scene_depth = (selection.native_depth ? evidence.depth_source : SceneSource::NEUTRAL);
   }
@@ -9204,13 +9210,17 @@ inline void RunPresentPath(
       target.base_frame.roles = static_cast<uint32_t>(((uint64_t{1} << group.count) - 1) << group.begin);
     }
   }
-  target.temporal_native_motion = (game_pair && !target.scene_force_flow) || native_motion_present;
+  target.temporal_native_motion = (game_pair && !target.scene_force_flow) || native_motion_present
+      || target.scene_motion == SceneSource::DISCOVERED;
   target.temporal_native_depth = game_pair || native_depth_present || scene_depth;
   target.temporal_native_depth_source = game_pair ? stream.standalone_guides.native_depth_source
       : (native_depth_present ? guides->native_depth_source
           : (scene_depth ? reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(scene_depth.Get())) : 0));
   if (scene_depth || scene_motion) target.temporal_native_current = true;
-  if (d3d11 && target.temporal_native_current && target.temporal_native_motion) {
+  if (scene_motion && fields->jitter_known && std::isfinite(fields->jitter_x) && std::isfinite(fields->jitter_y)) {
+    target.temporal_native_jitter_uv = std::array{fields->jitter_x / fields->width, fields->jitter_y / fields->height};
+  }
+  if (d3d11 && target.temporal_native_current && native_motion_present) {
     // The final color has already been de-jittered. Only the original guide's
     // raster still needs the captured phase; neither NR nor the FG camera changes.
     target.look_native_jitter_uv = LookJitter(guides->contract);
@@ -9218,12 +9228,12 @@ inline void RunPresentPath(
   }
   std::shared_ptr<const StreamlineCameraFrame> dx11_camera;
   uintptr_t dx11_camera_motion = 0, dx11_camera_depth = 0;
-  if (d3d11 && target.temporal_fg_consumer && target.temporal_native_motion && !scene_depth) {
+  if (d3d11 && target.temporal_fg_consumer && native_motion_present) {
     const auto* actual_guides = SelectStandaloneNativeGuides(stream, back11,
         renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(queue->get_native())), true);
     if (actual_guides != guides) {
       // A compatible NR capture can predate the actual frame.
-      target.temporal_native_depth_source = 0;
+      if (!scene_depth) target.temporal_native_depth_source = 0;
     } else if (contract.has_jitter && contract.input_width != 0 && contract.input_height != 0
                && !contract.output_subrects_enabled && contract.output_x == 0 && contract.output_y == 0
                && std::isfinite(contract.jitter_x) && std::isfinite(contract.jitter_y)) {
@@ -9236,8 +9246,10 @@ inline void RunPresentPath(
         target.temporal_native_jitter_uv =
             std::array{contract.jitter_x / contract.input_width, contract.jitter_y / contract.input_height};
         dx11_camera_motion = actual_guides->native_motion_source;
-        dx11_camera_depth = actual_guides->native_depth_source;
-        if (target.temporal_xefg_camera) dx11_camera = StandaloneStreamlineCamera11(stream, actual_guides);
+        if (!scene_depth) {
+          dx11_camera_depth = actual_guides->native_depth_source;
+          if (target.temporal_xefg_camera) dx11_camera = StandaloneStreamlineCamera11(stream, actual_guides);
+        }
       }
     }
   }
@@ -9382,10 +9394,16 @@ inline void RunPresentPath(
     if (target.temporal_delivery != nullptr) {
       target.temporal_delivery->edited = written_color.pass_count != 0;
       target.temporal_delivery->nr_workload = written_color.workload;
-      if (target.temporal_native_current && target.temporal_native_motion && target.temporal_native_depth
-          && target.temporal_native_jitter_uv) {
-        target.temporal_delivery->StampNativePair(serial, dx11_camera_motion, dx11_camera_depth,
-            target.temporal_source_generation, target.temporal_source_sequence, {contract.jitter_x, contract.jitter_y});
+      if (target.temporal_native_current && native_motion_present && target.temporal_native_jitter_uv) {
+        if (scene_depth && target.temporal_delivery->discovered_depth) {
+          // The verified phase belongs to the SDK motion. This depth did
+          // not come from the SDK and cannot authorize its camera or pair.
+          target.temporal_delivery->StampGameMotionPhase(dx11_camera_motion, target.temporal_native_depth_source,
+              target.temporal_source_generation, target.temporal_source_sequence, {contract.jitter_x, contract.jitter_y});
+        } else if (native_depth_present) {
+          target.temporal_delivery->StampNativePair(serial, dx11_camera_motion, dx11_camera_depth,
+              target.temporal_source_generation, target.temporal_source_sequence, {contract.jitter_x, contract.jitter_y});
+        }
       }
       PublishStandaloneStreamlineCamera(stream, dx11_camera, *target.temporal_delivery, guides,
                                        target.temporal_source_generation, target.temporal_source_sequence);
@@ -9401,7 +9419,7 @@ inline void RunPresentPath(
     if (target.temporal_delivery != nullptr && target.temporal_delivery->nr_used_estimated_guides) {
       present_guides_estimated.fetch_add(1, std::memory_order_relaxed);
     } else if (serial != 0 || written_color.scene_depth == SceneSource::DISCOVERED
-               || written_color.scene_motion == SceneSource::RECONSTRUCTED) {
+               || written_color.scene_motion == SceneSource::RECONSTRUCTED || written_color.scene_motion == SceneSource::DISCOVERED) {
       present_guides_real.fetch_add(1, std::memory_order_relaxed);
     } else {
       present_guides_neutral.fetch_add(1, std::memory_order_relaxed);

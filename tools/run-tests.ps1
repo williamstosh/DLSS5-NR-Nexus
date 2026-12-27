@@ -466,28 +466,28 @@ foreach ($item in $Suite) {
         $link = @('d3d11.lib','dxgi.lib','dxguid.lib','d3dcompiler.lib','user32.lib')
         if ($item -in 'scene-engine','scene-camera-dx11') { $link = @('user32.lib') }
         if ($item -eq 'scene-receipts-dx11') { $link += 'd3d12.lib' }
-        if ($item -eq 'scene-audit-dx11') {
-            # Use private headers from the current HLSL even when the add-on has not been rebuilt.
-            $fxc = (Resolve-Path -LiteralPath (Join-Path $SourceRoot '.local/shader-tools/fxc.exe')).Path
-            $embed = (Resolve-Path -LiteralPath (Join-Path (Split-Path $BuildProject -Parent) 'Release/embed_file.exe')).Path
-            $upstream = Join-Path $SourceRoot 'third_party/mfg-unlocker/source/native/scene_feed/shaders'
-            $auditInputs = @($fxc, $embed, (Join-Path $upstream 'compose.hlsl'), (Join-Path $upstream 'compose_layout.hlsli'),
-                             (Join-Path $SourceRoot 'shaders/scene_audit_phase.hlsli'))
-            $headers = Join-Path $directory 'embed'
-            [void][IO.Directory]::CreateDirectory($headers)
-            foreach ($shader in 'scene_audit_decode','scene_audit_luma','scene_audit_motion') {
-                $hlsl = Join-Path $SourceRoot "shaders/$shader.cs_5_0.hlsl"
-                $cso = Join-Path $directory "$shader.cso"
-                $header = Join-Path $headers "$shader.h"
-                Register-TestDisposable -Directory $directory -Path $cso
-                & $fxc $hlsl /T cs_5_0 /D __SHADER_TARGET_MAJOR=5 /D __SHADER_TARGET_MINOR=0 /Gec /nologo /O3 /Qstrip_reflect /E main /Fo $cso
-                if ($LASTEXITCODE) { throw "Scene audit shader compilation failed: $shader" }
-                & $embed $cso $header
-                if ($LASTEXITCODE -or !(Test-Path -LiteralPath $header -PathType Leaf)) { throw "Scene audit embedding failed: $shader" }
-                $auditInputs += $hlsl
-            }
-            $arguments += "/I$directory"
+    }
+    if ($item -in 'scene-audit-dx11','scene-taa-dx11','sr-fsr2-dx11','sr-fsr2-dx12','sr-fsr2-vk','sr-fsr3-dx11') {
+        # Use private headers from the current HLSL even when the add-on has not been rebuilt.
+        $fxc = (Resolve-Path -LiteralPath (Join-Path $SourceRoot '.local/shader-tools/fxc.exe')).Path
+        $embed = (Resolve-Path -LiteralPath (Join-Path (Split-Path $BuildProject -Parent) 'Release/embed_file.exe')).Path
+        $upstream = Join-Path $SourceRoot 'third_party/mfg-unlocker/source/native/scene_feed/shaders'
+        $auditInputs = @($fxc, $embed, (Join-Path $upstream 'compose.hlsl'), (Join-Path $upstream 'compose_layout.hlsli'),
+                         (Join-Path $SourceRoot 'shaders/scene_audit_phase.hlsli'))
+        $headers = Join-Path $directory 'embed'
+        [void][IO.Directory]::CreateDirectory($headers)
+        foreach ($shader in 'scene_audit_decode','scene_audit_luma','scene_audit_motion') {
+            $hlsl = Join-Path $SourceRoot "shaders/$shader.cs_5_0.hlsl"
+            $cso = Join-Path $directory "$shader.cso"
+            $header = Join-Path $headers "$shader.h"
+            Register-TestDisposable -Directory $directory -Path $cso
+            & $fxc $hlsl /T cs_5_0 /D __SHADER_TARGET_MAJOR=5 /D __SHADER_TARGET_MINOR=0 /Gec /nologo /O3 /Qstrip_reflect /E main /Fo $cso
+            if ($LASTEXITCODE) { throw "Scene audit shader compilation failed: $shader" }
+            & $embed $cso $header
+            if ($LASTEXITCODE -or !(Test-Path -LiteralPath $header -PathType Leaf)) { throw "Scene audit embedding failed: $shader" }
+            $auditInputs += $hlsl
         }
+        $arguments += "/I$directory"
     }
     if ($item -in @('cross-api-color','cross-api-sr','cross-api-source-tuning','temporal-ffx-vulkan','sr-policy','sr-driver')) { $link = @() }
     if ($item -in @('sr-policy','cross-api-sr')) { $arguments += "/I$HostRoot/external/DLSS/include" }

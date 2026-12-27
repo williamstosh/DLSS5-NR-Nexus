@@ -14,6 +14,9 @@
 #include <utility>
 
 #include "../output_framerate.hpp"
+#include "../temporal/scene_audit_dx11.hpp"
+#include "../temporal/scene_camera_dx11.hpp"
+#include "../temporal/scene_engine.hpp"
 #include "../temporal/scene_ue4_dx11.hpp"
 #include "frame_dx11.hpp"
 #include "scene_gate_dx11.hpp"
@@ -28,6 +31,19 @@ using ue4::TAAU_SHADER_CRC32;
 using FgOwnerFn = bool (*)(const output_framerate::OutputIdentity&);
 
 struct Counts {
+  scene_feed::engine::Result engine;
+  uint64_t engine_matches = 0, engine_decodes = 0, audited = 0, depth_deliveries = 0;
+  uint32_t audit_pairs = 0, audit_skipped = 0;
+  ::scene_feed::live_policy::AuditState audit_state = ::scene_feed::live_policy::AuditState::eLearning;
+  double audit_ratio = 0;
+  bool audit_active = false, flip_known = false, partial_motion = false, depth_direction_known = false;
+  bool depth_orientation_known = false, depth_flipped = false;
+  uint32_t watch_windows = 0, motion_losses = 0, convention_votes = 0;
+  uint32_t camera_frames = 0, jitter_candidates = 0, jitter_period = 0;
+  bool phase_known = false, camera_pair = false;
+  bool convention_known = false, raw_includes_jitter = false;
+  uint64_t motion_checks = 0, motion_receipts = 0, motion_deliveries = 0;
+  uint32_t native_pixels = 0, reconstructed_pixels = 0, unknown_pixels = 0;
   uint64_t matches = 0, decoded = 0, ambiguous = 0;
   uint64_t attempts = 0, bypassed = 0, failed = 0, commits = 0, undelivered = 0;
   uint64_t conditional = 0, original = 0, invalid_receipts = 0;
@@ -56,6 +72,10 @@ namespace internal {
 
 struct Stream {
   ue4::Decoder decoder;
+  std::unique_ptr<feed::MotionAudit> audit;
+  feed::SceneCameraHistory camera;
+  std::optional<bool> phase_flipped;
+  bool motion_pending = false;
   ue4::Fields fields;
   Gate gate;
   Receipts receipts;
@@ -84,7 +104,7 @@ struct Window {
   output_framerate::OutputIdentity output;
   FgOwnerFn fg_owner = nullptr;
   int64_t started_ns = 0, upstream_ns = 0;
-  bool blocked = false, needs_fields = false;
+  bool blocked = false, needs_fields = false, needs_motion = false;
   bool seen = false;
   DispatchFnDx11 dispatch = nullptr;
   RetireFn retire = nullptr;
@@ -107,6 +127,8 @@ inline void Reset() noexcept {
     std::unique_lock lock(window.mutex);
     ++window.generation;
     window.context = nullptr;
+    window.counts.audit_active = false;
+    window.counts.engine = {};
     window.dispatch = nullptr;
     window.retire = nullptr;
     released.reset(std::exchange(window.stream, nullptr));
@@ -116,7 +138,8 @@ inline void Reset() noexcept {
 inline void OnPresent(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch,
                       bool needs_fields, bool takeover, DispatchFnDx11 dispatch, RetireFn retire,
                       const output_framerate::OutputIdentity& output = {}, int64_t now_ns = 0, bool blocked = false,
-                      FgOwnerFn fg_owner = nullptr) noexcept {
+                      FgOwnerFn fg_owner = nullptr, scene_feed::engine::Result engine = {},
+                      bool needs_motion = true) noexcept {
   const bool requested = takeover && dispatch && retire && enabled.load(std::memory_order_relaxed);
   if (!context || sequence == UINT64_MAX || (!needs_fields && !requested)) {
     Reset();
@@ -131,14 +154,17 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t sequence, uint64_t 
   // interval can suppress a later attempt. An allocated feature is not a vote.
   window.blocked = blocked || (same_window && window.upstream_ns > window.started_ns && window.upstream_ns <= now_ns);
   window.needs_fields = needs_fields;
+  window.needs_motion = needs_fields && needs_motion;
   window.upstream_ns = 0;
   window.output = output;
   window.fg_owner = fg_owner;
   window.started_ns = now_ns;
-  if (!window.seen || !same_window
+  if (!window.seen || !same_window || engine != window.counts.engine
       || window.dispatch != (requested ? dispatch : nullptr) || window.retire != (requested ? retire : nullptr)) {
     released.reset(std::exchange(window.stream, nullptr));
+    window.counts.audit_active = false;
   }
+  window.counts.engine = engine;
   ++window.generation;
   window.context = context;
   window.sequence = sequence + 1;
@@ -204,9 +230,44 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
     *continuous = false;
   }
   auto& window = internal::window;
-  std::shared_lock lock(window.mutex);
+  std::unique_ptr<internal::Stream> stream;
+  std::unique_lock lock(window.mutex);
   if (!context || window.context != context || window.sequence != sequence || window.epoch != epoch
       || !window.seen || !window.stream) return std::nullopt;
+  if (window.stream->motion_pending) {
+    const auto generation = window.generation;
+    stream.reset(std::exchange(window.stream, nullptr));
+    lock.unlock();
+    // Only the current base can acquire this texture. A late counter must
+    // never certify the next decode, even when the texture pointer is reused.
+    auto receipt = stream->audit->Poll(context, sequence, epoch);
+    stream->motion_pending = false;
+    lock.lock();
+    if (window.generation != generation) return std::nullopt;
+    auto& counts = window.counts;
+    ++counts.motion_checks;
+    auto& fields = stream->fields;
+    if (receipt && receipt->frame.epoch == epoch && receipt->frame.sequence == sequence
+        && receipt->width == fields.width && receipt->height == fields.height) {
+      ++counts.motion_receipts;
+      counts.native_pixels = receipt->native_pixels;
+      counts.reconstructed_pixels = receipt->reconstructed_pixels;
+      counts.unknown_pixels = receipt->unknown_pixels;
+      counts.partial_motion = receipt->unknown_pixels != 0;
+      const uint64_t pixels = uint64_t(fields.width) * fields.height;
+      if (stream->continuous && fields.jitter_known && fields.previous_jitter_known
+          && receipt->motion && receipt->coverage && pixels && receipt->unknown_pixels == 0
+          && pixels == uint64_t(receipt->native_pixels) + receipt->reconstructed_pixels
+          && receipt->discovered_motion == (pixels == receipt->native_pixels)) {
+        fields.motion = std::move(receipt->motion);
+        fields.coverage = std::move(receipt->coverage);
+        fields.discovered_motion = receipt->discovered_motion;
+        ++counts.motion_deliveries;
+      }
+    }
+    window.stream = stream.release();
+  }
+  if (window.stream->audit && !window.stream->fields.motion && !window.stream->fields.depth) return std::nullopt;
   if (committed) {
     *committed = window.stream->committed;
   }
@@ -249,7 +310,8 @@ inline std::optional<Receipt> Poll(ID3D11DeviceContext* context, uint64_t epoch)
 }
 
 inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const feed::Resources& resources) noexcept {
-  if (!context || !pass.compute || (pass.shader.crc32 != SHADER_CRC32 && pass.shader.crc32 != TAAU_SHADER_CRC32)) {
+  const bool known = pass.compute && ue4::KnownShader(pass.shader.crc32);
+  if (!context || (!known && !pass.graph.accepted)) {
     return false;
   }
   auto& window = internal::window;
@@ -258,6 +320,8 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   RetireFn retire = nullptr;
   output_framerate::OutputIdentity output;
   FgOwnerFn fg_owner = nullptr;
+  bool engine_layout = false;
+  bool needs_motion = false;
   uint64_t generation = 0;
   {
     std::unique_lock lock(window.mutex);
@@ -266,6 +330,11 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     }
     const bool upstream = window.blocked || window.upstream_ns != 0;
     if (upstream && !window.needs_fields) return false;
+    const auto& engine = window.counts.engine;
+    engine_layout = pass.compute && !engine.ContradictsUe4() && ue4::Matches(pass);
+    if (!engine_layout && (!pass.graph.accepted || !window.needs_fields)) return false;
+    needs_motion = window.needs_motion;
+    if (!known && engine_layout) ++window.counts.engine_matches;
     ++window.counts.matches;
     stream.reset(std::exchange(window.stream, nullptr));
     if (window.seen) {
@@ -275,16 +344,97 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     }
     window.seen = true;
     generation = window.generation;
-    dispatch = upstream ? nullptr : window.dispatch;
+    const bool identified = engine.id == scene_feed::engine::Id::UNREAL && !engine.ambiguous
+        && engine.confidence == scene_feed::engine::Confidence::eKnown && engine.modules_complete;
+    dispatch = !upstream && engine_layout && (known || identified) ? window.dispatch : nullptr;
     retire = window.retire;
     output = window.output;
     fg_owner = window.fg_owner;
   }
-  if (!ue4::Matches(pass) || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return false;
-  if (!stream || stream->fields.frame.width != pass.frame.width || stream->fields.frame.height != pass.frame.height) {
+  if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return false;
+  const bool use_audit = !engine_layout;
+  if (!stream || static_cast<bool>(stream->audit) != use_audit || (stream->fields.frame.sequence &&
+      (stream->fields.frame.width != pass.frame.width || stream->fields.frame.height != pass.frame.height))) {
     stream.reset(new (std::nothrow) internal::Stream{});
   }
   if (!stream) return false;
+  if (use_audit) {
+    if (!stream->audit) stream->audit.reset(new (std::nothrow) feed::MotionAudit{});
+    if (!stream->audit) return false;
+    auto& audit = *stream->audit;
+    feed::AuditedMotion candidate;
+    feed::SceneCameraEvidence camera;
+    const auto observe = [&](bool known_orientation, bool flipped) noexcept {
+      if (stream->phase_flipped && (!known_orientation || *stream->phase_flipped != flipped)) {
+        stream->camera.Reset();
+      }
+      camera = stream->camera.Observe(pass, resources);
+      return camera;
+    };
+    const bool proven = audit.Observe(context, pass, resources, &candidate, pass.graph.reversed, true, observe, needs_motion);
+    const std::optional<bool> orientation = candidate.phase_orientation_known
+        ? std::optional<bool>(candidate.phase_flipped) : std::nullopt;
+    if (!candidate.sample_observed) {
+      stream->camera.Reset();
+      camera = {};
+    }
+    stream->continuous = camera.continuous && orientation && stream->phase_flipped == orientation
+        && stream->fields.frame.sequence + 1 == pass.frame.sequence;
+    stream->phase_flipped = orientation;
+    // The photometric audit verifies the decode for covered pixels. A
+    // sampling convention and full coverage require separate evidence.
+    // Never use the validity mask as a full-field velocity texture.
+    stream->fields = {};
+    stream->fields.jitter_known = false;
+    stream->motion_pending = false;
+    if (candidate.sample_observed) {
+      auto& fields = stream->fields;
+      fields.frame = candidate.frame;
+      fields.pass_index = pass.index;
+      fields.layout = pass.graph.layout;
+      fields.shader_generation = pass.shader.generation;
+      fields.width = candidate.width;
+      fields.height = candidate.height;
+      if (candidate.depth_orientation_known) fields.depth = std::move(candidate.depth);
+      if (camera.phase_known && orientation) {
+        fields.jitter_known = true;
+        fields.jitter_x = camera.jitter_x;
+        fields.jitter_y = *orientation ? -camera.jitter_y : camera.jitter_y;
+        fields.previous_jitter_known = true;
+        fields.previous_jitter_x = camera.previous_jitter_x;
+        fields.previous_jitter_y = *orientation ? -camera.previous_jitter_y : camera.previous_jitter_y;
+        stream->motion_pending = needs_motion && proven && candidate.convention_known && candidate.receipt_queued;
+      }
+    }
+    std::unique_lock lock(window.mutex);
+    if (window.generation != generation) return false;
+    auto& counts = window.counts;
+    ++counts.audited;
+    if (stream->fields.depth) ++counts.depth_deliveries;
+    counts.audit_active = true;
+    counts.audit_pairs = audit.Pairs();
+    counts.audit_skipped = audit.Skipped();
+    counts.audit_ratio = audit.BestRatio();
+    counts.audit_state = audit.State();
+    counts.flip_known = audit.FlipKnown();
+    counts.partial_motion = proven && candidate.coverage_insufficient;
+    counts.depth_direction_known = pass.graph.reversed.has_value();
+    counts.depth_orientation_known = candidate.depth_orientation_known;
+    counts.depth_flipped = candidate.depth_flipped;
+    counts.watch_windows = audit.WatchWindows();
+    counts.motion_losses = audit.Losses();
+    counts.camera_frames = camera.history_frames;
+    counts.jitter_candidates = camera.jitter.candidates;
+    counts.jitter_period = camera.jitter.found ? camera.jitter.period : 0;
+    counts.phase_known = camera.phase_known;
+    counts.camera_pair = camera.camera_pair;
+    counts.convention_known = candidate.convention_known;
+    counts.convention_votes = audit.ConventionVotes();
+    counts.raw_includes_jitter = candidate.raw_includes_jitter;
+    counts.native_pixels = counts.reconstructed_pixels = counts.unknown_pixels = 0;
+    window.stream = stream.release();
+    return false;
+  }
 
   const auto current_output = [&] {
     // The owner inspects live SDK state. Do not hold the observer lock
@@ -318,6 +468,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   const bool exposure_pair = previous.pre_exposure_known && fields.pre_exposure_known;
   const bool continuous = previous.frame.sequence + 1 == pass.frame.sequence
       && previous.frame.epoch == pass.frame.epoch && previous.width == fields.width && previous.height == fields.height
+      && previous.layout == fields.layout && previous.shader_generation == fields.shader_generation
       && previous.output_id && previous.output_id == fields.history_id && pass.qpc > stream->qpc
       && !same_phase(fields.jitter_x, fields.jitter_y, previous)
       && (!fields.previous_jitter_known || same_phase(fields.previous_jitter_x, fields.previous_jitter_y, previous))
@@ -346,7 +497,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
         .width = fields.width, .height = fields.height, .reset = reset, .eligible = continuous,
         .last_x = previous.jitter_x, .last_y = previous.jitter_y,
         .cpu_exposure = previous.pre_exposure_known ? previous.pre_exposure : 0.f,
-        .output_width = pass.frame.width, .output_height = pass.frame.height});
+        .output_width = pass.frame.width, .output_height = pass.frame.height, .inferred_layout = fields.layout != 0});
   } else {
     stream->gate.Skip();
   }
@@ -424,6 +575,8 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   {
     std::unique_lock lock(window.mutex);
     ++window.counts.decoded;
+    if (!known) ++window.counts.engine_decodes;
+    window.counts.audit_active = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     window.counts.decode_us += decode_us;
     window.counts.gate_us += gate_us;

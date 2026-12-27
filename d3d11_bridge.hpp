@@ -2238,9 +2238,10 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       const bool native_depth = native_current && present->temporal_native_depth;
       using SceneSource = scene_feed::Source;
       const bool reconstructed = native_current && present->scene_motion == SceneSource::RECONSTRUCTED;
+      const bool discovered_motion = native_motion && present->scene_motion == SceneSource::DISCOVERED;
       const bool discovered_depth = native_depth && present->scene_depth == SceneSource::DISCOVERED;
       const bool native_only = !estimation && shared_policy_source && present->temporal_fg_consumer
-          && native_motion && native_depth && !discovered_depth && present->temporal_native_jitter_uv.has_value();
+          && native_motion && native_depth && !discovered_motion && !discovered_depth && present->temporal_native_jitter_uv.has_value();
       const bool needs_motion = estimate_nr && !native_motion && !reconstructed;
       const bool needs_depth = !native_depth && (estimate_nr
           || (estimation && present != nullptr && present->guide_mode == kPresentGuidesRequired && native_motion
@@ -2257,7 +2258,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           && candidate->context != nullptr
           && candidate->context->device == bridge.device12 && candidate->context->native != nullptr
           && candidate->HasGuides(present->temporal_source_generation, present->temporal_source_sequence)
-          && (!native_motion || candidate->HasGameMotion())
+          && (!native_motion || (candidate->HasNativeMotion() && candidate->discovered_motion == discovered_motion))
           && (!present->scene_force_flow || candidate->motion_source != temporal_backend::MotionSourceDx12::NATIVE)
           && (!native_depth || (candidate->native_depth && candidate->native_depth_source != 0
                                 && candidate->discovered_depth == discovered_depth
@@ -2304,7 +2305,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
             .slot = static_cast<uint32_t>(value % kBridgeRing), .reset = present->temporal_reset,
             .visible_x = present->temporal_visible.x, .visible_y = present->temporal_visible.y,
             .visible_width = present->temporal_visible.width, .visible_height = present->temporal_visible.height};
-        if (reconstructed) {
+        if (reconstructed || discovered_motion) {
           // Decoded velocity is already previous minus current UV without
           // jitter, even when the companion depth came from a smaller SR view.
           source_frame.native_motion = set->motion12;
@@ -2368,6 +2369,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
             }
             set->temporal_nr_guides.discovered_depth = discovered_depth && set->temporal_nr_guides.native_depth;
             set->temporal_nr_guides.reconstructed_motion = reconstructed
+                && set->temporal_nr_guides.motion_source == temporal_backend::MotionSourceDx12::NATIVE;
+            set->temporal_nr_guides.discovered_motion = discovered_motion
                 && set->temporal_nr_guides.motion_source == temporal_backend::MotionSourceDx12::NATIVE;
             early_guides = &set->temporal_nr_guides;
             if (present->temporal_delivery != nullptr) *present->temporal_delivery = *early_guides;
@@ -2478,6 +2481,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           && slot.temporal_output.depth != nullptr
           && (!early_guides || !early_guides->native_depth || early_guides->discovered_depth);
       const bool uses_reconstructed = reconstructed || (bound_motion && early_guides && early_guides->reconstructed_motion);
+      const bool uses_discovered_motion = discovered_motion || (bound_motion && early_guides && early_guides->discovered_motion);
       const bool uses_discovered_depth = discovered_depth || (bound_depth && early_guides && early_guides->discovered_depth);
       if (present != nullptr) {
         if (bound_motion) {
@@ -2544,9 +2548,9 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           const bool bound_plane = recorded_depth_policy == DepthPolicy::FIXED_PLANE
               && !(early_guides && early_guides->native_depth);
           BindTemporalPresentGuides(&at_present, slot.temporal_output, bound_motion, bound_depth, bound_plane);
-          // Each unpadded UE4 field spans the full view on its own grid.
+          // Each unpadded scene field spans the full view on its own grid.
           // The other field may still use the game's SR crop and convention.
-          if (uses_reconstructed) {
+          if (uses_reconstructed || uses_discovered_motion) {
             at_present.temporal_motion_bound = true;
           }
           if (uses_discovered_depth) {
@@ -2556,7 +2560,9 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           using MotionSource = temporal_backend::MotionSourceDx12;
           const auto* model_motion = twins[at(ResourceKey::kMotionVectors)];
           at_present.nr_motion_source = MotionSource::UNAVAILABLE;
-          if (!at_present.temporal_motion_bound && present->temporal_native_motion && model_motion != nullptr) {
+          if (uses_discovered_motion && model_motion != nullptr) {
+            at_present.nr_motion_source = MotionSource::NATIVE;
+          } else if (!at_present.temporal_motion_bound && present->temporal_native_motion && model_motion != nullptr) {
             at_present.nr_motion_source = MotionSource::NATIVE;
             at_present.look_bridge_expanded_motion = bridge_source.look_bridge_expanded_motion;
             at_present.look_native_motion = present->temporal_native_current || !shared_policy_source;
@@ -2584,8 +2590,9 @@ inline bool RunBridge(ID3D11DeviceContext* context,
 #endif
         if (present && present->nr_color_write && present->scene_motion != SceneSource::NONE) {
           auto& written = *present->nr_color_write;
-          written.scene_motion = (uses_reconstructed ? SceneSource::RECONSTRUCTED
-              : (bound_motion ? scene_feed::MotionSource(used_motion_source) : present->scene_motion));
+          written.scene_motion = (uses_discovered_motion ? SceneSource::DISCOVERED
+              : (uses_reconstructed ? SceneSource::RECONSTRUCTED
+                  : (bound_motion ? scene_feed::MotionSource(used_motion_source) : present->scene_motion)));
           written.scene_depth = (uses_discovered_depth ? SceneSource::DISCOVERED
               : (bound_depth ? SceneSource::PLANE : present->scene_depth));
         }
@@ -2668,6 +2675,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
             published.discovered_depth = published.native_depth && present->scene_depth == scene_feed::Source::DISCOVERED;
             published.reconstructed_motion = present->scene_motion == scene_feed::Source::RECONSTRUCTED
                 && used_motion_source == temporal_backend::MotionSourceDx12::NATIVE;
+            published.discovered_motion = present->scene_motion == scene_feed::Source::DISCOVERED
+                && used_motion_source == temporal_backend::MotionSourceDx12::NATIVE;
             published.reset = present->temporal_reset;
             published.nvof = nvof_outcome;
             published.nvof_settings = nvof_settings;
@@ -2677,7 +2686,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
             published.value = value;
             published.depth_policy = recorded_depth_policy;
           }
-          published.nr_used_estimated_guides = ((set->temporal_guide_sources & 5u) == 4u && !published.HasGameMotion())
+          published.nr_used_estimated_guides = ((set->temporal_guide_sources & 5u) == 4u && !published.HasNativeMotion())
               || ((set->temporal_guide_sources & 8u) && !published.native_depth);
         }
       }

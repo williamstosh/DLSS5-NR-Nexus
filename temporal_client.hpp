@@ -478,10 +478,20 @@ struct Delivery {
   // The companion ABI labels every supplied motion texture NATIVE. Keep
   // the origin of decoded fields on the client that submitted them.
   bool reconstructed_motion = false;
+  bool discovered_motion = false;
   bool discovered_depth = false;
+  bool game_motion_phase_known = false;
+
+  bool HasSceneMotion() const {
+    return reconstructed_motion || discovered_motion;
+  }
+
+  bool HasNativeMotion() const {
+    return motion_source == MotionSourceDx12::NATIVE && !reconstructed_motion;
+  }
 
   bool HasGameMotion() const {
-    return motion_source == MotionSourceDx12::NATIVE && !reconstructed_motion;
+    return HasNativeMotion() && !discovered_motion;
   }
 
   bool HasGuides(uint64_t generation, uint64_t sequence) const {
@@ -496,17 +506,25 @@ struct Delivery {
         && HasGuides(generation, sequence);
   }
 
-  bool StampNativePair(uint64_t capture, uintptr_t motion, uintptr_t depth, uint64_t generation,
-                       uint64_t sequence, std::array<float, 2> jitter_pixels) {
-    if (capture == 0 || motion == 0 || depth == 0 || !HasGuides(generation, sequence)
+  bool StampGameMotionPhase(uintptr_t motion, uintptr_t depth, uint64_t generation,
+                            uint64_t sequence, std::array<float, 2> jitter_pixels) {
+    if (motion == 0 || depth == 0 || !HasGuides(generation, sequence)
         || (native_motion_source != 0 && native_motion_source != motion)
-        || !HasGameMotion() || !native_depth || discovered_depth || !native_depth_convention_known
+        || !HasGameMotion() || !native_depth || !native_depth_convention_known
+        || (discovered_depth && !native_depth_inverted)
         || native_depth_source != depth || !guides.motion_ready || !guides.depth_ready
         || guides.motion == nullptr || guides.depth == nullptr
         || std::ranges::any_of(jitter_pixels, [](float value) { return !std::isfinite(value) || std::abs(value) > .5f; })) return false;
-    native_pair_capture = capture;
     native_jitter_pixels = jitter_pixels;
     native_motion_source = motion;
+    game_motion_phase_known = true;
+    return true;
+  }
+
+  bool StampNativePair(uint64_t capture, uintptr_t motion, uintptr_t depth, uint64_t generation,
+                       uint64_t sequence, std::array<float, 2> jitter_pixels) {
+    if (capture == 0 || discovered_depth || !StampGameMotionPhase(motion, depth, generation, sequence, jitter_pixels)) return false;
+    native_pair_capture = capture;
     return true;
   }
 
@@ -777,7 +795,7 @@ struct GuideSubmission {
   // The same slot and queue tail own both motion fields. Keep the original
   // delivery (and its reader) for callers that require game motion.
   std::optional<Delivery> EstimatedMotion(const Delivery& original) const {
-    if (!original.HasGameMotion() || !original.context || !original.value || original.fence != fence) return {};
+    if (!original.HasNativeMotion() || !original.context || !original.value || original.fence != fence) return {};
     for (const auto& slot : slots) {
       if (!slot || slot->guide_value != original.value || slot->source != original.context
           || !slot->scene_motion_source) continue;
@@ -796,6 +814,8 @@ struct GuideSubmission {
       view.native_pair_capture = 0;
       view.native_jitter_pixels = {};
       view.native_motion_source = 0;
+      view.discovered_motion = false;
+      view.game_motion_phase_known = false;
       view.xefg_snapshot.reset();
       return view;
     }
@@ -1342,7 +1362,9 @@ struct GuideSubmission {
     delivery->native_pair_capture = 0;
     delivery->native_motion_source = 0;
     delivery->reconstructed_motion = false;
+    delivery->discovered_motion = false;
     delivery->discovered_depth = false;
+    delivery->game_motion_phase_known = false;
     delivery->native_depth = frame.native_depth != nullptr;
     delivery->native_depth_inverted = frame.native_depth_inverted;
     delivery->native_depth_convention_known = frame.native_depth != nullptr;
