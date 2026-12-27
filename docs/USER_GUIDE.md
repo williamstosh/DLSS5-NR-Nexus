@@ -36,7 +36,9 @@ Use Windows x64 and check the [GPU and driver requirements](https://github.com/w
 
 RHI 2.9.7.2 or later uses the full package for a cold install and reuses matching runtime files for smaller Core updates. It also supports installing `NR Nexus.fx`. If RHI leaves an existing player-managed shader folder unchanged, the optional manual step below installs the effect. For Vulkan games installed through RHI, skip the ZIP's Vulkan scripts.
 
-#### 2. Install, upgrade or remove manually (alternative)
+##
+
+#### 3. Install, upgrade or remove manually (alternative)
 
 1. Close the game, back up existing add-ons, settings and DLLs, then download and extract the [Windows x64 main ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets). Find the actual game EXE; it may be under `Binaries/Win64`.
 2. **DX11 / DX12.** If the game has no DXGI loader, place the bundled full Add-on ReShade 6.9.1 (`dxgi.dll`) beside the game EXE; our source-built DLL may show `UNOFFICIAL` at startup. If you have an older or limited ReShade, update the ReShade DLL the game already loads while keeping its installed name. Keep OptiScaler, unrelated loaders and the game's DLLs. Copy `renodx-dlss5.addon64` and the entire `NR-Nexus/` folder to the active ReShade Add-on directory (usually beside the game EXE; use `AddonPath` if configured). To upgrade, replace both together from the same package; to remove or roll back, remove the installed add-on or restore the matching backups. Keep unrelated mods, settings, profiles and licenses.
@@ -1125,7 +1127,9 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 RHI 2.9.7.2 或更新版本冷安装使用完整包，后续更新可复用匹配运行库并下载较小 Core 包，也支持安装 `NR Nexus.fx`。如果 RHI 保留了已有的玩家管理着色器文件夹，可按下方手动步骤安装该效果。Vulkan 游戏使用 RHI 安装时，无需运行主包里的 Vulkan 脚本。
 
-#### 2. 手动安装、升级或卸载（次选）
+##
+
+#### 3. 手动安装、升级或卸载（备选）
 
 1. 退出游戏，备份已有插件、设置和 DLL，下载并解压 [Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)。找到游戏实际运行的 EXE，可能在 `Binaries/Win64`。
 2. **DX11／DX12。** 游戏没有 DXGI 加载器时，将随包的 ReShade 6.9.1 完整 Add-on 版（`dxgi.dll`）放在游戏 EXE 旁；自编 DLL 启动时可能显示 `UNOFFICIAL`。如已有旧版 ReShade，或所用版本不支持完整 Add-on，只更新实际加载的 ReShade DLL，保留原文件名。保留 OptiScaler、其他加载器和游戏自带 DLL。将 `renodx-dlss5.addon64` 和整个 `NR-Nexus/` 一起复制到 ReShade 实际使用的插件目录（通常在游戏 EXE 旁；设了 `AddonPath` 时以该路径为准）。升级时一起替换两者；卸载或回退时，仅移除已安装的插件或恢复匹配的备份。保留其他模组、设置、方案和许可。

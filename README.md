@@ -69,6 +69,7 @@ The game overlay supports multiple languages and themes. See the [player Wiki](h
 | Method | Steps |
 | --- | --- |
 | **RHI (standard 64-bit DX11/DX12/Vulkan; recommended)** | Download [RHI 2.9.7.2+](https://github.com/RankFTW/RHI/releases/latest), select the game, install full Add-on ReShade if needed, then install NR Nexus under Neural Rendering. Matching runtime files are reused for later updates. |
+| **NR Nexus Manager (NNM, upcoming)** | A portable Windows x64 EXE discovers your local games, recommends the correct installation route, prepares the required official components, and manages per-game settings before launch. Initial downloads use matching release assets; cached runtimes are reused. No separate PowerShell installation is required. |
 | **Manual (standard 64-bit DX11/DX12/Vulkan)** | Download the [full Windows x64 ZIP](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets) and follow the included quick-start instructions or [player Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#english). |
 | **Manual Bridge (older APIs / 32-bit)** | Download the same-version [Full + Bridge-Nexus ZIPs](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.3.0) and follow the [Bridge instructions](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#en-bridge-preview). Public v2.3.0 requires a separately installed wrapper where needed. One-command converter setup and public RHI Bridge integration are pending release. |
 
@@ -172,6 +173,7 @@ NR Nexus 基于 [RenoDX](https://github.com/clshortfuse/renodx)，通过 [ReShad
 | 方式 | 操作 |
 | --- | --- |
 | **RHI（常规 64 位 DX11／DX12／Vulkan，推荐）** | 下载 [RHI 2.9.7.2+](https://github.com/RankFTW/RHI/releases/latest)，选中游戏，按需安装完整 Add-on 版 ReShade，再安装神经渲染方案 NR Nexus。后续更新复用匹配的运行库。 |
+| **NR Nexus Manager（NNM，待发布）** | 独立便携 Windows x64 程序识别本机游戏，推荐正确安装路线，准备所需官方组件，并可在启动前管理每款游戏的设置和预设。首次按需下载对应版本资产，后续复用已核验缓存，无需另外安装 PowerShell。 |
 | **手动安装（常规 64 位 DX11／DX12／Vulkan）** | 下载[完整 Windows x64 主包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/latest#release-assets)，按包内快速上手或[玩家 Wiki](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#简体中文)操作。 |
 | **手动 Bridge（老 API／32 位）** | 下载[同版 Full + Bridge-Nexus 包](https://github.com/williamstosh/DLSS5-NR-Nexus/releases/tag/v2.3.0)，按 [Bridge 安装指南](https://github.com/williamstosh/DLSS5-NR-Nexus/wiki/User-Guide#zh-bridge-preview)操作。已发布的 v2.3.0 仍需按需另装兼容层；一键兼容层安装与 RHI Bridge 集成尚待公开发行。 |
 
