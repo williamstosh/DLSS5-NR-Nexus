@@ -1160,6 +1160,65 @@ inline int Segmented(const char* id, const char* const* english, int count,
   return clicked;
 }
 
+// Primary pages must remain directly accessible even when the panel is narrow.
+inline int NavigationTabs(const char* id, const char* const* english, int count, int current) {
+  constexpr int kMaxTabs = 8;
+  constexpr float kGap = 2.f;
+  if (count <= 0 || count > kMaxTabs) return -1;
+  std::array<const char*, kMaxTabs> labels{};
+  float widest = 0.f;
+  for (int index = 0; index < count; ++index) {
+    labels[index] = Tr(english[index]);
+    widest = (std::max)(widest, ImGui::CalcTextSize(labels[index], nullptr, false).x);
+  }
+  const float available = ImGui::CalcItemWidth();
+  const ImVec2 padding = ImGui::GetStyle().FramePadding;
+  const auto width_for = [&](int columns) {
+    return (std::max)(1.f, (available - kGap * static_cast<float>(columns - 1)) / static_cast<float>(columns));
+  };
+  const int columns = (widest + padding.x * 2.f <= width_for(count) ? count : (count + 1) / 2);
+  const float width = width_for(columns);
+  const float wrap_width = (std::max)(1.f, width - padding.x * 2.f);
+  std::array<ImVec2, kMaxTabs> sizes{};
+  float row_height = ImGui::GetFrameHeight();
+  for (int index = 0; index < count; ++index) {
+    sizes[index] = ImGui::CalcTextSize(labels[index], nullptr, false, wrap_width);
+    row_height = (std::max)(row_height, sizes[index].y + 2.f * padding.y);
+  }
+
+  ImGui::PushID(id);
+  StyleScope row;
+  row.Var(ImGuiStyleVar_ItemSpacing, ImVec2(kGap, ImGui::GetStyle().ItemSpacing.y));
+  int clicked = -1;
+  for (int index = 0; index < count; ++index) {
+    if (index % columns != 0) ImGui::SameLine();
+    StyleScope selected;
+    if (index == current) {
+      selected.Color(ImGuiCol_Button, CurrentTheme().accent)
+          .Color(ImGuiCol_ButtonHovered, CurrentTheme().accent_hover)
+          .Color(ImGuiCol_ButtonActive, CurrentTheme().accent_active)
+          .Color(ImGuiCol_Text, CurrentTheme().on_accent);
+    }
+    {
+      StyleScope hidden;
+      hidden.Color(ImGuiCol_Text, ImVec4(0.f, 0.f, 0.f, 0.f));
+      // The translated visible label retains the existing ImGui item identity.
+      if (ImGui::Button(labels[index], ImVec2(width, row_height))) clicked = index;
+    }
+    const auto begin = ImGui::GetItemRectMin();
+    auto* draw = ImGui::GetWindowDrawList();
+    const auto end = ImGui::GetItemRectMax();
+    draw->PushClipRect(begin, end, true);
+    draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+                  ImVec2(begin.x + (width - sizes[index].x) * .5f,
+                         begin.y + (row_height - sizes[index].y) * .5f),
+                  ImGui::GetColorU32(ImGuiCol_Text), labels[index], nullptr, wrap_width);
+    draw->PopClipRect();
+  }
+  ImGui::PopID();
+  return clicked;
+}
+
 // The caller owns the ID scope so independent position menus can share this grid.
 inline bool DrawPositionGrid(int* anchor) {
   const char* labels[] = {"Top left", "Top center", "Top right",

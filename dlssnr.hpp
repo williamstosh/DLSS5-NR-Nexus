@@ -44882,9 +44882,9 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
   }
   ImGui::SetNextItemWidth(-1.f);
   using PanelPage = ui::independent_fg_panel::Page;
-  const int page = ui::Segmented("##nr_pages", ui::independent_fg_panel::kPageNames,
+  const int page = ui::NavigationTabs("##nr_pages", ui::independent_fg_panel::kPageNames,
       static_cast<int>(ui::independent_fg_panel::kPageOrder.size()),
-      ui::independent_fg_panel::PagePosition(static_cast<PanelPage>(ui_menu_page)), nullptr);
+      ui::independent_fg_panel::PagePosition(static_cast<PanelPage>(ui_menu_page)));
   if (page >= 0) {
     ui_menu_page = static_cast<int>(ui::independent_fg_panel::PageAt(page));
   }
