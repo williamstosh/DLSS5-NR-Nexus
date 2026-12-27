@@ -142,6 +142,18 @@ struct SubmitSite {
   bool dxgi = false, same_thread = false, pending = false, single = false, host = false;
 };
 
+// Facts from one armed interval. Recording counts may include lists that
+// never execute. Only the final producer and its reader have queue receipts.
+struct ArmedDepthDiagnostics {
+  FrameId frame;
+  std::array<uint32_t, 4> rtvs{};
+  uint32_t unmatched_size = 0, paired_clears = 0, draws = 0, qualified = 0;
+  uint32_t closed = 0, invalid = 0, transitioned = 0, direct = 0, copied = 0;
+  const char* first_draw_reject = nullptr;
+  bool producer = false, submitted = false, after_submit = false, foreign = false, invalid_window = false;
+  bool seal = false, registered = false, forwarded = false, confirmed = false;
+};
+
 // One camera interval. Count the submitted recordings even after the first
 // invalidation, when CollectDraw can no longer use their geometry as proof.
 struct NativeListDiagnostics {
@@ -175,6 +187,7 @@ struct FrameDiagnostics {
   FrameProvenanceDiagnostics provenance;
 #if defined(NR_NEXUS_DEV_CONTROL)
   NativeListDiagnostics native_lists;
+  ArmedDepthDiagnostics armed;
 #endif
 };
 
@@ -472,6 +485,9 @@ struct DepthRecording {
     uint64_t auxiliary = 0;
     DXGI_FORMAT color_format = DXGI_FORMAT_UNKNOWN, auxiliary_format = DXGI_FORMAT_UNKNOWN;
     bool unresolved = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    uint32_t rtvs = 1;
+#endif
   };
   Attachments attachments;
   uint64_t drawn_auxiliary = 0;
@@ -483,6 +499,9 @@ struct DepthRecording {
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
   bool full_scissor = false, drawn = false, invalid = false;
   DepthColorPath copy;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bool observed = false;
+#endif
 
   void Overwrite(uint64_t destination) {
     // An unresolvable native RTV clear can replace the selected color. Before
@@ -501,6 +520,9 @@ struct DepthWindow {
   ColorAllocation allocation = nullptr;
   bool submitted = false, invalid = false;
   bool allow_mrt = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  ArmedDepthDiagnostics audit;
+#endif
 
   bool HasBuffer(uint64_t id) const { return id && std::ranges::find(buffers, id) != buffers.end(); }
 };
@@ -794,6 +816,15 @@ class Observer {
                          .summary_budget_hits = queue.summary_budget_hits};
 #if defined(NR_NEXUS_DEV_CONTROL)
     queue.diagnostics.native_lists = queue.native_lists;
+    const auto& window = queue.depth;
+    if (window.source.token == token && window.source.frame == target.frame) {
+      auto& armed = queue.diagnostics.armed;
+      armed = window.audit;
+      armed.frame = target.frame;
+      armed.producer = window.source.recording != 0;
+      armed.submitted = window.submitted;
+      armed.invalid_window = window.invalid;
+    }
 #endif
     const auto reject = [&queue](CaptureStatus status) -> std::optional<FrameView> {
       queue.diagnostics.status = status;
@@ -1082,6 +1113,14 @@ class Observer {
     if (!state) return;
     const auto& target = ActiveDepth(state->source.device)->source;
     auto& depth = state->depth;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (resource == target.surface.depth_resource) {
+      depth.observed = true;
+      auto& audit = ActiveDepth(state->source.device)->audit;
+      ++audit.rtvs[std::min(attachments.rtvs, 3u)];
+      if (width != target.width || height != target.height) ++audit.unmatched_size;
+    }
+#endif
     depth.target = color;
     depth.attachments = attachments;
     if (!ActiveDepth(state->source.device)->allow_mrt && (attachments.auxiliary || attachments.unresolved)) depth.invalid = true;
@@ -1120,6 +1159,12 @@ class Observer {
       return;
     }
     if (depth.drawn || !reversed || view != depth.pending_clear || (depth.clear && depth.clear != reversed)) depth.invalid = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (depth.pending_clear && view == depth.pending_clear && reversed) {
+      depth.observed = true;
+      ++ActiveDepth(state->source.device)->audit.paired_clears;
+    }
+#endif
     depth.pending_clear = 0;
     depth.clear = reversed;
   }
@@ -1191,11 +1236,24 @@ class Observer {
             && attachments.color_format == depth.pipeline_color && attachments.auxiliary_format == depth.pipeline_auxiliary))
         && (!depth.drawn || attachments.auxiliary == depth.drawn_auxiliary);
     const auto& pipeline = attachments.auxiliary ? depth.pipeline_mrt : depth.pipeline;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    auto& audit = ActiveDepth(state->source.device)->audit;
+    depth.observed = true;
+    ++audit.draws;
+#endif
     if (!known_attachments || !unpredicated || !depth.clear || depth.clear != pipeline || !depth.full_scissor
         || depth.copy.displayed || (depth.drawn && depth.copy.target_generation != depth.copy.origin_generation)
         || !depth.target || (depth.drawn && depth.target != depth.color)
         || state->surface != target.surface || state->surface.depth_owner != target.surface.depth_owner
         || depth.state != D3D12_RESOURCE_STATE_COMMON) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (!audit.first_draw_reject) {
+        audit.first_draw_reject = !known_attachments ? "attachments" : !unpredicated ? "predication"
+            : !depth.clear ? "clear" : !pipeline ? "pipeline" : depth.clear != pipeline ? "direction"
+            : !depth.full_scissor ? "scissor" : !depth.target ? "no_color"
+            : depth.state != D3D12_RESOURCE_STATE_COMMON ? "state" : "surface_or_color";
+      }
+#endif
       depth.invalid = true;
       return;
     }
@@ -1206,6 +1264,9 @@ class Observer {
     depth.color = depth.target;
     depth.drawn_auxiliary = attachments.auxiliary;
     depth.drawn = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++audit.qualified;
+#endif
   }
 
   void DepthBarriers(uint64_t native, std::span<const D3D12_RESOURCE_BARRIER> barriers) {
@@ -1255,6 +1316,18 @@ class Observer {
   std::optional<DepthSource> CloseDepth(uint64_t native) {
     const internal::ObservationLock lock(mutex_);
     auto* state = NativeDepthList(native);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (state && state->depth.observed) {
+      const auto& record = state->depth;
+      auto& target = *ActiveDepth(state->source.device);
+      auto& audit = target.audit;
+      ++audit.closed;
+      if (record.invalid || state->incomplete || record.pending_clear) ++audit.invalid;
+      if (record.state != D3D12_RESOURCE_STATE_COMMON) ++audit.transitioned;
+      if (record.drawn && target.HasBuffer(record.color)) ++audit.direct;
+      if (record.copy.displayed) ++audit.copied;
+    }
+#endif
     if (!state || state->incomplete) return {};
     const auto& depth = state->depth;
     if (depth.invalid || !depth.drawn || depth.pending_clear || depth.state == D3D12_RESOURCE_STATE_COMMON) return {};
@@ -1781,6 +1854,10 @@ class Observer {
                          && entry->second.source.device == source.device;
       if (auto* window = ActiveDepth(source.device)) {
         const auto& proof = window->source;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        window->audit.foreign |= foreign || source != proof.source;
+        window->audit.after_submit |= window->submitted;
+#endif
         if (foreign || source != proof.source || !graphics || !known || window->submitted) {
           window->invalid = true;
         } else if (proof.producer == identity) {

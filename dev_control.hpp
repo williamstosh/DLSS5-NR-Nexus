@@ -918,6 +918,18 @@ struct NativeSrSnapshot12 {
       depth = {{"attempts", audit.attempts}, {"admitted", audit.admitted}, {"active", audit.active},
                {"armed", audit.armed}, {"confirmed", audit.confirmed}, {"owner", item.depth_owner},
                {"pause", item.depth_pause}, {"misses", item.depth_misses}, {"last_unarmed", nullptr}};
+      const auto& armed = audit.last_armed;
+      if (armed.frame.sequence) {
+        depth["last_armed"] = {{"epoch", armed.frame.epoch}, {"sequence", armed.frame.sequence},
+            {"rtvs", armed.rtvs}, {"unmatched_size", armed.unmatched_size}, {"paired_clears", armed.paired_clears},
+            {"draws", armed.draws}, {"qualified", armed.qualified},
+            {"first_draw_reject", armed.first_draw_reject ? armed.first_draw_reject : ""},
+            {"closed", armed.closed}, {"invalid", armed.invalid}, {"transitioned", armed.transitioned},
+            {"direct", armed.direct}, {"copied", armed.copied}, {"producer", armed.producer},
+            {"submitted", armed.submitted}, {"after_submit", armed.after_submit}, {"foreign", armed.foreign},
+            {"invalid_window", armed.invalid_window}, {"seal", armed.seal}, {"registered", armed.registered},
+            {"forwarded", armed.forwarded}, {"confirmed", armed.confirmed}};
+      }
       if (audit.last_unarmed_sequence) {
         depth["last_unarmed"] = {{"sequence", audit.last_unarmed_sequence}, {"epoch", audit.last_unarmed_epoch},
                                  {"status", audit.status}, {"surfaces", audit.surfaces}, {"matched", audit.matched},

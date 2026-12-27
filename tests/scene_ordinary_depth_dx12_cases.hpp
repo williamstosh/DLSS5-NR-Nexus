@@ -582,6 +582,16 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
   Check(retired != native::present_streams.at(&output).ordinary_depth_owner, "restart uses a different live owner");
 
   Check(present(Mode::READY), "the next D32S8 draw can reuse the independent plane states");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  {
+    const auto& current = native::present_streams.at(&output);
+    const auto& receipt = current.present_work.depth.last_armed;
+    Check(receipt.frame.epoch == current.temporal_epoch && receipt.frame.sequence == current.application_sequence
+              && receipt.producer && receipt.submitted && !receipt.invalid_window && receipt.seal
+              && receipt.registered && receipt.forwarded && receipt.confirmed,
+          "the armed D32S8 interval has its own matching reader receipt");
+  }
+#endif
   {
     // The original stencil remains in COPY_SOURCE while the private depth
     // reader transitions plane zero. Read both after the actual NR submission.

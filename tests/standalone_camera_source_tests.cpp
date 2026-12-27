@@ -1564,6 +1564,20 @@ void TestD12DepthObserver() {
       target.depth_resource = MAIN_DEPTH;
     }
     const auto proof = observe.CloseDepth(native);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (fault == Fault::PREDICATED) {
+      observe.CloseList(LIST);
+      NativeBatch(&observe, SOURCE, true, native);
+      target.frame.sequence = 2;
+      observe.SealFrame(token, target);
+      const auto armed = observe.Diagnostics(SOURCE).armed;
+      Check(!proof && armed.frame == target.frame && armed.rtvs[1] == 1 && armed.paired_clears == 1
+                && armed.draws == 1 && !armed.qualified && armed.closed == 1 && armed.invalid == 1
+                && !armed.producer && !armed.submitted && armed.first_draw_reject
+                && std::string_view(armed.first_draw_reject) == "predication",
+            "a rejected depth recording is visible even without a producer");
+    }
+#endif
     if (!proof) return false;
     if (fault == Fault::RERECORD) {
       observe.ResetList(LIST);
@@ -1576,6 +1590,16 @@ void TestD12DepthObserver() {
     if (fault == Fault::FOREIGN) ForeignBatch(&observe, OTHER_QUEUE, native);
     target.frame.sequence = 2;
     const auto current = observe.SealFrame(token, target);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (fault == Fault::NONE || fault == Fault::REPLAY || fault == Fault::FOREIGN) {
+      const auto armed = observe.Diagnostics(SOURCE).armed;
+      Check(armed.frame == target.frame && armed.producer && armed.submitted && armed.direct == 1
+                && !armed.copied && armed.transitioned == 1 && armed.qualified == 1 && !armed.invalid
+                && armed.after_submit == (fault != Fault::NONE) && armed.foreign == (fault == Fault::FOREIGN)
+                && armed.invalid_window == (fault != Fault::NONE),
+            "a valid direct recording can still lose provenance after its first submission");
+    }
+#endif
     if (fault == Fault::RETIRED) observe.RemoveDepthView(SOURCE.device, MAIN_DSV);
     if (!current || observe.DepthArmed() || proof->reversed != (fault != Fault::NORMAL)
         || proof->state != barrier.Transition.StateAfter || proof->recording == 0 || proof->producer != native) return false;

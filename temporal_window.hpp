@@ -2239,6 +2239,13 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       if (ordinary_queue) {
         auto& audit = stream.present_work.depth;
         if (stream.standalone_depth12.read) ++audit.confirmed;
+        if (camera_turn && depth_request) {
+          auto armed = camera_source::observer.Diagnostics(camera_queue).armed;
+          if (armed.frame.epoch == stream.temporal_epoch && armed.frame.sequence == sequence) {
+            depth_request->ReadDiagnostics(armed, static_cast<bool>(stream.standalone_depth12.read));
+            audit.last_armed = armed;
+          }
+        }
         if (watch.retained) {
           ++audit.active;
           if (stream.standalone_depth_request) {

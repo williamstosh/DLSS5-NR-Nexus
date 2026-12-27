@@ -439,6 +439,9 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
           }
         }
       }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      attachments.rtvs = count;
+#endif
       uint32_t width = 0, height = 0;
       uint64_t allocation = 0;
       if (resource == watched && color && resource != color) {

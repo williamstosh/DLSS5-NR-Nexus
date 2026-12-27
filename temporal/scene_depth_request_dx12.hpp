@@ -48,7 +48,23 @@ struct DepthRequest {
   uint64_t configuration = 0;
   const uint64_t scene_generation = scene_feed::Generation();
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+  std::atomic_bool seal_seen{false};
+
+  // Called by the Present owner after Confirm, which moves the read on success.
+  void ReadDiagnostics(camera::ArmedDepthDiagnostics& audit, bool confirmed) const {
+    audit.registered = ready_.load(std::memory_order_acquire);
+    audit.seal = seal_seen.load(std::memory_order_relaxed);
+    audit.forwarded = confirmed || (audit.registered && result_.read.packet
+        && result_.read.packet->forwarded_with_receipt.load(std::memory_order_acquire));
+    audit.confirmed = confirmed;
+  }
+#endif
+
   void Seal(ID3D12GraphicsCommandList* list, const camera::DepthSource& source, uint64_t current) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    seal_seen.store(true, std::memory_order_relaxed);
+#endif
     if (!scene_feed::Enabled() || scene_generation != scene_feed::Generation()
         || configuration != current || !frontend || !queue || !pool || source.producer != reinterpret_cast<uintptr_t>(list)
         || source.request.lock().get() != this || source.surface.depth_owner.get() == nullptr

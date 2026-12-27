@@ -905,6 +905,7 @@ struct PresentStream {
       uint64_t last_unarmed_sequence = 0, last_unarmed_epoch = 0;
       uint32_t surfaces = 0, matched = 0;
       temporal_backend::standalone_camera_source::NativeListDiagnostics native_lists;
+      temporal_backend::standalone_camera_source::ArmedDepthDiagnostics last_armed;
       uint32_t dxgi_calls = 0, list_budget = 0, surface_budget = 0;
       bool host_flush = false;
       uint8_t status = 0;
