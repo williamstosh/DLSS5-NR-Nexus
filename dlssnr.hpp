@@ -40631,7 +40631,8 @@ inline bool HasVfgStreamlineGroup(const ui::independent_fg_panel::Runtime& actua
       && (!actual.dlss_rate || actual.dlss_game_streamline || actual.dlss_rate->delivered == actual.vfg_applied_multiplier);
 }
 
-inline void DrawDriverControls(bool active_streamline, bool streamline_controls, std::optional<uint32_t> reflex) {
+inline void DrawDriverControls(bool active_streamline, bool streamline_controls, std::optional<uint32_t> reflex,
+                               ui::driver_settings::View view = ui::driver_settings::View::ALL) {
   const bool managed_reflex = ui::driver_settings::managed_reflex.load(std::memory_order_acquire);
   const auto draw_limiter = [&]() {
     constexpr const char* modes[]{"NVIDIA Reflex", "NVIDIA driver"};
@@ -40645,7 +40646,8 @@ inline void DrawDriverControls(bool active_streamline, bool streamline_controls,
     }
     ImGui::PopID();
   };
-  ui::driver_settings::DrawManagement(streamline_controls);
+  if (view != ui::driver_settings::View::LOW_LATENCY)
+    ui::driver_settings::DrawManagement(streamline_controls);
   ui::driver_settings::Draw(streamline_controls, reflex, draw_limiter,
       +[](uint32_t fps) {
         if (!ui::driver_settings::managed_reflex.load(std::memory_order_acquire)) {
@@ -40656,7 +40658,7 @@ inline void DrawDriverControls(bool active_streamline, bool streamline_controls,
             {{&kSetStreamlineLimiter, 0.f}, {&kSetStreamlineLimitFps, static_cast<float>(fps)}}, [](bool saved) {
               if (saved) ui::driver_settings::state.QueueManagement(streamline_driver_takeover::Action::EDIT_REFLEX);
             });
-      });
+      }, view);
 }
 
 inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, const ui::PanelText& text,
@@ -40733,7 +40735,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           configured_reflex ? static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed()) : 0u)
           : static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed())) : std::nullopt);
   if (driver_only) {
-    DrawDriverControls(active_streamline, streamline_controls, reflex);
+    DrawDriverControls(active_streamline, streamline_controls, reflex, ui::driver_settings::View::DRIVER_PROFILE);
     return;
   }
   const auto evidence = ReadPipelineEvidence(runtime, actual);
@@ -41419,8 +41421,9 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ImGui::TextWrapped("%s: %u FPS · %s", ui::Tr("Saved"), saved_cap.value_or(inherited_fps),
                        ui::Tr(saved_cap ? "FG output FPS limit" : "Legacy value, XeSS-FG only"));
   }
-  if (!text.modern) {
-    DrawDriverControls(active_streamline, streamline_controls, reflex);
+  if (!text.modern || streamline_controls) {
+    DrawDriverControls(active_streamline, streamline_controls, reflex,
+        text.modern ? ui::driver_settings::View::LOW_LATENCY : ui::driver_settings::View::ALL);
   }
 
   if (fsr_controls
@@ -42155,13 +42158,18 @@ inline void DrawNrBaseEditor(const ui::PanelText& text) {
     ImGui::TableNextColumn();
     DrawNrModelSetting(text, kSetPreset, false);
     {
-      RuntimeLock lock(runtime_mutex);
+      bool identified, dual_models;
+      {
+        RuntimeLock lock(runtime_mutex);
+        identified = !direct_runtime_requirements.file_version.empty();
+        dual_models = direct_runtime_requirements.dual_models;
+      }
       const auto request = static_cast<uint32_t>(kSetPreset.Get());
-      const auto resolved = nr_model::ResolvePreset(request, request, direct_runtime_requirements.dual_models);
+      const auto resolved = nr_model::ResolvePreset(request, request, dual_models);
       ui::RowLabel(ui::text::kResolved, ui::text::kModelNote);
       const char* model = resolved == 1 ? "A (Legacy)" : resolved == 2 ? "B (Small FP8)"
           : resolved == 0 ? "Runtime default" : "Custom";
-      ImGui::TextWrapped("%s", text.Tr(direct_runtime_requirements.file_version.empty() ? ui::text::kNoneYet : model));
+      ImGui::TextWrapped("%s", text.Tr(identified ? model : ui::text::kNoneYet));
     }
     DrawSectionNrCore(text);
     if (columns > 1) {

@@ -182,7 +182,9 @@ Bridge looks for matching renderer modules beside the EXE, in `bin` and, for 64-
 4. Compare the same scene stationary and moving. **Model styling** changes generation; **Adjust NR's look** controls its resulting light, colour and detail.
 5. Save favourite settings to a **custom profile**; use the runtime monitor to watch NR GPU cost while playing.
 
-The modern layout has **Quality**, **Multi-Pass**, **Frame generation**, **Diagnostics** and **Advanced**. In the classic layout, look for the same-named sections. **Manage profiles** opens a separate window from Quality. Expand all/Collapse all affects the current page or pass's advanced groups. Ordinary edits save automatically. Let the picture settle after changing models, pass count, location or size.
+The v2.3.0 modern layout has **Quality**, **Multi-Pass**, **Frame generation**, **Diagnostics** and **Advanced**. In the classic layout, look for the same-named sections. **Manage profiles** opens a separate window from Quality. Expand all/Collapse all affects the current page or pass's advanced groups. Ordinary edits save automatically. Let the picture settle after changing models, pass count, location or size.
+
+**Development build:** the six pages are **Overview** (pipeline presets and quick switches), **Neural Rendering** (one Pass editor), **Upscaling** (DLSS SR/DLAA and RTX VSR), **Frame Gen** (FG and low latency), **General** (scene data, Auto HDR, fullscreen, driver profile and interface), and **Diagnostics** (receipts, feedback and updates). The FG driver shortcut opens General and offers a return action. Page resets keep saved profile slots. Fullscreen and source-side preferences retain their individual reset controls.
 
 <a id="en-game-preset"></a>
 #### Choose one pipeline profile
@@ -1355,7 +1357,9 @@ Bridge 会在 EXE 旁、`bin` 和 64 位游戏的 `bin/win64` 中查找同位数
 4. 比较同一场景的静止和移动画面。想改变生成风格，调整**模型风格**；想控制生成后的亮暗、颜色和细节，开启**调整 NR 的外观**。
 5. 将喜欢的配置存入**自定义方案**；打开运行监视器，边玩边看 NR GPU 开销。
 
-现代布局有**画质、叠层、补帧、诊断、高级**五个页签，经典布局可找同名分区。**管理方案**从画质页打开。全部展开／收起作用于本页或当前 Pass 的高级分组。一般参数会自动保存。更换模型、层数、位置或尺寸后，等画面稳定再比较。
+v2.3.0 现代布局有**画质、叠层、补帧、诊断、高级**五个页签，经典布局可找同名分区。**管理方案**从画质页打开。全部展开／收起作用于本页或当前 Pass 的高级分组。一般参数会自动保存。更换模型、层数、位置或尺寸后，等画面稳定再比较。
+
+**开发版：** 六个页签为**概览**（全局预设与快捷启停）、**神经渲染**（唯一的 Pass 编辑器）、**超分**（DLSS SR/DLAA 与 RTX VSR）、**帧生成**（补帧与低延迟）、**通用**（场景数据、Auto HDR、全屏、驱动配置及界面）和**诊断**（运行回执、反馈与更新）。帧生成页的驱动快捷入口可跳转通用并返回。本页恢复默认保留已保存的预设槽；全屏及源端偏好仍可逐项恢复。
 
 <a id="zh-game-preset"></a>
 #### 选择一套全链路方案
