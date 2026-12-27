@@ -10176,9 +10176,24 @@ inline void OnNativePresentObserved(IDXGISwapChain* swapchain, UINT flags,
   if (const auto generation = native_ui_alpha_observation::Active(); generation != 0 && !enabled.load()) {
     GuardHook([&] {
       const auto identity = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(swapchain));
-      native_ui_alpha_observation::Emit(generation, {{"kind", "sdk_present"},
-          {"phase", static_cast<uint32_t>(phase)}, {"sdk_scope_output", identity},
-          {"evidence", "CPU_Present_only"}});
+      using Scope = fg::native_options::internal::PresentDecisionScope;
+      using Json = native_ui_alpha_observation::Json;
+      const auto* scope = phase == fg::native_options::PresentPhase::SDK_BEGIN ? Scope::diagnostic_opening : Scope::publishing;
+      Json event = {{"kind", "sdk_present"}, {"phase", static_cast<uint32_t>(phase)},
+                    {"sdk_scope_output", identity}, {"evidence", "CPU_Present_only"}};
+      if (scope && identity && scope->native_swapchain == identity && scope->output_identity) {
+        const auto& output = scope->output_identity;
+        const auto marker = fg::native_options::CurrentFrame(identity);
+        const auto binding = output_framerate::CurrentNativeBindingGeneration(output);
+        event["output_generation"] = output.generation;
+        event["call"] = scope->present_call;
+        event["buffer_identity"] = scope->sdk_back_buffer;
+        event["registered_buffer"] = output_framerate::MatchPresentColorOwner(output, scope->sdk_back_buffer) == output;
+        event["entered_binding"] = scope->binding_generation;
+        event["current_binding"] = binding ? Json(*binding) : Json(nullptr);
+        event["marker"] = marker.available ? Json(marker.frame) : Json(nullptr);
+      }
+      native_ui_alpha_observation::Emit(generation, std::move(event));
     });
   }
 #endif

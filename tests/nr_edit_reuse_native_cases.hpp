@@ -2105,6 +2105,8 @@ int Run(bool spatial_case = false) {
                 && events[0].at("ui_alpha").at("identity") == identity
                 && events[0].at("ui_alpha").at("format") == static_cast<uint32_t>(DXGI_FORMAT_R8_UNORM)
                 && events[0].at("sdk_scope_token").is_null()
+                && events[0].contains("output_real") && events[0].contains("output_interpolated")
+                && events[1].at("forwarded_ngx") == true
                 && events[1].at("kind") == "consumer_return" && events[1].at("entry") == events[0].at("sequence"),
             "NGX records the original typed R8 input without assigning a token outside SDK scope");
       };

@@ -1,5 +1,6 @@
 """Prepare a Scene Feed plan or collect it inside the protected Steam runner."""
 import argparse
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -38,6 +39,11 @@ def validate_plan(mode, samples, options):
         if type(options.get('enable_nr_after_entry', False)) is not bool:
             raise ValueError('enable_nr_after_entry must be Boolean')
         keys = set(options) - {'enable_nr_after_entry'}
+        if 'native_view' in options:
+            if (mode != 'read' or set(options) != {'sr_status', 'sampler_sha256', 'native_view'}
+                    or options['native_view'] is not True):
+                raise ValueError('Native view requires read-only SR status without any other actions')
+            keys.remove('native_view')
         if mode == 'replay':
             if keys != {'frames'}:
                 raise ValueError('Replay requires frames and takes no other recorder options')
@@ -75,6 +81,8 @@ def prepare(argv):
     read_action = parser.add_mutually_exclusive_group()
     read_action.add_argument('--measure', action='store_true', help='Measure protected read stages with one bounded ETL')
     read_action.add_argument('--sr-status', action='store_true', help='Read SR instance counters and driver reports without an ETL')
+    parser.add_argument('--native-view', action='store_true',
+                        help='Collect bounded native output observations for protected Witcher 3 SR samples with NR off')
     parser.add_argument('--profile-slots', nargs='+', metavar='ACTION',
                         help='Observe status, switch:1..6 or restore:1..3 before each group of read samples')
     parser.add_argument('--confirm-restore', action='store_true', help='Confirm isolated official Slot restores')
@@ -93,6 +101,10 @@ def prepare(argv):
             parser.error('SR status and measurement require --mode read')
         options['measure' if args.measure else 'sr_status'] = True
         options['sampler_sha256'] = runner.sha(Path(__file__).with_name('scene_feed_performance.py'))
+    if args.native_view:
+        if not args.sr_status or args.profile_slots or args.confirm_restore or args.enable_nr_after_entry:
+            parser.error('--native-view requires --mode read --sr-status without setting changes')
+        options['native_view'] = True
     if args.profile_slots or args.confirm_restore:
         if not args.profile_slots or args.mode != 'read' or args.enable_nr_after_entry or args.toggle or args.measure:
             parser.error('Profile actions require --mode read --profile-slots and accept only optional --sr-status')
@@ -131,7 +143,9 @@ def prepare(argv):
 def load_plan(run, game):
     folder = run.parent
     # The Witcher acceptance wrapper always creates these two directories under -OutputRoot.
-    if game == 'witcher3' and folder.name == 'game-runs' and re.fullmatch(r'acceptance-\d{8}T\d{6}Z', folder.parent.name):
+    witcher_run = (game == 'witcher3' and folder.name == 'game-runs'
+                   and re.fullmatch(r'acceptance-\d{8}T\d{6}Z', folder.parent.name))
+    if witcher_run:
         folder = folder.parent.parent
     path = folder / 'scene-feed-plan.json'
     if run.drive.upper() != CAPTURE_DRIVE or not run.is_relative_to(ROOT / 'tmp') or path.resolve(strict=True) != path:
@@ -140,6 +154,8 @@ def load_plan(run, game):
     if folder.name != 'plan-' + hashlib.sha256(data).hexdigest()[:16]:
         raise ValueError('Expected the original Scene Feed plan for this run')
     plan = validate_plan(**json.loads(data))
+    if plan['options'].get('native_view') and not witcher_run:
+        raise ValueError('Native view requires a protected Witcher 3 acceptance run')
     if (game == 'witcher3' and plan['mode'] == 'read' and plan['options'].get('sr_status')
             and 'profile_slots' not in plan['options']):
         return plan
@@ -388,6 +404,52 @@ def profile_step(step, client, check, stop, confirm):
         raise RuntimeError('Profile Slot request has no matching saved revision')
 
 
+@contextmanager
+def native_view_sample(sample, client, check, stop):
+    """Use one bounded observation per sample, checking its generation before requesting stop."""
+    evidence = sample['native_view'] = {}
+
+    def request(label, action, expected=None, limit=stop):
+        check(limit)
+        entry = evidence[label] = dict(begin_qpc=clock())
+        reply = client.native_ui_alpha_preflight(action, deadline=min(limit, time.monotonic() + client.timeout))
+        entry.update(end_qpc=clock(), **{k: v for k, v in reply.items() if k != 'state'})
+        if (not reply['ok'] or reply.get('status') != 'observed' or type(reply.get('active')) is not bool
+                or not isinstance(reply.get('reason'), str)):
+            raise RuntimeError(f"Native view {action} rejected or unavailable: {reply.get('reason')}")
+        integer(reply.get('generation'), 'generation', 0, 2**64 - 1)
+        integer(reply.get('events'), 'events', 0, 2**32 - 1)
+        integer(reply.get('consumer_calls'), 'consumer_calls', 0, reply['events'])
+        if expected is not None and reply['generation'] != expected:
+            raise RuntimeError('Native view generation changed')
+        return reply
+
+    check()
+    current = client.status(deadline=min(stop, time.monotonic() + client.timeout))
+    state = current.get('state', {})
+    if not current['ok'] or state.get('available') is False or state.get('settings', {}).get('NeuralUplift') is not False:
+        raise RuntimeError('Native view requires NeuralUplift=false')
+    prior = request('before', 'status')
+    if prior['active']:
+        raise RuntimeError('Native view preflight is already active')
+    generation = prior['generation'] + 1
+    armed = request('arm', 'arm', generation)
+    if not armed['active']:
+        raise RuntimeError('Native view preflight did not start')
+    try:
+        yield
+    finally:
+        # The consumer or event limit normally closes the trace before this check.
+        # Preserve that terminal reason instead of overwriting it with an unnecessary stop.
+        final = request('status', 'status', generation, stop + 2)
+        if final['active']:
+            final = request('stop', 'stop', generation, stop + 2)
+            if final['active'] or final['reason'] != 'stopped':
+                raise RuntimeError('Native view preflight stop was not confirmed')
+        elif final['reason'] not in ('consumer_limit', 'event_limit'):
+            raise RuntimeError(f"Native view preflight ended unexpectedly: {final['reason']}")
+
+
 def capture(run):
     out, owner, _, remaining = context(run, __file__, static_budget=False)
     stop = time.monotonic() + remaining - 3
@@ -539,10 +601,11 @@ def capture(run):
             if 'toggle' in options:
                 toggle_read(sample, options['toggle'], client, check, stop, turn if motion == 'turn' else None)
             elif mode == 'read':
-                if motion == 'turn':
-                    turn()
-                else:
-                    time.sleep(.25)
+                with native_view_sample(sample, client, check, stop) if options.get('native_view') else nullcontext():
+                    if motion == 'turn':
+                        turn()
+                    else:
+                        time.sleep(.25)
                 observe('after')
             else:
                 folder = review / sample['name']

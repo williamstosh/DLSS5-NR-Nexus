@@ -492,6 +492,10 @@ $out = & $pythonPath -B $script prepare --mode read --sr-status --samples static
 
 `scene-feed.json` 的 `game_upscaler` 记录可用的进档脚本查询，`before_dlss` 和 `after_dlss` 记录采样时刻、实例、成功计数、实际尺寸和模型来源。核实同一 PID、实例和有效输出后比较计数。仅有游戏设置、创建参数或驱动覆盖时，不据此推定游戏实际执行的模型。
 
+只在《巫师 3》的受保护 `smoke` 存档中，可在上述 `prepare --mode read --sr-status` 后加 `--native-view`。先确认 NR 已关闭，观察统一 SR 时保持其开启。该选项不改设置，不能与进档启用 NR、配置槽、设置切换或性能测量并用。每个样本通过现有 DEV `native_ui_alpha_preflight` 独立观察，遇到正在采集的实例或代次变化即中止。采集期间不要从另一客户端启停同一探针。
+
+`scene-feed.json` 的 `samples[].native_view` 保存 `before`、`arm`、`status` 及必要时的 `stop`，按 `generation` 对照本轮游戏日志中的 `NR_UIALPHA`。最多采集 12 次消费者调用或 256 个事件，达到上限时保留自动停止原因。用 `events` 和 `consumer_calls` 核对实际观察量。资源标签、CPU 调用、提交和物理呈现分别核对，不凭帧号或计数认定窗口归属。
+
 ### Scene Feed 同场性能采集
 
 只在 `prepare --mode read` 时选用 `--measure`，沿用上方受保护入口并建议 `-CaptureSeconds 45`。普通 `read` 保持短观察。性能采集在 10 秒预热后开启一场有界 ETW 追踪，每段在测量窗外保存前后两张原尺寸截图与 DEV 读回。`static` 观察 10 秒，`turn` 复用 [VFG 固定转镜](vfg_capture.py) 的三次 +180 和三次 −180，实际时长与输入以 QPC 为准。

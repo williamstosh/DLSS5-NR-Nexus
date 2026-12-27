@@ -134,6 +134,17 @@ class ClientTests(unittest.TestCase):
             client.hdr_roi_capture('status', roi=(0, 0, 1, 1))
         self.assertEqual(len(self.transport.requests), 2)
 
+    def test_native_ui_alpha_preflight_uses_existing_transport(self):
+        client = self.client()
+        client.native_ui_alpha_preflight()
+        for action in ('arm', 'stop'):
+            client.native_ui_alpha_preflight(action)
+        with self.assertRaises(ValueError):
+            client.native_ui_alpha_preflight('enable')
+        self.assertEqual([r['action'] for r in self.transport.requests], ['status', 'arm', 'stop'])
+        self.assertTrue(all(r['op'] == 'native_ui_alpha_preflight' and set(r) == {'id', 'op', 'action'}
+                            for r in self.transport.requests))
+
     def test_sr_output_marker_has_explicit_stage_and_read_only_default(self):
         client = self.client()
         client.sr_output_marker()

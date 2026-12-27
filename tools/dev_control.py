@@ -427,6 +427,14 @@ class Client:
             return self._request(request, deadline)
         return self._mutation(request, deadline)
 
+    def native_ui_alpha_preflight(self, action='status', *, deadline=None):
+        """Observe the existing bounded NR-off trace without touching game or add-on settings."""
+        if action not in ('arm', 'stop', 'status'):
+            raise ValueError('native_ui_alpha_preflight requires arm, stop or status')
+        deadline = deadline if deadline is not None else time.monotonic() + self.timeout
+        request = dict(id=str(uuid.uuid4()), op='native_ui_alpha_preflight', action=action)
+        return self._request(request, deadline) if action == 'status' else self._mutation(request, deadline)
+
     def sr_output_marker(self, action='status', *, stage=None, x=None, y=None, linear_white_scale=None,
                          output_directory=None, deadline=None):
         """Read SR/HDR status, mark SR/NR output, or sample a single accepted VSR or HDR base frame."""

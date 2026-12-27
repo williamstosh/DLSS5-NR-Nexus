@@ -1941,6 +1941,9 @@ struct StreamlineOutputContext {
   bool camera_source_dx11 = false;
   bool native_sr_observed = false;
   PendingNativeOutput12* output_ticket = nullptr;  // Borrowed within the outer Evaluate call.
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uint64_t preflight_generation = 0, preflight_entry = 0;
+#endif
   bool local_output_tagged = false;
   sl::Feature sr_feature = sl::kFeatureCommon;
   std::optional<uint32_t> sr_viewport;
@@ -28024,6 +28027,8 @@ inline native_ui_alpha_observation::ConsumerCall ObserveNativeUiAlphaInput(
       {"sdk_scope_token", sdk_frame.available ? Json(sdk_frame.frame) : Json(nullptr)},
       {"sdk_scope_reason", sdk_frame.reason},
       {"bb", Resource(GetD3D12Resource(parameters, NVSDK_NGX_DLSSG_Parameter_Backbuffer))},
+      {"output_real", Resource(GetD3D12Resource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputReal))},
+      {"output_interpolated", Resource(GetD3D12Resource(parameters, NVSDK_NGX_DLSSG_Parameter_OutputInterpolated))},
       {"hudless", Resource(GetD3D12Resource(parameters, NVSDK_NGX_DLSSG_Parameter_HUDLess))},
       {"ui", Resource(GetD3D12Resource(parameters, NVSDK_NGX_DLSSG_Parameter_UI))},
       {"ui_alpha", Resource(GetD3D12Resource(parameters, NVSDK_NGX_DLSSG_Parameter_UIAlpha))},
@@ -28107,6 +28112,25 @@ inline void ObserveSrWithoutNr(ID3D12GraphicsCommandList* commands, const NVSDK_
   if (guides) evaluate_chain.ngx_owned = true;
   const SuccessfulSrCoreScope core_scope(commands, handle);
   ObserveSuccessfulD3D12SrOutput(handle, parameters, true, observation);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (const auto generation = native_ui_alpha_observation::Active(); generation && !enabled.load()) {
+    auto& context = streamline_output_context;
+    const auto* ticket = context.output_ticket;
+    if (ticket && ticket->viewport && !ticket->multiple && observation.returned_ns
+        && ticket->value.observation.returned_ns == observation.returned_ns) {
+      GuardHook([&] {
+        context.preflight_generation = generation;
+        context.preflight_entry = native_ui_alpha_observation::Emit(generation, {
+            {"kind", "sr_inner"}, {"viewport", *ticket->viewport},
+            {"token", ticket->frame}, {"returned_ns", observation.returned_ns},
+            {"rr", observation.rr_generation != 0}, {"resource_identity", ticket->source.resource},
+            {"resource_generation", ticket->source.resource_generation},
+            {"recording", native_ui_alpha_observation::Recording(generation, commands)},
+            {"evidence", "inner_NGX_success_only"}});
+      });
+    }
+  }
+#endif
   if (guides) {
     CapturePresentGuides(commands, handle, parameters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true);
@@ -28405,7 +28429,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
     }
     evaluate_observation.Finish(static_cast<uint32_t>(result));
     if (ui_alpha_call.entry != 0) {
-      GuardHook([&] { ui_alpha_call.Finish(static_cast<uint32_t>(result)); });
+      GuardHook([&] { ui_alpha_call.Finish(static_cast<uint32_t>(result), !direct.has_value()); });
     }
     if (edit_fg_ticket.call_id != 0) {
       const auto edit_fg_return_ns = edit_fg_observation::NowNs();
@@ -28818,7 +28842,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
     }
     evaluate_observation.Finish(static_cast<uint32_t>(result));
     if (ui_alpha_call.entry != 0) {
-      GuardHook([&] { ui_alpha_call.Finish(static_cast<uint32_t>(result)); });
+      GuardHook([&] { ui_alpha_call.Finish(static_cast<uint32_t>(result), !direct.has_value()); });
     }
     if (edit_fg_ticket.call_id != 0) {
       const auto edit_fg_return_ns = edit_fg_observation::NowNs();
@@ -30443,6 +30467,16 @@ inline sl::Result HookedStreamlineEvaluate(
     });
   }
   if (native_output.value.observation.returned_ns) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (sr_context.preflight_entry && sr_context.preflight_generation == native_ui_alpha_observation::Active() && !enabled.load()) {
+      GuardHook([&] {
+        const bool unique = !native_output.multiple && !sr_context.source_ambiguous && sr_context.source == native_output.source;
+        native_ui_alpha_observation::Emit(sr_context.preflight_generation, {{"kind", "sr_return"},
+            {"entry", sr_context.preflight_entry}, {"result", static_cast<int32_t>(result)},
+            {"single_source", unique}, {"evidence", "outer_SL_return_only"}});
+      });
+    }
+#endif
     GuardHook([&] {
       RuntimeLock lock(runtime_mutex);
       if (result == sl::Result::eOk && sr_context.source == native_output.source && !sr_context.source_ambiguous) {
@@ -30690,6 +30724,7 @@ inline sl::Result HookedStreamlineSetTagForFrame(
         switch (tag.type) {
           case sl::kBufferTypeBackbuffer: role = "bb"; break;
           case sl::kBufferTypeHUDLessColor: role = "hudless"; break;
+          case sl::kBufferTypeScalingOutputColor: role = "scaling_output"; break;
           case sl::kBufferTypeUIAlpha: role = "ui_alpha"; break;
           case sl::kBufferTypeUIColorAndAlpha: role = "ui"; break;
           case sl::kBufferTypeDepth: role = "depth"; break;

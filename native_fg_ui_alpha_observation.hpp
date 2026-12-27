@@ -209,9 +209,10 @@ struct ConsumerCall {
   uint64_t generation = 0;
   uint64_t entry = 0;
 
-  void Finish(uint32_t result) const {
+  void Finish(uint32_t result, bool forwarded) const {
     if (entry == 0) return;
-    Emit(generation, {{"kind", "consumer_return"}, {"entry", entry}, {"result", result}}, false, true);
+    Emit(generation, {{"kind", "consumer_return"}, {"entry", entry}, {"result", result},
+                      {"forwarded_ngx", forwarded}}, false, true);
   }
 };
 

@@ -31,12 +31,15 @@ class SceneFeedTests(unittest.TestCase):
         return capture.prepare(['--output-root', str(self.base), *args])
 
     def start(self, mode='dx11', samples=('static',), game='stray', enable_nr=False, measure=False, toggle=None,
-              sr_status=False, profile_slots=None):
+              sr_status=False, profile_slots=None, native_view=False):
         extra = ['--shader', '0x3DE48FAE', '--frames', '2'] if mode == 'dx11' else []
         if measure:
             extra.append('--measure')
         if sr_status:
             extra.append('--sr-status')
+        if native_view:
+            extra.append('--native-view')
+            self.native = dict(generation=7, active=False, events=0, consumer_calls=0, reason='idle')
         if enable_nr:
             extra.append('--enable-nr-after-entry')
         if toggle:
@@ -128,6 +131,25 @@ class SceneFeedTests(unittest.TestCase):
                      state=dict(pid=42, process_created='55', available=True,
                                 settings=dict(NRPasses=2, NRHookPoint=0, NRPass2Stage=self.stage,
                                               NeuralUplift=self.enabled)))
+        if request['op'] == 'native_ui_alpha_preflight':
+            action = request['action']
+            if action == 'arm':
+                self.native.update(generation=self.native['generation'] + 1, active=True, events=0,
+                                   consumer_calls=0, reason='observing')
+                if self.fault == 'view-lost':
+                    raise TimeoutError()
+            elif action == 'status' and self.native['active']:
+                self.native.update(events=11, consumer_calls=2)
+                if self.fault == 'view-limit':
+                    self.native.update(events=36, consumer_calls=12, active=False, reason='consumer_limit')
+                elif self.fault == 'view-rearmed':
+                    self.native['generation'] += 1
+                elif self.fault == 'view-retired':
+                    self.native.update(active=False, reason='swapchain_lifecycle_changed')
+            elif action == 'stop':
+                self.native.update(active=False, reason='stopped')
+            reply.update(self.native)
+            return json.dumps(reply).encode()
         if request['op'] == 'profile_slot':
             self.profile_exchange(request, reply)
             return json.dumps(reply).encode()
@@ -588,6 +610,93 @@ class SceneFeedTests(unittest.TestCase):
         self.assertIsNone(sample['after_dlss']['reported_preset'])
         self.assertEqual([r['action'] for r in self.requests if 'action' in r], ['read', 'status'] * 2)
         self.move.assert_not_called()
+
+    def native_actions(self):
+        return [r['action'] for r in self.requests if r['op'] == 'native_ui_alpha_preflight']
+
+    def test_native_view_samples_keep_separate_generations_and_restore_no_settings(self):
+        self.start('read', ('static', 'turn'), game='witcher3', sr_status=True, native_view=True)
+        result = self.run_capture()
+        self.assertEqual(self.native_actions(), ['status', 'arm', 'status', 'stop'] * 2)
+        self.assertFalse(any(r['op'] == 'set' for r in self.requests))
+        for seq, sample in enumerate(result['samples'], 8):
+            probe = sample['native_view']
+            self.assertEqual(probe['before']['generation'], seq - 1)
+            for label in ('arm', 'status', 'stop'):
+                self.assertEqual(probe[label]['generation'], seq)
+                self.assertLessEqual(probe[label]['begin_qpc'], probe[label]['end_qpc'])
+            self.assertEqual(probe['status']['consumer_calls'], 2)
+            self.assertEqual(probe['stop']['events'], 11)
+            self.assertFalse(probe['stop']['active'])
+            self.assertIn('after_dlss', sample)
+
+    def test_native_view_preserves_automatic_limit(self):
+        self.start('read', game='witcher3', sr_status=True, native_view=True)
+        self.fault = 'view-limit'
+        probe = self.run_capture()['samples'][0]['native_view']
+        self.assertEqual(self.native_actions(), ['status', 'arm', 'status'])
+        self.assertEqual(probe['status']['reason'], 'consumer_limit')
+        self.assertEqual(probe['status']['consumer_calls'], 12)
+
+    def test_native_view_refuses_enabled_nr(self):
+        self.start('read', game='witcher3', sr_status=True, native_view=True)
+        self.enabled = True
+        with self.assertRaisesRegex(RuntimeError, 'NeuralUplift=false'):
+            self.run_capture()
+        self.assertEqual(self.native_actions(), [])
+        self.assertFalse(any(r['op'] == 'set' for r in self.requests))
+
+    def test_native_view_rejects_incompatible_plans(self):
+        base = dict(sr_status=True, sampler_sha256=capture.runner.sha(Path(capture.__file__).with_name('scene_feed_performance.py')),
+                    native_view=True)
+        for extra in (dict(native_view=1), dict(enable_nr_after_entry=True), dict(measure=True),
+                      dict(profile_slots=['status'], confirm_restore=False), dict(toggle='sr'), dict(sr_status=False)):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                capture.validate_plan('read', ['static'], base | extra)
+        self.start('read', game='stray', sr_status=True, native_view=True)
+        with self.assertRaisesRegex(ValueError, 'protected Witcher'):
+            self.run_capture()
+        self.assertFalse(self.requests)
+
+    def test_native_view_never_takes_over_an_existing_observer(self):
+        self.start('read', game='witcher3', sr_status=True, native_view=True)
+        self.native.update(active=True, reason='observing')
+        with self.assertRaisesRegex(RuntimeError, 'already active'):
+            self.run_capture()
+        self.assertEqual(self.native_actions(), ['status'])
+
+    def test_native_view_does_not_stop_a_replaced_generation(self):
+        self.start('read', game='witcher3', sr_status=True, native_view=True)
+        self.fault = 'view-rearmed'
+        with self.assertRaisesRegex(RuntimeError, 'generation changed'):
+            self.run_capture()
+        self.assertEqual(self.native_actions(), ['status', 'arm', 'status'])
+        self.assertFalse(capture.runner.capture_complete(self.out, 42))
+
+    def test_native_view_lifecycle_change_fails_and_keeps_counts(self):
+        self.start('read', game='witcher3', sr_status=True, native_view=True)
+        self.fault = 'view-retired'
+        with self.assertRaisesRegex(RuntimeError, 'swapchain_lifecycle_changed'):
+            self.run_capture()
+        self.assertEqual(self.native_actions(), ['status', 'arm', 'status'])
+        probe = read(self.out / 'scene-feed.json')['samples'][0]['native_view']
+        self.assertEqual(probe['status']['events'], 11)
+
+    def test_native_view_lost_arm_is_not_retried(self):
+        self.start('read', game='witcher3', sr_status=True, native_view=True)
+        self.fault = 'view-lost'
+        with self.assertRaises(OutcomeUnknown):
+            self.run_capture()
+        self.assertEqual(self.native_actions(), ['status', 'arm'])
+        self.assertEqual(self.requests[-1]['query_id'], self.requests[-2]['id'])
+
+    def test_native_view_foreground_loss_blocks_further_requests(self):
+        self.start('read', ('turn',), game='witcher3', sr_status=True, native_view=True)
+        self.fault = 'focus'
+        with self.assertRaisesRegex(RuntimeError, 'lost focus'):
+            self.run_capture()
+        self.assertEqual(self.native_actions(), ['status', 'arm'])
+        self.move.assert_called_once()
 
     def test_witcher_rejects_wrong_upscaler_process(self):
         self.start('read', game='witcher3', sr_status=True)
