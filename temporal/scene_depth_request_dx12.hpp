@@ -52,6 +52,10 @@ struct DepthRequest {
     auto read = RegisterDepthRead(list, queue.Get(), frontend, static_cast<ID3D12Resource*>(source.surface.depth_owner.get()),
                                   source.state, source.token, configuration, *pool);
     if (!read) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    depth_diagnostics::registered.fetch_add(1, std::memory_order_relaxed);
+    if (read.packet->reused_resources) depth_diagnostics::reused.fetch_add(1, std::memory_order_relaxed);
+#endif
     result_.source = source;
     result_.read = std::move(read);
     ready_.store(true, std::memory_order_release);
@@ -63,6 +67,9 @@ struct DepthRequest {
         || !camera::observer.ConfirmDepth(result_.source, view, generation, reinterpret_cast<uintptr_t>(color))) return {};
     result_.frame = frame;
     if (!result_.Resolve(queue.Get(), color, current, frame) || !result_.read.HasSceneContent()) return {};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    depth_diagnostics::confirmed.fetch_add(1, std::memory_order_relaxed);
+#endif
     return std::move(result_);
   }
 

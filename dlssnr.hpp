@@ -25176,6 +25176,9 @@ inline HRESULT STDMETHODCALLTYPE HookedNativeCmdClose(ID3D12GraphicsCommandList*
       GuardHook([&] {
         const auto source = temporal_backend::standalone_camera_source::CloseDepth(list);
         if (!source || !RendererWritesCovered(list)) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        scene_feed::dx12::depth_diagnostics::closed.fetch_add(1, std::memory_order_relaxed);
+#endif
         if (const auto request = source->request.lock()) {
           const InjectedCommandScope injected;
           request->Seal(list, *source, configuration_generation.load(std::memory_order_relaxed));

@@ -220,6 +220,9 @@ inline void Run(d3d12_test::Gpu& gpu) {
       Check(flat_lease.expired() && packet->depth == flat_depth && packet->depth_samples == flat_samples
             && packet->allocator == flat_allocator && packet->reader == flat_reader,
             "a new packet reuses the retired flat frame's storage and command objects");
+#if defined(NR_NEXUS_DEV_CONTROL)
+      Check(packet->reused_resources, "DEV identifies reuse on the new recording");
+#endif
     }
     if (test == Case::REVOKED) observer.InvalidateDepthRecording(list);
     gpu.queue->ExecuteCommandLists(test == Case::TRAILING ? 2 : 1, batch);

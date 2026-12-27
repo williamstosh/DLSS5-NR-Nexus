@@ -857,6 +857,9 @@ struct PresentStream {
     if (!identity) return false;
     delivery.native_depth_source = reinterpret_cast<uintptr_t>(identity);
     delivery.discovered_depth = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    scene_feed::dx12::depth_diagnostics::delivered.fetch_add(1, std::memory_order_relaxed);
+#endif
     return true;
   }
 

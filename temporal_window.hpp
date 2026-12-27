@@ -463,6 +463,9 @@ inline void ArmStandaloneDepthDx12(PresentStream& stream, reshade::api::command_
   if (temporal_backend::standalone_camera_source::observer.ArmDepth(
           stream.standalone_camera_token, view, generation, std::span(buffers).first(count), request)) {
     stream.standalone_depth_request = std::move(request);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    scene_feed::dx12::depth_diagnostics::armed.fetch_add(1, std::memory_order_relaxed);
+#endif
   }
 }
 

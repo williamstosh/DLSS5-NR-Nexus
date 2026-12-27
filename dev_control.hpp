@@ -792,6 +792,15 @@ inline Json SceneCapture(const Json& request) {
         {"strong", engine.strong}, {"weak", engine.weak}, {"competing", engine.ambiguous},
         {"major", engine.major}, {"minor", engine.minor}, {"modules_complete", engine.modules_complete},
         {"matches", pass.engine_matches}, {"decoded", pass.engine_decodes}};
+    // Process-wide observation counters. Actual per-consumer bindings are
+    // recorded separately for each application output and source sequence.
+    namespace depth12 = scene_feed::dx12::depth_diagnostics;
+    result["dx12"]["scene_depth"] = {
+        {"armed", depth12::armed.load(std::memory_order_relaxed)}, {"closed", depth12::closed.load(std::memory_order_relaxed)},
+        {"registered", depth12::registered.load(std::memory_order_relaxed)}, {"reused", depth12::reused.load(std::memory_order_relaxed)},
+        {"rejected_pending", depth12::rejected_pending.load(std::memory_order_relaxed)},
+        {"rejected_content", depth12::rejected_content.load(std::memory_order_relaxed)},
+        {"confirmed", depth12::confirmed.load(std::memory_order_relaxed)}, {"delivered", depth12::delivered.load(std::memory_order_relaxed)}};
     result["dx11"]["graph"] = scene_feed::dx11::GraphStatus();
     result["dx11"]["audit"] = {
         {"active", pass.audit_active}, {"observations", pass.audited}, {"depth_frames", pass.depth_deliveries}};

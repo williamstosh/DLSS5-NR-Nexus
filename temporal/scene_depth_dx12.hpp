@@ -19,6 +19,12 @@
 
 namespace renodx::addons::dlss5::scene_feed::dx12 {
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+namespace depth_diagnostics {
+inline std::atomic_uint64_t armed{0}, closed{0}, registered{0}, reused{0};
+inline std::atomic_uint64_t rejected_pending{0}, rejected_content{0}, confirmed{0}, delivered{0};
+}  // namespace depth_diagnostics
+#endif
 
 // Record needs the complete StateAfter mask. Neither COMMON nor COPY_SOURCE
 // supplies a transition to COPY_SOURCE with two distinct, explicit states.
@@ -162,6 +168,9 @@ class DepthPool {
       packet->depth_samples = std::move(idle.samples);
       packet->allocator = std::move(idle.allocator);
       packet->reader = std::move(idle.reader);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      packet->reused_resources = true;
+#endif
     } else {
       const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
       const D3D12_RESOURCE_DESC target{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -198,6 +207,11 @@ struct DepthRead {
     if (!packet || !recording || !packet->depth_samples || !packet->depth
         || !packet->forwarded_with_receipt.load(std::memory_order_acquire)) return false;
     const auto receipt = submission::NativeRecordingReceipt(*recording, packet.get());
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (receipt.state == submission::SubmissionProofState::kInFlight) {
+      depth_diagnostics::rejected_pending.fetch_add(1, std::memory_order_relaxed);
+    }
+#endif
     if (receipt.state != submission::SubmissionProofState::kComplete) return false;
     const DepthSamples tiles(packet->depth->GetDesc());
     const D3D12_RANGE range{0, tiles.Size()}, written{0, 0};
@@ -205,6 +219,9 @@ struct DepthRead {
     if (FAILED(packet->depth_samples->Map(0, &range, &data))) return false;
     const bool varied = tiles.Varied(static_cast<const float*>(data), packet->capture_serial);
     packet->depth_samples->Unmap(0, &written);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (!varied) depth_diagnostics::rejected_content.fetch_add(1, std::memory_order_relaxed);
+#endif
     return varied;
   }
 

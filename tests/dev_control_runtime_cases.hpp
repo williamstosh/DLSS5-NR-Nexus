@@ -734,7 +734,12 @@
     const auto read_scene = [] {
       return control::SceneCapture({{"id", "scene-guides-query"}, {"action", "read"}}).at("scene_feed");
     };
-    const auto initial_scene = read_scene().at("requested");
+    const auto initial_snapshot = read_scene();
+    const auto& initial_scene = initial_snapshot.at("requested");
+    const auto& depth12 = initial_snapshot.at("dx12").at("scene_depth");
+    for (const auto* key : {"armed", "closed", "registered", "reused", "rejected_pending", "rejected_content", "confirmed", "delivered"}) {
+      check(depth12.at(key).is_number_unsigned(), "DX12 depth observation and delivery counters are available separately");
+    }
     check(initial_scene.contains("NRHookPoint") && initial_scene.contains("NRPasses")
               && initial_scene.contains("NRPass2Stage") && initial_scene.contains("NRPass3Stage")
               && initial_scene.contains("NRPass4Stage"), "scene controls include all requested NR execution positions");
