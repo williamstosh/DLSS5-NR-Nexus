@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Export the NNM configuration contract from Nexus' production declarations.
+
+Historical refs use git show and never change the worktree. A dev export uses the
+current files; packaging can provide a frozen ref. Unresolved declarations are
+reported, not guessed. This tool edits neither game configuration nor profiles.
+"""
+import argparse, json, pathlib, re, subprocess
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+FILES = [
+ "dlssnr.hpp","preset_fields.hpp","preset_runtime.hpp","profile_templates.hpp",
+ "ui/independent_fg_panel.hpp","ui/hotkey_chord.hpp","fg_route_config.hpp",
+ "hdr/config.hpp","sr/video.hpp","bridge/fullscreen_mode.hpp","profile_store.hpp",
+ "adaptive_resolution.hpp","foveated_nr_dx12.hpp","temporal/ffx_pacing_settings.hpp",
+ "pipeline_preset.hpp","version.h","fg_input.hpp","look_stage.hpp","look_accumulation.hpp","look_accumulation_config.hpp","present_sdr_restore_policy.hpp","present_restore_scope.hpp","temporal/vfg_configuration.hpp","temporal_backend_api.hpp","temporal_xefg_pacing_api.hpp","temporal/ffx_pacing_types.hpp","ui/i18n.hpp","ui/theme.hpp","present_hdr_pedestal.hpp",
+]
+def read(path, ref):
+    if not ref: return (ROOT/path).read_text(encoding="utf-8")
+    p = subprocess.run(["git","-C",str(ROOT),"show",ref+":"+path],capture_output=True)
+    return p.stdout.decode("utf-8") if p.returncode == 0 else ""
+def cleaned(s):
+    # Preserve literals while stripping comments.
+    return re.sub(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', lambda m:m[1] or "",s,flags=re.S)
+def literals(s):
+    s=s.strip()
+    if s in ("true","false"): return s=="true"
+    if s.startswith('"'): 
+        try: return json.loads(s)
+        except ValueError: return None
+    if re.fullmatch(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?[fFuUlL]*",s):
+        n=re.sub(r"[fFuUlL]+$","",s); return float(n) if "." in n or "e" in n.lower() or s.lower().endswith("f") else int(n)
+    return None
+def consts(texts):
+    maps={}
+    for name,text in texts.items():
+        text=cleaned(text)
+        vals={}
+        for m in re.finditer(r'\bconstexpr\s+(?:const\s+)?[\w:<>]+\s+([A-Za-z_]\w*)\s*(?:\[\])?\s*=\s*([^;\n]+)\s*;',text):
+            vals[m[1]]=m[2].strip()
+        # Enumerators have exact numeric identities if their enum is simple.
+        for en in re.finditer(r'enum(?:\s+class|\s+struct)?\s+(\w+)(?:\s*:\s*[\w:]+)?\s*\{([^{}]+)\}',text):
+            val=-1
+            for item in en[2].split(","):
+                m=re.fullmatch(r"\s*(\w+)(?:\s*=\s*(.+?))?\s*",item)
+                if not m: continue
+                if m[2]:
+                    v=literals(m[2])
+                    if not isinstance(v,int): val=None
+                    else: val=v
+                elif val is not None: val+=1
+                if val is not None: vals[en[1]+"::"+m[1]]=str(val)
+        # Multiple declarations in one constexpr statement, and concrete look::Settings member defaults.
+        for m in re.finditer(r'\bconstexpr\s+(?:const\s+)?[\w:<>]+\s+([^;\n]+);',text):
+            for part in m[1].split(','):
+                q=re.fullmatch(r'\s*(\w+)\s*=\s*([^,]+)',part)
+                if q: vals[q[1]]=q[2].strip()
+        if name=="temporal/ffx_pacing_types.hpp":
+            block=re.search(r'struct Settings\s*\{(.*?)\};',text,re.S)
+            if block:
+                for q in re.finditer(r'\b[\w:]+\s+(\w+)\s*=\s*([^;]+);',block[1]):vals["kDefaultFfxPacing."+q[1]]=q[2]
+        if name=="look_stage.hpp":
+            block=re.search(r'struct Settings\s*\{(.*?)\};',text,re.S)
+            if block:
+                for q in re.finditer(r'\b[\w:]+\s+(\w+)\s*=\s*([^;]+);',block[1]):vals["kLook."+q[1]]=q[2]
+        if name=="look_accumulation_config.hpp":
+            for i,q in enumerate(re.finditer(r'AccumulationKeys\{([^}]+)\}',text)):
+                args=re.findall(r'"[^"\n]+"',q[1])
+                if len(args)==8:
+                    for k,v in zip(("mode","time","pre_sr"),args[-3:]):vals["kAccumulationKeys["+str(i)+"]."+k]=v
+        maps[name]=vals
+    return maps
+PREFIXES = {
+ "defaults":"dlssnr.hpp","profiles":"profile_templates.hpp","presets":"preset_fields.hpp",
+ "ui::independent_fg_panel":"ui/independent_fg_panel.hpp","ui::hotkey_chord":"ui/hotkey_chord.hpp",
+ "fg::input":"fg_input.hpp","look":"look_accumulation.hpp","present_sdr_restore":"present_sdr_restore_policy.hpp","temporal_backend::standalone_xefg":"temporal_xefg_pacing_api.hpp","temporal_backend::vfg":"temporal/vfg_configuration.hpp","temporal_backend":"temporal_backend_api.hpp","hdr":"hdr/config.hpp","sr::video":"sr/video.hpp","bridge":"bridge/fullscreen_mode.hpp",
+}
+def resolve(s,maps,file="dlssnr.hpp",seen=()):
+    s=s.strip()
+    v=literals(s)
+    if v is not None: return v
+    if re.fullmatch(r"VK_F([1-9]|1[0-9]|2[0-4])",s):return 0x6f+int(s[4:])
+    if s=="NONNUMERIC": return None
+    m=re.fullmatch(r"static_cast<[\w:]+>\((.*)\)",s)
+    if m: return resolve(m[1],maps,file,seen)
+    # Some constexpr aliases are private to the module containing the declaration.
+    s=s.replace("'","")
+    if not re.fullmatch(r"[\w:.\[\]]+",s): return None
+    name=s
+    if s.startswith("defaults::kLook."):file="look_stage.hpp"; name=s[len("defaults::"):]
+    if s.startswith("look::kAccumulationKeys["):file="look_accumulation_config.hpp"; name=s[len("look::"):]
+    for prefix,path in sorted(PREFIXES.items(),key=lambda p:-len(p[0])):
+        if name==s and s.startswith(prefix+"::"):
+            file=path; name=s[len(prefix)+2:]; break
+    token=(file,name)
+    if token in seen:return None
+    val=maps.get(file,{}).get(name)
+    if val is None:
+        vals=[(p,vs[name]) for p,vs in maps.items() if name in vs]
+        if len(vals)==1: file,val=vals[0]
+        else: return None
+    return resolve(val,maps,file,seen+(token,))
+def get_rules(text):
+    text=cleaned(text)
+    macro=re.search(r'#define RENODX_DLSS5_PRESET_PASS_RULES\(PASS\)\s*\\\n(.*?)\n\s*static const std::vector<FieldRule>',text,re.S)
+    if macro:
+        expansion=macro[1].replace("\\\n","")
+        text=text[:macro.start()]+text[macro.end():]
+        for p in (2,3,4):
+            text=text.replace("RENODX_DLSS5_PRESET_PASS_RULES("+str(p)+")",re.sub(r'"NRPass"\s*#PASS\s*"([^"]+)"',lambda m:'"NRPass'+str(p)+m[1]+'"',expansion).replace(".pass = PASS",".pass = "+str(p)))
+    return re.findall(r'\{\.key\s*=\s*([^,]+),\s*\.label\s*=\s*"([^"]+)",\s*\.group\s*=\s*"([^"]+)",\s*\.minimum\s*=\s*([^,]+),\s*\.maximum\s*=\s*([^,]+),\s*\.category\s*=\s*FieldRule::(\w+)(?:,\s*\.pass\s*=\s*(\d+))?\s*\}',text,re.S)
+def get_settings(text,maps):
+    found={}
+    for m in re.finditer(r'\{\s*("[-\w.]+"|[\w:.\[\]]+)\s*,\s*&([\w:\[\].]+)\s*,\s*([^,{};]+),\s*SettingEffect::\w+\s*\}',cleaned(text)):
+        key=resolve(m[1],maps)
+        val=resolve(m[3],maps)
+        if isinstance(key,str): found[key]=(m[2],val,m[3].strip())
+    return found
+def export(ref,version):
+    texts={p:read(p,ref) for p in FILES}; maps=consts(texts)
+    rules=get_rules(texts["preset_fields.hpp"])
+    settings=get_settings(texts["dlssnr.hpp"]+"\n"+texts["preset_runtime.hpp"],maps)
+    result=[]; issues=[]
+    # Non-Setting adapters are deliberately explicit: absent raw selects runtime detection.
+    for key,label,group,lo,hi,category,stage in rules:
+        key=resolve(key,maps,"preset_fields.hpp")
+        if not isinstance(key,str): issues.append("unresolved key "+label); continue
+        if category=="EXCLUDED" or group=="Diagnostics": continue
+        low=resolve(lo,maps,"preset_fields.hpp"); high=resolve(hi,maps,"preset_fields.hpp")
+        binding,default,expr=settings.get(key,("",None,""))
+        kind=("boolean" if isinstance(default,bool) else "integer" if isinstance(default,int) else "number" if isinstance(default,float) else "unknown")
+        if binding:
+            atom=re.search(r'\bstd::atomic(?:_(bool|uint32_t)|\s*<\s*(float|uint32_t|bool)\s*>)\s+'+re.escape(binding.split("::")[-1].split("[")[0])+r'\b',texts["dlssnr.hpp"])
+            if atom:
+                at=atom[1] or atom[2]
+                kind={"bool":"boolean","uint32_t":"integer","float":"number"}[at]
+        adapters={"UiLanguage":("string","auto"),"UiMode":("string","modern"),"UiTheme":("string","cyber_neon"),"UiHudAnchor":("integer",-1),"UiHudOffsetX":("number",0.0),"UiHudOffsetY":("number",0.0),"DedupeMode":("integer",resolve("defaults::kDedupeMode",maps)),"ListStateMode":("integer",resolve("defaults::kListStateMode",maps)),"NRIndependentXeFGStreamline":("unknown",None),"NRIndependentVFGPreferDriverPacing":("unknown",None),"DX11Source":("string",None),"ForeignNr":("string",None)}
+        if key in adapters:kind,default=adapters[key]
+        if kind=="unknown" or default is None: issues.append(key+" "+expr)
+        owner="source" if key=="NRFullscreenMode" else "runtime"
+        result.append(dict(key=key,label=label,group=group,scope=category.lower(),stage=int(stage or 0),kind=kind,default=default,min=low,max=high,owner=owner))
+    # Official presets: extract the actual sparse Template recipe, not a second
+    # set of numbers. Conditional statements currently only vary by slot index.
+    template=cleaned(texts["profile_templates.hpp"])
+    b=re.search(r'inline Json Template\([\s\S]*?auto settings = registered_defaults;(.*?)return settings;',template,re.S)
+    presets={}
+    if b:
+        def expr_value(expr,i):
+            expr=expr.strip()
+            if expr.startswith("(") and expr.endswith(")"):expr=expr[1:-1].strip()
+            m=re.fullmatch(r'index\s*==\s*(\d+)\s*\?\s*([^:]+)\s*:\s*(.+)',expr,re.S)
+            if m:return expr_value(m[2] if int(m[1])==i else m[3],i)
+            return resolve(expr,maps,"profile_templates.hpp")
+        for i,name in enumerate(("official_lite","official_balanced","official_max")):
+            body=b[1]
+            if i!=2:body=re.sub(r'if\s*\(index\s*==\s*2\)\s*\{[^{}]*\}',"",body)
+            vals={}
+            for m in re.finditer(r'settings\["([\w]+)"\]\s*=\s*([^;]+);',body):
+                v=expr_value(m[2],i)
+                if v is not None: vals[m[1]]=v
+                else: issues.append("template "+m[1])
+            presets[name]=vals
+    # This UI field is deliberately not in the shareable preset table. Its
+    # source ownership is expressly declared in bridge/fullscreen_mode.hpp.
+    if "NRFullscreenMode" in texts["bridge/fullscreen_mode.hpp"]:
+        result.append(dict(key="NRFullscreenMode",label="Window mode",group="Display",scope="compatibility",stage=0,kind="integer",default=0,min=0,max=1,owner="source",choices={"0":"Follow game","1":"Force borderless fullscreen"}))
+        result.append(dict(key="Bridge.Enabled",label="Bridge enabled",group="Display",scope="compatibility",stage=0,kind="boolean",default=True,min=0,max=1,owner="source"))
+        result.append(dict(key="Bridge.UpgradeD3D9",label="Prefer Direct3D 9Ex",group="Display",scope="compatibility",stage=0,kind="boolean",default=False,min=0,max=1,owner="source"))
+    # Stable presentation labels; the underlying numeric identities are checked
+    # against the rule bounds and remain sourced from the runtime declarations.
+    choices={"NRPreset":{"1":"Model A","2":"Model B"},
+        "NRHookPoint":{"0":"Upscaled","1":"Render","2":"Present"},
+        "NRHdrBackend":{"0":"Off","1":"RenoFX","2":"HAnS","3":"TrueHDR"},
+        "NRIndependentFGBackend":{"0":"AMD FSR FG","1":"Intel XeSS-FG","2":"NVIDIA VFG","3":"NVIDIA DLSS-MFG"},
+        "NRIndependentVFGModel":{"0":"Low","1":"Medium","2":"High"},
+        "NRSceneMotionPolicy":{"0":"Auto","1":"Estimated only"},
+        "NRPresentGuides":({"0":"Auto","1":"Required","2":"Never"} if "NRSceneMotionPolicy" in texts["preset_fields.hpp"] else {"0":"Optional","1":"Required","2":"Never"}),
+        "NRVideoSRMode":{"0":"Off","1":"Fit window or screen","2":"Deblur only"},
+        "UiMode":{"modern":"Modern","classic":"Classic"},
+        "DX11Source":{a:a for a in ("auto","native","foreign","off")},
+        "ForeignNr":{a:a for a in ("yield","observe")},
+        "UiLanguage":dict([("auto","Auto")]+re.findall(r'\{"([\w-]+)",\s*"([^"]+)",\s*(?:lang::\w+|\{\})\}',texts["ui/i18n.hpp"])),
+        "UiTheme":dict(re.findall(r'\.slug\s*=\s*"([\w-]+)",\s*\.name\s*=\s*"([^"]+)"',texts["ui/theme.hpp"]))}
+    for f in result:
+        if f["key"] in choices:
+            f["choices"]=choices[f["key"]]
+    return dict(format="nr-nexus-config-contract",schema=1,version=version,source=ref or "working-tree",configVersion=resolve("kConfigVersion",maps),templateVersion=resolve("TEMPLATE_VERSION",maps,"profile_templates.hpp"),fields=result,presets=presets,issues=issues)
+def make_cs(docs):
+    import base64
+    out=["// SPDX-License-Identifier: MIT","// Generated by tools/export-installer-config.py; do not hand edit.","using System;","using System.Text;","namespace NexusSetup { internal static class NnmGeneratedContract {"," internal static string Get(string version) { switch(version) {"]
+    for i,doc in enumerate(docs):
+        out.append('case "'+doc["version"]+'": return Encoding.UTF8.GetString(Convert.FromBase64String(String.Concat(Contract'+str(i)+')));')
+    out+=["default:return null; } }"]
+    for i,doc in enumerate(docs):
+        raw=json.dumps(doc,ensure_ascii=False,separators=(",",":")).encode("utf-8")
+        enc=base64.b64encode(raw).decode("ascii")
+        out.append("static readonly string[] Contract"+str(i)+" = {")
+        out.extend(' "'+enc[j:j+4000]+'",' for j in range(0,len(enc),4000))
+        out.append("};")
+    return "\n".join(out+["} }",""])
+def main():
+    a=argparse.ArgumentParser()
+    a.add_argument("--ref")
+    a.add_argument("--version",required=True)
+    a.add_argument("--out",type=pathlib.Path)
+    a.add_argument("--cs-out",type=pathlib.Path)
+    a.add_argument("--include-v230",action="store_true")
+    a.add_argument("--report",action="store_true")
+    p=a.parse_args(); doc=export(p.ref,p.version)
+    if p.report: print("Fields",len(doc["fields"]),"unresolved",len(doc["issues"])); print("\n".join(doc["issues"]))
+    elif p.cs_out:
+        docs=[export("v2.3.0","2.3.0"),doc] if p.include_v230 else [doc]
+        p.cs_out.write_text(make_cs(docs),encoding="utf-8",newline="\n")
+    elif p.out:
+        p.out.write_text(json.dumps(doc,ensure_ascii=False,indent=2)+"\n",encoding="utf-8",newline="\n")
+    else: print(json.dumps(doc,ensure_ascii=False,indent=2))
+if __name__=="__main__":main()

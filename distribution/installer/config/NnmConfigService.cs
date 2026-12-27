@@ -1,0 +1,515 @@
+// SPDX-License-Identifier: MIT
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.IO;
+using System.Globalization;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Security.Cryptography;
+using System.Web.Script.Serialization;
+
+namespace NexusSetup
+{
+    public sealed class NnmConfigField
+    {
+        public string Key, Label, Group, Kind, Owner, Value, Default, Availability, Scope;
+        public int Stage;
+        public double? Minimum, Maximum;
+        public Dictionary<string,string> Choices = new Dictionary<string,string>();
+    }
+    public sealed class NnmConfigPreset
+    {
+        public string Id, Label, Kind;
+        public bool Available;
+    }
+    public sealed class NnmConfigConflict
+    {
+        public string Key, Baseline, Current, Proposed;
+    }
+    public sealed class NnmConfigResult
+    {
+        public string Status, Reason;
+        public List<NnmConfigConflict> Conflicts = new List<NnmConfigConflict>();
+    }
+    public sealed class NnmConfigDocument
+    {
+        public string GameExe, Version, NativeIni, SourceIni, CarrierIni, Reason;
+        public bool IsDraft, Running;
+        public List<NnmConfigField> Fields = new List<NnmConfigField>();
+        public List<NnmConfigPreset> Presets = new List<NnmConfigPreset>();
+        internal IDictionary<string,object> Contract;
+        internal Dictionary<string,string> Baseline = new Dictionary<string,string>(StringComparer.Ordinal);
+        internal string RequestedPreset;
+        internal Dictionary<string,object> ImportedUnknown = new Dictionary<string,object>();
+        internal string ProfileId, ProfilePath, ProfileOwner;
+        internal IDictionary<string,object> Profile;
+        internal string ProfileHash;
+        internal bool ProfileConflict;
+    }
+
+    // Models ReShade's key-value INI, preserving bytes outside the edited lines.
+    // Duplicate keys are not silently interpreted as a single value.
+    internal sealed class NnmIni
+    {
+        internal string Path, Hash, Text, Newline;
+        internal Encoding Encoding;
+        internal byte[] Preamble;
+        private string[] lines;
+        internal bool Exists;
+        internal NnmIni(string path)
+        {
+            Path=path; Exists=File.Exists(path);
+            var bytes=Exists?File.ReadAllBytes(path):new byte[0];
+            Hash=Exists?NnmConfigService.Hash(bytes):null;
+            Preamble=new byte[0]; Encoding=new UTF8Encoding(false,true);
+            if(bytes.Length>=3 && bytes[0]==239 && bytes[1]==187 && bytes[2]==191) Preamble=new byte[]{239,187,191};
+            else if(bytes.Length>=2 && bytes[0]==255 && bytes[1]==254) {Preamble=new byte[]{255,254};Encoding=new UnicodeEncoding(false,false,true);}
+            else if(bytes.Length>=2 && bytes[0]==254 && bytes[1]==255) {Preamble=new byte[]{254,255};Encoding=new UnicodeEncoding(true,false,true);}
+            try { Text=Encoding.GetString(bytes,Preamble.Length,bytes.Length-Preamble.Length); }
+            catch(DecoderFallbackException) {
+                if(Preamble.Length!=0)throw;
+                Encoding=Encoding.GetEncoding(Encoding.Default.CodePage,EncoderFallback.ExceptionFallback,DecoderFallback.ExceptionFallback);
+                Text=Encoding.GetString(bytes);
+            }
+            if(Text.IndexOf('\0')>=0) throw new InvalidDataException("Unsupported INI encoding or binary configuration.");
+            Newline=Text.Contains("\r\n")?"\r\n":Text.Contains("\n")?"\n":Text.Contains("\r")?"\r":Environment.NewLine;
+            lines=Regex.Split(Text,"(?<=\\n)|(?<=\\r)(?!\\n)"); // retains existing per-line delimiters
+        }
+        static string Section(string line)
+        {
+            var m=Regex.Match(line,@"^\s*\[([^\]]+)\]\s*(?:[;#].*)?$");
+            return m.Success?m.Groups[1].Value.Trim():null;
+        }
+        static Match KeyLine(string line)
+        {
+            return Regex.Match(line,@"^([ \t]*)([^=;\#\[\r\n]+?)([ \t]*=[ \t]*)([^\r\n]*)(\r\n|\r|\n|$)");
+        }
+        internal string Read(string section,string key)
+        {
+            int ignored; return Locate(section,key,out ignored);
+        }
+        private string Locate(string section,string key,out int index)
+        {
+            index=-1; string active="",value=null;
+            for(int i=0;i<lines.Length;i++)
+            {
+                string name=Section(lines[i]);if(name!=null){active=name;continue;}
+                if(!String.Equals(active,section,StringComparison.OrdinalIgnoreCase))continue;
+                var m=KeyLine(lines[i]);
+                if(!m.Success||!String.Equals(m.Groups[2].Value.Trim(),key,StringComparison.OrdinalIgnoreCase))continue;
+                if(index>=0)throw new InvalidDataException("Duplicate INI setting: "+key);
+                index=i;value=m.Groups[4].Value.Trim();
+            }
+            return value;
+        }
+        internal void Edit(string section,string key,string value)
+        {
+            if(value!=null && (value.IndexOfAny(new[]{'\r','\n','\0'})>=0))throw new InvalidDataException("Invalid configuration value.");
+            int index; string previous=Locate(section,key,out index);
+            if(previous==value)return;
+            if(index>=0)
+            {
+                if(value==null)lines[index]="";
+                else { var m=KeyLine(lines[index]);lines[index]=m.Groups[1].Value+m.Groups[2].Value+m.Groups[3].Value+value+m.Groups[5].Value; }
+                return;
+            }
+            if(value==null)return;
+            int begin=-1,end=lines.Length;
+            for(int i=0;i<lines.Length;i++)
+            {
+                var s=Section(lines[i]);
+                if(s==null)continue;
+                if(begin>=0){end=i;break;}
+                if(String.Equals(s,section,StringComparison.OrdinalIgnoreCase))begin=i;
+            }
+            var list=lines.ToList();
+            if(begin<0)
+            {
+                string all=String.Concat(lines);
+                list.Clear();list.Add(all);
+                if(all.Length>0&&!all.EndsWith("\n")&&!all.EndsWith("\r"))list.Add(Newline);
+                list.Add("["+section+"]"+Newline+key+"="+value+Newline);
+            }
+            else
+            {
+                if(end>0 && list[end-1].Length>0&&!list[end-1].EndsWith("\n")&&!list[end-1].EndsWith("\r"))list[end-1]+=Newline;
+                list.Insert(end,key+"="+value+Newline);
+            }
+            lines=list.ToArray();
+        }
+        internal byte[] Bytes()
+        {
+            return Preamble.Concat(Encoding.GetBytes(String.Concat(lines))).ToArray();
+        }
+    }
+
+    public sealed class NnmConfigService
+    {
+        const string RuntimeSection="RenoDX.DLSS5", BridgeSection="NR-Nexus-Bridge";
+        static readonly CultureInfo Inv=CultureInfo.InvariantCulture;
+        readonly string stateRoot, profileRoot;
+        public NnmConfigService(string stateRoot):this(stateRoot,System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"NR Nexus","Profiles")){}
+        public NnmConfigService(string stateRoot,string profileRoot){this.stateRoot=Path.GetFullPath(stateRoot);this.profileRoot=Path.GetFullPath(profileRoot);}
+        internal static string Hash(byte[] bytes){using(var sha=SHA256.Create())return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-","").ToLowerInvariant();}
+        static string Str(object x){return x==null?null:Convert.ToString(x,Inv);}
+        internal static IDictionary<string,object> Obj(object o){return o as IDictionary<string,object>;}
+        internal static object Get(IDictionary<string,object> d,string k){object o;return d!=null&&d.TryGetValue(k,out o)?o:null;}
+        static JavaScriptSerializer Json(){return new JavaScriptSerializer{MaxJsonLength=4*1024*1024,RecursionLimit=32};}
+        static string NormalizeVersion(string v){if(v==null)return "";v=v.Trim().TrimStart('v');if(Regex.IsMatch(v,@"^\d+\.\d+\.\d+\.0$"))v=v.Substring(0,v.Length-2);return v;}
+        static string OwnerPath(NnmConfigDocument d,NnmConfigField f){return f.Owner=="source" && !String.IsNullOrEmpty(d.SourceIni)?d.SourceIni:!String.IsNullOrEmpty(d.CarrierIni)?d.CarrierIni:d.NativeIni;}
+        static string OwnerSection(NnmConfigField f){return f.Key.StartsWith("Bridge.",StringComparison.Ordinal)?BridgeSection:RuntimeSection;}
+        static string OwnerKey(NnmConfigField f){return f.Key.StartsWith("Bridge.",StringComparison.Ordinal)?f.Key.Substring(7):f.Key;}
+        static string ValueString(object x,string kind){if(x is bool)return (bool)x?"1":"0";return Str(x);}
+        static double? Num(object o){if(o==null)return null;return Convert.ToDouble(o,Inv);}
+        static string Full(string path){return String.IsNullOrWhiteSpace(path)?null:Path.GetFullPath(path);}
+        static bool IsRunning(NnmConfigDocument d) {
+            if(d.IsDraft)return false;
+            var paths=new List<string>{d.GameExe};
+            if(d.CarrierIni!=null)paths.Add(Path.Combine(Path.GetDirectoryName(d.CarrierIni),"nexus-carrier.exe"));
+            foreach(var path in paths) {
+                foreach(var p in System.Diagnostics.Process.GetProcessesByName(Path.GetFileNameWithoutExtension(path))) {
+                    using(p) try{if(String.Equals(p.MainModule.FileName,path,StringComparison.OrdinalIgnoreCase))return true;}catch(System.ComponentModel.Win32Exception){}
+                }
+            }
+            return false;
+        }
+        public NnmConfigDocument Open(string gameExe,string addonVersion,string nativeIni,string sourceIni=null,string carrierIni=null,bool running=false)
+        {
+            var d=new NnmConfigDocument{GameExe=Path.GetFullPath(gameExe),Version=NormalizeVersion(addonVersion),NativeIni=Full(nativeIni),SourceIni=Full(sourceIni),CarrierIni=Full(carrierIni),Running=running,IsDraft=nativeIni==null&&carrierIni==null};
+            string data=NnmGeneratedContract.Get(d.Version);
+            if(data==null){d.Reason="The installed version has no verified configuration contract.";return d;}
+            d.Contract=Json().DeserializeObject(data) as IDictionary<string,object>;
+            var docs=new Dictionary<string,NnmIni>(StringComparer.OrdinalIgnoreCase);
+            foreach(var entry in (System.Collections.IEnumerable)Get(d.Contract,"fields"))
+            {
+                var f=Obj(entry);
+                var field=new NnmConfigField{Key=Str(Get(f,"key")),Label=Str(Get(f,"label")),Group=Str(Get(f,"group")),Kind=Str(Get(f,"kind")),Owner=Str(Get(f,"owner")),Scope=Str(Get(f,"scope")),Stage=Convert.ToInt32(Get(f,"stage"),Inv),Minimum=Num(Get(f,"min")),Maximum=Num(Get(f,"max"))};
+                field.Default=ValueString(Get(f,"default"),field.Kind);
+                var choices=Obj(Get(f,"choices"));if(choices!=null)foreach(var choice in choices)field.Choices[choice.Key]=Str(choice.Value);
+                field.Availability=field.Kind=="unknown"?"RuntimeOnly":"Available";
+                if(!d.IsDraft&&field.Owner=="source"&&d.SourceIni==null)field.Availability="NotApplicable";
+                var path=OwnerPath(d,field);
+                if(!d.IsDraft&&path!=null)
+                {
+                    if(!docs.ContainsKey(path))docs[path]=new NnmIni(path);
+                    var ini=docs[path];
+                    int fileVersion;
+                    var cfgVersion=ini.Read(RuntimeSection,"ConfigVersion");
+                    var supported=Get(d.Contract,"configVersion");
+                    if(cfgVersion!=null&&(!Int32.TryParse(cfgVersion,out fileVersion)||supported==null||fileVersion>Convert.ToInt32(supported,Inv)))field.Availability="FutureConfiguration";
+                    var current=ini.Read(OwnerSection(field),OwnerKey(field));
+                    d.Baseline[field.Key]=current;
+                    field.Value=current??field.Default;
+                }
+                else{d.Baseline[field.Key]=null;field.Value=field.Default;}
+                d.Fields.Add(field);
+            }
+            d.Running=running||IsRunning(d);
+            if(d.IsDraft)ReadDraft(d);
+            else ReadProfile(d,docs);
+            var presets=Obj(Get(d.Contract,"presets"));
+            if(presets!=null)foreach(var id in new[]{"official_lite","official_balanced","official_max"})
+                if(presets.ContainsKey(id))d.Presets.Add(new NnmConfigPreset{Id=id,Kind="quality",Label=id=="official_lite"?"NR Lite":id=="official_balanced"?"NR Balanced":"NR Max",Available=true});
+            for(int i=1;i<=3;i++) {
+                string id="custom_slot_"+i;
+                var slot=Slot(d,id);
+                d.Presets.Add(new NnmConfigPreset{Id=id,Kind="quality",Label=Str(Get(slot,"name"))??"Custom "+i,Available=slot!=null&&Object.Equals(Get(slot,"populated"),true)});
+            }
+            return d;
+        }
+        string DraftPath(NnmConfigDocument d){return Path.Combine(stateRoot,"config-drafts",Hash(Encoding.Unicode.GetBytes(d.GameExe.ToLowerInvariant()))+".json");}
+        void ReadDraft(NnmConfigDocument d)
+        {
+            var path=DraftPath(d);if(!File.Exists(path))return;
+            var doc=Obj(Json().DeserializeObject(File.ReadAllText(path,Encoding.UTF8)));
+            if(Str(Get(doc,"version"))!=d.Version)return;
+            if(Str(Get(doc,"exe"))!=d.GameExe)return;
+            var changes=Obj(Get(doc,"changes"));
+            if(changes==null)return;
+            foreach(var field in d.Fields){object value;if(changes.TryGetValue(field.Key,out value))field.Value=Str(value);}
+            d.RequestedPreset=Str(Get(doc,"preset"));
+        }
+        static IDictionary<string,object> Slot(NnmConfigDocument d,string id){return Obj(Get(Obj(Get(d.Profile,"slots")),id));}
+        void ReadProfile(NnmConfigDocument d,Dictionary<string,NnmIni> docs)
+        {
+            string runtime=d.CarrierIni??d.NativeIni;
+            if(runtime==null||!docs.ContainsKey(runtime))return;
+            var gameId=docs[runtime].Read(RuntimeSection,"ProfileGameId");
+            var ownerExe=d.CarrierIni==null?d.GameExe:Path.Combine(Path.GetDirectoryName(d.CarrierIni),"nexus-carrier.exe");
+            if(!File.Exists(ownerExe))return;
+            d.ProfileOwner=Hash(Encoding.Unicode.GetBytes(Path.GetFullPath(ownerExe).ToLowerInvariant()));
+            if(gameId==null||!Regex.IsMatch(gameId,"^[0-9a-fA-F]{32}$"))return;
+            d.ProfileId=gameId.ToLowerInvariant();d.ProfilePath=Path.Combine(profileRoot,d.ProfileId,"slots.json");
+            if(!File.Exists(d.ProfilePath))return;
+            byte[] bytes=File.ReadAllBytes(d.ProfilePath);
+            var decoded=Obj(Json().DeserializeObject(Encoding.UTF8.GetString(bytes).TrimStart('\ufeff')));
+            if(Str(Get(decoded,"owner"))!=d.ProfileOwner||Str(Get(decoded,"format"))!="nr-nexus-profiles"||Str(Get(decoded,"schema_version"))!="1"){d.ProfileConflict=true;d.ProfilePath=null;return;}
+            d.Profile=decoded;d.ProfileHash=Hash(bytes);
+            var extension=d.ProfilePath+".resource-strategy.json";
+            if(File.Exists(extension)){
+                var ext=Obj(Json().DeserializeObject(File.ReadAllText(extension,Encoding.UTF8)));
+                var values=Get(ext,d.ProfileHash) as System.Collections.IList;
+                var fields=ProfileFields(d.Profile);
+                if(values!=null&&values.Count==fields.Count)for(int i=0;i<fields.Count;i++)
+                    if(values[i]!=null&&fields[i]!=null)fields[i]["NRAdaptiveResourceStrategy"]=values[i];
+            }
+        }
+
+        static readonly string[] SlotIds={"official_lite","official_balanced","official_max","custom_slot_1","custom_slot_2","custom_slot_3"};
+        static List<IDictionary<string,object>> ProfileFields(IDictionary<string,object> profile){
+            var result=new List<IDictionary<string,object>>{Obj(Get(profile,"last_applied"))};
+            foreach(var id in SlotIds){var slot=Obj(Get(Obj(Get(profile,"slots")),id));result.Add(Obj(Get(slot,"snapshot")));result.Add(Obj(Get(slot,"overrides")));}
+            return result;
+        }
+        static object TypedValue(NnmConfigField field,string raw){
+            if(field.Kind=="boolean")return raw=="1"||String.Equals(raw,"true",StringComparison.OrdinalIgnoreCase);
+            if(field.Kind=="integer")return Int64.Parse(raw,Inv);
+            if(field.Kind=="number")return (double)(float)Double.Parse(raw,Inv);
+            return raw;
+        }
+        void PrepareProfile(NnmConfigDocument d,Dictionary<string,NnmIni> docs,List<Tuple<string,byte[],string>> staged,out FileStream profileLock){
+            profileLock=null;if(String.IsNullOrEmpty(d.RequestedPreset)||!SlotIds.Contains(d.RequestedPreset))return;
+            if(d.ProfileConflict)throw new InvalidOperationException("The saved profile belongs to another executable or was not recognized. Reload the game profile before saving.");
+            string runtime=d.CarrierIni??d.NativeIni;if(runtime==null||String.IsNullOrEmpty(d.ProfileOwner))throw new InvalidOperationException("The installed runtime owner could not be verified.");
+            if(!docs.ContainsKey(runtime))docs[runtime]=new NnmIni(runtime);
+            var ini=docs[runtime];
+            var profileId=ini.Read(RuntimeSection,"ProfileGameId");
+            if(profileId!=null&&!Regex.IsMatch(profileId,"^[a-fA-F0-9]{32}$"))throw new InvalidOperationException("Invalid stored profile identity.");
+            if(profileId==null)profileId=Guid.NewGuid().ToString("N");
+            var path=Path.Combine(profileRoot,profileId.ToLowerInvariant(),"slots.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            profileLock=new FileStream(path+".lock",FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);
+            var previous=File.Exists(path)?Hash(File.ReadAllBytes(path)):null;
+            if(previous!=d.ProfileHash)throw new IOException("Profiles changed before saving; reopen configuration.");
+            IDictionary<string,object> profile=d.Profile==null?null:Obj(Json().DeserializeObject(Json().Serialize(d.Profile)));
+            if(profile==null){
+                var slots=new Dictionary<string,object>();
+                for(int i=0;i<SlotIds.Length;i++)slots[SlotIds[i]]=new Dictionary<string,object>{{"name",""},{"populated",i<3},{"template_version",Get(d.Contract,"templateVersion")},{"snapshot",new Dictionary<string,object>()},{"overrides",new Dictionary<string,object>()}};
+                profile=new Dictionary<string,object>{{"format","nr-nexus-profiles"},{"schema_version",1},{"revision",0},{"owner",d.ProfileOwner},{"selected",""},{"last_applied",new Dictionary<string,object>()},{"slots",slots}};
+            }
+            var slot=Obj(Get(Obj(Get(profile,"slots")),d.RequestedPreset));
+            if(slot==null||!Object.Equals(Get(slot,"populated"),true))throw new InvalidOperationException("The requested slot is no longer available.");
+            var snapshot=new Dictionary<string,object>();
+            var recipes=Obj(Get(d.Contract,"presets"));var template=Obj(Get(recipes,"official_balanced"));
+            foreach(var f in d.Fields.Where(x=>x.Scope=="quality"||x.Scope=="multipass"||x.Key=="NRPresentGuides"&&template!=null&&template.ContainsKey(x.Key))) {
+                if(f.Availability!="Available"||f.Default==null)throw new InvalidOperationException("The selected profile requires an unresolved setting: "+f.Key);
+                var raw=ini.Read(RuntimeSection,f.Key)??f.Default;
+                snapshot[f.Key]=TypedValue(f,Validate(f,raw));
+            }
+            profile["selected"]=d.RequestedPreset;profile["last_applied"]=snapshot;
+            profile["revision"]=checked(Convert.ToInt64(Get(profile,"revision"),Inv)+1);
+            slot["snapshot"]=new Dictionary<string,object>(snapshot);slot["template_version"]=Get(d.Contract,"templateVersion");
+            // Keep the digest-bound resource-strategy extension exactly as the runtime does.
+            var strategies=new List<object>();bool any=false;
+            foreach(var f in ProfileFields(profile)){object value=null;if(f!=null&&f.TryGetValue("NRAdaptiveResourceStrategy",out value)){f.Remove("NRAdaptiveResourceStrategy");any=true;}strategies.Add(value);}
+            var bytes=new UTF8Encoding(false).GetBytes(Json().Serialize(profile)+"\r\n");
+            if(any){var extPath=path+".resource-strategy.json";var old=File.Exists(extPath)?File.ReadAllBytes(extPath):null;
+                var ext=old==null?new Dictionary<string,object>():Obj(Json().DeserializeObject(Encoding.UTF8.GetString(old)));
+                if(ext==null)throw new InvalidDataException("Invalid profile resource-strategy extension.");
+                ext[Hash(bytes)]=strategies;staged.Add(Tuple.Create(extPath,new UTF8Encoding(false).GetBytes(Json().Serialize(ext)+"\n"),old==null?null:Hash(old)));
+            }
+            staged.Add(Tuple.Create(path,bytes,previous));
+            ini.Edit(RuntimeSection,"ProfileGameId",profileId);ini.Edit(RuntimeSection,"ProfileBalancedInitialized","1");
+        }
+
+        public Dictionary<string,string> PresetValues(NnmConfigDocument d,string id)
+        {
+            var presets=Obj(Get(d.Contract,"presets"));
+            var values=Obj(Get(presets,id));
+            var result=new Dictionary<string,string>(StringComparer.Ordinal);
+            if(id.StartsWith("official_",StringComparison.Ordinal))
+            {
+                if(values==null)throw new InvalidOperationException("Unsupported preset in this version.");
+                foreach(var f in d.Fields.Where(x=>(x.Scope=="quality"||x.Scope=="multipass"||x.Key=="NRPresentGuides"&&values.ContainsKey(x.Key))&&x.Availability=="Available"&&x.Default!=null))
+                    result[f.Key]=f.Default;
+                foreach(var pair in values){var f=d.Fields.FirstOrDefault(x=>x.Key==pair.Key);if(f!=null&&f.Availability=="Available")result[f.Key]=ValueString(pair.Value,f.Kind);}
+                var slot=Slot(d,id);var overrides=Obj(Get(slot,"overrides"));if(overrides!=null)foreach(var pair in overrides){var f=d.Fields.FirstOrDefault(x=>x.Key==pair.Key&&x.Availability=="Available");if(f!=null)result[f.Key]=ValueString(pair.Value,f.Kind);}
+            }
+            else if(id.StartsWith("custom_slot_",StringComparison.Ordinal))
+            {
+                var slot=Slot(d,id);var snapshot=Obj(Get(slot,"snapshot"));
+                if(snapshot==null||!Object.Equals(Get(slot,"populated"),true))throw new InvalidOperationException("Profile slot is empty.");
+                foreach(var pair in snapshot){var f=d.Fields.FirstOrDefault(x=>x.Key==pair.Key&&x.Availability=="Available");if(f!=null)result[f.Key]=ValueString(pair.Value,f.Kind);}
+            }
+            else if(values!=null){foreach(var pair in values){var f=d.Fields.FirstOrDefault(x=>x.Key==pair.Key&&x.Availability=="Available");if(f!=null)result[f.Key]=ValueString(pair.Value,f.Kind);}}
+            else throw new InvalidOperationException("Unsupported preset in this version.");
+            d.RequestedPreset=id;
+            return result;
+        }
+        public Dictionary<string,string> ResetValues(NnmConfigDocument d,string scope)
+        {
+            if(scope=="quality"||scope=="quality-multipass")return PresetValues(d,"official_balanced");
+            return d.Fields.Where(f=>f.Availability=="Available"&&f.Default!=null&&(scope=="full"||f.Scope==scope)).ToDictionary(f=>f.Key,f=>f.Default,StringComparer.Ordinal);
+        }
+        static string Validate(NnmConfigField f,string raw)
+        {
+            if(f.Availability!="Available")throw new InvalidOperationException("Unavailable field: "+f.Key);
+            if(raw==null)throw new InvalidDataException("Missing value: "+f.Key);
+            raw=raw.Trim();
+            if(f.Kind=="string"&&f.Choices.Count>0&&!f.Choices.ContainsKey(raw))throw new InvalidDataException("Unsupported choice: "+f.Key);
+            if(f.Kind=="boolean"){
+                if(String.Equals(raw,"true",StringComparison.OrdinalIgnoreCase))raw="1";
+                if(String.Equals(raw,"false",StringComparison.OrdinalIgnoreCase))raw="0";
+                if(raw!="0"&&raw!="1")throw new InvalidDataException("Expected a boolean: "+f.Key);
+                return raw;
+            }
+            if(f.Kind=="string"){
+                if(raw.IndexOfAny(new[]{'\r','\n','\0'})>=0||raw.Length>256)throw new InvalidDataException("Invalid text: "+f.Key);return raw;
+            }
+            double value;
+            if(!Double.TryParse(raw,NumberStyles.Float,Inv,out value)||Double.IsNaN(value)||Double.IsInfinity(value)||(f.Minimum.HasValue&&value<f.Minimum)||(f.Maximum.HasValue&&value>f.Maximum)||(f.Kind=="integer"&&Math.Floor(value)!=value))throw new InvalidDataException("Invalid range or type: "+f.Key);
+            if(f.Key=="NRHdrPeakNits"&&value!=0&&(value<400||value>4000))throw new InvalidDataException("Peak brightness must be automatic or 400–4000 nits.");
+            return f.Kind=="integer"?value.ToString("0",Inv):value.ToString("G",Inv);
+        }
+        static bool Equal(string a,string b)
+        {
+            if(a==b)return true;if(a==null||b==null)return false;
+            double av,bv;return Double.TryParse(a,NumberStyles.Float,Inv,out av)&&Double.TryParse(b,NumberStyles.Float,Inv,out bv)&&av==bv;
+        }
+        public NnmConfigResult Save(NnmConfigDocument d,IDictionary<string,string> changes,bool preferEdits=false)
+        {
+            try {
+                var validated=new Dictionary<string,string>(StringComparer.Ordinal);
+                foreach(var pair in changes){var f=d.Fields.FirstOrDefault(x=>x.Key==pair.Key);if(f==null)throw new InvalidDataException("Unknown configuration field: "+pair.Key); validated[pair.Key]=Validate(f,pair.Value);}
+                if(d.IsDraft||d.Running||IsRunning(d))
+                {
+                    string path=DraftPath(d);
+                    var staged=new Dictionary<string,object>();var baseline=new Dictionary<string,object>();
+                    if(File.Exists(path)) {
+                        var prior=Obj(Json().DeserializeObject(File.ReadAllText(path,Encoding.UTF8)));
+                        if(Str(Get(prior,"version"))!=d.Version||Str(Get(prior,"exe"))!=d.GameExe)
+                            return new NnmConfigResult{Status="Conflict",Reason="Existing draft is for another version; review it before replacing."};
+                        foreach(var p in Obj(Get(prior,"changes"))??new Dictionary<string,object>())staged[p.Key]=p.Value;
+                        foreach(var p in Obj(Get(prior,"baseline"))??new Dictionary<string,object>())baseline[p.Key]=p.Value;
+                    }
+                    foreach(var p in validated){staged[p.Key]=p.Value;if(!d.IsDraft&&!baseline.ContainsKey(p.Key))baseline[p.Key]=d.Baseline[p.Key];}
+                    var draft=new Dictionary<string,object>{{"exe",d.GameExe},{"version",d.Version},{"preset",d.RequestedPreset},{"changes",staged},{"baseline",baseline}};
+                    WriteDraft(path,draft);
+                    return new NnmConfigResult{Status="Pending",Reason=d.IsDraft?"Saved for installation.":"Saved for application after the game exits."};
+                }
+                return SaveInstalled(d,validated,preferEdits);
+            } catch(Exception ex){return new NnmConfigResult{Status="Error",Reason=ex.Message};}
+        }
+        void WriteDraft(string path,object doc)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            var bytes=new UTF8Encoding(false).GetBytes(Json().Serialize(doc));
+            WriteAtomic(path,bytes,File.Exists(path)?Hash(File.ReadAllBytes(path)):null);
+        }
+        public NnmConfigResult ApplyDraft(NnmConfigDocument d,bool preferEdits=false)
+        {
+            if(d.IsDraft)return new NnmConfigResult{Status="Pending",Reason="Game is not installed."};
+            if(d.Running||IsRunning(d))return new NnmConfigResult{Status="Pending",Reason="Wait for the game to exit before applying configuration."};
+            var path=DraftPath(d);if(!File.Exists(path))return new NnmConfigResult{Status="Ready",Reason="No pending configuration."};
+            try{
+                var doc=Obj(Json().DeserializeObject(File.ReadAllText(path,Encoding.UTF8)));
+                if(Str(Get(doc,"version"))!=d.Version||Str(Get(doc,"exe"))!=d.GameExe)return new NnmConfigResult{Status="Conflict",Reason="Pending configuration belongs to a different installed version."};
+                d.RequestedPreset=Str(Get(doc,"preset"));
+                var baseline=Obj(Get(doc,"baseline"));
+                if(baseline!=null)foreach(var p in baseline)d.Baseline[p.Key]=Str(p.Value);
+                var result=Save(d,Obj(Get(doc,"changes")).ToDictionary(p=>p.Key,p=>Str(p.Value)),preferEdits);
+                if(result.Status=="Saved")File.Delete(path);
+                return result;
+            }catch(Exception ex){return new NnmConfigResult{Status="Error",Reason=ex.Message};}
+        }
+        NnmConfigResult SaveInstalled(NnmConfigDocument d,Dictionary<string,string> changes,bool preferEdits)
+        {
+            if(d.Contract==null)throw new InvalidOperationException("No verified version contract.");
+            var docs=new Dictionary<string,NnmIni>(StringComparer.OrdinalIgnoreCase);
+            var conflicts=new List<NnmConfigConflict>();
+            foreach(var pair in changes)
+            {
+                var f=d.Fields.First(x=>x.Key==pair.Key);var path=OwnerPath(d,f);
+                if(path==null)throw new InvalidOperationException("No verified configuration owner: "+f.Key);
+                if(!docs.ContainsKey(path))docs[path]=new NnmIni(path);
+                var ini=docs[path];var current=ini.Read(OwnerSection(f),OwnerKey(f));string before;d.Baseline.TryGetValue(f.Key,out before);
+                if(!preferEdits&&!Equal(before,current)&&!Equal(current,pair.Value))conflicts.Add(new NnmConfigConflict{Key=f.Key,Baseline=before,Current=current,Proposed=pair.Value});
+            }
+            if(conflicts.Count>0)return new NnmConfigResult{Status="Conflict",Reason="Game configuration changed. Review the conflicting settings.",Conflicts=conflicts};
+            foreach(var pair in changes){var f=d.Fields.First(x=>x.Key==pair.Key);docs[OwnerPath(d,f)].Edit(OwnerSection(f),OwnerKey(f),pair.Value);}
+            // The native runtime independently validates cross-field requests. Catch
+            // the common pair here using the current merged values, not stale inputs.
+            foreach(var ini in docs.Values)for(int p=1;p<=4;p++){
+                string prefix=p==1?"NRControlMask":"NRPass"+p+"ControlMask";
+                var near=ini.Read(RuntimeSection,prefix+"DepthNear");var far=ini.Read(RuntimeSection,prefix+"DepthFar");
+                double a,b;if(near!=null&&far!=null&&Double.TryParse(near,NumberStyles.Float,Inv,out a)&&Double.TryParse(far,NumberStyles.Float,Inv,out b)&&a>=b)throw new InvalidDataException("Depth Far must be greater than Depth Near.");
+            }
+            var written=new List<Tuple<string,byte[],string>>();
+            var staged=new List<Tuple<string,byte[],string>>();FileStream profileLock=null;
+            try{
+                PrepareProfile(d,docs,staged,out profileLock);
+                foreach(var ini in docs.Values){
+                    var after=ini.Bytes();if(ini.Hash==Hash(after))continue;
+                    staged.Add(Tuple.Create(ini.Path,after,ini.Hash));
+                }
+                foreach(var item in staged){
+                    var prior=File.Exists(item.Item1)?File.ReadAllBytes(item.Item1):null;
+                    WriteAtomic(item.Item1,item.Item2,item.Item3);
+                    written.Add(Tuple.Create(item.Item1,prior,Hash(item.Item2)));
+                }
+            }catch(Exception ex){
+                var failure=new List<string>();
+                foreach(var x in written.AsEnumerable().Reverse()){
+                    try{
+                        if(!File.Exists(x.Item1)||Hash(File.ReadAllBytes(x.Item1))!=x.Item3)throw new IOException("File changed during rollback.");
+                        if(x.Item2==null)File.Delete(x.Item1);
+                        else WriteAtomic(x.Item1,x.Item2,x.Item3);
+                    }catch(Exception re){failure.Add(re.Message);}
+                }
+                if(failure.Count>0)throw new IOException(ex.Message+"; rollback requires attention: "+String.Join("; ",failure));
+                throw;
+            }finally{if(profileLock!=null)profileLock.Dispose();}
+            foreach(var pair in changes){d.Baseline[pair.Key]=pair.Value;d.Fields.First(x=>x.Key==pair.Key).Value=pair.Value;}
+            return new NnmConfigResult{Status="Saved",Reason="Saved. Settings are read at the next game launch."};
+        }
+        static void WriteAtomic(string path,byte[] bytes,string before)
+        {
+            if(!Directory.Exists(Path.GetDirectoryName(path)))throw new DirectoryNotFoundException("Configuration owner directory does not exist.");
+            string tmp=path+".nnm-"+Guid.NewGuid().ToString("N")+".tmp";
+            try{
+                using(var f=new FileStream(tmp,FileMode.CreateNew,FileAccess.Write,FileShare.None)){f.Write(bytes,0,bytes.Length);f.Flush(true);}
+                var current=File.Exists(path)?Hash(File.ReadAllBytes(path)):null;
+                if(current!=before)throw new IOException("Configuration changed before saving; reload.");
+                if(before==null)File.Move(tmp,path);else File.Replace(tmp,path,null,true);
+            }finally{if(File.Exists(tmp))File.Delete(tmp);}
+        }
+        static bool Scope(NnmConfigField f,string scope,int passes)
+        {
+            return scope=="full"||f.Scope=="quality"||scope=="quality-multipass"&&f.Scope=="multipass"&&f.Stage<=passes;
+        }
+        public Dictionary<string,string> ImportPreset(NnmConfigDocument d,string path)
+        {
+            var bytes=File.ReadAllBytes(path);if(bytes.Length>256*1024)throw new InvalidDataException("Preset exceeds 256 KiB.");
+            var root=Obj(Json().DeserializeObject(new UTF8Encoding(false,true).GetString(bytes).TrimStart('\ufeff')));
+            var scope=Str(Get(root,"scope"));
+            if(Str(Get(root,"format"))!="nr-nexus-preset"||Str(Get(root,"schema_version"))!="1"||!(new[]{"quality","quality-multipass","full"}.Contains(scope)))throw new InvalidDataException("Unsupported preset format, schema or scope.");
+            var settings=Obj(Get(root,"settings"));if(settings==null||settings.Count>512)throw new InvalidDataException("Invalid preset settings.");
+            var changes=new Dictionary<string,string>();d.ImportedUnknown.Clear();
+            int passes=4;object pass;if(settings.TryGetValue("NRPasses",out pass))Int32.TryParse(Str(pass),out passes);
+            foreach(var pair in settings){
+                var f=d.Fields.FirstOrDefault(x=>x.Key==pair.Key);
+                if(f==null||f.Availability!="Available"){d.ImportedUnknown[pair.Key]=pair.Value;continue;}
+                if(!Scope(f,scope,passes))continue;
+                if(f.Kind=="boolean"&&!(pair.Value is bool))throw new InvalidDataException("Expected boolean preset field: "+pair.Key);
+                if((f.Kind=="number"||f.Kind=="integer")&&(pair.Value is string||pair.Value is bool||pair.Value==null))throw new InvalidDataException("Expected numeric preset field: "+pair.Key);
+                changes[pair.Key]=Validate(f,ValueString(pair.Value,f.Kind));
+            }
+            return changes;
+        }
+        public void ExportPreset(NnmConfigDocument d,string path,string scope)
+        {
+            if(!(new[]{"quality","quality-multipass","full"}.Contains(scope)))throw new InvalidDataException("Unsupported preset scope.");
+            int passes=4;var pass=d.Fields.FirstOrDefault(f=>f.Key=="NRPasses");if(pass!=null)Int32.TryParse(pass.Value,out passes);
+            var values=new Dictionary<string,object>(d.ImportedUnknown,StringComparer.Ordinal);
+            foreach(var f in d.Fields.Where(f=>f.Availability=="Available"&&Scope(f,scope,passes)&&f.Value!=null)){
+                var raw=Validate(f,f.Value);
+                values[f.Key]=f.Kind=="boolean"?(object)(raw=="1"):f.Kind=="integer"?(object)Int64.Parse(raw,Inv):f.Kind=="number"?(object)Double.Parse(raw,Inv):raw;
+            }
+            var output=new Dictionary<string,object>{{"format","nr-nexus-preset"},{"schema_version",1},{"metadata",new Dictionary<string,object>{{"name",Path.GetFileNameWithoutExtension(path)},{"created_with",d.Version}}},{"scope",scope},{"settings",values}};
+            var bytes=new UTF8Encoding(false).GetBytes(Json().Serialize(output));
+            if(bytes.Length>256*1024||values.Count>512)throw new InvalidDataException("Preset too large.");
+            WriteAtomic(path,bytes,File.Exists(path)?Hash(File.ReadAllBytes(path)):null);
+        }
+    }
+}
