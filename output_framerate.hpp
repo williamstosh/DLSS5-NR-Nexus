@@ -1211,11 +1211,12 @@ struct GameInputBinding {
   uintptr_t native_output = 0;
   uint64_t viewport_generation = 0;
   std::optional<uint32_t> mode;
+  bool native_evaluated = false;
   uint64_t fsr_epoch = 0;
   bool fsr_submitted = false;
   bool operator==(const GameInputBinding&) const = default;
 
-  bool HasCandidate() const { return fsr_epoch || (viewport_generation && (!mode || *mode != 0)); }
+  bool HasCandidate() const { return fsr_epoch || mode.value_or(0) != 0 || native_evaluated; }
 };
 
 inline GameInputBinding ReadGameInputBinding(uintptr_t swapchain, int64_t now) {
@@ -1225,9 +1226,13 @@ inline GameInputBinding ReadGameInputBinding(uintptr_t swapchain, int64_t now) {
   const auto& output = it->second;
   const auto* options = internal::Options(output.native);
   const auto& fsr = output.fsr;
+  // Shared Streamline tags can bind a viewport for SR alone. Keep those
+  // changes out of the FG probe, including its recheck before submission.
+  const bool evaluated = !options && internal::Fresh(output.native.evaluation_ns, now);
   return {.output = output.identity, .native_output = output.native_swapchain,
-          .viewport_generation = output.native.viewport ? output.native.generation : 0,
+          .viewport_generation = options || evaluated ? output.native.generation : 0,
           .mode = options ? std::optional(options->mode) : std::nullopt,
+          .native_evaluated = evaluated,
           .fsr_epoch = fsr.epoch,
           .fsr_submitted = fsr.epoch && (output.native.routed || !output.independent_variable)
               && internal::CurrentFsrReceipt(fsr, now) && internal::SubmittedFsrReceipt(fsr, now)};

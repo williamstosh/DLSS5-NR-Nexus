@@ -75,13 +75,29 @@ inline void CheckAutomaticGameInput(const rate::OutputIdentity& receiver, const 
   Check(blocked(alternate), "a retired receiver cannot resolve through the surviving one");
   constexpr uint32_t viewport = 0xA872;
   rate::BindNativeOutput(application, viewport);
+  Check(!rate::NativeMode(application) && read(receiver).source == XESS_FG,
+        "a shared Streamline viewport cannot hide the actual XeFG receiver");
   rate::ObserveNativeOptions(viewport, 1, 1, 2);
   Check(blocked(receiver), "a native Streamline binding overlapping XeFG blocks both");
   rate::ReleaseNativeViewport(viewport);
+  const auto before_tag = probe(other, other);
   rate::BindNativeOutput(other, viewport);
-  Check(blocked(other), "a new viewport without confirmed options excludes independent startup");
+  const auto tagged = probe(other, other);
+  Check(rate::NativeViewport(other) == viewport && !rate::NativeMode(other) && !tagged.binding.HasCandidate()
+            && !read(other).BlocksIndependent() && !tagged.BlocksPrepare(now) && !before_tag.BlocksPrepare(now),
+        "a shared viewport without FG options neither claims the output nor invalidates independent preparation");
+  rate::ObserveNativeState(rate::BeginNativeState(viewport), true, 0, now);
+  Check(!probe(other, other).BlocksPrepare(now), "a game capability query alone cannot establish a writer");
+  constexpr uintptr_t feature = 0xA876;
+  rate::ObserveNativeEvaluation(other, 2, true, now, feature);
+  Check(tagged.BlocksPrepare(now) && blocked(other) && probe(other, other).BlocksPrepare(now),
+        "a matching successful game FG Evaluate without options still excludes a second writer");
+  rate::ReleaseNativeFeature(feature);
+  const auto released = probe(other, other);
+  Check(!released.BlocksPrepare(now), "releasing the evaluated feature leaves only a passive tag");
   rate::ObserveNativeOptions(viewport, 1, 1, 2);
-  Check(read(other).source == DLSS_G && read(receiver).source == XESS_FG, "native game protocols stay on their outputs");
+  Check(released.BlocksPrepare(now) && read(other).source == DLSS_G && read(receiver).source == XESS_FG,
+        "actual FG options revoke the pending writer and stay on their own output");
   Check(input::route.AdoptAutomatic({.source = DLSS_G, .frontend = chain, .window = 2,
                                     .native_output = chain, .game_owned = true})
             && probe(other, other).BlocksPrepare(now), "a live game viewport blocks independent submission");

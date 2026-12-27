@@ -637,6 +637,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
   rate::RegisterPresentOutput(1, adapter, 1, primary);
   rate::RegisterPresentOutput(2, adapter, 2, second);
   const auto output = rate::FindPresentOutput(adapter, primary[0]);
+  rate::BindNativeOutput(output, 9, 0, 7, {.back_buffer = primary[0], .index = 7, .observed_ns = rate::NowNs()});
+  Check(rate::HasNativeApplicationTags(output) && !rate::NativeMode(output)
+            && !rate::ReadGameInputBinding(output.swapchain, rate::NowNs()).HasCandidate(),
+        "a shared SDK backbuffer tag does not assign the game an FG writer");
   pass.frame.epoch = output.generation;
   const auto before_sequence = pass.frame.sequence;
   const auto scoped_present = [&](bool needs_fields = true, bool blocked = false) {
@@ -657,7 +661,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
   Check(SUCCEEDED(device->CreateDeferredContext(0, &other)), "other context");
   scene::ObserveUpstream(other.Get(), sr::Source::FFX, nullptr);
   observe(true);
-  Check(calls == 27 && reset, "unrelated output, context and own SDK calls cannot block");
+  Check(calls == 27 && reset, "a passive SDK tag, unrelated output, context and own calls cannot block TAA");
   scoped_present();
   scene::ObserveUpstream(immediate.Get(), sr::Source::NATIVE, resources.inputs[0].Get());
   Check(scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, output)
@@ -692,7 +696,6 @@ void main(uint3 tid : SV_DispatchThreadID) {
   Check(read() && !delivered && calls == 29 && scene::Snapshot().decoded == prior_decodes + 1,
         "partial pair resumes discovery on the next pass while takeover is blocked");
   scoped_present();
-  rate::BindNativeOutput(output, 9);
   rate::ObserveNativeOptions(9, 1, 1, 2);
   observe(false);
   Check(read() && !delivered && calls == 29, "native FG activation between Present and TAA retains ownership");

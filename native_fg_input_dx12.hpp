@@ -49,14 +49,15 @@ inline GameInputObservation ReadAutomaticGameInput(const output_framerate::Outpu
   bool ambiguous = false;
   const auto receiver = output_framerate::ResolveRegisteredPresentOutput(application, &ambiguous);
   if (ambiguous || !receiver || (output.view && output != receiver)) return unresolved;
-  const auto viewport = output_framerate::NativeViewport(application);
-  const auto mode = output_framerate::NativeMode(application);
-  uintptr_t viewport_output = 0;
-  if (viewport && (!mode || output_framerate::NativeViewportOutput(*viewport, &viewport_output) != application
-                   || viewport_output != binding.native_output)) return unresolved;
+  // A successful game FG Evaluate still owns its image without a public
+  // options record. A resource tag or a capability query alone does not.
+  if (binding.native_evaluated) return unresolved;
   GameInputObservation result;
-  if (mode.value_or(0) != 0) {
-    if (!viewport) return unresolved;
+  if (binding.mode.value_or(0) != 0) {
+    const auto viewport = output_framerate::NativeViewport(application);
+    uintptr_t viewport_output = 0;
+    if (!viewport || output_framerate::NativeViewportOutput(*viewport, &viewport_output) != application
+        || viewport_output != binding.native_output) return unresolved;
     result.source = Source::DLSS_G;
   }
   if (binding.fsr_epoch) {
