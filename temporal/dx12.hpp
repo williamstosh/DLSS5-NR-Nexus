@@ -542,10 +542,19 @@ struct Context {
   camera::FrameId amd_retry_frame;
   ComPtr<ID3D12Fence> amd_retry_fence;
   uint64_t amd_retry_value = 0;
-  std::vector<uint8_t> scratch;
-  FfxInterface backend{};
-  FfxOpticalflowContext optical_flow{};
-  bool created = false;
+  struct AmdMotion {
+    std::vector<uint8_t> scratch;
+    FfxInterface backend{};
+    FfxOpticalflowContext optical_flow{};
+    bool created = false;
+
+    ~AmdMotion() {
+      if (created) ffxOpticalflowContextDestroy(&optical_flow);
+    }
+  };
+  std::unique_ptr<AmdMotion> amd_motion;
+  bool native_guides_only = false;
+  bool standard_analysis_fallback = false;
   bool estimate_depth = true;
   bool normalize_native_depth = false;
   bool body_only = false;
@@ -587,8 +596,50 @@ struct Context {
   const char* nvof_unavailable_reason = nullptr;
   bool nvof_was_used = false;
 
-  ~Context() {
-    if (created) ffxOpticalflowContextDestroy(&optical_flow);
+  bool CreateAmdMotion(AnalysisExtent grid) try {
+    if (grid.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || grid.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) return false;
+    std::array<Surface, 2> colors;
+    for (auto& color : colors) {
+      if (!color.Create(device.Get(), grid.width, grid.height, DXGI_FORMAT_R16G16B16A16_FLOAT, true)) return false;
+    }
+    auto candidate = std::make_unique<AmdMotion>();
+    candidate->scratch.resize(ffxGetScratchMemorySizeDX12(1));
+    if (ffxGetInterfaceDX12(&candidate->backend, device.Get(), candidate->scratch.data(), candidate->scratch.size(), 1) != FFX_OK) return false;
+    FfxOpticalflowContextDescription description{.backendInterface = candidate->backend, .flags = 0, .resolution = {grid.width, grid.height}};
+    if (ffxOpticalflowContextCreate(&candidate->optical_flow, &description) != FFX_OK) return false;
+    candidate->created = true;
+    FfxOpticalflowSharedResourceDescriptions shared{};
+    if (ffxOpticalflowGetSharedResourceDescriptions(&candidate->optical_flow, &shared) != FFX_OK) return false;
+    // FidelityFX updates the scene-cut bit history in place on the ordered estimator queue.
+    Surface cut;
+    const auto& scd = shared.opticalFlowSCD.resourceDescription;
+    if (!cut.Create(device.Get(), scd.width, scd.height, ffxGetDX12FormatFromSurfaceFormat(scd.format), true)) return false;
+    const auto& vector = shared.opticalFlowVector.resourceDescription;
+    std::array<Surface, RING_SIZE> vectors;
+    for (auto& field : vectors) {
+      if (!field.Create(device.Get(), vector.width, vector.height, ffxGetDX12FormatFromSurfaceFormat(vector.format), true)) return false;
+    }
+
+    // A failed custom grid must release all its resources before trying the standard grid.
+    analysis_color = std::move(colors);
+    scene_change = std::move(cut);
+    for (size_t i = 0; i < outputs.size(); ++i) outputs[i].vectors = std::move(vectors[i]);
+    analysis_width = grid.width;
+    analysis_height = grid.height;
+    amd_motion = std::move(candidate);
+    return true;
+  } catch (const std::bad_alloc&) {
+    return false;
+  }
+
+  bool EnsureAmdMotion() {
+    if (amd_motion) return true;
+    const AnalysisExtent requested{analysis_width, analysis_height};
+    if (CreateAmdMotion(requested)) return true;
+    const auto standard = AmdAnalysisExtent(width, height);
+    if (requested == standard || !CreateAmdMotion(standard)) return false;
+    standard_analysis_fallback = true;
+    return true;
   }
 
   bool Initialize(const CreateDx12& info, bool native_only = false) {
@@ -598,6 +649,7 @@ struct Context {
     analysis_width = info.analysis_width;
     analysis_height = info.analysis_height;
     format = info.format;
+    native_guides_only = native_only;
     estimate_depth = info.estimate_depth && !native_only;
     body_only = info.body_only;
     normalize_native_depth = info.normalize_native_depth;
@@ -634,29 +686,10 @@ struct Context {
     for (auto& source : source_color) {
       if (!source.Create(device.Get(), width, height, format, false)) return false;
     }
-    FfxOpticalflowSharedResourceDescriptions shared{};
-    if (!native_only) {
-      for (auto& analysis : analysis_color) {
-        if (!analysis.Create(device.Get(), analysis_width, analysis_height, DXGI_FORMAT_R16G16B16A16_FLOAT, true)) return false;
-      }
-      scratch.resize(ffxGetScratchMemorySizeDX12(1));
-      if (ffxGetInterfaceDX12(&backend, device.Get(), scratch.data(), scratch.size(), 1) != FFX_OK) return false;
-      FfxOpticalflowContextDescription description{.backendInterface = backend, .flags = 0, .resolution = {analysis_width, analysis_height}};
-      if (ffxOpticalflowContextCreate(&optical_flow, &description) != FFX_OK) return false;
-      created = true;
-      if (ffxOpticalflowGetSharedResourceDescriptions(&optical_flow, &shared) != FFX_OK) return false;
-      // FidelityFX updates the scene-cut bit history in place on the ordered estimator queue.
-      if (!scene_change.Create(device.Get(), shared.opticalFlowSCD.resourceDescription.width,
-                               shared.opticalFlowSCD.resourceDescription.height,
-                               ffxGetDX12FormatFromSurfaceFormat(shared.opticalFlowSCD.resourceDescription.format), true)) return false;
-    }
     for (auto& output : outputs) {
       if (!output.motion.Create(device.Get(), depth_width, depth_height, DXGI_FORMAT_R16G16_FLOAT, true)
           || ((estimate_depth || normalize_native_depth) && !output.depth.Create(device.Get(), depth_width, depth_height, DXGI_FORMAT_R16_FLOAT, true))
-          || !output.confidence.Create(device.Get(), depth_width, depth_height, DXGI_FORMAT_R16_FLOAT, true)
-          || (!native_only && !output.vectors.Create(device.Get(), shared.opticalFlowVector.resourceDescription.width,
-                                                      shared.opticalFlowVector.resourceDescription.height,
-                                                      ffxGetDX12FormatFromSurfaceFormat(shared.opticalFlowVector.resourceDescription.format), true))) return false;
+          || !output.confidence.Create(device.Get(), depth_width, depth_height, DXGI_FORMAT_R16_FLOAT, true)) return false;
     }
     return true;
   }
@@ -1006,7 +1039,7 @@ struct Context {
     const bool allow_estimation = guide_work == GuideWork::ESTIMATION_ALLOWED;
     if (motion_source != nullptr) *motion_source = MotionSourceDx12::UNAVAILABLE;
     if (input.commands == nullptr || input.color == nullptr || input.slot >= RING_SIZE) return Result::INVALID_INPUT;
-    if (allow_estimation && !created && !body_only) return Result::UNSUPPORTED;
+    if (allow_estimation && native_guides_only && !body_only) return Result::UNSUPPORTED;
     const auto color_description = input.color->GetDesc();
     if (color_description.Width != width || color_description.Height != height || color_description.Format != format) return Result::INVALID_INPUT;
     const auto visible = SourceVisible(input);
@@ -1112,6 +1145,8 @@ struct Context {
     const bool amd_requested = use_amd_motion && refinement == AmdFlowRefinement::HIGH;
     AmdFlowReceiptDx12 amd_flow;
     if (use_amd_motion) {
+      // Native motion, plane depth and camera sampling do not require an optical flow engine.
+      if (!EnsureAmdMotion()) return Result::FAILED;
       amd_flow = {.requested = refinement, .source_generation = input.source_generation,
                   .source_sequence = input.source_sequence, .grid = {.width = analysis_width, .height = analysis_height}};
     }
@@ -1259,7 +1294,7 @@ struct Context {
           sources[18] = current.texture.Get();
           sources[19] = previous.texture.Get();
         }
-        sources[2] = (allow_estimation && native_motion == nullptr ? output.vectors.texture.Get() : nullptr);
+        sources[2] = (use_amd_motion ? output.vectors.texture.Get() : nullptr);
         sources[3] = (use_amd_motion ? scene_change.texture.Get() : nullptr);
         sources[16] = native_motion;
         sources[17] = input.native_depth;
@@ -1339,7 +1374,7 @@ struct Context {
                                                        .reset = reset || flow_sequence + 1 != input.source_sequence,
                                                        .backbufferTransferFunction = static_cast<int>(transfer_function),
                                                        .minMaxLuminance = {input.minimum_luminance, input.maximum_luminance}};
-      if (ffxOpticalflowContextDispatch(&optical_flow, &dispatch) != FFX_OK) return Result::FAILED;
+      if (ffxOpticalflowContextDispatch(&amd_motion->optical_flow, &dispatch) != FFX_OK) return Result::FAILED;
       if (flow_sequence + 1 != input.source_sequence) flow_sources = 0;
       ++flow_sources;
       flow_sequence = input.source_sequence;
@@ -1542,6 +1577,9 @@ struct Context {
     output.motion_source = (native_motion != nullptr ? MotionSourceDx12::NATIVE
         : use_nvof ? MotionSourceDx12::NV_ESTIMATED
         : use_amd_motion ? MotionSourceDx12::AMD_ESTIMATED : MotionSourceDx12::UNAVAILABLE);
+    if (use_amd_motion && standard_analysis_fallback && amd_flow.fallback == AmdFlowFallback::NONE) {
+      amd_flow.fallback = AmdFlowFallback::ANALYSIS_UNAVAILABLE;
+    }
     output.amd_flow = amd_flow;
     if (motion_source != nullptr && (ready || (amd_requested && flow_receipt != nullptr))) {
       *motion_source = output.motion_source;

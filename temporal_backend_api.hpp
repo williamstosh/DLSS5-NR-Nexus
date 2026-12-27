@@ -364,8 +364,14 @@ inline AmdAnalysisUse ObserveAmdAnalysis(AnalysisExtent grid, AnalysisExtent ful
                                         MotionSourceDx12 motion_source, const OutputDx12& delivered,
                                         AmdFlowReceiptDx12 refinement = {}) {
   if (delivered.source_generation != source.source_generation || delivered.source_sequence != source.source_sequence) return {};
-  const bool exact = refinement.source_generation == source.source_generation
-      && refinement.source_sequence == source.source_sequence && refinement.grid == grid;
+  const bool same_source = refinement.source_generation == source.source_generation
+      && refinement.source_sequence == source.source_sequence;
+  // A lazy allocation can fall back after creation. The same source may also report a more specific HQ fallback.
+  if (same_source && refinement.grid != grid && refinement.fallback != AmdFlowFallback::NONE
+      && refinement.grid == AmdAnalysisExtent(full.width, full.height)) {
+    grid = refinement.grid;
+  }
+  const bool exact = same_source && refinement.grid == grid;
   const bool warming = exact && refinement.requested == AmdFlowRefinement::HIGH
       && refinement.write_status == AmdFlowWriteStatus::WARMING;
   if (motion_source != MotionSourceDx12::AMD_ESTIMATED || (!delivered.motion_ready && !warming)) return {};

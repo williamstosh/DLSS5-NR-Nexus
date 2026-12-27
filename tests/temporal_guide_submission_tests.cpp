@@ -535,10 +535,24 @@ int wmain(int argc, wchar_t** argv) try {
     Check(create_native && record_native, "require native-only companion exports");
     auto native_info = create_info;
     native_info.normalize_native_depth = true;
+    ComPtr<ID3D12InfoQueue> resources;
+    if (SUCCEEDED(gpu.device.As(&resources))) {
+      D3D12_MESSAGE_ID creation = D3D12_MESSAGE_ID_CREATE_RESOURCE;
+      D3D12_INFO_QUEUE_FILTER only_creations{};
+      only_creations.AllowList.NumIDs = 1;
+      only_creations.AllowList.pIDList = &creation;
+      Check(SUCCEEDED(resources->PushEmptyStorageFilter()) && SUCCEEDED(resources->PushRetrievalFilter(&only_creations)),
+            "observe D3D12 resource creation without suppressing debug messages");
+    }
+    const auto allocations = [&]() -> UINT64 {
+      return resources ? resources->GetNumStoredMessagesAllowedByRetrievalFilter() : 0;
+    };
+    const auto before_native = allocations();
     void* native_raw = nullptr;
     Check(create_native(&native_info, &native_raw) == backend::Result::READY && native_raw != nullptr,
           "create native guide adaptation context");
     const std::unique_ptr<void, backend::DestroyDx12Fn> native_context(native_raw, destroy);
+    const auto native_allocations = allocations() - before_native;
     auto native_motion = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_STATE_COPY_DEST);
     auto native_depth = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_COPY_DEST);
     const std::vector<std::array<float, 2>> native_vectors(WIDTH * HEIGHT, std::array{0.5f, -0.5f});
@@ -603,6 +617,14 @@ int wmain(int argc, wchar_t** argv) try {
     const auto commit_mixed = reinterpret_cast<backend::CommitDx12Fn>(
         GetProcAddress(module.get(), "NexusTemporalCommitDx12"));
     Check(commit_mixed != nullptr, "real mixed guides require the companion submission receipt");
+    {
+      backend::OutputDx12 rejected;
+      backend::MotionSourceDx12 source;
+      backend::AmdFlowReceiptDx12 receipt{};
+      Check(resolved(native_context.get(), &native_frame, backend::AmdFlowRefinement::STANDARD,
+                     &rejected, &source, &receipt, nullptr, DepthPolicy::FIXED_PLANE) == backend::Result::UNSUPPORTED,
+            "a native-only game context cannot be promoted to estimation, even on replay");
+    }
     void* mixed_raw = nullptr;
     Check(create(&native_info, &mixed_raw) == backend::Result::READY && mixed_raw != nullptr,
           "create an estimating context with native depth normalization");
@@ -646,6 +668,85 @@ int wmain(int argc, wchar_t** argv) try {
       }
     }
     std::cout << "PASS WARP ordinary normalized depth and estimated motion through the shared companion\n";
+
+    // No D3D12 device can allocate the requested analysis texture. Native guides must work
+    // without it, and only a real request for motion estimation may use the standard grid.
+    auto deferred_info = native_info;
+    deferred_info.analysis_width = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION + 1u;
+    const auto before_shared = allocations();
+    void* deferred_raw = nullptr;
+    Check(create(&deferred_info, &deferred_raw) == backend::Result::READY && deferred_raw,
+          "native adaptation is independent of optical flow allocation");
+    const std::unique_ptr<void, backend::DestroyDx12Fn> deferred(deferred_raw, destroy);
+    if (native_allocations != 0) {
+      Check(allocations() - before_shared == native_allocations, "cold shared adaptation allocates only native surfaces");
+    }
+    backend::FrameDx12 supplied{.commands = gpu.list.Get(), .color = color.Get(), .source_generation = 4,
+        .motion_to_uv_x = 0.5f, .visible_width = WIDTH, .visible_height = HEIGHT};
+    for (uint32_t sequence = 1; sequence <= 11; ++sequence) {
+      supplied.source_sequence = sequence;
+      supplied.slot = (sequence - 1) % backend::RING_SIZE;
+      const bool native = sequence <= 3 || sequence == 11;
+      supplied.native_motion = (native || sequence == 4 ? native_motion.Get() : nullptr);
+      supplied.motion_includes_jitter = sequence == 4;  // Missing phase makes this field unusable.
+      supplied.native_depth = (sequence == 3 ? nullptr : native_depth.Get());
+      backend::OutputDx12 delivered;
+      backend::MotionSourceDx12 origin;
+      backend::AmdFlowReceiptDx12 flow{};
+      const auto before_record = allocations();
+      const auto result = resolved(deferred.get(), &supplied, backend::AmdFlowRefinement::STANDARD,
+                                   &delivered, &origin, &flow, nullptr, DepthPolicy::FIXED_PLANE);
+      if (native_allocations != 0 && sequence <= 4) {
+        Check(sequence == 4 ? allocations() > before_record : allocations() == before_record,
+              "allocate the optical flow surfaces only on the first unusable motion input");
+      }
+      const bool ready = (native ? sequence > 1 : sequence == 10);
+      Check(result == (ready ? backend::Result::READY : backend::Result::WARMING)
+                && delivered.motion_ready == ready && delivered.depth_ready && delivered.depth
+                && delivered.source_generation == supplied.source_generation && delivered.source_sequence == sequence,
+            "native and fallback histories follow the current shared source");
+      if (native) {
+        Check(origin == (ready ? backend::MotionSourceDx12::NATIVE : backend::MotionSourceDx12::UNAVAILABLE)
+                  && flow.source_generation == 0 && flow.source_sequence == 0 && flow.grid.width == 0,
+              "native motion with either real or plane depth uses no AMD product");
+      } else {
+        Check(flow.source_generation == supplied.source_generation && flow.source_sequence == sequence
+                  && flow.grid == backend::AmdAnalysisExtent(WIDTH, HEIGHT)
+                  && flow.fallback == backend::AmdFlowFallback::ANALYSIS_UNAVAILABLE,
+              "unusable or missing motion starts the standard grid at the first actual request");
+        if (ready) {
+          const auto actual = backend::ObserveAmdAnalysis({deferred_info.analysis_width, deferred_info.analysis_height},
+              {WIDTH, HEIGHT}, supplied, origin, delivered, flow);
+          Check(origin == backend::MotionSourceDx12::AMD_ESTIMATED && actual.grid == flow.grid
+                    && actual.refinement.source_sequence == sequence, "deferred analysis reports the actual warmed grid");
+          --flow.source_sequence;
+          Check(backend::ObserveAmdAnalysis({deferred_info.analysis_width, deferred_info.analysis_height},
+                    {WIDTH, HEIGHT}, supplied, origin, delivered, flow).refinement.source_sequence == 0,
+                "an earlier grid fallback cannot replace the current receipt");
+        }
+      }
+      const auto transfer = gpu.CreateTextureTransfer(delivered.depth);
+      gpu.Transition(delivered.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(delivered.depth, transfer);
+      gpu.Transition(delivered.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      gpu.Submit();
+      const backend::SubmittedDx12 submitted{.fence = gpu.fence.Get(), .value = gpu.serial,
+          .source_generation = supplied.source_generation, .source_sequence = sequence, .slot = supplied.slot};
+      commit_mixed(deferred.get(), &submitted);
+      const auto pixels = gpu.ReadTexture(transfer);
+      Check(pixels.size() == WIDTH * HEIGHT * 2 && pixels[0] == 0 && pixels[1] == (sequence == 3 ? 0x38 : 0x34),
+            "depth switches independently between the normalized game surface and the plane");
+    }
+    if (resources) {
+      resources->PopRetrievalFilter();
+      resources->PopStorageFilter();
+    }
+    if (native_allocations) {
+      std::cout << "PASS WARP deferred flow resource creation, native and shared cold count=" << native_allocations << '\n';
+    } else {
+      std::cout << "SKIP resource creation count: D3D12 debug allocation messages unavailable\n";
+    }
+    std::cout << "PASS WARP native guides, deferred flow fallback and native recovery\n";
   }
   d3d12_test::Gpu gpu;
   Probe observation{.outputs = {gpu.Texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COPY_DEST),

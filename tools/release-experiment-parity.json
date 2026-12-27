@@ -1676,6 +1676,8 @@
         ["temporal/amd_flow_plan.hpp", "constexpr AmdFlowPlan PlanAmdFlow("],
         ["temporal/dx12.hpp", "amd_preparation = AmdFlowPreparation::Start("],
         ["temporal/dx12.hpp", "select(GuidePass::TALLY);"],
+        ["temporal/dx12.hpp", "if (!EnsureAmdMotion()) return Result::FAILED;"],
+        ["temporal/dx12.hpp", "if (CreateAmdMotion(requested)) return true;"],
         ["temporal/dx12.hpp", "active_amd_workspace->CopyGuideWork("],
         ["temporal/dx12.hpp", "const uint32_t limits[]{plan.guide_revisit_limit, AMD_FLOW_GUIDE_TAP_LIMIT};"],
         ["shaders/temporal_guides.cs_6_2.hlsl", "if (group_index == 0u) ResolveGuideBudget();"],
