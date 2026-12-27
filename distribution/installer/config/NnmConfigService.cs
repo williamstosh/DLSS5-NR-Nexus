@@ -15,7 +15,7 @@ namespace NexusSetup
     {
         public string Key, Label, Group, Kind, Owner, Value, Default, Availability, Scope;
         public int Stage;
-        internal bool SlotArchive, Explicit;
+        internal bool SlotArchive, SlotManaged, SharedMotion, InheritMissing, Explicit;
         public double? Minimum, Maximum;
         public double? MinimumNonzero;
         public List<double> Allowed = new List<double>();
@@ -23,7 +23,7 @@ namespace NexusSetup
     }
     public sealed class NnmConfigPreset
     {
-        public string Id, Label, Kind;
+        public string Id, Label, Kind, RecommendedMode;
         public bool Available;
     }
     public sealed class NnmConfigConflict
@@ -49,7 +49,7 @@ namespace NexusSetup
         internal IDictionary<string,object> Profile;
         internal string ProfileHash;
         internal bool ProfileConflict;
-        internal bool UnifiedScene, LegacyEstimation, LegacyDlaa;
+        internal bool SingleProfiles, UnifiedScene, LegacyEstimation, LegacyDlaa;
     }
 
     // Models ReShade's key-value INI, preserving bytes outside the edited lines.
@@ -191,6 +191,9 @@ namespace NexusSetup
                 var field=new NnmConfigField{Key=Str(Get(f,"key")),Label=Str(Get(f,"label")),Group=Str(Get(f,"group")),Kind=Str(Get(f,"kind")),Owner=Str(Get(f,"owner")),Scope=Str(Get(f,"scope")),Stage=Convert.ToInt32(Get(f,"stage"),Inv),Minimum=Num(Get(f,"min")),Maximum=Num(Get(f,"max"))};
                 field.Default=ValueString(Get(f,"default"),field.Kind);
                 field.SlotArchive=Object.Equals(Get(f,"slotArchive"),true);
+                field.SlotManaged=Object.Equals(Get(f,"slotManaged"),true);
+                field.InheritMissing=Object.Equals(Get(f,"inheritMissing"),true);
+                field.SharedMotion=Object.Equals(Get(f,"sharedMotion"),true);
                 field.MinimumNonzero=Num(Get(f,"minNonzero"));
                 var allowed=Get(f,"allowed") as System.Collections.IEnumerable;
                 if(allowed!=null)foreach(var item in allowed)field.Allowed.Add(Convert.ToDouble(item,Inv));
@@ -214,9 +217,14 @@ namespace NexusSetup
                 else{d.Baseline[field.Key]=null;field.Value=field.Default;}
                 d.Fields.Add(field);
             }
+            d.SingleProfiles=Object.Equals(Get(d.Contract,"singleProfiles"),true);
             d.UnifiedScene=d.Fields.Any(f=>f.Key=="NRSceneFeed")&&d.Fields.Any(f=>f.Key=="NRDLSSSRMode");
             if(d.UnifiedScene&&!d.IsDraft){
                 var ini=docs[d.CarrierIni??d.NativeIni];
+                if(d.SingleProfiles){
+                    var dynamicMode=d.Fields.Single(f=>f.Key=="NRDLSSMFGDynamic");
+                    if(!dynamicMode.Explicit)dynamicMode.Value=ImplicitMfgRate(d,key=>ini.Read(RuntimeSection,key))?"1":"0";
+                }
                 d.LegacyEstimation=ini.Read(RuntimeSection,"NRTemporalGuideEstimation")=="1";
                 d.LegacyDlaa=d.LegacyEstimation&&ini.Read(RuntimeSection,"NRNativeDlaa")=="1"
                     &&d.Baseline["NRSceneFeed"]==null&&d.Baseline["NRDLSSSRMode"]==null;
@@ -230,9 +238,15 @@ namespace NexusSetup
             d.Running=running||IsRunning(d);
             d.RecoveryRequired=File.Exists(JournalPath(d));
             if(d.RecoveryRequired)d.Reason="A configuration save was interrupted. Recover the changed configuration before editing.";
+            if(d.SingleProfiles&&d.IsDraft&&!File.Exists(DraftPath(d))){
+                // Show a recommendation only. Do not turn it into a pending installation request.
+                var recommendation=PresetValues(d,"official_balanced");
+                d.RequestedPreset=null;
+                foreach(var field in d.Fields.Where(f=>recommendation.ContainsKey(f.Key)))field.Value=recommendation[field.Key];
+            }
             if(d.IsDraft)ReadDraft(d);
             else ReadProfile(d,docs);
-            if(Object.Equals(Get(d.Contract,"pipelineRequest"),true)) {
+            if(!d.SingleProfiles&&Object.Equals(Get(d.Contract,"pipelineRequest"),true)) {
                 var pipelineIni=d.CarrierIni??d.NativeIni;
                 var request=pipelineIni!=null&&docs.ContainsKey(pipelineIni)?docs[pipelineIni].Read(RuntimeSection,"NNMPipelinePresetRequest"):null;
                 var receipt=pipelineIni!=null&&docs.ContainsKey(pipelineIni)?docs[pipelineIni].Read(RuntimeSection,"NNMPipelinePresetResult"):null;
@@ -243,7 +257,7 @@ namespace NexusSetup
             }
             var presets=Obj(Get(d.Contract,"presets"));
             if(presets!=null)foreach(var id in new[]{"official_lite","official_balanced","official_max"})
-                if(presets.ContainsKey(id))d.Presets.Add(new NnmConfigPreset{Id=id,Kind="quality",Label=id=="official_lite"?"NR Lite":id=="official_balanced"?"NR Balanced":"NR Max",Available=true});
+                if(presets.ContainsKey(id))d.Presets.Add(new NnmConfigPreset{Id=id,Kind="quality",RecommendedMode=Str(Get(Obj(Get(d.Contract,"recommendedModes")),id)),Label=d.SingleProfiles?(id=="official_lite"?"Lite":id=="official_balanced"?"Balanced":"Max"):(id=="official_lite"?"NR Lite":id=="official_balanced"?"NR Balanced":"NR Max"),Available=true});
             for(int i=1;i<=3;i++) {
                 string id="custom_slot_"+i;
                 var slot=Slot(d,id);
@@ -278,8 +292,18 @@ namespace NexusSetup
             if(!File.Exists(d.ProfilePath))return;
             byte[] bytes=File.ReadAllBytes(d.ProfilePath);
             var decoded=Obj(Json().DeserializeObject(Encoding.UTF8.GetString(bytes).TrimStart('\ufeff')));
+            if(d.SingleProfiles&&SlotIds.Any(id=>Convert.ToInt32(Get(Obj(Get(Obj(Get(decoded,"slots")),id)),"template_version"),Inv)>Convert.ToInt32(Get(d.Contract,"templateVersion"),Inv)))
+                throw new InvalidDataException("Profile slots require a newer version.");
             if(Str(Get(decoded,"owner"))!=d.ProfileOwner||Str(Get(decoded,"format"))!="nr-nexus-profiles"||Str(Get(decoded,"schema_version"))!="1"){d.ProfileConflict=true;d.ProfilePath=null;return;}
             d.Profile=decoded;d.ProfileHash=Hash(bytes);
+            if(d.SingleProfiles)foreach(var id in SlotIds.Take(3)){
+                var slot=Slot(d,id);
+                if(slot==null||Convert.ToInt32(Get(slot,"template_version"),Inv)>=5)continue;
+                var snapshot=Obj(Get(slot,"snapshot"));var overrides=Obj(Get(slot,"overrides"));
+                if(snapshot==null||overrides==null)continue;
+                foreach(var field in d.Fields.Where(f=>f.SharedMotion))
+                    if(snapshot.ContainsKey(field.Key)&&!overrides.ContainsKey(field.Key))overrides[field.Key]=snapshot[field.Key];
+            }
             var extension=d.ProfilePath+".resource-strategy.json";
             if(File.Exists(extension)){
                 var ext=Obj(Json().DeserializeObject(File.ReadAllText(extension,Encoding.UTF8)));
@@ -302,7 +326,7 @@ namespace NexusSetup
             if(field.Kind=="number")return (double)(float)Double.Parse(raw,Inv);
             return raw;
         }
-        void PrepareProfile(NnmConfigDocument d,Dictionary<string,NnmIni> docs,List<Tuple<string,byte[],string>> staged,out FileStream profileLock,string customId=null,string customName=null,Dictionary<string,string> customChanges=null,bool renameOnly=false){
+        void PrepareProfile(NnmConfigDocument d,Dictionary<string,NnmIni> docs,List<Tuple<string,byte[],string>> staged,out FileStream profileLock,string customId=null,string customName=null,Dictionary<string,string> customChanges=null,bool renameOnly=false,Dictionary<string,object> importedSlot=null){
             profileLock=null;var id=customId??d.RequestedPreset;if(String.IsNullOrEmpty(id)||!SlotIds.Contains(id))return;
             if(d.ProfileConflict)throw new InvalidOperationException("The saved profile belongs to another executable or was not recognized. Reload the game profile before saving.");
             string runtime=d.CarrierIni??d.NativeIni;if(runtime==null||String.IsNullOrEmpty(d.ProfileOwner))throw new InvalidOperationException("The installed runtime owner could not be verified.");
@@ -331,17 +355,27 @@ namespace NexusSetup
                     throw new InvalidDataException("Invalid legacy value: NRNativeDlaa");
                 foreach(var field in d.Fields.Where(f=>f.SlotArchive)){
                     if(!fields.TryGetValue(field.Key,out value))continue;
-                    if(!(value is int))throw new InvalidDataException("Invalid Slot integer: "+field.Key);
+                    if(!(value is int)&&!(field.Kind=="number"&&(value is decimal||value is double||value is long)))
+                        throw new InvalidDataException("Invalid Slot value: "+field.Key);
                     Validate(field,Str(value));
                 }
             }
             var slot=Obj(Get(Obj(Get(profile,"slots")),id));
             if(slot==null||((customId==null||renameOnly)&&!Object.Equals(Get(slot,"populated"),true)))throw new InvalidOperationException("The requested slot is no longer available.");
-            var snapshot=new Dictionary<string,object>();
+            var snapshot=importedSlot??new Dictionary<string,object>();
             var recipes=Obj(Get(d.Contract,"presets"));var template=Obj(Get(recipes,"official_balanced"));
-            if(!renameOnly)foreach(var f in d.Fields.Where(x=>x.Scope=="quality"||x.Scope=="multipass"||x.Key=="NRPresentGuides"&&template!=null&&template.ContainsKey(x.Key))) {
+            if(!renameOnly&&importedSlot==null)foreach(var f in d.Fields.Where(x=>d.SingleProfiles?x.SlotManaged:PictureField(x)||x.Key=="NRPresentGuides"&&template!=null&&template.ContainsKey(x.Key))) {
                 if(f.Availability!="Available"||f.Default==null)throw new InvalidOperationException("The selected profile requires an unresolved setting: "+f.Key);
-                string raw;if(customChanges==null||!customChanges.TryGetValue(f.Key,out raw))raw=ini.Read(RuntimeSection,f.Key)??f.Default;
+                string raw;
+                if(customChanges==null||!customChanges.TryGetValue(f.Key,out raw)){
+                    raw=ini.Read(RuntimeSection,f.Key);
+                    if(d.SingleProfiles&&raw==null){
+                        if(customId!=null&&f.InheritMissing)continue;
+                        if(f.Key=="NRDLSSMFGDynamic")raw=ImplicitMfgRate(d,key=>ini.Read(RuntimeSection,key))?"1":"0";
+                    }
+                    if(d.SingleProfiles&&customId!=null&&d.LegacyDlaa&&(IsSceneControl(f.Key)||f.Key==UnifiedRatio))raw=f.Value;
+                    raw=raw??(d.SingleProfiles?f.Value:f.Default);
+                }
                 snapshot[f.Key]=TypedValue(f,Validate(f,raw));
             }
             if(customId==null){profile["selected"]=id;profile["last_applied"]=snapshot;}
@@ -352,10 +386,19 @@ namespace NexusSetup
                 if(!renameOnly&&Str(Get(profile,"selected"))==id)profile["selected"]="";
             }
             profile["revision"]=checked(Convert.ToInt64(Get(profile,"revision"),Inv)+1);
-            if(!renameOnly){
+            // Selecting a sparse Custom slot never turns inherited settings into overrides.
+            if(!renameOnly&&!(d.SingleProfiles&&customId==null&&id.StartsWith("custom_slot_",StringComparison.Ordinal))){
                 // Keep the Slot's own metadata separate from last_applied and the game INI.
                 var stored=new Dictionary<string,object>(snapshot);
-                if(ArchivesGuides(d)){
+                // last_applied is dense for comparison with the live snapshot.
+                // The official Slot stores its request, including any explicit overrides.
+                if(d.SingleProfiles&&customId==null){
+                    var savedOverrides=Obj(Get(slot,"overrides"));
+                    foreach(var field in d.Fields.Where(x=>x.InheritMissing||x.Key.StartsWith("NRDLSSSRRatio",StringComparison.Ordinal)))
+                        if(savedOverrides==null||!savedOverrides.ContainsKey(field.Key))stored.Remove(field.Key);
+                }
+                if(importedSlot!=null)slot["overrides"]=new Dictionary<string,object>();
+                if(importedSlot==null&&ArchivesGuides(d)){
                     var prior=Obj(Get(slot,"snapshot"));
                     var overrides=Obj(Get(slot,"overrides"));
                     IEnumerable<string> keys=new[]{GuideKey};
@@ -383,6 +426,7 @@ namespace NexusSetup
 
         public Dictionary<string,string> PresetValues(NnmConfigDocument d,string id)
         {
+            if(d.SingleProfiles&&!SlotIds.Contains(id))throw new InvalidOperationException("Unsupported preset in this version.");
             if(id.StartsWith("pipeline_",StringComparison.Ordinal)){
                 if(!Object.Equals(Get(d.Contract,"pipelineRequest"),true))throw new InvalidOperationException("This installed version does not support offline pipeline requests.");
                 var goal=id.Substring(9);if(!new[]{"low_latency","balanced","smooth"}.Contains(goal))throw new InvalidOperationException("Unknown pipeline goal.");
@@ -398,7 +442,7 @@ namespace NexusSetup
             if(id.StartsWith("official_",StringComparison.Ordinal))
             {
                 if(values==null)throw new InvalidOperationException("Unsupported preset in this version.");
-                foreach(var f in d.Fields.Where(x=>(x.Scope=="quality"||x.Scope=="multipass"||x.Key=="NRPresentGuides"&&values.ContainsKey(x.Key))&&x.Availability=="Available"&&x.Default!=null))
+                foreach(var f in d.Fields.Where(x=>(d.SingleProfiles?x.SharedMotion||(PictureField(x)&&x.SlotManaged):PictureField(x)||x.Key=="NRPresentGuides"&&values.ContainsKey(x.Key))&&x.Availability=="Available"&&x.Default!=null))
                     result[f.Key]=f.Default;
                 foreach(var pair in values){var f=d.Fields.FirstOrDefault(x=>x.Key==pair.Key);if(f!=null&&f.Availability=="Available")result[f.Key]=ValueString(pair.Value,f.Kind);}
                 var slot=Slot(d,id);var overrides=Obj(Get(slot,"overrides"));if(overrides!=null)foreach(var pair in overrides){var f=d.Fields.FirstOrDefault(x=>x.Key==pair.Key&&x.Availability=="Available");if(f!=null)result[f.Key]=ValueString(pair.Value,f.Kind);}
@@ -413,14 +457,22 @@ namespace NexusSetup
             else throw new InvalidOperationException("Unsupported preset in this version.");
             if(d.UnifiedScene&&SlotIds.Contains(id)){
                 // Old snapshots and official overrides also contain game-level settings.
-                foreach(var field in d.Fields.Where(f=>!PictureField(f)))result.Remove(field.Key);
+                foreach(var field in d.Fields.Where(f=>d.SingleProfiles?!f.SlotManaged:!PictureField(f)))result.Remove(field.Key);
             }else if(ArchivesGuides(d))result.Remove(GuideKey);
             d.RequestedPreset=id;
             return result;
         }
         public Dictionary<string,string> ResetValues(NnmConfigDocument d,string scope)
         {
-            if(scope=="quality"||scope=="quality-multipass")return PresetValues(d,"official_balanced");
+            if(scope=="quality"||scope=="quality-multipass"){
+                if(!d.SingleProfiles)return PresetValues(d,"official_balanced");
+                var prior=d.RequestedPreset;
+                try{
+                    var balanced=PresetValues(d,"official_balanced");
+                    return d.Fields.Where(f=>balanced.ContainsKey(f.Key)&&(f.Scope=="quality"||scope=="quality-multipass"&&f.Scope=="multipass"))
+                        .ToDictionary(f=>f.Key,f=>balanced[f.Key],StringComparer.Ordinal);
+                }finally{d.RequestedPreset=prior;}
+            }
             return d.Fields.Where(f=>f.Availability=="Available"&&f.Default!=null&&(scope=="full"||f.Scope==scope)).ToDictionary(f=>f.Key,f=>f.Default,StringComparer.Ordinal);
         }
         static string Validate(NnmConfigField f,string raw)
@@ -526,7 +578,7 @@ namespace NexusSetup
             }
             return result;
         }
-        NnmConfigResult SaveInstalled(NnmConfigDocument d,Dictionary<string,string> changes,bool preferEdits,string customId=null,string customName=null,Dictionary<string,string> customChanges=null,bool renameOnly=false)
+        NnmConfigResult SaveInstalled(NnmConfigDocument d,Dictionary<string,string> changes,bool preferEdits,string customId=null,string customName=null,Dictionary<string,string> customChanges=null,bool renameOnly=false,Dictionary<string,object> importedSlot=null)
         {
             if(d.Contract==null)throw new InvalidOperationException("No verified version contract.");
             var docs=new Dictionary<string,NnmIni>(StringComparer.OrdinalIgnoreCase);
@@ -554,7 +606,7 @@ namespace NexusSetup
             var staged=new List<Tuple<string,byte[],string>>();FileStream profileLock=null;
             string journal=JournalPath(d);bool journalCreated=false;
             try{
-                PrepareProfile(d,docs,staged,out profileLock,customId,customName,customChanges,renameOnly);
+                PrepareProfile(d,docs,staged,out profileLock,customId,customName,customChanges,renameOnly,importedSlot);
                 foreach(var ini in docs.Values){
                     var after=ini.Bytes();if(ini.Hash==Hash(after))continue;
                     staged.Add(Tuple.Create(ini.Path,after,ini.Hash));
@@ -607,7 +659,7 @@ namespace NexusSetup
         {
             return UpdateCustomSlot(d,slotId,name,null,false,true);
         }
-        NnmConfigResult UpdateCustomSlot(NnmConfigDocument d,string slotId,string name,IDictionary<string,string> changes,bool preferEdits,bool renameOnly)
+        NnmConfigResult UpdateCustomSlot(NnmConfigDocument d,string slotId,string name,IDictionary<string,string> changes,bool preferEdits,bool renameOnly,Dictionary<string,object> importedSlot=null)
         {
             try{
                 if(d.Contract==null||d.IsDraft)return new NnmConfigResult{Status="Error",Reason="Install this game before creating custom profile slots."};
@@ -619,7 +671,7 @@ namespace NexusSetup
                 int cfgVersion;var stored=current.Read(RuntimeSection,"ConfigVersion");
                 if(stored!=null&&(!Int32.TryParse(stored,out cfgVersion)||cfgVersion>Convert.ToInt32(Get(d.Contract,"configVersion"),Inv)))throw new InvalidDataException("The game configuration is newer than this contract.");
                 var preset=Obj(Get(Obj(Get(d.Contract,"presets")),"official_balanced"));
-                var quality=d.Fields.Where(f=>f.Scope=="quality"||f.Scope=="multipass"||f.Key=="NRPresentGuides"&&preset!=null&&preset.ContainsKey(f.Key)).ToDictionary(f=>f.Key);
+                var quality=d.Fields.Where(f=>d.SingleProfiles?f.SlotManaged:PictureField(f)||f.Key=="NRPresentGuides"&&preset!=null&&preset.ContainsKey(f.Key)).ToDictionary(f=>f.Key);
                 var edited=new Dictionary<string,string>();var conflicts=new List<NnmConfigConflict>();
                 if(changes!=null)foreach(var pair in changes){
                     // The shared edit buffer also contains pending game imports.
@@ -631,7 +683,7 @@ namespace NexusSetup
                 }
                 if(conflicts.Count>0)return new NnmConfigResult{Status="Conflict",Reason="Game configuration changed. Review the conflicting settings.",Conflicts=conflicts};
                 // Snapshot only. Do not apply any settings to the game until the player selects this slot.
-                return SaveInstalled(d,new Dictionary<string,string>(),false,slotId,name,edited,renameOnly);
+                return SaveInstalled(d,new Dictionary<string,string>(),false,slotId,name,edited,renameOnly,importedSlot);
             }catch(Exception e){return new NnmConfigResult{Status="Error",Reason=e.Message};}
         }
         public NnmConfigResult RecoverConfiguration(NnmConfigDocument d)
@@ -689,6 +741,22 @@ namespace NexusSetup
             return raw=="1"||String.Equals(raw,"true",StringComparison.OrdinalIgnoreCase)||(raw=="2"&&FgSwitch(d,f));
         }
         const string UnifiedRatio="NRDLSSSRUnifiedRatio",GlobalRatio="NRDLSSSRGlobalRatio",NativeRatio="NRDLSSSRRatioNativeAA";
+        static bool HasSavedRatio(string value){
+            uint points;
+            return UInt32.TryParse(value,NumberStyles.None,Inv,out points)&&points>=3333&&points<=10000;
+        }
+        // Match the in-game size preview. Legacy per-mode values only take
+        // precedence while that bank is active and at least one ratio is set.
+        internal static string SrSizeChoice(NnmConfigDocument d,Func<NnmConfigField,string> read){
+            var unified=d.Fields.Single(f=>f.Key==UnifiedRatio);
+            if(SwitchOn(d,unified,read(unified))){
+                var points=read(d.Fields.Single(f=>f.Key==GlobalRatio));
+                if(points==""||HasSavedRatio(points))return "percent";
+            }else if(d.Fields.Any(f=>f.Key.StartsWith("NRDLSSSRRatio",StringComparison.Ordinal)&&HasSavedRatio(read(f)))){
+                return "inherited";
+            }
+            return read(d.Fields.Single(f=>f.Key=="NRDLSSSRMode"));
+        }
         static bool ReducedRatio(string value){
             uint points;
             return UInt32.TryParse(value,NumberStyles.None,Inv,out points)&&points>=3333&&points<10000;
@@ -709,6 +777,7 @@ namespace NexusSetup
         }
         static bool IsSceneControl(string key){return key=="NRSceneFeed"||key=="NRDLSSSRMode"||key=="NRUnifiedDLSSSR";}
         internal static bool ExplicitChoice(NnmConfigDocument d,NnmConfigField f){
+            if(d.SingleProfiles&&!f.Explicit&&(f.InheritMissing||f.Key=="NRDLSSSRPreset"))return true;
             return d.UnifiedScene&&((IsSceneControl(f.Key)&&(!f.Explicit||d.LegacyDlaa))||(f.Key=="NRFrameGenerationInput"&&!f.Explicit));
         }
         static bool Retired(string key){
@@ -724,15 +793,88 @@ namespace NexusSetup
             if(ArchivedGuide(f))return scope=="full";
             return f.Scope!="internal"&&(scope=="full"||f.Scope=="quality"||scope=="quality-multipass"&&f.Scope=="multipass"&&f.Stage<=passes);
         }
-        public Dictionary<string,string> ImportPreset(NnmConfigDocument d,string path)
+        static IEnumerable<string> RateKeys(NnmConfigDocument d,string name){
+            return ((System.Collections.IEnumerable)Get(d.Contract,name)).Cast<string>();
+        }
+        // Mirror fg_route_config::MfgRate using the raw key groups of this build.
+        static bool ImplicitMfgRate(NnmConfigDocument d,Func<string,string> read){
+            if(RateKeys(d,"mfgRateKeys").Any(k=>read(k)!=null))return false;
+            uint backend,model,legacy;
+            var configured=UInt32.TryParse(read("NRIndependentFGBackend"),NumberStyles.None,Inv,out backend)&&backend<=3;
+            if(configured&&backend==1&&UInt32.TryParse(read("NRIndependentXeFGStreamline"),NumberStyles.None,Inv,out legacy)&&legacy==1)return false;
+            bool independent=configured?backend!=3:!(UInt32.TryParse(read("NRDLSSMFGModel"),NumberStyles.None,Inv,out model)&&model<=3);
+            return !independent||!RateKeys(d,"localRateKeys").Any(k=>read(k)!=null);
+        }
+        static readonly string[] SparseFgKeys={"NRIndependentFG","NRFrameGenerationInput","NRIndependentFGBackend","NRDLSSMFGModel","NRStreamlineLimiter","NRStreamlineLimitFps"};
+        const string SlotPrefix="nr-nexus-slot/";
+        static string SlotCreator(NnmConfigDocument d){
+            return d.SingleProfiles?Str(Get(d.Contract,"slotCreator")):null;
+        }
+        // A saved Slot has two projections. Only the active one can reach the INI.
+        static Dictionary<string,string> ReadSlotFields(NnmConfigDocument d,IDictionary<string,object> settings,Dictionary<string,object> snapshot){
+            var live=new Dictionary<string,string>(StringComparer.Ordinal);
+            foreach(var pair in settings){
+                var field=d.Fields.FirstOrDefault(f=>f.Key==pair.Key);
+                if(pair.Key=="NRNativeDlaa"){
+                    if(!(pair.Value is int)||((int)pair.Value!=0&&(int)pair.Value!=1))throw new InvalidDataException("Invalid archived DLAA setting.");
+                }else if(pair.Key==GuideKey)ValidateArchivedGuide(pair.Value);
+                else{
+                    if(field==null||(!field.SlotManaged&&!field.SlotArchive))continue;
+                    var value=pair.Value;
+                    if(field.Kind=="boolean"?!(value is bool):!(value is int||value is long||value is decimal||value is double))
+                        throw new InvalidDataException("Invalid profile field type: "+pair.Key);
+                    var normalized=Validate(field,ValueString(value,field.Kind));
+                    if(field.SlotManaged)live[pair.Key]=normalized;
+                }
+                if(snapshot!=null)snapshot[pair.Key]=pair.Value;
+            }
+            return live;
+        }
+        public NnmConfigResult ImportCustomSlot(NnmConfigDocument d,string path,string slotId,string name){
+            var snapshot=new Dictionary<string,object>(StringComparer.Ordinal);
+            ReadPreset(d,path,snapshot);
+            if(snapshot.Count==0)throw new InvalidDataException("The profile contains no applicable settings.");
+            var target=Slot(d,slotId);
+            if(Object.Equals(Get(target,"populated"),true)){
+                var existing=Obj(Get(target,"snapshot"));
+                if(existing==null)throw new InvalidDataException("Invalid custom slot.");
+                var merged=new Dictionary<string,object>(existing,StringComparer.Ordinal);
+                foreach(var pair in snapshot)merged[pair.Key]=pair.Value;
+                snapshot=merged;
+            }
+            return UpdateCustomSlot(d,slotId,name,null,false,false,snapshot);
+        }
+        public Dictionary<string,string> ImportPreset(NnmConfigDocument d,string path){
+            return ReadPreset(d,path,null);
+        }
+        Dictionary<string,string> ReadPreset(NnmConfigDocument d,string path,Dictionary<string,object> snapshot)
         {
             var bytes=File.ReadAllBytes(path);if(bytes.Length>256*1024)throw new InvalidDataException("Preset exceeds 256 KiB.");
             var root=Obj(Json().DeserializeObject(new UTF8Encoding(false,true).GetString(bytes).TrimStart('\ufeff')));
             var scope=Str(Get(root,"scope"));
             if(Str(Get(root,"format"))!="nr-nexus-preset"||Str(Get(root,"schema_version"))!="1"||!(new[]{"quality","quality-multipass","full"}.Contains(scope)))throw new InvalidDataException("Unsupported preset format, schema or scope.");
             var settings=Obj(Get(root,"settings"));if(settings==null||settings.Count>512)throw new InvalidDataException("Invalid preset settings.");
+            var metadata=Obj(Get(root,"metadata"));
+            if((root.ContainsKey("metadata")&&metadata==null)||(metadata!=null&&metadata.ContainsKey("created_with")&&!(metadata["created_with"] is string)))
+                throw new InvalidDataException("Invalid preset metadata.");
+            var creator=Str(Get(metadata,"created_with"));
+            if(creator!=null&&creator.StartsWith(SlotPrefix,StringComparison.Ordinal)){
+                if(scope!="full"||creator!=SlotCreator(d))throw new InvalidDataException("Unsupported Slot version or scope.");
+                var live=ReadSlotFields(d,settings,snapshot);
+                if(snapshot==null)d.ImportedUnknown.Clear();
+                return live;
+            }
+            if(snapshot!=null)throw new InvalidDataException("Select an exported custom slot.");
+            if(d.SingleProfiles&&scope=="full"){
+                // Old Full files stored a multiplier alone for fixed mode.
+                // A marked Slot returns above and preserves the missing dynamic flag.
+                foreach(var prefix in new[]{"NRDLSSMFG","NRIndependentVFG","NRIndependentXeFG"}){
+                    var multiplier=prefix+(prefix=="NRIndependentXeFG"?"Frames":"Multiplier");
+                    if(settings.ContainsKey(multiplier)&&!settings.ContainsKey(prefix+"Dynamic"))settings[prefix+"Dynamic"]=0;
+                }
+            }
             bool legacyFull=d.UnifiedScene&&scope=="full"&&!settings.ContainsKey("NRSceneFeed")&&!settings.ContainsKey("NRDLSSSRMode");
-            if(legacyFull&&d.Fields.Any(f=>f.SlotArchive&&settings.ContainsKey(f.Key))){
+            if(legacyFull&&d.Fields.Any(f=>(d.SingleProfiles?f.SharedMotion:f.SlotArchive)&&settings.ContainsKey(f.Key))){
                 var refinement=d.Fields.Single(f=>f.Key=="NRAmdFlowRefinement");
                 var value=Get(settings,refinement.Key);
                 if(!(value is int)||(int)value<refinement.Minimum||(int)value>refinement.Maximum)
@@ -774,17 +916,44 @@ namespace NexusSetup
             }
             return changes;
         }
-        public void ExportPreset(NnmConfigDocument d,string path,string scope,IDictionary<string,string> pending=null)
+        public void ExportPreset(NnmConfigDocument d,string path,string scope,IDictionary<string,string> pending=null,string slotId=null)
         {
             if(!(new[]{"quality","quality-multipass","full"}.Contains(scope)))throw new InvalidDataException("Unsupported preset scope.");
             int passes=4;var pass=d.Fields.FirstOrDefault(f=>f.Key=="NRPasses");if(pass!=null)Int32.TryParse(pass.Value,out passes);
-            var values=new Dictionary<string,object>(d.ImportedUnknown,StringComparer.Ordinal);
+            var values=new Dictionary<string,object>(StringComparer.Ordinal);
+            var creator=d.Version;
+            var name=Path.GetFileNameWithoutExtension(path);
+            if(slotId!=null){
+                var slot=Slot(d,slotId);
+                var snapshot=Obj(Get(slot,"snapshot"));
+                if(String.IsNullOrEmpty(SlotCreator(d))||!SlotIds.Skip(3).Contains(slotId)||snapshot==null||!Object.Equals(Get(slot,"populated"),true))
+                    throw new InvalidDataException("Select a populated custom slot.");
+                var live=ReadSlotFields(d,snapshot,values);
+                name=Str(Get(slot,"name"))??slotId;
+                if(scope=="full")creator=SlotCreator(d);
+                else{
+                    passes=live.ContainsKey("NRPasses")?Int32.Parse(live["NRPasses"],Inv):1;
+                    values=d.Fields.Where(f=>f.SlotManaged&&live.ContainsKey(f.Key)&&Scope(f,scope,passes)).ToDictionary(f=>f.Key,f=>snapshot[f.Key]);
+                }
+            }else{
+                values=new Dictionary<string,object>(d.ImportedUnknown,StringComparer.Ordinal);
+                Func<string,string> read=key=>{
+                    string raw;
+                    if(pending!=null&&pending.TryGetValue(key,out raw))return raw;
+                    return d.Baseline.TryGetValue(key,out raw)?raw:null;
+                };
+                bool sparse=d.SingleProfiles&&scope=="full";
+                bool automatic=sparse&&ImplicitMfgRate(d,read);
             foreach(var f in d.Fields.Where(f=>f.Availability=="Available"&&Scope(f,scope,passes)&&f.Value!=null)){
                 if(d.UnifiedScene&&f.Key=="NRFrameGenerationInput"&&!f.Explicit&&(pending==null||!pending.ContainsKey(f.Key)))continue;
-                var raw=Validate(f,f.Value);
+                if(sparse&&SparseFgKeys.Contains(f.Key)&&read(f.Key)==null)continue;
+                if(automatic&&RateKeys(d,"mfgRateKeys").Contains(f.Key))continue;
+                var raw=Validate(f,sparse&&f.Key=="NRDLSSMFGDynamic"&&read(f.Key)==null?"0":f.Value);
                 values[f.Key]=f.Kind=="boolean"?(object)(raw=="1"):f.Kind=="integer"?(object)Int64.Parse(raw,Inv):f.Kind=="number"?(object)Double.Parse(raw,Inv):raw;
             }
-            var output=new Dictionary<string,object>{{"format","nr-nexus-preset"},{"schema_version",1},{"metadata",new Dictionary<string,object>{{"name",Path.GetFileNameWithoutExtension(path)},{"created_with",d.Version}}},{"scope",scope},{"settings",values}};
+            }
+            if(slotId!=null&&new UTF8Encoding(false,true).GetByteCount(name)>128)throw new InvalidDataException("Slot name exceeds 128 UTF-8 bytes.");
+            var output=new Dictionary<string,object>{{"format","nr-nexus-preset"},{"schema_version",1},{"metadata",new Dictionary<string,object>{{"name",name},{"created_with",creator}}},{"scope",scope},{"settings",values}};
             var bytes=new UTF8Encoding(false).GetBytes(Json().Serialize(output));
             if(bytes.Length>256*1024||values.Count>512)throw new InvalidDataException("Preset too large.");
             WriteAtomic(path,bytes,File.Exists(path)?Hash(File.ReadAllBytes(path)):null);

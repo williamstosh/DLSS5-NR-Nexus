@@ -71,6 +71,7 @@ class NnmConfigHarness {
     var recover=svc.Open(bexe,"2.3.0",null,src,carrier);Check(recover.RecoveryRequired,"interrupted configuration detected");
     Check(svc.Save(recover,Change("NRIntensity","0.5")).Status=="RecoveryRequired","pending transaction not overwritten");
     Check(svc.RecoverConfiguration(recover).Status=="Restored"&&pre.SequenceEqual(File.ReadAllBytes(carrier)),"configuration recovery restores exact bytes");
+    Check(svc.Save(svc.Open(exe,"2.3.0",ini),Change("NRDLSSSRPreset","100")).Status=="Error","historical contract rejects Recommended");
     Check(svc.Save(svc.Open(exe,"2.3.0",ini),Change("NRDLSSSRPreset","4")).Status=="Error","SR preset discrete validation");
     Check(svc.Save(svc.Open(exe,"2.3.0",ini),Change("NRDLSSSRGlobalRatio","1000")).Status=="Error","SR ratio validation");
     Check(svc.Save(svc.Open(exe,"2.3.0",ini),Change("NRIndependentXeFGHighMultiplierPacing","2")).Status=="Error","pacing discrete validation");
@@ -171,7 +172,7 @@ class NnmConfigHarness {
     Check(NnmConfigService.FgSwitch(d,fgSwitch)&&NnmConfigService.SwitchOn(d,fgSwitch,"2")
         &&NnmConfigService.SwitchOn(d,fgSwitch,"1")&&!NnmConfigService.SwitchOn(d,fgSwitch,"0")
         &&!NnmConfigService.SwitchOn(d,Field(d,feed),"2"),"one FG checkbox accepts both enabled legacy integers and preserves Off");
-    Check(!d.Fields.Any(f=>new[]{old,estimation,"NRSceneTAA","NRSceneMotionPolicy"}.Contains(f.Key))&&d.Fields.Count(f=>f.SlotArchive)==10,"retired controls absent and motion parameters shared");
+    Check(!d.Fields.Any(f=>new[]{old,estimation,"NRSceneTAA","NRSceneMotionPolicy"}.Contains(f.Key))&&d.Fields.Count(f=>d.SingleProfiles?f.SharedMotion:f.SlotArchive)==10,"retired controls absent and motion parameters shared");
     svc.ExportPreset(d,file,"full");
     Check(!File.ReadAllText(file).Contains(input)&&!File.ReadAllText(file).Contains("NRPresentGuides"),"no invented source or legacy value in Full");
     Check(new[]{feed,sr,mode,input}.All(k=>NnmConfigService.ExplicitChoice(d,Field(d,k))),"explicit default choices survive preview");
@@ -221,6 +222,114 @@ class NnmConfigHarness {
     Check(!import(d,"full",backup).Any(),"explicit old off overrides inherited estimation");
     backup[estimation]=true;backup[mode]=0;
     Check(import(d,"full",backup).Count==1&&import(d,"full",backup)[mode]=="0","Full explicit follow-game prevents migration");
+    if(d.SingleProfiles){
+        Check(d.Presets.Count==6&&!d.Presets.Any(p=>p.Id.StartsWith("pipeline_")||p.Id=="restore_sources"),"single profile set");
+        Check(Field(d,"NRDLSSSRPreset").Choices["100"]=="Recommended"&&Field(d,"NRDLSSSRPreset").Choices["0"]=="Auto","preserve Auto and add Recommended");
+        var draft=svc.Open(exe,version,null);
+        Check(draft.RequestedPreset==null&&Field(draft,sr).Value=="1"&&!Field(draft,sr).Explicit,"new draft recommendation does not stage a profile");
+        var isolated=open();
+        Check(d.Presets.Select(p=>p.RecommendedMode).SequenceEqual(new string[]{"2","3","3",null,null,null}),"offline SR hints stay separate from the requested mode");
+        var sizeIni=Path.Combine(root,"size-preview.ini");
+        File.WriteAllText(sizeIni,"[RenoDX.DLSS5]\nConfigVersion=9\n");
+        var sizeDoc=svc.Open(exe,version,sizeIni);
+        var sizing=new Dictionary<string,string>();
+        Func<string> sizeChoice=()=>NnmConfigService.SrSizeChoice(sizeDoc,f=>sizing.ContainsKey(f.Key)?sizing[f.Key]:f.Value);
+        Check(sizeChoice()=="0","missing ratios follow the game in an existing configuration");
+        sizing[mode]="3";sizing[unified]="0";sizing[globalScale]="6500";sizing[native]="0";
+        Check(sizeChoice()=="3","zero per-mode ratios ignore a dormant global ratio and keep the requested mode");
+        sizing[native]="10000";
+        Check(sizeChoice()=="inherited","explicit native-scale per-mode ratio appears in preview");
+        sizing[unified]="1";
+        Check(sizeChoice()=="percent"&&sizing[mode]=="3","a legacy global percentage wins without rewriting its stored mode");
+        sizing[globalScale]="0";
+        Check(sizeChoice()=="3","unified zero ignores dormant per-mode overrides");
+        sizing[unified]="0";sizing[native]="0";sizing[mode]="0";
+        Check(sizeChoice()=="0"&&File.ReadAllText(sizeIni)=="[RenoDX.DLSS5]\nConfigVersion=9\n","clearing the final per-mode override restores automatic preview without writing");
+        var rateIni=Path.Combine(root,"rate.ini");
+        Func<string,IDictionary<string,object>> rateBackup=raw=>{
+            File.WriteAllText(rateIni,"[RenoDX.DLSS5]\n"+raw);
+            svc.ExportPreset(svc.Open(exe,version,rateIni),file,"full");
+            return NnmConfigService.Obj(NnmConfigService.Obj(json.DeserializeObject(File.ReadAllText(file)))["settings"]);
+        };
+        var implicitRate=rateBackup("");
+        Check(!new[]{"NRIndependentFG",input,"NRIndependentFGBackend","NRDLSSMFGModel","NRStreamlineLimiter","NRStreamlineLimitFps",
+            "NRDLSSMFGMultiplier","NRDLSSMFGDynamic","NRDLSSMFGDynamicTarget","NRDLSSMFGDynamicMaximum"}.Any(implicitRate.ContainsKey),"Full leaves implicit route and MFG rate absent");
+        var fixedRate=rateBackup("NRIndependentFG=0\nNRFrameGenerationInput=0\nNRDLSSMFGMultiplier=4\nNRStreamlineLimitFps=0\n");
+        Check((int)fixedRate["NRIndependentFG"]==0&&(int)fixedRate[input]==0&&(int)fixedRate["NRDLSSMFGDynamic"]==0
+            &&(int)fixedRate["NRDLSSMFGMultiplier"]==4&&(int)fixedRate["NRStreamlineLimitFps"]==0,"Full retains explicit zero and fixed MFG cadence");
+        Check((int)rateBackup("NRIndependentXeFGFrames=2\n")["NRDLSSMFGDynamic"]==0
+            &&!rateBackup("NRIndependentFGBackend=3\nNRIndependentXeFGFrames=2\n").ContainsKey("NRDLSSMFGDynamic"),"historical local rates versus explicit Streamline backend");
+        var legacyRates=import(isolated,"full",new Dictionary<string,object>{{"NRDLSSMFGMultiplier",2},{"NRIndependentXeFGFrames",1},{"NRIndependentVFGMultiplier",2}});
+        Check(legacyRates["NRDLSSMFGDynamic"]=="0"&&legacyRates["NRIndependentXeFGDynamic"]=="0"&&legacyRates["NRIndependentVFGDynamic"]=="0","old Full multiplier-only imports mean fixed cadence");
+        Check(svc.ResetValues(isolated,"quality").Keys.All(k=>Field(isolated,k).Scope=="quality")&&isolated.RequestedPreset==null,"quality reset cannot select a pipeline");
+        foreach(var id in new[]{"official_lite","official_balanced","official_max"}){
+            var request=svc.PresetValues(isolated,id);
+            Check(request[feed]=="1"&&request[sr]=="1"&&request[mode]=="0"&&request[unified]=="1"&&request[globalScale]=="0"
+               &&request["NRDLSSSRPreset"]=="100"&&request["NRIndependentFG"]=="1"&&request[input]=="5"&&request["NeuralUplift"]=="1","official request "+id);
+            Check(!new[]{native,"NRAdaptiveTargetFPS","NRStreamlineLimiter","NRVideoSRMode","NRHdrBackend","NRIndependentFGBackend"}.Any(request.ContainsKey),"independent preferences and hardware selections remain unchanged");
+        }
+        Check(svc.SaveCustomSlot(d,"custom_slot_1","Scene",Change(input,"3")).Status=="Saved","store explicit FG input");
+        Check(svc.PresetValues(d,"custom_slot_1")[input]=="3","custom profile restores an explicit FG request");
+        var slot=NnmConfigService.Obj(NnmConfigService.Obj(d.Profile["slots"])["custom_slot_1"]);
+        var offline=NnmConfigService.Obj(slot["snapshot"]);
+        var hardwareKeys=new[]{"NRIndependentFGBackend","NRDLSSMFGModel","NRDLSSMFGMultiplier","NRDLSSMFGDynamic","NRIndependentXeFGFrames","NRIndependentXeFGDynamic"};
+        Check(!hardwareKeys.Any(offline.ContainsKey)&&offline.ContainsKey(native),"Custom keeps dormant ratios and skips only implicit FG device settings");
+        var sparse=new Dictionary<string,object>{{old,1},{"NRPresentGuides",2},{"NRAdaptiveTargetFPS",59.94},{"NRIntensity",1.0},{"NRMotionEstimator",1}};
+        slot["snapshot"]=sparse;slot["template_version"]=4;
+        var apply=svc.PresetValues(d,"custom_slot_1");
+        Check(apply.Count==2&&apply["NRMotionEstimator"]=="1"&&apply.ContainsKey("NRIntensity"),"explicit old motion survives, old policies and target FPS stay archived");
+        Check(svc.Save(d,apply).Status=="Saved","apply sparse custom");
+        var last=NnmConfigService.Obj(d.Profile["last_applied"]);
+        Check(hardwareKeys.All(last.ContainsKey)&&last.ContainsKey(native),"last_applied stores the complete live projection for startup comparison");
+        var after=NnmConfigService.Obj(NnmConfigService.Obj(d.Profile["slots"])["custom_slot_1"]);
+        var stored=NnmConfigService.Obj(after["snapshot"]);
+        Check(Convert.ToDouble(stored["NRAdaptiveTargetFPS"])==59.94,"archive a fractional target FPS without applying it");
+        Check(stored.Count==sparse.Count&&stored.ContainsKey(old)&&!stored.ContainsKey(sr)&&!stored.ContainsKey(input),"applying Custom cannot expand sparse data");
+        svc.ExportPreset(d,file,"full",null,"custom_slot_1");
+        var shared=NnmConfigService.Obj(json.DeserializeObject(File.ReadAllText(file)));
+        var metadata=NnmConfigService.Obj(shared["metadata"]);
+        var fields=NnmConfigService.Obj(shared["settings"]);
+        Check((string)metadata["created_with"]=="nr-nexus-slot/5"&&(string)shared["scope"]=="full"&&fields.Count==sparse.Count,"dedicated Slot export is a sparse Full file");
+        fields[estimation]=true;fields["NRHdrBackend"]=1;fields["NRPasses"]=1;fields["NRPass4Intensity"]=0.375;
+        fields[input]=0;fields["NRDLSSMFGMultiplier"]=2;fields["NRDLSSSRRatioNativeAA"]=7500;
+        File.WriteAllText(file,json.Serialize(shared));
+        var preview=svc.ImportPreset(d,file);
+        Check(!preview.ContainsKey(sr)&&!preview.ContainsKey(mode)&&!preview.ContainsKey(old)&&!preview.ContainsKey("NRPresentGuides")
+            &&!preview.ContainsKey("NRAdaptiveTargetFPS")&&!preview.ContainsKey("NRAmdFlowRefinement")&&!preview.ContainsKey("NRHdrBackend")
+            &&!preview.ContainsKey("NRDLSSMFGDynamic")&&preview[input]=="0"&&preview["NRDLSSMFGMultiplier"]=="2"&&preview["NRPass4Intensity"]=="0.375","marked Slot previews only supplied managed values without Full migration");
+        var gameBefore=File.ReadAllText(ini);
+        Check(svc.ImportCustomSlot(d,file,"custom_slot_2","Shared").Status=="Saved"&&File.ReadAllText(ini)==gameBefore,"assign without applying the slot to game settings");
+        svc.ExportPreset(d,file,"full",null,"custom_slot_2");
+        var copy=NnmConfigService.Obj(NnmConfigService.Obj(json.DeserializeObject(File.ReadAllText(file)))["settings"]);
+        Check(copy.Count==preview.Count+3&&copy.ContainsKey(old)&&copy.ContainsKey("NRAdaptiveTargetFPS")&&copy.ContainsKey("NRPresentGuides")
+            &&!copy.ContainsKey("NRHdrBackend")&&!copy.ContainsKey(estimation)&&!copy.ContainsKey(sr)&&copy.ContainsKey("NRPass4Intensity"),"Slot round trip preserves archives and inactive layers only");
+        svc.ExportPreset(d,file,"quality-multipass",null,"custom_slot_2");
+        var narrow=NnmConfigService.Obj(json.DeserializeObject(File.ReadAllText(file)));
+        var picture=NnmConfigService.Obj(narrow["settings"]);
+        Check((string)NnmConfigService.Get(NnmConfigService.Obj(narrow["metadata"]),"created_with")==version&&picture.Count==2&&picture.ContainsKey("NRPasses")&&picture.ContainsKey("NRIntensity"),"narrow slot export omits disabled layers and the creator marker");
+        shared["settings"]=new Dictionary<string,object>{{input,4},{"NRPresentGuides",0}};
+        File.WriteAllText(file,json.Serialize(shared));
+        Check(svc.ImportCustomSlot(d,file,"custom_slot_2","Updated").Status=="Saved","merge a sparse profile into a populated slot");
+        svc.ExportPreset(d,file,"full",null,"custom_slot_2");
+        var merged=NnmConfigService.Obj(NnmConfigService.Obj(json.DeserializeObject(File.ReadAllText(file)))["settings"]);
+        Check((int)merged[input]==4&&(int)merged["NRPresentGuides"]==0&&merged.ContainsKey(old)&&merged.ContainsKey("NRIntensity")&&!merged.ContainsKey(sr),"explicit zero replaces, omitted fields retain their Slot values");
+        shared["settings"]=fields;
+        Action<string,string> reject=(created,scopeName)=>{
+            metadata["created_with"]=created;shared["scope"]=scopeName;File.WriteAllText(file,json.Serialize(shared));
+            bool rejected=false;try{svc.ImportPreset(d,file);}catch(InvalidDataException){rejected=true;}
+            Check(rejected,"reject malformed slot "+created+" "+scopeName);
+        };
+        reject("nr-nexus-slot/6","full");reject("nr-nexus-slot/5","quality");reject("nr-nexus-slot/5","slot");
+        fields["NRPresentGuides"]=3;reject("nr-nexus-slot/5","full");
+        fields["NRPresentGuides"]=0;fields[old]=2;reject("nr-nexus-slot/5","full");
+        fields[old]=1;fields["NRMotionEstimator"]=9;reject("nr-nexus-slot/5","full");
+        fields["NRMotionEstimator"]=1;fields.Remove("NRDLSSSRRatioNativeAA");metadata["created_with"]="legacy";shared["scope"]="full";
+        File.WriteAllText(file,json.Serialize(shared));
+        Check(svc.ImportPreset(d,file)[mode]=="6","unmarked Full still migrates legacy DLAA");
+        svc.ExportPreset(d,file,"full");
+        Check((string)NnmConfigService.Get(NnmConfigService.Obj(NnmConfigService.Obj(json.DeserializeObject(File.ReadAllText(file)))["metadata"]),"created_with")==version,"ordinary game backups never inherit the Slot marker");
+        return;
+    }
     Check(!svc.ResetValues(d,"quality").Keys.Any(k=>d.Fields.Any(f=>f.Key==k&&f.SlotArchive)),"quality reset leaves motion settings alone");
     Check(svc.SaveCustomSlot(d,"custom_slot_1","Scene").Status=="Saved","create isolated scene fixture");
     Func<IDictionary<string,object>> snapshot=()=>NnmConfigService.Obj(NnmConfigService.Obj(NnmConfigService.Obj(d.Profile["slots"])["custom_slot_1"])["snapshot"]);

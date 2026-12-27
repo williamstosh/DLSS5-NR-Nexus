@@ -114,6 +114,7 @@ def resolve(s,maps,file="dlssnr.hpp",seen=()):
             return calculate(ast.parse(expression,mode="eval").body)
         except (ValueError,SyntaxError,TypeError,ZeroDivisionError):return None
     name=s
+    if s=="sr::RECOMMENDED_PRESET":file="sr/policy.hpp"; name="RECOMMENDED_PRESET"
     if s.startswith("defaults::kLook."):file="look_stage.hpp"; name=s[len("defaults::"):]
     if s.startswith("look::kAccumulationKeys["):file="look_accumulation_config.hpp"; name=s[len("look::"):]
     for prefix,path in sorted(PREFIXES.items(),key=lambda p:-len(p[0])):
@@ -170,6 +171,10 @@ def export(ref,version):
     # set of numbers. Conditional statements currently only vary by slot index.
     template=cleaned(texts["profile_templates.hpp"])
     b=re.search(r'inline Json Template\([\s\S]*?auto settings = registered_defaults;(.*?)return settings;',template,re.S)
+    template_version=resolve("TEMPLATE_VERSION",maps,"profile_templates.hpp")
+    single=template_version==5
+    if "MANAGED_PIPELINE_KEYS" in template and not single:raise ValueError("Missing or unsupported profile version")
+    if single and not b:raise ValueError("Missing v5 recipe")
     presets={}
     if b:
         def expr_value(expr,i):
@@ -181,6 +186,8 @@ def export(ref,version):
         for i,name in enumerate(("official_lite","official_balanced","official_max")):
             body=b[1]
             if i!=2:body=re.sub(r'if\s*\(index\s*==\s*2\)\s*\{[^{}]*\}',"",body)
+            if single:
+                body=re.sub(r'if\s*\(index\s*==\s*(\d+)\)\s*\{([^{}]*)\}',lambda m:m[2] if int(m[1])==i else "",body)
             vals={}
             for m in re.finditer(r'settings\["([\w]+)"\]\s*=\s*([^;]+);',body):
                 v=expr_value(m[2],i)
@@ -227,7 +234,50 @@ def export(ref,version):
         if not shared:raise ValueError("Missing Slot motion archive declaration")
         for key in re.findall(r'"(\w+)"',shared[1]):
             if fields[key]["scope"]!="compatibility":raise ValueError("Unexpected motion scope: "+key)
-            fields[key]["slotArchive"]=True
+            if single:fields[key].update(slotManaged=True,sharedMotion=True)
+            else:fields[key]["slotArchive"]=True
+    if single:
+        pipeline=re.search(r'\bMANAGED_PIPELINE_KEYS\s*\[\]\s*=\s*\{([^}]+)\}',template)
+        fg=re.search(r'\bOFFICIAL_FG_FIELDS\s*\[\]\s*=?\s*\{(.*?)\};',cleaned(texts["pipeline_preset.hpp"]),re.S)
+        marker=re.search(r'\bSLOT_CREATOR\s*\[\]\s*=\s*"([^"]+)"',cleaned(read("preset_store.hpp",ref)))
+        if not marker or marker[1]!="nr-nexus-slot/5":raise ValueError("Missing v5 Slot creator")
+        recommended=resolve("sr::RECOMMENDED_PRESET",maps)
+        if not unified or not pipeline or not fg or recommended!=100 or fields["NRDLSSSRPreset"]["max"]!=recommended:
+            raise ValueError("Incomplete v5 profile contract")
+        modes=re.search(r'\bRECOMMENDED_SR_MODES\s*=?\s*\{([^}]+)\}',template)
+        hints=[] if not modes else [literals(item.strip()) for item in modes[1].split(",") if item.strip()]
+        if len(hints)!=len(presets) or any(type(i)!=int or not 1<=i<=7 for i in hints):
+            raise ValueError("Missing v5 SR size recommendations")
+        def rate_keys(name):
+            declaration=re.search(r'\b'+name+r'\s*\{([^}]+)\}',cleaned(texts["fg_route_config.hpp"]))
+            keys=re.findall(r'"(\w+)"',declaration[1]) if declaration else []
+            if not keys:raise ValueError("Missing FG rate keys: "+name)
+            return keys
+        profile_data=dict(singleProfiles=True,slotCreator=marker[1],recommendedModes=dict(zip(presets,hints)),
+                          mfgRateKeys=rate_keys("rate_keys"),localRateKeys=rate_keys("local_rates"))
+        choices["NRDLSSSRPreset"][recommended]="Recommended"
+        for key in re.findall(r'"(\w+)"',pipeline[1]):
+            fields[key]["slotManaged"]=True
+        metadata=re.search(r'\bSLOT_METADATA_KEYS\s*\[\]\s*=\s*\{([^}]+)\}',template)
+        if not metadata:raise ValueError("Missing v5 archive keys")
+        archive=set(re.findall(r'"(\w+)"',metadata[1]))
+        for f in result:
+            if f["key"] in archive and f["key"]!="NRPresentGuides":f["slotArchive"]=True
+            if f["scope"] in ("quality","multipass") and f["key"] not in archive:
+                f["slotManaged"]=True
+        rows=re.findall(r'\{\s*"(\w+)"\s*,\s*(\d+)u?\s*,\s*(\d+)u?\s*,\s*(\d+)u?\s*\}',fg[1])
+        if len(rows)!=5 or len(rows)!=fg[1].count("{"):raise ValueError("Incomplete v5 FG recipe")
+        for key,*values in rows:
+            for recipe,value in zip(presets.values(),values):
+                recipe[key]=int(value)
+        for key in set(re.findall(r'"(\w+)"',pipeline[1])):
+            if fields[key]["group"]=="Frame generation" and key not in presets["official_balanced"]:
+                fields[key]["inheritMissing"]=True
+        for recipe in presets.values():
+            if not all(fields[k].get("slotManaged") for k in recipe) or not {"NeuralUplift","NRSceneFeed","NRUnifiedDLSSSR","NRDLSSSRPreset","NRIndependentFG","NRFrameGenerationInput"}<=recipe.keys():
+                raise ValueError("Unsupported or incomplete v5 preset")
+        if any(f.get("slotManaged") and f["default"] is None for f in result):
+            raise ValueError("Unresolved profile default: "+", ".join(f["key"] for f in result if f.get("slotManaged") and f["default"] is None))
     for f in result:
         # The current contract retains the archived integer without exposing
         # an editor or inventing zero when the INI omits it. Historical
@@ -246,7 +296,7 @@ def export(ref,version):
             arrays=re.findall(r'kVfg(?:Medium|High)FlowSizes\{([^}]+)\}',texts["ui/independent_fg_panel.hpp"])
             f["allowed"]=sorted({int(x) for a in arrays for x in a.split(',') if x.strip().isdigit()})
         elif validation=="NRDLSSSRPreset":
-            f["allowed"]=[0,10,11,12,13]  # sr/policy.hpp::ValidPreset
+            f["allowed"]=[0,10,11,12,13]+([recommended] if single else [])  # sr/policy.hpp::ValidPreset
         elif validation.startswith("NRDLSSSRRatio") or validation=="NRDLSSSRGlobalRatio":
             f["minNonzero"]=3333  # sr/render_size.hpp::ValidRenderRatio
         elif validation=="NRNvofOutputGrid":f["allowed"]=[1,2,4]
@@ -254,7 +304,7 @@ def export(ref,version):
         elif validation=="NRDLSSMFGDynamicMaximum":f["minNonzero"]=2
         elif validation in ("NRDLSSMFGDynamicTarget","NRStreamlineLimitFps"):f["minNonzero"]=20
         elif validation in ("NRAmdAnalysisWidth","NRNvofAnalysisWidth"):f["minNonzero"]=64
-    pipeline_request=bool(texts["nnm_pipeline_request.hpp"] and "ConsumeNnmPipelineRequest(runtime)" in texts["dlssnr.hpp"])
+    pipeline_request=not single and bool(texts["nnm_pipeline_request.hpp"] and "ConsumeNnmPipelineRequest(runtime)" in texts["dlssnr.hpp"])
     sources={}
     if pipeline_request:
         result.append(dict(key="NNMPipelinePresetRequest",label="Pipeline preset request",group="Pipeline",scope="internal",stage=0,kind="string",default=None,min=None,max=None,owner="runtime"))
@@ -265,7 +315,7 @@ def export(ref,version):
                 if v is not None and (not unified or m[1] in fields and fields[m[1]]["scope"]!="internal"):
                     sources[m[1]]=v
     source_commit=subprocess.check_output(["git","-C",str(ROOT),"rev-parse",ref or "HEAD"],text=True).strip()
-    return dict(format="nr-nexus-config-contract",schema=1,version=version,source=ref or "working-tree",sourceCommit=source_commit,configVersion=resolve("kConfigVersion",maps),templateVersion=resolve("TEMPLATE_VERSION",maps,"profile_templates.hpp"),fields=result,presets=presets,pipelineRequest=pipeline_request,automaticSources=sources,issues=issues)
+    return dict(format="nr-nexus-config-contract",schema=1,version=version,source=ref or "working-tree",sourceCommit=source_commit,configVersion=resolve("kConfigVersion",maps),templateVersion=template_version,**(profile_data if single else {}),fields=result,presets=presets,pipelineRequest=pipeline_request,automaticSources=sources,issues=issues)
 def make_cs(docs):
     import base64
     out=["// SPDX-License-Identifier: MIT","// Generated by tools/export-installer-config.py; do not hand edit.","using System;","using System.Text;","namespace NexusSetup { internal static class NnmGeneratedContract {"," internal static string Get(string version) { switch(version) {"]

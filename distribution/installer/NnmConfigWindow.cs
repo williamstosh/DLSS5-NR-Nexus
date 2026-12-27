@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
@@ -72,10 +73,18 @@ namespace NexusSetup
             root.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});root.RowDefinitions.Add(new RowDefinition());root.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});dlg.Content=root;
             var top=Stack();var status=Label(doc.Version+" · "+(doc.IsDraft?"Pending":doc.Reason??T("Ready"))+" "+(doc.PipelineStatus??""),13,Muted);
             top.Children.Add(status);if(doc.RecoveryRequired){top.Children.Add(Btn("Recover","RecoverGameConfig",async()=>{var result=await Task.Run(()=>config.RecoverConfiguration(doc));status.Text=result.Status+" · "+result.Reason;if(result.Status=="Saved"||result.Status=="Ready")dlg.Close();},true));}if(doc.Running)top.Children.Add(Label(T("Game settings are saved for the next launch."),14,Muted));
+            Func<NnmConfigPreset,string> srHint=p=>{
+                if(String.IsNullOrEmpty(p.RecommendedMode))return "";
+                var mode=doc.Fields.Single(f=>f.Key=="NRDLSSSRMode");
+                return "DLSS SR · "+T("Recommended")+" · "+T(mode.Choices[p.RecommendedMode]);
+            };
             var presets=new WrapPanel();
             foreach(var p in doc.Presets){
-                var item=p;var button=Btn(item.Label,"Preset_"+item.Id,()=>{});button.IsEnabled=item.Available;presets.Children.Add(button);
+                var item=p;var button=Btn(item.Label,"Preset_"+item.Id,()=>{});button.IsEnabled=item.Available;
+                if(item.RecommendedMode!=null)button.ToolTip=srHint(item);
+                presets.Children.Add(button);
             }
+            if(doc.SingleProfiles)top.Children.Add(Label(T("The game applies supported requests at launch."),13,Muted));
             top.Children.Add(presets);Row(root,top,0);
             var groups=Stack();var scroll=new ScrollViewer{Content=groups,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};Row(root,scroll,1);
             var changes=new Dictionary<string,string>(StringComparer.Ordinal);
@@ -86,10 +95,32 @@ namespace NexusSetup
                 foreach(var kv in values){var f=doc.Fields.FirstOrDefault(x=>x.Key==kv.Key);if(f!=null){update(f,kv.Value);Action<string> set;if(editors.TryGetValue(kv.Key,out set))set(kv.Value);}}
                 status.Text=T("Preview")+" · "+changes.Count;
             };
+            var previewBaseline=new Dictionary<string,string>();
+            var previewValues=new Dictionary<string,string>();
+            Action<string> previewProfile=id=>{
+                var values=config.PresetValues(doc,id);
+                if(!doc.SingleProfiles){preview(values);return;}
+                foreach(var prior in previewValues){
+                    string current;
+                    if(!changes.TryGetValue(prior.Key,out current)||current!=prior.Value)continue;
+                    var original=previewBaseline[prior.Key];
+                    if(original==null)changes.Remove(prior.Key);else changes[prior.Key]=original;
+                    Action<string> set;
+                    if(editors.TryGetValue(prior.Key,out set))set(original??doc.Fields.Single(f=>f.Key==prior.Key).Value);
+                }
+                previewBaseline.Clear();previewValues.Clear();
+                foreach(var pair in values){
+                    previewBaseline[pair.Key]=changes.ContainsKey(pair.Key)?changes[pair.Key]:null;
+                    changes[pair.Key]=previewValues[pair.Key]=pair.Value;
+                    Action<string> set;if(editors.TryGetValue(pair.Key,out set))set(pair.Value);
+                }
+                var hint=srHint(doc.Presets.Single(p=>p.Id==id));
+                status.Text=T("Preview")+" · "+changes.Count+(hint.Length>0?"   "+hint:"");
+            };
             int presetIndex=0;
             foreach(var p in doc.Presets){
                 var item=p;var button=(Button)presets.Children[presetIndex++];
-                button.Click+=(s,e)=>{try{preview(config.PresetValues(doc,item.Id));}catch(Exception ex){status.Text=ex.Message;}};
+                button.Click+=(s,e)=>{try{previewProfile(item.Id);}catch(Exception ex){status.Text=ex.Message;}};
             }
             var slotBar=new WrapPanel();
             var slotChoice=Combo(new[]{T("Custom")+" 1",T("Custom")+" 2",T("Custom")+" 3"},"CustomSlotChoice");
@@ -105,7 +136,7 @@ namespace NexusSetup
                 var current=doc.Presets.FirstOrDefault(x=>x.Id==id);
                 if(!rename&&current!=null&&current.Available&&MessageBox.Show(dlg,T("Overwrite custom slot?"),T("Confirm"),MessageBoxButton.OKCancel,MessageBoxImage.Question)!=MessageBoxResult.OK)return;
                 try{
-                    var qualityKeys=new HashSet<string>(doc.Fields.Where(x=>NnmConfigService.PictureField(x)||(!doc.UnifiedScene&&x.Key=="NRPresentGuides")).Select(x=>x.Key),StringComparer.Ordinal); var edited=changes.Where(x=>qualityKeys.Contains(x.Key)).ToDictionary(x=>x.Key,x=>x.Value,StringComparer.Ordinal);
+                    var qualityKeys=new HashSet<string>(doc.Fields.Where(x=>doc.SingleProfiles?x.SlotManaged:NnmConfigService.PictureField(x)||(!doc.UnifiedScene&&x.Key=="NRPresentGuides")).Select(x=>x.Key),StringComparer.Ordinal); var edited=changes.Where(x=>qualityKeys.Contains(x.Key)).ToDictionary(x=>x.Key,x=>x.Value,StringComparer.Ordinal);
                     var result=await Task.Run(()=>rename?config.RenameCustomSlot(doc,id,name):config.SaveCustomSlot(doc,id,name,edited));
                     if(result.Status=="Conflict"&&!rename&&MessageBox.Show(dlg,result.Reason,T("Confirm"),MessageBoxButton.OKCancel,MessageBoxImage.Question)==MessageBoxResult.OK)
                         result=await Task.Run(()=>config.SaveCustomSlot(doc,id,name,edited,true));
@@ -119,12 +150,44 @@ namespace NexusSetup
             };
             var storeSlot=Btn("Save custom slot","SaveCustomSlot",async()=>await saveSlot(false));storeSlot.IsEnabled=slotChoice.IsEnabled;slotBar.Children.Add(storeSlot);
             var renameSlot=Btn("Rename","RenameCustomSlot",async()=>await saveSlot(true));renameSlot.IsEnabled=slotChoice.IsEnabled;slotBar.Children.Add(renameSlot);
+            if(doc.SingleProfiles){
+                var importSlot=Btn("Import custom slot","ImportCustomSlot",async()=>{
+                    var file=new Microsoft.Win32.OpenFileDialog{Filter="NR Nexus (*.nrnexus.json)|*.nrnexus.json"};
+                    if(file.ShowDialog(dlg)!=true)return;
+                    var id=slotId();var name=slotName.Text;
+                    if(doc.Presets.Any(p=>p.Id==id&&p.Available)&&MessageBox.Show(dlg,T("Overwrite custom slot?"),T("Confirm"),MessageBoxButton.OKCancel,MessageBoxImage.Question)!=MessageBoxResult.OK)return;
+                    if(String.IsNullOrWhiteSpace(name))name=Path.GetFileNameWithoutExtension(file.FileName);
+                    var path=file.FileName;
+                    try{
+                        var result=await Task.Run(()=>config.ImportCustomSlot(doc,path,id,name));
+                        status.Text=T(result.Status)+" · "+result.Reason;
+                        if(result.Status=="Saved"){
+                            var item=doc.Presets.Single(p=>p.Id==id);
+                            item.Label=name;item.Available=true;
+                            var button=(Button)presets.Children[doc.Presets.IndexOf(item)];
+                            button.Content=name;button.IsEnabled=true;refreshSlot();
+                        }
+                    }catch(Exception ex){status.Text=ex.Message;}
+                });
+                importSlot.IsEnabled=slotChoice.IsEnabled;slotBar.Children.Add(importSlot);
+                var exportSlot=Btn("Export custom slot","ExportCustomSlot",()=>{
+                    var file=new Microsoft.Win32.SaveFileDialog{Filter="NR Nexus (*.nrnexus.json)|*.nrnexus.json",AddExtension=true,DefaultExt=".nrnexus.json"};
+                    if(file.ShowDialog(dlg)==true)try{config.ExportPreset(doc,file.FileName,"full",null,slotId());status.Text=T("Export");}catch(Exception ex){status.Text=ex.Message;}
+                });
+                exportSlot.IsEnabled=slotChoice.IsEnabled;slotBar.Children.Add(exportSlot);
+            }
             top.Children.Add(slotBar);
-            foreach(var group in doc.Fields.Where(f=>f.Scope!="internal").GroupBy(f=>f.Group??T("Advanced"))){
+            Func<NnmConfigField,bool> separateSizeField=f=>f.Key=="NRDLSSSRQuality"||f.Key=="NRDLSSSRGlobalRatio"||
+                f.Key=="NRDLSSSRUnifiedRatio"||f.Key.StartsWith("NRDLSSSRRatio",StringComparison.Ordinal);
+            foreach(var group in doc.Fields.Where(f=>f.Scope!="internal"&&(!doc.SingleProfiles||!separateSizeField(f))).GroupBy(f=>f.Group??T("Advanced"))){
                 var children=Stack();var expander=new Expander{Header=T(group.Key),Content=children,Foreground=Text,Margin=new Thickness(0,5,0,5)};
                 bool built=false;expander.Expanded+=(s,e)=>{
                     if(built)return;built=true;
                     foreach(var f in group){
+                        if(doc.SingleProfiles&&f.Key=="NRDLSSSRMode"){
+                            children.Children.Add(RenderSizeEditor(doc,f,changes,editors,update));
+                            continue;
+                        }
                         var field=f;var row=new Grid{Margin=new Thickness(5,3,5,3)};
                         row.ColumnDefinitions.Add(new ColumnDefinition());row.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(230)});
                         var label=Label(T(f.Label??f.Key),14);label.ToolTip=f.Owner+" · "+f.Key+" · "+f.Availability;Col(row,label,0);
@@ -160,7 +223,7 @@ namespace NexusSetup
                         if(MessageBox.Show(dlg,detail,T("Confirm"),MessageBoxButton.OKCancel,MessageBoxImage.Question)==MessageBoxResult.OK)
                             saved=await Task.Run(()=>config.Save(doc,changes,true));
                     }
-                    if(saved.Status=="Saved"||saved.Status=="Pending"){changes.Clear();status.Text=saved.Status+" · "+T("Game settings are saved for the next launch.");}
+                    if(saved.Status=="Saved"||saved.Status=="Pending"){changes.Clear();previewBaseline.Clear();previewValues.Clear();status.Text=saved.Status+" · "+T("Game settings are saved for the next launch.");}
                     else status.Text=saved.Reason;
                 }catch(Exception ex){status.Text=ex.Message;}
             },true));
@@ -168,6 +231,62 @@ namespace NexusSetup
             bar.Children.Add(Btn("Import","ImportGamePreset",()=>{var file=new Microsoft.Win32.OpenFileDialog{Filter="NR Nexus (*.nrnexus.json)|*.nrnexus.json"};if(file.ShowDialog(dlg)==true)try{preview(config.ImportPreset(doc,file.FileName));}catch(Exception ex){status.Text=ex.Message;}}));
             bar.Children.Add(Btn("Export","ExportGamePreset",()=>{var file=new Microsoft.Win32.SaveFileDialog{Filter="NR Nexus (*.nrnexus.json)|*.nrnexus.json",AddExtension=true,DefaultExt=".nrnexus.json"};if(file.ShowDialog(dlg)==true)try{var oldValues=new Dictionary<NnmConfigField,string>();foreach(var field in doc.Fields.Where(x=>changes.ContainsKey(x.Key))){oldValues[field]=field.Value;field.Value=changes[field.Key];}try{config.ExportPreset(doc,file.FileName,scope(),changes);status.Text=T("Export");}finally{foreach(var item in oldValues)item.Key.Value=item.Value;}}catch(Exception ex){status.Text=ex.Message;}}));
             bar.Children.Add(Btn("Cancel","CloseGameSettings",()=>dlg.Close()));Row(root,bar,2);dlg.ShowDialog();
+        }
+        FrameworkElement RenderSizeEditor(NnmConfigDocument doc,NnmConfigField mode,Dictionary<string,string> changes,
+            Dictionary<string,Action<string>> editors,Action<NnmConfigField,string> update)
+        {
+            var unified=doc.Fields.Single(f=>f.Key=="NRDLSSSRUnifiedRatio");
+            var ratio=doc.Fields.Single(f=>f.Key=="NRDLSSSRGlobalRatio");
+            Func<NnmConfigField,string> read=f=>changes.ContainsKey(f.Key)?changes[f.Key]:f.Value;
+            var row=new Grid{Margin=new Thickness(5,3,5,3)};
+            row.ColumnDefinitions.Add(new ColumnDefinition());
+            row.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(230)});
+            Col(row,Label(T("DLSS SR render size"),14),0);
+            var group=Stack();Col(row,group,1);
+            var choices=mode.Choices.Select(x=>new ConfigChoice(x.Key,T(x.Key=="0"?"Follows the game":x.Value))).ToList();
+            choices.Add(new ConfigChoice("percent",T("Custom ratio (%)")));
+            var combo=new ComboBox{DisplayMemberPath="Value",SelectedValuePath="Key",Margin=new Thickness(2),MinHeight=30};
+            StyleConfigCombo(combo);AutomationName(combo,mode.Key);group.Children.Add(combo);
+            var input=new TextBox{Margin=new Thickness(2),MinHeight=28,Background=Surface,Foreground=Text,CaretBrush=Text,
+                BorderBrush=BorderBrushColor,Padding=new Thickness(6,3,6,3),ToolTip="33.33 – 100 %"};
+            AutomationName(input,ratio.Key);group.Children.Add(input);
+            var culture=CultureInfo.CurrentCulture;
+            bool refreshing=false;
+            Action refresh=()=>{
+                refreshing=true;
+                try{
+                    var list=choices.ToList();
+                    var choice=NnmConfigService.SrSizeChoice(doc,read);
+                    if(choice=="inherited")list.Add(new ConfigChoice("inherited",T("Saved per-mode ratios")));
+                    combo.ItemsSource=list;
+                    combo.SelectedValue=choice;
+                    input.Visibility=Equals(combo.SelectedValue,"percent")?Visibility.Visible:Visibility.Collapsed;
+                    decimal raw;
+                    input.Text=Decimal.TryParse(read(ratio),NumberStyles.None,CultureInfo.InvariantCulture,out raw)&&raw>0?(raw/100m).ToString(culture):"";
+                }finally{refreshing=false;}
+            };
+            combo.IsEnabled=new[]{mode,unified,ratio}.All(f=>f.Availability=="Available");
+            input.IsEnabled=combo.IsEnabled;
+            combo.SelectionChanged+=(s,e)=>{
+                if(refreshing||combo.SelectedValue==null)return;
+                var key=(string)combo.SelectedValue;
+                if(key=="inherited")return;
+                update(mode,key=="percent"?"0":key);update(unified,"1");
+                update(ratio,key=="percent"?(read(ratio)=="0"?"":read(ratio)):"0");
+                refresh();
+                if(key=="percent"){input.Focus();input.SelectAll();}
+            };
+            input.TextChanged+=(s,e)=>{
+                if(refreshing)return;
+                decimal percent;
+                bool valid=Decimal.TryParse(input.Text,NumberStyles.AllowDecimalPoint,culture,out percent)&&percent>=33.33m&&percent<=100m&&percent*100m==Decimal.Truncate(percent*100m);
+                if(valid){update(mode,"0");update(unified,"1");}
+                update(ratio,valid?(percent*100m).ToString("0",CultureInfo.InvariantCulture):"");
+            };
+            foreach(var field in doc.Fields.Where(f=>f==mode||f==unified||f==ratio||f.Key.StartsWith("NRDLSSSRRatio",StringComparison.Ordinal)))
+                editors[field.Key]=value=>refresh();
+            refresh();
+            return row;
         }
         static void AutomationName(FrameworkElement control,string name){System.Windows.Automation.AutomationProperties.SetName(control,name);System.Windows.Automation.AutomationProperties.SetAutomationId(control,name);}
     }
