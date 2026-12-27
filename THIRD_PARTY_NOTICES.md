@@ -684,3 +684,8 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## NR Nexus Manager
+- The portable WPF Manager uses the Windows .NET Framework; it does not redistribute the Framework. It can retrieve the pinned original [PowerShell 7.6.11 x64 zip](https://github.com/PowerShell/PowerShell/releases/tag/v7.6.11), under its included MIT license and third-party notices, and keeps the unmodified runtime in its private cache. It does not install PowerShell system-wide.
+- Official Full Add-on ReShade Setup and any needed legacy compatibility libraries are acquired separately at install time, with their original vendor identity and notices; the Manager EXE embeds the Nexus installation engine and compatibility facts, not these third-party vendor binaries or their models.
+- Optional live RHI manifest metadata is read from its official [GPL-3.0 source](https://github.com/RankFTW/RHI/blob/main/LICENSE). No RHI implementation or cached database snapshot is included in the Manager distribution. Store artwork is not bundled. See [Manager documentation](distribution/installer/README.md).
