@@ -1584,7 +1584,7 @@ inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr) {
       const auto label = SlotLabel(i, available < font * 35.f);
       ImGui::BeginDisabled(blocked[i]);
       if (ui::ProfileSlotButton(ui::Tr(labels[i]), label.c_str(),
-                                ImVec2(width, 0.f), active == i)) {
+                                ImVec2(width, 0.f), active == i, true)) {
         selected = i;
       }
       ImGui::EndDisabled();

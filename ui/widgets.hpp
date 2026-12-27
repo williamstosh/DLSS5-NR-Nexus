@@ -135,13 +135,17 @@ inline std::string Ellipsize(const char* text, float width) {
   return shown + "...";
 }
 
-inline bool ProfileSlotButton(const char* id, const char* label, ImVec2 size, bool selected) {
+inline bool ProfileSlotButton(const char* id, const char* label, ImVec2 size, bool selected, bool official = false) {
   StyleScope style;
+  if (official) {
+    size.y = (std::max)(size.y, ImGui::GetFrameHeight() * 1.35f);
+  }
   if (selected) {
-    style.Color(ImGuiCol_Button, CurrentTheme().accent)
-        .Color(ImGuiCol_ButtonHovered, CurrentTheme().accent_hover)
-        .Color(ImGuiCol_ButtonActive, CurrentTheme().accent_active)
-        .Color(ImGuiCol_Text, CurrentTheme().on_accent);
+    style.Color(ImGuiCol_Button, CurrentTheme().node_selected)
+        .Color(ImGuiCol_ButtonHovered, CurrentTheme().bg_control_active)
+        .Color(ImGuiCol_ButtonActive, CurrentTheme().node_selected)
+        .Color(ImGuiCol_Border, CurrentTheme().accent)
+        .Var(ImGuiStyleVar_FrameBorderSize, 1.f);
   }
   bool pressed;
   {
@@ -158,6 +162,11 @@ inline bool ProfileSlotButton(const char* id, const char* label, ImVec2 size, bo
   draw->AddText(ImVec2(begin.x + (end.x - begin.x - text.x) * 0.5f,
                        begin.y + (end.y - begin.y - text.y) * 0.5f),
                 ImGui::GetColorU32(ImGuiCol_Text), shown.c_str());
+  if (selected) {
+    const float inset = ImGui::GetStyle().FramePadding.x;
+    draw->AddLine(ImVec2(begin.x + inset, end.y - 2.f), ImVec2(end.x - inset, end.y - 2.f),
+                  ToU32(CurrentTheme().accent), 2.f);
+  }
   draw->PopClipRect();
   return pressed;
 }

@@ -294,13 +294,13 @@ int main() {
             ImGui::BeginDisabled(state == 5);
             auto* draw = ImGui::GetWindowDrawList();
             const int first_vertex = draw->VtxBuffer.Size;
-            ui::ProfileSlotButton("##slot", "Slot", ImVec2(180.f, 0.f), selected);
+            ui::ProfileSlotButton("##slot", "Slot", ImVec2(180.f, 0.f), selected, true);
             const auto center = ImVec2((ImGui::GetItemRectMin().x + ImGui::GetItemRectMax().x) * 0.5f,
                                         (ImGui::GetItemRectMin().y + ImGui::GetItemRectMax().y) * 0.5f);
             const bool hovered = ImGui::IsItemHovered();
             const bool held = ImGui::IsItemActive() && hovered;
-            const ImU32 text = ImGui::GetColorU32(selected ? palette.on_accent : palette.text_primary);
-            const ImVec4 background = (selected ? (held ? palette.accent_active : hovered ? palette.accent_hover : palette.accent)
+            const ImU32 text = ImGui::GetColorU32(palette.text_primary);
+            const ImVec4 background = (selected ? (hovered && !held ? palette.bg_control_active : palette.node_selected)
                                                 : (held ? palette.bg_control_active : hovered ? palette.bg_control_hover : palette.bg_control));
             bool has_text = false, has_background = false;
             for (int vertex = first_vertex; vertex < draw->VtxBuffer.Size; ++vertex) {
@@ -314,6 +314,11 @@ int main() {
               if (state == 1 || state == 2 || state == 3) check(hovered, "slot hover test reaches the real button");
               if (state == 2) check(held, "slot active test holds the real button");
               if (state == 4) check(ImGui::IsItemFocused(), "slot accepts keyboard focus");
+              const float official_height = ImGui::GetItemRectSize().y;
+              ui::ProfileSlotButton("##custom", "Custom", ImVec2(180.f, 0.f), false);
+              check(official_height >= ImGui::GetItemRectSize().y * 1.30f,
+                    "official presets have a larger real hit region than custom slots");
+
             }
             ImGui::EndDisabled();
             if (state == 1 || state == 2 || state == 3) io.AddMousePosEvent(center.x, center.y);
