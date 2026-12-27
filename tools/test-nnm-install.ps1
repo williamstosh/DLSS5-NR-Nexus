@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$OfflineAssets,
  [string]$OutputDirectory="tmp/nnm/install/$([guid]::NewGuid().ToString('N'))",
- [switch]$PrivateRuntimeOnly)
+ [switch]$PrivateRuntimeOnly,[switch]$AmbiguousOnly)
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot '../tests/test-support.ps1')
 $output=Initialize-TestOutput $OutputDirectory
@@ -36,6 +36,7 @@ function New-ManagerImage([string]$Path,[int]$Bits,[string]$Import){
 New-ManagerImage (Join-Path $store 'native/game.exe') 64 d3d11.dll
 New-ManagerImage (Join-Path $store 'bridge/game.exe') 32 ddraw.dll
 New-ManagerImage (Join-Path $store 'native-vulkan/game.exe') 64 vulkan-1.dll
+New-ManagerImage (Join-Path $store 'ambiguous/game.exe') 32 kernel32.dll
 $testFile=Join-Path $repo 'tests/nnm_install_acceptance.cs'
 $csc=Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 $exe=Join-Path $output 'InstallAcceptance.exe'
@@ -43,5 +44,5 @@ $files=@('NnmAssets.cs','NnmInstallService.cs','GameManager.cs','OfficialSetup.c
 $env:TEMP=$output;$env:TMP=$output;$env:TMPDIR=$output
 & $csc /nologo /target:exe /platform:x64 "/out:$exe" /r:System.Web.Extensions.dll /r:System.Net.Http.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Windows.Forms.dll @files $testFile
 if($LASTEXITCODE){throw 'Manager installation test compilation failed.'}
-& $exe $cache $store $engine $inputRoot ([int][bool]$PrivateRuntimeOnly).ToString() 2>&1|Tee-Object -FilePath (Join-Path $output 'result.log')
+& $exe $cache $store $engine $inputRoot ([int][bool]$PrivateRuntimeOnly).ToString() ([int][bool]$AmbiguousOnly).ToString() 2>&1|Tee-Object -FilePath (Join-Path $output 'result.log')
 if($LASTEXITCODE){throw 'Manager installation acceptance failed.'}

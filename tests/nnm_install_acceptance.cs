@@ -69,11 +69,21 @@ namespace NexusSetup {
             var recovered=manager.Execute(pending,"Recover");
             Check(recovered.Success&&recovered.Status=="NotInstalled"&&Equal(before,Snapshot(dir)),"manager recovers all preimage");
         }
+        static void TestAmbiguous(NnmInstallService manager,string[] args) {
+                var ambiguous=Path.Combine(args[1],"ambiguous","game.exe");var ambiguousDir=Path.GetDirectoryName(ambiguous);var ambiguousBefore=Snapshot(ambiguousDir);
+                var noRenderer=manager.Plan(ambiguous,"2.3.0");Check(noRenderer.State=="NeedsChoice","delayed renderer requires explicit selection");
+                var selected=manager.Plan(ambiguous,"2.3.0","D3D11");Check(manager.Execute(selected,"Install").Success,"delayed renderer explicit bridge installation");
+                var existing=manager.Plan(ambiguous,"2.3.0");Check(existing.State=="Installed","owned bridge supplies renderer on another Manager launch");
+                var removed=manager.Execute(existing,"Uninstall");Check(removed.Success&&removed.Status=="NotInstalled"&&removed.Plan.State=="NeedsChoice","uninstall success despite renewed renderer choice");
+                Check(Equal(ambiguousBefore,Snapshot(ambiguousDir)),"delayed import preimage restored");
+        }
         static int Main(string[] args) {
             try {
                 var manager=new NnmInstallService(args[0],args[1],args[2],args[4]=="1",args[3]);
+                if(args.Length>5&&args[5]=="1"){TestAmbiguous(manager,args);Console.WriteLine("PASSED "+tests);return 0;}
                 Test(manager,Path.Combine(args[1],"native","game.exe"),true);
                 Test(manager,Path.Combine(args[1],"bridge","game.exe"),false);
+                TestAmbiguous(manager,args);
                 var privateVulkan=new NnmInstallService(args[0],args[1],args[2],args[4]=="1",args[3],true);
                 Test(privateVulkan,Path.Combine(args[1],"native-vulkan","game.exe"),true,true);
                 if(args[4]=="1")RecoverNative(manager,args);Console.WriteLine("PASSED "+tests);return 0;
