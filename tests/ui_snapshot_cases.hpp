@@ -1691,8 +1691,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       };
       if (target == Page::OVERVIEW) {
         check(find("open_presets").id != 0 && find("##nr_enable").id != 0
-                  && contains(runtime::kSetUnifiedDlssSr) && contains(runtime::kSetIndependentFg),
+                  && contains(runtime::kSetUnifiedDlssSr) && contains(runtime::kSetIndependentFg)
+                  && contains(runtime::kSetSceneFeed) && contains(runtime::kSetHdrBackend),
               "Overview uses real quick actions and one six-slot profile manager");
+        check(shows_temporal_text(NR_NEXUS_ADDON_NAME) && find("status_details").id != 0,
+              "Overview exposes the real brand, three receipt metrics, and runtime monitor entry");
+
       } else if (target == Page::NEURAL_RENDERING) {
         check(std::ranges::any_of(items, [](const auto& entry) {
           return entry.second.label.ends_with("###chain_pass");

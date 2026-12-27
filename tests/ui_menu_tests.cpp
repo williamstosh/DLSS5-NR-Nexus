@@ -2713,7 +2713,10 @@ int main() {
         ui::DrawRuntimeMonitor(*monitor_fixture, &synthetic_monitor_state, nullptr,
             !synthetic_monitor_standalone, synthetic_monitor_independent);
         ImGui::TextWrapped("Synthetic window evidence fixture; no game execution, internal network or GPU performance claim.");
-        runtime::DrawModernLayout(nullptr, renodx::addons::dlss5::ComputeNrVerdict(runtime::CollectFunnelInputs()), monitor_fixture->card);
+        const runtime::MonitorSnapshot overview{
+            .verdict = renodx::addons::dlss5::ComputeNrVerdict(runtime::CollectFunnelInputs()),
+            .card = monitor_fixture->card, .monitor = *monitor_fixture, .summary = fields};
+        runtime::DrawModernLayout(nullptr, overview);
         ImGui::EndChild();
       } else if (diagnostic_case != nullptr) {
         ui::StyleScope theme;

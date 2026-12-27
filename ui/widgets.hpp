@@ -547,7 +547,7 @@ inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
     {
       StyleScope value;
       value.FontSize(value_size).Color(ImGuiCol_Text,
-          readings[index]->empty() ? CurrentTheme().text_secondary : CurrentTheme().MetricValueColor());
+          readings[index]->empty() || *readings[index] == "—" ? CurrentTheme().text_secondary : CurrentTheme().MetricValueColor());
       ImGui::TextUnformatted(readings[index]->empty() ? "—" : readings[index]->c_str());
       end = ImGui::GetCursorPosY();
     }
@@ -1175,11 +1175,156 @@ inline bool SectionHeader(const char* english, const char* hint, const char* res
   return open;
 }
 
+enum class MenuGlyph { OVERVIEW, NEURAL_RENDERING, UPSCALING, FRAME_GENERATION, GENERAL, DIAGNOSTICS, HDR, SCENE };
+
+inline void DrawMenuGlyph(MenuGlyph glyph, ImVec2 origin, float icon_size, ImU32 ink) {
+  auto* draw = ImGui::GetWindowDrawList();
+  const auto point = [&](float px, float py) {
+    return ImVec2(origin.x + px * icon_size, origin.y + py * icon_size);
+  };
+  const float stroke = (std::max)(1.f, icon_size * .085f);
+  const auto line = [&](float ax, float ay, float bx, float by) {
+    draw->AddLine(point(ax, ay), point(bx, by), ink, stroke);
+  };
+  // Draw the compact outline symbols with primitives already exported by
+  // official ReShade; the host's font and locale need no new glyph atlas.
+  switch (glyph) {
+    case MenuGlyph::OVERVIEW:
+      line(.07f, .47f, .5f, .08f); line(.5f, .08f, .93f, .47f);
+      line(.19f, .38f, .19f, .9f); line(.81f, .38f, .81f, .9f);
+      line(.19f, .9f, .42f, .9f); line(.59f, .9f, .81f, .9f);
+      line(.42f, .9f, .42f, .59f); line(.42f, .59f, .59f, .59f); line(.59f, .59f, .59f, .9f);
+      break;
+    case MenuGlyph::NEURAL_RENDERING: {
+      const ImVec2 top[]{point(.5f,.1f), point(.94f,.34f), point(.5f,.58f), point(.06f,.34f)};
+      draw->AddPolyline(top, 4, ink, ImDrawFlags_Closed, stroke);
+      const ImVec2 bottom[]{point(.06f,.57f), point(.5f,.82f), point(.94f,.57f)};
+      draw->AddPolyline(bottom, 3, ink, ImDrawFlags_None, stroke);
+      break;
+    }
+    case MenuGlyph::UPSCALING:
+      line(.85f, .54f, .85f, .88f); line(.85f, .88f, .11f, .88f);
+      line(.11f, .88f, .11f, .14f); line(.11f, .14f, .45f, .14f);
+      line(.39f, .61f, .89f, .11f); line(.55f, .11f, .89f, .11f); line(.89f, .11f, .89f, .45f);
+      break;
+    case MenuGlyph::FRAME_GENERATION: {
+      const ImVec2 first[]{point(.08f,.14f), point(.47f,.5f), point(.08f,.86f)};
+      const ImVec2 second[]{point(.52f,.14f), point(.91f,.5f), point(.52f,.86f)};
+      draw->AddPolyline(first, 3, ink, ImDrawFlags_Closed, stroke);
+      draw->AddPolyline(second, 3, ink, ImDrawFlags_Closed, stroke);
+      break;
+    }
+    case MenuGlyph::GENERAL: {
+      draw->AddCircle(point(.5f,.5f), icon_size * .33f, ink, 16, stroke);
+      draw->AddCircle(point(.5f,.5f), icon_size * .12f, ink, 12, stroke);
+      for (int tooth = 0; tooth < 8; ++tooth) {
+        const float angle = static_cast<float>(tooth) * 0.78539816f;
+        const float dx = std::cos(angle), dy = std::sin(angle);
+        line(.5f+dx*.32f, .5f+dy*.32f, .5f+dx*.46f, .5f+dy*.46f);
+      }
+      break;
+    }
+    case MenuGlyph::DIAGNOSTICS: {
+      const ImVec2 pulse[]{point(.03f,.53f), point(.23f,.53f), point(.36f,.1f),
+                          point(.56f,.9f), point(.69f,.53f), point(.97f,.53f)};
+      draw->AddPolyline(pulse, 6, ink, ImDrawFlags_None, stroke);
+      break;
+    }
+    case MenuGlyph::HDR:
+      draw->AddRect(point(.08f,.16f), point(.92f,.75f), ink, icon_size*.07f, 0, stroke);
+      line(.38f,.9f,.62f,.9f); line(.5f,.75f,.5f,.90f);
+      line(.5f,.26f,.5f,.64f); line(.31f,.45f,.69f,.45f);
+      break;
+    case MenuGlyph::SCENE:
+      draw->AddRect(point(.07f,.19f), point(.65f,.80f), ink, icon_size*.06f, 0, stroke);
+      line(.65f,.40f,.93f,.23f); line(.93f,.23f,.93f,.76f); line(.93f,.76f,.65f,.59f);
+      line(.22f,.36f,.45f,.5f); line(.45f,.5f,.22f,.64f);
+      break;
+  }
+}
+
+// A compact feature row holds the one owner action and a separate observation.
+struct OverviewFeature {
+  MenuGlyph icon;
+  std::string detail;
+  CardTone tone = CardTone::kIdle;
+};
+
+struct OverviewRowEnd {
+  ImVec2 origin;
+  float bottom;
+};
+
+inline float SwitchWidth() { return ImGui::GetFrameHeight() * 1.9f; }
+
+inline OverviewRowEnd BeginOverviewRow(const OverviewFeature& feature, const char* label,
+                                       const std::string& shortcut, const std::string& requested,
+                                       const char* tooltip, float action_width) {
+  const auto origin = ImGui::GetCursorPos();
+  const auto screen = ImGui::GetCursorScreenPos();
+  const float width = ImGui::GetContentRegionAvail().x;
+  const float font = ImGui::GetFontSize();
+  const float gap = ImGui::GetStyle().ItemSpacing.x;
+  const float pad = font * .42f;
+  const float icon = font * .85f;
+  const float text_x = origin.x + pad + icon + gap;
+  const float right = origin.x + width - pad;
+  action_width = (std::min)(action_width, (std::max)(1.f, width - pad * 2.f));
+  const float text_width = (std::max)(1.f, right - action_width - text_x - gap);
+  const bool stack_action = text_width < font * 4.5f;
+  const float available_text = (stack_action ? (std::max)(1.f, right - text_x) : text_width);
+  const std::string primary = std::string(Tr(label)) + (shortcut.empty() ? "" : " · " + shortcut);
+  const std::string detail = requested + (!requested.empty() && !feature.detail.empty() ? " · " : "") + feature.detail;
+  const float natural = ImGui::CalcTextSize(primary.c_str()).x;
+  const float detail_natural = ImGui::CalcTextSize(detail.c_str()).x;
+  const bool inline_detail = !detail.empty() && natural + detail_natural + gap * 2.f <= available_text;
+  const float label_height = ImGui::CalcTextSize(primary.c_str(), nullptr, false, available_text).y;
+  const float detail_height = (detail.empty() || inline_detail ? 0.f
+      : gap * .30f + ImGui::CalcTextSize(detail.c_str(), nullptr, false, available_text).y);
+  const float content = label_height + detail_height;
+  const float frame = ImGui::GetFrameHeight();
+  const float row_height = pad * 2.f + (stack_action ? content + gap + frame : (std::max)(frame, content));
+  const float text_y = origin.y + pad + (stack_action ? 0.f : ((std::max)(frame, content) - content) * .5f);
+  auto* draw = ImGui::GetWindowDrawList();
+  draw->AddRectFilled(screen, ImVec2(screen.x + width, screen.y + row_height),
+                     ToU32(CurrentTheme().bg_card), CurrentTheme().control_rounding);
+  draw->AddRect(screen, ImVec2(screen.x + width, screen.y + row_height),
+                ToU32(CurrentTheme().stroke), CurrentTheme().control_rounding);
+  DrawMenuGlyph(feature.icon,
+      ImVec2(screen.x + pad, screen.y + text_y - origin.y + (label_height - icon) * .5f),
+      icon, ToU32(CurrentTheme().text_primary));
+
+  ImGui::SetCursorPos(ImVec2(text_x, text_y));
+  ImGui::PushTextWrapPos(text_x + available_text);
+  ImGui::TextWrapped("%s", primary.c_str());
+  ImGui::PopTextWrapPos();
+  ItemTooltip("%s", tooltip ? Tr(tooltip) : Tr(label));
+  if (!detail.empty()) {
+    StyleScope color;
+    color.Color(ImGuiCol_Text, feature.tone == CardTone::kIdle ? CurrentTheme().text_secondary : ToneColor(feature.tone));
+    const float detail_x = (inline_detail ? text_x + natural + gap * 2.f : text_x);
+    ImGui::SetCursorPos(ImVec2(detail_x, inline_detail ? text_y : text_y + label_height + gap * .30f));
+    ImGui::PushTextWrapPos(text_x + available_text);
+    ImGui::TextWrapped("%s", detail.c_str());
+    ImGui::PopTextWrapPos();
+  }
+  ImGui::SetCursorPos(ImVec2(right - action_width,
+      origin.y + pad + (stack_action ? content + gap : ((std::max)(frame, content) - frame) * .5f)));
+  ImGui::SetNextItemWidth(action_width);
+  return {.origin = origin, .bottom = origin.y + row_height};
+}
+
+inline void EndOverviewRow(const OverviewRowEnd& row) {
+  // The native control has consumed its own stable item identity and input.
+  ImGui::SetCursorPos(ImVec2(row.origin.x, (std::max)(row.bottom, ImGui::GetCursorPosY())));
+  ImGui::Dummy(ImVec2(0.f, 0.f));
+}
+
 // An on/off switch: a rounded track in the accent colour when on, the knob
 // at the end it points to.  Returns true on the frame it flipped *value.
 inline bool Switch(const char* id, bool* value) {
   const float height = ImGui::GetFrameHeight();
-  const float width = height * 1.9f;
+  const float width = SwitchWidth();
   const float radius = height * 0.5f;
   const ImVec2 at = ImGui::GetCursorScreenPos();
   const bool pressed = ImGui::InvisibleButton(id, ImVec2(width, height), ImGuiButtonFlags_EnableNav);
@@ -1327,59 +1472,10 @@ inline int NavigationTabs(const char* id, const char* const* english, int count,
     const float x = begin.x + (width - sizes[index].x - leading) * .5f;
     const float center_y = begin.y + row_height * .5f;
     const ImVec2 origin(x, center_y - icon_size * .5f);
-    const auto point = [&](float px, float py) {
-      return ImVec2(origin.x + px * icon_size, origin.y + py * icon_size);
-    };
+    const std::array glyphs{MenuGlyph::OVERVIEW, MenuGlyph::NEURAL_RENDERING, MenuGlyph::UPSCALING,
+        MenuGlyph::FRAME_GENERATION, MenuGlyph::GENERAL, MenuGlyph::DIAGNOSTICS};
     const ImU32 ink = ToU32(index == current ? CurrentTheme().accent : CurrentTheme().text_primary);
-    const float stroke = (std::max)(1.f, icon_size * .085f);
-    const auto line = [&](float ax, float ay, float bx, float by) {
-      draw->AddLine(point(ax, ay), point(bx, by), ink, stroke);
-    };
-    // Draw the six compact outline symbols with primitives already exported by
-    // official ReShade; the host's font and locale need no new glyph atlas.
-    switch (menu_navigation::PageAt(index)) {
-      case menu_navigation::Page::OVERVIEW:
-        line(.07f, .47f, .5f, .08f); line(.5f, .08f, .93f, .47f);
-        line(.19f, .38f, .19f, .9f); line(.81f, .38f, .81f, .9f);
-        line(.19f, .9f, .42f, .9f); line(.59f, .9f, .81f, .9f);
-        line(.42f, .9f, .42f, .59f); line(.42f, .59f, .59f, .59f); line(.59f, .59f, .59f, .9f);
-        break;
-      case menu_navigation::Page::NEURAL_RENDERING: {
-        const ImVec2 top[]{point(.5f,.1f), point(.94f,.34f), point(.5f,.58f), point(.06f,.34f)};
-        draw->AddPolyline(top, 4, ink, ImDrawFlags_Closed, stroke);
-        const ImVec2 bottom[]{point(.06f,.57f), point(.5f,.82f), point(.94f,.57f)};
-        draw->AddPolyline(bottom, 3, ink, ImDrawFlags_None, stroke);
-        break;
-      }
-      case menu_navigation::Page::UPSCALING:
-        line(.85f, .54f, .85f, .88f); line(.85f, .88f, .11f, .88f);
-        line(.11f, .88f, .11f, .14f); line(.11f, .14f, .45f, .14f);
-        line(.39f, .61f, .89f, .11f); line(.55f, .11f, .89f, .11f); line(.89f, .11f, .89f, .45f);
-        break;
-      case menu_navigation::Page::FRAME_GENERATION: {
-        const ImVec2 first[]{point(.08f,.14f), point(.47f,.5f), point(.08f,.86f)};
-        const ImVec2 second[]{point(.52f,.14f), point(.91f,.5f), point(.52f,.86f)};
-        draw->AddPolyline(first, 3, ink, ImDrawFlags_Closed, stroke);
-        draw->AddPolyline(second, 3, ink, ImDrawFlags_Closed, stroke);
-        break;
-      }
-      case menu_navigation::Page::GENERAL: {
-        draw->AddCircle(point(.5f,.5f), icon_size * .33f, ink, 16, stroke);
-        draw->AddCircle(point(.5f,.5f), icon_size * .12f, ink, 12, stroke);
-        for (int tooth = 0; tooth < 8; ++tooth) {
-          const float angle = static_cast<float>(tooth) * 0.78539816f;
-          const float dx = std::cos(angle), dy = std::sin(angle);
-          line(.5f+dx*.32f, .5f+dy*.32f, .5f+dx*.46f, .5f+dy*.46f);
-        }
-        break;
-      }
-      case menu_navigation::Page::DIAGNOSTICS: {
-        const ImVec2 pulse[]{point(.03f,.53f), point(.23f,.53f), point(.36f,.1f),
-                            point(.56f,.9f), point(.69f,.53f), point(.97f,.53f)};
-        draw->AddPolyline(pulse, 6, ink, ImDrawFlags_None, stroke);
-        break;
-      }
-    }
+    DrawMenuGlyph(glyphs[(std::min)(index, static_cast<int>(glyphs.size()) - 1)], origin, icon_size, ink);
     if (index == current) {
       draw->AddLine(ImVec2(begin.x + padding.x, end.y - 2.f),
                     ImVec2(end.x - padding.x, end.y - 2.f), ToU32(CurrentTheme().accent), 2.f);

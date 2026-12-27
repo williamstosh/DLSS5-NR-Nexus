@@ -38326,7 +38326,7 @@ inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
                           const char* label, std::span<const char* const> items,
                           const char* tooltip, std::span<const char* const> option_tips = {},
                           std::span<const uint32_t> stored_values = {}, bool wrap_label = false,
-                          std::optional<uint32_t> presented = {}) {
+                          std::optional<uint32_t> presented = {}, const ui::OverviewFeature* overview = nullptr) {
   ImGui::PushID(setting.key);
   const int selected = (presented ? static_cast<int>(*presented) : static_cast<int>(setting.Displayed()));
   int index = selected;
@@ -38359,8 +38359,15 @@ inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
   }
   const char* control_id = (IsStageSetting(setting) ? "##stage_value" : "##value");
   if (text.modern) {
-    ui::RowLabel(label, tooltip, wrap_label);
-    clicked = ui::Segmented(control_id, items.data(), count, index, nullptr, tips.data(), disabled.data());
+    if (overview) {
+      const float width = (std::min)(ImGui::GetContentRegionAvail().x * .45f, ImGui::GetFontSize() * 11.f);
+      const auto row = ui::BeginOverviewRow(*overview, label, {}, {}, tooltip, width);
+      clicked = ui::Segmented(control_id, items.data(), count, index, nullptr, tips.data(), disabled.data(), true);
+      ui::EndOverviewRow(row);
+    } else {
+      ui::RowLabel(label, tooltip, wrap_label);
+      clicked = ui::Segmented(control_id, items.data(), count, index, nullptr, tips.data(), disabled.data());
+    }
   } else {
     ui::ControlLabel(label);
     if (tooltip != nullptr) {
@@ -38384,7 +38391,7 @@ inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
       else setting.Commit(choice);
     }
   }
-  if (text.modern && setting.Modified()
+  if (text.modern && !overview && setting.Modified()
       && ui::ResetButton("reset", fallback_index >= 0 && fallback_index < count ? items[fallback_index] : nullptr)) {
     if (CanChooseSetting(setting, setting.fallback)) {
       if (IsStageSetting(setting)) stage_edit_request = {.setting = &setting, .value = setting.fallback};
@@ -38399,17 +38406,26 @@ inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
 inline void ToggleSetting(const ui::PanelText& text, const Setting& setting,
                           const char* label, const char* tooltip, bool wrap_label = false,
                           uint32_t enabled_value = 1, std::optional<uint32_t> shortcut = std::nullopt,
-                          const std::function<void()>& on_enable = {}) {
+                          const std::function<void()>& on_enable = {}, const ui::OverviewFeature* overview = nullptr) {
   ImGui::PushID(setting.key);
   bool value = enabled_value == 1 ? setting.Displayed() != 0.f : setting.Displayed() == static_cast<float>(enabled_value);
   bool changed = false;
   if (text.modern) {
-    ui::RowLabel(label, tooltip, wrap_label);
-    changed = ui::Switch("##value", &value);
+    if (overview) {
+      const auto binding = (shortcut ? VirtualKeyName(*shortcut) : std::string{});
+      const auto requested = std::string(ui::Tr("Requested")) + ": " + ui::Tr(value ? "On" : "Off");
+      const auto row = ui::BeginOverviewRow(*overview, label, binding, requested, tooltip, ui::SwitchWidth());
+      changed = ui::Switch("##value", &value);
+      if (tooltip != nullptr) ui::ItemTooltip("%s", text.Tr(tooltip));
+      ui::EndOverviewRow(row);
+    } else {
+      ui::RowLabel(label, tooltip, wrap_label);
+      changed = ui::Switch("##value", &value);
+    }
   } else {
     changed = ui::Checkbox(label, &value);
   }
-  if (tooltip != nullptr) ui::ItemTooltip("%s", text.Tr(tooltip));
+  if (tooltip != nullptr && !overview) ui::ItemTooltip("%s", text.Tr(tooltip));
   if (changed) {
     if (value && on_enable) {
       on_enable();
@@ -38417,7 +38433,7 @@ inline void ToggleSetting(const ui::PanelText& text, const Setting& setting,
       setting.Commit(value ? static_cast<float>(enabled_value) : 0.f);
     }
   }
-  if (shortcut.has_value()) {
+  if (shortcut.has_value() && !overview) {
     ImGui::SameLine();
     const std::string binding = VirtualKeyName(*shortcut);
     const float space = (text.modern ? ui::row_slot_x - ImGui::GetCursorScreenPos().x - ImGui::GetStyle().ItemSpacing.x
@@ -38426,15 +38442,26 @@ inline void ToggleSetting(const ui::PanelText& text, const Setting& setting,
     ImGui::TextDisabled("%s", shown.c_str());
     if (shown != binding) ui::ItemTooltip("%s", binding.c_str());
   }
-  if (text.modern && setting.Modified()
+  if (text.modern && !overview && setting.Modified()
       && ui::ResetButton("reset", setting.fallback != 0.f ? "on" : "off")) {
     setting.Commit(setting.fallback);
   }
   ImGui::PopID();
 }
 
-inline void DrawNrToggle(const ui::PanelText& text) {
+inline void DrawNrToggle(const ui::PanelText& text, const ui::OverviewFeature* overview = nullptr) {
   bool ui_enabled = enabled.load();
+  if (overview && text.modern) {
+    const auto requested = std::string(ui::Tr("Requested")) + ": " + ui::Tr(ui_enabled ? "On" : "Off");
+    const auto row = ui::BeginOverviewRow(*overview, text.nr_enable, VirtualKeyName(toggle_hotkey.load()), requested,
+                                         ui::text::kNrEnableTip, ui::SwitchWidth());
+    if (ui::Switch("##nr_enable", &ui_enabled)) {
+      SetNrEnabledFromUi(ui_enabled);
+    }
+    ui::ItemTooltip("%s", ui::Tr(ui::text::kNrEnableTip));
+    ui::EndOverviewRow(row);
+    return;
+  }
   if (text.modern) ui::RowLabel(text.nr_enable, ui::text::kNrEnableTip);
   if (text.modern ? ui::Switch("##nr_enable", &ui_enabled)
                   : ui::Checkbox(text.nr_enable, &ui_enabled)) {
@@ -39737,9 +39764,11 @@ inline void DrawSrResolution(const ui::PanelText& text, const sr::SizeCapability
   ImGui::PopID();
 }
 
-inline void DrawUnifiedDlssSr(const ui::PanelText& text, reshade::api::effect_runtime* runtime, bool quick_only = false) {
+inline void DrawUnifiedDlssSr(const ui::PanelText& text, reshade::api::effect_runtime* runtime, bool quick_only = false,
+                              const ui::OverviewFeature* overview = nullptr) {
   ToggleSetting(text, kSetUnifiedDlssSr, "Unified DLSS SR",
-      "Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", true);
+      "Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.",
+      true, 1u, {}, {}, overview);
   if (quick_only) return;
   const bool requested = sr::enabled.load();
   if (bridge::IsCarrierProcess()) {
@@ -40056,10 +40085,10 @@ inline void DrawFullscreenMode(const ui::PanelText& text) {
   }
 }
 
-inline void DrawHdrOutput(const ui::PanelText& text, bool quick_only = false) {
+inline void DrawHdrOutput(const ui::PanelText& text, bool quick_only = false, const ui::OverviewFeature* overview = nullptr) {
   using hdr::State;
   ChoiceSetting(text, kSetHdrBackend, "SDR to HDR", kHdrBackends,
-      "Use one HDR converter. HAnS analyzes local highlights. TrueHDR requires an NVIDIA RTX GPU.", {}, {}, true);
+      "Use one HDR converter. HAnS analyzes local highlights. TrueHDR requires an NVIDIA RTX GPU.", {}, {}, true, {}, overview);
   if (quick_only) return;
   const auto requested = static_cast<hdr::Backend>(hdr::backend.load());
   const auto status = hdr::Snapshot();
@@ -40596,14 +40625,22 @@ inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
   if (action.requested != 0) kSetIndependentFg.Commit(0.f);
   else EnableFrameGeneration(action.first);
 }
-inline void DrawFgQuickSwitch(reshade::api::effect_runtime* runtime, const ui::PanelText& text) {
+inline void DrawFgQuickSwitch(reshade::api::effect_runtime* runtime, const ui::PanelText& text,
+                              const ui::OverviewFeature* overview = nullptr) {
   const FgMenuScope menu;
   const auto action = ReadFgQuickAction(runtime);
+  ui::OverviewFeature shown{};
+  if (overview) {
+    shown = *overview;
+    if (action.external) shown.detail = ui::Tr("Provide inputs to external FG");
+    else if (!action.allowed && shown.detail.empty()) shown.detail = ui::Tr("Pending confirmation");
+  }
   ImGui::BeginDisabled(!action.allowed);
   ToggleSetting(text, kSetIndependentFg, "Enable frame generation",
       "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
-      false, 1u, fg_toggle_hotkey.load(), [&] { EnableFrameGeneration(action.first); });
+      false, 1u, fg_toggle_hotkey.load(), [&] { EnableFrameGeneration(action.first); }, overview ? &shown : nullptr);
   ImGui::EndDisabled();
+  if (overview) return;
   if (action.external) ImGui::TextWrapped("%s", ui::Tr("Provide inputs to external FG"));
   else if (!action.allowed) ImGui::TextWrapped("%s", ui::Tr("Pending confirmation"));
 }
@@ -44982,8 +45019,8 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
 }
 
 // i18n: begin - display strings (tools/i18n/ui_strings.py catalog)
-// Navigation and the summary stay outside the settings scroller. The page
-// selects existing sections; it does not change their reset/configuration groups.
+// Branding and primary navigation stay outside the settings scroller. Page
+// content consumes the existing owner receipts and configuration groups.
 inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const MonitorSnapshot& snapshot) {
   const auto& verdict = snapshot.verdict;
   const auto& card = snapshot.card;
@@ -45113,10 +45150,47 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
       ImGui::Dummy(ImVec2(0.f, 0.f));
       if (monitor) ToggleMonitor();
       ui::SectionCaption("Current game settings", nullptr, false, true);
-      DrawNrToggle(text);
-      DrawUnifiedDlssSr(text, runtime, true);
-      DrawFgQuickSwitch(runtime, text);
-      DrawHdrOutput(text, true);
+      char nr_title[256];
+      ui::FormatCardTitle(nr_title, sizeof(nr_title), card);
+      ui::OverviewFeature nr{.icon = ui::MenuGlyph::NEURAL_RENDERING, .detail = nr_title, .tone = card.tone};
+      DrawNrToggle(text, &nr);
+      const ui::OverviewFeature sr_feature{.icon = ui::MenuGlyph::UPSCALING,
+          .detail = snapshot.monitor.super_resolution.empty() && sr::enabled.load()
+              ? ui::Tr("Waiting for a successful DLSS SR call.") : snapshot.monitor.super_resolution};
+      DrawUnifiedDlssSr(text, runtime, true, &sr_feature);
+      std::string fg_detail = snapshot.summary.algorithm;
+      for (const auto* part : {&snapshot.summary.fg, &snapshot.summary.pacing}) {
+        if (!part->empty() && *part != "—") {
+          if (!fg_detail.empty()) fg_detail += " · ";
+          fg_detail += *part;
+        }
+      }
+      const ui::OverviewFeature fg{.icon = ui::MenuGlyph::FRAME_GENERATION, .detail = std::move(fg_detail)};
+      DrawFgQuickSwitch(runtime, text, &fg);
+
+      const auto hdr_status = hdr::Snapshot();
+      const auto hdr_requested = static_cast<hdr::Backend>(hdr::backend.load());
+      std::string hdr_detail;
+      if (hdr_status.accepted && hdr_status.backend > 0 && hdr_status.backend < std::size(kHdrBackends)
+          && hdr_status.output > 0 && hdr_status.output <= std::size(kHdrOutputs)
+          && (hdr_status.state == hdr::State::ACTIVE || hdr_status.state == hdr::State::PREPARING
+              || hdr_status.state == hdr::State::FALLBACK)) {
+        hdr_detail = std::string(ui::Tr(kHdrBackends[hdr_status.backend])) + " · " + ui::Tr(kHdrOutputs[hdr_status.output - 1]);
+      } else if (hdr_status.output > 0 && hdr_status.output <= std::size(kHdrOutputs)
+          && (hdr_status.state == hdr::State::NATIVE || hdr_status.state == hdr::State::EXTERNAL
+              || hdr_status.state == hdr::State::PRESERVED)) {
+        hdr_detail = ui::Tr(kHdrOutputs[hdr_status.output - 1]);
+      } else if (hdr_requested != hdr::Backend::OFF) {
+        hdr_detail = ui::Tr("Pending confirmation");
+      }
+      const ui::OverviewFeature hdr_feature{.icon = ui::MenuGlyph::HDR, .detail = std::move(hdr_detail)};
+      DrawHdrOutput(text, true, &hdr_feature);
+
+      const ui::OverviewFeature scene{.icon = ui::MenuGlyph::SCENE,
+          .detail = snapshot.monitor.scene.empty() ? ui::Tr("Pending confirmation") : snapshot.monitor.scene};
+      ToggleSetting(text, kSetSceneFeed, "Scene Feed",
+          "Discover game motion and depth and allow experimental TAA replacement. Turning this off keeps SDK inputs and optical flow.",
+          true, 1u, {}, {}, &scene);
       DrawRuntimeStatus(card);
     } else if (ui_menu_page == static_cast<int>(PanelPage::UPSCALING)) {
       DrawUnifiedDlssSr(text, runtime);
