@@ -40,7 +40,11 @@ RHI 2.9.7.2 or later uses the full package for a cold install and reuses matchin
 
 RHI is recommended; NNM is an independent second option. Download the matching Manager EXE from a release that includes it. Open it, select the game (or the actual game EXE), choose a renderer only if required, and review the components and download size. Click **Install** and confirm once. NNM prepares the correct official host, Nexus runtime and, when needed, the converter and Bridge. Use **Launch** for the manager's normal or private-layer startup method. Exact availability depends on the installed version and verified route.
 
-Use **Settings and presets** to edit the selected game's supported parameters. Save changes for the next startup; an uninstalled game's draft remains pending until the real version and owner are confirmed. For the development build, NNM and the overlay use the same [six profiles](#en-game-preset). If the game has changed the same setting, compare the values before saving. NNM does not take over an RHI-managed installation. Use **Update**, **Uninstall**, or **Recover** for managed installations after exiting the game. Borrowed/shared components and externally changed files are retained according to the actual ownership record. **Settings** accepts matching official cached/offline assets. **Feedback** lets you edit a redacted report and copy it or open a blank public issue; it does not submit or upload automatically. Existing v2.3.0 and manual ZIP instructions remain below.
+Use **Settings and presets** to edit the selected game's supported parameters. Save changes for the next startup; an uninstalled game's draft remains pending until the real version and owner are confirmed. If the game has changed the same setting, compare the values before saving.
+
+In the development build, NNM and the overlay share [six profiles](#en-game-preset). Pick a profile at the top, then adjust individual NR passes by number. Leave **FG input (advanced)** on Auto unless you need to match a specific game protocol. **Scene Feed** controls scene discovery. The bottom selector sets the scope for **Reset** and **Export**. **Save** writes all pending edits.
+
+NNM does not take over an RHI-managed installation. Use **Update**, **Uninstall**, or **Recover** for managed installations after exiting the game. Borrowed/shared components and externally changed files are retained according to the actual ownership record. **Settings** accepts matching official cached/offline assets. **Feedback** lets you edit a redacted report and copy it or open a blank public issue; it does not submit or upload automatically. Existing v2.3.0 and manual ZIP instructions remain below.
 
 NNM checks the official stable Release for a newer Manager when opened. Choose **Update Manager** when it appears, review the version and download size, and confirm. NNM verifies the published SHA-256, replaces only its own executable, then restarts. A failed download or replacement preserves the prior Manager and your per-game files and settings. You can also check manually in **Settings**.
 
@@ -1199,7 +1203,11 @@ RHI 2.9.7.2 或更新版本冷安装使用完整包，后续更新可复用匹�
 
 首选 RHI；NNM 是独立第二入口。从包含 Manager 的对应发行版本下载 EXE 并打开。选中游戏（或实际游戏 EXE），只在需要时选择渲染接口，核对组件及下载体积，点击**安装**并确认一次。NNM 准备正确的官方宿主、Nexus 运行库，按需安装兼容层和 Bridge。点击**启动游戏**可使用正常或私有 Vulkan 层启动方式；具体能力取决于已安装版本和实际验证路线。
 
-通过**设置与预设**在游戏启动前编辑适用参数。保存后下次启动生效；未安装游戏的草稿在核对实际版本和配置归属后等待应用。开发版中，NNM 和游戏菜单共用[六个方案槽](#zh-game-preset)。游戏内同一参数发生变化时，比较当前值和本轮设置后再保存。NNM 不接管 RHI 管理的安装。退出游戏后，可管理本次安装的**更新／卸载／恢复**；借用、共享和外部修改的组件按实际归属保留。**设置**支持匹配的官方离线资产；**问题反馈**提供可编辑的脱敏预览，可复制或打开公开问题草稿，不会自动提交或上传。已有 v2.3.0 及手动 ZIP 方法仍见下文。
+通过**设置与预设**在游戏启动前编辑适用参数。保存后下次启动生效；未安装游戏的草稿在核对实际版本和配置归属后等待应用。游戏内同一参数发生变化时，比较当前值和本轮设置后再保存。
+
+开发版中，NNM 和游戏菜单共用[六个方案槽](#zh-game-preset)。在顶部选择方案，再按编号调整每个 NR Pass。通常保留**补帧输入（高级）**的自动设置，需要匹配特定游戏协议时再改动。**场景输入（Scene Feed）**控制场景发现。底部下拉框指定**重置**和**导出**的范围，**保存**会写入所有待应用的改动。
+
+NNM 不接管 RHI 管理的安装。退出游戏后，可管理本次安装的**更新／卸载／恢复**；借用、共享和外部修改的组件按实际归属保留。**设置**支持匹配的官方离线资产；**问题反馈**提供可编辑的脱敏预览，可复制或打开公开问题草稿，不会自动提交或上传。已有 v2.3.0 及手动 ZIP 方法仍见下文。
 
 NNM 打开时会检查 GitHub 官方稳定版本中是否有新版管理器。出现**更新管理器**后核对版本及下载大小，确认即可；NNM 核验发布资产的 SHA-256，仅更新管理器 EXE 并重新启动。下载或替换失败时保留原管理器，同时保留游戏文件和设置。也可在**设置**中手动检查管理器更新。
 

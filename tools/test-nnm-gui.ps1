@@ -126,10 +126,11 @@ function Save-PipelinePreview($dialog){
     $expected=[ordered]@{
         'Quality'=@('NRUnifiedDLSSSR','NRDLSSSRMode','NRDLSSSRPreset')
         'Scene data'=@('NRSceneFeed')
-        'Frame generation'=@('NRIndependentFG','NRIndependentFGBackend','NRDLSSMFGModel')
+        'Frame generation'=@('NRIndependentFG','NRIndependentFGBackend','NRDLSSMFGModel','NRDLSSMFGMultiplier',
+            'NRDLSSMFGDynamic','NRDLSSMFGDynamicMaximum','NRDLSSMFGDynamicTarget','NRStreamlineLimiter','NRStreamlineLimitFps')
         'FG input (advanced)'=@('NRFrameGenerationInput')
         'Motion estimation'=@('NRMotionEstimator','NRAmdAnalysisSize')
-        'Depth and motion · Advanced'=@('NRDepthMode','NRMVecScaleX','NRMVecScaleY')
+        'Depth and motion · Advanced'=@('NRDepthMode','NRMVecScaleX','NRMVecScaleY','NRPresentMVecUnits')
         'Model'=@('NRIntensity','NRPreset','NRPass2Preset')
         'Hook'=@('NRHookPoint','NRAutoFgFallback','NRPass2Stage','NRPass3Stage','NRPass4Stage')
         'Resolution'=@('NRResolutionScale','NRPass2ResolutionMode','NRPass2ResolutionScale')
@@ -167,7 +168,8 @@ function Save-PipelinePreview($dialog){
         $viewport=$pane.Current.BoundingRectangle
         if($scroll.Current.VerticallyScrollable){
             $range=$viewport.Height*(100/$scroll.Current.VerticalViewSize-1)
-            $target=$scroll.Current.VerticalScrollPercent+100*($first.Current.BoundingRectangle.Top-$viewport.Top-$viewport.Height*0.18)/$range
+            $offset=if($name -eq 'Frame generation'){0.10}else{0.18}
+            $target=$scroll.Current.VerticalScrollPercent+100*($first.Current.BoundingRectangle.Top-$viewport.Top-$viewport.Height*$offset)/$range
             $scroll.SetScrollPercent(-1.0,[Math]::Clamp([double]$target,0.0,100.0))
             Start-Sleep -Milliseconds 200
         }
@@ -189,8 +191,10 @@ function Save-PipelinePreview($dialog){
         }
         $group.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Collapse()
     }
-    $draftFg=@{NRFrameGenerationInput='Auto';NRIndependentFGBackend='NVIDIA Streamline';NRDLSSMFGModel='XeSS-FG'}
-    foreach($item in (@($record.groups['Frame generation'])+@($record.groups['FG input (advanced)']))){
+    $draftFg=@{NRFrameGenerationInput='Auto';NRIndependentFGBackend='NVIDIA Streamline';NRDLSSMFGModel='XeSS-FG'
+        NRDLSSMFGMultiplier='3x';NRDLSSMFGDynamic='On';NRDLSSMFGDynamicMaximum='Auto';NRDLSSMFGDynamicTarget='0'
+        NRStreamlineLimiter='NVIDIA Reflex';NRStreamlineLimitFps='0';NRPresentMVecUnits='Auto'}
+    foreach($item in (@($record.groups['Frame generation'])+@($record.groups['FG input (advanced)'])+@($record.groups['Depth and motion · Advanced']))){
         if($draftFg.ContainsKey($item.id) -and $item.value -cne $draftFg[$item.id]){
             throw "Unexpected new-draft value for $($item.id): $($item.value)"
         }

@@ -23,6 +23,8 @@ class NnmConfigHarness {
         "2.3 retains historical output label and numeric model editor");
     Check(Field(d,"NRFrameGenerationInput").Group=="Frame generation"&&Field(d,"NRPass2Preset").Choices.Count==0
         &&Field(d,"NRAutoFgFallback").Choices.Count==0,"2.3 keeps numeric editors and original FG group");
+    Check(Field(d,"NRStreamlineLimiter").Choices.Count==0&&Field(d,"NRPresentMVecUnits").Choices.Count==0
+        &&Field(d,"NRDLSSMFGDynamicMaximum").Choices.Count==0,"2.3 retains numeric rate and motion editors");
     Check(Field(d,"NRIntensity").Value=="0.75","read live native value");
     Check(Field(d,"NRFullscreenMode").Availability=="NotApplicable","native no source-only fullscreen");
     Check(!d.Fields.Any(x=>x.Key=="NRSceneMotionPolicy"),"historical no unreleased scene policy");
@@ -310,6 +312,20 @@ class NnmConfigHarness {
         var storedPass=rateBackup("NRPreset=3\nNRPasses=1\nNRAdaptiveEnabled=1\nNRPass3ResolutionMode=2\nNRPass3ResolutionScale=0.613\nNRFrameGenerationInput=0\nNRAutoFgFallback=1\n");
         Check((int)storedPass["NRPreset"]==3&&(int)storedPass["NRPass3ResolutionMode"]==2&&Convert.ToDouble(storedPass["NRPass3ResolutionScale"])==0.613
             &&(int)storedPass[input]==0&&(int)storedPass["NRAutoFgFallback"]==1,"Full keeps legacy model, inactive pass scale under adaptive resolution and explicit FG values");
+        var maxima=Field(draft,"NRDLSSMFGDynamicMaximum").Choices;
+        Check(maxima["0"]=="Auto"&&!maxima.ContainsKey("1")&&maxima["6"]=="6x"
+            &&Field(draft,"NRDLSSMFGDynamic").Choices["0"]=="Off"&&Field(draft,"NRDLSSMFGMultiplier").Choices["3"]=="3x"
+            &&Field(draft,"NRIndependentXeFGFrames").Choices["1"]=="1 (2x)"&&Field(draft,"NRIndependentVFGMultiplier").Choices["8"]=="8x",
+            "Streamline, generated-frame counts and multipliers keep distinct numeric domains");
+        Check(Field(draft,"NRStreamlineLimiter").Choices["0"]=="NVIDIA Reflex"&&Field(draft,"NRStreamlineLimiter").Choices["1"]=="NVIDIA driver"
+            &&Field(draft,"NRPresentMVecUnits").Choices["1"]=="UV"&&Field(draft,"NRPresentMVecUnits").Choices["2"]=="px"
+            &&new[]{"NRDLSSMFGDynamicTarget","NRStreamlineLimitFps","NRIndependentFGDynamicTargetFps","NRIndependentFGOutputFps","NRIndependentXeLLOutputFps"}
+                .All(key=>Field(draft,key).Choices.Count==0),"limiter names and motion units leave exact FPS editable");
+        rateBackup("NRFrameGenerationInput=4\nNRStreamlineLimiter=0\nNRStreamlineLimitFps=137\nNRDLSSMFGDynamic=0\nNRDLSSMFGDynamicMaximum=0\nNRDLSSMFGDynamicTarget=143\nNRPresentMVecUnits=2\n");
+        var savedRates=svc.ImportPreset(svc.Open(exe,version,rateIni),file);
+        Check(savedRates[input]=="4"&&savedRates["NRStreamlineLimiter"]=="0"&&savedRates["NRStreamlineLimitFps"]=="137"
+            &&savedRates["NRDLSSMFGDynamic"]=="0"&&savedRates["NRDLSSMFGDynamicMaximum"]=="0"&&savedRates["NRDLSSMFGDynamicTarget"]=="143"
+            &&savedRates["NRPresentMVecUnits"]=="2","manual input, explicit zeros, dormant exact target and pixel units survive Full");
         var implicitRate=rateBackup("");
         Check(!new[]{"NRIndependentFG",input,"NRIndependentFGBackend","NRDLSSMFGModel","NRStreamlineLimiter","NRStreamlineLimitFps",
             "NRDLSSMFGMultiplier","NRDLSSMFGDynamic","NRDLSSMFGDynamicTarget","NRDLSSMFGDynamicMaximum"}.Any(implicitRate.ContainsKey),"Full leaves implicit route and MFG rate absent");

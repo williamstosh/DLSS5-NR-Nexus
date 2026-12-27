@@ -264,6 +264,19 @@ def export(ref,version):
         choices["NRIndependentFGBackend"]["3"]="NVIDIA Streamline"
         choices["NRDLSSMFGModel"]=dict(enumerate(names))
         fields["NRFrameGenerationInput"]["group"]="FG input (advanced)"
+        choices["NRStreamlineLimiter"]={0:"NVIDIA Reflex",1:"NVIDIA driver"}
+        choices["NRPresentMVecUnits"]={0:"Auto",1:"UV",2:"px"}
+        for key in ("NRDLSSMFGDynamic","NRIndependentVFGDynamic","NRIndependentXeFGDynamic",
+                    "NRIndependentVFGDynamicTargetLimit","NRIndependentXeFGDynamicTargetLimit"):
+            choices[key]={0:"Off",1:"On"}
+        for key in ("NRDLSSMFGMultiplier","NRDLSSMFGDynamicMaximum","NRIndependentVFGMultiplier",
+                    "NRIndependentVFGDynamicMaxMultiplier","NRIndependentXeFGDynamicMaxMultiplier","NRIndependentXeFGFrames"):
+            # XeFG stores generated frames. The other settings store total output multipliers.
+            count=key=="NRIndependentXeFGFrames"
+            labels={0:"Auto"} if key=="NRDLSSMFGDynamicMaximum" else {}
+            for n in range(1 if count else 2,fields[key]["max"]+1):
+                labels[n]=f"{n} ({n+1}x)" if count else f"{n}x"
+            choices[key]=labels
         choices["NRAutoFgFallback"]={0:"Off",1:"On"}
         choices["NRPreset"]["0"]="Auto"
         for index in range(2,5):

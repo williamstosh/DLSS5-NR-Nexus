@@ -204,6 +204,13 @@ namespace NexusSetup
                             if(f.Stage>0)caption=T("Pass %u").Replace("%u",f.Stage.ToString())+" · "+caption;
                             if(f.Key=="NRDLSSMFGModel")caption+=" (Streamline)";
                             if(f.Key=="NRAutoFgFallback")caption+=" (DX12 NR → Present)";
+                            if(f.Key=="NRPresentMVecUnits")caption+=" (DLSS-G)";
+                            if(f.Key=="NRDLSSMFGDynamicTarget"||f.Key=="NRIndependentFGDynamicTargetFps")
+                                caption+=" · 0 = "+T("Auto");
+                            if(f.Key=="NRStreamlineLimitFps"||f.Key=="NRIndependentFGOutputFps"||f.Key=="NRIndependentXeLLOutputFps")
+                                caption+=" · 0 = "+T("No extra FPS cap");
+                            if(f.Key.StartsWith("NRIndependentXeFGDynamic",StringComparison.Ordinal))caption="XeSS-FG · "+caption;
+                            if(f.Key.StartsWith("NRIndependentVFGDynamic",StringComparison.Ordinal))caption="VFG · "+caption;
                             if(f.Key=="NRSceneFeed")caption+=" · "+T("Depth and motion");
                             if(f.Key=="NRAmdFlowRefinement"||f.Key=="NRNvofPreset")
                                 children.Children.Add(Label(T(f.Key=="NRNvofPreset"?"NVIDIA Optical Flow":"AMD FidelityFX"),14,Muted));
@@ -232,6 +239,8 @@ namespace NexusSetup
                             Col(row,combo,1);
                         }else{
                             var input=new TextBox{Text=v,IsReadOnly=!enabled,Margin=new Thickness(2),MinHeight=28,Background=Surface,Foreground=Text,CaretBrush=Text,BorderBrush=BorderBrushColor,Padding=new Thickness(6,3,6,3),ToolTip=f.Minimum.HasValue?f.Minimum+" – "+f.Maximum:f.Availability};
+                            if(doc.SingleProfiles&&(f.Key=="NRDLSSMFGDynamicTarget"||f.Key=="NRStreamlineLimitFps"))
+                                input.ToolTip="0 / "+f.MinimumNonzero+" – "+f.Maximum+" FPS";
                             AutomationName(input,f.Key);bool initializing=false;
                             input.TextChanged+=(o,a)=>{if(!initializing)update(field,input.Text);};
                             editors[f.Key]=str=>{initializing=true;input.Text=str;initializing=false;};Col(row,input,1);
@@ -241,7 +250,9 @@ namespace NexusSetup
                 };
                 groups.Children.Add(expander);
             }
-            var bar=new WrapPanel(); var scopes=new[]{new ConfigChoice("quality",T("Quality")),new ConfigChoice("quality-multipass",T("Quality + Multi-Pass")),new ConfigChoice("full",T("Full backup"))};var scopeBox=new ComboBox{ItemsSource=scopes,DisplayMemberPath="Value",SelectedValuePath="Key",SelectedIndex=0,MinWidth=130,Margin=new Thickness(3)}; StyleConfigCombo(scopeBox);AutomationName(scopeBox,"PresetScope");bar.Children.Add(scopeBox);Func<string> scope=()=>Convert.ToString(scopeBox.SelectedValue??"quality");
+            var bar=new WrapPanel(); var scopes=new[]{new ConfigChoice("quality",T("Quality")),new ConfigChoice("quality-multipass",T("Quality + Multi-Pass")),new ConfigChoice("full",T("Full backup"))};var scopeBox=new ComboBox{ItemsSource=scopes,DisplayMemberPath="Value",SelectedValuePath="Key",SelectedIndex=0,MinWidth=130,Margin=new Thickness(3)}; StyleConfigCombo(scopeBox);AutomationName(scopeBox,"PresetScope");
+            if(!doc.SingleProfiles)bar.Children.Add(scopeBox);
+            Func<string> scope=()=>Convert.ToString(scopeBox.SelectedValue??"quality");
             bar.Children.Add(Btn("Save","SaveGameSettings",async()=>{
                 try{
                     var saved=await Task.Run(()=>config.Save(doc,changes));
@@ -254,6 +265,12 @@ namespace NexusSetup
                     else status.Text=saved.Reason;
                 }catch(Exception ex){status.Text=ex.Message;}
             },true));
+            if(doc.SingleProfiles){
+                var fileScope=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(8,0,4,0)};
+                fileScope.Children.Add(Label(T("Reset")+" / "+T("Export"),14,Muted));
+                fileScope.Children.Add(scopeBox);
+                bar.Children.Add(fileScope);
+            }
             bar.Children.Add(Btn("Reset","ResetGameSettings",()=>{try{preview(config.ResetValues(doc,scope()));}catch(Exception ex){status.Text=ex.Message;}}));
             bar.Children.Add(Btn("Import","ImportGamePreset",()=>{var file=new Microsoft.Win32.OpenFileDialog{Filter="NR Nexus (*.nrnexus.json)|*.nrnexus.json"};if(file.ShowDialog(dlg)==true)try{preview(config.ImportPreset(doc,file.FileName));}catch(Exception ex){status.Text=ex.Message;}}));
             bar.Children.Add(Btn("Export","ExportGamePreset",()=>{var file=new Microsoft.Win32.SaveFileDialog{Filter="NR Nexus (*.nrnexus.json)|*.nrnexus.json",AddExtension=true,DefaultExt=".nrnexus.json"};if(file.ShowDialog(dlg)==true)try{var oldValues=new Dictionary<NnmConfigField,string>();foreach(var field in doc.Fields.Where(x=>changes.ContainsKey(x.Key))){oldValues[field]=field.Value;field.Value=changes[field.Key];}try{config.ExportPreset(doc,file.FileName,scope(),changes);status.Text=T("Export");}finally{foreach(var item in oldValues)item.Key.Value=item.Value;}}catch(Exception ex){status.Text=ex.Message;}}));
