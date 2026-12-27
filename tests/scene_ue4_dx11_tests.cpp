@@ -1,0 +1,475 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#include <d3d11sdklayers.h>
+#include <d3dcompiler.h>
+#include <DirectXPackedVector.h>
+
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+// Count actual compiler entries without exposing a test hook in the decoder.
+static unsigned shader_compiles = 0;
+#define D3DCompile(...) (++shader_compiles, ::D3DCompile(__VA_ARGS__))
+#include "../temporal/scene_ue4_dx11.hpp"
+#undef D3DCompile
+#include "scene_ue4_fixture.hpp"
+
+namespace {
+
+using namespace renodx::addons::dlss5::scene_feed::dx11;
+using DirectX::PackedVector::XMConvertHalfToFloat;
+using ue4::test::Fixture;
+
+void Check(bool valid, const char* name) {
+  if (!valid) throw std::runtime_error(name);
+}
+
+template <class Pixel>
+std::vector<Pixel> Read(ID3D11DeviceContext* context, ID3D11Texture2D* texture) {
+  D3D11_TEXTURE2D_DESC desc{};
+  texture->GetDesc(&desc);
+  desc.BindFlags = 0;
+  desc.Usage = D3D11_USAGE_STAGING;
+  desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  ComPtr<ID3D11Device> device;
+  context->GetDevice(&device);
+  ComPtr<ID3D11Texture2D> staging;
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &staging)), "staging");
+  context->CopyResource(staging.Get(), texture);
+  std::vector<Pixel> pixels(static_cast<size_t>(desc.Width) * desc.Height);
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  Check(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "WARP completion");
+  for (UINT y = 0; y < desc.Height; ++y) {
+    std::memcpy(pixels.data() + y * desc.Width, static_cast<std::byte*>(mapped.pData) + y * mapped.RowPitch,
+                desc.Width * sizeof(Pixel));
+  }
+  context->Unmap(staging.Get(), 0);
+  return pixels;
+}
+
+void CheckBindings(const Fixture& fixture) {
+  ComPtr<ID3D11ComputeShader> shader;
+  auto* context = fixture.context.Get();
+  context->CSGetShader(&shader, nullptr, nullptr);
+  Check(shader == fixture.shader, "game CS restored");
+  for (UINT i = 0; i < 4; ++i) {
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    context->CSGetUnorderedAccessViews(i, 1, &uav);
+    Check(uav.Get() == (i == 0 ? fixture.output.Get() : nullptr), "game UAVs restored");
+  }
+  for (UINT i = 0; i < fixture.srvs.size(); ++i) {
+    ComPtr<ID3D11ShaderResourceView> srv;
+    context->CSGetShaderResources(i, 1, &srv);
+    Check(srv == fixture.srvs[i], "game SRVs restored");
+  }
+  ComPtr<ID3D11Buffer> buffer;
+  context->CSGetConstantBuffers(0, 1, &buffer);
+  Check(buffer == fixture.globals, "b0 restored");
+  context->CSGetConstantBuffers(1, 1, &buffer);
+  Check(buffer == fixture.view, "b1 restored");
+}
+
+void CheckMetadata(const Fixture& fixture) {
+  const auto& pass = fixture.pass;
+  ue4::Fields fields;
+  Check(ue4::ReadView(pass, fixture.resources, &fields) && fields.camera_known
+            && fields.pre_exposure_known && fields.previous_jitter_known, "valid CPU view");
+  Check(fields.frame.sequence == pass.frame.sequence && fields.frame.epoch == pass.frame.epoch
+            && fields.pass_index == pass.index && fields.width == pass.frame.width && fields.height == pass.frame.height
+            && fields.output_id == pass.outputs[0].id && fields.history_id == pass.inputs[5].id
+            && fields.color_id == pass.inputs[1].id, "frame and surface identity");
+  Check(std::abs(fields.jitter_x - 0.25f) < 1e-6f && std::abs(fields.jitter_y + 0.5f) < 1e-6f
+            && fields.view_to_clip[8] == 0 && fields.view_to_clip[9] == 0
+            && fields.clip_to_previous[8] == 0.25f, "pixel jitter and non-jittered projection");
+  auto bad = pass;
+  bad.inputs[3].width = 1;
+  Check(!ue4::Matches(bad), "placeholder velocity");
+  bad = pass;
+  bad.shader.crc32 ^= 1;
+  Check(!ue4::Matches(bad), "unknown permutation");
+  bad = pass;
+  bad.inputs[3].format = DXGI_FORMAT_R16G16_FLOAT;
+  Check(!ue4::Matches(bad), "wrong encoding");
+  bad = pass;
+  bad.inputs[4].id = bad.inputs[1].id;
+  Check(!ue4::Matches(bad), "mismatched stencil");
+  bad = pass;
+  bad.inputs[5].id = bad.outputs[0].id;
+  Check(!ue4::Matches(bad), "aliased history");
+  bad = pass;
+  ++bad.groups[0];
+  Check(!ue4::Matches(bad), "dispatch extent");
+  auto cb = fixture.resources;
+  cb.constants_valid = false;
+  Check(!ue4::ReadView(pass, cb, &fields) && !fields.frame.sequence, "missing bytes clear previous fields");
+  cb = fixture.resources;
+  cb.globals[8] = std::byte{1};
+  Check(!ue4::ReadView(pass, cb, &fields), "integer camera cut");
+  cb = fixture.resources;
+  cb.globals[20 * 16] = std::byte{1};
+  Check(!ue4::ReadView(pass, cb, &fields), "cropped TAA samples");
+  cb = fixture.resources;
+  std::memset(cb.view.data() + 126 * 16, 0, 8);
+  Check(!ue4::ReadView(pass, cb, &fields), "jitter disagrees with projection");
+  cb = fixture.resources;
+  std::memset(cb.globals.data() + 28 * 16, 0, 8);
+  Check(!ue4::ReadView(pass, cb, &fields), "TAA pixel offset disagrees with projection");
+  cb = fixture.resources;
+  const float reciprocal_pair[]{.125f, 8.f};
+  const float history_scale = .75f;
+  const float previous[]{-.5f / pass.frame.width, .25f / pass.frame.height};
+  std::memcpy(cb.view.data() + 135 * 16 + 4, reciprocal_pair, sizeof(reciprocal_pair));
+  std::memcpy(cb.view.data() + 126 * 16 + 8, previous, sizeof(previous));
+  std::memcpy(cb.globals.data(), &history_scale, sizeof(history_scale));
+  Check(ue4::ReadView(pass, cb, &fields) && fields.pre_exposure == .125f
+            && fields.history_pre_exposure_scale == .75f && std::abs(fields.previous_jitter_x + .25f) < 1e-6f
+            && std::abs(fields.previous_jitter_y + .125f) < 1e-6f, "real pre-exposure and previous jitter");
+  std::memcpy(cb.view.data() + 135 * 16 + 8, &history_scale, sizeof(history_scale));
+  Check(!ue4::ReadView(pass, cb, &fields), "inconsistent pre-exposure");
+  cb = fixture.resources;
+  cb.globals[24 * 16 + 3] = std::byte{0x3f};
+  Check(!ue4::ReadView(pass, cb, &fields), "shifted output");
+  cb = fixture.resources;
+  const float bad_matrix = std::numeric_limits<float>::infinity();
+  std::memcpy(cb.view.data() + 123 * 16, &bad_matrix, sizeof(float));
+  Check(!ue4::ReadView(pass, cb, &fields), "nonfinite matrix");
+  cb = fixture.resources;
+  std::memset(cb.view.data() + 122 * 16, 0, 16);
+  Check(!ue4::ReadView(pass, cb, &fields), "singular camera");
+}
+
+void CheckDispatch(ID3D11DeviceContext* context) {
+  constexpr UINT W = 31, H = 19;
+  std::vector<uint64_t> z(W * H, std::bit_cast<uint32_t>(0.25f));
+  z[3] = 0;
+  z[4] = std::bit_cast<uint32_t>(std::numeric_limits<float>::quiet_NaN());
+  z[5] = std::bit_cast<uint32_t>(1.0f);
+  Fixture fixture;
+  Check(fixture.Setup(context, W, H, z), "pass setup");
+  CheckMetadata(fixture);
+  auto& pass = fixture.pass;
+  auto& resources = fixture.resources;
+  using Half4 = std::array<uint16_t, 4>;
+  std::vector<Half4> encoded(W * H);
+  encoded[1] = {49119, 40943, 0, 0};
+  encoded[2] = {32767, 32767, 0, 0};
+  context->UpdateSubresource(resources.inputs[3].Get(), 0, nullptr, encoded.data(), W * sizeof(Half4), 0);
+  ue4::Decoder decoder;
+  ue4::Fields fields;
+  const auto cold = shader_compiles;
+  Check(decoder.Decode(context, pass, resources, &fields) && !fields.color, "guides only");
+  CheckBindings(fixture);
+  context->CSSetShaderResources(2, 1, fixture.srvs[4].GetAddressOf());
+  Check(!decoder.Decode(context, pass, resources, &fields), "rebound stencil view on same depth resource");
+  fixture.Bind();
+  Check(decoder.Decode(context, pass, resources, &fields), "restored depth view");
+  Check(shader_compiles == cold + 1, "repeated guide reads reuse the compute shader");
+  const auto motion = Read<std::array<uint16_t, 2>>(context, fields.motion.Get());
+  const auto depth = Read<float>(context, fields.depth.Get());
+  const auto coverage = Read<uint8_t>(context, fields.coverage.Get());
+  const auto vector = [&](size_t i, float x, float y, uint8_t source) {
+    return std::abs(XMConvertHalfToFloat(motion[i][0]) - x) < .0004f
+        && std::abs(XMConvertHalfToFloat(motion[i][1]) - y) < .0004f && coverage[i] == source;
+  };
+  Check(vector(0, .03125f, .0625f, 1) && vector(W * H - 1, .03125f, .0625f, 1), "camera and dispatch edge");
+  Check(vector(1, -.5f, .25f, 2) && vector(2, 0, 0, 2), "dynamic signs and native zero");
+  Check(vector(3, 0, 0, 1) && vector(4, 0, 0, 0) && vector(5, .125f, .25f, 1), "sky, invalid and near");
+  Check(depth[0] == .25f && depth[1] == .25f && depth[3] == 0 && depth[4] == 0 && depth[5] == 1, "device Z");
+  fixture.UseGpuView();
+  auto gpu = resources;
+  gpu.view.fill(std::byte{0xff});  // No valid CPU bytes. The bound b1 is untouched.
+  Check(decoder.Decode(context, pass, gpu, &fields, true) && !fields.color && !fields.camera_known
+            && !fields.previous_jitter_known && !fields.pre_exposure_known
+            && fields.clip_to_previous == std::array<float, 16>{} && fields.view_to_clip == std::array<float, 16>{}
+            && fields.jitter_x == .25f && fields.jitter_y == -.5f && fields.history_pre_exposure_scale == 1.f,
+        "GPU-only view exposes current b0 jitter but no CPU camera or private color");
+  Check(Read<std::array<uint16_t, 2>>(context, fields.motion.Get()) == motion
+            && Read<float>(context, fields.depth.Get()) == depth && Read<uint8_t>(context, fields.coverage.Get()) == coverage,
+        "GPU-only view matches verified CPU motion and depth");
+  Check(!decoder.Commit(context, pass, gpu, resources.inputs[5].Get()), "GPU-only view has no write ticket");
+  CheckBindings(fixture);
+  gpu.globals_valid = false;
+  Check(!decoder.Decode(context, pass, gpu, &fields), "missing b0");
+  gpu = resources;
+  gpu.view_bound = false;
+  Check(!decoder.Decode(context, pass, gpu, &fields), "unproven b1");
+  gpu = resources;
+  gpu.view_size -= 16;
+  Check(!decoder.Decode(context, pass, gpu, &fields), "short b1 range");
+  gpu = resources;
+  gpu.view_buffer = fixture.globals;
+  Check(!decoder.Decode(context, pass, gpu, &fields), "rebound b1");
+
+  ComPtr<ID3D11Device> device;
+  context->GetDevice(&device);
+  ComPtr<ID3D11DeviceContext1> ranged;
+  Check(SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&ranged))), "D3D11.1 range support");
+  constexpr UINT FIRST = 16, COUNT = 160;
+  std::array<std::byte, (FIRST + COUNT) * 16> data{};
+  std::memcpy(data.data() + 16 * FIRST, resources.view.data(), resources.view.size());
+  D3D11_BUFFER_DESC desc{.ByteWidth = sizeof(data), .Usage = D3D11_USAGE_DYNAMIC,
+                         .BindFlags = D3D11_BIND_CONSTANT_BUFFER, .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE};
+  const D3D11_SUBRESOURCE_DATA initial{data.data()};
+  gpu = resources;
+  Check(SUCCEEDED(device->CreateBuffer(&desc, &initial, &gpu.view_buffer)), "dynamic b1");
+  gpu.view_bytes = sizeof(data);
+  gpu.view_offset = FIRST * 16;
+  gpu.view_size = COUNT * 16;
+  ranged->CSSetConstantBuffers1(1, 1, gpu.view_buffer.GetAddressOf(), &FIRST, &COUNT);
+  Check(decoder.Decode(context, pass, gpu, &fields) && Read<uint8_t>(context, fields.coverage.Get()) == coverage,
+        "live b1 nonzero offset");
+  gpu.view_offset = 0;
+  Check(!decoder.Decode(context, pass, gpu, &fields), "stale b1 offset on the same buffer");
+  gpu = resources;
+  const auto valid_view = resources.view;
+  std::memset(resources.view.data() + 123 * 16, 0, 16);
+  fixture.Bind();
+  Check(decoder.Decode(context, pass, gpu, &fields), "camera failure retains depth and dynamic data");
+  const auto rejected = Read<uint8_t>(context, fields.coverage.Get());
+  Check(rejected[0] == 0 && rejected[1] == 2 && rejected[2] == 2 && rejected.back() == 0
+            && Read<float>(context, fields.depth.Get()) == depth, "invalid GPU camera never reconstructs");
+  resources.view = valid_view;
+  fixture.UseCpuView();
+  const float behind = -4.f;
+  std::memcpy(resources.view.data() + 124 * 16 + 12, &behind, sizeof(behind));
+  fixture.Bind();
+  Check(decoder.Decode(context, pass, resources, &fields, true) && fields.color, "private color");
+  const auto invalid = Read<uint8_t>(context, fields.coverage.Get());
+  Check(invalid[0] == 0 && invalid[1] == 2 && invalid[5] == 0, "nonpositive homogeneous W");
+  CheckBindings(fixture);
+  auto changed = pass;
+  ++changed.frame.sequence;
+  Check(!decoder.Commit(context, changed, resources, fields.color.Get()), "no cross-frame commit");
+  Check(decoder.Decode(context, pass, resources, &fields, true)
+            && !decoder.Commit(context, pass, resources, resources.outputs[0].Get()), "no in-place alias");
+  Check(Read<Half4>(context, resources.outputs[0].Get())[0] == Half4{0x4000, 0x4000, 0x4000, 0x4000},
+        "preflight failure leaves original output");
+  Check(decoder.Decode(context, pass, resources, &fields, true)
+            && decoder.Commit(context, pass, resources, fields.color.Get())
+            && !decoder.Commit(context, pass, resources, fields.color.Get()), "one output write");
+  CheckBindings(fixture);
+  const auto pixels = Read<Half4>(context, resources.outputs[0].Get());
+  Check(pixels.front() == Half4{0x3c00, 0x3c00, 0x3c00, 0} && pixels.back() == pixels.front(), "RGB and zero alpha");
+  resources.constants_valid = false;
+  Check(!decoder.Decode(context, pass, resources, &fields) && !fields.motion && !fields.depth, "stale fields rejected");
+  decoder.Reset();
+  context->ClearState();
+}
+
+void CheckIndirect(ID3D11DeviceContext* context) {
+  Fixture fixture;
+  Check(fixture.Setup(context, 31, 19), "indirect fixture");
+  auto& pass = fixture.pass;
+  auto& resources = fixture.resources;
+  ComPtr<ID3D11Device> device;
+  context->GetDevice(&device);
+  // A distinctive fallback value also verifies that t0 and the original b1
+  // are restored before the second indirect dispatch.
+  constexpr char fallback[] = R"hlsl(
+    Texture2D<float4> adaptation : register(t0);
+    cbuffer View : register(b1) { float4 exposure : packoffset(c135); };
+    RWTexture2D<float4> output : register(u0);
+    [numthreads(8, 8, 1)]
+    void main(uint3 tid : SV_DispatchThreadID) {
+      uint2 extent;
+      output.GetDimensions(extent.x, extent.y);
+      if (all(tid.xy < extent)) output[tid.xy] = float4(exposure.y, adaptation.Load(int3(0,0,0)).x, exposure.z, .5);
+    }
+  )hlsl";
+  ComPtr<ID3DBlob> code;
+  Check(SUCCEEDED(D3DCompile(fallback, sizeof(fallback) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0",
+                             0, 0, &code, nullptr))
+            && SUCCEEDED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &fixture.shader))
+            && SUCCEEDED(fixture.shader->SetPrivateData(internal::SHADER_KEY, sizeof(pass.shader), &pass.shader)),
+        "synthetic fallback");
+  const float pair[]{.25f, 4.f};
+  std::memcpy(resources.view.data() + 135 * 16 + 4, pair, sizeof(pair));
+  fixture.UseGpuView();
+  fixture.Bind();
+  D3D11_BUFFER_DESC desc{.ByteWidth = 32, .MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS};
+  ComPtr<ID3D11Buffer> arguments;
+  Check(SUCCEEDED(device->CreateBuffer(&desc, nullptr, &arguments)), "indirect arguments");
+  const uint32_t use_private[]{pass.groups[0], pass.groups[1], 1, 0, 0, 0, 0, 0};
+  const uint32_t use_original[]{0, 0, 0, 0, pass.groups[0], pass.groups[1], 1, 0};
+  context->UpdateSubresource(arguments.Get(), 0, nullptr, use_private, 0, 0);
+  ue4::Decoder decoder;
+  const auto cold = shader_compiles;
+  ue4::Fields fields;
+  using Half4 = std::array<uint16_t, 4>;
+  const auto prepare = [&] {
+    return decoder.Decode(context, pass, resources, &fields, true, true) && fields.scene_linear
+        && fields.color && !fields.pre_exposure_known && !fields.camera_known;
+  };
+  Check(prepare(), "GPU private color");
+  Check(Read<Half4>(context, fields.color.Get()).front() == Half4{0x4400, 0x4400, 0x4400, 0x3c00}, "linear RGB");
+  Check(!decoder.Commit(context, pass, resources, fields.color.Get()), "no unconditional GPU-only commit");
+  Check(prepare() && !decoder.CommitIndirect(context, pass, resources, fields.color.Get(), fixture.globals.Get()),
+        "illegal argument buffer rejected");
+  Check(decoder.LastFailure() == ue4::WriteFailure::ARG_DESC, "argument failure classified");
+  ComPtr<ID3D11Device> other;
+  Check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
+                                    &other, nullptr, nullptr)), "independent WARP device");
+  D3D11_TEXTURE2D_DESC color_desc{};
+  fields.color->GetDesc(&color_desc);
+  ComPtr<ID3D11Texture2D> foreign_color;
+  ComPtr<ID3D11Buffer> foreign_arguments;
+  Check(SUCCEEDED(other->CreateTexture2D(&color_desc, nullptr, &foreign_color))
+            && SUCCEEDED(other->CreateBuffer(&desc, nullptr, &foreign_arguments)), "foreign resources");
+  Check(prepare() && !decoder.CommitIndirect(context, pass, resources, foreign_color.Get(), arguments.Get())
+            && decoder.LastFailure() == ue4::WriteFailure::RESULT_DEVICE, "different result device");
+  Check(prepare() && !decoder.CommitIndirect(context, pass, resources, fields.color.Get(), foreign_arguments.Get())
+            && decoder.LastFailure() == ue4::WriteFailure::ARG_DEVICE, "different argument device");
+  Check(prepare(), "prepare stale b0");
+  context->CSSetConstantBuffers(0, 1, fixture.view.GetAddressOf());
+  Check(!decoder.CommitIndirect(context, pass, resources, fields.color.Get(), arguments.Get())
+            && decoder.LastFailure() == ue4::WriteFailure::GLOBALS, "rebound b0 rejected");
+  fixture.Bind();
+  Check(prepare(), "prepare stale t2");
+  context->CSSetShaderResources(2, 1, fixture.srvs[4].GetAddressOf());
+  Check(!decoder.CommitIndirect(context, pass, resources, fields.color.Get(), arguments.Get())
+            && decoder.LastFailure() == ue4::WriteFailure::INPUT2, "rebound t2 rejected");
+  fixture.Bind();
+  Check(prepare(), "prepare stale u0");
+  ID3D11UnorderedAccessView* unbound = nullptr;
+  context->CSSetUnorderedAccessViews(0, 1, &unbound, nullptr);
+  Check(!decoder.CommitIndirect(context, pass, resources, fields.color.Get(), arguments.Get())
+            && decoder.LastFailure() == ue4::WriteFailure::OUTPUT, "missing u0 rejected");
+  fixture.Bind();
+  Check(Read<Half4>(context, resources.outputs[0].Get()).front() == Half4{0x4000, 0x4000, 0x4000, 0x4000},
+        "failed indirect preflight leaves game output untouched");
+  Check(prepare() && decoder.CommitIndirect(context, pass, resources, fields.color.Get(), arguments.Get())
+            && !decoder.CommitIndirect(context, pass, resources, fields.color.Get(), arguments.Get()), "one transaction");
+  CheckBindings(fixture);
+  Check(Read<Half4>(context, resources.outputs[0].Get()).back() == Half4{0x3c00, 0x3c00, 0x3c00, 0},
+        "private RGB re-exposed once with original alpha");
+  std::memset(resources.view.data() + 123 * 16, 0, 16);
+  fixture.Bind();
+  context->UpdateSubresource(arguments.Get(), 0, nullptr, use_original, 0, 0);
+  Check(prepare() && Read<Half4>(context, fields.color.Get()).front() == Half4{0, 0, 0, 0x3c00},
+        "invalid view has finite private input");
+  Check(decoder.CommitIndirect(context, pass, resources, fields.color.Get(), arguments.Get()), "submit original route");
+  Check(shader_compiles == cold + 2, "GPU view keeps the decode and conditional write shaders across frames");
+  CheckBindings(fixture);
+  Check(Read<Half4>(context, resources.outputs[0].Get()).back() == Half4{0x3400, 0x3c00, 0x4400, 0x3800},
+        "fallback executes original CS with game inputs");
+  context->ClearState();
+}
+
+void CheckUpsampling(ID3D11DeviceContext* context) {
+  Fixture fixture;
+  constexpr UINT W = 31, H = 19, OW = 62, OH = 38;
+  Check(fixture.SetupTaau(context, W, H, OW, OH), "temporal upsampling fixture");
+  auto& pass = fixture.pass;
+  auto& resources = fixture.resources;
+  ue4::Decoder decoder;
+  ue4::Fields fields;
+  Check(ue4::ReadView(pass, resources, &fields) && fields.width == W && fields.height == H
+            && fields.frame.width == OW && fields.frame.height == OH && fields.camera_known
+            && std::abs(fields.jitter_x - .25f) < 1e-6f && std::abs(fields.jitter_y + .5f) < 1e-6f,
+        "independent render and history extents");
+  auto wrong = pass;
+  wrong.shader.size = ue4::SHADER_BYTES;
+  Check(!ue4::Matches(wrong), "wrong TAAU byte count");
+  wrong = pass;
+  wrong.shader.crc32 = ue4::SHADER_CRC32;
+  wrong.shader.size = ue4::SHADER_BYTES;
+  Check(!ue4::Matches(wrong), "native TAA cannot upscale");
+  auto cb = resources;
+  cb.globals[8] = std::byte{1};
+  Check(!ue4::ReadView(pass, cb, &fields), "TAAU camera cut");
+  for (size_t index : {19u, 20u, 21u, 22u, 23u, 24u, 27u, 28u}) {
+    cb = resources;
+    std::memset(cb.globals.data() + index * 16, 0, 16);
+    Check(!ue4::ReadView(pass, cb, &fields), "inconsistent TAAU extent, ratio or clamp");
+  }
+  // Simulate pool rounding independently of the actual sampled rectangle.
+  auto padded = pass;
+  cb = resources;
+  for (size_t i = 1; i <= 4; ++i) {
+    padded.inputs[i].width = W + 1;
+    padded.inputs[i].height = H + 5;
+  }
+  const float allocation[]{32, 24, 1.f / 32, 1.f / 24};
+  std::memcpy(cb.globals.data() + 19 * 16, allocation, sizeof(allocation));
+  Check(ue4::ReadView(padded, cb, &fields) && fields.width == W && fields.height == H, "pool padding excluded");
+  Check(decoder.Decode(context, pass, resources, &fields, true), "CPU-view TAAU");
+  Check(!decoder.Commit(context, pass, resources, fields.color.Get())
+            && decoder.LastFailure() == ue4::WriteFailure::RESULT_DESC, "render-size result cannot replace history");
+  ComPtr<ID3D11Device> device;
+  context->GetDevice(&device);
+  D3D11_TEXTURE2D_DESC desc{};
+  resources.outputs[0]->GetDesc(&desc);
+  ComPtr<ID3D11Texture2D> scratch;
+  ComPtr<ID3D11UnorderedAccessView> target;
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &scratch))
+            && SUCCEEDED(device->CreateUnorderedAccessView(scratch.Get(), nullptr, &target)), "TAAU SDK target");
+  const float white[]{1, 1, 1, 1};
+  context->ClearUnorderedAccessViewFloat(target.Get(), white);
+  Check(decoder.Decode(context, pass, resources, &fields, true)
+            && decoder.Commit(context, pass, resources, scratch.Get()) && decoder.LastFailure() == ue4::WriteFailure::NONE,
+        "full-size CPU-approved history commit");
+  using Half4 = std::array<uint16_t, 4>;
+  Check(Read<Half4>(context, resources.outputs[0].Get()).back() == Half4{0x3c00, 0x3c00, 0x3c00, 0},
+        "last output texel written");
+  const auto output = fields.output_id;
+  Check(fixture.Advance(.25f) && ue4::ReadView(pass, resources, &fields)
+            && fields.history_id == output && fields.history_pre_exposure_scale == .25f
+            && std::abs(fields.previous_jitter_x - .25f) < 1e-6f && std::abs(fields.jitter_x + .25f) < 1e-6f,
+        "TAAU history and phase use render pixels");
+  fixture.UseGpuView();
+  Check(decoder.Decode(context, pass, resources, &fields, true, true) && fields.scene_linear,
+        "GPU-only TAAU");
+  const auto linear = Read<Half4>(context, fields.color.Get());
+  const auto coverage = Read<uint8_t>(context, fields.coverage.Get());
+  Check(linear.size() == W * H && linear.back() == Half4{0x4400, 0x4400, 0x4400, 0x3c00}
+            && coverage.size() == W * H && coverage.back() == 1, "active guides and normalized RGB");
+  const uint32_t groups[]{pass.groups[0], pass.groups[1], 1, 0, 0, 0, 0, 0};
+  const D3D11_SUBRESOURCE_DATA initial{groups};
+  const D3D11_BUFFER_DESC args{.ByteWidth = sizeof(groups), .MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS};
+  ComPtr<ID3D11Buffer> arguments;
+  Check(SUCCEEDED(device->CreateBuffer(&args, &initial, &arguments))
+            && decoder.CommitIndirect(context, pass, resources, scratch.Get(), arguments.Get())
+            && Read<Half4>(context, resources.outputs[0].Get()).back() == Half4{0x3400, 0x3400, 0x3400, 0},
+        "GPU-only TAAU re-exposes full-size history");
+  CheckBindings(fixture);
+  context->ClearState();
+}
+
+}  // namespace
+
+int main() try {
+  ComPtr<ID3D11Device> device;
+  ComPtr<ID3D11DeviceContext> context;
+  Check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_DEBUG,
+                                    nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)), "debug WARP");
+  ComPtr<ID3D11InfoQueue> queue;
+  Check(SUCCEEDED(device.As(&queue)), "debug messages");
+  CheckDispatch(context.Get());
+  CheckIndirect(context.Get());
+  CheckUpsampling(context.Get());
+  for (uint64_t i = 0; i < queue->GetNumStoredMessages(); ++i) {
+    SIZE_T size = 0;
+    Check(SUCCEEDED(queue->GetMessage(i, nullptr, &size)), "message size");
+    std::vector<std::byte> bytes(size);
+    auto* message = reinterpret_cast<D3D11_MESSAGE*>(bytes.data());
+    Check(SUCCEEDED(queue->GetMessage(i, message, &size)), "read debug message");
+    Check(message->Severity > D3D11_MESSAGE_SEVERITY_WARNING, message->pDescription);
+  }
+  std::cout << "WARP UE4 pass, constants, motion, depth, state and history write OK\n";
+#if defined(NR_NEXUS_DEV_CONTROL)
+  std::cout << "PASS scene-ue4-dx11 dev=1\n";
+#else
+  std::cout << "PASS scene-ue4-dx11 dev=0\n";
+#endif
+  return 0;
+} catch (const std::exception& error) {
+  std::cerr << error.what() << '\n';
+  return 1;
+}
