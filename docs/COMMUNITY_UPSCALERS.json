@@ -1,0 +1,295 @@
+{
+  "reviewed": "2026-12-27",
+  "projects": [
+    {
+      "repository": "Filoppi/Luma-Framework",
+      "revision": "95e68957431ba5adce2e67c6dfe148d96a17f49f",
+      "wikiRevision": "760d045fa5f3a4a7f8d2a9722a9d9ba07bef46d4",
+      "games": [
+        "Stray"
+      ],
+      "catalog": "https://github.com/Filoppi/Luma-Framework/wiki",
+      "install": "https://github.com/Filoppi/Luma-Framework/wiki",
+      "upstream": "ReShade. Check the Super Resolution column for Unreal Engine games. HDR alone does not imply DLSS or FSR.",
+      "nexus": "partial",
+      "evidence": {
+        "game": "Stray",
+        "api": "DX11",
+        "result": "FSR 3.1.2 replaced by DLSS in 549 of 549 sampled calls",
+        "pluginVersion": null,
+        "source": "releases/v1.4.1.md"
+      }
+    },
+    {
+      "repository": "cdozdil/UnityUpscalerBridge",
+      "revision": "8bfb918f1540a1c06502eedfbd7d200eb69f305e",
+      "games": [],
+      "catalog": "https://github.com/cdozdil/UnityUpscalerBridge/blob/master/COMPATIBILITY.md",
+      "install": "https://github.com/cdozdil/UnityUpscalerBridge#install",
+      "upstream": "Unity 2019+. OptiScaler plugin or standalone DLSS via ASI loader on RTX. Check Upscales for each game.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "Gabarsolon/dlss-addons",
+      "revision": "e746779a2cc55bd420dba42827754e80baefcda3",
+      "games": [
+        "Need for Speed (2015)",
+        "Watch Dogs (2014)",
+        "Assassin's Creed Syndicate",
+        "theHunter: Call of the Wild",
+        "Resident Evil 3 (2020)",
+        "Resident Evil 2 (2019)",
+        "The Evil Within",
+        "The Evil Within 2",
+        "Wolfenstein: The New Order"
+      ],
+      "catalog": "https://github.com/Gabarsolon/dlss-addons#readme",
+      "install": "https://github.com/Gabarsolon/dlss-addons#readme",
+      "upstream": "ReShade add-ons. Each game has its own requirements and release tag. Some builds are pre-releases.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "teemupynnonen/days-gone-dlss",
+      "revision": "827b966f6f6bb392010b997ed315f2e8be31e477",
+      "games": [
+        "Days Gone"
+      ],
+      "install": "https://github.com/teemupynnonen/days-gone-dlss#install",
+      "upstream": "ReShade 6.8+ with full add-on support. Steam builds 19221447 and 10034136. DLSS or FSR.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/RE2DLSS",
+      "revision": "873e471d18ff6237563d1fd8f0ab3e4d39c73993",
+      "games": [
+        "Resident Evil 2 (2019)"
+      ],
+      "install": "https://github.com/GreatDanish1026/RE2DLSS#readme",
+      "upstream": "DX12. REFramework plugin, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/RE3DLSS",
+      "revision": "a2c03d30c9adf30a243f0d18728f65039630f573",
+      "games": [
+        "Resident Evil 3 (2020)"
+      ],
+      "install": "https://github.com/GreatDanish1026/RE3DLSS#readme",
+      "upstream": "DX12. REFramework plugin, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/RE4DLSS",
+      "revision": "26cb0247dad6fb8f5676af10ef936802f16ac6ed",
+      "games": [
+        "Resident Evil 4 (2023)"
+      ],
+      "install": "https://github.com/GreatDanish1026/RE4DLSS#readme",
+      "upstream": "DX12. REFramework plugin, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/RE7DLSS",
+      "revision": "19386c6c2ccc14e9f091fe1d4deb2e8602dfdbdb",
+      "games": [
+        "Resident Evil 7"
+      ],
+      "install": "https://github.com/GreatDanish1026/RE7DLSS#readme",
+      "upstream": "DX12. REFramework plugin, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/VillageDLSS",
+      "revision": "9fcb59ab4ccc35f245eddd5a4f2187e59dfa3463",
+      "games": [
+        "Resident Evil Village"
+      ],
+      "install": "https://github.com/GreatDanish1026/VillageDLSS#readme",
+      "upstream": "DX12. REFramework plugin, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/DMC5DLSS",
+      "revision": "239dc9482e53dfc5fef8d3d0567c874567f9254d",
+      "games": [
+        "Devil May Cry 5"
+      ],
+      "install": "https://github.com/GreatDanish1026/DMC5DLSS#readme",
+      "upstream": "DX12. REFramework plugin, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/RE2DLSS-DX11",
+      "revision": "672538482fd617d5c6e9cf634ddfd0e65d0b8892",
+      "games": [
+        "Resident Evil 2 (2019)"
+      ],
+      "install": "https://github.com/GreatDanish1026/RE2DLSS-DX11#readme",
+      "upstream": "DX11 non-RT. REFramework plugin, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/RE3DLSS-DX11",
+      "revision": "d75f833b87e530b38053e379b3b0f4ae16ebd1e6",
+      "games": [
+        "Resident Evil 3 (2020)"
+      ],
+      "install": "https://github.com/GreatDanish1026/RE3DLSS-DX11#readme",
+      "upstream": "DX11 non-RT. REFramework plugin, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/RE7DLSS-DX11",
+      "revision": "16175b76569380407d87683ae05866f85824f964",
+      "games": [
+        "Resident Evil 7"
+      ],
+      "install": "https://github.com/GreatDanish1026/RE7DLSS-DX11#readme",
+      "upstream": "DX11 non-RT. REFramework plugin, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/StrayDLSS",
+      "revision": "74ab9ac12973f5182c1809b86be742c97be33c8e",
+      "games": [
+        "Stray"
+      ],
+      "install": "https://github.com/GreatDanish1026/StrayDLSS#readme",
+      "upstream": "DX11 or DX12. ReShade add-on, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/VisageDLSS",
+      "revision": "74979dfe60e0181c54533af5ff387b972a49a765",
+      "games": [
+        "Visage"
+      ],
+      "install": "https://github.com/GreatDanish1026/VisageDLSS#readme",
+      "upstream": "DX11. ReShade add-on, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/DyingLightDLSS",
+      "revision": "2e7faa676d7a0a0d4f97030f8025d5f008823410",
+      "games": [
+        "Dying Light (2015)"
+      ],
+      "install": "https://github.com/GreatDanish1026/DyingLightDLSS#readme",
+      "upstream": "DX11. ReShade add-on, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/DigimonDLSS",
+      "revision": "66ea6abccd2c9b7cb068c199400c732d41b52bd8",
+      "games": [
+        "Digimon Story: Time Stranger"
+      ],
+      "install": "https://github.com/GreatDanish1026/DigimonDLSS#readme",
+      "upstream": "DX11. ReShade add-on, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/The-Quarry---DLSS",
+      "revision": "c1b240586242b7f2f758f04041e670ace106eaea",
+      "games": [
+        "The Quarry"
+      ],
+      "install": "https://github.com/GreatDanish1026/The-Quarry---DLSS#readme",
+      "upstream": "DX12. ReShade add-on, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/DarkPicturesDLSS",
+      "revision": "bf3e81a0b40934aea8ff46c4e7223e0fbef30e41",
+      "games": [
+        "Man of Medan",
+        "Little Hope",
+        "House of Ashes",
+        "The Devil in Me"
+      ],
+      "install": "https://github.com/GreatDanish1026/DarkPicturesDLSS#readme",
+      "upstream": "DX12. ReShade add-on, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/TrueColorsDLSS",
+      "revision": "e4864e1565cd3671b6513eb65ed21505fecfb9fd",
+      "games": [
+        "Life is Strange: True Colors"
+      ],
+      "install": "https://github.com/GreatDanish1026/TrueColorsDLSS#readme",
+      "upstream": "DX12. ReShade add-on, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/DoubleExposureDLSS",
+      "revision": "c763ee7d4133e4da2b86b20ef6adb4341d43ed44",
+      "games": [
+        "Life is Strange: Double Exposure"
+      ],
+      "install": "https://github.com/GreatDanish1026/DoubleExposureDLSS#readme",
+      "upstream": "DX12. ReShade add-on, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/ReunionDLSS",
+      "revision": "06debfbe9b3f3982ba24b79c9a91cecd213cdfd8",
+      "games": [
+        "Life is Strange: Reunion"
+      ],
+      "install": "https://github.com/GreatDanish1026/ReunionDLSS#readme",
+      "upstream": "DX12. ReShade add-on, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/CallistoDLSS",
+      "revision": "6a253b2096d055a6901d6c68cabddf88a7ea9102",
+      "games": [
+        "The Callisto Protocol"
+      ],
+      "install": "https://github.com/GreatDanish1026/CallistoDLSS#readme",
+      "upstream": "DX12. ReShade add-on, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/DeadIsland2DLSS",
+      "revision": "e6091bae8860f2fb66b5a9bd543b9e514149cb5b",
+      "games": [
+        "Dead Island 2"
+      ],
+      "install": "https://github.com/GreatDanish1026/DeadIsland2DLSS#readme",
+      "upstream": "DX12. ReShade add-on, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/NobodyDLSS",
+      "revision": "a65d16077d5df57c36764cee1970f3778a0ac08f",
+      "games": [
+        "Nobody Wants to Die"
+      ],
+      "install": "https://github.com/GreatDanish1026/NobodyDLSS#readme",
+      "upstream": "DX12. ReShade add-on, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/StageTourDLSS",
+      "revision": "25457ee720ec98c6b3977592b46c2130a51782a3",
+      "games": [
+        "Stage Tour"
+      ],
+      "install": "https://github.com/GreatDanish1026/StageTourDLSS#readme",
+      "upstream": "DX11. Standalone version.dll, DLSS.",
+      "nexus": "unknown"
+    },
+    {
+      "repository": "GreatDanish1026/RE6DLSS",
+      "revision": "82d2d81e00ef07ebd0a7633506a326361b3237bd",
+      "games": [
+        "Resident Evil 6"
+      ],
+      "install": "https://github.com/GreatDanish1026/RE6DLSS#readme",
+      "upstream": "DX9 32-bit. ReShade add-on with 64-bit helper, native DLAA only.",
+      "nexus": "unknown"
+    }
+  ]
+}
