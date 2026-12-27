@@ -7,6 +7,7 @@
 Use Python 3.10+ with NumPy and Pillow. Point the analyzer at **one** sample directory, such as the
 folder containing the D3D11 `<frame>-<pass>.json` records. A native Upscaled
 `nr-nexus-upscaled-replay-v1` directory with `frame-0.meta` also works. Keep captures and receipts local.
+For motion refinement on matched depth inputs, see [Motion A/B](MOTION_AB.md).
 
 ```powershell
 python -B tools/scene-feed/analyze.py tmp/scene-feed/turn-a --out tmp/scene-feed/fit
@@ -89,7 +90,7 @@ or a manifest with `schema` and `frames`. Manifest-level fields can be shared. A
 
 使用安装了 NumPy 和 Pillow 的 Python 3.10 或更高版本。按[上方命令](#offline-replay)分别传入两段采集的单个样本目录。
 支持每次调用一份 JSON 的 DX11 采集、同一协议的 JSONL 或清单，以及已有的原生 Upscaled 回放目录。
-输入字段和裁剪示例见[采集契约](#capture-contract)。采集及分析产物留在本地。
+输入字段和裁剪示例见[采集契约](#capture-contract)。采集及分析产物留在本地。使用同一深度比较运动细化时见[运动 A/B](MOTION_AB.md)。
 
 1. 先录制至少 3 帧连续且速度或方向有变化的画面，另录至少 13 帧用于验证。静止片段可作为反例。
 2. 检查 `report.json` 和预览图。上排为前帧、当前帧、重投影亮度，下排为零位移误差、重投影误差和用 RG 表示的 XY 运动，紫色表示无效区域。预览使用相对亮度。
