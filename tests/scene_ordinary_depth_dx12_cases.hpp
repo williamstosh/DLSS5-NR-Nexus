@@ -498,6 +498,12 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
   Check(host_flushed, "ordinary WARMING included the host flush before DXGI");
   reach(Mode::READY, "ordinary NR must consume scene depth after warmup");
   Check(present(Mode::READY), "the next backbuffer must receive a distinct current receipt");
+  funnel_accounting_tests::Restore settings;
+  settings.Atomic(&native::independent_fg_enabled);
+  native::independent_fg_enabled.store(1);
+  Check(addon::fg::input::route.Automatic() && native::RequestedIndependentFgEnabled() && present(Mode::READY),
+        "Auto requested without an attached FG writer still supplies the NR model with current scene depth");
+  native::independent_fg_enabled.store(0);
   present(Mode::UNTRACKED);
   reach(Mode::READY, "ordinary protection recovers after an unknown submission");
   present(Mode::FLAT);
@@ -554,6 +560,9 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
   native::enabled = false;
   addon::sr::enabled = true;
   reach(Mode::SR, "SR-only selection must resolve the genuine current reader");
+  native::independent_fg_enabled.store(1);
+  Check(present(Mode::SR), "an unattached Auto request preserves the current ordinary SR depth reader");
+  native::independent_fg_enabled.store(0);
   const auto last_owner = native::present_streams.at(&output).ordinary_depth_owner;
   {
     addon::RuntimeLock lock(native::runtime_mutex);

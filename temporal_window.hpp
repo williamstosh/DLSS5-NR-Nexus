@@ -2013,8 +2013,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     namespace camera_source = temporal_backend::standalone_camera_source;
     const auto camera_queue = camera_source::SourceIdentity(queue);
     ID3D12CommandQueue* ordinary_queue = nullptr;
+    // A requested FG frontend may never attach. The ordinary reader yields
+    // to the actual output owner, not the saved preference.
     if (api == reshade::api::device_api::d3d12 && discovery_enabled && demand.allow_estimation
-        && !has_frontend && !requested && !foreign && !external_native && !provider_active && !shared_dlss_mfg
+        && !has_frontend && !foreign && !external_native && !provider_active && !shared_dlss_mfg
         && (nr_present || stream.present_sr == PresentSrChoice::DLAA)
         && stream.present_sr != PresentSrChoice::GAME_SR && module->record_shared_guides) {
       ordinary_queue = BeginOrdinaryDepth12(stream, swapchain, queue, reinterpret_cast<ID3D12Resource*>(color.handle), width, height);
