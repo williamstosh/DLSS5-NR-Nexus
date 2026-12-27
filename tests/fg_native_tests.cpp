@@ -164,7 +164,7 @@ constexpr auto NATIVE_INPUT_STATE = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOUR
 using BarrierFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*);
 BarrierFn real_barrier = nullptr;
 std::map<ID3D12Resource*, D3D12_RESOURCE_STATES> observed_states;
-ID3D12Resource* game_inputs[2]{};
+ID3D12Resource* game_input_colors[2]{};
 uint32_t state_errors = 0;
 uint32_t observed_barriers = 0;
 using CopyFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, const D3D12_TEXTURE_COPY_LOCATION*,
@@ -183,8 +183,8 @@ void STDMETHODCALLTYPE ObserveCopies(ID3D12GraphicsCommandList* list,
     for (const auto& [key, stream] : native::fg_service::streams) {
       for (const auto& slot : stream.slots) {
         if (destination->pResource == slot.original_hudless) ++hudless_snapshot_copies;
-        if ((destination->pResource == slot.color[0] && source->pResource == game_inputs[0])
-            || (destination->pResource == slot.color[1] && source->pResource == game_inputs[1])) {
+        if ((destination->pResource == slot.color[0] && source->pResource == game_input_colors[0])
+            || (destination->pResource == slot.color[1] && source->pResource == game_input_colors[1])) {
           ++staged_input_copies;
         }
       }
@@ -205,7 +205,7 @@ void STDMETHODCALLTYPE ObserveBarriers(ID3D12GraphicsCommandList* list, UINT cou
       const auto& transition = barriers[i].Transition;
       const auto previous = observed_states.find(transition.pResource);
       for (size_t role = 0; role < 2; ++role) {
-        if (transition.pResource != game_inputs[role]) continue;
+        if (transition.pResource != game_input_colors[role]) continue;
         ++observed_barriers;
         if (previous != observed_states.end() && previous->second != transition.StateBefore) {
           ++state_errors;
@@ -2305,8 +2305,8 @@ int main(int argc, char** argv) {
 
     auto backbuffer = gpu.Texture();
     auto hudless = gpu.Texture();
-    game_inputs[0] = backbuffer.Get();
-    game_inputs[1] = hudless.Get();
+    game_input_colors[0] = backbuffer.Get();
+    game_input_colors[1] = hudless.Get();
     observed_states[backbuffer.Get()] = observed_states[hudless.Get()] = D3D12_RESOURCE_STATE_COMMON;
     const auto expect_native_inputs = [&](ID3D12Resource* bound_hudless) {
       for (auto* input : {backbuffer.Get(), hudless.Get(), bound_hudless}) {
@@ -4278,6 +4278,71 @@ int RunNativeOwnerIdleTest() {
     model_gpu = &gpu;
     ComPtr<ID3D12InfoQueue> info;
     if (debug != nullptr) Check(SUCCEEDED(gpu.device.As(&info)), "idle test debug queue");
+    {
+      namespace addon = renodx::addons::dlss5;
+      namespace legacy = native::native_fg_input::fsr30;
+      namespace activity = addon::sr::provider_activity;
+      funnel_accounting_tests::Restore restore;
+      restore.Atomic(&activity::original_reader12);
+      static activity::OriginalCall12 receipt;
+      static addon::sr::FrameDx12 mapped;
+      static unsigned calls = 0, observed = 0;
+      static int32_t result = 0;
+      static const activity::OriginalReader12 observer{
+          .requested = []() noexcept -> uint64_t { return 7; },
+          .observe = [](const addon::sr::FrameDx12& frame, const activity::OriginalCall12& ticket) noexcept {
+            ++observed;
+            mapped = frame;
+            receipt = ticket;
+          }};
+      activity::original_reader12 = &observer;
+      const auto upstream = +[](void*, const legacy::Dispatch*) -> int32_t {
+        Check(!addon::HoldingRuntimeLock(), "the original SDK dispatch runs outside the runtime lock");
+        ++calls;
+        return result;
+      };
+      auto color = gpu.Texture(8, 8, DXGI_FORMAT_R16G16B16A16_FLOAT, NATIVE_INPUT_STATE);
+      auto motion = gpu.Texture(8, 8, DXGI_FORMAT_R32G32_FLOAT, NATIVE_INPUT_STATE);
+      auto depth = gpu.Texture(8, 8, DXGI_FORMAT_R32_FLOAT, NATIVE_INPUT_STATE);
+      auto desc = color->GetDesc();
+      desc.Width = desc.Height = 16;
+      desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+      const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+      ComPtr<ID3D12Resource> output;
+      Check(SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&output))), "passive FSR output UAV");
+      const auto image = [](ID3D12Resource* resource, uint32_t extent, uint32_t state) {
+        return legacy::SdkImage{.resource = resource, .type = 2, .width = extent, .height = extent,
+                                .depth = 1, .mips = 1, .state = state};
+      };
+      legacy::Dispatch request{
+          .commands = gpu.list.Get(), .color = image(color.Get(), 8, 4), .depth = image(depth.Get(), 8, 4),
+          .motion = image(motion.Get(), 8, 4), .output = image(output.Get(), 16, 2),
+          .jitter_x = .5f, .jitter_y = -.125f, .scale_x = -8.f, .scale_y = 8.f, .render = {8, 8}};
+      const auto key = reinterpret_cast<uintptr_t>(&request);
+      Check(!addon::fg::input::route.Current(), "the passive coupled FSR context owns no FG lease");
+      {
+        const addon::RuntimeLock lock(native::runtime_mutex);
+        legacy::contexts.emplace(key, legacy::Context{.generation = 19, .flags = legacy::abi::INVERTED_DEPTH,
+            .max_render = {8, 8}, .display = {32, 32}, .upscale = {16, 16}, .original12 = activity::OriginalContext12::Create()});
+      }
+      Check(legacy::ForwardUpscale(&request, &request, 18, upstream) == 0 && !observed,
+            "a stale FSR provider generation cannot publish guides");
+      Check(legacy::ForwardUpscale(&request, &request, 19, upstream) == 0 && observed == 1 && receipt.Current()
+                && mapped.context == key && mapped.output_width == 16 && mapped.output_height == 16
+                && mapped.depth_inverted && !mapped.reset && mapped.jitter_x == .5f && mapped.mv_scale_y == 8.f
+                && mapped.depth.resource == depth.Get() && mapped.motion.resource == motion.Get(),
+            "coupled FSR maps the original dispatch and the declared upscale extent without a replacement");
+      result = -6;
+      Check(legacy::ForwardUpscale(&request, &request, 19, upstream) == -6 && !receipt.Current()
+                && calls == 3 && observed == 1 && !addon::fg::input::route.Current(),
+            "original FSR failure preserves its result and cannot reuse the prior delivery");
+      const addon::RuntimeLock lock(native::runtime_mutex);
+      Check(legacy::contexts.at(key).dispatch == 0, "passive reading never advances the native FG frame");
+      legacy::contexts.erase(key);
+      mapped = {};
+      receipt = {};
+    }
     {
       std::future<void> destroy;
       bool returned = false;

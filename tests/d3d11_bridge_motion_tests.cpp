@@ -2089,6 +2089,141 @@ int main(int argc, char** argv) {
       enum class Link { NONE, EXACT, COLOR, DEPTH, PHASE, SECOND, CUT };
       const auto private_output = make_texture(full.width, full.height, DXGI_FORMAT_R16G16B16A16_FLOAT,
           D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, output_pixels.data(), full.width * 8);
+      {
+        // No SR replacement, no independent FG and no decoded scene. The
+        // game's successful NGX call writes a private intermediate on the
+        // immediate context before the ordinary application composites it.
+        const bool saved_discovery = scene::Enabled();
+        const bool saved_hooks = native::hooks_enabled.exchange(true);
+        const bool saved_sr = upscaler::enabled.exchange(false);
+        namespace activity = upscaler::provider_activity;
+        const auto* saved_reader = activity::original_reader11.exchange(&native::original_reader11);
+        const auto provider = activity::OriginalContext::Create();
+        Check(provider != nullptr, "allocate original FFX fixture context");
+        const auto padded = make_texture(full.width + 8, full.height, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, nullptr, 0);
+        const auto original_frame = [&](bool second_view, bool failed, bool ffx = false, bool without_timeline = false) {
+          for (uint32_t i = 0; i < native::kContractDebounceFrames + 8; ++i) {
+            ++native::present_generation;
+            const auto calls = model_calls;
+            const auto copies = copy_backs;
+            auto inputs = sr;
+            inputs.Set(NVSDK_NGX_Parameter_Output, static_cast<ID3D11Resource*>(private_output.Get()));
+            inputs.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, .25f);
+            inputs.Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, -.25f);
+            uint64_t sequence = 0;
+            if (ffx) {
+              const auto ticket = activity::BeginOriginal11(provider);
+              const activity::OriginalScope11 section(ticket, raw_context);
+              const upscaler::FrameDx11 frame{.source = upscaler::Source::FFX, .context = 79, .immediate = raw_context,
+                  .color = {output.Get()}, .motion = {guide.Get()}, .depth = {present_depth.Get()},
+                  .output = {without_timeline ? padded.Get() : private_output.Get()},
+                  .render_width = full.width, .render_height = full.height,
+                  .output_width = full.width, .output_height = full.height, .jitter_x = .25f, .jitter_y = -.25f};
+              auto alias = frame;
+              alias.depth = alias.color;
+              Check(section.Ready() && !section.Observe(alias), "an aliased original descriptor grants no guide read");
+              raw_context->UpdateSubresource(private_output.Get(), 0, nullptr, output_pixels.data(), full.width * 8, 0);
+              if (without_timeline) raw_context->CopySubresourceRegion(padded.Get(), 0, 0, 0, 0, private_output.Get(), 0, nullptr);
+              Check(section.Observe(frame), "an accepted FFX original uses the same private Bridge capture");
+              sequence = ticket.sequence;
+            } else {
+              Check(NVSDK_NGX_SUCCEED(native::Ngx11Evaluate(0, "original offscreen NGX", context.Get(), sr_handle, &inputs, [&] {
+                      raw_context->UpdateSubresource(private_output.Get(), 0, nullptr, output_pixels.data(), full.width * 8, 0);
+                      return NVSDK_NGX_Result_Success;
+                    })), "registered game SR finishes without a translation scope");
+              sequence = native::features.at(sr_handle).sr_sequence;
+            }
+            const auto capture = std::ranges::find_if(native::present_guide_sets, [&](const auto& set) {
+              return set.source_handle == (ffx ? nullptr : sr_handle) && set.sr_sequence == sequence && set.serial
+                  && (!ffx || (set.provider11.sequence == sequence && set.contract.sr_binding.source == upscaler::Source::FFX));
+            });
+            Check(capture != std::end(native::present_guide_sets) && capture->motion11 && capture->depth11
+                      && !capture->output && !capture->dx11_ordered_sr_output && !capture->dx11_scene.color,
+                  "an ordinary candidate acquires no direct output, translated scene or FG rights");
+            if (second_view) {
+              native::ObserveUpstreamDx11({.source = upscaler::Source::FFX, .context = 1, .immediate = raw_context,
+                  .output = {.resource = private_output.Get()}, .output_width = full.width, .output_height = full.height});
+            }
+            if (failed && ffx) {
+              activity::BeginOriginal11(provider);
+              Check(!capture->CurrentSrSource(), "a newer original attempt revokes an unconsumed FFX pair");
+            } else if (failed) {
+              Check(NVSDK_NGX_FAILED(native::Ngx11Evaluate(0, "failed later call", context.Get(), sr_handle, &inputs,
+                    [] { return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature; })), "a failed later call invalidates the sequence");
+            }
+            if (ffx && without_timeline) {
+              const D3D11_BOX area{0, 0, 0, full.width, full.height, 1};
+              raw_context->CopySubresourceRegion(backbuffer, 0, 0, 0, 0, padded.Get(), 0, &area);
+              Check(!capture->dx11_full_sr_output, "the SDK grid need not fill the allocation used by the compositor");
+            } else {
+              raw_context->CopyResource(backbuffer, private_output.Get());
+            }
+            const auto attempt = native::BeginOrdinaryPresentAttempt(&application.queue, &application);
+            native::ObserveTemporalApplication(&application.queue, &application, native::SteadyNowNs(), nullptr, true);
+            const auto* immediate = renodx::utils::directx::NativeIdentity(raw_context);
+            const bool accept = !second_view && !failed;
+            const auto other = reinterpret_cast<uintptr_t>(&inputs);
+            if (accept) {
+              // An unrelated window and missing observer metadata do not
+              // revoke the copies already ordered on the game context.
+              rate::RegisterPresentOutput(other, identity.device, other, std::array{other});
+              stream.present_sr_activity = {};
+              if (without_timeline) {
+                // Erase optional information after a real snapshot. NR has
+                // no dependency on the monitor, camera or source label.
+                stream.temporal_source_new = false;
+                capture->sr_source = {};
+                capture->sr_configuration = 0;
+                capture->dx11_full_sr_output = false;
+              }
+              Check(!stream.scene_observing, "the SDK pair already supplies the requested scene fields");
+            }
+            Check(native::ConflictingNrCapture11(stream, *capture, immediate, identity, buffer) == !accept
+                      && native::ConflictingNrCapture11(stream, *capture, device.Get(), identity, buffer),
+                "only a conflicting immediate, superseding pass or invalidated lifetime blocks the current SDK pair");
+            native::RunPresentPath(&application.queue, &application, false, native::OrdinaryPresentColorTurn::PRESENT);
+            native::EndOrdinaryPresentAttempt(attempt);
+            if (accept) rate::DestroyPresentOutput(other);
+            if (model_calls == calls || copy_backs == copies) continue;
+            const auto& twins = native::bridge_sets.at(stream.Handle())[0];
+            WaitForGpu(native::bridge.fence_done12, twins.last_value);
+            const auto receipt = nr_receipt();
+            if (!without_timeline) {
+              Check(receipt.sequence == stream.application_sequence
+                        && receipt.motion == (accept ? scene::Source::GAME : scene::Source::NEUTRAL)
+                        && receipt.depth == (accept ? scene::Source::GAME : scene::Source::PLANE),
+                    "the active application reports only the resources actually delivered");
+            }
+            Check(model_calls == calls + 1 && copy_backs == copies + 1
+                      && params::GetD3D11Resource(&stream.parameters, NVSDK_NGX_Parameter_MotionVectors)
+                          == (accept ? capture->motion11 : stream.neutral_motion11)
+                      && params::GetD3D11Resource(&stream.parameters, NVSDK_NGX_Parameter_Depth)
+                          == (accept ? capture->depth11 : stream.neutral_depth11)
+                      && model_observations.back().motion == twins.motion12 && model_observations.back().depth == twins.depth12,
+                "the Bridge model receives exactly this application's original pair or the fixed guides");
+            return;
+          }
+          Check(false, "original offscreen NGX reaches actual single-pass copy-back");
+        };
+        scene::SetEnabled(false);
+        original_frame(false, false, false, true);
+        original_frame(false, false, true, true);
+        original_frame(false, false);
+        original_frame(true, false);
+        original_frame(false, true);
+        original_frame(false, false, true);
+        original_frame(false, true, true);
+        original_frame(true, false, true);
+        scene::SetEnabled(true);
+        original_frame(false, false, true);
+        original_frame(false, false);
+        activity::original_reader11.store(saved_reader);
+        scene::SetEnabled(saved_discovery);
+        native::hooks_enabled.store(saved_hooks);
+        upscaler::enabled.store(saved_sr);
+        std::cout << "PASS DX11 original NGX offscreen Present NR, second view and stale-sequence veto, recovery\n";
+      }
       NVSDK_NGX_Handle* translated_handle = nullptr;
       auto translated = sr;
       translated.Set(NVSDK_NGX_Parameter_Output, static_cast<ID3D11Resource*>(private_output.Get()));
@@ -2106,6 +2241,9 @@ int main(int argc, char** argv) {
         Link link = Link::NONE;
       };
       const auto decoded_frame = [&](DecodedCase test) {
+        // Only the later successful SDK pass supersedes this capture.
+        // Decoder disagreement affects display attribution, not the SDK pair.
+        if (test.link != Link::NONE && test.link != Link::SECOND) test.game_motion = test.game_depth = true;
         native::present_guides.store(test.legacy);
         native::temporal_guide_estimation_enabled.store(test.force_flow);
         native::scene_motion_comparison.store(test.force_flow ? 1u : 0u);
@@ -2265,7 +2403,7 @@ int main(int argc, char** argv) {
                         && !stream.present_sr_activity.observation.exact_output,
                   "the delivered NR pair identifies this translated view without claiming a direct backbuffer");
             } else {
-              Check(!status.size.Valid(), "a rejected view remains unconfirmed after fallback delivery");
+              Check(!status.size.Valid(), "guide consumption alone does not attribute a display size or SR route");
             }
           }
           return;
@@ -2305,7 +2443,7 @@ int main(int argc, char** argv) {
         Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeature11Slot<0>(translated_handle)), "release translated SR");
         upscaler::enabled.store(was_enabled);
         source_create_result = sr_handle;
-        std::cout << "PASS FG-off Present uses a translated SR pair only for the same verified UE4 scene\n";
+        std::cout << "PASS FG-off Present separates valid SDK guides from independently verified UE4 display attribution\n";
       }
       companion::modules.current->create = +[](const renodx::addons::dlss5::temporal_backend::CreateDx12*, void**) noexcept {
         return renodx::addons::dlss5::temporal_backend::Result::UNSUPPORTED;
@@ -2736,8 +2874,8 @@ int main(int argc, char** argv) {
               D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, output_pixels.data(), adaptive_output_width * 8);
           const auto previous_nr = native::enabled.exchange(false);
           const auto previous_hooks = native::hooks_enabled.exchange(true);
-          const auto pair_frame = [&](ID3D11Texture2D* target, bool complete) {
-            if (target) {
+          const auto pair_frame = [&](ID3D11Texture2D* target, bool complete, bool original = false) {
+            if (target && !original) {
               auto parameters = sr;
               parameters.Set(NVSDK_NGX_Parameter_Output, static_cast<ID3D11Resource*>(target));
               if (!complete) parameters.Set(NVSDK_NGX_Parameter_Depth, static_cast<ID3D11Resource*>(nullptr));
@@ -2749,7 +2887,10 @@ int main(int argc, char** argv) {
             native::ObserveTemporalApplication(&application.queue, &application, 0, &fallback, true);
             const auto* selected = native::SelectStandaloneNativeGuides(stream, backbuffer,
                 renodx::utils::directx::NativeIdentity(raw_context), true);
-            Check((selected != nullptr) == (target != nullptr) && stream.scene_observing == !complete
+            Check((selected != nullptr) == (target != nullptr)
+                      && (!selected || !original || (!selected->source_handle && selected->provider11.sequence
+                          && selected->CurrentSrSource() && selected->contract.sr_binding.source == upscaler::Source::FFX))
+                      && stream.scene_observing == !complete
                       && !stream.scene_fields && stream.temporal_fg_owner,
                 "only a complete current SR pair suppresses extra scene discovery");
             const auto& delivery = stream.standalone_guides;
@@ -2760,6 +2901,35 @@ int main(int argc, char** argv) {
                 "the same pair supplies standalone XeFG on the current application turn");
             if (delivery.HasGuides(stream.temporal_epoch, stream.application_sequence)) WaitForGpu(delivery.fence.Get(), delivery.value);
           };
+          {
+            // Separate provider fixture on the same physical frontend. None
+            // of the preceding direct captures grants an offscreen lease.
+            namespace activity = upscaler::provider_activity;
+            const auto* external = activity::original_reader11.exchange(&native::original_reader11);
+            const auto saved_primary = stream.dx11_ordered_sr_primary;
+            const auto saved_provider = stream.dx11_ordered_provider;
+            const auto first = activity::OriginalContext::Create();
+            const auto other = activity::OriginalContext::Create();
+            const auto dispatch_original = [&](const auto& owner, uintptr_t lifetime) {
+              const auto ticket = activity::BeginOriginal11(owner);
+              const activity::OriginalScope11 section(ticket, raw_context);
+              const upscaler::FrameDx11 frame{.source = upscaler::Source::FFX, .context = lifetime, .immediate = raw_context,
+                  .color = {output.Get()}, .motion = {guide.Get()}, .depth = {present_depth.Get()},
+                  .output = {private_output.Get()}, .render_width = full.width, .render_height = full.height,
+                  .output_width = full.width, .output_height = full.height, .jitter_x = .25f, .jitter_y = -.25f};
+              Check(section.Ready() && section.Observe(frame), "standalone upstream FFX packet while NR is off");
+            };
+            dispatch_original(first, 80);
+            pair_frame(private_output.Get(), true, true);
+            Check(!stream.dx11_ordered_sr_primary.handle && stream.dx11_ordered_sr_primary.generation == 80
+                      && stream.dx11_ordered_provider.lock() == first,
+                  "the ordered XeFG pair keeps its game context and no NGX handle");
+            dispatch_original(other, 81);
+            pair_frame(nullptr, false, true);
+            stream.dx11_ordered_sr_primary = saved_primary;
+            stream.dx11_ordered_provider = saved_provider;
+            activity::original_reader11.store(external);
+          }
           pair_frame(intermediate.Get(), true);
           pair_frame(nullptr, false);
           pair_frame(intermediate.Get(), false);

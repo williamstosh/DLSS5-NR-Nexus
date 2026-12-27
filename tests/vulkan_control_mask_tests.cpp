@@ -24,6 +24,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1629,26 +1630,29 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
   PresentImmediateQueue queue(&context, &list);
   constexpr VkExtent2D extent{32, 24};  // 32 RG32F texels match the 256-byte D3D12 plane pitch.
   constexpr size_t color_bytes = extent.width * extent.height * 4;
-  constexpr size_t field_bytes = extent.width * extent.height * 8;
   using Texture = addon::vk::PresentTexture;
   Texture source_color(&device, extent, format::r8g8b8a8_unorm, true);
   Texture imported_motion(&device, extent, format::r16g16_float, false);
   Texture imported_depth(&device, extent, format::r16_float, false);
-  Buffer field = CreateHostBuffer(context, field_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+  Texture game_motion(&device, extent, format::r32g32_float, false);
+  Texture game_depth(&device, extent, format::r32_float, false);
+  Texture intermediate(&device, extent, format::r8g8b8a8_unorm, true);
   Buffer output = CreateHostBuffer(context, color_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
   auto map = context.DeviceProc<PFN_vkMapMemory>("vkMapMemory");
-  void* field_bytes_cpu = nullptr;
   void* output_bytes_cpu = nullptr;
-  vk_test::Require(map(context.device, field.memory, 0, field.size, 0, &field_bytes_cpu), "map exact motion plane");
   vk_test::Require(map(context.device, output.memory, 0, output.size, 0, &output_bytes_cpu), "map final color");
-  std::memset(field_bytes_cpu, 0, field_bytes);  // Stationary but genuinely imported native motion.
 
   auto owner = std::make_shared<addon::vk::NativeWsiDevice>();
   owner->dispatch.submit = context.DeviceProc<PFN_vkQueueSubmit>("vkQueueSubmit");
   addon::vk::native_wsi_queues.emplace(context.queue, owner);
   RecoveryMock mock{.context = &context, .command_list = &list, .game_output = device.NativeImage(source_color.image)};
   recovery_mock = &mock;
-  addon::vk::PresentWindow window;
+  auto active = std::make_shared<addon::vk::PresentWindow>();
+  auto& window = *active;
+  window.identity = {context.device, vk_test::NativeHandle<VkSwapchainKHR>(uintptr_t{0xF18005}), 1};
+  window.nr_capable = true;
+  auto& acquired = window.images.emplace_back();
+  acquired.image = mock.game_output;
   window.device = {.instance = context.instance, .physical = context.physical, .device = context.device,
       .instance_proc = context.InstanceProc<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"),
       .device_proc = context.InstanceProc<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr"),
@@ -1680,9 +1684,34 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
       .release = ReleaseRecoveryFeature, .shutdown = [](VkDevice) { return NVSDK_NGX_Result_Success; },
       .device = context.device};
   const stage_plan::Plan plan = stage_plan::Build({.pass_count = 1, .hook_point = addon::kHookPresent});
-  const vk::NativeGuides native{.motion = {.buffer = field.buffer, .format = DXGI_FORMAT_R32G32_FLOAT, .extent = extent,
-      .row_bytes = extent.width * 8, .pixel_bytes = 8}, .motion_to_uv_x = 1.f / extent.width,
-      .motion_to_uv_y = 1.f / extent.height};
+  addon::hook_point = addon::kHookPresent;
+  addon::temporal_vulkan_present_ready = true;
+  sr::enabled = false;
+  renodx::addons::dlss5::scene_feed::SetEnabled(false);
+  auto game_output = addon::vk::ImageResource(intermediate.view, intermediate.image, extent.width, extent.height, true, window.format);
+  auto game_mv = addon::vk::ImageResource(game_motion.view, game_motion.image, extent.width, extent.height, false, VK_FORMAT_R32G32_SFLOAT);
+  auto game_z = addon::vk::ImageResource(game_depth.view, game_depth.image, extent.width, extent.height, false, VK_FORMAT_R32_SFLOAT);
+  bridge::OwnedParameters parameters;
+  parameters.Set(NVSDK_NGX_Parameter_Output, &game_output);
+  parameters.Set(NVSDK_NGX_Parameter_MotionVectors, &game_mv);
+  parameters.Set(NVSDK_NGX_Parameter_Depth, &game_z);
+  // Keep the creation dimensions off the evaluation map. Both game fields
+  // use padded 32x24 textures, with a 24x18 MV grid starting at (1, 2).
+  constexpr VkExtent2D render{24, 18};
+  bridge::OwnedParameters creation;
+  creation.Set(NVSDK_NGX_Parameter_Width, render.width);
+  creation.Set(NVSDK_NGX_Parameter_Height, render.height);
+  creation.Set(NVSDK_NGX_Parameter_OutWidth, extent.width);
+  creation.Set(NVSDK_NGX_Parameter_OutHeight, extent.height);
+  creation.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, static_cast<int>(NVSDK_NGX_DLSS_Feature_Flags_MVLowRes));
+  parameters.Set(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X, 1u);
+  parameters.Set(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y, 2u);
+  NVSDK_NGX_Handle* feature = nullptr;
+  Check(addon::vk::CreateBody(addon::vk::kCreate1, context.device, context.command_buffer,
+            addon::kFeatureDlss, &creation, &feature, [&] {
+              feature = reinterpret_cast<NVSDK_NGX_Handle*>(&context);
+              return NVSDK_NGX_Result_Success;
+            }) == NVSDK_NGX_Result_Success, "register the game SR producer");
   const auto begin = [&] {
     Begin(context);
     addon::vk::guide_submissions.Retire(context.command_buffer);
@@ -1699,16 +1728,60 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
     mock.present_test_red = neural_red;
     begin();
     const auto prior = (frame_id == 1 ? resource_usage::undefined : sampled);
+    ++acquired.acquire_id;
+    constexpr float stationary[] = {0.f, 0.f, 0.f, 0.f};
+    constexpr float depth[] = {.25f, 0.f, 0.f, 0.f};
+    for (const auto* field : {&game_motion, &game_depth}) {
+      list.barrier(1, &field->image, &prior, &clear);
+      list.clear_unordered_access_view_float(field->view, field == &game_motion ? stationary : depth, 0, nullptr);
+      list.barrier(1, &field->image, &clear, &sampled);
+      const VkImageMemoryBarrier transition{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+          .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+          .image = device.NativeImage(field->image), .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+      addon::vk::ObserveImageBarriers(context.command_buffer, 1, &transition);
+    }
+    if (frame_id == 2) {
+      parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, 0u);
+      parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 0u);
+    }
+    addon::vk::present_windows.windows.emplace(window.identity.native, active);
+    const auto result = addon::vk::EvaluateBody(context.command_buffer, feature, &parameters, 0, [&] {
+      const auto storage = resource_usage::unordered_access;
+      const auto state = frame_id == 1 ? resource_usage::undefined : storage;
+      list.barrier(1, &intermediate.image, &state, &clear);
+      list.clear_unordered_access_view_float(intermediate.view, original, 0, nullptr);
+      list.barrier(1, &intermediate.image, &clear, &storage);
+      return NVSDK_NGX_Result_Success;
+    });
+    addon::vk::present_windows.windows.erase(window.identity.native);
+    Check(result == NVSDK_NGX_Result_Success && !addon::vk::HasSubmittedSr(acquired),
+          "intermediate SR returns before its queue accepts the game recording");
+    // The game composites independently. No copy links its intermediate to the WSI image.
     list.barrier(1, &source_color.image, &prior, &clear);
     list.clear_unordered_access_view_float(source_color.view, original, 0, nullptr);
     list.barrier(1, &source_color.image, &clear, &sampled);
-    SubmitAndWait(context);
+    vk_test::Require(context.DeviceProc<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(context.command_buffer),
+                     "end game SR recording");
+    SubmitRecordedAndWait(context, true);
+    bool exact = false;
+    auto native = addon::vk::SubmittedPresentGuides(acquired, exact);
+    const auto upstream = addon::vk::SubmittedGameSr(acquired);
+    Check(!exact && addon::vk::HasSubmittedSr(acquired) && native.HasMotion() && native.depth.buffer,
+          "one submitted game SR supplies motion and depth without a final copy");
+    Check(native.motion.extent.width == render.width && native.motion.extent.height == render.height
+              && native.depth.extent.width == render.width && native.depth.extent.height == render.height
+              && upstream && !upstream->size.Valid(),
+          "missing and zero subrects use the feature grid without reporting a measured viewport");
     const auto identity = vk_test::ApiHandle(mock.game_output);
     window.timeline.Observe({.output = {identity, vk_test::ApiHandle(context.device), 0, 1},
         .source = {.kind = addon::present_frame_policy::SourceKind::APPLICATION, .source = identity,
             .generation = 1, .sequence = frame_id, .output_epoch = 1},
         .time = {.ticks = static_cast<int64_t>(frame_id * 16'666'667), .clock = identity},
         .region = {0, 0, extent.width, extent.height}});
+    const auto selected = native.Select(window.timeline.pair.current, {.nr = true, .allow_estimation = true}, exact);
+    Check(selected.native_motion && selected.native_depth && !selected.estimate_motion,
+          "ordinary Present NR keeps the game's intermediate inputs when estimation is available");
     const vk::Source source{.queue = context.queue, .color = mock.game_output,
         .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .extent = extent, .format = window.format,
         .source_epoch = 1, .source_sequence = frame_id, .reset = frame_id == 1};
@@ -1720,7 +1793,7 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
       window.estimator->submit = RejectGuideReturn;
     }
     const auto receipt = window.estimator->Record(source, window.targets, present, true, &native,
-        nullptr, nullptr, {}, nullptr, backend::AmdFlowRefinement::STANDARD, std::nullopt, false, false);
+        nullptr, nullptr, {}, nullptr, backend::AmdFlowRefinement::STANDARD, std::nullopt, true, false);
     window.estimator->submit = fault.next;
     guide_return_fault = nullptr;
     std::cout << "return frame=" << frame_id << " source=" << receipt.source_submitted
@@ -1787,7 +1860,15 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
   }
   Check(ready, "real returned Vulkan guide reads already-accepted history");
   addon::present_guides = 2u;
+  mock.evaluates.clear();
+  mock.observe_spatial = true;
   const auto [positive_status, positive_pixels] = sample_current(.581f, false);
+  mock.observe_spatial = false;
+  Check(mock.evaluates.size() == 1 && window.nr_guide_mask == 12u
+            && window.native_motion_read && window.native_depth_read
+            && mock.spatial.images[2].Image == device.NativeImage(imported_motion.image)
+            && mock.spatial.images[3].Image == device.NativeImage(imported_depth.image),
+        "Feature 18 received both game fields returned by the native-only adapter");
   Check(positive_status == look::Status::NATIVE && !positive_pixels.empty(),
         "legacy NRPresentGuides=2 cannot disable real motion or reset history");
   addon::present_guides = 1u;
@@ -1804,9 +1885,7 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
             << " bit-identical current NR RGBA pixels; positive history=1\n";
   queue.wait_idle();
   context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, output.memory);
-  context.DeviceProc<PFN_vkUnmapMemory>("vkUnmapMemory")(context.device, field.memory);
   DestroyBuffer(context, &output);
-  DestroyBuffer(context, &field);
   addon::vk::ForgetCommandList(&list);
   addon::vk::native_wsi_queues.erase(context.queue);
 }
@@ -1898,6 +1977,11 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       .device = context.device};
   renodx::addons::dlss5::bridge::OwnedParameters parameters;
   const auto source_feature = (hdr_zero_prefix || foveated || mixed || render_stage ? addon::kFeatureDlss : addon::kFeatureDlssd);
+  constexpr uint32_t render_x = 2, render_y = 3, render_w = 12, render_h = 10;
+  if (render_stage) {
+    parameters.Set(NVSDK_NGX_Parameter_Width, render_w);
+    parameters.Set(NVSDK_NGX_Parameter_Height, render_h);
+  }
   if (foveated) {
     addon::hook_point = addon::kHookUpscaled;
     addon::nr_follow_input_res = true;
@@ -2060,7 +2144,6 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       mock.observe_spatial = true;
 
       auto color = make_image(format::r8g8b8a8_unorm, VK_FORMAT_R8G8B8A8_UNORM, false);
-      constexpr uint32_t render_x = 2, render_y = 3, render_w = 12, render_h = 10;
       parameters.Set(NVSDK_NGX_Parameter_Color, &color.ngx);
       parameters.Set(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X, render_x);
       parameters.Set(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y, render_y);
@@ -2118,10 +2201,15 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         };
         void* game_motion = &motion.ngx;
         void* game_depth = &depth.ngx;
+        std::span<const VkImageMemoryBarrier> observed_barriers;
         const auto frame = [&](bool expect_replacement, const NVSDK_NGX_Handle* failed = nullptr,
                                bool fail_native = false, bool expect_post = false,
                                bool zero_motion = false, std::optional<uint16_t> fixed_depth = std::nullopt) {
           begin_frame();
+          if (!observed_barriers.empty()) {
+            addon::vk::ObserveImageBarriers(context.command_buffer,
+                static_cast<uint32_t>(observed_barriers.size()), observed_barriers.data());
+          }
           mock.evaluates.clear();
           mock.fail_handle = failed;
           parameters.Set(NVSDK_NGX_Parameter_MotionVectors, game_motion);
@@ -2251,6 +2339,42 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           frame(true, nullptr, false, true, false, 0x3800u);
           game_motion = &motion.ngx;
           game_depth = &depth.ngx;
+        }
+        // The creation extent remains 12x10 even when depth is missing
+        // or padded to 16x16. The actual motion region starts at (1,2).
+        parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, 0u);
+        parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 0u);
+        frame(true, nullptr, false, true);
+        game_depth = nullptr;
+        frame(true, nullptr, false, true, false, 0x3800u);
+        for (const auto* stage : {feature.render.get(), &feature}) {
+          auto* block = stage->slots[0].parameters;
+          Check(addon::GetUInt(block, "DLSSNR.MVecSubrectWidth") == render_w
+                    && addon::GetUInt(block, "DLSSNR.MVecSubrectHeight") == render_h,
+                "both NR readers preserve the native render area without borrowing depth or output size");
+        }
+        game_depth = &depth.ngx;
+        parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, render_w);
+        parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, render_h);
+        game_motion = &depth.ngx;
+        frame(true, nullptr, false, true, true);  // A scalar view is not motion, but remains valid depth.
+        game_motion = &motion.ngx;
+        {
+          // Supply observer metadata only. The real images remain in their
+          // original sampled layout throughout this mock ownership check.
+          VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+          barrier.image = motion.ngx.Resource.ImageViewInfo.Image;
+          barrier.subresourceRange = motion.ngx.Resource.ImageViewInfo.SubresourceRange;
+          barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+          std::array barriers{barrier, barrier};
+          observed_barriers = std::span{barriers}.last(1);
+          frame(true, nullptr, false, true);  // Memory dependency, no layout evidence.
+          barriers[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+          barriers[0].srcQueueFamilyIndex = 0;
+          barriers[0].dstQueueFamilyIndex = 1;
+          observed_barriers = barriers;
+          frame(true, nullptr, false, true, true);  // The dependency never cancels an ownership transfer.
+          observed_barriers = {};
         }
         for (uint32_t legacy : {0u, 1u, 2u}) {
           addon::present_guides = legacy;
@@ -2767,7 +2891,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
               "submitted game SR suppresses only the matching output without M/D");
         const auto active_sr = present_receipt(VK_SUCCESS);
         Check(active_sr.upstream_ns > 0 && !active_sr.accepted_ns && !active_sr.original_sdk
-                  && active_sr.sr_token == addon::vk::features.at(owner).ngx.sr_binding.token
+                  && active_sr.sr_token && active_sr.sr_token == addon::vk::features.at(owner).ngx.sr_binding.token
                   && active_sr.source == sr::Source::NATIVE && active_sr.size.render_width == 12
                   && active_sr.size.render_height == 12 && active_sr.size.output_width == width
                   && active_sr.size.output_height == height, "only the accepted SR viewport reports a game scale");
@@ -2841,6 +2965,124 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
                   && original_sr.size.render_width == 8 && original_sr.size.render_height == 8
                   && original_sr.size.output_width == width && original_sr.size.output_height == height,
               "original SDK output retains its own confirmed extent");
+        // Original FFX uses a real transfer and queue. Only the SDK return and WSI slot are simulated.
+        const auto previous_hook = addon::hook_point.exchange(addon::kHookPresent);
+        const bool previous_ready = addon::temporal_vulkan_present_ready.exchange(true);
+        const bool previous_nr = std::exchange(window->nr_capable, true);
+        addon::enabled = true;
+        sr::enabled = false;
+        scene::SetEnabled(false);
+        fallback.context = uintptr_t{1};
+        game_inputs::abi::ffx::DispatchUpscale raw{};
+        raw.commandList = context.command_buffer;
+        raw.depth.resource = depth.ngx.Resource.ImageViewInfo.Image;
+        raw.depth.description.format = 28;
+        raw.motionVectors.resource = motion.ngx.Resource.ImageViewInfo.Image;
+        raw.motionVectors.description.format = 6;
+        for (auto* resource : {&raw.depth, &raw.motionVectors}) {
+          resource->description.width = width;
+          resource->description.height = height;
+          resource->state = game_inputs::abi::ffx::kStateComputeRead;
+        }
+        raw.renderSize = {8, 8};
+        const auto sampled_image = [](const auto& source) {
+          const auto& plane = source.ngx.Resource.ImageViewInfo;
+          return sr::ResourceVk{.image = plane.Image, .format = plane.Format, .range = plane.SubresourceRange,
+              .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .width = plane.Width, .height = plane.Height};
+        };
+        fallback.depth = sampled_image(depth);
+        fallback.motion = sampled_image(motion);
+        fallback.depth_inverted = true;
+        fallback.mv_scale_x = -2.f;
+        fallback.mv_scale_y = 4.f;
+        fallback.jitter_x = .25f;
+        fallback.jitter_y = -.125f;
+        raw.motionVectorScale = {-2.f, 4.f};
+        raw.jitterOffset = {.25f, -.125f};
+        game_inputs::CallVk inputs;
+        Check(!game_inputs::ReadFfxVk(raw, {true, game_inputs::abi::ffx::kDepthInverted, width, height}, inputs),
+              "upstream FFX decoder recognizes the SDK images and declared motion units");
+        const auto prepare = [&](const auto& call) {
+          // Run the host callback, keeping real detour installation disabled on reset.
+          const auto hooks = addon::hooks_enabled.exchange(true);
+          auto finish = sr::original_inputs_vk.prepare(fallback, call);
+          addon::hooks_enabled = hooks;
+          return finish;
+        };
+        struct SdkCase { bool success, intermediate, xess = false; };
+        for (const auto [success, intermediate, xess] : {SdkCase{false, false}, SdkCase{true, false},
+            SdkCase{false, true}, SdkCase{true, true}, SdkCase{true, true, true}}) {
+          auto& sdk_output = intermediate ? output : target;
+          if (xess) {
+            const auto view = [](const sr::ResourceVk& sdk) {
+              return game_inputs::abi::xess::VkView{vk_test::ApiHandle(sdk.view), vk_test::ApiHandle(sdk.image),
+                  VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, static_cast<int32_t>(sdk.format), sdk.width, sdk.height};
+            };
+            fallback.source = sr::Source::XESS;
+            fallback.depth.view = depth.ngx.Resource.ImageViewInfo.ImageView;
+            fallback.motion.view = motion.ngx.Resource.ImageViewInfo.ImageView;
+            const game_inputs::abi::xess::VkExecuteParams request{.velocity = view(fallback.motion), .depth = view(fallback.depth),
+                .jitterOffsetX = fallback.jitter_x, .jitterOffsetY = fallback.jitter_y, .inputWidth = 8, .inputHeight = 8};
+            Check(!game_inputs::ReadXessVk(request, {true, game_inputs::abi::xess::kInvertedDepth, width, height,
+                      fallback.mv_scale_x, fallback.mv_scale_y}, inputs), "decode the game's XeSS views");
+            inputs.command = context.command_buffer;
+          }
+          fallback.output.image = sdk_output.ngx.Resource.ImageViewInfo.Image;
+          fallback.output.view = sdk_output.ngx.Resource.ImageViewInfo.ImageView;
+          ++transferred.acquire_id;
+          begin_frame();
+          Check(!prepare(inputs), "no copy without current layout evidence");
+          for (const auto* guide : {&depth, &motion}) {
+            command_list.barrier(1, &guide->image, &sampled, &copy_dest);
+            const float values[] = {.25f, -.5f, 0.f, 0.f};
+            command_list.clear_unordered_access_view_float(guide->view, values, 0, nullptr);
+            command_list.barrier(1, &guide->image, &copy_dest, &sampled);
+            const VkImageMemoryBarrier transition{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = guide->ngx.Resource.ImageViewInfo.Image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            addon::vk::ObserveImageBarriers(context.command_buffer, 1, &transition);
+          }
+          auto alias = inputs;
+          alias.depth.image = alias.motion.image;
+          Check(!prepare(alias), "an alias cannot establish two fields");
+          auto finish = prepare(inputs);
+          Check(bool(finish), "reserve one SDK copy on the active acquisition");
+          const auto at = std::ranges::find_if(transferred.native_guides, [&](const auto& record) {
+            return record->game_sr.original_sdk && record->prefix_color == fallback.output.image && !record->acquire
+                && !record->proof->recording_ended.load();
+          });
+          Check(at != transferred.native_guides.end(), "SDK reservation belongs to the active recording");
+          const auto record = *at;
+          Check(!record->SubmittedGuides().HasMotion(), "pre-call copies stay private");
+          if (success) {
+            command_list.barrier(1, &sdk_output.image, &storage, &copy_dest);
+            command_list.clear_unordered_access_view_float(sdk_output.view, game_clear, 0, nullptr);
+            command_list.barrier(1, &sdk_output.image, &copy_dest, &storage);
+          }
+          finish(success);
+          Check(!record->SubmittedGuides().HasMotion(), "SDK return alone is not queue acceptance");
+          vk_test::Require(context.DeviceProc<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(context.command_buffer),
+                           "end original SDK copy");
+          SubmitRecordedAndWait(context, true);
+          bool exact = false;
+          const auto guides = addon::vk::SubmittedPresentGuides(transferred, exact);
+          Check(exact == (success && !intermediate) && addon::vk::HasSubmittedSr(transferred) == success
+                    && guides.HasMotion() == success
+                    && (guides.depth.buffer != VK_NULL_HANDLE) == success, "only successful submitted SDK calls publish either field");
+          if (success) {
+            Check(guides.depth_inverted && guides.motion_to_uv_x == -.25f && guides.motion_to_uv_y == .5f
+                      && guides.jitter_known && guides.jitter_u == .03125f, "upstream motion units, jitter and depth direction survive transfer");
+            SubmitRecordedAndWait(context, true);
+            const auto replay = addon::vk::SubmittedPresentGuides(transferred, exact);
+            Check(!replay.HasMotion() && !replay.depth.buffer,
+                  "a real command-buffer replay revokes original SDK guides");
+          }
+        }
+        addon::enabled = false;
+        window->nr_capable = previous_nr;
+        addon::temporal_vulkan_present_ready = previous_ready;
+        addon::hook_point = previous_hook;
         release_transfer_resources();
       } catch (...) {
         release_transfer_resources();

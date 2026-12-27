@@ -291,7 +291,18 @@ int main() {
   CHECK(sr::fsr2::dx12::MapFrame(packet, packet.Values(), created.device, &mapped));
   CHECK(mapped.color.state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
         && mapped.output.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  static sr::provider_activity::OriginalCall12 ticket12;
+  static const sr::provider_activity::OriginalReader12 reader12{
+      .requested = []() noexcept -> uint64_t { return 45; },
+      .observe = [](const sr::FrameDx12& frame, const sr::provider_activity::OriginalCall12& ticket) noexcept {
+        ticket12 = ticket;
+        sr::provider_activity::Observe(frame);
+      }};
+  sr::provider_activity::original_reader12 = &reader12;
   CHECK(dispatch(compact) == 0 && original_count == 4);
+  CHECK(ticket12.Current() && upstream.motion.resource == motion.Get() && upstream.depth.resource == depth.Get()
+        && upstream.motion_jittered && upstream.depth_inverted && upstream.mv_scale_x == 96.f
+        && upstream.mv_scale_y == -54.f && upstream.reset == (packet.Values().reset != 0));
   CHECK(observations == 1 && upstream.source == sr::Source::FFX && upstream.context == created.lifetime
         && upstream.command_list == commands.Get() && upstream.output.resource == output.Get()
         && upstream.output_width == 144 && upstream.output_height == 81);
@@ -318,6 +329,8 @@ int main() {
   CHECK(retired_count == 1 && retired_id == first_id);
   dispatch_result = sr::DispatchResult::FAILED;
   CHECK(dispatch(compact) == sr::fsr2::abi::BACKEND_ERROR && failed_count == 1 && original_count == 6);
+  CHECK(!ticket12.Current() && !upstream.motion.resource && !upstream.depth.resource);
+  sr::provider_activity::original_reader12 = nullptr;
   CHECK(observations == 2 && upstream.context == first_id
         && upstream.render_width == 96 && upstream.render_height == 54);
   dispatch_result = sr::DispatchResult::BYPASS;

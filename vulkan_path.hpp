@@ -1803,7 +1803,11 @@ inline void ObserveImageBarriers(VkCommandBuffer command_buffer, uint32_t count,
     const uint64_t image = reinterpret_cast<uint64_t>(barrier.image);
     const bool same_layout = barrier.oldLayout == barrier.newLayout &&
         barrier.srcQueueFamilyIndex == barrier.dstQueueFamilyIndex;
-    if (same_layout && shadow->native_depth_pass.ended.image == barrier.image) continue;
+    // With synchronization2, even the legacy command can carry a pure
+    // memory dependency with equal UNDEFINED layouts. It neither discards
+    // the image nor cancels an earlier queue-family transfer.
+    if (same_layout && (barrier.oldLayout == kLayoutUndefined
+                        || shadow->native_depth_pass.ended.image == barrier.image)) continue;
     shadow->native_depth_pass.ObserveImageBarrier(barrier);
     const auto desc = found->second.device->get_resource_desc({image});
     if (desc.type == reshade::api::resource_type::texture_2d
@@ -3026,6 +3030,21 @@ struct RenderTarget {
   uint32_t display_width = 0, display_height = 0;
 };
 
+// Inline NR and Present snapshots use the same NGX render area. A zero
+// pair is valid when the game uses the feature's creation extent.
+// Never fill a partial rectangle with axes from another resource.
+inline sr::RenderExtent GameRenderExtent(const NVSDK_NGX_Parameter* parameters, const sr::Binding& binding,
+                                         const auto& input_color) {
+  const auto width = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width);
+  const auto height = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height);
+  if (width || height) return {width, height};
+  if (binding.render_width && binding.render_height) return {binding.render_width, binding.render_height};
+  const auto declared = sr::ReadExtent(parameters, NVSDK_NGX_Parameter_Width, NVSDK_NGX_Parameter_Height);
+  if (declared.width && declared.height) return declared;
+  const auto* color = input_color();
+  return color && color->Width && color->Height ? sr::RenderExtent{color->Width, color->Height} : sr::RenderExtent{};
+}
+
 struct PresentGuideEvidence {
   enum class Depth { UNAVAILABLE, NATIVE, ESTIMATED };
   VkColorSpaceKHR color_space = VK_COLOR_SPACE_MAX_ENUM_KHR;
@@ -3271,12 +3290,20 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   const NVSDK_NGX_ImageViewInfo_VK empty_view{};
   const auto& depth_info = (depth ? depth->Resource.ImageViewInfo : empty_view);
   const auto& motion_info = (motion ? motion->Resource.ImageViewInfo : empty_view);
-  const uint32_t render_width =
-      GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,
-              depth_info.Width != 0 ? depth_info.Width : width);
-  const uint32_t render_height =
-      GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height,
-              depth_info.Height != 0 ? depth_info.Height : height);
+  const auto [render_width, render_height] = [&]() -> sr::RenderExtent {
+    if (render != nullptr) return {render->width, render->height};
+    if (!input.vulkan_present_route) {
+      const auto extent = GameRenderExtent(parameters, parent.ngx.sr_binding, [&] {
+        const auto* color = resource_vk(NVSDK_NGX_Parameter_Color);
+        return color ? &color->Resource.ImageViewInfo : nullptr;
+      });
+      if (extent.width || extent.height) return extent;
+    }
+    return {GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,
+                    depth_info.Width != 0 ? depth_info.Width : width),
+            GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height,
+                    depth_info.Height != 0 ? depth_info.Height : height)};
+  }();
   const uint32_t depth_base_x =
       GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X);
   const uint32_t depth_base_y =
@@ -3349,7 +3376,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         && motion_width && motion_height && !motion_window.outside;
     const bool game_depth = (ControlMaskDepthFormat(depth_info.Format) || depth_info.Format == VK_FORMAT_R16_UNORM)
         && current_view(depth_info)
-        && depth_info.Image != motion_info.Image && render_width && render_height
+        && (!game_motion || depth_info.Image != motion_info.Image) && render_width && render_height
         && SubrectFits(depth_base_x, depth_base_y, render_width, render_height, depth_info.Width, depth_info.Height);
     selected = scene_feed::Select(scene_feed::Consumer::NR, game_motion ? Source::GAME : Source::NONE,
         game_depth ? Source::GAME : Source::NONE, PreferEstimatedMotion());
@@ -5553,9 +5580,6 @@ inline std::optional<PreparedRender> PrepareRenderColor(VkCommandBuffer commands
   if (color_format == format::unknown) return {};
   const uint32_t x = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X);
   const uint32_t y = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y);
-  const uint32_t width = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, color.Width);
-  const uint32_t height = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, color.Height);
-  if (width == 0 || height == 0 || !SubrectFits(x, y, width, height, color.Width, color.Height)) return {};
   // Match the same sampled-image contract used for the native M/D guides.
   // An explicit incompatible layout or ownership transfer is not readable.
   VkImageLayout layout = kLayoutReadOnly;
@@ -5573,6 +5597,8 @@ inline std::optional<PreparedRender> PrepareRenderColor(VkCommandBuffer commands
   const auto entry = features.find(handle);
   if (entry == features.end() || entry->second.id != kFeatureDlss) return {};
   auto& feature = entry->second;
+  const auto [width, height] = GameRenderExtent(parameters, feature.ngx.sr_binding, [&] { return &color; });
+  if (width == 0 || height == 0 || !SubrectFits(x, y, width, height, color.Width, color.Height)) return {};
   auto* device = cmd->get_device();
   if (feature.device == nullptr) feature.device = device;
   if (feature.device != device || (game_api_device.load(std::memory_order_relaxed) != nullptr
@@ -5872,8 +5898,7 @@ inline NVSDK_NGX_Result EvaluateBody(
     ray_reconstruction = feature->second.id == kFeatureDlssd;
     ++feature->second.ngx.sr_sequence;
     native_create_flags = feature->second.create_flags;
-    native_contract.sr_binding.source = feature->second.ngx.sr_binding.source;
-    native_contract.sr_binding.game_mode = feature->second.ngx.sr_binding.game_mode;
+    native_contract.sr_binding = feature->second.ngx.sr_binding;
     native_contract.source_generation = feature->second.ngx.source_generation;
     native_contract.sr_sequence = feature->second.ngx.sr_sequence;
     native_contract.declared_output_width = feature->second.ngx.declared_output_width;

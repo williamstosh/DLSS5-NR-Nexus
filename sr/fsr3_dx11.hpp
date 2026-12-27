@@ -20,6 +20,7 @@
 #include "frame_dx11.hpp"
 #include "fsr3_abi.hpp"
 #include "module_hooks.hpp"
+#include "original_dx11.hpp"
 #include "provider_activity.hpp"
 #include "provider_resolution.hpp"
 #include "scene_dx11.hpp"
@@ -76,6 +77,7 @@ int32_t GetInterface(void* output, void* device, void* scratch, size_t bytes, ui
 struct Context {
   provider_resolution::Factory factory{};
   uintptr_t lifetime = 0;
+  std::shared_ptr<provider_activity::OriginalContext> original11;
   ID3D11DeviceContext* immediate = nullptr;
   ID3D11DeviceContext* native = nullptr;
   uint32_t flags = 0;
@@ -243,8 +245,12 @@ struct Provider {
                                                          : ReadCreation<abi::LegacyInterface>(description, &entry));
     // Context-free size queries cannot distinguish a second opaque RHI
     // from the supported context beside it. Retain a zero-lifetime blocker.
-    if (supported) entry.lifetime = next_ffx_lifetime.fetch_add(1, std::memory_order_relaxed);
-    else entry = {};
+    if (supported) {
+      entry.lifetime = next_ffx_lifetime.fetch_add(1, std::memory_order_relaxed);
+      entry.original11 = provider_activity::OriginalContext::Create();
+    } else {
+      entry = {};
+    }
     try {
       contexts.insert_or_assign(key, entry);
       if (supported) hooks.Count(&ProviderCounters::created);
@@ -267,13 +273,20 @@ struct Provider {
     const Key key{slot.generation, context};
     Context entry;
     ID3D11Resource* upstream_output = nullptr;
+    provider_activity::OriginalCall ticket;
     const auto forward = [&](const Request* input) {
       hooks.Count(&ProviderCounters::forwarded);
+      const bool immediate = entry.lifetime && entry.native
+          && (input->commands == entry.immediate || input->commands == entry.native);
+      const provider_activity::OriginalScope11 section(ticket, immediate ? entry.native : nullptr);
       const auto result = original(context, input);
-      if (result == 0 && entry.lifetime && entry.native
-          && (input->commands == entry.immediate || input->commands == entry.native)) {
+      if (result == 0 && immediate) {
         scene_dx11::ObserveUpstream(entry.native, Source::FFX, upstream_output);
         FrameDx11 frame;
+        if (section.Ready() && MapFrame(entry, *input, &frame)) {
+          frame.reset = input->values.reset != 0;
+          if (section.Observe(frame)) return result;
+        }
         if (MapFrame(entry, *input, &frame, true)) {
           provider_activity::Observe(frame);
         }
@@ -284,6 +297,7 @@ struct Provider {
       hooks.Count(&ProviderCounters::unknown_context);
       return forward(description);
     }
+    ticket = provider_activity::BeginOriginal11(entry.original11);
     DispatchResult result = DispatchResult::BYPASS;
     if (slot.enabled()) {
       FrameDx11 frame;

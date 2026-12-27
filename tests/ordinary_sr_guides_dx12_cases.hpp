@@ -401,6 +401,88 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     reopen();
   };
 
+  {
+    // No wrapped NGX Evaluate has primed this reader. Simulate only the
+    // provider return. Its output write, queue, snapshots and NR binding
+    // use the same real resources as the following NGX cases.
+    namespace activity = addon::sr::provider_activity;
+    funnel_accounting_tests::Restore original;
+    original.Atomic(&activity::original_reader12);
+    original.Atomic(&native::ngx_dlss_evaluate_seen);
+    original.Atomic(&native::last_original_guides12);
+    activity::original_reader12 = &native::original_reader12;
+    native::ngx_dlss_evaluate_seen = false;
+    native::last_original_guides12 = 0;
+    scene::SetEnabled(false);
+    for (const auto provider : {addon::sr::Source::FFX, addon::sr::Source::XESS}) {
+      auto owner = activity::OriginalContext12::Create();
+      bool confirmed = false;
+      for (uint32_t i = 0; i != native::kContractDebounceFrames + 12; ++i) {
+        const auto before = native::present_capture_serial;
+        auto* list = gpu.list.Get();
+        list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        const auto call = activity::BeginOriginal12(owner);
+        gpu.Transition(sr_output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->CopyResource(sr_output, other_scene.Get());
+        gpu.Transition(sr_output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        gpu.Transition(other_scene.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, NATIVE_INPUT_STATE);
+        const uint32_t width = static_cast<uint32_t>(desc.Width);
+        const addon::sr::FrameDx12 frame{
+            .source = provider, .context = 42, .command_list = list,
+            .color = {other_scene.Get(), NATIVE_INPUT_STATE}, .motion = {game_motion, NATIVE_INPUT_STATE},
+            .depth = {game_depth, NATIVE_INPUT_STATE}, .output = {sr_output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS},
+            .render_width = width, .render_height = desc.Height, .output_width = width, .output_height = desc.Height,
+            .jitter_x = .25f, .jitter_y = -.125f, .mv_scale_x = -2.f, .mv_scale_y = 3.f, .depth_inverted = true};
+        Check(activity::ObserveOriginal12(frame, call), "successful original SR is observed without a substitute");
+        gpu.Transition(other_scene.Get(), NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        const auto candidate = std::ranges::find_if(native::present_guide_sets, [&](const auto& capture) {
+          return capture.serial > before && capture.provider12.sequence;
+        });
+        const bool captured = candidate != std::end(native::present_guide_sets);
+        if (captured) {
+          Check(!candidate->source_handle && candidate->CurrentSrSource() && candidate->contract.sr_binding.source == provider
+                    && candidate->contract.source_feature == NVSDK_NGX_Feature_Reserved_Unknown
+                    && candidate->contract.motion_scale_x == -2.f && candidate->contract.motion_scale_y == 3.f
+                    && candidate->contract.jitter_y == -.125f && candidate->dx12_guide_read
+                    && candidate->native_motion_source == identity(game_motion) && candidate->native_depth_source == identity(game_depth),
+                "the provider recording keeps its own identity and exact guide contract");
+        }
+        const auto packet = captured ? candidate->dx12_guide_read : nullptr;
+        const auto serial = captured ? candidate->serial : 0;
+        submit();
+        const bool expired = confirmed;
+        if (expired) {
+          owner.reset();
+          Check(captured && !candidate->CurrentSrSource(), "destroying the provider invalidates the submitted packet");
+        }
+        ID3D12Resource* actual_motion = nullptr;
+        ID3D12Resource* actual_depth = nullptr;
+        model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* parameters) {
+          actual_motion = native::GetD3D12Resource(parameters, "DLSSNR.MVec");
+          actual_depth = native::GetD3D12Resource(parameters, "DLSSNR.Depth");
+        };
+        present();
+        model_parameter_observer = {};
+        const auto& stream = native::present_streams.at(&output);
+        Check(!native::ngx_dlss_evaluate_seen.load(), "an original FSR/XeSS pass does not impersonate a game DLSS evaluation");
+        if (expired) {
+          Check(stream.consumed_serial != serial && actual_motion != packet->motion.Get() && actual_depth != packet->depth.Get(),
+                "an expired SDK context cannot supply a later Present");
+        } else if (packet && packet->motion && packet->depth && actual_motion == packet->motion.Get()
+                   && actual_depth == packet->depth.Get()) {
+          Check(stream.consumed_serial == serial && packet->forwarded_with_receipt.load()
+                    && packet->producer_queue.Get() == gpu.queue.Get(), "original SDK NR uses the current ordered private pair");
+          confirmed = true;
+        }
+        finish();
+        swap();
+        reopen();
+        if (expired) break;
+      }
+      Check(confirmed && !owner, "an ordinary unprimed reader binds and then retires an original provider");
+    }
+  }
+
   for (bool discovery : {true, false}) {
     scene::SetEnabled(discovery);
     warm();

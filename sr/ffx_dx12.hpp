@@ -12,15 +12,18 @@
 #include <cstdint>
 #include <cstring>
 #include <shared_mutex>
+#include <type_traits>
 #include <utility>
 
 #include "../../utils/data.hpp"
 #include "../../utils/directx.hpp"
 #if __has_include(<vulkan/vulkan.h>)
 #include "ffx_vk.hpp"
+#include "original_vk.hpp"
 #endif
 #include "frame_dx12.hpp"
 #include "module_hooks.hpp"
+#include "original_dx12.hpp"
 #include "provider_activity.hpp"
 #include "sizing_owner.hpp"
 
@@ -98,6 +101,7 @@ inline constexpr uint32_t DEBUG_VISUALIZATION = 1u << 9;
 
 struct Context {
   uintptr_t lifetime = 0;
+  std::shared_ptr<provider_activity::OriginalContext12> original12;
   uintptr_t device = 0;
 #if __has_include(<vulkan/vulkan.h>)
   DevicesVk vk{};
@@ -185,6 +189,7 @@ uint32_t Create(void** context, Header* description, const void* allocator) {
   // FFX has no public query for creation flags. Track creation even
   // while disabled so that a later toggle preserves the motion grid.
   entry.lifetime = next_ffx_lifetime.fetch_add(1, std::memory_order_relaxed);
+  if (entry.device) entry.original12 = provider_activity::OriginalContext12::Create();
   entry.sizing = sizing::Register(Source::FFX, entry.device ? Api::DX12 : Api::VULKAN, slot.module, *context,
                                   0, nullptr, {entry.max_render.width, entry.max_render.height});
   Context retired;
@@ -340,15 +345,55 @@ uint32_t Dispatch(void** context, const Header* description) {
   hooks.Count(&ProviderCounters::calls);
   const Key key{slot.generation, *context};
   Context entry;
+  provider_activity::OriginalCall12 ticket;
   const auto forward = [&](const Header* input) {
     hooks.Count(&ProviderCounters::forwarded);
+#if __has_include(<vulkan/vulkan.h>)
+    provider_activity::FinishVk finish;
+    if (entry.vk.device && entry.lifetime) {
+      if (const auto* reader = provider_activity::OriginalReaderVk()) {
+        DispatchInfo request;
+        std::memcpy(&request, input, sizeof(request));
+        FrameVk frame;
+        if (MapFrame(entry, request, &frame)) {
+          game_inputs::abi::ffx::DispatchUpscale sdk;
+          static_assert(sizeof(sdk) == sizeof(request)
+                        && offsetof(DispatchInfo, motion_scale) == offsetof(decltype(sdk), motionVectorScale));
+          std::memcpy(&sdk, &request, sizeof(sdk));
+          game_inputs::CallVk guides;
+          if (!game_inputs::ReadFfxVk(sdk, {true, entry.flags, frame.output_width, frame.output_height}, guides)) {
+            finish = reader->prepare(frame, guides);
+          }
+        }
+      }
+    }
+#endif
     const auto status = original(context, input);
+#if __has_include(<vulkan/vulkan.h>)
+    if (finish) {
+      finish(status == 0 && *context == key.second);
+      return status;
+    }
+#endif
     if (status != 0 || *context != key.second || !entry.lifetime) return status;
     const auto observe = [&](auto frame) {
       const auto notify = provider_activity::fallback<decltype(frame)>.load();
       if (!notify) return;
       DispatchInfo submitted;
       std::memcpy(&submitted, input, sizeof(submitted));
+      if constexpr (std::is_same_v<decltype(frame), FrameDx12>) {
+        if (ticket.configuration && MapFrame(entry, submitted, &frame)) {
+          // FFX restores the states supplied by the caller. Check the
+          // provider mapping against the game-input contract before copying.
+          uint32_t motion = 0, depth = 0, output = 0;
+          frame.reset = submitted.reset;
+          if (game_inputs::FfxState(submitted.motion.state, motion) && motion == frame.motion.state
+              && game_inputs::FfxState(submitted.depth.state, depth) && depth == frame.depth.state
+              && game_inputs::FfxState(submitted.output.state, output) && output == frame.output.state
+              && provider_activity::ObserveOriginal12(frame, ticket)) return;
+        }
+      }
+      frame = {};
       if (MapFrame(entry, submitted, &frame, true)) {
         notify(frame);
       }
@@ -367,6 +412,7 @@ uint32_t Dispatch(void** context, const Header* description) {
     hooks.Count(&ProviderCounters::unknown_context);
     return forward(description);
   }
+  ticket = provider_activity::BeginOriginal12(entry.original12);
   const bool requested = slot.enabled();
   if (!requested && entry.previous == DispatchResult::BYPASS) return forward(description);
 

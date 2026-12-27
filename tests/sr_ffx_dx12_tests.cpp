@@ -170,11 +170,25 @@ int main() {
   create_result = 0;
   enabled = false;
   CHECK(create(&context, &init.header, nullptr) == 0 && created == 2);
+  static sr::provider_activity::OriginalCall12 ticket12;
+  static const sr::provider_activity::OriginalReader12 reader12{
+      .requested = []() noexcept -> uint64_t { return 45; },
+      .observe = [](const sr::FrameDx12& frame, const sr::provider_activity::OriginalCall12& ticket) noexcept {
+        ticket12 = ticket;
+        sr::provider_activity::Observe(frame);
+      }};
+  sr::provider_activity::original_reader12 = &reader12;
   CHECK(dispatch(&context, &frame.header) == 0 && native == 2 && game_input == &frame.header);
+  CHECK(ticket12.configuration == 45 && ticket12.Current() && !upstream.reset
+        && upstream.motion.resource == motion.Get() && upstream.depth.resource == depth.Get()
+        && upstream.motion.state == D3D12_RESOURCE_STATE_COPY_SOURCE && upstream.depth_inverted
+        && upstream.motion_jittered && upstream.mv_scale_x == -480.f && upstream.mv_scale_y == 270.f);
   CHECK(observations == 1 && upstream.source == sr::Source::FFX && upstream.command_list == list.Get()
         && upstream.output.resource == output.Get() && upstream.output_width == 960 && upstream.output_height == 540);
   enabled = true;
   CHECK(dispatch(&context, &frame.header) == 0 && replaced == 1 && native == 2);
+  CHECK(!ticket12.Current());
+  sr::provider_activity::original_reader12 = nullptr;
   const auto lifetime = received.context;
   CHECK(received.source == sr::Source::FFX && lifetime != 0 && received.command_list == list.Get());
   CHECK(received.hdr && received.depth_inverted && received.motion_low_res && received.motion_jittered

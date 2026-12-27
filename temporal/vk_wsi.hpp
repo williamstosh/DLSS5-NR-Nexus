@@ -259,18 +259,25 @@ struct GuideSubmitProof {
   VkQueue expected = VK_NULL_HANDLE;
   std::atomic_uint64_t latest{0};
   std::atomic_bool recording_ended{false};
+  std::atomic_uint32_t original_submissions{0};
 };
 struct GuideSubmissions {
   std::shared_mutex mutex;
-  std::unordered_map<VkCommandBuffer, std::vector<std::weak_ptr<GuideSubmitProof>>> commands;
+  struct Use {
+    std::weak_ptr<GuideSubmitProof> proof;
+    // Pre-SDK copies survive even a rejected call or a window retired before reset.
+    std::shared_ptr<void> original;
+  };
+  std::unordered_map<VkCommandBuffer, std::vector<Use>> commands;
   std::atomic_size_t pending{0};
   std::atomic_uint64_t sequence{0};
 
-  void Register(VkCommandBuffer command, const std::shared_ptr<GuideSubmitProof>& proof) {
+  void Register(VkCommandBuffer command, const std::shared_ptr<GuideSubmitProof>& proof,
+                std::shared_ptr<void> original = {}) {
     std::unique_lock lock(mutex);
     auto& list = commands[command];
-    std::erase_if(list, [](const auto& ref) { return ref.expired(); });
-    list.emplace_back(proof);
+    std::erase_if(list, [](const auto& ref) { return ref.proof.expired(); });
+    list.push_back({proof, std::move(original)});
     pending.store(commands.size(), std::memory_order_release);
   }
   void Retire(VkCommandBuffer command) {
@@ -278,12 +285,13 @@ struct GuideSubmissions {
     std::unique_lock lock(mutex);
     if (const auto entry = commands.find(command); entry != commands.end()) {
       for (const auto& candidate : entry->second) {
-        if (const auto proof = candidate.lock()) {
+        if (const auto proof = candidate.proof.lock()) {
           proof->recording_ended.store(true, std::memory_order_release);
         }
       }
-      commands.erase(entry);
+      auto retired = commands.extract(entry);
       pending.store(commands.size(), std::memory_order_release);
+      lock.unlock();  // A released copy may call back into the resource owner.
     }
   }
   void Submitted(VkQueue queue, VkCommandBuffer command) {
@@ -294,7 +302,9 @@ struct GuideSubmissions {
     std::shared_lock lock(mutex);
     if (const auto entry = commands.find(command); entry != commands.end()) {
       for (const auto& candidate : entry->second) {
-        if (const auto proof = candidate.lock(); proof != nullptr && queue == proof->expected) {
+        if (const auto proof = candidate.proof.lock()) {
+          if (candidate.original) proof->original_submissions.fetch_add(1, std::memory_order_release);
+          if (queue != proof->expected) continue;
           proof->latest.store(sequence.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_release);
         }
       }

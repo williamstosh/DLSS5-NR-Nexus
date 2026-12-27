@@ -23,7 +23,10 @@
 #include "fsr2_dx12.hpp"
 #include "fsr2_vk.hpp"
 #include "module_hooks.hpp"
+#include "original_dx11.hpp"
+#include "original_dx12.hpp"
 #include "provider_activity.hpp"
+#include "original_vk.hpp"
 #include "provider_resolution.hpp"
 #include "scene_dx11.hpp"
 
@@ -51,7 +54,9 @@ using Key = std::pair<uint64_t, void*>;
 struct Context {
   provider_resolution::Factory factory{};
   uintptr_t lifetime = 0;
+  std::shared_ptr<provider_activity::OriginalContext12> original12;
   uintptr_t device = 0;
+  std::shared_ptr<provider_activity::OriginalContext> original11;
   DispatchFnDx11 dispatch11 = nullptr;
   ID3D11DeviceContext* immediate11 = nullptr;
   ID3D11DeviceContext* native11 = nullptr;
@@ -106,6 +111,7 @@ int32_t Create(void* context, const void* description) {
   uint64_t factory = 0;
   if (const auto device = dx12::Lookup(request, &factory); device != 0) {
     entry.factory = {provider_resolution::Factory::DX12, factory};
+    entry.original12 = provider_activity::OriginalContext12::Create();
     entry.device = device;
     entry.retire = slot.retire;
   } else if (vk::Lookup(request, &entry.vulkan, &entry.retire, &factory)) {
@@ -121,6 +127,7 @@ int32_t Create(void* context, const void* description) {
       static_cast<ID3D11Device*>(request.device)->GetImmediateContext(&immediate);
       entry.immediate11 = immediate.Get();
       entry.native11 = immediate.Get();
+      if (entry.native11) entry.original11 = provider_activity::OriginalContext::Create();
       if (entry.native11) utils::directx::NativeFromReShadeProxy(&entry.native11);
     }
   }
@@ -176,10 +183,43 @@ int32_t Dispatch(void* context, const void* description) {
   hooks.Count(&ProviderCounters::seen_dispatch);
   hooks.Count(&ProviderCounters::calls);
   Context entry;
+  provider_activity::OriginalCall12 ticket;
+  provider_activity::OriginalCall ticket11;
   ID3D11Resource* upstream_output = nullptr;
   const auto forward = [&](const void* input) {
     hooks.Count(&ProviderCounters::forwarded);
+    const void* commands = nullptr;
+    if (entry.native11) std::memcpy(&commands, input, sizeof(commands));
+    const bool immediate = entry.native11 && (commands == entry.immediate11 || commands == entry.native11);
+    const provider_activity::OriginalScope11 section(ticket11, immediate ? entry.native11 : nullptr);
+    provider_activity::FinishVk finish;
+    if (entry.vulkan.dispatch && entry.device) {
+      if (const auto* reader = provider_activity::OriginalReaderVk()) {
+        const auto stride = entry.stride ? entry.stride : abi::Request::Identify(input);
+        // The compact resource ABI has no name field. Never read it as the larger wire type.
+        if (stride == abi::NAMED) {
+          game_inputs::abi::fsr2::DispatchDescription sdk;
+          static_assert(sizeof(sdk) == sizeof(void*) + abi::IMAGE_COUNT * abi::NAMED + sizeof(abi::Parameters));
+          std::memcpy(&sdk, input, sizeof(sdk));
+          game_inputs::CallVk guides;
+          const abi::Request request{static_cast<const std::byte*>(input), stride};
+          const auto values = request.Values();
+          auto frame = Describe<FrameVk>(entry, values);
+          frame.physical_device = entry.vulkan.physical;
+          frame.get_device_proc_addr = entry.vulkan.proc;
+          if (abi::Valid(values, entry.maximum, entry.display)
+              && !game_inputs::ReadFsr2Vk(sdk, {true, entry.flags, entry.display.width, entry.display.height}, guides)
+              && vk::MapFrame(request, values, entry.device, &frame)) {
+            finish = reader->prepare(frame, guides);
+          }
+        }
+      }
+    }
     const auto status = original(context, input);
+    if (finish) {
+      finish(status == 0);
+      return status;
+    }
     if (status != 0 || !entry.device) return status;
     const auto observe = [&](auto frame, auto map) {
       const auto notify = provider_activity::fallback<decltype(frame)>.load();
@@ -187,6 +227,29 @@ int32_t Dispatch(void* context, const void* description) {
       const auto stride = entry.stride ? entry.stride : abi::Request::Identify(input);
       if (!stride) return;
       const abi::Request submitted{static_cast<const std::byte*>(input), stride};
+      if constexpr (std::is_same_v<decltype(frame), FrameDx12>) {
+        if (ticket.configuration) {
+          const auto values = submitted.Values();
+          auto original_frame = Describe<FrameDx12>(entry, values);
+          original_frame.reset = values.reset != 0;
+          uint32_t motion = 0, depth = 0;
+          if (abi::Valid(values, entry.maximum, entry.display)
+              && map(submitted, values, entry.device, &original_frame, false)
+              && game_inputs::Fsr2State(submitted.Read(2).state, motion) && motion == original_frame.motion.state
+              && game_inputs::Fsr2State(submitted.Read(1).state, depth) && depth == original_frame.depth.state
+              && provider_activity::ObserveOriginal12(original_frame, ticket)) return;
+        }
+      }
+      if constexpr (std::is_same_v<decltype(frame), FrameDx11>) {
+        if (section.Ready()) {
+          const auto values = submitted.Values();
+          auto original_frame = Describe<FrameDx11>(entry, values);
+          original_frame.reset = values.reset != 0;
+          if (abi::Valid(values, entry.maximum, entry.display)
+              && map(submitted, values, entry.device, &original_frame, false)
+              && section.Observe(original_frame)) return;
+        }
+      }
       if (!map(submitted, abi::Parameters{}, entry.device, &frame, true)) return;
       const auto render = submitted.Values().render;
       const auto color = submitted.Read(0);
@@ -199,11 +262,7 @@ int32_t Dispatch(void* context, const void* description) {
       notify(frame);
     };
     if (entry.dispatch11) {
-      // All dispatch layouts start with the command handle. Compare it
-      // without dereferencing an unrecognized or mismatched backend.
-      const void* commands = nullptr;
-      std::memcpy(&commands, input, sizeof(commands));
-      if (entry.native11 && (commands == entry.immediate11 || commands == entry.native11)) {
+      if (immediate) {
         scene_dx11::ObserveUpstream(entry.native11, Source::FFX, upstream_output);
         observe(Describe<FrameDx11>(entry, {}), dx11::MapFrame);
       }
@@ -223,6 +282,8 @@ int32_t Dispatch(void* context, const void* description) {
     return forward(description);
   }
   if (!entry.device) return forward(description);
+  ticket = provider_activity::BeginOriginal12(entry.original12);
+  ticket11 = provider_activity::BeginOriginal11(entry.original11);
   const bool requested = slot.enabled();
   if (!requested && entry.previous == DispatchResult::BYPASS) return forward(description);
   const size_t stride = entry.stride == 0 ? abi::Request::Identify(description) : entry.stride;

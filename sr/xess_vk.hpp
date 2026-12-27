@@ -8,11 +8,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <shared_mutex>
 #include <utility>
 
 #include "../../utils/data.hpp"
 #include "frame_vk.hpp"
+#include "original_vk.hpp"
 #include "provider_activity.hpp"
 #include "xess_common.hpp"
 
@@ -210,9 +212,41 @@ int32_t Execute(void* context, VkCommandBuffer commands, const Execution* input)
   };
   FrameVk frame{.source = Source::XESS, .context = key, .command_buffer = commands, .device = entry.device,
                 .physical_device = entry.physical, .instance = entry.instance, .get_device_proc_addr = entry.proc};
+  sdk::Scales scales;
+  bool queried = false, valid_scales = false;
+  const auto read_scales = [&] {
+    if (!queried) {
+      queried = true;
+      valid_scales = scales.Read(context, slot.optional.data(), entry.history.flags, input->render, entry.history.output);
+    }
+    return valid_scales;
+  };
   const auto forward = [&](const Execution* request) {
     hooks.Count(&ProviderCounters::forwarded);
+    provider_activity::FinishVk finish;
+    if (const auto* reader = provider_activity::OriginalReaderVk(); reader && read_scales()) {
+      auto output = frame;
+      game_inputs::abi::xess::VkExecuteParams sdk_input;
+      static_assert(sizeof(sdk_input) == sizeof(*request));
+      static_assert(game_inputs::abi::xess::kJitteredMv == sdk::JITTERED_MOTION);
+      std::memcpy(&sdk_input, request, sizeof(sdk_input));
+      const auto& history = entry.history;
+      // Scales::Read already converted NDC to signed pixel units on the selected grid.
+      const game_inputs::XessSetup setup{true, history.flags & ~sdk::NDC_VELOCITY, history.output.x,
+                                         history.output.y, scales.motion_x, scales.motion_y};
+      game_inputs::CallVk guides;
+      if (!game_inputs::ReadXessVk(sdk_input, setup, guides) && Map(*request, scales, history, &output)) {
+        guides.command = commands;
+        guides.jitterX *= scales.jitter_x;
+        guides.jitterY *= scales.jitter_y;
+        finish = reader->prepare(output, guides);
+      }
+    }
     const auto result = original(context, commands, request);
+    if (finish) {
+      finish(result >= 0);
+      return result;
+    }
     if (result >= 0 && (frame.output.image || Map(*request, {}, entry.history, &frame, true))) {
       provider_activity::Observe(frame);
     }
@@ -234,8 +268,7 @@ int32_t Execute(void* context, VkCommandBuffer commands, const Execution* input)
     return result;
   };
   if (!slot.enabled()) return fallback();
-  sdk::Scales scales;
-  if (!scales.Read(context, slot.optional.data(), entry.history.flags, input->render, entry.history.output)) {
+  if (!read_scales()) {
     hooks.Count(&ProviderCounters::unknown_context);
     return fallback();
   }

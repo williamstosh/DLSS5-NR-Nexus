@@ -297,11 +297,43 @@ int main() {
   CHECK(counters.unknown_context == 1 && counters.invalid_input == 2);
 #endif
   CHECK(create(device, &handle) == 0 && owner());
+  auto game = a.config;
+  game.output = {1920, 1080};
+  game.flags = sdk::NDC_VELOCITY | sdk::HIGH_RES_MOTION | (1u << 5);
+  input.depth = nullptr;
+  input.render = {960, 540};
+  a.query_error = 0;
+  CHECK(init(&a, &game) == 0);
+  const auto before = queries;
+  sr::provider_activity::fallback<sr::FrameDx12> = [](const sr::FrameDx12& frame) noexcept { upstream = frame; };
+  static sr::provider_activity::OriginalCall12 ticket12;
+  static const sr::provider_activity::OriginalReader12 reader12{
+      .requested = []() noexcept -> uint64_t { return 45; },
+      .observe = [](const sr::FrameDx12& frame, const sr::provider_activity::OriginalCall12& ticket) noexcept {
+        ticket12 = ticket;
+        sr::provider_activity::Observe(frame);
+      }};
+  sr::provider_activity::original_reader12 = &reader12;
+  CHECK(!enabled && execute(&a, commands, &input) == 0 && unmodified && queries == before + 1);
+  CHECK(ticket12.Current() && upstream.motion.resource == input.motion && !upstream.depth.resource && !upstream.reset
+        && !upstream.motion_jittered && !upstream.motion_low_res && upstream.motion.x == 3 && upstream.motion.y == 4
+        && upstream.mv_scale_x == 1200.f && upstream.mv_scale_y == 1080.f
+        && upstream.jitter_x == input.jitter_x * .5f && upstream.jitter_y == input.jitter_y * -2.f);
+  game.flags = sdk::JITTERED_MOTION;
+  input.depth = texture(3);
+  CHECK(init(&a, &game) == 0 && !ticket12.Current());
+  CHECK(execute(&a, commands, &input) == 0 && ticket12.Current() && upstream.motion_jittered);
+  native_result = -6;
+  CHECK(execute(&a, commands, &input) == -6 && !ticket12.Current());
+  native_result = 0;
+  sr::provider_activity::original_reader12 = nullptr;
+  sr::provider_activity::fallback<sr::FrameDx12> = nullptr;
+  CHECK(native_calls == fallback + 3 && retirements == 4);
   sr::provider_resolution::Uninstall();
   sr::xess::Uninstall();
   CHECK(!owner());
   enabled = true;
-  CHECK(execute(&a, commands, &input) == 0 && unmodified && native_calls == fallback + 1 && replaced == 8);
+  CHECK(execute(&a, commands, &input) == 0 && unmodified && native_calls == fallback + 4 && replaced == 8);
   std::printf("SR XeSS PASS replaced=%u fallback=%u failed=%u retired=%u\n", replaced, fallback, failures, retirements);
   return 0;
 }

@@ -24679,8 +24679,14 @@ inline bool ObservesNativeSrGuides() {
   return EffectiveIndependentFgEnabled() || native_guide_queue::GuideFrontend::HasOrdinaryReaders();
 }
 
-inline StandaloneSrObservation BeginStandaloneSrObservation(bool source_owner) {
-  if (!source_owner || (!ObservesNativeSrGuides() && !PresentSrRequested())) return {};
+inline bool WantsOrdinarySr11() {
+  return enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent
+      && Dx11NativeRoute() && !EffectiveIndependentFgEnabled()
+      && !screenshot::WantsFinalPresent() && !bridge::IsCarrierProcess();
+}
+
+inline StandaloneSrObservation BeginStandaloneSrObservation(bool source_owner, bool dx11 = false) {
+  if (!source_owner || (!ObservesNativeSrGuides() && !PresentSrRequested() && !(dx11 && WantsOrdinarySr11()))) return {};
   if (const auto* scope = sr::SourceScope::current; scope && scope->source == sr::Source::TEMPORAL) return {};
   // The successful recording's device identifies the physical owner for
   // both Intel and AMD, including when SR writes an intermediate texture.
@@ -29831,6 +29837,7 @@ inline void UpdateStreamlineSrViewport(sl::Feature feature, uint32_t viewport, S
 #include "sr/runtime_dx11.hpp"
 #include "sr/runtime_dx12.hpp"
 #include "sr/runtime_vk.hpp"
+#include "sr/original_vk_runtime.hpp"
 
 namespace renodx::addons::dlss5 {
 namespace internal {
@@ -29851,9 +29858,18 @@ inline bool UnifiedSrDx12Requested() noexcept {
 }
 
 inline void InstallUpscalerHooks(HMODULE module, bool dx11, bool dx12, bool vulkan) noexcept {
-  if (dx11) sr::provider_activity::fallback<sr::FrameDx11>.store(&ObserveUpstreamDx11);
-  if (dx12) sr::provider_activity::fallback<sr::FrameDx12>.store(&ObserveUpstreamDx12);
-  if (vulkan) sr::provider_activity::fallback<sr::FrameVk>.store(&sr::ObserveUpstreamVk);
+  if (dx11) {
+    sr::provider_activity::fallback<sr::FrameDx11>.store(&ObserveUpstreamDx11);
+    sr::provider_activity::original_reader11.store(&original_reader11);
+  }
+  if (dx12) {
+    sr::provider_activity::fallback<sr::FrameDx12>.store(&ObserveUpstreamDx12);
+    sr::provider_activity::original_reader12.store(&original_reader12);
+  }
+  if (vulkan) {
+    sr::provider_activity::fallback<sr::FrameVk>.store(&sr::ObserveUpstreamVk);
+    sr::provider_activity::original_vk.store(&sr::original_inputs_vk);
+  }
   using Kind = sr::provider_resolution::Kind;
   const auto exports = [module](const char* name) { return GetProcAddress(module, name) != nullptr; };
   // A factory can be exported separately from the FSR 2 context API. The
@@ -47627,8 +47643,11 @@ inline void DetachLite(bool terminating) {
   // Process termination may have killed a thread holding the provider's
   // table lock. Only a live add-on unload needs to unhook those exports.
   if (!terminating) {
+    sr::provider_activity::original_reader11.store(nullptr);
     sr::provider_activity::fallback<sr::FrameDx11>.store(nullptr);
+    sr::provider_activity::original_reader12.store(nullptr);
     sr::provider_activity::fallback<sr::FrameDx12>.store(nullptr);
+    sr::provider_activity::original_vk.store(nullptr);
     sr::provider_activity::fallback<sr::FrameVk>.store(nullptr);
     sr::provider_resolution::Uninstall();
     sr::ffx::internal::frame_callbacks.store(nullptr);

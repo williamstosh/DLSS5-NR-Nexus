@@ -237,8 +237,8 @@ struct PresentSrTarget {
   bool copy_guides = false;
 };
 
-// Only an existing DXGI or mixed association authorizes guide copies from
-// intermediates. A unique output can still establish an upstream SR write.
+// A game SR call may write a private image. An ordinary Present NR reader
+// can use its fields on the single matching output and acquisition.
 inline PresentSrTarget FindSrTarget(VkDevice device, VkImage color, VkExtent2D extent,
                                    const scene_feed::Demand& demand, bool observe_sr, bool mixed) {
   std::shared_lock lock(present_windows.mutex);
@@ -264,7 +264,7 @@ inline PresentSrTarget FindSrTarget(VkDevice device, VkImage color, VkExtent2D e
       break;
     }
     const bool associated = (route.dxgi && ((demand.fg && route.fg) || (demand.nr && route.video)))
-        || (mixed && window->CanPresentNr());
+        || (mixed && window->CanPresentNr()) || (demand.nr && window->nr_capable);
     if (observe || associated) target = {.owner = window, .copy_guides = associated};
   }
   if (!target.slot && matching_outputs != 1) return {};
@@ -275,7 +275,7 @@ inline PresentSrTarget FindSrTarget(VkDevice device, VkImage color, VkExtent2D e
 // Both the translated NGX path and a successful game SDK fallback use the
 // owner's acquisition and queue proof. Caller holds calls and native_guides_mutex.
 inline PresentNativeRecording* TrackSrWrite(const PresentSrTarget& target, reshade::api::device* api,
-                                           VkCommandBuffer commands, VkImage color, bool success) {
+                                           VkCommandBuffer commands, VkImage color, bool success, PresentSlot** reservation = nullptr) {
   auto* slot = target.slot;
   if (!slot) {
     for (auto& image : target.owner->images) {
@@ -287,12 +287,11 @@ inline PresentNativeRecording* TrackSrWrite(const PresentSrTarget& target, resha
   if (!slot || !slot->acquire_id || slot->acquire_id == slot->presented_acquire) return nullptr;
   auto proof = std::make_shared<GuideSubmitProof>();
   proof->expected = target.owner->device.game_queue;
-  guide_submissions.Register(commands, proof);
   auto reuse = std::ranges::find_if(slot->native_guides, [&](const auto& record) {
     return record->acquire != slot->acquire_id && record->proof->recording_ended.load(std::memory_order_acquire);
   });
   if (reuse == slot->native_guides.end()) {
-    reuse = slot->native_guides.emplace(slot->native_guides.end(), std::make_unique<PresentNativeRecording>());
+    reuse = slot->native_guides.emplace(slot->native_guides.end(), std::make_shared<PresentNativeRecording>());
   }
   auto& record = **reuse;
   record.api = api;
@@ -306,7 +305,158 @@ inline PresentNativeRecording* TrackSrWrite(const PresentSrTarget& target, resha
   record.prefix_color = color;
   record.prefix_color_live.reset();
   record.proof = std::move(proof);
+  if (reservation) {
+    *reservation = slot;
+    record.acquire = 0;  // Reserved until the SDK returns success.
+  }
+  guide_submissions.Register(commands, record.proof, reservation ? *reuse : nullptr);
   return &record;
+}
+
+// Shared by NGX and by original SDK calls, both while the command is still recording.
+// A caller with only an SDK image must prove its layout before requesting a transfer.
+inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& record,
+                                reshade::api::command_list* list, const ComputeShadow* shadow,
+                                VkCommandBuffer commands, VkImage color,
+                                PFN_vkCmdPipelineBarrier barrier, PFN_vkCmdCopyImageToBuffer copy) {
+  using namespace reshade::api;
+  auto* api = record.api;
+  return [=, &record](const NVSDK_NGX_ImageViewInfo_VK* input, uint32_t index, uint32_t x, uint32_t y,
+                             uint32_t width, uint32_t height) {
+    if (input == nullptr || width == 0 || height == 0 || x > input->Width || width > input->Width - x
+        || y > input->Height || height > input->Height - y || input->Image == color) {
+      return vulkan_backend::NativeGuidePlane{};
+    }
+    const auto& subresource = input->SubresourceRange;
+    if (subresource.levelCount != 1 || subresource.layerCount != 1) return vulkan_backend::NativeGuidePlane{};
+    const reshade::api::resource image{reinterpret_cast<uint64_t>(input->Image)};
+    const auto desc = api->get_resource_desc(image);
+    std::optional<ComputeShadow::ImageState> state;
+    if (const auto explicit_state=shadow->image_states.find(image.handle); explicit_state!=shadow->image_states.end()) {
+      state = explicit_state->second;
+    } else if (index==1 && input->Format==VK_FORMAT_D24_UNORM_S8_UINT) {
+      const auto& final = shadow->native_depth_pass.ended;
+      if (final.image == input->Image) {
+        state = ComputeShadow::ImageState{final.state.layout, final.state.aspects};
+      }
+    }
+    // When a different recording prepared depth, we have the NGX sampled
+    // view but no proof of the attachment layout to transition for a copy.
+    const bool sample_depth = !state && index == 1 && owner->mfg
+        && (subresource.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0
+        && desc.type == resource_type::texture_2d && desc.texture.samples == 1
+        && (desc.usage & resource_usage::shader_resource) != 0
+        && state_restore.load(std::memory_order_relaxed) != 0 && owner->sr_depth.Ensure(api);
+    if (!sample_depth && (!state || state->layout == VK_IMAGE_LAYOUT_UNDEFINED
+        || state->layout == VK_IMAGE_LAYOUT_PREINITIALIZED || (desc.usage & resource_usage::copy_source) == 0)) {
+      return vulkan_backend::NativeGuidePlane{};
+    }
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint32_t bytes = 0;
+    VkImageAspectFlags copy_aspects = subresource.aspectMask;
+    uint32_t pitch_alignment = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+    if (sample_depth) {
+      format = DXGI_FORMAT_R32_FLOAT;
+      bytes = 4;
+    } else if (index == 0 && subresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
+      switch (input->Format) {
+        case VK_FORMAT_R16G16_SFLOAT: format = DXGI_FORMAT_R16G16_FLOAT; bytes = 4; break;
+        case VK_FORMAT_R32G32_SFLOAT: format = DXGI_FORMAT_R32G32_FLOAT; bytes = 8; break;
+        case VK_FORMAT_R16G16_SNORM: format = DXGI_FORMAT_R16G16_SNORM; bytes = 4; break;
+        default: break;
+      }
+    } else if (index == 1 && input->Format == VK_FORMAT_D24_UNORM_S8_UINT) {
+      const auto packed = vulkan_backend::D24S8Transfer(
+          subresource.aspectMask, state->aspects, state->layout);
+      if (!packed) return vulkan_backend::NativeGuidePlane{};
+      copy_aspects = packed;
+      format = DXGI_FORMAT_R24G8_TYPELESS;
+      bytes = 4;
+      pitch_alignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+    } else if (index == 1 && subresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT) {
+      switch (input->Format) {
+        case VK_FORMAT_D32_SFLOAT: format = DXGI_FORMAT_R32_FLOAT; bytes = 4; break;
+        case VK_FORMAT_D16_UNORM: format = DXGI_FORMAT_R16_UNORM; bytes = 2; break;
+        default: break;
+      }
+    } else if (index == 1 && subresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
+      switch (input->Format) {
+        case VK_FORMAT_R32_SFLOAT: format = DXGI_FORMAT_R32_FLOAT; bytes = 4; break;
+        case VK_FORMAT_R16_SFLOAT: format = DXGI_FORMAT_R16_FLOAT; bytes = 2; break;
+        case VK_FORMAT_R16_UNORM: format = DXGI_FORMAT_R16_UNORM; bytes = 2; break;
+        default: break;
+      }
+    }
+    if (bytes == 0 || width > (UINT32_MAX - (pitch_alignment - 1u)) / bytes) return vulkan_backend::NativeGuidePlane{};
+    const uint32_t pitch = (width * bytes + (pitch_alignment - 1u)) & ~(pitch_alignment - 1u);
+    auto transition_range = subresource;
+    if (format == DXGI_FORMAT_R24G8_TYPELESS) {
+      transition_range.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
+    const uint64_t required = uint64_t{pitch} * height;
+    auto& memory = record.buffers[index];
+    if (memory.handle == 0 || record.capacity[index] < required) {
+      reshade::api::resource replacement;
+      resource_desc allocation(required, memory_heap::gpu_only, resource_usage::copy_source | resource_usage::copy_dest);
+      if (index == 1 && owner->mfg) {
+        allocation.usage |= resource_usage::unordered_access;
+        allocation.buffer.stride = sizeof(float);
+      }
+      if (!api->create_resource(allocation, nullptr, resource_usage::copy_dest, &replacement)) return vulkan_backend::NativeGuidePlane{};
+      if (memory.handle != 0) {
+        api->destroy_resource(memory);
+      }
+      memory = replacement;
+      record.capacity[index] = required;
+    }
+    const auto buffer = reinterpret_cast<VkBuffer>(memory.handle);
+    if (sample_depth) {
+      const auto& sampler = owner->sr_depth;
+      const resource_view sampled{reinterpret_cast<uint64_t>(input->ImageView)};
+      const buffer_range destination{memory, 0, required};
+      const uint32_t constants[]{x, y, width, height, pitch / bytes};
+      const VkBufferMemoryBarrier writable{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+          .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+          .buffer = buffer, .size = required};
+      barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+          0, nullptr, 1, &writable, 0, nullptr);
+      list->bind_pipeline(pipeline_stage::all_compute, sampler.program);
+      list->push_descriptors(shader_stage::all_compute, sampler.layout, 0,
+          {{}, 0, 0, 1, descriptor_type::texture_shader_resource_view, &sampled});
+      list->push_descriptors(shader_stage::all_compute, sampler.layout, 0,
+          {{}, 1, 0, 1, descriptor_type::shader_storage_buffer, &destination});
+      list->push_constants(shader_stage::all_compute, sampler.layout, 1, 0, 5, constants);
+      list->dispatch((width + 15u) / 16u, (height + 15u) / 16u, 1);
+      RestoreComputeState(list);
+      return vulkan_backend::NativeGuidePlane{.buffer = buffer, .format = format, .extent = {width, height},
+          .row_bytes = pitch, .pixel_bytes = bytes};
+    }
+    VkImageMemoryBarrier transition{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+        .oldLayout = state->layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = input->Image, .subresourceRange = transition_range};
+    const VkBufferMemoryBarrier writable{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = buffer, .size = required};
+    barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+        0, nullptr, 1, &writable, 1, &transition);
+    const VkBufferImageCopy region{.bufferRowLength = pitch / bytes, .bufferImageHeight = height,
+        .imageSubresource = {.aspectMask = copy_aspects, .mipLevel = subresource.baseMipLevel,
+            .baseArrayLayer = subresource.baseArrayLayer, .layerCount = 1},
+        .imageOffset = {static_cast<int32_t>(x), static_cast<int32_t>(y), 0},
+        .imageExtent = {width, height, 1}};
+    copy(commands, input->Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
+    std::swap(transition.oldLayout, transition.newLayout);
+    transition.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    transition.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+        0, nullptr, 0, nullptr, 1, &transition);
+    return vulkan_backend::NativeGuidePlane{.buffer = buffer, .format = format, .extent = {width, height},
+        .row_bytes = pitch, .pixel_bytes = bytes};
+  };
 }
 
 inline uint32_t RecordNativePresentGuides(
@@ -455,6 +605,7 @@ inline uint32_t RecordNativePresentGuides(
     return 0;
   }
   auto& record = *tracked;
+  const auto* input = record.sr_success ? get_resource(NVSDK_NGX_Parameter_Color) : nullptr;
   if (record.sr_success) {
     record.game_sr.source = feature.sr_binding.source;
     record.game_sr.game_mode = feature.sr_binding.game_mode;
@@ -462,7 +613,6 @@ inline uint32_t RecordNativePresentGuides(
     // Only an explicit pair of render axes describes the actual SR viewport.
     const auto render = sr::ReadExtent(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,
                                        NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height);
-    const auto* input = get_resource(NVSDK_NGX_Parameter_Color);
     const auto x = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X);
     const auto y = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y);
     const auto& stream = streamline_output_context;
@@ -499,146 +649,12 @@ inline uint32_t RecordNativePresentGuides(
   }
 #endif
   if (!copy_fields) return 0;
-  const auto snapshot = [&](const NVSDK_NGX_ImageViewInfo_VK* input, uint32_t index, uint32_t x, uint32_t y,
-                             uint32_t width, uint32_t height) {
-    if (input == nullptr || width == 0 || height == 0 || x > input->Width || width > input->Width - x
-        || y > input->Height || height > input->Height - y || input->Image == output->Image) {
-      return vulkan_backend::NativeGuidePlane{};
-    }
-    const auto& subresource = input->SubresourceRange;
-    if (subresource.levelCount != 1 || subresource.layerCount != 1) return vulkan_backend::NativeGuidePlane{};
-    const reshade::api::resource image{reinterpret_cast<uint64_t>(input->Image)};
-    const auto desc = api->get_resource_desc(image);
-    std::optional<ComputeShadow::ImageState> state;
-    if (const auto explicit_state=shadow->image_states.find(image.handle); explicit_state!=shadow->image_states.end()) {
-      state = explicit_state->second;
-    } else if (index==1 && input->Format==VK_FORMAT_D24_UNORM_S8_UINT) {
-      const auto& final = shadow->native_depth_pass.ended;
-      if (final.image == input->Image) {
-        state = ComputeShadow::ImageState{final.state.layout, final.state.aspects};
-      }
-    }
-    // When a different recording prepared depth, we have the NGX sampled
-    // view but no proof of the attachment layout to transition for a copy.
-    const bool sample_depth = !state && index == 1 && owner->mfg
-        && (subresource.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0
-        && desc.type == resource_type::texture_2d && desc.texture.samples == 1
-        && (desc.usage & resource_usage::shader_resource) != 0
-        && state_restore.load(std::memory_order_relaxed) != 0 && owner->sr_depth.Ensure(api);
-    if (!sample_depth && (!state || state->layout == VK_IMAGE_LAYOUT_UNDEFINED
-        || state->layout == VK_IMAGE_LAYOUT_PREINITIALIZED || (desc.usage & resource_usage::copy_source) == 0)) {
-      return vulkan_backend::NativeGuidePlane{};
-    }
-    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-    uint32_t bytes = 0;
-    VkImageAspectFlags copy_aspects = subresource.aspectMask;
-    uint32_t pitch_alignment = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
-    if (sample_depth) {
-      format = DXGI_FORMAT_R32_FLOAT;
-      bytes = 4;
-    } else if (index == 0 && subresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
-      switch (input->Format) {
-        case VK_FORMAT_R16G16_SFLOAT: format = DXGI_FORMAT_R16G16_FLOAT; bytes = 4; break;
-        case VK_FORMAT_R32G32_SFLOAT: format = DXGI_FORMAT_R32G32_FLOAT; bytes = 8; break;
-        case VK_FORMAT_R16G16_SNORM: format = DXGI_FORMAT_R16G16_SNORM; bytes = 4; break;
-        default: break;
-      }
-    } else if (index == 1 && input->Format == VK_FORMAT_D24_UNORM_S8_UINT) {
-      const auto packed = vulkan_backend::D24S8Transfer(
-          subresource.aspectMask, state->aspects, state->layout);
-      if (!packed) return vulkan_backend::NativeGuidePlane{};
-      copy_aspects = packed;
-      format = DXGI_FORMAT_R24G8_TYPELESS;
-      bytes = 4;
-      pitch_alignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
-    } else if (index == 1 && subresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT) {
-      switch (input->Format) {
-        case VK_FORMAT_D32_SFLOAT: format = DXGI_FORMAT_R32_FLOAT; bytes = 4; break;
-        case VK_FORMAT_D16_UNORM: format = DXGI_FORMAT_R16_UNORM; bytes = 2; break;
-        default: break;
-      }
-    } else if (index == 1 && subresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
-      switch (input->Format) {
-        case VK_FORMAT_R32_SFLOAT: format = DXGI_FORMAT_R32_FLOAT; bytes = 4; break;
-        case VK_FORMAT_R16_SFLOAT: format = DXGI_FORMAT_R16_FLOAT; bytes = 2; break;
-        case VK_FORMAT_R16_UNORM: format = DXGI_FORMAT_R16_UNORM; bytes = 2; break;
-        default: break;
-      }
-    }
-    if (bytes == 0 || width > (UINT32_MAX - (pitch_alignment - 1u)) / bytes) return vulkan_backend::NativeGuidePlane{};
-    const uint32_t pitch = (width * bytes + (pitch_alignment - 1u)) & ~(pitch_alignment - 1u);
-    auto transition_range = subresource;
-    if (format == DXGI_FORMAT_R24G8_TYPELESS) {
-      transition_range.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-    }
-    const uint64_t required = uint64_t{pitch} * height;
-    auto& memory = record.buffers[index];
-    if (memory.handle == 0 || record.capacity[index] < required) {
-      reshade::api::resource replacement;
-      resource_desc allocation(required, memory_heap::gpu_only, resource_usage::copy_source | resource_usage::copy_dest);
-      if (index == 1 && owner->mfg) {
-        allocation.usage |= resource_usage::unordered_access;
-        allocation.buffer.stride = sizeof(float);
-      }
-      if (!api->create_resource(allocation, nullptr, resource_usage::copy_dest, &replacement)) return vulkan_backend::NativeGuidePlane{};
-      if (memory.handle != 0) {
-        api->destroy_resource(memory);
-      }
-      memory = replacement;
-      record.capacity[index] = required;
-    }
-    const auto buffer = reinterpret_cast<VkBuffer>(memory.handle);
-    if (sample_depth) {
-      const auto& sampler = owner->sr_depth;
-      const resource_view sampled{reinterpret_cast<uint64_t>(input->ImageView)};
-      const buffer_range destination{memory, 0, required};
-      const uint32_t constants[]{x, y, width, height, pitch / bytes};
-      const VkBufferMemoryBarrier writable{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-          .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-          .buffer = buffer, .size = required};
-      barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-          0, nullptr, 1, &writable, 0, nullptr);
-      list->bind_pipeline(pipeline_stage::all_compute, sampler.program);
-      list->push_descriptors(shader_stage::all_compute, sampler.layout, 0,
-          {{}, 0, 0, 1, descriptor_type::texture_shader_resource_view, &sampled});
-      list->push_descriptors(shader_stage::all_compute, sampler.layout, 0,
-          {{}, 1, 0, 1, descriptor_type::shader_storage_buffer, &destination});
-      list->push_constants(shader_stage::all_compute, sampler.layout, 1, 0, 5, constants);
-      list->dispatch((width + 15u) / 16u, (height + 15u) / 16u, 1);
-      RestoreComputeState(list);
-      return vulkan_backend::NativeGuidePlane{.buffer = buffer, .format = format, .extent = {width, height},
-          .row_bytes = pitch, .pixel_bytes = bytes};
-    }
-    VkImageMemoryBarrier transition{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-        .oldLayout = state->layout, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = input->Image, .subresourceRange = transition_range};
-    const VkBufferMemoryBarrier writable{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .buffer = buffer, .size = required};
-    barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-        0, nullptr, 1, &writable, 1, &transition);
-    const VkBufferImageCopy region{.bufferRowLength = pitch / bytes, .bufferImageHeight = height,
-        .imageSubresource = {.aspectMask = copy_aspects, .mipLevel = subresource.baseMipLevel,
-            .baseArrayLayer = subresource.baseArrayLayer, .layerCount = 1},
-        .imageOffset = {static_cast<int32_t>(x), static_cast<int32_t>(y), 0},
-        .imageExtent = {width, height, 1}};
-    copy(commands, input->Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
-    std::swap(transition.oldLayout, transition.newLayout);
-    transition.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    transition.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-        0, nullptr, 0, nullptr, 1, &transition);
-    return vulkan_backend::NativeGuidePlane{.buffer = buffer, .format = format, .extent = {width, height},
-        .row_bytes = pitch, .pixel_bytes = bytes};
-  };
-  const uint32_t render_width = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,
-                                       depth != nullptr ? depth->Width : extent.width);
-  const uint32_t render_height = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height,
-                                        depth != nullptr ? depth->Height : extent.height);
+  const auto snapshot = SnapshotGuidePlanes(owner.get(), record, list, shadow, commands, output->Image, barrier, copy);
+  auto [render_width, render_height] = GameRenderExtent(parameters, feature.sr_binding, [&] { return input; });
+  if (!render_width && !render_height) {
+    render_width = depth ? depth->Width : extent.width;
+    render_height = depth ? depth->Height : extent.height;
+  }
   if (motion != nullptr) {
     const auto x = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X);
     const auto y = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y);

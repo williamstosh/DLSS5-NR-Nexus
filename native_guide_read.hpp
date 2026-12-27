@@ -36,26 +36,33 @@ struct SubmissionOrder {
 // Owned by one live frontend/buffer generation regardless of FG backend.
 // An Execute must not consult the Intel-specific global frontend.
 struct GuideFrontend {
-  GuideFrontend(uintptr_t value, uint64_t buffer_generation, bool ordinary = false)
-      : frontend(value), generation(buffer_generation), ordinary_nr(ordinary) {
+  GuideFrontend(uintptr_t value, uint64_t buffer_generation, bool ordinary = false, bool independent = false)
+      : frontend(value), generation(buffer_generation), ordinary_nr(ordinary), independent_fg(independent) {
     if (ordinary_nr) ordinary_readers.fetch_add(1, std::memory_order_release);
+    if (independent_fg) independent_readers.fetch_add(1, std::memory_order_release);
   }
   ~GuideFrontend() {
     if (ordinary_nr) ordinary_readers.fetch_sub(1, std::memory_order_release);
+    if (independent_fg) independent_readers.fetch_sub(1, std::memory_order_release);
   }
   const uintptr_t frontend;
   const uint64_t generation;
   const bool ordinary_nr;
+  const bool independent_fg;
   std::atomic_bool current{true};
 
   // A fast hook filter only. An individual read still requires its own
   // live output, recording, queue handoff and application turn.
+  static bool HasIndependentReaders() noexcept {
+    return independent_readers.load(std::memory_order_acquire) != 0;
+  }
   static bool HasOrdinaryReaders() noexcept {
     return ordinary_readers.load(std::memory_order_acquire) != 0;
   }
 
  private:
   static inline std::atomic_uint32_t ordinary_readers{0};
+  static inline std::atomic_uint32_t independent_readers{0};
 };
 
 // The producer recording holds this packet until the post-forward tail proves

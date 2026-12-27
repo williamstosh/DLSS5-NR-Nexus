@@ -109,6 +109,17 @@ __declspec(dllexport) __declspec(noinline) int ffxFsr2ContextDestroy(int* contex
 int main() {
   static sr::FrameDx11 upstream;
   static int observations = 0;
+  static sr::provider_activity::OriginalCall ticket;
+  static int packets = 0;
+  static constexpr sr::provider_activity::OriginalReader11 reader{
+      .requested = []() noexcept -> uint64_t { return 45; },
+      .observe = [](const sr::FrameDx11& frame, const sr::provider_activity::OriginalCall& current) noexcept {
+        ticket = current;
+        upstream = frame;
+        ++observations;
+        ++packets;
+      }};
+  sr::provider_activity::original_reader11.store(&reader);
   sr::provider_activity::fallback<sr::FrameDx11> = [](const sr::FrameDx11& frame) noexcept {
     upstream = frame;
     ++observations;
@@ -192,11 +203,16 @@ int main() {
   CHECK(observations == 1 && upstream.source == sr::Source::FFX && upstream.immediate == commands.Get()
         && upstream.output.resource == output.Get() && upstream.output_width == 144 && upstream.output_height == 81);
   CHECK(observed());
+  CHECK(packets == 1 && ticket.configuration == 45 && ticket.Current() && !upstream.reset
+        && upstream.color.resource == color.Get() && upstream.depth.resource == depth.Get()
+        && upstream.motion.resource == motion.Get() && upstream.motion_jittered && upstream.depth_inverted
+        && upstream.jitter_x == .25f && upstream.jitter_y == -.125f && upstream.mv_scale_x == -96.f);
   arm(2);
   enabled = true;
   auto invalid = frame;
   invalid.commands = other.Get();
   CHECK(dispatch(&context, &invalid) == 0 && originals == 5);
+  CHECK(!ticket.Current() && packets == 1);
   invalid.commands = deferred.Get();
   CHECK(dispatch(&context, &invalid) == 0 && originals == 6);
   CHECK(!observed());
@@ -234,10 +250,13 @@ int main() {
   enabled = false;
   CHECK(dispatch(&context, &frame) == 0 && originals == 8 && original_reset && !frame.reset && retired_count == 1);
   CHECK(observations == 2 && upstream.context == first && upstream.render_width == 96 && upstream.render_height == 54);
+  CHECK(packets == 2 && ticket.Current() && upstream.reset && upstream.motion.resource == motion.Get());
   CHECK(destroy(&context) == 0 && retired_count == 2);
+  CHECK(!ticket.Current());
   creation.flags = 2 | 32;
   enabled = true;
   CHECK(create(&context, &creation) == 0 && dispatch(&context, &frame) == 0 && originals == 9);
+  CHECK(packets == 2 && !upstream.motion.resource && !upstream.depth.resource);
   frame.motion = bind(high.Get());
   CHECK(dispatch(&context, &frame) == 0 && replacements == 3 && accepted.context != first);
   CHECK(accepted.auto_exposure && !accepted.exposure.resource && !accepted.motion_low_res
@@ -245,6 +264,7 @@ int main() {
   fail = true;
   CHECK(dispatch(&context, &frame) == sr::fsr2::abi::BACKEND_ERROR && failures == 1 && originals == 9);
   CHECK(observations == 3 && upstream.context == accepted.context);
+  sr::provider_activity::original_reader11.store(nullptr);
   sr::provider_activity::fallback<sr::FrameDx11> = nullptr;
   CHECK(destroy(&context) == 0 && retired_count == 3 && wrong_api == 0 && context == 0);
   CHECK(sr::fsr2::internal::contexts.empty());

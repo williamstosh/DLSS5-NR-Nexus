@@ -164,6 +164,17 @@ __declspec(dllexport) __declspec(noinline) int ffxFsr3UpscalerContextDestroy(int
 int main() {
   static sr::FrameDx11 upstream;
   static int observations = 0;
+  static sr::provider_activity::OriginalCall ticket;
+  static int packets = 0;
+  static constexpr sr::provider_activity::OriginalReader11 reader{
+      .requested = []() noexcept -> uint64_t { return 45; },
+      .observe = [](const sr::FrameDx11& frame, const sr::provider_activity::OriginalCall& current) noexcept {
+        ticket = current;
+        upstream = frame;
+        ++observations;
+        ++packets;
+      }};
+  sr::provider_activity::original_reader11.store(&reader);
   sr::provider_activity::fallback<sr::FrameDx11> = [](const sr::FrameDx11& frame) noexcept {
     upstream = frame;
     ++observations;
@@ -307,18 +318,24 @@ int main() {
   combined_status = 17;
   CHECK(dispatch(&context, &frame) == 17 && last_combined.options.reset && retirements == 0);
   CHECK(!observed());
-  CHECK(observations == 0);
+  CHECK(observations == 0 && packets == 0);
   combined_status = 0;
   CHECK(dispatch(&context, &frame) == 0 && last_combined.options.reset && retirements == 1);
   CHECK(observed());
   CHECK(observations == 1 && upstream.source == sr::Source::FFX && upstream.context == first
         && upstream.immediate == commands.Get() && upstream.output.resource == output.Get()
         && upstream.output_width == 144 && upstream.output_height == 81);
+  CHECK(packets == 1 && ticket.configuration == 45 && ticket.Current() && upstream.reset
+        && upstream.color.resource == color.Get() && upstream.motion.resource == motion.Get()
+        && upstream.depth.resource == depth.Get() && upstream.motion_jittered && upstream.depth_inverted);
+  const auto reset_ticket = ticket;
   rate::DestroyPresentOutput(1);
   sr::scene_dx11::Reset();
   last_combined.options.reset = false;
   CHECK(!frame.options.reset && std::memcmp(&last_combined, &frame, sizeof(frame)) == 0);
   CHECK(dispatch(&context, &frame) == 0 && !last_combined.options.reset && combined_calls == 11);
+  CHECK(!reset_ticket.Current() && ticket.Current() && packets == 2 && !upstream.reset
+        && upstream.jitter_x == .25f && upstream.jitter_y == -.125f && upstream.mv_scale_y == 54.f);
   fixture_enabled = true;
 
   sdk_version = 0x401004;
@@ -337,6 +354,7 @@ int main() {
   nested_frame = &request;
   frame.options.flags = 1;
   CHECK(dispatch(&context, &frame) == 0 && combined_calls == 12 && direct_calls == 2 && replacements == 3);
+  CHECK(!ticket.Current() && packets == 2 && !upstream.motion.resource && !upstream.depth.resource);
   CHECK(observations == 4 && upstream.context == first);  // The outer SDK owns the nested dispatch.
   nested_context = nullptr;
   CHECK(direct_dispatch(&direct, &request) == 0 && replacements == 4 && accepted.reset);
@@ -358,6 +376,7 @@ int main() {
   mode = sr::DispatchResult::FAILED;
   CHECK(direct_dispatch(&direct, &request) == static_cast<int>(0x8000000du) && failures == 1 && direct_calls == 5);
   CHECK(observations == 7 && upstream.context == accepted.context && upstream.output_width == 128);
+  sr::provider_activity::original_reader11.store(nullptr);
   sr::provider_activity::fallback<sr::FrameDx11> = nullptr;
   CHECK(accepted.output_width == 144 && accepted.output_height == 81);
   mode = sr::DispatchResult::BYPASS;

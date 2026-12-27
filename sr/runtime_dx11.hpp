@@ -30,6 +30,7 @@
 #include "../runtime_lock.hpp"
 #include "frame_dx11.hpp"
 #include "ngx_report.hpp"
+#include "original_dx11.hpp"
 #include "policy.hpp"
 #include "scene_dx11.hpp"
 
@@ -461,31 +462,7 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
     if (!identity || (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)) return DispatchResult::BYPASS;
     const nexus::BridgeDeviceLock section(context);
     if (!section.OwnsSection()) return DispatchResult::BYPASS;
-    std::array<ID3D11Resource*, 6> resources{};
-    size_t count = 0;
-    const auto bind = [&](ResourceDx11* region, uint32_t width, uint32_t height, bool output = false) {
-      if (!region->resource) return false;
-      NativeFromReShadeProxy(&region->resource);
-      if (std::ranges::find(resources, region->resource) != resources.end()) return false;
-      resources[count++] = region->resource;
-      ComPtr<ID3D11Texture2D> texture;
-      if (FAILED(region->resource->QueryInterface(IID_PPV_ARGS(&texture)))) return false;
-      ComPtr<ID3D11Device> origin;
-      texture->GetDevice(&origin);
-      if (NativeIdentity(origin.Get()) != identity) return false;
-      D3D11_TEXTURE2D_DESC desc{};
-      texture->GetDesc(&desc);
-      return desc.ArraySize == 1 && desc.SampleDesc.Count == 1
-          && desc.Width >= uint64_t(region->x) + width && desc.Height >= uint64_t(region->y) + height
-          && (desc.BindFlags & (output ? D3D11_BIND_UNORDERED_ACCESS : D3D11_BIND_SHADER_RESOURCE)) != 0;
-    };
-    if (!bind(&frame.color, frame.render_width, frame.render_height)
-        || !bind(&frame.depth, frame.render_width, frame.render_height)
-        || !bind(&frame.motion, frame.motion_low_res ? frame.render_width : frame.output_width,
-                 frame.motion_low_res ? frame.render_height : frame.output_height)
-        || !bind(&frame.output, frame.output_width, frame.output_height, true)
-        || (frame.exposure.resource && (frame.exposure.x || frame.exposure.y || !bind(&frame.exposure, 1, 1)))
-        || (frame.bias.resource && !bind(&frame.bias, frame.render_width, frame.render_height))) return DispatchResult::BYPASS;
+    if (!ValidateResources11(frame, identity)) return DispatchResult::BYPASS;
 
     auto& registry = internal::registry11;
     internal::DeviceDx11* owner = nullptr;

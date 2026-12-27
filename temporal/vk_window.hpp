@@ -109,6 +109,13 @@ struct PresentNativeRecording {
   std::array<uint64_t, 2> capacity{};
   vulkan_backend::NativeGuides guides;
 
+  vulkan_backend::NativeGuides SubmittedGuides() const noexcept {
+    // A replay or competing submission can overwrite a pre-SDK snapshot.
+    if (game_sr.original_sdk && (!sr_success || !acquire || !proof || !proof->latest.load(std::memory_order_acquire)
+        || proof->original_submissions.load(std::memory_order_acquire) != 1)) return {};
+    return guides;
+  }
+
   ~PresentNativeRecording() {
     for (const auto buffer : buffers) {
       if (buffer.handle != 0) {
@@ -125,7 +132,7 @@ struct MixedColorTransfer {
 };
 
 struct PresentSlot {
-  std::vector<std::unique_ptr<PresentNativeRecording>> native_guides;
+  std::vector<std::shared_ptr<PresentNativeRecording>> native_guides;
   std::vector<MixedColorTransfer> mixed_transfers;
   VkImage image = VK_NULL_HANDLE;
   VkSemaphore gate = VK_NULL_HANDLE;
@@ -135,6 +142,33 @@ struct PresentSlot {
   uint64_t presented_acquire = 0;
   uint64_t lite_acquire = 0;
 };
+
+// Caller holds the owner's native_guides_mutex. A successful intermediate
+// supplies the same fields. Only a direct write sets exact_view.
+inline vulkan_backend::NativeGuides SubmittedPresentGuides(const PresentSlot& slot, bool& exact_view) {
+  vulkan_backend::NativeGuides native;
+  uint64_t newest = 0;
+  const PresentNativeRecording* scene = nullptr;
+  size_t views = 0;
+  for (const auto& capture : slot.native_guides) {
+    if (capture->acquire != slot.acquire_id) continue;
+    const auto submitted = capture->proof->latest.load(std::memory_order_acquire);
+    if (capture->intermediate && submitted != 0) {
+      scene = capture.get();
+      ++views;
+    } else if (submitted > newest) {
+      native = capture->SubmittedGuides();
+      newest = submitted;
+    }
+  }
+  // Exact swapchain writes win. Never guess which offscreen view
+  // belongs to this presentation if more than one was submitted.
+  exact_view = newest != 0;
+  if (!exact_view && views == 1) {
+    native = scene->SubmittedGuides();
+  }
+  return native;
+}
 
 // A submitted native or translated SR on this acquisition owns the upscale,
 // regardless of whether any of its guide images were readable. Intermediates
@@ -1515,26 +1549,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       } else if (full_view && !resolved.associated
           && (fg_guides || (!mixed_present && nr) || dlaa_source)) {
         std::shared_lock lock(window->native_guides_mutex);
-        uint64_t newest = 0;
-        const PresentNativeRecording* scene = nullptr;
-        size_t views = 0;
-        for (const auto& capture : slot.native_guides) {
-          if (capture->acquire != slot.acquire_id) continue;
-          const auto submitted = capture->proof->latest.load(std::memory_order_acquire);
-          if (capture->intermediate && submitted != 0) {
-            scene = capture.get();
-            ++views;
-          } else if (submitted > newest) {
-            native = capture->guides;
-            newest = submitted;
-          }
-        }
-        // Exact swapchain writes win. Never guess which offscreen view
-        // belongs to this presentation if more than one was submitted.
-        exact_view = newest != 0;
-        if (!exact_view && views == 1) {
-          native = scene->guides;
-        }
+        native = SubmittedPresentGuides(slot, exact_view);
       }
       std::shared_ptr<native_dlaa::RuntimeVk> dlaa_runtime;
       native_dlaa::StatusVk dlaa_status{.result = native_dlaa::ResultVk::BUSY, .reason = "official_sr_preparing"};

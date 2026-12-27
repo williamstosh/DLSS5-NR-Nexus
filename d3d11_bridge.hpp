@@ -1738,6 +1738,9 @@ struct BridgeSrAttempt {
   ID3D11Resource* depth = nullptr;
   ID3D11Resource* exposure = nullptr;
   std::shared_ptr<const StreamlineCameraFrame> camera;
+  const sr::FrameDx11* original = nullptr;  // Only during the original SDK callback.
+  const void* original_device = nullptr;
+  sr::provider_activity::OriginalCall ticket;
 };
 
 // The guide pool is defined after the bridge's NGX hooks.
@@ -3182,7 +3185,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
             && sr_section->OwnsSection() && streamline_output_context.camera != nullptr;
       }
     }
-    auto sr_observation = BeginStandaloneSrObservation(sr_attempt.sequence != 0);
+    auto sr_observation = BeginStandaloneSrObservation(sr_attempt.sequence != 0, true);
     const NVSDK_NGX_Result result = real();
     sr_observation.Finish(result);
     ObserveGameSrEvaluation(handle, parameters, result, &sr_observation);
@@ -3262,7 +3265,10 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
         PublishEditReuseMonitorFrame(&source->second, nullptr, std::move(observed));
       }
     }
-    if (!ordered_sr || !sr_section->OwnsSection() || sr_attempt.sequence == 0 || NVSDK_NGX_FAILED(result)) {
+    // Keep the game's immediate section through the ordinary private
+    // copies, without granting an ordered inline edit or a camera lease.
+    const bool keep_guides = !captured_guides && !sr::SourceScope::current && WantsOrdinarySr11() && PresentHookServes();
+    if ((!ordered_sr && !keep_guides) || !sr_section->OwnsSection() || sr_attempt.sequence == 0 || NVSDK_NGX_FAILED(result)) {
       sr_section.reset();
     }
     return result;
@@ -3414,6 +3420,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
       return result;
     }
   }
+  if (!ordered_upscaled) sr_section.reset();
   if (sr_section.has_value()) {
     RunBridge(context, handle, parameters, nullptr, nullptr, &sr_attempt);
   } else {

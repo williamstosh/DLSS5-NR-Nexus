@@ -12,7 +12,9 @@
 #include <utility>
 
 #include "../../utils/data.hpp"
+#include "../third_party/mfg-unlocker/source/native/game_inputs/game_inputs_abi.h"
 #include "frame_dx12.hpp"
+#include "original_dx12.hpp"
 #include "provider_activity.hpp"
 #include "xess_common.hpp"
 
@@ -40,7 +42,9 @@ static_assert(sizeof(Execution) == 136 && offsetof(Execution, output) == 40
 
 inline ModuleHooks<8, 2> hooks;
 inline ModuleHooks<0, 1, std::nullptr_t> creation;
+static_assert(JITTERED_MOTION == game_inputs::abi::xess::kJitteredMv);
 struct Entry : History {
+  std::shared_ptr<provider_activity::OriginalContext12> original12;
   HMODULE module = nullptr;
   RetireFn retire = nullptr;
   bool dispatched = false;
@@ -63,6 +67,7 @@ inline void Reset(const decltype(hooks)::Table& slot, void* context, bool create
   const auto key = reinterpret_cast<uintptr_t>(context);
   Entry next;
   next.generation = slot.generation;
+  next.original12 = provider_activity::OriginalContext12::Create();
   next.module = slot.module;
   next.retire = slot.retire;
   Entry previous;
@@ -141,6 +146,42 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
   bool configured = tracked;
   const ResourceDx12 output{input->output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                             input->output_base.x, input->output_base.y};
+  const auto ticket = provider_activity::BeginOriginal12(previous.original12);
+  const auto get_config = reinterpret_cast<int32_t (*)(void*, Configuration*)>(slot.optional[0]);
+  Scales scales;
+  bool read_scales = false;
+  constexpr auto READ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  const auto describe = [&](const Execution* request, bool textured, bool masked) {
+    return FrameDx12{
+      .source = Source::XESS,
+      .context = key,
+      .command_list = commands,
+      .color = {request->color, READ, request->color_base.x, request->color_base.y},
+      .motion = {request->motion, READ, request->motion_base.x, request->motion_base.y},
+      .depth = {request->depth, READ, request->depth_base.x, request->depth_base.y},
+      .exposure = {(textured ? request->exposure : nullptr), READ},
+      .bias = {(masked ? request->mask : nullptr), READ, request->mask_base.x, request->mask_base.y},
+      .output = output,
+      .render_width = request->render.x,
+      .render_height = request->render.y,
+      .output_width = config.output.x,
+      .output_height = config.output.y,
+      .jitter_x = request->jitter_x * scales.jitter_x,
+      .jitter_y = request->jitter_y * scales.jitter_y,
+      .mv_scale_x = scales.motion_x,
+      .mv_scale_y = scales.motion_y,
+      .exposure_scale = scales.Exposure(config.flags, request->exposure_scale),
+      .game_mode = previous.game_mode,
+      .hdr = (config.flags & LDR_COLOR) == 0,
+      .auto_exposure = (config.flags & AUTO_EXPOSURE) != 0,
+      .motion_low_res = (config.flags & HIGH_RES_MOTION) == 0,
+      .motion_jittered = (config.flags & JITTERED_MOTION) != 0,
+      .depth_inverted = (config.flags & INVERTED_DEPTH) != 0,
+      .dynamic_resolution = previous.dynamic_resolution,
+      .reset = request->reset != 0,
+      .size_owner = previous.sizing ? previous.sizing->id : 0,
+    };
+  };
   const auto forward = [&](const Execution* request) {
     hooks.Count(&ProviderCounters::forwarded);
     const auto result = original(context, commands, request);
@@ -148,6 +189,9 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
       const auto render = request->render;
       const bool known = request->color && render.x && render.y
           && render.x <= config.output.x && render.y <= config.output.y;
+      if (known && read_scales && ticket.configuration && request->motion
+          && (request->depth || (config.flags & HIGH_RES_MOTION))
+          && provider_activity::ObserveOriginal12(describe(request, false, false), ticket)) return result;
       provider_activity::Observe(FrameDx12{.source = Source::XESS, .context = key, .command_list = commands,
                                            .output = output, .render_width = known ? render.x : 0,
                                            .render_height = known ? render.y : 0, .output_width = config.output.x,
@@ -180,15 +224,16 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
     }
     return result;
   };
-  if (!slot.enabled()) return fallback();
+  const bool requested = slot.enabled();
+  if (requested || ticket.configuration) {
+    if (!tracked) configured = get_config && get_config(context, &config) == 0;
+    read_scales = configured && scales.Read(context, slot.optional.data() + 1, config.flags, input->render, config.output);
+  }
+  if (!requested) return fallback();
 
   // Initialization is fixed until a successful re-init. Scale setters can
   // change at any time, including after the first replacement.
-  const auto get_config = reinterpret_cast<int32_t (*)(void*, Configuration*)>(slot.optional[0]);
-  Scales scales;
-  if (!tracked) configured = get_config && get_config(context, &config) == 0;
-  if (!configured
-      || !scales.Read(context, slot.optional.data() + 1, config.flags, input->render, config.output)) {
+  if (!configured || !read_scales) {
     hooks.Count(&ProviderCounters::unknown_context);
     return fallback();
   }
@@ -203,12 +248,14 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
     hooks.Count(&ProviderCounters::invalid_input);
     return fallback();
   }
-  const bool low_res = (config.flags & HIGH_RES_MOTION) == 0;
   if (!tracked) {
     previous.generation = slot.generation;
     previous.module = slot.module;
     previous.retire = slot.retire;
-    if (!registered) previous.sizing = sizing::Register(Source::XESS, Api::DX12, slot.module, context);
+    if (!registered) {
+      previous.sizing = sizing::Register(Source::XESS, Api::DX12, slot.module, context);
+      previous.original12 = provider_activity::OriginalContext12::Create();
+    }
     previous.dispatched = true;
     previous.dynamic_resolution = true;
     Describe(previous, context, config, slot.optional[7]);
@@ -228,39 +275,10 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
       }
     }
   }
-  constexpr auto READ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-  // XeSS's scalar, texture and automatic exposure are mutually exclusive.
-  // The separate context multiplier applies to all three modes.
+  auto frame = describe(input, textured, masked);
+  frame.reset |= previous.last != DispatchResult::SUCCESS;
   hooks.Count(&ProviderCounters::attempted);
-  const auto result = slot.dispatch({
-      .source = Source::XESS,
-      .context = key,
-      .command_list = commands,
-      .color = {input->color, READ, input->color_base.x, input->color_base.y},
-      .motion = {input->motion, READ, input->motion_base.x, input->motion_base.y},
-      .depth = {input->depth, READ, input->depth_base.x, input->depth_base.y},
-      .exposure = {(textured ? input->exposure : nullptr), READ},
-      .bias = {(masked ? input->mask : nullptr), READ, input->mask_base.x, input->mask_base.y},
-      .output = output,
-      .render_width = input->render.x,
-      .render_height = input->render.y,
-      .output_width = config.output.x,
-      .output_height = config.output.y,
-      .jitter_x = input->jitter_x * scales.jitter_x,
-      .jitter_y = input->jitter_y * scales.jitter_y,
-      .mv_scale_x = scales.motion_x,
-      .mv_scale_y = scales.motion_y,
-      .exposure_scale = scales.Exposure(config.flags, input->exposure_scale),
-      .game_mode = previous.game_mode,
-      .hdr = (config.flags & LDR_COLOR) == 0,
-      .auto_exposure = automatic,
-      .motion_low_res = low_res,
-      .motion_jittered = (config.flags & JITTERED_MOTION) != 0,
-      .depth_inverted = (config.flags & INVERTED_DEPTH) != 0,
-      .dynamic_resolution = previous.dynamic_resolution,
-      .reset = input->reset != 0 || previous.last != DispatchResult::SUCCESS,
-      .size_owner = previous.sizing ? previous.sizing->id : 0,
-  });
+  const auto result = slot.dispatch(frame);
   if (result == DispatchResult::BYPASS) return fallback();
   if (previous.last != result) update(result);
   if (result == DispatchResult::SUCCESS) {

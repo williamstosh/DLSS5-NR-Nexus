@@ -336,6 +336,28 @@ class Device final : public DeviceApiStubs {
   bool create_resource(const reshade::api::resource_desc& desc,
                        const reshade::api::subresource_data*, reshade::api::resource_usage,
                        reshade::api::resource* output, void** = nullptr) override {
+    using Usage = reshade::api::resource_usage;
+    if (desc.type == reshade::api::resource_type::buffer && desc.usage == (Usage::copy_source | Usage::copy_dest)) {
+      // The production SR recorder copies each cropped guide to a transfer buffer.
+      const VkBufferCreateInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = desc.buffer.size,
+          .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+      VkBuffer buffer = VK_NULL_HANDLE;
+      if (context->DeviceProc<PFN_vkCreateBuffer>("vkCreateBuffer")(context->device, &info, nullptr, &buffer) != VK_SUCCESS) return false;
+      VkMemoryRequirements needs{};
+      context->DeviceProc<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements")(context->device, buffer, &needs);
+      VkDeviceMemory memory = VK_NULL_HANDLE;
+      const VkMemoryAllocateInfo allocation{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = needs.size,
+          .memoryTypeIndex = context->MemoryType(needs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+      if (context->DeviceProc<PFN_vkAllocateMemory>("vkAllocateMemory")(context->device, &allocation, nullptr, &memory) != VK_SUCCESS
+          || context->DeviceProc<PFN_vkBindBufferMemory>("vkBindBufferMemory")(context->device, buffer, memory, 0) != VK_SUCCESS) {
+        context->DeviceProc<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context->device, buffer, nullptr);
+        if (memory) context->DeviceProc<PFN_vkFreeMemory>("vkFreeMemory")(context->device, memory, nullptr);
+        return false;
+      }
+      output->handle = ApiHandle(buffer);
+      transfers.emplace(output->handle, Transfer{buffer, memory, desc});
+      return true;
+    }
     if (desc.type != reshade::api::resource_type::texture_2d) return false;
     const VkFormat format = ToVkFormat(desc.texture.format);
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -384,6 +406,12 @@ class Device final : public DeviceApiStubs {
   }
 
   void destroy_resource(reshade::api::resource resource) override {
+    if (const auto field = transfers.find(resource.handle); field != transfers.end()) {
+      context->DeviceProc<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context->device, field->second.buffer, nullptr);
+      context->DeviceProc<PFN_vkFreeMemory>("vkFreeMemory")(context->device, field->second.memory, nullptr);
+      transfers.erase(field);
+      return;
+    }
     const auto found = images.find(resource.handle);
     if (found == images.end()) return;
     context->DeviceProc<PFN_vkDestroyImage>("vkDestroyImage")(context->device, found->second.image, nullptr);
@@ -392,6 +420,7 @@ class Device final : public DeviceApiStubs {
   }
 
   reshade::api::resource_desc get_resource_desc(reshade::api::resource resource) const override {
+    if (const auto field = transfers.find(resource.handle); field != transfers.end()) return field->second.desc;
     const auto found = images.find(resource.handle);
     return found == images.end() ? reshade::api::resource_desc{} : found->second.desc;
   }
@@ -579,6 +608,7 @@ class Device final : public DeviceApiStubs {
             context->device, entry.second.set_layout, nullptr);
       }
     }
+    while (!transfers.empty()) destroy_resource({transfers.begin()->first});
     for (const auto& entry : views) {
       context->DeviceProc<PFN_vkDestroyImageView>("vkDestroyImageView")(
           context->device, entry.second, nullptr);
@@ -596,6 +626,8 @@ class Device final : public DeviceApiStubs {
   struct Layout { VkPipelineLayout layout; VkDescriptorSetLayout set_layout; };
   VulkanContext* context;
   std::vector<std::pair<std::array<uint8_t, 16>, uint64_t>> private_data;
+  struct Transfer { VkBuffer buffer; VkDeviceMemory memory; reshade::api::resource_desc desc; };
+  std::unordered_map<uint64_t, Transfer> transfers;
   std::unordered_map<uint64_t, Image> images;
   std::unordered_map<uint64_t, VkImageView> views;
   std::unordered_map<uint64_t, uint64_t> view_resources;

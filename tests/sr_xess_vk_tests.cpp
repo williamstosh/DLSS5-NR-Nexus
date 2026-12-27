@@ -196,9 +196,33 @@ int main() {
   CHECK(execute(handle, commands, &input) == 2 && native == 2);
   CHECK(observations == 0);
   enabled = false;
+  static game_inputs::CallVk original{};
+  static int before_native = 0;
+  const sr::provider_activity::OriginalVk reader{
+      []() noexcept { return true; },
+      [](const sr::FrameVk&, const game_inputs::CallVk& call) noexcept {
+        before_native = native;
+        original = call;
+        return sr::provider_activity::FinishVk{};  // no acquired slot, keep the output-only observer
+      }};
+  sr::provider_activity::original_vk = &reader;
+  const auto saved = input;
+  input.velocity_base = input.depth_base = {};
   CHECK(init(handle, &config) == 0 && execute(handle, commands, &input) == 2 && native == 3);
+  CHECK(before_native == 2 && original.command == commands && original.jitteredMotion && original.inverted
+        && original.motionScaleX == 600.f && original.motionScaleY == 540.f
+        && original.jitterX == .125f && original.jitterY == .25f);
+  game_inputs::abi::xess::VkExecuteParams external_descriptors{};
+  static_assert(sizeof(external_descriptors) == sizeof(input));
+  std::memcpy(&external_descriptors, &input, sizeof(input));
+  game_inputs::CallVk unjittered;
+  CHECK(!game_inputs::ReadXessVk(external_descriptors, {true, 1u << 5, 1920, 1080}, unjittered)
+        && !unjittered.jitteredMotion);
+  input = saved;
   enabled = true;
   CHECK(execute(handle, commands, &input) == 0 && replaced == 1 && native == 3 && received.reset);
+  CHECK(before_native == 2);
+  sr::provider_activity::original_vk = nullptr;
   const auto queried = [&](sr::GameMode mode, bool applied) {
     if (mode >= sr::GameMode::COUNT) return false;
     std::lock_guard lock(sr::sizing::state.mutex);

@@ -52,6 +52,8 @@ struct Context {
   abi::Extent max_render, display;
   uintptr_t chain = 0;
   uint64_t dispatch = 0;
+  abi::Extent upscale{};
+  std::shared_ptr<sr::provider_activity::OriginalContext12> original12;
 };
 
 inline sr::ModuleHooks<0, 1, std::nullptr_t> layers;
@@ -78,7 +80,8 @@ int32_t Create(void* context, const Creation* descriptor) {
     const auto key = reinterpret_cast<uintptr_t>(context);
     fg::input::route.Forget(Source::FSR_30_FG, key);
     contexts[key] = Context{call.slot.module, call.slot.generation, descriptor->flags,
-                            descriptor->max_render, descriptor->display};
+                            descriptor->max_render, descriptor->display, 0, 0, descriptor->max_upscale,
+                            sr::provider_activity::OriginalContext12::Create()};
 #if defined(NR_NEXUS_DEV_CONTROL)
     ++legacy_trace.tracked;
 #endif
@@ -187,6 +190,60 @@ int32_t Configure(void* context, const Configuration* descriptor) {
   return result;
 }
 
+// The 1.0.1 coupled SDK uses FFX resource states. Its creation descriptor
+// gives the upscale size separately from the interpolated display size.
+inline int32_t ForwardUpscale(void* context, const Dispatch* request, uint64_t generation,
+                              int32_t (*original)(void*, const Dispatch*)) {
+  namespace api = sr::ffx::internal;
+  namespace activity = sr::provider_activity;
+  const auto* reader = activity::original_reader12.load(std::memory_order_acquire);
+  if (!reader || sr::ProviderCallScope::inside || HoldingRuntimeLock() || !reader->requested()) {
+    return original(context, request);
+  }
+  const auto key = reinterpret_cast<uintptr_t>(context);
+  activity::OriginalCall12 receipt;
+  api::Context shape{};
+  {
+    RuntimeLock lock(runtime_mutex);
+    const auto it = contexts.find(key);
+    if (it != contexts.end() && it->second.generation == generation
+        && !(it->second.flags & (abi::UPSCALING_ONLY | abi::INTERPOLATION_ONLY))) {
+      const auto& entry = it->second;
+      receipt = activity::BeginOriginal12(entry.original12);
+      shape.lifetime = key;
+      shape.flags = entry.flags;
+      shape.max_render = {entry.max_render.width, entry.max_render.height};
+      shape.max_output = {entry.upscale.width, entry.upscale.height};
+    }
+  }
+  if (!receipt.configuration) return original(context, request);
+  const sr::ProviderCallScope scope;
+  const auto result = original(context, request);
+  if (result || fg::input::route.Current() || !receipt.Current()) return result;
+  static_assert(offsetof(Dispatch, output) == offsetof(game_inputs::abi::fsr3::DispatchUpscaleDescription, upscaleOutput));
+  static_assert(offsetof(Dispatch, reset) == offsetof(game_inputs::abi::fsr3::DispatchUpscaleDescription, reset));
+  const auto image = [](const SdkImage& input) {
+    return api::Resource{input.resource, input.type, input.format, input.width, input.height,
+                         input.depth, input.mips, input.flags, input.usage, input.state};
+  };
+  const api::DispatchInfo fields{
+      .commands = request->commands,
+      .color = image(request->color), .depth = image(request->depth),
+      .motion = image(request->motion), .output = image(request->output),
+      .jitter = {request->jitter_x, request->jitter_y}, .motion_scale = {request->scale_x, request->scale_y},
+      .render = {request->render.width, request->render.height},
+      .time_ms = request->frame_ms, .pre_exposure = request->pre_exposure, .reset = request->reset};
+  sr::FrameDx12 frame;
+  if (!api::Describe(shape, fields, &frame)) return result;
+  ComPtr<ID3D12GraphicsCommandList> list;
+  list.Attach(NativeStreamlineCommandList(reinterpret_cast<sl::CommandBuffer*>(request->commands)));
+  if (!list) return result;
+  frame.command_list = list.Get();
+  frame.reset = request->reset;
+  activity::ObserveOriginal12(frame, receipt);
+  return result;
+}
+
 // Unlike FSR 3.1, motion and depth are supplied to the upscaler even
 // when presentation interpolation is disabled. Copy while still valid
 // and publish the dispatch only if the game's upscaler actually ran.
@@ -199,8 +256,11 @@ int32_t Upscale(void* context, const Dispatch* request) {
 #if defined(NR_NEXUS_DEV_CONTROL)
   ++legacy_trace.dispatches;
 #endif
-  if (!call.ready || !request || ticket.source != Source::FSR_30_FG
-      || ticket.context != reinterpret_cast<uintptr_t>(context)) return original(context, request);
+  if (!call.ready || !request || !context) return original(context, request);
+  if (!ticket) return ForwardUpscale(context, request, call.slot.generation, original);
+  if (ticket.source != Source::FSR_30_FG || ticket.context != reinterpret_cast<uintptr_t>(context)) {
+    return original(context, request);
+  }
   ComPtr<ID3D12GraphicsCommandList> list;
   list.Attach(NativeStreamlineCommandList(reinterpret_cast<sl::CommandBuffer*>(request->commands)));
   Frame frame;
