@@ -255,8 +255,22 @@ void main(uint3 p : SV_DispatchThreadID) {
   }
   OnPresent(context.Get(), 6, WIDTH, HEIGHT, true, 8, images[3].Get(), true);
   Check(graph.tracker && !graph.tracker->scene.Layout() && !graph.reader.reuse, "epoch retained previous layout");
-  for (UINT n = 7; n <= 14; ++n) OnPresent(context.Get(), n, WIDTH, HEIGHT, true, 8, images[3].Get(), true);
+  for (UINT n = 7; n <= 14; ++n) {
+    if (n == 8) discovery::Unobserved(context.Get(), discovery::api::indirect_command::unknown, true);
+    if (n <= 8) run_pass(n);
+    OnPresent(context.Get(), n, WIDTH, HEIGHT, true, 8, images[3 + n % 2].Get(), true);
+  }
   Check(!internal::active_draws && !discovery::window.active && !discovery::window.tracker, "unbounded acquisition");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto status = GraphStatus();
+  const auto& last = status.at("last_probe");
+  Check(!status.at("active") && status.at("commands").at("secondary") == 1 && status.at("probes") > 1
+        && last.at("epoch") == 8 && last.at("sequence") == 8 && last.at("stage") == "cs" && last.at("shader") == crc
+        && last.at("probes") == 1 && last.at("first_command") == "secondary" && last.at("before_probe")
+        && last.at("commands").at("secondary") == 1 && last.at("reason") == "unobserved_commands"
+        && last.at("incomplete") && !last.at("accepted") && !last.at("confirmed"),
+        "lost the last failed probe or mixed its counters with another frame");
+#endif
   for (UINT n = 15; n <= 70; ++n) OnPresent(context.Get(), n, WIDTH, HEIGHT, true, 8, images[3].Get(), true);
   Check(internal::active_draws && discovery::window.active == context.Get(), "no retry after cooldown");
   OnPresent(context.Get(), 71, WIDTH, HEIGHT, false, 8, images[3].Get(), true);

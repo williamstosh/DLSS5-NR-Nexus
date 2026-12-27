@@ -367,10 +367,29 @@ inline void UninstallGraphEvents() {
 inline nlohmann::json GraphStatus() {
   const auto& graph = discovery::window;
   std::lock_guard lock(discovery::window.mutex);
+  const auto commands = [](const discovery::CommandCounts& counts) {
+    return nlohmann::json{{"draw", counts.draw}, {"draw_indexed", counts.indexed}, {"dispatch", counts.dispatch},
+                          {"secondary", counts.secondary}, {"other", counts.other}};
+  };
   nlohmann::json status{{"active", graph.tracker != nullptr}, {"windows", graph.windows}, {"probes", graph.probes},
                         {"matches", graph.matches}, {"retry_in", graph.pause}, {"misses", graph.misses},
+                        {"finishes", graph.finishes}, {"confirmed", graph.confirmed},
                         {"stable", graph.stable}, {"view_hits", graph.reader.hits},
+                        {"commands", commands(graph.commands)},
                         {"target_queries", graph.target_queries}, {"viewport_queries", graph.viewport_queries}};
+  const auto& probe = graph.last_probe;
+  if (probe.probes) {
+    status["last_probe"] = {
+        {"epoch", probe.frame.epoch}, {"sequence", probe.frame.sequence}, {"probes", probe.probes},
+        {"stage", probe.compute ? "cs" : "ps"}, {"shader", probe.shader}, {"pass", probe.pass},
+        {"commands", commands(probe.commands)}, {"first_command", probe.first_command}, {"before_probe", probe.before_probe},
+        {"previous", {{"history", probe.history}, {"depth", probe.depth}, {"motion", probe.motion}, {"layout", probe.layout}}},
+        {"accepted", probe.accepted}, {"confirmed", probe.confirmed}, {"steps", probe.steps}, {"candidates", probe.candidates},
+        {"visited", probe.visited}, {"temporal", probe.temporal}, {"others", probe.others}, {"partial", probe.partial},
+        {"leading_depths", probe.leading_depths}, {"motion_tied", probe.motion_tied}, {"pipeline", probe.pipeline},
+        {"incomplete", probe.incomplete}, {"reason", probe.reason}};
+    if (probe.displayed_slot < discovery::graph::kWrites) status["last_probe"]["displayed_slot"] = probe.displayed_slot;
+  }
   if (graph.tracker) {
     const auto& scene = graph.tracker->scene;
     status.update({{"steps", scene.lastSteps}, {"candidates", graph.tracker->candidates},

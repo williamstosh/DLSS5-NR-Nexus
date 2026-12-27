@@ -128,6 +128,44 @@ struct DisplayProof {
   }
 };
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+struct CommandCounts {
+  uint64_t draw = 0, indexed = 0, dispatch = 0, secondary = 0, other = 0;
+
+  const char* Add(reshade::api::indirect_command type, bool execute) noexcept {
+    if (execute) {
+      ++secondary;
+      return "secondary";
+    }
+    using Type = reshade::api::indirect_command;
+    switch (type) {
+      case Type::draw: ++draw; return "draw";
+      case Type::draw_indexed: ++indexed; return "draw_indexed";
+      case Type::dispatch: ++dispatch; return "dispatch";
+      default: ++other; return "other";
+    }
+  }
+};
+
+// Displayed-frame evidence from MFG Unlocker v1.8.2 live_d3d11.cpp,
+// State::Displayed. Copyright (c) 2026 Michael Robles (MIT).
+// Retain one finished frame across retry intervals, without game references.
+struct ProbeSummary {
+  Frame frame;
+  CommandCounts commands;
+  const char* first_command = "";
+  bool before_probe = false;
+  uint32_t probes = 0, pass = 0, shader = 0;
+  bool compute = false, history = false, depth = false, motion = false, layout = false;
+  bool accepted = false, confirmed = false;
+  size_t steps = 0;
+  uint32_t candidates = 0, visited = 0, temporal = 0, others = 0, partial = 0, leading_depths = 0;
+  bool incomplete = false, motion_tied = false;
+  const char* reason = "";
+  uint32_t displayed_slot = 0;
+  uint64_t pipeline = 0;
+};
+#endif
 
 // One instance per observed immediate-context stream. The upstream graph
 // traces the displayed image backwards. Only the binding adapter lives here.
@@ -139,6 +177,9 @@ class Tracker {
   bool accepted = false;
   bool finished = false;
   DisplayProof proof;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  ProbeSummary summary;
+#endif
 
   void Begin(Frame next) noexcept {
     frame = next;
@@ -147,6 +188,9 @@ class Tracker {
     order_ = 0;
     accepted = finished = false;
     proof = {};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    summary = {.frame = next};
+#endif
   }
 
   void Draw(const Geometry& bindings, uint32_t count) noexcept {
@@ -276,6 +320,18 @@ class Tracker {
           role.accepted = !accepted && !multiple && role.layout && role.history != UINT32_MAX && !scene.trace.Incomplete()
                           && scene.Depth() == depth->id && scene.Motion() == motion->id
                           && scene.last.displayedSlot == role.output && scene.Accepts(step, depth->id, motion->id);
+#if defined(NR_NEXUS_DEV_CONTROL)
+          if (++summary.probes == 1 || role.accepted) {
+            summary.pass = pass->index;
+            summary.shader = pass->shader.crc32;
+            summary.compute = pass->compute;
+            summary.history = !multiple && role.history != UINT32_MAX;
+            summary.depth = scene.Depth() == depth->id;
+            summary.motion = scene.Motion() == motion->id;
+            summary.layout = scene.Layout() == role.layout && scene.last.pipeline == step.pipeline
+                             && scene.last.displayedSlot == role.output;
+          }
+#endif
           if (role.accepted) {
             accepted = true;
             proof = {.frame = pass->frame, .pass_index = pass->index, .shader_generation = step.pipeline,
@@ -315,6 +371,24 @@ class Tracker {
                       && last.pipeline == proof.shader_generation && last.shape == proof.layout
                       && last.displayedSlot == slot_ && last.outputs.Has(proof.output_id)
                       && last.depth.Winner() == depth_ && last.motion.Winner() == motion_ && last.passMotion == motion_;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (summary.probes) {
+      summary.accepted = accepted;
+      summary.confirmed = proof.confirmed;
+      summary.steps = scene.lastSteps;
+      summary.candidates = candidates;
+      summary.visited = last.visited;
+      summary.temporal = last.temporal;
+      summary.others = last.others;
+      summary.partial = last.partial;
+      summary.leading_depths = last.leadingCount;
+      summary.motion_tied = last.motion.tied;
+      summary.incomplete = last.incomplete;
+      summary.reason = scene.lastWhy;
+      summary.displayed_slot = last.displayedSlot;
+      summary.pipeline = last.pipeline;
+    }
+#endif
     return proof;
   }
 
@@ -362,6 +436,10 @@ struct Window {
   uint64_t finishes = 0, confirmed = 0;
   uint64_t target_queries = 0, viewport_queries = 0;
   bool need_viewport = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  CommandCounts commands;
+  ProbeSummary last_probe;
+#endif
 
   void Flush() noexcept {
     if (!draws) return;
@@ -375,6 +453,9 @@ struct Window {
     active.store(nullptr, std::memory_order_release);
     Flush();
     const auto proof = tracker->Finish(id);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (tracker->summary.probes) last_probe = tracker->summary;
+#endif
     ++finishes;
     if (proof.confirmed) ++confirmed;
     return proof;
@@ -584,17 +665,29 @@ inline bool OnClearColor(api::command_list* list, api::resource_view view, const
 inline bool OnClearUint(api::command_list* list, api::resource_view view, const uint32_t*, uint32_t, const api::rect*) noexcept {
   return Clear(list, view);
 }
-inline void OnExecute(api::command_list* list, api::command_list*) noexcept {
-  auto* context = Current(list);
+inline void Unobserved(ID3D11DeviceContext* context, [[maybe_unused]] api::indirect_command type,
+                       [[maybe_unused]] bool secondary) noexcept {
   if (!context) return;
   std::lock_guard lock(window.mutex);
   if (window.tracker && context == window.active.load(std::memory_order_relaxed)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    window.commands.Add(type, secondary);
+    auto& summary = window.tracker->summary;
+    const auto* command = summary.commands.Add(type, secondary);
+    if (!*summary.first_command) {
+      summary.first_command = command;
+      summary.before_probe = !summary.probes;
+    }
+#endif
     window.tracker->scene.trace.Invalidate("unobserved_commands");
     window.dirty.store(Window::ALL, std::memory_order_relaxed);
   }
 }
-inline bool OnIndirect(api::command_list* list, api::indirect_command, api::resource, uint64_t, uint32_t, uint32_t) noexcept {
-  OnExecute(list, nullptr);
+inline void OnExecute(api::command_list* list, api::command_list*) noexcept {
+  Unobserved(Current(list), api::indirect_command::unknown, true);
+}
+inline bool OnIndirect(api::command_list* list, api::indirect_command type, api::resource, uint64_t, uint32_t, uint32_t) noexcept {
+  Unobserved(Current(list), type, false);
   return false;
 }
 
