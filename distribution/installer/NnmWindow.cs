@@ -24,10 +24,10 @@ namespace NexusSetup
         public static void Main(string[] args)
         {
             string fixture=null,state=null,engine=null,offline=null,exe=null,profileRoot=null;
-            bool privateRuntime=false;
+            bool privateRuntime=false,testPrivateVulkan=false;
             for(int i=0;i<args.Length;i++){
                 string a=args[i];
-                if(a=="--private-runtime"){privateRuntime=true;continue;}
+                if(a=="--private-runtime"){privateRuntime=true;continue;} if(a=="--test-private-vulkan"){testPrivateVulkan=true;continue;}
                 if(i+1>=args.Length)return;
                 string v=args[++i];
                 if(a=="--test-store")fixture=TestDirectory(v);
@@ -38,11 +38,11 @@ namespace NexusSetup
                 else if(a=="--game")exe=Path.GetFullPath(v);
                 else return;
             }
-            if(state==null)state=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"NR Nexus Manager");
+            if(testPrivateVulkan&&fixture==null)throw new ArgumentException("Private Vulkan test requires a contained test store."); if(state==null)state=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"NR Nexus Manager");
             Directory.CreateDirectory(state);
             var app=new Application();
             app.ShutdownMode=ShutdownMode.OnMainWindowClose;
-            app.Run(new NnmWindow(state,fixture,engine,privateRuntime,offline,exe,profileRoot));
+            app.Run(new NnmWindow(state,fixture,engine,privateRuntime,offline,exe,profileRoot,testPrivateVulkan));
         }
         static string TestDirectory(string path)
         {
@@ -60,7 +60,7 @@ namespace NexusSetup
         static Brush Paint(string value){var b=(SolidColorBrush)new BrushConverter().ConvertFromString(value);b.Freeze();return b;}
         readonly string stateRoot,fixture,engine,initialExe,profileRoot;
         string offlineAssets;
-        readonly bool privateRuntime;
+        readonly bool privateRuntime,testPrivateVulkan;
         NnmInstallService service;
         readonly NnmLanguage lang;
         List<GameEntry> games=new List<GameEntry>();
@@ -88,9 +88,9 @@ namespace NexusSetup
         int pageSize=6;
         string T(string key){return lang.T(key);}
         string Version{get{return FileVersionInfo.GetVersionInfo(typeof(NnmWindow).Assembly.Location).ProductVersion;}}
-        public NnmWindow(string cache,string testStore,string engineRoot,bool runtimeOnly,string offline,string startExe,string profileOverride=null)
+        public NnmWindow(string cache,string testStore,string engineRoot,bool runtimeOnly,string offline,string startExe,string profileOverride=null,bool privateVulkanTest=false)
         {
-            stateRoot=cache;fixture=testStore;engine=engineRoot;privateRuntime=runtimeOnly;offlineAssets=offline;initialExe=startExe;profileRoot=profileOverride;
+            stateRoot=cache;fixture=testStore;engine=engineRoot;privateRuntime=runtimeOnly;offlineAssets=offline;initialExe=startExe;profileRoot=profileOverride;testPrivateVulkan=privateVulkanTest;
             string languageFile=Path.Combine(stateRoot,"language.txt");
             lang=new NnmLanguage(File.Exists(languageFile)?File.ReadAllText(languageFile).Trim():null);
             service=NewService();
@@ -103,7 +103,7 @@ namespace NexusSetup
             Closing+=(s,e)=>{if(busy){e.Cancel=true;if(cancel!=null)cancel.Cancel();}else if(cancel!=null)cancel.Cancel();if(inventoryCancel!=null)inventoryCancel.Cancel();};
             Activated+=async(s,e)=>{if(selected!=null && plan!=null && !busy&&!loadingPlan)await RefreshPlan(false);};
         }
-        NnmInstallService NewService(){return new NnmInstallService(stateRoot,fixture,engine,privateRuntime,offlineAssets);}
+        NnmInstallService NewService(){return new NnmInstallService(stateRoot,fixture,engine,privateRuntime,offlineAssets,testPrivateVulkan);}
         TextBlock Label(string text,double size=15,Brush color=null)
         {
             return new TextBlock{Text=text,FontSize=size,Foreground=color??Text,TextWrapping=TextWrapping.Wrap,VerticalAlignment=VerticalAlignment.Center};
@@ -221,7 +221,7 @@ namespace NexusSetup
             var footer=new Grid{Background=Panel};footer.ColumnDefinitions.Add(new ColumnDefinition());footer.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
             activity=Label(T("Ready"),13,Muted);activity.Margin=new Thickness(18,0,8,0);Col(footer,activity,0);
             var options=Stack(true);languages=Combo(NnmLanguage.Names,"ManagerLanguage");languages.SelectedIndex=Array.IndexOf(NnmLanguage.Codes,lang.Code);
-            languages.SelectionChanged+=(s,e)=>{if(languages.SelectedIndex>=0&&!busy){lang.Set(NnmLanguage.Codes[languages.SelectedIndex]);File.WriteAllText(Path.Combine(stateRoot,"language.txt"),lang.Code);Build();RenderWall();ShowSelection();}};
+            languages.SelectionChanged+=(s,e)=>{if(languages.SelectedIndex>=0&&!busy){lang.Set(NnmLanguage.Codes[languages.SelectedIndex]);File.WriteAllText(Path.Combine(stateRoot,"language.txt"),lang.Code);var oldImage=heroImage.Source;var oldChoices=renderer.ItemsSource;var oldSelected=renderer.SelectedItem;Build();RenderWall();heroImage.Source=oldImage;renderer.ItemsSource=oldChoices;renderer.SelectedItem=oldSelected;renderer.Visibility=renderer.Items.Count>1?Visibility.Visible:Visibility.Collapsed;ShowSelection();}};
             options.Children.Add(languages);options.Children.Add(Btn("Settings","ManagerSettings",ManagerSettings));feedback=Btn("Feedback","Feedback",ShowFeedback);options.Children.Add(feedback);Col(footer,options,1);Row(layout,footer,3); layout.SizeChanged+=(s,e)=>{int count=Math.Max(2,Math.Min(6,(int)((e.NewSize.Width-120)/184)));if(count!=pageSize){pageSize=count;page=0;RenderWall();}};
         }
         async Task Reload()
@@ -313,19 +313,19 @@ namespace NexusSetup
             heading.Text=selected.Name;sourceLabel.Text=selected.Store;
             metadata.Text=plan==null?(target==null?T("Choose renderer"):T("Preparing…")):
                 T("Original API")+": "+Known(plan.OriginalApi)+"   →   "+T("Effective API")+": "+Known(plan.EffectiveApi)+"\n"+plan.Architecture+"  ·  "+T("Engine")+": "+(manifest==null?T("Unknown"):(manifest.Engine(selected)??T("Unknown")));
-            stateLabel.Text=plan==null?T("Unknown"):StateText(plan)+"  "+plan.Version;
+            bool gameRunning=target!=null&&IsRunning(target.Exe,Value(plan==null?null:plan.Raw,"carrierConfig"));stateLabel.Text=(plan==null?T("Unknown"):StateText(plan)+"  "+plan.Version)+(gameRunning?"  ·  "+T("Running"):"");
             components.Children.Clear();
             if(plan!=null){
                 foreach(var item in plan.Assets??new List<NnmAssetPlan>()) {
                     var l=Label(item.Name+"   "+T(item.Status)+"  "+FormatBytes(item.DownloadBytes),13);l.Margin=new Thickness(0,4,0,4);components.Children.Add(Box(l,Surface,6));
                 }
                 components.Children.Add(Label(T("Startup")+": "+T(plan.Startup),13,Muted));
-                if(!String.IsNullOrWhiteSpace(plan.Reason))components.Children.Add(Label(T(plan.Reason),13,Muted));if(!String.IsNullOrWhiteSpace(lastError))components.Children.Add(Btn("Feedback","FailureFeedback",ShowFeedback));
+                if(!String.IsNullOrWhiteSpace(plan.Reason))components.Children.Add(Label(T(plan.Reason),13,Muted));if(!String.IsNullOrWhiteSpace(lastError)){components.Children.Add(Label(T("Error")+": "+lastError,13,Muted));components.Children.Add(Btn("Feedback","FailureFeedback",ShowFeedback));}
             }else foreach(string c in new[]{"ReShade","NR Nexus",T("Runtime")}){var item=Label(c+"  ·  "+T("Unknown"),14,Muted);item.Margin=new Thickness(10,8,10,8);var plate=Box(item,Surface,7);plate.Margin=new Thickness(0,3,0,3);components.Children.Add(plate);}
             downloadLabel.Text=T("Download size")+": "+(plan==null?T("Unknown"):FormatBytes(plan.RequiredBytes));
             string s=plan==null?"Install":State(plan)=="RhiManaged"?"Managed by RHI":State(plan)=="Pending"?"Recover":State(plan)=="Incomplete"?"Repair":UpdateAvailable(plan)?"Update":Installed(plan)?"Launch":"Install";
-            action.Content=T(s);AutomationProperties.SetName(action,T(s));action.IsEnabled=!busy&&!loadingPlan&&plan!=null&&CanAct(plan);
-            remove.IsEnabled=!busy&&Installed(plan);configure.IsEnabled=!busy&&target!=null&&State(plan)!="RhiManaged";advanced.IsEnabled=!busy&&target!=null&&State(plan)!="RhiManaged";
+            action.Content=T(s);AutomationProperties.SetName(action,T(s));action.IsEnabled=!busy&&!loadingPlan&&!gameRunning&&plan!=null&&CanAct(plan);
+            remove.IsEnabled=!busy&&!gameRunning&&Installed(plan);configure.IsEnabled=!busy&&target!=null&&State(plan)!="RhiManaged";advanced.IsEnabled=!busy&&target!=null&&State(plan)!="RhiManaged";cancelButton.Visibility=busy||loadingPlan?Visibility.Visible:Visibility.Collapsed;
         }
         string FormatBytes(object bytes)
         {
@@ -370,12 +370,12 @@ namespace NexusSetup
                     T("Download size")+": "+FormatBytes(approved.RequiredBytes)+"\n"+String.Join("\n",(approved.Assets??new List<NnmAssetPlan>()).Select(x=>x.Name+"  "+T(x.Status)))+"\n"+approved.Reason;
                 if(MessageBox.Show(this,detail,T(operation),MessageBoxButton.OKCancel,MessageBoxImage.Question)!=MessageBoxResult.OK)return;
             }
-            bool completed=false;busy=true;if(inventoryCancel!=null)inventoryCancel.Cancel();cancel=new CancellationTokenSource();int n=++generation;cancelButton.Visibility=Visibility.Visible;ShowSelection();
+            bool completed=false;lastError="";busy=true;if(inventoryCancel!=null)inventoryCancel.Cancel();cancel=new CancellationTokenSource();int n=++generation;cancelButton.Visibility=Visibility.Visible;ShowSelection();
             try{
                 NnmInstallResult result=await Task.Run(()=>operation=="Launch"?service.Launch(approved,p=>Progress(n,p),cancel.Token):service.Execute(approved,operation,p=>Progress(n,p),cancel.Token));
                 if(!result.Success)Error(operation,result.Reason??result.Status);else {completed=true;activity.Text=T(result.Status??"Ready");}
             }catch(OperationCanceledException){activity.Text=T("Cancel");}catch(Exception ex){Error(operation,ex.Message);}
-            finally{busy=false;cancelButton.Visibility=Visibility.Collapsed;progress.Visibility=Visibility.Collapsed;} await RefreshPlan(false); if(completed&&(operation=="Install"||operation=="Update"))await ReviewPendingConfig();
+            finally{busy=false;cancelButton.Visibility=Visibility.Collapsed;progress.Visibility=Visibility.Collapsed;} await RefreshPlan(false); if(!completed&&!String.IsNullOrWhiteSpace(lastError))activity.Text=T("Error")+": "+lastError;else if(completed&&operation=="Launch")activity.Text=T("Launched"); if(completed&&(operation=="Install"||operation=="Update"))await ReviewPendingConfig();
         }
         void Error(string step,string reason){lastStep=step;lastError=reason??"";activity.Text=T("Error")+": "+lastError;activity.ToolTip=lastError;}
         void Advanced()
