@@ -53,6 +53,7 @@
                 && runtime::kSetIndependentFg.Get() == 0.f && runtime::kSetUnifiedDlssSr.Get() == 0.f,
             "A clean INI cannot arm SR or FG before ownership of existing profiles is known.");
       profile::loaded = false;
+      Check(!profile::StartBoundLoad(), "Device startup cannot search for an unbound profile.");
       profile::Initialize();
       settle(false);
       Check(profile::loaded && profile::writable, "The real worker read the isolated unbound profile directory.");
@@ -110,11 +111,55 @@
             ("A cold start must not pin the device-specific request: " + std::string(key)).c_str());
     }
     runtime::vk::runtime = saved_runtime;
-    runtime::LoadConfiguration();
+    const auto restart = [&] {
+      profile::loaded = false;
+      profile::active = -1;
+      profile::state = {};
+      runtime::LoadConfiguration();
+      Check(profile_sr::profile_mode.load() == profile_sr::GameMode::UNKNOWN,
+            "An INI binding alone does not identify the saved profile.");
+    };
+    const auto read_ahead = [&] {
+      Check(profile::StartBoundLoad() && !profile::StartBoundLoad(), "The first device starts one bound read.");
+      const auto deadline = GetTickCount64() + 10000;
+      for (;;) {
+        {
+          std::shared_lock lock(profile::worker.mutex);
+          if (profile::worker.ready) break;
+        }
+        if (GetTickCount64() >= deadline) throw std::runtime_error("Bound profile worker did not finish.");
+        Sleep(1);
+      }
+      Check(!profile::loaded && profile::active == -1 && !profile::StartBoundLoad(),
+            "The pre-Present read leaves selection to the overlay and survives device recreation.");
+    };
+    restart();
     Check(runtime::first_install_evidence == Evidence::EXISTING && profile::Snapshot() == installed.last_applied
               && runtime::ReadFgRouteIntent().ImplicitXeSS()
               && renodx::addons::dlss5::fg_route_config::MfgRate(runtime::ReadFgRouteRaw()).implicit_auto,
           "The first restart recovers Balanced from disk while keeping the backend and cadence implicit.");
+    const auto boot_ini = Bytes();
+    check_sr_answer(profile_sr::GameMode::UNKNOWN, {});
+    read_ahead();
+    check_sr_answer(profile_sr::GameMode::QUALITY, {2560, 1440});
+    check_sr_answer(profile_sr::GameMode::UNKNOWN, {1920, 1080}, NVSDK_NGX_PerfQuality_Value_MaxPerf);
+    profile::Initialize();
+    Check(profile::loaded && profile::active == 1 && !profile::Busy() && !profile::StartBoundLoad()
+              && Bytes() == boot_ini && encoded(disk()) == encoded(installed),
+          "The first Present consumes the same verified read without reapplying or rewriting Balanced.");
+
+    Check(WritePrivateProfileStringA(runtime::kConfigSection, "NRDLSSSRGlobalRatio", "7500", ini_path.c_str()) != FALSE,
+          "Override the saved ratio outside the game.");
+    WritePrivateProfileStringA(nullptr, nullptr, nullptr, ini_path.c_str());
+    restart();
+    read_ahead();
+    Check(profile_sr::profile_mode.load() == profile_sr::GameMode::UNKNOWN,
+          "An external edit prevents early association even with the same profile ID.");
+    check_sr_answer(profile_sr::GameMode::UNKNOWN, {2880, 1620}, -1, NVSDK_NGX_PerfQuality_Value_MaxQuality);
+    profile::Initialize();
+    Check(profile::loaded && profile::active == -1 && !profile::Busy() && !profile::StartBoundLoad()
+              && runtime::ReadPresentRestoreRaw("NRDLSSSRGlobalRatio") == "7500" && encoded(disk()) == encoded(installed),
+          "Detached startup keeps the manual ratio and the saved profile intact.");
     load_unbound();
     data::State retained;
     Check(!profile::fresh_storage && !profile::TryInitializeBalanced(runtime::CurrentFirstInstallEvidence(), supported)

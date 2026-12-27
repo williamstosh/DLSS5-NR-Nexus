@@ -31673,11 +31673,16 @@ inline void OnHostPresentTail(reshade::api::command_queue*, reshade::api::swapch
                               const reshade::api::rect*, const reshade::api::rect*, uint32_t,
                               const reshade::api::rect*);
 
+namespace profile_ui {
+inline bool StartBoundLoad();
+}
+
 inline void OnInitDevice(reshade::api::device* device) {
   if (device && !bridge_creating_device) {
     using enum reshade::api::device_api;
     const auto api = device->get_api();
     const auto native = device->get_native();
+    if (hooks_enabled.load() && (api == d3d12 || api == d3d11 || api == vulkan)) profile_ui::StartBoundLoad();
     if (api == d3d12 || api == d3d11) {
       const auto identity = api == d3d12
           ? renodx::utils::directx::NativeIdentity(reinterpret_cast<ID3D12Device*>(native))
@@ -45686,7 +45691,9 @@ inline void LoadConfiguration() {
     }
   }
   const auto global_version_raw = ReadPresentRestoreRaw("ConfigVersion");
-  for (const auto* key : {"ProfileGameId", "ProfileBalancedInitialized", "UiTheme", "UiLanguage", "UiMode",
+  const auto profile_id = ReadPresentRestoreRaw("ProfileGameId");
+  if (profile_id) section_has_settings = true;
+  for (const auto* key : {"ProfileBalancedInitialized", "UiTheme", "UiLanguage", "UiMode",
                           "UiMonitorDetailed", "UiMonitorTrends", "UiMonitorMinimal", "UiMonitorVisible", "UiMonitorOpacity"}) {
     if (ReadPresentRestoreRaw(key)) {
       section_has_settings = true;
@@ -47312,6 +47319,7 @@ inline void LoadConfiguration() {
     return;
   }
   if (migrate_config) PersistConfig(false);
+  profile_ui::PrepareBoundLoad(profile_id);
   if (empty_pipeline) {
     first_install_startup = FirstInstallStartup{.commit_epoch = profile_commit_epoch.load(),
         .fg_revision = fg_route_state.revision.load(std::memory_order_acquire), .deferred = !new_pipeline};

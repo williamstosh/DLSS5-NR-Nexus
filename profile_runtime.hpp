@@ -228,11 +228,31 @@ struct Worker {
   data::State result;
   std::filesystem::path path;
   std::string id;
+  std::string startup_id;
   std::string error;
   bool relocated = false;
   bool fresh = false;
 };
 inline Worker worker;
+
+inline int AssociatedSlot(const data::State& saved, const Json& current) {
+  if (saved.last_applied == current) {
+    for (int i = 0; i < 6; ++i) {
+      if (saved.selected == data::SLOT_IDS[i] && saved.slots[i].populated) return i;
+    }
+  }
+  return -1;
+}
+
+inline bool OfficialPipeline(const data::State& saved, int index) {
+  return index >= 0 && index < 3 && saved.slots[index].template_version >= data::kFirstPipelineTemplateVersion;
+}
+
+inline void PublishSrRecommendation(int index) {
+  const auto mode = index >= 0 && index < 3 && !bridge::IsCarrierProcess()
+      ? sr::RequestedMode(data::RECOMMENDED_SR_MODES[index]) : sr::GameMode::UNKNOWN;
+  if (sr::profile_mode.load(std::memory_order_relaxed) != mode) sr::profile_mode.store(mode, std::memory_order_release);
+}
 
 // One bounded worker exists only during load or pending edits. It owns a module
 // reference and flushes the latest committed snapshot even after the overlay closes.
@@ -326,6 +346,16 @@ inline DWORD WINAPI WorkerMain(LPVOID module) {
               }
             }
           }
+        }
+      }
+      // A game can query NGX before its first Present. Publish only a
+      // verified recommendation, leaving all Slot/UI state to Tick.
+      if (!new_identity && !relocated && error.empty() && !result.selected.empty() && sr::enabled.load()) {
+        data::RemoveSlotMetadata(result.last_applied);
+        RuntimeTryLock lock(runtime_mutex);
+        if (lock.owns_lock() && !shutting_down.load()) {
+          const int index = AssociatedSlot(result, SnapshotLocked());
+          if (OfficialPipeline(result, index)) PublishSrRecommendation(index);
         }
       }
       std::unique_lock lock(worker.mutex);
@@ -448,20 +478,13 @@ inline bool LitePlacement(int index, const data::Slot& slot) {
       && !slot.overrides.contains("NRFollowInputRes") && !slot.overrides.contains("NRResolutionScale");
 }
 
-inline void PublishSrRecommendation(int index) {
-  const auto mode = index >= 0 && index < 3 && !bridge::IsCarrierProcess()
-      ? sr::RequestedMode(data::RECOMMENDED_SR_MODES[index]) : sr::GameMode::UNKNOWN;
-  if (sr::profile_mode.load(std::memory_order_relaxed) != mode) sr::profile_mode.store(mode, std::memory_order_release);
-}
-
 inline void PublishPlacement() {
   if (loaded && !first_install.pending) {
     // Keep the initial recommendation while fresh storage and device
     // capability discovery are still converging on the same request.
     const bool startup = fresh_storage && first_install_startup && !first_install_startup->deferred
         && CurrentFirstInstallEvidence() == FirstInstallEvidence::PROVEN_EMPTY;
-    const bool official = active >= 0 && active < 3
-        && state.slots[active].template_version >= data::kFirstPipelineTemplateVersion;
+    const bool official = OfficialPipeline(state, active);
     PublishSrRecommendation(official ? active : startup && active < 0 ? 1 : -1);
   }
   const auto& slot = state.slots[0];
@@ -935,6 +958,7 @@ inline void Tick() {
         if (worker.loading) writable = false;
         pending_action = Action::NONE;
       } else if (worker.loading) {
+        defaults_snapshot = Snapshot(true);
         state = std::move(worker.result);
         // A v0.6.0 manifest has no strategy extension. Its snapshots used the
         // saved preparation mode, including any ordinary limited residency.
@@ -975,12 +999,7 @@ inline void Tick() {
         observed_snapshot = Snapshot();
         observed_epoch = profile_commit_epoch.load();
         observed_reload_epoch = profile_reload_epoch.load();
-        active = -1;
-        if (!worker.relocated && observed_snapshot == state.last_applied) {
-          for (int i = 0; i < 6; ++i) {
-            if (state.selected == data::SLOT_IDS[i] && state.slots[i].populated) active = i;
-          }
-        }
+        active = worker.relocated ? -1 : AssociatedSlot(state, observed_snapshot);
         if (worker.relocated) notice = "Game location changed. Profiles were copied; current settings were kept.";
         else if (!state.selected.empty() && active < 0) notice = "Game settings changed elsewhere. The last selected profile was not reapplied.";
       } else {
@@ -1197,6 +1216,36 @@ inline void Tick() {
   if (dirty && writable && !save_failed && !Busy()) Schedule();
 }
 
+inline void PrepareBoundLoad(const std::optional<std::string>& id) {
+  std::unique_lock lock(worker.mutex);
+  if (!loaded && !worker.loading) worker.startup_id = id.value_or("");
+}
+
+// Device init and the first overlay share one read and one module reference.
+inline bool StartLoadLocked(std::string id) {
+  HMODULE module = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(WorkerMain), &module)) {
+    return false;
+  }
+  worker.id = std::move(id);
+  worker.busy = worker.loading = true;
+  if (HANDLE thread = CreateThread(nullptr, 0, WorkerMain, module, 0, nullptr)) {
+    CloseHandle(thread);
+    return true;
+  }
+  worker.busy = worker.loading = false;
+  FreeLibrary(module);
+  return false;
+}
+
+inline bool StartBoundLoad() {
+  if (!sr::enabled.load() || bridge::IsCarrierProcess() || runtime_lock::DllMainScope::Active()) return false;
+  std::unique_lock lock(worker.mutex, std::try_to_lock);
+  if (!lock || worker.startup_id.empty() || worker.busy || worker.ready || shutting_down.load()) return false;
+  // If startup fails, Initialize can still use the ordinary path.
+  return StartLoadLocked(std::exchange(worker.startup_id, std::string{}));
+}
+
 inline void Initialize() {
   flush_profile_storage = []() {
     SettleSlider(true);
@@ -1205,24 +1254,13 @@ inline void Initialize() {
   };
   Tick();
   if (loaded || !writable || Busy()) return;
-  defaults_snapshot = Snapshot(true);
   fresh_storage = false;
   const auto saved_id = ReadPresentRestoreRaw("ProfileGameId");
   std::unique_lock lock(worker.mutex);
-  worker.id = saved_id.value_or("");
-  worker.loading = true;
-  HMODULE module = nullptr;
-  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(WorkerMain), &module)) {
+  worker.startup_id.clear();
+  if (worker.busy || worker.ready || shutting_down.load()) return;
+  if (!StartLoadLocked(saved_id.value_or(""))) {
     writable = false;
-    notice = "Could not start profile storage. Current settings were kept.";
-    return;
-  }
-  worker.busy = true;
-  if (HANDLE thread = CreateThread(nullptr, 0, WorkerMain, module, 0, nullptr)) CloseHandle(thread);
-  else {
-    worker.busy = worker.loading = false;
-    writable = false;
-    FreeLibrary(module);
     notice = "Could not start profile storage. Current settings were kept.";
   }
 }
