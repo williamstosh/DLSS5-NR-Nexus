@@ -24388,6 +24388,50 @@ inline uint64_t NativePreFgParameterBorrowSerial(const NVSDK_NGX_Parameter* para
 inline void RetireNativePreFgParameters(const NVSDK_NGX_Parameter* parameters, uint64_t serial);
 inline void ObservePresentFrameGeneration(const NVSDK_NGX_Parameter* parameters);
 inline void ObservePresentDlssEvaluate(const NVSDK_NGX_Parameter* parameters);
+#if defined(NR_NEXUS_DEV_CONTROL)
+// Only native D3D12 SuperSampling with a registered create token and a
+// successful outer Evaluate qualifies. RR and SL calls remain separate.
+struct NativeSrTrace12 {
+  uint64_t successes = 0, failures = 0, no_token = 0, rr_successes = 0;
+  uint64_t rr_failures = 0, rr_generation = 0, rr_routed = 0, rr_exact = 0, rr_device_only = 0;
+  int64_t rr_last_ns = 0;
+  scene_feed::SrSize rr_size;
+  uint64_t routed = 0, missing_device = 0, missing_color = 0, ambiguous = 0;
+  uint64_t backbuffer = 0, local_pair = 0, source_map = 0, device_only = 0;
+  uint64_t last_token = 0;
+  int64_t last_success_ns = 0;
+
+  void Observe(NVSDK_NGX_Feature feature, const sr::Binding& binding, NVSDK_NGX_Result result,
+               uint64_t generation = 0, scene_feed::SrSize size = {}) {
+    if (feature == kFeatureDlssd && generation) {
+      if (NVSDK_NGX_FAILED(result)) {
+        ++rr_failures;
+      } else {
+        ++rr_successes;
+        rr_generation = generation;
+        rr_last_ns = SteadyNowNs();
+        rr_size = size;
+      }
+      return;
+    }
+    if (feature != kFeatureDlss || binding.source != sr::Source::NATIVE || binding.api != sr::Api::DX12) return;
+    if (!binding.token) {
+      ++no_token;
+    } else if (NVSDK_NGX_FAILED(result)) {
+      ++failures;
+    } else {
+      ++successes;
+      last_token = binding.token;
+      last_success_ns = SteadyNowNs();
+    }
+  }
+};
+inline NativeSrTrace12 native_sr_trace12;  // runtime_mutex
+inline std::atomic_uint64_t sl_rr_ok{0}, sl_rr_failed{0}, sl_rr_inner{0};
+inline std::atomic_uint64_t sl_sr_ok{0}, sl_sr_inner{0}, sl_sr_viewport{0};
+inline std::atomic_uint64_t sl_sr_framed_match{0}, sl_sr_legacy_match{0}, sl_sr_public_veto{0};
+#endif
+
 struct StandaloneSrObservation {
   output_framerate::OutputIdentity owner;
   uint64_t configuration = 0;
@@ -24395,6 +24439,9 @@ struct StandaloneSrObservation {
   scene_feed::SrSize size;
   sr::Source source = sr::Source::NATIVE;
   bool exact_output = false, original_sdk = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uint64_t native_token12 = 0, rr_generation12 = 0;
+#endif
 
   // The public create descriptor may describe a dynamic upper bound.
   // Only an evaluated subrect identifies the game's actual render size.
@@ -24715,6 +24762,18 @@ inline void ObserveGameSrEvaluation(const NVSDK_NGX_Handle* handle, const NVSDK_
                                     NVSDK_NGX_Result result) {
   RuntimeLock lock(runtime_mutex);
   if (const auto source = create_contracts.find(handle); source != create_contracts.end()) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (source->second.source_type_confirmed && !source->second.source_device11_identity) {
+      const auto& contract = source->second;
+      scene_feed::SrSize size;
+      if (contract.source_feature == kFeatureDlssd && NVSDK_NGX_SUCCEED(result)) {
+        const auto input = sr::ReadExtent(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,
+                                         NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height);
+        size = {input.width, input.height, contract.declared_output_width, contract.declared_output_height};
+      }
+      native_sr_trace12.Observe(contract.source_feature, contract.sr_binding, result, contract.source_generation, size);
+    }
+#endif
     ObserveNativeGameSrEvaluationLocked(&source->second, source->second.source_feature, parameters, result, true);
   }
 }
@@ -30166,6 +30225,28 @@ inline sl::Result HookedStreamlineEvaluate(
     return result;
   }();
   if (result == sl::Result::eOk) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (feature == sl::kFeatureDLSS_RR) {
+      sl_rr_ok.fetch_add(1, std::memory_order_relaxed);
+      if (sr_context.native_sr_observed) sl_rr_inner.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (feature == sl::kFeatureDLSS) {
+      sl_sr_ok.fetch_add(1, std::memory_order_relaxed);
+      if (sr_context.viewport) sl_sr_viewport.fetch_add(1, std::memory_order_relaxed);
+      if (sr_context.native_sr_observed) sl_sr_inner.fetch_add(1, std::memory_order_relaxed);
+      const auto& legacy = sr_context.legacy_source;
+      if (legacy && sr_context.source && !sr_context.source_ambiguous && legacy->resource_generation
+          && legacy->resource == sr_context.source->resource
+          && legacy->resource_generation == sr_context.source->resource_generation) {
+        sl_sr_legacy_match.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (framed && sr_context.source && !sr_context.source_ambiguous && framed->resource_generation
+          && framed->resource == sr_context.source->resource
+          && framed->resource_generation == sr_context.source->resource_generation) {
+        sl_sr_framed_match.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+#endif
     if (observe_public && (sr_context.local_output || framed) && !sr_context.native_sr_observed
         && !sr_context.source && !sr_context.source_ambiguous) {
       const auto returned = SteadyNowNs();
@@ -30196,12 +30277,18 @@ inline sl::Result HookedStreamlineEvaluate(
         bool ambiguous = false;
         const auto direct = output_framerate::FindPresentOwner(0, target.resource, &ambiguous);
         if (ambiguous || (direct && direct != target.owner)) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (feature == sl::kFeatureDLSS) sl_sr_public_veto.fetch_add(1, std::memory_order_relaxed);
+#endif
         ObservePresentSrActivity({.configuration = configuration, .returned_ns = returned},
                                  identity, target.owner, false, static_cast<bool>(direct));
       });
     }
     GuardHook([&] { ConfirmAdaptiveSourceOutput(streamline_output_context); });
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (feature == sl::kFeatureDLSS_RR && result != sl::Result::eOk) sl_rr_failed.fetch_add(1, std::memory_order_relaxed);
+#endif
   if (sr_call && streamline_output_context.sr_viewport) {
     GuardHook([&] {
       ObservePublicStreamlineSr(feature, *streamline_output_context.sr_viewport,

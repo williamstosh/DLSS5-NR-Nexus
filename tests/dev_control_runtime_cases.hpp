@@ -773,6 +773,29 @@
           "a recreated source starts a new lifetime even at the same address");
     }
     const auto& depth12 = initial_snapshot.at("dx12").at("scene_depth");
+    {
+      const auto& probe = initial_snapshot.at("dx12").at("sr");
+      check(probe.at("ngx").at("successes").is_number_unsigned() && probe.at("windows").size() <= 4,
+          "native DX12 SR counters are separate from the bounded output samples");
+      control::NativeSrSnapshot12 sample;
+      sr::Binding binding{.token = 31, .source = sr::Source::NATIVE, .api = sr::Api::DX12};
+      sample.native.Observe(NVSDK_NGX_Feature_FrameGeneration, binding, NVSDK_NGX_Result_Success);
+      sample.native.Observe(runtime::kFeatureDlssd, {}, NVSDK_NGX_Result_Fail, 17);
+      sample.native.Observe(runtime::kFeatureDlssd, {}, NVSDK_NGX_Result_Success, 17, {1280, 720, 1920, 1080});
+      sample.native.Observe(runtime::kFeatureDlss, {}, NVSDK_NGX_Result_Success);
+      sample.native.Observe(runtime::kFeatureDlss, binding, NVSDK_NGX_Result_Fail);
+      sample.native.Observe(runtime::kFeatureDlss, {.token = 32, .source = sr::Source::FFX}, NVSDK_NGX_Result_Success);
+      sample.native.Observe(runtime::kFeatureDlss, {.token = 33, .api = sr::Api::DX11}, NVSDK_NGX_Result_Success);
+      check(!sample.native.successes && !sample.native.last_token && sample.native.rr_successes == 1
+                && sample.native.no_token == 1 && sample.native.failures == 1 && sample.native.rr_failures == 1,
+          "FG, RR, unregistered, failed, translated and other API calls cannot prove native DX12 SR");
+      sample.native.Observe(runtime::kFeatureDlss, binding, NVSDK_NGX_Result_Success);
+      const auto result = sample.Report();
+      check(result.at("ngx").at("successes") == 1 && result.at("ngx").at("last_token") == 31
+                && result.at("ngx").at("last_success_ns") > 0 && result.at("windows").empty()
+                && result.at("rr").at("generation") == 17 && result.at("rr").at("size_valid") == true,
+          "a native SR API success alone cannot establish an application window");
+    }
     for (const auto* key : {"armed", "closed", "registered", "reused", "rejected_pending", "rejected_content", "confirmed", "delivered"}) {
       check(depth12.at(key).is_number_unsigned(), "DX12 depth observation and delivery counters are available separately");
     }

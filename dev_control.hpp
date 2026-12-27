@@ -765,6 +765,79 @@ inline Json SrChangesDx11(const sr::internal::ChangesDx11& history) {
   return {{"count", history.count}, {"events", std::move(events)}};
 }
 
+struct NativeSrSnapshot12 {
+  struct Window {
+    uint64_t generation = 0, sequence = 0, token = 0, rr_generation = 0;
+    int64_t begin_ns = 0, present_ns = 0, returned_ns = 0;
+    bool owner = false, exact = false, current = false, fresh = false, upstream = false;
+    SrOutputStatus display;
+  };
+  NativeSrTrace12 native;
+  std::array<Window, 4> windows{};
+  size_t count = 0;
+  int64_t sampled_ns = 0;
+
+  // Called under the stage snapshot's runtime lock. No COM objects, command
+  // lists or UI runtime references cross into the worker's response.
+  void ReadLocked() {
+    native = native_sr_trace12;
+    sampled_ns = SteadyNowNs();
+    if (!d3d12_device_seen.load(std::memory_order_relaxed)) return;
+    for (const auto& [_, stream] : present_streams) {
+      const auto& activity = stream.present_sr_activity;
+      const auto route = stream.application_output;
+      if (!route || activity.d3d11) continue;
+      const auto physical = output_framerate::FindPresentColorOwnerForRoute(route);
+      const auto& observation = activity.observation;
+      windows[count++] = {.generation = route.generation, .sequence = stream.application_sequence,
+          .token = observation.native_token12, .rr_generation = observation.rr_generation12,
+          .begin_ns = stream.standalone_source_begin_ns,
+          .present_ns = stream.application_time_ns, .returned_ns = observation.returned_ns,
+          .owner = physical && physical == observation.owner, .exact = observation.exact_output,
+          .current = CurrentSrActivity(stream, activity, physical, false, configuration_generation.load()),
+          .fresh = stream.application_time_ns > 0 && sampled_ns >= stream.application_time_ns
+              && sampled_ns - stream.application_time_ns <= scene_feed::MAX_AGE_NS,
+          .upstream = stream.present_sr == PresentSrChoice::GAME_SR,
+          .display = DescribeSrOutput(scene_feed::Read(route), sampled_ns, &stream, nullptr)};
+      if (count == windows.size()) break;
+    }
+  }
+
+  Json Report() const {
+    Json active = Json::array();
+    for (size_t i = 0; i < count; ++i) {
+      const auto& item = windows[i];
+      const auto& status = item.display;
+      active.push_back({{"generation", item.generation}, {"sequence", item.sequence}, {"native_token", item.token},
+          {"rr_generation", item.rr_generation}, {"begin_ns", item.begin_ns}, {"present_ns", item.present_ns}, {"returned_ns", item.returned_ns},
+          {"owner_match", item.owner}, {"exact", item.exact}, {"current", item.current},
+          {"fresh", item.fresh}, {"game_sr", item.upstream},
+          {"path", status.path ? status.path : ""}, {"detail", status.detail ? status.detail : ""},
+          {"render", {status.size.render_width, status.size.render_height}},
+          {"output", {status.size.output_width, status.size.output_height}}});
+    }
+    return {{"sampled_ns", sampled_ns}, {"windows", std::move(active)},
+        {"sl", {{"sr_rr_calls", intercepted_streamline_dlss_evaluations.load()},
+                {"rr_ok", sl_rr_ok.load()}, {"rr_failed", sl_rr_failed.load()}, {"rr_inner_seen", sl_rr_inner.load()},
+                {"tag_calls", intercepted_streamline_tag_calls.load()}, {"sr_ok", sl_sr_ok.load()},
+                {"viewport", sl_sr_viewport.load()}, {"inner_seen", sl_sr_inner.load()},
+                {"framed_match", sl_sr_framed_match.load()}, {"legacy_match", sl_sr_legacy_match.load()},
+                {"public_veto_attempts", sl_sr_public_veto.load()}}},
+        {"ngx", {{"successes", native.successes}, {"failures", native.failures}, {"no_token", native.no_token},
+                 {"rr_successes", native.rr_successes}, {"last_token", native.last_token},
+                 {"last_success_ns", native.last_success_ns}}},
+        {"rr", {{"generation", native.rr_generation}, {"last_success_ns", native.rr_last_ns},
+                {"failures", native.rr_failures}, {"routed", native.rr_routed},
+                {"exact", native.rr_exact}, {"device_only", native.rr_device_only}, {"size_valid", native.rr_size.Valid()},
+                {"render", {native.rr_size.render_width, native.rr_size.render_height}},
+                {"declared_output", {native.rr_size.output_width, native.rr_size.output_height}}}},
+        {"route", {{"routed", native.routed}, {"missing_device", native.missing_device},
+                   {"missing_color", native.missing_color}, {"ambiguous", native.ambiguous},
+                   {"backbuffer", native.backbuffer}, {"local_pair", native.local_pair},
+                   {"source_map", native.source_map}, {"device_only", native.device_only}}}};
+  }
+};
+
 // Only the control pipe worker calls this command. It owns the path and
 // writes CPU copies. Immediate-context work stays in the DX11 callbacks.
 inline Json SceneCapture(const Json& request) {
@@ -811,6 +884,7 @@ inline Json SceneCapture(const Json& request) {
       decltype(bridge_cpu_timing) cpu;
       uint64_t waits, wait_ns, failures;
     } bridge_snapshot{};
+    NativeSrSnapshot12 native_sr;
     const auto stages = [&]() -> std::optional<decltype(stage_telemetry)> {
       // Only this DEV pipe worker waits. A double NR pass can occupy most
       // of a frame. Never wait on the renderer or synthesize an old snapshot.
@@ -818,6 +892,7 @@ inline Json SceneCapture(const Json& request) {
       do {
         RuntimeTryLock lock(runtime_mutex);
         if (lock.owns_lock()) {
+          native_sr.ReadLocked();
           bridge_snapshot = {bridge_nr_history, bridge_cpu_timing, bridge_completion_waits,
                              bridge_completion_wait_ns, bridge_completion_failures};
           return stage_telemetry;
@@ -891,6 +966,7 @@ inline Json SceneCapture(const Json& request) {
     // Process-wide observation counters. Actual per-consumer bindings are
     // recorded separately for each application output and source sequence.
     namespace depth12 = scene_feed::dx12::depth_diagnostics;
+    result["dx12"]["sr"] = stages ? native_sr.Report() : Json(nullptr);
     result["dx12"]["scene_depth"] = {
         {"armed", depth12::armed.load(std::memory_order_relaxed)}, {"closed", depth12::closed.load(std::memory_order_relaxed)},
         {"registered", depth12::registered.load(std::memory_order_relaxed)}, {"reused", depth12::reused.load(std::memory_order_relaxed)},

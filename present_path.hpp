@@ -2660,6 +2660,26 @@ inline void ObserveStandaloneSrActivity(StandaloneSrObservation observation, con
 inline void ObserveSuccessfulD3D12SrOutput(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters,
                                            bool source_owner, const StandaloneSrObservation& observation) {
   ObserveAdaptiveSourceOutput(handle, parameters, source_owner);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uint64_t native_token = 0, rr_generation = 0;
+  if (source_owner && observation.returned_ns) {
+    const auto entry = create_contracts.find(handle);
+    if (entry != create_contracts.end() && entry->second.source_type_confirmed
+        && entry->second.source_feature == kFeatureDlss) {
+      const auto& binding = entry->second.sr_binding;
+      if (binding.api == sr::Api::DX12 && binding.source == sr::Source::NATIVE) native_token = binding.token;
+    }
+    if (entry != create_contracts.end() && entry->second.source_type_confirmed
+        && entry->second.source_feature == kFeatureDlssd) {
+      rr_generation = entry->second.source_generation;
+      if (rr_generation) ++native_sr_trace12.rr_routed;
+    }
+    if (native_token) {
+      ++native_sr_trace12.routed;
+      if (!successful_sr_device) ++native_sr_trace12.missing_device;
+    }
+  }
+#endif
   if (observation.returned_ns == 0 || successful_sr_device == nullptr) return;
   auto* device = successful_sr_device;
   renodx::utils::directx::NativeFromReShadeProxy(&device);
@@ -2668,12 +2688,22 @@ inline void ObserveSuccessfulD3D12SrOutput(const NVSDK_NGX_Handle* handle, const
   const auto color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(resource));
   bool ambiguous = false;
   auto owner = output_framerate::FindPresentOwner(reinterpret_cast<uintptr_t>(identity), color, &ambiguous);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (native_token) {
+    if (!color) ++native_sr_trace12.missing_color;
+    if (ambiguous) ++native_sr_trace12.ambiguous;
+  }
+  const bool backbuffer = static_cast<bool>(owner);
+#endif
   if (ambiguous) return;
   const auto& sl = streamline_output_context;
   if (!owner && sl.local_output && sl.source && !sl.source_ambiguous
       && sl.source->handle == reinterpret_cast<uintptr_t>(handle) && sl.source->resource == color
       && sl.local_output->resource == color && sl.source->resource_generation != 0
       && sl.source->resource_generation == sl.local_output->resource_generation) owner = sl.local_output->owner;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const bool tagged = static_cast<bool>(owner);
+#endif
   if (!owner) {
     if (const auto route = ResolvePresentSourceOutput(handle, resource); route) {
       owner = output_framerate::FindPresentColorOwnerForRoute(route);
@@ -2682,6 +2712,20 @@ inline void ObserveSuccessfulD3D12SrOutput(const NVSDK_NGX_Handle* handle, const
   }
   auto observed = observation;
   if (owner && PresentSrRequested()) observed.Describe(handle, parameters);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (rr_generation) {
+    observed.rr_generation12 = rr_generation;
+    if (owner) ++native_sr_trace12.rr_exact;
+    else ++native_sr_trace12.rr_device_only;
+  }
+  if (native_token) {
+    observed.native_token12 = native_token;
+    if (backbuffer) ++native_sr_trace12.backbuffer;
+    else if (tagged) ++native_sr_trace12.local_pair;
+    else if (owner) ++native_sr_trace12.source_map;
+    else ++native_sr_trace12.device_only;
+  }
+#endif
   ObserveStandaloneSrActivity(observed, identity, owner, false);
 }
 

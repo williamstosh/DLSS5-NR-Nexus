@@ -550,6 +550,7 @@ Smoke 必须每轮传 -Save 和当前存档文件名；游戏通过 ListSavedGam
 
 《巫师 3》脚本 smoke 在进档稳定后、采集前查询一次游戏当前的超分和补帧状态。仅当游戏公开脚本包含所需查询函数且未预装同名桥时，runner 才把只读 [查询脚本](mods/NRNXTestUpscaler.ws) 加入本次临时桥，随桥一起校验和移除。`target.json` 中 `witcher_upscaler_probe` 表示是否启用查询。
 `game-upscaler.json` 的 `enabled` 记录游戏报告的 DLSS、FSR、XeSS、TAA、RR、各自的补帧和 PT／RT 开关，`fsr_version` 保留游戏报告的版本或空串，`graphics_aa_mode` 为 Graphics 菜单返回值。用 `request_id` 关联 `events.jsonl` 中的桥接回执。游戏所选的入口和 Nexus 接管后实际执行的超分分别核对。
+在同一存档稳定画面前后各读取一次 `Client.sr_output_marker()` 与 `Client.scene_feed("read")`。`scene_feed.dx12.sr` 在运行时忙时为空。`ngx.successes` 仅累计有创建编号且成功评估的原生 DX12 超分；光线重建 `rr_successes`、Streamline 的 `sl.sr_ok`、看到内层调用的 `inner_seen` 和仅公共入口的 `public_veto_attempts` 分开统计。纯 RR 时对比 `sl.rr_ok`、`sl.rr_inner_seen` 与 `ngx.rr_successes`，用 `rr.generation` 对应 `windows[].rr_generation`。仅 `rr.size_valid` 时对照真实评估子区 `render` 与创建时声明的 `declared_output`。`route` 对照直接后缓冲 `backbuffer`、局部成对标签 `local_pair`、已知中间资源映射 `source_map` 和只能确定设备 `device_only`。`windows` 最多列四个应用输出，按 `generation` 和 `sequence` 区分。仅 `fresh`、`current`、`exact` 与 `native_token` 同时有效时将此条观察与原生执行对应。`path` 和 `detail` 使用菜单的当前路径规则，实际送显及生成帧另验。
 若游戏的 `engine/game.ws` 提供无参布尔查询 `GetDLSSGEnabledDynamic()`，本轮临时脚本会一并查询，`target.json` 的 `witcher_dlss_fg_dynamic_probe` 记录是否加入查询。`enabled.dlss_fg_dynamic` 只表示游戏请求动态倍率的开关状态。字段缺失表示未知，驱动覆盖及实际送显倍率需另行核实。
 
 片头跳过只使用实际识别到的“跳过”提示及现有 Space 输入；没有提示时继续在原预算内等待，不安装或依赖强制跳过片头的 Mod。
