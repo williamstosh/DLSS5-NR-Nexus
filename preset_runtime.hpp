@@ -696,13 +696,30 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
   }
   std::shared_ptr<FgGroupUndo> fg_history = std::move(confirmed_history);
   if (confirmed_rows) fg_changes.clear();
+  const auto fg_before = fg_changes.empty() ? fg_route_config::Raw{} : ReadFgRouteRaw();
+  // The local estimation switch participates in the unfinished algorithm's stamp.
+  // Keep an owned selection and its undo in the same transaction as the switch.
+  if (!restore_fg && document.scope == presets::Scope::LOCAL_PIPELINE
+      && fg_changes.contains(kSetTemporalGuideEstimation.key) && !fg_changes.contains(fg_route_config::PENDING_EDIT)
+      && fg_before.contains(fg_route_config::PENDING_EDIT)) {
+    const auto& owner = profiles::ExecutableOwner();
+    if (const auto pending = fg_route_config::Decode(fg_before, owner).pending_algorithm) {
+      auto updated = fg_before;
+      fg_route_config::Overlay(&updated, fg_changes);
+      auto stamp = fg_route_config::PendingEdit(updated, *pending, owner);
+      if (stamp.empty()) {
+        *error = "Cannot save the unfinished output selection.";
+        return false;
+      }
+      fg_changes[fg_route_config::PENDING_EDIT] = std::move(stamp);
+    }
+  }
   if ((remember || fg_render_callback) && !fg_changes.empty()) {
-    const auto before = ReadFgRouteRaw();
     fg_history = std::make_shared<FgGroupUndo>();
-    fg_history->expected = before;
+    fg_history->expected = fg_before;
     fg_route_config::Overlay(&fg_history->expected, fg_changes);
     for (const auto& [key, value] : fg_changes) {
-      const auto old = fg_route_config::Value(before, key);
+      const auto old = fg_route_config::Value(fg_before, key);
       if (old == value) continue;
       fg_history->before[key] = old;
       fg_history->after[key] = value;
@@ -712,7 +729,6 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
   if (fg_render_callback && !fg_changes.empty()) {
     const auto scope = (restore_scope ? std::optional(*restore_scope) : std::nullopt);
     const auto expected_values = (expected ? std::optional(*expected) : std::nullopt);
-    const auto expected_raw = ReadFgRouteRaw();
     auto restored = (restore_missing ? std::make_shared<fg_route_config::Changes>() : nullptr);
     const auto original_undo = (undo.empty() ? nullptr : undo.front().fg_undo);
     QueueFgEdit(std::move(fg_changes),
@@ -755,7 +771,7 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
             active_settings.clear();
             notice = "Import undone. Later edits were kept.";
           }
-        }, expected_raw, restored);
+        }, fg_before, restored);
     notice = "Waiting for configuration save";
     return true;
   }
@@ -811,7 +827,8 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
   for (const auto& [key, value] : writes.items()) {
     verified &= matches(key, value);
   }
-  const bool fg_refused = verified && !fg_changes.empty() && !WriteFgRouteGroup(std::move(fg_changes));
+  const bool fg_refused = verified && !fg_changes.empty()
+      && !WriteFgRouteGroup(std::move(fg_changes), 0, {}, nullptr, nullptr, false, &fg_before);
   if (!verified || fg_refused) {
     bool restored = true;
     for (const auto& [key, value] : backup) {

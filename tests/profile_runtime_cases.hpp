@@ -338,6 +338,66 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
         "Restore the source preference independently of NR profiles.");
   seed();
 
+  if (test_case == "profiles") {
+    namespace adapter = runtime::preset_ui;
+    namespace cfg = renodx::addons::dlss5::fg_route_config;
+    namespace files = renodx::addons::dlss5::presets;
+    namespace pipeline = renodx::addons::dlss5::pipeline_preset;
+    const auto pump = [] {
+      const auto deadline = GetTickCount64() + 6000;
+      do {
+        runtime::PumpFgConfiguration();
+        std::this_thread::yield();
+      } while (runtime::FgConfigurationPending() && GetTickCount64() < deadline);
+      if (runtime::FgConfigurationPending()) throw std::runtime_error("Pending FG preset transaction timed out.");
+    };
+    const files::Document automatic{.scope = files::Scope::LOCAL_PIPELINE, .settings = pipeline::AutomaticSources()};
+    const auto original = runtime::ReadFgRouteRaw();
+    const auto route = runtime::ReadFgRouteIntent().route;
+    const auto guides = Read("NRPresentGuides");
+    const auto motion = Read("NRSceneMotionPolicy");
+    const runtime::FgRenderScope render;
+    for (const auto algorithm : {pipeline::routes::Algorithm::VFG, pipeline::routes::Algorithm::XESS}) {
+      const auto selected = static_cast<uint32_t>(algorithm);
+      if (algorithm == pipeline::routes::Algorithm::XESS) {
+        Check(runtime::WriteFgRouteGroup({{"NRTemporalGuideEstimation", "0"}}), "Set an explicit disabled estimation switch.");
+      }
+      Check(runtime::RememberPendingFgAlgorithm(selected), "Save the player's unfinished algorithm selection.");
+      pump();
+      const auto pending = runtime::ReadFgRouteRaw();
+      if (algorithm == pipeline::routes::Algorithm::VFG) {
+        // A participating field changed on disk after the player's selection.
+        const char* field = "NRIndependentVFGMultiplier";
+        Check(WritePrivateProfileStringA(runtime::kConfigSection, field, "4", ini_path.c_str()) != FALSE,
+              "Stage an external rate edit.");
+        Check(adapter::Apply(automatic, true, true, &error), "Queue automatic sources against a changed disk revision.");
+        pump();
+        Check(Read(field) == "4" && runtime::ReadFgRouteRaw() == pending && !runtime::TemporalGuideEstimationEnabled()
+                  && Read("NRPresentGuides") == guides && Read("NRSceneMotionPolicy") == motion,
+              "A conflicting rate edit prevents both the replacement stamp and the source changes.");
+        const auto saved = cfg::Value(pending, field);
+        Check(WritePrivateProfileStringA(runtime::kConfigSection, field, saved ? saved->c_str() : nullptr, ini_path.c_str()) != FALSE,
+              "Restore the isolated rate fixture.");
+      }
+      Check(adapter::Apply(automatic, true, true, &error), "Queue automatic sources with a pending algorithm.");
+      pump();
+      const auto applied = runtime::ReadFgRouteRaw();
+      Check(runtime::TemporalGuideEstimationEnabled() && Read("NRSceneMotionPolicy") == "0" && Read("NRPresentGuides") == "0"
+                && cfg::Decode(applied, data::ExecutableOwner()).pending_algorithm == selected
+                && runtime::ReadFgRouteIntent().route == route && Read(cfg::PENDING_EDIT) == applied.at(cfg::PENDING_EDIT),
+            "Automatic sources preserve the pending algorithm on disk without adopting a new route.");
+      Check(adapter::Undo(&error), "Queue automatic source undo.");
+      pump();
+      Check(runtime::ReadFgRouteRaw() == pending && !runtime::TemporalGuideEstimationEnabled()
+                && Read(cfg::PENDING_EDIT) == pending.at(cfg::PENDING_EDIT)
+                && Read("NRPresentGuides") == guides && Read("NRSceneMotionPolicy") == motion,
+            "Undo restores the original stamp and the missing or disabled source settings.");
+    }
+    Check(runtime::WriteFgRouteGroup({{cfg::PENDING_EDIT, cfg::Value(original, cfg::PENDING_EDIT)},
+                                      {"NRTemporalGuideEstimation", cfg::Value(original, "NRTemporalGuideEstimation")}})
+              && runtime::ReadFgRouteRaw() == original, "Restore the initial FG selection.");
+  }
+
   {
     namespace adapter = runtime::preset_ui;
     namespace files = renodx::addons::dlss5::presets;
