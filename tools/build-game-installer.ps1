@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [ValidatePattern('^[a-f0-9]{40}$')][string]$SourceCommit,
-    [string]$ConfigPython
+    [string]$ConfigPython,
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$TestVersion
 )
 
 $ErrorActionPreference = 'Stop'
@@ -10,6 +11,13 @@ $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $source = Join-Path $root 'distribution/installer'
 $output = [IO.Path]::GetFullPath($OutputDirectory)
 $version = & (Join-Path $PSScriptRoot 'check-version.ps1')
+if ($TestVersion) {
+    if ($SourceCommit -or $ConfigPython -or !$output.StartsWith((Join-Path $root 'tmp/nnm')+'\',[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'A simulated Manager version is only allowed in a contained local update test build.'
+    }
+    $version.Version = $TestVersion
+    $version.NumericFileVersion = $TestVersion+'.0'
+}
 $revision = (& git --no-optional-locks -C $root rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0) { throw 'Cannot identify installer source commit.' }
 $sources = @(Get-ChildItem -LiteralPath $source -Recurse -File -Filter '*.cs' | Sort-Object Name)

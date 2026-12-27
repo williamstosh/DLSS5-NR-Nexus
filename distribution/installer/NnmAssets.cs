@@ -130,6 +130,42 @@ namespace NexusSetup
             releases[requested]=result; releases[result.Version]=result;
             return result;
         }
+        internal NnmAsset ManagerUpdate(string runningVersion,CancellationToken cancellation)
+        {
+            IDictionary<string,object> data;
+            if(offline!=null){
+                // Only an explicit contained test store may supply simulated Release metadata.
+                string fixture=Inside(offline,"nnm-manager-release.json");
+                if(!localTest||!File.Exists(fixture))return null;
+                data=ReadJson(fixture);
+            }else{
+                const string endpoint="https://api.github.com/repos/williamstosh/DLSS5-NR-Nexus/releases/latest";
+                using(var timeout=CancellationTokenSource.CreateLinkedTokenSource(cancellation)){
+                    timeout.CancelAfter(TimeSpan.FromSeconds(8));
+                    using(var response=Web.GetAsync(endpoint,timeout.Token).GetAwaiter().GetResult()){
+                        response.EnsureSuccessStatusCode();
+                        data=Json().DeserializeObject(response.Content.ReadAsStringAsync().GetAwaiter().GetResult()) as IDictionary<string,object>;
+                    }
+                }
+            }
+            cancellation.ThrowIfCancellationRequested();
+            return SelectManagerUpdate(data,runningVersion);
+        }
+        internal static NnmAsset SelectManagerUpdate(IDictionary<string,object> data,string runningVersion)
+        {
+            if(data==null)throw new InvalidDataException("Invalid official Release metadata.");
+            if(data.Flag("draft")||data.Flag("prerelease"))return null;
+            string tag=data.Str("tag_name");
+            if(!System.Text.RegularExpressions.Regex.IsMatch(tag,@"^v\d+\.\d+\.\d+$"))return null;
+            string version=tag.Substring(1);
+            Version latest,current;
+            if(!Version.TryParse(version,out latest)||String.IsNullOrWhiteSpace(runningVersion)||
+                !Version.TryParse(runningVersion.Split('-')[0],out current))throw new InvalidDataException("Invalid Manager version.");
+            if(latest<current||latest==current&&!runningVersion.Contains("-"))return null;
+            string pattern="^NR-Nexus-Manager-v"+System.Text.RegularExpressions.Regex.Escape(version)+@"-[0-9a-fA-F]{8}\.exe$";
+            var rows=data.Rows("assets").Where(row=>row.Str("state")=="uploaded").ToList();
+            return SelectAsset(rows,version,name=>System.Text.RegularExpressions.Regex.IsMatch(name,pattern),false);
+        }
         private static NnmAsset SelectAsset(List<IDictionary<string,object>> rows,string version,Func<string,bool> matches,bool required=true)
         {
             var candidates=rows.Where(r=>matches(r.Str("name"))).ToList();

@@ -20,9 +20,12 @@ namespace NexusSetup
 {
     internal static class NnmEntry
     {
+        internal static string[] RestartArgs { get; private set; }
         [STAThread]
         public static void Main(string[] args)
         {
+            if(NnmSelfUpdate.TryHandle(ref args))return;
+            RestartArgs=args.ToArray();
             string fixture=null,state=null,engine=null,offline=null,exe=null,profileRoot=null;
             bool privateRuntime=false,testPrivateVulkan=false;
             for(int i=0;i<args.Length;i++){
@@ -80,7 +83,9 @@ namespace NexusSetup
         TextBlock heading,metadata,stateLabel,activity,downloadLabel,sourceLabel;
         TextBox search;
         ComboBox filter,languages,renderer;
-        Button action,remove,configure,feedback,advanced,cancelButton,prev,next;
+        Button action,remove,configure,feedback,advanced,cancelButton,prev,next,managerUpdateButton;
+        NnmAsset managerUpdate; bool managerUpdateChecking;
+        CancellationTokenSource managerCheckCancel;
         ProgressBar progress;
         string query="";
         int filterIndex;
@@ -102,7 +107,8 @@ namespace NexusSetup
             WindowChrome.SetWindowChrome(this,new WindowChrome{CaptionHeight=44,ResizeBorderThickness=new Thickness(6),CornerRadius=new CornerRadius(0),GlassFrameThickness=new Thickness(0)});
             Build(); SizeChanged+=(s,e)=>{if(hero!=null){hero.ColumnDefinitions[1].Width=new GridLength(ActualWidth<980?315:375);search.Width=ActualWidth<980?100:180;}};
             Loaded+=async(s,e)=>await Reload();
-            Closing+=(s,e)=>{if(busy){e.Cancel=true;if(cancel!=null)cancel.Cancel();}else if(cancel!=null)cancel.Cancel();if(inventoryCancel!=null)inventoryCancel.Cancel();};
+            Loaded+=async(s,e)=>{if(!String.IsNullOrEmpty(NnmSelfUpdate.LastUpdateError))MessageBox.Show(this,NnmSelfUpdate.LastUpdateError,T("Manager update failed"),MessageBoxButton.OK,MessageBoxImage.Warning);await CheckManagerUpdate(false);};
+            Closing+=(s,e)=>{if(busy){e.Cancel=true;if(cancel!=null)cancel.Cancel();}else if(cancel!=null)cancel.Cancel();if(inventoryCancel!=null)inventoryCancel.Cancel();if(managerCheckCancel!=null)managerCheckCancel.Cancel();};
             Activated+=async(s,e)=>{if(selected!=null && plan!=null && !busy&&!loadingPlan)await RefreshPlan(false);};
         }
         NnmInstallService NewService(){return new NnmInstallService(stateRoot,fixture,engine,privateRuntime,offlineAssets,testPrivateVulkan);}
@@ -225,6 +231,7 @@ namespace NexusSetup
             activity=Label(T("Ready"),13,Muted);activity.Margin=new Thickness(18,0,8,0);Col(footer,activity,0);
             var options=Stack(true);options.VerticalAlignment=VerticalAlignment.Center;languages=Combo(NnmLanguage.Names,"ManagerLanguage");languages.SelectedIndex=Array.IndexOf(NnmLanguage.Codes,lang.Code);
             languages.SelectionChanged+=(s,e)=>{if(languages.SelectedIndex>=0&&!busy){lang.Set(NnmLanguage.Codes[languages.SelectedIndex]);File.WriteAllText(Path.Combine(stateRoot,"language.txt"),lang.Code);var oldImage=heroImage.Source;var oldChoices=renderer.ItemsSource;var oldSelected=renderer.SelectedItem;Build();RenderWall();heroImage.Source=oldImage;renderer.ItemsSource=oldChoices;renderer.SelectedItem=oldSelected;renderer.Visibility=renderer.Items.Count>1?Visibility.Visible:Visibility.Collapsed;ShowSelection();}};
+            managerUpdateButton=Btn("Update Manager","UpdateManager",async()=>await PerformManagerUpdate(),true);options.Children.Add(managerUpdateButton);RefreshManagerUpdateButton();
             options.Children.Add(languages);options.Children.Add(Btn("Settings","ManagerSettings",ManagerSettings));feedback=Btn("Feedback","Feedback",ShowFeedback);options.Children.Add(feedback);Col(footer,options,1);Row(layout,footer,3); layout.SizeChanged+=(s,e)=>ResizeLibrary(e.NewSize.Width,e.NewSize.Height);
         }
         void ResizeLibrary(double width,double height)
@@ -324,6 +331,7 @@ namespace NexusSetup
         }
         void ShowSelection()
         {
+            RefreshManagerUpdateButton();
             if(selected==null){heading.Text=T("Select a game");return;}
             heading.Text=selected.Name;sourceLabel.Text=selected.Store;
             metadata.Text=plan==null?(target==null?T("Choose renderer"):T("Preparing…")):
@@ -418,9 +426,55 @@ namespace NexusSetup
         }
         Window Dialog(string title,double width,double height)
         {return new Window{Title=title,Owner=this,Width=Math.Min(width,SystemParameters.WorkArea.Width-24),Height=Math.Min(height,SystemParameters.WorkArea.Height-32),MaxWidth=SystemParameters.WorkArea.Width-16,MaxHeight=SystemParameters.WorkArea.Height-16,MinWidth=360,MinHeight=300,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=WindowBg,Foreground=Text,FontFamily=FontFamily,FontSize=14};}
+        void RefreshManagerUpdateButton()
+        {
+            if(managerUpdateButton==null)return;
+            managerUpdateButton.Visibility=managerUpdate==null?Visibility.Collapsed:Visibility.Visible;
+            managerUpdateButton.IsEnabled=managerUpdate!=null&&!busy&&!managerUpdateChecking;
+            if(managerUpdate!=null){
+                managerUpdateButton.Content=T("Update Manager")+" "+managerUpdate.Version;
+                managerUpdateButton.ToolTip=T("Manager update available")+" · "+FormatBytes(managerUpdate.Bytes);
+            }
+        }
+        async Task CheckManagerUpdate(bool manual)
+        {
+            if(managerUpdateChecking||busy)return;
+            managerUpdateChecking=true;RefreshManagerUpdateButton();
+            var check=new CancellationTokenSource();managerCheckCancel=check;
+            try{
+                var assets=new NnmAssets(stateRoot,manual&&fixture==null?null:offlineAssets,fixture!=null);
+                managerUpdate=await Task.Run(()=>assets.ManagerUpdate(Version,check.Token));
+                if(manual)activity.Text=managerUpdate==null?T("No newer Manager version"):T("Manager update available")+" "+managerUpdate.Version;
+            }catch(OperationCanceledException){}
+            catch(Exception ex){if(manual){activity.Text=T("Manager update check failed");activity.ToolTip=ex.Message;}}
+            finally{managerUpdateChecking=false;RefreshManagerUpdateButton();if(managerCheckCancel==check)managerCheckCancel=null;check.Dispose();}
+        }
+        async Task PerformManagerUpdate()
+        {
+            if(busy||managerUpdateChecking||managerUpdate==null)return;
+            var approved=managerUpdate;
+            string detail=T("Download the verified Manager update and restart?")+"\n"+Version+" → "+approved.Version+"\n"+FormatBytes(approved.Bytes);
+            if(MessageBox.Show(this,detail,T("Manager update available"),MessageBoxButton.OKCancel,MessageBoxImage.Question)!=MessageBoxResult.OK)return;
+            if(inventoryCancel!=null)inventoryCancel.Cancel();if(cancel!=null)cancel.Cancel();
+            busy=true;loadingPlan=false;cancel=new CancellationTokenSource();var token=cancel.Token;int n=++generation;bool restartScheduled=false;ShowSelection();
+            try{
+                var assets=new NnmAssets(stateRoot,fixture==null?null:offlineAssets,fixture!=null);
+                await Task.Run(()=>{
+                    string next=assets.Acquire(approved,p=>Progress(n,p),token);
+                    token.ThrowIfCancellationRequested();
+                    NnmSelfUpdate.StageAndStart(typeof(NnmWindow).Assembly.Location,next,approved.Sha256,approved.Version,NnmEntry.RestartArgs??Environment.GetCommandLineArgs().Skip(1).ToArray());
+                });
+                restartScheduled=true;busy=false;Close();
+            }catch(OperationCanceledException){activity.Text=T("Cancel");}
+            catch(Exception ex){activity.Text=T("Manager update failed");MessageBox.Show(this,ex.Message,T("Manager update failed"),MessageBoxButton.OK,MessageBoxImage.Warning);}
+            finally{busy=false;if(!restartScheduled){progress.Visibility=Visibility.Collapsed;ShowSelection();}}
+        }
         void ManagerSettings()
         {
-            var dlg=Dialog(T("Settings"),470,330);var p=Stack();p.Margin=new Thickness(18);dlg.Content=p;
+            if(busy)return;
+            var dlg=Dialog(T("Settings"),470,400);var p=Stack();p.Margin=new Thickness(18);dlg.Content=p;
+            p.Children.Add(Label("NR Nexus Manager "+Version,14,Muted));
+            var checkUpdate=Btn("Check for Manager updates","CheckManagerUpdate",async()=>{dlg.Close();await CheckManagerUpdate(true);});checkUpdate.IsEnabled=!busy&&!managerUpdateChecking;p.Children.Add(checkUpdate);
             p.Children.Add(Label(T("Offline assets")+": "+(offlineAssets??T("Unknown")),14));
             p.Children.Add(Btn("Offline assets","ChooseOfflineAssets",()=>{using(var picker=new System.Windows.Forms.FolderBrowserDialog()){if(picker.ShowDialog()==System.Windows.Forms.DialogResult.OK){offlineAssets=picker.SelectedPath;service=NewService();dlg.Close();var _=RefreshPlan(true);}}}));
             p.Children.Add(Label("RHI manifest · GPL-3.0 · "+(manifest==null?T("Unknown"):manifest.Version),14,Muted));
