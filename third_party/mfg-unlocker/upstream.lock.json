@@ -152,6 +152,10 @@
       "upstream_sha256": "094d8fea50b773c4a6d2e46e4842698cfb4e8ad1dab554f5bddb2ddacab009ea",
       "sha256": "094d8fea50b773c4a6d2e46e4842698cfb4e8ad1dab554f5bddb2ddacab009ea"
     },
+    "source/native/scene_feed/vulkan_observer_policy.h": {
+      "upstream_sha256": "ad0e89db7edd33f60af83c9fb2256e5d00ffa2eceedec00c857b711e956aad75",
+      "sha256": "e8da338e54945fcfdca6ec270d1710cc30161fd48ed4e9ebe612ea63a03e3a30"
+    },
     "source/native/ui_status_json.h": {
       "upstream_sha256": "e492384666c8dc2ca3b076584e95d9510895e1fa95814ad17677d662bcb4ef44",
       "sha256": "e492384666c8dc2ca3b076584e95d9510895e1fa95814ad17677d662bcb4ef44"
@@ -203,6 +207,10 @@
     "tests/scene_feed/scene_graph_tests.cpp": {
       "upstream_sha256": "0431672c51f6116dc8a252c5389b4a53cab27803d5040ac7bdc05fe09c92d588",
       "sha256": "0431672c51f6116dc8a252c5389b4a53cab27803d5040ac7bdc05fe09c92d588"
+    },
+    "tests/scene_feed/vulkan_observer_tests.cpp": {
+      "upstream_sha256": "6bac2cf75efd1bf78b3f6b9eb622b7406b5ffebcb5eb573958424861b8c1f618",
+      "sha256": "6bac2cf75efd1bf78b3f6b9eb622b7406b5ffebcb5eb573958424861b8c1f618"
     }
   }
 }

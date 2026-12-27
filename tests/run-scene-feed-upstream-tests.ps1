@@ -18,6 +18,7 @@ $cases = [ordered]@{
     live_policy = '^live policy: all passed$'
     mip_bias_policy = '^PASSED \(0 failed\)$'
     scene_graph = '^Generic scene graph: [1-9][0-9]* checks, 0 failed \(.+\)$'
+    vulkan_observer = '^vulkan observer: all checks passed$'
 }
 $vendor = Join-Path ([IO.Path]::GetFullPath($SourceRoot)) 'third_party/mfg-unlocker'
 $lockPath = Join-Path $vendor 'upstream.lock.json'

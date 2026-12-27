@@ -14,7 +14,7 @@ INCLUDE = re.compile(rb'(?m)^([ \t]*#[ \t]*include[ \t]*")([^"\r\n]+)(")')
 DISCOVERY = NATIVE + 'scene_feed/discovery.cpp'
 LAYOUT = NATIVE + 'scene_feed/discovery_layout.inl'
 TESTS = ('scene_graph', 'live_policy', 'mip_bias_policy', 'census_policy',
-         'engine_fingerprint', 'constant_copies', 'game_inputs', 'd3d12_bindings')
+         'engine_fingerprint', 'constant_copies', 'game_inputs', 'd3d12_bindings', 'vulkan_observer')
 
 
 def digest(data):
