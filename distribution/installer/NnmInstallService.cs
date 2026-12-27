@@ -66,6 +66,7 @@ namespace NexusSetup {
  List<string> NativeArgs(string action,string exe,string mode,string package){return new List<string>{"-Action",action,"-GameExe",exe,"-ManagedNative","-Mode",mode,"-PackageRoot",package??EnsureEngine()};}
  static string Or(string a,string b){return String.IsNullOrWhiteSpace(a)?b:a;}
  static bool Same(string a,string b){return String.Equals(a,b,StringComparison.OrdinalIgnoreCase);}
+ static bool Newer(string requested,string installed){Version a,b; if(!Version.TryParse((requested??"").Split('-')[0],out a)||!Version.TryParse((installed??"").Split('-')[0],out b))return false;int cmp=a.CompareTo(b);return cmp>0||(cmp==0&&!requested.Contains("-")&&installed.Contains("-"));}
  static long Long(string v){long n;return Int64.TryParse(v,out n)?n:0;}
  void Asset(NnmInstallPlan p,NnmAsset a){if(a!=null&&!p.Assets.Any(x=>Same(x.Sha256,a.Sha256)))p.Assets.Add(assets.Describe(a));}
  NnmInstallPlan Inspect(string exe,string api,string route,Action<NnmInstallProgress> progress,CancellationToken ct){
@@ -91,10 +92,10 @@ namespace NexusSetup {
  p.Raw["installedVersion"]=p.InstalledVersion; p.Confirmation=NnmAssets.HashText(String.Join("|",new[]{b.Str("targetToken"),n.Str("targetToken"),p.Raw.Obj("hostPlan").Str("targetToken"),p.State,p.Route,p.InstalledVersion,p.EffectiveApi}));return p;
  }
  internal NnmInstallResult Status(string exe,Action<NnmInstallProgress> progress=null,CancellationToken cancellation=default(CancellationToken)){
- try{var p=Inspect(exe,"Auto",null,progress,cancellation);if(p.State=="Installed"){lock(gate){p.Release=assets.Release(null,cancellation);}p.Version=p.Release.Version;if(!Same(p.InstalledVersion,p.Version))p.State="UpdateAvailable";}return Result(p,true,p.State,p.Reason,p.Raw);}catch(Exception e){return Result(null,false,"Error",e.Message,null);}}
+ try{var p=Inspect(exe,"Auto",null,progress,cancellation);if(p.State=="Installed"){lock(gate){p.Release=assets.Release(null,cancellation);}p.Version=p.Release.Version;if(Newer(p.Version,p.InstalledVersion))p.State="UpdateAvailable";}return Result(p,true,p.State,p.Reason,p.Raw);}catch(Exception e){return Result(null,false,"Error",e.Message,null);}}
  internal NnmInstallPlan Plan(string exe,string version=null,string api="Auto",string graphicsRoute=null,Action<NnmInstallProgress> progress=null,CancellationToken cancellation=default(CancellationToken)){
  var p=Inspect(exe,api,graphicsRoute,progress,cancellation);lock(gate){p.Release=assets.Release(version,cancellation);}p.Version=p.Release.Version;
- if(p.State=="Installed"&&!Same(p.InstalledVersion,p.Version))p.State="UpdateAvailable";
+ if(p.State=="Installed"&&(Newer(p.Version,p.InstalledVersion)||(!String.IsNullOrWhiteSpace(version)&&!Same(version,"latest")&&!Same(p.InstalledVersion,p.Version))))p.State="UpdateAvailable";
  if(new[]{"NotInstalled","Incomplete","UpdateAvailable"}.Contains(p.State)){Asset(p,p.Release.Manifest);Asset(p,assets.ChooseBase(p.Release,!p.Native));if(!p.Native)Asset(p,p.Release.Bridge);if(p.NeedsHost||!p.Native)Asset(p,NnmAssets.Official);Asset(p,p.Converter);p.RequiredBytes=p.Assets.Sum(a=>a.DownloadBytes);}
  p.Confirmation=NnmAssets.HashText(p.Confirmation+"|"+p.Release.Identity);return p;
  }
