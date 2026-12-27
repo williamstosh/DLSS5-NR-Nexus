@@ -55,6 +55,60 @@ class ConsumptionTests(unittest.TestCase):
         self.assertNotIn('private', json.dumps(result))
         self.assertNotIn('secret', json.dumps(result))
 
+    def test_pass_counts_and_current_group_bindings_are_separate(self):
+        before = self.sample['before']['nr_stages']['Present']
+        after = self.end['nr_stages']['Present']
+        before.update(source_generation=1, group=10, passes=[
+            {'pass': 1, 'accepted': 10}, {'pass': 2, 'accepted': 10}])
+        after.update(source_generation=1, group=13, passes=[
+            dict(before['passes'][0], accepted=12, sequence=17, observed_ns=29*10**6, succeeded=True,
+                 guides_accepted=True, motion='discovered', depth='game'),
+            dict(before['passes'][1], accepted=13, sequence=18, observed_ns=30*10**6, succeeded=True,
+                 guides_accepted=True, motion='game', depth='game')])
+        after['pass'] = 2
+        stage = self.window()['stages']['Present']
+        self.assertEqual([(p['delta'], p['last']['motion']) for p in stage['passes']], [(2, 'discovered'), (3, 'game')])
+        for change in (dict(succeeded=False), dict(observed_ns=1), dict(sequence=8)):
+            with patch.dict(after['passes'][0], change):
+                self.assertNotIn('last', self.window()['stages']['Present']['passes'][0])
+        for change in (dict(source_generation=2), dict(group=10), dict(passes=after['passes'][:1])):
+            with patch.dict(after, change):
+                self.assertNotIn('passes', self.window()['stages']['Present'])
+
+    def test_nr_plan_requires_a_same_frame_receipt(self):
+        self.output.update(motion_source='none', depth_source='none', estimate_motion=True)
+        actual = self.output['consumers']['nr']
+        for motion, depth, mv, z in [('game', 'game', 'mismatch', 'mismatch'), ('nvof', 'plane', 'estimated', 'fallback')]:
+            actual.update(motion=motion, depth=depth)
+            plan = self.window()['outputs'][0]['consumers']['nr']['plan']
+            self.assertEqual((plan['motion_comparison'], plan['depth_comparison']), (mv, z))
+        self.output.update(motion_source='discovered', depth_source='game')
+        actual.update(motion='discovered', depth='game')
+        self.assertEqual(self.window()['outputs'][0]['consumers']['nr']['plan']['motion_comparison'], 'match')
+        actual['sequence'] -= 1
+        self.assertEqual(self.window()['outputs'][0]['consumers']['nr']['plan_status'], 'different_frame')
+        actual['recent'] = False
+        self.assertNotIn('plan', self.window()['outputs'][0]['consumers']['nr'])
+
+    def test_ordered_reader_is_not_an_nr_or_sr_success(self):
+        reader = dict(in_window=True, single_sr=True, reader=True, forwarded=True, ordered_scene=True,
+                      same_queue=False, game_waited=True, same_sequence=True, sequence=9, picked=True,
+                      reason='selected', candidate=11, selected=11, ordered_capture=11, sr_sequence=8,
+                      writes=1, submitted_writes=1)
+        window = dict(fresh=True, sequence=9, generation=1, output=[2560, 1440], exact=False, control_token=0,
+                      present_work=dict(nr_reader=reader))
+        self.end['dx12'] = dict(sr=dict(windows=[window]))
+        self.output['consumers']['nr']['recent'] = False
+        report = self.window()['outputs'][0]
+        self.assertEqual(report['nr_reader_edges'], [None, 'game_waited'])
+        self.assertNotIn('last', report['consumers']['nr'])
+        for change in (dict(sequence=8), dict(same_sequence=False), dict(submitted_writes=2),
+                       dict(ordered_capture=4), dict(game_waited=False), dict(reason='private')):
+            with patch.dict(reader, change):
+                row = self.window()['outputs'][0]
+                self.assertNotIn('private', json.dumps(row))
+                self.assertIn(row['nr_reader_edges'][1], ('stale', 'unverified'))
+
     def test_busy_released_stale_and_no_guides_do_not_report_sources(self):
         target = self.end['nr_stages']['Present']
         for edit in (dict(released=True), dict(observed_ns=4), dict(sequence=8), dict(accepted=19)):

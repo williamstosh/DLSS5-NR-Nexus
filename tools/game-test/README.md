@@ -542,6 +542,8 @@ Pass completed protected trial roots in argument order. This command reads only 
 
 - `stages` 分别摘录进程内 Render、Upscaled、Present 的 NR 接受次数，只有 `last.guides_accepted=true` 才列该次引导来源。阶段序号和输出序号各自独立。
 - `outputs` 按唯一 generation 和 epoch 匹配，分别列 NR、SR、FG 消费。`no_demand` 表示两端均无需求且无增量。`not_observed` 表示未观察到增量。`busy`、`stale`、`unavailable`、序号异常或代次变化不能当作本窗消费。`last` 只描述末次回执，来源可能在窗口内变化。
+- `stages.<stage>.passes` reports acceptance deltas per pass. Only fresh successful evaluations in the latest group can supply a `last` binding. `consumers.nr.plan` compares the output plan with the last NR binding on the same application sequence. `nr_reader_edges` shows the ordered reader at each boundary independently of NR execution or SR resolution control.
+- 阶段的 `passes` 分列各 Pass 的接受增量。`last` 只给出最新一组中有新鲜成功回执的绑定，不能外推到整个区间。输出的 `consumers.nr.plan` 只在同帧比较计划来源和实际绑定，`mismatch` 表示来源不同，`estimated`、`fallback` 分别指出估算与回退。`nr_reader_edges` 按边界顺序报告有序读取的 `same_queue` 或 `game_waited` 证据，独立于 NR 实际执行和 SR 分辨率控制权。旧版缺少的可选回执不补推。
 - 在受保护的多槽位采集中，`profile` 标明动作、活动槽号和保存版本。只统计该操作完成后且下次切换前的样本。顺序、进程、隔离目录或槽位版本不一致时拒绝对应试验。
 - `sr_feature` 单列统一 SR 的实际 API、接入方式、已确认的输入输出尺寸与成功次数。游戏 FSR 等入口可能有成功调用但没有 Scene Feed SR 消费。功能重建、算法或入口变化时不跨代归因。配置请求、输出可用性和实际消费分别核实。
 

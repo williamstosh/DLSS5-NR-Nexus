@@ -46,6 +46,96 @@ def freshness(first, last, bounds):
     return None
 
 
+def pass_receipts(result, first, last, bounds):
+    """Accepted totals span the interval. Binding evidence is limited to the latest reported group."""
+    if 'passes' not in first and 'passes' not in last:
+        return
+    if (not positive(first.get('source_generation')) or first['source_generation'] != last.get('source_generation')
+            or not number(first.get('group')) or not positive(last.get('group')) or first['group'] >= last['group']):
+        result['pass_status'] = 'source_or_group_changed'
+        return
+    before, after = first.get('passes'), last.get('passes')
+    if (not isinstance(before, list) or not isinstance(after, list) or len(before) != len(after)
+            or not 1 <= len(after) <= 4):
+        result['pass_status'] = 'unavailable'
+        return
+    rows = []
+    for ordinal, (a, b) in enumerate(zip(before, after), 1):
+        count = increment(a, b, 'accepted')
+        if (not all(positive(row.get('pass')) and row['pass'] == ordinal for row in (a, b)) or 'delta' not in count):
+            result['pass_status'] = 'counter_mismatch'
+            return
+        if not count['delta']:
+            continue
+        seq, stamp = b.get('sequence'), b.get('observed_ns')
+        row = {'pass': ordinal, 'delta': count['delta']}
+        if (b.get('succeeded') is True and positive(seq) and first['sequence'] < seq <= last['sequence']
+                and positive(stamp) and first['observed_ns'] < stamp <= last['observed_ns']
+                and stamp * bounds[3] > bounds[0] * 10**9 and type(b.get('guides_accepted')) is bool):
+            row['last'] = dict(sequence=seq, guides_accepted=b['guides_accepted'])
+            if b['guides_accepted']:
+                row['last'].update(guides(b))
+        rows.append(row)
+    if sum(row['delta'] for row in rows) != result['delta']:
+        result['pass_status'] = 'counter_mismatch'
+        return
+    result['passes'] = rows
+
+
+def nr_reader(feed, output):
+    """The ordered reader belongs to the application frame, not the NR Evaluate or SR token clock."""
+    sr = (feed.get('dx12') or {}).get('sr') or {}
+    matches = [w for w in sr.get('windows', []) if w.get('generation') == output['generation']]
+    if len(matches) != 1:
+        return None
+    window = matches[0]
+    reader = window.get('present_work', {}).get('nr_reader')
+    if not reader:
+        return None
+    if (window.get('fresh') is not True or window.get('output') != size(output)
+            or not positive(window.get('generation')) or not positive(window.get('sequence')) or not positive(reader.get('sequence'))
+            or window.get('sequence') != output['sequence'] or reader.get('same_sequence') is not True
+            or reader.get('sequence') != output['sequence']):
+        return 'stale'
+    if reader.get('picked') is False:
+        return 'not_picked'
+    if (reader.get('reason') != 'selected' or not positive(reader.get('sr_sequence'))
+            or not all(reader.get(k) is True for k in ('picked', 'in_window', 'single_sr', 'reader', 'forwarded', 'ordered_scene'))
+            or not all(positive(reader.get(k)) for k in ('candidate', 'selected', 'ordered_capture', 'writes', 'submitted_writes'))
+            or not reader['candidate'] == reader['selected'] == reader['ordered_capture'] or reader['submitted_writes'] != 1):
+        return 'unverified'
+    if reader.get('same_queue') is True:
+        return 'same_queue'
+    return 'game_waited' if reader.get('same_queue') is False and reader.get('game_waited') is True else 'unverified'
+
+
+def compare_nr_plan(nr, output):
+    if nr['status'] != 'advanced' or not {'motion_source', 'depth_source'} <= output.keys():
+        return
+    binding = nr['last']
+    if binding['sequence'] != output['sequence']:
+        nr['plan_status'] = 'different_frame'
+        return
+    plan = guides(dict(motion=output['motion_source'], depth=output['depth_source']))
+    for field in ('motion', 'depth'):
+        actual, expected = binding[field], plan[field]
+        if actual == 'none' or 'unknown' in (actual, expected):
+            verdict = 'unknown'
+        elif actual == expected:
+            verdict = 'match'
+        elif actual in ('nvof', 'amd', 'estimated') and output.get('estimate_motion') is True:
+            verdict = 'estimated'
+        elif actual in ('neutral', 'plane'):
+            verdict = 'fallback'
+        else:
+            verdict = 'mismatch'
+        plan[field + '_comparison'] = verdict
+    for key in ('estimate_motion', 'forced_flow'):
+        if type(output.get(key)) is bool:
+            plan[key] = output[key]
+    nr['plan'] = plan
+
+
 def stage(a, b, key, bounds):
     if any('nr_stages' not in edge for edge in (a, b)):
         return dict(status='unavailable')
@@ -63,6 +153,7 @@ def stage(a, b, key, bounds):
     problem = freshness(first, last, bounds)
     if problem or first.get('released') is not False or last.get('released') is not False:
         return dict(status=problem or 'lifetime_changed')
+    pass_receipts(result, first, last, bounds)
     accepted = last.get('guides_accepted')
     result['last'] = dict(sequence=last['sequence'], guides_accepted=accepted if type(accepted) is bool else None)
     if positive(last.get('pass')):
@@ -124,6 +215,11 @@ def outputs(a, b, bounds):
         result.append(dict(status='matched', generation=key[0], epoch=key[1], size=size(last),
                            sequence=last['sequence'], consumers={role: consumer(first, last, role)
                                                                 for role in ('nr', 'sr', 'fg')}))
+        nr = result[-1]['consumers']['nr']
+        compare_nr_plan(nr, last)
+        readers = [nr_reader(edge, row) for edge, row in ((a, first), (b, last))]
+        if any(readers):
+            result[-1]['nr_reader_edges'] = readers
     return result
 
 
