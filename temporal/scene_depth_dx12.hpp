@@ -23,6 +23,7 @@ namespace renodx::addons::dlss5::scene_feed::dx12 {
 #if defined(NR_NEXUS_DEV_CONTROL)
 namespace depth_diagnostics {
 inline std::atomic_uint64_t armed{0}, closed{0}, registered{0}, reused{0};
+inline std::atomic_uint64_t forwarded{0};
 inline std::atomic_uint64_t rejected_pending{0}, rejected_content{0}, confirmed{0}, delivered{0};
 }  // namespace depth_diagnostics
 #endif

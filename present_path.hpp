@@ -856,6 +856,13 @@ struct PresentStream {
   struct PresentWork {
     uint64_t sdk_physical = 0, sdk_base = 0;
     uint64_t selected = 0, guides = 0, written = 0, accepted = 0;
+    struct DepthWatch {
+      uint64_t attempts = 0, admitted = 0, active = 0, armed = 0, confirmed = 0;
+      uint64_t last_unarmed_sequence = 0, last_unarmed_epoch = 0;
+      uint32_t surfaces = 0, matched = 0;
+      uint8_t status = 0;
+      bool selected = false, hooks = false;
+    } depth;
   } present_work;
 #endif
   reshade::api::color_space temporal_application_color_space = reshade::api::color_space::unknown;

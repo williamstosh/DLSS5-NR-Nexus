@@ -1904,6 +1904,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         && (nr_present || stream.present_sr == PresentSrChoice::DLAA)
         && stream.present_sr != PresentSrChoice::GAME_SR && module->record_shared_guides) {
       ordinary_queue = BeginOrdinaryDepth12(stream, swapchain, queue, reinterpret_cast<ID3D12Resource*>(color.handle), width, height);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++stream.present_work.depth.attempts;
+      if (ordinary_queue) ++stream.present_work.depth.admitted;
+#endif
     }
     if (ordinary_queue || (stream.temporal_fg_owner && !color_only && (installed_engine == 1 || installed_engine == kDlssMfgEngine)
         && stream.temporal_source_new && !stream.temporal_media_source.associated)) {
@@ -2070,6 +2074,31 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         }
       }
       watch.retained = ordinary_queue && camera_turn && stream.standalone_camera_token && !stream.ordinary_depth_pause;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (ordinary_queue) {
+        auto& audit = stream.present_work.depth;
+        if (stream.standalone_depth12.read) ++audit.confirmed;
+        if (watch.retained) {
+          ++audit.active;
+          if (stream.standalone_depth_request) {
+            ++audit.armed;
+          } else {
+            const auto info = camera_source::observer.Diagnostics(camera_queue);
+            // A new interval can start before its first seal. Never report the
+            // previous output's camera diagnostics as this frame's rejection.
+            if (info.frame.epoch == stream.temporal_epoch && info.frame.sequence == sequence) {
+              audit.last_unarmed_sequence = sequence;
+              audit.last_unarmed_epoch = stream.temporal_epoch;
+              audit.surfaces = info.summary_surfaces;
+              audit.matched = info.matching_views;
+              audit.status = static_cast<uint8_t>(info.status);
+              audit.selected = watched_generation != 0;
+              audit.hooks = stream.standalone_depth_hooks;
+            }
+          }
+        }
+      }
+#endif
       if (!ordinary_queue && sequence % 120 == 1) {
         const auto status = camera_source::observer.Diagnostics(camera_queue);
         const auto events = camera_source::ReadDx11CpuEventCounts();

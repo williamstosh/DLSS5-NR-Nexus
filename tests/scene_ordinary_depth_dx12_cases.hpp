@@ -363,6 +363,12 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
       const auto observed = camera::observer.Diagnostics(camera::SourceIdentity(&output.queue));
       Check(observed.status == camera::CaptureStatus::INCOMPLETE && !stream.standalone_depth_request,
             "unknown application submission revokes both the current proof and the next watch");
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const auto& audit = stream.present_work.depth;
+      Check(audit.last_unarmed_sequence == seq && audit.last_unarmed_epoch == stream.temporal_epoch
+                && audit.status == static_cast<uint8_t>(camera::CaptureStatus::INCOMPLETE),
+            "unarmed diagnostic records the rejected frame without reviving its depth");
+#endif
     }
     if (mode == Mode::OFF || mode == Mode::FLAT || mode == Mode::UNTRACKED) {
       Check(!proof.read && !probe.observed && !used && bound_depth != normalized[0].Get()
@@ -400,6 +406,12 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
                 && delivery.guides.result == backend::Result::READY && delivery.guides.depth == probe.normalized
                 && model_calls == prior_calls + 1 && bound_depth == probe.normalized && bound_motion == motion.Get(),
             "NR model receives exactly this normalized D and the companion M");
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const auto& audit = stream.present_work.depth;
+      Check(audit.attempts >= audit.admitted && audit.admitted >= audit.active && audit.active >= audit.armed
+                && audit.armed && audit.confirmed && scene::dx12::depth_diagnostics::forwarded.load(),
+            "DEV counters distinguish ordinary admission, queued read and actual confirmation");
+#endif
       // Read before DXGI rotates. This extra private command list cannot
       // participate in the next application's camera evidence.
       const native::InjectedCommandScope injected;

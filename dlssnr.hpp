@@ -27396,6 +27396,7 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
       appended_guide->producer_queue = queue;
 #if defined(NR_NEXUS_DEV_CONTROL)
       appended_guide->submitted_ns = SteadyNowNs();
+      if (appended_guide->scene_depth) scene_feed::dx12::depth_diagnostics::forwarded.fetch_add(1, std::memory_order_relaxed);
 #endif
       appended_guide->forwarded_with_receipt.store(true, std::memory_order_release);
       if (!appended_guide->scene_depth && appended_guide->application_buffer == 0 && appended_guide->HasCurrentFrontend()) {

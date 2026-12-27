@@ -784,6 +784,8 @@ struct NativeSrSnapshot12 {
     bool owner = false, exact = false, current = false, fresh = false, upstream = false;
     SrOutputStatus display;
     PresentStream::PresentWork work;
+    bool depth_owner = false;
+    uint8_t depth_pause = 0, depth_misses = 0;
     NativeOutput12 confirmed;
   };
   NativeSrTrace12 native;
@@ -813,7 +815,9 @@ struct NativeSrSnapshot12 {
               && sampled_ns - stream.application_time_ns <= scene_feed::MAX_AGE_NS,
           .upstream = stream.present_sr == PresentSrChoice::GAME_SR,
           .display = DescribeSrOutput(scene_feed::Read(route), sampled_ns, &stream, nullptr),
-          .work = stream.present_work};
+          .work = stream.present_work,
+          .depth_owner = static_cast<bool>(stream.ordinary_depth_owner),
+          .depth_pause = stream.ordinary_depth_pause, .depth_misses = stream.ordinary_depth_misses};
       if (const auto* confirmed = LastConfirmedNativeOutput12(stream, sampled_ns)) windows[count - 1].confirmed = *confirmed;
       if (count == windows.size()) break;
     }
@@ -836,6 +840,16 @@ struct NativeSrSnapshot12 {
       active.back()["present_work"] = {
           {"sdk_physical", work.sdk_physical}, {"sdk_base", work.sdk_base}, {"selected", work.selected},
           {"guides", work.guides}, {"written", work.written}, {"accepted", work.accepted}};
+      const auto& audit = work.depth;
+      auto& depth = active.back()["ordinary_depth"];
+      depth = {{"attempts", audit.attempts}, {"admitted", audit.admitted}, {"active", audit.active},
+               {"armed", audit.armed}, {"confirmed", audit.confirmed}, {"owner", item.depth_owner},
+               {"pause", item.depth_pause}, {"misses", item.depth_misses}, {"last_unarmed", nullptr}};
+      if (audit.last_unarmed_sequence) {
+        depth["last_unarmed"] = {{"sequence", audit.last_unarmed_sequence}, {"epoch", audit.last_unarmed_epoch},
+                                 {"status", audit.status}, {"surfaces", audit.surfaces}, {"matched", audit.matched},
+                                 {"selected", audit.selected}, {"hooks", audit.hooks}};
+      }
       const auto& link = item.confirmed;
       const auto& observed = link.observation;
       if (link.sequence) {
@@ -1042,6 +1056,7 @@ inline Json SceneCapture(const Json& request) {
     result["dx12"]["scene_depth"] = {
         {"armed", depth12::armed.load(std::memory_order_relaxed)}, {"closed", depth12::closed.load(std::memory_order_relaxed)},
         {"registered", depth12::registered.load(std::memory_order_relaxed)}, {"reused", depth12::reused.load(std::memory_order_relaxed)},
+        {"forwarded", depth12::forwarded.load(std::memory_order_relaxed)},
         {"rejected_pending", depth12::rejected_pending.load(std::memory_order_relaxed)},
         {"rejected_content", depth12::rejected_content.load(std::memory_order_relaxed)},
         {"confirmed", depth12::confirmed.load(std::memory_order_relaxed)}, {"delivered", depth12::delivered.load(std::memory_order_relaxed)}};
