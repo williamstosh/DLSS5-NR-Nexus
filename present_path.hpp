@@ -7290,8 +7290,8 @@ inline void STDMETHODCALLTYPE HookedMixedCopyResource(ID3D12GraphicsCommandList*
   real_mixed_copy_resource(list, destination, source);
   if (!copy_scope.outermost) return;
   CallbackScope callback;
-  if (callback && !SuppressCommandStateObservation()) {
-    temporal_backend::standalone_camera_source::NativeDepthOverwrite(list, destination);
+  if (callback && !SuppressCommandStateObservation() && temporal_backend::standalone_camera_source::observer.DepthArmed()) {
+    temporal_backend::standalone_camera_source::NativeDepthCopy(list, source, destination, PresentSourceUnpredicated(list));
   }
   if (callback) GuardHook([&] {
     if (!SuppressCommandStateObservation() && HasNativeMediaRecordingReset(list)) {
@@ -7326,8 +7326,9 @@ inline void STDMETHODCALLTYPE HookedMixedCopyRegion(ID3D12GraphicsCommandList* l
       && source->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && source->SubresourceIndex == 0
       && destination->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && destination->SubresourceIndex == 0;
   CallbackScope callback;
-  if (callback && !SuppressCommandStateObservation()) {
-    temporal_backend::standalone_camera_source::NativeDepthOverwrite(list, destination->pResource);
+  if (callback && !SuppressCommandStateObservation() && temporal_backend::standalone_camera_source::observer.DepthArmed()) {
+    temporal_backend::standalone_camera_source::NativeDepthCopyRegion(
+        list, source, destination, x, y, z, box, PresentSourceUnpredicated(list));
   }
   if (callback) GuardHook([&] {
     if (x == 0 && y == 0 && z == 0 && source->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX

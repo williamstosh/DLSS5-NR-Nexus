@@ -1586,6 +1586,8 @@ void TestD12UnwrittenRangeProvenance() {
             && different_writer.cpu_byte_ranges == 0 && different_writer.scanned_windows == 0,
         "present CPU bytes from another watched D12 queue remain outside the discovery input");
 }
+#include "standalone_camera_copy_dx12_tests.hpp"
+
 }  // namespace
 
 int main() {
@@ -1619,6 +1621,7 @@ int main() {
   TestReplayedListBudgetDiagnostics();
   TestD12ExecutionAndNativeDepth();
   TestD12DepthObserver();
+  TestD12DepthColorCopy();
   TestD12FiniteBufferProvenance();
   TestD12UnwrittenRangeProvenance();
   std::cout << "Standalone camera source contracts: " << checks << " checks, " << failures << " failures\n";

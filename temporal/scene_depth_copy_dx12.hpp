@@ -1,0 +1,75 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <cstdint>
+#include <d3d12.h>
+
+#include "../third_party/mfg-unlocker/source/native/scene_feed/scene_graph.h"
+
+namespace renodx::addons::dlss5::temporal_backend::standalone_camera_source {
+
+using ColorAllocation = uint64_t (*)(ID3D12Resource*);
+
+namespace internal {
+
+// Borrow only the two live Copy arguments for descriptor and generation
+// queries. The observer keeps opaque identities, never borrowed interfaces.
+struct DepthCopyQuery {
+  uint64_t native = 0, token = 0, recording = 0, device = 0;
+  uint64_t origin = 0, destination = 0;
+  uint32_t width = 0, height = 0;
+  ColorAllocation allocation = nullptr;
+};
+
+inline bool WholeColorCopy(const D3D12_RESOURCE_DESC& from, const D3D12_RESOURCE_DESC& to,
+                           uint32_t width, uint32_t height, const D3D12_BOX* box) noexcept {
+  const auto whole = [width, height](const D3D12_RESOURCE_DESC& desc) {
+    return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Width == width && desc.Height == height
+           && desc.MipLevels == 1 && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1
+           && !(desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                             | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS));
+  };
+  return width && height && whole(from) && whole(to) && from.Format != DXGI_FORMAT_UNKNOWN && from.Format == to.Format
+         && from.SampleDesc.Quality == to.SampleDesc.Quality
+         && (!box || (!box->left && !box->top && !box->front && box->right == width && box->bottom == height && box->back == 1));
+}
+
+inline bool BaseColorRegion(const D3D12_TEXTURE_COPY_LOCATION* from, const D3D12_TEXTURE_COPY_LOCATION* to,
+                            UINT x, UINT y, UINT z) noexcept {
+  return from && to && from->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
+         && to->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
+         && !from->SubresourceIndex && !to->SubresourceIndex && !x && !y && !z;
+}
+
+// MFG Unlocker's Trace follows the last writer backwards from the displayed
+// buffer. Restrict inputs to one proven geometry group and its one full copy.
+struct DepthColorPath {
+  ::scene_feed::graph::Trace trace;
+  uint64_t target_generation = 0, origin_generation = 0, displayed = 0, displayed_generation = 0;
+
+  void Geometry(uintptr_t depth, uintptr_t color) noexcept {
+    ::scene_feed::graph::Step step;
+    step.depth = depth;
+    step.preserves = true;
+    step.Write(color);
+    step.Write(depth);
+    trace.Record(step);
+  }
+
+  void Transfer(uintptr_t from, uintptr_t to, uint64_t generation) noexcept {
+    trace.Transfer(to, from);
+    displayed = to;
+    displayed_generation = generation;
+  }
+
+  bool Matches(uintptr_t depth, uint64_t generation, uint64_t sequence) const noexcept {
+    if (!displayed || !displayed_generation || !origin_generation || trace.Size() != 2) return false;
+    const ::scene_feed::graph::Candidate candidate{.resource = depth, .key = generation, .draws = 1};
+    const auto result = trace.Resolve(displayed, &candidate, 1, {}, sequence);
+    return !result.incomplete && !result.partial && result.visited == 2 && result.leadingCount == 1
+           && result.depth.Winner() == generation;
+  }
+};
+
+}  // namespace internal
+}  // namespace renodx::addons::dlss5::temporal_backend::standalone_camera_source

@@ -461,7 +461,8 @@ inline void ArmStandaloneDepthDx12(PresentStream& stream, reshade::api::command_
       ? previous->pool : std::make_shared<scene_feed::dx12::DepthPool>();
   request->configuration = configuration_generation.load(std::memory_order_relaxed);
   if (temporal_backend::standalone_camera_source::observer.ArmDepth(
-          stream.standalone_camera_token, view, generation, std::span(buffers).first(count), request)) {
+          stream.standalone_camera_token, view, generation, std::span(buffers).first(count), request,
+          +[](ID3D12Resource* resource) -> uint64_t { return native_renderer::Texture(resource).image; })) {
     stream.standalone_depth_request = std::move(request);
 #if defined(NR_NEXUS_DEV_CONTROL)
     scene_feed::dx12::depth_diagnostics::armed.fetch_add(1, std::memory_order_relaxed);

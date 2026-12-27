@@ -103,6 +103,8 @@ inline void Run(d3d12_test::Gpu& gpu) {
     if (wrong_queue) reset();
   }
 
+  const bool had_copy_hooks = runtime::mixed_copy_hooks_installed;
+  const bool had_source_hooks = runtime::present_source_hooks::Barriers::hook.target != nullptr;
   Check(runtime::InstallMixedPresentCopyHooks(producer.Get()) && runtime::RendererWritesCovered(producer.Get()),
         "depth snapshots require the native copy, clear and render pass observers");
   const auto source = camera::internal::NativeQueueIdentity(gpu.queue.Get());
@@ -121,8 +123,34 @@ inline void Run(d3d12_test::Gpu& gpu) {
   ComPtr<ID3D12Resource> flat_depth, flat_samples;
   ComPtr<ID3D12CommandAllocator> flat_allocator;
   ComPtr<ID3D12GraphicsCommandList> flat_reader;
-  enum class Case { REVOKED, TRAILING, SDK, FLAT, SCENE, ROTATE };
+  ComPtr<ID3D12Resource> offscreen;
+  const auto identify = +[](ID3D12Resource* target) -> uint64_t { return runtime::native_renderer::Texture(target).image; };
+  enum class Case { REVOKED, TRAILING, SDK, FLAT, SCENE, ROTATE, COPY, REGION, PARTIAL, OVERWRITE };
+  const auto forward_color = [&](Case test) {
+    auto* list = producer.Get();
+    Check(runtime::PresentSourceUnpredicated(list), "native Reset establishes unpredicated color writes");
+    runtime::Transition(list, offscreen.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    runtime::Transition(list, color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    // Only the actual forwarded command can link the geometry target to the displayed buffer.
+    if (test == Case::REGION || test == Case::PARTIAL) {
+      const D3D12_TEXTURE_COPY_LOCATION from{.pResource = offscreen.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+      const D3D12_TEXTURE_COPY_LOCATION to{.pResource = color.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+      const D3D12_BOX box{0, 0, 0, test == Case::PARTIAL ? 7u : 8u, 8, 1};
+      list->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+    } else {
+      list->CopyResource(color.Get(), offscreen.Get());
+    }
+    if (test == Case::OVERWRITE) {
+      runtime::Transition(list, wrong_color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      list->CopyResource(color.Get(), wrong_color.Get());
+      runtime::Transition(list, wrong_color.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    }
+    runtime::Transition(list, offscreen.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    runtime::Transition(list, color.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+  };
   const auto observe = [&](Case test, const std::weak_ptr<queue::GuideReadPacket>* retiring = nullptr) -> scene::FrameDepth {
+    const bool broken = test == Case::PARTIAL || test == Case::OVERWRITE;
+    const bool transfer = test == Case::COPY || test == Case::REGION || broken;
     auto& observer = camera::observer;
     std::shared_ptr<runtime::StandaloneCameraQueueOrder> empty;
     Check(!observer.Enabled() && !observer.DepthArmed()
@@ -157,7 +185,7 @@ inline void Run(d3d12_test::Gpu& gpu) {
     request->frontend = frontend;
     request->pool = pool;
     request->configuration = configuration;
-    Check(previous && observer.ArmDepth(token, *previous, generation, std::array{displayed}, request),
+    Check(previous && observer.ArmDepth(token, *previous, generation, std::array{displayed}, request, transfer ? identify : nullptr),
           "only the previous submitted unique view can arm the current request");
     const auto list = reinterpret_cast<uintptr_t>(producer.Get());
     observer.AddList(list, list, source.device, camera::internal::ListKind::D12_DIRECT);
@@ -167,7 +195,10 @@ inline void Run(d3d12_test::Gpu& gpu) {
     camera::NativeDepthClear(producer.Get(), dsv, D3D12_CLEAR_FLAG_DEPTH, 0.f, 0);
     observer.DepthPipeline(list, true);
     observer.DepthScissor(list, 8, 8);
-    observer.DepthTargets(list, resource, dsv.ptr, displayed, 8, 8);
+    const auto geometry = transfer ? reinterpret_cast<uintptr_t>(offscreen.Get()) : displayed;
+    const auto allocation = observer.OffscreenAllocation(list, geometry);
+    Check(transfer ? allocation == identify : !allocation, "only an offscreen geometry target needs an allocation identity");
+    observer.DepthTargets(list, resource, dsv.ptr, geometry, 8, 8, allocation ? allocation(offscreen.Get()) : 0);
     draw(list);
     camera::NativeDepthDraw(producer.Get(), 3, 1, true);
     {
@@ -179,6 +210,7 @@ inline void Run(d3d12_test::Gpu& gpu) {
       producer->ResourceBarrier(1, &barrier);
     }
     camera::NativeDepthBarriers(producer.Get(), 1, &barrier);
+    if (transfer) forward_color(test);
     if (test == Case::SDK) {
       runtime::PresentStream stream;
       stream.temporal_frontend = frontend->frontend;
@@ -203,11 +235,20 @@ inline void Run(d3d12_test::Gpu& gpu) {
     {
       const std::lock_guard lock(tracker::tracker_mutex);
       const auto submitted = tracker::tracked_lists.find(identity);
-      Check(submitted != tracker::tracked_lists.end() && submitted->second.generations.contains(recording),
-            "the observed native Close registers a tracked scene depth recording");
-      const auto& tracked = submitted->second.generations.at(recording);
-      packet = tracked.GuideRead();
-      status = tracked.status;
+      if (submitted != tracker::tracked_lists.end() && submitted->second.generations.contains(recording)) {
+        const auto& tracked = submitted->second.generations.at(recording);
+        packet = tracked.GuideRead();
+        status = tracked.status;
+      }
+    }
+    if (broken) {
+      Check(!packet, "a partial or overwritten color copy cannot register a depth reader at Close");
+      gpu.queue->ExecuteCommandLists(1, batch);
+      target.frame.sequence = frame.source_sequence;
+      const auto current = observer.SealFrame(token, target);
+      Check(current && !request->Confirm(*current, generation, color.Get(), frame, configuration).read,
+            "the current camera survives a broken copy without authorizing depth delivery");
+      return {};
     }
     Check(status && packet && packet->depth && !packet->forwarded_with_receipt.load()
           && (test == Case::SDK ? packet == sdk.dx12_guide_read : packet->scene_depth && packet->capture_serial == token),
@@ -226,7 +267,7 @@ inline void Run(d3d12_test::Gpu& gpu) {
     }
     if (test == Case::REVOKED) observer.InvalidateDepthRecording(list);
     gpu.queue->ExecuteCommandLists(test == Case::TRAILING ? 2 : 1, batch);
-    const bool copied = test == Case::SCENE || test == Case::FLAT || test == Case::ROTATE;
+    const bool copied = test == Case::SCENE || test == Case::FLAT || test == Case::ROTATE || transfer;
     Check(packet->forwarded_with_receipt.load() == (copied || test == Case::SDK),
           "Execute revalidates the recording and batch tail, preserving SDK priority");
     target.frame.sequence = frame.source_sequence;
@@ -260,6 +301,7 @@ inline void Run(d3d12_test::Gpu& gpu) {
     auto confirmed = request->Confirm(*current, generation, color.Get(), frame, configuration);
     Check(confirmed.read.packet == packet && confirmed.source.reversed && confirmed.source.state == state
           && confirmed.source.producer == list && confirmed.source.surface.depth_resource == resource
+          && confirmed.source.copied_generation == (transfer ? identify(color.Get()) : 0)
           && confirmed.source.frame == current->frame, "confirm the current frame's real depth receipt and convention");
     return confirmed;
   };
@@ -455,6 +497,56 @@ inline void Run(d3d12_test::Gpu& gpu) {
   tracker::PruneCompletedGenerations();
   for (const auto& lease : recent) Check(lease.expired(), "all rotated producer leases retire");
   std::cout << "PASS WARP+MOCK D3D12 scene depth observer, DIRECT receipt, flat depth rejection, frame binding, GuideSubmission read, SDK priority, revocation, replay isolation and bounded reuse\n";
+  Check(SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &color_desc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&offscreen)))
+        && runtime::InstallPresentSourceHooks(producer.Get()) && runtime::RendererWritesCovered(producer.Get()),
+        "offscreen color and native source observation for the copy cases");
+  const auto pixels = gpu.CreateTextureTransfer(color.Get());
+  gpu.Write(offscreen.Get(), 0x55);
+  gpu.Write(wrong_color.Get(), 0xaa);
+  for (const auto test : {Case::COPY, Case::PARTIAL, Case::OVERWRITE, Case::REGION}) {
+    gpu.Write(color.Get(), 0);
+    gpu.Submit(Submission::NATIVE_HOOK);
+    ++frame.application_attempt;
+    ++frame.source_sequence;
+    auto result = observe(test);
+    const bool accepted = test == Case::COPY || test == Case::REGION;
+    auto* resolved = result.Resolve(gpu.queue.Get(), color.Get(), configuration, frame);
+    Check((resolved != nullptr) == accepted && !camera::observer.Enabled() && !camera::observer.DepthArmed()
+          && !runtime::standalone_camera_queue_order.load(), "release the camera and resolve only an intact copy");
+    if (accepted) {
+      gpu.Transition(resolved, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(resolved, copied);
+      gpu.Transition(resolved, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    gpu.Transition(depth.Get(), state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    gpu.Transition(color.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu.RecordTextureReadback(color.Get(), pixels);
+    gpu.Transition(color.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    gpu.Submit(Submission::NATIVE_HOOK);
+    if (accepted) check_pixels(copied, .25f);
+    const auto bytes = gpu.ReadTexture(pixels);
+    Check(bytes.size() == 8 * 8 * 4, "forwarded color extent");
+    for (size_t i = 0; i < bytes.size(); ++i) {
+      const bool untouched = test == Case::PARTIAL && (i / 4) % 8 == 7;
+      Check(bytes[i] == (untouched ? 0 : test == Case::OVERWRITE ? 0xaa : 0x55),
+            "rejecting depth must preserve the actual forwarded color writes");
+    }
+    const std::weak_ptr<queue::GuideReadPacket> lease = result.read.packet;
+    result = {};
+    Check(lease.expired() != accepted, "only successful recordings own a replayable depth packet");
+    reset();
+    Check(SUCCEEDED(producer->Close()) && lease.expired(), "the recording retires after Reset and completion");
+  }
+  if (!had_copy_hooks && !had_source_hooks) {
+    runtime::UnhookMixedPresentCopyHooks();
+    Check(!runtime::RendererWritesCovered(producer.Get()), "detach the fixture's copy hooks");
+  } else if (!had_source_hooks) {
+    runtime::UnhookPresentSourceHooks();
+  }
+  Check(had_source_hooks || !runtime::PresentSourceUnpredicated(producer.Get()),
+        "uninstalling native source hooks invalidates old predication evidence");
+  std::cout << "PASS WARP+MOCK D3D12 scene depth whole color copies, partial and overwrite rejection, recording retirement\n";
 }
 
 }  // namespace scene_depth_dx12_cases

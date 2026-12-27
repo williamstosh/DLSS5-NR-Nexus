@@ -20,6 +20,7 @@
 #include <variant>
 #include <vector>
 
+#include "scene_depth_copy_dx12.hpp"
 #include "standalone_camera_geometry.hpp"
 
 #include <d3d12.h>
@@ -84,6 +85,12 @@ struct DepthSource {
   uint32_t width = 0, height = 0;
   bool reversed = false;
   std::weak_ptr<scene_feed::dx12::DepthRequest> request;
+  uint64_t copied_generation = 0;
+  ColorAllocation allocation = nullptr;
+
+  bool MatchesColor(ID3D12Resource* current) const {
+    return !copied_generation || (current && allocation && allocation(current) == copied_generation);
+  }
 };
 
 struct FrameTarget {
@@ -424,20 +431,26 @@ struct DepthRecording {
   std::optional<bool> pipeline, clear;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
   bool full_scissor = false, drawn = false, invalid = false;
+  DepthColorPath copy;
 
   void Overwrite(uint64_t destination) {
     // An unresolvable native RTV clear can replace the selected color. Before
     // the first proven draw there is no color provenance for it to invalidate.
-    if (destination == resource || (drawn && (!destination || destination == color))) invalid = true;
+    if (destination == resource || (drawn && (!destination || destination == color || destination == copy.displayed))) invalid = true;
   }
+
+  uint64_t Output() const { return copy.displayed ? copy.displayed : color; }
 };
 
 struct DepthWindow {
   DepthSource source;
   // The output registry also records a canonical identity for proxied buffers.
   std::array<uintptr_t, 2 * DXGI_MAX_SWAP_CHAIN_BUFFERS> buffers{};
-  uint64_t color = 0;
+  uint64_t color = 0, geometry = 0;
+  ColorAllocation allocation = nullptr;
   bool submitted = false, invalid = false;
+
+  bool HasBuffer(uint64_t id) const { return id && std::ranges::find(buffers, id) != buffers.end(); }
 };
 
 struct List {
@@ -583,7 +596,7 @@ class Observer {
   bool DepthArmed() const noexcept { return depth_queue_.load(std::memory_order_acquire) != 0; }
 
   bool ArmDepth(uint64_t token, const FrameView& previous, uint64_t generation, std::span<const uintptr_t> buffers,
-                std::weak_ptr<scene_feed::dx12::DepthRequest> request = {}) {
+                std::weak_ptr<scene_feed::dx12::DepthRequest> request = {}, ColorAllocation allocation = nullptr) {
     const auto& surface = previous.surface;
     const auto& viewport = surface.viewport;
     if (token == 0 || generation == 0 || previous.frame.sequence == UINT64_MAX
@@ -599,6 +612,7 @@ class Observer {
     auto& window = found->second.depth;
     if (buffers.empty() || buffers.size() > window.buffers.size()) return false;
     std::ranges::copy(buffers, window.buffers.begin());
+    window.allocation = allocation;
     window.source = {.source = previous.source,
                      .frame = {.epoch = previous.frame.epoch, .sequence = previous.frame.sequence + 1},
                      .token = token, .generation = generation, .surface = surface,
@@ -631,6 +645,7 @@ class Observer {
       if (identity == proof.producer) {
         const auto& record = state->second;
         if (record.generation != proof.recording || record.depth.token != token || record.depth.invalid
+            || record.depth.Output() != window.color || record.depth.copy.displayed_generation != proof.copied_generation
             || record.depth.state != proof.state || !record.depth.drawn || record.depth.pending_clear) return false;
       }
     }
@@ -647,6 +662,7 @@ class Observer {
            && proof.source == actual.source && actual.source == current.source && actual.token == proof.token
            && actual.producer == proof.producer && actual.recording == proof.recording
            && actual.generation == generation && generation == proof.generation
+           && proof.copied_generation == actual.copied_generation && proof.allocation == actual.allocation
            && actual.frame == proof.frame && proof.frame == current.frame
            && actual.surface == proof.surface && proof.surface == current.surface
            && actual.surface.depth_owner == proof.surface.depth_owner && proof.surface.depth_owner == current.surface.depth_owner
@@ -961,13 +977,23 @@ class Observer {
     }
   }
 
-  void DepthTargets(uint64_t list, uint64_t resource, uint64_t view, uint64_t color, uint32_t width, uint32_t height) {
+  ColorAllocation OffscreenAllocation(uint64_t list, uint64_t color) {
+    const std::shared_lock lock(mutex_);
+    auto* state = DepthList(list);
+    if (!state || state->depth.invalid) return nullptr;
+    const auto& window = *ActiveDepth(state->source.device);
+    return window.invalid || window.HasBuffer(color) ? nullptr : window.allocation;
+  }
+
+  void DepthTargets(uint64_t list, uint64_t resource, uint64_t view, uint64_t color, uint32_t width, uint32_t height,
+                    uint64_t allocation = 0) {
     const internal::ObservationLock lock(mutex_);
     auto* state = DepthList(list);
     if (!state) return;
     const auto& target = ActiveDepth(state->source.device)->source;
     auto& depth = state->depth;
     depth.target = color;
+    depth.copy.target_generation = allocation;
     if (resource == target.surface.depth_resource
         && (view != target.surface.depth_view || width != target.width || height != target.height)) depth.invalid = true;
   }
@@ -1016,6 +1042,42 @@ class Observer {
     if (auto* state = NativeDepthList(native)) state->depth.Overwrite(destination);
   }
 
+  // Every forwarded copy is a write. Only a write from the proven offscreen
+  // color to this output merits the additional native descriptor queries.
+  std::optional<internal::DepthCopyQuery> BeginDepthCopy(uint64_t native, uint64_t origin, uint64_t destination) {
+    const internal::ObservationLock lock(mutex_);
+    auto* state = NativeDepthList(native);
+    if (!state) return {};
+    auto& depth = state->depth;
+    depth.Overwrite(destination);
+    if (depth.invalid || !depth.drawn || !depth.copy.origin_generation || origin != depth.color) return {};
+    auto& window = *ActiveDepth(state->source.device);
+    if (window.invalid || !window.allocation || !window.HasBuffer(destination) || window.HasBuffer(origin)) return {};
+    if (depth.copy.displayed) {
+      depth.invalid = true;
+      return {};
+    }
+    return internal::DepthCopyQuery{.native = native, .token = depth.token, .recording = state->generation,
+                                    .device = state->source.device, .origin = origin, .destination = destination,
+                                    .width = window.source.width, .height = window.source.height, .allocation = window.allocation};
+  }
+
+  void FinishDepthCopy(const internal::DepthCopyQuery& query, uint64_t origin_generation, uint64_t destination_generation) {
+    const internal::ObservationLock lock(mutex_);
+    auto* state = NativeDepthList(query.native);
+    if (!state || state->generation != query.recording || state->depth.token != query.token) return;
+    auto& depth = state->depth;
+    const auto& window = *ActiveDepth(state->source.device);
+    if (depth.invalid || window.invalid || !depth.drawn || depth.color != query.origin
+        || depth.copy.displayed || !window.HasBuffer(query.destination)
+        || !origin_generation || origin_generation != depth.copy.origin_generation
+        || !destination_generation || destination_generation == origin_generation) {
+      depth.invalid = true;
+      return;
+    }
+    depth.copy.Transfer(query.origin, query.destination, destination_generation);
+  }
+
   void DepthDraw(uint64_t native, bool unpredicated) {
     const internal::ObservationLock lock(mutex_);
     auto* state = NativeDepthList(native);
@@ -1024,15 +1086,20 @@ class Observer {
     depth.unrelated_clear = 0;
     const auto& target = ActiveDepth(state->source.device)->source;
     if (state->surface.depth_resource != target.surface.depth_resource) {
-      if (depth.drawn && (depth.target == 0 || depth.target == depth.color)) depth.invalid = true;
+      if (depth.drawn) depth.Overwrite(depth.target);
       return;
     }
     if (!unpredicated || !depth.clear || depth.clear != depth.pipeline || !depth.full_scissor
+        || depth.copy.displayed || (depth.drawn && depth.copy.target_generation != depth.copy.origin_generation)
         || !depth.target || (depth.drawn && depth.target != depth.color)
         || state->surface != target.surface || state->surface.depth_owner != target.surface.depth_owner
         || depth.state != D3D12_RESOURCE_STATE_COMMON) {
       depth.invalid = true;
       return;
+    }
+    if (!depth.drawn && depth.copy.target_generation) {
+      depth.copy.origin_generation = depth.copy.target_generation;
+      depth.copy.Geometry(depth.resource, depth.target);
     }
     depth.color = depth.target;
     depth.drawn = true;
@@ -1086,12 +1153,16 @@ class Observer {
     const auto& depth = state->depth;
     if (depth.invalid || !depth.drawn || depth.pending_clear || depth.state == D3D12_RESOURCE_STATE_COMMON) return {};
     auto& window = *ActiveDepth(state->source.device);
-    if (window.invalid || !depth.color || std::ranges::find(window.buffers, depth.color) == window.buffers.end()) return {};
+    if (window.invalid || !window.HasBuffer(depth.Output())) return {};
+    if (depth.copy.displayed && !depth.copy.Matches(depth.resource, window.source.generation, window.source.frame.sequence)) return {};
     if (window.source.recording != 0) {
       window.invalid = true;
       return {};
     }
-    window.color = depth.color;
+    window.geometry = depth.color;
+    window.color = depth.Output();
+    window.source.copied_generation = depth.copy.displayed_generation;
+    if (depth.copy.displayed) window.source.allocation = window.allocation;
     window.source.producer = native;
     window.source.recording = state->generation;
     window.source.state = depth.state;
@@ -1623,7 +1694,9 @@ class Observer {
       if (list.source.device != device) continue;
       // A recycled RTV pointer must not bridge a draw to an unrelated present.
       if (member == &Surface::depth_resource && identity && list.depth.token
-          && (list.depth.target == identity || list.depth.color == identity)) list.depth.invalid = true;
+          && (list.depth.target == identity || list.depth.color == identity || list.depth.copy.displayed == identity)) {
+        list.depth.invalid = true;
+      }
       if (list.surface.*member == identity) {
         list.surface.depth_view = 0;
         list.surface.depth_resource = 0;
@@ -1644,7 +1717,8 @@ class Observer {
     for (auto& [native_queue, queue] : queues_) {
       if (queue.source.device != device) continue;
       if (queue.depth.source.token && (queue.depth.source.surface.*member == identity
-                                     || (member == &Surface::depth_resource && queue.depth.color == identity))) queue.depth.invalid = true;
+                                     || (member == &Surface::depth_resource
+                                         && (queue.depth.geometry == identity || queue.depth.HasBuffer(identity))))) queue.depth.invalid = true;
       for (auto& summary : queue.surfaces) {
         if (!matches(summary.surface, summary.depth_views)) continue;
         // Only destroyed members can indicate reuse in a different domain.

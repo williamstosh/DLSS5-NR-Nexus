@@ -399,6 +399,7 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
     if (watched && observer.DepthArmed()) {
       const auto color = (count == 1 && colors && colors->handle ? device->get_resource_from_view(*colors).handle : 0);
       uint32_t width = 0, height = 0;
+      uint64_t allocation = 0;
       if (resource == watched && color && resource != color) {
         const auto dsv = device->get_resource_view_desc(depth);
         const auto rtv = device->get_resource_view_desc(*colors);
@@ -407,9 +408,12 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
             && rtv.type == api::resource_view_type::texture_2d && WholeDepthTarget(desc, reinterpret_cast<ID3D12Resource*>(color)->GetDesc())) {
           width = static_cast<uint32_t>(desc.Width);
           height = desc.Height;
+          if (auto identify = observer.OffscreenAllocation(id, color)) {
+            allocation = identify(reinterpret_cast<ID3D12Resource*>(color));
+          }
         }
       }
-      observer.DepthTargets(id, resource, depth.handle, color, width, height);
+      observer.DepthTargets(id, resource, depth.handle, color, width, height, allocation);
     }
     if (cached && cached->depth_resource == resource) return;
     auto* dsv = (device->get_api() == api::device_api::d3d11 ? reinterpret_cast<ID3D11DepthStencilView*>(depth.handle) : nullptr);
@@ -601,6 +605,37 @@ inline void InvalidateDepthRecording(ID3D12GraphicsCommandList* list) noexcept {
 inline void NativeDepthOverwrite(ID3D12GraphicsCommandList* list, ID3D12Resource* destination) noexcept {
   if (!observer.DepthArmed()) return;
   internal::Observe([&] { observer.NativeDepthOverwrite(reinterpret_cast<uintptr_t>(list), reinterpret_cast<uintptr_t>(destination)); });
+}
+
+// Only the post-forward native hook publishes a transfer. ReShade's earlier,
+// cancellable copy events remain useful for rejecting unrelated overwrites.
+inline void NativeDepthCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* source, ID3D12Resource* destination,
+                            bool unpredicated, const D3D12_BOX* box = nullptr) noexcept {
+  if (!observer.DepthArmed()) return;
+  if (!unpredicated || !source || !destination || source == destination) return NativeDepthOverwrite(list, destination);
+  internal::Observe([&] {
+    const auto query = observer.BeginDepthCopy(reinterpret_cast<uintptr_t>(list), reinterpret_cast<uintptr_t>(source),
+                                               reinterpret_cast<uintptr_t>(destination));
+    if (!query) return;
+    const auto from = source->GetDesc();
+    if (!internal::WholeColorCopy(from, destination->GetDesc(), query->width, query->height, box)) return;
+    Microsoft::WRL::ComPtr<ID3D12Device> device, output_device;
+    D3D12_FEATURE_DATA_FORMAT_INFO format{.Format = from.Format};
+    if (FAILED(source->GetDevice(IID_PPV_ARGS(&device))) || reinterpret_cast<uintptr_t>(device.Get()) != query->device
+        || FAILED(destination->GetDevice(IID_PPV_ARGS(&output_device))) || output_device.Get() != device.Get()
+        || FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &format, sizeof(format))) || format.PlaneCount != 1) return;
+    observer.FinishDepthCopy(*query, query->allocation(source), query->allocation(destination));
+  });
+}
+
+inline void NativeDepthCopyRegion(ID3D12GraphicsCommandList* list, const D3D12_TEXTURE_COPY_LOCATION* source,
+                                  const D3D12_TEXTURE_COPY_LOCATION* destination, UINT x, UINT y, UINT z,
+                                  const D3D12_BOX* box, bool unpredicated) noexcept {
+  if (!observer.DepthArmed()) return;
+  if (!internal::BaseColorRegion(source, destination, x, y, z)) {
+    return NativeDepthOverwrite(list, destination ? destination->pResource : nullptr);
+  }
+  NativeDepthCopy(list, source->pResource, destination->pResource, unpredicated, box);
 }
 
 inline void NativeDepthBarriers(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers) noexcept {

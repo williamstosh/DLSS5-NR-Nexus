@@ -436,7 +436,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 | 字段 | 如何判断 |
 | --- | --- |
 | `requested`、`outputs[].demand` | `NRHookPoint` 和 `NRPass2Stage` 到 `NRPass4Stage` 保留请求的执行位置。`NRPresentGuides` 是 NR 共用的旧存储键。按输出查看本帧各消费者的需求，`nr` 表示参与，`nr_data` 表示需要场景数据，`nr_policy` 区分 auto、required 和 neutral。 |
-| `dx12.scene_depth` | 进程内的 DX12 直接绘制深度计数。`armed` 记录武装下一帧，`closed` 记录符合条件的游戏命令列表，`registered` 是读回登记量，其中 `reused` 复用了已退役的快照资源。`rejected_pending` 指读取时尚未完成，`rejected_content` 指采样未证实真实场景内容。`confirmed` 已核对当帧视角、资源与内容，`delivered` 已交给共享引导。具体 NR／FG 消费仍看 `outputs` 的同帧回执。 |
+| `dx12.scene_depth` | 进程内的 DX12 场景深度计数，覆盖直接绘制和同一 Direct 命令列表内经一次整图复制送达的颜色。`armed` 记录武装下一帧，`closed` 记录符合条件的游戏命令列表，`registered` 是读回登记量，其中 `reused` 复用了已退役的快照资源。`rejected_pending` 指读取时尚未完成，`rejected_content` 指采样未证实真实场景内容。`confirmed` 已核对当帧视角、资源与内容，`delivered` 已交给共享引导。具体 NR／FG 消费仍看 `outputs` 的同帧回执。 |
 | `nr_stages` | 分别比较进程内 Render（Before SR）、Upscaled（After SR）、Present 的 `accepted` 增量和末次 `sequence`、`observed_ns`。`guides_accepted` 有效时 `motion` 与 `depth` 是该次 D3D NR 模型调用接受的输入。无回执、特征已释放或运行时忙（`nr_stages=null`）时不推断当前来源。该记录不归属某条交换链，GPU 完成、输出消费和实际送显另查对应凭据。 |
 | `dx11.engine`、`dx11.graph` | 分别记录引擎证据与显示链候选。引擎有竞争或模块不完整时，单靠布局无法接管。已有有效输入时图可不活动。 |
 | `dx11.graph.probes`、`matches`、`confirmed` | 依次累计检测到时域候选的次数、通过相邻帧验证的次数和最终显示链确认的帧数。`commands` 累计观察窗口内的间接绘制（`draw`、`draw_indexed`）、间接计算（`dispatch`）、二级命令列表（`secondary`）及剩余未知类型。 |

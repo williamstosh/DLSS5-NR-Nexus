@@ -113,7 +113,7 @@
       "state": "ready",
       "intent": ["NRSceneMotionPolicy", "NRTemporalGuideEstimation"],
       "commands": [],
-      "producer": "The application frame identifies the output, generation and sequence. DX11 also recognizes matching UE4 dispatches. DX12 can take a private snapshot of a depth target associated with the displayed frame. Native and reconstructed motion carry distinct provenance.",
+      "producer": "The application frame identifies the output, generation and sequence. DX11 also recognizes matching UE4 dispatches. DX12 can take a private snapshot of a depth target associated with the displayed frame directly or through one validated full color copy. Native and reconstructed motion carry distinct provenance.",
       "consumer": "NR, SR and guide-dependent FG select fields per consumer on DXGI and Vulkan. The detailed monitor reads their receipts.",
       "success": "A current native pair can avoid estimation. Forced flow preserves available depth and can coexist with Required NR on native motion. Only a verified native pair qualifies for recommendations.",
       "refusal": "Stale, repeated, generated and unrelated media inputs cannot prove a current native pair. Reconstructed motion cannot satisfy Required NR.",
@@ -144,6 +144,8 @@
         ["temporal/scene_depth_dx12.hpp", "::scene_feed::snapshot::Record(packet->reader.Get(), packet->depth_clone.Get(), packet->depth.Get(), state);"],
         ["temporal/scene_depth_dx12.hpp", "if (!DepthSamples(desc).Record(device, *packet) || FAILED(packet->reader->Close())) return false;"],
         ["temporal/scene_depth_dx12.hpp", "if (!slot.lease.expired()) continue;"],
+        ["temporal/scene_depth_copy_dx12.hpp", "const auto result = trace.Resolve(displayed, &candidate, 1, {}, sequence);"],
+        ["present_path.hpp", "temporal_backend::standalone_camera_source::NativeDepthCopy(list, source, destination, PresentSourceUnpredicated(list));"],
         ["temporal_window.hpp", "stream.standalone_submission.ReleaseCompletedSceneDepth();"],
         ["temporal_client.hpp", "slot.scene_depth_input = frame.native_depth == confirmed_scene_depth.get() ? confirmed_scene_depth : nullptr;"],
         ["temporal/scene_depth_dx12.hpp", "if (receipt.state != submission::SubmissionProofState::kComplete) return false;"],
@@ -164,11 +166,12 @@
         {
           "suite": "fg-native", "name": "present-guide-models", "log": "present-guide-models", "existingTrace": true,
           "receipt": "^PASS present-guide-models evidence=WARP\\+MOCK real_neutral=warm slots=3 model_recording=actual_warp real_Service_submission=actual_warp original_provider=mock$",
-          "scenarios": ["direct", "split", "scene-depth-dx12", "scene-depth-nr"],
+          "scenarios": ["direct", "split", "scene-depth-dx12", "scene-depth-copy", "scene-depth-nr"],
           "expect": {
             "direct": "^PASS DX12 direct NR depth capture, predication and exact producer retirement$",
             "split": "^PASS DX12 NR forced flow with native FG motion and shared game depth$",
             "scene-depth-dx12": "^PASS WARP\\+MOCK D3D12 scene depth observer, DIRECT receipt, flat depth rejection, frame binding, GuideSubmission read, SDK priority, revocation, replay isolation and bounded reuse$",
+            "scene-depth-copy": "^PASS WARP\\+MOCK D3D12 scene depth whole color copies, partial and overwrite rejection, recording retirement$",
             "scene-depth-nr": "^PASS DX12 Present NR and XeFG shared scene depth, stale, Required and neutral bindings$"
           }
         }

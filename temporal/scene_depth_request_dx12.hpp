@@ -28,7 +28,8 @@ struct FrameDepth {
         || !current.complete_scene || read.packet->frontend != frame.frontend
         || read.packet->buffer_generation != frame.buffer_generation
         || source.frame.epoch != frame.source_epoch || source.frame.sequence != frame.source_sequence
-        || reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color)) != current.application_color) return nullptr;
+        || reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color)) != current.application_color
+        || !source.MatchesColor(color)) return nullptr;
     const auto desc = color->GetDesc();
     if (desc.Width != source.width || desc.Height != source.height || desc.DepthOrArraySize != 1
         || desc.SampleDesc.Count != 1) return nullptr;
