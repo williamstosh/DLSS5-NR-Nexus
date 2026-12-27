@@ -129,9 +129,9 @@ try {
         $null = Read-FrayxelBuildIdentity $taskRoot (Join-Path $taskFrayxelDir 'frayxel_d3d12.dll') $taskFrayxelReceipt
         # Both ordinary and DEV builds ship the same standalone performance worker.
         # Its SDK inputs are already prepared by setup-temporal; deploy only the
-        # two shared private runtimes and leave the research DA2 graph behind.
+        # two shared private inference runtimes.
         $taskTemporalLock = Get-Content -LiteralPath (Join-Path $taskRoot 'host/temporal-lock.json') -Raw | ConvertFrom-Json
-        foreach ($taskRuntime in @($taskTemporalLock.depth.runtime_files | Where-Object package -clike '*.dll')) {
+        foreach ($taskRuntime in @($taskTemporalLock.inference_runtime.runtime_files)) {
             $taskRuntimeSource = Join-Path $taskRoot ".local/temporal/$($taskRuntime.source)"
             if (-not (Test-Path -LiteralPath $taskRuntimeSource -PathType Leaf) -or (Get-FileHash -LiteralPath $taskRuntimeSource).Hash -ine $taskRuntime.sha256) {
                 throw "Missing or changed VFG Performance runtime: $($taskRuntime.source). Run setup-temporal.ps1."

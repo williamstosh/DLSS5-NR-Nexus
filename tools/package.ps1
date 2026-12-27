@@ -116,7 +116,7 @@ $taskFiles[$taskCompanionName] = [IO.File]::ReadAllBytes($taskCompanion)
 if ($taskFiles[$taskCompanionName].Length -lt 64 -or [BitConverter]::ToUInt16($taskFiles[$taskCompanionName], 0) -ne 0x5a4d) {
     throw 'Temporal companion is not a PE DLL.'
 }
-$taskTemporalRuntimes = @($taskTemporalLock.redistributables) + @($taskTemporalLock.depth.runtime_files | Where-Object package -clike '*.dll')
+$taskTemporalRuntimes = @($taskTemporalLock.redistributables) + @($taskTemporalLock.inference_runtime.runtime_files)
 foreach ($taskTemporalInput in $taskTemporalRuntimes) {
     if ($taskTemporalInput.package -cnotmatch '^NR-Nexus/[a-zA-Z0-9_.-]+\.dll$') {
         throw "Invalid private runtime destination: $($taskTemporalInput.package)"

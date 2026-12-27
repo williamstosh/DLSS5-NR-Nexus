@@ -54,7 +54,7 @@ try {
         $lock = Get-Content -LiteralPath (Join-Path $root 'host/temporal-lock.json') -Raw | ConvertFrom-Json
         $vfg = Get-Content -LiteralPath (Join-Path $root 'host/nvidia-vfg-lock.json') -Raw | ConvertFrom-Json
         $fixture = Join-Path $directory 'runtime'
-        $rows = @($lock.depth.runtime_files | Where-Object package -clike '*.dll')
+        $rows = @($lock.inference_runtime.runtime_files)
         $inputs = foreach ($row in $rows) {
             $relative = $row.package.Substring('NR-Nexus/'.Length)
             $source = Join-Path $runtime $relative

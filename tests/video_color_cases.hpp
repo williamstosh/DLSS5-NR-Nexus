@@ -311,12 +311,12 @@ inline void CheckDelivery(d3d12_test::Gpu* gpu) {
   pair.previous.source.sequence = 2;
   pair.current.source.sequence = 3;
   auto& delivery = stream.standalone_guides;
-  delivery.standalone_estimate_requested = true;
-  delivery.standalone_estimate.motion = motion.Get();
-  delivery.standalone_estimate.depth = depth.Get();
-  delivery.standalone_estimate.reference_sequence = 2;
-  delivery.guides.source_generation = 5;
-  delivery.guides.source_sequence = 3;
+  delivery.context = std::make_shared<backend::client::Dx12Context>(
+      gpu->device.Get(), 8, 4, DXGI_FORMAT_R8G8B8A8_UNORM, backend::Shader{});
+  delivery.guides = {.motion = motion.Get(), .depth = depth.Get(), .source_generation = 5, .source_sequence = 3,
+                     .width = 8, .height = 4, .motion_ready = true, .depth_ready = true};
+  delivery.depth_policy = backend::DepthPolicy::FIXED_PLANE;
+  delivery.motion_source = backend::MotionSourceDx12::AMD_ESTIMATED;
   delivery.fence = gpu->fence;
   delivery.value = gpu->serial;
   for (const UINT width : {8u, 6u}) {

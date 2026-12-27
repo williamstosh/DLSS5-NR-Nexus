@@ -792,19 +792,8 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
   const bool estimated_visibility = (guide_mask & 1u) != 0 && guides.confidence != VK_NULL_HANDLE
                                     && guides.confidence_view != VK_NULL_HANDLE;
   const auto mask_depth = (depth_source == DepthSource::NATIVE ? PresentGuideEvidence::Depth::NATIVE
-      : depth_source == DepthSource::CURRENT_MODEL || depth_source == DepthSource::INTERMITTENT
-          ? PresentGuideEvidence::Depth::ESTIMATED
-          : PresentGuideEvidence::Depth::UNAVAILABLE);
+      : PresentGuideEvidence::Depth::UNAVAILABLE);
   ControlMaskDepthFrame mask_depth_frame;
-  if (mask_depth == PresentGuideEvidence::Depth::ESTIMATED
-      && source.visible.offset.x >= 0 && source.visible.offset.y >= 0) {
-    mask_depth_frame = {
-        .generation = source.source_epoch, .sequence = source.source_sequence,
-        .view = ControlMaskDepthView({static_cast<uint32_t>(source.visible.offset.x),
-            static_cast<uint32_t>(source.visible.offset.y), source.visible.extent.width, source.visible.extent.height},
-            source.extent.width, source.extent.height, guides.extent.width, guides.extent.height),
-        .reset = reset};
-  }
   bool evaluated_model = false;
   std::shared_ptr<look::ColorDelivery> look_delivery;
   auto look_source = window->timeline.pair.current;
@@ -1445,7 +1434,6 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
                    .record_motion_source = module.record_motion_source, .stage_nvof_tuned = module.stage_nvof_tuned,
                    .stage_nvof_analysis = module.stage_nvof_analysis, .record_amd_flow = module.record_amd_flow,
                    .record_shared_guides = module.record_shared_guides,
-                   .enqueue_standalone_estimate = module.enqueue_standalone_estimate,
                     .create_native_guides = module.create_native_guides, .record_native_guides = module.record_native_guides},
                native_queue, window->extent, window->format,
                temporal_backend::Shader{.data = __temporal_guides.data(), .size = __temporal_guides.size()}, module.assets.c_str(),
@@ -1501,14 +1489,12 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       }
       const bool want_depth = (nr && optional_guides) || nr_guides || fg_guides || dlaa_ready || dlaa_warming;
       const auto depth_policy = (want_depth ? std::optional{RequestedTemporalDepthPolicy()} : std::nullopt);
-      if (!nr_guides && !fg_guides && (!dlaa_ready || native.depth.buffer != VK_NULL_HANDLE
-          || depth_policy != temporal_backend::DepthPolicy::INTERMITTENT)) {
-        // DLAA consumes estimated motion. Use the native field only if the
-        // shared intermittent depth needs it for reprojection.
+      if (!nr_guides && !fg_guides) {
+        // DLAA consumes estimated motion; there is no model depth to reproject.
         native.motion = {};
       }
       vulkan_backend::EstimateReceipt receipt{.depth = {
-          .policy = depth_policy.value_or(temporal_backend::DepthPolicy::INTERMITTENT),
+          .policy = depth_policy.value_or(temporal_backend::DepthPolicy::FIXED_PLANE),
           .unavailable_reason = (want_depth ? "vulkan_depth_estimator_unavailable" : nullptr)}};
       const auto nvof = (allow_estimation ? RequestedTemporalNvof() : temporal_backend::NvofOptionDx12{});
       if ((nr_guides || fg_guides || dlaa_ready || dlaa_warming) && window->estimator != nullptr) {

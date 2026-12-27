@@ -69,8 +69,7 @@ struct Probe {
   std::array<ComPtr<ID3D12Resource>, 3> outputs;
   backend::SubmittedDx12 first_commit, last_commit;
   unsigned commits = 0, discards = 0;
-  unsigned shared_records = 0, inference_submissions = 0;
-  bool depth_prepared = false;
+  unsigned shared_records = 0;
 };
 
 Probe* probe = nullptr;
@@ -247,11 +246,9 @@ void CheckCompletedSourceRetirement() {
   CheckDeferredNvof(gpu);
   auto done_color = gpu.Texture(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM);
   auto pending_color = gpu.Texture(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM);
-  auto depth_color = gpu.Texture(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM);
   auto protected_motion = gpu.Texture(32, 32, DXGI_FORMAT_R16G16_FLOAT);
-  ComPtr<ID3D12Fence> direct, compute, upload;
+  ComPtr<ID3D12Fence> direct, upload;
   Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&direct)))
-        && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&compute)))
         && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&upload))), "real fence setup");
   backend::dx12::NvofMotionStage nvof;
   nvof.upload_fence = upload;
@@ -274,41 +271,27 @@ void CheckCompletedSourceRetirement() {
   submission.queue=gpu.queue;
   submission.fence=direct;
   submission.submitted=submission.signaled=2;
-  for (unsigned i=0;i<3;++i) submission.slots[i]=std::make_unique<GuideSubmission::Slot>();
+  for (unsigned i=0;i<2;++i) submission.slots[i]=std::make_unique<GuideSubmission::Slot>();
   auto& submitted=*submission.slots[0];
   auto& pending=*submission.slots[1];
-  auto& split=*submission.slots[2];
   submitted.inputs[0]=done_color;
   submitted.inputs[1]=protected_motion;
   submitted.fence_value=1;
   pending.inputs[0]=pending_color;
   pending.fence_value=2;
-  split.inputs[0]=depth_color;
-  split.fence_value=1;
-  split.depth_done={.fence=compute,.value=1};
   Check(SUCCEEDED(direct->Signal(1)) && SUCCEEDED(upload->Signal(1)),"complete only first DIRECT and upload dependency");
   submission.ReleaseCompletedSourceColors(delivery);
   Check(submitted.inputs[0]==nullptr && nvof.conversions[0].source==nullptr,
        "without DLAA, release completed guide and upload source");
   Check(pending.inputs[0]!=nullptr && nvof.conversions[1].source!=nullptr
-        && split.inputs[0]!=nullptr && submitted.inputs[1]==protected_motion && delivery.context==context,
-        "unfinished DIRECT, upload, split-depth or non-colour owner stays intact");
-  ComPtr<ID3D12Fence> removed_depth;
-  Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&removed_depth)))
-        && SUCCEEDED(removed_depth->Signal(UINT64_MAX))
-        && removed_depth->GetCompletedValue()==UINT64_MAX, "represent the documented fence removal sentinel");
-  split.depth_done={.fence=removed_depth,.value=1};
-  submission.ReleaseCompletedSourceColors(delivery);
-  const bool retained_through_removed_fence = split.inputs[0]!=nullptr;
-  split.depth_done={.fence=compute,.value=1};
-  if (!retained_through_removed_fence) split.inputs[0]=depth_color;
-  Check(SUCCEEDED(direct->Signal(2)) && SUCCEEDED(upload->Signal(2)) && SUCCEEDED(compute->Signal(1)),
+        && submitted.inputs[1]==protected_motion && delivery.context==context,
+        "unfinished DIRECT, upload or non-colour owner stays intact");
+  Check(SUCCEEDED(direct->Signal(2)) && SUCCEEDED(upload->Signal(2)),
        "complete the remaining actual fence versions");
   submission.ReleaseCompletedSourceColors(delivery);
-  Check(retained_through_removed_fence, "depth removal sentinel cannot authorize source color release");
-  Check(pending.inputs[0]==nullptr && split.inputs[0]==nullptr && nvof.conversions[1].source==nullptr
+  Check(pending.inputs[0]==nullptr && nvof.conversions[1].source==nullptr
         && submitted.inputs[1]==protected_motion,"release only after real fence completion");
-  std::cout << "Resize reference retirement passed: actual DIRECT / split and NVOF fences; no DLAA; non-colour preserved\n";
+  std::cout << "Resize reference retirement passed: actual DIRECT and NVOF fences; no DLAA; non-colour preserved\n";
 }
 
 }  // namespace
@@ -526,10 +509,6 @@ int wmain(int argc, wchar_t** argv) try {
 
   SignalFaultQueue queue;
   queue.real = gpu.queue.Get();
-  ComPtr<ID3D12CommandQueue> compute;
-  SignalFaultQueue depth_queue;
-  ComPtr<ID3D12CommandAllocator> depth_allocator;
-  ComPtr<ID3D12GraphicsCommandList> depth_commands;
   GuideSubmission submission;
   backend::client::Delivery delivery;
   struct Gate {
@@ -545,7 +524,7 @@ int wmain(int argc, wchar_t** argv) try {
         GuideSubmission::CollectRetired();
       }
     }
-  } gate{gpu.fence, &queue}, depth_gate{{}, &depth_queue};
+  } gate{gpu.fence, &queue};
   const auto color_format = DXGI_FORMAT_R8G8B8A8_UNORM;
   const auto copy_state = D3D12_RESOURCE_STATE_COPY_SOURCE;
   auto color = gpu.Texture(8, 8, color_format, copy_state);
@@ -598,57 +577,10 @@ int wmain(int argc, wchar_t** argv) try {
   Check(SUCCEEDED(gate.fence->Signal(1)), "release real GPU work");
   Wait({.fence = first.fence, .value = backend::RING_SIZE});
 
-  constexpr auto compute_type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
-  const D3D12_COMMAND_QUEUE_DESC depth_desc{.Type = compute_type};
-  Check(SUCCEEDED(gpu.device->CreateCommandQueue(&depth_desc, IID_PPV_ARGS(&compute))), "WARP depth queue");
-  depth_queue.real = compute.Get();
-  Check(SUCCEEDED(gpu.device->CreateCommandAllocator(compute_type, IID_PPV_ARGS(&depth_allocator))),
-        "depth read allocator");
-  Check(SUCCEEDED(gpu.device->CreateCommandList(0, compute_type, depth_allocator.Get(), nullptr,
-                                               IID_PPV_ARGS(&depth_commands))),
-        "depth read commands");
-  depth_commands->CopyResource(observation.outputs[0].Get(), slot->inputs[0].Get());
-  Check(SUCCEEDED(depth_commands->Close()), "close depth read");
-  ComPtr<ID3D12Fence> packed_input;
-  GuideSubmission::ReadPoint depth_read{.value = first.value};
-  Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&packed_input)))
-            && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&depth_gate.fence)))
-            && SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&depth_read.fence))),
-        "depth input, gate and completion fences");
-  Check(SUCCEEDED(queue.Signal(packed_input.Get(), depth_read.value))
-            && SUCCEEDED(depth_queue.Wait(packed_input.Get(), depth_read.value))
-            && SUCCEEDED(depth_queue.Wait(depth_gate.fence.Get(), 1)),
-        "compute queue waits for the packed input and test gate");
-  slot->depth_input_fence = packed_input;
-  slot->in_flight_depth_queue = &depth_queue;
-  slot->depth_done = depth_read;
-  slot->depth_unfenced = true;
-  auto* packed_input_identity = packed_input.Get();
-  packed_input.Reset();
-  ID3D12CommandList* depth_lists[]{depth_commands.Get()};
-  depth_queue.ExecuteCommandLists(1, depth_lists);
-
-  Check(!slot->SealDepth() && !slot->DepthRetired(), "failed depth Signal leaves the compute read unfenced");
-  submission.RetireCompleted(&delivery);
-  Check(!submit(&queue) && !point && queue.executions == backend::RING_SIZE && slot->depth_unfenced
-            && slot->depth_input_fence.Get() == packed_input_identity && slot->inputs[0] != nullptr,
-        "completed DIRECT work cannot retire or reuse a slot with an unfenced compute read");
-
-  depth_queue.fail_signal = false;
-  submission.RetireCompleted(&delivery);
-  Check(!submit(&queue) && !point && queue.executions == backend::RING_SIZE && !slot->depth_unfenced
-            && !slot->DepthRetired() && slot->depth_input_fence.Get() == packed_input_identity
-            && slot->inputs[0] != nullptr,
-        "a successful depth Signal still holds the slot and packed input until compute completion");
-
-  Check(SUCCEEDED(depth_gate.fence->Signal(1)), "release the compute read");
-  Wait(depth_read);
-  Check(slot->DepthRetired(), "compute completion retires the depth read");
   submission.RetireCompleted(&delivery);
   Check(slot->inputs[0] == nullptr && slot->inputs[1] == nullptr && slot->inputs[2] == nullptr
-            && slot->input_fence == nullptr && slot->source == nullptr && observation.discards == 0
-            && !slot->depth_done && slot->depth_input_fence == nullptr && slot->in_flight_depth_queue == nullptr,
-        "both queues completing releases the first slot and its depth input without a fake discard");
+            && slot->input_fence == nullptr && slot->source == nullptr && observation.discards == 0,
+        "DIRECT queue completing releases the first slot without a fake discard");
   Check(submit(&queue) && point && point.value == backend::RING_SIZE + 1 && submission.slots[0].get() == slot,
         "ring reuses the exact retired slot");
   Wait(point);
@@ -708,26 +640,14 @@ int wmain(int argc, wchar_t** argv) try {
     auto shared_module = backend::client::modules.current;
     shared_module->record_shared_guides = +[](void* context, const backend::FrameDx12* source,
         backend::AmdFlowRefinement, backend::OutputDx12* output, backend::MotionSourceDx12* origin,
-        backend::AmdFlowReceiptDx12*, backend::StandaloneDepthPrefixDx12* prefix, DepthPolicy policy) noexcept {
+        backend::AmdFlowReceiptDx12*, backend::StandaloneDepthPrefixDx12*, DepthPolicy policy) noexcept {
       auto& state = *static_cast<Probe*>(context);
       ++state.shared_records;
-      state.depth_prepared = prefix != nullptr && prefix->owner != nullptr
-          && policy == DepthPolicy::EVERY_FRAME && source->want_estimated_depth && source->native_depth == nullptr;
       *origin = backend::MotionSourceDx12::AMD_ESTIMATED;
       *output = {.result = backend::Result::READY, .motion = state.outputs[1].Get(), .depth = state.outputs[2].Get(),
           .source_generation = source->source_generation, .source_sequence = source->source_sequence, .motion_ready = true,
           .depth_ready = source->native_depth != nullptr || (source->want_estimated_depth && policy == DepthPolicy::FIXED_PLANE)};
       return output->result;
-    };
-    shared_module->enable_standalone_estimate = +[](void*, ID3D12CommandQueue*) noexcept {};
-    shared_module->enqueue_standalone_estimate = +[](void* context, const backend::FrameDx12*,
-        backend::StandaloneEstimatedGuidesDx12* output) noexcept {
-      auto& state = *static_cast<Probe*>(context);
-      if (!state.depth_prepared) return false;
-      ++state.inference_submissions;
-      state.depth_prepared = false;
-      *output = {.depth = state.outputs[2].Get()};
-      return true;
     };
     GuideSubmission shared_submission;
     backend::client::Delivery shared_delivery;
@@ -739,32 +659,31 @@ int wmain(int argc, wchar_t** argv) try {
     };
     Check(submit_shared(DepthPolicy::FIXED_PLANE) && shared_delivery.guides.depth_ready
             && shared_delivery.depth_policy == DepthPolicy::FIXED_PLANE
-            && observation.inference_submissions == 0, "fixed depth publishes without inference");
+            && shared_delivery.depth_binding == backend::client::DepthBindingDx12::FIXED_PLANE, "fixed depth publishes without inference");
     Wait({.fence = shared_delivery.fence, .value = shared_delivery.value});
     Check(submit_shared(DepthPolicy::EVERY_FRAME) && shared_delivery.depth_policy == DepthPolicy::FIXED_PLANE
             && observation.shared_records == 1, "a second reader keeps the source's selected policy");
     Check(SUCCEEDED(gate.fence->Signal(2)), "mark the rewritten source");
     Check(submit_shared(DepthPolicy::EVERY_FRAME, 2) && shared_delivery.guides.depth_ready
-            && shared_delivery.depth_policy == DepthPolicy::EVERY_FRAME
-            && observation.shared_records == 2 && observation.inference_submissions == 1,
-          "a rewritten source gets exactly one current-depth submission");
+            && shared_delivery.depth_policy == DepthPolicy::FIXED_PLANE
+            && observation.shared_records == 2,
+          "a rewritten source gets exactly one fixed-plane submission");
     Wait({.fence = shared_delivery.fence, .value = shared_delivery.value});
     ++source.source_sequence;
     source.native_depth = later_depth.Get();
     Check(submit_shared(DepthPolicy::EVERY_FRAME, 2) && shared_delivery.native_depth && shared_delivery.guides.depth_ready
-            && observation.shared_records == 3 && observation.inference_submissions == 1, "native depth skips inference");
+            && observation.shared_records == 3 && shared_delivery.depth_binding == backend::client::DepthBindingDx12::NATIVE, "native depth takes priority");
     Wait({.fence = shared_delivery.fence, .value = shared_delivery.value});
 
     ++source.source_sequence;
     source.native_depth = nullptr;
     queue.fail_signal = true;
-    Check(!submit_shared(DepthPolicy::EVERY_FRAME, 2) && observation.inference_submissions == 2,
+    Check(!submit_shared(DepthPolicy::EVERY_FRAME, 2) && observation.shared_records == 4,
           "an executed source with a missing Signal publishes no guides");
     queue.fail_signal = false;
     auto moved_submission = std::move(shared_submission);
     shared_submission = std::move(moved_submission);
-    Check(!submit_shared(DepthPolicy::EVERY_FRAME, 2) && observation.shared_records == 4
-            && observation.inference_submissions == 2, "the same source never retries model execution");
+    Check(!submit_shared(DepthPolicy::EVERY_FRAME, 2) && observation.shared_records == 4, "the same source never retries guide execution");
     std::cout << "PASS shared depth selection, native priority and one submission per source version\n";
   }
   ComPtr<ID3D12InfoQueue> info;
@@ -791,7 +710,7 @@ int wmain(int argc, wchar_t** argv) try {
   Check(terminating_context_lifetime.expired() && context_destroys == destroys + 1,
         "last context release during process termination skips the mock destroy callback");
 
-  std::cout << "PASS WARP+MOCK GuideSubmission Signal failure, split depth retirement, ring reuse, "
+  std::cout << "PASS WARP+MOCK GuideSubmission Signal failure, ring reuse, "
                "retirement after destruction or move reset, "
                "and context release during process termination\n";
   return 0;

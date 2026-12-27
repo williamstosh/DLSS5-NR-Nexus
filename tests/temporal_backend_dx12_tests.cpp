@@ -22,7 +22,7 @@ using Microsoft::WRL::ComPtr;
 namespace backend = renodx::addons::dlss5::temporal_backend;
 
 int wmain(int count, wchar_t** arguments) {
-  if (count != 3 && count != 4) return 2;
+  if (count != 3) return 2;
   const auto require = [](bool valid, const char* message) {
     if (!valid) {
       std::cerr << message << '\n';
@@ -73,10 +73,10 @@ int wmain(int count, wchar_t** arguments) {
     const auto record = reinterpret_cast<backend::RecordDx12Fn>(GetProcAddress(module, "NexusTemporalRecordDx12"));
     const auto commit = reinterpret_cast<backend::CommitDx12Fn>(GetProcAddress(module, "NexusTemporalCommitDx12"));
     const auto destroy = reinterpret_cast<backend::DestroyDx12Fn>(GetProcAddress(module, "NexusTemporalDestroyDx12"));
-    require(create && record && destroy, "Temporal module API missing");
+    require(create && record && commit && destroy, "Temporal module API missing");
     constexpr uint32_t width = 256, height = 128;
     void* context = nullptr;
-    const backend::CreateDx12 create_info{.device = device.Get(), .width = width, .height = height, .analysis_width = width, .analysis_height = height, .format = DXGI_FORMAT_R8G8B8A8_UNORM, .guides_shader = {.data = shader.data(), .size = shader.size()}, .asset_directory = (count == 4 ? arguments[3] : nullptr)};
+    const backend::CreateDx12 create_info{.device = device.Get(), .width = width, .height = height, .analysis_width = width, .analysis_height = height, .format = DXGI_FORMAT_R8G8B8A8_UNORM, .guides_shader = {.data = shader.data(), .size = shader.size()}};
     require(create(&create_info, &context) == backend::Result::READY && context, "Actual AMD context creation failed");
     const D3D12_HEAP_PROPERTIES gpu_heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
     const D3D12_RESOURCE_DESC color_desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = width, .Height = height, .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0}};
@@ -94,7 +94,7 @@ int wmain(int count, wchar_t** arguments) {
     const D3D12_RANGE empty_read{0, 0};
     require(SUCCEEDED(upload->Map(0, &empty_read, reinterpret_cast<void**>(&input_pixels))), "Source upload mapping failed");
     backend::OutputDx12 output;
-    for (uint32_t frame = 0; frame < (count == 4 ? 120u : 16u); ++frame) {
+    for (uint32_t frame = 0; frame < 16u; ++frame) {
       for (uint32_t y = 0; y < height; ++y) {
         for (uint32_t x = 0; x < width; ++x) {
           const uint32_t source_x = (x + width - (frame * 8) % width) % width;
@@ -116,9 +116,8 @@ int wmain(int count, wchar_t** arguments) {
       submit();
       const backend::SubmittedDx12 submission{.fence = fence.Get(), .value = signal, .source_generation = input.source_generation, .source_sequence = input.source_sequence, .slot = input.slot};
       commit(context, &submission);
-      if (count == 4) Sleep(16);
     }
-    require(count != 4 || output.depth_ready, "Asynchronous learned depth did not reach this real source frame");
+    require(output.depth_ready && output.depth != nullptr, "Missing native depth must produce a fixed plane");
     upload->Unmap(0, nullptr);
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
     uint64_t readback_size = 0;
@@ -160,6 +159,30 @@ int wmain(int count, wchar_t** arguments) {
     const auto median = x_vectors[x_vectors.size() / 2];
     std::cout << "AMD_OF_NATIVE median_dx=" << median << " expected=-8 source_frames=" << output.dispatched_sources << '\n';
     require(median < -5.f && median > -11.f, "Actual AMD flow direction/scale incorrect");
+    // The plane uses FP16 0.5 over the full visible region. Reuse the larger motion readback allocation.
+    const auto depth_desc = output.depth->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT depth_footprint{};
+    uint64_t depth_readback_size = 0;
+    device->GetCopyableFootprints(&depth_desc, 0, 1, 0, &depth_footprint, nullptr, nullptr, &depth_readback_size);
+    require(depth_desc.Format == DXGI_FORMAT_R16_FLOAT && depth_readback_size <= readback_size, "Unexpected plane format");
+    require(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)), "Plane recording reset failed");
+    barrier.Transition = {.pResource = output.depth, .Subresource = 0, .StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                          .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE};
+    list->ResourceBarrier(1, &barrier);
+    const D3D12_TEXTURE_COPY_LOCATION plane_source{.pResource = output.depth, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    const D3D12_TEXTURE_COPY_LOCATION plane_dest{.pResource = readback.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                               .PlacedFootprint = depth_footprint};
+    list->CopyTextureRegion(&plane_dest, 0, 0, 0, &plane_source, nullptr);
+    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    list->ResourceBarrier(1, &barrier);
+    submit();
+    require(SUCCEEDED(readback->Map(0, nullptr, reinterpret_cast<void**>(&pixels))), "Plane readback mapping failed");
+    for (uint32_t y = 0; y < height; ++y) {
+      const auto* row = reinterpret_cast<const uint16_t*>(pixels + y * depth_footprint.Footprint.RowPitch);
+      require(std::all_of(row, row + width, [](uint16_t value) { return value == 0x3800u; }), "Missing depth is not a 0.5 plane");
+    }
+    readback->Unmap(0, &empty_read);
+    std::cout << "FIXED_PLANE_NATIVE full_coverage=" << width * height << " fp16=0.5\n";
     // The body readback samples the confirmed aperture without dispatching
     // OF, advancing the source sequence, or counting surrounding bars.
     constexpr uint32_t left = 32, top = 24, right = width - 32, bottom = height - 24;

@@ -81,7 +81,8 @@ int wmain(int argc, wchar_t** argv) {
         .commit = reinterpret_cast<backend::CommitDx12Fn>(GetProcAddress(module, "NexusTemporalCommitDx12")),
         .destroy = reinterpret_cast<backend::DestroyDx12Fn>(GetProcAddress(module, "NexusTemporalDestroyDx12")),
         .record_motion_source = reinterpret_cast<backend::RecordWithMotionSourceDx12Fn>(
-            GetProcAddress(module, "NexusTemporalRecordWithMotionSourceDx12"))};
+            GetProcAddress(module, "NexusTemporalRecordWithMotionSourceDx12")),
+        .record_shared_guides = reinterpret_cast<backend::RecordSharedGuidesDx12Fn>(GetProcAddress(module, "NexusTemporalRecordResolvedGuidesDx12"))};
     std::ifstream stream(argv[2], std::ios::binary);
     const std::vector<char> shader((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
     if (shader.empty()) throw std::runtime_error("production shader missing");
@@ -131,7 +132,7 @@ int wmain(int argc, wchar_t** argv) {
           .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
       VkImageLayout color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
       bool depth_ready = false;
-      bool estimated_motion_native_depth = false, native_motion_estimated_depth = false;
+      bool estimated_motion_native_depth = false, native_motion_fixed_plane = false;
       vk::Guides dlaa_target;
       if (dual_motion) {
         dlaa_target.motion = estimated->image;
@@ -194,7 +195,8 @@ int wmain(int argc, wchar_t** argv) {
         }
         const bool direct_only = argc == 3 && frame == 1;
         const auto result = estimator.Record(source, direct_only ? vk::Guides{} : targets, pending, !direct_only,
-            compare_native ? &fields : nullptr, nullptr, &dlaa_target, {}, dual_motion ? +acquire_test_motion : nullptr);
+            compare_native ? &fields : nullptr, nullptr, &dlaa_target, {}, dual_motion ? +acquire_test_motion : nullptr,
+            backend::AmdFlowRefinement::STANDARD, backend::DepthPolicy::FIXED_PLANE);
         if (direct_only) {
           if (!result.source_submitted || !result.completion_value || result.guides_submitted
               || estimator.motion_buffer || estimator.depth_buffer) {
@@ -225,10 +227,10 @@ int wmain(int argc, wchar_t** argv) {
           estimated_motion_native_depth |= result.guides.motion_ready && !result.native_motion && result.native_depth;
         }
         if (compare_native && frame > 24) {
-          if (result.guides.depth_ready && result.depth.RelativePolicy() != backend::DepthPolicy::INTERMITTENT) {
-            throw std::runtime_error("Vulkan estimated depth lost its producing intermittent policy");
+          if (result.guides.depth_ready && result.depth.RelativePolicy() != backend::DepthPolicy::FIXED_PLANE) {
+            throw std::runtime_error("Vulkan missing depth lost its fixed-plane policy");
           }
-          native_motion_estimated_depth |= result.native_motion && result.guides.depth_ready && !result.native_depth;
+          native_motion_fixed_plane |= result.native_motion && result.guides.depth_ready && !result.native_depth;
         }
         if (!result.source_submitted || !result.guides_submitted) throw std::runtime_error("Vulkan estimator did not submit actual guide copy");
         const auto& slot = estimator.slots[frame % backend::RING_SIZE];
@@ -319,13 +321,13 @@ int wmain(int argc, wchar_t** argv) {
         }
       }
       if (compare_native && !retire_motion) {
-        std::printf("Vulkan_estimated_motion_native_depth=%d native_motion_estimated_depth=%d\n",
-            estimated_motion_native_depth, native_motion_estimated_depth);
-        if (!estimated_motion_native_depth || !native_motion_estimated_depth) {
-          throw std::runtime_error("a true guide replaced the other field's estimate or was not consumed");
+        std::printf("Vulkan_estimated_motion_native_depth=%d native_motion_fixed_plane=%d\n",
+            estimated_motion_native_depth, native_motion_fixed_plane);
+        if (!estimated_motion_native_depth || !native_motion_fixed_plane) {
+          throw std::runtime_error("a native guide or its independent fallback was not consumed");
         }
       }
-      if (argc > 3 && !depth_ready) throw std::runtime_error("real depth worker never returned an anchor");
+      if (argc > 3 && !depth_ready) throw std::runtime_error("fixed-depth guide was not generated");
       Microsoft::WRL::ComPtr<ID3D12InfoQueue> messages;
       uint32_t errors = 0;
       if (SUCCEEDED(estimator.device.dx12.As(&messages))) for (uint64_t i = 0; i < messages->GetNumStoredMessagesAllowedByRetrievalFilter(); ++i) {

@@ -51,11 +51,3 @@ add_executable(nexus_temporal_dx12_test EXCLUDE_FROM_ALL ../tests/temporal_backe
 target_compile_definitions(nexus_temporal_dx12_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(nexus_temporal_dx12_test PRIVATE /W4 /utf-8)
 target_link_libraries(nexus_temporal_dx12_test PRIVATE d3d12 dxgi)
-
-add_executable(nexus_temporal_depth_test EXCLUDE_FROM_ALL ../tests/temporal_depth_dx12_tests.cpp)
-target_compile_definitions(nexus_temporal_depth_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_compile_options(nexus_temporal_depth_test PRIVATE /W4 /utf-8)
-target_include_directories(nexus_temporal_depth_test SYSTEM PRIVATE
-  "${NEXUS_TEMPORAL_DEPENDENCIES}/onnxruntime-directml-1.24.4/build/native/include"
-  "${NEXUS_TEMPORAL_DEPENDENCIES}/directml-1.15.4/include")
-target_link_libraries(nexus_temporal_depth_test PRIVATE bcrypt d3d12 dxgi)

@@ -30715,24 +30715,6 @@ inline void OnInitDevice(reshade::api::device* device) {
       auto* native = reinterpret_cast<ID3D11Device*>(device->get_native());
       renodx::utils::directx::NativeFromReShadeProxy(&native);
       temporal_media::mf::ObserveDevice(native);
-#if defined(NR_NEXUS_DA2_RESEARCH)
-      std::shared_ptr<temporal_backend::client::Module> module;
-      {
-        std::shared_lock lock(temporal_backend::client::modules.mutex);
-        module = temporal_backend::client::modules.current;
-      }
-      if (module != nullptr && module->stage_media != nullptr && module->record_media != nullptr) {
-        temporal_media::mf::InstallEarlyMedia([]() noexcept {
-          return temporal_callbacks_active.load(std::memory_order_acquire)
-                 && hooks_enabled.load(std::memory_order_relaxed)
-                 && TemporalGuideEstimationEnabled()
-                 && (ExternalIndependentFgGuideFeedEnabled()
-                     || (enabled.load(std::memory_order_relaxed)
-                         && hook_point.load(std::memory_order_relaxed) == kHookPresent
-                         && present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional));
-        }, temporal_media::early_dx11::Stage, temporal_media::early_dx11::Confirm);
-      }
-#endif
     }
   }
   fg::native_options::Configure(OnNativeFgOptions, OnNativePresentObserved);

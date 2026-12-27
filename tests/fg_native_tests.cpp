@@ -1486,9 +1486,6 @@ int main(int argc, char** argv) {
         };
         verify(Depth::FIXED_PLANE, Policy::FIXED_PLANE, Policy::FIXED_PLANE);
         verify(Depth::NATIVE, Policy::FIXED_PLANE, std::nullopt);
-        verify(Depth::CURRENT_MODEL, Policy::EVERY_FRAME, Policy::EVERY_FRAME);
-        verify(Depth::FALLBACK_PLANE, Policy::EVERY_FRAME, Policy::EVERY_FRAME);
-        verify(Depth::INTERMITTENT, Policy::INTERMITTENT, Policy::INTERMITTENT);
         ++output.source_sequence;
         Check(!frame.ResolveGuides(output, resolved), "Vulkan resolver rejects another source using the same resources");
         --output.source_sequence;

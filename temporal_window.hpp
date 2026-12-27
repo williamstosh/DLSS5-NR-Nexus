@@ -14,40 +14,6 @@ struct Dx11PresentColorTurn {
 // Both callbacks run inside the same application Present event.
 static thread_local std::vector<Dx11PresentColorTurn> dx11_present_color_turns;
 
-#if defined(NR_NEXUS_DA2_RESEARCH)
-static std::shared_mutex temporal_resource_device_install;
-static detour_guard::Record temporal_resource_device_record;
-static void* real_temporal_resource_device = nullptr;
-static std::atomic_bool temporal_resource_device_installed{false};
-
-static HRESULT STDMETHODCALLTYPE GetTemporalResourceDevice(
-    ID3D12Resource* resource, REFIID iid, void** output) noexcept {
-  using GetDevice = HRESULT(STDMETHODCALLTYPE*)(ID3D12Resource*, REFIID, void**);
-  const auto forward = reinterpret_cast<GetDevice>(real_temporal_resource_device);
-  if (iid != IID_IUnknown || output == nullptr) return forward(resource, iid, output);
-  HMODULE caller = nullptr;
-  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                          reinterpret_cast<LPCWSTR>(_ReturnAddress()), &caller)) return forward(resource, iid, output);
-  std::array<wchar_t, MAX_PATH> filename{};
-  const auto length = GetModuleFileNameW(caller, filename.data(), static_cast<DWORD>(filename.size()));
-  if (length == 0 || length >= filename.size()) return forward(resource, iid, output);
-  const auto slash = std::wstring_view(filename.data(), length).find_last_of(L"\\/");
-  const auto* base_name = filename.data() + (slash == std::wstring_view::npos ? 0 : slash + 1);
-  if (_wcsicmp(base_name, L"DirectML.dll") != 0) return forward(resource, iid, output);
-
-  // The host examines the returned pointer as ID3D12Device. Windows can
-  // return a separate canonical IUnknown, with no GetPrivateData slot.
-  // Ask the host for the typed interface before returning the native
-  // identity expected by DirectML's already supplied native device.
-  *output = nullptr;
-  Microsoft::WRL::ComPtr<ID3D12Device> typed;
-  const auto result = forward(resource, IID_PPV_ARGS(&typed));
-  if (FAILED(result) || typed == nullptr) return (FAILED(result) ? result : E_NOINTERFACE);
-  auto* native = typed.Get();
-  renodx::utils::directx::NativeFromReShadeProxy(&native);
-  return native->QueryInterface(iid, output);
-}
-#endif
 
 inline constexpr GUID kIndependentFrontendEngine{0x475616d1, 0xdddc, 0x491a, {0x85, 0xad, 0x19, 0x21, 0x55, 0x36, 0x8d, 0x13}};
 
@@ -782,38 +748,6 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       && installed_choice->model == ui::independent_fg_panel::kDlssMfgFrayxelModel;
   const bool color_only = vfg_window || frayxel_window;
   const bool requested = own_window ? EffectiveIndependentFgEnabled(color_only) : RequestedIndependentFgEnabled();
-#if defined(NR_NEXUS_DA2_RESEARCH)
-  if (module != nullptr && api == reshade::api::device_api::d3d12
-      && TemporalGuideEstimationEnabled()
-      && !temporal_resource_device_installed.load(std::memory_order_acquire)
-      && ((own_window && requested && !color_only) || ExternalIndependentFgGuideFeedEnabled()
-          || EffectiveNativeDlaaEnabled()
-          || (enabled.load(std::memory_order_relaxed)
-              && present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional))) {
-    auto* resource = reinterpret_cast<ID3D12Resource*>(color.handle);
-    void* get_device = (*reinterpret_cast<void***>(resource))[7];
-    HMODULE host = nullptr;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCWSTR>(get_device), &host)
-        && GetProcAddress(host, "ReShadeRegisterAddon") != nullptr) {
-      std::unique_lock lock(temporal_resource_device_install);
-      if (!temporal_resource_device_installed.load(std::memory_order_relaxed) && fg::PinRuntimeCallback()
-          && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                                reinterpret_cast<LPCWSTR>(get_device), &host)) {
-        // Anchor workers can retire after host callbacks are unregistered.
-        // The code-only repair must remain reachable until process exit.
-        real_temporal_resource_device = get_device;
-        const std::array hooks{detour_guard::Hook{.name = "DirectML resource identity",
-                                                  .real = &real_temporal_resource_device,
-                                                  .detour = reinterpret_cast<void*>(&GetTemporalResourceDevice),
-                                                  .record = &temporal_resource_device_record}};
-        size_t failed = 0;
-        temporal_resource_device_installed.store(detour_guard::AttachAll(hooks, &failed) == hooks.size(),
-                                                 std::memory_order_release);
-      }
-    }
-  }
-#endif
   temporal_dxgi::StartupReceipt startup;
   UINT startup_size = sizeof(startup);
   if (!own_window && (frontend == nullptr
@@ -2424,12 +2358,6 @@ inline bool FillTemporalWindowFrame(
     }
   }
   const auto& guides = delivery.guides;
-  if (standalone_xefg && guides_current && !delivery.depth_policy && delivery.standalone_estimate_requested) {
-    frame->motion = delivery.standalone_estimate.motion;
-    frame->depth = delivery.standalone_estimate.depth;
-    frame->enabled = true;
-    return true;
-  }
   if (guides_current && guides.motion_ready && (guides.depth_ready || independent_fsr)) {
     frame->motion = guides.motion;
     frame->depth = (guides.depth_ready ? guides.depth : nullptr);
@@ -2692,9 +2620,7 @@ inline bool PrepareIndependentWindow(
   // produce it. NR may have estimated from color that already includes effects.
   const bool use_scene_estimate = bridge_frame != nullptr && bridge_frame->pre_effects_color != nullptr
       && video_edit == nullptr && !delivery->native_depth && delivery->motion_source != temporal_backend::MotionSourceDx12::NATIVE;
-  if (game_input || use_scene_estimate || prefer_early_native || equivalent_early_native || !delivery->HasGuides(stream.temporal_epoch, sequence)
-      || (standalone_xefg && stream.standalone_guides.standalone_estimate_requested
-          && stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence))) {
+  if (game_input || use_scene_estimate || prefer_early_native || equivalent_early_native || !delivery->HasGuides(stream.temporal_epoch, sequence)) {
     delivery = &stream.standalone_guides;
   }
   const bool native_only = game_input || !TemporalGuideEstimationEnabled();
@@ -3586,22 +3512,17 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     }
     const auto& delivery = (!converted && matches(state.temporal_delivery) ? state.temporal_delivery : standalone);
     const bool shared_estimate = matches(delivery) && delivery.depth_policy && !delivery.native_depth;
-    const bool legacy_estimate = !standalone.depth_policy && standalone.standalone_estimate_requested
-        && standalone.HasGuides(frame->source_epoch, frame->source_sequence)
-        && standalone.standalone_estimate.motion == frame->motion && standalone.standalone_estimate.depth == frame->depth;
     const bool shared_depth_with_native_motion = shared_estimate && delivery.motion_source == MotionSourceDx12::NATIVE;
     const auto& pair = state.temporal_source.pair;
     if (shared_estimate && (frame->motion == nullptr || frame->depth == nullptr || !delivery.guides.motion_ready
         || !delivery.guides.depth_ready || !pair.continuous || pair.previous.source.sequence == 0
         || (delivery.standalone_depth_fence == nullptr) != (delivery.standalone_depth_value == 0))) return;
-    if (!shared_depth_with_native_motion && (shared_estimate || legacy_estimate)) {
-      const auto& estimated = (shared_estimate ? delivery : standalone);
+    if (!shared_depth_with_native_motion && shared_estimate) {
       // The producer resolves missing pixels to a whole-domain plane before the Tag list can read it.
       const bool has_pair = frame->motion != nullptr && frame->depth != nullptr;
-      const auto reference_sequence = (shared_estimate ? pair.previous.source.sequence
-                                                       : estimated.standalone_estimate.reference_sequence);
-      if (shared_estimate && estimated.motion_source != MotionSourceDx12::AMD_ESTIMATED
-          && estimated.motion_source != MotionSourceDx12::NV_ESTIMATED) return;
+      const auto reference_sequence = pair.previous.source.sequence;
+      if (delivery.motion_source != MotionSourceDx12::AMD_ESTIMATED
+          && delivery.motion_source != MotionSourceDx12::NV_ESTIMATED) return;
       const auto projection = standalone_xefg_camera::VirtualCamera::Projection(visible.width, visible.height);
       if (has_pair) {
         const auto motion = frame->motion->GetDesc();
@@ -3609,15 +3530,13 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
         if (motion.Width != width || motion.Height != height
             || depth.Width != width || depth.Height != height
             || reference_sequence == 0 || !map_inputs()) return;
-        inputs->guides_fence = estimated.fence.Get();
-        inputs->guides_value = estimated.value;
-        inputs->depth.producer_fence = estimated.standalone_depth_fence.Get();
-        inputs->depth.producer_value = estimated.standalone_depth_value;
-        inputs->early_guides = estimated.xefg_snapshot;
+        inputs->guides_fence = delivery.fence.Get();
+        inputs->guides_value = delivery.value;
+        inputs->depth.producer_fence = delivery.standalone_depth_fence.Get();
+        inputs->depth.producer_value = delivery.standalone_depth_value;
+        inputs->early_guides = delivery.xefg_snapshot;
         inputs->estimate_reference_sequence = reference_sequence;
-        if (shared_estimate) {
-          inputs->shared_depth_policy = estimated.depth_policy;
-        }
+        inputs->shared_depth_policy = delivery.depth_policy;
       }
       std::ranges::copy(standalone_xefg_camera::VirtualCamera::VIEW, inputs->camera.view);
       std::ranges::copy(projection, inputs->camera.projection);

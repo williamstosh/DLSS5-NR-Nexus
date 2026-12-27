@@ -89,9 +89,6 @@ class VulkanMfg {
       switch (guides.depth.source) {
         case Depth::NATIVE: return Binding::NATIVE;
         case Depth::FIXED_PLANE: return Binding::FIXED_PLANE;
-        case Depth::FALLBACK_PLANE: return Binding::FALLBACK_PLANE;
-        case Depth::CURRENT_MODEL: return Binding::CURRENT_OR_PLANE;
-        case Depth::INTERMITTENT: return Binding::REPROJECTED_OR_PLANE;
         default: return Binding::UNAVAILABLE;
       }
     }

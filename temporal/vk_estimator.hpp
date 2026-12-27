@@ -24,16 +24,14 @@ struct EstimatorApi {
   StageNvofWithAnalysisDx12Fn stage_nvof_analysis = nullptr;
   RecordAmdFlowDx12Fn record_amd_flow = nullptr;
   RecordSharedGuidesDx12Fn record_shared_guides = nullptr;  // Resolved depth export.
-  EnqueueStandaloneEstimateDx12Fn enqueue_standalone_estimate = nullptr;
   CreateDx12Fn create_native_guides = nullptr;
   RecordWithMotionSourceDx12Fn record_native_guides = nullptr;
 };
 
-// For resolved depth, the model entries describe the candidate given to the GPU selector.
-enum class DepthSource : uint8_t { UNAVAILABLE, NATIVE, FIXED_PLANE, FALLBACK_PLANE, CURRENT_MODEL, INTERMITTENT };
+enum class DepthSource : uint8_t { UNAVAILABLE, NATIVE, FIXED_PLANE };
 
 struct DepthUse {
-  DepthPolicy policy = DepthPolicy::INTERMITTENT;
+  DepthPolicy policy = DepthPolicy::FIXED_PLANE;
   DepthSource source = DepthSource::UNAVAILABLE;
   const char* unavailable_reason = nullptr;
 
@@ -66,7 +64,7 @@ struct EstimateReceipt {
 
 struct EstimatorSlot {
   Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands, capture_commands, depth_copy_commands;
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands, capture_commands;
   VkCommandBuffer source_commands = VK_NULL_HANDLE, guide_commands = VK_NULL_HANDLE;
   VkFence source_complete = VK_NULL_HANDLE, guides_complete = VK_NULL_HANDLE;
   NativeGuideTransfer native_motion, native_depth;
@@ -370,7 +368,7 @@ struct Estimator {
       AmdFlowRefinement refinement = AmdFlowRefinement::STANDARD,
       std::optional<DepthPolicy> shared_depth_policy = std::nullopt, bool want_depth = true, bool estimation_requested = true) {
     const bool allow_estimation = estimation_requested && context_can_estimate;
-    const auto depth_policy = shared_depth_policy.value_or(DepthPolicy::INTERMITTENT);
+    constexpr auto depth_policy = DepthPolicy::FIXED_PLANE;
     EstimateReceipt receipt{.depth = {.policy = depth_policy,
         .unavailable_reason = (want_depth ? "vulkan_guide_submission_unavailable" : nullptr)}};
     const auto cancel = [&](int*) { if (receipt.source_submitted && receipt.completion_value == 0) { failed = true; } };
@@ -480,18 +478,6 @@ struct Estimator {
       depth_unavailable = (estimation_requested ? "vulkan_depth_estimator_unavailable" : "vulkan_depth_estimation_disabled");
     } else if (missing_depth && !record_depth) {
       depth_unavailable = "vulkan_shared_depth_export_unavailable";
-    }
-    const bool current_depth = record_depth && depth_policy == DepthPolicy::EVERY_FRAME;
-    bool enqueue_depth = current_depth;
-    if (current_depth) {
-      depth_unavailable = "vulkan_current_depth_unavailable";
-      if (api.enqueue_standalone_estimate == nullptr) {
-        enqueue_depth = false;
-        depth_unavailable = "vulkan_current_depth_enqueue_unavailable";
-      } else if (import_guides && !ensure_list(std::addressof(slot.depth_copy_commands))) {
-        enqueue_depth = false;
-        depth_unavailable = "vulkan_depth_copy_commands_unavailable";
-      }
     }
     const VkCommandBufferBeginInfo begin_info{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -649,9 +635,8 @@ struct Estimator {
       if (shared || api.record_amd_flow != nullptr) {
         Result result;
         if (shared) {
-          StandaloneDepthPrefixDx12 prefix{.owner = queue.Get()};
           result = api.record_shared_guides(producer, &frame, refinement, output, origin, amd,
-                                          enqueue_depth ? &prefix : nullptr, depth_policy);
+                                            nullptr, depth_policy);
         } else {
           result = api.record_amd_flow(producer, &frame, nullptr, refinement, output, origin, amd);
         }
@@ -686,10 +671,8 @@ struct Estimator {
     receipt.dx12.motion_ready = current_guides && receipt.dx12.motion_ready && receipt.dx12.motion != nullptr;
     receipt.dx12.depth_ready = current_guides && receipt.dx12.depth_ready && receipt.dx12.depth != nullptr
         && (native_depth || record_depth);
-    auto depth_source = (receipt.dx12.depth_ready
-        ? (native_depth ? DepthSource::NATIVE
-           : depth_policy == DepthPolicy::FIXED_PLANE ? DepthSource::FIXED_PLANE
-           : current_depth ? DepthSource::FALLBACK_PLANE : DepthSource::INTERMITTENT)
+    const auto depth_source = (receipt.dx12.depth_ready
+        ? (native_depth ? DepthSource::NATIVE : DepthSource::FIXED_PLANE)
         : DepthSource::UNAVAILABLE);
     OutputDx12 estimated;
     MotionSourceDx12 estimate_source = MotionSourceDx12::UNAVAILABLE;
@@ -720,7 +703,7 @@ struct Estimator {
     if (import_guides && receipt.dx12.motion_ready) {
       copy_guide(slot.commands.Get(), receipt.dx12.motion, motion_buffer.get(), motion_footprint);
     }
-    bool copied_depth = import_guides && receipt.dx12.depth_ready && !enqueue_depth;
+    const bool copied_depth = import_guides && receipt.dx12.depth_ready;
     if (copied_depth) {
       copy_guide(slot.commands.Get(), receipt.dx12.depth, depth_buffer.get(), depth_footprint);
     }
@@ -753,22 +736,6 @@ struct Estimator {
       }
     }
     if (!execute_dx12(slot.commands.Get(), true)) return receipt;
-    if (enqueue_depth) {
-      // The DIRECT queue already owns the packed input and fallback plane.
-      // Copy the final choice once, after any queued inference and selection.
-      StandaloneEstimatedGuidesDx12 current;
-      if (current_guides && api.enqueue_standalone_estimate(context, &input, &current) && current.depth != nullptr) {
-        receipt.dx12.depth = current.depth;
-        receipt.dx12.depth_ready = true;
-        depth_source = DepthSource::CURRENT_MODEL;
-      }
-      if (import_guides && receipt.dx12.depth_ready
-          && SUCCEEDED(slot.depth_copy_commands->Reset(slot.allocator.Get(), nullptr))) {
-        copy_guide(slot.depth_copy_commands.Get(), receipt.dx12.depth, depth_buffer.get(), depth_footprint);
-        copied_depth = execute_dx12(slot.depth_copy_commands.Get(), true);
-      }
-    }
-    // Fence the model even if Enqueue reports failure after submitting work.
     if (!signal_dx12()) return receipt;
     const SubmittedDx12 submitted{.fence = guides_ready->dx12.Get(), .value = value,
         .source_generation = source.source_epoch, .source_sequence = source.source_sequence, .slot = slot_index};
@@ -784,8 +751,7 @@ struct Estimator {
     }
     receipt.completion_value = value;
     receipt.depth.source = depth_source;
-    receipt.depth.unavailable_reason = (!receipt.dx12.depth_ready || depth_source == DepthSource::FALLBACK_PLANE
-                                            ? depth_unavailable : nullptr);
+    receipt.depth.unavailable_reason = (!receipt.dx12.depth_ready ? depth_unavailable : nullptr);
     const AnalysisExtent full{.width = extent.width, .height = extent.height};
     receipt.amd_analysis = ObserveAmdAnalysis(grid, full, input, receipt.motion_source, receipt.dx12, main_amd_flow);
     if (recorded_estimate) {
