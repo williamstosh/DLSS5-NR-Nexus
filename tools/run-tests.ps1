@@ -490,6 +490,9 @@ foreach ($item in $Suite) {
         if ($item -eq 'scene-receipts-dx11') { $link += 'd3d12.lib' }
     }
     if ($item -in 'scene-audit-dx11','scene-taa-dx11','sr-fsr2-dx11','sr-fsr2-dx12','sr-fsr2-vk','sr-fsr3-dx11') {
+        if ($DevControlMode -eq 'On' -and $item -notin $sceneSuites) {
+            $arguments += "/I$HostRoot/external/json/include"
+        }
         # Use private headers from the current HLSL even when the add-on has not been rebuilt.
         $fxc = (Resolve-Path -LiteralPath (Join-Path $SourceRoot '.local/shader-tools/fxc.exe')).Path
         $embed = (Resolve-Path -LiteralPath (Join-Path (Split-Path $BuildProject -Parent) 'Release/embed_file.exe')).Path
