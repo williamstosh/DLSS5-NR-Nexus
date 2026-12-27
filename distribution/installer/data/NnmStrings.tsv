@@ -1,0 +1,52 @@
+en|de|fr|es|it|pt-BR|ru|bg|sl|tr|th|ja|ko|zh-Hans|zh-Hant
+My games|Meine Spiele|Mes jeux|Mis juegos|I miei giochi|Meus jogos|Мои игры|Моите игри|Moje igre|Oyunlarım|เกมของฉัน|マイゲーム|내 게임|我的游戏|我的遊戲
+Search games|Spiele suchen|Rechercher des jeux|Buscar juegos|Cerca giochi|Buscar jogos|Поиск игр|Търсене на игри|Poišči igre|Oyun ara|ค้นหาเกม|ゲームを検索|게임 검색|搜索游戏|搜尋遊戲
+All games|Alle Spiele|Tous les jeux|Todos los juegos|Tutti i giochi|Todos os jogos|Все игры|Всички игри|Vse igre|Tüm oyunlar|เกมทั้งหมด|すべてのゲーム|모든 게임|全部游戏|全部遊戲
+Installed|Installiert|Installé|Instalado|Installato|Instalado|Установлено|Инсталирано|Nameščeno|Yüklü|ติดตั้งแล้ว|インストール済み|설치됨|已安装|已安裝
+Not installed|Nicht installiert|Non installé|No instalado|Non installato|Não instalado|Не установлено|Не е инсталирано|Ni nameščeno|Yüklü değil|ยังไม่ได้ติดตั้ง|未インストール|미설치|未安装|未安裝
+Update available|Update verfügbar|Mise à jour disponible|Actualización disponible|Aggiornamento disponibile|Atualização disponível|Доступно обновление|Налична актуализация|Posodobitev na voljo|Güncelleme var|มีอัปเดต|更新あり|업데이트 가능|有更新|有更新
+Needs attention|Aktion erforderlich|Action requise|Requiere atención|Richiede attenzione|Requer atenção|Требуется внимание|Изисква внимание|Potrebna pozornost|İşlem gerekiyor|ต้องดำเนินการ|要確認|확인 필요|需要处理|需要處理
+Select game EXE|Spiel-EXE auswählen|Choisir l’EXE du jeu|Seleccionar EXE del juego|Seleziona EXE del gioco|Selecionar EXE do jogo|Выбрать EXE игры|Изберете EXE на играта|Izberi EXE igre|Oyun EXE'sini seç|เลือก EXE ของเกม|ゲームのEXEを選択|게임 EXE 선택|选择游戏 EXE|選擇遊戲 EXE
+Install|Installieren|Installer|Instalar|Installa|Instalar|Установить|Инсталирай|Namesti|Yükle|ติดตั้ง|インストール|설치|安装|安裝
+Update|Aktualisieren|Mettre à jour|Actualizar|Aggiorna|Atualizar|Обновить|Актуализирай|Posodobi|Güncelle|อัปเดต|更新|업데이트|更新|更新
+Launch|Starten|Lancer|Iniciar|Avvia|Iniciar|Запустить|Стартирай|Zaženi|Başlat|เริ่มเกม|起動|실행|启动游戏|啟動遊戲
+Uninstall|Deinstallieren|Désinstaller|Desinstalar|Disinstalla|Desinstalar|Удалить|Деинсталирай|Odstrani|Kaldır|ถอนการติดตั้ง|アンインストール|제거|卸载|解除安裝
+Repair|Reparieren|Réparer|Reparar|Ripara|Reparar|Восстановить|Поправи|Popravi|Onar|ซ่อมแซม|修復|복구|修复|修復
+Recover|Wiederherstellen|Récupérer|Recuperar|Ripristina|Recuperar|Восстановить|Възстанови|Obnovi|Kurtar|กู้คืน|復元|복원|恢复|還原
+Settings and presets|Einstellungen und Profile|Paramètres et profils|Ajustes y perfiles|Impostazioni e profili|Configurações e perfis|Настройки и профили|Настройки и профили|Nastavitve in profili|Ayarlar ve profiller|การตั้งค่าและโปรไฟล์|設定とプリセット|설정 및 프리셋|设置与预设|設定與預設
+Advanced|Erweitert|Avancé|Avanzado|Avanzate|Avançado|Дополнительно|Разширени|Napredno|Gelişmiş|ขั้นสูง|詳細設定|고급|高级|進階
+Refresh|Aktualisieren|Actualiser|Actualizar|Aggiorna|Atualizar|Обновить|Опресни|Osveži|Yenile|รีเฟรช|更新|새로 고침|重新扫描|重新掃描
+Language|Sprache|Langue|Idioma|Lingua|Idioma|Язык|Език|Jezik|Dil|ภาษา|言語|언어|语言|語言
+Feedback|Rückmeldung|Commentaires|Comentarios|Feedback|Comentários|Обратная связь|Обратна връзка|Povratne informacije|Geri bildirim|ข้อเสนอแนะ|フィードバック|피드백|问题反馈|問題回報
+Settings|Einstellungen|Paramètres|Ajustes|Impostazioni|Configurações|Настройки|Настройки|Nastavitve|Ayarlar|การตั้งค่า|設定|설정|设置|設定
+Scanning libraries…|Bibliotheken werden durchsucht…|Analyse des bibliothèques…|Buscando bibliotecas…|Scansione delle librerie…|Verificando bibliotecas…|Сканирование библиотек…|Сканиране на библиотеки…|Pregled knjižnic…|Kitaplıklar taranıyor…|กำลังสแกนคลัง…|ライブラリを検索中…|라이브러리 검색 중…|正在扫描游戏库…|正在掃描遊戲庫…
+Select a game|Spiel auswählen|Choisir un jeu|Seleccionar juego|Seleziona un gioco|Selecionar um jogo|Выберите игру|Изберете игра|Izberi igro|Oyun seç|เลือกเกม|ゲームを選択|게임 선택|选择游戏|選擇遊戲
+Unknown|Unbekannt|Inconnu|Desconocido|Sconosciuto|Desconhecido|Неизвестно|Неизвестно|Neznano|Bilinmiyor|ไม่ทราบ|不明|알 수 없음|未知|未知
+Version|Version|Version|Versión|Versione|Versão|Версия|Версия|Različica|Sürüm|เวอร์ชัน|バージョン|버전|版本|版本
+Original API|Ursprüngliche API|API d’origine|API original|API originale|API original|Исходный API|Оригинален API|Izvorni API|Özgün API|API เดิม|元のAPI|원본 API|原始 API|原始 API
+Effective API|Effektive API|API effective|API efectiva|API effettiva|API efetiva|Фактический API|Ефективен API|Dejanski API|Etkin API|API ที่ใช้งาน|実際のAPI|실제 API|有效 API|有效 API
+Engine|Engine|Moteur|Motor|Motore|Motor|Движок|Енджин|Pogon|Motor|เอนจิน|エンジン|엔진|引擎|引擎
+Components|Komponenten|Composants|Componentes|Componenti|Componentes|Компоненты|Компоненти|Komponente|Bileşenler|ส่วนประกอบ|コンポーネント|구성 요소|组件|元件
+Runtime|Laufzeit|Exécution|Entorno|Runtime|Runtime|Среда выполнения|Среда за изпълнение|Izvajalno okolje|Çalışma zamanı|รันไทม์|ランタイム|런타임|运行库|執行階段
+Download|Download|Télécharger|Descargar|Scarica|Baixar|Скачать|Изтегли|Prenesi|İndir|ดาวน์โหลด|ダウンロード|다운로드|下载|下載
+Cached|Im Cache|En cache|En caché|In cache|Em cache|В кэше|В кеша|V predpomnilniku|Önbellekte|แคชแล้ว|キャッシュ済み|캐시됨|已缓存|已快取
+Reuse|Wiederverwenden|Réutiliser|Reutilizar|Riutilizza|Reutilizar|Повторное использование|Повторно използване|Ponovna uporaba|Yeniden kullan|ใช้ซ้ำ|再利用|재사용|复用|重複使用
+Confirm|Bestätigen|Confirmer|Confirmar|Conferma|Confirmar|Подтвердить|Потвърди|Potrdi|Onayla|ยืนยัน|確認|확인|确认|確認
+Cancel|Abbrechen|Annuler|Cancelar|Annulla|Cancelar|Отмена|Отказ|Prekliči|İptal|ยกเลิก|キャンセル|취소|取消|取消
+Close|Schließen|Fermer|Cerrar|Chiudi|Fechar|Закрыть|Затвори|Zapri|Kapat|ปิด|閉じる|닫기|关闭|關閉
+Save|Speichern|Enregistrer|Guardar|Salva|Salvar|Сохранить|Запази|Shrani|Kaydet|บันทึก|保存|저장|保存|儲存
+Reset|Zurücksetzen|Réinitialiser|Restablecer|Ripristina|Redefinir|Сбросить|Нулирай|Ponastavi|Sıfırla|รีเซ็ต|リセット|초기화|恢复默认|還原預設
+Import|Importieren|Importer|Importar|Importa|Importar|Импорт|Импортирай|Uvozi|İçe aktar|นำเข้า|インポート|가져오기|导入|匯入
+Export|Exportieren|Exporter|Exportar|Esporta|Exportar|Экспорт|Експортирай|Izvozi|Dışa aktar|ส่งออก|エクスポート|내보내기|导出|匯出
+Copy|Kopieren|Copier|Copiar|Copia|Copiar|Копировать|Копирай|Kopiraj|Kopyala|คัดลอก|コピー|복사|复制|複製
+Open issue draft|Issue-Entwurf öffnen|Ouvrir un brouillon de ticket|Abrir borrador de incidencia|Apri bozza segnalazione|Abrir rascunho de issue|Открыть черновик issue|Отвори чернова на сигнал|Odpri osnutek prijave|Sorun taslağını aç|เปิดร่างรายงาน|Issueの下書きを開く|이슈 초안 열기|打开问题草稿|開啟問題草稿
+Error|Fehler|Erreur|Error|Errore|Erro|Ошибка|Грешка|Napaka|Hata|ข้อผิดพลาด|エラー|오류|错误|錯誤
+Ready|Bereit|Prêt|Listo|Pronto|Pronto|Готово|Готово|Pripravljeno|Hazır|พร้อม|準備完了|준비됨|就绪|就緒
+Preparing…|Vorbereitung…|Préparation…|Preparando…|Preparazione…|Preparando…|Подготовка…|Подготовка…|Priprava…|Hazırlanıyor…|กำลังเตรียม…|準備中…|준비 중…|正在准备…|正在準備…
+Choose renderer|Renderer auswählen|Choisir le moteur graphique|Elegir renderizador|Scegli renderer|Escolher renderizador|Выберите рендерер|Изберете рендер|Izberi izrisovalnik|İşleyiciyi seç|เลือกตัวเรนเดอร์|レンダラーを選択|렌더러 선택|选择渲染接口|選擇算繪介面
+Offline assets|Offline-Ressourcen|Ressources hors ligne|Recursos sin conexión|Risorse offline|Recursos offline|Офлайн-ресурсы|Офлайн ресурси|Viri brez povezave|Çevrimdışı dosyalar|ไฟล์ออฟไลน์|オフライン資産|오프라인 파일|离线资产|離線資產
+Download size|Downloadgröße|Taille du téléchargement|Tamaño de descarga|Dimensione download|Tamanho do download|Размер загрузки|Размер на изтегляне|Velikost prenosa|İndirme boyutu|ขนาดดาวน์โหลด|ダウンロードサイズ|다운로드 크기|下载体积|下載大小
+Startup|Startmethode|Démarrage|Método de inicio|Avvio|Inicialização|Способ запуска|Стартиране|Način zagona|Başlatma|วิธีเริ่มเกม|起動方法|실행 방식|启动方式|啟動方式
+Automatic|Automatisch|Automatique|Automático|Automatico|Automático|Автоматически|Автоматично|Samodejno|Otomatik|อัตโนมัติ|自動|자동|自动|自動
+Preview|Vorschau|Aperçu|Vista previa|Anteprima|Prévia|Предпросмотр|Преглед|Predogled|Önizleme|แสดงตัวอย่าง|プレビュー|미리 보기|预览|預覽
+Game settings are saved for the next launch.|Spieleinstellungen sind für den nächsten Start gespeichert.|Paramètres du jeu enregistrés pour le prochain lancement.|Ajustes guardados para el próximo inicio.|Impostazioni salvate per il prossimo avvio.|Configurações salvas para a próxima execução.|Настройки сохранены для следующего запуска.|Настройките са запазени за следващото стартиране.|Nastavitve so shranjene za naslednji zagon.|Ayarlar sonraki başlatma için kaydedildi.|บันทึกการตั้งค่าสำหรับการเปิดเกมครั้งถัดไปแล้ว|次回起動時のゲーム設定を保存しました。|다음 실행에 적용할 설정이 저장되었습니다.|游戏设置已保存，下次启动生效。|遊戲設定已儲存，下次啟動生效。
