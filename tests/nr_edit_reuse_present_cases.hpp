@@ -1962,9 +1962,22 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     }
 
 
+    const auto unregister_output = [](Swapchain* registered_output) {
+      addon::output_framerate::DestroyPresentOutput(reinterpret_cast<uintptr_t>(registered_output));
+    };
     for (const uint32_t mask_case : {0u, 1u, 2u}) {
       const bool depth_mask = mask_case != 0;
       const bool motion_mask = mask_case == 2;
+      // On the depth-only mask turn, also expose the live application
+      // interval. A later writer must still invalidate the SR depth proof.
+      std::unique_ptr<Swapchain, decltype(unregister_output)> registered_race(
+          mask_case == 1 ? &output : nullptr, unregister_output);
+      if (registered_race) {
+        addon::output_framerate::RegisterPresentOutput(reinterpret_cast<uintptr_t>(&output),
+            reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(gpu.device.Get())),
+            reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output.swapchain.Get())),
+            output.BackbufferIdentities());
+      }
       if (depth_mask) {
         native::control_mask_enabled = true;
         native::control_mask_mode = native::kControlMaskDepthFar;
@@ -1980,6 +1993,22 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
           upload(motion.Get(), std::array<float, 2>{2.f, -3.f}, NATIVE_INPUT_STATE);
         }
         present_closed_frame();
+        if (registered_race) {
+          const auto first = stats();
+          const auto& stream = native::present_streams.at(&output);
+          const auto interval = stream.application_sequence;
+          const auto source = stream.base_frame_clock.frame;
+          event();
+          const auto repeat = stats();
+          Check(stream.application_sequence == interval + 1 && stream.temporal_source_new
+                    && source.kind == native::present_frame_policy::SourceKind::SR && first.base_complete
+                    && native::present_frame_policy::Classify(stream.base_frame_clock, source)
+                        == native::present_frame_policy::Claim::REPEATED
+                    && repeat.calls == first.calls + 1 && repeat.outputs == first.outputs + 1
+                    && repeat.base_complete && repeat.base_claims == first.base_claims && repeat.base_outputs == first.base_outputs
+                    && repeat.consumed_serial == first.consumed_serial && !stream.temporal_delivery.edited,
+                "a new application callback cannot replace the repeated SR source or claim a fresh temporal edit");
+        }
         reopen();
         swap();
       }
@@ -2004,6 +2033,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       submit();
       retire_game_producer();
       const auto before_race = stats();
+      Check(before_race.base_complete, "Every present race starts with a confirmed history for this output");
       const auto& stream = native::present_streams.at(&output);
       const auto& clock = stream.base_frame_clock;
       const auto previous_frame = clock.frame;
@@ -2038,6 +2068,15 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
           Check(guides != std::end(native::present_guide_sets) && guides->base_frame.sealed && guides->base_frame.attempted
                     && guides->base_frame.queue_entry == producer_entry && order->entered.load() == producer_entry,
                 "Every present race starts after successful SR-to-current-BB identification with an exact queue receipt");
+          if (registered_race) {
+            const auto& owner = native::ordinary_present_attempts.at(&output);
+            const auto& application = stream.temporal_source.pair.current;
+            Check(owner.attempt && owner.pre_effects_full_color && owner.output && owner.output == stream.application_output
+                      && stream.temporal_source_new && !stream.temporal_source_pending && stream.temporal_epoch
+                      && application.output == owner.output && application.source.sequence == stream.application_sequence
+                      && application.source.sequence && stream.fg_multiplier == 1,
+                  "a live application frame overlaps the ordered SR copy before the racing writer");
+          }
           std::jthread concurrent_writer([&] {
             ID3D12CommandList* lists[]{writer.Get()};
             native::HookedQueueExecuteCommandLists(gpu.queue.Get(), 1, lists);
@@ -2140,6 +2179,9 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
                 << " complete=" << raced.base_complete << " recovery_outputs=" << recovered.base_outputs - raced.base_outputs
                 << " recovery_reset=" << model_resets.back() << '\n';
       if (depth_mask) {
+        // Retire the interval before the cleanup frame. The next race tests a
+        // stable output and must not inherit this window's history reset.
+        registered_race.reset();
         if (motion_mask) {
           upload(motion.Get(), std::array<float, 2>{0.f, 0.f}, NATIVE_INPUT_STATE);
         }
@@ -2150,9 +2192,6 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       }
     }
 
-    const auto unregister_output = [](Swapchain* registered_output) {
-      addon::output_framerate::DestroyPresentOutput(reinterpret_cast<uintptr_t>(registered_output));
-    };
     const std::unique_ptr<Swapchain, decltype(unregister_output)> output_registration(&output, unregister_output);
     {
       namespace signal_fault = present_stage_resolution_cases;

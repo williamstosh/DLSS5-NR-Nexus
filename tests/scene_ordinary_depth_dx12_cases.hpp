@@ -468,6 +468,33 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
         "the ordinary retry interval has no private D submissions");
   reach(Mode::READY, "ordinary D recovers after a bounded observation pause");
 
+  // The same decoded PTS can reach two different physical backbuffers.
+  // Only the first delivery advances the tagged source and publishes its edit.
+  auto& media = addon::temporal_media::registry;
+  const auto decoder = media.Open(key, 0);
+  for (const bool repeated : {false, true}) {
+    const auto before = native::present_streams.at(&output).base_frame_clock;
+    geometry.Submit(gpu, back(), 0);
+    finish();
+    Check(media.Decoded(decoder, addon::temporal_media::Resource{output.get_current_back_buffer().handle},
+              {.time = {.ticks = 1, .denominator = 24}, .aperture = {.width = size, .height = size}, .public_pts = true}),
+          "decoded body reaches the current backbuffer");
+    probe.observed = 0;
+    event();
+    const auto& stream = native::present_streams.at(&output);
+    const auto& clock = stream.base_frame_clock;
+    const auto& picture = stream.temporal_media_source;
+    Check(picture.associated && picture.repeated == repeated && !probe.observed
+              && stream.temporal_source_new == !repeated && stream.temporal_delivery.edited == !repeated
+              && native::present_frame_policy::SameProducer(clock.frame, picture.frame.source)
+              && clock.frame.sequence == picture.frame.source.sequence && clock.claims == before.claims + !repeated
+              && clock.outputs == before.outputs + !repeated,
+          "ordinary media keeps its own submitted frame identity and cannot claim a repeat or game depth");
+    native::OnFinishPresent(&output.queue, &output);
+    swap();
+  }
+  media.Close(key);
+
   native::enabled = false;
   addon::sr::enabled = true;
   reach(Mode::SR, "SR-only selection must resolve the genuine current reader");

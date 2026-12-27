@@ -6942,7 +6942,11 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   if (base_frame && recording.model_invoked && !recording.output_ready) return false;
   std::unique_lock<std::shared_mutex> present_order;
   bool frame_ordered = false;
-  const bool observed_application_source = !base_frame && target.temporal_source_generation != 0
+  // A current application interval can overlap an identified SR copy. Its
+  // queue receipt must still cover all writers up to this color submission.
+  const bool observed_application_source = !base_frame
+      && (!identified_frame || target.base_frame.kind != present_frame_policy::SourceKind::SR)
+      && target.temporal_source_generation != 0
       && target.temporal_source_sequence != 0 && static_cast<bool>(target.ordinary_attempt)
       && stream.application_output == target.adaptive_output;
   if (observed_application_source) {
@@ -9598,14 +9602,21 @@ inline void RunPresentPath(
       && screenshot::internal::requires_passthrough_frame.load(std::memory_order_acquire);
   const auto& temporal_pair = stream.temporal_source.pair;
   const auto& application = temporal_pair.current;
-  const bool present_temporal_source = stream.temporal_source_new && !stream.temporal_source_pending
+  // A missing or ambiguous output can skip application observation. An old
+  // window's frame must not displace this backbuffer's ordered SR source.
+  const bool current_output = output && stream.application_output == output;
+  // A new callback for the same proven SR image is not a new application
+  // base. A decoded picture has its own timeline and may supersede the scene.
+  const bool repeated_sr = identified.claim == present_frame_policy::Claim::REPEATED
+      && application.content == temporal_guides::Content::APPLICATION;
+  const bool present_temporal_source = current_output && application.output == output && !repeated_sr
+      && stream.temporal_source_new && !stream.temporal_source_pending
       && temporal_guides::Known(application) && stream.fg_multiplier == 1;
   const bool application_frame = present_temporal_source && !stream.temporal_media_source.associated
       && !comparing_clean_frame && application.content == temporal_guides::Content::APPLICATION
-      && application.output == output && stream.application_output == output
       && application.source.kind == present_frame_policy::SourceKind::APPLICATION
       && application.source.generation == output.generation && application.source.sequence == stream.application_sequence
-      && identified.claim != present_frame_policy::Claim::REPEATED && identified.claim != present_frame_policy::Claim::STALE;
+      && identified.claim != present_frame_policy::Claim::STALE;
   uint64_t comparison_serial = 0;
   if (comparing_clean_frame) {
     for (const PresentGuideSet& set : present_guide_sets) {
@@ -9630,8 +9641,7 @@ inline void RunPresentPath(
   std::vector<std::pair<FenceRef, uint64_t>> waits;
   bool direct_dx12_submission = false;
   uint64_t in_flight_serial = 0;
-  if (!d3d11 && guides == nullptr && !comparing_clean_frame
-      && stream.temporal_fg_owner && stream.temporal_source_new && stream.fg_multiplier == 1) {
+  if (!d3d11 && guides == nullptr && application_frame && stream.temporal_fg_owner) {
     renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
     auto* current = SelectStandaloneNativeGuides(stream, back, native_queue, false);
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -9764,7 +9774,7 @@ inline void RunPresentPath(
   }
   if (guides != nullptr && !target.temporal_native_current
       && (guides->dx11_scene.color || (!comparing_clean_frame
-          && (present_temporal_source || stream.temporal_source_pending || stream.temporal_media_source.associated)))) {
+          && current_output && (present_temporal_source || stream.temporal_source_pending || stream.temporal_media_source.associated)))) {
     // A recent capture can belong to another view, an older application
     // frame or the scene behind a video. It cannot fill a missing field.
     guides = nullptr;
@@ -9797,7 +9807,7 @@ inline void RunPresentPath(
     present_inline_fallback_pending = false;
   }
   if (!comparing_clean_frame && guides != nullptr && stream.fg_multiplier == 1
-      && stream.temporal_source_new && identified.guides != guides && guides->serial == stream.consumed_serial) {
+      && present_temporal_source && identified.guides != guides && guides->serial == stream.consumed_serial) {
     // A previous source's guides are not current merely because the game
     // has stopped updating SR while it presents a new scene or video.
     guides = nullptr;
