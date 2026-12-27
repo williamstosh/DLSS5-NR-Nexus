@@ -59,7 +59,7 @@ namespace NexusSetup
             var dlg=Dialog(T("Settings and presets")+" · "+selected.Name,800,680);var root=new Grid{Margin=new Thickness(18)};
             root.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});root.RowDefinitions.Add(new RowDefinition());root.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});dlg.Content=root;
             var top=Stack();var status=Label(doc.Version+" · "+(doc.IsDraft?"Pending":doc.Reason??T("Ready"))+" "+(doc.PipelineStatus??""),13,Muted);
-            top.Children.Add(status);if(doc.Running)top.Children.Add(Label(T("Game settings are saved for the next launch."),14,Muted));
+            top.Children.Add(status);if(doc.RecoveryRequired){top.Children.Add(Btn("Recover","RecoverGameConfig",async()=>{var result=await Task.Run(()=>config.RecoverConfiguration(doc));status.Text=result.Status+" · "+result.Reason;if(result.Status=="Saved"||result.Status=="Ready")dlg.Close();},true));}if(doc.Running)top.Children.Add(Label(T("Game settings are saved for the next launch."),14,Muted));
             var presets=new WrapPanel();
             foreach(var p in doc.Presets){
                 var item=p;var button=Btn(item.Label,"Preset_"+item.Id,()=>{});button.IsEnabled=item.Available;presets.Children.Add(button);
@@ -79,6 +79,35 @@ namespace NexusSetup
                 var item=p;var button=(Button)presets.Children[presetIndex++];
                 button.Click+=(s,e)=>{try{preview(config.PresetValues(doc,item.Id));}catch(Exception ex){status.Text=ex.Message;}};
             }
+            var slotBar=new WrapPanel();
+            var slotChoice=Combo(new[]{T("Custom")+" 1",T("Custom")+" 2",T("Custom")+" 3"},"CustomSlotChoice");
+            slotChoice.SelectedIndex=0;slotChoice.IsEnabled=!doc.IsDraft&&!doc.Running;slotBar.Children.Add(slotChoice);
+            var slotName=new TextBox{Margin=new Thickness(3),MinWidth=150,MinHeight=32,Background=Surface,Foreground=Text,CaretBrush=Text,BorderBrush=BorderBrushColor};
+            AutomationName(slotName,"CustomSlotName");slotBar.Children.Add(slotName);
+            Func<string> slotId=()=> "custom_slot_"+(slotChoice.SelectedIndex+1);
+            Action refreshSlot=()=>{var current=doc.Presets.FirstOrDefault(x=>x.Id==slotId());slotName.Text=current==null?"":current.Label;};
+            slotChoice.SelectionChanged+=(o,a)=>refreshSlot();refreshSlot();
+            Func<bool,Task> saveSlot=async rename=>{
+                if(doc.IsDraft||doc.Running)return;
+                string id=slotId(),name=slotName.Text;
+                var current=doc.Presets.FirstOrDefault(x=>x.Id==id);
+                if(!rename&&current!=null&&current.Available&&MessageBox.Show(dlg,T("Overwrite custom slot?"),T("Confirm"),MessageBoxButton.OKCancel,MessageBoxImage.Question)!=MessageBoxResult.OK)return;
+                try{
+                    var qualityKeys=new HashSet<string>(doc.Fields.Where(x=>x.Scope=="quality"||x.Scope=="multipass"||x.Key=="NRPresentGuides").Select(x=>x.Key),StringComparer.Ordinal); var edited=changes.Where(x=>qualityKeys.Contains(x.Key)).ToDictionary(x=>x.Key,x=>x.Value,StringComparer.Ordinal);
+                    var result=await Task.Run(()=>rename?config.RenameCustomSlot(doc,id,name):config.SaveCustomSlot(doc,id,name,edited));
+                    if(result.Status=="Conflict"&&!rename&&MessageBox.Show(dlg,result.Reason,T("Confirm"),MessageBoxButton.OKCancel,MessageBoxImage.Question)==MessageBoxResult.OK)
+                        result=await Task.Run(()=>config.SaveCustomSlot(doc,id,name,edited,true));
+                    status.Text=T(result.Status)+" · "+result.Reason;
+                    if(result.Status=="Saved"){
+                        doc=await Task.Run(()=>config.Open(exe,ver,native,source,carrier,IsRunning(exe,carrier)));
+                        int index=0;foreach(var value in doc.Presets){if(index>=presets.Children.Count)break;var button=(Button)presets.Children[index++];button.Content=T(value.Label);button.IsEnabled=value.Available;}
+                        refreshSlot();
+                    }
+                }catch(Exception ex){status.Text=ex.Message;}
+            };
+            var storeSlot=Btn("Save custom slot","SaveCustomSlot",async()=>await saveSlot(false));storeSlot.IsEnabled=slotChoice.IsEnabled;slotBar.Children.Add(storeSlot);
+            var renameSlot=Btn("Rename","RenameCustomSlot",async()=>await saveSlot(true));renameSlot.IsEnabled=slotChoice.IsEnabled;slotBar.Children.Add(renameSlot);
+            top.Children.Add(slotBar);
             foreach(var group in doc.Fields.Where(f=>f.Scope!="internal").GroupBy(f=>f.Group??T("Advanced"))){
                 var children=Stack();var expander=new Expander{Header=T(group.Key),Content=children,Foreground=Text,Margin=new Thickness(0,5,0,5)};
                 bool built=false;expander.Expanded+=(s,e)=>{
@@ -110,7 +139,7 @@ namespace NexusSetup
                 };
                 groups.Children.Add(expander);
             }
-            var bar=new WrapPanel();
+            var bar=new WrapPanel(); var scopes=new[]{new KeyValuePair<string,string>("quality",T("Quality")),new KeyValuePair<string,string>("quality-multipass",T("Quality + Multi-Pass")),new KeyValuePair<string,string>("full",T("Full backup"))};var scopeBox=new ComboBox{ItemsSource=scopes,DisplayMemberPath="Value",SelectedValuePath="Key",SelectedIndex=0,MinWidth=130,Margin=new Thickness(3)}; AutomationName(scopeBox,"PresetScope");bar.Children.Add(scopeBox);Func<string> scope=()=>Convert.ToString(scopeBox.SelectedValue??"quality");
             bar.Children.Add(Btn("Save","SaveGameSettings",async()=>{
                 try{
                     var saved=await Task.Run(()=>config.Save(doc,changes));
@@ -123,9 +152,9 @@ namespace NexusSetup
                     else status.Text=saved.Reason;
                 }catch(Exception ex){status.Text=ex.Message;}
             },true));
-            bar.Children.Add(Btn("Reset","ResetGameSettings",()=>{try{preview(config.ResetValues(doc,"quality"));}catch(Exception ex){status.Text=ex.Message;}}));
+            bar.Children.Add(Btn("Reset","ResetGameSettings",()=>{try{preview(config.ResetValues(doc,scope()));}catch(Exception ex){status.Text=ex.Message;}}));
             bar.Children.Add(Btn("Import","ImportGamePreset",()=>{var file=new Microsoft.Win32.OpenFileDialog{Filter="NR Nexus (*.nrnexus.json)|*.nrnexus.json"};if(file.ShowDialog(dlg)==true)try{preview(config.ImportPreset(doc,file.FileName));}catch(Exception ex){status.Text=ex.Message;}}));
-            bar.Children.Add(Btn("Export","ExportGamePreset",()=>{var file=new Microsoft.Win32.SaveFileDialog{Filter="NR Nexus (*.nrnexus.json)|*.nrnexus.json",AddExtension=true,DefaultExt=".nrnexus.json"};if(file.ShowDialog(dlg)==true)try{config.ExportPreset(doc,file.FileName,"quality");status.Text=T("Export");}catch(Exception ex){status.Text=ex.Message;}}));
+            bar.Children.Add(Btn("Export","ExportGamePreset",()=>{var file=new Microsoft.Win32.SaveFileDialog{Filter="NR Nexus (*.nrnexus.json)|*.nrnexus.json",AddExtension=true,DefaultExt=".nrnexus.json"};if(file.ShowDialog(dlg)==true)try{var oldValues=new Dictionary<NnmConfigField,string>();foreach(var field in doc.Fields.Where(x=>changes.ContainsKey(x.Key))){oldValues[field]=field.Value;field.Value=changes[field.Key];}try{config.ExportPreset(doc,file.FileName,scope());status.Text=T("Export");}finally{foreach(var item in oldValues)item.Key.Value=item.Value;}}catch(Exception ex){status.Text=ex.Message;}}));
             bar.Children.Add(Btn("Cancel","CloseGameSettings",()=>dlg.Close()));Row(root,bar,2);dlg.ShowDialog();
         }
         static void AutomationName(FrameworkElement control,string name){System.Windows.Automation.AutomationProperties.SetName(control,name);System.Windows.Automation.AutomationProperties.SetAutomationId(control,name);}
