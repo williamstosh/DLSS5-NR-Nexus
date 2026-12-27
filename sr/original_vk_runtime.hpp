@@ -43,9 +43,9 @@ inline scene_feed::Demand OriginalGuideDemand() noexcept {
 
 inline bool WantsOriginalGuides() noexcept { return OriginalGuideDemand().Any(); }
 
-// A successful provider call gives a color identity, not a license to invent
-// an image layout. Use only a single owned, transferable subresource that this
-// command buffer was actually seen to put in the declared layout.
+// FFX declares the incoming resource state. XeSS requires read-only inputs.
+// The game can prepare that layout in a previous recording. A conflicting
+// observation in this one still rules out the affected plane.
 inline bool OriginalPlane(reshade::api::device* api, const owner::ComputeShadow& shadow, const ResourceVk& sdk, VkImage image,
                           VkImageView view, VkFormat format, VkImageLayout layout, Input kind,
                           uint32_t width, uint32_t height, NVSDK_NGX_ImageViewInfo_VK& plane) {
@@ -58,7 +58,8 @@ inline bool OriginalPlane(reshade::api::device* api, const owner::ComputeShadow&
   const resource handle{reinterpret_cast<uint64_t>(image)};
   const auto desc = api->get_resource_desc(handle);
   if (desc.type != resource_type::texture_2d || desc.texture.samples != 1 || desc.texture.depth_or_layers != 1
-      || desc.texture.levels != 1 || ((desc.usage & resource_usage::copy_source) == 0 && !(kind == Input::DEPTH && view))
+      || desc.texture.levels != 1 || ((desc.usage & resource_usage::copy_source) == 0
+          && !(kind == Input::DEPTH && view && layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
       || !nexus::SubrectFits(sdk.x, sdk.y, width, height, desc.texture.width, desc.texture.height)) return false;
   if (view) {
     const resource_view id{reinterpret_cast<uint64_t>(view)};
@@ -76,8 +77,9 @@ inline bool OriginalPlane(reshade::api::device* api, const owner::ComputeShadow&
                         || format == VK_FORMAT_D24_UNORM_S8_UINT) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
   // SnapshotGuidePlanes copies to a buffer. A transfer source already has
   // the required layout, so both barriers only order the copy in this case.
-  if (sdk.range.aspectMask != aspects || state == shadow.image_states.end() || state->second.ownership_transfer
-      || state->second.layout != layout || !(state->second.aspects & aspects)
+  if (sdk.range.aspectMask != aspects
+      || (state != shadow.image_states.end() && (state->second.ownership_transfer
+          || state->second.layout != layout || !(state->second.aspects & aspects)))
       || (layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && layout != VK_IMAGE_LAYOUT_GENERAL
           && layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)) return false;
   plane.Image = image;
@@ -150,13 +152,13 @@ inline provider_activity::FinishVk PrepareOriginalGuides(const FrameVk& frame, c
   const auto snapshot = owner::SnapshotGuidePlanes(target.owner.get(), *record, list, shadow, commands, color.image, barrier, copy);
   auto& guides = record->guides;
   if (want_motion) {
-    guides.motion = snapshot(&motion, 0, frame.motion.x, frame.motion.y, input.motionWidth, input.motionHeight);
+    guides.motion = snapshot(&motion, 0, frame.motion.x, frame.motion.y, input.motionWidth, input.motionHeight, input.motionLayout);
     guides.motion_to_uv_x = input.motionScaleX / input.motionWidth;
     guides.motion_to_uv_y = input.motionScaleY / input.motionHeight;
     guides.motion_jittered = input.motionJittered;
   }
   if (want_depth) {
-    guides.depth = snapshot(&depth, 1, frame.depth.x, frame.depth.y, input.renderWidth, input.renderHeight);
+    guides.depth = snapshot(&depth, 1, frame.depth.x, frame.depth.y, input.renderWidth, input.renderHeight, input.depthLayout);
     guides.depth_inverted = nexus::ResolveDepthInverted(
         input.depthInverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0u);
   }

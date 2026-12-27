@@ -341,7 +341,7 @@ inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& re
   using namespace reshade::api;
   auto* api = record.api;
   return [=, &record](const NVSDK_NGX_ImageViewInfo_VK* input, uint32_t index, uint32_t x, uint32_t y,
-                             uint32_t width, uint32_t height) {
+                             uint32_t width, uint32_t height, VkImageLayout sdk_layout = VK_IMAGE_LAYOUT_UNDEFINED) {
     if (input == nullptr || width == 0 || height == 0 || x > input->Width || width > input->Width - x
         || y > input->Height || height > input->Height - y || input->Image == color) {
       return vulkan_backend::NativeGuidePlane{};
@@ -368,6 +368,16 @@ inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& re
     }
     if (state && (state->ownership_transfer || state->layout == VK_IMAGE_LAYOUT_UNDEFINED
                   || state->layout == VK_IMAGE_LAYOUT_PREINITIALIZED)) return vulkan_backend::NativeGuidePlane{};
+    if (sdk_layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+      if (state && state->layout != sdk_layout) return vulkan_backend::NativeGuidePlane{};
+      if (!state && input->Format != VK_FORMAT_D24_UNORM_S8_UINT) {
+        state = ComputeShadow::ImageState{sdk_layout, subresource.aspectMask};
+      } else if (!state && sdk_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        // A depth-only SDK view cannot establish the stencil layout for a
+        // combined transition. In-place sampling requires the SRV layout.
+        return vulkan_backend::NativeGuidePlane{};
+      }
+    }
     const bool transferable = (desc.usage & resource_usage::copy_source) != 0;
     // Some SR depth views permit sampling but not transfer. Read them in
     // place when the game already put the view in the descriptor layout.

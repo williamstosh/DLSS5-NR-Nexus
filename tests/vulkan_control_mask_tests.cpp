@@ -3296,7 +3296,27 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           const bool transfer_motion = fields == FieldCase::NO_DEPTH;
           fallback.motion.layout = transfer_motion ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
           auto request = transfer_motion ? sr::provider_activity::IndependentInputsVk(fallback, inputs.runtime) : inputs;
-          Check(!prepare(request), "no copy without current layout evidence");
+          const bool fg_only = fields == FieldCase::FG_ONLY;
+          if (fg_only) {
+            auto general = raw;
+            general.depth.state = game_inputs::abi::ffx::kStateUnorderedAccess;
+            Check(!game_inputs::ReadFfxVk(general, {true, game_inputs::abi::ffx::kDepthInverted, width, height}, request)
+                      && request.depth.layout == VK_IMAGE_LAYOUT_GENERAL,
+                  "FFX exposes incoming GENERAL depth separately from read-only motion");
+            fallback.depth.layout = VK_IMAGE_LAYOUT_GENERAL;
+          }
+          if (success && !intermediate && fields == FieldCase::PAIR) {
+            auto* shadow = addon::vk::Shadow(&command_list);
+            using State = addon::vk::ComputeShadow::ImageState;
+            for (const auto conflict : {State{VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_ASPECT_COLOR_BIT},
+                                         State{VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_ASPECT_COLOR_BIT},
+                                         State{VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, true}}) {
+              shadow->image_states[depth.image.handle] = shadow->image_states[motion.image.handle] = conflict;
+              Check(!prepare(request), "discard, mismatched layout and ownership transfer override the SDK");
+            }
+            shadow->image_states.erase(depth.image.handle);
+            shadow->image_states.erase(motion.image.handle);
+          }
           for (const auto* guide : {&depth, &motion}) {
             command_list.barrier(1, &guide->image, &sampled, &copy_dest);
             const float values[] = {.25f, -.5f, 0.f, 0.f};
@@ -3309,6 +3329,14 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .image = guide->ngx.Resource.ImageViewInfo.Image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
             addon::vk::ObserveImageBarriers(context.command_buffer, 1, &transition);
+          }
+          if (fg_only || xess) {
+            if (fg_only) command_list.barrier(1, &depth.image, &sampled, &storage);
+            SubmitAndWait(context);
+            begin_frame();
+            const auto& states = addon::vk::Shadow(&command_list)->image_states;
+            Check(!states.contains(depth.image.handle) && !states.contains(motion.image.handle),
+                  "the game prepared both SDK inputs in a previous recording");
           }
           auto alias = inputs;
           alias.depth.image = alias.motion.image = vk_test::ApiHandle(fallback.output.image);
@@ -3329,7 +3357,6 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
             request.jitterX = std::numeric_limits<float>::quiet_NaN();
             request.jitteredMotion = fields == FieldCase::BAD_JITTER;
           }
-          const bool fg_only = fields == FieldCase::FG_ONLY;
           const auto saved_engine = addon::independent_fg_startup_engine.load();
           const auto saved_model = addon::dlss_mfg_startup.load();
           const auto saved_fg = addon::independent_fg_enabled.load();
@@ -3374,11 +3401,28 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
                 context.command_buffer, fallback.motion.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &region);
             command_list.barrier(1, &motion.image, &copy_source, &sampled);
           }
+          if (fg_only || xess) {
+            const auto& pair = record->guides;
+            Check(pair.motion.buffer && pair.depth.buffer, "both declared layouts produced real copies");
+            const VkMemoryBarrier visible{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+            context.DeviceProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(context.command_buffer,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &visible, 0, nullptr, 0, nullptr);
+            const auto copy = context.DeviceProc<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer");
+            const VkBufferCopy mv{0, 0, sizeof(float) * 2}, z{0, sizeof(float) * 2, sizeof(float)};
+            copy(context.command_buffer, pair.motion.buffer, readback.buffer, 1, &mv);
+            copy(context.command_buffer, pair.depth.buffer, readback.buffer, 1, &z);
+          }
           Check(!record->SubmittedGuides().HasMotion() && !record->SubmittedGuides().depth.buffer,
                 "SDK return alone is not queue acceptance");
           vk_test::Require(context.DeviceProc<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(context.command_buffer),
                            "end original SDK copy");
           SubmitRecordedAndWait(context, true);
+          if (fg_only || xess) {
+            const float expected[] = {.25f, -.5f, .25f};
+            Check(std::memcmp(pixels, expected, sizeof(expected)) == 0,
+                  "SDK-only layouts preserve actual motion and depth across recordings");
+          }
           if (transfer_motion) {
             const float expected[] = {.25f, -.5f};
             Check(std::memcmp(pixels, expected, sizeof(expected)) == 0, "original transfer source retains its motion vector");
@@ -3421,6 +3465,12 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
             const auto replay = addon::vk::SubmittedPresentGuides(transferred, exact);
             Check(!replay.HasMotion() && !replay.depth.buffer,
                   "a real command-buffer replay revokes original SDK guides");
+            if (fg_only) {
+              begin_frame();
+              command_list.barrier(1, &depth.image, &storage, &sampled);
+              SubmitAndWait(context);
+              fallback.depth.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            }
             if (xess) {
               // The same padded output also owns SR when no guide can be copied.
               ++transferred.acquire_id;
