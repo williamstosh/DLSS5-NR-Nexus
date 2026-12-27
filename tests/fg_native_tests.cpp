@@ -5764,10 +5764,13 @@ struct PresentFaceProxy {
 
 struct PresentFaceDevice final : nr::test::vk::DeviceApiStubs {
   ID3D12Device* native = nullptr;
+  uint64_t real_rtv = 0;
+  reshade::api::resource real_target{};
   uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(native); }
   reshade::api::device_api get_api() const override { return reshade::api::device_api::d3d12; }
   reshade::api::resource get_resource_from_view(reshade::api::resource_view view) const override {
-    // The DX12 fixture uses the address of the viewed texture as its synthetic RTV.
+    if (real_rtv != 0 && view.handle == real_rtv) return real_target;
+    // The DX12 fixture otherwise uses the viewed texture address as its synthetic RTV.
     return {view.handle};
   }
 };

@@ -449,6 +449,7 @@ struct StandaloneSceneWrite {
   bool conflicting_copies = false;
   uint64_t operation = 0;
   bool native_whole_copy = false;
+  bool ordinary_full_clear = false;
 
   void ObserveNextWrite(const StandaloneSceneWrite& next) {
     operation = next.operation;
@@ -552,10 +553,15 @@ struct PresentGuideSet {
   };
   std::vector<PriorBufferWrite> dx12_prior_buffer_writes;
 
+  bool OrdinaryGuideReader() const {
+    const auto frontend = dx12_guide_read ? dx12_guide_read->frontend_owner.lock() : nullptr;
+    return frontend && frontend->ordinary_nr;
+  }
   void ObservePendingBufferWrites(std::span<const StandaloneSceneWrite> writes) {
     const std::lock_guard lock(submission::tracker_mutex);
     for (const auto& write : writes) {
-      if (write.output != dx12_ordered_sr_output || write.recording == sr_recording || write.recording->closed.load()) continue;
+      if (write.output != dx12_ordered_sr_output || write.recording == sr_recording || write.recording->closed.load()
+          || (write.ordinary_full_clear && !OrdinaryGuideReader())) continue;
       if (write.recording->submitted.load()) {
         // A replay does not call the Copy hook again. Its old execution
         // cannot qualify as a new write or disqualify this SR by itself.
@@ -707,11 +713,10 @@ struct PresentGuideSet {
       const std::lock_guard lock(submission::tracker_mutex);
       if (ReplayedBufferWriteLocked(resource, generation)) return false;
     }
-    const auto frontend = dx12_guide_read ? dx12_guide_read->frontend_owner.lock() : nullptr;
-    const bool ordinary = frontend && frontend->ordinary_nr;
-    bool found = false;
+    const bool ordinary = OrdinaryGuideReader();
+    const StandaloneSceneWrite* found = nullptr;
     for (const auto& write : dx12_ordered_writes) {
-      if (write.resource != resource || write.resource_generation != generation
+      if (write.ordinary_full_clear || write.resource != resource || write.resource_generation != generation
           || write.output != dx12_ordered_sr_output || !write.recording->submitted.load()) continue;
       if (found || !write.full_copy || !write.recording->commands_closed.load()
           || !write.copy_source || !write.copy_source_generation || write.copy_source == native_motion_source
@@ -735,9 +740,16 @@ struct PresentGuideSet {
       } else if (!OrderedFinalCopy(write)) {
         return false;
       }
-      found = true;
+      found = &write;
     }
-    return found;
+    if (!found || !ordinary) return found != nullptr;
+    const std::lock_guard lock(submission::tracker_mutex);
+    return std::ranges::none_of(dx12_ordered_writes, [&](const auto& clear) {
+      if (!clear.ordinary_full_clear || clear.resource != resource || clear.resource_generation != generation
+          || clear.output != dx12_ordered_sr_output || !clear.recording->submitted.load()) return false;
+      if (clear.recording == found->recording) return clear.operation > found->operation;
+      return !clear.recording->guide_order.Precedes(found->recording->guide_order);
+    });
   }
   // Canonical IUnknown identities of the original SR resources. Use the
   // camera's original resource interface for any texture access.
@@ -3708,7 +3720,8 @@ inline bool InstallMixedPresentCopyHooks(ID3D12GraphicsCommandList* list, bool u
 
 inline void ObserveStandaloneSceneWrite(ID3D12GraphicsCommandList* list, ID3D12Resource* destination,
                                          const PresentGuideSet* exact_producer = nullptr,
-                                         ID3D12Resource* full_copy_source = nullptr, bool native_whole = false) {
+                                         ID3D12Resource* full_copy_source = nullptr, bool native_whole = false,
+                                         bool ordinary_full_clear = false) {
   if (destination == nullptr || SuppressCommandStateObservation()
       || !ObservesNativeSrGuides()
       || temporal_backend::IsCameraNeutralCommandsDx12(list)) return;
@@ -3718,7 +3731,7 @@ inline void ObserveStandaloneSceneWrite(ID3D12GraphicsCommandList* list, ID3D12R
   auto& watch = standalone_sr_watch;
   // The next SR may rotate to a different texture. Only inspect explicit
   // writes to scene-sized intermediates, never a draw or a global barrier.
-  if (!output && !sr::SourceScope::current && watch.MayWriteScene(destination)) {
+  if (!ordinary_full_clear && !output && !sr::SourceScope::current && watch.MayWriteScene(destination)) {
     std::optional<RuntimeLock> lock;
     if (!HoldingRuntimeLock()) lock.emplace(runtime_mutex);
     auto* capture = watch.target;
@@ -3769,6 +3782,7 @@ inline void ObserveStandaloneSceneWrite(ID3D12GraphicsCommandList* list, ID3D12R
   const auto stream = present_streams.find(reinterpret_cast<const void*>(owner.swapchain));
   if (stream == present_streams.end() || (!stream->second.temporal_fg_owner && !stream->second.OrdinarySrReader())
       || stream->second.application_output != output || stream->second.standalone_dx12_queue == nullptr) return;
+  if (ordinary_full_clear && (!stream->second.OrdinarySrReader() || stream->second.temporal_fg_owner)) return;
   const auto generation = AdaptiveResourceGeneration(destination);
   auto recording = submission::ObserveRecording(list);
   if (generation == 0 || recording == nullptr) return;
@@ -3785,11 +3799,12 @@ inline void ObserveStandaloneSceneWrite(ID3D12GraphicsCommandList* list, ID3D12R
       .full_copy = full_copy,
       .copy_source = full_copy ? reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(full_copy_source)) : 0,
       .copy_source_generation = full_copy ? AdaptiveResourceGeneration(full_copy_source) : 0,
-      .operation = native_guide_queue::NextOperation(), .native_whole_copy = full_copy && native_whole};
+      .operation = native_guide_queue::NextOperation(), .native_whole_copy = full_copy && native_whole,
+      .ordinary_full_clear = ordinary_full_clear};
   const auto enroll = [&](auto* writes) {
     const auto existing = std::ranges::find_if(*writes, [&](const auto& write) {
       return write.recording == observed.recording && write.resource == resource
-          && write.resource_generation == generation;
+          && write.resource_generation == generation && write.ordinary_full_clear == ordinary_full_clear;
     });
     if (existing == writes->end()) {
       writes->push_back(observed);
@@ -3804,9 +3819,11 @@ inline void ObserveStandaloneSceneWrite(ID3D12GraphicsCommandList* list, ID3D12R
     // Retain the first exact copy too. A later overwrite can invalidate its
     // direct proof, but may never claim the earlier SR read for another image.
     if (capture.dx12_ordered_sr_output == output
-        && capture.captured_ns > stream->second.standalone_source_begin_ns && !copy.sealed) {
+        && capture.captured_ns > stream->second.standalone_source_begin_ns && !copy.sealed
+        && (!ordinary_full_clear || capture.OrdinaryGuideReader())) {
       enroll(&capture.dx12_ordered_writes);
     }
+    if (ordinary_full_clear) continue;
     const auto scene_resource = (copy.copied ? copy.destination : capture.sr_source.resource);
     const auto scene_generation = (copy.copied ? copy.destination_generation : capture.sr_source.resource_generation);
     if (!capture.observes_scene_writes || capture.d3d11 || capture.sr_recording == nullptr
@@ -8070,6 +8087,26 @@ inline reshade::api::resource CurrentMediaColorTarget(ID3D12GraphicsCommandList*
   return list_owner->second->get_resource_from_view({descriptor.ptr});
 }
 
+inline void ObserveOrdinaryFullClear(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE descriptor,
+                                     std::span<const D3D12_RECT> rects) {
+  if (!native_guide_queue::GuideFrontend::HasOrdinaryReaders()) return;
+  reshade::api::resource resource;
+  {
+    std::shared_lock lock(media_color_device_mutex);
+    resource = CurrentMediaColorTarget(list, descriptor, nullptr, nullptr);
+  }
+  auto* const target = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(resource.handle));
+  if (!target) return;
+  if (!rects.empty()) {
+    const auto desc = target->GetDesc();
+    if (std::ranges::none_of(rects, [&](const auto& rect) {
+          return rect.left <= 0 && rect.top <= 0 && rect.right > 0 && rect.bottom > 0
+              && static_cast<uint64_t>(rect.right) >= desc.Width && static_cast<uint32_t>(rect.bottom) >= desc.Height;
+        })) return;
+  }
+  ObserveStandaloneSceneWrite(list, target, nullptr, nullptr, false, true);
+}
+
 inline void RecordNativeMediaColorClear(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE descriptor,
                                         std::span<const D3D12_RECT> rects) {
   std::shared_lock lock(media_color_device_mutex);
@@ -8121,9 +8158,11 @@ inline void STDMETHODCALLTYPE HookedNativeMediaColorClear(ID3D12GraphicsCommandL
     temporal_backend::standalone_camera_source::NativeDepthOverwrite(list, destination);
   }
   GuardHook([&] { native_renderer::OnClear(list, descriptor.ptr); });
-  if (!temporal_media::registry.HasBindings() || color == nullptr || (rect_count != 0 && rects == nullptr)
-      || !HasNativeMediaRecordingReset(list)) return;
-  GuardHook([&] { RecordNativeMediaColorClear(list, descriptor, {rects, rect_count}); });
+  if (color == nullptr || (rect_count != 0 && rects == nullptr) || !HasNativeMediaRecordingReset(list)) return;
+  GuardHook([&] { ObserveOrdinaryFullClear(list, descriptor, {rects, rect_count}); });
+  if (temporal_media::registry.HasBindings()) {
+    GuardHook([&] { RecordNativeMediaColorClear(list, descriptor, {rects, rect_count}); });
+  }
 }
 
 inline void STDMETHODCALLTYPE HookedNativeMediaBeginPass(ID3D12GraphicsCommandList4* list, UINT count,
@@ -8142,11 +8181,15 @@ inline void STDMETHODCALLTYPE HookedNativeMediaBeginPass(ID3D12GraphicsCommandLi
     native_renderer::Boundary(list);
     for (UINT i = 0; colors && i < count; ++i) native_renderer::OnClear(list, colors[i].cpuDescriptor.ptr);
   });
-  if (colors == nullptr || !temporal_media::registry.HasBindings() || !HasNativeMediaRecordingReset(list)) return;
+  if (colors == nullptr || !HasNativeMediaRecordingReset(list)) return;
+  const bool media = temporal_media::registry.HasBindings();
+  const bool ordinary = native_guide_queue::GuideFrontend::HasOrdinaryReaders();
+  if (!media && !ordinary) return;
   GuardHook([&] {
     for (UINT index = 0; index < count; ++index) {
       if (colors[index].BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR) {
-        RecordNativeMediaColorClear(list, colors[index].cpuDescriptor, {});
+        if (ordinary) ObserveOrdinaryFullClear(list, colors[index].cpuDescriptor, {});
+        if (media) RecordNativeMediaColorClear(list, colors[index].cpuDescriptor, {});
       }
     }
   });

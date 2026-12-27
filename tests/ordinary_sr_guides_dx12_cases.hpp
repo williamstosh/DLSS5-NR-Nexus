@@ -69,11 +69,49 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
             && native::InstallPresentSourceHooks(gpu.list.Get()),
         "record game postprocessing through the real list and Copy hooks");
 
-  enum class SceneCopy { SR_CHAIN, OTHER, OTHER_AFTER_TRANSITION, OTHER_AFTER_SR_COPY, REPLACED_SR_CHAIN };
+  struct ColorList final : nr::test::vk::CommandListApiStubs {
+    ID3D12GraphicsCommandList* native_list = nullptr;
+    reshade::api::device* host_device = nullptr;
+    uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(native_list); }
+    reshade::api::device* get_device() override { return host_device; }
+  } host_list;
+  host_list.native_list = gpu.list.Get();
+  host_list.host_device = &output.device;
+  const D3D12_DESCRIPTOR_HEAP_DESC rtv_desc{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1};
+  ComPtr<ID3D12DescriptorHeap> rtv_heap;
+  Check(SUCCEEDED(gpu.device->CreateDescriptorHeap(&rtv_desc, IID_PPV_ARGS(&rtv_heap))), "create an actual RTV");
+  const auto rtv = rtv_heap->GetCPUDescriptorHandleForHeapStart();
+  native::RememberMediaColorDevice(&output.device);
+  native::RememberMediaColorList(&host_list);
+  const auto forget_views = [&](void*) {
+    native::ForgetMediaColorDevice(&output.device);
+    output.device.real_rtv = 0;
+    output.device.real_target = {};
+  };
+  const std::unique_ptr<void, decltype(forget_views)> color_registration(&output, forget_views);
+  const auto clear_backbuffer = [&](ID3D12GraphicsCommandList* list, ID3D12Resource* back, bool partial) {
+    gpu.Transition(back, fixture::PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    gpu.device->CreateRenderTargetView(back, nullptr, rtv);
+    output.device.real_rtv = rtv.ptr;
+    output.device.real_target = {reinterpret_cast<uintptr_t>(back)};
+    native::RememberMediaColorView(&output.device, output.device.real_target,
+                                   reshade::api::resource_usage::render_target, {}, {rtv.ptr});
+    const float replacement[]{.95f, .05f, .1f, 1.f};
+    const D3D12_RECT partial_rect{0, 0, 1, 1};
+    list->ClearRenderTargetView(rtv, replacement, partial ? 1 : 0, partial ? &partial_rect : nullptr);
+    gpu.Transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, fixture::PRESENT);
+  };
+
+  enum class SceneCopy {
+    SR_CHAIN, OTHER, OTHER_AFTER_TRANSITION, OTHER_AFTER_SR_COPY, REPLACED_SR_CHAIN,
+    EARLY_CLEAR, LATE_CLEAR, PARTIAL_CLEAR,
+  };
   const auto compose = [&](SceneCopy scene_copy = SceneCopy::SR_CHAIN) {
     auto* const list = gpu.list.Get();
     auto* const back = application_color();
-    const bool use_middle = scene_copy == SceneCopy::SR_CHAIN || scene_copy == SceneCopy::REPLACED_SR_CHAIN;
+    const bool use_middle = scene_copy == SceneCopy::SR_CHAIN || scene_copy == SceneCopy::REPLACED_SR_CHAIN
+        || scene_copy == SceneCopy::EARLY_CLEAR || scene_copy == SceneCopy::LATE_CLEAR
+        || scene_copy == SceneCopy::PARTIAL_CLEAR;
     const bool copy_sr = use_middle || scene_copy == SceneCopy::OTHER_AFTER_SR_COPY;
     list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
     if (scene_copy != SceneCopy::OTHER) {
@@ -87,9 +125,13 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     if (use_middle) {
       gpu.Transition(postprocess.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
     }
+    if (scene_copy == SceneCopy::EARLY_CLEAR) clear_backbuffer(list, back, false);
     gpu.Transition(back, fixture::PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
     list->CopyResource(back, use_middle ? postprocess.Get() : other_scene.Get());
     gpu.Transition(back, D3D12_RESOURCE_STATE_COPY_DEST, fixture::PRESENT);
+    if (scene_copy == SceneCopy::LATE_CLEAR || scene_copy == SceneCopy::PARTIAL_CLEAR) {
+      clear_backbuffer(list, back, scene_copy == SceneCopy::PARTIAL_CLEAR);
+    }
     if (use_middle) {
       gpu.Transition(postprocess.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     }
@@ -151,7 +193,9 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
 
   uint64_t signal_value = 0;
   const auto check_delivery = [&](bool application_wait, Inputs inputs = Inputs::PAIR, SceneCopy scene_copy = SceneCopy::SR_CHAIN) {
-    const bool verified_scene = application_wait && scene_copy == SceneCopy::SR_CHAIN;
+    const bool expected_copy = scene_copy == SceneCopy::SR_CHAIN || scene_copy == SceneCopy::EARLY_CLEAR
+        || scene_copy == SceneCopy::PARTIAL_CLEAR;
+    const bool verified_scene = application_wait && expected_copy;
     const bool expect_motion = inputs != Inputs::DEPTH;
     const bool expect_depth = inputs != Inputs::MOTION;
     const auto previous_capture = native::present_capture_serial;
@@ -291,9 +335,9 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
                 native::kAdaptiveOutputIdentityGuid, &generation_bytes, &buffer_generation))
               && generation_bytes == sizeof(buffer_generation) && buffer_generation,
           "the active backbuffer write carries an observed resource generation");
-    if (scene_copy == SceneCopy::SR_CHAIN) {
-      Check(capture->HasOrderedScene(buffer, buffer_generation) == application_wait,
-            "the healthy submitted Copy closure requires the actual application dependency");
+    if (expected_copy || scene_copy == SceneCopy::LATE_CLEAR) {
+      Check(capture->HasOrderedScene(buffer, buffer_generation) == verified_scene,
+            "the current Copy closure rejects a later full RTV clear and permits an earlier or partial clear");
     } else {
       const auto copy_source = identity(scene_copy == SceneCopy::REPLACED_SR_CHAIN ? postprocess.Get() : other_scene.Get());
       Check(std::ranges::any_of(capture->dx12_ordered_writes, [&](const auto& write) {
@@ -363,6 +407,9 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     check_delivery(true, Inputs::PAIR, SceneCopy::OTHER_AFTER_TRANSITION);
     check_delivery(true, Inputs::PAIR, SceneCopy::OTHER_AFTER_SR_COPY);
     check_delivery(true, Inputs::PAIR, SceneCopy::REPLACED_SR_CHAIN);
+    check_delivery(true, Inputs::PAIR, SceneCopy::LATE_CLEAR);
+    check_delivery(true, Inputs::PAIR, SceneCopy::EARLY_CLEAR);
+    check_delivery(true, Inputs::PAIR, SceneCopy::PARTIAL_CLEAR);
   }
   for (const auto inputs : {Inputs::MOTION, Inputs::DEPTH, Inputs::NO_JITTER, Inputs::PAIR}) {
     warm(inputs);
