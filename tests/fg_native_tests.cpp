@@ -6952,6 +6952,76 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
           tags::Retire(viewport);
         }
+        {
+          namespace addon = renodx::addons::dlss5;
+          namespace activity = addon::sr::provider_activity;
+          funnel_accounting_tests::Restore restore;
+          restore.Atomic(&activity::original_reader12);
+          activity::original_reader12.store(&native::original_reader12);
+          auto sdk = activity::OriginalContext12::Create();
+          ComPtr<ID3D12Resource> intermediate_color;
+          Check(native::CreateScratchTexture(gpu.device.Get(), 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    &intermediate_color, L"Shared game SR output"), "offscreen SR color for the independent frontend");
+          const auto shared = [&](bool have_motion) {
+            const auto sequence = ++sr.sr_sequence;
+            direct.temporal_source.pair.current = {.output = direct.application_output,
+                .source = {.kind = native::present_frame_policy::SourceKind::APPLICATION, .source = owner,
+                    .generation = direct.application_output.generation, .sequence = sequence},
+                .time = {.ticks = 101}, .region = {.width = 8, .height = 8}};
+            direct.standalone_source.source_sequence = sequence;
+            direct.standalone_source_begin_ns = direct.application_time_ns;
+            const auto before = native::present_capture_serial;
+            const auto call = activity::BeginOriginal12(sdk);
+            auto* const list = gpu.list.Get();
+            list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+            constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            constexpr auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            gpu.Transition(intermediate_color.Get(), uav, D3D12_RESOURCE_STATE_COPY_DEST);
+            list->CopyResource(intermediate_color.Get(), source.Get());
+            gpu.Transition(intermediate_color.Get(), D3D12_RESOURCE_STATE_COPY_DEST, uav);
+            const addon::sr::FrameDx12 original{
+                .source = addon::sr::Source::FFX, .context = 42, .command_list = list,
+                .color = {source.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE},
+                .motion = {have_motion ? motion.Get() : nullptr, srv},
+                .depth = {have_motion ? nullptr : depth.Get(), srv}, .output = {intermediate_color.Get(), uav},
+                .render_width = 8, .render_height = 8, .output_width = 8, .output_height = 8,
+                .jitter_x = .25f, .jitter_y = -.125f, .mv_scale_x = 1.f, .mv_scale_y = 1.f, .depth_inverted = true};
+            Check(activity::ObserveOriginal12(original, call), "the provider observed a successful game SR call");
+            auto* const candidate = std::ranges::max_element(native::present_guide_sets, {}, &native::PresentGuideSet::serial);
+            Check(candidate->serial > before && candidate->provider12.sequence == call.sequence
+                      && candidate->dx12_ordered_sr_output == direct.application_output && candidate->dx12_full_sr_output
+                      && candidate->NrSnapshots().motion == have_motion && candidate->NrSnapshots().depth == !have_motion,
+                  "the independent frontend registers each available private guide before composition");
+            const auto packet = candidate->dx12_guide_read;
+            submit();
+            direct.application_time_ns = native::SteadyNowNs();
+            const auto attempt = native::BeginOrdinaryPresentAttempt(&face.queue, &face);
+            direct.standalone_source.application_attempt = attempt.serial;
+            const auto selected = [&] {
+              return native::SelectStandaloneNativeGuides(direct, color.Get(), gpu.queue.Get(), false);
+            };
+            Check(attempt && packet->forwarded_with_receipt.load() && !candidate->OrdinaryGuideReader()
+                      && candidate->SingleViewSameQueueScene(target) && selected() == candidate,
+                  "ordered NR and XeFG share the same current offscreen reader without a final copy");
+            ++direct.standalone_source.buffer_generation;
+            Check(!selected(), "another buffer generation cannot inherit a single field");
+            --direct.standalone_source.buffer_generation;
+            probe = {.readback = &readback};
+            native::RecordStandaloneD3DSource(&face.queue, &face, native::StandaloneSourceTurn::EARLY_GUIDES);
+            native::EndOrdinaryPresentAttempt(attempt);
+            submit();
+            Check(probe.records == 1 && probe.observed.native_motion == packet->motion.Get()
+                      && probe.observed.native_depth == packet->depth.Get()
+                      && direct.standalone_guides.HasGameMotion() == have_motion
+                      && direct.standalone_guides.native_depth == !have_motion
+                      && !direct.standalone_guides.HasNativePair(7, sequence),
+                  "the real single field reaches XeFG without claiming a complete game pair");
+          };
+          shared(true);
+          shared(false);
+          std::cout << "PASS DX12 shared NR and XeFG offscreen SR reader M-only, D-only and stale generation\n";
+        }
         probe = {};
         direct.RetireDx12GuideFrontend();
         native::present_streams.erase(&face);

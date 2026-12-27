@@ -73,13 +73,8 @@ struct Dx12GuideObservation {
       if (capture->sr_configuration != configuration) return "configuration_changed";
       if (!capture->sr_sequence || !capture->sr_recording) return "unidentified_sr";
       if (!ordinary_nr && !capture->dx12_full_sr_output) return "partial_sr";
-      if (ordinary_nr) {
-        if (!capture->NrClones().Any()) return "missing_guide";
-        if (read && !capture->NrSnapshots().Any()) return "missing_snapshot";
-      } else {
-        if (!capture->native_motion_source || !capture->native_depth_source) return "missing_guide";
-        if (!capture->contract.has_jitter) return "missing_jitter";
-      }
+      if (!capture->NrClones().Any()) return "missing_guide";
+      if (ordered && read && !capture->NrSnapshots().Any()) return "missing_snapshot";
       if (!ordinary_nr && !capture->observes_scene_writes) return "write_observer_unavailable";
       if (!read) return "no_private_reader";
       if (!capture->sr_recording->submitted.load()) return "sr_not_submitted";

@@ -328,8 +328,8 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     producer_queue->ExecuteCommandLists(1, source_lists);
     Check(reader->forwarded_with_receipt.load() && reader->producer_queue.Get() == producer_queue.Get(),
           "native Execute appends the reader and proves the actual producer queue");
-    Check(capture->SingleViewPacket() == (inputs == Inputs::PAIR) && capture->NrSnapshots().Any(),
-          "only ordinary NR admits a partial or phase-less reader, never the independent FG proof");
+    Check(capture->SingleViewPacket() && capture->OrdinaryGuideReader() && capture->NrSnapshots().Any(),
+          "a submitted ordinary snapshot proves its own fields without assigning an FG owner");
     Check(SUCCEEDED(producer_queue->Signal(game_fence.Get(), value)), "observe the original game queue Signal");
 
     if (!application_wait) {

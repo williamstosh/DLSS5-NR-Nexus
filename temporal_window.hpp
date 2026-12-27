@@ -344,8 +344,7 @@ inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const
         && source.source_epoch == stream.temporal_epoch && source.source_sequence == current.source.sequence
         && current.region.x == 0 && current.region.y == 0 && current.region.width == capture.output_width
         && current.region.height == capture.output_height
-        && capture.native_motion_source && capture.native_depth_source && capture.contract.has_jitter
-        && read->motion && read->depth;
+        && capture.NrSnapshots().Any();
     if (!same_scene) return false;
     if (capture.HasOrderedScene(application_buffer, buffer_generation())) return true;
     if (!stream.temporal_fg_owner || !source.complete_scene || !source.application_attempt || !source.buffer_generation
@@ -2815,6 +2814,11 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   if (native_guides != nullptr) {
     frame.native_motion = (private_guides != nullptr ? private_guides->motion.Get() : native_guides->motion);
     frame.native_depth = (private_guides != nullptr ? private_guides->depth.Get() : native_guides->depth);
+    if (private_guides && native_guides->dx12_ordered_sr_output && !native_guides->native_copy_tail.sealed) {
+      const auto available = native_guides->NrSnapshots();
+      if (!available.motion) frame.native_motion = nullptr;
+      if (!available.depth) frame.native_depth = nullptr;
+    }
     if (force_flow) {
       frame.native_motion = nullptr;
     }
