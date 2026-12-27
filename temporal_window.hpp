@@ -258,6 +258,23 @@ inline bool HasSingleStandaloneSr(const PresentGuideSet& capture, const PresentS
   return observed;
 }
 
+// A matching Streamline frame identifies a native scene for the NR reader.
+// The game must still have submitted its final copy in order. The association
+// grants no SR resizing, color editing or FG ownership.
+inline bool OrdinaryGuideFrameMatches12(const PresentGuideSet& capture, const PresentStream& stream,
+                                        ID3D12Resource* color) {
+  if (!stream.OrdinarySrReader() || stream.temporal_fg_owner || !capture.ordinary_guide_frame || !color) return false;
+  const auto owner = output_framerate::MatchPresentColorOwner(stream.application_output,
+      reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color)));
+  if (!owner || owner != capture.dx12_ordered_sr_output) return false;
+  const auto& frame = *capture.ordinary_guide_frame;
+  const auto bound = output_framerate::NativeViewportOutput(frame.viewport);
+  if (bound && bound != owner) return false;
+  const auto marker = fg::native_options::CurrentPresentFrame(
+      reinterpret_cast<const void*>(output_framerate::NativeSwapchain(owner)), color);
+  return marker.available && !marker.conflicting && marker.generation && marker.frame == frame.index;
+}
+
 inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const PresentStream& stream,
                                            IUnknown* queue, IUnknown* application_color, bool ordinary_nr) {
   const auto& read = capture.dx12_guide_read;
@@ -299,7 +316,8 @@ inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const
             : capture.native_motion_source && capture.native_depth_source && capture.contract.has_jitter
                 && read->motion && read->depth);
     if (!same_scene) return false;
-    if (capture.HasOrderedScene(application_buffer, generation)) return true;
+    const bool sdk_frame = ordinary_nr && OrdinaryGuideFrameMatches12(capture, stream, color.Get());
+    if (capture.HasOrderedScene(application_buffer, generation, sdk_frame)) return true;
     // A game may draw its final composite directly to the application
     // buffer. The current single-view submission must belong to this
     // frontend/queue and have no conflicting writes.

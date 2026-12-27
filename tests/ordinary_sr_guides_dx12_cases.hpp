@@ -43,6 +43,14 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
   const auto desc = sr_output->GetDesc();
   auto postprocess = gpu.Texture(static_cast<uint32_t>(desc.Width), desc.Height, desc.Format,
                                 D3D12_RESOURCE_STATE_COPY_DEST);
+  auto other_scene = gpu.Texture(static_cast<uint32_t>(desc.Width), desc.Height, desc.Format, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  // Seed unrelated color before observing a live SR capture. It has the same
+  // descriptor and runs through the same application queue as the true scene.
+  gpu.Transition(other_scene.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+  gpu.Write(other_scene.Get(), 0x35);
+  gpu.Transition(other_scene.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  submit();
+  reopen();
   const D3D12_COMMAND_QUEUE_DESC queue_desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
   ComPtr<ID3D12CommandQueue> producer_queue;
   ComPtr<ID3D12CommandAllocator> allocator;
@@ -61,18 +69,30 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
             && native::InstallPresentSourceHooks(gpu.list.Get()),
         "record game postprocessing through the real list and Copy hooks");
 
-  const auto compose = [&] {
+  enum class SceneCopy { SR_CHAIN, OTHER, OTHER_AFTER_TRANSITION, OTHER_AFTER_SR_COPY, REPLACED_SR_CHAIN };
+  const auto compose = [&](SceneCopy scene_copy = SceneCopy::SR_CHAIN) {
     auto* const list = gpu.list.Get();
     auto* const back = application_color();
+    const bool use_middle = scene_copy == SceneCopy::SR_CHAIN || scene_copy == SceneCopy::REPLACED_SR_CHAIN;
+    const bool copy_sr = use_middle || scene_copy == SceneCopy::OTHER_AFTER_SR_COPY;
     list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
-    gpu.Transition(sr_output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    list->CopyResource(postprocess.Get(), sr_output);
-    gpu.Transition(sr_output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    gpu.Transition(postprocess.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (scene_copy != SceneCopy::OTHER) {
+      gpu.Transition(sr_output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      if (copy_sr) {
+        list->CopyResource(postprocess.Get(), sr_output);
+      }
+      gpu.Transition(sr_output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    if (scene_copy == SceneCopy::REPLACED_SR_CHAIN) list->CopyResource(postprocess.Get(), other_scene.Get());
+    if (use_middle) {
+      gpu.Transition(postprocess.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    }
     gpu.Transition(back, fixture::PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
-    list->CopyResource(back, postprocess.Get());
+    list->CopyResource(back, use_middle ? postprocess.Get() : other_scene.Get());
     gpu.Transition(back, D3D12_RESOURCE_STATE_COPY_DEST, fixture::PRESENT);
-    gpu.Transition(postprocess.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (use_middle) {
+      gpu.Transition(postprocess.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    }
   };
   const auto present = [&] {
     native::present_sdr_white_polled_ns = native::SteadyNowNs();
@@ -130,7 +150,8 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
   };
 
   uint64_t signal_value = 0;
-  const auto check_delivery = [&](bool application_wait, Inputs inputs = Inputs::PAIR) {
+  const auto check_delivery = [&](bool application_wait, Inputs inputs = Inputs::PAIR, SceneCopy scene_copy = SceneCopy::SR_CHAIN) {
+    const bool verified_scene = application_wait && scene_copy == SceneCopy::SR_CHAIN;
     const bool expect_motion = inputs != Inputs::DEPTH;
     const bool expect_depth = inputs != Inputs::MOTION;
     const auto previous_capture = native::present_capture_serial;
@@ -150,6 +171,39 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     const auto capture_serial = capture->serial;
     const auto reader = capture->dx12_guide_read;
     if (inputs == Inputs::NO_JITTER) {
+      // Prove the narrower SDK association separately from the physical
+      // two-copy route. No tag binds this viewport to a swapchain.
+      namespace options = addon::fg::native_options;
+      auto& owner = native::present_streams.at(&output);
+      native::StreamlineOutputContext sdk;
+      sdk.sr_feature = sl::kFeatureDLSS;
+      sdk.viewport = 0;
+      sdk.frame = 113;
+      sdk.source = capture->sr_source;
+      sdk.ordinary_guide_serial = capture_serial;
+      ++sdk.source->resource_generation;
+      native::ConfirmOrdinaryGuideFrame12(sdk);
+      Check(!capture->ordinary_guide_frame, "an older output allocation cannot confirm the evaluation");
+      sdk.source = capture->sr_source;
+      sdk.source_ambiguous = true;
+      native::ConfirmOrdinaryGuideFrame12(sdk);
+      Check(!capture->ordinary_guide_frame, "an ambiguous outer call cannot confirm a private guide reader");
+      sdk.source_ambiguous = false;
+      native::ConfirmOrdinaryGuideFrame12(sdk);
+      Check(capture->ordinary_guide_frame && !native::OrdinaryGuideFrameMatches12(*capture, owner, application_color()),
+            "success without the current physical Present is not a frame match");
+      for (const auto index : {sdk.frame - 1, sdk.frame}) {
+        options::frame_source::Activate();
+        options::frame_source::MarkerCall marker(sl::PCLMarker::ePresentStart, index);
+        marker.Finish(true);
+        const options::internal::PresentDecisionScope scope(output.swapchain.Get(), 0);
+        Check(native::OrdinaryGuideFrameMatches12(*capture, owner, application_color()) == (index == sdk.frame),
+              "SDK scope matches only the actual backbuffer and original SR frame, including viewport zero");
+        scope.Publish(S_OK, false);
+      }
+      Check(!native::OrdinaryGuideFrameMatches12(*capture, owner, application_color()),
+            "a completed SDK Present never authorizes a later guide read");
+      capture->ordinary_guide_frame.reset();
       // These checks do not execute the recording with altered metadata.
       const auto flags = capture->contract.create_flags;
       capture->contract.create_flags |= NVSDK_NGX_DLSS_Feature_Flags_MVJittered;
@@ -205,7 +259,7 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     Check(SUCCEEDED(gpu.queue->Wait(game_fence.Get(), application_wait ? value : value - 1))
               && reader->game_waited.load() == application_wait,
           "only the precise original game Wait gives this reader a queue dependency");
-    compose();
+    compose(scene_copy);
     Check(SUCCEEDED(gpu.list->Close()), "close the actual postprocessing and backbuffer Copy recording");
     ID3D12CommandList* application_lists[]{gpu.list.Get()};
     gpu.queue->ExecuteCommandLists(1, application_lists);
@@ -216,8 +270,16 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
                 native::kAdaptiveOutputIdentityGuid, &generation_bytes, &buffer_generation))
               && generation_bytes == sizeof(buffer_generation) && buffer_generation,
           "the active backbuffer write carries an observed resource generation");
-    Check(capture->HasOrderedScene(buffer, buffer_generation) == application_wait,
-          "the healthy submitted Copy closure requires the actual application dependency");
+    if (scene_copy == SceneCopy::SR_CHAIN) {
+      Check(capture->HasOrderedScene(buffer, buffer_generation) == application_wait,
+            "the healthy submitted Copy closure requires the actual application dependency");
+    } else {
+      const auto copy_source = identity(scene_copy == SceneCopy::REPLACED_SR_CHAIN ? postprocess.Get() : other_scene.Get());
+      Check(std::ranges::any_of(capture->dx12_ordered_writes, [&](const auto& write) {
+        return write.resource == buffer && write.resource_generation == buffer_generation
+            && write.full_copy && write.copy_source == copy_source && write.recording->submitted.load();
+      }), "the unrelated scene still has a complete submitted Copy to the active backbuffer");
+    }
 
     ID3D12Resource* nr_motion = nullptr;
     ID3D12Resource* nr_depth = nullptr;
@@ -228,7 +290,7 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     present();
     const auto& stream = native::present_streams.at(&output);
     std::cout << "PRESENT_ORDERED_NATIVE application_wait=" << application_wait
-              << " discovery=" << scene::Enabled() << " native=" << stream.real_guides
+              << " scene_copy=" << static_cast<int>(scene_copy) << " discovery=" << scene::Enabled() << " native=" << stream.real_guides
               << " game_m=" << expect_motion << " game_d=" << expect_depth << " jitter=" << capture->contract.has_jitter
               << " reader=" << reader->private_ordered << " calls=" << model_calls - previous_calls
               << " written=" << stream.nr_presents - previous_writes << " timed_out=" << gate_timed_out.load() << '\n';
@@ -239,7 +301,7 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     const auto& nr = observed.consumers[static_cast<size_t>(scene::Consumer::NR)];
     Check(observed.frame.source.sequence == stream.application_sequence && nr.sequence == stream.application_sequence,
           "the guide plan and NR receipt belong to the application frame just delivered");
-    if (application_wait) {
+    if (verified_scene) {
       Check(plan.native_motion == expect_motion && plan.native_depth == expect_depth && !plan.estimate_motion
                 && (!expect_motion || plan.evidence.motion_source == scene::Source::GAME)
                 && (!expect_depth || plan.evidence.depth_source == scene::Source::GAME)
@@ -258,7 +320,7 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
             "an unordered intermediate cannot advertise native inputs to other consumers");
       Check(!reader->private_ordered && stream.consumed_serial != capture_serial
                 && nr_motion != reader->motion.Get() && nr_depth != reader->depth.Get(),
-            "CPU completion and an unrelated queue Wait cannot authorize the native guides");
+            "a mismatched queue Wait or unrelated final Copy cannot authorize the native guides");
     }
     Check(!gate_timed_out.load(), "ordinary Present does not block on the SR producer");
     release_gate(&output);
@@ -276,6 +338,10 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     warm();
     check_delivery(true);
     check_delivery(false);
+    check_delivery(true, Inputs::PAIR, SceneCopy::OTHER);
+    check_delivery(true, Inputs::PAIR, SceneCopy::OTHER_AFTER_TRANSITION);
+    check_delivery(true, Inputs::PAIR, SceneCopy::OTHER_AFTER_SR_COPY);
+    check_delivery(true, Inputs::PAIR, SceneCopy::REPLACED_SR_CHAIN);
   }
   for (const auto inputs : {Inputs::MOTION, Inputs::DEPTH, Inputs::NO_JITTER, Inputs::PAIR}) {
     warm(inputs);

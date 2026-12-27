@@ -1943,6 +1943,7 @@ struct StreamlineOutputContext {
   bool camera_source_dx11 = false;
   bool native_sr_observed = false;
   PendingNativeOutput12* output_ticket = nullptr;  // Borrowed within the outer Evaluate call.
+  uint64_t ordinary_guide_serial = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t preflight_generation = 0, preflight_entry = 0;
 #endif
@@ -5808,12 +5809,15 @@ inline void ObserveAdaptiveSourceOutput(const NVSDK_NGX_Handle* handle, const NV
   context.source = source;
 }
 
+inline void ConfirmOrdinaryGuideFrame12(const StreamlineOutputContext& context);
+
 inline void ConfirmAdaptiveSourceOutput(const StreamlineOutputContext& context) {
   if (!context.source || !context.viewport) return;
   const auto& source = *context.source;
   RuntimeLock lock(runtime_mutex);
   const auto created = create_contracts.find(reinterpret_cast<const NVSDK_NGX_Handle*>(source.handle));
   if (created == create_contracts.end() || created->second.source_generation != source.generation) return;
+  if (context.ordinary_guide_serial) ConfirmOrdinaryGuideFrame12(context);
 
   if (context.local_output) {
     const auto& local = *context.local_output;

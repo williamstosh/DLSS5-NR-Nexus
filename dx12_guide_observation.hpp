@@ -60,7 +60,8 @@ struct Dx12GuideObservation {
       }
     }
     if (write) ordered_capture = write->recording->ordered_guide_capture.load(std::memory_order_acquire);
-    ordered_scene = ordered && capture->HasOrderedScene(buffer, buffer_generation);
+    ordered_scene = ordered && capture->HasOrderedScene(buffer, buffer_generation,
+        OrdinaryGuideFrameMatches12(*capture, stream, color));
     // The selected serial is authoritative. On rejection expose the first
     // missing prerequisite for the candidate along with independent facts.
     reason = [&]() -> const char* {
