@@ -305,7 +305,8 @@ int RunNativePresentDecisionTest();
 // The case needs the real helper bodies that follow the test main.
 namespace original_warm_proxy_cases { int Run(const char* project_id_path, bool completion_only = false); }
 #endif
-int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_only = false, bool ordinary_depth = false);
+int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_only = false,
+                                   bool ordinary_depth = false, bool ordinary_sr_guides = false);
 // Case bodies follow the Present fixture that supplies their shared Runtime.
 namespace adaptive_resource_strategy_cases {
 int Run();
@@ -1330,6 +1331,9 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--ordinary-scene-depth") == 0) {
     return run_edit_reuse_case([] { return RunNrEditReusePresentContracts(nullptr, false, true); });
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--ordinary-sr-guides") == 0) {
+    return run_edit_reuse_case([] { return RunNrEditReusePresentContracts(nullptr, false, false, true); });
   }
   if (argc == 2 && std::strcmp(argv[1], "--nr-edit-reuse-present-contracts") == 0) {
     return run_edit_reuse_case([] { return RunNrEditReusePresentContracts(nullptr); });

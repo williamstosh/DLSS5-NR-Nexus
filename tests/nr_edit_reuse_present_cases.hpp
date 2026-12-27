@@ -334,8 +334,10 @@ struct ParkedExecute {
 #endif
 
 #include "scene_ordinary_depth_dx12_cases.hpp"
+#include "ordinary_sr_guides_dx12_cases.hpp"
 
-int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_only, bool ordinary_depth) {
+int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_only,
+                                   bool ordinary_depth, bool ordinary_sr_guides) {
   using namespace nr_edit_reuse_present_cases;
   ComPtr<ID3D12InfoQueue> info;
   try {
@@ -388,7 +390,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     native::color_strength = 1.f;
     native::intensity = 1.f;
     native::preset = 2;
-    native::edit_reuse_enabled = !ordinary_depth;
+    native::edit_reuse_enabled = !ordinary_depth && !ordinary_sr_guides;
     if (config_fixture) {
       native::present_ui_correction = false;
       native::chroma_clamp_stops = 2.f;
@@ -406,7 +408,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
 #endif
     if (!native_ngx) {
       native::direct_api.module = module;
-      native::direct_api.create = ordinary_depth ? CreateModel : stages::Create;
+      native::direct_api.create = (ordinary_depth || ordinary_sr_guides ? CreateModel : stages::Create);
       native::direct_api.evaluate = trace::EvaluatePresentEdit;
       native::direct_api.release = ReleaseModel;
       native::direct_load_state = native::DirectLoadState::Ready;
@@ -433,7 +435,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     Check(window != nullptr, "Present x2 hidden test window");
     const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> window_owner(window, &DestroyWindow);
     Swapchain output(gpu, window, size, native_ngx ? native_height : size);
-    if (!ordinary_depth) {
+    if (!ordinary_depth && !ordinary_sr_guides) {
       // Preserve the real callback lock order: the host owns its adapter lock
       // and the other thread owns runtime_mutex while entering the same host lock.
       const bool hooks = native::hooks_enabled.exchange(false);
@@ -675,8 +677,10 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       }
       Check(NVSDK_NGX_SUCCEED(result) && sr_handle != nullptr, "Present x2 wrapped game SR Create");
     };
-    const auto evaluate_sr = [&](bool reset, bool jitter, bool jitter_x_present = true, bool c_export = false) {
-      if (!native_ngx) {
+    const auto evaluate_sr = [&](bool reset, bool jitter, bool jitter_x_present = true, bool c_export = false,
+                                 ID3D12GraphicsCommandList* game_list = nullptr) {
+      auto* const commands = (game_list != nullptr ? game_list : gpu.list.Get());
+      if (!native_ngx && commands == gpu.list.Get()) {
         upload(color.Get(), game_pixel, NATIVE_INPUT_STATE);
       }
       auto parameters = base;
@@ -691,16 +695,53 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       NVSDK_NGX_Result result;
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
       if (native_ngx) {
-        result = native::HookedEvaluateFeatureSlot<Runtime::SR_SLOT>(gpu.list.Get(), sr_handle, evaluate_parameters, nullptr);
+        result = native::HookedEvaluateFeatureSlot<Runtime::SR_SLOT>(commands, sr_handle, evaluate_parameters, nullptr);
       } else
 #endif
       {
         result = c_export
-            ? native::HookedEvaluateFeatureCSlot<0>(gpu.list.Get(), sr_handle, evaluate_parameters, nullptr)
-            : native::HookedEvaluateFeatureSlot<0>(gpu.list.Get(), sr_handle, evaluate_parameters, nullptr);
+            ? native::HookedEvaluateFeatureCSlot<0>(commands, sr_handle, evaluate_parameters, nullptr)
+            : native::HookedEvaluateFeatureSlot<0>(commands, sr_handle, evaluate_parameters, nullptr);
       }
       Check(NVSDK_NGX_SUCCEED(result), "Present x2 wrapped game SR Evaluate succeeds");
     };
+    if (ordinary_sr_guides) {
+      create_source();
+      const auto other_view = std::tuple{color, motion, depth, sr_output, base, sr_handle};
+      create_source();
+      const auto evaluate_source = [&](ID3D12GraphicsCommandList* commands) { evaluate_sr(false, true, true, false, commands); };
+      ordinary_sr_guides_dx12_cases::Run(
+          gpu, output, sr_handle, sr_output.Get(), motion.Get(), depth.Get(), evaluate_source, finish, submit, swap, reopen);
+      reopen();
+      ordinary_sr_guides_dx12_cases::DirectViews(gpu, output, base, sr_handle, std::get<4>(other_view),
+          std::get<5>(other_view), finish, submit, swap, reopen);
+      Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeatureSlot<0>(std::get<5>(other_view))), "release the later SR view");
+      Check(NVSDK_NGX_SUCCEED(native::HookedReleaseFeatureSlot<0>(sr_handle)), "release the wrapped ordinary SR feature");
+      {
+        const addon::ngx_serial::PresentTurn turn;
+        Check(turn.owns(), "ordinary SR cleanup owns the NGX turn");
+        const addon::RuntimeLock lock(native::runtime_mutex);
+        native::RetirePresentStream(&output);
+        Check(native::ReleasePresentPath(), "release the completed ordinary Present model and guide slots");
+        native::DrainRetiredResources(true);
+      }
+      addon::output_framerate::DestroyPresentOutput(reinterpret_cast<uintptr_t>(&output));
+      if (immediate_messages != nullptr) {
+        Check(SUCCEEDED(immediate_messages->UnregisterMessageCallback(message_cookie)), "close ordinary SR validation callback");
+      }
+      if (info != nullptr) {
+        for (UINT64 index = 0; index < info->GetNumStoredMessages(); ++index) {
+          SIZE_T bytes = 0;
+          info->GetMessage(index, nullptr, &bytes);
+          std::vector<uint8_t> storage(bytes);
+          auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+          Check(SUCCEEDED(info->GetMessage(index, message, &bytes)), "read ordinary SR validation message");
+          Check(message->Severity > D3D12_MESSAGE_SEVERITY_ERROR, message->pDescription);
+        }
+      }
+      std::cout << "PASS WARP+MOCK ordered ordinary DX12 SR guides with and without Scene Feed\n";
+      return 0;
+    }
     const auto record = [&](bool reset = false, bool jitter = true, bool overwrite = false,
                             ID3D12Resource* destination = nullptr, bool jitter_x_present = true) {
       evaluate_sr(reset, jitter, jitter_x_present);

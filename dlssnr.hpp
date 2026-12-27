@@ -24652,8 +24652,12 @@ struct PendingNativeOutput12 {
 // composition. It conveys no window, guide, FG or size-control rights.
 inline PendingNativeOutput12 last_game_call12;  // runtime_mutex
 
+inline bool ObservesNativeSrGuides() {
+  return EffectiveIndependentFgEnabled() || native_guide_queue::GuideFrontend::HasOrdinaryReaders();
+}
+
 inline StandaloneSrObservation BeginStandaloneSrObservation(bool source_owner) {
-  if (!source_owner || (!EffectiveIndependentFgEnabled() && !PresentSrRequested())) return {};
+  if (!source_owner || (!ObservesNativeSrGuides() && !PresentSrRequested())) return {};
   if (const auto* scope = sr::SourceScope::current; scope && scope->source == sr::Source::TEMPORAL) return {};
   // The successful recording's device identifies the physical owner for
   // both Intel and AMD, including when SR writes an intermediate texture.
@@ -26866,7 +26870,7 @@ inline HRESULT STDMETHODCALLTYPE HookedGuideQueueFence(ID3D12CommandQueue* queue
   using QueueOperation = HRESULT(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, ID3D12Fence*, UINT64);
   const auto forward = reinterpret_cast<QueueOperation>(Signal ? real_guide_queue_signal : real_guide_queue_wait);
   const CallbackScope callback;
-  if (!callback || !EffectiveIndependentFgEnabled() || !queue_tracking_active.load(std::memory_order_relaxed)
+  if (!callback || !ObservesNativeSrGuides() || !queue_tracking_active.load(std::memory_order_relaxed)
       || fence == nullptr || value == 0 || value == UINT64_MAX) return forward(queue, fence, value);
   const auto packet = native_guide_queue::intermediate.load(std::memory_order_acquire).lock();
   if (!packet || packet->game_waited.load(std::memory_order_acquire)
@@ -27084,7 +27088,7 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
     if (tracking) {
       pending_submissions = submission::BeginSubmission(count, command_lists,
           submission::PassiveNativeForward::pending_count.load(std::memory_order_relaxed) != 0 ? &passive_forwards : nullptr);
-      if (!pending_submissions.empty() && EffectiveIndependentFgEnabled()) {
+      if (!pending_submissions.empty() && ObservesNativeSrGuides()) {
         guide_order = {.queue = queue, .begin = native_guide_queue::NextOperation()};
         const auto packet = native_guide_queue::intermediate.load(std::memory_order_acquire).lock();
         if (packet && packet->present_queue.Get() == queue && packet->HasCurrentFrontend()

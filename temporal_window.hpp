@@ -270,7 +270,8 @@ inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const
       && read->forwarded_with_receipt.load(std::memory_order_acquire)
       && read->capture_serial == capture.serial && (ordered || capture.output == stream.application_output)
       && read->configuration == configuration_generation.load(std::memory_order_relaxed)
-      && read->frontend == stream.temporal_frontend && read->frontend == source.frontend
+      && read->frontend_owner.lock() == stream.standalone_dx12_guide_frontend
+      && read->frontend == stream.SrReaderIdentity() && read->frontend == source.frontend
       && (read->application_buffer == application_buffer || (read->application_buffer == 0 && (tail.sealed || ordered)))
       && application_buffer == source.application_color && read->buffer_generation == source.buffer_generation
       && read->present_queue == stream.standalone_dx12_queue
@@ -324,9 +325,22 @@ inline bool ReplacesOrderedDx11Source(const PresentStream& stream, const Present
 
 inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream, IUnknown* color,
                                                    IUnknown* queue, bool d3d11, bool dlaa_source) {
-  if ((!stream.temporal_fg_owner && !dlaa_source) || !stream.standalone_source.complete_scene
+  const bool ordinary = !d3d11 && !dlaa_source && stream.OrdinarySrReader();
+  if ((!stream.temporal_fg_owner && !dlaa_source && !ordinary) || !stream.standalone_source.complete_scene
       || color == nullptr || queue == nullptr) return nullptr;
   const auto resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color));
+  if (ordinary) {
+    const auto* chain = reinterpret_cast<const void*>(stream.application_output.swapchain);
+    const auto attempt = CurrentOrdinaryPresentAttempt(chain);
+    const auto entry = ordinary_present_attempts.find(chain);
+    if (!attempt || entry == ordinary_present_attempts.end() || entry->second.attempt != attempt) return nullptr;
+    const auto& turn = entry->second;
+    if (!turn.AdmitsNativeDlaa() || turn.output != stream.application_output || turn.backbuffer != resource
+        || turn.monitor_configuration != configuration_generation.load(std::memory_order_relaxed)
+        || turn.queue != reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(queue))
+        || !stream.standalone_source.Matches(turn.swapchain, resource, turn.output.generation, attempt.serial,
+                                            stream.temporal_epoch, stream.application_sequence)) return nullptr;
+  }
   PresentGuideSet* selected = nullptr;
   PresentGuideSet* ordered = nullptr;
   bool ordered_ambiguous = false;
@@ -338,6 +352,7 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
     const auto copied_scene = (!d3d11 && candidate.native_copy_tail.sealed
         ? candidate.native_copy_tail.destination : 0);
     if (candidate.serial == 0 || candidate.d3d11 != d3d11
+        || (ordinary && !ordered_dx12 && !copied_scene)
         || (!ordered_dx12 && (ordered_candidate ? candidate.dx11_ordered_sr_output : candidate.output) != stream.application_output)
         || (!ordered_candidate && !ordered_dx12 && candidate.sr_source.resource != resource && copied_scene != resource)
         || candidate.sr_configuration != configuration_generation.load(std::memory_order_relaxed)
@@ -398,8 +413,9 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
   if (selected != nullptr || ordered == nullptr || ordered_ambiguous) return selected;
   if (d3d11 && !HasSingleStandaloneSr(*ordered, stream, resource)) return nullptr;
   const auto device = stream.application_output.device;
-  const auto live = std::ranges::count_if(present_streams, [device](const auto& item) {
-    return item.second.application_output.device == device && item.second.temporal_fg_owner;
+  const auto live = std::ranges::count_if(present_streams, [device, d3d11](const auto& item) {
+    return item.second.application_output.device == device
+        && (item.second.temporal_fg_owner || (!d3d11 && item.second.OrdinarySrReader()));
   });
   // The previous Present closes the interval, so an independent snapshot
   // cannot be offered to a later source. The direct proof remains preferred.
@@ -990,6 +1006,40 @@ inline native_fg_input::GameInputProbe ProbeGameInput(reshade::api::swapchain* s
   return probe;
 }
 
+// Reuse the game's successful SR recording and its ordered reader on a
+// regular swapchain. An application turn supplies the buffer identity here,
+// never a synthetic FG frontend or a discovery result.
+inline const OrdinaryPresentOwnerState* OrdinarySrTurn12(
+    const PresentStream& stream, reshade::api::swapchain* swapchain, ID3D12CommandQueue* queue, ID3D12Resource* color) {
+  const auto attempt = CurrentOrdinaryPresentAttempt(swapchain);
+  const auto entry = ordinary_present_attempts.find(swapchain);
+  if (!attempt || entry == ordinary_present_attempts.end() || entry->second.attempt != attempt) return nullptr;
+  const auto& turn = entry->second;
+  if (!turn.AdmitsNativeDlaa() || turn.effects_may_have_written || !turn.swapchain
+      || turn.output != stream.application_output || turn.output.view || stream.fg_multiplier != 1
+      || turn.monitor_configuration != configuration_generation.load(std::memory_order_relaxed)
+      || turn.queue != reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(queue))
+      || turn.backbuffer != reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color))
+      || output_framerate::MatchPresentColorOwner(turn.output, turn.backbuffer) != turn.output) return nullptr;
+  // The intermediate handoff has a single owner. An existing FG reader
+  // keeps priority, including on a different queue or device.
+  if (std::ranges::any_of(present_streams, [&](const auto& entry) {
+        const auto& active = entry.second.standalone_dx12_guide_frontend;
+        return &entry.second != &stream && active && !active->ordinary_nr;
+      })) return nullptr;
+  // A repeated application callback may have no new SR. Keep the reader
+  // available briefly, but never widen the interval used by the selector.
+  const bool captured = std::ranges::any_of(present_guide_sets, [&](const PresentGuideSet& set) {
+    return !set.d3d11 && set.serial && set.sr_sequence && set.sr_recording && set.dx12_full_sr_output
+        && set.sr_configuration == turn.monitor_configuration && set.sr_source.device == turn.output.device
+        && set.sr_source.resource && set.sr_source.resource != turn.backbuffer && (!set.output || set.output == turn.output)
+        && set.captured_ns <= stream.application_time_ns
+        && (set.captured_ns > stream.standalone_source_begin_ns
+            || (stream.OrdinarySrReader() && stream.application_time_ns - set.captured_ns <= scene_feed::MAX_AGE_NS));
+  });
+  return captured ? &turn : nullptr;
+}
+
 // Ordinary Present has its own turn serial and output generation. Only
 // authorize a watch for an unedited, fully registered application surface.
 inline ID3D12CommandQueue* BeginOrdinaryDepth12(PresentStream& stream, reshade::api::swapchain* swapchain,
@@ -1075,10 +1125,12 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     // Two proxy receivers can make the next Present ambiguous. Do not
     // allow a previously prepared independent writer to survive that loss.
     if (api == reshade::api::device_api::d3d12 && (fg::input::route.Automatic()
+        || native_guide_queue::GuideFrontend::HasOrdinaryReaders()
         || standalone_camera_queue_order.load(std::memory_order_acquire))) {
       RuntimeLock lock(runtime_mutex);
       if (auto it = present_streams.find(swapchain); it != present_streams.end()) {
         it->second.RetireOrdinaryDepth12();
+        if (it->second.OrdinarySrReader()) it->second.RetireDx12GuideFrontend();
         if (!fg::input::route.Automatic()) return;
         it->second.game_input_probe = {};
         it->second.temporal_fg_owner = false;
@@ -1168,12 +1220,17 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
   bool capture_pre_effects = false;
   bool camera_hooks_ready = api != reshade::api::device_api::d3d12;
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> dx12_guide_queue;
-  if (api == reshade::api::device_api::d3d12 && own_window && requested && !color_only) {
+  const bool independent_reader = own_window && requested && !color_only;
+  const bool nr_reader = api == reshade::api::device_api::d3d12 && !has_frontend && !provider_consumer
+      && enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent
+      && ngx_dlss_evaluate_seen.load(std::memory_order_relaxed) && !screenshot::WantsFinalPresent()
+      && !fg::xefg::InProxyPresent() && !bridge::IsCarrierProcess();
+  if (api == reshade::api::device_api::d3d12 && (independent_reader || nr_reader)) {
     auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
     renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
-      const bool guide_hooks_ready = InstallQueueCompletionHooks(native_queue);
-      camera_hooks_ready = (installed_engine == 1 || installed_engine == kDlssMfgEngine) && guide_hooks_ready;
-    if (guide_hooks_ready && application_identity.buffer_generation != 0 && TracksNativeGuideQueue(native_queue)) {
+    const bool guide_hooks_ready = InstallQueueCompletionHooks(native_queue);
+    camera_hooks_ready = independent_reader && (installed_engine == 1 || installed_engine == kDlssMfgEngine) && guide_hooks_ready;
+    if (guide_hooks_ready && (nr_reader || application_identity.buffer_generation != 0) && TracksNativeGuideQueue(native_queue)) {
       dx12_guide_queue = native_queue;
     }
   }
@@ -1477,10 +1534,21 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       actual.generated_submitted = false;
       ++stream.temporal_fg_pacing_reset;
     }
+    if (stream.temporal_fg_owner && dx12_guide_queue && native_guide_queue::GuideFrontend::HasOrdinaryReaders()) {
+      for (auto& [_, other] : present_streams) {
+        if (other.OrdinarySrReader()) other.RetireDx12GuideFrontend();
+      }
+    }
+    const auto* ordinary = nr_reader && dx12_guide_queue && advanced && !sdk_physical && !external_native
+            && !foreign && !provider_active
+        ? OrdinarySrTurn12(stream, swapchain, dx12_guide_queue.Get(), reinterpret_cast<ID3D12Resource*>(color.handle))
+        : nullptr;
     auto& guide_frontend = stream.standalone_dx12_guide_frontend;
-    const bool guide_owner = stream.temporal_fg_owner && dx12_guide_queue != nullptr;
-    if (guide_frontend != nullptr && (!guide_owner || guide_frontend->frontend != stream.temporal_frontend
-        || guide_frontend->generation != application_identity.buffer_generation
+    const bool guide_owner = (stream.temporal_fg_owner || ordinary) && dx12_guide_queue != nullptr;
+    const auto reader = ordinary ? ordinary->swapchain : stream.temporal_frontend;
+    const auto generation = ordinary ? ordinary->output.generation : application_identity.buffer_generation;
+    if (guide_frontend && (!guide_owner || guide_frontend->frontend != reader
+        || guide_frontend->ordinary_nr != (ordinary != nullptr) || guide_frontend->generation != generation
         || stream.standalone_dx12_queue != dx12_guide_queue)) {
       stream.RetireDx12GuideFrontend();
     }
@@ -1488,10 +1556,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.standalone_dx12_buffer_generation = 0;
     if (guide_owner) {
       stream.standalone_dx12_queue = std::move(dx12_guide_queue);
-      stream.standalone_dx12_buffer_generation = application_identity.buffer_generation;
-      if (guide_frontend == nullptr) {
-        guide_frontend = std::make_shared<native_guide_queue::GuideFrontend>(
-            stream.temporal_frontend, stream.standalone_dx12_buffer_generation);
+      stream.standalone_dx12_buffer_generation = generation;
+      if (!guide_frontend) {
+        guide_frontend = std::make_shared<native_guide_queue::GuideFrontend>(reader, generation, ordinary != nullptr);
       }
     }
     if (stream.temporal_fg_owner && stream.ordinary_depth_owner) stream.RetireOrdinaryDepth12();
@@ -1735,6 +1802,14 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         }
       }
       select_present_sr(eligible);
+      if (ordinary && eligible && demand.nr && stream.temporal_source_new && !stream.temporal_source_pending
+          && !stream.temporal_media_source.associated && application->output == ordinary->output
+          && application->source.kind == present_frame_policy::SourceKind::APPLICATION
+          && application->source.generation == generation && application->source.sequence == stream.application_sequence) {
+        stream.standalone_source = {.frontend = reader, .application_color = ordinary->backbuffer,
+            .buffer_generation = generation, .application_attempt = ordinary->attempt.serial,
+            .source_epoch = stream.temporal_epoch, .source_sequence = stream.application_sequence, .complete_scene = true};
+      }
       if (!application || !scene_requested) {
         if (std::exchange(stream.scene_active, false)) scene_feed::Forget(output);
         return;
