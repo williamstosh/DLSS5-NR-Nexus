@@ -22,6 +22,8 @@ inline void ConsumeNnmPipelineRequest(reshade::api::effect_runtime* runtime) {
   if (previous && (*previous == request::State::SAVED || *previous == request::State::FAILED
                    || *previous == request::State::INTERRUPTED)) return;
   auto record = [&](request::State state) {
+    const std::shared_lock config_lock(present_restore_configuration.mutex);
+    if (!present_restore_configuration.global_writable) return false;
     const auto value = request::Receipt(*parsed, state);
     configuration::Set(nullptr, kConfigSection, request::RESULT_KEY, value.c_str());
     return ReadPresentRestoreRaw(request::RESULT_KEY) == value;
