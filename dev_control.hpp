@@ -24,7 +24,7 @@ inline bool IsFoveatedLayoutSetting(std::string_view key) {
 }
 
 inline bool IsSceneSetting(std::string_view key) noexcept {
-  return key == kSetSceneMotionPolicy.key || key == kSetPresentGuides.key || key == kSetTemporalGuideEstimation.key
+  return key == kSetSceneMotionPolicy.key || key == kSetTemporalGuideEstimation.key
       || key == kSetNativeDlaa.key || key == kSetMotionEstimator.key;
 }
 
@@ -746,7 +746,7 @@ inline Json SceneCapture(const Json& request) {
     // These controls only read atomic settings. Keep requested values separate
     // from the delivered inputs and from the live FG owner's route.
     for (const auto* setting : {&kSetHookPoint, &kSetStackPasses, &kSetPassStage[0], &kSetPassStage[1], &kSetPassStage[2],
-                                 &kSetSceneMotionPolicy, &kSetPresentGuides, &kSetTemporalGuideEstimation, &kSetNativeDlaa,
+                                 &kSetSceneMotionPolicy, &kSetTemporalGuideEstimation, &kSetNativeDlaa,
                                  &kSetMotionEstimator, &kSetUnifiedDlssSr, &kSetSceneTaa, &kSetIndependentFg, &kSetFgInput,
                                  &kSetIndependentDxgiBackend, &kSetDlssMfgModel}) {
       result["requested"][setting->key] = preset_ui::ReadSetting(setting->key);
@@ -845,10 +845,10 @@ inline Json SceneCapture(const Json& request) {
           {"motion_source", scene_feed::Name(plan.evidence.motion ? plan.evidence.motion_source : scene_feed::Source::NONE)},
           {"depth_source", scene_feed::Name(plan.evidence.depth ? plan.evidence.depth_source : scene_feed::Source::NONE)},
           {"estimate_motion", plan.estimate_motion}, {"forced_flow", plan.forced_flow},
-          {"demand", {{"nr", plan.demand.nr}, {"nr_data", plan.demand.NeedsNrData()},
-                      {"sr", plan.demand.sr}, {"fg", plan.demand.fg},
-                      {"nr_policy", plan.demand.nr_policy == temporal_guides::Policy::REQUIRE_NATIVE ? "required"
-                          : plan.demand.nr_policy == temporal_guides::Policy::NEUTRAL_ONLY ? "neutral" : "auto"}}},
+          {"demand", {{"nr", plan.demand.nr}, {"sr", plan.demand.sr}, {"fg", plan.demand.fg},
+                      {"allow_estimation", plan.demand.allow_estimation},
+                      {"prefer_estimated_motion", plan.demand.prefer_estimated_motion},
+                      {"sr_requires_flow", plan.demand.sr_requires_flow}}},
           {"consumers", std::move(consumers)}});
     }
     accepted = true;

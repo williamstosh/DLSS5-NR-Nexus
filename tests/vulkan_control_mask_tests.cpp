@@ -1419,7 +1419,7 @@ void RunPresentFxMarker(VkColorSpaceKHR space) {
   addon::nr_follow_input_res = false;
   addon::nr_resolution_scale = .75f;
   mock.observe_spatial = true;
-  addon::present_guides = addon::kPresentGuidesNever;
+  addon::present_guides = 1u;  // The legacy value cannot reject a color-only frame.
   addon::temporal_guide_estimation_enabled = true;
   addon::control_mask_enabled = false;
   addon::look_mode = false;
@@ -1445,7 +1445,9 @@ void RunPresentFxMarker(VkColorSpaceKHR space) {
   void* rgba = nullptr;
   vk_test::Require(context.DeviceProc<PFN_vkMapMemory>("vkMapMemory")(
       context.device, pixel.memory, 0, pixel.size, 0, &rgba), "map Vulkan marker sample");
-  enum class Mode { DEFAULT, MARKER, ACQUIRE_CHANGED, RUNTIME_REPLACED, DISABLED_DURING_RELOAD };
+  enum class Mode {
+    DEFAULT, MARKER, STALE_IMPORT, UNSUBMITTED_IMPORT, ACQUIRE_CHANGED, RUNTIME_REPLACED, DISABLED_DURING_RELOAD
+  };
   const auto render = [&](Mode mode, bool request_fg = false) {
     const bool marker = mode != Mode::DEFAULT;
     const bool stale = mode == Mode::ACQUIRE_CHANGED || mode == Mode::RUNTIME_REPLACED;
@@ -1469,25 +1471,24 @@ void RunPresentFxMarker(VkColorSpaceKHR space) {
           "only an enabled marker defers the current acquired image");
     if (marker) {
       Check(queue.flushes == before && mock.evaluates.empty(), "no NR before the marker");
-      if (owner->neutral_motion && mode == Mode::MARKER) {
-        auto stale_import = frame.guides;
+      if (mode == Mode::STALE_IMPORT || mode == Mode::UNSUBMITTED_IMPORT) {
+        // Offer valid image handles but no matching submission. The marker
+        // must still edit the acquired color without reporting native reads.
+        Check(owner->neutral_motion && owner->plane_depth, "warmup created the private Vulkan constants");
+        auto& stale_import = frame.guides;
         stale_import.native_motion = true;
+        stale_import.native_depth = true;
+        stale_import.depth.source = backend::vulkan::DepthSource::NATIVE;
         stale_import.motion_source = backend::MotionSourceDx12::NATIVE;
-        stale_import.guides_submitted = true;
+        stale_import.guides_submitted = mode == Mode::STALE_IMPORT;
         stale_import.guides = {.motion = device.NativeImage(owner->neutral_motion->image),
             .motion_view = vk_test::NativeHandle<VkImageView>(owner->neutral_motion->view.handle),
+            .depth = device.NativeImage(owner->plane_depth->image),
+            .depth_view = vk_test::NativeHandle<VkImageView>(owner->plane_depth->view.handle),
             .extent = extent, .motion_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            .source_epoch = frame.source.source_epoch, .source_sequence = frame.source.source_sequence - 1,
-            .motion_ready = true};
-        const auto required = renodx::addons::dlss5::temporal_guides::Policy::REQUIRE_NATIVE;
-        Check(!addon::vk::RecordPresentNr(owner.get(), &queue, frame.source, stale_import, frame.pending_nr->plan,
-                  required, false, true, nullptr),
-              "required NR rejects a submitted motion import from a previous frame");
-        stale_import.guides.source_sequence = frame.source.source_sequence;
-        stale_import.guides_submitted = false;
-        Check(!addon::vk::RecordPresentNr(owner.get(), &queue, frame.source, stale_import, frame.pending_nr->plan,
-                  required, false, true, nullptr) && queue.flushes == before && mock.evaluates.empty(),
-              "required NR rejects unsubmitted Vulkan imports without consuming the deferred color");
+            .depth_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .source_epoch = frame.source.source_epoch,
+            .source_sequence = frame.source.source_sequence - (mode == Mode::STALE_IMPORT ? 1u : 0u),
+            .motion_ready = true, .depth_ready = true};
       }
       list.barrier(1, &image, &sampled, &attachment);
       const auto previous = host.marker;
@@ -1513,6 +1514,8 @@ void RunPresentFxMarker(VkColorSpaceKHR space) {
     Check(queue.flushes == before + (stale ? 0 : 1) && frame.nr_edited == !mock.evaluates.empty(),
           "one submission per matching acquisition and no deferred write during warmup or after acquire change");
     Check(frame.source.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, "FG retains its original source layout");
+    Check(owner->native_motion_read == 0 && owner->native_depth_read == 0 && owner->nr_guide_mask == 0,
+          "stale and unsubmitted imports never count as current native reads");
     if (!stale) {
       Begin(context);
     }
@@ -1555,6 +1558,8 @@ void RunPresentFxMarker(VkColorSpaceKHR space) {
     mature = render(Mode::MARKER);
   }
   Check(mature.first == 2 && mature.second != original.second, "two Present passes write actual marker pixels");
+  Check(render(Mode::STALE_IMPORT) == mature, "a previous frame's import preserves the color-only result");
+  Check(render(Mode::UNSUBMITTED_IMPORT) == mature, "an unsubmitted current import preserves the color-only result");
   Check(render(Mode::ACQUIRE_CHANGED) == original, "acquisition change cancels the deferred write");
   Check(render(Mode::RUNTIME_REPLACED) == original, "runtime replacement cancels the deferred write");
   Check(render(Mode::DISABLED_DURING_RELOAD) == mature, "reload fallback returns the same corrected pixel");
@@ -1742,8 +1747,7 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
 
     begin();
     std::shared_ptr<look::ColorDelivery> delivery;
-    const bool written = addon::vk::RecordPresentNr(&window, &queue, source, receipt, plan,
-        renodx::addons::dlss5::temporal_guides::Policy::ALLOW_ESTIMATED, false, false, &delivery);
+    const bool written = addon::vk::RecordPresentNr(&window, &queue, source, receipt, plan, false, false, &delivery);
     auto status = look::Status::NONE;
     if (delivery != nullptr) {
       status = delivery->statuses[0];
@@ -1781,8 +1785,11 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
     ready = status == look::Status::NATIVE && !pixels.empty();
   }
   Check(ready, "real returned Vulkan guide reads already-accepted history");
+  addon::present_guides = 2u;
   const auto [positive_status, positive_pixels] = sample_current(.581f, false);
-  Check(positive_status == look::Status::NATIVE && !positive_pixels.empty(), "second live guide return reads history");
+  Check(positive_status == look::Status::NATIVE && !positive_pixels.empty(),
+        "legacy NRPresentGuides=2 cannot disable real motion or reset history");
+  addon::present_guides = 1u;
   const auto [failure_status, failed_pixels] = sample_current(.581f, true);
   addon::look_accumulation_mode = 0;
   const auto [off_status, current_only_pixels] = sample_current(.581f, false);
@@ -2201,7 +2208,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           const uint32_t zero = 0;
           Check(!zero_motion || std::memcmp(constants, &zero, sizeof(zero)) == 0, "zero-motion RG16 GPU readback");
           Check(!fixed_depth || std::memcmp(constants + 4, &*fixed_depth, sizeof(uint16_t)) == 0,
-                "fixed-depth R16 GPU readback matches the selected NR policy");
+                "missing depth binds a half-depth R16 plane");
           if (expect_post) {
             Check(mock.evaluates.size() == pre_calls + 1 && mock.last_grid == capability::Size{8, 8},
                   "after-SR group evaluates after actual native callback using its own model grid");
@@ -2225,25 +2232,24 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         // but only a subsequent native callback may record the suffix.
         frame(true);
         frame(true, nullptr, false, true);
-        addon::present_guides = addon::kPresentGuidesRequired;
-        game_motion = nullptr;
-        frame(false);
-        Check(mock.evaluates.empty(), "missing current motion declines both NR groups and preserves native SR");
-        game_motion = &motion.ngx;
-        game_depth = nullptr;
-        frame(true, nullptr, false, true, false, 0x3800u);  // half(0.5)
-        game_depth = &depth.ngx;
+        for (uint32_t legacy : {0u, 1u, 2u}) {
+          addon::present_guides = legacy;
+          frame(true, nullptr, false, true);
+          game_motion = nullptr;
+          frame(true, nullptr, false, true, true);
+          game_depth = nullptr;
+          frame(true, nullptr, false, true, true, 0x3800u);  // half(0.5)
+          game_motion = &motion.ngx;
+          frame(true, nullptr, false, true, false, 0x3800u);
+          game_depth = &depth.ngx;
+        }
         addon::temporal_guide_estimation_enabled = true;
         addon::scene_motion_policy = 1;
-        frame(true, nullptr, false, true);  // Required overrides a flow preference.
-        addon::present_guides = addon::kPresentGuidesOptional;
         frame(true, nullptr, false, true, true);  // No later Present flow is available inline.
-        addon::scene_motion_policy = 0;
         addon::temporal_guide_estimation_enabled = false;
-        addon::present_guides = addon::kPresentGuidesNever;
-        frame(true, nullptr, false, true, true, 0u);
-        addon::present_guides = addon::kPresentGuidesOptional;
         frame(true, nullptr, false, true);
+        addon::scene_motion_policy = 0;
+        addon::present_guides = 0u;
         frame(false, feature.render->slots[0].handle);
         destroy_color();
       } catch (...) {
@@ -2253,7 +2259,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       cleanup();
       std::cout << "PASS NATIVE_GPU+MOCK Vulkan Render actual native callback color replacement and restore;"
                    " sheet subrect/unchanged original, 9x8 independent guide grid, warmup/failure;"
-                   " Render->AfterSR 8x8 actual second group; Auto/Required/Neutral M/D GPU readback\n";
+                   " Render->AfterSR 8x8 actual second group; independent M/D GPU readback for all legacy values\n";
       return;
     }
 

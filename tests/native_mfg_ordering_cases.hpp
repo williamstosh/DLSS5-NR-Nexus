@@ -284,7 +284,6 @@ inline int Run() {
     native::hooks_enabled.store(true);
     native::hook_point.store(native::kHookPresent);
     native::present_pre_fg.store(1);
-    native::present_guides.store(native::kPresentGuidesNever);
     native::stack_passes.store(1);
     native::codec_mode.store(0);
     native::transfer_strength.store(1.f);

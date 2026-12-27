@@ -295,12 +295,14 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
   Check(encoded(profile::state) == empty_state && profile::Snapshot() == initial,
         "Selecting empty custom Slot never clears running settings.");
   const auto original_guides = runtime::ReadPresentRestoreRaw("NRPresentGuides");
-  const auto original_guide_value = runtime::preset_ui::ReadSetting("NRPresentGuides");
+  Check(!original_guides, "The profile fixture starts without retired NR guide metadata.");
+  Check(runtime::preset_ui::Apply({.scope = renodx::addons::dlss5::presets::Scope::FULL,
+                                   .settings = {{"NRPresentGuides", 2u}}}, true, true, &error),
+        "Import an explicit legacy value into the game configuration.");
   for (const int index : {1, 2}) {
-    Check(profile::ApplySnapshot({{"NRPresentGuides", 2u}}, &error), "Set distinct previous depth and motion preference.");
     select(index);
     Check(!profile::Snapshot().contains("NRPresentGuides") && runtime::preset_ui::ReadSetting("NRPresentGuides") == 2u,
-          "A new Present recipe keeps the game's explicit guide preference.");
+          "A new Present recipe keeps the game's archived guide value.");
   }
   auto old_guides = profile::Snapshot();
   old_guides["NRPresentGuides"] = 0u;
@@ -309,33 +311,31 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
   profile::Assign(3, old_guides);
   settle();
   select(3);
-  Check(runtime::preset_ui::ReadSetting("NRPresentGuides") == 0u && disk().slots[3].snapshot.at("NRPresentGuides") == 0u,
-        "An explicit optional guide value survives a legacy Slot switch and disk save.");
+  Check(runtime::ReadPresentRestoreRaw("NRPresentGuides") == "2" && disk().slots[3].snapshot.at("NRPresentGuides") == 0u,
+        "The saved Slot retains zero without replacing the game's archived value.");
   Check(runtime::kSetSceneTaa.Get() == 1.f && !disk().slots[3].snapshot.contains("NRSceneTAA"),
         "A legacy Slot does not overwrite or absorb the game's experimental TAA preference.");
   commit(runtime::kSetSceneTaa, prior_taa);
   profile::Request(profile::Action::UNDO);
   settle();
   Check(runtime::preset_ui::ReadSetting("NRPresentGuides") == 2u,
-        "Undoing a legacy Slot restores the previous guide preference.");
-  Check(profile::ApplySnapshot(Json::object(), &error, true) && !runtime::ReadPresentRestoreRaw("NRPresentGuides"),
-        "Start with the legacy guide key absent.");
+        "Undoing a Slot switch leaves game metadata untouched.");
+  Check(runtime::preset_ui::Undo(&error) && !runtime::ReadPresentRestoreRaw("NRPresentGuides"),
+        "Undoing the compatibility import restores the missing key.");
   select(3);
-  Check(runtime::ReadPresentRestoreRaw("NRPresentGuides") == "0",
-        "A legacy Slot materializes explicit zero over an absent guide key.");
+  Check(!runtime::ReadPresentRestoreRaw("NRPresentGuides"), "An old Slot cannot create the retired key in the game INI.");
   profile::Request(profile::Action::UNDO);
   settle();
   Check(!runtime::ReadPresentRestoreRaw("NRPresentGuides")
             && runtime::preset_ui::ReadSetting("NRPresentGuides") == runtime::defaults::kPresentGuides,
         "Undoing a legacy Slot restores the missing guide key and its runtime fallback.");
   select(3);
-  commit(runtime::kSetPresentGuides, 1.f);
   commit(runtime::kSetIntensity, 0.475f);
   settle();
-  Check(disk().slots[3].snapshot.at("NRPresentGuides") == 0u && runtime::preset_ui::ReadSetting("NRPresentGuides") == 1u,
-        "Later pipeline changes never overwrite the saved legacy override.");
-  Check(profile::ApplySnapshot({{"NRPresentGuides", original_guide_value}}, &error, !original_guides),
-        "Restore the source preference independently of NR profiles.");
+  profile::Assign(3, profile::Snapshot(), true);
+  settle();
+  Check(disk().slots[3].snapshot.at("NRPresentGuides") == 0u && !runtime::ReadPresentRestoreRaw("NRPresentGuides"),
+        "Editing and saving the picture preserves the Slot's archived zero.");
   seed();
 
   if (test_case == "profiles") {
@@ -382,7 +382,7 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
       Check(adapter::Apply(automatic, true, true, &error), "Queue automatic sources with a pending algorithm.");
       pump();
       const auto applied = runtime::ReadFgRouteRaw();
-      Check(runtime::TemporalGuideEstimationEnabled() && Read("NRSceneMotionPolicy") == "0" && Read("NRPresentGuides") == "0"
+      Check(runtime::TemporalGuideEstimationEnabled() && Read("NRSceneMotionPolicy") == "0" && Read("NRPresentGuides") == guides
                 && cfg::Decode(applied, data::ExecutableOwner()).pending_algorithm == selected
                 && runtime::ReadFgRouteIntent().route == route && Read(cfg::PENDING_EDIT) == applied.at(cfg::PENDING_EDIT),
             "Automatic sources preserve the pending algorithm on disk without adopting a new route.");
@@ -406,9 +406,14 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
     const auto display = [](const char* key, unsigned value) {
       return adapter::PreviewValue(files::FindRule(key), value);
     };
-    Check(display("NRPresentGuides", 0) == ui::Tr("Auto") && display("NRPresentGuides", 1) == ui::Tr("Required")
-              && display("NRPresentGuides", 2) == ui::Tr("Neutral input"),
-          "Legacy values use the current NR scene data labels in previews.");
+    Check(display("NRHookPoint", 0) == ui::Tr("After SR") && display("NRHookPoint", 1) == ui::Tr("Before SR")
+              && display("NRHookPoint", 2) == ui::Tr("Present")
+              && display("NRPass2Stage", 0) == ui::Tr("Same as previous")
+              && display("NRPass2Stage", 1) == ui::Tr("Before SR")
+              && display("NRPass3Stage", 2) == ui::Tr("After SR") && display("NRPass4Stage", 3) == ui::Tr("Present"),
+          "Preset previews distinguish the root and per-layer execution position encodings.");
+    Check(display("NRPresentGuides", 0) == "0" && display("NRPresentGuides", 1) == "1"
+              && display("NRPresentGuides", 2) == "2", "Legacy values have no selectable source labels.");
     const auto previous_preview = adapter::preview;
     const auto previous_export = adapter::export_document;
     const bool previous_compatibility = adapter::compatibility;
@@ -434,10 +439,11 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
       Check(disk().slots[index].snapshot == stored, "Slot assignment persists the complete saved profile.");
       select(index);
       stored.erase("NRPresentGuides");
-      Check(profile::Snapshot() == stored && runtime::ReadPresentRestoreRaw("NRPresentGuides") == std::to_string(value)
+      Check(profile::Snapshot() == stored && runtime::ReadPresentRestoreRaw("NRPresentGuides") == original_guides
+                && profile::ResolveSlot(index, disk().slots[index]).at("NRPresentGuides") == value
                 && runtime::ReadFgRouteRaw() == fg && runtime::kSetUnifiedDlssSr.Get() == sr
                 && runtime::kSetSceneMotionPolicy.Get() == motion,
-            "Selecting a saved Slot restores its execution positions and only the legacy NR input override.");
+            "Selecting a saved Slot restores stages and keeps archived metadata separate from the game.");
       Check(!adapter::Capture(QUALITY_MULTIPASS, {}).settings.contains("NRPresentGuides"),
             "New quality captures never absorb an active legacy override.");
     }
@@ -471,9 +477,7 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
     adapter::preview = previous_preview;
     adapter::export_document = previous_export;
     adapter::compatibility = previous_compatibility;
-    auto restore = baseline;
-    restore["NRPresentGuides"] = original_guide_value;
-    Check(profile::ApplySnapshot(restore, &error, !original_guides), "Restore NR settings after Slot file checks.");
+    Check(profile::ApplySnapshot(baseline, &error), "Restore NR settings after Slot file checks.");
     seed();
   }
 

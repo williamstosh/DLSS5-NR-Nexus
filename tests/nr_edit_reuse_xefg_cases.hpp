@@ -171,7 +171,6 @@ int Run(SpatialCase spatial = SpatialCase::OFF) {
     native::shutdown_quiesce_enabled = false;
     native::hook_point = native::kHookPresent;
     native::present_pre_fg = 1;
-    native::present_guides = native::kPresentGuidesRequired;
     native::present_ui_correction = false;
     native::OnNativeFgOptions(false);
     native::stack_passes = 1;
@@ -894,9 +893,10 @@ int Run(SpatialCase spatial = SpatialCase::OFF) {
         Check(false, "bounded XeFG source recovery reaches a fresh model output");
       };
       const auto missing = frame(false, false);
-      Check(missing.result != fg::Result::SUBMITTED && missing.evaluates == 0 && missing.reuses == 0
-                && source_matches(missing.pixels),
-            "missing Required guides keep the current source and do not consume cached edits");
+      Check(missing.reuses == 0
+                && (missing.result == fg::Result::SUBMITTED ? missing.evaluates == 1 && missing.reset == 1
+                                                           : missing.evaluates == 0 && source_matches(missing.pixels)),
+            "missing guides require a fresh model or an unchanged frame during contract preparation");
       recover();
       std::array<bool, 3> quarantine{};
       for (size_t index = 0; index < quarantine.size(); ++index) {

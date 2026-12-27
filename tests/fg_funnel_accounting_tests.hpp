@@ -220,8 +220,6 @@ void Run(Gpu* gpu) {
     present_restore.Value(&nr::ngx_slot_real[1]);
     present_restore.Atomic(&nr::ngx_entry_evaluate[1]);
     present_restore.Atomic(&nr::ngx_entry_evaluate_c[1]);
-    present_restore.Atomic(&nr::present_guides);
-    present_restore.Atomic(&nr::debug_guide_mode);
     present_restore.Atomic(&nr::present_unusable);
     present_restore.Atomic(&nr::present_unpresented_evaluates);
     present_restore.Atomic(&nr::present_prefg_upscaled_active);
@@ -231,8 +229,6 @@ void Run(Gpu* gpu) {
     nr::enabled.store(true);
     nr::hook_point.store(nr::kHookPresent);
     nr::native_fg_owns.store(false);
-    nr::present_guides.store(nr::kPresentGuidesRequired);
-    nr::debug_guide_mode.store(0);
     nr::present_unusable.store(false);
     nr::present_unpresented_evaluates.store(0);
     nr::present_prefg_upscaled_active.store(false);

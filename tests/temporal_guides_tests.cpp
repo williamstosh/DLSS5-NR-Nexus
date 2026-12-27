@@ -337,18 +337,18 @@ int main() {
     plan = feed::Resolve(first, forced, complete);
     check(!plan.native_motion && plan.native_depth && plan.estimate_motion && plan.forced_flow,
           "player flow override is local to motion and retains real depth");
-    forced.nr_policy = feed::Policy::REQUIRE_NATIVE;
-    plan = feed::Resolve(first, forced, complete);
-    check(plan.native_motion && plan.estimate_motion && plan.forced_flow && plan.nr_usable,
-          "Required NR and estimated-only FG retain separate motion requests on one base");
     auto nr_only = forced;
     nr_only.fg = false;
     plan = feed::Resolve(first, nr_only, complete);
-    check(plan.native_motion && !plan.estimate_motion && plan.nr_usable && !plan.forced_flow,
-          "Required alone does not request redundant estimation");
+    check(!plan.native_motion && plan.estimate_motion && plan.nr_usable && plan.forced_flow,
+          "the same motion override applies with or without FG");
+    nr_only.allow_estimation = false;
+    plan = feed::Resolve(first, nr_only, complete);
+    check(plan.native_motion && !plan.estimate_motion && !plan.forced_flow,
+          "disabling estimation retains the saved preference without suppressing game data");
     plan = feed::Resolve(first, forced, {.depth = true, .depth_source = Source::DISCOVERED});
-    check(!plan.nr_usable && plan.estimate_motion && plan.native_depth && !plan.reliable_pair,
-          "missing motion cannot admit Required but FG can still use a discovered depth");
+    check(plan.nr_usable && plan.estimate_motion && plan.native_depth && !plan.reliable_pair,
+          "discovered depth is retained for NR and FG when motion needs estimation");
     plan = feed::Resolve(first, {.sr = true, .allow_estimation = true, .sr_requires_flow = true}, complete);
     check(!plan.native_motion && plan.native_depth && plan.estimate_motion, "SR-only flow still uses native D");
     plan = feed::Resolve(first, {.sr = true, .fg = true, .allow_estimation = true, .sr_requires_flow = true}, complete);
@@ -361,8 +361,9 @@ int main() {
     plan = feed::Resolve(first, guided, untrusted);
     check(plan.reconstructed_motion && !plan.estimate_motion && !plan.native_motion && !plan.reliable_pair,
           "reconstruction supplies optional guides without a fake native pair");
-    plan = feed::Resolve(first, {.nr = true, .nr_policy = feed::Policy::REQUIRE_NATIVE}, untrusted);
-    check(!plan.nr_usable && !plan.reconstructed_motion, "reconstruction cannot authorize Required");
+    plan = feed::Resolve(first, {.nr = true}, untrusted);
+    check(plan.nr_usable && plan.reconstructed_motion && !plan.reliable_pair,
+          "valid reconstruction can supply NR without becoming native FG evidence");
     plan = feed::Resolve(first, {.nr = true, .allow_estimation = true, .prefer_estimated_motion = true}, untrusted);
     check(!plan.reconstructed_motion && plan.estimate_motion && plan.native_depth, "flow override retains discovered depth");
     auto sample = first;
@@ -475,45 +476,37 @@ int main() {
   check(!temporal::Interpolate(sequence.pair, .5f, .04L, .04L, .07L), "late computation does not displace timely base frame");
   {
     namespace feed = renodx::addons::dlss5::scene_feed;
-    using feed::Policy;
+    using feed::Consumer;
     using feed::Source;
-    constexpr auto automatic = feed::NrPolicy(0);
-    constexpr auto required = feed::NrPolicy(1);
-    constexpr auto neutral = feed::NrPolicy(2);
-    static_assert(automatic == Policy::ALLOW_ESTIMATED && required == Policy::REQUIRE_NATIVE
-                  && neutral == Policy::NEUTRAL_ONLY);
     temporal::Signal estimate{.origin = temporal::Origin::ESTIMATED, .frame = second, .region = second.region, .ready = true};
     const auto estimate_source = [&] { return temporal::Current(estimate, second) ? Source::NVOF : Source::NONE; };
-    auto selected = feed::SelectNr(automatic, estimate_source(), Source::GAME);
-    check(selected.motion == Source::NVOF && selected.depth == Source::GAME && selected.usable,
-          "estimate only missing motion, preserve true depth");
-    check(!feed::SelectNr(required, estimate_source(), Source::GAME).usable
-              && !feed::SelectNr(required, Source::RECONSTRUCTED, Source::DISCOVERED).usable,
-          "real depth cannot qualify estimated or reconstructed motion for Required");
-    selected = feed::SelectNr(required, Source::DISCOVERED, Source::NONE, true);
-    check(selected.usable && selected.motion == Source::DISCOVERED && selected.depth == Source::PLANE,
-          "Required accepts validated game motion without depth even when another reader prefers flow");
-    selected = feed::SelectNr(automatic, Source::GAME, Source::DISCOVERED, true);
-    check(selected.usable && selected.motion == Source::NEUTRAL && selected.depth == Source::DISCOVERED,
-          "an inline reader without flow honours the motion override without dropping depth");
-    selected = feed::SelectNr(neutral, Source::GAME, Source::DISCOVERED);
-    check(selected.usable && selected.motion == Source::NEUTRAL && selected.depth == Source::NEUTRAL,
-          "Never preserves neutral NR intent");
-    const feed::Evidence depth{.depth = true};
-    auto plan = feed::Resolve(second, {.nr = true, .nr_policy = neutral, .allow_estimation = true}, depth);
-    check(!plan.demand.Any() && !plan.native_depth && !plan.estimate_motion && !plan.demand.WantsGameMotion(),
-          "neutral NR alone creates no scene data work");
-    plan = feed::Resolve(second, {.nr = true, .nr_policy = neutral, .fg = true, .allow_estimation = true}, depth);
-    check(plan.estimate_motion && plan.native_depth && !plan.demand.NeedsNrData(),
-          "FG independently requests missing motion under NR Never");
-    plan = feed::Resolve(second, {.nr = true, .nr_policy = neutral, .sr = true, .allow_estimation = true,
-                                  .sr_requires_flow = true}, {.motion = true, .depth = true});
-    check(plan.estimate_motion && plan.native_depth && !plan.native_motion,
-          "SR retains its own data under neutral NR");
+    for (auto consumer : {Consumer::NR, Consumer::SR, Consumer::FG}) {
+      const auto mixed = feed::Select(consumer, estimate_source(), Source::GAME);
+      check(mixed.usable && mixed.motion == Source::NVOF && mixed.depth == Source::GAME,
+            "the same valid mixed inputs can supply each guided consumer");
+      const auto automatic = feed::Select(consumer, Source::DISCOVERED, Source::GAME);
+      check(automatic.usable && automatic.motion == Source::DISCOVERED && automatic.depth == Source::GAME,
+            "identified motion and supplied game depth retain distinct provenance");
+      const auto forced = feed::Select(consumer, Source::GAME, Source::DISCOVERED, true);
+      check(forced.motion == (consumer == Consumer::NR ? Source::NEUTRAL : Source::NONE)
+                && forced.depth == Source::DISCOVERED && forced.usable == (consumer == Consumer::NR),
+            "a motion override cannot turn a missing estimate into native motion");
+      const auto partial = feed::Select(consumer, Source::RECONSTRUCTED, Source::NONE);
+      check(partial.motion == Source::RECONSTRUCTED && partial.usable == (consumer == Consumer::NR)
+                && partial.depth == (consumer == Consumer::NR ? Source::PLANE : Source::NONE),
+            "only NR may fill missing depth without an explicit consumer plane");
+    }
+    const feed::Evidence depth{.depth = true, .depth_source = Source::DISCOVERED};
+    auto plan = feed::Resolve(second, {.nr = true, .sr = true, .fg = true, .allow_estimation = true}, depth);
+    check(plan.estimate_motion && plan.native_depth && plan.nr_usable,
+          "one estimate and discovered depth serve concurrent readers");
+    plan = feed::Resolve(second, {.nr = true, .sr = true, .allow_estimation = true, .sr_requires_flow = true},
+                         {.motion = true, .depth = true});
+    check(plan.estimate_motion && plan.native_depth && plan.native_motion, "flow-only SR retains NR's game motion");
     plan = feed::Resolve(second, {.nr = true, .allow_estimation = true}, depth);
     check(plan.estimate_motion && plan.nr_usable, "turning FG off retains NR estimator demand");
     estimate.frame = first;
-    check(feed::SelectNr(automatic, estimate_source(), Source::NONE).motion == Source::NEUTRAL,
+    check(feed::Select(Consumer::NR, estimate_source(), Source::NONE).motion == Source::NEUTRAL,
           "an old-frame field cannot be relabelled current");
   }
   const auto scaled = temporal::ScaleMotion({.x = -4.f, .y = 3.f}, 960, 540, 1920, 2160);

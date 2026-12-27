@@ -55,6 +55,7 @@ struct Slot {
   bool model_preparation_pending = false;
   bool private_work_recorded = false;
   bool used_partial_native_guides = false;
+  bool used_complete_native_guides = false;
   std::optional<scene_feed::Source> recorded_neutral_depth;
   uint64_t fence_value = 0;
   bool quarantined = false;
@@ -743,13 +744,13 @@ inline bool FullServiceBackbuffer(const fg::FrameInput& input) {
       && desc.SampleDesc.Count == 1 && desc.Width == input.color_width && desc.Height == input.color_height;
 }
 
-inline scene_feed::NrInputs SelectPreFgNrInputs(const fg::FrameInput& input, scene_feed::Policy policy, bool native) {
+inline scene_feed::Inputs SelectPreFgNrInputs(const fg::FrameInput& input, bool native) {
   using scene_feed::Source;
   // A nonzero window is the producer's permission to read. XeFG exposes
   // only complete tagged pairs. NGX also verifies single fields below.
   const bool window = input.guide_width != 0 && input.guide_height != 0
       && (native || (input.motion != nullptr && input.depth != nullptr));
-  return scene_feed::SelectNr(policy, window && input.motion != nullptr ? Source::GAME : Source::NONE,
+  return scene_feed::Select(scene_feed::Consumer::NR, window && input.motion != nullptr ? Source::GAME : Source::NONE,
       window && input.depth != nullptr ? Source::GAME : Source::NONE, PreferEstimatedMotion());
 }
 
@@ -773,6 +774,7 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
   slot->model_preparation_pending = false;
   slot->private_work_recorded = false;
   slot->used_partial_native_guides = false;
+  slot->used_complete_native_guides = false;
   slot->recorded_neutral_depth.reset();
   const PipelinePreparationScope pipeline_scope;
   ResolveAdaptiveBorrowedDeliveries();
@@ -799,10 +801,7 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
       && has_hudless && ui_recomposition && input.ui == nullptr && native_hudless_region == nullptr
       && native_ui_window == nullptr && present_pre_fg.load(std::memory_order_relaxed) != kPresentPreFgTwoPass;
   const bool may_compose = may_compose_ui || may_compose_renderer;
-  const uint32_t guide_mode = diagnostics::GuideMode(
-      base.diagnostic.guides, present_guides.load(std::memory_order_relaxed));
-  const auto selected = SelectPreFgNrInputs(input, scene_feed::NrPolicy(guide_mode), stream->native);
-  if (!selected.usable) return fg::Result::NOT_SERVED;
+  const auto selected = SelectPreFgNrInputs(input, stream->native);
   const bool use_app_motion = selected.motion == scene_feed::Source::GAME;
   const bool real_depth = selected.depth == scene_feed::Source::GAME;
   const bool real_pair = use_app_motion && real_depth;
@@ -1203,6 +1202,7 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
   // Only the SDK's partial binding needs the extra proof on a repeat.
   // An entirely synthetic pair has no borrowed guide to watch.
   slot->used_partial_native_guides = stream->native && use_window && (input.motion == nullptr || input.depth == nullptr);
+  slot->used_complete_native_guides = stream->native && use_window && !slot->used_partial_native_guides;
   if (private_xefg_neutral && selected.depth != stream->submitted_neutral_depth) {
     const D3D12_DESCRIPTOR_HEAP_DESC heap_desc{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1};
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
@@ -1211,7 +1211,7 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
     }
     // CPU-only RTVs are consumed by the recording; the tracked textures outlive the queue use.
     const auto rtv = heap->GetCPUDescriptorHandleForHeapStart();
-    for (const auto& [resource, value] : {std::pair{motion, 0.f}, std::pair{depth, depth_plane ? .5f : 0.f}}) {
+    for (const auto& [resource, value] : {std::pair{motion, 0.f}, std::pair{depth, .5f}}) {
       if (real_depth && resource == depth) continue;
       const float clear[4]{value};
       stream->device->CreateRenderTargetView(resource, nullptr, rtv);
@@ -1297,7 +1297,6 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
     role.parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, use_app_motion ? input.jitter_y : 0.f);
     PresentTarget target = base;
     target.base_frame = base_frame;
-    target.guide_mode = guide_mode;
     target.look_native_motion = use_app_motion && !warm_neutral && input.motion == motion;
     const bool spatial_single_color = nr_foveated_enabled.load(std::memory_order_relaxed)
         && i == 0 && !has_hudless && !coupled_ui && input.ui == nullptr
@@ -2345,16 +2344,14 @@ inline fg::Result Service(const fg::FrameInput& input) noexcept {
         && fg::xefg::ServiceWriteCurrent(input)) {
       shared.context = fg::xefg::ServiceOutputOwner(input);
       if (shared.context != nullptr) {
-        const auto guide_mode = diagnostics::GuideMode(target.diagnostic.guides, present_guides.load(std::memory_order_relaxed));
-        const auto policy = scene_feed::NrPolicy(guide_mode);
-        const auto selected = SelectPreFgNrInputs(input, policy, false);
+        const auto selected = SelectPreFgNrInputs(input, false);
         const bool real_guides = selected.motion == scene_feed::Source::GAME && selected.depth == scene_feed::Source::GAME;
         const auto owner_key = reinterpret_cast<const void*>(physical_owner.swapchain);
         if (real_guides
             && SubrectFits(input.motion_x, input.motion_y, input.guide_width, input.guide_height, input.motion->GetDesc())
             && SubrectFits(input.depth_x, input.depth_y, input.guide_width, input.guide_height, input.depth->GetDesc())) {
           shared.owner = &present_streams[owner_key];
-        } else if (policy == scene_feed::Policy::ALLOW_ESTIMATED && selected.depth == scene_feed::Source::PLANE) {
+        } else if (selected.depth == scene_feed::Source::PLANE) {
           const auto entry = present_streams.find(owner_key);
           const bool current_group = entry != present_streams.end()
               && WarmPresentColorCurrent(entry->second.warm_color, physical_owner, target, input.color_width, input.color_height);
@@ -3097,7 +3094,6 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
         line << " fg_handle=" << handle << " owner=" << owner
              << " frame_id_get_result=" << static_cast<uint32_t>(frame_result)
              << " frame_id_type=uint64"
-             << " guide_mode=" << present_guides.load()
              << " queue_tracking=" << queue_tracking_active.load();
 #if defined(NR_NEXUS_DEV_CONTROL)
         if (std::string_view(reason) == "owner_missing") {
@@ -3300,8 +3296,6 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
       }
     }
   }
-  const auto nr_policy = scene_feed::NrPolicy(diagnostics::GuideMode(owner->prefg_target.diagnostic.guides,
-      present_guides.load(std::memory_order_relaxed)));
   const auto public_mode = output_framerate::NativeMode(proved_output);
   const bool public_off = (public_mode ? *public_mode == 0
       : !proved_output && native_fg_public_off.load(std::memory_order_acquire));
@@ -3413,20 +3407,16 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     return device_identity != nullptr && (device_identity == identity || device_identity == owner->device_identity
         || device_identity == owner->streamline_identity);
   };
-  const bool require_motion = nr_policy == scene_feed::Policy::REQUIRE_NATIVE;
-  const bool verified_native_motion = (require_motion
-      || (nr_policy != scene_feed::Policy::NEUTRAL_ONLY && current_depth == nullptr))
-      && current_motion != nullptr && no_game == 0 && index >= 1
+  const bool verified_native_motion = current_depth == nullptr && current_motion != nullptr && no_game == 0 && index >= 1
       && finite_motion_parameters && (motion_jittered == 0 || (has_jitter_x && has_jitter_y))
       && verified_guide(current_motion, motion_desc, motion_x, motion_y, guide_width, guide_height);
-  const bool nr_native_guides = current_guides && (!require_motion || verified_native_motion);
   const bool identified_frame = native_frame.available || (has_no_game && frame_id != 0);
-  const bool native_depth_fallback = current_depth == nullptr && verified_native_motion && identified_frame;
+  const bool native_depth_fallback = verified_native_motion && identified_frame;
   // Never infer a depth-only window from a missing or stale motion tag.
   // It is private to NR and does not authorize any full-pair feature.
   uint32_t depth_width = 0, depth_height = 0;
   bool native_depth_only = false;
-  if (nr_policy == scene_feed::Policy::ALLOW_ESTIMATED && current_motion == nullptr && current_depth != nullptr
+  if (current_motion == nullptr && current_depth != nullptr
       && identified_frame && no_game == 0 && index >= 1 && !regional_color && !resolution_pair) {
     const auto surface = current_depth->GetDesc();
     const auto x = GetUInt(parameters, NVSDK_NGX_DLSSG_Parameter_DepthSubrectBaseX);
@@ -3473,7 +3463,7 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
   bool native_edit_source = !regional_color && native_frame.available && frame_parameters
       && source_feature != created_feature_ids.end() && source_feature->second == NVSDK_NGX_Feature_FrameGeneration
       && pair_plan.valid && !pair_plan.mixed && pair_plan.pass_count == 1 && !resolution_pair && !coupled_ui
-      && !public_off && (nr_native_guides || native_depth_fallback) && !fg::xefg::Enabled();
+      && !public_off && (current_guides || native_depth_fallback) && !fg::xefg::Enabled();
   if (native_edit_source && native_tag_frame && index == 1) {
     native_edit_source = claimed_tag_epoch != 0 && tagged_frame.epoch == claimed_tag_epoch
         && tagged_frame.frame == tag_input_frame.frame
@@ -3622,8 +3612,6 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     if (!current_guides) return nullptr;
     diagnostic.reason = "xefg_enabled";
     if (fg::xefg::Enabled()) return nullptr;
-    diagnostic.reason = "guide_mode_never";
-    if (nr_policy == scene_feed::Policy::NEUTRAL_ONLY) return nullptr;
     diagnostic.reason = "guide_subrect_invalid";
     if (!SubrectFits(motion_x, motion_y, guide_width, guide_height, motion_desc)
         || !SubrectFits(GetUInt(parameters, "DLSSG.DepthSubrectBaseX"),
@@ -3660,13 +3648,9 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     return nullptr;
   }
   if (no_game != 0) {
-    if (require_motion) {
-      fg_service::ResetNativeFrame(&stream);
-      stream.result = fg::Result::NOT_SERVED;
-      native_fg_marker.store(nullptr, std::memory_order_release);
-    } else {
-      display_recording.preserve_current = true;
-    }
+    fg_service::ResetNativeFrame(&stream);
+    stream.result = fg::Result::NOT_SERVED;
+    native_fg_marker.store(nullptr, std::memory_order_release);
     diagnostic.reason = "native_no_game_frame";
     return nullptr;
   }
@@ -3913,20 +3897,7 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     const bool cached_partial = stream.cached->used_partial_native_guides;
     const bool same_partial_inputs = (native_depth_fallback || native_depth_only) && stream.native_edit_inputs == native_inputs
         && (native_tag_frame || stream.native_input_observation == fg_service::NativeInputObservation::WATCHING);
-    bool cached_real_guides = stream.roles[0].real_guides;
-    if (native_edit_source) {
-      // Exact-alpha composition may have delivered only a HUDLess NR role;
-      // a reuse frame also has no newly recorded model to count as its role.
-      cached_real_guides = false;
-      for (const uint32_t role : {0u, 1u}) {
-        if (stream.last_output_frame[role] != stream.base_frame_clock.frame.sequence) continue;
-        cached_real_guides = stream.roles[role].real_guides;
-        if (!cached_real_guides) break;
-      }
-    }
-    const bool current_motion_matches = cached_partial ? same_partial_inputs && native_depth_fallback : nr_native_guides;
-    if ((cached_partial && !same_partial_inputs)
-        || (require_motion && (!cached_real_guides || !current_motion_matches))) {
+    if ((cached_partial && !same_partial_inputs) || (stream.cached->used_complete_native_guides && !current_guides)) {
       fg_service::ResetNativeFrame(&stream);
       stream.result = fg::Result::NOT_SERVED;
       native_fg_marker.store(nullptr, std::memory_order_release);
@@ -4018,7 +3989,7 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     input.color_y = color_y;
     input.color_width = color_width;
     input.color_height = color_height;
-    if (nr_native_guides || native_depth_fallback) {
+    if (current_guides || native_depth_fallback) {
       input.guide_width = guide_width;
       input.guide_height = guide_height;
     } else if (native_depth_only) {
@@ -4097,7 +4068,7 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     target.game_frame_observed = native_edit_source;
     if (native_edit_source) {
       target.base_frame = native_base_frame;
-      if (index == 1 && nr_native_guides && proved_output && native_base_frame.roles == 1) {
+      if (index == 1 && current_guides && proved_output && native_base_frame.roles == 1) {
         target.spatial_frame = native_base_frame;
         target.spatial_frame.output_epoch = proved_output.generation;
       }
@@ -4109,7 +4080,7 @@ inline ID3D12Resource* RunNativePreFg(ID3D12GraphicsCommandList* list,
     const bool look_frame_proved = index == 1 && native_frame.available && no_game == 0 && !public_off
         && pair_plan.At(stage_plan::Stage::PRESENT).count != 0 && finite_motion_parameters
         && source_feature != created_feature_ids.end() && source_feature->second == NVSDK_NGX_Feature_FrameGeneration
-        && (nr_native_guides || native_depth_fallback)
+        && (current_guides || native_depth_fallback)
         && (!native_tag_frame || (claimed_tag_epoch != 0 && tagged_frame.epoch == claimed_tag_epoch
             && tagged_frame.frame == tag_input_frame.frame && tagged_frame.generation == tag_input_frame.generation))
         && std::ranges::any_of(look_settings, [](const look::Settings& settings) {

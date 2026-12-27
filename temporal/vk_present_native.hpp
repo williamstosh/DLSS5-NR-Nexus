@@ -252,9 +252,9 @@ inline uint32_t RecordNativePresentGuides(
   const scene_feed::Demand demand{
       .nr = enabled.load(std::memory_order_relaxed) && temporal_vulkan_present_ready.load(std::memory_order_relaxed)
           && (hook_point.load(std::memory_order_relaxed) == kHookPresent || mixed_prefix),
-      .nr_policy = CurrentNrGuidePolicy(), .sr = dlaa, .fg = fg, .allow_estimation = TemporalGuideEstimationEnabled(),
+      .sr = dlaa, .fg = fg, .allow_estimation = TemporalGuideEstimationEnabled(),
       .prefer_estimated_motion = PreferEstimatedMotion(), .sr_requires_flow = true};
-  const bool nr = demand.NeedsNrData();
+  const bool nr = demand.nr;
   if (!demand.Any() && !mixed_observation) return 0;
 
   auto* block = const_cast<NVSDK_NGX_Parameter*>(parameters);
@@ -410,7 +410,6 @@ inline uint32_t RecordNativePresentGuides(
     return 0;
   }
   // Present DLAA consumes estimated motion, but can reuse the game's depth.
-  // A required native NR binding takes priority on the shared NR/FG path.
   const auto motion = (demand.WantsGameMotion() ? get_resource(NVSDK_NGX_Parameter_MotionVectors) : nullptr);
   const auto depth = (demand.Any() ? get_resource(NVSDK_NGX_Parameter_Depth) : nullptr);
   if (!mixed_observation && motion == nullptr && depth == nullptr) return 0;

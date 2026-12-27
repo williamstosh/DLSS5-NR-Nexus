@@ -338,7 +338,7 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
     check(!completion.ordinary_present_reset_epoch
               && r::CurrentSelectedMonitorSample(completion, group, output_a, completed_ns, completion.identity)
               && !r::CurrentSelectedMonitorSample(completion, group, output_b, completed_ns, completion.identity),
-          "both video passes can be confirmed without a duration or the ordinary Optional guide exception");
+          "both video passes can be confirmed without timing or ordinary Present scene data");
     {
       namespace vsr = addon::sr::video;
       const auto mode = vsr::mode.exchange(static_cast<uint32_t>(vsr::Mode::FIT));
@@ -410,7 +410,7 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
       vsr::mode.store(mode);
     }
     target = {.adaptive_output = output_a, .domain = addon::present_restore_scope::Domain::FINAL_PRESENT,
-        .diagnostic_source_generation = 17, .ordinary_optional_guides = true};
+        .diagnostic_source_generation = 17, .ordinary_scene_guides = true};
     r::NrFeatureSlot reset_slot{};
     reset_slot.model_reset = true;
     reset_slot.model_reset_reasons = r::kResetSourceChange;
@@ -424,7 +424,7 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
     const auto select = [&](const timers::Stats& sample, const auto& output, int64_t now) {
       return r::CurrentSelectedMonitorSample(sample, group, output, now, sample.identity);
     };
-    check(select(real_guides, output_a, r::SteadyNowNs()), "Optional neutral guides retain a real completed ordinary pass group");
+    check(select(real_guides, output_a, r::SteadyNowNs()), "Switching to fallback scene inputs keeps completed passes on the same output");
     check(!select(real_guides, output_b, r::SteadyNowNs()), "retained execution cannot cross outputs");
     const auto neutral = make_proof();
     auto incomplete = neutral;
@@ -2157,7 +2157,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
     r::monitor_snapshot.attempted_ns = 0;
     const auto compact = r::RefreshMonitorSnapshot(false);
     check(!compact.complete && compact.adaptive_sources[stage] == source_generation
-              && compact.execution == addon::stage_plan::Name(plan.effective[0]),
+              && compact.execution == addon::ui::StageDisplayName(plan.effective[0]),
           "without F11 the real compact snapshot takes the selected adaptive completion");
     r::nr_adaptive_enabled = saved_adaptive;
     r::adaptive_completion_scopes[stage].erase(scoped_key);
@@ -2515,7 +2515,7 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
   check(proof_only.monitor.passes[0].execution_proof == ui::Tr("GPU complete: single submission")
             && proof_only.monitor.passes[0].actual_size.starts_with("2560 x 1440")
             && std::abs(proof_only.monitor.passes[0].actual_scale - 2.f / 3.f) < .0001f
-            && proof_only.execution == addon::stage_plan::Name(plan.effective[0]),
+            && proof_only.execution == addon::ui::StageDisplayName(plan.effective[0]),
         "disabled optional timing exposes actual size and scale from the completed Stage reference");
   check(proof_only.card.nr_gpu_ms == 0.f && proof_only.card.nr_present_ms == 0.f
             && proof_only.monitor.passes[0].gpu_cost.empty()

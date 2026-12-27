@@ -899,7 +899,7 @@ int RunFoveatedStage(FoveatedTestColor color = FoveatedTestColor::SDR) {
 
 // Exercise the exported SR wrapper on a warm single-pass session. Capture the
 // actual model parameters on its command list, before the next source can
-// overwrite a shared workset or replace a fixed plane with zero depth.
+// overwrite a shared workset or change the selected guide sources.
 void CheckInlineGuideSelection(Gpu& gpu, const NVSDK_NGX_Handle* owner,
                                addon::bridge::OwnedParameters& parameters, bool before_sr) {
   auto* color = native::GetD3D12Resource(&parameters, NVSDK_NGX_Parameter_Color);
@@ -934,8 +934,9 @@ void CheckInlineGuideSelection(Gpu& gpu, const NVSDK_NGX_Handle* owner,
   };
   const auto saved_sr = std::exchange(native::ngx_slot_real[0].evaluate, reinterpret_cast<void*>(mock_sr));
   auto saved_observer = std::move(model_parameter_observer);
-  const auto saved_mode = native::present_guides.load();
-  const auto saved_estimation = native::temporal_guide_estimation_enabled.exchange(false);
+  const auto saved_legacy = native::present_guides.load();
+  const auto saved_estimation = native::temporal_guide_estimation_enabled.exchange(true);
+  const auto saved_motion = native::scene_motion_policy.exchange(1);
   const bool saved_inspection = std::exchange(inspect_spatial_guides, true);
   Snapshot model_motion, model_depth;
   model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* block) {
@@ -953,9 +954,9 @@ void CheckInlineGuideSelection(Gpu& gpu, const NVSDK_NGX_Handle* owner,
     }
   };
   constexpr uint32_t game_mv = 0x34343434, game_z = 0x3e3e3e3e, plane = 0x3f000000;
-  const auto run = [&](const NVSDK_NGX_Handle* source, uint32_t mode, int expected_reset,
+  const auto run = [&](const NVSDK_NGX_Handle* source, uint32_t legacy, int expected_reset,
                        uint32_t expected_motion = 0, uint32_t expected_depth = 0) {
-    native::present_guides.store(mode);
+    native::present_guides.store(legacy);
     const auto* game_motion = native::GetD3D12Resource(&parameters, NVSDK_NGX_Parameter_MotionVectors);
     const auto* game_depth = native::GetD3D12Resource(&parameters, NVSDK_NGX_Parameter_Depth);
     sr = {.original = color};
@@ -985,23 +986,29 @@ void CheckInlineGuideSelection(Gpu& gpu, const NVSDK_NGX_Handle* owner,
     verify(model_depth, DXGI_FORMAT_R32_FLOAT, expected_depth);
   };
 
-  run(owner, native::kPresentGuidesNever, 1);
-  run(owner, native::kPresentGuidesNever, 0);
-  run(owner, native::kPresentGuidesRequired, 1, game_mv, game_z);
-  run(owner, native::kPresentGuidesRequired, 0, game_mv, game_z);
+  // No earlier optical flow exists at this read point. The shared override
+  // changes motion alone, regardless of legacy NRPresentGuides values.
+  run(owner, 1, 1, 0, game_z);
+  run(owner, 2, 0, 0, game_z);
+  native::scene_motion_policy.store(0);
+  run(owner, 2, 1, game_mv, game_z);
+  run(owner, 0, 0, game_mv, game_z);
+  run(owner, 1, 0, game_mv, game_z);
   parameters.Set(NVSDK_NGX_Parameter_Depth, static_cast<ID3D12Resource*>(nullptr));
-  run(owner, native::kPresentGuidesRequired, 1, game_mv, plane);
-  run(owner, native::kPresentGuidesOptional, 0, game_mv, plane);
-  run(owner, native::kPresentGuidesNever, 1);
+  run(owner, 1, 1, game_mv, plane);
+  run(owner, 2, 0, game_mv, plane);
+  native::scene_motion_policy.store(1);
+  run(owner, 0, 1, 0, plane);
   const auto* unknown = reinterpret_cast<const NVSDK_NGX_Handle*>(uintptr_t{0x5D012});
-  run(unknown, native::kPresentGuidesNever, -1);
-  Check(!native::features.contains(unknown), "neutral input cannot promote an unknown partial SR call");
+  run(unknown, 2, -1);
+  Check(!native::features.contains(unknown), "fallback fields cannot promote an unknown partial SR call");
   parameters.Set(NVSDK_NGX_Parameter_Depth, depth);
   parameters.Set(NVSDK_NGX_Parameter_MotionVectors, static_cast<ID3D12Resource*>(nullptr));
-  run(owner, native::kPresentGuidesRequired, -1);
+  run(owner, 0, -1);
   parameters.Set(NVSDK_NGX_Parameter_MotionVectors, motion);
+  native::scene_motion_policy.store(saved_motion);
   native::temporal_guide_estimation_enabled.store(saved_estimation);
-  native::present_guides.store(saved_mode);
+  native::present_guides.store(saved_legacy);
   inspect_spatial_guides = saved_inspection;
   model_parameter_observer = std::move(saved_observer);
   native::ngx_slot_real[0].evaluate = saved_sr;

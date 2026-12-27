@@ -721,10 +721,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
     desc.Height = pass.frame.height;
     Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, readback.ReleaseAndGetAddressOf())), "engine staging target");
     const auto start = calls;
-    const auto step = [&](engine::Result evidence, bool blocked = false, bool needs_fields = true) {
+    const auto step = [&](engine::Result evidence, bool blocked = false, bool needs_fields = true, bool needs_motion = true) {
       Check(fixture.Advance(pass.frame.sequence % 2 ? .5f : .25f), "exchange discovered history");
       scene::OnPresent(immediate.Get(), pass.frame.sequence - 1, pass.frame.epoch, needs_fields, true,
-                       Evaluate, Retire, {}, 0, blocked, nullptr, evidence);
+                       Evaluate, Retire, {}, 0, blocked, nullptr, evidence, needs_motion);
     };
     step({});
     observe(false);
@@ -734,6 +734,13 @@ void main(uint3 tid : SV_DispatchThreadID) {
     step(incompatible, false, false);
     observe(false);
     Check(!read() && calls == start, "known UE5 contradicts the UE4 decoder");
+    for (int i = 0; i < 2; ++i) {
+      step(unreal, false, true, false);
+      observe(false);
+      const auto depth_only = read();
+      Check(depth_only && depth_only->depth && !depth_only->motion && !depth_only->color && !depth_only->coverage
+            && !delivered && calls == start, "depth-only observation keeps game TAA and cannot publish motion");
+    }
     step(unreal);
     observe(false);
     Check(read() && !continuous && !delivered, "identity change starts fresh history");

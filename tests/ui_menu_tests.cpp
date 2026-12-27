@@ -282,7 +282,7 @@ void ImGuiTestEngineHook_ItemAdd(ImGuiContext* context, ImGuiID id, const ImRect
   // BeginCombo does not emit ItemInfo in the pinned ImGui version.
   if (context->CurrentWindow != nullptr && !context->CurrentWindow->IDStack.empty()) {
     auto* window = context->CurrentWindow;
-    for (const char* label : {"##model", "##theme", "##resolution", "##adaptive_levels", "##nr_pages"}) {
+    for (const char* label : {"##model", "##theme", "##resolution", "##adaptive_levels", "##nr_pages", "##stage_value"}) {
       if (id == window->GetID(label)) {
         items[id].label = label;
       }
@@ -394,9 +394,11 @@ extern "C" __declspec(dllexport) bool ReShadeGetConfigValue(
   return true;
 }
 unsigned configuration_writes = 0;
+std::atomic_uint32_t legacy_guide_writes{0};
 extern "C" __declspec(dllexport) void ReShadeSetConfigValue(
     void*, reshade::api::effect_runtime*, const char* section, const char* key, const char* value) {
   ++configuration_writes;
+  if (key != nullptr && std::strcmp(key, "NRPresentGuides") == 0) ++legacy_guide_writes;
   if (configuration_fixture::dropped_key == key) {
     ++configuration_fixture::rejected_writes;
     return;
@@ -990,7 +992,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         load_theme_case((scene_config + "NRSceneMotionPolicy=1x\nNRSceneTAA=1x\n").c_str(), ui::ThemeId::CYBER_NEON);
         check(!runtime::PreferEstimatedMotion() && runtime::scene_motion_policy == 0u && !runtime::scene_taa_enabled.load(),
               "Malformed scene preferences cannot force estimation or opt into TAA replacement");
-        load_theme_case((scene_config + "NRSceneMotionPolicy=1\nNRSceneTAA=1\n").c_str(), ui::ThemeId::CYBER_NEON);
+        load_theme_case((scene_config + "NRSceneMotionPolicy=1\nNRSceneTAA=1\nNRPresentGuides=2\n").c_str(), ui::ThemeId::CYBER_NEON);
         check(runtime::PreferEstimatedMotion() && runtime::kSetSceneMotionPolicy.Get() == 1.f
                   && runtime::kSetUnifiedDlssSr.Get() == 1.f && runtime::kSetSceneTaa.Get() == 1.f,
               "The two scene controls expose the loaded opt-ins with optical flow and unified SR enabled");
@@ -1041,13 +1043,15 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                 "A recommendation can change without changing the saved route or effective source policy");
           evidence.game_fg = true;
           const auto target = pipeline::Settings(LOW_LATENCY, evidence, pipeline::Recommend(evidence, LOW_LATENCY));
+          const auto legacy_writes = legacy_guide_writes.load();
           std::string error;
-          check(!target.contains("NRIndependentFG") && !target.contains("NRSceneTAA")
+          check(!target.contains("NRIndependentFG") && !target.contains("NRSceneTAA") && !target.contains("NRPresentGuides")
                     && runtime::preset_ui::Apply({.scope = presets::Scope::LOCAL_PIPELINE, .settings = target},
                                                  true, false, &error)
                     && !runtime::PreferEstimatedMotion() && runtime::kSetSceneTaa.Get() == 1.f
+                    && runtime::ReadPresentRestoreRaw("NRPresentGuides") == "2" && legacy_guide_writes.load() == legacy_writes
                     && !profile.empty() && runtime::profile_ui::Snapshot() == profile && runtime::ReadFgRouteRaw() == route,
-                "Applying the game preset restores automatic motion and keeps the game FG route, TAA opt-in and NR profile");
+                "The game preset restores automatic motion and preserves game FG, TAA, the NR profile and legacy guide data");
           std::puts("PASS game preset recommendations and NR profile isolation");
         }
         load_theme_case((config + "NRTemporalGuideEstimation=1\n").c_str(), ui::ThemeId::CYBER_NEON);
@@ -2498,7 +2502,7 @@ int main() {
       }
       const auto panel_start = std::chrono::steady_clock::now();
       if (hook_editor_fixture) {
-        runtime::DrawSectionHookPoint(ui::kModernText, overlay_runtime_fixture, false);
+        runtime::DrawSectionHookPoint(ui::kModernText, false);
         runtime::stage_edit::Draw();
       } else if (fg_route_fixture) {
         runtime::DrawFgRoute(false, fg_route_detailed);
@@ -2771,6 +2775,28 @@ int main() {
         if (is_menu_settings_window(window)) return window;
       }
       throw std::runtime_error("menu settings window is missing");
+    };
+    const auto check_scene_data = [&](const ImGuiWindow* window) {
+      const auto toggle = ImHashStr("##value", 0, ImHashStr(runtime::kSetTemporalGuideEstimation.key, 0, window->ID));
+      const auto retired = ImHashStr("##value", 0, ImHashStr("NRPresentGuides", 0, window->ID));
+      check(items.contains(toggle) && !items.at(toggle).disabled
+                && !items.contains(retired) && !items.contains(ImHashStr(ui::Tr("Auto"), 0, retired)),
+            "Scene data exposes shared optical flow without an NR-specific combo or segmented selector");
+    };
+    const auto open_resolution_choices = [&]() {
+      // Hovering Scene data may have scrolled the Quality table out of view.
+      // Clipped segmented buttons have no ItemInfo label. Re-evaluate the layout
+      // after scrolling because narrow editors put these choices in a combo.
+      auto* window = menu_settings_window();
+      if (window->Scroll.y > 0.f) {
+        ImGui::SetScrollY(window, 0.f);
+        frame(); frame();
+      }
+      const bool dropdown = std::ranges::any_of(items, [](const auto& entry) {
+        return entry.second.label == "##resolution";
+      });
+      if (dropdown) click(find("##resolution"));
+      return dropdown;
     };
     const char* retention_environment = std::getenv("NR_NEXUS_TEST_RETENTION");
     const std::string retention = (retention_environment == nullptr ? "Standard" : retention_environment);
@@ -3069,9 +3095,9 @@ int main() {
       panel_height = 2400.f;
       io.DisplaySize = ImVec2(panel_width, panel_height);
       frame(); frame();
-      check(!find("Render").disabled && !find("Present").disabled, "both R2 stage buttons are enabled in the real menu");
+      check(!find("Before SR").disabled && !find("Present").disabled, "both R2 stage buttons are enabled in the real menu");
       const auto no_input_writes = configuration_writes;
-      hover(find("Render"), ui::text::kHookRenderTip, nullptr);
+      hover(find("Before SR"), ui::text::kHookRenderTip, nullptr);
       check(profile::Snapshot() == baseline && configuration_writes == no_input_writes && !edit::pending,
             "ordinary enabled tooltip without an activation does not submit a stage edit");
       WritePrivateProfileStringA(nullptr, nullptr, nullptr, ".\\ReShade.ini");
@@ -3090,14 +3116,14 @@ int main() {
       check(disk_writer == INVALID_HANDLE_VALUE && disk_error == ERROR_SHARING_VIOLATION,
             "the synthetic guard really denies physical write access");
       const auto generation = runtime::configuration_generation.load();
-      click(find("Render"));
+      click(find("Before SR"));
       record("render_committed");
       auto expected = baseline;
       expected.update(render);
       check(profile::Snapshot() == expected && runtime::configuration_generation.load() == generation + 1
                 && !edit::pending && edit::error.empty() && disk_bytes() == disk_before,
             "real Render click commits through the cache while physical INI writes are blocked");
-      click(find("Upscaled"));
+      click(find("After SR"));
       record("upscaled_returned");
       check(profile::Snapshot() == baseline, "real Upscaled click returns to the exact baseline");
       const auto preview_writes = configuration_writes;
@@ -3127,7 +3153,7 @@ int main() {
       record("controller_render_cache_write_rejected");
       edit::Cancel();
       const auto failed_direct_writes = configuration_writes;
-      click(find("Render"));
+      click(find("Before SR"));
       record("render_cache_write_dropped");
       check(!edit::pending && profile::Snapshot() == baseline && configuration_writes > failed_direct_writes,
             "a real Render activation attempts the rejected cache write and preserves the runtime chain");
@@ -3258,7 +3284,7 @@ int main() {
         std::ifstream input("ReShade.ini", std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
       };
-      for (const auto& [target, hook] : {std::pair{"Present", 2u}, {"Upscaled", 0u}}) {
+      for (const auto& [target, hook] : {std::pair{"Present", 2u}, {"After SR", 0u}}) {
         if (stage_reentry_only != nullptr && std::string_view(stage_reentry_only) != "all"
             && std::string_view(stage_reentry_only) != target) continue;
         auto fixture = saved;
@@ -3722,18 +3748,12 @@ int main() {
     runtime::kLookResult[0].max_brighten.Store(0.f);
     click(find("collapse_all"));
 
-    ImGui::SetScrollY(menu_settings_window(), 0.f);
-    frame();
-    frame();
-    const bool resolution_dropdown = std::ranges::any_of(items, [](const auto& entry) {
-      return entry.second.label == "##resolution";
-    });
-    if (resolution_dropdown) click(find("##resolution"));
+    open_resolution_choices();
     hover(find("nr_resolution_balanced"), ui::text::kResBalancedTip, ui::text::kResQualityTip);
     click(find("nr_resolution_balanced"));
     check(!runtime::nr_follow_input_res.load() && std::abs(runtime::nr_resolution_scale.load() - 0.58f) < 0.001f,
           "resolution preset did not select its original parameter pair");
-    if (resolution_dropdown) click(find("##resolution"));
+    open_resolution_choices();
     click(find("nr_resolution_follow"));
     check(runtime::nr_follow_input_res.load() && runtime::nr_resolution_scale.load() == .58f,
           "Follow input did not retain the saved scale");
@@ -3772,6 +3792,7 @@ int main() {
     check(!find("##resolution_scale").disabled, "Pass 1 does not expose the shared scale");
     runtime::nr_resolution_scale = .6705f;
     frame();
+    open_resolution_choices();
     click(find("nr_resolution_quality"));
     check(runtime::nr_resolution_scale.load() == .67f, "Pass 1 preset is not shared with Quality");
     runtime::ui_selected_pass = 1;
@@ -3798,17 +3819,87 @@ int main() {
     runtime::ui_menu_page = 0;
     frame();
     check(runtime::nr_resolution_scale.load() == .67f, "Quality does not retain the Pass 1 edit");
-    const Item render_choice = find("Render");
-    const Item upscaled_choice = find("Upscaled");
+    const Item render_choice = find("Before SR");
+    const Item upscaled_choice = find("After SR");
     const Item present_choice = find("Present");
     check(render_choice.rect.Min.x < upscaled_choice.rect.Min.x && upscaled_choice.rect.Min.x < present_choice.rect.Min.x,
-          "Hook Point display order is not Render, Upscaled, Present");
-    for (const auto& [label, stored] : {std::pair{"Render", 1u}, {"Upscaled", 0u}, {"Present", 2u}}) {
-      click(find(label));
-      if (runtime::stage_edit::pending) click(find("confirm_stage_change"));
-      check(runtime::hook_point.load() == stored, "Hook Point UI changed historical storage encoding");
-      click(find("nr_resolution_follow"));
-      check(runtime::nr_follow_input_res.load(), "Follow input is unavailable at a supported Hook Point");
+          "Hook Point display order is Before SR, After SR, Present");
+    {
+      const auto saved_estimation = runtime::temporal_guide_estimation_enabled.exchange(true);
+      const auto& source = runtime::kSetSceneMotionPolicy;
+      const auto saved_source = runtime::ReadPresentRestoreRaw(source.key);
+      const auto saved_value = source.Get();
+      const auto legacy = runtime::ReadPresentRestoreRaw("NRPresentGuides");
+      const auto legacy_writes = legacy_guide_writes.load();
+      const auto independent_settings = [] {
+        auto values = runtime::profile_ui::Snapshot();
+        for (const auto* setting : runtime::kDlssSrSettings) values[setting->key] = setting->Get();
+        for (const auto* setting : {&runtime::kSetFgInput, &runtime::kSetIndependentFg, &runtime::kSetTemporalGuideEstimation}) {
+          values[setting->key] = setting->Get();
+        }
+        return values;
+      };
+      const auto scene_choice = [&](const char* label) {
+        auto* window = menu_settings_window();
+        const auto header = items.at(ImHashStr("scene_data", 0, window->ID));
+        if (!(header.status & ImGuiItemStatusFlags_Opened)) click(header);
+        check_scene_data(window);
+        // Other settings on this page also have an Auto button.
+        const auto scope = ImHashStr("##value", 0, ImHashStr(source.key, 0, window->ID));
+        const auto id = ImHashStr(label, 0, scope);
+        check(items.contains(id) && !items.at(id).disabled, "Motion source is available at every Hook Point");
+        return items.at(id);
+      };
+      for (const auto& [label, hook] : {std::pair{"Before SR", 1u}, {"After SR", 0u}, {"Present", 2u}}) {
+        const auto previous = runtime::ReadPresentRestoreRaw(source.key);
+        const auto previous_value = source.Get();
+        click(find(label));
+        if (runtime::stage_edit::pending) click(find("confirm_stage_change"));
+        check(runtime::hook_point.load() == hook && source.Get() == previous_value
+                  && runtime::ReadPresentRestoreRaw(source.key) == previous,
+              "Quality changes the Hook Point without changing the shared motion preference");
+        const auto before = independent_settings();
+        const auto route = runtime::ReadFgRouteRaw();
+        const bool estimated = !runtime::PreferEstimatedMotion();
+        const char* choice = estimated ? "Estimated only" : "Auto";
+        hover(scene_choice(choice), choice, estimated ? "Auto" : "Estimated only");
+        click(scene_choice(choice));
+        check(runtime::PreferEstimatedMotion() == estimated && runtime::ReadPresentRestoreRaw(source.key) == (estimated ? "1" : "0")
+                  && independent_settings() == before && runtime::ReadFgRouteRaw() == route
+                  && runtime::ReadPresentRestoreRaw("NRPresentGuides") == legacy && legacy_guide_writes.load() == legacy_writes,
+              "Motion source preserves every execution position, NR quality, SR, FG and legacy guide data");
+        if (hook == runtime::kHookUpscaled) {
+          click(find("Multi-Pass"));
+          check(runtime::ui_selected_pass == 1, "the Multi-Pass editor keeps Pass 2 selected");
+          for (int pass = 1; pass < 4; ++pass) {
+            runtime::ui_selected_pass = pass;
+            frame(); frame();
+            const bool inherited = runtime::pass_stage[pass - 1].load() == 0u;
+            if (std::ranges::any_of(items, [](const auto& entry) { return entry.second.label == "##stage_value"; })) {
+              click(find("##stage_value"));
+            }
+            click(find(inherited ? "After SR" : ui::text::kPreviousStage));
+            auto expected = before;
+            expected[runtime::kSetPassStage[pass - 1].key] = inherited ? 2u : 0u;
+            check(!runtime::stage_edit::pending && independent_settings() == expected && runtime::ReadFgRouteRaw() == route
+                      && runtime::PreferEstimatedMotion() == estimated,
+                  "Passes 2-4 can select or inherit After SR without changing the root, other passes or motion preference");
+            std::string error;
+            check(runtime::preset_ui::Undo(&error, &runtime::stage_edit::undo) && independent_settings() == before,
+                  "Undo restores the independent pass position");
+          }
+          runtime::ui_selected_pass = 1;
+          click(find("Quality"));
+        }
+        open_resolution_choices();
+        click(find("nr_resolution_follow"));
+        check(runtime::nr_follow_input_res.load(), "Follow input is unavailable at a supported Hook Point");
+      }
+      runtime::temporal_guide_estimation_enabled.store(saved_estimation);
+      source.Store(saved_value);
+      check(WritePrivateProfileStringA(runtime::kConfigSection, source.key, saved_source ? saved_source->c_str() : nullptr,
+                                       ".\\ReShade.ini") != FALSE,
+            "Restore the original shared motion preference, including an absent key");
     }
     runtime::pass_resolution_mode[0] = 0;
     runtime::pass_resolution_scale[0] = 1.f;
@@ -3826,9 +3917,6 @@ int main() {
     frame();
     check(runtime::ui_menu_page == 0 && !runtime::ui_open_present_settings,
           "Present shortcut did not reach the Quality group");
-    hover(find("Optional"), ui::text::kGuideOptional, ui::text::kGuideRequired);
-    hover(find("Required"), ui::text::kGuideRequired, ui::text::kGuideNever);
-    hover(find("Never"), ui::text::kGuideNever, ui::text::kGuideOptional);
     const float tooltip_panel_width = panel_width;
     const float tooltip_panel_height = panel_height;
     const ImVec2 tooltip_display_size = io.DisplaySize;
@@ -3876,6 +3964,8 @@ int main() {
     frame();
     frame();
     check(has_text(ui::text::kNetwork), "Detailed diagnostics lost the runtime-network limitation");
+    check(!runtime::preset_ui::FindSetting("NRDebugGuideMode") && !has_text("Present diagnostic guides"),
+          "Diagnostics has no separate Present guide override");
     runtime::ui_menu_page = 1;
     ui::expand_all_sections = false;
     frame();
@@ -3941,7 +4031,7 @@ int main() {
         + "\n" + ui::text::kModelNote + "\n" + ui::text::kChainMarkTip
         + "\n" + ui::text::kEffectiveStage + ": "
         + (runtime::RequestedStagePlan().valid
-               ? renodx::addons::dlss5::stage_plan::Name(runtime::RequestedStagePlan().effective[3]) : ui::text::kStageBlocked);
+               ? ui::StageDisplayName(runtime::RequestedStagePlan().effective[3]) : ui::text::kStageBlocked);
     hover(chain_nodes().at(3), chain_tip.c_str(), nullptr);
     click(chain_nodes().at(1));
     check(runtime::ui_selected_pass == 1, "pass navigation failed");

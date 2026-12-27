@@ -7,23 +7,8 @@ inline scene_feed::Source StandaloneDepthSource(const temporal_backend::client::
 
 namespace video {
 
-inline uint32_t GuideMode() {
-  return diagnostics::GuideMode(debug_guide_mode.load(), present_guides.load());
-}
-
 inline bool UsesGuides() {
-  return CarrierSrRequested() || (OwnsNr() && GuideMode() != kPresentGuidesNever);
-}
-
-struct MotionRequests {
-  bool estimate_only = false;
-  bool separate_flow = false;
-};
-
-inline MotionRequests RequestedMotion(bool video_guides, bool fg_guides) {
-  if (!PreferEstimatedMotion()) return {};
-  const bool required = video_guides && OwnsNr() && GuideMode() == kPresentGuidesRequired;
-  return {.estimate_only = !required, .separate_flow = required && (fg_guides || CarrierSrRequested())};
+  return CarrierSrRequested() || OwnsNr();
 }
 
 // The video frontend's buffer generation and attempt are different clocks
@@ -93,9 +78,7 @@ class D3DGuides {
         if (!producer.SubmitStaged(&delivery)) return;
       }
       if (!delivery.HasGuides(source.source_epoch, source.source_sequence) || !delivery.context
-          || (!delivery.guides.motion_ready && !delivery.guides.depth_ready)
-          || (!CarrierSrRequested() && GuideMode() == kPresentGuidesRequired && (!delivery.guides.motion_ready
-              || !delivery.HasNativeMotion()))) return;
+          || (!delivery.guides.motion_ready && !delivery.guides.depth_ready)) return;
       const auto image = frame.input->GetDesc();
       if (delivery.context->width != image.Width || delivery.context->height != image.Height) return;
       const auto completed = delivery.fence->GetCompletedValue();
@@ -258,15 +241,18 @@ class NrStages {
   void Reset() noexcept {
     monitor_ = {};
     split_.reset();
-    if (!before_ && !after_ && !neutral_motion_ && !neutral_depth_) return;
+    if (!before_ && !after_ && !fixed_.motion && !fixed_.depth && !fixed_.upload) return;
     std::optional<RuntimeLock> lock;
     if (!HoldingRuntimeLock()) lock.emplace(runtime_mutex);
     if (before_) before_->Retire();
     if (after_) after_->Retire();
     before_.reset();
     after_.reset();
-    RetirePresentResource(&neutral_motion_);
-    RetirePresentResource(&neutral_depth_);
+    RetirePresentResource(&fixed_.motion);
+    RetirePresentResource(&fixed_.depth);
+    RetirePresentResource(&fixed_.upload);
+    fixed_ = {};
+    fixed_recorded_ = false;
   }
 
   // The caller has matched the guide delivery to this application image,
@@ -361,12 +347,13 @@ class NrStages {
         stage->recorded = false;
       }
       if (submitted && status_ && status_->submitted.load()) {
+        if (fixed_recorded_) WarmPresentNeutralGuidesSubmitted(&fixed_);
         if (complete_color) monitor_.Submitted(written_);
         if (written_.pass_count) {
           // The neutral model needs no borrowed guide slot. Its color owner
           // still identifies the application that submitted the evaluation.
           if (!scene.output && written_.scene_motion == scene_feed::Source::NEUTRAL
-              && written_.scene_depth == scene_feed::Source::NEUTRAL) {
+              && written_.scene_depth == scene_feed::Source::PLANE) {
             scene = {monitor_.output, monitor_.scene_sequence};
           }
           scene.Record(fence, value, scene_feed::Consumer::NR, written_.scene_motion, written_.scene_depth);
@@ -378,6 +365,7 @@ class NrStages {
       mixed_stage_terminal = terminal_;
     });
     commands_ = nullptr;
+    fixed_recorded_ = false;
     status_.reset();
     DiscardWrite();
     estimated_ = native_ = false;
@@ -453,18 +441,18 @@ class NrStages {
       CountNrDecline(NrDeclineReason::kPresentFormat);
       return false;
     }
-    target.guide_mode = diagnostics::GuideMode(target.diagnostic.guides, present_guides.load());
-    if (target.guide_mode == kPresentGuidesNever) delivery = nullptr;
+    using scene_feed::Source;
     const auto* guides = delivery != nullptr ? &delivery->guides : nullptr;
-    const bool motion_ready = guides && guides->result == temporal_backend::Result::READY
-        && guides->motion_ready && guides->motion != nullptr;
-    const bool depth_ready = guides && (guides->result == temporal_backend::Result::READY
-        || guides->result == temporal_backend::Result::WARMING) && guides->depth_ready && guides->depth != nullptr;
+    const auto motion_source = guides && guides->result == temporal_backend::Result::READY
+        ? StandaloneMotionSource(*delivery) : Source::NONE;
+    const auto depth_source = guides && (guides->result == temporal_backend::Result::READY
+        || guides->result == temporal_backend::Result::WARMING) ? StandaloneDepthSource(*delivery) : Source::NONE;
+    const auto selected = scene_feed::Select(scene_feed::Consumer::NR, motion_source, depth_source, PreferEstimatedMotion());
+    const bool motion_ready = motion_source != Source::NONE && selected.motion == motion_source;
+    const bool depth_ready = depth_source != Source::NONE && selected.depth == depth_source;
     const bool native_motion = motion_ready && delivery->HasNativeMotion();
-    if (target.guide_mode == kPresentGuidesRequired && !native_motion) {
-      CountNrDecline(NrDeclineReason::kPresentNoGuides);
-      return false;
-    }
+    target.scene_motion = selected.motion;
+    target.scene_depth = selected.depth;
     Microsoft::WRL::ComPtr<ID3D12Device> device;
     if (FAILED(commands_->GetDevice(IID_PPV_ARGS(&device))) || !InstallQueueCompletionHooks(frame.queue)) {
       CountNrDecline(NrDeclineReason::kPresentBusy);
@@ -509,20 +497,21 @@ class NrStages {
     const auto grid = (motion_ready ? guides->motion : depth_ready ? guides->depth : frame.input)->GetDesc();
     const auto width = static_cast<uint32_t>(grid.Width);
     const auto height = grid.Height;
-    const auto neutral = [&](ID3D12Resource** resource, DXGI_FORMAT format, const wchar_t* name) {
-      if (*resource && ((*resource)->GetDesc().Width != width || (*resource)->GetDesc().Height != height)) {
-        RetirePresentResource(resource);
-      }
-      return *resource || CreateScratchTexture(device.Get(), width, height, format, D3D12_RESOURCE_FLAG_NONE,
-          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, resource, name);
-    };
-    if ((!motion_ready && !neutral(&neutral_motion_, DXGI_FORMAT_R16G16_FLOAT, L"" NR_NEXUS_NAME " video neutral motion"))
-        || (!depth_ready && !neutral(&neutral_depth_, DXGI_FORMAT_R32_FLOAT, L"" NR_NEXUS_NAME " video neutral depth"))) {
+    FeatureState contract;
+    contract.input_width = width;
+    contract.input_height = height;
+    contract.has_motion_scale_x = contract.has_motion_scale_y = true;
+    contract.motion_scale_x = static_cast<float>(width);
+    contract.motion_scale_y = static_cast<float>(height);
+    contract.create_flags = NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
+    if (width < desc.Width || height < desc.Height) contract.create_flags |= NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
+    const bool needs_fixed = !motion_ready || !depth_ready;
+    if (needs_fixed && !EnsureFixedPresentGuides(fixed_, device.Get(), contract, Source::PLANE)) {
       CountNrDecline(NrDeclineReason::kWorksetSetupFailed);
       return false;
     }
-    auto* motion = motion_ready ? guides->motion : neutral_motion_;
-    auto* depth = depth_ready ? guides->depth : neutral_depth_;
+    auto* motion = motion_ready ? guides->motion : fixed_.motion;
+    auto* depth = depth_ready ? guides->depth : fixed_.depth;
     auto& owner = after ? after_ : before_;
     if (!owner) owner = std::make_unique<Stage>();
     auto& stage = *owner;
@@ -578,14 +567,6 @@ class NrStages {
       target.pass_transfer_strength[i] = target.pass_transfer_strength[group.begin + i];
       target.pass_color_strength[i] = target.pass_color_strength[group.begin + i];
     }
-    FeatureState contract;
-    contract.input_width = width;
-    contract.input_height = height;
-    contract.has_motion_scale_x = contract.has_motion_scale_y = true;
-    contract.motion_scale_x = static_cast<float>(width);
-    contract.motion_scale_y = static_cast<float>(height);
-    contract.create_flags = NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
-    if (width < desc.Width || height < desc.Height) contract.create_flags |= NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
     auto& block = FillPresentBlock(&stream, color, motion, depth, contract, static_cast<uint32_t>(desc.Width), desc.Height, 1.f, 0);
     if (!status_) {
       submission::OnCommandListReset(commands_);
@@ -594,6 +575,12 @@ class NrStages {
       ObserveGameFrame(contract);
       native_ = native_motion;
       estimated_ = (motion_ready && !native_motion) || (depth_ready && !delivery->native_depth);
+    }
+    // Both groups share this recording. Only a successful queue submission
+    // allows the next recording to reuse the uploaded zero MV and 0.5 depth.
+    if (needs_fixed && !fixed_.initialized && !fixed_recorded_) {
+      RecordWarmPresentNeutralGuides(&fixed_, commands_);
+      fixed_recorded_ = true;
     }
     if (!after && group.count < plan_.pass_count && monitor_.output) {
       if (!split_) {
@@ -632,8 +619,8 @@ class NrStages {
     bool touched = false;
     const bool accepted = ProcessInline(commands_, stream.Handle(), &block, &touched, &target, &stage.recording);
     if (accepted && stage.recording.output_ready && stage.recording.model_recorded && write->pass_count) {
-      write->scene_motion = motion_ready ? StandaloneMotionSource(*delivery) : scene_feed::Source::NEUTRAL;
-      write->scene_depth = depth_ready ? StandaloneDepthSource(*delivery) : scene_feed::Source::NEUTRAL;
+      write->scene_motion = selected.motion;
+      write->scene_depth = selected.depth;
     }
     if (target.video_completion && target.video_completion->sequence && accepted
         && stage.recording.output_ready && stage.recording.group_complete
@@ -657,8 +644,8 @@ class NrStages {
   }
 
   std::unique_ptr<Stage> before_, after_;
-  ID3D12Resource* neutral_motion_ = nullptr;
-  ID3D12Resource* neutral_depth_ = nullptr;
+  WarmPresentNeutralGuides fixed_;
+  bool fixed_recorded_ = false;
   std::optional<CallbackScope> callback_;
   ID3D12GraphicsCommandList* commands_ = nullptr;
   std::shared_ptr<submission::RecordingStatus> status_;

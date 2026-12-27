@@ -457,7 +457,7 @@ inline void Observe() {
       else slot.overrides[key] = value;
     }
   }
-  // Legacy guide overrides follow the saved Slot, never later pipeline edits.
+  // Preserve old Slot metadata when updating the managed picture settings.
   slot.snapshot.update(current);
   state.last_applied = current;
   observed_snapshot = current;
@@ -499,6 +499,7 @@ inline bool ValidateSnapshotCapability(const Json& settings, std::string* error)
     }
     auto proposed = (complete ? settings : Snapshot());
     if (!complete) proposed.update(settings);
+    proposed.erase("NRPresentGuides");
     try {
       if (!capability_validator(proposed, error)) {
         if (error->empty()) {
@@ -518,11 +519,11 @@ inline bool ValidateSnapshot(const Json& settings, std::string* error) {
   return ValidateSnapshotFields(settings, error) && ValidateSnapshotCapability(settings, error);
 }
 
-inline bool ApplySnapshot(const Json& settings, std::string* error, bool restore_missing_guides = false) {
+inline bool ApplySnapshot(const Json& settings, std::string* error) {
   if (!ValidateSnapshot(settings, error)) return false;
   presets::Document document{.metadata = Json::object(), .scope = presets::Scope::FULL, .settings = settings};
-  if (restore_missing_guides) document.settings["NRPresentGuides"] = nullptr;
-  return preset_ui::Apply(document, true, false, error, restore_missing_guides);
+  document.settings.erase("NRPresentGuides");
+  return document.settings.empty() || preset_ui::Apply(document, true, false, error);
 }
 
 inline void ExecuteAction(bool persist = true) {
@@ -538,20 +539,14 @@ inline void ExecuteAction(bool persist = true) {
   if (action == Action::UNDO) {
     if (!undo.available) return;
     if (undo.configuration) {
-      if (undo.running_after.contains("NRPresentGuides") && ReadPresentRestoreRaw("NRPresentGuides")) {
-        running_before["NRPresentGuides"] = preset_ui::ReadSetting("NRPresentGuides");
-      }
       target = Json::object();
-      bool restore_missing_guides = false;
       for (const auto& [key, value] : undo.running_after.items()) {
         if (!running_before.contains(key) || running_before[key] != value) continue;
         if (undo.running_before.contains(key)) {
           target[key] = undo.running_before[key];
-        } else if (key == "NRPresentGuides") {
-          restore_missing_guides = true;
         }
       }
-      if (!ApplySnapshot(target, &error, restore_missing_guides)) {
+      if (!ApplySnapshot(target, &error)) {
         notice = error;
         return;
       }
@@ -593,8 +588,7 @@ inline void ExecuteAction(bool persist = true) {
   }
   auto slot = state.slots[index];
   if (action == Action::RESTORE) {
-    slot.overrides = Json::object();
-    slot.snapshot.erase("NRPresentGuides");
+    data::ResetPictureOverrides(slot);
   }
   try {
     target = ResolveSlot(index, slot);
@@ -613,9 +607,6 @@ inline void ExecuteAction(bool persist = true) {
     notice = "Official defaults restored.";
     return;
   }
-  if (target.contains("NRPresentGuides") && ReadPresentRestoreRaw("NRPresentGuides")) {
-    running_before["NRPresentGuides"] = preset_ui::ReadSetting("NRPresentGuides");
-  }
   if (!ApplySnapshot(target, &error)) {
     notice = error;
     return;
@@ -624,15 +615,13 @@ inline void ExecuteAction(bool persist = true) {
   state.selected = std::string(data::SLOT_IDS[index]);
   state.last_applied = Snapshot();
   state.slots[index].snapshot = state.last_applied;
-  if (target.contains("NRPresentGuides")) {
-    state.slots[index].snapshot["NRPresentGuides"] = target.at("NRPresentGuides");
-  }
+  data::KeepLegacyGuides(state.slots[index].snapshot, target);
   state.slots[index].overrides = slot.overrides;
   state.slots[index].template_version = data::TEMPLATE_VERSION;
   observed_snapshot = state.last_applied;
   observed_epoch = profile_commit_epoch.load();
   undo = {.before = before, .after = state, .running_before = running_before,
-          .running_after = state.slots[index].snapshot, .previous_active = previous_active,
+          .running_after = state.last_applied, .previous_active = previous_active,
           .available = true, .configuration = true,
           .action_label = (action == Action::RESTORE ? "Restore official defaults" : "Apply"),
           .action_index = index};
@@ -992,8 +981,8 @@ inline void Tick() {
         if (reset.restore_official) {
           for (int index = 0; index < 3; ++index) {
             auto& slot = reset.detached.slots[index];
-            slot.overrides = Json::object();
-            slot.snapshot = OfficialTemplate(index);
+            data::ResetPictureOverrides(slot);
+            slot.snapshot = ResolveSlot(index, slot);
             slot.template_version = data::TEMPLATE_VERSION;
           }
         }
@@ -1126,7 +1115,9 @@ inline void Assign(int index, const Json& settings, bool select = false) {
   Observe();
   const auto before = state;
   const int previous_active = active;
-  state.slots[index].snapshot = settings;
+  auto replacement = settings;
+  data::KeepLegacyGuides(replacement, state.slots[index].snapshot);
+  state.slots[index].snapshot = std::move(replacement);
   state.slots[index].populated = true;
   state.slots[index].template_version = data::TEMPLATE_VERSION;
   if (select) {
@@ -1154,7 +1145,7 @@ inline const char* SaveStatus() {
 }
 
 inline bool HasOverrides(const data::Slot& slot) {
-  return !slot.overrides.empty() || slot.snapshot.contains("NRPresentGuides");
+  return slot.overrides.size() > slot.overrides.count("NRPresentGuides");
 }
 
 inline std::string Summary() {

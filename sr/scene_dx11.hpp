@@ -141,7 +141,9 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t sequence, uint64_t 
                       const output_framerate::OutputIdentity& output = {}, int64_t now_ns = 0, bool blocked = false,
                       FgOwnerFn fg_owner = nullptr, scene_feed::engine::Result engine = {},
                       bool needs_motion = true) noexcept {
-  const bool requested = takeover && dispatch && retire && enabled.load(std::memory_order_relaxed);
+  // The in-engine edit needs scene motion even if the only downstream
+  // request is for depth. A depth-only watch must not suppress the game.
+  const bool requested = takeover && needs_motion && dispatch && retire && enabled.load(std::memory_order_relaxed);
   if (!context || sequence == UINT64_MAX || (!needs_fields && !requested)) {
     Reset();
     return;
@@ -160,8 +162,11 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t sequence, uint64_t 
   window.output = output;
   window.fg_owner = fg_owner;
   window.started_ns = now_ns;
-  if (!window.seen || !same_window || engine != window.counts.engine
-      || window.dispatch != (requested ? dispatch : nullptr) || window.retire != (requested ? retire : nullptr)) {
+  // An observation-only graph has no SR history. Preserve its validated
+  // depth orientation when a reader switches to flow or back.
+  const bool observer_only = window.stream && window.stream->audit && !window.stream->retire;
+  const bool changed = window.dispatch != (requested ? dispatch : nullptr) || window.retire != (requested ? retire : nullptr);
+  if (!window.seen || !same_window || engine != window.counts.engine || (changed && !observer_only)) {
     released.reset(std::exchange(window.stream, nullptr));
     window.counts.audit_active = false;
   }
@@ -626,7 +631,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   }
   stream->qpc = pass.qpc;
   stream->motion_pending = needs_motion && continuous && !fields.camera_known;
-  if (!fields.camera_known && !stream->motion_pending) {
+  if (!needs_motion || (!fields.camera_known && !stream->motion_pending)) {
     fields.motion.Reset();
     fields.coverage.Reset();
   }

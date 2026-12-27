@@ -369,7 +369,6 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     native::hook_point = native::kHookPresent;
     native::present_pre_fg = 0;
     native::present_frames = 1;
-    native::present_guides = native::kPresentGuidesRequired;
     native::stack_passes = 1;
     native::nr_follow_input_res = false;
     native::nr_resolution_scale = 1.f;
@@ -1697,7 +1696,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       std::ofstream ini(present_fixture_ini, std::ios::trunc);
       ini << '[' << native::kConfigSection << "]\nConfigVersion=" << native::kConfigVersion
           << "\nNeuralUplift=1\nEnableHooks=2\nNREditReuse=" << reuse_requested << "\nNRHookPoint=" << native::kHookPresent
-          << "\nNRPasses=1\nNRPreset=2\nNRPresentPreFg=0\nNRPresentGuides=" << native::kPresentGuidesRequired
+          << "\nNRPasses=1\nNRPreset=2\nNRPresentPreFg=0"
           << "\nNRPresentBlockHudlessConfigVersion=1\nNRPresentBlockHudless=1\nNRPresentUICorrection=0"
              "\nNRCodecMode=0\nNRFeedMode=1\nNRNormGovernor=0\nNRLookMode=0\nNRFollowInputRes=0"
              "\nNRAdaptiveEnabled=0\nNRResolutionScale=1\nNREditAccumulationMode=0\nNRControlMaskEnabled=0"

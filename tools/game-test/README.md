@@ -161,7 +161,7 @@
 | Unreal Tournament 348 Demo | `dx7` 或 `glide2` · dgVoodoo → DX11 | `-UnrealTournamentDemo` 与 `-RequireModule` 确认实际渲染器、场景及重建 |
 | Live for Speed 0.2F | `dx8` · dgVoodoo、d3d8to9 或 DXVK | `-AdapterOnly` 做单层对照。区分 9 与 `-UpgradeD3D9` 的传输方式，DXVK 分开保留冷启动和 `-DxvkCacheFrom` 复用结果 |
 
-当验证 DX8 经 d3d8to9 转为 DX9Ex 的真实深度时，可组合 `-UpgradeD3D9 -SourceDepthDX9 1`（2 为强制 R32F）以及 Carrier 的 `-CarrierReShadeIni` 中的 `NRUnifiedDLSSSR=1`、`NRPresentGuides=2`，配合 `-FullscreenMode Borderless`。`SourceDepthDX9` 只写入源端临时 INI；用 DEV 源日志 `NR-BRIDGE depth9` 与 Carrier 的 SR `depth=bridge_native` 实际执行记录分别验证。LFS 0.2F 已在这条转换路径实测由真 SR 消费游戏深度，转换层样本仍与直接 DX9 游戏分别记账。
+当验证 DX8 经 d3d8to9 转为 DX9Ex 的真实深度时，可组合 `-UpgradeD3D9 -SourceDepthDX9 1`（2 为强制 R32F）以及 Carrier 的 `-CarrierReShadeIni` 中的 `NRUnifiedDLSSSR=1`，配合 `-FullscreenMode Borderless`。`SourceDepthDX9` 只写入源端临时 INI；用 DEV 源日志 `NR-BRIDGE depth9` 与 Carrier 的 SR `depth=bridge_native` 实际执行记录分别验证。LFS 0.2F 已在这条转换路径实测由真 SR 消费游戏深度，转换层样本仍与直接 DX9 游戏分别记账。
 
 DEV 源端的 `NR-BRIDGE depth9_bound` 按清除事件记录首个拒绝条件（如 `depth_unsupported`、`color_not_backbuffer`、`extra_rt`）；同一帧可多次发生，不是帧数或成功使用深度的次数。`color_known=0` 表示在核验资源身份时已返回，没有额外查询颜色描述。
 
@@ -435,7 +435,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 
 | 字段 | 如何判断 |
 | --- | --- |
-| `requested`、`outputs[].demand` | `NRHookPoint` 和 `NRPass2Stage` 到 `NRPass4Stage` 保留请求的执行位置。`NRPresentGuides` 是 NR 共用的旧存储键。按输出查看本帧各消费者的需求，`nr` 表示参与，`nr_data` 表示需要场景数据，`nr_policy` 区分 auto、required 和 neutral。 |
+| `requested`、`outputs[].demand` | `NRHookPoint` 和 `NRPass2Stage` 到 `NRPass4Stage` 保留请求的执行位置。`nr`、`sr`、`fg` 分别声明当前输出的场景输入需求。`allow_estimation`、`prefer_estimated_motion`、`sr_requires_flow` 区分允许估算、优先使用估算运动和 SR 独立光流需求。`NRPresentGuides` 只用于旧配置往返，不再属于运行设置或测试开关。 |
 | `dx12.scene_depth` | 进程内的 DX12 场景深度计数，覆盖直接绘制和同一 Direct 命令列表内经一次整图复制送达的颜色。`armed` 记录武装下一帧，`closed` 记录符合条件的游戏命令列表，`registered` 是读回登记量，其中 `reused` 复用了已退役的快照资源。`rejected_pending` 指读取时尚未完成，`rejected_content` 指采样未证实真实场景内容。`confirmed` 已核对当帧视角、资源与内容，`delivered` 已交给共享引导。具体 NR／FG 消费仍看 `outputs` 的同帧回执。 |
 | `nr_stages` | 计时窗口外的边界读取遇到运行时忙时，最多读取三次，保留最后一份完整回执。`before_evidence` 和 `after_evidence` 中的 `scene_reads` 记录次数，`nr_stages_available` 标明是否取得阶段计数。 分别比较进程内 Render（Before SR）、Upscaled（After SR）、Present 的 `accepted` 增量和末次 `sequence`、`observed_ns`。`guides_accepted` 有效时 `motion` 与 `depth` 是该次 D3D NR 模型调用接受的输入。无回执、特征已释放或运行时忙（`nr_stages=null`）时不推断当前来源。该记录不归属某条交换链，GPU 完成、输出消费和实际送显另查对应凭据。 |
 | `dx11.engine`、`dx11.graph` | 分别记录引擎证据与显示链候选。引擎有竞争或模块不完整时，单靠布局无法接管。已有有效输入时图可不活动。 |

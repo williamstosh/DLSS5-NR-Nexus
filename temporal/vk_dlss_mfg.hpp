@@ -42,8 +42,8 @@ class VulkanMfg {
     bool generated = false;
     vulkan_backend::DepthSource fg_depth = vulkan_backend::DepthSource::UNAVAILABLE;
 
-    const temporal_backend::OutputDx12* MatchedGuides(bool generation = false) const noexcept {
-      const auto& data = generation ? guides.GenerationInput() : guides.dx12;
+    const temporal_backend::OutputDx12* MatchedGuides() const noexcept {
+      const auto& data = guides.dx12;
       if (!guides.completion_value || !source.source_epoch || !source.source_sequence
           || data.source_generation != source.source_epoch || data.source_sequence != source.source_sequence
           || data.width != source.extent.width || data.height != source.extent.height) return nullptr;
@@ -51,14 +51,14 @@ class VulkanMfg {
     }
 
     const temporal_backend::OutputDx12* GenerationGuides() const noexcept {
-      const auto* data = MatchedGuides(true);
+      const auto* data = MatchedGuides();
       if (!data || !data->motion_ready || !data->motion || !data->depth_ready || !data->depth
           || guides.depth.source == vulkan_backend::DepthSource::UNAVAILABLE) return nullptr;
       return data;
     }
 
     bool PrepareFsr(temporal_backend::WindowFrameDx12& output) const noexcept {
-      const auto* data = MatchedGuides(true);
+      const auto* data = MatchedGuides();
       if (!data || !output.complete_base || !std::isfinite(frame_ms) || frame_ms <= 0.f
           || !vulkan_backend::ResolveFsrGuides(source, *data, output.depth)) return false;
       output.motion = data->motion;

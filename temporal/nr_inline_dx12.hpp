@@ -22,11 +22,11 @@ struct FixedNrGuidesDx12 {
   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> cpu, gpu;
   uint32_t increment = 0;
 
-  static bool Needed(const NrInputs& inputs) {
-    return inputs.motion == Source::NEUTRAL || inputs.depth == Source::NEUTRAL || inputs.depth == Source::PLANE;
+  static bool Needed(const Inputs& inputs) {
+    return inputs.motion == Source::NEUTRAL || inputs.depth == Source::PLANE;
   }
 
-  bool Ensure(ID3D12Device* device, uint32_t width, uint32_t height, const NrInputs& inputs) {
+  bool Ensure(ID3D12Device* device, uint32_t width, uint32_t height, const Inputs& inputs) {
     D3D12_DESCRIPTOR_HEAP_DESC heap{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = 2};
     if (!cpu && FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&cpu)))) return false;
     heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
@@ -48,12 +48,12 @@ struct FixedNrGuidesDx12 {
       return true;
     };
     return (inputs.motion != Source::NEUTRAL || prepare(motion, DXGI_FORMAT_R16G16_FLOAT, 0))
-        && ((inputs.depth != Source::NEUTRAL && inputs.depth != Source::PLANE) || prepare(depth, DXGI_FORMAT_R32_FLOAT, 1));
+        && (inputs.depth != Source::PLANE || prepare(depth, DXGI_FORMAT_R32_FLOAT, 1));
   }
 
   // Record on the actual reader. A previous list may have been discarded
   // without execution, or submitted out of order on a different queue.
-  void Record(ID3D12GraphicsCommandList* list, const NrInputs& inputs) const {
+  void Record(ID3D12GraphicsCommandList* list, const Inputs& inputs) const {
     ID3D12DescriptorHeap* heaps[] = {gpu.Get()};
     list->SetDescriptorHeaps(1, heaps);
     const auto clear = [&](ID3D12Resource* texture, uint32_t slot, float value) {
@@ -72,9 +72,7 @@ struct FixedNrGuidesDx12 {
       list->ResourceBarrier(1, &barrier);
     };
     if (inputs.motion == Source::NEUTRAL) clear(motion.Get(), 0, 0.f);
-    if (inputs.depth == Source::NEUTRAL || inputs.depth == Source::PLANE) {
-      clear(depth.Get(), 1, inputs.depth == Source::PLANE ? .5f : 0.f);
-    }
+    if (inputs.depth == Source::PLANE) clear(depth.Get(), 1, .5f);
   }
 };
 

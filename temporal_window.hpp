@@ -470,6 +470,13 @@ inline void ArmStandaloneDepthDx12(PresentStream& stream, reshade::api::command_
   }
 }
 
+inline void ApplyOrderedDx11Reset(PresentStream& stream, const PresentGuideSet* capture, temporal_backend::FrameDx12& frame) {
+  if (capture && ReplacesOrderedDx11Source(stream, *capture)) {
+    frame.reset = true;
+    stream.standalone_dx11_early.reset_capture = capture->serial;
+  }
+}
+
 inline void RememberOrderedDx11GuideSource(PresentStream& stream, const PresentGuideSet* capture,
                                           uint64_t epoch, uint64_t sequence) {
   const auto& delivery = stream.standalone_guides;
@@ -709,10 +716,8 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         && (!share_with_nr || native_guides == nullptr || native_guides->serial != request.partial_capture)) return;
     const bool native_only = !TemporalGuideEstimationEnabled();
     const auto* scene = native_only ? nullptr : StandaloneSceneFieldsDx11(stream);
-    const bool video_nr = video_guides && video::OwnsNr() && video::GuideMode() != kPresentGuidesNever;
+    const bool video_nr = video_guides && video::OwnsNr();
     const bool audited_motion = scene && scene->motion && scene->discovered_motion && pair.continuous && !stream.temporal_game_reset;
-    if (!fg_guides && !video::CarrierSrRequested() && video::GuideMode() == kPresentGuidesRequired
-        && (native_guides == nullptr || native_guides->motion11 == nullptr) && !audited_motion) return;
     if (native_only && native_guides == nullptr) return;
     if (native_guides != nullptr && native_guides->dx11_ordered_sr_output) share_with_nr = false;
     const bool xefg = fg_guides && standalone_xefg_frontend.load(std::memory_order_acquire) == stream.temporal_frontend;
@@ -730,10 +735,10 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         .color_space = captured.color_space, .source_generation = request.epoch, .source_sequence = request.sequence,
         .reset = !pair.continuous, .visible_x = pair.current.region.x, .visible_y = pair.current.region.y,
         .visible_width = pair.current.region.width, .visible_height = pair.current.region.height};
-    const auto requested_motion = video::RequestedMotion(video_guides, fg_guides);
+    const bool force_flow = PreferEstimatedMotion();
     // NR can use a complete de-jittered field even when XeFG needs a
     // separate flow estimate because the game never exposed its phase.
-    const bool phase_fallback = xefg && video_nr && audited_motion && !XeFGScenePhaseSupported(*scene)
+    const bool phase_fallback = !force_flow && xefg && video_nr && audited_motion && !XeFGScenePhaseSupported(*scene)
         && (!native_guides || !native_guides->motion11);
     const auto submit = [&] {
       if (video_guides && !fg_guides && !native_only && !native_guides && !share_with_nr
@@ -748,7 +753,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
           (virtual_view ? nullptr : &kStandaloneCameraShader), nullptr, RequestedAmdAnalysisSettings(),
           &kStandaloneSdkDepthShader, nullptr, false, share_with_nr || video_guides, RequestedTemporalDepthPolicy(),
           /*snapshot_for_xefg=*/false, /*early_camera_completion=*/!virtual_view, native_only,
-          nullptr, nullptr, requested_motion.separate_flow || phase_fallback);
+          nullptr, nullptr, phase_fallback);
     };
     const auto bind_motion = [&](ID3D12Resource* motion, const FeatureState& contract) {
       if (motion == nullptr) return;
@@ -768,10 +773,7 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
       frame.motion_includes_jitter = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
     };
     const bool ordered = native_guides != nullptr && native_guides->dx11_ordered_sr_output;
-    if (ordered && ReplacesOrderedDx11Source(stream, *native_guides)) {
-      frame.reset = true;
-      stream.standalone_dx11_early.reset_capture = native_guides->serial;
-    }
+    ApplyOrderedDx11Reset(stream, native_guides, frame);
     auto* native_motion11 = (native_guides != nullptr && (!ordered || native_guides->dx11_ordered_motion)
         ? native_guides->motion11 : nullptr);
     auto* native_depth11 = (native_guides != nullptr && (!ordered || native_guides->dx11_ordered_depth)
@@ -790,13 +792,13 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
         || (sr_fields && (native_depth11 || !current_depth_view))) {
       const auto* capture = (sr_fields ? native_guides : nullptr);
       if (!ReadStandaloneFieldsDx11(&stream, &frame, capture, scene, fg_guides || video_nr,
-                                    requested_motion.estimate_only, submit, video_nr)
+                                    force_flow, submit, video_nr)
           && !native_only && submit()) {
         ObserveStandaloneGuides(stream);
       }
       return;
     }
-    if (requested_motion.estimate_only) {
+    if (force_flow) {
       native_motion11 = nullptr;
     }
     bool submitted = false;
@@ -1286,18 +1288,18 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     stream.standalone_camera.reset();
     const bool nr_present = NeedsPresentNrGroup();
     const bool dlaa_consumer = EffectiveNativeDlaaEnabled();
-    const auto nr_policy = CurrentNrGuidePolicy();
     const bool carrier_sr = video_output && video::CarrierSrRequested();
+    // Present flow arrives too late for the game's temporal pass.
+    const bool estimated_only = PreferEstimatedMotion();
     const bool temporal_pass = api == reshade::api::device_api::d3d11 && scene_taa_enabled.load(std::memory_order_relaxed)
-        && sr::enabled.load(std::memory_order_relaxed) && !dlaa_consumer && !foreign && !external_native
+        && sr::enabled.load(std::memory_order_relaxed) && !estimated_only && !dlaa_consumer && !foreign && !external_native
         && !bridge::IsCarrierProcess() && !video_output;
     const scene_feed::Demand demand{
         .nr = nr_present || (video_output && video::OwnsNr()),
-        .nr_policy = nr_policy,
         .sr = temporal_pass || dlaa_consumer || carrier_sr,
         .fg = (stream.temporal_fg_owner && !color_only) || stream.temporal_provider_consumer,
         .allow_estimation = TemporalGuideEstimationEnabled(),
-        .prefer_estimated_motion = PreferEstimatedMotion(),
+        .prefer_estimated_motion = estimated_only,
         .sr_requires_flow = dlaa_consumer || carrier_sr};
     const bool scene_requested = demand.Any();
     const auto observe_scene = [&](const temporal_guides::Frame* application) {
@@ -1311,7 +1313,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         capture = scene_capture_active.load(std::memory_order_acquire);
 #endif
         const bool full = eligible && full_dx11_pre_effects_event && !fg::xefg::InProxyPresent();
-        const bool interested = full && (demand.NeedsNrData() || demand.fg || temporal_pass || dlaa_consumer)
+        const bool interested = full && (demand.nr || demand.fg || temporal_pass || dlaa_consumer)
             && hooks_enabled.load(std::memory_order_acquire) && Dx11NativeRoute() && D3D11OnlySession();
         bool discover = false;
         if (interested || stream.scene_observing || capture) {
@@ -1357,7 +1359,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                                     && candidate.sr_source.resource_generation == output.generation);
               upstream = true;
               pair = sr::scene_dx11::CompletePair(candidate, application->region.width, application->region.height,
-                                                  exact_view, demand.NeedsNrData(), camera, stream.standalone_source_begin_ns);
+                                                  exact_view, demand.nr, camera, stream.standalone_source_begin_ns);
             }
             if (stream.scene_observing) {
               auto proof = scene_feed::dx11::FinishGraph(context, stream.application_sequence, output.generation,
@@ -1392,7 +1394,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                 stream.scene_fields = std::move(fields);
               }
             }
-            const bool fields = !pair && (demand.NeedsNrData() || demand.fg || dlaa_consumer);
+            const bool fields = !pair && (demand.nr || demand.fg || dlaa_consumer);
             const auto engine = (fields || temporal_pass)
                 ? stream.scene_engine.Get(output.device, static_cast<HWND>(swapchain->get_hwnd()))
                 : scene_feed::engine::Result{};
@@ -1530,8 +1532,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         stream.standalone_camera_frames = {};
         stream.standalone_depth_sources = {};
         if (TemporalGuideEstimationEnabled() && api == reshade::api::device_api::d3d12
-            && ((stream.temporal_fg_owner && !color_only) || stream.temporal_provider_consumer || dlaa_consumer
-                || (nr_present && nr_policy == temporal_guides::Policy::ALLOW_ESTIMATED))
+            && (demand.fg || dlaa_consumer || nr_present)
             && body_delivery.guides.body_readback == nullptr) {
           auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
           renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
@@ -1781,7 +1782,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           reinterpret_cast<IUnknown*>(queue->get_device()->get_native()));
       bool share_with_nr = false;
       if (nr_present && !video_guides && dx11_pre_effects != nullptr && bridge.queue != nullptr
-          && nr_policy == temporal_guides::Policy::ALLOW_ESTIMATED
+          && demand.allow_estimation
           && bridge_state.load(std::memory_order_acquire) == BridgeState::kUp) {
         // A neutral estimate cannot take priority over native guides.
         share_with_nr = device != nullptr && std::ranges::none_of(present_guide_sets, [device](const auto& guides) {
@@ -1795,9 +1796,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       const auto* native_guides = (nr_present && bridge.context_native != nullptr
           ? SelectStandaloneNativeGuides(stream, reinterpret_cast<IUnknown*>(color.handle),
                renodx::utils::directx::NativeIdentity(bridge.context_native), true, !fg_guides) : nullptr);
-      const bool video_reader = video_guides && (fg_guides || (TemporalGuideEstimationEnabled()
-          && (video::GuideMode() == kPresentGuidesOptional || (stream.scene_fields && stream.scene_fields->discovered_motion
-              && stream.scene_fields->motion))) || (native_guides && native_guides->motion11 != nullptr));
+      const bool video_reader = video_guides && (fg_guides || demand.allow_estimation
+          || (native_guides && native_guides->motion11 != nullptr));
       const auto partial_capture = native_guides != nullptr && fg_guides && !video_guides
           && dx11_pre_effects != nullptr && TemporalGuideEstimationEnabled()
           ? SharedPartialDx11Capture(native_guides, space) : 0;
@@ -1930,6 +1930,18 @@ inline void OnHostGuiOverlay(reshade::api::effect_runtime* runtime) {
 }
 
 enum class StandaloneSourceTurn : uint8_t { NORMAL, BEFORE_NR, EARLY_GUIDES };
+
+// The DLAA edit also produces FG's guides. Only the matching guided writer
+// may establish an intermediate SR view. DLAA on its own keeps the direct read.
+inline PresentGuideSet* SelectDlaaGuides(const PresentStream& stream, IUnknown* color, IUnknown* queue, bool d3d11) {
+  const auto& source = stream.standalone_source;
+  const bool shared = stream.temporal_fg_owner && !WriterUsesColorOnly(stream.temporal_fg_ui)
+      && fg::input::route.Selected() == fg::input::Source::NEXUS
+      && source.Matches(stream.temporal_frontend, reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color)),
+                        source.buffer_generation, source.application_attempt, stream.temporal_epoch,
+                        stream.temporal_source.pair.current.source.sequence);
+  return SelectStandaloneNativeGuides(stream, color, queue, d3d11, !shared);
+}
 
 // The frame-generation protocol owns the guide pair. Produce the common
 // normalized M/D once on the application's queue, before Present NR reads it.
@@ -2201,10 +2213,9 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     });
     if (native_color || !video_guides || stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence)) return;
   }
-  auto* native_guides = (!bridged ? SelectStandaloneNativeGuides(stream, color, native_queue, false,
-      before_nr || (video_guides && !fg_guides)) : nullptr);
-  if (video_guides && !fg_guides && !video::CarrierSrRequested() && video::GuideMode() == kPresentGuidesRequired
-      && (native_guides == nullptr || native_guides->motion == nullptr)) return;
+  auto* native_guides = bridged ? nullptr
+      : before_nr ? SelectDlaaGuides(stream, color, native_queue, false)
+                  : SelectStandaloneNativeGuides(stream, color, native_queue, false, video_guides && !fg_guides);
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (!bridged && !before_nr) {
     GuardHook([&] { TraceDx12GuideDecision(stream, color, native_queue, native_guides, "StandaloneFG"); });
@@ -2218,11 +2229,12 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   const bool virtual_view = xefg && !bridged && (early_guides || before_nr) && native_guides == nullptr
       && CanEstimateStandaloneFrame(stream, NativeIdentity(reinterpret_cast<IUnknown*>(queue->get_device()->get_native())), false);
   const auto* private_guides = (native_guides != nullptr ? native_guides->dx12_guide_read.get() : nullptr);
-  const auto requested_motion = video::RequestedMotion(video_guides, fg_guides && !game_input);
+  const bool carrier_sr = video_guides && video::CarrierSrRequested();
+  const bool force_flow = PreferEstimatedMotion() || (carrier_sr && !fg_guides && !video::OwnsNr());
   if (native_guides != nullptr) {
     frame.native_motion = (private_guides != nullptr ? private_guides->motion.Get() : native_guides->motion);
     frame.native_depth = (private_guides != nullptr ? private_guides->depth.Get() : native_guides->depth);
-    if (requested_motion.estimate_only) {
+    if (force_flow) {
       frame.native_motion = nullptr;
     }
   }
@@ -2516,10 +2528,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         (xefg && !virtual_view && !stream.temporal_media_source.associated ? &kStandaloneCameraShader : nullptr),
         (before_nr ? &edit : nullptr), RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, &read_point,
         false, false, RequestedTemporalDepthPolicy(), snapshot_for_xefg, false, native_only,
-        nullptr, nullptr, requested_motion.separate_flow, confirmed_scene_depth);
-    if (submitted && before_nr && stream.dlaa.written) {
-      record_dlaa();
-    }
+        nullptr, nullptr, carrier_sr && !force_flow, confirmed_scene_depth);
     if (native_guides != nullptr && read_point) {
       native_guides->standalone_readers.emplace_back(std::move(read_point.fence), read_point.value);
     }
@@ -2540,6 +2549,8 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
                                        stream.temporal_epoch, sequence);
     }
     if (submitted) {
+      // Record the SR fields after attributing an observed depth lease.
+      if (before_nr && stream.dlaa.written) record_dlaa();
       ObserveStandaloneGuides(stream);
     }
     return submitted;
@@ -2586,14 +2597,13 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
       CreateSharedTwin,
       [&](auto&& deliver) { return fg::xefg::WithOrdinaryPresentCommit(access, deliver); }); };
   native_dlaa::BridgeResultDx11 result;
-  const auto* captured = SelectStandaloneNativeGuides(stream, color11, NativeIdentity(dx11), true, true);
+  const auto* captured = SelectDlaaGuides(stream, color11, NativeIdentity(dx11), true);
+  ApplyOrderedDx11Reset(stream, captured, frame);
   // DLAA itself requires flow. Preserve a supplied motion field only for a
   // second reader, while retaining the real depth in both guide products.
-  const auto nr_policy = CurrentNrGuidePolicy();
-  const bool nr_guides = NeedsPresentNrGroup() && nr_policy != temporal_guides::Policy::NEUTRAL_ONLY;
-  const bool other_motion = fg_guides || nr_guides;
+  const bool other_motion = fg_guides || NeedsPresentNrGroup();
   if (!ReadStandaloneFieldsDx11(&stream, &frame, captured, StandaloneSceneFieldsDx11(stream), other_motion,
-          !other_motion || (PreferEstimatedMotion() && !(nr_guides && nr_policy == temporal_guides::Policy::REQUIRE_NATIVE)), [&] {
+          !other_motion || PreferEstimatedMotion(), [&] {
             result = submit_bridge();
             return result.guides_submitted;
           })) {

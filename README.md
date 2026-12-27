@@ -43,6 +43,8 @@ NR Nexus enhances compatible PC games through [ReShade](https://reshade.me/) wit
 | **Presets & monitor** | Start with Lite, Balanced or Max, save personal profiles and check real-time performance. |
 | **Cross-API & 32-bit games** | A separate 64-bit Carrier brings compatible NR, SR, VSR, FG and HDR to older games and 32-bit renderers. Follow the game’s display mode or force borderless fullscreen. |
 
+**In development, after v2.3.0.** Choose a [game preset and an NR profile](docs/USER_GUIDE.md#en-game-preset) separately. Set each NR pass to run before SR, after SR or at Present on supported paths. [Nexus Scene Feed](docs/USER_GUIDE.md#en-scene-feed) selects motion and depth separately for NR, super resolution and frame generation. Experimental in-game TAA replacement has been tested in *Stray* on DX11.
+
 <a id="en-comparisons"></a>
 ### In-game comparisons
 
@@ -146,6 +148,8 @@ NR Nexus 基于 [RenoDX](https://github.com/clshortfuse/renodx)，通过 [ReShad
 | **NVIDIA Reflex** | 在兼容补帧路径上降低输入延迟并管理帧率上限。 |
 | **预设与监视器** | 使用轻量、均衡、极致预设快速起步，保存个人方案并观察实时性能。 |
 | **跨 API 与 32 位游戏** | 独立 64 位 Carrier 为兼容老游戏和 32 位渲染器提供 NR、超分、VSR、补帧与 HDR。全屏可跟随游戏或强制无边框。 |
+
+**开发中，尚未随 v2.3.0 发布。** [全链路预设和 NR 画质方案](docs/USER_GUIDE.md#zh-game-preset)可分别选择。在支持的路径上，每层 NR 可在超分前、超分后或呈现时运行。[Nexus Scene Feed](docs/USER_GUIDE.md#zh-scene-feed) 为 NR、超分和补帧分别选择运动与深度来源。实验性的游戏内 TAA 替换已在《迷失》（Stray）DX11 路径实测。
 
 <a id="zh-comparisons"></a>
 ### 实机画面对比

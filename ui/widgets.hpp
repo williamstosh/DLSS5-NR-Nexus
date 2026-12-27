@@ -40,6 +40,8 @@ namespace renodx::addons::dlss5::ui {
 
 // i18n: begin - display strings (tools/i18n/ui_strings.py catalog)
 inline const char* StageDisplayName(stage_plan::Stage stage) {
+  if (stage == stage_plan::Stage::RENDER) return Tr("Before SR");
+  if (stage == stage_plan::Stage::UPSCALED) return Tr("After SR");
   return Tr(stage_plan::Name(stage));
 }
 

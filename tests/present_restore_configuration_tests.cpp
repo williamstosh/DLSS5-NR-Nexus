@@ -1013,8 +1013,8 @@ int main(int argc, char** argv) {
               "An external Full preset cannot enable the local optical-flow master.");
         automatic.scope = presets::Scope::LOCAL_PIPELINE;
         Check(adapter::Apply(automatic, true, true, &error) && Read("NRSceneMotionPolicy") == "0"
-                  && Read("NRPresentGuides") == "0" && runtime::TemporalGuideEstimationEnabled(),
-              "Restoring sources stores explicit Auto and Optional, even at fallback values.");
+                  && Read("NRPresentGuides") == "<absent>" && runtime::TemporalGuideEstimationEnabled(),
+              "Restoring sources stores Auto without creating the retired NR guide key.");
         const auto configured = adapter::Capture(presets::Scope::FULL, {});
         for (const auto& [key, value] : automatic.settings.items()) {
           if (key == "NRTemporalGuideEstimation") {
@@ -1027,16 +1027,35 @@ int main(int argc, char** argv) {
                   && !runtime::ReadPresentRestoreRaw("NRTemporalGuideEstimation")
                   && adapter::Capture(presets::Scope::FULL, {}).settings == initial.settings,
               "Undo restores absent values and leaves unrelated settings unchanged.");
+        for (int target = 0; target <= 4; ++target) {
+          Check(!adapter::DefaultsDocument(target).settings.contains("NRPresentGuides"),
+                "Resetting a picture or the game never writes retired guide metadata.");
+        }
         for (const auto scope : {presets::Scope::QUALITY, presets::Scope::QUALITY_MULTIPASS, presets::Scope::FULL}) {
           for (const auto value : {0u, 1u, 2u}) {
             const presets::Document stored{.scope = scope, .settings = {{"NRPresentGuides", value}}};
+            const auto history = runtime::history_reset_epoch.load();
+            const auto restore = runtime::present_restore_configuration.epoch;
+            const auto profile_epoch = runtime::profile_commit_epoch.load();
+            const auto monitor_epoch = runtime::monitor_settings_epoch.load();
+            const auto generation = runtime::configuration_generation.load();
+            const auto fg = runtime::ReadFgRouteRaw();
+            const auto revision = runtime::ReadFgRouteIntent().revision;
+            const auto motion = runtime::kSetSceneMotionPolicy.Get();
             Check(adapter::Apply(stored, false, false, &error) && !runtime::ReadPresentRestoreRaw("NRPresentGuides"),
                   "Ordinary import keeps the missing NR guide preference without compatibility opt-in.");
             Check(adapter::Apply(stored, true, true, &error) && Read("NRPresentGuides") == std::to_string(value)
                       && adapter::Capture(presets::Scope::FULL, {}).settings.at("NRPresentGuides") == value,
-                  "A stored NR guide override survives compatible import and Full capture.");
+                  "A retired guide value survives compatible import and Full capture.");
+            Check(runtime::kSetSceneMotionPolicy.Get() == motion && !runtime::TemporalGuideEstimationEnabled()
+                      && runtime::ReadFgRouteRaw() == fg && runtime::ReadFgRouteIntent().revision == revision,
+                  "Legacy values cannot select a motion policy, estimation mode or FG route.");
             Check(adapter::Undo(&error) && adapter::Capture(presets::Scope::FULL, {}).settings == initial.settings,
                   "Undo removes the explicit override and restores a missing source preference.");
+            Check(runtime::history_reset_epoch.load() == history && runtime::present_restore_configuration.epoch == restore
+                      && runtime::configuration_generation.load() == generation && runtime::ReadFgRouteIntent().revision == revision
+                      && runtime::profile_commit_epoch.load() == profile_epoch && runtime::monitor_settings_epoch.load() == monitor_epoch,
+                  "Metadata-only import and undo leave the runtime epochs unchanged.");
           }
         }
       }

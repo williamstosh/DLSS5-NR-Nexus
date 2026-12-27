@@ -158,7 +158,7 @@ struct Generator {
       float frame_time_ms, bool edited, bool finalized_after_estimate = false) {
     pending = {};
     if (!std::isfinite(frame_time_ms) || frame_time_ms <= 0.f) return pending;
-    const auto& input_guides = guides.GenerationInput();
+    const auto& input_guides = guides.dx12;
     if (guides.completion_value == 0 || input_guides.source_generation != source.source_epoch
         || input_guides.source_sequence != source.source_sequence) return pending;
     const auto& extent = estimator->extent;

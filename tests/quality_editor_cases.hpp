@@ -134,10 +134,7 @@
       check(text_item(label).rect.Min.y > appearance.rect.Max.y,
             "r7 common appearance and result controls remain available when parameter folds are closed");
     }
-    const bool resolution_dropdown = std::ranges::any_of(items, [](const auto& entry) {
-      return entry.second.label == "##resolution";
-    });
-    if (resolution_dropdown) click(find("##resolution"));
+    const bool resolution_dropdown = open_resolution_choices();
     for (const char* id : {"nr_resolution_full", "nr_resolution_quality", "nr_resolution_balanced",
                            "nr_resolution_performance", "nr_resolution_follow"}) {
       check(find(id).id != 0, "r7 narrow quality retains all common resolution controls");
@@ -348,7 +345,7 @@
   check(!runtime::stage_edit::pending && runtime::stage_edit::changes.empty()
             && profile::Snapshot() == original && configuration_writes == preview_writes,
         "r7 real Stage cancel discards compatibility changes and preserves exact configuration");
-  click(find("Upscaled"));
+  click(find("After SR"));
   auto compatible = original;
   compatible["NRHookPoint"] = 0u;
   check(!runtime::stage_edit::pending && profile::Snapshot() == compatible,

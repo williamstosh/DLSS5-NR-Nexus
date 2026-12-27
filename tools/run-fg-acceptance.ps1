@@ -94,7 +94,6 @@ if ($StandaloneXeFg3x) {
         throw 'StandaloneXeFg3x requires -RestoreInstallation -SrOnly -NrHookPoint 2 -NrPasses 1, with NR on and no VFG.'
     }
     $taskSrOverrides.NeuralUplift = 1
-    $taskSrOverrides.NRPresentGuides = 0
     $taskSrOverrides.NRTemporalGuideEstimation = 0
     $taskSrOverrides.NRIndependentFG = 2
     $taskSrOverrides.NRIndependentFGBackend = 1
@@ -478,7 +477,7 @@ function Get-NrEditReuseSettings([ValidateRange(0,1)][int]$Enabled) {
         NREditReuse=$Enabled; NeuralUplift=1
         NRFollowInputRes=0; NRResolutionScale=1; NRAdaptiveEnabled=0
         NRLookMode=0; NRDetailStability=1; NRControlMaskEnabled=0; NRAutoMask=0
-        NRPresentPreFg=1; NRPresentGuides=1; NRPresentUICorrection=0
+        NRPresentPreFg=1; NRPresentUICorrection=0
     }
 }
 function Get-ControlMaskSettings(

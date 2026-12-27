@@ -757,7 +757,10 @@
                 && last.at("motion") == "discovered" && last.at("depth") == "plane"
                 && !last.contains("gpu_complete"), "accepted NR bindings are distinct from output and GPU completion");
     }
-    const Json scene_changes{{"NRPresentGuides", 2u}, {"NRSceneMotionPolicy", 1u}, {"NRTemporalGuideEstimation", true},
+    check(!initial_scene.contains("NRPresentGuides")
+              && set("NRPresentGuides", 2u)["reason"] == "invalid_setting",
+          "legacy NR fields cannot influence scene controls");
+    const Json scene_changes{{"NRSceneMotionPolicy", 1u}, {"NRTemporalGuideEstimation", true},
                              {"NRNativeDlaa", 1u}, {"NRMotionEstimator", 0u}, {"NRSceneTAA", true}};
     for (const auto& [key, value] : scene_changes.items()) {
       const auto reply = set(key.c_str(), value);
@@ -765,7 +768,6 @@
             "scene controls return per-key player settings independently of delivery");
     }
     check(set("NRSceneMotionPolicy", 2u)["reason"] == "invalid_value"
-              && set("NRPresentGuides", 3u)["reason"] == "invalid_value"
               && set("NRTemporalGuideEstimation", 1u)["reason"] == "invalid_value"
               && set("NRSceneTAA", 1u)["reason"] == "invalid_value",
           "scene controls reject unknown modes and non-boolean toggles");

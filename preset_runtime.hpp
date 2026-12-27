@@ -116,6 +116,7 @@ inline Json ReadSetting(std::string_view key) {
 inline bool InScope(const presets::FieldRule& rule, presets::Scope scope, unsigned passes) {
   using Category = presets::FieldRule::Category;
   if (scope == presets::Scope::LOCAL_PIPELINE) {
+    if (std::string_view(rule.key) == kSetPresentGuides.key) return false;
     return rule.category == Category::COMPATIBILITY || std::string_view(rule.key) == kSetEnabled.key
         || std::string_view(rule.key) == kSetTemporalGuideEstimation.key;
   }
@@ -132,7 +133,7 @@ inline bool InScope(const presets::FieldRule& rule, presets::Scope scope, unsign
          && (rule.pass == 0 || rule.pass <= passes);
 }
 
-// A saved NR profile may contain this legacy override. Never add it to a new quality capture.
+// An old NR file may carry this retired value. Never add it to a new quality capture.
 inline bool StoredInScope(const presets::FieldRule& rule, presets::Scope scope, unsigned passes) {
   return InScope(rule, scope, passes)
       || ((scope == presets::Scope::QUALITY || scope == presets::Scope::QUALITY_MULTIPASS)
@@ -144,7 +145,7 @@ inline bool IsHotkeyBindingField(std::string_view key) {
       || key == "NRMonitorKey" || key == "NRMonitorModeKey" || key == "NRToggleFGKey";
 }
 
-inline bool IsSourcePreference(std::string_view key) {
+inline bool PreserveKeyPresence(std::string_view key) {
   return key == kSetSceneMotionPolicy.key || key == kSetPresentGuides.key;
 }
 
@@ -237,7 +238,7 @@ inline presets::Document Capture(presets::Scope scope, const Json& metadata) {
   const auto fg = ReadFgRouteRaw();
   for (const auto& rule : presets::FieldRules()) {
     const std::string_view name(rule.key);
-    if (IsSourcePreference(name) && !ReadPresentRestoreRaw(rule.key)) continue;
+    if (PreserveKeyPresence(name) && !ReadPresentRestoreRaw(rule.key)) continue;
     if ((name == kSetIndependentFg.key || name == kSetFgInput.key)
         && !fg.contains(name)) continue;
     if (name == "NRIndependentXeFGStreamline" || name == "NRIndependentVFGPreferDriverPacing") continue;
@@ -312,7 +313,7 @@ inline presets::Document DefaultsDocument(int target) {
   for (const auto& rule : presets::FieldRules()) {
     const std::string_view key(rule.key);
     if (key == "EnableHooks" || key == "DX11Source" || key == "ForeignNr"
-        || key == "NRSdrBlackRestore") continue;
+        || key == "NRSdrBlackRestore" || key == kSetPresentGuides.key) continue;
     const auto* setting = FindSetting(key);
     // Resetting an NR recipe leaves the master switch and game pipeline untouched.
     const bool game_quality = IsDlssSrSetting(key) || IsHdrSetting(key);
@@ -428,7 +429,7 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
   for (const auto& [key, value] : settings.items()) {
     const auto* rule = presets::FindRule(key);
     Difference row{.key = key, .before = ReadSetting(key), .after = value, .rule = rule, .supplied = true};
-    row.source_was_missing = IsSourcePreference(key) && !ReadPresentRestoreRaw(key.c_str());
+    row.source_was_missing = PreserveKeyPresence(key) && !ReadPresentRestoreRaw(key.c_str());
     const bool legacy_sl = key == "NRIndependentXeFGStreamline";
     const bool legacy_driver = key == "NRIndependentVFGPreferDriverPacing";
     if (legacy_sl || legacy_driver) {
@@ -448,7 +449,7 @@ inline std::vector<Difference> Preview(const presets::Document& document, bool c
       row.status = "Skipped (outside scope)";
     } else if (fg_route_config::Groups(key) && !compatibility) {
       row.status = "Skipped (compatibility)";
-    } else if (restore_missing && IsSourcePreference(key) && value.is_null()) {
+    } else if (restore_missing && PreserveKeyPresence(key) && value.is_null()) {
       row.restore_source_absence = true;
       row.after = static_cast<uint32_t>(FindSetting(key)->fallback);
       row.apply = !row.source_was_missing || row.before != row.after;
@@ -529,7 +530,8 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
                   bool restore_missing = false, const ScopeSnapshot* restore_scope = nullptr, bool builtin_reset = false,
                   const Json* expected = nullptr, const fg_route_config::Changes* restore_fg = nullptr,
                   const std::vector<Difference>* confirmed_rows = nullptr, std::shared_ptr<FgGroupUndo> confirmed_history = {}) {
-  if (!confirmed_rows) SettleSlider(true);
+  const bool legacy_only = document.settings.size() == 1 && document.settings.contains(kSetPresentGuides.key);
+  if (!confirmed_rows && !legacy_only) SettleSlider(true);
   auto differences = (confirmed_rows ? *confirmed_rows : Preview(document, compatibility, builtin_reset, restore_missing));
   if (!confirmed_rows && !restore_missing && !document.settings.contains("UiHudAnchor")
       && (document.settings.contains("UiHudX") || document.settings.contains("UiHudY"))) {
@@ -620,6 +622,7 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
     const auto* setting = FindSetting(row.key);
     if (setting && IsDlssSrSetting(row.key)) sr_changes.emplace_back(setting, setting_value(row.after));
     writes[row.key] = (row.restore_source_absence ? Json(nullptr) : row.after);
+    if (setting == &kSetPresentGuides) continue;
     if (const auto* flag = LegacyCycleFlag(row.key)) writes[flag] = row.after != 0u;
     if (setting == nullptr || (!setting->IsModelSelection() && !setting->IsModelSteering())) {
       restore_configuration_changed |= setting != &kSetEditReuse;
@@ -855,6 +858,11 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
     for (const auto& [setting, value] : sr_changes) setting->StoreLocked(value);
   }
   for (const auto& row : changes) {
+    if (row.key == kSetPresentGuides.key) {
+      // Mirror the verified import for export and undo without publishing a live setting edit.
+      present_guides.store(row.after.get<uint32_t>(), std::memory_order_relaxed);
+      continue;
+    }
     if (!sr_changes.empty() && IsDlssSrSetting(row.key)) continue;
     if (const auto index = IndependentFgConfigurationIndex(row.key); index && !fg_route_config::Groups(row.key)) {
       std::optional<uint32_t> value;
@@ -959,8 +967,10 @@ inline bool Apply(const presets::Document& document, bool compatibility, bool re
     }
   }
   notice = (restart ? "Preset applied. Restart the game for hook policy changes." : "Preset applied.");
-  if (!changes.empty()) profile_commit_epoch.fetch_add(1, std::memory_order_relaxed);
-  fg::xefg::ReconcileNrService();
+  if (std::ranges::any_of(changes, [](const auto& row) { return row.key != kSetPresentGuides.key; })) {
+    profile_commit_epoch.fetch_add(1, std::memory_order_relaxed);
+    fg::xefg::ReconcileNrService();
+  }
   return true;
 }
 
@@ -1342,9 +1352,14 @@ inline std::string PreviewValue(const presets::FieldRule* rule, const Json& valu
     if (key == kSetSceneMotionPolicy.key && ValidateValue(*rule, value)) {
       return ui::Tr(value == 1u ? "Estimated only" : "Auto");
     }
-    if (key == kSetPresentGuides.key && ValidateValue(*rule, value)) {
-      constexpr const char* modes[]{"Auto", "Required", "Neutral input"};
-      return ui::Tr(modes[value.get<uint32_t>()]);
+    if (key == kSetHookPoint.key && ValidateValue(*rule, value)) {
+      const auto plan = stage_plan::Build({.hook_point = value.get<uint32_t>()});
+      return ui::StageDisplayName(plan.requested[0]);
+    }
+    if (rule->pass >= 2 && rule->pass <= kMaxNrPasses && key == kSetPassStage[rule->pass - 2].key
+        && ValidateValue(*rule, value)) {
+      if (value == 0u) return ui::Tr(ui::text::kPreviousStage);
+      return ui::StageDisplayName(static_cast<stage_plan::Stage>(value.get<uint32_t>() - 1));
     }
     if (IsHotkeyBindingField(key) && ValidateValue(*rule, value)) {
       return VirtualKeyName(value.get<uint32_t>());
@@ -1384,6 +1399,8 @@ inline void DrawRows(const std::vector<Difference>& differences) {
   ui::Checkbox(ui::Tr("Show unchanged fields"), &show_kept);
   if (ImGui::BeginChild("##preset_differences", ImVec2(0.f, ImGui::GetFontSize() * 13.f), ImGuiChildFlags_Borders)) {
     for (const auto& row : differences) {
+      const bool retired = row.key == kSetPresentGuides.key;
+      if (retired && std::string_view(row.status) != "Invalid value") continue;
       if (!show_kept && (std::string_view(row.status) == "Unchanged" || std::string_view(row.status) == "Kept (not in preset)")) {
         continue;
       }
@@ -1394,7 +1411,7 @@ inline void DrawRows(const std::vector<Difference>& differences) {
       if (row.rule != nullptr && row.rule->pass != 0) {
         ImGui::Text("%s %u", ui::Tr("Pass"), row.rule->pass);
       }
-      ImGui::TextWrapped("%s", row.rule != nullptr ? ui::Tr(row.rule->label) : row.key.c_str());
+      ImGui::TextWrapped("%s", row.rule != nullptr && !retired ? ui::Tr(row.rule->label) : row.key.c_str());
       ImGui::TextColored(row.apply ? ui::CurrentTheme().accent : ui::CurrentTheme().text_secondary,
                          "%s", ui::Tr(row.status));
       if (!row.capability_reason.empty()) {
@@ -1403,7 +1420,7 @@ inline void DrawRows(const std::vector<Difference>& differences) {
       if (row.key == "EnableHooks" || row.key == "DX11Source" || row.key == "ForeignNr"
           || row.key == "NRPresentBlockHudless") {
         ImGui::TextWrapped("%s", ui::Tr("Requires game restart"));
-      } else if (row.rule != nullptr && row.rule->category == presets::FieldRule::Category::COMPATIBILITY) {
+      } else if (!retired && row.rule != nullptr && row.rule->category == presets::FieldRule::Category::COMPATIBILITY) {
         ImGui::TextColored(ui::CurrentTheme().warn, "%s", ui::Tr("Game-dependent setting"));
       }
       const bool automatic = row.key == "EnableHooks" || row.key == "DX11Source" || row.key == "ForeignNr";

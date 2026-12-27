@@ -30,7 +30,7 @@ JSON 与插件内部文本使用 UTF-8，Windows 文件操作使用宽路径；�
 | --- | --- |
 | `quality` | `QUALITY`：基础模型强度、模型、style/tone/structure/skin/mask/model UI correction、全局 ControlMask 参数、基础层的全局 Look 结果，以及介入点、跟随输入尺寸、共同分辨率比例和上采样 |
 | `quality-multipass` | 上述画质，加 `MULTIPASS`：`NRPasses`（含基础层的总数）以及当前启用层的阶段、工作分辨率模式／比例、模型、强度、Transfer/Color、steering、独立结果和继承开关 |
-| `full` | 所有非 `EXCLUDED` 字段，包括未启用层保存的独立值、`COMPATIBILITY` 和 `GENERAL`；仅已接入读取／应用入口的字段能够实际恢复 |
+| `full` | 包含未启用层保存的独立值、`COMPATIBILITY` 和 `GENERAL`。排除 `EXCLUDED`，保留有缺键语义的字段原状。仅已接入读取／应用入口的字段能够实际恢复 |
 
 `NRHookPoint`（整数 `0..2`）、`NRFollowInputRes`（boolean）、`NRResolutionScale`（数值 `0.33..1`）、`NRLookUpsample`（整数 `0..3`）及全局 ControlMask 选项现在归 `QUALITY`。这是既有 schema 1 的字段分类扩展，不升 schema；旧文件缺少这些字段时保留当前值。ControlMask 模式范围为整数 `0..5`，blend 为整数 `0..3`，通道及 Depth Near/Far 为数值 `0..1`；Depth Far 必须大于 Depth Near。游戏 Depth/MVec 接入、HDR、FG 策略、界面偏好、快捷键和诊断仍不属于画质范围；`NRUICorrection` 仅指模型的图像 UI correction。基础 `NRTransferStrength`／`NRColorStrength` 归 `QUALITY`，附加层 `Transfer`／`Color` 归 `MULTIPASS`。上述全局分辨率键保留，上采样仍全链共享；逐层分辨率覆盖范围见下文。
 
@@ -191,11 +191,19 @@ Auto uses RHI’s optional peak if set, otherwise the game display’s reported 
 | --- | --- |
 | `NRSceneMotionPolicy` | Integer `0` chooses the best available motion source. With estimation enabled, `1` uses estimated motion while retaining usable game depth. |
 | `NRSceneTAA` | Boolean, off by default. Experimental game TAA replacement requires Unified DLSS SR and a verified game pass. Turn off DLAA (Estimated Motion). Older backups and NR profiles that omit this switch keep your current choice. |
-| `NRPresentGuides` | **NR depth and motion** under Scene data. `0` Auto (formerly Optional). `1` Required skips NR without valid game motion for the current frame. Missing depth alone can still use a fallback when supported. `2` Neutral input (formerly Never) uses zero motion and a fixed depth plane. SR and frame generation request their inputs independently. |
+| `NRPresentGuides` | Legacy data only. Integers `0`, `1` and `2` round-trip unchanged. None selects a motion source, changes depth, disables NR or sets `NRSceneMotionPolicy`. |
 
-**Restore automatic sources** sets `NRSceneMotionPolicy` and `NRPresentGuides` to `0` and enables optical flow estimation. It leaves game FG input and the selected algorithm alone. The optical flow switch (`NRTemporalGuideEstimation`) is local and stays out of shared files, including Full backups. Turning it off leaves the saved motion preference dormant. A missing field keeps the current value. An explicit zero remains a choice. New NR profiles omit these scene settings.
+**Restore automatic sources** sets `NRSceneMotionPolicy` to `0` and enables optical flow estimation. It preserves the game FG input and the selected algorithm, including a pending manual selection. The optical flow switch (`NRTemporalGuideEstimation`) stays local, even in Full backups. Turning it off leaves the motion preference dormant. Game presets and NR quality resets leave `NRPresentGuides` untouched.
 
-**Import and export.** Enable **Include game compatibility settings** in the preset manager to apply the three fields above from a Full backup or an explicit `NRPresentGuides` from an older quality file. A direct Slot export and import preserves this override and all saved passes, including inactive ones. Regular Quality + Multi-Pass files use the enabled passes. Assigning NR fields from a Full backup to a custom Slot keeps the Slot's existing scene preferences.
+**Import and export in the overlay.** Missing keys keep the destination value. Explicit zero is preserved. New NR profiles and ordinary quality captures omit scene settings.
+
+| Action | What happens to `NRPresentGuides` |
+| --- | --- |
+| Apply a Full backup or an older quality file to the game | **Include game compatibility settings** allows an explicit value to be stored in the game INI. Undo restores the previous value or removes a newly added key. Full export omits the key if absent. |
+| Import or export a saved Slot directly | A quality file retains the Slot’s own value. Quality + Multi-Pass also retains all saved passes, including inactive ones. Selecting the Slot never copies its legacy value into the INI. |
+| Assign to a custom Slot in the preset manager | A Full backup leaves the Slot’s legacy value alone. An older quality file replaces it only with an explicit value and compatibility enabled. Ordinary Quality + Multi-Pass imports use enabled passes only. |
+
+For an official Slot, an explicit `overrides` value takes precedence over `snapshot`. Custom Slots use `snapshot`.
 
 **开发版本。** 全链路预设按预览一次性应用 NR 总开关、SR 或 VSR、补帧、SDR 转 HDR 和输入来源。六个 NR 槽独立保存模型、画质和执行位置。第 1 层使用 `NRHookPoint`（`0` 超分后、`1` 超分前、`2` 呈现）。第 2–4 层分别使用 `NRPass2Stage`、`NRPass3Stage`、`NRPass4Stage`（`0` 跟随上一层、`1` 超分前、`2` 超分后、`3` 呈现）。改变执行位置不影响场景数据的选择。恢复画质或叠层默认值会保留全链路设置。完整备份沿用 schema 1，保存各项实际选择，启动时不会按预设名称重新应用推荐。
 
@@ -203,11 +211,17 @@ Auto uses RHI’s optional peak if set, otherwise the game display’s reported 
 | --- | --- |
 | `NRSceneMotionPolicy` | 整数。设为 `0` 自动选择运动来源。开启估算时，设为 `1` 只使用估算运动，保留可用的游戏深度。 |
 | `NRSceneTAA` | 布尔值，默认关闭。实验性替换游戏 TAA 需要开启「统一 DLSS 超分」，且只作用于已验证的游戏渲染阶段。请关闭「DLAA（估算运动）」。旧备份和 NR 槽缺少此项时保留当前选择。 |
-| `NRPresentGuides` | 「场景数据」下的「NR 深度与运动」。`0` 自动（原可选）。`1` 必需，当前帧缺少有效的游戏运动矢量时跳过 NR，仅缺深度时可按支持情况回退。`2` 中性输入（原从不使用），固定使用零运动和深度平面。超分和补帧各自请求所需输入。 |
+| `NRPresentGuides` | 仅用于旧文件往返保存。整数 `0`、`1`、`2` 均按原值保留，不选择运动来源、不改变深度、不停用 NR，也不会转换成 `NRSceneMotionPolicy`。 |
 
-**恢复自动取源**将 `NRSceneMotionPolicy` 和 `NRPresentGuides` 设为 `0` 并开启光流估算，保留游戏补帧输入协议和已选算法。光流估算开关（`NRTemporalGuideEstimation`）只在本机保存，完整备份也不携带它。关闭后仍保留运动来源偏好，暂不生效。缺键保留当前值，显式零值按保存值应用。新建 NR 方案不携带这些场景设置。
+**恢复自动取源**将 `NRSceneMotionPolicy` 设为 `0` 并开启光流估算，保留游戏补帧输入协议、已选算法及待确认的手动选择。光流估算开关（`NRTemporalGuideEstimation`）只在本机保存，完整备份也不携带它。关闭后仍保留运动来源偏好，暂不生效。应用全链路预设或重置 NR 画质都会保留 `NRPresentGuides` 原状。
 
-**导入与导出。** 在预设管理器中，勾选「包含游戏兼容性设置」即可应用完整备份中的上述三项设置或旧画质文件中明确保存的 `NRPresentGuides`。直接导出和导入槽位会保留该覆盖值及所有已保存的层，包括未启用层。普通「画质 + 叠层」文件只处理启用层。从完整备份提取 NR 画质到自定义槽时，保留该槽已有的场景设置。
+**在游戏内导入与导出。** 缺键时保留目标原值，显式零值按原值保存。新建 NR 方案和常规画质导出均不携带场景设置。
+
+| 操作 | `NRPresentGuides` 的处理方式 |
+| --- | --- |
+| 将完整备份或旧画质文件应用到游戏 | 勾选「包含游戏兼容性设置」后，文件中的显式值可写入游戏 INI。撤销时恢复原值或移除新增的键。INI 缺键时，完整导出也省略该键。 |
+| 直接导入或导出已保存的槽位 | 画质文件保留槽位自身的旧值。「画质 + 叠层」还保留所有已保存的层，包括未启用层。切换槽位不会把旧值写入游戏 INI。 |
+| 在预设管理器中分配到自定义槽 | 从完整备份提取画质时保留槽内旧值。只有旧画质文件明确提供该值且勾选兼容设置时才会替换它。常规「画质 + 叠层」导入只处理启用层。 |
 
 ## 当前游戏的六 Slot
 
@@ -219,7 +233,7 @@ manifest 严格包含 `format="nr-nexus-profiles"`、`schema_version=1`、无符
 
 Resource strategies use the adjacent `slots.json.resource-strategy.json`. The new key stays out of the main file's `last_applied`, `snapshot` and `overrides`, so v0.6.0 can still read and write the actual `slots.json`. Newer versions restore explicit 0 or 1–3 only when the extension matches the main file. A missing, damaged or stale extension leaves existing profiles usable with strategy 0. Back up both files to preserve the new setting. Shared presets continue to carry the quality field directly.
 
-所有配置对象均须通过槽位白名单及类型、范围验证，包含未启用层的保存值。新槽仅管理 `QUALITY` 和 `MULTIPASS`。旧槽保留已有的 `NRPresentGuides`，官方槽中显式 `overrides` 优先于 `snapshot`。以后调整全链路设置不会覆盖旧槽中的选择。发现非法字段时拒绝读写或应用，保留原文件。这里比共享预设中可保留的未知 `settings` 更严格。沿用 256 KiB、深度 8、每个配置对象最多 512 项、严格 UTF-8、重复键及字符串限制。未知 manifest／Slot 键和未来 schema 会被拒绝，未来 `template_version` 无法应用。
+所有配置对象均须通过槽位白名单及类型、范围验证，包含未启用层的保存值。新槽仅管理 `QUALITY` 和 `MULTIPASS`。旧槽保留已有的 `NRPresentGuides`，官方槽中显式 `overrides` 优先于 `snapshot`。自定义槽使用 `snapshot` 中的旧值。该字段只供往返保存，不参与槽位画质应用。发现非法字段时拒绝读写或应用，保留原文件。这里比共享预设中可保留的未知 `settings` 更严格。沿用 256 KiB、深度 8、每个配置对象最多 512 项、严格 UTF-8、重复键及字符串限制。未知 manifest／Slot 键和未来 schema 会被拒绝，未来 `template_version` 无法应用。
 
 官方值从实际注册的 Setting fallback 构建模板，再合并本 Slot 显式 overrides。自定义槽直接使用 snapshot。当前官方模板版本为 4。Lite 为 Render／B／75%，Balanced 为 Present／B／67%，Max 为 Present A／B 两层／100%，第 1 层使用电影感，第 2 层使用默认风格，两层角色遮罩及角色／皮肤 0.80／0.50。官方模板升级会保留显式 overrides，自定义槽沿用已有选择。画质和性能仍需按具体游戏与设置比较。
 

@@ -37,7 +37,7 @@ class SceneFeedTests(unittest.TestCase):
             extra.append('--enable-nr-after-entry')
         if toggle:
             extra.extend(['--toggle', toggle])
-            self.requested = dict(NRSceneTAA=False, NRSceneMotionPolicy=0, NRPresentGuides=2,
+            self.requested = dict(NRSceneTAA=False, NRSceneMotionPolicy=0,
                                   NRTemporalGuideEstimation=True, NRMotionEstimator=0, NRNativeDlaa=0,
                                   NRIndependentFG=1, NRUnifiedDLSSSR=False, NRFrameGenerationInput=0,
                                   NRIndependentFGBackend=1, NRDLSSMFGModel=2)

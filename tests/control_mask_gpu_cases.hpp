@@ -4284,7 +4284,6 @@ int RunNativeNgx(const char* project_id_path, bool hot_toggle = false,
         target.output_state = back_state;
         target.workset_key = reinterpret_cast<const ID3D12Resource*>(&role);
         target.original_identity = reinterpret_cast<uintptr_t>(cache_color);
-        target.guide_mode = addon::kPresentGuidesRequired;
         target.game_frame_observed = true;
         addon::NrRecording recording;
         const auto accepted = addon::ProcessInline(gpu.list.Get(), model, &block, nullptr, &target, &recording);

@@ -313,7 +313,7 @@ int RunNative(const char* project_id_path);
 }
 int RunOutputFramerateRegistrationCases();
 
-int RunNativeRequiredMenuTest() {
+int RunNativeMenuGuideTest() {
   try {
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
     ComPtr<ID3D12Debug> debug;
@@ -425,22 +425,21 @@ int RunNativeRequiredMenuTest() {
       shot::internal::pending.reset();
     }
     ComPtr<ID3D12InfoQueue> info;
-    if (debug != nullptr) Check(SUCCEEDED(gpu.device.As(&info)), "Required debug queue");
+    if (debug != nullptr) Check(SUCCEEDED(gpu.device.As(&info)), "Native debug queue");
     std::cout << "NATIVE_REQUIRED_MENU isolated WARP; debug=" << (debug != nullptr) << '\n';
     real_barrier = reinterpret_cast<BarrierFn>((*reinterpret_cast<void***>(gpu.list.Get()))[26]);
     real_copy = reinterpret_cast<CopyFn>((*reinterpret_cast<void***>(gpu.list.Get()))[16]);
-    Check(DetourTransactionBegin() == NO_ERROR, "Required observer transaction");
-    Check(DetourUpdateThread(GetCurrentThread()) == NO_ERROR, "Required observer thread");
+    Check(DetourTransactionBegin() == NO_ERROR, "Native observer transaction");
+    Check(DetourUpdateThread(GetCurrentThread()) == NO_ERROR, "Native observer thread");
     Check(DetourAttach(reinterpret_cast<PVOID*>(&real_barrier), reinterpret_cast<PVOID>(ObserveBarriers)) == NO_ERROR,
-          "Required barrier observer attach");
+          "Native barrier observer attach");
     Check(DetourAttach(reinterpret_cast<PVOID*>(&real_copy), reinterpret_cast<PVOID>(ObserveCopies)) == NO_ERROR,
-          "Required copy observer attach");
-    Check(DetourTransactionCommit() == NO_ERROR, "Required observer commit");
+          "Native copy observer attach");
+    Check(DetourTransactionCommit() == NO_ERROR, "Native observer commit");
     native::enabled.store(true);
     native::hooks_enabled.store(true);
     native::hook_point.store(native::kHookPresent);
     native::present_pre_fg.store(1);
-    native::present_guides.store(native::kPresentGuidesOptional);
     native::stack_passes.store(1);
     native::nr_follow_input_res.store(false);
     native::nr_resolution_scale.store(1.f);
@@ -458,21 +457,21 @@ int RunNativeRequiredMenuTest() {
     native::parameter_runtime_ready = true;
     native::core_allocate_parameters = renodx::addons::dlss5::bridge::AllocateOwnedParameters;
     native::core_destroy_parameters = renodx::addons::dlss5::bridge::DestroyOwnedParameters;
-    Check(native::InstallQueueCompletionHooks(gpu.queue.Get()), "Required real queue hooks");
-    Check(native::InstallCommandListStateHooks(gpu.list.Get()), "Required real list hooks");
+    Check(native::InstallQueueCompletionHooks(gpu.queue.Get()), "Native real queue hooks");
+    Check(native::InstallCommandListStateHooks(gpu.list.Get()), "Native real list hooks");
     const auto submit = [&] {
-      Check(SUCCEEDED(gpu.list->Close()), "Required close");
+      Check(SUCCEEDED(gpu.list->Close()), "Native close");
       ID3D12CommandList* lists[]{gpu.list.Get()};
       gpu.queue->ExecuteCommandLists(1, lists);
-      Check(SUCCEEDED(gpu.queue->Signal(gpu.fence.Get(), ++gpu.serial)), "Required signal");
+      Check(SUCCEEDED(gpu.queue->Signal(gpu.fence.Get(), ++gpu.serial)), "Native signal");
       HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-      Check(event != nullptr, "Required completion event");
+      Check(event != nullptr, "Native completion event");
       const auto signal = gpu.fence->SetEventOnCompletion(gpu.serial, event);
       const auto wait = SUCCEEDED(signal) ? WaitForSingleObject(event, 10000) : WAIT_FAILED;
       CloseHandle(event);
-      Check(wait == WAIT_OBJECT_0, "Required bounded GPU completion");
-      Check(SUCCEEDED(gpu.allocator->Reset()), "Required allocator reset");
-      Check(SUCCEEDED(gpu.list->Reset(gpu.allocator.Get(), nullptr)), "Required list reset");
+      Check(wait == WAIT_OBJECT_0, "Native bounded GPU completion");
+      Check(SUCCEEDED(gpu.allocator->Reset()), "Native allocator reset");
+      Check(SUCCEEDED(gpu.list->Reset(gpu.allocator.Get(), nullptr)), "Native list reset");
       submission::PruneCompletedGenerations();
       gpu.uploads.clear();
     };
@@ -507,7 +506,7 @@ int RunNativeRequiredMenuTest() {
       gpu.Transition(resource, D3D12_RESOURCE_STATE_COPY_SOURCE, NATIVE_INPUT_STATE);
       submit();
       uint8_t* mapped = nullptr;
-      Check(SUCCEEDED(readback->Map(0, nullptr, reinterpret_cast<void**>(&mapped))), "Required readback map");
+      Check(SUCCEEDED(readback->Map(0, nullptr, reinterpret_cast<void**>(&mapped))), "Native readback map");
       std::vector<uint8_t> result(256);
       for (uint32_t y = 0; y < 8; ++y) {
         std::memcpy(result.data() + y * 32, mapped + footprint.Offset + y * footprint.Footprint.RowPitch, 32);
@@ -523,7 +522,7 @@ int RunNativeRequiredMenuTest() {
           .Width = 8, .Height = 8, .DepthOrArraySize = 1, .MipLevels = 1, .Format = format,
           .SampleDesc = {1, 0}};
       Check(SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                NATIVE_INPUT_STATE, nullptr, IID_PPV_ARGS(resource))), "Required actual guide resource");
+                NATIVE_INPUT_STATE, nullptr, IID_PPV_ARGS(resource))), "Native actual guide resource");
     }
     // Both guide formats have four bytes per pixel. Preserve exact float/half
     // bits so the fixture never relies on default-heap initialization.
@@ -592,17 +591,17 @@ int RunNativeRequiredMenuTest() {
       }
       Check(original == hudless.Get() && replaced
                 && (warmup ? model_calls >= before_calls + 2 : model_calls == before_calls + 2),
-            "Required base reaches actual dual NR; recovery needs only the next base evaluate");
+            "Native base reaches actual dual NR; recovery needs only the next base evaluate");
       const auto enhanced = pixels(backbuffer.Get());
       const auto enhanced_scene = pixels(native::PreFgResource(&parameters, NVSDK_NGX_DLSSG_Parameter_HUDLess));
       for (size_t i = 0; i < enhanced.size(); ++i) {
-        Check(enhanced[i] == (i % 4 == 3 ? 64 : 0), "Required B output keeps NR with supplied resources");
-        Check(enhanced_scene[i] == (i % 4 == 3 ? 96 : 0), "Required H output keeps NR with supplied resources");
+        Check(enhanced[i] == (i % 4 == 3 ? 64 : 0), "Native B output keeps NR with supplied resources");
+        Check(enhanced_scene[i] == (i % 4 == 3 ? 96 : 0), "Native H output keeps NR with supplied resources");
       }
       native::RestoreNativePreFg(gpu.list.Get(), &parameters, original, true, handle, replaced);
       submit();
       Check(native::native_fg_submitted_frames.load() == before_submitted + 1,
-            "Required base counts exactly one actual NR application submission");
+            "Native base counts exactly one actual NR application submission");
     };
     const auto reject_mfg = [&](const std::string& phase, uint32_t index = 2u) {
       // Distinct current pixels expose an old cached-color write even if it
@@ -643,19 +642,28 @@ int RunNativeRequiredMenuTest() {
     };
     record_base(true);
     auto& stream = native::fg_service::streams.at({true, reinterpret_cast<uintptr_t>(&owner)});
-    Check(stream.cached != nullptr && !stream.roles[0].real_guides, "Optional base really used neutral guides");
+    Check(stream.cached != nullptr && !stream.roles[0].real_guides, "the first base used fallback guides");
     const auto configuration = native::configuration_generation.load();
     const auto history = native::history_reset_epoch.load();
-    native::present_guides.store(native::kPresentGuidesRequired);
-    native::ApplySettingEffect(native::SettingEffect::kHistory);
-    Check(native::configuration_generation.load() == configuration && native::history_reset_epoch.load() == history + 1,
-          "actual Required setting effect advances history without recreating the native stream");
-    reject_mfg("Optional-neutral -> Required MFG");
+    const auto previous_guides = native::present_guides.load();
+    for (const auto legacy : {1u, 2u}) {
+      native::present_guides.store(legacy);
+      const auto before = model_calls;
+      const auto* cached_base = stream.cached;
+      parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, legacy + 1);
+      bool reapplied = false;
+      auto* saved = native::RunNativePreFg(gpu.list.Get(), &parameters, handle, &reapplied);
+      Check(saved == hudless.Get() && reapplied && stream.cached == cached_base && model_calls == before
+                && native::configuration_generation.load() == configuration && native::history_reset_epoch.load() == history,
+            "legacy values leave fallback MFG replay, model history and configuration unchanged");
+      native::RestoreNativePreFg(gpu.list.Get(), &parameters, saved, true, handle, reapplied);
+      submit();
+    }
     parameters.Set(NVSDK_NGX_DLSSG_Parameter_Depth, depth.Get());
     parameters.Set(NVSDK_NGX_DLSSG_Parameter_MVecs, motion.Get());
     record_base(false);
-    Check(stream.roles[0].real_guides && stream.roles[1].real_guides, "Required recovery consumes real guides");
-    std::cout << "PASS next base recovers after neutral-cache rejection\n";
+    Check(stream.roles[0].real_guides && stream.roles[1].real_guides, "Native recovery consumes real guides");
+    std::cout << "PASS the next base automatically consumes the supplied SDK guides\n";
     const auto calls = model_calls;
     const auto submitted = native::native_fg_submitted_frames.load();
     const auto serial = native::native_fg_recording_serial.load();
@@ -664,17 +672,17 @@ int RunNativeRequiredMenuTest() {
     bool replaced = false;
     auto* original = native::RunNativePreFg(gpu.list.Get(), &parameters, handle, &replaced);
     Check(original == hudless.Get() && replaced && stream.cached == cached && model_calls == calls,
-          "Required real-guide MFG reuses the actual cached result without another model");
+          "Native real-guide MFG reuses the actual cached result without another model");
     const auto enhanced = pixels(backbuffer.Get());
     for (size_t i = 0; i < enhanced.size(); ++i) {
-      Check(enhanced[i] == (i % 4 == 3 ? 64 : 0), "Required real-guide MFG GPU output");
+      Check(enhanced[i] == (i % 4 == 3 ? 64 : 0), "Native real-guide MFG GPU output");
     }
     native::RestoreNativePreFg(gpu.list.Get(), &parameters, original, true, handle, replaced);
     submit();
     Check(native::native_fg_recording_serial.load() == serial
               && native::native_fg_submitted_frames.load() == submitted,
-          "Required valid MFG neither reevaluates nor counts another application submission");
-    std::cout << "PASS Required real-guide normal MFG reuse\n";
+          "Native valid MFG neither reevaluates nor counts another application submission");
+    std::cout << "PASS Native real-guide normal MFG reuse\n";
     {
       namespace rate = renodx::addons::dlss5::output_framerate;
       const auto device_id = reinterpret_cast<uintptr_t>(owner.device_identity);
@@ -828,13 +836,11 @@ int RunNativeRequiredMenuTest() {
                  && native::native_sdk_present_input.owner == nullptr,
              "FG owner cannot write a negative declaration into another output scope");
       begin();
-      native::present_guides.store(native::kPresentGuidesOptional);
       record_base(false);
       expect(native::native_sdk_present_input.guides_unavailable
                  && native::native_sdk_present_input.marker != nullptr,
-             "Optional still runs actual NR while preserving missing-guide declaration");
+             "NR still runs while preserving the SDK missing-guide declaration");
       parameters.Set(NVSDK_NGX_DLSSG_Parameter_Depth, depth.Get());
-      native::present_guides.store(native::kPresentGuidesRequired);
       begin();
       record_base(false);
       std::cout << "PASS negative guide SDK scope on real GPU inputs; Final RunPresentPath not exercised\n";
@@ -846,18 +852,18 @@ int RunNativeRequiredMenuTest() {
     motion_words.fill(0);
     write_words(depth.Get(), depth_words);
     write_words(motion.Get(), motion_words);
-    std::cout << "BEGIN Required supplied-clear guides must retain NR\n";
+    std::cout << "BEGIN Native supplied-clear guides must retain NR\n";
     record_base(false);
-    std::cout << "PASS Required supplied-clear depth/MV reach both NR consumers; no content scan\n";
+    std::cout << "PASS Native supplied-clear depth/MV reach both NR consumers; no content scan\n";
     {
-      depth_words.fill(0x3f400000u);  // 0.75, distinct from either private fallback.
+      depth_words.fill(0x3f400000u);  // 0.75, distinct from the private fallback.
       motion_words.fill(0x00003c00u);  // (1, 0) in RG16F.
       write_words(depth.Get(), depth_words);
       write_words(motion.Get(), motion_words);
       submit();
-      const auto verify = [&](uint32_t mode, bool supply_motion, bool supply_depth,
+      const auto verify = [&](uint32_t legacy, bool supply_motion, bool supply_depth,
                               bool read_motion, bool read_depth, uint32_t expected_depth) {
-        native::present_guides.store(mode);
+        native::present_guides.store(legacy);
         auto* sdk_motion = supply_motion ? motion.Get() : nullptr;
         auto* sdk_depth = supply_depth ? depth.Get() : nullptr;
         parameters.Set(NVSDK_NGX_DLSSG_Parameter_MVecs, sdk_motion);
@@ -888,23 +894,27 @@ int RunNativeRequiredMenuTest() {
                   && uniform(bindings[0].second, expected_depth),
               "native NR readback distinguishes SDK fields, zero, and the 0.5 plane");
       };
-      verify(native::kPresentGuidesRequired, true, false, true, false, 0x3f000000u);
-      verify(native::kPresentGuidesOptional, false, true, false, true, depth_words.front());
+      for (const auto legacy : {0u, 1u, 2u}) {
+        verify(legacy, true, true, true, true, depth_words.front());
+        verify(legacy, false, false, false, false, 0x3f000000u);
+        verify(legacy, true, false, true, false, 0x3f000000u);
+        verify(legacy, false, true, false, true, depth_words.front());
+      }
       const auto before_repeat = model_calls;
       parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 2u);
       parameters.Set(NVSDK_NGX_DLSSG_Parameter_Depth, static_cast<ID3D12Resource*>(nullptr));
       Check(native::RunNativePreFg(gpu.list.Get(), &parameters, handle) == nullptr && model_calls == before_repeat
                 && stream.cached == nullptr, "MFG cannot replay a depth-only base after its SDK field was withdrawn");
       submit();
-      verify(native::kPresentGuidesOptional, false, false, false, false, 0x3f000000u);
-      verify(native::kPresentGuidesNever, true, true, false, false, 0u);
       const auto estimation = native::temporal_guide_estimation_enabled.exchange(true);
       const auto motion_policy = native::scene_motion_policy.exchange(1);
-      verify(native::kPresentGuidesOptional, true, true, false, true, depth_words.front());
-      verify(native::kPresentGuidesRequired, true, true, true, true, depth_words.front());
+      for (const auto legacy : {0u, 1u, 2u}) {
+        verify(legacy, true, true, false, true, depth_words.front());
+      }
+      native::present_guides.store(previous_guides);
       native::scene_motion_policy.store(motion_policy);
       native::temporal_guide_estimation_enabled.store(estimation);
-      std::cout << "PASS native pre-FG NR policy, partial input replay guard, unchanged SDK bindings and GPU pixels\n";
+      std::cout << "PASS native pre-FG automatic NR bindings, partial input replay guard, unchanged SDK bindings and GPU pixels\n";
     }
     native::RetirePresentStream(nullptr);
     native::ForgetSourceHandleLocked(handle);
@@ -914,25 +924,25 @@ int RunNativeRequiredMenuTest() {
         info->GetMessage(i, nullptr, &bytes);
         std::vector<uint8_t> storage(bytes);
         auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
-        Check(SUCCEEDED(info->GetMessage(i, message, &bytes)), "Required debug message");
+        Check(SUCCEEDED(info->GetMessage(i, message, &bytes)), "Native debug message");
         Check(message->Severity != D3D12_MESSAGE_SEVERITY_ERROR
                   && message->Severity != D3D12_MESSAGE_SEVERITY_CORRUPTION, message->pDescription);
       }
     }
-    Check(DetourTransactionBegin() == NO_ERROR, "Required observer detach transaction");
-    Check(DetourUpdateThread(GetCurrentThread()) == NO_ERROR, "Required observer detach thread");
+    Check(DetourTransactionBegin() == NO_ERROR, "Native observer detach transaction");
+    Check(DetourUpdateThread(GetCurrentThread()) == NO_ERROR, "Native observer detach thread");
     Check(DetourDetach(reinterpret_cast<PVOID*>(&real_barrier), reinterpret_cast<PVOID>(ObserveBarriers)) == NO_ERROR,
-          "Required barrier observer detach");
+          "Native barrier observer detach");
     Check(DetourDetach(reinterpret_cast<PVOID*>(&real_copy), reinterpret_cast<PVOID>(ObserveCopies)) == NO_ERROR,
-          "Required copy observer detach");
-    Check(DetourTransactionCommit() == NO_ERROR, "Required observer detach commit");
+          "Native copy observer detach");
+    Check(DetourTransactionCommit() == NO_ERROR, "Native observer detach commit");
     model_gpu = nullptr;
     std::cout << "NATIVE_REQUIRED_MENU failures=" << failures << '\n';
-    Check(failures == 0, "Required MFG policy regressions");
-    std::cout << "PASS native Required MFG policy; real NGX model not exercised\n";
+    Check(failures == 0, "MFG guide regressions");
+    std::cout << "PASS native MFG automatic guides with WARP and mock NGX\n";
     return 0;
   } catch (const std::exception& error) {
-    std::cerr << "FAIL native Required menu: " << error.what() << '\n';
+    std::cerr << "FAIL native menu guides: " << error.what() << '\n';
     return 1;
   }
 }
@@ -1544,20 +1554,9 @@ int main(int argc, char** argv) {
         };
         verify(Depth::FIXED_PLANE, Policy::FIXED_PLANE, Policy::FIXED_PLANE);
         verify(Depth::NATIVE, Policy::FIXED_PLANE, std::nullopt);
-        auto& split = guides.split_fg.emplace();
-        Check(frame.MatchedGuides() == &guides.dx12 && !frame.GenerationGuides(),
-              "Vulkan video retains its required input while independent FG is warming");
-        split.dx12 = guides.dx12;
-        split.dx12.motion = reinterpret_cast<ID3D12Resource*>(uintptr_t{0xC050});
-        split.source = backend::MotionSourceDx12::AMD_ESTIMATED;
-        Check(!frame.ResolveGuides(output, resolved) && frame.GenerationGuides() == &split.dx12,
-              "Vulkan guided FG cannot substitute the video reader's game motion");
-        output.motion = resolved.motion.texture = split.dx12.motion;
-        verify(Depth::NATIVE, Policy::FIXED_PLANE, std::nullopt);
-        ++split.dx12.source_sequence;
-        Check(!frame.GenerationGuides() && frame.MatchedGuides() == &guides.dx12,
-              "an unrelated generation estimate cannot invalidate video motion");
-        guides.split_fg.reset();
+        output.motion = resolved.motion.texture = reinterpret_cast<ID3D12Resource*>(uintptr_t{0xC050});
+        Check(!frame.ResolveGuides(output, resolved) && frame.GenerationGuides() == &guides.dx12,
+              "Vulkan guided FG rejects a different motion texture for the same frame");
         output.motion = resolved.motion.texture = guides.dx12.motion;
         ++output.source_sequence;
         Check(!frame.ResolveGuides(output, resolved), "Vulkan resolver rejects another source using the same resources");
@@ -1940,7 +1939,7 @@ int main(int argc, char** argv) {
     return stage_execution_cases::RunFoveatedStage(stage_execution_cases::FoveatedTestColor::PQ_V6);
   }
   if (argc == 2 && std::strcmp(argv[1], "--stage-resolution-hardware") == 0) return stage_execution_cases::Run(true, true);
-  if (argc == 2 && std::strcmp(argv[1], "--native-required-menu") == 0) return RunNativeRequiredMenuTest();
+  if (argc == 2 && std::strcmp(argv[1], "--native-required-menu") == 0) return RunNativeMenuGuideTest();
   if (argc == 2 && std::strcmp(argv[1], "--native-owner-idle") == 0) return RunNativeOwnerIdleTest();
   if (argc == 2 && std::strcmp(argv[1], "--native-reflex-shared-sleep") == 0) {
     return run_edit_reuse_case([] {
@@ -2116,7 +2115,6 @@ int main(int argc, char** argv) {
     native::hooks_enabled.store(true);
     native::hook_point.store(native::kHookPresent);
     native::present_pre_fg.store(1);
-    native::present_guides.store(native::kPresentGuidesNever);
     native::stack_passes.store(1);
     native::codec_mode.store(0);
     native::transfer_strength.store(1.f);
@@ -3011,7 +3009,6 @@ int main(int argc, char** argv) {
     gpu.Transition(motion.Get(), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE);
     gpu.Transition(depth.Get(), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE);
     gpu.Submit();
-    native::present_guides.store(native::kPresentGuidesOptional);
     renodx::addons::dlss5::bridge::OwnedParameters guide_parameters;
     guide_parameters.Set(NVSDK_NGX_DLSSG_Parameter_Backbuffer, backbuffer.Get());
     guide_parameters.Set(NVSDK_NGX_DLSSG_Parameter_HUDLess, hudless.Get());
@@ -3065,7 +3062,6 @@ int main(int argc, char** argv) {
     gpu.Submit();
     native::stack_passes.store(1);
     native::present_pre_fg.store(native::kPresentPreFgTwoPass);
-    native::present_guides.store(native::kPresentGuidesNever);
     fg::FrameInput composition_input;
     composition_input.backbuffer = backbuffer.Get();
     composition_input.hudless = hudless.Get();
@@ -3304,7 +3300,6 @@ int main(int argc, char** argv) {
     gpu.Submit();
     {
       const auto saved_input = composition_input;
-      const auto saved_guides = native::present_guides.exchange(native::kPresentGuidesRequired);
       const float saved_scale_x = native::motion_scale_x_multiplier.exchange(1.f);
       const float saved_scale_y = native::motion_scale_y_multiplier.exchange(1.f);
       composition_input.motion = motion.Get();
@@ -3421,7 +3416,6 @@ int main(int argc, char** argv) {
       }
       model_parameter_observer = {};
       composition_input = saved_input;
-      native::present_guides.store(saved_guides);
       native::motion_scale_x_multiplier.store(saved_scale_x);
       native::motion_scale_y_multiplier.store(saved_scale_y);
       std::cout << "PASS actual NGX dual-color/two-pass real-guide MV/jitter/subrect contract and one-frame Reset\n";
@@ -4272,7 +4266,6 @@ int RunNativeOwnerIdleTest() {
     native::hooks_enabled.store(true);
     native::hook_point.store(native::kHookPresent);
     native::present_pre_fg.store(1);
-    native::present_guides.store(native::kPresentGuidesNever);
     native::stack_passes.store(1);
     // Byte-exact ownership checks use the unscaled mock model output;
     // reduced-resolution SDR uses the separately tested edit transport.
@@ -4693,7 +4686,6 @@ int RunNativeOptionsResumeTest(bool delayed_options) {
     native::hooks_enabled.store(true);
     native::hook_point.store(native::kHookPresent);
     native::present_pre_fg.store(1);
-    native::present_guides.store(native::kPresentGuidesNever);
     native::stack_passes.store(1);
     // Byte-exact ownership checks use the unscaled mock model output;
     // reduced-resolution SDR uses the separately tested edit transport.
@@ -5120,17 +5112,15 @@ int RunNativeOptionsResumeTest(bool delayed_options) {
         check(model_calls == models_before_zero + 2 && consumed_hudless.back().Get() == hudless.Get()
                   && read_pixels(consumed_backbuffers.back().Get(), 180, 180, false),
               "zero FrameID index2 without a decision receipt preserves newly written BB");
-        const auto previous_guides = native::present_guides.exchange(native::kPresentGuidesOptional);
         parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 1u);
         parameters.Set(NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames, 1u);
         Check(NVSDK_NGX_SUCCEED(evaluate()), "no-game-frame call still reaches the SDK");
         submit();
         check(model_calls == models_before_zero + 2 && consumed_hudless.back().Get() == hudless.Get()
                   && read_pixels(consumed_backbuffers.back().Get(), 180, 180, false),
-              "Optional guides do not send a no-game-frame call to the model or modify BB");
+              "a no-game-frame call leaves the model and BB untouched");
         parameters.Set(NVSDK_NGX_DLSSG_Parameter_NotRenderingGameFrames, 0u);
         parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 2u);
-        native::present_guides.store(previous_guides);
         sdk_decision_id = base_decision;
         ++sdk_decision_id;
         gpu.Transition(backbuffer.Get(), NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COMMON);
@@ -5804,7 +5794,6 @@ struct PresentRingFaceProbe final : reshade::api::swapchain {
   Mode mode = Mode::PROXY_PROBE;
   uint32_t back_device_calls = 0;
   renodx::utils::vtable::Slot<GetDeviceFn> get_device_slot;
-  uint32_t saved_guides = native::present_guides.load();
   uint32_t saved_pre_fg = native::present_pre_fg.load();
   bool saved_unusable = native::present_unusable.load();
 
@@ -5830,12 +5819,10 @@ struct PresentRingFaceProbe final : reshade::api::swapchain {
       renodx::utils::vtable::Install(&get_device_slot);
       active = this;
     }
-    native::present_guides = native::kPresentGuidesRequired;
     native::present_pre_fg = 0;
     native::present_sdr_white_polled_ns = native::SteadyNowNs();
   }
   ~PresentRingFaceProbe() {
-    native::present_guides = saved_guides;
     native::present_pre_fg = saved_pre_fg;
     native::present_unusable = saved_unusable;
     if (mode == Mode::PROXY_PROBE) {
@@ -5939,7 +5926,6 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
     native::hooks_enabled.store(true);
     native::hook_point.store(native::kHookPresent);
     native::present_pre_fg.store(1);
-    native::present_guides.store(native::kPresentGuidesOptional);
     native::stack_passes.store(1);
     native::nr_follow_input_res.store(false);
     native::nr_resolution_scale.store(1.f);
@@ -7155,8 +7141,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         Series evaluation;
         std::vector<uint8_t> previous;
         uint32_t previous_actor = 0;
-        target.guide_mode = (estimate ? native::kPresentGuidesOptional : native::kPresentGuidesNever);
-        native::present_guides.store(target.guide_mode);
+        native::temporal_guide_estimation_enabled.store(estimate);
         if (!estimate) {
           const addon::RuntimeLock lock(native::runtime_mutex);
           native::ResetPresentStreamHistory(&owner);
@@ -7264,7 +7249,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       };
       auto estimated = run(true);
       auto neutral = run(false);
-      native::present_guides.store(native::kPresentGuidesOptional);
+      native::temporal_guide_estimation_enabled.store(true);
       const auto average = [](const std::vector<float>& values) {
         return values.empty() ? 0.f : std::accumulate(values.begin(), values.end(), 0.f) / values.size();
       };
@@ -8177,7 +8162,6 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
     if (r3_warp) {
       Check(native::EnsurePresentRing(gpu.device.Get()), "estimation master uses the actual Present ring");
       auto ordinary = target;
-      ordinary.guide_mode = native::kPresentGuidesOptional;
       owner.application_sequence = 1;
       auto& ring = native::present_ring;
       auto native_motion = gpu.Texture(8, 8, DXGI_FORMAT_R16G16_FLOAT);
@@ -8210,7 +8194,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           Check(turn.owns(), "estimation master fixture owns the NGX turn");
           const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
           Check(native::SubmitPresentGroup(gpu.queue.Get(), nullptr, slot, owner, block, capture, ordinary, true, {}),
-                "Optional NR continues through ordinary Present");
+                "NR continues through ordinary Present");
         }
         wait_present_fence(ring.fence, slot->value);
         Check(model_calls > calls, "NR records a model evaluation with the selected inputs");
@@ -8261,7 +8245,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           const auto old_enabled = native::enabled.exchange(true);
           const auto old_hook = native::hook_point.exchange(native::kHookPresent);
           const auto old_fg = native::independent_fg_enabled.exchange(0);
-          const auto old_mode = native::present_guides.exchange(native::kPresentGuidesOptional);
+          const auto saved_legacy = native::present_guides.load();
           const auto old_policy = native::scene_motion_policy.exchange(1);
           Check(SUCCEEDED(gpu.device.As(&sr.source_device12_identity)) && native::InstallPresentSourceHooks(gpu.list.Get()),
               "observe predication at the game's direct SR output");
@@ -8280,9 +8264,10 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             const auto match = std::ranges::find_if(native::present_guide_sets, [&](const auto& set) {
               return set.source_handle == source && set.sr_sequence == sr.sr_sequence;
             });
-            Check(turn.owns() && match != std::ranges::end(native::present_guide_sets) && match->output == output
-                      && match->dx12_direct_nr_guides == !conditional && match->depth && !match->motion,
-                "only an unconditional direct copy supplies real depth when NR requests estimated motion");
+            const auto end = std::ranges::end(native::present_guide_sets);
+            Check(turn.owns() && (conditional ? match == end :
+                      match != end && match->output == output && match->dx12_direct_nr_guides && match->depth && !match->motion),
+                "a predicated copy cannot publish or lend a direct depth capture");
           }
           submit();
           for (auto& set : native::present_guide_sets) {
@@ -8305,9 +8290,9 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             dlaa_stream->application_time_ns = native::SteadyNowNs();
             return native::SelectStandaloneNativeGuides(*dlaa_stream, color.Get(), gpu.queue.Get(), false, true);
           };
-          for (const bool nr : {false, true}) {
+          for (const auto [nr, legacy] : {std::pair{false, 0u}, {true, 0u}, {true, 1u}, {true, 2u}}) {
             native::enabled.store(nr);
-            native::present_guides.store(nr ? native::kPresentGuidesNever : native::kPresentGuidesOptional);
+            native::present_guides.store(legacy);
             const auto previous = native::present_capture_serial;
             const auto nr_captures = native::present_captures.load();
             dlaa_stream->standalone_source_begin_ns = native::SteadyNowNs();
@@ -8322,16 +8307,16 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
               native::CapturePresentGuides(gpu.list.Get(), source, &inputs, NATIVE_INPUT_STATE, NATIVE_INPUT_STATE,
                                            false, true, false);
               Check(turn.owns() && native::present_capture_serial == previous + !conditional
-                        && native::present_captures.load() == nr_captures && !dlaa_depth(),
+                        && native::present_captures.load() == nr_captures + (nr && !conditional) && !dlaa_depth(),
                   "DLAA rejects conditional depth and cannot read a recorded but unsubmitted copy");
             }
             submit();
             auto* selected = dlaa_depth();
-            Check(selected && selected->standalone_only && !selected->motion && selected->depth
+            Check(selected && selected->standalone_only == !nr && selected->dx12_direct_nr_guides == nr && !selected->motion && selected->depth
                       && selected->native_depth_source == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(native_depth.Get()))
                       && selected->sr_sequence == sr.sr_sequence && !selected->dx12_guide_read_required
                       && submission::ResourceReleasable(selected->marker),
-                "standalone DLAA reuses direct SR depth after submission with NR off or Never and no FG");
+                "standalone DLAA reuses direct SR depth with NR off or on and no FG");
             native::ReleaseCom(selected->depth);
             *selected = {};
           }
@@ -8339,12 +8324,12 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           native::features.erase(source);
           native::create_contracts.erase(source);
           native::scene_motion_policy.store(old_policy);
-          native::present_guides.store(old_mode);
+          native::present_guides.store(saved_legacy);
           native::independent_fg_enabled.store(old_fg);
           native::hook_point.store(old_hook);
           native::enabled.store(old_enabled);
           std::cout << "PASS DX12 direct NR depth capture, predication and exact producer retirement\n";
-          std::cout << "PASS standalone DX12 DLAA depth with NR off and Never, no FG\n";
+          std::cout << "PASS standalone DX12 DLAA depth with NR off and on, no FG\n";
         }
         const auto sequence = ++owner.application_sequence;
         const auto epoch = ++owner.temporal_epoch;
@@ -8468,7 +8453,9 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         owner.standalone_dx12_guide_frontend = std::make_shared<guide_queue::GuideFrontend>(frontend, 1);
         capture.depth = nullptr;
         capture.contract = contracts[1];
-        const auto check_shared_depth = [&](uint32_t mode, bool stale) {
+        const auto old_guides = native::present_guides.load();
+        const auto check_shared_depth = [&](uint32_t legacy, bool stale, bool game_motion) {
+          native::present_guides.store(legacy);
           const auto current = ++owner.application_sequence;
           auto selected = target;
           selected.ordinary_attempt = native::BeginOrdinaryPresentAttempt(&face.queue, &face);
@@ -8477,13 +8464,10 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           selected.temporal_source_generation = epoch;
           selected.temporal_source_sequence = current;
           selected.temporal_delivery = &owner.temporal_delivery;
-          selected.guide_mode = mode;
-          const bool required = mode == native::kPresentGuidesRequired;
-          const bool neutral = mode == native::kPresentGuidesNever;
-          selected.temporal_native_current = selected.temporal_native_motion = required;
+          selected.temporal_native_current = selected.temporal_native_motion = game_motion;
           selected.temporal_native_depth = false;
-          selected.scene_motion = required ? scene::Source::GAME : scene::Source::NEUTRAL;
-          selected.scene_depth = scene::NrFallbackDepth(scene::NrPolicy(mode));
+          selected.scene_motion = game_motion ? scene::Source::GAME : scene::Source::NEUTRAL;
+          selected.scene_depth = scene::Source::PLANE;
           owner.standalone_source = {.frontend = frontend, .application_color = back, .buffer_generation = 1,
               .application_attempt = selected.ordinary_attempt.serial, .source_epoch = epoch, .source_sequence = current,
               .complete_scene = true};
@@ -8526,7 +8510,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           Check(native::EnsureFixedPresentGuides(owner.fixed_guides, ring.device, contracts[1], selected.scene_depth),
               "allocate the ordinary NR fallback before shared guide selection");
           auto& parameters = native::FillPresentBlock(&owner, color.Get(),
-              required ? native_motion.Get() : owner.fixed_guides.motion, owner.fixed_guides.depth,
+              game_motion ? native_motion.Get() : owner.fixed_guides.motion, owner.fixed_guides.depth,
               contracts[1], 8, 8, 1.f, 0, true);
           scene::Observe({.output = output, .source = {.source = frontend, .generation = epoch, .sequence = current},
                           .region = {.width = 8, .height = 8}}, output.generation, {}, native::SteadyNowNs());
@@ -8541,13 +8525,13 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             const renodx::addons::dlss5::ngx_serial::PresentTurn turn;
             const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
             Check(turn.owns() && native::SubmitPresentGroup(gpu.queue.Get(), &face.queue, next, owner, parameters,
-                      required ? &capture : nullptr, selected, true, {}), "record Present NR with XeFG's shared guides");
+                      game_motion ? &capture : nullptr, selected, true, {}), "record Present NR with XeFG's shared guides");
           }
           model_parameter_observer = {};
           wait_present_fence(ring.fence, next->value);
           native::EndOrdinaryPresentAttempt(selected.ordinary_attempt);
-          const bool use_scene = !neutral && !stale;
-          auto* expected_motion = required ? native_motion.Get() : neutral ? owner.fixed_guides.motion : flow;
+          const bool use_scene = !stale;
+          auto* expected_motion = game_motion ? native_motion.Get() : flow;
           auto* expected_depth = use_scene ? normalized.Get() : owner.fixed_guides.depth;
           Check(bindings.size() == 1 && bindings.front() == std::pair{expected_motion, expected_depth}
                     && selected.temporal_depth_bound == use_scene && !selected.temporal_depth_plane,
@@ -8565,21 +8549,24 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           submit();
           const auto pixels = gpu.ReadTexture(readback);
           std::array<float, 64> fallback;
-          fallback.fill(neutral ? 0.f : .5f);
+          fallback.fill(.5f);
           Check(use_scene ? pixels.size() == sizeof(normalized_pixels)
                                && std::memcmp(pixels.data(), normalized_pixels.data(), pixels.size()) == 0
                           : pixels.size() == sizeof(fallback) && std::memcmp(pixels.data(), fallback.data(), pixels.size()) == 0,
-              "NR depth readback distinguishes the two scene values, stale 0.5 plane and neutral zero");
+              "NR depth readback distinguishes the two scene values from the stale-frame 0.5 fallback");
         };
-        check_shared_depth(native::kPresentGuidesOptional, false);
-        check_shared_depth(native::kPresentGuidesOptional, true);
-        check_shared_depth(native::kPresentGuidesRequired, true);
-        check_shared_depth(native::kPresentGuidesNever, false);
+        for (const auto legacy : {0u, 1u, 2u}) {
+          check_shared_depth(legacy, false, false);
+          check_shared_depth(legacy, true, false);
+        }
+        check_shared_depth(1, true, true);
+        check_shared_depth(2, false, true);
+        native::present_guides.store(old_guides);
         normalized_output = nullptr;
         rate::DestroyPresentOutput(frontend);
         backend::client::modules.current = previous_module;
         flow = nullptr;
-        std::cout << "PASS DX12 Present NR and XeFG shared scene depth, stale, Required and neutral bindings\n";
+        std::cout << "PASS DX12 Present NR and XeFG shared scene depth, stale fallback and inert legacy values\n";
       }
       native::temporal_guide_estimation_enabled.store(false);
       // The capture's resource pointers above borrow the fixture's textures.
@@ -8969,7 +8956,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
 
       const auto untagged = session.context->interval_untagged_presents;
       for (uint32_t frame = 0; frame < native::kContractDebounceFrames + 8; ++frame) {
-        Check(!session.context->fresh_id, "Optional proxy entry has no new Present ID");
+        Check(!session.context->fresh_id, "the untagged proxy entry has no new Present ID");
         observed.clear();
         const auto calls_before = model_calls;
         Check(SUCCEEDED(adapter::ProxyHooks<0>::Present(session.proxy.Get(), 0, 0)), "untagged proxy Present");
@@ -8985,9 +8972,9 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                      return call.depth != nullptr && call.motion != nullptr
                          && call.depth != guides[3].Get() && call.motion != guides[2].Get();
                    }),
-            "Optional no-ID Service submits both passes with neutral guides, without borrowing the tagged frame");
+            "the service submits both passes with fallback guides without borrowing the tagged frame");
       model_parameter_observer = {};
-      std::cout << "XEFG_OPTIONAL_NO_ID provider=" << provider
+      std::cout << "XEFG_AUTOMATIC_NO_ID provider=" << provider
                 << " result=SUBMITTED frame_evals=2 guides=neutral completion=Fence\n";
 
       if (via_core) {
@@ -9017,12 +9004,11 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           std::cout << "PRESENT_RING_FACE evidence=WARP-resource+MOCK-face-probe"
                     << " provider=private-native disable=public back_GetDevice=" << probe.back_device_calls
                     << " proxy_CreateFence=" << probe.proxy.fence_calls << " native_ring=" << native_ring
-                    << " required_no_guides=" << no_guides_after - no_guides_before
+                    << " missing_guide_declines=" << no_guides_after - no_guides_before
                     << " model_evals=" << model_calls - evaluations_before << std::endl;
           Check(model_calls == evaluations_before && native::direct_api.private_instance,
                 "bounded face probe never enters Core/model creation or changes provider");
-          Check(!native_ring || no_guides_after == no_guides_before + 1,
-                "old native ring stops normally at Required/no-guide before any model call");
+          Check(no_guides_after == no_guides_before, "missing M/D no longer declines ordinary Present NR");
           const addon::ngx_serial::PresentTurn turn;
           Check(turn.owns(), "face probe cleanup owns NGX turn");
           const addon::RuntimeLock lock(native::runtime_mutex);
@@ -9070,11 +9056,11 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           native::RetirePresentStream(&route);
           native::DrainRetiredResources(true);
         }
-        std::cout << "ORDINARY_LIVE_SOURCE guides=Required sustained=" << sustained
+        std::cout << "ORDINARY_LIVE_SOURCE guides=automatic sustained=" << sustained
                   << " resumed_captures=" << native::present_captures.load() - capture_start
                   << " private_provider=" << native::direct_api.private_instance << " evidence=WARP+MOCK\n";
         Check(sustained == 6 && native::present_captures.load() > capture_start && !native::direct_api.private_instance,
-              "ordinary Present must resume under continuous Required guides without a menu pause");
+              "ordinary Present must resume with continuous game guides without a menu pause");
       }
       const auto ordinary_calls = model_calls;
       const auto ordinary_submissions = ordinary.nr_presents;
@@ -9125,7 +9111,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
     }
     xefg_present_handoff_cases::Run(gpu, submit, wait_present_fence);
     check_d3d_errors();
-    std::cout << "PASS XeFG Present handoff providers=ordinary-image+Core real_guides+Optional-no-ID"
+    std::cout << "PASS XeFG Present handoff providers=ordinary-image+Core real_guides+automatic-no-ID"
                  " passes=2 Service_owned_pending+external_replayable public_disable_restore"
                  " evidence=WARP+MOCK real_NGX=NOT_RUN\n";
     return 0;
@@ -9148,7 +9134,6 @@ int RunNativeGuideContractTest() {
     native::hooks_enabled.store(true);
     native::hook_point.store(native::kHookPresent);
     native::present_pre_fg.store(1);
-    native::present_guides.store(native::kPresentGuidesOptional);
     native::stack_passes.store(1);
     native::nr_follow_input_res.store(false);
     native::nr_resolution_scale.store(1.f);
@@ -9635,7 +9620,6 @@ int RunNativePresentDecisionTest() {
         route_settings.Atomic(&native::hooks_enabled);
         route_settings.Atomic(&native::queue_tracking_active);
         route_settings.Atomic(&native::present_pre_fg);
-        route_settings.Atomic(&native::present_guides);
         route_settings.Atomic(&native::stack_passes);
         route_settings.Atomic(&native::pass_stage[0]);
         route_settings.Atomic(&options::internal::decisions_ready);
@@ -9646,7 +9630,6 @@ int RunNativePresentDecisionTest() {
         native::hooks_enabled = true;
         native::queue_tracking_active = true;
         native::present_pre_fg = 1;
-        native::present_guides = native::kPresentGuidesRequired;
         options::internal::decisions_ready = true;
         auto& owner = native::present_streams[output_key];
         owner.output = output;

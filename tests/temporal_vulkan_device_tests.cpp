@@ -243,31 +243,29 @@ int wmain(int argument_count, wchar_t** arguments) {
     require(dlaa.estimate_motion && !selected.motion.buffer && selected.depth.buffer == pair.depth.buffer,
             "standalone DLAA keeps matching game depth without importing unused native motion");
     selected = pair;
-    const auto required_nr = selected.Select(source, {.nr = true, .nr_policy = guides::Policy::REQUIRE_NATIVE, .fg = true,
+    const auto forced = selected.Select(source, {.nr = true, .fg = true,
         .allow_estimation = true, .prefer_estimated_motion = true}, true);
-    require(required_nr.nr_usable && required_nr.native_motion && required_nr.estimate_motion
-            && required_nr.forced_flow && selected.HasMotion() && selected.depth.buffer,
-            "required NR keeps native motion while FG requests an independent estimate");
+    require(forced.nr_usable && !forced.native_motion && forced.estimate_motion && forced.forced_flow
+            && !selected.motion.buffer && selected.depth.buffer == pair.depth.buffer,
+            "the motion override applies to NR and FG without discarding game depth");
     selected = pair;
-    const auto neutral_nr = selected.Select(source, {.nr = true, .nr_policy = guides::Policy::NEUTRAL_ONLY,
-        .sr = true, .fg = true, .allow_estimation = true, .sr_requires_flow = true}, true);
-    require(neutral_nr.nr_usable && !neutral_nr.demand.NeedsNrData() && neutral_nr.estimate_motion
+    const auto shared = selected.Select(source, {.nr = true, .sr = true, .fg = true,
+        .allow_estimation = true, .sr_requires_flow = true}, true);
+    require(shared.nr_usable && shared.native_motion && shared.estimate_motion && !shared.forced_flow
             && selected.HasMotion() && selected.depth.buffer == pair.depth.buffer,
-            "neutral NR leaves FG's native pair and SR's flow demand intact");
-    using Motion = renodx::addons::dlss5::temporal_backend::MotionSourceDx12;
-    EstimateReceipt receipt{.dx12 = {.motion_ready = true}, .motion_source = Motion::NATIVE};
-    require(&receipt.GenerationInput() == &receipt.dx12 && receipt.GenerationSource() == Motion::NATIVE,
-            "shared motion is unchanged when no consumer needs a split");
-    receipt.split_fg.emplace();
-    require(!receipt.GenerationInput().motion_ready && receipt.GenerationSource() == Motion::UNAVAILABLE
-            && receipt.dx12.motion_ready && receipt.motion_source == Motion::NATIVE,
-            "an unavailable FG estimate leaves required NR usable and cannot fall back to game motion");
+            "independent SR flow keeps the native pair available to NR and FG");
+    selected = pair;
+    const auto disabled = selected.Select(source, {.fg = true, .prefer_estimated_motion = true}, true);
+    require(!disabled.nr_usable && !disabled.estimate_motion && selected.HasMotion()
+            && selected.depth.buffer == pair.depth.buffer,
+            "FG still receives the game fields with NR and estimation disabled");
     for (const auto content : {guides::Content::MEDIA, guides::Content::REPEATED, guides::Content::GENERATED}) {
       source.content = content;
       selected = pair;
       const auto plan = selected.Select(source, readers, true);
       require(!selected.motion.buffer && !selected.depth.buffer && !selected.jitter_known && selected.jitter_u == 0.f
-              && !plan.reliable_pair && plan.estimate_motion == (content == guides::Content::MEDIA),
+              && !plan.reliable_pair && plan.estimate_motion == (content == guides::Content::MEDIA)
+              && plan.nr_usable == (content == guides::Content::MEDIA),
               "media, repeated and generated frames cannot borrow game fields or jitter");
     }
     std::cout << "PASS CPU Vulkan scene guide selection, jitter, media isolation and shared reader precedence\n";

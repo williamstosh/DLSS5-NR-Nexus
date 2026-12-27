@@ -86,7 +86,6 @@ int Run(bool spatial_case = false) {
     native::shutdown_quiesce_enabled = false;
     native::hook_point = native::kHookPresent;
     native::present_pre_fg = 1;
-    native::present_guides = native::kPresentGuidesRequired;
     native::present_ui_correction = false;
     native::OnNativeFgOptions(true);
     native::stack_passes = 1;

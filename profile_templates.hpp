@@ -28,6 +28,17 @@ constexpr bool ManagedField(const presets::FieldRule& rule) noexcept {
   return rule.category == presets::FieldRule::QUALITY || rule.category == presets::FieldRule::MULTIPASS;
 }
 
+// The retired guide value travels with the serialized Slot, even across a picture reset.
+inline void KeepLegacyGuides(Json& target, const Json& saved) {
+  if (const auto it = saved.find("NRPresentGuides"); it != saved.end()) target.emplace(it.key(), *it);
+}
+
+inline void ResetPictureOverrides(Slot& slot) {
+  auto retained = Json::object();
+  KeepLegacyGuides(retained, slot.overrides);
+  slot.overrides = std::move(retained);
+}
+
 constexpr bool UsesBalancedPageReset(int target) noexcept {
   return target == 0 || target == 1;  // Quality and Multi-Pass share one picture reset.
 }
@@ -78,10 +89,7 @@ inline Json Resolve(std::size_t index, const Slot& slot, const Json& registered_
   Json settings;
   if (index < 3) {
     settings = Template(index, registered_defaults);
-    // Older Slots stored this compatibility setting, including explicit Optional (0).
-    if (const auto guides = slot.snapshot.find("NRPresentGuides"); guides != slot.snapshot.end()) {
-      settings[guides.key()] = *guides;
-    }
+    KeepLegacyGuides(settings, slot.snapshot);
     settings.update(slot.overrides);
   } else {
     settings = slot.snapshot;

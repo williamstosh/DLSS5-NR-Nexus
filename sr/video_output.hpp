@@ -479,7 +479,6 @@ class Output final : public temporal_backend::VideoOutputDx12 {
     const auto passes = running && OwnsNr() ? RequestedStagePlan().pass_count : 0u;
     const auto split = (std::min)(passes, passes_before.load());
     const auto acquire = [&](bool after_video) -> const temporal_backend::client::Delivery* {
-      if (!present_sr_ && GuideMode() == kPresentGuidesNever) return nullptr;
       return api_ == sr::Api::VULKAN ? GuideScope::For(frame.application) : guides_.Acquire(frame, after_video);
     };
     const auto* guides = split || (present_sr_ && active && upscale) ? acquire(false) : nullptr;

@@ -396,7 +396,6 @@ technique LastWitness {
   nx::transfer_strength = 1;
   nx::color_strength = 1;
   nx::intensity = 1;
-  nx::present_guides = nx::kPresentGuidesOptional;
   nx::dedupe_mode = addon::kDedupePerEvaluate;
   reshade::api::effect_runtime* runtime = nullptr;
   if (!reshade::create_effect_runtime(reshade::api::device_api::d3d11, device.Get(), ctx.Get(), chain.Get(), "ReShade.ini", &runtime)) return 8;
@@ -528,15 +527,15 @@ technique LastWitness {
       block.Set(NVSDK_NGX_Parameter_Depth, guide_depth.Get());
       nx::CapturePresentGuides11(ctx.Get(), guide_source, &block);
     };
+    // Legacy profile values cannot affect guide capture or late color delivery.
+    nx::present_guides = id % 3u;
     if (guided) capture_guides();
     const auto before_calls = total_calls;
     const auto before_nr = nx::present_streams.contains(owner) ? nx::present_streams.at(owner).nr_presents : 0;
     if (frontend) {
-      nx::present_guides = guided ? nx::kPresentGuidesRequired : nx::kPresentGuidesNever;
       nx::BeginOrdinaryPresentAttempt(runtime->get_command_queue(), owner);
       nx::dx11_present_color_turns.push_back({.queue = runtime->get_command_queue(), .swapchain = owner});
     } else {
-      nx::present_guides = nx::kPresentGuidesOptional;
       nx::OnPresent(runtime->get_command_queue(), owner, nullptr, nullptr, 0, nullptr);
     }
     auto* immediate = runtime->get_command_queue()->get_immediate_command_list();

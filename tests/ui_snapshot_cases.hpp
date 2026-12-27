@@ -1549,6 +1549,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const auto shows_temporal_text = [&](const std::string& phrase) {
       return std::ranges::any_of(rendered_text, [&](const auto& text) { return text.text == phrase; });
     };
+    const auto reveal_motion_controls = [&]() {
+      fit_settings_page();
+      const Item section = items.at(ImHashStr("scene_data", 0, settings->ID));
+      if (!(section.status & ImGuiItemStatusFlags_Opened)) {
+        click(section);
+        fit_settings_page();
+      }
+      check_scene_data(settings);
+      check(shows_temporal_text(ui::Tr("Motion source")) && shows_temporal_text(ui::Tr("Motion estimator")),
+            "Scene data shows the shared motion source and estimator");
+    };
     const auto setting_value_id = [](const ImGuiWindow* window, const runtime::Setting& setting) {
       return ImHashStr("##value", 0, ImHashStr(setting.key, 0, window->ID));
     };
@@ -3944,18 +3955,44 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(WritePrivateProfileStringA(runtime::kConfigSection, motion_source.key, nullptr, ".\\ReShade.ini")
                 && !runtime::ReadPresentRestoreRaw(motion_source.key),
             "the synthetic game starts with no source override");
-      fit_settings_page();
-      const auto source_fold = ImHashStr("scene_motion_policy", 0, settings->ID);
-      if (!(items.at(source_fold).status & ImGuiItemStatusFlags_Opened)) {
-        click(items.at(source_fold));
-        fit_settings_page();
-      }
+      reveal_motion_controls();
       choose_setting(settings, motion_source, "Auto");
       check(!runtime::PreferEstimatedMotion() && runtime::ReadPresentRestoreRaw(motion_source.key) == "0",
             "clicking implicit Auto stores an explicit default");
       choose_setting(settings, motion_source, "Estimated only");
       check(runtime::PreferEstimatedMotion() && runtime::ReadPresentRestoreRaw(motion_source.key) == "1",
             "estimated motion is an independent opt-in");
+      const auto legacy = runtime::ReadPresentRestoreRaw("NRPresentGuides");
+      check(WritePrivateProfileStringA(runtime::kConfigSection, "NRPresentGuides", "2", ".\\ReShade.ini")
+                && runtime::ReadPresentRestoreRaw("NRPresentGuides") == "2",
+            "seed an existing game with an explicit legacy value");
+      const auto legacy_writes = legacy_guide_writes.load();
+      const auto route = runtime::ReadFgRouteRaw();
+      const auto quality = profile::Snapshot();
+      const auto pipeline = ImHashStr("pipeline_preset", 0, settings->ID);
+      const auto action = [&](const char* name) {
+        return items.at(ImHashStr(name, 0, ImHashStr("pipeline", 0, settings->ID)));
+      };
+      const bool folded = !(items.at(pipeline).status & ImGuiItemStatusFlags_Opened);
+      if (folded) {
+        click(items.at(pipeline));
+        fit_settings_page();
+      }
+      click(action("###restore_sources"));
+      check(runtime::TemporalGuideEstimationEnabled() && !runtime::PreferEstimatedMotion()
+                && runtime::ReadPresentRestoreRaw(motion_source.key) == "0"
+                && runtime::ReadPresentRestoreRaw("NRPresentGuides") == "2" && legacy_guide_writes.load() == legacy_writes
+                && profile::Snapshot() == quality && runtime::ReadFgRouteRaw() == route,
+            "Restore automatic sources preserves legacy guide data, NR positions and the FG route");
+      click(action("###undo_pipeline"));
+      check(runtime::PreferEstimatedMotion() && runtime::ReadPresentRestoreRaw(motion_source.key) == "1"
+                && runtime::ReadPresentRestoreRaw("NRPresentGuides") == "2" && legacy_guide_writes.load() == legacy_writes,
+            "Undo restores motion selection without rewriting legacy guide data");
+      manager::notice.clear();
+      if (folded) click(items.at(pipeline));
+      check(WritePrivateProfileStringA(runtime::kConfigSection, "NRPresentGuides", legacy ? legacy->c_str() : nullptr,
+                                       ".\\ReShade.ini") != FALSE, "restore legacy data in the synthetic game");
+      fit_settings_page();
       choose_setting(settings, motion_source, "Auto");
       check(!runtime::PreferEstimatedMotion() && runtime::ReadPresentRestoreRaw(motion_source.key) == "0",
             "automatic motion can be restored from the advanced controls");
@@ -4075,7 +4112,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       using Fallback = temporal::AmdFlowFallback;
       using WriteStatus = temporal::AmdFlowWriteStatus;
       using Completion = temporal::AmdFlowCompletionState;
-      fit_settings_page();
+      reveal_motion_controls();
       choose_setting(settings, runtime::kSetAmdFlowRefinement, "High quality");
       io.AddMousePosEvent(-100.f, -100.f);
 
@@ -4357,6 +4394,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     if (resolution_confirmation) {
       const auto unchanged = profile::Snapshot();
       const auto epoch = runtime::profile_commit_epoch.load();
+      if (scenario.page == 0) open_resolution_choices();
       click(find(scenario.page == 0 ? "nr_resolution_quality" : "2"));
       settle();
       check(runtime::resolution_edit::pending && runtime::resolution_edit::confirmation_required,
@@ -4461,8 +4499,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       const auto original = profile::Snapshot();
       const char* target = (scenario.action == "a-stage-reentry" ? "2"
-          : scenario.action == "a-stage-return-render" ? "Render"
-          : scenario.action == "a-stage-direct" || scenario.action == "a-stage-return-upscaled" ? "Upscaled" : "Present");
+          : scenario.action == "a-stage-return-render" ? "Before SR"
+          : scenario.action == "a-stage-direct" || scenario.action == "a-stage-return-upscaled" ? "After SR" : "Present");
       const bool segmented = std::ranges::any_of(items, [&](const auto& entry) { return entry.second.label == ui::Tr(target); });
       if (!segmented) click(find("##stage_value"));
       check(!find(ui::Tr(target)).disabled, "stage preview must be reachable through the real control");
@@ -5301,6 +5339,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     capture(scenario.id.c_str(), diagnostic, false);
     Json regions = Json::object();
     if (scene_quality) {
+      check_scene_data(settings);
       const auto& pipeline = items.at(ImHashStr("pipeline_preset", 0, settings->ID)).rect;
       const auto& restore = items.at(ImHashStr("###restore_sources", 0, ImHashStr("pipeline", 0, settings->ID))).rect;
       const auto profiles = custom_slot_button(5).rect;

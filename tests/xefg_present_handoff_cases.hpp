@@ -75,7 +75,6 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
             && back.Get() != other_back.Get(), "handoff uses two distinct actual DXGI backbuffers");
   PresentRingFaceProbe route(&gpu, back.Get(), session.proxy.Get(), PresentRingFaceProbe::Mode::NATIVE_ROUTE);
   PresentRingFaceProbe other_route(&gpu, other_back.Get(), other_swapchain.Get(), PresentRingFaceProbe::Mode::NATIVE_ROUTE);
-  native::present_guides = native::kPresentGuidesOptional;
   native::present_pre_fg = 1;
   for (auto* output : {&route, &other_route}) {
     const auto buffer = static_cast<uintptr_t>(output->get_current_back_buffer().handle);
@@ -1630,10 +1629,10 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
                   && std::ranges::all_of(current.guides, [&](const auto& binding) { return binding.reset == reset; }),
               "mature two-pass XeFG keeps both models, resets only as expected, and delivers exact current RGBA");
       };
-      const auto verify_guides = [&](const LoadReceipt& use, bool real, bool interpreted_inverted, bool never = false) {
+      const auto verify_guides = [&](const LoadReceipt& use, bool real, bool interpreted_inverted) {
         Check(use.guides.size() == 2, "both model evaluations expose their actual consumed guides");
         for (const auto& binding : use.guides) {
-          const float expected_depth = (real ? .75f : (never ? 0.f : .5f));
+          const float expected_depth = real ? .75f : .5f;
           const std::array<uint16_t, 2> expected_motion{static_cast<uint16_t>(real ? 0x3c00u : 0u), 0};
           Check((binding.create_flags & guide_flags) == sdk_flags
                     && binding.depth_inverted == static_cast<int>(interpreted_inverted),
@@ -1641,7 +1640,7 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
           Check((binding.depth.Get() == depths[1].Get()) == real && (binding.motion.Get() == motions[1].Get()) == real
                     && uniform(binding.depth_bytes, expected_depth, size * size)
                     && uniform(binding.motion_bytes, expected_motion, size * size),
-                "WARP readback proves real guides, zero motion with a 0.5 plane, or two private zero fields");
+                "WARP readback proves real guides or zero motion and a 0.5 plane");
           std::cout << "XEFG_LOAD_BOUND_GUIDE " << nlohmann::json{
               {"real", real}, {"depth", expected_depth}, {"motion_bits", expected_motion},
               {"create_flags", binding.create_flags}, {"depth_inverted", binding.depth_inverted},
@@ -1683,16 +1682,16 @@ inline void Run(Gpu& gpu, const auto& submit, const auto& wait_fence, bool ordin
       const auto automatic = present_load("restore-auto-depth-on-same-neutral-pair", scene_b, -1, false, true);
       stable(automatic, scene_b, 1, 0);
       verify_guides(automatic, false, sdk_inverted);
-      native::present_guides = native::kPresentGuidesNever;
-      const auto disabled = present_load("never-with-current-sdk-fields", scene_a, 1, false, true);
-      Check(delivered(disabled, scene_a) && disabled.creates == 0 && load.context->last_handoff_write.has_guides,
-            "Never changes only NR bindings, retaining the SDK input and both XeFG model handles");
-      verify_guides(disabled, false, sdk_inverted, true);
-      native::present_guides = native::kPresentGuidesOptional;
-      const auto after_never = present_load("auto-plane-after-never", scene_b, -1, false, true);
-      Check(delivered(after_never, scene_b) && after_never.creates == 0,
-            "Auto reinstates its depth plane without rebuilding either pass");
-      verify_guides(after_never, false, sdk_inverted);
+      for (const auto legacy : {0u, 1u, 2u}) {
+        native::present_guides = legacy;
+        const auto current = present_load("legacy-with-current-sdk-fields", scene_a, 1, false, true);
+        stable(current, scene_a, legacy == 0 ? 1 : 0, 0);
+        Check(load.context->last_handoff_write.has_guides, "legacy values preserve the XeFG handoff");
+        verify_guides(current, true, sdk_inverted);
+      }
+      const auto fallback = present_load("missing-sdk-fields", scene_b, -1, false, true);
+      stable(fallback, scene_b, 1, 0);
+      verify_guides(fallback, false, sdk_inverted);
 
       if (!sdk_inverted) {
         const auto game_pixel = expected_pixels(scene_a, false);

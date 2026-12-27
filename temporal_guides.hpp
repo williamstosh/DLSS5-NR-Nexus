@@ -22,9 +22,6 @@ enum class Origin : uint8_t { UNKNOWN,
                               ESTIMATED };
 enum class ClockKind : uint8_t { OBSERVED,
                                  MEDIA_PTS };
-enum class Policy : uint8_t { ALLOW_ESTIMATED,
-                              REQUIRE_NATIVE,
-                              NEUTRAL_ONLY };
 enum class Content : uint8_t { APPLICATION,
                                MEDIA,
                                GENERATED,

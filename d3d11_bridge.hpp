@@ -1901,10 +1901,6 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         motion_origin = frame->discovered_motion ? SceneSource::DISCOVERED : SceneSource::RECONSTRUCTED;
         depth_origin = SceneSource::DISCOVERED;
       }
-      if (!scene_feed::SelectNr(CurrentNrGuidePolicy(), motion_origin, depth_origin).usable) {
-        decline(NrDeclineReason::kNgxMissingGuides, "NR requires current game motion for this SR evaluate");
-        return;
-      }
       if (missing_depth) {
         // Late-hook classification can adopt unknown handles. A motion-only
         // call must have an observed Create and the original device owner.
@@ -2291,7 +2287,6 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           set->color12, set->output12, set->motion12, set->depth12, set->exposure12};
       using temporal_backend::DepthPolicy;
       const bool estimation = TemporalGuideEstimationEnabled();
-      const bool estimate_nr = estimation && present != nullptr && present->guide_mode == kPresentGuidesOptional;
       const bool shared_policy_source = present != nullptr && present->temporal_source_generation != 0
           && present->temporal_source_sequence != 0;
       const std::optional<DepthPolicy> depth_policy = (shared_policy_source
@@ -2304,10 +2299,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       const bool discovered_depth = native_depth && present->scene_depth == SceneSource::DISCOVERED;
       const bool native_only = !estimation && shared_policy_source && present->temporal_fg_consumer
           && native_motion && native_depth && !discovered_motion && !discovered_depth && present->temporal_native_jitter_uv.has_value();
-      const bool needs_motion = estimate_nr && !native_motion && !reconstructed;
-      const bool needs_depth = !native_depth && (estimate_nr
-          || (estimation && present != nullptr && present->guide_mode == kPresentGuidesRequired && native_motion
-              && present->temporal_native_current));
+      const bool needs_motion = estimation && present != nullptr && !native_motion && !reconstructed;
+      const bool needs_depth = estimation && present != nullptr && !native_depth;
       const auto color_space = (present != nullptr && present->hdr_color_space == reshade::api::color_space::hdr10_pq
           ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
           : present != nullptr && present->hdr_color_space == reshade::api::color_space::scrgb

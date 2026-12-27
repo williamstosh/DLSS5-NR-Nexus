@@ -101,10 +101,7 @@ inline std::shared_ptr<Copy> Acquire(Role role, ID3D12Device* device, D3D12_RESO
 }
 
 inline bool NativeColorOnlyInput() {
-  const bool nr_guides = enabled.load(std::memory_order_relaxed)
-      && hook_point.load(std::memory_order_relaxed) == kHookPresent
-      && present_guides.load(std::memory_order_relaxed) != kPresentGuidesNever;
-  return UsesFrayxelGenerator(independent_fg_startup_engine.load(std::memory_order_acquire)) && !nr_guides;
+  return UsesFrayxelGenerator(independent_fg_startup_engine.load(std::memory_order_acquire)) && !NeedsPresentNrGroup();
 }
 
 inline Image Capture(Role role, ID3D12Resource* resource, D3D12_RESOURCE_STATES state,

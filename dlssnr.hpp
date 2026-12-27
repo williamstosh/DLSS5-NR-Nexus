@@ -477,7 +477,7 @@ struct NrFeatureSlot {
   bool spatial_model = false;
   bool jitter_bound = false;
   std::optional<DepthReadLayout> depth_read_layout;
-  scene_feed::NrInputs last_scene;
+  scene_feed::Inputs last_scene;
   uint8_t nr_hdr_mode = 0;  // hdr_mode the NR feature was created with
   uint32_t nr_create_flags = 0;  // effective flags sent when this handle was created
   uint32_t nr_preset = 0;  // Resolved creation request, not a runtime confirmation.
@@ -1365,7 +1365,7 @@ struct EvaluationContract {
   uint32_t diagnostic_model_ui = 0;
   std::optional<bool> synthetic_depth_inverted;
   bool spatial_motion_in_model_pixels = false;
-  scene_feed::NrInputs scene;
+  scene_feed::Inputs scene;
 
   uint32_t DepthWidth() const { return (depth_width != 0 ? depth_width : input_width); }
   uint32_t DepthHeight() const { return (depth_height != 0 ? depth_height : input_height); }
@@ -1477,8 +1477,7 @@ struct PresentTarget {
   uint64_t base_frame_epoch = 0;
   uint64_t diagnostic_source_generation = 0;
   NVSDK_NGX_Feature diagnostic_source_feature = NVSDK_NGX_Feature_Reserved_Unknown;
-  uint32_t guide_mode = 0;
-  bool ordinary_optional_guides = false;
+  bool ordinary_scene_guides = false;
   uint64_t temporal_source_generation = 0, temporal_source_sequence = 0;
   int64_t temporal_source_time_ns = 0;
   temporal_guides::Rect temporal_visible;
@@ -2389,9 +2388,7 @@ inline constexpr bool kPreSr = false;
 // NRHookPoint (rc11): 0 = Upscaled (after SR), 1 = Render (pre-SR),
 // 2 = Present (the Balanced default, present_path.hpp).
 inline constexpr uint32_t kHookPoint = profiles::kBalancedHookPoint;
-// The Present hook point's guides: 0 = Optional (the game's DLSS guides when
-// a capture matches the present, neutral ones otherwise), 1 = Required (no
-// capture, no NR), 2 = Never (neutral guides always).
+// The legacy key is retained only when round-tripping configuration data.
 inline constexpr uint32_t kPresentGuides = 0;
 inline constexpr uint32_t kIndependentDxgiBackend = static_cast<uint32_t>(ui::independent_fg_panel::Engine::NVIDIA_DLSS_MFG);
 inline constexpr uint32_t kMotionEstimator = 1u;  // NVIDIA Optical Flow
@@ -2708,10 +2705,7 @@ struct PreSrSelection {
   }
 };
 inline constexpr PreSrSelection nr_before_upscale{};
-// The Present hook point's settings (defaults:: explains each).
-inline constexpr uint32_t kPresentGuidesOptional = 0;
-inline constexpr uint32_t kPresentGuidesRequired = 1;
-inline constexpr uint32_t kPresentGuidesNever = 2;
+// Compatibility storage only. Scene Feed never reads this value.
 inline std::atomic_uint32_t present_guides = defaults::kPresentGuides;
 inline std::atomic_uint32_t independent_fg_enabled{0};
 inline std::atomic_uint32_t requested_fg_input{0};
@@ -2833,11 +2827,10 @@ inline std::atomic_bool standalone_xefg_present_pacing{defaults::kStandaloneXeFG
 inline std::atomic_bool standalone_xefg_dx11_copy_order{defaults::kStandaloneXeFGDx11CopyOrder};
 inline std::atomic_bool standalone_xefg_high_priority_display_queue{defaults::kStandaloneXeFGHighPriorityDisplayQueue};
 inline std::atomic_uint32_t standalone_xefg_high_multiplier_pacing{defaults::kStandaloneXeFGHighMultiplierPacing};
-inline constexpr std::array<std::string_view, 44> independent_temporal_parameters{
+inline constexpr std::array<std::string_view, 43> independent_temporal_parameters{
     "NRNativeDlaa", "NRMotionEstimator", "NRAmdAnalysisDetail", "NRAmdAnalysisSize",
     "NRAmdAnalysisWidth", "NRAmdAnalysisPercent", "NRAmdFlowRefinement", "NRNvofPreset", "NRNvofOutputGrid",
     "NRNvofAnalysisWidth", "NRNvofTemporalHints", "NRNvofAnalysisSize", "NRNvofSourcePercent",
-    "NRPresentGuides",
     "NRPresentFrames", "NRPresentFgSource", "NRIndependentXeFGFrames", "NRIndependentXeLLOutputFps",
     ui::independent_fg_panel::kOutputFpsKey,
     presets::XEFG_PRESENT_PACING_KEY, presets::XEFG_DX11_COPY_ORDER_KEY, presets::XEFG_DISPLAY_QUEUE_PRIORITY_KEY,
@@ -2853,7 +2846,7 @@ inline constexpr std::array<std::string_view, 44> independent_temporal_parameter
     ui::independent_fg_panel::kDlssMfgDynamicMaximumKey,
     ui::independent_fg_panel::kStreamlineLimiterKey, ui::independent_fg_panel::kStreamlineLimitFpsKey,
     ui::independent_fg_panel::kFrayxelHudProtectionKey};
-inline constexpr size_t kMotionPersistenceCount = 14;
+inline constexpr size_t kMotionPersistenceCount = 13;
 inline constexpr std::array independent_fg_config_keys{
     "NRIndependentFG", "NRIndependentFGBackend", "NRPresentBlockHudless", "EnableHooks",
     ui::independent_fg_panel::kVfgMultiplierKey, ui::independent_fg_panel::kVfgModelKey, fg::input::kKey,
@@ -3193,11 +3186,6 @@ inline std::atomic_bool present_hdr_pedestal_active = false;
 inline std::atomic<present_hdr_pedestal::Reason> present_hdr_pedestal_reason = present_hdr_pedestal::Reason::NOT_PRESENT;
 inline std::atomic_bool debug_bypass_host_look = false;
 inline std::atomic_uint32_t present_model_ui = 0;
-inline std::atomic_uint32_t debug_guide_mode = 0;
-inline temporal_guides::Policy CurrentNrGuidePolicy() {
-  return scene_feed::NrPolicy(diagnostics::GuideMode(debug_guide_mode.load(std::memory_order_relaxed),
-                                                    present_guides.load(std::memory_order_relaxed)));
-}
 // The Present hook point as the evaluate hooks and the reporting sites ask
 // for it: selected AND in a session it serves.  A Direct3D 11 session is
 // served on the native route only (present_path.hpp RunPresentPath, through
@@ -11607,7 +11595,6 @@ inline void SnapshotPresentRestoreConfiguration(PresentTarget* target) {
       .bypass_sdr_restore = debug_bypass_sdr_restore.load(),
       .bypass_host_look = debug_bypass_host_look.load(),
       .model_ui = present_model_ui.load(),
-      .guides = debug_guide_mode.load(),
       .capture_stages = screenshot::stage_planes_enabled.load(),
       .bypass_hdr_pedestal = debug_bypass_hdr_pedestal.load(),
       .hdr_capture_mode = (debug_hdr_capture_mode.load() == 1u
@@ -14190,7 +14177,7 @@ struct NrEvaluationDiagnostic {
   bool api_returned = false;
   bool reset_sent = false;
   uint32_t reset_reasons = 0;
-  scene_feed::NrInputs scene;
+  scene_feed::Inputs scene;
 };
 struct LocalResetDiagnostic {
   uint64_t sequence = 0;
@@ -14298,7 +14285,7 @@ inline void BindComparisonContext(const FeatureState& feature, const FeatureStat
   }
   auto& sample = segment.comparison;
   auto& identity = sample.identity;
-  segment.ordinary_present_reset_epoch = (present != nullptr && present->ordinary_optional_guides && present->adaptive_output
+  segment.ordinary_present_reset_epoch = (present != nullptr && present->ordinary_scene_guides && present->adaptive_output
       && present->domain == present_restore_scope::Domain::FINAL_PRESENT
       ? history_reset_epoch.load(std::memory_order_relaxed) : 0);
   identity.source_generation = (present != nullptr ? present->diagnostic_source_generation : feature.source_generation);
@@ -14398,7 +14385,7 @@ inline void ObserveNrEvaluation(stage_plan::Stage stage, const NVSDK_NGX_Handle*
     // A successful ordinary Optional guide reset restarts temporal history,
     // not the recording's execution proof. Actual failures still revoke it.
     if (stage == stage_plan::Stage::PRESENT) {
-      const bool guide_reset = present != nullptr && present->ordinary_optional_guides
+      const bool guide_reset = present != nullptr && present->ordinary_scene_guides
           && slot.model_reset_reasons == kResetSourceChange;
       if (!succeeded || !guide_reset) {
         auto invalid_through = gpu_timers::internal::next_sequence;
@@ -16512,9 +16499,8 @@ __declspec(noinline) inline void SetPresentCaptureMeta(
        << "\nswapchain_format=" << static_cast<uint32_t>(present.swapchain_format)
        << "\npresent_api=" << (present.d3d11_bridge ? "d3d11-bridge" : "d3d12")
        << "\nguide_serial=" << present.guide_serial
-       << "\nguide_source=" << (present.guide_serial != 0 ? "real" : "neutral")
-       << "\nguide_mode=" << present.guide_mode
-       << "\ndebug_guide_mode=" << present.diagnostic.guides
+       << "\nscene_motion=" << scene_feed::Name(present.scene_motion)
+       << "\nscene_depth=" << scene_feed::Name(present.scene_depth)
        << "\ndebug_model_ui=" << present.diagnostic.model_ui
        << "\nbypass_sdr_restore=" << present.diagnostic.bypass_sdr_restore
        << "\nhdr_pedestal_policy=" << static_cast<uint32_t>(present.hdr_pedestal.configuration.policy)
@@ -16690,8 +16676,8 @@ __declspec(noinline) inline void SetPresentCaptureMeta(
              << frame_divisor << '|' << static_cast<uint32_t>(present.hdr_feed) << '|'
              << present.hdr_pedestal.configuration.version << '|' << static_cast<uint32_t>(present.hdr_pedestal.configuration.policy) << '|'
              << present.hdr_pedestal.effective_mode << '|' << present.hdr_pedestal.effective_gate << '|'
-             << present.guide_mode << '|' << (present.guide_serial != 0) << '|'
-             << present.diagnostic.model_ui << '|' << present.diagnostic.guides << '|'
+             << scene_feed::Name(present.scene_motion) << '|' << scene_feed::Name(present.scene_depth) << '|'
+             << present.diagnostic.model_ui << '|'
              << present.diagnostic.bypass_host_look << '|' << requested_stack << '|' << executed << '|'
              << feature.create_flags << '|' << frame.create_flags << '|' << v6_pedestal_cap << '|' << v6_dark_gate
              << '|' << frame.motion_width << '|' << frame.motion_height << '|' << frame.motion_scale_x << '|' << frame.motion_scale_y
@@ -17072,20 +17058,20 @@ inline bool CanFillInlineDepth(ID3D12GraphicsCommandList* list, const NVSDK_NGX_
   return created.source_device12_identity.Get() == list_identity;
 }
 
-inline scene_feed::NrInputs InlineNrInputs(const BridgeAdaptiveSource* bridge, bool has_depth) {
+inline scene_feed::Inputs InlineNrInputs(const BridgeAdaptiveSource* bridge, bool has_depth) {
   using scene_feed::Source;
   const auto motion = bridge != nullptr ? bridge->scene_motion : Source::GAME;
   const auto depth = !has_depth ? Source::NONE : bridge != nullptr ? bridge->scene_depth : Source::GAME;
-  return scene_feed::SelectNr(CurrentNrGuidePolicy(), motion, depth, PreferEstimatedMotion());
+  return scene_feed::Select(scene_feed::Consumer::NR, motion, depth, PreferEstimatedMotion());
 }
 
-inline bool EnsureInlineGuides(ID3D12Device* device, FinalResources& resources, const scene_feed::NrInputs& inputs) {
+inline bool EnsureInlineGuides(ID3D12Device* device, FinalResources& resources, const scene_feed::Inputs& inputs) {
   if (!scene_feed::FixedNrGuidesDx12::Needed(inputs)) return true;
   if (!resources.inline_guides) resources.inline_guides = std::make_unique<scene_feed::FixedNrGuidesDx12>();
   return resources.inline_guides->Ensure(device, resources.width, resources.height, inputs);
 }
 
-inline void BindInlineGuides(const FinalResources& resources, const scene_feed::NrInputs& inputs,
+inline void BindInlineGuides(const FinalResources& resources, const scene_feed::Inputs& inputs,
                              EvaluationContract& frame, D3D12_RESOURCE_DESC& motion, D3D12_RESOURCE_DESC& depth,
                              MotionWindow& window) {
   using scene_feed::Source;
@@ -17101,7 +17087,7 @@ inline void BindInlineGuides(const FinalResources& resources, const scene_feed::
     frame.create_flags &= ~NVSDK_NGX_DLSS_Feature_Flags_MVJittered;
     frame.spatial_motion_in_model_pixels = true;
   }
-  if (inputs.depth == Source::NEUTRAL || inputs.depth == Source::PLANE) {
+  if (inputs.depth == Source::PLANE) {
     frame.depth = resources.inline_guides->depth.Get();
     depth = frame.depth->GetDesc();
     frame.depth_x = frame.depth_y = 0;
@@ -17697,7 +17683,7 @@ inline bool RecordInline(
 
   // Present carries already selected fields from the output owner.
   const auto inline_inputs = present == nullptr ? InlineNrInputs(bridge_source, depth != nullptr)
-                                                : scene_feed::NrInputs{true};
+                                                : scene_feed::Inputs{true};
   if (!inline_inputs.usable) {
     CountNrDecline(NrDeclineReason::kNgxMissingGuides);
     return false;
@@ -31414,7 +31400,7 @@ inline constexpr const char* kSkipReasonText[] = {
     nullptr,  // present_hook
     "Earlier presents or the game's DLSS work were still busy",
     nullptr,  // present_format
-    "No valid game motion vectors matched this frame (Depth and motion: Required)",
+    "Scene data was unavailable for this frame",
     nullptr,  // present_repeat
     "NR is moving to another device and waits for its GPU work",
     "The game switches between two views of its device",
@@ -31763,8 +31749,7 @@ inline void UpdateDlssUserHint(int64_t now_ns) {
   // state is about to be claimed.  EnableHooks=0 returns before anything
   // runs, so safe mode's zero-loader-call contract is untouched.
   static std::atomic<int64_t> last_poll_ns{0};
-  // At the Present hook point NR does not need DLSS (NRPresentGuides), so
-  // "turn DLSS on" is not the fix for anything.
+  // A Present consumer does not require a game DLSS entry point.
   if (!enabled.load(std::memory_order_relaxed)
       || PresentHookServes()
       || vulkan_present_seen.load(std::memory_order_relaxed)
@@ -33926,8 +33911,7 @@ inline void EmitTelemetry(int64_t now_ns, bool force = false,
              << " sdr_black_restore=" << sdr_black_restore.load()
              << " feed=" << feed_mode.load() << " governor=" << norm_governor.load();
     if (hook_point.load() == kHookPresent) {
-      settings << " present_guides=" << present_guides.load()
-               << " present_encoding=" << present_encoding.load()
+      settings << " present_encoding=" << present_encoding.load()
                << " present_white=" << present_white_nits.load()
                << " present_white_source=" << present_white_source.load()
                << " present_ui_correction=" << present_ui_correction.load()
@@ -35011,9 +34995,8 @@ inline void OnPresent(
     GuardHook([&] { RunHostPresentColor(queue, swapchain, fg_fallback); });
   }
   // And the present ends here: its own NR work (an NR feature create runs
-  // 250-600 ms) is not a gap in presents.  Stamped at entry only, the first
-  // NRPresentGuides=Required run tripped the 250 ms starvation fallback on
-  // the present that created the feature, then kept switching hook points.
+  // 250-600 ms) is not a gap in presents. Counting creation time here
+  // would trigger the 250 ms starvation fallback on the first Present.
   if (PresentHookServes()) {
     last_present_steady_ns.store(SteadyNowNs(), std::memory_order_relaxed);
   }
@@ -35992,12 +35975,9 @@ inline constexpr Setting kSetUiCorrection{
 // the older on/off key, is read once for migration (LoadConfiguration).
 inline constexpr Setting kSetHookPoint{
     "NRHookPoint", &hook_point, defaults::kHookPoint, SettingEffect::kRecreate};
-// The Present hook point's own settings (present_path.hpp).  The guides, the
-// encoding, the white level and the UI correction change what the model
-// sees, so they restart its history; which presents run it does not.
+// Only the preset reader and writer retain this retired field.
 inline constexpr Setting kSetPresentGuides{
-    "NRPresentGuides", &present_guides, defaults::kPresentGuides,
-    SettingEffect::kHistory};
+    "NRPresentGuides", &present_guides, defaults::kPresentGuides, SettingEffect::kNone};
 inline constexpr Setting kSetIndependentFg{
     "NRIndependentFG", &independent_fg_enabled, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetFgInput{
@@ -36421,8 +36401,6 @@ inline constexpr Setting kSetDebugLook{
     "NRDebugBypassHostLook", &debug_bypass_host_look, false, SettingEffect::kHostHistory};
 inline constexpr Setting kSetPresentModelUi{
     "NRPresentModelUI", &present_model_ui, 0u, SettingEffect::kHistory};
-inline constexpr Setting kSetDebugGuides{
-    "NRDebugGuideMode", &debug_guide_mode, 0u, SettingEffect::kHistory};
 inline constexpr Setting kSetDebugPlanes{
     "NRDebugCapturePlanes", &screenshot::stage_planes_enabled, false, SettingEffect::kNone};
 inline constexpr Setting kSetCostMeter{
@@ -36819,7 +36797,7 @@ inline constexpr const Setting* kHotkeySettings[] = {
 inline constexpr const Setting* kMonitorSettings[] = {&kSetMonitorKeepVisible};
 inline constexpr const Setting* kDiagnosticsSettings[] = {&kSetGpuTimers, &kSetCostMeter,
     &kSetEditTrace, &kSetDebugRestore, &kSetDebugLook, &kSetPresentModelUi,
-    &kSetDebugGuides, &kSetDebugPlanes};
+    &kSetDebugPlanes};
 inline constexpr const Setting* kFixesSettings[] = {
     &kSetCodecMode,       &kSetProxyAnchor,      &kSetSourceEncoding,
     &kSetLinearUnitNits,  &kSetSourcePrimaries,  &kSetPqCalibration,
@@ -37284,8 +37262,8 @@ inline void PersistConfig(bool persist_present_restore = true) {
       // FG groups persist at their edit boundary. Materializing defaults here
       // would turn an unselected route or a missing limiter into an explicit choice.
       if (fg_route_config::Groups(setting->key)) continue;
-      if ((setting == &kSetSceneMotionPolicy || setting == &kSetPresentGuides)
-          && !setting->Modified() && !ReadPresentRestoreRaw(setting->key)) continue;
+      if (setting == &kSetPresentGuides) continue;
+      if (setting == &kSetSceneMotionPolicy && !setting->Modified() && !ReadPresentRestoreRaw(setting->key)) continue;
       // An unavailable default is not an explicit Clear. Do not turn a missing FG binding into a stored zero.
       if (setting == &kSetFgToggleKey && fg_toggle_hotkey.load() == 0 && !ReadPresentRestoreRaw(setting->key)) continue;
       setting->Persist();
@@ -37472,7 +37450,7 @@ inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
   }
   // Selecting a displayed fallback is an explicit source preference, even on a fresh install.
   const bool changed = clicked >= 0 && (clicked != index
-      || ((&setting == &kSetPresentGuides || &setting == &kSetSceneMotionPolicy || &setting == &kSetFgInput)
+      || ((&setting == &kSetSceneMotionPolicy || &setting == &kSetFgInput)
           && !ReadPresentRestoreRaw(setting.key)));
   if (changed) index = clicked;
   if (&setting == &kSetHookPoint && index >= 0 && index < count && disabled[index]
@@ -38597,7 +38575,9 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text) {
     if (Dx11NativeRoute() && D3D11OnlySession()) {
       ToggleSetting(text, kSetSceneTaa, "Replace game TAA (experimental)",
           "Use DLAA or DLSS SR in a verified game pass. Turn off DLAA (Estimated Motion). Other passes keep the game's TAA.", true);
-      if (scene_taa_enabled.load() && (!status.active || status.source != sr::Source::TEMPORAL)) {
+      if (scene_taa_enabled.load() && PreferEstimatedMotion()) {
+        ImGui::TextWrapped("%s", text.Tr("Set Motion source to Auto to replace game TAA."));
+      } else if (scene_taa_enabled.load() && (!status.active || status.source != sr::Source::TEMPORAL)) {
         ImGui::TextWrapped("%s", text.Tr("Waiting for evidence"));
       }
     }
@@ -38975,12 +38955,9 @@ inline void DrawTemporalGuideEstimationToggle(const ui::PanelText& text) {
 }
 
 inline void DrawGuideEstimationSettings(const ui::PanelText& text, reshade::api::effect_runtime* runtime) {
-  if (!text.modern || ui::TreeNode("scene_motion_policy", ui::Tr("Motion source"),
-                                   ImGuiTreeNodeFlags_CollapsingHeader, kSetSceneMotionPolicy.Modified())) {
-    constexpr const char* motion_sources[] = {"Auto", "Estimated only"};
-    ChoiceSetting(text, kSetSceneMotionPolicy, "Motion source", motion_sources,
-        "Use estimated motion even when game motion is available. Keep usable game depth.");
-  }
+  constexpr const char* motion_sources[] = {"Auto", "Estimated only"};
+  ChoiceSetting(text, kSetSceneMotionPolicy, "Motion source", motion_sources,
+      "Use estimated motion even when game motion is available. Keep usable game depth.");
   constexpr const char* kFgToggleValues[] = {"Off", "On"};
   ChoiceSetting(text, kSetNativeDlaa, "DLAA (Estimated Motion)", kFgToggleValues,
       "Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.");
@@ -39078,21 +39055,27 @@ inline void DrawGuideEstimationSettings(const ui::PanelText& text, reshade::api:
   DrawTemporalParameterSaveStatus(std::span(independent_fg_saved.parameters).first<kMotionPersistenceCount>());
 }
 
-inline void DrawPresentControls(const ui::PanelText& text, reshade::api::effect_runtime* runtime) {
+inline void DrawSceneDataSettings(const ui::PanelText& text, reshade::api::effect_runtime* runtime) {
+  const bool modified = kSetSceneMotionPolicy.Modified() || kSetTemporalGuideEstimation.Modified()
+      || kSetMotionEstimator.Modified();
+  if (text.modern) {
+    if (ui_open_motion_settings) ImGui::SetNextItemOpen(true);
+    if (!ui::TreeNode("scene_data", ui::Tr("Scene data"), ImGuiTreeNodeFlags_CollapsingHeader, modified)) return;
+  }
+  ImGui::TextWrapped("%s", text.Tr(ui::text::kSceneDataTip));
   DrawTemporalGuideEstimationToggle(text);
   if (TemporalGuideEstimationEnabled()) DrawGuideEstimationSettings(text, runtime);
-  if (hook_point.load() == kHookPresent) {
+  else ui_open_motion_settings = false;
+}
+
+inline void DrawPresentControls(const ui::PanelText& text) {
+  if (RequestedStagePlan().At(stage_plan::Stage::PRESENT).count != 0) {
     if (text.modern) {
       if (ui_open_present_settings) {
         ImGui::SetScrollHereY(0.f);
         ui_open_present_settings = false;
       }
     }
-    constexpr const char* kPresentGuideModes[] = {"Optional", "Required", "Never"};
-    ChoiceSetting(
-        text, kSetPresentGuides, text.Pick("Present Guides", "Depth and motion"),
-        kPresentGuideModes,
-        ui::text::kGuideTip, ui::text::kGuideTips);
     ToggleSetting(
         text, kSetPresentUiCorrection,
         text.Pick("Present UI Correction", "Keep the HUD"),
@@ -40570,8 +40553,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   }
 }
 
-inline void DrawSectionHookPoint(const ui::PanelText& text, reshade::api::effect_runtime* runtime,
-                                 bool present_details = true) {
+inline void DrawSectionHookPoint(const ui::PanelText& text, bool present_details = true) {
   // NR insertion point.  Upscaled: NR runs on the game's finished
   // DLSS output at display resolution - correct whenever the game feeds DLSS
   // a display-res color.  Render (pre-SR): NR runs on the game's DLSS INPUT
@@ -40588,27 +40570,22 @@ inline void DrawSectionHookPoint(const ui::PanelText& text, reshade::api::effect
   constexpr uint32_t kHookValues[] = {1, 0, 2};
   ChoiceSetting(
       text, kSetHookPoint, text.hook_point, kHookPoints,
-      "Where Neural Rendering runs.  Upscaled: on the game's DLSS output."
-      "  Render: on the game's image before DLSS upscales it, against the"
-      " game's own depth and motion (Ray Reconstruction keeps Upscaled: its"
-      " input is still noisy).  Present: on the finished frame the game"
-      " presents, after its own post-processing and HUD.",
+      "Choose when NR runs. Each pass keeps the same scene data settings.",
       ui::text::kHookTips, kHookValues);
 
   const auto plan = RequestedStagePlan();
-  if (bridge::IsCarrierProcess() && (hook_point.load() != kHookPresent || plan.mixed
-          || present_guides.load() == kPresentGuidesRequired)) {
-    ImGui::TextWrapped("%s", text.Tr("Bridge receives the final image. Choose Present for NR and Optional for depth and motion."));
+  if (bridge::IsCarrierProcess() && (hook_point.load() != kHookPresent || plan.mixed)) {
+    ImGui::TextWrapped("%s", text.Tr("Bridge receives the final image. Choose Present for NR."));
   }
   if (!plan.valid || plan.requested[0] != plan.effective[0]) {
     ImGui::TextWrapped("%s: %s", text.Tr(ui::text::kRequestedStage),
-                       text.Tr(stage_plan::Name(plan.requested[0])));
+                       ui::StageDisplayName(plan.requested[0]));
     ImGui::TextWrapped("%s: %s", text.Tr(ui::text::kEffectiveStage),
-                       text.Tr(plan.valid ? stage_plan::Name(plan.effective[0]) : ui::text::kStageBlocked));
+                       plan.valid ? ui::StageDisplayName(plan.effective[0]) : text.Tr(ui::text::kStageBlocked));
     ImGui::TextWrapped("%s", text.Tr(stage_plan::ReasonText(plan.reason)));
   }
   if (present_details) {
-    DrawPresentControls(text, runtime);
+    DrawPresentControls(text);
   }
 }
 
@@ -41153,7 +41130,7 @@ inline void DrawSectionStackingResolution(const ui::PanelText& text) {
               ui::Tr(pass != 0 && pass_follow[pass - 1].load() ? ui::text::kStyleFollows : ui::text::kStyleIndependent),
               ui::Tr(pass != 0 && pass_look_result[pass - 1].follow.load() ? ui::text::kResultFollows : ui::text::kResultIndependent),
               ui::Tr(ui::text::kModelNote), ui::Tr(ui::text::kChainMarkTip),
-              ui::Tr(ui::text::kEffectiveStage), ui::Tr(stage_plan.valid ? stage_plan::Name(stage_plan.effective[pass]) : ui::text::kStageBlocked));
+              ui::Tr(ui::text::kEffectiveStage), stage_plan.valid ? ui::StageDisplayName(stage_plan.effective[pass]) : ui::Tr(ui::text::kStageBlocked));
           const ImVec2 begin = ImGui::GetItemRectMin();
           const ImVec2 end = ImGui::GetItemRectMax();
           const float arrow = font * 0.18f;
@@ -41193,7 +41170,7 @@ inline void DrawSectionStackingResolution(const ui::PanelText& text) {
                               : model_request == 2 ? "B (Small FP8)" : "Custom");
     char caption[512];
     std::snprintf(caption, sizeof(caption), text.Tr(ui::text::kEditingPass), pass + 1,
-                  text.Tr(title_plan.valid ? stage_plan::Name(title_plan.effective[pass]) : ui::text::kStageBlocked),
+                  title_plan.valid ? ui::StageDisplayName(title_plan.effective[pass]) : text.Tr(ui::text::kStageBlocked),
                   text.Tr(model_name));
     if (text.modern) {
       std::snprintf(caption, sizeof(caption), text.Tr("Editing Pass %u"), pass + 1);
@@ -41234,7 +41211,7 @@ inline void DrawSectionStackingResolution(const ui::PanelText& text) {
     const auto editor_plan = RequestedStagePlan();
     if (!editor_plan.valid || editor_plan.requested[pass] != editor_plan.effective[pass]) {
       ImGui::TextWrapped("%s: %s", text.Tr(ui::text::kRequestedStage),
-                         text.Tr(stage_plan::Name(editor_plan.requested[pass])));
+                         ui::StageDisplayName(editor_plan.requested[pass]));
       ImGui::TextWrapped("%s", text.Tr(stage_plan::ReasonText(editor_plan.reason)));
     }
     if (pass == 0) {
@@ -41726,7 +41703,7 @@ inline void DrawObservedNrPasses() {
   ImGui::TextWrapped("%s", ui::Tr("Model names are resolved creation requests. The runtime's internal network cannot be read back."));
   for (size_t stage = 0; stage < samples.size(); ++stage) {
     const auto& timing = samples[stage];
-    const char* name = stage_plan::Name(static_cast<stage_plan::Stage>(stage));
+    const char* name = ui::StageDisplayName(static_cast<stage_plan::Stage>(stage));
     ImGui::PushID(static_cast<int>(stage));
     ui::SubCaption(name);
     if (!enabled.load()) {
@@ -41867,9 +41844,6 @@ inline void DrawSectionDiagnosticsRaw() {
     constexpr const char* model_ui_modes[] = {"Inherit", "Force off", "Force on"};
     ChoiceSetting(text, kSetPresentModelUi, "Present model UI", model_ui_modes,
                   "Overrides the final model UI flag in every Present pass. Changes reset NR once.");
-    constexpr const char* guide_modes[] = {"Inherit", "Require real", "Neutral"};
-    ChoiceSetting(text, kSetDebugGuides, "Present diagnostic guides", guide_modes,
-                  "Real mode declines when matching guides are missing; it never silently uses neutral guides.");
     ToggleSetting(text, kSetDebugPlanes, "Capture stage planes",
                 "Each screenshot request saves one bounded same-frame sample, with raw float data and GPU proof.");
     if (ui::TreeNode("H0 HDR capture", "H0 HDR capture")) {
@@ -41949,7 +41923,7 @@ inline void DrawSectionDiagnosticsRaw() {
       ImGui::Text("%s %u | %s: %s | %s: %s", ui::Tr("Pass"), pass + 1,
                   ui::Tr(ui::text::kRequestedStage), ui::StageDisplayName(plan.requested[pass]),
                   ui::Tr(ui::text::kEffectiveStage),
-                  ui::Tr(plan.valid ? stage_plan::Name(plan.effective[pass]) : ui::text::kStageBlocked));
+                  plan.valid ? ui::StageDisplayName(plan.effective[pass]) : ui::Tr(ui::text::kStageBlocked));
     }
   } else if (PresentHookServes()) {
     ImGui::TextUnformatted(
@@ -42150,7 +42124,7 @@ inline void DrawSectionDiagnosticsRaw() {
     ImGui::TextWrapped("GPU samples: up to 4 matching samples, display refresh 0.5s. Each StageGroup is separate; these spans are not whole-frame latency or CPU wait.");
     for (size_t stage = 0; stage < stage_telemetry.size(); ++stage) {
       const auto& observed = stage_telemetry[stage];
-      const char* name = stage_plan::Name(static_cast<stage_plan::Stage>(stage));
+      const char* name = ui::StageDisplayName(static_cast<stage_plan::Stage>(stage));
       ImGui::TextWrapped("%s: groups=%llu evaluates=%llu rebuilds=%llu resets=%llu skipped=%llu",
                          name, static_cast<unsigned long long>(observed.groups),
                          static_cast<unsigned long long>(observed.evaluates),
@@ -42160,6 +42134,10 @@ inline void DrawSectionDiagnosticsRaw() {
       if (observed.groups == 0) {
         ImGui::TextUnformatted("  Pass range / size / model requests: not observed");
       } else {
+        const auto& accepted = observed.last_evaluate.scene;
+        if (accepted.usable) {
+          ImGui::Text("  Last NGX inputs: M=%s D=%s", scene_feed::Name(accepted.motion), scene_feed::Name(accepted.depth));
+        }
         ImGui::Text("  pass_begin=%u (zero-based) count=%u size=%ux%u",
                     observed.pass_begin, observed.pass_count, observed.width, observed.height);
         for (uint32_t pass = observed.pass_begin; pass < observed.pass_begin + observed.pass_count; ++pass) {
@@ -43647,14 +43625,11 @@ inline void DrawRuntimeStatus(const ui::StatusCard& card) {
     }
   }
   if (!ui_classic_layout.load() && !ui_welcomed.load()) {
-    const uint32_t guides = present_guides.load(std::memory_order_relaxed);
     ImGui::PushID("welcome");
     if (ui::DrawStatusCard({.tone = ui::CardTone::kIdle,
                             .glyph = ui::CardGlyph::kInfo,
                             .title = ui::text::kWelcomeTitle,
-                            .body = PresentHookServes() && guides < std::size(ui::text::kWelcomeBodyPresent)
-                                        ? ui::text::kWelcomeBodyPresent[guides]
-                                        : ui::text::kWelcomeBody,
+                            .body = PresentHookServes() ? ui::text::kWelcomeBodyPresent : ui::text::kWelcomeBody,
                             .fix = {ui::text::kWelcomeSteps[0], ui::text::kWelcomeSteps[1], ui::text::kWelcomeSteps[2]},
                             .fix_count = std::size(ui::text::kWelcomeSteps),
                             .action = ui::CardAction::kDismiss})) {
@@ -43680,7 +43655,8 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
   preset_ui::DrawEntry();
   // The hook point above every section: which insertion point the sections
   // steer is the first thing this view answers.
-  DrawSectionHookPoint(text, runtime);
+  DrawSectionHookPoint(text);
+  DrawSceneDataSettings(text, runtime);
   DrawUnifiedDlssSr(text);
   DrawVideoSr(text, runtime);
   DrawHdrOutput(text);
@@ -43827,7 +43803,8 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
       DrawVideoSr(text, runtime);
       DrawHdrOutput(text);
       DrawFullscreenMode(text);
-      DrawSectionHookPoint(text, runtime);
+      DrawSectionHookPoint(text);
+      DrawSceneDataSettings(text, runtime);
       if (ui::SectionCaption("Appearance & result", ui::text::kResetLook,
                              AnyModified({kLookSettings, kLookResultSettings}), true)) {
         ResetSettings({kLookSettings, kLookResultSettings});
@@ -44746,7 +44723,6 @@ inline void LoadConfiguration() {
   bool saved_debug_hdr_pedestal = false;
   bool saved_debug_look = false;
   uint32_t saved_debug_ui = 0;
-  uint32_t saved_debug_guides = 0;
   bool saved_debug_planes = false;
   uint32_t saved_present_encoding = defaults::kPresentEncoding;
   float saved_present_white = defaults::kPresentWhiteNits;
@@ -44924,7 +44900,6 @@ inline void LoadConfiguration() {
   configuration::Get(nullptr, kConfigSection, "NRDebugBypassHdrPedestal", saved_debug_hdr_pedestal);
   configuration::Get(nullptr, kConfigSection, "NRDebugBypassHostLook", saved_debug_look);
   configuration::Get(nullptr, kConfigSection, "NRPresentModelUI", saved_debug_ui);
-  configuration::Get(nullptr, kConfigSection, "NRDebugGuideMode", saved_debug_guides);
   configuration::Get(nullptr, kConfigSection, "NRDebugCapturePlanes", saved_debug_planes);
   configuration::Get(
       nullptr, kConfigSection, "NRPresentEncoding", saved_present_encoding);
@@ -45938,7 +45913,6 @@ inline void LoadConfiguration() {
   debug_bypass_hdr_pedestal = saved_debug_hdr_pedestal;
   debug_bypass_host_look = saved_debug_look;
   present_model_ui = SanitizeEnumKey(saved_debug_ui, 0u, 0u, 2u, "NRPresentModelUI");
-  debug_guide_mode = SanitizeEnumKey(saved_debug_guides, 0u, 0u, 2u, "NRDebugGuideMode");
   screenshot::stage_planes_enabled = saved_debug_planes;
   present_encoding = SanitizeEnumKey(
       saved_present_encoding, defaults::kPresentEncoding, 0u, 3u, "NRPresentEncoding");

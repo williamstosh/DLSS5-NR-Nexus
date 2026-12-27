@@ -537,7 +537,7 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
     runtime::pass_resolution_mode[0] = 2;
     runtime::pass_resolution_scale[0] = 1.f;
     runtime::pass_stage[0] = 1;
-    for (const auto& [label, stored] : {std::pair{"Upscaled", 0u}, {"Render", 1u}}) {
+    for (const auto& [label, stored] : {std::pair{"After SR", 0u}, {"Before SR", 1u}}) {
       runtime::hook_point = runtime::kHookPresent;
       frame(); frame();
       check(!find(label).disabled, "adaptive Present permits a supported return to inline execution");
@@ -551,7 +551,7 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
   runtime::ui_menu_page = 0;
   runtime::ui_classic_layout = false;
   for (const bool minimum_reached : {false, true}) {
-    for (const auto& [label, stored] : {std::pair{"Upscaled", 0u}, {"Render", 1u}}) {
+    for (const auto& [label, stored] : {std::pair{"After SR", 0u}, {"Before SR", 1u}}) {
       runtime::hook_point = runtime::kHookPresent;
       namespace adaptive = renodx::addons::dlss5::adaptive_resolution;
       adaptive::Session session;
@@ -704,8 +704,8 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
     frame(); frame();
   };
   confirm_stage_size();
-  for (const auto& [label, stage] : {std::pair{"Upscaled", runtime::kHookUpscaled},
-           {"Render", runtime::kHookRender}, {"Upscaled", runtime::kHookUpscaled}, {"Present", runtime::kHookPresent}}) {
+  for (const auto& [label, stage] : {std::pair{"After SR", runtime::kHookUpscaled},
+           {"Before SR", runtime::kHookRender}, {"After SR", runtime::kHookUpscaled}, {"Present", runtime::kHookPresent}}) {
     check(!find(label).disabled, "continuous adaptive Stage changes remain interactive on the complete Quality page");
     click(find(label));
     if (runtime::stage_edit::pending) click(find("confirm_stage_change"));

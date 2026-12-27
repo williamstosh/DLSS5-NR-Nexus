@@ -100,7 +100,7 @@ inline std::optional<Choice> Recommend(const Evidence& evidence, Goal goal) {
 }
 
 inline presets::Json AutomaticSources() {
-  return {{"NRSceneMotionPolicy", 0u}, {"NRTemporalGuideEstimation", true}, {"NRPresentGuides", 0u}};
+  return {{"NRSceneMotionPolicy", 0u}, {"NRTemporalGuideEstimation", true}};
 }
 
 // Resolve only on an explicit action. Full documents are sparse: absent keys retain their existing value.

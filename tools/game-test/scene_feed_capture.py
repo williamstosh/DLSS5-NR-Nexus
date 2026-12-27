@@ -15,7 +15,7 @@ from vfg_capture import clock
 
 CAPTURE_DRIVE = 'D:'
 TOGGLE_KEYS = {'taa': 'NRSceneTAA', 'motion': 'NRSceneMotionPolicy'}
-SCENE_SETTINGS = ('NRSceneTAA', 'NRSceneMotionPolicy', 'NRPresentGuides', 'NRTemporalGuideEstimation',
+SCENE_SETTINGS = ('NRSceneTAA', 'NRSceneMotionPolicy', 'NRTemporalGuideEstimation',
                   'NRMotionEstimator', 'NRNativeDlaa', 'NRIndependentFG', 'NRUnifiedDLSSSR',
                   'NRFrameGenerationInput', 'NRIndependentFGBackend', 'NRDLSSMFGModel')
 

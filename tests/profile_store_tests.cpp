@@ -449,6 +449,10 @@ int wmain(int argc, wchar_t** argv) {
         slot.overrides["NRPresentGuides"] = 0u;
         Check(profiles::Resolve(index, slot, updated_defaults, Validate).at("NRPresentGuides") == 0u,
               "Explicit legacy override takes precedence over the derived snapshot");
+        profiles::ResetPictureOverrides(slot);
+        Check(slot.overrides == Json{{"NRPresentGuides", 0u}}
+                  && profiles::Resolve(index, slot, updated_defaults, Validate).at("NRPresentGuides") == 0u,
+              "Restoring the official picture keeps the explicit legacy value for export");
       }
     }
     {
@@ -539,7 +543,7 @@ int wmain(int argc, wchar_t** argv) {
                 && !responsive.contains("NRUnifiedDLSSSR") && !responsive.contains("NRVideoSRMode"),
             "Low latency disables independent FG without changing its algorithm or requesting unsupported SR");
       const auto automatic = pipeline::AutomaticSources();
-      Check(automatic.size() == 3 && automatic.at("NRPresentGuides") == 0u && automatic.at("NRSceneMotionPolicy") == 0u
+      Check(automatic.size() == 2 && !automatic.contains("NRPresentGuides") && automatic.at("NRSceneMotionPolicy") == 0u
                 && automatic.at("NRTemporalGuideEstimation") == true, "Restore sources leaves other pipeline settings untouched");
     }
     updated_defaults["NRIntensity"] = 0.6;

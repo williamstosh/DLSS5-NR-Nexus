@@ -199,7 +199,6 @@ inline int Run(const char* project_id_path, const char* variant) {
     native::hooks_enabled = true;
     native::hook_point = native::kHookPresent;
     native::present_pre_fg = 1;
-    native::present_guides = native::kPresentGuidesOptional;
     native::stack_passes = passes;
     native::nr_resolution_scale = 1.f;
     native::nr_follow_input_res = false;
@@ -405,7 +404,6 @@ inline int Run(const char* project_id_path, const char* variant) {
     const void* ordinary_key = &ordinary_output_key;
     if (core_first || !cold_epoch) {
       route.emplace(&gpu, color.Get(), session.proxy.Get(), PresentRingFaceProbe::Mode::NATIVE_ROUTE);
-      native::present_guides = native::kPresentGuidesOptional;
       native::present_pre_fg = 1;
       ordinary_key = &*route;
       native::ConfigureOrdinaryPresentOwner();
@@ -441,7 +439,6 @@ inline int Run(const char* project_id_path, const char* variant) {
     target.domain = renodx::addons::dlss5::present_restore_scope::Domain::FINAL_PRESENT;
     target.swapchain_identity = ordinary_owner;
     target.swapchain_format = color->GetDesc().Format;
-    target.guide_mode = native::kPresentGuidesOptional;
     native::PresentGuideSet ordinary_guides;
     target.diagnostic.bypass_host_look = true;
     target.pass_transfer_strength.fill(1.f);
@@ -547,7 +544,7 @@ inline int Run(const char* project_id_path, const char* variant) {
       } else {
         const xefg::abi::Constants constants{.motion_scale_x = 8.f, .motion_scale_y = -8.f, .frame_time_ms = 16.5f};
         Check(Hooks::Constants(session.handle, frame_id, &constants) == sdk_status,
-            "Optional missing guides retain this application's current constants");
+            "Missing guides retain this application's current constants");
       }
       if (hold != nullptr && !keep_seed) {
         Check(SUCCEEDED(queue->Wait(hold, 1)), "hold the outgoing exact XeFG submission at the GPU");
@@ -1007,7 +1004,7 @@ inline int Run(const char* project_id_path, const char* variant) {
         Check(!session.context->fresh_id && adapter::ProxyHooks<0>::Present1(session.proxy.Get(), 0, 0, &full_present) == S_OK
                   && real_creates == passes && exact_create_lists == passes && consumer_reads == 2
                   && native_runtime_evaluations.empty() && expect_unedited(49) && stream_contract(),
-              "the current ReShade output starts real Optional-guide preparation without a Present ID or tags");
+              "the current ReShade output starts automatic guide preparation without a Present ID or tags");
         check_status(fg::Result::PREPARED, "fg_preparing", ui::CardId::kFgPreparing, ui::CardTone::kIdle);
         const auto& prepared = native::features.at(ordinary.Handle());
         const std::array models{prepared.slots[0].handle, prepared.slots[1].handle};
@@ -1021,7 +1018,7 @@ inline int Run(const char* project_id_path, const char* variant) {
                   && std::ranges::all_of(std::span{prepared.slots}.first(passes), [&](const auto& model) {
                        return model.nr_create_flags == expected_flags;
                      }),
-              "the first wrapped-face preparation uses the verified layout or the normal Optional fallback");
+              "the first wrapped-face preparation uses the verified layout or the automatic fallback");
         Check(run_xefg(51, false) && edited(51) > 0 && real_creates == passes && native_runtime_evaluations.size() == passes
                   && native_runtime_evaluations[0].model == models[0] && native_runtime_evaluations[1].model == models[1],
               "the first usable pair delivers its current color on the original SDK first read");
@@ -1311,7 +1308,7 @@ inline int Run(const char* project_id_path, const char* variant) {
                 && ordinary.warm_neutral_guides.motion->GetDesc().Width == guide_width
                 && ordinary.warm_neutral_guides.depth->GetDesc().Height == guide_height
                 && ordinary.warm_neutral_guides.inverted,
-            "Optional neutral resources preserve the actual low-resolution model contract");
+            "Private fallback resources preserve the actual low-resolution model contract");
       const auto before_on = native_runtime_evaluations.size();
       const auto off_pixels = consumed;
       Check(Hooks::Enable(session.handle, 1) == 0 && run_xefg(149, false)
@@ -1363,7 +1360,7 @@ inline int Run(const char* project_id_path, const char* variant) {
         for (const auto seed : std::array<uint8_t, 3>{161, 163, 167}) {
           const auto before = native_runtime_evaluations.size();
           Check(run_xefg(seed, false) && edited(seed) > 0 && with_same_models(before),
-                "fixed Optional neutral warmup delivers the original two models on each frame");
+                "fixed guide warmup delivers the original two models on each frame");
         }
       };
       namespace rate = renodx::addons::dlss5::output_framerate;

@@ -3032,7 +3032,7 @@ struct PresentGuideEvidence {
   reshade::api::resource_view visibility{};
   uint32_t width = 0, height = 0;
   Depth depth = Depth::UNAVAILABLE;
-  scene_feed::NrInputs inputs;
+  scene_feed::Inputs inputs;
   ControlMaskDepthFrame depth_frame;
   ControlMaskDepthFrame accepted_depth_frame;
   temporal_guides::Frame look_source;
@@ -3066,7 +3066,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                                  const NVSDK_NGX_Parameter* parameters,
                                  capability::Input input,
                                  reshade::api::command_list* immediate = nullptr,
-                                 PresentGuideEvidence present_guides = {},
+                                 PresentGuideEvidence present_evidence = {},
                                  bool* evaluated_model = nullptr,
                                  NrGroupReceipt* group_receipt = nullptr,
                                  uint64_t expected_configuration = 0,
@@ -3144,11 +3144,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
                : nullptr;
   };
   const NVSDK_NGX_Resource_VK* const output = render != nullptr ? &render->output : resource_vk(NVSDK_NGX_Parameter_Output);
-  const auto guide_policy = CurrentNrGuidePolicy();
-  const bool read_guides = input.vulkan_present_route || guide_policy != temporal_guides::Policy::NEUTRAL_ONLY;
-  auto* const depth = (read_guides ? resource_vk(NVSDK_NGX_Parameter_Depth) : nullptr);
-  auto* const motion = (read_guides ? resource_vk(NVSDK_NGX_Parameter_MotionVectors) : nullptr);
-  if (input.vulkan_present_route && (!depth || !motion)) return NrDeclineReason::kNgxMissingGuides;
+  auto* const depth = resource_vk(NVSDK_NGX_Parameter_Depth);
+  auto* const motion = resource_vk(NVSDK_NGX_Parameter_MotionVectors);
+  if (input.vulkan_present_route && (!depth || !motion || !present_evidence.inputs.usable)) {
+    return NrDeclineReason::kNgxMissingGuides;
+  }
   if (output == nullptr || !output->ReadWrite) return NrDeclineReason::kNgxOutputGeometry;
   const NVSDK_NGX_ImageViewInfo_VK& out = output->Resource.ImageViewInfo;
   const resource output_image = {reinterpret_cast<uint64_t>(out.Image)};
@@ -3241,11 +3241,11 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     if (pass_grids[pass].width == 0 || pass_grids[pass].height == 0) return NrDeclineReason::kStageResolutionBackend;
   }
   const auto visibility = (input.vulkan_present_route && output_x == 0 && output_y == 0
-      && width == present_guides.width && height == present_guides.height ? present_guides.visibility : resource_view{});
+      && width == present_evidence.width && height == present_evidence.height ? present_evidence.visibility : resource_view{});
 
   // Share D3D12's content inference: 10-bit UNORM is PQ only when the
   // game's create contract says HDR; SDR 10-bit surfaces stay SDR.
-  if (present_guides.color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+  if (present_evidence.color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
     hdr_mode = 2u;
   } else if ((feature.create_flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0) {
     hdr_mode = output_desc.texture.format == format::r10g10b10a2_unorm
@@ -3332,7 +3332,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   // Inline groups only see the game's current Evaluate. A later WSI
   // observation or estimated field cannot establish a reader here.
   using scene_feed::Source;
-  auto selected = present_guides.inputs;
+  auto selected = present_evidence.inputs;
   if (!input.vulkan_present_route) {
     const bool game_motion = motion_format && current_view(motion_info) && finite_scale && (!jittered || jitter)
         && motion_width && motion_height && !motion_window.outside;
@@ -3340,14 +3340,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         && current_view(depth_info)
         && depth_info.Image != motion_info.Image && render_width && render_height
         && SubrectFits(depth_base_x, depth_base_y, render_width, render_height, depth_info.Width, depth_info.Height);
-    selected = scene_feed::SelectNr(guide_policy, game_motion ? Source::GAME : Source::NONE,
+    selected = scene_feed::Select(scene_feed::Consumer::NR, game_motion ? Source::GAME : Source::NONE,
         game_depth ? Source::GAME : Source::NONE, PreferEstimatedMotion());
-  }
-  if (!selected.usable) {
-    for (auto& slot : feature.slots) {
-      slot.pending_reset = true;
-    }
-    return NrDeclineReason::kNgxMissingGuides;
   }
   if (const NrDeclineReason decline = EnsureRuntime(
           game_device.load(std::memory_order_relaxed), input.vulkan_present_route);
@@ -3477,7 +3471,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   };
   const uint32_t model_flags = (spatial || fallback_motion ? feature.create_flags
       & ~(NVSDK_NGX_DLSS_Feature_Flags_MVJittered | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) : feature.create_flags);
-  const auto current_units = FrameSourceUnits(static_cast<uint8_t>(hdr_mode), present_guides.color_space);
+  const auto current_units = FrameSourceUnits(static_cast<uint8_t>(hdr_mode), present_evidence.color_space);
   auto workset = std::find_if(feature.worksets.begin(), feature.worksets.end(),
                               [&](const Workset& w) {
                                 return w.output == out.Image && w.width == width
@@ -3904,7 +3898,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   bool record_spatial_monitor = false;
   if (monitor_requested.load(std::memory_order_relaxed) && input.vulkan_present_route && immediate != nullptr
       && spatial_monitor.immediate_list != nullptr) {
-    spatial_monitor.ObserveImmediate(immediate, command_buffer, present_guides.look_queue);
+    spatial_monitor.ObserveImmediate(immediate, command_buffer, present_evidence.look_queue);
   }
   // A single model evaluate has four timestamp endpoints. Present owns and
   // flushes its immediate recording; a borrowed SR command buffer must be
@@ -3912,7 +3906,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   if (monitor_requested.load(std::memory_order_relaxed) && group.count == 1
       && (input.vulkan_present_route ? immediate != nullptr : shadow != nullptr && shadow->one_time_submit)) {
     const auto now = SteadyNowNs();
-    if (auto queue = (spatial ? spatial_queue : input.vulkan_present_route ? present_guides.look_queue
+    if (auto queue = (spatial ? spatial_queue : input.vulkan_present_route ? present_evidence.look_queue
                                                         : BorrowedPrimaryQueue(device, command_buffer));
         queue != VK_NULL_HANDLE && spatial_monitor.recording == nullptr && now >= spatial_monitor.next_sample_ns) {
       // A pool created for a different family may not be able to timestamp this queue.
@@ -3990,7 +3984,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     zero_motion = constant_guide(kFallbackMotion, VK_FORMAT_R16G16_SFLOAT, 0.f);
   }
   if (fallback_depth) {
-    flat_depth = constant_guide(kFallbackDepth, VK_FORMAT_R16_SFLOAT, selected.depth == Source::PLANE ? .5f : 0.f);
+    flat_depth = constant_guide(kFallbackDepth, VK_FORMAT_R16_SFLOAT, .5f);
   }
   // A global memory barrier (ReShade's barrier on a null resource): the look
   // stage's dispatch-to-dispatch order on the bands and the history buffers,
@@ -4136,7 +4130,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   // dispatch of the frame.
   const float frame_divisor = hdr_mode != 0 ? FrameCodecDivisor(*workset) : 0.f;
   const uint32_t v6_encoding = V6EncodingConstant(workset->units);
-  const bool sdr_present = present_guides.color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+  const bool sdr_present = present_evidence.color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
   const auto brightness = (hdr_mode == 0 || sdr_present ? HdrBrightness{}
       : FrameHdrBrightness(workset->units, input.vulkan_present_route ? present_white_nits.load() : 0.f));
   const float v6_dark_gate = V6DarkGate(workset->units);
@@ -4257,8 +4251,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         model_size.width, model_size.height, false, VK_FORMAT_R16G16B16A16_SFLOAT);
   }
   const bool mask_uses_estimated_depth = input.vulkan_present_route
-      && present_guides.depth == PresentGuideEvidence::Depth::ESTIMATED;
-  const auto& depth_frame = present_guides.depth_frame;
+      && present_evidence.depth == PresentGuideEvidence::Depth::ESTIMATED;
+  const auto& depth_frame = present_evidence.depth_frame;
   const bool estimated_view_valid = depth_frame.generation != 0 && depth_frame.sequence != 0
       && depth_frame.view.width != 0 && depth_frame.view.height != 0
       && depth_frame.view.x >= depth_base_x && depth_frame.view.y >= depth_base_y
@@ -4266,7 +4260,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       && depth_frame.view.y <= depth_info.Height && depth_frame.view.height <= depth_info.Height - depth_frame.view.y;
   const bool control_mask_depth_usable = !fallback_depth && (!mask_uses_estimated_depth || estimated_view_valid)
       && (!input.vulkan_present_route
-      || present_guides.depth != PresentGuideEvidence::Depth::UNAVAILABLE)
+      || present_evidence.depth != PresentGuideEvidence::Depth::UNAVAILABLE)
       && ControlMaskDepthFormat(depth_info.Format) && depth_info.ImageView != 0 && depth_info.Image != 0
       && render_width != 0 && render_height != 0
       && depth_info.Width != 0 && depth_info.Height != 0
@@ -4288,7 +4282,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
   const bool temporal_look_requested = std::ranges::any_of(std::span{result_settings}.first(passes),
       [](const look::Settings& settings) { return settings.accumulation != look::AccumulationMode::OFF; });
   const VkQueue look_queue = (!temporal_look_requested ? VK_NULL_HANDLE : spatial ? spatial_queue
-      : input.vulkan_present_route ? present_guides.look_queue : BorrowedPrimaryQueue(device, command_buffer));
+      : input.vulkan_present_route ? present_evidence.look_queue : BorrowedPrimaryQueue(device, command_buffer));
   if (feature.look_submit != nullptr) {
     const bool submitted = feature.look_submit->latest.load(std::memory_order_acquire) != 0;
     if (submitted || feature.look_submit->recording_ended.load(std::memory_order_acquire)) {
@@ -4297,12 +4291,12 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       feature.look_submit.reset();
     }
   }
-  temporal_guides::Frame look_source = present_guides.look_source;
+  temporal_guides::Frame look_source = present_evidence.look_source;
   look::AccumulationMotion look_origin = look::AccumulationMotion::NONE;
   std::optional<std::array<float, 2>> look_jitter;
   if (temporal_look_requested) {
     if (input.vulkan_present_route) {
-      if (motion_info.Image == present_guides.look_motion) look_origin = present_guides.look_origin;
+      if (motion_info.Image == present_evidence.look_motion) look_origin = present_evidence.look_origin;
       // vk_estimator has already converted imported native/ST optical flow to
       // unjittered full-source UV, including the per-source native jitter term.
       look_jitter = std::array{0.f, 0.f};
@@ -4394,7 +4388,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
         transition(kControlMaskDepthRange, resource_usage::unordered_access);
       }
       const auto& prior = workset->control_mask_depth_frame;
-      const auto& accepted = present_guides.accepted_depth_frame;
+      const auto& accepted = present_evidence.accepted_depth_frame;
       const bool previous_submitted = prior.generation != 0 && prior.sequence != 0
           && prior.generation == accepted.generation && prior.sequence == accepted.sequence
           && prior.view == accepted.view;
@@ -4984,8 +4978,8 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     configuration_facts.recorded_passes = recorded_passes;
   }
   if (recorded_passes == stack && look_delivery != nullptr) {
-    if (present_guides.look_delivery != nullptr) {
-      *present_guides.look_delivery = std::move(look_delivery);
+    if (present_evidence.look_delivery != nullptr) {
+      *present_evidence.look_delivery = std::move(look_delivery);
     } else {
       feature.look_submit = std::move(look_proof);
       feature.look_delivery = std::move(look_delivery);
