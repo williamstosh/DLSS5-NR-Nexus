@@ -23,6 +23,55 @@ PROVIDERS = (vfg.PROVIDERS
              + '{0D216F06-82A6-4D49-BC4F-8F38AE56EFAB} 0xFFFFFFFFFFFFFFFF 5\n')
 
 
+def active_3d_adapter(owner):
+    """One bounded English GPU Engine counter query, outside the timed intervals."""
+    import ctypes as ct
+
+    class Value(ct.Structure):
+        _fields_ = [('status', ct.c_uint32), ('busy', ct.c_double)]
+
+    class Item(ct.Structure):
+        _fields_ = [('name', ct.c_wchar_p), ('value', Value)]
+
+    pdh = ct.WinDLL('pdh.dll', winmode=bridge_telemetry.SYSTEM32)
+    query, counter = ct.c_void_p(), ct.c_void_p()
+    if not desktop.same_process(owner) or pdh.PdhOpenQueryW(None, 0, ct.byref(query)):
+        return None
+    try:
+        if (pdh.PdhAddEnglishCounterW(query, r'\GPU Engine(*)\Utilization Percentage', 0, ct.byref(counter))
+                or pdh.PdhCollectQueryData(query)):
+            return None
+        time.sleep(.25)
+        if pdh.PdhCollectQueryData(query):
+            return None
+        size, count = ct.c_uint32(), ct.c_uint32()
+        args = (counter, 0x200, ct.byref(size), ct.byref(count))  # PDH_FMT_DOUBLE
+        if (pdh.PdhGetFormattedCounterArrayW(*args, None) & 0xffffffff != 0x800007D2
+                or not 0 < size.value <= 16 * 1024 * 1024):  # PDH_MORE_DATA
+            return None
+        block = ct.create_string_buffer(size.value)
+        if (pdh.PdhGetFormattedCounterArrayW(*args, block) or count.value * ct.sizeof(Item) > len(block)
+                or not desktop.same_process(owner)):
+            return None
+        rows = ((item.name, item.value.status, item.value.busy) for item in (Item * count.value).from_buffer(block))
+        return unique_engine(owner['pid'], rows)
+    finally:
+        pdh.PdhCloseQuery(query)
+
+
+def unique_engine(pid, rows):
+    adapters = set()
+    for name, status, busy in rows:
+        match = re.fullmatch(rf"pid_{pid}_luid_0x([a-f\d]{{8}})_0x([a-f\d]{{8}})"
+                             r"_phys_\d+_eng_\d+_engtype_3D(?:#\d+)?", name or '', re.I)
+        if match:
+            if status not in (0, 1) or not 0 <= busy <= 100:
+                return None
+            if busy > 0:
+                adapters.add(tuple(part.lower() for part in match.groups()))
+    return adapters.pop() if len(adapters) == 1 else None
+
+
 def runtime_identity(target, owner):
     # A game can probe several adapters during startup. Only the active NR device identifies the sensor.
     log = Path(target.get('ordinary_runtime_directory') or Path(owner['path']).parent) / 'ReShade.log'
@@ -40,8 +89,18 @@ def runtime_identity(target, owner):
         current = current.partition('Unregistered add-on "NR Nexus"')[0]
         active = set(re.findall(r'\bactive_luid=([\da-fA-F]{8}):([\da-fA-F]{8})\b', current))
         windows = re.findall(r'CreateSwapChainForHwnd\([^\r\n)]*\bhWnd = ([\da-fA-F]+),', current)
-        if (not registered or len(active) != 1 or len(windows) != 1 or int(windows[0], 16) != owner['hwnd']
+        if (not registered or len(windows) != 1 or int(windows[0], 16) != owner['hwnd']
                 or not re.search(r'\bNR-VERDICT v\d+ .*?\bpresents=[1-9]\d* .*?\bapi=d3d1[12]\b', current)):
+            return None
+        if (not active and target.get('game') == 'witcher3' and os.getenv('NR_NEXUS_BRIDGE_TELEMETRY') != '0'):
+            # The startup probe may have unloaded before the actual swapchain was created.
+            try:
+                adapter = active_3d_adapter(owner)
+            except (AttributeError, OSError, ValueError):
+                return None
+            if adapter:
+                active.add(adapter)
+        if len(active) != 1:
             return None
         high, low = active.pop()
         device = None
@@ -63,17 +122,56 @@ def runtime_identity(target, owner):
     return dict(luid_high=high, luid_low=low, device=device_id)
 
 
+def witcher_baseline(out, target, owner):
+    loaded = read(out / 'loaded-modules.json')
+    checked = read(out / 'verified-module-identities.json')
+    save = read(out / 'load-state.json')
+    probe = read(out / 'game-upscaler.json')
+    exe = Path(owner['path'])
+    addon = exe.parent / target['required_module']
+    if (target['scenario'] != 'smoke' or target['app_id'] != '292030' or target['control_backend'] != 'script'
+            or target['addon_absent_control'] is not False or target.get('witcher_upscaler_probe') is not True
+            or save['result'] != ['state', 'gameplay_ready'] or not target['save_sha256']
+            or save['save_sha256'] != target['save_sha256'] or probe['pid'] != owner['pid']
+            or loaded['process'] != owner or checked['process'] != owner or checked['status'] != 'enumerated'
+            or checked['paths_truncated'] or Path(loaded['expected_path']) != addon
+            or loaded['matching_paths'] != [str(addon)] or loaded['modules'].count(str(addon)) != 1
+            or loaded['expected_sha256'].lower() != target['addon_sha256'].lower()
+            or loaded['actual_sha256'].lower() != target['addon_sha256'].lower()):
+        raise RuntimeError('Unverified Witcher smoke scene or loaded module')
+    modules = {}
+    for entry in checked['modules']:
+        path = Path(entry['path'])
+        name = path.name.lower()
+        if (path == exe or name.endswith('.addon64') or name.startswith('sl.')
+                or name in ('dxgi.dll', 'nexus-temporal.dll', 'gameoverlayrenderer64.dll', 'nvngx_dlssg.dll')):
+            if entry['hash_status'] != 'hashed' or not re.fullmatch('[a-fA-F0-9]{64}', entry['disk_sha256']):
+                raise RuntimeError('Unverified Witcher module hash')
+            modules.setdefault(name, []).append(entry['disk_sha256'].lower())
+    build, = modules.pop(exe.name.lower())
+    if modules.get(addon.name.lower()) != [target['addon_sha256'].lower()]:
+        raise RuntimeError('Witcher candidate differs from the module inventory')
+    conditions = dict(upscaler=probe['enabled'], graphics_aa_mode=probe['graphics_aa_mode'],
+                      debugger_sha256=target['debugger_cli_sha256'])
+    return (dict(path=str(addon), pid=owner['pid'], sha256=loaded['actual_sha256']),
+            dict(scene='smoke', build=build, modules={k: sorted(v) for k, v in modules.items()}, witcher=conditions))
+
+
 def baseline(out, target, owner, state):
-    loaded = read(out / 'loaded-module.json')
+    if target['game'] == 'witcher3':
+        loaded, scene = witcher_baseline(out, target, owner)
+    else:
+        loaded = read(out / 'loaded-module.json')
+        scene = dict(scene=target['steam_scene'], build=target.get('steam_build_id'), modules=target['module_sha256'])
     module = Path(loaded['path']).resolve(strict=True)
     if (loaded['pid'] != owner['pid'] or module.name.lower() != target['required_module'].lower()
             or module not in {Path(p) for p in desktop.modules(owner)}
             or runner.sha(module) != loaded['sha256'].lower() or loaded['sha256'].lower() != target['addon_sha256'].lower()):
         raise RuntimeError('Loaded candidate does not match the protected target')
     x, y, right, bottom = desktop.client_screen_rect(owner)
-    return dict(game=target['game'], scene=target['steam_scene'], build=target.get('steam_build_id'),
+    return dict(game=target['game'], **scene,
                 save=target.get('save_sha256'), client=[right - x, bottom - y], addon=loaded['sha256'].lower(),
-                modules=target['module_sha256'], gpu=runtime_identity(target, owner),
+                gpu=runtime_identity(target, owner),
                 settings=state['settings'], resolution=state['identity']['resolution_hash'])
 
 
@@ -290,7 +388,12 @@ def measure(out, owner, target, meta, client, check, stop):
                          samples=sampler.gpu.copy())
     meta['cpu'] = cpu_edges
     check()
-    if facts != baseline(out, target, owner, meta['initial_state']):
+    final = baseline(out, target, owner, meta['initial_state'])
+    if target.get('game') == 'witcher3' and (not facts['gpu'] or not final['gpu']):
+        # Inconclusive adapter evidence discards only the optional whole-board telemetry.
+        facts['gpu'] = final['gpu'] = None
+        meta['board'].update(status='unavailable', samples=[])
+    if facts != final:
         raise RuntimeError('Loaded module, client or active GPU changed')
     meta['baseline'] = with_requested(facts, meta['samples'])
 
@@ -398,6 +501,14 @@ def reduce(run):
             or data['trace']['session'] != trace['session'] or data['trace']['sha256'] != trace['etl_sha256']
             or data['qpc_frequency'] != trace['qpc_frequency']):
         raise RuntimeError('Unverified Scene Feed run, process, trace or recovery')
+    if data.get('game') == 'witcher3' or read(out / 'target.json').get('game') == 'witcher3':
+        from scene_feed_comparison import witcher_capture
+        sealed, _ = witcher_capture(out.parents[1], measurement=True)
+        if sealed != data or data['baseline']['witcher']['upscaler'] != data['game_upscaler']:
+            raise RuntimeError('Witcher measurement belongs to another capture')
+        receipt = read(out.parents[1] / 'receipt.json')
+        data['baseline']['witcher'].update(ini_sha256=receipt['test_game_config_sha256'].lower(),
+                                           settings=receipt['sr_test']['readback']['game_settings'])
     etl = out / runner.output_lifecycle.CAPTURE_REVIEW / 'vfg-display.etl'
     if etl.resolve(strict=True) != etl:
         raise ValueError('Expected the original review ETL')
@@ -423,7 +534,7 @@ def reduce(run):
 
 def compare(first, second, varied):
     # Compare stable inputs, not the capture PID, absolute deployment paths or the per-run ETL hash.
-    conditions = ('game', 'scene', 'build', 'save', 'client', 'addon', 'modules', 'gpu', 'resolution', 'comparison')
+    conditions = ('game', 'scene', 'build', 'save', 'client', 'addon', 'modules', 'gpu', 'resolution', 'comparison', 'witcher')
     dimensions = {key: [first['baseline'].get(key), second['baseline'].get(key)] for key in conditions}
     for key in ('script_sha256', 'providers_sha256', 'monitor_sha256', 'plan'):
         dimensions[key] = [first[key], second[key]]

@@ -484,7 +484,7 @@ def acceptance_receipts(wrapper, game, result):
     return receipt, guard, original
 
 
-def witcher_capture(root):
+def witcher_capture(root, *, measurement=False):
     """Accept the parent, prepared plan, or acceptance directory. Never open paths supplied in JSON."""
     plan = root.parent if root.name.startswith('acceptance-') else root
     if not plan.name.startswith('plan-'):
@@ -497,9 +497,12 @@ def witcher_capture(root):
     digest = hashlib.sha256(request.read_bytes()).hexdigest()
     raw, target, owner, result = capture_receipts(game)
     options = raw['plan']['options']
+    if measurement:
+        require(options.keys() == {'measure', 'sampler_sha256'} and options['measure'] is True, 'unbound measurement')
+    else:
+        require(options.keys() <= {'sr_status', 'sampler_sha256', 'native_view'} and options.get('sr_status') is True
+                and ('native_view' not in options or options['native_view'] is True), 'unbound SR plan')
     require(raw['plan'] == read(request) and raw['plan']['mode'] == 'read'
-            and options.keys() <= {'sr_status', 'sampler_sha256', 'native_view'} and options['sr_status'] is True
-            and ('native_view' not in options or options['native_view'] is True)
             and re.fullmatch('[a-f0-9]{64}', options['sampler_sha256']) and plan.name == 'plan-' + digest[:16],
             'unbound SR plan')
 

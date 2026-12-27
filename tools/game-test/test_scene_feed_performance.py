@@ -97,6 +97,59 @@ class SceneFeedPerformanceTests(unittest.TestCase):
                     path.write_text(bad)
                     self.assertIsNone(perf.runtime_identity(target, self.owner))
 
+    def test_witcher_needs_live_process_engine_and_same_window_after_probe_unload(self):
+        active = 'pid_42_luid_0x00000000_0x00000041_phys_0_eng_0_engtype_3D'
+        other = active.replace('00000041', '00000042')
+        rows = [(active, 0, 35.5), (active.replace('pid_42', 'pid_420'), 0, 70), (other, 0, 0),
+                (other.replace('3D', 'Copy'), 0, 31)]
+        self.assertEqual(perf.unique_engine(42, rows), ('00000000', '00000041'))
+        self.assertIsNone(perf.unique_engine(42, rows[1:]))
+        self.assertIsNone(perf.unique_engine(42, rows + [(other, 1, 1)]))
+        self.assertIsNone(perf.unique_engine(42, rows + [(other, 2, 1)]))
+        with project_temporary_directory() as folder:
+            target = dict(game='witcher3', ordinary_runtime_directory=folder)
+            path = Path(folder) / 'ReShade.log'
+            text = ("ReShade into 'game.exe'\n"
+                    'Registered add-on "NR Nexus"\nactive_luid=00000000:000000AA\n'
+                    'Unregistered add-on "NR Nexus".\nRegistered add-on "NR Nexus"\n'
+                    'CreateSwapChainForHwnd(this = 01, hWnd = 0009, pDesc = 02)\n'
+                    'NR-VERDICT v3 state=OFF presents=12 build=v2.3.0 api=d3d12 path=present\n')
+            path.write_text(text)
+            with (patch.dict(perf.os.environ, NR_NEXUS_BRIDGE_TELEMETRY='1'),
+                  patch.object(perf, 'active_3d_adapter', return_value=perf.unique_engine(42, rows)) as detector,
+                  patch.object(perf.bridge_telemetry, 'adapter_address', return_value=(1, 0, 0, 0x2b8710de)) as pci):
+                self.assertEqual(perf.runtime_identity(target, self.owner)['luid_low'], 65)
+                pci.assert_called_once_with(65, 0)
+                detector.side_effect = OSError('counters unavailable')
+                self.assertIsNone(perf.runtime_identity(target, self.owner))
+                path.write_text(text.replace('0009,', '0008,'))
+                self.assertIsNone(perf.runtime_identity(target, self.owner))
+                self.assertEqual(detector.call_count, 2)
+
+    def test_witcher_smoke_requires_verified_save_and_loaded_candidate(self):
+        addon = 'probe.addon64'
+        target = dict(scenario='smoke', app_id='292030', control_backend='script', save_sha256='1' * 64,
+                      addon_absent_control=False, witcher_upscaler_probe=True, required_module=addon,
+                      addon_sha256='2' * 64, debugger_cli_sha256='3' * 64)
+        loaded = dict(process=self.owner, expected_path=addon, matching_paths=[addon], modules=[addon],
+                      expected_sha256=target['addon_sha256'], actual_sha256=target['addon_sha256'])
+        inventory = dict(process=self.owner, status='enumerated', paths_truncated=False, modules=[
+            dict(path='game.exe', hash_status='hashed', disk_sha256='4' * 64),
+            dict(path=addon, hash_status='hashed', disk_sha256=target['addon_sha256'])])
+        save = dict(save_sha256=target['save_sha256'], result=['state', 'gameplay_ready'])
+        probe = dict(pid=42, enabled={'dlss': True}, graphics_aa_mode='4')
+        receipts = {'loaded-modules.json': loaded, 'verified-module-identities.json': inventory,
+                    'load-state.json': save, 'game-upscaler.json': probe}
+        with patch.object(perf, 'read', side_effect=lambda p: receipts[p.name]):
+            _, scene = perf.witcher_baseline(Path('.'), target, self.owner)
+            self.assertEqual(scene['build'], '4' * 64)
+            self.assertTrue(scene['witcher']['upscaler']['dlss'])
+            for obj, changes in [(save, dict(save_sha256='5' * 64)), (inventory, dict(paths_truncated=True)),
+                                 (loaded, dict(matching_paths=[])), (loaded, dict(actual_sha256='6' * 64)),
+                                 (loaded, dict(process=self.owner | dict(created=99))), (probe, dict(pid=43))]:
+                with patch.dict(obj, changes), self.assertRaises(RuntimeError):
+                    perf.witcher_baseline(Path('.'), target, self.owner)
+
     def test_legacy_baseline_and_consistent_scene_requests(self):
         facts = dict(settings={'NeuralUplift': True})
         legacy = dict(outputs=[])

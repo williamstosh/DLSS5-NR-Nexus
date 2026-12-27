@@ -605,6 +605,23 @@ class SceneFeedTests(unittest.TestCase):
         self.assertEqual(self.requests[-1]['action'], 'arm')
         self.assertFalse(capture.runner.capture_complete(self.out, 42))
 
+    def test_witcher_measure_uses_only_the_protected_read_sampler(self):
+        self.start('read', game='witcher3', samples=('static', 'turn'), measure=True)
+        with patch('scene_feed_performance.measure') as measure:
+            result = self.run_capture()
+        measure.assert_called_once()
+        self.assertEqual(result['plan']['samples'], ['static', 'turn'])
+        self.assertEqual([r['op'] for r in self.requests], ['status'])
+        self.move.assert_not_called()
+        with self.assertRaisesRegex(ValueError, 'graphics API'):
+            capture.load_plan(self.out.parents[2] / 'unwrapped-run', 'witcher3')
+
+    def test_witcher_measure_disallows_entry_mutation(self):
+        self.start('read', game='witcher3', measure=True, enable_nr=True)
+        with self.assertRaisesRegex(ValueError, 'graphics API'):
+            self.run_capture()
+        self.assertFalse(self.requests)
+
     def test_witcher_sr_status_is_read_only_and_belongs_to_the_same_game(self):
         self.start('read', game='witcher3', sr_status=True)
         result = self.run_capture()

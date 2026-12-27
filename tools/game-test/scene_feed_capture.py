@@ -161,6 +161,8 @@ def load_plan(run, game):
     plan = validate_plan(**json.loads(data))
     if plan['options'].get('native_view') and not witcher_run:
         raise ValueError('Native view requires a protected Witcher 3 acceptance run')
+    if (witcher_run and plan['mode'] == 'read' and plan['options'].keys() == {'measure', 'sampler_sha256'}):
+        return plan
     if (game == 'witcher3' and plan['mode'] == 'read' and plan['options'].get('sr_status')
             and 'profile_slots' not in plan['options']):
         return plan

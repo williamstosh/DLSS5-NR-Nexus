@@ -503,6 +503,10 @@ $out = & $pythonPath -B $script prepare --mode read --sr-status --samples static
 
 ### Scene Feed 同场性能采集
 
+《巫师 3》Steam DX12 可用下方 `--measure --samples static turn` 计划，沿用受保护的 `run-fg-acceptance.ps1`、`-Scenario smoke -UnifiedSr -SrProvider DLSS -GameDlssG On`（或 `Off`）、`-RestoreInstallation` 和原有配置。指定 `-OutputRoot $out -CaptureScript tools/game-test/scene_feed_capture.py -CaptureHoldSeconds 45`。测量不与进档改设置、配置槽或 `--native-view` 并用。完整退出并恢复后，将本次 `acceptance-*/game-runs/<运行目录>` 传给同一离线归约器。归约会复核安装、配置、读档及恢复凭据，也会复核已有的本地封存记录。
+
+对照时检查 `baseline.witcher` 的游戏设置和进档读回、`build` 的游戏程序哈希及 `modules` 的加载快照。它们会记录不同的额外插件或游戏选项。转镜使用相对鼠标输入，实际视角取决于游戏灵敏度和场景。审核测量窗外的前后截图。启动探测器卸载后，如果正式创窗阶段没有活动 LUID，脚本仅在测量前后短查本次进程的 3D 引擎计数。仅唯一活动适配器通过 PCI 与 NVML 匹配时保留整卡读数。证据不足时保留 CPU 与显示结果，整卡负荷记为不可用。
+
 只在 `prepare --mode read` 时选用 `--measure`，沿用上方受保护入口并建议 `-CaptureSeconds 45`。普通 `read` 保持短观察。性能采集在 10 秒预热后开启一场有界 ETW 追踪，每段在测量窗外保存前后两张原尺寸截图与 DEV 读回。`static` 观察 10 秒，`turn` 复用 [VFG 固定转镜](vfg_capture.py) 的三次 +180 和三次 −180，实际时长与输入以 QPC 为准。
 
 ```powershell
