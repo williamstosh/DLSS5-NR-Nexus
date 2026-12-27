@@ -477,13 +477,15 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 
 #### 隔离六槽与场景切片
 
-仅在受保护的 Stray 或《女鬼桥》DEV 试验中使用。部署端在本轮独立 D 盘测试目录创建 `reshade-runtime/nr-nexus-dev-isolated-output`，使其与重定向的 ReShade.ini 同级，并在该副本的 `[NR.Nexus.Development]` 设置 `IsolateProfiles=1`。启动前封签计划原始字节的 SHA-256，核对实际执行的 DEV 版本、隔离目录归属和无链接；保护持续至游戏和采集进程退出。将 `ordinary_runtime_directory` 和 `profile_slot_scope` 交给 runner，后者包含 `plan_sha256`、`volume` 和 `file_id`，分别对应计划文件摘要及隔离目录的 `st_dev`、`st_ino`。缺少本轮 runner、配置或目录证据时停止。普通部署和游戏同级的旧隔离目录均不能授权本项写入。
+仅在受保护的 Stray、《女鬼桥》或《博德之门 3》Vulkan DEV 试验中使用。部署端在本轮独立 D 盘测试目录创建 `reshade-runtime/nr-nexus-dev-isolated-output`，使其与重定向的 ReShade.ini 同级，并在该副本的 `[NR.Nexus.Development]` 设置 `IsolateProfiles=1`。启动前封签计划原始字节的 SHA-256，核对实际执行的 DEV 版本、隔离目录归属和无链接；保护持续至游戏和采集进程退出。将 `ordinary_runtime_directory` 和 `profile_slot_scope` 交给 runner，后者包含 `plan_sha256`、`volume` 和 `file_id`，分别对应计划文件摘要及隔离目录的 `st_dev`、`st_ino`。缺少本轮 runner、配置或目录证据时停止。普通部署和游戏同级的旧隔离目录均不能授权本项写入。
 
 ```powershell
 $out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode read --sr-status --profile-slots status switch:1 switch:2 switch:3 restore:1 --confirm-restore --samples static turn --output-root tmp/scene-feed/profiles
 ```
 
 每个动作执行一次，保存完成后依次采集所选 `--samples`。仅在需要本地画面核对时加 `--slot-images`，在每段读取后再核验前台游戏并保存一张客户区原图。`slot_image` 记录采集时钟、尺寸、亮度统计与图像 SHA-256。不同段的图片不保证同一时相。`switch:1` 到 `switch:6` 可使用已填充槽，`restore:1` 到 `restore:3` 还需明确 `--confirm-restore`。未修改的官方槽只记 `unchanged`。可加只读的 `--sr-status` 核对同一实例的调用增量、尺寸与模型回报。不能与设置切换、进档启用 NR 或性能采集混用。`scene-feed.json` 的 `profile_steps` 记录每步的起止 QPC、原始状态、变更回执和保存读回；每个样本的 `profile_step` 从 1 起算，关联 `profile`、`configuration` 及 `before`、`after` 实际观测。配置回执同时保留基础帧计数、独立 FG、Streamline 与输出帧率，缺失时记为未知。`independent_fg` 仅记录当前输出最新窗口回执，`disabled` 是前端返回的禁用状态。`first_color_read_submitted` 和 `generation_scheduled` 区分颜色首读提交和排帧。动态倍率下 `streamline.sdk_group_multiplier=1` 表示该组仅基础帧。没有新鲜回执时不推断具体原因。Windows 虚拟环境按 runner 验证的启动器父子关系核对采集进程。版本不符、失焦、取消或超时不继续操作。保留隔离末态供重启核对，测试结束后的文件恢复由部署端负责，不向玩家目录复制。
+
+《博德之门 3》仅用 [Vulkan Continue 入口](BG3.md)。沿用指定存档校验，外置候选固定在本次输出根的 `fixture` 目录，核对实际加载模块、文件摘要和隔离配置。准备计划时使用 `--mode read --sr-status --profile-slots status switch:1 --samples static static static static static static`。只看普通 Present 时省去 `switch:1`。采集器记录 `configuration.vulkan_stage_execution`。按同一配置下相邻采样的 Vulkan 提交、SR 成功数和各消费者的增量判断实际阶段。缺少回执时记为未知。不能仅凭槽号或请求位置确认执行。
 
 #### 同一游戏实例的超分回执
 

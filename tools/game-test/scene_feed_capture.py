@@ -166,6 +166,11 @@ def load_plan(run, game):
     if (game == 'witcher3' and plan['mode'] == 'read' and plan['options'].get('sr_status')
             and 'profile_slots' not in plan['options']):
         return plan
+    if game == 'bg3-vulkan' and plan['mode'] == 'read' and set(plan['samples']) == {'static'}:
+        options = plan['options']
+        if (options.get('sr_status') and set(options) == {'sr_status', 'sampler_sha256', 'profile_slots', 'confirm_restore'}
+                and options['profile_slots'] in (['status'], ['status', 'switch:1'])):
+            return plan
     if (game not in ('stray', 'bridge-curse-dx11', 'bridge-curse-dx12')
             or (plan['mode'] != 'read' and (game == 'bridge-curse-dx12') != (plan['mode'] == 'replay'))):
         raise ValueError('Unexpected target game or graphics API for this plan')
@@ -343,6 +348,13 @@ def verify_profile_scope(out, owner, target):
     process = read(out / 'automatic-capture-process.json')
     loaded = read(out / 'loaded-module.json')
     addon = Path(owner['path']).parent / 'renodx-dlss5.addon64'
+    if target.get('game') == 'bg3-vulkan':
+        addon = out.parent.parent / 'fixture' / addon.name
+        scene = read(out / 'scene.json')
+        if (target.get('steam_scene') != 'continue-save' or not target.get('save_sha256')
+                or scene.get('save_sha256') != target['save_sha256']
+                or Path(target.get('external_addon_path', '')) != addon):
+            raise RuntimeError('Expected a confirmed BG3 Continue save and the isolated external add-on')
     # The runner records the direct child it owns. In a Windows venv this is
     # the redirector, which launches this script in the interpreter below it.
     parent = read(out / 'artifact-lifecycle.json').get('ownerPid')
@@ -563,6 +575,10 @@ def capture(run):
             if not response['ok']:
                 raise RuntimeError('SR status request failed')
             sample[label + '_dlss'] = dict(begin_qpc=start, end_qpc=clock(), **preset_evidence(response))
+            if target['game'] == 'bg3-vulkan':
+                # Keep provider rejection and marker state separate from the current NR consumer.
+                sample[label + '_dlss']['vulkan'] = {k: response.get(k) for k in (
+                    'vk_rejections', 'present_sr', 'marker')}
 
     def turn(pulses=36, *, end=stop):
         # Match the continuous phase probe, retaining actual input times independently of frame time.
@@ -575,7 +591,8 @@ def capture(run):
 
     try:
         check()
-        live = client.status(deadline=min(stop, time.monotonic() + client.timeout))
+        spatial = target['game'] == 'bg3-vulkan'
+        live = client.status(spatial=spatial, deadline=min(stop, time.monotonic() + client.timeout))
         meta['initial_state'] = live['state']
         if not live['ok'] or live['state'].get('available') is False:
             raise RuntimeError('Live DEV settings unavailable')
@@ -647,12 +664,15 @@ def capture(run):
                     stats = desktop.capture(owner, image, activate=False)
                     sample['slot_image'] = dict(begin_qpc=begin, end_qpc=clock(), sha256=runner.sha(image), **stats)
                     check()
-                live = client.status(deadline=min(stop, time.monotonic() + client.timeout))
+                live = client.status(spatial=spatial, deadline=min(stop, time.monotonic() + client.timeout))
                 if not live['ok'] or live['state'].get('available') is False:
                     raise RuntimeError('Profile Slot configuration unavailable during observation')
                 sample['configuration'] = {k: live['state'].get(k) for k in (
                     'settings', 'plan', 'adaptive', 'configuration_generation', 'presents', 'successful_source_frames',
                     'independent_fg', 'nvidia_vfg', 'streamline', 'output_framerate')}
+                if spatial:
+                    sample['configuration'].update({k: live['state'].get(k) for k in (
+                        'sampled_ns', 'stages', 'vulkan_stage_execution', 'vulkan_nr_gpu', 'vulkan_mixed_association')})
                 latest = sample['profile'] = read_profile(client, check, stop)
                 if any(latest[k] != step['after'][k] for k in ('active', 'serial', 'revision', 'modified')):
                     raise RuntimeError('Profile Slot changed during scene observation')

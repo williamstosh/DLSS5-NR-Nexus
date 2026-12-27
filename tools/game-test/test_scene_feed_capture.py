@@ -182,12 +182,20 @@ class SceneFeedTests(unittest.TestCase):
                 reply['state']['settings']['NeuralUplift'] = False
             return json.dumps(reply).encode()
         if request['op'] == 'status':
+            if request.get('spatial') is True:
+                reply['state'].update(sampled_ns=9, stages=[{'completion': {'current': False}}],
+                                      vulkan_stage_execution=dict(present_write_submitted=19, native_sr_consumed=2),
+                                      vulkan_nr_gpu=dict(completion=dict(current=False)),
+                                      vulkan_mixed_association=dict(attempts=4))
             if hasattr(self, 'profile'):
                 reply['state'].update(presents=121, successful_source_frames=61,
                                       independent_fg={'fresh': False}, streamline=None, output_framerate={'available': False})
             return json.dumps(reply).encode()
         if request['op'] == 'sr_output_marker':
             self.assertEqual(request['action'], 'status')
+            reply['vk_rejections'] = {'sites': [dict(input=2, layout=5, tracked_layout=6)]}
+            reply['present_sr'] = dict(motion=True, depth=False)
+            reply['marker'] = dict(nr_depth=0)
             reply['sr'] = dict(active=True, api='DX12', source='DLSS', token=3, successes=len(self.requests),
                                render_confirmed=True, render_width=2560, render_height=1440,
                                output_width=3840, output_height=2160, create_preset=11)
@@ -797,11 +805,50 @@ class SceneFeedTests(unittest.TestCase):
         self.assertIsNone(config['streamline'])
         self.assertFalse(config['output_framerate']['available'])
         self.assertEqual(sample['profile']['active'], 1)
+        self.assertFalse(any('spatial' in r for r in self.requests))
+        self.assertNotIn('vulkan', sample['after_dlss'])
         self.assertEqual(sample['before_dlss']['sr']['token'], sample['after_dlss']['sr']['token'])
         self.assertGreater(sample['after_dlss']['sr']['successes'], sample['before_dlss']['sr']['successes'])
         with self.assertRaisesRegex(ValueError, 'changed helper'):
             capture.validate_plan('read', ['static'], dict(profile_slots=['status'], confirm_restore=False,
                                                           sr_status=True, sampler_sha256='0' * 64))
+
+    def test_bg3_external_profile_binds_the_continue_save_and_loaded_addon(self):
+        self.start(game='bg3-vulkan', mode='read', profile_slots=['status', 'switch:1'], sr_status=True)
+        target = read(self.out / 'target.json')
+        addon = self.base / 'fixture' / 'renodx-dlss5.addon64'
+        target.update(steam_scene='continue-save', save_sha256='a' * 64, external_addon_path=str(addon))
+        self.save('target.json', target)
+        self.save('source-manifest.json', dict(target_sha256=capture.runner.sha(self.out / 'target.json')))
+        scene = dict(scene='continue-save', identity=self.owner, save_sha256='a' * 64)
+        self.save('scene.json', scene)
+        with self.assertRaisesRegex(RuntimeError, 'loaded add-on'):
+            capture.verify_profile_scope(self.out, self.owner, target)
+        self.save('loaded-module.json', dict(pid=42, path=str(addon), sha256=target['addon_sha256']))
+        self.save('scene.json', dict(scene, save_sha256='b' * 64))
+        with self.assertRaisesRegex(RuntimeError, 'BG3 Continue'):
+            capture.verify_profile_scope(self.out, self.owner, target)
+        self.save('scene.json', scene)
+        meta = self.run_capture()
+        first, lite = meta['samples']
+        self.assertEqual([first['profile']['active'], lite['profile']['active']], [2, 1])
+        self.assertEqual([r.get('spatial') for r in self.requests if r['op'] == 'status'], [True] * 3)
+        for state in (meta['initial_state'], first['configuration'], lite['configuration']):
+            self.assertEqual(state['vulkan_stage_execution']['present_write_submitted'], 19)
+            self.assertEqual(state['vulkan_mixed_association']['attempts'], 4)
+            self.assertFalse(state['vulkan_nr_gpu']['completion']['current'])
+            self.assertFalse(state['stages'][0]['completion']['current'])
+        for item in (first, lite):
+            for edge in ('before_dlss', 'after_dlss'):
+                vk = item[edge]['vulkan']
+                self.assertEqual(vk['vk_rejections']['sites'][0]['tracked_layout'], 6)
+                self.assertFalse(vk['present_sr']['depth'])
+                self.assertEqual(vk['marker']['nr_depth'], 0)
+
+    def test_bg3_profile_rejects_other_actions(self):
+        self.start(game='bg3-vulkan', mode='read', profile_slots=['switch:1'], sr_status=True)
+        with self.assertRaisesRegex(ValueError, 'Unexpected target game'):
+            capture.load_plan(self.out, 'bg3-vulkan')
 
     def test_profile_steps_bind_the_runner_child_through_a_venv_redirector(self):
         self.start(mode='read', profile_slots=['switch:1'])
