@@ -152,16 +152,30 @@ def extent(row, prefix):
 
 def verify_method(sample, period, base, policy, percent):
     """Settings describe the request. Attribute execution only through live per-feature reports."""
-    enabled = base['settings']['NRSceneTAA']
-    require(type(enabled) is bool, 'missing TAA setting')
+    settings = base['settings']
+    unified = 'NRSceneFeed' in settings
+    enabled = settings.get('NRUnifiedDLSSSR' if unified else 'NRSceneTAA')
+    require(type(enabled) is bool, 'missing SR or legacy TAA setting')
     first, last = (sample[side + '_dlss'] for side in ('before', 'after'))
     sr, end = first['sr'], last['sr']
     dx, dx_end = (sample[side]['dx11'] for side in ('before', 'after'))
-    require(first['settings'] == last['settings'] and first['settings']['NRSceneTAA'] is enabled,
-            'SR settings changed')
+    require(digest(first['settings']) == digest(last['settings']), 'SR settings changed')
+    if unified:
+        mode = settings.get('NRDLSSSRMode')
+        require(settings['NRSceneFeed'] is True and type(mode) is int and 0 <= mode <= 7
+                and base.get('comparison') in ('auto', 'estimated', 'native'), 'invalid Scene Feed reference controls')
+        for controls in (base['requested'], first['settings']):
+            require(isinstance(controls, dict) and controls.get('NRSceneFeed') is True
+                    and controls.get('NRUnifiedDLSSSR') is enabled
+                    and type(controls.get('NRDLSSSRMode')) is int and controls['NRDLSSSRMode'] == mode,
+                    'unified SR controls changed')
+    else:
+        require('comparison' not in base and first['settings'].get('NRSceneTAA') is enabled,
+                'legacy SR settings changed')
     for side, edge in (('before', first), ('after', last)):
         require(edge == period['dlss'][side] and edge['available'] is True
-                and sample[side]['requested'] == base['requested'], 'missing or mismatched boundary')
+                and digest(sample[side]['requested']) == digest(base['requested'])
+                and sample[side].get('comparison') == base.get('comparison'), 'missing or mismatched boundary')
         require(edge['sr']['active'] is enabled and edge['sr']['pending'] is False, 'SR inactive or pending')
     if not enabled:
         require(dx['commits'] == dx_end['commits'] and sr['successes'] == end['successes']
@@ -243,8 +257,9 @@ def timing(sample, period, trace, motion, previous):
                 and period['gpu_status'] == 'matched' else None)
 
 
-def settings_without_taa(settings):
-    return {k: v for k, v in settings.items() if k != 'NRSceneTAA'}
+def settings_without_method(settings, base):
+    switch = 'NRUnifiedDLSSSR' if 'NRSceneFeed' in base['settings'] else 'NRSceneTAA'
+    return {k: v for k, v in settings.items() if k != switch}
 
 
 def trial(root, ini_map):
@@ -284,8 +299,11 @@ def trial(root, ini_map):
         exporter=report['trace']['exporter'], resolution=base['resolution'], client=base['client'],
         ini=digest({k: v for k, v in inputs['original'].items() if Path(k).suffix.lower() == '.ini'}),
         engine=one_file(active, 'Engine.ini'), game_ini=game_ini, percent=percent,
-        declared=digest(settings_without_taa(inputs['settings'])), settings=digest(settings_without_taa(base['settings'])),
+        declared=digest(settings_without_method(inputs['settings'], base)),
+        settings=digest(settings_without_method(base['settings'], base)),
         drs=digest({k: v for k, v in policy.items() if k not in ('preset', 'origin')}))
+    if 'comparison' in base:
+        conditions['comparison'] = base['comparison']
     rows = []
     previous = trace['start_qpc']
     for index, (sample, period, motion) in enumerate(zip(raw['samples'], report['periods'], report['plan']['samples']), 1):
@@ -304,12 +322,14 @@ def trial(root, ini_map):
         # Group on actual interval sequence and clock domain. The exact QPC duration stays in each row.
         identity = conditions | dict(interval=period['name'], duration=round(period['seconds'], 1),
                                      clock=period['clock_check']['basis'],
-                                     controls=digest(settings_without_taa(first['settings'])),
+                                     controls=digest(settings_without_method(first['settings'], base)),
                                      mode_overrides=[first['driver'][k] for k in driver_keys])
         details = dict(game=base['game'], scene=base['scene'], build=base['build'], gpu_device=base['gpu']['device'],
                        driver_version=inputs['driver']['driver']['version_x100'], output=base['client'],
                        nominal_hz=modes[0]['nominal_hz'], policy=policy['policy'], frame_limit=policy['limit'],
                        percent=percent, ini_sha256=game_ini, interval=period['name'], clock=identity['clock'])
+        if 'comparison' in base:
+            details.update(comparison=base['comparison'], requested_mode=base['settings']['NRDLSSSRMode'])
         rows.append(dict(trial=root.name, method=method, render=size, metrics=metrics, details=details,
                          identity={k: digest(v) for k, v in identity.items()}, preset_origin=policy['origin'],
                          sr_request=sr['requested']['preset'], create_preset=sr['create_preset'],
@@ -368,7 +388,8 @@ def compare(roots, ini_map):
     splits = []
     for k in (r for r in rows if r['method'] == 'K'):
         for m in (r for r in rows if r['method'] == 'M' and r['details']['interval'] == k['details']['interval']):
-            differences = [name for name in k['identity'] if k['identity'][name] != m['identity'][name]]
+            differences = [name for name in k['identity'] | m['identity']
+                           if k['identity'].get(name) != m['identity'].get(name)]
             if differences:
                 splits.append(dict(k=k['trial'], m=m['trial'], interval=k['details']['interval'], different=differences))
     for row in rows:

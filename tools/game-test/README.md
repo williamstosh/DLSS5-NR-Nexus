@@ -469,7 +469,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 $out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode read --measure --samples static turn --output-root tmp/scene-feed/performance
 # 游戏退出和恢复完成后，$runDirectory 指向本次含 scene-feed.json 的目录
 & $pythonPath -B tools/game-test/scene_feed_performance.py $runDirectory
-& $pythonPath -B tools/game-test/scene_feed_performance.py $runDirectory --compare-with $otherRun --vary NRSceneTAA
+& $pythonPath -B tools/game-test/scene_feed_performance.py $runDirectory --compare-with $otherRun --vary NRUnifiedDLSSSR
 ```
 
 归约用 `.local/game-test/read-vfg-etl.exe` 和 DEV 的 [项目版 PresentMon](../presentmon/README.md#capture-and-replay) 离线读取同一 ETL。查看 `scene-feed-performance.json`，仅在同一 PID、HWND、唯一输出交换链及同窗时间范围内统计。独立 VFG 的 SDK 调用、DXGI 接纳与显示记录分别列出。缺事件标记为 `unavailable`。不要以应用或 SDK 的输出估计代替显示。
@@ -479,7 +479,7 @@ $out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode rea
 - `sr.ngx_preset` 来自当前活动功能，`driver` 为 NVAPI 进程级反馈。分别核对 `ngx_override`、`driver_override` 与 `source`。驱动对模式或比例的覆盖单列，原始 `driver.reported_preset` 可能含选择器或与 RR 共用，不单独据此判定。两种报告不一致时保留双方值并标记 `conflict`。缺少有效报告或读取旧数据时标记 `unknown`。
 - `stable_scene_feature` 要求两端均为已生效的 Scene Feed、同一 API 和同一进程内的非零创建序号。此时两端 NGX 预设相同且没有报告冲突，才填写 `scene_ngx_preset`。两端读回不能确认每一帧的内部模型。比对两次性能时，另查 `dlss_presets`，并保留预设证据缺失或冲突的说明。
 - `cpu_percent_one_logical` 用测量窗两端的本次游戏进程累计 CPU 时间计算，一个逻辑处理器满载为 100%。`board` 通过活动设备 LUID 和 PCI 身份匹配 NVML，记录整卡功耗、频率与利用率。缺少 NR 运行库设备记录时，只接受当前插件实例中唯一的活动设备、对应游戏窗口和已发生的 Present。缺少唯一匹配时留空。功耗读数可能覆盖约一秒的重叠时间窗。逐帧 GPU Busy 缺少可靠来源，维持不可用。
-- `--compare-with` 使用两份已保存报告，列出候选、场景、GPU、采集计划和设置差异。各边界读回包含 `requested` 时，脚本核对各次请求值一致并合入 `baseline.settings`，旧版缺少该字段时保留原有基线。可用 `--vary` 声明 `NRSceneTAA`、`NRNativeDlaa`、`NRSceneMotionPolicy` 或 `NRIndependentFG`。游戏 INI 的 `ScreenPercentage` 需另核，各比例分别保留报告。复核结束后按上节释放本场 ETL 与截图。
+- `--compare-with` 使用两份已保存报告，列出候选、场景、GPU、采集计划和设置差异。各边界的 `requested` 一致时合入 `baseline.settings`，另核对运动来源并单列 `baseline.comparison`。用 `--vary` 声明 `NRSceneFeed`、`NRUnifiedDLSSSR`、`NRDLSSSRMode` 或 `NRIndependentFG`。旧报告保留原有基线与旧键名，仍可按 `NRSceneTAA`、`NRNativeDlaa` 或 `NRSceneMotionPolicy` 比对。游戏 INI 的 `ScreenPercentage` 需另核，各比例分别保留报告。复核结束后按上节释放本场 ETL 与截图。
 
 离线测试用 `& $pythonPath -B tools/game-test/test_scene_feed_performance.py`。Stray DX11 实机已取得静止与转镜的显示事件、进程 CPU 时间及整卡功耗，完成 H／O 分组。进档后启用 NR 的性能采集和单项热切待实机核验。
 
@@ -496,7 +496,7 @@ $trials = @($trialK, $trialM, $trialTaa)
 默认向标准输出写 JSON。每场需有计划、`staged.json`、`verified.json`、恢复与防护回执、`scene-feed.json` 及 `scene-feed-performance.json`。声明过应用驱动配置变更的场次还需本场 `driver-ab/` 下的 `before.json`、`applied.json`、`restored.json`。工具不读取当前游戏安装，不调用驱动，不重放 ETL，不改已有报告。
 
 - `rows` 保存每场每段的来源和测量值。`groups` 按同一 Steam 进程会话、GPU LUID、驱动、实际输出、场景与存档、构建、运行库、采集脚本、有效设置、INI、帧率策略、动作顺序、时段和时钟口径分组。应用层 K 与继承的 M 可配对，要求其余驱动项一致且恢复已核实。未记录驱动层次时只保留描述统计。
-- 每段复核 NGX 功能身份、两端实际预设与驱动报告、SR 成功次数和游戏 Pass 提交增量，并核对渲染及输出尺寸。游戏 TAA 独立列示，未报告的内部尺寸留空。只在同条件同输入的 K、M 组计算 `m_minus_k`，方向为 M 减 K。
+- 新版固定 `NRSceneFeed=true`、同一模式与同一运动来源。游戏 TAA 组关闭 `NRUnifiedDLSSSR`，要求 SR 未激活且窗口内无新增 SR 成功和 Pass 提交。K／M 组开启统一 SR，每段复核 NGX 功能身份、两端实际预设与驱动报告、SR 成功次数和游戏 Pass 提交增量，并核对渲染及输出尺寸。旧报告仍按 `NRSceneTAA` 判读。游戏 TAA 未报告的内部尺寸留空。只在同条件同输入的 K、M 组计算 `m_minus_k`，方向为 M 减 K。
 - `endpoint_fps` 按各自时钟统计。OS 端点可高于显示器刷新率。`hardware_event_hz` 仅统计有硬件 VSync 回执的事件。关闭驱动 VSync 且帧率上限为零时仍可能有其他瓶颈。CPU 百分比以一个逻辑处理器为 100%，整卡功耗单位为 W。
 - 同组重复场次给出中位数与中位绝对偏差（MAD），只有一场时跨场 MAD 留空。`endpoint_median_ms` 和 `endpoint_mad_ms` 单独描述场内端点间隔。核对 `separated` 的条件差异及 `rejected` 拒绝原因。有拒绝项时仍输出其余结果并返回非零退出码。
 

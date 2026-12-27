@@ -77,9 +77,25 @@ def baseline(out, target, owner, state):
                 settings=state['settings'], resolution=state['identity']['resolution_hash'])
 
 
+def valid_unified_controls(controls):
+    return (isinstance(controls, dict) and type(controls.get('NRSceneFeed')) is bool
+            and type(controls.get('NRUnifiedDLSSSR')) is bool and type(controls.get('NRDLSSSRMode')) is int
+            and 0 <= controls['NRDLSSSRMode'] <= 7)
+
+
 def with_requested(facts, samples):
     # Legacy read replies have no requested block. Keep their original baseline intact.
     reads = [sample[side] for sample in samples for side in ('before', 'after')]
+    if (any('comparison' in feed or (isinstance(feed.get('requested'), dict)
+                                    and 'NRSceneFeed' in feed['requested']) for feed in reads)
+            or 'comparison' in facts or 'NRSceneFeed' in facts['settings']):
+        source = reads[0].get('comparison') if reads else None
+        if (source not in ('auto', 'estimated', 'native') or facts.get('comparison', source) != source
+                or any(feed.get('comparison') != source for feed in reads)):
+            raise RuntimeError('Scene Feed comparison changed or unavailable during measurement')
+        if not valid_unified_controls(reads[0].get('requested')):
+            raise RuntimeError('Missing or invalid unified Scene Feed controls')
+        facts = dict(facts, comparison=source)
     if not any('requested' in feed for feed in reads):
         return facts
     requested = reads[0].get('requested')
@@ -107,7 +123,8 @@ def preset_evidence(reply):
     sr['requested'] = fields(raw.get('requested', {}), 'enabled preset')
     for key, choices in [('source', ('DLSS', 'Scene Feed', 'FSR', 'XeSS')), ('api', ('DX11', 'DX12', 'Vulkan'))]:
         sr[key] = raw.get(key) if raw.get(key) in choices else 'unknown'
-    settings = fields(reply.get('settings', {}), 'NRUnifiedDLSSSR NRSceneTAA NRDLSSSRPreset NRDLSSSRQuality '
+    settings = fields(reply.get('settings', {}), 'NRUnifiedDLSSSR NRSceneFeed NRDLSSSRMode NRSceneTAA '
+                      'NRDLSSSRPreset NRDLSSSRQuality '
                       'NRDLSSSRUnifiedRatio NRDLSSSRGlobalRatio NRDLSSSRRatioPerformance NRDLSSSRRatioBalanced '
                       'NRDLSSSRRatioQuality NRDLSSSRRatioUltraPerformance NRDLSSSRRatioUltraQuality '
                       'NRDLSSSRRatioNativeAA NRDLSSSRRatioUltraQualityPlus')
@@ -406,7 +423,7 @@ def reduce(run):
 
 def compare(first, second, varied):
     # Compare stable inputs, not the capture PID, absolute deployment paths or the per-run ETL hash.
-    conditions = ('game', 'scene', 'build', 'save', 'client', 'addon', 'modules', 'gpu', 'resolution')
+    conditions = ('game', 'scene', 'build', 'save', 'client', 'addon', 'modules', 'gpu', 'resolution', 'comparison')
     dimensions = {key: [first['baseline'].get(key), second['baseline'].get(key)] for key in conditions}
     for key in ('script_sha256', 'providers_sha256', 'monitor_sha256', 'plan'):
         dimensions[key] = [first[key], second[key]]
@@ -422,8 +439,13 @@ def compare(first, second, varied):
         dimensions['dlss_presets'] = presets
     differences = {key: pair for key, pair in dimensions.items() if pair[0] != pair[1]}
     a, b = first['baseline']['settings'], second['baseline']['settings']
-    changed = {k: [a.get(k), b.get(k)] for k in sorted(a.keys() | b.keys()) if a.get(k) != b.get(k)}
+    changed = {k: [a.get(k), b.get(k)] for k in sorted(a.keys() | b.keys())
+               if k not in a or k not in b or json.dumps(a[k], sort_keys=True) != json.dumps(b[k], sort_keys=True)}
     unknown = [key for key in ('gpu', 'addon', 'client', 'build') if not all(dimensions[key])]
+    if any(('NRSceneFeed' in base['settings'] or 'comparison' in base)
+           and (not valid_unified_controls(base['settings']) or base.get('comparison') not in ('auto', 'estimated', 'native'))
+           for base in (first['baseline'], second['baseline'])):
+        unknown.append('scene_feed_controls')
     if any(edge['source'] == 'conflict' or (edge['active'] is not False and edge['source'] == 'unknown')
            for edges in presets for edge in edges) or any(
                p.get('dlss', {}).get('before', {}).get('sr', {}).get('active') and not p['dlss'].get('scene_ngx_preset')
@@ -438,8 +460,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Reduce a stopped Scene Feed --measure run offline')
     parser.add_argument('run', type=Path)
     parser.add_argument('--compare-with', type=Path, help='Compare two existing summaries without reading ETLs')
-    parser.add_argument('--vary', action='append', choices=('NRSceneTAA', 'NRNativeDlaa', 'NRSceneMotionPolicy',
-                                                          'NRIndependentFG'), default=[])
+    parser.add_argument('--vary', action='append', choices=('NRSceneFeed', 'NRUnifiedDLSSSR', 'NRDLSSSRMode',
+                                                          'NRIndependentFG', 'NRSceneTAA', 'NRNativeDlaa',
+                                                          'NRSceneMotionPolicy'), default=[])
     args = parser.parse_args()
     if args.compare_with:
         pair = [read(p / 'scene-feed-performance.json') for p in (args.run, args.compare_with)]

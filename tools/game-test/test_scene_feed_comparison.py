@@ -23,6 +23,23 @@ def sample_pair():
     return sample, period, dict(settings=dict(NRSceneTAA=True), requested={}, client=[3840, 2160])
 
 
+def unified_pair(enabled):
+    sample, period, base = sample_pair()
+    controls = dict(NRSceneFeed=True, NRUnifiedDLSSSR=enabled, NRDLSSSRMode=0)
+    base.update(settings=controls.copy(), requested=controls.copy(), comparison='auto')
+    for side in ('before', 'after'):
+        sample[side].update(requested=controls.copy(), comparison='auto')
+        edge = sample[side + '_dlss']
+        edge['settings'] = controls | dict(NRDLSSSRPreset=11)
+        if not enabled:
+            sample[side]['dx11']['commits'] = 0
+            edge['sr'].update(active=False, successes=0)
+            edge['sr']['requested']['enabled'] = False
+    if not enabled:
+        period['dlss'].update(scene_ngx_preset=None, stable_scene_feature=False)
+    return sample, period, base
+
+
 def aggregate_row(name, method='M', fps=150, **conditions):
     return dict(trial=name, method=method, identity=dict(interval='01-static', **conditions),
                 details=dict(interval='01-static'), metrics=dict(endpoint_fps=fps), render=[3840, 2160],
@@ -31,6 +48,33 @@ def aggregate_row(name, method='M', fps=150, **conditions):
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_unified_reference_keeps_feed_and_mode_fixed_and_switches_only_sr(self):
+        active = unified_pair(True)
+        reference = unified_pair(False)
+        self.assertEqual(compare.verify_method(*active, dict(layers={}), 50), ('M', [1920, 1080]))
+        self.assertEqual(compare.verify_method(*reference, {}, 50), ('TAA', None))
+        for base in (active[2], reference[2]):
+            self.assertEqual(compare.settings_without_method(base['settings'], base),
+                             dict(NRSceneFeed=True, NRDLSSSRMode=0))
+        legacy = dict(settings=dict(NRSceneTAA=True, NRUnifiedDLSSSR=False))
+        self.assertEqual(compare.settings_without_method(legacy['settings'], legacy), dict(NRUnifiedDLSSSR=False))
+
+    def test_unified_comparison_rejects_wrong_feed_or_different_source_mode_and_boundary(self):
+        for change in (dict(NRSceneFeed=False), dict(NRUnifiedDLSSSR=False), dict(NRDLSSSRMode=8),
+                       dict(NRSceneFeed=1), dict(NRDLSSSRMode=False)):
+            sample, period, base = unified_pair(True)
+            base['settings'].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                compare.verify_method(sample, period, base, dict(layers={}), 50)
+        sample, period, base = unified_pair(False)
+        sample['after']['comparison'] = 'estimated'
+        with self.assertRaisesRegex(ValueError, 'boundary'):
+            compare.verify_method(sample, period, base, {}, 50)
+        sample, period, base = unified_pair(True)
+        sample['after_dlss']['settings']['NRDLSSSRMode'] = False
+        with self.assertRaisesRegex(ValueError, 'settings changed'):
+            compare.verify_method(sample, period, base, dict(layers={}), 50)
+
     def test_unrestored_inputs_or_different_input_seal_are_rejected(self):
         inputs = dict(original={'settings': 'hash'}, staged={}, driver={})
         inputs['seal'] = compare.digest(inputs)
@@ -155,6 +199,15 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(len(report['rows']), 1)
         self.assertEqual(len(report['rejected']), 2)
         self.assertNotIn('private', str(report))
+
+    def test_mixed_legacy_and_unified_trials_retain_distinct_source_evidence(self):
+        for current in ('K', 'M'):
+            trials = [(kind, [aggregate_row(kind, kind, **({'comparison': 'auto'} if kind == current else {}))])
+                      for kind in ('K', 'M')]
+            with patch.object(compare, 'trial', side_effect=trials):
+                report = compare.compare([Path('K'), Path('M')], {})
+            self.assertEqual(len(report['groups']), 2)
+            self.assertEqual(report['separated'][0]['different'], ['comparison'])
 
 
 if __name__ == '__main__':

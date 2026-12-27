@@ -109,6 +109,38 @@ class SceneFeedPerformanceTests(unittest.TestCase):
         self.assertEqual(perf.with_requested(merged, samples), merged)
         self.assertNotIn('NRSceneTAA', facts['settings'])
 
+    def test_comparison_is_a_stable_process_local_condition_outside_settings(self):
+        controls = dict(NRSceneFeed=True, NRUnifiedDLSSSR=True, NRDLSSSRMode=7)
+        feed = dict(requested=controls, outputs=[], comparison='estimated')
+        facts = dict(settings={'NeuralUplift': False})
+        baseline = perf.with_requested(facts, [dict(before=feed, after=feed)])
+        self.assertEqual(baseline['comparison'], 'estimated')
+        self.assertEqual(baseline['settings'], facts['settings'] | controls)
+        self.assertEqual(perf.with_requested(baseline, [dict(before=feed, after=feed)]), baseline)
+        for change in (dict(comparison='native'), dict(comparison=None), dict(requested=None),
+                       dict(requested=controls | {'NRDLSSSRMode': 6})):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                perf.with_requested(facts, [dict(before=feed, after=feed | change)])
+        for change in (dict(NRSceneFeed=1), dict(NRUnifiedDLSSSR=0), dict(NRDLSSSRMode=True),
+                       dict(NRDLSSSRMode=8), dict(NRDLSSSRMode=-1)):
+            invalid = feed | dict(requested=controls | change)
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                perf.with_requested(facts, [dict(before=invalid, after=invalid)])
+
+    def test_unified_sr_comparison_rejects_an_unrelated_motion_source_or_missing_evidence(self):
+        controls = dict(NRSceneFeed=True, NRUnifiedDLSSSR=False, NRDLSSSRMode=0)
+        base = dict(gpu=1, addon='dll', client=[16, 9], build='fixture', comparison='auto', settings=controls)
+        first = dict(baseline=base, script_sha256='x', providers_sha256='p', monitor_sha256='m', plan={})
+        second = first | dict(baseline=base | dict(settings=controls | dict(NRUnifiedDLSSSR=True)))
+        self.assertTrue(perf.compare(first, second, ['NRUnifiedDLSSSR'])['matched_recorded_conditions'])
+        second['baseline']['comparison'] = 'estimated'
+        result = perf.compare(first, second, ['NRUnifiedDLSSSR'])
+        self.assertEqual(result['other_conditions']['comparison'], ['auto', 'estimated'])
+        self.assertFalse(result['matched_recorded_conditions'])
+        del second['baseline']['comparison']
+        self.assertIn('scene_feed_controls', perf.compare(first, second, ['NRUnifiedDLSSSR'])['unknown'])
+        self.assertEqual(perf.preset_evidence(dict(ok=True, settings=controls))['settings'], controls)
+
     def test_preset_reports_do_not_infer_execution_from_creation_or_raw_driver_fields(self):
         reply = dict(ok=True, settings=dict(NRDLSSSRPreset=11, NRDLSSSRQuality=4, unexpected='private'),
                      sr=dict(active=True, source='Scene Feed', api='DX11', requested=dict(enabled=True, preset=11),
