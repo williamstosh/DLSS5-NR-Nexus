@@ -60,6 +60,8 @@ HostRoot、ShaderIncludeDirectory、Fxc、EmbedFile 参数可显式指定已有�
 
 `SR borrowed_shutdown=passed source=FFX recovered=XeSS owned=1` 检查调用方关闭借用的 NGX Core 后，旧会话仍有持有者时暂停接管，释放后在同一设备上新建自有会话并恢复执行。
 
+`-Suite fg-native -NativeCase present-original-handoff` 还需指定 `-NativeReShadeHostPath $hostDll`（或 `NR_NEXUS_TEST_RESHADES_DLL`）。各路径在独立目录通过只读链接加载同一完整 Add-on 宿主，`handoff-host-input.json` 记录路径和 SHA-256。宿主配置、日志和只读链接按测试生命周期收尾。
+
 可追加 `-NativeReShadeHostPath $hostDll`，指定项目内的完整 ReShade Add-on 宿主。测试在隔离目录内用只读硬链接加载宿主，记录 `sr-host-input.json`，结束后移除链接。省略此参数时沿用原生设备测试。宿主模式另核对两类回执。
 
 - `SR proxy native_first=passed proxy_first=passed guides=MOCK` 覆盖同一设备上光流估算用的 DLAA 和译入的 DLSS SR 分别先启动。二者共用一个运行时，使用不同的 Feature 句柄。引导输入使用替身。

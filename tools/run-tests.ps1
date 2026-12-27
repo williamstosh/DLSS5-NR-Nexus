@@ -177,7 +177,12 @@ if ($NativeFfxSrRuntimePath -and -not $srRuntimeDx12) {
 if ($NativeXessSrRuntimePath -and -not ($srRuntimeDx12 -or $vulkanXess)) {
     throw '-NativeXessSrRuntimePath requires -NativeCase sr-runtime-dx12 or -VulkanCase sr-xess-provider-vk.'
 }
-if ($srRuntimeDx12 -or $vulkanXess -or $videoRuntimeDx12) {
+$originalHandoff = $NativeCase -contains 'present-original-handoff'
+if ($originalHandoff -and -not $BuildOnly -and -not $NativeReShadeHostPath) {
+    $NativeReShadeHostPath = $env:NR_NEXUS_TEST_RESHADES_DLL
+    if (-not $NativeReShadeHostPath) { throw 'present-original-handoff requires -NativeReShadeHostPath to a project-owned full ReShade Add-on DLL.' }
+}
+if ($srRuntimeDx12 -or $vulkanXess -or $videoRuntimeDx12 -or $originalHandoff) {
     . (Join-Path $PSScriptRoot 'project-paths.ps1')
     function Resolve-SrProviderRuntime([string]$Path, [string]$FileName, [string]$Publisher) {
         $resolved = Resolve-NexusProjectPath -Root $repositoryRoot -Path $Path
@@ -852,6 +857,9 @@ foreach ($item in $Suite) {
                             $shaderPath = Join-Path $SourceRoot 'shaders/foveated_nr_probe.hlsl'
                             Invoke-TestProcess $exe $directory $case @($nativeArgument, ('"' + $NativeNgxProjectIdPath + '"'), ('"' + $shaderPath + '"')) -TimeoutMilliseconds 90000
                         } elseif ($case -eq 'present-original-handoff') {
+                            $hostHash = (Get-FileHash -LiteralPath $NativeReShadeHostPath).Hash
+                            @{ path=$NativeReShadeHostPath; sha256=$hostHash } | ConvertTo-Json |
+                                Set-Content -LiteralPath (Join-Path $directory 'handoff-host-input.json') -Encoding utf8
                             $variantFailures = [Collections.Generic.List[string]]::new()
                             foreach ($variant in @('hot','cold','core-live','core-idle','cold-recording-face','cold-native-sdk-tag','cold-unbound-sr-layout','cold-single-pass-host-face')) {
                                 $name = if ($variant -eq 'hot') { $case } else { "$case-$variant" }
@@ -874,9 +882,15 @@ foreach ($item in $Suite) {
                                         if (Test-Path -LiteralPath $variantOutput) { throw "Variant output already exists: $variantOutput" }
                                     }
                                     $variantOutputs = $plannedOutputs
+                                    # Each proxy writes its own log and configuration alongside the module.
+                                    $hostLink = Join-Path $variantDirectory 'ReShade64.dll'
+                                    Add-TestReadOnlyInputLink -Directory $directory -Source $NativeReShadeHostPath -Destination $hostLink
+                                    $createdLinks.Add($hostLink)
+                                    Register-TestDisposable -Directory $directory -Path (Join-Path $variantDirectory 'ReShade.ini') -Kind 'fixture-source'
                                     Invoke-TestProcess $variantExe $variantDirectory $name @(
                                         $nativeArgument, ('"' + $NativeNgxProjectIdPath + '"'), $variant
-                                    ) -TimeoutMilliseconds 90000 -DeferFailureCleanup
+                                    ) -Environment @{NR_NEXUS_TEST_RESHADES_DLL=$hostLink} -TimeoutMilliseconds 90000 -DeferFailureCleanup
+                                    if ((Get-FileHash -LiteralPath $hostLink).Hash -cne $hostHash) { throw 'ReShade host changed during handoff validation.' }
                                 } catch {
                                     $variantFailures.Add($_.Exception.Message)
                                 } finally {
