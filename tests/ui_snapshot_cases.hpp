@@ -1706,6 +1706,26 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         const auto combo = setting_value_id(host, target);
         check(items.contains(combo) && combo_previews.at(combo) == ui::Tr("Follows the game"),
               "a scoped query exposes a single size selector following the game");
+        const auto previous = sr::profile_mode.exchange(sr::GameMode::BALANCED);
+        sr::SizeCapability automatic{.query = query};
+        automatic.query.size_mode = -1;
+        automatic.query.native_default = true;
+        automatic.query.size_profile = sr::GameMode::BALANCED;
+        automatic.query.returned = {2227, 1253};
+        sr_resolution_fixture = &automatic;
+        settle();
+        check(combo_previews.at(combo) == ui::Tr("Auto"),
+              "a profile recommendation is not a confirmed input size");
+        automatic.accepted = true;
+        sr_resolution_output.size = {2227, 1253, 3840, 2160};
+        settle();
+        check(combo_previews.at(combo) == std::string(ui::Tr("Auto")) + " · " + ui::Tr("Balanced")
+                  && !target.Get() && runtime::profile_commit_epoch.load() == epoch,
+              "a confirmed automatic size names its quality without changing the request");
+        sr::profile_mode = previous;
+        sr_resolution_output.size = sr_resolution_size;
+        sr_resolution_fixture = &live;
+        settle();
         choose_setting(host, target, "Quality");
         check(target.Get() == 3.f && !sr::global_ratio && combo_previews.at(combo) == ui::Tr("Quality")
                   && runtime::ReadPresentRestoreRaw(target.key) == "3" && runtime::profile_commit_epoch.load() == epoch + 1,

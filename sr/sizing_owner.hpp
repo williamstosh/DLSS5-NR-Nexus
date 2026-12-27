@@ -26,6 +26,7 @@ struct SizeCapability {
   bool unattributed_query = false;
 
   QueryRatioRange PreciseRange() const noexcept {
+    if (query.native_default) return ProjectQueryRatioRange(Source::NATIVE, query, query.output, true);
     if (ffx_range) return ffx_range;
     const auto index = static_cast<size_t>(mode);
     return index < ranges.size() && (modes & (1u << index)) ? ranges[index] : QueryRatioRange{};
@@ -33,7 +34,7 @@ struct SizeCapability {
 
   bool Allows(GameMode target, Source source) const noexcept {
     const auto index = static_cast<size_t>(target);
-    if (index >= GAME_MODE_COUNT || !modes) return false;
+    if (index >= GAME_MODE_COUNT || (!modes && !query.native_default)) return false;
     if (source == Source::FFX) return (modes & (1u << index)) != 0;
     const auto range = PreciseRange();
     if (!range) return false;
@@ -65,6 +66,7 @@ struct Entry {
   uint64_t id = 0, generation = 0, revision = 0;
   std::weak_ptr<const Ticket> lifetime;
   std::array<QueryStatus, GAME_MODE_COUNT> modes{};
+  QueryStatus native_default;
   uint32_t application_queries = 0;
   RenderExtent ffx_maximum;
 
@@ -182,10 +184,17 @@ inline uint64_t Begin(Source source, const void* context, const void* module, co
 }
 
 inline void Complete(uint64_t id, const QueryStatus& query, bool game = true) noexcept {
-  if (!id || query.size_mode < 0) return;
+  if (!id || (query.size_mode < 0 && !query.native_default)) return;
   std::lock_guard lock(state.mutex);
   for (auto& entry : state.entries) {
     if (entry.id != id || !entry.Live()) continue;
+    if (entry.source == Source::NATIVE) {
+      entry.native_default = query.native_default ? query : QueryStatus{};
+      if (query.native_default) {
+        entry.revision = ++state.serial;
+        return;
+      }
+    }
     const auto mode = GameModeFor(entry.source, static_cast<uint32_t>(query.size_mode));
     if (mode >= GameMode::COUNT) return;
     const auto index = static_cast<size_t>(mode);
@@ -232,16 +241,19 @@ struct Link {
 
 inline Link Native(Api api, const void* module, uintptr_t device, const void* parameters,
                    GameMode mode, RenderExtent render, RenderExtent output, const void* callback = nullptr) noexcept {
-  if (!device || !parameters || !module || mode >= GameMode::COUNT) return {};
+  if (!device || !parameters || !module) return {};
   std::lock_guard lock(state.mutex);
   Link result;
   bool ambiguous = false;
   for (const auto& entry : state.entries) {
     if (!entry.getter || !entry.Live() || entry.api != api || entry.device != device
         || entry.module != reinterpret_cast<uintptr_t>(module)) continue;
-    const auto& query = entry.modes[static_cast<size_t>(mode)];
     const bool same = entry.context == reinterpret_cast<uintptr_t>(parameters)
         && entry.callback == reinterpret_cast<uintptr_t>(callback);
+    // Without a game quality key only the same callback and parameter
+    // map can associate the default recommendation with a feature.
+    if (mode >= GameMode::COUNT && !same) continue;
+    const auto& query = mode < GameMode::COUNT ? entry.modes[static_cast<size_t>(mode)] : entry.native_default;
     if (same) return ValidQuery(query, output) ? Link{entry.id, false, entry.revision} : Link{};
     if (!ValidQuery(query, output) || !MatchesRenderSize(render, query.returned)) continue;
     ambiguous |= result.id != 0;

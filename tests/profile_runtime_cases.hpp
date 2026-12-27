@@ -10,6 +10,7 @@
 const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) {
   namespace profile = runtime::profile_ui;
   namespace data = renodx::addons::dlss5::profiles;
+  namespace profile_sr = renodx::addons::dlss5::sr;
   namespace fs = std::filesystem;
   using Json = data::Json;
 
@@ -688,6 +689,12 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
               && runtime::kSetAdaptiveTargetFps.Get() == 109.f && independent_preferences() == preferences,
           "An explicit profile selection applies SR, scene input and FG while preserving dormant ratios and independent preferences.");
     Check(runtime::LiteAutomaticRequested() == (index == 0), "Only the official Lite Slot owns the automatic stage fallback.");
+    const auto expected_mode = index == 0 ? profile_sr::GameMode::BALANCED : profile_sr::GameMode::QUALITY;
+    Check(profile_sr::ResolveRatio(profile_sr::GameMode::UNKNOWN, true).profile == expected_mode
+              && profile_sr::ResolveRatio(profile_sr::Source::FFX, 3).profile == profile_sr::GameMode::UNKNOWN
+              && profile_sr::ResolveRatio(profile_sr::Source::XESS, 103).profile == profile_sr::GameMode::UNKNOWN
+              && runtime::ReadPresentRestoreRaw("NRDLSSSRMode") == "0",
+          "Only the live automatic profile may recommend an SDK mode, without rewriting the game's saved quality.");
     if (index == 0) {
       namespace planner = renodx::addons::dlss5::stage_plan;
       using planner::Stage;
@@ -713,6 +720,8 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
       settle();
       Check(!runtime::LiteAutomaticRequested() && disk().slots[0].overrides.at("NRResolutionScale") == .625f,
             "The manual working scale belongs to the Lite override.");
+      Check(profile_sr::profile_mode.load() == profile_sr::GameMode::BALANCED,
+            "Changing the NR working scale does not cancel the independent SR recommendation.");
       commit(runtime::kSetResolutionScale, .75f);
       settle();
       Check(runtime::LiteAutomatic() && !disk().slots[0].overrides.contains("NRResolutionScale"),
@@ -759,6 +768,8 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
   for (int index = 3; index < 6; ++index) {
     profile::Assign(index, captured, true);
     settle();
+    Check(profile_sr::profile_mode.load() == profile_sr::GameMode::UNKNOWN,
+          "A Custom Slot does not inherit the prior official profile's fallback.");
     Check(profile::state.slots[index].populated && profile::state.slots[index].snapshot == captured,
           "Custom capture stores complete configuration under fixed ID.");
     // The production rename button has no callable data action; reproduce only
@@ -1034,11 +1045,74 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
   Check(profile::state.slots[0].overrides == before_external, "External reload does not rewrite official overrides.");
   settle();
 
+  // Supply only the SDK answer. Profile selection, manual commits and
+  // the native callback below all use the same paths as the player.
+  const auto check_sr_answer = [&](profile_sr::GameMode fallback, profile_sr::RenderExtent expected,
+                                   int game = -1, int manual = -1) {
+    constexpr profile_sr::RenderExtent display{3840, 2160};
+    constexpr profile_sr::RenderExtent performance{1920, 1080};
+    const int sdk_mode = game >= 0 ? game : fallback < profile_sr::GameMode::COUNT ? static_cast<int>(fallback) : manual;
+    profile_sr::RenderExtent original{};
+    const auto mode = profile_sr::GameModeFor(profile_sr::Source::NATIVE, static_cast<uint32_t>(game));
+    const auto selection = profile_sr::ResolveRatio(mode, game < 0);
+    const auto epoch = runtime::profile_commit_epoch.load();
+    const auto count = writes.size();
+    renodx::addons::dlss5::bridge::OwnedParameters map;
+    map.Set(NVSDK_NGX_Parameter_Width, display.width);
+    map.Set(NVSDK_NGX_Parameter_Height, display.height);
+    if (game >= 0) map.Set(NVSDK_NGX_Parameter_PerfQualityValue, game);
+    unsigned calls = 0;
+    const auto before = profile_sr::SizeQuerySnapshot(profile_sr::Source::NATIVE).size_queries;
+    const auto result = profile_sr::native_resolution::GetOptimalSettings(&map, [&](auto* args) {
+      ++calls;
+      int requested = -1;
+      const auto read = args->Get(NVSDK_NGX_Parameter_PerfQualityValue, &requested);
+      Check(requested == sdk_mode, "The actual profile request reaches the SDK callback.");
+      if (NVSDK_NGX_FAILED(read)) return NVSDK_NGX_Result_FAIL_InvalidParameter;
+      switch (requested) {
+        case NVSDK_NGX_PerfQuality_Value_MaxPerf: original = performance; break;
+        case NVSDK_NGX_PerfQuality_Value_Balanced: original = {2227, 1253}; break;
+        case NVSDK_NGX_PerfQuality_Value_MaxQuality: original = {2560, 1440}; break;
+        case NVSDK_NGX_PerfQuality_Value_DLAA: original = display; break;
+        default: return NVSDK_NGX_Result_FAIL_InvalidParameter;
+      }
+      args->Set(NVSDK_NGX_Parameter_OutWidth, original.width);
+      args->Set(NVSDK_NGX_Parameter_OutHeight, original.height);
+      args->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, 1280u);
+      args->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, 720u);
+      args->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, display.width);
+      args->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, display.height);
+      return NVSDK_NGX_Result_Success;
+    });
+    const auto receipt = profile_sr::SizeQuerySnapshot(profile_sr::Source::NATIVE);
+    profile_sr::RenderExtent actual{};
+    int quality = -1;
+    const bool declared = NVSDK_NGX_SUCCEED(map.Get(NVSDK_NGX_Parameter_PerfQualityValue, &quality));
+    Check(calls == 1 && NVSDK_NGX_FAILED(map.Get(NVSDK_NGX_EParameter_PerfQualityValue, &quality))
+              && runtime::profile_commit_epoch.load() == epoch && writes.size() == count,
+          "A single SDK call cannot leak the temporary quality or write to the player's configuration.");
+    if (sdk_mode < 0) {
+      Check(result == NVSDK_NGX_Result_FAIL_InvalidParameter && !declared && receipt.size_queries == before
+                && selection.profile == profile_sr::GameMode::UNKNOWN,
+            "An unconfigured Custom Slot does not supply an inherited quality or record a rejected query.");
+      return;
+    }
+    Check(NVSDK_NGX_SUCCEED(result) && NVSDK_NGX_SUCCEED(map.Get(NVSDK_NGX_Parameter_OutWidth, &actual.width))
+              && NVSDK_NGX_SUCCEED(map.Get(NVSDK_NGX_Parameter_OutHeight, &actual.height))
+              && actual == expected && declared == (game >= 0) && quality == game
+              && selection.profile == fallback && receipt.size_profile == fallback && receipt.size_mode == game
+              && receipt.size_queries == before + 1 && receipt.original == original && receipt.returned == actual,
+          ("The active Slot resolves a bounded NGX answer without changing game or saved intent: "
+              + profile::state.selected + " / " + std::to_string(expected.width) + "x" + std::to_string(expected.height)).c_str());
+  };
+
   // Cycle is the real hotkey boundary, reusing the disk-backed action worker.
   seed();
   Check(profile::Cycle(false), "Unassociated official Cycle starts with Lite.");
   settle();
   Check(profile::active == 0 && disk().selected == "official_lite", "Official Cycle really applies and persists Lite.");
+  check_sr_answer(profile_sr::GameMode::BALANCED, {2227, 1253});
+  check_sr_answer(profile_sr::GameMode::UNKNOWN, {3840, 2160}, NVSDK_NGX_PerfQuality_Value_DLAA);
   runtime::kSetIntensity.Commit(0.625f);
   profile::Observe();
   settle();
@@ -1048,10 +1122,26 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
   settle();
   Check(profile::active == 1 && profile::state.slots[0].overrides == overrides_before_cycle,
         "Cycle preserves autosaved outgoing official overrides.");
+  check_sr_answer(profile_sr::GameMode::QUALITY, {2560, 1440});
   profile::Request(profile::Action::UNDO);
   settle();
   Check(profile::active == 0 && profile::Snapshot() == lite_edited, "Cycle Undo restores outgoing profile and edited values.");
+  check_sr_answer(profile_sr::GameMode::BALANCED, {2227, 1253});
   select(2);
+  check_sr_answer(profile_sr::GameMode::QUALITY, {2560, 1440});
+  check_sr_answer(profile_sr::GameMode::UNKNOWN, {1920, 1080}, NVSDK_NGX_PerfQuality_Value_MaxPerf);
+  Check(runtime::CommitSrResolution(0, 7500, &error), "Apply a personal resolution through the SR menu action.");
+  settle();
+  check_sr_answer(profile_sr::GameMode::UNKNOWN, {2880, 1620}, -1, NVSDK_NGX_PerfQuality_Value_MaxQuality);
+  select(0);
+  check_sr_answer(profile_sr::GameMode::BALANCED, {2227, 1253});
+  select(2);
+  Check(disk().slots[2].overrides.at("NRDLSSSRGlobalRatio") == 7500u, "Max retained the exact personal ratio.");
+  check_sr_answer(profile_sr::GameMode::UNKNOWN, {2880, 1620}, -1, NVSDK_NGX_PerfQuality_Value_MaxQuality);
+  Check(runtime::CommitSrResolution(0, 0, &error), "Restore Auto through the SR menu action.");
+  settle();
+  Check(!disk().slots[2].overrides.contains("NRDLSSSRGlobalRatio"), "Auto clears only the personal size override.");
+  check_sr_answer(profile_sr::GameMode::QUALITY, {2560, 1440});
   Check(profile::Cycle(false), "Official Cycle wraps Max to Lite.");
   settle();
   Check(profile::active == 0, "Official wrap applies Lite.");
@@ -1072,6 +1162,7 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
   Check(profile::Cycle(true), "Custom Cycle skips unsafe and empty slots.");
   settle();
   Check(profile::active == 5 && profile::Snapshot()["NRIntensity"] == 0.75f, "Custom Cycle applies next safe nonempty slot.");
+  check_sr_answer(profile_sr::GameMode::UNKNOWN, {});
   profile::capability_validator = [](const Json&, std::string*) { return false; };
   const auto before_unsafe_cycle = profile::Snapshot();
   const auto undo_before_unsafe_cycle = profile::undo.running_before;
@@ -1113,10 +1204,19 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
   settle();
   Check(profile::active == 5 && profile::Snapshot() == before_unsafe_cycle,
         "Capability is rechecked after asynchronous flush and failure keeps current profile.");
+  check_sr_answer(profile_sr::GameMode::UNKNOWN, {});
   profile::capability_validator = {};
   Check(profile::Cycle(false), "Official Cycle from a custom association starts Lite.");
   settle();
   Check(profile::active == 0, "Cross-family official Cycle selects Lite.");
+
+  check_sr_answer(profile_sr::GameMode::BALANCED, {2227, 1253});
+  profile::Assign(4, {{"NRDLSSSRMode", 6u}});
+  settle();
+  select(4);
+  check_sr_answer(profile_sr::GameMode::UNKNOWN, {3840, 2160}, -1, NVSDK_NGX_PerfQuality_Value_DLAA);
+  select(0);
+  check_sr_answer(profile_sr::GameMode::BALANCED, {2227, 1253});
 
   #include "profile_first_install_cases.hpp"
   #include "profile_reset_cases.hpp"

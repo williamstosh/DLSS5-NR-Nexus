@@ -39595,7 +39595,8 @@ inline void DrawSrResolution(const ui::PanelText& text, const sr::SizeCapability
   const auto& size = output.size;
   const bool unlinked_call = output.last_call && !output.sr_token;
   const auto range = capability.PreciseRange();
-  const bool controllable = !unlinked_call && capability.modes && (range || source == sr::Source::FFX);
+  const bool native_default = source == sr::Source::NATIVE && capability.query.native_default;
+  const bool controllable = !unlinked_call && (capability.modes || native_default) && (range || source == sr::Source::FFX);
   const auto mode = sr::requested_mode.load();
   const bool uniform = sr::unified_ratio.load();
   const auto points = uniform ? sr::global_ratio.load() : 0u;
@@ -39606,9 +39607,15 @@ inline void DrawSrResolution(const ui::PanelText& text, const sr::SizeCapability
   const char* tip = controllable
       ? "Select a quality mode or drag for an exact percentage. Either choice replaces the current size request."
       : "The game sets the render size. Only the current ratio is shown.";
+  const auto profile = native_default ? sr::profile_mode.load() : sr::GameMode::UNKNOWN;
+  const bool automatic = profile < sr::GameMode::COUNT;
+  const auto* follow = automatic ? text.Tr("Auto") : text.Tr("Follows the game");
   const std::string preview = points ? FormatDlssSrPercent(points)
       : saved_modes ? text.Tr("Saved per-mode ratios")
-      : mode && mode < std::size(kDlssSrTargetModes) ? text.Tr(kDlssSrTargetModes[mode]) : text.Tr("Follows the game");
+      : mode && mode < std::size(kDlssSrTargetModes) ? text.Tr(kDlssSrTargetModes[mode])
+      : automatic && capability.accepted && capability.query.size_profile == profile
+          ? std::string(follow) + " · " + text.Tr(kDlssSrTargetModes[static_cast<size_t>(profile) + 1])
+          : follow;
   const auto actual = RenderRatioLabel(size);
   const auto* label = controllable ? "Render resolution" : "Actual render ratio";
   if (unlinked_call) {
@@ -39635,7 +39642,7 @@ inline void DrawSrResolution(const ui::PanelText& text, const sr::SizeCapability
       ImGui::TextWrapped("%s", preview.c_str());
     }
   } else if (ImGui::BeginCombo("##value", preview.c_str(), ImGuiComboFlags_HeightLarge)) {
-    if (ImGui::Selectable(text.Tr("Follows the game"), !manual)) commit(0, 0);
+    if (ImGui::Selectable(follow, !manual)) commit(0, 0);
     for (uint32_t index = 1; index <= sr::GAME_MODE_COUNT; ++index) {
       const auto target = static_cast<sr::GameMode>(index - 1);
       if (!capability.Allows(target, source)) continue;
@@ -39662,7 +39669,7 @@ inline void DrawSrResolution(const ui::PanelText& text, const sr::SizeCapability
     }
     ImGui::EndCombo();
   }
-  if (manual && ui::ResetButton("reset", text.Tr("Follows the game"))) commit(0, 0);
+  if (manual && ui::ResetButton("reset", follow)) commit(0, 0);
   if (!error.empty()) ImGui::TextWrapped("%s", text.Tr(error.c_str()));
   ImGui::PopID();
 }
@@ -46944,6 +46951,7 @@ inline void LoadConfiguration() {
   const bool empty_pipeline = first_install_evidence == profile_ui::FirstInstallEvidence::PROVEN_EMPTY
       && global_writable && pipeline_preset::FirstEnable(true, fg_raw);
   const bool new_pipeline = empty_pipeline && profiles::ProfileRootAbsent();
+  profile_ui::PublishSrRecommendation(new_pipeline ? 1 : -1);
   if (new_pipeline) {
     independent_fg_enabled.store(1u);
     sr::enabled.store(true);

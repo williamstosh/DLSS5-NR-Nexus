@@ -58,7 +58,7 @@ void CheckSizeOwner() {
   map.Set(NVSDK_NGX_Parameter_PerfQualityValue, 2);
   map.Set(NVSDK_NGX_Parameter_Width, display.width);
   map.Set(NVSDK_NGX_Parameter_Height, display.height);
-  sr::native_resolution::GetOptimalSettings(&map, [](auto* parameters) {
+  const auto native_defaults = [](auto* parameters) {
     parameters->Set(NVSDK_NGX_Parameter_OutWidth, 1280u);
     parameters->Set(NVSDK_NGX_Parameter_OutHeight, 720u);
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, 960u);
@@ -66,7 +66,8 @@ void CheckSizeOwner() {
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, 1440u);
     parameters->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, 810u);
     return NVSDK_NGX_Result_Success;
-  }, id);
+  };
+  sr::native_resolution::GetOptimalSettings(&map, native_defaults, id);
   sr::Binding binding{.token = 73, .source = source, .api = api, .render_width = 960, .render_height = 540,
                       .output_width = display.width, .output_height = display.height, .game_mode = QUALITY};
   sr::BindSizeOwner(binding, &module, device, &create);
@@ -104,6 +105,65 @@ void CheckSizeOwner() {
         "a separate-map diagnostic requires a two-axis match");
   status.render_width = 1100;
   Check(read().modes && !read().accepted, "direct map evidence distinguishes support from applied size");
+  sr::global_ratio = 0;
+  sr::preset = sr::RECOMMENDED_PRESET;
+  for (const auto profile : {BALANCED, QUALITY}) {
+    map.Reset();
+    map.Set(NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, &callback);
+    map.Set(NVSDK_NGX_Parameter_Width, display.width);
+    map.Set(NVSDK_NGX_Parameter_Height, display.height);
+    sr::profile_mode = profile;
+    // Deliberately differ from the standard fractions. The SDK's own
+    // dimensions must reach Create and Evaluate unchanged.
+    const auto target = profile == BALANCED ? sr::RenderExtent{1120, 630} : sr::RenderExtent{1296, 729};
+    sr::native_resolution::GetOptimalSettings(&map, [&](auto* parameters) {
+      Check(Value(*parameters, NVSDK_NGX_Parameter_PerfQualityValue) == static_cast<int>(profile),
+            "the SDK receives the profile's native quality when the game supplies none");
+      const auto result = native_defaults(parameters);
+      parameters->Set(NVSDK_NGX_Parameter_OutWidth, target.width);
+      parameters->Set(NVSDK_NGX_Parameter_OutHeight, target.height);
+      return result;
+    }, id);
+    const auto suggestion = sr::SizeQuerySnapshot(source);
+    Check(suggestion.native_default && suggestion.size_mode == -1 && suggestion.size_profile == profile
+              && suggestion.original == target && suggestion.returned == target
+              && sr::SizeQuerySnapshot(source, QUALITY).returned == size.query.returned,
+          "a default recommendation does not invent a game mode or overwrite an enumerated mode");
+    Check(!sizes::Native(api, &module, device, &create, UNKNOWN, target, display).id,
+          "a matching extent cannot attribute a mode-less query to a different map");
+
+    // Swap the query roles at Create just as the NGX client does.
+    for (const auto input : {target, sr::RenderExtent{960, 540}}) {
+      map.Set(NVSDK_NGX_Parameter_Width, input.width);
+      map.Set(NVSDK_NGX_Parameter_Height, input.height);
+      map.Set(NVSDK_NGX_Parameter_OutWidth, display.width);
+      map.Set(NVSDK_NGX_Parameter_OutHeight, display.height);
+      sr::Binding observed;
+      auto* handle = reinterpret_cast<NVSDK_NGX_Handle*>(&map);
+      sr::CallCreate(api, NVSDK_NGX_Feature_SuperSampling, &map, &handle, &observed, [&] {
+        Check(Value(map, NVSDK_NGX_Parameter_PerfQualityValue) == -1
+                  && Value(map, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance) == (input == target ? 11 : 13),
+              "Recommended uses K for the submitted profile size and M if the game keeps its 1:2 input");
+        return NVSDK_NGX_Result_Success;
+      });
+      sr::BindSizeOwner(observed, &module, device, &map);
+      map.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, input.width);
+      map.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, input.height);
+      sr::ObserveEvaluation(observed, &map, NVSDK_NGX_Result_Success, 200);
+      const auto current = sr::Snapshot();
+      const auto evidence = sr::SizingFor(current, observed.token, device, display, 201);
+      Check(evidence.accepted == (input == target) && evidence.mode == UNKNOWN
+                && evidence.Allows(QUALITY, source) && !evidence.Allows(NATIVE_AA, source) && evidence.PreciseRange()
+                && current.render_width == input.width && current.render_height == input.height
+                && current.output_width == display.width && current.output_height == display.height,
+            "only the two evaluated axes prove the recommendation was used within the owned SDK bounds");
+      sr::Forget(observed);
+    }
+  }
+  sr::preset = 0;
+  sr::profile_mode = UNKNOWN;
+  status.size_revision = sizes::state.serial.load();
+  Check(read().modes, "a mode-less callback does not displace a separate explicit Quality query");
   sizes::ReleaseGetter(1);
   Check(!read().modes, "unloading the SDK revokes old sizing evidence");
   sizes::Device(&host);
@@ -529,6 +589,9 @@ int main() {
       bool legacy = false;
       bool fail = false;
       bool explicit_zero = false;
+      bool missing = false;
+      bool alternate = false;
+      int supplied = -1;
     };
     const auto run_query = [&](const Query& input) {
       query.Reset();
@@ -540,13 +603,29 @@ int main() {
       query.Set(input.legacy ? LEGACY_CALLBACK_KEY : SR_CALLBACK_KEY, address);
       query.Set(width, 3840u);
       query.Set(height, 2160u);
-      query.Set(mode, input.mode);
+      if (!input.missing) query.Set(mode, input.mode);
+      if (input.alternate) query.Set(input.legacy ? MODE : NVSDK_NGX_EParameter_PerfQualityValue, input.mode);
+      const auto game_mode = input.missing ? -1 : input.mode;
       int queries = 0;
       const auto expected = (input.fail ? NVSDK_NGX_Result_FAIL_InvalidParameter : NVSDK_NGX_Result_Success);
       const auto result = resolution::GetOptimalSettings(&query, [&](NVSDK_NGX_Parameter* map) {
         ++queries;
-        Check(map == &query && Value(*map, width) == 3840 && Value(*map, height) == 2160
-                  && Value(*map, mode) == input.mode, "the game map, display dimensions and mode reach the SDK intact");
+        const bool view = input.supplied >= 0;
+        Check((map != &query) == view && Value(*map, width) == 3840 && Value(*map, height) == 2160
+                  && Value(*map, mode) == (view ? input.supplied : game_mode),
+              "the SDK receives the original dimensions and only a missing quality uses a call-local view");
+        if (view) {
+          unsigned encoded = UINT32_MAX;
+          Check(NVSDK_NGX_SUCCEED(map->Get(NVSDK_NGX_EParameter_PerfQualityValue, &encoded))
+                    && encoded == static_cast<unsigned>(input.supplied) && Value(*map, MODE) == input.supplied
+                    && Value(query, MODE) == -1 && Value(query, NVSDK_NGX_EParameter_PerfQualityValue) == -1,
+                "both quality names exist only inside the callback");
+          map->Set(NVSDK_NGX_Parameter_PerfQualityValue, 0);
+          map->Set(NVSDK_NGX_EParameter_PerfQualityValue, 0u);
+          map->Set(NVSDK_NGX_EParameter_RTXValue, 1);
+          Check(Value(query, NVSDK_NGX_EParameter_RTXValue) == 1,
+                "the adjacent encoded key is forwarded to the SDK-owned map");
+        }
         map->Set(out_width, input.original.width);
         map->Set(out_height, input.original.height);
         map->Set(NVSDK_NGX_Parameter_Sharpness, .375f);
@@ -561,7 +640,8 @@ int main() {
         set_bound(MAX_HEIGHT, input.maximum.height);
         return expected;
       });
-      Check(queries == 1 && result == expected && Value(query, mode) == input.mode
+      Check(queries == 1 && result == expected && Value(query, mode) == game_mode
+                && Value(query, input.legacy ? MODE : NVSDK_NGX_EParameter_PerfQualityValue) == (input.alternate ? input.mode : -1)
                 && resolution::Callback(&query) == address, "one SDK query preserves its result, mode and callback");
       const auto preserved = [&](const char* key, uint32_t value) {
         return Value(query, key) == (value || input.explicit_zero ? static_cast<int>(value) : -1);
@@ -642,6 +722,41 @@ int main() {
           "unknown modes, SDK errors and invalid answers cannot report a successful override");
     sr::global_ratio = 0;
     Check(run_query(quality) == QUALITY, "a blank unified ratio leaves the SDK answer intact");
+    constexpr sr::RenderExtent DISPLAY{3840, 2160};
+    const Query provider_default{.missing = true};
+    Check(run_query(provider_default) == PERFORMANCE, "upgrading alone does not arm a recommendation");
+    for (const auto profile : {sr::GameMode::BALANCED, sr::GameMode::QUALITY}) {
+      sr::profile_mode = profile;
+      const auto expected = profile == sr::GameMode::BALANCED ? sr::RenderExtent{2240, 1260} : sr::RenderExtent{2592, 1458};
+      const int supplied = static_cast<int>(profile);
+      const Query automatic{.original = expected, .missing = true, .supplied = supplied};
+      Check(run_query({}) == PERFORMANCE && run_query(quality) == QUALITY
+                && run_query({.mode = 5, .original = DISPLAY, .maximum = DISPLAY}) == DISPLAY
+                && run_query({.mode = 99}) == PERFORMANCE
+                && run_query({.missing = true, .alternate = true}) == PERFORMANCE,
+            "game Performance, Quality, DLAA and other explicit keys all beat a profile suggestion");
+      Check(run_query(automatic) == expected
+                && run_query({.original = expected, .legacy = true, .missing = true, .supplied = supplied}) == expected
+                && !sr::requested_mode && !sr::global_ratio && sr::AllowsTemporalInput(false) && sr::AllowPresentDlaa(),
+            "a mode-less callback answers the profile inside the SDK range without changing other input requests");
+      Check(run_query({.maximum = PERFORMANCE, .missing = true, .supplied = supplied}) == PERFORMANCE
+                && run_query({.minimum = {}, .missing = true, .supplied = supplied}) == PERFORMANCE
+                && run_query({.fail = true, .missing = true, .supplied = supplied}) == PERFORMANCE,
+            "a failed or bounded query cannot be forced to use a profile");
+      sr::requested_mode = 1;
+      Check(run_query({.missing = true, .supplied = 0}) == PERFORMANCE,
+            "an explicit Performance request wins over the profile");
+      sr::requested_mode = static_cast<uint32_t>(sr::GameMode::ULTRA_QUALITY_PLUS) + 1;
+      Check(run_query(provider_default) == PERFORMANCE, "a XeSS-only request is never passed to NGX");
+      sr::requested_mode = 0;
+      sr::global_ratio = 7500;
+      Check(run_query({.original = QUALITY, .missing = true, .supplied = 2}) == UNIFIED
+                && run_query({.original = QUALITY, .maximum = QUALITY, .missing = true, .supplied = 2}) == QUALITY,
+            "an exact ratio uses the SDK's quality range without widening it");
+      sr::global_ratio = 0;
+      Check(run_query(automatic) == expected, "restoring Auto releases the override at the next SDK query");
+    }
+    sr::profile_mode = sr::GameMode::UNKNOWN;
     sr::unified_ratio = false;
     Check(run_query({.legacy = true}) == QUALITY && Value(query, NVSDK_NGX_Parameter_OutWidth) == -1,
           "legacy encoded fields retain the per-mode setting and do not materialize named outputs");

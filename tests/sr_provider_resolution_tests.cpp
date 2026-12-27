@@ -260,6 +260,23 @@ int main() {
   CHECK(input(module, &DISPLAY, 106, &actual) == 0 && actual == ROUNDED);
   sr::global_ratio = 0;
   CHECK(ratio2(1) == 1.5f && input(module, &DISPLAY, 103, &actual) == 0 && actual == GAME);
+  {
+    // An application can enumerate every quality before selecting one.
+    // Neither a valid 1:1 input nor Performance belongs to the profile.
+    auto owner = sr::sizing::Register(sr::Source::FFX, sr::Api::DX12, module, context, 0, nullptr, DISPLAY);
+    CHECK(owner);
+    for (const auto profile : {BALANCED, QUALITY}) {
+      sr::profile_mode = profile;
+      for (uint32_t mode = 0; mode <= 4; ++mode) {
+        ratio_query.qualityMode = size_query.qualityMode = mode;
+        CHECK(query(&context, &ratio_query.header) == 0 && ratio == SdkRatio(mode));
+        CHECK(query(&context, &size_query.header) == 0 && actual == SdkSize(DISPLAY.width, DISPLAY.height, mode));
+        CHECK(ratio3(mode) == SdkRatio(mode) && (!mode || ratio2(mode) == SdkRatio(mode)));
+      }
+      CHECK(input(module, &DISPLAY, 103, &actual) == 0 && actual == GAME);
+    }
+    sr::profile_mode = UNKNOWN;
+  }
   sr::unified_ratio = false;
   CHECK(ratio2(1) == 2.f && ratio3(0) == 1.f);
 

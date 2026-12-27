@@ -18,9 +18,10 @@ struct QueryRatioRange {
 // ratio units. The caller must verify output/provider generation and mode.
 inline constexpr QueryRatioRange ProjectQueryRatioRange(Source source, const QueryStatus& evidence,
                                                          RenderExtent output, bool matching_query) noexcept {
-  if (!matching_query || !evidence.size_queries || evidence.size_mode < 0 || evidence.output != output
+  const bool native_default = source == Source::NATIVE && evidence.native_default;
+  if (!matching_query || !evidence.size_queries || evidence.output != output
       || (source != Source::NATIVE && source != Source::XESS)
-      || GameModeFor(source, static_cast<uint32_t>(evidence.size_mode)) == GameMode::UNKNOWN) return {};
+      || (!native_default && GameModeFor(source, static_cast<uint32_t>(evidence.size_mode)) == GameMode::UNKNOWN)) return {};
 
   const auto& minimum = evidence.minimum;
   const auto& maximum = evidence.maximum;

@@ -87,7 +87,8 @@
     settle();
     const auto installed = disk();
     const auto installed_path = profile::storage_path;
-    Check(profile::active == 1 && installed.selected == data::SLOT_IDS[1]
+    Check(profile::active == 1 && renodx::addons::dlss5::sr::profile_mode.load() == renodx::addons::dlss5::sr::GameMode::QUALITY
+              && installed.selected == data::SLOT_IDS[1]
               && installed.last_applied == profile::Snapshot() && installed.slots[1].overrides.empty()
               && profile::notice == "Restart required",
           "Deferred first use saves a complete Balanced request and reports the need to restart.");
@@ -127,6 +128,7 @@
     seed();
     write_ini(existing + "NRHookPoint=0\r\n");
     Check(runtime::first_install_evidence == Evidence::EXISTING && runtime::hook_point.load() == runtime::kHookUpscaled
+              && renodx::addons::dlss5::sr::profile_mode.load() == renodx::addons::dlss5::sr::GameMode::UNKNOWN
               && runtime::preset.load() == 2u && runtime::nr_resolution_scale.load() == 0.67f
               && !runtime::ReadPresentRestoreRaw("NRUnifiedDLSSSR") && !runtime::ReadPresentRestoreRaw("NRIndependentFG"),
           "An existing INI keeps its explicit location and does not acquire SR or FG requests.");

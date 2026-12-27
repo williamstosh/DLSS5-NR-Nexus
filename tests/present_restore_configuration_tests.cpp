@@ -2142,6 +2142,7 @@ int main(int argc, char** argv) {
       Check(runtime::first_install_evidence == runtime::profile_ui::FirstInstallEvidence::PROVEN_EMPTY
                 && runtime::kSetEnabled.Get() == 1.f && runtime::kSetSceneFeed.Get() == 1.f
                 && runtime::kSetUnifiedDlssSr.Get() == 1.f && runtime::kSetDlssSrMode.Get() == 0.f
+                && renodx::addons::dlss5::sr::profile_mode.load() == renodx::addons::dlss5::sr::GameMode::QUALITY
                 && runtime::kSetDlssSrPreset.Get() == 100.f && runtime::kSetDlssSrUnifiedRatio.Get() == 1.f
                 && runtime::kSetDlssSrGlobalRatio.Get() == 0.f && runtime::present_frames.load() == 1u
                 && runtime::kSetIndependentFg.Get() == 1.f && runtime::kSetFgInput.Get() == 5.f

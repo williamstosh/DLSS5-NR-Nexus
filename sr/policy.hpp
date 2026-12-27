@@ -314,6 +314,16 @@ inline SizeCapability SizingFor(const Status& status, uint64_t token, uintptr_t 
       return {.mode = status.game_mode, .query = query, .unattributed_query = true};
     }
     SizeCapability result{.mode = status.game_mode};
+    if (entry.source == Source::NATIVE && status.game_mode == GameMode::UNKNOWN) {
+      if (!sizing::ValidQuery(entry.native_default, output)) return {};
+      result.query = entry.native_default;
+      // A missing quality is supplied before the SDK query. Its answer
+      // can reach the game unchanged and still match the submitted input.
+      const bool requested = result.query.size_profile <= GameMode::NATIVE_AA || result.query.size_requested <= GameMode::NATIVE_AA
+          || result.query.original != result.query.returned;
+      result.accepted = requested && MatchesRenderSize(render, result.query.returned);
+      return result;
+    }
     // FFX does not declare a game mode during Dispatch. A size match can
     // identify one query, but cannot prove which menu mode the game chose.
     size_t matches = 0;

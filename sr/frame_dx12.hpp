@@ -14,22 +14,6 @@ namespace renodx::addons::dlss5::sr {
 // address streams by (Source::FFX, context), including after address reuse.
 inline std::atomic_uintptr_t next_ffx_lifetime{1};
 
-// Map the submitted render area to NGX PerfQuality at feature creation.
-// This does not identify which mode the player selected in the game.
-inline constexpr int QualityFromDimensions(uint32_t render_width, uint32_t render_height,
-                                           uint32_t output_width, uint32_t output_height) noexcept {
-  if (render_width == 0 || render_height == 0 || render_width > output_width || render_height > output_height) {
-    return -1;
-  }
-  if (render_width == output_width && render_height == output_height) return 5;  // DLAA
-  // Match the recommendation boundaries for a dimension-derived mode.
-  const uint64_t input = render_width, output = output_width;
-  if (input * 8 >= output * 5) return 2;     // Quality
-  if (input * 50 >= output * 27) return 1;  // Balanced
-  if (input * 12 >= output * 5) return 0;   // Performance
-  return 3;                      // Ultra Performance
-}
-
 // Resources are borrowed for this call. The caller expects each incoming
 // state back and reads the specified rectangle of output after the call.
 struct ResourceDx12 {

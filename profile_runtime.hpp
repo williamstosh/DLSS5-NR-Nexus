@@ -448,7 +448,22 @@ inline bool LitePlacement(int index, const data::Slot& slot) {
       && !slot.overrides.contains("NRFollowInputRes") && !slot.overrides.contains("NRResolutionScale");
 }
 
+inline void PublishSrRecommendation(int index) {
+  const auto mode = index >= 0 && index < 3 && !bridge::IsCarrierProcess()
+      ? sr::RequestedMode(data::RECOMMENDED_SR_MODES[index]) : sr::GameMode::UNKNOWN;
+  if (sr::profile_mode.load(std::memory_order_relaxed) != mode) sr::profile_mode.store(mode, std::memory_order_release);
+}
+
 inline void PublishPlacement() {
+  if (loaded && !first_install.pending) {
+    // Keep the initial recommendation while fresh storage and device
+    // capability discovery are still converging on the same request.
+    const bool startup = fresh_storage && first_install_startup && !first_install_startup->deferred
+        && CurrentFirstInstallEvidence() == FirstInstallEvidence::PROVEN_EMPTY;
+    const bool official = active >= 0 && active < 3
+        && state.slots[active].template_version >= data::kFirstPipelineTemplateVersion;
+    PublishSrRecommendation(official ? active : startup && active < 0 ? 1 : -1);
+  }
   const auto& slot = state.slots[0];
   const bool automatic = slot.template_version >= data::kFirstPipelineTemplateVersion && LitePlacement(active, slot);
   if (automatic != LiteAutomaticRequested()) lite_automatic_requested.store(automatic, std::memory_order_release);
