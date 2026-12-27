@@ -178,6 +178,8 @@ struct ProbeSummary {
   bool before_probe = false;
   uint32_t probes = 0, pass = 0, shader = 0;
   uint32_t taa_srvs = 0, globals_registers = 0, view_registers = 0;
+  uint32_t auxiliary = 0, gaps = 0, gap_pass = 0, gap_shader = 0;
+  const char* gap_reason = "";
   bool compute = false, history = false, depth = false, motion = false, layout = false;
   bool accepted = false, confirmed = false;
   size_t steps = 0;
@@ -310,6 +312,17 @@ class Tracker {
     if (pass->other_views) step.other = true;
     step.clipped |= clipped;
     step.preserves = preserves;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (summary.probes) {
+      if (reader) summary.auxiliary += reader->auxiliary;
+      if (step.clipped && !summary.gaps++) {
+        summary.gap_pass = pass->index;
+        summary.gap_shader = pass->shader.crc32;
+        summary.gap_reason = missing ? "image_view" : unknown_shader ? "shader"
+                             : count == graph::kReads ? "capacity" : "mip_or_identity";
+      }
+    }
+#endif
     scene.trace.Record(step);
     if (motion && depth && !multiple && !step.other && !step.clipped && !preserves && step.temporal
         && step.pipeline && depth->draws >= policy::kMinSceneDraws && !depth->conflicting && depth->width && depth->height) {

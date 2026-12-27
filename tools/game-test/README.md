@@ -437,7 +437,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 | --- | --- |
 | `dx11.engine`、`dx11.graph` | 分别记录引擎证据与显示链候选。引擎有竞争或模块不完整时，单靠布局无法接管。已有有效输入时图可不活动。 |
 | `dx11.graph.probes`、`matches`、`confirmed` | 依次累计检测到时域候选的次数、通过相邻帧验证的次数和最终显示链确认的帧数。`commands` 累计观察窗口内的间接绘制（`draw`、`draw_indexed`）、间接计算（`dispatch`）、二级命令列表（`secondary`）及剩余未知类型。 |
-| `dx11.graph.last_probe` | 最近一个包含候选且已收图的基础帧，未出现时省略。暂停观察时仍保留，先核对 `epoch` 和 `sequence`。这里的 `probes` 与 `commands` 仅计该帧。`first_command` 非空时，`before_probe` 表示该命令早于首个候选。`previous` 显示选中候选（未选中时取首个）的历史输入、深度、运动、着色器及布局匹配。`accepted` 是执行时判定，`confirmed` 是当前显示链复核。若 `incomplete`，查看 `reason` 和 `commands`。若链路完整，结合 `visited`、`temporal`、`leading_depths`、`motion_tied` 检查是否有唯一来源。 |
+| `dx11.graph.last_probe` | 最近一个包含候选且已收图的基础帧，未出现时省略。暂停观察时仍保留，先核对 `epoch` 和 `sequence`。这里的 `probes` 与 `commands` 仅计该帧。`first_command` 非空时，`before_probe` 表示该命令早于首个候选。`previous` 显示选中候选（未选中时取首个）的历史输入、深度、运动、着色器及布局匹配。`accepted` 是执行时判定，`confirmed` 是当前显示链复核。`globals_registers`、`view_registers` 是着色器反射的寄存器数，不等于实际缓冲分配。若 `incomplete`，查看 `reason` 和 `commands`。`after_probe` 从首个候选后统计可排除的辅助读取 `auxiliary` 和读取缺口 `gaps`，并记录首个缺口的 Pass、着色器和原因。这一统计涵盖后续各 Pass，需另查它们是否在显示链上。若链路完整，结合 `visited`、`temporal`、`leading_depths`、`motion_tied` 检查是否有唯一来源。 |
 | `dx11.audit` | `depth_direction_known` 是远近方向，`depth_orientation_known` 是相对当前时域颜色的行序。运动编码审核、相机相位 `phase_known`、运动是否含抖动 `motion_convention_known` 分开判定。只在对应判定成立时解释 `depth_flipped` 和 `raw_includes_jitter`。 |
 | `dx11.audit.motion_checks`、`motion_receipts`、`motion_deliveries` | 依次为尝试非阻塞读取、取得当帧覆盖回执和发布给下游的次数。可用时 `coverage` 按像素区分游戏、重建和未知。缺少回执时不沿用上帧计数。 |
 | `outputs[].consumers` | 在 NR、SR、FG 各自的消费点记录实际使用的运动和深度。图命中、发布和准备引导均不能代替消费记录。 |

@@ -85,6 +85,11 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE) {
       Check(role.accepted == (n >= 4) && proof.confirmed == (n == 4 && !missing)
             && tracker.scene.last.incomplete == missing, "wrong distinction between LUT and unreadable image");
       if (n == 4) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        Check(tracker.summary.auxiliary == 1 && tracker.summary.gaps == unsigned(missing)
+              && (!missing || (tracker.summary.gap_pass == 2 && tracker.summary.gap_shader == 27)),
+              "missing post-process diagnostics");
+#endif
         return;
       }
       continue;

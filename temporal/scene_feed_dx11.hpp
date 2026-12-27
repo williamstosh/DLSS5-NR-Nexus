@@ -415,6 +415,8 @@ inline nlohmann::json GraphStatus() {
         {"epoch", probe.frame.epoch}, {"sequence", probe.frame.sequence}, {"probes", probe.probes},
         {"stage", probe.compute ? "cs" : "ps"}, {"shader", probe.shader}, {"pass", probe.pass},
         {"taa_srvs", probe.taa_srvs}, {"globals_registers", probe.globals_registers}, {"view_registers", probe.view_registers},
+        {"after_probe", {{"auxiliary", probe.auxiliary}, {"gaps", probe.gaps}, {"first_pass", probe.gap_pass},
+                         {"first_shader", probe.gap_shader}, {"first_reason", probe.gap_reason}}},
         {"commands", commands(probe.commands)}, {"first_command", probe.first_command}, {"before_probe", probe.before_probe},
         {"previous", {{"history", probe.history}, {"depth", probe.depth}, {"motion", probe.motion}, {"layout", probe.layout}}},
         {"accepted", probe.accepted}, {"confirmed", probe.confirmed}, {"steps", probe.steps}, {"candidates", probe.candidates},
