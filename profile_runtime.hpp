@@ -1448,6 +1448,10 @@ inline std::string SlotLabel(int index, bool compact = false) {
   if (status == nullptr)
     return name;
   if (compact) {
+    // The whole slot name is more important than its old parenthetical.
+    // A plus means this empty slot can be created; its existing tooltip gives
+    // the full localized status and left/right click actions.
+    if (std::string_view(status) == "Empty slot") return name + " +";
     if (save_failed)
       return name + " !";
     if (dirty || Busy())

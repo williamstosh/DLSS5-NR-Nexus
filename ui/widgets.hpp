@@ -1421,14 +1421,29 @@ inline int NavigationTabs(const char* id, const char* const* english, int count,
   }
   const float available = ImGui::CalcItemWidth();
   const float font = ImGui::GetFontSize();
-  const ImVec2 padding = ImGui::GetStyle().FramePadding;
-  const float icon_size = font * .88f;
-  const float icon_gap = font * .33f;
+  const ImVec2 padding((std::min)(ImGui::GetStyle().FramePadding.x, font * .25f),
+                       ImGui::GetStyle().FramePadding.y);
+  const float icon_size = font * .82f;
+  const float icon_gap = font * .25f;
   const float leading = icon_size + icon_gap;
   const auto width_for = [&](int columns) {
     return (std::max)(1.f, (available - kGap * static_cast<float>(columns - 1)) / static_cast<float>(columns));
   };
-  const int columns = (widest + leading + padding.x * 2.f <= width_for(count) ? count : (count + 1) / 2);
+  const float full_label_width = width_for(count) - leading - padding.x * 2.f;
+  bool one_row = widest <= full_label_width;
+  if (!one_row && full_label_width >= font * 5.5f) {
+    // A wide row may accommodate a single longer translated caption on two
+    // lines, instead of wasting another complete row of three oversized tabs.
+    int single_line = 0;
+    bool fits_two = true;
+    for (int index = 0; index < count; ++index) {
+      const auto size = ImGui::CalcTextSize(labels[index], nullptr, false, full_label_width);
+      single_line += size.y <= font + 1.f;
+      fits_two &= size.y <= 2.f * font + 1.f;
+    }
+    one_row = fits_two && single_line >= count - 1;
+  }
+  const int columns = (one_row ? count : (count + 1) / 2);
   const float width = width_for(columns);
   const float wrap_width = (std::max)(1.f, width - leading - padding.x * 2.f);
   std::array<ImVec2, kMaxTabs> sizes{};

@@ -135,7 +135,7 @@ void RunChainUxCases(const Check& check) {
       "Overview", "Neural Rendering", "Upscaling", "Frame Gen", "General", "Diagnostics"};
   for (int language = 0; language < 15; ++language) {
     ui::SelectLanguage(language);
-    for (const float width : {450.f, 1080.f}) {
+    for (const float width : {450.f, 1000.f, 1080.f}) {
       for (const float size : {14.f, 22.f, 26.f}) {
         ImGui::GetStyle().FontSizeBase = size;
         ImGui::NewFrame();
@@ -151,8 +151,17 @@ void RunChainUxCases(const Check& check) {
         for (const auto* label : future_pages) {
           longest = (std::max)(longest, ImGui::CalcTextSize(ui::Tr(label)).x);
         }
-        const bool wrapped = longest + ImGui::GetFontSize() * 1.21f
-            + ImGui::GetStyle().FramePadding.x * 2.f > full_width;
+        const float font = ImGui::GetFontSize();
+        const float label_room = full_width - font * 1.07f
+            - (std::min)(ImGui::GetStyle().FramePadding.x, font * .25f) * 2.f;
+        int single = 0;
+        bool two = true;
+        for (const auto* label : future_pages) {
+          const float lines = ImGui::CalcTextSize(ui::Tr(label), nullptr, false, label_room).y;
+          single += lines <= font + 1.f;
+          two &= lines <= 2.f * font + 1.f;
+        }
+        const bool wrapped = longest > label_room && !(label_room >= font * 5.5f && single >= 5 && two);
         const int columns = (wrapped ? 3 : 6);
         const float cell = (item_width - 2.f * (columns - 1)) / columns;
         check(ui::NavigationTabs("##navigation", future_pages, 6, 0) == -1,
