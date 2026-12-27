@@ -60,3 +60,54 @@ Pending|Ausstehend|En attente|Pendiente|In attesa|Pendente|Ожидает|Изч
 Saved|Gespeichert|Enregistré|Guardado|Salvato|Salvo|Сохранено|Запазено|Shranjeno|Kaydedildi|บันทึกแล้ว|保存済み|저장됨|已保存|已儲存
 Launched|Gestartet|Lancé|Iniciado|Avviato|Iniciado|Запущено|Стартирано|Zagnano|Başlatıldı|เริ่มแล้ว|起動済み|실행됨|已启动|已啟動
 Review and edit the report before sharing. Nothing is uploaded automatically.|Bericht vor dem Teilen prüfen und bearbeiten. Nichts wird automatisch hochgeladen.|Vérifiez et modifiez le rapport avant de le partager. Aucun envoi automatique.|Revisa y edita el informe antes de compartirlo. No se sube nada automáticamente.|Controlla e modifica prima di condividere. Nessun caricamento automatico.|Revise e edite o relatório antes de compartilhar. Nada é enviado automaticamente.|Проверьте и отредактируйте отчёт перед отправкой. Автоматической загрузки нет.|Прегледайте и редактирайте доклада преди споделяне. Няма автоматично качване.|Pred deljenjem preglejte in uredite poročilo. Ni samodejnega nalaganja.|Paylaşmadan önce raporu inceleyip düzenleyin. Otomatik yükleme yok.|ตรวจและแก้ไขรายงานก่อนแชร์ ไม่มีการอัปโหลดอัตโนมัติ|共有前にレポートを確認・編集してください。自動アップロードはありません。|공유하기 전에 보고서를 검토하고 편집하세요. 자동 업로드는 없습니다.|分享前请检查并编辑报告，不会自动上传任何内容。|分享前請檢查並編輯報告，不會自動上傳任何內容。
+API and runtime|API und Laufzeit|API et exécution|API y entorno|API e runtime|API e runtime|API и среда выполнения|API и среда за изпълнение|API in izvajalno okolje|API ve çalışma zamanı|API และรันไทม์|APIとランタイム|API 및 런타임|API 与运行库|API 與執行階段
+Bridge enabled|Bridge aktiviert|Bridge activé|Bridge activado|Bridge attivo|Bridge ativado|Bridge включён|Bridge е включен|Bridge omogočen|Bridge etkin|เปิดใช้ Bridge|Bridge有効|Bridge 활성화|启用 Bridge|啟用 Bridge
+Display|Anzeige|Affichage|Pantalla|Schermo|Exibição|Дисплей|Дисплей|Zaslon|Ekran|จอแสดงผล|表示|디스플레이|显示|顯示
+Follow game|Spiel folgen|Suivre le jeu|Seguir el juego|Segui il gioco|Seguir o jogo|Как в игре|Следвай играта|Sledi igri|Oyunu takip et|ตามเกม|ゲームに従う|게임 설정 따르기|跟随游戏|跟隨遊戲
+foreign|Fremd|Externe|Externo|Esterno|Externo|Сторонний|Външен|Zunanji|Harici|ภายนอก|外部|외부|外部|外部
+Hook|Hook|Hook|Hook|Hook|Hook|Перехват|Прихващане|Prestrezanje|Kanca|ฮุก|フック|후크|介入点|介入點
+Hotkeys|Tastenkürzel|Raccourcis clavier|Atajos|Tasti rapidi|Atalhos|Горячие клавиши|Бързи клавиши|Bližnjice|Kısayollar|ปุ่มลัด|ホットキー|단축키|快捷键|快捷鍵
+Interface|Oberfläche|Interface|Interfaz|Interfaccia|Interface|Интерфейс|Интерфейс|Vmesnik|Arayüz|ส่วนติดต่อ|インターフェース|인터페이스|界面|介面
+Model|Modell|Modèle|Modelo|Modello|Modelo|Модель|Модел|Model|Model|โมเดล|モデル|모델|模型|模型
+Model A|Modell A|Modèle A|Modelo A|Modello A|Modelo A|Модель A|Модел A|Model A|Model A|โมเดล A|モデル A|모델 A|模型 A|模型 A
+Model B|Modell B|Modèle B|Modelo B|Modello B|Modelo B|Модель B|Модел B|Model B|Model B|โมเดล B|モデル B|모델 B|模型 B|模型 B
+Modern|Modern|Moderne|Moderno|Moderno|Moderno|Современный|Модерен|Sodobno|Modern|ทันสมัย|モダン|현대식|现代|現代
+Motion estimation|Bewegungsschätzung|Estimation du mouvement|Estimación de movimiento|Stima del movimento|Estimativa de movimento|Оценка движения|Оценка на движението|Ocena gibanja|Hareket tahmini|การประมาณการเคลื่อนไหว|モーション推定|모션 추정|运动估算|運動估算
+native|Nativ|Natif|Nativo|Nativo|Nativo|Нативный|Нативен|Izvorno|Yerel|เนทีฟ|ネイティブ|네이티브|原生|原生
+observe|Beobachten|Observer|Observar|Osserva|Observar|Наблюдать|Наблюдавай|Opazuj|Gözlemle|สังเกต|観察|관찰|观察|觀察
+Result|Ergebnis|Résultat|Resultado|Risultato|Resultado|Результат|Резултат|Rezultat|Sonuç|ผลลัพธ์|結果|결과|结果|結果
+Screenshots|Screenshots|Captures d’écran|Capturas|Screenshot|Capturas de tela|Снимки экрана|Екранни снимки|Posnetki zaslona|Ekran görüntüleri|ภาพหน้าจอ|スクリーンショット|스크린샷|截图|截圖
+Steering|Steuerung|Pilotage|Dirección|Controllo|Direção|Управление|Управление|Usmerjanje|Yönlendirme|การควบคุม|制御|제어|引导|引導
+UI|Oberfläche|Interface|Interfaz|Interfaccia|Interface|Интерфейс|Интерфейс|Vmesnik|Arayüz|ส่วนติดต่อ|UI|UI|界面|介面
+Window mode|Fenstermodus|Mode fenêtre|Modo de ventana|Modalità finestra|Modo janela|Оконный режим|Режим прозорец|Okenski način|Pencere modu|โหมดหน้าต่าง|ウィンドウモード|창 모드|窗口模式|視窗模式
+yield|Freigeben|Céder|Ceder|Cedi|Ceder|Уступить|Отстъпи|Prepusti|Devret|ส่งต่อ|譲る|양보|让出|讓出
+NR Lite|NR Leicht|NR Léger|NR Ligero|NR Leggero|NR Leve|NR Лёгкий|NR Лек|NR lahko|NR Hafif|NR แบบเบา|NR 軽量|NR 가벼움|NR 轻量|NR 輕量
+NR Balanced|NR Ausgewogen|NR Équilibré|NR Equilibrado|NR Bilanciato|NR Equilibrado|NR Сбалансированный|NR Балансиран|NR uravnoteženo|NR Dengeli|NR สมดุล|NR バランス|NR 균형|NR 均衡|NR 均衡
+NR Max|NR Max|NR Max|NR Máximo|NR Massimo|NR Máximo|NR Максимум|NR Максимум|NR največ|NR Maksimum|NR สูงสุด|NR 最大|NR 최대|NR 极致|NR 極致
+Running|Läuft|En cours d’exécution|En ejecución|In esecuzione|Em execução|Запущено|Работи|Se izvaja|Çalışıyor|กำลังทำงาน|実行中|실행 중|运行中|執行中
+Bulgarian|Български|Български|Български|Български|Български|Български|Български|Български|Български|Български|Български|Български|Български|Български
+Chinese (Simplified)|简体中文|简体中文|简体中文|简体中文|简体中文|简体中文|简体中文|简体中文|简体中文|简体中文|简体中文|简体中文|简体中文|简体中文
+Chinese (Traditional)|繁體中文|繁體中文|繁體中文|繁體中文|繁體中文|繁體中文|繁體中文|繁體中文|繁體中文|繁體中文|繁體中文|繁體中文|繁體中文|繁體中文
+English|English|English|English|English|English|English|English|English|English|English|English|English|English|English
+French|Français|Français|Français|Français|Français|Français|Français|Français|Français|Français|Français|Français|Français|Français
+German|Deutsch|Deutsch|Deutsch|Deutsch|Deutsch|Deutsch|Deutsch|Deutsch|Deutsch|Deutsch|Deutsch|Deutsch|Deutsch|Deutsch
+Italian|Italiano|Italiano|Italiano|Italiano|Italiano|Italiano|Italiano|Italiano|Italiano|Italiano|Italiano|Italiano|Italiano|Italiano
+Japanese|日本語|日本語|日本語|日本語|日本語|日本語|日本語|日本語|日本語|日本語|日本語|日本語|日本語|日本語
+Korean|한국어|한국어|한국어|한국어|한국어|한국어|한국어|한국어|한국어|한국어|한국어|한국어|한국어|한국어
+Portuguese (Brazil)|Português (Brasil)|Português (Brasil)|Português (Brasil)|Português (Brasil)|Português (Brasil)|Português (Brasil)|Português (Brasil)|Português (Brasil)|Português (Brasil)|Português (Brasil)|Português (Brasil)|Português (Brasil)|Português (Brasil)|Português (Brasil)
+Russian|Русский|Русский|Русский|Русский|Русский|Русский|Русский|Русский|Русский|Русский|Русский|Русский|Русский|Русский
+Slovenian|Slovenščina|Slovenščina|Slovenščina|Slovenščina|Slovenščina|Slovenščina|Slovenščina|Slovenščina|Slovenščina|Slovenščina|Slovenščina|Slovenščina|Slovenščina|Slovenščina
+Spanish|Español|Español|Español|Español|Español|Español|Español|Español|Español|Español|Español|Español|Español|Español
+Thai|ไทย|ไทย|ไทย|ไทย|ไทย|ไทย|ไทย|ไทย|ไทย|ไทย|ไทย|ไทย|ไทย|ไทย
+Turkish|Türkçe|Türkçe|Türkçe|Türkçe|Türkçe|Türkçe|Türkçe|Türkçe|Türkçe|Türkçe|Türkçe|Türkçe|Türkçe|Türkçe
+AMD FSR FG|AMD FSR FG|AMD FSR FG|AMD FSR FG|AMD FSR FG|AMD FSR FG|AMD FSR FG|AMD FSR FG|AMD FSR FG|AMD FSR FG|AMD FSR FG|AMD FSR FG|AMD FSR FG|AMD FSR FG|AMD FSR FG
+Crimson Noir|Crimson Noir|Crimson Noir|Crimson Noir|Crimson Noir|Crimson Noir|Crimson Noir|Crimson Noir|Crimson Noir|Crimson Noir|Crimson Noir|Crimson Noir|Crimson Noir|Crimson Noir|Crimson Noir
+Cyber Neon|Cyber Neon|Cyber Neon|Cyber Neon|Cyber Neon|Cyber Neon|Cyber Neon|Cyber Neon|Cyber Neon|Cyber Neon|Cyber Neon|Cyber Neon|Cyber Neon|Cyber Neon|Cyber Neon
+Fluent Light|Fluent Light|Fluent Light|Fluent Light|Fluent Light|Fluent Light|Fluent Light|Fluent Light|Fluent Light|Fluent Light|Fluent Light|Fluent Light|Fluent Light|Fluent Light|Fluent Light
+HAnS|HAnS|HAnS|HAnS|HAnS|HAnS|HAnS|HAnS|HAnS|HAnS|HAnS|HAnS|HAnS|HAnS|HAnS
+Intel XeSS-FG|Intel XeSS-FG|Intel XeSS-FG|Intel XeSS-FG|Intel XeSS-FG|Intel XeSS-FG|Intel XeSS-FG|Intel XeSS-FG|Intel XeSS-FG|Intel XeSS-FG|Intel XeSS-FG|Intel XeSS-FG|Intel XeSS-FG|Intel XeSS-FG|Intel XeSS-FG
+Ivory Studio|Ivory Studio|Ivory Studio|Ivory Studio|Ivory Studio|Ivory Studio|Ivory Studio|Ivory Studio|Ivory Studio|Ivory Studio|Ivory Studio|Ivory Studio|Ivory Studio|Ivory Studio|Ivory Studio
+Midnight OLED|Midnight OLED|Midnight OLED|Midnight OLED|Midnight OLED|Midnight OLED|Midnight OLED|Midnight OLED|Midnight OLED|Midnight OLED|Midnight OLED|Midnight OLED|Midnight OLED|Midnight OLED|Midnight OLED
+Nexus Dark|Nexus Dark|Nexus Dark|Nexus Dark|Nexus Dark|Nexus Dark|Nexus Dark|Nexus Dark|Nexus Dark|Nexus Dark|Nexus Dark|Nexus Dark|Nexus Dark|Nexus Dark|Nexus Dark
+NVIDIA DLSS-MFG|NVIDIA DLSS-MFG|NVIDIA DLSS-MFG|NVIDIA DLSS-MFG|NVIDIA DLSS-MFG|NVIDIA DLSS-MFG|NVIDIA DLSS-MFG|NVIDIA DLSS-MFG|NVIDIA DLSS-MFG|NVIDIA DLSS-MFG|NVIDIA DLSS-MFG|NVIDIA DLSS-MFG|NVIDIA DLSS-MFG|NVIDIA DLSS-MFG|NVIDIA DLSS-MFG
+TrueHDR|TrueHDR|TrueHDR|TrueHDR|TrueHDR|TrueHDR|TrueHDR|TrueHDR|TrueHDR|TrueHDR|TrueHDR|TrueHDR|TrueHDR|TrueHDR|TrueHDR

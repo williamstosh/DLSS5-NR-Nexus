@@ -47,20 +47,43 @@ namespace NexusSetup
             using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("NNM.Lang."+Code))
                 if(stream!=null) using(var reader=new StreamReader(stream)) {
                     string source=reader.ReadToEnd();
-                    foreach(Match match in Regex.Matches(source,"\\{\\s*\"((?:\\\\.|[^\"\\\\])*)\"\\s*,\\s*\"((?:\\\\.|[^\"\\\\])*)\"\\s*\\}",RegexOptions.CultureInvariant)) {
-                        string en=Unescape(match.Groups[1].Value),local=Unescape(match.Groups[2].Value);
+                    const string literal=@"""(?:\\.|[^""\\])*""";
+                    foreach(Match match in Regex.Matches(source,@"\{\s*((?:"+literal+@"\s*)+),\s*((?:"+literal+@"\s*)+)\}",RegexOptions.CultureInvariant)) {
+                        string en=DecodeLiterals(match.Groups[1].Value,literal),local=DecodeLiterals(match.Groups[2].Value,literal);
                         shared[en]=local;
                     }
                 }
         }
-        static string Unescape(string s){return s.Replace("\\n","\n").Replace("\\r","\r").Replace("\\t","\t").Replace("\\\"","\"").Replace("\\\\","\\");}
+        static string DecodeLiterals(string source,string literal)
+        {
+            using(var bytes=new MemoryStream()){
+                foreach(Match m in Regex.Matches(source,literal)){
+                    string content=m.Value.Substring(1,m.Value.Length-2);
+                    for(int i=0;i<content.Length;i++){
+                        if(content[i]=='\\'&&i+1<content.Length){
+                            char e=content[++i];
+                            if(e=='x'&&i+2<content.Length&&Uri.IsHexDigit(content[i+1])&&Uri.IsHexDigit(content[i+2])){
+                                bytes.WriteByte(Byte.Parse(content.Substring(i+1,2),NumberStyles.HexNumber,CultureInfo.InvariantCulture));i+=2;continue;
+                            }
+                            char decoded=e=='n'?'\n':e=='r'?'\r':e=='t'?'\t':e;
+                            var b=System.Text.Encoding.UTF8.GetBytes(new[]{decoded});bytes.Write(b,0,b.Length);
+                        }else{
+                            int count=Char.IsHighSurrogate(content[i])&&i+1<content.Length&&Char.IsLowSurrogate(content[i+1])?2:1;
+                            var b=System.Text.Encoding.UTF8.GetBytes(content.Substring(i,count));bytes.Write(b,0,b.Length);i+=count-1;
+                        }
+                    }
+                }
+                return System.Text.Encoding.UTF8.GetString(bytes.ToArray());
+            }
+        }
         public string T(string key)
         {
             string[] row;string v;
             if(key==null)return "";
-            if(values.TryGetValue(key,out row))return row[Array.IndexOf(Codes,Code)];
+            if(values.TryGetValue(key,out row))return row[Array.IndexOf(Codes,Code)];if(key=="auto")key="Auto";
             return shared.TryGetValue(key,out v)?v:key;
         }
+        public bool Has(string key){return Code=="en"||values.ContainsKey(key)||shared.ContainsKey(key)||key=="auto"&&shared.ContainsKey("Auto");}
         public int Count {get{return values.Count;}}
     }
 }
