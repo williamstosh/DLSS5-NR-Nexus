@@ -23,6 +23,7 @@ cbuffer Control : register(b2) {
   float cpuExposure;
   uint gpuExposure;
   uint2 outputSize;
+  uint inferredLayout;
 };
 RWBuffer<uint> commands : register(u0);
 
@@ -33,7 +34,7 @@ void main() {
   // is in flight. Only an explicit NGX reset lets the chain restart.
   bool allowed = reset || commands[0] != 0;
   float previous = gpuExposure ? asfloat(commands[3]) : cpuExposure;
-  bool known = ValidCamera(size);
+  bool known = ValidCamera(size) && (!inferredLayout || ValidEngineView());
   bool valid = known && eligible && cameraCut == 0 && allowed && previous > 0
       && all(abs(temporalJitter.zw * float2(0.5, -0.5) * size - lastPhase) < 1e-5)
       && abs(previous * historyScale - exposure.y) <= 1e-5 * exposure.y;
@@ -60,7 +61,7 @@ class Gate {
     float last_x, last_y, cpu_exposure;
     uint32_t gpu_exposure;
     uint32_t output_width, output_height;
-    uint32_t padding[2]{};
+    uint32_t inferred_layout = 0, padding = 0;
   };
   static_assert(sizeof(Control) == 48);
 

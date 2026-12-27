@@ -19,6 +19,7 @@
 
 #include "../shaders/scene_ue4_dx11.h"
 #include "scene_inputs_dx11.hpp"
+#include "scene_ue4_layout_dx11.hpp"
 
 namespace renodx::addons::dlss5::scene_feed::dx11::ue4 {
 
@@ -28,6 +29,10 @@ inline constexpr uint32_t SHADER_CRC32 = 0x3DE48FAEu;
 inline constexpr uint32_t SHADER_BYTES = 10864;
 inline constexpr uint32_t TAAU_SHADER_CRC32 = 0x0F76BA02u;
 inline constexpr uint32_t TAAU_SHADER_BYTES = 10292;
+
+inline bool KnownShader(uint32_t crc32) noexcept {
+  return crc32 == SHADER_CRC32 || crc32 == TAAU_SHADER_CRC32;
+}
 
 enum class WriteFailure : uint8_t {
   NONE, TICKET, ALIAS, RESULT_DEVICE, RESULT_DESC, ARG_DEVICE, ARG_DESC, SOURCE_VIEW, CONTEXT, PREDICATION,
@@ -48,6 +53,7 @@ struct Fields {
   Frame frame;  // Output extent. All private inputs use the active render extent below.
   uint32_t pass_index = 0, width = 0, height = 0;
   uint64_t color_id = 0, history_id = 0, output_id = 0;
+  uint64_t layout = 0, shader_generation = 0;
   // Raster offset in input pixels, +Y down. Both matrices use row vectors.
   float jitter_x = 0, jitter_y = 0;
   float previous_jitter_x = 0, previous_jitter_y = 0;
@@ -62,34 +68,44 @@ struct Fields {
   ComPtr<ID3D11Texture2D> motion, depth;  // RG16F, reversed device Z in R32F.
   ComPtr<ID3D11Texture2D> coverage;       // R8_UINT: 0 invalid, 1 reprojected, 2 game velocity.
   ComPtr<ID3D11Texture2D> color;          // Optional private RGBA16F.
+  // Generic sources can provide a complete game velocity field without
+  // camera reconstruction and may have no independently verified phase.
+  bool discovered_motion = false, jitter_known = true;
 };
 
 inline bool Matches(const Pass& pass) noexcept {
   const auto& shader = pass.shader;
   const auto& frame = pass.frame;
-  const bool native = shader.crc32 == SHADER_CRC32 && shader.size == SHADER_BYTES;
-  const bool upscale = shader.crc32 == TAAU_SHADER_CRC32 && shader.size == TAAU_SHADER_BYTES;
+  const bool native = shader.crc32 == SHADER_CRC32;
+  const bool upscale = shader.crc32 == TAAU_SHADER_CRC32;
+  const bool stencil = pass.input_count == 6;
   if (!pass.compute || !frame.sequence || !frame.epoch || !pass.index || !frame.width || !frame.height
-      || (!native && !upscale) || !shader.reflected
-      || shader.threads != std::array{8u, 8u, 1u} || shader.textures != 0x3fu || shader.buffers != 3u
+      || !shader.reflected || shader.threads != std::array{8u, 8u, 1u}
+      || shader.textures != (stencil ? 0x3fu : 0x1fu) || shader.buffers != 3u
       || pass.groups != std::array{(frame.width + 7) / 8, (frame.height + 7) / 8, 1u}
-      || pass.other_views || pass.input_count != 6 || pass.output_count != 1) return false;
+      || pass.other_views || pass.output_count != 1) return false;
+  if (native || upscale) {
+    if (!stencil || shader.size != (native ? SHADER_BYTES : TAAU_SHADER_BYTES)) return false;
+  } else if (!internal::EngineEvidence(pass)) {
+    return false;
+  }
   const auto& in = pass.inputs;
   const auto& out = pass.outputs[0];
+  const auto& history = in[pass.input_count - 1];
   if (out.slot || out.mip || !out.id || out.format != DXGI_FORMAT_R16G16B16A16_FLOAT
       || out.width < frame.width || out.height < frame.height
       || in[0].width != 1 || in[0].height != 1 || in[0].format != DXGI_FORMAT_R32G32B32A32_FLOAT
-      || (in[1].format != DXGI_FORMAT_R11G11B10_FLOAT && in[1].format != DXGI_FORMAT_R16G16B16A16_FLOAT)
+      || !internal::IsHdrColor(in[1].format)
       || !in[1].width || !in[1].height || (native && (in[1].width < frame.width || in[1].height < frame.height))
       || !in[2].depth_stencil || in[2].format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
-      || (in[3].format != DXGI_FORMAT_R16G16B16A16_UNORM && in[3].format != DXGI_FORMAT_R16G16_UNORM)
-      || in[4].format != DXGI_FORMAT_X32_TYPELESS_G8X24_UINT || in[4].id != in[2].id
-      || in[5].format != out.format || in[5].width != out.width || in[5].height != out.height) return false;
+      || !internal::IsVelocityFormat(in[3].format)
+      || (stencil && (in[4].format != DXGI_FORMAT_X32_TYPELESS_G8X24_UINT || in[4].id != in[2].id))
+      || history.format != out.format || history.width != out.width || history.height != out.height) return false;
   for (uint32_t i = 0; i < pass.input_count; ++i) {
     if (!in[i].id || in[i].id == out.id || in[i].slot != i || in[i].mip) return false;
-    if (i >= 2 && i <= 4 && (in[i].width != in[1].width || in[i].height != in[1].height)) return false;
+    if (i >= 2 && i < pass.input_count - 1 && (in[i].width != in[1].width || in[i].height != in[1].height)) return false;
     for (uint32_t j = 0; j < i; ++j) {
-      if (in[i].id == in[j].id && !(i == 4 && j == 2)) return false;
+      if (in[i].id == in[j].id && !(stencil && i == 4 && j == 2)) return false;
     }
   }
   return true;
@@ -102,6 +118,8 @@ inline bool ReadView(const Pass& pass, const Resources& resources, Fields* field
       || !resources.view_bound || !resources.view_buffer || resources.view_offset > resources.view_bytes
       || resources.view_size < sizeof(resources.view)
       || resources.view_size > resources.view_bytes - resources.view_offset) return false;
+  const bool engine = !KnownShader(pass.shader.crc32);
+  if (engine && !internal::BoundConstants(pass.shader, resources)) return false;
   std::array<std::array<float, 4>, 29> globals;
   std::memcpy(globals.data(), resources.globals.data(), sizeof(globals));
   const float ow = static_cast<float>(pass.frame.width);
@@ -128,12 +146,17 @@ inline bool ReadView(const Pass& pass, const Resources& resources, Fields* field
       || !extent(globals[23], ow, oh) || globals[24] != std::array{0.f, 0.f, ow, oh}
       || globals[26][0] != 0 || globals[26][1] != 0 || globals[27][0] != w || globals[27][1] != h
       || !(std::abs(globals[28][0]) <= 1.f && std::abs(globals[28][1]) <= 1.f)) return false;
-  if (pass.shader.crc32 == TAAU_SHADER_CRC32) {
-    const float hw = static_cast<float>(pass.inputs[5].width);
-    const float hh = static_cast<float>(pass.inputs[5].height);
+  if (engine && (pass.graph.width != width || pass.graph.height != height
+                 || std::abs(globals[28][0]) > .50001f || std::abs(globals[28][1]) > .50001f)) return false;
+  const auto& history = pass.inputs[pass.input_count - 1];
+  const bool upscale = pass.shader.crc32 == TAAU_SHADER_CRC32
+      || (engine && (width != pass.frame.width || height != pass.frame.height));
+  if (upscale || engine) {
+    const float hw = static_cast<float>(history.width);
+    const float hh = static_cast<float>(history.height);
     const auto& uv = globals[22];
     const float ratio = globals[28][2];
-    if (width >= pass.frame.width || height >= pass.frame.height
+    if ((upscale && (width >= pass.frame.width || height >= pass.frame.height))
         || !extent(globals[27], w, h) || !extent(globals[21], hw, hh)
         || !(std::abs(uv[0] - .5f / hw) < 1.e-6f && std::abs(uv[1] - .5f / hh) < 1.e-6f
              && std::abs(uv[2] - (ow - .5f) / hw) < 1.e-6f && std::abs(uv[3] - (oh - .5f) / hh) < 1.e-6f
@@ -143,7 +166,8 @@ inline bool ReadView(const Pass& pass, const Resources& resources, Fields* field
     return false;
   }
   Fields result{.frame = pass.frame, .pass_index = pass.index, .width = width, .height = height,
-                .color_id = pass.inputs[1].id, .history_id = pass.inputs[5].id, .output_id = pass.outputs[0].id,
+                .color_id = pass.inputs[1].id, .history_id = history.id, .output_id = pass.outputs[0].id,
+                .layout = engine ? pass.graph.layout : 0, .shader_generation = pass.shader.generation,
                 .jitter_x = globals[28][0], .jitter_y = globals[28][1], .history_pre_exposure_scale = globals[0][0]};
   if (!resources.constants_valid) {
     // b0[28].xy offsets the TAA input sample in render pixels. An unobserved
@@ -151,18 +175,11 @@ inline bool ReadView(const Pass& pass, const Resources& resources, Fields* field
     *fields = std::move(result);
     return true;
   }
-  std::array<std::array<float, 4>, 145> view;
+  internal::ViewRegisters view;
   std::memcpy(view.data(), resources.view.data(), sizeof(view));
-  if (view[129][0] != 0 || view[129][1] != 0 || !extent(view[130], w, h)) return false;
-  const auto& jitter = view[126];
-  const float jitter_x = jitter[0] * w * .5f;
-  const float jitter_y = -jitter[1] * h * .5f;
-  const float previous_jitter_x = jitter[2] * w * .5f;
-  const float previous_jitter_y = -jitter[3] * h * .5f;
-  if (!(std::abs(jitter_x) <= 1.f && std::abs(jitter_y) <= 1.f
-        && std::abs(previous_jitter_x) <= 1.f && std::abs(previous_jitter_y) <= 1.f
-        && std::abs(jitter_x - globals[28][0]) < 1.e-5f && std::abs(jitter_y - globals[28][1]) < 1.e-5f)
-      || jitter[0] != view[30][0] || jitter[1] != view[30][1]) return false;
+  internal::RasterPhase phase{};
+  if (!extent(view[internal::VIEW_SIZE], w, h) || !internal::ViewLayoutOk(view, engine, &phase)
+      || !(std::abs(phase.x - globals[28][0]) < 1.e-5f && std::abs(phase.y - globals[28][1]) < 1.e-5f)) return false;
   // The shader multiplies eye adaptation by the inverse pre-exposure
   // (b1[135].z), and history RGB by current/previous pre-exposure (b0[0].x).
   const float pre_exposure = view[135][1];
@@ -175,24 +192,23 @@ inline bool ReadView(const Pass& pass, const Resources& resources, Fields* field
     if (i == 2) {
       raster[0] = raster[1] = 0;
     }
-    if (raster != view[32 + i] || !std::ranges::all_of(raster, finite)
-        || !std::ranges::all_of(view[122 + i], finite)) return false;
+    if (raster != view[32 + i] || !std::ranges::all_of(raster, finite)) return false;
   }
   if (view[32][0] <= 0 || view[33][1] <= 0 || view[35][2] <= 0
       || view[34] != std::array{0.f, 0.f, 0.f, 1.f} || view[35] != std::array{0.f, 0.f, view[35][2], 0.f}
       || view[32] != std::array{view[32][0], 0.f, 0.f, 0.f} || view[33] != std::array{0.f, view[33][1], 0.f, 0.f}
       || view[125][3] <= 0) return false;
   DirectX::XMFLOAT4X4 transform;
-  std::memcpy(&transform, view.data() + 122, sizeof(transform));
+  std::memcpy(&transform, view.data() + internal::CLIP_TO_PREV_CLIP, sizeof(transform));
   const float determinant = DirectX::XMVectorGetX(DirectX::XMMatrixDeterminant(DirectX::XMLoadFloat4x4(&transform)));
   if (!(determinant > 0) || !std::isfinite(determinant)) return false;
-  result.jitter_x = jitter_x;
-  result.jitter_y = jitter_y;
-  result.previous_jitter_x = previous_jitter_x;
-  result.previous_jitter_y = previous_jitter_y;
+  result.jitter_x = phase.x;
+  result.jitter_y = phase.y;
+  result.previous_jitter_x = phase.previous_x;
+  result.previous_jitter_y = phase.previous_y;
   result.pre_exposure = pre_exposure;
   result.camera_known = result.previous_jitter_known = result.pre_exposure_known = true;
-  std::memcpy(result.clip_to_previous.data(), view.data() + 122, sizeof(result.clip_to_previous));
+  std::memcpy(result.clip_to_previous.data(), view.data() + internal::CLIP_TO_PREV_CLIP, sizeof(result.clip_to_previous));
   std::memcpy(result.view_to_clip.data(), view.data() + 32, sizeof(result.view_to_clip));
   *fields = std::move(result);
   return true;
@@ -242,7 +258,9 @@ struct Bindings {
     UINT bytes = sizeof(current);
     if (!shader || FAILED(shader->GetPrivateData(dx11::internal::SHADER_KEY, &bytes, &current))
         || bytes != sizeof(current) || current.crc32 != pass.shader.crc32
-        || current.size != pass.shader.size) return WriteFailure::SHADER;
+        || current.size != pass.shader.size || current.generation != pass.shader.generation
+        || current.taa_srvs != pass.shader.taa_srvs || current.globals_registers != pass.shader.globals_registers
+        || current.view_registers != pass.shader.view_registers) return WriteFailure::SHADER;
     context->CSGetUnorderedAccessViews(0, 1, &output);
     if (!output || !resources.outputs[0]) return WriteFailure::OUTPUT;
     D3D11_UNORDERED_ACCESS_VIEW_DESC destination{};
@@ -257,12 +275,18 @@ struct Bindings {
     ComPtr<ID3D11Buffer> globals, view;
     ranged->CSGetConstantBuffers1(0, 1, &globals, &route.first, &route.count);
     ranged->CSGetConstantBuffers1(1, 1, &view, &route.view_first, &route.view_count);
-    if (!globals) return WriteFailure::GLOBALS;
+    const bool engine = !KnownShader(pass.shader.crc32);
+    if (!globals || (engine && globals != resources.globals_buffer)) return WriteFailure::GLOBALS;
     if (!view || view != resources.view_buffer) return WriteFailure::VIEW;
     D3D11_BUFFER_DESC desc{};
     globals->GetDesc(&desc);
     if (route.count > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT || route.first >= desc.ByteWidth / 16
         || std::min(desc.ByteWidth - route.first * 16, route.count * 16) < sizeof(resources.globals)) {
+      return WriteFailure::GLOBALS_RANGE;
+    }
+    if (engine && (desc.ByteWidth != resources.globals_bytes || !(desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER)
+                   || route.first * 16 != resources.globals_offset
+                   || std::min(desc.ByteWidth - route.first * 16, route.count * 16) != resources.globals_size)) {
       return WriteFailure::GLOBALS_RANGE;
     }
     view->GetDesc(&desc);
@@ -282,7 +306,7 @@ struct Bindings {
     ComPtr<ID3D11Resource> resource;
     output->GetResource(&resource);
     if (resource.Get() != resources.outputs[0].Get()) return WriteFailure::OUTPUT;
-    for (UINT slot = 0; slot < 6; ++slot) {
+    for (UINT slot = 0; slot < pass.input_count; ++slot) {
       const auto mismatch = static_cast<WriteFailure>(static_cast<UINT>(WriteFailure::INPUT0) + slot);
       ComPtr<ID3D11ShaderResourceView> input;
       context->CSGetShaderResources(slot, 1, &input);
@@ -378,7 +402,8 @@ class Decoder {
     if (copy_color) {
       result.color = targets_[3].texture;
       pending_ = {.context = context, .sequence = result.frame.sequence, .epoch = result.frame.epoch,
-                  .output = result.output_id, .index = result.pass_index, .width = result.frame.width,
+                  .output = result.output_id, .history = result.history_id, .layout = result.layout,
+                  .shader_generation = result.shader_generation, .index = result.pass_index, .width = result.frame.width,
                   .height = result.frame.height, .route = original.route, .indirect = gpu_view};
     }
     *fields = std::move(result);
@@ -417,6 +442,8 @@ class Decoder {
         || context != pending.context || !Matches(pass)
         || pass.frame.sequence != pending.sequence || pass.frame.epoch != pending.epoch
         || pass.index != pending.index || pass.outputs[0].id != pending.output
+        || pass.shader.generation != pending.shader_generation || pass.inputs[pass.input_count - 1].id != pending.history
+        || (KnownShader(pass.shader.crc32) ? pending.layout != 0 : pass.graph.layout != pending.layout)
         || pass.frame.width != pending.width || pass.frame.height != pending.height) return Reject(WriteFailure::TICKET);
     if (result == resources.outputs[0].Get()) return Reject(WriteFailure::ALIAS);
     for (uint32_t i = 0; i < pass.input_count; ++i) {
@@ -471,6 +498,7 @@ class Decoder {
   struct Pending {
     ID3D11DeviceContext* context = nullptr;
     uint64_t sequence = 0, epoch = 0, output = 0;
+    uint64_t history = 0, layout = 0, shader_generation = 0;
     uint32_t index = 0, width = 0, height = 0;
     internal::Route route;
     bool indirect = false;

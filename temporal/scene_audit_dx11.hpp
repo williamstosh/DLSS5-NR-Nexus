@@ -1,0 +1,432 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+// D3D11 adaptation of MFG Unlocker's live_compose.cpp and compose.hlsl.
+// Copyright (c) 2026 Michael Robles. See third_party/mfg-unlocker/LICENSE.
+#pragma once
+
+#include <d3d11_1.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <utility>
+
+#include <embed/scene_audit_decode.h>
+#include <embed/scene_audit_luma.h>
+#include <embed/scene_audit_motion.h>
+
+#include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
+#include "scene_inputs_dx11.hpp"
+
+namespace renodx::addons::dlss5::scene_feed::dx11 {
+
+struct AuditedMotion {
+  Frame frame;
+  uint32_t width = 0, height = 0;
+  // The immediate, unpredicated temporal pass and its input bindings were
+  // observed. This is independent of the audit cadence and its verdicts.
+  bool sample_observed = false;
+  // A proven reading describes only the texels actually written by the game.
+  // A missing warning is not evidence of full coverage. The current-frame
+  // coverage map is authoritative, independent of camera and jitter evidence.
+  bool motion_valid = false, coverage_insufficient = true;
+  // Row order is relative to the current temporal input (graph.color),
+  // not to a later presentation. If flipped, the output is already corrected.
+  bool depth_orientation_known = false, depth_flipped = false;
+  double no_data_share = 0;  // Audit grid during learning, not this frame's coverage.
+  ComPtr<ID3D11Texture2D> motion;    // RG16F previous UV minus current UV.
+  ComPtr<ID3D11Texture2D> coverage;  // R8_UINT, 2 game velocity, 0 unknown.
+  ComPtr<ID3D11Texture2D> depth;     // R32F reversed Z. Evidence only until row order is known.
+};
+
+// One instance per serialized immediate-context stream. Consumers must enqueue
+// their reads before the next Observe, and Reset on teardown or route changes.
+class MotionAudit {
+  using Audit = ::scene_feed::live_policy::Audit;
+  using AuditState = ::scene_feed::live_policy::AuditState;
+  static constexpr uint32_t HYPOTHESES = ::scene_feed::live_policy::kMaxHypotheses;
+  // compose_layout.hlsli has two halves. LumaCS clears both, even when only
+  // the primary candidate is measured.
+  static constexpr UINT HYPOTHESIS_WORD = 8;
+  static constexpr UINT SUM_WORDS = 2 * (HYPOTHESIS_WORD + HYPOTHESES + 4);
+  static constexpr UINT MAX_POINTS = 65536;
+
+  struct Constants {
+    std::array<UINT, 4> sizes, sources, modes, grid, flips;
+    std::array<float, 4> decode;
+    UINT unused_blank_and_fill[2][4];
+    float fill_tuning[4];
+    UINT unused_flow_and_camera[4][4];
+    UINT origins[4];
+    std::array<UINT, 4> picture_rect;
+    std::array<float, 4> picture_scale;
+    UINT unused_lens_turn_truth[3][4];
+    std::array<float, 4> hypothesis[HYPOTHESES];
+    std::array<UINT, 4> flags[HYPOTHESES];
+  };
+  static_assert(offsetof(Constants, hypothesis) == 304 && sizeof(Constants) == 304 + 32 * HYPOTHESES);
+
+  struct Route {
+    uint64_t epoch, layout, shader, motion;
+    UINT width, height, output_width, output_height;
+    DXGI_FORMAT color_format, motion_format;
+    bool compute;
+    bool operator==(const Route&) const = default;
+  };
+  struct Target {
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    ComPtr<ID3D11ShaderResourceView> srv;
+  };
+  struct Learning {
+    ComPtr<ID3D11ComputeShader> luma, measure;
+    ComPtr<ID3D11SamplerState> linear_clamp;
+    Target current, previous;
+    ComPtr<ID3D11Buffer> sums, staging;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    ComPtr<ID3D11Query> ready;
+    uint64_t history = 0;
+    bool pending = false, compared = false, oriented = false;
+  };
+
+  Route route_{};
+  uint64_t sequence_ = 0;
+  uint32_t quiet_pairs_ = 0, pause_ = 0;
+  Audit audit_;
+  ::scene_feed::live_policy::Orientation orientation_;
+  uint64_t depth_id_ = 0;
+  DXGI_FORMAT depth_format_ = DXGI_FORMAT_UNKNOWN;
+  std::optional<bool> reversed_;
+  ::scene_feed::live_policy::Hypothesis hypotheses_[HYPOTHESES]{};
+  UINT count_ = 0;
+  ComPtr<ID3D11Device> device_;
+  ComPtr<ID3DDeviceContextState> private_state_;
+  ComPtr<ID3D11Buffer> constants_;
+  Learning learning_;
+  ComPtr<ID3D11ComputeShader> decode_;
+  Target motion_, coverage_, depth_;
+
+ public:
+  void Reset() noexcept { *this = {}; }
+  AuditState State() const noexcept { return audit_.State(); }
+  uint32_t Pairs() const noexcept { return audit_.Pairs(); }
+  uint32_t Skipped() const noexcept { return audit_.Skipped(); }
+  double BestRatio() const noexcept { return audit_.BestRatio(); }
+  bool FlipKnown() const noexcept { return audit_.FlipKnown(); }
+  uint32_t DepthVotes(bool flipped) const noexcept { return orientation_.Votes(flipped); }
+  uint32_t WatchWindows() const noexcept { return audit_.Windows(); }
+  uint32_t Losses() const noexcept { return audit_.Losses(); }
+
+  // The return value describes motion only. With independent_depth, callers
+  // may observe normalized D independently. Consume only if depth_orientation_known.
+  bool Observe(ID3D11DeviceContext* context, const Pass& pass, const Resources& resources,
+               AuditedMotion* output, std::optional<bool> reversed = std::nullopt,
+               bool independent_depth = false) noexcept {
+    namespace policy = ::scene_feed::live_policy;
+    if (output) {
+      *output = {};
+    }
+    const auto invalidate = [&]() {
+      Reset();
+      if (output) {
+        output->sample_observed = false;
+      }
+      return false;
+    };
+    const auto& graph = pass.graph;
+    if (!context || !output || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE
+        || !pass.frame.sequence || !pass.frame.epoch || !pass.frame.width || !pass.frame.height
+        || !graph.accepted || !graph.temporal
+        || !graph.layout || !pass.shader.generation
+        || pass.input_count > pass.inputs.size() || graph.color >= pass.input_count || graph.motion >= pass.input_count
+        || graph.motion == graph.color) return invalidate();
+    const auto& color = pass.inputs[graph.color];
+    const auto& motion = pass.inputs[graph.motion];
+    if (!color.id || !motion.id || color.id == motion.id || motion.width != graph.width || motion.height != graph.height
+        || color.width != graph.width || color.height != graph.height || !graph.width || !graph.height) return invalidate();
+
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    const Route route{.epoch = pass.frame.epoch, .layout = graph.layout, .shader = pass.shader.generation,
+                      .motion = motion.id, .width = graph.width, .height = graph.height,
+                      .output_width = pass.frame.width, .output_height = pass.frame.height,
+                      .color_format = color.format, .motion_format = motion.format, .compute = pass.compute};
+    if (device == device_ && route == route_ && pass.frame.sequence <= sequence_) return invalidate();
+    if (device != device_ || route != route_ || pass.frame.sequence != sequence_ + 1) {
+      Reset();
+      device_ = device;
+      route_ = route;
+      count_ = policy::BuildHypotheses(motion.format, hypotheses_);
+      audit_.Start(count_, hypotheses_);
+    }
+    sequence_ = pass.frame.sequence;
+    bool check_motion = count_ && (audit_.State() != AuditState::eRejected || audit_.Rest());
+    if (pause_) {
+      --pause_;
+      check_motion = false;
+    }
+
+    auto& work = learning_;
+    const auto* z = (graph.depth < pass.input_count ? &pass.inputs[graph.depth] : nullptr);
+    if (!z || depth_id_ != z->id || depth_format_ != z->format || reversed != reversed_) {
+      orientation_.Reset();
+      work.oriented = false;
+      depth_id_ = (z ? z->id : 0);
+      depth_format_ = (z ? z->format : DXGI_FORMAT_UNKNOWN);
+      reversed_ = reversed;
+    }
+    if (work.pending) {
+      D3D11_MAPPED_SUBRESOURCE mapped{};
+      HRESULT read = context->GetData(work.ready.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+      if (read == S_OK) {
+        read = context->Map(work.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+      }
+      if (read == S_FALSE || read == DXGI_ERROR_WAS_STILL_DRAWING) {
+        check_motion = false;
+      } else {
+        if (FAILED(read)) return invalidate();
+        const auto* words = static_cast<const UINT*>(mapped.pData);
+        policy::AuditPair pair{};
+        pair.compared = work.compared;
+        pair.samples = words[0];
+        pair.noData = words[1];
+        pair.still = words[2];
+        pair.orient.edges[0] = words[4];
+        pair.orient.steps[0] = words[5];
+        pair.orient.edges[1] = words[6];
+        pair.orient.steps[1] = words[7];
+        for (UINT i = 0; i < count_; ++i) {
+          pair.warped[i] = words[HYPOTHESIS_WORD + i];
+        }
+        context->Unmap(work.staging.Get(), 0);
+        work.pending = false;
+        if (pair.samples > MAX_POINTS || pair.noData > MAX_POINTS - pair.samples
+            || pair.orient.edges[0] > MAX_POINTS || pair.orient.edges[1] > MAX_POINTS) return invalidate();
+        if (work.oriented) {
+          orientation_.Add(pair.orient);
+        }
+        if (pair.compared) {
+          const auto skipped = audit_.Skipped();
+          audit_.Add(pair);
+          // A still scene may never supply a qualifying pair. Once a full
+          // window tells us nothing, check a fresh adjacent pair intermittently.
+          quiet_pairs_ = (audit_.Skipped() > skipped ? quiet_pairs_ + 1 : 0);
+          if (!audit_.FlipKnown() && quiet_pairs_ >= policy::kRejectAuditPairs) {
+            pause_ = policy::kWatchEveryFrames - 3;
+            check_motion = false;
+          }
+          if (audit_.State() == AuditState::eRejected) {
+            check_motion = false;
+          }
+        }
+      }
+    }
+
+    const bool proven = audit_.FlipKnown();
+    const auto phase = sequence_ % policy::kWatchEveryFrames;
+    const auto points = (graph.width / 2 / policy::kAuditStride) * (graph.height / 2 / policy::kAuditStride);
+    // live.cpp's watch compares adjacent frames, never two isolated probes.
+    check_motion = check_motion && points >= policy::kMinAuditSamples && (!proven || phase < 2);
+    const bool compare = check_motion && work.history && work.history + 1 == sequence_ && (!proven || phase == 1);
+    // Only the game's currently readable typed SRVs are accepted. In
+    // particular do not manufacture views of an earlier copy of an allocation.
+    const auto binding = [&](UINT index, ID3D11ShaderResourceView** view) {
+      const auto& input = pass.inputs[index];
+      if (input.slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT || input.mip != 0 || !input.id
+          || !input.width || !input.height || !resources.inputs[index]) return false;
+      if (pass.compute) {
+        context->CSGetShaderResources(input.slot, 1, view);
+      } else {
+        context->PSGetShaderResources(input.slot, 1, view);
+      }
+      if (!*view) return false;
+      D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+      (*view)->GetDesc(&desc);
+      ComPtr<ID3D11Resource> resource;
+      (*view)->GetResource(&resource);
+      return desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D && desc.Texture2D.MostDetailedMip == 0
+             && desc.Format == input.format && resource.Get() == resources.inputs[index].Get()
+             && internal::SurfaceId(resource.Get()) == input.id;
+    };
+    ComPtr<ID3D11ShaderResourceView> scene, velocity, depth;
+    if (!binding(graph.motion, &velocity) || !binding(graph.color, &scene)) return invalidate();
+    const bool depth_bound = z && z->kind == Kind::DEPTH && z->id != motion.id && z->id != color.id
+                             && z->width == graph.width && z->height == graph.height && binding(graph.depth, &depth);
+    const bool use_depth = depth_bound && (proven || independent_depth) && reversed.has_value();
+    if (!use_depth) {
+      orientation_.Reset();
+      work.oriented = false;
+    }
+    // Do not start an edge-only readback while seeding a motion pair:
+    // the sole staging buffer must stay available for its second frame.
+    const bool orient = !work.pending && use_depth && points >= policy::kMinOrientEdges && (!check_motion || compare)
+                        && ((!proven && orientation_.Verdict() == policy::Orient::eUnknown) || phase == 1);
+    const bool measure = check_motion || orient;
+    ComPtr<ID3D11Predicate> predicate;
+    BOOL expected = FALSE;
+    context->GetPredication(&predicate, &expected);
+    if (predicate) return invalidate();  // The original draw might not execute.
+    ComPtr<ID3D11DeviceContext1> immediate;
+    if (FAILED(context->QueryInterface(IID_PPV_ARGS(&immediate)))) return invalidate();
+    output->sample_observed = depth_bound;
+    if (!measure && !proven && !use_depth) return false;
+    if (!private_state_) {
+      ComPtr<ID3D11Device1> native;
+      const auto level = device->GetFeatureLevel();
+      D3D_FEATURE_LEVEL selected{};
+      D3D11_BUFFER_DESC desc{.ByteWidth = sizeof(Constants), .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
+      if (level < D3D_FEATURE_LEVEL_11_0 || FAILED(device.As(&native))
+          || FAILED(native->CreateDeviceContextState(0, &level, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device),
+                                                     &selected, &private_state_))
+          || FAILED(device->CreateBuffer(&desc, nullptr, &constants_))) return invalidate();
+    }
+
+    const auto target = [&](UINT width, UINT height, DXGI_FORMAT format, bool sampled, Target* result) {
+      if (result->uav) return true;
+      D3D11_TEXTURE2D_DESC desc{.Width = width, .Height = height, .MipLevels = 1, .ArraySize = 1,
+                                .Format = format, .SampleDesc = {1, 0},
+                                .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS};
+      return SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &result->texture))
+             && SUCCEEDED(device->CreateUnorderedAccessView(result->texture.Get(), nullptr, &result->uav))
+             && (!sampled || SUCCEEDED(device->CreateShaderResourceView(result->texture.Get(), nullptr, &result->srv)));
+    };
+    Constants cb{};
+    cb.sizes = {graph.width, graph.height};
+    cb.sources = {motion.width, motion.height};
+    if ((proven || use_depth) && !decode_
+        && FAILED(device->CreateComputeShader(__scene_audit_decode.data(), __scene_audit_decode.size(),
+                                              nullptr, &decode_))) return invalidate();
+    if (proven) {
+      if (!target(graph.width, graph.height, DXGI_FORMAT_R16G16_FLOAT, false, &motion_)
+          || !target(graph.width, graph.height, DXGI_FORMAT_R8_UINT, false, &coverage_)) return invalidate();
+      const auto reading = policy::DecodeOf(hypotheses_[audit_.Best()], motion.width, motion.height);
+      cb.decode = {reading.biasX, reading.biasY, reading.scaleX / motion.width, reading.scaleY / motion.height};
+      cb.modes[1] = 1;
+      cb.modes[2] = reading.marker | (reading.curve << 1u);
+      cb.flips[1] = reading.flipped;
+    }
+    const auto flip = policy::DecideFlip(policy::Flip::eAuto, proven, cb.flips[1] != 0, orientation_.Verdict());
+    if (use_depth) {
+      if (!target(graph.width, graph.height, DXGI_FORMAT_R32_FLOAT, false, &depth_)) return invalidate();
+      cb.modes[0] = 1;
+      cb.sizes[2] = pass.inputs[graph.depth].width;
+      cb.sizes[3] = pass.inputs[graph.depth].height;
+      cb.flips[0] = flip.flipped;
+      cb.flips[2] = orient;
+      cb.flips[3] = *reversed;
+    }
+    if (measure) {
+      const UINT width = graph.width / 2, height = graph.height / 2;
+      UINT spacing = policy::kAuditStride;
+      while (uint64_t(width / spacing) * (height / spacing) > MAX_POINTS) {
+        ++spacing;
+      }
+      if (!work.luma) {
+        D3D11_SAMPLER_DESC sampler{.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR, .AddressU = D3D11_TEXTURE_ADDRESS_CLAMP,
+                                    .AddressV = D3D11_TEXTURE_ADDRESS_CLAMP, .AddressW = D3D11_TEXTURE_ADDRESS_CLAMP,
+                                    .MaxAnisotropy = 1, .ComparisonFunc = D3D11_COMPARISON_NEVER};
+        D3D11_BUFFER_DESC sums{.ByteWidth = SUM_WORDS * sizeof(UINT), .BindFlags = D3D11_BIND_UNORDERED_ACCESS,
+                               .MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS};
+        D3D11_BUFFER_DESC staging{.ByteWidth = sums.ByteWidth, .Usage = D3D11_USAGE_STAGING,
+                                  .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
+        D3D11_UNORDERED_ACCESS_VIEW_DESC uav{.Format = DXGI_FORMAT_R32_TYPELESS,
+                                            .ViewDimension = D3D11_UAV_DIMENSION_BUFFER};
+        uav.Buffer = {0, SUM_WORDS, D3D11_BUFFER_UAV_FLAG_RAW};
+        D3D11_QUERY_DESC event{D3D11_QUERY_EVENT, 0};
+        if (FAILED(device->CreateComputeShader(__scene_audit_luma.data(), __scene_audit_luma.size(), nullptr, &work.luma))
+            || FAILED(device->CreateComputeShader(__scene_audit_motion.data(), __scene_audit_motion.size(), nullptr, &work.measure))
+            || FAILED(device->CreateSamplerState(&sampler, &work.linear_clamp))
+            || FAILED(device->CreateBuffer(&sums, nullptr, &work.sums))
+            || FAILED(device->CreateUnorderedAccessView(work.sums.Get(), &uav, &work.uav))
+            || FAILED(device->CreateBuffer(&staging, nullptr, &work.staging))
+            || FAILED(device->CreateQuery(&event, &work.ready))
+            || !target(width, height, DXGI_FORMAT_R8_UNORM, true, &work.current)
+            || !target(width, height, DXGI_FORMAT_R8_UNORM, true, &work.previous)) return invalidate();
+      }
+      cb.sources = {motion.width, motion.height, width, height};
+      cb.picture_rect = {0, 0, graph.width, graph.height};
+      cb.picture_scale = {1.f / graph.width, 1.f / graph.height};
+      cb.fill_tuning[0] = std::max(.25f, float(std::max(graph.width, graph.height)) / 3840.f);
+      cb.grid = {width / spacing, height / spacing, spacing};
+      cb.modes[3] = (compare ? count_ : 0u);
+      for (UINT i = 0; i < cb.modes[3]; ++i) {
+        const auto reading = policy::DecodeOf(hypotheses_[i], motion.width, motion.height);
+        cb.hypothesis[i] = {reading.biasX, reading.biasY, reading.scaleX * width / motion.width,
+                            reading.scaleY * height / motion.height};
+        cb.flags[i] = {reading.marker, reading.flipped, reading.curve};
+        cb.grid[3] |= reading.marker;
+      }
+    }
+
+    // As in the DX11 frontend, swap the full context rather than disturbing
+    // the game's CB subranges, dynamic shader instances, UAV counters or OM.
+    ComPtr<ID3DDeviceContextState> saved;
+    immediate->SwapDeviceContextState(private_state_.Get(), &saved);
+    context->UpdateSubresource(constants_.Get(), 0, nullptr, &cb, 0, 0);
+    context->CSSetConstantBuffers(0, 1, constants_.GetAddressOf());
+    if (proven || use_depth) {
+      ID3D11ShaderResourceView* views[]{(use_depth ? depth.Get() : nullptr), (proven ? velocity.Get() : nullptr)};
+      ID3D11UnorderedAccessView* outputs[]{(use_depth ? depth_.uav.Get() : nullptr),
+                                          (proven ? motion_.uav.Get() : nullptr),
+                                          (proven ? coverage_.uav.Get() : nullptr)};
+      context->CSSetShaderResources(0, 2, views);
+      context->CSSetUnorderedAccessViews(0, 3, outputs, nullptr);
+      context->CSSetShader(decode_.Get(), nullptr, 0);
+      context->Dispatch((graph.width + 7) / 8, (graph.height + 7) / 8, 1);
+    }
+    if (measure) {
+      ID3D11UnorderedAccessView* writes[]{work.current.uav.Get(), work.uav.Get()};
+      context->CSSetShaderResources(2, 1, scene.GetAddressOf());
+      context->CSSetUnorderedAccessViews(2, 2, writes, nullptr);
+      context->CSSetSamplers(0, 1, work.linear_clamp.GetAddressOf());
+      context->CSSetShader(work.luma.Get(), nullptr, 0);
+      context->Dispatch((cb.sources[2] + 7) / 8, (cb.sources[3] + 7) / 8, 1);
+      if (compare || orient) {
+        ID3D11UnorderedAccessView* unused = nullptr;
+        context->CSSetUnorderedAccessViews(2, 1, &unused, nullptr);
+        ID3D11ShaderResourceView* views[]{(orient ? depth.Get() : nullptr), (compare ? velocity.Get() : nullptr),
+                                         nullptr, work.current.srv.Get(), (compare ? work.previous.srv.Get() : nullptr)};
+        context->CSSetShaderResources(0, 5, views);
+        context->CSSetShader(work.measure.Get(), nullptr, 0);
+        constexpr UINT SPAN = 8 * policy::kAuditBlock;
+        context->Dispatch((cb.grid[0] + SPAN - 1) / SPAN, (cb.grid[1] + SPAN - 1) / SPAN, 1);
+        context->CSSetUnorderedAccessViews(3, 1, &unused, nullptr);
+        context->CopyResource(work.staging.Get(), work.sums.Get());
+        context->End(work.ready.Get());
+        work.pending = true;
+        work.compared = compare;
+        work.oriented = orient;
+      }
+      std::swap(work.previous, work.current);
+      work.history = (check_motion ? sequence_ : 0);
+    }
+    // Do not retain the game's SRVs or a completed learning allocation.
+    ID3D11ShaderResourceView* no_views[5]{};
+    ID3D11UnorderedAccessView* no_writes[4]{};
+    ID3D11SamplerState* no_sampler = nullptr;
+    context->CSSetShaderResources(0, 5, no_views);
+    context->CSSetUnorderedAccessViews(0, 4, no_writes, nullptr);
+    context->CSSetSamplers(0, 1, &no_sampler);
+    context->CSSetShader(nullptr, nullptr, 0);
+    immediate->SwapDeviceContextState(saved.Get(), nullptr);
+    if (!proven && !use_depth) return false;
+    output->frame = pass.frame;
+    output->width = graph.width;
+    output->height = graph.height;
+    if (use_depth) {
+      output->depth = depth_.texture;
+      output->depth_orientation_known = flip.source == policy::FlipSource::eEdges || flip.source == policy::FlipSource::eVelocity;
+      output->depth_flipped = flip.flipped;
+    }
+    if (!proven) return false;
+    output->motion = motion_.texture;
+    output->coverage = coverage_.texture;
+    output->motion_valid = true;
+    output->no_data_share = audit_.NoDataShare();
+    output->coverage_insufficient = (cb.modes[2] & 1u) || output->no_data_share > 0;
+    return true;
+  }
+};
+
+}  // namespace renodx::addons::dlss5::scene_feed::dx11

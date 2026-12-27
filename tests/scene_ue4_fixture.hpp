@@ -5,6 +5,7 @@
 
 #include <array>
 #include <bit>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <span>
@@ -29,6 +30,9 @@ struct Fixture {
   void UseGpuView() {
     resources.constants_valid = resources.view_valid = false;
     resources.globals_valid = resources.view_bound = true;
+    resources.globals_bytes = resources.globals_size = sizeof(resources.globals);
+    resources.globals_offset = 0;
+    resources.globals_buffer = globals;
     resources.view_bytes = resources.view_size = sizeof(resources.view);
     resources.view_offset = 0;
     resources.view_buffer = view;
@@ -52,15 +56,17 @@ struct Fixture {
   }
 
   bool Advance(float pre_exposure = 1.f) {
+    const auto history = pass.input_count - 1;
     ID3D11ShaderResourceView* empty_srv = nullptr;
     ID3D11UnorderedAccessView* empty_uav = nullptr;
-    context->CSSetShaderResources(5, 1, &empty_srv);
+    context->CSSetShaderResources(history, 1, &empty_srv);
     context->CSSetUnorderedAccessViews(0, 1, &empty_uav, nullptr);
-    std::swap(resources.inputs[5], resources.outputs[0]);
-    std::swap(pass.inputs[5].id, pass.outputs[0].id);
+    std::swap(resources.inputs[history], resources.outputs[0]);
+    std::swap(pass.inputs[history].id, pass.outputs[0].id);
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
-    if (FAILED(device->CreateShaderResourceView(resources.inputs[5].Get(), nullptr, srvs[5].ReleaseAndGetAddressOf()))
+    if (FAILED(device->CreateShaderResourceView(resources.inputs[history].Get(), nullptr,
+                                                srvs[history].ReleaseAndGetAddressOf()))
         || FAILED(device->CreateUnorderedAccessView(resources.outputs[0].Get(), nullptr, output.ReleaseAndGetAddressOf()))) {
       return false;
     }
@@ -96,6 +102,79 @@ struct Fixture {
                  uint32_t output_width, uint32_t output_height) {
     return width < output_width && height < output_height
         && Setup(immediate, width, height, {}, output_width, output_height);
+  }
+
+  // Exercise the real declaration parser with original synthetic bytecode.
+  // The graph evidence is supplied separately by the discovery tests.
+  bool SetupEngine(ID3D11DeviceContext* immediate, bool stencil, bool upscale) {
+    constexpr UINT W = 32, H = 24;
+    if (!(upscale ? SetupTaau(immediate, W, H, W * 2, H * 2) : Setup(immediate, W, H))) return false;
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    if (!stencil) {
+      pass.input_count = 5;
+      pass.inputs[4] = std::exchange(pass.inputs[5], {});
+      pass.inputs[4].slot = 4;
+      resources.inputs[4] = std::move(resources.inputs[5]);
+      srvs[4] = std::move(srvs[5]);
+      const auto replace = [&](UINT slot, DXGI_FORMAT format, const void* data, UINT pitch) {
+        D3D11_TEXTURE2D_DESC desc{};
+        resources.inputs[slot]->GetDesc(&desc);
+        desc.Format = format;
+        const D3D11_SUBRESOURCE_DATA initial{data, pitch};
+        auto& texture = resources.inputs[slot];
+        ComPtr<ID3D11Texture2D> read;
+        return SUCCEEDED(device->CreateTexture2D(&desc, &initial, texture.ReleaseAndGetAddressOf()))
+            && SUCCEEDED(device->CreateShaderResourceView(texture.Get(), nullptr, srvs[slot].ReleaseAndGetAddressOf()))
+            && dx11::internal::ReadSurface(srvs[slot].Get(), pass.frame, slot, 0, format, &pass.inputs[slot], &read);
+      };
+      const std::vector<uint64_t> white(W * H, 0x3c003c003c003c00ull);
+      const std::vector<uint32_t> clear(W * H);
+      if (!replace(1, DXGI_FORMAT_R16G16B16A16_FLOAT, white.data(), W * 8)
+          || !replace(3, DXGI_FORMAT_R16G16_UNORM, clear.data(), W * 4)) return false;
+    }
+    constexpr char source[] = R"hlsl(
+      Texture2D<float4> adaptation : register(t0);
+      Texture2D<float4> color : register(t1);
+      Texture2D<float> depth : register(t2);
+      Texture2D<float2> velocity : register(t3);
+#if STENCIL
+      Texture2D<uint2> stencilPlane : register(t4);
+      Texture2D<float4> history : register(t5);
+#else
+      Texture2D<float4> history : register(t4);
+#endif
+      cbuffer TemporalParams : register(b0) { float4 a : packoffset(c28); }
+      cbuffer ViewParams : register(b1) { float4 b : packoffset(c144); }
+      RWTexture2D<float4> output : register(u0);
+      [numthreads(8,8,1)]
+      void main(uint3 id : SV_DispatchThreadID) {
+        float4 value = color[id.xy] + history[id.xy] + adaptation[uint2(0,0)] + depth[id.xy] + a + b;
+        value.xy += velocity[id.xy];
+#if STENCIL
+        value.xy += stencilPlane[id.xy];
+#endif
+        output[id.xy] = value;
+      }
+    )hlsl";
+    const D3D_SHADER_MACRO definitions[]{{"STENCIL", stencil ? "1" : "0"}, {nullptr, nullptr}};
+    ComPtr<ID3DBlob> code, errors;
+    if (FAILED(D3DCompile(source, sizeof(source) - 1, nullptr, definitions, nullptr, "main", "cs_5_0",
+                          0, 0, &code, &errors))) {
+      if (errors) std::fwrite(errors->GetBufferPointer(), 1, errors->GetBufferSize(), stderr);
+      return false;
+    }
+    if (FAILED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
+                                            shader.ReleaseAndGetAddressOf()))) return false;
+    dx11::internal::TagShader(shader.Get(), code->GetBufferPointer(), code->GetBufferSize(), true);
+    UINT bytes = sizeof(pass.shader);
+    if (FAILED(shader->GetPrivateData(dx11::internal::SHADER_KEY, &bytes, &pass.shader))
+        || bytes != sizeof(pass.shader)) return false;
+    pass.graph = {.temporal = true, .accepted = true, .layout = stencil ? 2u : 1u,
+                  .color = 1, .depth = 2, .motion = 3, .history = pass.input_count - 1, .output = 0,
+                  .width = W, .height = H, .depth_draws = 4, .motion_draws = 2};
+    Bind();
+    return true;
   }
 
   bool Setup(ID3D11DeviceContext* immediate, uint32_t width = 32, uint32_t height = 24,

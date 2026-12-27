@@ -19,6 +19,7 @@ static unsigned shader_compiles = 0;
 #define D3DCompile(...) (++shader_compiles, ::D3DCompile(__VA_ARGS__))
 #include "../temporal/scene_ue4_dx11.hpp"
 #undef D3DCompile
+#include "../sr/scene_gate_dx11.hpp"
 #include "scene_ue4_fixture.hpp"
 
 namespace {
@@ -442,6 +443,129 @@ void CheckUpsampling(ID3D11DeviceContext* context) {
   context->ClearState();
 }
 
+void CheckEngine(ID3D11DeviceContext* context, bool stencil, bool upscale) {
+  Fixture fixture;
+  Check(fixture.SetupEngine(context, stencil, upscale), "synthetic UE4 permutation");
+  auto& pass = fixture.pass;
+  auto& resources = fixture.resources;
+  const auto history = stencil ? 5u : 4u;
+  Check(!ue4::KnownShader(pass.shader.crc32) && pass.shader.taa_srvs == history + 1
+            && pass.shader.globals_registers == 29 && pass.shader.view_registers == 145
+            && pass.shader.generation && ue4::Matches(pass), "inferred declarations and graph");
+  ue4::Fields fields;
+  Check(ue4::ReadView(pass, resources, &fields) && fields.camera_known
+            && fields.width == 32 && fields.height == 24 && fields.frame.width == (upscale ? 64u : 32u)
+            && fields.history_id == pass.inputs[history].id && fields.shader_generation == pass.shader.generation
+            && fields.jitter_known && !fields.discovered_motion
+            && fields.layout == pass.graph.layout && fields.jitter_x == .25f && fields.jitter_y == -.5f,
+        "UE4 history slot and pixel phase");
+  auto bad = pass;
+  bad.graph.accepted = false;
+  Check(!ue4::Matches(bad), "unconfirmed display path");
+  bad = pass;
+  bad.graph.temporal = false;
+  Check(!ue4::Matches(bad), "reflection without temporal history");
+  bad = pass;
+  bad.graph.history = 1;
+  Check(!ue4::Matches(bad), "history role conflict");
+  bad = pass;
+  bad.inputs[1].width /= 2;
+  bad.inputs[1].height /= 2;
+  Check(!ue4::Matches(bad), "Diaphragm DOF half-resolution color");
+  bad = pass;
+  bad.inputs[3].width = bad.inputs[3].height = 1;
+  Check(!ue4::Matches(bad), "camera cut velocity placeholder");
+  bad = pass;
+  bad.inputs[history].id = bad.inputs[2].id;
+  Check(!ue4::Matches(bad), "history cannot alias depth");
+  bad = pass;
+  bad.shader.taa_srvs = 0;
+  Check(!ue4::Matches(bad), "unknown or additional UAV declaration");
+  bad = pass;
+  bad.shader.view_registers = 135;
+  Check(!ue4::Matches(bad), "undeclared pre-exposure register");
+  bad = pass;
+  bad.shader.globals_registers = 28;
+  Check(!ue4::Matches(bad), "undeclared raster jitter");
+  bad = pass;
+  ++bad.shader.view_registers;
+  Check(!ue4::ReadView(bad, resources, &fields), "declared View longer than bound range");
+  bad = pass;
+  --bad.graph.width;
+  Check(!ue4::ReadView(bad, resources, &fields), "viewport and TAA bounds disagree");
+  auto invalid = resources;
+  invalid.globals_size -= 16;
+  Check(!ue4::ReadView(pass, invalid, &fields), "short b0");
+  invalid = resources;
+  invalid.globals_buffer = resources.view_buffer;
+  Check(!ue4::ReadView(pass, invalid, &fields), "b0 b1 alias");
+  invalid = resources;
+  invalid.globals[8] = std::byte{1};
+  Check(!ue4::ReadView(pass, invalid, &fields), "cut flag");
+  invalid = resources;
+  const float beyond = .51f;
+  std::memcpy(invalid.globals.data() + 28 * 16, &beyond, sizeof(beyond));
+  invalid.constants_valid = invalid.view_valid = false;
+  Check(!ue4::ReadView(pass, invalid, &fields), "unproven current jitter");
+  // Large rotation is valid even though the diagonal is far from one.
+  const float rotation[8]{.6f, .8f, 0, 0, -.8f, .6f, 0, 0};
+  std::memcpy(resources.view.data() + 122 * 16, rotation, sizeof(rotation));
+  fixture.Bind();
+  ue4::Decoder decoder;
+  Check(decoder.Decode(context, pass, resources, &fields, true) && fields.clip_to_previous[0] == .6f,
+        "large inter-frame rotation");
+  CheckBindings(fixture);
+  bad = pass;
+  ++bad.graph.layout;
+  Check(!decoder.Commit(context, bad, resources, fields.color.Get())
+            && decoder.LastFailure() == ue4::WriteFailure::TICKET, "layout changed before write");
+  bad = pass;
+  ++bad.shader.generation;
+  Check(!decoder.Decode(context, bad, resources, &fields, true), "stale shader generation");
+  invalid = resources;
+  invalid.globals_bytes += 16;
+  invalid.globals_offset = 16;
+  Check(!decoder.Decode(context, pass, invalid, &fields, true), "b0 offset is rechecked on the context");
+  const auto output = pass.outputs[0].id;
+  Check(fixture.Advance(.5f), "advance engine history");
+  fixture.UseGpuView();
+  Check(decoder.Decode(context, pass, resources, &fields, true, true)
+            && fields.scene_linear && !fields.camera_known && fields.history_id == output
+            && fields.jitter_x == -.25f && fields.history_pre_exposure_scale == .5f,
+        "GPU View uses updated history and render-size jitter");
+  Check(Read<uint8_t>(context, fields.coverage.Get()).back() == 1, "full-area reconstruction");
+  Check(!decoder.Commit(context, pass, resources, fields.color.Get()), "GPU-only never writes unconditionally");
+  ComPtr<ID3D11Device> device;
+  context->GetDevice(&device);
+  D3D11_TEXTURE2D_DESC desc{};
+  resources.outputs[0]->GetDesc(&desc);
+  ComPtr<ID3D11Texture2D> scratch;
+  ComPtr<ID3D11UnorderedAccessView> target;
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &scratch))
+            && SUCCEEDED(device->CreateUnorderedAccessView(scratch.Get(), nullptr, &target)), "engine SDK target");
+  const float white[]{1, 1, 1, 1};
+  context->ClearUnorderedAccessViewFloat(target.Get(), white);
+  renodx::addons::dlss5::sr::scene_dx11::internal::Gate gate;
+  const auto submit = [&](float last_x) {
+    Check(decoder.Decode(context, pass, resources, &fields, true, true), "engine decode before gate");
+    auto* args = gate.Prepare(context, {
+        .width = fields.width, .height = fields.height, .reset = 1, .eligible = 1,
+        .last_x = last_x, .last_y = -.5f, .cpu_exposure = 1,
+        .output_width = pass.frame.width, .output_height = pass.frame.height, .inferred_layout = 1});
+    Check(args && decoder.CommitIndirect(context, pass, resources, scratch.Get(), args), "engine conditional submission");
+    return Read<std::array<uint16_t, 4>>(context, resources.outputs[0].Get()).front();
+  };
+  Check(submit(.25f) == std::array<uint16_t, 4>{0x3800, 0x3800, 0x3800, 0}, "valid GPU View writes SDK RGB");
+  // Feed a consistent but out-of-range previous phase. Only the inferred
+  // layout check rules out this view. The original synthetic CS writes alpha.
+  const float previous = 1.5f / fields.width;
+  std::memcpy(resources.view.data() + 126 * 16 + 8, &previous, sizeof(previous));
+  fixture.Bind();
+  Check(submit(.75f)[3] != 0, "unproven GPU View preserves the original temporal pass");
+  CheckBindings(fixture);
+  context->ClearState();
+}
+
 }  // namespace
 
 int main() try {
@@ -454,6 +578,11 @@ int main() try {
   CheckDispatch(context.Get());
   CheckIndirect(context.Get());
   CheckUpsampling(context.Get());
+  for (bool stencil : {false, true}) {
+    for (bool upscale : {false, true}) {
+      CheckEngine(context.Get(), stencil, upscale);
+    }
+  }
   for (uint64_t i = 0; i < queue->GetNumStoredMessages(); ++i) {
     SIZE_T size = 0;
     Check(SUCCEEDED(queue->GetMessage(i, nullptr, &size)), "message size");

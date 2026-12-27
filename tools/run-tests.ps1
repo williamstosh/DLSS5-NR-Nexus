@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('all','scene-upstream','scene-engine','scene-graph-dx11','scene-feed-dx11','scene-ue4-dx11','scene-taa-dx11','scene-receipts-dx11','cross-api-bridge','cross-api-color','cross-api-sr','cross-api-depth','cross-api-source-tuning','cross-api-fullscreen','cross-api-borderless','cross-api-vk-fullscreen','cross-api-wgl-fullscreen','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','driver-limiter-policy','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')]
+    [ValidateSet('all','scene-upstream','scene-engine','scene-camera-dx11','scene-graph-dx11','scene-audit-dx11','scene-feed-dx11','scene-ue4-dx11','scene-taa-dx11','scene-receipts-dx11','cross-api-bridge','cross-api-color','cross-api-sr','cross-api-depth','cross-api-source-tuning','cross-api-fullscreen','cross-api-borderless','cross-api-vk-fullscreen','cross-api-wgl-fullscreen','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','driver-limiter-policy','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -59,7 +59,9 @@ $ShaderIncludeDirectory = [IO.Path]::GetFullPath($ShaderIncludeDirectory)
 $sources = [ordered]@{
     'scene-upstream'='run-scene-feed-upstream-tests'
     'scene-engine'='scene_engine_tests'
+    'scene-camera-dx11'='scene_camera_dx11_tests'
     'scene-graph-dx11'='scene_graph_dx11_tests'
+    'scene-audit-dx11'='scene_audit_dx11_tests'
     'scene-feed-dx11'='scene_feed_dx11_tests'
     'scene-ue4-dx11'='scene_ue4_dx11_tests'
     'scene-taa-dx11'='scene_taa_dx11_tests'
@@ -458,11 +460,33 @@ foreach ($item in $Suite) {
         $arguments += "/I$HostRoot/external/reshade/include"
     }
     $link = $libraries
+    $auditInputs = @()
     if ($item -in $sceneSuites) {
         $arguments += "/I$HostRoot/external/json/include"
         $link = @('d3d11.lib','dxgi.lib','dxguid.lib','d3dcompiler.lib','user32.lib')
-        if ($item -eq 'scene-engine') { $link = @('user32.lib') }
+        if ($item -in 'scene-engine','scene-camera-dx11') { $link = @('user32.lib') }
         if ($item -eq 'scene-receipts-dx11') { $link += 'd3d12.lib' }
+        if ($item -eq 'scene-audit-dx11') {
+            # Use private headers from the current HLSL even when the add-on has not been rebuilt.
+            $fxc = (Resolve-Path -LiteralPath (Join-Path $SourceRoot '.local/shader-tools/fxc.exe')).Path
+            $embed = (Resolve-Path -LiteralPath (Join-Path (Split-Path $BuildProject -Parent) 'Release/embed_file.exe')).Path
+            $upstream = Join-Path $SourceRoot 'third_party/mfg-unlocker/source/native/scene_feed/shaders'
+            $auditInputs = @($fxc, $embed, (Join-Path $upstream 'compose.hlsl'), (Join-Path $upstream 'compose_layout.hlsli'))
+            $headers = Join-Path $directory 'embed'
+            [void][IO.Directory]::CreateDirectory($headers)
+            foreach ($shader in 'scene_audit_decode','scene_audit_luma','scene_audit_motion') {
+                $hlsl = Join-Path $SourceRoot "shaders/$shader.cs_5_0.hlsl"
+                $cso = Join-Path $directory "$shader.cso"
+                $header = Join-Path $headers "$shader.h"
+                Register-TestDisposable -Directory $directory -Path $cso
+                & $fxc $hlsl /T cs_5_0 /D __SHADER_TARGET_MAJOR=5 /D __SHADER_TARGET_MINOR=0 /Gec /nologo /O3 /Qstrip_reflect /E main /Fo $cso
+                if ($LASTEXITCODE) { throw "Scene audit shader compilation failed: $shader" }
+                & $embed $cso $header
+                if ($LASTEXITCODE -or !(Test-Path -LiteralPath $header -PathType Leaf)) { throw "Scene audit embedding failed: $shader" }
+                $auditInputs += $hlsl
+            }
+            $arguments += "/I$directory"
+        }
     }
     if ($item -in @('cross-api-color','cross-api-sr','cross-api-source-tuning','temporal-ffx-vulkan','sr-policy','sr-driver')) { $link = @() }
     if ($item -in @('sr-policy','cross-api-sr')) { $arguments += "/I$HostRoot/external/DLSS/include" }
@@ -593,7 +617,7 @@ foreach ($item in $Suite) {
     if ($LASTEXITCODE -ne 0) { throw "Compile/link failed: $item; see $directory/compile.log" }
     if ($explicitMode) { $executableHash = (Get-FileHash -LiteralPath $exe).Hash }
     $dependencyFile = Join-Path $directory 'dependencies.json'
-    $inputPaths = @($sourceFile, $PSCommandPath)
+    $inputPaths = @($sourceFile, $PSCommandPath) + $auditInputs
     if ($item -in @('standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12')) { $inputPaths += $vfgFfxLibraries }
     if ($item -eq 'foveated-nr' -or ($item -eq 'fg-native' -and $foveatedNrNative)) {
         $inputPaths += @('shaders/foveated_nr_probe.hlsl','shaders/foveated_nr_math.hlsli') | ForEach-Object { Join-Path $SourceRoot $_ }

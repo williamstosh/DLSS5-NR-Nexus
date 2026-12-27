@@ -21,6 +21,14 @@ cbuffer View : register(b1) {
   float4 exposure : packoffset(c135);
 };
 
+// Additional checks for an inferred layout. Camera rotation and field of
+// view can change the reprojection diagonal even with valid history.
+bool ValidEngineView() {
+  return all(viewSize.xy >= 16) && all(abs(temporalJitter * viewSize.xyxy * .5) <= .50001)
+      && all(isfinite(clipToPrevious[0])) && all(isfinite(clipToPrevious[1]))
+      && all(isfinite(clipToPrevious[2])) && all(isfinite(clipToPrevious[3]));
+}
+
 bool ValidCamera(uint2 extent) {
   float det = determinant(clipToPrevious);
   float2 toPixels = float2(0.5, -0.5) * extent;
