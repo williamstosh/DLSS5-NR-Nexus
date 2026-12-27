@@ -349,6 +349,12 @@ int main() {
     plan = feed::Resolve(first, forced, {.depth = true, .depth_source = Source::DISCOVERED});
     check(plan.nr_usable && plan.estimate_motion && plan.native_depth && !plan.reliable_pair,
           "discovered depth is retained for NR and FG when motion needs estimation");
+    plan = feed::Resolve(first, {.sr = true, .allow_estimation = true},
+                         {.depth = true, .depth_source = Source::DISCOVERED});
+    check(plan.native_depth && !plan.estimate_motion, "Present flow is too late for an in-game temporal pass");
+    plan = feed::Resolve(first, {.nr = true, .sr = true, .allow_estimation = true},
+                         {.depth = true, .depth_source = Source::DISCOVERED});
+    check(plan.native_depth && plan.estimate_motion, "Present NR can still request missing motion independently");
     plan = feed::Resolve(first, {.sr = true, .allow_estimation = true, .sr_requires_flow = true}, complete);
     check(!plan.native_motion && plan.native_depth && plan.estimate_motion, "SR-only flow still uses native D");
     plan = feed::Resolve(first, {.sr = true, .fg = true, .allow_estimation = true, .sr_requires_flow = true}, complete);

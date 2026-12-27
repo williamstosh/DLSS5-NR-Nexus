@@ -186,8 +186,10 @@ inline Plan Resolve(const Frame& frame, Demand demand, Evidence evidence) {
   plan.reconstructed_motion = evidence.motion && evidence.motion_source == Source::RECONSTRUCTED
       && demand.WantsGameMotion() && !frame.discontinuity;
   plan.native_depth = depth && guided;
+  // An in-engine SR call has already read its inputs by Present. A missing
+  // motion proof for later readers cannot trigger flow for that call.
   plan.estimate_motion = demand.allow_estimation && ((demand.sr && demand.sr_requires_flow)
-      || (demand.AcceptsSceneMotion() && !plan.native_motion && !plan.reconstructed_motion));
+      || ((demand.nr || demand.fg) && !plan.native_motion && !plan.reconstructed_motion));
   plan.nr_usable = demand.nr;
   plan.reliable_pair = motion && depth && evidence.jitter && evidence.exact_view && !frame.discontinuity;
   if (plan.reliable_pair) {
