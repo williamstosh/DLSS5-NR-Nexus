@@ -2941,6 +2941,10 @@ inline constexpr Translation kZhHant[] = {
     {"Motion source", "動態來源"},
     {"Estimated only", "僅使用估算"},
     {"Use estimated motion even when game motion is available. Keep usable game depth.", "即使遊戲提供動態向量，仍使用估算的動態。保留可用的遊戲深度。"},
+    {"Replace game TAA (experimental)", "取代遊戲 TAA（實驗性）"},
+    {"Use DLAA or DLSS SR in a verified game pass. Turn off DLAA (Estimated Motion). Other passes keep the game's TAA.", "在已驗證的遊戲渲染階段使用 DLAA 或 DLSS SR。請關閉「DLAA（估算運動）」。其他階段沿用遊戲 TAA。"},
+    {"In-game DLAA", "遊戲內 DLAA"},
+    {"In-game DLSS SR", "遊戲內 DLSS SR"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -180,6 +180,8 @@
 #include "temporal/standalone_xefg_virtual_camera.hpp"
 #include "temporal/standalone_source_frame.hpp"
 #include "temporal/standalone_camera_events.hpp"
+#include "temporal/scene_feed_dx11.hpp"
+#include "sr/scene_dx11.hpp"
 #include "temporal/standalone_depth_dx11.hpp"
 #include "temporal/native_dlaa_session.hpp"
 #include "sr/video_runtime.hpp"
@@ -258,6 +260,11 @@
 #include "present_renderer_calibration.hpp"
 #include "present_renderer_slots.hpp"
 #include <embed/present_renderer_recompose.h>
+
+namespace renodx::addons::dlss5::sr {
+inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept;
+inline void RetireDx11(Source source, uintptr_t context) noexcept;
+}  // namespace renodx::addons::dlss5::sr
 
 namespace renodx::addons::dlss5 {
 namespace internal {
@@ -1380,6 +1387,14 @@ struct PresentNrColorWrite {
   uint32_t pass_count = 0;
   std::optional<temporal_backend::MotionSourceDx12> motion_source;
   uint64_t workload = 0;
+  scene_feed::Source scene_motion = scene_feed::Source::NONE;
+  scene_feed::Source scene_depth = scene_feed::Source::NONE;
+
+  void RecordScene(const output_framerate::OutputIdentity& output, uint64_t sequence) const {
+    // Reusing an edit can write color without evaluating a model on this frame.
+    if (!pass_count || !motion_source || scene_motion == scene_feed::Source::NONE) return;
+    scene_feed::Record(output, output.generation, sequence, scene_feed::Consumer::NR, scene_motion, scene_depth);
+  }
 };
 
 // ProcessInline owns the original/final color pair until its writeback.
@@ -1465,6 +1480,10 @@ struct PresentTarget {
   present_frame_policy::Frame look_native_fg_frame;
   bool temporal_native_motion = false, temporal_native_depth = false;
   bool temporal_native_current = false;
+  // Actual inputs to the ordinary Present reader, before any estimator substitution.
+  scene_feed::Source scene_motion = scene_feed::Source::NONE;
+  scene_feed::Source scene_depth = scene_feed::Source::NONE;
+  bool scene_force_flow = false;
   uintptr_t temporal_native_depth_source = 0;
   std::optional<std::array<float, 2>> temporal_native_jitter_uv;
   bool temporal_native_depth_inverted = true;
@@ -2689,7 +2708,11 @@ inline std::atomic_uint32_t present_guides = defaults::kPresentGuides;
 inline std::atomic_uint32_t independent_fg_enabled{0};
 inline std::atomic_uint32_t requested_fg_input{0};
 inline std::atomic_uint32_t native_dlaa_enabled{0};
+inline std::atomic_bool scene_taa_enabled{false};
 inline std::atomic_bool temporal_guide_estimation_enabled{false};
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline std::atomic_bool scene_capture_active{false};
+#endif
 inline std::atomic_uint32_t scene_motion_policy{0};
 
 inline bool TemporalGuideEstimationEnabled() {
@@ -13837,8 +13860,8 @@ inline void ReportGuideContract(
   bool depth_outside = false;
   if (frame.depth != nullptr) {
     const D3D12_RESOURCE_DESC depth_desc = frame.depth->GetDesc();
-    depth_outside = !SubrectFits(frame.depth_x, frame.depth_y, frame.input_width,
-                                 frame.input_height, depth_desc);
+    depth_outside = !SubrectFits(frame.depth_x, frame.depth_y, frame.DepthWidth(),
+                                 frame.DepthHeight(), depth_desc);
     if (depth_outside) {
       guide_depth_window_outside_frames.fetch_add(1, std::memory_order_relaxed);
     }
@@ -24157,6 +24180,7 @@ struct StandaloneSrObservation {
 
 inline StandaloneSrObservation BeginStandaloneSrObservation(bool source_owner) {
   if (!source_owner || !EffectiveIndependentFgEnabled()) return {};
+  if (const auto* scope = sr::SourceScope::current; scope && scope->source == sr::Source::TEMPORAL) return {};
   // The successful recording's device identifies the physical owner for
   // both Intel and AMD, including when SR writes an intermediate texture.
   return {.configuration = configuration_generation.load(std::memory_order_relaxed)};
@@ -24414,6 +24438,12 @@ inline void ObservePublicStreamlineSr(sl::Feature feature, uint32_t viewport, bo
 inline void ObserveNativeGameSrEvaluationLocked(FeatureState* contract, NVSDK_NGX_Feature id,
                                                 const NVSDK_NGX_Parameter* parameters,
                                                 NVSDK_NGX_Result result, bool direct_origin_observable) {
+  // An internal pass can be evaluated before the game output is committed.
+  // It has no native Streamline viewport or FG input ownership.
+  if (contract->sr_binding.source == sr::Source::TEMPORAL) {
+    sr::ObserveEvaluation(contract->sr_binding, parameters, result);
+    return;
+  }
   const bool was_evaluated = contract->game_sr_evaluated;
   const auto previous_origin = contract->game_sr_streamline_origin;
   contract->game_sr_evaluated = NVSDK_NGX_SUCCEED(result);
@@ -35847,6 +35877,7 @@ inline constexpr Setting kSetTemporalGuideEstimation{
 inline constexpr Setting kSetSceneMotionPolicy{
     "NRSceneMotionPolicy", &scene_motion_policy, 0u, SettingEffect::kHistory};
 inline constexpr Setting kSetUnifiedDlssSr{"NRUnifiedDLSSSR", &sr::enabled, false, SettingEffect::kNone};
+inline constexpr Setting kSetSceneTaa{"NRSceneTAA", &scene_taa_enabled, false, SettingEffect::kNone};
 inline constexpr Setting kSetVideoSrMode{"NRVideoSRMode", &sr::video::mode, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetVideoSrVulkanInput{
     "NRVideoSRVulkanInput", &sr::video::vulkan_input_percent, 100u, SettingEffect::kNone};
@@ -35873,7 +35904,7 @@ inline constexpr std::array kDlssSrSettings{
     &kSetVideoSrMode, &kSetVideoSrVulkanInput, &kSetVideoSrQuality, &kSetVideoSrStrength, &kSetVideoSrPassesBefore,
     &kSetDlssSrPreset, &kSetDlssSrQuality, &kSetDlssSrGlobalRatio,
     &kSetDlssSrRatios[0], &kSetDlssSrRatios[1], &kSetDlssSrRatios[2], &kSetDlssSrRatios[3],
-    &kSetDlssSrRatios[4], &kSetDlssSrRatios[5], &kSetDlssSrRatios[6], &kSetDlssSrUnifiedRatio, &kSetUnifiedDlssSr};
+    &kSetDlssSrRatios[4], &kSetDlssSrRatios[5], &kSetDlssSrRatios[6], &kSetDlssSrUnifiedRatio, &kSetSceneTaa, &kSetUnifiedDlssSr};
 
 inline constexpr bool IsDlssSrSetting(std::string_view key) noexcept {
   return std::ranges::any_of(kDlssSrSettings, [key](const Setting* setting) { return key == setting->key; });
@@ -38384,6 +38415,13 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text) {
   constexpr const char* modes[] = {"Auto", "Performance", "Balanced", "Quality", "Ultra Performance", "Ultra Quality", "DLAA"};
   if (requested) {
     DrawDlssSrPreset(text);
+    if (Dx11NativeRoute() && D3D11OnlySession()) {
+      ToggleSetting(text, kSetSceneTaa, "Replace game TAA (experimental)",
+          "Use DLAA or DLSS SR in a verified game pass. Turn off DLAA (Estimated Motion). Other passes keep the game's TAA.", true);
+      if (scene_taa_enabled.load() && (!status.active || status.source != sr::Source::TEMPORAL)) {
+        ImGui::TextWrapped("%s", text.Tr("Waiting for evidence"));
+      }
+    }
     ToggleSetting(text, kSetDlssSrUnifiedRatio, "Unified ratio",
         "Use one ratio for all game modes. Turn this off to use the saved ratio for each mode.", true);
     const Setting* ratio = nullptr;
@@ -38452,6 +38490,9 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text) {
     return text.Tr(mode >= 0 && mode < static_cast<int>(std::size(modes)) - 1 ? modes[mode + 1] : "Unconfirmed");
   };
   const auto* source = (status.source == sr::Source::FFX ? "FSR -> DLSS SR"
+      : status.source == sr::Source::TEMPORAL ? text.Tr(status.render_width == status.output_width
+                                                          && status.render_height == status.output_height
+                                                      ? "In-game DLAA" : "In-game DLSS SR")
       : status.source == sr::Source::XESS ? "XeSS -> DLSS SR" : "DLSS SR");
   const auto* api = (status.api == sr::Api::DX12 ? "DX12" : status.api == sr::Api::DX11 ? "DX11" : "Vulkan");
   if (status.game_mode < sr::GameMode::COUNT) {
@@ -46095,6 +46136,10 @@ inline void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize) 
   hdr_output::existing_surface::Retire(swapchain);
   hdr_output::ForgetUnwrappedGameSource(reinterpret_cast<uintptr_t>(swapchain));
   auto* const device = (swapchain != nullptr ? swapchain->get_device() : nullptr);
+  if (device != nullptr && device->get_api() == reshade::api::device_api::d3d11) {
+    scene_feed::dx11::Reset();
+    sr::scene_dx11::Reset();
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (device != nullptr && device->get_api() == reshade::api::device_api::d3d11) {
     dx11_lifetime::Swapchain(resize ? "chain-resize" : "chain-destroy", swapchain);
@@ -46728,6 +46773,10 @@ inline void RegisterReShadeCallbacks() {
         });
       });
   reshade::register_event<reshade::addon_event::init_pipeline>(internal::native_renderer::OnHostPipeline);
+  reshade::register_event<reshade::addon_event::init_pipeline>(scene_feed::dx11::OnInitPipeline);
+  scene_feed::dx11::InstallConstantEvents();
+  scene_feed::dx11::SetObserver(sr::scene_dx11::OnPass, sr::scene_dx11::SHADER_CRC32, sr::scene_dx11::TAAU_SHADER_CRC32, true);
+  reshade::register_event<reshade::addon_event::dispatch>(scene_feed::dx11::OnDispatch);
   reshade::register_event<reshade::addon_event::init_resource_view>(internal::RememberMediaColorView);
   reshade::register_event<reshade::addon_event::destroy_resource>(
       +[](reshade::api::device* device, reshade::api::resource resource) {

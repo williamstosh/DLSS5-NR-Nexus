@@ -162,11 +162,13 @@ class PresentSr {
     if (recorded.recorded_rgb) {
       recorded_epoch_ = identity->display_epoch;
       recorded_depth_ = recorded.bound_depth == depth_read.image ? selected : bridge::DepthHistory{};
+      recorded_motion_source_ = StandaloneMotionSource(*delivery);
+      recorded_depth_source_ = depth_read.image ? scene_feed::Source::NONE : StandaloneDepthSource(*delivery);
     }
     return recorded.status;
   }
 
-  bool Submitted(ID3D12Fence* fence, uint64_t value, sr::video::Observation& observation) noexcept {
+  bool Submitted(ID3D12Fence* fence, uint64_t value, sr::video::Observation& observation, SceneBase scene = {}) noexcept {
     const bool submitted = fence && value && value != UINT64_MAX;
     // Execute may already have consumed the list if the queue Signal failed.
     // Do not discard commands or return their resources to the allocator.
@@ -186,6 +188,8 @@ class PresentSr {
     if (!pending_) return true;
     const auto epoch = std::exchange(recorded_epoch_, 0);
     const auto history = std::exchange(recorded_depth_, {});
+    const auto motion = std::exchange(recorded_motion_source_, scene_feed::Source::NONE);
+    const auto depth_source = std::exchange(recorded_depth_source_, scene_feed::Source::NONE);
     if (!fence && !value) {
       output_->discarded_recording = std::exchange(pending_, 0);
       output_.reset();
@@ -200,8 +204,12 @@ class PresentSr {
     if (epoch) {
       display_epoch_ = epoch;
       depth_history_ = history;
-      if (history.resource_generation && submitted && resolved && observation.state == sr::video::State::ACTIVE) {
-        observation.sr_depth = history.before_clear ? "bridge_before_clear" : "bridge_native";
+      if (submitted && resolved && observation.state == sr::video::State::ACTIVE) {
+        if (history.resource_generation) {
+          observation.sr_depth = history.before_clear ? "bridge_before_clear" : "bridge_native";
+        }
+        scene.Record(fence, value, scene_feed::Consumer::SR, motion,
+                     history.resource_generation ? scene_feed::Source::DISCOVERED : depth_source);
       }
     }
     return true;
@@ -229,6 +237,8 @@ class PresentSr {
   ID3D12CommandQueue* queue_ = nullptr;  // Borrowed from the serializing frontend.
   bridge::DepthKey depth_key_;
   bridge::DepthHistory depth_history_, recorded_depth_;
+  scene_feed::Source recorded_motion_source_ = scene_feed::Source::NONE;
+  scene_feed::Source recorded_depth_source_ = scene_feed::Source::NONE;
   uint64_t serial_ = 0, pending_ = 0, display_epoch_ = 0, recorded_epoch_ = 0;
 };
 

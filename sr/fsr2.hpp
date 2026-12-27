@@ -2,6 +2,7 @@
 #pragma once
 
 #include <windows.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
@@ -9,9 +10,11 @@
 #include <cstdint>
 #include <cstring>
 #include <shared_mutex>
+#include <type_traits>
 #include <utility>
 
 #include "../../utils/data.hpp"
+#include "../../utils/directx.hpp"
 #include "frame_dx11.hpp"
 #include "frame_dx12.hpp"
 #include "fsr2_abi.hpp"
@@ -21,6 +24,7 @@
 #include "fsr2_vk.hpp"
 #include "module_hooks.hpp"
 #include "provider_resolution.hpp"
+#include "scene_dx11.hpp"
 
 namespace renodx::addons::dlss5::sr::fsr2 {
 
@@ -48,6 +52,8 @@ struct Context {
   uintptr_t lifetime = 0;
   uintptr_t device = 0;
   DispatchFnDx11 dispatch11 = nullptr;
+  ID3D11DeviceContext* immediate11 = nullptr;
+  ID3D11DeviceContext* native11 = nullptr;
   vk::Binding vulkan;
   RetireFn retire = nullptr;
   uint32_t flags = 0;
@@ -108,6 +114,13 @@ int32_t Create(void* context, const void* description) {
     // Unrecognized backends may supply opaque handles instead of GPU objects.
     if (dx11::Lookup(request, &entry.device, &entry.dispatch11, &entry.retire, &factory)) {
       entry.factory = {provider_resolution::Factory::DX11, factory};
+      // Only the verified factory establishes a COM device. Keep the two
+      // borrowed addresses to recognize a pass even when its guides are absent.
+      Microsoft::WRL::ComPtr<ID3D11DeviceContext> immediate;
+      static_cast<ID3D11Device*>(request.device)->GetImmediateContext(&immediate);
+      entry.immediate11 = immediate.Get();
+      entry.native11 = immediate.Get();
+      if (entry.native11) utils::directx::NativeFromReShadeProxy(&entry.native11);
     }
   }
   entry.lifetime = next_ffx_lifetime.fetch_add(1, std::memory_order_relaxed);
@@ -161,12 +174,23 @@ int32_t Dispatch(void* context, const void* description) {
   }
   hooks.Count(&ProviderCounters::seen_dispatch);
   hooks.Count(&ProviderCounters::calls);
+  Context entry;
+  ID3D11Resource* upstream_output = nullptr;
   const auto forward = [&](const void* input) {
     hooks.Count(&ProviderCounters::forwarded);
-    return original(context, input);
+    const auto status = original(context, input);
+    if (status == 0 && entry.native11) {
+      // All dispatch layouts start with the command handle. Compare it
+      // without dereferencing an unrecognized or mismatched backend.
+      const void* commands = nullptr;
+      std::memcpy(&commands, input, sizeof(commands));
+      if (commands == entry.immediate11 || commands == entry.native11) {
+        scene_dx11::ObserveUpstream(entry.native11, Source::FFX, upstream_output);
+      }
+    }
+    return status;
   };
   const Key key{slot.generation, context};
-  Context entry;
   if (!contexts.if_contains(key, [&](const auto& pair) { entry = pair.second; })) {
     hooks.Count(&ProviderCounters::unknown_context);
     return forward(description);
@@ -209,6 +233,9 @@ int32_t Dispatch(void* context, const void* description) {
         return DispatchResult::BYPASS;
       }
       hooks.Count(&ProviderCounters::attempted);
+      if constexpr (std::is_same_v<decltype(frame), FrameDx11>) {
+        upstream_output = frame.output.resource;
+      }
       return evaluate(frame);
     };
     if (entry.vulkan.dispatch) {

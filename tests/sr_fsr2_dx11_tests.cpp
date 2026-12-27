@@ -13,6 +13,7 @@
 
 namespace {
 namespace sr = renodx::addons::dlss5::sr;
+namespace rate = renodx::addons::dlss5::output_framerate;
 using Microsoft::WRL::ComPtr;
 
 // Independent x64 fixtures for the 2.2.1 core and AMD's DX11 backend.
@@ -151,6 +152,20 @@ int main() {
   CHECK(factory && create && dispatch && destroy);
   CHECK(sr::fsr2::Install(module, Evaluate12, Retire12, Enabled, Evaluate11, Retire11));
   CHECK(sr::fsr2::Install(module, Evaluate12, Retire12, Enabled, Evaluate11, Retire11));
+  sr::enabled = true;
+  const uintptr_t buffers[]{reinterpret_cast<uintptr_t>(output.Get())};
+  rate::RegisterPresentOutput(1, reinterpret_cast<uintptr_t>(device.Get()), 1, buffers);
+  const auto owner = rate::MatchPresentOutput(1, buffers[0]);
+  const auto arm = [&](uint64_t sequence) {
+    sr::scene_dx11::OnPresent(commands.Get(), sequence, owner.generation, false, true,
+                              Evaluate11, Retire11, owner, rate::NowNs());
+  };
+  const auto observed = [] {
+    auto& window = sr::scene_dx11::internal::window;
+    std::shared_lock lock(window.mutex);
+    return window.upstream_ns != 0;
+  };
+  arm(1);
   CHECK(dispatch(&context, &frame) == 0 && originals == 1);
   auto graph = frame;
   graph.commands = &context;  // Unmatched custom backend, not a COM pointer.
@@ -163,18 +178,23 @@ int main() {
   ++creation.backend.callbacks[4];
   CHECK(create(&context, &creation) == 0 && dispatch(&context, &graph) == 0 && originals == 3);
   CHECK(destroy(&context) == 0 && retired_count == 0);
+  CHECK(!observed());
   --creation.backend.callbacks[4];
   enabled = false;
   CHECK(create(&context, &creation) == 0 && dispatch(&context, &frame) == 0 && originals == 4);
+  CHECK(observed());
+  arm(2);
   enabled = true;
   auto invalid = frame;
   invalid.commands = other.Get();
   CHECK(dispatch(&context, &invalid) == 0 && originals == 5);
   invalid.commands = deferred.Get();
   CHECK(dispatch(&context, &invalid) == 0 && originals == 6);
+  CHECK(!observed());
   invalid = frame;
   invalid.output.descriptor = 1;
   CHECK(dispatch(&context, &invalid) == 0 && originals == 7);
+  CHECK(observed());
   CHECK(dispatch(&context, &frame) == 0 && replacements == 1 && originals == 7);
   CHECK(accepted.source == sr::Source::FFX && accepted.context != 0 && accepted.immediate == commands.Get());
   CHECK(accepted.color.resource == color.Get() && accepted.depth.resource == depth.Get()
@@ -214,6 +234,9 @@ int main() {
   fail = true;
   CHECK(dispatch(&context, &frame) == sr::fsr2::abi::BACKEND_ERROR && failures == 1 && originals == 9);
   CHECK(destroy(&context) == 0 && retired_count == 3 && wrong_api == 0 && context == 0);
+  CHECK(sr::fsr2::internal::contexts.empty());
+  rate::DestroyPresentOutput(1);
+  sr::scene_dx11::Reset();
   sr::fsr2::Sweep();
   sr::fsr2::Uninstall();
   CHECK(dispatch(&context, &frame) == 0 && originals == 10);

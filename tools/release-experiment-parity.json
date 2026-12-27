@@ -1,6 +1,49 @@
 {
   "rows": [
     {
+      "id": "scene-taa-dx11",
+      "state": "ready",
+      "intent": ["NRSceneTAA", "NRUnifiedDLSSSR"],
+      "commands": [],
+      "producer": "DX11 compute dispatches supply matched UE4 TAA or TAAU bindings, dimensions and constants for the current application output.",
+      "consumer": "The SR adapter evaluates private textures. A direct write or an exclusive conditional dispatch owns the output and history.",
+      "success": "Count a committed write only after direct delivery or a valid conditional receipt. The WARP test uses mock SR and checks actual output bytes.",
+      "refusal": "An incompatible layout, stale generation, incomplete dispatch, prior upstream evaluation or failed private evaluation cannot authorize replacement.",
+      "fallback": "Leave the original dispatch in place on refusal. A conditional handoff can select the original shader and must report that outcome.",
+      "sources": [
+        ["dlssnr.hpp", "scene_feed::dx11::SetObserver(sr::scene_dx11::OnPass, sr::scene_dx11::SHADER_CRC32, sr::scene_dx11::TAAU_SHADER_CRC32, true);"],
+        ["dlssnr.hpp", "reshade::register_event<reshade::addon_event::dispatch>(scene_feed::dx11::OnDispatch);"],
+        ["addon.cpp", "reshade::unregister_event<reshade::addon_event::dispatch>(nr::scene_feed::dx11::OnDispatch);"],
+        ["temporal_window.hpp", "const bool temporal_pass = api == reshade::api::device_api::d3d11 && scene_taa_enabled.load(std::memory_order_relaxed)"],
+        ["temporal_window.hpp", "while (auto receipt = sr::scene_dx11::Poll(context, output.generation))"],
+        ["temporal_window.hpp", "pair = sr::scene_dx11::CompletePair(candidate,"],
+        ["d3d11_bridge.hpp", "sr::scene_dx11::ObserveUpstream(native, sr::Source::NATIVE,"],
+        ["sr/runtime_dx11.hpp", "scene_dx11::ObserveUpstream(context, frame.source, frame.output.resource);"],
+        ["sr/fsr2.hpp", "scene_dx11::ObserveUpstream(entry.native11, Source::FFX, upstream_output);"],
+        ["sr/fsr3_dx11.hpp", "scene_dx11::ObserveUpstream(entry.native, Source::FFX, upstream_output);"],
+        ["temporal/scene_feed_dx11.hpp", "const bool match = window.observer != nullptr && (compute || !window.filter.compute_only)"],
+        ["temporal/scene_feed_dx11.hpp", "return window.observer(context, pass, resources) && compute;"],
+        ["temporal/scene_ue4_dx11.hpp", "if (!pass.compute || !frame.sequence || !frame.epoch"],
+        ["sr/scene_dx11.hpp", "if (!context || !pass.compute ||"],
+        ["sr/scene_dx11.hpp", "arguments = stream->gate.Prepare(context, {"],
+        ["sr/scene_dx11.hpp", "conditional = stream->decoder.CommitIndirect(context, pass, resources, stream->scratch.Get(), arguments);"],
+        ["sr/scene_dx11.hpp", "return committed || conditional;"],
+        ["sr/scene_receipts_dx11.hpp", "receipt.committed = active(0) && disabled(4);"]
+      ],
+      "cases": [
+        {
+          "suite": "scene-taa-dx11", "name": "test", "log": "test", "receipt": "^PASS scene-taa-dx11 dev={dev}$",
+          "scenarios": ["dispatch", "upstream"],
+          "expect": {
+            "dispatch": "^calls=26 conditional=6 original=3 commits=6 upscaled=2 rejected=1 stale=1$",
+            "upstream": "^calls=5 commits=3 yielded=2 skipped=9$"
+          }
+        },
+        {"suite": "scene-receipts-dx11", "name": "test", "log": "test", "existingTrace": true, "receipt": "^PASS scene-receipts-dx11 dev={dev}$", "scenarios": ["conditional"], "expect": {"conditional": "^DX11 conditional receipts WARP passed$"}},
+        {"suite": "ui", "name": "monitor-session", "log": "monitor-session", "existingTrace": true, "receipt": "^PASS production guide estimation master configuration and effective requests$", "scenarios": ["taa"], "expect": {"taa": "^PASS scene TAA and motion policy configuration$"}}
+      ]
+    },
+    {
       "id": "cross-api-bridge",
       "state": "ready",
       "intent": [],
@@ -453,7 +496,9 @@
         ["sr/present_dx12.hpp", "observation.sr_depth = history.before_clear ? \"bridge_before_clear\" : \"bridge_native\";"],
         ["sr/present_dx12.hpp", ".upscale_target = target, .upscale_preset = observation.preset"],
         ["sr/video_output.hpp", "status = upscale_.Record("],
-        ["sr/video_output.hpp", "upscale_.Submitted(fence, value, latest_)"],
+        ["sr/video_output.hpp", "const auto scene = guides_.Scene();"],
+        ["sr/video_output.hpp", "const bool resolved = !present_sr_ || upscale_.Submitted(fence, value, latest_, scene);"],
+        ["sr/video_output.hpp", "submitted_ = resolved && fence && value != 0 && value != UINT64_MAX;"],
         ["sr/video_output.hpp", "present_sr_ ? sr::video::present_sr : sr::video::output"],
         ["temporal/native_dlaa.hpp", "const auto target = configuration.upscale;"]
       ],
@@ -1951,7 +1996,8 @@
         ["temporal_window.hpp", "inline std::pair<FenceRef, uint64_t> StandaloneDx12GuideSubmission("],
         ["present_path.hpp", "inline bool StandaloneSceneSuperseded("],
         ["temporal_window.hpp", "inline void ResolveStandaloneXeFGInputs("],
-        ["temporal_window.hpp", "inputs->camera.domain = standalone_xefg::CameraDomain::SR_APPROXIMATION;"],
+        ["temporal_window.hpp", "inputs->camera.domain = (estimated_motion ? standalone_xefg::CameraDomain::ESTIMATED_GUIDES"],
+        ["temporal_window.hpp", ": standalone_xefg::CameraDomain::SR_APPROXIMATION);"],
         ["temporal_window.hpp", "jitter = delivery.native_jitter_pixels;"],
         ["temporal_window.hpp", "inline bool CanEstimateStandaloneFrame("],
         ["temporal_window.hpp", "prepare_receipt->pre_effects_not_read = true;"],

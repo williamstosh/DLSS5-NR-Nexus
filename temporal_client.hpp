@@ -475,6 +475,14 @@ struct Delivery {
   AmdAnalysisUse amd_analysis;
   AmdAnalysisUse scene_edit_amd_analysis;
   std::shared_ptr<const standalone_xefg::EarlyGuides> xefg_snapshot;
+  // The companion ABI labels every supplied motion texture NATIVE. Keep
+  // the origin of decoded fields on the client that submitted them.
+  bool reconstructed_motion = false;
+  bool discovered_depth = false;
+
+  bool HasGameMotion() const {
+    return motion_source == MotionSourceDx12::NATIVE && !reconstructed_motion;
+  }
 
   bool HasGuides(uint64_t generation, uint64_t sequence) const {
     return fence != nullptr && value != 0 && guides.source_generation == generation
@@ -483,7 +491,7 @@ struct Delivery {
 
   bool HasNativePair(uint64_t generation, uint64_t sequence) const {
     return native_pair_capture != 0 && native_motion_source != 0 && native_depth_source != 0
-        && native_depth && native_depth_convention_known && motion_source == MotionSourceDx12::NATIVE
+        && native_depth && native_depth_convention_known && HasGameMotion() && !discovered_depth
         && guides.motion_ready && guides.depth_ready && guides.motion != nullptr && guides.depth != nullptr
         && HasGuides(generation, sequence);
   }
@@ -492,7 +500,7 @@ struct Delivery {
                        uint64_t sequence, std::array<float, 2> jitter_pixels) {
     if (capture == 0 || motion == 0 || depth == 0 || !HasGuides(generation, sequence)
         || (native_motion_source != 0 && native_motion_source != motion)
-        || motion_source != MotionSourceDx12::NATIVE || !native_depth || !native_depth_convention_known
+        || !HasGameMotion() || !native_depth || discovered_depth || !native_depth_convention_known
         || native_depth_source != depth || !guides.motion_ready || !guides.depth_ready
         || guides.motion == nullptr || guides.depth == nullptr
         || std::ranges::any_of(jitter_pixels, [](float value) { return !std::isfinite(value) || std::abs(value) > .5f; })) return false;
@@ -597,6 +605,8 @@ struct GuideSubmission {
     OutputDx12 scene_motion;
     MotionSourceDx12 scene_motion_provenance = MotionSourceDx12::UNAVAILABLE;
     AmdAnalysisUse scene_motion_amd_analysis;
+    NvofOutcomeDx12 scene_nvof;
+    NvofSettingsReceiptDx12 scene_nvof_settings;
     Microsoft::WRL::ComPtr<ID3D12Device> retirement_device;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> retirement_queue;
     Microsoft::WRL::ComPtr<ID3D12Fence> retirement_fence;
@@ -623,6 +633,13 @@ struct GuideSubmission {
 
     bool ReaderRetired() const noexcept { return !reader || reader->Retired(); }
 
+    void BindSceneMotion(OutputDx12& guides, MotionSourceDx12& motion) const {
+      guides.result = scene_motion.result;
+      guides.motion = scene_motion.motion;
+      guides.confidence = scene_motion.confidence;
+      guides.motion_ready = scene_motion.motion_ready;
+      motion = scene_motion_provenance;
+    }
   };
   std::array<std::unique_ptr<Slot>, RING_SIZE> slots;
   std::shared_ptr<Dx12Context> scene_motion_context;
@@ -753,6 +770,34 @@ struct GuideSubmission {
       if (!slot->reader) slot->reader = std::make_shared<Reader>();
       slot->reader->recording.store(true, std::memory_order_release);
       return slot->reader;
+    }
+    return {};
+  }
+
+  // The same slot and queue tail own both motion fields. Keep the original
+  // delivery (and its reader) for callers that require game motion.
+  std::optional<Delivery> EstimatedMotion(const Delivery& original) const {
+    if (!original.HasGameMotion() || !original.context || !original.value || original.fence != fence) return {};
+    for (const auto& slot : slots) {
+      if (!slot || slot->guide_value != original.value || slot->source != original.context
+          || !slot->scene_motion_source) continue;
+      const auto& flow = slot->scene_motion;
+      if (flow.result != Result::READY || !flow.motion_ready || !flow.motion
+          || !original.HasGuides(flow.source_generation, flow.source_sequence)
+          || flow.width != original.guides.width || flow.height != original.guides.height
+          || (slot->scene_motion_provenance != MotionSourceDx12::AMD_ESTIMATED
+              && slot->scene_motion_provenance != MotionSourceDx12::NV_ESTIMATED)) return {};
+      auto view = original;
+      slot->BindSceneMotion(view.guides, view.motion_source);
+      view.context = slot->scene_motion_source;
+      view.amd_analysis = slot->scene_motion_amd_analysis;
+      view.nvof = slot->scene_nvof;
+      view.nvof_settings = slot->scene_nvof_settings;
+      view.native_pair_capture = 0;
+      view.native_jitter_pixels = {};
+      view.native_motion_source = 0;
+      view.xefg_snapshot.reset();
+      return view;
     }
     return {};
   }
@@ -889,7 +934,8 @@ struct GuideSubmission {
               ReadPoint* read_point = nullptr, bool = false, bool = false,
               std::optional<DepthPolicy> depth_policy = std::nullopt, bool snapshot_for_xefg = false,
               bool early_camera_completion = false, bool native_only = false,
-              const NativeStates* native_states = nullptr, const StagedNvof* staged = nullptr) {
+              const NativeStates* native_states = nullptr, const StagedNvof* staged = nullptr,
+              bool separate_flow = false) {
     if (read_point != nullptr) *read_point = {};
     if (owner == nullptr || frame.color == nullptr || delivery == nullptr) return false;
     if (staged_.context && !staged) {
@@ -1090,9 +1136,9 @@ struct GuideSubmission {
     const bool use_native_motion = frame.native_motion != nullptr
         && (!frame.motion_includes_jitter || (frame.native_jitter_known && std::isfinite(frame.native_jitter_u)
                                               && std::isfinite(frame.native_jitter_v)));
-    if (edit != nullptr && use_native_motion) {
-      // The shared Record keeps native M for propagation and for readers
-      // that accept it. DLAA needs its own optical flow on the same S.
+    if (use_native_motion && (edit || (separate_flow && !native_only && motion_source == MotionSourceDx12::NATIVE))) {
+      // DLAA and forced-flow consumers can share this estimate while a
+      // separate reader keeps game motion from the same source.
       if (scene_motion_context == nullptr || scene_motion_context->width != producer->width
           || scene_motion_context->height != producer->height || scene_motion_context->format != producer->format
           || scene_motion_context->requested_analysis != analysis) {
@@ -1110,9 +1156,12 @@ struct GuideSubmission {
         scene_frame.commands = slot.scene_motion_commands.Get();
         scene_frame.native_motion = nullptr;
         scene_frame.want_estimated_depth = false;
+        slot.scene_nvof = {};
+        slot.scene_nvof_settings = {};
         if (nvof) {
-          const auto outcome = scene_motion_context->StageNvof(scene_frame, queue.Get(), nvof, input_fence, input_value);
-          ordered_by_nvof |= (outcome.result == Result::READY || outcome.result == Result::WARMING);
+          slot.scene_nvof = scene_motion_context->StageNvof(scene_frame, queue.Get(), nvof, input_fence,
+                                                           input_value, &slot.scene_nvof_settings);
+          ordered_by_nvof |= (slot.scene_nvof.result == Result::READY || slot.scene_nvof.result == Result::WARMING);
         }
         AmdFlowReceiptDx12 flow;
         const auto result = scene_motion_context->Record(scene_frame, &slot.scene_motion, nullptr,
@@ -1292,6 +1341,8 @@ struct GuideSubmission {
     // of this SR capture can associate native identity and phase with it.
     delivery->native_pair_capture = 0;
     delivery->native_motion_source = 0;
+    delivery->reconstructed_motion = false;
+    delivery->discovered_depth = false;
     delivery->native_depth = frame.native_depth != nullptr;
     delivery->native_depth_inverted = frame.native_depth_inverted;
     delivery->native_depth_convention_known = frame.native_depth != nullptr;
@@ -1349,11 +1400,7 @@ struct GuideSubmission {
     frame.commands = slot->edit_commands.Get();
     auto scene_guides = guides;
     if (slot->scene_motion_source != nullptr) {
-      scene_guides.result = slot->scene_motion.result;
-      scene_guides.motion = slot->scene_motion.motion;
-      scene_guides.confidence = slot->scene_motion.confidence;
-      scene_guides.motion_ready = slot->scene_motion.motion_ready;
-      motion_source = slot->scene_motion_provenance;
+      slot->BindSceneMotion(scene_guides, motion_source);
     }
     const bool recorded = edit.record(edit.context, queue.Get(), frame, scene_guides, motion_source, depth_binding);
     const auto closed = frame.commands->Close();

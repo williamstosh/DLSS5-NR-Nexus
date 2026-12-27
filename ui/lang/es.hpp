@@ -2939,6 +2939,10 @@ inline constexpr Translation kEs[] = {
     {"Motion source", "Fuente de movimiento"},
     {"Estimated only", "Solo estimación"},
     {"Use estimated motion even when game motion is available. Keep usable game depth.", "Estimar el movimiento incluso si el juego aporta vectores. Se conserva la profundidad útil del juego."},
+    {"Replace game TAA (experimental)", "Sustituir el TAA del juego (experimental)"},
+    {"Use DLAA or DLSS SR in a verified game pass. Turn off DLAA (Estimated Motion). Other passes keep the game's TAA.", "Usa DLAA o DLSS SR en una pasada verificada del juego. Desactiva DLAA (movimiento estimado). Las demás pasadas conservan el TAA del juego."},
+    {"In-game DLAA", "DLAA en el juego"},
+    {"In-game DLSS SR", "DLSS SR en el juego"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

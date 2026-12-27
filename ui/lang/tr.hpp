@@ -2939,6 +2939,10 @@ inline constexpr Translation kTr[] = {
     {"Motion source", "Hareket kaynağı"},
     {"Estimated only", "Yalnızca tahmin"},
     {"Use estimated motion even when game motion is available. Keep usable game depth.", "Oyun hareket vektörleri sağlasa bile tahmini hareketi kullan. Oyunun kullanılabilir derinlik verilerini koru."},
+    {"Replace game TAA (experimental)", "Oyun TAA'sını değiştir (deneysel)"},
+    {"Use DLAA or DLSS SR in a verified game pass. Turn off DLAA (Estimated Motion). Other passes keep the game's TAA.", "Doğrulanmış bir oyun geçişinde DLAA veya DLSS SR kullanın. DLAA (tahmini hareket) seçeneğini kapatın. Diğer geçişler oyunun TAA'sını korur."},
+    {"In-game DLAA", "Oyun içi DLAA"},
+    {"In-game DLSS SR", "Oyun içi DLSS SR"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

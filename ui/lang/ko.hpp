@@ -2939,6 +2939,10 @@ inline constexpr Translation kKo[] = {
     {"Motion source", "모션 소스"},
     {"Estimated only", "추정값만 사용"},
     {"Use estimated motion even when game motion is available. Keep usable game depth.", "게임이 모션 벡터를 제공하더라도 추정 모션을 사용합니다. 사용 가능한 게임 깊이 정보는 유지됩니다."},
+    {"Replace game TAA (experimental)", "게임 TAA 대체 (실험적)"},
+    {"Use DLAA or DLSS SR in a verified game pass. Turn off DLAA (Estimated Motion). Other passes keep the game's TAA.", "검증된 게임 렌더링 패스에서 DLAA 또는 DLSS SR을 사용합니다. DLAA (추정 모션)를 끄세요. 다른 패스는 게임 TAA를 유지합니다."},
+    {"In-game DLAA", "게임 내 DLAA"},
+    {"In-game DLSS SR", "게임 내 DLSS SR"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

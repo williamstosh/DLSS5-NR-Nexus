@@ -2939,6 +2939,10 @@ inline constexpr Translation kTh[] = {
     {"Motion source", "แหล่งข้อมูลการเคลื่อนไหว"},
     {"Estimated only", "ใช้ค่าประมาณเท่านั้น"},
     {"Use estimated motion even when game motion is available. Keep usable game depth.", "ใช้การเคลื่อนไหวโดยประมาณแม้เกมจะให้เวกเตอร์การเคลื่อนไหว คงข้อมูลความลึกจากเกมที่ใช้ได้ไว้"},
+    {"Replace game TAA (experimental)", "แทนที่ TAA ของเกม (ทดลอง)"},
+    {"Use DLAA or DLSS SR in a verified game pass. Turn off DLAA (Estimated Motion). Other passes keep the game's TAA.", "ใช้ DLAA หรือ DLSS SR ในขั้นตอนเรนเดอร์ของเกมที่ตรวจสอบแล้ว ปิด DLAA (การเคลื่อนไหวที่ประมาณ) ขั้นตอนอื่นยังคงใช้ TAA ของเกม"},
+    {"In-game DLAA", "DLAA ในเกม"},
+    {"In-game DLSS SR", "DLSS SR ในเกม"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

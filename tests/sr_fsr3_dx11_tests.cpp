@@ -14,6 +14,7 @@
 
 namespace {
 namespace sr = renodx::addons::dlss5::sr;
+namespace rate = renodx::addons::dlss5::output_framerate;
 namespace provider = sr::fsr3::dx11;
 using Microsoft::WRL::ComPtr;
 
@@ -252,10 +253,20 @@ int main() {
   CHECK(destroy(&context) == 0 && retirements == 0 && replacements == 0);
 
   CHECK(create(&context, &info) == 0 && info.shared.device == device.Get());
+  const uintptr_t buffers[]{reinterpret_cast<uintptr_t>(output.Get())};
+  rate::RegisterPresentOutput(1, reinterpret_cast<uintptr_t>(device.Get()), 1, buffers);
+  const auto owner = rate::MatchPresentOutput(1, buffers[0]);
+  sr::scene_dx11::OnPresent(commands.Get(), 1, owner.generation, false, true, Evaluate, Retire, owner, rate::NowNs());
+  const auto observed = [] {
+    auto& window = sr::scene_dx11::internal::window;
+    std::shared_lock lock(window.mutex);
+    return window.upstream_ns != 0;
+  };
   CHECK(ratio(1) == 2.f);
   CHECK(dispatch(&context, &opaque) == 0 && combined_calls == 7);
   opaque.inputs.commands = deferred.Get();
   CHECK(dispatch(&context, &opaque) == 0 && combined_calls == 8);
+  CHECK(!observed());
   CHECK(dispatch(&context, &frame) == 0 && replacements == 1 && combined_calls == 8);
   CHECK(accepted.source == sr::Source::FFX && accepted.context && accepted.immediate == commands.Get());
   CHECK(accepted.color.resource == color.Get() && accepted.motion.resource == motion.Get()
@@ -289,8 +300,12 @@ int main() {
   fixture_enabled = false;
   combined_status = 17;
   CHECK(dispatch(&context, &frame) == 17 && last_combined.options.reset && retirements == 0);
+  CHECK(!observed());
   combined_status = 0;
   CHECK(dispatch(&context, &frame) == 0 && last_combined.options.reset && retirements == 1);
+  CHECK(observed());
+  rate::DestroyPresentOutput(1);
+  sr::scene_dx11::Reset();
   last_combined.options.reset = false;
   CHECK(!frame.options.reset && std::memcmp(&last_combined, &frame, sizeof(frame)) == 0);
   CHECK(dispatch(&context, &frame) == 0 && !last_combined.options.reset && combined_calls == 11);

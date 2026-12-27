@@ -2939,6 +2939,10 @@ inline constexpr Translation kDe[] = {
     {"Motion source", "Bewegungsquelle"},
     {"Estimated only", "Nur geschätzt"},
     {"Use estimated motion even when game motion is available. Keep usable game depth.", "Bewegung auch dann schätzen, wenn das Spiel Bewegungsvektoren liefert. Nutzbare Tiefendaten des Spiels bleiben erhalten."},
+    {"Replace game TAA (experimental)", "Spiel-TAA ersetzen (experimentell)"},
+    {"Use DLAA or DLSS SR in a verified game pass. Turn off DLAA (Estimated Motion). Other passes keep the game's TAA.", "DLAA oder DLSS SR in einem geprüften Renderpass des Spiels verwenden. DLAA (geschätzte Bewegung) ausschalten. Andere Durchläufe behalten das Spiel-TAA."},
+    {"In-game DLAA", "DLAA im Spiel"},
+    {"In-game DLSS SR", "DLSS SR im Spiel"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

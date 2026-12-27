@@ -30,6 +30,7 @@
 #include "frame_dx11.hpp"
 #include "ngx_report.hpp"
 #include "policy.hpp"
+#include "scene_dx11.hpp"
 
 namespace renodx::addons::dlss5::sr {
 
@@ -656,6 +657,7 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
       return DispatchResult::FAILED;
     }
     recording.success = true;
+    scene_dx11::ObserveUpstream(context, frame.source, frame.output.resource);
     return DispatchResult::SUCCESS;
   } catch (...) {
     return evaluating ? DispatchResult::FAILED : DispatchResult::BYPASS;

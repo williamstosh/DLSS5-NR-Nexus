@@ -2939,6 +2939,10 @@ inline constexpr Translation kBg[] = {
     {"Motion source", "Източник на движение"},
     {"Estimated only", "Само оценка"},
     {"Use estimated motion even when game motion is available. Keep usable game depth.", "Оценява движението дори когато играта предоставя вектори. Запазва използваемите данни за дълбочина от играта."},
+    {"Replace game TAA (experimental)", "Замяна на TAA на играта (експериментално)"},
+    {"Use DLAA or DLSS SR in a verified game pass. Turn off DLAA (Estimated Motion). Other passes keep the game's TAA.", "Използвайте DLAA или DLSS SR в проверен проход на играта. Изключете DLAA (оценено движение). Другите проходи запазват TAA на играта."},
+    {"In-game DLAA", "DLAA в играта"},
+    {"In-game DLSS SR", "DLSS SR в играта"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

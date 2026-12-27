@@ -14,6 +14,7 @@ python -B tools/scene-feed/analyze.py tmp/scene-feed/turn-a --out tmp/scene-feed
 python -B tools/scene-feed/analyze.py tmp/scene-feed/turn-b --out tmp/scene-feed/check --rules tmp/scene-feed/fit/rules.json
 python -B tests/test_scene_feed.py -v
 python -B tests/test_scene_feed_temporal_passes.py -v
+./tests/run-scene-feed-dx11-tests.ps1
 ```
 
 1. Capture movement with changing speed or direction. Use at least three consecutive frames for discovery
@@ -45,7 +46,8 @@ GPU completion, final image quality or a game's compatibility.
 
 `temporal_passes` reports `read_only_match`, `unverified` or `incompatible` for the UE4 profile.
 `view_identified` may be absent, and `suppress_original` is always false. The Python tests check
-capture metadata and reprojection.
+capture metadata and reprojection. The PowerShell command runs synthetic D3D11 WARP capture,
+decoding and private output-write tests with DEV control on and off.
 
 For the recognized Stray TAA and TAAU shaders, the analyzer checks history continuity, projection,
 depth and jitter before evaluating a separate `stray-ue4-camera` rule. This rule uses positive device Z
@@ -112,7 +114,8 @@ or a manifest with `schema` and `frames`. Manifest-level fields can be shared. A
 缺少来源证据时保留未知，不据此认定主视图、深度方向、真实相机、游戏接管、GPU 完成或最终画质。
 
 `temporal_passes` 按 UE4 调用结构标注 `read_only_match`、`unverified` 或 `incompatible`。
-`view_identified` 可能缺失，`suppress_original` 恒为 false。上方 Python 测试核对采集元数据和重投影。
+`view_identified` 可能缺失，`suppress_original` 恒为 false。上方 Python 测试核对采集元数据和重投影，
+PowerShell 入口在普通与 DEV 两种配置下用 D3D11 WARP 检查合成采集、解码和私有输出写回。
 
 对已识别的《迷失》TAA 和 TAAU 着色器，先核对历史链、投影、深度和抖动，再单独评估 `stray-ue4-camera` 规则。
 仅在 `t3.r == 0` 的空洞内使用正值设备深度和前帧变换矩阵。比较两张带光栅抖动的输入色时叠加前帧减当帧的抖动差，

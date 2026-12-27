@@ -986,7 +986,19 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         load_theme_case((config + "NRSceneMotionPolicy=1\n").c_str(), ui::ThemeId::CYBER_NEON);
         check(!runtime::PreferEstimatedMotion() && runtime::scene_motion_policy == 1u,
               "Disabling optical flow keeps the saved motion preference dormant");
+        const auto scene_config = config + "NRTemporalGuideEstimation=1\nNRUnifiedDLSSSR=1\n";
+        load_theme_case((scene_config + "NRSceneMotionPolicy=1x\nNRSceneTAA=1x\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(!runtime::PreferEstimatedMotion() && runtime::scene_motion_policy == 0u && !runtime::scene_taa_enabled.load(),
+              "Malformed scene preferences cannot force estimation or opt into TAA replacement");
+        load_theme_case((scene_config + "NRSceneMotionPolicy=1\nNRSceneTAA=1\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(runtime::PreferEstimatedMotion() && runtime::kSetSceneMotionPolicy.Get() == 1.f
+                  && runtime::kSetUnifiedDlssSr.Get() == 1.f && runtime::kSetSceneTaa.Get() == 1.f,
+              "The two scene controls expose the loaded opt-ins with optical flow and unified SR enabled");
+        const bool paired_session = std::getenv("NR_NEXUS_MONITOR_SESSION_ONLY") != nullptr;
         load_theme_case((config + "NRTemporalGuideEstimation=1\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(!runtime::PreferEstimatedMotion() && runtime::kSetSceneTaa.Get() == 0.f,
+              "Missing scene preferences restore automatic motion with experimental TAA replacement off");
+        if (paired_session) std::puts("PASS scene TAA and motion policy configuration");
         check(runtime::TemporalGuideEstimationEnabled() && !runtime::ExternalIndependentFgGuideFeedEnabled()
                   && runtime::vk::VulkanFgRequested() && !runtime::vk::VulkanFgGuidesRequested(),
               "estimation for another feature does not make Vulkan VFG consume guides");

@@ -2939,6 +2939,10 @@ inline constexpr Translation kJa[] = {
     {"Motion source", "モーションの取得元"},
     {"Estimated only", "推定のみ"},
     {"Use estimated motion even when game motion is available. Keep usable game depth.", "ゲームがモーションベクトルを提供していても推定値を使います。利用可能なゲームの深度は維持します。"},
+    {"Replace game TAA (experimental)", "ゲームの TAA を置き換える（試験的）"},
+    {"Use DLAA or DLSS SR in a verified game pass. Turn off DLAA (Estimated Motion). Other passes keep the game's TAA.", "確認済みの描画パスで DLAA または DLSS SR を使用します。DLAA (推定モーション)をオフにしてください。ほかのパスではゲームの TAA を維持します。"},
+    {"In-game DLAA", "ゲーム内 DLAA"},
+    {"In-game DLSS SR", "ゲーム内 DLSS SR"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

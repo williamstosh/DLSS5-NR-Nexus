@@ -2,6 +2,9 @@
 #pragma once
 
 // Included in dlssnr.hpp's internal namespace after the Present recorder.
+inline scene_feed::Source StandaloneMotionSource(const temporal_backend::client::Delivery& delivery);
+inline scene_feed::Source StandaloneDepthSource(const temporal_backend::client::Delivery& delivery);
+
 namespace video {
 
 inline uint32_t GuideMode() {
@@ -11,6 +14,40 @@ inline uint32_t GuideMode() {
 inline bool UsesGuides() {
   return CarrierSrRequested() || (OwnsNr() && GuideMode() != kPresentGuidesNever);
 }
+
+struct MotionRequests {
+  bool estimate_only = false;
+  bool separate_flow = false;
+};
+
+inline MotionRequests RequestedMotion(bool video_guides, bool fg_guides) {
+  if (!PreferEstimatedMotion()) return {};
+  const bool required = video_guides && OwnsNr() && GuideMode() == kPresentGuidesRequired;
+  return {.estimate_only = !required, .separate_flow = required && (fg_guides || CarrierSrRequested())};
+}
+
+// The video frontend's buffer generation and attempt are different clocks
+// from the application base observed by Scene Feed.
+struct SceneBase {
+  output_framerate::OutputIdentity output;
+  uint64_t sequence = 0;
+
+  static SceneBase Current(const PresentStream& stream) {
+    const auto& current = stream.temporal_source.pair.current;
+    if (!stream.temporal_source_new || stream.temporal_source_pending || stream.temporal_media_source.associated
+        || current.output != stream.application_output || current.source.sequence != stream.application_sequence
+        || current.content != temporal_guides::Content::APPLICATION) return {};
+    return {stream.application_output, stream.application_sequence};
+  }
+
+  void Record(ID3D12Fence* fence, uint64_t value, scene_feed::Consumer consumer,
+              scene_feed::Source motion, scene_feed::Source depth) const {
+    if (!output || !sequence || !fence || !value || value == UINT64_MAX
+        || (motion == scene_feed::Source::NONE && depth == scene_feed::Source::NONE)
+        || !output_framerate::IsCurrentOutput(output)) return;
+    scene_feed::Record(output, output.generation, sequence, consumer, motion, depth);
+  }
+};
 
 // The pre-effects reader and the later video copy have different colour
 // resources. Their common identity is the frontend's application attempt.
@@ -43,6 +80,7 @@ class D3DGuides {
       const bool bridged = early.source_epoch == source.source_epoch && early.source_sequence == source.source_sequence;
       if (bridged && (early.application_color != source.application_color || early.buffer_generation != frame.buffer_generation
                       || early.application_attempt != frame.application_attempt || early.color_space != frame.color_space)) return;
+      scene_ = SceneBase::Current(stream);
       const InjectedCommandScope injected;
       if (producer.Staged(frame.queue, bridged ? early.color : frame.application_color,
                           source.source_epoch, source.source_sequence,
@@ -57,7 +95,7 @@ class D3DGuides {
       if (!delivery.HasGuides(source.source_epoch, source.source_sequence) || !delivery.context
           || (!delivery.guides.motion_ready && !delivery.guides.depth_ready)
           || (!CarrierSrRequested() && GuideMode() == kPresentGuidesRequired && (!delivery.guides.motion_ready
-              || delivery.motion_source != temporal_backend::MotionSourceDx12::NATIVE))) return;
+              || !delivery.HasGameMotion()))) return;
       const auto image = frame.input->GetDesc();
       if (delivery.context->width != image.Width || delivery.context->height != image.Height) return;
       const auto completed = delivery.fence->GetCompletedValue();
@@ -71,6 +109,9 @@ class D3DGuides {
       reader_ = producer.ReserveReader(delivery);
       if (reader_) {
         delivery_ = delivery;
+        if (CarrierSrRequested() && delivery.HasGameMotion()) {
+          carrier_flow_ = producer.EstimatedMotion(delivery);
+        }
         interval_ms_ = stream.application_interval_ms;
         queue_ = frame.queue;
       }
@@ -79,8 +120,14 @@ class D3DGuides {
   }
 
   float IntervalMs() const noexcept { return interval_ms_; }
+  SceneBase Scene() const noexcept { return scene_; }
+
+  const Delivery* ForUpscale(const Delivery* guides) const noexcept {
+    return guides == &delivery_ && carrier_flow_ ? &*carrier_flow_ : guides;
+  }
 
   void Submitted(ID3D12Fence* fence, uint64_t value) noexcept {
+    scene_ = {};
     if (!reader_) return;
     // A failed Execute tail still owns the reader. Both D3D frontends keep
     // their creation queue across resizes, so a later successful video
@@ -97,6 +144,7 @@ class D3DGuides {
       }
     }
     delivery_ = {};
+    carrier_flow_.reset();
     queue_ = nullptr;
     awaiting_queue_tail_ = !fence && value == UINT64_MAX;
     if (awaiting_queue_tail_) return;
@@ -107,6 +155,8 @@ class D3DGuides {
  private:
   std::shared_ptr<Submission::Reader> reader_;
   Delivery delivery_;
+  std::optional<Delivery> carrier_flow_;
+  SceneBase scene_;
   ID3D12CommandQueue* queue_ = nullptr;  // Borrowed through Submitted.
   float interval_ms_ = 0.f;
   bool awaiting_queue_tail_ = false;
@@ -118,6 +168,7 @@ struct MonitorColor {
   fg::xefg::OrdinaryPresentAttempt attempt;
   output_framerate::OutputIdentity output;
   uint64_t reset_epoch = 0;
+  uint64_t scene_sequence = 0;
   MonitorDelivery receipt;
   temporal_backend::AmdAnalysisUse amd_analysis;
 
@@ -134,7 +185,8 @@ struct MonitorColor {
           || !output_framerate::IsCurrentOutput(owner.output)) return {};
       const auto stream = present_streams.find(key);
       if (stream == present_streams.end() || stream->second.application_output != owner.output) return {};
-      result = {.attempt = owner.attempt, .output = owner.output, .reset_epoch = history_reset_epoch.load()};
+      result = {.attempt = owner.attempt, .output = owner.output, .reset_epoch = history_reset_epoch.load(),
+                .scene_sequence = SceneBase::Current(stream->second).sequence};
     }
     return result;
   }
@@ -253,6 +305,10 @@ class NrStages {
       written_.pass_count += write.pass_count;
       written_.workload = (written_.workload ^ write.workload) * 1099511628211ull;
       if (write.motion_source) written_.motion_source = write.motion_source;
+      if (write.scene_motion != scene_feed::Source::NONE || write.scene_depth != scene_feed::Source::NONE) {
+        written_.scene_motion = write.scene_motion;
+        written_.scene_depth = write.scene_depth;
+      }
     }
     return write.pass_count;
   }
@@ -265,7 +321,7 @@ class NrStages {
     guide_size_ = {};
   }
 
-  void Submitted(ID3D12Fence* fence, uint64_t value) noexcept {
+  void Submitted(ID3D12Fence* fence, uint64_t value, SceneBase scene = {}) noexcept {
     if (commands_ == nullptr) {
       monitor_ = {};
       return;
@@ -306,6 +362,15 @@ class NrStages {
       }
       if (submitted && status_ && status_->submitted.load()) {
         if (complete_color) monitor_.Submitted(written_);
+        if (written_.pass_count) {
+          // The neutral model needs no borrowed guide slot. Its color owner
+          // still identifies the application that submitted the evaluation.
+          if (!scene.output && written_.scene_motion == scene_feed::Source::NEUTRAL
+              && written_.scene_depth == scene_feed::Source::NEUTRAL) {
+            scene = {monitor_.output, monitor_.scene_sequence};
+          }
+          scene.Record(fence, value, scene_feed::Consumer::NR, written_.scene_motion, written_.scene_depth);
+        }
         auto& count = estimated_ ? present_guides_estimated : native_ ? present_guides_real : present_guides_neutral;
         count.fetch_add(1, std::memory_order_relaxed);
       }
@@ -395,7 +460,7 @@ class NrStages {
         && guides->motion_ready && guides->motion != nullptr;
     const bool depth_ready = guides && (guides->result == temporal_backend::Result::READY
         || guides->result == temporal_backend::Result::WARMING) && guides->depth_ready && guides->depth != nullptr;
-    const bool native_motion = motion_ready && delivery->motion_source == Motion::NATIVE;
+    const bool native_motion = motion_ready && delivery->HasGameMotion();
     if (target.guide_mode == kPresentGuidesRequired && !native_motion) {
       CountNrDecline(NrDeclineReason::kPresentNoGuides);
       return false;
@@ -494,7 +559,9 @@ class NrStages {
     target.workset_key = reinterpret_cast<const ID3D12Resource*>(&stream);
     target.temporal_source_time_ns = SteadyNowNs();
     target.temporal_visible = {.width = width, .height = height};
-    target.nr_motion_source = motion_ready ? delivery->motion_source : Motion::UNAVAILABLE;
+    if (!motion_ready || !delivery->reconstructed_motion) {
+      target.nr_motion_source = motion_ready ? delivery->motion_source : Motion::UNAVAILABLE;
+    }
     if (guides != nullptr) {
       if (motion_ready && delivery->motion_source == Motion::AMD_ESTIMATED) {
         monitor_.amd_analysis = delivery->amd_analysis;
@@ -564,6 +631,10 @@ class NrStages {
     stage.recorded = true;
     bool touched = false;
     const bool accepted = ProcessInline(commands_, stream.Handle(), &block, &touched, &target, &stage.recording);
+    if (accepted && stage.recording.output_ready && stage.recording.model_recorded && write->pass_count) {
+      write->scene_motion = motion_ready ? StandaloneMotionSource(*delivery) : scene_feed::Source::NEUTRAL;
+      write->scene_depth = depth_ready ? StandaloneDepthSource(*delivery) : scene_feed::Source::NEUTRAL;
+    }
     if (target.video_completion && target.video_completion->sequence && accepted
         && stage.recording.output_ready && stage.recording.group_complete
         && stage.recording.model_pass_mask == (1u << group.count) - 1u) {

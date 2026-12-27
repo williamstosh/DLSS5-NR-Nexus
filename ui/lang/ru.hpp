@@ -2939,6 +2939,10 @@ inline constexpr Translation kRu[] = {
     {"Motion source", "Источник движения"},
     {"Estimated only", "Только оценка"},
     {"Use estimated motion even when game motion is available. Keep usable game depth.", "Оценивать движение, даже если игра передаёт векторы. Сохранять пригодные данные глубины из игры."},
+    {"Replace game TAA (experimental)", "Заменить TAA игры (экспериментально)"},
+    {"Use DLAA or DLSS SR in a verified game pass. Turn off DLAA (Estimated Motion). Other passes keep the game's TAA.", "Используйте DLAA или DLSS SR в проверенном проходе игры. Отключите DLAA (оценённое движение). В остальных проходах сохранится TAA игры."},
+    {"In-game DLAA", "DLAA в игре"},
+    {"In-game DLSS SR", "DLSS SR в игре"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

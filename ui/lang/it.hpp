@@ -2939,6 +2939,10 @@ inline constexpr Translation kIt[] = {
     {"Motion source", "Origine del movimento"},
     {"Estimated only", "Solo stima"},
     {"Use estimated motion even when game motion is available. Keep usable game depth.", "Stima il movimento anche quando il gioco fornisce i vettori. Mantieni i dati di profondità utilizzabili del gioco."},
+    {"Replace game TAA (experimental)", "Sostituisci il TAA del gioco (sperimentale)"},
+    {"Use DLAA or DLSS SR in a verified game pass. Turn off DLAA (Estimated Motion). Other passes keep the game's TAA.", "Usa DLAA o DLSS SR in un passaggio verificato del gioco. Disattiva DLAA (movimento stimato). Gli altri passaggi mantengono il TAA del gioco."},
+    {"In-game DLAA", "DLAA nel gioco"},
+    {"In-game DLSS SR", "DLSS SR nel gioco"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -367,9 +367,10 @@ class Output final : public temporal_backend::VideoOutputDx12 {
 #if defined(NR_NEXUS_DEV_CONTROL)
     video_capture::Submitted(this, fence, value);
 #endif
-    nr_.Submitted(fence, value);
+    const auto scene = guides_.Scene();
+    nr_.Submitted(fence, value, scene);
     guides_.Submitted(fence, value);
-    const bool resolved = !present_sr_ || upscale_.Submitted(fence, value, latest_);
+    const bool resolved = !present_sr_ || upscale_.Submitted(fence, value, latest_, scene);
     submitted_ = resolved && fence && value != 0 && value != UINT64_MAX;
     if (direct_) direct_->Submitted(fence, value);
     if (!submitted_) {
@@ -503,7 +504,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
       // Also supplies the unmodified alpha and current-only pixels that the
       // RGB resolve intentionally leaves untouched. Never scale the NGX input.
       if (const auto hr = colors_.Fallback(frame, source); FAILED(hr)) return hr;
-      status = upscale_.Record(frame, device_.Get(), source, guides, guides_.IntervalMs(),
+      status = upscale_.Record(frame, device_.Get(), source, guides_.ForUpscale(guides), guides_.IntervalMs(),
           !accepted_signature_ || previous.before != latest_.before, latest_);
       latest_.reason = status.reason ? status.reason : "recorded";
       if (status.result == Result::READY) {

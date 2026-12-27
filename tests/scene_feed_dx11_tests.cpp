@@ -1,0 +1,483 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#include <d3d11sdklayers.h>
+#include <d3dcompiler.h>
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <vector>
+
+#include "../temporal/scene_constants_dx11.hpp"
+#include "../temporal/scene_feed_dx11.hpp"
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include "scene_ue4_fixture.hpp"
+#endif
+
+namespace {
+using namespace renodx::addons::dlss5::scene_feed::dx11;
+
+void Check(bool ok, const char* reason) {
+  if (!ok) throw std::runtime_error(reason);
+}
+
+static Pass seen;
+static uint32_t calls = 0;
+static bool intercept = false;
+static bool saw_constants = false;
+
+bool ObservePass(ID3D11DeviceContext* context, const Pass& pass, const Resources& resources) noexcept {
+  ++calls;
+  seen = pass;
+  saw_constants = resources.constants_valid;
+  if (internal::Observe(context, pass.compute, pass.groups)) std::terminate();
+  return intercept && resources.inputs[0] != nullptr && resources.outputs[0] != nullptr;
+}
+
+void Run() {
+  ComPtr<ID3D11Device> device;
+  ComPtr<ID3D11DeviceContext> context;
+  Check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_DEBUG,
+                                   nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)), "WARP");
+  ComPtr<ID3D11InfoQueue> info;
+  Check(SUCCEEDED(device.As(&info)), "debug info");
+  constexpr char source[] = R"(
+Texture2D<float4> color : register(t1);
+Texture2D<float> depth : register(t2);
+Texture2D<float4> motion : register(t3);
+Texture2D<float4> history : register(t5);
+RWTexture2D<float4> target : register(u0);
+cbuffer Globals : register(b0) { float4 args[29]; };
+cbuffer View : register(b1) { float4 values[145]; };
+float4 Read(uint2 p) {
+  return color[p] + history[p] * args[28] + motion[p] + depth[p] * values[144];
+}
+[numthreads(8, 8, 1)]
+void CS(uint3 p : SV_DispatchThreadID) { target[p.xy] = Read(p.xy); }
+float4 PS(float4 p : SV_Position) : SV_Target { return Read(uint2(p.xy)); }
+)";
+  const auto compile = [text = source](bool compute) {
+    ComPtr<ID3DBlob> code, stripped;
+    Check(SUCCEEDED(D3DCompile(text, sizeof(source), nullptr, nullptr, nullptr, compute ? "CS" : "PS",
+                               compute ? "cs_5_0" : "ps_5_0", 0, 0, &code, nullptr)), "compile fixture");
+    Check(SUCCEEDED(D3DStripShader(code->GetBufferPointer(), code->GetBufferSize(),
+                                   D3DCOMPILER_STRIP_REFLECTION_DATA, &stripped)), "strip RDEF");
+    return stripped;
+  };
+  const auto cs = compile(true);
+  const auto ps = compile(false);
+  ComPtr<ID3D11ComputeShader> compute;
+  ComPtr<ID3D11PixelShader> pixel;
+  Check(SUCCEEDED(device->CreateComputeShader(cs->GetBufferPointer(), cs->GetBufferSize(), nullptr, &compute)), "CS");
+  Check(SUCCEEDED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &pixel)), "PS");
+  internal::TagShader(compute.Get(), cs->GetBufferPointer(), cs->GetBufferSize(), true);
+  internal::TagShader(pixel.Get(), ps->GetBufferPointer(), ps->GetBufferSize(), false);
+  const auto crc = renodx::utils::hash::ComputeCRC32(static_cast<const uint8_t*>(cs->GetBufferPointer()), cs->GetBufferSize());
+
+  constexpr UINT WIDTH = 32, HEIGHT = 16;
+  std::array<uint64_t, WIDTH * HEIGHT> pixels{};
+  for (size_t i = 0; i < pixels.size(); ++i) pixels[i] = 0x1000200030004000ull + i;
+  const auto make_texture = [&](DXGI_FORMAT format, UINT flags) {
+    const D3D11_TEXTURE2D_DESC desc{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+                                    .Format = format, .SampleDesc = {.Count = 1}, .BindFlags = flags};
+    const D3D11_SUBRESOURCE_DATA data{.pSysMem = pixels.data(), .SysMemPitch = WIDTH * 8};
+    ComPtr<ID3D11Texture2D> texture;
+    Check(SUCCEEDED(device->CreateTexture2D(&desc, &data, &texture)), "texture");
+    return texture;
+  };
+  const auto make_view = [&](DXGI_FORMAT format, bool depth = false) {
+    const auto texture = make_texture(depth ? DXGI_FORMAT_R32G8X24_TYPELESS : format,
+                                      D3D11_BIND_SHADER_RESOURCE | (depth ? D3D11_BIND_DEPTH_STENCIL : 0));
+    const D3D11_SHADER_RESOURCE_VIEW_DESC desc{.Format = format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+                                               .Texture2D = {.MipLevels = 1}};
+    ComPtr<ID3D11ShaderResourceView> view;
+    Check(SUCCEEDED(device->CreateShaderResourceView(texture.Get(), &desc, &view)), "SRV");
+    return view;
+  };
+  const auto color = make_view(DXGI_FORMAT_R16G16B16A16_FLOAT);
+  const auto depth = make_view(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, true);
+  const auto motion = make_view(DXGI_FORMAT_R16G16B16A16_UNORM);
+  const auto history = make_view(DXGI_FORMAT_R16G16B16A16_FLOAT);
+  ID3D11ShaderResourceView* inputs[]{color.Get(), depth.Get(), motion.Get(), color.Get(), history.Get()};
+  const auto target = make_texture(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS);
+  ComPtr<ID3D11UnorderedAccessView> uav;
+  ComPtr<ID3D11RenderTargetView> rtv;
+  Check(SUCCEEDED(device->CreateUnorderedAccessView(target.Get(), nullptr, &uav)), "UAV");
+  Check(SUCCEEDED(device->CreateRenderTargetView(target.Get(), nullptr, &rtv)), "RTV");
+  context->CSSetShader(compute.Get(), nullptr, 0);
+  context->CSSetShaderResources(1, 5, inputs);
+  context->CSSetUnorderedAccessViews(0, 1, uav.GetAddressOf(), nullptr);
+
+  ComPtr<ID3D11DeviceContext1> ranged;
+  Check(SUCCEEDED(context.As(&ranged)), "D3D11.1 range");
+  std::array<uint8_t, 4096> constants{};
+  for (size_t i = 0; i < constants.size(); ++i) constants[i] = static_cast<uint8_t>(i >> 4);
+  const D3D11_BUFFER_DESC cb_desc{.ByteWidth = 4096, .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
+  const D3D11_SUBRESOURCE_DATA initial{.pSysMem = constants.data()};
+  ComPtr<ID3D11Buffer> cb;
+  Check(SUCCEEDED(device->CreateBuffer(&cb_desc, &initial, &cb)), "CB");
+  ID3D11Buffer* buffers[]{cb.Get(), cb.Get()};
+  const UINT offsets[]{16, 48};
+  const UINT lengths[]{32, 160};
+  ranged->CSSetConstantBuffers1(0, 2, buffers, offsets, lengths);
+
+  auto& mirror = internal::constants;
+  mirror.Begin(context.Get(), false);
+  Check(mirror.active_device.load() == 0, "no device-wide callbacks before first useful binding");
+  Resources cached{};
+  mirror.Read(context.Get(), &cached);
+  Check(mirror.active_device.load() == reinterpret_cast<uintptr_t>(device.Get()), "learned device");
+  Check(!cached.constants_valid && !cached.globals_valid && !cached.view_valid && cached.view_bound
+        && cached.view_buffer.Get() == cb.Get() && cached.view_bytes == 4096 && cached.view_offset == 768
+        && cached.view_size == 2560, "bound subrange does not establish CPU bytes");
+  const auto handle = reinterpret_cast<uintptr_t>(cb.Get());
+  const auto updated = [&] {
+    context->UpdateSubresource(cb.Get(), 0, nullptr, constants.data(), 0, 0);
+    mirror.Write(reinterpret_cast<uintptr_t>(device.Get()), handle, constants.size(), 0, UINT64_MAX, constants.data());
+    mirror.Read(context.Get(), &cached);
+    Check(cached.constants_valid && cached.globals_valid && cached.view_valid && cached.view_bound
+          && !std::memcmp(cached.globals.data(), constants.data() + 256, cached.globals.size())
+          && !std::memcmp(cached.view.data(), constants.data() + 768, cached.view.size()), "CS range from CPU update");
+  };
+  updated();
+  internal::OnConstantMap(nullptr, {.handle = handle}, 0, UINT64_MAX, reshade::api::map_access::write_discard, nullptr);
+  mirror.Read(context.Get(), &cached);
+  Check(!cached.constants_valid, "write mapping invalidates earlier bytes");
+  updated();
+  internal::OnConstantCopy(nullptr, {}, {.handle = handle});
+  mirror.Read(context.Get(), &cached);
+  Check(!cached.constants_valid, "copy invalidates earlier bytes");
+  updated();
+  mirror.Begin(context.Get(), true);
+  mirror.Read(context.Get(), &cached);
+  Check(!cached.constants_valid, "fresh writes required each frame");
+  updated();
+  mirror.Write(reinterpret_cast<uintptr_t>(device.Get()), handle, constants.size(), 256, 32, constants.data());
+  mirror.Read(context.Get(), &cached);
+  Check(!cached.constants_valid, "partial update cannot complete a previous write");
+  updated();
+  internal::OnConstantDestroy(nullptr, {.handle = handle});
+  mirror.Read(context.Get(), &cached);
+  Check(!cached.constants_valid, "recycled allocation cannot reuse removed data");
+
+  const D3D11_BUFFER_DESC dynamic_desc{.ByteWidth = 8192, .Usage = D3D11_USAGE_DYNAMIC,
+                                       .BindFlags = D3D11_BIND_CONSTANT_BUFFER, .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE};
+  ComPtr<ID3D11Buffer> dynamic;
+  Check(SUCCEEDED(device->CreateBuffer(&dynamic_desc, nullptr, &dynamic)), "dynamic b1");
+  updated();
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  Check(SUCCEEDED(context->Map(dynamic.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)), "game write map");
+  internal::OnConstantMap(nullptr, {.handle = reinterpret_cast<uintptr_t>(dynamic.Get())}, 0, UINT64_MAX,
+                          reshade::api::map_access::write_discard, nullptr);
+  std::memset(mapped.pData, 0, dynamic_desc.ByteWidth);
+  context->Unmap(dynamic.Get(), 0);
+  context->CSSetConstantBuffers(1, 1, dynamic.GetAddressOf());
+  mirror.Read(context.Get(), &cached);
+  Check(cached.globals_valid && cached.view_bound && !cached.view_valid && !cached.constants_valid
+        && cached.view_buffer.Get() == dynamic.Get() && cached.view_bytes == 8192
+        && !cached.view_offset && cached.view_size == 8192, "updated b0 and write-mapped bound b1 stay independent");
+  const UINT short_offset = 16, short_count = 32;
+  ranged->CSSetConstantBuffers1(1, 1, dynamic.GetAddressOf(), &short_offset, &short_count);
+  mirror.Read(context.Get(), &cached);
+  Check(cached.globals_valid && !cached.view_bound && !cached.view_valid && !cached.constants_valid
+        && cached.view_bytes == 8192 && cached.view_offset == 256 && cached.view_size == 512, "short b1 rejected");
+  ID3D11Buffer* unbound = nullptr;
+  context->CSSetConstantBuffers(1, 1, &unbound);
+  mirror.Read(context.Get(), &cached);
+  Check(cached.globals_valid && !cached.view_bound && !cached.view_valid && !cached.constants_valid
+        && !cached.view_buffer && !cached.view_bytes && !cached.view_offset && !cached.view_size, "b1 unbound");
+  ranged->CSSetConstantBuffers1(0, 2, buffers, offsets, lengths);
+  mirror.Begin(nullptr, false);
+  SetObserver(&ObservePass, crc);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto idle = ConstantStatus()["cpu"];
+#endif
+  OnPresent(context.Get(), 1, WIDTH, HEIGHT, false, 7);
+  const auto dispatch = [&] { return internal::Observe(context.Get(), true, {4, 2, 1}); };
+  Check(!dispatch() && calls == 0, "disabled");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  internal::OnConstantMap(nullptr, {.handle = handle}, 0, UINT64_MAX, reshade::api::map_access::write_discard, nullptr);
+  Check(ConstantStatus()["cpu"] == idle, "no CPU timing when inactive");
+#endif
+  OnPresent(context.Get(), 2, WIDTH, HEIGHT, true, 7);
+  Check(!dispatch() && calls == 1, "observation is not interception");
+  Check(seen.shader.reflected && seen.shader.crc32 == crc && seen.shader.threads[0] == 8 && seen.shader.threads[1] == 8
+        && seen.frame.sequence == 3 && seen.frame.epoch == 7 && seen.input_count == 4 && seen.output_count == 1
+        && seen.colors == 2 && seen.depths == 1 && seen.motions == 1 && seen.inputs[1].depth_stencil
+        && seen.inputs[3].slot == 5 && seen.inputs[3].id != seen.inputs[0].id, "stripped CS, stale undeclared t4 excluded");
+  const auto id = seen.inputs[3].id;
+  intercept = true;
+  Check(!saw_constants, "first dispatch only learns the constant ranges");
+  updated();
+  Check(dispatch() && calls == 2 && seen.inputs[3].id == id && saw_constants,
+        "opt-in observer with CPU constants and stable generation");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  for (unsigned i = 0; i < 127; ++i) {
+    internal::OnConstantMap(nullptr, {.handle = handle}, 0, UINT64_MAX, reshade::api::map_access::write_discard, nullptr);
+  }
+  const auto costs = ConstantStatus()["cpu"];
+  const auto delta = [&](const char* stage, const char* metric) {
+    return costs[stage][metric].get<uint64_t>() - idle[stage][metric].get<uint64_t>();
+  };
+  Check(costs["qpc_frequency"].get<uint64_t>() > 0 && costs["windows"] == 1
+        && delta("dispatch", "calls") == 2 && delta("dispatch", "samples") == 1 && delta("draw", "calls") == 0
+        && delta("bindings", "samples") == 2 && delta("constant_read", "samples") == 3
+        && delta("observer", "samples") == 2 && delta("map", "calls") == 127 && delta("map", "samples") == 1,
+        "sampled callback costs separate observer from binding work");
+#endif
+  intercept = false;
+  SetObserver(&ObservePass, crc + 1);
+  OnPresent(context.Get(), 3, WIDTH, HEIGHT, true, 7);
+  Check(!dispatch() && calls == 2 && !mirror.active_device.load(), "wrong shader leaves write callbacks dormant");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(ConstantStatus()["active"] && !ConstantStatus()["tracking"].get<bool>(), "unlearned trace");
+#endif
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(!ArmCapture(0) && !ArmCapture(33) && !ArmCapture(3, 0, 0, 3), "invalid capture");
+  Check(ArmCapture(3, 0, 14, 8) && !ArmCapture(3), "single capture");
+  OnPresent(context.Get(), 4, WIDTH, HEIGHT, true, 7);
+  for (uint64_t sequence = 5; sequence <= 8; ++sequence) {
+    Check(!dispatch() && calls == 2 && !mirror.active_device.load(), "DEV capture must not broaden observer filter");
+    context->Dispatch(4, 2, 1);
+    context->Flush();
+    OnPresent(context.Get(), sequence, WIDTH, HEIGHT, true, 7);
+  }
+  for (uint64_t i = 9; i < 35 && CaptureStatus()["pending"] != 0; ++i) {
+    Sleep(1);
+    OnPresent(context.Get(), i, WIDTH, HEIGHT, true, 7);
+  }
+  const auto status = CaptureStatus();
+  std::cout << status.dump() << '\n';
+  Check(status["ready"] == 3 && status["error"] == "" && status["shader"] == crc, "capture ready");
+  const auto directory = std::filesystem::path("capture-" + status["session"].get<std::string>());
+  Check(SaveCapture(directory) && CaptureStatus()["saved"] == 3, "save");
+  for (uint64_t sequence = 6; sequence <= 8; ++sequence) {
+    std::ifstream stream(directory / std::format("{}-1.json", sequence));
+    const auto record = nlohmann::json::parse(stream);
+    Check(record["frame"] == sequence && record["bindings_complete"] && record["inputs"].size() == 4
+          && record["constant_buffers"].size() == 2 && record["candidates"].size() == 4, "manifest");
+    for (const auto& plane : record["candidates"]) {
+      std::ifstream file(directory / plane["file"].get<std::string>(), std::ios::binary);
+      std::array<uint64_t, 14 * 8> contents{};
+      file.read(reinterpret_cast<char*>(contents.data()), sizeof(contents));
+      Check(file.good() && file.peek() == EOF && plane["x"] == 9 && plane["y"] == 4, "tight rows");
+      for (size_t i = 0; i < contents.size(); ++i) {
+        Check(contents[i] == pixels[WIDTH * (i / 14 + 4) + i % 14 + 9], "native crop bytes");
+      }
+    }
+    for (const auto& part : record["constant_buffers"]) {
+      std::ifstream file(directory / part["file"].get<std::string>(), std::ios::binary);
+      const auto slot = part["slot"].get<uint32_t>();
+      const auto size = part["size"].get<uint32_t>();
+      std::vector<uint8_t> bytes(size);
+      file.read(reinterpret_cast<char*>(bytes.data()), size);
+      Check(file.good() && file.peek() == EOF && size == lengths[slot] * 16 && part["offset"] == offsets[slot] * 16
+            && std::memcmp(bytes.data(), constants.data() + offsets[slot] * 16, size) == 0, "ranged CB bytes");
+    }
+  }
+  Check(ArmCapture(1, crc), "rearm");
+  OnPresent(context.Get(), 40, WIDTH, HEIGHT, true, 7);
+  dispatch();
+  OnPresent(context.Get(), 41, WIDTH, HEIGHT, true, 7);
+  dispatch();
+  OnPresent(context.Get(), 42, WIDTH, HEIGHT, true, 8);
+  Check(CaptureStatus()["error"] == "source_changed" && CaptureStatus()["pending"] == 0, "epoch invalidation");
+  CancelCapture();
+  SetObserver(nullptr);
+  Check(ArmCapture(1, crc), "arm without production observer");
+  OnPresent(context.Get(), 50, WIDTH, HEIGHT, false, 9);
+  Check(internal::active_context.load() == context.Get(), "DEV standalone armed");
+  dispatch();
+  CancelCapture();
+  Check(internal::active_context.load() == nullptr && !CaptureStatus()["armed"].get<bool>(), "cancel without another present");
+  Check(ArmCapture(1, crc), "restart on a different epoch");
+  OnPresent(context.Get(), 90, WIDTH, HEIGHT, false, 10);
+  dispatch();
+  OnPresent(context.Get(), 91, WIDTH, HEIGHT, false, 10);
+  dispatch();
+  context->Flush();
+  for (uint64_t i = 92; i < 119 && CaptureStatus()["pending"] != 0; ++i) {
+    Sleep(1);
+    OnPresent(context.Get(), i, WIDTH, HEIGHT, false, 10);
+  }
+  Check(CaptureStatus()["ready"] == 1 && CaptureStatus()["error"] == "" && !internal::active_context.load(),
+        "standalone DEV poll completes and turns off observations");
+  CancelCapture();
+#endif
+
+  SetObserver(&ObservePass, crc + 1, crc);
+  OnPresent(context.Get(), 55, WIDTH, HEIGHT, false, 11);
+  Check(!internal::active_context.load() && !dispatch() && calls == 2, "dual filter idle");
+  OnPresent(context.Get(), 56, WIDTH, HEIGHT, true, 11);
+  Check(!dispatch() && calls == 3 && !saw_constants, "alternate shader learns fresh ranges");
+  updated();
+  Check(!dispatch() && calls == 4 && saw_constants, "alternate shader observes current constants");
+  SetObserver(&ObservePass, crc + 1);
+  Check(!dispatch() && !internal::active_context.load(), "removing alternate ends its window immediately");
+  OnPresent(context.Get(), 57, WIDTH, HEIGHT, true, 11);
+  Check(!dispatch() && calls == 4, "primary alone excludes prior alternate");
+  SetObserver(&ObservePass, crc, crc + 1);
+  OnPresent(context.Get(), 58, WIDTH, HEIGHT, true, 11);
+  Check(!dispatch() && calls == 5, "primary retained in dual filter");
+  ID3D11UnorderedAccessView* empty = nullptr;
+  context->CSSetUnorderedAccessViews(0, 1, &empty, nullptr);
+  context->PSSetShader(pixel.Get(), nullptr, 0);
+  context->PSSetShaderResources(1, 5, inputs);
+  context->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+  const D3D11_VIEWPORT viewport{.Width = WIDTH, .Height = HEIGHT, .MaxDepth = 1};
+  context->RSSetViewports(1, &viewport);
+  intercept = true;
+  SetObserver(&ObservePass, 0, 0, true);
+  OnPresent(context.Get(), 59, WIDTH, HEIGHT, true, 8);
+  Check(!internal::active_draws.load() && !internal::Observe(context.Get(), false) && calls == 5,
+        "compute-only observer does not receive draws");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(ArmCapture(1), "arm PS diagnostics alongside compute-only observation");
+  OnPresent(context.Get(), 60, WIDTH, HEIGHT, true, 8);
+  Check(internal::active_draws.load() && !internal::Observe(context.Get(), false)
+        && CaptureStatus()["passes"].size() == 1 && calls == 5, "diagnostic PS does not reach CS observer");
+  CancelCapture();
+  Check(!internal::active_draws.load() && internal::active_context.load() == context.Get(),
+        "cancel deactivates draws without disabling compute");
+#endif
+  SetObserver(&ObservePass);
+  OnPresent(context.Get(), 61, WIDTH, HEIGHT, true, 8);
+  Check(internal::active_draws.load(), "hot switch to a draw observer");
+  Check(!internal::Observe(context.Get(), false) && seen.shader.reflected && !seen.compute && seen.input_count == 4,
+        "PS observations never suppress draws");
+  Reset(context.Get());
+  const auto before = calls;
+  Check(!internal::active_draws.load() && !internal::Observe(context.Get(), false) && calls == before, "detached");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  // Reproduce the real discovery order: a PS, a different CS with equal
+  // geometry and a later, uniquely identified TAA shader.
+  SetObserver(nullptr);
+  ue4::test::Fixture taa;
+  Check(taa.Setup(context.Get(), WIDTH, HEIGHT), "known temporal layout");
+  const auto scout = [&](bool include_exact) {
+    Check(ArmCapture(1), "auto discovery");
+    OnPresent(context.Get(), 100, WIDTH, HEIGHT, false, 12);
+    const auto session = internal::state.current.capture;
+    Pass first = taa.pass;
+    first.compute = false;
+    first.shader.crc32 = 0x8A9EB2D1;
+    internal::CapturePass(context.Get(), session, first, taa.resources);
+    Pass second = taa.pass;
+    second.index = 2;
+    second.shader.crc32 = 0x37A2D4CA;
+    internal::CapturePass(context.Get(), session, second, taa.resources);
+    if (include_exact) {
+      Check(!dispatch(), "pass discovery never takes over");
+    }
+    OnPresent(context.Get(), 101, WIDTH, HEIGHT, false, 12);
+    return CaptureStatus();
+  };
+  const auto ambiguous = scout(false);
+  Check(ambiguous["ambiguous"] && ambiguous["error"] == "ambiguous_pass" && ambiguous["passes"].size() == 2
+        && ambiguous["passes"][0]["score"] == ambiguous["passes"][1]["score"]
+        && ambiguous["captured"] == 0, "equal generic evidence retains alternatives without auto-selection");
+  CancelCapture();
+  const auto selected = scout(true);
+  Check(selected["shader"] == ue4::SHADER_CRC32 && selected["layout_match"] && !selected["ambiguous"].get<bool>()
+        && selected["passes"].size() == 3 && selected["passes"][2]["layout_match"]
+        && selected["passes"][2]["layout"] == "taa", "verified layout wins");
+  const auto globals_id = reinterpret_cast<uintptr_t>(taa.globals.Get());
+  const auto view_id = reinterpret_cast<uintptr_t>(taa.view.Get());
+  mirror.Write(reinterpret_cast<uintptr_t>(device.Get()), globals_id, sizeof(taa.resources.globals), 0, UINT64_MAX,
+               taa.resources.globals.data());
+  internal::OnConstantMap(nullptr, {.handle = view_id}, 0, UINT64_MAX, reshade::api::map_access::write_discard, nullptr);
+  Check(!dispatch() && CaptureStatus()["captured"] == 1, "auto selection captured the validated layout");
+  const auto split = ConstantStatus();
+  Check(split["reads"] == 2 && split["both_valid"] == 0 && split["b0"]["updates"] == 1
+        && split["b0"]["valid"] && split["b1"]["maps"] == 1 && !split["b1"]["valid"].get<bool>()
+        && split["b1"]["source"] == "map", "per-slot update and write-map attribution");
+  CancelCapture();
+  Check(!ConstantStatus()["active"].get<bool>(), "passive trace released");
+  SetObserver(&ObservePass, ue4::SHADER_CRC32);
+  OnPresent(context.Get(), 102, WIDTH, HEIGHT, true, 12);
+  const auto write_pair = [&] {
+    mirror.Write(reinterpret_cast<uintptr_t>(device.Get()), globals_id, sizeof(taa.resources.globals), 0, UINT64_MAX,
+                 taa.resources.globals.data(), internal::ConstantSource::INITIAL);
+    mirror.Write(reinterpret_cast<uintptr_t>(device.Get()), view_id, sizeof(taa.resources.view), 0, UINT64_MAX,
+                 taa.resources.view.data());
+  };
+  intercept = false;
+  write_pair();
+  dispatch();
+  Check(!saw_constants, "passive observations must not prime production bindings");
+  OnPresent(context.Get(), 103, WIDTH, HEIGHT, true, 12);
+  write_pair();
+  dispatch();
+  const auto resumed = ConstantStatus();
+  Check(saw_constants && resumed["tracking"] && resumed["learning_reads"] == 1 && resumed["both_valid"] == 1
+        && resumed["b0"]["unknown"] == 1 && resumed["b0"]["initial"] == 1
+        && resumed["b1"]["unknown"] == 1 && resumed["b1"]["updates"] == 1 && resumed["b1"]["maps"] == 0,
+        "learning read before tracking, then a fresh valid pair");
+  Reset();
+  SetObserver(nullptr);
+  ue4::test::Fixture taau;
+  Check(taau.SetupTaau(context.Get(), WIDTH / 2, HEIGHT / 2, WIDTH, HEIGHT), "half-size temporal layout");
+  const auto upscaled = scout(true);
+  const auto& last = upscaled["passes"][2];
+  Check(upscaled["shader"] == ue4::TAAU_SHADER_CRC32 && upscaled["layout_match"] && !upscaled["ambiguous"].get<bool>()
+        && last["layout"] == "taau" && last["input_width"] == WIDTH / 2 && last["input_height"] == HEIGHT / 2
+        && last["width"] == WIDTH && last["height"] == HEIGHT, "verified half-size layout wins over equal scores");
+  ID3D11ShaderResourceView* missing = nullptr;
+  context->CSSetShaderResources(3, 1, &missing);
+  Check(!dispatch() && CaptureStatus()["captured"] == 0, "selected shader without current motion is skipped");
+  taau.Bind();
+  Check(!dispatch() && CaptureStatus()["captured"] == 1, "restored half-size layout captured");
+  CancelCapture();
+  context->CSSetShaderResources(4, 1, &missing);
+  Check(ArmCapture(1), "scout incomplete layout");
+  OnPresent(context.Get(), 110, WIDTH, HEIGHT, false, 13);
+  dispatch();
+  OnPresent(context.Get(), 111, WIDTH, HEIGHT, false, 13);
+  const auto incomplete = CaptureStatus();
+  Check(incomplete["shader"] == 0 && !incomplete["passes"][0]["layout_match"].get<bool>()
+        && !incomplete["passes"][0].contains("layout") && incomplete["error"] == "layout_mismatch",
+        "known CRC alone cannot identify or auto-select a layout");
+  CancelCapture();
+  Check(ArmCapture(1, ue4::TAAU_SHADER_CRC32), "explicit incomplete layout");
+  OnPresent(context.Get(), 112, WIDTH, HEIGHT, false, 13);
+  dispatch();
+  OnPresent(context.Get(), 113, WIDTH, HEIGHT, false, 13);
+  Check(!dispatch() && CaptureStatus()["captured"] == 1 && !CaptureStatus()["layout_match"].get<bool>(),
+        "explicit capture retains unverified diagnostic access");
+  CancelCapture();
+  SetObserver(&ObservePass, ue4::SHADER_CRC32, ue4::TAAU_SHADER_CRC32);
+  taau.Bind();
+  OnPresent(context.Get(), 114, WIDTH, HEIGHT, true, 13);
+  Check(!dispatch() && seen.shader.crc32 == ue4::TAAU_SHADER_CRC32 && ue4::Matches(seen),
+        "dual observer sees the actual TAAU bindings after capture is turned off");
+  Reset();
+#endif
+  for (uint64_t i = 0; i < info->GetNumStoredMessages(); ++i) {
+    SIZE_T size = 0;
+    info->GetMessage(i, nullptr, &size);
+    std::vector<uint8_t> storage(size);
+    auto* message = reinterpret_cast<D3D11_MESSAGE*>(storage.data());
+    Check(SUCCEEDED(info->GetMessage(i, message, &size)), "message");
+    if (message->Severity <= D3D11_MESSAGE_SEVERITY_WARNING) throw std::runtime_error(message->pDescription);
+  }
+}
+}  // namespace
+
+int main() {
+  try {
+    Run();
+    std::cout << "DX11 scene feed WARP passed\n";
+#if defined(NR_NEXUS_DEV_CONTROL)
+    std::cout << "PASS scene-feed-dx11 dev=1\n";
+#else
+    std::cout << "PASS scene-feed-dx11 dev=0\n";
+#endif
+    return 0;
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}

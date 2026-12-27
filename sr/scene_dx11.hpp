@@ -1,0 +1,462 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <d3d11.h>
+#include <wrl/client.h>
+
+#include <cmath>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <optional>
+#include <shared_mutex>
+#include <utility>
+
+#include "../output_framerate.hpp"
+#include "../temporal/scene_ue4_dx11.hpp"
+#include "frame_dx11.hpp"
+#include "scene_gate_dx11.hpp"
+#include "scene_receipts_dx11.hpp"
+
+namespace renodx::addons::dlss5::sr::scene_dx11 {
+
+namespace feed = scene_feed::dx11;
+namespace ue4 = feed::ue4;
+using ue4::SHADER_CRC32;
+using ue4::TAAU_SHADER_CRC32;
+using FgOwnerFn = bool (*)(const output_framerate::OutputIdentity&);
+
+struct Counts {
+  uint64_t matches = 0, decoded = 0, ambiguous = 0;
+  uint64_t attempts = 0, bypassed = 0, failed = 0, commits = 0, undelivered = 0;
+  uint64_t conditional = 0, original = 0, invalid_receipts = 0;
+  uint64_t stale_generation = 0, write_rejected = 0;
+  ue4::WriteFailure last_write_failure = ue4::WriteFailure::NONE;
+  uint64_t upscaled_commits = 0, last_epoch = 0, last_sequence = 0;
+  uint32_t render_width = 0, render_height = 0, output_width = 0, output_height = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uint64_t decode_us = 0, gate_us = 0, evaluate_us = 0, write_us = 0;
+#endif
+
+  void Delivered(const Receipt& frame) noexcept {
+    ++commits;
+    if (frame.render_width < frame.output_width && frame.render_height < frame.output_height) ++upscaled_commits;
+    if (last_epoch == frame.epoch && last_sequence > frame.sequence) return;
+    last_epoch = frame.epoch;
+    last_sequence = frame.sequence;
+    render_width = frame.render_width;
+    render_height = frame.render_height;
+    output_width = frame.output_width;
+    output_height = frame.output_height;
+  }
+};
+
+namespace internal {
+
+struct Stream {
+  ue4::Decoder decoder;
+  ue4::Fields fields;
+  Gate gate;
+  Receipts receipts;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> scratch;
+  uint64_t qpc = 0;
+  uint64_t last_reset = 0;
+  RetireFn retire = nullptr;
+  bool committed = false;
+  bool continuous = false;
+  bool reset = true;
+
+  ~Stream() {
+    if (retire) {
+      retire(Source::TEMPORAL, reinterpret_cast<uintptr_t>(this));
+    }
+  }
+};
+
+// The observer sees a single application output. Its borrowed context is an
+// identity only. Move the stream out of the window for all GPU and SDK calls,
+// including retirement. Explicit reset owns teardown outside loader lock.
+struct Window {
+  std::shared_mutex mutex;
+  ID3D11DeviceContext* context = nullptr;
+  uint64_t sequence = 0, epoch = 0, generation = 0;
+  output_framerate::OutputIdentity output;
+  FgOwnerFn fg_owner = nullptr;
+  int64_t started_ns = 0, upstream_ns = 0;
+  bool blocked = false, needs_fields = false;
+  bool seen = false;
+  DispatchFnDx11 dispatch = nullptr;
+  RetireFn retire = nullptr;
+  Stream* stream = nullptr;
+  Counts counts;
+};
+inline Window window;
+
+}  // namespace internal
+
+inline Counts Snapshot() noexcept {
+  std::shared_lock lock(internal::window.mutex);
+  return internal::window.counts;
+}
+
+inline void Reset() noexcept {
+  auto& window = internal::window;
+  std::unique_ptr<internal::Stream> released;
+  {
+    std::unique_lock lock(window.mutex);
+    ++window.generation;
+    window.context = nullptr;
+    window.dispatch = nullptr;
+    window.retire = nullptr;
+    released.reset(std::exchange(window.stream, nullptr));
+  }
+}
+
+inline void OnPresent(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch,
+                      bool needs_fields, bool takeover, DispatchFnDx11 dispatch, RetireFn retire,
+                      const output_framerate::OutputIdentity& output = {}, int64_t now_ns = 0, bool blocked = false,
+                      FgOwnerFn fg_owner = nullptr) noexcept {
+  const bool requested = takeover && dispatch && retire && enabled.load(std::memory_order_relaxed);
+  if (!context || sequence == UINT64_MAX || (!needs_fields && !requested)) {
+    Reset();
+    return;
+  }
+  std::unique_ptr<internal::Stream> released;
+  auto& window = internal::window;
+  std::unique_lock lock(window.mutex);
+  const bool same_window = window.context == context && window.epoch == epoch && window.sequence == sequence
+      && window.output == output;
+  // A provider can run after TAA. Only the immediately preceding application
+  // interval can suppress a later attempt. An allocated feature is not a vote.
+  window.blocked = blocked || (same_window && window.upstream_ns > window.started_ns && window.upstream_ns <= now_ns);
+  window.needs_fields = needs_fields;
+  window.upstream_ns = 0;
+  window.output = output;
+  window.fg_owner = fg_owner;
+  window.started_ns = now_ns;
+  if (!window.seen || !same_window
+      || window.dispatch != (requested ? dispatch : nullptr) || window.retire != (requested ? retire : nullptr)) {
+    released.reset(std::exchange(window.stream, nullptr));
+  }
+  ++window.generation;
+  window.context = context;
+  window.sequence = sequence + 1;
+  window.epoch = epoch;
+  window.seen = false;
+  window.dispatch = (requested ? dispatch : nullptr);
+  window.retire = (requested ? retire : nullptr);
+}
+
+// Observe successful application evaluations even when no guides were
+// captured. Offscreen SDK targets can precede an arbitrary game compositor.
+// Decline takeover for that context unless a different owner is proven.
+inline void ObserveUpstream(const ID3D11DeviceContext* native, Source source, ID3D11Resource* target) noexcept {
+  if (!native || source == Source::TEMPORAL || !enabled.load(std::memory_order_relaxed)) return;
+  auto& window = internal::window;
+  uint64_t generation = 0;
+  {
+    std::shared_lock lock(window.mutex);
+    // Provider contexts retain borrowed identities, never a dereferenceable
+    // immediate context. The producer has already resolved its proxy.
+    if (window.context != native || !window.dispatch || !window.output || window.started_ns <= 0) return;
+    generation = window.generation;
+  }
+  const auto now = output_framerate::NowNs();
+  const auto color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(target));
+  const auto owner = color ? output_framerate::FindPresentOutput(0, color) : output_framerate::OutputIdentity{};
+  std::unique_lock lock(window.mutex);
+  if (window.generation != generation || now <= window.started_ns
+      || (owner && owner != window.output)) return;
+  window.upstream_ns = now;
+}
+
+// Capturing textures is weaker than proving a usable pair. In particular an
+// ordered intermediate may only have one validated field, and a second view
+// cannot complete the missing field of the first view.
+template <typename Capture>
+inline bool CompletePair(const Capture& capture, uint32_t width, uint32_t height, bool exact_view,
+                         bool need_nr, bool need_camera, int64_t begin_ns) noexcept {
+  const auto& contract = capture.contract;
+  const auto& camera = capture.streamline_camera;
+  if (need_camera && (capture.dx11_ordered_sr_output || !camera || !camera->confirmed || camera->pending_write
+      || !camera->constants || camera->constants->reset || camera->configuration != capture.sr_configuration
+      || camera->captured_ns <= begin_ns || camera->captured_ns > capture.captured_ns
+      || camera->constants->jitter_x != contract.jitter_x || camera->constants->jitter_y != contract.jitter_y)) return false;
+  return exact_view && capture.dx11_full_sr_output && capture.output_width == width && capture.output_height == height
+      && (!need_nr || !capture.standalone_only) && !contract.frame_reset
+      && capture.motion11 && capture.depth11 && capture.native_motion_source && capture.native_depth_source
+      && (!capture.dx11_ordered_sr_output || (capture.dx11_ordered_motion && capture.dx11_ordered_depth))
+      && contract.input_width && contract.input_height && contract.has_jitter
+      && std::abs(contract.jitter_x) <= 1.f && std::abs(contract.jitter_y) <= 1.f
+      && std::isfinite(contract.motion_scale_x) && std::isfinite(contract.motion_scale_y)
+      && contract.motion_scale_x != 0.f && contract.motion_scale_y != 0.f;
+}
+
+// The decoder reuses its textures. Order the consumer on this immediate
+// context before arming the next frame, or make an owned copy for later use.
+inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch,
+                                      bool* committed = nullptr, bool* continuous = nullptr) noexcept {
+  if (committed) {
+    *committed = false;
+  }
+  if (continuous) {
+    *continuous = false;
+  }
+  auto& window = internal::window;
+  std::shared_lock lock(window.mutex);
+  if (!context || window.context != context || window.sequence != sequence || window.epoch != epoch
+      || !window.seen || !window.stream) return std::nullopt;
+  if (committed) {
+    *committed = window.stream->committed;
+  }
+  if (continuous) {
+    *continuous = window.stream->continuous;
+  }
+  return window.stream->fields;
+}
+
+// Only this receipt confirms the GPU-selected writer. Read() reports direct
+// CPU-approved commits, so a late GPU result cannot be counted on both paths.
+inline std::optional<Receipt> Poll(ID3D11DeviceContext* context, uint64_t epoch) noexcept {
+  auto& window = internal::window;
+  std::unique_ptr<internal::Stream> stream;
+  uint64_t generation = 0;
+  {
+    std::unique_lock lock(window.mutex);
+    if (!context || context != window.context || epoch != window.epoch || !window.stream) return std::nullopt;
+    stream.reset(std::exchange(window.stream, nullptr));
+    generation = window.generation;
+  }
+  const auto receipt = stream->receipts.Poll(context);
+  std::unique_lock lock(window.mutex);
+  if (window.generation != generation) return std::nullopt;
+  if (receipt) {
+    if (receipt->committed) {
+      window.counts.Delivered(*receipt);
+    } else {
+      if (receipt->sequence >= stream->last_reset) stream->reset = true;
+      ++window.counts.undelivered;
+      if (receipt->valid) {
+        ++window.counts.original;
+      } else {
+        ++window.counts.invalid_receipts;
+      }
+    }
+  }
+  window.stream = stream.release();
+  return receipt;
+}
+
+inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const feed::Resources& resources) noexcept {
+  if (!context || !pass.compute || (pass.shader.crc32 != SHADER_CRC32 && pass.shader.crc32 != TAAU_SHADER_CRC32)) {
+    return false;
+  }
+  auto& window = internal::window;
+  std::unique_ptr<internal::Stream> stream;
+  DispatchFnDx11 dispatch = nullptr;
+  RetireFn retire = nullptr;
+  output_framerate::OutputIdentity output;
+  FgOwnerFn fg_owner = nullptr;
+  uint64_t generation = 0;
+  {
+    std::unique_lock lock(window.mutex);
+    if (window.context != context || window.epoch != pass.frame.epoch || window.sequence != pass.frame.sequence) {
+      return false;
+    }
+    const bool upstream = window.blocked || window.upstream_ns != 0;
+    if (upstream && !window.needs_fields) return false;
+    ++window.counts.matches;
+    stream.reset(std::exchange(window.stream, nullptr));
+    if (window.seen) {
+      ++window.counts.ambiguous;
+      ++window.generation;
+      return false;
+    }
+    window.seen = true;
+    generation = window.generation;
+    dispatch = upstream ? nullptr : window.dispatch;
+    retire = window.retire;
+    output = window.output;
+    fg_owner = window.fg_owner;
+  }
+  if (!ue4::Matches(pass) || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return false;
+  if (!stream || stream->fields.frame.width != pass.frame.width || stream->fields.frame.height != pass.frame.height) {
+    stream.reset(new (std::nothrow) internal::Stream{});
+  }
+  if (!stream) return false;
+
+  const auto current_output = [&] {
+    // The owner inspects live SDK state. Do not hold the observer lock
+    // while asking it, either before evaluation or before publication.
+    return !output || (output.generation == pass.frame.epoch && output_framerate::IsCurrentOutput(output)
+                       && !(fg_owner ? fg_owner(output) : output_framerate::NativeMode(output).value_or(0) != 0));
+  };
+  const bool translate = dispatch && enabled.load(std::memory_order_relaxed) && current_output();
+  ue4::Fields fields;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto decode_start = output_framerate::NowNs();
+#endif
+  const bool decoded = stream->decoder.Decode(context, pass, resources, &fields, translate, translate);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto decode_us = (output_framerate::NowNs() - decode_start) / 1000;
+  uint64_t evaluate_us = 0, write_us = 0;
+  if (!decoded) {
+    std::unique_lock lock(window.mutex);
+    window.counts.decode_us += decode_us;
+  }
+#endif
+  if (!decoded) return false;
+  const auto& previous = stream->fields;
+  // b0 still establishes the current raster phase, cut flag and history
+  // scale when the game uploads b1 through a write-only mapping. A known
+  // contradiction invalidates the pair. Missing CPU evidence requires
+  // GPU verification before any result can reach the game's history.
+  const auto same_phase = [](float x, float y, const ue4::Fields& reference) {
+    return std::abs(x - reference.jitter_x) < 1.e-5f && std::abs(y - reference.jitter_y) < 1.e-5f;
+  };
+  const bool exposure_pair = previous.pre_exposure_known && fields.pre_exposure_known;
+  const bool continuous = previous.frame.sequence + 1 == pass.frame.sequence
+      && previous.frame.epoch == pass.frame.epoch && previous.width == fields.width && previous.height == fields.height
+      && previous.output_id && previous.output_id == fields.history_id && pass.qpc > stream->qpc
+      && !same_phase(fields.jitter_x, fields.jitter_y, previous)
+      && (!fields.previous_jitter_known || same_phase(fields.previous_jitter_x, fields.previous_jitter_y, previous))
+      && (!exposure_pair || std::abs(fields.history_pre_exposure_scale * previous.pre_exposure - fields.pre_exposure)
+              <= 1.e-5f * fields.pre_exposure);
+
+  // TAAU reads the active input rectangle. History, the game's dispatch and
+  // the private SDK destination all remain at the confirmed output extent.
+  const Receipt submission{
+      .sequence = pass.frame.sequence, .epoch = pass.frame.epoch,
+      .render_width = fields.width, .render_height = fields.height,
+      .output_width = pass.frame.width, .output_height = pass.frame.height};
+  bool committed = false;
+  bool conditional = false;
+  bool stale = false;
+  const bool direct = fields.camera_known && fields.previous_jitter_known && exposure_pair;
+  const bool reset = stream->reset || (fields.scene_linear != previous.scene_linear);
+  ID3D11Buffer* arguments = nullptr;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto gate_start = output_framerate::NowNs();
+#endif
+  if (fields.scene_linear) {
+    // Seed the first sample even on warmup. The next gate needs the previous
+    // actual exposure to verify b0's ratio before trusting its result.
+    arguments = stream->gate.Prepare(context, {
+        .width = fields.width, .height = fields.height, .reset = reset, .eligible = continuous,
+        .last_x = previous.jitter_x, .last_y = previous.jitter_y,
+        .cpu_exposure = previous.pre_exposure_known ? previous.pre_exposure : 0.f,
+        .output_width = pass.frame.width, .output_height = pass.frame.height});
+  } else {
+    stream->gate.Skip();
+  }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto gate_us = (output_framerate::NowNs() - gate_start) / 1000;
+#endif
+  std::optional<DispatchResult> result;
+  if (translate && continuous && (direct || (arguments && stream->receipts.Prepare(context)))
+      && fields.color && fields.motion && fields.depth) {
+    if (!stream->scratch) {
+      Microsoft::WRL::ComPtr<ID3D11Device> device;
+      context->GetDevice(&device);
+      const D3D11_TEXTURE2D_DESC desc{
+          .Width = pass.frame.width, .Height = pass.frame.height, .MipLevels = 1, .ArraySize = 1,
+          .Format = DXGI_FORMAT_R16G16B16A16_FLOAT, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT,
+          .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS};
+      if (FAILED(device->CreateTexture2D(&desc, nullptr, &stream->scratch))) {
+        stream->scratch.Reset();
+      }
+    }
+    LARGE_INTEGER frequency{};
+    if (stream->scratch && QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0) {
+      stream->retire = retire;
+      const FrameDx11 request{
+          .source = Source::TEMPORAL, .context = reinterpret_cast<uintptr_t>(stream.get()), .immediate = context,
+          .color = {.resource = fields.color.Get()}, .motion = {.resource = fields.motion.Get()},
+          .depth = {.resource = fields.depth.Get()}, .output = {.resource = stream->scratch.Get()},
+          .render_width = fields.width, .render_height = fields.height,
+          .output_width = pass.frame.width, .output_height = pass.frame.height,
+          .jitter_x = fields.jitter_x, .jitter_y = fields.jitter_y,
+          .mv_scale_x = static_cast<float>(fields.width), .mv_scale_y = static_cast<float>(fields.height),
+          .pre_exposure = fields.scene_linear ? 1.f : fields.pre_exposure,
+          .frame_time_ms = static_cast<float>(1000.0 * (pass.qpc - stream->qpc) / frequency.QuadPart),
+          .hdr = true, .auto_exposure = true, .depth_inverted = true, .reset = reset};
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const auto evaluate_start = output_framerate::NowNs();
+#endif
+      result = dispatch(request);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      evaluate_us = (output_framerate::NowNs() - evaluate_start) / 1000;
+#endif
+      // An unsuccessful Evaluate may already have written its target. The
+      // entire request uses private textures, so even a partial write leaves
+      // the game's original inputs, UAV and history intact. Only a completed
+      // handoff to a single writer can suppress the original API call.
+      if (*result == DispatchResult::SUCCESS) {
+        {
+          std::shared_lock lock(window.mutex);
+          stale = window.generation != generation || window.upstream_ns != 0;
+        }
+        stale = stale || !current_output();
+#if defined(NR_NEXUS_DEV_CONTROL)
+        const auto write_start = output_framerate::NowNs();
+#endif
+        if (!stale && direct) {
+          committed = stream->decoder.Commit(context, pass, resources, stream->scratch.Get());
+        } else if (!stale) {
+          conditional = stream->decoder.CommitIndirect(context, pass, resources, stream->scratch.Get(), arguments);
+          if (conditional) {
+            stream->receipts.Submit(context, arguments, submission);
+          }
+        }
+#if defined(NR_NEXUS_DEV_CONTROL)
+        write_us = (output_framerate::NowNs() - write_start) / 1000;
+#endif
+      }
+    }
+  }
+  stream->qpc = pass.qpc;
+  stream->fields = std::move(fields);
+  stream->committed = committed;
+  stream->continuous = continuous;
+  stream->reset = !committed && !conditional;
+  if (reset && !stream->reset) stream->last_reset = pass.frame.sequence;
+  {
+    std::unique_lock lock(window.mutex);
+    ++window.counts.decoded;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    window.counts.decode_us += decode_us;
+    window.counts.gate_us += gate_us;
+    window.counts.evaluate_us += evaluate_us;
+    window.counts.write_us += write_us;
+#endif
+    if (result) {
+      ++window.counts.attempts;
+      switch (*result) {
+        case DispatchResult::BYPASS: ++window.counts.bypassed; break;
+        case DispatchResult::FAILED: ++window.counts.failed; break;
+        case DispatchResult::SUCCESS:
+          if (committed) {
+            window.counts.Delivered(submission);
+          } else if (conditional) {
+            ++window.counts.conditional;
+          } else {
+            ++window.counts.undelivered;
+            if (stale) {
+              ++window.counts.stale_generation;
+            } else {
+              ++window.counts.write_rejected;
+              window.counts.last_write_failure = stream->decoder.LastFailure();
+            }
+          }
+          break;
+      }
+    }
+    if (window.generation == generation) {
+      window.stream = stream.release();
+    }
+  }
+  return committed || conditional;
+}
+
+}  // namespace renodx::addons::dlss5::sr::scene_dx11

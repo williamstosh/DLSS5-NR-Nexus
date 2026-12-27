@@ -21,6 +21,7 @@
 #include "fsr3_abi.hpp"
 #include "module_hooks.hpp"
 #include "provider_resolution.hpp"
+#include "scene_dx11.hpp"
 
 namespace renodx::addons::dlss5::sr::fsr3::dx11 {
 namespace internal {
@@ -259,12 +260,18 @@ struct Provider {
     if (!call.ready || scope.nested || !context || !description) return original(context, description);
     hooks.Count(&ProviderCounters::seen_dispatch);
     hooks.Count(&ProviderCounters::calls);
-    const auto forward = [&](const Request* input) {
-      hooks.Count(&ProviderCounters::forwarded);
-      return original(context, input);
-    };
     const Key key{slot.generation, context};
     Context entry;
+    ID3D11Resource* upstream_output = nullptr;
+    const auto forward = [&](const Request* input) {
+      hooks.Count(&ProviderCounters::forwarded);
+      const auto result = original(context, input);
+      if (result == 0 && entry.lifetime && entry.native
+          && (input->commands == entry.immediate || input->commands == entry.native)) {
+        scene_dx11::ObserveUpstream(entry.native, Source::FFX, upstream_output);
+      }
+      return result;
+    };
     if (!contexts.if_contains(key, [&](const auto& pair) { entry = pair.second; }) || !entry.lifetime) {
       hooks.Count(&ProviderCounters::unknown_context);
       return forward(description);
@@ -274,6 +281,7 @@ struct Provider {
       FrameDx11 frame;
       if (MapFrame(entry, *description, &frame)) {
         hooks.Count(&ProviderCounters::attempted);
+        upstream_output = frame.output.resource;
         result = slot.dispatch(frame);
       } else {
         hooks.Count(&ProviderCounters::invalid_input);

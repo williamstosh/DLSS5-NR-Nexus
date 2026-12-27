@@ -44,6 +44,9 @@ inline constexpr GameMode GameModeFor(Source source, uint32_t raw_mode) noexcept
                                  ULTRA_QUALITY, ULTRA_QUALITY_PLUS, NATIVE_AA};
       return raw_mode >= 100 && raw_mode - 100 < modes.size() ? modes[raw_mode - 100] : UNKNOWN;
     }
+    case Source::TEMPORAL:
+      // A replaced temporal dispatch has no provider quality query.
+      return UNKNOWN;
   }
   return UNKNOWN;
 }
@@ -143,7 +146,7 @@ struct Queries {
   QueryStatus latest;
   std::array<QueryStatus, GAME_MODE_COUNT> modes{};
 };
-inline std::array<Queries, static_cast<unsigned>(Source::XESS) + 1> queries{};
+inline std::array<Queries, static_cast<unsigned>(Source::TEMPORAL) + 1> queries{};
 }  // namespace resolution
 
 inline void RecordSizeQuery(Source source, uint32_t raw_mode, RatioSelection selection, RenderExtent output,

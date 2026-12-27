@@ -2939,6 +2939,10 @@ inline constexpr Translation kSl[] = {
     {"Motion source", "Vir gibanja"},
     {"Estimated only", "Samo ocena"},
     {"Use estimated motion even when game motion is available. Keep usable game depth.", "Oceni gibanje tudi, kadar igra zagotavlja vektorje gibanja. Ohrani uporabne podatke o globini iz igre."},
+    {"Replace game TAA (experimental)", "Zamenjaj TAA igre (poskusno)"},
+    {"Use DLAA or DLSS SR in a verified game pass. Turn off DLAA (Estimated Motion). Other passes keep the game's TAA.", "V preverjenem prehodu igre uporabi DLAA ali DLSS SR. Izklopi DLAA (ocenjeno gibanje). Drugi prehodi ohranijo TAA igre."},
+    {"In-game DLAA", "DLAA v igri"},
+    {"In-game DLSS SR", "DLSS SR v igri"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang
