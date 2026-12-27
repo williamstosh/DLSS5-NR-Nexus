@@ -71,7 +71,7 @@
 
 #### Steam 临时部署
 
-[bridge_deploy.ps1](bridge_deploy.ps1) 在项目 `tmp/` 下建立独占的 D 盘测试目录。预检核对候选、位数、现有安装和进程，不写入游戏目录。实跑去掉 `-Preflight` 并另选全新 `-BridgeRoot`，使用已运行的 Steam 及其已核对的安装，直接创建并持有目标子进程，不改 Steam 启动项。
+[bridge_deploy.ps1](bridge_deploy.ps1) 在项目 `tmp/` 下建立独占的 D 盘测试目录。预检核对候选、位数、现有安装和进程，不写入游戏目录。需要复验已冻结候选时，使用 `-CandidateDirectory <项目 tmp/ 下的候选目录>`，仍核对同版 Bridge 组件回执、宿主原件、候选哈希及游戏保护；随包 CI 宿主回执允许同一锁文件的 LF/CRLF 字节哈希。实跑去掉 `-Preflight` 并另选全新 `-BridgeRoot`，使用已运行的 Steam 及其已核对的安装，直接创建并持有目标子进程，不改 Steam 启动项。
 
 ```powershell
 ./tools/game-test/bridge_deploy.ps1 -Game portal2 -BridgeRoot tmp/cross-api/portal2-check -DevControl -Windowed -UpgradeD3D9 -Preflight
