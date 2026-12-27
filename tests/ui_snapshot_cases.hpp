@@ -1690,8 +1690,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(!contains(runtime::kSetUnifiedDlssSr) && !contains(runtime::kSetHdrBackend),
               "NR no longer repeats the SR or HDR converter editor");
       } else if (target == Page::UPSCALING) {
-        check(contains(runtime::kSetUnifiedDlssSr) && contains(runtime::kSetVideoSrMode)
-                  && !contains(runtime::kSetFullscreenMode), "Upscaling owns DLSS SR and VSR only");
+        check(contains(runtime::kSetUnifiedDlssSr) && shows_temporal_text(ui::Tr("NVIDIA RTX VSR"))
+                  && !shows_temporal_text(ui::Tr("Fullscreen mode")), "Upscaling owns DLSS SR and VSR only");
       } else if (target == Page::FRAME_GENERATION) {
         check(contains(runtime::kSetIndependentFg) && find("open_driver_settings").id != 0,
               "FG shows its actual enable control and driver shortcut");
@@ -1702,7 +1702,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(runtime::ui_menu_page == static_cast<int>(Page::FRAME_GENERATION),
               "return restores the source FG page");
       } else if (target == Page::GENERAL) {
-        check(contains(runtime::kSetFullscreenMode) && contains(runtime::kSetHdrBackend)
+        check(shows_temporal_text(ui::Tr("Fullscreen mode")) && shows_temporal_text(ui::Tr("SDR to HDR"))
                   && !contains(runtime::kSetUnifiedDlssSr), "General owns display and HDR, not SR");
       } else {
         check(shows_temporal_text(ui::Tr(ui::text::kAbout)), "Diagnostics owns the version/about section");
