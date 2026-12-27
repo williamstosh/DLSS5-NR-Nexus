@@ -261,7 +261,7 @@ namespace NexusSetup
             if(page*pageSize>=list.Count)page=Math.Max(0,(list.Count-1)/pageSize);prev.IsEnabled=page>0;next.IsEnabled=(page+1)*pageSize<list.Count;
             foreach(var game in list.Skip(page*pageSize).Take(pageSize)){
                 var grid=new Grid{Width=176,Height=190};grid.RowDefinitions.Add(new RowDefinition());grid.RowDefinitions.Add(new RowDefinition{Height=new GridLength(40)});
-                var cover=new Image{Stretch=Stretch.UniformToFill};Row(grid,cover,0);
+                var cover=new Image{Stretch=Stretch.Uniform,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};Row(grid,cover,0);
                 var placeholder=Label(game.Name,21,Muted);placeholder.TextAlignment=TextAlignment.Center;placeholder.Margin=new Thickness(12);Row(grid,placeholder,0);
                 var caption=Label(game.Name,13);caption.TextTrimming=TextTrimming.CharacterEllipsis;caption.MaxHeight=40;caption.Margin=new Thickness(9,0,5,0);Row(grid,caption,1); NnmInstallPlan gp;plans.TryGetValue(game,out gp);var badge=Label(CardStatus(gp),11,Text);badge.HorizontalAlignment=HorizontalAlignment.Right;badge.VerticalAlignment=VerticalAlignment.Top;var chip=Box(badge,Paint("#E020282F"),7);chip.HorizontalAlignment=HorizontalAlignment.Right;chip.VerticalAlignment=VerticalAlignment.Top;chip.Padding=new Thickness(5,2,5,2);chip.Margin=new Thickness(4);Row(grid,chip,0);wallStatus[game]=badge;
                 double outline=game==selected?2:1;var frame=Box(grid,Panel,9);frame.BorderBrush=game==selected?Accent:BorderBrushColor;frame.BorderThickness=new Thickness(outline);
