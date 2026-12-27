@@ -121,7 +121,7 @@ foreach ($invalidRatio in @(@{SrRatioPercent=55},@{SrRatioPercent=33.32;SrQualit
 }
 $gameFgSession = @{RestoreInstallation=$true; UnifiedSr=$true; SrProvider='DLSS'; GameDlssG='On'}
 $gameFgOverrides = & $bindSr @gameFgSession
-if ($gameFgOverrides.Count -ne 2 -or $gameFgOverrides.NRUnifiedDLSSSR -ne 1 -or
+if ($gameFgOverrides.Count -ne 3 -or $gameFgOverrides.UiMonitorVisible -ne 0 -or $gameFgOverrides.NRUnifiedDLSSSR -ne 1 -or
         $gameFgOverrides.NRIndependentFG -ne 0 -or (& $bindSr @gameFgSession -SrPreset 100).NRDLSSSRPreset -ne 100) {
     throw 'Game FG must isolate independent FG and only change the SR preset when requested'
 }
@@ -139,7 +139,7 @@ $gameFgSession.GameDlssG = 'Off'
 $off = & $bindSr @gameFgSession -GameDlssRR Off -PassThroughOptiScalerFg
 if ($off.NRIndependentFG -ne 0 -or $off.NRUnifiedDLSSSR -ne 1) { throw 'DLSS-G Off lost SR isolation' }
 $gameText = $srFixture + "EnableRT=true`r`n"
-$nexusText = "[RenoDX.DLSS5]`r`nNRUnifiedDLSSSR=1`r`nNRIndependentFG=0`r`n[Other]`r`nPrivate=omit`r`n"
+$nexusText = "[RenoDX.DLSS5]`r`nNRUnifiedDLSSSR=1`r`nNRIndependentFG=0`r`nUiMonitorVisible=0`r`n[Other]`r`nPrivate=omit`r`n"
 $optiText = "[FrameGen]`r`nEnabled = false`r`nFGInput = NoFG`r`nFGOutput = NoFG`r`n"
 foreach ($arm in 'On','Off') {
     $plan = Get-WitcherSrSettings DLSS '' $false $arm
@@ -157,7 +157,8 @@ foreach ($arm in 'On','Off') {
         if (-not $rejected) { throw 'OptiScaler.ini presence and explicit pass-through must match' }
         $opti = if ($present) { $optiText }
         $readback = Get-WitcherDlssReadback $edited $nexusText $plan $gameFgOverrides $opti
-        if ($readback.source -cne 'prelaunch_config_readback' -or $readback.nexus_settings.Count -ne 2 -or
+        if ($readback.source -cne 'prelaunch_config_readback' -or $readback.nexus_settings.Count -ne 3 -or
+                $readback.nexus_settings.UiMonitorVisible -cne '0' -or
                 $readback.game_settings.EnableDLSSRR -cne 'true' -or $readback.game_settings.EnableRT -cne 'true' -or
                 $readback.game_settings.DLSSGMode -cne [string]$mode -or
                 $readback.optiscaler_fg -cne $(if ($present) { 'NoFG' } else { 'config_absent' })) {
@@ -174,6 +175,7 @@ if ($missing.game_settings.EnableRT -ne 'unknown' -or $missing.game_settings.Ena
 foreach ($case in @(
     @($edited.Replace('DLSSGMode=0','DLSSGMode=1'),$nexusText,$optiText),
     @($edited,$nexusText.Replace('NRIndependentFG=0','NRIndependentFG=2'),$optiText),
+    @($edited,$nexusText.Replace('UiMonitorVisible=0','UiMonitorVisible=1'),$optiText),
     @($edited,($nexusText + $nexusText),$optiText),
     @($edited,$nexusText,$optiText.Replace('FGInput = NoFG','FGInput = DLSSG'))
 )) {

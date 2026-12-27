@@ -101,6 +101,8 @@ if ($GameDlssG -or $GameDlssRR) {
         throw 'GameDlssG requires -RestoreInstallation -UnifiedSr -SrProvider DLSS without -SrOnly or another FG override.'
     }
     $taskSrOverrides.NRIndependentFG = 0
+    # The title-screen OCR needs all three game commands unobstructed.
+    $taskSrOverrides.UiMonitorVisible = 0
 }
 if ($StandaloneXeFg3x) {
     if (-not $SrOnly -or -not $RestoreInstallation -or $InstallOnly -or $NrHookPoint -ne 2 -or $NrPasses -ne 1 -or

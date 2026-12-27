@@ -1142,7 +1142,7 @@ DEV `status.nvidia_vfg` 记录当前窗口的倍率、模型和呈现代。按�
 实际 HDR 以该窗口的 DXGI 格式和色彩空间为准。画面内容和显示时刻由对应捕获判定。
 同源逐 Pass／链尾对照的《巫师3》FP16 补证可用 `-LookReplaySourceResolution 1920x1080`，须配合受保护的 `-CaptureScript`、`-SrOnly -DisableOptiScalerFg -RestoreInstallation -NrHookPoint 0 -NrPasses 2 -NrPass2Stage 0 -NrCodecMode 3 -NrFeedMode 1`。仅暂调游戏内分辨率和两层 NR 设置，保留无边框和 Windows HDR；实际颜色格式、可读辅助面及逐帧尺寸由 DEV 录制清单核对。结束恢复本次配置；并发新值保留并留证。
 
-《巫师 3》游戏原生 DLSS SR 和 DLSS-G 对照使用 `-RestoreInstallation -UnifiedSr -SrProvider DLSS -GameDlssG On`，另一轮只将 `On` 换成 `Off`。两轮沿用同一候选、目标目录、存档和采集脚本，关闭游戏 XeFG、FSR FG 与 Nexus 独立补帧。不可叠加 `-SrOnly`、独立 XeFG 或 VFG。默认保留游戏 RR 和光追设置，只有显式传 `-GameDlssRR On` 或 `-GameDlssRR Off` 时才调整 RR。游戏目录有 `OptiScaler.ini` 时必须加 `-PassThroughOptiScalerFg`，无此文件时省略，脚本不会创建它。
+《巫师 3》游戏原生 DLSS SR 和 DLSS-G 对照使用 `-RestoreInstallation -UnifiedSr -SrProvider DLSS -GameDlssG On`，另一轮只将 `On` 换成 `Off`。两轮沿用同一候选、目标目录、存档和采集脚本，关闭游戏 XeFG、FSR FG 与 Nexus 独立补帧。临时配置还会隐藏 F11 监视器，避免遮挡主菜单导致 OCR 无法确认目标。退出后随原配置恢复。不可叠加 `-SrOnly`、独立 XeFG 或 VFG。默认保留游戏 RR 和光追设置，只有显式传 `-GameDlssRR On` 或 `-GameDlssRR Off` 时才调整 RR。游戏目录有 `OptiScaler.ini` 时必须加 `-PassThroughOptiScalerFg`，无此文件时省略，脚本不会创建它。
 
 `receipt.json` 的 `requested_game_dlssg`、`requested_game_dlssrr` 记录显式请求，`sr_test.readback` 只记录启动前回读的相关设置。`config_absent` 表示未发现配置，`NoFG` 表示配置已设为直通，两者都不能确认 OptiScaler 是否加载。实机需另核游戏开关、同段 SR 入口和实际执行回执、`NativeGameMfgEvaluate` 的成功调用及送显，退出后核对恢复状态与哈希。
 
