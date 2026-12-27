@@ -502,7 +502,7 @@ $out = & $pythonPath -B $script prepare --mode read --sr-status --samples static
 
 普通 `--sr-status` 采样也可按同一输出代次比较 `dx12.sr.windows[].present_work` 的累计值。即使 Scene Feed 已退役，仍能核对 SDK 物理回调排除次数 `sdk_physical`、其中用新游戏调用更新基础帧间隔的次数 `sdk_base`，以及 Present DLAA 选择次数 `selected`、共享导引发布次数 `guides`、写色成功次数 `written` 和实际 Present 返回成功的次数 `accepted`。导引可能由其他消费者使用。缺少窗口、字段或可比区间时不能断言没有额外处理。
 
-同一 `--mode read --sr-status` 可在 `scene-feed.json` 每个样本的 `before/after.dx12.sr.windows[].present_work.nr_reader` 查看最近一次普通 DX12 Present NR 的有序读取决策，无需 ETW。没有到达该选择点时初值为 `null`。先看窗口代次、`fresh` 和 `same_sequence`。SDK 物理回调本身不产生该记录。`sequence` 是应用帧序号，`candidate` 与 `sr_sequence` 是候选捕获和 SR 序号，`in_window` 仅表示候选时间落在该帧区间。`sdk_frame` 单独记录本次成功的 Streamline 调用与当前交换链的 SDK 帧标记是否吻合，仍需核实私有读包、提交和最后写入。此关联不授予 SR 分辨率控制权。`reason` 对应选择器，`selected` 是返回的捕获序号，`picked` 表示通过后续筛选。`forwarded` 表示私有读包随提交取得回执，结合 `same_queue`、`game_waited` 和 `submitted_writes` 判断队列与写入条件。实际 NR 引导绑定另查 `nr_stages.Present.guides_accepted` 及其来源。
+同一 `--mode read --sr-status` 可在 `scene-feed.json` 每个样本的 `before/after.dx12.sr.windows[].present_work.nr_reader` 查看最近一次普通 DX12 Present NR 的有序读取决策，无需 ETW。没有到达该选择点时初值为 `null`。先看窗口代次、`fresh` 和 `same_sequence`。SDK 物理回调本身不产生该记录。`sequence` 是应用帧序号，`candidate` 与 `sr_sequence` 是候选捕获和 SR 序号，`in_window` 仅表示候选时间落在该帧区间。`sdk_frame` 单独记录本次成功的 Streamline 调用与当前交换链的 SDK 帧标记是否吻合，仍需核实私有读包、提交和最后写入。此关联不授予 SR 分辨率控制权。`reason` 对应选择器，`selected` 是返回的捕获序号，`picked` 表示通过后续筛选。`forwarded` 表示私有读包随提交取得回执，结合 `same_queue`、`game_waited` 和 `submitted_writes` 判断队列与写入条件。直接绘制到背缓时，`single_view_submit=true` 记录普通 NR 已选择唯一原生视图在同一 Direct 队列提交的私有读包。它与整图复制的 `ordered_scene` 分列，有已提交的竞争写入时不能成立。实际 NR 引导绑定另查 `nr_stages.Present.guides_accepted` 及其来源。
 
 ### Scene Feed 同场性能采集
 

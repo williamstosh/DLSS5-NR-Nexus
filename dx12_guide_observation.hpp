@@ -146,7 +146,11 @@ inline void TraceDx12GuideDecision(PresentStream& stream, ID3D12Resource* color,
             && capture->captured_ns <= stream.application_time_ns,
         .single_sr = event.single_sr, .reader = read != nullptr, .forwarded = event.forwarded,
         .same_queue = event.same_queue, .game_waited = event.game_waited,
-        .sdk_frame = event.sdk_frame, .ordered_scene = event.ordered_scene, .picked = nr_picked};
+        .sdk_frame = event.sdk_frame, .ordered_scene = event.ordered_scene,
+        .single_view_submit = selected && event.same_queue && !event.ordered_scene
+            && selected->dx12_ordered_sr_output == stream.application_output && !selected->native_copy_tail.sealed
+            && selected->SingleViewSameQueueScene(event.buffer, /*ordinary_nr=*/true),
+        .picked = nr_picked};
     return;
   }
   const auto* recording = capture ? capture->sr_recording.get() : nullptr;

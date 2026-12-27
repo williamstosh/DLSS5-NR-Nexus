@@ -100,9 +100,18 @@ def nr_reader(feed, output):
     if reader.get('picked') is False:
         return 'not_picked'
     if (reader.get('reason') != 'selected' or not positive(reader.get('sr_sequence'))
-            or not all(reader.get(k) is True for k in ('picked', 'in_window', 'single_sr', 'reader', 'forwarded', 'ordered_scene'))
-            or not all(positive(reader.get(k)) for k in ('candidate', 'selected', 'ordered_capture', 'writes', 'submitted_writes'))
-            or not reader['candidate'] == reader['selected'] == reader['ordered_capture'] or reader['submitted_writes'] != 1):
+            or not all(reader.get(k) is True for k in ('picked', 'in_window', 'single_sr', 'reader', 'forwarded'))
+            or not positive(reader.get('candidate')) or not positive(reader.get('selected')) or reader['candidate'] != reader['selected']):
+        return 'unverified'
+    if reader.get('single_view_submit') is True:
+        if (reader.get('same_queue') is not True or reader.get('ordered_scene') is not False
+                or any(type(reader.get(k)) is not int or reader[k] != 0 for k in ('ordered_capture', 'submitted_writes'))
+                or type(reader.get('writes')) is not int or reader['writes'] < 0):
+            return 'unverified'
+        return 'single_view_submit'
+    if (reader.get('ordered_scene') is not True
+            or not all(positive(reader.get(k)) for k in ('ordered_capture', 'writes', 'submitted_writes'))
+            or reader['selected'] != reader['ordered_capture'] or reader['submitted_writes'] != 1):
         return 'unverified'
     if reader.get('same_queue') is True:
         return 'same_queue'

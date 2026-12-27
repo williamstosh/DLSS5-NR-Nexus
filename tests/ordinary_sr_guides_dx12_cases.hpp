@@ -507,6 +507,12 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
               && (nr_motion == packet->motion.Get()) == expected && (nr_depth == packet->depth.Get()) == expected
               && plan.native_motion == expected && plan.native_depth == expected,
           "ordinary NR binds the current pair only for a sole unopposed same-queue SR submission");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto& edge = stream.present_work.nr_reader;
+    Check(edge.single_view_submit == expected && (!expected || (edge.selected == serial && edge.picked
+              && edge.forwarded && edge.same_queue && !edge.ordered_scene && !edge.submitted_writes)),
+          "distinguish private same-queue submission from a full copy");
+#endif
     if (turn == SameQueueTurn::SDK_CONFLICT) rate::ReleaseNativeViewport(sdk_viewport);
     if (turn == SameQueueTurn::OTHER_OUTPUT) rate::DestroyPresentOutput(foreign);
     if (!submitted) Check(SUCCEEDED(gpu.list->Close()), "discard the unforwarded application list");
