@@ -245,9 +245,9 @@ class ConsumptionTests(unittest.TestCase):
 
 class NativeStatusTests(unittest.TestCase):
     @staticmethod
-    def capture(rr=False, probe=None):
+    def capture(rr=False, probe=None, measure=False):
         raw = fixture()
-        raw['plan']['options'] = {'sr_status': True}
+        raw['plan']['options'] = {'measure': True} if measure else {'sr_status': True}
         raw.update(game_upscaler={'rr': rr, 'dlss_fg': True}, initial_state={'version': 'v2.4.0-dev.1'}, commands=[])
         sample = raw['samples'][0]
 
@@ -276,13 +276,24 @@ class NativeStatusTests(unittest.TestCase):
                     sample['native_view'][label] = dict(begin_qpc=start, end_qpc=start+1, id=str(start), ok=True,
                         status='observed', active=reason == 'observing', generation=int(n > 0), reason=reason,
                         events=events, consumer_calls=calls)
+            if measure:
+                sample.update(start=17, end=28)
+                sample[side + '_evidence'].update(read_qpc=tick - 2, scene_reads=2, nr_stages_available=True)
+                call('scene_feed', 'read', tick - 2)
             call('scene_feed', 'read', tick)
-            call('sr_output_marker', 'status', tick + 2)
+            if measure:
+                call('status', None, tick + 2)
+                call('sr_output_marker', 'status', tick + 4)
+                raw['commands'][-1].update(ok=False, status='rejected', reason='runtime_busy')
+            call('sr_output_marker', 'status', tick + (6 if measure else 2))
+            raw['commands'][-1]['reason'] = 'sr_status'
             feed, marker = sample[side], sample[side + '_dlss']
             if probe:
                 feed['outputs'][0]['demand']['nr'] = False
             marker.update(begin_qpc=tick + 2, end_qpc=tick + 3, settings=dict(NRDLSSSRPreset=100, NRUnifiedDLSSSR=True),
                           driver=dict(available=True, failed=False, ambiguous=False, evaluated=True, preset=13))
+            if measure:
+                marker.update(begin_qpc=tick + 4, end_qpc=tick + 7)
             marker['sr'].update(source='DLSS', api='DX12', create_preset=11, ngx_preset=-1,
                                 active=not rr, requested=dict(enabled=True, preset=100))
             feed['requested'].update(NRIndependentFG=0, NRUnifiedDLSSSR=True)
@@ -303,6 +314,20 @@ class NativeStatusTests(unittest.TestCase):
 
     def native(self, raw):
         return extract(raw, native_settings={'NRDLSSSRPreset': 100})['windows'][0]['native_call']
+
+    def test_measurement_binds_last_read_status_and_marker_retries(self):
+        raw = self.capture(measure=True)
+        self.assertEqual(self.native(raw)['process_success_delta'], 5)
+        sample, = raw['samples']
+        journal = raw['commands']
+        for item, change in ((sample['before_evidence'], dict(scene_reads=1)),
+                             (sample['before_evidence'], dict(read_qpc=9)),
+                             (sample['before']['dx12']['sr'], dict(sampled_ns=8_000_000)),
+                             (journal[6]['request'], dict(op='other')), (journal[7], dict(ok=False)),
+                             (journal[9], dict(reason='unknown')), (journal[11], dict(id='other')),
+                             (sample['before_dlss'], dict(end_qpc=16))):
+            with self.subTest(change=change), patch.dict(item, change), self.assertRaises(ValueError):
+                self.native(raw)
 
     def test_last_call_counts_and_separate_model_sources(self):
         result = self.native(self.capture())

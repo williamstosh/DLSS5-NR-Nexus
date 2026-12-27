@@ -358,17 +358,24 @@ def native_journal(raw):
     seen = set()
     previous = 0
 
-    def pair(op, action=None, detail=None):
+    measured = raw['plan']['options'].get('measure') is True
+
+    def pair(op, action=None, detail=None, *, retry_marker=False):
         nonlocal previous
         request, reply = next(records, {}), next(records, {})
         call = request['request']
         lo, hi = request['qpc'], reply['qpc']
+        busy = retry_marker and reply.get('reason') == 'runtime_busy'
         expected = 'complete' if op == 'scene_feed' else 'observed'
+        accepted = reply['ok'] is True and reply['status'] == expected
+        if retry_marker:
+            accepted = (reply['ok'] is False and reply['status'] == 'rejected') if busy else (
+                accepted and reply.get('reason') == 'sr_status')
         if (request['kind'] != 'dev_control_request' or reply['kind'] != 'dev_control_receipt'
                 or call.keys() - {'id', 'op', 'action'} or call['op'] != op or call.get('action') != action
                 or not isinstance(call['id'], str)
                 or not call['id'] or call['id'] in seen or call['id'] != reply['id']
-                or reply['ok'] is not True or reply['status'] != expected
+                or not accepted
                 or not positive(lo) or not positive(hi) or not previous <= lo <= hi):
             raise ValueError('unbound command')
         seen.add(call['id'])
@@ -380,7 +387,7 @@ def native_journal(raw):
                 raise ValueError('probe receipt mismatch')
             hi = end
         previous = hi
-        return lo, hi
+        return None if busy else (lo, hi)
 
     probe = raw['plan']['options'].get('native_view', False)
     if type(probe) is not bool or probe and raw['initial_state']['settings']['NeuralUplift'] is not False:
@@ -393,15 +400,41 @@ def native_journal(raw):
             raise ValueError('unexpected probe')
         result = None
         for side in ('before', 'after'):
-            if read_retry(sample, side):
-                pair('scene_feed', 'read')
-            lo, hi = pair('scene_feed', 'read')
+            if measured:
+                evidence = sample[side + '_evidence']
+                reads = evidence['scene_reads']
+                if (side + '_busy' in sample or not positive(reads) or reads > 3
+                        or not positive(evidence['read_qpc']) or evidence['read_qpc'] < previous
+                        or evidence['nr_stages_available'] is not isinstance(sample[side]['nr_stages'], dict)):
+                    raise ValueError('unbound measurement read')
+                previous = evidence['read_qpc']
+            else:
+                reads = 2 if read_retry(sample, side) else 1
+            for _ in range(reads):
+                lo, hi = pair('scene_feed', 'read')
             spans.append((lo, hi))
             if not busy_snapshot(sample[side]):
                 ns = sample[side]['dx12']['sr']['sampled_ns']
                 if not positive(ns) or not lo * 10**9 <= ns * raw['qpc_frequency'] <= hi * 10**9:
                     raise ValueError('invalid read clock')
-            pair('sr_output_marker', 'status', sample[side + '_dlss'])
+            marker = sample[side + '_dlss']
+            if measured:
+                pair('status')
+                begin, end = marker['begin_qpc'], marker['end_qpc']
+                if not positive(begin) or not positive(end) or previous > begin:
+                    raise ValueError('invalid measurement marker')
+                previous = begin
+                # A runtime_busy rejection permits another attempt inside this same marker interval.
+                for _ in range(3):
+                    if pair('sr_output_marker', 'status', retry_marker=True):
+                        break
+                else:
+                    raise ValueError('no successful measurement marker')
+                if previous > end:
+                    raise ValueError('late measurement marker')
+                previous = end
+            else:
+                pair('sr_output_marker', 'status', marker)
             if side == 'before' and probe:
                 pair('status')
                 previous_probe = native_probe(sample['native_view'], pair, previous_probe)
@@ -625,7 +658,9 @@ def extract(raw, *, native_settings=None):
                             and (end <= sample['start'] if n == 0 else sample['end'] <= edge['read_qpc'])
                             and sample['start'] < sample['end']):
                         raise ValueError('unbound SR observation')
-                spans.append((edge['read_qpc'], start if measured else edge['end_qpc']))
+                # A measured native read can have retries. Bind only the retained request/receipt pair.
+                spans.append(clocks[i * 2 + n] if native_settings is not None else
+                             (edge['read_qpc'], start if measured else edge['end_qpc']))
             elif len(clocks) == 2 * len(samples):
                 spans.append(clocks[i * 2 + n])
         for j, (left, right) in enumerate(zip(labels, labels[1:])):
@@ -641,7 +676,7 @@ def extract(raw, *, native_settings=None):
                 if not spans or not sample['begin_qpc'] <= lo[0] < hi[1] <= sample['end_qpc']:
                     raise ValueError('unbound Profile Slot sample')
             a, b = sample[left], sample[right]
-            if plan['options'].get('sr_status'):
+            if plan['options'].get('sr_status') or (measured and native_settings is not None):
                 busy = [side for side in (left, right) if busy_snapshot(sample[side])]
                 if busy:
                     windows.append(dict(sample=sample['name'], busy_edges=busy))

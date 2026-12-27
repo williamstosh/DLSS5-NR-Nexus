@@ -218,11 +218,9 @@ def verify_method(sample, period, base, policy, percent):
     return ('K' if preset == 11 else 'M'), size
 
 
-def timing(sample, period, trace, motion, previous):
-    start, end, hz = period['start'], period['end'], trace['qpc_frequency']
-    require(sample['complete'] is True and sample['start'] == start and sample['end'] == end
-            and previous <= start < end <= trace['end_qpc'] and period['seconds'] == (end - start) / hz,
-            'invalid interval or overlap')
+def verify_interval(sample, trace, motion, previous):
+    start, end = sample['start'], sample['end']
+    require(sample['complete'] is True and previous <= start < end <= trace['end_qpc'], 'invalid interval or overlap')
     for side in ('before', 'after'):
         evidence = sample[side + '_evidence']
         edge = sample[side + '_dlss']
@@ -237,6 +235,13 @@ def timing(sample, period, trace, motion, previous):
     for pulse in pulses:
         require(last <= pulse['begin_qpc'] <= pulse['end_qpc'] <= end, 'unbound camera input')
         last = pulse['end_qpc']
+
+
+def timing(sample, period, trace, motion, previous):
+    verify_interval(sample, trace, motion, previous)
+    start, end, hz = period['start'], period['end'], trace['qpc_frequency']
+    require(sample['start'] == start and sample['end'] == end and period['seconds'] == (end - start) / hz,
+            'invalid interval or overlap')
     clock = period['clock_check']
     require(period['display_status'] == 'observed' and not clock['issues'] and clock['basis'] in ('hardware', 'os'),
             'unreliable endpoint clock')
@@ -484,6 +489,49 @@ def acceptance_receipts(wrapper, game, result):
     return receipt, guard, original
 
 
+def verify_native_measurement(game, raw, target, probe, relevant):
+    # Raw clock and identity only. No dependency on ETL retention, decoding or a performance report.
+    trace = read(game / 'vfg-capture-receipt.json')
+    require(trace['stopped'] is True and trace['session'] == raw['trace']['session'] and trace['session']
+            and all(trace[k] == raw['identity'][k] for k in ('pid', 'created', 'hwnd', 'path'))
+            and trace['qpc_frequency'] == raw['qpc_frequency'] and trace['start_qpc'] > 0
+            and trace['etl_sha256'] == raw['trace']['sha256'] and re.fullmatch('[a-f0-9]{64}', trace['etl_sha256'])
+            and Path(trace['etl']).name == raw['trace']['file'], 'unbound measurement clock')
+    base, state = raw['baseline'], raw['initial_state']
+    inventory = read(game / 'verified-module-identities.json')
+    exe = Path(target['executable'])
+    modules = {}
+    for item in inventory['modules']:
+        path = Path(item['path'])
+        name = path.name.lower()
+        if path == exe or name in base['modules']:
+            require(item['hash_status'] == 'hashed' and re.fullmatch('[a-fA-F0-9]{64}', item['disk_sha256']),
+                    'unverified module')
+            modules.setdefault(name, []).append(item['disk_sha256'].lower())
+    require(inventory['process'] == raw['identity'] and inventory['status'] == 'enumerated'
+            and inventory['paths_truncated'] is False and modules.pop(exe.name.lower()) == [base['build']]
+            and {k: sorted(v) for k, v in modules.items()} == base['modules'] and all(k in modules for k in relevant)
+            and modules[target['required_module'].lower()] == [base['addon']] == [target['addon_sha256'].lower()],
+            'measurement module mismatch')
+    require(base['game'] == raw['game'] and base['scene'] == raw['scene'] and base['save'] == raw['save_sha256']
+            and base['witcher']['upscaler'] == raw['game_upscaler']
+            and base['witcher']['graphics_aa_mode'] == probe['graphics_aa_mode']
+            and base['witcher']['debugger_sha256'] == target['debugger_cli_sha256']
+            and base['resolution'] == state['identity']['resolution_hash']
+            and digest(base['settings']) == digest(state['settings'] | base['requested'])
+            and all(k not in state['settings'] or digest(state['settings'][k]) == digest(v)
+                    for k, v in base['requested'].items()), 'measurement baseline changed')
+    previous = trace['start_qpc']
+    for sample, motion in zip(raw['samples'], raw['plan']['samples'], strict=True):
+        verify_interval(sample, trace, motion, previous)
+        previous = sample['after_evidence']['screenshot_end']
+        for side in ('before', 'after'):
+            stats = sample[side + '_evidence']['stats']
+            require([stats['width'], stats['height']] == base['client']
+                    and sample[side]['comparison'] == base['comparison'] in ('auto', 'estimated', 'native')
+                    and digest(sample[side]['requested']) == digest(base['requested']), 'measurement controls changed')
+
+
 def witcher_capture(root, *, measurement=False):
     """Accept the parent, prepared plan, or acceptance directory. Never open paths supplied in JSON."""
     plan = root.parent if root.name.startswith('acceptance-') else root
@@ -497,7 +545,9 @@ def witcher_capture(root, *, measurement=False):
     digest = hashlib.sha256(request.read_bytes()).hexdigest()
     raw, target, owner, result = capture_receipts(game)
     options = raw['plan']['options']
-    if measurement:
+    # None allows either sealed read plan for consumption. The performance reader still requires measure.
+    measured = 'measure' in options if measurement is None else measurement
+    if measured:
         require(options.keys() == {'measure', 'sampler_sha256'} and options['measure'] is True, 'unbound measurement')
     else:
         require(options.keys() <= {'sr_status', 'sampler_sha256', 'native_view'} and options.get('sr_status') is True
@@ -558,6 +608,9 @@ def witcher_capture(root, *, measurement=False):
         relevant.extend(('sl.dlss_g.dll', 'nvngx_dlssg.dll'))
     require(all(sum(p.name.lower() == name for p in modules) == 1 for name in relevant), 'unconfirmed SDK entry')
 
+    if measured and measurement is None:
+        verify_native_measurement(game, raw, target, probe, relevant)
+
     # Some local runners additionally seal original hashes and record an independent final check.
     root = plan.parent
     if (root / 'seal.json').exists() or (root / 'verified.json').exists():
@@ -606,7 +659,7 @@ def consumption(roots):
     for index, root in enumerate(roots, 1):
         try:
             if not (root / 'test-inputs.json').exists():
-                raw, settings = witcher_capture(root)
+                raw, settings = witcher_capture(root, measurement=None)
                 report = extract(raw, native_settings=settings)
                 collect_trial(index, report)
                 continue
