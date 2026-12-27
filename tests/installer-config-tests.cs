@@ -21,6 +21,8 @@ class NnmConfigHarness {
     Check(d.Fields.Count>200,"historical field contract");
     Check(Field(d,"NRIndependentFGBackend").Choices["3"]=="NVIDIA DLSS-MFG"&&Field(d,"NRDLSSMFGModel").Choices.Count==0,
         "2.3 retains historical output label and numeric model editor");
+    Check(Field(d,"NRFrameGenerationInput").Group=="Frame generation"&&Field(d,"NRPass2Preset").Choices.Count==0
+        &&Field(d,"NRAutoFgFallback").Choices.Count==0,"2.3 keeps numeric editors and original FG group");
     Check(Field(d,"NRIntensity").Value=="0.75","read live native value");
     Check(Field(d,"NRFullscreenMode").Availability=="NotApplicable","native no source-only fullscreen");
     Check(!d.Fields.Any(x=>x.Key=="NRSceneMotionPolicy"),"historical no unreleased scene policy");
@@ -239,6 +241,18 @@ class NnmConfigHarness {
             &&!outputMethod.Explicit&&!streamModel.Explicit,"draft separates Auto input, Streamline output and implicit XeSS-FG");
         Check(streamModel.Choices["0"]=="DLSS-G"&&streamModel.Choices["2"]=="NVIDIA VFG"
             &&streamModel.Choices["3"]=="Frayxel-FG","algorithm IDs are independent of display order");
+        Check(Field(draft,input).Group=="FG input (advanced)"&&Field(draft,"NRIndependentFG").Group=="Frame generation"
+            &&Field(draft,"NRAutoFgFallback").Choices["0"]=="Off"&&Field(draft,"NRAutoFgFallback").Kind=="integer",
+            "advanced entry override is separate from FG output and NR fallback");
+        Check(Field(draft,"NRPreset").Choices["0"]=="Auto"&&!Field(draft,"NRPreset").Choices.ContainsKey("3")
+            &&Field(draft,"NRAmdAnalysisSize").Choices["3"]=="Fixed width"&&Field(draft,"NRNvofAnalysisSize").Choices["4"]=="Fixed width"
+            &&Field(draft,"NRDepthMode").Choices["2"]=="Force inverted depth","main model, provider sizing and depth domains");
+        for(int pass=2;pass<=4;pass++){
+            var prefix="NRPass"+pass;
+            Check(Field(draft,prefix+"Preset").Stage==pass&&Field(draft,prefix+"Preset").Choices["0"]=="Inherit Main Model"
+                &&Field(draft,prefix+"ResolutionMode").Choices["2"]=="Fixed scale"&&Field(draft,prefix+"ResolutionScale").Choices.Count==0,
+                "pass identity, inheritance and free scale "+pass);
+        }
         const string strategyKey="NRAdaptiveResourceStrategy";
         var strategyIni=Path.Combine(root,"strategy-v4.ini");
         File.WriteAllText(strategyIni,"[RenoDX.DLSS5]\nNRAdaptiveResourceStrategy=2\n");
@@ -293,6 +307,9 @@ class NnmConfigHarness {
             svc.ExportPreset(svc.Open(exe,version,rateIni),file,"full");
             return NnmConfigService.Obj(NnmConfigService.Obj(json.DeserializeObject(File.ReadAllText(file)))["settings"]);
         };
+        var storedPass=rateBackup("NRPreset=3\nNRPasses=1\nNRAdaptiveEnabled=1\nNRPass3ResolutionMode=2\nNRPass3ResolutionScale=0.613\nNRFrameGenerationInput=0\nNRAutoFgFallback=1\n");
+        Check((int)storedPass["NRPreset"]==3&&(int)storedPass["NRPass3ResolutionMode"]==2&&Convert.ToDouble(storedPass["NRPass3ResolutionScale"])==0.613
+            &&(int)storedPass[input]==0&&(int)storedPass["NRAutoFgFallback"]==1,"Full keeps legacy model, inactive pass scale under adaptive resolution and explicit FG values");
         var implicitRate=rateBackup("");
         Check(!new[]{"NRIndependentFG",input,"NRIndependentFGBackend","NRDLSSMFGModel","NRStreamlineLimiter","NRStreamlineLimitFps",
             "NRDLSSMFGMultiplier","NRDLSSMFGDynamic","NRDLSSMFGDynamicTarget","NRDLSSMFGDynamicMaximum"}.Any(implicitRate.ContainsKey),"Full leaves implicit route and MFG rate absent");

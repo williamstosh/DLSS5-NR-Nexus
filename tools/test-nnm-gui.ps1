@@ -7,7 +7,7 @@ For Preview only, select the exact v5 contract embedded in this Manager.
 Use a fresh offline sandbox with no pending settings or local catalog.
 Register both verified PowerShell and ReShade inputs with Add-TestReadOnlyInputLink
 under OfflineAssets and keep the fixture active until the Manager exits.
-The probe checks six Slots, expands eight settings groups and records their
+The probe checks six Slots, expands ten settings groups and records their
 screenshots, UI Automation fields and selections in the run's result.json.
 The planning catalog is removed on exit. No game installation is performed.
 .EXAMPLE
@@ -126,11 +126,13 @@ function Save-PipelinePreview($dialog){
     $expected=[ordered]@{
         'Quality'=@('NRUnifiedDLSSSR','NRDLSSSRMode','NRDLSSSRPreset')
         'Scene data'=@('NRSceneFeed')
-        'Frame generation'=@('NRIndependentFG','NRFrameGenerationInput','NRIndependentFGBackend','NRDLSSMFGModel')
-        'Motion estimation'=@('NRMotionEstimator')
-        'Model'=@('NRIntensity','NRPreset')
-        'Hook'=@('NRHookPoint')
-        'Resolution'=@('NRResolutionScale')
+        'Frame generation'=@('NRIndependentFG','NRIndependentFGBackend','NRDLSSMFGModel')
+        'FG input (advanced)'=@('NRFrameGenerationInput')
+        'Motion estimation'=@('NRMotionEstimator','NRAmdAnalysisSize')
+        'Depth and motion · Advanced'=@('NRDepthMode','NRMVecScaleX','NRMVecScaleY')
+        'Model'=@('NRIntensity','NRPreset','NRPass2Preset')
+        'Hook'=@('NRHookPoint','NRAutoFgFallback','NRPass2Stage','NRPass3Stage','NRPass4Stage')
+        'Resolution'=@('NRResolutionScale','NRPass2ResolutionMode','NRPass2ResolutionScale')
         'General'=@('NeuralUplift')
     }
     $tree=Get-Content -LiteralPath (Join-Path $run 'config-preview.json') -Raw | ConvertFrom-Json
@@ -149,6 +151,16 @@ function Save-PipelinePreview($dialog){
     foreach($name in $expected.Keys){
         if((OtherGame) -or !(Element) -or $dialog.Current.ProcessId -ne $p.Id){throw 'Unsafe preview context'}
         $group=ExpandGroup $dialog $name
+        if($name -eq 'Frame generation' -and (Find $group 'NRFrameGenerationInput')){throw 'FG entry duplicated in the main group'}
+        if($name -eq 'Motion estimation' -and (!(FindName $group 'AMD FidelityFX') -or !(FindName $group 'NVIDIA Optical Flow'))){
+            throw 'Missing motion provider headings'
+        }
+        if($name -in 'Model','Hook','Resolution'){
+            $label=@{Model='NR model';Hook='Hook stage';Resolution='Resolution scale'}[$name]
+            foreach($pass in 2..4){
+                if(!(FindName $group "Pass $pass · $label")){throw "Missing Pass $pass label in $name"}
+            }
+        }
         $ids=$expected[$name]
         $first=Find $group $ids[0]
         if(!$first){throw "Missing preview field: $($ids[0])"}
@@ -178,7 +190,7 @@ function Save-PipelinePreview($dialog){
         $group.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Collapse()
     }
     $draftFg=@{NRFrameGenerationInput='Auto';NRIndependentFGBackend='NVIDIA Streamline';NRDLSSMFGModel='XeSS-FG'}
-    foreach($item in $record.groups['Frame generation']){
+    foreach($item in (@($record.groups['Frame generation'])+@($record.groups['FG input (advanced)']))){
         if($draftFg.ContainsKey($item.id) -and $item.value -cne $draftFg[$item.id]){
             throw "Unexpected new-draft value for $($item.id): $($item.value)"
         }

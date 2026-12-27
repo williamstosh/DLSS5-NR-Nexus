@@ -263,6 +263,19 @@ def export(ref,version):
             raise ValueError("Incomplete Streamline algorithm labels")
         choices["NRIndependentFGBackend"]["3"]="NVIDIA Streamline"
         choices["NRDLSSMFGModel"]=dict(enumerate(names))
+        fields["NRFrameGenerationInput"]["group"]="FG input (advanced)"
+        choices["NRAutoFgFallback"]={0:"Off",1:"On"}
+        choices["NRPreset"]["0"]="Auto"
+        for index in range(2,5):
+            choices[f"NRPass{index}Preset"]={0:"Inherit Main Model",1:"Model A",2:"Model B"}
+            choices[f"NRPass{index}ResolutionMode"]=dict(enumerate(["Inherit base resolution","Follow input","Fixed scale"]))
+        choices["NRAdaptiveResourceStrategy"]=dict(enumerate(["Use preparation mode","Keep compatible model","Reuse upper capacity","Upper capacity on demand"]))
+        choices["NRDepthMode"]=dict(enumerate(["Use game NGX flag","Force normal depth","Force inverted depth"]))
+        choices["NRAmdAnalysisDetail"]={0:"Standard analysis",1:"Fine analysis"}
+        # AMD and NVOF assign opposite IDs to fixed width and source scale.
+        choices["NRAmdAnalysisSize"]=dict(enumerate(["Use preset","Half source","Original source","Fixed width","Custom source scale"]))
+        choices["NRNvofAnalysisSize"]=dict(enumerate(["Compatible (960 pixels)","Half source","Original source","Custom source scale","Fixed width"]))
+        choices["NRNvofOutputGrid"]={4:"4 × 4",2:"2 × 2",1:"1 × 1"}
         for key in re.findall(r'"(\w+)"',pipeline[1]):
             fields[key]["slotManaged"]=True
         metadata=re.search(r'\bSLOT_METADATA_KEYS\s*\[\]\s*=\s*\{([^}]+)\}',template)

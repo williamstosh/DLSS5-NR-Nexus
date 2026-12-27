@@ -184,10 +184,15 @@ namespace NexusSetup
             Func<NnmConfigField,bool> separateSizeField=f=>f.Key=="NRDLSSSRQuality"||f.Key=="NRDLSSSRGlobalRatio"||
                 f.Key=="NRDLSSSRUnifiedRatio"||f.Key.StartsWith("NRDLSSSRRatio",StringComparison.Ordinal);
             foreach(var group in doc.Fields.Where(f=>f.Scope!="internal"&&(!doc.SingleProfiles||!separateSizeField(f))).GroupBy(f=>f.Group??T("Advanced"))){
-                var children=Stack();var expander=new Expander{Header=T(group.Key),Content=children,Foreground=Text,Margin=new Thickness(0,5,0,5)};
+                var header=T(group.Key);
+                if(doc.SingleProfiles&&group.Key=="Depth and motion")header+=" · "+T("Advanced");
+                var children=Stack();var expander=new Expander{Header=header,Content=children,Foreground=Text,Margin=new Thickness(0,5,0,5)};
                 bool built=false;expander.Expanded+=(s,e)=>{
                     if(built)return;built=true;
-                    foreach(var f in group){
+                    IEnumerable<NnmConfigField> rows=group;
+                    if(doc.SingleProfiles)rows=group.OrderBy(f=>f.Stage>0?f.Stage:
+                        f.Key=="NRHookPoint"||f.Key=="NRAutoFgFallback"||f.Key=="NRFollowInputRes"||f.Key=="NRResolutionScale"?1:5);
+                    foreach(var f in rows){
                         if(doc.SingleProfiles&&f.Key=="NRDLSSSRMode"){
                             children.Children.Add(RenderSizeEditor(doc,f,changes,editors,update));
                             continue;
@@ -195,7 +200,14 @@ namespace NexusSetup
                         var field=f;var row=new Grid{Margin=new Thickness(5,3,5,3)};
                         row.ColumnDefinitions.Add(new ColumnDefinition());row.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(230)});
                         var caption=T(f.Label??f.Key);
-                        if(doc.SingleProfiles&&f.Key=="NRDLSSMFGModel")caption+=" (Streamline)";
+                        if(doc.SingleProfiles){
+                            if(f.Stage>0)caption=T("Pass %u").Replace("%u",f.Stage.ToString())+" · "+caption;
+                            if(f.Key=="NRDLSSMFGModel")caption+=" (Streamline)";
+                            if(f.Key=="NRAutoFgFallback")caption+=" (DX12 NR → Present)";
+                            if(f.Key=="NRSceneFeed")caption+=" · "+T("Depth and motion");
+                            if(f.Key=="NRAmdFlowRefinement"||f.Key=="NRNvofPreset")
+                                children.Children.Add(Label(T(f.Key=="NRNvofPreset"?"NVIDIA Optical Flow":"AMD FidelityFX"),14,Muted));
+                        }
                         var label=Label(caption,14);label.ToolTip=f.Owner+" · "+f.Key+" · "+f.Availability;Col(row,label,0);
                         string v=changes.ContainsKey(f.Key)?changes[f.Key]:f.Value??"";
                         bool enabled=f.Availability=="Available";
@@ -205,10 +217,19 @@ namespace NexusSetup
                             check.Checked+=(o,a)=>{if(!initializing)update(field,NnmConfigService.FgSwitch(doc,field)&&field.Value=="2"?"2":"1");};check.Unchecked+=(o,a)=>{if(!initializing)update(field,"0");};
                             editors[f.Key]=str=>{initializing=true;check.IsChecked=NnmConfigService.SwitchOn(doc,field,str);initializing=false;};Col(row,check,1);
                         }else if(f.Choices!=null&&f.Choices.Count>0){
-                            var combo=new ComboBox{ItemsSource=f.Choices.Select(x=>new ConfigChoice(x.Key,T(x.Value))).ToList(),DisplayMemberPath="Value",SelectedValuePath="Key",SelectedValue=v,IsEnabled=enabled,Margin=new Thickness(2),MinHeight=30};
+                            var items=f.Choices.Select(x=>new ConfigChoice(x.Key,T(x.Value))).ToList();
+                            var combo=new ComboBox{ItemsSource=items,DisplayMemberPath="Value",SelectedValuePath="Key",IsEnabled=enabled,Margin=new Thickness(2),MinHeight=30};
                             StyleConfigCombo(combo);AutomationName(combo,f.Key);bool initializing=false;
+                            editors[f.Key]=str=>{
+                                initializing=true;
+                                // Only a stored or imported main-model request can introduce legacy value 3.
+                                if(doc.SingleProfiles&&field.Key=="NRPreset")
+                                    combo.ItemsSource=str=="3"?items.Concat(new[]{new ConfigChoice("3",T("Saved: %s").Replace("%s","3"))}).ToList():items;
+                                combo.SelectedValue=str;initializing=false;
+                            };
+                            editors[f.Key](v);
                             combo.SelectionChanged+=(o,a)=>{if(!initializing&&combo.SelectedValue!=null)update(field,Convert.ToString(combo.SelectedValue));};
-                            editors[f.Key]=str=>{initializing=true;combo.SelectedValue=str;initializing=false;};Col(row,combo,1);
+                            Col(row,combo,1);
                         }else{
                             var input=new TextBox{Text=v,IsReadOnly=!enabled,Margin=new Thickness(2),MinHeight=28,Background=Surface,Foreground=Text,CaretBrush=Text,BorderBrush=BorderBrushColor,Padding=new Thickness(6,3,6,3),ToolTip=f.Minimum.HasValue?f.Minimum+" – "+f.Maximum:f.Availability};
                             AutomationName(input,f.Key);bool initializing=false;
