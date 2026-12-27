@@ -16,14 +16,15 @@ param(
     [string]$OfficialSetupPath,
     [string]$OfficialInputDirectory,
     [string[]]$GameArguments=@(),
-    [int]$TestFailAfter = 0
+    [int]$TestFailAfter = 0,
+    [int]$TestInterruptAfter = 0
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'GameFiles.ps1')
 . (Join-Path $PSScriptRoot 'Layer.ps1')
 . (Join-Path $PSScriptRoot 'FindLayer.ps1')
-if ($TestFailAfter -and -not $TestStoreRoot) { throw 'Failure injection requires an isolated test store.' }
+if (($TestFailAfter -or $TestInterruptAfter) -and -not $TestStoreRoot) { throw 'Failure injection requires an isolated test store.' }
 $packageRoot = if ($PackageRoot) { Get-NexusFullPath $PackageRoot } else { Split-Path -Parent $PSScriptRoot }
 $request = $Action
 $structured = $Json -or $request -in 'Plan','Apply','List','HostPlan','Status','Recover','LaunchNativeVulkan'
@@ -120,7 +121,7 @@ function Get-NnmNativeStatus($State,[string]$Exe,[string]$JournalPath) {
     if($rows.Count -gt 1){return [pscustomobject]@{status='Conflict';exe=$Exe;reason='Multiple native installation routes.'}}
     if(!$rows.Count){
         $dir=[IO.Path]::GetDirectoryName($Exe)
-        return [pscustomobject]@{status=if($pending){'Pending'}elseif(Test-Path -LiteralPath (Join-Path $dir 'renodx-dlss5.addon64')){'External'}else{'NotInstalled'};exe=$Exe;pending=$pending}
+        return [pscustomobject]@{status=if($pending){'Pending'}elseif(Test-Path -LiteralPath (Join-Path $dir 'renodx-dlss5.addon64')){'External'}else{'NotInstalled'};exe=$Exe;pending=$pending;mode=if($pending){Get-NexusLedgerMode $j}}
     }
     $game=$rows[0]
     $intact=$true
@@ -189,7 +190,7 @@ if($ManagedNative){
     $marker=Get-BridgeRhiMarker $gameDirNative $false
     if($marker){$nnmOwnership.method=$marker}
     if($nnmOwnership.method){return [pscustomobject]@{status='RhiManaged';exe=$exe;reason=("RHI owns the installation: "+$nnmOwnership.method)}}
-    if($request -eq 'Status'){return Get-NnmNativeStatus $state $exe $journalPath}
+    if($request -eq 'Status'){$nativeStatus=Get-NnmNativeStatus $state $exe $journalPath; $nativeStatus|Add-Member -NotePropertyName targetToken -NotePropertyValue (Get-NexusPlanToken ([ordered]@{exeHash=(Get-NexusHash $exe);ledger=$initialLedgerHash;journal=$initialJournalHash;ownership=$nnmOwnership.records}));return $nativeStatus}
     if($request -eq 'HostPlan'){
         $prior=@($state.games|Where-Object{$_.exe-ieq $exe -and (Get-NexusLedgerMode $_)-eq $Mode})
         $hostPlan=Get-NnmNativeHost $exe $Mode $prior
@@ -445,6 +446,7 @@ try {
             finally { if($hostStage){[IO.File]::Delete($hostStage)} }
             $mutations++
             if ($TestFailAfter -gt 0 -and $mutations -eq $TestFailAfter) { throw 'Injected test failure.' }
+            if ($TestInterruptAfter -gt 0 -and $mutations -eq $TestInterruptAfter) { [Environment]::Exit(73) }
         }
         if ($Action -eq 'Install') {
             foreach ($item in $plan.items) {

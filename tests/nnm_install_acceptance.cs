@@ -1,0 +1,79 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Collections.Generic;
+using System.Threading;
+using System.Diagnostics;
+namespace NexusSetup {
+    class InstallAcceptance {
+        static int tests;
+        static void Check(bool condition,string name) {
+            if(!condition)throw new Exception("FAILED "+name);
+            tests++;Console.WriteLine("PASS "+name);
+        }
+        static Dictionary<string,string> Snapshot(string dir) {
+            return Directory.GetFiles(dir,"*",SearchOption.AllDirectories).ToDictionary(p=>p,p=>NnmAssets.Hash(p));
+        }
+        static bool Equal(Dictionary<string,string> a,Dictionary<string,string> b) {
+            return a.Count==b.Count&&a.All(x=>b.ContainsKey(x.Key)&&b[x.Key]==x.Value);
+        }
+        static void Test(NnmInstallService manager,string exe,bool native) {
+            string dir=Path.GetDirectoryName(exe);var before=Snapshot(dir);
+            var status=manager.Status(exe);Check(status.Success&&status.Status=="NotInstalled","clean status");
+            var plan=manager.Plan(exe,"2.3.0");Check(plan.State=="NotInstalled"&&plan.Native==native,"correct route");
+            Check(Equal(before,Snapshot(dir)),"preview zero game changes");
+            var stop=new CancellationTokenSource();stop.Cancel();
+            var cancelled=manager.Execute(plan,"Install",null,stop.Token);
+            Check(!cancelled.Success&&Equal(before,Snapshot(dir)),"cancel zero game changes");
+            var r=manager.Execute(plan,"Install");
+            Check(r.Success&&r.Status=="Installed","actual installation "+r.Reason);
+            Check(File.Exists(Path.Combine(dir,native?"renodx-dlss5.addon64":"renodx-dlss5-bridge.addon32")),"correct addon");
+            Check(native?!Directory.Exists(Path.Combine(dir,"NR-Nexus-Carrier")):File.Exists(Path.Combine(dir,"ddraw.dll")),"correct direct or converter route");
+            var installed=Snapshot(dir);var again=manager.Plan(exe,"2.3.0");
+            Check(again.State=="Installed"&&again.Raw.Str("installedVersion")=="2.3.0"&&again.Raw.Str("installedAddonSha256").Length==64,"actual owned version metadata");
+            var noop=manager.Execute(again,"Update");
+            Check(noop.Success&&Equal(installed,Snapshot(dir)),"same-version update zero game changes");
+            var remove=manager.Execute(again,"Uninstall");
+            Check(remove.Success&&remove.Status=="NotInstalled","actual uninstall "+remove.Reason);
+            Check(Equal(before,Snapshot(dir)),"byte-identical baseline restored");
+        }
+        static string Run(string shell,string script,string[] args,string temp,int expected) {
+            var command=new[]{"-NoLogo","-NoProfile","-NonInteractive","-File",script}.Concat(args).Concat(new[]{"-Json"});
+            var start=new ProcessStartInfo(shell,String.Join(" ",command.Select(GameManager.Quote))) {UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
+            foreach(string name in new[]{"TEMP","TMP","TMPDIR"})start.EnvironmentVariables[name]=temp;
+            using(var p=Process.Start(start)){
+                var stdout=p.StandardOutput.ReadToEndAsync();var stderr=p.StandardError.ReadToEndAsync();p.WaitForExit();
+                if(p.ExitCode!=expected)throw new Exception("Unexpected engine exit "+p.ExitCode+": "+stderr.Result+" "+stdout.Result);
+                return stdout.Result;
+            }
+        }
+        static void RecoverNative(NnmInstallService manager,string[] args) {
+            string exe=Path.Combine(args[1],"native","game.exe"),dir=Path.GetDirectoryName(exe);
+            var before=Snapshot(dir);var assets=new NnmAssets(args[0],args[3],true);
+            string shell=assets.PrivateShell(null,CancellationToken.None);
+            var release=assets.Release("2.3.0",CancellationToken.None);
+            string package=assets.PreparePackage(release,false,args[2],null,CancellationToken.None);
+            string setup=assets.Acquire(NnmAssets.Official,null,CancellationToken.None);
+            string script=Path.Combine(args[2],"Vulkan","Manage.ps1");
+            string temp=Path.Combine(args[0],"temp");
+            var baseArgs=new[]{"-Action","Plan","-Operation","Install","-ManagedNative","-Mode","DX","-GameExe",exe,"-PackageRoot",package,"-OfficialSetupPath",setup,"-TestStoreRoot",args[1]};
+            var preview=NnmAssets.Json().DeserializeObject(Run(shell,script,baseArgs,temp,0)) as IDictionary<string,object>;
+            Check(preview.Str("status")=="Ready"&&preview.Str("token").Length==64,"native actual transaction preview");
+            baseArgs[1]="Apply";
+            Run(shell,script,baseArgs.Concat(new[]{"-ExpectedPlan",preview.Str("token"),"-Yes","-TestInterruptAfter","2"}).ToArray(),temp,73);
+            Check(!Equal(before,Snapshot(dir)),"real interrupted deployment changed files");
+            var pending=manager.Plan(exe,"2.3.0");
+            Check(pending.State=="Pending","manager identifies actual pending journal");
+            var recovered=manager.Execute(pending,"Recover");
+            Check(recovered.Success&&recovered.Status=="NotInstalled"&&Equal(before,Snapshot(dir)),"manager recovers all preimage");
+        }
+        static int Main(string[] args) {
+            try {
+                var manager=new NnmInstallService(args[0],args[1],args[2],args[4]=="1",args[3]);
+                Test(manager,Path.Combine(args[1],"native","game.exe"),true);
+                Test(manager,Path.Combine(args[1],"bridge","game.exe"),false);
+                if(args[4]=="1")RecoverNative(manager,args);Console.WriteLine("PASSED "+tests);return 0;
+            }catch(Exception e){Console.Error.WriteLine(e);return 1;}
+        }
+    }
+}

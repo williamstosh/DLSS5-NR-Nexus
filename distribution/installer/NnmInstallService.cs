@@ -88,7 +88,7 @@ namespace NexusSetup {
  else if(bs=="External"||ns=="External"){p.State="External";p.Reason="Existing unmanaged Nexus files.";}}
  if(p.Native&&!new[]{"RhiManaged","Conflict","Unsupported","External","Pending"}.Contains(p.State)){var host=Run(true,NativeArgs("HostPlan",exe,p.Route=="NativeVulkan"?"Vulkan":"DX",null),progress,ct);p.Raw["hostPlan"]=host;if(host.Str("status")!="Ready"){p.State="Conflict";p.Reason=host.Str("reason");}p.Startup=Or(host.Str("startup"),p.Startup);p.NeedsHost=Same(host.Obj("host").Str("action"),"Install");}
  var c=g.Obj("asset");if(g.Str("action")=="install"&&c!=null)p.Converter=new NnmAsset(c.Str("name"),c.Str("version"),c.Str("url"),c.Str("sha256"),Long(c.Str("bytes")));
- p.Raw["installedVersion"]=p.InstalledVersion; p.Confirmation=NnmAssets.HashText(String.Join("|",new[]{b.Str("targetToken"),p.Raw.Obj("hostPlan").Str("targetToken"),p.State,p.Route,p.InstalledVersion,p.EffectiveApi}));return p;
+ p.Raw["installedVersion"]=p.InstalledVersion; p.Confirmation=NnmAssets.HashText(String.Join("|",new[]{b.Str("targetToken"),n.Str("targetToken"),p.Raw.Obj("hostPlan").Str("targetToken"),p.State,p.Route,p.InstalledVersion,p.EffectiveApi}));return p;
  }
  internal NnmInstallResult Status(string exe,Action<NnmInstallProgress> progress=null,CancellationToken cancellation=default(CancellationToken)){
  try{var p=Inspect(exe,"Auto",null,progress,cancellation);return Result(p,true,p.State,p.Reason,p.Raw);}catch(Exception e){return Result(null,false,"Error",e.Message,null);}}
