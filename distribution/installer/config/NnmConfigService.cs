@@ -304,6 +304,10 @@ namespace NexusSetup
                 for(int i=0;i<SlotIds.Length;i++)slots[SlotIds[i]]=new Dictionary<string,object>{{"name",""},{"populated",i<3},{"template_version",Get(d.Contract,"templateVersion")},{"snapshot",new Dictionary<string,object>()},{"overrides",new Dictionary<string,object>()}};
                 profile=new Dictionary<string,object>{{"format","nr-nexus-profiles"},{"schema_version",1},{"revision",0},{"owner",d.ProfileOwner},{"selected",""},{"last_applied",new Dictionary<string,object>()},{"slots",slots}};
             }
+            if(ArchivesGuides(d))foreach(var fields in ProfileFields(profile)){
+                object value;
+                if(fields!=null&&fields.TryGetValue(GuideKey,out value))ValidateArchivedGuide(value);
+            }
             var slot=Obj(Get(Obj(Get(profile,"slots")),id));
             if(slot==null||((customId==null||renameOnly)&&!Object.Equals(Get(slot,"populated"),true)))throw new InvalidOperationException("The requested slot is no longer available.");
             var snapshot=new Dictionary<string,object>();
@@ -321,7 +325,18 @@ namespace NexusSetup
                 if(!renameOnly&&Str(Get(profile,"selected"))==id)profile["selected"]="";
             }
             profile["revision"]=checked(Convert.ToInt64(Get(profile,"revision"),Inv)+1);
-            if(!renameOnly){slot["snapshot"]=new Dictionary<string,object>(snapshot);slot["template_version"]=Get(d.Contract,"templateVersion");slot["populated"]=true;}
+            if(!renameOnly){
+                // Keep the Slot's own metadata separate from last_applied and the game INI.
+                var stored=new Dictionary<string,object>(snapshot);
+                if(ArchivesGuides(d)){
+                    var prior=Obj(Get(slot,"snapshot"));
+                    var overrides=Obj(Get(slot,"overrides"));
+                    object archived;
+                    if((id.StartsWith("official_",StringComparison.Ordinal)&&overrides!=null&&overrides.TryGetValue(GuideKey,out archived))
+                       ||(prior!=null&&prior.TryGetValue(GuideKey,out archived)))stored[GuideKey]=archived;
+                }
+                slot["snapshot"]=stored;slot["template_version"]=Get(d.Contract,"templateVersion");slot["populated"]=true;
+            }
             // Keep the digest-bound resource-strategy extension exactly as the runtime does.
             var strategies=new List<object>();bool any=false;
             foreach(var f in ProfileFields(profile)){object value=null;if(f!=null&&f.TryGetValue("NRAdaptiveResourceStrategy",out value)){f.Remove("NRAdaptiveResourceStrategy");any=true;}strategies.Add(value);}
@@ -365,6 +380,7 @@ namespace NexusSetup
             }
             else if(values!=null){foreach(var pair in values){var f=d.Fields.FirstOrDefault(x=>x.Key==pair.Key&&x.Availability=="Available");if(f!=null)result[f.Key]=ValueString(pair.Value,f.Kind);}}
             else throw new InvalidOperationException("Unsupported preset in this version.");
+            if(ArchivesGuides(d))result.Remove(GuideKey);
             d.RequestedPreset=id;
             return result;
         }
@@ -557,6 +573,8 @@ namespace NexusSetup
                 var quality=d.Fields.Where(f=>f.Scope=="quality"||f.Scope=="multipass"||f.Key=="NRPresentGuides"&&preset!=null&&preset.ContainsKey(f.Key)).ToDictionary(f=>f.Key);
                 var edited=new Dictionary<string,string>();var conflicts=new List<NnmConfigConflict>();
                 if(changes!=null)foreach(var pair in changes){
+                    // The shared edit buffer also contains pending game imports.
+                    if(pair.Key==GuideKey&&ArchivesGuides(d))continue;
                     NnmConfigField field;if(!quality.TryGetValue(pair.Key,out field))throw new InvalidDataException("Not an NR quality setting: "+pair.Key);
                     var value=Validate(field,pair.Value);var actual=current.Read(RuntimeSection,pair.Key);string baseline;d.Baseline.TryGetValue(pair.Key,out baseline);
                     if(!preferEdits&&!Equal(baseline,actual)&&!Equal(actual,value))conflicts.Add(new NnmConfigConflict{Key=pair.Key,Baseline=baseline,Current=actual,Proposed=value});
@@ -611,8 +629,15 @@ namespace NexusSetup
                 if(before==null)File.Move(tmp,path);else File.Replace(tmp,path,null,true);
             }finally{if(File.Exists(tmp))File.Delete(tmp);}
         }
+        const string GuideKey="NRPresentGuides";
+        static void ValidateArchivedGuide(object value){
+            if(!(value is int)||(int)value<0||(int)value>2)throw new InvalidDataException("Invalid legacy value: "+GuideKey);
+        }
+        static bool ArchivedGuide(NnmConfigField f){return f.Key==GuideKey&&f.Scope=="internal";}
+        static bool ArchivesGuides(NnmConfigDocument d){return d.Fields.Any(ArchivedGuide);}
         static bool Scope(NnmConfigField f,string scope,int passes)
         {
+            if(ArchivedGuide(f))return scope=="full";
             return f.Scope!="internal"&&(scope=="full"||f.Scope=="quality"||scope=="quality-multipass"&&f.Scope=="multipass"&&f.Stage<=passes);
         }
         public Dictionary<string,string> ImportPreset(NnmConfigDocument d,string path)
@@ -623,11 +648,25 @@ namespace NexusSetup
             if(Str(Get(root,"format"))!="nr-nexus-preset"||Str(Get(root,"schema_version"))!="1"||!(new[]{"quality","quality-multipass","full"}.Contains(scope)))throw new InvalidDataException("Unsupported preset format, schema or scope.");
             var settings=Obj(Get(root,"settings"));if(settings==null||settings.Count>512)throw new InvalidDataException("Invalid preset settings.");
             var changes=new Dictionary<string,string>();d.ImportedUnknown.Clear();
-            int passes=4;object pass;if(settings.TryGetValue("NRPasses",out pass))Int32.TryParse(Str(pass),out passes);
+            bool archived=ArchivesGuides(d);
+            int passes=4;object pass;
+            if(settings.TryGetValue("NRPasses",out pass))Int32.TryParse(Str(pass),out passes);
+            else if(archived&&scope=="quality-multipass"){
+                var current=d.Fields.First(f=>f.Key=="NRPasses");
+                passes=Int32.Parse(Validate(current,current.Value),Inv);
+            }
             foreach(var pair in settings){
+                if(archived&&pair.Key=="NRTemporalGuideEstimation")continue;
                 var f=d.Fields.FirstOrDefault(x=>x.Key==pair.Key);
-                if(f==null||f.Availability!="Available"){d.ImportedUnknown[pair.Key]=pair.Value;continue;}
-                if(!Scope(f,scope,passes))continue;
+                if(f==null||f.Availability!="Available"){
+                    if(!archived||pair.Key!=GuideKey)d.ImportedUnknown[pair.Key]=pair.Value;
+                    continue;
+                }
+                if(ArchivedGuide(f)){
+                    // Old Quality files can carry this integer too. It is never
+                    // applied as a live source preference or a per-pass option.
+                    ValidateArchivedGuide(pair.Value);
+                }else if(!Scope(f,scope,passes))continue;
                 if(f.Kind=="boolean"&&!(pair.Value is bool))throw new InvalidDataException("Expected boolean preset field: "+pair.Key);
                 if((f.Kind=="number"||f.Kind=="integer")&&(pair.Value is string||pair.Value is bool||pair.Value==null))throw new InvalidDataException("Expected numeric preset field: "+pair.Key);
                 changes[pair.Key]=Validate(f,ValueString(pair.Value,f.Kind));

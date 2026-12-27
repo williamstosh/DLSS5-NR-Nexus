@@ -93,6 +93,55 @@ class NnmConfigHarness {
     Check(renamed.Presets.Any(x=>x.Id=="custom_slot_1"&&x.Label=="My renamed quality")&&renamed.Presets.Any(x=>x.Id=="custom_slot_2"&&x.Available),"independent slot names and snapshots");
     Check(svc.SaveCustomSlot(svc.Open(exe,"2.3.0",ini,null,null,true),"custom_slot_3","Running").Status=="Pending","running slot edit requires close");
     Check(svc.SaveCustomSlot(svc.Open(exe,"2.3.0",ini),"official_max","Invalid").Status=="Error","official slot cannot be replaced");
+    const string guide="NRPresentGuides";
+    Check(Field(renamed,guide).Choices["1"]=="Required"&&quality.ContainsKey(guide),"2.3 retains its active guide policy");
+    // Exercise the newer field contract without making a synthetic installable version.
+    var archiveIni=Path.Combine(root,"archive.ini");
+    File.WriteAllText(archiveIni,"[RenoDX.DLSS5]\nNRPasses=2\n");
+    svc=new NnmConfigService(Path.Combine(root,"archive-state"),Path.Combine(root,"archive-profiles"));
+    var modern=svc.Open(exe,"2.3.0",archiveIni);
+    var meta=Field(modern,guide);meta.Scope="internal";meta.Default=null;meta.Value=null;meta.Choices.Clear();
+    var recipes=NnmConfigService.Obj(modern.Contract["presets"]);
+    foreach(var recipe in recipes.Values)NnmConfigService.Obj(recipe).Remove(guide);
+    Check(!svc.ResetValues(modern,"full").ContainsKey(guide),"full reset leaves archived metadata alone");
+    svc.ExportPreset(modern,outFile,"full");
+    Check(!File.ReadAllText(outFile).Contains(guide),"missing guide is not exported as zero");
+    foreach(var scope in new[]{"quality","quality-multipass","full"})foreach(int n in new[]{0,1,2}){
+        var fields=new Dictionary<string,object>{{guide,n},{"NRPass4Stage",1},{"NRTemporalGuideEstimation",true}};
+        var sample=new Dictionary<string,object>{{"format","nr-nexus-preset"},{"schema_version",1},{"scope",scope},{"settings",fields}};
+        File.WriteAllText(file,new JavaScriptSerializer().Serialize(sample));
+        var edits=svc.ImportPreset(modern,file);
+        Check(edits[guide]==n.ToString()&&!edits.ContainsKey("NRTemporalGuideEstimation")&&edits.ContainsKey("NRPass4Stage")== (scope=="full"),"legacy integer and sparse pass scope");
+        meta.Value=edits[guide];
+        svc.ExportPreset(modern,outFile,"full");
+        var exported=NnmConfigService.Obj(new JavaScriptSerializer().DeserializeObject(File.ReadAllText(outFile)));
+        Check((int)NnmConfigService.Obj(exported["settings"])[guide]==n,"explicit legacy integer survives Full export");
+        svc.ExportPreset(modern,outFile,"quality-multipass");
+        Check(!File.ReadAllText(outFile).Contains(guide),"ordinary picture export excludes archived guide");
+    }
+    File.WriteAllText(file,"{\"format\":\"nr-nexus-preset\",\"schema_version\":1,\"scope\":\"full\",\"settings\":{\"NRTemporalGuideEstimation\":false}}");
+    Check(svc.ImportPreset(modern,file).Count==0,"local estimation cannot be imported from Full");
+    svc.ExportPreset(modern,outFile,"full");
+    Check(!File.ReadAllText(outFile).Contains("NRTemporalGuideEstimation")&&meta.Value=="2","excluded estimation cannot leak through unknown fields, missing guide keeps its value");
+    Check(svc.Save(modern,Change(guide,"0")).Status=="Saved"&&File.ReadAllText(archiveIni).Contains("NRPresentGuides=0"),"save archived zero to missing game INI");
+    Check(svc.SaveCustomSlot(modern,"custom_slot_1","Legacy").Status=="Saved","new slot with archived game value");
+    var custom=NnmConfigService.Obj(NnmConfigService.Obj(modern.Profile["slots"])["custom_slot_1"]);
+    Check(!NnmConfigService.Obj(custom["snapshot"]).ContainsKey(guide),"new quality slot omits archived game metadata");
+    var slotBytes=File.ReadAllBytes(modern.ProfilePath);
+    NnmConfigService.Obj(custom["snapshot"])[guide]="2";
+    Check(svc.SaveCustomSlot(modern,"custom_slot_1","Legacy").Status=="Error"&&slotBytes.SequenceEqual(File.ReadAllBytes(modern.ProfilePath)),"reject malformed archived value without rewriting slot");
+    NnmConfigService.Obj(custom["snapshot"])[guide]=0;
+    Check(!svc.PresetValues(modern,"custom_slot_1").ContainsKey(guide),"selecting old custom slot cannot write game guide");
+    Check(svc.SaveCustomSlot(modern,"custom_slot_1","Legacy",Change(guide,"2")).Status=="Saved","save without importing game metadata");
+    custom=NnmConfigService.Obj(NnmConfigService.Obj(modern.Profile["slots"])["custom_slot_1"]);
+    Check((int)NnmConfigService.Obj(custom["snapshot"])[guide]==0,"custom picture resave preserves archived zero");
+    var official=NnmConfigService.Obj(NnmConfigService.Obj(modern.Profile["slots"])["official_balanced"]);
+    NnmConfigService.Obj(official["snapshot"])[guide]=1;
+    NnmConfigService.Obj(official["overrides"])[guide]=2;
+    var balanced=svc.PresetValues(modern,"official_balanced");
+    Check(!balanced.ContainsKey(guide)&&svc.Save(modern,balanced).Status=="Saved","official overrides do not edit the game guide");
+    official=NnmConfigService.Obj(NnmConfigService.Obj(modern.Profile["slots"])["official_balanced"]);
+    Check((int)NnmConfigService.Obj(official["snapshot"])[guide]==2&&!NnmConfigService.Obj(modern.Profile["last_applied"]).ContainsKey(guide)&&File.ReadAllText(archiveIni).Contains("NRPresentGuides=0"),"official archive precedence is independent of last_applied and INI");
     Console.WriteLine("PASS TOTAL "+count);
  }
 }

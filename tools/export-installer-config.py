@@ -209,7 +209,12 @@ def export(ref,version):
         "UiLanguage":dict([("auto","Auto")]+re.findall(r'\{"([\w-]+)",\s*"([^"]+)",\s*(?:lang::\w+|\{\})\}',texts["ui/i18n.hpp"])),
         "UiTheme":dict(re.findall(r'\.slug\s*=\s*"([\w-]+)",\s*\.name\s*=\s*"([^"]+)"',texts["ui/theme.hpp"]))}
     for f in result:
-        if f["key"] in choices:
+        # The current contract retains the archived integer without exposing
+        # an editor or inventing zero when the INI omits it. Historical
+        # releases still declare the active Hook setting.
+        if f["key"]=="NRPresentGuides" and f["group"]=="Legacy":
+            f.update(scope="internal",default=None)
+        elif f["key"] in choices:
             f["choices"]=choices[f["key"]]
         # Each special domain uses the same declaration as preset_ui::ValidateValue
         # and Setting::AcceptsValue. Keeping these rules separate from labels lets
