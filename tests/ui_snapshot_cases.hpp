@@ -72,9 +72,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                            .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
       scenarios.push_back({.id = "frame-generation-f11" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::FRAME_GENERATION),
                            .action = "frame-generation-f11", .language = language});
-      scenarios.push_back({.id = "motion-estimator" + suffix, .action = "motion-estimator", .language = language,
+      scenarios.push_back({.id = "motion-estimator" + suffix, .page = 3, .action = "motion-estimator", .language = language,
                            .width = (language == 14 ? 665.f : 760.f), .font = 24.f});
-      scenarios.push_back({.id = "amd-flow-feedback" + suffix, .action = "amd-flow-feedback", .language = language,
+      scenarios.push_back({.id = "amd-flow-feedback" + suffix, .page = 3, .action = "amd-flow-feedback", .language = language,
                            .width = 480.f});
     }
     scenarios.push_back({.id = "carrier-controls-light", .action = "carrier-controls",
@@ -93,6 +93,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                            .action = "r7-common", .width = width});
     }
     scenarios.push_back({.id = "r7-quality-expanded", .action = "r7-expanded", .language = 1});
+    scenarios.push_back({.id = "scene-general-expanded-en", .page = 3, .action = "r7-expanded", .language = 1});
+    scenarios.push_back({.id = "scene-general-expanded-zh", .page = 3, .action = "r7-expanded", .language = 14});
     scenarios.push_back({.id = "r7-control-mask-depth-fine", .action = "r7-depth-fine", .language = 1});
     scenarios.push_back({.id = "control-mask-depth-zh", .action = "r7-depth-fine", .width = 600.f});
     scenarios.push_back({.id = "r7-quality-collapsed", .action = "r7-collapsed"});
@@ -507,6 +509,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         == registry["expected"].end()) continue;
     const bool round_seven = scenario.action.starts_with("r7-");
     const bool scene_quality = scenario.id == "r7-quality-expanded" || scenario.id == "quality-expanded";
+    const bool scene_general = scenario.id.starts_with("scene-general-expanded");
     const bool sr_snapshot = scenario.action == "r7-dlss-sr";
     const bool video_sr_snapshot = scenario.action == "r7-video-sr";
     const bool hdr_snapshot = scenario.action == "r7-sdr-hdr";
@@ -626,7 +629,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const bool saved_dx11_swapchain = runtime::d3d11_swapchain_seen.load();
     const bool saved_dx12_swapchain = runtime::d3d12_swapchain_seen.load();
     const bool saved_dx12_present = runtime::d3d12_present_seen.load();
-    if (scene_quality) {
+    if (scene_quality || scene_general) {
       // Keep the DX12 receipt scenarios separate. These two Quality views show a native DX11 session.
       runtime::dx11_route = runtime::kDx11RouteNative;
       runtime::d3d11_swapchain_seen = true;
@@ -2851,10 +2854,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "selecting XeSS-FG shows its driver cap tip and the visible restart warning");
       click(find("open_motion_settings"));
       settle();
-      check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::QUALITY),
+      check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::GENERAL),
             "Frame generation links back to the common motion settings");
       check(!shows("Depth estimator") && !shows("深度估算器") && !shows("DA2 input resolution") && !shows("DA2 推理分辨率"),
-            "the quality page also omits the retired controls");
+            "the General page also omits the retired controls");
       check(shows(ui::Tr("Motion vectors"))
                 && shows(std::string(ui::Tr("Frame generation")) + ": " + ui::Tr("Unconfirmed")),
             "the motion settings show their consumer separately without counting the selected estimator as use");
@@ -5523,11 +5526,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     capture(scenario.id.c_str(), diagnostic, false);
     Json regions = Json::object();
     if (scene_quality) {
-      check_scene_data(settings);
+      check(!items.contains(setting_value_id(settings, runtime::kSetSceneFeed)),
+            "NR Quality no longer repeats the scene discovery setting");
       const auto manage = find("open_presets").rect;
       const auto lite = find(ui::Tr("Lite")).rect;
       const auto custom = custom_slot_button(5).rect;
-      const auto& feed = items.at(setting_value_id(settings, runtime::kSetSceneFeed));
       const auto& sr = items.at(setting_value_id(settings, runtime::kSetUnifiedDlssSr));
       // Equal-width slots can end a fraction of a pixel past the integer scissor edge.
       auto visible = settings->InnerClipRect;
@@ -5535,9 +5538,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(manage.Max.y <= lite.Min.y && lite.Max.y <= custom.Min.y
                 && visible.Contains(manage) && visible.Contains(lite) && visible.Contains(custom),
             "official and custom slots share one visible profile selector");
-      check(runtime::Dx11NativeRoute() && runtime::D3D11OnlySession() && !feed.disabled
-                && runtime::kSetSceneFeed.Get() == 1.f && visible.Contains(feed.rect),
-            "Scene Feed is visible and enabled in the DX11 Quality menu");
+      check(runtime::Dx11NativeRoute() && runtime::D3D11OnlySession()
+                && runtime::kSetSceneFeed.Get() == 1.f,
+            "DX11 Quality observes the same enabled scene discovery configuration");
       const bool manual = scenario.language == 14;
       check(!sr.disabled && visible.Contains(sr.rect) && shows_temporal_text(ui::Tr("Actual render ratio"))
                 && !items.contains(setting_value_id(settings, runtime::kSetDlssSrMode))
@@ -5546,8 +5549,18 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && runtime::kSetDlssSrMode.Get() == (manual ? 6.f : 0.f),
             "without size control the ratio is read-only and a saved DLAA request is shown separately");
       regions["game_preset"] = {settings->InnerRect.Min.x, manage.Min.y, settings->InnerRect.Max.x, custom.Max.y};
-      regions["scene_controls"] = {settings->InnerRect.Min.x, (std::min)(sr.rect.Min.y, feed.rect.Min.y),
-                                   settings->InnerRect.Max.x, (std::max)(sr.rect.Max.y, feed.rect.Max.y)};
+      regions["sr_control"] = {settings->InnerRect.Min.x, sr.rect.Min.y, settings->InnerRect.Max.x, sr.rect.Max.y};
+    }
+    if (scene_general) {
+      check_scene_data(settings);
+      const auto& feed = items.at(setting_value_id(settings, runtime::kSetSceneFeed));
+      auto visible = settings->InnerClipRect;
+      visible.Expand(.5f);
+      check(runtime::Dx11NativeRoute() && runtime::D3D11OnlySession() && !feed.disabled
+                && runtime::kSetSceneFeed.Get() == 1.f && visible.Contains(feed.rect)
+                && !items.contains(setting_value_id(settings, runtime::kSetUnifiedDlssSr)),
+            "Scene Feed remains visible on General in DX11 without duplicating SR");
+      regions["scene_controls"] = {settings->InnerRect.Min.x, feed.rect.Min.y, settings->InnerRect.Max.x, feed.rect.Max.y};
     }
     if (hans_advanced) {
       const auto label = std::ranges::find_if(rendered_text, [&](const auto& text) {
@@ -6392,7 +6405,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     if (!ImGui::GetCurrentContext()->OpenPopupStack.empty()) ImGui::ClosePopupToLevel(0, true);
     for (const auto& [setting, value] : round_seven_restore) setting->Store(value);
-    if (scene_quality) {
+    if (scene_quality || scene_general) {
       runtime::dx11_route = saved_dx11_route;
       runtime::d3d11_swapchain_seen = saved_dx11_swapchain;
       runtime::d3d12_swapchain_seen = saved_dx12_swapchain;

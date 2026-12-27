@@ -345,7 +345,7 @@ Tested in games on RTX 5090 D: DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. In
 <a id="en-scene-feed"></a>
 #### Use game motion and depth with Nexus Scene Feed
 
-**In development after v2.3.0.** Open **Quality → Processing & compatibility → Scene data**. **Scene Feed** starts on. It searches for usable game resources, can reconstruct motion and allows [verified in-game TAA replacement](#en-unified-sr). Turning it off stops those steps and returns the TAA pass to the game. It leaves direct game and mod inputs and supported estimation available.
+**In development after v2.3.0.** Open **General → Scene data**. **Scene Feed** starts on. It searches for usable game resources, can reconstruct motion and allows [verified in-game TAA replacement](#en-unified-sr). Turning it off stops those steps and returns the TAA pass to the game. It leaves direct game and mod inputs and supported estimation available.
 
 | Step | What Nexus uses |
 | --- | --- |
@@ -384,7 +384,7 @@ These checks cover the listed inputs and paths. Check image quality in motion fo
 
 Compare off/on with **Neural Rendering/F6**. **Auto** is the base model default before applying a profile. Compatible runtime **310.9.16.0** supports **A (Legacy)/B (Small FP8)** for comparing appearance and cost.
 
-The F6 toggle and six quick profiles stay at the top, followed by three always-visible sections. **Core quality** orders model, strength, working resolution/scale and upsampling, with current Pass 1 size evidence. **Processing & compatibility** contains **Hook point** (processing location), [Scene data](#en-scene-feed) in the development build, HUD options for Present, and collapsed low-frequency HDR options. The [Frame generation tab](#en-frame-generation) groups FG controls. **Appearance & result** keeps common model styling controls visible, with the four advanced result groups available to expand as needed.
+The F6 toggle and six quick profiles stay at the top, followed by three always-visible sections. **Core quality** orders model, strength, working resolution/scale and upsampling, with current Pass 1 size evidence. **Processing & compatibility** contains **Hook point** (processing location), HUD options for Present, and collapsed low-frequency HDR options. The [Frame generation tab](#en-frame-generation) groups FG controls. **Appearance & result** keeps common model styling controls visible, with the four advanced result groups available to expand as needed.
 
 For an initial look comparison, choose **After SR**. To compare the cost of a smaller input, try **Before SR**. With Ray Reconstruction, NR stays on the compatible After SR path. **Present** processes the finished frame with **Keep the HUD** on by default. If the HUD still changes, try After SR. See [location names in v2.3.0](#en-present).
 
@@ -1518,7 +1518,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 <a id="zh-scene-feed"></a>
 #### 使用 Nexus Scene Feed 获取游戏运动与深度
 
-**开发中，尚未随 v2.3.0 发布。** 打开**画质 → 处理与兼容性 → 场景数据**。**场景输入（Scene Feed）**默认开启，负责搜索可用游戏资源、重建运动，并允许[接管已验证的游戏内 TAA](#zh-unified-sr)。关闭后停止这些操作，TAA 交回游戏处理。游戏和模组直接提供的输入以及受支持的估算仍可用。
+**开发中，尚未随 v2.3.0 发布。** 打开**通用 → 场景数据**。**场景输入（Scene Feed）**默认开启，负责搜索可用游戏资源、重建运动，并允许[接管已验证的游戏内 TAA](#zh-unified-sr)。关闭后停止这些操作，TAA 交回游戏处理。游戏和模组直接提供的输入以及受支持的估算仍可用。
 
 | 步骤 | Nexus 如何处理 |
 | --- | --- |
@@ -1557,7 +1557,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 用 **Neural Rendering／F6** 比较关／开。**Auto** 是未应用方案时的基础模型默认值；兼容的 **310.9.16.0** 运行时支持 **A（Legacy）／B（Small FP8）**，可比较两者外观和成本。
 
-顶部保留 F6 开关与六个快速方案，画质页分为三个常开区：**核心画质**按模型、强度、工作分辨率／比例与上采样排列，并显示第 1 层当前尺寸证据；**处理与兼容性**包含**介入点（Hook point，即处理位置）**，开发版可展开[场景数据](#zh-scene-feed)，呈现时可设置 HUD 选项，低频 HDR 选项折叠，FG 控件归[补帧](#zh-frame-generation)页；**外观与结果**常显模型风格等常用控件，结果的四个高级分组继续按需展开。
+顶部保留 F6 开关与六个快速方案，画质页分为三个常开区：**核心画质**按模型、强度、工作分辨率／比例与上采样排列，并显示第 1 层当前尺寸证据；**处理与兼容性**包含**介入点（Hook point，即处理位置）**，呈现时可设置 HUD 选项，低频 HDR 选项折叠，FG 控件归[补帧](#zh-frame-generation)页；**外观与结果**常显模型风格等常用控件，结果的四个高级分组继续按需展开。
 
 想先比较 NR 外观，可选**超分后**。想比较较小输入的开销，可试**超分前**。开启光线重建时，NR 仍使用兼容的超分后路径。**呈现**处理最终画面，默认开启**保留 HUD**。HUD 仍受影响时可改用超分后。参见 [v2.3.0 位置名称对照](#zh-present)。
 

@@ -41489,7 +41489,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           || settings.vfg_inference_backend.save_failed || settings.vfg_flow_short_side.save_failed,
       fg_route_state.menu_save.load(std::memory_order_acquire));
   if (ui::ActionButton(ui::Tr("Motion estimation settings"), "open_motion_settings")) {
-    ui_menu_page = static_cast<int>(ui::menu_navigation::Page::QUALITY);
+    ui_menu_page = static_cast<int>(ui::menu_navigation::Page::GENERAL);
     ui_open_motion_settings = true;
   }
   const auto draw_fg_diagnostics = [&]() {
@@ -44964,7 +44964,6 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
       DrawVideoSr(text, runtime);
       DrawFullscreenMode(text);
       DrawSectionHookPoint(text);
-      DrawSceneDataSettings(text, runtime);
       if (ui::SectionCaption("Appearance & result", ui::text::kResetLook,
                              AnyModified({kLookSettings, kLookResultSettings}), true)) {
         ResetSettings({kLookSettings, kLookResultSettings});
@@ -44997,6 +44996,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
       DrawDiagnostics(verdict, runtime);
       DrawIssueReport(runtime);
     } else {
+      DrawSceneDataSettings(text, runtime);
       DrawHdrOutput(text);
       if (hdr::backend.load(std::memory_order_relaxed) == static_cast<uint32_t>(hdr::Backend::HANS)) {
         DrawHdrHansStrength(text);

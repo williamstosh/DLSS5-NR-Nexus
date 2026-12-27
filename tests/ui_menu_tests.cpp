@@ -3956,6 +3956,7 @@ int main() {
         return values;
       };
       const auto scene_choice = [&]() {
+        click(find("General"));
         auto* window = menu_settings_window();
         const auto header = items.at(ImHashStr("scene_data", 0, window->ID));
         if (!(header.status & ImGuiItemStatusFlags_Opened)) click(header);
@@ -3978,6 +3979,9 @@ int main() {
                   && independent_settings() == before && runtime::ReadFgRouteRaw() == route
                   && runtime::ReadPresentRestoreRaw("NRPresentGuides") == legacy && legacy_guide_writes.load() == legacy_writes,
               "Scene Feed preserves execution positions, NR quality, SR, FG and legacy guide data");
+        click(find("Quality"));
+        check(!items.contains(ImHashStr("##value", 0, ImHashStr(source.key, 0, menu_settings_window()->ID))),
+              "NR Quality no longer repeats the scene discovery setting");
         if (hook == runtime::kHookUpscaled) {
           click(find("Multi-Pass"));
           check(runtime::ui_selected_pass == 1, "the Multi-Pass editor keeps Pass 2 selected");
