@@ -1732,6 +1732,8 @@ struct ClassicAttachmentPass {
   VkShaderModule module = VK_NULL_HANDLE;
   VkPipelineLayout layout = VK_NULL_HANDLE;
   VkPipeline pipeline = VK_NULL_HANDLE;
+  PFN_vkCmdBeginRenderPass begin_pass = nullptr;
+  PFN_vkCmdEndRenderPass end_pass = nullptr;
   bool wired = false;
 
   ClassicAttachmentPass(vk_test::VulkanContext& gpu, VkExtent2D size) : context(gpu), extent(size) {}
@@ -1741,6 +1743,20 @@ struct ClassicAttachmentPass {
   void Create(const std::shared_ptr<addon::vk::NativeWsiDevice>& owner, VkImage image,
               VkFormat format, VkImageSubresourceRange range) {
     const auto device = context.device;
+    const auto properties = context.InstanceProc<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
+    uint32_t count = 0;
+    properties(context.physical, &count, nullptr);
+    std::vector<VkQueueFamilyProperties> families(count);
+    properties(context.physical, &count, families.data());
+    constexpr float priority = 1.f;
+    const VkDeviceQueueCreateInfo queue{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = context.queue_family, .queueCount = 1, .pQueuePriorities = &priority};
+    renodx::addons::dlss5::temporal::vulkan::DeviceCreation creation(
+        VkDeviceCreateInfo{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue});
+    addon::vk::VulkanOutput{}.Reserve(creation, families);
+    Check(creation.game_family == context.queue_family && creation.queues.front().queueCount == 1
+              && creation.acquire_index == UINT32_MAX && creation.present_index == UINT32_MAX,
+          "an ordinary Vulkan output reserves neither private queue");
     {
       std::unique_lock lock(addon::vk::native_wsi_mutex);
       Check(addon::vk::native_wsi_hooks.empty() && addon::vk::native_wsi_devices.emplace(device, owner).second,
@@ -1748,14 +1764,28 @@ struct ClassicAttachmentPass {
       wired = true;
       owner->dispatch.device = device;
       owner->dispatch.game_queue = context.queue;
-      for (const auto* name : {"vkCreateImageView", "vkDestroyImageView", "vkCreateRenderPass", "vkDestroyRenderPass",
-                               "vkCreateFramebuffer", "vkDestroyFramebuffer", "vkCmdBeginRenderPass", "vkCmdEndRenderPass"}) {
+      owner->dispatch.device_proc = context.InstanceProc<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
+      owner->dispatch.queue_family = creation.game_family;
+      owner->dispatch.acquire_index = creation.acquire_index;
+      owner->other.clear();
+      // Use the production installation path and real driver functions.
+      // Only the detour is replaced by explicit invocation of its callback.
+      addon::vk::InstallNativeRenderPassEntries(*owner, [&](const char* name, void* original, bool* observed) -> void* {
+        if (!original) return nullptr;
         auto entry = std::make_unique<addon::vk::NativeWsiHook>();
         entry->name = name;
-        entry->original = context.DeviceProc<void*>(name);
-        Check(entry->original != nullptr, name);
+        entry->original = original;
+        entry->callback = addon::vk::NativeWsiCallback(name, 0, std::make_index_sequence<addon::vk::MAX_NATIVE_WSI_IMPLEMENTATIONS>{});
+        Check(entry->callback != nullptr, name);
+        if (entry->name == "vkCmdBeginRenderPass") begin_pass = reinterpret_cast<PFN_vkCmdBeginRenderPass>(entry->callback);
+        if (entry->name == "vkCmdEndRenderPass") end_pass = reinterpret_cast<PFN_vkCmdEndRenderPass>(entry->callback);
         addon::vk::native_wsi_hooks.push_back(std::move(entry));
-      }
+        *observed = true;
+        return original;
+      });
+      Check(begin_pass && end_pass && owner->other.size() == 14 && !owner->native_depth_layout_observed
+                && !owner->other.contains("vkCmdPipelineBarrier"),
+            "ordinary WSI installs classic passes without the replacement layout hooks");
     }
     constexpr auto target = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     const VkImageViewCreateInfo info{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image,
@@ -1813,14 +1843,14 @@ struct ClassicAttachmentPass {
     const VkRenderPassBeginInfo begin{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass,
         .framebuffer = framebuffer, .renderArea = {.extent = extent}, .clearValueCount = 1, .pClearValues = &clear};
     const auto commands = context.command_buffer;
-    addon::vk::HookedNativeCmdBeginRenderPass<0>(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);
+    begin_pass(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);
     context.DeviceProc<PFN_vkCmdBindPipeline>("vkCmdBindPipeline")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     const auto draw = context.DeviceProc<PFN_vkCmdDraw>("vkCmdDraw");
     for (uint32_t i = 0; i < ::scene_feed::live_policy::kMinSceneDraws; ++i) {
       Check(!addon::vk::ObserveAttachmentDraw(&list, 3, 1, 0, 0), "observation leaves the application draw intact");
       draw(commands, 3, 1, 0, 0);
     }
-    addon::vk::HookedNativeEndDepthPass<0>(commands);
+    end_pass(commands);
   }
 
   ~ClassicAttachmentPass() {

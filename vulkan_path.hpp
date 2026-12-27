@@ -763,6 +763,37 @@ inline void* InstallNativeWsiEntry(const char* name, void* entry, bool* observed
   return entry;
 }
 
+// Classic pass metadata belongs to the game queue. Passes can be created
+// before the first swapchain or while attachment discovery is disabled.
+template <typename Install>
+inline void InstallNativeRenderPassEntries(NativeWsiDevice& owner, Install install) {
+  const auto& dispatch = owner.dispatch;
+  if (dispatch.queue_family == UINT32_MAX) return;
+  const auto attach = [&](const char* name, bool required = false) {
+    const auto entry = reinterpret_cast<void*>(dispatch.device_proc(dispatch.device, name));
+    bool observed = false;
+    owner.other.emplace(name, reinterpret_cast<PFN_vkVoidFunction>(install(name, entry, &observed)));
+    return entry ? observed : !required;
+  };
+  for (const char* name : {"vkCreateRenderPass", "vkCreateRenderPass2", "vkCreateRenderPass2KHR", "vkDestroyRenderPass",
+                           "vkCreateFramebuffer", "vkDestroyFramebuffer", "vkCreateImageView", "vkDestroyImageView",
+                           "vkCmdBeginRenderPass", "vkCmdBeginRenderPass2", "vkCmdBeginRenderPass2KHR",
+                           "vkCmdEndRenderPass", "vkCmdEndRenderPass2", "vkCmdEndRenderPass2KHR"}) {
+    attach(name);
+  }
+  // The reserved presentation route also translates layouts. Only its
+  // complete lower barrier and event coverage can publish SDK layout facts.
+  if (dispatch.acquire_index == UINT32_MAX) return;
+  bool complete = true;
+  for (const char* name : {"vkCmdPipelineBarrier", "vkCmdPipelineBarrier2", "vkCmdPipelineBarrier2KHR",
+                           "vkCmdSetEvent2", "vkCmdSetEvent2KHR",
+                           "vkCmdWaitEvents", "vkCmdWaitEvents2", "vkCmdWaitEvents2KHR"}) {
+    const bool required = std::string_view(name) == "vkCmdPipelineBarrier" || std::string_view(name) == "vkCmdWaitEvents";
+    complete &= attach(name, required);
+  }
+  owner.native_depth_layout_observed = complete;
+}
+
 inline int32_t VKAPI_CALL HookedLayerCreateDevice(
     VkPhysicalDevice physical, const void* info, const void* allocator, VkDevice* out) {
   VkInstance instance = nullptr;
@@ -982,38 +1013,7 @@ inline int32_t VKAPI_CALL HookedLayerCreateDevice(
       }
     });
   }
-  if (creation.acquire_index != UINT32_MAX) {
-    for (const char* name : {
-      "vkCreateRenderPass",
-      "vkCreateRenderPass2",
-      "vkCreateRenderPass2KHR",
-      "vkDestroyRenderPass",
-      "vkCreateFramebuffer",
-      "vkDestroyFramebuffer",
-      "vkCreateImageView",
-      "vkDestroyImageView",
-      "vkCmdBeginRenderPass",
-      "vkCmdBeginRenderPass2",
-      "vkCmdBeginRenderPass2KHR",
-      "vkCmdEndRenderPass",
-      "vkCmdEndRenderPass2",
-      "vkCmdEndRenderPass2KHR"}) {
-      owner->other.emplace(name, reinterpret_cast<PFN_vkVoidFunction>(hook(name)));
-    }
-    // RenderPass inference needs the lower layer that actually forwards
-    // later layouts, even when the separate public observer was not installed.
-    bool complete = true;
-    for (const char* name : {"vkCmdPipelineBarrier", "vkCmdPipelineBarrier2", "vkCmdPipelineBarrier2KHR",
-                             "vkCmdSetEvent2", "vkCmdSetEvent2KHR",
-                             "vkCmdWaitEvents", "vkCmdWaitEvents2", "vkCmdWaitEvents2KHR"}) {
-      const auto entry = reinterpret_cast<void*>(device_proc(*out, name));
-      bool observed = false;
-      owner->other.emplace(name, reinterpret_cast<PFN_vkVoidFunction>(InstallNativeWsiEntry(name, entry, &observed)));
-      const bool required = std::string_view(name) == "vkCmdPipelineBarrier" || std::string_view(name) == "vkCmdWaitEvents";
-      if ((!entry && required) || (entry && !observed)) complete = false;
-    }
-    owner->native_depth_layout_observed = complete;
-  }
+  InstallNativeRenderPassEntries(*owner, InstallNativeWsiEntry);
   {
     std::unique_lock lock(native_wsi_mutex);
     native_wsi_devices[*out] = owner;
@@ -1865,17 +1865,21 @@ inline bool ObserveAttachmentDrawIndirect(reshade::api::command_list* list, resh
   return false;
 }
 
-inline void BeginNativeDepthPass(VkCommandBuffer commands, const VkRenderPassBeginInfo& info,
-                                        VkRenderPass original) try {
+inline void BeginNativeDepthPass(VkCommandBuffer commands, VkRenderPassBeginInfo& info) try {
   std::shared_lock lists(command_lists_mutex);
-  const auto found=command_lists.find(commands);
-  if(found==command_lists.end()) return;
-  if(auto* sh=Shadow(found->second.list)) {
+  const auto found = command_lists.find(commands);
+  if (found == command_lists.end()) {
+    info.renderPass = CompatibleRenderPass(info);
+    return;
+  }
+  const auto dev = reinterpret_cast<VkDevice>(found->second.device->get_native());
+  const auto owner = NativeWsiDeviceFor(dev);
+  if (!owner) return;
+  const auto original = info.renderPass;
+  if (owner->dispatch.acquire_queue) info.renderPass = CompatibleRenderPass(info);
+  if (auto* sh = Shadow(found->second.list)) {
     sh->native_depth_pass.Reset();
     sh->attachment_depth_pass = {};
-    const auto dev=reinterpret_cast<VkDevice>(found->second.device->get_native());
-    const auto owner = NativeWsiDeviceFor(dev);
-    if (!owner) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto stamp = [current = configuration_generation.load(std::memory_order_relaxed)](auto& observed) {
       if (observed.load(std::memory_order_relaxed) != current) observed.store(current, std::memory_order_relaxed);
@@ -1918,7 +1922,7 @@ inline void BeginNativeDepthPass(VkCommandBuffer commands, const VkRenderPassBeg
       const bool packed = a.format == VK_FORMAT_D24_UNORM_S8_UINT;
       if (!packed && !attach_depth) continue;
       const auto address = reinterpret_cast<uint64_t>(v.image);
-      if (packed) sh->image_states.erase(address);
+      if (packed && owner->dispatch.acquire_index != UINT32_MAX) sh->image_states.erase(address);
       const auto desc = found->second.device->get_resource_desc({address});
       if (packed && owner->native_depth_layout_observed) {
         const auto final = temporal_backend::vulkan::NativeDepthAttachmentFinal(a.format, v.format, a.final_layout, v.range,

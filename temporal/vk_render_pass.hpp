@@ -33,7 +33,7 @@ struct NativeDepthPassMetadata {
   std::map<std::pair<VkDevice,VkImageView>,View> views;
 };
 inline NativeDepthPassMetadata native_depth_pass;
-inline void BeginNativeDepthPass(VkCommandBuffer, const VkRenderPassBeginInfo&, VkRenderPass);
+inline void BeginNativeDepthPass(VkCommandBuffer, VkRenderPassBeginInfo&);
 inline void EndNativeDepthPass(VkCommandBuffer);
 template <typename Barrier>
 inline void ObserveNativeDepthImageBarriers(VkCommandBuffer, uint32_t, const Barrier*, bool publish_layout = true);
@@ -106,6 +106,13 @@ inline void RememberNativeDepthPass(VkDevice device,VkRenderPass pass,const Info
     native_depth_pass.passes.insert_or_assign({device,pass},std::move(stored));
 }
 
+// Ordinary devices share the trampoline, but must not add or retire a
+// replacement device's alternate pass, framebuffer or image view.
+inline bool UsesRenderPassAlternates(VkDevice device) {
+  const auto owner = NativeWsiDeviceFor(device);
+  return owner && owner->dispatch.acquire_queue;
+}
+
 template <typename Fn, typename Info, typename Attachment>
 inline VkResult CreateAlternateRenderPass(Fn create, VkDevice device, const Info* original,
     const VkAllocationCallbacks* allocator, VkRenderPass* pass) {
@@ -114,11 +121,10 @@ inline VkResult CreateAlternateRenderPass(Fn create, VkDevice device, const Info
   if (result==VK_SUCCESS && original && pass) {
     try { RememberNativeDepthPass(device,*pass,*original); } catch (...) {}
   }
-  const auto owner = NativeWsiDeviceFor(device);
   // Engines can create a render-pass layout before creating their first
   // window. Prepare the compatible form on a device with an actual reserved
   // presentation route, then select it only for a proved replacement image.
-  if (result != VK_SUCCESS || owner == nullptr || owner->dispatch.acquire_queue == VK_NULL_HANDLE) return result;
+  if (result != VK_SUCCESS || !UsesRenderPassAlternates(device)) return result;
   try {
     std::vector<Attachment> adjusted;
     RenderPassAlternates::Pass alternate;
@@ -200,7 +206,7 @@ inline void VKAPI_CALL HookedNativeDestroyRenderPass(VkDevice device, VkRenderPa
   const auto destroy = UnownedNativeEntry<PFN_vkDestroyRenderPass>("vkDestroyRenderPass", Slot);
   if (destroy == nullptr) return;
   VkRenderPass alternate = VK_NULL_HANDLE;
-  {
+  if (UsesRenderPassAlternates(device)) {
     std::unique_lock lock(render_pass_alternates.mutex);
     if (auto owner = render_pass_alternates.passes.extract(pass); !owner.empty()) {
       alternate = owner.mapped().alternate;
@@ -238,7 +244,7 @@ inline VkResult VKAPI_CALL HookedNativeCreateFramebuffer(VkDevice device, const 
     } catch (...) {}
   }
   if (result == VK_SUCCESS && info->pAttachments != nullptr && info->attachmentCount != 0
-      && replacement_images.active.load(std::memory_order_relaxed)) {
+      && replacement_images.active.load(std::memory_order_relaxed) && UsesRenderPassAlternates(device)) {
     try {
       std::unique_lock lock(render_pass_alternates.mutex);
       const auto end = info->pAttachments + info->attachmentCount;
@@ -253,7 +259,7 @@ inline VkResult VKAPI_CALL HookedNativeCreateFramebuffer(VkDevice device, const 
 template <size_t Slot>
 inline void VKAPI_CALL HookedNativeDestroyFramebuffer(VkDevice device, VkFramebuffer framebuffer,
     const VkAllocationCallbacks* allocator) {
-  {
+  if (UsesRenderPassAlternates(device)) {
     std::unique_lock lock(render_pass_alternates.mutex);
     render_pass_alternates.framebuffers.erase(framebuffer);
   }
@@ -280,7 +286,7 @@ inline VkResult VKAPI_CALL HookedNativeCreateImageView(VkDevice device, const Vk
             NativeDepthPassMetadata::View{info->image,info->format,info->subresourceRange});
     } catch (...) {}
   }
-  if (result == VK_SUCCESS && replacement_images.active.load(std::memory_order_relaxed)) {
+  if (result == VK_SUCCESS && replacement_images.active.load(std::memory_order_relaxed) && UsesRenderPassAlternates(device)) {
     try {
       std::shared_lock lock(replacement_images.mutex);
       if (replacement_images.images.contains(info->image)) {
@@ -294,7 +300,7 @@ inline VkResult VKAPI_CALL HookedNativeCreateImageView(VkDevice device, const Vk
 }
 template <size_t Slot>
 inline void VKAPI_CALL HookedNativeDestroyImageView(VkDevice device, VkImageView view, const VkAllocationCallbacks* allocator) {
-  {
+  if (UsesRenderPassAlternates(device)) {
     std::unique_lock lock(render_pass_alternates.mutex);
     render_pass_alternates.views.erase(view);
   }
@@ -312,8 +318,7 @@ inline void VKAPI_CALL HookedNativeCmdBeginRenderPass(VkCommandBuffer commands, 
   const auto begin = UnownedNativeEntry<PFN_vkCmdBeginRenderPass>("vkCmdBeginRenderPass", Slot);
   if (begin == nullptr) return;
   auto actual = *info;
-  actual.renderPass = CompatibleRenderPass(*info);
-  BeginNativeDepthPass(commands, actual, info->renderPass);
+  BeginNativeDepthPass(commands, actual);
   begin(commands, &actual, contents);
 }
 template <size_t Slot>
@@ -322,8 +327,7 @@ inline void VKAPI_CALL HookedNativeCmdBeginRenderPass2(VkCommandBuffer commands,
   const auto begin = UnownedNativeEntry<PFN_vkCmdBeginRenderPass2>("vkCmdBeginRenderPass2", Slot);
   if (begin == nullptr) return;
   auto actual = *info;
-  actual.renderPass = CompatibleRenderPass(*info);
-  BeginNativeDepthPass(commands, actual, info->renderPass);
+  BeginNativeDepthPass(commands, actual);
   begin(commands, &actual, subpass);
 }
 template <size_t Slot>
@@ -332,8 +336,7 @@ inline void VKAPI_CALL HookedNativeCmdBeginRenderPass2KHR(VkCommandBuffer comman
   const auto begin = UnownedNativeEntry<PFN_vkCmdBeginRenderPass2KHR>("vkCmdBeginRenderPass2KHR", Slot);
   if (begin == nullptr) return;
   auto actual = *info;
-  actual.renderPass = CompatibleRenderPass(*info);
-  BeginNativeDepthPass(commands, actual, info->renderPass);
+  BeginNativeDepthPass(commands, actual);
   begin(commands, &actual, subpass);
 }
 
