@@ -1,5 +1,5 @@
 #Requires -Version 7.1
-param([switch]$RealInventory)
+param([switch]$RealInventory,[switch]$ArtworkOnly)
 $ErrorActionPreference='Stop'
 $repo=Split-Path $PSScriptRoot -Parent
 Set-Location $repo
@@ -33,6 +33,16 @@ class Harness {
         Write(Path.Combine(xboxDir,"MicrosoftGame.config"),"<Game><Identity Name='Test.Game'/><ShellVisuals DefaultDisplayName='Xbox Game'/><ExecutableList><Executable Name='xbox.exe'/></ExecutableList></Game>");
         var games=NnmLibrary.Scan(fixture);Check(games.Count==3,"3 fixture games");Check(games.Select(g=>g.Store).Distinct().Count()==3,"3 platforms");
         var g1=games.Single(g=>g.Store=="Steam");
+        string artworkCache=Path.Combine(steam,@"appcache\librarycache"),artDir=Path.Combine(artworkCache,"123");
+        string oldHeader=Path.Combine(artDir,@"a-header\library_header.jpg"),realHero=Path.Combine(artDir,@"z-hero\library_hero.jpg");
+        Write(oldHeader,"header");Write(realHero,"hero");
+        var heroPaths=NnmLibrary.HeroCandidates(artworkCache,"123",new[]{Path.GetDirectoryName(oldHeader),Path.GetDirectoryName(realHero)});
+        Check(heroPaths.First(File.Exists)==realHero,"prefer real Hero across Steam hashed folders, not earlier header");
+        string localizedHero=Path.Combine(artDir,@"translated\library_hero_schinese.jpg"),blurredHero=Path.Combine(artDir,@"translated\library_hero_blur.jpg");
+        Write(localizedHero,"hero");Write(blurredHero,"blur");
+        var localizedPaths=NnmLibrary.HeroCandidates(artworkCache,"123",new[]{Path.GetDirectoryName(localizedHero)});
+        Check(localizedPaths.Contains(localizedHero)&&!localizedPaths.Contains(blurredHero),"recognize localized Hero, not blurred asset");
+        if(a.Length>1&&a[1]=="artwork"){ Console.WriteLine("PASS "+n);return 0; }
         Check(NnmLibrary.Candidates(g1).Count==1,"exclude uninstall");Check(NnmLibrary.Candidates(g1)[0].Exe.EndsWith("game.exe"),"actual candidate");
         Check(NnmLibrary.Candidates(games.Single(g=>g.Store=="Epic")).Count==1,"Epic launch declaration");
         Check(NnmLibrary.Candidates(games.Single(g=>g.Store=="Xbox")).Count==1,"Xbox launch declaration");
@@ -64,6 +74,6 @@ class Harness {
     foreach($lang in Get-ChildItem (Join-Path $repo 'ui/lang') -Filter '*.hpp'){$arguments+=('/resource:'+$lang.FullName+',NNM.Lang.'+$lang.BaseName)}
     & $csc @arguments @files $harness
     if($LASTEXITCODE){throw 'Compilation failed'}
-    if($RealInventory){& $exe $out 'real'}else{& $exe $out}
+    if($ArtworkOnly){& $exe $out 'artwork'}elseif($RealInventory){& $exe $out 'real'}else{& $exe $out}
     if($LASTEXITCODE){throw 'Manager library test failed'}
 }finally{$env:TEMP=$old[0];$env:TMP=$old[1];$env:TMPDIR=$old[2]}

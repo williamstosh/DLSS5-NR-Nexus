@@ -186,7 +186,7 @@ namespace NexusSetup
             windowControls.Children.Add(Btn("□","MaximizeWindow",()=>WindowState=WindowState==WindowState.Maximized?WindowState.Normal:WindowState.Maximized));
             windowControls.Children.Add(Btn("×","CloseWindow",()=>Close()));Col(title,windowControls,1);
             hero=new Grid{Background=Paint("#18232B")};hero.ColumnDefinitions.Add(new ColumnDefinition());hero.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(375)});
-            heroImage=new Image{Stretch=Stretch.UniformToFill,HorizontalAlignment=HorizontalAlignment.Stretch,VerticalAlignment=VerticalAlignment.Stretch};heroImage.ClipToBounds=true;Col(hero,heroImage,0);
+            heroImage=new Image{Stretch=Stretch.UniformToFill,HorizontalAlignment=HorizontalAlignment.Stretch,VerticalAlignment=VerticalAlignment.Top};heroImage.ClipToBounds=true;Col(hero,heroImage,0);
             var shade=new LinearGradientBrush();shade.StartPoint=new Point(0,0.5);shade.EndPoint=new Point(1,0.5);
             shade.GradientStops.Add(new GradientStop(Color.FromArgb(248,9,14,18),0));shade.GradientStops.Add(new GradientStop(Color.FromArgb(130,9,14,18),.48));shade.GradientStops.Add(new GradientStop(Color.FromArgb(40,9,14,18),.7));
             var veil=new Border{Background=shade};Grid.SetColumnSpan(veil,2);hero.Children.Add(veil);Row(layout,hero,1);

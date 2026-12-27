@@ -112,54 +112,85 @@ namespace NexusSetup
                 if(key!=null) foreach(string name in new[]{"SteamPath","InstallPath"}) {
                     string value=key.GetValue(name) as string;if(!String.IsNullOrEmpty(value))roots.Add(value);
                 }
+            var headerFallbacks=new List<string>();
             foreach(string root in roots.Distinct(StringComparer.OrdinalIgnoreCase)) {
                 string steamCache=Path.Combine(root,"appcache","librarycache");
                 string dir=Path.Combine(steamCache,game.Id);
-                var names=hero?new[]{"library_hero.jpg","library_hero.png","library_header.jpg","header.jpg"}:new[]{"library_capsule.jpg","library_capsule.png","library_600x900.jpg","library_600x900.png","library_header.jpg","header.jpg"};
-                var paths=names.SelectMany(name=>new[]{Path.Combine(dir,name),Path.Combine(steamCache,game.Id+"_"+name)}).ToList();
+                var names=hero?new[]{"library_hero.jpg","library_hero.png"}:new[]{"library_capsule.jpg","library_capsule.png","library_600x900.jpg","library_600x900.png","library_header.jpg","header.jpg"};
+                var children=new List<string>();
                 try {
-                    if(Directory.Exists(dir))
-                        foreach(string child in Directory.GetDirectories(dir).Take(12))
-                            paths.AddRange(names.Select(name=>Path.Combine(child,name)));
-                } catch(IOException) {} catch(UnauthorizedAccessException) {}
-                foreach(string file in paths) {
-                    try {
-                        var info=new FileInfo(file);
-                        if(!info.Exists||info.Length>40L*1024*1024)continue;
-                        using(var stream=info.OpenRead()) {
-                            var bitmap=new BitmapImage();bitmap.BeginInit();bitmap.CacheOption=BitmapCacheOption.OnLoad;
-                            bitmap.DecodePixelWidth=Math.Max(64,width);bitmap.StreamSource=stream;bitmap.EndInit();bitmap.Freeze();return bitmap;
-                        }
-                    } catch(IOException){} catch(UnauthorizedAccessException){} catch(NotSupportedException){} catch(System.Runtime.InteropServices.COMException){}
-                }
+                    if(Directory.Exists(dir))children.AddRange(Directory.GetDirectories(dir).Take(12));
+                }catch(IOException){}catch(UnauthorizedAccessException){}
+                var paths=names.SelectMany(name=>new[]{Path.Combine(dir,name),Path.Combine(steamCache,game.Id+"_"+name)}).ToList();
+                if(hero){
+                    paths=HeroCandidates(steamCache,game.Id,children);
+                    foreach(string name in new[]{"library_header.jpg","header.jpg"}){
+                        headerFallbacks.Add(Path.Combine(dir,name));headerFallbacks.Add(Path.Combine(steamCache,game.Id+"_"+name));
+                        headerFallbacks.AddRange(children.Select(child=>Path.Combine(child,name)));
+                    }
+                }else foreach(string child in children)paths.AddRange(names.Select(name=>Path.Combine(child,name)));
+                var bitmap=ReadArtworkFile(paths,hero?0:width);
+                if(bitmap!=null)return bitmap;
             }
             // Optional direct public store artwork display; never distribute this
             // cache with the Manager, and never use generated concept assets.
-            if(String.IsNullOrEmpty(cache))return null;
+            if(String.IsNullOrEmpty(cache))return ReadArtworkFile(headerFallbacks,0);
             string dirCache=Path.Combine(cache,"artwork"),suffix=hero?"hero":"cover";
             string artFile=Path.Combine(dirCache,id+"-"+suffix+".jpg");
             try {
-                if(File.Exists(artFile))return Decode(File.ReadAllBytes(artFile),width);
-                if(!allowNetwork)return null;
+                if(File.Exists(artFile))return Decode(File.ReadAllBytes(artFile),hero?0:width);
+                if(!allowNetwork)return ReadArtworkFile(headerFallbacks,0);
                 string artwork=hero?"library_hero.jpg":"library_600x900.jpg";
                 string endpoint="https://cdn.cloudflare.steamstatic.com/steam/apps/"+id+"/"+artwork;
                 var req=(HttpWebRequest)WebRequest.Create(endpoint);req.Timeout=5000;req.ReadWriteTimeout=5000;req.AllowAutoRedirect=false;
                 using(var response=(HttpWebResponse)req.GetResponse())using(var data=response.GetResponseStream())using(var memory=new MemoryStream()){
                     byte[] b=new byte[16384];int count;
                     while((count=data.Read(b,0,b.Length))>0){memory.Write(b,0,count);if(memory.Length>8*1024*1024)return null;}
-                    var payload=memory.ToArray();var bitmap=Decode(payload,width);
+                    var payload=memory.ToArray();var bitmap=Decode(payload,hero?0:width);
                     if(bitmap==null)return null;
                     Directory.CreateDirectory(dirCache);
                     if(Directory.GetFiles(dirCache,"*.jpg").Length<512){File.WriteAllBytes(artFile,payload);File.WriteAllText(artFile+".source",endpoint);}
                     return bitmap;
                 }
             } catch(IOException){} catch(WebException){} catch(UnauthorizedAccessException){} catch(NotSupportedException){}
+            return ReadArtworkFile(headerFallbacks,0);
+        }
+        internal static List<string> HeroCandidates(string steamCache,string id,IEnumerable<string> children)
+        {
+            string dir=Path.Combine(steamCache,id);
+            var directories=new[]{dir}.Concat(children).ToArray();
+            var paths=new List<string>();
+            // Prefer the actual banner in any cache subdirectory before considering a small header.
+            foreach(string name in new[]{"library_hero.jpg","library_hero.png"}){
+                paths.Add(Path.Combine(dir,name));paths.Add(Path.Combine(steamCache,id+"_"+name));
+                paths.AddRange(directories.Skip(1).Select(child=>Path.Combine(child,name)));
+            }
+            foreach(string directory in directories)try{
+                if(Directory.Exists(directory))paths.AddRange(Directory.EnumerateFiles(directory,"library_hero_*").Where(file=>{
+                    string name=Path.GetFileNameWithoutExtension(file);string ext=Path.GetExtension(file);
+                    return name.IndexOf("_blur",StringComparison.OrdinalIgnoreCase)<0 &&
+                        (ext.Equals(".jpg",StringComparison.OrdinalIgnoreCase)||ext.Equals(".png",StringComparison.OrdinalIgnoreCase));
+                }).OrderBy(x=>x,StringComparer.OrdinalIgnoreCase));
+            }catch(IOException){}catch(UnauthorizedAccessException){}
+            return paths;
+        }
+        static BitmapSource ReadArtworkFile(IEnumerable<string> paths,int width)
+        {
+            foreach(string file in paths)try{
+                var info=new FileInfo(file);
+                if(!info.Exists||info.Length>40L*1024*1024)continue;
+                using(var stream=info.OpenRead()){
+                    var bitmap=new BitmapImage();bitmap.BeginInit();bitmap.CacheOption=BitmapCacheOption.OnLoad;
+                    if(width>0)bitmap.DecodePixelWidth=Math.Max(64,width);
+                    bitmap.StreamSource=stream;bitmap.EndInit();bitmap.Freeze();return bitmap;
+                }
+            }catch(IOException){}catch(UnauthorizedAccessException){}catch(NotSupportedException){}catch(System.Runtime.InteropServices.COMException){}
             return null;
         }
         static BitmapSource Decode(byte[] bytes,int width)
         {
             using(var stream=new MemoryStream(bytes)){
-                var image=new BitmapImage();image.BeginInit();image.CacheOption=BitmapCacheOption.OnLoad;image.DecodePixelWidth=Math.Max(64,width);image.StreamSource=stream;image.EndInit();image.Freeze();return image;
+                var image=new BitmapImage();image.BeginInit();image.CacheOption=BitmapCacheOption.OnLoad;if(width>0)image.DecodePixelWidth=Math.Max(64,width);image.StreamSource=stream;image.EndInit();image.Freeze();return image;
             }
         }
     }
