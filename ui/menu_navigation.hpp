@@ -28,13 +28,22 @@ constexpr Page PageAt(int index) {
   return (index >= 0 && index < static_cast<int>(kPageOrder.size()) ? kPageOrder[index] : Page::OVERVIEW);
 }
 
+// Keep historic transaction IDs 0-4 for imported/legacy callers; new page
+// resets never edit saved slots or unrelated pages.
+inline constexpr int kResetUpscaling = 5;
+inline constexpr int kResetGeneral = 6;
+inline constexpr int kResetNr = 7;
+inline constexpr int kResetFrameGen = 8;
+constexpr bool IsPageReset(int target) {
+  return target >= kResetUpscaling && target <= kResetFrameGen;
+}
 constexpr std::optional<int> ResetTarget(Page page) {
   switch (page) {
     case Page::OVERVIEW: return {};
-    case Page::NEURAL_RENDERING: return 1;
-    case Page::GENERAL: return 2;
-    case Page::UPSCALING: return 5;
-    case Page::FRAME_GENERATION: return 4;
+    case Page::NEURAL_RENDERING: return kResetNr;
+    case Page::GENERAL: return kResetGeneral;
+    case Page::UPSCALING: return kResetUpscaling;
+    case Page::FRAME_GENERATION: return kResetFrameGen;
     case Page::DIAGNOSTICS: return {};
   }
   return {};

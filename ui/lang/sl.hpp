@@ -495,6 +495,7 @@ inline constexpr Translation kSl[] = {
     {"Enter a nonempty slot name within the length limit.", "Vnesite neprazno ime mesta znotraj omejitve dolžine."},
     {"Copies the original official template, without personal changes.", "Kopira izvirno uradno predlogo brez osebnih sprememb."},
     {"Personal changes have been automatically saved.", "Osebne spremembe so bile samodejno shranjene."},
+    {"Restore the Nexus settings on this page. Keep saved profiles and other pages.", "Obnovi nastavitve Nexus na tej strani. Ohrani shranjene profile in druge strani."},
     {"Overview", "Pregled"},
     {"Upscaling", "Povečava"},
     {"Frame Gen", "Generiranje sličic"},

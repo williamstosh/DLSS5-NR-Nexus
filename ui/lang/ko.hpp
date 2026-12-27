@@ -495,6 +495,7 @@ inline constexpr Translation kKo[] = {
     {"Enter a nonempty slot name within the length limit.", "길이 제한 내에서 비어 있지 않은 슬롯 이름을 입력하세요."},
     {"Copies the original official template, without personal changes.", "개인 변경 사항 없이 공식 원본 템플릿을 복사합니다."},
     {"Personal changes have been automatically saved.", "개인 변경 사항이 자동으로 저장되었습니다."},
+    {"Restore the Nexus settings on this page. Keep saved profiles and other pages.", "이 페이지의 Nexus 설정을 복원합니다. 저장한 프로필과 다른 페이지는 그대로 유지합니다."},
     {"Overview", "개요"},
     {"Upscaling", "업스케일링"},
     {"Frame Gen", "프레임 생성"},

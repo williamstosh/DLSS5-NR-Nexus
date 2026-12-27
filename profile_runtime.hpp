@@ -908,14 +908,14 @@ inline void RequestReset(int target, bool restore_official = false, bool clear_c
     reset_notice = "Another profile action is pending. Reset was not started.";
     return;
   }
-  if (target < 0 || target > 5 || !ResetWritable()) {
+  if (target < 0 || target > ui::menu_navigation::kResetFrameGen || !ResetWritable()) {
     reset_error.clear();
     reset_notice = "Reset unavailable: profile storage or game configuration is read-only.";
     return;
   }
   SettleSlider(true);
   Observe();
-  const bool reset_slots = target != 5 && !profiles::UsesBalancedPageReset(target);
+  const bool reset_slots = !ui::menu_navigation::IsPageReset(target) && !profiles::UsesBalancedPageReset(target);
   reset = {.phase = ResetPhase::FLUSH, .target = target,
            .restore_official = reset_slots && restore_official, .clear_custom = reset_slots && clear_custom};
   reset_error.clear();
@@ -1193,7 +1193,7 @@ inline void Tick() {
       if (Snapshot() != state.last_applied) {
         reset.error = "Reset failed: applied settings did not match the saved reset snapshot.";
       } else {
-        if (reset.target == 2 || reset.target == 3) RestoreMonitorModeDefaults();
+        if (reset.target == 2 || reset.target == 3 || reset.target == ui::menu_navigation::kResetGeneral) RestoreMonitorModeDefaults();
         reset_notice = (reset.clear_custom ? "Defaults restored." : "Defaults restored; custom profiles were kept.");
         finish(false);
         return;

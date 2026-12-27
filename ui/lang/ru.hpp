@@ -495,6 +495,7 @@ inline constexpr Translation kRu[] = {
     {"Enter a nonempty slot name within the length limit.", "Введите непустое имя слота в пределах допустимой длины."},
     {"Copies the original official template, without personal changes.", "Копируется исходный официальный шаблон без личных изменений."},
     {"Personal changes have been automatically saved.", "Личные изменения сохранены автоматически."},
+    {"Restore the Nexus settings on this page. Keep saved profiles and other pages.", "Восстанавливает настройки Nexus на этой странице. Сохраняет профили и другие страницы."},
     {"Overview", "Обзор"},
     {"Upscaling", "Масштабирование"},
     {"Frame Gen", "Генерация кадров"},

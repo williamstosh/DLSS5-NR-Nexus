@@ -37695,7 +37695,7 @@ inline constexpr const Setting* kMonitorSettings[] = {&kSetMonitorKeepVisible};
 inline constexpr const Setting* kDiagnosticsSettings[] = {&kSetGpuTimers, &kSetCostMeter,
     &kSetEditTrace, &kSetDebugRestore, &kSetDebugLook, &kSetPresentModelUi,
     &kSetDebugPlanes};
-inline constexpr const Setting* kFixesSettings[] = {
+inline constexpr const Setting* kNrFixesSettings[] = {
     &kSetCodecMode,       &kSetProxyAnchor,      &kSetSourceEncoding,
     &kSetLinearUnitNits,  &kSetSourcePrimaries,  &kSetPqCalibration,
     &kSetDiffuseWhite,    &kSetPaperWhiteScale,  &kSetTransferStrength,
@@ -37703,14 +37703,14 @@ inline constexpr const Setting* kFixesSettings[] = {
     &kSetHdrBrightnessProtection,
     &kSetStyleHighlightGuard, &kSetDisplayPedestal, &kSetNeuralFloorGuard,
     &kSetFeedMode,        &kSetNormGovernor,     &kSetNormAttack,
-    &kSetNormRelease,     &kSetNormCutAware,     &kSetNormSlew,
-    &kSetDepthMode,       &kSetMvecScaleX,       &kSetMvecScaleY,
-    &kSetChainedHistory};
+    &kSetNormRelease,     &kSetNormCutAware,     &kSetNormSlew, &kSetChainedHistory};
+inline constexpr const Setting* kSceneCalibrationSettings[] = {
+    &kSetDepthMode, &kSetMvecScaleX, &kSetMvecScaleY};
 inline constexpr SettingGroup kSettingSections[] = {
     kCoreSettings,        kStrengthSettings, kLookSettings,
     kLookResultSettings, kPassLookResultSettings, kHookPointSettings, kDlssSrSettings, kHdrSettings,
     kPerformanceSettings, kStackingSettings,
-    kHotkeySettings,      kMonitorSettings, kDiagnosticsSettings, kFixesSettings, kFrameGenerationSettings};
+    kHotkeySettings,      kMonitorSettings, kDiagnosticsSettings, kNrFixesSettings, kSceneCalibrationSettings, kFrameGenerationSettings};
 
 // The same planner and size policy serve controls, profiles and import preview.
 // No saved values are rewritten by a query, including unavailable legacy data.
@@ -42850,6 +42850,9 @@ inline void DrawSectionGuideOverrides(const ui::PanelText& text) {
   SliderSetting(
       text, kSetMvecScaleY, text.Pick("Motion Scale Y Multiplier", "Motion scale Y"),
       -2.f, 2.f, "%.3f", text.modern ? kMotionTip : nullptr);
+}
+
+inline void DrawChainedHistory(const ui::PanelText& text) {
   // A change rebuilds every pass's history so the toggle applies from clean
   // temporal state instead of mixing chained and stateless frames.
   ToggleSetting(
@@ -44901,6 +44904,7 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
     DrawRuntimeStatus(card);
     DrawIssueReport(runtime);
     DrawSectionGuideOverrides(text);
+    DrawChainedHistory(text);
     ImGui::Separator();
     DrawSectionDiagnosticsRaw();
     DrawSectionRestoreDefaults(runtime, text);
@@ -45007,6 +45011,16 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
         ResetSettings({kStackingSettings, kPassLookResultSettings});
       }
       DrawSectionStackingResolution(text);
+      if (ui::SectionHeader("Game fixes & compatibility", ui::text::kFixesHint, ui::text::kResetFixes,
+                            AnyModified({kNrFixesSettings}), &reset)) {
+        ui::SubCaption(ui::text::kFixesHdr);
+        DrawSectionCodecCombo(text);
+        // Passes 2-4 already expose their independent controls in their own
+        // editor. These are the shared/first-pass compatibility controls.
+        DrawSectionHdrDetails(text);
+        DrawChainedHistory(text);
+      }
+      if (reset) ResetSettings({kNrFixesSettings});
     } else if (ui_menu_page == static_cast<int>(PanelPage::DIAGNOSTICS)) {
       if (ui::SectionCaption(ui::text::kDiagnostics, ui::text::kResetDiagnostics,
                              AnyModified({kDiagnosticsSettings}))) {
@@ -45052,7 +45066,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
       }
 
       if (ui::SectionHeader("Game fixes & compatibility", ui::text::kFixesHint, ui::text::kResetFixes,
-                            AnyModified({kFixesSettings}), &reset)) {
+                            AnyModified({kSceneCalibrationSettings}), &reset)) {
         {
           ui::StyleScope warning;
           warning.Color(ImGuiCol_Text, ui::CurrentTheme().warn);
@@ -45062,13 +45076,10 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
           ImGui::TextUnformatted(ui::Tr(ui::text::kFixesWarning));
           ImGui::PopTextWrapPos();
         }
-        ui::SubCaption(ui::text::kFixesHdr);
-        DrawSectionCodecCombo(text);
-        DrawSectionHdrDetails(text);
         ui::SubCaption(ui::text::kFixesGuides);
         DrawSectionGuideOverrides(text);
       }
-      if (reset) ResetSettings({kFixesSettings});
+      if (reset) ResetSettings({kSceneCalibrationSettings});
 
       if (ui::SectionHeader("Development & maintenance", nullptr, nullptr, false, &reset)) {
         DrawSectionLayoutToggle();
@@ -45143,15 +45154,19 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
     ui_reset_open = false;
   }
   const char* titles[] = {"Restore Quality and Multi-Pass defaults?", "Restore Quality and Multi-Pass defaults?",
-                          "Restore Advanced defaults?", "Restore all defaults?", "Restore frame generation defaults?", "Restore page defaults"};
+                          "Restore Advanced defaults?", "Restore all defaults?", "Restore frame generation defaults?",
+                          "Restore page defaults", "Restore page defaults", "Restore page defaults", "Restore page defaults"};
   const char* descriptions[] = {
       "Restore NR Balanced settings on this page. Keep saved profiles and other features.",
       "Restore NR Balanced settings on this page. Keep saved profiles and other features.",
       "Restore compatibility, HDR/depth/motion, hotkeys, screenshots and interface preferences. Quality, independent passes and diagnostic controls are kept.",
       "Restore this game's NR settings, compatibility, hotkeys, interface and diagnostics. The profile choices below are optional and apply in the same transaction. Attach-time support policies and unknown keys are kept.",
       "Restore only frame generation support, its engine and compatibility settings. NR, motion estimation and pass settings are kept.",
-      "Restore page defaults"};
-  const int target = std::clamp(ui_reset_target, 0, 5);
+      "Restore the Nexus settings on this page. Keep saved profiles and other pages.",
+      "Restore the Nexus settings on this page. Keep saved profiles and other pages.",
+      "Restore NR Balanced settings on this page. Keep saved profiles and other features.",
+      "Restore the Nexus settings on this page. Keep saved profiles and other pages."};
+  const int target = std::clamp(ui_reset_target, 0, ui::menu_navigation::kResetFrameGen);
   const auto reset_display = ImGui::GetIO().DisplaySize;
   const float width = (std::max)(1.f, (std::min)(ImGui::GetFontSize() * 34.f, reset_display.x * 0.94f));
   ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.f), ImVec2(width, reset_display.y * 0.9f));
@@ -45161,7 +45176,7 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
     ImGui::PushTextWrapPos(0.f);
     ImGui::TextWrapped("%s", ui::Tr(descriptions[target]));
     ImGui::Separator();
-    if (target != 5 && !profiles::UsesBalancedPageReset(target)) {
+    if (!ui::menu_navigation::IsPageReset(target) && !profiles::UsesBalancedPageReset(target)) {
       ImGui::Checkbox(ui::Tr("Restore all official profiles"), &ui_reset_restore_official);
       ui::ItemTooltip("%s", ui::Tr("Restore Lite, Balanced and Max to the latest official recipes and clear their personal changes."));
       ImGui::Checkbox(ui::Tr("Clear all custom profiles"), &ui_reset_clear_custom);

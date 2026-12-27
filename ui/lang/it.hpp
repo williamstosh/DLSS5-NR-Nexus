@@ -495,6 +495,7 @@ inline constexpr Translation kIt[] = {
     {"Enter a nonempty slot name within the length limit.", "Inserisci un nome dello slot non vuoto entro il limite di lunghezza."},
     {"Copies the original official template, without personal changes.", "Copia il modello ufficiale originale, senza modifiche personali."},
     {"Personal changes have been automatically saved.", "Le modifiche personali sono state salvate automaticamente."},
+    {"Restore the Nexus settings on this page. Keep saved profiles and other pages.", "Ripristina le impostazioni Nexus di questa pagina. Mantiene i profili salvati e le altre pagine."},
     {"Overview", "Panoramica"},
     {"Upscaling", "Upscaling"},
     {"Frame Gen", "Generazione frame"},

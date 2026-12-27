@@ -495,6 +495,7 @@ inline constexpr Translation kTr[] = {
     {"Enter a nonempty slot name within the length limit.", "Uzunluk sınırına uyan, boş olmayan bir yuva adı girin."},
     {"Copies the original official template, without personal changes.", "Kişisel değişiklikler olmadan özgün resmi şablonu kopyalar."},
     {"Personal changes have been automatically saved.", "Kişisel değişiklikler otomatik olarak kaydedildi."},
+    {"Restore the Nexus settings on this page. Keep saved profiles and other pages.", "Bu sayfadaki Nexus ayarlarını sıfırlar. Kaydedilmiş profilleri ve diğer sayfaları korur."},
     {"Overview", "Genel bakış"},
     {"Upscaling", "Ölçekleme"},
     {"Frame Gen", "Kare üretimi"},

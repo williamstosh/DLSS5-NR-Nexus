@@ -259,6 +259,33 @@
     }
   }
 
+  // New page transactions keep the immutable six slots and the other pages.
+  namespace menu = renodx::addons::dlss5::ui::menu_navigation;
+  const auto upscale_defaults = adapter::DefaultsDocument(menu::kResetUpscaling).settings;
+  const auto general_defaults = adapter::DefaultsDocument(menu::kResetGeneral).settings;
+  const auto nr_defaults = adapter::DefaultsDocument(menu::kResetNr).settings;
+  const auto fg_defaults = adapter::DefaultsDocument(menu::kResetFrameGen).settings;
+  Check(upscale_defaults.contains("NRUnifiedDLSSSR") && upscale_defaults.contains("NRVideoSRMode")
+            && !upscale_defaults.contains("NRSceneFeed") && !upscale_defaults.contains("NRHdrBackend"),
+        "Upscaling owns SR and VSR, not the scene feed or HDR converter.");
+  Check(general_defaults.contains("NRSceneFeed") && general_defaults.contains("NRHdrBackend")
+            && general_defaults.contains("NRFullscreenMode") && !general_defaults.contains("NRCodecMode")
+            && !general_defaults.contains("NRIndependentFG"),
+        "General owns scene data, HDR output and fullscreen rather than NR or FG internals.");
+  Check(nr_defaults.contains("NRCodecMode") && nr_defaults.contains("NRPasses")
+            && !nr_defaults.contains("NRMVecScaleX") && !nr_defaults.contains("NRUnifiedDLSSSR"),
+        "NR uses the Balanced picture and restores its own compatibility fields.");
+  Check(fg_defaults.contains("NRIndependentFG") && !fg_defaults.contains("NRSceneFeed")
+            && !fg_defaults.contains("NRFullscreenMode"), "FG defaults are scoped to FG settings.");
+  for (const int target : {menu::kResetUpscaling, menu::kResetGeneral, menu::kResetNr, menu::kResetFrameGen}) {
+    prepare(2);
+    const auto before = profile::state;
+    const auto running = config_values();
+    profile::RequestReset(target, true, true);
+    settle();
+    verify_reset(target, before, running);
+  }
+
   Check(!adapter::DefaultsDocument(0).settings.contains("NeuralUplift")
             && !adapter::DefaultsDocument(2).settings.contains("NeuralUplift"),
         "Neither picture nor Advanced page reset changes the pipeline master switch.");

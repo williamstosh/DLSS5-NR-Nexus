@@ -26,8 +26,11 @@
 
 namespace ui = renodx::addons::dlss5::ui;
 static_assert(ui::menu_navigation::PageAt(ui::menu_navigation::PagePosition(ui::menu_navigation::Page::GENERAL)) == ui::menu_navigation::Page::GENERAL);
-static_assert(ui::menu_navigation::ResetTarget(ui::menu_navigation::Page::GENERAL) == 2);
+static_assert(ui::menu_navigation::ResetTarget(ui::menu_navigation::Page::GENERAL) == ui::menu_navigation::kResetGeneral);
 static_assert(!ui::menu_navigation::ResetTarget(ui::menu_navigation::Page::DIAGNOSTICS));
+static_assert(!ui::menu_navigation::ResetTarget(ui::menu_navigation::Page::OVERVIEW));
+static_assert(ui::menu_navigation::kPageOrder.size() == 6);
+static_assert(ui::menu_navigation::PagePosition(ui::menu_navigation::Page::UPSCALING) == 2);
 
 int main() {
   IMGUI_CHECKVERSION();

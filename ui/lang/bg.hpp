@@ -495,6 +495,7 @@ inline constexpr Translation kBg[] = {
     {"Enter a nonempty slot name within the length limit.", "Въведете име на слота, което не е празно и е в рамките на ограничението за дължина."},
     {"Copies the original official template, without personal changes.", "Копира се оригиналният официален шаблон без лични промени."},
     {"Personal changes have been automatically saved.", "Личните промени са запазени автоматично."},
+    {"Restore the Nexus settings on this page. Keep saved profiles and other pages.", "Възстановява настройките на Nexus в тази страница. Запазва профилите и другите страници."},
     {"Overview", "Преглед"},
     {"Upscaling", "Мащабиране"},
     {"Frame Gen", "Кадри"},

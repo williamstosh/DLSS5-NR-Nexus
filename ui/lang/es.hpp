@@ -495,6 +495,7 @@ inline constexpr Translation kEs[] = {
     {"Enter a nonempty slot name within the length limit.", "Introduce un nombre de ranura no vacío que respete el límite de longitud."},
     {"Copies the original official template, without personal changes.", "Copia la plantilla oficial original, sin cambios personales."},
     {"Personal changes have been automatically saved.", "Los cambios personales se han guardado automáticamente."},
+    {"Restore the Nexus settings on this page. Keep saved profiles and other pages.", "Restaura los ajustes de Nexus de esta página. Conserva los perfiles guardados y las demás páginas."},
     {"Overview", "Resumen"},
     {"Upscaling", "Escalado"},
     {"Frame Gen", "Generación de fotogramas"},

@@ -495,6 +495,7 @@ inline constexpr Translation kFr[] = {
     {"Enter a nonempty slot name within the length limit.", "Saisissez un nom d’emplacement non vide qui respecte la limite de longueur."},
     {"Copies the original official template, without personal changes.", "Copie le modèle officiel d’origine, sans modifications personnelles."},
     {"Personal changes have been automatically saved.", "Les modifications personnelles ont été enregistrées automatiquement."},
+    {"Restore the Nexus settings on this page. Keep saved profiles and other pages.", "Réinitialise les réglages Nexus de cette page. Conserve les profils enregistrés et les autres pages."},
     {"Overview", "Aperçu"},
     {"Upscaling", "Mise à l’échelle"},
     {"Frame Gen", "Génération d’images"},

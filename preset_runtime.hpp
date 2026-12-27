@@ -326,9 +326,25 @@ inline presets::Document DefaultsDocument(int target) {
       owned = !runtime_policy && !game_quality && !ui::independent_fg_panel::OwnsSetting(key) && key != "NeuralUplift"
           && (rule.category == presets::FieldRule::COMPATIBILITY
           || (rule.category == presets::FieldRule::GENERAL && std::string_view(rule.group) != "Diagnostics"));
-    } else if (target == 5) {
-      owned = setting != nullptr && (IsDlssSrSetting(key) || key.starts_with("NRVideoSR"));
-    } else if (target == 4) {
+    } else if (target == ui::menu_navigation::kResetUpscaling) {
+      owned = setting != nullptr && IsDlssSrSetting(key);
+    } else if (target == ui::menu_navigation::kResetGeneral) {
+      const auto group = std::string_view(rule.group);
+      const bool calibration = key == "NRDepthMode" || key == "NRMVecScaleX" || key == "NRMVecScaleY";
+      const bool ui_preference = key == "UiTheme" || key == "UiLanguage" || key == "UiHudAnchor"
+          || key == "UiHudOffsetX" || key == "UiHudOffsetY";
+      // Scene and display settings are owned here. Old UI geometry, startup
+      // policies and external driver/source configuration aren't reset by this document.
+      owned = (setting != nullptr && (group == "Motion estimation" || group == "Scene data"
+          || IsHdrSetting(key) || calibration || key == "NRFullscreenMode"
+          || (rule.category == presets::FieldRule::GENERAL && group != "Diagnostics"
+              && key != "NeuralUplift"))) || ui_preference;
+    } else if (target == ui::menu_navigation::kResetNr) {
+      // The picture uses the immutable Balanced recipe below. Here reset only
+      // the independent NR compatibility controls actually drawn on its page.
+      owned = setting != nullptr && (std::ranges::find(kNrFixesSettings, setting) != std::end(kNrFixesSettings)
+          || setting == &kSetPresentEncoding || setting == &kSetPresentWhite || setting == &kSetPresentUiCorrection);
+    } else if (target == ui::menu_navigation::kResetFrameGen || target == 4) {
       owned = setting != nullptr && ui::independent_fg_panel::OwnsSetting(key);
     } else if (target == 3) {
       owned = setting != nullptr || key == "UiTheme" || key == "UiLanguage" || key == "UiMode"
@@ -365,7 +381,7 @@ inline presets::Document DefaultsDocument(int target) {
       document.settings[key] = defaults::kListStateMode;
     }
   }
-  if (profiles::UsesBalancedPageReset(target)) {
+  if (profiles::UsesBalancedPageReset(target) || target == ui::menu_navigation::kResetNr) {
     // Resolve the immutable official recipe, never the user's edited Slot.
     const auto balanced = profiles::Template(1, RegisteredProfileDefaults());
     for (const auto& [key, value] : balanced.items()) {
