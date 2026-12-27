@@ -810,8 +810,6 @@ struct PresentStream {
   float application_interval_ms = 0.f;
   temporal_guides::Sequence temporal_source;
   temporal_media::Resolution temporal_media_source;
-  std::shared_ptr<temporal_media::early_dx11::Route> temporal_media_route;
-  temporal_backend::MediaTicketDx12 temporal_media_ticket;
   temporal_media::PresentationTiming temporal_media_timing;
   temporal_media::PresentationMoment temporal_media_due;
   uint64_t temporal_epoch = 0;
@@ -5737,7 +5735,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   const bool estimation = TemporalGuideEstimationEnabled();
   const bool estimate_nr = estimation && target.guide_mode == kPresentGuidesOptional;
   const bool shared_policy_source = target.temporal_source_generation != 0
-      && target.temporal_source_sequence != 0 && target.temporal_media_ticket.sample == 0;
+      && target.temporal_source_sequence != 0;
   const std::optional<DepthPolicy> depth_policy = (shared_policy_source
       ? std::optional{RequestedTemporalDepthPolicy()} : std::nullopt);
   const bool needs_motion = estimate_nr && (!target.temporal_native_motion
@@ -5962,8 +5960,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       && slot->temporal_output.motion != nullptr;
   const bool bound_depth = (converted || needs_depth) && slot->temporal_output.depth_ready
       && slot->temporal_output.depth != nullptr
-      && (converted || !(guide_delivery != nullptr ? guide_delivery->native_depth : temporal_native_depth))
-      && (guide_delivery == nullptr || WaitForTemporalPresentDepth(native_queue, *guide_delivery));
+      && (converted || !(guide_delivery != nullptr ? guide_delivery->native_depth : temporal_native_depth));
   if (bound_motion) {
     motion = slot->temporal_output.motion;
     block.Set(NVSDK_NGX_Parameter_MotionVectors, motion);
@@ -5972,10 +5969,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     depth = slot->temporal_output.depth;
     block.Set(NVSDK_NGX_Parameter_Depth, depth);
   }
-  const bool bound_plane = recorded_depth_policy == DepthPolicy::FIXED_PLANE
-      || (guide_delivery != nullptr
-          ? guide_delivery->depth_binding == temporal_backend::client::DepthBindingDx12::FALLBACK_PLANE
-          : recorded_depth_policy == DepthPolicy::EVERY_FRAME);
+  const bool bound_plane = recorded_depth_policy == DepthPolicy::FIXED_PLANE;
   BindTemporalPresentGuides(&target, slot->temporal_output, bound_motion, bound_depth, bound_plane);
   const std::array temporal_models{stream.Handle(), stream.Handle(true)};
   ObserveTemporalGuideSources(temporal_models, &stream.temporal_guide_sources,
@@ -9056,7 +9050,6 @@ inline void RunPresentPath(
         && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire)
         && !stream.temporal_media_source.associated;
     target.temporal_delivery = &stream.temporal_delivery;
-    target.temporal_media_ticket = stream.temporal_media_ticket;
     if (!present_frame_policy::Known(target.base_frame)) {
       const auto group = RequestedStagePlan().At(stage_plan::Stage::PRESENT);
       target.base_frame = temporal_pair.current.source;

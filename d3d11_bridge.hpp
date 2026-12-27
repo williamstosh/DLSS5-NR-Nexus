@@ -2230,7 +2230,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       const bool estimation = TemporalGuideEstimationEnabled();
       const bool estimate_nr = estimation && present != nullptr && present->guide_mode == 0;
       const bool shared_policy_source = present != nullptr && present->temporal_source_generation != 0
-          && present->temporal_source_sequence != 0 && present->temporal_media_ticket.sample == 0;
+          && present->temporal_source_sequence != 0;
       const std::optional<DepthPolicy> depth_policy = (shared_policy_source
           ? std::optional{RequestedTemporalDepthPolicy()} : std::nullopt);
       const bool native_current = present != nullptr && (!shared_policy_source || present->temporal_native_current);
@@ -2420,7 +2420,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
               transition_guides(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
             temporal_backend::AmdFlowReceiptDx12 amd_flow;
-            const auto estimated = slot.temporal->Record(source_frame, &slot.temporal_output, &present->temporal_media_ticket,
+            const auto estimated = slot.temporal->Record(source_frame, &slot.temporal_output, nullptr,
                 &used_motion_source, amd_settings.refinement, &amd_flow, nullptr, depth_policy);
             const bool estimated_guides = estimated == temporal_backend::Result::READY
                 || estimated == temporal_backend::Result::WARMING;
@@ -2462,8 +2462,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       const bool bound_motion = guides_recorded && needs_motion && slot.temporal_output.motion_ready
           && slot.temporal_output.motion != nullptr;
       const bool bound_depth = guides_recorded && needs_depth && slot.temporal_output.depth_ready
-          && slot.temporal_output.depth != nullptr && !(early_guides != nullptr ? early_guides->native_depth : native_depth)
-          && (early_guides == nullptr || WaitForTemporalPresentDepth(bridge.queue, *early_guides));
+          && slot.temporal_output.depth != nullptr && !(early_guides != nullptr ? early_guides->native_depth : native_depth);
       if (present != nullptr) {
         if (bound_motion) {
           twins[at(ResourceKey::kMotionVectors)] = slot.temporal_output.motion;
@@ -2524,10 +2523,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         at_present.bridge_hdr_twin = (late_composed && ordinary_access != nullptr && !strict_delivery
             ? set->output12 : nullptr);
         if (present != nullptr) {
-          const bool bound_plane = recorded_depth_policy == DepthPolicy::FIXED_PLANE
-              || (early_guides != nullptr
-                  ? early_guides->depth_binding == temporal_backend::client::DepthBindingDx12::FALLBACK_PLANE
-                  : recorded_depth_policy == DepthPolicy::EVERY_FRAME);
+          const bool bound_plane = recorded_depth_policy == DepthPolicy::FIXED_PLANE;
           BindTemporalPresentGuides(&at_present, slot.temporal_output, bound_motion, bound_depth, bound_plane);
           using MotionSource = temporal_backend::MotionSourceDx12;
           const auto* bound_motion = twins[at(ResourceKey::kMotionVectors)];

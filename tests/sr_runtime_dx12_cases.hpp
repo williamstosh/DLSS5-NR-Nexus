@@ -462,7 +462,7 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
           .source_generation = 1, .source_sequence = 1, .width = WIDTH, .height = HEIGHT,
           .motion_ready = true, .depth_ready = true};
       delivery.motion_source = backend::MotionSourceDx12::NV_ESTIMATED;
-      delivery.depth_binding = client::DepthBindingDx12::CURRENT_OR_PLANE;
+      delivery.depth_binding = client::DepthBindingDx12::FIXED_PLANE;
       delivery.fence = lane.fence;
       delivery.value = 1;
       lane.slots[0] = std::make_unique<client::GuideSubmission::Slot>();
@@ -497,7 +497,7 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
           }};
       Check(lane.Submit(native_queue, {.color = output.Get(), .color_state = OUTPUT, .color_space = SPACE,
                 .source_generation = 1, .source_sequence = 1}, {}, &delivery, nullptr, 0, nullptr, {}, nullptr,
-                &edit, {}, nullptr, nullptr, false, false, backend::DepthPolicy::EVERY_FRAME)
+                &edit, {}, nullptr, nullptr, false, false, backend::DepthPolicy::FIXED_PLANE)
                 && turn.recorded && turn.committed && preparation.AcknowledgeTransfer(),
             "prepared DLAA evaluated and submitted a real RGB edit");
       for (auto* resource : {motion.Get(), depth.Get()}) {

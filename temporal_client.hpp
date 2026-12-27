@@ -51,9 +51,6 @@ struct Module {
   StageNvofWithDeviceIdentityDx12Fn stage_nvof_deferred = nullptr;
   DiscardNvofDx12Fn discard_nvof = nullptr;
   void (*release_completed_nvof_sources)(void*) noexcept = nullptr;
-  StageMediaDx12Fn stage_media = nullptr;
-  RecordMediaDx12Fn record_media = nullptr;
-  RetireMediaDx12Fn retire_media = nullptr;
   RecordAmdFlowDx12Fn record_amd_flow = nullptr;
   RecordSharedGuidesDx12Fn record_shared_guides = nullptr;
   ReadDepthCoverageDx12Fn read_depth_coverage = nullptr;
@@ -185,9 +182,6 @@ inline void Load() {
   candidate->discard_nvof = reinterpret_cast<DiscardNvofDx12Fn>(symbol("NexusTemporalDiscardNvofDx12"));
   candidate->release_completed_nvof_sources = reinterpret_cast<decltype(candidate->release_completed_nvof_sources)>(
       symbol("NexusTemporalReleaseCompletedNvofSourcesDx12"));
-  candidate->stage_media = reinterpret_cast<StageMediaDx12Fn>(symbol("NexusTemporalStageMediaDx12"));
-  candidate->record_media = reinterpret_cast<RecordMediaDx12Fn>(symbol("NexusTemporalRecordMediaDx12"));
-  candidate->retire_media = reinterpret_cast<RetireMediaDx12Fn>(symbol("NexusTemporalRetireMediaDx12"));
   candidate->read_amd_flow_status = reinterpret_cast<ReadAmdFlowStatusDx12Fn>(symbol("NexusTemporalReadAmdFlowStatusDx12"));
   candidate->query_amd_flow_completion = reinterpret_cast<QueryAmdFlowCompletionDx12Fn>(
       symbol("NexusTemporalQueryAmdFlowCompletionDx12"));
@@ -375,7 +369,7 @@ struct Dx12Context {
     }
   }
 
-  Result Record(FrameDx12 frame, OutputDx12* output, const MediaTicketDx12* media = nullptr,
+  Result Record(FrameDx12 frame, OutputDx12* output, const MediaTicketDx12* = nullptr,
                 MotionSourceDx12* motion_source = nullptr, AmdFlowRefinement refinement = AmdFlowRefinement::STANDARD,
                 AmdFlowReceiptDx12* receipt = nullptr, StandaloneDepthPrefixDx12* = nullptr,
                 std::optional<DepthPolicy> depth_policy = std::nullopt) {
@@ -392,11 +386,10 @@ struct Dx12Context {
           motion_source != nullptr ? motion_source : &local_source);
     }
     const bool body_only = frame.media_body.sample != 0;
-    const auto* ticket = (media != nullptr && media->sample != 0 ? media : nullptr);
     if (depth_policy && *depth_policy != DepthPolicy::INTERMITTENT && module->record_shared_guides == nullptr) {
       frame.want_estimated_depth = false;
     }
-    const bool shared_guides = depth_policy.has_value() && module->record_shared_guides != nullptr && ticket == nullptr;
+    const bool shared_guides = depth_policy.has_value() && module->record_shared_guides != nullptr;
     if (!body_only && (shared_guides || module->record_amd_flow != nullptr)) {
       MotionSourceDx12 local_source;
       AmdFlowReceiptDx12 local_receipt;
@@ -407,16 +400,13 @@ struct Dx12Context {
         result = module->record_shared_guides(native, &frame, refinement, output,
                                                recorded_source, recorded_receipt, nullptr, DepthPolicy::FIXED_PLANE);
       } else {
-        result = module->record_amd_flow(native, &frame, ticket, refinement, output, recorded_source, recorded_receipt);
+        result = module->record_amd_flow(native, &frame, nullptr, refinement, output, recorded_source, recorded_receipt);
       }
       if (analysis != requested_analysis && *recorded_source == MotionSourceDx12::AMD_ESTIMATED
           && recorded_receipt->fallback == AmdFlowFallback::NONE) {
         recorded_receipt->fallback = AmdFlowFallback::ANALYSIS_UNAVAILABLE;
       }
       return result;
-    }
-    if (ticket != nullptr && module->record_media != nullptr) {
-      return module->record_media(native, &frame, ticket, output);
     }
     if (motion_source != nullptr && module->record_motion_source != nullptr) {
       const auto result = module->record_motion_source(native, &frame, output, motion_source);
@@ -458,11 +448,6 @@ enum class DepthBindingDx12 : uint8_t {
   UNAVAILABLE,
   NATIVE,
   FIXED_PLANE,
-  FALLBACK_PLANE,
-  // The scheduled surface is safe by its first GPU read. Raw coverage
-  // identifies the selected branch after the writer retires.
-  CURRENT_OR_PLANE,
-  REPROJECTED_OR_PLANE,
 };
 
 struct Delivery {
@@ -485,10 +470,6 @@ struct Delivery {
   NvofOutcomeDx12 nvof;
   NvofSettingsReceiptDx12 nvof_settings;
   MotionSourceDx12 motion_source = MotionSourceDx12::UNAVAILABLE;
-  bool standalone_estimate_requested = false;
-  StandaloneEstimatedGuidesDx12 standalone_estimate;
-  Microsoft::WRL::ComPtr<ID3D12Fence> standalone_depth_fence;
-  uint64_t standalone_depth_value = 0;
   std::optional<DepthPolicy> depth_policy;
   DepthBindingDx12 depth_binding = DepthBindingDx12::UNAVAILABLE;
   AmdAnalysisUse amd_analysis;
@@ -527,9 +508,7 @@ struct Delivery {
     if (context == nullptr || context->native == nullptr || context->module->read_depth_coverage == nullptr) {
       return DepthCoverage::UNAVAILABLE;
     }
-    return context->module->read_depth_coverage(context->native, &guides,
-        standalone_depth_fence != nullptr ? standalone_depth_fence.Get() : fence.Get(),
-        standalone_depth_fence != nullptr ? standalone_depth_value : value);
+    return context->module->read_depth_coverage(context->native, &guides, fence.Get(), value);
   }
 };
 
@@ -897,16 +876,14 @@ struct GuideSubmission {
         slot->ReleaseEdit();
       }
     }
-    if (delivery != nullptr && delivery->fence.Get() == fence.Get() && completed >= delivery->value
-        && (delivery->standalone_depth_fence == nullptr
-            || delivery->standalone_depth_fence->GetCompletedValue() >= delivery->standalone_depth_value)) {
+    if (delivery != nullptr && delivery->fence.Get() == fence.Get() && completed >= delivery->value) {
       *delivery = {};
     }
   }
 
   bool Submit(ID3D12CommandQueue* owner, FrameDx12 frame, Shader shader, Delivery* delivery,
               ID3D12Fence* input_fence = nullptr, uint64_t input_value = 0,
-              const MediaTicketDx12* media = nullptr, NvofOptionDx12 nvof = {},
+              const MediaTicketDx12* = nullptr, NvofOptionDx12 nvof = {},
               const Shader* camera = nullptr, const SceneEditDx12* edit = nullptr,
               AmdAnalysisSettings amd_settings = {}, const Shader* camera_depth_domain = nullptr,
               ReadPoint* read_point = nullptr, bool = false, bool = false,
@@ -922,7 +899,7 @@ struct GuideSubmission {
     }
     if (native_only) {
       if (frame.native_motion == nullptr || frame.native_depth == nullptr || edit != nullptr
-          || frame.media_body.sample != 0 || (media != nullptr && media->sample != 0)
+          || frame.media_body.sample != 0
           || (frame.motion_includes_jitter && (!frame.native_jitter_known
               || !std::isfinite(frame.native_jitter_u) || !std::isfinite(frame.native_jitter_v)))) return false;
       frame.want_estimated_depth = false;
@@ -962,10 +939,7 @@ struct GuideSubmission {
     if (!SealTail()) return false;
     const auto completed = fence->GetCompletedValue();
     const bool body_only = frame.media_body.sample != 0;
-    const bool confirmed_media = media != nullptr && media->sample != 0;
-    if (confirmed_media) {
-      depth_policy.reset();
-    } else if (depth_policy.has_value()) {
+    if (depth_policy.has_value()) {
       depth_policy = DepthPolicy::FIXED_PLANE;
     }
     if (depth_policy.has_value() && !body_only) {
@@ -981,9 +955,8 @@ struct GuideSubmission {
           auto* slot = slots[index].get();
           if (slot == nullptr || slot->guide_value != delivery->value || slot->source != delivery->context) continue;
           frame.slot = index;
-          const ReadPoint depth_ready{.fence = delivery->standalone_depth_fence, .value = delivery->standalone_depth_value};
           if (!QueueSceneEdit(slot, frame, delivery->guides, delivery->motion_source, delivery->depth_binding,
-                              depth_ready, *edit, completed)) return true;
+                              *edit, completed)) return true;
           tail_slot = index;
           slot->fence_value = slot->edit_value = ++submitted;
           if (read_point != nullptr) *read_point = {.fence = fence, .value = submitted};
@@ -1019,7 +992,7 @@ struct GuideSubmission {
       slot.xefg_snapshot_commands.Reset();
       slot.xefg_snapshot.reset();
     }
-    bool snapshot_available = snapshot_for_xefg && edit == nullptr && !confirmed_media && !body_only
+    bool snapshot_available = snapshot_for_xefg && edit == nullptr && !body_only
         && depth_policy.has_value() && frame.native_motion == nullptr && frame.native_depth == nullptr
         && (slot.xefg_snapshot == nullptr || slot.xefg_snapshot.use_count() == 1);
     if (snapshot_available && slot.xefg_snapshot == nullptr) {
@@ -1092,7 +1065,7 @@ struct GuideSubmission {
       }
       if (count != 0) frame.commands->ResourceBarrier(count, transitions.data());
     }
-    const auto result = producer->Record(frame, &output, media, &motion_source, settings.refinement, &amd_flow,
+    const auto result = producer->Record(frame, &output, nullptr, &motion_source, settings.refinement, &amd_flow,
                                         nullptr, depth_policy);
     if (count != 0) {
       for (UINT i = 0; i < count; ++i) {
@@ -1168,7 +1141,6 @@ struct GuideSubmission {
     slot.source = std::move(producer);
     slot.inputs = {frame.color, frame.native_motion, frame.native_depth};
     slot.input_fence = input_fence;
-    ReadPoint depth_ready;
     ID3D12CommandList* lists[]{slot.commands.Get()};
     const auto commit_camera = slot.source->module->commit_camera;
     if (early_camera_completion && !body_only && camera != nullptr && commit_camera != nullptr
@@ -1287,7 +1259,7 @@ struct GuideSubmission {
     }
     // The SDK reads the ordered guide pair, including the fixed plane when needed.
     const bool claimed_edit = edit != nullptr && (!depth_policy.has_value() || depth_binding != DepthBindingDx12::UNAVAILABLE)
-        && QueueSceneEdit(&slot, frame, output, motion_source, depth_binding, depth_ready, *edit, completed);
+        && QueueSceneEdit(&slot, frame, output, motion_source, depth_binding, *edit, completed);
     tail_slot = index;
     next_guide_slot = (index + 1) % RING_SIZE;
     slot.fence_value = slot.guide_value = ++submitted;
@@ -1328,10 +1300,6 @@ struct GuideSubmission {
     delivery->nvof = nvof_outcome;
     delivery->nvof_settings = nvof_settings;
     delivery->motion_source = motion_source;
-    delivery->standalone_estimate_requested = false;
-    delivery->standalone_estimate = {};
-    delivery->standalone_depth_fence = std::move(depth_ready.fence);
-    delivery->standalone_depth_value = depth_ready.value;
     delivery->depth_policy = adopted_policy;
     delivery->depth_binding = depth_binding;
     delivery->amd_analysis = ObserveAmdAnalysis(slot.source->analysis, {.width = slot.source->width, .height = slot.source->height},
@@ -1361,7 +1329,7 @@ struct GuideSubmission {
 
  private:
   bool QueueSceneEdit(Slot* slot, FrameDx12 frame, const OutputDx12& guides, MotionSourceDx12 motion_source,
-                      DepthBindingDx12 depth_binding, const ReadPoint& depth_ready, const SceneEditDx12& edit,
+                      DepthBindingDx12 depth_binding, const SceneEditDx12& edit,
                       uint64_t completed) {
     if (edit.record == nullptr || edit.settle == nullptr || completed == UINT64_MAX || completed < slot->edit_value) return false;
     auto* recording_device = (edit.recording_device != nullptr ? edit.recording_device : device.Get());
@@ -1390,7 +1358,7 @@ struct GuideSubmission {
     const bool recorded = edit.record(edit.context, queue.Get(), frame, scene_guides, motion_source, depth_binding);
     const auto closed = frame.commands->Close();
     if (!recorded) return false;
-    if (FAILED(closed) || (depth_ready && FAILED(queue->Wait(depth_ready.fence.Get(), depth_ready.value)))) {
+    if (FAILED(closed)) {
       edit.settle(edit.context, false, nullptr, 0);
       return false;
     }

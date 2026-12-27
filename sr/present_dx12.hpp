@@ -53,10 +53,7 @@ class PresentSr {
     observation.guide_height = guides.height;
     switch (delivery->depth_binding) {
       case Depth::NATIVE: observation.sr_depth = "native"; break;
-      case Depth::CURRENT_OR_PLANE: observation.sr_depth = "current_or_plane"; break;
-      case Depth::REPROJECTED_OR_PLANE: observation.sr_depth = "reprojected_or_plane"; break;
       case Depth::FIXED_PLANE: observation.sr_depth = "fixed_plane"; break;
-      case Depth::FALLBACK_PLANE: observation.sr_depth = "fallback_plane"; break;
       default: return {.result = Result::UNSUPPORTED, .reason = "depth_provenance_missing"};
     }
     const bool nvof = delivery->motion_source == Motion::NV_ESTIMATED;

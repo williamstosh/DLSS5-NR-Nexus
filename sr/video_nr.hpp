@@ -68,7 +68,6 @@ class D3DGuides {
             || !renodx::utils::directx::SameNativeObject(device.Get(), producer.device.Get())
             || (completed < delivery.value && FAILED(frame.queue->Wait(delivery.fence.Get(), delivery.value)))) return;
       }
-      if (delivery.guides.depth_ready && !WaitForTemporalPresentDepth(frame.queue, delivery)) return;
       reader_ = producer.ReserveReader(delivery);
       if (reader_) {
         delivery_ = delivery;
@@ -504,7 +503,7 @@ class NrStages {
       target.temporal_source_sequence = guides->source_sequence;
       using Binding = temporal_backend::client::DepthBindingDx12;
       BindTemporalPresentGuides(&target, *guides, motion_ready, depth_ready,
-          delivery->depth_binding == Binding::FIXED_PLANE || delivery->depth_binding == Binding::FALLBACK_PLANE);
+          delivery->depth_binding == Binding::FIXED_PLANE);
     }
     const std::array handles{stream.Handle()};
     ObserveTemporalGuideSources(handles, &stream.temporal_guide_sources, native_motion ? 1u : motion_ready ? 4u : 0u);

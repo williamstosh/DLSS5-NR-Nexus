@@ -190,7 +190,6 @@
 #include "temporal_guides.hpp"
 #include "temporal/opti_ffx.hpp"
 #include "temporal/media_mf.hpp"
-#include "temporal/media_early_owner.hpp"
 #include "temporal_media_commands.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "nr_fg_output_marker.hpp"
@@ -1475,7 +1474,6 @@ struct PresentTarget {
   ID3D12CommandQueue* early_dx11_guide_queue = nullptr;
   DXGI_COLOR_SPACE_TYPE early_dx11_guide_color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   temporal_backend::client::Delivery* temporal_delivery = nullptr;
-  temporal_backend::MediaTicketDx12 temporal_media_ticket;
   Dx11PreEffectsFallback* dx11_pre_effects = nullptr;
   ID3D12Resource* temporal_confidence = nullptr;
   uintptr_t swapchain_identity = 0;
@@ -3615,15 +3613,6 @@ inline void BindTemporalPresentGuides(PresentTarget* target, const temporal_back
   } else if (!target->temporal_native_depth) {
     target->control_mask_present_estimated_depth = nullptr;
   }
-}
-
-inline bool WaitForTemporalPresentDepth(ID3D12CommandQueue* queue, const temporal_backend::client::Delivery& delivery) {
-  const auto& fence = delivery.standalone_depth_fence;
-  if (fence == nullptr) return true;
-  const uint64_t completed = fence->GetCompletedValue();
-  return delivery.standalone_depth_value != 0 && completed != UINT64_MAX
-      && (completed >= delivery.standalone_depth_value
-          || SUCCEEDED(queue->Wait(fence.Get(), delivery.standalone_depth_value)));
 }
 
 inline bool MigrateControlMaskDepthDefaults(float* depth_near, float* depth_far) {

@@ -6661,9 +6661,6 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       constexpr uint64_t color_generation = 23;
       Check(SUCCEEDED(application_color->SetPrivateData(native::kAdaptiveOutputIdentityGuid, sizeof(color_generation),
                                                           &color_generation)), "give the real color resource its owner generation");
-      ComPtr<ID3D12Fence> model_fence;
-      Check(SUCCEEDED(gpu.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&model_fence))),
-            "mixed XeFG depth has a separate model fence");
       auto context = std::make_shared<backend::client::Dx12Context>(gpu.device.Get(), width, height, color_format, backend::Shader{});
       context->module = std::make_shared<backend::client::Module>();
       auto& delivery = window.temporal_delivery;
@@ -6673,9 +6670,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       delivery.fence = gpu.fence;
       delivery.value = 8;
       delivery.motion_source = backend::MotionSourceDx12::NATIVE;
-      delivery.depth_policy = backend::DepthPolicy::EVERY_FRAME;
-      delivery.standalone_depth_fence = model_fence;
-      delivery.standalone_depth_value = 11;
+      delivery.depth_policy = backend::DepthPolicy::FIXED_PLANE;
       auto proof = std::make_shared<native::StreamlineCameraFrame>();
       proof->confirmed = true;
       proof->configuration = native::configuration_generation.load();
@@ -6706,22 +6701,20 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         native::ResolveStandaloneXeFGInputs(&frame, nullptr, &inputs, nullptr);
         return inputs;
       };
-      for (const auto policy : {backend::DepthPolicy::EVERY_FRAME, backend::DepthPolicy::INTERMITTENT,
-                               backend::DepthPolicy::FIXED_PLANE}) {
-        delivery.depth_policy = policy;
+      {
         const auto inputs = resolve();
         Check(inputs.camera.available && inputs.camera.view[12] == .2f
                   && inputs.camera.jitter_pixels == std::array{.25f, -.125f}
                   && std::abs(inputs.camera.projection[10] - -.02f) < 1e-5f && inputs.camera.projection[14] == .60f
                   && inputs.relative_depth_device_scale && std::abs(*inputs.relative_depth_device_scale - .58f) < 1e-5f
-                  && inputs.shared_depth_policy == policy && inputs.estimate_reference_sequence == 3,
+                  && inputs.shared_depth_policy == backend::DepthPolicy::FIXED_PLANE && inputs.estimate_reference_sequence == 3,
               "native motion plus shared depth keeps the real camera, phase and projected depth encoding");
         Check(inputs.motion.texture == motion.Get() && inputs.depth.texture == depth.Get()
                   && inputs.motion.offset.x == 0 && inputs.motion.offset.y == 0
                   && inputs.motion.extent.x == width && inputs.motion.extent.y == height
                   && inputs.guides_fence == gpu.fence.Get() && inputs.guides_value == 8
-                  && inputs.depth.producer_fence == model_fence.Get() && inputs.depth.producer_value == 11,
-              "native motion and shared depth keep the admitted view and their ordered GPU dependencies");
+                  && inputs.depth.producer_fence == nullptr && inputs.depth.producer_value == 0,
+              native motion and fixed plane share the same ordered guide dependency");
       }
       {
         namespace xefg = backend::standalone_xefg;
@@ -6766,7 +6759,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           Check(!adapt() && submitter.submitted == 0, "native-only FG cannot estimate missing jitter");
           source.native_jitter_known = true;
           Check(adapt() && adapted.context->native_only && !adapted.context->estimates_depth
-                    && !adapted.standalone_estimate_requested && adapted.motion_source == backend::MotionSourceDx12::NATIVE
+                    && adapted.motion_source == backend::MotionSourceDx12::NATIVE
                     && adapted.depth_binding == backend::client::DepthBindingDx12::NATIVE && adapted.HasGuides(7, 4),
                 "the native-only companion records and submits without any estimation entry");
           wait_present_fence(adapted.fence.Get(), adapted.value);
@@ -6907,8 +6900,6 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         const auto previous = delivery;
         const auto previous_camera = window.standalone_explicit_camera;
         window.standalone_explicit_camera = {};
-        delivery.standalone_depth_fence.Reset();
-        delivery.standalone_depth_value = 0;
         delivery.native_depth = true;
         delivery.native_depth_inverted = false;
         delivery.native_depth_convention_known = true;
@@ -6994,7 +6985,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
               "the estimated reverse-Z projection and depth domain are unchanged");
         Check(estimated.estimate_reference_sequence == 3
                   && estimated.shared_depth_policy == backend::DepthPolicy::FIXED_PLANE
-                  && estimated.depth.producer_fence == model_fence.Get() && estimated.depth.producer_value == 11,
+                  && estimated.depth.producer_fence == nullptr && estimated.depth.producer_value == 0,
               "an identity virtual view preserves the matched estimated depth and producer dependency");
       }
       pair.continuous = false;

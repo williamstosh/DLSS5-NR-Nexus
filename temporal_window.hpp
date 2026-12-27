@@ -1100,7 +1100,6 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.standalone_depth_sources = {};
       stream.standalone_camera_samples_sequence = 0;
     }
-    stream.temporal_media_ticket = {};
     stream.temporal_delivery.edited = false;
     stream.temporal_delivery.nr_workload = 0;
     stream.temporal_delivery.nr_used_estimated_guides = false;
@@ -1152,7 +1151,6 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.temporal_source_new = false;
       stream.temporal.reset();
       stream.temporal_delivery = {};
-      stream.temporal_media_route.reset();
       stream.temporal_body_submission.RetireCompleted(&stream.temporal_body_delivery);
       return;
     }
@@ -1182,7 +1180,6 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           .source_sequence = stream.application_sequence};
     }
     if (!stream.temporal_media_source.associated) {
-      stream.temporal_media_route.reset();
       if (const auto media = temporal_media::registry.Inspect(media_resource);
           media && !media->metadata.public_pts && !media->body_evidence) {
         stream.temporal_source_new = false;
@@ -1225,15 +1222,6 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     if (stream.temporal_source_new && !stream.temporal_source.pair.continuous) {
       ++stream.temporal_epoch;
       stream.dx11_ordered_sr_primary = {};
-    }
-    if (api == reshade::api::device_api::d3d11) {
-      const bool nr_guides = nr_present && present_guides.load(std::memory_order_relaxed) == kPresentGuidesOptional;
-      const auto& guide_context = (nr_present && stream.temporal_delivery.context != nullptr
-                                       ? stream.temporal_delivery.context : stream.standalone_guides.context);
-      stream.temporal_media_ticket = temporal_media::early_dx11::Observe(
-          stream.temporal_media_source, stream.temporal_source.pair, stream.temporal_source_new,
-          space == reshade::api::color_space::srgb && (nr_guides || (stream.temporal_fg_owner && !color_only)),
-          guide_context, &stream.temporal_media_route);
     }
     const auto sequence = stream.temporal_source.pair.current.source.sequence;
     if (((stream.temporal_fg_owner && !vfg_window) || dlaa_consumer || video_guides)
@@ -2636,7 +2624,7 @@ inline bool PrepareIndependentWindow(
     stream.standalone_submission.Submit(bridge.queue, {.color = bridge_frame->pre_effects_color, .color_state = bridge_frame->pre_effects_state, .color_space = bridge_frame->pre_effects_color_space, .source_generation = stream.temporal_epoch, .source_sequence = sequence, .reset = !pair.continuous, .visible_x = pair.current.region.x, .visible_y = pair.current.region.y, .visible_width = pair.current.region.width, .visible_height = pair.current.region.height},
                                         {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, delivery,
                                         bridge_frame->pre_effects_fence, bridge_frame->pre_effects_value,
-                                        &stream.temporal_media_ticket, RequestedTemporalNvof(),
+                                        nullptr, RequestedTemporalNvof(),
                                         (standalone_xefg && !virtual_view && !stream.temporal_media_source.associated
                                              ? &kStandaloneCameraShader : nullptr),
                                         nullptr, RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader,
@@ -2666,9 +2654,7 @@ inline bool PrepareIndependentWindow(
             && depth.Width == motion.Width && depth.Height == motion.Height
             && depth.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && depth.DepthOrArraySize == 1
             && depth.SampleDesc.Count == 1 && (depth.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0;
-        const bool ordered = full_depth && (delivery->standalone_depth_fence == nullptr
-            || (bridge_frame != nullptr && WaitForTemporalPresentDepth(bridge.queue, *delivery)));
-        if (!ordered) {
+        if (!full_depth) {
           if (native_only) return false;
           // The independent FSR owner supplies a plane over the full Prepare raster.
           frame->depth = nullptr;
@@ -2705,7 +2691,7 @@ inline bool PrepareIndependentWindow(
   }
   if (standalone_xefg && source_frame != nullptr && trace::Enabled()) {
     const bool motion_bound = prepared && frame->enabled && frame->motion != nullptr
-        && (frame->motion == delivery->guides.motion || frame->motion == delivery->standalone_estimate.motion);
+        && frame->motion == delivery->guides.motion;
     const auto* read = (private_guides.frame == temporal_backend::standalone_xefg_camera::FrameId{stream.temporal_epoch, sequence}
         ? private_guides.read.get() : nullptr);
     const auto capture = std::ranges::find(present_guide_sets, read ? read->capture_serial : 0, &PresentGuideSet::serial);
@@ -2795,7 +2781,7 @@ inline bool PrepareIndependentWindow(
     prepare_receipt->pre_effects_not_read = true;
   }
   if (prepared && frame->enabled && frame->motion != nullptr
-      && (frame->motion == delivery->guides.motion || frame->motion == delivery->standalone_estimate.motion)
+      && frame->motion == delivery->guides.motion
       && delivery->motion_source != temporal_backend::MotionSourceDx12::UNAVAILABLE) {
     stream.prepared_fg_motion = {.epoch = frame->source_epoch, .sequence = frame->source_sequence,
                                  .source = delivery->motion_source, .amd_analysis = delivery->amd_analysis};
@@ -3515,8 +3501,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
     const bool shared_depth_with_native_motion = shared_estimate && delivery.motion_source == MotionSourceDx12::NATIVE;
     const auto& pair = state.temporal_source.pair;
     if (shared_estimate && (frame->motion == nullptr || frame->depth == nullptr || !delivery.guides.motion_ready
-        || !delivery.guides.depth_ready || !pair.continuous || pair.previous.source.sequence == 0
-        || (delivery.standalone_depth_fence == nullptr) != (delivery.standalone_depth_value == 0))) return;
+        || !delivery.guides.depth_ready || !pair.continuous || pair.previous.source.sequence == 0)) return;
     if (!shared_depth_with_native_motion && shared_estimate) {
       // The producer resolves missing pixels to a whole-domain plane before the Tag list can read it.
       const bool has_pair = frame->motion != nullptr && frame->depth != nullptr;
@@ -3532,8 +3517,6 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
             || reference_sequence == 0 || !map_inputs()) return;
         inputs->guides_fence = delivery.fence.Get();
         inputs->guides_value = delivery.value;
-        inputs->depth.producer_fence = delivery.standalone_depth_fence.Get();
-        inputs->depth.producer_value = delivery.standalone_depth_value;
         inputs->early_guides = delivery.xefg_snapshot;
         inputs->estimate_reference_sequence = reference_sequence;
         inputs->shared_depth_policy = delivery.depth_policy;
@@ -3707,8 +3690,6 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       if (!jitter || !depth_scale) return;
       inputs->shared_depth_policy = delivery.depth_policy;
       inputs->relative_depth_device_scale = *depth_scale;
-      inputs->depth.producer_fence = delivery.standalone_depth_fence.Get();
-      inputs->depth.producer_value = delivery.standalone_depth_value;
       inputs->estimate_reference_sequence = pair.previous.source.sequence;
     }
     std::copy(std::begin(camera.view), std::end(camera.view), std::begin(inputs->camera.view));
