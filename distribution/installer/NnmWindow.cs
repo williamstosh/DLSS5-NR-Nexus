@@ -317,7 +317,19 @@ namespace NexusSetup
             components.Children.Clear();
             if(plan!=null){
                 foreach(var item in plan.Assets??new List<NnmAssetPlan>()) {
-                    var l=Label(item.Name+"   "+T(item.Status)+"  "+FormatBytes(item.DownloadBytes),13);l.Margin=new Thickness(0,4,0,4);components.Children.Add(Box(l,Surface,6));
+                    string name=item.Name;
+                    string component=name.EndsWith("-manifest.json",StringComparison.OrdinalIgnoreCase)?"NR Nexus · Manifest":
+                        name.StartsWith("Bridge-Nexus",StringComparison.OrdinalIgnoreCase)?"NR Nexus Bridge":
+                        name.StartsWith("ReShade_Setup",StringComparison.OrdinalIgnoreCase)?"ReShade":
+                        name.IndexOf("Nexus",StringComparison.OrdinalIgnoreCase)>=0?"NR Nexus · "+T("Runtime"):name;
+                    var l=Label(component+"   "+T(item.Status)+(item.DownloadBytes>0?"  "+FormatBytes(item.DownloadBytes):""),13);l.ToolTip=name;l.Margin=new Thickness(8,4,8,4);components.Children.Add(Box(l,Surface,6));
+                }
+                var graphics=plan.Raw.Obj("inspection").Obj("graphicsPlan");
+                if(graphics.Str("action")=="reuse"){
+                    var existing=Label(plan.Route+"   "+T("Reuse"),13);existing.ToolTip=graphics.Str("message");existing.Margin=new Thickness(8,4,8,4);components.Children.Add(Box(existing,Surface,6));
+                }
+                if(Installed(plan)&&plan.Assets.Count==0){
+                    var installed=Label("NR Nexus   "+T("Installed")+"  "+plan.InstalledVersion,13);installed.Margin=new Thickness(8,4,8,4);components.Children.Add(Box(installed,Surface,6));
                 }
                 components.Children.Add(Label(T("Startup")+": "+T(plan.Startup),13,Muted));
                 if(!String.IsNullOrWhiteSpace(plan.Reason))components.Children.Add(Label(T(plan.Reason),13,Muted));if(!String.IsNullOrWhiteSpace(lastError)){components.Children.Add(Label(T("Error")+": "+lastError,13,Muted));components.Children.Add(Btn("Feedback","FailureFeedback",ShowFeedback));}
