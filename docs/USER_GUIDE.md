@@ -36,7 +36,13 @@ Use Windows x64 and check the [GPU and driver requirements](https://github.com/w
 
 RHI 2.9.7.2 or later uses the full package for a cold install and reuses matching runtime files for smaller Core updates. It also supports installing `NR Nexus.fx`. If RHI leaves an existing player-managed shader folder unchanged, the optional manual step below installs the effect. For Vulkan games installed through RHI, skip the ZIP's Vulkan scripts.
 
-##
+#### 2. Install and configure with NR Nexus Manager (upcoming)
+
+RHI is recommended; NNM is an independent second option. Download the matching Manager EXE from a release that includes it. Open it, select the game (or the actual game EXE), choose a renderer only if required, and review the components and download size. Click **Install** and confirm once. NNM prepares the correct official host, Nexus runtime and, when needed, the converter and Bridge. Use **Launch** for the manager's normal or private-layer startup method. Exact availability depends on the installed version and verified route.
+
+Use **Settings and presets** to edit the selected game's supported parameters. Save changes for the next startup; an uninstalled game's draft remains pending until the real version and owner are confirmed. The newer game preset and NR profile are independent when supported. If the game has changed the same setting, compare the values before saving. NNM does not take over an RHI-managed installation. Use **Update**, **Uninstall**, or **Recover** for managed installations after exiting the game. Borrowed/shared components and externally changed files are retained according to the actual ownership record. **Settings** accepts matching official cached/offline assets. **Feedback** lets you edit a redacted report and copy it or open a blank public issue; it does not submit or upload automatically. Existing v2.3.0 and manual ZIP instructions remain below.
+
+NNM checks the official stable Release for a newer Manager when opened. Choose **Update Manager** when it appears, review the version and download size, and confirm. NNM verifies the published SHA-256, replaces only its own executable, then restarts. A failed download or replacement preserves the prior Manager and your per-game files and settings. You can also check manually in **Settings**.
 
 #### 3. Install, upgrade or remove manually (alternative)
 
@@ -1127,7 +1133,13 @@ Full reset retains support policies EnableHooks/DX11Source/ForeignNr, exception 
 
 RHI 2.9.7.2 或更新版本冷安装使用完整包，后续更新可复用匹配运行库并下载较小 Core 包，也支持安装 `NR Nexus.fx`。如果 RHI 保留了已有的玩家管理着色器文件夹，可按下方手动步骤安装该效果。Vulkan 游戏使用 RHI 安装时，无需运行主包里的 Vulkan 脚本。
 
-##
+#### 2. 使用 NR Nexus Manager 安装与设置（待发布）
+
+首选 RHI；NNM 是独立第二入口。从包含 Manager 的对应发行版本下载 EXE 并打开。选中游戏（或实际游戏 EXE），只在需要时选择渲染接口，核对组件及下载体积，点击**安装**并确认一次。NNM 准备正确的官方宿主、Nexus 运行库，按需安装兼容层和 Bridge。点击**启动游戏**可使用正常或私有 Vulkan 层启动方式；具体能力取决于已安装版本和实际验证路线。
+
+通过**设置与预设**在游戏启动前编辑适用参数。保存后下次启动生效；未安装游戏的草稿在核对实际版本和配置归属后等待应用。支持的新版本中，全链路预设与 NR 画质方案可独立选择。游戏内同一参数发生变化时，比较当前值和本轮设置后再保存。NNM 不接管 RHI 管理的安装。退出游戏后，可管理本次安装的**更新／卸载／恢复**；借用、共享和外部修改的组件按实际归属保留。**设置**支持匹配的官方离线资产；**问题反馈**提供可编辑的脱敏预览，可复制或打开公开问题草稿，不会自动提交或上传。已有 v2.3.0 及手动 ZIP 方法仍见下文。
+
+NNM 打开时会检查 GitHub 官方稳定版本中是否有新版管理器。出现**更新管理器**后核对版本及下载大小，确认即可；NNM 核验发布资产的 SHA-256，仅更新管理器 EXE 并重新启动。下载或替换失败时保留原管理器，同时保留游戏文件和设置。也可在**设置**中手动检查管理器更新。
 
 #### 3. 手动安装、升级或卸载（备选）
 
