@@ -112,6 +112,18 @@ class ConsumptionTests(unittest.TestCase):
                            dict(candidate=12), dict(single_sr=False), dict(forwarded=False)):
                 with self.subTest(edit=change), patch.dict(reader, change):
                     self.assertEqual(self.window()['outputs'][0]['nr_reader_edges'][1], 'unverified')
+        with patch.dict(reader, dict(sdk_snapshot=True, ordered_scene=False, ordered_capture=0, single_view_submit=False)):
+            self.assertEqual(self.window()['outputs'][0]['nr_reader_edges'][1], 'sdk_game_waited')
+            with patch.dict(reader, dict(single_view_submit=True, same_queue=True, game_waited=False, writes=2)):
+                row = self.window()['outputs'][0]
+                self.assertEqual(row['nr_reader_edges'][1], 'sdk_same_queue')
+                self.assertNotIn('last', row['consumers']['nr'])
+            with patch.dict(reader, dict(single_sr=False)):
+                self.assertEqual(self.window()['outputs'][0]['nr_reader_edges'][1], 'sdk_game_waited')
+            for change in (dict(game_waited=False), dict(single_view_submit=True), dict(forwarded=False),
+                           dict(candidate=12), dict(same_queue=0), dict(ordered_scene=1)):
+                with self.subTest(edit=change), patch.dict(reader, change):
+                    self.assertEqual(self.window()['outputs'][0]['nr_reader_edges'][1], 'unverified')
         for change in (dict(sequence=8), dict(same_sequence=False), dict(submitted_writes=2),
                        dict(ordered_capture=4), dict(game_waited=False), dict(reason='private')):
             with patch.dict(reader, change):

@@ -100,8 +100,19 @@ def nr_reader(feed, output):
     if reader.get('picked') is False:
         return 'not_picked'
     if (reader.get('reason') != 'selected' or not positive(reader.get('sr_sequence'))
-            or not all(reader.get(k) is True for k in ('picked', 'in_window', 'single_sr', 'reader', 'forwarded'))
+            or not all(reader.get(k) is True for k in ('picked', 'in_window', 'reader', 'forwarded'))
             or not positive(reader.get('candidate')) or not positive(reader.get('selected')) or reader['candidate'] != reader['selected']):
+        return 'unverified'
+    if reader.get('sdk_snapshot') is True:
+        # The private read has its own proof of submission. Later application
+        # color operations can be absent, multiple or unrelated to the clone.
+        same = reader.get('same_queue')
+        if (type(same) is not bool or type(reader.get('ordered_scene')) is not bool
+                or (not same and reader.get('game_waited') is not True)
+                or reader.get('single_view_submit') is not (same and not reader['ordered_scene'])):
+            return 'unverified'
+        return 'sdk_same_queue' if same else 'sdk_game_waited'
+    if reader.get('single_sr') is not True:
         return 'unverified'
     if reader.get('single_view_submit') is True:
         if (reader.get('same_queue') is not True or reader.get('ordered_scene') is not False

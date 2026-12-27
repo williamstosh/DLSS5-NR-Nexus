@@ -849,7 +849,8 @@ struct NativeSrSnapshot12 {
                     {"forwarded", reader.forwarded}, {"same_queue", reader.same_queue}, {"game_waited", reader.game_waited},
                     {"writes", reader.writes}, {"submitted_writes", reader.submitted_writes},
                     {"sdk_frame", reader.sdk_frame}, {"ordered_capture", reader.ordered_capture},
-                    {"ordered_scene", reader.ordered_scene}, {"single_view_submit", reader.single_view_submit},
+                    {"ordered_scene", reader.ordered_scene}, {"sdk_snapshot", reader.sdk_snapshot},
+                    {"single_view_submit", reader.single_view_submit},
                     {"selected", reader.selected}, {"picked", reader.picked}};
       }
       const auto& audit = work.depth;
@@ -965,10 +966,11 @@ inline Json SceneCapture(const Json& request) {
     result["comparison"] = *match;
     accepted = true;
   } else if (action == "read") {
-    const auto outputs = [] {
+    decltype(scene_feed::diagnostics.outputs) outputs{};
+    const auto read_outputs = [&] {
       const std::shared_lock lock(scene_feed::diagnostics.mutex);
-      return scene_feed::diagnostics.outputs;
-    }();
+      outputs = scene_feed::diagnostics.outputs;
+    };
     result = {{"outputs", Json::array()}, {"schema", "scene-feed/1"}, {"version", kAddonVersion},
               {"comparison", comparisons.at(scene_motion_comparison.load(std::memory_order_acquire))},
               {"discovery_generation", scene_feed::Generation()},
@@ -998,6 +1000,8 @@ inline Json SceneCapture(const Json& request) {
       do {
         RuntimeTryLock lock(runtime_mutex);
         if (lock.owns_lock()) {
+          // Capture the scene plan together with the private reader and SDK receipts.
+          read_outputs();
           native_sr.ReadLocked();
           pass_epochs = NrPassDiagnosticEpochs();
           bridge_snapshot = {bridge_nr_history, bridge_cpu_timing, bridge_completion_waits,
@@ -1008,6 +1012,7 @@ inline Json SceneCapture(const Json& request) {
       } while (std::chrono::steady_clock::now() < deadline);
       return {};
     }();
+    if (!stages) read_outputs();
     const auto now = SteadyNowNs();
     result["nr_stages"] = nullptr;
     result["nr_dx11_bridge"] = nullptr;
