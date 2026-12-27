@@ -40,12 +40,21 @@ English
    F8   - monitor mode       F10 - show/hide monitor
    Existing user bindings are kept; check Advanced > Hotkeys & screenshots for your actual keys.
 
-Optional Bridge companion (v2.3.0)
-The new Bridge mechanism is not yet supported by public RHI releases. For DX9, DX10,
-OpenGL or 32-bit games, use the manual Bridge route instead of steps 1–2. Extract the matching Full and
-Bridge-Nexus ZIPs into one folder outside the game. Open PowerShell 7.1+ there and run
-./Bridge/Manage.ps1 Inspect "full path to game EXE" before installing.
-For Source games, choose D3D9 for native DX9 or Vulkan for the game's -vulkan option.
+Optional Bridge companion
+For DX9, DX10, OpenGL, 32-bit games and older APIs via a compatible converter, use
+the matching Full and Bridge-Nexus ZIPs. Extract both into one folder outside the game.
+The one-command converter setup below is pending release; public v2.3.0 still needs
+a separately installed converter where required. RHI Bridge integration is also pending public release.
+In a matching kit that includes this setup, open PowerShell 7.1+ in the extracted folder:
+  pwsh -File Bridge/Manage.ps1 Inspect "X:\Game\game.exe"
+  pwsh -File Bridge/Manage.ps1 Install "X:\Game\game.exe" -WhatIf
+  pwsh -File Bridge/Manage.ps1 Install "X:\Game\game.exe"
+If needed, confirm the recommended converter once. Existing verified converters are reused.
+Use the normal game launch unless the plan specifies LaunchVulkan; in that case run
+  pwsh -File Bridge/Manage.ps1 LaunchVulkan "X:\Game\game.exe"
+For Source games with multiple renderers, choose -Api D3D9 for native DX9 or -Api Vulkan
+for the game's -vulkan option. Standard native 64-bit DX11/DX12/Vulkan still uses steps 1–2.
+Close the game and Carrier before Update, Uninstall or Recover.
 
 NVIDIA VFG, VSR and TrueHDR use proprietary NVIDIA components. Before using them,
 review and comply with the NVIDIA agreements in NR-Nexus/licenses/temporal/NVIDIA-VFG/.
@@ -86,12 +95,21 @@ For detailed installation, updates, uninstall, settings and troubleshooting, ope
    F8   - 切换监视器模式    F10 - 显示／隐藏监视器
    升级保留已有键位；实际绑定见高级 > 快捷键与截图。
 
-可选 Bridge 伴随包（v2.3.0）
-当前公开 RHI 尚未支持新的 Bridge 安装机制。DX9、DX10、OpenGL 或 32 位游戏请跳过第 1、2 步，
-采用手动 Bridge 安装，将配套的 Full 和 Bridge-Nexus 两个 ZIP
-解压到游戏目录外的同一文件夹。在该文件夹用 PowerShell 7.1 或更高版本运行
-./Bridge/Manage.ps1 Inspect "游戏 EXE 的完整路径"，核对结果后再安装。
-Source 游戏使用原生 DX9 时选 D3D9，使用游戏的 -vulkan 启动参数时选 Vulkan。
+可选 Bridge 伴随包
+DX9、DX10、OpenGL、32 位游戏和通过兼容层接入的早期 API，请将配套的 Full 与
+Bridge-Nexus 两个 ZIP 解压到游戏目录外的同一文件夹。
+以下一键兼容层安装功能尚待发布；已发布的 v2.3.0 仍需按需另装兼容层。
+RHI Bridge 集成也尚待公开发行。使用包含本功能的配套安装包时，
+在解压目录打开 PowerShell 7.1 或更高版本：
+  pwsh -File Bridge/Manage.ps1 Inspect "X:\Game\game.exe"
+  pwsh -File Bridge/Manage.ps1 Install "X:\Game\game.exe" -WhatIf
+  pwsh -File Bridge/Manage.ps1 Install "X:\Game\game.exe"
+若需兼容层，确认推荐方案一次即可；已有且校验通过的兼容层会被复用。
+通常正常启动游戏；如果安装计划指定 LaunchVulkan，运行：
+  pwsh -File Bridge/Manage.ps1 LaunchVulkan "X:\Game\game.exe"
+提供多种渲染方式的 Source 游戏，原生 DX9 选 -Api D3D9，使用游戏的 -vulkan 参数时选 -Api Vulkan。
+常规原生 64 位 DX11／DX12／Vulkan 游戏仍按第 1、2 步安装。
+执行 Update、Uninstall 或 Recover 前请关闭游戏和 Carrier。
 
 NVIDIA VFG、VSR 和 TrueHDR 使用 NVIDIA 专有组件。使用前请阅读并遵守
 NR-Nexus/licenses/temporal/NVIDIA-VFG/ 中随附的 NVIDIA 许可条款；这些组件不适用 NR Nexus 的 MIT 许可。
