@@ -205,7 +205,8 @@ int main() {
   original_result = 0;
   CHECK(dispatch(&context, &input) == 0 && original_reset && !input.reset && retired_count == 1);
   CHECK(dispatch(&context, &input) == 0 && !original_reset && forwarded == &input && originals == 10);
-  CHECK(observations == 5 && upstream.output.view == input.output.description.view);
+  CHECK(observations == 5 && upstream.output.view == input.output.description.view
+        && upstream.render_width == 96 && upstream.render_height == 54);
   sr::provider_activity::fallback<sr::FrameVk> = nullptr;
   CHECK(destroy(&context) == 0);
 

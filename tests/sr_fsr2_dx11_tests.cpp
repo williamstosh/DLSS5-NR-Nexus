@@ -233,7 +233,7 @@ int main() {
   CHECK(dispatch(&context, &frame) == 0 && replacements == 2 && !accepted.reset);
   enabled = false;
   CHECK(dispatch(&context, &frame) == 0 && originals == 8 && original_reset && !frame.reset && retired_count == 1);
-  CHECK(observations == 2 && upstream.context == first);
+  CHECK(observations == 2 && upstream.context == first && upstream.render_width == 96 && upstream.render_height == 54);
   CHECK(destroy(&context) == 0 && retired_count == 2);
   creation.flags = 2 | 32;
   enabled = true;

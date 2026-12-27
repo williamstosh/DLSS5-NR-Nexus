@@ -140,18 +140,21 @@ inline bool Map(const Execution& input, const sdk::Scales& scales, const sdk::Hi
   if (!output.x || !output.y || !bind(input.output, input.output_base, output, frame->output, true)) return false;
   frame->output_width = output.x;
   frame->output_height = output.y;
+  const bool known = render.x && render.y && render.x <= output.x && render.y <= output.y;
+  if (known && bind(input.color, input.color_base, render, frame->color)) {
+    frame->render_width = render.x;
+    frame->render_height = render.y;
+  } else {
+    return output_only;
+  }
   if (output_only) return true;
-  if (!render.x || !render.y || render.x > output.x || render.y > output.y) return false;
   // The high-resolution XeSS path can omit depth. DLSS cannot reconstruct
   // that missing input, so leave the complete invocation with XeSS.
-  if (!bind(input.color, input.color_base, render, frame->color)
-      || !bind(input.motion, input.motion_base, low ? render : output, frame->motion)
+  if (!bind(input.motion, input.motion_base, low ? render : output, frame->motion)
       || !bind(input.depth, input.depth_base, render, frame->depth)
       || (textured && (input.exposure.width != 1 || input.exposure.height != 1
                       || !bind(input.exposure, {}, {1, 1}, frame->exposure)))
       || (masked && !bind(input.mask, input.mask_base, render, frame->bias))) return false;
-  frame->render_width = render.x;
-  frame->render_height = render.y;
   frame->jitter_x = input.jitter_x * scales.jitter_x;
   frame->jitter_y = input.jitter_y * scales.jitter_y;
   frame->mv_scale_x = scales.motion_x;

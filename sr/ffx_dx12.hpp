@@ -296,6 +296,13 @@ bool MapFrame(const Context& entry, const DispatchInfo& request, Frame* frame, b
     frame->context = entry.lifetime;
     frame->output_width = extent.width;
     frame->output_height = extent.height;
+    const auto render = request.render;
+    if (render.width && render.height && render.width <= extent.width && render.height <= extent.height
+        && render.width <= entry.max_render.width && render.height <= entry.max_render.height
+        && request.color.image && render.width <= request.color.width && render.height <= request.color.height) {
+      frame->render_width = render.width;
+      frame->render_height = render.height;
+    }
   } else if (!Describe(entry, request, frame)) {
     return false;
   }

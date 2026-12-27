@@ -216,7 +216,10 @@ int main() {
   CHECK(execute(handle, commands, &input) == 2 && native == 6);
   input.mask_base.y = 8;
   game.scale_result = -1;
+  input.render = {1921, 540};
   CHECK(execute(handle, commands, &input) == 2 && native == 7);
+  CHECK(observations == 4 && !upstream.render_width && !upstream.render_height);
+  input.render = {960, 540};
   game.scale_result = 0;
   CHECK(execute(handle, commands, &input) == 0 && replaced == 3 && received.reset);
   config.quality = 105;
@@ -229,7 +232,8 @@ int main() {
   const auto depth = input.depth;
   input.depth = {};
   CHECK(execute(handle, commands, &input) == 2 && native == 8);
-  CHECK(observations == 5 && matches(upstream.output, input.output, input.output_base, VK_IMAGE_LAYOUT_GENERAL));
+  CHECK(observations == 5 && matches(upstream.output, input.output, input.output_base, VK_IMAGE_LAYOUT_GENERAL)
+        && upstream.render_width == 960 && upstream.render_height == 540);
   input.depth = depth;
   CHECK(execute(handle, commands, &input) == 0 && replaced == 5 && received.reset);
   CHECK(received.game_mode == sr::GameMode::ULTRA_QUALITY_PLUS && received.render_width == 960);

@@ -184,7 +184,7 @@ int main() {
         && replaced == 2 && retired_count == 1;
   };
   CHECK(fallback([](auto& f) { f.depth.state = FFX_API_RESOURCE_STATE_INDIRECT_ARGUMENT; }) && game_reset);
-  CHECK(observations == 2);
+  CHECK(observations == 2 && upstream.render_width == 480 && upstream.render_height == 270);
   CHECK(fallback([](auto& f) { f.depth.description.depth = 0; }) && !game_reset);
   CHECK(fallback([](auto& f) { f.color.description.depth = 2; }));
   CHECK(fallback([](auto& f) { f.motionVectors.description.usage |= FFX_API_RESOURCE_USAGE_ARRAYVIEW; }));

@@ -207,6 +207,7 @@ int main() {
   forward_dispatch = dispatch;
   CHECK(dispatch(&context, &frame.header) == 0 && bypassed == 1 && native == 3);
   CHECK(observations == 2);  // The forwarding DLL calls the same export again.
+  CHECK(upstream.render_width == 480 && upstream.render_height == 270);
   CHECK(game_reset && !frame.reset && game_input != &frame.header && retired_count == 1 && last_retired == lifetime);
   CHECK(dispatch(&context, &frame.header) == 0 && bypassed == 2 && native == 4 && !game_reset && retired_count == 1);
   outcome = sr::DispatchResult::SUCCESS;
@@ -215,7 +216,10 @@ int main() {
   CHECK(observations == 3);  // The SDK succeeded, but the output state is unknown.
   frame.output.state = FFX_API_RESOURCE_STATE_COMPUTE_READ;
   frame.flags = FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ;
+  frame.renderSize = {0, 270};
   CHECK(dispatch(&context, &frame.header) == 0 && native == 6);
+  CHECK(observations == 4 && !upstream.render_width && !upstream.render_height && upstream.output_width == 960);
+  frame.renderSize = {480, 270};
   frame.flags = 0;
   CHECK(dispatch(&context, &frame.header) == 0 && replaced == 4 && received.reset);
   CHECK(received.output.state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);

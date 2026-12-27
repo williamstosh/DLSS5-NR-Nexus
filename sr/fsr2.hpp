@@ -187,9 +187,16 @@ int32_t Dispatch(void* context, const void* description) {
       const auto stride = entry.stride ? entry.stride : abi::Request::Identify(input);
       if (!stride) return;
       const abi::Request submitted{static_cast<const std::byte*>(input), stride};
-      if (map(submitted, abi::Parameters{}, entry.device, &frame, true)) {
-        notify(frame);
+      if (!map(submitted, abi::Parameters{}, entry.device, &frame, true)) return;
+      const auto render = submitted.Values().render;
+      const auto color = submitted.Read(0);
+      if (render.width && render.height && render.width <= entry.display.width && render.height <= entry.display.height
+          && render.width <= entry.maximum.width && render.height <= entry.maximum.height
+          && color.resource && render.width <= color.width && render.height <= color.height) {
+        frame.render_width = render.width;
+        frame.render_height = render.height;
       }
+      notify(frame);
     };
     if (entry.dispatch11) {
       // All dispatch layouts start with the command handle. Compare it

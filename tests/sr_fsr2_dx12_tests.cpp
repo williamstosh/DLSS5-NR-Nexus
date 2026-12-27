@@ -318,7 +318,8 @@ int main() {
   CHECK(retired_count == 1 && retired_id == first_id);
   dispatch_result = sr::DispatchResult::FAILED;
   CHECK(dispatch(compact) == sr::fsr2::abi::BACKEND_ERROR && failed_count == 1 && original_count == 6);
-  CHECK(observations == 2 && upstream.context == first_id);
+  CHECK(observations == 2 && upstream.context == first_id
+        && upstream.render_width == 96 && upstream.render_height == 54);
   dispatch_result = sr::DispatchResult::BYPASS;
   CHECK(dispatch(compact) == 0 && original_count == 7 && observed_reset && retired_count == 1);
   CHECK(dispatch(compact) == 0 && original_count == 8 && !observed_reset && bypass_count == 2);
@@ -334,7 +335,8 @@ int main() {
         && accepted.motion.resource == full_motion.Get() && accepted.pre_exposure == 1.f);
   fixture_requested = false;
   CHECK(dispatch(named) == 0 && original_count == 9 && observed_reset && !named.reset && retired_count == 3);
-  CHECK(observations == 5 && upstream.context == accepted.context && upstream.output.resource == output.Get());
+  CHECK(observations == 5 && upstream.context == accepted.context && upstream.output.resource == output.Get()
+        && upstream.render_width == 96 && upstream.render_height == 54);
   sr::provider_activity::fallback<sr::FrameDx12> = nullptr;
   CHECK(destroy(&context) == 0 && retired_count == 4);
   Extended extended{.input = named, .meters = 0.01f, .reactive = true};

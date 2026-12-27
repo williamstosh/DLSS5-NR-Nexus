@@ -170,10 +170,13 @@ int main() {
   CHECK(observations == 1 && upstream.source == sr::Source::XESS && upstream.command_list == commands
         && upstream.context == reinterpret_cast<uintptr_t>(&a) && upstream.output.resource == input.output
         && upstream.output.x == 9 && upstream.output.y == 10 && upstream.output_width == 1920
-        && upstream.output_height == 1080);
+        && upstream.output_height == 1080 && upstream.render_width == 1280 && upstream.render_height == 720);
   CHECK(retirements == 0 && bypass == 2 && received.context == reinterpret_cast<uintptr_t>(&a));
   a.query_error = -4;
+  input.render = {1921, 720};
   CHECK(execute(&a, commands, &input) == 0 && unmodified && !native_reset && native_calls == 4);
+  CHECK(observations == 2 && !upstream.render_width && !upstream.render_height);
+  input.render = {1280, 720};
   a.query_error = 0;
   CHECK(retirements == 0 && init(&a, &a.config) == 0);
   CHECK(retirements == 1 && last_retired == reinterpret_cast<uintptr_t>(&a));

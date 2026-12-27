@@ -107,8 +107,12 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
     hooks.Count(&ProviderCounters::forwarded);
     const auto result = original(context, commands, request);
     if (result >= 0 && configured && output.resource && config.output.x && config.output.y) {
+      const auto render = request->render;
+      const bool known = request->color && render.x && render.y
+          && render.x <= config.output.x && render.y <= config.output.y;
       provider_activity::Observe(FrameDx12{.source = Source::XESS, .context = key, .command_list = commands,
-                                           .output = output, .output_width = config.output.x,
+                                           .output = output, .render_width = known ? render.x : 0,
+                                           .render_height = known ? render.y : 0, .output_width = config.output.x,
                                            .output_height = config.output.y});
     }
     return result;
