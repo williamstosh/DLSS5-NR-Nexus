@@ -413,6 +413,46 @@ inline bool CurrentSrActivity(const PresentStream& stream, const PresentStream::
       && observation.returned_ns > stream.standalone_source_begin_ns && observation.returned_ns <= stream.application_time_ns;
 }
 
+// A handled DLSS-G decision can produce several physical callbacks on a
+// worker, including when no tagged viewport or NR producer was available.
+// This is a read-only colour veto. Leave both SDK and NR receipts untouched.
+inline bool SdkPhysicalColorTurn(const OrdinaryPresentOwnerState& turn, IUnknown* chain) {
+  if (!chain || fg::native_options::IsNativeBaseOnlySource(turn.output)
+      || (native_passthrough_identity == reinterpret_cast<const void*>(turn.swapchain)
+          && native_passthrough_input.phase == fg::native_options::PresentPhase::SDK_FORWARD)) return false;
+  return output_framerate::NativeSdkOwnsPhysicalPresent(turn.output, turn.swapchain, turn.backbuffer)
+      && StreamlineBaseIdentity(chain) == nullptr;
+}
+
+inline bool AdvanceApplicationInterval(PresentStream& stream, bool sdk_physical, int64_t now) {
+  const auto previous = stream.application_time_ns;
+  if (sdk_physical) {
+    // Settle a new game Evaluate once. Its own source and output checks
+    // still decide whether the result can be attributed to this window.
+    const auto& activity = stream.present_sr_activity;
+    const auto& call = activity.observation;
+    if (activity.d3d11 || !call.owner || call.returned_ns <= previous || call.returned_ns > now
+        || now - call.returned_ns > scene_feed::MAX_AGE_NS
+        || call.configuration != configuration_generation.load(std::memory_order_relaxed)
+        || call.owner != output_framerate::FindPresentColorOwnerForRoute(stream.application_output)) return false;
+  }
+  ++stream.application_sequence;
+  stream.standalone_source_begin_ns = previous;
+  stream.application_time_ns = now;
+  if (previous != 0 && now > previous) {
+    stream.application_interval_ms = static_cast<float>(now - previous) / 1'000'000.f;
+  }
+  return true;
+}
+
+inline void RetirePresentSrEdit(PresentStream& stream) {
+  auto& dlaa = stream.dlaa;
+  if (dlaa.output && dlaa.owner_attempt) dlaa.output->edit.Reset();
+  dlaa.owner_attempt = 0;
+  dlaa.accepted = dlaa.written = false;
+  stream.dlaa_amd_analysis = {};
+}
+
 inline bool HasPresentSrActivity(const PresentStream& stream, bool d3d11) {
   const auto& activity = stream.present_sr_activity;
   const auto configuration = configuration_generation.load(std::memory_order_relaxed);
@@ -1114,9 +1154,15 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.temporal_registered_frontend = 0;
       stream.temporal_registered_window = nullptr;
     }
-    // The host excludes DXGI TEST and retries for an already prepared
-    // DO_NOT_WAIT attempt. The downstream physical FG swaps never reenter it.
-    ++stream.application_sequence;
+    bool sdk_physical = false;
+    if (api == reshade::api::device_api::d3d12 && !has_frontend && !provider_consumer
+        && fg::native_options::ObservesPresentDecisions()) {
+      const auto attempt = CurrentOrdinaryPresentAttempt(swapchain);
+      const auto owner = ordinary_present_attempts.find(swapchain);
+      sdk_physical = attempt && owner != ordinary_present_attempts.end() && owner->second.attempt == attempt
+          && owner->second.output == output && SdkPhysicalColorTurn(owner->second, frontend);
+    }
+    const bool advanced = AdvanceApplicationInterval(stream, sdk_physical, now);
     stream.temporal_activity = false;
     stream.nr_scene_view = false;
     stream.present_sr_attempt = 0;
@@ -1130,14 +1176,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           .backbuffer = provider_backbuffer, .application_sequence = stream.application_sequence,
           .sdk = provider_feed, .sdk_output = provider.output, .queue = provider.queue};
     }
-    const int64_t previous_application = stream.application_time_ns;
-    stream.standalone_source_begin_ns = previous_application;
-    stream.application_time_ns = now;
-    if (api == reshade::api::device_api::d3d12 && stream.pending_native12.value.observation.returned_ns) {
+    if (advanced && api == reshade::api::device_api::d3d12 && stream.pending_native12.value.observation.returned_ns) {
       ConfirmNativeOutput12(stream, reinterpret_cast<ID3D12Resource*>(color.handle));
-    }
-    if (previous_application != 0 && now > previous_application) {
-      stream.application_interval_ms = static_cast<float>(now - previous_application) / 1'000'000.f;
     }
     stream.temporal_application_color_space = space;
     namespace panel = ui::independent_fg_panel;
@@ -1404,6 +1444,17 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     }
     stream.temporal_game_reset = false;
     stream.standalone_camera.reset();
+    if (sdk_physical) {
+      // Keep FG routing and resource retirement above, but never admit an
+      // SDK output as scene colour or as the first frame of private NR flow.
+      stream.temporal_source_pending = true;
+      stream.temporal_source.Reset();
+      stream.temporal_media_source = {};
+      if (std::exchange(stream.scene_active, false)) scene_feed::Forget(output);
+      RetirePresentSrEdit(stream);
+      if (advanced && PresentSrRequested()) stream.present_sr = PresentSrChoice::GAME_SR;
+      return;
+    }
     const bool lite_present = BeginLiteTurn(stream, swapchain);
     const bool nr_present = LiteAutomatic() ? lite_present : NeedsPresentNrGroup();
     const bool ordinary_sr = !video_output && PresentSrRequested();
@@ -1447,10 +1498,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       auto& dlaa = stream.dlaa;
       if (stream.present_sr == PresentSrChoice::GAME_SR) dlaa.status.reason = "upstream_sr";
       if (stream.present_sr == PresentSrChoice::GAME_TEMPORAL) dlaa.status.reason = "upstream_temporal";
-      if (dlaa.output && dlaa.owner_attempt) dlaa.output->edit.Reset();
-      dlaa.owner_attempt = 0;
-      dlaa.accepted = dlaa.written = false;
-      stream.dlaa_amd_analysis = {};
+      RetirePresentSrEdit(stream);
     };
     const auto observe_scene = [&](const temporal_guides::Frame* application) {
       const bool eligible = application && application->content == temporal_guides::Content::APPLICATION;

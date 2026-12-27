@@ -10310,6 +10310,40 @@ int RunNativePresentDecisionTest() {
             "even a reused first backbuffer cannot let an earlier evaluation claim the current SDK batch");
       native::PresentStream older_worker;
       older_worker.output = output;
+      native::OrdinaryPresentOwnerState physical_turn{.output = output, .swapchain = canonical, .backbuffer = buffers[0]};
+      Check(native::SdkPhysicalColorTurn(physical_turn, swapchain.Get()),
+            "a handled SDK output is not a new temporal input even without an NR producer");
+      physical_turn.backbuffer = other_key;
+      Check(!native::SdkPhysicalColorTurn(physical_turn, swapchain.Get()), "another colour buffer is not SDK-owned");
+      physical_turn.backbuffer = buffers[0];
+      const auto saved_source = std::exchange(options::internal::base_only_source, output);
+      Check(!native::SdkPhysicalColorTurn(physical_turn, swapchain.Get()), "the SDK's real base-only turn remains eligible");
+      options::internal::base_only_source = saved_source;
+      older_worker.application_output = output;
+      const int64_t now = native::SteadyNowNs();
+      const auto configuration = native::configuration_generation.load();
+      Check(native::AdvanceApplicationInterval(older_worker, false, now), "ordinary source opens the interval");
+      auto& call = older_worker.present_sr_activity.observation;
+      call.owner = output;
+      call.configuration = configuration;
+      call.returned_ns = now + 10;
+      Check(native::AdvanceApplicationInterval(older_worker, true, now + 11)
+                && older_worker.application_sequence == 2 && older_worker.standalone_source_begin_ns == now,
+            "one actual SR Evaluate closes its application interval");
+      for (int64_t t = 12; t <= 14; ++t) {
+        Check(!native::AdvanceApplicationInterval(older_worker, true, now + t)
+                  && older_worker.application_sequence == 2 && older_worker.application_time_ns == now + 11,
+              "further physical callbacks do not advance the application's sequence or time");
+      }
+      call.returned_ns = now + 15;
+      call.owner = independent;
+      Check(!native::AdvanceApplicationInterval(older_worker, true, now + 16), "foreign game receipt is not a base frame");
+      call.owner = output;
+      ++call.configuration;
+      Check(!native::AdvanceApplicationInterval(older_worker, true, now + 16), "expired configuration cannot advance history");
+      call.configuration = configuration;
+      Check(!native::AdvanceApplicationInterval(older_worker, true, now + 15 + renodx::addons::dlss5::scene_feed::MAX_AGE_NS + 1),
+            "old SR observations do not refresh themselves on a generated frame");
       Check(native::YieldPresentToNativeFg(older_worker, rate::NativeSdkOwnsPhysicalPresent(output, canonical, buffers[0]))
                 && native::YieldPresentToNativeFg(older_worker, rate::NativeSdkOwnsPhysicalPresent(output, canonical, buffers[1]))
                 && !rate::NativeSdkOwnsPhysicalPresent(output, canonical, other_key)
@@ -10319,8 +10353,9 @@ int RunNativePresentDecisionTest() {
       sdk_result = S_FALSE;
       Check(present() == S_FALSE && native::TakeNativePassthrough(identity, nullptr)
                 && !rate::NativeSdkOwnsPhysicalPresent(output, canonical, buffers[0])
+                && !native::SdkPhysicalColorTurn(physical_turn, swapchain.Get())
                 && !native::YieldPresentToNativeFg(older_worker),
-            "the first real SDK_FORWARD restores final NR even with a nonzero successful HRESULT");
+            "the first real SDK_FORWARD restores final NR and ordinary temporal processing");
       handled = true;
       Check(present() == S_FALSE && rate::NativeSdkOwnsPhysicalPresent(output, canonical, buffers[0]),
             "the SDK retakes physical output after forwarding without an NR receipt");
