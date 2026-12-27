@@ -164,16 +164,21 @@ inline void CheckSystemPresentOrder(Gpu& gpu, ID3D12CommandList* game) {
   Check(!order.TakeSystemPresent(other, host) && order.TakeSystemPresent(dxgi, game)
             && !order.TakeSystemPresent(dxgi, game), "one identified host flush preserves one DXGI turn");
   begin();
-  Check(!order.TakeSystemPresent(other, host) && !order.TakeSystemPresent(other, host)
-            && !order.TakeSystemPresent(dxgi, game), "a second host flush consumes the pending turn");
+  for (unsigned i = 0; i < 3; ++i) {
+    Check(!order.TakeSystemPresent(other, host) && order.ordinary_present_thread == GetCurrentThreadId(),
+          "each registered host flush remains an ordinary submission");
+  }
+  Check(order.TakeSystemPresent(dxgi, game) && !order.TakeSystemPresent(dxgi, game),
+        "consecutive host flushes preserve exactly one system turn");
 #if defined(NR_NEXUS_DEV_CONTROL)
-  Check(order.turn_end.call == 2 && order.turn_end.host && order.turn_end.same_thread && order.turn_end.pending
-            && order.submit.call == 3 && order.submit.dxgi && order.submit.single && !order.submit.pending,
-        "a rejected system call retains the earlier host submission that spent its turn");
+  Check(order.turn_end.call == 4 && order.turn_end.dxgi && !order.turn_end.host && order.turn_end.pending
+            && order.turn_end.same_thread && order.turn_end.single && !order.submit.pending,
+        "the DXGI call consumes the turn after the last host flush");
 #endif
   begin();
   Check(!order.TakeSystemPresent(other, host) && !order.TakeSystemPresent(other, game)
-            && !order.TakeSystemPresent(dxgi, game), "application work cannot defer the system turn");
+            && !order.TakeSystemPresent(other, host) && !order.TakeSystemPresent(dxgi, game),
+        "another host flush cannot restore the turn consumed by application work");
   begin();
   Check(!order.TakeSystemPresent(dxgi, nullptr) && !order.TakeSystemPresent(dxgi, game),
         "an ambiguous or failed forward consumes the turn");
@@ -487,17 +492,19 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
       ++nr_writes;
     }
     if (!host_flushed && mode == Mode::WARM && stream.ordinary_depth_owner && stream.standalone_camera_token) {
-      // Match ReShade: one actual private immediate submission between the
-      // addon callback and the real swap. No injected scope masks this list.
+      // Re-record and submit the same host list twice before the actual swap.
+      // No injected scope masks these forwards from the native queue hook.
       const auto order = native::standalone_camera_queue_order.load();
       Check(order && order->host_immediate_commands.Get() == gpu.list.Get()
                 && order->ordinary_present_thread == GetCurrentThreadId() && !order->host_flush_seen,
             "ordinary turn owns the host immediate list");
-      Check(SUCCEEDED(gpu.allocator->Reset()) && SUCCEEDED(gpu.list->Reset(gpu.allocator.Get(), nullptr)),
-            "the registered immediate list can record a fresh flush");
-      submit();
-      Check(order->host_flush_seen && order->ordinary_present_thread == GetCurrentThreadId(),
-            "the forwarded host immediate list preserves DXGI qualification");
+      for (unsigned i = 0; i < 2; ++i) {
+        Check(SUCCEEDED(gpu.allocator->Reset()) && SUCCEEDED(gpu.list->Reset(gpu.allocator.Get(), nullptr)),
+              "the registered immediate list can record a fresh flush");
+        submit();
+        Check(order->host_flush_seen && order->ordinary_present_thread == GetCurrentThreadId(),
+              "each forwarded host immediate list preserves DXGI qualification");
+      }
       host_flushed = true;
     }
     native::OnFinishPresent(&output.queue, &output);

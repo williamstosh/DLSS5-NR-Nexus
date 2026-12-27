@@ -2413,9 +2413,9 @@ struct StandaloneCameraQueueOrder {
         && reinterpret_cast<uintptr_t>(caller) - reinterpret_cast<uintptr_t>(dxgi.lpBaseOfDll) < dxgi.SizeOfImage;
   }
 
-  // ReShade may flush its registered immediate list between the addon callback
-  // and DXGI Present. Only one such forward on this thread can precede DXGI.
-  // The list itself still goes through normal submission validation.
+  // ReShade can flush its registered immediate list repeatedly before DXGI
+  // Present. Each same-thread flush still goes through submission validation
+  // and leaves the single system Present turn pending.
   bool TakeSystemPresent(const void* caller, ID3D12CommandList* single) {
 #if defined(NR_NEXUS_DEV_CONTROL)
     submit = {.call = submit.call + 1, .dxgi = IsSystemDxgi(caller), .same_thread = watch_thread == GetCurrentThreadId(),
@@ -2425,7 +2425,7 @@ struct StandaloneCameraQueueOrder {
 #endif
     if (!ordinary_present_thread) return false;
     const bool same_thread = ordinary_present_thread == GetCurrentThreadId();
-    if (same_thread && single && single == host_immediate_commands.Get() && !host_flush_seen) {
+    if (same_thread && single && single == host_immediate_commands.Get()) {
       host_flush_seen = true;
       return false;
     }
