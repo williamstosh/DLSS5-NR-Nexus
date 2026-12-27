@@ -36,9 +36,17 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     float summary_width = 0.f;
     bool monitor_minimal = false;
   };
-  const char* pages[] = {"quality", "multipass", "diagnostics", "advanced", "frame-generation"};
+  const char* pages[] = {"quality", "multipass", "diagnostics", "advanced", "frame-generation", "upscaling"};
   std::vector<Scenario> scenarios;
   if (!docs_only) {
+    for (int language : {1, 14}) {
+      for (const auto page : ui::menu_navigation::kPageOrder) {
+        const int index = static_cast<int>(page);
+        scenarios.push_back({.id = "six-page-" + std::to_string(index) + (language == 14 ? "-zh" : "-en"),
+            .page = index, .action = "six-page", .language = language,
+            .width = language == 14 ? 450.f : 1000.f, .font = 20.f, .passes = 2});
+      }
+    }
     for (const char* action : {"updates-checking", "updates-available", "updates-error",
                                "updates-downloading", "updates-complete"}) {
       scenarios.push_back({.id = action, .page = 3, .action = action});
@@ -95,6 +103,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     scenarios.push_back({.id = "r7-quality-expanded", .action = "r7-expanded", .language = 1});
     scenarios.push_back({.id = "scene-general-expanded-en", .page = 3, .action = "r7-expanded", .language = 1});
     scenarios.push_back({.id = "scene-general-expanded-zh", .page = 3, .action = "r7-expanded", .language = 14});
+    for (int language : {1, 14}) {
+      const std::string suffix = language == 14 ? "-zh" : "-en";
+      scenarios.push_back({.id = "scene-overview" + suffix, .action = "scene-overview", .language = language});
+      scenarios.push_back({.id = "scene-upscaling" + suffix, .page = 5, .action = "scene-upscaling", .language = language});
+    }
     scenarios.push_back({.id = "r7-control-mask-depth-fine", .action = "r7-depth-fine", .language = 1});
     scenarios.push_back({.id = "control-mask-depth-zh", .action = "r7-depth-fine", .width = 600.f});
     scenarios.push_back({.id = "r7-quality-collapsed", .action = "r7-collapsed"});
@@ -510,6 +523,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const bool round_seven = scenario.action.starts_with("r7-");
     const bool scene_quality = scenario.id == "r7-quality-expanded" || scenario.id == "quality-expanded";
     const bool scene_general = scenario.id.starts_with("scene-general-expanded");
+    const bool scene_overview = scenario.action == "scene-overview";
+    const bool scene_upscale = scenario.action == "scene-upscaling";
     const bool sr_snapshot = scenario.action == "r7-dlss-sr";
     const bool video_sr_snapshot = scenario.action == "r7-video-sr";
     const bool hdr_snapshot = scenario.action == "r7-sdr-hdr";
@@ -629,7 +644,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const bool saved_dx11_swapchain = runtime::d3d11_swapchain_seen.load();
     const bool saved_dx12_swapchain = runtime::d3d12_swapchain_seen.load();
     const bool saved_dx12_present = runtime::d3d12_present_seen.load();
-    if (scene_quality || scene_general) {
+    if (scene_quality || scene_general || scene_overview || scene_upscale) {
       // Keep the DX12 receipt scenarios separate. These two Quality views show a native DX11 session.
       runtime::dx11_route = runtime::kDx11RouteNative;
       runtime::d3d11_swapchain_seen = true;
@@ -675,6 +690,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     runtime::RefreshUiLanguage();
     const auto production_page = [&] {
       using Page = ui::menu_navigation::Page;
+      if (scenario.action == "six-page") return static_cast<Page>(scenario.page);
+      if (scene_overview) return Page::OVERVIEW;
+      if (scene_upscale) return Page::UPSCALING;
       if (sr_snapshot || video_sr_snapshot) return Page::UPSCALING;
       if (carrier_snapshot) return Page::GENERAL;
       if (scenario.action.starts_with("updates-")) return Page::DIAGNOSTICS;
@@ -684,6 +702,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       return static_cast<Page>(scenario.page);
     }();
     runtime::ui_menu_page = static_cast<int>(fg_panel_snapshot ? ui::menu_navigation::Page::OVERVIEW : production_page);
+    runtime::ui_return_page.reset();
+    runtime::ui_open_motion_settings = false;
+    runtime::ui_open_driver_settings = false;
     struct UnboundDxgiChain final : IDXGISwapChain {
       unsigned live_rate_reads = 0;
       std::optional<renodx::addons::dlss5::temporal_backend::dlss_mfg::LiveRateStatus> rate;
@@ -1643,6 +1664,52 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(!choice.disabled, "the production option is enabled");
       click(choice);
     };
+    if (scenario.action == "six-page") {
+      using Page = ui::menu_navigation::Page;
+      const auto baseline = profile::Snapshot();
+      const auto target = production_page;
+      auto visit = [&](Page page) {
+        click(find(ui::Tr(ui::menu_navigation::kPageNames[ui::menu_navigation::PagePosition(page)])));
+        fit_settings_page();
+        check(runtime::ui_menu_page == static_cast<int>(page), "the actual six-page navigation reaches its owner");
+      };
+      visit(target == Page::OVERVIEW ? Page::NEURAL_RENDERING : Page::OVERVIEW);
+      visit(target);
+      check(profile::Snapshot() == baseline, "reorganizing navigation does not edit settings");
+      const auto contains = [&](const runtime::Setting& setting) {
+        return items.contains(setting_value_id(settings, setting));
+      };
+      if (target == Page::OVERVIEW) {
+        check(find("open_presets").id != 0 && find("##nr_enable").id != 0
+                  && contains(runtime::kSetUnifiedDlssSr) && contains(runtime::kSetIndependentFg),
+              "Overview uses real quick actions and one six-slot profile manager");
+      } else if (target == Page::NEURAL_RENDERING) {
+        check(std::ranges::any_of(items, [](const auto& entry) {
+          return entry.second.label.ends_with("###chain_pass");
+        }), "NR contains one pass chain and the selected phase editor");
+        check(!contains(runtime::kSetUnifiedDlssSr) && !contains(runtime::kSetHdrBackend),
+              "NR no longer repeats the SR or HDR converter editor");
+      } else if (target == Page::UPSCALING) {
+        check(contains(runtime::kSetUnifiedDlssSr) && contains(runtime::kSetVideoSrMode)
+                  && !contains(runtime::kSetFullscreenMode), "Upscaling owns DLSS SR and VSR only");
+      } else if (target == Page::FRAME_GENERATION) {
+        check(contains(runtime::kSetIndependentFg) && find("open_driver_settings").id != 0,
+              "FG shows its actual enable control and driver shortcut");
+        click(find("open_driver_settings")); fit_settings_page();
+        check(runtime::ui_menu_page == static_cast<int>(Page::GENERAL) && find("return_to_page").id != 0,
+              "driver shortcut opens General and remembers its source");
+        click(find("return_to_page")); fit_settings_page();
+        check(runtime::ui_menu_page == static_cast<int>(Page::FRAME_GENERATION),
+              "return restores the source FG page");
+      } else if (target == Page::GENERAL) {
+        check(contains(runtime::kSetFullscreenMode) && contains(runtime::kSetHdrBackend)
+                  && !contains(runtime::kSetUnifiedDlssSr), "General owns display and HDR, not SR");
+      } else {
+        check(shows_temporal_text(ui::Tr(ui::text::kAbout)), "Diagnostics owns the version/about section");
+      }
+      check(profile::Snapshot() == baseline, "page navigation and driver return preserve profile settings");
+      interaction = "real six-page navigation, current control ownership and configuration preservation; synthetic ImGui fixture";
+    }
     if (sr_snapshot) {
       namespace sr = renodx::addons::dlss5::sr;
       const auto& toggle = runtime::kSetUnifiedDlssSr;
@@ -4454,6 +4521,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                     "window with a submitted pacing owner and no accepted or displayed rate sample";
     }
     if (carrier_snapshot) {
+      runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::UPSCALING);
+      fit_settings_page();
       const auto requested = runtime::carrier_queue_limit.load();
       if (carrier_sr_fixture.state == video::State::NOT_ATTACHED) {
         const auto* size_hint = ui::Tr("Waiting for the output. The game image must be smaller in both dimensions.");
@@ -4475,6 +4544,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         carrier_sr_fixture = accepted;
         frame();
       }
+      const bool active = scenario.language == 1;
+      check(shows_temporal_text("1920x1080 -> 3840x2160 · NR x1 -> DLSS SR") == active
+                && shows_temporal_text(ui::Tr("DLSS SR depth and motion")) == active
+                && shows_temporal_text(std::string(ui::Tr("Current depth or flat plane")) + " · " + ui::Tr("NVIDIA Optical Flow")) == active
+                && shows_temporal_text(ui::Tr("Waiting for first valid frame")) != active,
+            "Carrier SR is validated on the actual Upscaling page");
+      runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::GENERAL);
+      runtime::ui_open_driver_settings = true;
+      fit_settings_page();
       check((requested == 1 || requested == 2) && shows_temporal_text(ui::Tr("Pending confirmation")),
             "the Carrier queue request is valid but remains pending without a display receipt");
       const auto current = std::string(ui::Tr("Current")) + "  ";
@@ -5538,30 +5616,34 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     capture(scenario.id.c_str(), diagnostic, false);
     Json regions = Json::object();
     if (scene_quality) {
-      check(!items.contains(setting_value_id(settings, runtime::kSetSceneFeed)),
-            "NR Quality no longer repeats the scene discovery setting");
-      const auto manage = find("open_presets").rect;
-      const auto lite = find(ui::Tr("Lite")).rect;
-      const auto custom = custom_slot_button(5).rect;
-      const auto& sr = items.at(setting_value_id(settings, runtime::kSetUnifiedDlssSr));
-      // Equal-width slots can end a fraction of a pixel past the integer scissor edge.
+      check(!items.contains(setting_value_id(settings, runtime::kSetSceneFeed))
+                && !items.contains(setting_value_id(settings, runtime::kSetUnifiedDlssSr)),
+            "NR does not repeat scene discovery or SR controls");
+    }
+    if (scene_overview || scene_upscale) {
       auto visible = settings->InnerClipRect;
       visible.Expand(.5f);
-      check(manage.Max.y <= lite.Min.y && lite.Max.y <= custom.Min.y
-                && visible.Contains(manage) && visible.Contains(lite) && visible.Contains(custom),
-            "official and custom slots share one visible profile selector");
-      check(runtime::Dx11NativeRoute() && runtime::D3D11OnlySession()
-                && runtime::kSetSceneFeed.Get() == 1.f,
-            "DX11 Quality observes the same enabled scene discovery configuration");
-      const bool manual = scenario.language == 14;
-      check(!sr.disabled && visible.Contains(sr.rect) && shows_temporal_text(ui::Tr("Actual render ratio"))
-                && !items.contains(setting_value_id(settings, runtime::kSetDlssSrMode))
-                && shows_temporal_text(ui::Tr("Manual override")) == manual
-                && (!manual || shows_temporal_text(ui::Tr("Native AA / DLAA")))
-                && runtime::kSetDlssSrMode.Get() == (manual ? 6.f : 0.f),
-            "without size control the ratio is read-only and a saved DLAA request is shown separately");
-      regions["game_preset"] = {settings->InnerRect.Min.x, manage.Min.y, settings->InnerRect.Max.x, custom.Max.y};
-      regions["sr_control"] = {settings->InnerRect.Min.x, sr.rect.Min.y, settings->InnerRect.Max.x, sr.rect.Max.y};
+      if (scene_overview) {
+        const auto manage = find("open_presets").rect;
+        const auto lite = find(ui::Tr("Lite")).rect;
+        const auto custom = custom_slot_button(5).rect;
+        check(manage.Max.y <= lite.Min.y && lite.Max.y <= custom.Min.y
+                  && visible.Contains(manage) && visible.Contains(lite) && visible.Contains(custom),
+              "official and custom slots share one visible profile selector");
+        regions["game_preset"] = {settings->InnerRect.Min.x, manage.Min.y, settings->InnerRect.Max.x, custom.Max.y};
+      } else {
+        const auto& sr = items.at(setting_value_id(settings, runtime::kSetUnifiedDlssSr));
+        const bool manual = scenario.language == 14;
+        check(!sr.disabled && visible.Contains(sr.rect) && shows_temporal_text(ui::Tr("Actual render ratio"))
+                  && !items.contains(setting_value_id(settings, runtime::kSetDlssSrMode))
+                  && shows_temporal_text(ui::Tr("Manual override")) == manual
+                  && (!manual || shows_temporal_text(ui::Tr("Native AA / DLAA")))
+                  && runtime::kSetDlssSrMode.Get() == (manual ? 6.f : 0.f),
+              "read-only ratio and stored override remain separate on Upscaling");
+        regions["sr_control"] = {settings->InnerRect.Min.x, sr.rect.Min.y, settings->InnerRect.Max.x, sr.rect.Max.y};
+      }
+      check(runtime::Dx11NativeRoute() && runtime::D3D11OnlySession() && runtime::kSetSceneFeed.Get() == 1.f,
+            "the same DX11 source contract is shared by all its settings pages");
     }
     if (scene_general) {
       check_scene_data(settings);
@@ -5737,17 +5819,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto& clip = selector.window->InnerClipRect;
       check(!selector.disabled && clip.Contains(selector.rect) && clip.Contains(snapshot_regions.at("carrier_controls")),
             "the Carrier controls fit inside the captured viewport");
-      for (const char* label : {"Carrier queue limit (frames)", "DLSS SR at Present", "Driver profile",
+      for (const char* label : {"Carrier queue limit (frames)", "Driver profile",
                                 "VRR policy", "Driver V-Sync", "Driver FPS limit", "Game depth",
                                 "Preserve source resolution", "Game queue limit (frames)", "Game V-Sync"}) {
         check(shows_temporal_text(ui::Tr(label)), "the production Carrier panel shows each complete translated row label");
       }
-      const bool active = scenario.language == 1;
-      check(shows_temporal_text("1920x1080 -> 3840x2160 · NR x1 -> DLSS SR") == active
-                && shows_temporal_text(ui::Tr("DLSS SR depth and motion")) == active
-                && shows_temporal_text(std::string(ui::Tr("Current depth or flat plane")) + " · " + ui::Tr("NVIDIA Optical Flow")) == active
-                && shows_temporal_text(ui::Tr("Waiting for first valid frame")) != active,
-            "the Carrier SR panel distinguishes a simulated base-frame receipt from an unattached output");
+      check(!shows_temporal_text(ui::Tr("DLSS SR depth and motion")),
+            "General doesn't repeat the Carrier SR receipt already verified on Upscaling");
       const auto queue_id = setting_value_id(selector.window, runtime::kSetCarrierQueueLimit);
       for (const char* value : {"1", "2"}) {
         const auto& item = items.at(ImHashStr(value, 0, queue_id));
@@ -5815,8 +5893,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && regions["doc"][2].get<float>() <= panel_width && regions["doc"][3].get<float>() <= panel_height,
             "documentation semantic crop extends outside the capture");
     }
-    Json entry{{"id", scenario.id}, {"file", scenario.id + ".json"}, {"page", hans_advanced ? static_cast<int>(ui::menu_navigation::Page::GENERAL) : scenario.page},
-               {"page_slug", hans_advanced ? "advanced" : pages[scenario.page]},
+    const char* actual_page_slugs[] = {"overview", "neural-rendering", "diagnostics", "general", "frame-generation", "upscaling"};
+    Json entry{{"id", scenario.id}, {"file", scenario.id + ".json"}, {"page", runtime::ui_menu_page},
+               {"page_slug", actual_page_slugs[std::clamp(runtime::ui_menu_page, 0, 5)]},
                {"category", (long_page ? "pages" : "interactions")}, {"state", scenario.action},
                {"theme", ui::CurrentTheme().slug}, {"language", scenario.language},
                {"language_code", ui::kLanguages[scenario.language - 1].code},
@@ -6417,7 +6496,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     if (!ImGui::GetCurrentContext()->OpenPopupStack.empty()) ImGui::ClosePopupToLevel(0, true);
     for (const auto& [setting, value] : round_seven_restore) setting->Store(value);
-    if (scene_quality || scene_general) {
+    if (scene_quality || scene_general || scene_overview || scene_upscale) {
       runtime::dx11_route = saved_dx11_route;
       runtime::d3d11_swapchain_seen = saved_dx11_swapchain;
       runtime::d3d12_swapchain_seen = saved_dx12_swapchain;

@@ -142,7 +142,13 @@
     if (resolution_dropdown) {
       click(Item{.rect = core.rect, .window = core.window});
     }
-    check(find("##resolution_scale").id != 0, "r7 narrow quality retains the custom resolution slider");
+    // The chain is now above this editor. Bring the actual resolution row into
+    // the viewport instead of requiring an off-screen native slider label.
+    auto* window = settings_window();
+    const auto scale_row = text_item(ui::text::kResolution);
+    ImGui::SetScrollY(window, window->Scroll.y + scale_row.rect.Min.y - window->InnerRect.Min.y);
+    frame(); frame();
+    check(find("##resolution_scale").id != 0, "r7 narrow NR editor retains the custom resolution slider");
     check(settings_window()->ScrollbarY && settings_window()->ScrollMax.y > 0.f,
           "r7 narrow common quality exposes a real vertical scroller");
     const auto unchanged = profile::Snapshot();
@@ -202,8 +208,8 @@
     char heading[64];
     std::snprintf(heading, sizeof(heading), "Editing Pass %u", static_cast<unsigned>(pass + 1));
     const auto title = text_item(heading);
-    const auto run = text_item("Run settings");
-    const auto appearance = text_item("Appearance & inheritance");
+    const auto run = text_item(pass == 0 ? "Core quality" : "Run settings");
+    const auto appearance = text_item(pass == 0 ? "Appearance & result" : "Appearance & inheritance");
     const auto result_count = std::size(runtime::kPassLookResultSettings) / 3;
     const bool result_changed = (pass == 0 ? runtime::AnyModified({runtime::kLookResultSettings})
         : runtime::AnyModified({runtime::SettingGroup(runtime::kPassLookResultSettings)
@@ -285,7 +291,7 @@
   reveal_result();
   click(switch_for_label(ui::text::kInheritResult));
   click(find("expand_all"));
-  ImGui::SetScrollY(settings_window(), settings_window()->ScrollMax.y);
+  reveal_result();
   frame(); frame();
   check(!runtime::pass_look_result[0].follow.load() && !runtime::pass_look_result[0].mode.load()
             && has_text("NR temporal stabilization"),
