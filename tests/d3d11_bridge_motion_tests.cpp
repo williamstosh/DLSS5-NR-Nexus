@@ -2183,6 +2183,10 @@ int main(int argc, char** argv) {
             fields.jitter_y = -.25f;
             stream.nr_scene_view = test.link != Link::CUT;
           }
+          const auto sr_status = [&] {
+            return native::DescribeSrOutput(scene::Read(identity), stream.application_time_ns, &stream, nullptr);
+          };
+          if (offscreen) Check(!sr_status().size.Valid(), "an unconsumed scene pair cannot publish the SR size");
           if (test.no_motion) stream.scene_fields->motion.Reset();
           if (test.no_depth) stream.scene_fields->depth.Reset();
           native::RunPresentPath(&application.queue, &application, false, native::OrdinaryPresentColorTurn::PRESENT);
@@ -2190,6 +2194,7 @@ int main(int argc, char** argv) {
           const auto receipt = nr_receipt();
           if (model_calls == calls || copy_backs == copies) {
             Check(receipt.sequence == before.sequence, "preparation alone has no model receipt");
+            if (offscreen) Check(!sr_status().size.Valid(), "preparation alone cannot publish a translated path");
             continue;
           }
           const auto& model = model_observations.back();
@@ -2251,6 +2256,18 @@ int main(int argc, char** argv) {
                     && receipt.depth == (test.game_depth ? scene::Source::GAME
                         : (discover ? scene::Source::DISCOVERED : scene::Source::PLANE)),
               "the actual NR receipt follows each verified field independently");
+          if (offscreen) {
+            const auto status = sr_status();
+            if (test.link == Link::EXACT && !test.stale) {
+              Check(status.path && std::string_view(status.path) == "FSR -> DLSS SR"
+                        && status.size.NativeSize() && status.size.render_width == full.width
+                        && status.size.render_height == full.height && !status.in_game_write
+                        && !stream.present_sr_activity.observation.exact_output,
+                  "the delivered NR pair identifies this translated view without claiming a direct backbuffer");
+            } else {
+              Check(!status.size.Valid(), "a rejected view remains unconfirmed after fallback delivery");
+            }
+          }
           return;
         }
         Check(false, "decoded guide fixture reaches single-pass copy-back");

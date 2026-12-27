@@ -523,6 +523,7 @@ struct PresentGuideSet {
   // granting ownership of its color or borrowing an FG source.
   struct Dx11Scene {
     uint64_t color = 0, depth = 0, generation = 0;
+    sr::Source source = sr::Source::NATIVE;
   } dx11_scene;
   bool dx11_full_sr_output = false;
   output_framerate::OutputIdentity dx11_ordered_sr_output;
@@ -932,6 +933,7 @@ struct PresentStream {
     StandaloneSrObservation observation;
     bool d3d11 = false;
     bool multiple = false;
+    uint64_t nr_pair_sequence = 0;  // Display metadata only, never a color or FG lease.
   };
   std::deque<StandaloneSrActivity> standalone_sr_activity;
   // This observation can only veto a second temporal pass. It confers no
@@ -3967,7 +3969,7 @@ inline bool CapturePresentGuides11(
     const auto owner = output_framerate::FindPresentOwner(0, output_resource, &ambiguous);
     if (!owner && !ambiguous) {
       target->dx11_scene = {scene_feed::dx11::internal::SurfaceId(color),
-                            scene_feed::dx11::internal::SurfaceId(depth), scene_feed::Generation()};
+                            scene_feed::dx11::internal::SurfaceId(depth), scene_feed::Generation(), scope->source};
     }
   }
   if ((capture_output || target->dx11_scene.color) && identified_sr && unpredicated
@@ -9548,6 +9550,11 @@ inline void RunPresentPath(
     // declines (bridge_down, bridge_busy, bridge_format, ...) are counted
     // and logged as for a game's evaluate.
     const uint64_t serial = guides != nullptr ? guides->serial : 0;
+    // Snapshot the verified scene before releasing the capture ring. A later
+    // SDK call may replace both its slot and the activity during RunBridge.
+    const auto linked_source = target.temporal_native_current && native_motion_present && native_depth_present
+        && guides && guides->dx11_scene.color ? guides->dx11_scene.source : sr::Source::NATIVE;
+    const auto observed_sr = stream.present_sr_activity.observation.returned_ns;
     const NVSDK_NGX_Handle* const handle = stream.Handle();
     lock.reset();
     ID3D11DeviceContext* context = nullptr;
@@ -9633,6 +9640,15 @@ inline void RunPresentPath(
     if (target.adaptive_output == stream.application_output && target.temporal_source_generation == stream.temporal_epoch
         && target.temporal_source_sequence == stream.application_sequence) {
       written_color.RecordScene(target.adaptive_output, target.temporal_source_sequence);
+      auto& activity = stream.present_sr_activity;
+      auto& game = activity.observation;
+      if (linked_source != sr::Source::NATIVE && game.returned_ns == observed_sr
+          && written_color.pass_count && written_color.motion_source
+          && written_color.scene_motion == SceneSource::GAME && written_color.scene_depth == SceneSource::GAME) {
+        game.source = linked_source;
+        game.size = {contract.input_width, contract.input_height, back_width, back_height};
+        activity.nr_pair_sequence = target.temporal_source_sequence;
+      }
     }
     gap.ran = true;
     ++stream.nr_presents;

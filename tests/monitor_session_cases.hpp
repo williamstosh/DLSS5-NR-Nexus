@@ -222,6 +222,48 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
           "the confirmed replacement retains the actual source and input size");
     stream->present_sr_activity.observation.exact_output = false;
     check(!current().size.Valid(), "a conservative duplicate veto cannot certify a specific output");
+
+    stream->scene_generation = feed::Generation();
+    stream->application_sequence = 9;
+    stream->present_sr = r::PresentSrChoice::UNSUPPORTED_RATIO;
+    auto& activity = stream->present_sr_activity;
+    activity.d3d11 = true;
+    activity.observation.original_sdk = true;
+    sample.plan.demand.sr_requires_flow = false;
+    sample.plan.demand.nr = true;
+    sample.UpdateReaders(sample.plan.demand, 9);
+    sample.consumers[taa_index] = {};
+    const auto waiting = [&] {
+      const auto status = current();
+      return status.path && std::string_view(status.path) == "Game or mod"
+          && !status.in_game_write && !status.size.Valid();
+    };
+    check(waiting(), "an offscreen SDK supersedes stale SR and an unavailable Present ratio");
+    sample.consumers[sr_index] = {};
+    sample.consumers[taa_index] = {8, 1};
+    check(waiting(), "last frame's game TAA cannot override current upstream activity");
+    auto& nr = sample.consumers[static_cast<size_t>(feed::Consumer::NR)];
+    nr = {9, 1, feed::Source::GAME, feed::Source::GAME};
+    activity.nr_pair_sequence = 9;
+    activity.observation.size = {1920, 1080, 1920, 1080};
+    check(waiting(), "the original SDK cannot claim the translated path");
+    activity.observation.original_sdk = false;
+    activity.observation.source = addon::sr::Source::XESS;
+    check(std::string_view(current().path) == "XeSS -> DLSS SR" && current().size.NativeSize()
+              && !current().in_game_write, "the current NR pair identifies the translator without claiming a TAA write");
+    nr.depth = feed::Source::DISCOVERED;
+    check(waiting(), "a mixed receipt does not prove the original SR pair");
+    nr.depth = feed::Source::GAME;
+    nr.sequence = 8;
+    check(waiting(), "a previous NR receipt cannot identify this frame's SDK");
+    nr.sequence = 9;
+    sample.frame.output = output_b;
+    check(waiting(), "another scene output cannot confirm a translated view");
+    sample.frame.output = output_a;
+    sample.consumers[taa_index] = {9, 2};
+    check(std::string_view(current().path) == "Using game TAA", "current game TAA remains authoritative");
+    sample.consumers[sr_index] = {9, 2, feed::Source::RECONSTRUCTED, feed::Source::DISCOVERED};
+    check(current().in_game_write, "current in-game writeback remains authoritative");
     feed::SetEnabled(saved_feed);
   }
   r::present_streams.try_emplace(key);

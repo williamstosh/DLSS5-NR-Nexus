@@ -38673,27 +38673,49 @@ inline const char* PresentSrReason(std::string_view reason, bool pending) {
 inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_t now, const PresentStream* stream,
                                         const vk::PresentDlaaReceipt* vulkan) {
   using scene_feed::Consumer;
-  const bool recent_sr = scene.Recent(Consumer::SR, now);
-  if (stream && stream->scene_generation == scene_feed::Generation() && scene_feed::Enabled()
-      && scene.frame.output == stream->application_output && !scene.plan.demand.sr_requires_flow) {
-    if (scene.LatestGameTaa() && scene.Recent(Consumer::GAME_TAA, now)) return {"Using game TAA"};
-    if (recent_sr && scene.sr_size.Valid()) {
-      return {scene.sr_size.NativeSize() ? "In-game DLAA" : "In-game DLSS SR", nullptr, scene.sr_size, true};
-    }
-  }
   const auto recent = [&](int64_t time) {
     return time > 0 && now >= time && now - time <= scene_feed::MAX_AGE_NS;
   };
-  if (stream && recent(stream->application_time_ns)) {
+  const bool recent_sr = scene.Recent(Consumer::SR, now);
+  const bool current = stream && recent(stream->application_time_ns);
+  // A lower requested ratio can skip the Present edit before the upstream
+  // check. Resolve evidence independently of that policy decision.
+  const bool observed = current && stream->present_sr_activity.observation.returned_ns > stream->standalone_source_begin_ns
+      && CurrentSrActivity(*stream, stream->present_sr_activity,
+                           output_framerate::FindPresentColorOwnerForRoute(stream->application_output),
+                           stream->present_sr_activity.d3d11, configuration_generation.load());
+  const bool upstream = observed || (current && stream->present_sr == PresentSrChoice::GAME_SR);
+  const bool same_output = stream && scene_feed::Enabled() && stream->scene_generation == scene_feed::Generation()
+      && scene.frame.output == stream->application_output && scene.epoch == stream->application_output.generation;
+  if (same_output && !scene.plan.demand.sr_requires_flow) {
+    // A delayed conditional writer is still reportable, unless the current
+    // frame has its own upstream activity. Keep current writeback authoritative.
+    const auto visible = [&](Consumer reader) {
+      return !upstream || scene.consumers[static_cast<size_t>(reader)].sequence == stream->application_sequence;
+    };
+    if (scene.LatestGameTaa() && scene.Recent(Consumer::GAME_TAA, now) && visible(Consumer::GAME_TAA)) {
+      return {"Using game TAA"};
+    }
+    if (recent_sr && scene.sr_size.Valid() && visible(Consumer::SR)) {
+      return {scene.sr_size.NativeSize() ? "In-game DLAA" : "In-game DLSS SR", nullptr, scene.sr_size, true};
+    }
+  }
+  if (current) {
     const auto& activity = stream->present_sr_activity;
     const auto& game = activity.observation;
-    if (game.exact_output && CurrentSrActivity(*stream, activity, game.owner, activity.d3d11, configuration_generation.load())) {
+    const auto& nr = scene.consumers[static_cast<size_t>(Consumer::NR)];
+    const bool linked = activity.nr_pair_sequence && activity.d3d11 && !activity.multiple && !game.original_sdk
+        && same_output && scene.frame.source.sequence == stream->application_sequence
+        && activity.nr_pair_sequence == stream->application_sequence && nr.sequence == activity.nr_pair_sequence
+        && scene.Recent(Consumer::NR, now) && nr.motion == scene_feed::Source::GAME && nr.depth == scene_feed::Source::GAME
+        && (game.source == sr::Source::FFX || game.source == sr::Source::XESS) && game.size.Valid();
+    if (observed && (game.exact_output || linked)) {
       const auto* label = game.original_sdk ? (game.source == sr::Source::XESS ? "XeSS" : "FSR")
           : game.source == sr::Source::FFX ? "FSR -> DLSS SR" : game.source == sr::Source::XESS ? "XeSS -> DLSS SR"
           : !game.size.Valid() ? "DLSS SR" : game.size.NativeSize() ? "In-game DLAA" : "In-game DLSS SR";
       return {label, game.size.Valid() ? nullptr : "Render size not reported", game.size};
     }
-    if (stream->present_sr == PresentSrChoice::GAME_SR) return {"Game or mod", "Waiting for evidence"};
+    if (upstream) return {"Game or mod", "Waiting for evidence"};
     if (stream->present_sr == PresentSrChoice::GAME_TEMPORAL) return {"Temporal pass unconfirmed"};
     if (stream->present_sr == PresentSrChoice::DLAA && stream->dlaa.accepted && recent(stream->dlaa.accepted_ns)) {
       return {"Present DLAA", nullptr, recent_sr && scene.plan.demand.sr_requires_flow ? scene.sr_size : scene_feed::SrSize{}};
