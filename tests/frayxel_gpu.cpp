@@ -984,6 +984,14 @@ int wmain(int argc, wchar_t** argv) {
       return 0;
     }
     if (std::wstring(argv[2]) == L"3") {
+      namespace fx = renodx::addons::dlss5::temporal_backend::frayxel;
+      fx::Stream probe;
+      Check(probe.Initialize(gpu.queue.Get(), argv[1], 0), "production SDK capability probe");
+      const bool extension = rt.hud != nullptr;
+      Check(probe.SupportsAdditionalHudProtection() == extension, "Nexus HUD extension discovery");
+      if (extension && probe.SupportsTypedViews()) TypedViewSlots(gpu, argv[1], true);
+      std::cout << "production_sdk version=" << probe.SdkVersion() << " caps=" << probe.SdkCaps()
+                << " enhanced_hud=" << extension << '\n';
       Production(gpu, argv[1], Encoding::SDR, false);
       Production(gpu, argv[1], Encoding::SDR, true);
       Production(gpu, argv[1], Encoding::PQ, false);

@@ -1,5 +1,7 @@
 # Frayxel native D3D12 verification
 
+`-Production` checks whether the production consumer discovers the optional HUD setter on its actual SDK and, when present, applies it while submitted frame slots are in flight. Supply `-SdkPath` to compare the 0.8.3 extension, 0.8.4 extension or an unmodified upstream SDK.
+
 Run from the NR Nexus source directory after preparing the locked redistributable SDK with `tools/setup-frayxel.ps1`. The isolated executable is built and retired using the existing fixture lifecycle. Its input identity, GPU and output are recorded under the selected project `tmp` directory.
 
 ~~~powershell
