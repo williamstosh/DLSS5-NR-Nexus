@@ -99,6 +99,11 @@ struct Demand {
   bool allow_estimation = false;
   bool prefer_estimated_motion = false;
   bool sr_requires_flow = false;
+
+  bool WantsGameMotion() const {
+    if (nr && require_native_motion) return true;
+    return (nr || fg || (sr && !sr_requires_flow)) && !(allow_estimation && prefer_estimated_motion);
+  }
 };
 
 // Supplied at the API's actual read point, after associating the view and
@@ -131,7 +136,9 @@ inline Plan Resolve(const Frame& frame, Demand demand, Evidence evidence) {
   Plan plan{.demand = demand};
   if (!temporal_guides::Known(frame) || frame.content == temporal_guides::Content::GENERATED
       || frame.content == temporal_guides::Content::REPEATED) return plan;
-  if (frame.content == temporal_guides::Content::MEDIA) evidence = {};
+  // The media owner has identified a decoded picture. Game guides cannot
+  // belong to this base. A missing match on a game frame is inconclusive.
+  if (frame.content == temporal_guides::Content::MEDIA) evidence = {.confirmed_absent = true};
   plan.evidence = evidence;
   const bool motion = evidence.motion && Native(evidence.motion_source);
   const bool depth = evidence.depth && Native(evidence.depth_source);
@@ -141,7 +148,7 @@ inline Plan Resolve(const Frame& frame, Demand demand, Evidence evidence) {
   // explicit flow preference can still apply to FG on the same submission.
   const bool optional = (demand.nr && !require) || demand.fg || (demand.sr && !demand.sr_requires_flow);
   plan.forced_flow = optional && demand.allow_estimation && demand.prefer_estimated_motion;
-  plan.native_motion = motion && (require || (optional && !plan.forced_flow));
+  plan.native_motion = motion && demand.WantsGameMotion();
   plan.reconstructed_motion = evidence.motion && evidence.motion_source == Source::RECONSTRUCTED
       && optional && !plan.forced_flow && !frame.discontinuity;
   plan.native_depth = depth && guided;

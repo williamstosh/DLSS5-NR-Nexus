@@ -326,6 +326,9 @@ int main() {
     const feed::Demand guided{.nr = true, .fg = true, .allow_estimation = true};
     const auto idle = feed::Resolve(first, {.allow_estimation = true}, {});
     check(!idle.estimate_motion && !idle.native_depth && !idle.nr_usable, "color-only FG has no guide work");
+    check(!idle.demand.WantsGameMotion() && idle.availability == feed::Availability::UNKNOWN
+              && feed::Resolve(first, guided, {}).availability == feed::Availability::INSUFFICIENT,
+          "a reader waiting for input is distinct from no observation");
     auto plan = feed::Resolve(first, guided, complete);
     check(plan.native_motion && plan.native_depth && !plan.estimate_motion && plan.reliable_pair,
           "matched native guides suppress redundant flow");
@@ -366,7 +369,8 @@ int main() {
     for (auto content : {temporal::Content::GENERATED, temporal::Content::REPEATED, temporal::Content::MEDIA}) {
       sample.content = content;
       plan = feed::Resolve(sample, guided, complete);
-      check(!plan.native_motion && !plan.native_depth && !plan.reliable_pair
+      const auto expected = content == temporal::Content::MEDIA ? feed::Availability::ABSENT : feed::Availability::UNKNOWN;
+      check(!plan.native_motion && !plan.native_depth && !plan.reliable_pair && plan.availability == expected
                 && plan.estimate_motion == (content == temporal::Content::MEDIA),
             "generated, repeated and media frames never borrow game guides");
     }
