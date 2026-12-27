@@ -52,6 +52,12 @@ if ($null -ne $taskPolicy.MinimumReleasedRhiVersion) {
         & (Join-Path $PSScriptRoot 'check-rhi-package.ps1') -ManifestPath $taskManifestPath
     }
 }
+if ($taskPolicy.ManagerAssetSchema -eq 1) {
+    $managerDir=Split-Path -Parent $taskArchive
+    $manager=Join-Path $managerDir "NR-Nexus-Manager-v$($taskVersion.Version)-$($taskSource.Substring(0,8)).exe"
+    & (Join-Path $PSScriptRoot 'check-nnm-release.ps1') -Path $manager -ReceiptPath ($manager+'.receipt.json') -Version $taskVersion.Version -Source $taskSource | Out-Null
+    $taskFiles += $manager
+}
 $taskHeaders = @{
     Authorization = "Bearer $env:GH_TOKEN"
     Accept = 'application/vnd.github+json'

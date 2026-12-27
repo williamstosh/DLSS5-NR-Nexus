@@ -126,6 +126,17 @@ jobs:
             }
             ./tools/check-bridge-package.ps1 -ManifestPath $package.RhiAssets.ManifestPath -ArchivePath $bridge.ArchivePath
           }
+          $managerPolicy=./tools/release-assets-policy.ps1
+          if ($managerPolicy.ManagerAssetSchema -eq 1) {
+            $managerDir=Join-Path $downloadDir 'nnm'
+            $source=(git rev-parse HEAD).Trim()
+            $manager=./tools/build-game-installer.ps1 -OutputDirectory $managerDir -SourceCommit $source
+            $target=Join-Path $PWD.Path "dist/NR-Nexus-Manager-v$($manager.Version)-$($manager.Source.Substring(0,8)).exe"
+            Copy-Item -LiteralPath $manager.Path -Destination $target
+            @{schema=1;name=[IO.Path]::GetFileName($target);version=$manager.Version;source=$manager.Source;length=(Get-Item -LiteralPath $target).Length;sha256=$manager.Sha256} | ConvertTo-Json | Set-Content -LiteralPath ($target+'.receipt.json') -Encoding utf8
+            ./tools/check-nnm-release.ps1 -Path $target -ReceiptPath ($target+'.receipt.json') -Version $manager.Version -Source $source
+            ./tools/test-nnm-library.ps1
+          }
           "artifact_name=windows-x64-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
           "archive_name=$([IO.Path]::GetFileName($package.ArchivePath))" >> $env:GITHUB_OUTPUT
       - name: Upload installable archives and verification files
@@ -136,5 +147,7 @@ jobs:
             dist/*.zip
             dist/*.zip.sha256
             dist/RHI-Nexus-*-manifest.json
+            dist/NR-Nexus-Manager-*.exe
+            dist/NR-Nexus-Manager-*.exe.receipt.json
           if-no-files-found: error
           retention-days: 14

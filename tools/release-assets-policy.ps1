@@ -20,4 +20,11 @@ if (Test-Path -LiteralPath $path -PathType Leaf) {
         }
     }
 }
-[pscustomobject]@{MinimumReleasedRhiVersion=$minimum; BridgePayloadSchema=$bridge}
+$manager=$null
+$managerPath=Join-Path $SourceRoot 'host/nnm-release-assets.json'
+if(Test-Path -LiteralPath $managerPath -PathType Leaf){
+    $managerPolicy=Get-Content -LiteralPath $managerPath -Raw|ConvertFrom-Json -AsHashtable
+    if($managerPolicy.schema -ne 1){throw 'Unknown Manager release asset policy.'}
+    $manager=1
+}
+[pscustomobject]@{MinimumReleasedRhiVersion=$minimum; BridgePayloadSchema=$bridge; ManagerAssetSchema=$manager}
