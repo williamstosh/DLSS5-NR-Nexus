@@ -1,0 +1,385 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using ShapePath = System.Windows.Shapes.Path;
+using System.Windows.Shell;
+using System.Windows.Threading;
+
+namespace NexusSetup
+{
+    internal static class NnmEntry
+    {
+        [STAThread]
+        public static void Main(string[] args)
+        {
+            string fixture=null,state=null,engine=null,offline=null,exe=null;
+            bool privateRuntime=false;
+            for(int i=0;i<args.Length;i++){
+                string a=args[i];
+                if(a=="--private-runtime"){privateRuntime=true;continue;}
+                if(i+1>=args.Length)return;
+                string v=args[++i];
+                if(a=="--test-store")fixture=TestDirectory(v);
+                else if(a=="--state-root")state=TestDirectory(v);
+                else if(a=="--engine-root")engine=TestDirectory(v);
+                else if(a=="--offline-assets")offline=TestDirectory(v);
+                else if(a=="--game")exe=Path.GetFullPath(v);
+                else return;
+            }
+            if(state==null)state=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"NR Nexus Manager");
+            Directory.CreateDirectory(state);
+            var app=new Application();
+            app.ShutdownMode=ShutdownMode.OnMainWindowClose;
+            app.Run(new NnmWindow(state,fixture,engine,privateRuntime,offline,exe));
+        }
+        static string TestDirectory(string path)
+        {
+            string absolute=Path.GetFullPath(path);
+            if(!absolute.StartsWith(@"D:\",StringComparison.OrdinalIgnoreCase)||!Directory.Exists(absolute))
+                throw new ArgumentException("Test directories must already exist on D:.");
+            return absolute;
+        }
+    }
+
+    public sealed partial class NnmWindow : Window
+    {
+        static readonly Brush WindowBg=Paint("#10151A"), Panel=Paint("#20282F"), Surface=Paint("#283139"), Text=Paint("#F1F4F5"),
+            Muted=Paint("#BBC3C9"), Accent=Paint("#45D9CC"), BorderBrushColor=Paint("#46525B");
+        static Brush Paint(string value){var b=(SolidColorBrush)new BrushConverter().ConvertFromString(value);b.Freeze();return b;}
+        readonly string stateRoot,fixture,engine,initialExe;
+        string offlineAssets;
+        readonly bool privateRuntime;
+        NnmInstallService service;
+        readonly NnmLanguage lang;
+        List<GameEntry> games=new List<GameEntry>();
+        readonly Dictionary<GameEntry,NnmGameTarget> targets=new Dictionary<GameEntry,NnmGameTarget>();
+        readonly Dictionary<GameEntry,NnmInstallPlan> plans=new Dictionary<GameEntry,NnmInstallPlan>(); readonly Dictionary<GameEntry,TextBlock> wallStatus=new Dictionary<GameEntry,TextBlock>();
+        NnmManifest manifest;
+        GameEntry selected;
+        NnmGameTarget target;
+        NnmInstallPlan plan;
+        CancellationTokenSource cancel, inventoryCancel;
+        int generation, wallGeneration, page; readonly SemaphoreSlim artworkSlots=new SemaphoreSlim(2);
+        bool busy, loadingPlan;
+        string lastError="", lastStep="";
+        Grid layout,hero,card;
+        StackPanel summary,components,controls,wall;
+        Image heroImage;
+        TextBlock heading,metadata,stateLabel,activity,downloadLabel,sourceLabel;
+        TextBox search;
+        ComboBox filter,languages,renderer;
+        Button action,remove,configure,feedback,advanced,cancelButton,prev,next;
+        ProgressBar progress;
+        string query="";
+        int filterIndex;
+        string apiChoice="Auto",routeChoice=null,versionChoice=null;
+        const int PageSize=6;
+        string T(string key){return lang.T(key);}
+        string Version{get{return FileVersionInfo.GetVersionInfo(typeof(NnmWindow).Assembly.Location).ProductVersion;}}
+        public NnmWindow(string cache,string testStore,string engineRoot,bool runtimeOnly,string offline,string startExe)
+        {
+            stateRoot=cache;fixture=testStore;engine=engineRoot;privateRuntime=runtimeOnly;offlineAssets=offline;initialExe=startExe;
+            string languageFile=Path.Combine(stateRoot,"language.txt");
+            lang=new NnmLanguage(File.Exists(languageFile)?File.ReadAllText(languageFile).Trim():null);
+            service=NewService();
+            Title="NR Nexus Manager";Name="NexusManager";Width=1280;Height=780;MinWidth=780;MinHeight=620;
+            WindowStartupLocation=WindowStartupLocation.CenterScreen;FontFamily=new FontFamily("Segoe UI");FontSize=15;
+            Background=WindowBg;Foreground=Text;WindowStyle=WindowStyle.None;ResizeMode=ResizeMode.CanResize;
+            WindowChrome.SetWindowChrome(this,new WindowChrome{CaptionHeight=44,ResizeBorderThickness=new Thickness(6),CornerRadius=new CornerRadius(0),GlassFrameThickness=new Thickness(0)});
+            Build(); SizeChanged+=(s,e)=>{if(hero!=null){hero.ColumnDefinitions[1].Width=new GridLength(ActualWidth<980?315:375);search.Width=ActualWidth<980?100:180;}};
+            Loaded+=async(s,e)=>await Reload();
+            Closing+=(s,e)=>{if(busy){e.Cancel=true;if(cancel!=null)cancel.Cancel();}else if(cancel!=null)cancel.Cancel();if(inventoryCancel!=null)inventoryCancel.Cancel();};
+            Activated+=async(s,e)=>{if(selected!=null && plan!=null && !busy&&!loadingPlan)await RefreshPlan(false);};
+        }
+        NnmInstallService NewService(){return new NnmInstallService(stateRoot,fixture,engine,privateRuntime,offlineAssets);}
+        TextBlock Label(string text,double size=15,Brush color=null)
+        {
+            return new TextBlock{Text=text,FontSize=size,Foreground=color??Text,TextWrapping=TextWrapping.Wrap,VerticalAlignment=VerticalAlignment.Center};
+        }
+        Button Btn(string title,string id,Action click,bool primary=false)
+        {
+            var b=new Button{Content=T(title),Name=id,Padding=new Thickness(12,8,12,8),Margin=new Thickness(0,3,6,3),MinHeight=36,
+                Foreground=primary?WindowBg:Text,Background=primary?Accent:Surface,BorderBrush=primary?Accent:BorderBrushColor,
+                FontWeight=primary?FontWeights.SemiBold:FontWeights.Normal,Cursor=Cursors.Hand};
+            AutomationProperties.SetName(b,T(title)); b.Template=ButtonTemplate();
+            b.Click+=(s,e)=>click();WindowChrome.SetIsHitTestVisibleInChrome(b,true);return b;
+        }
+        ControlTemplate ButtonTemplate()
+        {
+            var template=new ControlTemplate(typeof(Button));
+            var border=new FrameworkElementFactory(typeof(Border));border.SetValue(Border.CornerRadiusProperty,new CornerRadius(6));
+            border.SetBinding(Border.BackgroundProperty,new System.Windows.Data.Binding("Background"){RelativeSource=System.Windows.Data.RelativeSource.TemplatedParent});
+            border.SetBinding(Border.BorderBrushProperty,new System.Windows.Data.Binding("BorderBrush"){RelativeSource=System.Windows.Data.RelativeSource.TemplatedParent});
+            border.SetBinding(Border.BorderThicknessProperty,new System.Windows.Data.Binding("BorderThickness"){RelativeSource=System.Windows.Data.RelativeSource.TemplatedParent});
+            var content=new FrameworkElementFactory(typeof(ContentPresenter));
+            content.SetValue(ContentPresenter.HorizontalAlignmentProperty,HorizontalAlignment.Center);content.SetValue(ContentPresenter.VerticalAlignmentProperty,VerticalAlignment.Center);
+            content.SetBinding(ContentPresenter.MarginProperty,new System.Windows.Data.Binding("Padding"){RelativeSource=System.Windows.Data.RelativeSource.TemplatedParent});
+            border.AppendChild(content);template.VisualTree=border;
+            var disabled=new Trigger{Property=UIElement.IsEnabledProperty,Value=false};disabled.Setters.Add(new Setter(UIElement.OpacityProperty,.42));template.Triggers.Add(disabled);
+            var hover=new Trigger{Property=UIElement.IsMouseOverProperty,Value=true};hover.Setters.Add(new Setter(UIElement.OpacityProperty,.86));template.Triggers.Add(hover);
+            var focus=new Trigger{Property=UIElement.IsKeyboardFocusedProperty,Value=true};focus.Setters.Add(new Setter(Control.BorderBrushProperty,Accent));focus.Setters.Add(new Setter(Control.BorderThicknessProperty,new Thickness(2)));template.Triggers.Add(focus);
+            return template;
+        }
+        Border Box(UIElement child,Brush color=null,double radius=12)
+        {return new Border{Background=color??Panel,CornerRadius=new CornerRadius(radius),BorderBrush=BorderBrushColor,BorderThickness=new Thickness(1),Child=child};}
+        static StackPanel Stack(bool horizontal=false){return new StackPanel{Orientation=horizontal?Orientation.Horizontal:Orientation.Vertical};}
+        static void Row(Grid g,UIElement e,int r){Grid.SetRow(e,r);g.Children.Add(e);}
+        static void Col(Grid g,UIElement e,int c){Grid.SetColumn(e,c);g.Children.Add(e);}
+        ComboBox Combo(IEnumerable<string> items,string name)
+        {
+            var box=new ComboBox{Name=name,MinHeight=34,Margin=new Thickness(3),Padding=new Thickness(8,3,8,3),ItemsSource=items.ToArray()};
+            AutomationProperties.SetName(box,name);WindowChrome.SetIsHitTestVisibleInChrome(box,true);return box;
+        }
+        FrameworkElement Logo()
+        {
+            var p=new ShapePath{Data=Geometry.Parse("M16 62L68 114V220H16Z M16 20H62L224 182V220H194L16 42Z M172 20H224V162L172 110Z"),Fill=Text,Stretch=Stretch.Uniform,Width=28,Height=28};
+            return p;
+        }
+        void Build()
+        {
+            layout=new Grid();layout.RowDefinitions.Add(new RowDefinition{Height=new GridLength(48)});
+            layout.RowDefinitions.Add(new RowDefinition{Height=new GridLength(1,GridUnitType.Star)});
+            layout.RowDefinitions.Add(new RowDefinition{Height=new GridLength(270)});
+            layout.RowDefinitions.Add(new RowDefinition{Height=new GridLength(48)});Content=layout;
+            var title=new Grid{Background=Panel};title.ColumnDefinitions.Add(new ColumnDefinition());title.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});Row(layout,title,0);
+            var brand=Stack(true);brand.Margin=new Thickness(17,0,0,0);brand.VerticalAlignment=VerticalAlignment.Center;brand.Children.Add(Logo());
+            var name=Label("NR Nexus Manager",20);name.Margin=new Thickness(10,0,0,0);name.FontWeight=FontWeights.SemiBold;brand.Children.Add(name);Col(title,brand,0);
+            var windowControls=Stack(true);var minimize=Btn("–","MinimizeWindow",()=>WindowState=WindowState.Minimized);AutomationProperties.SetName(minimize,"Minimize");windowControls.Children.Add(minimize);
+            windowControls.Children.Add(Btn("□","MaximizeWindow",()=>WindowState=WindowState==WindowState.Maximized?WindowState.Normal:WindowState.Maximized));
+            windowControls.Children.Add(Btn("×","CloseWindow",()=>Close()));Col(title,windowControls,1);
+            hero=new Grid{Background=Paint("#18232B")};hero.ColumnDefinitions.Add(new ColumnDefinition());hero.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(375)});
+            heroImage=new Image{Stretch=Stretch.UniformToFill,HorizontalAlignment=HorizontalAlignment.Stretch,VerticalAlignment=VerticalAlignment.Stretch};Grid.SetColumnSpan(heroImage,2);hero.Children.Add(heroImage);
+            var shade=new LinearGradientBrush();shade.StartPoint=new Point(0,0.5);shade.EndPoint=new Point(1,0.5);
+            shade.GradientStops.Add(new GradientStop(Color.FromArgb(248,9,14,18),0));shade.GradientStops.Add(new GradientStop(Color.FromArgb(130,9,14,18),.48));shade.GradientStops.Add(new GradientStop(Color.FromArgb(40,9,14,18),.7));
+            var veil=new Border{Background=shade};Grid.SetColumnSpan(veil,2);hero.Children.Add(veil);Row(layout,hero,1);
+            summary=Stack();summary.Margin=new Thickness(32);summary.VerticalAlignment=VerticalAlignment.Center;
+            sourceLabel=Label("",16,Muted);heading=Label(T("Select a game"),42);heading.FontWeight=FontWeights.Bold;
+            metadata=Label("",17,Muted);stateLabel=Label(T("Unknown"),16,Text);stateLabel.Margin=new Thickness(0,12,0,0);
+            summary.Children.Add(sourceLabel);summary.Children.Add(heading);summary.Children.Add(metadata);summary.Children.Add(stateLabel);
+            renderer=Combo(new string[0],"ChooseRenderer");renderer.Visibility=Visibility.Collapsed;renderer.SelectionChanged+=async(s,e)=>{var item=renderer.SelectedItem as NnmGameTarget;if(item!=null && item!=target)await ChooseTarget(item);};
+            summary.Children.Add(renderer);Col(hero,summary,0);
+            card=new Grid();card.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});card.RowDefinitions.Add(new RowDefinition());card.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+            var opTitle=Label("NR Nexus",22);opTitle.FontWeight=FontWeights.SemiBold;Row(card,opTitle,0);
+            components=Stack();components.Margin=new Thickness(0,6,0,4);
+            var scroll=new ScrollViewer{Content=components,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};Row(card,scroll,1);
+            controls=Stack();progress=new ProgressBar{Height=5,Visibility=Visibility.Collapsed,Foreground=Accent,Margin=new Thickness(0,4,0,2)};
+            downloadLabel=Label(T("Download size")+": "+T("Unknown"),13,Muted);controls.Children.Add(downloadLabel);controls.Children.Add(progress);
+            action=Btn("Install","InstallNexus",async()=>await Primary(),true);action.FontSize=19;action.MinHeight=48;action.IsEnabled=false;controls.Children.Add(action);
+            var small=new WrapPanel();configure=Btn("Settings and presets","GameSettings",async()=>await OpenSettings());
+            advanced=Btn("Advanced","AdvancedRoute",()=>Advanced());remove=Btn("Uninstall","UninstallNexus",async()=>await Operate("Uninstall"));cancelButton=Btn("Cancel","CancelOperation",()=>{if(cancel!=null)cancel.Cancel();});
+            configure.IsEnabled=advanced.IsEnabled=remove.IsEnabled=false;cancelButton.Visibility=Visibility.Collapsed;
+            small.Children.Add(configure);small.Children.Add(advanced);small.Children.Add(remove);small.Children.Add(cancelButton);controls.Children.Add(small);Row(card,controls,2);
+            var installCard=Box(card,Paint("#F020282F"),16);installCard.Padding=new Thickness(18);installCard.Margin=new Thickness(14,16,22,16);Col(hero,installCard,1);
+            var library=new Grid{Background=WindowBg};library.RowDefinitions.Add(new RowDefinition{Height=new GridLength(50)});library.RowDefinitions.Add(new RowDefinition());Row(layout,library,2);
+            var bar=new Grid{Margin=new Thickness(24,8,24,3)};bar.ColumnDefinitions.Add(new ColumnDefinition());bar.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});Row(library,bar,0);
+            var my=Label(T("My games"),22);my.FontWeight=FontWeights.SemiBold;Col(bar,my,0);
+            var tools=Stack(true);search=new TextBox{Name="GameSearch",Text=query,Width=180,MinHeight=32,Padding=new Thickness(7,4,7,4),Margin=new Thickness(3),ToolTip=T("Search games")};
+            AutomationProperties.SetName(search,T("Search games"));search.TextChanged+=(s,e)=>{query=search.Text;page=0;RenderWall();};
+            filter=Combo(new[]{T("All games"),T("Installed"),T("Update available"),T("Needs attention")},"FilterGames");filter.SelectedIndex=filterIndex;
+            filter.SelectionChanged+=(s,e)=>{filterIndex=filter.SelectedIndex;page=0;RenderWall();};tools.Children.Add(search);tools.Children.Add(filter);
+            tools.Children.Add(Btn("Select game EXE","BrowseExe",Browse));tools.Children.Add(Btn("Refresh","RefreshGames",async()=>await Reload()));Col(bar,tools,1);
+            var wallGrid=new Grid{Margin=new Thickness(18,0,18,12)};wallGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});wallGrid.ColumnDefinitions.Add(new ColumnDefinition());wallGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+            prev=Btn("‹","PreviousGames",()=>{if(page>0){page--;RenderWall();}});next=Btn("›","NextGames",()=>{page++;RenderWall();});
+            AutomationProperties.SetName(prev,"Previous games");AutomationProperties.SetName(next,"Next games");prev.VerticalAlignment=next.VerticalAlignment=VerticalAlignment.Center;Col(wallGrid,prev,0);Col(wallGrid,next,2);
+            wall=Stack(true);var wallScroll=new ScrollViewer{Content=wall,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled};Col(wallGrid,wallScroll,1);Row(library,wallGrid,1);
+            var footer=new Grid{Background=Panel};footer.ColumnDefinitions.Add(new ColumnDefinition());footer.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+            activity=Label(T("Ready"),13,Muted);activity.Margin=new Thickness(18,0,8,0);Col(footer,activity,0);
+            var options=Stack(true);languages=Combo(NnmLanguage.Names,"ManagerLanguage");languages.SelectedIndex=Array.IndexOf(NnmLanguage.Codes,lang.Code);
+            languages.SelectionChanged+=(s,e)=>{if(languages.SelectedIndex>=0&&!busy){lang.Set(NnmLanguage.Codes[languages.SelectedIndex]);File.WriteAllText(Path.Combine(stateRoot,"language.txt"),lang.Code);Build();RenderWall();ShowSelection();}};
+            options.Children.Add(languages);options.Children.Add(Btn("Settings","ManagerSettings",ManagerSettings));feedback=Btn("Feedback","Feedback",ShowFeedback);options.Children.Add(feedback);Col(footer,options,1);Row(layout,footer,3);
+        }
+        async Task Reload()
+        {
+            if(busy)return;if(inventoryCancel!=null)inventoryCancel.Cancel();
+            activity.Text=T("Scanning libraries…");
+            try{
+                var found=await Task.Run(()=>NnmLibrary.Scan(fixture));
+                var manual=games.Where(x=>x.Store=="Manual").ToList();games=found.Concat(manual).ToList();
+                manifest=await Task.Run(()=>NnmManifest.Load(stateRoot,false));
+                if(initialExe!=null&&!games.Any(x=>x.Root==System.IO.Path.GetDirectoryName(initialExe))) {
+                    var m=NnmLibrary.Manual(initialExe);games.Insert(0,m.Game);targets[m.Game]=m;selected=m.Game;target=m;
+                }
+                page=0;RenderWall();activity.Text=games.Count+" "+T("My games");
+                if(selected==null&&games.Count>0)await Select(games[0]);else if(selected!=null)await Select(selected); StartInventoryStatus();
+            }catch(Exception ex){Error("Scanning libraries…",ex.Message);}
+        }
+        string State(NnmInstallPlan p){return p==null?"Unknown":(p.State??"Unknown");}
+        bool Installed(NnmInstallPlan p){var s=State(p).ToLowerInvariant();return s=="installed"||s=="current"||s=="updateavailable"||s=="update available"||s=="owned";}
+        bool Attention(NnmInstallPlan p){var s=State(p).ToLowerInvariant();return s.Contains("pending")||s.Contains("conflict")||s.Contains("incomplete")||s.Contains("repair")||s.Contains("invalid")||s.Contains("rhi")||s.Contains("error")||s.Contains("external")||s.Contains("unsupported")||s.Contains("needschoice");}
+        bool CanAct(NnmInstallPlan p){return new[]{"NotInstalled","Installed","UpdateAvailable","Incomplete","Pending"}.Contains(State(p));}
+        string StateText(NnmInstallPlan p){switch(State(p)){case "NotInstalled":return T("Not installed");case "Installed":return T("Installed");case "UpdateAvailable":return T("Update available");case "Pending":case "Incomplete":case "Conflict":case "External":case "RhiManaged":case "NeedsChoice":case "Unsupported":return T("Needs attention")+" ("+State(p)+")";default:return T("Unknown");}}
+        bool UpdateAvailable(NnmInstallPlan p){return State(p).ToLowerInvariant().Contains("update");}
+        BitmapSource ReadArtwork(GameEntry game,bool hero,int width,Func<bool> current){artworkSlots.Wait();try{if(!current())return null;return NnmLibrary.Artwork(game,hero,width,stateRoot,fixture==null);}finally{artworkSlots.Release();}}
+        string CardStatus(NnmInstallPlan p){return p==null?T("Unknown"):StateText(p)+(String.IsNullOrEmpty(p.Architecture)?"":" · "+p.Architecture);}
+        void RenderWall()
+        {
+            if(wall==null)return;
+            int serial=++wallGeneration;wall.Children.Clear();wallStatus.Clear();
+            var list=games.Where(g=>String.IsNullOrEmpty(query)||g.Name.IndexOf(query,StringComparison.CurrentCultureIgnoreCase)>=0).Where(g=>{
+                NnmInstallPlan p;plans.TryGetValue(g,out p);return filterIndex<=0||filterIndex==1&&Installed(p)||filterIndex==2&&UpdateAvailable(p)||filterIndex==3&&Attention(p);
+            }).ToList();
+            if(page*PageSize>=list.Count)page=Math.Max(0,(list.Count-1)/PageSize);prev.IsEnabled=page>0;next.IsEnabled=(page+1)*PageSize<list.Count;
+            foreach(var game in list.Skip(page*PageSize).Take(PageSize)){
+                var grid=new Grid{Width=176,Height=199};grid.RowDefinitions.Add(new RowDefinition());grid.RowDefinitions.Add(new RowDefinition{Height=new GridLength(40)});
+                var cover=new Image{Stretch=Stretch.UniformToFill};Row(grid,cover,0);
+                var placeholder=Label(game.Name,21,Muted);placeholder.TextAlignment=TextAlignment.Center;placeholder.Margin=new Thickness(12);Row(grid,placeholder,0);
+                var caption=Label(game.Name,14);caption.Margin=new Thickness(9,0,5,0);Row(grid,caption,1); NnmInstallPlan gp;plans.TryGetValue(game,out gp);var badge=Label(CardStatus(gp),11,Text);badge.HorizontalAlignment=HorizontalAlignment.Right;badge.VerticalAlignment=VerticalAlignment.Top;var chip=Box(badge,Paint("#E020282F"),7);chip.HorizontalAlignment=HorizontalAlignment.Right;chip.VerticalAlignment=VerticalAlignment.Top;chip.Padding=new Thickness(5,2,5,2);chip.Margin=new Thickness(4);Row(grid,chip,0);wallStatus[game]=badge;
+                var frame=Box(grid,Panel,9);frame.BorderBrush=game==selected?Accent:BorderBrushColor;frame.BorderThickness=new Thickness(game==selected?2:1);frame.ClipToBounds=true;
+                var button=new Button{Content=frame,Margin=new Thickness(4),Padding=new Thickness(0),Background=WindowBg,BorderThickness=new Thickness(0),Cursor=Cursors.Hand};
+                AutomationProperties.SetName(button,game.Name);button.Click+=async(s,e)=>await Select(game);wall.Children.Add(button);
+                Task.Run(()=>ReadArtwork(game,false,320,()=>serial==wallGeneration)).ContinueWith(t=>Dispatcher.BeginInvoke(new Action(()=>{
+                    if(serial==wallGeneration&&t.Status==TaskStatus.RanToCompletion&&t.Result!=null){cover.Source=t.Result;placeholder.Visibility=Visibility.Collapsed;}
+                })));
+            }
+        }
+        async Task Select(GameEntry game)
+        {
+            if(busy)return;
+            selected=game;target=null;plan=null;apiChoice="Auto";routeChoice=null;
+            if(cancel!=null)cancel.Cancel();int n=++generation;RenderWall();ShowSelection();
+            heroImage.Source=null; var art=Task.Run(()=>ReadArtwork(game,true,1600,()=>selected==game)).ContinueWith(t=>Dispatcher.BeginInvoke(new Action(()=>{if(selected==game&&t.Status==TaskStatus.RanToCompletion)heroImage.Source=t.Result;})));
+            NnmGameTarget manual;
+            List<NnmGameTarget> choices;
+            if(targets.TryGetValue(game,out manual))choices=new List<NnmGameTarget>{manual};
+            else choices=await Task.Run(()=>{
+                var local=NnmLibrary.Candidates(game);
+                if(manifest!=null)foreach(var h in manifest.CandidateHints(game))if(!local.Any(x=>String.Equals(x.Exe,h.Exe,StringComparison.OrdinalIgnoreCase)))local.Add(h);
+                return local;
+            });
+            if(n!=generation)return;
+            renderer.ItemsSource=choices;renderer.Visibility=choices.Count>1?Visibility.Visible:Visibility.Collapsed;
+            if(choices.Count==1)await ChooseTarget(choices[0]);
+            else if(choices.Count>1){metadata.Text=T("Choose renderer");renderer.SelectedIndex=-1;}
+            else{metadata.Text=T("Select game EXE");}
+        }
+        async Task ChooseTarget(NnmGameTarget value)
+        {
+            target=value;apiChoice=value.Api;targets[selected]=value;await RefreshPlan(true);
+        }
+        async void StartInventoryStatus(){
+            if(inventoryCancel!=null)inventoryCancel.Cancel();inventoryCancel=new CancellationTokenSource();var token=inventoryCancel.Token;var list=games.Where(g=>g!=selected).ToArray();
+            foreach(var g in list){if(token.IsCancellationRequested||busy)return;try{var candidates=await Task.Run(()=>NnmLibrary.Candidates(g),token);if(token.IsCancellationRequested||busy)return;if(candidates.Count!=1)continue;var row=await Task.Run(()=>service.Status(candidates[0].Exe,null,token),token);if(token.IsCancellationRequested||busy)return;if(row.Plan!=null){plans[g]=row.Plan;if(filterIndex>0)RenderWall();else{TextBlock badge;if(wallStatus.TryGetValue(g,out badge))badge.Text=CardStatus(row.Plan);}}}catch(OperationCanceledException){return;}catch(Exception){/* No verified status for this game; selection can retry. */}}
+        }
+        void Browse()
+        {
+            if(busy)return;
+            var dialog=new Microsoft.Win32.OpenFileDialog{Filter="Windows executable (*.exe)|*.exe",CheckFileExists=true};
+            if(dialog.ShowDialog(this)==true){
+                var m=NnmLibrary.Manual(dialog.FileName);games.Insert(0,m.Game);targets[m.Game]=m;page=0;var _=Select(m.Game);
+            }
+        }
+        void ShowSelection()
+        {
+            if(selected==null){heading.Text=T("Select a game");return;}
+            heading.Text=selected.Name;sourceLabel.Text=selected.Store;
+            metadata.Text=plan==null?(target==null?T("Choose renderer"):T("Preparing…")):
+                T("Original API")+": "+plan.OriginalApi+"   →   "+T("Effective API")+": "+plan.EffectiveApi+"\n"+plan.Architecture+"  ·  "+T("Engine")+": "+(manifest==null?T("Unknown"):(manifest.Engine(selected)??T("Unknown")));
+            stateLabel.Text=plan==null?T("Unknown"):StateText(plan)+"  "+plan.Version;
+            components.Children.Clear();
+            if(plan!=null){
+                foreach(var item in plan.Assets??new List<NnmAssetPlan>()) {
+                    var l=Label(item.Name+"   "+T(item.Status)+"  "+FormatBytes(item.DownloadBytes),13);l.Margin=new Thickness(0,4,0,4);components.Children.Add(l);
+                }
+                components.Children.Add(Label(T("Startup")+": "+plan.Startup,13,Muted));
+                if(!String.IsNullOrWhiteSpace(plan.Reason))components.Children.Add(Label(plan.Reason,13,Muted));
+            }else foreach(string c in new[]{"ReShade","NR Nexus",T("Runtime")})components.Children.Add(Label(c+"  ·  "+T("Unknown"),14,Muted));
+            downloadLabel.Text=T("Download size")+": "+(plan==null?T("Unknown"):FormatBytes(plan.RequiredBytes));
+            string s=plan==null?"Install":State(plan)=="Pending"?"Recover":State(plan)=="Incomplete"?"Repair":UpdateAvailable(plan)?"Update":Installed(plan)?"Launch":"Install";
+            action.Content=T(s);AutomationProperties.SetName(action,T(s));action.IsEnabled=!busy&&!loadingPlan&&plan!=null&&CanAct(plan);
+            remove.IsEnabled=!busy&&Installed(plan);configure.IsEnabled=!busy&&target!=null;advanced.IsEnabled=!busy&&target!=null;
+        }
+        string FormatBytes(object bytes)
+        {
+            if(bytes==null)return T("Unknown");double n;
+            if(!Double.TryParse(Convert.ToString(bytes,CultureInfo.InvariantCulture),NumberStyles.Any,CultureInfo.InvariantCulture,out n)||n<0)return T("Unknown");
+            return n>=1024*1024?(n/1024/1024).ToString("0.0")+" MB":n>=1024?(n/1024).ToString("0.0")+" KB":n+" B";
+        }
+        async Task RefreshPlan(bool showProgress)
+        {
+            if(target==null||busy)return;
+            if(cancel!=null)cancel.Cancel();var local=new CancellationTokenSource();cancel=local;
+            int n=++generation;var pick=target;string api=apiChoice,route=routeChoice,version=versionChoice;
+            loadingPlan=true;plan=null;ShowSelection();if(showProgress)activity.Text=T("Preparing…");
+            try{
+                var result=await Task.Run(()=>service.Plan(pick.Exe,version,api,route,p=>Progress(n,p),local.Token));
+                if(n!=generation||local.IsCancellationRequested)return;
+                plan=result;plans[selected]=result;activity.Text=T("Ready");RenderWall();
+            }catch(OperationCanceledException){}catch(Exception ex){if(n==generation)Error("Preparing…",ex.Message);}
+            finally{if(n==generation){loadingPlan=false;progress.Visibility=Visibility.Collapsed;ShowSelection();}}
+        }
+        void Progress(int n,NnmInstallProgress p)
+        {
+            Dispatcher.BeginInvoke(new Action(()=>{
+                if(n!=generation)return;activity.Text=T(p.Phase)+(String.IsNullOrEmpty(p.Item)?"":" · "+p.Item);
+                progress.Visibility=Visibility.Visible;progress.IsIndeterminate=p.Total<=0;
+                if(p.Total>0){progress.Maximum=p.Total;progress.Value=Math.Min(p.Bytes,p.Total);}
+            }));
+        }
+        async Task Primary()
+        {
+            if(plan==null)return;
+            if(Installed(plan)&&!UpdateAvailable(plan)&&!Attention(plan))await Operate("Launch");
+            else if(State(plan)=="Pending")await Operate("Recover"); else if(State(plan)=="Incomplete")await Operate("Install");
+            else await Operate(UpdateAvailable(plan)?"Update":"Install");
+        }
+        async Task Operate(string operation)
+        {
+            if(busy||plan==null)return;
+            var approved=plan;
+            if(operation!="Launch"){
+                string detail=selected.Name+"\n"+approved.OriginalApi+" → "+approved.EffectiveApi+" / "+approved.Architecture+"\n"+
+                    T("Download size")+": "+FormatBytes(approved.RequiredBytes)+"\n"+String.Join("\n",(approved.Assets??new List<NnmAssetPlan>()).Select(x=>x.Name+"  "+T(x.Status)))+"\n"+approved.Reason;
+                if(MessageBox.Show(this,detail,T(operation),MessageBoxButton.OKCancel,MessageBoxImage.Question)!=MessageBoxResult.OK)return;
+            }
+            busy=true;if(inventoryCancel!=null)inventoryCancel.Cancel();cancel=new CancellationTokenSource();int n=++generation;cancelButton.Visibility=Visibility.Visible;ShowSelection();
+            try{
+                NnmInstallResult result=await Task.Run(()=>operation=="Launch"?service.Launch(approved,p=>Progress(n,p),cancel.Token):service.Execute(approved,operation,p=>Progress(n,p),cancel.Token));
+                if(!result.Success)Error(operation,result.Reason??result.Status);else activity.Text=T(result.Status??"Ready");
+            }catch(OperationCanceledException){activity.Text=T("Cancel");}catch(Exception ex){Error(operation,ex.Message);}
+            finally{busy=false;cancelButton.Visibility=Visibility.Collapsed;progress.Visibility=Visibility.Collapsed;} await RefreshPlan(false);
+        }
+        void Error(string step,string reason){lastStep=step;lastError=reason??"";activity.Text=T("Error")+": "+lastError;activity.ToolTip=lastError;}
+        void Advanced()
+        {
+            if(target==null)return;
+            var dlg=Dialog(T("Advanced"),520,500);var panel=Stack();panel.Margin=new Thickness(18);dlg.Content=panel;
+            panel.Children.Add(Label(T("Choose renderer"),16));var api=Combo(new[]{"Auto","D3D9","D3D10","D3D11","D3D12","OpenGL","Vulkan","DX8","DirectDraw","Glide"},"ApiChoice");api.SelectedItem=apiChoice;panel.Children.Add(api);
+            panel.Children.Add(Label(T("Components"),16));var routes=Combo(new[]{"Auto","dgvoodoo-dx11","dgvoodoo-dx12","dgvoodoo-glide-dx11","dgvoodoo-glide-dx12","d3d8to9","dxvk-dx8","dgvoodoo-dx9-dx11","dgvoodoo-dx9-dx12"},"RouteChoice");routes.SelectedItem=routeChoice??"Auto";panel.Children.Add(routes);
+            panel.Children.Add(Label(T("Version"),16));var version=new TextBox{Text=versionChoice??"",Margin=new Thickness(3),MinHeight=32};panel.Children.Add(version);
+            panel.Children.Add(Btn("Confirm","ConfirmAdvanced",async()=>{apiChoice=(string)api.SelectedItem??"Auto";routeChoice=(string)routes.SelectedItem;routeChoice=routeChoice=="Auto"?null:routeChoice;if(routeChoice!=null)apiChoice="Auto";versionChoice=String.IsNullOrWhiteSpace(version.Text)?null:version.Text.Trim();dlg.Close();await RefreshPlan(true);},true));
+            dlg.ShowDialog();
+        }
+        Window Dialog(string title,double width,double height)
+        {return new Window{Title=title,Owner=this,Width=width,Height=height,MinWidth=360,MinHeight=300,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=WindowBg,Foreground=Text,FontFamily=FontFamily,FontSize=14};}
+        void ManagerSettings()
+        {
+            var dlg=Dialog(T("Settings"),470,330);var p=Stack();p.Margin=new Thickness(18);dlg.Content=p;
+            p.Children.Add(Label(T("Offline assets")+": "+(offlineAssets??T("Unknown")),14));
+            p.Children.Add(Btn("Offline assets","ChooseOfflineAssets",()=>{using(var picker=new System.Windows.Forms.FolderBrowserDialog()){if(picker.ShowDialog()==System.Windows.Forms.DialogResult.OK){offlineAssets=picker.SelectedPath;service=NewService();dlg.Close();var _=RefreshPlan(true);}}}));
+            p.Children.Add(Label("RHI manifest · GPL-3.0 · "+(manifest==null?T("Unknown"):manifest.Version),14,Muted));
+            p.Children.Add(Btn("Refresh","RefreshManifest",async()=>{manifest=await Task.Run(()=>NnmManifest.Load(stateRoot,true));dlg.Close();if(selected!=null)await Select(selected);}));
+            p.Children.Add(Btn("Close","CloseSettings",()=>dlg.Close()));dlg.ShowDialog();
+        }
+        void ShowFeedback()
+        {
+            var dlg=Dialog(T("Feedback"),680,500);var grid=new Grid{Margin=new Thickness(18)};grid.RowDefinitions.Add(new RowDefinition());grid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});dlg.Content=grid;
+            var fields=new Dictionary<string,string>{{"Category","Game compatibility"},{"Game",selected==null?"":selected.Name},{"Manager version",Version},{"Add-on version",plan==null?"":plan.Version},{"Original API",plan==null?"":plan.OriginalApi},{"Effective API",plan==null?"":plan.EffectiveApi},{"Architecture",plan==null?"":plan.Architecture},{"Route",plan==null?"":plan.Route},{"Step",lastStep},{"Error",lastError}};
+            var preview=new TextBox{Name="FeedbackPreview",Text=NnmFeedback.Preview(fields),AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
+            Row(grid,preview,0);var bar=Stack(true);
+            bar.Children.Add(Btn("Copy","CopyFeedback",()=>Clipboard.SetText(NnmFeedback.Redact(preview.Text)),true));
+            bar.Children.Add(Btn("Open issue draft","OpenIssueDraft",()=>{Clipboard.SetText(NnmFeedback.Redact(preview.Text));Process.Start(NnmFeedback.IssueUrl);}));
+            bar.Children.Add(Btn("Close","CloseFeedback",()=>dlg.Close()));Row(grid,bar,1);dlg.ShowDialog();
+        }
+    }
+}
