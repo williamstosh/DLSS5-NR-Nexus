@@ -182,7 +182,14 @@ try{
  if(!$record.result){throw 'GUI operation did not reach expected status'}
  $record.elapsedMilliseconds=$timer.ElapsedMilliseconds;$record.workingSet=$p.WorkingSet64
 }finally{
+ if(!$p.HasExited){
+   $p.Refresh();if($p.Path-eq$asset.Path){
+     if($Action-eq'Configure'-or$Action-eq'Preview'){try{$d=ConfigDialog;if($d){$b=Find $d 'CloseGameSettings';if($b-and$b.Current.IsEnabled){Invoke $b}}}catch{}}
+     try{$w=Element;$close=if($w){Find $w 'CloseWindow'};if($close-and$close.Current.IsEnabled){Invoke $close}else{[void]$p.CloseMainWindow()}}catch{[void]$p.CloseMainWindow()}
+     [void]$p.WaitForExit(5000)
+   }
+ }
+ $record.managerExited=$p.HasExited
  $record|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path $run 'result.json') -Encoding UTF8
- if(!$p.HasExited){$p.Refresh();if($p.Path-eq$asset.Path){if($Action-eq'Configure'){try{$w=Element;$b=Find $w 'CloseGameSettings';if($b-and$b.Current.IsEnabled){Invoke $b}}catch{}};[void]$p.CloseMainWindow();Start-Sleep -Milliseconds 500}}
 }
 $record|ConvertTo-Json
