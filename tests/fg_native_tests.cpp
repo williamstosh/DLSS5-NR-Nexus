@@ -8398,6 +8398,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           }
           const auto old_sr = renodx::addons::dlss5::sr::enabled.exchange(true);
           const auto old_estimate = native::temporal_guide_estimation_enabled.exchange(true);
+          native::present_streams.reserve(native::present_streams.size() + 2);
           const auto [entry, added] = native::present_streams.try_emplace(&face);
           Check(added, "a fresh physical output owns the Present SR decision");
           auto& current = entry->second;
@@ -8577,6 +8578,62 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
               native::ForgetSourceHandleLocked(handle);
               Check(!native::RecentNativeGameCall12(current, current.application_time_ns),
                     "retirement removes the FFX diagnostic without clearing unrelated streams");
+              native::last_game_call12 = {};
+            }
+            {
+              renodx::addons::dlss5::bridge::OwnedParameters direct;
+              const auto* handle = reinterpret_cast<const NVSDK_NGX_Handle*>(std::addressof(direct));
+              native::RegisterCreatedFeatureLocked(handle, native::kFeatureDlss, &direct, nullptr,
+                  {.token = 194, .output_width = 8, .output_height = 8, .device = output.device});
+              direct.Set(NVSDK_NGX_Parameter_Output, native_motion.Get());
+              direct.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, 5u);
+              direct.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 4u);
+              const auto observe_direct = [&](NVSDK_NGX_Result result) {
+                current.standalone_source_begin_ns = current.application_time_ns;
+                auto event = native::BeginStandaloneSrObservation(true);
+                event.Finish(result);
+                native::ObserveGameSrEvaluation(handle, &direct, result, &event);
+                if (NVSDK_NGX_SUCCEED(result)) native::ObserveSrWithoutNr(gpu.list.Get(), handle, &direct, true, event);
+                ++current.application_sequence;
+                current.application_time_ns = native::SteadyNowNs();
+                return event.returned_ns;
+              };
+              observe_direct(NVSDK_NGX_Result_Fail);
+              Check(!native::last_game_call12.value.observation.returned_ns,
+                    "a failed direct NGX call publishes no diagnostic");
+              const auto [other, inserted] = native::present_streams.try_emplace(&direct);
+              Check(inserted, "a second stream tests ambiguous offscreen NGX calls");
+              other->second.application_output = output;
+              ++other->second.application_output.generation;
+              observe_direct(NVSDK_NGX_Result_Success);
+              Check(!native::last_game_call12.value.observation.returned_ns,
+                    "two device streams cannot attribute an untagged direct call");
+              native::present_streams.erase(other);
+              const auto returned_ns = observe_direct(NVSDK_NGX_Result_Success);
+              native::NativeOutput12 history;
+              const auto menu = native::DescribeSrOutput({}, current.application_time_ns, &current, nullptr, &history);
+              const auto monitor = native::DescribeSrOutput({}, current.application_time_ns, &current, nullptr);
+              Check(menu.last_call && monitor.last_call && !menu.sr_token && !menu.device && !menu.in_game_write
+                        && std::string_view(monitor.path ? monitor.path : "") == "Last DLSS SR call"
+                        && monitor.size.render_width == 5 && monitor.size.render_height == 4
+                        && monitor.size.output_width == 8 && monitor.size.output_height == 8
+                        && history.status.token == 194 && history.observation.returned_ns == returned_ns
+                        && !history.sequence && !history.observation.owner && !history.observation.exact_output
+                        && !current.present_sr_activity.observation.size.Valid()
+                        && !current.pending_native12.value.observation.returned_ns
+                        && !native::LastConfirmedNativeOutput12(current, current.application_time_ns)
+                        && native::ChoosePresentSr(current, false, true) == Choice::GAME_SR,
+                    "direct NGX shares the menu and monitor receipt without output ownership or a second edit");
+              Check(!native::RecentNativeGameCall12(current, returned_ns + scene::MAX_AGE_NS + 1),
+                    "the direct call cannot outlive its observation window");
+              direct.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 0u);
+              observe_direct(NVSDK_NGX_Result_Success);
+              const auto partial = native::DescribeSrOutput({}, current.application_time_ns, &current, nullptr);
+              Check(partial.last_call && !partial.size.Valid() && !partial.sr_token,
+                    "a partial evaluation cannot borrow the last size or the creation extent");
+              native::ForgetSourceHandleLocked(handle);
+              Check(!native::RecentNativeGameCall12(current, current.application_time_ns),
+                    "retiring the direct feature invalidates its last call");
               native::last_game_call12 = {};
             }
             struct SourceToken final : sl::FrameToken {

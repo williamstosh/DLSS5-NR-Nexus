@@ -3043,7 +3043,19 @@ inline void RecordNativeOutput12(const NVSDK_NGX_Handle* handle, const NVSDK_NGX
 #if defined(NR_NEXUS_DEV_CONTROL)
       ++native_sr_trace12.link_no_output;
 #endif
-      return;
+      // A direct NGX call has no outer Streamline result to wait for.
+      // Its offscreen color cannot bind a viewport or authorize a write.
+      if (rr || observed.owner || observed.exact_output || observed.source != sr::Source::NATIVE
+          || contract.sr_binding.device != device
+          || observed.configuration != configuration_generation.load(std::memory_order_relaxed)
+          || observed.returned_ns <= last_game_call12.value.observation.returned_ns) return;
+      const PresentStream* target = nullptr;
+      for (const auto& [_, stream] : present_streams) {
+        if (stream.application_output.device != device) continue;
+        if (target) return;
+        target = &stream;
+      }
+      if (!target || target->present_sr_activity.observation.returned_ns != observed.returned_ns) return;
     }
     ticket->source = {.handle = reinterpret_cast<uintptr_t>(handle), .generation = contract.source_generation,
                       .device = device, .resource = resource};
@@ -3063,6 +3075,16 @@ inline void RecordNativeOutput12(const NVSDK_NGX_Handle* handle, const NVSDK_NGX
     }
   }
   result.observation = observed;
+  if (ticket == &direct && !owner) {
+    // Use this exact Evaluate receipt without lending its size to the veto,
+    // a pending presentation, or a previously confirmed output.
+    const auto& status = result.status;
+    result.observation.size = status.render_confirmed
+        ? scene_feed::SrSize{status.render_width, status.render_height, status.output_width, status.output_height}
+        : scene_feed::SrSize{};
+    last_game_call12 = direct;
+    return;
+  }
   if (!owner && !rr) result.observation.Describe(handle, parameters);
   result.observation.owner = owner;
   if (owner) result.proof = NativeOutputProof12::OUTPUT;
@@ -3253,7 +3275,7 @@ inline const NativeOutput12* RecentNativeGameCall12(const PresentStream& stream,
       || (observed.sr_token && veto.sr_token != observed.sr_token)) return nullptr;
   const auto entry = create_contracts.find(reinterpret_cast<const NVSDK_NGX_Handle*>(call.source.handle));
   if (entry == create_contracts.end() || entry->second.source_generation != call.source.generation
-      || (observed.source == sr::Source::FFX && entry->second.sr_binding.token != observed.sr_token)) return nullptr;
+      || (observed.sr_token && entry->second.sr_binding.token != observed.sr_token)) return nullptr;
   return &call.value;
 }
 
