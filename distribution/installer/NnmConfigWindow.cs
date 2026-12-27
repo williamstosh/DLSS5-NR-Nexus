@@ -15,16 +15,37 @@ namespace NexusSetup
         {object value;return raw!=null&&raw.TryGetValue(key,out value)?Convert.ToString(value):null;}
         static bool IsRunning(string exe,string carrierIni)
         {
-            var paths=new[]{exe,String.IsNullOrEmpty(carrierIni)?null:Path.Combine(Path.GetDirectoryName(carrierIni),"NR-Nexus-Carrier.exe")};
+            var paths=new[]{exe,String.IsNullOrEmpty(carrierIni)?null:Path.Combine(Path.GetDirectoryName(carrierIni),"nexus-carrier.exe")};
             foreach(string targetPath in paths.Where(p=>!String.IsNullOrEmpty(p)))
                 foreach(Process process in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(targetPath)))using(process)
                     try{if(String.Equals(process.MainModule.FileName,targetPath,StringComparison.OrdinalIgnoreCase))return true;}catch(System.ComponentModel.Win32Exception){}catch(InvalidOperationException){}
             return false;
         }
+        NnmConfigService ConfigService(){return profileRoot==null?new NnmConfigService(stateRoot):new NnmConfigService(stateRoot,profileRoot);}
+        async Task ReviewPendingConfig()
+        {
+            if(plan==null||target==null||!Installed(plan))return;
+            try{
+                var service=ConfigService();string exe=target.Exe,source=Value(plan.Raw,"sourceConfig"),carrier=Value(plan.Raw,"carrierConfig"),native=Value(plan.Raw,"config"),version=Value(plan.Raw,"installedVersion");
+                if(String.IsNullOrWhiteSpace(version))return;
+                var doc=await Task.Run(()=>service.Open(exe,version,native,source,carrier,IsRunning(exe,carrier)));
+                var pending=service.PreviewDraft(doc);if(pending.Count==0)return;
+                string detail=String.Join("\n",pending.Select(kv=>kv.Key+" = "+kv.Value));
+                if(MessageBox.Show(this,detail,T("Preview")+" · "+T("Settings and presets"),MessageBoxButton.OKCancel,MessageBoxImage.Question)==MessageBoxResult.OK){
+                    var result=await Task.Run(()=>service.ApplyDraft(doc));
+                    if(result.Status=="Conflict"){
+                        string differences=String.Join("\n",result.Conflicts.Select(x=>x.Key+": "+x.Current+" → "+x.Proposed));
+                        if(MessageBox.Show(this,result.Reason+"\n"+differences,T("Confirm"),MessageBoxButton.OKCancel,MessageBoxImage.Question)==MessageBoxResult.OK)
+                            result=await Task.Run(()=>service.ApplyDraft(doc,true));
+                    }
+                    activity.Text=result.Status+" · "+result.Reason;
+                }
+            }catch(Exception ex){Error("Settings and presets",ex.Message);}
+        }
         async Task OpenSettings()
         {
             if(target==null||busy)return;
-            var context=plan;var config=new NnmConfigService(stateRoot);
+            var context=plan;var config=ConfigService();
             string source=Value(context==null?null:context.Raw,"sourceConfig"),
                 carrier=Value(context==null?null:context.Raw,"carrierConfig"),
                 native=Value(context==null?null:context.Raw,"config");
@@ -37,7 +58,7 @@ namespace NexusSetup
             catch(Exception ex){Error("Settings and presets",ex.Message);return;}
             var dlg=Dialog(T("Settings and presets")+" · "+selected.Name,800,680);var root=new Grid{Margin=new Thickness(18)};
             root.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});root.RowDefinitions.Add(new RowDefinition());root.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});dlg.Content=root;
-            var top=Stack();var status=Label(doc.Version+" · "+(doc.IsDraft?"Pending":doc.Reason??T("Ready")),13,Muted);
+            var top=Stack();var status=Label(doc.Version+" · "+(doc.IsDraft?"Pending":doc.Reason??T("Ready"))+" "+(doc.PipelineStatus??""),13,Muted);
             top.Children.Add(status);if(doc.Running)top.Children.Add(Label(T("Game settings are saved for the next launch."),14,Muted));
             var presets=new WrapPanel();
             foreach(var p in doc.Presets){
@@ -58,7 +79,7 @@ namespace NexusSetup
                 var item=p;var button=(Button)presets.Children[presetIndex++];
                 button.Click+=(s,e)=>{try{preview(config.PresetValues(doc,item.Id));}catch(Exception ex){status.Text=ex.Message;}};
             }
-            foreach(var group in doc.Fields.GroupBy(f=>f.Group??T("Advanced"))){
+            foreach(var group in doc.Fields.Where(f=>f.Scope!="internal").GroupBy(f=>f.Group??T("Advanced"))){
                 var children=Stack();var expander=new Expander{Header=T(group.Key),Content=children,Foreground=Text,Margin=new Thickness(0,5,0,5)};
                 bool built=false;expander.Expanded+=(s,e)=>{
                     if(built)return;built=true;
