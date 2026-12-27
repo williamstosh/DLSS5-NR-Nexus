@@ -85,9 +85,9 @@ namespace NexusSetup
         string query="";
         int filterIndex;
         string apiChoice="Auto",routeChoice=null,versionChoice=null;
-        const double CaptionHeight=48, BadgeHeight=20;
-        double coverWidth=108,coverHeight=162;
-        int pageSize=9;
+        const double CaptionHeight=32, BadgeHeight=18;
+        double coverWidth=100,coverHeight=150;
+        int pageSize=10;
         string T(string key){return lang.T(key);}
         string Version{get{return FileVersionInfo.GetVersionInfo(typeof(NnmWindow).Assembly.Location).ProductVersion;}}
         public NnmWindow(string cache,string testStore,string engineRoot,bool runtimeOnly,string offline,string startExe,string profileOverride=null,bool privateVulkanTest=false)
@@ -177,7 +177,7 @@ namespace NexusSetup
         {
             layout=new Grid();layout.RowDefinitions.Add(new RowDefinition{Height=new GridLength(48)});
             layout.RowDefinitions.Add(new RowDefinition{Height=new GridLength(1,GridUnitType.Star)});
-            layout.RowDefinitions.Add(new RowDefinition{Height=new GridLength(315)});
+            layout.RowDefinitions.Add(new RowDefinition{Height=new GridLength(288)});
             layout.RowDefinitions.Add(new RowDefinition{Height=new GridLength(48)});Content=layout;
             var title=new Grid{Background=Panel};title.ColumnDefinitions.Add(new ColumnDefinition());title.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});Row(layout,title,0);
             var brand=Stack(true);brand.Margin=new Thickness(17,0,0,0);brand.VerticalAlignment=VerticalAlignment.Center;brand.Children.Add(Logo());
@@ -229,10 +229,10 @@ namespace NexusSetup
         }
         void ResizeLibrary(double width,double height)
         {
-            double nextWidth=height<670?90:108;
+            double nextWidth=height<670?90:100;
             bool changed=coverWidth!=nextWidth;
             coverWidth=nextWidth;coverHeight=coverWidth*1.5;
-            double libraryHeight=height<670?290:315;
+            double libraryHeight=height<670?273:288;
             if(layout.RowDefinitions[2].Height.Value!=libraryHeight)layout.RowDefinitions[2].Height=new GridLength(libraryHeight);
             int count=Math.Max(2,Math.Min(12,(int)((width-120)/(coverWidth+12))));
             if(changed||count!=pageSize){pageSize=count;page=0;RenderWall();}
