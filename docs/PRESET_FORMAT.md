@@ -17,11 +17,11 @@
 
 | Official profile | NR starting point | DLSS SR suggestion |
 | --- | --- | --- |
-| Lite | Before SR, model B at 75%. When Before SR is unavailable, a supported Present path can use 50%. | Balanced |
+| Lite | Model B at 75% before SR. Present can use 50% where supported unless the earlier pass succeeded and its result was submitted to this window for this frame. | Balanced |
 | Balanced | Present, model B at 67% | Quality |
 | Max | Two Present passes at 100%, model A then B | Quality |
 
-These percentages set the NR working size. The official SR request remains Automatic with no ratio override. A recommendation leaves the game’s usable size selection intact. The Manager shows the recommendation offline. Nexus can adapt the request when the game supplies usable information.
+These percentages set the NR working size. Official profiles use **Recommended** for the DLSS SR model. For render resolution, a supported manual mode or ratio takes priority. Otherwise Nexus keeps the game’s valid scale. **Auto** can request the suggestion above only with an active official profile (template 5 or later), a native DLSS size query without a mode and SDK support for the target size. The Manager shows the suggestion offline.
 
 ### Which file to share
 
@@ -52,11 +52,11 @@ When applying a file directly to the game in the overlay, select **Include game 
 
 | Field | Meaning |
 | --- | --- |
-| `NRHookPoint` | `0` After SR, `1` Before SR, `2` Present. For passes 2–4, `NRPass{2,3,4}Stage` uses `0` Follow previous, `1` Before SR, `2` After SR, `3` Present. |
-| `NRSceneFeed` | Boolean. Defaults to on. Off stops discovery and takeover while independent game/mod inputs and estimation remain available. |
+| `NRHookPoint` | `0` After SR, `1` Before SR, `2` Present. For passes 2–4, `NRPass{2,3,4}Stage` uses `0` Same as previous, `1` Before SR, `2` After SR, `3` Present. |
+| `NRSceneFeed` | Boolean. Defaults to on. Off stops scene discovery, motion reconstruction and experimental TAA replacement while independent game/mod inputs and estimation remain available. |
 | `NRUnifiedDLSSSR` | Boolean for supported game or mod pathways, TAA replacement and Present SR/DLAA. An existing configuration without the key defaults to off, subject to the DLAA migration below. |
-| `NRDLSSSRMode` | `0` Automatic, `1` Performance, `2` Balanced, `3` Quality, `4` Ultra Performance, `5` Ultra Quality, `6` Native AA / DLAA, `7` Ultra Quality+. |
-| `NRDLSSSRUnifiedRatio` / `NRDLSSSRGlobalRatio` | Automatic and named modes use `true` and `0`. A custom percentage uses mode `0`, `true` and `3333–10000` (33.33–100% per axis). `false` uses the saved `NRDLSSSRRatio…` for the effective mode. Zero clears an override. `NRDLSSSRQuality` is the old editor selection only. |
+| `NRDLSSSRMode` | `0` no named mode (Auto or Follows the game when no ratio is set), `1` Performance, `2` Balanced, `3` Quality, `4` Ultra Performance, `5` Ultra Quality, `6` Native AA / DLAA, `7` Ultra Quality+. |
+| `NRDLSSSRUnifiedRatio` / `NRDLSSSRGlobalRatio` | Auto, Follows the game and named modes use `true` and `0`. A custom percentage uses mode `0`, `true` and `3333–10000` (33.33–100% per axis). `false` uses the saved `NRDLSSSRRatio…` for the effective mode. Zero clears an override. `NRDLSSSRQuality` is the old editor selection only. |
 | `NRDLSSSRPreset` | `100` Recommended chooses M for Performance, L for Ultra Performance and K for other known modes. With no known mode a fixed proportional size may guide the choice. `0` Auto preserves the game model. `10–13` request J, K, L or M. |
 | `NRIndependentFG` / `NRFrameGenerationInput` | The first enables FG. The second selects the entry. Missing or `5` means Auto at startup. `0` Nexus, `1` DLSS-G, `2` FSR FG, `3` FSR 3.0 FG, `4` XeSS-FG. Selecting an entry alone never enables FG. |
 
@@ -85,11 +85,11 @@ The private `slots.json` stores `official_lite`, `official_balanced`, `official_
 
 | 官方预设 | NR 初始设置 | DLSS SR 建议档位 |
 | --- | --- | --- |
-| Lite（轻量） | 超分前 B 模型，75%。无法在超分前执行且呈现路径可用时，可回退至呈现阶段 50%。 | 平衡 |
-| Balanced（均衡） | 呈现阶段 B 模型，67% | 质量 |
-| Max（极致） | 呈现阶段 A、B 双层，均为 100% | 质量 |
+| Lite（轻量） | 超分前 B 模型，75%。该层成功且结果已提交到当前窗口时，本帧跳过呈现阶段的 NR。否则可在支持的呈现阶段以 50% 运行。 | 均衡 |
+| Balanced（均衡） | 呈现阶段 B 模型，67% | 画质 |
+| Max（极致） | 呈现阶段 A、B 双层，均为 100% | 画质 |
 
-百分比指 NR 工作尺寸。官方配方的 SR 请求为自动，不设置比例覆盖。建议档位会保留游戏可用的尺寸选择。管理器只能离线显示建议，游戏内再根据实际接入能力处理。
+百分比指 NR 工作尺寸。官方方案的 DLSS 超分模型默认为**推荐**。渲染分辨率优先采用受支持的手动画质档或比例，否则保留游戏的有效比例。只有启用官方方案（模板 5 或更新版本）、原生 DLSS 查询尺寸时未指定档位且 SDK 支持目标尺寸，**自动**才会请求表中的建议档。管理器离线显示建议档。
 
 ### 选择导出方式
 
@@ -108,11 +108,11 @@ The private `slots.json` stores `official_lite`, `official_balanced`, `official_
 
 | 字段 | 含义 |
 | --- | --- |
-| `NRHookPoint` | `0` 超分后，`1` 超分前，`2` 呈现。第 2–4 层 `NRPass{2,3,4}Stage` 的 `0` 跟随上一层，`1` 超分前，`2` 超分后，`3` 呈现。 |
-| `NRSceneFeed` | 布尔值，默认开启。关闭后停止场景发现和接管，保留独立可用的游戏或 Mod 输入及已有估算。 |
+| `NRHookPoint` | `0` 超分后，`1` 超分前，`2` 呈现。第 2–4 层 `NRPass{2,3,4}Stage` 的 `0` 与上一 Pass 相同，`1` 超分前，`2` 超分后，`3` 呈现。 |
+| `NRSceneFeed` | 布尔值，默认开启。关闭后停止场景搜索、运动重建和实验性 TAA 接管，保留独立可用的游戏或 Mod 输入及已有估算。 |
 | `NRUnifiedDLSSSR` | 原生或 Mod 接入、TAA 接管及呈现阶段 SR/DLAA 的统一布尔开关。已有配置缺键时默认关闭，旧版有效 DLAA 按下文迁移。 |
-| `NRDLSSSRMode` | `0` 自动，`1` 性能，`2` 平衡，`3` 质量，`4` 超级性能，`5` 超级质量，`6` 原生抗锯齿 / DLAA，`7` 超级质量+。 |
-| `NRDLSSSRUnifiedRatio` / `NRDLSSSRGlobalRatio` | 自动与指定档位使用 `true` 和 `0`。自定义比例用档位 `0`、`true` 和 `3333–10000`（每轴 33.33–100%）。`false` 使用生效档位的 `NRDLSSSRRatio…`。比例为零表示清除覆盖。`NRDLSSSRQuality` 只保留旧编辑器档位。 |
+| `NRDLSSSRMode` | `0` 不指定档位（无比例覆盖时为自动或跟随游戏），`1` 性能，`2` 均衡，`3` 画质，`4` 超级性能，`5` 超级质量，`6` 原生抗锯齿 / DLAA，`7` 超级质量+。 |
+| `NRDLSSSRUnifiedRatio` / `NRDLSSSRGlobalRatio` | 自动、跟随游戏与指定档位使用 `true` 和 `0`。自定义比例用档位 `0`、`true` 和 `3333–10000`（每轴 33.33–100%）。`false` 使用生效档位的 `NRDLSSSRRatio…`。比例为零表示清除覆盖。`NRDLSSSRQuality` 只保留旧编辑器档位。 |
 | `NRDLSSSRPreset` | `100` 推荐。性能档用 M，超级性能档用 L，其余已知档位用 K。档位未知时可参考固定等比尺寸。`0` Auto 保留游戏模型，`10–13` 依次请求 J、K、L、M。 |
 | `NRIndependentFG` / `NRFrameGenerationInput` | 前者是开关，后者选择入口。启动时缺键或 `5` 为自动，`0` Nexus，`1` DLSS-G，`2` FSR FG，`3` FSR 3.0 FG，`4` XeSS-FG。单独选择入口不会开启补帧。 |
 

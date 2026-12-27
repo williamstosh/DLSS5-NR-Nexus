@@ -91,16 +91,16 @@ flowchart TB
     E --> F
 ```
 
-The Bridge sends the final game image, including any HUD already drawn, to a separate process. The game EXE stays unchanged. Motion comes from optical flow; depth defaults to a plane. Where supported, Present DLSS SR can use matching game depth. Bridge does not receive engine motion vectors or a separate HUD layer.
+Bridge sends the finished image, including the HUD, to a separate process without changing the game EXE. It can also send matching depth on request. It sends neither engine motion vectors nor a separate HUD layer. In the development build, Carrier checks motion and depth independently and can reuse either input already available there.
 
 | Goal | Bridge settings |
 | --- | --- |
 | NR | Choose **Present** for the final image. In the development build, adjust [Scene data](#en-scene-feed) only if needed. |
-| DLSS SR at Present | Choose a game resolution smaller than the output window in **both** dimensions. Enable **Unified DLSS SR** and turn off VSR. In v2.3.0 also turn on optical flow and turn off separate DLAA. Check **DLSS SR at Present** for actual sizes and order. The game keeps its own upscaler. |
+| DLSS SR at Present | Enable **Unified DLSS SR** and turn off VSR. In the development build, matching game and output sizes allow DLAA. For upscaling, set **both** game dimensions below the output. In v2.3.0 use the smaller size, turn on optical flow and turn off separate DLAA. Check **DLSS SR at Present** for actual sizes and order. |
 | Change NR order | **NR passes before DLSS SR** and **NR passes before VSR** share one setting. With two Present passes, **0** runs both after upscaling, **1** runs one on each side and **2** runs both first. |
 | Frame generation | Bridge receives the final image. Use **Nexus FG**, or leave **Auto** in the development build. In v2.3.0 turn on optical flow for motion-based models. VFG and Frayxel-FG can use color alone. |
 
-**Game depth for Present DLSS SR (experimental).** In the Carrier menu, open **Quality → Source compatibility (experimental) → Game depth**, choose **Auto**, then restart the game. Enable **DLSS SR at Present** and set the output larger than the game image. The depth status there reports what SR actually used: **Game depth** is a depth image matched to the current source frame; a plane is used when no reliable match exists. Motion remains estimated. This control is shown on DX9, DX10/10.1, DX11 and OpenGL source routes; a menu entry alone does not establish game compatibility.
+**Game depth for Present DLSS SR (experimental).** In the Carrier menu, open **Quality → Source compatibility (experimental) → Game depth**, choose **Auto**, then restart the game. Use the **DLSS SR at Present** settings in the table above. In the development build, check **DLSS SR depth and motion**. If SR would otherwise use a flat plane, it can use depth matched to this frame instead. This does not change the inputs for NR or frame generation. This control is shown on DX9, DX10/10.1, DX11 and OpenGL source routes; a menu entry alone does not establish game compatibility.
 
 **Auto** prefers FP16 and can fall back to FP32; **FP32** uses only 32-bit depth and **Off** (default) avoids the extra transfer and VRAM. DX9 needs the accelerated 9Ex path and a readable single-sample depth surface. DX10 requires the shared-context route; feature level 10.1 or higher can also read 2×, 4× or 8× MSAA at quality level 0. DX11 can retain matching single-sample depth before a game clears it. Check the actual SR status for each game.
 
@@ -177,7 +177,7 @@ Bridge looks for matching renderer modules beside the EXE, in `bin` and, for 64-
 ### Quick start
 
 1. Open ReShade, select **NR Nexus → Quality** and enable **Neural Rendering**. **F6** toggles NR for comparison.
-2. A fresh install uses **Balanced: Present, model B, one pass at 67%** on compatible DirectX and Vulkan paths. Existing settings are retained. Check the selected profile and actual parameters, then compare the picture. For manual troubleshooting, save your current setup and use **one pass, Auto and Upscaled**, keeping look and advanced compatibility defaults. This troubleshooting route requires compatible DLSS SR or DLAA output.
+2. A fresh install uses **Balanced: Present, model B, one pass at 67%** on compatible DirectX and Vulkan paths. Existing settings are retained. Check the selected profile and actual parameters, then compare the picture. For manual troubleshooting, save your current setup and use **one pass, Auto and After SR** (**Upscaled** in v2.3.0), keeping look and advanced compatibility defaults. This troubleshooting route requires compatible DLSS SR or DLAA output.
 3. Return to gameplay and read the top status. If waiting, runtime or resource issues appear, click through to **Diagnostics** and follow the reason.
 4. Compare the same scene stationary and moving. **Model styling** changes generation; **Adjust NR's look** controls its resulting light, colour and detail.
 5. Save favourite settings to a **custom profile**; use the runtime monitor to watch NR GPU cost while playing.
@@ -191,15 +191,15 @@ The modern layout has **Quality**, **Multi-Pass**, **Frame generation**, **Diagn
 
 | Profile | NR passes and working scale | DLSS SR suggestion | If you select VFG |
 | --- | --- | --- | --- |
-| **Lite** | B before SR at 75% when available. Otherwise B at Present at 50%. | Balanced | Medium |
+| **Lite** | Model B at 75% before SR. If that pass succeeds and its result reaches this window, NR skips Present for that frame. Otherwise it can run at 50% at Present where supported. | Balanced | Medium |
 | **Balanced** | B at Present at 67% | Quality | Medium |
 | **Max** | A then B at Present, both at 100%. Cinematic then Default, with character masking at 0.80 and 0.50. | Quality | High |
 
-All three request NR on game frames, automatic HUD preservation, [Scene Feed](#en-scene-feed), [Unified DLSS SR](#en-unified-sr) and [frame generation](#en-frame-generation). Extra temporal stabilization and adaptive NR sizing start off. FG uses Auto input, with XeSS-FG as the starting algorithm. It keeps a working game FG path. On supported routes Nexus prefers Streamline and automatic multiplication, then 3× or 2× as available. Check the effective route in **F11**.
+All three request NR on game frames, automatic HUD preservation, [Scene Feed](#en-scene-feed), [Unified DLSS SR](#en-unified-sr) and [frame generation](#en-frame-generation). Extra temporal stabilization and adaptive NR sizing start off. FG uses Auto input, with XeSS-FG as the starting algorithm. It keeps a working game FG path. On supported routes Nexus prefers Streamline and automatic multiplication, then 3× or 2× as available. Check the active path in the [runtime monitor](#en-capture) (**F10** by default).
 
-Your game's render scale takes priority. The suggestions above apply only when the game supplies no usable choice and the integration can request a size. A supported 1:1 path can use DLAA. The NR percentages affect only the NR pass.
+The percentages set the NR working size only. For SR, a manual quality mode or ratio takes priority where supported. Otherwise Nexus keeps the game’s valid render scale. If a native DLSS size query omits the mode and the SDK supports the suggested size, an active official profile (template 5 or later) can request the mode shown above.
 
-Choose **Custom 1–3** to [save a setup](#en-presets). Each NR pass can use Before SR, After SR or Present where supported. To restore Lite's automatic placement after a manual override, restore the official Lite defaults. Display and HDR preferences, RTX VSR, FPS targets, frame caps, language and shortcuts are independent.
+Choose **Custom 1–3** to [save a setup](#en-presets). Each NR pass can use Before SR, After SR or Present where supported. To restore Lite's automatic placement after changing the stage, pass count or working size, restore the official Lite defaults. Display and HDR preferences, RTX VSR, FPS targets, frame caps, language and shortcuts are independent.
 
 <a id="en-scenarios"></a>
 #### Start with your goal
@@ -226,9 +226,9 @@ Follow the [installation instructions for your version](#en-install). Open **Qua
 
 | Available input | What to do | How to tell what ran |
 | --- | --- | --- |
-| Game or [mod](COMMUNITY_UPSCALERS.md#english) offers DLSS, FSR or XeSS | Keep the game's upscaler selected. Nexus can reuse DLSS or replace a compatible FSR/XeSS call. | Check the successful call and the game input → output. The game continues post-processing the result. |
+| Game or [mod](COMMUNITY_UPSCALERS.md#english) offers DLSS, FSR or XeSS | Keep the game's upscaler selected. Nexus can reuse DLSS or replace a compatible FSR/XeSS call. | Check the successful call and the game input → output. When Nexus detects active in-game upscaling, it skips a second temporal pass at Present. |
 | Verified DX11 TAA pass, experimental | Keep [Scene Feed](#en-scene-feed) on. In *Stray*, try the game’s resolution scale at 100%, then 67% or 50%. | Equal scene and output sizes give in-engine DLAA. A lower scene resolution can give in-engine SR. If the pass or its inputs cannot be verified, the game keeps its own TAA. |
-| Finished image only | For same-size Present DLAA, use a supported output without another active temporal pass. For [Bridge](#en-bridge-preview) Present SR, set the game’s width and height below the output and turn off VSR. | Present processes the finished image, including the HUD. It cannot change the game’s internal render size. Bridge uses the actual game and output sizes. |
+| Finished image only | Use matching input and output sizes for DLAA on a supported path. On [Bridge](#en-bridge-preview), turn off VSR. To upscale, set both game dimensions below the output. | Present uses the actual sizes and processes the image including the HUD. It cannot lower the game’s internal rendering resolution. |
 
 ```mermaid
 flowchart TD
@@ -243,9 +243,10 @@ flowchart TD
 
 **Choose a size in the development build**
 
-- Start with **Follows the game**. When **Render resolution** is available, open it to choose a quality mode or drag **Custom ratio** to an exact percentage. Your latest choice replaces the previous size request. Legacy per-mode values remain saved. Reselect the upscaler in the game or restart if the game caches size queries.
+- Start with **Follows the game** or **Auto**. A label such as **Auto · Quality** shows the accepted profile suggestion. When **Render resolution** is available, open it to choose a quality mode or drag **Custom ratio** to an exact percentage. Your latest choice replaces the previous size request. Legacy per-mode values remain saved. Reselect the upscaler in the game or restart if the game caches size queries.
 - **Actual render ratio** is read-only when the game owns the size. On [Bridge](#en-bridge-preview), change the game's source size. For dynamic resolution, check the two percentages in gameplay. They are the input width and height divided by the corresponding output dimensions. For example, 1920×1080 → 3840×2160 is 50% on both axes.
-- If the requested and available dimensions do not match, a game using experimental TAA replacement can keep its own TAA. Waiting for a valid frame means no size has been confirmed yet.
+- **Render ratio at last call** is read-only. Both sizes came from the last successful DLSS SR call. Nexus has yet to confirm that the output belongs to this window.
+- **Manual override** shows a saved request. Check **Actual render ratio** for the measured value. **Waiting for first valid frame** means the size is still unknown. **Waiting for motion and depth** means the required inputs are not ready. If the sizes do not match, experimental TAA replacement can leave the game’s TAA in place.
 
 **Read the model feedback**
 
@@ -348,11 +349,20 @@ Tested in games on RTX 5090 D: DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. In
 
 | Step | What Nexus uses |
 | --- | --- |
-| 1. Check motion and depth separately | Use reliable game or mod data for the current frame. Scene Feed can also identify matching resources and reconstruct motion from the camera, depth and object movement. |
+| 1. Check motion and depth separately | For each input, matching data supplied directly by the game or mod takes priority over resources found by Scene Feed. Scene Feed can reconstruct missing motion from the camera, depth and object movement. |
 | 2. Fill only what the algorithm needs | Missing motion can use optical flow. Choose **Motion estimator** to adjust it. Usable depth stays available. A flat depth plane is used only where the algorithm accepts one. Color-only paths need no extra motion or depth estimation. |
 | 3. Check the result | Open the [runtime monitor](#en-capture) in gameplay and look at **Scene data** for the source and validity of each input. Use your assigned key, including **F11** on older bindings. If estimated motion is still unavailable, Nexus keeps a supported fallback or skips that operation. |
 
-The sources can differ between NR, SR and FG. Changing an NR pass location leaves these preferences alone. Earlier development builds verified game depth and reconstructed motion in *Stray* on DX11 and game inputs for NR before and after SR in *The Bridge Curse* on DX12. Other games, API combinations and visual quality still need checking.
+NR, SR and FG can use different sources in the same frame. Moving an NR pass leaves source selection automatic.
+
+| Game and API tested in development | Inputs observed during gameplay |
+| --- | --- |
+| *The Witcher 3* · DX12, native DLSS | Both Max passes used game motion and depth with DLSS Frame Generation on and off. |
+| *The Bridge Curse* · DX12, FSR 2 replaced with DLSS | NR received game motion and depth before SR and at Present. |
+| *Baldur's Gate 3* · Vulkan, native DLSS | Both Present and Lite's Before SR pass used game motion and depth. |
+| *Stray* · DX11 | With Luma's FSR integration, NR used game motion and depth. With Scene Feed replacing TAA, SR used reconstructed motion and game depth. NR and FG could use optical flow with that depth when the motion check was still pending. |
+
+These checks cover the listed inputs and paths. Check image quality in motion for your own settings.
 
 <a id="en-estimated-guides-and-fg"></a>
 #### Estimate missing inputs or turn on independent frame generation
@@ -408,7 +418,7 @@ With **Bridge**, choose **Game PID** for the original game or **Display PID** fo
 
 | Step | Choice |
 | --- | --- |
-| Input at startup | Auto can keep a working game FG path or use independent Nexus FG. To override it, choose **Nexus FG** or a supported game protocol and restart. Existing manual selections are kept. |
+| Input at startup | **Auto** can keep a working game FG path or use independent Nexus FG. To change it, open **Frame generation → FG input (advanced)**, select **Nexus FG** or a detected game protocol and restart. Existing manual selections are kept. |
 | Algorithm → output method → multiplier | If you have not chosen an algorithm, review the recommendation on first enable. Choose how extra frames are generated, then how they are paced and how many to generate. Follow restart prompts for the selected path. |
 | Verify in gameplay | Open **View this window’s FG diagnostics**. Check the active input, algorithm, output method and measured FPS. Game FG and Nexus FG do not stack. |
 
@@ -477,7 +487,7 @@ Turn on **Frame generation** in Nexus, then restart after changing its input, al
 
 **Use the game’s native FG inputs (DX12).** The input selects the game protocol or Nexus FG. The algorithm generates the extra frames, and the output method schedules them. With **Nexus FG** input, leave the game’s own FG off.
 
-1. Enable FG in the game. In the development build, start with **Auto**. For a manual setup, choose XeSS-FG or DLSS-G in Nexus and select the matching detected game input from DLSS-G (Streamline 2), FSR FG (FidelityFX API), FSR 3.0 FG (older SDK) or XeSS-FG.
+1. Enable FG in the game. In the development build, start with **Auto**. For a manual setup, choose **XeSS-FG** or **DLSS-G** under **FG algorithm** first. Then select the matching detected **FG input** from DLSS-G (Streamline 2), FSR FG (FidelityFX API), FSR 3.0 FG (older SDK) or XeSS-FG.
 2. Turn on **Frame generation**, set **FG multiplier** and restart to apply the selected engine and input. The two multipliers do not stack, and optical flow estimation is unnecessary for this input. With **NVIDIA Streamline** output and compatible **DLSS-G** input, either algorithm can use the game's own Streamline output and retain game-controlled Reflex. The DLSS-G model keeps the game's original generation and lets Nexus control the multiplier; the XeSS-FG model uses Intel to generate the extra frames. With other supported inputs, Nexus uses its bundled Streamline output. With **standalone Intel XeSS-FG** and DLSS-G input, the game keeps its Streamline session and Nexus uses another pacing mode.
 3. Check **This window** for the input and engine in use. For models that need motion and depth, Nexus shows base frames only if those inputs are missing after handover. To switch back, choose **Nexus FG**, turn off the game's frame generation and restart.
 
@@ -485,11 +495,11 @@ All four game inputs have been tested with Intel XeSS-FG at 3× on DX12. DX11 an
 
 For **DLSS-G → Intel XeSS-FG**, **Use XeLL instead of Reflex (experimental)** is off by default. To try it, enable the option and NVIDIA Reflex in the game, then restart. PC latency reporting still works. In the Witcher 3 comparison, XeLL did not reduce measured latency. XeLL doesn't use Reflex Boost, and games that set their own Reflex FPS cap keep the original Reflex wait.
 
-**The Witcher 3.** If enabling the game's XeSS-FG leaves you with the original image and no extra frames, choose **XeSS-FG** as the input and **Intel XeSS-FG** as the engine in Nexus. Enable frame generation in Nexus and restart the game.
+**The Witcher 3.** If the game’s XeSS-FG produces no extra frames, select **XeSS-FG** under **FG algorithm** in Nexus. In the development build, expand **FG input (advanced)**. If **XeSS-FG** is listed under **FG input**, select it, enable frame generation in Nexus and restart the game.
 
-**Using the game’s motion and depth.** With estimation off, select Intel XeSS-FG or AMD FSR on DirectX and turn on frame generation. A saved choice from an older build may need to be turned on again. Only frames with matching game motion and depth are eligible. Enable estimation if you want Nexus to fill gaps. On earlier releases, turn on estimation first for these engines. NVIDIA VFG uses two consecutive color frames and needs neither input.
+**Using the game’s motion and depth.** In the development build, **XeSS-FG** and **AMD FSR FG** on DirectX can use matching game inputs. Nexus checks motion and depth separately and can estimate missing motion automatically. Check [Scene data](#en-scene-feed) to see the sources in use. NVIDIA VFG uses two consecutive color frames and needs neither motion nor depth.
 
-On DX12, Nexus automatically matches the game’s motion and depth to the main view. If post-processing hides the connection, Nexus checks whether the scene images match. It can briefly reuse a recent match for the same source, rather than compare every frame. With estimation off, an unconfirmed match leaves you with the original game frame.
+On DX12, Nexus automatically matches the game’s motion and depth to the main view. If post-processing hides the connection, Nexus checks whether the scene images match. It can briefly reuse a recent match for the same source, rather than compare every frame. If required inputs are still missing, only the original game frame is shown.
 
 In **The Bridge Curse: Road to Salvation** on DX12, DLSS replaced FSR 2, NR used the game’s motion and depth, and independent Intel XeSS-FG (XeMFG) displayed generated frames using those inputs. Independent XeSS-FG also displayed generated frames using game motion and depth in **Sword and Fairy 7** on DX12 and **Stray** with Luma on DX11.
 
@@ -782,7 +792,7 @@ The add-on reports locations available through the actual input path. Standalone
 | --- | --- | --- |
 | Enable frame generation | **On** in development profiles, **Off** in v2.3.0 | Nexus can insert frames between game frames in a compatible window, even with NR off. Turn it on and restart the game. An existing FG provider stays in control. Interpolation can add input lag. |
 | [Scene Feed](#en-scene-feed) (development build) | **On** / Off | Searches for game resources and supports reconstruction and verified TAA replacement. Direct inputs and optical flow remain available when off. |
-| [Render resolution](#en-unified-sr) (development build) | **Follows the game** / quality mode / custom ratio | Available on controllable paths. Check both axes of the actual ratio in gameplay. |
+| [Render resolution](#en-unified-sr) (development build) | **Follows the game** / **Auto** / quality mode / custom ratio | Available on controllable paths. Check both axes of the actual ratio in gameplay. |
 | [FG input](#en-frame-generation) | **Auto** in development builds / **Nexus FG** in v2.3.0 | Advanced overrides include Nexus FG and supported game protocols (DLSS-G, FSR FG, FSR 3.0 FG and XeSS-FG). Restart after changing the input. |
 | FG algorithm / Output method | NVIDIA VFG, XeSS-FG, DLSS-G, Frayxel-FG or AMD FSR FG | Choose an algorithm. If needed, change the output method directly below it, then restart to apply. Older releases use separate engine and model menus. |
 | XeSS-FG: Tensor Core acceleration | **On** on compatible hardware | Shown below the output settings. Accelerates supported operations on compatible NVIDIA RTX hardware with the matching runtime. Existing settings switch on once when upgraded; you can turn it off and keep it off. Restart to apply. |
@@ -790,7 +800,7 @@ The add-on reports locations available through the actual input path. Standalone
 | NVOF analysis size | **Compatible (960 pixels)** / Half source / Original source / Custom source scale / Fixed width | Nexus may scale both axes to fit device limits. Actual grid and size appear in Motion settings. Preset (**Quality** / Balanced / Performance), supported output grids (**4 × 4** by default), and temporal hints (**on**) are separate. |
 | AMD analysis detail | Standard / **Fine** | Selects the grid when analysis size is **Use preset**: 960 × 544 Standard or 1280 × 720 Fine for full 4K. Larger grids can cost more GPU time and do not improve every scene. Diagnostics shows the actual grid. |
 | AMD analysis size / width | Use preset / Half source / **Original source** / Custom source scale / Fixed width | Use preset follows the selected Standard or Fine grid. Half and Original analyze the active source area at half or original dimensions, aligned to 8 pixels. The custom percentage slider previews locally and applies once released or confirmed; each axis is at least 64 pixels. Fixed width accepts 64–16384 pixels, or 0 for the selected preset; the source is never deliberately enlarged. These are Nexus sampling policies, not AMD SDK quality modes. A failed custom allocation falls back to the compatible Standard grid. After AMD motion delivery, Motion settings shows the actual grid and Diagnostics also shows the source crop. Changing size rebuilds only the estimator when safe; output and NR resolution stay unchanged. |
-| AMD flow refinement | **Standard refinement** / High quality | With **AMD FidelityFX** selected, choose **High quality** to search for more motion matches at the same analysis size. It may take more GPU time. Frames use **Standard refinement** at the same size while high-quality shaders are being prepared or when the enhanced search cannot start. Once the search starts, the frame keeps verified refinements in eligible areas and the base result everywhere else. An old Full backup with motion settings but no refinement uses **Standard refinement**. In development builds, NR Slots leave this setting alone. The status shows whether high quality is active, preparing, or using standard refinement. Hover over the status to see the reason for a fallback in refinement or analysis size. **Motion vectors** reports what NR, independent FG and DLAA use when confirmed, and what was submitted to external FFX. Local work counts are available in **Diagnostics**. |
+| AMD flow refinement | **Standard refinement** / High quality | With **AMD FidelityFX** selected, choose **High quality** to search for more motion matches at the same analysis size. It may take more GPU time. Frames use **Standard refinement** at the same size while high-quality shaders are being prepared or when the enhanced search cannot start. Once the search starts, the frame keeps verified refinements in eligible areas and the base result everywhere else. An old Full backup with motion settings but no refinement uses **Standard refinement**. In the development build, a profile can restore its saved refinement setting. The status shows whether high quality is active, preparing, or using standard refinement. Hover over the status to see the reason for a fallback in refinement or analysis size. **Motion vectors** reports what NR, independent FG and DLAA use when confirmed, and what was submitted to external FFX. Local work counts are available in **Diagnostics**. |
 | Keep the HUD | **On** | Uses model UI correction for the presented frame. If HUD elements still change, compare Upscaled instead. |
 | Frame encoding | **Auto** / SDR / HDR10 / scRGB | Auto uses swapchain colour-space evidence. Override only for incorrect declarations. |
 | HDR paper white | **0**, **0–1000 nits** | Zero follows a loaded, tone-mapping RenoDX HDR mod's game brightness, otherwise Windows SDR content brightness. A positive value overrides it. |
@@ -929,7 +939,7 @@ Expand **Temporal stability** in the result editor. It smooths the changes made 
 
 | Temporal control | Default / options | Use |
 | --- | --- | --- |
-| NR temporal stabilization | **Auto**, **Optical flow accumulation**, **Optical flow accumulation+**, **Off** (default) | **Auto** uses regular accumulation when the current frame has valid game motion or ready AMD/NVIDIA estimated optical flow. It skips history for frames without matching motion and leaves the estimator switch unchanged. **+** favors consistent changes over weak, short-lived ones. Saved choices are kept. |
+| NR temporal stabilization | **Auto**, **Optical flow accumulation**, **Optical flow accumulation+**, **Off** (default) | **Auto** uses regular accumulation when the current frame has valid game motion or ready AMD/NVIDIA estimated optical flow. It skips history for frames without matching motion. **+** favors consistent changes over weak, short-lived ones. Saved choices are kept. |
 | Response time | **80 ms** on fresh installs; **10–250 ms** | Higher values keep the changes steadier but react more slowly to new lighting. |
 | Also before upscaling | **Off** on fresh installs | When stabilization is enabled, it applies by default to compatible Upscaled and Present paths. Turn this on to use it at Render too. |
 
@@ -1254,16 +1264,16 @@ flowchart TB
     E --> F
 ```
 
-Bridge 把游戏最终画面（含已绘制的 HUD）交给独立进程处理，游戏 EXE 保持不变。运动由光流估算，深度默认用平面；支持的路径可将匹配到的游戏深度交给 Present DLSS 超分。该接法拿到的不是引擎运动矢量，也没有单独的 HUD 图层。
+Bridge 把含 HUD 的最终画面交给独立进程处理，游戏 EXE 保持不变。按需还可传送匹配的深度图，不传引擎运动矢量或单独的 HUD 图层。开发版 Carrier 分别检查运动与深度，哪项已有可用数据就沿用哪项。
 
 | 目的 | Bridge 设置 |
 | --- | --- |
 | NR | 选择**呈现**来处理最终画面。开发版可按需调整[场景数据](#zh-scene-feed)。 |
-| Present 阶段的 DLSS 超分 | 游戏分辨率的**宽和高**都要小于输出窗口。开启**统一 DLSS 超分**，关闭 VSR。v2.3.0 还需开启光流估算并关闭独立 DLAA。到 **Present 阶段的 DLSS 超分**核对实际尺寸和处理顺序。游戏原有超分保持不变。 |
+| Present 阶段的 DLSS 超分 | 开启**统一 DLSS 超分**，关闭 VSR。开发版中，游戏和输出尺寸相同时可用 DLAA。要放大画面，游戏的**宽和高**都要小于输出。v2.3.0 需用较小尺寸，开启光流估算并关闭独立 DLAA。到 **Present 阶段的 DLSS 超分**核对实际尺寸和处理顺序。 |
 | 调整 NR 顺序 | **DLSS 超分前的 NR 次数**和 **VSR 前的 NR 次数**共用同一设置。使用两次 Present NR 时，选 **0** 在超分后执行两次，选 **1** 在超分前后各执行一次，选 **2** 在超分前执行两次。 |
 | 补帧 | Bridge 接收最终画面。选择 **Nexus FG**，开发版可保留**自动**。v2.3.0 的运动模型需开启光流估算。VFG 和 Frayxel-FG 可只用颜色帧。 |
 
-**Present 阶段的 DLSS 超分使用游戏深度（实验性）。** 在 Carrier 菜单打开**画质 → 源端兼容选项（实验性）→ 游戏深度**，选**自动**，再重启游戏。启用 **Present 阶段的 DLSS 超分**，让输出分辨率高于游戏画面。该处的深度状态反映 SR 实际使用的输入：**游戏深度**表示读到了与本源帧匹配的深度图；没有可靠匹配就用平面。运动仍由光流估算。DX9、DX10/10.1、DX11 和 OpenGL 源会显示此项；具体游戏以实际读回为准。
+**Present 阶段的 DLSS 超分使用游戏深度（实验性）。** 在 Carrier 菜单打开**画质 → 源端兼容选项（实验性）→ 游戏深度**，选**自动**，再重启游戏。按上表设置尺寸。开发版可查看 **DLSS SR 深度与运动**。如果超分原本要用平面深度，可改用与当前帧匹配的游戏深度，不影响 NR 或补帧的输入。DX9、DX10/10.1、DX11 和 OpenGL 源会显示此项；具体游戏以实际读回为准。
 
 **自动**优先 FP16，可回退到 FP32；**FP32** 只用 32 位；**关**（默认）免去额外传输和显存占用。DX9 需要 9Ex 加速路径和可读的单采样深度图。DX10 需要共用设备上下文，功能级别 10.1 及以上还支持质量级别为 0 的 2×、4×、8× MSAA。DX11 可在游戏清除单采样深度图前保留匹配数据。每款游戏以 SR 状态为准。
 
@@ -1340,7 +1350,7 @@ Bridge 会在 EXE 旁、`bin` 和 64 位游戏的 `bin/win64` 中查找同位数
 ### 快速上手
 
 1. 打开 ReShade 覆盖层，选择 **NR Nexus → 画质**，开启**神经渲染**。默认 **F6** 可比较 NR 关／开。
-2. 全新安装默认使用**均衡：Present、B 模型、1 层**。兼容 DirectX 和 Vulkan 路径均为 67%；已有设置保留。先查看选中的方案和实际参数，直接比较画面。需要手动排查时，再保存当前方案并改用 **1 层、Auto 模型、Upscaled（超分后）**，保留外观和高级兼容默认值；这条排查路径需要兼容的 DLSS SR 或 DLAA 输出。
+2. 全新安装默认使用**均衡：Present、B 模型、1 层**。兼容 DirectX 和 Vulkan 路径均为 67%；已有设置保留。先查看选中的方案和实际参数，直接比较画面。需要手动排查时，再保存当前方案并改用 **1 层、Auto 模型、超分后**（v2.3.0 中为 **Upscaled**），保留外观和高级兼容默认值；这条排查路径需要兼容的 DLSS SR 或 DLAA 输出。
 3. 回到正常游玩画面，查看顶部状态；若提示等待、缺少运行时或资源，点击状态进入**诊断**，按提示处理。
 4. 比较同一场景的静止和移动画面。想改变生成风格，调整**模型风格**；想控制生成后的亮暗、颜色和细节，开启**调整 NR 的外观**。
 5. 将喜欢的配置存入**自定义方案**；打开运行监视器，边玩边看 NR GPU 开销。
@@ -1354,15 +1364,15 @@ Bridge 会在 EXE 旁、`bin` 和 64 位游戏的 `bin/win64` 中查找同位数
 
 | 方案 | NR 层次与工作比例 | DLSS 超分建议 | 手选 VFG 时的模型 |
 | --- | --- | --- | --- |
-| **轻量** | 优先在超分前使用 B，工作比例 75%。不可用时在呈现阶段使用 B，工作比例 50%。 | 均衡 | 中 |
+| **轻量** | 超分前使用 B，工作比例 75%。该层成功且结果已提交到当前窗口时，本帧不再重复处理。否则可在支持的呈现阶段以 50% 运行。 | 均衡 | 中 |
 | **均衡** | 呈现阶段使用 B，工作比例 67% | 画质 | 中 |
 | **极致** | 呈现阶段依次执行 A 和 B，各 100%。第一层电影感，第二层默认，开启角色遮罩，角色结构分别为 0.80 和 0.50。 | 画质 | 高 |
 
-三档都请求在游戏帧上运行 NR，自动保留 HUD，开启[场景输入](#zh-scene-feed)、[统一 DLSS 超分](#zh-unified-sr)和[补帧](#zh-frame-generation)。额外的结果时域稳定和 NR 自适应分辨率默认关闭。补帧入口为自动，首选 XeSS-FG，保留已工作的游戏补帧。支持时优先使用 Streamline 和自动倍率，其次按可用能力选 3× 或 2×。按 **F11** 核对实际路径。
+三档都请求在游戏帧上运行 NR，自动保留 HUD，开启[场景输入](#zh-scene-feed)、[统一 DLSS 超分](#zh-unified-sr)和[补帧](#zh-frame-generation)。额外的结果时域稳定和 NR 自适应分辨率默认关闭。补帧入口为自动，首选 XeSS-FG，保留已工作的游戏补帧。支持时优先使用 Streamline 和自动倍率，其次按可用能力选 3× 或 2×。打开[运行监视器](#zh-capture)核对实际路径，默认按 **F10**。
 
-优先保留游戏自身的渲染比例。只有游戏没有提供有效选择、接入点又能控制尺寸时，才使用表里的超分建议。支持 1:1 评估的路径可用 DLAA。表里的 NR 百分比只影响对应层的工作尺寸。
+百分比只影响 NR 工作尺寸。超分尺寸可控时，手动选择的画质档或比例优先。未手动指定时，保留游戏有效的渲染比例。只有原生 DLSS 查询尺寸时未指定档位，且 SDK 支持建议尺寸，当前启用的官方方案（模板 5 或更新版本）才会自动请求表中的档位。
 
-可以用**自定义 1–3**[保存自己的搭配](#zh-presets)。每层 NR 可独立选择支持的超分前、超分后或呈现。手动指定轻量方案的位置或工作尺寸后，可恢复该槽官方默认值，重新启用自动安排。显示、HDR、RTX VSR、目标帧率、限帧、语言和快捷键独立保留。
+可以用**自定义 1–3**[保存自己的搭配](#zh-presets)。每层 NR 可独立选择支持的超分前、超分后或呈现。手动指定轻量方案的位置、层数或工作尺寸后，可恢复该槽官方默认值，重新启用自动安排。显示、HDR、RTX VSR、目标帧率、限帧、语言和快捷键独立保留。
 
 <a id="zh-scenarios"></a>
 #### 从你的目标开始
@@ -1389,9 +1399,9 @@ Bridge 会在 EXE 旁、`bin` 和 64 位游戏的 `bin/win64` 中查找同位数
 
 | 可用入口 | 操作 | 如何判断实际效果 |
 | --- | --- | --- |
-| 游戏或[模组](COMMUNITY_UPSCALERS.md#简体中文)提供 DLSS、FSR 或 XeSS | 保留游戏内超分选项。Nexus 可复用 DLSS 或替换兼容的 FSR／XeSS 调用。 | 核对成功调用及游戏输入 → 输出。游戏会继续对结果执行后处理。 |
+| 游戏或[模组](COMMUNITY_UPSCALERS.md#简体中文)提供 DLSS、FSR 或 XeSS | 保留游戏内超分选项。Nexus 可复用 DLSS 或替换兼容的 FSR／XeSS 调用。 | 核对成功调用及游戏输入 → 输出。确认游戏内超分已生效时，Nexus 不再于呈现阶段追加时域处理。 |
 | 已验证的 DX11 TAA 阶段，实验性 | 保持[场景输入](#zh-scene-feed)开启。在《迷失》（Stray）中，先把游戏渲染比例设为 100%，再试 67% 或 50%。 | 场景和输出等尺寸时为引擎内 DLAA。场景较小时可做游戏内超分。渲染阶段或输入无法确认时，保留游戏原有 TAA。 |
-| 只有最终画面 | 呈现阶段等尺寸 DLAA 需要受支持的输出，且没有其他时域处理占用该阶段。[Bridge](#zh-bridge-preview) 呈现阶段超分要求游戏宽高都小于输出，并关闭 VSR。 | 呈现阶段处理包含 HUD 的最终画面，不能改变游戏内部渲染尺寸。Bridge 使用实际游戏和输出尺寸。 |
+| 只有最终画面 | 支持的路径在输入与输出尺寸相同时可用 DLAA。[Bridge](#zh-bridge-preview) 需关闭 VSR。要放大画面，游戏的宽和高都要小于输出。 | 呈现阶段按实际尺寸处理含 HUD 的画面，无法降低游戏的内部渲染分辨率。 |
 
 ```mermaid
 flowchart TD
@@ -1406,9 +1416,10 @@ flowchart TD
 
 **在开发版中选择渲染尺寸**
 
-- 先用**跟随游戏**。出现**渲染分辨率**时，展开后选画质档，或拖动**自定义比例**到精确百分比。最后一次操作替换当前尺寸请求，旧版分档值仍保留。游戏缓存了查询结果时，可在游戏里重新选择超分或重启。
+- 先用**跟随游戏**或**自动**。看到**自动 · 画质**，表示方案建议的画质档已获接受。出现**渲染分辨率**时，展开后选画质档，或拖动**自定义比例**到精确百分比。最后一次操作替换当前尺寸请求，旧版分档值仍保留。游戏缓存了查询结果时，可在游戏里重新选择超分或重启。
 - 游戏自行控制尺寸时，**实际渲染比例**只读。使用 [Bridge](#zh-bridge-preview) 时请调整游戏源分辨率。动态分辨率要看游玩时的两个百分比，分别是输入宽、高与对应输出尺寸之比。例如 1920×1080 → 3840×2160 的两轴均为 50%。
-- 实际尺寸与请求不符时，实验性 TAA 接管会保留游戏原处理。等待有效帧表示还没有确认尺寸。
+- **上次调用渲染比例**只供查看。输入和输出尺寸来自上次成功的 DLSS 超分调用，尚未确认该次输出对应当前窗口。
+- **手动指定**显示已保存的请求，实测比例请看**实际渲染比例**。**等待首个有效帧**表示尺寸尚未确认，**等待运动与深度**表示所需输入尚未就绪。尺寸不匹配时，游戏可能继续使用自己的 TAA。
 
 **核对模型反馈**
 
@@ -1511,11 +1522,20 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 
 | 步骤 | Nexus 如何处理 |
 | --- | --- |
-| 1. 分别检查运动与深度 | 优先使用与当前帧匹配的可靠游戏或模组数据。场景输入还能识别相应资源，结合相机、深度和物体移动重建运动。 |
+| 1. 分别检查运动与深度 | 每项都优先用游戏或模组直接提供的当帧有效数据，再用场景输入找到的匹配资源。缺少运动时，场景输入还可结合相机、深度和物体移动重建运动。 |
 | 2. 只补足算法所需的数据 | 缺少运动时可用光流估算，参数在**运动估算器**中调整。已有可用深度会保留，仅当算法允许时才用固定深度平面兜底。只用颜色帧的路径不会额外估算运动或深度。 |
 | 3. 检查实际结果 | 进入游玩场景，按[运行监视器快捷键](#zh-capture)查看**场景数据**中各项来源及有效性。沿用旧绑定时可按 **F11**。估算运动尚未就绪时，Nexus 会沿用可用的回退路径或跳过该项处理。 |
 
-NR、超分和补帧实际使用的来源可能不同，改变 NR 的介入点会保留取源设置。早期开发版已在《迷失》（Stray）DX11 中验证游戏深度和重建运动，在《女鬼桥》DX12 中验证 NR 在超分前后都能取得游戏输入。其他游戏、API 组合和画质仍待验证。
+同一帧中，NR、超分和补帧使用的数据来源可以不同。改变 NR 的介入点后仍会自动选源。
+
+| 开发版实测游戏与 API | 游玩时实际使用的数据 |
+| --- | --- |
+| 《巫师 3》· DX12，原生 DLSS | 开启和关闭 DLSS 帧生成时，Max 的两次处理都使用了游戏运动与深度。 |
+| 《女鬼桥》· DX12，用 DLSS 替换 FSR 2 | NR 在超分前和呈现阶段都收到了游戏运动与深度。 |
+| 《博德之门 3》· Vulkan，原生 DLSS | 呈现阶段和 Lite 的超分前处理都使用了游戏运动与深度。 |
+| 《迷失》· DX11 | 使用 Luma 的 FSR 入口时，NR 使用了游戏运动与深度。改由场景输入接管 TAA 时，超分使用了重建运动和游戏深度。运动校验尚未完成时，NR 和补帧可用光流搭配这份深度。 |
+
+上述实测覆盖表中的输入和路径。建议用自己的设置转动视角，检查实际画质。
 
 <a id="zh-estimated-guides-and-fg"></a>
 #### 使用估算输入或开启独立帧生成
@@ -1571,7 +1591,7 @@ NR、超分和补帧实际使用的来源可能不同，改变 NR 的介入点�
 
 | 步骤 | 操作 |
 | --- | --- |
-| 启动时选择入口 | 自动模式可沿用已工作的游戏补帧路径，或使用 Nexus 独立补帧。需要指定入口时，选 **Nexus FG** 或受支持的游戏协议并重启。已有手动选择会保留。 |
+| 启动时选择入口 | **自动**可沿用已工作的游戏补帧路径，或使用 Nexus 独立补帧。需要指定时，展开**补帧 → 补帧输入（高级）**，选择 **Nexus FG** 或检测到的游戏协议并重启。已有手动选择会保留。 |
 | 算法 → 输出方式 → 倍率 | 如果没有手选算法，首次启用时可查看推荐。先选如何生成中间帧，再选如何排帧、生成多少帧。按当前路径的提示重启。 |
 | 进入游戏确认 | 打开**查看本窗补帧诊断**，核对实际入口、算法、输出方式和实测帧率。游戏补帧和 Nexus 补帧不会叠加。 |
 
@@ -1640,7 +1660,7 @@ VFG 无需额外估算运动或深度，两种输出方式共用 VFG 画质选�
 
 **使用游戏的原生补帧输入（DX12）。** 输入用于选择游戏补帧协议或 Nexus 独立入口，算法生成插帧，输出方式负责排帧。选择 **Nexus FG** 输入时，关闭游戏自带补帧。
 
-1. 在游戏内开启补帧。开发版先用**自动**。需要手动设置时，在 Nexus 中选 XeSS-FG 或 DLSS-G，再选检测到的对应游戏入口，可选 DLSS-G（Streamline 2）、FSR FG（FidelityFX API）、FSR 3.0 FG（旧版 SDK）或 XeSS-FG。
+1. 在游戏内开启补帧。开发版先用**自动**。需要手动设置时，先在**补帧算法**中选 **XeSS-FG** 或 **DLSS-G**，再到**补帧输入**选检测到的对应游戏入口，可选 DLSS-G（Streamline 2）、FSR FG（FidelityFX API）、FSR 3.0 FG（旧版 SDK）或 XeSS-FG。
 2. 开启**补帧**、选择**补帧倍率**，重启以应用所选引擎与输入。两边的倍率不叠加，此类输入无需光流估算。选择 **NVIDIA Streamline** 输出并接兼容的游戏原生 **DLSS-G** 时，两种算法均可沿用游戏的 Streamline 和由游戏控制的 Reflex。选 DLSS-G 模型会保留游戏原有生成，倍率由 Nexus 控制；选 XeSS-FG 模型才改用 Intel 生成插帧。其他已支持输入使用 Nexus 自带的 Streamline 输出。**独立 Intel XeSS-FG** 接 DLSS-G 时，Streamline 保持由游戏使用，Nexus 走其他排帧方式。
 3. 查看**本局**显示的实际输入和引擎。对于需要运动与深度的算法，接管后如果当帧缺少匹配的输入，就只显示基础帧。要换回原来的模式，选择 **Nexus FG**，关闭游戏内补帧并重启。
 
@@ -1648,11 +1668,11 @@ DX12 下，四种游戏原生输入均已实测 Intel XeSS-FG 3×。DX11 和 Vul
 
 使用 **DLSS-G → Intel XeSS-FG** 时，**用 XeLL 替代 Reflex（实验性）**默认关闭。要体验此选项，请打开它，同时在游戏里开启 NVIDIA Reflex，然后重启游戏。PC 延迟统计照常。《巫师 3》对照实测未观察到延迟下降。XeLL 不使用 Reflex Boost；游戏通过 Reflex 自行限帧时，仍由 Reflex 等待。
 
-**《巫师3》**：如果打开游戏自带的 XeSS-FG 后只剩原画、没有插帧，请在 Nexus 中将补帧输入选为 **XeSS-FG**，引擎选为 **Intel XeSS-FG**，开启补帧并重启游戏。
+**《巫师 3》** 开启游戏自带的 XeSS-FG 后仍无插帧时，先在 Nexus 的**补帧算法**中选 **XeSS-FG**。开发版需展开**补帧输入（高级）**。如果**补帧输入**中列出了 **XeSS-FG**，选中它，在 Nexus 开启补帧并重启游戏。
 
-**使用游戏的运动矢量和深度。** 使用 DirectX 时，先关闭估算，再选 Intel XeSS-FG 或 AMD FSR，开启**帧生成**。旧版保存的开关可能需要重新开启。此时只有运动矢量和深度都与画面匹配的帧才能补帧。希望 Nexus 补足缺失输入时，开启估算。早期发行版使用这两种引擎时，请先开启估算。NVIDIA VFG 使用前后两张颜色图，无需运动矢量和深度。
+**使用游戏的运动矢量和深度。** 开发版在 DirectX 上使用 **XeSS-FG** 或 **AMD FSR FG** 时，可利用与画面匹配的游戏输入。Nexus 分别检查运动和深度，缺少运动时可自动估算。在[场景数据](#zh-scene-feed)中核对实际来源。NVIDIA VFG 使用前后两帧画面，无需运动矢量和深度。
 
-DX12 下，Nexus 会自动将游戏提供的运动矢量和深度与主画面匹配。如果后处理让对应关系难以追踪，Nexus 会核对场景画面是否匹配。对同一来源，近期的匹配结果可短时间复用，无需逐帧比图。关闭估算后，匹配无法确认时只显示游戏原帧。
+DX12 下，Nexus 会自动将游戏提供的运动矢量和深度与主画面匹配。如果后处理让对应关系难以追踪，Nexus 会核对场景画面是否匹配。对同一来源，近期的匹配结果可短时间复用，无需逐帧比图。仍缺少必要输入时，只显示游戏原帧。
 
 《女鬼桥：开魂路》在 DX12 下已由 DLSS 接管 FSR 2，NR 使用了游戏提供的运动矢量和深度，独立 Intel XeSS-FG（XeMFG）也用这两项输入生成并显示了插帧。在 DX12 的《仙剑奇侠传七》和 DX11 使用 Luma 的《迷失》中，独立 XeSS-FG 也已用游戏的运动矢量和深度生成并显示插帧。
 
@@ -1945,7 +1965,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | --- | --- | --- |
 | 帧生成 | 开发版官方方案**开**，v2.3.0 **关** | 在兼容窗口中，Nexus 可在游戏帧之间插帧，关闭 NR 也能使用。开启后重启游戏。已有帧生成插件或游戏自身的 FG 时，仍由它们负责出画。插帧可能增加操作延迟。 |
 | [场景输入（Scene Feed）](#zh-scene-feed)（开发版） | **开**／关 | 搜索游戏资源，支持运动重建和已验证的 TAA 替换。关闭后仍可使用直接输入和光流估算。 |
-| [渲染分辨率](#zh-unified-sr)（开发版） | **跟随游戏**／画质档／自定义比例 | 支持控制尺寸时可调。进入场景后核对宽、高两轴的实际比例。 |
+| [渲染分辨率](#zh-unified-sr)（开发版） | **跟随游戏**／**自动**／画质档／自定义比例 | 支持控制尺寸时可调。进入场景后核对宽、高两轴的实际比例。 |
 | [补帧输入](#zh-frame-generation) | 开发版默认**自动**，v2.3.0 默认 **Nexus FG** | 高级选项可指定 Nexus FG 或受支持的游戏协议（DLSS-G、FSR FG、FSR 3.0 FG、XeSS-FG）。更改入口后重启。 |
 | 补帧算法／输出方式 | NVIDIA VFG、XeSS-FG、DLSS-G、Frayxel-FG或 AMD FSR FG | 选好算法后，如需更改输出方式，直接在算法下方选择，重启生效。旧版使用独立的引擎和模型菜单。 |
 | XeSS-FG：Tensor Core 加速 | 兼容硬件上默认**开** | 位于输出设置下方；在兼容的 NVIDIA RTX 显卡且运行库匹配时加速受支持的运算。老配置升级时会开启一次，之后可自行关闭并保留选择。重启生效。 |
@@ -1953,7 +1973,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | NVIDIA光流分析尺寸 | **兼容（960 像素）**／源画面一半／源画面原尺寸／自定义源比例／固定宽度 | Nexus 按设备限制等比调整；实际尺寸和网格见运动设置。档位（**画质**／均衡／性能）、支持的输出网格（默认 **4×4**）和时序提示（默认**开**）可分别选择。 |
 | AMD 分析精细度 | 标准／**精细** | 分析尺寸设为**使用预设**时，此项决定网格，完整 4K 为标准 960 × 544、精细 1280 × 720。较大网格可能更耗 GPU，不一定改善每个场景；诊断页显示实际网格。 |
 | AMD 分析尺寸／宽度 | 使用预设／源画面一半／**源画面原尺寸**／自定义源比例／固定宽度 | 「使用预设」沿用所选的标准或精细网格。按源比例时，以有效源区域的宽高一半或原尺寸分析并对齐到 8 像素；自定义百分比滑块仅在松开或确认时应用，每轴至少 64 像素；固定宽度可输入 64–16384，0 沿用所选预设，不主动放大源图。这些是 Nexus 的取样策略，不是 AMD SDK 的质量开关。所选网格分配失败时回退兼容的标准网格。实际交付 AMD 运动后，可在运动设置查看实际网格，在诊断查看网格和源裁切。只在资源安全时重建估算器，不改变输出或 NR 分辨率。 |
-| AMD 光流细化 | **常规**／高质量 | 选择 **AMD FidelityFX** 后，可设为**高质量**，在相同分析尺寸下搜索更多运动匹配，可能增加 GPU 用时。高质量着色器正在准备或无法开始高质量搜索时，该帧在同一分析尺寸使用**常规**细化。搜索开始后，有充分匹配依据的位置保留细化，其余位置沿用基础结果。旧完整备份含运动参数但缺少细化档时用**常规**。开发版切换 NR 槽位会保留本项设置。状态会显示高质量已生效、正在准备或当前使用常规细化。细化档或分析尺寸回退时，悬停在状态上可查看原因。**运动矢量**分别显示 NR、独立帧生成和 DLAA 已确认的运动来源，以及提交给外部 FFX 的输入。局部工作量可在**诊断**中查看。 |
+| AMD 光流细化 | **常规**／高质量 | 选择 **AMD FidelityFX** 后，可设为**高质量**，在相同分析尺寸下搜索更多运动匹配，可能增加 GPU 用时。高质量着色器正在准备或无法开始高质量搜索时，该帧在同一分析尺寸使用**常规**细化。搜索开始后，有充分匹配依据的位置保留细化，其余位置沿用基础结果。旧完整备份含运动参数但缺少细化档时用**常规**。开发版可随全链路方案恢复已保存的细化档。状态会显示高质量已生效、正在准备或当前使用常规细化。细化档或分析尺寸回退时，悬停在状态上可查看原因。**运动矢量**分别显示 NR、独立帧生成和 DLAA 已确认的运动来源，以及提交给外部 FFX 的输入。局部工作量可在**诊断**中查看。 |
 | 保留 HUD | **开** | 请求模型修正已经包含 HUD 的呈现帧，HUD 仍有变化时可改用 Upscaled。 |
 | 帧编码 | **Auto**／SDR／HDR10／scRGB | Auto 根据交换链色彩空间证据判断，只有错误声明时才覆盖。 |
 | HDR 纸白 | **0**，**0–1000 nits** | 0 跟随已加载且进行色调映射的 RenoDX HDR Mod 的游戏亮度，否则用 Windows SDR 内容亮度；正数覆盖。 |
@@ -2092,7 +2112,7 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 | 时域控件 | 默认／选项 | 用途 |
 | --- | --- | --- |
-| NR 时域稳定 | **自动**、**光流累积**、**光流累积+**、**关**（默认） | 本帧有有效的游戏运动矢量或已就绪的 AMD／NVIDIA 估算光流时，**自动**使用普通光流累积；缺少匹配的运动数据时只用当前帧。估算开关维持原设置。**累积+**更倾向于保留持续的变化。已保存的选择会保留。 |
+| NR 时域稳定 | **自动**、**光流累积**、**光流累积+**、**关**（默认） | 本帧有有效的游戏运动矢量或已就绪的 AMD／NVIDIA 估算光流时，**自动**使用普通光流累积；缺少匹配的运动数据时只用当前帧。**累积+**更倾向于保留持续的变化。已保存的选择会保留。 |
 | 响应时间 | 全新安装为 **80 ms**；**10–250 ms** | 越长越稳，但响应新光照也越慢。 |
 | 也用于超分前 | 全新安装默认**关** | 时域稳定开启时，默认用于兼容的超分后和 Present 路径；打开本选项后，Render 阶段也可使用。 |
 

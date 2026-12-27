@@ -27,8 +27,8 @@ English
    The Vulkan installer places the effect in an active search path. If it reports that
    the effect was skipped, follow the shader-folder step above; keep only one active copy.
 3. Launch the game and use Home (usually) to open ReShade > Add-ons > NR Nexus.
-   Enable NR, start with Balanced, and compare off/on in one scene.
-   Frame generation is optional and can be used independently. Select a supported algorithm/output in the menu.
+   Under Quality > Pipeline profiles, Balanced sets NR, DLSS SR, Scene Feed and frame generation together.
+   Compare NR off/on in one scene. Frame generation can run independently. Start with Auto under FG input (advanced).
    For an SDR game, turn on Windows HDR and turn off other SDR-to-HDR converters.
    Under Quality > Processing & compatibility > SDR to HDR, choose RenoFX, RenoFX + HAnS
    or NVIDIA TrueHDR. Restart the game after first enabling HDR.
@@ -86,8 +86,8 @@ For detailed installation, updates, uninstall, settings and troubleshooting, ope
    Vulkan 安装器会将特效放到实际搜索路径；若提示跳过该特效，请按上方着色器文件夹步骤操作，
    确保只有一份生效的 NR Nexus.fx。
 3. 进入游戏，通常按 Home 打开 ReShade，进入 Add-ons > NR Nexus。
-   开启 NR，从均衡预设起步，在同一场景对比开／关。
-   补帧可独立使用；在菜单选择兼容的补帧算法与输出方式。
+   在“画质 > 全链路方案”选择“均衡”，一起设置 NR、DLSS 超分、场景输入和补帧。
+   在同一场景对比 NR 开／关。补帧可独立使用，建议先在“补帧输入（高级）”中选“自动”。
    SDR 游戏可单独开启 HDR，无需开启 NR。先打开 Windows HDR，关闭其他 SDR 转 HDR 方案。
    在“画质 > 处理与兼容性 > SDR 转 HDR”中选择 RenoFX、RenoFX + HAnS 或 NVIDIA TrueHDR。
    首次启用 HDR 后重启游戏。Nexus 根据实际渲染与补帧路径自动选择兼容的 HDR10 或 scRGB，
