@@ -2233,6 +2233,25 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         // but only a subsequent native callback may record the suffix.
         frame(true);
         frame(true, nullptr, false, true);
+        {
+          auto mv = motion.ngx;
+          auto z = depth.ngx;
+          auto& mv_range = mv.Resource.ImageViewInfo.SubresourceRange;
+          auto& depth_range = z.Resource.ImageViewInfo.SubresourceRange;
+          mv_range.levelCount = VK_REMAINING_MIP_LEVELS;
+          depth_range.layerCount = VK_REMAINING_ARRAY_LAYERS;
+          game_motion = &mv;
+          game_depth = &z;
+          frame(true, nullptr, false, true);
+          // A remaining range starting beyond the allocation never denotes a single view.
+          mv_range.baseMipLevel = 1;
+          frame(true, nullptr, false, true, true);
+          mv_range.baseMipLevel = 0;
+          depth_range.baseArrayLayer = 1;
+          frame(true, nullptr, false, true, false, 0x3800u);
+          game_motion = &motion.ngx;
+          game_depth = &depth.ngx;
+        }
         for (uint32_t legacy : {0u, 1u, 2u}) {
           addon::present_guides = legacy;
           frame(true, nullptr, false, true);

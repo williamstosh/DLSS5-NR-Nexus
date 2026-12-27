@@ -3320,8 +3320,19 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
       || motion_info.Format == VK_FORMAT_R32G32B32A32_SFLOAT;
   const auto* shadow = cmd->get_private_data<ComputeShadow>();
   const auto current_view = [&](const NVSDK_NGX_ImageViewInfo_VK& view) {
-    if (view.Image == VK_NULL_HANDLE || view.Image == out.Image || view.SubresourceRange.layerCount != 1
-        || view.SubresourceRange.levelCount != 1 || view.SubresourceRange.aspectMask == 0) return false;
+    const auto& range = view.SubresourceRange;
+    if (view.Image == VK_NULL_HANDLE || view.Image == out.Image || range.aspectMask == 0) return false;
+    const bool remaining_levels = range.levelCount == VK_REMAINING_MIP_LEVELS;
+    const bool remaining_layers = range.layerCount == VK_REMAINING_ARRAY_LAYERS;
+    if ((range.levelCount != 1 && !remaining_levels) || (range.layerCount != 1 && !remaining_layers)) return false;
+    if (remaining_levels || remaining_layers) {
+      // A remaining range can name the same single subresource as an explicit count.
+      const auto desc = api_device->get_resource_desc({reinterpret_cast<uint64_t>(view.Image)});
+      if (desc.type != resource_type::texture_2d || desc.texture.samples != 1
+          || range.baseMipLevel >= desc.texture.levels || range.baseArrayLayer >= desc.texture.depth_or_layers
+          || (remaining_levels && desc.texture.levels - range.baseMipLevel != 1)
+          || (remaining_layers && desc.texture.depth_or_layers - range.baseArrayLayer != 1)) return false;
+    }
     if (shadow != nullptr) {
       const auto state = shadow->image_states.find(reinterpret_cast<uint64_t>(view.Image));
       if (state != shadow->image_states.end()
