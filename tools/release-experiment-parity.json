@@ -3354,6 +3354,7 @@
     "dlssnr.hpp native_tag_source::ObserveTags": "diagnostic",
     "dlssnr.hpp native_ui_alpha_observation::ObserveExecute": "diagnostic",
     "dlssnr.hpp ObserveEditNativeFg": "diagnostic",
+    "dlssnr.hpp ObserveNativeViewColor": "diagnostic",
     "dlssnr.hpp ObserveNativeUiAlphaInput": "diagnostic",
     "dlssnr.hpp ObserveNgx": "diagnostic",
     "dlssnr.hpp ObserveSrBenchmarkRenderInput": "diagnostic",
