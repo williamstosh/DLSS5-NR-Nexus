@@ -325,12 +325,23 @@ inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const
     if (!same_scene) return false;
     const bool sdk_frame = ordinary_nr && OrdinaryGuideFrameMatches12(capture, stream, color.Get());
     if (capture.HasOrderedScene(application_buffer, generation, sdk_frame)) return true;
-    // A game may draw its final composite directly to the application
-    // buffer. The current single-view submission must belong to this
-    // frontend/queue and have no conflicting writes.
-    if (!stream.temporal_fg_owner || !source.complete_scene || !source.application_attempt || !source.buffer_generation
-        || source.buffer_generation != stream.standalone_dx12_buffer_generation
-        || !capture.SingleViewSameQueueScene(application_buffer)) return false;
+    // A current game SR frame can lend its private guides on the owning
+    // Direct queue when no competing view or application write was observed.
+    if (!source.complete_scene || !source.application_attempt || !source.buffer_generation
+        || source.buffer_generation != stream.standalone_dx12_buffer_generation) return false;
+    const bool ordinary_same_queue = ordinary_nr && stream.OrdinarySrReader() && !stream.temporal_fg_owner;
+    if (!stream.temporal_fg_owner) {
+      if (!ordinary_same_queue || stream.temporal_source_pending || capture.contract.sr_binding.source == sr::Source::TEMPORAL
+          || stream.consumed_serial == capture.serial || stream.application_time_ns - capture.captured_ns > kPresentGuideMaxAgeNs
+          || read->present_queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
+      const auto owner = output_framerate::MatchPresentColorOwner(stream.application_output, application_buffer);
+      if (!owner || !output_framerate::OnlyPresentOutputOnDevice(owner)) return false;
+      // Missing or withdrawn SDK frame metadata cannot authorize any
+      // alternate route around a known SDK view of this application.
+      if (!sdk_frame && (capture.ordinary_streamline_sr || output_framerate::NativeViewport(owner)
+          || fg::native_options::ActivePresentOutput() == owner)) return false;
+    }
+    if (!capture.SingleViewSameQueueScene(application_buffer, ordinary_same_queue)) return false;
     const auto desc = color->GetDesc();
     return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1
         && desc.SampleDesc.Count == 1 && desc.Width == current.region.width && desc.Height == current.region.height;

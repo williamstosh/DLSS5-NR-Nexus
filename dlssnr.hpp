@@ -24671,7 +24671,8 @@ inline StandaloneSrObservation BeginStandaloneSrObservation(bool source_owner) {
 }
 
 inline void ObserveStandaloneSrActivity(StandaloneSrObservation observation, const void* device,
-                                         output_framerate::OutputIdentity source_owner, bool d3d11);
+                                         output_framerate::OutputIdentity source_owner, bool d3d11,
+                                         bool ordinary_veto = false);
 inline void ObserveSuccessfulD3D12SrOutput(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters,
                                            bool source_owner, const StandaloneSrObservation& observation);
 
@@ -30464,9 +30465,10 @@ inline sl::Result HookedStreamlineEvaluate(
     if (fg_view.identified && !fg_view.conflict) ++fg::native_options::internal::view_diagnostics.fg_view;
 #endif
   }
-  const bool observe_native = observe_output && sr_context.viewport && PresentSrRequested()
-      && !InsideDirectCall() && !sr::SourceScope::current;
-  const bool observe_public = observe_native && command_buffer;
+  const bool observe_scope = observe_output && sr_context.viewport && !InsideDirectCall() && !sr::SourceScope::current;
+  const bool observe_native = observe_scope && PresentSrRequested();
+  const bool observe_public = observe_scope && command_buffer
+      && (observe_native || native_guide_queue::GuideFrontend::HasOrdinaryReaders());
   const auto configuration = observe_public ? configuration_generation.load(std::memory_order_relaxed) : 0;
   const auto revision = observe_public ? streamline_sr_revision.load(std::memory_order_acquire) : 0;
   const auto framed = observe_public && !sr_context.local_output_tagged
@@ -30630,8 +30632,12 @@ inline sl::Result HookedStreamlineEvaluate(
 #if defined(NR_NEXUS_DEV_CONTROL)
         if (feature == sl::kFeatureDLSS) sl_sr_public_veto.fetch_add(1, std::memory_order_relaxed);
 #endif
-        ObservePresentSrActivity({.configuration = configuration, .returned_ns = returned},
-                                 identity, target.owner, false, direct && feature != sl::kFeatureDLSS_RR);
+        if (PresentSrRequested()) {
+          ObservePresentSrActivity({.configuration = configuration, .returned_ns = returned},
+                                   identity, target.owner, false, direct && feature != sl::kFeatureDLSS_RR);
+        }
+        ObserveStandaloneSrActivity({.configuration = configuration, .returned_ns = returned},
+                                    identity, target.owner, false, /*ordinary_veto=*/true);
       });
     }
     GuardHook([&] { ConfirmAdaptiveSourceOutput(streamline_output_context); });

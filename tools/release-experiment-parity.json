@@ -1712,7 +1712,7 @@
       "fallback": "Missing fields use only the fallback accepted by each consumer. Game-owned rendering and frame generation retain their input ownership.",
       "sources": [
         ["temporal_window.hpp", "StandaloneDxgiOutputFps(frontend, ui::independent_fg_panel::Owner::NEXUS_FSR)"],
-        ["temporal_window.hpp", "capture.SingleViewSameQueueScene(application_buffer)"],
+        ["temporal_window.hpp", "capture.SingleViewSameQueueScene(application_buffer, ordinary_same_queue)"],
         ["temporal_window.hpp", "capture.HasOrderedScene(application_buffer, generation, sdk_frame)"],
         ["dlssnr.hpp", "return PresentSrRequested() && sr::AllowPresentDlaa() && TemporalGuideEstimationEnabled();"],
         ["temporal/fg_dx12.hpp", "output_limit_clock.Deadline("],

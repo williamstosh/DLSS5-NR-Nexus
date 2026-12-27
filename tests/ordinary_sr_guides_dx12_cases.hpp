@@ -435,6 +435,103 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     check_delivery(true, inputs);
     if (inputs == Inputs::DEPTH) check_delivery(false, inputs);
   }
+  enum class SameQueueTurn {
+    CURRENT, TWO_EVALUATES, OTHER_PROVIDER, OTHER_OUTPUT, SDK_CONFLICT, FULL_CLEAR, UNFORWARDED,
+  };
+  const auto check_same_queue = [&](SameQueueTurn turn) {
+    std::cout << "PRESENT_SAME_QUEUE turn=" << static_cast<unsigned>(turn) << '\n';
+    warm();
+    auto* const back = application_color();
+    Check(SUCCEEDED(back->SetPrivateData(native::kAdaptiveOutputIdentityGuid, 0, nullptr)),
+          "ordinary same-queue fixture starts without an adaptive BB generation");
+    const auto before = native::present_capture_serial;
+    gpu.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    capture_sr(gpu.list.Get(), Inputs::PAIR);
+    if (turn == SameQueueTurn::OTHER_PROVIDER) {
+      gpu.Transition(other_scene.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+      gpu.Write(other_scene.Get(), 0x6f);
+      gpu.Transition(other_scene.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      native::ObserveUpstreamDx12({.source = addon::sr::Source::XESS, .context = 1, .command_list = gpu.list.Get(),
+          .output = {.resource = other_scene.Get()}, .output_width = static_cast<uint32_t>(desc.Width),
+          .output_height = desc.Height});
+    }
+    auto* candidate = std::ranges::max_element(native::present_guide_sets, {}, &native::PresentGuideSet::serial);
+    Check(candidate != std::end(native::present_guide_sets) && candidate->serial > before
+              && candidate->source_handle == source && candidate->dx12_guide_read,
+          "ordinary SR prepares an exact private packet on the application Direct list");
+    const auto packet = candidate->dx12_guide_read;
+    const auto serial = candidate->serial;
+    const auto output_owner = candidate->dx12_ordered_sr_output;
+    const auto foreign = reinterpret_cast<uintptr_t>(&turn);
+    if (turn == SameQueueTurn::OTHER_OUTPUT) {
+      const std::array foreign_buffers{identity(other_scene.Get())};
+      rate::RegisterPresentOutput(foreign, identity(gpu.device.Get()), foreign, foreign_buffers);
+    }
+    constexpr uint32_t sdk_viewport = 83;
+    if (turn == SameQueueTurn::SDK_CONFLICT) {
+      rate::BindNativeOutput(output_owner, sdk_viewport);
+    }
+    if (turn == SameQueueTurn::FULL_CLEAR) clear_backbuffer(gpu.list.Get(), back, false);
+    const bool submitted = turn != SameQueueTurn::UNFORWARDED;
+    if (submitted) {
+      submit();
+      Check(packet->forwarded_with_receipt.load() && packet->producer_queue.Get() == gpu.queue.Get(),
+            "the private read actually follows one application Direct submission");
+      if (turn == SameQueueTurn::TWO_EVALUATES) {
+        // A second SR before Present is a conflict even across two completed lists.
+        // Do not require the observer to mint two packets for one recording.
+        reopen();
+        gpu.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        capture_sr(gpu.list.Get(), Inputs::PAIR);
+        submit();
+      }
+    }
+    if (turn == SameQueueTurn::CURRENT) {
+      uint64_t generation = 0;
+      UINT bytes = sizeof(generation);
+      Check(FAILED(back->GetPrivateData(native::kAdaptiveOutputIdentityGuid, &bytes, &generation))
+                && candidate->dx12_ordered_writes.empty(),
+            "same-queue NR does not need a backbuffer write or an adaptive GUID");
+    }
+    ID3D12Resource* nr_motion = nullptr;
+    ID3D12Resource* nr_depth = nullptr;
+    model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* parameters) {
+      nr_motion = native::GetD3D12Resource(parameters, "DLSSNR.MVec");
+      nr_depth = native::GetD3D12Resource(parameters, "DLSSNR.Depth");
+    };
+    present();
+    const auto& stream = native::present_streams.at(&output);
+    const bool expected = turn == SameQueueTurn::CURRENT;
+    const auto plan = scene::Read(stream.application_output).plan;
+    Check((stream.consumed_serial == serial) == expected
+              && (nr_motion == packet->motion.Get()) == expected && (nr_depth == packet->depth.Get()) == expected
+              && plan.native_motion == expected && plan.native_depth == expected,
+          "ordinary NR binds the current pair only for a sole unopposed same-queue SR submission");
+    if (turn == SameQueueTurn::SDK_CONFLICT) rate::ReleaseNativeViewport(sdk_viewport);
+    if (turn == SameQueueTurn::OTHER_OUTPUT) rate::DestroyPresentOutput(foreign);
+    if (!submitted) Check(SUCCEEDED(gpu.list->Close()), "discard the unforwarded application list");
+    finish();
+    if (expected) {
+      nr_motion = nullptr;
+      nr_depth = nullptr;
+      present();
+      Check(nr_motion != packet->motion.Get() && nr_depth != packet->depth.Get(),
+            "a repeated application callback cannot borrow the prior same-queue private reader");
+      finish();
+    }
+    model_parameter_observer = {};
+    swap();
+    reopen();
+  };
+  scene::SetEnabled(false);
+  for (const auto turn : {SameQueueTurn::CURRENT, SameQueueTurn::TWO_EVALUATES, SameQueueTurn::OTHER_PROVIDER,
+                          SameQueueTurn::OTHER_OUTPUT, SameQueueTurn::SDK_CONFLICT, SameQueueTurn::FULL_CLEAR,
+                          SameQueueTurn::UNFORWARDED}) {
+    check_same_queue(turn);
+  }
+  // Leave a fresh reader armed for the retirement check below.
+  warm();
+
   {
     const addon::RuntimeLock lock(native::runtime_mutex);
     auto& owner = native::present_streams.at(&output);

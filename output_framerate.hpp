@@ -1052,6 +1052,14 @@ inline OutputIdentity FindPresentOutput(uintptr_t device, uintptr_t back_buffer)
   return internal::FindPresentOutput(device, back_buffer);
 }
 
+inline bool OnlyPresentOutputOnDevice(const OutputIdentity& owner) {
+  std::shared_lock lock(internal::state.mutex);
+  if (owner.view != 0 || internal::FindOutput(owner) == nullptr) return false;
+  return std::ranges::none_of(internal::state.present, [&](const auto& item) {
+    return item.second.identity.device == owner.device && item.second.identity != owner;
+  });
+}
+
 inline OutputIdentity FindPresentOwner(uintptr_t device, uintptr_t back_buffer, bool* ambiguous = nullptr) {
   std::shared_lock lock(internal::state.mutex);
   const auto* owner = internal::FindPresentOwner(device, back_buffer, ambiguous);

@@ -670,8 +670,8 @@ struct PresentGuideSet {
   // A renderer can shade the swapchain directly without issuing a final copy.
   // This candidate has no read boundary at which to stop checking
   // overwrites. The caller still verifies the application window and buffer.
-  bool SingleViewSameQueueScene(uintptr_t application_buffer) const {
-    if (!SingleViewPacket() || !application_buffer || application_buffer == sr_source.resource
+  bool SingleViewSameQueueScene(uintptr_t application_buffer, bool ordinary_nr = false) const {
+    if (!SingleViewPacket(ordinary_nr) || !application_buffer || application_buffer == sr_source.resource
         || application_buffer == native_motion_source || application_buffer == native_depth_source
         || native_copy_tail.sealed || native_copy_tail.copied || native_copy_tail.destination
         || !sr_recording->commands_closed.load() || !sr_recording->submitted.load()
@@ -761,6 +761,7 @@ struct PresentGuideSet {
     bool confirmed = false;
   };
   std::optional<StreamlineFrame> ordinary_guide_frame;
+  bool ordinary_streamline_sr = false;
   uint64_t sr_sequence = 0;
   uint64_t sr_configuration = 0;
   std::shared_ptr<submission::RecordingStatus> sr_recording;
@@ -2932,7 +2933,9 @@ inline void ObserveProviderSrOutput(const Frame& frame, const void* device, bool
   if (observation.configuration != configuration_generation.load(std::memory_order_relaxed)) return;
   bool ambiguous = false;
   const auto owner = output_framerate::FindPresentOwner(reinterpret_cast<uintptr_t>(device), color, &ambiguous);
-  if (!ambiguous) ObservePresentSrActivity(observation, device, owner, d3d11);
+  if (ambiguous) return;
+  if (PresentSrRequested()) ObservePresentSrActivity(observation, device, owner, d3d11);
+  if (!d3d11) ObserveStandaloneSrActivity(observation, device, owner, false, /*ordinary_veto=*/true);
 }
 
 inline void ObserveUpstreamDx11(const sr::FrameDx11& frame) noexcept {
@@ -2943,7 +2946,7 @@ inline void ObserveUpstreamDx11(const sr::FrameDx11& frame) noexcept {
 }
 
 inline void ObserveUpstreamDx12(const sr::FrameDx12& frame) noexcept {
-  if (!frame.command_list || !PresentSrRequested()) return;
+  if (!frame.command_list || (!PresentSrRequested() && !native_guide_queue::GuideFrontend::HasOrdinaryReaders())) return;
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   if (SUCCEEDED(frame.command_list->GetDevice(IID_PPV_ARGS(device.GetAddressOf())))) {
     ObserveProviderSrOutput(frame, renodx::utils::directx::NativeIdentity(device.Get()), false);
@@ -2951,15 +2954,16 @@ inline void ObserveUpstreamDx12(const sr::FrameDx12& frame) noexcept {
 }
 
 inline void ObserveStandaloneSrActivity(StandaloneSrObservation observation, const void* device,
-                                         output_framerate::OutputIdentity source_owner, bool d3d11) {
+                                         output_framerate::OutputIdentity source_owner, bool d3d11, bool ordinary_veto) {
   if (observation.returned_ns == 0 || device == nullptr
       || observation.configuration != configuration_generation.load(std::memory_order_relaxed)) return;
-  if (PresentSrRequested()) ObservePresentSrActivity(observation, device, source_owner, d3d11);
+  if (!ordinary_veto && PresentSrRequested()) ObservePresentSrActivity(observation, device, source_owner, d3d11);
   if (!ObservesNativeSrGuides()) return;
   const auto route = source_owner && !d3d11 ? output_framerate::ResolveRegisteredPresentOutput(source_owner)
                                             : output_framerate::OutputIdentity{};
   const auto [owner, target] = FindStandaloneGuideOwner(reinterpret_cast<uintptr_t>(device), route, d3d11);
   if (!target || (source_owner && source_owner != owner)) return;
+  if (ordinary_veto && (!target->OrdinarySrReader() || target->temporal_fg_owner)) return;
   observation.owner = owner;
   auto& stream = *target;
   // A game-thread stall can leave the same source window open.
@@ -3625,6 +3629,7 @@ inline void StampPresentCapture(PresentGuideSet* set, const FeatureState& contra
   set->native_depth_source = 0;
   set->sr_source = {};
   set->ordinary_guide_frame.reset();
+  set->ordinary_streamline_sr = false;
   set->sr_sequence = 0;
   set->sr_configuration = 0;
   set->sr_recording.reset();
@@ -3996,8 +4001,8 @@ inline void CapturePresentGuides(
       && (!nr_enabled || hook_point.load(std::memory_order_relaxed) == kHookPresent)) {
     bool ambiguous = false;
     const auto direct_output = output_framerate::FindPresentOwner(0, output_resource, &ambiguous);
-    // This is only a candidate. The game must still submit the actual
-    // backbuffer copy on an ordered queue before the reader can be consumed.
+    // This only records a candidate. A consumer still needs the submitted
+    // copy chain or the game's unique same-queue scene for this frame.
     if (!direct_output && !ambiguous) {
       copy_owner = owner_stream;
     }
@@ -4376,8 +4381,8 @@ inline void CapturePresentGuides(
         if (const auto* provider = sr::SourceScope::current) target->dx12_sr_read.returned_state = provider->output_state;
         standalone_sr_watch.Watch(*target, output);
         auto& sdk = streamline_output_context;
-        if (copy_owner->OrdinarySrReader() && !sr::SourceScope::current && sdk.sr_feature == sl::kFeatureDLSS
-            && sdk.viewport && !sdk.source_ambiguous && sdk.source == target->sr_source) {
+        target->ordinary_streamline_sr = ordinary && !sr::SourceScope::current && sdk.sr_feature == sl::kFeatureDLSS;
+        if (target->ordinary_streamline_sr && sdk.viewport && !sdk.source_ambiguous && sdk.source == target->sr_source) {
           target->ordinary_guide_frame = PresentGuideSet::StreamlineFrame{*sdk.viewport, sdk.frame};
           sdk.ordinary_guide_serial = target->serial;
         }
@@ -9906,8 +9911,8 @@ inline void RunPresentPath(
   if (!d3d11 && guides == nullptr && application_frame && (stream.temporal_fg_owner || stream.OrdinarySrReader())) {
     renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
     auto* current = SelectStandaloneNativeGuides(stream, back, native_queue, false);
-    // The final copy was submitted after this private reader. The app has
-    // already ordered the two queues; never wait for an unrelated producer.
+    // The private reader is on this queue or follows the game's own
+    // cross-queue dependency. Never wait on an unrelated producer.
     if (current != nullptr && current->dx12_ordered_sr_output && !current->native_copy_tail.sealed
         && fresh(*current)) guides = current;
 #if defined(NR_NEXUS_DEV_CONTROL)
