@@ -80,7 +80,7 @@ namespace NexusSetup
             var groups=Stack();var scroll=new ScrollViewer{Content=groups,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};Row(root,scroll,1);
             var changes=new Dictionary<string,string>(StringComparer.Ordinal);
             var editors=new Dictionary<string,Action<string>>(StringComparer.Ordinal);
-            Action<NnmConfigField,string> update=(f,v)=>{if(v==f.Value)changes.Remove(f.Key);else changes[f.Key]=v;};
+            Action<NnmConfigField,string> update=(f,v)=>{if(v==f.Value&&!NnmConfigService.ExplicitChoice(doc,f))changes.Remove(f.Key);else changes[f.Key]=v;};
             Action<IDictionary<string,string>> preview=values=>{
                 if(values==null)return;
                 foreach(var kv in values){var f=doc.Fields.FirstOrDefault(x=>x.Key==kv.Key);if(f!=null){update(f,kv.Value);Action<string> set;if(editors.TryGetValue(kv.Key,out set))set(kv.Value);}}
@@ -105,7 +105,7 @@ namespace NexusSetup
                 var current=doc.Presets.FirstOrDefault(x=>x.Id==id);
                 if(!rename&&current!=null&&current.Available&&MessageBox.Show(dlg,T("Overwrite custom slot?"),T("Confirm"),MessageBoxButton.OKCancel,MessageBoxImage.Question)!=MessageBoxResult.OK)return;
                 try{
-                    var qualityKeys=new HashSet<string>(doc.Fields.Where(x=>x.Scope=="quality"||x.Scope=="multipass"||x.Key=="NRPresentGuides").Select(x=>x.Key),StringComparer.Ordinal); var edited=changes.Where(x=>qualityKeys.Contains(x.Key)).ToDictionary(x=>x.Key,x=>x.Value,StringComparer.Ordinal);
+                    var qualityKeys=new HashSet<string>(doc.Fields.Where(x=>NnmConfigService.PictureField(x)||(!doc.UnifiedScene&&x.Key=="NRPresentGuides")).Select(x=>x.Key),StringComparer.Ordinal); var edited=changes.Where(x=>qualityKeys.Contains(x.Key)).ToDictionary(x=>x.Key,x=>x.Value,StringComparer.Ordinal);
                     var result=await Task.Run(()=>rename?config.RenameCustomSlot(doc,id,name):config.SaveCustomSlot(doc,id,name,edited));
                     if(result.Status=="Conflict"&&!rename&&MessageBox.Show(dlg,result.Reason,T("Confirm"),MessageBoxButton.OKCancel,MessageBoxImage.Question)==MessageBoxResult.OK)
                         result=await Task.Run(()=>config.SaveCustomSlot(doc,id,name,edited,true));
@@ -130,11 +130,11 @@ namespace NexusSetup
                         var label=Label(T(f.Label??f.Key),14);label.ToolTip=f.Owner+" · "+f.Key+" · "+f.Availability;Col(row,label,0);
                         string v=changes.ContainsKey(f.Key)?changes[f.Key]:f.Value??"";
                         bool enabled=f.Availability=="Available";
-                        if(f.Kind=="boolean"){
-                            var check=new CheckBox{IsChecked=v=="1"||String.Equals(v,"true",StringComparison.OrdinalIgnoreCase),IsEnabled=enabled,Foreground=Text,VerticalAlignment=VerticalAlignment.Center};
+                        if(f.Kind=="boolean"||NnmConfigService.FgSwitch(doc,f)){
+                            var check=new CheckBox{IsChecked=NnmConfigService.SwitchOn(doc,f,v),IsEnabled=enabled,Foreground=Text,VerticalAlignment=VerticalAlignment.Center};
                             AutomationName(check,f.Key);bool initializing=false;
-                            check.Checked+=(o,a)=>{if(!initializing)update(field,"1");};check.Unchecked+=(o,a)=>{if(!initializing)update(field,"0");};
-                            editors[f.Key]=str=>{initializing=true;check.IsChecked=str=="1"||str=="true";initializing=false;};Col(row,check,1);
+                            check.Checked+=(o,a)=>{if(!initializing)update(field,NnmConfigService.FgSwitch(doc,field)&&field.Value=="2"?"2":"1");};check.Unchecked+=(o,a)=>{if(!initializing)update(field,"0");};
+                            editors[f.Key]=str=>{initializing=true;check.IsChecked=NnmConfigService.SwitchOn(doc,field,str);initializing=false;};Col(row,check,1);
                         }else if(f.Choices!=null&&f.Choices.Count>0){
                             var combo=new ComboBox{ItemsSource=f.Choices.Select(x=>new ConfigChoice(x.Key,T(x.Value))).ToList(),DisplayMemberPath="Value",SelectedValuePath="Key",SelectedValue=v,IsEnabled=enabled,Margin=new Thickness(2),MinHeight=30};
                             StyleConfigCombo(combo);AutomationName(combo,f.Key);bool initializing=false;
@@ -166,7 +166,7 @@ namespace NexusSetup
             },true));
             bar.Children.Add(Btn("Reset","ResetGameSettings",()=>{try{preview(config.ResetValues(doc,scope()));}catch(Exception ex){status.Text=ex.Message;}}));
             bar.Children.Add(Btn("Import","ImportGamePreset",()=>{var file=new Microsoft.Win32.OpenFileDialog{Filter="NR Nexus (*.nrnexus.json)|*.nrnexus.json"};if(file.ShowDialog(dlg)==true)try{preview(config.ImportPreset(doc,file.FileName));}catch(Exception ex){status.Text=ex.Message;}}));
-            bar.Children.Add(Btn("Export","ExportGamePreset",()=>{var file=new Microsoft.Win32.SaveFileDialog{Filter="NR Nexus (*.nrnexus.json)|*.nrnexus.json",AddExtension=true,DefaultExt=".nrnexus.json"};if(file.ShowDialog(dlg)==true)try{var oldValues=new Dictionary<NnmConfigField,string>();foreach(var field in doc.Fields.Where(x=>changes.ContainsKey(x.Key))){oldValues[field]=field.Value;field.Value=changes[field.Key];}try{config.ExportPreset(doc,file.FileName,scope());status.Text=T("Export");}finally{foreach(var item in oldValues)item.Key.Value=item.Value;}}catch(Exception ex){status.Text=ex.Message;}}));
+            bar.Children.Add(Btn("Export","ExportGamePreset",()=>{var file=new Microsoft.Win32.SaveFileDialog{Filter="NR Nexus (*.nrnexus.json)|*.nrnexus.json",AddExtension=true,DefaultExt=".nrnexus.json"};if(file.ShowDialog(dlg)==true)try{var oldValues=new Dictionary<NnmConfigField,string>();foreach(var field in doc.Fields.Where(x=>changes.ContainsKey(x.Key))){oldValues[field]=field.Value;field.Value=changes[field.Key];}try{config.ExportPreset(doc,file.FileName,scope(),changes);status.Text=T("Export");}finally{foreach(var item in oldValues)item.Key.Value=item.Value;}}catch(Exception ex){status.Text=ex.Message;}}));
             bar.Children.Add(Btn("Cancel","CloseGameSettings",()=>dlg.Close()));Row(root,bar,2);dlg.ShowDialog();
         }
         static void AutomationName(FrameworkElement control,string name){System.Windows.Automation.AutomationProperties.SetName(control,name);System.Windows.Automation.AutomationProperties.SetAutomationId(control,name);}

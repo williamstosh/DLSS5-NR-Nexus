@@ -208,6 +208,26 @@ def export(ref,version):
         "ForeignNr":{a:a for a in ("yield","observe")},
         "UiLanguage":dict([("auto","Auto")]+re.findall(r'\{"([\w-]+)",\s*"([^"]+)",\s*(?:lang::\w+|\{\})\}',texts["ui/i18n.hpp"])),
         "UiTheme":dict(re.findall(r'\.slug\s*=\s*"([\w-]+)",\s*\.name\s*=\s*"([^"]+)"',texts["ui/theme.hpp"]))}
+    fields={f["key"]:f for f in result}
+    unified="NRSceneFeed" in fields and "NRDLSSSRMode" in fields
+    if unified:
+        modes=["Performance","Balanced","Quality","Ultra Performance","Ultra Quality","Native AA / DLAA","Ultra Quality+"]
+        choices["NRDLSSSRMode"]=dict(enumerate(["Follow game"]+modes))
+        choices["NRDLSSSRQuality"]=dict(enumerate(["Select a mode"]+modes))
+        choices["NRFrameGenerationInput"]=dict(enumerate(["Nexus FG","DLSS-G","FSR FG","FSR 3.0 FG","XeSS-FG","Auto"]))
+        choices["NRDLSSSRPreset"]={0:"Auto",10:"J",11:"K",12:"L",13:"M"}
+        choices["NRMotionEstimator"]={1:"NVIDIA Optical Flow",0:"AMD FidelityFX"}
+        choices["NRAmdFlowRefinement"]={0:"Standard refinement",1:"High quality"}
+        choices["NRNvofPreset"]=dict(enumerate(["Quality","Balanced","Performance"]))
+        choices["NRHookPoint"]={1:"Before SR",0:"After SR",2:"Present"}
+        for index in range(2,5):
+            choices[f"NRPass{index}Stage"]=dict(enumerate(["Same as previous","Before SR","After SR","Present"]))
+        fields["NRIndependentFG"]["group"]="Frame generation"
+        shared=re.search(r'\bSHARED_MOTION_KEYS\s*\[\]\s*=\s*\{([^}]+)\}',template)
+        if not shared:raise ValueError("Missing Slot motion archive declaration")
+        for key in re.findall(r'"(\w+)"',shared[1]):
+            if fields[key]["scope"]!="compatibility":raise ValueError("Unexpected motion scope: "+key)
+            fields[key]["slotArchive"]=True
     for f in result:
         # The current contract retains the archived integer without exposing
         # an editor or inventing zero when the INI omits it. Historical
@@ -242,7 +262,8 @@ def export(ref,version):
         if auto:
             for m in re.finditer(r'\{\s*"([\w]+)"\s*,\s*([^}]+)\}',auto[1]):
                 v=resolve(m[2],maps)
-                if v is not None:sources[m[1]]=v
+                if v is not None and (not unified or m[1] in fields and fields[m[1]]["scope"]!="internal"):
+                    sources[m[1]]=v
     source_commit=subprocess.check_output(["git","-C",str(ROOT),"rev-parse",ref or "HEAD"],text=True).strip()
     return dict(format="nr-nexus-config-contract",schema=1,version=version,source=ref or "working-tree",sourceCommit=source_commit,configVersion=resolve("kConfigVersion",maps),templateVersion=resolve("TEMPLATE_VERSION",maps,"profile_templates.hpp"),fields=result,presets=presets,pipelineRequest=pipeline_request,automaticSources=sources,issues=issues)
 def make_cs(docs):
