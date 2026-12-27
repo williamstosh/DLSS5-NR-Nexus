@@ -2176,7 +2176,7 @@ inline constexpr Translation kZhHans[] = {
     {"File path", "文件路径"},
     {"Full configuration backup", "完整配置备份"},
     {"Game-dependent setting", "依赖游戏的设置"},
-    {"General", "常规"},
+    {"General", "通用"},
     {"Group", "分组"},
     {"Import preview", "导入预览"},
     {"Include game compatibility settings", "包含游戏兼容性设置"},

@@ -25,7 +25,7 @@ namespace renodx::addons::dlss5::ui::independent_fg_panel {
 // Existing page IDs are also used by snapshots and the profile reset commands.
 enum class Page : uint8_t { QUALITY = 0, MULTIPASS = 1, DIAGNOSTICS = 2, ADVANCED = 3, FRAME_GENERATION = 4 };
 inline constexpr std::array kPageOrder{Page::QUALITY, Page::MULTIPASS, Page::FRAME_GENERATION, Page::DIAGNOSTICS, Page::ADVANCED};
-inline constexpr const char* kPageNames[]{"Quality", "Multi-Pass", "Frame generation", "Diagnostics", "Advanced"};
+inline constexpr const char* kPageNames[]{"Quality", "Multi-Pass", "Frame generation", "Diagnostics", "General"};
 
 constexpr int PagePosition(Page page) {
   for (size_t index = 0; index < kPageOrder.size(); ++index) {

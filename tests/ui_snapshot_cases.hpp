@@ -51,9 +51,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                            .width = (language == 14 ? 620.f : 760.f), .font = 22.f, .passes = 1});
       scenarios.push_back({.id = "video-sr" + suffix, .action = "r7-video-sr", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 22.f, .passes = 2});
-      scenarios.push_back({.id = "sdr-hdr" + suffix, .action = "r7-sdr-hdr", .language = language,
+      scenarios.push_back({.id = "sdr-hdr" + suffix, .page = 3, .action = "r7-sdr-hdr", .language = language,
                            .width = (language == 14 ? 500.f : 760.f), .font = 22.f, .passes = 1});
-      scenarios.push_back({.id = "sdr-hdr-hans-advanced" + suffix, .action = "r7-sdr-hdr", .language = language,
+      scenarios.push_back({.id = "sdr-hdr-hans-advanced" + suffix, .page = 3, .action = "r7-sdr-hdr", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 22.f, .passes = 1});
       scenarios.push_back({.id = "frame-generation" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
                            .action = "frame-generation-restart", .language = language,
@@ -387,7 +387,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                            .font = 22.f, .doc_role = "fg-route"});
       scenarios.push_back({.id = "doc-video-sr" + suffix, .action = "r7-video-sr",
                            .language = language, .doc_role = "video-sr", .passes = 2});
-      scenarios.push_back({.id = "doc-sdr-hdr" + suffix, .action = "r7-sdr-hdr",
+      scenarios.push_back({.id = "doc-sdr-hdr" + suffix, .page = 3, .action = "r7-sdr-hdr",
                            .language = language, .doc_role = "sdr-hdr", .passes = 1});
       scenarios.push_back({.id = "doc-updates" + suffix, .page = 3, .action = "updates-complete",
                            .language = language, .doc_role = "updates"});
@@ -1996,7 +1996,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto hans_visible = [&] {
         return items.contains(setting_value_id(settings, runtime::kSetHdrHansStrength));
       };
-      check(no_manual_format() && !hans_visible(), "quality has no HDR format or HAnS advanced strength setting");
+      check(no_manual_format() && !hans_visible(), "the HDR page has no manual format or inactive HAnS control");
       choose_setting(settings, runtime::kSetHdrBackend, "RenoFX");
       fit_settings_page();
       check(shows_temporal_text(ui::Tr("Restart the game to enable HDR conversion.")) && no_delivered_format()
@@ -2098,6 +2098,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "a requested target is not shown as a delivered color signal");
         publish(quality_status);
         visit(fg_panel::Page::QUALITY);
+        check(!items.contains(setting_value_id(settings, runtime::kSetHdrBackend))
+                  && !hans_visible(), "NR Quality no longer repeats HDR conversion settings");
+        visit(fg_panel::Page::ADVANCED);
       }
       // The mode selector shares the player-owned peak setting, but uses an
       // independent ImGui scope so the manual slider can appear underneath.
@@ -2113,8 +2116,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       check(shows_temporal_text(hdr_receipt)
                 && no_manual_format(),
             "the current HDR format, backend and target use the accepted output receipt");
-      check(!hans_visible() && !shows_temporal_text(ui::Tr("HAnS strength")),
-            "HAnS strength is not repeated in the quality page");
+      check(hans_visible() == !show_truehdr,
+            "HAnS strength is visible beside the current HDR backend only when applicable");
       interaction = "real HDR controls with synthetic unconfirmed, native, external, fallback, off and physically received outputs";
       if (hans_advanced) {
         if (std::ranges::any_of(items, [](const auto& entry) { return entry.second.label == "##nr_pages"; })) {
@@ -2122,20 +2125,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         }
         click(find(ui::Tr(fg_panel::kPageNames[fg_panel::PagePosition(fg_panel::Page::ADVANCED)])));
         fit_settings_page();
-        check(runtime::ui_menu_page == static_cast<int>(fg_panel::Page::ADVANCED), "HAnS uses the actual advanced page");
-        const auto section = ImHashStr("###SDR to HDR", 0, settings->ID);
-        check(items.contains(section), "the HAnS-only section exists in Advanced");
-        if (!hans_visible()) {
-          click(items.at(section));
-          fit_settings_page();
-        }
+        check(runtime::ui_menu_page == static_cast<int>(fg_panel::Page::ADVANCED), "HAnS uses the actual General page");
         const auto strength_id = [&] { return setting_value_id(settings, runtime::kSetHdrHansStrength); };
         const auto one_label = [&] {
           return std::ranges::count_if(rendered_text, [&](const auto& item) {
             return item.window == settings && item.text == ui::Tr("HAnS strength");
           }) == 1;
         };
-        check(hans_visible() && one_label(), "exactly one labeled HAnS control is shown in Advanced");
+        check(hans_visible() && one_label(), "exactly one labeled HAnS control is shown in General");
         runtime::kSetHdrHansStrength.Commit(0.f);
         fit_settings_page();
         check(hdr::ReadSettings().hans_strength == 0u && runtime::ReadPresentRestoreRaw("NRHdrHansStrength") == "0",
@@ -2154,7 +2151,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         for (unsigned backend : {0u, 1u, 3u}) {
           runtime::kSetHdrBackend.Commit(static_cast<float>(backend));
           fit_settings_page();
-          check(!hans_visible() && !items.contains(section), "the advanced HAnS section is absent for other backends");
+          check(!hans_visible(), "the HAnS control is absent for other backends");
         }
         runtime::kSetHdrBackend.Commit(2.f);
         runtime::kSetHdrHansStrength.Commit(50.f);
@@ -5563,7 +5560,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto slider = items.find(setting_value_id(settings, runtime::kSetHdrHansStrength));
       check(label != rendered_text.end() && slider != items.end()
                 && settings->InnerClipRect.Contains(label->rect) && settings->InnerClipRect.Contains(slider->second.rect),
-            "the actual Advanced HAnS label and slider fit the visible area");
+            "the actual General HAnS label and slider fit the visible area");
       regions["hans_strength"] = {label->rect.Min.x, label->rect.Min.y - font_size * .4f,
           settings->InnerRect.Max.x, slider->second.rect.Max.y + font_size * .3f};
     } else if (hdr_snapshot) {

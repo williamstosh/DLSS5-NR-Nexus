@@ -4435,7 +4435,7 @@ int main() {
     runtime::ui_open_diagnostics = true;
     frame();
     check(runtime::ui_menu_page == 2 && !runtime::ui_open_diagnostics, "status action cannot reach Diagnostics");
-    click(find("Advanced"));
+    click(find("General"));
     click(find("Development & maintenance"));
     click(find("open_reset_all"));
     click(find("confirm_page_reset"));

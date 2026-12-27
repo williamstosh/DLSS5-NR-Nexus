@@ -44962,7 +44962,6 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
       ui::SectionCaption("Processing & compatibility", nullptr, false, true);
       DrawUnifiedDlssSr(text, runtime);
       DrawVideoSr(text, runtime);
-      DrawHdrOutput(text);
       DrawFullscreenMode(text);
       DrawSectionHookPoint(text);
       DrawSceneDataSettings(text, runtime);
@@ -44998,16 +44997,15 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
       DrawDiagnostics(verdict, runtime);
       DrawIssueReport(runtime);
     } else {
+      DrawHdrOutput(text);
+      if (hdr::backend.load(std::memory_order_relaxed) == static_cast<uint32_t>(hdr::Backend::HANS)) {
+        DrawHdrHansStrength(text);
+      }
       if (ui::SectionHeader(ui::text::kHotkeys, nullptr, ui::text::kResetHotkeys,
                             AnyModified({kHotkeySettings}), &reset)) {
         DrawSectionHotkeys(text);
       }
       if (reset) ResetSettings({kHotkeySettings});
-
-      if (hdr::backend.load(std::memory_order_relaxed) == static_cast<uint32_t>(hdr::Backend::HANS)
-          && ui::SectionHeader("SDR to HDR", nullptr, nullptr, false, &reset)) {
-        DrawHdrHansStrength(text);
-      }
 
       if (ui::SectionHeader("Runtime monitor", nullptr, "Restore monitor defaults",
                             AnyModified({kMonitorSettings}) || !ui_runtime_monitor_state.minimal

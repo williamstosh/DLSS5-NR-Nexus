@@ -2174,7 +2174,7 @@ inline constexpr Translation kZhHant[] = {
     {"File path", "檔案路徑"},
     {"Full configuration backup", "完整設定備份"},
     {"Game-dependent setting", "依遊戲而定的設定"},
-    {"General", "一般"},
+    {"General", "通用"},
     {"Group", "群組"},
     {"Import preview", "匯入預覽"},
     {"Include game compatibility settings", "包含遊戲相容性設定"},
