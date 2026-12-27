@@ -57,7 +57,7 @@ namespace NexusSetup {
  string temp=NnmAssets.Inside(assets.Root,"temp");Directory.CreateDirectory(temp);
  var si=new ProcessStartInfo(exe,String.Join(" ",all.Select(GameManager.Quote))){WorkingDirectory=root,UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8,StandardErrorEncoding=Encoding.UTF8};
  foreach(string v in new[]{"TEMP","TMP","TMPDIR"})si.EnvironmentVariables[v]=temp;
- si.EnvironmentVariables["POWERSHELL_TELEMETRY_OPTOUT"]="1";si.EnvironmentVariables["POWERSHELL_UPDATECHECK"]="Off";si.EnvironmentVariables.Remove("PSModulePath");
+ si.EnvironmentVariables["PSModuleAnalysisCachePath"]=Path.Combine(temp,"ModuleAnalysisCache");si.EnvironmentVariables["POWERSHELL_TELEMETRY_OPTOUT"]="1";si.EnvironmentVariables["POWERSHELL_UPDATECHECK"]="Off";si.EnvironmentVariables.Remove("PSModulePath");
  using(var p=Process.Start(si)){var so=p.StandardOutput.ReadToEndAsync();var se=p.StandardError.ReadToEndAsync();p.WaitForExit();string output=so.GetAwaiter().GetResult(),err=se.GetAwaiter().GetResult();if(p.ExitCode!=0)throw new InvalidOperationException(String.IsNullOrWhiteSpace(err)?output:err);var data=NnmAssets.Json().DeserializeObject(output.Trim()) as IDictionary<string,object>;if(data==null)throw new InvalidDataException("Invalid installation response.");return data;}
  }
  List<string> BridgeArgs(string action,string exe,string api,string route,string package){
@@ -91,9 +91,9 @@ namespace NexusSetup {
  p.Raw["installedVersion"]=p.InstalledVersion; p.Confirmation=NnmAssets.HashText(String.Join("|",new[]{b.Str("targetToken"),n.Str("targetToken"),p.Raw.Obj("hostPlan").Str("targetToken"),p.State,p.Route,p.InstalledVersion,p.EffectiveApi}));return p;
  }
  internal NnmInstallResult Status(string exe,Action<NnmInstallProgress> progress=null,CancellationToken cancellation=default(CancellationToken)){
- try{var p=Inspect(exe,"Auto",null,progress,cancellation);return Result(p,true,p.State,p.Reason,p.Raw);}catch(Exception e){return Result(null,false,"Error",e.Message,null);}}
+ try{var p=Inspect(exe,"Auto",null,progress,cancellation);if(p.State=="Installed"){lock(gate){p.Release=assets.Release(null,cancellation);}p.Version=p.Release.Version;if(!Same(p.InstalledVersion,p.Version))p.State="UpdateAvailable";}return Result(p,true,p.State,p.Reason,p.Raw);}catch(Exception e){return Result(null,false,"Error",e.Message,null);}}
  internal NnmInstallPlan Plan(string exe,string version=null,string api="Auto",string graphicsRoute=null,Action<NnmInstallProgress> progress=null,CancellationToken cancellation=default(CancellationToken)){
- var p=Inspect(exe,api,graphicsRoute,progress,cancellation);p.Release=assets.Release(version,cancellation);p.Version=p.Release.Version;
+ var p=Inspect(exe,api,graphicsRoute,progress,cancellation);lock(gate){p.Release=assets.Release(version,cancellation);}p.Version=p.Release.Version;
  if(p.State=="Installed"&&!Same(p.InstalledVersion,p.Version))p.State="UpdateAvailable";
  if(new[]{"NotInstalled","Incomplete","UpdateAvailable"}.Contains(p.State)){Asset(p,p.Release.Manifest);Asset(p,assets.ChooseBase(p.Release,!p.Native));if(!p.Native)Asset(p,p.Release.Bridge);if(p.NeedsHost||!p.Native)Asset(p,NnmAssets.Official);Asset(p,p.Converter);p.RequiredBytes=p.Assets.Sum(a=>a.DownloadBytes);}
  p.Confirmation=NnmAssets.HashText(p.Confirmation+"|"+p.Release.Identity);return p;

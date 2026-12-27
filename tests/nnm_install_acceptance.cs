@@ -40,7 +40,7 @@ namespace NexusSetup {
         static string Run(string shell,string script,string[] args,string temp,int expected) {
             var command=new[]{"-NoLogo","-NoProfile","-NonInteractive","-File",script}.Concat(args).Concat(new[]{"-Json"});
             var start=new ProcessStartInfo(shell,String.Join(" ",command.Select(GameManager.Quote))) {UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
-            foreach(string name in new[]{"TEMP","TMP","TMPDIR"})start.EnvironmentVariables[name]=temp;
+            foreach(string name in new[]{"TEMP","TMP","TMPDIR"})start.EnvironmentVariables[name]=temp; start.EnvironmentVariables["PSModuleAnalysisCachePath"]=Path.Combine(temp,"ModuleAnalysisCache"); start.EnvironmentVariables["POWERSHELL_TELEMETRY_OPTOUT"]="1";
             using(var p=Process.Start(start)){
                 var stdout=p.StandardOutput.ReadToEndAsync();var stderr=p.StandardError.ReadToEndAsync();p.WaitForExit();
                 if(p.ExitCode!=expected)throw new Exception("Unexpected engine exit "+p.ExitCode+": "+stderr.Result+" "+stdout.Result);
