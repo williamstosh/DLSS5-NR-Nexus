@@ -382,7 +382,7 @@ namespace NexusSetup
         {
             if(target==null)return;
             var dlg=Dialog(T("Advanced"),520,500);var panel=Stack();panel.Margin=new Thickness(18);dlg.Content=panel;
-            panel.Children.Add(Label(T("Choose renderer"),16));var api=Combo(new[]{"Auto","D3D9","D3D10","D3D11","D3D12","OpenGL","Vulkan","DX8","DirectDraw","Glide"},"ApiChoice");api.SelectedItem=apiChoice;panel.Children.Add(api);
+            panel.Children.Add(Label(T("Choose renderer"),16));var api=Combo(new[]{"Auto","D3D9","D3D10","D3D11","D3D12","OpenGL","Vulkan"},"ApiChoice");api.SelectedItem=apiChoice;panel.Children.Add(api);
             panel.Children.Add(Label(T("Components"),16));var routes=Combo(new[]{"Auto","dgvoodoo-dx11","dgvoodoo-dx12","dgvoodoo-glide-dx11","dgvoodoo-glide-dx12","d3d8to9","dxvk-dx8","dgvoodoo-dx9-dx11","dgvoodoo-dx9-dx12"},"RouteChoice");routes.SelectedItem=routeChoice??"Auto";panel.Children.Add(routes);
             panel.Children.Add(Label(T("Version"),16));var version=new TextBox{Text=versionChoice??"",Margin=new Thickness(3),MinHeight=32};panel.Children.Add(version);
             panel.Children.Add(Btn("Confirm","ConfirmAdvanced",async()=>{apiChoice=(string)api.SelectedItem??"Auto";routeChoice=(string)routes.SelectedItem;routeChoice=routeChoice=="Auto"?null:routeChoice;if(routeChoice!=null)apiChoice="Auto";versionChoice=String.IsNullOrWhiteSpace(version.Text)?null:version.Text.Trim();dlg.Close();await RefreshPlan(true);},true));
