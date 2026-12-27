@@ -247,7 +247,7 @@ class NativeDlaaWindow {
   }
 
   PresentDlaaWrite Record(reshade::api::device* host, const vulkan_backend::Source& source,
-                          const vulkan_backend::EstimatedMotionReceipt& receipt, float frame_ms) {
+                          const vulkan_backend::EstimateReceipt& receipt, float frame_ms) {
     using native_dlaa::ResultVk;
     using temporal_backend::MotionSourceDx12;
     if (!EffectiveNativeDlaaEnabled() || sr::ReadSettings() != settings_) {
@@ -265,11 +265,13 @@ class NativeDlaaWindow {
         || guides.source_epoch != source.source_epoch || guides.source_sequence != source.source_sequence) {
       return {.status = {.result = ResultVk::BUSY, .reason = "current_guides_not_ready"}};
     }
-    const auto provider = (receipt.source == MotionSourceDx12::AMD_ESTIMATED  ? native_dlaa::EstimatedMotionVk::AMD
-                           : receipt.source == MotionSourceDx12::NV_ESTIMATED ? native_dlaa::EstimatedMotionVk::NVOF
-                                                                              : native_dlaa::EstimatedMotionVk::NONE);
-    if (provider == native_dlaa::EstimatedMotionVk::NONE || !guides.motion_ready) {
-      return {.status = {.result = ResultVk::BUSY, .reason = "vulkan_dlaa_no_current_estimated_motion"}};
+    using native_dlaa::MotionSourceVk;
+    const auto provider = (receipt.motion_source == MotionSourceDx12::NATIVE        ? MotionSourceVk::NATIVE
+                           : receipt.motion_source == MotionSourceDx12::AMD_ESTIMATED ? MotionSourceVk::AMD
+                           : receipt.motion_source == MotionSourceDx12::NV_ESTIMATED  ? MotionSourceVk::NVOF
+                                                                                      : MotionSourceVk::NONE);
+    if (provider == MotionSourceVk::NONE || !guides.motion_ready) {
+      return {.status = {.result = ResultVk::BUSY, .reason = "vulkan_dlaa_no_current_motion"}};
     }
     // The estimator imports one normalized reverse-Z surface for this source
     // before this queue's Evaluate. The same binding accepts a fallback plane.
@@ -308,7 +310,9 @@ class NativeDlaaWindow {
     input.frame.depth = read(guides.depth, guides.depth_view, VK_FORMAT_R16_SFLOAT, guides.depth_layout);
     input.frame.delta_ms = frame_ms;
     input.frame.reset = source.reset;
-    input.frame.estimated_motion = provider;
+    // The common import already normalized game vectors to unjittered UV,
+    // just like optical flow. PresentVk scales either source exactly once.
+    input.frame.motion_source = provider;
     input.guides_generation = guides.source_epoch;
     input.guides_sequence = guides.source_sequence;
     input.motion_ready = guides.motion_ready;

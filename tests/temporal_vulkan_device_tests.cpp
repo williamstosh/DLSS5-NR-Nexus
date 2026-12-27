@@ -239,9 +239,25 @@ int wmain(int argument_count, wchar_t** arguments) {
     selected.motion_to_uv_y = 0.f;
     require(!selected.HasMotion(), "motion without a valid scale cannot be imported");
     selected = pair;
-    const auto dlaa = selected.Select(source, {.sr = true, .allow_estimation = true, .sr_requires_flow = true}, true);
-    require(dlaa.estimate_motion && !selected.motion.buffer && selected.depth.buffer == pair.depth.buffer,
-            "standalone DLAA keeps matching game depth without importing unused native motion");
+    const scene::Demand present{.sr = true, .allow_estimation = true, .sr_at_present = true};
+    const auto dlaa = selected.Select(source, present, true);
+    require(dlaa.native_motion && dlaa.native_depth && !dlaa.estimate_motion
+            && selected.motion.buffer == pair.motion.buffer && selected.depth.buffer == pair.depth.buffer,
+            "Present SR alone imports both game fields without a second motion estimate");
+    selected = pair;
+    selected.motion = {};
+    const auto depth_only = selected.Select(source, present, true);
+    require(!depth_only.native_motion && depth_only.native_depth && depth_only.estimate_motion
+            && selected.depth.buffer == pair.depth.buffer, "Present SR estimates only missing motion");
+    selected = pair;
+    selected.depth = {};
+    const auto motion_only = selected.Select(source, present, true);
+    require(motion_only.native_motion && !motion_only.native_depth && !motion_only.estimate_motion
+            && selected.motion.buffer == pair.motion.buffer, "a depth fallback keeps native SR motion");
+    selected = pair;
+    const auto native_only = selected.Select(source, {.sr = true, .sr_at_present = true}, true);
+    require(native_only.native_motion && native_only.native_depth && !native_only.estimate_motion,
+            "disabling estimation must not disable a complete game pair");
     selected = pair;
     const auto forced = selected.Select(source, {.nr = true, .fg = true,
         .allow_estimation = true, .prefer_estimated_motion = true}, true);
@@ -250,10 +266,10 @@ int wmain(int argument_count, wchar_t** arguments) {
             "the motion override applies to NR and FG without discarding game depth");
     selected = pair;
     const auto shared = selected.Select(source, {.nr = true, .sr = true, .fg = true,
-        .allow_estimation = true, .sr_requires_flow = true}, true);
-    require(shared.nr_usable && shared.native_motion && shared.estimate_motion && !shared.forced_flow
+        .allow_estimation = true, .sr_at_present = true}, true);
+    require(shared.nr_usable && shared.native_motion && !shared.estimate_motion && !shared.forced_flow
             && selected.HasMotion() && selected.depth.buffer == pair.depth.buffer,
-            "independent SR flow keeps the native pair available to NR and FG");
+            "NR, SR and FG share the primary native pair");
     selected = pair;
     const auto disabled = selected.Select(source, {.fg = true, .prefer_estimated_motion = true}, true);
     require(!disabled.nr_usable && !disabled.estimate_motion && selected.HasMotion()

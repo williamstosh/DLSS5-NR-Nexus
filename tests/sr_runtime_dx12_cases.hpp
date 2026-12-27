@@ -475,12 +475,15 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
       delivery.guides = {.result = backend::Result::READY, .motion = motion.Get(), .depth = depth.Get(),
           .source_generation = 1, .source_sequence = 1, .width = WIDTH, .height = HEIGHT,
           .motion_ready = true, .depth_ready = true};
-      delivery.motion_source = backend::MotionSourceDx12::NV_ESTIMATED;
-      delivery.depth_binding = client::DepthBindingDx12::FIXED_PLANE;
+      // Both use the uploaded synthetic guides. Exercise estimated material
+      // on the first owner and normalized game material on the other.
+      delivery.motion_source = owned ? backend::MotionSourceDx12::NV_ESTIMATED : backend::MotionSourceDx12::NATIVE;
+      delivery.depth_binding = owned ? client::DepthBindingDx12::FIXED_PLANE : client::DepthBindingDx12::NATIVE;
       delivery.fence = lane.fence;
       delivery.value = 1;
       lane.slots[0] = std::make_unique<client::GuideSubmission::Slot>();
       lane.slots[0]->guide_value = 1;
+      lane.slots[0]->inputs[0] = output;
       lane.slots[0]->source = delivery.context;
       struct Turn {
         dlss::RuntimeDx12* runtime;
@@ -492,15 +495,19 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
       const client::SceneEditDx12 edit{
           .context = &turn, .recording_device = runtime->device.Get(),
           .record = +[](void* context, ID3D12CommandQueue* queue, const backend::FrameDx12& source,
-                        const backend::OutputDx12& guides, backend::MotionSourceDx12, client::DepthBindingDx12) noexcept {
+                        const backend::OutputDx12& guides, backend::MotionSourceDx12 origin, client::DepthBindingDx12 depth) noexcept {
             auto& state = *static_cast<Turn*>(context);
+            const bool supplied = origin == backend::MotionSourceDx12::NATIVE;
+            if (supplied != (depth == client::DepthBindingDx12::NATIVE)) return false;
             const auto result = state.edit.Record(state.runtime, {
                 .commands = source.commands, .queue = queue, .source = &source, .guides = &guides,
                 .shaders = {.prepare = {__temporal_native_dlaa_prepare.data(), __temporal_native_dlaa_prepare.size()},
                             .vertex = {__temporal_native_dlaa_vertex.data(), __temporal_native_dlaa_vertex.size()},
                             .pixel = {__temporal_native_dlaa_pixel.data(), __temporal_native_dlaa_pixel.size()}},
-                .estimated_motion = dlss::EstimatedMotionDx12::NVOF, .jitter = dlss::FrameJitterDx12::EXPERIMENTAL_ZERO,
-                .recording = 1, .delta_ms = 16.67f, .prepared_feature = state.prepared, .prepared_source_generation = 1});
+                .motion_source = origin,
+                .jitter = supplied ? dlss::FrameJitterDx12::MEASURED : dlss::FrameJitterDx12::EXPERIMENTAL_ZERO,
+                .recording = 1, .jitter_x = supplied ? .25f : 0.f, .jitter_y = supplied ? -.125f : 0.f,
+                .delta_ms = 16.67f, .prepared_feature = state.prepared, .prepared_source_generation = 1});
             state.recorded = result.recorded_rgb;
             return result.needs_resolution;
           },

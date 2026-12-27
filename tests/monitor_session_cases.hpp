@@ -215,7 +215,7 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
     stream->present_sr = r::PresentSrChoice::DLAA;
     stream->dlaa.accepted_ns = 43;
     stream->dlaa.written = true;
-    sample.plan.demand.sr_requires_flow = true;
+    sample.plan.demand.sr_at_present = true;
     check(!current().size.Valid(), "a pending Present write cannot report a delivered size");
     stream->dlaa.accepted = true;
     check(std::string_view(current().path) == "Present DLAA" && current().size.NativeSize(),
@@ -235,7 +235,7 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
     auto& activity = stream->present_sr_activity;
     activity.d3d11 = true;
     activity.observation.original_sdk = true;
-    sample.plan.demand.sr_requires_flow = false;
+    sample.plan.demand.sr_at_present = false;
     sample.plan.demand.nr = true;
     sample.UpdateReaders(sample.plan.demand, 9);
     sample.consumers[taa_index] = {};

@@ -199,8 +199,8 @@ int wmain(int argc, wchar_t** argv) {
           const guides::Frame current{.output = {.swapchain = 1, .device = 2, .generation = 3},
               .source = {.kind = guides::frame_policy::SourceKind::APPLICATION, .source = 1, .generation = 3, .sequence = frame},
               .time = {.ticks = frame}, .region = {.width = extent.width, .height = extent.height}};
-          const auto plan = fields.Select(current, {.nr = true, .fg = true, .allow_estimation = true,
-              .prefer_estimated_motion = force_flow}, true);
+          const auto plan = fields.Select(current, {.nr = true, .sr = true, .fg = true, .allow_estimation = true,
+              .prefer_estimated_motion = force_flow, .sr_at_present = true}, true);
           if (!plan.nr_usable || !plan.reliable_pair || plan.native_motion == force_flow
               || plan.forced_flow != force_flow || plan.estimate_motion != force_flow
               || !plan.native_depth || fields.HasMotion() != plan.native_motion || fields.depth.buffer != source_depth->buffer) {
@@ -236,7 +236,9 @@ int wmain(int argc, wchar_t** argv) {
         if (scene_feed) {
           using Motion = backend::MotionSourceDx12;
           const auto expected = (estimate ? Motion::AMD_ESTIMATED : Motion::NATIVE);
-          if (!result.native_depth || !result.guides.depth_ready || result.depth.source != vk::DepthSource::NATIVE
+          if (!result.guides_submitted || result.guides.motion != motion.image || result.guides.depth != depth.image
+              || result.dlaa.guides.motion != VK_NULL_HANDLE || estimator.dlaa_context != nullptr
+              || !result.native_depth || !result.guides.depth_ready || result.depth.source != vk::DepthSource::NATIVE
               || (result.guides.motion_ready && result.motion_source != expected)
               || ((frame == 12 || frame == 30 || frame == 40 || frame == frames) && !result.guides.motion_ready)) {
             throw std::runtime_error("Vulkan scene feed returned the wrong same-frame motion or depth");
@@ -245,7 +247,7 @@ int wmain(int argc, wchar_t** argv) {
               && (result.dx12.source_generation != epoch || result.dx12.source_sequence != frame
                   || result.guides.source_epoch != epoch || result.guides.source_sequence != frame
                   || result.native_motion == estimate || result.dx12.motion == nullptr || result.dx12.depth == nullptr)) {
-            throw std::runtime_error("NR and FG must share this frame's motion and native depth");
+            throw std::runtime_error("NR, Present SR and FG must share the same current motion and native depth");
           }
         }
         if (direct_only) {
@@ -264,7 +266,7 @@ int wmain(int argc, wchar_t** argv) {
               || result.dlaa.source != backend::MotionSourceDx12::AMD_ESTIMATED
               || same_frame.source_epoch != source.source_epoch || same_frame.source_sequence != source.source_sequence
               || same_frame.depth != result.guides.depth || same_frame.motion == result.guides.motion) {
-            throw std::runtime_error("real native NR input and independent DLAA motion/depth are not same-frame distinct receipts");
+            throw std::runtime_error("explicit secondary motion must stay distinct and use the same primary depth");
           }
           dlaa_target.motion_layout = same_frame.motion_layout;
           if (same_frame.depth_ready) ++distinct_frames;

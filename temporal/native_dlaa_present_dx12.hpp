@@ -16,9 +16,6 @@
 
 namespace renodx::addons::dlss5::native_dlaa {
 
-enum class EstimatedMotionDx12 : uint8_t { NONE,
-                                           AMD,
-                                           NVOF };
 enum class FrameJitterDx12 : uint8_t { UNAVAILABLE,
                                        RESOLVED_ZERO,
                                        MEASURED,
@@ -38,13 +35,13 @@ struct PresentInputDx12 {
   const temporal_backend::OutputDx12* guides = nullptr;
   PresentShadersDx12 shaders;
   DXGI_FORMAT rtv_format = DXGI_FORMAT_UNKNOWN;
-  EstimatedMotionDx12 estimated_motion = EstimatedMotionDx12::NONE;
+  temporal_backend::MotionSourceDx12 motion_source = temporal_backend::MotionSourceDx12::UNAVAILABLE;
   FrameJitterDx12 jitter = FrameJitterDx12::UNAVAILABLE;
   uint64_t recording = 0;
   // In source pixels, only supplied for the same measured color sample.
   float jitter_x = 0.f, jitter_y = 0.f;
   float delta_ms = 0.f;
-  bool estimated_motion_has_jitter = false;
+  bool motion_includes_jitter = false;
   // Only the live output owner may transfer a preparation for this source
   // generation. While a requested preparation is pending, pass a null handle
   // through this pointer to avoid falling back to synchronous Feature Create.
@@ -159,11 +156,11 @@ class PresentDx12 {
         || guides->source_generation != source->source_generation || guides->source_sequence != source->source_sequence) {
       return {.status = {.result = Result::BUSY, .reason = "current_guides_not_ready"}};
     }
-    if (input.estimated_motion == EstimatedMotionDx12::NONE || guides->motion == source->native_motion) {
-      return {.status = {.result = Result::UNSUPPORTED, .reason = "motion_is_not_nexus_estimated"}};
+    if (input.motion_source == temporal_backend::MotionSourceDx12::UNAVAILABLE || guides->motion == source->native_motion) {
+      return {.status = {.result = Result::UNSUPPORTED, .reason = "normalized_motion_unavailable"}};
     }
     const bool measured_jitter = input.jitter == FrameJitterDx12::MEASURED;
-    if (input.jitter == FrameJitterDx12::UNAVAILABLE || (input.estimated_motion_has_jitter && !measured_jitter)
+    if (input.jitter == FrameJitterDx12::UNAVAILABLE || (input.motion_includes_jitter && !measured_jitter)
         || (measured_jitter && (!std::isfinite(input.jitter_x) || !std::isfinite(input.jitter_y)))
         || !std::isfinite(input.delta_ms) || input.delta_ms < 0.f) {
       return {.status = {.result = Result::UNSUPPORTED, .reason = "sampling_phase_unavailable"}};
@@ -192,7 +189,7 @@ class PresentDx12 {
         || (depth_desc.Format != DXGI_FORMAT_R16_FLOAT && depth_desc.Format != DXGI_FORMAT_R32_FLOAT)) {
       return {.status = {.result = Result::INVALID_INPUT, .reason = "invalid_dlaa_material"}};
     }
-    const bool use_conflict = input.estimated_motion == EstimatedMotionDx12::AMD && guides->confidence != nullptr;
+    const bool use_conflict = input.motion_source == temporal_backend::MotionSourceDx12::AMD_ESTIMATED && guides->confidence != nullptr;
     if (use_conflict) {
       const auto confidence = guides->confidence->GetDesc();
       if (!is_texture(confidence) || !runtime->Owns(guides->confidence) || confidence.Width != guides->width
@@ -250,7 +247,7 @@ class PresentDx12 {
     constants.flags = (prepare_color ? PREPARE_COLOR : 0u) | (expand_guides ? EXPAND_GUIDES : 0u)
                       | (hdr_pq ? PQ : 0u) | (IsSrgb(srv_format) ? SRGB_INPUT : 0u) | (IsSrgb(rtv_format) ? SRGB_OUTPUT : 0u)
                       | (use_conflict ? AMD_CURRENT_ONLY : 0u) | (sdr ? LDR : 0u);
-    const Shape shape{.source_width = source_width, .source_height = desc.Height, .guide_width = guides->width, .guide_height = guides->height, .width = constants.width, .height = constants.height, .x = constants.x, .y = constants.y, .source_format = desc.Format, .rtv_format = rtv_format, .space = source->color_space, .prepare_color = prepare_color, .expand_guides = expand_guides, .mv_has_jitter = input.estimated_motion_has_jitter, .jitter = input.jitter, .upscale = upscale};
+    const Shape shape{.source_width = source_width, .source_height = desc.Height, .guide_width = guides->width, .guide_height = guides->height, .width = constants.width, .height = constants.height, .x = constants.x, .y = constants.y, .source_format = desc.Format, .rtv_format = rtv_format, .space = source->color_space, .prepare_color = prepare_color, .expand_guides = expand_guides, .mv_has_jitter = input.motion_includes_jitter, .jitter = input.jitter, .upscale = upscale};
     const auto configuration = FeatureConfiguration(shape.width, shape.height, !sdr, shape.mv_has_jitter, upscale);
     const bool material_changed = runtime_ != nullptr && (runtime_ != runtime || queue_.Get() != input.queue || shape_ != shape);
     if ((material_changed || context_ == nullptr) && input.prepared_feature != nullptr) {
@@ -300,7 +297,7 @@ class PresentDx12 {
     };
     auto* commands = input.commands;
     auto& slot = *free;
-    slot = {.recording = input.recording, .generation = source->source_generation, .sequence = source->source_sequence, .estimated_motion = input.estimated_motion, .resources = {source->color, guides->motion, guides->depth, (use_conflict ? guides->confidence : nullptr), input.upscale_target}};
+    slot = {.recording = input.recording, .generation = source->source_generation, .sequence = source->source_sequence, .motion_source = input.motion_source, .resources = {source->color, guides->motion, guides->depth, (use_conflict ? guides->confidence : nullptr), input.upscale_target}};
     pending_recording_ = input.recording;
     ID3D12DescriptorHeap* heaps[]{views_.Get()};
     Transition(commands, source->color, source->color_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -329,7 +326,7 @@ class PresentDx12 {
     auto* bound_depth = (expand_guides ? depth_.Get() : guides->depth);
     const auto depth_x = (expand_guides ? 0u : shape.x);
     const auto depth_y = (expand_guides ? 0u : shape.y);
-    const auto evaluated = context_->Record({.commands = commands, .queue = input.queue, .color = (prepare_color ? color_.Get() : source->color), .motion = (expand_guides ? motion_.Get() : guides->motion), .depth = bound_depth, .output = output_.Get(), .generation = slot.generation, .sequence = slot.sequence, .recording = input.recording, .color_x = (prepare_color ? 0u : shape.x), .color_y = (prepare_color ? 0u : shape.y), .motion_x = (expand_guides ? 0u : shape.x), .motion_y = (expand_guides ? 0u : shape.y), .depth_x = depth_x, .depth_y = depth_y, .motion_scale_x = static_cast<float>(source_width), .motion_scale_y = static_cast<float>(desc.Height), .jitter_x = (measured_jitter ? input.jitter_x : 0.f), .jitter_y = (measured_jitter ? input.jitter_y : 0.f), .delta_ms = input.delta_ms, .reset = source->reset || input.estimated_motion != last_estimated_motion_});
+    const auto evaluated = context_->Record({.commands = commands, .queue = input.queue, .color = (prepare_color ? color_.Get() : source->color), .motion = (expand_guides ? motion_.Get() : guides->motion), .depth = bound_depth, .output = output_.Get(), .generation = slot.generation, .sequence = slot.sequence, .recording = input.recording, .color_x = (prepare_color ? 0u : shape.x), .color_y = (prepare_color ? 0u : shape.y), .motion_x = (expand_guides ? 0u : shape.x), .motion_y = (expand_guides ? 0u : shape.y), .depth_x = depth_x, .depth_y = depth_y, .motion_scale_x = static_cast<float>(source_width), .motion_scale_y = static_cast<float>(desc.Height), .jitter_x = (measured_jitter ? input.jitter_x : 0.f), .jitter_y = (measured_jitter ? input.jitter_y : 0.f), .delta_ms = input.delta_ms, .reset = source->reset || input.motion_source != last_motion_source_});
     slot.sdk_recorded = context_->pending == input.recording;
     const std::array prepared{color_.Get(), motion_.Get(), depth_.Get()};
     for (auto* image : prepared) Transition(commands, image, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -402,7 +399,7 @@ class PresentDx12 {
     if (slot->rgb_recorded) {
       last_generation_ = slot->generation;
       last_sequence_ = slot->sequence;
-      last_estimated_motion_ = slot->estimated_motion;
+      last_motion_source_ = slot->motion_source;
     }
     pending_recording_ = 0;
     return true;
@@ -472,7 +469,7 @@ class PresentDx12 {
   };
   struct Slot {
     uint64_t recording = 0, generation = 0, sequence = 0;
-    EstimatedMotionDx12 estimated_motion = EstimatedMotionDx12::NONE;
+    temporal_backend::MotionSourceDx12 motion_source = temporal_backend::MotionSourceDx12::UNAVAILABLE;
     std::array<Resource, 5> resources;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     uint64_t value = 0;
@@ -576,7 +573,7 @@ class PresentDx12 {
   uint32_t view_increment_ = 0, target_increment_ = 0;
   std::array<Slot, temporal_backend::RING_SIZE> slots_{};
   uint64_t pending_recording_ = 0, last_generation_ = 0, last_sequence_ = 0;
-  EstimatedMotionDx12 last_estimated_motion_ = EstimatedMotionDx12::NONE;
+  temporal_backend::MotionSourceDx12 last_motion_source_ = temporal_backend::MotionSourceDx12::UNAVAILABLE;
 };
 
 }  // namespace renodx::addons::dlss5::native_dlaa

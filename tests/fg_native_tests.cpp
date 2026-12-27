@@ -6918,6 +6918,81 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                 "the native-only companion records and submits without any estimation entry");
           wait_present_fence(adapted.fence.Get(), adapted.value);
 
+          namespace client = backend::client;
+          using Motion = backend::MotionSourceDx12;
+          using Depth = client::DepthBindingDx12;
+          struct EditProbe {
+            backend::OutputDx12 guides;
+            backend::FrameDx12 frame;
+            Motion motion;
+            Depth depth;
+            ID3D12Fence* fence;
+            uint64_t value;
+          } probe{};
+          const client::SceneEditDx12 edit{
+              .context = &probe,
+              .record = +[](void* data, ID3D12CommandQueue*, const backend::FrameDx12& frame,
+                            const backend::OutputDx12& guides, Motion origin, Depth depth) noexcept {
+                *static_cast<EditProbe*>(data) = {guides, frame, origin, depth};
+                return true;
+              },
+              .settle = +[](void* data, bool executed, ID3D12Fence* fence, uint64_t value) noexcept {
+                if (executed) {
+                  auto& probe = *static_cast<EditProbe*>(data);
+                  probe.fence = fence;
+                  probe.value = value;
+                }
+              }};
+          {
+            const auto estimated = gpu.Texture(width, height, DXGI_FORMAT_R16G16_FLOAT);
+            const auto plane = gpu.Texture(width, height, DXGI_FORMAT_R16_FLOAT);
+            static ID3D12Resource* flow = nullptr;
+            static ID3D12Resource* flat = nullptr;
+            flow = estimated.Get();
+            flat = plane.Get();
+            companion->create = +[](const backend::CreateDx12* info, void** output) noexcept {
+              *output = info->device;
+              return backend::Result::READY;
+            };
+            companion->record_shared_guides = +[](void*, const backend::FrameDx12* frame, backend::AmdFlowRefinement,
+                backend::OutputDx12* output, Motion* motion, backend::AmdFlowReceiptDx12*,
+                backend::StandaloneDepthPrefixDx12*, backend::DepthPolicy) noexcept {
+              *motion = frame->native_motion ? Motion::NATIVE : Motion::AMD_ESTIMATED;
+              *output = {.result = backend::Result::READY, .motion = frame->native_motion ? frame->native_motion : flow,
+                         .depth = frame->native_depth ? frame->native_depth : flat, .source_generation = frame->source_generation,
+                         .source_sequence = frame->source_sequence, .width = frame->visible_width, .height = frame->visible_height,
+                         .motion_ready = true, .depth_ready = true};
+              return output->result;
+            };
+            client::GuideSubmission lane;
+            client::Delivery delivery;
+            auto frame = source;
+            frame.visible_width = width;
+            frame.visible_height = height;
+            const auto bind = [&](bool use_motion, bool use_depth, bool native_only = false) {
+              ++frame.source_sequence;
+              frame.native_motion = use_motion ? motion.Get() : nullptr;
+              frame.native_depth = use_depth ? depth.Get() : nullptr;
+              probe = {};
+              Check(lane.Submit(gpu.queue.Get(), frame, {}, &delivery, nullptr, 0, nullptr, {}, nullptr,
+                        &edit, {}, nullptr, nullptr, false, false, backend::DepthPolicy::FIXED_PLANE, false, false, native_only)
+                        && probe.fence && probe.value && probe.guides.motion == (use_motion ? motion.Get() : flow)
+                        && probe.guides.depth == (use_depth ? depth.Get() : flat)
+                        && probe.motion == (use_motion ? Motion::NATIVE : Motion::AMD_ESTIMATED)
+                        && probe.depth == (use_depth ? Depth::NATIVE : Depth::FIXED_PLANE)
+                        && !lane.scene_motion_context,
+                    "the Present edit binds each available game field and never starts a second flow producer");
+              wait_present_fence(probe.fence, probe.value);
+            };
+            bind(true, true);
+            bind(true, false);
+            bind(false, true);
+            bind(false, false);
+            bind(true, true, true);
+            companion->record_shared_guides = nullptr;
+            flow = flat = nullptr;
+          }
+
           // The real native adapter only has a motion pair *after* its
           // first submission. A perpetually reset producer never reaches FG.
           namespace input = renodx::addons::dlss5::fg::input;
@@ -6971,7 +7046,8 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0, 0, width, height, true, nullptr);
             packet.depth = game::Capture(game::Role::DEPTH, depth.Get(),
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0, 0, width, height, true, nullptr);
-            packet.parameters = game::Parameters{.scale_x = 1.f, .scale_y = 1.f, .jittered = true};
+            packet.parameters = game::Parameters{.scale_x = 1.f, .scale_y = 1.f,
+                .jitter_x = .25f, .jitter_y = -.125f, .jittered = true};
             packet.prepared = true;
             source.source_sequence = sequence;
             source.visible_width = width;
@@ -6996,6 +7072,26 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                     && original.context->native_only && original.guides.motion == motion.Get()
                     && original.fence == alternate->fence && original.value == alternate->value,
                 "video NR can read an estimate without changing any original FG tag or its submission");
+          auto current = source;
+          current.native_motion = current.native_depth = nullptr;
+          current.native_jitter_known = false;
+          probe = {};
+          auto wrong = current;
+          ++wrong.source_sequence;
+          Check(!converted.standalone_submission.EditSubmitted(gpu.queue.Get(), wrong, original, edit)
+                    && !probe.fence, "a previous FG pair cannot serve another Present");
+          wrong = current;
+          wrong.color = depth.Get();
+          Check(!converted.standalone_submission.EditSubmitted(gpu.queue.Get(), wrong, original, edit)
+                    && !probe.fence, "a different source color cannot borrow a live FG pair");
+          Check(converted.standalone_submission.EditSubmitted(gpu.queue.Get(), current, original, edit)
+                    && probe.fence && probe.value > original.value && probe.guides.motion == motion.Get()
+                    && probe.guides.depth == depth.Get() && probe.motion == Motion::NATIVE && probe.depth == Depth::NATIVE
+                    && probe.frame.native_jitter_known && probe.frame.native_jitter_u == .25f / width
+                    && probe.frame.native_jitter_v == -.125f / height && original.HasNativePair(7, 5)
+                    && video_records == 2,
+                "a current FG pair keeps its motion and phase even with an independent video flow reader");
+          wait_present_fence(probe.fence, probe.value);
           native::scene_motion_comparison.store(previous_policy);
           native::temporal_guide_estimation_enabled.store(false);
           video_motion = video_color = nullptr;

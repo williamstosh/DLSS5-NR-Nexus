@@ -473,7 +473,6 @@ struct Delivery {
   std::optional<DepthPolicy> depth_policy;
   DepthBindingDx12 depth_binding = DepthBindingDx12::UNAVAILABLE;
   AmdAnalysisUse amd_analysis;
-  AmdAnalysisUse scene_edit_amd_analysis;
   std::shared_ptr<const standalone_xefg::EarlyGuides> xefg_snapshot;
   // The companion ABI labels every supplied motion texture NATIVE. Keep
   // the origin of decoded fields on the client that submitted them.
@@ -609,6 +608,7 @@ struct GuideSubmission {
     std::shared_ptr<Dx12Context> source;
     std::shared_ptr<Reader> reader;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 3> inputs;
+    std::array<float, 2> raster_jitter_uv{};
     // Retaining the texture alone would not prevent another recording from
     // writing the same private storage while this submission still reads it.
     std::shared_ptr<ID3D12Resource> scene_depth_input;
@@ -967,6 +967,35 @@ struct GuideSubmission {
     }
   }
 
+  // FG can normalize the game's tags before the application color turn.
+  // Reuse that submission without consuming the tags or producing guides again.
+  bool EditSubmitted(ID3D12CommandQueue* owner, FrameDx12 frame, const Delivery& delivery,
+                     const SceneEditDx12& edit, ReadPoint* read_point = nullptr) {
+    if (owner == nullptr || queue.Get() != owner || delivery.fence != fence || delivery.edited
+        || !delivery.HasGuides(frame.source_generation, frame.source_sequence) || !SealTail()) return false;
+    for (uint32_t index = 0; index < slots.size(); ++index) {
+      auto* slot = slots[index].get();
+      if (!slot || slot->guide_value != delivery.value || slot->source != delivery.context) continue;
+      if (!renodx::utils::directx::SameNativeObject(slot->inputs[0].Get(), frame.color)) return false;
+      frame.slot = index;
+      frame.reset |= delivery.reset;
+      if (delivery.game_motion_phase_known) {
+        frame.native_jitter_known = true;
+        frame.native_jitter_u = slot->raster_jitter_uv[0];
+        frame.native_jitter_v = slot->raster_jitter_uv[1];
+      }
+      if (!QueueSceneEdit(slot, frame, delivery.guides, delivery.motion_source, delivery.depth_binding,
+                          edit, fence->GetCompletedValue())) return true;
+      tail_slot = index;
+      slot->fence_value = slot->edit_value = ++submitted;
+      if (read_point != nullptr) *read_point = {.fence = fence, .value = submitted};
+      const bool sealed = SealTail() || (SUCCEEDED(device->GetDeviceRemovedReason()) && SealTail());
+      edit.settle(edit.context, true, sealed ? fence.Get() : nullptr, sealed ? submitted : 0);
+      return sealed;
+    }
+    return false;
+  }
+
   bool Submit(ID3D12CommandQueue* owner, FrameDx12 frame, Shader shader, Delivery* delivery,
               ID3D12Fence* input_fence = nullptr, uint64_t input_value = 0,
               const MediaTicketDx12* = nullptr, NvofOptionDx12 nvof = {},
@@ -990,12 +1019,12 @@ struct GuideSubmission {
     if (native_only) {
       // A video NR reader can normalize either current field. SDK tags
       // always require the original pair and both declared resource states.
-      const bool partial = video_nr && native_states == nullptr;
+      const bool partial = video_nr && native_states == nullptr && !edit;
       if (frame.motion_includes_jitter && (!frame.native_jitter_known
           || !std::isfinite(frame.native_jitter_u) || !std::isfinite(frame.native_jitter_v))) {
         frame.native_motion = nullptr;
       }
-      if (edit != nullptr || frame.media_body.sample != 0
+      if (frame.media_body.sample != 0
           || (partial ? !frame.native_motion && !frame.native_depth : !frame.native_motion || !frame.native_depth)) return false;
       frame.want_estimated_depth = false;
       nvof = {};
@@ -1046,20 +1075,7 @@ struct GuideSubmission {
         if (!delivery->HasGuides(source.generation, source.sequence) || delivery->fence.Get() != fence.Get()
             || delivery->context == nullptr || delivery->context->native_only != native_only) return false;
         if (edit == nullptr || delivery->depth_binding == DepthBindingDx12::UNAVAILABLE) return true;
-        for (uint32_t index = 0; index < slots.size(); ++index) {
-          auto* slot = slots[index].get();
-          if (slot == nullptr || slot->guide_value != delivery->value || slot->source != delivery->context) continue;
-          frame.slot = index;
-          if (!QueueSceneEdit(slot, frame, delivery->guides, delivery->motion_source, delivery->depth_binding,
-                              *edit, completed)) return true;
-          tail_slot = index;
-          slot->fence_value = slot->edit_value = ++submitted;
-          if (read_point != nullptr) *read_point = {.fence = fence, .value = submitted};
-          const bool sealed = SealTail() || (SUCCEEDED(device->GetDeviceRemovedReason()) && SealTail());
-          edit->settle(edit->context, true, sealed ? fence.Get() : nullptr, sealed ? submitted : 0);
-          return sealed;
-        }
-        return true;
+        return EditSubmitted(owner, frame, *delivery, *edit, read_point);
       }
       if (source.generation == claimed_source.generation && source.sequence < claimed_source.sequence) return false;
       if (source.generation == claimed_source.generation && source.sequence == claimed_source.sequence) {
@@ -1188,9 +1204,8 @@ struct GuideSubmission {
     const bool use_native_motion = frame.native_motion != nullptr
         && (!frame.motion_includes_jitter || (frame.native_jitter_known && std::isfinite(frame.native_jitter_u)
                                               && std::isfinite(frame.native_jitter_v)));
-    if (use_native_motion && (edit || video_flow || (separate_flow && !native_only && motion_source == MotionSourceDx12::NATIVE))) {
-      // DLAA and forced-flow consumers can share this estimate while a
-      // separate reader keeps game motion from the same source.
+    if (use_native_motion && (video_flow || (separate_flow && !native_only && motion_source == MotionSourceDx12::NATIVE))) {
+      // Only an explicit second flow reader needs a separate estimate.
       const auto flow_analysis = video_flow
           ? AmdAnalysisExtent(producer->width, producer->height, amd_settings, active) : analysis;
       if (scene_motion_context == nullptr || scene_motion_context->width != producer->width
@@ -1246,6 +1261,7 @@ struct GuideSubmission {
     }
     slot.source = std::move(producer);
     slot.inputs = {frame.color, frame.native_motion, frame.native_depth};
+    slot.raster_jitter_uv = {frame.native_jitter_u, frame.native_jitter_v};
     slot.scene_depth_input = frame.native_depth == confirmed_scene_depth.get() ? confirmed_scene_depth : nullptr;
     slot.input_fence = input_fence;
     ID3D12CommandList* lists[]{slot.commands.Get()};
@@ -1417,7 +1433,6 @@ struct GuideSubmission {
     delivery->depth_binding = depth_binding;
     delivery->amd_analysis = ObserveAmdAnalysis(slot.source->analysis, {.width = slot.source->width, .height = slot.source->height},
                                                 frame, motion_source, output, amd_flow);
-    delivery->scene_edit_amd_analysis = (slot.scene_motion_source != nullptr ? slot.scene_motion_amd_analysis : delivery->amd_analysis);
     delivery->fence = fence;
     delivery->value = submitted;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1460,11 +1475,7 @@ struct GuideSubmission {
     }
     if (FAILED(slot->edit_allocator->Reset()) || FAILED(slot->edit_commands->Reset(slot->edit_allocator.Get(), nullptr))) return false;
     frame.commands = slot->edit_commands.Get();
-    auto scene_guides = guides;
-    if (slot->scene_motion_source != nullptr) {
-      slot->BindSceneMotion(scene_guides, motion_source);
-    }
-    const bool recorded = edit.record(edit.context, queue.Get(), frame, scene_guides, motion_source, depth_binding);
+    const bool recorded = edit.record(edit.context, queue.Get(), frame, guides, motion_source, depth_binding);
     const auto closed = frame.commands->Close();
     if (!recorded) return false;
     if (FAILED(closed)) {

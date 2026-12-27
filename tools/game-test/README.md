@@ -436,7 +436,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 
 | 字段 | 如何判断 |
 | --- | --- |
-| `requested`、`outputs[].demand` | `NRSceneFeed` 默认开启，`NRUnifiedDLSSSR` 控制统一超分，`NRDLSSSRMode` 是模式请求（整数 0–7）。`NRHookPoint` 和 `NRPass2Stage` 到 `NRPass4Stage` 保留请求的执行位置。`nr`、`sr`、`fg` 分别声明当前输出的场景输入需求。`allow_estimation`、`prefer_estimated_motion`、`sr_requires_flow` 区分允许估算、优先使用估算运动和 SR 独立光流需求。`NRPresentGuides` 只用于旧配置往返。 |
+| `requested`、`outputs[].demand` | `NRSceneFeed` 默认开启，`NRUnifiedDLSSSR` 控制统一超分，`NRDLSSSRMode` 是模式请求（整数 0–7）。`NRHookPoint` 和 `NRPass2Stage` 到 `NRPass4Stage` 保留请求的执行位置。`nr`、`sr`、`fg` 分别声明当前输出的场景输入需求。`allow_estimation`、`prefer_estimated_motion` 分别表示允许估算和 DEV 对照优先估算运动。`sr_at_present` 表示 Present 阶段，兼容字段 `sr_requires_flow` 仅在该阶段 SR 确实需要补估运动时为真。`NRPresentGuides` 只用于旧配置往返。 |
 | `comparison` | DEV 进程内的运动来源对照。用 `Client.scene_feed('compare', source='estimated')` 请求估算，也可传 `'native'` 或 `'auto'`。核对回复 `ok` 和 `scene_feed.comparison`，再用 `read` 独立复核。该字段不写入配置，所选来源与实际交付分开核实。 |
 | `dx12.scene_depth` | 进程内的 DX12 场景深度计数，覆盖直接绘制和同一 Direct 命令列表内经一次整图复制送达的颜色。`armed` 记录武装下一帧，`closed` 记录符合条件的游戏命令列表，`registered` 是读回登记量，其中 `reused` 复用了已退役的快照资源。`forwarded` 记录队列实际提交并取得 fence 的数量。`rejected_pending` 指读取时尚未完成，`rejected_content` 指采样未证实真实场景内容。`confirmed` 已核对当帧视角、资源与内容，`delivered` 已交给共享引导。具体 NR／SR／FG 消费仍看 `outputs` 的同帧回执。 |
 | `dx12.sr.windows[].ordinary_depth` | 使用 `--sr-status` 并对照同一输出代次。普通 Present 上 `attempts` 为进入按需检查的次数，`admitted` 通过观察准入，`active` 续持观察，`armed` 为下一帧挂载，`confirmed` 确认当前快照。`owner`、`misses` 和 `pause` 是此刻状态。`last_unarmed` 保留上次未挂载的帧、视图数、提示选择与钩子状态，空值表示缺少同帧证据。`status` 对应 `CaptureStatus`（0 无帧，1 无深度绘制，2 歧义，3 不完整，4 抖动未知，5 待验证，6 就绪）。 |

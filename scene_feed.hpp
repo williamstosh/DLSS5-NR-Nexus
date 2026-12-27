@@ -125,20 +125,19 @@ struct Mapping {
   }
 };
 
-// A color-only generator never contributes a guide request. A Present SR
-// consumer may need its own flow even when another reader can use game MV.
+// A color-only generator contributes no guide request. An in-engine SR
+// call cannot consume motion estimated later at Present.
 struct Demand {
   bool nr = false;
   bool sr = false;
   bool fg = false;
   bool allow_estimation = false;
   bool prefer_estimated_motion = false;
-  bool sr_requires_flow = false;
+  bool sr_at_present = false;
 
   bool Any() const { return nr || sr || fg; }
-  bool AcceptsSceneMotion() const { return nr || fg || (sr && !sr_requires_flow); }
   bool WantsGameMotion() const {
-    return AcceptsSceneMotion() && !(allow_estimation && prefer_estimated_motion);
+    return Any() && !(allow_estimation && prefer_estimated_motion);
   }
 };
 
@@ -179,17 +178,15 @@ inline Plan Resolve(const Frame& frame, Demand demand, Evidence evidence) {
   const bool motion = evidence.motion && Native(evidence.motion_source);
   const bool depth = evidence.depth && Native(evidence.depth_source);
   const bool guided = demand.Any();
-  // A flow-only upscaler can share a base with consumers using game MV.
-  // An explicit source override applies to all consumers accepting either.
-  plan.forced_flow = demand.AcceptsSceneMotion() && demand.allow_estimation && demand.prefer_estimated_motion;
+  plan.forced_flow = guided && demand.allow_estimation && demand.prefer_estimated_motion;
   plan.native_motion = motion && demand.WantsGameMotion();
   plan.reconstructed_motion = evidence.motion && evidence.motion_source == Source::RECONSTRUCTED
       && demand.WantsGameMotion() && !frame.discontinuity;
   plan.native_depth = depth && guided;
   // An in-engine SR call has already read its inputs by Present. A missing
   // motion proof for later readers cannot trigger flow for that call.
-  plan.estimate_motion = demand.allow_estimation && ((demand.sr && demand.sr_requires_flow)
-      || ((demand.nr || demand.fg) && !plan.native_motion && !plan.reconstructed_motion));
+  plan.estimate_motion = demand.allow_estimation && (demand.nr || demand.fg || (demand.sr && demand.sr_at_present))
+      && !plan.native_motion && !plan.reconstructed_motion;
   plan.nr_usable = demand.nr;
   plan.reliable_pair = motion && depth && evidence.jitter && evidence.exact_view && !frame.discontinuity;
   if (plan.reliable_pair) {
@@ -243,12 +240,12 @@ struct Snapshot {
   // counters but don't revive an earlier admission after a toggle or a
   // change between an in-game pass and the final output.
   void UpdateReaders(const Demand& next, uint64_t sequence) {
-    const std::array active{next.nr, next.sr, next.fg, next.Any(), next.sr && !next.sr_requires_flow};
+    const std::array active{next.nr, next.sr, next.fg, next.Any(), next.sr && !next.sr_at_present};
     for (size_t index = 0; index < active.size(); ++index) {
       if (!active[index]) {
         active_since[index] = 0;
       } else if (!active_since[index] || (index == static_cast<size_t>(Consumer::SR)
-                 && next.sr_requires_flow != plan.demand.sr_requires_flow)) {
+                 && next.sr_at_present != plan.demand.sr_at_present)) {
         active_since[index] = sequence;
       }
     }
@@ -362,7 +359,7 @@ inline void Record(const OutputIdentity& output, uint64_t epoch, uint64_t sequen
       const auto& base = slot.bases[sequence % slot.bases.size()];
       // A Present edit operates at the final input size. In-game sizes
       // belong to the confirmed writer, which may finish several frames late.
-      if (slot.plan.demand.sr_requires_flow && !size.Valid()) {
+      if (slot.plan.demand.sr_at_present && !size.Valid()) {
         size = {base.width, base.height, base.width, base.height};
       }
       slot.sr_size = size;

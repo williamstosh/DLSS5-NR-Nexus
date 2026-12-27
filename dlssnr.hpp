@@ -2840,7 +2840,7 @@ inline bool PresentSrRequested() noexcept {
 inline bool EffectiveNativeDlaaEnabled() {
   // Candidate only. The output owner excludes an existing temporal pass
   // for this base before recording a same-size Present evaluation.
-  return PresentSrRequested() && sr::AllowPresentDlaa() && TemporalGuideEstimationEnabled();
+  return PresentSrRequested() && sr::AllowPresentDlaa();
 }
 inline std::atomic_uint32_t independent_dxgi_backend{defaults::kIndependentDxgiBackend};
 inline std::atomic_uint32_t carrier_queue_limit{1};
@@ -39313,7 +39313,7 @@ inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_
   const bool upstream = observed || (current && stream->present_sr == PresentSrChoice::GAME_SR);
   const bool same_output = stream && scene_feed::Enabled() && stream->scene_generation == scene_feed::Generation()
       && scene.frame.output == stream->application_output && scene.epoch == stream->application_output.generation;
-  if (same_output && !scene.plan.demand.sr_requires_flow) {
+  if (same_output && !scene.plan.demand.sr_at_present) {
     // A delayed conditional writer is still reportable, unless the current
     // frame has its own upstream activity. Keep current writeback authoritative.
     const auto visible = [&](Consumer reader) {
@@ -39355,7 +39355,7 @@ inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_
     }
     if (!upstream && stream->present_sr == PresentSrChoice::DLAA && stream->dlaa.accepted
         && recent(stream->dlaa.accepted_ns) && (!last || stream->dlaa.accepted_ns >= last->observation.returned_ns)) {
-      return {"Present DLAA", nullptr, recent_sr && scene.plan.demand.sr_requires_flow ? scene.sr_size : scene_feed::SrSize{}};
+      return {"Present DLAA", nullptr, recent_sr && scene.plan.demand.sr_at_present ? scene.sr_size : scene_feed::SrSize{}};
     }
     // A generated presentation need not have a new source evaluation. Keep
     // the last linked base frame visible without making it the current owner.

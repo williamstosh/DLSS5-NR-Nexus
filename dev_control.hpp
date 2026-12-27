@@ -1146,7 +1146,7 @@ inline Json SceneCapture(const Json& request) {
       if (slot.sr_size.Valid() && slot.Recent(scene_feed::Consumer::SR, now)
           && !(slot.LatestGameTaa() && slot.Recent(scene_feed::Consumer::GAME_TAA, now))) {
         auto& sr_read = consumers["sr"];
-        sr_read["stage"] = plan.demand.sr_requires_flow ? "present" : "pre_postprocess";
+        sr_read["stage"] = plan.demand.sr_at_present ? "present" : "pre_postprocess";
         sr_read["render"] = {slot.sr_size.render_width, slot.sr_size.render_height};
         sr_read["output"] = {slot.sr_size.output_width, slot.sr_size.output_height};
       }
@@ -1164,7 +1164,8 @@ inline Json SceneCapture(const Json& request) {
           {"demand", {{"nr", plan.demand.nr}, {"sr", plan.demand.sr}, {"fg", plan.demand.fg},
                       {"allow_estimation", plan.demand.allow_estimation},
                       {"prefer_estimated_motion", plan.demand.prefer_estimated_motion},
-                      {"sr_requires_flow", plan.demand.sr_requires_flow}}},
+                      {"sr_at_present", plan.demand.sr_at_present},
+                      {"sr_requires_flow", plan.demand.sr && plan.demand.sr_at_present && plan.estimate_motion}}},
           {"consumers", std::move(consumers)}});
     }
     accepted = true;

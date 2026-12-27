@@ -166,7 +166,7 @@ class PresentSr {
         .shaders = {.prepare = {__temporal_native_dlaa_prepare.data(), __temporal_native_dlaa_prepare.size()},
                     .vertex = {__temporal_native_dlaa_vertex.data(), __temporal_native_dlaa_vertex.size()},
                     .pixel = {__temporal_native_dlaa_pixel.data(), __temporal_native_dlaa_pixel.size()}},
-        .estimated_motion = nvof ? native_dlaa::EstimatedMotionDx12::NVOF : native_dlaa::EstimatedMotionDx12::AMD,
+        .motion_source = delivery->motion_source,
         .jitter = native_dlaa::FrameJitterDx12::EXPERIMENTAL_ZERO,
         .recording = ++serial_, .delta_ms = interval_ms,
         .prepared_feature = prepared ? prepared : &missing, .prepared_source_generation = source.source_generation,

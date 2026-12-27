@@ -355,10 +355,19 @@ int main() {
     plan = feed::Resolve(first, {.nr = true, .sr = true, .allow_estimation = true},
                          {.depth = true, .depth_source = Source::DISCOVERED});
     check(plan.native_depth && plan.estimate_motion, "Present NR can still request missing motion independently");
-    plan = feed::Resolve(first, {.sr = true, .allow_estimation = true, .sr_requires_flow = true}, complete);
-    check(!plan.native_motion && plan.native_depth && plan.estimate_motion, "SR-only flow still uses native D");
-    plan = feed::Resolve(first, {.sr = true, .fg = true, .allow_estimation = true, .sr_requires_flow = true}, complete);
-    check(plan.native_motion && plan.estimate_motion, "SR flow does not displace FG native motion");
+    plan = feed::Resolve(first, {.sr = true, .allow_estimation = true, .sr_at_present = true}, complete);
+    check(plan.native_motion && plan.native_depth && !plan.estimate_motion, "Present SR uses the available game pair");
+    plan = feed::Resolve(first, {.sr = true, .sr_at_present = true}, complete);
+    check(plan.native_motion && plan.native_depth && !plan.estimate_motion, "SDK inputs do not require an estimator");
+    plan = feed::Resolve(first, {.sr = true, .allow_estimation = true, .sr_at_present = true},
+                         {.depth = true, .depth_source = Source::DISCOVERED});
+    check(!plan.native_motion && plan.native_depth && plan.estimate_motion, "Present SR estimates only missing M");
+    plan = feed::Resolve(first, {.sr = true, .allow_estimation = true, .prefer_estimated_motion = true, .sr_at_present = true},
+                         complete);
+    check(!plan.native_motion && plan.native_depth && plan.estimate_motion && plan.forced_flow,
+          "an explicit DEV comparison keeps real D");
+    plan = feed::Resolve(first, {.sr = true, .fg = true, .allow_estimation = true, .sr_at_present = true}, complete);
+    check(plan.native_motion && !plan.estimate_motion, "Present SR and FG share native motion");
     auto untrusted = complete;
     untrusted.exact_view = false;
     check(!feed::Resolve(first, guided, untrusted).reliable_pair, "a compatible intermediate is not an FG recommendation");
@@ -467,7 +476,7 @@ int main() {
     read = feed::Read(first.output);
     check(read.sr_size.Valid() && !read.sr_size.NativeSize() && read.sr_size.render_width == 1280,
           "an in-game writer provides its own measured input and output");
-    guided.sr_requires_flow = true;
+    guided.sr_at_present = true;
     read = observe_next(guided);
     check(!read.Recent(feed::Consumer::SR, read.observed_ns), "Present cannot claim an earlier in-game SR delivery");
     feed::Record(first.output, 1, 17, feed::Consumer::SR, Source::NVOF, Source::PLANE);
@@ -535,9 +544,9 @@ int main() {
     auto plan = feed::Resolve(second, {.nr = true, .sr = true, .fg = true, .allow_estimation = true}, depth);
     check(plan.estimate_motion && plan.native_depth && plan.nr_usable,
           "one estimate and discovered depth serve concurrent readers");
-    plan = feed::Resolve(second, {.nr = true, .sr = true, .allow_estimation = true, .sr_requires_flow = true},
+    plan = feed::Resolve(second, {.nr = true, .sr = true, .allow_estimation = true, .sr_at_present = true},
                          {.motion = true, .depth = true});
-    check(plan.estimate_motion && plan.native_depth && plan.native_motion, "flow-only SR retains NR's game motion");
+    check(!plan.estimate_motion && plan.native_depth && plan.native_motion, "Present SR and NR share game motion");
     plan = feed::Resolve(second, {.nr = true, .allow_estimation = true}, depth);
     check(plan.estimate_motion && plan.nr_usable, "turning FG off retains NR estimator demand");
     estimate.frame = first;
