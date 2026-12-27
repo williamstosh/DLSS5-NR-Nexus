@@ -1343,7 +1343,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "the Quality guide shows the unmodified Balanced profile on a fresh synthetic game");
     }
     if (scenario.action != "doc-default" && scenario.action != "r7-common"
-        && !edit_reuse_snapshot && !synthetic_window && !updates_snapshot && !carrier_snapshot && !fg_runtime) {
+        && !hdr_snapshot && !edit_reuse_snapshot && !synthetic_window && !updates_snapshot && !carrier_snapshot && !fg_runtime) {
       // The manager inherits the page's fold scope; keep its custom tools folded until explicitly clicked.
       click(find(collapsed ? "collapse_all" : "expand_all"));
     }
@@ -1541,14 +1541,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         // This technical disclosure intentionally does not follow parameter folds.
         if (item.label == "##Recorded working sizes") continue;
         ++fold_count;
-        if (scenario.action != "doc-default" && scenario.action != "r7-common" && !edit_reuse_snapshot) {
+        if (scenario.action != "doc-default" && scenario.action != "r7-common" && !hdr_snapshot && !edit_reuse_snapshot) {
           check(((item.status & ImGuiItemStatusFlags_Opened) != 0) == !collapsed,
                 "snapshot tree/header disagrees with real expand/collapse command");
         }
       }
       const int scope = scenario.page * 8 + (scenario.page == 0 ? static_cast<int>(runtime::hook_point.load())
                                            : scenario.page == 1 ? runtime::ui_selected_pass : 0);
-      if (scenario.action != "doc-default" && scenario.action != "r7-common" && !edit_reuse_snapshot) {
+      if (scenario.action != "doc-default" && scenario.action != "r7-common" && !hdr_snapshot && !edit_reuse_snapshot) {
         check(ui::fold_scopes[scope].target == !collapsed, "snapshot fold scope target mismatch");
       }
       std::printf("snapshot %s height=%.0f fold_nodes=%u\n", scenario.id.c_str(), panel_height, fold_count);
@@ -4646,9 +4646,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         interaction = "real motion switch and slider edits; motion enabled for capture";
       }
       if (scenario.action == "r7-common") interaction = "production default folds; always-open common quality controls";
-      if (hans_advanced) {
-        check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::GENERAL),
-              "HAnS snapshot remains on the Advanced page");
+      if (hdr_snapshot || scene_general) {
+        check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::GENERAL)
+                  && std::ranges::none_of(items, [](const auto& entry) {
+                    return entry.second.label.ends_with("###chain_pass");
+                  }), "General shows the requested control group without an NR Pass editor");
       } else if (scenario.page == 0) {
         for (const char* group : {"Core quality", "Processing & compatibility", "Appearance & result"}) {
           check(std::ranges::any_of(rendered_text, [&](const auto& text) { return text.text == ui::Tr(group); }),
