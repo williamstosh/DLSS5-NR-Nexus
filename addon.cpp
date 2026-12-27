@@ -209,10 +209,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshad
   reshade::unregister_event<reshade::addon_event::init_pipeline>(nr::scene_feed::dx11::OnInitPipeline);
   nr::scene_feed::dx11::UninstallConstantEvents();
   reshade::unregister_event<reshade::addon_event::dispatch>(nr::scene_feed::dx11::OnDispatch);
-#if defined(NR_NEXUS_DEV_CONTROL)
-  reshade::unregister_event<reshade::addon_event::draw>(nr::scene_feed::dx11::OnDraw);
-  reshade::unregister_event<reshade::addon_event::draw_indexed>(nr::scene_feed::dx11::OnDrawIndexed);
-#endif
+  nr::scene_feed::dx11::UninstallGraphEvents();
   if (!terminating) {
     nr::scene_feed::dx11::SetObserver(nullptr);
     nr::scene_feed::dx11::Reset();

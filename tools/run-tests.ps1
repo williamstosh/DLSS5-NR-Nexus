@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('all','scene-upstream','scene-engine','scene-feed-dx11','scene-ue4-dx11','scene-taa-dx11','scene-receipts-dx11','cross-api-bridge','cross-api-color','cross-api-sr','cross-api-depth','cross-api-source-tuning','cross-api-fullscreen','cross-api-borderless','cross-api-vk-fullscreen','cross-api-wgl-fullscreen','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','driver-limiter-policy','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')]
+    [ValidateSet('all','scene-upstream','scene-engine','scene-graph-dx11','scene-feed-dx11','scene-ue4-dx11','scene-taa-dx11','scene-receipts-dx11','cross-api-bridge','cross-api-color','cross-api-sr','cross-api-depth','cross-api-source-tuning','cross-api-fullscreen','cross-api-borderless','cross-api-vk-fullscreen','cross-api-wgl-fullscreen','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','driver-limiter-policy','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -59,6 +59,7 @@ $ShaderIncludeDirectory = [IO.Path]::GetFullPath($ShaderIncludeDirectory)
 $sources = [ordered]@{
     'scene-upstream'='run-scene-feed-upstream-tests'
     'scene-engine'='scene_engine_tests'
+    'scene-graph-dx11'='scene_graph_dx11_tests'
     'scene-feed-dx11'='scene_feed_dx11_tests'
     'scene-ue4-dx11'='scene_ue4_dx11_tests'
     'scene-taa-dx11'='scene_taa_dx11_tests'

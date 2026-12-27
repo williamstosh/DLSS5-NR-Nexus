@@ -46877,10 +46877,7 @@ inline void RegisterReShadeCallbacks() {
   scene_feed::dx11::InstallConstantEvents();
   scene_feed::dx11::SetObserver(sr::scene_dx11::OnPass, sr::scene_dx11::SHADER_CRC32, sr::scene_dx11::TAAU_SHADER_CRC32, true);
   reshade::register_event<reshade::addon_event::dispatch>(scene_feed::dx11::OnDispatch);
-#if defined(NR_NEXUS_DEV_CONTROL)
-  reshade::register_event<reshade::addon_event::draw>(scene_feed::dx11::OnDraw);
-  reshade::register_event<reshade::addon_event::draw_indexed>(scene_feed::dx11::OnDrawIndexed);
-#endif
+  scene_feed::dx11::InstallGraphEvents();
   reshade::register_event<reshade::addon_event::init_resource_view>(internal::RememberMediaColorView);
   reshade::register_event<reshade::addon_event::destroy_resource>(
       +[](reshade::api::device* device, reshade::api::resource resource) {

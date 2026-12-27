@@ -1,0 +1,259 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#include <d3d11sdklayers.h>
+#include <d3dcompiler.h>
+
+#include <iostream>
+#include <stdexcept>
+#include <vector>
+
+#include "../temporal/scene_feed_dx11.hpp"
+
+namespace {
+using namespace renodx::addons::dlss5::scene_feed::dx11;
+using Operation = discovery::graph::Kind;
+
+void Check(bool ok, const char* reason) {
+  if (!ok) throw std::runtime_error(reason);
+}
+
+constexpr UINT WIDTH = 320, HEIGHT = 192;
+
+Surface Color(uint64_t id) {
+  return {.id = id, .width = WIDTH, .height = HEIGHT, .format = DXGI_FORMAT_R16G16B16A16_FLOAT, .kind = Kind::COLOR};
+}
+
+enum class Fault { NONE, AMBIGUOUS_MOTION, MISSING_OUTPUT, CLIPPED, OUTSIDE_VIEWPORT, UNSIZED_GROUP, CHANGED_SHADER };
+
+void Replay(bool compute, bool scaled, Fault fault = Fault::NONE) {
+  const UINT width = scaled ? WIDTH / 2 : WIDTH;
+  const UINT height = scaled ? HEIGHT / 2 : HEIGHT;
+  discovery::Geometry geometry;
+  geometry.colors[0] = Color(1);
+  geometry.colors[0].width = width;
+  geometry.colors[0].height = height;
+  geometry.colors[1] = {.id = 2, .width = width, .height = height, .format = DXGI_FORMAT_R16G16_FLOAT, .kind = Kind::MOTION};
+  geometry.depth = {.id = 3, .width = width, .height = height, .format = DXGI_FORMAT_D32_FLOAT, .depth_stencil = true};
+  geometry.viewport = {.Width = float(width), .Height = float(height), .MaxDepth = 1};
+  discovery::Tracker tracker;
+  const float normal = 1, reversed = 0;
+  for (UINT n = 1; n <= 9; ++n) {
+    Frame frame{n, 23, WIDTH, HEIGHT};
+    tracker.Begin(frame);
+    if (n != 7) tracker.Transfer(3, 0, Operation::Clear, n == 5 ? &normal : &reversed);
+    if (n == 6) tracker.Transfer(3, 0, Operation::Clear, &normal);
+    if (n == 4 && fault == Fault::AMBIGUOUS_MOTION) {
+      geometry.colors[2] = geometry.colors[1];
+      geometry.colors[2].id = 4;
+    }
+    if (n == 4 && fault == Fault::OUTSIDE_VIEWPORT) geometry.viewport.TopLeftX = 7;
+    tracker.Draw(geometry, 18);
+    Pass pass{.frame = frame, .index = 1, .compute = compute,
+              .shader = {.crc32 = 12345, .size = 1024, .threads = {8, 8, 1}, .textures = 15,
+                         .reflected = true, .generation = 10},
+              .input_count = 4, .output_count = 1, .colors = 2, .depths = 1, .motions = 1};
+    if (compute) pass.groups = {WIDTH / 8, HEIGHT / 8, 1};
+    pass.inputs[0] = geometry.colors[0];
+    pass.inputs[1] = geometry.depth;
+    pass.inputs[1].format = DXGI_FORMAT_R32_FLOAT;
+    pass.inputs[1].kind = Kind::DEPTH;
+    pass.inputs[2] = geometry.colors[1];
+    pass.inputs[3] = Color(10 + (n + 1) % 2);
+    pass.outputs[0] = Color(10 + n % 2);
+    if (n == 4) {
+      if (fault == Fault::AMBIGUOUS_MOTION) pass.inputs[pass.input_count++] = geometry.colors[2];
+      if (fault == Fault::CLIPPED) pass.other_views = true;
+      if (fault == Fault::UNSIZED_GROUP) pass.groups[0] = 8;
+      if (fault == Fault::CHANGED_SHADER) ++pass.shader.generation;
+    }
+    if (n == 8) tracker.Transfer(pass.inputs[3].id, 0, Operation::Clear);
+    if (n == 9) tracker.scene.trace.Invalidate("unobserved_commands");
+    tracker.Record(&pass);
+    const auto& role = pass.graph;
+    if (n == 4 && fault != Fault::NONE) {
+      Check(!role.accepted, "ambiguous, incomplete or changed graph reached consumer");
+      return;
+    }
+    Check(role.accepted == (n >= 4 && n <= 7), "requires a stable uninterrupted displayed history");
+    if (role.accepted) {
+      Check(role.temporal && role.layout && role.color == 0 && role.depth == 1 && role.motion == 2
+            && role.history == 3 && role.output == 0, "graph selected incorrect resources");
+      Check(role.width == width && role.height == height && role.depth_draws == 18 && role.motion_draws == 18,
+            "wrong active area or usage");
+      if (n <= 5) Check(role.reversed == (n == 4), "clear direction");
+      else Check(!role.reversed.has_value(), "unknown or conflicting depth direction");
+    }
+    tracker.Transfer(20, pass.outputs[0].id, Operation::Copy);
+    tracker.Finish(n == 3 && fault == Fault::MISSING_OUTPUT ? 21 : 20);
+  }
+}
+
+uint32_t callbacks = 0;
+bool observed = false;
+bool Observe(ID3D11DeviceContext*, const Pass& pass, const Resources& resources) noexcept {
+  ++callbacks;
+  observed = pass.compute && pass.shader.taa_srvs == 5 && pass.shader.generation && pass.graph.accepted
+             && pass.graph.reversed == true && pass.graph.color == 0 && pass.graph.depth == 1
+             && pass.graph.motion == 2 && pass.graph.history == 3 && pass.graph.output == 0
+             && resources.inputs[0] && resources.inputs[1] && resources.inputs[2]
+             && resources.inputs[3] && resources.outputs[0];
+  return false;
+}
+
+void Warp() {
+  ComPtr<ID3D11Device> device;
+  ComPtr<ID3D11DeviceContext> context;
+  Check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_DEBUG,
+                                   nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)), "WARP");
+  ComPtr<ID3D11InfoQueue> info;
+  Check(SUCCEEDED(device.As(&info)), "debug info");
+  constexpr char source[] = R"(
+Texture2D<float4> scene : register(t0);
+Texture2D<float> depth : register(t1);
+Texture2D<float2> motion : register(t2);
+Texture2D<float4> history : register(t3);
+Texture2D<float4> exposure : register(t4);
+RWTexture2D<float4> target : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 p : SV_DispatchThreadID) {
+  target[p.xy] = scene[p.xy] + depth[p.xy] + motion[p.xy].xyxy + history[p.xy] + exposure[uint2(0,0)];
+}
+)";
+  ComPtr<ID3DBlob> code;
+  Check(SUCCEEDED(D3DCompile(source, sizeof(source), nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, nullptr)),
+        "compile");
+  ComPtr<ID3D11ComputeShader> shader;
+  Check(SUCCEEDED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader)), "shader");
+  internal::TagShader(shader.Get(), code->GetBufferPointer(), code->GetBufferSize(), true);
+  ComPtr<ID3D11Texture2D> images[6];
+  ComPtr<ID3D11ShaderResourceView> views[6];
+  ComPtr<ID3D11UnorderedAccessView> outputs[2];
+  ComPtr<ID3D11RenderTargetView> targets[2];
+  ComPtr<ID3D11DepthStencilView> depth;
+  for (UINT i = 0; i < 6; ++i) {
+    const auto format = i == 1 ? DXGI_FORMAT_R32_TYPELESS : i == 2 ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const UINT flags = i == 1 ? D3D11_BIND_DEPTH_STENCIL : i < 3 ? D3D11_BIND_RENDER_TARGET : D3D11_BIND_UNORDERED_ACCESS;
+    D3D11_TEXTURE2D_DESC desc{.Width = i == 5 ? 1u : WIDTH, .Height = i == 5 ? 1u : HEIGHT, .MipLevels = 1,
+                              .ArraySize = 1, .Format = format, .SampleDesc = {.Count = 1},
+                              .BindFlags = D3D11_BIND_SHADER_RESOURCE | flags};
+    Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &images[i])), "texture");
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv{.Format = i == 1 ? DXGI_FORMAT_R32_FLOAT : format,
+                                        .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = {0, 1}};
+    Check(SUCCEEDED(device->CreateShaderResourceView(images[i].Get(), &srv, &views[i])), "SRV");
+    if (i == 1) {
+      D3D11_DEPTH_STENCIL_VIEW_DESC dsv{.Format = DXGI_FORMAT_D32_FLOAT, .ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D};
+      Check(SUCCEEDED(device->CreateDepthStencilView(images[i].Get(), &dsv, &depth)), "DSV");
+    } else if (i < 3) {
+      Check(SUCCEEDED(device->CreateRenderTargetView(images[i].Get(), nullptr, &targets[i / 2])), "RTV");
+    } else if (i < 5) {
+      Check(SUCCEEDED(device->CreateUnorderedAccessView(images[i].Get(), nullptr, &outputs[i - 3])), "UAV");
+    }
+  }
+  const uint32_t sentinel = 0xa51de173;
+  Check(SUCCEEDED(views[5]->SetPrivateData(discovery::ViewReader::KEY, sizeof(sentinel), &sentinel)), "sentinel");
+  const auto crc = renodx::utils::hash::ComputeCRC32(static_cast<const uint8_t*>(code->GetBufferPointer()), code->GetBufferSize());
+  const float clear = 0;
+  auto& graph = discovery::window;
+  const auto run_pass = [&](UINT n) {
+    context->ClearState();
+    const auto target_queries = graph.target_queries;
+    const auto viewport_queries = graph.viewport_queries;
+    ID3D11RenderTargetView* colors[] = {targets[0].Get(), targets[1].Get()};
+    context->OMSetRenderTargets(2, colors, depth.Get());
+    context->ClearDepthStencilView(depth.Get(), D3D11_CLEAR_DEPTH, clear, 0);
+    discovery::Transfer(context.Get(), images[1].Get(), nullptr, Operation::Clear, &clear);
+    const D3D11_VIEWPORT viewport{.Width = WIDTH, .Height = HEIGHT, .MaxDepth = 1};
+    context->RSSetViewports(1, &viewport);
+    // Simulate the two ReShade invalidations separately. Each previously
+    // forced both native getters even though only one state changed.
+    for (UINT i = 0; i < 18; ++i) {
+      if (i == 6) {
+        context->OMSetRenderTargets(2, colors, depth.Get());
+        graph.dirty.fetch_or(discovery::Window::TARGETS);
+      }
+      if (i == 12) {
+        context->RSSetViewports(1, &viewport);
+        graph.dirty.fetch_or(discovery::Window::VIEWPORT);
+      }
+      discovery::GeometryDraw(context.Get());
+    }
+    Check(graph.target_queries - target_queries == 2 && graph.viewport_queries - viewport_queries == 2,
+          "redundant geometry state queries");
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+    context->CSSetShader(shader.Get(), nullptr, 0);
+    ID3D11ShaderResourceView* inputs[] = {views[0].Get(), views[1].Get(), views[2].Get(), views[3 + (n + 1) % 2].Get(),
+                                         views[5].Get()};
+    context->CSSetShaderResources(0, 5, inputs);
+    context->CSSetUnorderedAccessViews(0, 1, outputs[n % 2].GetAddressOf(), nullptr);
+    Check(!internal::Observe(context.Get(), true, {WIDTH / 8, HEIGHT / 8, 1}), "passive graph suppressed a dispatch");
+    context->Dispatch(WIDTH / 8, HEIGHT / 8, 1);
+  };
+  SetObserver(&Observe, 0x12345678, 0x87654321, true);
+  OnPresent(context.Get(), 0, WIDTH, HEIGHT, true, 7, images[3].Get(), true);
+  for (UINT n = 1; n <= 69; ++n) {
+    const auto before = graph.reader.hits;
+    run_pass(n);
+    Check(callbacks == (n <= 3 ? 0 : n - 3) && (n <= 3 || observed), "WARP bindings or history");
+    if (n <= 4 || n == 68) Check(graph.reader.hits == before, "learning and periodic full verification");
+    if (n == 7 || n == 69) Check(graph.reader.hits - before == 11, "warm view metadata or alternate histories not reused");
+    OnPresent(context.Get(), n, WIDTH, HEIGHT, true, 7, images[3 + n % 2].Get(), true);
+  }
+  UINT saved = 0, bytes = sizeof(saved);
+  Check(SUCCEEDED(views[5]->GetPrivateData(discovery::ViewReader::KEY, &bytes, &saved)) && saved == sentinel,
+        "overwrote existing private data");
+  OnPresent(context.Get(), 70, WIDTH, HEIGHT, true, 7, images[3].Get(), false);
+  Check(!graph.tracker && !graph.reader.reuse && !internal::active_draws, "consumer disabled discovery");
+
+  // A matching CRC still reaches the direct consumer immediately. If its view
+  // data cannot be decoded, the graph must keep learning in parallel.
+  callbacks = 0;
+  SetObserver(&Observe, crc, 0, true);
+  OnPresent(context.Get(), 0, WIDTH, HEIGHT, true, 7, images[3].Get(), true);
+  for (UINT n = 1; n <= 5; ++n) {
+    run_pass(n);
+    Check(callbacks == n && observed == (n >= 4), "a rejected direct shader suppressed graph acquisition");
+    OnPresent(context.Get(), n, WIDTH, HEIGHT, true, 7, images[3 + n % 2].Get(), true);
+  }
+  OnPresent(context.Get(), 6, WIDTH, HEIGHT, true, 8, images[3].Get(), true);
+  Check(graph.tracker && !graph.tracker->scene.Layout() && !graph.reader.reuse, "epoch retained previous layout");
+  for (UINT n = 7; n <= 14; ++n) OnPresent(context.Get(), n, WIDTH, HEIGHT, true, 8, images[3].Get(), true);
+  Check(!internal::active_draws && !discovery::window.active && !discovery::window.tracker, "unbounded acquisition");
+  for (UINT n = 15; n <= 70; ++n) OnPresent(context.Get(), n, WIDTH, HEIGHT, true, 8, images[3].Get(), true);
+  Check(internal::active_draws && discovery::window.active == context.Get(), "no retry after cooldown");
+  OnPresent(context.Get(), 71, WIDTH, HEIGHT, false, 8, images[3].Get(), true);
+  Check(!internal::active_draws && !discovery::window.active && !internal::active_context, "disabled observer remained active");
+  SetObserver(nullptr);
+  Reset();
+  for (uint64_t i = 0; i < info->GetNumStoredMessages(); ++i) {
+    SIZE_T size = 0;
+    info->GetMessage(i, nullptr, &size);
+    std::vector<std::byte> storage(size);
+    auto* message = reinterpret_cast<D3D11_MESSAGE*>(storage.data());
+    Check(SUCCEEDED(info->GetMessage(i, message, &size)), "debug message");
+    Check(message->Severity > D3D11_MESSAGE_SEVERITY_WARNING, message->pDescription);
+  }
+}
+}  // namespace
+
+int main() {
+  try {
+    for (bool compute : {true, false}) {
+      Replay(compute, false);
+      Replay(compute, true);
+    }
+    for (auto fault : {Fault::AMBIGUOUS_MOTION, Fault::MISSING_OUTPUT, Fault::CLIPPED, Fault::OUTSIDE_VIEWPORT,
+                       Fault::UNSIZED_GROUP, Fault::CHANGED_SHADER}) {
+      Replay(true, true, fault);
+    }
+    Warp();
+    std::cout << "PASS DX11 scene graph compute and pixel selection\n";
+#if defined(NR_NEXUS_DEV_CONTROL)
+    std::cout << "PASS scene-graph-dx11 dev=1\n";
+#else
+    std::cout << "PASS scene-graph-dx11 dev=0\n";
+#endif
+    return 0;
+  } catch (const std::exception& error) {
+    std::cerr << "FAIL " << error.what() << '\n';
+    return 1;
+  }
+}

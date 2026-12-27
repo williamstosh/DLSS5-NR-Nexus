@@ -1,6 +1,7 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -23,10 +24,11 @@ struct ConstantRange {
   uint32_t bytes = 0;
   uint32_t offset = 0;
   uint32_t size = 0;
+  bool compute = true;
   bool operator==(const ConstantRange&) const = default;
 };
 
-// Learn the actual allocation sizes and bound offsets from CSGetConstantBuffers1.
+// Learn the stage, allocation sizes and bound offsets from the live pass.
 // Cache only matching writes, and never hold a pointer into an application map.
 // Eviction loses evidence, so a miss always leaves the application's pass intact.
 template <size_t Bytes>
@@ -48,11 +50,12 @@ struct ConstantSlot {
 
   void Observe(uint64_t resource, uint64_t bytes, uint64_t offset, uint64_t length, const void* data) {
     Invalidate(resource);
-    if (data == nullptr || bytes != range.bytes || offset > range.offset || length > bytes - offset
-        || range.offset - offset + Bytes > length) return;
+    const auto required = std::min<size_t>(Bytes, range.size);
+    if (data == nullptr || !required || bytes != range.bytes || offset > range.offset || offset > bytes
+        || length > bytes - offset || range.offset - offset + required > length) return;
     auto& value = writes[next];
     value.resource = resource;
-    std::memcpy(value.data.data(), static_cast<const std::byte*>(data) + (range.offset - offset), Bytes);
+    std::memcpy(value.data.data(), static_cast<const std::byte*>(data) + (range.offset - offset), required);
     next = (next + 1) % static_cast<uint32_t>(writes.size());
     if (count < writes.size()) ++count;
   }
@@ -63,10 +66,11 @@ struct ConstantSlot {
       count = next = 0;
       return false;
     }
+    if (!resource || !binding.size) return false;
     for (uint32_t i = 0; i < count; ++i) {
       if (resource == writes[i].resource) {
         if (data != nullptr) {
-          *data = writes[i].data;
+          std::memcpy(data->data(), writes[i].data.data(), std::min<size_t>(Bytes, binding.size));
         }
         return true;
       }
@@ -225,15 +229,19 @@ struct Constants {
     view.Invalidate(resource);
   }
 
-  void Read(ID3D11DeviceContext* context, Resources* resources) {
+  void Read(ID3D11DeviceContext* context, Resources* resources, bool compute = true) {
 #if defined(NR_NEXUS_DEV_CONTROL)
     CpuSample sample(&cpu_trace.constant_read);
 #endif
     if (resources != nullptr) {
       resources->constants_valid = resources->globals_valid = resources->view_valid = false;
+      resources->constants_compute = compute;
+      resources->globals_valid_bytes = resources->view_valid_bytes = 0;
       resources->view_bound = false;
       resources->view_bytes = resources->view_offset = resources->view_size = 0;
       resources->view_buffer.Reset();
+      resources->globals_bytes = resources->globals_offset = resources->globals_size = 0;
+      resources->globals_buffer.Reset();
     }
     ComPtr<ID3D11DeviceContext1> ranged;
     if (context == nullptr || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE
@@ -243,14 +251,18 @@ struct Constants {
     std::array<uint64_t, 2> identity{};
     for (UINT slot = 0; slot < buffers.size(); ++slot) {
       UINT first = 0, count = 0;
-      ranged->CSGetConstantBuffers1(slot, 1, &buffers[slot], &first, &count);
+      if (compute) {
+        ranged->CSGetConstantBuffers1(slot, 1, &buffers[slot], &first, &count);
+      } else {
+        ranged->PSGetConstantBuffers1(slot, 1, &buffers[slot], &first, &count);
+      }
       if (buffers[slot] == nullptr || count == 0 || count > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT) continue;
       identity[slot] = reinterpret_cast<uintptr_t>(buffers[slot].Get());
       D3D11_BUFFER_DESC desc{};
       buffers[slot]->GetDesc(&desc);
       if (first >= desc.ByteWidth / 16) continue;
       ranges[slot] = {.bytes = desc.ByteWidth, .offset = first * 16,
-                      .size = std::min(desc.ByteWidth - first * 16, count * 16)};
+                      .size = std::min(desc.ByteWidth - first * 16, count * 16), .compute = compute};
     }
     // Before the first usable binding there are no byte ranges to capture.
     // Leave all device-wide write callbacks dormant until that pass, including
@@ -259,15 +271,22 @@ struct Constants {
     if (active_device.load(std::memory_order_acquire) == 0) context->GetDevice(&device);
     std::unique_lock lock(mutex);
     if (context != immediate) return;
-    const bool b0 = ranges[0].size >= sizeof(Resources::globals)
-                    && globals.Read(identity[0], ranges[0], resources ? &resources->globals : nullptr);
+    const bool globals_read = globals.Read(identity[0], ranges[0], resources ? &resources->globals : nullptr);
+    const bool view_read = view.Read(identity[1], ranges[1], resources ? &resources->view : nullptr);
+    const bool b0 = globals_read && ranges[0].size >= sizeof(Resources::globals);
     const bool view_bound = ranges[1].size >= sizeof(Resources::view);
-    const bool b1 = view_bound && view.Read(identity[1], ranges[1], resources ? &resources->view : nullptr);
+    const bool b1 = view_bound && view_read;
     if (device && (globals.range.bytes || view.range.bytes)) {
       active_device.store(reinterpret_cast<uintptr_t>(device.Get()), std::memory_order_release);
     }
     if (resources != nullptr) {
+      if (globals_read) resources->globals_valid_bytes = std::min<UINT>(ranges[0].size, sizeof(Resources::globals));
+      if (view_read) resources->view_valid_bytes = std::min<UINT>(ranges[1].size, sizeof(Resources::view));
       resources->globals_valid = b0;
+      resources->globals_bytes = ranges[0].bytes;
+      resources->globals_offset = ranges[0].offset;
+      resources->globals_size = ranges[0].size;
+      resources->globals_buffer = std::move(buffers[0]);
       resources->view_valid = b1;
       resources->constants_valid = b0 && b1;
       resources->view_bound = view_bound;

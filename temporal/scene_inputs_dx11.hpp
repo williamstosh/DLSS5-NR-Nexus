@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 
 #include <include/reshade.hpp>
 #if __has_include(<utils/hash.hpp>)
@@ -41,11 +42,25 @@ struct Shader {
   std::bitset<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> textures;
   std::bitset<D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> buffers;
   bool reflected = false;
+  uint64_t generation = 0;
+  uint32_t globals_registers = 0, view_registers = 0;
+  uint8_t taa_srvs = 0;
 };
 
 struct Frame {
   uint64_t sequence = 0, epoch = 0;
   uint32_t width = 0, height = 0;
+};
+
+// Indices address the compact arrays in Pass and Resources, not register
+// numbers. A graph match identifies roles, never the motion encoding.
+struct GraphEvidence {
+  bool temporal = false, accepted = false;
+  uint64_t layout = 0;
+  uint32_t color = UINT32_MAX, depth = UINT32_MAX, motion = UINT32_MAX;
+  uint32_t history = UINT32_MAX, output = UINT32_MAX;
+  uint32_t width = 0, height = 0, depth_draws = 0, motion_draws = 0;
+  std::optional<bool> reversed;
 };
 
 // A format and a binding identify candidates only. Neither proves how the shader
@@ -63,6 +78,7 @@ struct Pass {
   uint32_t input_count = 0, output_count = 0;
   uint32_t colors = 0, depths = 0, motions = 0;
   bool other_views = false;
+  GraphEvidence graph;
 };
 
 struct Resources {
@@ -70,11 +86,17 @@ struct Resources {
   std::array<std::byte, 145 * 16> view;
   bool constants_valid = false;
   bool globals_valid = false, view_valid = false;
-  // Binding metadata names the live CS b1 range, even when a write map
+  // A smaller declared buffer can still carry a generic camera. These
+  // counts never certify a full UE view or cross a stage or a write map.
+  bool constants_compute = true;
+  uint32_t globals_valid_bytes = 0, view_valid_bytes = 0;
+  // Binding metadata names the live b1 range, even when a write map
   // prevents a CPU copy. A COM reference does not preserve its contents.
   bool view_bound = false;
   uint32_t view_bytes = 0, view_offset = 0, view_size = 0;
   ComPtr<ID3D11Buffer> view_buffer;
+  uint32_t globals_bytes = 0, globals_offset = 0, globals_size = 0;
+  ComPtr<ID3D11Buffer> globals_buffer;
   // Compact arrays follow Pass::inputs and Pass::outputs, not register numbers.
   std::array<ComPtr<ID3D11Texture2D>, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> inputs;
   std::array<ComPtr<ID3D11Texture2D>, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> outputs;
@@ -90,6 +112,8 @@ inline void TagShader(ID3D11DeviceChild* native, const void* code, size_t size, 
   Shader shader{};
   UINT bytes = sizeof(shader);
   if (SUCCEEDED(native->GetPrivateData(SHADER_KEY, &bytes, &shader)) && bytes == sizeof(shader)) return;
+  static std::atomic_uint64_t next_generation{1};
+  shader.generation = next_generation.fetch_add(1, std::memory_order_relaxed);
   shader.size = static_cast<uint32_t>(size);
   shader.crc32 = utils::hash::ComputeCRC32(static_cast<const uint8_t*>(code), size);
   // A stripped SM4/5 shader can report successful reflection and zero bound
@@ -109,27 +133,44 @@ inline void TagShader(ID3D11DeviceChild* native, const void* code, size_t size, 
       if (model != 0x40 && model != 0x41 && model != 0x50) break;
       const size_t end = part + 8 + length;
       size_t cursor = part + 16;
+      // Declaration masks and the five/six SRV test adapted from VisageDLSS
+      // ParseDxbc and CodeTaaSrvCount, Copyright (c) 2026 GreatDanish.
+      // MIT license in third_party/visage-dlss/LICENSE. Only bounded SM4/5.0
+      // single-register operands are accepted in this D3D11 path.
+      uint64_t uavs = 0;
       while (cursor < end) {
         const auto token = word(cursor);
         const auto opcode = token & 0x7ff;
-        const auto count = (token >> 24) & 0x7f;
+        const auto count = opcode == 53 && end - cursor >= 8 ? word(cursor + 4) : (token >> 24) & 0x7f;
         if (count == 0 || count > (end - cursor) / 4) break;
-        if (opcode == 0x58 || opcode == 0x59 || opcode == 0x9b) {
-          if (count != 4 || (token >> 31) != 0) break;
+        if (opcode == 0x9b) {
+          if (!compute || count != 4 || (token >> 31) != 0) break;
+          shader.threads = {word(cursor + 4), word(cursor + 8), word(cursor + 12)};
+        } else if (opcode == 88 || opcode == 89 || opcode == 161 || opcode == 162
+                   || (opcode >= 156 && opcode <= 158)) {
+          const bool raw = opcode == 157 || opcode == 161;
+          if (count != (raw ? 3u : 4u) || (token >> 31) != 0) break;
+          const auto operand = word(cursor + 4) >> 12;
           const auto slot = word(cursor + 8);
-          if (opcode == 0x58) {  // dcl_resource
-            if (slot >= shader.textures.size() || (word(cursor + 4) >> 12) != 0x107) break;
-            shader.textures[slot] = true;
-          } else if (opcode == 0x59) {  // dcl_constantbuffer
-            if (slot >= shader.buffers.size() || (word(cursor + 4) >> 12) != 0x208) break;
+          if (opcode == 89) {
+            if (slot >= shader.buffers.size() || operand != 0x208) break;
             shader.buffers[slot] = true;
-          } else if (compute) {  // dcl_thread_group
-            shader.threads = {word(cursor + 4), word(cursor + 8), word(cursor + 12)};
+            if (slot == 0) shader.globals_registers = word(cursor + 12);
+            if (slot == 1) shader.view_registers = word(cursor + 12);
+          } else if (opcode >= 156 && opcode <= 158) {
+            if (slot >= 64 || operand != 0x11e) break;
+            uavs |= uint64_t{1} << slot;
+          } else {
+            if (slot >= shader.textures.size() || operand != 0x107) break;
+            shader.textures[slot] = true;
           }
         }
         cursor += 4 * count;
       }
       shader.reflected = (cursor == end && shader.textures.any());
+      if (compute && shader.reflected && uavs == 1) {
+        shader.taa_srvs = shader.textures == 0x3fu ? 6 : shader.textures == 0x1fu ? 5 : 0;
+      }
       break;
     }
   }
@@ -143,15 +184,8 @@ inline bool SceneSize(const Frame& frame, uint32_t width, uint32_t height) {
   return std::max(x, y) * 95 <= std::min(x, y) * 100;
 }
 
-inline bool ReadSurface(ID3D11View* view, const Frame& frame, uint32_t slot, uint32_t mip, DXGI_FORMAT format,
-                        Surface* surface, ComPtr<ID3D11Texture2D>* texture) {
-  ComPtr<ID3D11Resource> resource;
-  view->GetResource(&resource);
-  if (resource == nullptr || FAILED(resource.As(texture))) return false;
-  D3D11_TEXTURE2D_DESC desc{};
-  (*texture)->GetDesc(&desc);
-  if (desc.SampleDesc.Count != 1 || desc.ArraySize != 1 || mip >= desc.MipLevels) return false;
-
+inline uint64_t SurfaceId(ID3D11Resource* resource) noexcept {
+  if (!resource) return 0;
   // Attach the generation to the texture itself. Recycled COM addresses must
   // not link a previous history output to an unrelated allocation.
   static std::atomic_uint64_t next_id{1};
@@ -161,6 +195,18 @@ inline bool ReadSurface(ID3D11View* view, const Frame& frame, uint32_t slot, uin
     id = next_id.fetch_add(1, std::memory_order_relaxed);
     if (FAILED(resource->SetPrivateData(SURFACE_KEY, sizeof(id), &id))) id = 0;
   }
+  return id;
+}
+
+inline bool ReadSurface(ID3D11View* view, const Frame& frame, uint32_t slot, uint32_t mip, DXGI_FORMAT format,
+                        Surface* surface, ComPtr<ID3D11Texture2D>* texture) {
+  ComPtr<ID3D11Resource> resource;
+  view->GetResource(&resource);
+  if (resource == nullptr || FAILED(resource.As(texture))) return false;
+  D3D11_TEXTURE2D_DESC desc{};
+  (*texture)->GetDesc(&desc);
+  if (desc.SampleDesc.Count != 1 || desc.ArraySize != 1 || mip >= desc.MipLevels) return false;
+  const auto id = SurfaceId(resource.Get());
   *surface = {.id = id, .slot = slot, .mip = mip, .width = std::max(1u, desc.Width >> mip),
               .height = std::max(1u, desc.Height >> mip), .format = format, .storage = desc.Format,
               .depth_stencil = (desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0};

@@ -130,6 +130,8 @@ float4 PS(float4 p : SV_Position) : SV_Target { return Read(uint2(p.xy)); }
   mirror.Read(context.Get(), &cached);
   Check(mirror.active_device.load() == reinterpret_cast<uintptr_t>(device.Get()), "learned device");
   Check(!cached.constants_valid && !cached.globals_valid && !cached.view_valid && cached.view_bound
+        && cached.globals_buffer.Get() == cb.Get() && cached.globals_bytes == 4096
+        && cached.globals_offset == 256 && cached.globals_size == 512
         && cached.view_buffer.Get() == cb.Get() && cached.view_bytes == 4096 && cached.view_offset == 768
         && cached.view_size == 2560, "bound subrange does not establish CPU bytes");
   const auto handle = reinterpret_cast<uintptr_t>(cb.Get());
@@ -204,6 +206,8 @@ float4 PS(float4 p : SV_Position) : SV_Target { return Read(uint2(p.xy)); }
   OnPresent(context.Get(), 2, WIDTH, HEIGHT, true, 7);
   Check(!dispatch() && calls == 1, "observation is not interception");
   Check(seen.shader.reflected && seen.shader.crc32 == crc && seen.shader.threads[0] == 8 && seen.shader.threads[1] == 8
+        && seen.shader.generation && seen.shader.globals_registers == 29 && seen.shader.view_registers == 145
+        && !seen.shader.taa_srvs
         && seen.frame.sequence == 3 && seen.frame.epoch == 7 && seen.input_count == 4 && seen.output_count == 1
         && seen.colors == 2 && seen.depths == 1 && seen.motions == 1 && seen.inputs[1].depth_stencil
         && seen.inputs[3].slot == 5 && seen.inputs[3].id != seen.inputs[0].id, "stripped CS, stale undeclared t4 excluded");

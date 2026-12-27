@@ -7,6 +7,7 @@
 
 #include "scene_inputs_dx11.hpp"
 #include "scene_constants_dx11.hpp"
+#include "scene_graph_dx11.hpp"
 #if defined(NR_NEXUS_DEV_CONTROL)
 #include "scene_capture_dx11.hpp"
 #endif
@@ -35,6 +36,7 @@ struct Observation {
   Frame frame;
   PassObserver observer = nullptr;
   ShaderFilter filter;
+  bool discover = false, tracing = false, reuse_views = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t capture = 0;
 #endif
@@ -86,19 +88,19 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
     if (shader == nullptr) return false;
     shader->GetPrivateData(SHADER_KEY, &bytes, &identity);
   }
-  const bool match = window.observer != nullptr && (compute || !window.filter.compute_only)
-                     && window.filter.Matches(identity.crc32);
+  bool match = window.observer != nullptr && (compute || !window.filter.compute_only)
+               && window.filter.Matches(identity.crc32);
 #if defined(NR_NEXUS_DEV_CONTROL)
-  if (!match && window.capture == 0) return false;
+  if (!match && !window.tracing && window.capture == 0) return false;
   lookup.Stop();
   CpuSample bindings(match ? &cpu_trace.bindings : &cpu_trace.capture_scan, match ? 1 : 17);
 #else
-  if (!match) return false;
+  if (!match && !window.tracing) return false;
 #endif
   UINT srv_count = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
   if (identity.reflected) {
     auto remaining = identity.textures.count();
-    if (remaining < 2) return false;
+    if (remaining < 2 && !window.tracing) return false;
     // Query through the last declared slot, including holes, without taking
     // and releasing COM references for every stale high-numbered binding.
     srv_count = 0;
@@ -116,17 +118,15 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
   }
 
   Resources resources;
+  discovery::ViewReader reader{.reuse = window.reuse_views};
   const auto read_outputs = [&]<class View, class Desc>(std::array<View*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT>& views,
                                                         Desc, auto dimension) {
     for (uint32_t slot = 0; slot < views.size(); ++slot) {
       ComPtr<View> view;
       view.Attach(views[slot]);
       if (view == nullptr) continue;
-      Desc desc{};
-      view->GetDesc(&desc);
-      if (desc.ViewDimension != dimension
-          || !ReadSurface(view.Get(), pass.frame, slot, desc.Texture2D.MipSlice, desc.Format,
-                          &pass.outputs[pass.output_count], &resources.outputs[pass.output_count])) {
+      if (!reader.Read<Desc>(view.Get(), dimension, pass.frame, slot, &pass.outputs[pass.output_count],
+                             &resources.outputs[pass.output_count])) {
         pass.other_views = true;
         continue;
       }
@@ -158,12 +158,9 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
       if (pass.shader.reflected) pass.other_views = true;
       continue;
     }
-    D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
-    view->GetDesc(&desc);
     auto& surface = pass.inputs[pass.input_count];
-    if (desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D
-        || !ReadSurface(view.Get(), pass.frame, slot, desc.Texture2D.MostDetailedMip, desc.Format,
-                        &surface, &resources.inputs[pass.input_count])) {
+    if (!reader.Read<D3D11_SHADER_RESOURCE_VIEW_DESC>(view.Get(), D3D11_SRV_DIMENSION_TEXTURE2D, pass.frame, slot,
+                                                     &surface, &resources.inputs[pass.input_count])) {
       pass.other_views = true;
       continue;
     }
@@ -172,7 +169,16 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
     if (surface.kind == Kind::DEPTH) ++pass.depths;
     if (surface.kind == Kind::MOTION) ++pass.motions;
   }
-  if (pass.colors == 0 || (pass.depths == 0 && pass.motions == 0)) return false;
+  if (window.tracing) {
+    discovery::Record(context, &pass, reader);
+    if (pass.graph.accepted && window.observer) match = true;
+  }
+  if (!pass.graph.accepted && (pass.colors == 0 || (pass.depths == 0 && pass.motions == 0))) return false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (!match && !window.capture) return false;
+#else
+  if (!match) return false;
+#endif
 
   LARGE_INTEGER now{};
   QueryPerformanceCounter(&now);
@@ -180,7 +186,7 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
 #if defined(NR_NEXUS_DEV_CONTROL)
   bindings.Stop();
 #endif
-  if (match && compute && window.filter.Restricted()) constants.Read(context, &resources);
+  if (match && window.filter.Restricted() && (compute || pass.graph.accepted)) constants.Read(context, &resources, compute);
 
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (window.capture != 0) {
@@ -199,6 +205,8 @@ inline void SetObserver(PassObserver observer, uint32_t shader = 0, uint32_t alt
   std::unique_lock lock(internal::state.mutex);
   if (internal::state.observer == observer && internal::state.filter == filter) return;
   internal::constants.Begin(nullptr, false);
+  discovery::Reset();
+  internal::state.current.discover = internal::state.current.tracing = internal::state.current.reuse_views = false;
   internal::state.observer = observer;
   internal::state.filter = filter;
   internal::state.current.observer = nullptr;
@@ -215,7 +223,8 @@ inline void CancelCapture() {
   auto& state = internal::state;
   std::unique_lock lock(state.mutex);
   state.current.capture = 0;
-  internal::active_draws.store(state.current.observer && !state.current.filter.compute_only, std::memory_order_release);
+  internal::active_draws.store(state.current.tracing || (state.current.observer && !state.current.filter.compute_only),
+                               std::memory_order_release);
   if (state.current.observer == nullptr) {
     internal::constants.Begin(nullptr, false);
     internal::active_context.store(nullptr, std::memory_order_release);
@@ -233,6 +242,7 @@ inline void Reset(ID3D11DeviceContext* context = nullptr) {
   internal::active_context.store(nullptr, std::memory_order_release);
   state.context = nullptr;
   internal::constants.Begin(nullptr, false);
+  discovery::Reset();
   state.current = {};
 #if defined(NR_NEXUS_DEV_CONTROL)
   internal::InterruptCapture("source_reset");
@@ -242,7 +252,7 @@ inline void Reset(ID3D11DeviceContext* context = nullptr) {
 // Called at the end of an actual application frame. A generated image or a
 // repeat must not open another observation window.
 inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t width, uint32_t height,
-                      bool enabled, uint64_t epoch = 0) {
+                      bool enabled, uint64_t epoch = 0, ID3D11Texture2D* displayed = nullptr, bool discover = false) {
   if (context == nullptr || width == 0 || height == 0 || frame == UINT64_MAX
       || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) {
     Reset(context);
@@ -256,6 +266,10 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t wid
   const auto& previous = state.current.frame;
   const bool continuous = context == state.context && previous.epoch == epoch
                           && previous.sequence == frame && previous.width == width && previous.height == height;
+  next.discover = next.observer && discover && displayed && epoch;
+  if (next.discover || state.current.discover) {
+    next.tracing = discovery::Advance(context, next.frame, displayed, next.discover, continuous, &next.reuse_views);
+  }
   bool track_constants = next.observer != nullptr && next.filter.Restricted();
   bool keep_ranges = continuous && track_constants && state.current.observer == next.observer;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -272,7 +286,7 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t wid
   state.index = 0;
   state.context = context;
   bool needed = next.observer != nullptr;
-  bool draws = needed && !next.filter.compute_only;
+  bool draws = next.tracing || (needed && !next.filter.compute_only);
 #if defined(NR_NEXUS_DEV_CONTROL)
   needed = needed || next.capture != 0;
   draws = draws || next.capture != 0;
@@ -286,6 +300,8 @@ inline bool OnDraw(reshade::api::command_list* list, uint32_t vertices, uint32_t
   if (!internal::active_draws.load(std::memory_order_relaxed)) return false;
   if (list != nullptr && instances == 1 && vertices >= 3 && vertices <= 6) {
     internal::Observe(reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native())), false);
+  } else if (vertices && instances) {
+    discovery::GeometryDraw(discovery::Current(list));
   }
   return false;
 }
@@ -302,5 +318,52 @@ inline bool OnDispatch(reshade::api::command_list* list, uint32_t x, uint32_t y,
   }
   return false;
 }
+
+#define NR_NEXUS_GRAPH_EVENTS(Event)                                      \
+  Event(draw, OnDraw)                                                    \
+  Event(draw_indexed, OnDrawIndexed)                                     \
+  Event(bind_render_targets_and_depth_stencil, discovery::OnTargets)     \
+  Event(bind_viewports, discovery::OnViewports)                          \
+  Event(copy_resource, discovery::OnCopy)                                \
+  Event(copy_texture_region, discovery::OnCopyRegion)                     \
+  Event(resolve_texture_region, discovery::OnResolve)                     \
+  Event(clear_depth_stencil_view, discovery::OnClearDepth)                 \
+  Event(clear_render_target_view, discovery::OnClearColor)                 \
+  Event(clear_unordered_access_view_float, discovery::OnClearColor)       \
+  Event(clear_unordered_access_view_uint, discovery::OnClearUint)         \
+  Event(draw_or_dispatch_indirect, discovery::OnIndirect)                 \
+  Event(execute_secondary_command_list, discovery::OnExecute)
+
+inline void InstallGraphEvents() {
+#define NR_NEXUS_GRAPH_REGISTER(event, callback) reshade::register_event<reshade::addon_event::event>(&callback);
+  NR_NEXUS_GRAPH_EVENTS(NR_NEXUS_GRAPH_REGISTER)
+#undef NR_NEXUS_GRAPH_REGISTER
+}
+inline void UninstallGraphEvents() {
+#define NR_NEXUS_GRAPH_UNREGISTER(event, callback) reshade::unregister_event<reshade::addon_event::event>(&callback);
+  NR_NEXUS_GRAPH_EVENTS(NR_NEXUS_GRAPH_UNREGISTER)
+#undef NR_NEXUS_GRAPH_UNREGISTER
+  discovery::Reset();
+}
+#undef NR_NEXUS_GRAPH_EVENTS
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline nlohmann::json GraphStatus() {
+  const auto& graph = discovery::window;
+  std::lock_guard lock(discovery::window.mutex);
+  nlohmann::json status{{"active", graph.tracker != nullptr}, {"windows", graph.windows}, {"probes", graph.probes},
+                        {"matches", graph.matches}, {"retry_in", graph.pause}, {"misses", graph.misses},
+                        {"stable", graph.stable}, {"view_hits", graph.reader.hits},
+                        {"target_queries", graph.target_queries}, {"viewport_queries", graph.viewport_queries}};
+  if (graph.tracker) {
+    const auto& scene = graph.tracker->scene;
+    status.update({{"steps", scene.lastSteps}, {"candidates", graph.tracker->candidates},
+                   {"visited", scene.last.visited}, {"incomplete", scene.last.incomplete},
+                   {"reason", scene.lastWhy}, {"temporal", scene.last.temporal}, {"layout", scene.Layout()},
+                   {"motion", scene.Motion()}, {"depth", scene.Depth()}});
+  }
+  return status;
+}
+#endif
 
 }  // namespace renodx::addons::dlss5::scene_feed::dx11

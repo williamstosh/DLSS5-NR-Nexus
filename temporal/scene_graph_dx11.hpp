@@ -1,0 +1,548 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <type_traits>
+
+#include "scene_inputs_dx11.hpp"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/scene_graph.h"
+
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include <nlohmann/json.hpp>
+#endif
+
+namespace renodx::addons::dlss5::scene_feed::dx11::discovery {
+
+namespace graph = ::scene_feed::graph;
+namespace policy = ::scene_feed::live_policy;
+
+// Keep the generation that was written, not a borrowed game reference. Queries
+// for a previous picture are limited to the immediately preceding application
+// frame. In particular a clear is a write but never a source of history.
+struct Use {
+  uint64_t id = 0;
+  uint32_t order = 0, draws = 0, rank = 0;
+  uint32_t width = 0, height = 0;
+  bool depth = false, conflicting = false;
+  policy::DepthDirection direction;
+  bool unclear = false;
+};
+
+struct Writes {
+  std::array<Use, 512> table{};
+
+  Use* Find(uint64_t id) noexcept {
+    if (!id) return nullptr;
+    for (size_t i = 0; i < table.size(); ++i) {
+      auto& entry = table[(id + i) % table.size()];
+      if (!entry.id || entry.id == id) return &entry;
+    }
+    return nullptr;
+  }
+};
+
+struct Geometry {
+  std::array<Surface, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> colors{};
+  Surface depth;
+  D3D11_VIEWPORT viewport{};
+};
+
+// A D3D11 view and its resource description are immutable. The view owns the
+// metadata for exactly its lifetime. Never retain a pointer or a game reference.
+struct ViewReader {
+  static constexpr GUID KEY = {0x18e5b80d, 0xaab4, 0x48cb, {0x87, 0xd8, 0x5f, 0x33, 0xef, 0xe7, 0x55, 0x4a}};
+  struct Saved {
+    uint32_t width, height;
+    Surface surface;
+  };
+  bool reuse = false;
+  uint64_t hits = 0;
+
+  template <class Desc, class View, class Dimension>
+  bool Read(View* view, Dimension dimension, const Frame& frame, uint32_t slot, Surface* surface,
+            ComPtr<ID3D11Texture2D>* texture = nullptr) noexcept {
+    bool absent = false;
+    if (reuse) {
+      Saved saved{};
+      UINT size = sizeof(saved);
+      const HRESULT result = view->GetPrivateData(KEY, &size, &saved);
+      absent = result == DXGI_ERROR_NOT_FOUND;
+      if (SUCCEEDED(result) && size == sizeof(saved) && saved.width == frame.width && saved.height == frame.height
+          && saved.surface.id) {
+        if (texture) {
+          ComPtr<ID3D11Resource> resource;
+          view->GetResource(&resource);
+          if (!resource || FAILED(resource.As(texture))) return false;
+        }
+        *surface = saved.surface;
+        surface->slot = slot;
+        ++hits;
+        return true;
+      }
+    }
+    Desc desc{};
+    view->GetDesc(&desc);
+    if (desc.ViewDimension != dimension) return false;
+    if constexpr (std::is_same_v<Desc, D3D11_DEPTH_STENCIL_VIEW_DESC>) {
+      if (desc.Flags & D3D11_DSV_READ_ONLY_DEPTH) return false;
+    }
+    UINT mip = 0;
+    if constexpr (std::is_same_v<Desc, D3D11_SHADER_RESOURCE_VIEW_DESC>) {
+      mip = desc.Texture2D.MostDetailedMip;
+    } else {
+      mip = desc.Texture2D.MipSlice;
+    }
+    ComPtr<ID3D11Texture2D> temporary;
+    if (!texture) texture = std::addressof(temporary);
+    if (!internal::ReadSurface(view, frame, slot, mip, desc.Format, surface, texture)) return false;
+    if (absent && surface->id) {
+      const Saved saved{frame.width, frame.height, *surface};
+      view->SetPrivateData(KEY, sizeof(saved), &saved);
+    }
+    return true;
+  }
+};
+
+// One instance per observed immediate-context stream. The upstream graph
+// traces the displayed image backwards. Only the binding adapter lives here.
+class Tracker {
+ public:
+  graph::Discovery scene;
+  Frame frame;
+  uint32_t candidates = 0;
+  bool accepted = false;
+
+  void Begin(Frame next) noexcept {
+    frame = next;
+    current_ ^= 1;
+    writes_[current_].table.fill({});
+    order_ = 0;
+    accepted = false;
+  }
+
+  void Draw(const Geometry& bindings, uint32_t count) noexcept {
+    if (!count) return;
+    graph::Step step;
+    step.preserves = true;
+    for (const auto& color : bindings.colors) {
+      if (!color.id || !Sized(color)) continue;
+      step.Write(color.id);
+      Written(color, count, false, bindings.viewport);
+    }
+    const auto& depth = bindings.depth;
+    if (depth.id && Sized(depth) && policy::DepthFormat(depth.format)) {
+      step.depth = depth.id;
+      step.Write(depth.id);
+      Written(depth, count, true, bindings.viewport);
+    }
+    scene.trace.Record(step);
+  }
+
+  void Transfer(uint64_t dst, uint64_t src, graph::Kind kind, const float* clear_depth = nullptr) noexcept {
+    if (!dst || dst == src) return;
+    scene.trace.Transfer(dst, src, kind);
+    auto* use = writes_[current_].Find(dst);
+    if (!use) return scene.trace.Invalidate("write_capacity");
+    Use next{.id = dst, .order = src ? ++order_ : 0};
+    if (clear_depth) {
+      next.direction.Cleared(*clear_depth);
+      next.unclear = use->unclear || !next.direction.known
+                     || (use->direction.known && next.direction.reversed != use->direction.reversed);
+    }
+    *use = next;
+  }
+
+  void Record(Pass* pass, bool preserves = false) noexcept {
+    if (!pass->output_count || pass->output_count > graph::kWrites) return;
+    std::array<policy::EffectRead, graph::kReads> reads{};
+    std::array<policy::EffectWrite, graph::kWrites> writes{};
+    std::array<uint32_t, graph::kReads> indices{};
+    bool whole[graph::kWrites]{};
+    uint32_t count = 0;
+    bool clipped = pass->other_views || !pass->shader.reflected;
+    auto& role = pass->graph;
+    role = {};
+    const Use* depth = nullptr;
+    const Use* motion = nullptr;
+    bool multiple = false;
+    for (uint32_t i = 0; i < pass->input_count; ++i) {
+      const auto& input = pass->inputs[i];
+      if (!input.id || input.mip) {
+        clipped = true;
+        continue;
+      }
+      auto* current = writes_[current_].Find(input.id);
+      auto* previous = writes_[current_ ^ 1].Find(input.id);
+      const bool written = current && current->id == input.id;
+      const bool vectors = written && current->rank && current->draws && policy::VelocityRank(input.format);
+      if (vectors) {
+        if (motion) multiple = true;
+        motion = current;
+        role.motion = i;
+      }
+      if (written && current->depth && input.kind == Kind::DEPTH) {
+        if (depth) multiple = true;
+        depth = current;
+        role.depth = i;
+      }
+      // The depth and stencil planes can be bound at different registers.
+      uint32_t at = 0;
+      while (at < count && reads[at].id != input.id) ++at;
+      if (at != count) continue;
+      if (count == reads.size()) {
+        clipped = true;
+        break;
+      }
+      indices[count] = i;
+      reads[count++] = {.id = input.id, .width = input.width, .height = input.height, .format = input.format,
+                        .vectors = vectors, .drawn = written && current->order != 0,
+                        .drawnBefore = !written && previous && previous->id == input.id && previous->order != 0,
+                        .order = written ? current->order : 0};
+    }
+    for (uint32_t i = 0; i < pass->output_count; ++i) {
+      const auto& out = pass->outputs[i];
+      writes[i] = {out.id, out.width, out.height, out.format};
+      whole[i] = out.id && !out.mip;
+      clipped |= !whole[i];
+    }
+    auto step = graph::Describe(pass->compute, pass->shader.generation, reads.data(), count,
+                                writes.data(), pass->output_count);
+    step.clipped |= clipped;
+    step.preserves = preserves;
+    scene.trace.Record(step);
+    if (motion && depth && !multiple && !step.other && !step.clipped && !preserves && step.temporal
+        && step.pipeline && depth->draws >= policy::kMinSceneDraws && !depth->conflicting && depth->width && depth->height) {
+      const auto& vector = pass->inputs[role.motion];
+      const auto& z = pass->inputs[role.depth];
+      const auto verdict = pass->compute
+          ? policy::JudgeComputeEffect(reads.data(), count, writes.data(), pass->output_count, vector.width, vector.height)
+          : policy::JudgePixelEffect(reads.data(), count, writes.data(), pass->output_count, vector.width, vector.height,
+                                     scene.Accepts(step, depth->id, motion->id));
+      if (verdict.effect == policy::GameEffect::eTemporalAa && verdict.pictures == 1 && verdict.picture >= 0
+          && z.width == vector.width && z.height == vector.height && pass->output_count == 1) {
+        const auto& threads = pass->shader.threads;
+        const ::scene_feed::shader_threads::Group group{threads[0], threads[1], threads[2]};
+        const auto outputs = policy::PlaceTaaOutputs(reads[verdict.picture], writes.data(), whole,
+                                                     pass->output_count, pass->groups[0], pass->groups[1], group);
+        role.color = indices[verdict.picture];
+        role.layout = step.shape;
+        role.depth_draws = depth->draws;
+        role.motion_draws = motion->draws;
+        role.width = depth->width;
+        role.height = depth->height;
+        const auto& out = pass->outputs[0];
+        for (uint32_t i = 0; i < count; ++i) {
+          const auto& value = reads[i];
+          if (value.drawnBefore && value.width == out.width && value.height == out.height
+              && policy::PictureFormat(value.format) && scene.last.outputs.Has(value.id)) {
+            if (role.history != UINT32_MAX) multiple = true;
+            role.history = indices[i];
+          }
+        }
+        if (outputs.dlss == 0 && !outputs.others && out.width == frame.width && out.height == frame.height
+            && (!pass->compute || (pass->groups[2] == 1 && group.Valid()
+                && policy::CoversImage(pass->groups[0], pass->groups[1], out.width, out.height, group)))) {
+          role.temporal = true;
+          role.output = 0;
+          role.accepted = !accepted && !multiple && role.history != UINT32_MAX && !scene.trace.Incomplete()
+                          && scene.Depth() == depth->id && scene.Motion() == motion->id
+                          && scene.last.displayedSlot == role.output && scene.Accepts(step, depth->id, motion->id);
+          accepted |= role.accepted;
+          if (role.accepted && depth->direction.known && !depth->unclear) role.reversed = depth->direction.reversed;
+        }
+      }
+    }
+    for (uint32_t i = 0; i < pass->output_count; ++i) {
+      const auto& out = pass->outputs[i];
+      if (out.id && !out.mip && Sized(out)) Written(out, 1, false, pass->viewport);
+    }
+  }
+
+  void Finish(uint64_t displayed) noexcept {
+    std::array<graph::Candidate, graph::kFrontier> pool{};
+    candidates = 0;
+    for (const auto& use : writes_[current_].table) {
+      if (!use.id || !use.draws || (!use.depth && !use.rank)) continue;
+      if (candidates == pool.size()) {
+        scene.trace.Invalidate("candidate_capacity");
+        break;
+      }
+      pool[candidates++] = {use.id, use.id, !use.depth, use.draws, use.rank};
+    }
+    scene.Finish(displayed, pool.data(), candidates, frame.sequence);
+  }
+
+ private:
+  std::array<Writes, 2> writes_{};
+  uint32_t current_ = 0, order_ = 0;
+
+  bool Sized(const Surface& target) const noexcept {
+    return !target.mip && policy::SceneSized(target.width, target.height, frame.width, frame.height);
+  }
+
+  void Written(const Surface& target, uint32_t draws, bool depth, const D3D11_VIEWPORT& viewport) noexcept {
+    auto* use = writes_[current_].Find(target.id);
+    if (!use) return scene.trace.Invalidate("write_capacity");
+    use->id = target.id;
+    use->order = ++order_;
+    use->draws += draws;
+    use->rank = depth ? 0 : policy::VelocityRank(target.format);
+    use->depth = depth;
+    if (!depth) return;
+    const auto region = policy::RegionOf(viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height,
+                                         target.width, target.height, true);
+    if (viewport.TopLeftX != 0 || viewport.TopLeftY != 0 || region.x || region.y
+        || viewport.Width != static_cast<float>(region.width) || viewport.Height != static_cast<float>(region.height)
+        || (use->width && (use->width != region.width || use->height != region.height))) {
+      use->conflicting = true;
+    }
+    use->width = region.width;
+    use->height = region.height;
+  }
+};
+
+struct Window {
+  static constexpr uint32_t TARGETS = 1, VIEWPORT = 2, ALL = TARGETS | VIEWPORT;
+  std::mutex mutex;
+  std::unique_ptr<Tracker> tracker;
+  std::atomic<ID3D11DeviceContext*> active{nullptr};
+  std::atomic_uint32_t dirty{ALL};
+  Geometry bindings;
+  ViewReader reader;
+  uint32_t draws = 0, misses = 0, pause = 0, stable = 0;
+  uint64_t windows = 0, matches = 0, probes = 0;
+  uint64_t target_queries = 0, viewport_queries = 0;
+  bool need_viewport = true;
+
+  void Flush() noexcept {
+    if (!draws) return;
+    tracker->Draw(bindings, draws);
+    draws = 0;
+  }
+
+  void Stop() noexcept {
+    active.store(nullptr, std::memory_order_release);
+    tracker.reset();
+    draws = misses = stable = 0;
+    reader.reuse = false;
+  }
+};
+inline Window window;
+
+inline void Reset() noexcept {
+  std::lock_guard lock(window.mutex);
+  window.Stop();
+  window.pause = 0;
+}
+
+// Only the consumer knows whether the native route actually provided fields.
+// Unsupported scenes pay for short contiguous runs with a bounded retry.
+inline bool Advance(ID3D11DeviceContext* context, Frame next, ID3D11Texture2D* displayed,
+                    bool requested, bool continuous, bool* reuse) noexcept {
+  std::lock_guard lock(window.mutex);
+  *reuse = false;
+  if (!requested || !displayed || !continuous || !next.epoch) {
+    window.Stop();
+    window.pause = 0;
+    if (!requested || !displayed || !next.epoch) return false;
+  }
+  if (window.pause) {
+    --window.pause;
+    return false;
+  }
+  if (window.tracker) {
+    window.Flush();
+    window.tracker->Finish(internal::SurfaceId(displayed));
+    if (window.tracker->accepted && window.tracker->scene.Layout()) {
+      window.misses = 0;
+      ++window.stable;
+    } else {
+      window.stable = 0;
+      if (++window.misses >= 8) {
+        window.Stop();
+        window.pause = 55;
+        return false;
+      }
+    }
+  } else {
+    window.tracker.reset(new (std::nothrow) Tracker{});
+    if (!window.tracker) return false;
+  }
+  window.tracker->Begin(next);
+  ++window.windows;
+  // Continue tracing every displayed image, including the shader, binding
+  // identities and history. Periodically re-read even immutable descriptions.
+  *reuse = window.reader.reuse = window.stable % 64 != 0;
+  window.dirty.store(Window::ALL, std::memory_order_relaxed);
+  window.active.store(context, std::memory_order_release);
+  return true;
+}
+
+inline void Record(ID3D11DeviceContext* context, Pass* pass, const ViewReader& reader) noexcept {
+  std::lock_guard lock(window.mutex);
+  if (window.active.load(std::memory_order_acquire) != context || !window.tracker
+      || window.tracker->frame.sequence != pass->frame.sequence || window.tracker->frame.epoch != pass->frame.epoch) return;
+  window.Flush();
+  window.reader.hits += reader.hits;
+  bool preserves = false;
+  if (!pass->compute) {
+    const auto& viewport = pass->viewport;
+    preserves = viewport.TopLeftX != 0 || viewport.TopLeftY != 0
+                || viewport.Width != static_cast<float>(pass->outputs[0].width)
+                || viewport.Height != static_cast<float>(pass->outputs[0].height);
+    ComPtr<ID3D11BlendState> blend;
+    context->OMGetBlendState(&blend, nullptr, nullptr);
+    if (blend) {
+      D3D11_BLEND_DESC desc{};
+      blend->GetDesc(&desc);
+      preserves |= desc.RenderTarget[0].BlendEnable || desc.RenderTarget[0].RenderTargetWriteMask != D3D11_COLOR_WRITE_ENABLE_ALL;
+    }
+  }
+  window.tracker->Record(pass, preserves);
+  if (pass->graph.temporal) ++window.probes;
+  if (pass->graph.accepted) ++window.matches;
+}
+
+inline ID3D11DeviceContext* Current(reshade::api::command_list* list) noexcept {
+  auto* context = window.active.load(std::memory_order_acquire);
+  return context && list && reinterpret_cast<uintptr_t>(context) == list->get_native() ? context : nullptr;
+}
+
+// Geometry does not need per-draw state queries. Read the actual targets once
+// after a binding change and coalesce the draws until the next graph edge.
+inline void GeometryDraw(ID3D11DeviceContext* context) noexcept {
+  if (!context || context != window.active.load(std::memory_order_acquire)) return;
+  std::lock_guard lock(window.mutex);
+  if (!window.tracker || context != window.active.load(std::memory_order_relaxed)) return;
+  const auto dirty = window.dirty.exchange(0, std::memory_order_relaxed);
+  if (dirty) {
+    window.Flush();
+    auto& binding = window.bindings;
+    if (dirty & Window::VIEWPORT) window.need_viewport = true;
+    if (dirty & Window::TARGETS) {
+      binding.colors = {};
+      binding.depth = {};
+      ID3D11RenderTargetView* colors[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+      ComPtr<ID3D11DepthStencilView> depth;
+      context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, colors, &depth);
+      ++window.target_queries;
+      const auto& frame = window.tracker->frame;
+      for (uint32_t i = 0; i < binding.colors.size(); ++i) {
+        ComPtr<ID3D11RenderTargetView> view;
+        view.Attach(colors[i]);
+        if (!view) continue;
+        window.reader.Read<D3D11_RENDER_TARGET_VIEW_DESC>(view.Get(), D3D11_RTV_DIMENSION_TEXTURE2D, frame, i,
+                                                          &binding.colors[i]);
+      }
+      if (depth) {
+        window.reader.Read<D3D11_DEPTH_STENCIL_VIEW_DESC>(depth.Get(), D3D11_DSV_DIMENSION_TEXTURE2D, frame, 0,
+                                                         &binding.depth);
+      }
+    }
+    if (binding.depth.id && window.need_viewport) {
+      UINT count = 1;
+      context->RSGetViewports(&count, &binding.viewport);
+      ++window.viewport_queries;
+      window.need_viewport = false;
+      if (count != 1) binding.viewport = {};
+    }
+  }
+  ++window.draws;
+}
+
+namespace api = reshade::api;
+inline void OnTargets(api::command_list* list, uint32_t, const api::resource_view*, api::resource_view) noexcept {
+  if (Current(list)) window.dirty.fetch_or(Window::TARGETS, std::memory_order_relaxed);
+}
+inline void OnViewports(api::command_list* list, uint32_t, uint32_t, const api::viewport*) noexcept {
+  if (Current(list)) window.dirty.fetch_or(Window::VIEWPORT, std::memory_order_relaxed);
+}
+
+inline void Transfer(ID3D11DeviceContext* context, ID3D11Resource* dst, ID3D11Resource* src, graph::Kind kind,
+                     const float* clear_depth = nullptr) noexcept {
+  if (!context || !dst) return;
+  D3D11_RESOURCE_DIMENSION type{};
+  dst->GetType(&type);
+  if (type != D3D11_RESOURCE_DIMENSION_TEXTURE2D) return;
+  D3D11_TEXTURE2D_DESC target{};
+  static_cast<ID3D11Texture2D*>(dst)->GetDesc(&target);
+  std::lock_guard lock(window.mutex);
+  if (!window.tracker || context != window.active.load(std::memory_order_relaxed)) return;
+  const auto& frame = window.tracker->frame;
+  if (!policy::SceneSized(target.Width, target.Height, frame.width, frame.height)) return;
+  window.Flush();
+  if (src) {
+    src->GetType(&type);
+    D3D11_TEXTURE2D_DESC input{};
+    if (type == D3D11_RESOURCE_DIMENSION_TEXTURE2D) static_cast<ID3D11Texture2D*>(src)->GetDesc(&input);
+    if (target.Width != input.Width || target.Height != input.Height || input.ArraySize != 1 || target.ArraySize != 1) src = nullptr;
+  }
+  window.tracker->Transfer(internal::SurfaceId(dst), internal::SurfaceId(src), src ? kind : graph::Kind::Clear, clear_depth);
+}
+inline bool OnCopy(api::command_list* list, api::resource src, api::resource dst) noexcept {
+  Transfer(Current(list), reinterpret_cast<ID3D11Resource*>(dst.handle), reinterpret_cast<ID3D11Resource*>(src.handle),
+           graph::Kind::Copy);
+  return false;
+}
+inline bool OnCopyRegion(api::command_list* list, api::resource src, uint32_t source, const api::subresource_box* box,
+                         api::resource dst, uint32_t target, const api::subresource_box* region, api::filter_mode) noexcept {
+  if (target) return false;
+  return OnCopy(list, !source && !box && !region ? src : api::resource{}, dst);
+}
+inline bool OnResolve(api::command_list* list, api::resource src, uint32_t source, const api::subresource_box* box,
+                      api::resource dst, uint32_t target, uint32_t x, uint32_t y, uint32_t z, api::format) noexcept {
+  if (target) return false;
+  const bool whole = !source && !box && !x && !y && !z;
+  Transfer(Current(list), reinterpret_cast<ID3D11Resource*>(dst.handle),
+           whole ? reinterpret_cast<ID3D11Resource*>(src.handle) : nullptr, graph::Kind::Resolve);
+  return false;
+}
+inline bool Clear(api::command_list* list, api::resource_view view) noexcept {
+  auto* context = Current(list);
+  if (context && view.handle) {
+    ComPtr<ID3D11Resource> resource;
+    reinterpret_cast<ID3D11View*>(view.handle)->GetResource(&resource);
+    Transfer(context, resource.Get(), nullptr, graph::Kind::Clear);
+  }
+  return false;
+}
+inline bool OnClearDepth(api::command_list* list, api::resource_view view, const float* depth, const uint8_t*,
+                         uint32_t rects, const api::rect*) noexcept {
+  auto* context = Current(list);
+  if (!context || !view.handle || !depth) return false;
+  auto* dsv = reinterpret_cast<ID3D11DepthStencilView*>(view.handle);
+  D3D11_DEPTH_STENCIL_VIEW_DESC desc{};
+  dsv->GetDesc(&desc);
+  if (desc.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D || desc.Texture2D.MipSlice) return false;
+  ComPtr<ID3D11Resource> resource;
+  dsv->GetResource(&resource);
+  Transfer(context, resource.Get(), nullptr, graph::Kind::Clear, rects ? nullptr : depth);
+  return false;
+}
+inline bool OnClearColor(api::command_list* list, api::resource_view view, const float*, uint32_t, const api::rect*) noexcept {
+  return Clear(list, view);
+}
+inline bool OnClearUint(api::command_list* list, api::resource_view view, const uint32_t*, uint32_t, const api::rect*) noexcept {
+  return Clear(list, view);
+}
+inline void OnExecute(api::command_list* list, api::command_list*) noexcept {
+  auto* context = Current(list);
+  if (!context) return;
+  std::lock_guard lock(window.mutex);
+  if (window.tracker && context == window.active.load(std::memory_order_relaxed)) {
+    window.tracker->scene.trace.Invalidate("unobserved_commands");
+    window.dirty.store(Window::ALL, std::memory_order_relaxed);
+  }
+}
+inline bool OnIndirect(api::command_list* list, api::indirect_command, api::resource, uint64_t, uint32_t, uint32_t) noexcept {
+  OnExecute(list, nullptr);
+  return false;
+}
+
+}  // namespace renodx::addons::dlss5::scene_feed::dx11::discovery

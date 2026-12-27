@@ -12,6 +12,8 @@
       "fallback": "Estimate missing motion only when enabled. Preserve valid depth independently and leave unavailable consumers unconfirmed.",
       "sources": [
         ["dlssnr.hpp", "return TemporalGuideEstimationEnabled() && scene_motion_policy.load(std::memory_order_relaxed) == 1;"],
+        ["dlssnr.hpp", "scene_feed::dx11::InstallGraphEvents();"],
+        ["addon.cpp", "nr::scene_feed::dx11::UninstallGraphEvents();"],
         ["dlssnr.hpp", "scene_feed::dx11::InstallConstantEvents();"],
         ["addon.cpp", "nr::scene_feed::dx11::UninstallConstantEvents();"],
         ["temporal/scene_constants_dx11.hpp", "inline void InstallConstantEvents()"],
@@ -53,7 +55,7 @@
         ["sr/runtime_dx11.hpp", "scene_dx11::ObserveUpstream(context, frame.source, frame.output.resource);"],
         ["sr/fsr2.hpp", "scene_dx11::ObserveUpstream(entry.native11, Source::FFX, upstream_output);"],
         ["sr/fsr3_dx11.hpp", "scene_dx11::ObserveUpstream(entry.native, Source::FFX, upstream_output);"],
-        ["temporal/scene_feed_dx11.hpp", "const bool match = window.observer != nullptr && (compute || !window.filter.compute_only)"],
+        ["temporal/scene_feed_dx11.hpp", "bool match = window.observer != nullptr && (compute || !window.filter.compute_only)"],
         ["temporal/scene_feed_dx11.hpp", "return window.observer(context, pass, resources) && compute;"],
         ["temporal/scene_ue4_dx11.hpp", "if (!pass.compute || !frame.sequence || !frame.epoch"],
         ["sr/scene_dx11.hpp", "if (!context || !pass.compute ||"],
@@ -3038,10 +3040,6 @@
     }
   },
   "macroSites": {
-    "addon.cpp reshade::unregister_event<reshade::addon_event::draw>(nr::scene_feed::dx11::OnDraw)": "diagnostic",
-    "addon.cpp reshade::unregister_event<reshade::addon_event::draw_indexed>(nr::scene_feed::dx11::OnDrawIndexed)": "diagnostic",
-    "dlssnr.hpp reshade::register_event<reshade::addon_event::draw>(scene_feed::dx11::OnDraw)": "diagnostic",
-    "dlssnr.hpp reshade::register_event<reshade::addon_event::draw_indexed>(scene_feed::dx11::OnDrawIndexed)": "diagnostic",
     "d3d11_bridge.hpp Observe11": "diagnostic",
     "dlssnr.hpp reshade::register_event<reshade::addon_event::set_fullscreen_state>(internal::dx11_lifetime::OnFullscreen)": "diagnostic",
     "dlssnr.hpp edit_fg_observation::ObserveRecording": "diagnostic",
