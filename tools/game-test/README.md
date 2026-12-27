@@ -431,6 +431,17 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 | `--mode replay` | 《女鬼桥》DX12 用 `-Game bridge-curse-dx12 -Scene continue -ReferenceDirectory $refs`，按需加 `-BridgeCurseFsr2`。复用 `Client.upscaled_replay_capture`，需已配置两个 1:1 Upscaled Pass、原生运动与 jitter，物理面至多 1920×1080。每次 24–48 帧，默认 24 帧，详见[回放条件](../offline/README.md#时域稳定逐-pass链尾-ab)。 |
 | `--mode read` | DX11、DX12 默认只读 `scene_feed.outputs`，对比每段开始和结束时的来源、选择与消费状态，不保存逐帧原件。 |
 
+用 `Client.scene_feed("read")` 查询 DX11 自动识别。以下计数跨多个基础帧累计，比较同一进程内两次读数的差，并核对输出代次、序列和 `recent`。
+
+| 字段 | 如何判断 |
+| --- | --- |
+| `dx11.engine`、`dx11.graph` | 分别记录引擎证据与显示链候选。引擎有竞争或模块不完整时，单靠布局无法接管。已有有效输入时图可不活动。 |
+| `dx11.audit` | `depth_direction_known` 是远近方向，`depth_orientation_known` 是相对当前时域颜色的行序。运动编码审核、相机相位 `phase_known`、运动是否含抖动 `motion_convention_known` 分开判定。只在对应判定成立时解释 `depth_flipped` 和 `raw_includes_jitter`。 |
+| `dx11.audit.motion_checks`、`motion_receipts`、`motion_deliveries` | 依次为尝试非阻塞读取、取得当帧覆盖回执和发布给下游的次数。可用时 `coverage` 按像素区分游戏、重建和未知。缺少回执时不沿用上帧计数。 |
+| `outputs[].consumers` | 在 NR、SR、FG 各自的消费点记录实际使用的运动和深度。图命中、发布和准备引导均不能代替消费记录。 |
+
+采集拒绝时检查 `samples[].rejected.scene_feed.error`。DX11 最多排队 4 个未完成的 GPU 样本，暂存和待写数据共用 512 MiB 预算，单次文件数据上限 2 GiB。遇到 `texture_budget` 时缩小区域或减少帧数，完整重采后再分析。对照臂保持有效区域和规则一致，保留证据不足的独立样本。
+
 进档后验证单项热切时，准备 `--mode read --toggle taa --samples static` 或 `--mode read --toggle motion --samples static`。每个样本依据 `scene_feed.requested` 中的初值反向切换一次再恢复，不能同时使用 `--measure`。前者切换 `NRSceneTAA`，启用后按合格 Pass 的实际尺寸选择 DLAA 或 DLSS SR。后者在 `NRSceneMotionPolicy` 的自动（0）与只用估算（1）之间切换，要求 `NRTemporalGuideEstimation=true`。脚本不会自行开启估算。
 
 核对 `scene-feed.json` 每个样本的 `before`、`after`、`restored`，以及 `set` 和 `restore` 的业务回执。每个阶段均保留原始读回、累计计数和 QPC，选 `turn` 时各阶段均转镜一次。缺少完整请求值、其余算法／输入／后端发生变化、失去保护或恢复未确认均无法完成。等待稳定和设置确认只用于核实请求值，实际交付另查累计变化与输出记录。

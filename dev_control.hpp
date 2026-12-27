@@ -762,6 +762,35 @@ inline Json SceneCapture(const Json& request) {
                       {"cpu_us", {{"decode", pass.decode_us}, {"gate", pass.gate_us},
                                   {"evaluate", pass.evaluate_us}, {"write", pass.write_us}}},
                       {"constants", scene_feed::dx11::ConstantStatus()}};
+    const auto& engine = pass.engine;
+    result["dx11"]["engine"] = {
+        {"id", scene_feed::engine::Name(engine.id)}, {"family", scene_feed::engine::FamilyName(engine.family)},
+        {"confidence", scene_feed::engine::ConfidenceName(engine.confidence)},
+        {"strong", engine.strong}, {"weak", engine.weak}, {"competing", engine.ambiguous},
+        {"major", engine.major}, {"minor", engine.minor}, {"modules_complete", engine.modules_complete},
+        {"matches", pass.engine_matches}, {"decoded", pass.engine_decodes}};
+    result["dx11"]["graph"] = scene_feed::dx11::GraphStatus();
+    result["dx11"]["audit"] = {
+        {"active", pass.audit_active}, {"observations", pass.audited}, {"depth_frames", pass.depth_deliveries}};
+    if (pass.audit_active) {
+      result["dx11"]["audit"].update({
+          {"state", ::scene_feed::live_policy::AuditStateName(pass.audit_state)},
+          {"pairs", pass.audit_pairs}, {"skipped", pass.audit_skipped}, {"ratio", pass.audit_ratio},
+          {"flip_known", pass.flip_known}, {"partial_motion", pass.partial_motion},
+          {"depth_direction_known", pass.depth_direction_known}, {"camera_frames", pass.camera_frames},
+          {"depth_orientation_known", pass.depth_orientation_known}, {"depth_flipped", pass.depth_flipped},
+          {"watch_windows", pass.watch_windows}, {"motion_losses", pass.motion_losses},
+          {"jitter_candidates", pass.jitter_candidates}, {"jitter_period", pass.jitter_period},
+          {"phase_known", pass.phase_known}, {"camera_pair", pass.camera_pair},
+          {"motion_convention_known", pass.convention_known}, {"convention_votes", pass.convention_votes},
+          {"raw_includes_jitter", pass.raw_includes_jitter},
+          {"motion_checks", pass.motion_checks}, {"motion_receipts", pass.motion_receipts},
+          {"motion_deliveries", pass.motion_deliveries}});
+      if (pass.native_pixels || pass.reconstructed_pixels || pass.unknown_pixels) {
+        result["dx11"]["audit"]["coverage"] = {
+            {"game", pass.native_pixels}, {"reconstructed", pass.reconstructed_pixels}, {"unknown", pass.unknown_pixels}};
+      }
+    }
     for (const auto& slot : outputs) {
       if (!slot.frame.output) continue;
       const auto& plan = slot.plan;
