@@ -513,13 +513,13 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
 
     auto readback = gpu.CreateTextureTransfer(output.Get());
     const std::vector<uint8_t> empty(OUTPUT_WIDTH * OUTPUT_HEIGHT * sizeof(Pixel));
-    const auto clear_output = [&] {
+    const auto restore_source = [&](const std::vector<uint8_t>& contents) {
       gpu.Transition(output.Get(), OUTPUT, D3D12_RESOURCE_STATE_COPY_DEST);
-      gpu.UploadTexture(output.Get(), readback, empty.data(), empty.size(), OUTPUT_WIDTH * sizeof(Pixel));
+      gpu.UploadTexture(output.Get(), readback, contents.data(), contents.size(), OUTPUT_WIDTH * sizeof(Pixel));
       gpu.Transition(output.Get(), D3D12_RESOURCE_STATE_COPY_DEST, OUTPUT);
     };
     const auto record = [&](bool startup = false, int expected_quality = NVSDK_NGX_PerfQuality_Value_MaxQuality) {
-      clear_output();
+      restore_source(empty);
       const auto before = sr::Snapshot();
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
       auto result = sr::DispatchDx12(frame);
@@ -555,7 +555,7 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     // Use synthetic guide values and a real queue point for their upload.
     // Exercise both production DLAA lists, the actual 1:1 NGX feature and
     // its RGB draw on the native owner queue while translated SR is live.
-    const auto edit_with_dlaa = [&](bool owned) {
+    const auto edit_with_dlaa = [&](bool owned, backend::MotionSourceDx12 motion_input, client::DepthBindingDx12 depth_input) {
       auto session = dlss::SessionDx12::ForDevice(identity);
       auto* runtime = session ? session->Read(nullptr) : nullptr;
       Check(runtime != nullptr && runtime->initialized_here == owned && runtime->outputs == 1
@@ -592,6 +592,12 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
                 && preparation.CompletedFeature() != nullptr, "real DLAA preparation and submission");
       const auto* prepared = *preparation.CompletedFeature();
       Check(prepared != nullptr, "retain the prepared DLAA feature for the shared provider check");
+      const bool supplied_depth = depth_input == client::DepthBindingDx12::NATIVE;
+      if (supplied_depth) {
+        std::vector<float> pattern(WIDTH * HEIGHT);
+        for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = (i % WIDTH < WIDTH / 2) ? .25f : .75f;
+        upload(depth.Get(), pattern);
+      }
       for (auto* resource : {motion.Get(), depth.Get()}) {
         gpu.Transition(resource, INPUT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       }
@@ -610,10 +616,10 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
       delivery.guides = {.result = backend::Result::READY, .motion = motion.Get(), .depth = depth.Get(),
           .source_generation = 1, .source_sequence = 1, .width = WIDTH, .height = HEIGHT,
           .motion_ready = true, .depth_ready = true};
-      // Both use the uploaded synthetic guides. Exercise estimated material
-      // on the first owner and normalized game material on the other.
-      delivery.motion_source = owned ? backend::MotionSourceDx12::NV_ESTIMATED : backend::MotionSourceDx12::NATIVE;
-      delivery.depth_binding = owned ? client::DepthBindingDx12::FIXED_PLANE : client::DepthBindingDx12::NATIVE;
+      // The normalized textures are synthetic. Vary their source fields
+      // independently of each other and of the SDK session's owner.
+      delivery.motion_source = motion_input;
+      delivery.depth_binding = depth_input;
       delivery.fence = lane.fence;
       delivery.value = 1;
       lane.slots[0] = std::make_unique<client::GuideSubmission::Slot>();
@@ -623,17 +629,22 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
       struct Turn {
         dlss::RuntimeDx12* runtime;
         dlss::ContextDx12** prepared;
+        backend::MotionSourceDx12 expected_motion;
+        client::DepthBindingDx12 expected_depth;
+        ID3D12Resource* motion;
+        ID3D12Resource* depth;
         dlss::PresentDx12 edit;
         bool recorded = false;
         bool committed = false;
-      } turn{runtime, preparation.CompletedFeature()};
+      } turn{runtime, preparation.CompletedFeature(), motion_input, depth_input, motion.Get(), depth.Get()};
       const client::SceneEditDx12 edit{
           .context = &turn, .recording_device = runtime->device.Get(),
           .record = +[](void* context, ID3D12CommandQueue* queue, const backend::FrameDx12& source,
                         const backend::OutputDx12& guides, backend::MotionSourceDx12 origin, client::DepthBindingDx12 depth) noexcept {
             auto& state = *static_cast<Turn*>(context);
             const bool supplied = origin == backend::MotionSourceDx12::NATIVE;
-            if (supplied != (depth == client::DepthBindingDx12::NATIVE)) return false;
+            if (origin != state.expected_motion || depth != state.expected_depth
+                || guides.motion != state.motion || guides.depth != state.depth) return false;
             const auto result = state.edit.Record(state.runtime, {
                 .commands = source.commands, .queue = queue, .source = &source, .guides = &guides,
                 .shaders = {.prepare = {__temporal_native_dlaa_prepare.data(), __temporal_native_dlaa_prepare.size()},
@@ -659,11 +670,15 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
       for (auto* resource : {motion.Get(), depth.Get()}) {
         gpu.Transition(resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, INPUT);
       }
+      if (supplied_depth) upload(depth.Get(), std::vector<float>(WIDTH * HEIGHT, .5f));
       gpu.RecordTextureReadback(output.Get(), readback);
       submit();
       image();
       // The edit owns the transferred context until Destroy below.
       ReportProxyImage(directory, before, *prepared);
+      std::cout << "SR Present DLAA guides=MOCK evaluation=NATIVE_NGX readback=NATIVE_GPU motion="
+                << (motion_input == backend::MotionSourceDx12::NATIVE ? "supplied" : "flow")
+                << " depth=" << (depth_input == client::DepthBindingDx12::NATIVE ? "supplied" : "plane") << '\n';
       Check(lane.fence->GetCompletedValue() >= 2 && turn.edit.Destroy().result == dlss::Result::READY
                 && runtime->outputs == 1 && sr::Snapshot().evaluations == before.evaluations,
             "retiring the DLAA output leaves the original SR feature intact");
@@ -686,8 +701,12 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     submit();
     check_model();
     ReportDriver();
-    image();
-    if (proxy) edit_with_dlaa(true);
+    const auto source_pixels = image();
+    if (proxy) {
+      edit_with_dlaa(true, backend::MotionSourceDx12::NV_ESTIMATED, client::DepthBindingDx12::FIXED_PLANE);
+      restore_source(source_pixels);
+      edit_with_dlaa(true, backend::MotionSourceDx12::NV_ESTIMATED, client::DepthBindingDx12::NATIVE);
+    }
     invalid = frame;
     invalid.output.x = 1;
     Check(sr::DispatchDx12(invalid) == sr::DispatchResult::BYPASS && sr::Snapshot().evaluations == 1,
@@ -840,28 +859,73 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     submit();
     const auto original = image();
     if (proxy) {
-      edit_with_dlaa(false);
+      edit_with_dlaa(false, backend::MotionSourceDx12::NATIVE, client::DepthBindingDx12::FIXED_PLANE);
+      restore_source(original);
+      edit_with_dlaa(false, backend::MotionSourceDx12::NATIVE, client::DepthBindingDx12::NATIVE);
       std::cout << "SR proxy native_first=passed proxy_first=passed guides=MOCK\n";
     }
     {
       const addon::RuntimeLock lock(native::runtime_mutex);
       Check(native::EnsureDirectRuntime(gpu.list.Get()) && native::core_evaluate_feature != nullptr,
             "load real NR after SR-only processing");
-      native_runtime_evaluate = native::core_evaluate_feature;
-      native::core_evaluate_feature = ObserveNativeRuntimeEvaluation;
     }
-    native::enabled = true;
-    frame.reset = true;
-    for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 8 && native_runtime_evaluations.empty(); ++attempt) {
-      Check(record() == token, "enabling NR does not duplicate or rebuild the game's SR");
-      submit();
+    {
+      // Creation and first Evaluate are on separate recordings. Observe the
+      // selected slot once, after any Core-to-signed fallback has completed.
+      const auto* devices = sr::internal::registry.devices;
+      Check(devices && devices->streams.size() == 1 && devices->streams.front().binding == token
+                && devices->streams.front().dlss && devices->streams.front().dlss->feature,
+            "identify the translated SR owning this NR slot");
+      struct NrObservation {
+        const NVSDK_NGX_Handle* source;
+        const NVSDK_NGX_Handle* model = nullptr;
+        native::DirectEvaluateFn original = nullptr;
+        native::DirectEvaluateFn previous = native_runtime_evaluate;
+        bool was_enabled = native::enabled.exchange(true);
+
+        ~NrObservation() {
+          const addon::RuntimeLock lock(native::runtime_mutex);
+          native::enabled = was_enabled;
+          native_runtime_evaluate = previous;
+          const auto owner = native::features.find(source);
+          if (model == nullptr || owner == native::features.end()) return;
+          auto& slot = owner->second.slots[0];
+          if (slot.handle == model && slot.evaluate_feature == ObserveNativeRuntimeEvaluation) {
+            slot.evaluate_feature = original;
+          }
+        }
+      } observation{devices->streams.front().dlss->feature};
+      Check(native_runtime_evaluations.empty() && native_runtime_evaluation_results.empty(),
+            "no NR evaluations during SR-only processing");
+      const auto before = native::successful_evaluations.load();
+      frame.reset = true;
+      for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 8 && native_runtime_evaluations.empty(); ++attempt) {
+        Check(record() == token, "enabling NR does not duplicate or rebuild the game's SR");
+        submit();
+        if (observation.model != nullptr) continue;
+        const addon::RuntimeLock lock(native::runtime_mutex);
+        const auto owner = native::features.find(observation.source);
+        if (owner == native::features.end()) continue;
+        auto& slot = owner->second.slots[0];
+        if (slot.handle == nullptr) continue;
+        Check(!native::direct_api.private_instance && slot.evaluate_feature != nullptr
+                  && slot.evaluate_feature != ObserveNativeRuntimeEvaluation
+                  && slot.evaluate_feature == (slot.via_core ? native::core_evaluate_feature : native::direct_api.evaluate),
+              "NR retained the actual Evaluate entry of its creating family");
+        observation.model = slot.handle;
+        observation.original = std::exchange(slot.evaluate_feature, ObserveNativeRuntimeEvaluation);
+        native_runtime_evaluate = observation.original;
+        std::cout << "SR NR observation family=" << (slot.via_core ? "core" : "signed") << '\n';
+      }
+      Check(native_runtime_evaluations.size() == 1 && native_runtime_evaluation_results.size() == 1
+                && NVSDK_NGX_SUCCEED(native_runtime_evaluation_results.front())
+                && native_runtime_evaluations.front().model == observation.model
+                && native_runtime_evaluations.front().motion == motion.Get()
+                && native_runtime_evaluations.front().depth == depth.Get()
+                && native::successful_evaluations.load() == before + 1,
+            "real NR evaluated once with the original motion and depth");
+      Check(image() != original, "downstream read contains the edited output");
     }
-    Check(native_runtime_evaluations.size() == 1 && NVSDK_NGX_SUCCEED(native_runtime_evaluation_results.back())
-              && native_runtime_evaluations.back().motion == motion.Get()
-              && native_runtime_evaluations.back().depth == depth.Get() && native::successful_evaluations.load() != 0,
-          "real NR evaluated once with the original motion and depth");
-    Check(image() != original, "downstream read contains the edited output");
-    native::enabled = false;
     // Exercise a rejected API call separately from the real GPU evidence.
     // An estimate user acquires the same session while SR owns the device.
     {
@@ -905,7 +969,7 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
         const bool translated = step == 1 || step == 3;
         const bool rejected = step == 4;
         sr::enabled = (step != 0 && step != 2);
-        clear_output();
+        restore_source(empty);
         for (auto* input : {color.Get(), motion.Get(), depth.Get()}) {
           gpu.Transition(input, INPUT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
@@ -1153,7 +1217,7 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
               && NVSDK_NGX_SUCCEED(feature->parameters->Get(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, &caller_preset))
               && caller_quality == NVSDK_NGX_PerfQuality_Value_MaxPerf && caller_preset == 10,
           "keep the game's Performance mode and restore its original preset");
-    clear_output();
+    restore_source(empty);
     for (auto* resource : {color.Get(), motion.Get(), depth.Get()}) {
       gpu.Transition(resource, INPUT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }

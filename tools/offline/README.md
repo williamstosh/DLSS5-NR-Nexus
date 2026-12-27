@@ -54,6 +54,8 @@ HostRoot、ShaderIncludeDirectory、Fxc、EmbedFile 参数可显式指定已有�
 
 `-NativeFfxSrRuntimePath` 和 `-NativeXessSrRuntimePath` 可单独使用或省略。仅传入项目内已核准、带对应厂商有效签名的 `amd_fidelityfx_dx12.dll` 和 `libxess.dll`。测试按绝对路径直接读取，记录 `sr-provider-inputs.json` 中的路径与 SHA-256。FFX 还需要 `-FidelityFxIncludeDirectory` 指向 FidelityFX 1.1.4 的 `ffx-api/include`，默认使用项目已准备的依赖。
 
+使用 `-NativeReShadeHostPath` 指向项目已准备的 ReShade Add-on DLL，可同时验证两种设备初始化顺序。核对四条 `SR Present DLAA` 记录。运动分别模拟游戏输入与光流，深度分别使用非均匀的归一化纹理和固定平面。每种设备顺序的两次测试使用相同的起始颜色，分别核对传入的纹理、真实 NGX 提交与 GPU 写回。此项不运行游戏发现或真实光流。
+
 在 `fg-native/sr-runtime-dx12.stdout.log` 核对 `PASS case=sr-runtime-dx12 evidence=NATIVE_NGX+NATIVE_GPU`。每个指定的库还须有一条 `SR provider=FFX OFF_ON_OFF=passed` 或 `SR provider=XeSS OFF_ON_OFF=passed`，覆盖原算法、DLSS 接管、切回、失败后恢复及下游读取。游戏后处理和最终送显另行验证。
 
 传入 FFX 库时，`SR FFX Performance=480x270 returned=640x360 ratio=2->1.5` 表示只给性能档设置 66.67% 后，倍率和分辨率查询一致，平衡档维持原值。夹具在固定大小的输入纹理中依次提交 480×270、640×360、480×270 有效区域，输出固定 960×540。三次 `SR FFX readback` 在输出中线 x=560 的红减绿应依次为正、负、正，用于核对应用实际读到的图像区域。原生 `SR NGX query` 分别记录 Performance 的原推荐、原动态范围、返回值和未修改的 Quality。
