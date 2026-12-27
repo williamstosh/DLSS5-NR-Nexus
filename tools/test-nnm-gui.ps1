@@ -107,7 +107,7 @@ try{
    $record.result='FeedbackCopied';$record.elapsedMilliseconds=$timer.ElapsedMilliseconds;return
  }
  if($Action-eq'Preview'){
-   [void](WaitButton 'GameSettings' '' 60);$w=Element;Dump $w 'before-tree.json';Snap $w 'before.png'
+   [void](WaitButton 'InstallNexus' '' 60);$w=Element;Dump $w 'before-tree.json';Snap $w 'before.png'
    Invoke (WaitButton 'GameSettings' '' 15)
    $until=[DateTime]::UtcNow.AddSeconds(15);do{$d=ConfigDialog;if(!$d){Start-Sleep -Milliseconds 250}}while(!$d-and[DateTime]::UtcNow-lt$until)
    if(!$d){throw 'Configuration preview did not load'}
