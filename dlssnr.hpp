@@ -7515,7 +7515,7 @@ inline void ReleaseAdaptiveStandby(AdaptiveFeatureCache* cache, bool retire) {
   }
 }
 
-inline void ReleaseAdaptiveCache(FeatureState* state, bool retire) {
+inline void ReleaseAdaptiveCache(FeatureState* state, bool retire, bool keep_upper = false) {
   auto cache = std::exchange(state->adaptive_cache, nullptr);
   if (cache == nullptr) return;
   if (cache->resident && adaptive_resident_session.lock() == state->adaptive_session) {
@@ -7528,6 +7528,7 @@ inline void ReleaseAdaptiveCache(FeatureState* state, bool retire) {
     }
   }
   ReleaseAdaptiveStandby(cache.get(), retire);
+  if (keep_upper && cache->active == 0) return;
   ReleaseAllNrSlots(*state, retire);
   ReleaseCom(state->norm.commit);
   for (auto it = worksets.begin(); it != worksets.end();) {
@@ -15690,6 +15691,7 @@ inline void SelectAdaptiveTier(FeatureState* feature, const NVSDK_NGX_Handle* ha
   if (resident != nullptr && resident != session) {
     if (feature->adaptive_cache != nullptr) ReleaseAdaptiveCache(feature, true);
     frame->enabled = false;
+    frame->waiting_for_residency = true;
     frame->slot = 0;
     frame->sizes = frame->upper;
     session->ResetMeasurements();

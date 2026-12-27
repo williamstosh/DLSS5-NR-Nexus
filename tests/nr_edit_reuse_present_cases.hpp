@@ -2562,6 +2562,67 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
           native::nr_adaptive_enabled = false;
           compatible_frame();
           native::nr_adaptive_enabled = true;
+          continue;
+        }
+
+        // Keep adaptive enabled through the live fallback -> native -> fallback
+        // round trip. A single contrary frame must not evict either collection.
+        for (const bool next_sdk : {true, false}) {
+          const auto* const previous_handle = present_stream.Handle(next_sdk);
+          const auto* const next_handle = present_stream.Handle(!next_sdk);
+          const auto previous = native::features.at(previous_handle).adaptive_session;
+          const auto cache = native::features.at(previous_handle).adaptive_cache;
+          Check(previous != nullptr && previous->TargetReady() && cache != nullptr && cache->resident
+                    && native::adaptive_resident_session.lock() == previous,
+                "a live Present arm starts the turn with a prepared collection");
+          const auto* const upper = (cache->active == 0 ? native::features.at(previous_handle)
+                                                       : cache->tiers[0].state).slots[0].handle;
+          const auto deliver = [&](bool sdk) {
+            const auto before = stats();
+            if (sdk) evaluate_sr(false, false);
+            const auto edited = compatible_frame();
+            const auto after = stats();
+            if (after.base_outputs == before.base_outputs) return false;
+            Check(after.base_outputs == before.base_outputs + 1 && after.calls > before.calls
+                      && current_application() && present_stream.real_guides == sdk
+                      && edited != std::vector(size * size, GAME_PIXEL),
+                  "the current guides and NR color switch before the adaptive reservation");
+            return true;
+          };
+          Check(deliver(next_sdk) && deliver(!next_sdk)
+                    && native::features.at(previous_handle).adaptive_cache == cache
+                    && native::adaptive_resident_session.lock() == previous && previous->TargetReady(),
+                "a transient availability change keeps the prepared collection");
+          uint32_t deliveries = 0;
+          bool ready = false;
+          bool failed_signal = false;
+          for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 24; ++attempt) {
+            if (!failed_signal && deliveries + 1 == native::kContractDebounceFrames) {
+              signal_fault::fail_signal = true;
+              Check(!deliver(next_sdk) && !signal_fault::fail_signal
+                        && native::adaptive_resident_session.lock() == previous,
+                    "a failed Signal does not count toward retiring the prior reservation");
+              failed_signal = true;
+              continue;
+            }
+            if (!deliver(next_sdk)) continue;
+            if (++deliveries < native::kContractDebounceFrames) {
+              Check(native::adaptive_resident_session.lock() == previous,
+                    "a short run cannot retire the original reservation");
+              continue;
+            }
+            const auto& next = native::features.at(next_handle).adaptive_session;
+            ready = next != nullptr && native::adaptive_resident_session.lock() == next && next->TargetReady()
+                && next->ladder.count == 2 && next->status.applied == next->status.upper
+                && next->applied_generation == next->status.generation;
+            if (ready) break;
+          }
+          const auto& inactive = native::features.at(previous_handle);
+          Check(ready && failed_signal && inactive.adaptive_cache == nullptr
+                    && upper != nullptr && inactive.slots[0].handle == upper,
+                "the new arm prepares both tiers without a toggle and keeps the former upper model warm");
+          std::cout << "ADAPTIVE_PRESENT_HOT_TURN evidence=WARP+MOCK sdk=" << next_sdk
+                    << " transient_retained=1 warm_upper=1 deliveries=" << deliveries << '\n';
         }
       }
     }

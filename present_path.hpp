@@ -1230,6 +1230,7 @@ struct PresentStream {
   stage_plan::Plan mixed_plan;
   uint8_t handle_key = 0;
   uint8_t neutral_handle_key = 0;
+  uint32_t adaptive_waiting_deliveries = 0;
   const NVSDK_NGX_Handle* Handle(bool neutral_model = false) const {
     return reinterpret_cast<const NVSDK_NGX_Handle*>(neutral_model ? &neutral_handle_key : &handle_key);
   }
@@ -6392,6 +6393,32 @@ inline bool ResumeOrdinaryPresentLocked(ID3D12GraphicsCommandList* command_list 
   return true;
 }
 
+// Guide availability switches models immediately. Only retire the other
+// model's adaptive reservation after a sustained run of successful deliveries.
+// The next frame must still acquire its own reservation and GPU receipts.
+inline void ObservePresentAdaptiveDelivery(PresentStream& stream, bool neutral_model,
+                                          const adaptive_resolution::Frame& frame) {
+  if (!frame.waiting_for_residency) {
+    stream.adaptive_waiting_deliveries = 0;
+    return;
+  }
+  const auto other = features.find(stream.Handle(!neutral_model));
+  if (other == features.end() || other->second.adaptive_cache == nullptr
+      || !other->second.adaptive_cache->resident || other->second.adaptive_session == nullptr
+      || other->second.adaptive_session != adaptive_resident_session.lock()) {
+    stream.adaptive_waiting_deliveries = 0;
+    return;
+  }
+  if (++stream.adaptive_waiting_deliveries < kContractDebounceFrames) return;
+  stream.adaptive_waiting_deliveries = 0;
+  auto& inactive = other->second;
+  const bool keep_upper = !inactive.adaptive_cache->failed && AdaptiveFallbackReady(inactive, *inactive.adaptive_cache, 0);
+  if (keep_upper) ActivateAdaptiveTier(&inactive, 0);
+  ReleaseAdaptiveCache(&inactive, true, keep_upper);
+  inactive.adaptive_session->InvalidateSampling();
+  inactive.adaptive_session.reset();
+}
+
 // The ordinary route and B1 share the same private Present recording and ring.
 // Caller owns the NGX turn and runtime_mutex. A null API queue is used by the
 // native GPU fixture, which has no earlier ReShade add-on work to flush.
@@ -7276,6 +7303,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   if (target.adaptive_output && signaled && (!identified_frame || frame_ordered)
       && recording.adaptive_delivery.complete && recording.output_ready && recording.group_complete) {
     ResolveAdaptiveDelivery(recording.adaptive_delivery, true);
+    ObservePresentAdaptiveDelivery(stream, neutral_model, recording.adaptive_delivery.frame);
     adaptive_delivered = true;
   }
   if (!signaled && target.adaptive_output && recording.adaptive_delivery.frame.session != nullptr) {

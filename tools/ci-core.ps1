@@ -54,6 +54,8 @@ $adaptiveContractReceipts = @{
     'nr-edit-reuse-present-contracts'=@(
         '^ADAPTIVE_DELIVERY_PRESENT evidence=WARP\+MOCK failed_signal_writes=1 recovered_reset=1 failed_claims=0 application_claims=2 sr_claims=0$'
         '^ADAPTIVE_DELIVERY_PRESENT_NATIVE evidence=WARP\+MOCK failed_signal_writes=1 recovered_reset=1 failed_claims=0 application_claims=2 sr_claims=0$'
+        '^ADAPTIVE_PRESENT_HOT_TURN evidence=WARP\+MOCK sdk=1 transient_retained=1 warm_upper=1 deliveries=\d+$'
+        '^ADAPTIVE_PRESENT_HOT_TURN evidence=WARP\+MOCK sdk=0 transient_retained=1 warm_upper=1 deliveries=\d+$'
         '^ADAPTIVE_OUTPUT_SOURCE evidence=WARP\+MOCK framed_tags=1 legacy_tags=1 actual_sr=1 release_revoked=1$'
         '^ADAPTIVE_OUTPUT_NGX evidence=WARP\+MOCK stages=Render,Upscaled intermediate=1 full_copy=1 rejected_partial_recording_unsubmitted=1$'
     )

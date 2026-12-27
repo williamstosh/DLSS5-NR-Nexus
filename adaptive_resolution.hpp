@@ -997,6 +997,7 @@ struct Frame {
   uintptr_t output_identity = 0;
   bool enabled = false, measure = false, preparing = false, immediate = true;
   bool upper_capacity = false;
+  bool waiting_for_residency = false;
   bool paired = false;
   uint64_t pair_first_frame = 0, sampling_generation = 0;
   uint64_t comparison_generation = 0;
