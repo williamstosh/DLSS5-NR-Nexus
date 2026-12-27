@@ -15,12 +15,111 @@ param(
     [string]$TestStoreRoot,
     [ValidateSet('Follow','Borderless')][string]$FullscreenMode,
     [ValidateSet('ddraw','dx2','dx3','dx5','dx6','dx7','dx8','dx8.1','dx9','glide','glide2','glide3')][string]$LegacyApi,
-    [ValidateSet('d3d8to9','DXVK','dgVoodoo')][string]$Adapter
+    [ValidateSet('d3d8to9','DXVK','dgVoodoo')][string]$Adapter,
+    [ValidateSet('dgvoodoo-dx11','dgvoodoo-glide-dx11','d3d8to9','dxvk-dx8','dgvoodoo-dx12','dgvoodoo-glide-dx12','dgvoodoo-dx9-dx11','dgvoodoo-dx9-dx12')][string]$GraphicsRoute,
+    [string]$ConverterCache,
+    [string]$ConverterArchive,
+    [switch]$AcceptDependencies,
+    [ValidateSet('Download','ConverterFirst','ConverterLast','BridgeFirst','BeforeCommit','AfterCommit')][string]$TestFailureStep,
+    [switch]$TestInterrupt
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot '../Vulkan/GameFiles.ps1')
 . (Join-Path $PSScriptRoot 'Inspect.ps1')
+
+function Get-BridgeHashTable($Object) {
+    if ($Object -is [Collections.IDictionary]) { return $Object }
+    return ($Object | ConvertTo-Json -Depth 8 | ConvertFrom-Json -AsHashtable)
+}
+
+# A separate receipt records the converter, not a ReShade proxy. Validate the
+# complete declared member set before admitting its paths to the shared journal.
+function Assert-BridgeDependencyRecord($Dependency) {
+    if (!$Dependency -or $Dependency.exe -ine $exe -or $Dependency.bits -notin 32,64 -or
+        $Dependency.owner -ne 'created-for-this-install' -or $Dependency.operation -notmatch '^[0-9a-f]{32}$') {
+        throw 'Invalid Bridge converter ownership record.'
+    }
+    $expected = Get-BridgeLegacyHashes $Dependency.adapter $Dependency.bits
+    $asset = Get-BridgeConverterAsset $Dependency.adapter
+    if ($Dependency.version -ne $asset.version) { throw 'Unexpected owned converter version.' }
+    $files = Get-BridgeHashTable $Dependency.hashes
+    $glides = @($files.Keys | Where-Object { $_ -in 'glide.dll','glide2x.dll','glide3x.dll' })
+    $members = @(Get-BridgeRouteMembers $Dependency.api $Dependency.adapter $Dependency.bits $Dependency.renderer $glides)
+    $route = switch ($Dependency.adapter) {
+        'dgVoodoo' {
+            $prefix = if ($Dependency.api -like 'glide*') { 'dgvoodoo-glide-' } elseif ($Dependency.api -eq 'dx9') { 'dgvoodoo-dx9-' } else { 'dgvoodoo-' }
+            $prefix + $Dependency.renderer.ToLowerInvariant().Replace('d3d','dx')
+        }
+        'd3d8to9' { 'd3d8to9' }
+        'DXVK' { 'dxvk-dx8' }
+    }
+    if ($Dependency.route -ne $route -or ($Dependency.adapter -eq 'DXVK' -and $Dependency.api -notin 'dx8','dx8.1')) { throw 'Unexpected owned converter route.' }
+    if ($Dependency.adapter -eq 'dgVoodoo') { $members += 'dgVoodoo.conf' }
+    if ($members.Count -ne $files.Count -or @($members | Where-Object { !$files.Contains($_) }).Count) {
+        throw 'Unexpected owned converter members.'
+    }
+    foreach ($name in $members) {
+        if ($files[$name] -notmatch '^[0-9a-f]{64}$' -or ($name -like '*.dll' -and $files[$name] -ine $expected[$name])) {
+            throw "Unexpected owned converter hash. $name"
+        }
+    }
+    return $files
+}
+
+function Get-BridgeConverterDestination([string]$Relative, $Dependency) {
+    $files = Assert-BridgeDependencyRecord $Dependency
+    if (!$files.Contains($Relative)) { throw "Unexpected converter destination $Relative" }
+    return Get-NexusFullPath (Join-Path $gameDir $Relative)
+}
+
+function Get-BridgeConverterInputs($Plan, [string]$Archive, [string]$Stage) {
+    $asset = $Plan.asset
+    if ((Get-NexusHash $Archive) -ine $asset.sha256 -or (Get-Item -LiteralPath $Archive).Length -ne $asset.bytes) {
+        throw "Converter archive verification failed: $($asset.name)"
+    }
+    [void][IO.Directory]::CreateDirectory($Stage)
+    $zip = if ($asset.format -eq 'zip') { [IO.Compression.ZipFile]::OpenRead($Archive) }
+    try {
+        foreach ($member in $Plan.members) {
+            $target = Join-Path $Stage $member.name
+            switch ($asset.format) {
+                'zip' {
+                    $entries = @($zip.Entries | Where-Object FullName -CEQ $member.entry)
+                    if ($entries.Count -ne 1) { throw "Missing or ambiguous converter member $($member.entry)" }
+                    [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], $target)
+                }
+                'tar.gz' {
+                    # Only extract the exact selected member from the digest-pinned archive.
+                    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32/tar.exe'))
+                    $start.UseShellExecute = $false; $start.RedirectStandardOutput = $true
+                    foreach ($arg in '-xOf', $Archive, $member.entry) { $start.ArgumentList.Add($arg) }
+                    $process = [Diagnostics.Process]::Start($start)
+                    try {
+                        $stream = [IO.File]::Create($target)
+                        try { $process.StandardOutput.BaseStream.CopyTo($stream) } finally { $stream.Dispose() }
+                        $process.WaitForExit()
+                        if ($process.ExitCode) { throw "Cannot extract converter member $($member.entry)" }
+                    } finally { $process.Dispose() }
+                }
+                'dll' { [IO.File]::Copy($Archive, $target) }
+                default { throw 'Unsupported converter archive format.' }
+            }
+            if ((Get-NexusHash $target) -ine $member.sha256 -or (Get-BridgeImage $target -Dll).bits -ne $Plan.legacy.bits) {
+                throw "Converter member verification failed: $($member.name)"
+            }
+        }
+        if ($Plan.configName) { [IO.File]::WriteAllText((Join-Path $Stage $Plan.configName), $converterConfig) }
+        $actual = Get-BridgeLegacyAdapter $Stage $Plan.legacy.bits $Plan.legacy.api $Plan.legacy.adapter $Plan.renderer @($Plan.members.name)
+        foreach ($name in $Plan.legacy.hashes.Keys) {
+            if ($actual.hashes[$name] -ine $Plan.legacy.hashes[$name]) { throw "Staged graphics adapter changed. $name" }
+        }
+    } finally { if ($zip) { $zip.Dispose() } }
+}
+
+function Invoke-BridgeTestPoint([string]$Step) {
+    if ($TestFailureStep -eq $Step) { throw "Test interruption at $Step" }
+}
 
 function Get-BridgeDestination([string]$Relative) {
     Assert-BridgeRelativePath $Relative
@@ -83,7 +182,7 @@ function Test-BridgeWglReference([string]$Entry) {
 
 function Get-BridgeRhiMarker([string]$Directory, [bool]$Converted) {
     # The RHI bridge can have a valid receipt even if its shared manifest is lost.
-    $markers = @('NR-Nexus-Carrier/rhi-bridge-install.json','NR-Nexus-Carrier/NR-Nexus/rhi-nr-nexus.txt')
+    $markers = @('.rhi-nexus-bridge-pending.json','NR-Nexus-Carrier/rhi-bridge-install.json','NR-Nexus-Carrier/NR-Nexus/rhi-nr-nexus.txt')
     if ($Converted) {
         $markers += 'rhi_install.txt','.rhi-legacy-graphics.json','.rhi-legacy-graphics.pending','RDXC_VULKAN_FOOTPRINT'
     }
@@ -92,10 +191,53 @@ function Get-BridgeRhiMarker([string]$Directory, [bool]$Converted) {
     }
 }
 
+function Read-BridgeGraphicsLinks([string]$Directory, $Ownership) {
+    $path = Get-NexusFullPath (Join-Path $Directory '.rhi-graphics-dependencies.json')
+    $hash = Get-NexusHash $path
+    $links = @()
+    if ($hash) {
+        $links = @(Get-Content -Raw -LiteralPath $path | ConvertFrom-Json)
+        foreach ($link in $links) {
+            if (!$link.Plugin -or $link.Executable -ne [IO.Path]::GetFileName($link.Executable) -or
+                $link.Bits -notin 32,64 -or $link.Route -notin 'dgvoodoo-dx11','dgvoodoo-glide-dx11','d3d8to9','dxvk-dx8',
+                    'dgvoodoo-dx12','dgvoodoo-glide-dx12','dgvoodoo-dx9-dx11','dgvoodoo-dx9-dx12' -or
+                $link.Pending -isnot [bool]) { throw 'Invalid RHI graphics dependency link.' }
+            if ($link.Pending) {
+                if ($Action -ne 'Inspect') { throw 'RHI owns a pending graphics dependency operation. Finish recovery in RHI.' }
+                $Ownership.method = 'RHI pending graphics dependency operation'
+            }
+            if ($link.Plugin -eq 'NrNexus') { $Ownership.method = 'NrNexus' }
+            if ($link.PSObject.Properties['Files'] -and $link.Files) {
+                foreach ($file in $link.Files.PSObject.Properties) {
+                    $relative = $file.Name.Replace('\','/')
+                    Assert-BridgeRelativePath $relative
+                    if ($file.Value -notmatch '^[0-9a-f]{64}$') { throw 'Invalid RHI graphics dependency hash.' }
+                    $Ownership.claims[$relative] = $true
+                }
+            }
+        }
+    } elseif ([IO.Directory]::Exists($path)) { throw 'Expected an RHI graphics dependency file.' }
+    $Ownership.records += [pscustomobject]@{path=$path;hash=$hash}
+    foreach ($name in '.rhi-legacy-graphics.json','.rhi-legacy-graphics.pending','RDXC_VULKAN_FOOTPRINT') {
+        $receipt = Get-NexusFullPath (Join-Path $Directory $name)
+        if ([IO.Directory]::Exists($receipt)) {
+            if ($Action -ne 'Inspect') { throw "RHI owns a graphics installation. $name" }
+            $Ownership.method = $name
+        }
+        $receiptHash = Get-NexusHash $receipt
+        if ($receiptHash -and $name -eq '.rhi-legacy-graphics.pending') {
+            if ($Action -ne 'Inspect') { throw 'RHI owns a pending graphics installation.' }
+            $Ownership.method = $name
+        }
+        $Ownership.records += [pscustomobject]@{path=$receipt;hash=$receiptHash}
+    }
+    return ,$links
+}
+
 function Assert-BridgeRhiUnchanged {
-    if (Get-BridgeRhiMarker $gameDir ([bool]$legacy)) { throw 'RHI owns the existing graphics installation.' }
+    if (Get-BridgeRhiMarker $gameDir ([bool]$LegacyApi)) { throw 'RHI owns the existing graphics installation.' }
     foreach ($record in $ownership.records) {
-        if ((Get-NexusHash $record.path) -ine $record.hash) {
+        if ((Get-NexusHash $record.path) -ine $record.hash -or [IO.Directory]::Exists($record.path)) {
             throw 'RHI ownership changed during this operation. Close RHI before retrying. Use Recover if a journal remains.'
         }
     }
@@ -113,7 +255,7 @@ function Select-BridgeHost([string]$Relative, [string]$Name, $Fallback) {
     return $Fallback
 }
 
-function Assert-BridgeAdapterUnchanged {
+function Assert-BridgeAdapterUnchanged([switch]$BeforeDeployment) {
     if ($externalProxy -and (Get-NexusHash (Get-BridgeDestination $externalProxy)) -ine $externalHash) {
         throw "Existing official ReShade changed during deployment. $externalProxy"
     }
@@ -121,7 +263,8 @@ function Assert-BridgeAdapterUnchanged {
         if (!$inputAdapter) { continue }
         foreach ($name in $inputAdapter.hashes.Keys) {
             $path = Get-NexusFullPath (Join-Path $gameDir $name)
-            if ((Get-NexusHash $path) -ine $inputAdapter.hashes[$name]) { throw "Graphics adapter changed during deployment. $name" }
+            $expected = if ($BeforeDeployment -and $freshDependency -and $inputAdapter -eq $legacy) { $null } else { $inputAdapter.hashes[$name] }
+            if ((Get-NexusHash $path) -ine $expected -or [IO.Directory]::Exists($path)) { throw "Graphics adapter changed during deployment. $name" }
         }
     }
 }
@@ -329,13 +472,25 @@ function Invoke-BridgeManagement {
             $Action -notin 'Inspect','Install','Update')) {
         throw 'Specify -LegacyApi, -Adapter and the output -Api together for Inspect, Install or Update.'
     }
+    if ($GraphicsRoute -and ($LegacyApi -or $Adapter -or $Api -ne 'Auto' -or $Action -notin 'Inspect','Install')) {
+        throw 'Use -GraphicsRoute for an automatic Inspect or new Install, not with explicit API parameters.'
+    }
+    if (($TestFailureStep -or $TestInterrupt) -and (!$TestStoreRoot -or $Action -ne 'Install' -or $WhatIf)) {
+        throw 'Fault injection requires an isolated install fixture.'
+    }
     $legacy = $null
+    $freshDependency = $null
+    $preparation = $null
+    $converterConfig = ''
+    $autoPlan = $null
     $builtInDxvk = $false
     $needImports = $Action -eq 'Inspect' -or ($Action -eq 'Install' -and $Api -eq 'Auto')
     $image = Get-BridgeImage $exe -InspectImports:$needImports
+    $exeHash = Get-NexusHash $exe
     $includeBin = $Action -eq 'Recover' -or (Test-BridgeRendererFolder (Join-Path $gameDir 'bin'))
     $includeWin64 = $Action -eq 'Recover' -or ($image.bits -eq 64 -and (Test-BridgeRendererFolder (Join-Path $gameDir 'bin/win64')))
     $ownership = Read-BridgeRhiOwnership $gameDir -IncludeBin:$includeBin -IncludeWin64:$includeWin64
+    $graphicsLinks = Read-BridgeGraphicsLinks $gameDir $ownership
     $marker = Get-BridgeRhiMarker $gameDir ([bool]$LegacyApi)
     if ($marker) { $ownership.method = $marker }
     $renderer = $null
@@ -377,13 +532,52 @@ function Invoke-BridgeManagement {
             $image.candidates += 'Vulkan'
         }
     }
+    $store = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'NR-Nexus/BridgeInstaller'
+    if ($TestStoreRoot) {
+        $sandbox = (Get-NexusFullPath $TestStoreRoot).TrimEnd('\')
+        if (!$exe.StartsWith("$sandbox\", [StringComparison]::OrdinalIgnoreCase) -or
+            ($Action -eq 'LaunchVulkan' -and !$WhatIf)) { throw 'Test isolation requires a local fixture. Launch is disabled.' }
+        $store = Join-Path $sandbox 'state'
+    }
+    $key = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($gameDir.ToUpperInvariant())))
+    $stateRoot = Get-NexusFullPath (Join-Path $store $key)
+    $ledger = Get-NexusFullPath (Join-Path $stateRoot 'ledger.json')
+    $journalPath = Get-NexusFullPath (Join-Path $stateRoot 'journal.json')
+    if ($ConverterCache -and ![IO.Path]::IsPathFullyQualified($ConverterCache)) { throw 'Use an absolute converter cache path.' }
+    if ($ConverterArchive -and ![IO.Path]::IsPathFullyQualified($ConverterArchive)) { throw 'Use an absolute converter archive path.' }
+    $cache = Get-NexusFullPath $(if ($ConverterCache) { $ConverterCache } else { Join-Path $store 'Converters' })
+    foreach ($sourcePath in @($cache) + @(if ($ConverterArchive) { Get-NexusFullPath $ConverterArchive })) {
+        if ($sourcePath -ieq $gameDir -or $sourcePath.StartsWith("$gameDir\", [StringComparison]::OrdinalIgnoreCase) -or
+            $gameDir.StartsWith($sourcePath.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Converter inputs must be outside the game directory.'
+        }
+        if ($TestStoreRoot -and $sourcePath -eq $cache -and !$cache.StartsWith("$sandbox\",[StringComparison]::OrdinalIgnoreCase)) { throw 'Test converter cache must be within the sandbox.' }
+    }
+    if ($Action -in 'Inspect','Install' -and $Api -eq 'Auto' -and !$LegacyApi -and !$ownership.method -and !$banned -and
+        ($Action -eq 'Inspect' -or ![IO.File]::Exists($ledger))) {
+        $autoPlan = Get-BridgeAutomaticPlan $gameDir $image $Api $LegacyApi $Adapter -Unresolved $unresolved -GraphicsRoute $GraphicsRoute
+        if ($autoPlan.legacy) {
+            $convertedMarker = Get-BridgeRhiMarker $gameDir $true
+            if ($convertedMarker -and $convertedMarker -ne 'rhi_install.txt') { $ownership.method = $convertedMarker }
+        }
+        if ($autoPlan.action -eq 'install') {
+            $archive = Get-NexusFullPath $(if ($ConverterArchive) { $ConverterArchive } else { Join-Path $cache $autoPlan.asset.name })
+            $cached = [IO.File]::Exists($archive) -and (Get-NexusHash $archive) -ieq $autoPlan.asset.sha256 -and
+                (Get-Item -LiteralPath $archive).Length -eq $autoPlan.asset.bytes
+            $autoPlan | Add-Member -NotePropertyName archivePath -NotePropertyValue $archive
+            $autoPlan | Add-Member -NotePropertyName cached -NotePropertyValue $cached
+            $autoPlan | Add-Member -NotePropertyName archiveStatus -NotePropertyValue $(if ($cached) { 'VerifiedCache' } elseif ([IO.File]::Exists($archive)) { 'InvalidArchive' } else { 'Missing' })
+            $autoPlan | Add-Member -NotePropertyName downloadBytes -NotePropertyValue $(if ($cached) { 0 } else { $autoPlan.asset.bytes })
+        }
+    }
     if ($Action -eq 'Inspect') {
         $selected = if ($Api -ne 'Auto') { $Api }
             elseif ($image.candidates.Count -eq 1 -and !$unresolved.ContainsKey($image.candidates[0])) { $image.candidates[0] }
         if ($LegacyApi -and !$ownership.method -and !$banned) {
             $legacy = Get-BridgeLegacyAdapter $gameDir $image.bits $LegacyApi $Adapter $selected
         }
-        if ($selected -eq 'Vulkan' -and !$LegacyApi -and !$ownership.method -and !$banned) {
+        if ($autoPlan) { $selected = $autoPlan.renderer; $legacy = $autoPlan.legacy }
+        if ($selected -eq 'Vulkan' -and !$legacy -and !$ownership.method -and !$banned) {
             if (!$renderer) { $renderer = Get-BridgeSourceRenderer $gameDir $image.bits Vulkan }
             $builtInDxvk = $renderer -and $renderer.builtInDxvk
         }
@@ -402,6 +596,7 @@ function Invoke-BridgeManagement {
             builtInDxvk=[bool]$builtInDxvk
             proxy=$proxy
             legacy=$legacy
+            graphicsPlan=$autoPlan
             rhiMethod=$ownership.method
             route=if ($banned) { 'Blocked' }
                 elseif ($ownership.method) { 'RhiManaged' }
@@ -415,15 +610,19 @@ function Invoke-BridgeManagement {
     if ($ownership.method -and $Action -in 'Install','Update','LaunchVulkan') {
         throw "RHI already manages neural rendering ($($ownership.method)). Use RHI to change it."
     }
-    $store = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'NR-Nexus/BridgeInstaller'
-    if ($TestStoreRoot) {
-        $sandbox = (Get-NexusFullPath $TestStoreRoot).TrimEnd('\')
-        if (!$exe.StartsWith("$sandbox\", [StringComparison]::OrdinalIgnoreCase) -or
-            ($Action -eq 'LaunchVulkan' -and !$WhatIf)) { throw 'Test isolation requires a local fixture. Launch is disabled.' }
-        $store = Join-Path $sandbox 'state'
+    if ($autoPlan) {
+        if ($autoPlan.action -in 'needs-choice','unsupported','conflict') {
+            if ($Json) { return [pscustomobject]@{action=$autoPlan.action;message=$autoPlan.message;whatIf=[bool]$WhatIf;graphicsPlan=$autoPlan} }
+            throw $autoPlan.message
+        }
+        if ($autoPlan.startup -eq 'Standard') { throw 'Use the standard x64 installation for this renderer. An explicit -Api is required for the bridge.' }
+        if ($autoPlan.action -eq 'install' -and !$WhatIf -and !$AcceptDependencies) {
+            $summary = "Install $($autoPlan.legacy.adapter) $($autoPlan.asset.version) for $($autoPlan.original) -> $($autoPlan.renderer) ($($image.bits)-bit), official ReShade and NR Nexus Bridge. Converter download: $($autoPlan.downloadBytes) bytes. Startup: $($autoPlan.startup)."
+            if ($Json -or [Console]::IsInputRedirected) { return [pscustomobject]@{action='needs-confirmation';message=$summary;graphicsPlan=$autoPlan} }
+            Write-Host $summary
+            if ((Read-Host 'Continue? [y/N]') -notin 'y','yes') { return [pscustomobject]@{action='cancelled';graphicsPlan=$autoPlan} }
+        }
     }
-    $key = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($gameDir.ToUpperInvariant())))
-    $stateRoot = Get-NexusFullPath (Join-Path $store $key)
     foreach ($directory in $RhiStage, $RhiRuntimeCache) {
         if (!$directory) { continue }
         if (![IO.Path]::IsPathFullyQualified($directory)) { throw 'Specify the absolute path to the RHI input directory.' }
@@ -450,8 +649,6 @@ function Invoke-BridgeManagement {
             }
         }
     }
-    $ledger = Get-NexusFullPath (Join-Path $stateRoot 'ledger.json')
-    $journalPath = Get-NexusFullPath (Join-Path $stateRoot 'journal.json')
     $lock = $null
     if (!$WhatIf) {
         [void][IO.Directory]::CreateDirectory($stateRoot)
@@ -472,16 +669,20 @@ function Invoke-BridgeManagement {
             throw 'Unsupported installed Bridge payload schema.'
         }
         if ($state.schema -ne 1 -or $state.exe -ine $exe) { throw 'A different executable or ledger owns this installation.' }
+        $dependency = if ($state.PSObject.Properties['dependency']) { $state.dependency }
+        $dependencyFiles = if ($dependency) { Assert-BridgeDependencyRecord $dependency }
         $old = @{}
         foreach ($row in $state.files) {
             $null = Get-BridgeDestination $row.relative
             if ($old.ContainsKey($row.relative) -or $row.hash -notmatch '^[0-9a-f]{64}$') { throw 'Invalid ownership record.' }
+            if ($dependencyFiles -and $dependencyFiles.Contains($row.relative)) { throw "A Bridge file cannot also be an owned graphics converter. $($row.relative)" }
             $old[$row.relative] = $row
         }
         # A game update may replace the EXE with the other architecture. Ownership
         # of an installed proxy must still be checked at its original location.
         if (!$includeWin64 -and @($old.Keys -like 'bin/win64/*').Count) {
             $ownership = Read-BridgeRhiOwnership $gameDir -IncludeWin64
+            $graphicsLinks = Read-BridgeGraphicsLinks $gameDir $ownership
             if ($ownership.method -and $Action -eq 'Update') {
                 throw "RHI already manages neural rendering ($($ownership.method)). Use RHI to change it."
             }
@@ -489,13 +690,21 @@ function Invoke-BridgeManagement {
         $pending = [IO.File]::Exists($journalPath)
         if ($pending -and $Action -ne 'Recover') { throw 'Interrupted transaction. Use -Action Recover first.' }
         if ($Action -eq 'Recover') {
-            if (!$pending) { throw 'No interrupted transaction.' }
+            if (!$pending) { return [pscustomobject]@{action=$Action;whatIf=[bool]$WhatIf;previouslyCommitted=$false;status='NoInterruptedTransaction'} }
             $journal = Get-Content -Raw -LiteralPath $journalPath | ConvertFrom-Json
             if ($journal.exe -ine $exe -or $journal.id -notmatch '^[a-f0-9]{32}$') { throw 'Mismatched recovery journal.' }
             $committed = $journal.id -eq $state.lastTransaction
+            $journalDependency = if ($journal.PSObject.Properties['dependency']) { $journal.dependency }
+            $journalFiles = if ($journalDependency) { Assert-BridgeDependencyRecord $journalDependency }
             foreach ($op in $journal.ops) {
                 $relative = [IO.Path]::GetRelativePath($gameDir, $op.path).Replace('\','/')
-                if ((Get-BridgeDestination $relative) -ine $op.path) { throw 'Unexpected recovery path.' }
+                if ($journalFiles -and $journalFiles.Contains($relative)) {
+                    if ((Get-BridgeConverterDestination $relative $journalDependency) -ine $op.path -or
+                        ($op.before -and $op.before -ine $journalFiles[$relative]) -or
+                        ($op.after -and $op.after -ine $journalFiles[$relative])) { throw 'Unexpected converter recovery operation.' }
+                    if (!$committed -and (@($graphicsLinks | Where-Object Route -EQ $journalDependency.route).Count -or
+                        (Get-BridgeRhiMarker $gameDir $true | Where-Object { $_ -ne 'rhi_install.txt' }))) { throw "RHI shares a recovery target. $relative" }
+                } elseif ((Get-BridgeDestination $relative) -ine $op.path) { throw 'Unexpected recovery path.' }
                 if (!$committed -and (Test-BridgeRhiClaim $ownership $relative)) { throw "RHI owns a recovery target. $relative" }
                 if ($op.before) {
                     $backup = Get-NexusFullPath $op.backup
@@ -522,9 +731,18 @@ function Invoke-BridgeManagement {
                 }
                 [IO.File]::Delete($journalPath)
                 foreach ($op in $journal.ops) { Remove-NexusVerifiedBackup $stateRoot $op.backup $op.before }
+                if ($journalDependency -and $journalDependency.operation -eq $journal.id) {
+                    $staging = Get-NexusFullPath (Join-Path $stateRoot "converter-$($journal.id)")
+                    foreach ($name in $journalFiles.Keys) {
+                        $file = Get-NexusFullPath (Join-Path $staging $name)
+                        if ((Get-NexusHash $file) -ieq $journalFiles[$name]) { [IO.File]::Delete($file) }
+                    }
+                    if ([IO.Directory]::Exists($staging) -and !@(Get-ChildItem -LiteralPath $staging -Force).Count) { [IO.Directory]::Delete($staging) }
+                }
             }
             return [pscustomobject]@{action=$Action;whatIf=[bool]$WhatIf;previouslyCommitted=$committed}
         }
+        if ($Action -eq 'Uninstall' -and !$state.api) { return [pscustomobject]@{action=$Action;whatIf=[bool]$WhatIf;status='NotInstalled';changed=@();preserved=@()} }
         if (($Action -eq 'Install' -and $state.api) -or ($Action -ne 'Install' -and !$state.api)) {
             throw 'Use Install for a new game and Update, LaunchVulkan or Uninstall for an existing bridge installation.'
         }
@@ -536,12 +754,31 @@ function Invoke-BridgeManagement {
                 if (($LegacyApi -and ($LegacyApi -ne $previous.api -or $Adapter -ne $previous.adapter)) -or
                     ($Api -ne 'Auto' -and $Api -ne $state.api) -or $state.api -ne $previous.renderer -or
                     $image.bits -ne $previous.bits) { throw 'Uninstall the bridge before changing the graphics adapter route.' }
-                $legacy = Get-BridgeLegacyAdapter $gameDir $image.bits $previous.api $previous.adapter $state.api
+                $previousHashes = Get-BridgeHashTable $previous.hashes
+                $legacy = Get-BridgeLegacyAdapter $gameDir $image.bits $previous.api $previous.adapter $state.api @($previousHashes.Keys | Where-Object { $_ -like '*.dll' })
             } else {
                 if ($state.api) { throw 'Uninstall the native bridge before switching to a graphics adapter.' }
                 $legacy = Get-BridgeLegacyAdapter $gameDir $image.bits $LegacyApi $Adapter $Api
             }
             Assert-BridgeRhiUnchanged
+        }
+        if ($autoPlan -and $autoPlan.legacy) {
+            if ($state.api) { throw 'The bridge installation changed. Review it before retrying.' }
+            if ($autoPlan.action -eq 'install') {
+                $legacy = $autoPlan.legacy
+                if ($autoPlan.configName) {
+                    $converterConfig = Get-BridgeDgConfigText $autoPlan.renderer $(if ($FullscreenMode) { $FullscreenMode } else { 'Follow' })
+                    $legacy.hashes[$autoPlan.configName] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($converterConfig)))
+                }
+                $freshDependency = [pscustomobject]@{exe=$exe;owner='created-for-this-install';api=$legacy.api;bits=$legacy.bits;
+                    adapter=$legacy.adapter;renderer=$legacy.renderer;route=$autoPlan.route;version=$autoPlan.asset.version;
+                    hashes=$legacy.hashes;operation=[guid]::NewGuid().ToString('N')}
+                $null = Assert-BridgeDependencyRecord $freshDependency
+                Assert-BridgeAdapterUnchanged -BeforeDeployment
+            } elseif ($autoPlan.action -eq 'reuse') {
+                $legacy = Get-BridgeLegacyAdapter $gameDir $image.bits $autoPlan.legacy.api $autoPlan.legacy.adapter $autoPlan.renderer @($autoPlan.legacy.hashes.Keys | Where-Object { $_ -like '*.dll' })
+                Assert-BridgeAdapterUnchanged
+            }
         }
         $recordedDxvk = $state.PSObject.Properties['builtInDxvk'] -and $state.builtInDxvk -is [bool] -and $state.builtInDxvk
         $recordedRenderer = if ($state.api -eq 'Vulkan' -and $state.PSObject.Properties['builtInRenderer']) { $state.builtInRenderer }
@@ -665,7 +902,7 @@ function Invoke-BridgeManagement {
         $schema = 0
         $gameHost = 'Bundled'
         if ($Action -ne 'Uninstall') {
-            $mode = if ($Api -ne 'Auto') { $Api } elseif ($state.api) { $state.api } else {
+            $mode = if ($Api -ne 'Auto') { $Api } elseif ($state.api) { $state.api } elseif ($autoPlan) { $autoPlan.renderer } else {
                 if ($image.candidates.Count -ne 1 -or $unresolved.ContainsKey($image.candidates[0])) {
                     throw 'No unique renderer import. Specify the game renderer with -Api.'
                 }
@@ -674,6 +911,7 @@ function Invoke-BridgeManagement {
                 }
                 $image.candidates[0]
             }
+            if ($legacy) { $renderer = $null }
             if ($mode -in 'D3D9','D3D11' -and !$renderer -and !$legacy) {
                 $renderer = Get-BridgeSourceRenderer $gameDir $image.bits $mode -Unresolved $unresolved
             }
@@ -916,6 +1154,29 @@ function Invoke-BridgeManagement {
                 $changes += [pscustomobject]@{relative=$name;path=$path;before=$actual;hash=$actual;ini=$false;remove=$true}
             }
         }
+        $converterChanges = @()
+        if ($freshDependency) {
+            foreach ($name in $freshDependency.hashes.Keys | Sort-Object) {
+                $path = Get-BridgeConverterDestination $name $freshDependency
+                if ($desired.ContainsKey($name) -or $old.ContainsKey($name) -or (Test-BridgeRhiClaim $ownership $name) -or
+                    (Test-Path -LiteralPath $path)) { throw "Existing or shared converter destination. $name" }
+                $converterChanges += [pscustomobject]@{relative=$name;path=$path;before=$null;hash=$freshDependency.hashes[$name];source=$null;origin='ConverterArchive';ini=$false;remove=$false}
+            }
+            $changes = @($converterChanges) + $changes
+        } elseif ($dependency -and $Action -eq 'Uninstall') {
+            # A converter is a functional group. Keep it intact if another owner
+            # has acquired the route or any of its members has changed.
+            $shared = @($graphicsLinks | Where-Object Route -EQ $dependency.route).Count -or
+                (Get-BridgeRhiMarker $gameDir $true | Where-Object { $_ -ne 'rhi_install.txt' })
+            foreach ($name in $dependencyFiles.Keys) {
+                if ((Test-BridgeRhiClaim $ownership $name) -or (Get-NexusHash (Get-BridgeConverterDestination $name $dependency)) -ine $dependencyFiles[$name]) { $shared = $true }
+            }
+            foreach ($name in $dependencyFiles.Keys | Sort-Object) {
+                if ($shared) { $preserved += $name; continue }
+                $converterChanges += [pscustomobject]@{relative=$name;path=(Get-BridgeConverterDestination $name $dependency);before=$dependencyFiles[$name];hash=$dependencyFiles[$name];ini=$false;remove=$true}
+            }
+            $changes += $converterChanges
+        }
         $result = [pscustomobject]@{
             action=$Action;whatIf=[bool]$WhatIf;game=$exe;api=if ($mode) { $mode } else { $state.api }
             bridgeDisabled=$bridgeDisabled;unresolvedRenderers=$modules
@@ -923,6 +1184,7 @@ function Invoke-BridgeManagement {
             hostSource=if ($mode) { $gameHost }
             payloadSchema=if ($mode) { $schema } elseif ($state.PSObject.Properties['payloadSchema']) { $state.payloadSchema } else { 1 }
             legacy=if ($legacy) { $legacy } else { $previous }
+            graphicsPlan=$autoPlan;converterOwnership=if ($freshDependency -or $dependency) { 'created-for-this-install' } elseif ($legacy -or $previous) { 'borrowed' }
             builtInDxvk=[bool]$builtInDxvk
             rendererModule=if ($renderer) { $renderer.renderer }
             fullscreenMode=if ($requestedMode) { $requestedMode }
@@ -933,7 +1195,7 @@ function Invoke-BridgeManagement {
             rhiInputBytes=if ($mode) { $payload.rhiInputBytes } else { 0 }
         }
         Assert-BridgeRhiUnchanged
-        Assert-BridgeAdapterUnchanged
+        Assert-BridgeAdapterUnchanged -BeforeDeployment
         if ($WhatIf) {
             # The same plan can be consumed by an installer. Generated INI content
             # stays local and is never included in the machine-readable preview.
@@ -958,13 +1220,41 @@ function Invoke-BridgeManagement {
             $result | Add-Member -NotePropertyName files -NotePropertyValue @($plan)
             return $result
         }
-        $id = [guid]::NewGuid().ToString('N')
+        if ($freshDependency) {
+            $archive = $autoPlan.archivePath
+            if (![IO.File]::Exists($archive)) {
+                if ($ConverterArchive) { throw "Missing specified converter archive: $archive" }
+                [void][IO.Directory]::CreateDirectory($cache)
+                $download = Join-Path $cache ('.download-' + [guid]::NewGuid().ToString('N'))
+                try {
+                    $ProgressPreference = 'SilentlyContinue'
+                    $request = @{Uri=$autoPlan.asset.url;OutFile=$download;TimeoutSec=90}
+                    # Isolated tests exercise the real network-error path without a remote dependency.
+                    if ($TestFailureStep -eq 'Download') { $request.Proxy='http://127.0.0.1:1'; $request.TimeoutSec=5 }
+                    Invoke-WebRequest @request
+                    if ((Get-NexusHash $download) -ine $autoPlan.asset.sha256 -or
+                        (Get-Item -LiteralPath $download).Length -ne $autoPlan.asset.bytes) { throw 'Downloaded converter archive verification failed.' }
+                    if (![IO.File]::Exists($archive)) { [IO.File]::Move($download,$archive) }
+                } finally { if ([IO.File]::Exists($download)) { [IO.File]::Delete($download) } }
+            }
+            $preparation = Get-NexusFullPath (Join-Path $stateRoot ('converter-' + $freshDependency.operation))
+            Get-BridgeConverterInputs $autoPlan $archive $preparation
+            foreach ($item in $converterChanges) { $item.source = Join-Path $preparation $item.relative }
+        }
+        if ((Get-NexusHash $exe) -ine $exeHash) { throw 'Game executable changed during planning.' }
+        Assert-BridgeRhiUnchanged
+        Assert-BridgeAdapterUnchanged -BeforeDeployment
+        $id = if ($freshDependency) { $freshDependency.operation } else { [guid]::NewGuid().ToString('N') }
         $txDir = Join-Path $stateRoot "transaction-$id"
         [void][IO.Directory]::CreateDirectory($txDir)
         $journal = [pscustomobject]@{id=$id;exe=$exe;ops=@();dirs=@()}
+        if ($freshDependency -or $dependency) { $journal | Add-Member -NotePropertyName dependency -NotePropertyValue $(if ($freshDependency) { $freshDependency } else { $dependency }) }
         Save-NexusJson $journalPath $journal
         try {
+            $converterCount = 0
+            $bridgeCount = 0
             foreach ($item in $changes) {
+                Assert-BridgeRhiUnchanged
                 if ((Get-NexusHash $item.path) -ine $item.before) { throw "File changed during deployment. $($item.path)" }
                 $setupMember = !$item.remove -and $item.origin -eq 'OfficialSetup'
                 if ($setupMember) {
@@ -979,9 +1269,33 @@ function Invoke-BridgeManagement {
                 finally {
                     if ($setupMember -or $seeds.ContainsKey($item.relative)) { [IO.File]::Delete($item.source) }
                 }
+                if ($freshDependency -and $freshDependency.hashes.ContainsKey($item.relative)) {
+                    ++$converterCount
+                    if ($converterCount -eq 1) { Invoke-BridgeTestPoint 'ConverterFirst' }
+                    if ($converterCount -eq $converterChanges.Count) {
+                        $actualAdapter = Get-BridgeLegacyAdapter $gameDir $image.bits $legacy.api $legacy.adapter $legacy.renderer @($autoPlan.members.name)
+                        foreach ($name in $legacy.hashes.Keys) {
+                            if ($actualAdapter.hashes[$name] -ine $legacy.hashes[$name]) { throw "Installed converter verification failed: $name" }
+                        }
+                        Invoke-BridgeTestPoint 'ConverterLast'
+                    }
+                } else {
+                    ++$bridgeCount
+                    if ($bridgeCount -eq 1) { Invoke-BridgeTestPoint 'BridgeFirst' }
+                }
             }
             $state.api = $mode
             if ($legacy) { $state | Add-Member -NotePropertyName legacy -NotePropertyValue $legacy -Force }
+            if ($freshDependency) { $state | Add-Member -NotePropertyName dependency -NotePropertyValue $freshDependency -Force }
+            elseif ($legacy -and !$dependency) {
+                $reference = [pscustomobject]@{exe=$exe;owner='borrowed';operation=$id;api=$legacy.api;adapter=$legacy.adapter;
+                    renderer=$legacy.renderer;bits=$legacy.bits;version=(Get-BridgeConverterAsset $legacy.adapter).version;hashes=$legacy.hashes}
+                if ($autoPlan) { $reference | Add-Member -NotePropertyName route -NotePropertyValue $autoPlan.route }
+                elseif ($state.PSObject.Properties['dependencyReference'] -and $state.dependencyReference.PSObject.Properties['route']) {
+                    $reference | Add-Member -NotePropertyName route -NotePropertyValue $state.dependencyReference.route
+                }
+                $state | Add-Member -NotePropertyName dependencyReference -NotePropertyValue $reference -Force
+            }
             $module = if ($mode -eq 'Vulkan' -and $schema -eq 2 -and $renderer) { $renderer.renderer }
             if ($module -or $state.PSObject.Properties['builtInDxvk']) {
                 $state | Add-Member -NotePropertyName builtInDxvk -NotePropertyValue ([bool]$builtInDxvk) -Force
@@ -999,8 +1313,11 @@ function Invoke-BridgeManagement {
             if ($mode) { $state.version = $payload.version; $state.source = $payload.source }
             Assert-BridgeRhiUnchanged
             Assert-BridgeAdapterUnchanged
+            Invoke-BridgeTestPoint 'BeforeCommit'
             Save-NexusJson $ledger $state
+            Invoke-BridgeTestPoint 'AfterCommit'
         } catch {
+            if ($TestInterrupt -and $_.Exception.Message -eq "Test interruption at $TestFailureStep") { throw }
             if (![IO.File]::Exists($ledger) -or (Get-Content -Raw -LiteralPath $ledger | ConvertFrom-Json).lastTransaction -ne $id) {
                 Assert-BridgeRhiUnchanged
                 Undo-NexusFiles $journal
@@ -1023,7 +1340,13 @@ function Invoke-BridgeManagement {
             [IO.File]::Delete($ledger)
         }
         return $result
-    } finally { if ($lock) { $lock.Dispose() } }
+    } finally {
+        if ($preparation -and [IO.Directory]::Exists($preparation)) {
+            foreach ($name in $freshDependency.hashes.Keys) { [IO.File]::Delete((Join-Path $preparation $name)) }
+            if (!@(Get-ChildItem -LiteralPath $preparation -Force).Count) { [IO.Directory]::Delete($preparation) }
+        }
+        if ($lock) { $lock.Dispose() }
+    }
 }
 
 $result = Invoke-BridgeManagement

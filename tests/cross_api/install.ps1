@@ -7,6 +7,9 @@ param(
     [string]$D3D8To9File,
     [string]$DxvkDirectory,
     [string]$DgVoodooDirectory,
+    [string]$ConverterArchiveDirectory,
+    [switch]$OneClickOnly,
+    [switch]$TestConverterDownload,
     [switch]$Schema2Only,
     [string]$OfficialSetupPath,
     [string]$OfficialInputDirectory
@@ -82,6 +85,133 @@ function New-FixtureImage([string]$Path, [int]$Bits, [string]$Import, [string]$D
 }
 
 function Get-FixtureHash([string]$Name) { (Get-FileHash -LiteralPath (Join-Path $package $Name)).Hash }
+
+function Test-OneClickInstall {
+    # Production Manage.ps1, genuine pinned converter archives, inert PE games.
+    # Do not install any test dependency outside the fixture.
+    $archives = @{
+        dgVoodoo=(Join-Path $ConverterArchiveDirectory 'dg/dgVoodoo2_87_8.zip')
+        DXVK=(Join-Path $ConverterArchiveDirectory 'vk/dxvk-3.2.1.tar.gz')
+        d3d8to9=(Join-Path $ConverterArchiveDirectory '89/d3d8.dll')
+    }
+    $sandbox = Join-Path $root 'one-click'
+    $local = @{PackageRoot=$package;TestStoreRoot=$sandbox}
+    $cache = Join-Path $sandbox 'cache'
+    $exe = Join-Path $sandbox 'ddraw/game.exe'
+    $game = Split-Path -Parent $exe
+    New-FixtureImage $exe 32 'ddraw.dll'
+    $exeHash = (Get-FileHash $exe).Hash
+    $preview = & $manage @local Install $exe -ConverterCache $cache -WhatIf
+    $inspect = & $manage @local Inspect $exe -ConverterCache $cache -Json | ConvertFrom-Json
+    Assert-Install ($preview.api -eq 'D3D11' -and $preview.graphicsPlan.route -eq 'dgvoodoo-dx11' -and
+        $inspect.graphicsPlan.route -eq $preview.graphicsPlan.route -and $preview.graphicsPlan.downloadBytes -eq 9492099 -and
+        'ddraw.dll' -in $preview.changed -and 'd3dimm.dll' -in $preview.changed -and 'dgVoodoo.conf' -in $preview.changed -and
+        ![IO.Directory]::Exists($cache) -and ![IO.Directory]::Exists((Join-Path $sandbox 'state')) -and
+        @(Get-ChildItem -LiteralPath $game -Force).Count -eq 1) 'Read-only plan and download estimate'
+    $confirmation = & $manage @local Install $exe -Json -ConverterCache $cache | ConvertFrom-Json
+    Assert-Install ($confirmation.action -eq 'needs-confirmation' -and ![IO.Directory]::Exists((Join-Path $sandbox 'state')) -and
+        ![IO.Directory]::Exists($cache)) 'Noninteractive confirmation has no writes'
+    $dg = @{ConverterArchive=$archives.dgVoodoo;AcceptDependencies=$true}
+    $pending = Join-Path $game '.rhi-nexus-bridge-pending.json'
+    [IO.File]::WriteAllText($pending,'{}')
+    Assert-Install ((& $manage @local Inspect $exe).route -eq 'RhiManaged') 'Inspect recognizes pending RHI Bridge'
+    Assert-Refused { & $manage @local Install $exe @dg } 'RHI owns'
+    Assert-Install (@(Get-ChildItem -LiteralPath $game -Force).Count -eq 2 -and [IO.File]::ReadAllText($pending) -eq '{}') 'Pending RHI Bridge preserved'
+    [IO.File]::Delete($pending)
+    $pending = Join-Path $game '.rhi-graphics-dependencies.json'
+    @(@{Plugin='NrNexus';Executable='game.exe';Original=0;Route='dgvoodoo-dx11';Bits=32;Created=$true;Pending=$true}) |
+        ConvertTo-Json -AsArray | Set-Content -LiteralPath $pending
+    Assert-Install ((& $manage @local Inspect $exe).route -eq 'RhiManaged') 'Inspect pending RHI dependency link'
+    Assert-Refused { & $manage @local Install $exe @dg } 'pending graphics dependency'
+    [IO.File]::Delete($pending)
+    foreach ($step in 'ConverterFirst','ConverterLast','BridgeFirst','BeforeCommit','AfterCommit') {
+        Assert-Refused { & $manage @local Install $exe @dg -TestFailureStep $step -TestInterrupt } 'Test interruption'
+        $recovery = & $manage @local Recover $exe
+        if ($step -eq 'AfterCommit') {
+            Assert-Install ($recovery.previouslyCommitted -and [IO.File]::Exists((Join-Path $game 'dxgi.dll'))) 'Committed recover retains install'
+            $null = & $manage @local Uninstall $exe
+        } else { Assert-Install (!$recovery.previouslyCommitted) "Pending $step recovered" }
+        Assert-Install (@(Get-ChildItem -LiteralPath $game -Force).Count -eq 1 -and (Get-FileHash $exe).Hash -eq $exeHash) "Rollback $step restores original game"
+        Assert-Install ((& $manage @local Recover $exe).status -eq 'NoInterruptedTransaction') 'Repeat Recover is harmless'
+    }
+    Assert-Refused { & $manage @local Install $exe @dg -TestFailureStep BridgeFirst } 'Test interruption'
+    Assert-Install (@(Get-ChildItem -LiteralPath $game -Force).Count -eq 1) 'Ordinary failure rolls back converter and Bridge'
+    $installed = & $manage @local Install $exe @dg
+    Assert-Install ($installed.converterOwnership -eq 'created-for-this-install' -and $installed.graphicsPlan.cached -and
+        $installed.legacy.hashes.Count -eq 3 -and [IO.File]::Exists((Join-Path $game 'dxgi.dll'))) 'Automatic real DG assembly'
+    $ledgerKey = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($game.ToUpperInvariant())))
+    $ledgerPath = Join-Path $sandbox "state/$ledgerKey/ledger.json"
+    $ledgerText = [IO.File]::ReadAllText($ledgerPath)
+    $invalidOwner = $ledgerText | ConvertFrom-Json
+    $invalidOwner.files += [pscustomobject]@{relative='ddraw.dll';hash=$installed.legacy.hashes['ddraw.dll']}
+    [IO.File]::WriteAllText($ledgerPath,($invalidOwner | ConvertTo-Json -Depth 12))
+    try { Assert-Refused { & $manage @local Update $exe } 'owned graphics converter|Unexpected bridge destination' }
+    finally { [IO.File]::WriteAllText($ledgerPath,$ledgerText) }
+    $update = & $manage @local Update $exe
+    Assert-Install ($update.changed.Count -eq 0 -and $update.api -eq 'D3D11') 'Update preserves route and performs no duplicate writes'
+    $pending = Join-Path $game '.rhi-nexus-bridge-pending.json'
+    [IO.File]::WriteAllText($pending,'{}')
+    Assert-Refused { & $manage @local Update $exe } 'RHI owns'
+    Assert-Install ([IO.File]::Exists((Join-Path $game 'dxgi.dll')) -and [IO.File]::ReadAllText($pending) -eq '{}') 'Pending RHI Bridge blocks update before changes'
+    [IO.File]::Delete($pending)
+    $null = & $manage @local Uninstall $exe
+    Assert-Install (@(Get-ChildItem -LiteralPath $game -Force).Count -eq 1 -and (Get-FileHash $exe).Hash -eq $exeHash) 'Owned DG uninstalled'
+    Assert-Install ((& $manage @local Uninstall $exe).status -eq 'NotInstalled') 'Repeat Uninstall harmless'
+
+    # Retain the actual converter when a separate plugin claims its files.
+    $null = & $manage @local Install $exe @dg
+    $ddrawHash = (Get-FileHash (Join-Path $game 'ddraw.dll')).Hash
+    $link = Join-Path $game '.rhi-graphics-dependencies.json'
+    @(@{Plugin='AnotherPlugin';Executable='game.exe';Original=0;Route='dgvoodoo-dx11';Bits=32;Created=$false;Pending=$false;Files=@{'ddraw.dll'=$ddrawHash}}) |
+        ConvertTo-Json -AsArray | Set-Content -LiteralPath $link
+    $removed = & $manage @local Uninstall $exe
+    Assert-Install ('ddraw.dll' -in $removed.preserved -and 'd3dimm.dll' -in $removed.preserved -and
+        (Get-FileHash (Join-Path $game 'ddraw.dll')).Hash -eq $ddrawHash -and [IO.File]::Exists($link)) 'Shared converter group retained'
+    [IO.File]::Delete($link)
+    $borrowed = & $manage @local Install $exe
+    Assert-Install ($borrowed.converterOwnership -eq 'borrowed' -and $borrowed.graphicsPlan.action -eq 'reuse') 'Automatic verified external reuse'
+    $null = & $manage @local Uninstall $exe
+    Assert-Install ((Get-FileHash (Join-Path $game 'ddraw.dll')).Hash -eq $ddrawHash) 'Borrowed converter survives uninstall'
+
+    $changed = Join-Path $sandbox 'changed/game.exe'
+    New-FixtureImage $changed 32 'ddraw.dll'
+    $null = & $manage @local Install $changed @dg
+    $changedConfig = Join-Path (Split-Path -Parent $changed) 'dgVoodoo.conf'
+    [IO.File]::AppendAllText($changedConfig,"`r`n; player configuration")
+    $configHash = (Get-FileHash $changedConfig).Hash
+    $removed = & $manage @local Uninstall $changed
+    Assert-Install ('ddraw.dll' -in $removed.preserved -and (Get-FileHash $changedConfig).Hash -eq $configHash) 'Changed owned converter config preserves complete group'
+
+    foreach ($case in @(@{bits=32;route='d3d8to9';adapter='d3d8to9';api='D3D9'},@{bits=64;route='dxvk-dx8';adapter='DXVK';api='Vulkan'})) {
+        $target = Join-Path $sandbox "$($case.route)/game.exe"
+        New-FixtureImage $target $case.bits 'd3d8.dll'
+        $result = & $manage @local Install $target -GraphicsRoute $case.route -ConverterArchive $archives[$case.adapter] -AcceptDependencies
+        Assert-Install ($result.api -eq $case.api -and $result.converterOwnership -eq 'created-for-this-install') "Genuine $($case.route) assembly"
+        if ($case.api -eq 'Vulkan') { Assert-Install ((& $manage @local LaunchVulkan $target -WhatIf).layerDirectory -like '*Vulkan') 'Existing Vulkan launcher works' }
+        $null = & $manage @local Uninstall $target
+        Assert-Install (@(Get-ChildItem -LiteralPath (Split-Path -Parent $target) -Force).Count -eq 1) "Owned $($case.route) uninstalled"
+    }
+    $target = Join-Path $sandbox 'invalid/game.exe'
+    New-FixtureImage $target 32 'd3d8.dll'
+    $invalid = Join-Path $sandbox 'bad.zip'
+    [IO.File]::WriteAllText($invalid,'invalid archive')
+    Assert-Refused { & $manage @local Install $target -ConverterArchive $invalid -AcceptDependencies } 'archive verification failed'
+    Assert-Install (@(Get-ChildItem -LiteralPath (Split-Path -Parent $target) -Force).Count -eq 1) 'Bad archive leaves game unchanged'
+    if ($TestConverterDownload) {
+        Assert-Refused { & $manage @local Install $target -GraphicsRoute d3d8to9 -ConverterCache $cache -AcceptDependencies -TestFailureStep Download } 'connect|proxy|连接|代理|拒绝'
+        Assert-Install (@(Get-ChildItem -LiteralPath (Split-Path -Parent $target) -Force).Count -eq 1 -and
+            ![IO.File]::Exists((Join-Path $cache 'd3d8.dll')) -and !@(Get-ChildItem -LiteralPath $cache -Force).Count) 'Network error leaves game and cache unchanged'
+        $downloaded = & $manage @local Install $target -GraphicsRoute d3d8to9 -ConverterCache $cache -AcceptDependencies
+        Assert-Install (!$downloaded.graphicsPlan.cached -and (Get-FileHash (Join-Path $cache 'd3d8.dll')).Hash -eq
+            (Get-FileHash $archives.d3d8to9).Hash) 'Actual HTTP download verified'
+        Write-Output "HTTP download: $($downloaded.graphicsPlan.asset.url) bytes=$((Get-Item (Join-Path $cache 'd3d8.dll')).Length) SHA256=$((Get-FileHash (Join-Path $cache 'd3d8.dll')).Hash)"
+        $null = & $manage @local Uninstall $target
+        $hot = & $manage @local Install $target -GraphicsRoute d3d8to9 -ConverterCache $cache -AcceptDependencies
+        Assert-Install ($hot.graphicsPlan.cached -and $hot.graphicsPlan.downloadBytes -eq 0) 'Verified warm cache reuse'
+        $null = & $manage @local Uninstall $target
+        Assert-Install ([IO.File]::Exists((Join-Path $cache 'd3d8.dll'))) 'Uninstall preserves cache'
+    }
+}
 
 function Save-FixturePackage([int]$Schema = 1) {
     foreach ($bits in 32,64) {
@@ -518,6 +648,15 @@ try {
         New-FixtureImage (Join-Path $package $file) $(if ($file -match '32(\.dll)?$') { 32 } else { 64 }) -Dll:(!$file.EndsWith('.exe'))
     }
     Save-FixturePackage
+    if ($ConverterArchiveDirectory) { Test-OneClickInstall }
+    if ($OneClickOnly) {
+        if (!$ConverterArchiveDirectory) { throw 'Supply the verified converter archive directory.' }
+        [pscustomobject]@{status='Passed';evidence='STATIC+MOCK+REAL_CONVERTER';checks=$script:checks;gameStarted=$false} |
+            ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'result.json')
+        $outcome = 'Passed'
+        Write-Output "$script:checks one-click deployment checks passed. $output"
+        return
+    }
     if ($Schema2Only) {
         . (Join-Path $PSScriptRoot 'package-install.ps1')
         Test-BridgeComponents
