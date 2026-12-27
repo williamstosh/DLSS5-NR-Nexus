@@ -264,15 +264,21 @@ inline bool HasSingleStandaloneSr(const PresentGuideSet& capture, const PresentS
 inline bool OrdinaryGuideFrameMatches12(const PresentGuideSet& capture, const PresentStream& stream,
                                         ID3D12Resource* color) {
   if (!stream.OrdinarySrReader() || stream.temporal_fg_owner || !capture.ordinary_guide_frame || !color) return false;
-  const auto owner = output_framerate::MatchPresentColorOwner(stream.application_output,
-      reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color)));
+  const auto backbuffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color));
+  const auto owner = output_framerate::MatchPresentColorOwner(stream.application_output, backbuffer);
   if (!owner || owner != capture.dx12_ordered_sr_output) return false;
   const auto& frame = *capture.ordinary_guide_frame;
   const auto bound = output_framerate::NativeViewportOutput(frame.viewport);
-  if (bound && bound != owner) return false;
+  const auto active_view = output_framerate::NativeViewport(owner);
+  if ((bound && bound != owner) || (active_view && *active_view != frame.viewport)) return false;
   const auto marker = fg::native_options::CurrentPresentFrame(
       reinterpret_cast<const void*>(output_framerate::NativeSwapchain(owner)), color);
-  return marker.available && !marker.conflicting && marker.generation && marker.frame == frame.index;
+  if (!marker.available || marker.conflicting || !marker.generation || marker.frame != frame.index) return false;
+  // CurrentPresentFrame already checked the tag it consumed for this buffer.
+  // A fresh tag on another rotating buffer can contradict the same token.
+  return !active_view || output_framerate::MatchNativeApplicationTag(
+      owner, frame.viewport, frame.index, backbuffer, stream.standalone_source_begin_ns, SteadyNowNs())
+      != output_framerate::NativeFrameMatch::CONFLICT;
 }
 
 inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const PresentStream& stream,

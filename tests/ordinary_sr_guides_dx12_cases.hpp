@@ -203,6 +203,27 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
       }
       Check(!native::OrdinaryGuideFrameMatches12(*capture, owner, application_color()),
             "a completed SDK Present never authorizes a later guide read");
+      const auto verify_tagged_frame = [&](UINT buffer_index, uint32_t viewport, bool expected, const char* message) {
+        auto* const tagged = output.buffers.at(buffer_index).Get();
+        sl::Resource color_tag(sl::ResourceType::eTex2d, tagged);
+        const sl::ResourceTag tag(&color_tag, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent);
+        options::ObserveBackBufferTags(viewport, &tag, 1, sdk.frame);
+        options::frame_source::Activate();
+        options::frame_source::MarkerCall marker(sl::PCLMarker::ePresentStart, sdk.frame);
+        marker.Finish(true);
+        const options::internal::PresentDecisionScope scope(output.swapchain.Get(), 0);
+        Check(native::OrdinaryGuideFrameMatches12(*capture, owner, application_color()) == expected, message);
+        scope.Publish(S_OK, false);
+        rate::ReleaseNativeViewport(viewport);
+      };
+      const auto active_index = output.get_current_back_buffer_index();
+      const auto other_index = static_cast<UINT>((active_index + 1) % output.buffers.size());
+      verify_tagged_frame(active_index, *sdk.viewport + 1, false,
+                          "a shared FrameToken cannot replace the viewport explicitly tagged for the active buffer");
+      verify_tagged_frame(other_index, *sdk.viewport, false,
+                          "an explicit tag for a different rotating BB contradicts the matching marker");
+      verify_tagged_frame(active_index, *sdk.viewport, true,
+                          "the same viewport and FrameToken may tag the active buffer");
       capture->ordinary_guide_frame.reset();
       // These checks do not execute the recording with altered metadata.
       const auto flags = capture->contract.create_flags;
