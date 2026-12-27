@@ -208,6 +208,14 @@ void CheckFeedback(bool compute, bool scaled, FeedbackCase scenario) {
     if (n < 2) continue;
     Check(tracker.scene.last.temporal == (unique ? 1u : 2u) && tracker.scene.last.others == unsigned(unique)
               && tracker.scene.last.pipeline == (unique ? 101u : 0u), "temporal evidence lifetime");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (n == 6 && !independent) {
+      const auto observations = tracker.summary.TemporalCandidates();
+      Check(observations.size() == 2 && observations[0].at("previous_pass") == 12
+                && observations[0].at("other") == true && observations[1].at("self_feedback") == true,
+            "feedback diagnostic omitted the actual producer");
+    }
+#endif
   }
 }
 

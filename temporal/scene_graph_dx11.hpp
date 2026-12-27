@@ -156,7 +156,7 @@ struct DisplayProof {
 struct TemporalPass {
   size_t step = 0;
   uint64_t pipeline = 0, signature = 0, depth = 0, motion = 0;
-  uint32_t owner = UINT32_MAX;
+  uint32_t pass = 0, owner = UINT32_MAX;
   uint32_t width = 0, height = 0;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   bool qualified = false;
@@ -209,6 +209,27 @@ struct ProbeSummary {
   const char* reason = "";
   uint32_t displayed_slot = 0;
   uint64_t pipeline = 0;
+
+  struct Temporal {
+    uint32_t pass = 0, shader = 0, pictures = 0, histories = 0, outputs = 0;
+    uint32_t width = 0, height = 0, format = 0, previous_pass = 0;
+    bool compute = false, qualified = false, stable = false, self = false, other = false;
+  };
+  std::array<Temporal, TemporalFrame::CAPACITY> temporal_candidates{};
+  uint32_t recorded = 0;
+
+  nlohmann::json TemporalCandidates() const {
+    auto result = nlohmann::json::array();
+    for (uint32_t i = 0; i < recorded; ++i) {
+      const auto& item = temporal_candidates[i];
+      result.push_back({{"pass", item.pass}, {"shader", item.shader}, {"stage", item.compute ? "cs" : "ps"},
+                        {"pictures", item.pictures}, {"histories", item.histories}, {"outputs", item.outputs},
+                        {"width", item.width}, {"height", item.height}, {"format", item.format},
+                        {"previous_pass", item.previous_pass}, {"self_feedback", item.self},
+                        {"stable", item.stable}, {"qualified", item.qualified}, {"other", item.other}});
+    }
+    return result;
+  }
 };
 #endif
 
@@ -496,8 +517,25 @@ class Tracker {
     const auto& out = pass.outputs[0];
     auto& item = current.passes[index];
     item = {.step = at, .pipeline = step.pipeline, .signature = signature, .depth = depth, .motion = motion,
-            .width = out.width, .height = out.height, .format = out.format,
+            .pass = pass.index, .width = out.width, .height = out.height, .format = out.format,
             .qualified = pass.graph.temporal};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    summary.recorded = current.count;
+    auto& diagnostic = summary.temporal_candidates[index];
+    diagnostic.pass = pass.index;
+    diagnostic.shader = pass.shader.crc32;
+    diagnostic.compute = pass.compute;
+    diagnostic.qualified = item.qualified;
+    diagnostic.width = out.width;
+    diagnostic.height = out.height;
+    diagnostic.format = out.format;
+    diagnostic.outputs = pass.output_count;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (reads[i].vectors || !policy::PictureFormat(reads[i].format)) continue;
+      diagnostic.pictures += reads[i].drawn;
+      diagnostic.histories += reads[i].drawnBefore;
+    }
+#endif
     const auto& previous = temporal_[current_ ^ 1];
     if (!depth || previous.overflow || index >= previous.count) return;
     const auto& prior = previous.passes[index];
@@ -522,6 +560,13 @@ class Tracker {
       }
       item.owner = i;
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (item.owner != UINT32_MAX) {
+      diagnostic.previous_pass = previous.passes[item.owner].pass;
+      diagnostic.self = item.owner == index;
+      diagnostic.stable = item.owner == prior.owner;
+    }
+#endif
   }
 
   void FollowHistories(uint64_t displayed, const graph::Candidate* pool) noexcept {
@@ -585,6 +630,9 @@ class Tracker {
         || result.displayedSlot != 0 || result.passMotion != producer.motion || result.depth.Winner() != producer.depth
         || !result.outputs.Has(source.write[0])) return;
     std::swap(scene.trace, filtered_);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    for (uint32_t i = 0; i < current.count; ++i) summary.temporal_candidates[i].other = i != owner;
+#endif
   }
 
   bool Sized(const Surface& target) const noexcept {

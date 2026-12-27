@@ -423,6 +423,7 @@ inline nlohmann::json GraphStatus() {
         {"visited", probe.visited}, {"temporal", probe.temporal}, {"others", probe.others}, {"partial", probe.partial},
         {"leading_depths", probe.leading_depths}, {"motion_tied", probe.motion_tied}, {"pipeline", probe.pipeline},
         {"incomplete", probe.incomplete}, {"reason", probe.reason}};
+    status["last_probe"]["temporal_candidates"] = probe.TemporalCandidates();
     if (probe.displayed_slot < discovery::graph::kWrites) status["last_probe"]["displayed_slot"] = probe.displayed_slot;
   }
   if (graph.tracker) {
