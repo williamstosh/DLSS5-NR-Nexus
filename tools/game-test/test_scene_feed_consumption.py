@@ -252,7 +252,8 @@ class NativeStatusTests(unittest.TestCase):
 
     def test_last_call_counts_and_separate_model_sources(self):
         result = self.native(self.capture())
-        self.assertEqual(result['model'], dict(configured='Recommended', create_hint='K', driver='M', driver_preset=13, ngx=None))
+        self.assertEqual(result['model'], dict(configured='Recommended', create_hint='K', ngx=None,
+                                               driver='M', driver_preset=13, driver_scope='nvapi_process'))
         self.assertEqual(result['ratio_percent'], [50, 50])
         self.assertFalse(result['backbuffer_confirmed'] or result['controllable'])
         self.assertEqual(result['scope'], 'last_call')
@@ -260,6 +261,46 @@ class NativeStatusTests(unittest.TestCase):
         ray = self.native(self.capture(rr=True))
         self.assertIsNone(ray['model'])
         self.assertEqual((ray['kind'], ray['process_success_delta']), ('RR', 5))
+
+    def test_rr_routes_are_process_counts_only(self):
+        raw = self.capture(rr=True)
+        first, last = (raw['samples'][0][side]['dx12']['sr'] for side in ('before', 'after'))
+        for edge in (first, last):
+            edge['rr'].update(exact=0, failures=0)
+            edge['sl']['rr_failed'] = 0
+        for exact in (0, 2, 5):
+            last['rr'].update(exact=exact, device_only=last['rr']['routed'] - exact)
+            row, = extract(raw, native_settings={})['windows']
+            self.assertEqual(row['rr_process'], dict(ngx_successes=5, sl_successes=5, ngx_failures=0,
+                                                      sl_failures=0, routed=5, exact=exact, device_only=5-exact))
+            self.assertIsNone(row['native_call']['instance_success_delta'])
+            self.assertFalse(row['native_call']['backbuffer_confirmed'] or row['native_call']['controllable'])
+        for target, change in ((last['rr'], dict(exact=4)), (last['windows'][0], dict(exact=True)),
+                               (first['rr'], dict(failures=1)), (last['sl'], dict(rr_ok=0))):
+            with patch.dict(target, change), self.assertRaises(ValueError):
+                self.native(raw)
+        for edge in (first, last):
+            del edge['sl']['rr_failed']
+        with self.assertRaises(ValueError):
+            self.native(raw)
+
+    def test_rr_failure_rejects_the_trial_but_keeps_process_counts(self):
+        raw = self.capture(rr=True)
+        first, last = (raw['samples'][0][side]['dx12']['sr'] for side in ('before', 'after'))
+        for edge in (first, last):
+            edge['rr'].update(exact=0, failures=0)
+            edge['sl']['rr_failed'] = 0
+        for section, key, label in [('rr', 'failures', 'ngx_failures'), ('sl', 'rr_failed', 'sl_failures')]:
+            with patch.dict(last[section], {key: 1}), patch.object(Path, 'exists', return_value=False), \
+                    patch.object(compare, 'witcher_capture', return_value=(raw, {})):
+                report = compare.consumption([Path('private')])
+            self.assertFalse(report['trials'])
+            rejected, = report['rejected']
+            self.assertEqual(rejected['reason'], 'rr_failed')
+            row, = rejected['observations']
+            self.assertEqual(row['rr_process'][label], 1)
+            self.assertNotIn('native_call', row)
+            self.assertNotIn('present_work', row)
 
     def test_busy_retry_uses_only_the_second_read_for_native_or_regular_sr(self):
         raw = self.capture()

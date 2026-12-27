@@ -253,7 +253,7 @@ def sr_model(edge):
     feedback = label(code) if reported else None
     return dict(configured='Recommended' if selected == 100 else label(selected),
                 create_hint=label(sr.get('create_preset')), ngx=label(sr.get('ngx_preset')),
-                driver=feedback, driver_preset=code if feedback else None)
+                driver=feedback, driver_preset=code if feedback else None, driver_scope='nvapi_process')
 
 
 def native_journal(raw):
@@ -366,9 +366,35 @@ def present_work(first, last):
     return dict(status='no_work_observed', delta=delta)
 
 
+def rr_process(first, last):
+    """Process-wide RR counters. Finding an owner does not identify this window."""
+    def delta(section, key):
+        start, end = first[section], last[section]
+        # Retain the old device-only check when both reads omit an optional counter.
+        if key not in start and key not in end and key in ('exact', 'failures', 'rr_failed'):
+            return None
+        a, b = start.get(key), end.get(key)
+        if not number(a) or not number(b) or not a <= b < 2**64:
+            raise ValueError('invalid RR counter')
+        return b - a
+
+    return dict(ngx_successes=delta('ngx', 'rr_successes'), sl_successes=delta('sl', 'rr_ok'),
+                ngx_failures=delta('rr', 'failures'), sl_failures=delta('sl', 'rr_failed'),
+                routed=delta('rr', 'routed'), exact=delta('rr', 'exact'), device_only=delta('rr', 'device_only'))
+
+
 def native_status(raw, sample, index, settings, feature_result):
     """DX12 process counters and the last instance are distinct. Never promote a last call to an output."""
     rr, fg = raw['game_upscaler']['rr'], raw['game_upscaler']['dlss_fg']
+    first, last = (sample[side]['dx12']['sr'] for side in ('before', 'after'))
+    if rr is True:
+        counts = rr_process(first, last)
+        if counts['ngx_failures'] or counts['sl_failures']:
+            return dict(status='rr_failed', rr_process=counts)
+        # Expanding beyond device-only requires both explicit failure deltas.
+        if (counts['device_only'] + (counts['exact'] or 0) != counts['routed']
+                or counts['exact'] and (counts['ngx_failures'] is None or counts['sl_failures'] is None)):
+            raise ValueError('unverified RR routes')
     if type(rr) is not bool or type(fg) is not bool or feature_result['status'] != ('inactive' if rr else 'advanced'):
         raise ValueError('unexpected native SR session')
     rows = []
@@ -423,14 +449,12 @@ def native_status(raw, sample, index, settings, feature_result):
             raise ValueError('invalid render dimensions')
         model = None if rr else sr_model(marker)
         rows.append((token, window['generation'], epoch, render, extent, conflict, model))
-    first, last = (sample[side]['dx12']['sr'] for side in ('before', 'after'))
     key, other = ('rr_successes', 'successes') if rr else ('successes', 'rr_successes')
     progress = increment(first['ngx'], last['ngx'], key)
     trace = 'rr' if rr else 'ngx'
     route = 'rr' if rr else 'route'
     stream = 'rr_ok' if rr else 'sr_ok'
-    # These protected native windows cover one Streamline path. A split SDK or
-    # route interval cannot support the same conclusion, even with positive counts.
+    # Require the same success deltas across NGX, Streamline and the complete route breakdown.
     if index and not any(busy_snapshot(raw['samples'][index - 1][k]) for k in ('before', 'after')):
         prior = raw['samples'][index - 1]['after']['dx12']['sr']
         if prior['windows'][0]['generation'] == first['windows'][0]['generation']:
@@ -440,7 +464,7 @@ def native_status(raw, sample, index, settings, feature_result):
     if (rows[0] != rows[1] or progress['status'] != 'advanced'
             or increment(first['sl'], last['sl'], stream) != progress
             or increment(first[route], last[route], 'routed') != progress
-            or increment(first[route], last[route], 'device_only') != progress
+            or (not rr and increment(first[route], last[route], 'device_only') != progress)
             or increment(first['ngx'], last['ngx'], other)['status'] != 'not_observed'
             or last[trace]['last_success_ns'] <= first['sampled_ns']
             or last['windows'][0]['returned_ns'] <= first['sampled_ns']
@@ -454,7 +478,10 @@ def native_status(raw, sample, index, settings, feature_result):
                   model=model)
     if conflict:
         result.update(window_entry='Present DLAA', window_render=extent)
-    return dict(native_call=result, present_work=present_work(first['windows'][0], last['windows'][0]))
+    report = dict(native_call=result, present_work=present_work(first['windows'][0], last['windows'][0]))
+    if rr:
+        report['rr_process'] = counts
+    return report
 
 
 def extract(raw, *, native_settings=None):
@@ -531,7 +558,11 @@ def extract(raw, *, native_settings=None):
                                 stages={name: stage(a, b, name, bounds) for name in ('Render', 'Upscaled', 'Present')},
                                 outputs=outputs(a, b, bounds), sr_feature=feature(sample, left, right)))
             if native_settings is not None:
-                windows[-1].update(native_status(raw, sample, i, native_settings, windows[-1]['sr_feature']))
+                native = native_status(raw, sample, i, native_settings, windows[-1]['sr_feature'])
+                if native.get('status') == 'rr_failed':
+                    windows[-1] = dict(sample=sample['name'], **native)
+                    continue
+                windows[-1].update(native)
                 if a['outputs'] == b['outputs'] == []:
                     windows[-1]['outputs'] = [dict(status='no_output_record')]
                 if views[i] is not None:

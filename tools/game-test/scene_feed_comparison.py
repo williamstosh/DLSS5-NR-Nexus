@@ -593,8 +593,9 @@ def consumption(roots):
 
     def collect_trial(index, report):
         conflicts = any(w.get('native_call', {}).get('scope') == 'sdk_only' for w in report['windows'])
-        if conflicts or any('busy_edges' in w for w in report['windows']):
-            reason = 'native_window_conflict' if conflicts else 'busy_snapshot'
+        failed = any(w.get('status') == 'rr_failed' for w in report['windows'])
+        if failed or conflicts or any('busy_edges' in w for w in report['windows']):
+            reason = 'rr_failed' if failed else 'native_window_conflict' if conflicts else 'busy_snapshot'
             rejected.append(dict(index=index, reason=reason, observations=report['windows']))
         else:
             trials.append(dict(index=index, **report))
