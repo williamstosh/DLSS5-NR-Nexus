@@ -6,7 +6,7 @@ param(
     [Parameter(Mandatory)][string]$TestStoreRoot,
     [Parameter(Mandatory)][string]$OfflineAssets,
     [string]$CacheRoot,
-    [Parameter(Mandatory)][ValidateSet('Install','Uninstall','Launch','Configure','Preview')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Install','Uninstall','Launch','Configure','Preview','FailFeedback')][string]$Action,
     [switch]$TestPrivateVulkan, [switch]$ProtectedGame, [string]$SettingsPath, [string]$PresetId, [string]$ProfileRoot,
     [ValidateSet('Auto','D3D9','D3D10','D3D11','D3D12','OpenGL','Vulkan')][string]$Api='Auto'
 )
@@ -30,7 +30,7 @@ function OtherGame {
    @(Get-Process | Where-Object {$_.ProcessName -match '^(Stray|Stray-Win64-Shipping|TOMB2|LFS|NR-Nexus-Carrier|nexus-carrier|TBC-Win64-Shipping|vkQuake|bg3|bg3_dx11|MafiaDefinitiveEdition|JustCause2|Doom3|Xonotic|source_app)$'} | Where-Object {try{!$_.Path.StartsWith($game+'\',[StringComparison]::OrdinalIgnoreCase)}catch{$true}})
 }
 if(OtherGame){throw 'other real-machine task active'}
-Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Drawing
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Drawing,PresentationCore
 Add-Type @"
 using System;using System.Runtime.InteropServices;
 public static class NnmClick { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint processId); [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd,System.Text.StringBuilder text,int max); [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd,uint msg,IntPtr wParam,IntPtr lParam);}
@@ -88,6 +88,24 @@ function ExpandGroup($d,[string]$group){
   return $groupElement
 }
 try{
+ if($Action-eq'FailFeedback'){
+   if($ProtectedGame){throw 'Failure injection requires isolated disposable game fixture.'}
+   # The missing private runtime fails before any game mutation. No install click is possible.
+   $until=[DateTime]::UtcNow.AddSeconds(45);do{if(OtherGame){throw 'Other game started'};$w=Element;$b=if($w){Find $w 'FailureFeedback'};if($b-and$b.Current.IsEnabled){break};Start-Sleep -Milliseconds 250}while([DateTime]::UtcNow-lt$until)
+   if(!$b){throw 'Real installation failure feedback did not appear'}
+   Dump $w 'error-tree.json';Invoke $b
+   $until=[DateTime]::UtcNow.AddSeconds(10);do{$d=Dialog;if(!$d-or!(Find $d 'CopyFeedback')){Start-Sleep -Milliseconds 250}}while((!$d-or!(Find $d 'CopyFeedback'))-and[DateTime]::UtcNow-lt$until)
+   if(!$d){throw 'Failure feedback dialog missing'}
+   $preview=Find $d 'FeedbackPreview';if(!$preview){$preview=$d.FindFirst([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Edit))}
+   $pattern=$preview.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern);$original=$pattern.Current.Value
+   if($original-notmatch'Missing verified offline asset|Offline archive digest'){throw 'Actual asset failure not found in report'}
+   $pattern.SetValue($original+" `nSynthetic path C:\Users\NnmFixture\secret.txt")
+   $prior=[Windows.Clipboard]::GetDataObject()
+   try{Invoke (Find $d 'CopyFeedback');Start-Sleep -Milliseconds 300;$copied=[Windows.Clipboard]::GetText();if($copied-match'NnmFixture'-or$copied-notmatch'Missing verified offline asset|Offline archive digest'){throw 'Unexpected redacted clipboard'};$copied|Set-Content -LiteralPath (Join-Path $run 'redacted.txt') -Encoding UTF8}
+   finally{if($prior){[Windows.Clipboard]::SetDataObject($prior,$true)}else{[Windows.Clipboard]::Clear()}}
+   Dump $d 'feedback-tree.json';Snap $d 'feedback.png';Invoke (Find $d 'CloseFeedback')
+   $record.result='FeedbackCopied';$record.elapsedMilliseconds=$timer.ElapsedMilliseconds;return
+ }
  if($Action-eq'Preview'){
    [void](WaitButton 'GameSettings' '' 60);$w=Element;Dump $w 'before-tree.json';Snap $w 'before.png'
    Invoke (WaitButton 'GameSettings' '' 15)

@@ -274,7 +274,7 @@ namespace NexusSetup
         async Task Select(GameEntry game)
         {
             if(busy)return;
-            selected=game;target=null;plan=null;apiChoice="Auto";routeChoice=null;
+            selected=game;target=null;plan=null;apiChoice="Auto";routeChoice=null;lastStep="";lastError="";
             if(cancel!=null)cancel.Cancel();int n=++generation;RenderWall();ShowSelection();
             heroImage.Source=null; var art=Task.Run(()=>ReadArtwork(game,true,1600,()=>selected==game)).ContinueWith(t=>Dispatcher.BeginInvoke(new Action(()=>{if(selected==game&&t.Status==TaskStatus.RanToCompletion)heroImage.Source=t.Result;})));
             NnmGameTarget manual;
@@ -332,8 +332,9 @@ namespace NexusSetup
                     var installed=Label("NR Nexus   "+T("Installed")+"  "+plan.InstalledVersion,13);installed.Margin=new Thickness(8,4,8,4);components.Children.Add(Box(installed,Surface,6));
                 }
                 components.Children.Add(Label(T("Startup")+": "+T(plan.Startup),13,Muted));
-                if(!String.IsNullOrWhiteSpace(plan.Reason))components.Children.Add(Label(T(plan.Reason),13,Muted));if(!String.IsNullOrWhiteSpace(lastError)){components.Children.Add(Label(T("Error")+": "+lastError,13,Muted));components.Children.Add(Btn("Feedback","FailureFeedback",ShowFeedback));}
+                if(!String.IsNullOrWhiteSpace(plan.Reason))components.Children.Add(Label(T(plan.Reason),13,Muted));
             }else foreach(string c in new[]{"ReShade","NR Nexus",T("Runtime")}){var item=Label(c+"  ·  "+T("Unknown"),14,Muted);item.Margin=new Thickness(10,8,10,8);var plate=Box(item,Surface,7);plate.Margin=new Thickness(0,3,0,3);components.Children.Add(plate);}
+            if(!String.IsNullOrWhiteSpace(lastError)){components.Children.Add(Label(T("Error")+": "+lastError,13,Muted));components.Children.Add(Btn("Feedback","FailureFeedback",ShowFeedback));}
             downloadLabel.Text=T("Download size")+": "+(plan==null?T("Unknown"):FormatBytes(plan.RequiredBytes));
             string s=plan==null?"Install":State(plan)=="RhiManaged"?"Managed by RHI":State(plan)=="Pending"?"Recover":State(plan)=="Incomplete"?"Repair":UpdateAvailable(plan)?"Update":Installed(plan)?"Launch":"Install";
             action.Content=T(s);AutomationProperties.SetName(action,T(s));action.IsEnabled=!busy&&!loadingPlan&&!gameRunning&&plan!=null&&CanAct(plan);
