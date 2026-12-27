@@ -104,9 +104,10 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
 
   enum class SceneCopy {
     SR_CHAIN, OTHER, OTHER_AFTER_TRANSITION, OTHER_AFTER_SR_COPY, REPLACED_SR_CHAIN,
-    EARLY_CLEAR, LATE_CLEAR, PARTIAL_CLEAR,
+    EARLY_CLEAR, LATE_CLEAR, PARTIAL_CLEAR, NO_COPY,
   };
   const auto compose = [&](SceneCopy scene_copy = SceneCopy::SR_CHAIN) {
+    if (scene_copy == SceneCopy::NO_COPY) return;
     auto* const list = gpu.list.Get();
     auto* const back = application_color();
     const bool use_middle = scene_copy == SceneCopy::SR_CHAIN || scene_copy == SceneCopy::REPLACED_SR_CHAIN
@@ -193,9 +194,6 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
 
   uint64_t signal_value = 0;
   const auto check_delivery = [&](bool application_wait, Inputs inputs = Inputs::PAIR, SceneCopy scene_copy = SceneCopy::SR_CHAIN) {
-    const bool expected_copy = scene_copy == SceneCopy::SR_CHAIN || scene_copy == SceneCopy::EARLY_CLEAR
-        || scene_copy == SceneCopy::PARTIAL_CLEAR;
-    const bool verified_scene = application_wait && expected_copy;
     const bool expect_motion = inputs != Inputs::DEPTH;
     const bool expect_depth = inputs != Inputs::MOTION;
     const auto previous_capture = native::present_capture_serial;
@@ -330,7 +328,7 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     producer_queue->ExecuteCommandLists(1, source_lists);
     Check(reader->forwarded_with_receipt.load() && reader->producer_queue.Get() == producer_queue.Get(),
           "native Execute appends the reader and proves the actual producer queue");
-    Check(capture->SingleViewPacket() == (inputs == Inputs::PAIR) && capture->SingleViewPacket(true),
+    Check(capture->SingleViewPacket() == (inputs == Inputs::PAIR) && capture->NrSnapshots().Any(),
           "only ordinary NR admits a partial or phase-less reader, never the independent FG proof");
     Check(SUCCEEDED(producer_queue->Signal(game_fence.Get(), value)), "observe the original game queue Signal");
 
@@ -347,23 +345,9 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     Check(SUCCEEDED(gpu.list->Close()), "close the actual postprocessing and backbuffer Copy recording");
     ID3D12CommandList* application_lists[]{gpu.list.Get()};
     gpu.queue->ExecuteCommandLists(1, application_lists);
-    const auto buffer = identity(application_color());
-    uint64_t buffer_generation = 0;
-    UINT generation_bytes = sizeof(buffer_generation);
-    Check(SUCCEEDED(application_color()->GetPrivateData(
-                native::kAdaptiveOutputIdentityGuid, &generation_bytes, &buffer_generation))
-              && generation_bytes == sizeof(buffer_generation) && buffer_generation,
-          "the active backbuffer write carries an observed resource generation");
-    if (expected_copy || scene_copy == SceneCopy::LATE_CLEAR) {
-      Check(capture->HasOrderedScene(buffer, buffer_generation) == verified_scene,
-            "the current Copy closure rejects a later full RTV clear and permits an earlier or partial clear");
-    } else {
-      const auto copy_source = identity(scene_copy == SceneCopy::REPLACED_SR_CHAIN ? postprocess.Get() : other_scene.Get());
-      Check(std::ranges::any_of(capture->dx12_ordered_writes, [&](const auto& write) {
-        return write.resource == buffer && write.resource_generation == buffer_generation
-            && write.full_copy && write.copy_source == copy_source && write.recording->submitted.load();
-      }), "the unrelated scene still has a complete submitted Copy to the active backbuffer");
-    }
+    Check(!capture->observes_scene_writes && capture->dx12_ordered_writes.empty()
+              && !native::standalone_sr_watch.target,
+          "an ordinary SDK snapshot needs no final-color watch, including postprocessing and clears");
 
     ID3D12Resource* nr_motion = nullptr;
     ID3D12Resource* nr_depth = nullptr;
@@ -385,7 +369,7 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     const auto& nr = observed.consumers[static_cast<size_t>(scene::Consumer::NR)];
     Check(observed.frame.source.sequence == stream.application_sequence && nr.sequence == stream.application_sequence,
           "the guide plan and NR receipt belong to the application frame just delivered");
-    if (verified_scene) {
+    if (application_wait) {
       Check(plan.native_motion == expect_motion && plan.native_depth == expect_depth && !plan.estimate_motion
                 && (!expect_motion || plan.evidence.motion_source == scene::Source::GAME)
                 && (!expect_depth || plan.evidence.depth_source == scene::Source::GAME)
@@ -422,6 +406,8 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     warm();
     check_delivery(true);
     check_delivery(false);
+    check_delivery(true, Inputs::PAIR, SceneCopy::NO_COPY);
+    check_delivery(false, Inputs::PAIR, SceneCopy::NO_COPY);
     check_delivery(true, Inputs::PAIR, SceneCopy::OTHER);
     check_delivery(true, Inputs::PAIR, SceneCopy::OTHER_AFTER_TRANSITION);
     check_delivery(true, Inputs::PAIR, SceneCopy::OTHER_AFTER_SR_COPY);
@@ -437,6 +423,7 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
   }
   enum class SameQueueTurn {
     CURRENT, TWO_EVALUATES, OTHER_PROVIDER, OTHER_OUTPUT, SDK_CONFLICT, FULL_CLEAR, UNFORWARDED,
+    SDK_NO_MARKER, SDK_WITHDRAWN, SDK_PENDING, BOUND_VIEW, POST_PROCESS, AUTO_TAG,
   };
   const auto check_same_queue = [&](SameQueueTurn turn) {
     std::cout << "PRESENT_SAME_QUEUE turn=" << static_cast<unsigned>(turn) << '\n';
@@ -468,8 +455,31 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
       rate::RegisterPresentOutput(foreign, identity(gpu.device.Get()), foreign, foreign_buffers);
     }
     constexpr uint32_t sdk_viewport = 83;
-    if (turn == SameQueueTurn::SDK_CONFLICT) {
+    const bool auto_tag = turn == SameQueueTurn::AUTO_TAG;
+    const bool bound = turn == SameQueueTurn::SDK_CONFLICT || turn == SameQueueTurn::BOUND_VIEW || auto_tag;
+    if (auto_tag) {
+      native::independent_fg_enabled.store(1);
+      rate::BindNativeOutput(output_owner, sdk_viewport, 0, 123,
+          {.back_buffer = identity(back), .index = 123, .observed_ns = rate::NowNs()});
+      Check(addon::fg::input::route.Automatic() && rate::HasNativeApplicationTags(output_owner)
+                && !rate::NativeMode(output_owner), "FG Auto sees the shared tag without any game FG options");
+    } else if (bound) {
       rate::BindNativeOutput(output_owner, sdk_viewport);
+    }
+    if (turn == SameQueueTurn::SDK_CONFLICT || turn == SameQueueTurn::SDK_NO_MARKER
+        || turn == SameQueueTurn::SDK_WITHDRAWN || turn == SameQueueTurn::SDK_PENDING) {
+      candidate->ordinary_streamline_sr = true;
+      candidate->ordinary_guide_frame = native::PresentGuideSet::StreamlineFrame{
+          turn == SameQueueTurn::SDK_CONFLICT ? sdk_viewport + 1 : sdk_viewport, 123, turn != SameQueueTurn::SDK_PENDING};
+      if (turn == SameQueueTurn::SDK_WITHDRAWN) native::RetireOrdinaryGuideFrame12(sdk_viewport);
+    }
+    if (turn == SameQueueTurn::POST_PROCESS) {
+      // Once the SDK has supplied M/D the game may freely compose its color.
+      // A final clear or later color work does not modify the private guides.
+      clear_backbuffer(gpu.list.Get(), back, false);
+      gpu.Transition(back, fixture::PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+      gpu.list->CopyResource(back, other_scene.Get());
+      gpu.Transition(back, D3D12_RESOURCE_STATE_COPY_DEST, fixture::PRESENT);
     }
     if (turn == SameQueueTurn::FULL_CLEAR) clear_backbuffer(gpu.list.Get(), back, false);
     const bool submitted = turn != SameQueueTurn::UNFORWARDED;
@@ -501,7 +511,14 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     };
     present();
     const auto& stream = native::present_streams.at(&output);
-    const bool expected = turn == SameQueueTurn::CURRENT;
+    if (auto_tag) {
+      Check(stream.game_input_probe.binding.output == output_owner && !stream.game_input_probe.observed.BlocksIndependent()
+                && stream.OrdinarySrReader(), "requested Auto FG leaves the actual ordinary reader in place");
+      native::independent_fg_enabled.store(0);
+    }
+    const bool expected = auto_tag || turn == SameQueueTurn::CURRENT || turn == SameQueueTurn::FULL_CLEAR
+        || turn == SameQueueTurn::OTHER_OUTPUT
+        || turn == SameQueueTurn::SDK_NO_MARKER || turn == SameQueueTurn::BOUND_VIEW || turn == SameQueueTurn::POST_PROCESS;
     const auto plan = scene::Read(stream.application_output).plan;
     Check((stream.consumed_serial == serial) == expected
               && (nr_motion == packet->motion.Get()) == expected && (nr_depth == packet->depth.Get()) == expected
@@ -510,10 +527,10 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
 #if defined(NR_NEXUS_DEV_CONTROL)
     const auto& edge = stream.present_work.nr_reader;
     Check(edge.single_view_submit == expected && (!expected || (edge.selected == serial && edge.picked
-              && edge.forwarded && edge.same_queue && !edge.ordered_scene && !edge.submitted_writes)),
+              && edge.forwarded && edge.same_queue && !edge.ordered_scene)),
           "distinguish private same-queue submission from a full copy");
 #endif
-    if (turn == SameQueueTurn::SDK_CONFLICT) rate::ReleaseNativeViewport(sdk_viewport);
+    if (bound) rate::ReleaseNativeViewport(sdk_viewport);
     if (turn == SameQueueTurn::OTHER_OUTPUT) rate::DestroyPresentOutput(foreign);
     if (!submitted) Check(SUCCEEDED(gpu.list->Close()), "discard the unforwarded application list");
     finish();
@@ -532,7 +549,9 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
   scene::SetEnabled(false);
   for (const auto turn : {SameQueueTurn::CURRENT, SameQueueTurn::TWO_EVALUATES, SameQueueTurn::OTHER_PROVIDER,
                           SameQueueTurn::OTHER_OUTPUT, SameQueueTurn::SDK_CONFLICT, SameQueueTurn::FULL_CLEAR,
-                          SameQueueTurn::UNFORWARDED}) {
+                          SameQueueTurn::UNFORWARDED, SameQueueTurn::SDK_NO_MARKER, SameQueueTurn::SDK_WITHDRAWN,
+                          SameQueueTurn::SDK_PENDING, SameQueueTurn::BOUND_VIEW, SameQueueTurn::POST_PROCESS,
+                          SameQueueTurn::AUTO_TAG}) {
     check_same_queue(turn);
   }
   // Leave a fresh reader armed for the retirement check below.
@@ -541,13 +560,12 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
   {
     const addon::RuntimeLock lock(native::runtime_mutex);
     auto& owner = native::present_streams.at(&output);
-    Check(owner.OrdinarySrReader() && owner.standalone_dx12_queue && native::standalone_sr_watch.target,
-          "the reader still owns its ordinary queue and observation at the last real frame");
+    Check(owner.OrdinarySrReader() && owner.standalone_dx12_queue && !native::standalone_sr_watch.target,
+          "ordinary NR uses the private reader without an FG color watch");
     owner.RetireDx12GuideFrontend();
     Check(!owner.OrdinarySrReader() && !owner.standalone_dx12_queue && !owner.standalone_dx12_buffer_generation
-              && !native::standalone_sr_watch.target && !native::standalone_sr_watch.native.load()
-              && !native::standalone_sr_watch.has_intermediate_copy.load(),
-          "retiring a reader drops its observation without needing another application callback");
+              && !native::standalone_sr_watch.target && !native::standalone_sr_watch.native.load(),
+          "retiring the ordinary queue needs no further application callback");
   }
   Check(SUCCEEDED(producer_list->Close()), "retire the unused final producer recording");
   Check(SUCCEEDED(gpu.list->Close()), "retire the unused final application recording");

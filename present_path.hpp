@@ -448,13 +448,10 @@ struct StandaloneSceneWrite {
   uint64_t copy_source_generation = 0;
   bool conflicting_copies = false;
   uint64_t operation = 0;
-  bool native_whole_copy = false;
-  bool ordinary_full_clear = false;
 
   void ObserveNextWrite(const StandaloneSceneWrite& next) {
     operation = next.operation;
     full_copy = next.full_copy;
-    native_whole_copy = next.native_whole_copy;
     if (!full_copy) return;
     conflicting_copies |= copy_source != 0
         && (copy_source != next.copy_source || copy_source_generation != next.copy_source_generation);
@@ -536,13 +533,6 @@ struct PresentGuideSet {
   bool dx12_direct_nr_guides = false;
   output_framerate::OutputIdentity dx12_ordered_sr_output;
   StandaloneSrRead dx12_sr_read;
-  // An actual whole-resource Copy from the current SR color, not a state transition.
-  struct OrderedSrCopy {
-    uintptr_t destination = 0;
-    uint64_t generation = 0;
-    std::shared_ptr<submission::RecordingStatus> recording;
-    uint64_t operation = 0;
-  } dx12_sr_copy;
   std::vector<submission::SceneOverwrite> dx12_sr_overwrites;
   std::vector<StandaloneSceneWrite> dx12_ordered_writes;
   struct PriorBufferWrite {
@@ -560,8 +550,7 @@ struct PresentGuideSet {
   void ObservePendingBufferWrites(std::span<const StandaloneSceneWrite> writes) {
     const std::lock_guard lock(submission::tracker_mutex);
     for (const auto& write : writes) {
-      if (write.output != dx12_ordered_sr_output || write.recording == sr_recording || write.recording->closed.load()
-          || (write.ordinary_full_clear && !OrdinaryGuideReader())) continue;
+      if (write.output != dx12_ordered_sr_output || write.recording == sr_recording || write.recording->closed.load()) continue;
       if (write.recording->submitted.load()) {
         // A replay does not call the Copy hook again. Its old execution
         // cannot qualify as a new write or disqualify this SR by itself.
@@ -578,11 +567,11 @@ struct PresentGuideSet {
           && write.recording->last_execute != write.execute;
     });
   }
-  bool SrVersionOverwritten(const StandaloneSceneWrite& copy, bool exact_intermediate = false) const {
+  bool SrVersionOverwritten(const StandaloneSceneWrite& copy) const {
     if (dx12_sr_overwrites.empty() || !sr_recording || !copy.recording) return false;
-    const bool intermediate = !exact_intermediate && copy.copy_source != sr_source.resource && dx12_sr_read.recording;
+    const bool intermediate = copy.copy_source != sr_source.resource && dx12_sr_read.recording;
     const auto& use = intermediate ? dx12_sr_read.recording : copy.recording;
-    const auto operation = exact_intermediate ? dx12_sr_copy.operation : (intermediate ? dx12_sr_read.operation : copy.operation);
+    const auto operation = intermediate ? dx12_sr_read.operation : copy.operation;
     const std::lock_guard lock(submission::tracker_mutex);
     for (const auto& write : dx12_sr_overwrites) {
       if (!write.SubmittedSinceObservationLocked()) continue;
@@ -650,7 +639,7 @@ struct PresentGuideSet {
     return {.motion = clones.motion && read->motion && read->motion.Get() != motion && read->motion_clone.Get() == motion,
             .depth = clones.depth && read->depth && read->depth.Get() != depth && read->depth_clone.Get() == depth};
   }
-  bool SingleViewPacket(bool allow_ordinary_nr = false) const {
+  bool SingleViewPacket() const {
     if (!serial || !dx12_ordered_sr_output
         || !dx12_full_sr_output || comparison_request || !sr_sequence || !source_handle
         || sr_source.handle != reinterpret_cast<uintptr_t>(source_handle) || !sr_source.generation
@@ -660,18 +649,14 @@ struct PresentGuideSet {
     if (!read.forwarded_with_receipt.load(std::memory_order_acquire) || !read.HasCurrentFrontend()
         || read.capture_serial != serial || read.application_buffer || read.device.Get() != device_identity
         || read.recording != std::pair{sr_recording->list, sr_recording->generation} || read.configuration != sr_configuration) return false;
-    if (allow_ordinary_nr) {
-      const auto owner = read.frontend_owner.lock();
-      if (owner && owner->ordinary_nr) return NrSnapshots().Any();
-    }
     return read.motion && read.depth && read.motion_clone.Get() == motion && read.depth_clone.Get() == depth
         && native_motion_source && native_depth_source && contract.has_jitter;
   }
   // A renderer can shade the swapchain directly without issuing a final copy.
   // This candidate has no read boundary at which to stop checking
   // overwrites. The caller still verifies the application window and buffer.
-  bool SingleViewSameQueueScene(uintptr_t application_buffer, bool ordinary_nr = false) const {
-    if (!SingleViewPacket(ordinary_nr) || !application_buffer || application_buffer == sr_source.resource
+  bool SingleViewSameQueueScene(uintptr_t application_buffer) const {
+    if (!SingleViewPacket() || !application_buffer || application_buffer == sr_source.resource
         || application_buffer == native_motion_source || application_buffer == native_depth_source
         || native_copy_tail.sealed || native_copy_tail.copied || native_copy_tail.destination
         || !sr_recording->commands_closed.load() || !sr_recording->submitted.load()
@@ -695,7 +680,7 @@ struct PresentGuideSet {
   bool CrossQueueScene(const StandaloneSceneWrite& write) const {
     // No observed SR read: a game's own dependency can associate its unique
     // application scene across queues. Never override conflicting evidence.
-    if (dx12_sr_read.recording || !write.recording || !SingleViewPacket(/*allow_ordinary_nr=*/true)
+    if (dx12_sr_read.recording || !write.recording || !SingleViewPacket()
         || !dx12_guide_read->game_waited.load(std::memory_order_acquire)) return false;
     const auto& packet = *dx12_guide_read;
     const auto signal = packet.matched_signal_begin.load(std::memory_order_acquire);
@@ -706,31 +691,27 @@ struct PresentGuideSet {
         && copy.queue == packet.present_queue.Get() && producer.end && producer.end < signal
         && signal < copy.begin && copy.end && write.recording->ordered_guide_capture.load(std::memory_order_acquire) == serial;
   }
-  // ordinary_sdk_frame is only a current-view association for the NR reader.
-  bool HasOrderedScene(uintptr_t resource, uint64_t generation, bool ordinary_sdk_frame = false) const {
+  bool HasOrderedScene(uintptr_t resource, uint64_t generation) const {
     if (!dx12_ordered_sr_output || serial == 0 || generation == 0) return false;
     if (!dx12_prior_buffer_writes.empty()) {
       const std::lock_guard lock(submission::tracker_mutex);
       if (ReplayedBufferWriteLocked(resource, generation)) return false;
     }
-    const bool ordinary = OrdinaryGuideReader();
-    const StandaloneSceneWrite* found = nullptr;
+    bool found = false;
     for (const auto& write : dx12_ordered_writes) {
-      if (write.ordinary_full_clear || write.resource != resource || write.resource_generation != generation
+      if (write.resource != resource || write.resource_generation != generation
           || write.output != dx12_ordered_sr_output || !write.recording->submitted.load()) continue;
-      if (found || !write.full_copy || !write.recording->commands_closed.load()
+      if (found || !write.full_copy || !write.recording->commands_closed.load() || SrVersionOverwritten(write)
           || !write.copy_source || !write.copy_source_generation || write.copy_source == native_motion_source
           || write.copy_source == native_depth_source) return false;
       if (write.copy_source == sr_source.resource) {
         if (write.copy_source_generation != sr_source.resource_generation) return false;
+      } else if (write.conflicting_copies
+                 || !(dx12_sr_read.recording ? HasOrderedSrRead(write) : CrossQueueScene(write))) {
+        // An intermediate copy must follow either the observed SR access or
+        // the game's dependency uniquely associated with this SR submission.
+        return false;
       }
-      const bool indirect = write.copy_source != sr_source.resource;
-      const bool exact_intermediate = ordinary && indirect && write.native_whole_copy
-          && dx12_sr_copy.destination == write.copy_source && dx12_sr_copy.generation == write.copy_source_generation
-          && dx12_sr_copy.recording == write.recording && dx12_sr_copy.operation < write.operation;
-      if (indirect && (write.conflicting_copies || (ordinary && !ordinary_sdk_frame && !exact_intermediate)
-          || !(dx12_sr_read.recording ? HasOrderedSrRead(write) : CrossQueueScene(write)))) return false;
-      if (SrVersionOverwritten(write, exact_intermediate)) return false;
       if (write.recording == sr_recording) {
         // This copy was recorded after SR on that very list. Both the game
         // copy and its appended private reader precede the same queue's NR.
@@ -740,16 +721,9 @@ struct PresentGuideSet {
       } else if (!OrderedFinalCopy(write)) {
         return false;
       }
-      found = &write;
+      found = true;
     }
-    if (!found || !ordinary) return found != nullptr;
-    const std::lock_guard lock(submission::tracker_mutex);
-    return std::ranges::none_of(dx12_ordered_writes, [&](const auto& clear) {
-      if (!clear.ordinary_full_clear || clear.resource != resource || clear.resource_generation != generation
-          || clear.output != dx12_ordered_sr_output || !clear.recording->submitted.load()) return false;
-      if (clear.recording == found->recording) return clear.operation > found->operation;
-      return !clear.recording->guide_order.Precedes(found->recording->guide_order);
-    });
+    return found;
   }
   // Canonical IUnknown identities of the original SR resources. Use the
   // camera's original resource interface for any texture access.
@@ -930,7 +904,7 @@ struct PresentStream {
       const char* reason = nullptr;
       bool in_window = false, single_sr = false, reader = false, forwarded = false;
       bool same_queue = false, game_waited = false, sdk_frame = false, ordered_scene = false;
-      bool single_view_submit = false, picked = false;
+      bool sdk_snapshot = false, single_view_submit = false, picked = false;
     } nr_reader;
   } present_work;
 #endif
@@ -1394,7 +1368,6 @@ struct StandaloneSrWatch {
   std::atomic<ID3D12Resource*> alias{nullptr};
   std::atomic<uintptr_t> identity{0};
   std::atomic_uint64_t extent{0};
-  std::atomic_bool has_intermediate_copy{false};
   PresentGuideSet* target = nullptr;  // Stable slot, only under runtime_mutex.
   uint64_t serial = 0, generation = 0;
   StandaloneSrRead pending;
@@ -1405,7 +1378,6 @@ struct StandaloneSrWatch {
   }
   void Reset() {
     extent.store(0, std::memory_order_release);
-    has_intermediate_copy.store(false, std::memory_order_release);
     native.store(nullptr, std::memory_order_release);
     alias.store(nullptr, std::memory_order_release);
     identity.store(0, std::memory_order_release);
@@ -1454,7 +1426,6 @@ struct StandaloneSrWatch {
     capture.dx12_sr_overwrites = submission::PendingSceneOverwrites(generation, capture.sr_recording.get());
     target = &capture;
     serial = capture.serial;
-    has_intermediate_copy.store(false, std::memory_order_release);
     identity.store(capture.sr_source.resource, std::memory_order_release);
     alias.store(output, std::memory_order_release);
     native.store(resource, std::memory_order_release);
@@ -1464,15 +1435,6 @@ struct StandaloneSrWatch {
 inline StandaloneSrWatch standalone_sr_watch;
 
 inline void PresentStream::RetireOrdinarySrReader() {
-  // A new FG reader can retire another window's observer without that
-  // window presenting again. Its in-flight work retains its own queue.
-  auto& watch = standalone_sr_watch;
-  if (watch.target) {
-    const auto& read = watch.target->dx12_guide_read;
-    if (watch.target->serial != watch.serial || !read || read->frontend_owner.lock() == standalone_dx12_guide_frontend) {
-      watch.Reset();
-    }
-  }
   standalone_dx12_buffer_generation = 0;
   standalone_dx12_queue.Reset();
 }
@@ -1480,11 +1442,9 @@ inline void PresentStream::RetireOrdinarySrReader() {
 // Called under the runtime lock on a successful outer Streamline return.
 // This frame belongs to a specific private read, never to a global SR mode.
 inline void ConfirmOrdinaryGuideFrame12(const StreamlineOutputContext& context) {
-  auto* capture = standalone_sr_watch.target;
-  if (!capture || !context.ordinary_guide_serial || capture->serial != context.ordinary_guide_serial
-      || standalone_sr_watch.serial != capture->serial || context.sr_feature != sl::kFeatureDLSS
-      || !context.viewport || context.source_ambiguous || context.source != capture->sr_source
-      || !capture->dx12_guide_read || !capture->dx12_guide_read->HasCurrentFrontend()) return;
+  if (!context.ordinary_guide_serial || context.sr_feature != sl::kFeatureDLSS || !context.viewport) return;
+  const auto capture = std::ranges::find(present_guide_sets, context.ordinary_guide_serial, &PresentGuideSet::serial);
+  if (capture == std::end(present_guide_sets) || context.source_ambiguous || context.source != capture->sr_source) return;
   auto& frame = capture->ordinary_guide_frame;
   if (!frame || frame->viewport != *context.viewport || frame->index != context.frame) return;
   frame->confirmed = true;
@@ -3625,7 +3585,6 @@ inline void StampPresentCapture(PresentGuideSet* set, const FeatureState& contra
   set->dx12_direct_nr_guides = false;
   set->dx12_ordered_sr_output = {};
   set->dx12_sr_read = {};
-  set->dx12_sr_copy = {};
   set->dx12_sr_overwrites.clear();
   set->dx12_ordered_writes.clear();
   set->dx12_prior_buffer_writes.clear();
@@ -3761,10 +3720,9 @@ inline bool InstallMixedPresentCopyHooks(ID3D12GraphicsCommandList* list, bool u
 
 inline void ObserveStandaloneSceneWrite(ID3D12GraphicsCommandList* list, ID3D12Resource* destination,
                                          const PresentGuideSet* exact_producer = nullptr,
-                                         ID3D12Resource* full_copy_source = nullptr, bool native_whole = false,
-                                         bool ordinary_full_clear = false) {
+                                         ID3D12Resource* full_copy_source = nullptr) {
   if (destination == nullptr || SuppressCommandStateObservation()
-      || !ObservesNativeSrGuides()
+      || !EffectiveIndependentFgEnabled()
       || temporal_backend::IsCameraNeutralCommandsDx12(list)) return;
   const auto resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(destination));
   if (resource == 0) return;
@@ -3772,10 +3730,10 @@ inline void ObserveStandaloneSceneWrite(ID3D12GraphicsCommandList* list, ID3D12R
   auto& watch = standalone_sr_watch;
   // The next SR may rotate to a different texture. Only inspect explicit
   // writes to scene-sized intermediates, never a draw or a global barrier.
-  if (!ordinary_full_clear && !output && !sr::SourceScope::current && watch.MayWriteScene(destination)) {
+  if (!output && !sr::SourceScope::current && watch.MayWriteScene(destination)) {
     std::optional<RuntimeLock> lock;
     if (!HoldingRuntimeLock()) lock.emplace(runtime_mutex);
-    auto* capture = watch.target;
+    const auto* capture = watch.target;
     if (capture && capture->serial == watch.serial && capture->dx12_guide_read
         && capture->dx12_guide_read->HasCurrentFrontend()) {
       const auto frontend = capture->dx12_guide_read->frontend_owner.lock();
@@ -3783,33 +3741,7 @@ inline void ObserveStandaloneSceneWrite(ID3D12GraphicsCommandList* list, ID3D12R
         return entry.second.standalone_dx12_guide_frontend == frontend;
       });
       if (stream != present_streams.end()) {
-        const auto generation = AdaptiveResourceGeneration(destination);
-        watch.RecordWrite(list, generation, stream->second.standalone_source_begin_ns);
-        if (frontend && frontend->ordinary_nr) {
-          auto& transfer = capture->dx12_sr_copy;
-          if (resource == transfer.destination) {
-            transfer = {};
-            watch.has_intermediate_copy.store(false, std::memory_order_release);
-          }
-          if (native_whole && generation && watch.Matches(full_copy_source) && PresentSourceUnpredicated(list)
-              && AdaptiveResourceGeneration(full_copy_source) == capture->sr_source.resource_generation) {
-            const auto from = full_copy_source->GetDesc();
-            const auto to = destination->GetDesc();
-            // This hop can only be written by explicit operations already hooked here.
-            D3D12_HEAP_PROPERTIES heap{};
-            D3D12_HEAP_FLAGS heap_flags{};
-            if (to.Flags == D3D12_RESOURCE_FLAG_NONE && to.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
-                && to.MipLevels == 1 && to.DepthOrArraySize == 1 && from.MipLevels == 1 && from.DepthOrArraySize == 1
-                && from.Format == to.Format && from.Width == to.Width && from.Height == to.Height
-                && SUCCEEDED(destination->GetHeapProperties(&heap, &heap_flags)) && heap.Type == D3D12_HEAP_TYPE_DEFAULT) {
-              if (auto recording = submission::ObserveRecording(list)) {
-                submission::TrackUse(list, recording.get());
-                transfer = {resource, generation, std::move(recording), native_guide_queue::NextOperation()};
-                watch.has_intermediate_copy.store(true, std::memory_order_release);
-              }
-            }
-          }
-        }
+        watch.RecordWrite(list, AdaptiveResourceGeneration(destination), stream->second.standalone_source_begin_ns);
       }
     }
   }
@@ -3821,9 +3753,8 @@ inline void ObserveStandaloneSceneWrite(ID3D12GraphicsCommandList* list, ID3D12R
   const auto owner = output_framerate::MatchPresentColorOwner(output, resource);
   if (!owner) return;
   const auto stream = present_streams.find(reinterpret_cast<const void*>(owner.swapchain));
-  if (stream == present_streams.end() || (!stream->second.temporal_fg_owner && !stream->second.OrdinarySrReader())
+  if (stream == present_streams.end() || !stream->second.temporal_fg_owner
       || stream->second.application_output != output || stream->second.standalone_dx12_queue == nullptr) return;
-  if (ordinary_full_clear && (!stream->second.OrdinarySrReader() || stream->second.temporal_fg_owner)) return;
   const auto generation = AdaptiveResourceGeneration(destination);
   auto recording = submission::ObserveRecording(list);
   if (generation == 0 || recording == nullptr) return;
@@ -3840,12 +3771,11 @@ inline void ObserveStandaloneSceneWrite(ID3D12GraphicsCommandList* list, ID3D12R
       .full_copy = full_copy,
       .copy_source = full_copy ? reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(full_copy_source)) : 0,
       .copy_source_generation = full_copy ? AdaptiveResourceGeneration(full_copy_source) : 0,
-      .operation = native_guide_queue::NextOperation(), .native_whole_copy = full_copy && native_whole,
-      .ordinary_full_clear = ordinary_full_clear};
+      .operation = native_guide_queue::NextOperation()};
   const auto enroll = [&](auto* writes) {
     const auto existing = std::ranges::find_if(*writes, [&](const auto& write) {
       return write.recording == observed.recording && write.resource == resource
-          && write.resource_generation == generation && write.ordinary_full_clear == ordinary_full_clear;
+          && write.resource_generation == generation;
     });
     if (existing == writes->end()) {
       writes->push_back(observed);
@@ -3860,11 +3790,9 @@ inline void ObserveStandaloneSceneWrite(ID3D12GraphicsCommandList* list, ID3D12R
     // Retain the first exact copy too. A later overwrite can invalidate its
     // direct proof, but may never claim the earlier SR read for another image.
     if (capture.dx12_ordered_sr_output == output
-        && capture.captured_ns > stream->second.standalone_source_begin_ns && !copy.sealed
-        && (!ordinary_full_clear || capture.OrdinaryGuideReader())) {
+        && capture.captured_ns > stream->second.standalone_source_begin_ns && !copy.sealed) {
       enroll(&capture.dx12_ordered_writes);
     }
-    if (ordinary_full_clear) continue;
     const auto scene_resource = (copy.copied ? copy.destination : capture.sr_source.resource);
     const auto scene_generation = (copy.copied ? copy.destination_generation : capture.sr_source.resource_generation);
     if (!capture.observes_scene_writes || capture.d3d11 || capture.sr_recording == nullptr
@@ -4005,8 +3933,6 @@ inline void CapturePresentGuides(
       && (!nr_enabled || hook_point.load(std::memory_order_relaxed) == kHookPresent)) {
     bool ambiguous = false;
     const auto direct_output = output_framerate::FindPresentOwner(0, output_resource, &ambiguous);
-    // This only records a candidate. A consumer still needs the submitted
-    // copy chain or the game's unique same-queue scene for this frame.
     if (!direct_output && !ambiguous) {
       copy_owner = owner_stream;
     }
@@ -4334,9 +4260,11 @@ inline void CapturePresentGuides(
     target->sr_configuration = configuration_generation.load(std::memory_order_relaxed);
     target->sr_recording = submission::ObserveRecording(command_list);
     if (target->sr_recording != nullptr && !target->mixed_predecessor && owner_stream != nullptr) {
-      target->observes_scene_writes = InstallMixedPresentCopyHooks(command_list) && InstallPresentSourceHooks(command_list);
-      if (target->observes_scene_writes) {
+      target->observes_scene_writes = !owner_stream->OrdinarySrReader()
+          && InstallMixedPresentCopyHooks(command_list) && InstallPresentSourceHooks(command_list);
+      if (target->observes_scene_writes || owner_stream->OrdinarySrReader())
         submission::TrackUse(command_list, target->sr_recording.get());
+      if (target->observes_scene_writes) {
         for (const auto& write : standalone_scene_writes) {
           if (write.output == target->output && write.resource == output_resource
               && write.resource_generation == output_generation && write.recording != target->sr_recording) {
@@ -4368,10 +4296,13 @@ inline void CapturePresentGuides(
   if (target->motion != nullptr) submission::TrackUse(command_list, target->motion, submission::UseKind::kIndependentGuide);
   if (target->depth != nullptr) submission::TrackUse(command_list, target->depth, submission::UseKind::kIndependentGuide);
   submission::TrackUse(command_list, target->marker, submission::UseKind::kIndependentGuide);
-  if (unpredicated_clones && target->observes_scene_writes && copy_owner != nullptr) {
-    target->native_copy_tail = {.list = native_list, .owner = owner, .frontend = frontend,
-        .buffer_generation = copy_owner->standalone_dx12_buffer_generation};
-    standalone_copy_lists[target - present_guide_sets].store(native_list, std::memory_order_release);
+  if (unpredicated_clones && copy_owner && target->sr_recording
+      && (copy_owner->OrdinarySrReader() || target->observes_scene_writes)) {
+    if (target->observes_scene_writes) {
+      target->native_copy_tail = {.list = native_list, .owner = owner, .frontend = frontend,
+          .buffer_generation = copy_owner->standalone_dx12_buffer_generation};
+      standalone_copy_lists[target - present_guide_sets].store(native_list, std::memory_order_release);
+    }
     const bool native_pair = target->motion != nullptr && target->depth != nullptr
         && target->contract.has_jitter && !screenshot::WantsFinalPresent();
     const bool ordinary = copy_owner->OrdinarySrReader() && !copy_owner->temporal_fg_owner && !screenshot::WantsFinalPresent();
@@ -4382,17 +4313,20 @@ inline void CapturePresentGuides(
       if (ordinary ? target->NrSnapshots().Any()
                    : native_pair && target->dx12_guide_read && target->dx12_guide_read->motion && target->dx12_guide_read->depth) {
         target->dx12_ordered_sr_output = copy_owner->application_output;
-        if (const auto* provider = sr::SourceScope::current) target->dx12_sr_read.returned_state = provider->output_state;
-        standalone_sr_watch.Watch(*target, output);
-        auto& sdk = streamline_output_context;
-        target->ordinary_streamline_sr = ordinary && !sr::SourceScope::current && sdk.sr_feature == sl::kFeatureDLSS;
-        if (target->ordinary_streamline_sr && sdk.viewport && !sdk.source_ambiguous && sdk.source == target->sr_source) {
-          target->ordinary_guide_frame = PresentGuideSet::StreamlineFrame{*sdk.viewport, sdk.frame};
-          sdk.ordinary_guide_serial = target->serial;
+        if (ordinary) {
+          // Keep the SDK snapshot independently of whatever renders the final color.
+          auto& sdk = streamline_output_context;
+          if (!sr::SourceScope::current && sdk.sr_feature == sl::kFeatureDLSS && sdk.viewport
+              && !sdk.source_ambiguous && sdk.source == target->sr_source) {
+            target->ordinary_streamline_sr = true;
+            target->ordinary_guide_frame = PresentGuideSet::StreamlineFrame{*sdk.viewport, sdk.frame};
+            sdk.ordinary_guide_serial = target->serial;
+          }
+        } else {
+          if (const auto* provider = sr::SourceScope::current) target->dx12_sr_read.returned_state = provider->output_state;
+          standalone_sr_watch.Watch(*target, output);
+          target->ObservePendingBufferWrites(standalone_scene_writes);
         }
-        // A worker may have recorded the final copy before the SR list was
-        // closed. Its forward must still follow the private reader.
-        target->ObservePendingBufferWrites(standalone_scene_writes);
       }
     }
   } else if (unpredicated_clones && target->observes_scene_writes && direct_owner) {
@@ -6544,7 +6478,9 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   }
   auto* motion = GetD3D12Resource(&block, NVSDK_NGX_Parameter_MotionVectors);
   auto* depth = GetD3D12Resource(&block, NVSDK_NGX_Parameter_Depth);
-  const auto* ordered_read = (target.temporal_native_current && guides != nullptr
+  // The exact SR writer already ordered its own guide copies. Its SDK may
+  // have released the optional ordinary reader before forwarding Present.
+  const auto* ordered_read = (!base_order && target.temporal_native_current && guides != nullptr
       && guides->dx12_ordered_sr_output && !guides->native_copy_tail.sealed ? guides->dx12_guide_read.get() : nullptr);
   if (ordered_read && !OrderStandaloneDx12GuideRead(*guides, native_queue)) return false;
   const bool ordered_nr = ordered_read && stream.OrdinarySrReader() && !stream.temporal_fg_owner;
@@ -6812,15 +6748,11 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         .reset = target.temporal_reset,
         .visible_x = target.temporal_visible.x, .visible_y = target.temporal_visible.y,
         .visible_width = target.temporal_visible.width, .visible_height = target.temporal_visible.height};
-    const bool native_guides_match = guides != nullptr && (shared_policy_source ? target.temporal_native_current
-        : (!target.temporal_xefg_camera || guides == SelectStandaloneNativeGuides(stream, backbuffer, native_queue, false)))
-        && (!guides->dx12_guide_read_required
-            || guides == SelectStandaloneNativeGuides(stream, backbuffer, native_queue, false));
+    const bool native_guides_match = guides != nullptr && (target.temporal_native_current
+        || (!shared_policy_source && !target.temporal_xefg_camera && !guides->dx12_guide_read_required));
     temporal_native_depth = native_guides_match && target.temporal_native_depth;
     if (native_guides_match) {
-      slot->temporal_guide_read = guides->dx12_guide_read;
-    }
-    if (native_guides_match) {
+      if (!base_order) slot->temporal_guide_read = guides->dx12_guide_read;
       const auto& native_contract = guides->contract;
       auto* motion_guide = (target.scene_force_flow || (ordered_nr && !target.temporal_native_motion) ? nullptr
           : (slot->temporal_guide_read ? slot->temporal_guide_read->motion.Get() : guides->motion));
@@ -7510,28 +7442,12 @@ inline void ObserveStandaloneSrTransition(ID3D12GraphicsCommandList* list, const
       barrier.Flags != D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY && (t.StateAfter & kReadStates) != 0);
 }
 
-inline void InvalidateOrdinarySrCopy(ID3D12Resource* before, ID3D12Resource* after, bool unknown) {
-  auto& watch = standalone_sr_watch;
-  if (!watch.has_intermediate_copy.load(std::memory_order_acquire) || SuppressCommandStateObservation()) return;
-  std::optional<RuntimeLock> lock;
-  if (!HoldingRuntimeLock()) lock.emplace(runtime_mutex);
-  if (!watch.target || watch.target->serial != watch.serial) return;
-  auto& copy = watch.target->dx12_sr_copy;
-  if (copy.destination && (unknown
-      || copy.destination == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(before))
-      || copy.destination == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(after)))) {
-    copy = {};
-    watch.has_intermediate_copy.store(false, std::memory_order_release);
-  }
-}
-
 inline void ObserveStandaloneSrEnhanced(ID3D12GraphicsCommandList7* list, UINT32 count, const D3D12_BARRIER_GROUP* groups) {
   if (!groups || !standalone_sr_watch.native.load(std::memory_order_acquire)) return;
   for (UINT32 i = 0; i < count; ++i) {
     if (groups[i].Type != D3D12_BARRIER_TYPE_TEXTURE || !groups[i].pTextureBarriers) continue;
     for (UINT32 j = 0; j < groups[i].NumBarriers; ++j) {
       const auto& t = groups[i].pTextureBarriers[j];
-      if (t.Flags == D3D12_TEXTURE_BARRIER_FLAG_DISCARD) InvalidateOrdinarySrCopy(t.pResource, nullptr, false);
       const auto& r = t.Subresources;
       if (r.IndexOrFirstMipLevel != 0 && r.IndexOrFirstMipLevel != UINT_MAX) continue;
       if (r.NumMipLevels && (r.FirstArraySlice || r.FirstPlane)) continue;
@@ -7572,16 +7488,7 @@ inline void ObservePresentSourceBarriers(ID3D12GraphicsCommandList* list, UINT c
     }
   }
   if (standalone_sr_watch.native.load(std::memory_order_acquire)) {
-    for (UINT i = 0; i < count; ++i) {
-      const auto& barrier = barriers[i];
-      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
-        const auto& alias = barrier.Aliasing;
-        InvalidateOrdinarySrCopy(alias.pResourceBefore, alias.pResourceAfter,
-                                 alias.pResourceBefore == nullptr || alias.pResourceAfter == nullptr);
-      } else {
-        ObserveStandaloneSrTransition(list, barrier);
-      }
-    }
+    for (UINT i = 0; i < count; ++i) ObserveStandaloneSrTransition(list, barriers[i]);
   }
   const bool observe_base = IsPresentSourceList(list) && (ObservesPresentBaseFrames() || ObservesAdaptiveSourceDelivery());
   const bool observe_copy = IsStandaloneCopyList(list);
@@ -7814,7 +7721,7 @@ inline void ObservePresentSourceCopy(ID3D12GraphicsCommandList* list, ID3D12Reso
       copy_producer = &capture;
     }
   }
-  ObserveStandaloneSceneWrite(list, destination, copy_producer, full ? source : nullptr, native_whole);
+  ObserveStandaloneSceneWrite(list, destination, copy_producer, full ? source : nullptr);
   if (!observe_base) return;
   const bool watched = IsPresentSourceList(list);
   const auto output_owner = output_framerate::FindPresentOutput(0, reinterpret_cast<uintptr_t>(output));
@@ -8129,26 +8036,6 @@ inline reshade::api::resource CurrentMediaColorTarget(ID3D12GraphicsCommandList*
   return list_owner->second->get_resource_from_view({descriptor.ptr});
 }
 
-inline void ObserveOrdinaryFullClear(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE descriptor,
-                                     std::span<const D3D12_RECT> rects) {
-  if (!native_guide_queue::GuideFrontend::HasOrdinaryReaders()) return;
-  reshade::api::resource resource;
-  {
-    std::shared_lock lock(media_color_device_mutex);
-    resource = CurrentMediaColorTarget(list, descriptor, nullptr, nullptr);
-  }
-  auto* const target = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(resource.handle));
-  if (!target) return;
-  if (!rects.empty()) {
-    const auto desc = target->GetDesc();
-    if (std::ranges::none_of(rects, [&](const auto& rect) {
-          return rect.left <= 0 && rect.top <= 0 && rect.right > 0 && rect.bottom > 0
-              && static_cast<uint64_t>(rect.right) >= desc.Width && static_cast<uint32_t>(rect.bottom) >= desc.Height;
-        })) return;
-  }
-  ObserveStandaloneSceneWrite(list, target, nullptr, nullptr, false, true);
-}
-
 inline void RecordNativeMediaColorClear(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE descriptor,
                                         std::span<const D3D12_RECT> rects) {
   std::shared_lock lock(media_color_device_mutex);
@@ -8200,11 +8087,9 @@ inline void STDMETHODCALLTYPE HookedNativeMediaColorClear(ID3D12GraphicsCommandL
     temporal_backend::standalone_camera_source::NativeDepthOverwrite(list, destination);
   }
   GuardHook([&] { native_renderer::OnClear(list, descriptor.ptr); });
-  if (color == nullptr || (rect_count != 0 && rects == nullptr) || !HasNativeMediaRecordingReset(list)) return;
-  GuardHook([&] { ObserveOrdinaryFullClear(list, descriptor, {rects, rect_count}); });
-  if (temporal_media::registry.HasBindings()) {
-    GuardHook([&] { RecordNativeMediaColorClear(list, descriptor, {rects, rect_count}); });
-  }
+  if (!temporal_media::registry.HasBindings() || color == nullptr || (rect_count != 0 && rects == nullptr)
+      || !HasNativeMediaRecordingReset(list)) return;
+  GuardHook([&] { RecordNativeMediaColorClear(list, descriptor, {rects, rect_count}); });
 }
 
 inline void STDMETHODCALLTYPE HookedNativeMediaBeginPass(ID3D12GraphicsCommandList4* list, UINT count,
@@ -8223,15 +8108,11 @@ inline void STDMETHODCALLTYPE HookedNativeMediaBeginPass(ID3D12GraphicsCommandLi
     native_renderer::Boundary(list);
     for (UINT i = 0; colors && i < count; ++i) native_renderer::OnClear(list, colors[i].cpuDescriptor.ptr);
   });
-  if (colors == nullptr || !HasNativeMediaRecordingReset(list)) return;
-  const bool media = temporal_media::registry.HasBindings();
-  const bool ordinary = native_guide_queue::GuideFrontend::HasOrdinaryReaders();
-  if (!media && !ordinary) return;
+  if (colors == nullptr || !temporal_media::registry.HasBindings() || !HasNativeMediaRecordingReset(list)) return;
   GuardHook([&] {
     for (UINT index = 0; index < count; ++index) {
       if (colors[index].BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR) {
-        if (ordinary) ObserveOrdinaryFullClear(list, colors[index].cpuDescriptor, {});
-        if (media) RecordNativeMediaColorClear(list, colors[index].cpuDescriptor, {});
+        RecordNativeMediaColorClear(list, colors[index].cpuDescriptor, {});
       }
     }
   });
@@ -9533,7 +9414,7 @@ inline void RunPresentPath(
   const int64_t now_ns = SteadyNowNs();
   const auto fresh = [&](const PresentGuideSet& set) {
     return !set.standalone_only && set.serial != 0 && set.d3d11 == d3d11
-           && (!set.output || set.output == target.adaptive_output)
+           && (!set.output || !target.adaptive_output || set.output == target.adaptive_output)
            && set.device_identity == stream.device_identity
            && PresentAspectMatches(set.output_width, set.output_height, back_width, back_height)
            && (present_generation - set.captured_at <= kPresentGuideMaxAge * stream.fg_multiplier
@@ -9918,7 +9799,10 @@ inline void RunPresentPath(
     // The private reader is on this queue or follows the game's own
     // cross-queue dependency. Never wait on an unrelated producer.
     if (current != nullptr && current->dx12_ordered_sr_output && !current->native_copy_tail.sealed
-        && fresh(*current)) guides = current;
+        && fresh(*current)) {
+      guides = current;
+      target.temporal_native_current = true;
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     GuardHook([&] { TraceDx12GuideDecision(stream, back, native_queue, current, "PresentNR", guides != nullptr); });
 #endif
@@ -10015,7 +9899,7 @@ inline void RunPresentPath(
     waits.clear();
     target.temporal_native_current = true;
   }
-  if (guides != nullptr && application_frame) {
+  if (guides != nullptr && application_frame && !target.temporal_native_current) {
     const auto source = features.find(guides->source_handle);
     const bool current_capture = guides->sr_sequence != 0
         && guides->sr_configuration == configuration_generation.load(std::memory_order_relaxed)
@@ -10042,10 +9926,8 @@ inline void RunPresentPath(
             stream, back11, renodx::utils::directx::NativeIdentity(context), true);
       }
     } else {
-      renodx::utils::directx::NativeFromReShadeProxy(&native_queue);
       target.temporal_native_current = (direct_dx12_submission && direct_capture)
-          || ((!stream.temporal_fg_owner || guides->dx12_full_sr_output)
-              && (guides == identified.guides || guides == SelectStandaloneNativeGuides(stream, back, native_queue, false)));
+          || (guides == identified.guides && (!stream.temporal_fg_owner || guides->dx12_full_sr_output));
     }
   }
   if (guides != nullptr && !target.temporal_native_current
@@ -10062,7 +9944,7 @@ inline void RunPresentPath(
       && (!ordered_dx11 || guides->dx11_ordered_motion);
   bool native_depth_present = guides != nullptr && (d3d11 ? guides->depth11 != nullptr : guides->depth != nullptr)
       && (!ordered_dx11 || guides->dx11_ordered_depth);
-  if (!d3d11 && guides && stream.OrdinarySrReader() && !stream.temporal_fg_owner
+  if (!d3d11 && guides && !identified.guides && stream.OrdinarySrReader() && !stream.temporal_fg_owner
       && guides->dx12_ordered_sr_output && !guides->native_copy_tail.sealed) {
     const auto available = guides->NrSnapshots();
     native_motion_present &= available.motion;
@@ -10151,7 +10033,7 @@ inline void RunPresentPath(
         .nr = true,
         .allow_estimation = TemporalGuideEstimationEnabled(), .prefer_estimated_motion = PreferEstimatedMotion()}, evidence);
     if (game_motion || game_depth) {
-      if (guides && guides->dx12_guide_read_required && !guides->native_copy_tail.sealed) {
+      if (guides && !identified.guides && guides->dx12_guide_read_required && !guides->native_copy_tail.sealed) {
         if (stream.OrdinarySrReader()) target.ordered_scene = evidence;
       } else {
         scene_feed::Refine(output, output.generation, stream.application_sequence, evidence);
@@ -10233,7 +10115,7 @@ inline void RunPresentPath(
     if (!target.scene_force_flow) motion = stream.standalone_guides.guides.motion;
     depth = stream.standalone_guides.guides.depth;
   }
-  if (target.temporal_native_current && guides != nullptr && guides->dx12_ordered_sr_output
+  if (!identified.guides && target.temporal_native_current && guides != nullptr && guides->dx12_ordered_sr_output
       && !guides->native_copy_tail.sealed && guides->dx12_guide_read != nullptr) {
     if (native_motion_present) motion = guides->dx12_guide_read->motion.Get();
     if (native_depth_present) depth = guides->dx12_guide_read->depth.Get();

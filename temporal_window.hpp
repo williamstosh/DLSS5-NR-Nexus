@@ -205,8 +205,10 @@ inline uintptr_t StandaloneDepthIdentity(uint64_t resource) {
 
 inline std::pair<FenceRef, uint64_t> StandaloneDx12GuideSubmission(const PresentGuideSet& capture) {
   if (capture.sr_recording == nullptr || !capture.sr_recording->commands_closed.load()
-      || !capture.sr_recording->submitted.load() || !capture.observes_scene_writes
-      || capture.completed_multiple_queues || StandaloneSceneSuperseded(capture)) return {};
+      || !capture.sr_recording->submitted.load() || capture.completed_multiple_queues) return {};
+  // A private NR guide is not a claim on the game's final color.
+  if ((!capture.OrdinaryGuideReader() || capture.native_copy_tail.sealed)
+      && (!capture.observes_scene_writes || StandaloneSceneSuperseded(capture))) return {};
   if (capture.dx12_guide_read_required && (capture.dx12_guide_read == nullptr
       || !capture.dx12_guide_read->forwarded_with_receipt.load(std::memory_order_acquire))) return {};
 
@@ -258,28 +260,33 @@ inline bool HasSingleStandaloneSr(const PresentGuideSet& capture, const PresentS
   return observed;
 }
 
-// A matching Streamline frame identifies a native scene for the NR reader.
-// The game must still have submitted its final copy in order. The association
-// grants no SR resizing, color editing or FG ownership.
-inline bool OrdinaryGuideFrameMatches12(const PresentGuideSet& capture, const PresentStream& stream,
-                                        ID3D12Resource* color) {
-  if (!stream.OrdinarySrReader() || stream.temporal_fg_owner || !color
-      || !capture.ordinary_guide_frame || !capture.ordinary_guide_frame->confirmed) return false;
+// A marker can identify the exact SDK frame or contradict the submitted
+// snapshot. Its absence is normal when a game does not use Reflex or FG.
+inline output_framerate::NativeFrameMatch OrdinaryGuideFrame12(
+    const PresentGuideSet& capture, const PresentStream& stream, ID3D12Resource* color) {
+  using Match = output_framerate::NativeFrameMatch;
+  if (!stream.OrdinarySrReader() || stream.temporal_fg_owner || !color) return Match::NONE;
+  if (!capture.ordinary_guide_frame || !capture.ordinary_guide_frame->confirmed)
+    return capture.ordinary_streamline_sr ? Match::CONFLICT : Match::NONE;
   const auto backbuffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color));
-  const auto owner = output_framerate::MatchPresentColorOwner(stream.application_output, backbuffer);
-  if (!owner || owner != capture.dx12_ordered_sr_output) return false;
+  const auto owner = stream.application_output;
   const auto& frame = *capture.ordinary_guide_frame;
   const auto bound = output_framerate::NativeViewportOutput(frame.viewport);
   const auto active_view = output_framerate::NativeViewport(owner);
-  if ((bound && bound != owner) || (active_view && *active_view != frame.viewport)) return false;
+  if ((bound && bound != owner) || (active_view && *active_view != frame.viewport)) return Match::CONFLICT;
+  if (fg::native_options::ActiveApplicationTag(owner, backbuffer, frame.index) == Match::CONFLICT
+      || (active_view && output_framerate::MatchNativeApplicationTag(
+              owner, frame.viewport, frame.index, backbuffer, stream.standalone_source_begin_ns, SteadyNowNs())
+          == Match::CONFLICT)) return Match::CONFLICT;
   const auto marker = fg::native_options::CurrentPresentFrame(
       reinterpret_cast<const void*>(output_framerate::NativeSwapchain(owner)), color);
-  if (!marker.available || marker.conflicting || !marker.generation || marker.frame != frame.index) return false;
-  // CurrentPresentFrame already checked the tag it consumed for this buffer.
-  // A fresh tag on another rotating buffer can contradict the same token.
-  return !active_view || output_framerate::MatchNativeApplicationTag(
-      owner, frame.viewport, frame.index, backbuffer, stream.standalone_source_begin_ns, SteadyNowNs())
-      != output_framerate::NativeFrameMatch::CONFLICT;
+  if (marker.conflicting || (marker.available && marker.frame != frame.index)) return Match::CONFLICT;
+  return marker.available && marker.generation ? Match::EXACT : Match::NONE;
+}
+
+inline bool OrdinaryGuideFrameMatches12(const PresentGuideSet& capture, const PresentStream& stream,
+                                        ID3D12Resource* color) {
+  return OrdinaryGuideFrame12(capture, stream, color) == output_framerate::NativeFrameMatch::EXACT;
 }
 
 inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const PresentStream& stream,
@@ -303,13 +310,31 @@ inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const
       && (renodx::utils::directx::SameNativeObject(read->producer_queue.Get(), queue)
           || (ordered && read->game_waited.load(std::memory_order_acquire)));
   if (!reader_matches) return false;
+  if (ordinary_nr && ordered) {
+    // The SR command saved the guides before the game could reuse them.
+    // Final-color lineage belongs to FG, not to this private NR read.
+    if (!capture.NrSnapshots().Any() || stream.consumed_serial == capture.serial) return false;
+    if (const auto route = output_framerate::FindSourceOutput(capture.sr_source);
+        route && route != stream.application_output) return false;
+    if (std::ranges::any_of(stream.standalone_sr_activity, [&](const auto& activity) {
+          const auto& sr = activity.observation;
+          return !activity.d3d11 && sr.owner == stream.application_output && sr.configuration == capture.sr_configuration
+              && sr.returned_ns > capture.captured_ns && sr.returned_ns <= stream.application_time_ns;
+        })) return false;
+    if (!capture.ordinary_streamline_sr && !capture.ordinary_guide_frame) return true;
+    Microsoft::WRL::ComPtr<ID3D12Resource> color;
+    return SUCCEEDED(application_color->QueryInterface(IID_PPV_ARGS(&color)))
+        && OrdinaryGuideFrame12(capture, stream, color.Get()) != output_framerate::NativeFrameMatch::CONFLICT;
+  }
   if (!tail.sealed && !ordered) return true;
   Microsoft::WRL::ComPtr<ID3D12Resource> color;
   uint64_t generation = 0;
   UINT bytes = sizeof(generation);
   if (FAILED(application_color->QueryInterface(IID_PPV_ARGS(&color)))) return false;
-  if (FAILED(color->GetPrivateData(kAdaptiveOutputIdentityGuid, &bytes, &generation))
-      || bytes != sizeof(generation)) generation = 0;
+  const auto buffer_generation = [&] {
+    return SUCCEEDED(color->GetPrivateData(kAdaptiveOutputIdentityGuid, &bytes, &generation))
+        && bytes == sizeof(generation) ? generation : uint64_t{};
+  };
   if (ordered) {
     const auto& current = stream.temporal_source.pair.current;
     const auto route = output_framerate::FindSourceOutput(capture.sr_source);
@@ -319,33 +344,18 @@ inline bool MatchesStandaloneDx12GuideRead(const PresentGuideSet& capture, const
         && source.source_epoch == stream.temporal_epoch && source.source_sequence == current.source.sequence
         && current.region.x == 0 && current.region.y == 0 && current.region.width == capture.output_width
         && current.region.height == capture.output_height
-        && (ordinary_nr && stream.OrdinarySrReader() && !stream.temporal_fg_owner ? capture.NrSnapshots().Any()
-            : capture.native_motion_source && capture.native_depth_source && capture.contract.has_jitter
-                && read->motion && read->depth);
+        && capture.native_motion_source && capture.native_depth_source && capture.contract.has_jitter
+        && read->motion && read->depth;
     if (!same_scene) return false;
-    const bool sdk_frame = ordinary_nr && OrdinaryGuideFrameMatches12(capture, stream, color.Get());
-    if (capture.HasOrderedScene(application_buffer, generation, sdk_frame)) return true;
-    // A current game SR frame can lend its private guides on the owning
-    // Direct queue when no competing view or application write was observed.
-    if (!source.complete_scene || !source.application_attempt || !source.buffer_generation
-        || source.buffer_generation != stream.standalone_dx12_buffer_generation) return false;
-    const bool ordinary_same_queue = ordinary_nr && stream.OrdinarySrReader() && !stream.temporal_fg_owner;
-    if (!stream.temporal_fg_owner) {
-      if (!ordinary_same_queue || stream.temporal_source_pending || capture.contract.sr_binding.source == sr::Source::TEMPORAL
-          || stream.consumed_serial == capture.serial || stream.application_time_ns - capture.captured_ns > kPresentGuideMaxAgeNs
-          || read->present_queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
-      const auto owner = output_framerate::MatchPresentColorOwner(stream.application_output, application_buffer);
-      if (!owner || !output_framerate::OnlyPresentOutputOnDevice(owner)) return false;
-      // Missing or withdrawn SDK frame metadata cannot authorize any
-      // alternate route around a known SDK view of this application.
-      if (!sdk_frame && (capture.ordinary_streamline_sr || output_framerate::NativeViewport(owner)
-          || fg::native_options::ActivePresentOutput() == owner)) return false;
-    }
-    if (!capture.SingleViewSameQueueScene(application_buffer, ordinary_same_queue)) return false;
+    if (capture.HasOrderedScene(application_buffer, buffer_generation())) return true;
+    if (!stream.temporal_fg_owner || !source.complete_scene || !source.application_attempt || !source.buffer_generation
+        || source.buffer_generation != stream.standalone_dx12_buffer_generation
+        || !capture.SingleViewSameQueueScene(application_buffer)) return false;
     const auto desc = color->GetDesc();
     return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1
         && desc.SampleDesc.Count == 1 && desc.Width == current.region.width && desc.Height == current.region.height;
   }
+  generation = buffer_generation();
   return generation != 0 && tail.destination == application_buffer && tail.buffer_generation == source.buffer_generation
       && output_framerate::MatchPresentColorOwner(capture.output, application_buffer) == tail.owner
       && generation == tail.destination_generation;
@@ -363,22 +373,10 @@ inline bool ReplacesOrderedDx11Source(const PresentStream& stream, const Present
 
 inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream, IUnknown* color,
                                                    IUnknown* queue, bool d3d11, bool dlaa_source) {
-  const bool ordinary = !d3d11 && !dlaa_source && stream.OrdinarySrReader();
-  if ((!stream.temporal_fg_owner && !dlaa_source && !ordinary) || !stream.standalone_source.complete_scene
-      || color == nullptr || queue == nullptr) return nullptr;
+  const bool ordinary = !d3d11 && !dlaa_source && !stream.temporal_fg_owner && stream.OrdinarySrReader();
+  if (color == nullptr || queue == nullptr
+      || (!ordinary && ((!stream.temporal_fg_owner && !dlaa_source) || !stream.standalone_source.complete_scene))) return nullptr;
   const auto resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color));
-  if (ordinary) {
-    const auto* chain = reinterpret_cast<const void*>(stream.application_output.swapchain);
-    const auto attempt = CurrentOrdinaryPresentAttempt(chain);
-    const auto entry = ordinary_present_attempts.find(chain);
-    if (!attempt || entry == ordinary_present_attempts.end() || entry->second.attempt != attempt) return nullptr;
-    const auto& turn = entry->second;
-    if (!turn.AdmitsNativeDlaa() || turn.output != stream.application_output || turn.backbuffer != resource
-        || turn.monitor_configuration != configuration_generation.load(std::memory_order_relaxed)
-        || turn.queue != reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(queue))
-        || !stream.standalone_source.Matches(turn.swapchain, resource, turn.output.generation, attempt.serial,
-                                            stream.temporal_epoch, stream.application_sequence)) return nullptr;
-  }
   PresentGuideSet* selected = nullptr;
   PresentGuideSet* ordered = nullptr;
   bool ordered_ambiguous = false;
@@ -390,15 +388,20 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
     const auto copied_scene = (!d3d11 && candidate.native_copy_tail.sealed
         ? candidate.native_copy_tail.destination : 0);
     if (candidate.serial == 0 || candidate.d3d11 != d3d11
-        || (ordinary && !ordered_dx12 && !copied_scene)
-        || (!ordered_dx12 && (ordered_candidate ? candidate.dx11_ordered_sr_output : candidate.output) != stream.application_output)
-        || (!ordered_candidate && !ordered_dx12 && candidate.sr_source.resource != resource && copied_scene != resource)
         || candidate.sr_configuration != configuration_generation.load(std::memory_order_relaxed)
         || candidate.captured_ns <= stream.standalone_source_begin_ns || candidate.captured_ns > stream.application_time_ns
-        || candidate.sr_sequence == 0) continue;
+        || candidate.sr_sequence == 0
+        || (!ordered_dx12 && (ordered_candidate ? candidate.dx11_ordered_sr_output : candidate.output) != stream.application_output)
+        || (!ordered_candidate && !ordered_dx12 && candidate.sr_source.resource != resource && copied_scene != resource)) continue;
+    if (ordinary && !ordered_dx12 && !copied_scene) {
+      // The game submitted SR directly to this rotation. Its direct reader
+      // takes precedence over another view evaluated offscreen in the same frame.
+      if (candidate.dx12_direct_nr_guides && candidate.sr_recording && candidate.sr_recording->submitted.load()) return nullptr;
+      continue;
+    }
     if (ordered_dx12) {
-      if (candidate.output_width != stream.temporal_source.pair.current.region.width
-          || candidate.output_height != stream.temporal_source.pair.current.region.height) continue;
+      if (!ordinary && (candidate.output_width != stream.temporal_source.pair.current.region.width
+          || candidate.output_height != stream.temporal_source.pair.current.region.height)) continue;
       if (saw_intermediate) ordered_ambiguous = true;
       saw_intermediate = true;
     }
@@ -450,6 +453,7 @@ inline PresentGuideSet* SelectStandaloneNativeGuides(const PresentStream& stream
     selected = &candidate;
   }
   if (selected != nullptr || ordered == nullptr || ordered_ambiguous) return selected;
+  if (ordinary) return ordered;
   if (d3d11 && !HasSingleStandaloneSr(*ordered, stream, resource)) return nullptr;
   const auto device = stream.application_output.device;
   const auto live = std::ranges::count_if(present_streams, [device, d3d11](const auto& item) {
@@ -1054,7 +1058,8 @@ inline const OrdinaryPresentOwnerState* OrdinarySrTurn12(
   const auto entry = ordinary_present_attempts.find(swapchain);
   if (!attempt || entry == ordinary_present_attempts.end() || entry->second.attempt != attempt) return nullptr;
   const auto& turn = entry->second;
-  if (!turn.AdmitsNativeDlaa() || turn.effects_may_have_written || !turn.swapchain
+  if (!turn.swapchain || !turn.output || !turn.event_access.allowed || turn.event_access.requires_off_turn
+      || turn.event_access.context || turn.sdk_owner || turn.sdk_call || turn.off_recording
       || turn.output != stream.application_output || turn.output.view || stream.fg_multiplier != 1
       || turn.monitor_configuration != configuration_generation.load(std::memory_order_relaxed)
       || turn.queue != reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(queue))
@@ -1069,7 +1074,7 @@ inline const OrdinaryPresentOwnerState* OrdinarySrTurn12(
   // A repeated application callback may have no new SR. Keep the reader
   // available briefly, but never widen the interval used by the selector.
   const bool captured = std::ranges::any_of(present_guide_sets, [&](const PresentGuideSet& set) {
-    return !set.d3d11 && set.serial && set.sr_sequence && set.sr_recording && set.dx12_full_sr_output
+    return !set.d3d11 && set.serial && set.sr_sequence && set.sr_recording && (set.motion || set.depth)
         && set.sr_configuration == turn.monitor_configuration && set.sr_source.device == turn.output.device
         && set.sr_source.resource && set.sr_source.resource != turn.backbuffer && (!set.output || set.output == turn.output)
         && set.captured_ns <= stream.application_time_ns

@@ -2464,95 +2464,106 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       native::nr_adaptive_selected_levels = 2;
       native::nr_adaptive_limited_residency = false;
       using AdaptiveReceipt = addon::adaptive_resolution::DeliveryReceipt;
-      const auto compatible_frame = [&](std::shared_ptr<AdaptiveReceipt>* receipt = nullptr) {
-        // Guides accompany successful SR. The game writes a separate scene to
-        // BB, so this compatibility frame has no exact SR-to-BB provenance.
-        const auto previous_timing = addon::gpu_timers::internal::next_sequence;
-        evaluate_sr(false, false);
-        upload(back(), game_pixel, PRESENT);
-        submit();
-        event();
-        if (receipt != nullptr) {
-          const auto& segments = addon::gpu_timers::internal::segments;
-          const auto timing = std::ranges::find_if(segments, [&](const auto& segment) {
-            return segment.recorded && segment.measure && segment.sequence > previous_timing
-                && std::strcmp(segment.path, "present") == 0 && segment.adaptive.delivery != nullptr;
-          });
-          Check(timing != std::end(segments), "compatibility Present records an adaptive GPU segment for the actual frame");
-          *receipt = timing->adaptive.delivery;
+      for (const bool with_sdk : {true, false}) {
+        const auto compatible_frame = [&](std::shared_ptr<AdaptiveReceipt>* receipt = nullptr) {
+          // A later color write does not revoke the SDK guides. In both arms
+          // the application clock retains ownership of the delivered color.
+          const auto previous_timing = addon::gpu_timers::internal::next_sequence;
+          if (with_sdk) evaluate_sr(false, false);
+          upload(back(), game_pixel, PRESENT);
+          submit();
+          event();
+          if (receipt != nullptr) {
+            const auto& segments = addon::gpu_timers::internal::segments;
+            const auto timing = std::ranges::find_if(segments, [&](const auto& segment) {
+              return segment.recorded && segment.measure && segment.sequence > previous_timing
+                  && std::strcmp(segment.path, "present") == 0 && segment.adaptive.delivery != nullptr;
+            });
+            Check(timing != std::end(segments), "compatibility Present records an adaptive GPU segment for the actual frame");
+            *receipt = timing->adaptive.delivery;
+          }
+          const auto edited = read_back();
+          swap();
+          return edited;
+        };
+        // Only application color can be claimed, with or without the SR guides.
+        const auto current_application = [&] {
+          const auto& clock = present_stream.base_frame_clock;
+          return clock.complete && clock.frame.kind == native::present_frame_policy::SourceKind::APPLICATION
+              && clock.frame.sequence == present_stream.application_sequence
+              && native::present_frame_policy::SameProducer(clock.frame, present_stream.temporal_source.pair.current.source);
+        };
+        std::shared_ptr<addon::adaptive_resolution::Session> adaptive;
+        for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 24; ++attempt) {
+          compatible_frame();
+          const auto producer = native::features.find(present_stream.Handle(!with_sdk));
+          if (producer == native::features.end()) continue;
+          adaptive = producer->second.adaptive_session;
+          if (adaptive && current_application() && adaptive->TargetReady()
+              && adaptive->status.applied == adaptive->status.upper
+              && adaptive->applied_generation == adaptive->status.generation) break;
         }
-        const auto edited = read_back();
-        swap();
-        return edited;
-      };
-      // Only the application frame is proven here. Its neutral model owns
-      // the adaptive session. The unrelated SR cannot supply guides or claims.
-      const auto current_application = [&] {
-        const auto& clock = present_stream.base_frame_clock;
-        return clock.complete && clock.frame.kind == native::present_frame_policy::SourceKind::APPLICATION
-            && clock.frame.sequence == present_stream.application_sequence
-            && native::present_frame_policy::SameProducer(clock.frame, present_stream.temporal_source.pair.current.source);
-      };
-      std::shared_ptr<addon::adaptive_resolution::Session> adaptive;
-      for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 24; ++attempt) {
+        Check(current_application() && present_stream.real_guides == with_sdk && adaptive != nullptr
+                  && adaptive->TargetReady() && adaptive->ladder.count == 2
+                  && adaptive->status.applied == adaptive->status.upper
+                  && adaptive->applied_generation == adaptive->status.generation,
+              "Every present compatibility confirms the upper tier after a complete ordered two-tier preparation");
+        const auto sampled_output = addon::output_framerate::MatchPresentOutput(swapchain_key, back_buffers[0]);
+        const auto output_end = addon::output_framerate::NowNs() - 10'000'000;
+        for (int index = 240; index >= 0; --index) {
+          addon::output_framerate::ObservePresent(sampled_output, output_end - index * int64_t{8'333'334});
+        }
+        Check(addon::output_framerate::Read(sampled_output, output_end).available,
+              "ordinary adaptive trial has an independent valid output window");
         compatible_frame();
-        const auto producer = native::features.find(present_stream.Handle(true));
-        if (producer == native::features.end()) continue;
-        adaptive = producer->second.adaptive_session;
-        if (adaptive != nullptr && adaptive->TargetReady() && adaptive->applied_generation == adaptive->status.generation) break;
+        const auto upper_generation = adaptive->applied_generation;
+        const auto upper_applied_ns = adaptive->applied_ns;
+        adaptive->previous_level = 0;
+        adaptive->trial = true;
+        adaptive->Request(1, native::SteadyNowNs());
+        const auto low_request = adaptive->status.generation;
+        const auto before_fault = stats();
+        const auto before_fault_stamp = execution_stamp();
+        adaptive->next_measure_ns = 0;
+        signal_fault::fail_signal = true;
+        std::shared_ptr<AdaptiveReceipt> failed_receipt;
+        const auto failed_pixels = compatible_frame(&failed_receipt);
+        Check(!signal_fault::fail_signal && stats().ring_submissions == before_fault.ring_submissions + 1
+                  && *failed_receipt == AdaptiveReceipt::REJECTED
+                  && execution_stamp() > before_fault_stamp && !native::PresentRingComplete()
+                  && failed_pixels != std::vector(size * size, GAME_PIXEL)
+                  && adaptive->TargetReady() && adaptive->status.generation == low_request
+                  && adaptive->applied_generation == upper_generation && adaptive->applied_ns == upper_applied_ns
+                  && adaptive->status.applied == adaptive->status.upper && adaptive->gpu_count == 0
+                  && addon::output_framerate::Read(sampled_output, addon::output_framerate::NowNs()).available
+                  && present_stream.base_frame_clock.claims == before_fault.base_claims
+                  && present_stream.base_frame_clock.outputs == before_fault.base_outputs && !present_stream.base_frame_clock.complete,
+              "failed compatibility Signal retains actual WARP writes and upper confirmation, with no base claim or low-tier sample");
+        adaptive->next_measure_ns = 0;
+        std::shared_ptr<AdaptiveReceipt> recovered_receipt;
+        compatible_frame(&recovered_receipt);
+        Check(adaptive->applied_generation == low_request && adaptive->status.applied == adaptive->ladder.sizes[1]
+                  && *recovered_receipt == AdaptiveReceipt::DELIVERED
+                  && adaptive->applied_ns > upper_applied_ns && model_resets.back() == 1
+                  && native::PresentRingComplete() && current_application()
+                  && present_stream.base_frame_clock.claims == before_fault.base_claims + 1
+                  && present_stream.base_frame_clock.outputs == before_fault.base_outputs + 1,
+              "the next application frame resets locally and confirms the complete low tier only after Signal");
+        const auto confirmed_at = adaptive->applied_ns;
+        compatible_frame();
+        Check(adaptive->applied_ns == confirmed_at && current_application()
+                  && present_stream.base_frame_clock.claims == before_fault.base_claims + 2
+                  && present_stream.base_frame_clock.outputs == before_fault.base_outputs + 2,
+              "subsequent delivery keeps the first confirmation and claims only its application frame");
+        std::cout << (with_sdk ? "ADAPTIVE_DELIVERY_PRESENT_NATIVE" : "ADAPTIVE_DELIVERY_PRESENT")
+                  << " evidence=WARP+MOCK failed_signal_writes=1 recovered_reset=1 failed_claims=0 application_claims=2 sr_claims=0\n";
+        if (with_sdk) {
+          // Run each independent trial from the player's default upper tier.
+          native::nr_adaptive_enabled = false;
+          compatible_frame();
+          native::nr_adaptive_enabled = true;
+        }
       }
-      Check(current_application() && adaptive != nullptr && adaptive->TargetReady() && adaptive->ladder.count == 2
-                && adaptive->status.applied == adaptive->status.upper
-                && adaptive->applied_generation == adaptive->status.generation,
-            "Every present compatibility confirms the upper tier after a complete ordered two-tier preparation");
-      const auto sampled_output = addon::output_framerate::MatchPresentOutput(swapchain_key, back_buffers[0]);
-      const auto output_end = addon::output_framerate::NowNs() - 10'000'000;
-      for (int index = 240; index >= 0; --index) {
-        addon::output_framerate::ObservePresent(sampled_output, output_end - index * int64_t{8'333'334});
-      }
-      Check(addon::output_framerate::Read(sampled_output, output_end).available,
-            "ordinary adaptive trial has an independent valid output window");
-      compatible_frame();
-      const auto upper_generation = adaptive->applied_generation;
-      const auto upper_applied_ns = adaptive->applied_ns;
-      adaptive->previous_level = 0;
-      adaptive->trial = true;
-      adaptive->Request(1, native::SteadyNowNs());
-      const auto low_request = adaptive->status.generation;
-      const auto before_fault = stats();
-      const auto before_fault_stamp = execution_stamp();
-      adaptive->next_measure_ns = 0;
-      signal_fault::fail_signal = true;
-      std::shared_ptr<AdaptiveReceipt> failed_receipt;
-      const auto failed_pixels = compatible_frame(&failed_receipt);
-      Check(!signal_fault::fail_signal && stats().ring_submissions == before_fault.ring_submissions + 1
-                && *failed_receipt == AdaptiveReceipt::REJECTED
-                && execution_stamp() > before_fault_stamp && !native::PresentRingComplete()
-                && failed_pixels != std::vector(size * size, GAME_PIXEL)
-                && adaptive->TargetReady() && adaptive->status.generation == low_request
-                && adaptive->applied_generation == upper_generation && adaptive->applied_ns == upper_applied_ns
-                && adaptive->status.applied == adaptive->status.upper && adaptive->gpu_count == 0
-                && addon::output_framerate::Read(sampled_output, addon::output_framerate::NowNs()).available
-                && present_stream.base_frame_clock.claims == before_fault.base_claims
-                && present_stream.base_frame_clock.outputs == before_fault.base_outputs && !present_stream.base_frame_clock.complete,
-            "failed compatibility Signal retains actual WARP writes and upper confirmation, with no base claim or low-tier sample");
-      adaptive->next_measure_ns = 0;
-      std::shared_ptr<AdaptiveReceipt> recovered_receipt;
-      compatible_frame(&recovered_receipt);
-      Check(adaptive->applied_generation == low_request && adaptive->status.applied == adaptive->ladder.sizes[1]
-                && *recovered_receipt == AdaptiveReceipt::DELIVERED
-                && adaptive->applied_ns > upper_applied_ns && model_resets.back() == 1
-                && native::PresentRingComplete() && current_application()
-                && present_stream.base_frame_clock.claims == before_fault.base_claims + 1
-                && present_stream.base_frame_clock.outputs == before_fault.base_outputs + 1,
-            "the next application frame resets locally and confirms the complete low tier only after Signal");
-      const auto confirmed_at = adaptive->applied_ns;
-      compatible_frame();
-      Check(adaptive->applied_ns == confirmed_at && current_application()
-                && present_stream.base_frame_clock.claims == before_fault.base_claims + 2
-                && present_stream.base_frame_clock.outputs == before_fault.base_outputs + 2,
-            "subsequent delivery keeps the first confirmation and claims only its application frame");
-      std::cout << "ADAPTIVE_DELIVERY_PRESENT evidence=WARP+MOCK failed_signal_writes=1 recovered_reset=1 failed_claims=0 application_claims=2 sr_claims=0\n";
     }
 
     {

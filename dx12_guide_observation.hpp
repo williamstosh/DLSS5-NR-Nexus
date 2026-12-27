@@ -61,18 +61,18 @@ struct Dx12GuideObservation {
     }
     if (write) ordered_capture = write->recording->ordered_guide_capture.load(std::memory_order_acquire);
     sdk_frame = ordered && OrdinaryGuideFrameMatches12(*capture, stream, color);
-    ordered_scene = ordered && capture->HasOrderedScene(buffer, buffer_generation, sdk_frame);
+    ordered_scene = ordered && !capture->OrdinaryGuideReader() && capture->HasOrderedScene(buffer, buffer_generation);
     // The selected serial is authoritative. On rejection expose the first
     // missing prerequisite for the candidate along with independent facts.
     reason = [&]() -> const char* {
       if (selected) return "selected";
-      if (!stream.standalone_source.complete_scene) return "incomplete_scene";
+      const bool ordinary_nr = stream.OrdinarySrReader() && !stream.temporal_fg_owner;
+      if (!ordinary_nr && !stream.standalone_source.complete_scene) return "incomplete_scene";
       if (capture->captured_ns <= stream.standalone_source_begin_ns
           || capture->captured_ns > stream.application_time_ns) return "outside_window";
       if (capture->sr_configuration != configuration) return "configuration_changed";
       if (!capture->sr_sequence || !capture->sr_recording) return "unidentified_sr";
-      if (!capture->dx12_full_sr_output) return "partial_sr";
-      const bool ordinary_nr = stream.OrdinarySrReader() && !stream.temporal_fg_owner;
+      if (!ordinary_nr && !capture->dx12_full_sr_output) return "partial_sr";
       if (ordinary_nr) {
         if (!capture->NrClones().Any()) return "missing_guide";
         if (read && !capture->NrSnapshots().Any()) return "missing_snapshot";
@@ -80,7 +80,7 @@ struct Dx12GuideObservation {
         if (!capture->native_motion_source || !capture->native_depth_source) return "missing_guide";
         if (!capture->contract.has_jitter) return "missing_jitter";
       }
-      if (!capture->observes_scene_writes) return "write_observer_unavailable";
+      if (!ordinary_nr && !capture->observes_scene_writes) return "write_observer_unavailable";
       if (!read) return "no_private_reader";
       if (!capture->sr_recording->submitted.load()) return "sr_not_submitted";
       if (!forwarded) return "no_reader_receipt";
@@ -88,6 +88,14 @@ struct Dx12GuideObservation {
       if (!ordered && !tail.sealed && capture->sr_source.resource != buffer) return "unassociated_output";
       if (!same_queue && !game_waited) return signals ? "missing_game_wait" : "missing_game_signal";
       if (ordered) {
+        if (ordinary_nr) {
+          if (OrdinaryGuideFrame12(*capture, stream, color) == output_framerate::NativeFrameMatch::CONFLICT)
+            return "sdk_frame_conflict";
+          if (stream.consumed_serial == capture->serial) return "already_consumed";
+          if (!MatchesStandaloneDx12GuideRead(*capture, stream, queue, color, true)) return "reader_mismatch";
+          if (!StandaloneDx12GuideSubmission(*capture).second) return "submission_unusable";
+          return "source_or_queue_conflict";
+        }
         if (!single_sr) return "sr_window_mismatch";
         if (region.x || region.y || region.width != capture->output_width
             || region.height != capture->output_height) return "viewport_mismatch";
@@ -137,6 +145,8 @@ inline void TraceDx12GuideDecision(PresentStream& stream, ID3D12Resource* color,
   const auto* read = capture ? capture->dx12_guide_read.get() : nullptr;
   if (ordinary_nr) {
     // Selection precedes NR binding. A rejected candidate may belong to an older application interval.
+    const bool snapshot = selected && !selected->native_copy_tail.sealed && selected->OrdinaryGuideReader()
+        && selected->dx12_ordered_sr_output == stream.application_output && selected->NrSnapshots().Any();
     stream.present_work.nr_reader = {
         .sequence = stream.application_sequence, .candidate = capture ? capture->serial : 0,
         .sr_sequence = capture ? capture->sr_sequence : 0, .selected = selected ? selected->serial : 0,
@@ -147,9 +157,7 @@ inline void TraceDx12GuideDecision(PresentStream& stream, ID3D12Resource* color,
         .single_sr = event.single_sr, .reader = read != nullptr, .forwarded = event.forwarded,
         .same_queue = event.same_queue, .game_waited = event.game_waited,
         .sdk_frame = event.sdk_frame, .ordered_scene = event.ordered_scene,
-        .single_view_submit = selected && event.same_queue && !event.ordered_scene
-            && selected->dx12_ordered_sr_output == stream.application_output && !selected->native_copy_tail.sealed
-            && selected->SingleViewSameQueueScene(event.buffer, /*ordinary_nr=*/true),
+        .sdk_snapshot = snapshot, .single_view_submit = snapshot && event.same_queue && !event.ordered_scene,
         .picked = nr_picked};
     return;
   }
