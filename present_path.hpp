@@ -2597,6 +2597,13 @@ inline void ObservePresentSrActivity(StandaloneSrObservation observation, const 
     if (!physical || (source_owner && source_owner != physical)) continue;
     observation.owner = physical;
     observation.exact_output = direct_output && source_owner;
+    if (!observation.exact_output && observation.rr_generation) {
+      // A possible offscreen source can veto a second temporal pass on this
+      // device. It cannot claim attribution or sizes for any of its windows.
+      observation.rr_generation = 0;
+      observation.rr_request = {};
+      observation.size = {};
+    }
     const auto& previous = stream.present_sr_activity;
     const bool multiple = d3d11 && previous.d3d11 && previous.observation.owner == physical
         && previous.observation.returned_ns > stream.application_time_ns;
@@ -2659,6 +2666,11 @@ inline void ObserveStandaloneSrActivity(StandaloneSrObservation observation, con
 
 inline void ObserveSuccessfulD3D12SrOutput(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters,
                                            bool source_owner, const StandaloneSrObservation& observation) {
+  if (observation.rr_generation) {
+    const auto entry = create_contracts.find(handle);
+    if (entry == create_contracts.end() || entry->second.source_feature != kFeatureDlssd
+        || entry->second.source_generation != observation.rr_generation) return;
+  }
   ObserveAdaptiveSourceOutput(handle, parameters, source_owner);
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t native_token = 0, rr_generation = 0;

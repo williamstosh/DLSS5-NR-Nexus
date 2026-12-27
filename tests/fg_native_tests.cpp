@@ -8440,6 +8440,62 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           Check(native::ChoosePresentSr(current, false, true) == Choice::DLAA,
               "an old swapchain generation cannot veto the current application frame");
           {
+            namespace policy = renodx::addons::dlss5::sr;
+            funnel_accounting_tests::Restore restore;
+            restore.Value(&native::last_native_rr);
+            restore.Atomic(&native::enabled);
+            restore.Atomic(&native::independent_fg_enabled);
+            restore.Atomic(&native::temporal_guide_estimation_enabled);
+            native::enabled = false;
+            native::independent_fg_enabled = 0;
+            native::temporal_guide_estimation_enabled = false;
+            native::last_native_rr = {};
+            const auto sr_calls = policy::Snapshot().evaluations;
+            const auto serial = native::present_capture_serial;
+            renodx::addons::dlss5::bridge::OwnedParameters params;
+            params.Set(NVSDK_NGX_Parameter_OutWidth, 8u);
+            params.Set(NVSDK_NGX_Parameter_OutHeight, 8u);
+            params.Set(NVSDK_NGX_Parameter_PerfQualityValue, 2);
+            params.Set(NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality, 5u);
+            const auto* rr = reinterpret_cast<const NVSDK_NGX_Handle*>(std::addressof(params));
+            {
+              renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+              native::RegisterCreatedFeatureLocked(rr, native::kFeatureDlssd, &params);
+            }
+            Check(!native::ReadLastNativeRr().generation, "an RR create cannot prove execution");
+            params.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, 5u);
+            params.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 5u);
+            const auto observe_rr = [&](ID3D12Resource* surface, NVSDK_NGX_Result result) {
+              current.standalone_source_begin_ns = current.application_time_ns;
+              params.Set(NVSDK_NGX_Parameter_Output, surface);
+              auto receipt = native::BeginStandaloneSrObservation(true);
+              receipt.Finish(result);
+              native::ObserveGameSrEvaluation(rr, &params, result, &receipt);
+              if (NVSDK_NGX_SUCCEED(result)) native::ObserveSrWithoutNr(gpu.list.Get(), rr, &params, true, receipt);
+              current.application_time_ns = native::SteadyNowNs();
+              return native::ChoosePresentSr(current, false, true);
+            };
+            Check(observe_rr(color.Get(), NVSDK_NGX_Result_Fail) == Choice::DLAA && !native::ReadLastNativeRr().generation,
+                "failed RR does not issue a receipt");
+            Check(observe_rr(color.Get(), NVSDK_NGX_Result_Success) == Choice::GAME_SR, "native RR prevents a second DLAA");
+            const auto last = native::ReadLastNativeRr();
+            const auto& observed = current.present_sr_activity.observation;
+            Check(last.api == policy::Api::DX12 && last.generation && last.generation == observed.rr_generation
+                      && observed.exact_output && observed.rr_request.game_mode == policy::GameMode::QUALITY
+                      && observed.rr_request.preset == 5 && observed.size.Valid() && observed.size.render_width == 5
+                      && observed.size.output_width == 8 && native::present_capture_serial == serial,
+                "an exact RR observation carries its own request and dimensions without requesting guide copies");
+            params.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 0u);
+            Check(observe_rr(native_motion.Get(), NVSDK_NGX_Result_Success) == Choice::GAME_SR
+                      && !observed.exact_output && !observed.rr_generation && !observed.size.Valid()
+                      && !native::ReadLastNativeRr().size.Valid() && policy::Snapshot().evaluations == sr_calls,
+                "an unbound intermediate can veto but cannot claim an output, previous size or SR model");
+            {
+              renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+              native::ForgetSourceHandleLocked(rr);
+            }
+          }
+          {
             // Public Streamline, with no intercepted inner NGX call.
             struct Token final : sl::FrameToken {
               uint32_t index = 41;
@@ -8522,6 +8578,20 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             Check(rate::CaptureNativeLegacySourceTag(view).has_value() && evaluate_public(1) == Choice::DLAA,
                 "even a bound legacy pair cannot prove this Evaluate's output without a frame or inner resource");
             Check(evaluate_public(3) == Choice::GAME_SR, "this Evaluate's own pair supersedes the legacy binding");
+            const auto last_rr = native::ReadLastNativeRr();
+            native::UpdateStreamlineSrViewport(sl::kFeatureDLSS_RR, view, native::StreamlineSrEvent::ENABLED);
+            const sl::ResourceTag direct(&buffer, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilPresent);
+            inputs[2] = &direct;
+            current.standalone_source_begin_ns = current.application_time_ns;
+            Check(native::HookedStreamlineEvaluate(sl::kFeatureDLSS_RR, token, inputs, 3, gpu.list.Get()) == result,
+                "public RR forwards the game call");
+            current.application_time_ns = native::SteadyNowNs();
+            Check(native::ChoosePresentSr(current, false, true) == Choice::GAME_SR
+                      && !current.present_sr_activity.observation.rr_generation
+                      && !current.present_sr_activity.observation.exact_output
+                      && native::ReadLastNativeRr().observed_ns == last_rr.observed_ns,
+                "public RR without NGX can veto but cannot claim verified execution or a model");
+            native::UpdateStreamlineSrViewport(sl::kFeatureDLSS_RR, view, native::StreamlineSrEvent::RELEASED);
             rate::ReleaseNativeViewport(view);
             native::UpdateStreamlineSrViewport(sl::kFeatureDLSS, view, native::StreamlineSrEvent::RELEASED);
           }

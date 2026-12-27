@@ -125,6 +125,7 @@
 #include "ngx_module_policy.hpp"
 #include "sr/driver.hpp"
 #include "sr/native_resolution.hpp"
+#include "sr/rr_observation.hpp"
 #include "sr/ffx_dx12.hpp"
 #include "sr/frame_vk.hpp"
 #include "sr/fsr2.hpp"
@@ -647,6 +648,7 @@ struct FeatureState {
   std::weak_ptr<native_dlaa::StreamDx12::Output> waiting_dlaa_output;
   sr::Binding sr_binding;
   bool game_sr_evaluated = false;
+  sr::RrRequest rr_request;
   // Only a consistently attributable native handle can be revoked by SL Off.
   bool game_sr_origin_observed = false;
   std::optional<uint64_t> game_sr_streamline_origin;
@@ -24432,6 +24434,23 @@ inline std::atomic_uint64_t sl_sr_ok{0}, sl_sr_inner{0}, sl_sr_viewport{0};
 inline std::atomic_uint64_t sl_sr_framed_match{0}, sl_sr_legacy_match{0}, sl_sr_public_veto{0};
 #endif
 
+// This history describes an actual SDK return, not a window or a submitted
+// command list. Only the application activity below can identify an output.
+struct NativeRrEvaluation {
+  sr::Api api = sr::Api::DX12;
+  uint64_t generation = 0;
+  int64_t observed_ns = 0;
+  sr::RrRequest request;
+  scene_feed::SrSize size;
+};
+inline NativeRrEvaluation last_native_rr;  // runtime_mutex
+
+inline NativeRrEvaluation ReadLastNativeRr() {
+  if (HoldingRuntimeLock()) return last_native_rr;
+  RuntimeTryLock lock(runtime_mutex);
+  return lock.owns_lock() ? last_native_rr : NativeRrEvaluation{};
+}
+
 struct StandaloneSrObservation {
   output_framerate::OutputIdentity owner;
   uint64_t configuration = 0;
@@ -24439,6 +24458,8 @@ struct StandaloneSrObservation {
   scene_feed::SrSize size;
   sr::Source source = sr::Source::NATIVE;
   bool exact_output = false, original_sdk = false;
+  uint64_t rr_generation = 0;
+  sr::RrRequest rr_request;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t native_token12 = 0, rr_generation12 = 0;
 #endif
@@ -24669,6 +24690,7 @@ inline void RegisterCreatedFeatureLocked(const NVSDK_NGX_Handle* handle,
   state.source_device11_identity = device11_identity;
   state.sr_binding = sr_binding;
   state.source_feature = feature;
+  if (feature == kFeatureDlssd) state.rr_request = sr::ReadRrRequest(parameters);
   state.source_type_confirmed = true;
   if (const auto stale = features.find(handle); stale != features.end()) {
     ReleaseCom(stale->second.norm.commit);
@@ -24721,7 +24743,8 @@ inline void ObservePublicStreamlineSr(sl::Feature feature, uint32_t viewport, bo
 // attached cannot establish that the native handle was used directly.
 inline void ObserveNativeGameSrEvaluationLocked(FeatureState* contract, NVSDK_NGX_Feature id,
                                                 const NVSDK_NGX_Parameter* parameters,
-                                                NVSDK_NGX_Result result, bool direct_origin_observable) {
+                                                NVSDK_NGX_Result result, bool direct_origin_observable, sr::Api api,
+                                                StandaloneSrObservation* activity = nullptr) {
   // An internal pass can be evaluated before the game output is committed.
   // It has no native Streamline viewport or FG input ownership.
   if (contract->sr_binding.source == sr::Source::TEMPORAL) {
@@ -24755,26 +24778,39 @@ inline void ObserveNativeGameSrEvaluationLocked(FeatureState* contract, NVSDK_NG
       streamline_sr_revision.fetch_add(1, std::memory_order_release);
     }
   }
+  if (id == kFeatureDlssd) {
+    // Create supplies only the target. Dynamic render extents come from this
+    // successful Evaluate, never a previous render size or an FG request.
+    if (!contract->game_sr_evaluated || !contract->source_generation || !parameters || sr::SourceScope::current
+        || (api != sr::Api::VULKAN && !contract->source_type_confirmed)) return;
+    const auto input = sr::ReadExtent(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,
+                                     NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height);
+    last_native_rr = {.api = api, .generation = contract->source_generation, .observed_ns = SteadyNowNs(),
+                      .request = contract->rr_request,
+                      .size = {input.width, input.height, contract->declared_output_width, contract->declared_output_height}};
+    if (activity && activity->returned_ns) {
+      activity->rr_generation = contract->source_generation;
+      activity->rr_request = contract->rr_request;
+      activity->size = last_native_rr.size;
+    }
+    return;
+  }
   sr::ObserveEvaluation(contract->sr_binding, parameters, result);
 }
 
 inline void ObserveGameSrEvaluation(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters,
-                                    NVSDK_NGX_Result result) {
+                                    NVSDK_NGX_Result result, StandaloneSrObservation* activity = nullptr) {
   RuntimeLock lock(runtime_mutex);
   if (const auto source = create_contracts.find(handle); source != create_contracts.end()) {
+    const auto& contract = source->second;
+    const auto api = contract.source_device11_identity ? sr::Api::DX11 : sr::Api::DX12;
+    ObserveNativeGameSrEvaluationLocked(&source->second, contract.source_feature, parameters, result, true, api, activity);
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (source->second.source_type_confirmed && !source->second.source_device11_identity) {
-      const auto& contract = source->second;
-      scene_feed::SrSize size;
-      if (contract.source_feature == kFeatureDlssd && NVSDK_NGX_SUCCEED(result)) {
-        const auto input = sr::ReadExtent(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,
-                                         NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height);
-        size = {input.width, input.height, contract.declared_output_width, contract.declared_output_height};
-      }
-      native_sr_trace12.Observe(contract.source_feature, contract.sr_binding, result, contract.source_generation, size);
+    if (contract.source_type_confirmed && api == sr::Api::DX12) {
+      native_sr_trace12.Observe(contract.source_feature, contract.sr_binding, result, contract.source_generation,
+                                contract.source_feature == kFeatureDlssd && parameters ? last_native_rr.size : scene_feed::SrSize{});
     }
 #endif
-    ObserveNativeGameSrEvaluationLocked(&source->second, source->second.source_feature, parameters, result, true);
   }
 }
 
@@ -27921,6 +27957,25 @@ inline void ObserveSrBenchmarkResult(control_mask_capture::benchmark::Scope* sco
 }
 #endif
 
+// Output attribution remains useful for an explicit upscaling request even
+// when this frame cannot run same-size DLAA. Keep guide copies demand-driven.
+inline void ObserveSrWithoutNr(ID3D12GraphicsCommandList* commands, const NVSDK_NGX_Handle* handle,
+                               const NVSDK_NGX_Parameter* parameters, bool owner,
+                               const StandaloneSrObservation& observation) {
+  if (!owner || !handle || !parameters) return;
+  const bool guides = EffectiveNativeDlaaEnabled() || EffectiveIndependentFgEnabled();
+  if (!guides && !observation.returned_ns) return;
+  RuntimeLock lock(runtime_mutex);
+  if (!CreatedSrHandle(handle)) return;
+  if (guides) evaluate_chain.ngx_owned = true;
+  const SuccessfulSrCoreScope core_scope(commands, handle);
+  ObserveSuccessfulD3D12SrOutput(handle, parameters, true, observation);
+  if (guides) {
+    CapturePresentGuides(commands, handle, parameters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true);
+  }
+}
+
 // The private SL host can outlive an NR reset. Never pass its placeholder
 // tags to a native feature, even while ordinary NR hooks are draining.
 inline auto RejectUnboundStreamlineTags(ID3D12GraphicsCommandList* list,
@@ -28255,7 +28310,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
     return result;
   }
   if (source_scope.owner && !frame_generation) {
-    ObserveGameSrEvaluation(handle, parameters, result);
+    ObserveGameSrEvaluation(handle, parameters, result, &sr_observation);
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (sr_benchmark_return_ns != 0) {
@@ -28269,19 +28324,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
   }
   ObserveReleasedD3D12Source(command_list, handle);
   if (!enabled.load()) {
-    if (source_scope.owner && handle != nullptr && parameters != nullptr
-        && (EffectiveNativeDlaaEnabled()
-            || EffectiveIndependentFgEnabled())) {
-      RuntimeLock lock(runtime_mutex);
-      if (CreatedSrHandle(handle)) {
-        evaluate_chain.ngx_owned = true;
-        const SuccessfulSrCoreScope core_scope(command_list, handle);
-        ObserveSuccessfulD3D12SrOutput(handle, parameters, true, sr_observation);
-        CapturePresentGuides(command_list, handle, parameters,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true);
-      }
-    }
+    ObserveSrWithoutNr(command_list, handle, parameters, source_scope.owner, sr_observation);
     CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
     return result;
   }
@@ -28662,7 +28705,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
     return result;
   }
   if (source_scope.owner && !frame_generation) {
-    ObserveGameSrEvaluation(handle, parameters, result);
+    ObserveGameSrEvaluation(handle, parameters, result, &sr_observation);
   }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (sr_benchmark_return_ns != 0) {
@@ -28676,19 +28719,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
   }
   ObserveReleasedD3D12Source(command_list, handle);
   if (!enabled.load()) {
-    if (source_scope.owner && handle != nullptr && parameters != nullptr
-        && (EffectiveNativeDlaaEnabled()
-            || EffectiveIndependentFgEnabled())) {
-      RuntimeLock lock(runtime_mutex);
-      if (CreatedSrHandle(handle)) {
-        evaluate_chain.ngx_owned = true;
-        const SuccessfulSrCoreScope core_scope(command_list, handle);
-        ObserveSuccessfulD3D12SrOutput(handle, parameters, true, sr_observation);
-        CapturePresentGuides(command_list, handle, parameters,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false, true);
-      }
-    }
+    ObserveSrWithoutNr(command_list, handle, parameters, source_scope.owner, sr_observation);
     CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
     return result;
   }
@@ -30281,7 +30312,7 @@ inline sl::Result HookedStreamlineEvaluate(
         if (feature == sl::kFeatureDLSS) sl_sr_public_veto.fetch_add(1, std::memory_order_relaxed);
 #endif
         ObservePresentSrActivity({.configuration = configuration, .returned_ns = returned},
-                                 identity, target.owner, false, static_cast<bool>(direct));
+                                 identity, target.owner, false, direct && feature != sl::kFeatureDLSS_RR);
       });
     }
     GuardHook([&] { ConfirmAdaptiveSourceOutput(streamline_output_context); });
@@ -46629,6 +46660,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
         sr::Forget(contract.sr_binding);
       }
       create_contracts.clear();
+      last_native_rr = {};
     }
     return;
   }
@@ -46705,6 +46737,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
       sr::Forget(contract.sr_binding);
     }
     create_contracts.clear();
+    last_native_rr = {};
   }
   if (direct_device == nullptr) {
     // Already released, by the swapchain teardown below: this event is the

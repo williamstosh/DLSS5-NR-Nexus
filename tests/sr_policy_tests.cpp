@@ -13,6 +13,7 @@
 #include <sr/native_resolution.hpp>
 #include <sr/ngx_report.hpp>
 #include <sr/policy.hpp>
+#include <sr/rr_observation.hpp>
 
 #include "sr_runtime_identity_cases.hpp"
 
@@ -71,7 +72,13 @@ int main() {
   sr::Binding ignored;
   sr::CallCreate(sr::Api::DX12, NVSDK_NGX_Feature_FrameGeneration, &parameters, &handle, &ignored, original);
   sr::CallCreate(sr::Api::DX12, NVSDK_NGX_Feature_Reserved18, &parameters, &handle, &ignored, original);
+  Check(sr::ReadRrRequest(&parameters).preset == -1, "RR never inherits a SuperSampling model hint");
+  constexpr auto RR_HINT = NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality;
+  parameters.Set(RR_HINT, 5u);
   sr::CallCreate(sr::Api::DX12, NVSDK_NGX_Feature_RayReconstruction, &parameters, &handle, &ignored, original);
+  const auto rr = sr::ReadRrRequest(&parameters);
+  Check(rr.game_mode == sr::GameMode::QUALITY && rr.preset == 5 && Value(parameters, RR_HINT) == 5,
+        "a game RR preset remains read-only and distinct from the SR preset");
   sr::CallCreate(sr::Api::DX12, DLSS, nullptr, &handle, &ignored, original);
   sr::ObserveEvaluation(ignored, &parameters, NVSDK_NGX_Result_Success);
   Check(calls == 5 && ignored.token == 0 && sr::Snapshot().evaluations == 0,

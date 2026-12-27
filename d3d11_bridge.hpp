@@ -3182,7 +3182,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
     auto sr_observation = BeginStandaloneSrObservation(sr_attempt.sequence != 0);
     const NVSDK_NGX_Result result = real();
     sr_observation.Finish(result);
-    ObserveGameSrEvaluation(handle, parameters, result);
+    ObserveGameSrEvaluation(handle, parameters, result, &sr_observation);
     // Translator-owned calls report their result at DispatchDx11, including
     // runtimes whose evaluate export does not reenter this detour.
     if (sr_attempt.sequence && NVSDK_NGX_SUCCEED(result) && !sr::SourceScope::current

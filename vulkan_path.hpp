@@ -5456,6 +5456,7 @@ inline NVSDK_NGX_Result CreateBody(Entry entry, VkDevice device,
       ClearConfigurationFactsLocked();
     }
     contract.source_generation = ++source_generation;
+    if (feature == kFeatureDlssd) contract.rr_request = sr::ReadRrRequest(parameters);
   }
   contract.declared_output_width = GetUInt(parameters, NVSDK_NGX_Parameter_OutWidth);
   contract.declared_output_height = GetUInt(parameters, NVSDK_NGX_Parameter_OutHeight);
@@ -5733,7 +5734,7 @@ inline NVSDK_NGX_Result EvaluateBody(
     RuntimeLock lock(runtime_mutex);
     if (const auto feature = features.find(handle); feature != features.end()) {
       ObserveNativeGameSrEvaluationLocked(&feature->second.ngx, feature->second.id, parameters, result,
-          streamline_hooks_installed.load(std::memory_order_relaxed));
+          streamline_hooks_installed.load(std::memory_order_relaxed), sr::Api::VULKAN);
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (render_consumed && render_evaluated) ++dev_render_consumed;
 #endif
