@@ -6,7 +6,7 @@ import numpy as np
 ROOT=Path(__file__).resolve().parents[1]
 
 sys.path.insert(0, str(ROOT / "tools"))
-from fg_quality_receipt import local, read, filehash, validate_capture
+from fg_quality_receipt import local, read, filehash, native_source_only, validate_capture
 
 def memoryhash(array):
     return hashlib.sha256(memoryview(np.ascontiguousarray(array))).hexdigest()
@@ -16,8 +16,7 @@ def prepare(args):
     game=receipt.parent
     rec=read(receipt)
     plan, capture_seal=validate_capture(receipt, game, rec)
-    settings=plan['settings']
-    if any(settings.get(k)!=0 for k in ('NeuralUplift','NRIndependentFG','NRTemporalGuideEstimation')):
+    if not native_source_only(plan['settings']):
         raise ValueError("Reference capture is not isolated native color")
     cap=read(local(game/'vfg-capture-receipt.json'))
     decode=local(args.decoded)

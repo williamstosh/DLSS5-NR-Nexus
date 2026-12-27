@@ -21,7 +21,7 @@ SOURCE = Path(__file__).with_name("native-frame-sequence.cpp")
 SCHEMA = "nexus-native-fg-capture/1"
 WIDTH, HEIGHT, MAX_ROWS = 3840, 2160, 37
 BPP = {10: 8, 24: 4, 28: 4, 87: 4}
-NATIVE_SETTINGS = {"NeuralUplift": 0, "NRIndependentFG": 0, "NRTemporalGuideEstimation": 0,
+NATIVE_SETTINGS = {"NeuralUplift": 0, "NRIndependentFG": 0, "NRSceneFeed": 0,
                    "NRUnifiedDLSSSR": 0, "NRVideoSRMode": 0,
                    "UiMonitorVisible": 0, "UiMonitorKeepVisible": 0}
 STEPS = ("slow", "fast")

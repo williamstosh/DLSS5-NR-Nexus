@@ -285,7 +285,7 @@ python -B tools/game-test/bridge_summary.py --run A=tmp/cross-api/a --run B=tmp/
 
 ### 原生补帧画质参考帧（FG Quality）
 
-[统一画质标准](../../tests/fg-quality.md)需要连续真实原帧，而非另外一局播放的画面或普通录屏。现有 Steam runner 的 `-NativeCaptureEncoding srgb|pq` 选择 [native_capture.py](native_capture.py) 及同一保护、实际进场、自动前台、退出路径。预检锁定实际已安装候选、采集程序和临时配置；runner 先备份原 ReShade.ini，再在同一受保护事务内临时关闭 Nexus NR、独立补帧、额外 M/D 估算、Nexus SR/VSR 和监视器，退出后按原机制恢复原字节。原生游戏或其他插件的帧生成及无关特效应在所选参考场景中关闭；编码选项仅声明本次实际 SDR 或 HDR 画面，不切换 Windows HDR 或游戏的显示模式。
+[统一画质标准](../../tests/fg-quality.md)需要连续真实原帧。现有 Steam runner 的 `-NativeCaptureEncoding srgb|pq` 选择 [native_capture.py](native_capture.py) 并沿用受保护的进场、自动前台和退出路径。预检锁定实际已安装候选、采集程序和临时配置。runner 先备份原 ReShade.ini，再临时关闭 Nexus NR、独立补帧、Scene Feed、统一 DLSS SR、VSR 和监视器，退出后恢复原字节。历史采集仍按原回执中的旧引导开关核验。所选参考场景应关闭游戏或其他插件的帧生成及无关特效。编码选项仅声明本次实际 SDR 或 HDR 画面，不切换 Windows HDR 或游戏显示模式。
 
 对需要彻底移除插件干扰的 Stray 原生画面（例如游戏 HUD），也可使用同一 Steam runner 的 `-NativeGameControl -CaptureScript <场景采集脚本> -CaptureSeconds <秒数>`，不与 `-NativeCaptureEncoding`、候选安装或外部 Add-on 同用。预检仅接受已验证的 Stray 死城/墙内存档与明确的采集入口；独立保护游戏目录已有的 ReShade `dxgi.dll`，在启动前暂时移除它，仅当本次真实游戏与采集器退出后恢复原文件及哈希。采集前检查游戏实际映射的系统 DXGI、无本地图形代理和 Add-on；`native-loaded-modules.json` 及旁置 `*-native-restored.json` 分别记录实际映射与恢复。该方式已在 Stray 两个存档取得原生 HUD 色帧；当前专用场景回调按原流程调用采样器，真实提示内容仍逐帧核对。
 
@@ -768,7 +768,7 @@ SDK成功和标记录制不等于屏幕像素确认，XeFG生成失败还可能�
 `tools/run-tests.ps1 -Suite fg-native -NativeCase nr-fg-output-marker -SoftwareOnly -UiPreview None`，使用当前生成的shader；不运行游戏或模型。
 
 统一 DLSS SR 的 DEV 核验沿用 `tools/dev_control.py` 的 `Client`。用 `set` 可单独提交
-`NRUnifiedDLSSSR`（布尔）、`NRDLSSSRPreset`（0 或 10–13）、`NRDLSSSRQuality`（0–7 的编辑对象）、`NRDLSSSRUnifiedRatio`（布尔）、`NRDLSSSRGlobalRatio` 或各档 `NRDLSSSRRatio…`。比例值为万分数，0 沿用游戏，3333–10000 可指定。
+`NRSceneFeed`（布尔，默认开启）、`NRUnifiedDLSSSR`（布尔）、`NRDLSSSRMode`（0–7 的模式请求）、`NRDLSSSRPreset`（0 或 10–13）、`NRDLSSSRQuality`（0–7 的编辑对象）、`NRDLSSSRUnifiedRatio`（布尔）、`NRDLSSSRGlobalRatio` 或各档 `NRDLSSSRRatio…`。比例值为万分数，0 沿用游戏，3333–10000 可指定。
 在写入回执的 `state.settings` 读回本项。`client.sr_output_marker()` 只读，返回上述保存值 `settings`、`sr` 的来源、创建编号、
 创建参数、实际输入／输出尺寸和执行计数，`driver` 的进程级覆盖反馈，以及 `upscaled_nr` 的本阶段累计计数。
 `sr.runtime.available` 为真时读取实际版本号 `major.minor.patch`。`evidence` 为 1、2、3 时分别来自 NGX 同步加载报告、回调所在映像、特性模块，0 缺失、4 冲突。
@@ -1088,11 +1088,12 @@ IME 等交互专项可在 `menu` 场景显式传 `-CaptureHoldSeconds 900`，只
 例如 `-SrProvider XeSS -UnifiedSr -SrPreset 11 -SrQuality 3 -SrRatioPercent 66.67` 请求由 Nexus 用 DLSS SR 接管 XeSS，采用 K 预设，只将游戏的质量档改为输出宽高的 2/3。实际查询档位以 SDK 的原始枚举为准。
 `-UnifiedSr` 核验并部署候选的 `NR-Nexus/nvngx_dlss.dll`，沿用伴件的备份与恢复流程，保留游戏根目录的同名文件。实际采用的运行库由 NGX 和驱动选择，核对 `sr.runtime`。
 `-UnifiedSr:$false` 可显式关闭统一入口做对照。预设值 0／10／11／12／13 分别为继承、J、K、L、M。
+`-SceneFeed` 或 `-SceneFeed:$false` 可单独启闭场景发现、推导和接管。`-SrMode 0..7` 指定 `NRDLSSSRMode` 模式请求，省略时沿用现有配置。关闭 Scene Feed 后仍可能使用估算引导。
 `-SrQuality` 只选要编辑的游戏档位，0–7 分别为未选择、性能、平衡、质量、超级性能、超级质量、原生抗锯齿／DLAA、超级质量+。指定 1–7 和 `-SrRatioPercent` 时使用按档模式。传 `-SrUnifiedRatio -SrRatioPercent 50` 才把所有有效档位统一为 50%。比例接受 33.33–100，最多两位小数，0 恢复游戏默认。未传选项保留原设置。
 退出后核对 `receipt.json` 的 `sr_test` 请求和游戏配置恢复哈希。实际执行者、设置生效值以及游戏使用的输出需另查运行回执。
 
 在上述任一超分入口追加 `-StandaloneXeFg3x -NrHookPoint 2 -NrPasses 1`，冷启动时开启单 Pass Present NR 和 Nexus 独立 XeFG 固定 3×。
-仅用游戏的运动与深度，关闭估算和动态倍率。即便游戏内补帧关闭，DLSS-G 插件仍可能参与交换链创建。核对启动日志的 `outcome` 和显示事件，游戏仍持有交换链时独立后端让行。该选项不能与 `-StartNrDisabled` 或独立 VFG 同用。
+此项关闭动态倍率，保留当前引导选择策略。即便游戏内补帧关闭，DLSS-G 插件仍可能参与交换链创建。核对启动日志的 `outcome` 和显示事件，游戏仍持有交换链时独立后端让行。该选项不能与 `-StartNrDisabled` 或独立 VFG 同用。
 候选清单须提供 `candidate_temporal_companion.sha256`。候选和已安装的 `NR-Nexus/` 中均需有伴件、`libxess_fg.dll` 和 `libxell.dll`。
 入口按仓库锁定哈希核对候选 Intel DLL，已安装的同字节文件直接复用，其他版本在备份后临时替换并恢复。查看 `standalone_xefg_3x.intel_runtime`，再核对实际加载路径、原生输入标记与插帧显示。
 
@@ -1102,7 +1103,9 @@ DEV 版的 `ReShade.log` 在独立 XeFG DX12 接收器切换全屏时记录 `Ind
 
 同场若配置了 OptiScaler，可追加 `-DisableOptiScalerFg` 仅临时关闭其 `[FrameGen] Enabled`，不隔离其他 add-on、设置或文件。这个覆盖必须与 `-RestoreInstallation` 同用；工具在已验证的原文件备份上生成测试设置，退出后核对并恢复。
 
-《巫师 3》的独立 NVIDIA VFG 诊断可在 `run-fg-acceptance.ps1` 追加 `-RestoreInstallation -NvidiaVfgSdkDirectory <已安装的 SDK 根目录> -NvidiaVfgMultiplier 2`。临时配置选择 NVIDIA VFG 和指定倍率，关闭光流与深度估算。模型档用 `-NvidiaVfgModel` 选择，0、1、2 分别为 Low、Medium、High，默认 Medium。可组合 `-StartNrDisabled -SrOnly -DisableOptiScalerFg`，关闭 Nexus NR、游戏帧生成和 OptiScaler 帧生成，保留游戏原超分及 OptiScaler 其余配置。按显示容量需要，可加 `-NvidiaVfgSourceFps 30` 暂调游戏基础帧上限。`receipt.json` 的 `nvidia_vfg_test` 记录请求档。
+《巫师 3》的独立 NVIDIA VFG 诊断可在 `run-fg-acceptance.ps1` 追加 `-RestoreInstallation -NvidiaVfgSdkDirectory <已安装的 SDK 根目录> -NvidiaVfgMultiplier 2`。临时配置选择 NVIDIA VFG 和指定倍率，保留当前引导选择策略。模型档用 `-NvidiaVfgModel` 选择，0、1、2 分别为 Low、Medium、High，默认 Medium。可组合 `-StartNrDisabled -SrOnly -DisableOptiScalerFg`，关闭 Nexus NR、游戏帧生成和 OptiScaler 帧生成，保留游戏原超分及 OptiScaler 其余配置。按显示容量需要，可加 `-NvidiaVfgSourceFps 30` 暂调游戏基础帧上限。`receipt.json` 的 `nvidia_vfg_test` 记录请求档。
+
+独立 XeFG／VFG 的运动、深度来源要逐项核对实测窗口内后端消费回执。需对照原生运动时，可在受保护的 DEV 采集脚本内读取并保存 `scene_feed.comparison`，用 `Client.scene_feed('compare', source='native')` 请求对照，独立读回，结束时在保护有效且仍持有本次值的条件下恢复并复核。来源不明的帧不能计为原生输入。
 
 DEV `status.nvidia_vfg` 记录当前窗口的倍率、模型和呈现代。按同一呈现代比较 `prepared_sources`、`scheduled_pairs` 和 `generated_presents_accepted` 的增量，分别核对源帧准备、分组进入生成和插帧提交。独立 VFG 统计物理交换链接纳的插帧。VFG 走 Streamline 时，统计提供方记录且 SL 确认提交的插帧，底层调用次数和翻转需另行核验。`preparation` 和 `application_present_flags` 用于解释入队条件。
 

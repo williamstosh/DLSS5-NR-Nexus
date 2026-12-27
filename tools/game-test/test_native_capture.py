@@ -19,6 +19,21 @@ def put(path, data):
 
 
 class NativeCaptureTests(unittest.TestCase):
+    def test_native_isolation_uses_current_controls_and_recognizes_legacy_seals(self):
+        legacy = dict(NeuralUplift=0, NRIndependentFG=0, NRTemporalGuideEstimation=0)
+        self.assertTrue(prep.native_source_only(legacy))
+        self.assertTrue(prep.native_source_only(native.NATIVE_SETTINGS))
+        self.assertNotIn("NRTemporalGuideEstimation", native.NATIVE_SETTINGS)
+        for settings in (dict(NeuralUplift=0, NRIndependentFG=0),
+                         legacy | dict(NRTemporalGuideEstimation=1),
+                         legacy | dict(NRSceneFeed=1, NRUnifiedDLSSSR=0),
+                         legacy | dict(NRSceneFeed=0),
+                         native.NATIVE_SETTINGS | dict(NRUnifiedDLSSSR=1),
+                         native.NATIVE_SETTINGS | dict(NeuralUplift=1),
+                         native.NATIVE_SETTINGS | dict(NRIndependentFG=1)):
+            with self.subTest(settings=settings):
+                self.assertFalse(prep.native_source_only(settings))
+
     def test_capture_review_created_by_collector_for_fresh_runner_output(self):
         with project_temporary_directory() as temporary:
             run = native.runner.output_lifecycle.open_game_capture(native.ROOT, Path(temporary) / "run")
@@ -63,6 +78,7 @@ class NativeCaptureTests(unittest.TestCase):
             ini = root/"ReShade.ini"
             sampler = root/"native-frame-sequence.exe"
             initial = (b"\xef\xbb\xbf[RenoDX.DLSS5]\r\nNeuralUplift=1\r\nNRIndependentFG=1\r\n"
+                       b"NRTemporalGuideEstimation=1\r\nNRUnifiedDLSSSR=1\r\n"
                        b"OtherSetting=5\r\n[Other]\r\nNRIndependentFG=5\r\n")
             ini.write_bytes(initial)
             sampler.write_bytes(b"sample fixture")
@@ -79,6 +95,9 @@ class NativeCaptureTests(unittest.TestCase):
             out.mkdir()
             with protected_game_run(cfg,out,[]):
                 self.assertEqual(native.verify_ini(ini),cfg["native_capture"]["ini_staged_sha256"])
+                self.assertIn(b"NRSceneFeed=0\r\n",ini.read_bytes())
+                self.assertIn(b"NRUnifiedDLSSSR=0\r\n",ini.read_bytes())
+                self.assertIn(b"NRTemporalGuideEstimation=1\r\n",ini.read_bytes())
                 self.assertIn(b"OtherSetting=5\r\n",ini.read_bytes())
                 self.assertIn(b"[Other]\r\nNRIndependentFG=5\r\n",ini.read_bytes())
                 self.assertTrue(ini.read_bytes().startswith(b"\xef\xbb\xbf"))
@@ -96,13 +115,21 @@ class NativeCaptureTests(unittest.TestCase):
                 native.prepare_target(cfg,"pq",sampler=sampler)
 
     def test_public_terminal_capture(self):
+        self.verify_terminal_capture(native.NATIVE_SETTINGS)
+
+    def test_legacy_public_terminal_capture(self):
+        settings = native.NATIVE_SETTINGS.copy()
+        settings['NRTemporalGuideEstimation'] = settings.pop('NRSceneFeed')
+        self.verify_terminal_capture(settings)
+
+    def verify_terminal_capture(self, settings):
         with project_temporary_directory() as temporary:
             root=Path(temporary)
             run=root/"game"
             run.mkdir()
             owner=dict(pid=7,hwnd=8,created=9,path=str(run/"game.exe"))
             addon=str(run/"renodx-dlss5.addon64")
-            policy=dict(schema=native.SCHEMA,source_only=True,settings=native.NATIVE_SETTINGS,
+            policy=dict(schema=native.SCHEMA,source_only=True,settings=settings,
                         encoding="srgb",sampler_sha256="sampler",ini_before_sha256="original",ini_staged_sha256="staged",
                         ini=str(run/"ReShade.ini"),steps=["slow","fast"])
             target=dict(executable=owner["path"],required_module="renodx-dlss5.addon64",
@@ -119,9 +146,9 @@ class NativeCaptureTests(unittest.TestCase):
                                        guard="verified_original_hashes_and_released"))
             put(run/"owned-process.json",owner)
             put(run/"capture-complete.json",dict(pid=7,completed=True))
-            put(run/"native-settings.json",dict(settings=native.NATIVE_SETTINGS,path=policy["ini"],
+            put(run/"native-settings.json",dict(settings=settings,path=policy["ini"],
                                                 original_sha256="original",staged_sha256="staged"))
-            acceptance=dict(schema=native.SCHEMA,owner=owner,native_source_only=True,settings=native.NATIVE_SETTINGS,
+            acceptance=dict(schema=native.SCHEMA,owner=owner,native_source_only=True,settings=settings,
                             encoding="srgb",sampler_sha256="sampler",target_sha256=target_sha,
                             loaded={addon:"addon"},receipts={"slow":prep.filehash(receipt),"fast":prep.filehash(fast)},
                             staging_receipt_sha256=prep.filehash(run/"native-settings.json"))

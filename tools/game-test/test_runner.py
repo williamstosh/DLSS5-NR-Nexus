@@ -133,6 +133,28 @@ class UpdatePreferencesFixtureTests(unittest.TestCase):
                 self.fail('Fixture with a changed backup reached launch')
 
 
+class ExternalAddonFixtureTests(unittest.TestCase):
+    def test_bg3_stages_scene_feed_without_changing_retired_controls_and_restores_on_failure(self):
+        with project_temporary_directory() as temporary:
+            root = Path(temporary)
+            ini = root / 'ReShade.ini'
+            original = (b'[ADDON]\r\nAddonPath=old\r\n[RenoDX.DLSS5]\r\n'
+                        b'NRSceneFeed=0\r\nNRTemporalGuideEstimation=0\r\n')
+            ini.write_bytes(original)
+            cfg = dict(executable=str(root / 'bg3.exe'), external_addon_path=str(root / 'fixture/addon.addon64'))
+            with (mock.patch.object(runner, 'process_inventory', return_value=[]),
+                  mock.patch.object(runner, 'wait_for_fixture_exit') as exited,
+                  self.assertRaisesRegex(RuntimeError, 'fixture failure')):
+                with runner.bg3_external_addon_config(cfg, root):
+                    staged = ini.read_bytes()
+                    self.assertIn(b'NRSceneFeed=1\r\n', staged)
+                    self.assertIn(b'NRTemporalGuideEstimation=0\r\n', staged)
+                    self.assertIn(b'NRIndependentFG=1\r\n', staged)
+                    raise RuntimeError('fixture failure')
+            exited.assert_called_once_with(cfg, root)
+            self.assertEqual(ini.read_bytes(), original)
+
+
 class DumpTests(unittest.TestCase):
     def setUp(self):
         (runner.ROOT / 'tmp').mkdir(exist_ok=True)

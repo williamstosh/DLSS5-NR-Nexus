@@ -16,7 +16,9 @@ param(
     [switch]$EnableStreamlineFallback,
     [switch]$SrOnly,
     [ValidateSet('Game','FSR','XeSS','DLSS')][string]$SrProvider = 'Game',
+    [switch]$SceneFeed,
     [switch]$UnifiedSr,
+    [ValidateRange(0,7)][int]$SrMode = -1,
     [ValidateSet(0,10,11,12,13)][int]$SrPreset = -1,
     [ValidateRange(0,7)][int]$SrQuality = -1,
     [ValidateRange(0,100)][double]$SrRatioPercent,
@@ -67,7 +69,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $taskSrOverrides = [ordered]@{}
+if ($PSBoundParameters.ContainsKey('SceneFeed')) { $taskSrOverrides.NRSceneFeed = [int][bool]$SceneFeed }
 if ($PSBoundParameters.ContainsKey('UnifiedSr')) { $taskSrOverrides.NRUnifiedDLSSSR = [int][bool]$UnifiedSr }
+if ($SrMode -ge 0) { $taskSrOverrides.NRDLSSSRMode = $SrMode }
 if ($SrPreset -ge 0) { $taskSrOverrides.NRDLSSSRPreset = $SrPreset }
 if ($SrQuality -ge 0) { $taskSrOverrides.NRDLSSSRQuality = $SrQuality }
 if ($PSBoundParameters.ContainsKey('SrUnifiedRatio') -or $PSBoundParameters.ContainsKey('SrRatioPercent')) {
@@ -94,7 +98,6 @@ if ($StandaloneXeFg3x) {
         throw 'StandaloneXeFg3x requires -RestoreInstallation -SrOnly -NrHookPoint 2 -NrPasses 1, with NR on and no VFG.'
     }
     $taskSrOverrides.NeuralUplift = 1
-    $taskSrOverrides.NRTemporalGuideEstimation = 0
     $taskSrOverrides.NRIndependentFG = 2
     $taskSrOverrides.NRIndependentFGBackend = 1
     $taskSrOverrides.NRIndependentXeFGFrames = 2
@@ -1100,7 +1103,6 @@ try {
         $taskModelSettings.NRIndependentVFGSdkDirectory = $NvidiaVfgSdkDirectory
         $taskModelSettings.NRIndependentVFGMultiplier = $NvidiaVfgMultiplier
         $taskModelSettings.NRIndependentVFGModel = $NvidiaVfgModel
-        $taskModelSettings.NRTemporalGuideEstimation = 0
     }
     if ($TelemetrySeconds -ge 0) { $taskModelSettings.NRTelemetrySeconds = $TelemetrySeconds }
     if ($NrPreset -ge 0) { $taskModelSettings.NRPreset = $NrPreset }

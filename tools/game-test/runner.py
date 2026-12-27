@@ -310,7 +310,7 @@ def bg3_external_addon_config(cfg, out):
         return data[:first] + section + data[end:]
     staged = update(original, b'ADDON', {b'AddonPath': str(Path(external).parent).encode('utf8')})
     staged = update(staged, b'RenoDX.DLSS5', {
-        b'NeuralUplift': b'1', b'NRTemporalGuideEstimation': b'1', b'NRIndependentFG': b'1',
+        b'NeuralUplift': b'1', b'NRSceneFeed': b'1', b'NRIndependentFG': b'1',
         b'NRIndependentFGBackend': b'3', b'NRDLSSMFGModel': b'1', b'NRDLSSMFGMultiplier': b'3',
         b'NRFrameGenerationInput': b'0', b'NRIndependentFGOutputFps': b'0',
         b'NRPasses': b'2', b'NRPass2Stage': b'3', b'NRHookPoint': b'2', b'NRPresentBlockHudless': b'1',
