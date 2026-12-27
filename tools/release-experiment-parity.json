@@ -72,7 +72,7 @@
         ["temporal/scene_audit_dx11.hpp", "receipts_.Submit(context);"],
         ["temporal/scene_audit_dx11.hpp", "return receipts_.Poll(context, sequence, epoch, motion_.texture.Get(), coverage_.texture.Get(),"],
         ["temporal/scene_motion_evidence_dx11.hpp", "context->GetData(slot.ready.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK"],
-        ["temporal/scene_motion_evidence_dx11.hpp", "context->Map(slot.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped) != S_OK"],
+        ["temporal/scene_motion_evidence_dx11.hpp", "const auto result = context->Map(slot.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);"],
         ["temporal/scene_motion_evidence_dx11.hpp", "if (ticket != ticket_ || native > total) return std::nullopt;"],
         ["temporal/scene_motion_evidence_dx11.hpp", "if (!result.unknown_pixels) {"],
         ["temporal/scene_audit_dx11.hpp", "output->coverage = coverage_.texture;"],

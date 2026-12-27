@@ -754,6 +754,13 @@
     const auto initial_snapshot = read_scene();
     const auto& initial_scene = initial_snapshot.at("requested");
     {
+      const auto& phase = initial_snapshot.at("dx11").at("ue4_phase");
+      uint64_t outcomes = 0;
+      for (const auto* key : {"prepare_failed", "not_queued", "pending", "failed", "invalid_view", "mismatch", "verified"}) {
+        check(phase.at(key).is_number_unsigned(), "UE4 phase outcome is an unsigned cumulative count");
+        outcomes += phase.at(key).get<uint64_t>();
+      }
+      check(phase.at("checks") == outcomes, "scene read reports one outcome per UE4 phase check");
       const auto& changes = initial_snapshot.at("dx11").at("sr_changes");
       check(changes.at("count").is_number_unsigned() && changes.at("events").is_array(),
           "scene reads include the DX11 SR change history without a capture request");

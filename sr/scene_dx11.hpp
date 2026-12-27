@@ -54,6 +54,7 @@ struct Counts {
   uint64_t upscaled_commits = 0, last_epoch = 0, last_sequence = 0;
   uint32_t render_width = 0, render_height = 0, output_width = 0, output_height = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
+  ue4::PhaseCounts ue4_phase;
   uint64_t decode_us = 0, gate_us = 0, evaluate_us = 0, write_us = 0;
 #endif
 
@@ -308,13 +309,17 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
     lock.unlock();
     // The SR writer and present guides have different consumers. A private
     // decode or an indirect submission does not certify the camera for NR/FG.
-    if (!stream->decoder.VerifyMotion(context, stream->fields)) {
+    const bool verified = stream->decoder.VerifyMotion(context, stream->fields);
+    if (!verified) {
       stream->fields.motion.Reset();
       stream->fields.coverage.Reset();
     }
     stream->motion_pending = false;
     lock.lock();
     if (window.generation != generation || !window.Current()) return std::nullopt;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    stream->decoder.RecordPhase(window.counts.ue4_phase, verified);
+#endif
     window.stream = stream.release();
   }
   if (window.stream->motion_pending) {

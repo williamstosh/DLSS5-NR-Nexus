@@ -1145,6 +1145,11 @@ inline Json SceneCapture(const Json& request) {
                       {"cpu_us", {{"decode", pass.decode_us}, {"gate", pass.gate_us},
                                   {"evaluate", pass.evaluate_us}, {"write", pass.write_us}}},
                       {"constants", scene_feed::dx11::ConstantStatus()}};
+    const auto& phase = pass.ue4_phase;
+    result["dx11"]["ue4_phase"] = {
+        {"checks", phase.checks}, {"prepare_failed", phase.prepare_failed}, {"not_queued", phase.not_queued},
+        {"pending", phase.pending}, {"failed", phase.failed}, {"invalid_view", phase.invalid_view},
+        {"mismatch", phase.mismatch}, {"verified", phase.verified}};
     const auto& engine = pass.engine;
     result["dx11"]["engine"] = {
         {"id", scene_feed::engine::Name(engine.id)}, {"family", scene_feed::engine::FamilyName(engine.family)},

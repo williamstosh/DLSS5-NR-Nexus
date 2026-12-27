@@ -86,20 +86,41 @@ class MotionReadback {
   ComPtr<ID3D11UnorderedAccessView> view_;
   ComPtr<ID3D11DeviceContext> owner_;
   std::optional<std::array<uint32_t, 2>> completed_;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bool prepare_failed_ = false;
+  HRESULT poll_ = E_FAIL;
+#endif
 
  protected:
   Frame frame_;
   uint32_t ticket_ = 0;
 
  public:
+#if defined(NR_NEXUS_DEV_CONTROL)
+  struct Report {
+    bool prepare_failed = false, queued = false;
+    HRESULT poll = E_FAIL;
+    std::optional<std::array<uint32_t, 2>> words;
+  };
+
+  Report LastRead() const noexcept { return {prepare_failed_, owner_ != nullptr, poll_, completed_}; }
+#endif
+
   // Expire the previous publication even if this frame never dispatches.
   void Expire() noexcept {
     owner_.Reset();
     completed_.reset();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    prepare_failed_ = false;
+    poll_ = E_FAIL;
+#endif
   }
 
   // A busy slot is skipped. Late results never authorize a different frame.
   bool Prepare(ID3D11Device* device, ID3D11DeviceContext* context, const Frame& frame) noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    prepare_failed_ = true;
+#endif
     auto& slot = slots_[frame.sequence % slots_.size()];
     if (slot.busy && context->GetData(slot.ready.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
       return false;
@@ -121,6 +142,9 @@ class MotionReadback {
       if (FAILED(device->CreateBuffer(&staging, nullptr, &slot.staging))
           || FAILED(device->CreateQuery(&event, &slot.ready))) return false;
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    prepare_failed_ = false;
+#endif
     frame_ = frame;
     if (++ticket_ == 0) {
       ++ticket_;
@@ -142,13 +166,20 @@ class MotionReadback {
     if (!context || owner_.Get() != context || sequence != frame_.sequence || epoch != frame_.epoch) return std::nullopt;
     if (!completed_) {
       auto& slot = slots_[sequence % slots_.size()];
-      if (!slot.busy || context->GetData(slot.ready.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) {
+      if (!slot.busy) return std::nullopt;
+      const auto ready = context->GetData(slot.ready.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+      if (ready != S_OK) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        poll_ = ready;
+#endif
         return std::nullopt;
       }
       D3D11_MAPPED_SUBRESOURCE mapped{};
-      if (context->Map(slot.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped) != S_OK) {
-        return std::nullopt;
-      }
+      const auto result = context->Map(slot.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      poll_ = result;
+#endif
+      if (result != S_OK) return std::nullopt;
       const auto* words = static_cast<const uint32_t*>(mapped.pData);
       completed_ = std::array{words[0], words[1]};
       context->Unmap(slot.staging.Get(), 0);

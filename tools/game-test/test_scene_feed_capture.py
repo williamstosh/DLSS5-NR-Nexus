@@ -225,7 +225,9 @@ class SceneFeedTests(unittest.TestCase):
                 feed = reply['scene_feed']
                 feed['requested'] = self.requested.copy()
                 feed['comparison'] = self.comparison
-                feed['dx11'] = dict(commits=3)
+                feed['dx11'] = dict(commits=3, ue4_phase=dict(checks=6, prepare_failed=1, not_queued=0,
+                                                             pending=2, failed=0, invalid_view=1,
+                                                             mismatch=1, verified=1))
                 if self.fault == 'toggle-drift' and self.requested['NRSceneFeed']:
                     feed['requested']['NRIndependentFGBackend'] = 2
                 if self.fault == 'toggle-reverted' and self.requested['NRSceneFeed']:
@@ -398,6 +400,9 @@ class SceneFeedTests(unittest.TestCase):
         self.assertEqual([sample[s]['requested']['NRSceneFeed'] for s in ('before', 'after', 'restored')],
                          [False, True, False])
         self.assertEqual(sample['before']['dx11'], sample['after']['dx11'])
+        self.assertEqual(sample['after']['dx11']['ue4_phase'],
+                         dict(checks=6, prepare_failed=1, not_queued=0, pending=2, failed=0,
+                              invalid_view=1, mismatch=1, verified=1))
         self.assertEqual(sample['set']['status'], 'applied')
         self.assertEqual(sample['restore']['status'], 'applied')
         self.move.assert_not_called()

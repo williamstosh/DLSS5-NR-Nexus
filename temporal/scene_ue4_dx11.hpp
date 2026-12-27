@@ -353,12 +353,45 @@ struct Bindings {
 
 }  // namespace internal
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+// One outcome per current-frame GPU-only view check. The writer's later
+// conditional receipt belongs to a different consumer.
+struct PhaseCounts {
+  uint64_t checks = 0, prepare_failed = 0, not_queued = 0, pending = 0;
+  uint64_t failed = 0, invalid_view = 0, mismatch = 0, verified = 0;
+
+  void Record(const dx11::internal::MotionReadback::Report& read, bool accepted) noexcept {
+    ++checks;
+    if (accepted) {
+      ++verified;
+    } else if (read.prepare_failed) {
+      ++prepare_failed;
+    } else if (!read.queued) {
+      ++not_queued;
+    } else if (read.poll == S_FALSE || read.poll == DXGI_ERROR_WAS_STILL_DRAWING) {
+      ++pending;
+    } else if (!read.words) {
+      ++failed;
+    } else if (std::isfinite(std::bit_cast<float>((*read.words)[0]))
+               && std::isfinite(std::bit_cast<float>((*read.words)[1]))) {
+      ++mismatch;
+    } else {
+      // The decoder leaves the cleared NaNs in place when b1 fails validation.
+      ++invalid_view;
+    }
+  }
+};
+#endif
+
 // Serialized by the immediate-context owner. Returned textures are refreshed
 // at the next Decode. A later consumer must enqueue its own copy before then.
 class Decoder {
  public:
   void Reset() noexcept { *this = {}; }
   WriteFailure LastFailure() const noexcept { return last_failure_; }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  void RecordPhase(PhaseCounts& counts, bool accepted) const noexcept { counts.Record(phase_.LastRead(), accepted); }
+#endif
 
   // Only a synchronized observation of this dispatch can authorize a GPU-only
   // camera for another consumer. The independent TAA writer uses its own gate.

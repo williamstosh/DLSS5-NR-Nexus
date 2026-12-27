@@ -431,6 +431,19 @@ int main() try {
   const auto read = [&] {
     return scene::Read(immediate.Get(), pass.frame.sequence, pass.frame.epoch, &delivered, &continuous);
   };
+#if defined(NR_NEXUS_DEV_CONTROL)
+  // Exercise timing-dependent outcomes without racing a real GPU query.
+  scene::ue4::PhaseCounts synthetic;
+  synthetic.Record({.prepare_failed = true}, false);
+  synthetic.Record({}, false);
+  synthetic.Record({.queued = true, .poll = S_FALSE}, false);
+  synthetic.Record({.queued = true, .poll = DXGI_ERROR_WAS_STILL_DRAWING}, false);
+  synthetic.Record({.queued = true, .poll = E_FAIL}, false);
+  Check(synthetic.checks == 5 && synthetic.prepare_failed == 1 && synthetic.not_queued == 1
+        && synthetic.pending == 2 && synthetic.failed == 1 && !synthetic.verified && !synthetic.mismatch
+        && !synthetic.invalid_view, "phase diagnostics distinguish queued and unavailable results");
+  const auto first_phase = scene::Snapshot().ue4_phase;
+#endif
   const auto gpu_fields = read();
   Check(calls == 5 && gpu_fields && !delivered && continuous && gpu_fields->motion && gpu_fields->depth
         && gpu_fields->coverage && !gpu_fields->color && !gpu_fields->camera_known
@@ -450,6 +463,12 @@ int main() try {
   observe(false);
   const auto recovered_camera = read();
   Check(recovered_camera && recovered_camera->motion && recovered_camera->depth, "fresh camera evidence restores motion");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto recovered_phase = scene::Snapshot().ue4_phase;
+  Check(recovered_phase.checks == first_phase.checks + 3 && recovered_phase.verified == first_phase.verified + 2
+        && recovered_phase.invalid_view == first_phase.invalid_view + 1,
+        "one phase outcome per frame even when two readers share a rejected field");
+#endif
   advance(false);
   const uint64_t actual_history = pass.inputs[5].id;
   pass.inputs[5].id = UINT64_MAX;
@@ -517,9 +536,16 @@ void main(uint3 tid : SV_DispatchThreadID) {
   fixture.Bind();
   observe(true, GREEN);
   Check(calls == 8 && !reset, "GPU previous jitter mismatch chooses original TAA");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto previous_mismatches = scene::Snapshot().ue4_phase.mismatch;
+#endif
   const auto phase_rejected = read();
   Check(phase_rejected && phase_rejected->depth && !phase_rejected->motion && !phase_rejected->coverage,
         "a rejected previous phase cannot escape through the present guides");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(scene::Snapshot().ue4_phase.mismatch == previous_mismatches + 1,
+        "completed finite phase mismatch is distinct from a missing camera");
+#endif
   advance();
   observe(true, GREEN);
   Check(calls == 9 && !reset, "do not publish contaminated history before noticing rejection");
