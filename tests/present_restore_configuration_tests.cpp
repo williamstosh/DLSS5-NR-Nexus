@@ -1002,6 +1002,7 @@ int main(int argc, char** argv) {
     }
     if (test_case == "presets") {
       constexpr const char* PRESENT_FRAMES_KEY = "NRPresentFrames";
+      const auto preset_fg = runtime::ReadFgRouteRaw();
       {
         namespace adapter = runtime::preset_ui;
         namespace pipeline = renodx::addons::dlss5::pipeline_preset;
@@ -1175,6 +1176,20 @@ int main(int argc, char** argv) {
       }
 #include "profile_runtime_cases.hpp"
       RunProfileRuntimeCases(base_directory / "profile-runtime-cases");
+      {
+        // Slot and reset cases restore a dense live snapshot. Restore the original
+        // key presence too, before testing Full export of an inherited FG route.
+        namespace cfg = renodx::addons::dlss5::fg_route_config;
+        const auto current = runtime::ReadFgRouteRaw();
+        cfg::Changes restore;
+        for (const auto& key : cfg::keys) {
+          const auto saved = cfg::Value(preset_fg, key.name);
+          if (cfg::Value(current, key.name) != saved) restore[key.name] = saved;
+        }
+        Check(restore.empty() || runtime::WriteFgRouteGroup(std::move(restore)), "Restore the sparse FG fixture.");
+        runtime::LoadConfiguration();
+        Check(runtime::ReadFgRouteRaw() == preset_fg, "Reload restores the exact FG keys and values before Full export.");
+      }
       namespace presets = renodx::addons::dlss5::presets;
       namespace adapter = runtime::preset_ui;
       namespace ui = renodx::addons::dlss5::ui;
@@ -1381,7 +1396,9 @@ int main(int argc, char** argv) {
           const bool implicit_rate = implicit_auto
               && (key == "NRDLSSMFGMultiplier" || key == "NRDLSSMFGDynamic"
                   || key == "NRDLSSMFGDynamicTarget" || key == "NRDLSSMFGDynamicMaximum");
+          const auto& local_rates = renodx::addons::dlss5::fg_route_config::local_rates;
           const bool omitted = key == "NRIndependentXeFGStreamline" || key == "NRIndependentVFGPreferDriverPacing"
+              || (!raw.contains(key) && std::ranges::find(local_rates, key) != local_rates.end())
               || (key == "NRPresentGuides" && !runtime::ReadPresentRestoreRaw(rule.key))
               || ((key == "NRIndependentFGBackend" || key == "NRDLSSMFGModel" || key == "NRStreamlineLimiter"
                    || key == "NRStreamlineLimitFps" || key == "NRIndependentFG" || key == "NRFrameGenerationInput")
@@ -1413,6 +1430,8 @@ int main(int argc, char** argv) {
               "HDR protection survives INI reload and Full preset capture.");
         protection.Commit(protection.fallback);
       }
+      Check(runtime::ReadFgRouteIntent().ImplicitXeSS() && runtime::dlss_mfg_implicit_auto.load(),
+            "The Full round trip starts with implicit XeSS-FG Auto.");
       const auto stage_original = capture();
       const Json invalid_stages{{"NRPasses", 4u}, {"NRPass2Stage", 2u}, {"NRPass3Stage", 0u}, {"NRPass4Stage", 3u}};
       const auto invalid_stage_bytes = Bytes();
@@ -1450,6 +1469,9 @@ int main(int argc, char** argv) {
       std::string stage_error;
       Check(adapter::Undo(&stage_error), "Undo partial preset without changing stages.");
       Check(adapter::Apply(stage_original, true, true, &stage_error), "Restore original configuration before stage undo.");
+      Check(runtime::ReadFgRouteIntent().ImplicitXeSS() && runtime::dlss_mfg_implicit_auto.load()
+                && runtime::ReadDlssMfgDynamic().enabled,
+            "Applying Full to the same game cannot promote inherited local rates to an explicit fixed choice.");
       Check(Read(PRESENT_FRAMES_KEY) == "0" && runtime::present_frames.load() == 0u,
             "Explicit Full import with compatibility persists the Every present key as zero.");
       Check(apply(stage_settings, presets::Scope::QUALITY_MULTIPASS, false) && adapter::Undo(&stage_error)
@@ -1872,6 +1894,20 @@ int main(int argc, char** argv) {
       const auto game_two_bytes = Bytes();
       Check(game_two_bytes.find("Persistent=29") != std::string::npos && game_two_bytes.find("PresetPath=game-two.ini") != std::string::npos,
             "Game two unrelated sections remain intact.");
+      Check(runtime::ReadFgRouteIntent().ImplicitXeSS() && runtime::dlss_mfg_implicit_auto.load()
+                && runtime::ReadDlssMfgDynamic().enabled,
+            "A serialized Full preset keeps automatic FG cadence after import and restart.");
+      Check(apply({{"NRIndependentVFGDynamic", 0u}, {"NRIndependentXeFGDynamic", 0u},
+                   {"NRIndependentFGDynamicTargetFps", 0u}}), "Save explicit local rate defaults.");
+      runtime::LoadConfiguration();
+      const auto fixed = capture();
+      Check(Read("NRIndependentVFGDynamic") == "0" && Read("NRIndependentXeFGDynamic") == "0"
+                && Read("NRIndependentFGDynamicTargetFps") == "0"
+                && fixed.settings.at("NRIndependentVFGDynamic") == 0u && fixed.settings.at("NRIndependentXeFGDynamic") == 0u
+                && fixed.settings.at("NRIndependentFGDynamicTargetFps") == 0u
+                && !fixed.settings.contains("NRIndependentXeFGFrames") && !fixed.settings.contains("NRIndependentVFGMultiplier")
+                && !runtime::dlss_mfg_implicit_auto.load(),
+            "Explicit local zeros survive Full export without inventing a fixed multiplier.");
       base_directory = fixture_root;
       ini_path = fixture_ini;
       Check(Bytes() == game_one_bytes, "Game two import never writes game one's INI.");

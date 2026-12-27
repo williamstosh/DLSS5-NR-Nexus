@@ -169,6 +169,11 @@ struct MfgRatePreference {
   bool implicit_auto = false;
 };
 
+// Saving an inherited local rate would make a new implicit route look like a legacy fixed request.
+inline constexpr std::array local_rates{"NRIndependentXeFGFrames", "NRIndependentXeFGDynamic",
+    "NRIndependentXeFGDynamicMaxMultiplier", "NRIndependentVFGMultiplier", "NRIndependentVFGDynamic",
+    "NRIndependentVFGDynamicMaxMultiplier", "NRIndependentFGDynamicTargetFps"};
+
 inline MfgRatePreference MfgRate(const Raw& raw) {
   // Absence is distinct from the old explicit fixed choice and from malformed
   // data. Never turn a historical saved rate into a newly opted-in Auto.
@@ -176,9 +181,6 @@ inline MfgRatePreference MfgRate(const Raw& raw) {
   const bool has_rate = std::ranges::any_of(rate_keys, [&](auto key) { return raw.contains(key); });
   const auto backend = Number(raw, "NRIndependentFGBackend", 0, 3);
   const bool legacy = backend == 1u && Number(raw, "NRIndependentXeFGStreamline", 0, 1) == 1u;
-  constexpr std::array local_rates{"NRIndependentXeFGFrames", "NRIndependentXeFGDynamic",
-      "NRIndependentXeFGDynamicMaxMultiplier", "NRIndependentVFGMultiplier", "NRIndependentVFGDynamic",
-      "NRIndependentVFGDynamicMaxMultiplier", "NRIndependentFGDynamicTargetFps"};
   const bool previously_independent = (backend ? *backend != 3 : !Number(raw, "NRDLSSMFGModel", 0, 3));
   const bool configured_other = previously_independent
       && std::ranges::any_of(local_rates, [&](auto key) { return raw.contains(key); });

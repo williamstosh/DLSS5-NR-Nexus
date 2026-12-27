@@ -235,6 +235,7 @@ inline presets::Document Capture(presets::Scope scope, const Json& metadata) {
   presets::Document document{.metadata = metadata, .scope = scope, .settings = Json::object()};
   const unsigned passes = ReadSetting("NRPasses").get<unsigned>();
   const auto fg = ReadFgRouteRaw();
+  const bool implicit_rate = fg_route_config::MfgRate(fg).implicit_auto;
   for (const auto& rule : presets::FieldRules()) {
     const std::string_view name(rule.key);
     if (name == kSetPresentGuides.key && !ReadPresentRestoreRaw(rule.key)) continue;
@@ -243,7 +244,8 @@ inline presets::Document Capture(presets::Scope scope, const Json& metadata) {
     if (name == "NRIndependentXeFGStreamline" || name == "NRIndependentVFGPreferDriverPacing") continue;
     if ((name == "NRIndependentFGBackend" || name == "NRDLSSMFGModel" || name == "NRStreamlineLimiter"
          || name == "NRStreamlineLimitFps") && !fg.contains(name)) continue;
-    if (fg_route_config::MfgRate(fg).implicit_auto
+    if (!fg.contains(name) && std::ranges::find(fg_route_config::local_rates, name) != fg_route_config::local_rates.end()) continue;
+    if (implicit_rate
         && (name == "NRDLSSMFGMultiplier" || name == "NRDLSSMFGDynamic"
          || name == "NRDLSSMFGDynamicTarget" || name == "NRDLSSMFGDynamicMaximum")) continue;
     if (!InScope(rule, scope, passes)) {

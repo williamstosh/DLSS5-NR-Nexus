@@ -977,7 +977,7 @@ namespace NexusSetup
                 bool automatic=sparse&&ImplicitMfgRate(d,read);
             foreach(var f in d.Fields.Where(f=>f.Availability=="Available"&&Scope(f,scope,passes)&&f.Value!=null)){
                 if(d.UnifiedScene&&f.Key=="NRFrameGenerationInput"&&!f.Explicit&&(pending==null||!pending.ContainsKey(f.Key)))continue;
-                if(sparse&&SparseFgKeys.Contains(f.Key)&&read(f.Key)==null)continue;
+                if(sparse&&read(f.Key)==null&&(SparseFgKeys.Contains(f.Key)||RateKeys(d,"localRateKeys").Contains(f.Key)))continue;
                 if(automatic&&RateKeys(d,"mfgRateKeys").Contains(f.Key))continue;
                 var raw=Validate(f,sparse&&f.Key=="NRDLSSMFGDynamic"&&read(f.Key)==null?"0":f.Value);
                 values[f.Key]=f.Kind=="boolean"?(object)(raw=="1"):f.Kind=="integer"?(object)Int64.Parse(raw,Inv):f.Kind=="number"?(object)Double.Parse(raw,Inv):raw;

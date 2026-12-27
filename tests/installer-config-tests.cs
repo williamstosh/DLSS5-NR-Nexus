@@ -296,6 +296,17 @@ class NnmConfigHarness {
         var implicitRate=rateBackup("");
         Check(!new[]{"NRIndependentFG",input,"NRIndependentFGBackend","NRDLSSMFGModel","NRStreamlineLimiter","NRStreamlineLimitFps",
             "NRDLSSMFGMultiplier","NRDLSSMFGDynamic","NRDLSSMFGDynamicTarget","NRDLSSMFGDynamicMaximum"}.Any(implicitRate.ContainsKey),"Full leaves implicit route and MFG rate absent");
+        var localRates=new[]{"NRIndependentXeFGFrames","NRIndependentXeFGDynamic","NRIndependentXeFGDynamicMaxMultiplier",
+            "NRIndependentVFGMultiplier","NRIndependentVFGDynamic","NRIndependentVFGDynamicMaxMultiplier","NRIndependentFGDynamicTargetFps"};
+        var autoRestore=svc.ImportPreset(svc.Open(exe,version,rateIni),file);
+        Check(!localRates.Any(implicitRate.ContainsKey)&&!localRates.Any(autoRestore.ContainsKey)
+            &&!autoRestore.ContainsKey("NRDLSSMFGDynamic"),"Full round trip leaves absent local rates and implicit Auto unset");
+        var explicitLocal=rateBackup("NRIndependentXeFGDynamic=0\nNRIndependentVFGMultiplier=2\nNRIndependentFGDynamicTargetFps=0\n");
+        var localRestore=svc.ImportPreset(svc.Open(exe,version,rateIni),file);
+        Check((int)explicitLocal["NRIndependentXeFGDynamic"]==0&&(int)explicitLocal["NRIndependentFGDynamicTargetFps"]==0
+            &&localRestore["NRIndependentXeFGDynamic"]=="0"&&localRestore["NRIndependentFGDynamicTargetFps"]=="0"
+            &&localRestore["NRIndependentVFGMultiplier"]=="2"&&!localRestore.ContainsKey("NRIndependentXeFGFrames"),
+            "Full round trip keeps explicit zero and multiplier without inventing another provider's rate");
         var fixedRate=rateBackup("NRIndependentFG=0\nNRFrameGenerationInput=0\nNRDLSSMFGMultiplier=4\nNRStreamlineLimitFps=0\n");
         Check((int)fixedRate["NRIndependentFG"]==0&&(int)fixedRate[input]==0&&(int)fixedRate["NRDLSSMFGDynamic"]==0
             &&(int)fixedRate["NRDLSSMFGMultiplier"]==4&&(int)fixedRate["NRStreamlineLimitFps"]==0,"Full retains explicit zero and fixed MFG cadence");
