@@ -2192,7 +2192,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       }
     }
 
-    const std::unique_ptr<Swapchain, decltype(unregister_output)> output_registration(&output, unregister_output);
+    std::unique_ptr<Swapchain, decltype(unregister_output)> output_registration(&output, unregister_output);
     {
       namespace signal_fault = present_stage_resolution_cases;
       ComPtr<ID3D12QueryHeap> execution_query;
@@ -2442,16 +2442,23 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
         swap();
         return edited;
       };
-      const auto claim_count = present_stream.base_frame_clock.claims;
+      // Only the application frame is proven here. Its neutral model owns
+      // the adaptive session. The unrelated SR cannot supply guides or claims.
+      const auto current_application = [&] {
+        const auto& clock = present_stream.base_frame_clock;
+        return clock.complete && clock.frame.kind == native::present_frame_policy::SourceKind::APPLICATION
+            && clock.frame.sequence == present_stream.application_sequence
+            && native::present_frame_policy::SameProducer(clock.frame, present_stream.temporal_source.pair.current.source);
+      };
       std::shared_ptr<addon::adaptive_resolution::Session> adaptive;
       for (uint32_t attempt = 0; attempt < native::kContractDebounceFrames + 24; ++attempt) {
         compatible_frame();
-        const auto producer = native::features.find(present_stream.Handle());
+        const auto producer = native::features.find(present_stream.Handle(true));
         if (producer == native::features.end()) continue;
         adaptive = producer->second.adaptive_session;
         if (adaptive != nullptr && adaptive->TargetReady() && adaptive->applied_generation == adaptive->status.generation) break;
       }
-      Check(adaptive != nullptr && adaptive->TargetReady() && adaptive->ladder.count == 2
+      Check(current_application() && adaptive != nullptr && adaptive->TargetReady() && adaptive->ladder.count == 2
                 && adaptive->status.applied == adaptive->status.upper
                 && adaptive->applied_generation == adaptive->status.generation,
             "Every present compatibility confirms the upper tier after a complete ordered two-tier preparation");
@@ -2483,7 +2490,8 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
                 && adaptive->applied_generation == upper_generation && adaptive->applied_ns == upper_applied_ns
                 && adaptive->status.applied == adaptive->status.upper && adaptive->gpu_count == 0
                 && addon::output_framerate::Read(sampled_output, addon::output_framerate::NowNs()).available
-                && present_stream.base_frame_clock.claims == claim_count,
+                && present_stream.base_frame_clock.claims == before_fault.base_claims
+                && present_stream.base_frame_clock.outputs == before_fault.base_outputs && !present_stream.base_frame_clock.complete,
             "failed compatibility Signal retains actual WARP writes and upper confirmation, with no base claim or low-tier sample");
       adaptive->next_measure_ns = 0;
       std::shared_ptr<AdaptiveReceipt> recovered_receipt;
@@ -2491,13 +2499,17 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       Check(adaptive->applied_generation == low_request && adaptive->status.applied == adaptive->ladder.sizes[1]
                 && *recovered_receipt == AdaptiveReceipt::DELIVERED
                 && adaptive->applied_ns > upper_applied_ns && model_resets.back() == 1
-                && native::PresentRingComplete() && present_stream.base_frame_clock.claims == claim_count,
-            "the next unclaimed compatibility frame resets locally and confirms the complete low tier only after Signal");
+                && native::PresentRingComplete() && current_application()
+                && present_stream.base_frame_clock.claims == before_fault.base_claims + 1
+                && present_stream.base_frame_clock.outputs == before_fault.base_outputs + 1,
+            "the next application frame resets locally and confirms the complete low tier only after Signal");
       const auto confirmed_at = adaptive->applied_ns;
       compatible_frame();
-      Check(adaptive->applied_ns == confirmed_at && present_stream.base_frame_clock.claims == claim_count,
-            "subsequent compatibility delivery leaves first confirmation and base claims unchanged");
-      std::cout << "ADAPTIVE_DELIVERY_PRESENT evidence=WARP+MOCK failed_signal_writes=1 recovered_reset=1 base_claim_delta=0\n";
+      Check(adaptive->applied_ns == confirmed_at && current_application()
+                && present_stream.base_frame_clock.claims == before_fault.base_claims + 2
+                && present_stream.base_frame_clock.outputs == before_fault.base_outputs + 2,
+            "subsequent delivery keeps the first confirmation and claims only its application frame");
+      std::cout << "ADAPTIVE_DELIVERY_PRESENT evidence=WARP+MOCK failed_signal_writes=1 recovered_reset=1 failed_claims=0 application_claims=2 sr_claims=0\n";
     }
 
     {
@@ -3419,6 +3431,29 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     }
 
     load_present_mode("1");
+    // An independently observed application interval can supply a real
+    // frame. It cannot confer the unrelated SR copy's edit-reuse proof.
+    const auto before_application = stats();
+    evaluate_sr(false, true);
+    upload(back(), OVERWRITE_PIXEL, PRESENT);
+    submit();
+    event();
+    const auto application = stats();
+    const auto& registered_stream = native::present_streams.at(&output);
+    const auto& app_frame = registered_stream.base_frame_clock.frame;
+    std::cout << "PRESENT_APPLICATION_FALLBACK claims=" << application.base_claims - before_application.base_claims
+              << " outputs=" << application.base_outputs - before_application.base_outputs
+              << " complete=" << application.base_complete << " kind=" << static_cast<int>(app_frame.kind)
+              << " reuse=" << app_frame.reuse_edits << " calls=" << application.calls - before_application.calls << std::endl;
+    Check(application.base_claims == before_application.base_claims + 1 && application.base_complete
+              && application.base_outputs == before_application.base_outputs + 1 && application.calls == before_application.calls + 1
+              && app_frame.kind == native::present_frame_policy::SourceKind::APPLICATION && !app_frame.reuse_edits
+              && app_frame.sequence == registered_stream.application_sequence
+              && native::present_frame_policy::SameProducer(app_frame, registered_stream.temporal_source.pair.current.source),
+          "explicit one delivers only the registered application frame without claiming an unrelated SR copy");
+    read_back();
+    swap();
+    output_registration.reset();
     const auto before_unproven = stats();
     evaluate_sr(false, true);
     upload(back(), OVERWRITE_PIXEL, PRESENT);
