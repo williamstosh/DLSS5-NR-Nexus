@@ -4734,7 +4734,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         interaction = "real motion switch and slider edits; motion enabled for capture";
       }
       if (scenario.action == "r7-common") interaction = "production default folds; always-open common quality controls";
-      if (hdr_snapshot || scene_general) {
+      if (sr_snapshot || video_sr_snapshot) {
+        check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::UPSCALING)
+                  && std::ranges::none_of(items, [](const auto& entry) {
+                    return entry.second.label.ends_with("###chain_pass");
+                  }), "Upscaling shows SR/VSR without an NR Pass editor");
+      } else if (hdr_snapshot || scene_general) {
         check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::GENERAL)
                   && std::ranges::none_of(items, [](const auto& entry) {
                     return entry.second.label.ends_with("###chain_pass");
