@@ -379,9 +379,13 @@ inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& re
       }
     }
     const bool transferable = (desc.usage & resource_usage::copy_source) != 0;
-    // Some SR depth views permit sampling but not transfer. Read them in
-    // place when the game already put the view in the descriptor layout.
-    const bool sampled_only = !transferable && state && state->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    // A D24S8 copy transitions both aspects. If only the sampled depth
+    // plane has a known layout, read it in place even on a copy source.
+    const bool depth_only_layout = input->Format == VK_FORMAT_D24_UNORM_S8_UINT
+        && subresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT
+        && state && state->aspects == VK_IMAGE_ASPECT_DEPTH_BIT;
+    const bool sampled_only = (!transferable || depth_only_layout) && state
+        && state->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
         && (state->aspects & subresource.aspectMask) == subresource.aspectMask
         && (ControlMaskDepthFormat(input->Format) || input->Format == VK_FORMAT_R16_UNORM);
     // Another recording may have prepared the exact sampled depth view

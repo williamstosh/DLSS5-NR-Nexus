@@ -1853,22 +1853,39 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
         Check(!snapshot(&sdk_image, 1, 0, 0, render.width, render.height).buffer,
               "explicit discard and queue ownership transfer veto SDK sampling");
       }
-      const VkBufferMemoryBarrier readable{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-          .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-          .buffer = native.depth.buffer, .size = sizeof(float)};
-      barrier(context.command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-              0, 0, nullptr, 1, &readable, 0, nullptr);
-      constexpr VkBufferCopy one_sample{.size = sizeof(float)};
-      context.DeviceProc<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(
-          context.command_buffer, native.depth.buffer, output.buffer, 1, &one_sample);
+      size_t sample_count = 0;
+      const auto read_sample = [&](VkBuffer buffer) {
+        const VkBufferMemoryBarrier readable{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = buffer, .size = sizeof(float)};
+        barrier(context.command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 0, nullptr, 1, &readable, 0, nullptr);
+        const VkBufferCopy one_sample{.dstOffset = sample_count * sizeof(float), .size = sizeof(float)};
+        context.DeviceProc<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(
+            context.command_buffer, buffer, output.buffer, 1, &one_sample);
+        ++sample_count;
+      };
+      read_sample(native.depth.buffer);
+      blocked.image_states[sdk_depth.handle] = {VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT};
+      Check(!snapshot(&sdk_image, 1, 0, 0, render.width, render.height, VK_IMAGE_LAYOUT_GENERAL).buffer,
+            "conflicting SDK layout cannot authorize a D24S8 read");
+      // NGX has no explicit layout. An original SDK can declare the same read-only layout.
+      for (const auto layout : {VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}) {
+        const auto plane = snapshot(&sdk_image, 1, 0, 0, render.width, render.height, layout);
+        Check(plane.buffer && plane.format == DXGI_FORMAT_R32_FLOAT,
+              "a depth-only layout permits sampling a D24S8 copy source without transitioning stencil");
+        read_sample(plane.buffer);
+      }
       const VkMemoryBarrier host{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
           .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
       barrier(context.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
               0, 1, &host, 0, nullptr, 0, nullptr);
       SubmitAndWait(context);
-      Check(std::abs(*static_cast<const float*>(output_bytes_cpu) - depth_value.depth) < 1e-5f,
-            "GPU snapshot contains the SDK depth sample");
+      for (size_t i = 0; i < sample_count; ++i) {
+        Check(std::abs(static_cast<const float*>(output_bytes_cpu)[i] - depth_value.depth) < 1e-5f,
+              "GPU snapshot contains the SDK depth sample");
+      }
     }
     const auto identity = vk_test::ApiHandle(mock.game_output);
     window.timeline.Observe({.output = {identity, vk_test::ApiHandle(context.device), 0, 1},
