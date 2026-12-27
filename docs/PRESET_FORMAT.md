@@ -104,9 +104,9 @@ Quality excludes these six overrides; Quality + Multi-Pass exports enabled passe
 
 ### SDR to HDR / SDR 转 HDR
 
-Full backups include the game's HDR settings. Select compatibility settings on import to apply them. Resetting the Quality page restores their defaults. Switching NR profiles leaves them unchanged. Restart the game after first enabling conversion. The HDR output format is negotiated automatically for the active path; legacy `NRHdrOutput` values no longer select the format. Existing HDR brightness and method settings are retained. TrueHDR limits the target to 2000 nits while preserving the saved peak for RenoFX.
+Full backups include the game's HDR settings. Select compatibility settings on import to apply them. Resetting Quality or switching NR profiles leaves HDR settings unchanged. A full reset restores HDR defaults. Restart the game after first enabling conversion. The HDR output format is negotiated automatically for the active path; legacy `NRHdrOutput` values no longer select the format. Existing HDR brightness and method settings are retained. TrueHDR limits the target to 2000 nits while preserving the saved peak for RenoFX.
 
-SDR 转 HDR 按游戏保存，归入完整备份的兼容项。导入时需勾选兼容设置才会应用。重置画质页会恢复默认值，切换 NR 方案不改变转换设置。首次启用转换后需重启游戏。HDR 输出格式根据实际路径自动协商，旧 `NRHdrOutput` 值不再选择输出格式，已有 HDR 亮度与算法设置仍保留。TrueHDR 最高按 2000 尼特处理，保留 RenoFX 所用的峰值设置。
+SDR 转 HDR 按游戏保存，归入完整备份的兼容项。导入时需勾选兼容设置才会应用。重置画质页或切换 NR 方案会保留 HDR 设置。完整重置才会恢复 HDR 默认值。首次启用转换后需重启游戏。HDR 输出格式根据实际路径自动协商，旧 `NRHdrOutput` 值不再选择输出格式，已有 HDR 亮度与算法设置仍保留。TrueHDR 最高按 2000 尼特处理，保留 RenoFX 所用的峰值设置。
 
 | Key / 键 | Stored integer / 存储整数 |
 | --- | --- |
@@ -185,25 +185,29 @@ Auto uses RHI’s optional peak if set, otherwise the game display’s reported 
 
 ## Game presets and NR profiles / 全链路预设与 NR 画质方案
 
-**Development build.** A game preset applies the previewed settings once. It can change the NR switch, SR or VSR, frame generation, SDR-to-HDR conversion and input selection. The six NR profiles keep their own model, quality and pass settings. Restoring Quality or Multi-Pass leaves the game preset settings alone. Full backups store individual settings using schema 1. There is no persistent preset name that can reapply a recommendation on startup.
+**Development build.** A game preset applies the previewed settings once. It can change the NR switch, SR or VSR, frame generation, SDR-to-HDR conversion and input selection. The six NR profiles keep their own models, quality and execution positions. Pass 1 uses `NRHookPoint` (`0` After SR, `1` Before SR, `2` Present). Each later pass uses its own `NRPass2Stage`, `NRPass3Stage` or `NRPass4Stage` (`0` follow the previous pass, `1` Before SR, `2` After SR, `3` Present). Changing a position leaves scene data selection unchanged. Restoring Quality or Multi-Pass leaves the game preset settings alone. Full backups store individual settings using schema 1. There is no persistent preset name that can reapply a recommendation on startup.
 
 | Full compatibility field | Meaning |
 | --- | --- |
 | `NRSceneMotionPolicy` | Integer `0` chooses the best available motion source. With estimation enabled, `1` uses estimated motion while retaining usable game depth. |
 | `NRSceneTAA` | Boolean, off by default. Experimental game TAA replacement requires Unified DLSS SR and a verified game pass. Turn off DLAA (Estimated Motion). Older backups and NR profiles that omit this switch keep your current choice. |
-| `NRPresentGuides` | Integer `0` Optional, `1` Required, `2` Never. An old profile or Full backup that explicitly contains this key, including `0`, keeps its meaning. |
+| `NRPresentGuides` | **NR depth and motion** under Scene data. `0` Auto (formerly Optional). `1` Required skips NR without valid game motion for the current frame. Missing depth alone can still use a fallback when supported. `2` Neutral input (formerly Never) uses zero motion and a fixed depth plane. SR and frame generation request their inputs independently. |
 
-**Restore automatic sources** sets `NRSceneMotionPolicy` and `NRPresentGuides` to `0` and enables optical flow estimation. It leaves game FG input and the selected algorithm alone. The optical flow switch (`NRTemporalGuideEstimation`) is local and stays out of shared files, including Full backups. Turning it off leaves the saved motion preference dormant. A missing field keeps the current value. An explicit zero remains a choice. A new NR profile omits these fields. Importing a Full backup changes these three fields only when compatibility settings are included.
+**Restore automatic sources** sets `NRSceneMotionPolicy` and `NRPresentGuides` to `0` and enables optical flow estimation. It leaves game FG input and the selected algorithm alone. The optical flow switch (`NRTemporalGuideEstimation`) is local and stays out of shared files, including Full backups. Turning it off leaves the saved motion preference dormant. A missing field keeps the current value. An explicit zero remains a choice. New NR profiles omit these scene settings.
 
-**开发版本。** 全链路预设按预览一次性应用 NR 总开关、SR 或 VSR、补帧、SDR 转 HDR 和输入来源。六个 NR 槽独立保存模型、画质和叠层设置。恢复画质或叠层默认值会保留全链路设置。完整备份沿用 schema 1，保存各项实际选择，启动时不会按预设名称重新应用推荐。
+**Import and export.** Enable **Include game compatibility settings** in the preset manager to apply the three fields above from a Full backup or an explicit `NRPresentGuides` from an older quality file. A direct Slot export and import preserves this override and all saved passes, including inactive ones. Regular Quality + Multi-Pass files use the enabled passes. Assigning NR fields from a Full backup to a custom Slot keeps the Slot's existing scene preferences.
+
+**开发版本。** 全链路预设按预览一次性应用 NR 总开关、SR 或 VSR、补帧、SDR 转 HDR 和输入来源。六个 NR 槽独立保存模型、画质和执行位置。第 1 层使用 `NRHookPoint`（`0` 超分后、`1` 超分前、`2` 呈现）。第 2–4 层分别使用 `NRPass2Stage`、`NRPass3Stage`、`NRPass4Stage`（`0` 跟随上一层、`1` 超分前、`2` 超分后、`3` 呈现）。改变执行位置不影响场景数据的选择。恢复画质或叠层默认值会保留全链路设置。完整备份沿用 schema 1，保存各项实际选择，启动时不会按预设名称重新应用推荐。
 
 | 完整备份中的兼容字段 | 含义 |
 | --- | --- |
 | `NRSceneMotionPolicy` | 整数。设为 `0` 自动选择运动来源。开启估算时，设为 `1` 只使用估算运动，保留可用的游戏深度。 |
 | `NRSceneTAA` | 布尔值，默认关闭。实验性替换游戏 TAA 需要开启「统一 DLSS 超分」，且只作用于已验证的游戏渲染阶段。请关闭「DLAA（估算运动）」。旧备份和 NR 槽缺少此项时保留当前选择。 |
-| `NRPresentGuides` | 整数。`0` 可选、`1` 必需、`2` 从不使用。旧方案或完整备份中明确保存的值仍有效，包括 `0`。 |
+| `NRPresentGuides` | 「场景数据」下的「NR 深度与运动」。`0` 自动（原可选）。`1` 必需，当前帧缺少有效的游戏运动矢量时跳过 NR，仅缺深度时可按支持情况回退。`2` 中性输入（原从不使用），固定使用零运动和深度平面。超分和补帧各自请求所需输入。 |
 
-**恢复自动取源**将 `NRSceneMotionPolicy` 和 `NRPresentGuides` 设为 `0` 并开启光流估算，保留游戏补帧输入协议和已选算法。光流估算开关（`NRTemporalGuideEstimation`）只在本机保存，完整备份也不携带它。关闭后仍保留运动来源偏好，暂不生效。缺键保留当前值，显式零值按保存值应用。新建 NR 方案不携带这些字段。导入完整备份时，只有选择兼容性设置才会应用表中三项设置。
+**恢复自动取源**将 `NRSceneMotionPolicy` 和 `NRPresentGuides` 设为 `0` 并开启光流估算，保留游戏补帧输入协议和已选算法。光流估算开关（`NRTemporalGuideEstimation`）只在本机保存，完整备份也不携带它。关闭后仍保留运动来源偏好，暂不生效。缺键保留当前值，显式零值按保存值应用。新建 NR 方案不携带这些场景设置。
+
+**导入与导出。** 在预设管理器中，勾选「包含游戏兼容性设置」即可应用完整备份中的上述三项设置或旧画质文件中明确保存的 `NRPresentGuides`。直接导出和导入槽位会保留该覆盖值及所有已保存的层，包括未启用层。普通「画质 + 叠层」文件只处理启用层。从完整备份提取 NR 画质到自定义槽时，保留该槽已有的场景设置。
 
 ## 当前游戏的六 Slot
 

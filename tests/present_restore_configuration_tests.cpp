@@ -1027,6 +1027,18 @@ int main(int argc, char** argv) {
                   && !runtime::ReadPresentRestoreRaw("NRTemporalGuideEstimation")
                   && adapter::Capture(presets::Scope::FULL, {}).settings == initial.settings,
               "Undo restores absent values and leaves unrelated settings unchanged.");
+        for (const auto scope : {presets::Scope::QUALITY, presets::Scope::QUALITY_MULTIPASS, presets::Scope::FULL}) {
+          for (const auto value : {0u, 1u, 2u}) {
+            const presets::Document stored{.scope = scope, .settings = {{"NRPresentGuides", value}}};
+            Check(adapter::Apply(stored, false, false, &error) && !runtime::ReadPresentRestoreRaw("NRPresentGuides"),
+                  "Ordinary import keeps the missing NR guide preference without compatibility opt-in.");
+            Check(adapter::Apply(stored, true, true, &error) && Read("NRPresentGuides") == std::to_string(value)
+                      && adapter::Capture(presets::Scope::FULL, {}).settings.at("NRPresentGuides") == value,
+                  "A stored NR guide override survives compatible import and Full capture.");
+            Check(adapter::Undo(&error) && adapter::Capture(presets::Scope::FULL, {}).settings == initial.settings,
+                  "Undo removes the explicit override and restores a missing source preference.");
+          }
+        }
       }
       {
         namespace profile = runtime::profile_ui;

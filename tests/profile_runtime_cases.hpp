@@ -338,6 +338,85 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
         "Restore the source preference independently of NR profiles.");
   seed();
 
+  {
+    namespace adapter = runtime::preset_ui;
+    namespace files = renodx::addons::dlss5::presets;
+    using enum files::Scope;
+    namespace ui = renodx::addons::dlss5::ui;
+    const auto display = [](const char* key, unsigned value) {
+      return adapter::PreviewValue(files::FindRule(key), value);
+    };
+    Check(display("NRPresentGuides", 0) == ui::Tr("Auto") && display("NRPresentGuides", 1) == ui::Tr("Required")
+              && display("NRPresentGuides", 2) == ui::Tr("Neutral input"),
+          "Legacy values use the current NR scene data labels in previews.");
+    const auto previous_preview = adapter::preview;
+    const auto previous_export = adapter::export_document;
+    const bool previous_compatibility = adapter::compatibility;
+    const auto baseline = profile::Snapshot();
+    const auto fg = runtime::ReadFgRouteRaw();
+    const auto sr = runtime::kSetUnifiedDlssSr.Get();
+    const auto motion = runtime::kSetSceneMotionPolicy.Get();
+    for (int index = 3; index < 6; ++index) {
+      const auto value = static_cast<unsigned>(index - 3);
+      auto stored = baseline;
+      stored.update({{"NRHookPoint", value}, {"NRPasses", 1u}, {"NRPass2Stage", 1u}, {"NRPass3Stage", 2u},
+                     {"NRPass4Stage", 3u}, {"NRPass4Intensity", 0.375f}, {"NRPresentGuides", value}});
+      adapter::export_document = files::Document{.scope = QUALITY_MULTIPASS, .settings = stored};
+      const auto shared = adapter::ExportSnapshot(QUALITY_MULTIPASS, {{"name", "Legacy Slot"}});
+      Check(files::Parse(files::Serialize(shared), &adapter::preview, &error)
+                && adapter::preview.settings == stored, "Slot file preserves inactive passes and explicit guides, including zero.");
+      const auto rows = adapter::SlotPreview(index);
+      Check(std::any_of(rows.begin(), rows.end(), [value](const auto& row) {
+              return row.key == "NRPresentGuides" && row.before.is_null() && row.after == value && row.apply;
+            }), "Direct Slot import previews the explicit override relative to the empty target Slot.");
+      Check(adapter::AssignPreviewToSlot(index), "Import a saved profile into a custom Slot.");
+      settle();
+      Check(disk().slots[index].snapshot == stored, "Slot assignment persists the complete saved profile.");
+      select(index);
+      stored.erase("NRPresentGuides");
+      Check(profile::Snapshot() == stored && runtime::ReadPresentRestoreRaw("NRPresentGuides") == std::to_string(value)
+                && runtime::ReadFgRouteRaw() == fg && runtime::kSetUnifiedDlssSr.Get() == sr
+                && runtime::kSetSceneMotionPolicy.Get() == motion,
+            "Selecting a saved Slot restores its execution positions and only the legacy NR input override.");
+      Check(!adapter::Capture(QUALITY_MULTIPASS, {}).settings.contains("NRPresentGuides"),
+            "New quality captures never absorb an active legacy override.");
+    }
+    const auto original_slot = disk().slots[3].snapshot;
+    adapter::preview = {.scope = FULL, .settings = {{"NRPresentGuides", 2u}, {"NRSceneMotionPolicy", 1u},
+                                                  {"NRSceneTAA", true}, {"NRIntensity", 0.5f}}};
+    adapter::compatibility = true;
+    Check(adapter::AssignPreviewToSlot(3), "Assign NR fields from a Full backup.");
+    settle();
+    auto expected = original_slot;
+    expected["NRIntensity"] = 0.5f;
+    Check(disk().slots[3].snapshot == expected, "Full to Slot keeps the existing guide override and excludes other game settings.");
+    adapter::preview = {.scope = QUALITY_MULTIPASS, .settings = {{"NRPasses", 1u}, {"NRPass4Stage", 1u}, {"NRPresentGuides", 1u}}};
+    adapter::compatibility = false;
+    Check(adapter::AssignPreviewToSlot(3, false), "Manager assignment honors the compatibility opt-out.");
+    settle();
+    Check(disk().slots[3].snapshot == expected, "Manager assignment skips inactive layers and compatibility fields.");
+    adapter::compatibility = true;
+    Check(adapter::AssignPreviewToSlot(3, false), "Manager assignment accepts an explicit compatibility opt-in.");
+    settle();
+    expected["NRPresentGuides"] = 1u;
+    Check(disk().slots[3].snapshot == expected, "Only the explicit NR guide compatibility value reaches the Slot.");
+    adapter::preview.settings = {{"NRPass3Stage", 0u}};
+    Check(adapter::AssignPreviewToSlot(3), "A sparse direct profile can explicitly restore follow-previous.");
+    settle();
+    expected["NRPass3Stage"] = 0u;
+    Check(disk().slots[3].snapshot == expected, "Omitted guides and other positions remain intact on sparse import.");
+    adapter::preview.settings = {{"NRPresentGuides", 3u}};
+    Check(!adapter::AssignPreviewToSlot(3) && profile::state.slots[3].snapshot == expected,
+          "An invalid guide override cannot replace a saved Slot.");
+    adapter::preview = previous_preview;
+    adapter::export_document = previous_export;
+    adapter::compatibility = previous_compatibility;
+    auto restore = baseline;
+    restore["NRPresentGuides"] = original_guide_value;
+    Check(profile::ApplySnapshot(restore, &error, !original_guides), "Restore NR settings after Slot file checks.");
+    seed();
+  }
+
   auto legacy_custom = profile::Snapshot();
   legacy_custom.erase("NREditReuse");
   profile::Assign(3, legacy_custom);

@@ -47,6 +47,7 @@ bool Validate(std::string_view key, const Json& value) {
   for (unsigned pass = 2; pass <= 4; ++pass) {
     const auto prefix = "NRPass" + std::to_string(pass);
     if (key == prefix + "LookFollowPass1") return value.is_boolean();
+    if (key == prefix + "Stage") return value.is_number_integer() && value >= 0 && value <= 3;
     if (key == prefix + "ResolutionMode") return value.is_number_integer() && value >= 0 && value <= 2;
     if (key == prefix + "ResolutionScale") return value.is_number() && value >= 0.33f && value <= 1;
   }
@@ -59,7 +60,6 @@ bool Validate(std::string_view key, const Json& value) {
   if (key == "NRHookPoint" || key == "NRPresentGuides") return value >= 0 && value <= 2;
   if (key == "NRPasses") return value >= 1 && value <= 4;
   if (key == "NRStyle" || key == "NRPass2Style") return value >= 0 && value <= 2;
-  if (key == "NRPass2Stage") return value >= 0 && value <= 3;
   if (key == "NRPreset" || key == "NRPass2Preset") return value >= 0 && value <= 3;
   return false;
 }
@@ -348,6 +348,11 @@ int wmain(int argc, wchar_t** argv) {
                         {"NRPass2AutoMask", false}, {"NRPass2Skin", 0.f}};
     for (unsigned pass = 2; pass <= 4; ++pass) {
       const auto prefix = "NRPass" + std::to_string(pass);
+      const auto* stage = presets::FindRule(prefix + "Stage");
+      Check(stage && profiles::ManagedField(*stage) && stage->category == presets::FieldRule::MULTIPASS
+                && stage->pass == pass && stage->minimum == 0 && stage->maximum == 3,
+            "Each extra layer owns its independent execution position");
+      defaults[prefix + "Stage"] = 0u;
       const auto* mode_rule = presets::FindRule(prefix + "ResolutionMode");
       const auto* scale = presets::FindRule(prefix + "ResolutionScale");
       Check(mode_rule != nullptr && mode_rule->category == presets::FieldRule::MULTIPASS && mode_rule->pass == pass
@@ -414,6 +419,8 @@ int wmain(int argc, wchar_t** argv) {
       Check(!candidate.contains("NRPresentGuides"), "Official recipes leave depth and motion untouched");
       for (unsigned pass = 2; pass <= 4; ++pass) {
         const auto prefix = "NRPass" + std::to_string(pass);
+        Check(candidate.at(prefix + "Stage") == (index == 2 && pass == 2 ? 3u : 0u),
+              "Only Max Pass 2 defaults to Present, all other layers follow the previous pass");
         Check(candidate[prefix + "ResolutionMode"] == (index == 2 && pass == 2 ? 2u : 0u)
                   && candidate[prefix + "ResolutionScale"] == 1.f,
               "Only Max Pass2 overrides inherited resolution; inactive passes retain defaults");
@@ -423,10 +430,16 @@ int wmain(int argc, wchar_t** argv) {
     }
     auto updated_defaults = defaults;
     updated_defaults.erase("NRPresentGuides");
-    for (std::size_t index : {1u, 3u}) {
+    for (std::size_t index = 0; index < profiles::SLOT_IDS.size(); ++index) {
       profiles::Slot slot{.populated = true};
       Check(!profiles::Resolve(index, slot, updated_defaults, Validate).contains("NRPresentGuides"),
             "Missing legacy guide key is never synthesized");
+      auto& positions = (index < 3 ? slot.overrides : slot.snapshot);
+      positions = {{"NRHookPoint", index % 3}, {"NRPass2Stage", 1u}, {"NRPass3Stage", 2u}, {"NRPass4Stage", 3u}};
+      const auto resolved_positions = profiles::Resolve(index, slot, updated_defaults, Validate);
+      for (const auto& [key, value] : positions.items()) {
+        Check(resolved_positions.at(key) == value, "Each Slot resolves its own root and independent layer positions");
+      }
       for (auto guides : {0u, 1u, 2u}) {
         slot.snapshot["NRPresentGuides"] = guides;
         Check(profiles::Resolve(index, slot, updated_defaults, Validate).at("NRPresentGuides") == guides,
