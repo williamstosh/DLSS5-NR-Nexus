@@ -1995,8 +1995,15 @@ inline Json Execute(const Json& request, reshade::api::effect_runtime* frame_run
             {"deferred_wait", video.flow_deferred},
             {"before", video.before}, {"after", video.after}, {"accepted", video.accepted}};
         const auto present_sr = sr::video::SnapshotPresentSr();
+        const auto carrier_size = internal::video::ConfirmedCarrierSize(present_sr);
         response["present_sr"] = {
             {"state", video_capture::StateName(present_sr.state)},
+            {"carrier", {{"size_confirmed", carrier_size.Valid()},
+                         {"accepted_ns", present_sr.accepted_ns},
+                         {"window", present_sr.carrier.window},
+                         {"generation", present_sr.carrier.generation},
+                         {"display_epoch", present_sr.carrier.display_epoch},
+                         {"sequence", present_sr.carrier.sequence}}},
             {"input_width", present_sr.input_width}, {"input_height", present_sr.input_height},
             {"output_width", present_sr.output_width}, {"output_height", present_sr.output_height},
             {"quality", present_sr.level}, {"preset", present_sr.preset},

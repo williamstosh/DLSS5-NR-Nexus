@@ -221,6 +221,7 @@ Steam 受保护采集可在 `bridge_deploy.ps1` 增加 `-DevControl -CaptureScri
 
 独立观察已运行的会话时给采集器传 `--source-pid`、`--source-created`（十进制原始 FILETIME）、`--carrier`（EXE 绝对路径）和 `--output`（项目 `tmp/` 下新目录）。按需指定 `--generation`、`--seconds`、`--warmup-frames`、`--dev required`、`--reflex`。此入口不负责启动或退出游戏。
 
+- **Carrier 超分尺寸。** DEV 采集的 `dev_after.present_sr.carrier` 保留受理的源帧序号、窗口、资源代次、显示代次及时间。`size_confirmed` 与菜单共用有效性检查，只有当前可见且对应的输出才可将 `present_sr.input_width/height` 和 `output_width/height` 分轴相除。对照两次 `accepted` 增量，排除退出后仍留存的记录。请求设置另读同次标记的 `dev_after.sr_settings`，旧版或缺失值按未知处理。NR 工作尺寸另读 `stages`。
 - **同窗口核验。** Steam 每次尝试在 `carrier-capture/` 写 `capture.json`、`presentmon.npm1` 及 Reflex 证据，合成源使用 `capture/`。Steam 包装脚本在 runner 返回后，按同一会话、物理链和 QPC 左闭右开区间关联归档的 `NR-Nexus-Bridge.jsonl`，在 `-BridgeRoot` 下写 `bridge-metrics.json` 和 `bridge-analysis.json`。分别看 `metrics`、`capture_verified`、`normal_exit`、`guard_verified`、`deployment` 和 `passed`。即使数据可用且保护恢复成功，非正常退出仍记整轮失败。
 - **上屏。** [bridge_metrics.py](bridge_metrics.py) 按基础帧 B、生成帧 G、重复帧 R、未知 U 分列。`clock_domains.hardware`（H，硬件整刷新）和 `os_only`（O，仅 OS 时间）互斥。纯 H 用硬件时钟，混合时显示 FPS 统一用 OS 时间。`hardware_fps` 仅按同一可见段内、硬件时间和 ID 递增的 H 计算，排除 R。混合时只反映 H 采样覆盖。时钟无效时保留计数，证据不足留空。`cadence` 排除 R，有 U 或覆盖中断不报基础帧 FPS。1% Low 取最慢 1% 间隔均值的倒数，至少需 100 个间隔。`complete_sdk_groups` 只计同一 token 下阶段齐全的连续组。
 - **输入延迟。** `reflex.json` 的 `software_probe` 跟踪 NVIDIA PCL 软件探针。按 Ticket 关联源端从消息队列取出探针、采帧、Marker 8 和硬件整刷新的 B，对已核验 G→B 的组另报首个 G 至 B。源端取消息缺证时对应分段留空。检查 `counts.linked`、拒绝原因和 DXGI 关联，未关联不能按零延迟计。该口径不含物理鼠标和面板响应时间。

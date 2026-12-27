@@ -675,6 +675,8 @@ def status(output, mode):
         result["observations"][action] = {k: reply.get(k) for k in ("ok", "code", "reason")}
         if reply.get("ok") is True:
             result.update({k: reply.get(k) for k in fields})
+            if action == "status" and "settings" in reply:
+                result["sr_settings"] = reply["settings"]
     return result
 
 

@@ -471,15 +471,18 @@ class CaptureTests(unittest.TestCase):
             output = dict(pid=20, created=124)
             client.return_value.status.return_value = dict(ok=True, state=dict(available=True, evaluated=3,
                 output_framerate=dict(observed_multiplier=2.91), nvidia_vfg=dict(generated_presents_accepted=120)))
+            carrier = dict(size_confirmed=True, accepted_ns=5170000, window=44, generation=3, display_epoch=2, sequence=91)
             client.return_value.sr_output_marker.side_effect = [
-                dict(ok=True, video_sr=dict(accepted=4), present_sr=dict(accepted=7),
-                     sr=dict(successes=5), driver=dict(available=True)),
+                dict(ok=True, video_sr=dict(accepted=4), present_sr=dict(accepted=7, carrier=carrier),
+                     sr=dict(successes=5), driver=dict(available=True), settings=dict(NRDLSSSRGlobalRatio=6667)),
                 dict(ok=True, hdr=dict(accepted=12))]
             result = capture.status(output, "required")
             self.assertTrue(result["available"])
             self.assertEqual((result["video_sr"]["accepted"], result["sr"]["successes"],
                               result["hdr"]["accepted"], result["driver"]["available"]), (4, 5, 12, True))
             self.assertEqual(result["present_sr"]["accepted"], 7)
+            self.assertEqual(result["sr_settings"]["NRDLSSSRGlobalRatio"], 6667)
+            self.assertEqual(result["present_sr"]["carrier"], carrier)
             self.assertEqual(result["fg"]["output_framerate"]["observed_multiplier"], 2.91)
             self.assertEqual([(name, args) for name, args, _ in client.return_value.method_calls], [
                 ("status", ()), ("sr_output_marker", ("status",)), ("sr_output_marker", ("hdr_status",))])
@@ -487,6 +490,7 @@ class CaptureTests(unittest.TestCase):
             legacy = capture.status(output, "required")
             self.assertEqual(legacy["video_sr"]["accepted"], 3)
             self.assertIsNone(legacy["present_sr"])
+            self.assertNotIn("sr_settings", legacy)
             client.return_value.status.side_effect = TimeoutError()
             self.assertFalse(capture.status(output, "optional")["available"])
             with self.assertRaises(TimeoutError):
