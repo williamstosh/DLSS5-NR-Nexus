@@ -424,6 +424,96 @@ inline void Run(d3d12_test::Gpu& gpu) {
     stream.standalone_source = frame;
     Check(matches() && !stream.MatchesSceneDepth12(delivery, frame.source_epoch, frame.source_sequence + 1),
           "only the matching source frame can use scene depth");
+    // Exercise the ordinary lease without granting FG ownership. This is
+    // the just-confirmed WARP packet, with a synthetic Present owner.
+    stream.temporal_frontend = 0;
+    stream.standalone_dx12_guide_frontend.reset();
+    stream.standalone_dx12_buffer_generation = 0;
+    stream.standalone_dx12_queue.Reset();
+    stream.ordinary_depth_owner = frontend;
+    stream.application_output = {.swapchain = 70, .device = 71, .generation = frame.buffer_generation};
+    stream.temporal_source_new = true;
+    stream.temporal_source.pair.continuous = true;
+    runtime::OrdinaryPresentOwnerState ordinary;
+    ordinary.attempt = {stream.application_output.swapchain, frame.application_attempt};
+    ordinary.monitor_configuration = configuration;
+    ordinary.output = stream.application_output;
+    ordinary.swapchain = frame.frontend;
+    ordinary.backbuffer = frame.application_color;
+    ordinary.queue = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(gpu.queue.Get()));
+    ordinary.pre_effects_full_color = ordinary.event_access.allowed = true;
+    backend::FrameDx12 source{.color = color.Get(), .source_generation = frame.source_epoch,
+        .source_sequence = frame.source_sequence, .visible_width = 8, .visible_height = 8};
+    const auto resolve = [&] { return runtime::ResolveOrdinaryDepth12(stream, ordinary, gpu.queue.Get(), source); };
+    Check(resolve() == snapshot && !matches(), "ordinary proof cannot impersonate a live FG frontend");
+    ++ordinary.attempt.serial;
+    Check(!resolve(), "ordinary depth cannot outlive its Present attempt");
+    --ordinary.attempt.serial;
+    ++ordinary.monitor_configuration;
+    Check(!resolve(), "a configuration change invalidates the sampled depth");
+    --ordinary.monitor_configuration;
+    ++source.source_sequence;
+    Check(!resolve(), "a later application frame cannot borrow depth");
+    --source.source_sequence;
+    source.visible_x = 1;
+    Check(!resolve(), "a cropped read requires its own depth mapping");
+    source.visible_x = 0;
+    ordinary.effects_may_have_written = true;
+    Check(!resolve(), "effects may replace the displayed color");
+    ordinary.effects_may_have_written = false;
+    source.native_depth = sdk_depth.Get();
+    Check(!resolve(), "a supplied native depth takes priority");
+    source.native_depth = nullptr;
+    stream.temporal_source.pair.continuous = false;
+    Check(!resolve(), "a discontinuous frame has no ordinary depth");
+    stream.temporal_source.pair.continuous = true;
+    Check(resolve() == snapshot, "restored ordinary owner and extent");
+
+    // The mocked companion above reads but does not normalize. It must
+    // never authorize binding the private R32 input in the user's NR block.
+    auto ordinary_delivery = delivery;
+    ordinary_delivery.discovered_depth = false;
+    ordinary_delivery.native_depth_source = reinterpret_cast<uintptr_t>(snapshot);
+    ordinary_delivery.guides.width = ordinary_delivery.guides.height = 8;
+    const auto rejected_depth = [&](client::Delivery rejected) {
+      auto* const guard = rejected.fence.Get();
+      auto* const motion = rejected.guides.motion;
+      const auto motion_ready = rejected.guides.motion_ready;
+      stream.PublishOrdinaryDepth12(rejected);
+      return !rejected.guides.depth_ready && !rejected.discovered_depth && rejected.native_depth
+          && !rejected.native_depth_convention_known && rejected.depth_binding == client::DepthBindingDx12::UNAVAILABLE
+          && runtime::StandaloneDepthSource(rejected) == discovery_gate::Source::NONE
+          && rejected.fence.Get() == guard && rejected.value == delivery.value
+          && rejected.guides.motion == motion && rejected.guides.motion_ready == motion_ready;
+    };
+    Check(rejected_depth(ordinary_delivery), "raw depth cannot become a published game guide");
+    auto normalized = gpu.Texture(8, 8, DXGI_FORMAT_R16_FLOAT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ordinary_delivery.guides.depth = normalized.Get();
+    ordinary_delivery.guides.result = backend::Result::WARMING;
+    Check(rejected_depth(ordinary_delivery), "a warming output cannot confirm ordinary consumption");
+    ordinary_delivery.guides.result = backend::Result::READY;
+    auto revoked = ordinary_delivery;
+    revoked.native_depth_source = displayed;
+    revoked.guides.motion = color.Get();
+    revoked.guides.motion_ready = true;
+    Check(rejected_depth(revoked), "failed input attribution retains motion and the GPU receipt");
+    stream.PublishOrdinaryDepth12(ordinary_delivery);
+    Check(ordinary_delivery.discovered_depth && !stream.ordinary_depth_delivered
+          && stream.MatchesSceneDepth12(ordinary_delivery, frame.source_epoch, frame.source_sequence,
+                                        gpu.queue.Get(), ordinary.attempt.serial)
+          && !stream.MatchesSceneDepth12(ordinary_delivery, frame.source_epoch, frame.source_sequence,
+                                         gpu.queue.Get(), ordinary.attempt.serial + 1),
+          "only the current ordinary consumer accepts the simulated normalized result");
+    runtime::PresentNrColorWrite written;
+    written.scene_motion = discovery_gate::Source::AMD;
+    written.scene_depth = discovery_gate::Source::DISCOVERED;
+    written.motion_source = backend::MotionSourceDx12::AMD_ESTIMATED;
+    stream.ConfirmOrdinaryNrDepth12(written);
+    Check(!stream.ordinary_depth_delivered, "a reused edit cannot extend depth discovery");
+    written.pass_count = 1;
+    stream.ConfirmOrdinaryNrDepth12(written);
+    Check(stream.ordinary_depth_delivered, "the matching submitted NR write extends depth discovery");
+    std::cout << "PASS ordinary DX12 scene depth binding contract and rejection cases\n";
   }
   const auto verify = [&](float game_value) {
     gpu.Transition(depth.Get(), state, D3D12_RESOURCE_STATE_COPY_SOURCE);

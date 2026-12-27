@@ -902,8 +902,12 @@ struct GuideSubmission {
     }
   }
 
+  bool HasSceneDepthReaders() const noexcept {
+    return std::ranges::any_of(slots, [](const auto& slot) { return slot && slot->scene_depth_input; });
+  }
+
   void ReleaseCompletedSceneDepth() noexcept {
-    if (!fence || std::ranges::none_of(slots, [](const auto& slot) { return slot && slot->scene_depth_input; })) return;
+    if (!fence || !HasSceneDepthReaders()) return;
     const auto completed = fence->GetCompletedValue();
     if (completed == UINT64_MAX) return;
     for (const auto& slot : slots) {

@@ -1,0 +1,478 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <d3dcompiler.h>
+
+// Included by the ordinary Present fixture after the model and host adapters.
+namespace ordinary_depth_dx12_cases {
+
+namespace fixture = nr_edit_reuse_present_cases;
+namespace addon = renodx::addons::dlss5;
+namespace backend = addon::temporal_backend;
+namespace camera = backend::standalone_camera_source;
+namespace scene = addon::scene_feed;
+using Microsoft::WRL::ComPtr;
+using d3d12_test::Check;
+
+struct Immediate final : nr::test::vk::CommandListApiStubs {
+  fixture::Swapchain& owner;
+  ID3D12GraphicsCommandList* list;
+
+  Immediate(fixture::Swapchain& output, ID3D12GraphicsCommandList* commands) : owner(output), list(commands) {}
+  uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(list); }
+  reshade::api::device* get_device() override { return &owner.device; }
+};
+
+// A physical game list distinct from the ReShade immediate list. Only the
+// ReShade metadata callbacks are represented by direct observer calls. Clear,
+// draw, transitions, Close, Execute and the reader use their native hooks.
+struct Geometry {
+  ComPtr<ID3D12CommandAllocator> allocator;
+  ComPtr<ID3D12GraphicsCommandList> list;
+  ComPtr<ID3D12Resource> depth;
+  ComPtr<ID3D12DescriptorHeap> dsv_heap, rtv_heap;
+  ComPtr<ID3D12RootSignature> signature;
+  ComPtr<ID3D12PipelineState> pipeline;
+  bool first = true;
+  UINT size;
+
+  Geometry(Gpu& gpu, UINT extent) : size(extent) {
+    auto* device = gpu.device.Get();
+    const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        .Width = size, .Height = size, .DepthOrArraySize = 1, .MipLevels = 1,
+        .Format = DXGI_FORMAT_R32_TYPELESS, .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+    const D3D12_DESCRIPTOR_HEAP_DESC dsv{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV, .NumDescriptors = 1};
+    const D3D12_DESCRIPTOR_HEAP_DESC rtv{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1};
+    Check(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+              D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&depth)))
+          && SUCCEEDED(device->CreateDescriptorHeap(&dsv, IID_PPV_ARGS(&dsv_heap)))
+          && SUCCEEDED(device->CreateDescriptorHeap(&rtv, IID_PPV_ARGS(&rtv_heap))), "ordinary DSV and RTV heaps");
+    const D3D12_DEPTH_STENCIL_VIEW_DESC view{.Format = DXGI_FORMAT_D32_FLOAT, .ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D};
+    device->CreateDepthStencilView(depth.Get(), &view, dsv_heap->GetCPUDescriptorHandleForHeapStart());
+
+    constexpr char source[] = R"(
+      cbuffer Draw : register(b0) { uint phase; };
+      float4 VS(uint vertex : SV_VertexID) : SV_Position {
+        return float4(vertex == 1 ? 3.0 : -1.0, vertex == 2 ? 3.0 : -1.0, 0, 1);
+      }
+      float4 PS(float4 p : SV_Position, out float z : SV_Depth) : SV_Target {
+        z = phase == 2 ? .375 : (((uint(p.x) + uint(p.y) + phase) & 1) ? .5 : .25);
+        return float4(.25, .375, .5, .625);
+      }
+    )";
+    ComPtr<ID3DBlob> vs, ps, serialized;
+    const D3D12_ROOT_PARAMETER parameter{.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        .Constants = {0, 0, 1}, .ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL};
+    const D3D12_ROOT_SIGNATURE_DESC layout{.NumParameters = 1, .pParameters = &parameter};
+    Check(SUCCEEDED(D3DCompile(source, sizeof(source) - 1, nullptr, nullptr, nullptr, "VS", "vs_5_0", 0, 0, &vs, nullptr))
+          && SUCCEEDED(D3DCompile(source, sizeof(source) - 1, nullptr, nullptr, nullptr, "PS", "ps_5_0", 0, 0, &ps, nullptr))
+          && SUCCEEDED(D3D12SerializeRootSignature(&layout, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr))
+          && SUCCEEDED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+                IID_PPV_ARGS(&signature))), "ordinary geometry shaders");
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
+    pso.pRootSignature = signature.Get();
+    pso.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+    pso.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+    pso.SampleMask = UINT_MAX;
+    pso.BlendState.RenderTarget[0] = {FALSE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
+        D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD, D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL};
+    pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pso.RasterizerState.DepthClipEnable = TRUE;
+    pso.DepthStencilState.DepthEnable = TRUE;
+    pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+    pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pso.NumRenderTargets = 1;
+    pso.RTVFormats[0] = fixture::FORMAT;
+    pso.DSVFormat = view.Format;
+    pso.SampleDesc.Count = 1;
+    Check(SUCCEEDED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pipeline)))
+          && SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))
+          && SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)))
+          && SUCCEEDED(list->Close()), "ordinary geometry command list");
+  }
+
+  void Submit(Gpu& gpu, ID3D12Resource* color, UINT phase) {
+    const auto id = reinterpret_cast<uintptr_t>(list.Get());
+    const auto resource = reinterpret_cast<uintptr_t>(depth.Get());
+    const auto dsv = dsv_heap->GetCPUDescriptorHandleForHeapStart();
+    const auto rtv = rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    gpu.device->CreateRenderTargetView(color, nullptr, rtv);
+    const D3D12_VIEWPORT viewport{0.f, 0.f, static_cast<float>(size), static_cast<float>(size), 0.f, 1.f};
+    const D3D12_RECT scissor{0, 0, static_cast<LONG>(size), static_cast<LONG>(size)};
+    const auto resting = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    auto& observer = camera::observer;
+    const bool active = observer.Enabled();
+    if (active) {
+      const auto source = camera::internal::NativeQueueIdentity(gpu.queue.Get());
+      observer.AddList(id, id, source.device, camera::internal::ListKind::D12_DIRECT);
+    }
+    Check(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), pipeline.Get())), "ordinary game list reset");
+    if (active) observer.ResetList(id);
+    list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    Check(native::PresentSourceUnpredicated(list.Get()), "native list is unpredicated");
+    if (!first) native::Transition(list.Get(), depth.Get(), resting, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    first = false;
+    native::Transition(list.Get(), color, fixture::PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    list->SetGraphicsRootSignature(signature.Get());
+    list->SetGraphicsRoot32BitConstant(0, phase, 0);
+    list->RSSetViewports(1, &viewport);
+    list->RSSetScissorRects(1, &scissor);
+    list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    if (active) observer.DepthClearView(id, resource, dsv.ptr);
+    list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.f, 0, 0, nullptr);
+    if (active) {
+      observer.DepthPipeline(id, true);
+      observer.DepthScissor(id, size, size);
+      observer.DepthTargets(id, resource, dsv.ptr, reinterpret_cast<uintptr_t>(color), size, size);
+      observer.BindViewport(id, {.width = viewport.Width, .height = viewport.Height});
+      observer.BindDepth(id, dsv.ptr, resource, camera::internal::HoldDepth(resource));
+      observer.DrawGeometry(id);
+    }
+    list->DrawInstanced(3, 1, 0, 0);
+    native::Transition(list.Get(), depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, resting);
+    native::Transition(list.Get(), color, D3D12_RESOURCE_STATE_RENDER_TARGET, fixture::PRESENT);
+    if (active) observer.CloseList(id);
+    Check(SUCCEEDED(list->Close()), "ordinary game producer close");
+    ID3D12CommandList* batch[]{list.Get()};
+    gpu.queue->ExecuteCommandLists(1, batch);
+  }
+};
+
+// The companion and the NR model are the only substituted processing stages.
+// The independent companion WARP case covers R32 -> R16 normalization. Here
+// the companion must actually read the current snapshot on the submitted GPU
+// list; matching R16 guide images are deterministic fixture data.
+struct Companion {
+  ID3D12Resource* motion = nullptr;
+  ID3D12Resource* plane = nullptr;
+  ID3D12Resource* normalized = nullptr;
+  d3d12_test::TextureTransfer* readback = nullptr;
+  backend::FrameDx12 input{};
+  UINT observed = 0;
+  bool warming = false;
+
+  backend::Result Record(const backend::FrameDx12& frame, backend::OutputDx12& output) noexcept {
+    if (frame.native_depth) {
+      ++observed;
+      input = frame;
+      const auto desc = frame.native_depth->GetDesc();
+      if (!frame.commands || desc.Format != DXGI_FORMAT_R32_TYPELESS
+          || desc.Width != frame.visible_width || desc.Height != frame.visible_height) return backend::Result::INVALID_INPUT;
+      const D3D12_TEXTURE_COPY_LOCATION from{.pResource = frame.native_depth, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+      const D3D12_TEXTURE_COPY_LOCATION to{.pResource = readback->readback.Get(),
+          .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = readback->footprint};
+      native::Transition(frame.commands, frame.native_depth, NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      frame.commands->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+      native::Transition(frame.commands, frame.native_depth, D3D12_RESOURCE_STATE_COPY_SOURCE, NATIVE_INPUT_STATE);
+    }
+    const bool pending = frame.native_depth && warming;
+    output = {.result = pending ? backend::Result::WARMING : backend::Result::READY,
+              .motion = pending ? nullptr : motion, .depth = frame.native_depth ? normalized : plane,
+              .source_generation = frame.source_generation, .source_sequence = frame.source_sequence,
+              .width = frame.visible_width, .height = frame.visible_height, .motion_ready = !pending, .depth_ready = true};
+    return output.result;
+  }
+};
+
+inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& back, const auto& finish,
+                const auto& submit, const auto& swap, const auto& event, const auto& read_back, const auto& upload) {
+  Check(native::NeedsPresentNrGroup() && !native::EffectiveIndependentFgEnabled()
+            && native::queue_tracking_active.load() && scene::Enabled() && native::TemporalGuideEstimationEnabled(),
+        "ordinary NR demand, queue tracking and scene discovery");
+  Immediate immediate(output, gpu.list.Get());
+  Geometry geometry(gpu, size);
+  auto motion = gpu.Texture(size, size, DXGI_FORMAT_R16G16_FLOAT, NATIVE_INPUT_STATE);
+  auto plane = gpu.Texture(size, size, DXGI_FORMAT_R16_FLOAT, NATIVE_INPUT_STATE);
+  const std::array normalized{
+      gpu.Texture(size, size, DXGI_FORMAT_R16_FLOAT, NATIVE_INPUT_STATE),
+      gpu.Texture(size, size, DXGI_FORMAT_R16_FLOAT, NATIVE_INPUT_STATE)};
+  auto raw_shape = gpu.Texture(size, size, DXGI_FORMAT_R32_TYPELESS);
+  auto readback = gpu.CreateTextureTransfer(raw_shape.Get());
+  upload(motion.Get(), std::vector<uint32_t>(size * size, 0), NATIVE_INPUT_STATE);
+  upload(plane.Get(), std::vector<uint16_t>(size * size, 0x3800), NATIVE_INPUT_STATE);
+  for (UINT phase = 0; phase < normalized.size(); ++phase) {
+    std::vector<uint16_t> pixels(size * size);
+    for (UINT i = 0; i < pixels.size(); ++i) pixels[i] = (i / size + i % size + phase) & 1 ? 0x3800 : 0x3400;
+    upload(normalized[phase].Get(), pixels, NATIVE_INPUT_STATE);
+  }
+  submit();
+
+  static Companion probe;
+  probe = {.motion = motion.Get(), .plane = plane.Get(), .readback = &readback};
+  auto companion = std::make_shared<backend::client::Module>();
+  companion->create = +[](const backend::CreateDx12*, void** handle) noexcept {
+    *handle = &probe;
+    return backend::Result::READY;
+  };
+  companion->record_shared_guides = +[](void*, const backend::FrameDx12* frame, backend::AmdFlowRefinement,
+      backend::OutputDx12* guides, backend::MotionSourceDx12* origin, backend::AmdFlowReceiptDx12*,
+      backend::StandaloneDepthPrefixDx12*, backend::DepthPolicy) noexcept {
+    *origin = backend::MotionSourceDx12::AMD_ESTIMATED;
+    return probe.Record(*frame, *guides);
+  };
+  companion->record = +[](void*, const backend::FrameDx12*, backend::OutputDx12*) noexcept {
+    return backend::Result::UNSUPPORTED;
+  };
+  companion->commit = +[](void*, const backend::SubmittedDx12*) noexcept {};
+  companion->destroy = +[](void*) noexcept {};
+  std::shared_ptr<backend::client::Module> previous;
+  {
+    const std::unique_lock lock(backend::client::modules.mutex);
+    previous = std::exchange(backend::client::modules.current, companion);
+  }
+  const auto key = reinterpret_cast<uintptr_t>(&output);
+  ID3D12Resource* bound_depth = nullptr;
+  ID3D12Resource* bound_motion = nullptr;
+  const auto cleanup = [&] {
+    model_parameter_observer = {};
+    addon::sr::enabled = false;
+    scene::SetEnabled(true);
+    output.queue.immediate = nullptr;
+    {
+      const std::unique_lock lock(backend::client::modules.mutex);
+      backend::client::modules.current = previous;
+    }
+    camera::observer.RemoveList(reinterpret_cast<uintptr_t>(geometry.list.Get()));
+    bool released = false;
+    {
+      addon::RuntimeLock lock(native::runtime_mutex);
+      native::RetirePresentStream(&output);
+      released = native::ReleasePresentPath();
+    }
+    addon::output_framerate::DestroyPresentOutput(key);
+    native::DrainRetiredResources(true);
+    native::UnhookMixedPresentCopyHooks();
+    native::UnhookCommandListStateHooks();
+    native::UnhookQueueCompletionHooks();
+    probe = {};
+    return released;
+  };
+  struct Session {
+    const decltype(cleanup)& release;
+    bool active = true;
+    ~Session() {
+      if (!active) return;
+      try {
+        if (!release()) std::cerr << "ordinary DX12 release incomplete after failure\n";
+      } catch (...) {
+        std::cerr << "ordinary DX12 teardown threw after failure\n";
+      }
+    }
+  } session{cleanup};
+
+  output.queue.immediate = &immediate;
+  Check(native::InstallCommandListStateHooks(geometry.list.Get())
+            && native::InstallMixedPresentCopyHooks(geometry.list.Get())
+            && native::InstallPresentSourceHooks(geometry.list.Get())
+            && native::RendererWritesCovered(geometry.list.Get()), "ordinary geometry hooks");
+  addon::output_framerate::RegisterPresentOutput(key,
+      reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(gpu.device.Get())),
+      reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output.swapchain.Get())),
+      output.BackbufferIdentities());
+  model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* block) {
+    bound_depth = native::GetD3D12Resource(block, "DLSSNR.Depth");
+    bound_motion = native::GetD3D12Resource(block, "DLSSNR.MVec");
+  };
+  unsigned frame = 0, nr_writes = 0, receipts = 0;
+  enum class Mode { WARM, READY, FLAT, OFF, SR, UNTRACKED };
+  const auto present = [&](Mode mode) {
+    const bool sr = mode == Mode::SR;
+    const auto phase = mode == Mode::FLAT ? 2u : frame & 1u;
+    ++frame;
+    auto* color = back();
+    bound_motion = bound_depth = nullptr;
+    probe.normalized = normalized[phase & 1].Get();
+    probe.warming = mode == Mode::WARM;
+    probe.input = {};
+    probe.observed = 0;
+    const auto prior_calls = model_calls;
+    const auto observed_queue = camera::SourceIdentity(&output.queue);
+    const auto last = native::present_streams.find(&output);
+    const auto token = last != native::present_streams.end() ? last->second.standalone_camera_token : 0;
+    geometry.Submit(gpu, color, phase);
+    ComPtr<ID3D12GraphicsCommandList> untracked;
+    if (mode == Mode::UNTRACKED) {
+      // A second, unknown application recording must still revoke this D.
+      // Only the private NR lists are exempt from camera observation.
+      Check(camera::observer.DepthArmed() && SUCCEEDED(gpu.device->CreateCommandList(
+                0, D3D12_COMMAND_LIST_TYPE_DIRECT, geometry.allocator.Get(), nullptr, IID_PPV_ARGS(&untracked)))
+                && SUCCEEDED(untracked->Close())
+                && !camera::observer.HasList(reinterpret_cast<uintptr_t>(untracked.Get()))
+                && !backend::IsCameraNeutralCommandsDx12(untracked.Get()), "untracked application recording");
+      ID3D12CommandList* extra[]{untracked.Get()};
+      gpu.queue->ExecuteCommandLists(1, extra);
+    }
+    finish();
+    const auto recorded_views = camera::observer.ObservedViews(observed_queue, token);
+    const bool matching_view = recorded_views.size() == 1 && recorded_views.front().depth_owner.get() == geometry.depth.Get();
+    const bool registered = camera::observer.HasList(reinterpret_cast<uintptr_t>(geometry.list.Get()));
+    if (sr) {
+      // WARP cannot authorize DLAA/NGX. Exercise the actual ordinary SR-only
+      // selection and the exact reader offered to that stage, then stop there.
+      const auto attempt = native::BeginOrdinaryPresentAttempt(&output.queue, &output);
+      Check(static_cast<bool>(attempt), "ordinary SR attempt before effects");
+      native::ObserveTemporalApplication(&output.queue, &output);
+    } else {
+      event();
+    }
+    const auto& stream = native::present_streams.at(&output);
+    const auto& proof = stream.standalone_depth12;
+    const auto& delivery = stream.temporal_nr_guides;
+    const auto& source = stream.standalone_source;
+    const bool used = stream.ordinary_depth_delivered;
+    const auto diag = camera::observer.Diagnostics(observed_queue);
+    const auto seq = stream.temporal_source.pair.current.source.sequence;
+    const auto& selected = stream.standalone_camera_frames[seq % stream.standalone_camera_frames.size()];
+    std::array<uintptr_t, 2 * DXGI_MAX_SWAP_CHAIN_BUFFERS> inventory;
+    const auto count = addon::output_framerate::CopyPresentBufferIdentities(
+        stream.application_output, stream.standalone_source.application_color, inventory);
+    std::cout << "ordinary_scene_depth frame=" << frame << " mode=" << static_cast<int>(mode)
+              << " sequence=" << stream.application_sequence << " continuous=" << stream.temporal_source.pair.continuous
+              << " owner=" << !!stream.ordinary_depth_owner << " armed=" << !!stream.standalone_depth_request
+              << " watched=" << !!token << " registered=" << registered << " views=" << recorded_views.size()
+              << " same_d=" << matching_view << " seal=" << static_cast<unsigned>(diag.status)
+              << " surfaces=" << diag.summary_surfaces << " matched=" << diag.matching_views << " draws=" << diag.draw_states
+              << " selected=" << (selected && selected->frame.sequence == seq)
+              << " complete=" << source.complete_scene << " inventory=" << count << " hooks=" << stream.standalone_depth_hooks
+              << " confirmed=" << !!proof.read << " sampled=" << probe.observed
+              << " attributed=" << delivery.discovered_depth << " delivered=" << used
+              << " nr=" << model_calls - prior_calls << " pause=" << static_cast<int>(stream.ordinary_depth_pause)
+              << std::endl;
+    Check(!stream.temporal_fg_owner && !stream.temporal_provider_consumer && !stream.real_guides,
+          "ordinary Present has no SDK or FG owner");
+    bool sr_offer = false;
+    if (sr) {
+      Check(!native::NeedsPresentNrGroup() && native::EffectiveNativeDlaaEnabled()
+                && stream.present_sr == native::PresentSrChoice::DLAA && model_calls == prior_calls
+                && !stream.dlaa.written && !used, "ordinary SR selection does not invent an NGX receipt");
+      if (proof.read) {
+        const auto& owner = native::ordinary_present_attempts.at(&output);
+        backend::FrameDx12 offered{.color = color, .source_generation = source.source_epoch,
+            .source_sequence = source.source_sequence, .visible_width = size, .visible_height = size};
+        sr_offer = native::ResolveOrdinaryDepth12(stream, owner, gpu.queue.Get(), offered) == proof.read.packet->depth.Get();
+        Check(sr_offer && proof.read.packet->depth.Get() != geometry.depth.Get(), "SR-only ordinary receiver sees current private D");
+        offered.native_depth = geometry.depth.Get();
+        Check(!native::ResolveOrdinaryDepth12(stream, owner, gpu.queue.Get(), offered), "existing native depth wins");
+      }
+    }
+    if (mode == Mode::UNTRACKED) {
+      const auto observed = camera::observer.Diagnostics(camera::SourceIdentity(&output.queue));
+      Check(observed.status == camera::CaptureStatus::INCOMPLETE && !stream.standalone_depth_request,
+            "unknown application submission revokes both the current proof and the next watch");
+    }
+    if (mode == Mode::OFF || mode == Mode::FLAT || mode == Mode::UNTRACKED) {
+      Check(!proof.read && !probe.observed && !used && bound_depth != normalized[0].Get()
+                && bound_depth != normalized[1].Get(), "a rejected application frame cannot reuse the previous scene D");
+      if (mode == Mode::OFF) {
+        Check(!stream.ordinary_depth_owner && !stream.standalone_camera_token && !stream.standalone_depth_request
+                  && !camera::observer.DepthArmed(), "disabled discovery retires the ordinary observer");
+      }
+    }
+    if (probe.observed) {
+      ++receipts;
+      Check(probe.observed == 1 && proof.read && source.complete_scene && probe.input.color == color
+                && probe.input.native_depth == proof.read.packet->depth.Get() && probe.input.native_depth != geometry.depth.Get()
+                && probe.input.native_depth_inverted && !probe.input.native_motion
+                && probe.input.source_sequence == stream.application_sequence
+                && probe.input.source_sequence == source.source_sequence && probe.input.source_generation == source.source_epoch
+                && delivery.HasGuides(source.source_epoch, source.source_sequence) && delivery.native_depth
+                && delivery.fence->GetCompletedValue() >= delivery.value, "same-frame independent guide read completes");
+      const auto pixels = gpu.ReadTexture(readback);
+      Check(pixels.size() == size * size * sizeof(float), "ordinary companion read covers all depth pixels");
+      for (UINT i = 0; i < size * size; ++i) {
+        float z;
+        std::memcpy(&z, pixels.data() + i * sizeof(z), sizeof(z));
+        Check(z == (((i / size + i % size + phase) & 1) ? .5f : .25f), "current alternating D was actually sampled");
+      }
+      if (mode == Mode::WARM) {
+        Check(delivery.guides.result == backend::Result::WARMING && !delivery.guides.depth_ready
+                  && !delivery.discovered_depth && delivery.depth_binding == backend::client::DepthBindingDx12::UNAVAILABLE
+                  && !used && bound_depth != probe.normalized && bound_depth != geometry.depth.Get()
+                  && bound_depth != probe.input.native_depth, "WARMING cannot leak a raw game depth binding");
+      }
+    }
+    if (used) {
+      Check(mode == Mode::READY && probe.observed && delivery.discovered_depth
+                && delivery.guides.result == backend::Result::READY && delivery.guides.depth == probe.normalized
+                && model_calls == prior_calls + 1 && bound_depth == probe.normalized && bound_motion == motion.Get(),
+            "NR model receives exactly this normalized D and the companion M");
+      // Read before DXGI rotates. This extra private command list cannot
+      // participate in the next application's camera evidence.
+      const native::InjectedCommandScope injected;
+      const auto pixels = read_back();
+      if (!pixels.empty()) {
+        const auto& sample = pixels.at(pixels.size() / 2);
+        std::cout << "ordinary_scene_depth RGBA16F=" << std::hex << sample[0] << ',' << sample[1]
+                  << ',' << sample[2] << ',' << sample[3] << std::dec << '\n';
+      }
+      Check(pixels.size() == size * size && std::ranges::all_of(pixels, [](const auto& pixel) {
+        return pixel[3] == fixture::GAME_PIXEL[3] && (pixel[0] != fixture::GAME_PIXEL[0]
+            || pixel[1] != fixture::GAME_PIXEL[1] || pixel[2] != fixture::GAME_PIXEL[2]);
+      }), "guided NR writes RGB and preserves alpha on the current DXGI buffer");
+      Check(SUCCEEDED(gpu.list->Close()), "private readback returns to closed state");
+      ++nr_writes;
+    }
+    native::OnFinishPresent(&output.queue, &output);
+    swap();
+    return sr ? sr_offer : mode == Mode::WARM ? probe.observed != 0 : used;
+  };
+
+  const auto reach = [&](Mode mode, const char* reason) {
+    for (unsigned i = 0; i < 72; ++i) {
+      if (present(mode)) return;
+    }
+    Check(false, reason);
+  };
+  reach(Mode::WARM, "ordinary NR must offer a current private D during WARMING");
+  reach(Mode::READY, "ordinary NR must consume scene depth after warmup");
+  Check(present(Mode::READY), "the next backbuffer must receive a distinct current receipt");
+  present(Mode::UNTRACKED);
+  reach(Mode::READY, "ordinary protection recovers after an unknown submission");
+  present(Mode::FLAT);
+  reach(Mode::READY, "valid depth recovers after a flat source");
+  const auto retired = native::present_streams.at(&output).ordinary_depth_owner;
+  scene::SetEnabled(false);
+  present(Mode::OFF);
+  Check(retired && !retired->current.load(), "the old generation cannot authorize a reader after disable");
+  scene::SetEnabled(true);
+  reach(Mode::READY, "reactivated discovery must reacquire D from new producer submissions");
+  Check(retired != native::present_streams.at(&output).ordinary_depth_owner, "restart uses a different live owner");
+
+  const auto before_warming = receipts;
+  for (unsigned i = 0; i < 12 && !native::present_streams.at(&output).ordinary_depth_pause; ++i) {
+    present(Mode::WARM);
+  }
+  const auto& paused = native::present_streams.at(&output);
+  Check(receipts > before_warming && paused.ordinary_depth_pause && !paused.ordinary_depth_owner
+            && !paused.standalone_camera_token && !camera::observer.DepthArmed(),
+        "unconsumed WARMING snapshots do not extend the watch");
+  const auto remaining = paused.ordinary_depth_pause;
+  present(Mode::WARM);
+  Check(!probe.observed && native::present_streams.at(&output).ordinary_depth_pause + 1 == remaining,
+        "the ordinary retry interval has no private D submissions");
+  reach(Mode::READY, "ordinary D recovers after a bounded observation pause");
+
+  native::enabled = false;
+  addon::sr::enabled = true;
+  reach(Mode::SR, "SR-only selection must resolve the genuine current reader");
+  const auto last_owner = native::present_streams.at(&output).ordinary_depth_owner;
+  {
+    addon::RuntimeLock lock(native::runtime_mutex);
+    native::RetirePresentStream(&output, true);
+  }
+  Check(last_owner && !last_owner->current.load() && !native::present_streams.at(&output).ordinary_depth_owner
+            && !camera::observer.DepthArmed() && !native::standalone_camera_queue_order.load(),
+        "retaining the stream for source observation revokes the ordinary depth lease");
+  session.active = false;
+  Check(cleanup(), "ordinary depth private work retires");
+  Check(!camera::observer.DepthArmed() && !native::standalone_camera_queue_order.load()
+            && SUCCEEDED(gpu.device->GetDeviceRemovedReason()), "ordinary owner and device remain clean");
+  std::cout << "ordinary_scene_depth totals frames=" << frame << " confirmed_reads=" << receipts
+            << " verified_nr_writes=" << nr_writes << " sr=offered_only" << std::endl;
+}
+
+}  // namespace ordinary_depth_dx12_cases

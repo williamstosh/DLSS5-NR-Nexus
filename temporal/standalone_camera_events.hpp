@@ -674,12 +674,13 @@ inline std::optional<DepthSource> CloseDepth(ID3D12GraphicsCommandList* list) no
 
 // Call on the native queue only after the ordered forward actually submits
 // every list and before another submit can overtake this publication.
-inline void NativeSubmit(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) noexcept {
+inline void NativeSubmit(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists,
+                         bool system_present = false) noexcept {
   if (queue == nullptr || count == 0 || lists == nullptr) return;
   internal::Observe([&] {
     const auto source = internal::NativeQueueIdentity(queue);
     if (source.device == 0) return;
-    observer.NativeSubmit(source, queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT, {lists, count});
+    observer.NativeSubmit(source, queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT, {lists, count}, system_present);
   });
 }
 

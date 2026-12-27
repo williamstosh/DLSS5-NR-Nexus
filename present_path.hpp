@@ -876,6 +876,53 @@ struct PresentStream {
   std::shared_ptr<scene_feed::dx12::DepthRequest> standalone_depth_request;
   scene_feed::dx12::FrameDepth standalone_depth12;
   bool standalone_depth_hooks = false;
+  // The ordinary output owns neither an FG frontend nor an SDK SR capture.
+  std::shared_ptr<native_guide_queue::GuideFrontend> ordinary_depth_owner;
+  uint8_t ordinary_depth_misses = 0, ordinary_depth_pause = 0;
+  bool ordinary_depth_read_pending = false;
+  bool ordinary_depth_delivered = false;
+  bool dlaa_used_ordinary_depth = false;
+
+  void PublishOrdinaryDepth12(temporal_backend::client::Delivery& delivery) const {
+    if (ordinary_depth_owner && AttributeSceneDepth12(delivery)) return;
+    // The input and its fence still belong to the submission. An unusable
+    // normalized image is neither an SDK guide nor a synthesized plane.
+    delivery.guides.depth_ready = false;
+    delivery.discovered_depth = false;
+    delivery.native_depth_convention_known = false;
+    delivery.depth_binding = temporal_backend::client::DepthBindingDx12::UNAVAILABLE;
+  }
+
+  void ConfirmOrdinaryNrDepth12(const PresentNrColorWrite& written) {
+    if (written.pass_count && written.motion_source && written.scene_motion != scene_feed::Source::NONE
+        && written.scene_depth == scene_feed::Source::DISCOVERED) ordinary_depth_delivered = true;
+  }
+
+  void RetireOrdinaryDepth12() {
+    if (!ordinary_depth_owner) return;
+    ordinary_depth_owner->current.store(false, std::memory_order_release);
+    ordinary_depth_owner.reset();
+    ordinary_depth_misses = 0;
+    ordinary_depth_delivered = false;
+    standalone_depth_hooks = false;
+    standalone_depth_request.reset();
+    standalone_depth12 = {};
+    ForgetStandaloneCameraSource(standalone_camera_source);
+    standalone_camera_source = {};
+    standalone_camera_token = 0;
+    standalone_camera_frames = {};
+    standalone_camera.reset();
+  }
+
+  static bool NormalizedOrdinaryDepth12(const temporal_backend::OutputDx12& guides,
+                                        ID3D12Resource* input, uint32_t width, uint32_t height) {
+    if (!input || guides.result != temporal_backend::Result::READY || !guides.depth_ready || !guides.depth
+        || guides.depth == input || guides.width != width || guides.height != height) return false;
+    const auto desc = guides.depth->GetDesc();
+    return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Format == DXGI_FORMAT_R16_FLOAT
+        && desc.Width == width && desc.Height == height && desc.SampleDesc.Count == 1
+        && desc.MipLevels == 1 && desc.DepthOrArraySize == 1;
+  }
 
   // The companion's NATIVE receipt describes a supplied texture. Stamp its
   // game resource identity only for a submitted read of this snapshot.
@@ -886,6 +933,8 @@ struct PresentStream {
         || !delivery.HasGuides(proof.source.frame.epoch, proof.source.frame.sequence)
         || delivery.depth_binding != temporal_backend::client::DepthBindingDx12::NATIVE
         || delivery.native_depth_source != reinterpret_cast<uintptr_t>(proof.read.packet->depth.Get())) return false;
+    if (ordinary_depth_owner && !NormalizedOrdinaryDepth12(
+            delivery.guides, proof.read.packet->depth.Get(), proof.source.width, proof.source.height)) return false;
     const auto identity = renodx::utils::directx::NativeIdentity(static_cast<ID3D12Resource*>(proof.source.surface.depth_owner.get()));
     if (!identity) return false;
     delivery.native_depth_source = reinterpret_cast<uintptr_t>(identity);
@@ -896,20 +945,26 @@ struct PresentStream {
     return true;
   }
 
-  bool MatchesSceneDepth12(const temporal_backend::client::Delivery& delivery, uint64_t epoch, uint64_t sequence) const {
+  bool MatchesSceneDepth12(const temporal_backend::client::Delivery& delivery, uint64_t epoch, uint64_t sequence,
+                           ID3D12CommandQueue* ordinary_queue = nullptr, uint64_t attempt = 0) const {
     if (!delivery.discovered_depth || !delivery.native_depth || !delivery.native_depth_convention_known
         || delivery.depth_binding != temporal_backend::client::DepthBindingDx12::NATIVE
         || !delivery.HasGuides(epoch, sequence) || !delivery.guides.depth_ready || !delivery.guides.depth) return false;
     const auto& proof = standalone_depth12;
     const auto& current = standalone_source;
-    if (!proof.Current() || !proof.read || !current.complete_scene || !current.Matches(temporal_frontend, proof.frame.application_color,
-          standalone_dx12_buffer_generation, proof.frame.application_attempt, epoch, sequence)
+    const auto& owner = ordinary_queue ? ordinary_depth_owner : standalone_dx12_guide_frontend;
+    if (ordinary_queue && (!owner || !attempt || attempt != proof.frame.application_attempt
+        || owner->generation != application_output.generation || temporal_fg_owner || temporal_provider_consumer)) return false;
+    if (!proof.Current() || !proof.read || !current.complete_scene || !current.Matches(
+          ordinary_queue ? owner->frontend : temporal_frontend, proof.frame.application_color,
+          ordinary_queue ? owner->generation : standalone_dx12_buffer_generation, proof.frame.application_attempt, epoch, sequence)
         || proof.source.frame != temporal_backend::standalone_xefg_camera::FrameId{epoch, sequence}
-        || proof.read.packet->frontend_owner.lock() != standalone_dx12_guide_frontend
+        || proof.read.packet->frontend_owner.lock() != owner
         || delivery.native_depth_inverted != proof.source.reversed) return false;
     auto* original = static_cast<ID3D12Resource*>(proof.source.surface.depth_owner.get());
     return original && delivery.native_depth_source == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(original))
-        && proof.read.Resolve(standalone_dx12_queue.Get(), original, configuration_generation.load(std::memory_order_relaxed));
+        && proof.read.Resolve(ordinary_queue ? ordinary_queue : standalone_dx12_queue.Get(), original,
+                              configuration_generation.load(std::memory_order_relaxed));
   }
 
   void RetireDx12GuideFrontend() {
@@ -1356,6 +1411,26 @@ struct OrdinaryPresentOwnerState {
 
 inline std::unordered_map<const void*, OrdinaryPresentOwnerState> ordinary_present_attempts;
 inline uint64_t ordinary_present_attempt_serial = 0;
+
+// Recheck the actual read site. A registered swapchain alone cannot prove
+// which application image is still in the buffer, or which Direct queue owns it.
+inline ID3D12Resource* ResolveOrdinaryDepth12(const PresentStream& stream, const OrdinaryPresentOwnerState& owner,
+                                            ID3D12CommandQueue* queue, const temporal_backend::FrameDx12& frame) {
+  const auto& lease = stream.ordinary_depth_owner;
+  const auto& proof = stream.standalone_depth12;
+  const auto configuration = configuration_generation.load(std::memory_order_relaxed);
+  if (!lease || !proof.read || !frame.color || !queue || frame.reset || frame.native_depth || frame.native_motion
+      || !owner.AdmitsNativeDlaa() || owner.effects_may_have_written || owner.monitor_configuration != configuration
+      || owner.output != stream.application_output || owner.swapchain != lease->frontend
+      || owner.output.generation != lease->generation || proof.read.packet->frontend_owner.lock() != lease
+      || owner.queue != reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(queue))
+      || frame.visible_x || frame.visible_y || frame.visible_width != proof.source.width || frame.visible_height != proof.source.height
+      || stream.temporal_fg_owner || stream.temporal_provider_consumer || stream.temporal_game_reset
+      || !stream.temporal_source_new || !stream.temporal_source.pair.continuous || stream.temporal_source_pending
+      || stream.temporal_media_source.associated || !stream.standalone_source.Matches(owner.swapchain, owner.backbuffer,
+          owner.output.generation, owner.attempt.serial, frame.source_generation, frame.source_sequence)) return nullptr;
+  return proof.Resolve(queue, frame.color, configuration, stream.standalone_source);
+}
 
 inline present_frame_policy::Frame IndependentFgSpatialFrame(
     const PresentStream& stream, const PresentTarget& target, const OrdinaryPresentOwnerState* owner,
@@ -2443,6 +2518,7 @@ inline void RetirePresentStream(const void* swapchain, bool keep_source_observat
   const auto it = present_streams.find(swapchain);
   if (it == present_streams.end()) return;
   PresentStream& stream = it->second;
+  stream.RetireOrdinaryDepth12();
   stream.RetireDx12GuideFrontend();
   stream.temporal.reset();
   OnNativePresentStreamRetired(&stream);
@@ -2605,6 +2681,7 @@ inline bool ReleasePresentPath() {
   ReleasePresentQueueOrder();
   present_base_capture_active.store(false, std::memory_order_relaxed);
   for (auto& [_, stream] : present_streams) {
+    stream.RetireOrdinaryDepth12();
     OnNativePresentStreamRetired(&stream);
     owner_resident_nr_handles.erase(stream.Handle());
     owner_resident_nr_handles.erase(stream.Handle(true));
@@ -6292,6 +6369,9 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       ~CommitScope() { committing_present_queue = previous; }
     };
     const CommitScope commit{std::exchange(committing_present_queue, base_order)};
+    // The next application interval is already observing this queue.
+    // Only this private NR list is ours. Keep ordinary queue ordering intact.
+    const InjectedCommandScope injected;
     native_queue->ExecuteCommandLists(1, &list);
   };
   const auto cancel = [&](int*) {
@@ -6587,12 +6667,24 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       source_flushed = true;
       temporal_backend::client::GuideSubmission::ReadPoint read_point;
       const InjectedCommandScope injected;
+      std::shared_ptr<ID3D12Resource> depth_input;
+      if (!guides && !separate_flow && needs_depth && target.ordinary_scene_guides && !target.temporal_native_depth
+          && target.scene_motion != scene_feed::Source::NONE && stream.ordinary_depth_owner && stream.standalone_depth12.read) {
+        if (auto* depth = ResolveOrdinaryDepth12(stream, owner->second, native_queue, source_frame)) {
+          // The producer packet must outlive this independent guide submission.
+          depth_input = std::shared_ptr<ID3D12Resource>(stream.standalone_depth12.read.packet, depth);
+          stream.ordinary_depth_read_pending = true;
+          source_frame.native_depth = depth;
+          source_frame.native_depth_inverted = stream.standalone_depth12.source.reversed;
+        }
+      }
       if (EnqueueWarmPresentQueueWaits(native_queue, handoff_waits) && EnqueueWarmPresentQueueWaits(native_queue, waits)
           && stream.temporal_nr_submission.Submit(native_queue, source_frame,
               {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.temporal_nr_guides,
               nullptr, 0, nullptr, nvof, target.temporal_xefg_camera && !separate_flow ? &kStandaloneCameraShader : nullptr,
               nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, false, depth_policy,
-              false, false, native_only)) {
+              false, false, native_only, nullptr, nullptr, false, depth_input)) {
+        if (depth_input) stream.PublishOrdinaryDepth12(stream.temporal_nr_guides);
         if (separate_flow) {
           const auto& flow = stream.temporal_nr_guides;
           if (flow.HasGuides(source_generation, source_sequence) && flow.guides.motion_ready && flow.guides.motion
@@ -6687,9 +6779,14 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       && (!target.scene_force_flow || used_motion_source != temporal_backend::MotionSourceDx12::NATIVE);
   // SR supplies its own D in the parameter block. A scene DSV travels
   // through the normalized shared guides and still needs an explicit bind.
-  const bool bound_scene_depth = shared_guides && early_source_matches && !converted && needs_depth
+  const bool ordinary_depth = !guides && !converted && needs_depth && !target.temporal_native_depth && early_source_matches
+      && stream.ordinary_depth_owner && target.ordinary_scene_guides && target.scene_motion != scene_feed::Source::NONE
+      && guide_delivery && guide_delivery->discovered_depth && !target.temporal_reset
+      && stream.MatchesSceneDepth12(*guide_delivery, source_generation, source_sequence,
+                                    native_queue, target.ordinary_attempt.serial);
+  const bool bound_scene_depth = ordinary_depth || (shared_guides && early_source_matches && !converted && needs_depth
       && !target.temporal_native_depth && guide_delivery == &shared_source
-      && stream.MatchesSceneDepth12(shared_source, source_generation, source_sequence);
+      && stream.MatchesSceneDepth12(shared_source, source_generation, source_sequence));
   const bool bound_depth = (converted || needs_depth) && slot->temporal_output.depth_ready
       && slot->temporal_output.depth != nullptr
       && (converted || bound_scene_depth || !(guide_delivery != nullptr ? guide_delivery->native_depth : temporal_native_depth));
@@ -7086,6 +7183,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     if (frame_ordered && target.temporal_source_generation == stream.temporal_epoch
         && target.temporal_source_sequence == stream.application_sequence) {
       written_color.RecordScene(target.adaptive_output, target.temporal_source_sequence);
+      if (ordinary_depth && bound_depth) stream.ConfirmOrdinaryNrDepth12(written_color);
     }
   }
   ++stream.nr_presents;

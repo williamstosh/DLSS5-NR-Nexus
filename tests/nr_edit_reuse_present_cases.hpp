@@ -333,7 +333,9 @@ struct ParkedExecute {
 #include "nr_edit_reuse_present_native_cases.hpp"
 #endif
 
-int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_only) {
+#include "scene_ordinary_depth_dx12_cases.hpp"
+
+int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_only, bool ordinary_depth) {
   using namespace nr_edit_reuse_present_cases;
   ComPtr<ID3D12InfoQueue> info;
   try {
@@ -386,7 +388,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     native::color_strength = 1.f;
     native::intensity = 1.f;
     native::preset = 2;
-    native::edit_reuse_enabled = true;
+    native::edit_reuse_enabled = !ordinary_depth;
     if (config_fixture) {
       native::present_ui_correction = false;
       native::chroma_clamp_stops = 2.f;
@@ -404,7 +406,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
 #endif
     if (!native_ngx) {
       native::direct_api.module = module;
-      native::direct_api.create = stages::Create;
+      native::direct_api.create = ordinary_depth ? CreateModel : stages::Create;
       native::direct_api.evaluate = trace::EvaluatePresentEdit;
       native::direct_api.release = ReleaseModel;
       native::direct_load_state = native::DirectLoadState::Ready;
@@ -431,7 +433,7 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
     Check(window != nullptr, "Present x2 hidden test window");
     const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> window_owner(window, &DestroyWindow);
     Swapchain output(gpu, window, size, native_ngx ? native_height : size);
-    {
+    if (!ordinary_depth) {
       // Preserve the real callback lock order: the host owns its adapter lock
       // and the other thread owns runtime_mutex while entering the same host lock.
       const bool hooks = native::hooks_enabled.exchange(false);
@@ -572,6 +574,25 @@ int RunNrEditReusePresentContracts(const char* project_id_path, bool diagnostic_
       std::memcpy(pixels.data(), bytes.data(), bytes.size());
       return pixels;
     };
+
+    if (ordinary_depth) {
+      ordinary_depth_dx12_cases::Run(gpu, output, size, back, finish, submit, swap, event, read_back, upload_pixels);
+      if (immediate_messages != nullptr) {
+        Check(SUCCEEDED(immediate_messages->UnregisterMessageCallback(message_cookie)), "Present x2 closes D3D12 validation callback");
+      }
+      if (info != nullptr) {
+        for (UINT64 index = 0; index < info->GetNumStoredMessages(); ++index) {
+          SIZE_T bytes = 0;
+          info->GetMessage(index, nullptr, &bytes);
+          std::vector<uint8_t> storage(bytes);
+          auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+          Check(SUCCEEDED(info->GetMessage(index, message, &bytes)), "read the Present x2 debug-layer message");
+          Check(message->Severity > D3D12_MESSAGE_SEVERITY_ERROR, message->pDescription);
+        }
+      }
+      std::cout << "PASS WARP+MOCK ordinary DX12 scene depth, private receipt, WARMING, NR binding and swapchain write, invalidation and restart\n";
+      return 0;
+    }
 
     const float jitter_x = (native_ngx ? 0.f : .25f);
     const float jitter_y = (native_ngx ? 0.f : -.25f);

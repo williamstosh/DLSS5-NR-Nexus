@@ -1492,10 +1492,13 @@ class Observer {
 
   // The native caller must keep forwarding and this publication in the same
   // queue order. Unordered submissions go through InvalidateNativeSubmission.
-  void NativeSubmit(DeviceQueue source, bool graphics, std::span<ID3D12CommandList* const> lists) {
+  void NativeSubmit(DeviceQueue source, bool graphics, std::span<ID3D12CommandList* const> lists,
+                    bool system_present = false) {
     const internal::ObservationLock lock(mutex_);
     const auto watched = queues_.find(source.queue);
     const bool foreign = watched == queues_.end() || watched->second.source != source;
+    if (system_present && !foreign && graphics && lists.size() == 1 && lists.front() != nullptr
+        && !native_lists_.contains(reinterpret_cast<uintptr_t>(lists.front()))) return;
     ObserveNativeSubmission(source, graphics, lists, foreign);
   }
 

@@ -2383,10 +2383,27 @@ inline thread_local PresentQueueOrder* committing_present_queue = nullptr;
 struct StandaloneCameraQueueOrder {
   explicit StandaloneCameraQueueOrder(ID3D12CommandQueue* value) : queue(value) {
     value->GetDevice(IID_PPV_ARGS(&device));
+    const auto path = temporal_dxgi::SystemDxgiPath();
+    if (path[0] != 0) {
+      if (HMODULE module = GetModuleHandleW(path.data())) {
+        K32GetModuleInformation(GetCurrentProcess(), module, &dxgi, sizeof(dxgi));
+      }
+    }
   }
   ID3D12CommandQueue* const queue;
   Microsoft::WRL::ComPtr<ID3D12Device> device;
+  MODULEINFO dxgi{};
   std::mutex submit_mutex;
+  DWORD ordinary_present_thread = 0;
+
+  // System DXGI can submit one private list after our Present callback has
+  // opened the next observation. No application submit can inherit this slot.
+  bool TakeSystemPresent(const void* caller) {
+    const DWORD thread = std::exchange(ordinary_present_thread, 0u);
+    return thread != 0 && thread == GetCurrentThreadId() && dxgi.lpBaseOfDll != nullptr
+        && reinterpret_cast<uintptr_t>(caller) - reinterpret_cast<uintptr_t>(dxgi.lpBaseOfDll) < dxgi.SizeOfImage;
+  }
+
   Microsoft::WRL::ComPtr<ID3D12CommandList> host_immediate_commands;
 };
 inline std::atomic<std::shared_ptr<StandaloneCameraQueueOrder>> standalone_camera_queue_order;
@@ -27215,11 +27232,13 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
             appended_guide = std::move(packet);
           });
     }
+    const bool system_present = observe_camera && camera_order->TakeSystemPresent(_ReturnAddress())
+        && count == 1 && ordered.forwarded_lists == 1;
     if (observe_camera) GuardHook([&] {
       if (unordered_recorder_lists.empty() && ordered.forward_calls != 0 && ordered.unsafe_lists == 0) {
         for (UINT index = 0; index < count; ++index) {
           if (temporal_backend::IsCameraNeutralCommandsDx12(command_lists[index])) continue;
-          temporal_backend::standalone_camera_source::NativeSubmit(queue, 1, command_lists + index);
+          temporal_backend::standalone_camera_source::NativeSubmit(queue, 1, command_lists + index, system_present);
         }
       } else {
         temporal_backend::standalone_camera_source::InvalidateNativeSubmission(queue);

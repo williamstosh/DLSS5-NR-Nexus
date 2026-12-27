@@ -1533,20 +1533,24 @@
       "intent": [],
       "commands": [],
       "producer": "The source owner preserves native depth and provides a fixed plane for missing depth. The retired DA2 model is maintained in the research archive.",
-      "consumer": "Ordinary Present NR, optical-flow DLAA and independent FG bind ordered depth for their current source and view. DX12 NR and XeFG may share discovered depth only for the same confirmed frame, buffer generation and Present attempt.",
-      "success": "Ordinary and DEV builds bind complete depth or a full plane before SDK reads. DLAA still binds estimated motion when the other readers have native motion.",
+      "consumer": "Ordinary Present NR, optical-flow DLAA and independent FG bind ordered depth for their current source and view. DX12 NR and XeFG may share discovered depth only for the same confirmed frame, buffer generation and Present attempt. Ordinary DX12 NR and Present DLAA can use a snapshot from the same Direct queue when no FG frontend provides one.",
+      "success": "Ordinary and DEV builds bind complete depth or a full plane before SDK reads. A discovered input requires a verified, normalized depth image. Present DLAA can use estimated motion with this depth.",
       "refusal": "A saved learned-depth setting is ignored in the player build. Native depth keeps priority.",
-      "fallback": "When only depth is missing, readers retain the valid motion and bind a whole-domain plane. Consumer history survives this fallback and depth recovery.",
+      "fallback": "When only depth is missing, readers retain the valid motion and bind a whole-domain plane. Present DLAA resets its history when switching between a discovered depth and the fixed plane. The motion estimator keeps its own history.",
       "sources": [
         ["dlssnr.hpp", "inline constexpr temporal_backend::DepthPolicy RequestedTemporalDepthPolicy()"],
         ["profile_store.hpp", "settings->erase(\"NRDepthModelInput\");"],
         ["temporal_client.hpp", "const SourceVersion source{.generation = frame.source_generation"],
-        ["temporal_window.hpp", "frame.native_depth = observed_depth.Resolve(native_queue, color, configuration_generation.load(std::memory_order_relaxed),"],
+        ["temporal_window.hpp", "frame.native_depth = ordinary_dlaa ? ResolveOrdinaryDepth12(stream, owner->second, native_queue, frame)"],
+        ["temporal_window.hpp", "observed_depth.Resolve(native_queue, color, configuration_generation.load(std::memory_order_relaxed),"],
         ["temporal_window.hpp", "stream.AttributeSceneDepth12(stream.standalone_guides);"],
         ["present_path.hpp", "delivery.native_depth_source != reinterpret_cast<uintptr_t>(proof.read.packet->depth.Get())) return false;"],
         ["present_path.hpp", "standalone_dx12_buffer_generation, proof.frame.application_attempt, epoch, sequence)"],
-        ["present_path.hpp", "proof.read.Resolve(standalone_dx12_queue.Get(), original, configuration_generation.load(std::memory_order_relaxed));"],
-        ["present_path.hpp", "stream.MatchesSceneDepth12(shared_source, source_generation, source_sequence);"],
+        ["present_path.hpp", "proof.read.Resolve(ordinary_queue ? ordinary_queue : standalone_dx12_queue.Get(), original,"],
+        ["present_path.hpp", "stream.MatchesSceneDepth12(shared_source, source_generation, source_sequence)"],
+        ["present_path.hpp", "stream.MatchesSceneDepth12(*guide_delivery, source_generation, source_sequence,"],
+        ["temporal_window.hpp", "inline ID3D12CommandQueue* BeginOrdinaryDepth12("],
+        ["temporal_window.hpp", "stream.PublishOrdinaryDepth12(stream.standalone_guides);"],
         ["temporal_window.hpp", "const bool scene_depth12 = state.MatchesSceneDepth12(delivery, frame->source_epoch, frame->source_sequence);"],
         ["temporal_client.hpp", "const bool scene_depth = frame.native_depth != nullptr && frame.native_depth == confirmed_scene_depth.get() && !frame.reset;"],
         ["temporal_window.hpp", "if (scene_depth12) inputs->early_guides = delivery.xefg_snapshot;"],
@@ -1557,6 +1561,17 @@
         ["temporal/vk_window.hpp", "std::optional{RequestedTemporalDepthPolicy()}"]
       ],
       "cases": [
+        {
+          "suite": "fg-native",
+          "name": "ordinary-scene-depth",
+          "log": "ordinary-scene-depth",
+          "existingTrace": true,
+          "receipt": "^PASS case=ordinary-scene-depth evidence=WARP\\+MOCK dev={dev}$",
+          "scenarios": ["ordinary-depth"],
+          "expect": {
+            "ordinary-depth": "^PASS WARP\\+MOCK ordinary DX12 scene depth, private receipt, WARMING, NR binding and swapchain write, invalidation and restart$"
+          }
+        },
         {
           "suite": "temporal-submission",
           "name": "test",

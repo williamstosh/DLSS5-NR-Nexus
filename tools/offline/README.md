@@ -124,6 +124,18 @@ AMD 和 Intel 用例可分别运行。`sr-provider-vk` 的 `$ffxVkDir` 需包含
 
 三项均通过公开 SDK 初始化设备并借用该会话，使用合成输入和真实 GPU。`VK_SR SDK capability SR` 和 `evidence` 记录会话提供的 SR 版本证据，`NR metadata` 单列 NR 文件版本。提交并等待 Fence 后比较 SR 与下游读回的 RGB。两项厂商用例和 `sr-runtime-vk` 中的 FFX 路径还检查 NR 接收原始运动与深度图像、成功执行并写回同一输出。单独的 `PASS MOCK` 验证会话交接与清理。游戏的 Vulkan 设备发现、后处理和送显需另行验证。
 
+### 普通 DX12 输出的场景深度
+
+以下用例不需要游戏。普通构建采用本次构建的 `Release/NR-Nexus/nexus-temporal.dll` 与同一树的着色器，DEV 改用 `build/dev-control` 下的对应文件和 `-DevControlMode On`。
+
+```powershell
+./tools/run-tests.ps1 -Suite fg-native -NativeCase ordinary-scene-depth,present-guide-models -SoftwareOnly -DevControlMode Off
+./tools/run-tests.ps1 -Suite temporal-submission -DevControlMode Off -TemporalCompanionPath build/Release/NR-Nexus/nexus-temporal.dll -ShaderIncludeDirectory build/dlss5.include
+```
+
+- `ordinary-scene-depth` 使用 WARP、双缓冲 DXGI 和生产 Present 回调，模拟 ReShade 元数据、伴随模块与 NR。核对交替深度、预热、NR 绑定与写回、透明度、未知游戏提交、恒定深度、关闭、退避及恢复。SR 只核对输入交付。
+- 指定 `-TemporalCompanionPath` 时先跑普通 `temporal-submission`，再以实装格式读取对应着色器，在 WARP 上执行 `resolved-depth`。单独验证伴随模块输出、原生 M 和 D 的独立转换、可选平面与估算运动混合，不执行 NGX。两个用例均沿用测试目录的依赖哈希与自动收尾。
+
 ## NVIDIA VSR（D3D12）
 
 ~~~powershell
