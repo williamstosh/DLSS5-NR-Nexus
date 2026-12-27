@@ -12,9 +12,7 @@
 
 #include "../temporal/scene_constants_dx11.hpp"
 #include "../temporal/scene_feed_dx11.hpp"
-#if defined(NR_NEXUS_DEV_CONTROL)
 #include "scene_ue4_fixture.hpp"
-#endif
 
 namespace {
 using namespace renodx::addons::dlss5::scene_feed::dx11;
@@ -34,6 +32,53 @@ bool ObservePass(ID3D11DeviceContext* context, const Pass& pass, const Resources
   saw_constants = resources.constants_valid;
   if (internal::Observe(context, pass.compute, pass.groups)) std::terminate();
   return intercept && resources.inputs[0] != nullptr && resources.outputs[0] != nullptr;
+}
+
+void CheckKnownPassContinuity(ID3D11Device* device, ID3D11DeviceContext* context) {
+  ue4::test::Fixture taau;
+  Check(taau.SetupTaau(context, 32, 24, 64, 48), "known TAAU continuity fixture");
+  SetObserver(+[](ID3D11DeviceContext*, const Pass& pass, const Resources& resources) noexcept {
+    seen = pass;
+    ue4::Fields fields;
+    saw_constants = !resources.view_valid && ue4::ReadView(pass, resources, &fields) && !fields.layout;
+    return false;
+  }, ue4::SHADER_CRC32, ue4::TAAU_SHADER_CRC32, true);
+  const auto observe = [&](bool discover, bool write_globals = true) {
+    const auto& frame = taau.pass.frame;
+    OnPresent(context, frame.sequence, frame.width, frame.height, true, frame.epoch,
+              taau.resources.outputs[0].Get(), discover, discover ? MotionFamily::eUnreal4 : MotionFamily::eNone);
+    Check(taau.Advance(), "advance TAAU history");
+    // Only b0 is visible to the CPU. The shader still has the current b1 binding.
+    if (write_globals) {
+      const auto& globals = taau.resources.globals;
+      internal::constants.Write(reinterpret_cast<uintptr_t>(device), reinterpret_cast<uintptr_t>(taau.globals.Get()),
+                                sizeof(globals), 0, UINT64_MAX, globals.data());
+    }
+    Check(!internal::Observe(context, true, taau.pass.groups) && seen.frame.sequence == frame.sequence
+          && ue4::Matches(seen), "known TAAU pass reaches the production observer");
+    return saw_constants;
+  };
+  Check(!observe(true), "first dispatch learns TAAU bindings");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(ArmCapture(4, ue4::TAAU_SHADER_CRC32), "capture alongside known TAAU");
+#endif
+  Check(observe(true), "decode with graph discovery active");
+  Check(observe(false) && observe(false), "closing discovery retains current TAAU globals");
+  Check(observe(true), "reopening discovery retains current TAAU globals");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const auto status = CaptureStatus();
+  Check(status["error"] == "" && status["armed"] && status["captured"] == 3, "family hints do not interrupt capture");
+#endif
+  renodx::addons::dlss5::scene_feed::SetEnabled(false);
+  renodx::addons::dlss5::scene_feed::SetEnabled(true);
+  Check(!observe(true), "a new discovery generation must relearn the same bindings");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(CaptureStatus()["error"] == "source_changed", "generation change interrupts capture");
+  CancelCapture();
+#endif
+  Check(observe(true) && !observe(false, false) && observe(true), "only fresh writes survive discovery changes");
+  Reset(context);
+  SetObserver(nullptr);
 }
 
 void Run() {
@@ -355,6 +400,7 @@ float4 PS(float4 p : SV_Position) : SV_Target { return Read(uint2(p.xy)); }
   Reset(context.Get());
   const auto before = calls;
   Check(!internal::active_draws.load() && !internal::Observe(context.Get(), false) && calls == before, "detached");
+  CheckKnownPassContinuity(device.Get(), context.Get());
 #if defined(NR_NEXUS_DEV_CONTROL)
   // Reproduce the real discovery order: a PS, a different CS with equal
   // geometry and a later, uniquely identified TAA shader.

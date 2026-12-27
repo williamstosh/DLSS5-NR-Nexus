@@ -297,11 +297,12 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t wid
                              .observer = (enabled ? state.observer : nullptr), .filter = state.filter};
   const auto& previous = state.current.frame;
   const bool continuous = state.current.scene_generation == generation && context == state.context && previous.epoch == epoch
-                          && previous.sequence == frame && previous.width == width && previous.height == height
-                          && previous.family == next.frame.family;
+                          && previous.sequence == frame && previous.width == width && previous.height == height;
   next.discover = next.observer && discover && displayed && epoch;
   if (next.discover || state.current.discover) {
-    next.tracing = discovery::Advance(context, next.frame, displayed, next.discover, continuous, &next.reuse_views);
+    // A verified pass can stop discovery and drop its family hint without changing the source or its constant ranges.
+    const bool same_graph = continuous && previous.family == next.frame.family;
+    next.tracing = discovery::Advance(context, next.frame, displayed, next.discover, same_graph, &next.reuse_views);
   }
   bool track_constants = next.observer != nullptr && next.filter.Restricted();
   bool keep_ranges = continuous && track_constants && state.current.observer == next.observer;
