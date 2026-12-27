@@ -496,6 +496,7 @@ inline constexpr Translation kDe[] = {
     {"Copies the original official template, without personal changes.", "Kopiert die offizielle Originalvorlage ohne persönliche Änderungen."},
     {"Personal changes have been automatically saved.", "Persönliche Änderungen wurden automatisch gespeichert."},
     {"Restore the Nexus settings on this page. Keep saved profiles and other pages.", "Setzt die Nexus-Einstellungen dieser Seite zurück. Gespeicherte Profile und andere Seiten bleiben erhalten."},
+    {"Back", "Zurück"},
     {"Overview", "Übersicht"},
     {"Upscaling", "Upscaling"},
     {"Frame Gen", "Frame Gen"},

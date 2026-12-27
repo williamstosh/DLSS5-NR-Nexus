@@ -496,6 +496,7 @@ inline constexpr Translation kFr[] = {
     {"Copies the original official template, without personal changes.", "Copie le modèle officiel d’origine, sans modifications personnelles."},
     {"Personal changes have been automatically saved.", "Les modifications personnelles ont été enregistrées automatiquement."},
     {"Restore the Nexus settings on this page. Keep saved profiles and other pages.", "Réinitialise les réglages Nexus de cette page. Conserve les profils enregistrés et les autres pages."},
+    {"Back", "Retour"},
     {"Overview", "Aperçu"},
     {"Upscaling", "Mise à l’échelle"},
     {"Frame Gen", "Génération d’images"},

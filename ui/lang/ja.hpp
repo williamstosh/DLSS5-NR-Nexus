@@ -496,6 +496,7 @@ inline constexpr Translation kJa[] = {
     {"Copies the original official template, without personal changes.", "個人設定の変更を含めず、公式の元テンプレートをコピーします。"},
     {"Personal changes have been automatically saved.", "個人設定の変更は自動保存されています。"},
     {"Restore the Nexus settings on this page. Keep saved profiles and other pages.", "このページの Nexus 設定を初期状態に戻します。保存済みプロファイルと他のページは保持します。"},
+    {"Back", "戻る"},
     {"Overview", "概要"},
     {"Upscaling", "超解像"},
     {"Frame Gen", "フレーム生成"},

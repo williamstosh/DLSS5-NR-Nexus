@@ -496,6 +496,7 @@ inline constexpr Translation kEs[] = {
     {"Copies the original official template, without personal changes.", "Copia la plantilla oficial original, sin cambios personales."},
     {"Personal changes have been automatically saved.", "Los cambios personales se han guardado automáticamente."},
     {"Restore the Nexus settings on this page. Keep saved profiles and other pages.", "Restaura los ajustes de Nexus de esta página. Conserva los perfiles guardados y las demás páginas."},
+    {"Back", "Atrás"},
     {"Overview", "Resumen"},
     {"Upscaling", "Escalado"},
     {"Frame Gen", "Generación de fotogramas"},

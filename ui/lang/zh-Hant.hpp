@@ -498,6 +498,7 @@ inline constexpr Translation kZhHant[] = {
     {"Copies the original official template, without personal changes.", "複製官方原始範本，不包含個人變更。"},
     {"Personal changes have been automatically saved.", "個人變更已自動儲存。"},
     {"Restore the Nexus settings on this page. Keep saved profiles and other pages.", "恢復本頁的 Nexus 設定，保留已儲存的預設及其他頁面設定。"},
+    {"Back", "返回"},
     {"Overview", "概覽"},
     {"Upscaling", "超分"},
     {"Frame Gen", "畫格生成"},

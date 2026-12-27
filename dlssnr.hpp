@@ -38215,6 +38215,15 @@ inline thread_local ui::FgRouteObserver ui_fg_route;
 inline int ui_selected_pass = 0;
 inline bool ui_open_present_settings = false;
 inline bool ui_open_motion_settings = false;
+inline bool ui_open_driver_settings = false;
+inline std::optional<int> ui_return_page;
+
+inline void JumpUiPage(ui::menu_navigation::Page destination) {
+  const int target = static_cast<int>(destination);
+  if (target == ui_menu_page) return;
+  ui_return_page = ui_menu_page;
+  ui_menu_page = target;
+}
 
 // The switch, in one place: the checkbox and the Off card's button both
 // turn NR on or off through here.
@@ -39727,9 +39736,10 @@ inline void DrawSrResolution(const ui::PanelText& text, const sr::SizeCapability
   ImGui::PopID();
 }
 
-inline void DrawUnifiedDlssSr(const ui::PanelText& text, reshade::api::effect_runtime* runtime) {
+inline void DrawUnifiedDlssSr(const ui::PanelText& text, reshade::api::effect_runtime* runtime, bool quick_only = false) {
   ToggleSetting(text, kSetUnifiedDlssSr, "Unified DLSS SR",
       "Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", true);
+  if (quick_only) return;
   const bool requested = sr::enabled.load();
   if (bridge::IsCarrierProcess()) {
     if (!requested) return;
@@ -40045,10 +40055,11 @@ inline void DrawFullscreenMode(const ui::PanelText& text) {
   }
 }
 
-inline void DrawHdrOutput(const ui::PanelText& text) {
+inline void DrawHdrOutput(const ui::PanelText& text, bool quick_only = false) {
   using hdr::State;
   ChoiceSetting(text, kSetHdrBackend, "SDR to HDR", kHdrBackends,
       "Use one HDR converter. HAnS analyzes local highlights. TrueHDR requires an NVIDIA RTX GPU.", {}, {}, true);
+  if (quick_only) return;
   const auto requested = static_cast<hdr::Backend>(hdr::backend.load());
   const auto status = hdr::Snapshot();
   if (requested == hdr::Backend::OFF) {
@@ -40554,7 +40565,13 @@ inline void EnableFrameGeneration(const std::optional<pipeline_preset::Choice>& 
       {{&kSetIndependentFg, 1.f}, {&rate, static_cast<float>(choice->SavedRate())}, {&mode, choice->dynamic ? 1.f : 0.f}});
 }
 
-inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
+struct FgQuickAction {
+  uint32_t requested = 0;
+  bool allowed = false;
+  bool external = false;
+  std::optional<pipeline_preset::Choice> first;
+};
+inline FgQuickAction ReadFgQuickAction(reshade::api::effect_runtime* runtime) {
   namespace panel = ui::independent_fg_panel;
   const auto* device = runtime ? runtime->get_device() : nullptr;
   auto engine = static_cast<panel::Engine>(independent_dxgi_backend.load(std::memory_order_relaxed));
@@ -40563,18 +40580,31 @@ inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
   }
   const auto window = ReadFrameGenerationWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs());
   // An external owner's settings row supplies guides; it is not a frame-generation switch.
-  if (panel::IsExternalOwner(window.actual.owner)
-      && fg::input::InitialSource(fg::input::ReadRequest(requested_fg_input.load())) == fg::input::Source::NEXUS) return;
-  const FgMenuScope menu;
   const auto current = static_cast<uint32_t>(kSetIndependentFg.Displayed());
+  if (panel::IsExternalOwner(window.actual.owner)
+      && fg::input::InitialSource(fg::input::ReadRequest(requested_fg_input.load())) == fg::input::Source::NEXUS)
+    return {.requested = current, .external = true};
   const auto policy = ProjectFrameGenerationSwitch(device, window.actual, engine, AvailableDlssMfgModes(device), current);
   const auto first = FirstFgChoice(current, ReadPipelineEvidence(runtime, window.actual));
-  if (!policy.CanToggle(first)) return;
-  if (current != 0) {
-    kSetIndependentFg.Commit(0.f);
-  } else {
-    EnableFrameGeneration(first);
-  }
+  return {.requested = current, .allowed = policy.CanToggle(first), .first = first};
+}
+inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
+  const FgMenuScope menu;
+  const auto action = ReadFgQuickAction(runtime);
+  if (!action.allowed) return;
+  if (action.requested != 0) kSetIndependentFg.Commit(0.f);
+  else EnableFrameGeneration(action.first);
+}
+inline void DrawFgQuickSwitch(reshade::api::effect_runtime* runtime, const ui::PanelText& text) {
+  const FgMenuScope menu;
+  const auto action = ReadFgQuickAction(runtime);
+  ImGui::BeginDisabled(!action.allowed);
+  ToggleSetting(text, kSetIndependentFg, "Enable frame generation",
+      "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
+      false, 1u, fg_toggle_hotkey.load(), [&] { EnableFrameGeneration(action.first); });
+  ImGui::EndDisabled();
+  if (action.external) ImGui::TextWrapped("%s", ui::Tr("Provide inputs to external FG"));
+  else if (!action.allowed) ImGui::TextWrapped("%s", ui::Tr("Pending confirmation"));
 }
 
 inline FrameGenerationWindow ReadFrameGenerationMenuWindow(reshade::api::effect_runtime* runtime,
@@ -40601,7 +40631,36 @@ inline bool HasVfgStreamlineGroup(const ui::independent_fg_panel::Runtime& actua
       && (!actual.dlss_rate || actual.dlss_game_streamline || actual.dlss_rate->delivered == actual.vfg_applied_multiplier);
 }
 
-inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, const ui::PanelText& text) {
+inline void DrawDriverControls(bool active_streamline, bool streamline_controls, std::optional<uint32_t> reflex) {
+  const bool managed_reflex = ui::driver_settings::managed_reflex.load(std::memory_order_acquire);
+  const auto draw_limiter = [&]() {
+    constexpr const char* modes[]{"NVIDIA Reflex", "NVIDIA driver"};
+    ImGui::PushID(kSetStreamlineLimiter.key);
+    const int index = managed_reflex ? 0 : static_cast<int>(kSetStreamlineLimiter.Displayed());
+    const int choice = ui::Segmented("##value", modes, std::size(modes), index,
+        active_streamline ? "Reflex applies immediately. A lower driver limit stays in effect until you restart the game."
+                          : "The change takes effect after restarting the game.", nullptr, nullptr, true);
+    if (choice >= 0 && choice != index && CanChooseSetting(kSetStreamlineLimiter, static_cast<float>(choice))) {
+      kSetStreamlineLimiter.Commit(static_cast<float>(choice));
+    }
+    ImGui::PopID();
+  };
+  ui::driver_settings::DrawManagement(streamline_controls);
+  ui::driver_settings::Draw(streamline_controls, reflex, draw_limiter,
+      +[](uint32_t fps) {
+        if (!ui::driver_settings::managed_reflex.load(std::memory_order_acquire)) {
+          kSetStreamlineLimitFps.Commit(static_cast<float>(fps));
+          return;
+        }
+        Setting::QueueInteractiveFgEdit({{kSetStreamlineLimiter.key, "0"}, {kSetStreamlineLimitFps.key, std::to_string(fps)}},
+            {{&kSetStreamlineLimiter, 0.f}, {&kSetStreamlineLimitFps, static_cast<float>(fps)}}, [](bool saved) {
+              if (saved) ui::driver_settings::state.QueueManagement(streamline_driver_takeover::Action::EDIT_REFLEX);
+            });
+      });
+}
+
+inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, const ui::PanelText& text,
+                                        bool driver_only = false) {
   namespace panel = ui::independent_fg_panel;
   const FgMenuScope menu;
   const auto now = SteadyNowNs();
@@ -40664,6 +40723,19 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const auto policy = ProjectFrameGenerationSwitch(display_device, actual, requested_engine, mfg_modes, settings.enabled.requested);
   const auto& [window_engine, vfg_controls, xefg_controls, dlss_controls, fsr_controls, vfg_mfg_available,
                vfg_mfg_requested, incompatible_vfg, vfg_for_window, fg_toggle_disabled] = policy;
+  const bool active_streamline = actual.enabled.value_or(false) && actual.owner == panel::Owner::NEXUS_DLSS_MFG;
+  const bool streamline_controls = active_streamline || dlss_controls;
+  const bool managed_reflex = ui::driver_settings::managed_reflex.load(std::memory_order_acquire);
+  const bool configured_reflex = kSetStreamlineLimiter.Displayed() == 0.f;
+  const auto reflex = (streamline_controls && (managed_reflex || configured_reflex)
+      ? std::optional(managed_reflex ? streamline_driver_takeover::EffectiveReflexFps(
+          ui::driver_settings::managed_reflex_fps.load(std::memory_order_relaxed),
+          configured_reflex ? static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed()) : 0u)
+          : static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed())) : std::nullopt);
+  if (driver_only) {
+    DrawDriverControls(active_streamline, streamline_controls, reflex);
+    return;
+  }
   const auto evidence = ReadPipelineEvidence(runtime, actual);
   const auto first = FirstFgChoice(settings.enabled.requested, evidence);
   ImGui::BeginDisabled(!policy.CanToggle(first));
@@ -40849,27 +40921,6 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       }
     }
   }
-  const bool active_streamline = actual.enabled.value_or(false) && actual.owner == panel::Owner::NEXUS_DLSS_MFG;
-  const bool streamline_controls = active_streamline || dlss_controls;
-  const bool managed_reflex = ui::driver_settings::managed_reflex.load(std::memory_order_acquire);
-  const auto draw_limiter = [&]() {
-    constexpr const char* modes[]{"NVIDIA Reflex", "NVIDIA driver"};
-    ImGui::PushID(kSetStreamlineLimiter.key);
-    const int index = managed_reflex ? 0 : static_cast<int>(kSetStreamlineLimiter.Displayed());
-    const int choice = ui::Segmented("##value", modes, std::size(modes), index,
-        active_streamline ? "Reflex applies immediately. A lower driver limit stays in effect until you restart the game."
-                          : "The change takes effect after restarting the game.", nullptr, nullptr, true);
-    if (choice >= 0 && choice != index && CanChooseSetting(kSetStreamlineLimiter, static_cast<float>(choice))) {
-      kSetStreamlineLimiter.Commit(static_cast<float>(choice));
-    }
-    ImGui::PopID();
-  };
-  const bool configured_reflex = kSetStreamlineLimiter.Displayed() == 0.f;
-  const auto reflex = (streamline_controls && (managed_reflex || configured_reflex)
-      ? std::optional(managed_reflex ? streamline_driver_takeover::EffectiveReflexFps(
-          ui::driver_settings::managed_reflex_fps.load(std::memory_order_relaxed),
-          configured_reflex ? static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed()) : 0u)
-          : static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed())) : std::nullopt);
   if (carrier && game_input) {
     ImGui::TextWrapped("%s", text.Tr("Bridge has no game FG input. Select Nexus FG to process the final image."));
   } else if (incompatible_vfg) {
@@ -40985,7 +41036,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   } else {
     ImGui::TextUnformatted(ui::Tr("Unconfirmed"));
   }
-  ui::driver_settings::DrawManagement(streamline_controls);
+  if (text.modern && ui::ActionButton(ui::Tr("Driver profile"), "open_driver_settings")) {
+    JumpUiPage(ui::menu_navigation::Page::GENERAL);
+    ui_open_driver_settings = true;
+  }
   const auto draw_target_limit_feedback = [&](const Setting& setting, uint32_t external_fps, bool driver_limit_configured) {
     if (setting.Displayed() == 0.f) return;
     if (external_fps != 0) {
@@ -41365,17 +41419,10 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ImGui::TextWrapped("%s: %u FPS · %s", ui::Tr("Saved"), saved_cap.value_or(inherited_fps),
                        ui::Tr(saved_cap ? "FG output FPS limit" : "Legacy value, XeSS-FG only"));
   }
-  ui::driver_settings::Draw(streamline_controls, reflex, draw_limiter,
-      +[](uint32_t fps) {
-        if (!ui::driver_settings::managed_reflex.load(std::memory_order_acquire)) {
-          kSetStreamlineLimitFps.Commit(static_cast<float>(fps));
-          return;
-        }
-        Setting::QueueInteractiveFgEdit({{kSetStreamlineLimiter.key, "0"}, {kSetStreamlineLimitFps.key, std::to_string(fps)}},
-            {{&kSetStreamlineLimiter, 0.f}, {&kSetStreamlineLimitFps, static_cast<float>(fps)}}, [](bool saved) {
-              if (saved) ui::driver_settings::state.QueueManagement(streamline_driver_takeover::Action::EDIT_REFLEX);
-            });
-      });
+  if (!text.modern) {
+    DrawDriverControls(active_streamline, streamline_controls, reflex);
+  }
+
   if (fsr_controls
       && (!text.modern || ui::TreeNode("independent_ffx_pacing", ui::Tr("AMD FSR frame pacing")))) {
     SliderSetting(text, kSetFfxSafetyMargin, "Pacing safety margin (ms)", 0.f, 1.f, "%.2f",
@@ -41489,7 +41536,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           || settings.vfg_inference_backend.save_failed || settings.vfg_flow_short_side.save_failed,
       fg_route_state.menu_save.load(std::memory_order_acquire));
   if (ui::ActionButton(ui::Tr("Motion estimation settings"), "open_motion_settings")) {
-    ui_menu_page = static_cast<int>(ui::menu_navigation::Page::GENERAL);
+    JumpUiPage(ui::menu_navigation::Page::GENERAL);
     ui_open_motion_settings = true;
   }
   const auto draw_fg_diagnostics = [&]() {
@@ -44834,7 +44881,7 @@ inline void DrawRuntimeStatus(const ui::StatusCard& card) {
   }
   if (hook_point.load() == kHookPresent && !ui_classic_layout.load()) {
     if (ui::ActionButton(ui::Tr(ui::text::kOpenPresentSettings))) {
-      ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING);
+      JumpUiPage(ui::menu_navigation::Page::NEURAL_RENDERING);
       ui_selected_pass = 0;
       ui_open_present_settings = true;
     }
@@ -44930,7 +44977,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
   const ui::PanelText& text = ui::kModernText;
   const bool jump_to_diagnostics = ui_open_diagnostics;
   if (ui_open_diagnostics) {
-    ui_menu_page = static_cast<int>(ui::menu_navigation::Page::DIAGNOSTICS);
+    JumpUiPage(ui::menu_navigation::Page::DIAGNOSTICS);
     ui_open_diagnostics = false;
   }
   ImGui::SetNextItemWidth(-1.f);
@@ -44938,8 +44985,13 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
   const int page = ui::NavigationTabs("##nr_pages", ui::menu_navigation::kPageNames,
       static_cast<int>(ui::menu_navigation::kPageOrder.size()),
       ui::menu_navigation::PagePosition(static_cast<PanelPage>(ui_menu_page)));
-  if (page >= 0) {
+  if (page >= 0 && ui_menu_page != static_cast<int>(ui::menu_navigation::PageAt(page))) {
     ui_menu_page = static_cast<int>(ui::menu_navigation::PageAt(page));
+    ui_return_page.reset();
+  }
+  if (ui_return_page && ui::ActionButton(ui::Tr("Back"), "return_to_page")) {
+    ui_menu_page = *ui_return_page;
+    ui_return_page.reset();
   }
   if (ui_menu_page == static_cast<int>(PanelPage::NEURAL_RENDERING))
     ui_selected_pass = std::clamp(ui_selected_pass, 0, static_cast<int>(stack_passes.load()) - 1);
@@ -44998,6 +45050,9 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
     if (ui_menu_page == static_cast<int>(PanelPage::OVERVIEW)) {
       preset_ui::DrawEntry(false, false, runtime);
       DrawNrToggle(text);
+      DrawUnifiedDlssSr(text, runtime, true);
+      DrawFgQuickSwitch(runtime, text);
+      DrawHdrOutput(text, true);
       DrawRuntimeStatus(card);
     } else if (ui_menu_page == static_cast<int>(PanelPage::UPSCALING)) {
       DrawUnifiedDlssSr(text, runtime);
@@ -45037,6 +45092,14 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
       DrawHdrOutput(text);
       if (hdr::backend.load(std::memory_order_relaxed) == static_cast<uint32_t>(hdr::Backend::HANS)) {
         DrawHdrHansStrength(text);
+      }
+      if (ui_open_driver_settings) ImGui::SetNextItemOpen(true);
+      if (ui::SectionHeader("Driver profile", nullptr, nullptr, false, &reset)) {
+        if (ui_open_driver_settings) {
+          ImGui::SetScrollHereY(0.f);
+          ui_open_driver_settings = false;
+        }
+        DrawFrameGenerationSettings(runtime, text, true);
       }
       if (ui::SectionHeader(ui::text::kHotkeys, nullptr, ui::text::kResetHotkeys,
                             AnyModified({kHotkeySettings}), &reset)) {

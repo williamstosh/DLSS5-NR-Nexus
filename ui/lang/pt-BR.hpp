@@ -496,6 +496,7 @@ inline constexpr Translation kPtBr[] = {
     {"Copies the original official template, without personal changes.", "Copia o modelo oficial original, sem alterações pessoais."},
     {"Personal changes have been automatically saved.", "As alterações pessoais foram salvas automaticamente."},
     {"Restore the Nexus settings on this page. Keep saved profiles and other pages.", "Restaura as configurações Nexus desta página. Mantém os perfis salvos e as outras páginas."},
+    {"Back", "Voltar"},
     {"Overview", "Visão geral"},
     {"Upscaling", "Upscaling"},
     {"Frame Gen", "Geração de quadros"},

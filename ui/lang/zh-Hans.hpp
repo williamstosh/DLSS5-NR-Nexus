@@ -491,6 +491,7 @@ inline constexpr Translation kZhHans[] = {
     {"Copies the original official template, without personal changes.", "复制官方原始模板，不包含个人更改。"},
     {"Personal changes have been automatically saved.", "个人更改已自动保存。"},
     {"Restore the Nexus settings on this page. Keep saved profiles and other pages.", "恢复本页的 Nexus 设置，保留已保存的预设及其他页面设置。"},
+    {"Back", "返回"},
     {"Overview", "概览"},
     {"Upscaling", "超分"},
     {"Frame Gen", "帧生成"},

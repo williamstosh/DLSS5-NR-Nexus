@@ -496,6 +496,7 @@ inline constexpr Translation kRu[] = {
     {"Copies the original official template, without personal changes.", "Копируется исходный официальный шаблон без личных изменений."},
     {"Personal changes have been automatically saved.", "Личные изменения сохранены автоматически."},
     {"Restore the Nexus settings on this page. Keep saved profiles and other pages.", "Восстанавливает настройки Nexus на этой странице. Сохраняет профили и другие страницы."},
+    {"Back", "Назад"},
     {"Overview", "Обзор"},
     {"Upscaling", "Масштабирование"},
     {"Frame Gen", "Генерация кадров"},

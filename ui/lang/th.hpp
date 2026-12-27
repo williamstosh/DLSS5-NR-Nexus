@@ -496,6 +496,7 @@ inline constexpr Translation kTh[] = {
     {"Copies the original official template, without personal changes.", "คัดลอกเทมเพลตทางการต้นฉบับโดยไม่มีการเปลี่ยนแปลงส่วนตัว"},
     {"Personal changes have been automatically saved.", "บันทึกการเปลี่ยนแปลงส่วนตัวโดยอัตโนมัติแล้ว"},
     {"Restore the Nexus settings on this page. Keep saved profiles and other pages.", "คืนค่าการตั้งค่า Nexus ของหน้านี้ โดยเก็บโปรไฟล์และหน้าอื่นไว้"},
+    {"Back", "ย้อนกลับ"},
     {"Overview", "ภาพรวม"},
     {"Upscaling", "อัปสเกล"},
     {"Frame Gen", "สร้างเฟรม"},
