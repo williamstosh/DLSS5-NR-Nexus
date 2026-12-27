@@ -207,21 +207,28 @@ int main() {
         && upstream.color.resource == color.Get() && upstream.depth.resource == depth.Get()
         && upstream.motion.resource == motion.Get() && upstream.motion_jittered && upstream.depth_inverted
         && upstream.jitter_x == .25f && upstream.jitter_y == -.125f && upstream.mv_scale_x == -96.f);
+  // No translation has run. The last accepted original established this
+  // context's ABI, while this packet alone cannot safely identify it.
+  auto partial = frame;
+  partial.depth = {};
+  CHECK(sr::fsr2::abi::Request::Identify(&partial) == 0);
+  CHECK(dispatch(&context, &partial) == 0 && originals == 5 && replacements == 0);
+  CHECK(packets == 2 && ticket.Current() && upstream.motion.resource == motion.Get() && !upstream.depth.resource);
   arm(2);
   enabled = true;
   auto invalid = frame;
   invalid.commands = other.Get();
-  CHECK(dispatch(&context, &invalid) == 0 && originals == 5);
-  CHECK(!ticket.Current() && packets == 1);
-  invalid.commands = deferred.Get();
   CHECK(dispatch(&context, &invalid) == 0 && originals == 6);
+  CHECK(!ticket.Current() && packets == 2);
+  invalid.commands = deferred.Get();
+  CHECK(dispatch(&context, &invalid) == 0 && originals == 7);
   CHECK(!observed());
   invalid = frame;
   invalid.output.descriptor = 1;
-  CHECK(dispatch(&context, &invalid) == 0 && originals == 7);
+  CHECK(dispatch(&context, &invalid) == 0 && originals == 8);
   CHECK(observed());
-  CHECK(observations == 1);  // Same immediate, but the destination is not a texture descriptor.
-  CHECK(dispatch(&context, &frame) == 0 && replacements == 1 && originals == 7);
+  CHECK(observations == 2);  // Same immediate, but the destination is not a texture descriptor.
+  CHECK(dispatch(&context, &frame) == 0 && replacements == 1 && originals == 8);
   CHECK(accepted.source == sr::Source::FFX && accepted.context != 0 && accepted.immediate == commands.Get());
   CHECK(accepted.color.resource == color.Get() && accepted.depth.resource == depth.Get()
         && accepted.motion.resource == motion.Get() && accepted.output.resource == output.Get()
@@ -248,22 +255,27 @@ int main() {
   const auto first = accepted.context;
   CHECK(dispatch(&context, &frame) == 0 && replacements == 2 && !accepted.reset);
   enabled = false;
-  CHECK(dispatch(&context, &frame) == 0 && originals == 8 && original_reset && !frame.reset && retired_count == 1);
-  CHECK(observations == 2 && upstream.context == first && upstream.render_width == 96 && upstream.render_height == 54);
-  CHECK(packets == 2 && ticket.Current() && upstream.reset && upstream.motion.resource == motion.Get());
+  CHECK(dispatch(&context, &frame) == 0 && originals == 9 && original_reset && !frame.reset && retired_count == 1);
+  CHECK(observations == 3 && upstream.context == first && upstream.render_width == 96 && upstream.render_height == 54);
+  CHECK(packets == 3 && ticket.Current() && upstream.reset && upstream.motion.resource == motion.Get());
+  partial = frame;
+  partial.scale_x = 0.f;
+  CHECK(dispatch(&context, &partial) == 0 && originals == 10);
+  CHECK(packets == 4 && ticket.Current() && !upstream.motion.resource && upstream.depth.resource == depth.Get());
   CHECK(destroy(&context) == 0 && retired_count == 2);
   CHECK(!ticket.Current());
   creation.flags = 2 | 32;
   enabled = true;
-  CHECK(create(&context, &creation) == 0 && dispatch(&context, &frame) == 0 && originals == 9);
-  CHECK(packets == 2 && !upstream.motion.resource && !upstream.depth.resource);
+  CHECK(create(&context, &creation) == 0 && dispatch(&context, &frame) == 0 && originals == 11);
+  // The SDK requested display-size vectors but supplied render-size vectors.
+  CHECK(packets == 5 && ticket.Current() && !upstream.motion.resource && upstream.depth.resource == depth.Get());
   frame.motion = bind(high.Get());
   CHECK(dispatch(&context, &frame) == 0 && replacements == 3 && accepted.context != first);
   CHECK(accepted.auto_exposure && !accepted.exposure.resource && !accepted.motion_low_res
         && accepted.motion.resource == high.Get());
   fail = true;
-  CHECK(dispatch(&context, &frame) == sr::fsr2::abi::BACKEND_ERROR && failures == 1 && originals == 9);
-  CHECK(observations == 3 && upstream.context == accepted.context);
+  CHECK(dispatch(&context, &frame) == sr::fsr2::abi::BACKEND_ERROR && failures == 1 && originals == 11);
+  CHECK(observations == 5 && upstream.context == accepted.context);
   sr::provider_activity::original_reader11.store(nullptr);
   sr::provider_activity::fallback<sr::FrameDx11> = nullptr;
   CHECK(destroy(&context) == 0 && retired_count == 3 && wrong_api == 0 && context == 0);
@@ -272,7 +284,7 @@ int main() {
   sr::scene_dx11::Reset();
   sr::fsr2::Sweep();
   sr::fsr2::Uninstall();
-  CHECK(dispatch(&context, &frame) == 0 && originals == 10);
+  CHECK(dispatch(&context, &frame) == 0 && originals == 12);
   std::printf("SR FSR2 DX11 PASS replaced=%d fallback=%d failed=%d retired=%d readback=%d\n",
               replacements, originals, failures, retired_count, static_cast<int>(readback));
 }

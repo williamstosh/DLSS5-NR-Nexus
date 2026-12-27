@@ -323,17 +323,24 @@ int main() {
   input.depth = texture(3);
   CHECK(init(&a, &game) == 0 && !ticket12.Current());
   CHECK(execute(&a, commands, &input) == 0 && ticket12.Current() && upstream.motion_jittered);
+  a.query_error = -2;
+  CHECK(execute(&a, commands, &input) == 0 && ticket12.Current() && unmodified);
+  CHECK(!upstream.motion.resource && upstream.depth.resource == input.depth && !std::isfinite(upstream.jitter_x));
+  a.query_error = 0;
+  input.depth = nullptr;
+  CHECK(execute(&a, commands, &input) == 0 && ticket12.Current() && unmodified);
+  CHECK(upstream.motion.resource == input.motion && !upstream.depth.resource && upstream.motion_low_res);
   native_result = -6;
   CHECK(execute(&a, commands, &input) == -6 && !ticket12.Current());
   native_result = 0;
   sr::provider_activity::original_reader12 = nullptr;
   sr::provider_activity::fallback<sr::FrameDx12> = nullptr;
-  CHECK(native_calls == fallback + 3 && retirements == 4);
+  CHECK(native_calls == fallback + 5 && retirements == 4);
   sr::provider_resolution::Uninstall();
   sr::xess::Uninstall();
   CHECK(!owner());
   enabled = true;
-  CHECK(execute(&a, commands, &input) == 0 && unmodified && native_calls == fallback + 4 && replaced == 8);
+  CHECK(execute(&a, commands, &input) == 0 && unmodified && native_calls == fallback + 6 && replaced == 8);
   std::printf("SR XeSS PASS replaced=%u fallback=%u failed=%u retired=%u\n", replaced, fallback, failures, retirements);
   return 0;
 }

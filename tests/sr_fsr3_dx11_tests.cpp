@@ -347,14 +347,16 @@ int main() {
   request.options.pre_exposure = 0.f;
   CHECK(direct_create(&direct, &standalone) == 0);
   CHECK(direct_ratio(1) == 2.f);
+  const auto combined_ticket = ticket;
   CHECK(direct_dispatch(&direct, &request) == 0 && direct_calls == 1);
+  CHECK(packets == 3 && ticket.Current() && !upstream.motion.resource && upstream.depth.resource == depth.Get());
   CHECK(observations == 3 && upstream.context != first && upstream.output_width == 128 && upstream.output_height == 72);
   request.inputs.motion = bind(high.Get());
   nested_context = &direct;
   nested_frame = &request;
   frame.options.flags = 1;
   CHECK(dispatch(&context, &frame) == 0 && combined_calls == 12 && direct_calls == 2 && replacements == 3);
-  CHECK(!ticket.Current() && packets == 2 && !upstream.motion.resource && !upstream.depth.resource);
+  CHECK(!combined_ticket.Current() && ticket.Current() && packets == 3 && !upstream.motion.resource && !upstream.depth.resource);
   CHECK(observations == 4 && upstream.context == first);  // The outer SDK owns the nested dispatch.
   nested_context = nullptr;
   CHECK(direct_dispatch(&direct, &request) == 0 && replacements == 4 && accepted.reset);

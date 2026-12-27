@@ -414,7 +414,16 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     native::ngx_dlss_evaluate_seen = false;
     native::last_original_guides12 = 0;
     scene::SetEnabled(false);
-    for (const auto provider : {addon::sr::Source::FFX, addon::sr::Source::XESS}) {
+    auto padded_output = gpu.Texture(static_cast<uint32_t>(desc.Width) + 1, desc.Height, desc.Format, NATIVE_INPUT_STATE);
+    for (const auto [provider, inputs] : {std::pair{addon::sr::Source::FFX, Inputs::PAIR},
+                                         std::pair{addon::sr::Source::XESS, Inputs::PAIR},
+                                         std::pair{addon::sr::Source::FFX, Inputs::DEPTH},
+                                         std::pair{addon::sr::Source::XESS, Inputs::MOTION}}) {
+      const bool expect_motion = inputs != Inputs::DEPTH;
+      const bool expect_depth = inputs != Inputs::MOTION;
+      const bool cropped_output = inputs != Inputs::PAIR;
+      auto* const provider_output = cropped_output ? padded_output.Get() : sr_output;
+      const auto returned = cropped_output ? NATIVE_INPUT_STATE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
       auto owner = activity::OriginalContext12::Create();
       bool confirmed = false;
       for (uint32_t i = 0; i != native::kContractDebounceFrames + 12; ++i) {
@@ -422,17 +431,27 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
         auto* list = gpu.list.Get();
         list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
         const auto call = activity::BeginOriginal12(owner);
-        gpu.Transition(sr_output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-        list->CopyResource(sr_output, other_scene.Get());
-        gpu.Transition(sr_output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        gpu.Transition(provider_output, returned, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (cropped_output) {
+          const D3D12_TEXTURE_COPY_LOCATION src{.pResource = other_scene.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                               .SubresourceIndex = 0};
+          const D3D12_TEXTURE_COPY_LOCATION dst{.pResource = provider_output, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                               .SubresourceIndex = 0};
+          list->CopyTextureRegion(&dst, 1, 0, 0, &src, nullptr);
+        } else {
+          list->CopyResource(provider_output, other_scene.Get());
+        }
+        gpu.Transition(provider_output, D3D12_RESOURCE_STATE_COPY_DEST, returned);
         gpu.Transition(other_scene.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, NATIVE_INPUT_STATE);
         const uint32_t width = static_cast<uint32_t>(desc.Width);
         const addon::sr::FrameDx12 frame{
             .source = provider, .context = 42, .command_list = list,
             .color = {other_scene.Get(), NATIVE_INPUT_STATE}, .motion = {game_motion, NATIVE_INPUT_STATE},
-            .depth = {game_depth, NATIVE_INPUT_STATE}, .output = {sr_output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS},
+            .depth = {expect_depth ? game_depth : provider_output, NATIVE_INPUT_STATE},
+            .output = {provider_output, returned, static_cast<uint32_t>(cropped_output), 0},
             .render_width = width, .render_height = desc.Height, .output_width = width, .output_height = desc.Height,
-            .jitter_x = .25f, .jitter_y = -.125f, .mv_scale_x = -2.f, .mv_scale_y = 3.f, .depth_inverted = true};
+            .jitter_x = .25f, .jitter_y = -.125f, .mv_scale_x = expect_motion ? -2.f : 0.f,
+            .mv_scale_y = 3.f, .depth_inverted = true};
         Check(activity::ObserveOriginal12(frame, call), "successful original SR is observed without a substitute");
         gpu.Transition(other_scene.Get(), NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
         const auto candidate = std::ranges::find_if(native::present_guide_sets, [&](const auto& capture) {
@@ -442,9 +461,13 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
         if (captured) {
           Check(!candidate->source_handle && candidate->CurrentSrSource() && candidate->contract.sr_binding.source == provider
                     && candidate->contract.source_feature == NVSDK_NGX_Feature_Reserved_Unknown
-                    && candidate->contract.motion_scale_x == -2.f && candidate->contract.motion_scale_y == 3.f
-                    && candidate->contract.jitter_y == -.125f && candidate->dx12_guide_read
-                    && candidate->native_motion_source == identity(game_motion) && candidate->native_depth_source == identity(game_depth),
+                    && candidate->contract.motion_scale_x == (expect_motion ? -2.f : 0.f)
+                    && candidate->contract.motion_scale_y == 3.f && candidate->contract.jitter_y == -.125f
+                    && candidate->output_width == width && candidate->dx12_full_sr_output == !cropped_output
+                    && candidate->dx12_guide_read && candidate->NrSnapshots().motion == expect_motion
+                    && candidate->NrSnapshots().depth == expect_depth
+                    && candidate->native_motion_source == (expect_motion ? identity(game_motion) : 0)
+                    && candidate->native_depth_source == (expect_depth ? identity(game_depth) : 0),
                 "the provider recording keeps its own identity and exact guide contract");
         }
         const auto packet = captured ? candidate->dx12_guide_read : nullptr;
@@ -466,12 +489,14 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
         const auto& stream = native::present_streams.at(&output);
         Check(!native::ngx_dlss_evaluate_seen.load(), "an original FSR/XeSS pass does not impersonate a game DLSS evaluation");
         if (expired) {
-          Check(stream.consumed_serial != serial && actual_motion != packet->motion.Get() && actual_depth != packet->depth.Get(),
-                "an expired SDK context cannot supply a later Present");
-        } else if (packet && packet->motion && packet->depth && actual_motion == packet->motion.Get()
-                   && actual_depth == packet->depth.Get()) {
+          Check(stream.consumed_serial != serial && (!expect_motion || actual_motion != packet->motion.Get())
+                    && (!expect_depth || actual_depth != packet->depth.Get()), "an expired SDK context cannot supply a later Present");
+        } else if (packet && (expect_motion ? packet->motion && actual_motion == packet->motion.Get()
+                                            : actual_motion == stream.fixed_guides.motion)
+                   && (expect_depth ? packet->depth && actual_depth == packet->depth.Get()
+                                    : actual_depth == stream.fixed_guides.depth)) {
           Check(stream.consumed_serial == serial && packet->forwarded_with_receipt.load()
-                    && packet->producer_queue.Get() == gpu.queue.Get(), "original SDK NR uses the current ordered private pair");
+                    && packet->producer_queue.Get() == gpu.queue.Get(), "original SDK NR uses the current ordered private guides");
           confirmed = true;
         }
         finish();

@@ -22,6 +22,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -2395,6 +2396,16 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         addon::scene_motion_comparison = 0;
         addon::present_guides = 0u;
         frame(false, feature.render->slots[0].handle);
+        // The failed evaluation retired the Render handle. During its
+        // backoff, Lite can still read the next successful game SR.
+        addon::stack_passes = 1;
+        idle.presented_acquire = idle.acquire_id;
+        ++primary->images.front().acquire_id;
+        frame(false);
+        const auto after_failure = addon::vk::SubmittedPresentGuides(primary->images.front(), exact_view);
+        Check(!exact_view && after_failure.HasMotion() && after_failure.depth.buffer,
+              "Lite fallback retains both fields on the sole acquired intermediate after Render failure");
+        check_lite(primary, true);
         destroy_color();
       } catch (...) {
         destroy_color();
@@ -3009,9 +3020,18 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           addon::hooks_enabled = hooks;
           return finish;
         };
-        struct SdkCase { bool success, intermediate, xess = false; };
-        for (const auto [success, intermediate, xess] : {SdkCase{false, false}, SdkCase{true, false},
-            SdkCase{false, true}, SdkCase{true, true}, SdkCase{true, true, true}}) {
+        enum class FieldCase { PAIR, NO_SCALE, NO_MOTION, NO_DEPTH, BAD_JITTER, NOT_JITTERED };
+        struct SdkCase { bool success, intermediate, xess = false; FieldCase fields = FieldCase::PAIR; };
+        addon::vk::PresentTexture padded(&device, {width + 8, height + 8}, format::r8g8b8a8_unorm, true);
+        const auto prior_lite = addon::lite_automatic_requested.load();
+        const auto prior_passes = addon::stack_passes.load();
+        const auto prior_scale = addon::nr_resolution_scale.load();
+        const auto prior_follow = addon::nr_follow_input_res.load();
+        for (const auto [success, intermediate, xess, fields] : {SdkCase{false, false}, SdkCase{true, false},
+            SdkCase{false, true}, SdkCase{true, true}, SdkCase{true, true, false, FieldCase::NO_SCALE},
+            SdkCase{true, true, false, FieldCase::NO_MOTION}, SdkCase{true, true, false, FieldCase::NO_DEPTH},
+            SdkCase{true, true, false, FieldCase::BAD_JITTER}, SdkCase{true, true, false, FieldCase::NOT_JITTERED},
+            SdkCase{true, true, true}}) {
           auto& sdk_output = intermediate ? output : target;
           if (xess) {
             const auto view = [](const sr::ResourceVk& sdk) {
@@ -3027,26 +3047,63 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
                       fallback.mv_scale_x, fallback.mv_scale_y}, inputs), "decode the game's XeSS views");
             inputs.command = context.command_buffer;
           }
-          fallback.output.image = sdk_output.ngx.Resource.ImageViewInfo.Image;
-          fallback.output.view = sdk_output.ngx.Resource.ImageViewInfo.ImageView;
+          const auto& destination = xess ? padded.image : sdk_output.image;
+          const auto& view = xess ? padded.view : sdk_output.view;
+          fallback.output.image = device.NativeImage(destination);
+          fallback.output.view = vk_test::NativeHandle<VkImageView>(view.handle);
+          if (xess) {
+            fallback.output.width = width + 8;
+            fallback.output.height = height + 8;
+            fallback.output.x = 3;
+            fallback.output.y = 4;
+            fallback.motion.x = 2;
+            fallback.depth.y = 1;
+            addon::lite_automatic_requested = true;
+            addon::hook_point = addon::kHookRender;
+            addon::stack_passes = 1;
+            addon::nr_follow_input_res = false;
+            addon::nr_resolution_scale = renodx::addons::dlss5::profiles::kLiteResolutionScale;
+            Check(addon::LiteAutomatic(), "Lite can receive an original SDK's fields at Present");
+          }
           ++transferred.acquire_id;
           begin_frame();
-          Check(!prepare(inputs), "no copy without current layout evidence");
+          const bool transfer_motion = fields == FieldCase::NO_DEPTH;
+          fallback.motion.layout = transfer_motion ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+          auto request = transfer_motion ? sr::provider_activity::IndependentInputsVk(fallback, inputs.runtime) : inputs;
+          Check(!prepare(request), "no copy without current layout evidence");
           for (const auto* guide : {&depth, &motion}) {
             command_list.barrier(1, &guide->image, &sampled, &copy_dest);
             const float values[] = {.25f, -.5f, 0.f, 0.f};
             command_list.clear_unordered_access_view_float(guide->view, values, 0, nullptr);
-            command_list.barrier(1, &guide->image, &copy_dest, &sampled);
+            const auto ready = transfer_motion && guide == &motion ? copy_source : sampled;
+            command_list.barrier(1, &guide->image, &copy_dest, &ready);
             const VkImageMemoryBarrier transition{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                .newLayout = ready == copy_source ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .image = guide->ngx.Resource.ImageViewInfo.Image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
             addon::vk::ObserveImageBarriers(context.command_buffer, 1, &transition);
           }
           auto alias = inputs;
-          alias.depth.image = alias.motion.image;
-          Check(!prepare(alias), "an alias cannot establish two fields");
-          auto finish = prepare(inputs);
+          alias.depth.image = alias.motion.image = vk_test::ApiHandle(fallback.output.image);
+          Check(!prepare(alias), "the destination cannot supply either input");
+          if (fields == FieldCase::NO_SCALE) request.motionScaleX = 0.f;
+          if (fields == FieldCase::NO_MOTION) {
+            request.motion = {};
+            request.motionWidth = request.motionHeight = 0;
+          }
+          if (transfer_motion) {
+            request.depth = request.motion;
+            const auto declared = std::exchange(fallback.motion.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            request.motion.layout = fallback.motion.layout;
+            Check(!prepare(request), "the observed transfer source must match the SDK layout");
+            request.motion.layout = fallback.motion.layout = declared;
+          }
+          if (fields == FieldCase::BAD_JITTER || fields == FieldCase::NOT_JITTERED) {
+            request.jitterX = std::numeric_limits<float>::quiet_NaN();
+            request.jitteredMotion = fields == FieldCase::BAD_JITTER;
+          }
+          auto finish = prepare(request);
           Check(bool(finish), "reserve one SDK copy on the active acquisition");
           const auto at = std::ranges::find_if(transferred.native_guides, [&](const auto& record) {
             return record->game_sr.original_sdk && record->prefix_color == fallback.output.image && !record->acquire
@@ -3054,31 +3111,57 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           });
           Check(at != transferred.native_guides.end(), "SDK reservation belongs to the active recording");
           const auto record = *at;
-          Check(!record->SubmittedGuides().HasMotion(), "pre-call copies stay private");
+          Check(!record->SubmittedGuides().HasMotion() && !record->SubmittedGuides().depth.buffer, "pre-call copies stay private");
           if (success) {
-            command_list.barrier(1, &sdk_output.image, &storage, &copy_dest);
-            command_list.clear_unordered_access_view_float(sdk_output.view, game_clear, 0, nullptr);
-            command_list.barrier(1, &sdk_output.image, &copy_dest, &storage);
+            const auto initial = xess ? undefined : storage;
+            command_list.barrier(1, &destination, &initial, &copy_dest);
+            command_list.clear_unordered_access_view_float(view, game_clear, 0, nullptr);
+            command_list.barrier(1, &destination, &copy_dest, &storage);
           }
           finish(success);
-          Check(!record->SubmittedGuides().HasMotion(), "SDK return alone is not queue acceptance");
+          if (transfer_motion) {
+            // The game can immediately reuse its source in its declared layout.
+            const VkBufferImageCopy region{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                           .imageExtent = {1, 1, 1}};
+            context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(
+                context.command_buffer, fallback.motion.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &region);
+            command_list.barrier(1, &motion.image, &copy_source, &sampled);
+          }
+          Check(!record->SubmittedGuides().HasMotion() && !record->SubmittedGuides().depth.buffer,
+                "SDK return alone is not queue acceptance");
           vk_test::Require(context.DeviceProc<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(context.command_buffer),
                            "end original SDK copy");
           SubmitRecordedAndWait(context, true);
+          if (transfer_motion) {
+            const float expected[] = {.25f, -.5f};
+            Check(std::memcmp(pixels, expected, sizeof(expected)) == 0, "original transfer source retains its motion vector");
+          }
           bool exact = false;
           const auto guides = addon::vk::SubmittedPresentGuides(transferred, exact);
+          const bool has_motion = success && fields != FieldCase::NO_SCALE && fields != FieldCase::NO_MOTION
+              && fields != FieldCase::BAD_JITTER;
+          const bool has_depth = success && fields != FieldCase::NO_DEPTH;
           Check(exact == (success && !intermediate) && addon::vk::HasSubmittedSr(transferred) == success
-                    && guides.HasMotion() == success
-                    && (guides.depth.buffer != VK_NULL_HANDLE) == success, "only successful submitted SDK calls publish either field");
+                    && guides.HasMotion() == has_motion && (guides.depth.buffer != VK_NULL_HANDLE) == has_depth,
+                "a valid SDK field survives an unavailable or unusable sibling");
           if (success) {
-            Check(guides.depth_inverted && guides.motion_to_uv_x == -.25f && guides.motion_to_uv_y == .5f
-                      && guides.jitter_known && guides.jitter_u == .03125f, "upstream motion units, jitter and depth direction survive transfer");
+            Check((!has_depth || guides.depth_inverted)
+                      && (!has_motion || (guides.motion_to_uv_x == -.25f && guides.motion_to_uv_y == .5f))
+                      && guides.jitter_known == std::isfinite(request.jitterX)
+                      && (!guides.jitter_known || guides.jitter_u == .03125f),
+                  "upstream motion units, jitter availability and depth direction survive transfer");
+            if (xess) Check(addon::vk::TakeLitePresentVk(*window, transferred),
+                            "the padded original XeSS output has no pre-SR NR delivery to veto Lite");
             SubmitRecordedAndWait(context, true);
             const auto replay = addon::vk::SubmittedPresentGuides(transferred, exact);
             Check(!replay.HasMotion() && !replay.depth.buffer,
                   "a real command-buffer replay revokes original SDK guides");
           }
         }
+        addon::lite_automatic_requested = prior_lite;
+        addon::stack_passes = prior_passes;
+        addon::nr_resolution_scale = prior_scale;
+        addon::nr_follow_input_res = prior_follow;
         addon::enabled = false;
         window->nr_capable = previous_nr;
         addon::temporal_vulkan_present_ready = previous_ready;

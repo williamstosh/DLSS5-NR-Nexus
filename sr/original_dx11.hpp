@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 
@@ -24,10 +25,14 @@ inline bool ValidateResources11(FrameDx11& frame, const void* identity, bool rea
   using renodx::utils::directx::NativeIdentity;
   std::array<ID3D11Resource*, 6> resources{};
   size_t count = 0;
+  bool alias = false;
   const auto bind = [&](ResourceDx11* region, uint32_t width, uint32_t height, bool output = false) {
     if (!region->resource) return false;
     NativeFromReShadeProxy(&region->resource);
-    if (std::ranges::find(resources, region->resource) != resources.end()) return false;
+    if (std::ranges::find(resources, region->resource) != resources.end()) {
+      alias = true;
+      return false;
+    }
     resources[count++] = region->resource;
     ComPtr<ID3D11Texture2D> texture;
     if (FAILED(region->resource->QueryInterface(IID_PPV_ARGS(&texture)))) return false;
@@ -40,13 +45,25 @@ inline bool ValidateResources11(FrameDx11& frame, const void* identity, bool rea
         && desc.Width >= uint64_t(region->x) + width && desc.Height >= uint64_t(region->y) + height
         && (read_only || (desc.BindFlags & (output ? D3D11_BIND_UNORDERED_ACCESS : D3D11_BIND_SHADER_RESOURCE)) != 0);
   };
-  return bind(&frame.color, frame.render_width, frame.render_height)
-      && bind(&frame.depth, frame.render_width, frame.render_height)
-      && bind(&frame.motion, frame.motion_low_res ? frame.render_width : frame.output_width,
-               frame.motion_low_res ? frame.render_height : frame.output_height)
-      && bind(&frame.output, frame.output_width, frame.output_height, true)
-      && (read_only || ((!frame.exposure.resource || (!frame.exposure.x && !frame.exposure.y && bind(&frame.exposure, 1, 1)))
-                        && (!frame.bias.resource || bind(&frame.bias, frame.render_width, frame.render_height))));
+  if (!bind(&frame.color, frame.render_width, frame.render_height)) return false;
+  const bool depth = bind(&frame.depth, frame.render_width, frame.render_height);
+  if (!read_only && !depth) return false;
+  const bool motion = bind(&frame.motion, frame.motion_low_res ? frame.render_width : frame.output_width,
+                           frame.motion_low_res ? frame.render_height : frame.output_height);
+  if ((!read_only && !motion) || alias || !bind(&frame.output, frame.output_width, frame.output_height, true)) return false;
+  if (!read_only) {
+    return (!frame.exposure.resource || (!frame.exposure.x && !frame.exposure.y && bind(&frame.exposure, 1, 1)))
+        && (!frame.bias.resource || bind(&frame.bias, frame.render_width, frame.render_height));
+  }
+  // Aliases contradict the source roles. A missing or unusable guide
+  // affects just that field, including a missing FFX motion multiplier.
+  if (!depth) frame.depth = {};
+  if (!motion || !std::isfinite(frame.mv_scale_x) || !std::isfinite(frame.mv_scale_y)
+      || !frame.mv_scale_x || !frame.mv_scale_y
+      || (frame.motion_jittered && (!std::isfinite(frame.jitter_x) || !std::isfinite(frame.jitter_y)))) {
+    frame.motion = {};
+  }
+  return frame.depth.resource || frame.motion.resource;
 }
 
 namespace provider_activity {

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <new>
@@ -29,6 +30,19 @@ inline OriginalCall12 BeginOriginal12(const std::shared_ptr<OriginalContext12>& 
   const auto configuration = reader ? reader->requested() : 0;
   if (!configuration) return {};
   return {context, context->latest.fetch_add(1, std::memory_order_acq_rel) + 1, configuration};
+}
+
+// The copy restores the caller's declared state. The shader reads a private clone.
+inline bool OriginalGuideCopyState12(D3D12_RESOURCE_STATES state) noexcept {
+  return game_inputs::ComputeReadable(state) || state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+      || state == D3D12_RESOURCE_STATE_COPY_SOURCE;
+}
+
+inline void FilterOriginalMotion12(FrameDx12& frame) noexcept {
+  if (!game_inputs::UsableScale(frame.mv_scale_x, frame.mv_scale_y)
+      || (frame.motion_jittered && (!std::isfinite(frame.jitter_x) || !std::isfinite(frame.jitter_y)))) {
+    frame.motion = {};
+  }
 }
 
 inline bool ObserveOriginal12(const FrameDx12& frame, const OriginalCall12& call) noexcept {

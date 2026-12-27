@@ -236,7 +236,7 @@ inline Dimensions OutputSize(const Context& entry, const DispatchInfo& request) 
 }
 
 template <typename Frame>
-bool Describe(const Context& entry, const DispatchInfo& request, Frame* frame) noexcept {
+bool Describe(const Context& entry, const DispatchInfo& request, Frame* frame, bool original_guides = false) noexcept {
   const auto render = request.render;
   const auto output = OutputSize(entry, request);
   // FFX already supplies a signed current-to-previous multiplier in pixels
@@ -255,11 +255,18 @@ bool Describe(const Context& entry, const DispatchInfo& request, Frame* frame) n
             .dynamic_resolution = (entry.flags & DYNAMIC_RESOLUTION) != 0,
             .reset = request.reset || entry.previous != DispatchResult::SUCCESS,
             .size_owner = entry.sizing ? entry.sizing->id : 0};
-  const bool valid = request.commands != nullptr && request.header.next == nullptr && request.flags == 0
-      && render.width != 0 && render.height != 0 && render.width <= entry.max_render.width
-      && render.height <= entry.max_render.height && output.width >= render.width && output.height >= render.height
-      && output.width <= entry.max_output.width && output.height <= entry.max_output.height
-      && std::isfinite(frame->jitter_x) && std::isfinite(frame->jitter_y)
+  if (!request.commands || request.header.next || request.flags || !render.width || !render.height || render.width > entry.max_render.width
+      || render.height > entry.max_render.height || output.width < render.width || output.height < render.height
+      || output.width > entry.max_output.width || output.height > entry.max_output.height) return false;
+  if (original_guides) {
+    if (!Bind(request.output, output, &frame->output)) return false;
+    frame->reset = request.reset;
+    Bind(request.color, render, &frame->color);
+    Bind(request.depth, render, &frame->depth);
+    Bind(request.motion, frame->motion_low_res ? render : output, &frame->motion);
+    return true;
+  }
+  const bool valid = std::isfinite(frame->jitter_x) && std::isfinite(frame->jitter_y)
       && std::isfinite(frame->mv_scale_x) && std::isfinite(frame->mv_scale_y)
       && frame->mv_scale_x != 0.f && frame->mv_scale_y != 0.f
       && std::isfinite(frame->pre_exposure) && frame->pre_exposure > 0.f
@@ -273,6 +280,19 @@ bool Describe(const Context& entry, const DispatchInfo& request, Frame* frame) n
   // composition mask has no equivalent input in DLSS SR.
   Bind(request.reactive, render, &frame->bias);
   return true;
+}
+
+inline void ValidateOriginalGuides(const DispatchInfo& request, FrameDx12* frame) noexcept {
+  // The original color is used only to reject a guide aliased with the color.
+  frame->color.resource = static_cast<ID3D12Resource*>(request.color.image);
+  const auto validate = [](const Resource& input, ResourceDx12& guide) {
+    uint32_t returned = 0;
+    if (guide.resource && (!game_inputs::FfxState(input.state, returned) || returned != guide.state
+                           || !provider_activity::OriginalGuideCopyState12(guide.state))) guide = {};
+  };
+  validate(request.motion, frame->motion);
+  validate(request.depth, frame->depth);
+  provider_activity::FilterOriginalMotion12(*frame);
 }
 
 inline bool Commands(const Context& entry, const DispatchInfo& request, FrameDx12* frame) noexcept {
@@ -355,15 +375,16 @@ uint32_t Dispatch(void** context, const Header* description) {
         DispatchInfo request;
         std::memcpy(&request, input, sizeof(request));
         FrameVk frame;
-        if (MapFrame(entry, request, &frame)) {
+        if (Describe(entry, request, &frame, true) && Commands(entry, request, &frame)) {
           game_inputs::abi::ffx::DispatchUpscale sdk;
           static_assert(sizeof(sdk) == sizeof(request)
                         && offsetof(DispatchInfo, motion_scale) == offsetof(decltype(sdk), motionVectorScale));
           std::memcpy(&sdk, &request, sizeof(sdk));
           game_inputs::CallVk guides;
-          if (!game_inputs::ReadFfxVk(sdk, {true, entry.flags, frame.output_width, frame.output_height}, guides)) {
-            finish = reader->prepare(frame, guides);
+          if (game_inputs::ReadFfxVk(sdk, {true, entry.flags, frame.output_width, frame.output_height}, guides)) {
+            guides = provider_activity::IndependentInputsVk(frame, game_inputs::Runtime::eFsr);
           }
+          finish = reader->prepare(frame, guides);
         }
       }
     }
@@ -382,15 +403,9 @@ uint32_t Dispatch(void** context, const Header* description) {
       DispatchInfo submitted;
       std::memcpy(&submitted, input, sizeof(submitted));
       if constexpr (std::is_same_v<decltype(frame), FrameDx12>) {
-        if (ticket.configuration && MapFrame(entry, submitted, &frame)) {
-          // FFX restores the states supplied by the caller. Check the
-          // provider mapping against the game-input contract before copying.
-          uint32_t motion = 0, depth = 0, output = 0;
-          frame.reset = submitted.reset;
-          if (game_inputs::FfxState(submitted.motion.state, motion) && motion == frame.motion.state
-              && game_inputs::FfxState(submitted.depth.state, depth) && depth == frame.depth.state
-              && game_inputs::FfxState(submitted.output.state, output) && output == frame.output.state
-              && provider_activity::ObserveOriginal12(frame, ticket)) return;
+        if (ticket.configuration && Describe(entry, submitted, &frame, true) && Commands(entry, submitted, &frame)) {
+          ValidateOriginalGuides(submitted, &frame);
+          if (provider_activity::ObserveOriginal12(frame, ticket)) return;
         }
       }
       frame = {};

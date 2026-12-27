@@ -2102,34 +2102,43 @@ int main(int argc, char** argv) {
         Check(provider != nullptr, "allocate original FFX fixture context");
         const auto padded = make_texture(full.width + 8, full.height, DXGI_FORMAT_R16G16B16A16_FLOAT,
             D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, nullptr, 0);
-        const auto original_frame = [&](bool second_view, bool failed, bool ffx = false, bool without_timeline = false) {
+        enum class Guides11 { PAIR, MOTION, DEPTH, PADDED };
+        const auto original_frame = [&](bool second_view, bool failed, bool ffx = false, bool without_timeline = false,
+                                        Guides11 fields = Guides11::PAIR) {
+          const bool expect_motion = fields != Guides11::DEPTH;
+          const bool expect_depth = fields != Guides11::MOTION;
+          const bool padded_output = (ffx && without_timeline) || fields == Guides11::PADDED;
           for (uint32_t i = 0; i < native::kContractDebounceFrames + 8; ++i) {
             ++native::present_generation;
             const auto calls = model_calls;
-            const auto copies = copy_backs;
             auto inputs = sr;
-            inputs.Set(NVSDK_NGX_Parameter_Output, static_cast<ID3D11Resource*>(private_output.Get()));
+            inputs.Set(NVSDK_NGX_Parameter_Output, static_cast<ID3D11Resource*>(padded_output ? padded.Get() : private_output.Get()));
             inputs.Set(NVSDK_NGX_Parameter_Jitter_Offset_X, .25f);
             inputs.Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, -.25f);
             uint64_t sequence = 0;
             if (ffx) {
               const auto ticket = activity::BeginOriginal11(provider);
               const activity::OriginalScope11 section(ticket, raw_context);
-              const upscaler::FrameDx11 frame{.source = upscaler::Source::FFX, .context = 79, .immediate = raw_context,
+              upscaler::FrameDx11 frame{.source = upscaler::Source::FFX, .context = 79, .immediate = raw_context,
                   .color = {output.Get()}, .motion = {guide.Get()}, .depth = {present_depth.Get()},
-                  .output = {without_timeline ? padded.Get() : private_output.Get()},
+                  .output = {padded_output ? padded.Get() : private_output.Get()},
                   .render_width = full.width, .render_height = full.height,
                   .output_width = full.width, .output_height = full.height, .jitter_x = .25f, .jitter_y = -.25f};
               auto alias = frame;
               alias.depth = alias.color;
               Check(section.Ready() && !section.Observe(alias), "an aliased original descriptor grants no guide read");
               raw_context->UpdateSubresource(private_output.Get(), 0, nullptr, output_pixels.data(), full.width * 8, 0);
-              if (without_timeline) raw_context->CopySubresourceRegion(padded.Get(), 0, 0, 0, 0, private_output.Get(), 0, nullptr);
+              if (padded_output) raw_context->CopySubresourceRegion(padded.Get(), 0, 0, 0, 0, private_output.Get(), 0, nullptr);
+              if (!expect_motion) frame.mv_scale_y = 0.f;
+              if (!expect_depth) frame.depth = {};
               Check(section.Observe(frame), "an accepted FFX original uses the same private Bridge capture");
               sequence = ticket.sequence;
             } else {
               Check(NVSDK_NGX_SUCCEED(native::Ngx11Evaluate(0, "original offscreen NGX", context.Get(), sr_handle, &inputs, [&] {
                       raw_context->UpdateSubresource(private_output.Get(), 0, nullptr, output_pixels.data(), full.width * 8, 0);
+                      if (padded_output) {
+                        raw_context->CopySubresourceRegion(padded.Get(), 0, 0, 0, 0, private_output.Get(), 0, nullptr);
+                      }
                       return NVSDK_NGX_Result_Success;
                     })), "registered game SR finishes without a translation scope");
               sequence = native::features.at(sr_handle).sr_sequence;
@@ -2138,7 +2147,9 @@ int main(int argc, char** argv) {
               return set.source_handle == (ffx ? nullptr : sr_handle) && set.sr_sequence == sequence && set.serial
                   && (!ffx || (set.provider11.sequence == sequence && set.contract.sr_binding.source == upscaler::Source::FFX));
             });
-            Check(capture != std::end(native::present_guide_sets) && capture->motion11 && capture->depth11
+            Check(capture != std::end(native::present_guide_sets)
+                      && (capture->motion11 != nullptr) == expect_motion && (capture->depth11 != nullptr) == expect_depth
+                      && (capture->native_motion_source != 0) == expect_motion && (capture->native_depth_source != 0) == expect_depth
                       && !capture->output && !capture->dx11_ordered_sr_output && !capture->dx11_scene.color,
                   "an ordinary candidate acquires no direct output, translated scene or FG rights");
             if (second_view) {
@@ -2152,7 +2163,9 @@ int main(int argc, char** argv) {
               Check(NVSDK_NGX_FAILED(native::Ngx11Evaluate(0, "failed later call", context.Get(), sr_handle, &inputs,
                     [] { return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature; })), "a failed later call invalidates the sequence");
             }
-            if (ffx && without_timeline) {
+            if (padded_output) {
+              Check(capture->output_width == full.width && capture->output_height == full.height,
+                    "ordinary NR uses the SDK active view, not the padded allocation");
               const D3D11_BOX area{0, 0, 0, full.width, full.height, 1};
               raw_context->CopySubresourceRegion(backbuffer, 0, 0, 0, 0, padded.Get(), 0, &area);
               Check(!capture->dx11_full_sr_output, "the SDK grid need not fill the allocation used by the compositor");
@@ -2177,11 +2190,18 @@ int main(int argc, char** argv) {
                 capture->sr_configuration = 0;
                 capture->dx11_full_sr_output = false;
               }
-              Check(!stream.scene_observing, "the SDK pair already supplies the requested scene fields");
+              if (expect_motion && expect_depth) {
+                Check(!stream.scene_observing, "the SDK pair already supplies the requested scene fields");
+              }
             }
             Check(native::ConflictingNrCapture11(stream, *capture, immediate, identity, buffer) == !accept
                       && native::ConflictingNrCapture11(stream, *capture, device.Get(), identity, buffer),
                 "only a conflicting immediate, superseding pass or invalidated lifetime blocks the current SDK pair");
+            // The game's padded composition also uses CopySubresourceRegion.
+            // Count only the Bridge's later copy into the application buffer.
+            const auto copies = copy_backs;
+            auto* const copied_motion = capture->motion11;
+            auto* const copied_depth = capture->depth11;
             native::RunPresentPath(&application.queue, &application, false, native::OrdinaryPresentColorTurn::PRESENT);
             native::EndOrdinaryPresentAttempt(attempt);
             if (accept) rate::DestroyPresentOutput(other);
@@ -2191,17 +2211,26 @@ int main(int argc, char** argv) {
             const auto receipt = nr_receipt();
             if (!without_timeline) {
               Check(receipt.sequence == stream.application_sequence
-                        && receipt.motion == (accept ? scene::Source::GAME : scene::Source::NEUTRAL)
-                        && receipt.depth == (accept ? scene::Source::GAME : scene::Source::PLANE),
+                        && receipt.motion == (accept && expect_motion ? scene::Source::GAME : scene::Source::NEUTRAL)
+                        && receipt.depth == (accept && expect_depth ? scene::Source::GAME : scene::Source::PLANE),
                     "the active application reports only the resources actually delivered");
             }
-            Check(model_calls == calls + 1 && copy_backs == copies + 1
-                      && params::GetD3D11Resource(&stream.parameters, NVSDK_NGX_Parameter_MotionVectors)
-                          == (accept ? capture->motion11 : stream.neutral_motion11)
-                      && params::GetD3D11Resource(&stream.parameters, NVSDK_NGX_Parameter_Depth)
-                          == (accept ? capture->depth11 : stream.neutral_depth11)
-                      && model_observations.back().motion == twins.motion12 && model_observations.back().depth == twins.depth12,
-                "the Bridge model receives exactly this application's original pair or the fixed guides");
+            const auto* input_motion = params::GetD3D11Resource(&stream.parameters, NVSDK_NGX_Parameter_MotionVectors);
+            const auto* input_depth = params::GetD3D11Resource(&stream.parameters, NVSDK_NGX_Parameter_Depth);
+            const auto& actual = model_observations.back();
+            std::cout << "OBS Bridge original ffx=" << ffx << " multiple=" << second_view << " failed=" << failed
+                      << " timeline=" << !without_timeline << " fields=" << static_cast<int>(fields)
+                      << " calls=" << model_calls - calls << " copies=" << copy_backs - copies
+                      << " app=" << (input_motion == copied_motion) << (input_depth == copied_depth)
+                      << " neutral=" << (input_motion == stream.neutral_motion11) << (input_depth == stream.neutral_depth11)
+                      << " twins=" << (actual.motion == twins.motion12) << (actual.depth == twins.depth12) << '\n';
+            Check(model_calls == calls + 1 && copy_backs == copies + 1, "one NR model and one Bridge copy-back");
+            Check(input_motion == (accept && expect_motion ? copied_motion : stream.neutral_motion11),
+                  "the Bridge reads the current game's motion or the fixed motion texture");
+            Check(input_depth == (accept && expect_depth ? copied_depth : stream.neutral_depth11),
+                  "the Bridge reads the current game's depth or the fixed depth texture");
+            Check(actual.motion == twins.motion12 && actual.depth == twins.depth12,
+                  "the NR model reads both Bridge twins");
             return;
           }
           Check(false, "original offscreen NGX reaches actual single-pass copy-back");
@@ -2209,6 +2238,9 @@ int main(int argc, char** argv) {
         scene::SetEnabled(false);
         original_frame(false, false, false, true);
         original_frame(false, false, true, true);
+        original_frame(false, false, true, false, Guides11::DEPTH);
+        original_frame(false, false, true, false, Guides11::MOTION);
+        original_frame(false, false, false, false, Guides11::PADDED);
         original_frame(false, false);
         original_frame(true, false);
         original_frame(false, true);

@@ -186,6 +186,17 @@ int32_t Dispatch(void* context, const void* description) {
   provider_activity::OriginalCall12 ticket;
   provider_activity::OriginalCall ticket11;
   ID3D11Resource* upstream_output = nullptr;
+  // Original-only dispatches bypass the translator's layout cache below.
+  // An absent guide on a later call cannot identify the wire layout by
+  // itself. Retain it only after a successful, observed SDK call, on the
+  // exact context lifetime that supplied the unambiguous descriptor pair.
+  const auto remember = [&](size_t stride) {
+    if (entry.stride || !stride) return;
+    contexts.modify_if(Key{slot.generation, context}, [&](auto& pair) {
+      auto& live = pair.second;
+      if (live.lifetime == entry.lifetime && !live.stride) live.stride = stride;
+    });
+  };
   const auto forward = [&](const void* input) {
     hooks.Count(&ProviderCounters::forwarded);
     const void* commands = nullptr;
@@ -207,9 +218,11 @@ int32_t Dispatch(void* context, const void* description) {
           auto frame = Describe<FrameVk>(entry, values);
           frame.physical_device = entry.vulkan.physical;
           frame.get_device_proc_addr = entry.vulkan.proc;
-          if (abi::Valid(values, entry.maximum, entry.display)
-              && !game_inputs::ReadFsr2Vk(sdk, {true, entry.flags, entry.display.width, entry.display.height}, guides)
-              && vk::MapFrame(request, values, entry.device, &frame)) {
+          if (abi::ValidExtent(values, entry.maximum, entry.display)
+              && vk::MapInputs(request, values, entry.device, &frame, false, true)) {
+            if (game_inputs::ReadFsr2Vk(sdk, {true, entry.flags, entry.display.width, entry.display.height}, guides)) {
+              guides = provider_activity::IndependentInputsVk(frame, game_inputs::Runtime::eFsr2);
+            }
             finish = reader->prepare(frame, guides);
           }
         }
@@ -218,6 +231,7 @@ int32_t Dispatch(void* context, const void* description) {
     const auto status = original(context, input);
     if (finish) {
       finish(status == 0);
+      if (status == 0) remember(abi::NAMED);
       return status;
     }
     if (status != 0 || !entry.device) return status;
@@ -232,12 +246,12 @@ int32_t Dispatch(void* context, const void* description) {
           const auto values = submitted.Values();
           auto original_frame = Describe<FrameDx12>(entry, values);
           original_frame.reset = values.reset != 0;
-          uint32_t motion = 0, depth = 0;
-          if (abi::Valid(values, entry.maximum, entry.display)
-              && map(submitted, values, entry.device, &original_frame, false)
-              && game_inputs::Fsr2State(submitted.Read(2).state, motion) && motion == original_frame.motion.state
-              && game_inputs::Fsr2State(submitted.Read(1).state, depth) && depth == original_frame.depth.state
-              && provider_activity::ObserveOriginal12(original_frame, ticket)) return;
+          if (abi::ValidExtent(values, entry.maximum, entry.display)
+              && dx12::MapOriginalFrame(submitted, values.render, entry.device, &original_frame)
+              && provider_activity::ObserveOriginal12(original_frame, ticket)) {
+            remember(stride);
+            return;
+          }
         }
       }
       if constexpr (std::is_same_v<decltype(frame), FrameDx11>) {
@@ -245,9 +259,12 @@ int32_t Dispatch(void* context, const void* description) {
           const auto values = submitted.Values();
           auto original_frame = Describe<FrameDx11>(entry, values);
           original_frame.reset = values.reset != 0;
-          if (abi::Valid(values, entry.maximum, entry.display)
-              && map(submitted, values, entry.device, &original_frame, false)
-              && section.Observe(original_frame)) return;
+          if (abi::ValidExtent(values, entry.maximum, entry.display)
+              && dx11::MapOriginal(submitted, values, entry.device, &original_frame)
+              && section.Observe(original_frame)) {
+            remember(stride);
+            return;
+          }
         }
       }
       if (!map(submitted, abi::Parameters{}, entry.device, &frame, true)) return;

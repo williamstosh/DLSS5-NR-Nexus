@@ -4126,7 +4126,10 @@ inline void CapturePresentGuides12(
   if (provider) {
     const auto& frame = provider->frame;
     OriginalGuideContract(frame, provider->generation, contract);
-    full_sr_output = true;
+    contract.has_jitter = std::isfinite(frame.jitter_x) && std::isfinite(frame.jitter_y);
+    contract.has_motion_scale_x = contract.has_motion_scale_y = motion != nullptr;
+    full_sr_output = frame.output_width == output_desc.Width && frame.output_height == output_desc.Height
+        && frame.output.x == 0 && frame.output.y == 0;
   } else {
     contract = DeriveFeatureState(parameters);
     D3D12_RESOURCE_DESC color_desc = {};
@@ -4163,10 +4166,13 @@ inline void CapturePresentGuides12(
       depth = nullptr;
     }
   }
-  if (copy_owner != nullptr && (!full_sr_output || (motion == nullptr && depth == nullptr)
+  const bool ordinary_provider = provider && copy_owner && copy_owner->OrdinarySrReader() && !copy_owner->temporal_fg_owner;
+  const bool compatible_color = full_sr_output && output_desc.MipLevels == 1
+      && (output_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
+      && (!provider || provider->frame.output.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  if (copy_owner != nullptr && ((!ordinary_provider && !compatible_color) || (motion == nullptr && depth == nullptr)
       || output == motion || output == depth || output_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-      || output_desc.MipLevels != 1 || output_desc.DepthOrArraySize != 1 || output_desc.SampleDesc.Count != 1
-      || (output_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0)) {
+      || output_desc.DepthOrArraySize != 1 || output_desc.SampleDesc.Count != 1)) {
     copy_owner = nullptr;
   }
   const auto direct_owner = (full_sr_output && owner && output != motion && output != depth
@@ -4177,8 +4183,7 @@ inline void CapturePresentGuides12(
       && command_list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT && capture_output
       && output_framerate::FindPresentOutput(0, output_resource) == capture_output;
   if (standalone_only && !direct_owner && copy_owner == nullptr) return;
-  if (provider && ((!direct_nr && !direct_owner && !copy_owner)
-      || (owner_stream && owner_stream->temporal_fg_owner && (!motion || !depth)))) return;
+  if (provider && !direct_nr && !direct_owner && !copy_owner) return;
   bool exact_guide_states = true;
   if (const auto* states = streamline_output_context.guide_states;
       !provider && states != nullptr && (direct_owner || copy_owner != nullptr || direct_nr)) {
@@ -4351,8 +4356,8 @@ inline void CapturePresentGuides12(
                  sources[i].second, 0u);
     }
   }
-  StampPresentCapture(target, contract, static_cast<uint32_t>(output_desc.Width),
-                      output_desc.Height, false, standalone_only);
+  StampPresentCapture(target, contract, provider ? provider->frame.output_width : static_cast<uint32_t>(output_desc.Width),
+                      provider ? provider->frame.output_height : output_desc.Height, false, standalone_only);
   target->dx12_full_sr_output = full_sr_output;
   target->dx12_direct_nr_guides = direct_nr && unpredicated_clones;
   target->dx12_guide_read_required = direct_owner || copy_owner != nullptr;
@@ -4505,9 +4510,7 @@ inline void ObserveOriginalGuides12(const sr::FrameDx12& input, const sr::provid
         || submission::list_identity_fallbacks.load(std::memory_order_relaxed)
         || input.command_list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT
         || !input.render_width || !input.render_height || input.render_width > input.output_width
-        || input.render_height > input.output_height || input.output.x || input.output.y
-        || !std::isfinite(input.jitter_x) || !std::isfinite(input.jitter_y)
-        || input.output.state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) return;
+        || input.render_height > input.output_height) return;
     auto frame = input;
     renodx::utils::directx::NativeFromReShadeProxy(&frame.command_list);
     const auto bind = [&](sr::ResourceDx12& resource, uint32_t width, uint32_t height, bool output = false) {
@@ -4519,21 +4522,23 @@ inline void ObserveOriginalGuides12(const sr::FrameDx12& input, const sr::provid
       const auto desc = resource.resource->GetDesc();
       if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
           || desc.SampleDesc.Count != 1 || !SubrectFits(resource.x, resource.y, width, height, desc)) return false;
-      if (output) return desc.Width == width && desc.Height == height && desc.MipLevels == 1
-          && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-      return (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0
-          && (resource.state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-              || resource.state == D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+      return output || ((desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0
+          && sr::provider_activity::OriginalGuideCopyState12(resource.state));
     };
-    if (!bind(frame.output, frame.output_width, frame.output_height, true)
-        || !bind(frame.color, frame.render_width, frame.render_height) || frame.output.resource == frame.color.resource) return;
-    if (!game_inputs::UsableScale(frame.mv_scale_x, frame.mv_scale_y)
+    if (!bind(frame.output, frame.output_width, frame.output_height, true)) return;
+    // A read-side guide alias cannot be proved from an output of the SDK call.
+    const auto* color_identity = renodx::utils::directx::NativeIdentity(frame.color.resource);
+    const auto* output_identity = renodx::utils::directx::NativeIdentity(frame.output.resource);
+    const auto* motion_identity = renodx::utils::directx::NativeIdentity(frame.motion.resource);
+    const auto* depth_identity = renodx::utils::directx::NativeIdentity(frame.depth.resource);
+    if (!motion_identity || motion_identity == color_identity || motion_identity == output_identity
+        || motion_identity == depth_identity
         || !bind(frame.motion, frame.motion_low_res ? frame.render_width : frame.output_width,
                  frame.motion_low_res ? frame.render_height : frame.output_height)) frame.motion = {};
-    if (!bind(frame.depth, frame.render_width, frame.render_height)) frame.depth = {};
-    if ((!frame.motion.resource && !frame.depth.resource) || frame.output.resource == frame.motion.resource
-        || frame.output.resource == frame.depth.resource || frame.motion.resource == frame.depth.resource
-        || frame.color.resource == frame.motion.resource || frame.color.resource == frame.depth.resource) return;
+    if (!depth_identity || depth_identity == color_identity || depth_identity == output_identity
+        || depth_identity == motion_identity || !bind(frame.depth, frame.render_width, frame.render_height)) frame.depth = {};
+    sr::provider_activity::FilterOriginalMotion12(frame);
+    if (!frame.motion.resource && !frame.depth.resource) return;
 
     bool ambiguous = false;
     const auto color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(frame.output.resource));
@@ -4726,8 +4731,16 @@ inline bool CapturePresentGuides11(
   const bridge::ParameterView view(parameters, nullptr);
   FeatureState contract;
   bool full_sr_output = false;
+  auto guide_width = original ? original->output_width : output_desc.Width;
+  auto guide_height = original ? original->output_height : output_desc.Height;
+  bool active_output = false;
   if (original) {
     OriginalGuideContract(*original, sr_attempt.generation, contract);
+    contract.has_jitter = std::isfinite(original->jitter_x) && std::isfinite(original->jitter_y);
+    if (!motion) {
+      contract.has_motion_scale_x = contract.has_motion_scale_y = false;
+      contract.motion_scale_x = contract.motion_scale_y = 0.f;
+    }
     full_sr_output = original->output_width == output_desc.Width && original->output_height == output_desc.Height;
   } else {
     contract = DeriveFeatureState(&view);
@@ -4742,6 +4755,16 @@ inline bool CapturePresentGuides11(
       full_sr_output = creation.declared_output_width == output_desc.Width
           && creation.declared_output_height == output_desc.Height
           && (!output_subrect || (contract.output_x == 0 && contract.output_y == 0));
+      // A private SDK output may have padding. The creation describes the
+      // active grid, not ownership of the entire allocation or of Present.
+      if (!full_sr_output && nr_wants_guides && !require_owner && !capture_output && !screenshot::WantsFinalPresent()
+          && SubrectFits(output_subrect ? contract.output_x : 0, output_subrect ? contract.output_y : 0,
+                         creation.declared_output_width, creation.declared_output_height,
+                         output_desc.Width, output_desc.Height)) {
+        guide_width = creation.declared_output_width;
+        guide_height = creation.declared_output_height;
+        active_output = true;
+      }
     }
   }
   if (ordered_output && !full_sr_output) {
@@ -4751,10 +4774,10 @@ inline bool CapturePresentGuides11(
   }
   bool ordered_motion = false;
   bool ordered_depth = false;
-  if ((fg_owner || nr_wants_guides) && (full_sr_output || original)) {
+  if ((fg_owner || nr_wants_guides) && (full_sr_output || original || active_output)) {
     const bool low_res_motion = (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0;
-    const auto motion_width = low_res_motion ? contract.input_width : original ? original->output_width : output_desc.Width;
-    const auto motion_height = low_res_motion ? contract.input_height : original ? original->output_height : output_desc.Height;
+    const auto motion_width = low_res_motion ? contract.input_width : guide_width;
+    const auto motion_height = low_res_motion ? contract.input_height : guide_height;
     ordered_motion = motion != nullptr && SubrectFits(contract.motion_x, contract.motion_y, motion_width, motion_height,
                                                        motion_desc.Width, motion_desc.Height)
         && std::isfinite(contract.motion_scale_x) && std::isfinite(contract.motion_scale_y)
@@ -4859,8 +4882,7 @@ inline bool CapturePresentGuides11(
   if (suspend_predication) {
     native->SetPredication(predicate.Get(), predicate_value);
   }
-  StampPresentCapture(target, contract, original ? original->output_width : output_desc.Width,
-                      original ? original->output_height : output_desc.Height, true, standalone_only);
+  StampPresentCapture(target, contract, guide_width, guide_height, true, standalone_only);
   target->dx11_full_sr_output = full_sr_output;
   if (ordered_output && full_sr_output) {
     target->dx11_ordered_sr_output = capture_output;

@@ -176,6 +176,16 @@ int main() {
         && upstream.output_height == 540 && upstream.output.range.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT
         && upstream.output.range.levelCount == 1 && upstream.output.range.layerCount == 1);
 
+  static sr::FrameVk fields;
+  static game_inputs::CallVk sdk;
+  const sr::provider_activity::OriginalVk reader{
+      []() noexcept { return true; },
+      [](const sr::FrameVk& frame, const game_inputs::CallVk& call) noexcept {
+        fields = frame;
+        sdk = call;
+        return sr::provider_activity::FinishVk{};
+      }};
+  sr::provider_activity::original_vk = &reader;
   const auto fallback = [&](const auto& mutate) {
     auto invalid = frame;
     mutate(invalid);
@@ -185,6 +195,8 @@ int main() {
   };
   CHECK(fallback([](auto& f) { f.depth.state = FFX_API_RESOURCE_STATE_INDIRECT_ARGUMENT; }) && game_reset);
   CHECK(observations == 2 && upstream.render_width == 480 && upstream.render_height == 270);
+  CHECK(fields.motion.image == frame.motionVectors.resource && !fields.depth.image && sdk.reset);
+  CHECK(fields.motion.layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && sdk.motion.layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
   CHECK(fallback([](auto& f) { f.depth.description.depth = 0; }) && !game_reset);
   CHECK(fallback([](auto& f) { f.color.description.depth = 2; }));
   CHECK(fallback([](auto& f) { f.motionVectors.description.usage |= FFX_API_RESOURCE_USAGE_ARRAYVIEW; }));
@@ -193,6 +205,8 @@ int main() {
   CHECK(fallback([](auto& f) { f.output.description.usage = FFX_API_RESOURCE_USAGE_READ_ONLY; }));
   CHECK(observations == before_bad_output);
   CHECK(fallback([](auto& f) { f.motionVectors.description.format = FFX_API_SURFACE_FORMAT_UNKNOWN; }));
+  CHECK(!fields.motion.image && fields.depth.image == frame.depth.resource && sdk.inverted && !sdk.reset);
+  sr::provider_activity::original_vk = nullptr;
   CHECK(fallback([](auto& f) { f.flags = FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ; }));
   CHECK(fallback([](auto& f) { f.commandList = nullptr; }));
   CHECK(fallback([](auto& f) { f.exposure.description.format = FFX_API_SURFACE_FORMAT_UNKNOWN; }));

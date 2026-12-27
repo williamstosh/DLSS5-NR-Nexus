@@ -167,6 +167,16 @@ int main() {
   // recent factory call must not redirect the first scratch allocation.
   CHECK(factory(&unknown.backend, &other, sizeof(other), Token<VkPhysicalDevice>(4), Proc) == 0);
   CHECK(create(&context, &config) == 0);
+  static sr::FrameVk fields;
+  static game_inputs::CallVk sdk;
+  const sr::provider_activity::OriginalVk reader{
+      []() noexcept { return true; },
+      [](const sr::FrameVk& frame, const game_inputs::CallVk& call) noexcept {
+        fields = frame;
+        sdk = call;
+        return sr::provider_activity::FinishVk{};
+      }};
+  sr::provider_activity::original_vk = &reader;
   auto invalid = input;
   invalid.output.description.view = VK_NULL_HANDLE;
   CHECK(dispatch(&context, &invalid) == 0 && forwarded == &invalid);
@@ -174,9 +184,11 @@ int main() {
   invalid = input;
   invalid.depth.description.state = 1;
   CHECK(dispatch(&context, &invalid) == 0);
+  CHECK(fields.motion.image == input.motion.image && !fields.depth.image);
   invalid = input;
   --invalid.motion.description.width;
   CHECK(dispatch(&context, &invalid) == 0 && attempts == 0 && originals == 6);
+  CHECK(!fields.motion.image && fields.depth.image == input.depth.image && sdk.inverted);
   CHECK(observations == 2 && upstream.source == sr::Source::FFX && upstream.command_buffer == input.commands
         && upstream.device == config.device && upstream.output.image == input.output.image
         && upstream.output.view == input.output.description.view && upstream.output.range.layerCount == 1
@@ -204,7 +216,10 @@ int main() {
   CHECK(observations == 3 && upstream.context == first);
   original_result = 0;
   CHECK(dispatch(&context, &input) == 0 && original_reset && !input.reset && retired_count == 1);
+  input.scale_x = 0.f;
   CHECK(dispatch(&context, &input) == 0 && !original_reset && forwarded == &input && originals == 10);
+  CHECK(sdk.motionScaleX == 0.f && !sdk.reset && fields.depth.image == input.depth.image && sdk.depth.image);
+  sr::provider_activity::original_vk = nullptr;
   CHECK(observations == 5 && upstream.output.view == input.output.description.view
         && upstream.render_width == 96 && upstream.render_height == 54);
   sr::provider_activity::fallback<sr::FrameVk> = nullptr;

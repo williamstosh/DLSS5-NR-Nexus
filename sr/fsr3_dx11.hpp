@@ -110,8 +110,11 @@ inline bool MatchBackend(const auto& request, Context* entry) noexcept {
   return true;
 }
 
+enum class ReadFrame { TRANSLATE, ORIGINAL, OUTPUT };
+
 template <typename Request>
-bool MapFrame(const Context& entry, const Request& request, FrameDx11* frame, bool output_only = false) noexcept {
+bool MapFrame(const Context& entry, const Request& request, FrameDx11* frame, ReadFrame read = ReadFrame::TRANSLATE) noexcept {
+  const bool output_only = read == ReadFrame::OUTPUT;
   if (request.commands != entry.immediate && request.commands != entry.native) return false;
   const auto& values = request.values;
   const auto render = values.render;
@@ -155,8 +158,14 @@ bool MapFrame(const Context& entry, const Request& request, FrameDx11* frame, bo
   if (output_only) return true;
   if (values.flags != 0 || values.reset > 1 || render.width == 0 || render.height == 0
       || render.width > entry.max_render.width || render.height > entry.max_render.height
-      || output.width < render.width || output.height < render.height
-      || !std::isfinite(values.scale_x) || !std::isfinite(values.scale_y)
+      || output.width < render.width || output.height < render.height) return false;
+  if (read == ReadFrame::ORIGINAL) {
+    if (!bind(request.color, render, &frame->color)) return false;
+    const bool depth = bind(request.depth, render, &frame->depth);
+    const bool motion = bind(request.motion, frame->motion_low_res ? render : output, &frame->motion);
+    return motion || depth;
+  }
+  if (!std::isfinite(values.scale_x) || !std::isfinite(values.scale_y)
       || values.scale_x == 0.f || values.scale_y == 0.f
       || !std::isfinite(values.jitter_x) || !std::isfinite(values.jitter_y)
       || !std::isfinite(values.pre_exposure) || values.pre_exposure < 0.f
@@ -283,11 +292,11 @@ struct Provider {
       if (result == 0 && immediate) {
         scene_dx11::ObserveUpstream(entry.native, Source::FFX, upstream_output);
         FrameDx11 frame;
-        if (section.Ready() && MapFrame(entry, *input, &frame)) {
+        if (section.Ready() && MapFrame(entry, *input, &frame, ReadFrame::ORIGINAL)) {
           frame.reset = input->values.reset != 0;
           if (section.Observe(frame)) return result;
         }
-        if (MapFrame(entry, *input, &frame, true)) {
+        if (MapFrame(entry, *input, &frame, ReadFrame::OUTPUT)) {
           provider_activity::Observe(frame);
         }
       }

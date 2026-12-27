@@ -260,7 +260,7 @@ inline PresentSrTarget FindSrTarget(VkDevice device, VkImage color, VkExtent2D e
     const bool copy = ((demand.nr || mixed) && window->CanPresentNr()) || (demand.fg && route.fg);
     if (slot != window->images.end()) {
       if (!copy && !observe) return {};
-      target = {.owner = window, .slot = &*slot, .copy_guides = copy};
+      target = {.owner = window, .slot = &*slot, .copy_guides = copy && same_size};
       break;
     }
     const bool associated = (route.dxgi && ((demand.fg && route.fg) || (demand.nr && route.video)))
@@ -563,7 +563,7 @@ inline uint32_t RecordNativePresentGuides(
   };
 #endif
   const auto target = FindSrTarget(native, output->Image, {output->Width, output->Height}, demand,
-                                   observe_sr, mixed_observation);
+                                   observe_sr, mixed_observation, lite_fallback);
   const auto& owner = target.owner;
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (shadow != nullptr) diagnose_depth(owner != nullptr);

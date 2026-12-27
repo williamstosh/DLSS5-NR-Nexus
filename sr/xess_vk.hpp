@@ -130,7 +130,7 @@ int32_t Init(void* context, const Configuration* config) noexcept {
 }
 
 inline bool Map(const Execution& input, const sdk::Scales& scales, const sdk::History& history,
-                FrameVk* frame, bool output_only = false) noexcept {
+                FrameVk* frame, bool output_only = false, bool original_guides = false) noexcept {
   const auto flags = history.flags;
   const bool automatic = (flags & sdk::AUTO_EXPOSURE) != 0;
   const bool textured = !automatic && (flags & sdk::EXPOSURE_TEXTURE) != 0;
@@ -152,7 +152,7 @@ inline bool Map(const Execution& input, const sdk::Scales& scales, const sdk::Hi
   frame->output_width = output.x;
   frame->output_height = output.y;
   const bool known = render.x && render.y && render.x <= output.x && render.y <= output.y;
-  if (known && bind(input.color, input.color_base, render, frame->color)) {
+  if (known && (original_guides || bind(input.color, input.color_base, render, frame->color))) {
     frame->render_width = render.x;
     frame->render_height = render.y;
   } else {
@@ -161,7 +161,12 @@ inline bool Map(const Execution& input, const sdk::Scales& scales, const sdk::Hi
   if (output_only) return true;
   // The high-resolution XeSS path can omit depth. DLSS cannot reconstruct
   // that missing input, so leave the complete invocation with XeSS.
-  if (!bind(input.motion, input.motion_base, low ? render : output, frame->motion)
+  if (original_guides) {
+    frame->depth = {};
+    frame->motion = {};
+    bind(input.depth, input.depth_base, render, frame->depth);
+    bind(input.motion, input.motion_base, low ? render : output, frame->motion);
+  } else if (!bind(input.motion, input.motion_base, low ? render : output, frame->motion)
       || !bind(input.depth, input.depth_base, render, frame->depth)
       || (textured && (input.exposure.width != 1 || input.exposure.height != 1
                       || !bind(input.exposure, {}, {1, 1}, frame->exposure)))
@@ -179,7 +184,8 @@ inline bool Map(const Execution& input, const sdk::Scales& scales, const sdk::Hi
   frame->motion_jittered = (flags & sdk::JITTERED_MOTION) != 0;
   frame->depth_inverted = (flags & sdk::INVERTED_DEPTH) != 0;
   frame->dynamic_resolution = history.dynamic_resolution;
-  frame->reset = input.reset != 0 || history.last != DispatchResult::SUCCESS;
+  frame->reset = input.reset != 0 || (!original_guides && history.last != DispatchResult::SUCCESS);
+  if (original_guides) return true;
   return std::isfinite(frame->jitter_x) && std::isfinite(frame->jitter_y)
       && std::isfinite(frame->mv_scale_x) && std::isfinite(frame->mv_scale_y)
       && std::isfinite(frame->exposure_scale) && frame->exposure_scale > 0.f && scales.multiplier > 0.f;
@@ -212,19 +218,22 @@ int32_t Execute(void* context, VkCommandBuffer commands, const Execution* input)
   };
   FrameVk frame{.source = Source::XESS, .context = key, .command_buffer = commands, .device = entry.device,
                 .physical_device = entry.physical, .instance = entry.instance, .get_device_proc_addr = entry.proc};
+  const auto* reader = provider_activity::OriginalReaderVk();
   sdk::Scales scales;
   bool queried = false, valid_scales = false;
   const auto read_scales = [&] {
     if (!queried) {
       queried = true;
-      valid_scales = scales.Read(context, slot.optional.data(), entry.history.flags, input->render, entry.history.output);
+      valid_scales = scales.Read(context, slot.optional.data(), entry.history.flags, input->render, entry.history.output,
+                                 reader != nullptr);
     }
     return valid_scales;
   };
   const auto forward = [&](const Execution* request) {
     hooks.Count(&ProviderCounters::forwarded);
     provider_activity::FinishVk finish;
-    if (const auto* reader = provider_activity::OriginalReaderVk(); reader && read_scales()) {
+    if (reader) {
+      read_scales();
       auto output = frame;
       game_inputs::abi::xess::VkExecuteParams sdk_input;
       static_assert(sizeof(sdk_input) == sizeof(*request));
@@ -235,10 +244,14 @@ int32_t Execute(void* context, VkCommandBuffer commands, const Execution* input)
       const game_inputs::XessSetup setup{true, history.flags & ~sdk::NDC_VELOCITY, history.output.x,
                                          history.output.y, scales.motion_x, scales.motion_y};
       game_inputs::CallVk guides;
-      if (!game_inputs::ReadXessVk(sdk_input, setup, guides) && Map(*request, scales, history, &output)) {
-        guides.command = commands;
-        guides.jitterX *= scales.jitter_x;
-        guides.jitterY *= scales.jitter_y;
+      if (Map(*request, scales, history, &output, false, true)) {
+        if (game_inputs::ReadXessVk(sdk_input, setup, guides)) {
+          guides = provider_activity::IndependentInputsVk(output, game_inputs::Runtime::eXess);
+        } else {
+          guides.command = commands;
+          guides.jitterX *= scales.jitter_x;
+          guides.jitterY *= scales.jitter_y;
+        }
         finish = reader->prepare(output, guides);
       }
     }

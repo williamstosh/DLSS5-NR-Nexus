@@ -197,10 +197,12 @@ int main() {
   CHECK(observations == 0);
   enabled = false;
   static game_inputs::CallVk original{};
+  static sr::FrameVk fields;
   static int before_native = 0;
   const sr::provider_activity::OriginalVk reader{
       []() noexcept { return true; },
-      [](const sr::FrameVk&, const game_inputs::CallVk& call) noexcept {
+      [](const sr::FrameVk& frame, const game_inputs::CallVk& call) noexcept {
+        fields = frame;
         before_native = native;
         original = call;
         return sr::provider_activity::FinishVk{};  // no acquired slot, keep the output-only observer
@@ -222,7 +224,6 @@ int main() {
   enabled = true;
   CHECK(execute(handle, commands, &input) == 0 && replaced == 1 && native == 3 && received.reset);
   CHECK(before_native == 2);
-  sr::provider_activity::original_vk = nullptr;
   const auto queried = [&](sr::GameMode mode, bool applied) {
     if (mode >= sr::GameMode::COUNT) return false;
     std::lock_guard lock(sr::sizing::state.mutex);
@@ -268,11 +269,15 @@ int main() {
   input.output_base.x = 9;
   input.depth.range.layerCount = 0;
   CHECK(execute(handle, commands, &input) == 2 && native == 5 && untouched && !last_reset);
+  CHECK(before_native == 4 && !fields.depth.image && fields.motion.image == input.velocity.image
+        && fields.motion.x == 3 && fields.motion.y == 4 && fields.output.x == 9 && fields.output.y == 10);
   input.depth.range.layerCount = 1;
   input.mask_base.y = 37;
-  CHECK(execute(handle, commands, &input) == 2 && native == 6);
-  input.mask_base.y = 8;
   game.scale_result = -1;
+  CHECK(execute(handle, commands, &input) == 2 && native == 6);
+  CHECK(before_native == 5 && fields.depth.image == input.depth.image && fields.depth.x == 5 && fields.depth.y == 6
+        && !std::isfinite(original.jitterX) && original.motionScaleX == 600.f && original.motionScaleY == 540.f);
+  input.mask_base.y = 8;
   input.render = {1921, 540};
   CHECK(execute(handle, commands, &input) == 2 && native == 7);
   CHECK(observations == 4 && !upstream.render_width && !upstream.render_height);
@@ -290,6 +295,9 @@ int main() {
   const auto depth = input.depth;
   input.depth = {};
   CHECK(execute(handle, commands, &input) == 2 && native == 8);
+  CHECK(before_native == 7 && !original.depth.image && original.motion.image && original.displayMotion
+        && original.motionScaleX == 1200.f && original.motionScaleY == 1080.f);
+  sr::provider_activity::original_vk = nullptr;
   CHECK(observations == 5 && matches(upstream.output, input.output, input.output_base, VK_IMAGE_LAYOUT_GENERAL)
         && upstream.render_width == 960 && upstream.render_height == 540);
   input.depth = depth;

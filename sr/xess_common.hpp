@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 
 #include "module_hooks.hpp"
@@ -64,14 +65,22 @@ struct Scales {
 
   // Setters may change after init. A missing getter is safe only if
   // there is also no setter through which the default could change.
-  bool Read(void* context, const FARPROC* api, uint32_t flags, Point render, Point output) noexcept {
+  bool Read(void* context, const FARPROC* api, uint32_t flags, Point render, Point output,
+            bool independent = false) noexcept {
     using Pair = int32_t (*)(void*, float*, float*);
     const auto jitter = reinterpret_cast<Pair>(api[0]);
     const auto velocity = reinterpret_cast<Pair>(api[1]);
     const auto exposure = reinterpret_cast<int32_t (*)(void*, float*)>(api[2]);
-    if ((!jitter && api[3]) || (jitter && jitter(context, &jitter_x, &jitter_y) != 0)
-        || (!velocity && api[4]) || (velocity && velocity(context, &motion_x, &motion_y) != 0)
-        || (!exposure && api[5]) || (exposure && exposure(context, &multiplier) != 0)) return false;
+    const bool jitter_ok = jitter ? jitter(context, &jitter_x, &jitter_y) == 0 : !api[3];
+    if (!jitter_ok && !independent) return false;
+    const bool motion_ok = velocity ? velocity(context, &motion_x, &motion_y) == 0 : !api[4];
+    if (!motion_ok && !independent) return false;
+    const bool exposure_ok = exposure ? exposure(context, &multiplier) == 0 : !api[5];
+    if (!exposure_ok && !independent) return false;
+    // Failed getters can still have written values. Only the original SDK
+    // path can use a surviving field without all three measurements.
+    if (!jitter_ok) jitter_x = jitter_y = std::numeric_limits<float>::quiet_NaN();
+    if (!motion_ok) motion_x = motion_y = 0.f;
     // XeSS-SR uses current-to-previous vectors. Convert NDC to signed
     // pixel offsets on the actual motion grid, not the nominal ratio.
     if ((flags & NDC_VELOCITY) != 0) {
@@ -79,7 +88,7 @@ struct Scales {
       motion_x *= static_cast<float>(grid.x) * 0.5f;
       motion_y *= static_cast<float>(grid.y) * -0.5f;
     }
-    return true;
+    return jitter_ok && motion_ok && exposure_ok;
   }
 
   float Exposure(uint32_t flags, float scalar) const noexcept {

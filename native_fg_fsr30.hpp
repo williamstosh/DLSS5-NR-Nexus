@@ -219,7 +219,7 @@ inline int32_t ForwardUpscale(void* context, const Dispatch* request, uint64_t g
   if (!receipt.configuration) return original(context, request);
   const sr::ProviderCallScope scope;
   const auto result = original(context, request);
-  if (result || fg::input::route.Current() || !receipt.Current()) return result;
+  if (result || !receipt.Current()) return result;
   static_assert(offsetof(Dispatch, output) == offsetof(game_inputs::abi::fsr3::DispatchUpscaleDescription, upscaleOutput));
   static_assert(offsetof(Dispatch, reset) == offsetof(game_inputs::abi::fsr3::DispatchUpscaleDescription, reset));
   const auto image = [](const SdkImage& input) {
@@ -234,7 +234,8 @@ inline int32_t ForwardUpscale(void* context, const Dispatch* request, uint64_t g
       .render = {request->render.width, request->render.height},
       .time_ms = request->frame_ms, .pre_exposure = request->pre_exposure, .reset = request->reset};
   sr::FrameDx12 frame;
-  if (!api::Describe(shape, fields, &frame)) return result;
+  if (!api::Describe(shape, fields, &frame, true)) return result;
+  api::ValidateOriginalGuides(fields, &frame);
   ComPtr<ID3D12GraphicsCommandList> list;
   list.Attach(NativeStreamlineCommandList(reinterpret_cast<sl::CommandBuffer*>(request->commands)));
   if (!list) return result;

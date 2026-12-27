@@ -185,6 +185,25 @@ int main() {
         && upstream.motion_jittered && upstream.mv_scale_x == -480.f && upstream.mv_scale_y == 270.f);
   CHECK(observations == 1 && upstream.source == sr::Source::FFX && upstream.command_list == list.Get()
         && upstream.output.resource == output.Get() && upstream.output_width == 960 && upstream.output_height == 540);
+  {
+    abi::DispatchInfo partial{};
+    static_assert(sizeof(partial) == sizeof(frame));
+    std::memcpy(&partial, &frame, sizeof(partial));
+    const abi::Context shape{.max_render = {640, 360}, .max_output = {960, 540}};
+    sr::FrameDx12 observed;
+    partial.motion_scale.x = 0.f;
+    partial.output.state = FFX_API_RESOURCE_STATE_COMPUTE_READ;
+    CHECK(abi::Describe(shape, partial, &observed, true));
+    abi::ValidateOriginalGuides(partial, &observed);
+    CHECK(!observed.motion.resource && observed.depth.resource == depth.Get()
+          && observed.output.state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    CHECK(!abi::Describe(shape, partial, &observed));
+    partial.motion_scale.x = -480.f;
+    partial.depth = {};
+    CHECK(abi::Describe(shape, partial, &observed, true));
+    abi::ValidateOriginalGuides(partial, &observed);
+    CHECK(observed.motion.resource == motion.Get() && !observed.depth.resource);
+  }
   enabled = true;
   CHECK(dispatch(&context, &frame.header) == 0 && replaced == 1 && native == 2);
   CHECK(!ticket12.Current());

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <new>
 #include <shared_mutex>
 #include <utility>
@@ -149,6 +150,7 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
   const auto ticket = provider_activity::BeginOriginal12(previous.original12);
   const auto get_config = reinterpret_cast<int32_t (*)(void*, Configuration*)>(slot.optional[0]);
   Scales scales;
+  Scales original_scales;
   bool read_scales = false;
   constexpr auto READ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   const auto describe = [&](const Execution* request, bool textured, bool masked) {
@@ -189,9 +191,16 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
       const auto render = request->render;
       const bool known = request->color && render.x && render.y
           && render.x <= config.output.x && render.y <= config.output.y;
-      if (known && read_scales && ticket.configuration && request->motion
-          && (request->depth || (config.flags & HIGH_RES_MOTION))
-          && provider_activity::ObserveOriginal12(describe(request, false, false), ticket)) return result;
+      if (render.x && render.y && render.x <= config.output.x && render.y <= config.output.y
+          && ticket.configuration) {
+        auto frame = describe(request, false, false);
+        frame.jitter_x = request->jitter_x * original_scales.jitter_x;
+        frame.jitter_y = request->jitter_y * original_scales.jitter_y;
+        frame.mv_scale_x = original_scales.motion_x;
+        frame.mv_scale_y = original_scales.motion_y;
+        provider_activity::FilterOriginalMotion12(frame);
+        if (provider_activity::ObserveOriginal12(frame, ticket)) return result;
+      }
       provider_activity::Observe(FrameDx12{.source = Source::XESS, .context = key, .command_list = commands,
                                            .output = output, .render_width = known ? render.x : 0,
                                            .render_height = known ? render.y : 0, .output_width = config.output.x,
@@ -227,7 +236,30 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
   const bool requested = slot.enabled();
   if (requested || ticket.configuration) {
     if (!tracked) configured = get_config && get_config(context, &config) == 0;
-    read_scales = configured && scales.Read(context, slot.optional.data() + 1, config.flags, input->render, config.output);
+    const auto* api = slot.optional.data() + 1;
+    read_scales = requested && configured && scales.Read(context, api, config.flags, input->render, config.output);
+    if (configured && ticket.configuration) {
+      if (read_scales) {
+        original_scales = scales;
+      } else {
+        using Pair = int32_t (*)(void*, float*, float*);
+        const auto read = [&](size_t index, float& x, float& y) {
+          const auto getter = reinterpret_cast<Pair>(api[index]);
+          if (getter ? getter(context, &x, &y) != 0 : api[index + 3] != nullptr) {
+            x = y = std::numeric_limits<float>::quiet_NaN();
+          }
+        };
+        read(0, original_scales.jitter_x, original_scales.jitter_y);
+        if (input->motion) {
+          read(1, original_scales.motion_x, original_scales.motion_y);
+          if ((config.flags & NDC_VELOCITY) != 0) {
+            const auto grid = (config.flags & HIGH_RES_MOTION) ? config.output : input->render;
+            original_scales.motion_x *= static_cast<float>(grid.x) * 0.5f;
+            original_scales.motion_y *= static_cast<float>(grid.y) * -0.5f;
+          }
+        }
+      }
+    }
   }
   if (!requested) return fallback();
 

@@ -291,6 +291,25 @@ int main() {
   CHECK(sr::fsr2::dx12::MapFrame(packet, packet.Values(), created.device, &mapped));
   CHECK(mapped.color.state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
         && mapped.output.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  {
+    auto partial = compact;
+    partial.scale_x = 0.f;
+    partial.Bind(6, output.Get(), 4);
+    const sr::fsr2::abi::Request submitted{reinterpret_cast<const std::byte*>(&partial), 56};
+    auto values = submitted.Values();
+    auto observed = sr::fsr2::internal::Describe<sr::FrameDx12>(created, values);
+    CHECK(sr::fsr2::abi::ValidExtent(values, created.maximum, created.display)
+          && !sr::fsr2::abi::Valid(values, created.maximum, created.display));
+    CHECK(sr::fsr2::dx12::MapOriginalFrame(submitted, values.render, created.device, &observed));
+    CHECK(!observed.motion.resource && observed.depth.resource == depth.Get()
+          && observed.output.state == D3D12_RESOURCE_STATE_COPY_SOURCE);
+    partial.scale_x = 96.f;
+    partial.textures[1] = {};
+    values = submitted.Values();
+    observed = sr::fsr2::internal::Describe<sr::FrameDx12>(created, values);
+    CHECK(sr::fsr2::dx12::MapOriginalFrame(submitted, values.render, created.device, &observed));
+    CHECK(observed.motion.resource == motion.Get() && !observed.depth.resource);
+  }
   static sr::provider_activity::OriginalCall12 ticket12;
   static const sr::provider_activity::OriginalReader12 reader12{
       .requested = []() noexcept -> uint64_t { return 45; },
@@ -329,7 +348,7 @@ int main() {
   CHECK(retired_count == 1 && retired_id == first_id);
   dispatch_result = sr::DispatchResult::FAILED;
   CHECK(dispatch(compact) == sr::fsr2::abi::BACKEND_ERROR && failed_count == 1 && original_count == 6);
-  CHECK(!ticket12.Current() && !upstream.motion.resource && !upstream.depth.resource);
+  CHECK(!ticket12.Current() && !upstream.motion.resource && upstream.depth.resource == depth.Get());
   sr::provider_activity::original_reader12 = nullptr;
   CHECK(observations == 2 && upstream.context == first_id
         && upstream.render_width == 96 && upstream.render_height == 54);
