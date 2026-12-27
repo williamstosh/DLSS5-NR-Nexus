@@ -430,6 +430,10 @@ class NnmConfigHarness {
             Check(svc.Save(manualDoc,Change("NRHdrBackend","1")).Status=="Saved"&&manualDoc.PipelineStatus=="pending","independent HDR edit retains pending official request");
             Check(svc.Save(manualDoc,Change("NRIntensity","0.45")).Status=="Saved"&&String.IsNullOrEmpty(Field(manualDoc,"NNMPipelinePresetRequest").Value)&&manualDoc.PipelineStatus==null,
                 "new managed edit supersedes unapplied official request");
+            Check(svc.SaveCustomSlot(manualDoc,"custom_slot_3","Manual motion",Change(input,"3")).Status=="Saved","prepare a stored Custom request");
+            Check(svc.Save(manualDoc,svc.PresetValues(manualDoc,"official_balanced")).Status=="Saved"&&manualDoc.PipelineStatus=="pending","queue Balanced before choosing another slot");
+            Check(svc.Save(manualDoc,svc.PresetValues(manualDoc,"custom_slot_3")).Status=="Saved"&&String.IsNullOrEmpty(Field(manualDoc,"NNMPipelinePresetRequest").Value)&&manualDoc.PipelineStatus==null,
+                "selecting Custom supersedes unapplied official request");
         }
         Check(svc.SaveCustomSlot(d,"custom_slot_1","Scene",Change(input,"3")).Status=="Saved","store explicit FG input");
         Check(svc.PresetValues(d,"custom_slot_1")[input]=="3","custom profile restores an explicit FG request");
