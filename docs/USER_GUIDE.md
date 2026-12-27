@@ -40,7 +40,7 @@ RHI 2.9.7.2 or later uses the full package for a cold install and reuses matchin
 
 RHI is recommended; NNM is an independent second option. Download the matching Manager EXE from a release that includes it. Open it, select the game (or the actual game EXE), choose a renderer only if required, and review the components and download size. Click **Install** and confirm once. NNM prepares the correct official host, Nexus runtime and, when needed, the converter and Bridge. Use **Launch** for the manager's normal or private-layer startup method. Exact availability depends on the installed version and verified route.
 
-Use **Settings and presets** to edit the selected game's supported parameters. Save changes for the next startup; an uninstalled game's draft remains pending until the real version and owner are confirmed. The newer game preset and NR profile are independent when supported. If the game has changed the same setting, compare the values before saving. NNM does not take over an RHI-managed installation. Use **Update**, **Uninstall**, or **Recover** for managed installations after exiting the game. Borrowed/shared components and externally changed files are retained according to the actual ownership record. **Settings** accepts matching official cached/offline assets. **Feedback** lets you edit a redacted report and copy it or open a blank public issue; it does not submit or upload automatically. Existing v2.3.0 and manual ZIP instructions remain below.
+Use **Settings and presets** to edit the selected game's supported parameters. Save changes for the next startup; an uninstalled game's draft remains pending until the real version and owner are confirmed. For the development build, NNM and the overlay use the same [six profiles](#en-game-preset). If the game has changed the same setting, compare the values before saving. NNM does not take over an RHI-managed installation. Use **Update**, **Uninstall**, or **Recover** for managed installations after exiting the game. Borrowed/shared components and externally changed files are retained according to the actual ownership record. **Settings** accepts matching official cached/offline assets. **Feedback** lets you edit a redacted report and copy it or open a blank public issue; it does not submit or upload automatically. Existing v2.3.0 and manual ZIP instructions remain below.
 
 NNM checks the official stable Release for a newer Manager when opened. Choose **Update Manager** when it appears, review the version and download size, and confirm. NNM verifies the published SHA-256, replaces only its own executable, then restarts. A failed download or replacement preserves the prior Manager and your per-game files and settings. You can also check manually in **Settings**.
 
@@ -181,18 +181,21 @@ Bridge looks for matching renderer modules beside the EXE, in `bin` and, for 64-
 The modern layout has **Quality**, **Multi-Pass**, **Frame generation**, **Diagnostics** and **Advanced**. In the classic layout, look for the same-named sections. **Manage profiles** opens a separate window from Quality. Expand all/Collapse all affects the current page or pass's advanced groups. Ordinary edits save automatically. Let the picture settle after changing models, pass count, location or size.
 
 <a id="en-game-preset"></a>
-#### Choose a game preset and an NR profile
+#### Choose one pipeline profile
 
-**In development after v2.3.0.** In a playable scene, open **Quality → Game preset**. Preview **Low latency**, **Balanced** or **Smoother motion** and select **Apply**. Review the suggested output method and any restart notice. You can undo the change.
+**Development build after v2.3.0.** Open **Quality → Pipeline profiles**. Start with **Balanced**, or choose Lite to reduce NR work. A compatible empty installation starts with Balanced. Upgrading keeps existing settings, including effects you turned off.
 
-| Choose | What changes |
-| --- | --- |
-| **Low latency** | Turns off independent FG and, on NVIDIA, NR. Keeps active game FG in control. |
-| **Balanced** | Targets 2× FG where available. On NVIDIA it can suggest DLSS SR or, without a compatible upscaler, VSR. |
-| **Smoother motion** | Prefers 3× where supported, otherwise 2×. Uses dynamic FG when the recommended path confirms support. |
-| **NR profile** | Choose Lite, Balanced, Max or a custom profile for the NR model, processing stage, working size and passes. NR at 67% changes NR cost. Change the game's resolution scale to reduce scene rendering cost. |
+| Profile | NR passes and working scale | DLSS SR suggestion | If you select VFG |
+| --- | --- | --- | --- |
+| **Lite** | B before SR at 75% when available. Otherwise B at Present at 50%. | Balanced | Medium |
+| **Balanced** | B at Present at 67% | Quality | Medium |
+| **Max** | A then B at Present, both at 100%. Cinematic then Default, with character masking at 0.80 and 0.50. | Quality | High |
 
-The preview includes applicable HDR and frame pacing choices. Applying a game preset turns [Scene Feed](#en-scene-feed) on once. You can change it afterward. **Restore automatic sources** turns on Scene Feed alone, keeping the FG input, algorithm and pending manual choices. See [profiles and backups](#en-profile-details).
+All three request NR on game frames, automatic HUD preservation, [Scene Feed](#en-scene-feed), [Unified DLSS SR](#en-unified-sr) and [frame generation](#en-frame-generation). Extra temporal stabilization and adaptive NR sizing start off. FG uses Auto input, with XeSS-FG as the starting algorithm. It keeps a working game FG path. On supported routes Nexus prefers Streamline and automatic multiplication, then 3× or 2× as available. Check the effective route in **F11**.
+
+Your game's render scale takes priority. The suggestions above apply only when the game supplies no usable choice and the integration can request a size. A supported 1:1 path can use DLAA. The NR percentages affect only the NR pass.
+
+Choose **Custom 1–3** to [save a setup](#en-presets). Each NR pass can use Before SR, After SR or Present where supported. To restore Lite's automatic placement after a manual override, restore the official Lite defaults. Display and HDR preferences, RTX VSR, FPS targets, frame caps, language and shortcuts are independent.
 
 <a id="en-scenarios"></a>
 #### Start with your goal
@@ -215,32 +218,42 @@ The preview includes applicable HDR and frame pacing choices. Applying a game pr
 <a id="en-unified-sr"></a>
 #### Choose DLSS SR or DLAA and check where it runs
 
-**Off by default.** Follow the [installation instructions for your version](#en-install). In **Quality → Processing & compatibility**, enable **Unified DLSS SR**. Leave FSR or XeSS selected in the game. On supported paths, DLSS performs the upscaling and writes the image the game reads next. Native DLSS uses the same settings on the game's existing call. NR can stay off.
-
-**Development build, unreleased.** The same switch also covers verified in-game TAA replacement and supported Present processing. There is no separate TAA or optical-flow DLAA switch. Start with **Target quality → Game default**. To request native-size antialiasing, select **Native AA / DLAA** and clear a smaller ratio override. Nexus uses the available path and avoids running the same temporal step twice.
+Follow the [installation instructions for your version](#en-install). Open **Quality → Processing & compatibility → Unified DLSS SR**. NR can stay off. In v2.3.0 the SR switch starts off. In the development build the same switch covers all three paths below, including DLAA. Leave your game's upscaler enabled if you already use one.
 
 | Available input | What to do | How to tell what ran |
 | --- | --- | --- |
-| Game or [mod](COMMUNITY_UPSCALERS.md#english) exposes DLSS, FSR or XeSS | Enable the game’s upscaler. Choose a target quality or a render ratio. | **Last DLSS SR call** shows the source and actual input → output. A smaller scene rendered before later effects means in-game SR. Equal sizes indicate native-size processing. |
+| Game or [mod](COMMUNITY_UPSCALERS.md#english) offers DLSS, FSR or XeSS | Keep the game's upscaler selected. Nexus can reuse DLSS or replace a compatible FSR/XeSS call. | Check the successful call and the game input → output. The game continues post-processing the result. |
 | Verified DX11 TAA pass, experimental | Keep [Scene Feed](#en-scene-feed) on. In *Stray*, try the game’s resolution scale at 100%, then 67% or 50%. | Equal scene and output sizes give in-engine DLAA. A lower scene resolution can give in-engine SR. If the pass or its inputs cannot be verified, the game keeps its own TAA. |
 | Finished image only | For same-size Present DLAA, use a supported output without another active temporal pass. For [Bridge](#en-bridge-preview) Present SR, set the game’s width and height below the output and turn off VSR. | Present processes the finished image, including the HUD. It cannot change the game’s internal render size. Bridge uses the actual game and output sizes. |
 
+```mermaid
+flowchart TD
+  A{"Game or mod upscaler active?"} -->|Yes| B["Reuse DLSS or replace a compatible call"]
+  A -->|No| C{"Scene Feed on and TAA replacement verified?"}
+  C -->|Yes| D["In-game DLAA or SR before post-processing"]
+  C -->|No| E{"Present eligible and no conflicting processing?"}
+  E -->|Yes| F["Present DLAA or Bridge SR"]
+  E -->|No| G["Keep the game output"]
+```
 **Check the result in gameplay.** Compare the reported path and dimensions with the request. If they differ, check the status or fallback reason before adjusting the ratio. [RTX VSR](#en-video-sr) has its own switch and takes priority over Present DLSS on the same output. [NR working resolution](#en-resolution) changes NR cost independently.
 
-- **DLSS SR preset** chooses a model hint. **Auto** keeps the original choice. Pick **J**, **K**, **L** or **M** to request a specific preset.
-- **Last DLSS SR call** shows the source and actual input and output sizes. **At creation** shows the preset and mode sent to DLSS. For pending changes, reselect the upscaler in the game or restart the game.
-- Check **NGX preset report** for the preset NGX reported when it created this DLSS feature. **Driver override** applies to the game process. For example, you might request K and see the driver apply M. If the preset is unconfirmed, some games include `[SuperSampling] Override Reported: ModelPreset` in their own log. Values 10–13 correspond to J–M. `Applied: Yes` means the override took effect.
+**Choose a size in the development build**
 
-![Per-mode render ratio and DLSS preset feedback](images/ui/dlss-sr.webp)
+- Start with **Follows the game**. When **Render resolution** is available, open it to choose a quality mode or drag **Custom ratio** to an exact percentage. Your latest choice replaces the previous size request. Legacy per-mode values remain saved. Reselect the upscaler in the game or restart if the game caches size queries.
+- **Actual render ratio** is read-only when the game owns the size. On [Bridge](#en-bridge-preview), change the game's source size. For dynamic resolution, check the two percentages in gameplay. They are the input width and height divided by the corresponding output dimensions. For example, 1920×1080 → 3840×2160 is 50% on both axes.
+- If the requested and available dimensions do not match, a game using experimental TAA replacement can keep its own TAA. Waiting for a valid frame means no size has been confirmed yet.
 
-**Set a render ratio**
+**Read the model feedback**
 
-1. Leave **Unified ratio** off to adjust one mode. In **Game mode to edit**, choose the target mode, for example **Balanced**. When following the game, choose its current mode. This selector only picks a saved ratio to edit.
-2. Set **Render ratio (Balanced)** to **66.67%**. At 3840×2160 this requests about 2560×1440 instead of the 1920×1080 you get at 50%. The percentage applies to each dimension. Pick **Game default** to clear this mode, or set a **Custom ratio** from 33.33% to 100%. The DLSS model preset is independent.
-3. To share one value across supported modes, turn on **Unified ratio** and set **Global render ratio**. Turn it off to restore your individual ratios. Upgrading from an older build keeps your former mode as the editing selection. Set a ratio to start overriding sizes.
-4. Reselect upscaling in the game or restart it so the game asks for sizes again. Check **Last DLSS SR call** for the actual input and output. **Game mode in use** appears when the game identifies a mode at initialization. A game can choose a different mode if two recommendations coincide. When replacing XeSS or FSR, **At creation** can show a different DLSS mode because Nexus matches it to the actual input size.
+| Setting or report | How to use it |
+| --- | --- |
+| **DLSS SR model → Recommended** | Uses K for DLAA, Quality, Balanced and other supported modes, M for Performance and L for Ultra Performance. With no reported mode, a reliable fixed ratio can guide the choice. |
+| **Auto** or **J / K / L / M** | Auto keeps the original model selection. A letter requests that model. M and L may cost more on RTX 20 and 30 series cards. |
+| **Last DLSS SR call** and **At creation** | Check the source, actual sizes and submitted mode and model. A last-call label describes an evaluation that may precede the current presentation. |
+| **NGX preset report** and **Driver override** | NGX reports on the individual feature when available. The driver reports on the game process and can override your request. A missing feature report leaves the actual model unconfirmed. |
+| **DLSS Ray Reconstruction** | This path has its own model. In *The Witcher 3* a successful Ray Reconstruction call can appear in place of a separate SR call. |
 
-The game decides how to use a recommendation. Nexus keeps the SDK’s dynamic resolution limits, including when you use one ratio for all modes. An out-of-range request keeps the original size. Some games cache sizes or use their own scale. When the actual input differs from a known target, **Target render size** shows the requested size. **Last size query** can also show the original and returned recommendation for that mode and output.
+![DLSS SR settings and model feedback](images/ui/dlss-sr.webp)
 
 - **DLSS SR version** identifies the runtime used by the last successful super resolution call. For FSR/XeSS replacement and optical flow DLAA, Nexus looks in `NR-Nexus/` first when starting its own NGX session. A game that has already initialized NGX can keep its runtime. The NVIDIA driver may prioritize an over-the-air (OTA) update. **Not reported** means Nexus could not confirm the active version.
 
@@ -340,11 +353,11 @@ The sources can differ between NR, SR and FG. Changing an NR pass location leave
 <a id="en-estimated-guides-and-fg"></a>
 #### Estimate missing inputs or turn on independent frame generation
 
-**Development build.** For games without a compatible upscaler, set **Hook point → Present** for NR. Check [Scene data](#en-scene-feed) for available inputs. To smooth edges, use [Unified DLSS SR → Target quality → Native AA / DLAA](#en-unified-sr). You can leave NR and FG off.
+**Development build.** If the game lacks a compatible upscaler, try **Hook point → Present** for NR. For edge smoothing, enable [Unified DLSS SR](#en-unified-sr). With a verified 1:1 path, check for DLAA and equal input and output sizes. NR and FG can stay off.
 
 **v2.3.0.** Enable **Optical flow estimation** when needed. For Present NR, select **Depth and motion → Optional**. For same-size antialiasing without another temporal upscaler, use **DLAA (Estimated Motion)**. The separate switches belong to this version.
 
-**Independent FG** starts off and works with NR off. Open [Frame generation](#en-frame-generation), turn it on and check the recommended algorithm and output method. Restart when prompted. If an existing generator owns presentation, check its status before enabling another.
+**Independent FG** works with NR off. In v2.3.0 you need to turn it on. Open [Frame generation](#en-frame-generation) to check the algorithm and output method. Restart when prompted. Check for active game FG first to avoid enabling a second generator.
 
 ### Everyday controls
 
@@ -387,7 +400,7 @@ With **Bridge**, choose **Game PID** for the original game or **Display PID** fo
 
 **Checking HDR brightness.** Use **Lilium's HDR analysis** (`lilium__hdr_and_sdr_analysis.fx`, in RHI's **Lilium HDR Shaders** pack). Put it after [Present NR](#en-present) and your brightness and black-level adjustments to measure their combined result. To inspect the input to NR, put the meter immediately above **NR Nexus**. NR can then process the meter text too. Lilium measures that point in the ReShade effects list. In games such as Stray, Nexus converts SDR to HDR **after** this list: Lilium correctly shows SDR (Gamma 2.2) even when the display receives HDR10. Use **Diagnostics → HDR signal path** to check the output format; to measure its pixel brightness, use an HDR desktop capture that preserves linear scRGB or HDR10. Changing Lilium’s color-space override does not move its measurement point.
 
-**Development build, unreleased.** Frame generation starts off. On first use, leave **FG input (advanced) → Auto** unless you need a specific integration. The input chooses how Nexus connects to FG. [Scene data](#en-scene-feed) shows where motion and depth came from.
+**Development build, unreleased.** The [official profiles](#en-game-preset) enable FG and request XeSS-FG. Keep **Auto** for input unless you need a specific integration. Check [Scene data](#en-scene-feed) separately for the motion and depth each feature uses.
 
 | Step | Choice |
 | --- | --- |
@@ -598,7 +611,7 @@ Quality provides six per-game **Profile Slots**: three official and three custom
 
 | Goal | Action |
 | --- | --- |
-| Use a profile | Left-click a populated Slot to apply its managed NR settings. |
+| Use a profile | Left-click a populated Slot to apply the settings it contains. |
 | Save current settings | Left-click an empty custom Slot and save current settings; later edits to that selected profile autosave. Watch save status. |
 | Use official starting points | Choose Lite/Balanced/Max or copy an official profile while creating a custom Slot. |
 | Name or replace custom content | Right-click to rename, copy an official template, import or clear; also available in Manage profiles. |
@@ -606,7 +619,7 @@ Quality provides six per-game **Profile Slots**: three official and three custom
 | Undo | Use the offered Undo profile operation; imports have separate Undo last import. |
 | Manage more files | Open Manage profiles, search/select a file, then view, rename, copy or delete. |
 
-Official starting points are **Lite: Render, B, one pass at 75%; Balanced: Present, B, one pass at 67% (including compatible Vulkan output); Max: Present A → Present B, two passes at 100%**. Max uses **Cinematic** style on Pass 1 and the default style on Pass 2, with character masking enabled on both passes and skin values **0.80 / 0.50**. Tune them further to taste. Compatible new empty configurations can start with Balanced automatically; existing settings are retained.
+See the [official profile comparison](#en-game-preset) for pass placement, working scales and FG choices. Switch back to an edited Slot to recall your changes. Restore the official defaults only when you want to replace those changes.
 
 **Save/export:** Select Save profile and enter a name; the default scope is Quality + Multi-Pass. Save profile to library writes locally; Copy share text copies it. For another file, expand Export file, choose a path and select Export profile file. Replacement requires confirmation. Direct Slot export uses its saved content, including official-Slot personal changes.
 
@@ -763,9 +776,9 @@ The add-on reports locations available through the actual input path. Standalone
 
 | Control | Default / options or range | Use |
 | --- | --- | --- |
-| Enable frame generation | **Off** / On | Nexus can insert frames between game frames in a compatible window, even with NR off. Turn it on and restart the game. An existing FG provider stays in control. Interpolation can add input lag. |
+| Enable frame generation | **On** in development profiles, **Off** in v2.3.0 | Nexus can insert frames between game frames in a compatible window, even with NR off. Turn it on and restart the game. An existing FG provider stays in control. Interpolation can add input lag. |
 | [Scene Feed](#en-scene-feed) (development build) | **On** / Off | Searches for game resources and supports reconstruction and verified TAA replacement. Direct inputs and optical flow remain available when off. |
-| [Target quality](#en-unified-sr) (development build) | **Game default** / Performance / Balanced / Quality / Ultra Performance / Ultra Quality / Native AA or DLAA / Ultra Quality+ | Requests a quality level for Unified DLSS SR. **Game mode to edit** selects a saved ratio only. |
+| [Render resolution](#en-unified-sr) (development build) | **Follows the game** / quality mode / custom ratio | Available on controllable paths. Check both axes of the actual ratio in gameplay. |
 | [FG input](#en-frame-generation) | **Auto** in development builds / **Nexus FG** in v2.3.0 | Advanced overrides include Nexus FG and supported game protocols (DLSS-G, FSR FG, FSR 3.0 FG and XeSS-FG). Restart after changing the input. |
 | FG algorithm / Output method | NVIDIA VFG, XeSS-FG, DLSS-G, Frayxel-FG or AMD FSR FG | Choose an algorithm. If needed, change the output method directly below it, then restart to apply. Older releases use separate engine and model menus. |
 | XeSS-FG: Tensor Core acceleration | **On** on compatible hardware | Shown below the output settings. Accelerates supported operations on compatible NVIDIA RTX hardware with the matching runtime. Existing settings switch on once when upgraded; you can turn it off and keep it off. Restart to apply. |
@@ -777,19 +790,19 @@ The add-on reports locations available through the actual input path. Standalone
 | Keep the HUD | **On** | Uses model UI correction for the presented frame. If HUD elements still change, compare Upscaled instead. |
 | Frame encoding | **Auto** / SDR / HDR10 / scRGB | Auto uses swapchain colour-space evidence. Override only for incorrect declarations. |
 | HDR paper white | **0**, **0–1000 nits** | Zero follows a loaded, tone-mapping RenoDX HDR mod's game brightness, otherwise Windows SDR content brightness. A positive value overrides it. |
-| FG frame processing policy (Generated frames / Present Frames) | **Every frame (Every present, `NRPresentFrames=0`)** / Game frames (Game frames only, `NRPresentFrames=1`) | Every frame retains compatibility by enhancing each output that reaches ordinary Present. Game frames skips repeats when the captured input has not changed. Without identification evidence, permitted neutral depth/motion can still lead to per-present processing. Change game or third-party FG in its own settings, or see [Nexus independent FG](#en-estimated-guides-and-fg). |
+| FG frame processing policy | **Game frames** in development profiles / Every frame | Game frames skips recognized repeats. Every frame processes each frame reaching ordinary Present. See [frame generation](#en-estimated-guides-and-fg). |
 | Frame generation detection | **Auto** / Stable timing / Legacy timing | Auto uses the declared multiplier when available, otherwise stable cadence. Stable timing ignores declarations. Legacy timing is a compatibility fallback. |
 
 In **v2.3.0**, turning off **Optical flow estimation** hides the estimator and **DLAA (Estimated Motion)** controls. The development build estimates motion on demand. See [how each engine uses game inputs](#en-frame-generation).
 
-Turning off estimation keeps your motion preference for later. Matching game inputs remain available. On compatible Present paths, missing motion can fall back to zero and missing depth to a fixed plane.
+In the development build, motion estimation runs when an enabled feature needs it. Turning off Scene Feed keeps matching game inputs and the existing estimators. Only compatible algorithms can use a fixed depth plane.
 
 Motion settings list **NVIDIA Optical Flow** first. **NVOF** is the short label for its analysis size, source scale, input width, output grid, temporal hints and quality preset. Saved selections and device compatibility rules still apply.
 
 
 Valid game depth takes priority. When depth is the only missing input, eligible frames use a fixed plane over the whole active area. Older saved depth-estimator settings have no effect.
 
-Every frame remains the default. When a usable Render/Upscaled or Pre-FG entry exists, NR can enhance the game frame before the normal downstream handoff. Scenes served only at final presentation retain every-present compatibility. Game frames and x2 are separate choices; selecting Game frames does not enable edit reuse. Old INIs without `NRPresentFrames` still load `0`, and explicit `0/1` keep their meanings. Partial shared presets without this key keep the current choice; an explicit `0` in a Full preset restores Every frame. Older versions use the same key and values on rollback.
+The development profiles request Game frames. Upgrades preserve the existing policy. When a usable Render/Upscaled or Pre-FG entry exists, NR can enhance the game frame before the normal downstream handoff. Scenes served only at final presentation retain every-present compatibility. Game frames and x2 are separate choices; selecting Game frames does not enable edit reuse. Old INIs without `NRPresentFrames` still load `0`, and explicit `0/1` keep their meanings. Partial shared presets without this key keep the current choice; an explicit `0` in a Full preset restores Every frame. Older versions use the same key and values on rollback.
 
 #### Base resolution and upsampling
 
@@ -1000,7 +1013,7 @@ Final presentation captures the same frame before and after Present NR, without 
 
 Save favourites and export a backup if needed. Use a page's **Restore defaults** to retune it, or confirm **Advanced → Restore all defaults** for a fresh start.
 
-**Restore defaults** on Quality or Multi-Pass restores one Balanced NR pass at 67% working resolution with Model B and the Default style. It detaches the current Slot and preserves all six saved profiles. In v2.3.0 this also resets SR and HDR. In the development build your [game preset](#en-game-preset) stays in place. Advanced restores compatibility, keys and interface. Select **Restore all official profiles** or **Clear all custom profiles** only if you want to change stored profiles. A full reset restores Cyber Neon while preserving library files and other games. See [retained support exceptions](#en-reset-details).
+**Restore defaults** on Quality or Multi-Pass restores one Balanced NR pass at 67% working resolution with Model B and the Default style. It detaches the current Slot and preserves all six saved profiles. In v2.3.0 this also resets SR and HDR. The development build preserves SR, Scene Feed, FG and HDR during this NR reset. Advanced restores compatibility, keys and interface. Select **Restore all official profiles** or **Clear all custom profiles** only if you want to change stored profiles. A full reset restores Cyber Neon while preserving library files and other games. See [retained support exceptions](#en-reset-details).
 
 Reset NR feature rebuilds runtime state; Restore defaults resets saved settings; Restore official defaults affects the selected official profile.
 
@@ -1084,7 +1097,7 @@ Use the **measured GPU A/B comparison** above to compare configuration cost. The
 
 - Shared library: `%LOCALAPPDATA%\NR Nexus\Presets\`; per-game Slots: `%LOCALAPPDATA%\NR Nexus\Profiles\<32hex-id>\slots.json`. Exit normally before backup/migration.
 - **Quality** includes the base model, look, results, Pass 1 location and size, and upsampling. **Quality + Multi-Pass** adds enabled passes. **Full backup** also includes inactive passes and eligible compatibility and general settings. Prefer Quality when sharing across games. Review compatibility fields before importing a backup and restart after changing startup hooks.
-- **Development build.** The six NR Slots keep models, pass locations and working size independent of the game preset. Selecting an older Slot preserves the game’s SR, Scene Feed, FG and motion estimator settings. Archived `NRPresentGuides` values (0, 1 or 2) have no effect. Direct Slot export with **Quality + Multi-Pass** preserves inactive passes too.
+- **Development build.** [Six pipeline profiles](#en-game-preset) can store NR passes, SR, Scene Feed, motion estimation and FG together. Older partial files leave missing settings unchanged. Archived `NRPresentGuides` values (0, 1 or 2) round-trip without affecting processing. Direct Slot export with **Quality + Multi-Pass** preserves inactive passes too.
 - When restoring a Full backup, select **Include game compatibility settings** to apply saved game choices. Missing fields normally leave current settings unchanged. An active legacy optical-flow DLAA setup migrates to **Unified DLSS SR → Native AA / DLAA**. A dormant DLAA request alone does not enable SR. [Field and migration details](PRESET_FORMAT.md)
 - Only allowed settings/metadata are exported, excluding logs, screenshots, saves, report-upload settings and other add-ons. Files are validated/applied locally. Use ordinary local directories; network paths, reparse points and hard links are rejected.
 - Clearing Slots keeps running settings and library files; library deletion requires confirmation. Damaged, read-only or future-format data is protected; back up and resolve reported issues.
@@ -1186,7 +1199,7 @@ RHI 2.9.7.2 或更新版本冷安装使用完整包，后续更新可复用匹�
 
 首选 RHI；NNM 是独立第二入口。从包含 Manager 的对应发行版本下载 EXE 并打开。选中游戏（或实际游戏 EXE），只在需要时选择渲染接口，核对组件及下载体积，点击**安装**并确认一次。NNM 准备正确的官方宿主、Nexus 运行库，按需安装兼容层和 Bridge。点击**启动游戏**可使用正常或私有 Vulkan 层启动方式；具体能力取决于已安装版本和实际验证路线。
 
-通过**设置与预设**在游戏启动前编辑适用参数。保存后下次启动生效；未安装游戏的草稿在核对实际版本和配置归属后等待应用。支持的新版本中，全链路预设与 NR 画质方案可独立选择。游戏内同一参数发生变化时，比较当前值和本轮设置后再保存。NNM 不接管 RHI 管理的安装。退出游戏后，可管理本次安装的**更新／卸载／恢复**；借用、共享和外部修改的组件按实际归属保留。**设置**支持匹配的官方离线资产；**问题反馈**提供可编辑的脱敏预览，可复制或打开公开问题草稿，不会自动提交或上传。已有 v2.3.0 及手动 ZIP 方法仍见下文。
+通过**设置与预设**在游戏启动前编辑适用参数。保存后下次启动生效；未安装游戏的草稿在核对实际版本和配置归属后等待应用。开发版中，NNM 和游戏菜单共用[六个方案槽](#zh-game-preset)。游戏内同一参数发生变化时，比较当前值和本轮设置后再保存。NNM 不接管 RHI 管理的安装。退出游戏后，可管理本次安装的**更新／卸载／恢复**；借用、共享和外部修改的组件按实际归属保留。**设置**支持匹配的官方离线资产；**问题反馈**提供可编辑的脱敏预览，可复制或打开公开问题草稿，不会自动提交或上传。已有 v2.3.0 及手动 ZIP 方法仍见下文。
 
 NNM 打开时会检查 GitHub 官方稳定版本中是否有新版管理器。出现**更新管理器**后核对版本及下载大小，确认即可；NNM 核验发布资产的 SHA-256，仅更新管理器 EXE 并重新启动。下载或替换失败时保留原管理器，同时保留游戏文件和设置。也可在**设置**中手动检查管理器更新。
 
@@ -1327,18 +1340,21 @@ Bridge 会在 EXE 旁、`bin` 和 64 位游戏的 `bin/win64` 中查找同位数
 现代布局有**画质、叠层、补帧、诊断、高级**五个页签，经典布局可找同名分区。**管理方案**从画质页打开。全部展开／收起作用于本页或当前 Pass 的高级分组。一般参数会自动保存。更换模型、层数、位置或尺寸后，等画面稳定再比较。
 
 <a id="zh-game-preset"></a>
-#### 分别选择全链路预设和 NR 画质方案
+#### 选择一套全链路方案
 
-**开发中，尚未随 v2.3.0 发布。** 进入实际游玩场景，打开**画质 → 全链路预设**。预览**低延迟、均衡、流畅**，确认输出方式和重启提示后点**应用**。应用后可撤销。
+**开发中，尚未随 v2.3.0 发布。** 打开**画质 → 全链路方案**。建议先试**均衡**，想降低 NR 开销时选**轻量**。兼容的新安装在没有现有设置时采用均衡。升级保留已有设置，也保留玩家关闭的功能。
 
-| 选择 | 作用 |
-| --- | --- |
-| **低延迟** | 关闭独立补帧，使用 NVIDIA 显卡时还会关闭 NR。游戏已有补帧时保留游戏的控制权。 |
-| **均衡** | 优先推荐可用的 2× 补帧。NVIDIA 显卡可搭配 DLSS 超分，缺少兼容超分入口时可推荐 VSR。 |
-| **流畅** | 支持时优先推荐 3×，否则使用 2×。推荐路径确认支持动态倍率时会启用它。 |
-| **NR 画质方案** | 用轻量、均衡、极致或自定义方案调整 NR 模型、介入点、工作尺寸和叠层。NR 的 67% 影响 NR 开销。想减轻场景渲染负担，请调游戏自己的渲染比例。 |
+| 方案 | NR 层次与工作比例 | DLSS 超分建议 | 手选 VFG 时的模型 |
+| --- | --- | --- | --- |
+| **轻量** | 优先在超分前使用 B，工作比例 75%。不可用时在呈现阶段使用 B，工作比例 50%。 | 均衡 | 中 |
+| **均衡** | 呈现阶段使用 B，工作比例 67% | 画质 | 中 |
+| **极致** | 呈现阶段依次执行 A 和 B，各 100%。第一层电影感，第二层默认，开启角色遮罩，角色结构分别为 0.80 和 0.50。 | 画质 | 高 |
 
-预览会列出适用的 HDR 和排帧选项。应用全链路预设会开启一次[场景输入](#zh-scene-feed)，之后可手动调整。单独点**恢复自动取源**只开启场景输入，保留补帧入口、算法和待确认的手动选择。另见[方案和备份规则](#zh-profile-details)。
+三档都请求在游戏帧上运行 NR，自动保留 HUD，开启[场景输入](#zh-scene-feed)、[统一 DLSS 超分](#zh-unified-sr)和[补帧](#zh-frame-generation)。额外的结果时域稳定和 NR 自适应分辨率默认关闭。补帧入口为自动，首选 XeSS-FG，保留已工作的游戏补帧。支持时优先使用 Streamline 和自动倍率，其次按可用能力选 3× 或 2×。按 **F11** 核对实际路径。
+
+优先保留游戏自身的渲染比例。只有游戏没有提供有效选择、接入点又能控制尺寸时，才使用表里的超分建议。支持 1:1 评估的路径可用 DLAA。表里的 NR 百分比只影响对应层的工作尺寸。
+
+可以用**自定义 1–3**[保存自己的搭配](#zh-presets)。每层 NR 可独立选择支持的超分前、超分后或呈现。手动指定轻量方案的位置或工作尺寸后，可恢复该槽官方默认值，重新启用自动安排。显示、HDR、RTX VSR、目标帧率、限帧、语言和快捷键独立保留。
 
 <a id="zh-scenarios"></a>
 #### 从你的目标开始
@@ -1361,32 +1377,42 @@ Bridge 会在 EXE 旁、`bin` 和 64 位游戏的 `bin/win64` 中查找同位数
 <a id="zh-unified-sr"></a>
 #### 选择 DLSS 超分或 DLAA 并确认生效位置
 
-**默认关闭。** 先按[相应版本的安装说明](#zh-install)放好配套文件，再到**画质 → 处理与兼容性**开启**统一 DLSS 超分**。游戏内仍选 FSR 或 XeSS。在支持的路径上，DLSS 会接管超分，将结果写入游戏后续读取的图像。原生 DLSS 沿用游戏原来的调用，共用同一套设置。关闭 NR 也能使用。
-
-**开发版，尚未发布。** 同一个开关也管理已验证的游戏内 TAA 替换和支持的呈现阶段处理，无需另开 TAA 替换或光流 DLAA。先用**目标画质 → 游戏默认**。需要原生尺寸抗锯齿时，选择**原生抗锯齿 / DLAA**，并清除较低的比例覆盖。Nexus 按可用入口选择路径，避免同一阶段重复做时域处理。
+按[相应版本的安装说明](#zh-install)放好配套文件，打开**画质 → 处理与兼容性 → 统一 DLSS 超分**。NR 可以保持关闭。v2.3.0 的超分默认关闭。开发版用这一个开关管理下表三类路径，包括 DLAA。已在用游戏超分时，保留游戏里的超分设置。
 
 | 可用入口 | 操作 | 如何判断实际效果 |
 | --- | --- | --- |
-| 游戏或[模组](COMMUNITY_UPSCALERS.md#简体中文)提供 DLSS、FSR 或 XeSS | 开启游戏内超分，选择目标画质或渲染比例。 | **上次超分**显示来源和实际输入 → 输出尺寸。游戏后续特效之前使用较小的场景输入，属于游戏内超分。等尺寸表示按原生尺寸处理。 |
+| 游戏或[模组](COMMUNITY_UPSCALERS.md#简体中文)提供 DLSS、FSR 或 XeSS | 保留游戏内超分选项。Nexus 可复用 DLSS 或替换兼容的 FSR／XeSS 调用。 | 核对成功调用及游戏输入 → 输出。游戏会继续对结果执行后处理。 |
 | 已验证的 DX11 TAA 阶段，实验性 | 保持[场景输入](#zh-scene-feed)开启。在《迷失》（Stray）中，先把游戏渲染比例设为 100%，再试 67% 或 50%。 | 场景和输出等尺寸时为引擎内 DLAA。场景较小时可做游戏内超分。渲染阶段或输入无法确认时，保留游戏原有 TAA。 |
 | 只有最终画面 | 呈现阶段等尺寸 DLAA 需要受支持的输出，且没有其他时域处理占用该阶段。[Bridge](#zh-bridge-preview) 呈现阶段超分要求游戏宽高都小于输出，并关闭 VSR。 | 呈现阶段处理包含 HUD 的最终画面，不能改变游戏内部渲染尺寸。Bridge 使用实际游戏和输出尺寸。 |
 
+```mermaid
+flowchart TD
+  A{"游戏或模组已启用超分？"} -->|是| B["复用 DLSS 或替换兼容的调用"]
+  A -->|否| C{"场景输入开启且 TAA 接管通过验证？"}
+  C -->|是| D["在游戏后处理前执行 DLAA 或超分"]
+  C -->|否| E{"呈现阶段可用且没有处理冲突？"}
+  E -->|是| F["呈现阶段执行 DLAA 或 Bridge 超分"]
+  E -->|否| G["保留游戏原有画面"]
+```
 **进入游戏核对结果。** 对照接入路径、实际尺寸和所选设置。若不一致，先查看状态或回退原因，再调整比例。[RTX VSR](#zh-video-sr) 独立开关，同一输出由 VSR 优先处理。[NR 工作分辨率](#zh-resolution)独立调节 NR 开销。
 
-- **DLSS 超分预设**用于选择模型。**自动**保留原选项，也可以指定 **J、K、L 或 M**。
-- **上次超分**显示来源及实际输入、输出分辨率。**创建时的设置**显示交给 DLSS 的预设和档位。若提示等待生效，请在游戏内重新选择超分方式，或重启游戏。
-- **NGX 报告的预设**显示 NGX 创建当前 DLSS 功能时报告的预设。**驱动已覆盖**针对整个游戏进程，例如请求 K 时，驱动可能实际指定 M。若预设未确认，部分游戏会在自己的日志中记录 `[SuperSampling] Override Reported: ModelPreset`。数值 10–13 对应 J–M，`Applied: Yes` 表示覆盖已生效。
+**在开发版中选择渲染尺寸**
 
-![逐档渲染比例与 DLSS 预设反馈](images/ui/dlss-sr-zh.webp)
+- 先用**跟随游戏**。出现**渲染分辨率**时，展开后选画质档，或拖动**自定义比例**到精确百分比。最后一次操作替换当前尺寸请求，旧版分档值仍保留。游戏缓存了查询结果时，可在游戏里重新选择超分或重启。
+- 游戏自行控制尺寸时，**实际渲染比例**只读。使用 [Bridge](#zh-bridge-preview) 时请调整游戏源分辨率。动态分辨率要看游玩时的两个百分比，分别是输入宽、高与对应输出尺寸之比。例如 1920×1080 → 3840×2160 的两轴均为 50%。
+- 实际尺寸与请求不符时，实验性 TAA 接管会保留游戏原处理。等待有效帧表示还没有确认尺寸。
 
-**设置渲染比例**
+**核对模型反馈**
 
-1. 只改一个档位时，保持**统一比例**关闭。在**编辑游戏档位**里选择目标档位，例如**平衡**。跟随游戏时，选游戏当前使用的档位。此处只选择要编辑的比例。
-2. 把**渲染比例（平衡）**设为 **66.67%**。比例分别作用于宽和高。以 3840×2160 输出为例，50% 对应 1920×1080，66.67% 对应约 2560×1440。选**游戏默认**可取消这一档的修改，也可在 33.33% 到 100% 之间设置**自定义比例**。DLSS 模型预设单独设置。
-3. 如需所有受支持档位共用一个比例，打开**统一比例**并设置**全局渲染比例**。关闭后恢复之前保存的各档比例。从旧版升级时，原档位仅用来选中编辑对象，需设置比例才会生效。
-4. 在游戏里重新选择超分方式或重启，让游戏重新查询尺寸。看**上次超分**核对实际输入和输出。游戏在初始化时提供了档位信息，才会显示**游戏当前档位**。两个档位的建议尺寸相同时，游戏可能改用另一个档位。接管 XeSS 或 FSR 时，Nexus 会按实际输入尺寸匹配 DLSS 档位，因此**创建时的设置**可能与游戏档位不同。
+| 设置或状态 | 查看方法 |
+| --- | --- |
+| **DLSS 超分模型 → 推荐** | DLAA、画质、均衡及其他支持的档位用 K，性能用 M，超级性能用 L。没有可靠的档位信息时，可参考稳定的实际比例。 |
+| **自动**或 **J／K／L／M** | 自动保留原有模型选择。选字母表示请求该模型。在 RTX 20／30 系显卡上，M 和 L 的开销可能更高。 |
+| **上次超分**与**创建时的设置** | 核对来源、实际尺寸和提交的档位与模型。标注上次调用时，显示的是最近一次评估，可以早于当前送显。 |
+| **NGX 报告的预设**与**驱动已覆盖** | NGX 可报告某个实例的模型。驱动报告针对整个游戏进程，可能覆盖请求。缺少实例回执时，实际模型仍未确认。 |
+| **DLSS 光线重建** | 这条路径使用独立模型。《巫师 3》开启光线重建时，可能只看到成功的光线重建调用。 |
 
-游戏自行决定是否采纳建议尺寸。逐档和统一设置都会保留组件给出的动态分辨率上下限，目标超出范围时沿用原建议。有些游戏会缓存尺寸或自行计算比例。如果能确定目标且实际输入与之不同，面板会显示**目标渲染分辨率**。有对应记录时，还能在**上次尺寸查询**中查看该档位和输出分辨率下的原建议值与返回值。
+![DLSS 超分设置和模型反馈](images/ui/dlss-sr-zh.webp)
 
 - **DLSS 超分版本**显示上次成功执行超分时使用的运行库版本。接管 FSR／XeSS 和使用光流 DLAA 时，Nexus 自行初始化 NGX 会优先在 `NR-Nexus/` 中查找。游戏已初始化 NGX 时可能沿用游戏的运行库，NVIDIA 驱动也可能优先使用在线更新（OTA）的版本。显示**未报告**表示 Nexus 无法确认实际运行版本。
 
@@ -1486,11 +1512,11 @@ NR、超分和补帧实际使用的来源可能不同，改变 NR 的介入点�
 <a id="zh-estimated-guides-and-fg"></a>
 #### 使用估算输入或开启独立帧生成
 
-**开发版。** 游戏没有兼容的超分时，可将 NR 的**介入点**设为**呈现**，在[场景数据](#zh-scene-feed)中核对可用输入。需要平滑边缘时，选择[统一 DLSS 超分 → 目标画质 → 原生抗锯齿 / DLAA](#zh-unified-sr)。可以保持 NR 和补帧关闭。
+**开发版。** 游戏没有兼容超分时，NR 可使用**介入点 → 呈现**。想平滑边缘时，开启[统一 DLSS 超分](#zh-unified-sr)。在支持 1:1 的路径上，核对状态是否为 DLAA 及输入与输出尺寸是否相同。NR 和补帧都可以保持关闭。
 
 **v2.3.0。** 按需开启**光流估算**。呈现阶段使用 NR 时选择**深度与运动 → 可选**。没有其他时域超分时，可用 **DLAA（估算运动）**做等尺寸抗锯齿。独立开关适用于这个版本。
 
-**独立补帧**默认关闭，关闭 NR 也能使用。到[补帧页](#zh-frame-generation)开启补帧，查看推荐算法和输出方式。按提示重启。已有补帧工具负责出画时，先检查它的状态，避免重复开启。
+**独立补帧**可以在 NR 关闭时工作。v2.3.0 需手动开启。到[补帧页](#zh-frame-generation)核对算法和输出方式，按提示重启。先检查游戏补帧是否已生效，避免重复开启。
 
 ### 日常操作
 
@@ -1533,7 +1559,7 @@ NR、超分和补帧实际使用的来源可能不同，改变 NR 的介入点�
 
 **核对 HDR 亮度。** 使用 **Lilium's HDR analysis**（`lilium__hdr_and_sdr_analysis.fx`，属于 RHI 的 **Lilium HDR Shaders** 特效包）。把它放在 [Present NR](#zh-present) 和亮度、黑位调整之后，可以测量这些处理叠加后的结果。要看 NR 的输入，把仪表移到 **NR Nexus** 正上方，此时 NR 也可能处理仪表文字。Lilium 测的是 ReShade 特效列表中该位置的画面。例如《迷失》在这张列表**之后**才由 Nexus 转换 HDR；即便显示器收到 HDR10，Lilium 正常也会显示 SDR（Gamma 2.2）。在**诊断 → HDR 信号链**核对最终输出格式；要测输出像素亮度，请使用保留线性 scRGB 或 HDR10 的桌面 HDR 采集。手动更改 Lilium 色彩空间不会改变测量位置。
 
-**开发版，尚未发布。** 补帧默认关闭。首次使用时，建议保留**补帧输入（高级）→ 自动**。这个选项决定 Nexus 如何接入补帧。运动和深度的实际来源请看[场景数据](#zh-scene-feed)。
+**开发版，尚未发布。** [官方方案](#zh-game-preset)开启补帧并首选 XeSS-FG。没有特殊适配需要时，补帧入口保留**自动**。在[场景数据](#zh-scene-feed)中单独核对各功能实际使用的运动和深度。
 
 | 步骤 | 操作 |
 | --- | --- |
@@ -1744,7 +1770,7 @@ DX11／DX12 支持跨 Render／Upscaled 阶段独立尺寸，以及同一 Render
 
 | 想做什么 | 操作 |
 | --- | --- |
-| 使用已有方案 | 左键点击有内容的槽位，应用它管理的 NR 设置。 |
+| 使用已有方案 | 左键点击有内容的槽位，应用其中保存的设置。 |
 | 保存当前设置 | 左键空自定义槽，选“将当前设置保存为此方案”；之后编辑选中方案会自动保存，留意保存状态。 |
 | 从官方方案开始 | 选择轻量／均衡／极致，或创建自定义方案时选“从官方方案复制”。 |
 | 命名或更换自定义内容 | 右键自定义槽，选重命名、从官方复制、导入或清空；也可进入“管理方案”。 |
@@ -1752,7 +1778,7 @@ DX11／DX12 支持跨 Render／Upscaled 阶段独立尺寸，以及同一 Render
 | 撤销 | 使用可用的“撤销方案操作”；导入还有独立的“撤销上次导入”。 |
 | 管理更多文件 | 点“管理方案”，搜索并选中文件，再查看、重命名、复制或删除。 |
 
-官方起点为**轻量：Render、B、1 层、75%；均衡：Present、B、1 层、67%（兼容 Vulkan 输出同样适用）；极致：Present A → Present B、2 层，均为 100%**。极致第 1 层使用**电影感**、第 2 层使用默认风格；两层分别启用角色遮罩，角色／皮肤为 **0.80／0.50**。名称便于选择，可继续调整；兼容的新建空配置可自动采用均衡，已有设置保留。
+在[官方方案对照表](#zh-game-preset)查看各层执行位置、工作比例和补帧设置。再次切换到改过的槽位会取回已保存的修改。想替换这些修改时，再恢复该槽的官方默认值。
 
 **保存／导出：** 在方案库点“保存方案”，输入名称；默认范围“画质＋叠层”。点“保存方案到方案库”写入本地，或“复制分享文本”。另存时展开“导出文件”，选路径后再点“导出方案文件”；覆盖须确认。槽位直接导出使用其已保存内容，包括官方槽的个人修改。
 
@@ -1909,9 +1935,9 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 
 | 控件 | 默认／选项或范围 | 用途 |
 | --- | --- | --- |
-| 帧生成 | **关** / 开 | 在兼容窗口中，Nexus 可在游戏帧之间插帧，关闭 NR 也能使用。开启后重启游戏。已有帧生成插件或游戏自身的 FG 时，仍由它们负责出画。插帧可能增加操作延迟。 |
+| 帧生成 | 开发版官方方案**开**，v2.3.0 **关** | 在兼容窗口中，Nexus 可在游戏帧之间插帧，关闭 NR 也能使用。开启后重启游戏。已有帧生成插件或游戏自身的 FG 时，仍由它们负责出画。插帧可能增加操作延迟。 |
 | [场景输入（Scene Feed）](#zh-scene-feed)（开发版） | **开**／关 | 搜索游戏资源，支持运动重建和已验证的 TAA 替换。关闭后仍可使用直接输入和光流估算。 |
-| [目标画质](#zh-unified-sr)（开发版） | **游戏默认**／性能／平衡／质量／超级性能／超级质量／原生抗锯齿或 DLAA／超级质量+ | 指定统一 DLSS 超分的画质请求。**编辑游戏档位**只选择要编辑的比例。 |
+| [渲染分辨率](#zh-unified-sr)（开发版） | **跟随游戏**／画质档／自定义比例 | 支持控制尺寸时可调。进入场景后核对宽、高两轴的实际比例。 |
 | [补帧输入](#zh-frame-generation) | 开发版默认**自动**，v2.3.0 默认 **Nexus FG** | 高级选项可指定 Nexus FG 或受支持的游戏协议（DLSS-G、FSR FG、FSR 3.0 FG、XeSS-FG）。更改入口后重启。 |
 | 补帧算法／输出方式 | NVIDIA VFG、XeSS-FG、DLSS-G、Frayxel-FG或 AMD FSR FG | 选好算法后，如需更改输出方式，直接在算法下方选择，重启生效。旧版使用独立的引擎和模型菜单。 |
 | XeSS-FG：Tensor Core 加速 | 兼容硬件上默认**开** | 位于输出设置下方；在兼容的 NVIDIA RTX 显卡且运行库匹配时加速受支持的运算。老配置升级时会开启一次，之后可自行关闭并保留选择。重启生效。 |
@@ -1923,19 +1949,19 @@ F6 立即提示开关操作，随后状态更新为正在检查、正常运行�
 | 保留 HUD | **开** | 请求模型修正已经包含 HUD 的呈现帧，HUD 仍有变化时可改用 Upscaled。 |
 | 帧编码 | **Auto**／SDR／HDR10／scRGB | Auto 根据交换链色彩空间证据判断，只有错误声明时才覆盖。 |
 | HDR 纸白 | **0**，**0–1000 nits** | 0 跟随已加载且进行色调映射的 RenoDX HDR Mod 的游戏亮度，否则用 Windows SDR 内容亮度；正数覆盖。 |
-| FG 帧处理策略（Generated frames／Present Frames） | **每帧（Every present，`NRPresentFrames=0`）**／游戏帧（Game frames only，`NRPresentFrames=1`） | 每帧保留逐呈现兼容，增强入口实际收到的每次输出。游戏帧在捕获输入未更新时跳过重复处理；缺少识别线索且允许中性深度／运动时，仍可能逐呈现。游戏或第三方补帧仍在原处设置；Nexus 独立补帧见[开启方法](#zh-estimated-guides-and-fg)。 |
+| 补帧时的 NR 处理策略 | 开发版官方方案选**游戏帧**／每帧 | 游戏帧会跳过已识别的重复输入。每帧处理普通呈现入口收到的每一帧。另见[补帧](#zh-estimated-guides-and-fg)。 |
 | 帧生成检测 | **Auto**；Stable timing／稳定时序；Legacy timing／旧版时序 | Auto 优先读取声明倍率，缺失则稳定时序估计；稳定时序忽略声明；旧版时序用于兼容。 |
 
 在 **v2.3.0** 中，关闭**光流估算**会隐藏估算器和 **DLAA（估算运动）**。开发版按需估算运动。各引擎的输入要求见[补帧设置](#zh-frame-generation)。
 
-关闭估算后，运动来源偏好会保留到下次开启，匹配的游戏数据仍可使用。兼容的呈现路径缺少运动时可使用零运动，缺少深度时可使用固定平面。
+开发版按启用功能的需要运行运动估算。关闭场景输入后，匹配的游戏数据和既有估算仍可使用。只有允许固定平面深度的算法才会使用该兜底。
 
 运动设置将**NVIDIA光流**列在**AMD光流**之前；NVIDIA 光流的分析尺寸、源比例、宽度、输出网格、时序提示和档位均以「NVIDIA光流」开头。已保存设置和设备兼容规则仍然有效。
 
 
 有效的游戏深度优先。只缺深度时，符合其余条件的帧使用覆盖整个有效区的固定平面。旧配置保存的估深选项不再生效。
 
-每帧仍是默认值。已有可用的 Render／Upscaled 或 Pre-FG 入口时，可先增强游戏帧，再由原有后续流程交付；只有最终呈现可用的场景继续保留每帧兼容。游戏帧选项与 x2 分别设置，不会自动开启隔帧复用。旧 INI 缺少 `NRPresentFrames` 时仍取 `0`，显式 `0/1` 按原义读取。部分共享预设不含此键时保留当前选择，Full 预设中的显式 `0` 可恢复每帧；退回旧版也沿用相同键和值。
+开发版官方方案请求仅处理游戏帧。升级保留原有策略。已有可用的 Render／Upscaled 或 Pre-FG 入口时，可先增强游戏帧，再由原有后续流程交付；只有最终呈现可用的场景继续保留每帧兼容。游戏帧选项与 x2 分别设置，不会自动开启隔帧复用。旧 INI 缺少 `NRPresentFrames` 时仍取 `0`，显式 `0/1` 按原义读取。部分共享预设不含此键时保留当前选择，Full 预设中的显式 `0` 可恢复每帧；退回旧版也沿用相同键和值。
 
 #### 基础分辨率与上采样
 
@@ -2146,7 +2172,7 @@ NR 优先使用与当前帧对应的游戏运动，也能复用已为本帧准�
 
 先保存喜欢的方案，需要时导出备份。只想重调一页用该页**恢复默认**；全面重来用**高级 → 恢复全部默认**并确认。
 
-画质页和叠层页的**恢复默认**都会恢复标准均衡方案，使用 NR 单层、67% 工作分辨率、模型 B 和默认风格，解除当前槽关联并保留六个已保存方案。v2.3.0 还会恢复超分与 HDR 的默认设置，开发版保留[全链路预设](#zh-game-preset)的设置。高级页恢复兼容、按键与界面。只有想更改已存方案时，才勾选**恢复全部官方方案**或**清空全部自定义方案**。全部恢复将主题改回 Cyber Neon，保留独立库和其他游戏。保留的支持例外见[高级说明](#zh-reset-details)。
+画质页和叠层页的**恢复默认**都会恢复标准均衡方案，使用 NR 单层、67% 工作分辨率、模型 B 和默认风格，解除当前槽关联并保留六个已保存方案。v2.3.0 还会恢复超分与 HDR 的默认设置，开发版重置 NR 时保留超分、场景输入、补帧和 HDR。高级页恢复兼容、按键与界面。只有想更改已存方案时，才勾选**恢复全部官方方案**或**清空全部自定义方案**。全部恢复将主题改回 Cyber Neon，保留独立库和其他游戏。保留的支持例外见[高级说明](#zh-reset-details)。
 
 “重置 NR Feature”重建运行状态；“恢复默认”重置保存设置；“恢复官方默认”只恢复所选官方方案。
 
@@ -2230,7 +2256,7 @@ GPU A/B 每组收集 16 有效样本，开始／重建后 1 秒稳定期、10 �
 
 - 共享库默认 `%LOCALAPPDATA%\NR Nexus\Presets\`；槽位按游戏存于 `%LOCALAPPDATA%\NR Nexus\Profiles\<32hex-id>\slots.json`。备份／迁移前正常退出。
 - **画质**含基础模型、外观、结果、第 1 层位置与尺寸及上采样。**画质＋叠层**增加已启用的层。**完整备份**还包括停用层和允许的兼容、通用设置。跨游戏优先分享画质范围。导入备份前检查兼容选项，改动启动期 Hook 后请重启。
-- **开发版。** 六个 NR 槽独立于全链路预设，保存模型、各层位置和工作尺寸。切换旧槽会保留当前游戏的超分、场景输入、补帧和运动估算器设置。旧字段 `NRPresentGuides` 的值（0、1、2）只供文件往返，不影响处理。直接按**画质＋叠层**导出槽位也会保留停用层。
+- **开发版。** [六个全链路槽位](#zh-game-preset)可一起保存 NR 各层、超分、场景输入、运动估算和补帧。导入旧版部分配置时，缺失的设置保持不变。旧字段 `NRPresentGuides`（0、1、2）仅供文件往返，不影响处理。直接按**画质＋叠层**导出槽位也会保留停用层。
 - 恢复完整备份时，勾选**包含游戏兼容性设置**可应用保存的游戏设置。缺键一般保留当前值。旧版已生效的光流 DLAA 会迁移到**统一 DLSS 超分 → 原生抗锯齿 / DLAA**。单独留存的未生效 DLAA 请求不会开启超分。[字段和迁移说明](PRESET_FORMAT.md)
 - 只导出允许设置及元数据，不含日志、截图、存档、报告上传设置或其他 Add-on 配置。文件在本机验证和应用；用普通本地目录，网络路径、重解析点和硬链接会被拒绝。
 - 清空槽位保留当前运行配置和库文件；删除库文件须确认。损坏、只读或未来格式数据受保护，先备份并解决提示问题。

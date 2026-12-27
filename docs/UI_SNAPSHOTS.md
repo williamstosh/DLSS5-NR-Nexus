@@ -36,7 +36,7 @@ Quick 使用 Cyber Neon／简体中文，包含实际页面的“展开全部／
 
 Quick 场景 `carrier-controls-en` 和 `carrier-controls-zh` 在独立面板中验证排队上限、Present 阶段的 DLSS 超分和驱动配置。英文常规宽度展示可编辑的送显配置、与请求不同的排队读数及一次 NR 后从 1920×1080 放大至 3840×2160 的回执。中文窄窗展示游戏共享配置的只读提示、排队上限待确认和超分尚未接入时的尺寸提示。同一窄窗另有 `carrier-controls-light`（Fluent Light）覆盖明亮主题的标签、状态及控件对比度。两者都通过实际下拉框切换模拟 PID，核对 VRR 策略、垂直同步、限帧及读数与请求一致时提示消失。源端兼容选项使用合成 DX10 控制通道核对游戏深度、分辨率保留、游戏队列及游戏垂直同步的请求、失败重试、保存回执和本次启动值；未向真实游戏配置写入。驱动数据与回执均为合成值，不访问实际 NVIDIA 驱动配置。捕获区域为 `carrier_controls`。
 
-画质页的 Quick 场景 `dlss-sr-en` 和 `dlss-sr-zh` 分别模拟 XeSS 和 FSR 转入 DLSS SR。夹具用生产控件把平衡档设为 66.67%，再开启 50% 的统一比例并切回逐档设置，检查实际输入、创建参数及驱动反馈。文档场景 `doc-dlss-sr` 和 `doc-dlss-sr-zh` 统一使用 XeSS 示例，按“处理与兼容性”标题至驱动覆盖行的实际边界裁出 `dlss-sr.webp` 和 `dlss-sr-zh.webp`。示例中游戏选 XeSS 平衡档，该档单独设为 66.67%，DLSS 按输入尺寸以画质档创建。请求预设 K，驱动报告覆盖为 M。回执为合成数据。
+画质页的 Quick 场景 `dlss-sr-en` 和 `dlss-sr-zh` 分别模拟 XeSS 和 FSR 转入 DLSS SR。夹具通过生产控件验证推荐、自动和手选 K，调用同一尺寸提交入口切换 DLAA、精确比例、画质档与跟随游戏。未取得当前输出的尺寸控制证据时只显示实际比例。另检查旧分档配置恢复、有效输入、创建参数及驱动反馈。文档场景 `doc-dlss-sr` 和 `doc-dlss-sr-zh` 统一使用 XeSS 示例，按“处理与兼容性”标题至驱动覆盖行的实际边界裁出 `dlss-sr.webp` 和 `dlss-sr-zh.webp`。示例中游戏选 XeSS 平衡档，该档单独设为 66.67%，DLSS 按输入尺寸以画质档创建。请求预设 K，驱动报告覆盖为 M。回执为合成数据。
 
 VSR 的 Quick 场景 `video-sr-en` 演示从 1920×1080 放大到 3840×2160，`video-sr-zh` 演示在 1920×1080 下去模糊。两者都操作画质页的模式、画质、强度和 NR 次数控件，先检查未接入提示，再用合成回执展示 Present 阶段在 VSR 前后各执行一次 NR。文档场景 `doc-video-sr` 和 `doc-video-sr-zh` 统一使用放大示例，按“处理与兼容性”标题到“VSR 输出”完整数值行的边界裁出 `video-sr.webp` 和 `video-sr-zh.webp`。帧数提示统计已接收的基础帧，不能据此判断屏幕实际显示了多少帧。
 
@@ -46,11 +46,11 @@ VSR 的 Quick 场景 `video-sr-en` 演示从 1920×1080 放大到 3840×2160，`
 
 `frame-generation-dlss-mfg-en` 和 `frame-generation-dlss-mfg-zh` 通过补帧页确认从 DLSS-G 切到 XeSS-FG 时保留 6×，核对固定档、动态倍率上限、退出动态后的写盘与本局 DLSS-G 3× 回执，并确认没有独立的动态目标输入。交互用例还检查驱动垂直同步的强制关闭、默认开启和继承全局，Reflex 和驱动共用的 VRR 档、自定义、取消、继承全局的成功与失败，以及已生效和待重启的驱动上限。当前窗口为合成状态。
 
-`frame-generation-dlss-mfg-vfg-en` 和 `frame-generation-dlss-mfg-vfg-zh` 在估算关闭时选择 NVIDIA VFG，核对画质和固定倍率的保存、独立 VFG 控件的隐藏，以及合成 Streamline 回执确认 4×、拒绝 6× 时的显示。F11 场景另核对过期的排帧回执不会被算作当前成功组。
+`frame-generation-dlss-mfg-vfg-en` 和 `frame-generation-dlss-mfg-vfg-zh` 选择纯颜色的 NVIDIA VFG，核对画质和固定倍率的保存、独立 VFG 控件的隐藏，以及合成 Streamline 回执确认 4×、拒绝 6× 时的显示。F11 场景另核对过期的排帧回执不会被算作当前成功组。
 
 `frame-generation-frayxel-en` 和 `frame-generation-frayxel-zh` 核对 Frayxel 的纯颜色帧输入、独立画质档位、与 VFG 间切换保留各自档位及共用 Streamline 倍率；合成窗口回执确认 Frayxel 4×，不冒充游戏实显。
 
-`frame-generation-vfg-en` 和 `frame-generation-vfg-zh` 是 NVIDIA VFG 的 Quick 场景。估算关闭时，通过补帧页修改并回读倍率和模型。场景用合成 DX12 窗口核对所请求、已保存和本局生效的值，以及缺少 Maxine 运行库时的提示。
+`frame-generation-vfg-en` 和 `frame-generation-vfg-zh` 是 NVIDIA VFG 的 Quick 场景。通过补帧页修改并回读倍率和模型。场景用合成 DX12 窗口核对所请求、已保存和本局生效的值，以及缺少 Maxine 运行库时的提示。
 
 `foveated-monitor-en` 与 `foveated-monitor-zh` 验证 F11 详细视图把选中的工作比例、实际送模尺寸与当前布局分列。使用合成的已完成状态分别核对中心采样和回落常规布局；真实工作尺寸另由原生阶段夹具验证。
 
