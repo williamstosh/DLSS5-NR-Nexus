@@ -184,7 +184,9 @@ class SceneFeedTests(unittest.TestCase):
         if request['op'] == 'status':
             if request.get('spatial') is True:
                 reply['state'].update(sampled_ns=9, stages=[{'completion': {'current': False}}],
-                                      vulkan_stage_execution=dict(present_write_submitted=19, native_sr_consumed=2),
+                                      vulkan_stage_execution=dict(present_write_submitted=19, native_sr_consumed=2,
+                                                                  attachment_depth=[dict(output_generation=3,
+                                                                                         sdk_silence_remaining=120)]),
                                       vulkan_nr_gpu=dict(completion=dict(current=False)),
                                       vulkan_mixed_association=dict(attempts=4))
             if hasattr(self, 'profile'):
@@ -835,6 +837,8 @@ class SceneFeedTests(unittest.TestCase):
         self.assertEqual([r.get('spatial') for r in self.requests if r['op'] == 'status'], [True] * 3)
         for state in (meta['initial_state'], first['configuration'], lite['configuration']):
             self.assertEqual(state['vulkan_stage_execution']['present_write_submitted'], 19)
+            self.assertEqual(state['vulkan_stage_execution']['attachment_depth'],
+                             [dict(output_generation=3, sdk_silence_remaining=120)])
             self.assertEqual(state['vulkan_mixed_association']['attempts'], 4)
             self.assertFalse(state['vulkan_nr_gpu']['completion']['current'])
             self.assertFalse(state['stages'][0]['completion']['current'])

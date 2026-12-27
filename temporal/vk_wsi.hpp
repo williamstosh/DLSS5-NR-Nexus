@@ -24,6 +24,11 @@ struct NativeWsiDevice {
   bool negotiate_mfg_present_capabilities = false;
   std::atomic_bool present_wait2_failed{false};
   bool native_depth_layout_observed = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  // Begin has a device, not yet an unambiguous output. Stamp a configuration
+  // once instead of counting every pass on every command buffer.
+  std::atomic_uint64_t dev_classic_pass{UINT64_MAX}, dev_copyable_depth{UINT64_MAX};
+#endif
   std::once_flag core_timeline_validation;
   bool core_timeline_proven = false;
   std::atomic_bool sr_retiring{false};

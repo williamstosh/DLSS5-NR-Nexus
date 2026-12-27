@@ -1725,6 +1725,11 @@ struct AttachmentDepthWindow {
   std::vector<PendingAttachmentDepth> pending;
   uint64_t configuration = 0;
   uint64_t discovery_generation = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uint64_t dev_accepted_acquire = 0, dev_copy_requested_acquire = 0;
+  size_t dev_submitted_uses = 0;
+  bool dev_direction_known = false;
+#endif
 };
 
 inline std::mutex attachment_depth_mutex;
@@ -1783,6 +1788,10 @@ inline void AdvanceAttachmentDepthFrame(const temporal_backend::vulkan::Window& 
   }
   std::erase_if(state.pending, [acquire](const auto& entry) { return entry.acquire <= acquire; });
   state.census.Advance(extent, sdk_depth_fed, submitted);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  state.dev_accepted_acquire = acquire;
+  state.dev_submitted_uses = submitted.size();
+#endif
   UpdateAttachmentDepthObservation();
 } catch (...) {
 }
@@ -1867,6 +1876,12 @@ inline void BeginNativeDepthPass(VkCommandBuffer commands, const VkRenderPassBeg
     const auto dev=reinterpret_cast<VkDevice>(found->second.device->get_native());
     const auto owner = NativeWsiDeviceFor(dev);
     if (!owner) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto stamp = [current = configuration_generation.load(std::memory_order_relaxed)](auto& observed) {
+      if (observed.load(std::memory_order_relaxed) != current) observed.store(current, std::memory_order_relaxed);
+    };
+    stamp(owner->dev_classic_pass);
+#endif
     bool attach_depth = false;
     if (attachment_depth_observing.load(std::memory_order_relaxed) && owner->dispatch.game_queue && WantsAttachmentDepth()) {
       std::scoped_lock census_lock(attachment_depth_mutex);
@@ -1924,6 +1939,9 @@ inline void BeginNativeDepthPass(VkCommandBuffer commands, const VkRenderPassBeg
           || !area.extent.width || !area.extent.height
           || !SubrectFits(static_cast<uint32_t>(area.offset.x), static_cast<uint32_t>(area.offset.y),
                           area.extent.width, area.extent.height, desc.texture.width, desc.texture.height)) continue;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      stamp(owner->dev_copyable_depth);
+#endif
       auto& candidate = sh->attachment_depth_pass;
       candidate = {.image = v.image, .view = {reinterpret_cast<uint64_t>(attachments[a.index])},
           .format = v.format, .range = {v.range.aspectMask, 0, 1, 0, 1},

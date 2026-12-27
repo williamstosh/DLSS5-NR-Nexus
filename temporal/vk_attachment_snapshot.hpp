@@ -52,6 +52,10 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
       state.pending.push_back({*observation, recording, slot->acquire_id});
       const auto copy = state.census.End(*observation);
       if (!copy.wanted) return false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      state.dev_copy_requested_acquire = slot->acquire_id;
+      state.dev_direction_known = copy.reversed.has_value();
+#endif
       reversed = copy.reversed;
       draws = copy.draws;
     }

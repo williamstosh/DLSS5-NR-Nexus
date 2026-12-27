@@ -95,6 +95,64 @@ inline Json ProcessIdentityState() {
       {"process_created", process_known ? Json(std::to_string((uint64_t{created.dwHighDateTime} << 32) | created.dwLowDateTime)) : Json(nullptr)}};
 }
 
+// Sample only on explicit DEV requests. Missing sections mean unavailable,
+// including when a producer is updating that section during this request.
+inline Json VulkanAttachmentDepth(uint64_t configuration) {
+  auto rows = Json::array();
+  std::shared_lock windows(vk::present_windows.mutex, std::try_to_lock);
+  if (!windows) return nullptr;
+  const auto generation = scene_feed::Generation();
+  for (const auto& [_, window] : vk::present_windows.windows) {
+    const auto& id = window->identity;
+    auto& row = rows.emplace_back(Json{{"output_generation", id.generation},
+        {"size", {window->extent.width, window->extent.height}}});
+    {
+      std::shared_lock devices(vk::native_wsi_mutex, std::try_to_lock);
+      if (devices) {
+        const auto device = vk::native_wsi_devices.find(id.device);
+        if (device != vk::native_wsi_devices.end()) {
+          const auto& owner = *device->second;
+          row["device_classic_pass_seen"] = owner.dev_classic_pass.load(std::memory_order_relaxed) == configuration;
+          row["device_copyable_depth_seen"] = owner.dev_copyable_depth.load(std::memory_order_relaxed) == configuration;
+        }
+      }
+    }
+    uint64_t acquire = 0;
+    {
+      std::unique_lock census(vk::attachment_depth_mutex, std::try_to_lock);
+      if (!census) continue;
+      const auto entry = vk::attachment_depth_windows.find({id.device, id.generation});
+      const bool current = entry != vk::attachment_depth_windows.end()
+          && entry->second.configuration == configuration && entry->second.discovery_generation == generation;
+      row["tracking"] = current;
+      if (!current) continue;
+      const auto& state = entry->second;
+      acquire = state.dev_accepted_acquire;
+      row.update({{"accepted_acquire", acquire}, {"submitted_uses", state.dev_submitted_uses},
+          {"sdk_silence_remaining", state.census.SdkSilenceRemaining()}, {"tracked_targets", state.census.TrackedTargets()},
+          {"selected", state.census.HasSelection()}, {"copy_requested_acquire", state.dev_copy_requested_acquire}});
+      if (state.dev_copy_requested_acquire) row["copy_direction_known"] = state.dev_direction_known;
+    }
+    std::shared_lock slots(window->native_guides_mutex, std::try_to_lock);
+    if (!slots || !acquire) continue;
+    for (const auto& slot : window->images) {
+      if (slot.presented_acquire != acquire) continue;
+      bool recorded = false, submitted = false;
+      for (const auto& copy : slot.attachment_depth) {
+        if (copy->acquire != acquire || copy->discovery_generation != generation || !copy->guides.depth.buffer) continue;
+        recorded = true;
+        submitted |= copy->proof->latest.load(std::memory_order_acquire) != 0;
+      }
+      if (recorded || slot.acquire_id == acquire) {
+        row["snapshot_recorded"] = recorded;
+        row["snapshot_submitted"] = submitted;
+      }
+      break;
+    }
+  }
+  return rows;
+}
+
 inline Json Snapshot(bool include_spatial = false) {
   auto state = ProcessIdentityState();
   state.update({{"version", kAddonVersion}, {"available", false}, {"reason", "runtime_busy"}});
@@ -667,6 +725,7 @@ inline Json Snapshot(bool include_spatial = false) {
         {"exact", mixed.exact.load()}, {"unique", mixed.unique.load()}, {"competing", mixed.competing.load()},
         {"incomplete", mixed.incomplete.load()}, {"overwritten", mixed.overwritten.load()}};
     state["vulkan_stage_execution"] = {{"groups", groups}, {"native_sr_consumed", vk::dev_render_consumed},
+        {"attachment_depth", VulkanAttachmentDepth(configuration)},
         {"present_write_submitted", vk::dev_present_submitted.load(std::memory_order_relaxed)},
         {"evidence", "recorded_group_and_accepted_downstream_events_not_physical_display"}};
     state["vulkan_nr_gpu"] = {

@@ -2301,6 +2301,33 @@
         .inputs = {.usable = true, .motion = Guide::GAME, .depth = Guide::PLANE}};
     runtime::vk::dev_render_consumed = 7;
     runtime::vk::dev_present_submitted = 11;
+    namespace vk = runtime::vk;
+    const auto device = reinterpret_cast<VkDevice>(uintptr_t{0xCA9110});
+    const auto chain = reinterpret_cast<VkSwapchainKHR>(uintptr_t{0xCA9111});
+    auto window = std::make_shared<vk::PresentWindow>();
+    window->identity = {device, chain, 811};
+    window->device.device_proc = +[](VkDevice, const char*) -> PFN_vkVoidFunction { return nullptr; };
+    window->extent = {1920, 1080};
+    auto& image = window->images.emplace_back();
+    image.acquire_id = image.presented_acquire = 14;
+    auto& copy = image.attachment_depth.emplace_back(std::make_shared<vk::PresentNativeRecording>());
+    copy->acquire = image.acquire_id;
+    copy->discovery_generation = addon::scene_feed::Generation();
+    copy->guides.depth.buffer = reinterpret_cast<VkBuffer>(uintptr_t{0xCA9112});
+    copy->proof = std::make_shared<vk::GuideSubmitProof>();
+    auto wsi = std::make_shared<vk::NativeWsiDevice>();
+    const auto config = completed.identity.configuration_generation;
+    wsi->dev_classic_pass = wsi->dev_copyable_depth = config;
+    check(vk::native_wsi_devices.emplace(device, wsi).second && vk::present_windows.windows.emplace(chain, window).second,
+          "isolated Vulkan DEV output");
+    auto& attachment = vk::attachment_depth_windows[{device, window->identity.generation}];
+    attachment.configuration = config;
+    attachment.discovery_generation = copy->discovery_generation;
+    attachment.dev_accepted_acquire = attachment.dev_copy_requested_acquire = image.acquire_id;
+    attachment.dev_submitted_uses = 1;
+    attachment.dev_direction_known = true;
+    const vk::AttachmentDepthUse observed{.key = 42, .extent = window->extent, .draws = 130, .clear = 0.f};
+    attachment.census.Advance(window->extent, false, std::span{&observed, 1u});
     const auto compact = control::Snapshot();
     check(!compact.contains("vulkan_nr_gpu") && !compact.contains("vulkan_stage_execution"), "the ordinary DEV status remains compact");
     const auto status = control::Snapshot(true);
@@ -2311,6 +2338,29 @@
             && stages["groups"][0]["motion"] == "game" && stages["groups"][0]["depth"] == "plane"
             && stages["native_sr_consumed"] == 7 && stages["present_write_submitted"] == 11,
         "Vulkan DEV evidence separates recorded stages, true game SR consumption and accepted Present submissions");
+    const auto& depth = stages["attachment_depth"].at(0);
+    check(depth["output_generation"] == 811 && depth["device_classic_pass_seen"] && depth["device_copyable_depth_seen"]
+              && depth["tracking"] && depth["accepted_acquire"] == 14 && depth["submitted_uses"] == 1
+              && depth["selected"] && depth["tracked_targets"] == 1 && depth["copy_requested_acquire"] == 14
+              && depth["copy_direction_known"] && depth["snapshot_recorded"] && !depth["snapshot_submitted"],
+          "an accepted attachment observation and a recorded snapshot have separate queue evidence");
+    copy->proof->latest.store(21);
+    check(control::VulkanAttachmentDepth(config).at(0)["snapshot_submitted"].get<bool>(),
+          "the monitored output sees its submitted attachment snapshot");
+    attachment.census.Advance(window->extent, true);
+    attachment.dev_accepted_acquire = ++image.acquire_id;
+    image.presented_acquire = image.acquire_id;
+    attachment.dev_submitted_uses = 0;
+    const auto paused = control::VulkanAttachmentDepth(config).at(0);
+    check(paused["sdk_silence_remaining"] == vk::AttachmentDepthCensus::kSdkSilence && !paused["selected"]
+              && !paused["snapshot_recorded"] && !paused["snapshot_submitted"],
+          "SDK silence does not inherit an earlier attachment snapshot");
+    const auto stale_depth = control::VulkanAttachmentDepth(config + 1).at(0);
+    check(!stale_depth["tracking"] && !stale_depth["device_classic_pass_seen"] && !stale_depth.contains("accepted_acquire"),
+          "a different configuration does not inherit the previous attachment diagnostics");
+    vk::present_windows.windows.erase(chain);
+    vk::native_wsi_devices.erase(device);
+    window.reset();
     runtime::vk::dev_group_samples = saved_groups;
     runtime::vk::dev_render_consumed = saved_consumed;
     runtime::vk::dev_present_submitted = saved_submitted;
