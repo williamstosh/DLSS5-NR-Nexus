@@ -486,6 +486,67 @@ void CheckViewRange(ID3D11DeviceContext* context, UINT registers) {
   context->ClearState();
 }
 
+void CheckPacked(ID3D11DeviceContext* context, bool stencil) {
+  Fixture fixture;
+  Check(fixture.SetupEngine(context, stencil, false, 145, true), "native packed setup");
+  auto& pass = fixture.pass;
+  auto& resources = fixture.resources;
+  ue4::Fields previous, fields;
+  ue4::Decoder decoder;
+  fixture.PackGaussian();
+  Check(!ue4::KnownShader(pass.shader.crc32) && decoder.Decode(context, pass, resources, &previous)
+        && previous.camera_known && previous.packed_globals && previous.jitter_x == .25f && previous.jitter_y == -.5f
+        && previous.pre_exposure == 1 && Read<float>(context, previous.depth.Get()).back() == .25f,
+        "normalized five-sample phase and confirmed camera");
+  const auto reject = [&](auto& data, size_t offset, float value) {
+    float saved;
+    std::memcpy(&saved, data.data() + offset, sizeof(saved));
+    std::memcpy(data.data() + offset, &value, sizeof(value));
+    Check(!ue4::ReadView(pass, resources, &fields) && !fields.frame.sequence, "invalid packed evidence accepted");
+    std::memcpy(data.data() + offset, &saved, sizeof(saved));
+  };
+  reject(resources.globals, 0, .5f);
+  reject(resources.globals, 12 * 16, std::numeric_limits<float>::quiet_NaN());
+  reject(resources.globals, 13 * 16, 0);
+  reject(resources.globals, 22 * 16, 0);
+  reject(resources.globals, 28 * 16 + 8, 0);
+  reject(resources.view, 132 * 16, 31);
+  reject(resources.view, 126 * 16, 0);
+  fixture.PackGaussian(1.8f);
+  Check(!ue4::ReadView(pass, resources, &fields), "different filter width accepted");
+  fixture.UseGpuView();
+  Check(fixture.Advance(), "packed history");
+  fixture.PackGaussian();
+  Check(decoder.Decode(context, pass, resources, &fields, true, true, &previous)
+        && fields.scene_linear && !fields.camera_known && fields.history_id == previous.output_id
+        && std::abs(fields.jitter_x + .25f) < 1.e-5f && std::abs(fields.jitter_y + .5f) < 1.e-5f
+        && Read<uint8_t>(context, fields.coverage.Get()).back() == 1 && decoder.VerifyMotion(context, fields),
+        "GPU packed phase proof and camera motion");
+  // A coherent but different b1 jitter must fail even though the projection
+  // and TemporalAAJitter entries still agree with one another.
+  const float opposite = .5f / pass.graph.width;
+  for (auto i : {30, 126}) std::memcpy(resources.view.data() + i * 16, &opposite, sizeof(opposite));
+  fixture.Bind();
+  Check(decoder.Decode(context, pass, resources, &fields, true, true, &previous)
+        && Read<uint8_t>(context, fields.coverage.Get()).back() == 0 && !decoder.VerifyMotion(context, fields)
+        && Read<float>(context, fields.depth.Get()).back() == .25f, "mismatched GPU phase retained reconstructed motion");
+  fixture.PackGaussian();
+  const float exposure[]{2, .5f};
+  std::memcpy(resources.view.data() + 135 * 16 + 4, exposure, sizeof(exposure));
+  fixture.Bind();
+  Check(decoder.Decode(context, pass, resources, &fields, true, true, &previous)
+        && Read<uint8_t>(context, fields.coverage.Get()).back() == 0 && !decoder.VerifyMotion(context, fields),
+        "unproven packed exposure accepted by the GPU");
+  fixture.UseCpuView();
+  Check(!ue4::ReadView(pass, resources, &fields), "unproven packed exposure accepted by the CPU");
+  CheckBindings(fixture);
+  fixture = {};
+  Check(fixture.SetupEngine(context, stencil, true), "scaled packed setup");
+  fixture.PackGaussian();
+  Check(!ue4::ReadView(pass, resources, &fields), "native kernel incorrectly extended to upsampling");
+  context->ClearState();
+}
+
 void CheckEngine(ID3D11DeviceContext* context, bool stencil, bool upscale) {
   Fixture fixture;
   Check(fixture.SetupEngine(context, stencil, upscale), "synthetic UE4 permutation");
@@ -624,6 +685,7 @@ int main() try {
   CheckViewRange(context.Get(), 136);
   CheckViewRange(context.Get(), 144);
   for (bool stencil : {false, true}) {
+    CheckPacked(context.Get(), stencil);
     for (bool upscale : {false, true}) {
       CheckEngine(context.Get(), stencil, upscale);
     }

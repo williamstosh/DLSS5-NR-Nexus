@@ -56,6 +56,7 @@ struct Fields {
   uint32_t pass_index = 0, width = 0, height = 0;
   uint64_t color_id = 0, history_id = 0, output_id = 0;
   uint64_t layout = 0, shader_generation = 0;
+  bool packed_globals = false;
   // Raster offset in input pixels, +Y down. Both matrices use row vectors.
   float jitter_x = 0, jitter_y = 0;
   float previous_jitter_x = 0, previous_jitter_y = 0;
@@ -123,7 +124,7 @@ inline bool ReadView(const Pass& pass, const Resources& resources, Fields* field
       || resources.view_size < view_bytes
       || resources.view_size > resources.view_bytes - resources.view_offset) return false;
   if (engine && !internal::BoundConstants(pass.shader, resources)) return false;
-  std::array<std::array<float, 4>, 29> globals;
+  internal::Globals globals;
   std::memcpy(globals.data(), resources.globals.data(), sizeof(globals));
   const float ow = static_cast<float>(pass.frame.width);
   const float oh = static_cast<float>(pass.frame.height);
@@ -146,35 +147,44 @@ inline bool ReadView(const Pass& pass, const Resources& resources, Fields* field
   const float h = static_cast<float>(height);
   if (cut || !(globals[0][0] > 0) || !std::isfinite(globals[0][0])
       || !extent(globals[19], static_cast<float>(pass.inputs[1].width), static_cast<float>(pass.inputs[1].height))
-      || !extent(globals[23], ow, oh) || globals[24] != std::array{0.f, 0.f, ow, oh}
-      || globals[26][0] != 0 || globals[26][1] != 0 || globals[27][0] != w || globals[27][1] != h
-      || !(std::abs(globals[28][0]) <= 1.f && std::abs(globals[28][1]) <= 1.f)) return false;
-  if (engine && (pass.graph.width != width || pass.graph.height != height
-                 || std::abs(globals[28][0]) > .50001f || std::abs(globals[28][1]) > .50001f)) return false;
+      || !extent(globals[23], ow, oh) || globals[24] != std::array{0.f, 0.f, ow, oh}) return false;
+  if (engine && (pass.graph.width != width || pass.graph.height != height)) return false;
   const auto& history = pass.inputs[pass.input_count - 1];
   const bool upscale = pass.shader.crc32 == TAAU_SHADER_CRC32
       || (engine && (width != pass.frame.width || height != pass.frame.height));
+  const bool packed = engine && extent(globals[28], ow, oh);
+  float jitter_x = globals[28][0], jitter_y = globals[28][1];
+  if (packed) {
+    // This native layout has no proven scale or varying exposure contract.
+    if (upscale || width != pass.inputs[1].width || height != pass.inputs[1].height
+        || width != history.width || height != history.height || globals[0][0] != 1
+        || !internal::GaussianPhase(globals, &jitter_x, &jitter_y)) return false;
+  } else {
+    const float limit = engine ? .50001f : 1.f;
+    if (globals[26][0] != 0 || globals[26][1] != 0 || globals[27][0] != w || globals[27][1] != h
+        || !(std::abs(jitter_x) <= limit && std::abs(jitter_y) <= limit)) return false;
+  }
   if (upscale || engine) {
     const float hw = static_cast<float>(history.width);
     const float hh = static_cast<float>(history.height);
     const auto& uv = globals[22];
     const float ratio = globals[28][2];
     if ((upscale && (width >= pass.frame.width || height >= pass.frame.height))
-        || !extent(globals[27], w, h) || !extent(globals[21], hw, hh)
+        || !extent(globals[21], hw, hh)
         || !(std::abs(uv[0] - .5f / hw) < 1.e-6f && std::abs(uv[1] - .5f / hh) < 1.e-6f
-             && std::abs(uv[2] - (ow - .5f) / hw) < 1.e-6f && std::abs(uv[3] - (oh - .5f) / hh) < 1.e-6f
-             && std::abs(ratio - w / ow) < 1.e-5f && std::abs(ratio * oh - h) <= 1.f
-             && std::abs(ratio * globals[28][3] - 1.f) < 1.e-5f)) return false;
+             && std::abs(uv[2] - (ow - .5f) / hw) < 1.e-6f && std::abs(uv[3] - (oh - .5f) / hh) < 1.e-6f)) return false;
+    if (!packed && !(extent(globals[27], w, h) && std::abs(ratio - w / ow) < 1.e-5f
+                     && std::abs(ratio * oh - h) <= 1.f && std::abs(ratio * globals[28][3] - 1.f) < 1.e-5f)) return false;
   } else if (width != pass.frame.width || height != pass.frame.height) {
     return false;
   }
   Fields result{.frame = pass.frame, .pass_index = pass.index, .width = width, .height = height,
                 .color_id = pass.inputs[1].id, .history_id = history.id, .output_id = pass.outputs[0].id,
                 .layout = engine ? pass.graph.layout : 0, .shader_generation = pass.shader.generation,
-                .jitter_x = globals[28][0], .jitter_y = globals[28][1], .history_pre_exposure_scale = globals[0][0]};
+                .packed_globals = packed, .jitter_x = jitter_x, .jitter_y = jitter_y,
+                .history_pre_exposure_scale = globals[0][0]};
   if (!resources.constants_valid) {
-    // b0[28].xy offsets the TAA input sample in render pixels. An unobserved
-    // b1 upload does not give the CPU any camera or exposure information.
+    // A b0 phase alone does not give the CPU a camera or exposure.
     *fields = std::move(result);
     return true;
   }
@@ -182,7 +192,8 @@ inline bool ReadView(const Pass& pass, const Resources& resources, Fields* field
   std::memcpy(view.data(), resources.view.data(), sizeof(view));
   internal::RasterPhase phase{};
   if (!extent(view[internal::VIEW_SIZE], w, h) || !internal::ViewLayoutOk(view, engine, &phase)
-      || !(std::abs(phase.x - globals[28][0]) < 1.e-5f && std::abs(phase.y - globals[28][1]) < 1.e-5f)) return false;
+      || !(std::abs(phase.x - jitter_x) < 1.e-5f && std::abs(phase.y - jitter_y) < 1.e-5f)) return false;
+  if (packed && (!extent(view[132], w, h) || view[135][1] != 1 || view[135][2] != 1)) return false;
   // The shader multiplies eye adaptation by the inverse pre-exposure
   // (b1[135].z), and history RGB by current/previous pre-exposure (b0[0].x).
   const float pre_exposure = view[135][1];
@@ -384,7 +395,7 @@ class Decoder {
     };
     const auto* option = copy_color ? "COPY_COLOR" : "GUIDES";
     auto& checked = checked_[result.layout != 0][copy_color];
-    const bool verify = gpu_view && previous && previous->jitter_known
+    const bool verify = gpu_view && previous && previous->jitter_known && previous->packed_globals == result.packed_globals
         && previous->frame.epoch == result.frame.epoch && previous->frame.sequence + 1 == result.frame.sequence
         && previous->output_id == result.history_id && previous->width == result.width && previous->height == result.height
         && phase_.Prepare(device.Get(), context, pass.frame) && compile(option, checked, true);

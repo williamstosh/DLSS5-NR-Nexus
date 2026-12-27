@@ -156,6 +156,7 @@ struct ProbeSummary {
   const char* first_command = "";
   bool before_probe = false;
   uint32_t probes = 0, pass = 0, shader = 0;
+  uint32_t taa_srvs = 0, globals_registers = 0, view_registers = 0;
   bool compute = false, history = false, depth = false, motion = false, layout = false;
   bool accepted = false, confirmed = false;
   size_t steps = 0;
@@ -327,6 +328,9 @@ class Tracker {
           if (++summary.probes == 1 || role.accepted) {
             summary.pass = pass->index;
             summary.shader = pass->shader.crc32;
+            summary.taa_srvs = pass->shader.taa_srvs;
+            summary.globals_registers = pass->shader.globals_registers;
+            summary.view_registers = pass->shader.view_registers;
             summary.compute = pass->compute;
             summary.history = !multiple && role.history != UINT32_MAX;
             summary.depth = scene.Depth() == depth->id;

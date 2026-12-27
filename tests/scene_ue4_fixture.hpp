@@ -5,6 +5,7 @@
 
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -56,6 +57,31 @@ struct Fixture {
     }
   }
 
+  // Generate the normalized kernel directly in image coordinates, without
+  // using the decoder's ratios or copying game constant buffers.
+  void PackGaussian(float alpha = 2.29f) {
+    std::array<float, 2> jitter;
+    std::memcpy(jitter.data(), resources.view.data() + 126 * 16, sizeof(jitter));
+    const float x = jitter[0] * pass.graph.width * .5f;
+    const float y = jitter[1] * pass.graph.height * -.5f;
+    const auto weight = [&](float u, float v) {
+      return std::exp(-alpha * ((u - x) * (u - x) + (v - y) * (v - y)));
+    };
+    const std::array cross{weight(0, -1), weight(-1, 0), weight(0, 0), weight(1, 0), weight(0, 1)};
+    float sum = 0;
+    for (float value : cross) sum += value;
+    auto* globals = resources.globals.data();
+    for (size_t i = 0; i < cross.size(); ++i) {
+      const float normalized = cross[i] / sum;
+      std::memcpy(globals + (10 + i) * 16, &normalized, sizeof(normalized));
+    }
+    const float unrelated = .125f;
+    for (auto i : {26, 27}) std::memcpy(globals + i * 16, &unrelated, sizeof(unrelated));
+    std::memcpy(globals + 28 * 16, globals + 23 * 16, 16);
+    std::memcpy(resources.view.data() + 132 * 16, globals + 19 * 16, 16);
+    Bind();
+  }
+
   bool Advance(float pre_exposure = 1.f) {
     const auto history = pass.input_count - 1;
     ID3D11ShaderResourceView* empty_srv = nullptr;
@@ -79,6 +105,7 @@ struct Fixture {
     std::memcpy(jitter + 8, jitter, 8);
     float render_width = 0;
     std::memcpy(&render_width, resources.globals.data() + 27 * 16, sizeof(render_width));
+    if (pass.graph.width) render_width = static_cast<float>(pass.graph.width);
     const float x = (pass.frame.sequence % 2 ? .5f : -.5f) / render_width;
     for (const size_t reg : {30u, 126u}) {
       std::memcpy(resources.view.data() + 16 * reg, &x, sizeof(x));
@@ -107,7 +134,8 @@ struct Fixture {
 
   // Exercise the real declaration parser with original synthetic bytecode.
   // The graph evidence is supplied separately by the discovery tests.
-  bool SetupEngine(ID3D11DeviceContext* immediate, bool stencil, bool upscale, UINT view_registers = 145) {
+  bool SetupEngine(ID3D11DeviceContext* immediate, bool stencil, bool upscale, UINT view_registers = 145,
+                   bool rgba16_color = false) {
     constexpr UINT W = 32, H = 24;
     if (!(upscale ? SetupTaau(immediate, W, H, W * 2, H * 2) : Setup(immediate, W, H))) return false;
     ComPtr<ID3D11Device> device;
@@ -118,6 +146,8 @@ struct Fixture {
       pass.inputs[4].slot = 4;
       resources.inputs[4] = std::move(resources.inputs[5]);
       srvs[4] = std::move(srvs[5]);
+    }
+    if (!stencil || rgba16_color) {
       const auto replace = [&](UINT slot, DXGI_FORMAT format, const void* data, UINT pitch) {
         D3D11_TEXTURE2D_DESC desc{};
         resources.inputs[slot]->GetDesc(&desc);
@@ -132,7 +162,7 @@ struct Fixture {
       const std::vector<uint64_t> white(W * H, 0x3c003c003c003c00ull);
       const std::vector<uint32_t> clear(W * H);
       if (!replace(1, DXGI_FORMAT_R16G16B16A16_FLOAT, white.data(), W * 8)
-          || !replace(3, DXGI_FORMAT_R16G16_UNORM, clear.data(), W * 4)) return false;
+          || (!stencil && !replace(3, DXGI_FORMAT_R16G16_UNORM, clear.data(), W * 4))) return false;
     }
     constexpr char source[] = R"hlsl(
       Texture2D<float4> adaptation : register(t0);

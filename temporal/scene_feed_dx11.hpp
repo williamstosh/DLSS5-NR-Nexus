@@ -408,6 +408,7 @@ inline nlohmann::json GraphStatus() {
     status["last_probe"] = {
         {"epoch", probe.frame.epoch}, {"sequence", probe.frame.sequence}, {"probes", probe.probes},
         {"stage", probe.compute ? "cs" : "ps"}, {"shader", probe.shader}, {"pass", probe.pass},
+        {"taa_srvs", probe.taa_srvs}, {"globals_registers", probe.globals_registers}, {"view_registers", probe.view_registers},
         {"commands", commands(probe.commands)}, {"first_command", probe.first_command}, {"before_probe", probe.before_probe},
         {"previous", {{"history", probe.history}, {"depth", probe.depth}, {"motion", probe.motion}, {"layout", probe.layout}}},
         {"accepted", probe.accepted}, {"confirmed", probe.confirmed}, {"steps", probe.steps}, {"candidates", probe.candidates},

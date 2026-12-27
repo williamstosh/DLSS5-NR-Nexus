@@ -519,6 +519,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   const bool continuous = previous.frame.sequence + 1 == pass.frame.sequence
       && previous.frame.epoch == pass.frame.epoch && previous.width == fields.width && previous.height == fields.height
       && previous.layout == fields.layout && previous.shader_generation == fields.shader_generation
+      && previous.packed_globals == fields.packed_globals
       && previous.output_id && previous.output_id == fields.history_id && pass.qpc > stream->qpc
       && !same_phase(fields.jitter_x, fields.jitter_y, previous)
       && (!fields.previous_jitter_known || same_phase(fields.previous_jitter_x, fields.previous_jitter_y, previous))

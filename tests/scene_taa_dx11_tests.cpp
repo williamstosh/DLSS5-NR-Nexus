@@ -787,6 +787,48 @@ void main(uint3 tid : SV_DispatchThreadID) {
   }
   CheckAuditedMotion(immediate.Get());
   CheckDisplayProof(immediate.Get());
+  {
+    fixture = {};
+    Check(fixture.SetupEngine(immediate.Get(), true, false, 145, true), "packed native TAA");
+    fixture.UseGpuView();
+    desc.Width = pass.frame.width;
+    desc.Height = pass.frame.height;
+    Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, readback.ReleaseAndGetAddressOf())), "native TAA staging");
+    const auto start = calls;
+    const auto step = [&](bool packed, float alpha = 2.29f) {
+      Check(fixture.Advance(), "advance native TAA history");
+      if (packed) fixture.PackGaussian(alpha);
+      scene::OnPresent(immediate.Get(), pass.frame.sequence - 1, pass.frame.epoch, true, true,
+                       Evaluate, Retire, {}, 0, false, nullptr, unreal);
+    };
+    step(false);
+    observe(false);
+    step(true);
+    observe(false);
+    Check(read() && !continuous && calls == start, "same shader with a changed b0 layout must reseed");
+    step(true);
+    observe(true);
+    const auto native = read();
+    Check(native && native->packed_globals && native->depth && native->motion && continuous && !delivered
+          && calls == start + 1 && reset && private_request, "confirmed packed GPU view supplied motion and private SR");
+    receipt(pass.frame.sequence, true);
+    step(true);
+    const float conflicting = -.5f / pass.graph.width;
+    for (auto i : {30, 126}) std::memcpy(resources.view.data() + 16 * i, &conflicting, sizeof(conflicting));
+    fixture.Bind();
+    Check(scene::OnPass(immediate.Get(), pass, resources), "conditional game writer was not submitted");
+    immediate->CopyResource(readback.Get(), resources.outputs[0].Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    Check(SUCCEEDED(immediate->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "finish original packed TAA");
+    immediate->Unmap(readback.Get(), 0);
+    receipt(pass.frame.sequence, false);
+    const auto rejected = read();
+    Check(rejected && rejected->depth && !rejected->motion, "GPU phase mismatch must retain only the valid depth");
+    step(true, 2.f);
+    observe(false);
+    Check(!read() && calls == start + 2, "unverified filter must leave native TAA alone");
+    scene::Reset();
+  }
   std::puts("PASS DX11 unlisted UE4 TAA and TAAU engine evidence, fallback and recovery");
   std::puts("PASS DX11 upstream ownership, incomplete guides and recovery");
   std::printf("NR_RELEASE_PARITY scene-taa-dx11 upstream calls=%llu commits=%llu yielded=%llu skipped=%llu\n",

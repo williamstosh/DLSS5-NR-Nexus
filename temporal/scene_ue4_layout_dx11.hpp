@@ -46,6 +46,47 @@ inline bool IsTaa(const Pass& pass) noexcept {
 // The last register consumed by the decoder is c135 (pre-exposure).
 inline constexpr uint32_t VIEW_REGISTERS = 136;
 using ViewRegisters = std::array<std::array<float, 4>, VIEW_REGISTERS>;
+using Globals = std::array<std::array<float, 4>, 29>;
+
+// Some native TAA permutations pack the image extent at c28, without
+// explicit pixel offsets. The five normalized cross weights are ordered
+// top, left, centre, right, bottom. Only the observed Gaussian is supported:
+// exp(-alpha * distance^2), alpha = 1 / (2 sigma^2), sigma ~= 0.4673 px.
+inline bool GaussianPhase(const Globals& globals, float* x, float* y) noexcept {
+  constexpr double ALPHA = 2.29;
+  std::array<double, 5> weights;
+  double sum = 0;
+  for (size_t i = 0; i < weights.size(); ++i) {
+    const double value = globals[10 + i][0];
+    if (!(value > 0 && value < 1)) return false;
+    weights[i] = value;
+    sum += value;
+  }
+  if (std::abs(sum - 1) > 1.e-5) return false;
+  const auto axis = [&](double low, double high, float* phase) {
+    const double centre = weights[2];
+    const double alpha = -.5 * std::log(low * high / (centre * centre));
+    if (!(std::abs(alpha - ALPHA) < 1.e-5)) return false;
+    const double offset = std::log(high / low) / (4 * alpha);
+    if (!(std::abs(offset) <= .50001)) return false;
+    *phase = static_cast<float>(offset);
+    return true;
+  };
+  if (!axis(weights[1], weights[3], x) || !axis(weights[0], weights[4], y)) return false;
+  // Divide out the common distance to the centre before normalizing.
+  const std::array offsets{-*y, -*x, *x, *y};
+  std::array<double, 4> ratios;
+  double total = 1;
+  for (size_t i = 0; i < ratios.size(); ++i) {
+    ratios[i] = std::exp(ALPHA * (2 * offsets[i] - 1));
+    total += ratios[i];
+  }
+  if (std::abs(weights[2] - 1 / total) > 1.e-5) return false;
+  for (size_t i = 0; i < ratios.size(); ++i) {
+    if (std::abs(weights[i < 2 ? i : i + 1] - ratios[i] / total) > 1.e-5) return false;
+  }
+  return true;
+}
 
 // A shader's declared slots are only the first filter. The graph owner
 // has to establish the history feedback, unique display and active viewport.
