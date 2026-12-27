@@ -467,6 +467,25 @@ $out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode rea
 
 离线测试用 `& $pythonPath -B tools/game-test/test_scene_feed_performance.py`。Stray DX11 实机已取得静止与转镜的显示事件、进程 CPU 时间及整卡功耗，完成 H／O 分组。进档后启用 NR 的性能采集和单项热切待实机核验。
 
+### Scene Feed 的 K、M 与游戏 TAA 对照
+
+[scene_feed_comparison.py](scene_feed_comparison.py) 只读已归约的 Stray DX11 试验。传入各场包含 `test-inputs.json` 的受保护根目录，以及独立核定的游戏 INI 映射。映射为 JSON 对象，键是本场实际使用的 `GameUserSettings.ini` 小写 SHA-256，值为整数百分比。游戏默认比例经核定后也可登记，例如默认 100%。脚本优先核对本场暂存文件，沿用原件时核对原哈希。缺少匹配时拒绝该场。不要从试验名、DLSS 模式或输出尺寸猜测比例。
+
+```powershell
+$trials = @($trialK, $trialM, $trialTaa)
+& $pythonPath -B tools/game-test/scene_feed_comparison.py --ini-map $mapPath @trials
+& $pythonPath -B tools/game-test/scene_feed_comparison.py --ini-map $mapPath --format markdown @trials
+```
+
+默认向标准输出写 JSON。每场需有计划、`staged.json`、`verified.json`、恢复与防护回执、`scene-feed.json` 及 `scene-feed-performance.json`。声明过应用驱动配置变更的场次还需本场 `driver-ab/` 下的 `before.json`、`applied.json`、`restored.json`。工具不读取当前游戏安装，不调用驱动，不重放 ETL，不改已有报告。
+
+- `rows` 保存每场每段的来源和测量值。`groups` 按同一 Steam 进程会话、GPU LUID、驱动、实际输出、场景与存档、构建、运行库、采集脚本、有效设置、INI、帧率策略、动作顺序、时段和时钟口径分组。应用层 K 与继承的 M 可配对，要求其余驱动项一致且恢复已核实。未记录驱动层次时只保留描述统计。
+- 每段复核 NGX 功能身份、两端实际预设与驱动报告、SR 成功次数和游戏 Pass 提交增量，并核对渲染及输出尺寸。游戏 TAA 独立列示，未报告的内部尺寸留空。只在同条件同输入的 K、M 组计算 `m_minus_k`，方向为 M 减 K。
+- `endpoint_fps` 按各自时钟统计。OS 端点可高于显示器刷新率。`hardware_event_hz` 仅统计有硬件 VSync 回执的事件。关闭驱动 VSync 且帧率上限为零时仍可能有其他瓶颈。CPU 百分比以一个逻辑处理器为 100%，整卡功耗单位为 W。
+- 同组重复场次给出中位数与中位绝对偏差（MAD），只有一场时跨场 MAD 留空。`endpoint_median_ms` 和 `endpoint_mad_ms` 单独描述场内端点间隔。核对 `separated` 的条件差异及 `rejected` 拒绝原因。有拒绝项时仍输出其余结果并返回非零退出码。
+
+轻量离线测试用 `& $pythonPath -B tools/game-test/test_scene_feed_comparison.py`。
+
 ## 巫师3测试入口
 
 本入口支持 Steam／巫师3 DX12。自动启动先用 OCR 确认片头／标题主菜单，再通过游戏脚本桥精确加载存档及正常退出；runner 在受保护会话中临时部署本仓库的 source-only bridge Mod，使用 -net -debugscripts 与本机 loopback 调试端口通信。现有存档／配置保护、进程归属、崩溃检查、恢复流程继续复用。它不是通用游戏驱动，不包含悟空无人选档。
