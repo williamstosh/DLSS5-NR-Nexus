@@ -479,7 +479,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 $out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode read --sr-status --profile-slots status switch:1 switch:2 switch:3 restore:1 --confirm-restore --samples static turn --output-root tmp/scene-feed/profiles
 ```
 
-每个动作执行一次，保存完成后依次采集所选 `--samples`。`switch:1` 到 `switch:6` 可使用已填充槽，`restore:1` 到 `restore:3` 还需明确 `--confirm-restore`。未修改的官方槽只记 `unchanged`。可加只读的 `--sr-status` 核对同一实例的调用增量、尺寸与模型回报。不能与设置切换、进档启用 NR 或性能采集混用。`scene-feed.json` 的 `profile_steps` 记录每步的起止 QPC、原始状态、变更回执和保存读回；每个样本的 `profile_step` 从 1 起算，关联 `profile`、`configuration` 及 `before`、`after` 实际观测。配置回执同时保留基础帧计数、Streamline 与输出帧率，缺失时记为未知。Windows 虚拟环境按 runner 验证的启动器父子关系核对采集进程。版本不符、失焦、取消或超时不继续操作。保留隔离末态供重启核对，测试结束后的文件恢复由部署端负责，不向玩家目录复制。
+每个动作执行一次，保存完成后依次采集所选 `--samples`。`switch:1` 到 `switch:6` 可使用已填充槽，`restore:1` 到 `restore:3` 还需明确 `--confirm-restore`。未修改的官方槽只记 `unchanged`。可加只读的 `--sr-status` 核对同一实例的调用增量、尺寸与模型回报。不能与设置切换、进档启用 NR 或性能采集混用。`scene-feed.json` 的 `profile_steps` 记录每步的起止 QPC、原始状态、变更回执和保存读回；每个样本的 `profile_step` 从 1 起算，关联 `profile`、`configuration` 及 `before`、`after` 实际观测。配置回执同时保留基础帧计数、独立 FG、Streamline 与输出帧率，缺失时记为未知。`independent_fg` 仅记录当前输出最新窗口回执，`disabled` 是前端返回的禁用状态。`first_color_read_submitted` 和 `generation_scheduled` 区分颜色首读提交和排帧。动态倍率下 `streamline.sdk_group_multiplier=1` 表示该组仅基础帧。没有新鲜回执时不推断具体原因。Windows 虚拟环境按 runner 验证的启动器父子关系核对采集进程。版本不符、失焦、取消或超时不继续操作。保留隔离末态供重启核对，测试结束后的文件恢复由部署端负责，不向玩家目录复制。
 
 #### 同一游戏实例的超分回执
 

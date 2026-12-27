@@ -494,6 +494,9 @@
         .delivered = 3, .driver_status_valid = true, .driver_dynamic = true, .reflex_limit_us = 10204,
         .tensor_requested = true, .tensor_active = true, .submitted = 2};
     const auto snapshot = control::Snapshot();
+    check(snapshot.at("independent_fg").at("generation_scheduled") == true
+            && snapshot.at("independent_fg").at("first_color_read_submitted") == true,
+        "a scheduled group reports both frontend receipts");
     check(snapshot.at("streamline").at("sdk_group_multiplier") == 3
             && snapshot.at("streamline").at("submitted_multiplier") == 2
             && snapshot.at("streamline").at("dynamic") == true && snapshot.at("streamline").at("driver_dynamic") == true
@@ -512,12 +515,26 @@
             && pending.at("reflex_limit_refused") == true && pending.at("tensor_active") == false,
         "an unconfirmed group retains the separate limit refusal");
     actual.dlss_rate->delivered = 1;
-    check(control::Snapshot()["streamline"]["sdk_group_multiplier"] == 1, "a confirmed base-only group is explicit");
+    const auto base = control::Snapshot();
+    check(base.at("streamline").at("sdk_group_multiplier") == 1 && base.at("independent_fg").at("disabled") == false
+            && base.at("independent_fg").at("generation_scheduled") == false,
+        "a confirmed base-only group is explicit and distinct from a disabled frontend");
+    stream.temporal_fg_status = backend::WindowResult::DISABLED;
+    actual.first_color_read_submitted = false;
+    const auto disabled = control::Snapshot();
+    check(disabled.at("streamline").is_null() && disabled.at("independent_fg").at("disabled") == true
+            && disabled.at("independent_fg").at("first_color_read_submitted") == false,
+        "a disabled frontend is visible even though it has no Streamline group");
+    stream.temporal_fg_status = backend::WindowResult::WARMING;
     ++stream.application_output.generation;
-    check(control::Snapshot()["streamline"].is_null(), "a different output generation is not a fallback");
+    const auto other = control::Snapshot();
+    check(other.at("streamline").is_null() && other.at("independent_fg").is_null(),
+        "a different output generation is not a fallback");
     stream.application_output = output_runtime.output;
     stream.temporal_fg_status_ns = runtime::SteadyNowNs() - rate::PresenterCadence::STALE_NS - 1;
-    check(control::Snapshot()["streamline"].is_null(), "a stale group does not survive in the DEV receipt");
+    const auto stale = control::Snapshot();
+    check(stale.at("streamline").is_null() && stale.at("independent_fg").is_null(),
+        "a stale group does not survive in the DEV receipt");
     runtime::present_streams.erase(key);
     runtime::independent_fg_enabled = previous;
   }

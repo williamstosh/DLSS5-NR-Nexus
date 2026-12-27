@@ -243,6 +243,7 @@ inline Json Snapshot(bool include_spatial = false) {
   const auto output = output_framerate::Read(selected_output, now);
   // A routed SDK view can differ from the registered application swapchain.
   // Never substitute a submission rate or a different output for a missing group.
+  Json independent_fg = nullptr;
   Json streamline = nullptr;
   if (selected_output && output.output == selected_output && independent_fg_enabled.load(std::memory_order_relaxed)) {
     const auto registration = selected_output.view == 0 ? selected_output
@@ -251,9 +252,19 @@ inline Json Snapshot(bool include_spatial = false) {
     if (registration && entry != present_streams.end()) {
       const auto& stream = entry->second;
       const auto& actual = stream.temporal_fg_ui;
-      if (stream.application_output == selected_output && stream.temporal_fg_owner && stream.temporal_registered_frontend
-          && !actual.dlss_game_streamline && actual.dlss_rate
-          && output_framerate::internal::Fresh(stream.temporal_fg_status_ns, now, output_framerate::PresenterCadence::STALE_NS)) {
+      const bool current = stream.application_output == selected_output && stream.temporal_fg_owner
+          && stream.temporal_registered_frontend
+          && output_framerate::internal::Fresh(stream.temporal_fg_status_ns, now, output_framerate::PresenterCadence::STALE_NS);
+      // The frontend can report DISABLED without submitting any SDK group.
+      if (current && stream.temporal_fg_status) {
+        independent_fg = {{"output_generation", selected_output.generation}, {"sampled_ns", stream.temporal_fg_status_ns},
+            {"installed_engine", actual.installed_engine ? Json(static_cast<uint32_t>(*actual.installed_engine)) : Json(nullptr)},
+            {"window_result", static_cast<uint32_t>(*stream.temporal_fg_status)},
+            {"disabled", stream.temporal_fg_status == temporal_backend::WindowResult::DISABLED},
+            {"first_color_read_submitted", actual.first_color_read_submitted},
+            {"generation_scheduled", actual.generation_scheduled}};
+      }
+      if (current && !actual.dlss_game_streamline && actual.dlss_rate) {
         const auto group = MonitorStreamlineGroup::FromIndependent(
             actual, stream.temporal_fg_status == temporal_backend::WindowResult::DISABLED);
         if (group && !group->disabled) {
@@ -593,6 +604,7 @@ inline Json Snapshot(bool include_spatial = false) {
           {"evidence", "requested_mode_not_activation"}}},
       {"adaptive_caches", std::move(caches)},
       {"nvidia_vfg", std::move(nvidia_vfg)},
+      {"independent_fg", std::move(independent_fg)},
       {"streamline", std::move(streamline)},
       {"output_framerate", {{"available", output.available}, {"reason", output_framerate::ReasonText(output.reason)},
           {"source", output_framerate::SourceText(output.source)}, {"source_generation", output.source_generation},

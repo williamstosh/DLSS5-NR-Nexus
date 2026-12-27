@@ -565,7 +565,7 @@ def capture(run):
                 if not live['ok'] or live['state'].get('available') is False:
                     raise RuntimeError('Profile Slot configuration unavailable during observation')
                 sample['configuration'] = {k: live['state'].get(k) for k in (
-                    'settings', 'plan', 'configuration_generation', 'presents', 'successful_source_frames',
+                    'settings', 'plan', 'adaptive', 'configuration_generation', 'presents', 'successful_source_frames',
                     'independent_fg', 'nvidia_vfg', 'streamline', 'output_framerate')}
                 latest = sample['profile'] = read_profile(client, check, stop)
                 if any(latest[k] != step['after'][k] for k in ('active', 'serial', 'revision', 'modified')):
