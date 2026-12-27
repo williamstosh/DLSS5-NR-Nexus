@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <optional>
 
 #include <d3d11.h>
 #include <d3d11_1.h>
@@ -60,13 +61,13 @@ inline std::shared_ptr<void> HoldDepth(uint64_t resource) {
   return {std::move(reference), native};
 }
 
-inline std::optional<Dx11DepthSubresource> ReadDx11DepthSubresource(ID3D11DepthStencilView* view) {
+inline std::optional<DepthSubresource> ReadDx11DepthSubresource(ID3D11DepthStencilView* view) {
   if (view == nullptr) return {};
   D3D11_DEPTH_STENCIL_VIEW_DESC desc;
   view->GetDesc(&desc);
   if (desc.Format == DXGI_FORMAT_UNKNOWN) return {};
   constexpr UINT read_only_flags = D3D11_DSV_READ_ONLY_DEPTH | D3D11_DSV_READ_ONLY_STENCIL;
-  Dx11DepthSubresource subresource{.format = static_cast<uint32_t>(desc.Format),
+  DepthSubresource subresource{.format = static_cast<uint32_t>(desc.Format),
                                    .dimension = static_cast<uint32_t>(desc.ViewDimension),
                                    .flags = desc.Flags & ~read_only_flags};
   switch (desc.ViewDimension) {
@@ -406,6 +407,20 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
     const uint64_t resource = (depth.handle == 0 ? 0 : device->get_resource_from_view(depth).handle);
     uint64_t watched = 0;
     const auto cached = observer.DepthBinding(id, depth.handle, &watched);
+    const bool dx12 = device->get_api() == api::device_api::d3d12;
+    // A CPU descriptor slot can be overwritten while keeping the same resource.
+    const auto dsv12 = (dx12 && resource ? device->get_resource_view_desc(depth) : api::resource_view_desc{});
+    std::optional<DepthSubresource> subresource;
+    if (dsv12.type == api::resource_view_type::texture_2d || dsv12.type == api::resource_view_type::texture_2d_array) {
+      const auto slices = (dsv12.type == api::resource_view_type::texture_2d_array ? dsv12.texture.layer_count : 1u);
+      if (dsv12.texture.level_count == 1 && slices && slices != UINT32_MAX
+          && scene_feed::dx12::FloatDepthView(static_cast<DXGI_FORMAT>(dsv12.format))) {
+        subresource = DepthSubresource{.format = static_cast<uint32_t>(dsv12.format),
+                                       .dimension = static_cast<uint32_t>(dsv12.type),
+                                       .mip = dsv12.texture.first_level, .first_slice = dsv12.texture.first_layer,
+                                       .slice_count = slices, .dx12 = true};
+      }
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     DsvLayout12 layout;
     const auto describe = [](api::format format, const D3D12_RESOURCE_DESC& desc) {
@@ -445,14 +460,13 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
       uint32_t width = 0, height = 0;
       uint64_t allocation = 0;
       if (resource == watched && color && resource != color) {
-        const auto dsv = device->get_resource_view_desc(depth);
         const auto rtv = device->get_resource_view_desc(*colors);
         const auto desc = reinterpret_cast<ID3D12Resource*>(resource)->GetDesc();
 #if defined(NR_NEXUS_DEV_CONTROL)
-        layout = describe(dsv.format, desc);
+        layout = describe(dsv12.format, desc);
 #endif
-        const auto view = static_cast<DXGI_FORMAT>(dsv.format);
-        if (dsv.type == api::resource_view_type::texture_2d && scene_feed::dx12::FloatDepthView(view)
+        const auto view = static_cast<DXGI_FORMAT>(dsv12.format);
+        if (dsv12.type == api::resource_view_type::texture_2d && scene_feed::dx12::FloatDepthView(view)
             && scene_feed::dx12::FloatDepthCopy(view) == scene_feed::dx12::FloatDepthCopy(desc.Format)
             && rtv.type == api::resource_view_type::texture_2d && WholeDepthTarget(desc, reinterpret_cast<ID3D12Resource*>(color)->GetDesc())) {
           width = static_cast<uint32_t>(desc.Width);
@@ -462,17 +476,19 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
           }
         }
       }
-      observer.DepthTargets(id, resource, depth.handle, color, width, height, allocation, attachments);
+      observer.DepthTargets(id, resource, depth.handle, color, width, height, allocation, attachments, subresource);
     }
-    if (cached && cached->depth_resource == resource) return;
-    auto* dsv = (device->get_api() == api::device_api::d3d11 ? reinterpret_cast<ID3D11DepthStencilView*>(depth.handle) : nullptr);
+    if (cached && cached->depth_resource == resource && (!dx12 || cached->depth_subresource == subresource)) return;
+    if (device->get_api() == api::device_api::d3d11) {
+      subresource = ReadDx11DepthSubresource(reinterpret_cast<ID3D11DepthStencilView*>(depth.handle));
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (resource && !layout.width && device->get_api() == api::device_api::d3d12) {
-      layout = describe(device->get_resource_view_desc(depth).format, reinterpret_cast<ID3D12Resource*>(resource)->GetDesc());
+    if (resource && !layout.width && dx12) {
+      layout = describe(dsv12.format, reinterpret_cast<ID3D12Resource*>(resource)->GetDesc());
     }
-    observer.BindDepth(id, depth.handle, resource, HoldDepth(resource), ReadDx11DepthSubresource(dsv), layout);
+    observer.BindDepth(id, depth.handle, resource, HoldDepth(resource), subresource, layout);
 #else
-    observer.BindDepth(id, depth.handle, resource, HoldDepth(resource), ReadDx11DepthSubresource(dsv));
+    observer.BindDepth(id, depth.handle, resource, HoldDepth(resource), subresource);
 #endif
   });
 }
@@ -562,8 +578,8 @@ inline bool OnDraw(api::command_list* list, uint32_t count, uint32_t instances, 
       dsv->GetResource(&depth);
       surface.depth_resource = reinterpret_cast<uintptr_t>(depth.Get());
       surface.depth_owner = HoldDepth(surface.depth_resource);
-      surface.dx11_subresource = ReadDx11DepthSubresource(dsv.Get());
-      observer.BindDepth(id, native_dsv, surface.depth_resource, surface.depth_owner, surface.dx11_subresource);
+      surface.depth_subresource = ReadDx11DepthSubresource(dsv.Get());
+      observer.BindDepth(id, native_dsv, surface.depth_resource, surface.depth_owner, surface.depth_subresource);
     }
     surface.viewport = {viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height,
                         viewport.MinDepth, viewport.MaxDepth};

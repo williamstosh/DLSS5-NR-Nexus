@@ -45,12 +45,13 @@ struct Viewport {
   bool operator==(const Viewport&) const = default;
 };
 
-struct Dx11DepthSubresource {
+struct DepthSubresource {
   uint32_t format = 0, dimension = 0;
   uint32_t mip = 0, first_slice = 0, slice_count = 1;
-  // The native event adapter removes only the DSV read-only bits.
+  // Read-only access does not change the depth subresource.
   uint32_t flags = 0;
-  bool operator==(const Dx11DepthSubresource&) const = default;
+  bool dx12 = false;
+  bool operator==(const DepthSubresource&) const = default;
 };
 
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -64,14 +65,23 @@ struct Surface {
   uint64_t depth_resource = 0;
   Viewport viewport;
   std::shared_ptr<void> depth_owner;
-  std::optional<Dx11DepthSubresource> dx11_subresource;
+  std::optional<DepthSubresource> depth_subresource;
 #if defined(NR_NEXUS_DEV_CONTROL)
   DsvLayout12 dsv;
 #endif
 
   bool operator==(const Surface& other) const {
     return depth_view == other.depth_view && depth_resource == other.depth_resource && viewport == other.viewport
-           && dx11_subresource == other.dx11_subresource;
+           && depth_subresource == other.depth_subresource;
+  }
+
+  bool MatchesDepthView(uint64_t view, const std::optional<DepthSubresource>& subresource) const {
+    return depth_subresource == subresource && (depth_view == view || subresource.has_value());
+  }
+
+  bool MatchesDepthSurface(const Surface& other) const {
+    return depth_resource == other.depth_resource && viewport == other.viewport
+           && MatchesDepthView(other.depth_view, other.depth_subresource);
   }
 };
 
@@ -427,9 +437,7 @@ struct SurfaceSummary {
   FrameProvenanceDiagnostics provenance;
 
   bool Covers(const Surface& other) const {
-    return surface == other
-           || (surface.dx11_subresource && surface.dx11_subresource == other.dx11_subresource
-               && surface.depth_resource == other.depth_resource && surface.viewport == other.viewport);
+    return surface.MatchesDepthSurface(other);
   }
 };
 
@@ -683,7 +691,8 @@ class Observer {
     const auto& surface = previous.surface;
     const auto& viewport = surface.viewport;
     if (token == 0 || generation == 0 || previous.frame.sequence == UINT64_MAX
-        || surface.depth_resource == 0 || surface.depth_view == 0 || surface.dx11_subresource
+        || surface.depth_resource == 0 || surface.depth_view == 0
+        || (surface.depth_subresource && !surface.depth_subresource->dx12)
         || reinterpret_cast<uintptr_t>(surface.depth_owner.get()) != surface.depth_resource
         || !(viewport.width >= 1 && viewport.width <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
              && viewport.height >= 1 && viewport.height <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
@@ -749,7 +758,7 @@ class Observer {
            && actual.generation == generation && generation == proof.generation
            && proof.copied_generation == actual.copied_generation && proof.allocation == actual.allocation
            && actual.frame == proof.frame && proof.frame == current.frame
-           && actual.surface == proof.surface && proof.surface == current.surface
+           && actual.surface == proof.surface && proof.surface.MatchesDepthSurface(current.surface)
            && actual.surface.depth_owner == proof.surface.depth_owner && proof.surface.depth_owner == current.surface.depth_owner
            && actual.width == proof.width && actual.height == proof.height
            && actual.state == proof.state && actual.reversed == proof.reversed;
@@ -1107,7 +1116,8 @@ class Observer {
   }
 
   void DepthTargets(uint64_t list, uint64_t resource, uint64_t view, uint64_t color, uint32_t width, uint32_t height,
-                    uint64_t allocation = 0, internal::DepthRecording::Attachments attachments = {}) {
+                    uint64_t allocation = 0, internal::DepthRecording::Attachments attachments = {},
+                    const std::optional<DepthSubresource>& subresource = {}) {
     const internal::ObservationLock lock(mutex_);
     auto* state = DepthList(list);
     if (!state) return;
@@ -1126,7 +1136,9 @@ class Observer {
     if (!ActiveDepth(state->source.device)->allow_mrt && (attachments.auxiliary || attachments.unresolved)) depth.invalid = true;
     depth.copy.target_generation = allocation;
     if (resource == target.surface.depth_resource
-        && (view != target.surface.depth_view || width != target.width || height != target.height)) depth.invalid = true;
+        && (!target.surface.MatchesDepthView(view, subresource) || width != target.width || height != target.height)) {
+      depth.invalid = true;
+    }
   }
 
   void DepthClearView(uint64_t list, uint64_t resource, uint64_t view) {
@@ -1244,7 +1256,7 @@ class Observer {
     if (!known_attachments || !unpredicated || !depth.clear || depth.clear != pipeline || !depth.full_scissor
         || depth.copy.displayed || (depth.drawn && depth.copy.target_generation != depth.copy.origin_generation)
         || !depth.target || (depth.drawn && depth.target != depth.color)
-        || state->surface != target.surface || state->surface.depth_owner != target.surface.depth_owner
+        || !target.surface.MatchesDepthSurface(state->surface) || state->surface.depth_owner != target.surface.depth_owner
         || depth.state != D3D12_RESOURCE_STATE_COMMON) {
 #if defined(NR_NEXUS_DEV_CONTROL)
       if (!audit.first_draw_reject) {
@@ -1500,16 +1512,16 @@ class Observer {
 
   void BindDepth(uint64_t list, uint64_t depth_view, uint64_t depth_resource, std::shared_ptr<void> depth_owner = {},
 #if defined(NR_NEXUS_DEV_CONTROL)
-                 std::optional<Dx11DepthSubresource> dx11_subresource = {}, DsvLayout12 dsv = {}) {
+                 std::optional<DepthSubresource> depth_subresource = {}, DsvLayout12 dsv = {}) {
 #else
-                 std::optional<Dx11DepthSubresource> dx11_subresource = {}) {
+                 std::optional<DepthSubresource> depth_subresource = {}) {
 #endif
     const internal::ObservationLock lock(mutex_);
     if (const auto entry = lists_.find(list); entry != lists_.end()) {
       entry->second.surface.depth_view = depth_view;
       entry->second.surface.depth_resource = depth_resource;
       entry->second.surface.depth_owner = std::move(depth_owner);
-      entry->second.surface.dx11_subresource = dx11_subresource;
+      entry->second.surface.depth_subresource = depth_subresource;
 #if defined(NR_NEXUS_DEV_CONTROL)
       entry->second.surface.dsv = dsv;
 #endif
@@ -1927,13 +1939,13 @@ class Observer {
         list.surface.depth_view = 0;
         list.surface.depth_resource = 0;
         list.surface.depth_owner.reset();
-        list.surface.dx11_subresource.reset();
+        list.surface.depth_subresource.reset();
       }
       std::erase_if(list.operations, [identity, member, &list](const auto& operation) {
         const auto* draw = std::get_if<internal::Draw>(&operation);
         if (draw == nullptr || draw->indirect || draw->surface.*member != identity) return false;
         // Replaying only the surviving aliases would lose the removed draw's evidence.
-        list.incomplete |= draw->surface.dx11_subresource.has_value();
+        list.incomplete |= draw->surface.depth_subresource.has_value();
         return true;
       });
     }

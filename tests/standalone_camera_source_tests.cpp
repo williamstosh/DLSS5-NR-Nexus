@@ -439,7 +439,7 @@ void TestAlternatingDepthAttachments() {
         "retiring one depth view preserves its sealed historical evidence and the alternate live claim");
 }
 
-constexpr camera::Dx11DepthSubresource D11_DEPTH_SUBRESOURCE{
+constexpr camera::DepthSubresource D11_DEPTH_SUBRESOURCE{
     .format = DXGI_FORMAT_D24_UNORM_S8_UINT, .dimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY};
 
 void TestZeroCandidateProvenance() {
@@ -557,7 +557,7 @@ void TestSelectedDepthProvenance() {
 
   auto unrelated_viewport = MAIN_VIEW;
   ++unrelated_viewport.x;
-  const camera::Surface different_viewport{.depth_view = MAIN_DSV, .depth_resource = MAIN_DEPTH, .viewport = unrelated_viewport, .dx11_subresource = D11_DEPTH_SUBRESOURCE};
+  const camera::Surface different_viewport{.depth_view = MAIN_DSV, .depth_resource = MAIN_DEPTH, .viewport = unrelated_viewport, .depth_subresource = D11_DEPTH_SUBRESOURCE};
   observe.DrawGeometry(LIST, &different_viewport, true);
   observe.BindViewport(LIST, MAIN_VIEW);
   observe.BindDepth(LIST, MAIN_DSV, MAIN_DEPTH, {}, D11_DEPTH_SUBRESOURCE);
@@ -661,7 +661,7 @@ void TestD11DepthViewAliases() {
 
   token = start(0.70f);
   draw(MAIN_DSV);
-  const camera::Surface unverified_alias{.depth_view = ALT_DSV, .depth_resource = MAIN_DEPTH, .viewport = MAIN_VIEW, .dx11_subresource = D11_DEPTH_SUBRESOURCE};
+  const camera::Surface unverified_alias{.depth_view = ALT_DSV, .depth_resource = MAIN_DEPTH, .viewport = MAIN_VIEW, .depth_subresource = D11_DEPTH_SUBRESOURCE};
   observe.DrawGeometry(LIST, &unverified_alias, true);
   draw(MAIN_DSV);
   const auto unverified = observe.SealFrame(token, Target(8));
@@ -673,12 +673,12 @@ void TestD11DepthViewAliasBoundaries() {
   D11Fixture fixture;
   auto& observe = fixture.observer;
   fixture.Capture(1, 0.01f);
-  const auto draw = [&](uint64_t view, uint64_t depth, std::optional<camera::Dx11DepthSubresource> subresource) {
+  const auto draw = [&](uint64_t view, uint64_t depth, std::optional<camera::DepthSubresource> subresource) {
     observe.BindDepth(LIST, view, depth, {}, subresource);
     observe.DrawGeometry(LIST);
   };
   uint64_t sequence = 2;
-  const auto ambiguous = [&](uint64_t depth, std::optional<camera::Dx11DepthSubresource> subresource) {
+  const auto ambiguous = [&](uint64_t depth, std::optional<camera::DepthSubresource> subresource) {
     const auto token = observe.Activate(SOURCE);
     draw(MAIN_DSV, MAIN_DEPTH, D11_DEPTH_SUBRESOURCE);
     draw(ALT_DSV, depth, subresource);
@@ -1441,6 +1441,63 @@ void TestD12FiniteBufferProvenance() {
         "a same-value local rewrite cannot revive a foreign-invalidated candidate in the same token");
 }
 
+constexpr camera::DepthSubresource D12_DEPTH_SUBRESOURCE{
+    .format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+    .dimension = static_cast<uint32_t>(reshade::api::resource_view_type::texture_2d),
+    .dx12 = true};
+
+void TestD12DepthViewAliases() {
+  constexpr uint64_t native = 1000;
+  camera::Observer observe;
+  uint64_t sequence = 0;
+  const auto capture = [&](const std::optional<camera::DepthSubresource>& alias, uint64_t resource = MAIN_DEPTH,
+                           uint64_t view = ALT_DSV, bool retire = false) {
+    const auto token = observe.Activate(SOURCE, false);
+    if (++sequence == 1) {
+      observe.AddList(LIST, native, SOURCE.device, ListKind::D12_DIRECT);
+    } else {
+      observe.ResetList(LIST);
+    }
+    observe.BindViewport(LIST, MAIN_VIEW);
+    observe.BindDepth(LIST, MAIN_DSV, MAIN_DEPTH, {}, D12_DEPTH_SUBRESOURCE);
+    observe.DrawGeometry(LIST);
+    observe.BindDepth(LIST, view, resource, {}, alias);
+    observe.DrawGeometry(LIST);
+    observe.CloseList(LIST);
+    if (retire) {
+      observe.RemoveDepthView(SOURCE.device, ALT_DSV);
+    }
+    NativeBatch(&observe, SOURCE, true, native);
+    return observe.SealFrame(token, Target(sequence));
+  };
+  const auto same = capture(D12_DEPTH_SUBRESOURCE);
+  const auto diagnostics = observe.Diagnostics(SOURCE);
+  Check(same && same->surface.depth_view == MAIN_DSV
+            && diagnostics.matching_views == 1 && diagnostics.summary_surfaces == 1 && diagnostics.draw_states == 2,
+        "two D12 DSVs over the same D32S8 subresource and viewport are one observed surface");
+  const auto ambiguous = [&](const std::optional<camera::DepthSubresource>& alias, uint64_t resource = MAIN_DEPTH,
+                             uint64_t view = ALT_DSV) {
+    return !capture(alias, resource, view)
+           && observe.Diagnostics(SOURCE).status == camera::CaptureStatus::AMBIGUOUS_DEPTH;
+  };
+  Check(ambiguous(std::nullopt), "missing D12 DSV declaration cannot establish an alias");
+  Check(ambiguous(D12_DEPTH_SUBRESOURCE, ALT_DEPTH), "matching D12 DSV declarations on separate allocations stay distinct");
+  auto distinct = D12_DEPTH_SUBRESOURCE;
+  distinct.mip = 1;
+  Check(ambiguous(distinct), "matching allocation and viewport cannot merge different D12 mips");
+  Check(ambiguous(distinct, MAIN_DEPTH, MAIN_DSV), "reusing a CPU DSV slot with another mip cannot merge its draws");
+  distinct = D12_DEPTH_SUBRESOURCE;
+  distinct.dimension = static_cast<uint32_t>(reshade::api::resource_view_type::texture_2d_array);
+  distinct.first_slice = 1;
+  Check(ambiguous(distinct), "different D12 DSV slice declarations stay distinct");
+  distinct = D12_DEPTH_SUBRESOURCE;
+  distinct.format = DXGI_FORMAT_D32_FLOAT;
+  Check(ambiguous(distinct), "different D12 DSV formats stay distinct");
+  Check(!capture(D12_DEPTH_SUBRESOURCE, MAIN_DEPTH, ALT_DSV, true)
+            && observe.Diagnostics(SOURCE).status == camera::CaptureStatus::INCOMPLETE,
+        "retiring a recorded D12 alias before submission cannot leave a partial observation eligible");
+}
+
 void TestD12DepthObserver() {
   namespace api = reshade::api;
   api::depth_stencil_desc state;
@@ -1498,7 +1555,7 @@ void TestD12DepthObserver() {
   enum class Fault { NONE, NORMAL, OFFSCREEN, CLEAR_CANCELLED, CLEAR_REPLACED, PREDICATED, NO_DRAW, WRONG_DIRECTION, SCISSOR, MISMATCHED_SIZE,
                      SPLIT, COMMON, ALIAS, OVERWRITE, INDIRECT, DISCARDED, RERECORD, REPLAY, FOREIGN, OTHER_VIEW, RETIRED, RECYCLED,
                      NATIVE_COLOR, NATIVE_DEPTH, NATIVE_UNKNOWN_RTV, NATIVE_UNRELATED, NATIVE_BEFORE_DRAW, NATIVE_AFTER_CLOSE,
-                     NATIVE_ALIAS_CLEAR, NATIVE_UNKNOWN_DSV };
+                     NATIVE_ALIAS_CLEAR, NATIVE_UNKNOWN_DSV, VIEW_ALIAS, VIEW_ALIAS_WRONG_MIP };
   const auto capture = [](Fault fault) {
     constexpr uint64_t native = 1000, displayed = 2000;
     constexpr camera::Viewport full{.width = 1280.f, .height = 720.f};
@@ -1506,12 +1563,22 @@ void TestD12DepthObserver() {
     auto token = observe.Activate(SOURCE, false);
     observe.AddList(LIST, native, SOURCE.device, ListKind::D12_DIRECT);
     auto owner = std::shared_ptr<void>(reinterpret_cast<void*>(MAIN_DEPTH), [](void*) {});
-    const auto draw = [&] {
+    const bool rebind = (fault == Fault::VIEW_ALIAS || fault == Fault::VIEW_ALIAS_WRONG_MIP);
+    const auto original_subresource = (rebind ? std::optional{D12_DEPTH_SUBRESOURCE} : std::nullopt);
+    auto bound_subresource = original_subresource;
+    if (fault == Fault::VIEW_ALIAS_WRONG_MIP) {
+      bound_subresource->mip = 1;
+    }
+    const auto bound_view = (rebind ? ALT_DSV : MAIN_DSV);
+    const auto draw = [&](uint64_t view, const std::optional<camera::DepthSubresource>& subresource) {
       observe.BindViewport(LIST, full);
-      observe.BindDepth(LIST, MAIN_DSV, MAIN_DEPTH, owner);
+      observe.BindDepth(LIST, view, MAIN_DEPTH, owner, subresource);
       observe.DrawGeometry(LIST);
     };
-    draw();
+    draw(MAIN_DSV, original_subresource);
+    if (rebind) {
+      draw(ALT_DSV, original_subresource);
+    }
     observe.CloseList(LIST);
     NativeBatch(&observe, SOURCE, true, native);
     camera::FrameTarget target{.source = SOURCE, .frame = {.epoch = 1, .sequence = 1}, .viewport = full};
@@ -1527,9 +1594,10 @@ void TestD12DepthObserver() {
     if (fault != Fault::CLEAR_CANCELLED) observe.DepthClear(native, fault == Fault::CLEAR_REPLACED ? ALT_DSV : MAIN_DSV, fault != Fault::NORMAL);
     observe.DepthPipeline(LIST, fault != Fault::WRONG_DIRECTION && fault != Fault::NORMAL);
     observe.DepthScissor(LIST, fault == Fault::SCISSOR ? 800 : 1280, 720);
-    observe.DepthTargets(LIST, MAIN_DEPTH, MAIN_DSV, displayed, fault == Fault::MISMATCHED_SIZE ? 960 : 1280, 720);
+    observe.DepthTargets(LIST, MAIN_DEPTH, bound_view, displayed, fault == Fault::MISMATCHED_SIZE ? 960 : 1280, 720,
+                         0, {}, bound_subresource);
     if (fault == Fault::NATIVE_BEFORE_DRAW) observe.NativeDepthOverwrite(native, displayed);
-    draw();
+    draw(bound_view, bound_subresource);
     if (fault != Fault::NO_DRAW) observe.DepthDraw(native, fault != Fault::PREDICATED);
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1581,7 +1649,7 @@ void TestD12DepthObserver() {
     if (!proof) return false;
     if (fault == Fault::RERECORD) {
       observe.ResetList(LIST);
-      draw();
+      draw(bound_view, bound_subresource);
     }
     observe.CloseList(LIST);
     if (fault == Fault::NATIVE_AFTER_CLOSE) observe.NativeDepthOverwrite(native, displayed);
@@ -1609,6 +1677,8 @@ void TestD12DepthObserver() {
   };
   Check(capture(Fault::NONE), "D12 depth needs actual clear, draw, full transition, submission and displayed frame");
   Check(capture(Fault::NORMAL), "D12 normal depth survives without a guessed jitter");
+  Check(capture(Fault::VIEW_ALIAS), "D12 current-generation color proof accepts a draw through a confirmed depth alias");
+  Check(!capture(Fault::VIEW_ALIAS_WRONG_MIP), "D12 armed binding rejects another mip of the watched allocation");
   Check(capture(Fault::NATIVE_BEFORE_DRAW), "D12 prior color clear cannot revoke a later proven native draw");
   Check(capture(Fault::NATIVE_UNRELATED), "D12 unrelated native destinations and lists do not revoke the displayed draw");
   Check(!capture(Fault::OFFSCREEN), "D12 depth paired with offscreen color is rejected before a snapshot can be registered");
@@ -1696,6 +1766,7 @@ int main() {
 #if defined(NR_NEXUS_DEV_CONTROL)
   TestD12DepthDiagnostics();
 #endif
+  TestD12DepthViewAliases();
   TestD12DepthObserver();
   TestD12DepthColorCopy();
   TestD12FiniteBufferProvenance();
