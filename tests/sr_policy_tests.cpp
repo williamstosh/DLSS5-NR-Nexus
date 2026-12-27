@@ -441,6 +441,67 @@ int main() {
           "fixed, malformed or exceeded bounds preserve the entire original recommendation");
     Check(run_query({.maximum = QUALITY}) == QUALITY && run_query(balanced) == BALANCED,
           "inclusive bounds permit their exact endpoint without changing the next mode");
+
+    const auto request = [](sr::GameMode mode) {
+      sr::requested_mode = static_cast<uint32_t>(mode) + 1;
+      Check(sr::RequestedMode() == mode, "the requested mode is independent of the game mode");
+    };
+    sr::global_ratio = 5000;
+    Check(sr::RequestedMode() == sr::GameMode::UNKNOWN && sr::AllowPresentDlaa(),
+          "following the game ignores inactive global and per-mode ratios at Present");
+    request(sr::GameMode::QUALITY);
+    Check(run_query(balanced) == PERFORMANCE && !sr::AllowPresentDlaa(),
+          "an explicit mode selects its own saved ratio, including for a different game mode");
+    const auto redirected = sr::SizeQuerySnapshot(NATIVE, sr::GameMode::BALANCED);
+    Check(redirected.size_mode == 1 && redirected.size_requested == sr::GameMode::QUALITY
+              && redirected.original == BALANCED && redirected.returned == PERFORMANCE && redirected.size_basis_points == 5000,
+          "the receipt keeps the actual SDK mode, requested mode and dimensions separate");
+    sr::game_ratios[static_cast<size_t>(sr::GameMode::QUALITY)] = 10000;
+    Check(sr::AllowPresentDlaa(), "an explicit per-mode 100% overrides a non-native mode at Present");
+    sr::game_ratios[static_cast<size_t>(sr::GameMode::QUALITY)] = 0;
+    Check(run_query(balanced) == QUALITY && run_query({.legacy = true}) == QUALITY
+              && run_query({.maximum = PERFORMANCE}) == PERFORMANCE && run_query({.minimum = {}}) == PERFORMANCE
+              && run_query({.fail = true}) == PERFORMANCE && run_query({.mode = 99}) == PERFORMANCE,
+          "mode defaults honor both SDK key styles, failures and the original dynamic range");
+    constexpr sr::RenderExtent DRIVER_QUALITY{2500, 1400};
+    Check(run_query({.mode = 2, .original = DRIVER_QUALITY}) == DRIVER_QUALITY && !sr::AllowPresentDlaa(),
+          "an already matching mode retains the exact SDK recommendation");
+    request(sr::GameMode::BALANCED);
+    Check(run_query(quality) == BALANCED, "Balanced uses the DLSS scale when no explicit ratio is configured");
+    request(sr::GameMode::ULTRA_PERFORMANCE);
+    Check(run_query(quality) == sr::RenderExtent{1280, 720}, "Ultra Performance uses one third per axis");
+    request(sr::GameMode::ULTRA_QUALITY_PLUS);
+    Check(run_query(quality) == QUALITY && !sr::AllowPresentDlaa(), "no invented native Ultra Quality+ recommendation");
+    request(sr::GameMode::NATIVE_AA);
+    Check(sr::AllowPresentDlaa() && run_query({.maximum = {3840, 2160}}) == sr::RenderExtent{3840, 2160}
+              && run_query(quality) == QUALITY, "DLAA requires an SDK range that includes native resolution");
+    sr::game_ratios[static_cast<size_t>(sr::GameMode::NATIVE_AA)] = 7500;
+    Check(!sr::AllowPresentDlaa() && run_query(quality) == UNIFIED, "an explicit lower ratio overrides native AA");
+    sr::unified_ratio = true;
+    sr::global_ratio = 0;
+    Check(sr::AllowPresentDlaa(), "an inactive per-mode ratio cannot veto an explicit DLAA request");
+    request(sr::GameMode::PERFORMANCE);
+    Check(!sr::AllowPresentDlaa() && run_query(quality) == PERFORMANCE,
+          "an empty global override uses the requested mode, not its inactive per-mode ratio");
+    sr::global_ratio = 10000;
+    Check(sr::AllowPresentDlaa() && run_query({.maximum = {3840, 2160}}) == sr::RenderExtent{3840, 2160},
+          "a unified 100% override permits a final native-size pass");
+    sr::global_ratio = 3000;
+    Check(!sr::AllowPresentDlaa() && run_query(quality) == QUALITY, "an invalid override does not retarget the SDK");
+    sr::global_ratio = 5000;
+    sr::requested_mode = 8;
+    Check(sr::RequestedMode() == sr::GameMode::UNKNOWN && !sr::AllowPresentDlaa() && run_query(quality) == QUALITY,
+          "an invalid request cannot select a mode or redirect a size query");
+    sr::requested_mode = 0;
+    Check(!sr::AllowPresentDlaa(), "following the game respects an active low global ratio");
+    sr::global_ratio = 0;
+    Check(sr::AllowPresentDlaa(), "following the game with no active override permits native-size processing");
+    sr::enabled = false;
+    request(sr::GameMode::QUALITY);
+    const auto count = sr::SizeQuerySnapshot(NATIVE).size_queries;
+    Check(run_query({}) == PERFORMANCE && sr::SizeQuerySnapshot(NATIVE).size_queries == count,
+          "disabled SR leaves the request dormant");
+    sr::requested_mode = 0;
   }
   if (failures != 0) return 1;
   std::cout << "SR policy PASS preset=" << native.create_preset << " quality=" << native.create_quality

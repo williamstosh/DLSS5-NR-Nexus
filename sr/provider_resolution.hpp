@@ -123,11 +123,27 @@ struct SizeQuery {
   uint32_t* height;
 };
 
+inline float RequestedFfxRatio(RatioSelection selection) noexcept {
+  if (selection.basis_points) return TargetUpscaleRatio(selection.basis_points);
+  if (!selection.WantsModeDefault()) return 0.f;
+  // The public FSR2/FSR3 and FidelityFX quality enums define these exact
+  // divisors. Keep Balanced at 1.7x, including on the separate size query.
+  switch (selection.requested) {
+    case GameMode::NATIVE_AA: return 1.f;
+    case GameMode::QUALITY: return 1.5f;
+    case GameMode::BALANCED: return 1.7f;
+    case GameMode::PERFORMANCE: return 2.f;
+    case GameMode::ULTRA_PERFORMANCE: return 3.f;
+    default: return 0.f;
+  }
+}
+
 inline float SetRatio(RatioSelection selection, uint32_t mode, float original) noexcept {
   // Unsupported FSR2 modes (including Native AA) return zero. FFX and
   // FSR3 also accept mode zero and report 1.0 for it.
   if (selection.mode == GameMode::UNKNOWN || !(original >= 1.f && original <= 3.f)) return original;
-  const float result = selection.basis_points ? TargetUpscaleRatio(selection.basis_points) : original;
+  const auto ratio = RequestedFfxRatio(selection);
+  const float result = (ratio > 0.f ? ratio : original);
   RecordRatioQuery(Source::FFX, mode, selection, original, result);
   return result;
 }
@@ -139,16 +155,20 @@ inline void SetSize(RatioSelection selection, uint32_t mode, RenderExtent displa
   if (selection.mode == GameMode::UNKNOWN || width == height || !display.width || !display.height
       || display.width > INT32_MAX || display.height > INT32_MAX) return;
   const RenderExtent original{width ? *width : 0, height ? *height : 0};
-  if ((width && !original.width) || (height && !original.height)) return;
-  if (selection.basis_points) {
+  if ((width && (!original.width || original.width > display.width))
+      || (height && (!original.height || original.height > display.height))) return;
+  if (const auto ratio = RequestedFfxRatio(selection); ratio > 0.f) {
     // FSR truncates the quotient of two floats. Match a game doing the
     // same calculation from the separate ratio query, including odd sizes.
-    const auto ratio = TargetUpscaleRatio(selection.basis_points);
     const auto x = static_cast<uint32_t>(static_cast<float>(display.width) / ratio);
     const auto y = static_cast<uint32_t>(static_cast<float>(display.height) / ratio);
     if (x && y) {
-      if (width) *width = x;
-      if (height) *height = y;
+      if (width) {
+        *width = x;
+      }
+      if (height) {
+        *height = y;
+      }
     }
   }
   RecordSizeQuery(Source::FFX, mode, selection, display, original, {width ? *width : 0, height ? *height : 0});
@@ -222,17 +242,31 @@ int32_t Size(uint32_t* width, uint32_t* height, uint32_t display_width, uint32_t
 using OptimalFn = int32_t (*)(void*, const RenderExtent*, uint32_t, RenderExtent*, RenderExtent*, RenderExtent*);
 
 inline void SetInput(RatioSelection selection, uint32_t mode, RenderExtent display, RenderExtent* input,
-                     RenderExtent minimum, RenderExtent maximum) noexcept {
+                     RenderExtent minimum, RenderExtent maximum, void* context = nullptr, OptimalFn optimal = nullptr) noexcept {
   if (!display.width || !display.height || !input->width || !input->height) return;
   const auto original = *input;
-  if (selection.basis_points && minimum.width && minimum.height) {
-    const auto target = TargetRenderSize(selection.basis_points, display);
-    const auto within_bounds = [&](RenderExtent size) {
-      return size.width <= display.width && size.height <= display.height
-          && size.width >= minimum.width && size.height >= minimum.height
-          && size.width <= maximum.width && size.height <= maximum.height;
-    };
-    if (within_bounds(original) && within_bounds(target)) *input = target;
+  const auto within_bounds = [&](RenderExtent size, RenderExtent low, RenderExtent high) {
+    return low.width && low.height && size.width <= display.width && size.height <= display.height
+        && size.width >= low.width && size.height >= low.height
+        && size.width <= high.width && size.height <= high.height;
+  };
+  if (within_bounds(original, minimum, maximum)) {
+    auto target = TargetRenderSize(selection.basis_points, display);
+    if (selection.WantsModeDefault() && optimal && context) {
+      // XeSS ratios vary by SDK version. Ask the same provider without
+      // overwriting the application's quality value or its fallback range.
+      for (uint32_t candidate = FIRST_XESS_MODE; candidate < FIRST_XESS_MODE + GAME_MODE_COUNT; ++candidate) {
+        if (GameModeFor(Source::XESS, candidate) != selection.requested) continue;
+        RenderExtent preferred{}, low{}, high{};
+        if (optimal(context, &display, candidate, &preferred, &low, &high) == 0 && within_bounds(preferred, low, high)) {
+          target = preferred;
+        }
+        break;
+      }
+    }
+    if (within_bounds(target, minimum, maximum)) {
+      *input = target;
+    }
   }
   RecordSizeQuery(Source::XESS, mode, selection, display, original, *input, minimum, maximum);
 }
@@ -249,7 +283,8 @@ int32_t Optimal(void* context, const RenderExtent* display, uint32_t mode, Rende
       || input == minimum || input == maximum || (minimum && minimum == maximum)) return status;
   const auto selection = Selection(call, scope, Source::XESS, mode);
   if (selection.mode == GameMode::UNKNOWN) return status;
-  SetInput(selection, mode, *display, input, minimum ? *minimum : RenderExtent{}, maximum ? *maximum : RenderExtent{});
+  SetInput(selection, mode, *display, input, minimum ? *minimum : RenderExtent{}, maximum ? *maximum : RenderExtent{},
+           context, original);
   return status;
 }
 
@@ -268,14 +303,16 @@ int32_t Input(void* context, const RenderExtent* display, uint32_t mode, RenderE
   // optimal query (1.2+) can establish a dynamic range for this context.
   const auto optimal = reinterpret_cast<OptimalFn>(call.slot.optional[0]);
   RenderExtent minimum{}, maximum{};
-  if (optimal && selection.basis_points) {
+  if (optimal && context && display->width && display->height && input->width && input->height
+      && input->width <= display->width && input->height <= display->height
+      && (selection.basis_points || selection.WantsModeDefault())) {
     RenderExtent preferred{};
     if (optimal(context, display, mode, &preferred, &minimum, &maximum) != 0) {
       minimum = {};
       maximum = {};
     }
   }
-  SetInput(selection, mode, *display, input, minimum, maximum);
+  SetInput(selection, mode, *display, input, minimum, maximum, context, optimal);
   return status;
 }
 

@@ -29,6 +29,7 @@ enum class GameMode : uint8_t {
   UNKNOWN = 255,
 };
 inline constexpr size_t GAME_MODE_COUNT = static_cast<size_t>(GameMode::COUNT);
+inline constexpr uint32_t FIRST_XESS_MODE = 100;
 
 inline constexpr GameMode GameModeFor(Source source, uint32_t raw_mode) noexcept {
   using enum GameMode;
@@ -42,7 +43,8 @@ inline constexpr GameMode GameModeFor(Source source, uint32_t raw_mode) noexcept
     case Source::XESS: {
       constexpr std::array modes{ULTRA_PERFORMANCE, PERFORMANCE, BALANCED, QUALITY,
                                  ULTRA_QUALITY, ULTRA_QUALITY_PLUS, NATIVE_AA};
-      return raw_mode >= 100 && raw_mode - 100 < modes.size() ? modes[raw_mode - 100] : UNKNOWN;
+      return raw_mode >= FIRST_XESS_MODE && raw_mode - FIRST_XESS_MODE < modes.size()
+          ? modes[raw_mode - FIRST_XESS_MODE] : UNKNOWN;
     }
     case Source::TEMPORAL:
       // A replaced temporal dispatch has no provider quality query.
@@ -52,10 +54,17 @@ inline constexpr GameMode GameModeFor(Source source, uint32_t raw_mode) noexcept
 }
 
 // Independent preferences in hundredths of a percent per axis. The common
-// scale runs from 3:1 (Ultra Performance) to native. Zero keeps the SDK reply.
+// scale runs from 3:1 (Ultra Performance) to native. Zero uses the mode default.
 inline std::array<std::atomic_uint32_t, GAME_MODE_COUNT> game_ratios{};
 inline std::atomic_bool unified_ratio{false};
 inline std::atomic_uint32_t global_ratio{0};
+// Zero follows the game. The settings editor has its own independent index.
+inline std::atomic_uint32_t requested_mode{0};
+
+inline GameMode RequestedMode(uint32_t value = requested_mode.load()) noexcept {
+  return value && value <= GAME_MODE_COUNT ? static_cast<GameMode>(value - 1) : GameMode::UNKNOWN;
+}
+
 // A preset can change the active scope and both sets of values together.
 // SDK queries must see one complete batch without taking the runtime lock.
 inline std::shared_mutex ratio_batch_mutex;
@@ -68,18 +77,42 @@ struct RatioSelection {
   GameMode mode = GameMode::UNKNOWN;
   uint32_t basis_points = 0;
   bool unified = false;
+  GameMode requested = GameMode::UNKNOWN;
+
+  bool WantsModeDefault() const noexcept {
+    return !basis_points && requested < GameMode::COUNT && requested != mode;
+  }
 };
 
 inline RatioSelection ResolveRatio(GameMode mode) noexcept {
   const std::shared_lock lock(ratio_batch_mutex);
   if (!enabled.load() || mode >= GameMode::COUNT) return {.mode = mode};
+  const auto index = requested_mode.load();
+  if (index > GAME_MODE_COUNT) return {.mode = mode};
+  const auto requested = RequestedMode(index);
+  const auto target = (requested == GameMode::UNKNOWN ? mode : requested);
   const bool unified = unified_ratio.load();
-  const auto value = (unified ? global_ratio.load() : game_ratios[static_cast<size_t>(mode)].load());
-  return {.mode = mode, .basis_points = (ValidRenderRatio(value) ? value : 0), .unified = unified};
+  const auto value = (unified ? global_ratio.load() : game_ratios[static_cast<size_t>(target)].load());
+  if (!ValidRenderRatio(value)) return {.mode = mode};
+  return {.mode = mode, .basis_points = value, .unified = unified, .requested = requested};
 }
 
 inline RatioSelection ResolveRatio(Source source, uint32_t raw_mode) noexcept {
   return ResolveRatio(GameModeFor(source, raw_mode));
+}
+
+// A final image has no game quality query. With no requested mode only an
+// active global ratio applies, regardless of which profile the UI last edited.
+inline bool AllowPresentDlaa() noexcept {
+  const std::shared_lock lock(ratio_batch_mutex);
+  const auto index = requested_mode.load();
+  if (index > GAME_MODE_COUNT) return false;
+  const auto requested = RequestedMode(index);
+  const bool unified = unified_ratio.load();
+  if (!unified && requested == GameMode::UNKNOWN) return true;
+  const auto points = (unified ? global_ratio.load() : game_ratios[static_cast<size_t>(requested)].load());
+  if (points) return points == 10000;
+  return requested == GameMode::UNKNOWN || requested == GameMode::NATIVE_AA;
 }
 
 struct RenderExtent {
@@ -135,6 +168,8 @@ struct QueryStatus {
   uint32_t ratio_basis_points = 0;
   bool size_unified = false;
   bool ratio_unified = false;
+  GameMode size_requested = GameMode::UNKNOWN;
+  GameMode ratio_requested = GameMode::UNKNOWN;
   RenderExtent output{}, original{}, returned{}, minimum{}, maximum{};
   float original_ratio = 0.f;
   float returned_ratio = 0.f;
@@ -160,6 +195,7 @@ inline void RecordSizeQuery(Source source, uint32_t raw_mode, RatioSelection sel
     item->size_mode = static_cast<int>(raw_mode);
     item->size_basis_points = selection.basis_points;
     item->size_unified = selection.unified;
+    item->size_requested = selection.requested;
     item->output = output;
     item->original = original;
     item->returned = returned;
@@ -178,6 +214,7 @@ inline void RecordRatioQuery(Source source, uint32_t raw_mode, RatioSelection se
     item->ratio_mode = static_cast<int>(raw_mode);
     item->ratio_basis_points = selection.basis_points;
     item->ratio_unified = selection.unified;
+    item->ratio_requested = selection.requested;
     item->original_ratio = original;
     item->returned_ratio = returned;
   }
