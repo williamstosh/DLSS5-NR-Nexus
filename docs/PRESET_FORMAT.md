@@ -189,11 +189,17 @@ Auto uses RHI’s optional peak if set, otherwise the game display’s reported 
 
 | Full compatibility field | Meaning |
 | --- | --- |
-| `NRSceneMotionPolicy` | Integer `0` chooses the best available motion source. With estimation enabled, `1` uses estimated motion while retaining usable game depth. |
-| `NRSceneTAA` | Boolean, off by default. Experimental game TAA replacement requires Unified DLSS SR and a verified game pass. Turn off DLAA (Estimated Motion). Older backups and NR profiles that omit this switch keep your current choice. |
-| `NRPresentGuides` | Legacy data only. Integers `0`, `1` and `2` round-trip unchanged. None selects a motion source, changes depth, disables NR or sets `NRSceneMotionPolicy`. |
+| `NRSceneFeed` | Boolean, default `true`. Enables discovery, reconstruction and eligible in-game TAA replacement. Direct SDK inputs and automatic estimation remain available when off. |
+| `NRUnifiedDLSSSR` | Boolean, default `false`. One switch covers the supported game, mod, TAA and Present paths. RTX VSR and NR keep their own controls. |
+| `NRDLSSSRMode` | Target quality. `0` Game default, `1` Performance, `2` Balanced, `3` Quality, `4` Ultra Performance, `5` Ultra Quality, `6` Native AA / DLAA, `7` Ultra Quality+. |
+| `NRDLSSSRQuality` | Selects the ratio to edit only. `0` selects none, `1–7` use the mode order above. |
+| `NRDLSSSRUnifiedRatio` | When true, use `NRDLSSSRGlobalRatio`. Otherwise use the target mode’s `NRDLSSSRRatio…`, following the game mode when the target is `0`. A ratio of `0` clears the override. `3333–10000` means 33.33–100% per axis. Both sets of ratios remain saved. |
+| `NRFrameGenerationInput` | FG entry request. Missing means Auto and stays absent on export. `5` explicitly selects Auto. `0` Nexus FG, `1` DLSS-G, `2` FSR FG, `3` FSR 3.0 FG, `4` XeSS-FG. Choosing an input does not enable FG. |
+| `NRPresentGuides` | The integers `0`, `1` and `2` round-trip unchanged. They have no effect on processing. |
 
-**Restore automatic sources** sets `NRSceneMotionPolicy` to `0` and enables optical flow estimation. It preserves the game FG input and the selected algorithm, including a pending manual selection. The optical flow switch (`NRTemporalGuideEstimation`) stays local, even in Full backups. Turning it off leaves the motion preference dormant. Game presets and NR quality resets leave `NRPresentGuides` untouched.
+**Restore automatic sources** enables Scene Feed and keeps the FG input, algorithm and pending manual selections. The motion estimator and its AMD and NVIDIA settings belong to the game. Full backups include them. New NR profiles and quality resets leave them alone.
+
+**Upgrading DLAA.** An old game configuration moves to `NRUnifiedDLSSSR=true` and `NRDLSSSRMode=6` only when both `NRNativeDlaa=1` and `NRTemporalGuideEstimation=1` were set. An explicit `NRSceneFeed` or `NRDLSSSRMode`, including false or zero, prevents repeat migration. For an old Full backup imported with compatibility enabled, the same check uses the file’s values. A missing estimation flag uses the previous local setting. Quality files and Slots never enable SR this way. New Full backups omit these two old switches, `NRSceneTAA` and `NRSceneMotionPolicy`. None of these retired settings restricts which inputs can be used.
 
 **Import and export in the overlay.** Missing keys keep the destination value. Explicit zero is preserved. New NR profiles and ordinary quality captures omit scene settings.
 
@@ -203,17 +209,23 @@ Auto uses RHI’s optional peak if set, otherwise the game display’s reported 
 | Import or export a saved Slot directly | A quality file retains the Slot’s own value. Quality + Multi-Pass also retains all saved passes, including inactive ones. Selecting the Slot never copies its legacy value into the INI. |
 | Assign to a custom Slot in the preset manager | A Full backup leaves the Slot’s legacy value alone. An older quality file replaces it only with an explicit value and compatibility enabled. Ordinary Quality + Multi-Pass imports use enabled passes only. |
 
-For an official Slot, an explicit `overrides` value takes precedence over `snapshot`. Custom Slots use `snapshot`.
+For an official Slot, an explicit `overrides` value takes precedence over `snapshot`. Custom Slots use `snapshot`. Older Slots may retain `NRNativeDlaa` and shared motion parameters alongside `NRPresentGuides`. These values stay with the Slot for export and do not change game settings on selection.
 
 **开发版本。** 全链路预设按预览一次性应用 NR 总开关、SR 或 VSR、补帧、SDR 转 HDR 和输入来源。六个 NR 槽独立保存模型、画质和执行位置。第 1 层使用 `NRHookPoint`（`0` 超分后、`1` 超分前、`2` 呈现）。第 2–4 层分别使用 `NRPass2Stage`、`NRPass3Stage`、`NRPass4Stage`（`0` 跟随上一层、`1` 超分前、`2` 超分后、`3` 呈现）。改变执行位置不影响场景数据的选择。恢复画质或叠层默认值会保留全链路设置。完整备份沿用 schema 1，保存各项实际选择，启动时不会按预设名称重新应用推荐。
 
 | 完整备份中的兼容字段 | 含义 |
 | --- | --- |
-| `NRSceneMotionPolicy` | 整数。设为 `0` 自动选择运动来源。开启估算时，设为 `1` 只使用估算运动，保留可用的游戏深度。 |
-| `NRSceneTAA` | 布尔值，默认关闭。实验性替换游戏 TAA 需要开启「统一 DLSS 超分」，且只作用于已验证的游戏渲染阶段。请关闭「DLAA（估算运动）」。旧备份和 NR 槽缺少此项时保留当前选择。 |
-| `NRPresentGuides` | 仅用于旧文件往返保存。整数 `0`、`1`、`2` 均按原值保留，不选择运动来源、不改变深度、不停用 NR，也不会转换成 `NRSceneMotionPolicy`。 |
+| `NRSceneFeed` | 布尔值，默认 `true`。允许搜索、重建和在符合条件时替换游戏内 TAA。关闭后仍可使用 SDK 直接提供的数据和自动估算。 |
+| `NRUnifiedDLSSSR` | 布尔值，默认 `false`。同一开关管理受支持的游戏、模组、TAA 和呈现路径。RTX VSR 与 NR 分别控制。 |
+| `NRDLSSSRMode` | 目标画质。 `0` 游戏默认，`1` 性能，`2` 平衡，`3` 质量，`4` 超级性能，`5` 超级质量，`6` 原生抗锯齿 / DLAA，`7` 超级质量+。 |
+| `NRDLSSSRQuality` | 只选择要编辑比例的档位。`0` 未选择，`1–7` 顺序同上。 |
+| `NRDLSSSRUnifiedRatio` | 开启时用 `NRDLSSSRGlobalRatio`，关闭时用目标档位的 `NRDLSSSRRatio…`。目标为 `0` 时按游戏档位选取。比例 `0` 表示取消覆盖，`3333–10000` 对应宽高各 33.33%–100%。两套比例都会保留。 |
+| `NRFrameGenerationInput` | 补帧入口请求。缺键时自动选择，导出时仍省略。`5` 显式选择自动。`0` Nexus FG，`1` DLSS-G，`2` FSR FG，`3` FSR 3.0 FG，`4` XeSS-FG。选择入口不会开启补帧。 |
+| `NRPresentGuides` | 整数 `0`、`1`、`2` 仅按原值往返保存，不影响画面处理。 |
 
-**恢复自动取源**将 `NRSceneMotionPolicy` 设为 `0` 并开启光流估算，保留游戏补帧输入协议、已选算法及待确认的手动选择。光流估算开关（`NRTemporalGuideEstimation`）只在本机保存，完整备份也不携带它。关闭后仍保留运动来源偏好，暂不生效。应用全链路预设或重置 NR 画质都会保留 `NRPresentGuides` 原状。
+**恢复自动取源**开启场景输入，保留补帧入口、算法和待确认的手动选择。运动估算器及其 AMD、NVIDIA 参数按游戏保存，完整备份会携带这些设置。新建 NR 方案或重置画质时保留当前设置。
+
+**旧版 DLAA 迁移。** 游戏配置只有同时设置 `NRNativeDlaa=1` 和 `NRTemporalGuideEstimation=1` 时，才迁移为 `NRUnifiedDLSSSR=true`、`NRDLSSSRMode=6`。已有显式 `NRSceneFeed` 或 `NRDLSSSRMode` 就不会重复迁移，包括关闭和零值。勾选兼容设置导入旧完整备份时，按文件中的值判断。若文件省略估算开关，则沿用本机旧值。画质文件和槽位不会通过这条规则开启超分。新完整备份不再导出这两个旧开关、`NRSceneTAA` 或 `NRSceneMotionPolicy`。这些退役设置不再限制取源。
 
 **在游戏内导入与导出。** 缺键时保留目标原值，显式零值按原值保存。新建 NR 方案和常规画质导出均不携带场景设置。
 
@@ -233,7 +245,7 @@ manifest 严格包含 `format="nr-nexus-profiles"`、`schema_version=1`、无符
 
 Resource strategies use the adjacent `slots.json.resource-strategy.json`. The new key stays out of the main file's `last_applied`, `snapshot` and `overrides`, so v0.6.0 can still read and write the actual `slots.json`. Newer versions restore explicit 0 or 1–3 only when the extension matches the main file. A missing, damaged or stale extension leaves existing profiles usable with strategy 0. Back up both files to preserve the new setting. Shared presets continue to carry the quality field directly.
 
-所有配置对象均须通过槽位白名单及类型、范围验证，包含未启用层的保存值。新槽仅管理 `QUALITY` 和 `MULTIPASS`。旧槽保留已有的 `NRPresentGuides`，官方槽中显式 `overrides` 优先于 `snapshot`。自定义槽使用 `snapshot` 中的旧值。该字段只供往返保存，不参与槽位画质应用。发现非法字段时拒绝读写或应用，保留原文件。这里比共享预设中可保留的未知 `settings` 更严格。沿用 256 KiB、深度 8、每个配置对象最多 512 项、严格 UTF-8、重复键及字符串限制。未知 manifest／Slot 键和未来 schema 会被拒绝，未来 `template_version` 无法应用。
+所有配置对象均须通过槽位白名单及类型、范围验证，包含未启用层的保存值。新槽仅管理 `QUALITY` 和 `MULTIPASS`。旧槽保留已有的 `NRPresentGuides`、`NRNativeDlaa` 和共享运动估算参数，官方槽中显式 `overrides` 优先于 `snapshot`。自定义槽使用 `snapshot` 中的旧值。这些旧字段只供往返保存，不参与槽位画质应用。发现非法字段时拒绝读写或应用，保留原文件。这里比共享预设中可保留的未知 `settings` 更严格。沿用 256 KiB、深度 8、每个配置对象最多 512 项、严格 UTF-8、重复键及字符串限制。未知 manifest／Slot 键和未来 schema 会被拒绝，未来 `template_version` 无法应用。
 
 官方值从实际注册的 Setting fallback 构建模板，再合并本 Slot 显式 overrides。自定义槽直接使用 snapshot。当前官方模板版本为 4。Lite 为 Render／B／75%，Balanced 为 Present／B／67%，Max 为 Present A／B 两层／100%，第 1 层使用电影感，第 2 层使用默认风格，两层角色遮罩及角色／皮肤 0.80／0.50。官方模板升级会保留显式 overrides，自定义槽沿用已有选择。画质和性能仍需按具体游戏与设置比较。
 
