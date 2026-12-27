@@ -1072,6 +1072,10 @@ Windows 入口在替换安装文件前只读核对 `LocalAppData` 与已存在�
 `tools/run-tests.ps1 -Suite lastgasp -DevControlMode Off|On`（两种模式分别执行）。
 发生异常时按本轮 PID 核对 `RenoDX-DLSS5-crash.log` 的 `[crash]` 和 `[stack]`。普通构建最多记录 16 帧，DEV 最多记录 48 帧。DEV 在达到帧数上限或行长不足时追加 `(truncated)`。同时核对退出时刻和模块注销顺序，栈顶模块只标识出错位置。
 
+《女鬼桥》DX11／DX12 和 Stray 使用现有受保护入口，无需额外参数。runner 确认游戏退出后，从对应游戏的本机 `Saved/Crashes` 目录限量检查本轮新建的 UE4 上下文。进程、可执行文件、目录、时间和报告标识均匹配时，`result.json` 的 `crashes` 包含 `ue_crash_context`，`ue_crash` 仅列归属、异常类别及可识别的栈顶模块和相对偏移。沿用崩溃失败和重试规则，保留原采集错误。此检查不复制 XML、转储或用户信息。没有匹配项时仍需结合其他证据。已离线复核《女鬼桥》DX12 的崩溃回执，另外两个目标仅有合成覆盖。
+
+The protected runner checks new local UE4 contexts after exit for The Bridge Curse DX11/DX12 and Stray. No extra argument is needed. A matching process, executable, directory, report ID and time window trigger the existing crash failure and retry rules. Only ownership, crash category and an optional recognized top module and relative offset appear in `result.json` under `ue_crash`. This check copies no XML or dumps. Offline replay covered The Bridge Curse DX12. The other two targets have synthetic coverage only.
+
 ## 不启动游戏的回归
 
 在仓库根运行，`$pythonPath` 为已核验的解释器绝对路径：

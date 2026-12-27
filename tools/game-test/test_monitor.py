@@ -573,6 +573,34 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(final["result"], "failed")
         self.assertEqual(final["crashes"], ["Witcher3_mock_crash"])
 
+    def test_owned_ue_crash_uses_existing_failure_and_recovery_receipts(self):
+        self.cfg.update(game='bridge-curse-dx12')
+        self.assertEqual(self.real_crash_reports(self.cfg), {})
+        crash = dict(owned=True, kind='access_violation_read', module='dxgi', offset='0x1ab')
+
+        def exited_worker(*args, **kwargs):
+            self.runner.dump(self.out / 'owned-process.json', self.owner)
+            return self.launch_worker(*args, **kwargs)
+
+        self.popen.side_effect = exited_worker
+        with mock.patch.object(self.runner.crash_evidence, 'owned_ue_crash', return_value=crash) as check:
+            final = self.run_and_read()
+        self.assertEqual(check.call_args.args[1], self.owner)
+        self.assertEqual(final['result'], 'failed')
+        self.assertEqual(final['safe_exit'], 'failed_crash_report_created')
+        self.assertEqual(final['ue_crash'], crash)
+        self.assertEqual(final['crashes'], ['ue_crash_context'])
+        self.assertFalse(self.runner.should_retry(final, 'menu'))
+        self.assertEqual(final['guard'], 'verified_original_hashes_and_released')
+
+    def test_ue_probe_error_preserves_guard_and_does_not_publish_error_text(self):
+        self.cfg.update(game='stray')
+        with mock.patch.object(self.runner.crash_evidence, 'owned_ue_crash', side_effect=OSError('private-path')):
+            final = self.run_and_read()
+        self.assertEqual(final['diagnostic_error'], 'ue_crash_check_failed')
+        self.assertNotIn('private-path', json.dumps(final))
+        self.assertEqual(final['guard'], 'verified_original_hashes_and_released')
+
     def test_cyberpunk_exit_report_overrides_normal_exit_only_for_new_owned_pid(self):
         self.runner.crash_reports = self.real_crash_reports
         self.runner.collect_crashes = self.real_collect_crashes

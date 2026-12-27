@@ -554,6 +554,8 @@ def query_processes(filter_expression):
     return data
 
 def crash_reports(cfg):
+    if cfg.get('game') in crash_evidence.UE_TARGETS:
+        return {}  # UE contexts are attributed once after exit. Never copy a REDengine queue for these games.
     root = Path(os.environ['LOCALAPPDATA']) / 'REDEngine/ReportQueue'
     pattern = 'Cyberpunk2077-*' if cfg.get('game') == 'cyberpunk2077' else 'Witcher3_*'
     return {p.name: p for p in root.glob(pattern) if p.is_dir()}
@@ -2105,7 +2107,9 @@ def run_attempt(cfg, out):
     mod_restored = True
     hang_capture_reason = None
     crashes_before = crash_reports(cfg)
-    final = dict(result='failed', started=stamp())
+    ue_exit = None
+    attempt_started = stamp()
+    final = dict(result='failed', started=attempt_started)
 
     def verify_restore_exit():
         if child is not None and (not game_exited or not capture_process_stopped or child.poll() is None):
@@ -2336,6 +2340,8 @@ def run_attempt(cfg, out):
                             final['direct_exit_receipt_error'] = repr(error)
                             problem = problem or 'direct_exit_receipt_failed'
                     game_exited = confirm_game_exit(cfg, out, owned, startup_deadline)
+                    if game_exited and cfg.get('game') in crash_evidence.UE_TARGETS:
+                        ue_exit = stamp()
 
                     if recovery_method:
                         problem = problem or 'worker_left_owned_process'
@@ -2382,6 +2388,16 @@ def run_attempt(cfg, out):
         except Exception as error:
             problem = problem or 'diagnostic_collection_failed'
             final['diagnostic_error'] = str(error)
+        if ue_exit is not None:
+            try:
+                crash = crash_evidence.owned_ue_crash(cfg, owned, attempt_started, ue_exit)
+                if crash:
+                    final.update(crashes=['ue_crash_context'], ue_crash=crash, safe_exit='failed_crash_report_created')
+                    problem = problem or 'crash_report_created'
+            except Exception:
+                # A diagnostic failure cannot abort the guard receipt or disclose a report path.
+                final.setdefault('diagnostic_error', 'ue_crash_check_failed')
+                problem = problem or 'diagnostic_collection_failed'
         originals_restored = guard_ok and mod_restored
         final.update(guard='verified_original_hashes_and_released' if originals_restored else 'failed',
                      finished=stamp())

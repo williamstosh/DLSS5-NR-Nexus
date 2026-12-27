@@ -38,6 +38,65 @@ class CrashEvidenceTests(unittest.TestCase):
         self.cfg = {'executable': str(self.install / 'game.exe')}
         self.started = datetime.now(timezone.utc).isoformat()
 
+    def ue_fixture(self, game='bridge-curse-dx12'):
+        app, project, stem = crash_evidence.UE_TARGETS[game]
+        exe = self.install / project / 'Binaries/Win64' / (stem + '.exe')
+        cfg = dict(game=game, app_id=app, install=str(self.install), executable=str(exe))
+        now = datetime.now(timezone.utc).timestamp()
+        owner = dict(pid=42, created=int((now - 2) * 10**7) + 116444736000000000,
+                     path=str(exe), termination_authorized=True)
+        folder = self.root / project / 'Saved/Crashes' / ('UE4CC-Windows-' + 'F' * 32 + '_0000')
+        folder.mkdir(parents=True)
+        path = folder / 'CrashContext.runtime-xml'
+        from xml.etree import ElementTree as ET
+        root = ET.Element('FGenericCrashContext')
+        props = ET.SubElement(root, 'RuntimeProperties')
+        for key, value in dict(ProcessId='42', BaseDir=str(exe.parent), RootDir=str(self.install), GameName='UE4-' + project,
+                               CrashGUID=folder.name, ExecutableName=stem, CrashType='Crash', IsEnsure='false',
+                               SecondsSinceStart='1', ErrorMessage='EXCEPTION_ACCESS_VIOLATION reading address private',
+                               PCallStack='dxgi 0x1122334455667788 + 1ab\nsecret 0x1234 + 9').items():
+            ET.SubElement(props, key).text = value
+        path.write_bytes(ET.tostring(root, encoding='UTF-8'))
+        start, end = (datetime.fromtimestamp(t, timezone.utc).isoformat() for t in (now-3, now+30))
+
+        def detect():
+            with mock.patch.dict(os.environ, LOCALAPPDATA=str(self.root)):
+                return crash_evidence.owned_ue_crash(cfg, owner, start, end)
+        return detect, path, owner
+
+    def test_ue_context_is_bound_and_discloses_only_an_allowlisted_frame(self):
+        for game in ('bridge-curse-dx12', 'stray'):
+            detect, path, owner = self.ue_fixture(game)
+            self.assertEqual(detect(), dict(owned=True, kind='access_violation_read', module='dxgi', offset='0x1ab'))
+            path.write_bytes(path.read_bytes().replace(b'dxgi ', b'private '))
+            self.assertEqual(detect(), dict(owned=True, kind='access_violation_read'))
+            for changed in (dict(path='other.exe'), dict(pid=43), dict(termination_authorized=False)):
+                with mock.patch.dict(owner, changed):
+                    self.assertIsNone(detect())
+            with mock.patch.dict(owner, created=owner['created'] + 10**8), \
+                    mock.patch.object(crash_evidence, '_ue_context', side_effect=AssertionError('stale context opened')):
+                self.assertIsNone(detect())
+
+    def test_ue_context_rejects_malformed_unrelated_and_redirected_evidence(self):
+        detect, path, _ = self.ue_fixture('bridge-curse-dx11')
+        xml = path.read_bytes()
+        for bad in (xml[:-3], b'x' * (crash_evidence.UE_XML_LIMIT + 1),
+                    xml.replace(b'<FGenericCrashContext>', b'<!DOCTYPE FGenericCrashContext><FGenericCrashContext>'),
+                    xml.replace(b'TBC-Win64-Shipping', b'other'), xml.replace(b'UE4CC-Windows-', b'other-'),
+                    xml.replace(b'<ProcessId>', b'<ProcessId>1</ProcessId><ProcessId>'),
+                    xml.replace(b'<IsEnsure>false', b'<IsEnsure>true'),
+                    xml.replace(b'<SecondsSinceStart>1', b'<SecondsSinceStart>1000')):
+            path.write_bytes(bad)
+            self.assertIsNone(detect())
+        path.write_bytes(xml)
+        lstat = Path.lstat
+        for redirected in (path, path.parent, path.parents[2]):
+            with mock.patch.object(Path, 'lstat', lambda p: mock.Mock(st_file_attributes=0x400)
+                                   if p == redirected else lstat(p)):
+                self.assertIsNone(detect())
+        with mock.patch.object(crash_evidence, 'SCAN_LIMIT', 0):
+            self.assertIsNone(detect())
+
     def test_pre_window_has_complete_ini_and_unavailable_modules(self):
         data = b'[GENERAL]\r\nKey=123\r\n'
         (self.install / 'ReShade.ini').write_bytes(data)
