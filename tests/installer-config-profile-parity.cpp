@@ -23,4 +23,3 @@ int main(int argc, char** argv) {
       || !state.slots[2].populated || state.last_applied["NRAdaptiveResourceStrategy"] != 0) return 3;
   std::cout << "Production profile reader accepted Manager's Max slot, independent HDR, resource strategy and ownership.\n";
 }
-

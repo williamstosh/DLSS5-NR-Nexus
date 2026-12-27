@@ -24,4 +24,3 @@ try {
     Complete-TestOutput $OutputDirectory -Outcome Passed
     Write-Host "Evidence: $OutputDirectory"
 }finally{$env:TEMP=$old[0];$env:TMP=$old[1];$env:TMPDIR=$old[2]}
-
