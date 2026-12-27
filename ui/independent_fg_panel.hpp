@@ -204,7 +204,8 @@ struct Settings {
   // request itself warrants a restart, even when both resolve identically.
   void ObserveInput(fg::input::Request startup, fg::input::Request displayed, bool locked) {
     input.creation_locked = locked;
-    input.adopted = static_cast<uint32_t>(startup);
+    // Disabling hooks forces the executable route to Nexus, without changing the startup request.
+    if (!input.adopted) input.adopted = static_cast<uint32_t>(startup);
     input.requested = static_cast<uint32_t>(displayed);
   }
 };

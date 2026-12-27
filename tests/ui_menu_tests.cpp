@@ -75,6 +75,7 @@ HANDLE WINAPI Set(UINT format, HANDLE memory) {
 }
 }  // namespace clipboard_fixture
 std::string fg_method_preview;
+std::map<ImGuiID, std::string> combo_previews;
 struct CarrierPanelFixture {
   uint32_t observed = 0;
   renodx::addons::dlss5::bridge::SourceTuningControl tuning;
@@ -83,6 +84,7 @@ struct CarrierPanelFixture {
 std::optional<CarrierPanelFixture> carrier_panel;
 namespace ImGui {
 inline bool ObservedBeginCombo(const char* id, const char* preview, ImGuiComboFlags flags = 0) {
+  if (preview) combo_previews[GetID(id)] = preview;
   if (std::string_view(id) == "##fg_method") fg_method_preview = preview;
   if (carrier_panel && preview != nullptr) carrier_panel->previews.insert_or_assign(id, preview);
   return BeginCombo(id, preview, flags);
@@ -1006,6 +1008,42 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                   && runtime::kSetDlssSrMode.Get() == 3.f && runtime::TemporalGuideEstimationEnabled()
                   && runtime::RequestedIndependentFgEnabled(),
               "Turning discovery off retains optical flow and both independent SR and FG requests");
+        {
+          namespace pipeline = renodx::addons::dlss5::pipeline_preset;
+          namespace fg_panel = renodx::addons::dlss5::ui::independent_fg_panel;
+          using Candidate = pipeline::routes::Algorithm;
+          runtime::FgMenuRequest empty;
+          const auto* previous_request = std::exchange(runtime::displayed_fg_request, &empty);
+          const auto previous_install = std::exchange(runtime::first_install_evidence, runtime::profile_ui::FirstInstallEvidence::PROVEN_EMPTY);
+          fg_panel::Runtime adapter;
+          adapter.route_api = fg_panel::Runtime::Api::DX12;
+          adapter.current_output = true;
+          adapter.nonnvidia = true;
+          const auto policy = runtime::ProjectFrameGenerationSwitch(nullptr, adapter, fg_panel::Engine::NVIDIA_DLSS_MFG, 0, 0);
+          pipeline::Evidence possible{.adapter = pipeline::Adapter::OTHER};
+          possible.xess = runtime::ReadFgRouteCapabilities(adapter, Candidate::XESS);
+          possible.vfg = runtime::ReadFgRouteCapabilities(adapter, Candidate::VFG);
+          const auto intel = runtime::FirstFgChoice(0, possible);
+          check(policy.disabled && policy.CanToggle(intel) && intel && intel->route.backend == 1
+                    && !runtime::FirstFgChoice(1, possible),
+                "A fresh DX12 player can enable XeFG without a usable Streamline writer, once");
+          adapter.nonnvidia = false;
+          adapter.nvidia = true;
+          adapter.scrgb = true;
+          possible.adapter = pipeline::Adapter::NVIDIA;
+          possible.xess = runtime::ReadFgRouteCapabilities(adapter, Candidate::XESS);
+          possible.vfg = runtime::ReadFgRouteCapabilities(adapter, Candidate::VFG);
+          const auto color = runtime::FirstFgChoice(0, possible);
+          check(policy.CanToggle(color) && color && color->route.backend == 2 && empty.raw.empty(),
+                "A fresh scRGB window can choose the compatible color backend without saving the preview");
+          empty.raw["NRIndependentFGBackend"] = "3";
+          check(!policy.CanToggle(runtime::FirstFgChoice(0, possible)), "An explicit MFG setting keeps its own admission rules");
+          empty.raw.clear();
+          possible.vulkan = true;
+          check(!policy.CanToggle(runtime::FirstFgChoice(0, possible)), "No writer remains unavailable when every route is unsupported");
+          runtime::first_install_evidence = previous_install;
+          runtime::displayed_fg_request = previous_request;
+        }
         const bool paired_session = std::getenv("NR_NEXUS_MONITOR_SESSION_ONLY") != nullptr;
         if (paired_session) {
           namespace pipeline = renodx::addons::dlss5::pipeline_preset;
@@ -2519,6 +2557,7 @@ int main() {
       overflow_origins.clear();
       snapshot_regions.clear();
       rendered_text.clear();
+      combo_previews.clear();
       fg_method_preview.clear();
       tooltip_text.clear();
       ImGui::GetStyle().FontSizeBase = font_size;

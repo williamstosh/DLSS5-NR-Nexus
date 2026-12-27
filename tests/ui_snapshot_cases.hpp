@@ -2374,13 +2374,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         const bool sl = runtime::streamline_hooks_enabled.exchange(false);
         const bool automatic = runtime::streamline_escalation_allowed.exchange(true);
         settle();
-        check(runtime::AllowsFgInput(input::Source::DLSS_G) && !shows(ui::Tr("DLSS-G")),
+        // Segmented uses buttons or a combo. Neither is an ImGui::Text call.
+        const auto shows_dlss_g = [&] {
+          const auto group = setting_value_id(fg_window, runtime::kSetFgInput);
+          const auto* label = ui::Tr("DLSS-G");
+          if (const auto combo = combo_previews.find(group); combo != combo_previews.end()) return combo->second == label;
+          return items.contains(ImHashStr(label, 0, group));
+        };
+        check(runtime::AllowsFgInput(input::Source::DLSS_G) && !shows_dlss_g(),
               "the AMD FSR engine does not expose a detected native input");
         choose_engine(fg_panel::Engine::INTEL_XEFG);
         runtime::streamline_escalation_allowed = false;
         settle();
         check(!runtime::AllowsFgInput(input::Source::DLSS_G) && runtime::AllowsFgInput(input::Source::NEXUS)
-                  && !shows(ui::Tr("DLSS-G")),
+                  && !shows_dlss_g(),
               "explicit NGX-only mode does not offer DLSS-G conversion when its options are detectable");
         runtime::streamline_escalation_allowed = true;
         settle();
@@ -2389,7 +2396,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(runtime::kSetFgInput.Get() == 1.f, "native input selection stores DLSS-G");
         runtime::streamline_escalation_allowed = false;
         settle();
-        check(!runtime::AllowsFgInput(input::Source::DLSS_G) && shows(ui::Tr("DLSS-G"))
+        check(!runtime::AllowsFgInput(input::Source::DLSS_G) && shows_dlss_g()
+                  && runtime::kSetFgInput.Displayed() == 1.f
                   && runtime::ReadPresentRestoreRaw("NRFrameGenerationInput") == "1",
               "A saved game protocol stays visible if its producer becomes unavailable");
         runtime::streamline_escalation_allowed = true;

@@ -29,6 +29,9 @@ void CheckRawCompatibility(Check check) {
     settings.ObserveInput(input::Request::AUTO, input::Request::NEXUS, true);
     check(settings.input.NeedsRestart(), "a manual override differs from an automatic choice of the same protocol");
     settings.ObserveInput(input::Request::NEXUS, input::Request::AUTO, true);
+    check(!settings.input.NeedsRestart(), "a disabled hook route cannot change the saved Auto request at startup");
+    settings.input.adopted.reset();
+    settings.ObserveInput(input::Request::NEXUS, input::Request::AUTO, true);
     check(settings.input.NeedsRestart(), "restoring automatic startup differs from a manual request");
     const Raw automatic{{input::kKey, "5"}};
     check(Decode(automatic).input == input::Request::AUTO, "input 5 round-trips as Auto");

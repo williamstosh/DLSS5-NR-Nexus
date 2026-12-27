@@ -39669,6 +39669,8 @@ struct FrameGenerationSwitch {
   bool vfg_controls, xefg_controls, dlss_controls, fsr_controls;
   bool vfg_mfg_available, vfg_mfg_requested, incompatible_vfg, vfg_for_window, disabled;
 
+  // Before the first selection the default backend may be unavailable on this output.
+  bool CanToggle(const std::optional<pipeline_preset::Choice>& first) const { return !disabled || first.has_value(); }
 };
 
 inline FrameGenerationSwitch ProjectFrameGenerationSwitch(const reshade::api::device* display_device,
@@ -39745,20 +39747,24 @@ inline pipeline_preset::Evidence ReadPipelineEvidence(reshade::api::effect_runti
       .vfg = ReadFgRouteCapabilities(actual, panel::Algorithm::VFG)};
 }
 
-inline void EnableFrameGeneration(const pipeline_preset::Evidence& evidence, uint32_t requested) {
+inline std::optional<pipeline_preset::Choice> FirstFgChoice(uint32_t requested, const pipeline_preset::Evidence& evidence) {
   const bool fresh = first_install_evidence == profile_ui::FirstInstallEvidence::PROVEN_EMPTY;
-  if (fresh && pipeline_preset::FirstEnable(fresh, displayed_fg_request ? displayed_fg_request->raw : ReadFgRouteRaw())) {
-    const auto choice = pipeline_preset::Recommend(evidence, pipeline_preset::Goal::BALANCED);
-    if (choice) {
-      requested = 1u;
-      auto changes = FgRouteSelectionChanges(choice->route, {});
-      changes[kSetIndependentFg.key] = std::to_string(requested);
-      // The route writer commits the selected model/backend together. Keep implicit Auto and any saved cap.
-      Setting::QueueInteractiveFgEdit(std::move(changes), {{&kSetIndependentFg, static_cast<float>(requested)}});
-      return;
-    }
+  if (requested || !fresh) return {};
+  const bool available = displayed_fg_request ? pipeline_preset::FirstEnable(fresh, displayed_fg_request->raw)
+                                               : pipeline_preset::FirstEnable(fresh, ReadFgRouteRaw());
+  if (!available) return {};
+  return pipeline_preset::Recommend(evidence, pipeline_preset::Goal::BALANCED);
+}
+
+inline void EnableFrameGeneration(const std::optional<pipeline_preset::Choice>& choice) {
+  if (choice) {
+    auto changes = FgRouteSelectionChanges(choice->route, {});
+    changes[kSetIndependentFg.key] = "1";
+    // The route writer commits the selected model/backend together. Keep implicit Auto and any saved cap.
+    Setting::QueueInteractiveFgEdit(std::move(changes), {{&kSetIndependentFg, 1.f}});
+    return;
   }
-  kSetIndependentFg.Commit(static_cast<float>(requested));
+  kSetIndependentFg.Commit(1.f);
 }
 
 inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
@@ -39775,11 +39781,12 @@ inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
   const FgMenuScope menu;
   const auto current = static_cast<uint32_t>(kSetIndependentFg.Displayed());
   const auto policy = ProjectFrameGenerationSwitch(device, window.actual, engine, AvailableDlssMfgModes(device), current);
-  if (policy.disabled) return;
+  const auto first = FirstFgChoice(current, ReadPipelineEvidence(runtime, window.actual));
+  if (!policy.CanToggle(first)) return;
   if (current != 0) {
     kSetIndependentFg.Commit(0.f);
   } else {
-    EnableFrameGeneration(ReadPipelineEvidence(runtime, window.actual), 1u);
+    EnableFrameGeneration(first);
   }
 }
 
@@ -39871,7 +39878,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const auto& [window_engine, vfg_controls, xefg_controls, dlss_controls, fsr_controls, vfg_mfg_available,
                vfg_mfg_requested, incompatible_vfg, vfg_for_window, fg_toggle_disabled] = policy;
   const auto evidence = ReadPipelineEvidence(runtime, actual);
-  ImGui::BeginDisabled(fg_toggle_disabled);
+  const auto first = FirstFgChoice(settings.enabled.requested, evidence);
+  ImGui::BeginDisabled(!policy.CanToggle(first));
   ToggleSetting(text, kSetIndependentFg, !game_input && external
       ? "Provide inputs to external FG" : "Enable frame generation",
       carrier && game_input ? "Bridge has no game FG input. Select Nexus FG to process the final image."
@@ -39880,7 +39888,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           : "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
       false, 1u,
       external ? std::nullopt : std::optional{fg_toggle_hotkey.load()},
-      [&] { EnableFrameGeneration(evidence, 1u); });
+      [&] { EnableFrameGeneration(first); });
   ImGui::EndDisabled();
   const auto available = fg::input::available.load(std::memory_order_acquire);
   if (!text.modern || ui::TreeNode("fg_input_protocol", ui::Tr("FG input (advanced)"),
