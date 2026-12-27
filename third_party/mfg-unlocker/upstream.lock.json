@@ -55,6 +55,10 @@
       "upstream_sha256": "860f581b4847b8333ad6a3040f2658d5116f7230783ba5736172e0f4a2122613",
       "sha256": "e7e088b5ecd599138d60cdb72704cf3ae8df67570da2a3b28e9396a7b0c77154"
     },
+    "source/native/scene_feed/frame_snapshot.h": {
+      "upstream_sha256": "da4d941809512a2f531bf98bd95a379b6171b1886b428065eaf71c99a5bdea3b",
+      "sha256": "da4d941809512a2f531bf98bd95a379b6171b1886b428065eaf71c99a5bdea3b"
+    },
     "source/native/scene_feed/fromsoft_policy.h": {
       "upstream_sha256": "8577d992c08e6437952b7648f36373ef929603d5bc79c415bf01880256a911a1",
       "sha256": "8577d992c08e6437952b7648f36373ef929603d5bc79c415bf01880256a911a1"

@@ -22,7 +22,7 @@ def digest(data):
 def subset(tree):
     """Keep tests byte-for-byte. Localize includes only inside native headers."""
     pending = ['LICENSE', 'tests/analyze_scenefeed_census.py',
-               NATIVE + 'scene_feed/shaders/compose.hlsl']
+               NATIVE + 'scene_feed/shaders/compose.hlsl', NATIVE + 'scene_feed/frame_snapshot.h']
     pending.extend(f'tests/scene_feed/{test}_tests.cpp' for test in TESTS)
     files = {}
     while pending:
