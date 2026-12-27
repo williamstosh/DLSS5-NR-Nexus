@@ -15,6 +15,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -32,6 +33,140 @@ namespace sr_runtime_dx12_cases {
 inline NVSDK_NGX_Result NVSDK_CONV RejectEvaluation(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*,
                                                    const NVSDK_NGX_Parameter*, PFN_NVSDK_NGX_ProgressCallback) {
   return NVSDK_NGX_Result_Fail;
+}
+
+// The caller's Core is still live, but the detours are gone. Invoke the
+// production policy exactly once around each SDK callback, with no feature,
+// game-owned map, or persistent setting involved.
+inline void ProbeNativeDefault(const NVSDK_NGX_Parameter* game, uint32_t width, uint32_t height) {
+  namespace sr = renodx::addons::dlss5::sr;
+  struct Restore {
+    bool enabled = sr::enabled.exchange(true);
+    bool unified = sr::unified_ratio.exchange(true);
+    uint32_t ratio = sr::global_ratio.exchange(0);
+    uint32_t requested = sr::requested_mode.exchange(0);
+    sr::GameMode profile = sr::profile_mode.load();
+    std::array<sr::QueryStatus, sr::GAME_MODE_COUNT> modes{};
+    sr::QueryStatus latest = sr::SizeQuerySnapshot(sr::Source::NATIVE, &modes);
+    ~Restore() {
+      sr::profile_mode = profile;
+      sr::requested_mode = requested;
+      sr::global_ratio = ratio;
+      sr::unified_ratio = unified;
+      sr::enabled = enabled;
+      auto& history = sr::resolution::queries[static_cast<unsigned>(sr::Source::NATIVE)];
+      const std::unique_lock lock(history.mutex);
+      history.latest = latest;
+      history.modes = modes;
+    }
+  } restore;
+  const auto sample = [&](sr::GameMode profile, bool performance) {
+    const auto log = [&]() -> std::ostream& {
+      return std::cout << "SR NGX default profile=" << (profile == sr::GameMode::BALANCED ? "Balanced" : "Quality")
+                       << " game=" << (performance ? "Performance" : "missing") << " output=" << width << 'x' << height;
+    };
+    NVSDK_NGX_Parameter* map = nullptr;
+    const auto allocated = NVSDK_NGX_D3D12_GetCapabilityParameters(&map);
+    if (NVSDK_NGX_FAILED(allocated) || !map || map == game) {
+      log() << " status=no_fresh_map result=" << static_cast<uint32_t>(allocated) << '\n';
+      return;
+    }
+    const auto release = [&](NVSDK_NGX_Parameter* owned) {
+      const auto result = NVSDK_NGX_D3D12_DestroyParameters(owned);
+      if (NVSDK_NGX_FAILED(result)) log() << " status=release_failed result=" << static_cast<uint32_t>(result) << '\n';
+    };
+    const std::unique_ptr<NVSDK_NGX_Parameter, decltype(release)> owner(map, release);
+    const auto callback = reinterpret_cast<PFN_NVSDK_NGX_DLSS_GetOptimalSettingsCallback>(
+        sr::native_resolution::Callback(map));
+    if (!callback) {
+      log() << " status=no_callback\n";
+      return;
+    }
+    // The high-level helper always writes PerfQualityValue. Check both public
+    // spellings before supplying the remaining normal helper inputs.
+    int named = -1, encoded = -1;
+    const auto a = map->Get(NVSDK_NGX_Parameter_PerfQualityValue, &named);
+    const auto b = map->Get(NVSDK_NGX_EParameter_PerfQualityValue, &encoded);
+    uint32_t initial_width = 0;
+    const auto blank = map->Get(NVSDK_NGX_Parameter_Width, &initial_width);
+    const auto missing = [blank](NVSDK_NGX_Result status) {
+      return status == NVSDK_NGX_Result_FAIL_MissingInput
+          || (status == blank && (status == NVSDK_NGX_Result_Fail || status == NVSDK_NGX_Result_FAIL_InvalidParameter
+                                  || status == NVSDK_NGX_Result_FAIL_UnsupportedParameter));
+    };
+    if (!performance && (!missing(a) || !missing(b))) {
+      log() << " status=" << (NVSDK_NGX_SUCCEED(a) || NVSDK_NGX_SUCCEED(b) ? "predefined" : "indeterminate")
+            << " named=" << named << " encoded=" << encoded << " get=" << static_cast<uint32_t>(a)
+            << ',' << static_cast<uint32_t>(b) << " blank=" << static_cast<uint32_t>(blank) << '\n';
+      return;
+    }
+    map->Set(NVSDK_NGX_Parameter_Width, width);
+    map->Set(NVSDK_NGX_Parameter_Height, height);
+    map->Set(NVSDK_NGX_Parameter_RTXValue, 0);
+    if (performance) map->Set(NVSDK_NGX_Parameter_PerfQualityValue, int(NVSDK_NGX_PerfQuality_Value_MaxPerf));
+    int input = -1;
+    const auto key = map->Get(NVSDK_NGX_Parameter_PerfQualityValue, &input);
+    const bool confirmed = performance
+        ? NVSDK_NGX_SUCCEED(key) && input == NVSDK_NGX_PerfQuality_Value_MaxPerf
+        : missing(key) && missing(map->Get(NVSDK_NGX_EParameter_PerfQualityValue, &encoded));
+    uint32_t w = 0, h = 0;
+    if (!confirmed || NVSDK_NGX_FAILED(map->Get(NVSDK_NGX_Parameter_Width, &w)) || w != width
+        || NVSDK_NGX_FAILED(map->Get(NVSDK_NGX_Parameter_Height, &h)) || h != height) {
+      log() << " status=input_unconfirmed\n";
+      return;
+    }
+    sr::profile_mode = profile;
+    const auto prior = sr::SizeQuerySnapshot(sr::Source::NATIVE).size_queries;
+    sr::RenderExtent original{}, returned{}, minimum{}, maximum{};
+    int sdk_mode = -1;
+    unsigned calls = 0;
+    const auto result = sr::native_resolution::GetOptimalSettings(map, [&](NVSDK_NGX_Parameter* parameters) {
+      ++calls;
+      parameters->Get(NVSDK_NGX_Parameter_PerfQualityValue, &sdk_mode);
+      const auto sdk = callback(parameters);
+      if (NVSDK_NGX_SUCCEED(sdk)) {
+        parameters->Get(NVSDK_NGX_Parameter_OutWidth, &original.width);
+        parameters->Get(NVSDK_NGX_Parameter_OutHeight, &original.height);
+        parameters->Get(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, &minimum.width);
+        parameters->Get(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, &minimum.height);
+        parameters->Get(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, &maximum.width);
+        parameters->Get(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, &maximum.height);
+      }
+      return sdk;
+    });
+    int after = -1;
+    const bool clean = performance ? NVSDK_NGX_SUCCEED(map->Get(NVSDK_NGX_Parameter_PerfQualityValue, &after))
+                                        && after == input
+        : map->Get(NVSDK_NGX_Parameter_PerfQualityValue, &after) == a
+          && map->Get(NVSDK_NGX_EParameter_PerfQualityValue, &after) == b;
+    if (NVSDK_NGX_FAILED(result)) {
+      log() << " status=sdk_rejected result=" << static_cast<uint32_t>(result)
+            << " calls=" << calls << " sdk_mode=" << sdk_mode << " map_clean=" << clean << '\n';
+      return;
+    }
+    map->Get(NVSDK_NGX_Parameter_OutWidth, &returned.width);
+    map->Get(NVSDK_NGX_Parameter_OutHeight, &returned.height);
+    int final_mode = -1;
+    if (NVSDK_NGX_FAILED(map->Get(NVSDK_NGX_Parameter_PerfQualityValue, &final_mode))) {
+      map->Get(NVSDK_NGX_EParameter_PerfQualityValue, &final_mode);
+    }
+    const auto receipt = sr::SizeQuerySnapshot(sr::Source::NATIVE);
+    const bool valid = original.width && original.height && returned.width && returned.height;
+    const bool recorded = valid && calls == 1 && receipt.size_queries == prior + 1
+        && receipt.original == original && receipt.returned == returned;
+    log() << " status=" << (!valid ? "incomplete" : returned == original ? "unchanged" : "changed")
+          << " result=" << static_cast<uint32_t>(result) << " original=" << original.width << 'x' << original.height
+          << " range=" << minimum.width << 'x' << minimum.height << '-' << maximum.width << 'x' << maximum.height
+          << " returned=" << returned.width << 'x' << returned.height << " final_mode=" << final_mode
+          << " calls=" << calls << " sdk_mode=" << sdk_mode << " map_clean=" << clean << " recorded=" << recorded
+          << " profile_used=" << (recorded && clean && receipt.native_default && receipt.size_profile == profile
+                                  && sdk_mode == static_cast<int>(profile) && returned == original)
+          << '\n';
+  };
+  for (const auto profile : {sr::GameMode::BALANCED, sr::GameMode::QUALITY}) {
+    sample(profile, false);
+    sample(profile, true);
+  }
 }
 
 inline const char* ImageSource(HMODULE image, const std::filesystem::path& directory) {
@@ -1058,6 +1193,7 @@ inline int Run(const char* project_id_path, const wchar_t* ffx_path = nullptr, c
     Check(native::Shutdown(false), "successful add-on teardown");
     Check(query(NVSDK_NGX_PerfQuality_Value_MaxPerf) == performance,
           "the same game capability map remains usable after detour removal");
+    ProbeNativeDefault(optimal, OUTPUT_WIDTH, OUTPUT_HEIGHT);
     Check(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_DestroyParameters(game_parameters.release())),
           "the application destroys its original capability map once");
     NVSDK_NGX_Parameter* capability = nullptr;
