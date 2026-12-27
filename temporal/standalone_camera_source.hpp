@@ -125,6 +125,21 @@ struct FrameProvenanceDiagnostics {
   uint32_t view_only_draws = 0, projection_only_draws = 0, view_projection_draws = 0;
 };
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+// One camera interval. Count the submitted recordings even after the first
+// invalidation, when CollectDraw can no longer use their geometry as proof.
+struct NativeListDiagnostics {
+  uint32_t known = 0, unmapped = 0, open = 0, wrong_device = 0, incomplete = 0;
+  uint32_t unordered = 0, draws = 0, ignored_dxgi = 0;
+  const char* first_failure = nullptr;
+
+  void Reject(uint32_t& hits, const char* reason) {
+    ++hits;
+    if (!first_failure) first_failure = reason;
+  }
+};
+#endif
+
 struct FrameDiagnostics {
   FrameId frame;
   CaptureStatus status = CaptureStatus::NO_FRAME;
@@ -134,6 +149,9 @@ struct FrameDiagnostics {
   uint32_t d11_unproven_secondary_executes = 0, replayed_list_budget_hits = 0;
   uint32_t summary_surfaces = 0, summary_candidates = 0, summary_budget_hits = 0, deferred_candidates = 0;
   FrameProvenanceDiagnostics provenance;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  NativeListDiagnostics native_lists;
+#endif
 };
 
 enum class BindingType { CONSTANT_BUFFER,
@@ -487,6 +505,9 @@ struct Queue {
   uint32_t d11_unproven_secondary_executes = 0, replayed_list_budget_hits = 0;
   uint32_t summary_budget_hits = 0;
   FrameDiagnostics diagnostics;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  NativeListDiagnostics native_lists;
+#endif
 
   void SetMatrixObservation(bool enabled) {
     if (observe_matrices == enabled) return;
@@ -572,6 +593,9 @@ class Observer {
     queue.d11_unproven_secondary_executes = 0;
     queue.replayed_list_budget_hits = 0;
     queue.summary_budget_hits = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    queue.native_lists = {};
+#endif
     auto& device = devices_[source.device];
     queue.start_updates = device.legal_updates;
     queue.start_invalidations = device.mapped_invalidations;
@@ -729,6 +753,9 @@ class Observer {
                          .replayed_list_budget_hits = queue.replayed_list_budget_hits,
                          .summary_surfaces = static_cast<uint32_t>(queue.surfaces.size()),
                          .summary_budget_hits = queue.summary_budget_hits};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    queue.diagnostics.native_lists = queue.native_lists;
+#endif
     const auto reject = [&queue](CaptureStatus status) -> std::optional<FrameView> {
       queue.diagnostics.status = status;
       queue.history.clear();
@@ -1498,7 +1525,12 @@ class Observer {
     const auto watched = queues_.find(source.queue);
     const bool foreign = watched == queues_.end() || watched->second.source != source;
     if (system_present && !foreign && graphics && lists.size() == 1 && lists.front() != nullptr
-        && !native_lists_.contains(reinterpret_cast<uintptr_t>(lists.front()))) return;
+        && !native_lists_.contains(reinterpret_cast<uintptr_t>(lists.front()))) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (watched->second.token) ++watched->second.native_lists.ignored_dxgi;
+#endif
+      return;
+    }
     ObserveNativeSubmission(source, graphics, lists, foreign);
   }
 
@@ -1511,6 +1543,12 @@ class Observer {
     const internal::ObservationLock lock(mutex_);
     const auto watched = queues_.find(source.queue);
     if (watched != queues_.end() && watched->second.source == source) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (watched->second.token) {
+        auto& audit = watched->second.native_lists;
+        audit.Reject(audit.unordered, "unordered");
+      }
+#endif
       InvalidateSubmission(source);
     } else {
       InvalidateForeignSubmission(source.device);
@@ -1655,6 +1693,16 @@ class Observer {
         }
       }
       if (!foreign) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        if (auto& queue = queues_.at(source.queue); queue.token) {
+          auto& audit = queue.native_lists;
+          if (known) ++audit.known;
+          else if (entry == lists_.end()) audit.Reject(audit.unmapped, "unmapped");
+          else if (entry->second.source.device != source.device) audit.Reject(audit.wrong_device, "wrong_device");
+          else if (!entry->second.closed) audit.Reject(audit.open, "open");
+          else audit.Reject(audit.incomplete, entry->second.operation_budget_exhausted ? "list_budget" : "incomplete");
+        }
+#endif
         if (known) {
           Replay(source, &entry->second, graphics);
         } else {
@@ -1777,8 +1825,12 @@ class Observer {
   }
   void CollectDraw(DeviceQueue source, internal::Draw draw) {
     const auto entry = queues_.find(source.queue);
-    if (entry == queues_.end() || entry->second.source != source || entry->second.token == 0 || entry->second.incomplete) return;
+    if (entry == queues_.end() || entry->second.source != source || entry->second.token == 0) return;
     auto& queue = entry->second;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++queue.native_lists.draws;
+#endif
+    if (queue.incomplete) return;
     const auto surface_budget_exhausted = [&queue] {
       if (queue.surfaces.size() + queue.indirect_surfaces.size() < internal::MAX_SURFACE_SUMMARIES) return false;
       ++queue.summary_budget_hits;

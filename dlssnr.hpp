@@ -2399,6 +2399,9 @@ struct StandaloneCameraQueueOrder {
   std::mutex submit_mutex;
   DWORD ordinary_present_thread = 0;
   bool host_flush_seen = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  uint32_t dxgi_calls = 0;
+#endif
 
   bool IsSystemDxgi(const void* caller) const {
     return dxgi.lpBaseOfDll != nullptr
@@ -27285,6 +27288,9 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
     const bool system_present = observe_camera && camera_order->TakeSystemPresent(_ReturnAddress(),
         count == 1 && ordered.forwarded_lists == 1 && ordered.forward_calls == 1 && ordered.unsafe_lists == 0
             && unordered_recorder_lists.empty() && command_lists ? command_lists[0] : nullptr);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (observe_camera && camera_order->IsSystemDxgi(_ReturnAddress())) ++camera_order->dxgi_calls;
+#endif
     if (observe_camera) GuardHook([&] {
       if (unordered_recorder_lists.empty() && ordered.forward_calls != 0 && ordered.unsafe_lists == 0) {
         for (UINT index = 0; index < count; ++index) {

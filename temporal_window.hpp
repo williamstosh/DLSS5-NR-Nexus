@@ -2159,6 +2159,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           stream.ordinary_depth_pause = 55;
         }
       }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      const bool host_flush = ordinary_queue && camera_turn && camera_order->host_flush_seen;
+      const uint32_t dxgi_calls = ordinary_queue && camera_turn ? camera_order->dxgi_calls : 0;
+#endif
       if (camera_turn && (!ordinary_queue || !stream.ordinary_depth_pause)) {
         bool observe_matrices = !ordinary_queue;
         const void* device11_identity = nullptr;
@@ -2180,6 +2184,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         if (api == reshade::api::device_api::d3d12) {
           camera_order->ordinary_present_thread = ordinary_queue && stream.standalone_camera_token ? GetCurrentThreadId() : 0;
           camera_order->host_flush_seen = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+          camera_order->dxgi_calls = 0;
+#endif
           auto* immediate = queue->get_immediate_command_list();
           camera_source::RegisterPrivateImmediateList(queue, immediate);
           const auto& watched = stream.standalone_camera_frames[sequence % stream.standalone_camera_frames.size()];
@@ -2206,6 +2213,11 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               audit.last_unarmed_epoch = stream.temporal_epoch;
               audit.surfaces = info.summary_surfaces;
               audit.matched = info.matching_views;
+              audit.native_lists = info.native_lists;
+              audit.list_budget = info.replayed_list_budget_hits;
+              audit.surface_budget = info.summary_budget_hits;
+              audit.host_flush = host_flush;
+              audit.dxgi_calls = dxgi_calls;
               audit.status = static_cast<uint8_t>(info.status);
               audit.selected = watched_generation != 0;
               audit.hooks = stream.standalone_depth_hooks;

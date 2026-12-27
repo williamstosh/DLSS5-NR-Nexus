@@ -405,7 +405,9 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
 #if defined(NR_NEXUS_DEV_CONTROL)
       const auto& audit = stream.present_work.depth;
       Check(audit.last_unarmed_sequence == seq && audit.last_unarmed_epoch == stream.temporal_epoch
-                && audit.status == static_cast<uint8_t>(camera::CaptureStatus::INCOMPLETE),
+                && audit.status == static_cast<uint8_t>(camera::CaptureStatus::INCOMPLETE)
+                && audit.native_lists.unmapped != 0 && audit.native_lists.first_failure
+                && std::string_view(audit.native_lists.first_failure) == "unmapped",
             "unarmed diagnostic records the rejected frame without reviving its depth");
 #endif
     }

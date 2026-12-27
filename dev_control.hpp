@@ -861,6 +861,13 @@ struct NativeSrSnapshot12 {
         depth["last_unarmed"] = {{"sequence", audit.last_unarmed_sequence}, {"epoch", audit.last_unarmed_epoch},
                                  {"status", audit.status}, {"surfaces", audit.surfaces}, {"matched", audit.matched},
                                  {"selected", audit.selected}, {"hooks", audit.hooks}};
+        const auto& lists = audit.native_lists;
+        depth["last_unarmed"]["submission"] = {
+            {"first_failure", lists.first_failure ? lists.first_failure : ""},
+            {"host_flush", audit.host_flush}, {"dxgi_calls", audit.dxgi_calls}, {"ignored_dxgi", lists.ignored_dxgi},
+            {"known", lists.known}, {"unmapped", lists.unmapped}, {"open", lists.open}, {"wrong_device", lists.wrong_device},
+            {"incomplete", lists.incomplete}, {"unordered", lists.unordered}, {"depth_draws", lists.draws},
+            {"list_budget", audit.list_budget}, {"surface_budget", audit.surface_budget}};
       }
       const auto& link = item.confirmed;
       const auto& observed = link.observation;
