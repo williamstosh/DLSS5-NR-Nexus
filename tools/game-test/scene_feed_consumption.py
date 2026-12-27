@@ -209,7 +209,7 @@ def extract(raw):
     if actions is not None:
         if (not isinstance(actions, list) or not actions or plan['mode'] != 'read'
                 or len(actions) != len(raw['profile_steps'])
-                or plan['options'].keys() - {'profile_slots', 'confirm_restore', 'sr_status', 'sampler_sha256'}):
+                or plan['options'].keys() - {'profile_slots', 'confirm_restore', 'sr_status', 'sampler_sha256', 'slot_images'}):
             raise ValueError('invalid Profile Slot plan')
     if (raw.get('complete') is not True or not positive(hz) or plan['mode'] not in ('read', 'dx11')
             or not samples or len(samples) != len(plan['samples']) * (len(actions) if actions else 1)):

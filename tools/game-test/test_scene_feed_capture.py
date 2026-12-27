@@ -31,7 +31,7 @@ class SceneFeedTests(unittest.TestCase):
         return capture.prepare(['--output-root', str(self.base), *args])
 
     def start(self, mode='dx11', samples=('static',), game='stray', enable_nr=False, measure=False, toggle=None,
-              sr_status=False, profile_slots=None, native_view=False):
+              sr_status=False, profile_slots=None, native_view=False, slot_images=False):
         extra = ['--shader', '0x3DE48FAE', '--frames', '2'] if mode == 'dx11' else []
         if measure:
             extra.append('--measure')
@@ -50,6 +50,8 @@ class SceneFeedTests(unittest.TestCase):
         if profile_slots:
             self.owner['path'] = str(self.base / 'game.exe')
             extra.extend(['--profile-slots', *profile_slots])
+            if slot_images:
+                extra.append('--slot-images')
             if any(a.startswith('restore:') for a in profile_slots):
                 extra.append('--confirm-restore')
         output = self.prepare('--mode', mode, '--samples', *samples, *extra)
@@ -730,10 +732,26 @@ class SceneFeedTests(unittest.TestCase):
         self.assertEqual([r['slot'] for r in self.requests if 'slot' in r], [1, 6, 1, 1, 2])
         self.assertFalse(any(r['op'] == 'set' for r in self.requests))
 
+    def test_review_saves_only_an_explicit_isolated_slot_sample(self):
+        self.start(mode='read', profile_slots=['status'], slot_images=True)
+        def snapshot(owner, image, *, activate):
+            self.assertEqual(owner['pid'], 42)
+            self.assertFalse(activate)
+            image.write_bytes(b'synthetic-image')
+            return dict(width=1280, height=720)
+        with patch.object(capture.desktop, 'capture', side_effect=snapshot) as review:
+            sample, = self.run_capture()['samples']
+        review.assert_called_once()
+        image = self.out / capture.runner.output_lifecycle.CAPTURE_REVIEW / '01-static-slot.png'
+        self.assertEqual(sample['slot_image']['sha256'], capture.runner.sha(image))
+        with self.assertRaises(ValueError):
+            capture.validate_plan('read', ['static'], dict(slot_images=True))
+
     def test_slot_accompanies_read_only_sr_without_inventing_output(self):
         self.start(mode='read', profile_slots=['switch:1'], sr_status=True)
         sample, = self.run_capture()['samples']
         config = sample['configuration']
+        self.assertNotIn('slot_image', sample)
         self.assertEqual((config['presents'], config['successful_source_frames']), (121, 61))
         self.assertFalse(config['independent_fg']['fresh'])
         self.assertIsNone(config['streamline'])

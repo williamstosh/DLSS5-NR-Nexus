@@ -49,7 +49,9 @@ def validate_plan(mode, samples, options):
                 raise ValueError('Replay requires frames and takes no other recorder options')
             integer(options['frames'], 'frames', 24, 48)
         elif {'profile_slots', 'confirm_restore'} <= keys:
-            extra = keys - {'profile_slots', 'confirm_restore'}
+            if 'slot_images' in options and options['slot_images'] is not True:
+                raise ValueError('Expected explicit Profile Slot image review')
+            extra = keys - {'profile_slots', 'confirm_restore', 'slot_images'}
             if 'enable_nr_after_entry' in options or (extra and extra != {'sr_status', 'sampler_sha256'}):
                 raise ValueError('Only the read-only SR sample can accompany Profile Slot actions')
             if extra and (options['sr_status'] is not True
@@ -85,6 +87,7 @@ def prepare(argv):
                         help='Collect bounded native output observations for protected Witcher 3 SR samples with NR off')
     parser.add_argument('--profile-slots', nargs='+', metavar='ACTION',
                         help='Observe status, switch:1..6 or restore:1..3 before each group of read samples')
+    parser.add_argument('--slot-images', action='store_true', help='Save one local client image after each isolated Slot sample')
     parser.add_argument('--confirm-restore', action='store_true', help='Confirm isolated official Slot restores')
     read_action.add_argument('--toggle', choices=tuple(TOGGLE_KEYS),
                              help='Change and restore Scene Feed (taa alias), unified SR, or DEV motion source')
@@ -105,10 +108,12 @@ def prepare(argv):
         if not args.sr_status or args.profile_slots or args.confirm_restore or args.enable_nr_after_entry:
             parser.error('--native-view requires --mode read --sr-status without setting changes')
         options['native_view'] = True
-    if args.profile_slots or args.confirm_restore:
+    if args.profile_slots or args.confirm_restore or args.slot_images:
         if not args.profile_slots or args.mode != 'read' or args.enable_nr_after_entry or args.toggle or args.measure:
             parser.error('Profile actions require --mode read --profile-slots and accept only optional --sr-status')
         options.update(profile_slots=args.profile_slots, confirm_restore=args.confirm_restore)
+        if args.slot_images:
+            options['slot_images'] = True
     if args.toggle:
         if args.mode != 'read':
             parser.error('--toggle requires --mode read')
@@ -624,6 +629,14 @@ def capture(run):
                     observe('after')
             check()
             if actions:
+                if options.get('slot_images'):
+                    image = review / (sample['name'] + '-slot.png')
+                    if image.exists() or image.is_symlink():
+                        raise RuntimeError('Profile Slot review image already exists')
+                    begin = clock()
+                    stats = desktop.capture(owner, image, activate=False)
+                    sample['slot_image'] = dict(begin_qpc=begin, end_qpc=clock(), sha256=runner.sha(image), **stats)
+                    check()
                 live = client.status(deadline=min(stop, time.monotonic() + client.timeout))
                 if not live['ok'] or live['state'].get('available') is False:
                     raise RuntimeError('Profile Slot configuration unavailable during observation')
