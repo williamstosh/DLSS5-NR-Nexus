@@ -280,6 +280,9 @@ class Tracker {
     }
     auto step = graph::Describe(pass->compute, pass->shader.generation, reads.data(), count,
                                 writes.data(), pass->output_count);
+    // DispatchIndirect exposes the bindings, not the dispatch extent. Follow
+    // its dependencies without treating the pass as a substitution point.
+    if (pass->compute && !pass->groups[2]) step.temporal = false;
     step.clipped |= clipped;
     step.preserves = preserves;
     scene.trace.Record(step);
@@ -665,9 +668,13 @@ inline bool OnClearColor(api::command_list* list, api::resource_view view, const
 inline bool OnClearUint(api::command_list* list, api::resource_view view, const uint32_t*, uint32_t, const api::rect*) noexcept {
   return Clear(list, view);
 }
-inline void Unobserved(ID3D11DeviceContext* context, [[maybe_unused]] api::indirect_command type,
-                       [[maybe_unused]] bool secondary) noexcept {
+inline void NoteCommand(ID3D11DeviceContext* context, api::indirect_command type, bool secondary) noexcept {
   if (!context) return;
+  using Type = api::indirect_command;
+  const bool unsupported = secondary || (type != Type::draw && type != Type::draw_indexed && type != Type::dispatch);
+#if !defined(NR_NEXUS_DEV_CONTROL)
+  if (!unsupported) return;
+#endif
   std::lock_guard lock(window.mutex);
   if (window.tracker && context == window.active.load(std::memory_order_relaxed)) {
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -679,16 +686,15 @@ inline void Unobserved(ID3D11DeviceContext* context, [[maybe_unused]] api::indir
       summary.before_probe = !summary.probes;
     }
 #endif
-    window.tracker->scene.trace.Invalidate("unobserved_commands");
-    window.dirty.store(Window::ALL, std::memory_order_relaxed);
+    if (unsupported) {
+      // ReShade's execute notification alone cannot replay all bindings.
+      window.tracker->scene.trace.Invalidate("unobserved_commands");
+      window.dirty.store(Window::ALL, std::memory_order_relaxed);
+    }
   }
 }
 inline void OnExecute(api::command_list* list, api::command_list*) noexcept {
-  Unobserved(Current(list), api::indirect_command::unknown, true);
-}
-inline bool OnIndirect(api::command_list* list, api::indirect_command type, api::resource, uint64_t, uint32_t, uint32_t) noexcept {
-  Unobserved(Current(list), type, false);
-  return false;
+  NoteCommand(Current(list), api::indirect_command::unknown, true);
 }
 
 }  // namespace renodx::addons::dlss5::scene_feed::dx11::discovery

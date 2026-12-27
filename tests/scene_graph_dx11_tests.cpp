@@ -186,7 +186,8 @@ void main(uint3 p : SV_DispatchThreadID) {
   const auto crc = renodx::utils::hash::ComputeCRC32(static_cast<const uint8_t*>(code->GetBufferPointer()), code->GetBufferSize());
   const float clear = 0;
   auto& graph = discovery::window;
-  const auto run_pass = [&](UINT n) {
+  using Command = discovery::api::indirect_command;
+  const auto run_pass = [&](UINT n, bool indirect = false) {
     context->ClearState();
     const auto target_queries = graph.target_queries;
     const auto viewport_queries = graph.viewport_queries;
@@ -207,7 +208,12 @@ void main(uint3 p : SV_DispatchThreadID) {
         context->RSSetViewports(1, &viewport);
         graph.dirty.fetch_or(discovery::Window::VIEWPORT);
       }
-      discovery::GeometryDraw(context.Get());
+      if (i < 2) {
+        Check(!discovery::Indirect(context.Get(), i ? Command::draw_indexed : Command::draw) && graph.draws == i + 1,
+              "indirect geometry was suppressed or not counted");
+      } else {
+        discovery::GeometryDraw(context.Get());
+      }
     }
     Check(graph.target_queries - target_queries == 2 && graph.viewport_queries - viewport_queries == 2,
           "redundant geometry state queries");
@@ -217,6 +223,17 @@ void main(uint3 p : SV_DispatchThreadID) {
                                          views[5].Get()};
     context->CSSetShaderResources(0, 5, inputs);
     context->CSSetUnorderedAccessViews(0, 1, outputs[n % 2].GetAddressOf(), nullptr);
+    if (indirect) {
+      const auto probes = graph.probes;
+      const auto calls = callbacks;
+      Check(!discovery::Indirect(context.Get(), Command::dispatch), "indirect dispatch suppressed");
+      const auto& trace = graph.tracker->scene.trace;
+      Check(!trace.Incomplete() && trace.Size() && trace.At(trace.Size() - 1).kind == Operation::Compute
+            && !trace.At(trace.Size() - 1).temporal && trace.At(trace.Size() - 1).reads == 5
+            && trace.At(trace.Size() - 1).writes == 1 && graph.probes == probes && callbacks == calls,
+            "unknown dispatch coverage lost bindings or reached TAA");
+      return;
+    }
     Check(!internal::Observe(context.Get(), true, {WIDTH / 8, HEIGHT / 8, 1}), "passive graph suppressed a dispatch");
     context->Dispatch(WIDTH / 8, HEIGHT / 8, 1);
   };
@@ -253,11 +270,15 @@ void main(uint3 p : SV_DispatchThreadID) {
     Check(callbacks == n && observed == (n >= 4), "a rejected direct shader suppressed graph acquisition");
     OnPresent(context.Get(), n, WIDTH, HEIGHT, true, 7, images[3 + n % 2].Get(), true);
   }
+  run_pass(6, true);
+  Check(!discovery::Indirect(context.Get(), Command::unknown) && graph.tracker->scene.trace.Incomplete(),
+        "unknown command accepted");
   OnPresent(context.Get(), 6, WIDTH, HEIGHT, true, 8, images[3].Get(), true);
   Check(graph.tracker && !graph.tracker->scene.Layout() && !graph.reader.reuse, "epoch retained previous layout");
   for (UINT n = 7; n <= 14; ++n) {
-    if (n == 8) discovery::Unobserved(context.Get(), discovery::api::indirect_command::unknown, true);
+    if (n == 8) discovery::NoteCommand(context.Get(), Command::unknown, true);
     if (n <= 8) run_pass(n);
+    if (n == 8) Check(graph.tracker->scene.trace.Incomplete(), "unobserved command list accepted");
     OnPresent(context.Get(), n, WIDTH, HEIGHT, true, 8, images[3 + n % 2].Get(), true);
   }
   Check(!internal::active_draws && !discovery::window.active && !discovery::window.tracker, "unbounded acquisition");
@@ -265,9 +286,12 @@ void main(uint3 p : SV_DispatchThreadID) {
   const auto status = GraphStatus();
   const auto& last = status.at("last_probe");
   Check(!status.at("active") && status.at("commands").at("secondary") == 1 && status.at("probes") > 1
+        && status.at("commands").at("draw") > 1 && status.at("commands").at("draw_indexed") > 1
+        && status.at("commands").at("dispatch") == 1 && status.at("commands").at("other") == 1
         && last.at("epoch") == 8 && last.at("sequence") == 8 && last.at("stage") == "cs" && last.at("shader") == crc
         && last.at("probes") == 1 && last.at("first_command") == "secondary" && last.at("before_probe")
-        && last.at("commands").at("secondary") == 1 && last.at("reason") == "unobserved_commands"
+        && last.at("commands").at("secondary") == 1 && last.at("commands").at("draw") == 1
+        && last.at("commands").at("dispatch") == 0 && last.at("reason") == "unobserved_commands"
         && last.at("incomplete") && !last.at("accepted") && !last.at("confirmed"),
         "lost the last failed probe or mixed its counters with another frame");
 #endif

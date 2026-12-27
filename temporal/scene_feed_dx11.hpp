@@ -74,6 +74,8 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
     window = state.current;
     index = ++state.index;
   }
+  const bool indirect = compute && !groups[2];
+  if (indirect && !window.tracing) return false;
 
   Shader identity{};
   UINT bytes = sizeof(identity);
@@ -171,6 +173,7 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
   }
   if (window.tracing) {
     discovery::Record(context, &pass, reader);
+    if (indirect) return false;
     if (pass.graph.accepted && window.observer) match = true;
   }
   if (!pass.graph.accepted && (pass.colors == 0 || (pass.depths == 0 && pass.motions == 0))) return false;
@@ -334,6 +337,29 @@ inline bool OnDispatch(reshade::api::command_list* list, uint32_t x, uint32_t y,
   }
   return false;
 }
+
+namespace discovery {
+
+// Adapted from MFG Unlocker v1.8.2 live_d3d11.cpp, HookDraw*Indirect
+// and HookDispatchIndirect. Copyright (c) 2026 Michael Robles (MIT).
+// Keep the argument buffer on the GPU. A zero group count means unknown.
+inline bool Indirect(ID3D11DeviceContext* context, api::indirect_command type) noexcept {
+  if (!context || context != window.active.load(std::memory_order_acquire)) return false;
+  NoteCommand(context, type, false);
+  using Type = api::indirect_command;
+  if (type == Type::draw || type == Type::draw_indexed) {
+    GeometryDraw(context);
+  } else if (type == Type::dispatch) {
+    internal::Observe(context, true, {});
+  }
+  return false;
+}
+
+inline bool OnIndirect(api::command_list* list, api::indirect_command type, api::resource, uint64_t, uint32_t, uint32_t) noexcept {
+  return Indirect(Current(list), type);
+}
+
+}  // namespace discovery
 
 #define NR_NEXUS_GRAPH_EVENTS(Event)                                      \
   Event(draw, OnDraw)                                                    \
