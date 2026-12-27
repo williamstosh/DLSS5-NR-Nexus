@@ -1737,6 +1737,7 @@ inline bool RunBridge(ID3D11DeviceContext* context,
   std::shared_ptr<look::ColorDelivery> render_look_delivery;
   bool touched = false;
   bool issued = false;
+  bool swapped = false;
   bool independent_present_pair = false;
   bool adaptive_bridge = false;
   bool ordinary_delivery_failed = false;
@@ -2132,9 +2133,6 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         }
       }
     };
-    // Before upscaling: the pipeline left NR's result in the game's Color
-    // (only on a true return; a decline leaves the game's image alone).
-    bool swapped = false;
     // The twin NR runs on, and the state the pipeline reads it in: NR writes
     // the Output twin after upscaling and reads the Color twin before it.
     ID3D11DeviceContext4* const ctx = bridge.context11;
@@ -3011,7 +3009,10 @@ inline bool RunBridge(ID3D11DeviceContext* context,
       // write; the game's own Color is never written.
       redirect->Point(parameters, NVSDK_NGX_Parameter_Color, set->color11);
       delivered = bridge::GetD3D11Resource(parameters, NVSDK_NGX_Parameter_Color) == set->color11;
-      if (!delivered) decline(NrDeclineReason::kBridgeDown, "the game's Color binding rejected the bridge twin");
+      if (!delivered) {
+        redirect->Restore();
+        decline(NrDeclineReason::kBridgeDown, "the game's Color binding rejected the bridge twin");
+      }
     }
     if (measure_cpu) {
       cpu.return_ns += SteadyNowNs() - cpu_start;
@@ -3048,7 +3049,11 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           && bridge_recording.model_reset_mask == 0,
       inline_restore_submission, inline_restore_submitted, delivered);
 #endif
-  if (!delivered && (ordinary_delivery_failed || independent_present_pair || adaptive_bridge || (!pre && present == nullptr))) {
+  // The private Before-SR edit can advance history even when the return wait
+  // or Color redirect fails. Mixed plans reset both sessions below.
+  const bool submitted_render = issued && swapped && !plan.mixed;
+  if (!delivered && (submitted_render || ordinary_delivery_failed || independent_present_pair || adaptive_bridge
+                     || (!pre && present == nullptr))) {
     const BridgeDeviceLock device_lock(context);
     RuntimeLock lock(runtime_mutex);
     if (auto state = features.find(handle); state != features.end()) {

@@ -5966,6 +5966,37 @@ int main(int argc, char** argv) {
                     && model.tone == 0.25f + 0.125f * pass, "per-pass steering keeps logical pass identity");
           Check(model.reset == 0, "steady temporal history is not reset every frame");
         }
+        if (warp && count == 1 && render_count == 1) {
+          // ParameterView forwards typed D3D11 reads but rejects the temporary Color write.
+          params::ParameterView read_only(&mixed_parameters, nullptr);
+          const auto original = Read11(game_color.Get(), 8);
+          const auto submitted = native::bridge_submitted_value.load();
+          const auto before = model_calls;
+          uint32_t sr_calls = 0;
+          ++native::present_generation;
+          const auto result = native::Ngx11Evaluate(0, "rejected Before-SR Color", context.Get(), mixed_handle, &read_only, [&] {
+            ++sr_calls;
+            auto* input = params::GetD3D11Resource(&read_only, NVSDK_NGX_Parameter_Color);
+            Check(input == game_color.Get(), "failed Before-SR handoff preserves the original SR input");
+            run_sr(input);
+            return NVSDK_NGX_Result_Success;
+          });
+          Check(NVSDK_NGX_SUCCEED(result) && sr_calls == 1 && read_only.IgnoredSets() == 2
+                    && model_calls == before + 1 && model_observations[before].reset == 0
+                    && native::bridge_submitted_value.load() > submitted
+                    && native::bridge.fence_done12->GetCompletedValue() >= native::bridge_submitted_value.load()
+                    && Read11(game_color.Get(), 8) == original,
+              "a rejected redirect runs unmodified SR after a completed private NR edit");
+          const auto model = model_observations[before].id;
+          for (const int reset : {1, 0}) {
+            const auto recovered = frame();
+            Check(NVSDK_NGX_SUCCEED(recovered.result) && recovered.redirected
+                      && model_calls == recovered.calls_before + 1
+                      && model_observations.back().id == model && model_observations.back().reset == reset,
+                "Before-SR resets rejected history once and resumes temporal accumulation");
+          }
+          std::printf("PASS Before-SR rejected Color keeps SR input, recovery Reset=1 then Reset=0 NR=MOCK\n");
+        }
         mixed_parameters.Set(NVSDK_NGX_Parameter_Reset, 1);
         const auto reset_frame = frame();
         mixed_parameters.Set(NVSDK_NGX_Parameter_Reset, 0);
