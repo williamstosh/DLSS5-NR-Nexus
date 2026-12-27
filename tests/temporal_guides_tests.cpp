@@ -381,6 +381,10 @@ int main() {
     feed::Refine(first.output, 1, 1, discovered);
     check(feed::Read(first.output).plan.reliable_pair, "an intact verified pair outranks two unrelated fragments");
     feed::Refine(first.output, 1, 1, complete);
+    feed::Refine(first.output, 1, 1, discovered);
+    check(feed::Read(first.output).plan.evidence.motion_source == Source::GAME
+              && feed::Read(first.output).plan.evidence.depth_source == Source::GAME,
+          "a verified game pair supersedes a discovered pair without mixing readers");
     feed::Record(first.output, 1, 1, feed::Consumer::NR, Source::GAME, Source::GAME);
     feed::Record(first.output, 2, 1, feed::Consumer::NR, Source::AMD, Source::PLANE);
     feed::Record(first.output, 1, 2, feed::Consumer::FG, Source::AMD, Source::PLANE);
@@ -418,6 +422,19 @@ int main() {
     }
     feed::Record(first.output, 1, 5, feed::Consumer::SR, Source::RECONSTRUCTED, Source::DISCOVERED);
     check(!feed::Read(first.output).consumers[1].count, "reused base slots reject old receipts");
+    feed::Record(first.output, 1, 13, feed::Consumer::NR, Source::GAME, Source::GAME);
+    check(feed::AvailabilityAt(feed::Read(first.output), 1263) == feed::Availability::UNKNOWN
+              && feed::AvailabilityAt(feed::Read(first.output), 1264 + feed::MAX_AGE_NS) == feed::Availability::VALID
+              && feed::AvailabilityAt(feed::Read(first.output), 1265 + feed::MAX_AGE_NS) == feed::Availability::LOST,
+          "recommendations track clock rollback and temporary loss without rewriting a plan");
+    sample.source.sequence = 14;
+    feed::Observe(sample, 1, feed::Resolve(sample, guided, complete), 1265 + feed::MAX_AGE_NS);
+    feed::Record(first.output, 1, 13, feed::Consumer::SR, Source::GAME, Source::GAME);
+    feed::Record(first.output, 1, 13, feed::Consumer::GAME_TAA, Source::NONE, Source::NONE);
+    read = feed::Read(first.output);
+    check(!read.Recent(feed::Consumer::NR, read.observed_ns) && !read.Recent(feed::Consumer::SR, read.observed_ns)
+              && !read.Recent(feed::Consumer::GAME_TAA, read.observed_ns),
+          "a newly observed base does not refresh deliveries recorded before or during a pause");
     feed::Forget(first.output);
     check(!feed::HasReliableNativePair(first.output, 1265), "retiring a window retires all suggestions");
     renodx::addons::dlss5::temporal_backend::FrameDx12 frame{};

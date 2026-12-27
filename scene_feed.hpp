@@ -11,6 +11,7 @@
 #include <mutex>
 #include <shared_mutex>
 
+#include "scene_availability.hpp"
 #include "temporal_backend_api.hpp"
 #include "temporal_guides.hpp"
 
@@ -22,18 +23,6 @@ using output_framerate::OutputIdentity;
 
 enum class Source : uint8_t { NONE, GAME, DISCOVERED, RECONSTRUCTED, AMD, NVOF, PLANE, NEUTRAL };
 enum class Consumer : uint8_t { NR, SR, FG, GUIDES, GAME_TAA };
-enum class Availability : uint8_t { UNKNOWN, INSUFFICIENT, ABSENT, PARTIAL, VALID, LOST };
-
-constexpr const char* Name(Availability availability) {
-  switch (availability) {
-    case Availability::INSUFFICIENT: return "insufficient";
-    case Availability::ABSENT: return "absent";
-    case Availability::PARTIAL: return "partial";
-    case Availability::VALID: return "valid";
-    case Availability::LOST: return "lost";
-    default: return "unknown";
-  }
-}
 
 constexpr const char* Name(Source source) {
   switch (source) {
@@ -177,6 +166,13 @@ struct Receipt {
   Source motion = Source::NONE, depth = Source::NONE;
 };
 
+inline constexpr int64_t MAX_AGE_NS = 250'000'000;
+
+struct ObservedBase {
+  uint64_t sequence = 0;
+  int64_t observed_ns = 0;
+};
+
 // Metadata only. The API owner retains every resource, fence and lifetime.
 // Nothing in this history authorizes a resource read or an FG route change.
 struct Snapshot {
@@ -185,14 +181,21 @@ struct Snapshot {
   int64_t observed_ns = 0;
   Plan plan;
   std::array<Receipt, 5> consumers{};
-  std::array<uint64_t, temporal_backend::RING_SIZE> bases{};
+  std::array<ObservedBase, temporal_backend::RING_SIZE> bases{};
+
+  // Advancing after a long pause must not refresh a previous reader's age.
+  bool Recent(Consumer reader, int64_t now_ns) const {
+    const auto sequence = consumers[static_cast<size_t>(reader)].sequence;
+    const auto& base = bases[sequence % bases.size()];
+    return sequence && sequence == base.sequence && now_ns >= base.observed_ns && now_ns - base.observed_ns <= MAX_AGE_NS;
+  }
 
   // The conditional GPU writer can complete after this output has advanced.
   // Only its own history can confirm delivery or fallback on that frame.
   bool LatestGameTaa() const {
     const auto sequence = consumers[static_cast<size_t>(Consumer::GAME_TAA)].sequence;
     return sequence && sequence > consumers[static_cast<size_t>(Consumer::SR)].sequence
-        && sequence <= frame.source.sequence && frame.source.sequence - sequence <= 1;
+        && sequence <= frame.source.sequence && Recent(Consumer::GAME_TAA, observed_ns);
   }
 };
 
@@ -229,7 +232,7 @@ inline void Observe(const Frame& frame, uint64_t epoch, const Plan& plan, int64_
   if (had_pair && !plan.reliable_pair && plan.availability != Availability::ABSENT) {
     slot.plan.availability = Availability::LOST;
   }
-  slot.bases[frame.source.sequence % slot.bases.size()] = frame.source.sequence;
+  slot.bases[frame.source.sequence % slot.bases.size()] = {frame.source.sequence, now_ns};
 }
 
 // Actual resource ordering is sometimes known only at the SR/NR/FG read
@@ -241,11 +244,14 @@ inline void Refine(const OutputIdentity& output, uint64_t epoch, uint64_t sequen
     if (slot.frame.output != output || slot.epoch != epoch || slot.frame.source.sequence != sequence
         || slot.frame.content != temporal_guides::Content::APPLICATION) continue;
     const auto& prior = slot.plan.evidence;
-    if (slot.plan.reliable_pair) return;
     if (auto verified = Resolve(slot.frame, slot.plan.demand, current); verified.reliable_pair) {
-      slot.plan = verified;
+      // Upgrade a verified pair as a unit, never by splicing unrelated views.
+      if (!slot.plan.reliable_pair || (current.motion_source == Source::GAME && current.depth_source == Source::GAME)) {
+        slot.plan = verified;
+      }
       return;
     }
+    if (slot.plan.reliable_pair) return;
     const auto rank = [](Source source) {
       return source == Source::GAME ? 3 : source == Source::DISCOVERED ? 2 : source == Source::RECONSTRUCTED ? 1 : 0;
     };
@@ -274,7 +280,7 @@ inline void Record(const OutputIdentity& output, uint64_t epoch, uint64_t sequen
   const std::unique_lock lock(diagnostics.mutex);
   for (auto& slot : diagnostics.outputs) {
     if (slot.frame.output != output || slot.epoch != epoch
-        || slot.bases[sequence % slot.bases.size()] != sequence) continue;
+        || slot.bases[sequence % slot.bases.size()].sequence != sequence) continue;
     auto& receipt = slot.consumers[static_cast<size_t>(consumer)];
     if (receipt.sequence > sequence && slot.frame.source.sequence != sequence) return;
     receipt = {.sequence = sequence, .count = receipt.count + (receipt.sequence != sequence),
@@ -291,9 +297,14 @@ inline Snapshot Read(const OutputIdentity& output) {
   return {};
 }
 
+inline Availability AvailabilityAt(const Snapshot& slot, int64_t now_ns) {
+  if (!slot.frame.output || slot.observed_ns <= 0 || now_ns < slot.observed_ns) return Availability::UNKNOWN;
+  if (now_ns - slot.observed_ns <= MAX_AGE_NS) return slot.plan.availability;
+  return slot.plan.reliable_pair || slot.plan.availability == Availability::LOST ? Availability::LOST : Availability::UNKNOWN;
+}
+
 inline bool HasReliableNativePair(const OutputIdentity& output, int64_t now_ns) {
-  const auto slot = Read(output);
-  return slot.plan.reliable_pair && now_ns >= slot.observed_ns && now_ns - slot.observed_ns <= 250'000'000;
+  return AvailabilityAt(Read(output), now_ns) == Availability::VALID;
 }
 
 inline void Forget(const OutputIdentity& output) {
