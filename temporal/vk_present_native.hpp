@@ -312,7 +312,7 @@ inline PresentNativeRecording* TrackSrWrite(const PresentSrTarget& target, resha
 inline uint32_t RecordNativePresentGuides(
     VkCommandBuffer commands, const NVSDK_NGX_Parameter* parameters,
     const FeatureState& feature, uint32_t create_flags, const NrGroupReceipt* prefix = nullptr,
-    uint64_t mixed_configuration = 0, bool sr_success = true) {
+    uint64_t mixed_configuration = 0, bool sr_success = true, bool lite_fallback = false) {
   using namespace reshade::api;
   const bool fg = VulkanFgGuidesRequested();
   const bool mixed_observation = mixed_configuration != 0
@@ -330,7 +330,7 @@ inline uint32_t RecordNativePresentGuides(
   const bool observe_sr = PresentSrRequested();
   const scene_feed::Demand demand{
       .nr = enabled.load(std::memory_order_relaxed) && temporal_vulkan_present_ready.load(std::memory_order_relaxed)
-          && (hook_point.load(std::memory_order_relaxed) == kHookPresent || mixed_prefix),
+          && (hook_point.load(std::memory_order_relaxed) == kHookPresent || mixed_prefix || lite_fallback),
       .fg = fg, .allow_estimation = TemporalGuideEstimationEnabled(),
       .prefer_estimated_motion = PreferEstimatedMotion()};
   if (!demand.Any() && !mixed_observation && !observe_sr) return 0;

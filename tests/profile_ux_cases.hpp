@@ -35,8 +35,8 @@
   io.DisplaySize = ImVec2(panel_width, panel_height);
   font_size = 18.f;
   frame(); frame();
-  check(find("##nr_enable").rect.Min.y < find("open_presets").rect.Min.y,
-        "NR main switch precedes the entire profile area");
+  check(find("open_presets").rect.Max.y <= find("##nr_enable").rect.Min.y,
+        "the shared pipeline selector precedes the separate NR switch");
   const auto profile_hover = [&](const char* label, const char* recipe) {
     const auto id = find(label).id;
     for (int i = 0; i < 40; ++i) {
@@ -51,10 +51,11 @@
       return text.find("Saved settings do not confirm NR execution.") != std::string::npos;
     }), "ordinary Slot tooltip leaves runtime evidence to the status area");
   };
-  profile_hover("NR Lite", "Official template: 1 Render pass, model B, scale 0.75, Default style.");
-  profile_hover("NR Balanced", "Official template: 1 Present pass, model B, scale 0.67, Default style.");
-  profile_hover("NR Max", "Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50.");
+  profile_hover("Lite", "Official template: one NR pass with model B and Default style. Before SR at 75% when available, otherwise Present at 50%.");
+  profile_hover("Balanced", "Official template: 1 Present pass, model B, scale 0.67, Default style.");
+  profile_hover("Max", "Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50.");
   const auto before_empty = profile::Snapshot();
+  const auto saved_choices = profile::CaptureCurrentSlot();
   click(custom_button(3));
   capture("ux-create-custom-slot");
   check(!profile::state.slots[3].populated && profile::Snapshot() == before_empty,
@@ -65,18 +66,30 @@
   click(find("create_slot_current"));
   settle_profile_ux();
   check(profile::state.slots[3].populated && profile::active == 3
-            && profile::state.slots[3].snapshot == before_empty && profile::Snapshot() == before_empty,
+            && profile::state.slots[3].snapshot == saved_choices && profile::Snapshot() == before_empty,
         "empty slot can capture current settings directly without entering management");
   profile::state.slots[3].name = "A deliberately long custom profile ## identity remains separate ### 123";
   profile::Changed(true);
   settle_profile_ux();
   const auto official_copy = profile::data::Template(0, profile::defaults_snapshot);
+  // An official recipe omits inactive ratios and unconfirmed route choices.
+  // Check both the stored patch and every live field after applying it.
+  auto after_copy = profile::Snapshot();
+  after_copy.update(official_copy);
   click(custom_button(4));
   click(find("Copy from official profile"));
-  click(find("NR Lite"));
+  // The quick selector behind the submenu also has an item named Lite.
+  frame();
+  const auto copy_lite = std::ranges::find_if(items, [](const auto& entry) {
+    const auto& item = entry.second;
+    return item.label == "Lite" && item.window && (item.window->Flags & ImGuiWindowFlags_ChildMenu);
+  });
+  check(copy_lite != items.end() && !copy_lite->second.disabled, "the Lite recipe is available in the copy submenu");
+  click(Item(copy_lite->second));
   settle_profile_ux();
-  check(profile::active == 4 && profile::state.slots[4].populated
-            && profile::state.slots[4].snapshot == official_copy && profile::Snapshot() == official_copy,
+  check(profile::state.slots[4].populated && profile::state.slots[4].snapshot == official_copy,
+        "copying Lite writes the original sparse recipe to the chosen custom slot");
+  check(profile::active == 4 && profile::Snapshot() == after_copy,
         "empty slot can copy and apply an official profile directly");
   // The import preview must describe the target slot, not the running game.
   const auto previous_preview = manager::preview;
@@ -125,7 +138,7 @@
     const auto* window = find("open_presets").window;
     const ImGuiID scope = ImHashStr("##official_profiles", 0,
         ImHashStr("nr_profiles", 0, ImHashStr("presets", 0, window->ID)));
-    const auto item = items.at(ImHashStr(ui::Tr("NR Lite"), 0, scope));
+    const auto item = items.at(ImHashStr(ui::Tr("Lite"), 0, scope));
     io.AddMousePosEvent(item.rect.GetCenter().x, item.rect.GetCenter().y);
     frame();
     io.AddMouseButtonEvent(1, true); frame();
@@ -152,10 +165,11 @@
   click(find("close_slot_operation"));
   frame();
   frame();
+  auto after_custom = profile::Snapshot();
+  after_custom.update(profile::state.slots[3].snapshot);
   click(custom_button(3));
   settle_profile_ux();
-  check(profile::active == 3 &&
-            profile::Snapshot() == profile::state.slots[3].snapshot,
+  check(profile::active == 3 && profile::Snapshot() == after_custom,
         "populated custom left-click directly applies its settings");
   right_click_slot(3);
   click(find("Copy from official profile"));
@@ -225,8 +239,8 @@
     panel_width = width;
     io.DisplaySize = ImVec2(panel_width, panel_height);
     frame(); frame(); frame();
-    check(find("##nr_enable").rect.Min.y < find("open_presets").rect.Min.y,
-          "responsive layout keeps NR switch first");
+    check(find("open_presets").rect.Max.y <= find("##nr_enable").rect.Min.y,
+          "responsive layout keeps pipeline selection above the NR switch");
     const auto manage_header = find("open_presets");
     check(manage_header.rect.GetWidth() > 0.f
               && std::none_of(items.begin(), items.end(), [](const auto& entry) {
@@ -384,8 +398,8 @@
     io.DisplaySize = ImVec2(1800.f, 1100.f);
     runtime::ui_language_choice = 1;
     placement_frame(); placement_frame();
-    check(find("NR Lite").disabled, "unavailable profile remains disabled");
-    const auto lite_id = find("NR Lite").id;
+    check(find("Lite").disabled, "unavailable profile remains disabled");
+    const auto lite_id = find("Lite").id;
     for (int i = 0; i < 40; ++i) {
       const auto center = items.at(lite_id).rect.GetCenter();
       io.AddMousePosEvent(center.x, center.y);

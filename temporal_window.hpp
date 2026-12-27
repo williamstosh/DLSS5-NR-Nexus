@@ -77,7 +77,9 @@ inline InitialMfgPreferences ReadInitialMfgPreferences() noexcept {
     const auto& intent = fg_route_state.intent;
     preferences = {.implicit_xess = (!intent.pending_algorithm && intent.ImplicitXeSS()),
         .fixed = fg_route_state.raw.contains(ui::independent_fg_panel::kDlssMfgMultiplierKey),
-        .dynamic = fg_route_state.raw.contains("NRDLSSMFGDynamic"),
+        // Auto with no explicit rate also applies to an initially admitted Intel fallback.
+        .dynamic = fg_route_state.raw.contains("NRDLSSMFGDynamic")
+            || (intent.input == fg::input::Request::AUTO && fg_route_config::MfgRate(fg_route_state.raw).implicit_auto),
         .pending_algorithm = intent.pending_algorithm, .route = intent.route, .revision = intent.revision};
     last = intent.revision;
   }
@@ -1075,6 +1077,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.RetireDx12GuideFrontend();
       stream.standalone_sr_activity.clear();
       stream.present_sr_activity = {};
+      stream.pending_native12 = {};
+      stream.last_native12 = {};
+      stream.lite = {};
+      stream.lite_recordings.clear();
       ForgetStandaloneCameraSource(stream.standalone_camera_source);
       stream.standalone_camera_source = {};
       stream.standalone_camera_token = 0;
@@ -1127,6 +1133,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     const int64_t previous_application = stream.application_time_ns;
     stream.standalone_source_begin_ns = previous_application;
     stream.application_time_ns = now;
+    if (api == reshade::api::device_api::d3d12 && stream.pending_native12.value.observation.returned_ns) {
+      ConfirmNativeOutput12(stream, reinterpret_cast<ID3D12Resource*>(color.handle));
+    }
     if (previous_application != 0 && now > previous_application) {
       stream.application_interval_ms = static_cast<float>(now - previous_application) / 1'000'000.f;
     }
@@ -1395,7 +1404,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
     }
     stream.temporal_game_reset = false;
     stream.standalone_camera.reset();
-    const bool nr_present = NeedsPresentNrGroup();
+    const bool lite_present = BeginLiteTurn(stream, swapchain);
+    const bool nr_present = LiteAutomatic() ? lite_present : NeedsPresentNrGroup();
     const bool ordinary_sr = !video_output && PresentSrRequested();
     const bool same_size = ordinary_sr && sr::AllowPresentDlaa();
     const bool dlaa_consumer = same_size && TemporalGuideEstimationEnabled();
@@ -2779,7 +2789,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   ApplyOrderedDx11Reset(stream, captured, frame);
   // DLAA itself requires flow. Preserve a supplied motion field only for a
   // second reader, while retaining the real depth in both guide products.
-  const bool other_motion = fg_guides || NeedsPresentNrGroup();
+  const bool other_motion = fg_guides || (LiteAutomatic() ? stream.lite.attempt != 0 : NeedsPresentNrGroup());
   if (!ReadStandaloneFieldsDx11(&stream, &frame, captured, StandaloneSceneFieldsDx11(stream), other_motion,
           !other_motion || PreferEstimatedMotion(), [&] {
             result = submit_bridge();

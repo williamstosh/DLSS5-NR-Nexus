@@ -838,6 +838,13 @@ struct PresentStream {
   bool nr_scene_view = false;
   PresentSrChoice present_sr = PresentSrChoice::OFF;
   uint64_t present_sr_attempt = 0;
+  stage_plan::LiteTurn lite;
+  struct RenderRecording {
+    std::shared_ptr<submission::RecordingStatus> recording;
+    stage_plan::LiteExecution execution;
+    bool closed = false;
+  };
+  std::vector<RenderRecording> lite_recordings;
   bool UsesPresentDlaa(fg::xefg::OrdinaryPresentAttempt attempt) const noexcept {
     return attempt && present_sr == PresentSrChoice::DLAA && present_sr_attempt == attempt.serial;
   }
@@ -939,6 +946,10 @@ struct PresentStream {
   // This observation can only veto a second temporal pass. It confers no
   // guide access and survives an independent FG frontend being retired.
   StandaloneSrActivity present_sr_activity;
+  PendingNativeOutput12 pending_native12;
+  NativeOutput12 last_native12;
+  PendingNativeOutput12 deferred_view12;
+  uintptr_t deferred_buffer12 = 0;
   int64_t standalone_source_begin_ns = 0;
   output_framerate::SourceIdentity dx11_ordered_sr_primary;
   std::optional<temporal_backend::standalone_camera_source::Snapshot> standalone_camera;
@@ -1414,7 +1425,7 @@ inline fg::xefg::OrdinaryPresentAttempt BeginOrdinaryPresentAttempt(
   const bool dlaa_dx11 = api == reshade::api::device_api::d3d11
       && EffectiveNativeDlaaEnabled();
   if (!d3d12 && !dlaa_dx11 && (api != reshade::api::device_api::d3d11
-      || !enabled.load(std::memory_order_relaxed) || !PresentHookServes())) return {};
+      || !enabled.load(std::memory_order_relaxed) || (!PresentHookServes() && !LitePresentCandidate()))) return {};
   const auto backbuffer = swapchain->get_current_back_buffer();
   const auto native_backbuffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
       reinterpret_cast<IUnknown*>(backbuffer.handle)));
@@ -1484,6 +1495,11 @@ inline fg::xefg::OrdinaryPresentAttempt BeginOrdinaryPresentAttempt(
   return attempt;
 }
 
+inline stage_plan::Plan PresentExecutionPlan() {
+  const auto plan = RequestedStagePlan();
+  return LiteAutomatic() ? stage_plan::LitePresent(plan) : plan;
+}
+
 // Called after the final NR write was submitted to this application's buffer.
 inline MonitorDelivery MakeOrdinaryMonitorColor(const OrdinaryPresentOwnerState& owner,
                                                const PresentNrColorWrite& written, uint64_t reset_epoch) {
@@ -1491,7 +1507,7 @@ inline MonitorDelivery MakeOrdinaryMonitorColor(const OrdinaryPresentOwnerState&
   if (!owner.attempt || !output || output.view != 0 || !owner.pre_effects_full_color || written.pass_count == 0) return {};
   const auto configuration = owner.monitor_configuration;
   if (configuration != configuration_generation.load()) return {};
-  const auto group = RequestedStagePlan().At(stage_plan::Stage::PRESENT);
+  const auto group = PresentExecutionPlan().At(stage_plan::Stage::PRESENT);
   if (written.pass_begin != group.begin || written.pass_count != group.count) return {};
   return {.output = output, .configuration = configuration, .reset_epoch = reset_epoch,
       .frame = {.kind = present_frame_policy::SourceKind::APPLICATION, .source = output.swapchain,
@@ -1562,6 +1578,80 @@ inline fg::xefg::OrdinaryPresentAttempt CurrentOrdinaryPresentAttempt(const void
   const auto found = std::find_if(ordinary_present_event_attempts.rbegin(), ordinary_present_event_attempts.rend(),
       [&](const auto& attempt) { return attempt.owner == reinterpret_cast<uintptr_t>(swapchain); });
   return found != ordinary_present_event_attempts.rend() ? *found : fg::xefg::OrdinaryPresentAttempt{};
+}
+
+// runtime_mutex. The game's SR destination can be an intermediate. In
+// that case veto same-device fallbacks without assigning a display owner.
+inline void ReserveLiteRender(const void* device, uintptr_t output, ID3D12GraphicsCommandList* list) {
+  const auto identity = reinterpret_cast<uintptr_t>(device);
+  const auto owner = output_framerate::FindPresentOwner(identity, output);
+  const auto recording = list ? submission::ObserveRecording(list) : nullptr;
+  for (auto& [_, stream] : present_streams) {
+    if (!stream.application_output || (identity && stream.application_output.device != identity)) continue;
+    if (owner && output_framerate::FindPresentColorOwnerForRoute(stream.application_output) != owner) continue;
+    stream.lite.ReserveRender();
+    if (!recording) continue;
+    std::erase_if(stream.lite_recordings, [](const auto& item) { return item.recording->closed.load(); });
+    if (std::ranges::none_of(stream.lite_recordings, [&](const auto& observed) {
+          return observed.recording == recording;
+        })) stream.lite_recordings.push_back({recording});
+  }
+}
+
+// Replays of a D3D12 producer also own the next base. A worker may record
+// it ahead of Present, so neither a frame counter nor a timeout retires it.
+inline bool LiteRenderPending(PresentStream& stream) {
+  if (stream.lite_recordings.empty()) return false;
+  bool pending = false;
+  {
+    const std::lock_guard lock(submission::tracker_mutex);
+    for (auto& observed : stream.lite_recordings) {
+      const auto& recording = *observed.recording;
+      observed.closed = recording.closed.load();
+      pending |= observed.execution.Pending(recording.last_execute, observed.closed);
+    }
+  }
+  std::erase_if(stream.lite_recordings, [](const auto& observed) { return observed.closed; });
+  return pending;
+}
+
+inline bool BeginLiteTurn(PresentStream& stream, const void* swapchain) {
+  if (!LitePresentCandidate()) {
+    if (stream.lite.generation || stream.lite.render) {
+      stream.lite = {};
+      stream.lite_recordings.clear();
+    }
+    return false;
+  }
+  const auto attempt = CurrentOrdinaryPresentAttempt(swapchain);
+  const auto event = ordinary_present_attempts.find(swapchain);
+  const auto configuration = configuration_generation.load(std::memory_order_relaxed);
+  const bool exact = stream.application_output.view == 0 && attempt && event != ordinary_present_attempts.end() && event->second.attempt == attempt
+      && event->second.output == stream.application_output && event->second.monitor_configuration == configuration
+      && event->second.pre_effects_full_color && !event->second.producer_conflict;
+  stream.lite.Advance(stream.application_output.generation, configuration, exact ? attempt.serial : 0,
+                      LiteRenderPending(stream));
+  return stream.lite.attempt != 0;
+}
+
+inline bool AllowsLitePresent(fg::xefg::OrdinaryPresentAttempt attempt, bool take = false) {
+  if (!attempt || !LitePresentCandidate()) return false;
+  const auto* key = reinterpret_cast<const void*>(attempt.owner);
+  const auto stream = present_streams.find(key);
+  const auto event = ordinary_present_attempts.find(key);
+  if (stream == present_streams.end() || event == ordinary_present_attempts.end()
+      || event->second.attempt != attempt || event->second.producer_conflict
+      || event->second.output != stream->second.application_output || !output_framerate::IsCurrentOutput(event->second.output)) return false;
+  const auto generation = event->second.output.generation;
+  const auto configuration = configuration_generation.load(std::memory_order_relaxed);
+  auto& turn = stream->second.lite;
+  if (!turn.Allows(generation, configuration, attempt.serial)) return false;
+  if (!take) return true;
+  return turn.Take(generation, configuration, attempt.serial) && !LiteRenderPending(stream->second);
+}
+
+inline bool TakeLitePresent(fg::xefg::OrdinaryPresentAttempt attempt) {
+  return AllowsLitePresent(attempt, true);
 }
 
 inline bool AcceptOrdinaryMonitorColor(PresentStream& stream, const MonitorDelivery& receipt,
@@ -1988,7 +2078,7 @@ inline bool WarmPresentModelOnBinding(const NrFeatureSlot& slot) {
 
 inline bool WarmPresentColorConfigured() {
   return hook_point.load() == kHookPresent
-      && RequestedStagePlan().At(stage_plan::Stage::PRESENT).count == 2
+      && PresentExecutionPlan().At(stage_plan::Stage::PRESENT).count == 2
       && !nr_adaptive_enabled.load() && !control_mask_enabled.load() && !edit_reuse_enabled.load();
 }
 
@@ -2050,7 +2140,7 @@ inline bool EnsureOrdinaryPresentRing(ID3D12Resource* backbuffer, IUnknown* game
 
 inline bool WarmPresentSlotContractMatches(const NrFeatureSlot& slot, uint32_t pass,
     const FeatureState& guide, const PresentTarget& target, uint32_t width, uint32_t height) {
-  const auto group = RequestedStagePlan().At(stage_plan::Stage::PRESENT);
+  const auto group = PresentExecutionPlan().At(stage_plan::Stage::PRESENT);
   const auto flags = NrCreateFlags(guide.create_flags, target.hdr_mode != 0);
   const uint32_t logical_pass = group.begin + pass;
   const auto override_preset = (logical_pass == 0 ? 0u : pass_preset[logical_pass - 1].load());
@@ -2664,6 +2754,291 @@ inline void ObserveStandaloneSrActivity(StandaloneSrObservation observation, con
   if (observation.returned_ns > retired_before) stream.standalone_sr_activity.push_back({observation, d3d11});
 }
 
+// A device-only observation vetoes a duplicate edit but never establishes
+// attribution. Queue at most one candidate per stream and application window.
+inline void QueueNativeOutput12(const PendingNativeOutput12& ticket) {
+  const auto& event = ticket.value.observation;
+  if (!event.returned_ns || event.configuration != configuration_generation.load(std::memory_order_relaxed)) return;
+  if (ticket.viewport && !ticket.multiple && !event.owner && ticket.source.handle && ticket.source.generation
+      && (event.rr_generation || (ticket.value.status.active && ticket.value.status.token == event.sr_token))
+      && event.returned_ns > last_game_call12.value.observation.returned_ns) {
+    last_game_call12 = ticket;
+  }
+  const auto bound = ticket.viewport ? output_framerate::NativeViewportOutput(*ticket.viewport)
+                                     : output_framerate::OutputIdentity{};
+  [[maybe_unused]] bool queued = false;
+  for (auto& [_, stream] : present_streams) {
+    if (stream.application_output.device != ticket.source.device || event.returned_ns <= stream.application_time_ns
+        || stream.present_sr_activity.observation.returned_ns != event.returned_ns) continue;
+    const auto owner = output_framerate::FindPresentColorOwnerForRoute(stream.application_output);
+    if (!owner || (event.owner && event.owner != owner) || (!event.owner && bound && bound != owner)) continue;
+    auto& pending = stream.pending_native12;
+    const bool multiple = pending.value.observation.returned_ns > stream.application_time_ns;
+    pending = ticket;
+    pending.multiple |= multiple;
+    pending.binding = output_framerate::NativeBindingGeneration(owner);
+    pending.value.observation.owner = owner;
+    queued = true;
+  }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (queued) ++native_sr_trace12.link_queued;
+  else ++native_sr_trace12.link_unmatched;
+#endif
+}
+
+inline void RecordNativeOutput12(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters,
+                                 const StandaloneSrObservation& observed, output_framerate::OutputIdentity owner,
+                                 uintptr_t device, uintptr_t resource) {
+  if (!device || !resource || sr::SourceScope::current || (!observed.sr_token && !observed.rr_generation)) return;
+  const auto it = create_contracts.find(handle);
+  if (it == create_contracts.end() || !it->second.source_type_confirmed || !it->second.source_generation) return;
+  const auto& contract = it->second;
+  const bool rr = observed.rr_generation != 0;
+  const auto& context = streamline_output_context;
+  if (rr ? (contract.source_feature != kFeatureDlssd || contract.source_generation != observed.rr_generation)
+         : (contract.source_feature != kFeatureDlss || contract.sr_binding.source != sr::Source::NATIVE
+            || contract.sr_binding.api != sr::Api::DX12 || contract.sr_binding.token != observed.sr_token)) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  ++native_sr_trace12.link_candidates;
+#endif
+  PendingNativeOutput12 direct;
+  auto* ticket = &direct;
+  if (context.sr_feature != sl::kFeatureCommon) {
+    if (context.sr_feature != (rr ? sl::kFeatureDLSS_RR : sl::kFeatureDLSS) || !context.output_ticket
+        || !context.source || context.source_ambiguous || !context.viewport || !context.source->resource_generation
+        || context.source->resource != resource || context.source->handle != reinterpret_cast<uintptr_t>(handle)
+        || context.source->device != device || context.source->generation != contract.source_generation) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++native_sr_trace12.link_no_scope;
+#endif
+      return;
+    }
+    ticket = context.output_ticket;
+    if (ticket->value.observation.returned_ns) {
+      ticket->multiple = true;
+      return;
+    }
+    ticket->source = *context.source;
+    ticket->viewport = context.viewport;
+    ticket->frame = context.frame;
+  } else {
+    if (!owner) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++native_sr_trace12.link_no_output;
+#endif
+      return;
+    }
+    ticket->source = {.handle = reinterpret_cast<uintptr_t>(handle), .generation = contract.source_generation,
+                      .device = device, .resource = resource};
+  }
+  auto& result = ticket->value;
+  if (!rr) {
+    // The driver supplies process-level information only. Keep it apart
+    // from the per-feature request and the runtime's own preset receipt.
+    result.driver = sr::DriverSnapshot();
+    result.status = sr::Snapshot();
+    if (!result.status.active || result.status.token != observed.sr_token
+        || result.status.evaluated_ns != observed.returned_ns) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++native_sr_trace12.link_status_changed;
+#endif
+      return;
+    }
+  }
+  result.observation = observed;
+  if (!owner && !rr) result.observation.Describe(handle, parameters);
+  result.observation.owner = owner;
+  if (owner) result.proof = NativeOutputProof12::OUTPUT;
+  if (ticket == &direct) QueueNativeOutput12(direct);
+}
+
+// Streamline can finish before or after the ReShade callback. Only the
+// particular physical BB and viewport/frame of that SDK call are eligible.
+inline bool PairNativeView12(PresentStream& stream, PendingNativeOutput12& ticket, uintptr_t buffer,
+                             const output_framerate::NativeView& view, int64_t now) {
+  auto& value = ticket.value;
+  const auto& event = value.observation;
+  using Proof = output_framerate::ViewProof;
+  if (view.proof == Proof::NONE || !ticket.viewport || ticket.multiple || !ticket.binding
+      || view.owner != event.owner || view.buffer != buffer || ticket.binding != view.binding
+      || view.viewport != *ticket.viewport || view.frame != ticket.frame || view.observed_ns < event.returned_ns
+      || view.observed_ns > now || now - event.returned_ns > scene_feed::MAX_AGE_NS
+      || !value.sequence || value.sequence < stream.last_native12.sequence
+      || stream.present_sr_activity.observation.returned_ns != event.returned_ns
+      || event.configuration != configuration_generation.load(std::memory_order_relaxed)
+      || output_framerate::MatchPresentColorOwner(stream.application_output, buffer) != view.owner) return false;
+  const auto source = create_contracts.find(reinterpret_cast<const NVSDK_NGX_Handle*>(ticket.source.handle));
+  if (source == create_contracts.end() || source->second.source_generation != ticket.source.generation) return false;
+  value.observation.exact_output = true;
+  value.binding = view.binding;
+  value.proof = view.proof == Proof::FG ? NativeOutputProof12::FRAME_GENERATION
+      : view.proof == Proof::TAG ? NativeOutputProof12::FRAME_TAG : NativeOutputProof12::PRESENT_START;
+  if (view.proof == Proof::FG) value.fg_view_ns = view.observed_ns;
+  stream.last_native12 = value;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  ++native_sr_trace12.link_preserved;
+  if (view.proof == Proof::FG) ++native_sr_trace12.link_fg;
+#endif
+  return true;
+}
+
+inline void ConfirmDeferredNativeView12(output_framerate::OutputIdentity owner) {
+  if (!owner || !PresentSrRequested()) return;
+  std::optional<RuntimeTryLock> lock;
+  if (!HoldingRuntimeLock() && !lock.emplace(runtime_mutex).owns_lock()) return;
+  const auto view = output_framerate::ReadNativeView(owner);
+  if (view.proof == output_framerate::ViewProof::NONE) return;
+  for (auto& [_, stream] : present_streams) {
+    auto& ticket = stream.deferred_view12;
+    if (ticket.value.observation.owner != owner || !stream.deferred_buffer12) continue;
+    if (PairNativeView12(stream, ticket, stream.deferred_buffer12, view, SteadyNowNs())) {
+      stream.deferred_buffer12 = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++native_sr_trace12.link_late;
+#endif
+    }
+  }
+}
+
+// Called with runtime_mutex at the application boundary. A successful
+// Evaluate and the matching backbuffer are separate observations. Never
+// promote a device match or a single present_streams entry into ownership.
+inline void ConfirmNativeOutput12(PresentStream& stream, ID3D12Resource* buffer) {
+  if (!buffer) return;
+  const auto now = stream.application_time_ns;
+  auto& pending = stream.pending_native12;
+  const auto returned = pending.value.observation.returned_ns;
+  if (!returned || returned > now) return;
+  auto ticket = std::exchange(pending, PendingNativeOutput12{});
+  stream.deferred_buffer12 = 0;
+  auto& result = ticket.value;
+  auto& event = result.observation;
+  const auto bb = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(buffer));
+  const auto owner = output_framerate::MatchPresentColorOwner(stream.application_output, bb);
+  const auto source = create_contracts.find(reinterpret_cast<const NVSDK_NGX_Handle*>(ticket.source.handle));
+  if (returned <= stream.standalone_source_begin_ns || now - returned > scene_feed::MAX_AGE_NS
+      || event.configuration != configuration_generation.load(std::memory_order_relaxed)
+      || source == create_contracts.end() || source->second.source_generation != ticket.source.generation) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++native_sr_trace12.link_expired;
+#endif
+    return;
+  }
+  if (!owner || event.owner != owner || ticket.multiple
+      || stream.present_sr_activity.observation.returned_ns != returned) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++native_sr_trace12.link_conflicts;
+#endif
+    return;
+  }
+  if (result.proof != NativeOutputProof12::OUTPUT) {
+    const auto marker = fg::native_options::CurrentPresentFrame(
+        reinterpret_cast<const void*>(output_framerate::NativeSwapchain(owner)), buffer);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (marker.available) {
+      ++native_sr_trace12.link_marker_seen;
+      if (marker.frame == ticket.frame) ++native_sr_trace12.link_marker_same;
+    }
+#endif
+    result.binding = output_framerate::NativeBindingGeneration(owner);
+    result.sequence = stream.application_sequence;
+    const auto bound = ticket.viewport ? output_framerate::NativeViewportOutput(*ticket.viewport)
+                                       : output_framerate::OutputIdentity{};
+    const bool rebound = ticket.binding && ticket.binding != result.binding;
+    const auto defer = [&] {
+      if (!ticket.viewport || !ticket.binding || rebound || (bound && bound != owner)) return;
+      stream.deferred_view12 = ticket;
+      stream.deferred_buffer12 = bb;
+    };
+    if (marker.available && marker.frame != ticket.frame) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++native_sr_trace12.link_wrong_frame;
+#endif
+      return;
+    }
+    if (!rebound && (!bound || bound == owner)) {
+      const auto view = output_framerate::ReadNativeView(owner);
+      if (PairNativeView12(stream, ticket, bb, view, now)) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (view.proof != output_framerate::ViewProof::NONE) ++native_sr_trace12.link_stale_view;
+#endif
+    }
+    if (!ticket.viewport || !result.binding || bound != owner || rebound) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++native_sr_trace12.link_no_view;
+      if (!ticket.viewport) ++native_sr_trace12.link_no_viewport;
+      if (!result.binding) ++native_sr_trace12.link_zero;
+      if (!bound) ++native_sr_trace12.link_unbound;
+      if (bound && bound != owner) ++native_sr_trace12.link_other_owner;
+      if (rebound) ++native_sr_trace12.link_rebound;
+#endif
+      defer();
+      return;
+    }
+    using Match = output_framerate::NativeFrameMatch;
+    const auto tagged = output_framerate::MatchNativeApplicationTag(
+        owner, *ticket.viewport, ticket.frame, bb, stream.standalone_source_begin_ns, now);
+    const auto active = fg::native_options::ActiveApplicationTag(owner, bb, ticket.frame);
+    if (tagged == Match::CONFLICT || active == Match::CONFLICT || (marker.available && marker.frame != ticket.frame)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++native_sr_trace12.link_wrong_frame;
+#endif
+      return;
+    }
+    if (tagged == Match::EXACT || active == Match::EXACT) {
+      result.proof = NativeOutputProof12::FRAME_TAG;
+    } else if (marker.available) {
+      result.proof = NativeOutputProof12::PRESENT_START;
+    } else {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++native_sr_trace12.link_no_frame;
+#endif
+      defer();
+      return;
+    }
+  }
+  event.exact_output = true;
+  result.sequence = stream.application_sequence;
+  stream.last_native12 = result;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (result.proof == NativeOutputProof12::OUTPUT) ++native_sr_trace12.link_direct;
+  else if (result.proof == NativeOutputProof12::FRAME_TAG) ++native_sr_trace12.link_tag;
+  else ++native_sr_trace12.link_marker;
+#endif
+}
+
+// Historical observation only. Never feed a previous application interval
+// back into CurrentSrActivity, the Present edit, or FG ownership.
+inline const NativeOutput12* LastConfirmedNativeOutput12(const PresentStream& stream, int64_t now) {
+  const auto& result = stream.last_native12;
+  const auto& event = result.observation;
+  if (!result.sequence || result.sequence > stream.application_sequence || !event.owner || !event.exact_output
+      || event.configuration != configuration_generation.load(std::memory_order_relaxed)
+      || now < event.returned_ns || now - event.returned_ns > scene_feed::MAX_AGE_NS
+      || (result.binding && result.binding != output_framerate::NativeBindingGeneration(event.owner))
+      || (result.fg_view_ns && result.fg_view_ns != output_framerate::ReadNativeView(event.owner).observed_ns)
+      || output_framerate::FindPresentColorOwnerForRoute(stream.application_output) != event.owner) return nullptr;
+  return &result;
+}
+
+// Compare the exact completed Evaluate to the latest device veto. A later
+// Present can run without another evaluation. Never extend its timestamp.
+inline const NativeOutput12* RecentNativeGameCall12(const PresentStream& stream, int64_t now) {
+  const auto& call = last_game_call12;
+  const auto& observed = call.value.observation;
+  const auto& activity = stream.present_sr_activity;
+  const auto& veto = activity.observation;
+  if (!observed.returned_ns || now < observed.returned_ns || now - observed.returned_ns > scene_feed::MAX_AGE_NS
+      || observed.configuration != configuration_generation.load(std::memory_order_relaxed)
+      || activity.d3d11 || activity.multiple || veto.exact_output || observed.owner || !veto.owner
+      || veto.returned_ns != observed.returned_ns || stream.application_output.device != call.source.device
+      || veto.owner != output_framerate::FindPresentColorOwnerForRoute(stream.application_output)
+      || (observed.sr_token && veto.sr_token != observed.sr_token)) return nullptr;
+  const auto entry = create_contracts.find(reinterpret_cast<const NVSDK_NGX_Handle*>(call.source.handle));
+  if (entry == create_contracts.end() || entry->second.source_generation != call.source.generation) return nullptr;
+  return &call.value;
+}
+
 inline void ObserveSuccessfulD3D12SrOutput(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters,
                                            bool source_owner, const StandaloneSrObservation& observation) {
   if (observation.rr_generation) {
@@ -2739,6 +3114,9 @@ inline void ObserveSuccessfulD3D12SrOutput(const NVSDK_NGX_Handle* handle, const
   }
 #endif
   ObserveStandaloneSrActivity(observed, identity, owner, false);
+  if (source_owner && PresentSrRequested()) {
+    RecordNativeOutput12(handle, parameters, observed, owner, reinterpret_cast<uintptr_t>(identity), color);
+  }
 }
 
 inline bool NativeOwnsPresentOutput(const output_framerate::OutputIdentity& output,
@@ -2777,6 +3155,7 @@ inline bool NativeOwnsExecutionOutput(const output_framerate::OutputIdentity& ou
 inline bool PresentTakesEvaluate(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters) {
   // Auto-FG serves a stream with no DLSS evaluates. A real DLSS evaluate
   // (including an independent view) keeps its selected inline insertion.
+  if (LitePresentCandidate()) return true;
   if (!PresentHookServes(false)) return false;
   if (screenshot::WantsFinalPresent()) {
     // F5 temporarily reserves this unenhanced game frame for a final-display
@@ -5981,7 +6360,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   bool depth_rule_requested = false;
   if (!base_frame && identified_frame && target.depth_matches_color.value_or(false)
       && control_mask_enabled.load(std::memory_order_relaxed)) {
-    const auto group = RequestedStagePlan().At(stage_plan::Stage::PRESENT);
+    const auto group = PresentExecutionPlan().At(stage_plan::Stage::PRESENT);
     for (uint32_t pass = group.begin; pass < group.begin + group.count; ++pass) {
       depth_rule_requested |= ResolveControlMaskParameters(pass).mode == kControlMaskDepthFar;
     }
@@ -7972,7 +8351,7 @@ inline ClaimedPresentFrame IdentifyPresentBaseFrame(ID3D12CommandQueue* native_q
   const present_frame_policy::Frame current{
       .source = reinterpret_cast<uintptr_t>(guides->source_handle), .generation = frame.source_generation,
       .sequence = frame.sequence, .output_epoch = frame.swapchain_epoch,
-      .pass_count = RequestedStagePlan().At(stage_plan::Stage::PRESENT).count,
+      .pass_count = PresentExecutionPlan().At(stage_plan::Stage::PRESENT).count,
       // Missing temporal inputs do not erase the proven SR-to-BB identity.
       .reuse_edits = WantsPresentBaseFrames()
           && !PreferEstimatedMotion()
@@ -8341,7 +8720,12 @@ inline void RunPresentPath(
           output_framerate::MatchPresentOutput(reinterpret_cast<uintptr_t>(swapchain), backbuffer.handle));
     }
   }
-  if (!PresentHookServes(false) && !auto_fallback && !mixed) {
+  const bool lite = LitePresentCandidate() && [&] {
+    RuntimeLock lock(runtime_mutex);
+    return AllowsLitePresent(monitor_attempt);
+  }();
+  if (LiteAutomatic() && !lite && (auto_fallback || PresentHookServes(false))) return;
+  if (!PresentHookServes(false) && !auto_fallback && !mixed && !lite) {
     PublishPresentRestoreOwner(present_prefg_upscaled_active.load(std::memory_order_relaxed)
             ? present_restore_scope::Domain::UPSCALED_FALLBACK : present_restore_scope::Domain::OTHER,
         present_restore_scope::Reason::INACTIVE_DOMAIN, true, 0, 0, "present_hook_not_serving");
@@ -8357,7 +8741,7 @@ inline void RunPresentPath(
     } else if (const int64_t served = present_served_ns.load(std::memory_order_relaxed);
                served != 0 && SteadyNowNs() - served >= kWorksetIdleRetireNs) {
       RuntimeTryLock lock(runtime_mutex);
-      if (lock.owns_lock() && RetireIdlePresentPath(adaptive_source_delivery)) {
+      if (lock.owns_lock() && RetireIdlePresentPath(adaptive_source_delivery || LiteAutomatic())) {
         present_served_ns.store(0, std::memory_order_relaxed);
         LogPresent(reshade::log::level::info,
                    "idle for " + std::to_string(kWorksetIdleRetireNs / 1'000'000'000)
@@ -8516,6 +8900,7 @@ inline void RunPresentPath(
   if (encoding == 0) encoding = automatic;
   PresentTarget target;
   target.ordinary_attempt = owner_attempt;
+  if (lite) target.lite_attempt = monitor_attempt;
   target.capture_display = true;
   target.domain = present_restore_scope::Domain::FINAL_PRESENT;
   SnapshotPresentRestoreConfiguration(&target);
@@ -8676,6 +9061,7 @@ inline void RunPresentPath(
   // A DLSS evaluate can resume while this present waits for its NGX turn.
   // The selected inline path owns that frame again; do not enhance it twice.
   const auto auto_owner_current = [&] {
+    if (lite) return AllowsLitePresent(monitor_attempt);
     return !auto_fallback || PresentHookServes(false)
         || (auto_fg_fallback_active.load(std::memory_order_relaxed)
             && auto_fg_observation.swapchain == swapchain);
@@ -9482,7 +9868,7 @@ inline void RunPresentPath(
         && !stream.temporal_media_source.associated;
     target.temporal_delivery = &stream.temporal_delivery;
     if (!present_frame_policy::Known(target.base_frame)) {
-      const auto group = RequestedStagePlan().At(stage_plan::Stage::PRESENT);
+      const auto group = PresentExecutionPlan().At(stage_plan::Stage::PRESENT);
       target.base_frame = temporal_pair.current.source;
       target.base_frame.pass_begin = group.begin;
       target.base_frame.pass_count = group.count;
@@ -9791,6 +10177,9 @@ inline void OnNativePresentObserved(IDXGISwapChain* swapchain, UINT flags,
             present->native_swapchain, present->present_call, present->physical_call, present->diagnostic_began_ns, false);
       }
 #endif
+      if (phase == fg::native_options::PresentPhase::SDK_FORWARD || phase == fg::native_options::PresentPhase::SDK_HANDLED) {
+        ConfirmDeferredNativeView12(present->output_identity);
+      }
       native_tag_source::ExpirePresent(*present);
     }
     const void* const identity = renodx::utils::directx::NativeIdentity(swapchain);
@@ -9825,7 +10214,7 @@ inline void OnNativePresentObserved(IDXGISwapChain* swapchain, UINT flags,
     // This is neither a Present-completion nor a GPU-completion signal.
     native_passthrough_identity = identity;
     native_passthrough_input = input;
-    if (!PresentHookServes(false) && !pending.auto_fallback) {
+    if (!PresentHookServes(false) && !pending.auto_fallback && !LitePresentCandidate()) {
       CountNrDecline(NrDeclineReason::kPresentHook);
     } else {
       RunPresentPath(pending.queue, pending.swapchain, pending.auto_fallback, OrdinaryPresentColorTurn::SDK_FORWARD);

@@ -479,6 +479,10 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
     runtime::monitor_snapshot.attempted_ns = 0;
     return refresh_monitor().monitor;
   };
+  const auto previous_fg_request = runtime::independent_fg_enabled.exchange(1);
+  check(monitor_for({}).summary.fg == ui::Tr("Pending confirmation"),
+        "requested FG without an output receipt stays pending");
+  runtime::independent_fg_enabled = 0;
   check(monitor_for({}).summary.fg == "—", "unknown FG is not labelled disabled");
   check(monitor_for({.fg_off = true}).summary.fg == ui::Tr("Not enabled"), "confirmed disabled FG has a distinct value");
   const auto& observed = monitor_for({.available = true, .source = rate::Source::NATIVE_STATE, .fps = 153.,
@@ -488,6 +492,7 @@ struct OutputRuntimeFixture : reshade::api::effect_runtime {
         "a fractional SDK window estimate is not rounded into the current submitted or displayed group");
   check(observed.summary.fg_tip.find("Observed") != std::string::npos,
         "FG estimation and source details remain discoverable in its tooltip");
+  runtime::independent_fg_enabled = previous_fg_request;
   const auto saved_route = runtime::ui_fg_route;
   const auto saved_hook = runtime::hook_point.load();
   const bool saved_vulkan = runtime::vulkan_present_seen.load();

@@ -1244,8 +1244,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   }
   const auto session_inputs = CollectCardInputs(ComputeNrVerdict(CollectFunnelInputs(xefg)), now, xefg);
   const auto health_mask = health_active_mask.load();
-  const auto plan = RequestedStagePlan();
-  const auto queried = need_monitor ? QueryConfigurationCapability() : capability::Result{};
+  auto plan = RequestedStagePlan();
   auto timings = std::array{gpu_timers::stage_stats[0], gpu_timers::stage_stats[1], gpu_timers::stage_stats[2]};
   auto proofs = std::array{gpu_timers::execution_stats[0], gpu_timers::execution_stats[1], gpu_timers::execution_stats[2]};
   std::array<gpu_timers::Stats, 3> completions;
@@ -1255,6 +1254,23 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
   }
   gpu_comparison::Identity current_identity;
   if (gpu_timers::comparison_settings != nullptr) gpu_timers::comparison_settings(&current_identity);
+  // Lite may run at either stage. Only a completion scoped to the selected
+  // output and current settings can move the monitor to the fallback stage.
+  const bool lite = LiteAutomatic();
+  const auto candidate = lite ? stage_plan::LitePresent(plan) : plan;
+  const auto latest = [&](stage_plan::Stage stage) {
+    const auto group = (stage == stage_plan::Stage::PRESENT ? candidate : plan).At(stage);
+    const auto index = static_cast<size_t>(stage);
+    uint64_t sequence = 0;
+    for (const auto* sample : {&proofs[index], &timings[index], &completions[index]}) {
+      if (CurrentSelectedMonitorSample(*sample, group, output, now, current_identity)) {
+        sequence = std::max(sequence, sample->sequence);
+      }
+    }
+    return sequence;
+  };
+  if (lite && stage_plan::UsesLitePresent(candidate) && !stage_plan::UsesLitePresent(plan)
+      && latest(stage_plan::Stage::PRESENT) > latest(stage_plan::Stage::RENDER)) plan = candidate;
   const bool vulkan_nr_owner = (need_monitor && owner != nullptr && cadence.owner == owner
       && cadence.epoch == epoch && stage_source_api.load() == capability::Api::VULKAN
       && owner->get_device() == vk::game_api_device.load());
@@ -1265,7 +1281,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     const auto& identity = sample.identity;
     const auto& facts = vk::configuration_facts;
     const auto stage = facts.group.stage;
-    const auto group = plan.At(stage);
+    const auto group = (lite && stage == stage_plan::Stage::PRESENT ? candidate : plan).At(stage);
     const bool current = FreshGpuSample(sample, now) && group.count == 1 && group.begin == sample.passes[0].id
         && facts.recorded_passes == 1
         && identity.source_generation == facts.source_generation && facts.source_generation != 0
@@ -1274,6 +1290,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
         && identity.settings_hash == current_identity.settings_hash && identity.resolution_hash == current_identity.resolution_hash
         && identity.route == current_identity.route && identity.fg == current_identity.fg;
     if (current) {
+      if (lite && stage == stage_plan::Stage::PRESENT) plan = candidate;
       vulkan_sample_stage = stage;
       const auto index = static_cast<size_t>(stage);
       proofs[index] = sample;
@@ -1502,8 +1519,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
     const auto present = sr::video::SnapshotPresentSr();
     if (!video::CarrierSrRequested()) {
       monitor.super_resolution = ui::Tr("VSR uses this output.");
-    } else if (present.state == sr::video::State::ACTIVE && present.accepted) {
-      const scene_feed::SrSize size{present.input_width, present.input_height, present.output_width, present.output_height};
+    } else if (const auto size = video::ConfirmedCarrierSize(present); size.Valid()) {
       monitor.super_resolution = SrOutputStatus{size.NativeSize() ? "Present DLAA" : "Present SR", nullptr, size}.FormatLine();
     } else {
       monitor.super_resolution = ui::Tr(present.state == sr::video::State::FAILED ? "DLSS SR could not process this frame."
@@ -1629,6 +1645,8 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       }
       monitor.gpu_scope += std::string("\n") + monitor.gpu_notice;
     }
+    const auto queried = stage_plan::UsesLitePresent(plan)
+        ? QueryConfigurationCapability(LitePresentSettings(presets::Json::object())) : QueryConfigurationCapability();
     monitor.current_limit = queried.CanSubmit() ? ""
         : ui::Tr(queried.configuration.reason == capability::Reason::PLAN_REJECTED
             ? stage_plan::ReasonText(queried.plan_reason) : capability::ReasonText(queried.configuration.reason));

@@ -26,13 +26,29 @@ inline bool ValidateStored(std::string_view key, const Json& value) {
       || look::ValidateRetiredAccumulationKey(key, value);
 }
 
-inline Json Snapshot(bool defaults = false) {
-  RuntimeLock lock(runtime_mutex);
-  if (defaults) return preset_ui::RegisteredProfileDefaults();
+inline Json SnapshotLocked() {
   Json result = Json::object();
   for (const auto& rule : presets::FieldRules()) {
     if (!Managed(rule.key) || preset_ui::FindSetting(rule.key) == nullptr) continue;
     result[rule.key] = preset_ui::ReadSetting(rule.key);
+  }
+  return result;
+}
+
+inline Json Snapshot(bool defaults = false) {
+  RuntimeLock lock(runtime_mutex);
+  return defaults ? preset_ui::RegisteredProfileDefaults() : SnapshotLocked();
+}
+
+// Temporary backend and cadence defaults must not become manual requests
+// when saving a Custom Slot. Keep Snapshot() dense for live comparisons.
+inline Json CaptureCurrentSlot() {
+  RuntimeLock lock(runtime_mutex);
+  auto result = SnapshotLocked();
+  const auto fg = ReadFgRouteRaw();
+  for (const auto* setting : {&kSetIndependentDxgiBackend, &kSetDlssMfgModel, &kSetDlssMfgMultiplier,
+                              &kSetDlssMfgDynamic, &kSetXeFGInterpolations, &kSetIndependentXeFGDynamic}) {
+    if (!fg.contains(setting->key)) result.erase(setting->key);
   }
   return result;
 }
@@ -43,10 +59,11 @@ struct UndoState {
   data::State after;
   Json running_before = Json::object();
   Json running_after = Json::object();
+  std::vector<preset_ui::Difference> edits;
   int previous_active = -1;
   bool available = false;
   bool configuration = false;
-  const char* action_label = "NR Profiles";
+  const char* action_label = "Pipeline profiles";
   int action_index = -1;
 };
 inline data::State state;
@@ -57,11 +74,13 @@ inline Json OfficialTemplate(std::size_t index) {
   return data::Template(index, defaults_snapshot);
 }
 
-inline Json ResolveSlot(std::size_t index, const data::Slot& slot) {
-  return data::Resolve(index, slot, defaults_snapshot, Validate);
+inline Json ResolveSlot(std::size_t index, const data::Slot& slot, const data::OfficialContext& context = {}) {
+  return data::Resolve(index, slot, defaults_snapshot, Validate, context);
 }
 inline UndoState undo;
 inline int active = -1;
+inline bool applying = false;
+inline data::OfficialContext pending_context;
 inline bool loaded = false;
 inline bool dirty = false;
 inline bool writable = true;
@@ -133,11 +152,13 @@ struct ResetTransaction {
   bool recovery_failed = false;
   bool restore_official = false;
   bool clear_custom = false;
+  bool submitted = false;
 };
 inline ResetTransaction reset;
 
 struct FirstInstallTransaction {
   bool pending = false;
+  bool submitted = false;
   data::State before;
   Json configuration = Json::object();
   Json target = Json::object();
@@ -289,9 +310,13 @@ inline DWORD WINAPI WorkerMain(LPVOID module) {
                   break;
                 }
                 if ((flags & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+                // StoragePath creates a directory before the first save. No file
+                // is expected if the game exited without creating any profiles.
+                const auto manifest = entry.path() / L"slots.json";
+                if (GetFileAttributesW(manifest.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND) continue;
                 data::State existing;
                 std::string read_error;
-                if (!data::Read(entry.path() / L"slots.json", ValidateStored, &existing, &read_error) || existing.owner == owner) {
+                if (!data::Read(manifest, ValidateStored, &existing, &read_error) || existing.owner == owner) {
                   fresh = false;
                   break;
                 }
@@ -354,6 +379,7 @@ inline DWORD WINAPI WorkerMain(LPVOID module) {
 }
 
 inline bool Busy() {
+  if (applying) return true;
   std::shared_lock lock(worker.mutex);
   return worker.busy || worker.ready;
 }
@@ -417,14 +443,26 @@ inline void Schedule(bool urgent = false) {
   }
 }
 
+inline bool LitePlacement(int index, const data::Slot& slot) {
+  return index == 0 && !slot.overrides.contains("NRHookPoint") && !slot.overrides.contains("NRPasses")
+      && !slot.overrides.contains("NRFollowInputRes") && !slot.overrides.contains("NRResolutionScale");
+}
+
+inline void PublishPlacement() {
+  const auto& slot = state.slots[0];
+  const bool automatic = slot.template_version >= data::kFirstPipelineTemplateVersion && LitePlacement(active, slot);
+  if (automatic != LiteAutomaticRequested()) lite_automatic_requested.store(automatic, std::memory_order_release);
+}
+
 inline void Changed(bool urgent = false) {
+  PublishPlacement();
   dirty = true;
   ++serial;
   Schedule(urgent);
 }
 
 inline void Observe() {
-  if (Resetting() || reset.recovery_failed || first_install.pending) return;
+  if (applying || Resetting() || reset.recovery_failed || first_install.pending) return;
   const auto reloaded = profile_reload_epoch.load(std::memory_order_relaxed);
   if (loaded && reloaded != observed_reload_epoch) {
     observed_reload_epoch = reloaded;
@@ -440,25 +478,39 @@ inline void Observe() {
     }
   }
   const auto epoch = profile_commit_epoch.load(std::memory_order_relaxed);
-  if (!loaded || epoch == observed_epoch) return;
+  static uint64_t observed_fg_revision = 0;
+  const auto revision = fg_route_state.revision.load(std::memory_order_acquire);
+  if (!loaded || (epoch == observed_epoch && observed_fg_revision == revision)) return;
+  const bool pending_fg = FgConfigurationPending();
+  if (pending_fg && epoch == observed_epoch) return;
+  Json current = Snapshot();
+  if (pending_fg) {
+    // The FG group is not committed yet. Preserve its last receipt while
+    // recording independent edits before the player can switch Slots.
+    for (auto& [key, value] : current.items()) {
+      if (!fg_route_config::Groups(key)) continue;
+      if (const auto it = observed_snapshot.find(key); it != observed_snapshot.end()) value = *it;
+    }
+  } else {
+    observed_fg_revision = revision;
+  }
   observed_epoch = epoch;
-  const Json current = Snapshot();
   if (active < 0) {
     observed_snapshot = current;
     return;
   }
   if (current == observed_snapshot) return;
   auto& slot = state.slots[active];
-  if (active < 3) {
-    const auto base = OfficialTemplate(active);
-    for (const auto& [key, value] : current.items()) {
-      if (observed_snapshot.contains(key) && observed_snapshot[key] == value) continue;
-      if (base.contains(key) && base[key] == value) slot.overrides.erase(key);
-      else slot.overrides[key] = value;
-    }
+  const bool official = active < 3;
+  const auto base = official ? OfficialTemplate(active) : Json::object();
+  for (const auto& [key, value] : current.items()) {
+    if (observed_snapshot.contains(key) && observed_snapshot[key] == value) continue;
+    // An edit to one field must not claim the other fields of a sparse Slot.
+    slot.snapshot[key] = value;
+    if (!official) continue;
+    if (base.contains(key) && base[key] == value) slot.overrides.erase(key);
+    else slot.overrides[key] = value;
   }
-  // Preserve old Slot metadata when updating the managed picture settings.
-  slot.snapshot.update(current);
   state.last_applied = current;
   observed_snapshot = current;
   Changed();
@@ -478,7 +530,7 @@ inline bool ValidateSnapshotFields(const Json& settings, std::string* error) {
   return true;
 }
 
-inline bool ValidateSnapshotCapability(const Json& settings, std::string* error) {
+inline bool ValidateSnapshotCapability(const Json& settings, std::string* error, bool lite = false) {
   if (settings.value("NRHookPoint", UINT32_MAX) == kHookPresent
       && ((CurrentExecutionApi() == capability::Api::VULKAN && !temporal_vulkan_present_ready.load())
           || (D3D11OnlySession() && !Dx11NativeRoute()) || present_unusable.load())) {
@@ -502,6 +554,11 @@ inline bool ValidateSnapshotCapability(const Json& settings, std::string* error)
     data::RemoveSlotMetadata(proposed);
     try {
       if (!capability_validator(proposed, error)) {
+        if (lite && proposed.value("NRHookPoint", UINT32_MAX) == kHookRender && proposed.value("NRPasses", 0u) == 1
+            && ValidateSnapshotCapability(LitePresentSettings(proposed), error)) {
+          error->clear();
+          return true;
+        }
         if (error->empty()) {
           *error = "Profile contains unsupported settings. Current settings were kept.";
         }
@@ -519,16 +576,45 @@ inline bool ValidateSnapshot(const Json& settings, std::string* error) {
   return ValidateSnapshotFields(settings, error) && ValidateSnapshotCapability(settings, error);
 }
 
-inline bool ApplySnapshot(const Json& settings, std::string* error) {
-  if (!ValidateSnapshot(settings, error)) return false;
-  presets::Document document{.metadata = Json::object(), .scope = presets::Scope::FULL, .settings = settings};
+inline bool ApplySnapshot(const Json& settings, std::string* error,
+                          const std::shared_ptr<preset_ui::BatchResult>& batch = {}) {
+  if (!ValidateSnapshotFields(settings, error) || !ValidateSnapshotCapability(settings, error, batch && batch->lite_placement)) {
+    return false;
+  }
+  auto document = presets::SlotDocument(Json::object(), settings);
   data::RemoveSlotMetadata(document.settings);
-  return document.settings.empty() || preset_ui::Apply(document, true, false, error);
+  return document.settings.empty()
+      || preset_ui::Apply(document, true, false, error, false, nullptr, false, nullptr, nullptr, nullptr, {}, batch);
+}
+
+// The FG writer acknowledges the whole group on a later menu/Present callback.
+// The current Slot owns no changes until both the group and the other fields commit.
+template <typename Start>
+inline void Submit(Start start, preset_ui::BatchResult::Completion complete) {
+  auto batch = std::make_shared<preset_ui::BatchResult>();
+  batch->complete = [complete = std::move(complete)](bool ok, const std::string& error,
+                                                     std::vector<preset_ui::Difference> edits) {
+    applying = false;
+    complete(ok, error, std::move(edits));
+  };
+  std::string error;
+  applying = true;
+  const bool ok = start(batch, &error);
+  if (!batch->deferred) batch->Finish(ok, error);
+  else notice = "Waiting for configuration save";
+}
+
+inline void FinishUndo() {
+  undo.available = false;
+  observed_epoch = profile_commit_epoch.load();
+  Changed(true);
+  notice = "Profile action undone. Later edits were kept.";
 }
 
 inline void ExecuteAction(bool persist = true) {
   const auto action = pending_action;
   const int index = pending_index;
+  const auto context = std::exchange(pending_context, data::OfficialContext{});
   pending_action = Action::NONE;
   pending_index = -1;
   const auto before = state;
@@ -539,28 +625,23 @@ inline void ExecuteAction(bool persist = true) {
   if (action == Action::UNDO) {
     if (!undo.available) return;
     if (undo.configuration) {
-      target = Json::object();
-      for (const auto& [key, value] : undo.running_after.items()) {
-        if (!running_before.contains(key) || running_before[key] != value) continue;
-        if (undo.running_before.contains(key)) {
-          target[key] = undo.running_before[key];
+      const bool unchanged = running_before == undo.running_after;
+      Submit([](const auto& batch, auto* message) {
+        return preset_ui::Undo(message, &undo.edits, batch);
+      }, [unchanged](bool ok, const std::string& message, auto) {
+        if (!ok) {
+          notice = message;
+          return;
         }
-      }
-      if (!ApplySnapshot(target, &error)) {
-        notice = error;
-        return;
-      }
-      const Json restored = Snapshot();
-      active = (running_before == undo.running_after ? undo.previous_active : -1);
-      state.selected = (active >= 0 ? std::string(data::SLOT_IDS[active]) : "");
-      state.last_applied = restored;
-      observed_snapshot = restored;
-      if (active >= 0) {
-        // Undoing a restore also restores the old personal overrides. Later
-        // edits detach the association instead of overwriting another slot.
-        state.slots[active] = undo.before.slots[active];
-        state.slots[active].snapshot.update(restored);
-      }
+        const auto restored = Snapshot();
+        active = unchanged && restored == undo.running_before ? undo.previous_active : -1;
+        state.selected = active >= 0 ? std::string(data::SLOT_IDS[active]) : "";
+        state.last_applied = restored;
+        observed_snapshot = restored;
+        if (active >= 0) state.slots[active] = undo.before.slots[active];
+        FinishUndo();
+      });
+      return;
     } else {
       for (size_t i = 0; i < state.slots.size(); ++i) {
         const auto& saved = undo.after.slots[i];
@@ -576,10 +657,7 @@ inline void ExecuteAction(bool persist = true) {
       state.revision = revision;
       active = (Snapshot() == state.last_applied ? undo.previous_active : -1);
     }
-    undo.available = false;
-    observed_epoch = profile_commit_epoch.load();
-    Changed(true);
-    notice = "Profile action undone. Later edits were kept.";
+    FinishUndo();
     return;
   }
   if (index < 0 || index >= 6 || !state.slots[index].populated) {
@@ -587,11 +665,12 @@ inline void ExecuteAction(bool persist = true) {
     return;
   }
   auto slot = state.slots[index];
+  if (index < 3) slot.overrides = data::OfficialOverrides(slot);
   if (action == Action::RESTORE) {
     data::ResetPictureOverrides(slot);
   }
   try {
-    target = ResolveSlot(index, slot);
+    target = ResolveSlot(index, slot, context);
   } catch (const std::exception& exception) {
     notice = exception.what();
     return;
@@ -607,27 +686,32 @@ inline void ExecuteAction(bool persist = true) {
     notice = "Official defaults restored.";
     return;
   }
-  if (!ApplySnapshot(target, &error)) {
-    notice = error;
-    return;
-  }
-  active = index;
-  state.selected = std::string(data::SLOT_IDS[index]);
-  state.last_applied = Snapshot();
-  data::UpdatePicture(state.slots[index], state.last_applied);
-  state.slots[index].overrides = slot.overrides;
-  state.slots[index].template_version = data::TEMPLATE_VERSION;
-  observed_snapshot = state.last_applied;
-  observed_epoch = profile_commit_epoch.load();
-  undo = {.before = before, .after = state, .running_before = running_before,
-          .running_after = state.last_applied, .previous_active = previous_active,
-          .available = true, .configuration = true,
-          .action_label = (action == Action::RESTORE ? "Restore official defaults" : "Apply"),
-          .action_index = index};
-  if (persist) {
-    Changed(true);
-  }
-  notice = (action == Action::RESTORE ? "Official defaults restored." : "Profile applied. Runtime execution is pending confirmation.");
+  Submit([&](const auto& batch, auto* message) {
+    batch->lite_placement = LitePlacement(index, slot);
+    return ApplySnapshot(target, message, batch);
+  }, [action, index, slot, target, before, running_before, previous_active, persist](
+          bool ok, const std::string& message, std::vector<preset_ui::Difference> edits) {
+    if (!ok) {
+      notice = message;
+      return;
+    }
+    active = index;
+    state.selected = std::string(data::SLOT_IDS[index]);
+    state.last_applied = Snapshot();
+    if (index < 3) data::UpdatePicture(state.slots[index], target);
+    state.slots[index].overrides = slot.overrides;
+    state.slots[index].template_version = data::TEMPLATE_VERSION;
+    observed_snapshot = state.last_applied;
+    observed_epoch = profile_commit_epoch.load();
+    undo = {.before = before, .after = state, .running_before = running_before,
+            .running_after = state.last_applied, .edits = std::move(edits), .previous_active = previous_active,
+            .available = true, .configuration = true,
+            .action_label = (action == Action::RESTORE ? "Restore official defaults" : "Apply"),
+            .action_index = index};
+    if (persist) Changed(true);
+    notice = action == Action::RESTORE ? "Official defaults restored."
+                                       : "Profile applied. Runtime execution is pending confirmation.";
+  });
 }
 
 // Host entry point: invoke only after runtime capability discovery. The callback
@@ -635,7 +719,7 @@ inline void ExecuteAction(bool persist = true) {
 // Persist the proposed association first, so IO failures cannot change settings.
 inline bool TryInitializeBalanced(FirstInstallEvidence evidence,
                                  const std::function<bool(const Json&, std::string*)>& supported) {
-  if (evidence != FirstInstallEvidence::PROVEN_EMPTY || !supported || !fresh_storage
+  if (evidence != FirstInstallEvidence::PROVEN_EMPTY || !supported || !fresh_storage || slider_pending
       || !loaded || !ResetWritable() || dirty || Busy() || save_failed || active >= 0
       || Resetting() || reset.recovery_failed || first_install.pending
       || slot_task != SlotTask::NONE || (interaction_busy && interaction_busy())
@@ -665,7 +749,9 @@ inline bool TryInitializeBalanced(FirstInstallEvidence evidence,
                    .commit_epoch = profile_commit_epoch.load(), .reload_epoch = profile_reload_epoch.load(),
                    .supported = supported};
   state.selected = std::string(data::SLOT_IDS[1]);
-  state.last_applied = target;
+  state.last_applied = Snapshot();
+  state.last_applied.update(target);
+  data::RemoveSlotMetadata(state.last_applied);
   state.slots[1].snapshot = target;
   state.slots[1].template_version = data::TEMPLATE_VERSION;
   Changed(true);
@@ -673,8 +759,8 @@ inline bool TryInitializeBalanced(FirstInstallEvidence evidence,
   return true;
 }
 
-inline void Request(Action action, int index = -1) {
-  if (first_install.pending) return;
+inline void Request(Action action, int index = -1, reshade::api::effect_runtime* runtime = nullptr) {
+  if (applying || first_install.pending) return;
   if (Resetting() || reset.recovery_failed) return;
   if (interaction_busy && interaction_busy()) return;
   if (!loaded || !writable || pending_action != Action::NONE) return;
@@ -684,6 +770,11 @@ inline void Request(Action action, int index = -1) {
     if (index >= 3 && index < 6) edit_index = index;
     notice = "Empty slot. Save current settings or copy an official profile to create it.";
     return;
+  }
+  pending_context = {};
+  if (runtime && index >= 0 && index < 3 && (action == Action::SWITCH || active == index)) {
+    const auto window = ReadFrameGenerationWindow(runtime, MatchRuntimeOutput(runtime), SteadyNowNs());
+    pending_context.fg = ReadPipelineEvidence(runtime, window.actual);
   }
   pending_action = action;
   pending_index = index;
@@ -697,7 +788,7 @@ inline bool SlotAvailable(int index, std::string* error) {
   if (index < 0 || index >= 6 || !state.slots[index].populated) return false;
   try {
     const auto settings = ResolveSlot(index, state.slots[index]);
-    return ValidateSnapshot(settings, error);
+    return ValidateSnapshotFields(settings, error) && ValidateSnapshotCapability(settings, error, LitePlacement(index, state.slots[index]));
   } catch (const std::exception& exception) {
     if (error != nullptr) {
       *error = exception.what();
@@ -744,12 +835,12 @@ inline bool SlotDisplayAvailable(int index, std::string* error) {
     *error = cached.error;
     return false;
   }
-  return ValidateSnapshotCapability(cached.settings, error);
+  return ValidateSnapshotCapability(cached.settings, error, LitePlacement(index, slot));
 }
 
 // Frame/hotkey entry point. Candidate selection is read-only; Request retains
 // slider settling, dirty flush, transactional Apply and the existing Undo.
-inline bool Cycle(bool custom) {
+inline bool Cycle(bool custom, reshade::api::effect_runtime* runtime = nullptr) {
   if (!loaded || !ResetWritable() || Busy() || save_failed || first_install.pending
       || Resetting() || reset.recovery_failed || pending_action != Action::NONE
       || slot_task != SlotTask::NONE || (interaction_busy && interaction_busy())) return false;
@@ -764,8 +855,8 @@ inline bool Cycle(bool custom) {
     if (!state.slots[index].populated || (custom && state.slots[index].snapshot.empty())) continue;
     populated = true;
     if (!SlotAvailable(index, &error)) continue;
-    Request(Action::SWITCH, index);
-    return pending_action == Action::SWITCH
+    Request(Action::SWITCH, index, runtime);
+    return applying || pending_action == Action::SWITCH
            || notice == "Profile applied. Runtime execution is pending confirmation.";
   }
   notice = (populated ? error : "Empty slot. Save current settings or copy an official profile to create it.");
@@ -773,7 +864,7 @@ inline bool Cycle(bool custom) {
 }
 
 inline void RequestReset(int target, bool restore_official = false, bool clear_custom = false) {
-  if (first_install.pending) return;
+  if (applying || first_install.pending) return;
   if (reset.recovery_failed) return;
   if (Resetting() || pending_action != Action::NONE) {
     reset_notice = "Another profile action is pending. Reset was not started.";
@@ -813,6 +904,10 @@ inline void RetryResetRecovery() {
 }
 
 inline void Tick() {
+  if (applying) return;
+  struct PlacementUpdate {
+    ~PlacementUpdate() { PublishPlacement(); }
+  } placement_update;
   bool migrated_profile = false;
   {
     std::unique_lock lock(worker.mutex);
@@ -839,10 +934,13 @@ inline void Tick() {
             *value = static_cast<uint32_t>(kSetAmdFlowRefinement.fallback);
           }
         };
-        restore_resource_strategy_default(&state.last_applied);
         data::RemoveSlotMetadata(state.last_applied);
-        for (auto& slot : state.slots) {
-          restore_resource_strategy_default(&slot.snapshot);
+        for (size_t index = 0; index < state.slots.size(); ++index) {
+          auto& slot = state.slots[index];
+          if (slot.template_version < data::kFirstPipelineTemplateVersion) {
+            restore_resource_strategy_default(&slot.snapshot);
+            if (state.selected == data::SLOT_IDS[index]) restore_resource_strategy_default(&state.last_applied);
+          }
           restore_invalid_refinement(&slot.snapshot);
           restore_invalid_refinement(&slot.overrides);
         }
@@ -896,15 +994,26 @@ inline void Tick() {
         capability_error = exception.what();
       }
     }
-    if (supported) {
+    if (supported && !first_install.submitted) {
+      first_install.submitted = true;
       pending_action = Action::SWITCH;
       pending_index = 1;
       ExecuteAction(false);
-      if (active == 1 && Snapshot() == first_install.target) {
-        undo.before = before;
-        first_install = {};
-        return;
+      if (applying) return;
+    }
+    const auto matches_request = [&] {
+      for (const auto& [key, value] : first_install.target.items()) {
+        if (data::SlotMetadata(key)) continue;
+        const auto applied = state.last_applied.find(key);
+        if (applied == state.last_applied.end() || *applied != value) return false;
       }
+      return true;
+    };
+    if (first_install.submitted && active == 1 && Snapshot() == state.last_applied && matches_request()) {
+      undo.before = before;
+      if (first_install_startup && first_install_startup->deferred) notice = "Restart required";
+      first_install = {};
+      return;
     }
     // ApplySnapshot owns the existing batch rollback on failure. No setting has
     // been touched if the durable preparation or concurrent-edit check failed.
@@ -923,7 +1032,7 @@ inline void Tick() {
     return;
   }
   if (Resetting()) {
-    if (reset.phase != ResetPhase::ROLLBACK && reset.error.empty()
+    if (!reset.submitted && reset.phase != ResetPhase::ROLLBACK && reset.error.empty()
         && (profile_reload_epoch.load() != reset.reload_epoch
             || profile_commit_epoch.load() != reset.commit_epoch
             || ResetConfiguration() != reset.configuration || !ResetWritable())) {
@@ -1033,12 +1142,21 @@ inline void Tick() {
     }
     if (dirty) return;
     reset.detached = state;
+    if (reset.error.empty() && !reset.submitted) {
+      reset.submitted = true;
+      Submit([](const auto& batch, auto* message) {
+        return preset_ui::Apply(reset.document, true, false, message, false, nullptr, true,
+                                nullptr, nullptr, nullptr, {}, batch);
+      }, [](bool ok, const std::string& message, auto) {
+        if (!ok) {
+          reset.error = "Reset failed.";
+          reset_error = message;
+        }
+      });
+      if (applying) return;
+    }
     if (reset.error.empty()) {
-      std::string error;
-      if (!preset_ui::Apply(reset.document, true, false, &error, false, nullptr, true)) {
-        reset.error = "Reset failed.";
-        reset_error = error;
-      } else if (Snapshot() != state.last_applied) {
+      if (Snapshot() != state.last_applied) {
         reset.error = "Reset failed: applied settings did not match the saved reset snapshot.";
       } else {
         if (reset.target == 2 || reset.target == 3) RestoreMonitorModeDefaults();
@@ -1095,7 +1213,7 @@ inline void Initialize() {
 }
 
 inline std::string Name(int index) {
-  constexpr const char* LABELS[] = {"NR Lite", "NR Balanced", "NR Max", "Custom 1", "Custom 2", "Custom 3"};
+  constexpr const char* LABELS[] = {"Lite", "Balanced", "Max", "Custom 1", "Custom 2", "Custom 3"};
   if (index < 0 || index >= 6) return ui::Tr("Current game settings");
   return (index >= 3 && state.slots[index].populated && !state.slots[index].name.empty() ? state.slots[index].name : ui::Tr(LABELS[index]));
 }
@@ -1162,7 +1280,7 @@ inline std::string Summary() {
 
 inline void DrawSlotMenu(int index) {
   const bool populated = state.slots[index].populated;
-  ImGui::BeginDisabled(!loaded || !writable || pending_action != Action::NONE);
+  ImGui::BeginDisabled(!loaded || !writable || applying || pending_action != Action::NONE);
   const auto choose = [&](SlotTask task, const char* label, const char* id) {
     if (ui::ActionButton(ui::Tr(label), id)) {
       OpenSlotTask(task, index);
@@ -1286,10 +1404,15 @@ inline void DrawSlotContext(int index, const std::string& unavailable) {
     ui::ItemTooltip("%s\n%s", ui::Tr("Unavailable in current environment"), unavailable.c_str());
   } else {
     const char* recipes[] = {
-      "Official template: 1 Render pass, model B, scale 0.75, Default style.",
+      "Official template: one NR pass with model B and Default style. Before SR at 75% when available, otherwise Present at 50%.",
       "Official template: 1 Present pass, model B, scale 0.67, Default style.",
       "Official template: Present A at 100% with Cinematic style, then Present B at 100% with Default style; character mask 0.80 / 0.50."};
-    ui::ItemTooltip("%s\n%s\n%s%s%s%s%s", SlotLabel(index).c_str(),
+    std::string recommendation;
+    if (index < 3) {
+      recommendation += std::string("\n") + ui::Tr("Unified DLSS SR") + " · " + ui::Tr("Recommended") + " · "
+          + ui::Tr(kDlssSrTargetModes[data::RECOMMENDED_SR_MODES[index]]);
+    }
+    ui::ItemTooltip("%s\n%s\n%s%s%s%s%s%s", SlotLabel(index).c_str(),
                   ui::Tr(state.slots[index].populated
                              ? "Left-click to apply; right-click to manage."
                              : "Left-click to create; right-click to manage."),
@@ -1298,7 +1421,7 @@ inline void DrawSlotContext(int index, const std::string& unavailable) {
                              ? "Personal changes have been automatically saved."
                              : SaveStatus()),
                   (index < 3 ? "\n" : ""),
-                  (index < 3 ? ui::Tr(recipes[index]) : ""),
+                  (index < 3 ? ui::Tr(recipes[index]) : ""), recommendation.c_str(),
                   (index < 3 && data::DEVELOPMENT_CANDIDATE ? "\n" : ""),
                   (index < 3 && data::DEVELOPMENT_CANDIDATE ? ui::Tr("Development candidate") : ""));
   }
@@ -1332,7 +1455,7 @@ inline void DrawSlotContext(int index, const std::string& unavailable) {
   }
 }
 
-inline bool DrawQuick() {
+inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr) {
   Initialize();
   ImGui::PushID("nr_profiles");
   const float font = ImGui::GetFontSize();
@@ -1347,17 +1470,18 @@ inline bool DrawQuick() {
     title.FontSize(ui::ModuleFontSize());
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(
-        ui::Ellipsize(ui::Tr("NR Profiles"),
+        ui::Ellipsize(ui::Tr("Pipeline profiles"),
                       (std::max)(1.f, available - manage_width - gap))
             .c_str());
   }
+  ui::ItemTooltip("%s", ui::Tr("Applies NR, DLSS SR, Scene Feed and frame generation together. Display settings and shortcuts stay unchanged."));
   ImGui::SameLine(start + available - manage_width);
   const auto manage_label = ui::Ellipsize(ui::Tr("Manage profiles"),
       (std::max)(1.f, manage_width - ImGui::GetStyle().FramePadding.x * 2.f)) + "###open_presets";
   const bool manage = ImGui::Button(manage_label.c_str(), ImVec2(manage_width, 0.f));
   ui::ItemTooltip("%s", ui::Tr("Manage profiles"));
-  ImGui::BeginDisabled(!loaded || !writable || pending_action != Action::NONE);
-  const char* labels[] = {"NR Lite", "NR Balanced", "NR Max"};
+  ImGui::BeginDisabled(!loaded || !writable || applying || pending_action != Action::NONE);
+  const char* labels[] = {"Lite", "Balanced", "Max"};
   int selected = -1;
   bool blocked[6]{};
   std::string unavailable[6];
@@ -1403,7 +1527,7 @@ inline bool DrawQuick() {
     ImGui::PopID();
   }
   if (selected >= 0) {
-    Request(Action::SWITCH, selected);
+    Request(Action::SWITCH, selected, runtime);
   }
   const char* short_names[] = {"Custom 1", "Custom 2", "Custom 3"};
   int chosen_custom = -1;
@@ -1483,7 +1607,7 @@ inline bool DrawQuick() {
     if (ui::ActionButton(ui::Tr("Save current settings to this slot"),
                          "create_slot_current")) {
       SettleSlider(true);
-      Assign(creating, Snapshot(), true);
+      Assign(creating, CaptureCurrentSlot(), true);
       ImGui::CloseCurrentPopup();
     }
     if (ImGui::BeginMenu(ui::Tr("Copy from official profile"))) {
@@ -1598,7 +1722,7 @@ inline bool DrawQuick() {
 
 inline void DrawCustomTools() {
   Initialize();
-  ImGui::BeginDisabled(!loaded || !writable || pending_action != Action::NONE);
+  ImGui::BeginDisabled(!loaded || !writable || applying || pending_action != Action::NONE);
   const char* targets[] = {"Custom 1", "Custom 2", "Custom 3"};
   ImGui::SetNextItemWidth(-1.f);
   const int chosen = ui::Segmented("##profile_target", targets, 3, edit_index - 3, nullptr);
@@ -1621,9 +1745,9 @@ inline void DrawCustomTools() {
   ImGui::BeginDisabled(state.slots[edit_index].populated && !confirm_replace);
   if (ui::ActionButton(ui::Tr("Save current game settings to slot"), "save_current_slot")) {
     SettleSlider(true);
-    Assign(edit_index, Snapshot(), true);
+    Assign(edit_index, CaptureCurrentSlot(), true);
   }
-  const char* sources[] = {"NR Lite", "NR Balanced", "NR Max"};
+  const char* sources[] = {"Lite", "Balanced", "Max"};
   ImGui::SetNextItemWidth(-1.f);
   const int source = ui::Segmented("##copy_official", sources, 3, copy_official, nullptr);
   if (source >= 0) copy_official = source;
@@ -1640,9 +1764,7 @@ inline void DrawCustomTools() {
   ImGui::EndDisabled();
   ImGui::BeginDisabled(!state.slots[edit_index].populated);
   if (ui::ActionButton(ui::Tr("Save or share this slot"), "share_slot")) {
-    share_request = presets::Document{.metadata = {{"name", Name(edit_index)}},
-                                      .scope = presets::Scope::QUALITY_MULTIPASS,
-                                      .settings = state.slots[edit_index].snapshot};
+    share_request = presets::SlotDocument({{"name", Name(edit_index)}}, state.slots[edit_index].snapshot);
   }
   ImGui::EndDisabled();
   ImGui::EndDisabled();

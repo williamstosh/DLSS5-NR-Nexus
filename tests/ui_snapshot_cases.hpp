@@ -1622,39 +1622,118 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && !shows_temporal_text(ui::Tr("NGX preset report")),
             "an SR request alone does not claim a successful evaluation");
       const auto& target = runtime::kSetDlssSrMode;
-      check(target.Get() == 0.f && shows_temporal_text(ui::Tr("Target quality")),
-            "The SR target initially follows the game");
-      choose_setting(settings, target, "Native AA / DLAA");
-      check(target.Get() == 6.f && runtime::ReadPresentRestoreRaw(target.key) == "6" && quality.Get() == 0.f,
-            "Choosing DLAA as the SR target preserves the separate ratio editor");
-      choose_setting(settings, target, "Quality");
+      check(target.Get() == 0.f && shows_temporal_text(ui::Tr("Actual render ratio"))
+                && !items.contains(setting_value_id(settings, target))
+                && !shows_temporal_text(ui::Tr("Target quality"))
+                && !shows_temporal_text(ui::Tr("Game mode to edit"))
+                && !shows_temporal_text(ui::Tr("Global render ratio")),
+            "without a scoped query the game size is read-only, with no duplicate controls");
+      choose_setting(settings, preset, "Recommended");
+      check(preset.Get() == sr::RECOMMENDED_PRESET, "Recommended is distinct from the game model");
+      choose_setting(settings, preset, "Auto");
+      check(preset.Get() == 0.f && runtime::ReadPresentRestoreRaw(preset.key) == "0",
+            "Auto preserves the game's model selection");
       choose_setting(settings, preset, "K");
-      choose_setting(settings, quality, "Balanced");
       const auto& per_mode = runtime::kSetDlssSrRatios[static_cast<size_t>(sr::GameMode::BALANCED)];
-      choose_setting(settings, per_mode, "66.67%");
-      check(sr::ReadSettings() == sr::Settings{.enabled = true, .preset = 11}
+      per_mode.Commit(6667.f);
+      std::string error;
+      check(!runtime::CommitSrResolution(3, 5000, &error)
+                && !runtime::CommitSrResolution(0, 10001, &error)
+                && !runtime::CommitSrResolution(sr::GAME_MODE_COUNT + 1, 0, &error)
+                && !target.Get() && !runtime::kSetDlssSrGlobalRatio.Get(),
+            "a single request cannot contain two targets or an invalid mode or percentage");
+      check(runtime::CommitSrResolution(6, 0, &error) && target.Get() == 6.f
+                && runtime::ReadPresentRestoreRaw(target.key) == "6" && quality.Get() == 0.f,
+            "the real size editor commits DLAA without changing the legacy per-mode page selection");
+      check(runtime::CommitSrResolution(0, 5000, &error) && !target.Get() && sr::unified_ratio
+                && sr::ResolveRatio(sr::GameMode::QUALITY).basis_points == 5000
+                && runtime::ReadPresentRestoreRaw(target.key) == "0"
+                && runtime::ReadPresentRestoreRaw(runtime::kSetDlssSrGlobalRatio.key) == "5000"
+                && per_mode.Get() == 6667.f,
+            "a precise percentage replaces the mode and retains dormant per-mode requests");
+      check(runtime::CommitSrResolution(3, 0, &error)
+                && sr::ReadSettings() == sr::Settings{.enabled = true, .preset = 11}
                 && runtime::ReadPresentRestoreRaw(toggle.key) == "1" && runtime::ReadPresentRestoreRaw(preset.key) == "11"
                 && runtime::ReadPresentRestoreRaw(target.key) == "3"
-                && runtime::ReadPresentRestoreRaw(quality.key) == "2" && profile::Snapshot() == initial
-                && runtime::ReadPresentRestoreRaw(per_mode.key) == "6667" && !sr::unified_ratio
-                && !sr::ResolveRatio(sr::GameMode::QUALITY).basis_points,
-            "the production ratio control changes Balanced without changing Quality or the model");
-      const auto scope_id = ImHashStr("##value", 0, ImHashStr(runtime::kSetDlssSrUnifiedRatio.key, 0, settings->ID));
-      click(items.at(scope_id));
+                && sr::unified_ratio && !sr::global_ratio && profile::Snapshot() != initial
+                && runtime::ReadPresentRestoreRaw(per_mode.key) == "6667",
+            "switching to Quality replaces the custom ratio and is recorded in the shared Slot");
       fit_settings_page();
-      choose_setting(settings, runtime::kSetDlssSrGlobalRatio, "50.00%");
-      check(sr::unified_ratio && sr::ResolveRatio(sr::GameMode::QUALITY).basis_points == 5000
-                && !shows_temporal_text(ui::Tr("Game mode to edit"))
-                && shows_temporal_text(ui::Tr("Global render ratio")) && per_mode.Get() == 6667.f,
-            "the explicit global control replaces the editor and keeps per-mode settings");
-      choose_setting(settings, target, "Game default");
-      check(target.Get() == 0.f && runtime::ReadPresentRestoreRaw(target.key) == "0" && quality.Get() == 2.f,
-            "Returning to the game target leaves the selected ratio editor intact");
-      click(items.at(scope_id));
+      check(shows_temporal_text(ui::Tr("Manual override"))
+                && !items.contains(setting_value_id(settings, target)),
+            "a pending manual request remains visible without a live size controller");
+      check(runtime::CommitSrResolution(0, 0, &error) && !target.Get() && !sr::global_ratio
+                && sr::unified_ratio && per_mode.Get() == 6667.f,
+            "following the game releases the size override without discarding the legacy ratios");
+      if (scenario.doc_role.empty()) {
+        // Use the same two-axis bounds as sr_query_size_capability_cases.hpp.
+        constexpr auto index = static_cast<size_t>(sr::GameMode::QUALITY);
+        const sr::QueryStatus query{
+            .size_queries = 1, .size_mode = 2,
+            .output = {sr_resolution_size.output_width, sr_resolution_size.output_height},
+            .original = {sr_resolution_size.render_width, sr_resolution_size.render_height},
+            .minimum = {1919, 1180}, .maximum = {2510, 1577}};
+        sr::SizeCapability live{.mode = sr::GameMode::QUALITY, .modes = 1u << index, .query = query, .accepted = true};
+        live.ranges[index] = sr::ProjectQueryRatioRange(sr::Source::NATIVE, query, query.output, true);
+        const sr::SizeCapability read_only{};
+        const auto epoch = runtime::profile_commit_epoch.load();
+        sr_resolution_fixture = &live;
+        settle();
+        const auto* host = ImGui::FindWindowByName("NR Nexus menu fixture");
+        const auto combo = setting_value_id(host, target);
+        check(items.contains(combo) && combo_previews.at(combo) == ui::Tr("Follows the game"),
+              "a scoped query exposes a single size selector following the game");
+        choose_setting(host, target, "Quality");
+        check(target.Get() == 3.f && !sr::global_ratio && combo_previews.at(combo) == ui::Tr("Quality")
+                  && runtime::ReadPresentRestoreRaw(target.key) == "3" && runtime::profile_commit_epoch.load() == epoch + 1,
+              "selecting Quality commits one mode request without a percentage");
+
+        sr_resolution_fixture = &read_only;
+        settle();
+        check(!items.contains(combo) && shows_temporal_text(ui::Tr("Actual render ratio"))
+                  && shows_temporal_text(runtime::RenderRatioLabel(sr_resolution_size))
+                  && shows_temporal_text(ui::Tr("Manual override")) && shows_temporal_text(ui::Tr("Quality"))
+                  && runtime::profile_commit_epoch.load() == epoch + 1,
+              "losing size control distinguishes the measured ratio from the saved mode without a write");
+
+        sr_resolution_fixture = &live;
+        settle();
+        click(items.at(combo));
+        const auto slider = popup_option("##percent");
+        const auto center = slider.rect.GetCenter();
+        io.AddMousePosEvent(center.x, center.y);
+        frame();
+        io.AddMouseButtonEvent(0, true);
+        frame();
+        io.AddMousePosEvent(slider.rect.Max.x - 2.f, center.y);
+        frame();
+        check(ImGui::GetCurrentContext()->ActiveId == slider.id && target.Get() == 3.f && !sr::global_ratio
+                  && runtime::profile_commit_epoch.load() == epoch + 1,
+              "dragging previews a percentage without replacing the saved mode");
+        io.AddMouseButtonEvent(0, false);
+        settle();
+        check(!target.Get() && sr::unified_ratio && sr::global_ratio == 6537
+                  && combo_previews.at(combo) == runtime::FormatDlssSrPercent(6537)
+                  && runtime::ReadPresentRestoreRaw(target.key) == "0"
+                  && runtime::ReadPresentRestoreRaw(runtime::kSetDlssSrGlobalRatio.key) == "6537"
+                  && runtime::profile_commit_epoch.load() == epoch + 2,
+              "releasing at the query limit commits 65.37 percent once and clears Quality");
+
+        if (ImGui::GetCurrentContext()->OpenPopupStack.Size == 0) click(items.at(combo));
+        click(popup_option("Follows the game"));
+        check(!target.Get() && !sr::global_ratio && sr::unified_ratio && per_mode.Get() == 6667.f
+                  && combo_previews.at(combo) == ui::Tr("Follows the game")
+                  && runtime::ReadPresentRestoreRaw(runtime::kSetDlssSrGlobalRatio.key) == "0"
+                  && runtime::profile_commit_epoch.load() == epoch + 3,
+              "following the game commits once and keeps legacy ratios dormant");
+        sr_resolution_fixture = nullptr;
+        settle();
+      }
+      runtime::kSetDlssSrUnifiedRatio.Commit(0.f);
       fit_settings_page();
       check(!sr::unified_ratio && sr::ResolveRatio(sr::GameMode::BALANCED).basis_points == 6667
-                && shows_temporal_text(ui::Tr("Render ratio (Balanced)")) && !shows_temporal_text(ui::Tr("Global render ratio")),
-            "turning off unified ratio restores the per-mode controls");
+                && shows_temporal_text(ui::Tr("Saved per-mode ratios")) && !shows_temporal_text(ui::Tr("Global render ratio")),
+            "a restored legacy request remains effective and is identified without reviving the old editor");
       const bool fsr = scenario.doc_role.empty() && scenario.language == 14;
       sr::Binding binding{.token = 1, .source = (fsr ? sr::Source::FFX : sr::Source::XESS),
                           .requested = sr::ReadSettings(), .create_preset = 11,
@@ -1719,9 +1798,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                     ? "DX12 · FSR -> DLSS SR · 1920x1080 -> 3840x2160"
                     : "DX12 · XeSS -> DLSS SR · 1920x1080 -> 3840x2160"),
             "a different target never replaces the actual render size or asserts why it differs");
-      check(fsr ? !shows_temporal_text(ui::Tr("Last size query"))
-                : report_row("Last size query", "1920x1080 -> 2560x1440"),
-            "only a known game mode can associate a mismatched input with a size recommendation");
+      check(!shows_temporal_text(ui::Tr("Last size query")) && !items.contains(setting_value_id(settings, target)),
+            "an unrelated process-level query cannot authorize controls on this output");
       check(report_row("NGX preset report", "K")
                 && shows_temporal_text(ui::Tr("NGX and the driver reported different presets."))
                 && report_row("Driver report", std::string(ui::Tr("DLSS SR preset")) + " M")
@@ -1751,7 +1829,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && (fsr ? !shows_temporal_text(ui::Tr("Game mode in use"))
                         : report_row("Game mode in use", ui::Tr("Balanced"))),
             "the application mode, translated DLSS mode and driver preset have independent evidence");
-      interaction = "real SR switch, preset and mode controls with a synthetic driver override";
+      interaction = "real SR switch and model controls, size transactions and a synthetic driver override";
     }
     const bool deblur = video_sr_snapshot && scenario.doc_role.empty() && scenario.language == 14;
     const auto* video_sr_receipt = (deblur ? "1920x1080 -> 1920x1080 · NR x1 -> VSR -> NR x1"
@@ -5114,7 +5192,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       profile::observed_snapshot = profile::Snapshot();
       profile::state.selected = std::string(profile::data::SLOT_IDS[slot]);
       settle();
-      Item target = (scenario.action == "official-context" ? find(ui::Tr("NR Lite")) : custom_slot_button(slot));
+      Item target = (scenario.action == "official-context" ? find(ui::Tr("Lite")) : custom_slot_button(slot));
       const auto center = target.rect.GetCenter();
       const int before = profile::active;
       io.AddMousePosEvent(center.x, center.y);
@@ -5177,7 +5255,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       profile::active = 0;
       profile::state.slots[0].overrides["NRIntensity"] = 0.625f;
       settle();
-      const auto lite_center = find(ui::Tr("NR Lite")).rect.GetCenter();
+      const auto lite_center = find(ui::Tr("Lite")).rect.GetCenter();
       io.AddMousePosEvent(lite_center.x, lite_center.y); frame();
       io.AddMouseButtonEvent(1, true); frame();
       io.AddMouseButtonEvent(1, false); frame(); settle();

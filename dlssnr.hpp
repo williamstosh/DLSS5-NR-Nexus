@@ -1510,6 +1510,7 @@ struct PresentTarget {
   ID3D12Resource* temporal_confidence = nullptr;
   uintptr_t swapchain_identity = 0;
   fg::xefg::OrdinaryPresentAttempt ordinary_attempt;
+  fg::xefg::OrdinaryPresentAttempt lite_attempt;
   PresentNrColorWrite* nr_color_write = nullptr;
   native_fg_input::Receipt* native_layers = nullptr;
   std::optional<temporal_backend::MotionSourceDx12> nr_motion_source;
@@ -1900,7 +1901,35 @@ struct StreamlineDx12GuideStates {
   }
 };
 
+struct PendingNativeOutput12;
+struct NativeFgViewScope12 {
+  output_framerate::NativeView receipt;
+  bool active = false, identified = false, conflict = false;
+
+  void Observe(bool success, output_framerate::OutputIdentity owner, uintptr_t buffer, uint64_t binding) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++fg::native_options::internal::view_diagnostics.ngx_fg;
+    if (success && owner && buffer && binding) ++fg::native_options::internal::view_diagnostics.ngx_bb;
+#endif
+    if (!active) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++fg::native_options::internal::view_diagnostics.fg_inner;
+#endif
+    if (!success || !owner || !buffer || !binding || (receipt.owner
+        && (receipt.owner != owner || receipt.buffer != buffer || receipt.binding != binding))) {
+      conflict = true;
+      return;
+    }
+    receipt.owner = owner;
+    receipt.buffer = buffer;
+    receipt.binding = binding;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++fg::native_options::internal::view_diagnostics.fg_direct;
+#endif
+  }
+};
 struct StreamlineOutputContext {
+  NativeFgViewScope12 fg_view;
   std::optional<uint32_t> viewport;
   uint32_t frame = 0;
   std::optional<output_framerate::NativeLegacySourceTag> legacy_source;
@@ -1911,6 +1940,7 @@ struct StreamlineOutputContext {
   bool camera_source_observed = false;
   bool camera_source_dx11 = false;
   bool native_sr_observed = false;
+  PendingNativeOutput12* output_ticket = nullptr;  // Borrowed within the outer Evaluate call.
   bool local_output_tagged = false;
   sl::Feature sr_feature = sl::kFeatureCommon;
   std::optional<uint32_t> sr_viewport;
@@ -3790,15 +3820,41 @@ inline stage_plan::Capabilities CurrentStageCapabilities(capability::Api api, bo
   };
 }
 
+// Published by the Slot owner. Render callbacks never read the mutable Slot JSON.
+inline std::atomic_bool lite_automatic_requested{false};
+
+inline bool LiteAutomaticRequested() noexcept {
+  return lite_automatic_requested.load(std::memory_order_acquire);
+}
+
+inline bool LiteAutomatic() noexcept;
+
 inline stage_plan::Plan RequestedStagePlan(bool ray_reconstruction, capability::Api api = capability::Api::UNKNOWN) {
   stage_plan::Configuration config{.pass_count = stack_passes.load(), .hook_point = hook_point.load()};
   for (uint32_t i = 0; i < kMaxNrPasses - 1; ++i) config.stages[i] = pass_stage[i].load();
-  return stage_plan::Build(config, CurrentStageCapabilities(
-      api != capability::Api::UNKNOWN ? api : CurrentExecutionApi(), ray_reconstruction));
+  const auto caps = CurrentStageCapabilities(
+      api != capability::Api::UNKNOWN ? api : CurrentExecutionApi(), ray_reconstruction);
+  auto plan = stage_plan::Build(config, caps);
+  if (plan.reason == stage_plan::Reason::RR_AFTER && LiteAutomatic()) {
+    if (caps.present_available) return stage_plan::LitePresent(plan);
+    plan.valid = false;
+    plan.reason = stage_plan::Reason::UNSUPPORTED_BACKEND;
+  }
+  return plan;
 }
 inline stage_plan::Plan RequestedStagePlan() {
   return RequestedStagePlan(stage_source_rr.load(std::memory_order_relaxed));
 }
+// An automatic candidate does not make Present the selected game hook.
+// In particular, neither the FG provider nor the application's SR changes.
+inline bool LitePresentCandidate() noexcept {
+  return enabled.load(std::memory_order_relaxed) && LiteAutomatic()
+      && !vulkan_present_seen.load(std::memory_order_relaxed) && (!D3D11OnlySession() || Dx11NativeRoute());
+}
+
+inline void ReserveLiteRender(const void* device, uintptr_t output, ID3D12GraphicsCommandList* list);
+inline bool TakeLitePresent(fg::xefg::OrdinaryPresentAttempt attempt);
+
 inline bool NeedsPresentNrGroup() {
   if (!enabled.load(std::memory_order_relaxed)) return false;
   const auto plan = RequestedStagePlan();
@@ -4036,6 +4092,16 @@ inline std::atomic_bool chained_temporal_history = defaults::kChainedHistory;
 // avoids the low-res Color contract the signed runtime rejects outright.
 inline std::atomic_bool nr_follow_input_res = defaults::kFollowInputRes;
 inline std::atomic<float> nr_resolution_scale = defaults::kResolutionScale;
+
+// A manual resolution edit can precede Slot observation, in particular
+// while an FG edit is pending. Never replace that edit with the 50% fallback.
+inline bool LiteAutomatic() noexcept {
+  return LiteAutomaticRequested() && stack_passes.load(std::memory_order_relaxed) == 1
+      && hook_point.load(std::memory_order_relaxed) == kHookRender
+      && !nr_follow_input_res.load(std::memory_order_relaxed)
+      && nr_resolution_scale.load(std::memory_order_relaxed) == profiles::kLiteResolutionScale;
+}
+
 inline std::atomic_bool nr_adaptive_enabled{false};
 inline std::atomic_bool nr_foveated_enabled{false};
 struct FoveatedLayoutState {
@@ -14850,7 +14916,7 @@ inline capability::Input FrozenGroupGeometry(const stage_plan::Plan& plan, const
     for (uint32_t pass = 0; pass < plan.pass_count; ++pass) input.plan.effective[pass] = group.stage;
   }
   input.mode = capability::GeometryMode::EXECUTION;
-  const auto main = EffectivePassResolution(0);
+  const auto main = stage_plan::StageResolution(plan, EffectivePassResolution(0));
   input.main_resolution = {.follow_input = main.follow_input, .scale = main.scale};
   for (uint32_t pass = 1; pass < kMaxNrPasses; ++pass) {
     const auto settings = EffectivePassResolution(pass);
@@ -17683,8 +17749,16 @@ inline bool RecordInline(
       || !IsSupportedInjectionCommandList(command_list)) {
     return false;
   }
-  const auto plan = (present != nullptr && present->stage_execution_plan != nullptr
+  auto plan = (present != nullptr && present->stage_execution_plan != nullptr
       ? *present->stage_execution_plan : EvaluationStagePlan(handle, present == nullptr));
+  if (present != nullptr && present->lite_attempt) {
+    if (!LiteAutomatic() || prepare_models_only || !TakeLitePresent(present->lite_attempt)) return false;
+    plan = stage_plan::LitePresent(plan);
+    if (!stage_plan::UsesLitePresent(plan)) return false;
+  } else if (LiteAutomatic() && (present == nullptr || !present->video_group)) {
+    // No implicit Upscaled fallback, including the Streamline-only route.
+    return false;
+  }
   if (!StagePlanAdmitted(plan)) return false;
   const auto execution_stage = (present != nullptr ? stage_plan::Stage::PRESENT : stage_plan::Stage::UPSCALED);
   const auto group = (present != nullptr && present->video_group ? *present->video_group
@@ -18620,8 +18694,13 @@ inline bool RecordInline(
   for (uint32_t pass = 0; pass < requested_stack; ++pass) {
     auto& observed = stage_stats.pass_resolutions[group.begin + pass];
     observed = {};
-    ComputeNrWorkingResolution(width, height, current.input_width, current.input_height,
-                               observed.requested_width, observed.requested_height, group.begin + pass);
+    if (stage_plan::UsesLitePresent(plan)) {
+      observed.requested_width = stage_stats.requested_work_width;
+      observed.requested_height = stage_stats.requested_work_height;
+    } else {
+      ComputeNrWorkingResolution(width, height, current.input_width, current.input_height,
+                                 observed.requested_width, observed.requested_height, group.begin + pass);
+    }
     pass_widths[pass] = nr_input_width;
     pass_heights[pass] = nr_input_height;
     if (independent_pair && pass == 1) {
@@ -21668,6 +21747,7 @@ inline constexpr D3D12_RESOURCE_STATES kPreSrReadable =
 // Original game color pointer carried across the game's evaluate; restored by
 // RestorePreSrColor immediately after real() returns.
 struct PreSrSwap {
+  uintptr_t lite_output = 0;
   ID3D12Resource* color = nullptr;
   // NR's result, the stand-in `color` was swapped for (kPreSrReadable).  The
   // D3D11 bridge copies it into its color twin: a D3D11 block cannot be
@@ -21991,6 +22071,18 @@ inline bool RecordInlinePreSR(
     }
     device->Release();
     return false;
+  }
+
+  // The actual Render node has passed input, region and format checks.
+  // Own it before model creation, edit reuse or a partial recording.
+  if (preparing_adaptive_frame == nullptr && LiteAutomatic()) {
+    if (swap.look_bridge_source != nullptr) {
+      ReserveLiteRender(swap.look_bridge_source->device11_identity, swap.lite_output, nullptr);
+    } else {
+      const auto output = GetD3D12Resource(game_parameters, NVSDK_NGX_Parameter_Output);
+      ReserveLiteRender(renodx::utils::directx::NativeIdentity(device),
+                        reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output)), command_list);
+    }
   }
 
   // Evidence probe: does this title anchor its color buffer through NGX?  A
@@ -23839,7 +23931,7 @@ inline bool ProcessStreamlineInline(
   // finished DLSS output.  With the pre-SR insertion point selected the two
   // are mutually exclusive, exactly as for the NGX evaluate path - except for
   // Ray Reconstruction, which keeps the after insertion point (PreSrTakes).
-  if (nr_before_upscale.load() && streamline_feature != sl::kFeatureDLSS_RR) {
+  if (nr_before_upscale.load() && streamline_feature != sl::kFeatureDLSS_RR && !LiteAutomatic()) {
     return false;
   }
   if (capture.color.resource != nullptr) {
@@ -24394,6 +24486,12 @@ inline void ObservePresentDlssEvaluate(const NVSDK_NGX_Parameter* parameters);
 // Only native D3D12 SuperSampling with a registered create token and a
 // successful outer Evaluate qualifies. RR and SL calls remain separate.
 struct NativeSrTrace12 {
+  uint64_t link_candidates = 0, link_queued = 0, link_unmatched = 0, link_conflicts = 0, link_expired = 0;
+  uint64_t link_direct = 0, link_tag = 0, link_marker = 0, link_no_view = 0, link_no_frame = 0, link_wrong_frame = 0;
+  uint64_t link_outer_failed = 0, link_no_scope = 0, link_marker_seen = 0, link_marker_same = 0;
+  uint64_t link_no_output = 0, link_status_changed = 0;
+  uint64_t link_no_viewport = 0, link_unbound = 0, link_other_owner = 0, link_zero = 0, link_rebound = 0;
+  uint64_t link_preserved = 0, link_late = 0, link_fg = 0, link_stale_view = 0;
   uint64_t successes = 0, failures = 0, no_token = 0, rr_successes = 0;
   uint64_t rr_failures = 0, rr_generation = 0, rr_routed = 0, rr_exact = 0, rr_device_only = 0;
   int64_t rr_last_ns = 0;
@@ -24482,6 +24580,30 @@ struct StandaloneSrObservation {
     if (configuration != 0 && NVSDK_NGX_SUCCEED(result)) returned_ns = SteadyNowNs();
   }
 };
+
+// A native evaluation can finish between two application callbacks. Preserve
+// the particular source receipt rather than sampling a newer global status.
+enum class NativeOutputProof12 { NONE, OUTPUT, FRAME_TAG, PRESENT_START, FRAME_GENERATION };
+struct NativeOutput12 {
+  uint64_t sequence = 0, binding = 0;
+  int64_t fg_view_ns = 0;
+  StandaloneSrObservation observation;
+  sr::Status status;
+  sr::DriverStatus driver;
+  NativeOutputProof12 proof = NativeOutputProof12::NONE;
+};
+struct PendingNativeOutput12 {
+  NativeOutput12 value;
+  output_framerate::SourceIdentity source;
+  std::optional<uint32_t> viewport;
+  uint32_t frame = 0;
+  uint64_t binding = 0;
+  bool multiple = false;
+};
+
+// A completed game call is useful even when the game owns its offscreen
+// composition. It conveys no window, guide, FG or size-control rights.
+inline PendingNativeOutput12 last_game_call12;  // runtime_mutex
 
 inline StandaloneSrObservation BeginStandaloneSrObservation(bool source_owner) {
   if (!source_owner || (!EffectiveIndependentFgEnabled() && !PresentSrRequested())) return {};
@@ -24797,7 +24919,9 @@ inline void ObserveNativeGameSrEvaluationLocked(FeatureState* contract, NVSDK_NG
     return;
   }
   if (activity && activity->returned_ns && contract->game_sr_evaluated) activity->sr_token = contract->sr_binding.token;
-  sr::ObserveEvaluation(contract->sr_binding, parameters, result, SteadyNowNs());
+  const bool native_return = activity && activity->returned_ns && api == sr::Api::DX12
+      && contract->sr_binding.source == sr::Source::NATIVE;
+  sr::ObserveEvaluation(contract->sr_binding, parameters, result, native_return ? activity->returned_ns : SteadyNowNs());
 }
 
 inline void ObserveGameSrEvaluation(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters,
@@ -24808,9 +24932,12 @@ inline void ObserveGameSrEvaluation(const NVSDK_NGX_Handle* handle, const NVSDK_
     const auto api = contract.source_device11_identity ? sr::Api::DX11 : sr::Api::DX12;
     ObserveNativeGameSrEvaluationLocked(&source->second, contract.source_feature, parameters, result, true, api, activity);
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (contract.source_type_confirmed && api == sr::Api::DX12) {
+    if (contract.source_type_confirmed && api == sr::Api::DX12
+        && (contract.source_feature != kFeatureDlssd || !sr::SourceScope::current)) {
       native_sr_trace12.Observe(contract.source_feature, contract.sr_binding, result, contract.source_generation,
-                                contract.source_feature == kFeatureDlssd && parameters ? last_native_rr.size : scene_feed::SrSize{});
+                                contract.source_feature == kFeatureDlssd && parameters && NVSDK_NGX_SUCCEED(result)
+                                    && contract.source_generation && contract.source_generation == last_native_rr.generation
+                                    ? last_native_rr.size : scene_feed::SrSize{});
     }
 #endif
   }
@@ -28301,6 +28428,11 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureSlot(
     RestoreNativePreFg(command_list, parameters, prefg_hudless, NVSDK_NGX_SUCCEED(result), handle,
                        prefg_backbuffer_replaced, &prefg_bindings);
   }
+  if (frame_generation && source_scope.owner) {
+    const bool original = NVSDK_NGX_SUCCEED(result) && !prefg_backbuffer_replaced && native_receipt_output == native_output;
+    streamline_output_context.fg_view.Observe(original, native_output, reinterpret_cast<uintptr_t>(native_source_identity),
+                                              native_binding_generation.value_or(0));
+  }
   if (native_binding_generation.has_value() && source_scope.owner) {
     uint32_t count = 0;
     const bool declared = GetUIntIfPresent(parameters, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, &count);
@@ -28702,6 +28834,11 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedEvaluateFeatureCSlot(
     if (!native_receipt_output && source_scope.owner) prefg_bindings.original_phase = native_original_phase;
     RestoreNativePreFg(command_list, parameters, prefg_hudless, NVSDK_NGX_SUCCEED(result), handle,
                        prefg_backbuffer_replaced, &prefg_bindings);
+  }
+  if (frame_generation && source_scope.owner) {
+    const bool original = NVSDK_NGX_SUCCEED(result) && !prefg_backbuffer_replaced && native_receipt_output == native_output;
+    streamline_output_context.fg_view.Observe(original, native_output, reinterpret_cast<uintptr_t>(native_source_identity),
+                                              native_binding_generation.value_or(0));
   }
   if (native_binding_generation.has_value() && source_scope.owner) {
     uint32_t count = 0;
@@ -29490,7 +29627,9 @@ inline bool OutputRequested() noexcept {
 }
 
 inline bool OwnsNr() noexcept {
-  if (!OutputRequested() || !enabled.load() || hook_point.load() != kHookPresent) return false;
+  if (!OutputRequested() || !enabled.load()) return false;
+  if (LiteAutomatic()) return true;
+  if (hook_point.load() != kHookPresent) return false;
   const auto plan = RequestedStagePlan();
   return plan.valid && !plan.mixed && plan.At(stage_plan::Stage::PRESENT).count == plan.pass_count;
 }
@@ -30193,12 +30332,29 @@ inline sl::Result HookedStreamlineEvaluate(
   }
   const uint64_t nr_before = successful_evaluations.load();
   const auto& sr_context = streamline_output_context;
-  const bool observe_public = observe_output && command_buffer && sr_context.viewport && PresentSrRequested()
+  auto& fg_view = streamline_output_context.fg_view;
+  if (feature == sl::kFeatureDLSS_G && PresentSrRequested() && !InsideDirectCall() && !sr::SourceScope::current) {
+    fg_view.active = true;
+    fg_view.receipt.frame = static_cast<uint32_t>(frame);
+    VisitStreamlineLocalTags(inputs, num_inputs, [&](uint32_t view) {
+      if (fg_view.identified && fg_view.receipt.viewport != view) fg_view.conflict = true;
+      fg_view.receipt.viewport = view;
+      fg_view.identified = true;
+    }, [](const sl::ResourceTag&) {});
+#if defined(NR_NEXUS_DEV_CONTROL)
+    ++fg::native_options::internal::view_diagnostics.fg;
+    if (fg_view.identified && !fg_view.conflict) ++fg::native_options::internal::view_diagnostics.fg_view;
+#endif
+  }
+  const bool observe_native = observe_output && sr_context.viewport && PresentSrRequested()
       && !InsideDirectCall() && !sr::SourceScope::current;
+  const bool observe_public = observe_native && command_buffer;
   const auto configuration = observe_public ? configuration_generation.load(std::memory_order_relaxed) : 0;
   const auto revision = observe_public ? streamline_sr_revision.load(std::memory_order_acquire) : 0;
   const auto framed = observe_public && !sr_context.local_output_tagged
       ? output_framerate::CaptureNativeFramedSourceTag(*sr_context.viewport, sr_context.frame) : std::nullopt;
+  PendingNativeOutput12 native_output;
+  if (observe_native) streamline_output_context.output_ticket = &native_output;
   // Its NGX turn (ngx_serial.hpp): sl.dlss evaluates NGX inside.
   const sl::Result result = [&] {
     auto& context = streamline_output_context;
@@ -30264,6 +30420,32 @@ inline sl::Result HookedStreamlineEvaluate(
     }
     return result;
   }();
+  streamline_output_context.output_ticket = nullptr;
+  if (std::exchange(fg_view.active, false) && result == sl::Result::eOk && fg_view.identified
+      && !fg_view.conflict && fg_view.receipt.owner) {
+    GuardHook([&] {
+      fg_view.receipt.observed_ns = SteadyNowNs();
+      if (output_framerate::ObserveNativeFgView(fg_view.receipt)) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+        ++fg::native_options::internal::view_diagnostics.fg_published;
+#endif
+        ConfirmDeferredNativeView12(fg_view.receipt.owner);
+      }
+    });
+  }
+  if (native_output.value.observation.returned_ns) {
+    GuardHook([&] {
+      RuntimeLock lock(runtime_mutex);
+      if (result == sl::Result::eOk && sr_context.source == native_output.source && !sr_context.source_ambiguous) {
+        QueueNativeOutput12(native_output);
+      }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      else {
+        ++native_sr_trace12.link_outer_failed;
+      }
+#endif
+    });
+  }
   if (result == sl::Result::eOk) {
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (feature == sl::kFeatureDLSS_RR) {
@@ -34824,7 +35006,7 @@ inline bool ResolveDx12HostColorTurn(reshade::api::command_queue* queue, reshade
   // An ordinary DX12 Present can have host or add-on producers even without
   // Nexus frame generation. On a matching direct-color runtime, give them
   // the same effects boundary as a Nexus frontend.
-  if (!enabled.load(std::memory_order_relaxed) || (!PresentHookServes(false) && !auto_fallback)) {
+  if (!enabled.load(std::memory_order_relaxed) || (!PresentHookServes(false) && !auto_fallback && !LitePresentCandidate())) {
     std::shared_ptr<temporal_backend::client::Module> module;
     {
       std::shared_lock lock(temporal_backend::client::modules.mutex);
@@ -34872,7 +35054,7 @@ inline void RunHostEffectsColor(reshade::api::effect_runtime* runtime, const pre
   if (event != nullptr) {
     // An independent frontend can own a source-only turn when NR is off.
     // Its final color capture belongs at the overlay, regardless of this FX.
-    if (!enabled.load(std::memory_order_relaxed) || (!PresentHookServes(false) && !found->auto_fallback)
+    if (!enabled.load(std::memory_order_relaxed) || (!PresentHookServes(false) && !found->auto_fallback && !LitePresentCandidate())
         || !event->Selected(runtime, found->queue, found->backbuffer, found->marker)) return;
   }
   const auto turn = *found;
@@ -35297,7 +35479,7 @@ inline void OnPresent(
   // Arm NGX serialization before selecting the color turn for this Present.
   // A game call either saw it armed and locked, or is counted and drained
   // when RunPresentPath reads unlocked_in_flight (ngx_serial.hpp).
-  ngx_serial::armed.store(PresentHookServes() || experimental_present_chain.load()
+  ngx_serial::armed.store(PresentHookServes() || LitePresentCandidate() || experimental_present_chain.load()
                           || EffectiveNativeDlaaEnabled());
   bool after_producers = false;
   if (observe_dx11_temporal && swapchain != nullptr && temporal_device == swapchain->get_device()
@@ -36070,8 +36252,7 @@ struct Setting {
     } else {
       persist(b->load());
     }
-    if (const auto* rule = presets::FindRule(key); rule != nullptr
-        && (rule->category == presets::FieldRule::QUALITY || rule->category == presets::FieldRule::MULTIPASS)) {
+    if (const auto* rule = presets::FindRule(key); rule && profiles::ManagedField(*rule)) {
       profile_commit_epoch.fetch_add(1, std::memory_order_relaxed);
     }
   }
@@ -37299,6 +37480,13 @@ inline std::string FormatConfigurationCapabilityError(const presets::Json& value
     message = std::string(conflict) + "\n" + message;
   }
   return message;
+}
+
+inline presets::Json LitePresentSettings(presets::Json settings) {
+  settings["NRHookPoint"] = kHookPresent;
+  settings["NRFollowInputRes"] = false;
+  settings["NRResolutionScale"] = .50f;
+  return settings;
 }
 
 inline bool ValidateConfigurationCapability(const presets::Json& values, std::string* error) {
@@ -38870,7 +39058,7 @@ inline void DrawCarrierSrStatus(const ui::PanelText& text, const sr::video::Obse
   } else if (status.state == State::FAILED || status.state == State::UNAVAILABLE || status.state == State::UNSUPPORTED) {
     ImGui::TextWrapped("%s", text.Tr("DLSS SR could not process this frame."));
     if (status.sdk_result) ui::ItemTooltip("0x%08X", status.sdk_result);
-  } else if (status.state != State::ACTIVE || !status.accepted) {
+  } else if (!video::ConfirmedCarrierSize(status).Valid()) {
     ImGui::TextWrapped("%s", text.Tr(status.state == State::OFF ? "Off" : "Waiting for first valid frame"));
   } else {
     std::string order = "DLSS SR";
@@ -38904,10 +39092,11 @@ struct SrOutputStatus {
   uint64_t sr_token = 0;
   uintptr_t device = 0;
   bool rr = false;
+  bool last_call = false;
 
   std::string FormatLine() const {
     std::string line = path ? ui::Tr(path) : "";
-    if (size.Valid()) {
+    if (size.render_width && size.render_height && size.output_width && size.output_height) {
       line += " · " + std::to_string(size.render_width) + "x" + std::to_string(size.render_height)
           + " -> " + std::to_string(size.output_width) + "x" + std::to_string(size.output_height)
           + " · " + RenderRatioLabel(size);
@@ -38933,7 +39122,7 @@ inline const char* PresentSrReason(std::string_view reason, bool pending) {
 }
 
 inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_t now, const PresentStream* stream,
-                                        const vk::PresentDlaaReceipt* vulkan) {
+                                        const vk::PresentDlaaReceipt* vulkan, NativeOutput12* native = nullptr) {
   using scene_feed::Consumer;
   const auto recent = [&](int64_t time) {
     return time > 0 && now >= time && now - time <= scene_feed::MAX_AGE_NS;
@@ -38971,6 +39160,16 @@ inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_
         && activity.nr_pair_sequence == stream->application_sequence && nr.sequence == activity.nr_pair_sequence
         && scene.Recent(Consumer::NR, now) && nr.motion == scene_feed::Source::GAME && nr.depth == scene_feed::Source::GAME
         && (game.source == sr::Source::FFX || game.source == sr::Source::XESS) && game.size.Valid();
+    const auto* last = LastConfirmedNativeOutput12(*stream, now);
+    if (last && last->sequence == stream->application_sequence
+        && (!observed || last->observation.returned_ns >= game.returned_ns)) {
+      if (native) *native = *last;
+      const auto& sample = last->observation;
+      const char* label = sample.rr_generation ? "DLSS Ray Reconstruction"
+          : !sample.size.Valid() ? "DLSS SR" : sample.size.NativeSize() ? "In-game DLAA" : "In-game DLSS SR";
+      return {label, sample.size.Valid() ? nullptr : "Render size not reported", sample.size, false,
+              sample.sr_token, stream->application_output.device, sample.rr_generation != 0};
+    }
     if (observed && (game.exact_output || linked)) {
       const auto* label = game.original_sdk ? (game.source == sr::Source::XESS ? "XeSS" : "FSR")
           : game.source == sr::Source::FFX ? "FSR -> DLSS SR" : game.source == sr::Source::XESS ? "XeSS -> DLSS SR"
@@ -38979,11 +39178,30 @@ inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_
               game.size.Valid() ? nullptr : "Render size not reported", game.size, false,
               game.original_sdk ? 0 : game.sr_token, stream->application_output.device, game.rr_generation != 0};
     }
-    if (upstream) return {"Game or mod", "Waiting for evidence"};
-    if (stream->present_sr == PresentSrChoice::GAME_TEMPORAL) return {"Temporal pass unconfirmed"};
-    if (stream->present_sr == PresentSrChoice::DLAA && stream->dlaa.accepted && recent(stream->dlaa.accepted_ns)) {
+    if (!upstream && stream->present_sr == PresentSrChoice::DLAA && stream->dlaa.accepted
+        && recent(stream->dlaa.accepted_ns) && (!last || stream->dlaa.accepted_ns >= last->observation.returned_ns)) {
       return {"Present DLAA", nullptr, recent_sr && scene.plan.demand.sr_requires_flow ? scene.sr_size : scene_feed::SrSize{}};
     }
+    // A generated presentation need not have a new source evaluation. Keep
+    // the last linked base frame visible without making it the current owner.
+    if (last && last->sequence < stream->application_sequence
+        && (!observed || ((game.rr_generation != 0 && game.rr_generation == last->observation.rr_generation)
+                          || (game.sr_token != 0 && game.sr_token == last->observation.sr_token)))) {
+      if (native) *native = *last;
+      const auto& sample = last->observation;
+      return {sample.rr_generation ? "Last Ray Reconstruction call" : "Last DLSS SR call",
+              sample.size.Valid() ? nullptr : "Render size not reported", sample.size, false,
+              sample.sr_token, stream->application_output.device, sample.rr_generation != 0, true};
+    }
+    if (const auto* call = RecentNativeGameCall12(*stream, now)) {
+      if (native) *native = *call;
+      const auto& sample = call->observation;
+      return {sample.rr_generation ? "Last Ray Reconstruction call" : "Last DLSS SR call",
+              sample.size.Valid() ? nullptr : "Render size not reported", sample.size,
+              false, 0, 0, sample.rr_generation != 0, true};
+    }
+    if (upstream) return {"Game or mod", "Waiting for evidence"};
+    if (stream->present_sr == PresentSrChoice::GAME_TEMPORAL) return {"Temporal pass unconfirmed"};
   }
   if (vulkan) {
     const std::string_view reason = vulkan->status.reason ? vulkan->status.reason : "";
@@ -39004,12 +39222,12 @@ inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_
   if (sr::video::Requested()) return {"VSR uses this output."};
   if (!sr::AllowPresentDlaa()) return {"Present SR", "No lower-resolution input"};
   if (vulkan) {
-    return {"Present DLAA", PresentSrReason(vulkan->status.reason ? vulkan->status.reason : "",
+    return {"Present SR", PresentSrReason(vulkan->status.reason ? vulkan->status.reason : "",
         vulkan->status.result == native_dlaa::ResultVk::BUSY || vulkan->status.result == native_dlaa::ResultVk::READY)};
   }
   if (stream && recent(stream->application_time_ns) && stream->present_sr != PresentSrChoice::OFF) {
     const auto& call = stream->dlaa.status;
-    return {"Present DLAA", PresentSrReason(call.reason ? call.reason : "",
+    return {"Present SR", PresentSrReason(call.reason ? call.reason : "",
         call.result == native_dlaa::Result::BUSY || call.result == native_dlaa::Result::READY)};
   }
   return {"Waiting for first valid frame"};
@@ -39021,7 +39239,7 @@ inline const PresentStream* SrOutputStream(const output_framerate::OutputIdentit
   return entry != present_streams.end() ? &entry->second : nullptr;
 }
 
-inline SrOutputStatus ReadSrOutput(reshade::api::effect_runtime* runtime) {
+inline SrOutputStatus ReadSrOutput(reshade::api::effect_runtime* runtime, NativeOutput12* native = nullptr) {
   const auto* device = runtime ? runtime->get_device() : nullptr;
   if (device && device->get_api() == reshade::api::device_api::vulkan && runtime->get_back_buffer_count()) {
     const auto sample = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(device->get_native()),
@@ -39033,86 +39251,114 @@ inline SrOutputStatus ReadSrOutput(reshade::api::effect_runtime* runtime) {
   }
   if (const auto output = MatchRuntimeOutput(runtime)) {
     RuntimeTryLock lock(runtime_mutex);
-    if (lock.owns_lock()) return DescribeSrOutput(scene_feed::Read(output), SteadyNowNs(), SrOutputStream(output), nullptr);
+    if (lock.owns_lock()) return DescribeSrOutput(scene_feed::Read(output), SteadyNowNs(), SrOutputStream(output), nullptr, native);
   }
   return {};
 }
 
-inline void DrawDlssSrOptions(const ui::PanelText& text) {
-  DrawDlssSrPreset(text);
-  ChoiceSetting(text, kSetDlssSrMode, "Target quality", kDlssSrTargetModes,
-      "Choose the desired rendering quality. The game controls which sizes it supports.", {}, {}, true);
-  ToggleSetting(text, kSetDlssSrUnifiedRatio, "Unified ratio",
-      "Use one ratio for all game modes. Turn this off to use the saved ratio for each mode.", true);
-  const Setting* ratio = nullptr;
-  if (sr::unified_ratio.load()) {
-    ratio = &kSetDlssSrGlobalRatio;
-  } else {
-    ChoiceSetting(text, kSetDlssSrQuality, "Game mode to edit", kDlssSrGameModes,
-        "Select the game mode to adjust. This does not change the mode selected in the game.", {}, {}, true);
-    if (const auto edit = dlss_sr_edit_mode.load(); edit > 0 && edit < std::size(kDlssSrGameModes)) {
-      ratio = &kSetDlssSrRatios[edit - 1];
-    }
+inline bool CommitSrResolution(uint32_t mode, uint32_t points, std::string* error);
+
+inline sr::SizeCapability CurrentSizeCapability(const sr::Status& status, const SrOutputStatus& output, int64_t now) {
+  if (!output.sr_token || !output.size.Valid()
+      || status.render_width != output.size.render_width || status.render_height != output.size.render_height) return {};
+  return sr::SizingFor(status, output.sr_token, output.device,
+                       {output.size.output_width, output.size.output_height}, now);
+}
+
+inline void DrawSrResolution(const ui::PanelText& text, const sr::SizeCapability& capability,
+                             sr::Source source, const scene_feed::SrSize& size) {
+  const auto range = capability.PreciseRange();
+  const bool controllable = capability.modes && (range || source == sr::Source::FFX);
+  const auto mode = sr::requested_mode.load();
+  const bool uniform = sr::unified_ratio.load();
+  const auto points = uniform ? sr::global_ratio.load() : 0u;
+  const bool saved_modes = !uniform && std::ranges::any_of(sr::game_ratios, [](const auto& entry) {
+    return entry.load() != 0;
+  });
+  const bool manual = mode || points || saved_modes;
+  const char* tip = controllable
+      ? "Select a quality mode or drag for an exact percentage. Either choice replaces the current size request."
+      : "The game sets the render size. Only the current ratio is shown.";
+  const std::string preview = points ? FormatDlssSrPercent(points)
+      : saved_modes ? text.Tr("Saved per-mode ratios")
+      : mode && mode < std::size(kDlssSrTargetModes) ? text.Tr(kDlssSrTargetModes[mode]) : text.Tr("Follows the game");
+  const auto actual = RenderRatioLabel(size);
+  const auto* label = controllable ? "Render resolution" : "Actual render ratio";
+  ImGui::PushID(kSetDlssSrMode.key);
+  if (text.modern) ui::RowLabel(label, tip, true);
+  else {
+    ui::ControlLabel(text.Tr(label));
+    ui::ItemTooltip("%s", text.Tr(tip));
   }
-  if (ratio) {
-    const auto* label = presets::FindRule(ratio->key)->label;
-    constexpr auto* tip = "Percentage of output width and height. The game may need to query the size again after you reselect upscaling or restart.";
-    ImGui::PushID(ratio->key);
-    if (text.modern) {
-      ui::RowLabel(label, tip, true);
-    } else {
-      ui::ControlLabel(text.Tr(label));
-      ui::ItemTooltip("%s", text.Tr(tip));
+  static std::string error;
+  const auto commit = [&](uint32_t target, uint32_t ratio) {
+    error.clear();
+    if (!CommitSrResolution(target, ratio, &error) && error.empty()) error = "Invalid value";
+  };
+  if (!controllable) {
+    ImGui::TextWrapped("%s", actual.empty() ? text.Tr("Waiting for first valid frame") : actual.c_str());
+    if (manual) {
+      ui::RowLabel("Manual override", nullptr, true);
+      ImGui::TextWrapped("%s", preview.c_str());
     }
-    const auto stored = static_cast<uint32_t>(ratio->Get());
-    const auto preview = (stored ? FormatDlssSrPercent(stored) : std::string(text.Tr("Game default")));
-    if (ImGui::BeginCombo("##value", preview.c_str(), ImGuiComboFlags_HeightLarge)) {
-      if (ImGui::Selectable(text.Tr("Game default"), stored == 0)) {
-        ratio->Commit(0.f);
+  } else if (ImGui::BeginCombo("##value", preview.c_str(), ImGuiComboFlags_HeightLarge)) {
+    if (ImGui::Selectable(text.Tr("Follows the game"), !manual)) commit(0, 0);
+    for (uint32_t index = 1; index <= sr::GAME_MODE_COUNT; ++index) {
+      const auto target = static_cast<sr::GameMode>(index - 1);
+      if (!capability.Allows(target, source)) continue;
+      if (ImGui::Selectable(text.Tr(kDlssSrTargetModes[index]), mode == index && !points && !saved_modes)) {
+        commit(index, 0);
       }
-      for (uint32_t choice : {3333u, 5000u, 5800u, 6667u, 7692u, 10000u}) {
-        if (ImGui::Selectable(FormatDlssSrPercent(choice).c_str(), choice == stored)) {
-          ratio->Commit(static_cast<float>(choice));
-        }
-      }
+    }
+    if (range) {
       ImGui::Separator();
       ImGui::TextWrapped("%s", text.Tr("Custom ratio"));
+      const float initial = points ? points * .01f : size.Valid() ? 100.f * size.render_width / size.output_width
+                                                               : range.first * .01f;
+      const float lower = range.first * .01f, upper = range.last * .01f;
+      const auto drag = ImGui::GetID("##percent");
+      auto* storage = ImGui::GetStateStorage();
+      float percent = storage->GetFloat(drag, std::clamp(initial, lower, upper));
       ImGui::SetNextItemWidth(-1.f);
-      float value = (stored ? static_cast<float>(stored) / 100.f : 66.67f);
-      if (ImGui::SliderFloat("##percent", &value, 33.33f, 100.f, "%.2f%%", ImGuiSliderFlags_AlwaysClamp)) {
-        if (slider_pending != ratio) SettleSlider(true);
-        ratio->Store(std::round(value * 100.f));
-        slider_pending = ratio;
+      const bool edited = ImGui::SliderFloat("##percent", &percent, lower, upper, "%.2f%%", ImGuiSliderFlags_AlwaysClamp);
+      const bool active = ImGui::IsItemActive();
+      if ((edited && !active) || ImGui::IsItemDeactivatedAfterEdit()) {
+        commit(0, std::clamp(static_cast<uint32_t>(std::lround(percent * 100.f)), range.first, range.last));
       }
-      SettleSlider(false);
-      ImGui::EndCombo();
+      storage->SetFloat(drag, active || edited ? percent : std::clamp(initial, lower, upper));
     }
-    if (text.modern && ratio->Modified() && ui::ResetButton("reset", "Game default")) {
-      ratio->Commit(0.f);
-    }
-    ImGui::PopID();
+    ImGui::EndCombo();
   }
+  if (manual && ui::ResetButton("reset", text.Tr("Follows the game"))) commit(0, 0);
+  if (!error.empty()) ImGui::TextWrapped("%s", text.Tr(error.c_str()));
+  ImGui::PopID();
 }
 
 inline void DrawUnifiedDlssSr(const ui::PanelText& text, reshade::api::effect_runtime* runtime) {
   ToggleSetting(text, kSetUnifiedDlssSr, "Unified DLSS SR",
       "Use game or mod upscaling, replace a verified game TAA pass, or process the final image when supported.", true);
   const bool requested = sr::enabled.load();
-  if (requested) DrawDlssSrOptions(text);
   if (bridge::IsCarrierProcess()) {
     if (!requested) return;
     if (!video::CarrierSrRequested()) {
       ImGui::TextWrapped("%s", text.Tr("VSR uses this output."));
       return;
     }
-    ImGui::TextWrapped("%s", text.Tr("Present cannot lower the game's rendering resolution."));
+    DrawDlssSrPreset(text);
+    const auto present = sr::video::SnapshotPresentSr();
+    const auto size = video::ConfirmedCarrierSize(present);
+    ui::RowLabel("Actual render ratio", "Present cannot lower the game's rendering resolution.", true);
+    ImGui::TextWrapped("%s", size.Valid() ? RenderRatioLabel(size).c_str() : text.Tr("Waiting for first valid frame"));
     static constexpr const char* passes[] = {"0", "1", "2", "3", "4"};
     ChoiceSetting(text, kSetVideoSrPassesBefore, "NR passes before DLSS SR", passes,
         "Only Present passes count. Choose 0 for DLSS SR first. Values above the pass count put DLSS SR last.", {}, {}, true);
-    DrawCarrierSrStatus(text, sr::video::SnapshotPresentSr());
+    DrawCarrierSrStatus(text, present);
     return;
   }
-  const auto status = sr::Snapshot();
+  NativeOutput12 native{};
+  const auto output = requested ? ReadSrOutput(runtime, &native) : SrOutputStatus{};
+  const bool linked = native.status.active && native.status.token && native.observation.sr_token == native.status.token;
+  const auto status = linked ? sr::WithPendingSettings(native.status) : sr::Snapshot();
   const auto draw_version = [&] {
     ui::RowLabel("DLSS SR version", nullptr, true);
     const auto& version = status.runtime;
@@ -39133,13 +39379,37 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text, reshade::api::effect_ru
   if (status.pending) {
     ImGui::TextWrapped("%s", text.Tr("Changes apply when DLSS restarts. Toggle upscaling in the game or restart the game."));
   }
-  const auto output = requested ? ReadSrOutput(runtime) : SrOutputStatus{};
-  if (output.path) {
+  const auto rr = ReadLastNativeRr();
+  const auto now = SteadyNowNs();
+  const bool latest_rr = requested && rr.generation && rr.observed_ns > 0 && now >= rr.observed_ns
+      && now - rr.observed_ns <= scene_feed::MAX_AGE_NS && (!status.active || rr.observed_ns >= status.evaluated_ns);
+  // A process-wide RR call does not own a different window. Keep it as
+  // an explicitly labelled diagnostic only when this window has no result.
+  const bool last_rr_only = latest_rr && !output.sr_token && !output.in_game_write && !output.size.Valid();
+  if (output.rr || last_rr_only) {
+    const auto shown = output.rr ? output : SrOutputStatus{"DLSS Ray Reconstruction",
+        rr.size.Valid() ? nullptr : "Render size not reported", rr.size};
+    ui::RowLabel(output.rr && !output.last_call ? "Current SR path" : "Last Ray Reconstruction call", nullptr, true);
+    const auto rr_line = SrOutputStatus{"DLSS Ray Reconstruction", shown.detail, shown.size}.FormatLine();
+    ImGui::TextWrapped("%s", rr_line.c_str());
+    ui::RowLabel("DLSS SR model", nullptr, true);
+    ImGui::TextWrapped("%s · %s", text.Tr("Ray Reconstruction uses its own model."), text.Tr("Unconfirmed"));
+    if (output.rr) return;
+  }
+  const auto capability = CurrentSizeCapability(status, output, now);
+  if (requested) {
+    DrawDlssSrPreset(text);
+    DrawSrResolution(text, capability, status.source, output.size);
+  }
+  if (output.path && !last_rr_only && !output.last_call) {
     ui::RowLabel("Current SR path", "Present cannot lower the game's rendering resolution.", true);
     ImGui::TextWrapped("%s", output.FormatLine().c_str());
   }
+  const bool other_call = (output.sr_token && output.sr_token != status.token)
+      || (output.size.Valid() && !output.in_game_write && !output.sr_token && !linked);
+  if (other_call || last_rr_only) return;
   if (!status.active) {
-    if (!output.path) ImGui::TextWrapped("%s", text.Tr("Waiting for a successful DLSS SR call."));
+    if (!output.path && !last_rr_only) ImGui::TextWrapped("%s", text.Tr("Waiting for a successful DLSS SR call."));
     return;
   }
   if (status.source == sr::Source::TEMPORAL && (!output.in_game_write || !status.render_confirmed
@@ -39181,8 +39451,8 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text, reshade::api::effect_ru
         ImGui::TextWrapped("%ux%u · %s", target.width, target.height, text.Tr("Actual size differs"));
         ui::ItemTooltip("%s", text.Tr("Output size controlled by the game"));
         if (status.game_mode < sr::GameMode::COUNT) {
-          const auto query = sr::SizeQuerySnapshot(status.source, status.game_mode);
-          if (query.size_queries && query.size_unified == unified && query.size_basis_points == value
+          const auto& query = capability.query;
+          if (!capability.unattributed_query && query.size_queries && query.size_unified == unified && query.size_basis_points == value
               && query.output == sr::RenderExtent{status.output_width, status.output_height}
               && query.original.width && query.original.height && query.returned.width && query.returned.height) {
             ui::RowLabel("Last size query", nullptr, true);
@@ -39196,7 +39466,7 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text, reshade::api::effect_ru
     ImGui::TextWrapped("%s · %s · %s", api, source, text.Tr("Render size not reported"));
   }
   draw_version();
-  const auto driver = sr::DriverSnapshot();
+  const auto driver = linked ? native.driver : sr::DriverSnapshot();
   const bool selected_runtime = driver.available && driver.evaluated && !driver.failed && driver.dll_selected;
   if (selected_runtime) {
     ImGui::TextWrapped("%s", text.Tr("Driver selected the DLSS SR runtime."));
@@ -39815,6 +40085,24 @@ namespace profile_ui {
 enum class FirstInstallEvidence { UNKNOWN, EXISTING, PROVEN_EMPTY };
 }
 inline profile_ui::FirstInstallEvidence first_install_evidence = profile_ui::FirstInstallEvidence::UNKNOWN;
+struct FirstInstallStartup {
+  uint64_t commit_epoch;
+  uint64_t fg_revision;
+  bool deferred;
+};
+inline std::optional<FirstInstallStartup> first_install_startup;
+
+// Storage discovery or GPU readiness may finish after the first user edit.
+// This check covers the interval before TryInitializeBalanced takes its own snapshot.
+inline profile_ui::FirstInstallEvidence CurrentFirstInstallEvidence() {
+  if (first_install_evidence != profile_ui::FirstInstallEvidence::PROVEN_EMPTY) return first_install_evidence;
+  if (!first_install_startup) return profile_ui::FirstInstallEvidence::UNKNOWN;
+  if (profile_commit_epoch.load() != first_install_startup->commit_epoch
+      || fg_route_state.revision.load(std::memory_order_acquire) != first_install_startup->fg_revision) {
+    return profile_ui::FirstInstallEvidence::EXISTING;
+  }
+  return profile_ui::FirstInstallEvidence::PROVEN_EMPTY;
+}
 
 inline output_framerate::OutputIdentity SceneOutput(reshade::api::effect_runtime* runtime) {
   const auto* device = runtime ? runtime->get_device() : nullptr;
@@ -39832,43 +40120,45 @@ inline pipeline_preset::Evidence ReadPipelineEvidence(reshade::api::effect_runti
   const auto* device = (runtime ? runtime->get_device() : nullptr);
   const bool vulkan = device && device->get_api() == reshade::api::device_api::vulkan;
   const auto output = SceneOutput(runtime);
-  const auto signal = hdr::Snapshot();
+  const auto now = SteadyNowNs();
+  const auto binding = output && !vulkan ? output_framerate::ReadGameInputBinding(output.swapchain, now)
+                                        : output_framerate::GameInputBinding{};
   return {
       .adapter = (actual.nvidia ? Adapter::NVIDIA : actual.nonnvidia ? Adapter::OTHER : Adapter::UNKNOWN),
       .game_fg = panel::IsExternalOwner(actual.owner) || actual.dlss_game_streamline
           || fg::input::InitialSource(fg::input::ReadRequest(static_cast<uint32_t>(kSetFgInput.Displayed()))) != fg::input::Source::NEXUS
           || (!fg::input::route.Automatic() && fg::input::route.Selected() != fg::input::Source::NEXUS)
-          || (output && OtherFgOwnsTemporalOutput(output)),
-      .availability = (output ? scene_feed::AvailabilityAt(scene_feed::Read(output), SteadyNowNs())
+          || (output && (OtherFgOwnsTemporalOutput(output) || (binding.output == output && binding.HasCandidate()))),
+      .availability = (output ? scene_feed::AvailabilityAt(scene_feed::Read(output), now)
                               : scene_feed::Availability::UNKNOWN),
-      .estimated_only = PreferEstimatedMotion(),
       .vulkan = vulkan,
-      .dlss_sr = bridge::IsCarrierProcess() || sr::enabled.load() || sr::Snapshot().active,
-      .hdr_sdr_output = signal.display.hdr_active && signal.state != hdr::State::NATIVE
-          && signal.state != hdr::State::EXTERNAL && signal.state != hdr::State::PRESERVED,
       .streamline_max_generated = actual.streamline_max_generated,
-      .xess = ReadFgRouteCapabilities(actual, panel::Algorithm::XESS),
-      .vfg = ReadFgRouteCapabilities(actual, panel::Algorithm::VFG)};
+      .xess = ReadFgRouteCapabilities(actual, panel::Algorithm::XESS)};
 }
 
 inline std::optional<pipeline_preset::Choice> FirstFgChoice(uint32_t requested, const pipeline_preset::Evidence& evidence) {
-  const bool fresh = first_install_evidence == profile_ui::FirstInstallEvidence::PROVEN_EMPTY;
-  if (requested || !fresh) return {};
+  const bool fresh = CurrentFirstInstallEvidence() == profile_ui::FirstInstallEvidence::PROVEN_EMPTY;
+  if (requested || !fresh || first_install_startup->deferred) return {};
   const bool available = displayed_fg_request ? pipeline_preset::FirstEnable(fresh, displayed_fg_request->raw)
                                                : pipeline_preset::FirstEnable(fresh, ReadFgRouteRaw());
   if (!available) return {};
-  return pipeline_preset::Recommend(evidence, pipeline_preset::Goal::BALANCED);
+  return pipeline_preset::Recommend(evidence);
 }
 
 inline void EnableFrameGeneration(const std::optional<pipeline_preset::Choice>& choice) {
-  if (choice) {
-    auto changes = FgRouteSelectionChanges(choice->route, {});
-    changes[kSetIndependentFg.key] = "1";
-    // The route writer commits the selected model/backend together. Keep implicit Auto and any saved cap.
-    Setting::QueueInteractiveFgEdit(std::move(changes), {{&kSetIndependentFg, 1.f}});
+  if (!choice || choice->output.support != fg_route_recommendation::Support::SUPPORTED) {
+    // Keep the implicit XeSS trial until this output can confirm a compatible writer.
+    kSetIndependentFg.Commit(1.f);
     return;
   }
-  kSetIndependentFg.Commit(1.f);
+  const auto& rate = choice->Streamline() ? kSetDlssMfgMultiplier : kSetXeFGInterpolations;
+  const auto& mode = choice->Streamline() ? kSetDlssMfgDynamic : kSetIndependentXeFGDynamic;
+  auto changes = FgRouteSelectionChanges(choice->route, {});
+  changes[kSetIndependentFg.key] = "1";
+  changes[rate.key] = std::to_string(choice->SavedRate());
+  changes[mode.key] = choice->dynamic ? "1" : "0";
+  Setting::QueueInteractiveFgEdit(std::move(changes),
+      {{&kSetIndependentFg, 1.f}, {&rate, static_cast<float>(choice->SavedRate())}, {&mode, choice->dynamic ? 1.f : 0.f}});
 }
 
 inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
@@ -40073,14 +40363,12 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
       // Clicking the implicit default is still an explicit choice before the first FG enable.
       apply(algorithm, requested_method, true);
     }
-    const auto suggested = pipeline_preset::Recommend(evidence, pipeline_preset::Goal::BALANCED);
+    const auto suggested = pipeline_preset::Recommend(evidence);
     if (suggested && pending < 0) {
       const auto* algorithm_label = ui::Tr(panel::kAlgorithmLabels[static_cast<size_t>(suggested->algorithm)]);
-      if (const auto* hint = pipeline_preset::InputHint(evidence)) {
-        const bool fallback = suggested->algorithm == panel::Algorithm::VFG;
-        ImGui::TextWrapped("%s · %s · %s", ui::Tr(hint),
-            ui::Tr(fallback ? "Recommended for compatibility" : "Recommended algorithm"), algorithm_label);
-      } else if (suggested->algorithm != algorithm) {
+      const auto* hint = pipeline_preset::InputHint(evidence);
+      if (hint) ImGui::TextWrapped("%s · %s", ui::Tr("Scene data"), ui::Tr(hint));
+      if (hint || suggested->algorithm != algorithm) {
         ImGui::TextWrapped("%s · %s", ui::Tr("Recommended algorithm"), algorithm_label);
       }
     }
@@ -41038,10 +41326,15 @@ inline void DrawSectionHookPoint(const ui::PanelText& text, bool present_details
       ui::text::kHookTips, kHookValues);
 
   const auto plan = RequestedStagePlan();
-  if (bridge::IsCarrierProcess() && (hook_point.load() != kHookPresent || plan.mixed)) {
+  if (bridge::IsCarrierProcess() && !LiteAutomatic() && (hook_point.load() != kHookPresent || plan.mixed)) {
     ImGui::TextWrapped("%s", text.Tr("Bridge receives the final image. Choose Present for NR."));
   }
-  if (!plan.valid || plan.requested[0] != plan.effective[0]) {
+  if (LiteAutomatic()) {
+    const auto* observed = ui_monitor_view && ui_monitor_view->pass_count ? &ui_monitor_view->passes[0] : nullptr;
+    ImGui::TextWrapped("%s · 75%%  /  %s · 50%%", ui::StageDisplayName(stage_plan::Stage::RENDER), text.Tr("Present fallback"));
+    ImGui::TextWrapped("%s: %s", text.Tr(ui::text::kEffectiveStage),
+        observed && observed->execution_confirmed ? observed->effective_stage.c_str() : text.Tr("Pending confirmation"));
+  } else if (!plan.valid || plan.requested[0] != plan.effective[0]) {
     ImGui::TextWrapped("%s: %s", text.Tr(ui::text::kRequestedStage),
                        ui::StageDisplayName(plan.requested[0]));
     ImGui::TextWrapped("%s: %s", text.Tr(ui::text::kEffectiveStage),
@@ -41068,6 +41361,10 @@ inline void DrawResolutionObserved(const ui::PanelText& text, uint32_t pass = 0,
     const bool automatic = nr_adaptive_enabled.load();
     ImGui::TextWrapped("P%u | %s: %s", pass + 1, text.Tr("Actual working resolution"),
         current ? ui_monitor_view->passes[pass].actual_size.c_str() : text.Tr("Pending confirmation"));
+    if (pass == 0 && current && LiteAutomatic()
+        && ui_monitor_view->passes[pass].effective_stage == ui::StageDisplayName(stage_plan::Stage::PRESENT)) {
+      reference = ui::text::kResolutionReferencePresent;
+    }
     ui::ItemTooltip("%s\n%s", text.Tr(reference), text.Tr(ui::text::kPassResolutionTip));
     if (automatic) {
       float percentage = (current ? ui_monitor_view->passes[pass].actual_scale * 100.f : 0.f);
@@ -43818,6 +44115,15 @@ inline void DrawDiagnostics(const NrVerdict& verdict, reshade::api::effect_runti
 // The issue report (rc11): BeginIssueReport and the panel's steps.
 #include "report_flow.hpp"
 #include "preset_runtime.hpp"
+
+inline bool CommitSrResolution(uint32_t mode, uint32_t points, std::string* error) {
+  if (mode > sr::GAME_MODE_COUNT || !sr::ValidRenderRatio(points) || (mode && points)) return false;
+  // The same verified write and ratio lock as a preset. Dormant per-mode
+  // values remain available to old Slots and complete backups.
+  return preset_ui::Apply({.metadata = presets::Json::object(), .scope = presets::Scope::LOCAL_PIPELINE,
+                           .settings = {{kSetDlssSrMode.key, mode}, {kSetDlssSrUnifiedRatio.key, true},
+                                        {kSetDlssSrGlobalRatio.key, points}}}, true, false, error);
+}
 #include "stage_edit.hpp"
 #include "resolution_edit.hpp"
 
@@ -43964,7 +44270,7 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
   profile_ui::capability_validator = ValidateConfigurationCapability;
   profile_ui::interaction_busy = [] { return preset_ui::manager_geometry.was_open; };
   profile_ui::Initialize();
-  profile_ui::TryInitializeBalanced(first_install_evidence, ValidateConfigurationCapability);
+  profile_ui::TryInitializeBalanced(CurrentFirstInstallEvidence(), ValidateConfigurationCapability);
   const auto request = profile_cycle_request.exchange(0);
   bool manager_busy = false;
   {
@@ -43973,7 +44279,7 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
   }
   static int pending_feedback = -1;
   if (request != 0 && !manager_busy && hotkey_capture_target.load() == 0 && bridge::HotkeyForeground()) {
-    if (profile_ui::Cycle(request == 2)) {
+    if (profile_ui::Cycle(request == 2, runtime)) {
       pending_feedback = (profile_ui::pending_index >= 0 ? profile_ui::pending_index : profile_ui::active);
     }
     else {
@@ -44114,9 +44420,8 @@ inline void DrawAbout() {
 // Developer view retains its flat settings and raw diagnostic controls.
 inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::StatusCard& card) {
   const ui::PanelText& text = ui::kClassicText;
-  preset_ui::DrawPipelinePreset(runtime);
+  preset_ui::DrawEntry(false, false, runtime);
   DrawNrToggle(text);
-  preset_ui::DrawEntry();
   // The hook point above every section: which insertion point the sections
   // steer is the first thing this view answers.
   DrawSectionHookPoint(text);
@@ -44245,9 +44550,8 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
     }
     bool reset = false;
     if (ui_menu_page == 0) {
-      preset_ui::DrawPipelinePreset(runtime);
+      preset_ui::DrawEntry(false, false, runtime);
       DrawNrToggle(text);
-      preset_ui::DrawEntry();
       ui::SectionCaption("Core quality", nullptr, false, true);
       ui::StyleScope columns_style;
       columns_style.Var(ImGuiStyleVar_CellPadding, ImVec2(ui::tokens::kCardPadding, 2.f));
@@ -44285,7 +44589,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
     } else if (ui_menu_page == static_cast<int>(PanelPage::FRAME_GENERATION)) {
       DrawFrameGenerationSettings(runtime, text);
     } else if (ui_menu_page == 1) {
-      preset_ui::DrawEntry(true);
+      preset_ui::DrawEntry(true, false, runtime);
       if (ui::SectionCaption("Execution chain", ui::text::kResetPerformance,
                              AnyModified({kStackingSettings, kPassLookResultSettings}), true)) {
         ResetSettings({kStackingSettings, kPassLookResultSettings});
@@ -44426,8 +44730,8 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
   const char* titles[] = {"Restore Quality and Multi-Pass defaults?", "Restore Quality and Multi-Pass defaults?",
                           "Restore Advanced defaults?", "Restore all defaults?", "Restore frame generation defaults?"};
   const char* descriptions[] = {
-      "Restore NR Balanced (one pass, 67% working resolution). Keep the game preset and saved profiles.",
-      "Restore NR Balanced (one pass, 67% working resolution). Keep the game preset and saved profiles.",
+      "Restore NR Balanced settings on this page. Keep saved profiles and other features.",
+      "Restore NR Balanced settings on this page. Keep saved profiles and other features.",
       "Restore compatibility, HDR/depth/motion, hotkeys, screenshots and interface preferences. Quality, independent passes and diagnostic controls are kept.",
       "Restore this game's NR settings, compatibility, hotkeys, interface and diagnostics. The profile choices below are optional and apply in the same transaction. Attach-time support policies and unknown keys are kept.",
       "Restore only frame generation support, its engine and compatibility settings. NR, motion estimation and pass settings are kept."};
@@ -44923,6 +45227,7 @@ inline void OnUpdatePresent(reshade::api::effect_runtime* runtime) {
 }
 
 inline void LoadConfiguration() {
+  first_install_startup.reset();
   LoadUpdateConfiguration();
   profile_reload_epoch.fetch_add(1, std::memory_order_relaxed);
   const auto fg_disk = fg_route_config::ReadDisk(ReShadeBaseDirectory() / L"ReShade.ini", kConfigSection);
@@ -46300,6 +46605,18 @@ inline void LoadConfiguration() {
   else load_explicit_setting(&kSetFullscreenMode);
   load_explicit_setting(&kSetIndependentFg);
   load_explicit_setting(&kSetFgInput);
+  // The first swapchain and NGX feature may predate the first overlay.
+  // When the INI binding is missing, surviving profiles still need a worker
+  // ownership check. Do not arm SR or FG based solely on an empty INI.
+  const bool empty_pipeline = first_install_evidence == profile_ui::FirstInstallEvidence::PROVEN_EMPTY
+      && global_writable && pipeline_preset::FirstEnable(true, fg_raw);
+  const bool new_pipeline = empty_pipeline && profiles::ProfileRootAbsent();
+  if (new_pipeline) {
+    independent_fg_enabled.store(1u);
+    sr::enabled.store(true);
+    sr::preset.store(sr::RECOMMENDED_PRESET);
+    sr::unified_ratio.store(true);
+  }
   load_explicit_setting(&kSetNativeReflexToXeLL);
   const auto input_request = fg::input::ReadRequest(requested_fg_input.load(std::memory_order_relaxed));
   // Carrier cannot bind the other process's SDK. Preserve the preference.
@@ -46326,6 +46643,7 @@ inline void LoadConfiguration() {
     }
     setting->u->store(value, std::memory_order_relaxed);
   }
+  if (new_pipeline) independent_vfg_inference_backend.store(1u);
   const auto startup_intent = ReadFgRouteIntent();
   const auto pending_algorithm = startup_intent.pending_algorithm;
   auto startup_engine = independent_dxgi_backend.load(std::memory_order_relaxed);
@@ -46358,6 +46676,7 @@ inline void LoadConfiguration() {
     }
     setting->u->store(value, std::memory_order_relaxed);
   }
+  if (new_pipeline) independent_frayxel_hud_protection.store(0u);
   const auto mfg_rate = fg_route_config::MfgRate(fg_raw);
   dlss_mfg_dynamic.store(mfg_rate.dynamic, std::memory_order_relaxed);
   dlss_mfg_implicit_auto.store(mfg_rate.implicit_auto, std::memory_order_release);
@@ -46410,7 +46729,7 @@ inline void LoadConfiguration() {
       saved_present_white_source, defaults::kPresentWhiteSource, 0u, 1u,
       "NRPresentWhiteSource");
   present_ui_correction = saved_present_ui_correction;
-  present_frames = SanitizeEnumKey(
+  present_frames = new_pipeline ? 1u : SanitizeEnumKey(
       saved_present_frames, defaults::kPresentFrames, 0u, 1u, "NRPresentFrames");
   present_fg_source = SanitizeEnumKey(
       saved_present_fg_source, defaults::kPresentFgSource, 0u, 2u, "NRPresentFgSource");
@@ -46628,6 +46947,10 @@ inline void LoadConfiguration() {
     return;
   }
   if (migrate_config) PersistConfig(false);
+  if (empty_pipeline) {
+    first_install_startup = FirstInstallStartup{.commit_epoch = profile_commit_epoch.load(),
+        .fg_revision = fg_route_state.revision.load(std::memory_order_acquire), .deferred = !new_pipeline};
+  }
 }
 
 inline bool Shutdown(bool proof_gated);
@@ -46735,6 +47058,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
       }
       create_contracts.clear();
       last_native_rr = {};
+      last_game_call12 = {};
     }
     return;
   }
@@ -46812,6 +47136,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
     }
     create_contracts.clear();
     last_native_rr = {};
+    last_game_call12 = {};
   }
   if (direct_device == nullptr) {
     // Already released, by the swapchain teardown below: this event is the

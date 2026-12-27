@@ -136,7 +136,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = "NRHookPoint", .label = "Hook point", .group = "Hook", .minimum = 0, .maximum = 2, .category = FieldRule::QUALITY},
       {.key = "NRUnifiedDLSSSR", .label = "Unified DLSS SR", .group = "Quality", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRDLSSSRMode", .label = "Target quality", .group = "Quality", .minimum = 0, .maximum = 7, .category = FieldRule::COMPATIBILITY},
-      {.key = "NRDLSSSRPreset", .label = "DLSS SR preset", .group = "Quality", .minimum = 0, .maximum = 13, .category = FieldRule::COMPATIBILITY},
+      {.key = "NRDLSSSRPreset", .label = "DLSS SR preset", .group = "Quality", .minimum = 0, .maximum = 100, .category = FieldRule::COMPATIBILITY},
       {.key = "NRDLSSSRQuality", .label = "Game mode to edit", .group = "Quality", .minimum = 0, .maximum = 7, .category = FieldRule::COMPATIBILITY},
       {.key = "NRDLSSSRUnifiedRatio", .label = "Unified ratio", .group = "Quality", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRDLSSSRGlobalRatio", .label = "Global render ratio", .group = "Quality", .minimum = 0, .maximum = 10000, .category = FieldRule::COMPATIBILITY},

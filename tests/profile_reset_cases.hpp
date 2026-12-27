@@ -207,13 +207,22 @@
           "Success appears only after both Slot storage and configuration application succeed.");
   };
 
-  const auto standard_balanced = data::Template(1, adapter::RegisteredProfileDefaults());
-  Check(adapter::DefaultsDocument(0).settings == adapter::DefaultsDocument(1).settings,
-        "Quality and Multi-Pass share exactly the same reset document.");
-  for (const auto& [key, value] : standard_balanced.items()) {
-    Check(adapter::DefaultsDocument(0).settings.at(key) == value,
-          "Picture reset includes every immutable Balanced profile field, including inactive passes.");
-  }
+  // Picture pages use only the NR portion of the immutable Balanced recipe.
+  const auto picture_only = [](const Json& settings) {
+    auto picture = Json::object();
+    for (const auto& [key, value] : settings.items()) {
+      const auto* rule = presets::FindRule(key);
+      if (rule && key != "NRAdaptiveTargetFPS"
+          && (rule->category == presets::FieldRule::QUALITY || rule->category == presets::FieldRule::MULTIPASS)) {
+        picture[key] = value;
+      }
+    }
+    return picture;
+  };
+  const auto standard_balanced = picture_only(data::Template(1, adapter::RegisteredProfileDefaults()));
+  Check(adapter::DefaultsDocument(0).settings == standard_balanced
+            && adapter::DefaultsDocument(1).settings == standard_balanced,
+        "Quality and Multi-Pass reset exactly the Balanced NR controls, including all inactive layers.");
   for (int target = 0; target < 3; ++target) {
     const auto document = adapter::DefaultsDocument(target);
     Check(document.scope == presets::Scope::FULL && !document.settings.empty(), "Each page has a full-scope default document.");
@@ -221,7 +230,7 @@
       const auto* rule = presets::FindRule(key);
       const bool game_quality = runtime::IsDlssSrSetting(key) || runtime::IsHdrSetting(key);
       const bool picture = data::UsesBalancedPageReset(target);
-      const bool managed = rule && data::ManagedField(*rule);
+      const bool managed = standard_balanced.contains(key);
       const auto& expected = picture && managed ? standard_balanced : full_defaults.settings;
       Check(expected.contains(key) && expected.at(key) == value,
             "Picture defaults use the official Balanced recipe; independent fields retain their registered fallback.");
@@ -252,11 +261,10 @@
 
   Check(!adapter::DefaultsDocument(0).settings.contains("NeuralUplift")
             && !adapter::DefaultsDocument(2).settings.contains("NeuralUplift"),
-        "Neither the NR profile nor Advanced resets the game preset's master switch.");
+        "Neither picture nor Advanced page reset changes the pipeline master switch.");
 
-  // Reproduce the game report with the official Max two-pass setup and a
-  // custom two-pass Slot. Each callable page reset must restore the complete
-  // original Balanced recipe, not the edited Balanced Slot or stale Pass 2.
+  // Exercise both reset pages from Max and a custom two-pass Slot. Existing
+  // edits to Balanced must not replace the built-in single-pass NR defaults.
   for (int target : {0, 1}) {
     for (int selected : {2, 5}) {
       prepare(2);
@@ -278,26 +286,34 @@
       Check(adapter::Apply({.scope = presets::Scope::FULL,
                             .settings = {{"NRDLSSMFGMultiplier", 4u}, {"NRIndependentFGFrayxelHudProtection", 1u},
                                          {"NRSceneFeed", false}, {"NRMotionEstimator", 0u}, {"NRAmdFlowRefinement", 1u},
+                                         {"NRAdaptiveTargetFPS", 95.f}, {"NRUnifiedDLSSSR", false},
+                                         {"NRDLSSSRMode", 4u}, {"NRDLSSSRRatioNativeAA", 5500u},
                                          {"UiHudAnchor", 8}, {"UiHudOffsetX", 23.f}}}, true, false, &error),
             "Change Scene Feed, motion estimation, frame generation and monitor settings before resetting the NR picture.");
+      profile::Observe();
+      settle();
       const auto before = profile::state;
       const auto running = config_values();
       // These page-level entry points can never overwrite stored profiles.
       profile::RequestReset(target, true, true);
       settle();
       verify_reset(target, before, running);
-      Check(profile::Snapshot() == standard_balanced && adapter::ReadSetting("NRPasses") == 1u
+      Check(picture_only(profile::Snapshot()) == standard_balanced && adapter::ReadSetting("NRPasses") == 1u
                 && adapter::ReadSetting("NRHookPoint") == data::kBalancedHookPoint
                 && adapter::ReadSetting("NRResolutionScale") == data::kBalancedResolutionScale
                 && adapter::ReadSetting("NRPreset") == data::kBalancedPreset,
             "Max/custom returns to exact built-in Balanced single Pass 67%, with all inactive-pass settings reset.");
-      Check(adapter::ReadSetting("NRDLSSMFGMultiplier") == 4u
+      Check(adapter::ReadSetting("NRAdaptiveTargetFPS") == 95.f && adapter::ReadSetting("NRUnifiedDLSSSR") == false
+                && adapter::ReadSetting("NRDLSSSRMode") == 4u && adapter::ReadSetting("NRDLSSSRRatioNativeAA") == 5500u
+                && adapter::ReadSetting("NRDLSSMFGMultiplier") == 4u
                 && adapter::ReadSetting("NRIndependentFGFrayxelHudProtection") == 1u
                 && adapter::ReadSetting("NRSceneFeed") == false && adapter::ReadSetting("NRMotionEstimator") == 0u
                 && adapter::ReadSetting("NRAmdFlowRefinement") == 1u && adapter::ReadSetting("UiHudOffsetX") == 23.f,
             "Picture reset preserves scene input, estimation, frame generation and monitor settings.");
       runtime::LoadConfiguration();
-      Check(profile::Snapshot() == standard_balanced && adapter::ReadSetting("NRDLSSMFGMultiplier") == 4u
+      Check(picture_only(profile::Snapshot()) == standard_balanced && adapter::ReadSetting("NRAdaptiveTargetFPS") == 95.f
+                && adapter::ReadSetting("NRUnifiedDLSSSR") == false && adapter::ReadSetting("NRDLSSSRMode") == 4u
+                && adapter::ReadSetting("NRDLSSSRRatioNativeAA") == 5500u && adapter::ReadSetting("NRDLSSMFGMultiplier") == 4u
                 && adapter::ReadSetting("NRIndependentFGFrayxelHudProtection") == 1u
                 && adapter::ReadSetting("NRSceneFeed") == false && adapter::ReadSetting("NRMotionEstimator") == 0u
                 && adapter::ReadSetting("NRAmdFlowRefinement") == 1u && adapter::ReadSetting("UiHudOffsetX") == 23.f && disk().selected.empty(),
@@ -333,11 +349,14 @@
   {
     const auto saved_mode = adapter::ReadSetting("NRDLSSSRMode");
     const auto saved_feed = adapter::ReadSetting("NRSceneFeed");
+    const auto saved_unified = adapter::ReadSetting("NRDLSSSRUnifiedRatio");
+    const auto saved_global = adapter::ReadSetting("NRDLSSSRGlobalRatio");
     const presets::Document legacy{.scope = presets::Scope::FULL, .settings = {{"NRDLSSSRQuality", 3u}}};
     Check(adapter::Apply(legacy, true, false, &error) && adapter::ReadSetting("NRDLSSSRQuality") == 3u
               && adapter::ReadSetting("NRDLSSSRMode") == saved_mode
-              && adapter::ReadSetting("NRDLSSSRUnifiedRatio") == false && adapter::ReadSetting("NRDLSSSRGlobalRatio") == 0u,
-          "A legacy mode selects the editor without enabling a global ratio.");
+              && adapter::ReadSetting("NRDLSSSRUnifiedRatio") == saved_unified
+              && adapter::ReadSetting("NRDLSSSRGlobalRatio") == saved_global,
+          "The legacy quality field selects the editor without changing the active ratio scope or value.");
     const presets::Document ratios{
         .scope = presets::Scope::FULL,
         .settings = {{"NRUnifiedDLSSSR", true}, {"NRDLSSSRMode", 3u}, {"NRSceneFeed", false},
@@ -351,7 +370,8 @@
                      {"NRVideoSRStrength", 0u}, {"NRVideoSRPassesBefore", 4u}}};
     Check(adapter::Apply(ratios, false, false, &error) && adapter::ReadSetting("NRDLSSSRQuality") == 3u
               && adapter::ReadSetting("NRSceneFeed") == saved_feed && adapter::ReadSetting("NRDLSSSRMode") == saved_mode
-              && adapter::ReadSetting("NRDLSSSRUnifiedRatio") == false && adapter::ReadSetting("NRVideoSRMode") == 0u
+              && adapter::ReadSetting("NRDLSSSRUnifiedRatio") == saved_unified
+              && adapter::ReadSetting("NRDLSSSRGlobalRatio") == saved_global && adapter::ReadSetting("NRVideoSRMode") == 0u
               && adapter::ReadSetting("NRVideoSRVulkanInput") == 100u,
           "A full import without compatibility settings keeps the game's SR configuration.");
     Check(adapter::Apply(ratios, true, false, &error), "Apply independent SR ratios and the explicit global switch.");
@@ -397,9 +417,10 @@
               && full_defaults.settings.at("NRVideoSRVulkanInput") == 100u,
           "A full reset restores the VSR mode, quality, strength and pass order.");
     for (const auto& [key, value] : ratios.settings.items()) {
+      const bool stored_in_slot = key != "NRDLSSSRQuality" && !key.starts_with("NRVideoSR");
       Check(backup.settings.at(key) == value && !shared.settings.contains(key)
-                && !profile::Managed(key) && !quality.settings.contains(key),
-            "Full backups retain inactive ratios. The Quality reset keeps the game's SR settings.");
+                && profile::Managed(key) == stored_in_slot && !quality.settings.contains(key),
+            "Slot requests include Scene Feed, SR and dormant ratios while the editor and VSR remain independent.");
       if (key != "NRDLSSSRGlobalRatio" && !key.starts_with("NRDLSSSRRatio")) continue;
       const auto* rule = presets::FindRule(key);
       Check(rule && adapter::ValidateValue(*rule, 0u) && adapter::ValidateValue(*rule, 3333u)

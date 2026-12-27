@@ -2608,6 +2608,9 @@ inline bool RunBridge(ID3D11DeviceContext* context,
         if (pre_look_source != nullptr && pre_look_source->generation == look_source.source_generation) {
           look_source.sr_sequence = pre_look_source->sequence;
         }
+        if (LiteAutomatic()) {
+          swap.lite_output = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output));
+        }
         swap.look_bridge_source = &look_source;
         swapped = ProcessInlinePreSR(slot.list, handle, &view, swap, &touched);
         completed = evaluate_chain.render_complete;
@@ -3389,7 +3392,7 @@ inline NVSDK_NGX_Result Ngx11Evaluate(int slot, const char* entry,
   // the present (present_path.hpp).  When the present path cannot serve
   // (starved presents, an unusable swapchain) the bridge below runs the
   // Upscaled hook point.
-  if (PresentHookServes()) {
+  if (PresentHookServes() || stage_plan::UsesLitePresent(plan)) {
     const BridgeDeviceLock device_lock(context);
     RuntimeLock lock(runtime_mutex);
     if (!RegisteredDlssEvaluate(handle)) {

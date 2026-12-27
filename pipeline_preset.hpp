@@ -6,8 +6,10 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 
 #include "fg_route_config.hpp"
 #include "fg_route_recommendation.hpp"
@@ -18,21 +20,15 @@ namespace renodx::addons::dlss5::pipeline_preset {
 
 namespace routes = fg_route_recommendation;
 using scene_feed::Availability;
-enum class Goal { LOW_LATENCY, BALANCED, SMOOTH };
 enum class Adapter { UNKNOWN, NVIDIA, OTHER };
 
 struct Evidence {
   Adapter adapter = Adapter::UNKNOWN;
   bool game_fg = false;
   Availability availability = Availability::UNKNOWN;
-  // A development comparison may deliberately withhold valid game motion.
-  bool estimated_only = false;
   bool vulkan = false;
-  bool dlss_sr = false;
-  bool hdr_sdr_output = false;
   uint32_t streamline_max_generated = 5;
   routes::RouteCapabilities xess;
-  routes::RouteCapabilities vfg;
 };
 
 constexpr const char* InputHint(const Evidence& evidence) {
@@ -50,7 +46,9 @@ constexpr const char* InputHint(const Evidence& evidence) {
 inline bool FirstEnable(bool empty_install, const fg_route_config::Raw& raw) {
   if (!empty_install) return false;
   for (const auto key : {"NRIndependentFG", "NRFrameGenerationInput", "NRIndependentFGBackend",
-                         "NRDLSSMFGModel", "NRIndependentXeFGStreamline", fg_route_config::PENDING_EDIT}) {
+                         "NRDLSSMFGModel", "NRIndependentXeFGStreamline", "NRDLSSMFGMultiplier",
+                         "NRDLSSMFGDynamic", "NRIndependentXeFGFrames", "NRIndependentXeFGDynamic",
+                         fg_route_config::PENDING_EDIT}) {
     if (raw.contains(key)) return false;
   }
   return true;
@@ -61,81 +59,75 @@ struct Choice {
   fg_route_config::Route route;
   routes::Recommendation output;
   bool dynamic = false;
+
+  constexpr bool Streamline() const { return output.method == routes::Method::STREAMLINE; }
+  constexpr uint32_t SavedRate() const {
+    // The Intel setting counts interpolated frames. Streamline counts the real frame too.
+    return Streamline() || output.multiplier == 0 ? output.multiplier : output.multiplier - 1;
+  }
 };
 
-inline std::optional<Choice> Recommend(const Evidence& evidence, Goal goal) {
-  using enum routes::Algorithm;
+// Motion and depth availability affect the input notice, never the algorithm or output route.
+inline std::optional<Choice> Recommend(const Evidence& evidence) {
   using enum routes::Support;
-  if (evidence.game_fg || goal == Goal::LOW_LATENCY || evidence.adapter == Adapter::UNKNOWN) return {};
-  const bool native = !evidence.estimated_only && evidence.availability == Availability::VALID;
-  const auto preferred = (native ? XESS : VFG);
-  for (auto algorithm : {preferred, (native ? VFG : XESS)}) {
-    auto caps = (algorithm == XESS ? evidence.xess : evidence.vfg);
-    if (evidence.adapter != Adapter::NVIDIA || evidence.streamline_max_generated == 0) {
-      caps.streamline = {UNSUPPORTED, routes::Reason::DEVICE_OR_RUNTIME};
-      if (algorithm == VFG && evidence.adapter != Adapter::NVIDIA) continue;
-    }
-    if (evidence.vulkan) {
-      caps.intel_sdk = caps.nexus = {UNSUPPORTED, routes::Reason::WINDOW};
-    }
-    auto result = routes::Recommend(algorithm, caps, {});
-    if (result.support == UNSUPPORTED) continue;
-    const bool streamline = result.method == routes::Method::STREAMLINE;
-    const auto& capability = (streamline ? caps.streamline
-        : result.method == routes::Method::INTEL_SDK ? caps.intel_sdk : caps.nexus);
-    // A not-yet-created writer has no receipt. Ask for 2x and display the pending state.
+  if (evidence.game_fg || evidence.adapter == Adapter::UNKNOWN) return {};
+  auto caps = evidence.xess;
+  if (evidence.adapter != Adapter::NVIDIA || evidence.streamline_max_generated == 0)
+    caps.streamline = {UNSUPPORTED, routes::Reason::DEVICE_OR_RUNTIME};
+  if (evidence.vulkan) caps.intel_sdk = caps.nexus = {UNSUPPORTED, routes::Reason::WINDOW};
+
+  auto result = routes::Recommend(routes::Algorithm::XESS, caps, {});
+  if (result.support == UNSUPPORTED) return {};
+  const bool streamline = result.method == routes::Method::STREAMLINE;
+  const auto& capability = (streamline ? caps.streamline
+      : result.method == routes::Method::INTEL_SDK ? caps.intel_sdk : caps.nexus);
+  if (result.support == SUPPORTED) {
     const auto maximum = (streamline ? (std::min)(evidence.streamline_max_generated, capability.max_generated)
-                                    : capability.max_generated);
-    const bool smooth = goal == Goal::SMOOTH;
-    result.multiplier = (smooth && maximum >= 2 ? 3u : 2u);
-    return Choice{
-        .algorithm = algorithm,
-        .route = {.backend = (streamline ? 3u : algorithm == VFG ? 2u : 1u),
-                  .model = (algorithm == VFG ? 2u : 1u)},
-        .output = result,
-        .dynamic = smooth && result.support == SUPPORTED && capability.dynamic == SUPPORTED};
+                                     : capability.max_generated);
+    result.multiplier = maximum >= 2 ? 3u : 2u;
   }
-  return {};
+  return Choice{
+      .algorithm = routes::Algorithm::XESS,
+      .route = {.backend = (streamline ? 3u : 1u), .model = 1u},
+      .output = result,
+      .dynamic = result.support == SUPPORTED && capability.dynamic == SUPPORTED};
 }
 
 inline presets::Json AutomaticSources() {
   return {{"NRSceneFeed", true}};
 }
 
-// Resolve only on an explicit action. Full documents are sparse: absent keys retain their existing value.
-inline presets::Json Settings(Goal goal, const Evidence& evidence, const std::optional<Choice>& choice) {
-  auto settings = AutomaticSources();
-  const bool low_latency = goal == Goal::LOW_LATENCY;
-  if (evidence.adapter == Adapter::NVIDIA) {
-    settings["NeuralUplift"] = !low_latency;
-    settings["NRUnifiedDLSSSR"] = evidence.dlss_sr;
-    settings["NRVideoSRMode"] = (!evidence.dlss_sr && goal == Goal::BALANCED ? 1u : 0u);
+struct OfficialFgField {
+  const char* key;
+  uint32_t lite, balanced, maximum;
+};
+
+inline constexpr OfficialFgField OFFICIAL_FG_FIELDS[]{
+    {"NRIndependentFG", 1u, 1u, 1u},
+    {"NRFrameGenerationInput", 5u, 5u, 5u},
+    {"NRIndependentVFGInferenceBackend", 1u, 1u, 1u},
+    {"NRIndependentVFGModel", 1u, 1u, 2u},
+    {"NRIndependentFGFrayxelHudProtection", 0u, 0u, 0u},
+};
+
+// With no receipt, leave the implicit XeSS route and its compatible fallback available.
+// Never persist a speculative writer, or substitute pacing and FPS preferences.
+inline presets::Json OfficialFgSettings(std::size_t index, const Evidence& evidence = {}) {
+  if (index >= 3) throw std::invalid_argument("Invalid official profile");
+  auto settings = presets::Json::object();
+  for (const auto& field : OFFICIAL_FG_FIELDS)
+    settings[field.key] = index == 0 ? field.lite : index == 1 ? field.balanced : field.maximum;
+  if (evidence.game_fg) {
+    settings.erase("NRIndependentFG");
+    settings.erase("NRFrameGenerationInput");
+    return settings;
   }
-  if (evidence.hdr_sdr_output) settings["NRHdrBackend"] = (low_latency ? 0u : 1u);
-  if (evidence.game_fg) return settings;
-  if (low_latency) settings["NRIndependentFG"] = 0u;
-  if (!choice) return settings;
-  settings["NRIndependentFG"] = 1u;
+  const auto choice = Recommend(evidence);
+  if (!choice || choice->output.support != routes::Support::SUPPORTED) return settings;
   settings["NRIndependentFGBackend"] = choice->route.backend;
-  const auto dynamic = static_cast<uint32_t>(choice->dynamic);
-  switch (choice->route.backend) {
-    case 3:
-      settings["NRDLSSMFGModel"] = choice->route.model;
-      settings["NRDLSSMFGMultiplier"] = choice->output.multiplier;
-      settings["NRDLSSMFGDynamic"] = dynamic;
-      settings["NRStreamlineLimiter"] = 0u;  // Reflex. Keep the player's FPS cap.
-      break;
-    case 2:
-      settings["NRIndependentVFGMultiplier"] = choice->output.multiplier;
-      settings["NRIndependentVFGDynamic"] = dynamic;
-      break;
-    case 1:
-      settings["NRIndependentXeFGFrames"] = choice->output.multiplier - 1;
-      settings["NRIndependentXeFGDynamic"] = dynamic;
-      settings["NRIndependentXeFGHighMultiplierPacing"] =
-          (choice->output.method == routes::Method::NEXUS ? 3u : 1u);
-      break;
-  }
+  if (choice->Streamline()) settings["NRDLSSMFGModel"] = choice->route.model;
+  settings[choice->Streamline() ? "NRDLSSMFGMultiplier" : "NRIndependentXeFGFrames"] = choice->SavedRate();
+  settings[choice->Streamline() ? "NRDLSSMFGDynamic" : "NRIndependentXeFGDynamic"] = static_cast<uint32_t>(choice->dynamic);
   return settings;
 }
 

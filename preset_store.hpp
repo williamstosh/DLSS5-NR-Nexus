@@ -38,6 +38,20 @@ struct Document {
   Json settings = Json::object();
 };
 
+// A Slot is a sparse Full document. Its archived settings must never be
+// interpreted as a legacy request to enable a feature in the current game.
+inline constexpr char SLOT_CREATOR[] = "nr-nexus-slot/5";
+
+inline bool IsSlotDocument(const Document& document) {
+  const auto creator = document.metadata.find("created_with");
+  return document.scope == Scope::FULL && creator != document.metadata.end() && *creator == SLOT_CREATOR;
+}
+
+inline Document SlotDocument(Json metadata, Json settings) {
+  metadata["created_with"] = SLOT_CREATOR;
+  return {.metadata = std::move(metadata), .scope = Scope::FULL, .settings = std::move(settings)};
+}
+
 inline constexpr std::size_t MAX_FILE_BYTES = 256 * 1024;
 inline constexpr std::size_t MAX_DEPTH = 8;
 inline constexpr std::size_t MAX_SETTINGS = 512;
@@ -86,6 +100,8 @@ inline bool ValidateDocument(const Document& document, std::string* error) {
     if (!value.is_string() || value.get_ref<const std::string&>().size() > limit) {
       return Fail(error, "Metadata field has an invalid type or length.");
     }
+    if (key == "created_with" && value.get_ref<const std::string&>().starts_with("nr-nexus-slot/")
+        && !IsSlotDocument(document)) return Fail(error, "Unsupported Slot version or scope.");
   }
   if (!document.settings.is_object() || document.settings.size() > MAX_SETTINGS) {
     return Fail(error, "Settings must be an object with at most 512 entries.");

@@ -255,8 +255,12 @@ inline temporal_backend::WindowResult OpenCarrierDirect(
 class GuideScope {
  public:
   GuideScope(IDXGISwapChain4* frontend, const temporal_backend::OutputDx12* guides,
-             temporal_backend::MotionSourceDx12 motion, temporal_backend::client::DepthBindingDx12 depth, bool reset)
+             temporal_backend::MotionSourceDx12 motion, temporal_backend::client::DepthBindingDx12 depth, bool reset,
+             bool lite = false)
       : frontend_(frontend), previous_(std::exchange(current_, this)) {
+    lite_ = lite;
+    if (!guides) return;
+    has_guides_ = true;
     delivery_.guides = *guides;
     delivery_.motion_source = motion;
     delivery_.depth_binding = depth;
@@ -268,13 +272,18 @@ class GuideScope {
   GuideScope& operator=(const GuideScope&) = delete;
 
   static const temporal_backend::client::Delivery* For(IDXGISwapChain4* frontend) noexcept {
-    return current_ && current_->frontend_ == frontend ? &current_->delivery_ : nullptr;
+    return current_ && current_->frontend_ == frontend && current_->has_guides_ ? &current_->delivery_ : nullptr;
+  }
+
+  static bool TakeLite(IDXGISwapChain4* frontend) noexcept {
+    return current_ && current_->frontend_ == frontend && std::exchange(current_->lite_, false);
   }
 
  private:
   inline static thread_local GuideScope* current_ = nullptr;
   IDXGISwapChain4* frontend_;
   GuideScope* previous_;
+  bool lite_ = false, has_guides_ = false;
   temporal_backend::client::Delivery delivery_;
 };
 
@@ -489,13 +498,16 @@ class Output final : public temporal_backend::VideoOutputDx12 {
     auto* source = frame.input;
     // While a different output filter is selected for the next startup,
     // the installed frontend still owns its Present NR turn.
-    const auto passes = running && OwnsNr() ? RequestedStagePlan().pass_count : 0u;
+    const bool owns_nr = running && OwnsNr();
+    const bool lite_vk = owns_nr && api_ == sr::Api::VULKAN && LiteAutomatic();
+    const bool allow_nr = !lite_vk || GuideScope::TakeLite(frame.application);
+    const auto passes = owns_nr && allow_nr ? RequestedStagePlan().pass_count : 0u;
     const auto split = (std::min)(passes, passes_before.load());
     const auto acquire = [&](bool after_video) -> const temporal_backend::client::Delivery* {
       return api_ == sr::Api::VULKAN ? GuideScope::For(frame.application) : guides_.Acquire(frame, after_video);
     };
     const auto* guides = split || (present_sr_ && active && upscale) ? acquire(false) : nullptr;
-    if (!passes) nr_.Reset();
+    if (!owns_nr) nr_.Reset();
     if (split) {
       // Never edit the retained complete base: a later dirty update may
       // still need pixels outside its region from this exact source image.
@@ -508,7 +520,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
         if (FAILED(allocated)) CountNrDecline(NrDeclineReason::kWorksetSetupFailed);
       }
       if (pre_color_) {
-        latest_.before = nr_.Record(frame, pre_color_.Get(), {stage_plan::Stage::PRESENT, 0, split}, guides, false);
+        latest_.before = nr_.Record(frame, pre_color_.Get(), {stage_plan::Stage::PRESENT, 0, split}, guides, false, 0, lite_vk);
         if (latest_.before != 0) source = pre_color_.Get();
       }
     }
@@ -558,7 +570,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
         if (frame.prefix && FAILED(frame.prefix->result)) return frame.prefix->result;
       }
       latest_.after = nr_.Record(frame, frame.output, {stage_plan::Stage::PRESENT, split, passes - split},
-                                 guides, true, signature_);
+                                 guides, true, signature_, lite_vk);
     }
     if (const auto motion = nr_.Written().motion_source) {
       using Motion = temporal_backend::MotionSourceDx12;

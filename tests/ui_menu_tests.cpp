@@ -583,7 +583,9 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       }
       check(!adapter::ValidateValue(*target, 8u) && !adapter::ValidateValue(*target, 3.5),
             "An invalid SR target cannot select a quality mode");
-      const auto previous = runtime::profile_ui::Snapshot();
+      auto expected_profile = runtime::profile_ui::Snapshot();
+      expected_profile[enabled.key] = true;
+      expected_profile[preset.key] = 11u;
       enabled.Commit(1.f);
       preset.Commit(11.f);
       quality.Commit(3.f);
@@ -591,8 +593,8 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       const auto active = sr::ReadSettings();
       check(active == sr::Settings{.enabled = true, .preset = 11} && quality.Get() == 3.f
                 && !sr::unified_ratio && !sr::ResolveRatio(sr::GameMode::QUALITY).basis_points
-                && previous == runtime::profile_ui::Snapshot(),
-            "an earlier SR mode picks the editor without enabling a render override");
+                && expected_profile == runtime::profile_ui::Snapshot(),
+            "the Slot records the SR request and model while the old editor leaves rendering alone");
       const auto& balanced = runtime::kSetDlssSrRatios[static_cast<size_t>(sr::GameMode::BALANCED)];
       const auto* balanced_rule = presets::FindRule(balanced.key);
       check(adapter::PreviewValue(balanced_rule, 6667u) == "66.67%"
@@ -613,6 +615,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                 && sr::ResolveRatio(sr::GameMode::QUALITY).basis_points == 5000
                 && balanced.Get() == 6667.f && sr::ReadSettings() == active,
             "explicit unified ratio survives reload without overwriting saved individual ratios");
+      const auto before_vsr = runtime::profile_ui::Snapshot();
       runtime::kSetVideoSrVulkanInput.Commit(50.f);
       runtime::kSetVideoSrVulkanInput.Commit(24.f);
       check(sr::video::RequestedVulkanInputPercent() == 100u, "VSR off leaves Vulkan window sizes unchanged");
@@ -626,7 +629,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       check(sr::video::mode == 2u && sr::video::quality == 4u && sr::video::strength == 65u
                 && sr::video::passes_before == 1u && sr::video::vulkan_input_percent == 50u
                 && sr::video::RequestedVulkanInputPercent() == 100u && sr::ReadSettings() == active
-                && previous == runtime::profile_ui::Snapshot(),
+                && before_vsr == runtime::profile_ui::Snapshot(),
             "VSR choices survive reload independently of DLSS SR and profile slots");
       check(adapter::PreviewValue(presets::FindRule("NRVideoSRMode"), 2u) == ui::Tr("Deblur only")
                 && adapter::PreviewValue(presets::FindRule("NRVideoSRMode"), 3u) == "3"
@@ -637,13 +640,16 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       const auto page = adapter::DefaultsDocument(0);
       const auto advanced = adapter::DefaultsDocument(2);
       for (const auto* field : runtime::kDlssSrSettings) {
+        const bool managed = !std::string_view(field->key).starts_with("NRVideoSR")
+            && field != &runtime::kSetDlssSrQuality;
         check(backup.settings.at(field->key) == adapter::ReadSetting(field->key)
                   && !page.settings.contains(field->key) && !advanced.settings.contains(field->key)
-                  && !runtime::profile_ui::Managed(field->key),
-              "game-specific SR fields are backed up and kept by both NR and Advanced resets");
+                  && runtime::profile_ui::Managed(field->key) == managed,
+              "Slots include SR requests, not VSR or the old editor; page resets preserve all of them");
       }
       const auto* rule = presets::FindRule(preset.key);
       check(rule != nullptr && adapter::ValidateValue(*rule, 0u) && adapter::ValidateValue(*rule, 13u)
+                && adapter::ValidateValue(*rule, sr::RECOMMENDED_PRESET)
                 && !adapter::ValidateValue(*rule, 9u) && !adapter::ValidateValue(*rule, 11.5),
             "preset import skips unavailable DLSS model codes and fractional hints");
       preset.Commit(7.f);
@@ -763,7 +769,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       const auto& amd_detail = runtime::kSetAmdAnalysisDetail;
       const auto& amd_size = runtime::kSetAmdAnalysisSize;
       const auto& nvof_preset = runtime::kSetNvofPreset;
-      const auto check_defaults = [&] {
+      const auto check_defaults = [&](bool first_install) {
         const auto nvof = runtime::RequestedTemporalNvof();
         check(engine.Get() == 3.f && engine.fallback == 3.f
                   && runtime::independent_fg_startup_engine.load() == 3u && motion.Get() == 1.f && motion.fallback == 1.f,
@@ -778,26 +784,28 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         check(nvof.shader.data != nullptr && nvof.quality == temporal::NvofQuality::QUALITY
                   && runtime::RequestedAmdAnalysisSettings() == temporal::AmdAnalysisSettings{},
               "the default NVOF request keeps the existing compatible AMD fallback");
-        check(runtime::kSetIndependentFg.Get() == 0.f && runtime::kSetXeFGPresentPacing.Get() == 0.f
+        check((runtime::first_install_evidence == runtime::profile_ui::FirstInstallEvidence::PROVEN_EMPTY) == first_install
+                  && runtime::kSetIndependentFg.Get() == (first_install ? 1.f : 0.f)
+                  && runtime::kSetXeFGPresentPacing.Get() == 0.f
                   && runtime::kSetXeFGDx11CopyOrder.Get() == 0.f && runtime::kSetXeFGTensorCore.Get() == 1.f
                   && runtime::kSetXeFGTensorCore.fallback == 1.f
                   && !runtime::ReadFgRouteIntent().legacy_xefg_streamline,
-              "backend preferences leave independent frame generation, pacing and copy ordering Off by default");
+              "only a proven fresh installation arms FG, without forcing copy order or standalone pacing");
         check(runtime::kSetXeFGInterpolations.Get() == 1.f && runtime::kSetXeFGInterpolations.fallback == 1.f
                   && runtime::RequestedStandaloneXeFGSettings().interpolations == 1u,
               "a missing XeFG multiplier preference starts at 2x for both the picker and the frontend");
         check(vfg_multiplier.Get() == 2.f && vfg_multiplier.fallback == 2.f
                   && vfg_model.Get() == 1.f && vfg_model.fallback == 1.f
-                  && vfg_inference_backend.Get() == 0.f && vfg_inference_backend.fallback == 0.f
+                  && vfg_inference_backend.Get() == (first_install ? 1.f : 0.f) && vfg_inference_backend.fallback == 0.f
                   && vfg_flow.Get() == 0.f && vfg_flow.fallback == 0.f,
-              "missing NVIDIA VFG preferences start at 2x, Medium and Original CUDA");
+              "fresh VFG defaults to optimized DirectML, upgrades retain the original CUDA default");
         check(runtime::kSetSceneFeed.Get() == 1.f && runtime::TemporalGuideEstimationEnabled()
                   && !runtime::PreferEstimatedMotion(), "Scene Feed and automatic motion selection are the defaults");
       };
       load_theme_case(nullptr, ui::ThemeId::CYBER_NEON);
-      check_defaults();
+      check_defaults(true);
       load_theme_case((section + "UiTheme=cyber_neon\n").c_str(), ui::ThemeId::CYBER_NEON);
-      check_defaults();
+      check_defaults(false);
       load_theme_case((section + "UiTheme=cyber_neon\nNRMotionEstimator=0\n").c_str(), ui::ThemeId::CYBER_NEON);
       const auto default_amd = runtime::RequestedAmdAnalysisSettings();
       check(runtime::RequestedTemporalNvof().shader.data == nullptr
@@ -1015,6 +1023,8 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
           runtime::FgMenuRequest empty;
           const auto* previous_request = std::exchange(runtime::displayed_fg_request, &empty);
           const auto previous_install = std::exchange(runtime::first_install_evidence, runtime::profile_ui::FirstInstallEvidence::PROVEN_EMPTY);
+          const auto previous_startup = std::exchange(runtime::first_install_startup, runtime::FirstInstallStartup{
+              .commit_epoch = runtime::profile_commit_epoch.load(), .fg_revision = runtime::fg_route_state.revision.load()});
           fg_panel::Runtime adapter;
           adapter.route_api = fg_panel::Runtime::Api::DX12;
           adapter.current_output = true;
@@ -1022,7 +1032,6 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
           const auto policy = runtime::ProjectFrameGenerationSwitch(nullptr, adapter, fg_panel::Engine::NVIDIA_DLSS_MFG, 0, 0);
           pipeline::Evidence possible{.adapter = pipeline::Adapter::OTHER};
           possible.xess = runtime::ReadFgRouteCapabilities(adapter, Candidate::XESS);
-          possible.vfg = runtime::ReadFgRouteCapabilities(adapter, Candidate::VFG);
           const auto intel = runtime::FirstFgChoice(0, possible);
           check(policy.disabled && policy.CanToggle(intel) && intel && intel->route.backend == 1
                     && !runtime::FirstFgChoice(1, possible),
@@ -1032,15 +1041,15 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
           adapter.scrgb = true;
           possible.adapter = pipeline::Adapter::NVIDIA;
           possible.xess = runtime::ReadFgRouteCapabilities(adapter, Candidate::XESS);
-          possible.vfg = runtime::ReadFgRouteCapabilities(adapter, Candidate::VFG);
-          const auto color = runtime::FirstFgChoice(0, possible);
-          check(policy.CanToggle(color) && color && color->route.backend == 2 && empty.raw.empty(),
-                "A fresh scRGB window can choose the compatible color backend without saving the preview");
+          const auto scrgb = runtime::FirstFgChoice(0, possible);
+          check(policy.CanToggle(scrgb) && scrgb && scrgb->route.backend == 1 && empty.raw.empty(),
+                "A fresh scRGB window keeps XeSS and bypasses the incompatible Streamline writer without saving the preview");
           empty.raw["NRIndependentFGBackend"] = "3";
           check(!policy.CanToggle(runtime::FirstFgChoice(0, possible)), "An explicit MFG setting keeps its own admission rules");
           empty.raw.clear();
           possible.vulkan = true;
           check(!policy.CanToggle(runtime::FirstFgChoice(0, possible)), "No writer remains unavailable when every route is unsupported");
+          runtime::first_install_startup = previous_startup;
           runtime::first_install_evidence = previous_install;
           runtime::displayed_fg_request = previous_request;
         }
@@ -1048,8 +1057,6 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         if (paired_session) {
           namespace pipeline = renodx::addons::dlss5::pipeline_preset;
           namespace feed = renodx::addons::dlss5::scene_feed;
-          namespace presets = renodx::addons::dlss5::presets;
-          using enum pipeline::Goal;
           const auto profile = runtime::profile_ui::Snapshot();
           const auto route = runtime::ReadFgRouteRaw();
           check(pipeline::FirstEnable(true, {}) && !pipeline::FirstEnable(false, {}) && !pipeline::FirstEnable(true, route),
@@ -1069,35 +1076,33 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
           check(feed::AvailabilityAt(feed::Read(scene_output), first_ns) == feed::Availability::UNKNOWN,
                 "An unobserved game output does not prove the absence of native inputs");
           pipeline::Evidence evidence{.adapter = pipeline::Adapter::NVIDIA,
-                                      .availability = feed::AvailabilityAt(feed::Read(scene_output), first_ns),
-                                      .dlss_sr = runtime::kSetUnifiedDlssSr.Get() != 0.f};
-          const auto pending = pipeline::Recommend(evidence, BALANCED);
+                                      .availability = feed::AvailabilityAt(feed::Read(scene_output), first_ns)};
+          const auto pending = pipeline::Recommend(evidence);
           observe_pair(1, first_ns);
           const int64_t current_ns = first_ns + feed::MAX_AGE_NS + 1;
           evidence.availability = feed::AvailabilityAt(feed::Read(scene_output), current_ns);
-          const auto stale = pipeline::Recommend(evidence, BALANCED);
+          const auto stale = pipeline::Recommend(evidence);
           check(evidence.availability == feed::Availability::LOST && stale
-                    && stale->algorithm == pipeline::routes::Algorithm::VFG,
-                "A stale verified pair is temporarily lost and falls back to a compatible suggestion");
+                    && stale->algorithm == pipeline::routes::Algorithm::XESS,
+                "A stale pair changes the input notice without replacing XeSS");
           observe_pair(2, current_ns);
           evidence.availability = feed::AvailabilityAt(feed::Read(scene_output), current_ns);
           feed::Forget(scene_output);
-          const auto native = pipeline::Recommend(evidence, BALANCED);
-          check(pending && pending->algorithm == pipeline::routes::Algorithm::VFG
+          const auto native = pipeline::Recommend(evidence);
+          check(evidence.availability == feed::Availability::VALID && pending && pending->algorithm == pipeline::routes::Algorithm::XESS
                     && native && native->algorithm == pipeline::routes::Algorithm::XESS
+                    && stale && stale->route.backend == pending->route.backend && native->route.backend == pending->route.backend
                     && runtime::ReadFgRouteRaw() == route && runtime::kSetSceneFeed.Get() == 0.f,
-                "A recommendation can change without changing the saved route or discovery setting");
+                "Recovering game motion and depth keeps the XeSS recommendation, saved route and discovery setting");
           evidence.game_fg = true;
-          const auto target = pipeline::Settings(LOW_LATENCY, evidence, pipeline::Recommend(evidence, LOW_LATENCY));
           const auto legacy_writes = legacy_guide_writes.load();
-          std::string error;
-          check(!target.contains("NRIndependentFG") && !target.contains("NRSceneTAA") && !target.contains("NRPresentGuides")
-                    && runtime::preset_ui::Apply({.scope = presets::Scope::LOCAL_PIPELINE, .settings = target},
-                                                 true, false, &error)
-                    && runtime::kSetSceneFeed.Get() == 1.f && runtime::kSetDlssSrMode.Get() == 3.f
+          const auto target = pipeline::OfficialFgSettings(1, evidence);
+          check(!target.contains("NRIndependentFG") && !target.contains("NRFrameGenerationInput")
+                    && !target.contains("NRSceneFeed") && !target.contains("NRPresentGuides")
+                    && runtime::kSetSceneFeed.Get() == 0.f && runtime::kSetDlssSrMode.Get() == 3.f
                     && runtime::ReadPresentRestoreRaw("NRPresentGuides") == "2" && legacy_guide_writes.load() == legacy_writes
                     && !profile.empty() && runtime::profile_ui::Snapshot() == profile && runtime::ReadFgRouteRaw() == route,
-                "The game preset restores Scene Feed and preserves game FG, SR target, the NR profile and legacy guide data");
+                "Computing official FG settings preserves game FG, SR, the active profile and legacy guide data");
           std::puts("PASS game preset recommendations and NR profile isolation");
         }
         load_theme_case((config + "NRTemporalGuideEstimation=1\n").c_str(), ui::ThemeId::CYBER_NEON);
@@ -1765,7 +1770,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       const auto& master = runtime::kSetSceneFeed;
       const auto* master_rule = renodx::addons::dlss5::presets::FindRule(master.key);
       check(master_rule && runtime::preset_ui::InScope(*master_rule, renodx::addons::dlss5::presets::Scope::FULL, 1)
-                && !runtime::profile_ui::Managed(master.key), "Scene Feed belongs to Full backups and stays outside NR Slots");
+                && runtime::profile_ui::Managed(master.key), "Full backups and Slots both retain the Scene Feed switch");
       master.Commit(0.f);
       runtime::LoadConfiguration();
       check(master.Get() == 0.f && runtime::ReadPresentRestoreRaw(master.key) == "0"
@@ -2388,7 +2393,10 @@ int main() {
   };
   const auto profile_fixture_root = std::filesystem::current_path() / L"profile-fixture-local";
   std::filesystem::create_directories(profile_fixture_root);
-  SetEnvironmentVariableW(L"LOCALAPPDATA", profile_fixture_root.c_str());
+  if (!SetEnvironmentVariableW(L"LOCALAPPDATA", profile_fixture_root.c_str())) {
+    std::fputs("Failed to isolate the profile fixtures\n", stderr);
+    return 1;
+  }
   try {
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -2490,6 +2498,8 @@ int main() {
     float resolution_observed_bottom = 0.f;
     bool adaptive_editor_fixture = false;
     bool adaptive_pass_fixture = false;
+    const renodx::addons::dlss5::sr::SizeCapability* sr_resolution_fixture = nullptr;
+    constexpr renodx::addons::dlss5::scene_feed::SrSize sr_resolution_size{2200, 1250, 3840, 2160};
     bool hook_editor_fixture = false;
     bool summary_fixture = false;
     bool fg_route_fixture = false;
@@ -2583,7 +2593,10 @@ int main() {
         ImGui::PushClipRect(ImVec2(-10.f, -10.f), ImVec2(-1.f, -1.f), true);
       }
       const auto panel_start = std::chrono::steady_clock::now();
-      if (hook_editor_fixture) {
+      if (sr_resolution_fixture) {
+        runtime::DrawSrResolution(ui::kModernText, *sr_resolution_fixture,
+                                  renodx::addons::dlss5::sr::Source::NATIVE, sr_resolution_size);
+      } else if (hook_editor_fixture) {
         runtime::DrawSectionHookPoint(ui::kModernText, false);
         runtime::stage_edit::Draw();
       } else if (fg_route_fixture) {
@@ -3523,7 +3536,7 @@ int main() {
       profile::active = 0;
       profile::state.slots[0].overrides["NRIntensity"] = 0.625f;
       frame(); frame();
-      const auto lite_center = find(ui::Tr("NR Lite")).rect.GetCenter();
+      const auto lite_center = find(ui::Tr("Lite")).rect.GetCenter();
       io.AddMousePosEvent(lite_center.x, lite_center.y); frame();
       io.AddMouseButtonEvent(1, true); frame();
       io.AddMouseButtonEvent(1, false); frame(); frame();
@@ -3738,16 +3751,23 @@ int main() {
       };
       settle_profiles();
       check(profile::loaded && profile::active == -1, "first profile UI load changed game association");
-      click(find("NR Lite"));
+      click(find("Lite"));
       settle_profiles();
       check(profile::active == 0, "official profile button did not select the fixed Lite slot");
+      const auto previous_epoch = runtime::profile_commit_epoch.load();
       runtime::kSetIntensity.Commit(0.625f);
+      check(runtime::profile_commit_epoch.load() != previous_epoch && profile::Snapshot().at("NRIntensity") == .625f,
+            "the edited intensity must participate in profile autosave");
       profile::Observe();
       profile::Schedule(true);
       settle_profiles();
-      click(find("NR Balanced"));
+      check(profile::state.slots[0].overrides.value("NRIntensity", 0.f) == .625f,
+            "a settled manual edit must belong to the active Lite slot");
+      click(find("Balanced"));
       settle_profiles();
-      click(find("NR Lite"));
+      check(profile::active == 1 && profile::state.slots[0].overrides.value("NRIntensity", 0.f) == .625f,
+            "selecting Balanced must keep the saved Lite override");
+      click(find("Lite"));
       settle_profiles();
       check(profile::Snapshot()["NRIntensity"] == 0.625f, "official quick buttons lost autosaved override");
       profile::active = -1;
@@ -3905,9 +3925,17 @@ int main() {
     runtime::ui_menu_page = 0;
     frame();
     check(runtime::nr_resolution_scale.load() == .67f, "Quality does not retain the Pass 1 edit");
-    const Item render_choice = find("Before SR");
-    const Item upscaled_choice = find("After SR");
-    const Item present_choice = find("Present");
+    // Clipped ImGui buttons have a stable ItemAdd ID even when their label
+    // was not rendered. Reacquire the root row after scrolling or changing pages.
+    const auto hook_choice = [&](const char* label) {
+      const auto setting = ImHashStr(runtime::kSetHookPoint.key, 0, menu_settings_window()->ID);
+      const auto id = ImHashStr(label, 0, ImHashStr("##stage_value", 0, setting));
+      check(items.contains(id), "the root Hook Point retains all three segments");
+      return items.at(id);
+    };
+    const Item render_choice = hook_choice("Before SR");
+    const Item upscaled_choice = hook_choice("After SR");
+    const Item present_choice = hook_choice("Present");
     check(render_choice.rect.Min.x < upscaled_choice.rect.Min.x && upscaled_choice.rect.Min.x < present_choice.rect.Min.x,
           "Hook Point display order is Before SR, After SR, Present");
     {
@@ -3918,6 +3946,7 @@ int main() {
       const auto legacy_writes = legacy_guide_writes.load();
       const auto independent_settings = [] {
         auto values = runtime::profile_ui::Snapshot();
+        values.erase(runtime::kSetSceneFeed.key);  // The switch being exercised is now Slot-managed.
         for (const auto* setting : runtime::kDlssSrSettings) values[setting->key] = setting->Get();
         for (const auto* setting : {&runtime::kSetFgInput, &runtime::kSetIndependentFg, &runtime::kSetMotionEstimator}) {
           values[setting->key] = setting->Get();
@@ -3934,7 +3963,7 @@ int main() {
       for (const auto& [label, hook] : {std::pair{"Before SR", 1u}, {"After SR", 0u}, {"Present", 2u}}) {
         const auto previous = runtime::ReadPresentRestoreRaw(source.key);
         const auto previous_value = source.Get();
-        click(find(label));
+        click(hook_choice(label));
         if (runtime::stage_edit::pending) click(find("confirm_stage_change"));
         check(runtime::hook_point.load() == hook && source.Get() == previous_value
                   && runtime::ReadPresentRestoreRaw(source.key) == previous,

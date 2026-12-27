@@ -1011,25 +1011,26 @@ Check(!runtime::CurrentGpuSample(sample, now), "NR Off never reports current GPU
         "Real-validator hotkey fixture starts from Present.");
   profile::Observe();
   settle_cycle();
-  const auto cycle_before = profile::Snapshot();
-  const auto cycle_generation = runtime::configuration_generation.load();
-  const auto cycle_history = runtime::history_reset_epoch.load();
   profile::dirty = true;
   ++profile::serial;
   Check(profile::Cycle(false) && profile::pending_action == profile::Action::SWITCH,
         "Known SR queues official Lite behind the real outgoing save.");
   observe_capability_source(true);
   settle_cycle();
-  Check(profile::active == -1 && profile::state.selected.empty() && profile::Snapshot() == cycle_before
-            && runtime::configuration_generation.load() == cycle_generation
-            && runtime::history_reset_epoch.load() == cycle_history,
-        "Final hotkey validation rejects Lite when real RR arrives during asynchronous save.");
-  Check(!profile::Cycle(false), "Official hotkey cannot apply Lite while the game remains RR.");
+  const auto fallback = runtime::RequestedStagePlan();
+  Check(profile::active == 0 && runtime::LiteAutomatic() && runtime::hook_point.load() == runtime::kHookRender
+            && runtime::nr_resolution_scale.load() == .75f && plan::UsesLitePresent(fallback)
+            && plan::StageResolution(fallback, runtime::EffectivePassResolution(0)).scale == .50f,
+        "RR arriving during the outgoing save admits automatic Lite with its Present fallback");
+  const auto saved_lite = profile::Snapshot();
+  const auto cycle_generation = runtime::configuration_generation.load();
   observe_capability_source(false);
-  Check(profile::Cycle(false), "Official hotkey accepts Lite after real SR returns.");
-  settle_cycle();
-  Check(profile::active == 0 && runtime::hook_point.load() == runtime::kHookRender,
-        "SR hotkey recovery actually applies the Render recipe.");
+  const auto restored = runtime::RequestedStagePlan();
+  Check(profile::active == 0 && runtime::LiteAutomatic() && !plan::UsesLitePresent(restored)
+            && restored.At(plan::Stage::RENDER).count == 1
+            && plan::StageResolution(restored, runtime::EffectivePassResolution(0)).scale == .75f
+            && profile::Snapshot() == saved_lite && runtime::configuration_generation.load() == cycle_generation,
+        "Lite recovers Before SR at 75 percent without a second user action or a settings rewrite");
   observe_capability_source(true);
   Check(profile::Cycle(false), "RR still permits the next official Present recipe.");
   settle_cycle();

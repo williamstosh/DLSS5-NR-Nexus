@@ -771,6 +771,7 @@ struct NativeSrSnapshot12 {
     int64_t begin_ns = 0, present_ns = 0, returned_ns = 0;
     bool owner = false, exact = false, current = false, fresh = false, upstream = false;
     SrOutputStatus display;
+    NativeOutput12 confirmed;
   };
   NativeSrTrace12 native;
   std::array<Window, 4> windows{};
@@ -799,6 +800,7 @@ struct NativeSrSnapshot12 {
               && sampled_ns - stream.application_time_ns <= scene_feed::MAX_AGE_NS,
           .upstream = stream.present_sr == PresentSrChoice::GAME_SR,
           .display = DescribeSrOutput(scene_feed::Read(route), sampled_ns, &stream, nullptr)};
+      if (const auto* confirmed = LastConfirmedNativeOutput12(stream, sampled_ns)) windows[count - 1].confirmed = *confirmed;
       if (count == windows.size()) break;
     }
   }
@@ -813,10 +815,52 @@ struct NativeSrSnapshot12 {
           {"owner_match", item.owner}, {"exact", item.exact}, {"current", item.current},
           {"fresh", item.fresh}, {"game_sr", item.upstream},
           {"path", status.path ? status.path : ""}, {"detail", status.detail ? status.detail : ""},
+          {"last_call", status.last_call}, {"control_token", status.sr_token},
           {"render", {status.size.render_width, status.size.render_height}},
           {"output", {status.size.output_width, status.size.output_height}}});
+      const auto& link = item.confirmed;
+      const auto& observed = link.observation;
+      if (link.sequence) {
+        active.back()["last_confirmed"] = {
+            {"sequence", link.sequence}, {"returned_ns", observed.returned_ns},
+            {"proof", link.proof == NativeOutputProof12::OUTPUT ? "output"
+                : link.proof == NativeOutputProof12::FRAME_TAG ? "frame_tag"
+                : link.proof == NativeOutputProof12::FRAME_GENERATION ? "fg_view" : "present_start"},
+            {"native_token", observed.sr_token}, {"rr_generation", observed.rr_generation},
+            {"render", {observed.size.render_width, observed.size.render_height}},
+            {"output", {observed.size.output_width, observed.size.output_height}},
+            {"size_valid", observed.size.Valid()}};
+      }
     }
+    const auto& view = fg::native_options::internal::view_diagnostics;
+    const auto marker = fg::native_options::frame_source::Snapshot();
     return {{"sampled_ns", sampled_ns}, {"windows", std::move(active)},
+        {"links", {{"candidates", native.link_candidates}, {"queued", native.link_queued},
+                   {"unmatched", native.link_unmatched}, {"no_scope", native.link_no_scope},
+                   {"no_output", native.link_no_output}, {"status_changed", native.link_status_changed},
+                   {"outer_failed", native.link_outer_failed}, {"conflicts", native.link_conflicts},
+                   {"expired", native.link_expired}, {"no_view", native.link_no_view},
+                   {"no_frame", native.link_no_frame}, {"wrong_frame", native.link_wrong_frame},
+                   {"output", native.link_direct}, {"frame_tag", native.link_tag},
+                   {"marker_available", native.link_marker_seen}, {"marker_same_frame", native.link_marker_same},
+                   {"present_start", native.link_marker},
+                   {"missing_viewport", native.link_no_viewport}, {"zero_binding", native.link_zero},
+                   {"unbound_view", native.link_unbound}, {"other_owner", native.link_other_owner},
+                   {"binding_changed", native.link_rebound}, {"preserved", native.link_preserved},
+                   {"fg_view", native.link_fg}, {"late", native.link_late}, {"receipt_mismatch", native.link_stale_view},
+                   {"sdk", {{"hooks", fg::native_options::FrameHookFacts()}, {"calls", view.sdk.load()},
+                            {"registered", view.registered.load()}, {"backbuffer", view.buffer.load()},
+                            {"binding", view.binding.load()}, {"marker", view.marker.load()},
+                            {"tag", view.tag.load()}, {"conflict", view.conflict.load()},
+                            {"marker_epoch", marker.marker_epoch}, {"marker_reason", marker.marker_reason ? marker.marker_reason : ""}}},
+                   {"tags", {{"backbuffer", view.bb.load()}, {"extent_only", view.extent.load()},
+                             {"clear", view.clear.load()}, {"unregistered", view.unregistered.load()},
+                             {"bound", view.bound.load()}, {"framed", view.framed.load()},
+                             {"scaling", view.scaling.load()}}},
+                   {"fg", {{"ngx", view.ngx_fg.load()}, {"ngx_bb", view.ngx_bb.load()},
+                           {"public", view.fg.load()}, {"viewport", view.fg_view.load()},
+                           {"inner", view.fg_inner.load()}, {"direct", view.fg_direct.load()},
+                           {"published", view.fg_published.load()}}}}},
         {"sl", {{"sr_rr_calls", intercepted_streamline_dlss_evaluations.load()},
                 {"rr_ok", sl_rr_ok.load()}, {"rr_failed", sl_rr_failed.load()}, {"rr_inner_seen", sl_rr_inner.load()},
                 {"tag_calls", intercepted_streamline_tag_calls.load()}, {"sr_ok", sl_sr_ok.load()},

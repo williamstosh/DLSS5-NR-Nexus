@@ -304,24 +304,25 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
     Check(!profile::Snapshot().contains("NRPresentGuides") && runtime::preset_ui::ReadSetting("NRPresentGuides") == 2u,
           "A new Present recipe keeps the game's archived guide value.");
   }
-  auto old_guides = profile::Snapshot();
-  old_guides.update({{"NRPresentGuides", 0u}, {"NRNativeDlaa", 1u}, {"NRMotionEstimator", 1u}, {"NRAmdFlowRefinement", 0u}});
-  const auto prior_motion = runtime::kSetMotionEstimator.Get();
-  const auto prior_sr = runtime::kSetUnifiedDlssSr.Get();
+  const Json old_guides{{"NRPresentGuides", 0u}, {"NRNativeDlaa", 1u}, {"NRMotionEstimator", 1u},
+                        {"NRAmdFlowRefinement", 0u}, {"NRAdaptiveTargetFPS", 135.f}};
+  const auto prior_fps = runtime::kSetAdaptiveTargetFps.Get();
+  commit(runtime::kSetUnifiedDlssSr, 0.f);
   commit(runtime::kSetMotionEstimator, 0.f);
   profile::Assign(3, old_guides);
   settle();
   select(3);
   Check(runtime::ReadPresentRestoreRaw("NRPresentGuides") == "2" && disk().slots[3].snapshot.at("NRPresentGuides") == 0u,
         "The saved Slot retains zero without replacing the game's archived value.");
-  Check(runtime::kSetMotionEstimator.Get() == 0.f && runtime::kSetUnifiedDlssSr.Get() == prior_sr
-            && !profile::Snapshot().contains("NRMotionEstimator") && disk().slots[3].snapshot.at("NRMotionEstimator") == 1u,
-        "A legacy Slot cannot change the shared motion estimator or enable SR from its archived DLAA request.");
-  commit(runtime::kSetMotionEstimator, prior_motion);
+  Check(runtime::kSetMotionEstimator.Get() == 1.f && runtime::kSetUnifiedDlssSr.Get() == 0.f
+            && runtime::kSetAdaptiveTargetFps.Get() == prior_fps && profile::Snapshot().at("NRMotionEstimator") == 1u
+            && disk().slots[3].snapshot == old_guides,
+        "A legacy Slot restores its explicit estimator without enabling archived DLAA, changing FPS or adding fields.");
   profile::Request(profile::Action::UNDO);
   settle();
-  Check(runtime::preset_ui::ReadSetting("NRPresentGuides") == 2u,
-        "Undoing a Slot switch leaves game metadata untouched.");
+  Check(runtime::preset_ui::ReadSetting("NRPresentGuides") == 2u && runtime::kSetMotionEstimator.Get() == 0.f
+            && runtime::kSetUnifiedDlssSr.Get() == 0.f && runtime::kSetAdaptiveTargetFps.Get() == prior_fps,
+        "Undo restores the previous motion choice without rewriting independent settings or metadata.");
   Check(runtime::preset_ui::Undo(&error) && !runtime::ReadPresentRestoreRaw("NRPresentGuides"),
         "Undoing the compatibility import restores the missing key.");
   select(3);
@@ -333,14 +334,16 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
         "Undoing a legacy Slot restores the missing guide key and its runtime fallback.");
   select(3);
   commit(runtime::kSetIntensity, 0.475f);
+  commit(runtime::kSetMotionEstimator, 0.f);
+  commit(runtime::kSetAmdFlowRefinement, 1.f);
   settle();
   profile::Assign(3, profile::Snapshot(), true);
   settle();
   const auto saved_picture = disk().slots[3].snapshot;
   Check(saved_picture.at("NRPresentGuides") == 0u && !runtime::ReadPresentRestoreRaw("NRPresentGuides")
-            && saved_picture.at("NRNativeDlaa") == 1u && saved_picture.at("NRMotionEstimator") == 1u
-            && saved_picture.at("NRAmdFlowRefinement") == 0u,
-        "Editing and saving the picture preserves the Slot's archived zero and motion choices.");
+            && saved_picture.at("NRNativeDlaa") == 1u && saved_picture.at("NRAdaptiveTargetFPS") == 135.f
+            && saved_picture.at("NRMotionEstimator") == 0u && saved_picture.at("NRAmdFlowRefinement") == 1u,
+        "Saving a Slot keeps all three archived values but captures the edited estimator and refinement.");
   seed();
 
   if (test_case == "profiles") {
@@ -422,7 +425,7 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
     const auto baseline = profile::Snapshot();
     const auto fg = runtime::ReadFgRouteRaw();
     const auto sr = runtime::kSetUnifiedDlssSr.Get();
-    const auto motion = runtime::kSetMotionEstimator.Get();
+    const auto target_fps = runtime::kSetAdaptiveTargetFps.Get();
     const auto feed = runtime::kSetSceneFeed.Get();
     const auto target_mode = runtime::kSetDlssSrMode.Get();
     const auto supplied = [](const files::Document& document, bool include_game = true) {
@@ -487,19 +490,56 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
               && runtime::ReadPresentRestoreRaw("NRUnifiedDLSSSR") == raw_sr
               && runtime::ReadPresentRestoreRaw("NRDLSSSRMode") == raw_mode,
           "Applying and undoing a DLAA migration preserves key presence and never changes FG.");
+    adapter::compatibility = false;
     const auto initial_serial = profile::serial;
     adapter::preview = {.scope = FULL, .settings = {{"NRPresentGuides", 2u}, {"NRNativeDlaa", 1u},
                                                    {"NRTemporalGuideEstimation", true}, {"NRMotionEstimator", 0u}}};
     Check(!adapter::AssignPreviewToSlot(3) && !profile::state.slots[3].populated && profile::serial == initial_serial,
           "A Full backup without any NR picture fields cannot create an empty Slot from the current game.");
+    // Identical settings in a legacy Full backup and a saved Slot must take
+    // different paths. The latter carries inert metadata, not a DLAA request.
+    adapter::compatibility = true;
+    adapter::preview = standalone;
+    const auto restored = adapter::SlotPreview(3);
+    Check(std::ranges::any_of(restored, [](const auto& row) {
+            return row.key == "NRDLSSSRMode" && row.supplied && row.apply && row.after == 6u;
+          }), "Opted-in Full to Slot uses the same active legacy DLAA migration as a live import.");
+    const auto archived = files::SlotDocument(Json::object(), standalone.settings);
+    Check(supplied(archived) == Json{{"NRUnifiedDLSSSR", false}},
+          "A marked Slot never migrates archived standalone DLAA or its old estimator flag.");
+    const Json pipeline_fields{{"NeuralUplift", false}, {"NRSceneFeed", false}, {"NRUnifiedDLSSSR", false},
+                         {"NRDLSSSRMode", 0u}, {"NRDLSSSRPreset", 100u}, {"NRDLSSSRRatioNativeAA", 5000u},
+                         {"NRFrameGenerationInput", 0u}, {"NRDLSSMFGMultiplier", 2u}, {"NRMotionEstimator", 0u},
+                         {"NRIntensity", .625f}, {"NRPasses", 1u}, {"NRPass4Intensity", .375f}, {"NRNativeDlaa", 1u}};
+    adapter::export_document = files::SlotDocument(Json::object(), pipeline_fields);
+    const auto picture = adapter::ExportSnapshot(QUALITY, Json::object());
+    const auto layers = adapter::ExportSnapshot(QUALITY_MULTIPASS, Json::object());
+    Check(!files::IsSlotDocument(picture) && picture.settings == Json{{"NRIntensity", .625f}}
+              && layers.settings == Json{{"NRIntensity", .625f}, {"NRPasses", 1u}},
+          "Narrow exports contain only requested picture fields and enabled layers.");
+    const auto pipeline_file = adapter::ExportSnapshot(FULL, {{"name", "Shared profile"}});
+    const auto encoded_slot = files::Serialize(pipeline_file);
+    auto unknown_version = Json::parse(encoded_slot);
+    unknown_version["metadata"]["created_with"] = "nr-nexus-slot/6";
+    Check(!files::Parse(unknown_version.dump(), &adapter::preview, &error),
+          "An unsupported Slot version cannot be interpreted as a legacy Full backup.");
+    Check(files::Parse(encoded_slot, &adapter::preview, &error)
+              && files::IsSlotDocument(adapter::preview) && adapter::preview.settings == pipeline_fields,
+          "Complete Slot exports retain inactive layers and sparse SR and FG requests.");
+    adapter::compatibility = false;
+    Check(adapter::AssignPreviewToSlot(3), "Import a v5 Slot without filling missing game defaults.");
+    settle();
+    Check(disk().slots[3].snapshot == pipeline_fields && profile::Snapshot() == baseline
+              && runtime::ReadFgRouteRaw() == fg, "Assigning the file preserves missing keys and does not apply it.");
+    seed();
     for (int index = 3; index < 6; ++index) {
       const auto value = static_cast<unsigned>(index - 3);
-      auto stored = baseline;
-      stored.update({{"NRHookPoint", value}, {"NRPasses", 1u}, {"NRPass2Stage", 1u}, {"NRPass3Stage", 2u},
-                     {"NRPass4Stage", 3u}, {"NRPass4Intensity", 0.375f}, {"NRPresentGuides", value},
-                     {"NRNativeDlaa", 1u}, {"NRMotionEstimator", 0u}, {"NRNvofPreset", value}, {"NRAmdFlowRefinement", 1u}});
-      adapter::export_document = files::Document{.scope = QUALITY_MULTIPASS, .settings = stored};
-      const auto shared = adapter::ExportSnapshot(QUALITY_MULTIPASS, {{"name", "Legacy Slot"}});
+      Json stored{{"NRIntensity", .625f}, {"NRHookPoint", value}, {"NRPasses", 1u}, {"NRPass2Stage", 1u},
+                  {"NRPass3Stage", 2u}, {"NRPass4Stage", 3u}, {"NRPass4Intensity", .375f}, {"NRPresentGuides", value},
+                  {"NRNativeDlaa", 1u}, {"NRMotionEstimator", 0u}, {"NRNvofPreset", value},
+                  {"NRAmdFlowRefinement", 1u}, {"NRAdaptiveTargetFPS", 95.f}};
+      adapter::export_document = files::SlotDocument(Json::object(), stored);
+      const auto shared = adapter::ExportSnapshot(FULL, {{"name", "Legacy Slot"}});
       Check(files::Parse(files::Serialize(shared), &adapter::preview, &error)
                 && adapter::preview.settings == stored, "Slot file preserves inactive passes and explicit guides, including zero.");
       const auto rows = adapter::SlotPreview(index);
@@ -510,11 +550,16 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
       settle();
       Check(disk().slots[index].snapshot == stored, "Slot assignment persists the complete saved profile.");
       select(index);
+      Check(disk().slots[index].snapshot == stored, "Selection must not expand a sparse saved Slot.");
       data::RemoveSlotMetadata(stored);
-      Check(profile::Snapshot() == stored && runtime::ReadPresentRestoreRaw("NRPresentGuides") == original_guides
+      const auto current = profile::Snapshot();
+      for (const auto& [key, entry] : stored.items()) {
+        Check(current.contains(key) && current.at(key) == entry, "The requested active and dormant Slot values are restored.");
+      }
+      Check(runtime::ReadPresentRestoreRaw("NRPresentGuides") == original_guides
                 && profile::ResolveSlot(index, disk().slots[index]).at("NRPresentGuides") == value
                 && runtime::ReadFgRouteRaw() == fg && runtime::kSetUnifiedDlssSr.Get() == sr
-                && runtime::kSetMotionEstimator.Get() == motion && runtime::kSetSceneFeed.Get() == feed
+                && runtime::kSetAdaptiveTargetFps.Get() == target_fps && runtime::kSetSceneFeed.Get() == feed
                 && runtime::kSetDlssSrMode.Get() == target_mode,
             "Selecting a saved Slot restores stages and keeps archived metadata separate from the game.");
       const auto captured = adapter::Capture(QUALITY_MULTIPASS, {}).settings;
@@ -532,14 +577,21 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
           "An assignment with every field skipped preserves selection and the pending Slot Undo.");
     const auto original_slot = disk().slots[3].snapshot;
     adapter::preview = {.scope = FULL, .settings = {{"NRPresentGuides", 2u}, {"NRSceneFeed", false},
-                                                  {"NRDLSSSRMode", 6u}, {"NRMotionEstimator", 1u},
-                                                  {"NRAmdFlowRefinement", 0u}, {"NRIntensity", 0.5f}}};
-    adapter::compatibility = true;
-    Check(adapter::AssignPreviewToSlot(3), "Assign NR fields from a Full backup.");
+                                                   {"NRDLSSSRMode", 6u}, {"NRMotionEstimator", 1u},
+                                                   {"NRAmdFlowRefinement", 0u}, {"NRIntensity", 0.5f},
+                                                   {"NRAdaptiveTargetFPS", 120.f}, {"NRHdrBackend", 1u},
+                                                   {"NeuralUplift", false}, {"NRFrameGenerationInput", 5u}}};
+    Check(adapter::AssignPreviewToSlot(3), "Assign only NR picture fields from a Full backup without compatibility.");
     settle();
     auto expected = original_slot;
     expected["NRIntensity"] = 0.5f;
-    Check(disk().slots[3].snapshot == expected, "Full to Slot keeps the existing guide override and excludes other game settings.");
+    Check(disk().slots[3].snapshot == expected, "The opt-out keeps the target Slot's existing scene values.");
+    adapter::compatibility = true;
+    Check(adapter::AssignPreviewToSlot(3, false), "Opted-in Full imports may supply managed pipeline requests.");
+    settle();
+    expected.update({{"NRSceneFeed", false}, {"NRDLSSSRMode", 6u}, {"NRMotionEstimator", 1u},
+                     {"NRAmdFlowRefinement", 0u}, {"NeuralUplift", false}, {"NRFrameGenerationInput", 5u}});
+    Check(disk().slots[3].snapshot == expected, "Full import excludes independent preferences and old Slot metadata.");
     adapter::preview = {.scope = QUALITY_MULTIPASS, .settings = {{"NRPasses", 1u}, {"NRPass4Stage", 1u}, {"NRPresentGuides", 1u}}};
     adapter::compatibility = false;
     Check(adapter::AssignPreviewToSlot(3, false), "Manager assignment honors the compatibility opt-out.");
@@ -550,11 +602,14 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
     settle();
     expected["NRPresentGuides"] = 1u;
     Check(disk().slots[3].snapshot == expected, "Only the explicit NR guide compatibility value reaches the Slot.");
-    adapter::preview.settings = {{"NRPass3Stage", 0u}};
+    adapter::preview.settings = {{"NRPass3Stage", 0u}, {"NRMotionEstimator", 0u},
+                                 {"NRUnifiedDLSSSR", true}, {"NRFrameGenerationInput", 3u}};
     Check(adapter::AssignPreviewToSlot(3), "A sparse direct profile can explicitly restore follow-previous.");
     settle();
     expected["NRPass3Stage"] = 0u;
-    Check(disk().slots[3].snapshot == expected, "Omitted guides and other positions remain intact on sparse import.");
+    expected["NRMotionEstimator"] = 0u;
+    Check(disk().slots[3].snapshot == expected,
+          "An old Slot restores archived motion parameters without importing out-of-scope SR and FG fields.");
     adapter::preview.settings = {{"NRPresentGuides", 3u}};
     Check(!adapter::AssignPreviewToSlot(3) && profile::state.slots[3].snapshot == expected,
           "An invalid guide override cannot replace a saved Slot.");
@@ -565,15 +620,26 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
     seed();
   }
 
-  auto legacy_custom = profile::Snapshot();
-  legacy_custom.erase("NREditReuse");
+  const Json legacy_custom{{"NRIntensity", .375f}, {"NRPass4Stage", 2u}};
   profile::Assign(3, legacy_custom);
   settle();
   Check(!disk().slots[3].snapshot.contains("NREditReuse"),
         "An older custom Slot can remain stored without an x2 field.");
   commit(runtime::kSetEditReuse, 1.f);
+  commit(runtime::kSetUnifiedDlssSr, 0.f);
+  commit(runtime::kSetSceneFeed, 0.f);
+  const auto sparse_fg = runtime::ReadFgRouteRaw();
   select(3);
-  Check(runtime::edit_reuse_enabled.load(), "Selecting an older custom Slot preserves the missing x2 request.");
+  Check(runtime::edit_reuse_enabled.load() && runtime::kSetUnifiedDlssSr.Get() == 0.f
+            && runtime::kSetSceneFeed.Get() == 0.f && runtime::ReadFgRouteRaw() == sparse_fg
+            && disk().slots[3].snapshot == legacy_custom,
+        "Selecting a sparse custom Slot preserves missing x2, Scene Feed, SR and FG choices.");
+  commit(runtime::kSetIntensity, .5f);
+  settle();
+  auto edited_custom = legacy_custom;
+  edited_custom["NRIntensity"] = .5f;
+  Check(disk().slots[3].snapshot == edited_custom && disk().last_applied == profile::Snapshot(),
+        "Autosave records a real edit without importing absent keys from the running pipeline.");
   namespace preset_ui = runtime::preset_ui;
   using Scope = renodx::addons::dlss5::presets::Scope;
   Check(preset_ui::Apply({.scope = Scope::QUALITY, .settings = {{"NRIntensity", 1.f},
@@ -586,8 +652,72 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
   Check(!runtime::edit_reuse_enabled.load(), "An unmodified official template uses the disabled x2 default.");
   seed();
 
+  const auto independent_preferences = [] {
+    auto values = Json::object();
+    for (const auto* key : {"NRAdaptiveTargetFPS", "NRDLSSSRQuality", "NRVideoSRQuality", "NRHdrPaperWhite",
+                            "NRHdrBackend", "NRSourceEncoding", "NRSourcePrimaries", "NRVideoSRMode",
+                            "NRIndependentFGDynamicTargetFps", "NRIndependentXeFGHighMultiplierPacing",
+                            "NRStreamlineLimiter", "NRStreamlineLimitFps", "UiLanguage", "NROfficialCycleKey", "NRCustomCycleKey"}) {
+      values[key] = {preset_ui::ReadSetting(key), Read(key)};
+    }
+    const auto& fullscreen = runtime::kSetFullscreenMode;
+    values[fullscreen.key] = {fullscreen.Get(), Read(fullscreen.key)};
+    return values;
+  };
+  Check(preset_ui::Apply({.scope = Scope::FULL,
+                          .settings = {{"NRDLSSSRMode", 6u}, {"NRDLSSSRUnifiedRatio", true},
+                                       {"NRDLSSSRGlobalRatio", 5000u}, {"NRDLSSSRRatioNativeAA", 5500u},
+                                       {"NRDLSSSRQuality", 4u}, {"NRVideoSRQuality", 4u}, {"NRHdrPaperWhite", 187u},
+                                       {"NRAdaptiveTargetFPS", 109.f}}},
+                         true, false, &error), "Seed active and inactive reduced ratios and independent preferences.");
+  const auto dormant_ratio = runtime::ReadPresentRestoreRaw("NRDLSSSRRatioNativeAA");
+  Check(dormant_ratio == "5500", "The inactive Native AA ratio is explicitly present in the fixture.");
+  const auto preferences = independent_preferences();
   for (int index = 0; index < 3; ++index) {
     select(index);
+    const auto requested = profile::Snapshot();
+    Check(requested.at("NRHookPoint") == (index == 0 ? 1u : 2u)
+              && requested.at("NRResolutionScale") == (index == 0 ? .75f : index == 1 ? .67f : 1.f)
+              && requested.at("NRPasses") == (index == 2 ? 2u : 1u) && requested.at("NeuralUplift") == true,
+          "The three official Slots store the requested NR recipe before any per-frame fallback.");
+    Check(requested.at("NRUnifiedDLSSSR") == true && requested.at("NRDLSSSRPreset") == 100u
+              && requested.at("NRDLSSSRMode") == 0u && requested.at("NRDLSSSRUnifiedRatio") == true
+              && requested.at("NRDLSSSRGlobalRatio") == 0u && requested.at("NRSceneFeed") == true
+              && runtime::kSetIndependentFg.Get() == 1.f && runtime::kSetFgInput.Get() == 5.f
+              && runtime::ReadPresentRestoreRaw("NRDLSSSRRatioNativeAA") == dormant_ratio
+              && runtime::kSetAdaptiveTargetFps.Get() == 109.f && independent_preferences() == preferences,
+          "An explicit profile selection applies SR, scene input and FG while preserving dormant ratios and independent preferences.");
+    Check(runtime::LiteAutomaticRequested() == (index == 0), "Only the official Lite Slot owns the automatic stage fallback.");
+    if (index == 0) {
+      namespace planner = renodx::addons::dlss5::stage_plan;
+      using planner::Stage;
+      using renodx::addons::dlss5::capability::Api;
+      const auto before_sr = runtime::RequestedStagePlan(false, Api::DX12);
+      const auto with_rr = runtime::RequestedStagePlan(true, Api::DX12);
+      const auto group_size = [](const auto& plan, Stage stage, uint32_t width, uint32_t height) {
+        uint32_t actual_width = 0, actual_height = 0;
+        return plan.valid && plan.At(stage).count == 1 && plan.group_count == 1
+            && runtime::ComputeNrGroupWorkingResolution(plan, plan.At(stage), 2048, 1024, 2048, 1024,
+                                                        &actual_width, &actual_height)
+            && actual_width == width && actual_height == height;
+      };
+      Check(group_size(before_sr, Stage::RENDER, 1536, 768) && !planner::UsesLitePresent(before_sr),
+            "Lite uses one Before SR pass at 75 percent when the game SR input can be used.");
+      Check(with_rr.requested[0] == Stage::RENDER && planner::UsesLitePresent(with_rr)
+                && group_size(with_rr, Stage::PRESENT, 1024, 512) && profile::Snapshot() == requested,
+            "Ray reconstruction uses one Lite Present pass at 50 percent without changing the saved Before SR request.");
+      runtime::kSetResolutionScale.Commit(.625f);
+      Check(!runtime::LiteAutomatic() && !planner::UsesLitePresent(runtime::RequestedStagePlan(true, Api::DX12)),
+            "A manual scale immediately stops the Lite fallback, even before the Slot observes the edit.");
+      profile::Observe();
+      settle();
+      Check(!runtime::LiteAutomaticRequested() && disk().slots[0].overrides.at("NRResolutionScale") == .625f,
+            "The manual working scale belongs to the Lite override.");
+      commit(runtime::kSetResolutionScale, .75f);
+      settle();
+      Check(runtime::LiteAutomatic() && !disk().slots[0].overrides.contains("NRResolutionScale"),
+            "Returning to the Lite scale clears only its override and restores automatic placement.");
+    }
     commit(runtime::kSetIntensity, 0.25f + static_cast<float>(index) * 0.125f);
     commit(runtime::kSetPassStage[2], static_cast<float>(index + 1));
     commit(*runtime::preset_ui::FindSetting("NRPass4ResolutionMode"), static_cast<float>(index));
@@ -807,6 +937,16 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
     }
     profile::Tick();
   };
+  {
+    auto sparse = restart_state;
+    const auto* key = runtime::kSetAdaptiveResourceStrategy.key;
+    sparse.slots[3] = {.populated = true, .snapshot = {{"NRIntensity", .75f}}};
+    sparse.slots[4] = {.populated = true, .template_version = 4, .snapshot = {{"NRIntensity", .75f}}};
+    load_result(sparse);
+    Check(profile::state.slots[3].snapshot == sparse.slots[3].snapshot && profile::state.slots[4].snapshot.at(key) == 0u
+              && profile::Snapshot() == restart_running,
+          "Reload keeps a sparse pipeline Slot sparse and restores the old resource policy only on the legacy Slot.");
+  }
   load_result(restart_state);
   Check(profile::active == 0 && profile::Snapshot() == restart_running, "Restart matching snapshot associates without applying.");
   commit(runtime::kSetIntensity, 0.75f);
@@ -822,14 +962,20 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
   select(0);
   commit(runtime::kSetIntensity, 0.25f);
   settle();
-  const auto before_upgrade = profile::state.slots[0].overrides;
-  profile::state.slots[0].template_version = 1;
+  auto before_upgrade = profile::state.slots[0].overrides;
+  auto& legacy_lite = profile::state.slots[0];
+  legacy_lite.template_version = 4;
+  legacy_lite.snapshot = {{"NRIntensity", .25f}, {"NRMotionEstimator", 0u}, {"NRPresentGuides", 1u}};
+  before_upgrade["NRMotionEstimator"] = 0u;
   profile::defaults_snapshot["NRIntensity"] = 0.875f;
   profile::defaults_snapshot["NRPass4Intensity"] = 0.5f;
   select(0);
+  select(1);
+  select(0);
   Check(profile::state.slots[0].overrides == before_upgrade && profile::Snapshot()["NRIntensity"] == 0.25f
-            && profile::Snapshot()["NRPass4Intensity"] == 0.5f,
-        "Template/default refresh preserves explicit override and inherits untouched fields.");
+            && profile::Snapshot()["NRPass4Intensity"] == 0.5f && runtime::kSetMotionEstimator.Get() == 0.f
+            && disk().slots[0].snapshot.at("NRPresentGuides") == 1u,
+        "An explicit upgrade keeps the old estimator through reselection, still inheriting untouched model defaults.");
   const auto before_unknown = profile::Snapshot();
   const auto before_future = encoded(profile::state);
   profile::state.slots[1].template_version = data::TEMPLATE_VERSION + 1;

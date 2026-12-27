@@ -314,6 +314,9 @@ int main(int argc, char** argv) {
     const std::string test_case = argv[1];
     base_directory = std::filesystem::current_path();
     ini_path = (base_directory / "ReShade.ini").string();
+    if (!SetEnvironmentVariableW(L"LOCALAPPDATA", (base_directory / L"local-appdata").c_str())) {
+      throw std::runtime_error("Cannot isolate the startup profile root.");
+    }
     reshade::internal::get_reshade_module_handle(GetModuleHandleW(nullptr));
     const std::string policy_keys =
         "NRPresentSdrRestorePolicy=0\r\nNRPresentSdrRestoreConfigVersion=1\r\n"
@@ -544,6 +547,11 @@ int main(int argc, char** argv) {
       Check(initial.explicit_route && initial.route == cfg::Route{3, 2},
             "cold production load starts from saved VFG Streamline");
       const auto raw = runtime::ReadFgRouteRaw();
+      const auto captured = runtime::profile_ui::CaptureCurrentSlot();
+      Check(captured.at("NRIndependentFGBackend") == 3u && captured.at("NRDLSSMFGModel") == 2u
+                && captured.at("NRDLSSMFGMultiplier") == 3u && captured.at("NRDLSSMFGDynamic") == 0u
+                && captured.at("NRIndependentXeFGFrames") == 2u && captured.at("NRIndependentXeFGDynamic") == 1u,
+            "Saving a Custom Slot retains every explicit device request, including fixed mode and the dormant provider.");
       const auto wanted = demand::Read(raw, initial.route, rec::Algorithm::XESS);
       const rec::Capability ready{rec::Support::SUPPORTED, rec::Reason::NONE, 5, rec::Support::SUPPORTED};
       const rec::RouteCapabilities unknown_sl{.intel_sdk = ready, .nexus = ready};
@@ -634,18 +642,24 @@ int main(int argc, char** argv) {
                 && runtime::nr_adaptive_limited_residency.load(),
             "adaptive preferences persist and reload through production settings");
       const auto saved = runtime::profile_ui::Snapshot();
-      Check(saved.at("NRAdaptiveEnabled") == true && saved.at("NRAdaptiveTargetFPS") == 120.f
+      const auto target = Read("NRAdaptiveTargetFPS");
+      Check(saved.at("NRAdaptiveEnabled") == true && !saved.contains("NRAdaptiveTargetFPS")
+                && !original.contains("NRAdaptiveTargetFPS") && target != "<absent>"
                 && saved.at("NRAdaptiveMinScale") == .5f && saved.at("NRAdaptiveLevelCount") == 15
                 && saved.at("NRAdaptiveLimitedResidency") == true,
-            "profiles include adaptive preferences without transient levels or statistics");
+            "Profiles capture adaptive preferences without the independent output FPS target.");
       std::string error;
-      Check(runtime::profile_ui::ApplySnapshot(original, &error), "profile undo restores adaptive preferences");
-      Check(!runtime::nr_adaptive_enabled.load() && runtime::nr_adaptive_target_fps.load() == 60.f
-                && runtime::nr_adaptive_selected_levels.load() == 0 && !runtime::nr_adaptive_limited_residency.load(),
-            "profile undo restores the original adaptive toggle and target");
-      Check(runtime::profile_ui::ApplySnapshot(saved, &error), "profile redo restores adaptive preferences");
-      Check(runtime::nr_adaptive_limited_residency.load() && runtime::nr_adaptive_selected_levels.load() == 15,
-            "profile redo restores preparation mode without reducing the logical level count");
+      auto legacy = original;
+      legacy["NRAdaptiveTargetFPS"] = 60.f;
+      Check(runtime::profile_ui::ApplySnapshot(legacy, &error), "Restore an older profile with an archived FPS target.");
+      Check(!runtime::nr_adaptive_enabled.load() && runtime::nr_adaptive_target_fps.load() == 120.f
+                && runtime::nr_adaptive_selected_levels.load() == 0 && !runtime::nr_adaptive_limited_residency.load()
+                && Read("NRAdaptiveTargetFPS") == target,
+            "An archived target cannot change either the live or persisted FPS preference.");
+      Check(runtime::profile_ui::ApplySnapshot(saved, &error), "Restore the current adaptive profile.");
+      Check(runtime::nr_adaptive_limited_residency.load() && runtime::nr_adaptive_selected_levels.load() == 15
+                && runtime::nr_adaptive_target_fps.load() == 120.f && Read("NRAdaptiveTargetFPS") == target,
+            "A missing target keeps the independent FPS preference while restoring preparation mode and level count.");
       Check(WritePrivateProfileStringA(runtime::kConfigSection, "NRAdaptiveTargetFPS", "nan", ini_path.c_str())
                 && WritePrivateProfileStringA(runtime::kConfigSection, "NRAdaptiveMinScale", "2", ini_path.c_str()),
             "write invalid adaptive preference fixture");
@@ -1008,10 +1022,12 @@ int main(int argc, char** argv) {
         std::string error;
         Check(adapter::Apply(automatic, false, false, &error) && Bytes() == before_capture,
               "A compatibility opt-out leaves missing source choices absent.");
-        Check(initial.settings.at("NRSceneFeed") == true && initial.settings.at("NRDLSSSRMode") == 0u
+        Check(runtime::first_install_evidence == runtime::profile_ui::FirstInstallEvidence::EXISTING
+                  && runtime::kSetEnabled.Get() == 0.f && runtime::kSetIndependentFg.Get() == 0.f
+                  && runtime::kSetFgInput.Get() == 5.f && initial.settings.at("NRSceneFeed") == true && initial.settings.at("NRDLSSSRMode") == 0u
                   && !initial.settings.at("NRUnifiedDLSSSR").get<bool>()
                   && runtime::TemporalGuideEstimationEnabled() && !runtime::PreferEstimatedMotion(),
-              "A fresh configuration allows discovery and estimation, with super resolution still off.");
+              "An existing configuration retains NR Off and uses automatic input without enabling SR or FG.");
         Check(adapter::Apply(automatic, true, true, &error) && Read("NRSceneFeed") == "1"
                   && !runtime::ReadPresentRestoreRaw("NRTemporalGuideEstimation") && adapter::Undo(&error),
               "An explicit Full default does not recreate the local optical-flow switch.");
@@ -1125,8 +1141,7 @@ int main(int argc, char** argv) {
         if (!reload()) throw std::runtime_error(profile::notice);
         runtime::kSetAmdAnalysisWidth.Commit(1280.f);
         runtime::kSetAmdFlowRefinement.Commit(0.f);
-        switch_slot(4, 0u, "A saved Slot cannot replace the selected estimator's shared refinement.");
-        runtime::kSetAmdFlowRefinement.Commit(1.f);
+        switch_slot(4, 1u, "An explicit Slot selection applies its saved estimator refinement.");
         switch_slot(3, 1u, "Missing Slot refinement keeps the active high quality setting.");
         Check(runtime::kSetIntensity.Get() == 0.5f && runtime::kSetAmdAnalysisWidth.Get() == 1280.f,
               "Legacy Slot applies its saved intensity and inherits the missing AMD analysis width.");
@@ -1142,14 +1157,14 @@ int main(int argc, char** argv) {
         std::cout << "AMD_SLOT invalid manifest loaded=" << invalid_loaded << " notice=" << profile::notice << '\n';
         Check(invalid_loaded, "Invalid refinement values do not prevent loading the Slot manifest.");
         if (invalid_loaded) {
-          switch_slot(3, 1u, "Invalid Slot metadata cannot change the active refinement.");
+          switch_slot(3, 0u, "An invalid refinement normalizes to Standard before applying the Slot.");
           data::State persisted;
           Check(data::Read(fixture_path, profile::Validate, &persisted)
                     && persisted.slots[3].snapshot.value(refinement_key, 1u) == 0u
                     && persisted.slots[5].snapshot.value(refinement_key, 1u) == 0u,
                 "The next Slot save persists valid refinement values for both malformed fields.");
           switch_slot(4, 1u, "An invalid value in another Slot preserves an explicit high-quality choice.");
-          switch_slot(5, 1u, "A string refinement in a Slot cannot disable high quality.");
+          switch_slot(5, 0u, "Selecting the Slot with a malformed string uses the same Standard fallback.");
         }
         profile::loaded = false;
         profile::active = -1;
@@ -2088,6 +2103,15 @@ int main(int argc, char** argv) {
     }
     using renodx::addons::dlss5::look::AccumulationMode;
     if (test_case == "new" || test_case == "empty-section") {
+      Check(runtime::first_install_evidence == runtime::profile_ui::FirstInstallEvidence::PROVEN_EMPTY
+                && runtime::kSetEnabled.Get() == 1.f && runtime::kSetSceneFeed.Get() == 1.f
+                && runtime::kSetUnifiedDlssSr.Get() == 1.f && runtime::kSetDlssSrMode.Get() == 0.f
+                && runtime::kSetDlssSrPreset.Get() == 100.f && runtime::kSetDlssSrUnifiedRatio.Get() == 1.f
+                && runtime::kSetDlssSrGlobalRatio.Get() == 0.f && runtime::present_frames.load() == 1u
+                && runtime::kSetIndependentFg.Get() == 1.f && runtime::kSetFgInput.Get() == 5.f
+                && runtime::kSetIndependentVfgInferenceBackend.Get() == 1.f
+                && runtime::kSetFrayxelHudProtection.Get() == 0.f,
+            "A proven empty install arms Balanced before the first swapchain and SR feature.");
       const auto after_sr = runtime::LookSettingsSnapshots(true);
       const auto before_sr = runtime::LookSettingsSnapshots(false);
       Check(runtime::kLookResult[0].accumulation_mode.Get() == static_cast<float>(AccumulationMode::OFF)
@@ -2347,6 +2371,11 @@ int main(int argc, char** argv) {
         Check(!saw_global, "an already current global schema does not need a second stamp");
         Check(WasWritten(SCOPE_KEY) && WasWritten(VERSION_KEY), "missing scope pair is initialized at current global schema");
         Check(Read("NRIntensity") == "0.75", "missing scope initialization preserves tuning");
+        Check(runtime::first_install_evidence == runtime::profile_ui::FirstInstallEvidence::EXISTING
+                  && runtime::kSetIndependentFg.Get() == 0.f && runtime::kSetUnifiedDlssSr.Get() == 0.f
+                  && runtime::present_frames.load() == 0u && Read("NRIndependentFG") == "<absent>"
+                  && Read("NRUnifiedDLSSSR") == "<absent>" && Read("NRPresentFrames") == "<absent>",
+              "Filling in missing restore policies never installs Balanced over an existing game.");
         Check(Read("NRIndependentXeFGTensorCore") == "1" && Read("NRXeFGTensorCoreConfigVersion") == "1"
                   && WasWritten("NRXeFGTensorCoreConfigVersion"),
               "independent Tensor default migration still runs when the global schema is already current");

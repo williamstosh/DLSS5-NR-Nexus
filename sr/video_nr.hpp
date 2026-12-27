@@ -259,7 +259,7 @@ class NrStages {
   // The caller has matched the guide delivery to this application image,
   // ordered the producer waits, and will retain its slot through submission.
   uint32_t Record(const Frame& frame, ID3D12Resource* color, stage_plan::Group group,
-                  const Delivery* guides, bool after, uint32_t video_signature = 0) noexcept {
+                  const Delivery* guides, bool after, uint32_t video_signature = 0, bool vulkan_lite = false) noexcept {
     if (HoldingRuntimeLock() || frame.commands == nullptr || frame.queue == nullptr
         || frame.input == nullptr || color == nullptr || group.stage != stage_plan::Stage::PRESENT
         || group.begin >= kMaxNrPasses || group.count == 0 || group.count > kMaxNrPasses - group.begin) return 0;
@@ -270,8 +270,10 @@ class NrStages {
         if (!callback_.emplace()) return;
         monitor_ = {};
         commands_ = frame.commands;
+        vulkan_lite_ = vulkan_lite;
         configuration_ = configuration_generation.load();
-        plan_ = stage_plan::Build({.pass_count = stack_passes.load(), .hook_point = kHookPresent});
+        plan_ = LiteAutomatic() ? stage_plan::LitePresent(RequestedStagePlan(false))
+                                : stage_plan::Build({.pass_count = stack_passes.load(), .hook_point = kHookPresent});
         terminal_ = {.active = group.count != plan_.pass_count};
         present_frames_seen.fetch_add(1, std::memory_order_relaxed);
       }
@@ -478,6 +480,7 @@ class NrStages {
     }
     if (!status_) {
       monitor_ = MonitorColor::Match(frontend, backbuffer, configuration_);
+      if (stage_plan::UsesLitePresent(plan_) && !vulkan_lite_ && !TakeLitePresent(monitor_.attempt)) return false;
     }
     target.adaptive_output = monitor_.output;
     if (group.count == plan_.pass_count) {
@@ -655,6 +658,7 @@ class NrStages {
   PresentNrColorWrite written_;
   temporal_backend::VideoExtent guide_size_{};
   stage_plan::Plan plan_;
+  bool vulkan_lite_ = false;
   uint64_t configuration_ = 0;
   MixedStageTerminal terminal_;
   bool estimated_ = false, native_ = false;

@@ -37,10 +37,13 @@ using Validator = std::function<bool(std::string_view, const Json&)>;
 inline constexpr std::array<std::string_view, 6> SLOT_IDS = {
     "official_lite", "official_balanced", "official_max", "custom_slot_1", "custom_slot_2", "custom_slot_3"};
 
+inline constexpr std::uint32_t kFirstPipelineTemplateVersion = 5;
+inline constexpr std::uint32_t kCurrentTemplateVersion = kFirstPipelineTemplateVersion;
+
 struct Slot {
   std::string name;
   bool populated = false;
-  std::uint32_t template_version = 1;
+  std::uint32_t template_version = kCurrentTemplateVersion;
   Json overrides = Json::object();
   Json snapshot = Json::object();
 };
@@ -209,11 +212,7 @@ inline std::string ManifestDigest(std::string_view manifest) {
 
 }  // namespace internal
 
-inline bool StoragePath(std::string_view game_id, std::filesystem::path* output, std::string* error = nullptr) {
-  if (output == nullptr) return internal::Fail(error, "Missing profiles path output.");
-  if (game_id.size() != 32 || game_id.find_first_not_of("0123456789abcdefABCDEF") != std::string_view::npos) {
-    return internal::Fail(error, "Game ID must contain exactly 32 hexadecimal digits.");
-  }
+inline bool ProfileRoot(std::filesystem::path& root, std::string* error = nullptr) {
   try {
     std::filesystem::path storage_base;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -231,13 +230,37 @@ inline bool StoragePath(std::string_view game_id, std::filesystem::path* output,
       local.resize(length);
       storage_base = std::filesystem::path(local) / NR_NEXUS_NAME;
     }
+    root = storage_base / L"Profiles";
+    return root.is_absolute() || internal::Fail(error, "Cannot resolve profiles path.");
+  } catch (const std::exception&) {
+    return internal::Fail(error, "Cannot resolve profiles path.");
+  }
+}
+
+// During process attach, only a missing root proves there are no older Slots.
+// The storage worker later checks ownership when other games have profiles.
+inline bool ProfileRootAbsent() {
+  std::filesystem::path root;
+  if (!ProfileRoot(root) || GetFileAttributesW(root.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+  const auto reason = GetLastError();
+  return reason == ERROR_FILE_NOT_FOUND || reason == ERROR_PATH_NOT_FOUND;
+}
+
+inline bool StoragePath(std::string_view game_id, std::filesystem::path* output, std::string* error = nullptr) {
+  if (output == nullptr) return internal::Fail(error, "Missing profiles path output.");
+  if (game_id.size() != 32 || game_id.find_first_not_of("0123456789abcdefABCDEF") != std::string_view::npos) {
+    return internal::Fail(error, "Game ID must contain exactly 32 hexadecimal digits.");
+  }
+  try {
+    std::filesystem::path root;
+    if (!ProfileRoot(root, error)) return false;
     std::string canonical_id(game_id);
     for (auto& digit : canonical_id) {
       if (digit >= 'A' && digit <= 'F') {
         digit += 'a' - 'A';
       }
     }
-    const auto directory = storage_base / L"Profiles" / canonical_id;
+    const auto directory = root / canonical_id;
     std::vector<presets::internal::Handle> ancestors;
     if (!presets::internal::OpenDirectory(directory, true, &ancestors, error)) return false;
     *output = directory / L"slots.json";

@@ -2984,7 +2984,7 @@ inline capability::Input UpscaledExecutionInput(bool ray_reconstruction, uint64_
       .plan = RequestedStagePlan(ray_reconstruction, capability::Api::VULKAN),
       .main_resolution = {.follow_input = nr_follow_input_res.load(), .scale = nr_resolution_scale.load()},
       .mode = capability::GeometryMode::EXECUTION};
-  if (input.plan.valid && input.plan.group_count == 1
+  if (input.plan.valid && input.plan.group_count == 1 && !stage_plan::UsesLitePresent(input.plan)
       && input.plan.groups[0].stage == stage_plan::Stage::PRESENT) {
     // The existing Present fallback serves an otherwise unowned SR output.
     input.plan.groups[0].stage = stage_plan::Stage::UPSCALED;
@@ -5702,6 +5702,17 @@ inline NVSDK_NGX_Result EvaluateBody(
         render_decline = NrDeclineReason::kNgxOutputGeometry;
         return;
       }
+      if (LiteAutomatic()) {
+        void* pointer = nullptr;
+        auto* block = const_cast<NVSDK_NGX_Parameter*>(parameters);
+        VkImage output = VK_NULL_HANDLE;
+        if (NVSDK_NGX_SUCCEED(block->Get(NVSDK_NGX_Parameter_Output, &pointer)) && pointer) {
+          const auto& destination = *static_cast<NVSDK_NGX_Resource_VK*>(pointer);
+          if (destination.Type == NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW) output = destination.Resource.ImageViewInfo.Image;
+        }
+        const auto native = reinterpret_cast<VkDevice>(prepared_render->commands->get_device()->get_native());
+        ReserveLiteRenderVk(native, command_buffer, output);
+      }
       NrGroupReceipt completed;
       render_decline = ProcessNr(command_buffer, handle, parameters, *render_input, nullptr, {}, &render_evaluated,
           &completed, render_configuration, &prepared_render->target);
@@ -5872,7 +5883,10 @@ inline NVSDK_NGX_Result EvaluateBody(
   const bool mixed_present = nr_requested && input.plan.valid && input.plan.mixed
       && input.plan.At(stage_plan::Stage::PRESENT).count != 0;
   if (!mixed_present || !nr_requested) {
-    GuardHook([&] { RecordNativePresentGuides(command_buffer, parameters, native_contract, native_create_flags); });
+    GuardHook([&] {
+      RecordNativePresentGuides(command_buffer, parameters, native_contract, native_create_flags, nullptr, 0, true,
+                                LiteAutomatic() && !prepared_render);
+    });
   }
   if (!nr_requested) {
     nr_off_seen_ns.store(SteadyNowNs(), std::memory_order_relaxed);
@@ -5884,6 +5898,10 @@ inline NVSDK_NGX_Result EvaluateBody(
         "first Vulkan DLSS evaluate intercepted (slot=" + std::to_string(slot) + ")");
   }
   GuardHook([&] {
+    if (stage_plan::UsesLitePresent(input.plan)) {
+      CountNrDecline(NrDeclineReason::kPresentHook);
+      return;
+    }
     if (input.plan.valid && input.plan.requested[0] == stage_plan::Stage::PRESENT) {
       VkDevice evaluating_device = VK_NULL_HANDLE;
       {

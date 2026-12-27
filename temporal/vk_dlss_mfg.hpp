@@ -40,6 +40,7 @@ class VulkanMfg {
     bool edited;
     bool base_accepted = false;
     bool generated = false;
+    bool lite_video = false;
     vulkan_backend::DepthSource fg_depth = vulkan_backend::DepthSource::UNAVAILABLE;
 
     const temporal_backend::OutputDx12* MatchedGuides() const noexcept {
@@ -630,8 +631,9 @@ class VulkanMfg {
     // the color transfer. Its guides stay in NON_PIXEL_SHADER_RESOURCE.
     std::optional<video::GuideScope> video_guides;
     if (output_.video) {
-      if (const auto* guides = frame.MatchedGuides()) {
-        video_guides.emplace(frontend_.Get(), guides, frame.guides.motion_source, frame.DepthBinding(), frame.source.reset);
+      if (const auto* guides = frame.MatchedGuides(); guides || frame.lite_video) {
+        video_guides.emplace(frontend_.Get(), guides, frame.guides.motion_source, frame.DepthBinding(), frame.source.reset,
+                             frame.lite_video);
       }
     }
     // Both resolvers run inside the frontend's synchronous Prepare. A nested

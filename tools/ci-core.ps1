@@ -432,6 +432,18 @@ try {
     if ($PartialAllCheckpoint) {
         $partialAll = Get-ReleaseAllResumeOrigin $PartialAllCheckpoint $repo $PartialAllSetup
     }
+    # Profile persistence uses a second process to verify the saved slots.
+    # Keep these CPU receipts separate from the two monitor-session builds.
+    $profileDirectory = Read-ReleaseAllPassedSuite $partialAll 'profiles' $partialVerified
+    if (!$profileDirectory) {
+        $profileDirectory = Join-Path $OutputDirectory 'profiles'
+        & (Join-Path $repo 'tests/run-profile-store-tests.ps1') -OutputDirectory $profileDirectory
+    }
+    $summary['pipelineProfiles'] = @{
+        status='Passed'; evidence='CPU'
+        store=(Get-CoreCaseReceipt 'profiles/store' (Join-Path $profileDirectory 'test.stdout.log') '^[1-9][0-9]* profile store checks passed$')
+        restore=(Get-CoreCaseReceipt 'profiles/restore' (Join-Path $profileDirectory 'restore.stdout.log') '^[1-9][0-9]* fresh process checks passed$')
+    }
     # A changed-input refresh must use per-suite validation and recompilation
     # rather than requiring the old, complete Core proof to remain equivalent.
     $finalization = if (!$RefreshChangedInputs) { Resume-CoreParityFinalization $ResumeFrom $repo $buildContext $registration $partialAll $compileInputs }

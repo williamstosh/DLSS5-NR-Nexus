@@ -133,6 +133,7 @@ struct PresentSlot {
   VkSemaphore delivered = VK_NULL_HANDLE;
   uint64_t acquire_id = 0;
   uint64_t presented_acquire = 0;
+  uint64_t lite_acquire = 0;
 };
 
 // A submitted native or translated SR on this acquisition owns the upscale,
@@ -367,6 +368,12 @@ struct PresentWindow {
   std::vector<PresentSlot> images;
   PresentDepthSampler sr_depth;
   std::shared_mutex native_guides_mutex;
+  struct LiteRecording {
+    std::shared_ptr<GuideSubmitProof> proof;
+    stage_plan::LiteExecution execution;
+    VkImage destination = VK_NULL_HANDLE;
+  };
+  std::vector<LiteRecording> lite_recordings;
   std::optional<PresentNvofReceipt> nvof_receipt;
   temporal_backend::client::MotionUseReceipt nr_motion, fg_motion;
   std::optional<vulkan_backend::DepthUse> guide_depth;
@@ -750,6 +757,46 @@ inline void RetirePresentWindows(VkDevice device, VkSwapchainKHR swapchain = VK_
 
 #include "vk_present_native.hpp"
 
+// The application's list can be recorded before it acquires an image.
+// Protect a direct destination exactly. An unbound intermediate can only
+// veto work, never supply its guides or a successful delivery receipt.
+inline void ReserveLiteRenderVk(VkDevice device, VkCommandBuffer commands, VkImage output) {
+  std::shared_lock registry(present_windows.mutex);
+  const bool direct = output && std::ranges::any_of(present_windows.windows, [&](const auto& entry) {
+    return entry.second->device.device == device
+        && std::ranges::find(entry.second->images, output, &PresentSlot::image) != entry.second->images.end();
+  });
+  for (const auto& [_, window] : present_windows.windows) {
+    if (window->device.device != device || !window->CanPresentNr()) continue;
+    if (direct && std::ranges::find(window->images, output, &PresentSlot::image) == window->images.end()) continue;
+    std::unique_lock lock(window->native_guides_mutex);
+    auto proof = std::make_shared<GuideSubmitProof>();
+    proof->expected = window->device.game_queue;
+    guide_submissions.Register(commands, proof);
+    auto& records = window->lite_recordings;
+    const auto reusable = std::ranges::find_if(records, [&](const auto& item) {
+      return item.destination == (direct ? output : VK_NULL_HANDLE)
+          && item.proof->recording_ended.load(std::memory_order_acquire);
+    });
+    auto& next = reusable == records.end() ? records.emplace_back() : *reusable;
+    next = {.proof = std::move(proof), .destination = direct ? output : VK_NULL_HANDLE};
+  }
+}
+
+inline bool TakeLitePresentVk(PresentWindow& window, PresentSlot& slot) {
+  std::unique_lock lock(window.native_guides_mutex);
+  if (!slot.acquire_id || slot.presented_acquire == slot.acquire_id || slot.lite_acquire == slot.acquire_id) return false;
+  slot.lite_acquire = slot.acquire_id;
+  bool pending = false;
+  auto& records = window.lite_recordings;
+  for (auto& item : records) {
+    if (item.destination && item.destination != slot.image) continue;
+    const bool closed = item.proof->recording_ended.load(std::memory_order_acquire);
+    pending |= item.execution.Pending(item.proof->latest.load(std::memory_order_acquire), closed);
+  }
+  return !pending;
+}
+
 inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* queue,
     const vulkan_backend::Source& source, const vulkan_backend::EstimateReceipt& receipt, const stage_plan::Plan& plan,
     bool prefer_flow, bool before_host_flush,
@@ -864,6 +911,7 @@ inline bool RecordPresentNr(PresentWindow* window, reshade::api::command_queue* 
       .api = capability::Api::VULKAN, .backend = capability::Backend::NATIVE, .plan = plan,
       .main_resolution = {.follow_input = nr_follow_input_res.load(), .scale = nr_resolution_scale.load()},
       .mode = capability::GeometryMode::EXECUTION, .vulkan_present_route = true};
+  capability.main_resolution = stage_plan::StageResolution(plan, capability.main_resolution);
   for (uint32_t pass = 1; pass < plan.pass_count; ++pass) {
     capability.resolutions[pass - 1] = {.mode = pass_resolution_mode[pass - 1].load(),
                                           .scale = pass_resolution_scale[pass - 1].load()};
@@ -1211,7 +1259,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
       return true;
     }
     const bool estimate_nr = TemporalGuideEstimationEnabled() && window->nr_capable && enabled.load(std::memory_order_relaxed)
-        && hook_point.load(std::memory_order_relaxed) == kHookPresent
+        && (hook_point.load(std::memory_order_relaxed) == kHookPresent || LiteAutomatic())
         && !NrYieldsToForeign();
     if (window->proxy != nullptr || estimate_nr || (window->dlaa_color && window->module != nullptr
         && window->dlaa_device == temporal::vulkan::DlaaDeviceAvailability::READY
@@ -1333,6 +1381,7 @@ struct PreparedPresent {
   VkResult status = VK_SUCCESS;
   float frame_ms = 0.f;
   bool nr_edited = false, waits_consumed = false, nvof_requested = false, fg_requested = false;
+  bool lite_video = false;
   std::optional<PresentDlaaWrite> dlaa;
   std::optional<NrRequest> pending_nr;
 
@@ -1372,6 +1421,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
     }
     plan = stage_plan::Build(config, {.mixed_dx12 = false, .present_available = true,
                                        .fg_owns_input = fg, .mixed_vulkan = true});
+    if (LiteAutomatic()) plan = stage_plan::LitePresent(plan);
   }
   const auto present_group = plan.At(stage_plan::Stage::PRESENT);
   const bool mixed_present = plan.valid && plan.mixed && present_group.count != 0;
@@ -1385,7 +1435,8 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
   const bool video_nr = active && window->Output().video && video::OwnsNr();
   const bool nr_requested = active && (video_nr || window->nr_capable)
       && enabled.load(std::memory_order_relaxed) && !NrYieldsToForeign() && plan.valid && present_group.count != 0;
-  const bool nr = nr_requested && (!mixed_present || mixed_guides.has_value());
+  const bool nr = nr_requested && (!mixed_present || mixed_guides.has_value())
+      && (!stage_plan::UsesLitePresent(plan) || TakeLitePresentVk(*window, slot));
   const bool prefer_flow = PreferEstimatedMotion();
   if (nr_requested && mixed_present && !mixed_guides.has_value()) {
     CountNrDecline(NrDeclineReason::kStagePredecessorIncomplete);
@@ -1695,6 +1746,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
       prepared.waits_consumed = waits_consumed;
       prepared.nvof_requested = static_cast<bool>(nvof);
       prepared.fg_requested = fg;
+      prepared.lite_video = video_nr && nr && stage_plan::UsesLitePresent(plan);
       if (nr && !video_nr && (!mixed_present || (full_view && !resolved.associated))) {
         present_frames_seen.fetch_add(1, std::memory_order_relaxed);
         auto& pending = prepared.pending_nr.emplace(PreparedPresent::NrRequest{
@@ -1742,7 +1794,8 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
   if (device == nullptr || queue != device->dispatch.game_queue || device->dispatch.submit == nullptr) {
     return real(queue, original);
   }
-  const bool nr = enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent;
+  const bool nr = enabled.load(std::memory_order_relaxed)
+      && (hook_point.load(std::memory_order_relaxed) == kHookPresent || LiteAutomatic());
   const bool fg = VulkanFgRequested();
   const bool request_dlaa = PresentSrRequested() && TemporalGuideEstimationEnabled() && !NrYieldsToForeign();
   if (!nr && !fg && !request_dlaa) return real(queue, original);
@@ -2113,6 +2166,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
         .generate = vulkan_backend::Generator::RecordImport, .context = window->generator.get()};
     temporal_backend::ffx_pacing::Receipt pacing;
     VulkanMfg::Frame bridge{source, receipt, prepared.frame_ms, prepared.nr_edited};
+    bridge.lite_video = prepared.lite_video;
     const auto cap = (fg && !NrYieldsToForeign() ? ConfiguredIndependentFgOutputFps() : 0u);
     if (window->mfg) {
       config = {.extent = window->extent, .enabled = fg && prepared.fg_requested, .context = &bridge};
@@ -2400,7 +2454,7 @@ inline const vulkan_backend::Services PRESENT_SERVICES{
           return window != nullptr && window->proxy != nullptr;
         });
         const bool all_observed = std::ranges::all_of(windows, [](const auto& window) { return window != nullptr; });
-        if (!has_proxy && (!all_observed || !enabled.load(std::memory_order_relaxed) || hook_point.load() != kHookPresent)) {
+        if (!has_proxy && (!all_observed || !enabled.load(std::memory_order_relaxed) || (hook_point.load() != kHookPresent && !LiteAutomatic()))) {
           if (!EffectiveNativeDlaaEnabled()
               || !temporal_callbacks_active.load(std::memory_order_acquire)) {
             for (const auto& window : windows) {

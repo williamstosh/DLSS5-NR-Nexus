@@ -159,13 +159,16 @@ struct Observation {
 };
 inline Observation observation;
 
-inline Status Snapshot() {
-  std::shared_lock lock(observation.mutex);
-  auto result = observation.status;
+inline Status WithPendingSettings(Status result) {
   const auto current = ReadSettings();
   const auto applied = [](const Settings& settings) { return settings.enabled ? settings.preset : 0; };
   result.pending = result.active && applied(current) != applied(result.requested);
   return result;
+}
+
+inline Status Snapshot() {
+  std::shared_lock lock(observation.mutex);
+  return WithPendingSettings(observation.status);
 }
 
 inline RenderExtent ReadExtent(const NVSDK_NGX_Parameter* parameters, const char* width, const char* height,

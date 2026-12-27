@@ -3102,6 +3102,47 @@ int main(int argc, char** argv) {
       Check(restored && restored->sr_source.generation == sr_generation && restored->sr_sequence == sr_sequence + 1
                 && restored->native_motion_source && restored->native_depth_source && native::active_features.load() == 0,
           "FG resumes on the same SR generation with current inputs while NR stays unloaded");
+      {
+        namespace planner = renodx::addons::dlss5::stage_plan;
+        resumed.temporal_fg_owner = false;
+        native::independent_fg_enabled.store(0);
+        native::enabled.store(true);
+        native::nr_resolution_scale.store(.75f);
+        native::hook_point.store(native::kHookRender);
+        native::lite_automatic_requested.store(true);
+        const auto before = native::RequestedStagePlan(false);
+        const auto fallback = native::PresentExecutionPlan();
+        const auto render_grid = native::FrozenGroupGeometry(before, before.At(planner::Stage::RENDER), 1920, 1080, 1280, 720);
+        const auto present_grid = native::FrozenGroupGeometry(fallback, fallback.At(planner::Stage::PRESENT), 3840, 2160, 1280, 720);
+        Check(native::LitePresentCandidate() && planner::UsesLitePresent(fallback)
+                  && render_grid.main_resolution.scale == .75f && present_grid.main_resolution.scale == .50f
+                  && native::nr_resolution_scale.load() == .75f && native::hook_point.load() == native::kHookRender,
+            "Lite changes only the admitted execution geometry and keeps the saved NR intent");
+        const auto lite_turn = [&](bool expected) {
+          const auto attempt = native::BeginOrdinaryPresentAttempt(&application.queue, &application);
+          Check(bool(attempt), "Lite opens a real ordinary application turn without changing the selected hook");
+          {
+            renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+            Check(native::BeginLiteTurn(resumed, &application) == expected && native::TakeLitePresent(attempt) == expected
+                      && !native::TakeLitePresent(attempt),
+                "Lite ownership is checked again and consumed at most once");
+          }
+          native::EndOrdinaryPresentAttempt(attempt);
+        };
+        lite_turn(false);
+        {
+          renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+          native::ReserveLiteRender(reinterpret_cast<const void*>(identity.device),
+              reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(backbuffer)), nullptr);
+        }
+        lite_turn(false);
+        lite_turn(true);
+        native::lite_automatic_requested.store(false);
+        Check(!native::LitePresentCandidate() && !planner::UsesLitePresent(native::PresentExecutionPlan()),
+            "manual Before SR at the same 75 percent is not automatic");
+        native::hook_point.store(native::kHookPresent);
+        native::nr_resolution_scale.store(1.f);
+      }
       native::independent_dxgi_backend.store(previous_engine);
       native::independent_fg_enabled.store(0);
       native::enabled.store(true);

@@ -8473,12 +8473,19 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
               native::ObserveGameSrEvaluation(rr, &params, result, &receipt);
               if (NVSDK_NGX_SUCCEED(result)) native::ObserveSrWithoutNr(gpu.list.Get(), rr, &params, true, receipt);
               current.application_time_ns = native::SteadyNowNs();
+              ++current.application_sequence;
+              native::ConfirmNativeOutput12(current, color.Get());
               return native::ChoosePresentSr(current, false, true);
             };
             Check(observe_rr(color.Get(), NVSDK_NGX_Result_Fail) == Choice::DLAA && !native::ReadLastNativeRr().generation,
                 "failed RR does not issue a receipt");
             Check(observe_rr(color.Get(), NVSDK_NGX_Result_Success) == Choice::GAME_SR, "native RR prevents a second DLAA");
             const auto last = native::ReadLastNativeRr();
+            const auto* linked_rr = native::LastConfirmedNativeOutput12(current, current.application_time_ns);
+            Check(linked_rr && linked_rr->sequence == current.application_sequence
+                      && linked_rr->proof == native::NativeOutputProof12::OUTPUT
+                      && linked_rr->observation.rr_generation == last.generation,
+                "an owned RR output closes at its own application boundary");
             const auto& observed = current.present_sr_activity.observation;
             Check(last.api == policy::Api::DX12 && last.generation && last.generation == observed.rr_generation
                       && observed.exact_output && observed.rr_request.game_mode == policy::GameMode::QUALITY
@@ -8490,6 +8497,186 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                       && !observed.exact_output && !observed.rr_generation && !observed.size.Valid()
                       && !native::ReadLastNativeRr().size.Valid() && policy::Snapshot().evaluations == sr_calls,
                 "an unbound intermediate can veto but cannot claim an output, previous size or SR model");
+            Check(current.last_native12.sequence + 1 == current.application_sequence
+                      && !native::LastConfirmedNativeOutput12(current, current.application_time_ns + scene::MAX_AGE_NS + 1),
+                "a subsequent callback cannot relabel an earlier RR receipt as current or extend its lifetime");
+            current.last_native12 = {};
+            params.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 5u);
+            // Both public APIs must succeed. Give the viewport a framed BB tag
+            // independent of the intermediate NGX output, as on native FG.
+            restore.Atomic(&native::vulkan_device_seen);
+            restore.Value(&native::real_streamline_evaluate);
+            restore.Value(&policy::observation.status);
+            restore.Value(&native::streamline_output_context);
+            restore.Value(&native::last_game_call12);
+            native::last_game_call12 = {};
+            native::vulkan_device_seen = false;
+            struct SourceToken final : sl::FrameToken {
+              uint32_t index = 31;
+              operator uint32_t() const override { return index; }
+            } token;
+            constexpr uint32_t VIEW = 0x5A912;
+            const sl::ViewportHandle viewport(VIEW);
+            const sl::BaseStructure* inputs[] = {&viewport};
+            sl::Resource buffer(sl::ResourceType::eTex2d, color.Get());
+            const sl::ResourceTag tag(&buffer, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent);
+            static const NVSDK_NGX_Handle* game_handle;
+            static NVSDK_NGX_Parameter* evaluation;
+            static sl::Result returned;
+            game_handle = rr;
+            evaluation = &params;
+            returned = sl::Result::eOk;
+            native::real_streamline_evaluate = +[](sl::Feature, const sl::FrameToken&,
+                const sl::BaseStructure**, uint32_t, sl::CommandBuffer* list) {
+              auto receipt = native::BeginStandaloneSrObservation(true);
+              receipt.Finish(NVSDK_NGX_Result_Success);
+              native::ObserveGameSrEvaluation(game_handle, evaluation, NVSDK_NGX_Result_Success, &receipt);
+              native::ObserveSrWithoutNr(reinterpret_cast<ID3D12GraphicsCommandList*>(list), game_handle,
+                                         evaluation, true, receipt);
+              return returned;
+            };
+            const auto sample = [&](sl::Feature feature, int frame_delta, bool duplicate = false) {
+              rate::ReleaseNativeViewport(VIEW);
+              ++token.index;
+              current.standalone_source_begin_ns = current.application_time_ns;
+              if (frame_delta >= 0) {
+                renodx::addons::dlss5::fg::native_options::ObserveBackBufferTags(
+                    VIEW, &tag, 1, token.index + static_cast<uint32_t>(frame_delta));
+              }
+              for (int call = 0; call < (duplicate ? 2 : 1); ++call) {
+                Check(native::HookedStreamlineEvaluate(feature, token, inputs, 1, gpu.list.Get()) == returned,
+                    "the public result is unchanged");
+              }
+              current.application_time_ns = native::SteadyNowNs();
+              ++current.application_sequence;
+              native::ConfirmNativeOutput12(current, color.Get());
+              const auto* linked = native::LastConfirmedNativeOutput12(current, current.application_time_ns);
+              const bool fresh = linked && linked->sequence == current.application_sequence;
+              if (fresh) {
+                Check(rate::TakeNativeApplicationFrame(output, rate::NativeBindingGeneration(output), back,
+                                                        current.application_time_ns).has_value(),
+                    "observing an SR output leaves the independent FG frame tag available");
+              }
+              return fresh;
+            };
+            const auto unlinked = [&](sl::Feature id, const char* label) {
+              Check(!sample(id, -1), "an untagged game call does not claim a window");
+              native::NativeOutput12 evidence;
+              const auto status = native::DescribeSrOutput({}, current.application_time_ns, &current, nullptr, &evidence);
+              Check(status.path && std::string_view(status.path) == label && status.last_call && !status.sr_token
+                        && !status.device && status.size.Valid() && !evidence.sequence
+                        && !current.present_sr_activity.observation.exact_output
+                        && !native::LastConfirmedNativeOutput12(current, current.application_time_ns),
+                    "a live game evaluation is visible without granting size-control or output rights");
+              const auto returned_ns = evidence.observation.returned_ns;
+              current.standalone_source_begin_ns = current.application_time_ns;
+              current.application_time_ns = native::SteadyNowNs();
+              ++current.application_sequence;
+              Check(native::DescribeSrOutput({}, current.application_time_ns, &current, nullptr).last_call
+                        && !native::RecentNativeGameCall12(current, returned_ns + scene::MAX_AGE_NS + 1),
+                    "a generated presentation does not refresh the last game call");
+              ++native::last_game_call12.source.generation;
+              Check(!native::RecentNativeGameCall12(current, current.application_time_ns),
+                    "a reused feature cannot inherit the game call");
+            };
+            unlinked(sl::kFeatureDLSS_RR, "Last Ray Reconstruction call");
+            Check(!sample(sl::kFeatureDLSS_RR, -1) && !sample(sl::kFeatureDLSS_RR, 1)
+                      && !sample(sl::kFeatureDLSS_RR, 0, true),
+                "device-only, mismatched frame and multiple inner candidates cannot establish an owner");
+            returned = sl::Result::eErrorInvalidParameter;
+            Check(!sample(sl::kFeatureDLSS_RR, 0), "failed public Evaluate cannot publish an inner success");
+            returned = sl::Result::eOk;
+            Check(sample(sl::kFeatureDLSS_RR, 0) && current.last_native12.proof == native::NativeOutputProof12::FRAME_TAG
+                      && current.last_native12.observation.rr_generation == last.generation
+                      && !current.last_native12.observation.sr_token && current.last_native12.observation.size.Valid(),
+                "the framed RR receipt reaches only the application's rotating BB");
+            game_handle = reinterpret_cast<const NVSDK_NGX_Handle*>(std::addressof(token));
+            {
+              renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+              native::RegisterCreatedFeatureLocked(game_handle, native::kFeatureDlss, &params, nullptr,
+                  {.token = 0x132, .requested = {.enabled = true, .preset = 11}, .output_width = 8, .output_height = 8});
+            }
+            unlinked(sl::kFeatureDLSS, "Last DLSS SR call");
+            Check(sample(sl::kFeatureDLSS, 0) && current.last_native12.status.token == 0x132
+                      && current.last_native12.status.render_confirmed && current.last_native12.status.requested.preset == 11
+                      && current.last_native12.observation.size.Valid() && !current.last_native12.observation.rr_generation,
+                "a native SR observation retains its own successful request and evaluated subrect");
+            const auto linked_sequence = current.application_sequence;
+            ++current.application_sequence;
+            current.standalone_source_begin_ns = current.application_time_ns;
+            current.application_time_ns = native::SteadyNowNs();
+            native::ConfirmNativeOutput12(current, color.Get());
+            const auto* prior = native::LastConfirmedNativeOutput12(current, current.application_time_ns);
+            Check(prior && prior->sequence == linked_sequence && native::ChoosePresentSr(current, false, true) == Choice::DLAA,
+                "a later callback can read the prior receipt but it has no new scheduling rights");
+            ++current.last_native12.observation.owner.generation;
+            Check(!native::LastConfirmedNativeOutput12(current, current.application_time_ns),
+                "the current physical owner must still match the receipt");
+            --current.last_native12.observation.owner.generation;
+            rate::ReleaseNativeViewport(VIEW);
+            Check(!native::LastConfirmedNativeOutput12(current, current.application_time_ns),
+                "a released viewport cannot present its previous binding as a live confirmation");
+            current.last_native12 = {};
+            {
+              constexpr uintptr_t FG_HANDLE = 0x7152;
+              const auto binding = rate::BeginNativeEvaluation(output, FG_HANDLE, true).value_or(0);
+              Check(binding && !sample(sl::kFeatureDLSS, -1), "an unbound FG handle alone cannot name the SR view");
+              const auto publish = [&](std::optional<uint32_t> tag, std::optional<uint32_t> marker, bool ok) {
+                const auto call = rate::BeginNativeOutputPresent(output, 31, native::SteadyNowNs());
+                std::optional<rate::NativeApplicationFrame> app;
+                if (tag) app = rate::NativeApplicationFrame{.generation = call.binding, .index = *tag};
+                rate::ObserveNativePresent(output, ok, native::SteadyNowNs(), false, call.binding, app,
+                    {.call = call.serial, .first_backbuffer = back, .sdk_thread = 31, .registered_scope = true,
+                     .physical_call = call.physical_serial, .present_start = marker});
+              };
+              publish({}, token.index, true);
+              Check(rate::ReadNativeView(output).proof == rate::ViewProof::NONE,
+                  "a successful PCL token with no viewport cannot bind an output");
+              native::NativeFgViewScope12 fg_scope{.active = true, .identified = true};
+              fg_scope.Observe(false, output, back, binding);
+              Check(fg_scope.conflict && !fg_scope.receipt.owner, "a failed inner FG call cannot supply a view");
+              rate::NativeView candidate{.owner = output, .buffer = back, .binding = binding,
+                  .viewport = VIEW, .frame = token.index + 1, .observed_ns = native::SteadyNowNs()};
+              auto invalid = candidate;
+              invalid.buffer = reinterpret_cast<uintptr_t>(native_motion.Get());
+              Check(!rate::ObserveNativeFgView(invalid), "an offscreen intermediate is not the physical BB");
+              invalid = candidate;
+              ++invalid.binding;
+              Check(!rate::ObserveNativeFgView(invalid), "a different FG binding is ineligible");
+              Check(rate::ObserveNativeFgView(candidate), "a physical foreground FG output records a frame");
+              native::ConfirmDeferredNativeView12(output);
+              Check(!native::LastConfirmedNativeOutput12(current, native::SteadyNowNs()),
+                  "the following frame cannot confirm the previous SR output");
+              --candidate.frame;
+              candidate.observed_ns = native::SteadyNowNs();
+              Check(rate::ObserveNativeFgView(candidate), "the matching frame has explicit FG ownership");
+              native::ConfirmDeferredNativeView12(output);
+              const auto* matched = native::LastConfirmedNativeOutput12(current, native::SteadyNowNs());
+              Check(matched && matched->proof == native::NativeOutputProof12::FRAME_GENERATION
+                        && matched->sequence == current.application_sequence && !rate::NativeViewportOutput(VIEW)
+                        && !current.present_sr_activity.observation.exact_output,
+                  "delayed FG evidence can identify the same BB without granting a scheduling or FG viewport lease");
+              rate::ReleaseNativeViewport(VIEW);
+              Check(!native::LastConfirmedNativeOutput12(current, native::SteadyNowNs()),
+                  "releasing an unbound viewport invalidates its FG witness");
+              rate::BindNativeOutput(output, VIEW);
+              publish(token.index, token.index + 1, true);
+              Check(rate::ReadNativeView(output).proof == rate::ViewProof::NONE,
+                  "a marker cannot contradict the tagged frame");
+              publish(token.index, token.index, true);
+              Check(rate::ReadNativeView(output).proof == rate::ViewProof::TAG, "SDK completion preserves the frame tag");
+              publish({}, token.index, false);
+              Check(rate::ReadNativeView(output).proof == rate::ViewProof::NONE, "a failed Present cannot retain a witness");
+              rate::ReleaseNativeViewport(VIEW);
+              rate::ReleaseNativeFeature(FG_HANDLE);
+              current.last_native12 = {};
+            }
+            {
+              renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+              native::ForgetSourceHandleLocked(game_handle);
+            }
+            evaluation = nullptr;
+            game_handle = nullptr;
             {
               renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
               native::ForgetSourceHandleLocked(rr);
