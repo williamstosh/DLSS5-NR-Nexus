@@ -29,6 +29,21 @@ def one_file(values, name):
     return matches[0]
 
 
+def verify_lifecycle(folder):
+    life = read(folder / 'artifact-lifecycle.json')
+    require(life['status'] == 'Passed' and not life['cleanupErrors']
+            and all(life['captureCleanupChecks'][k] is True
+                    for k in ('collectorsStopped', 'gameExited', 'originalsRestored')), 'incomplete cleanup')
+    return life
+
+
+def verify_guard(game):
+    guard = read(game / 'guard-complete.json')
+    require(all(guard[k] is True for k in ('verified', 'owned_process_exited', 'collectors_stopped')),
+            'guard did not verify exit')
+    return guard
+
+
 def verify_restore(root, game, inputs):
     verified = read(root / 'verified.json')
     seal = inputs['seal']
@@ -41,14 +56,9 @@ def verify_restore(root, game, inputs):
     require(restore['restored'] is True and not restore['errors'] and checks.keys() == inputs['original'].keys()
             and all(v is True for v in checks.values()), 'unverified original files')
     require(read(root / 'staged.json')['hashes'] == inputs['staged'], 'staged input mismatch')
-    for folder in (root, game):
-        life = read(folder / 'artifact-lifecycle.json')
-        require(life['status'] == 'Passed' and not life['cleanupErrors']
-                and all(life['captureCleanupChecks'][k] is True
-                        for k in ('collectorsStopped', 'gameExited', 'originalsRestored')), 'incomplete cleanup')
-    guard = read(game / 'guard-complete.json')
-    require(all(guard[k] is True for k in ('verified', 'owned_process_exited', 'collectors_stopped')),
-            'guard did not verify exit')
+    verify_lifecycle(root)
+    verify_lifecycle(game)
+    verify_guard(game)
     require(read(root / 'driver-after.json') == inputs['driver'], 'driver or screen not restored')
 
 
@@ -429,27 +439,179 @@ def markdown(report):
     return '\n'.join(lines)
 
 
+def capture_receipts(game):
+    raw = read(game / 'scene-feed.json')
+    target = read(game / 'target.json')
+    owner = read(game / 'owned-process.json')
+    capture = read(game / 'capture-complete.json')
+    script = read(game / 'capture-script-result.json')
+    result = read(game / 'result.json')
+    require(result['result'] == 'passed' and capture['completed'] is True and script['exit_code'] == 0
+            and owner['pid'] == capture['pid'] == script['pid']
+            and raw['script_sha256'] == target['capture_script_sha256']
+            and all(owner[k] == raw['identity'][k] for k in ('pid', 'created', 'hwnd', 'path')),
+            'unverified capture')
+    return raw, target, owner, result
+
+
+def acceptance_receipts(wrapper, game, result):
+    receipt = read(wrapper / 'receipt.json')
+    guard = verify_guard(game)
+    life = read(wrapper / 'artifact-lifecycle.json')
+    child = verify_lifecycle(game)
+    attempt, = read(game / 'attempts.json')
+    require(attempt['result'] == 'passed' and Path(attempt['directory']) == game.resolve()
+            and attempt['error'] is None and attempt['parent_problem'] is None
+            and result['safe_exit'] == 'script_exit_requested_process_exit_confirmed'
+            and result['guard'] == 'verified_original_hashes_and_released'
+            and result['capture_hold'] == 'completed_by_signal' and result['save_load'] == 'script_exact_save_loaded_gameplay_ready'
+            and life['status'] == 'Passed' and not life['cleanupErrors']
+            and life['runId'] and receipt['capture_run_owner_id'] == life['runId'] == child['captureOuterOwner']
+            and receipt['installation_verified'] is receipt['test_changes_restored'] is receipt['restored'] is True
+            and receipt['install_only'] is receipt['candidate_retained'] is False and receipt['test_exit_code'] == 0,
+            'unverified exit or restoration')
+    test = receipt['sr_test']
+    before = read(game / 'restorable-settings/before.json')
+    after = read(game / 'restorable-settings/after.json')
+    original = {Path(x['path']): x['sha256'].lower() for x in receipt['original_files']}
+    require(len(original) == len(receipt['original_files']) and test['original_bytes_restored'] is True
+            and test['restored_sha256'].lower() == one_file(original, 'dx12user.settings')
+            and len(before) == len(after) == len({x['path'] for x in after})
+            and {x['path'] for x in before} == {x['path'] for x in after}
+            and all(x['restored'] is True for x in after) and all(x['verified'] is True for x in before)
+            and receipt['test_game_config_sha256'].lower() == one_file(
+                {x['path']: (x['sha256'] or '').lower() for x in before}, 'dx12user.settings'), 'settings not restored')
+    return receipt, guard, original
+
+
+def witcher_capture(root):
+    """Accept the parent, prepared plan, or acceptance directory. Never open paths supplied in JSON."""
+    plan = root.parent if root.name.startswith('acceptance-') else root
+    if not plan.name.startswith('plan-'):
+        plan, = root.glob('plan-*')
+    wrapper, = plan.glob('acceptance-*')
+    game, = (p.parent for p in (wrapper / 'game-runs').glob('*/target.json'))
+    require(re.fullmatch(r'acceptance-\d{8}T\d{6}Z', wrapper.name)
+            and (not root.name.startswith('acceptance-') or root == wrapper), 'invalid acceptance directory')
+    request = plan / 'scene-feed-plan.json'
+    digest = hashlib.sha256(request.read_bytes()).hexdigest()
+    raw, target, owner, result = capture_receipts(game)
+    options = raw['plan']['options']
+    require(raw['plan'] == read(request) and raw['plan']['mode'] == 'read'
+            and options.keys() <= {'sr_status', 'sampler_sha256', 'native_view'} and options['sr_status'] is True
+            and ('native_view' not in options or options['native_view'] is True)
+            and re.fullmatch('[a-f0-9]{64}', options['sampler_sha256']) and plan.name == 'plan-' + digest[:16],
+            'unbound SR plan')
+
+    receipt, guard, original = acceptance_receipts(wrapper, game, result)
+    test = receipt['sr_test']
+    process = read(game / 'automatic-capture-process.json')
+    ready = read(game / 'capture-ready.json')
+    probe = read(game / 'game-upscaler.json')
+    state = raw['initial_state']
+    loaded = read(game / 'loaded-modules.json')
+    addon = Path(loaded['expected_path'])
+    modules = [Path(p) for p in loaded['modules']]
+    require(raw['game'] == target['game'] == 'witcher3' and target['app_id'] == '292030'
+            and raw['scene'] == target['scenario'] == 'smoke'
+            and target['addon_absent_control'] is False and raw['save_sha256'] == target['save_sha256']
+            and any(x['verified'] is True and x['sha256'].lower() == raw['save_sha256']
+                    for x in read(game / 'protected-files.json'))
+            and re.fullmatch('[a-f0-9]{64}', raw['script_sha256'])
+            and process['script'] == target['capture_script'] and process['sha256'] == raw['script_sha256']
+            and owner == raw['identity'] == loaded['process'] == ready['identity'] and owner['path'] == target['executable']
+            and str(owner['created']) == state['process_created'] and owner['pid'] == state['pid'] == probe['pid'] == ready['pid']
+            and state['available'] is True and result['mod_load'] == 'loaded_path_and_disk_hash_confirmed'
+            and re.fullmatch('[a-fA-F0-9]{64}', target['addon_sha256'])
+            and addon == Path(owner['path']).parent / target['required_module'] and addon in original
+            and loaded['matching_paths'] == [str(addon)] and modules.count(addon) == 1
+            and receipt['candidate_sha256'].lower() == target['addon_sha256'].lower()
+            == loaded['expected_sha256'].lower() == loaded['actual_sha256'].lower(), 'capture identity mismatch')
+    runtime_hashes = {}
+    for key, name in (('sr_runtime_test', 'nvngx_dlss.dll'), ('temporal_companion_test', 'nexus-temporal.dll')):
+        binary = receipt[key]
+        installed = Path(binary['installed_path'])
+        runtime_hashes[installed] = binary['original_sha256'].lower()
+        require(type(binary['reused']) is bool and installed == addon.parent / 'NR-Nexus' / name
+                and re.fullmatch('[a-fA-F0-9]{64}', binary['sha256'])
+                and runtime_hashes[installed] == (binary['sha256'].lower() if binary['reused'] else original[installed])
+                and (key != 'temporal_companion_test' or installed in modules), 'unverified runtime deployment')
+    flags = probe['enabled']
+    applied = test['readback']
+    require(flags == raw['game_upscaler'] and flags['dlss'] is True and all(type(flags[k]) is bool for k in ('dlss_fg', 'rr'))
+            and receipt['requested_sr_only'] is False
+            and receipt['requested_game_dlssg'] == ('On' if flags['dlss_fg'] else 'Off')
+            and receipt['requested_game_dlssrr'] in (None, 'On' if flags['rr'] else 'Off')
+            and applied['source'] == 'prelaunch_config_readback' and test['provider'] == 'DLSS'
+            and test['nexus_settings']['NRIndependentFG'] == 0 and test['nexus_settings']['NRUnifiedDLSSSR'] == 1
+            and all(applied['nexus_settings'][k] == str(v) for k, v in test['nexus_settings'].items())
+            and all(applied['game_settings'][k] == v for k, v in test['game_settings'].items())
+            and applied['game_settings']['DLSSGMode'] == str(int(flags['dlss_fg']))
+            and applied['game_settings']['EnableDLSSRR'] == str(flags['rr']).lower(), 'game controls mismatch')
+    relevant = ['sl.dlss.dll', 'nexus-temporal.dll']
+    if flags['rr']:
+        relevant.append('sl.dlss_d.dll')
+    if flags['dlss_fg']:
+        relevant.extend(('sl.dlss_g.dll', 'nvngx_dlssg.dll'))
+    require(all(sum(p.name.lower() == name for p in modules) == 1 for name in relevant), 'unconfirmed SDK entry')
+
+    # Some local runners additionally seal original hashes and record an independent final check.
+    root = plan.parent
+    if (root / 'seal.json').exists() or (root / 'verified.json').exists():
+        from datetime import datetime
+        verified, seal = read(root / 'verified.json'), read(root / 'seal.json')
+        hashes = {Path(x['Path']): x['Hash'].lower() for x in seal}
+        require(len(hashes) == len(seal) and hashes[request.resolve()] == digest
+                and all(re.fullmatch('[a-f0-9]{64}', value) for value in hashes.values())
+                and all(hashes[p] == value for p, value in runtime_hashes.items())
+                and hashes[Path(process['script'])] == raw['script_sha256'] and raw['save_sha256'] in hashes.values()
+                and all(hashes[p] == value for p, value in original.items())
+                and verified['accepted'] is True and verified['changed'] == [] and Path(verified['run']) == game.resolve()
+                and verified['candidate'].lower() == receipt['candidate_sha256'].lower()
+                and verified['requested'] == applied and verified['effective'] == flags and verified['exit'] == result['safe_exit']
+                and all(verified['guard'][k] == guard[k] for k in ('verified', 'owned_process_exited', 'collectors_stopped'))
+                and datetime.fromisoformat(verified['guard']['time']) == datetime.fromisoformat(guard['time'])
+                and all(verified['modules'].count(name) == 1 for name in relevant), 'changed supplementary evidence')
+        if (root / 'manifest.json').is_file():
+            manifest = read(root / 'manifest.json')
+            require(Path(receipt['manifest']) == (root / 'manifest.json').resolve()
+                    and manifest['candidate_dll']['copy']['sha256'].lower() == receipt['candidate_sha256'].lower()
+                    and manifest['candidate_temporal_companion']['sha256'].lower() == receipt['temporal_companion_test']['sha256'].lower()
+                    and manifest['game_dlss_g'] == receipt['requested_game_dlssg'], 'changed manifest')
+        if (root / 'preflight.json').is_file():
+            preflight = read(root / 'preflight.json')
+            require(all(preflight[k] == target[k] for k in ('game', 'app_id', 'save_sha256', 'capture_script_sha256'))
+                    and preflight['addon_sha256'].lower() == original[addon], 'changed preflight')
+    return raw, test['nexus_settings']
+
+
 def consumption(roots):
     """Read sealed captures directly. No ETL, INI percentage or game-specific method constraint."""
     from scene_feed_consumption import extract
 
     trials, rejected = [], []
+
+    def collect_trial(index, report):
+        conflicts = any(w.get('native_call', {}).get('scope') == 'sdk_only' for w in report['windows'])
+        if conflicts or any('busy_edges' in w for w in report['windows']):
+            reason = 'native_window_conflict' if conflicts else 'busy_snapshot'
+            rejected.append(dict(index=index, reason=reason, observations=report['windows']))
+        else:
+            trials.append(dict(index=index, **report))
+
     for index, root in enumerate(roots, 1):
         try:
+            if not (root / 'test-inputs.json').exists():
+                raw, settings = witcher_capture(root)
+                report = extract(raw, native_settings=settings)
+                collect_trial(index, report)
+                continue
             game, = root.glob('plan-*/game')
             inputs = read(root / 'test-inputs.json')
             verify_restore(root, game, inputs)
-            raw = read(game / 'scene-feed.json')
-            target = read(game / 'target.json')
-            owner = read(game / 'owned-process.json')
-            capture = read(game / 'capture-complete.json')
-            script = read(game / 'capture-script-result.json')
+            raw, target, _, _ = capture_receipts(game)
             path = game.parent / 'scene-feed-plan.json'
-            require(inputs['id'] == root.name and read(game / 'result.json')['result'] == 'passed'
-                    and capture['completed'] is True and script['exit_code'] == 0
-                    and owner['pid'] == capture['pid'] == script['pid']
-                    and all(owner[k] == raw['identity'][k] for k in ('pid', 'created', 'hwnd', 'path')),
-                    'unverified capture')
+            require(inputs['id'] == root.name, 'trial mismatch')
             require(raw['plan'] == inputs['request'] == read(path)
                     and one_file(inputs['scripts'], path.name) == hashlib.sha256(path.read_bytes()).hexdigest()
                     and raw['script_sha256'] == target['capture_script_sha256']
@@ -467,7 +629,7 @@ def consumption(roots):
             if options.get('measure') or ('profile_slots' in options and options.get('sr_status')):
                 require(options['sampler_sha256'] == one_file(inputs['scripts'], 'scene_feed_performance.py'),
                         'changed measurement helper')
-            trials.append(dict(index=index, **extract(raw)))
+            collect_trial(index, extract(raw))
         except (KeyError, TypeError, AttributeError, IndexError, OSError, ValueError, ArithmeticError):
             # Filesystem and decoder errors can contain the original path or input bytes.
             rejected.append(dict(index=index, reason='incomplete_or_unverified_capture'))
@@ -476,7 +638,7 @@ def consumption(roots):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('trials', nargs='+', type=Path, help='Protected trial roots containing test-inputs.json')
+    parser.add_argument('trials', nargs='+', type=Path, help='Protected trial roots or a Witcher 3 plan or acceptance directory for --consumption')
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument('--ini-map', type=Path, help='Verified GameUserSettings.ini SHA-256 to percent JSON')
     action.add_argument('--consumption', action='store_true',

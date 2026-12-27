@@ -536,6 +536,14 @@ Pass completed protected trial roots in argument order. This command reads only 
 - 在受保护的多槽位采集中，`profile` 标明动作、活动槽号和保存版本。只统计该操作完成后且下次切换前的样本。顺序、进程、隔离目录或槽位版本不一致时拒绝对应试验。
 - `sr_feature` 单列统一 SR 的实际 API、接入方式、已确认的输入输出尺寸与成功次数。游戏 FSR 等入口可能有成功调用但没有 Scene Feed SR 消费。功能重建、算法或入口变化时不跨代归因。配置请求、输出可用性和实际消费分别核实。
 
+For a protected Witcher 3 DX12 `--sr-status` run with `-UnifiedSr -SrProvider DLSS -GameDlssG On` or `Off`, pass the plan, its parent or its single `acceptance-*` directory. The reader checks the standard restore, script, module and settings receipts. If present, local `seal.json` and `verified.json` must both verify. With `--native-view`, NR must be off. Counts come from the final stop or automatic limit in the same probe generation. A recorded busy read allows one retry. A still-busy edge rejects the trial without reporting deltas for that interval. Other verified observations remain available under `rejected`.
+
+`native_call` separates RR and DLSS SR. NGX process successes and SR instance successes are sampled separately. The ratios describe the last call, with no implied backbuffer ownership or control. Configured preset, creation hint, driver and NGX feedback can differ. Missing feedback stays null. Conflicting Present DLAA dimensions are reported under `rejected` as `native_window_conflict`. The game DLSS-G flag records a game query. In `present_work`, `no_work_observed` requires native success, SDK physical callbacks and zero deltas for selection, guides, color writes and Present acceptance within one generation. A new base can settle outside the physical callbacks. Empty Scene Feed outputs mean `no_output_record` and leave demand unknown. Missing counters leave exclusion unverified.
+
+《巫师 3》受保护 DX12 `--sr-status` 采集用 `-UnifiedSr -SrProvider DLSS -GameDlssG On` 或 `Off`。传入计划目录、其上级或其唯一的 `acceptance-*` 目录。工具核对标准恢复、脚本、模块和配置回执。若有本地 `seal.json` 或 `verified.json`，则两份均须通过。使用 `--native-view` 时须关闭 NR，取同代探针停止或自动达到上限时的最终计数。记录了繁忙读回时允许重读一次。若边界仍繁忙，拒绝该次试验并省略该区间增量，其余已核实窗口保留在 `rejected` 中。
+
+`native_call` 区分 RR 与 DLSS SR，NGX 进程和 SR 实例分别采样。双轴比例仅对应末次调用，无法确认后缓冲区归属或控制权。配置请求、创建提示、驱动与 NGX 回报分别列示，缺失值为 `null`。Present DLAA 尺寸冲突列入 `rejected` 的 `native_window_conflict` 项。游戏 DLSS-G 开关来自进档脚本查询。`present_work` 只在同代窗口有原生成功及 SDK 物理回调，且选择、导引、写色和 Present 接受四项增量均为零时标记 `no_work_observed`。新基帧可在物理回调之外结算。Scene Feed 空输出标记为 `no_output_record`，无法判断消费者需求。缺少计数时无法排除额外处理。
+
 ### Scene Feed 的 K、M 与游戏 TAA 对照
 
 [scene_feed_comparison.py](scene_feed_comparison.py) 只读已归约的 Stray DX11 试验。传入各场包含 `test-inputs.json` 的受保护根目录，以及独立核定的游戏 INI 映射。映射为 JSON 对象，键是本场实际使用的 `GameUserSettings.ini` 小写 SHA-256，值为整数百分比。游戏默认比例经核定后也可登记，例如默认 100%。脚本优先核对本场暂存文件，沿用原件时核对原哈希。缺少匹配时拒绝该场。不要从试验名、DLSS 模式或输出尺寸猜测比例。

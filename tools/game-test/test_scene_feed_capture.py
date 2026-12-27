@@ -207,6 +207,10 @@ class SceneFeedTests(unittest.TestCase):
             if self.fault == 'profile-drift':
                 self.profile['serial'] += 1
             reply['scene_feed'] = dict(outputs=[dict(source=7)])
+            if self.fault in ('busy', 'always-busy'):
+                reply['scene_feed'].update(nr_stages=None, dx12=dict(sr=None))
+                if self.fault == 'busy':
+                    self.fault = None
             if self.requested is not None:
                 feed = reply['scene_feed']
                 feed['requested'] = self.requested.copy()
@@ -611,6 +615,25 @@ class SceneFeedTests(unittest.TestCase):
         self.assertGreater(sample['after_dlss']['sr']['successes'], sample['before_dlss']['sr']['successes'])
         self.assertIsNone(sample['after_dlss']['reported_preset'])
         self.assertEqual([r['action'] for r in self.requests if 'action' in r], ['read', 'status'] * 2)
+        self.move.assert_not_called()
+
+    def test_sr_status_retains_busy_read_and_resamples_only_the_scene(self):
+        self.start('read', game='witcher3', sr_status=True)
+        self.fault = 'busy'
+        sample = self.run_capture()['samples'][0]
+        self.assertIsNone(sample['before_busy']['dx12']['sr'])
+        self.assertNotIn('nr_stages', sample['before'])
+        self.assertNotIn('after_busy', sample)
+        self.assertEqual([r['action'] for r in self.requests if 'action' in r],
+                         ['read', 'read', 'status', 'read', 'status'])
+
+    def test_sr_status_preserves_missing_snapshots_after_one_retry(self):
+        self.start('read', game='witcher3', sr_status=True)
+        self.fault = 'always-busy'
+        sample = self.run_capture()['samples'][0]
+        self.assertIsNone(sample['after_busy']['nr_stages'])
+        self.assertIsNone(sample['after']['dx12']['sr'])
+        self.assertEqual([r['action'] for r in self.requests if 'action' in r], ['read', 'read', 'status'] * 2)
         self.move.assert_not_called()
 
     def native_actions(self):

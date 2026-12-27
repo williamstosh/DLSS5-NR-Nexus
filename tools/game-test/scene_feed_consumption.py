@@ -164,17 +164,55 @@ def feature(sample, left, right):
     return dict(result, last=current)
 
 
+def busy_snapshot(feed):
+    return (feed.get('nr_stages', False) is None and isinstance(feed.get('dx12'), dict)
+            and feed['dx12'].get('sr', False) is None and isinstance(feed.get('outputs'), list))
+
+
+def read_retry(sample, side):
+    key = side + '_busy'
+    if key not in sample:
+        return False
+    if not busy_snapshot(sample[key]):
+        raise ValueError('invalid busy snapshot')
+    return True
+
+
 def read_clocks(raw):
     # Short reads have no *_evidence block. Pair only successful adjacent request/receipt records.
     records = raw.get('commands', [])
     spans = []
-    for request, reply in zip(records, records[1:]):
+    keep = []
+    for sample in raw.get('samples', ()):
+        for side in ('before', 'after'):
+            if read_retry(sample, side):
+                if raw['plan']['options'].get('sr_status') is not True:
+                    raise ValueError('unexpected busy retry')
+                keep.append(False)
+            keep.append(True)
+    retry = False in keep
+    seen = set()
+    previous = None
+    for i, (request, reply) in enumerate(zip(records, records[1:])):
         call = request.get('request', {})
         if call.get('op') == 'scene_feed' and call.get('action') == 'read':
             if (request.get('kind') != 'dev_control_request' or reply.get('kind') != 'dev_control_receipt'
                     or reply.get('ok') is not True or not call.get('id') or call['id'] != reply.get('id')):
+                if retry:
+                    raise ValueError('invalid read pair')
                 return []
+            if retry:
+                if (len(spans) >= len(keep) or call['id'] in seen or reply.get('status', 'complete') != 'complete'
+                        or spans and not keep[len(spans) - 1] and previous + 2 != i):
+                    raise ValueError('unexpected read retry')
+                seen.add(call['id'])
+                previous = i
             spans.append((request['qpc'], reply['qpc']))
+    if retry:
+        if (len(spans) != len(keep) or any(not positive(a) or not positive(b) or a > b for a, b in spans)
+                or any(a[1] > b[0] for a, b in zip(spans, spans[1:]))):
+            raise ValueError('unbound busy retry')
+        return [span for span, use in zip(spans, keep) if use]
     return spans
 
 
@@ -201,7 +239,225 @@ def slot_read(sample, step, ordinal, action, previous_end, first):
     return dict(step=ordinal, action=action, slot=state['active'], revision=state['revision'])
 
 
-def extract(raw):
+def sr_model(edge):
+    """Configured request, creation hint and SDK feedback have different owners."""
+    def label(value):
+        return chr(64 + value) if positive(value) and value <= 15 else None
+
+    sr, driver = edge['sr'], edge['driver']
+    selected = edge['settings']['NRDLSSSRPreset']
+    code = driver.get('preset')
+    reported = (driver.get('available') is True and driver.get('failed') is False
+                and driver.get('ambiguous') is False
+                and (driver.get('evaluated') is True or driver.get('preset_overridden') is True))
+    feedback = label(code) if reported else None
+    return dict(configured='Recommended' if selected == 100 else label(selected),
+                create_hint=label(sr.get('create_preset')), ngx=label(sr.get('ngx_preset')),
+                driver=feedback, driver_preset=code if feedback else None)
+
+
+def native_journal(raw):
+    """Bind each read and optional bounded observation to its own successful request."""
+    records = iter(raw['commands'])
+    seen = set()
+    previous = 0
+
+    def pair(op, action=None, detail=None):
+        nonlocal previous
+        request, reply = next(records, {}), next(records, {})
+        call = request['request']
+        lo, hi = request['qpc'], reply['qpc']
+        expected = 'complete' if op == 'scene_feed' else 'observed'
+        if (request['kind'] != 'dev_control_request' or reply['kind'] != 'dev_control_receipt'
+                or call.keys() - {'id', 'op', 'action'} or call['op'] != op or call.get('action') != action
+                or not isinstance(call['id'], str)
+                or not call['id'] or call['id'] in seen or call['id'] != reply['id']
+                or reply['ok'] is not True or reply['status'] != expected
+                or not positive(lo) or not positive(hi) or not previous <= lo <= hi):
+            raise ValueError('unbound command')
+        seen.add(call['id'])
+        if detail is not None:
+            begin, end = detail['begin_qpc'], detail['end_qpc']
+            if not positive(begin) or not positive(end) or not previous <= begin <= lo <= hi <= end:
+                raise ValueError('invalid observation clock')
+            if op == 'native_ui_alpha_preflight' and any(detail[k] != reply[k] for k in ('id', 'ok', 'status', 'reason')):
+                raise ValueError('probe receipt mismatch')
+            hi = end
+        previous = hi
+        return lo, hi
+
+    probe = raw['plan']['options'].get('native_view', False)
+    if type(probe) is not bool or probe and raw['initial_state']['settings']['NeuralUplift'] is not False:
+        raise ValueError('native view requires NR off')
+    pair('status')
+    previous_probe = None
+    spans, results = [], []
+    for sample in raw['samples']:
+        if probe != ('native_view' in sample):
+            raise ValueError('unexpected probe')
+        result = None
+        for side in ('before', 'after'):
+            if read_retry(sample, side):
+                pair('scene_feed', 'read')
+            lo, hi = pair('scene_feed', 'read')
+            spans.append((lo, hi))
+            if not busy_snapshot(sample[side]):
+                ns = sample[side]['dx12']['sr']['sampled_ns']
+                if not positive(ns) or not lo * 10**9 <= ns * raw['qpc_frequency'] <= hi * 10**9:
+                    raise ValueError('invalid read clock')
+            pair('sr_output_marker', 'status', sample[side + '_dlss'])
+            if side == 'before' and probe:
+                pair('status')
+                previous_probe = native_probe(sample['native_view'], pair, previous_probe)
+                result = dict(end=previous_probe['reason'], events=previous_probe['events'],
+                              consumer_calls=previous_probe['consumer_calls'])
+        results.append(result)
+    if any(True for _ in records):
+        raise ValueError('unexpected extra command')
+    return spans, results
+
+
+def native_probe(view, pair, previous):
+    before, arm, status = view['before'], view['arm'], view['status']
+    labels = ['before', 'arm', 'status'] + (['stop'] if status['active'] else [])
+    if set(view) != set(labels):
+        raise ValueError('unexpected probe steps')
+    for label in labels:
+        row = view[label]
+        pair('native_ui_alpha_preflight', 'status' if label == 'before' else label, row)
+        if (type(row['active']) is not bool or row['ok'] is not True
+                or not all(number(row[k]) for k in ('generation', 'events', 'consumer_calls'))
+                or row['consumer_calls'] > min(row['events'], 12) or row['events'] > 256
+                or label != 'before' and row['generation'] != before['generation'] + 1):
+            raise ValueError('unbound probe state')
+    last = view[labels[-1]]
+    if (before['active'] or not arm['active'] or arm['reason'] != 'observing' or arm['events']
+            or previous and any(previous[k] != before[k] for k in ('generation', 'events', 'consumer_calls', 'reason'))
+            or last['active'] or any(last[k] < status[k] for k in ('events', 'consumer_calls'))
+            or status['active'] and (status['reason'] != 'observing' or last['reason'] != 'stopped')
+            or not status['active'] and not (
+                last['reason'] == 'consumer_limit' and last['consumer_calls'] == 12
+                or last['reason'] == 'event_limit' and (last['events'] == 256 or last['consumer_calls'] == 12))):
+        raise ValueError('unconfirmed probe termination')
+    return last
+
+
+def present_work(first, last):
+    """Window-local work while the SDK is active, separate from instance and process samples."""
+    if 'present_work' not in first and 'present_work' not in last:
+        return dict(status='insufficient', reason='missing_counters')
+    if first['generation'] != last['generation']:
+        raise ValueError('different Present generations')
+    steps = ('selected', 'guides', 'written', 'accepted')
+    delta = {}
+    for key in ('sdk_physical', 'sdk_base', *steps):
+        start, end = first.get('present_work', {}).get(key), last.get('present_work', {}).get(key)
+        if not number(start) or not number(end) or not start <= end < 2**64:
+            raise ValueError('invalid Present counter')
+        delta[key] = end - start
+    if (any(edge['present_work']['sdk_base'] > edge['present_work']['sdk_physical'] for edge in (first, last))
+            or delta['sdk_base'] > delta['sdk_physical']):
+        raise ValueError('base without physical callback')
+    if any(delta[key] for key in steps):
+        return dict(status='work_observed', delta=delta)
+    if not delta['sdk_physical']:
+        return dict(status='insufficient', reason='no_physical_callbacks', delta=delta)
+    # New base observations can be settled on the application path instead.
+    return dict(status='no_work_observed', delta=delta)
+
+
+def native_status(raw, sample, index, settings, feature_result):
+    """DX12 process counters and the last instance are distinct. Never promote a last call to an output."""
+    rr, fg = raw['game_upscaler']['rr'], raw['game_upscaler']['dlss_fg']
+    if type(rr) is not bool or type(fg) is not bool or feature_result['status'] != ('inactive' if rr else 'advanced'):
+        raise ValueError('unexpected native SR session')
+    rows = []
+    for side in ('before', 'after'):
+        feed, marker = sample[side], sample[side + '_dlss']
+        sr = feed['dx12']['sr']
+        ngx, ray, instance = sr['ngx'], sr['rr'], marker['sr']
+        window, = sr['windows']
+        epoch = None
+        if feed['outputs'] != []:
+            output, = feed['outputs']
+            epoch = output['epoch']
+            if (not positive(epoch) or size(output) != window['output']
+                    or any(output[key] != window[key] for key in ('generation', 'sequence'))
+                    or 'native_view' in sample and output['demand']['nr'] is not False):
+                raise ValueError('inconsistent Scene Feed output')
+        success = (ray if rr else ngx)['last_success_ns']
+        token = ray['generation'] if rr else ngx['last_token']
+        preset = marker['settings']['NRDLSSSRPreset']
+        conflict = window['path'] == 'Present DLAA' and window['last_call'] is False
+        if (feed['version'] != raw['initial_state']['version'] or marker['available'] is not True
+                or not number(preset) or preset != settings.get('NRDLSSSRPreset', preset)
+                or marker['settings']['NRUnifiedDLSSSR'] is not True or feed['requested']['NRUnifiedDLSSSR'] is not True
+                or feed['requested']['NRIndependentFG'] != 0
+                or not positive(token) or token != window['rr_generation' if rr else 'native_token']
+                or not all(positive(window[k]) for k in ('generation', 'sequence'))
+                or window['owner_match'] is not True or window['fresh'] is not True
+                or not all(type(window[k]) is bool for k in ('current', 'game_sr'))
+                or window['exact'] is not False or window['control_token'] != 0
+                or not all(positive(t) and 0 <= sr['sampled_ns'] - t <= 250_000_000
+                           for t in (success, window['returned_ns'], window['present_ns']))):
+            raise ValueError('unbound native SR call')
+        if rr:
+            render, extent = ray['render'], ray['declared_output']
+            if instance['active'] is not False or ray['size_valid'] is not True or window['native_token'] != 0:
+                raise ValueError('invalid RR')
+        else:
+            render, extent = size(instance, 'render_'), size(instance, 'output_')
+            if (window['rr_generation'] != 0
+                    or instance['source'] != 'DLSS' or instance['api'] != 'DX12' or instance['token'] != token
+                    or instance['requested']['preset'] != preset or instance['requested']['enabled'] is not True):
+                raise ValueError('invalid DLSS SR')
+        expected = 'Last Ray Reconstruction call' if rr else 'Last DLSS SR call'
+        if conflict:
+            if window['render'] != extent or render == extent:
+                raise ValueError('unexpected Present dimensions')
+        elif window['last_call'] is not True or window['path'] != expected or render != window['render']:
+            raise ValueError('unknown window relation')
+        if (not isinstance(render, list) or not isinstance(extent, list) or len(render) != 2 or len(extent) != 2
+                or not all(positive(x) and positive(y) and x <= y for x, y in zip(render, extent))
+                or extent != window['output']):
+            raise ValueError('invalid render dimensions')
+        model = None if rr else sr_model(marker)
+        rows.append((token, window['generation'], epoch, render, extent, conflict, model))
+    first, last = (sample[side]['dx12']['sr'] for side in ('before', 'after'))
+    key, other = ('rr_successes', 'successes') if rr else ('successes', 'rr_successes')
+    progress = increment(first['ngx'], last['ngx'], key)
+    trace = 'rr' if rr else 'ngx'
+    route = 'rr' if rr else 'route'
+    stream = 'rr_ok' if rr else 'sr_ok'
+    # These protected native windows cover one Streamline path. A split SDK or
+    # route interval cannot support the same conclusion, even with positive counts.
+    if index and not any(busy_snapshot(raw['samples'][index - 1][k]) for k in ('before', 'after')):
+        prior = raw['samples'][index - 1]['after']['dx12']['sr']
+        if prior['windows'][0]['generation'] == first['windows'][0]['generation']:
+            present_work(prior['windows'][0], first['windows'][0])
+        if first['ngx'][key] < prior['ngx'][key] or first['sampled_ns'] <= prior['sampled_ns']:
+            raise ValueError('regressed capture')
+    if (rows[0] != rows[1] or progress['status'] != 'advanced'
+            or increment(first['sl'], last['sl'], stream) != progress
+            or increment(first[route], last[route], 'routed') != progress
+            or increment(first[route], last[route], 'device_only') != progress
+            or increment(first['ngx'], last['ngx'], other)['status'] != 'not_observed'
+            or last[trace]['last_success_ns'] <= first['sampled_ns']
+            or last['windows'][0]['returned_ns'] <= first['sampled_ns']
+            or last['windows'][0]['sequence'] <= first['windows'][0]['sequence']):
+        raise ValueError('mixed or stale native SR window')
+    result = dict(api='DX12', kind='RR' if rr else 'DLSS SR',
+                  game_dlss_g=fg, process_success_delta=progress['delta'],
+                  instance_success_delta=feature_result.get('delta'), scope='sdk_only' if conflict else 'last_call',
+                  backbuffer_confirmed=False, controllable=False,
+                  render=render, output=extent, ratio_percent=[round(x * 100 / y, 3) for x, y in zip(render, extent)],
+                  model=model)
+    if conflict:
+        result.update(window_entry='Present DLAA', window_render=extent)
+    return dict(native_call=result, present_work=present_work(first['windows'][0], last['windows'][0]))
+
+
+def extract(raw, *, native_settings=None):
     plan = raw['plan']
     samples = raw['samples']
     hz = raw['qpc_frequency']
@@ -216,7 +472,10 @@ def extract(raw):
         raise ValueError('incomplete samples')
     measured = plan['options'].get('measure')
     toggle = 'toggle' in plan['options']
-    clocks = read_clocks(raw) if not measured and not toggle else []
+    if native_settings is not None:
+        clocks, views = native_journal(raw)
+    else:
+        clocks = read_clocks(raw) if not measured and not toggle else []
     windows = []
     version = None
     for i, sample in enumerate(samples):
@@ -259,6 +518,11 @@ def extract(raw):
                 if not spans or not sample['begin_qpc'] <= lo[0] < hi[1] <= sample['end_qpc']:
                     raise ValueError('unbound Profile Slot sample')
             a, b = sample[left], sample[right]
+            if plan['options'].get('sr_status'):
+                busy = [side for side in (left, right) if busy_snapshot(sample[side])]
+                if busy:
+                    windows.append(dict(sample=sample['name'], busy_edges=busy))
+                    continue
             requested = 'unknown'
             if all(isinstance(edge.get('requested'), dict) for edge in (a, b)):
                 changed = a['requested'] != b['requested'] or a.get('comparison') != b.get('comparison')
@@ -266,6 +530,12 @@ def extract(raw):
             windows.append(dict(sample=sample['name'], edges=[left, right], controls=requested,
                                 stages={name: stage(a, b, name, bounds) for name in ('Render', 'Upscaled', 'Present')},
                                 outputs=outputs(a, b, bounds), sr_feature=feature(sample, left, right)))
+            if native_settings is not None:
+                windows[-1].update(native_status(raw, sample, i, native_settings, windows[-1]['sr_feature']))
+                if a['outputs'] == b['outputs'] == []:
+                    windows[-1]['outputs'] = [dict(status='no_output_record')]
+                if views[i] is not None:
+                    windows[-1]['native_view'] = views[i]
             if actions:
                 windows[-1]['profile'] = slot
     return dict(version=version, windows=windows)

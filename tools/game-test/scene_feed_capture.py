@@ -542,8 +542,16 @@ def capture(run):
         return response['capture' if mode == 'replay' else 'scene_feed']
 
     def observe(label):
-        sample[label] = command('read')
-        if not isinstance(sample[label].get('outputs'), list):
+        feed = command('read')
+        # The DEV worker returns both snapshots as null if the renderer
+        # holds the lock. Keep that read and try once before sampling DLSS.
+        if (options.get('sr_status') and feed.get('nr_stages', False) is None
+                and isinstance(feed.get('dx12'), dict) and feed['dx12'].get('sr', False) is None
+                and isinstance(feed.get('outputs'), list)):
+            sample[label + '_busy'] = feed
+            feed = command('read')
+        sample[label] = feed
+        if not isinstance(feed.get('outputs'), list):
             raise RuntimeError('Missing Scene Feed outputs')
         if options.get('sr_status'):
             from scene_feed_performance import preset_evidence
