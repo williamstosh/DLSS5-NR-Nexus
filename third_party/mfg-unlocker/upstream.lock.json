@@ -7,9 +7,25 @@
       "upstream_sha256": "433da96087fd9b91afd44c6350ca92da53167c9636a0a71e428f71036d8c372f",
       "sha256": "433da96087fd9b91afd44c6350ca92da53167c9636a0a71e428f71036d8c372f"
     },
+    "source/native/d3d12_fence.h": {
+      "upstream_sha256": "dac4d364c8ad0fc0ab50d76777ac0eb928e5faae161d8fbf00af513f08d53ace",
+      "sha256": "dac4d364c8ad0fc0ab50d76777ac0eb928e5faae161d8fbf00af513f08d53ace"
+    },
     "source/native/dynamic_resolution_policy.h": {
       "upstream_sha256": "8c16755bee5e8e5ecfde25e271327d29b7adb9e31545c21cb13fc6e547093b42",
       "sha256": "8c16755bee5e8e5ecfde25e271327d29b7adb9e31545c21cb13fc6e547093b42"
+    },
+    "source/native/game_inputs/game_inputs_abi.h": {
+      "upstream_sha256": "03fea823d23d569a06bd931645862d15d40b0111b2a424a9166792730a10f23e",
+      "sha256": "d8abbe1fd584f38b13cfe427887c234bb7227b5caf531cdcdce95d14b548aa0d"
+    },
+    "source/native/game_inputs/game_inputs_policy.h": {
+      "upstream_sha256": "547a2bc10ab01b145517e31aa00cc1aeec8b6cb0dc14ca7c97421756f3b335b0",
+      "sha256": "547a2bc10ab01b145517e31aa00cc1aeec8b6cb0dc14ca7c97421756f3b335b0"
+    },
+    "source/native/game_inputs/game_inputs_vk.h": {
+      "upstream_sha256": "2f64b9a6c65d0d525a5b48320ff6c48af8df7c5945e2db957186befbbb393888",
+      "sha256": "543ea305510f4608e9e5538210c7627a3ff9d66479b81312d0f997ceb74e9f8c"
     },
     "source/native/overlay_graphics_api.h": {
       "upstream_sha256": "09cd9bf9b69d1809a7cbf38a71f4b1c8530ca60482a4bedc6c592e7b90afef57",
@@ -34,6 +50,15 @@
     "source/native/scene_feed/creation_policy.h": {
       "upstream_sha256": "6684ba9eaf57791b6a8544a701c70fc68fb148408f771fceb51b84024d0faa51",
       "sha256": "2491527fd01be7a487c52fffe0155be67c7a7d7be20578a5ffa973003b94937d"
+    },
+    "source/native/scene_feed/d3d12_bindings.h": {
+      "upstream_sha256": "29fb479b56eb13b11f3746b71bed25170c9bccc0db8700e29fa3a1c1a1ba6285",
+      "sha256": "a314b6fbd318833e9c17249a138c5aed73afc7eb504b7b5711ef3eb3359b6606"
+    },
+    "source/native/scene_feed/discovery_layout.inl": {
+      "upstream_sha256": "19ff2d36c48138a092af60e33ffcce91cd77ad22b68c996e55438cf20655c254",
+      "sha256": "c35dd8a081712d8ed98baaa6887b75d739830f28101da81a2d01c5fab30db14c",
+      "upstream_path": "source/native/scene_feed/discovery.cpp"
     },
     "source/native/scene_feed/discovery_status.h": {
       "upstream_sha256": "67099add5b75ae06e6014416bcf4f9ebd57eb45bd0dd2c2bd8755d79e6456907",
@@ -75,9 +100,17 @@
       "upstream_sha256": "96585df67f8800d0fffc8c75fd10e876ddd4dac84fee8a6e72e645a5ec3cb459",
       "sha256": "96585df67f8800d0fffc8c75fd10e876ddd4dac84fee8a6e72e645a5ec3cb459"
     },
+    "source/native/scene_feed/live.h": {
+      "upstream_sha256": "05c6d61a07220c2ac7d6b62d192badf71022cf2dafe5cb1d0355ab766fb0bf0c",
+      "sha256": "05c6d61a07220c2ac7d6b62d192badf71022cf2dafe5cb1d0355ab766fb0bf0c"
+    },
     "source/native/scene_feed/live_policy.h": {
       "upstream_sha256": "e99bbba803e4097f697d28df6e0824aae8581bc214b54e379bbb9561b14364c4",
       "sha256": "88cdca6beb848043c2712008b195f8c5fe8362ff11400c59a3dc9d3a225d5766"
+    },
+    "source/native/scene_feed/live_types.h": {
+      "upstream_sha256": "48cb1027cf3631bbefb4c6934a1fee80fefb24f0736a6bc3a2555c1cc5c7cc9c",
+      "sha256": "48cb1027cf3631bbefb4c6934a1fee80fefb24f0736a6bc3a2555c1cc5c7cc9c"
     },
     "source/native/scene_feed/mip_bias_policy.h": {
       "upstream_sha256": "1b1da7ac11e716a2160a0d78e1bec80a127ca101202ea1e30c5935b8e422b6dc",
@@ -107,6 +140,18 @@
       "upstream_sha256": "c5c7ac141889a1b67289c577a8f1ee5800feb8a8793db9ba6a4d7ced003185a7",
       "sha256": "c5c7ac141889a1b67289c577a8f1ee5800feb8a8793db9ba6a4d7ced003185a7"
     },
+    "source/native/scene_feed/vulkan_front.h": {
+      "upstream_sha256": "34580c09ab08b463fcbc9041b19c8e4a2a3d5b1c240fcdd3a104912124a6aec6",
+      "sha256": "7b9fde739670a8cb229f71d6367b3c5d4713992b0690c43daae2dda1472dcee9"
+    },
+    "source/native/scene_feed/vulkan_game_inputs.cpp": {
+      "upstream_sha256": "217a3da34a220792e469dc870be361a9f023d6b000e643f5ac146368142d40f5",
+      "sha256": "0d4737adb96ec5afe07193c72b96382e4d1fd8781bf11dc12b045ef228d76d63"
+    },
+    "source/native/scene_feed/vulkan_game_inputs.h": {
+      "upstream_sha256": "094d8fea50b773c4a6d2e46e4842698cfb4e8ad1dab554f5bddb2ddacab009ea",
+      "sha256": "094d8fea50b773c4a6d2e46e4842698cfb4e8ad1dab554f5bddb2ddacab009ea"
+    },
     "source/native/ui_status_json.h": {
       "upstream_sha256": "e492384666c8dc2ca3b076584e95d9510895e1fa95814ad17677d662bcb4ef44",
       "sha256": "e492384666c8dc2ca3b076584e95d9510895e1fa95814ad17677d662bcb4ef44"
@@ -114,6 +159,14 @@
     "source/native/xess/standalone_policy.h": {
       "upstream_sha256": "d2349e94822d1cfc68e49d272bce7aa5dbcb3c0c043877583afa423284cf2c3a",
       "sha256": "d2349e94822d1cfc68e49d272bce7aa5dbcb3c0c043877583afa423284cf2c3a"
+    },
+    "source/native/xess/vulkan/dlss_vk_parameters.h": {
+      "upstream_sha256": "2e7d6095d69fb856d8db4097f237eb192a22d76524c9ce70e7d74f81caebac65",
+      "sha256": "c93e013a4220a4538815c3ebdf2168be69c112615a15d42cf90b4a5c3841a20a"
+    },
+    "source/native/xess/vulkan/vk_host.h": {
+      "upstream_sha256": "acd8b1ccd02a095667e74ff9e1801bed988e909e409779c816bb1c900b7954d3",
+      "sha256": "acd8b1ccd02a095667e74ff9e1801bed988e909e409779c816bb1c900b7954d3"
     },
     "tests/analyze_scenefeed_census.py": {
       "upstream_sha256": "9507eaf6ff8d81284194cc4a4016f84de20594c42e0ba2c71fc4c162dc5c3e53",
@@ -127,9 +180,17 @@
       "upstream_sha256": "a49eaf4661e7daae151b2012e84f594ed345bd7b97f4c6d5ad099d0e176d1331",
       "sha256": "a49eaf4661e7daae151b2012e84f594ed345bd7b97f4c6d5ad099d0e176d1331"
     },
+    "tests/scene_feed/d3d12_bindings_tests.cpp": {
+      "upstream_sha256": "1267932bb91c3d1dc8030e0c245dd4aedbce813ad0284f0ded93d8d37a6402f8",
+      "sha256": "1267932bb91c3d1dc8030e0c245dd4aedbce813ad0284f0ded93d8d37a6402f8"
+    },
     "tests/scene_feed/engine_fingerprint_tests.cpp": {
       "upstream_sha256": "2c91b1ddd9150862bddd34271ca2ef55dcfee9198c778595a209f40493a0a31b",
       "sha256": "2c91b1ddd9150862bddd34271ca2ef55dcfee9198c778595a209f40493a0a31b"
+    },
+    "tests/scene_feed/game_inputs_tests.cpp": {
+      "upstream_sha256": "55d14bf0d227f43d17ca9498655451459e0b14782f232df0eb422f6a010d25e1",
+      "sha256": "55d14bf0d227f43d17ca9498655451459e0b14782f232df0eb422f6a010d25e1"
     },
     "tests/scene_feed/live_policy_tests.cpp": {
       "upstream_sha256": "a7d0f94fef5e705e91f9fa25f9a29464b2d0ec497670ede2572f1cc57900f3a4",

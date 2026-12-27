@@ -12,7 +12,9 @@ Set-StrictMode -Version Latest
 $cases = [ordered]@{
     census_policy = '^census policy: all passed$'
     constant_copies = '^0 failures$'
+    d3d12_bindings = '^d3d12 bindings: all passed$'
     engine_fingerprint = '^PASSED: 0 failure\(s\)$'
+    game_inputs = '^game inputs: all checks passed$'
     live_policy = '^live policy: all passed$'
     mip_bias_policy = '^PASSED \(0 failed\)$'
     scene_graph = '^Generic scene graph: [1-9][0-9]* checks, 0 failed \(.+\)$'
