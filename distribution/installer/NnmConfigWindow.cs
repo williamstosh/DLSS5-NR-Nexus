@@ -69,9 +69,11 @@ namespace NexusSetup
             NnmConfigDocument doc;
             try{doc=await Task.Run(()=>config.Open(exe,ver,native,source,carrier,IsRunning(exe,carrier)));}
             catch(Exception ex){Error("Settings and presets",ex.Message);return;}
+            Func<string,string> configText=key=>NnmConfigService.Translate(doc,lang.Code,key)??T(key);
             var dlg=Dialog(T("Settings and presets")+" · "+selected.Name,800,680);var root=new Grid{Margin=new Thickness(18)};
             root.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});root.RowDefinitions.Add(new RowDefinition());root.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});dlg.Content=root;
-            var top=Stack();var status=Label(doc.Version+" · "+(doc.IsDraft?"Pending":doc.Reason??T("Ready"))+" "+(doc.PipelineStatus??""),13,Muted);
+            string pipelineStatus=String.IsNullOrEmpty(doc.PipelineStatus)?"":Char.ToUpperInvariant(doc.PipelineStatus[0])+doc.PipelineStatus.Substring(1);
+            var top=Stack();var status=Label(doc.Version+" · "+(doc.IsDraft?T("Pending"):doc.Reason??T("Ready"))+" "+T(pipelineStatus),13,Muted);
             top.Children.Add(status);if(doc.RecoveryRequired){top.Children.Add(Btn("Recover","RecoverGameConfig",async()=>{var result=await Task.Run(()=>config.RecoverConfiguration(doc));status.Text=result.Status+" · "+result.Reason;if(result.Status=="Saved"||result.Status=="Ready")dlg.Close();},true));}if(doc.Running)top.Children.Add(Label(T("Game settings are saved for the next launch."),14,Muted));
             Func<NnmConfigPreset,string> srHint=p=>{
                 if(String.IsNullOrEmpty(p.RecommendedMode))return "";
@@ -184,7 +186,7 @@ namespace NexusSetup
             Func<NnmConfigField,bool> separateSizeField=f=>f.Key=="NRDLSSSRQuality"||f.Key=="NRDLSSSRGlobalRatio"||
                 f.Key=="NRDLSSSRUnifiedRatio"||f.Key.StartsWith("NRDLSSSRRatio",StringComparison.Ordinal);
             foreach(var group in doc.Fields.Where(f=>f.Scope!="internal"&&(!doc.SingleProfiles||!separateSizeField(f))).GroupBy(f=>f.Group??T("Advanced"))){
-                var header=T(group.Key);
+                var header=configText(group.Key);
                 if(doc.SingleProfiles&&group.Key=="Depth and motion")header+=" · "+T("Advanced");
                 var children=Stack();var expander=new Expander{Header=header,Content=children,Foreground=Text,Margin=new Thickness(0,5,0,5)};
                 bool built=false;expander.Expanded+=(s,e)=>{
@@ -199,7 +201,7 @@ namespace NexusSetup
                         }
                         var field=f;var row=new Grid{Margin=new Thickness(5,3,5,3)};
                         row.ColumnDefinitions.Add(new ColumnDefinition());row.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(230)});
-                        var caption=T(f.Label??f.Key);
+                        var caption=configText(f.Label??f.Key);
                         if(doc.SingleProfiles){
                             if(f.Stage>0)caption=T("Pass %u").Replace("%u",f.Stage.ToString())+" · "+caption;
                             if(f.Key=="NRDLSSMFGModel")caption+=" (Streamline)";
@@ -224,7 +226,7 @@ namespace NexusSetup
                             check.Checked+=(o,a)=>{if(!initializing)update(field,NnmConfigService.FgSwitch(doc,field)&&field.Value=="2"?"2":"1");};check.Unchecked+=(o,a)=>{if(!initializing)update(field,"0");};
                             editors[f.Key]=str=>{initializing=true;check.IsChecked=NnmConfigService.SwitchOn(doc,field,str);initializing=false;};Col(row,check,1);
                         }else if(f.Choices!=null&&f.Choices.Count>0){
-                            var items=f.Choices.Select(x=>new ConfigChoice(x.Key,T(x.Value))).ToList();
+                            var items=f.Choices.Select(x=>new ConfigChoice(x.Key,configText(x.Value))).ToList();
                             var combo=new ComboBox{ItemsSource=items,DisplayMemberPath="Value",SelectedValuePath="Key",IsEnabled=enabled,Margin=new Thickness(2),MinHeight=30};
                             StyleConfigCombo(combo);AutomationName(combo,f.Key);bool initializing=false;
                             editors[f.Key]=str=>{
