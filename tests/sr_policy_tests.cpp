@@ -495,7 +495,16 @@ int main() {
     sr::requested_mode = 0;
     Check(!sr::AllowPresentDlaa(), "following the game respects an active low global ratio");
     sr::global_ratio = 0;
-    Check(sr::AllowPresentDlaa(), "following the game with no active override permits native-size processing");
+    Check(sr::AllowPresentDlaa() && sr::AllowsTemporalInput(false),
+          "following the game accepts either a genuine reduced input or native size");
+    sr::global_ratio = 6667;
+    Check(!sr::AllowsTemporalInput(true) && sr::AllowsTemporalInput(false), "a global reduction requests a smaller scene");
+    sr::global_ratio = 0;
+    request(sr::GameMode::NATIVE_AA);
+    Check(sr::AllowsTemporalInput(true) && !sr::AllowsTemporalInput(false), "DLAA cannot consume a smaller scene");
+    sr::unified_ratio = false;
+    Check(!sr::AllowsTemporalInput(true) && sr::AllowsTemporalInput(false), "the selected AA profile still owns its ratio");
+    sr::unified_ratio = true;
     sr::enabled = false;
     request(sr::GameMode::QUALITY);
     const auto count = sr::SizeQuerySnapshot(NATIVE).size_queries;

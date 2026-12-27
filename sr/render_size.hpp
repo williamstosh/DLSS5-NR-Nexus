@@ -116,9 +116,10 @@ inline constexpr LegacyDlaaSelection MigrateLegacyDlaa(bool sr_active, bool unif
   return {.mode = use_native ? static_cast<uint32_t>(GameMode::NATIVE_AA) + 1u : 0u, .unified = keep_global};
 }
 
-// A final image has no game quality query. With no requested mode only an
-// active global ratio applies, regardless of which profile the UI last edited.
-inline bool AllowPresentDlaa() noexcept {
+// Neither a temporal pass nor a final image has an SDK quality query.
+// Only the game can resize an existing view. Never substitute same-size
+// antialiasing for requested upscaling, or upscaling for native AA.
+inline bool AllowsTemporalInput(bool native_size) noexcept {
   const std::shared_lock lock(ratio_batch_mutex);
   const auto index = requested_mode.load();
   if (index > GAME_MODE_COUNT) return false;
@@ -126,8 +127,13 @@ inline bool AllowPresentDlaa() noexcept {
   const bool unified = unified_ratio.load();
   if (!unified && requested == GameMode::UNKNOWN) return true;
   const auto points = (unified ? global_ratio.load() : game_ratios[static_cast<size_t>(requested)].load());
-  if (points) return points == 10000;
-  return requested == GameMode::UNKNOWN || requested == GameMode::NATIVE_AA;
+  if (!ValidRenderRatio(points)) return false;
+  if (points) return native_size == (points == 10000);
+  return requested == GameMode::UNKNOWN || native_size == (requested == GameMode::NATIVE_AA);
+}
+
+inline bool AllowPresentDlaa() noexcept {
+  return AllowsTemporalInput(true);
 }
 
 struct RenderExtent {

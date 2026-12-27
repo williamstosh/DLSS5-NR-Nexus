@@ -533,8 +533,11 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto decode_start = output_framerate::NowNs();
 #endif
+  const auto accept_size = [](const ue4::Fields& view) noexcept {
+    return AllowsTemporalInput(view.width == view.frame.width && view.height == view.frame.height);
+  };
   const bool decoded = stream->decoder.Decode(context, pass, resources, &fields, translate, translate,
-                                               needs_motion ? &stream->fields : nullptr);
+                                               needs_motion ? &stream->fields : nullptr, accept_size);
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto decode_us = (output_framerate::NowNs() - decode_start) / 1000;
   uint64_t evaluate_us = 0, write_us = 0;
@@ -639,7 +642,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
           std::shared_lock lock(window.mutex);
           stale = window.generation != generation || window.upstream_ns != 0;
         }
-        stale = stale || !current_output();
+        stale = stale || !current_output() || !accept_size(fields);
 #if defined(NR_NEXUS_DEV_CONTROL)
         const auto write_start = output_framerate::NowNs();
 #endif
@@ -702,7 +705,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
       }
     }
     if (window.generation == generation && window.Current()) {
-      window.temporal_activity |= result.has_value();
+      window.temporal_activity |= result.has_value() || stream->fields.color_size_rejected;
       window.stream = stream.release();
     }
   }

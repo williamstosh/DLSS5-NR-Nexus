@@ -38863,7 +38863,7 @@ inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_
       return !upstream || scene.consumers[static_cast<size_t>(reader)].sequence == stream->application_sequence;
     };
     if (scene.LatestGameTaa() && scene.Recent(Consumer::GAME_TAA, now) && visible(Consumer::GAME_TAA)) {
-      return {"Using game TAA"};
+      return {"Using game TAA", scene.rejected_input.Valid() ? "Actual size differs" : nullptr, scene.rejected_input};
     }
     if (recent_sr && scene.sr_size.Valid() && visible(Consumer::SR)) {
       return {scene.sr_size.NativeSize() ? "In-game DLAA" : "In-game DLSS SR", nullptr, scene.sr_size, true};

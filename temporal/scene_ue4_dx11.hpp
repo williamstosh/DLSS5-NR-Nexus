@@ -74,6 +74,7 @@ struct Fields {
   // Generic sources can provide a complete game velocity field without
   // camera reconstruction and may have no independently verified phase.
   bool discovered_motion = false, jitter_known = true;
+  bool color_size_rejected = false;
 };
 
 inline bool Matches(const Pass& pass) noexcept {
@@ -370,7 +371,8 @@ class Decoder {
   }
 
   bool Decode(ID3D11DeviceContext* context, const Pass& pass, const Resources& resources,
-              Fields* fields, bool copy_color = false, bool gpu_color = false, const Fields* previous = nullptr) noexcept {
+              Fields* fields, bool copy_color = false, bool gpu_color = false, const Fields* previous = nullptr,
+              bool (*accept_size)(const Fields&) noexcept = nullptr) noexcept {
     pending_ = {};
     phase_.Expire();
     if (!fields) return false;
@@ -380,7 +382,8 @@ class Decoder {
     if (!ReadView(pass, resources, &result)
         || original.Capture(context, pass, resources) != WriteFailure::NONE) return false;
     const bool gpu_view = !result.camera_known;
-    copy_color = copy_color && (!gpu_view || gpu_color);
+    result.color_size_rejected = copy_color && accept_size && !accept_size(result);
+    copy_color = copy_color && !result.color_size_rejected && (!gpu_view || gpu_color);
     result.scene_linear = copy_color && gpu_view;
     ComPtr<ID3D11Device> device;
     context->GetDevice(&device);

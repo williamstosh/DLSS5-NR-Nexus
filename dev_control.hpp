@@ -1007,6 +1007,12 @@ inline Json SceneCapture(const Json& request) {
             {"recent", slot.Recent(static_cast<scene_feed::Consumer>(i), now)},
             {"motion", scene_feed::Name(receipt.motion)}, {"depth", scene_feed::Name(receipt.depth)}};
       }
+      if (slot.rejected_input.Valid() && slot.LatestGameTaa() && slot.Recent(scene_feed::Consumer::GAME_TAA, now)) {
+        auto& original = consumers["game_taa"];
+        original["reason"] = "render_size_mismatch";
+        original["render"] = {slot.rejected_input.render_width, slot.rejected_input.render_height};
+        original["output"] = {slot.rejected_input.output_width, slot.rejected_input.output_height};
+      }
       if (slot.sr_size.Valid() && slot.Recent(scene_feed::Consumer::SR, now)
           && !(slot.LatestGameTaa() && slot.Recent(scene_feed::Consumer::GAME_TAA, now))) {
         auto& sr_read = consumers["sr"];

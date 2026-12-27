@@ -840,6 +840,24 @@ void main(uint3 tid : SV_DispatchThreadID) {
     receipt(pass.frame.sequence, true);
     Check(!scene::Poll(immediate.Get(), pass.frame.epoch) && read() && !delivered,
           "one GPU confirmation without double-counting as a direct commit");
+    const auto target = stencil ? sr::GameMode::NATIVE_AA : sr::GameMode::QUALITY;
+    sr::requested_mode = static_cast<uint32_t>(target) + 1;
+    step(unreal);
+    observe(false);
+    const auto mismatch = read();
+    Check(mismatch && mismatch->color_size_rejected && !mismatch->color && mismatch->depth
+              && !delivered && calls == start + 4 && !scene::Poll(immediate.Get(), pass.frame.epoch)
+              && scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, {}),
+          "a different input size keeps the game pass, skips private SR and retains compatible depth");
+    sr::requested_mode = 0;
+    step(unreal);
+    observe(false);
+    Check(read() && !delivered && calls == start + 4 && !scene::Poll(immediate.Get(), pass.frame.epoch),
+          "the first GPU-only exposure after a skipped gate must seed the next frame without running SR");
+    step(unreal);
+    observe(true, red());
+    Check(reset && calls == start + 5, "following game size resumes takeover with fresh history");
+    receipt(pass.frame.sequence, true);
     scene::Reset();
   }
   CheckAuditedMotion(immediate.Get());

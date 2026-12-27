@@ -236,6 +236,7 @@ struct Snapshot {
   std::array<Receipt, 5> consumers{};
   std::array<uint64_t, 5> active_since{};
   SrSize sr_size;
+  SrSize rejected_input;
   std::array<ObservedBase, temporal_backend::RING_SIZE> bases{};
 
   // An output can keep advancing for other readers. Preserve historical
@@ -365,6 +366,8 @@ inline void Record(const OutputIdentity& output, uint64_t epoch, uint64_t sequen
         size = {base.width, base.height, base.width, base.height};
       }
       slot.sr_size = size;
+    } else if (consumer == Consumer::GAME_TAA) {
+      slot.rejected_input = size;
     }
     receipt = {.sequence = sequence, .count = receipt.count + (receipt.sequence != sequence),
                .motion = motion, .depth = depth};

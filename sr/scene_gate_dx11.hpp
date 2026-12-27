@@ -97,7 +97,9 @@ class Gate {
       context->CSSetConstantBuffers(2, 1, buffer.GetAddressOf());
     }
     prepared_ = true;
-    return arguments_.Get();
+    // The first GPU-only exposure after a gap can seed the next gate but
+    // cannot select DLSS this frame. Leave the original dispatch intact.
+    return (prior || control.cpu_exposure > 0.f) ? arguments_.Get() : nullptr;
   }
 
  private:

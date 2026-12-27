@@ -202,6 +202,12 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
     sample.consumers[taa_index] = {9, 1};
     check(!current().in_game_write && std::string_view(current().path) == "Using game TAA",
           "a newer game fallback supersedes SDK success");
+    sample.rejected_input = {1280, 720, 1920, 1080};
+    const auto mismatch = current();
+    check(mismatch.detail && std::string_view(mismatch.detail) == "Actual size differs"
+              && !mismatch.in_game_write && mismatch.size.render_width == 1280 && mismatch.size.output_height == 1080,
+          "a size mismatch reports the actual game pass without claiming SR delivery");
+    sample.rejected_input = {};
     feed::SetEnabled(false);
     check(std::string_view(current().path) != "Using game TAA", "disabling discovery retires takeover diagnostics");
     feed::SetEnabled(true);

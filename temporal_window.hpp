@@ -1446,6 +1446,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       const bool eligible = application && application->content == temporal_guides::Content::APPLICATION;
       bool committed = false;
       bool game_taa = false;
+      scene_feed::SrSize rejected_input;
       bool continuous = false;
       if (api == reshade::api::device_api::d3d11) {
         bool capture = false;
@@ -1539,6 +1540,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               if (fields && scene_feed::Enabled() && discovery_generation == scene_feed::Generation()
                   && SceneFieldsMatchDx11(*fields, output.generation, stream.application_sequence,
                                           application->region.width, application->region.height)) {
+                if (temporal_pass && fields->color_size_rejected && !committed && !upstream && !competing) {
+                  game_taa = true;
+                  rejected_input = {fields->width, fields->height, application->region.width, application->region.height};
+                }
                 stream.nr_scene_view = continuous && !committed && !game_taa && !upstream && !competing
                     && demand.nr && !demand.fg && !foreign && !external_native && !stream.temporal_source_pending;
                 if (!continuous) fields->motion.Reset();
@@ -1591,7 +1596,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                                application->region.width, application->region.height});
       } else if (game_taa) {
         scene_feed::Record(output, output.generation, stream.application_sequence, scene_feed::Consumer::GAME_TAA,
-                           scene_feed::Source::NONE, scene_feed::Source::NONE);
+                           scene_feed::Source::NONE, scene_feed::Source::NONE, rejected_input);
       }
     };
     if (!source_size) {
