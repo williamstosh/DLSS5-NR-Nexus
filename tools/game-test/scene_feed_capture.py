@@ -42,6 +42,13 @@ def validate_plan(mode, samples, options):
             if keys != {'frames'}:
                 raise ValueError('Replay requires frames and takes no other recorder options')
             integer(options['frames'], 'frames', 24, 48)
+        elif keys == {'profile_slots', 'confirm_restore'} and 'enable_nr_after_entry' not in options:
+            actions = options['profile_slots']
+            if (not isinstance(actions, list) or not actions
+                    or any(not isinstance(a, str) or not re.fullmatch(r'status|switch:[1-6]|restore:[1-3]', a)
+                           for a in actions)
+                    or options['confirm_restore'] is not any(a.startswith('restore:') for a in actions)):
+                raise ValueError('Use status, switch:1..6 or restore:1..3 with explicit --confirm-restore')
         elif keys == {'toggle'}:
             if options['toggle'] not in tuple(TOGGLE_KEYS):
                 raise ValueError('Expected a feed, sr or motion toggle')
@@ -62,6 +69,9 @@ def prepare(argv):
     read_action = parser.add_mutually_exclusive_group()
     read_action.add_argument('--measure', action='store_true', help='Measure protected read stages with one bounded ETL')
     read_action.add_argument('--sr-status', action='store_true', help='Read SR instance counters and driver reports without an ETL')
+    read_action.add_argument('--profile-slots', nargs='+', metavar='ACTION',
+                             help='Observe status, switch:1..6 or restore:1..3 before each group of read samples')
+    parser.add_argument('--confirm-restore', action='store_true', help='Confirm isolated official Slot restores')
     read_action.add_argument('--toggle', choices=tuple(TOGGLE_KEYS),
                              help='Change and restore Scene Feed (taa alias), unified SR, or DEV motion source')
     parser.add_argument('--frames', type=int)
@@ -77,6 +87,10 @@ def prepare(argv):
             parser.error('SR status and measurement require --mode read')
         options['measure' if args.measure else 'sr_status'] = True
         options['sampler_sha256'] = runner.sha(Path(__file__).with_name('scene_feed_performance.py'))
+    if args.profile_slots or args.confirm_restore:
+        if not args.profile_slots or args.mode != 'read' or args.enable_nr_after_entry:
+            parser.error('Profile actions require --mode read --profile-slots without --enable-nr-after-entry')
+        options.update(profile_slots=args.profile_slots, confirm_restore=args.confirm_restore)
     if args.toggle:
         if args.mode != 'read':
             parser.error('--toggle requires --mode read')
@@ -283,6 +297,90 @@ def toggle_read(sample, choice, client, check, stop, turn):
                 raise
 
 
+def verify_profile_scope(out, owner, target):
+    # The wrapper owns this fresh directory until the game exits. A marker in
+    # the user's install or an isolated output from a different run is insufficient.
+    from guard import _plain_path
+    proof = target.get('profile_slot_scope')
+    runtime = out.parent.parent / 'reshade-runtime'
+    if (not isinstance(proof, dict) or Path(target.get('ordinary_runtime_directory', '')) != runtime
+            or runtime.drive.upper() != CAPTURE_DRIVE or not runtime.is_relative_to(ROOT / 'tmp')
+            or proof.get('plan_sha256') != runner.sha(out.parent / 'scene-feed-plan.json')
+            or read(out / 'source-manifest.json')['target_sha256'] != runner.sha(out / 'target.json')
+            or read(out / 'target.json') != target):
+        raise RuntimeError('Profile Slot capture requires a sealed, isolated runner target')
+    runner.output_lifecycle.require_open_game_capture(out)
+    process = read(out / 'automatic-capture-process.json')
+    loaded = read(out / 'loaded-module.json')
+    addon = Path(owner['path']).parent / 'renodx-dlss5.addon64'
+    # The runner records the direct child it owns. In a Windows venv this is
+    # the redirector, which launches this script in the interpreter below it.
+    parent = read(out / 'artifact-lifecycle.json').get('ownerPid')
+    child = os.getpid() if parent == os.getppid() else os.getppid()
+    if (not runner.acceptance_owner_is_parent(parent) or process.get('pid') != child
+            or Path(process.get('script', '')) != Path(__file__).resolve()
+            or process.get('sha256') != target['capture_script_sha256']
+            or loaded.get('pid') != owner['pid'] or Path(loaded.get('path', '')) != addon
+            or not re.fullmatch(r'[a-f0-9]{64}', target.get('addon_sha256') or '')
+            or loaded.get('sha256') != target['addon_sha256']):
+        raise RuntimeError('Profile Slot runner or loaded add-on identity changed')
+    scope = _plain_path(runtime / 'nr-nexus-dev-isolated-output')
+    info = scope.stat()
+    if (not scope.is_dir() or type(proof.get('volume')) is not int or type(proof.get('file_id')) is not int
+            or not info.st_ino or (proof['volume'], proof['file_id']) != (info.st_dev, info.st_ino)):
+        raise RuntimeError('Profile Slot isolation directory changed')
+
+
+def read_profile(client, check, stop):
+    while True:
+        check()
+        reply = client.profile_slot(deadline=min(stop, time.monotonic() + client.timeout))
+        state = reply.get('profile', {})
+        if not reply['ok'] or reply.get('status') != 'observed' or state.get('save_failed') is not False:
+            raise RuntimeError('Profile Slot status unavailable or save failed')
+        if state.get('pending') is True or state.get('applying') is True or state.get('dirty') is True:
+            time.sleep(.05)
+            continue
+        if (state.get('loaded') is not True or state.get('isolated') is not True
+                or any(state.get(key) is not False for key in ('pending', 'applying', 'dirty'))
+                or any(type(state.get(key)) is not int or state[key] < 0 for key in ('serial', 'revision'))
+                or state.get('saved') is not (state['revision'] > 0)
+                or ('active' not in state or state['active'] is not None and
+                    (type(state['active']) is not int or not 1 <= state['active'] <= 6))
+                or any(not isinstance(state.get(k), list) or len(state[k]) != n
+                       or any(type(value) is not bool for value in state[k]) for k, n in (('populated', 6), ('modified', 3)))):
+            raise RuntimeError('Profile Slot storage is not isolated or returned incomplete evidence')
+        return state
+
+
+def profile_step(step, client, check, stop, confirm):
+    before = step['before'] = read_profile(client, check, stop)
+    action, _, value = step['action'].partition(':')
+    if action == 'status':
+        step['after'] = before
+        return
+    slot = int(value)
+    if before.get('writable') is not True or not before['populated'][slot - 1]:
+        raise RuntimeError('Cannot apply a read-only or empty Profile Slot')
+    check()
+    reply = step['receipt'] = client.profile_slot(action, slot, confirm=action == 'restore' and confirm,
+                                                  deadline=min(stop, time.monotonic() + client.timeout))
+    if not reply['ok'] or reply.get('profile', {}).get('isolated') is not True:
+        raise RuntimeError(f"Profile Slot request rejected: {reply.get('reason')}")
+    after = step['after'] = read_profile(client, check, stop)
+    if action == 'restore' and not before['modified'][slot - 1]:
+        if (reply.get('status') != 'unchanged' or reply.get('reason') != 'official_defaults'
+                or any(after[k] != before[k] for k in ('serial', 'revision', 'active', 'modified'))):
+            raise RuntimeError('Expected unchanged official defaults')
+        return
+    if (reply.get('status') != 'accepted' or after['saved'] is not True
+            or any(type(reply.get(k + '_before')) is not int or reply[k + '_before'] != before[k]
+                   or after[k] <= before[k] for k in ('serial', 'revision'))
+            or after['active'] != (slot if action == 'switch' else before['active'])
+            or (action == 'restore' and after['modified'][slot - 1])):
+        raise RuntimeError('Profile Slot request has no matching saved revision')
+
+
 def capture(run):
     out, owner, _, remaining = context(run, __file__, static_budget=False)
     stop = time.monotonic() + remaining - 3
@@ -322,6 +420,11 @@ def capture(run):
         desktop.require_foreground(owner, 'Scene Feed capture')
 
     def journal(kind, **values):
+        request = values.get('request', {})
+        if request.get('op') == 'profile_slot' and request.get('action') != 'status':
+            # Client calls this before each send, including the second restore confirmation.
+            check()
+            verify_profile_scope(out, owner, target)
         if 'response' in values:
             reply = values['response']
             values = {k: reply[k] for k in ('id', 'ok', 'status', 'reason', 'code') if k in reply}
@@ -401,6 +504,11 @@ def capture(run):
             meta['pre_enable_state'] = meta.pop('initial_state')
             meta['initial_state'] = set_nr(True)
         samples = plan['samples']
+        actions = options.get('profile_slots')
+        if actions:
+            verify_profile_scope(out, owner, target)
+            meta['profile_steps'] = []
+            samples = samples * len(actions)
         if options.get('measure'):
             from scene_feed_performance import measure
             measure(out, owner, target, meta, client, check, stop)
@@ -409,6 +517,15 @@ def capture(run):
             sample = dict(name=f'{index:02}-{motion}', inputs=[], complete=False)
             meta['samples'].append(sample)
             check()
+            if actions:
+                group, offset = divmod(index - 1, len(plan['samples']))
+                sample['profile_step'] = group + 1
+                if not offset:
+                    step = dict(action=actions[group], begin_qpc=clock())
+                    meta['profile_steps'].append(step)
+                    profile_step(step, client, check, stop, options['confirm_restore'])
+                    step['end_qpc'] = clock()
+                sample['begin_qpc'] = clock()
             time.sleep(.45)
             if mode != 'replay' and 'toggle' not in options:
                 observe('before')
@@ -436,6 +553,15 @@ def capture(run):
                 if mode == 'dx11':
                     observe('after')
             check()
+            if actions:
+                live = client.status(deadline=min(stop, time.monotonic() + client.timeout))
+                if not live['ok'] or live['state'].get('available') is False:
+                    raise RuntimeError('Profile Slot configuration unavailable during observation')
+                sample['configuration'] = {k: live['state'].get(k) for k in ('settings', 'plan', 'configuration_generation')}
+                latest = sample['profile'] = read_profile(client, check, stop)
+                if any(latest[k] != step['after'][k] for k in ('active', 'serial', 'revision', 'modified')):
+                    raise RuntimeError('Profile Slot changed during scene observation')
+                sample['end_qpc'] = clock()
             sample['complete'] = True
             runner.dump(receipt, meta)
         check()

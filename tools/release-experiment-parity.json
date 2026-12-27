@@ -3161,6 +3161,12 @@
     "xefg_present_probe": "Test-only XeFG output/controller probe and calibration."
   },
   "sharedOperationAdapters": {
+    "profile_slot": {
+      "file": "dev_control.hpp",
+      "start": "if (*operation == \"profile_slot\") {",
+      "end": "if (frayxel_roi_operation)",
+      "anchors": ["if (!IsolatedProfileStorage()) {", "profile::Action::RESTORE", "profile::Action::SWITCH", "profile::Request(profile_action, index, frame_runtime);"]
+    },
     "online_update": {
       "file": "dev_control.hpp",
       "start": "if (*operation == \"online_update\")",

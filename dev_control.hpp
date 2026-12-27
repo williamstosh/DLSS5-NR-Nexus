@@ -1125,7 +1125,39 @@ inline Json SceneCapture(const Json& request) {
       {"scene_feed", std::move(result)}};
 }
 
-inline Json Execute(const Json& request) {
+inline bool IsolatedProfileStorage() {
+  namespace scope = dev_artifact_scope;
+  const auto& path = profile_ui::storage_path;
+  return scope::requested && scope::redirected_profiles && !scope::directory.empty()
+      && profile_ui::loaded && path.filename() == L"slots.json"
+      && path.parent_path().parent_path() == scope::directory / L"Profiles";
+}
+
+// Only expose fixed positions and transaction state. Names and storage diagnostics may contain private data.
+inline Json ProfileStatus() {
+  namespace profile = profile_ui;
+  const bool pending = profile::Busy() || profile::pending_action != profile::Action::NONE
+      || profile::first_install.pending || profile::Resetting() || FgConfigurationPending();
+  const bool failed = profile::save_failed || profile::reset.recovery_failed;
+  const bool saved = profile::loaded && profile::state.revision != 0 && !pending && !profile::dirty && !failed;
+  auto populated = Json::array();
+  auto modified = Json::array();
+  for (const auto& slot : profile::state.slots) {
+    populated.push_back(profile::loaded && slot.populated);
+    if (modified.size() < 3) modified.push_back(profile::loaded && profile::HasOverrides(slot));
+  }
+  const auto plan = RequestedStagePlan();
+  return {{"isolated", IsolatedProfileStorage()}, {"loaded", profile::loaded}, {"writable", profile::ResetWritable()},
+          {"active", profile::loaded && profile::active >= 0 ? Json(profile::active + 1) : Json(nullptr)},
+          {"populated", std::move(populated)}, {"modified", std::move(modified)},
+          {"pending", pending}, {"applying", profile::applying}, {"dirty", profile::dirty},
+          {"saved", saved}, {"save_failed", failed}, {"serial", profile::serial}, {"revision", profile::state.revision},
+          {"lite_requested", LiteAutomaticRequested()}, {"lite_effective", LiteAutomatic()},
+          {"lite_present_candidate", LitePresentCandidate()},
+          {"planned_stage", plan.valid && plan.pass_count ? Json(stage_plan::Name(plan.effective[0])) : Json(nullptr)}};
+}
+
+inline Json Execute(const Json& request, reshade::api::effect_runtime* frame_runtime = nullptr) {
   const auto id = request.find("id");
   if (!request.is_object() || id == request.end() || !id->is_string()
       || id->get_ref<const std::string&>().empty() || id->get_ref<const std::string&>().size() > 96
@@ -1488,7 +1520,11 @@ inline Json Execute(const Json& request) {
   const bool hdr_roi_operation = *operation == "hdr_roi_capture";
   const bool fg_observation_operation = *operation == "fg_execution_observation";
   const auto fg_observation_action = (fg_observation_operation ? request.value("action", Json(nullptr)) : Json(nullptr));
-  const bool compact_operation = marker_operation || sr_marker_operation || consumer_operation || benchmark_operation
+  if (*operation == "profile_slot" && request.size() == 3 && request.value("action", Json(nullptr)) == "status") {
+    return {{"id", *id}, {"ok", true}, {"status", "observed"}, {"state", ProcessIdentityState()}, {"profile", ProfileStatus()}};
+  }
+  const bool compact_operation = *operation == "profile_slot" || marker_operation || sr_marker_operation
+      || consumer_operation || benchmark_operation
       || handoff_capture_operation || hdr_roi_operation || fg_observation_operation || frayxel_roi_operation
 #if defined(NR_NEXUS_TEST_XEFG_PRESENT_PROBE)
       || xefg_operation
@@ -1599,6 +1635,7 @@ inline Json Execute(const Json& request) {
     }
     if (compact_operation) {
       response["state"] = ProcessIdentityState();
+      if (*operation == "profile_slot") response["profile"] = ProfileStatus();
     } else {
       response["state"] = Snapshot();
       if (response["state"].value("available", false)) {
@@ -1652,6 +1689,67 @@ inline Json Execute(const Json& request) {
   const bool configuration_busy = shutting_down.load() || slider_pending != nullptr || stage_edit::pending || resolution_edit::pending
       || stage_edit_request.setting != nullptr || !resolution_edit_request.empty() || profile_ui::Busy()
       || profile_ui::pending_action != profile_ui::Action::NONE || preset_ui::manager_geometry.was_open;
+  if (*operation == "profile_slot") {
+    namespace profile = profile_ui;
+    response["reason"] = "invalid_profile_request";
+    const auto slot = request.find("slot");
+    const auto action = request.value("action", Json(nullptr));
+    const bool restore = action == "restore";
+    const bool confirm = request.contains("confirm");
+    if ((!restore && action != "switch") || (confirm && !restore) || request.size() != (confirm ? 5 : 4)
+        || slot == request.end() || !slot->is_number_unsigned() || *slot < 1u || *slot > (restore ? 3u : 6u)) return finish();
+    if (!IsolatedProfileStorage()) {
+      response["reason"] = "profile_not_isolated";
+      return finish();
+    }
+    const int index = slot->get<int>() - 1;
+    const bool manager_busy = [] {
+      std::shared_lock lock(preset_ui::worker.mutex);
+      return preset_ui::worker.busy || preset_ui::worker.ready;
+    }();
+    if (configuration_busy || manager_busy || hud_overlay_open.load() || hotkey_capture_target.load() != 0
+        || FgConfigurationPending() || profile::dirty || profile::first_install.pending || profile::Resetting()
+        || profile::slot_task != profile::SlotTask::NONE || (profile::interaction_busy && profile::interaction_busy())) {
+      response["reason"] = "configuration_busy";
+      return finish();
+    }
+    if (!frame_runtime || !profile::ResetWritable() || profile::save_failed || profile::reset.recovery_failed) {
+      response["reason"] = "profile_unavailable";
+      return finish();
+    }
+    const auto& target = profile::state.slots[index];
+    if (!target.populated || (index >= 3 && target.snapshot.empty())) {
+      response["reason"] = "empty_slot";
+      return finish();
+    }
+    if (restore) {
+      if (!profile::HasOverrides(target)) {
+        response.update({{"ok", true}, {"status", "unchanged"}, {"reason", "official_defaults"}});
+        return finish();
+      }
+      // Mirror the player's destructive confirmation, bound to this Slot and its saved revision.
+      const Json changes{{"restore_official_slot", *slot}, {"serial", profile::serial}, {"revision", profile::state.revision}};
+      const auto identity = Identity();
+      if (!confirm) {
+        response.update({{"status", "confirmation_required"}, {"reason", "confirmation_required"},
+                         {"identity", identity}, {"changes", changes}});
+        return finish();
+      }
+      if (request["confirm"] != Json{{"identity", identity}, {"changes", changes}}) {
+        response["reason"] = "proposal_changed";
+        return finish();
+      }
+    }
+    const auto serial = profile::serial;
+    response["serial_before"] = serial;
+    response["revision_before"] = profile::state.revision;
+    const auto profile_action = restore ? profile::Action::RESTORE : profile::Action::SWITCH;
+    profile::Request(profile_action, index, frame_runtime);
+    const bool accepted = profile::applying || profile::pending_action == profile_action || profile::serial != serial;
+    response.update({{"ok", accepted}, {"status", accepted ? "accepted" : "rejected"},
+                     {"reason", accepted ? "profile_requested" : "profile_rejected"}});
+    return finish();
+  }
   if (frayxel_roi_operation) {
     response["reason"] = "invalid_frayxel_roi_request";
     const auto capture = request.find("capture_id"), x = request.find("x"), y = request.find("y");

@@ -471,6 +471,16 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 
 离线执行 `& $pythonPath -B tools/game-test/test_scene_feed_capture.py`。采集合同已做 CPU／MOCK 验证。进档、实际录制、模型使用和画质分别核对本次运行证据。
 
+#### 隔离六槽与场景切片
+
+仅在受保护的 Stray 或《女鬼桥》DEV 试验中使用。部署端在本轮独立 D 盘测试目录创建 `reshade-runtime/nr-nexus-dev-isolated-output`，使其与重定向的 ReShade.ini 同级，并在该副本的 `[NR.Nexus.Development]` 设置 `IsolateProfiles=1`。启动前封签计划原始字节的 SHA-256，核对实际执行的 DEV 版本、隔离目录归属和无链接；保护持续至游戏和采集进程退出。将 `ordinary_runtime_directory` 和 `profile_slot_scope` 交给 runner，后者包含 `plan_sha256`、`volume` 和 `file_id`，分别对应计划文件摘要及隔离目录的 `st_dev`、`st_ino`。缺少本轮 runner、配置或目录证据时停止。普通部署和游戏同级的旧隔离目录均不能授权本项写入。
+
+```powershell
+$out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode read --profile-slots status switch:1 switch:2 switch:3 restore:1 --confirm-restore --samples static turn --output-root tmp/scene-feed/profiles
+```
+
+每个动作执行一次，保存完成后依次采集所选 `--samples`。`switch:1` 到 `switch:6` 可使用已填充槽，`restore:1` 到 `restore:3` 还需明确 `--confirm-restore`。未修改的官方槽只记 `unchanged`。不能与设置切换、进档启用 NR、性能或 SR 专项采集混用。`scene-feed.json` 的 `profile_steps` 记录每步的起止 QPC、原始状态、变更回执和保存读回；每个样本的 `profile_step` 从 1 起算，关联 `profile`、`configuration` 及 `before`、`after` 实际观测。版本不符、失焦、取消或超时不继续操作。保留隔离末态供重启核对，测试结束后的文件恢复由部署端负责，不向玩家目录复制。
+
 #### 同一游戏实例的超分回执
 
 `--mode read --sr-status` 只读 Scene Feed 与当前 SR 状态，可用于上述两款游戏及《巫师 3》Steam 版的脚本进档。测试《巫师 3》时将 `prepare` 返回的目录直接作为受保护的 `run-fg-acceptance.ps1 -RestoreInstallation -Scenario smoke` 的 `-OutputRoot`，并传入同一采集脚本、候选和存档。该入口不启用标记绘制或 ETW。
@@ -551,6 +561,8 @@ Smoke 必须每轮传 -Save 和当前存档文件名；游戏通过 ListSavedGam
 《巫师 3》脚本 smoke 在进档稳定后、采集前查询一次游戏当前的超分和补帧状态。仅当游戏公开脚本包含所需查询函数且未预装同名桥时，runner 才把只读 [查询脚本](mods/NRNXTestUpscaler.ws) 加入本次临时桥，随桥一起校验和移除。`target.json` 中 `witcher_upscaler_probe` 表示是否启用查询。
 `game-upscaler.json` 的 `enabled` 记录游戏报告的 DLSS、FSR、XeSS、TAA、RR、各自的补帧和 PT／RT 开关，`fsr_version` 保留游戏报告的版本或空串，`graphics_aa_mode` 为 Graphics 菜单返回值。用 `request_id` 关联 `events.jsonl` 中的桥接回执。游戏所选的入口和 Nexus 接管后实际执行的超分分别核对。
 在同一存档稳定画面前后各读取一次 `Client.sr_output_marker()` 与 `Client.scene_feed("read")`。`scene_feed.dx12.sr` 在运行时忙时为空。`ngx.successes` 仅累计有创建编号且成功评估的原生 DX12 超分；光线重建 `rr_successes`、Streamline 的 `sl.sr_ok`、看到内层调用的 `inner_seen` 和仅公共入口的 `public_veto_attempts` 分开统计。纯 RR 时对比 `sl.rr_ok`、`sl.rr_inner_seen` 与 `ngx.rr_successes`，用 `rr.generation` 对应 `windows[].rr_generation`。仅 `rr.size_valid` 时对照真实评估子区 `render` 与创建时声明的 `declared_output`。`route` 对照直接后缓冲 `backbuffer`、局部成对标签 `local_pair`、已知中间资源映射 `source_map` 和只能确定设备 `device_only`。`windows` 最多列四个应用输出，按 `generation` 和 `sequence` 区分。仅 `fresh`、`current`、`exact` 与 `native_token` 同时有效时将此条观察与原生执行对应。`path` 和 `detail` 使用菜单的当前路径规则，实际送显及生成帧另验。
+
+`last_call` 标明最近一次原生调用，缺少当前窗口归属时不提供 `control_token`。用 `links.sdk` 对照 SDK Present 归还的物理后缓冲、视口代次和 marker，用 `links.tags` 对照成功提交的 Streamline 标签。`links.fg.ngx_bb` 仅统计原 NGX FG 成功且原后缓冲未被替换的调用，`links.preserved` 与 `links.late` 分别统计保留及延后确认的归属。计数用于定位证据中断位置，单独的 marker 或非零计数不足以推断窗口、比例或实际模型。
 若游戏的 `engine/game.ws` 提供无参布尔查询 `GetDLSSGEnabledDynamic()`，本轮临时脚本会一并查询，`target.json` 的 `witcher_dlss_fg_dynamic_probe` 记录是否加入查询。`enabled.dlss_fg_dynamic` 只表示游戏请求动态倍率的开关状态。字段缺失表示未知，驱动覆盖及实际送显倍率需另行核实。
 
 片头跳过只使用实际识别到的“跳过”提示及现有 Space 输入；没有提示时继续在原预算内等待，不安装或依赖强制跳过片头的 Mod。
@@ -580,7 +592,14 @@ Smoke 必须每轮传 -Save 和当前存档文件名；游戏通过 ListSavedGam
 & $pythonPath -B ./tools/dev_control.py --pid 42 --process-created 123 set NRHookPoint 1
 & $pythonPath -B ./tools/dev_control.py --pid 42 --process-created 123 set NRDLSSMFGMultiplier 4
 & $pythonPath -B ./tools/dev_control.py --pid 42 --process-created 123 reset-nr
+& $pythonPath -B ./tools/dev_control.py --pid 42 --process-created 123 profile-slot status
+& $pythonPath -B ./tools/dev_control.py --pid 42 --process-created 123 profile-slot switch 1
+& $pythonPath -B ./tools/dev_control.py --pid 42 --process-created 123 profile-slot restore 1 --confirm
 ```
+
+只有在 DEV 受保护重定向已生效且实际槽位存储位于该目录时，`profile.isolated` 才为 true，`switch` 和 `restore` 才获准执行。其他会话仅可查询。`profile-slot` 对应 `Client.profile_slot(action='status', slot=None, confirm=False)`。关闭 Home 和管理对话框后，`switch` 按玩家入口应用第 1–6 槽。前 3 槽依次为 Lite、Balanced、Max，空槽和配置忙时拒绝。`restore` 仅恢复第 1–3 槽的官方画质默认值，恢复非当前槽不会切换槽位。已有修改时先返回 `confirmation_required`，`--confirm` 会按新提案回传同一槽位、配置身份和版本。无修改时返回 `unchanged`。
+
+`accepted` 仅表示已受理。限时轮询 `profile-slot status` 的 `profile`，核实 `pending=false`、`saved=true`、`save_failed=false`，并确认 `serial` 和 `revision` 分别大于本次受理时的 `serial_before`、`revision_before`。切换后核对 `active` 与目标相同，恢复后核对 `modified[槽号 - 1]=false`。`populated` 按顺序列出六槽占用。`lite_requested` 和 `lite_effective` 分别记录 Lite 自动放置意图和有效配置，`lite_present_candidate`、`planned_stage` 表示 Present 候选和首个 Pass 的计划位置。模型实际执行另查阶段回执。超时仅查原请求和当前状态，不重发。
 
 `reset-nr`（Python：`Client.reset_nr()`，协议：`reset_nr`）调用现有“Reset NR feature and clear failure latch”按钮使用的 `RecreateFeatures()`，不修改画质设置。需要包含此命令的 DEV 候选；旧候选的 `invalid_operation` 是未执行，不能用同值赋值、切换其他设置或按钮代替。回执表示业务入口已执行，后续模型创建、新锚点、刷新／复用和 GPU 完成仍须分别观察。结果未知时只查询原请求回执，不重复发送 Reset。
 

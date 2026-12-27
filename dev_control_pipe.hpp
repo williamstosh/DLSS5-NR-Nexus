@@ -323,7 +323,9 @@ inline void Stop() {
 }
 
 // Call only at the selected Present boundary. Parsing, serialization, and pipe I/O stay on the worker.
-inline void Tick(HMODULE module, Execute execute, Execute scene_capture = nullptr) {
+template <typename... FrameArgs>
+inline void Tick(HMODULE module, Json (*execute)(const Json&, FrameArgs...), Execute scene_capture = nullptr,
+                 FrameArgs... frame_args) {
   if (module == nullptr || execute == nullptr) return;
   std::shared_ptr<internal::Request> request;
   {
@@ -383,7 +385,7 @@ inline void Tick(HMODULE module, Execute execute, Execute scene_capture = nullpt
   if (!request) return;
   Json response;
   try {
-    response = execute(request->payload);
+    response = execute(request->payload, frame_args...);
     if (!response.is_object()) {
       response = {{"ok", true}, {"result", std::move(response)}};
     }

@@ -373,6 +373,38 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(confirmed['confirm'], dict(identity=response(initial)['identity'], changes={'NRPasses': 2}))
         self.assertEqual(self.transport.deadlines[-2], self.transport.deadlines[-1])
 
+    def test_profile_slot_cli_and_confirmation(self):
+        def handle(request):
+            reply = response(request, profile=dict(active=4, pending=False, saved=True))
+            if request.get('action') == 'restore' and 'confirm' not in request:
+                reply.update(ok=False, status='confirmation_required',
+                             changes=dict(restore_official_slot=request['slot'], serial=12, revision=7))
+            return reply
+
+        client = self.client(handle)
+        self.assertTrue(client.profile_slot()['profile']['saved'])
+        for slot in range(1, 7):
+            client.profile_slot('switch', slot)
+        self.assertEqual([r.get('slot') for r in self.transport.requests], [None, 1, 2, 3, 4, 5, 6])
+        self.assertTrue(all(r['op'] == 'profile_slot' for r in self.transport.requests))
+        self.assertEqual(client.profile_slot('restore', 1)['status'], 'confirmation_required')
+        argv = ['dev_control.py', '--pid', '42', '--process-created', '123', 'profile-slot', 'restore', '3', '--confirm']
+        with (mock.patch.object(dev, 'Client', return_value=client),
+              mock.patch.object(sys, 'argv', argv), redirect_stdout(io.StringIO())):
+            self.assertEqual(dev.main(), 0)
+        proposal, confirmed = self.transport.requests[-2:]
+        self.assertEqual((proposal['action'], proposal['slot']), ('restore', 3))
+        self.assertNotEqual(proposal['id'], confirmed['id'])
+        self.assertEqual(confirmed['confirm'], {k: handle(proposal)[k] for k in ('identity', 'changes')})
+        self.assertEqual(*self.transport.deadlines[-2:])
+        count = len(self.transport.requests)
+        for action, slot, confirm in [('switch', 0, False), ('switch', 7, False), ('switch', True, False),
+                                      ('restore', 4, True), ('switch', 1, True), ('status', 1, False),
+                                      ('clear', 4, False), ('restore', 1, 1)]:
+            with self.subTest(action=action, slot=slot), self.assertRaises(ValueError):
+                client.profile_slot(action, slot, confirm=confirm)
+        self.assertEqual(len(self.transport.requests), count)
+
     def test_reset_nr_has_no_setting_or_confirmation_parameters(self):
         client = self.client()
         deadline = time.monotonic() + 1

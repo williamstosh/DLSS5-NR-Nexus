@@ -30,7 +30,8 @@ class SceneFeedTests(unittest.TestCase):
     def prepare(self, *args):
         return capture.prepare(['--output-root', str(self.base), *args])
 
-    def start(self, mode='dx11', samples=('static',), game='stray', enable_nr=False, measure=False, toggle=None, sr_status=False):
+    def start(self, mode='dx11', samples=('static',), game='stray', enable_nr=False, measure=False, toggle=None,
+              sr_status=False, profile_slots=None):
         extra = ['--shader', '0x3DE48FAE', '--frames', '2'] if mode == 'dx11' else []
         if measure:
             extra.append('--measure')
@@ -43,6 +44,11 @@ class SceneFeedTests(unittest.TestCase):
             self.requested = dict(NRSceneFeed=toggle not in ('taa', 'feed'), NRDLSSSRMode=0, NRMotionEstimator=0,
                                   NRIndependentFG=1, NRUnifiedDLSSSR=False, NRFrameGenerationInput=0,
                                   NRIndependentFGBackend=1, NRDLSSMFGModel=2)
+        if profile_slots:
+            self.owner['path'] = str(self.base / 'game.exe')
+            extra.extend(['--profile-slots', *profile_slots])
+            if any(a.startswith('restore:') for a in profile_slots):
+                extra.append('--confirm-restore')
         output = self.prepare('--mode', mode, '--samples', *samples, *extra)
         if game == 'witcher3':
             output = output / 'acceptance-20261227T093000Z' / 'game-runs'
@@ -57,6 +63,20 @@ class SceneFeedTests(unittest.TestCase):
             del target['steam_scene']
             target.update(scenario='smoke', save_sha256='a' * 64, witcher_upscaler_probe=True)
             self.save('game-upscaler.json', dict(pid=42, enabled=dict(dlss=True, dlss_fg=True, rr=False)))
+        if profile_slots:
+            self.scope = self.base / 'reshade-runtime' / 'nr-nexus-dev-isolated-output'
+            self.scope.mkdir(parents=True)
+            info = self.scope.stat()
+            proof = dict(volume=info.st_dev, file_id=info.st_ino, plan_sha256=capture.runner.sha(output / 'scene-feed-plan.json'))
+            target.update(profile_slot_scope=proof, ordinary_runtime_directory=str(self.scope.parent), addon_sha256='f' * 64)
+            self.save('loaded-module.json', dict(pid=42, path=str(self.base / 'renodx-dlss5.addon64'), sha256='f' * 64))
+            self.save('automatic-capture-process.json', dict(pid=capture.os.getpid(), script=str(script),
+                                                            sha256=target['capture_script_sha256']))
+            self.enterContext(patch.object(capture.os, 'getppid', return_value=capture.os.getpid()))
+            self.profile = dict(loaded=True, writable=True, isolated=True, active=2, populated=[True] * 6,
+                                modified=[True, False, False], pending=False, applying=False, dirty=False, saved=True,
+                                save_failed=False, serial=2, revision=8, lite_effective=False)
+            self.waiting = False
         self.save('target.json', target)
         self.save('source-manifest.json', dict(target_sha256=capture.runner.sha(self.out / 'target.json')))
         self.save('owned-process.json', self.owner)
@@ -67,6 +87,40 @@ class SceneFeedTests(unittest.TestCase):
     def save(self, name, obj):
         capture.runner.dump(self.out / name, obj)
 
+    def profile_exchange(self, request, reply):
+        action = request['action']
+        slot = request.get('slot')
+        if self.fault == 'profile-outside':
+            self.profile['isolated'] = False
+        if action == 'status':
+            if self.waiting:
+                self.waiting = False
+                if self.fault == 'profile-cancel':
+                    (self.out / 'capture-cancel.json').touch()
+                reply.update(profile=dict(self.profile, pending=True, saved=False))
+                return
+        elif action == 'restore' and not self.profile['modified'][slot - 1]:
+            reply.update(status='unchanged', reason='official_defaults')
+        elif action == 'restore' and 'confirm' not in request:
+            reply.update(ok=False, status='confirmation_required', identity={'configuration_generation': 17},
+                         changes=dict(restore_official_slot=slot, serial=self.profile['serial'], revision=self.profile['revision']))
+            if self.fault == 'profile-proposal':
+                (self.out / 'capture-cancel.json').touch()
+        else:
+            if self.fault == 'profile-lost':
+                raise TimeoutError()
+            reply.update(status='accepted', serial_before=self.profile['serial'], revision_before=self.profile['revision'])
+            self.waiting = True
+            self.profile['serial'] += 1
+            if self.fault != 'profile-stale':
+                self.profile['revision'] += 1
+            if action == 'restore':
+                self.assertEqual(request['confirm']['changes']['restore_official_slot'], slot)
+                self.profile['modified'][slot - 1] = False
+            else:
+                self.profile.update(active=slot, lite_effective=slot == 1)
+        reply.update(profile=self.profile)
+
     def exchange(self, payload, deadline):
         request = json.loads(payload)
         self.requests.append(request)
@@ -74,6 +128,9 @@ class SceneFeedTests(unittest.TestCase):
                      state=dict(pid=42, process_created='55', available=True,
                                 settings=dict(NRPasses=2, NRHookPoint=0, NRPass2Stage=self.stage,
                                               NeuralUplift=self.enabled)))
+        if request['op'] == 'profile_slot':
+            self.profile_exchange(request, reply)
+            return json.dumps(reply).encode()
         if request['op'] == 'set':
             if request['key'] in ('NRSceneFeed', 'NRUnifiedDLSSSR'):
                 key, value = request['key'], request['value']
@@ -120,6 +177,8 @@ class SceneFeedTests(unittest.TestCase):
                 reply.update(scene_feed=dict(comparison=value))
             return json.dumps(reply).encode()
         if action == 'read':
+            if self.fault == 'profile-drift':
+                self.profile['serial'] += 1
             reply['scene_feed'] = dict(outputs=[dict(source=7)])
             if self.requested is not None:
                 feed = reply['scene_feed']
@@ -538,6 +597,121 @@ class SceneFeedTests(unittest.TestCase):
         self.start('replay', game='witcher3')
         with self.assertRaisesRegex(ValueError, 'graphics API'):
             capture.load_plan(self.out, 'witcher3')
+
+    def test_profile_steps_wait_for_one_save_per_action_across_both_scene_samples(self):
+        actions = ['status', 'switch:1', 'switch:6', 'restore:1', 'restore:2']
+        self.start(mode='read', samples=('static', 'turn'), profile_slots=actions)
+        data = self.run_capture()
+        steps = data['profile_steps']
+        self.assertEqual([s['action'] for s in steps], actions)
+        self.assertEqual([s['after']['revision'] for s in steps], [8, 9, 10, 11, 11])
+        self.assertEqual([s['after']['active'] for s in steps], [2, 1, 6, 6, 6])
+        self.assertTrue(steps[1]['after']['lite_effective'])
+        self.assertFalse(steps[3]['after']['modified'][0])
+        self.assertEqual(steps[-1]['receipt']['status'], 'unchanged')
+        self.assertEqual([s['profile_step'] for s in data['samples']], [1, 1, 2, 2, 3, 3, 4, 4, 5, 5])
+        for sample in data['samples']:
+            self.assertTrue(sample['profile']['saved'] and sample['complete'])
+            self.assertEqual(sample['profile'], steps[sample['profile_step'] - 1]['after'])
+            self.assertIn('outputs', sample['after'])
+            self.assertIn('settings', sample['configuration'])
+        self.assertEqual([r['slot'] for r in self.requests if 'slot' in r], [1, 6, 1, 1, 2])
+        self.assertFalse(any(r['op'] == 'set' for r in self.requests))
+
+    def test_profile_steps_bind_the_runner_child_through_a_venv_redirector(self):
+        self.start(mode='read', profile_slots=['switch:1'])
+        target = read(self.out / 'target.json')
+        script = read(self.out / 'automatic-capture-process.json')
+        parent = capture.os.getpid()
+        child = parent + 1
+        redirector = dict(ProcessId=child, ParentProcessId=parent, ExecutablePath=sys.executable)
+        with patch.object(capture.os, 'getppid', return_value=child), \
+                patch.object(capture.runner, 'query_processes', return_value=[redirector]):
+            # A valid parent alone cannot authorize a different capture PID.
+            with self.assertRaisesRegex(RuntimeError, 'identity'):
+                capture.verify_profile_scope(self.out, self.owner, target)
+            self.save('automatic-capture-process.json', dict(script, pid=child))
+            capture.verify_profile_scope(self.out, self.owner, target)
+            for key, value in [('ParentProcessId', parent + 2), ('ExecutablePath', 'other.exe')]:
+                with self.subTest(key=key), patch.dict(redirector, {key: value}), self.assertRaisesRegex(RuntimeError, 'identity'):
+                    capture.verify_profile_scope(self.out, self.owner, target)
+
+    def test_profile_steps_require_runner_directory_owner_and_loaded_process(self):
+        self.start(mode='read', profile_slots=['switch:1'])
+        target = read(self.out / 'target.json')
+        for key, value in [('plan_sha256', '0' * 64), ('volume', None), ('file_id', 0)]:
+            forged = dict(target, profile_slot_scope=dict(target['profile_slot_scope'], **{key: value}))
+            self.save('target.json', forged)
+            self.save('source-manifest.json', dict(target_sha256=capture.runner.sha(self.out / 'target.json')))
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                capture.verify_profile_scope(self.out, self.owner, forged)
+        self.save('target.json', target)
+        self.save('source-manifest.json', dict(target_sha256=capture.runner.sha(self.out / 'target.json')))
+        for filename in ('loaded-module.json', 'automatic-capture-process.json'):
+            evidence = read(self.out / filename)
+            self.save(filename, dict(evidence, pid=0))
+            with self.subTest(filename=filename), self.assertRaises(RuntimeError):
+                capture.verify_profile_scope(self.out, self.owner, target)
+            self.save(filename, evidence)
+        target.pop('profile_slot_scope')
+        self.save('target.json', target)
+        self.save('source-manifest.json', dict(target_sha256=capture.runner.sha(self.out / 'target.json')))
+        with self.assertRaisesRegex(RuntimeError, 'sealed'):
+            self.run_capture()
+        self.assertFalse(any('slot' in r for r in self.requests))
+
+    def test_profile_steps_reject_nonisolated_dev_before_mutation(self):
+        self.start(mode='read', profile_slots=['switch:1'])
+        self.fault = 'profile-outside'
+        with self.assertRaisesRegex(RuntimeError, 'not isolated'):
+            self.run_capture()
+        self.assertFalse(any('slot' in r for r in self.requests))
+
+    def test_profile_restore_cancellation_between_proposal_and_confirmation(self):
+        self.start(mode='read', profile_slots=['restore:1'])
+        self.fault = 'profile-proposal'
+        with self.assertRaises((TimeoutError, OutcomeUnknown)):
+            self.run_capture()
+        self.assertFalse(any('confirm' in r for r in self.requests))
+        self.assertTrue(self.profile['modified'][0])
+
+    def test_profile_save_cancellation_stops_remaining_mutations(self):
+        self.start(mode='read', profile_slots=['switch:1', 'switch:2'])
+        self.fault = 'profile-cancel'
+        with self.assertRaises(TimeoutError):
+            self.run_capture()
+        self.assertEqual([r['slot'] for r in self.requests if 'slot' in r], [1])
+        self.assertFalse(capture.runner.capture_complete(self.out, 42))
+
+    def test_profile_lost_receipt_never_repeats_a_request(self):
+        self.start(mode='read', profile_slots=['switch:1'])
+        self.fault = 'profile-lost'
+        with self.assertRaises(OutcomeUnknown):
+            self.run_capture()
+        self.assertEqual([r['slot'] for r in self.requests if 'slot' in r], [1])
+
+    def test_profile_stale_save_cannot_start_sample(self):
+        self.start(mode='read', profile_slots=['switch:1'])
+        self.fault = 'profile-stale'
+        with self.assertRaisesRegex(RuntimeError, 'saved revision'):
+            self.run_capture()
+        self.assertFalse(any(r['op'] == 'scene_feed' for r in self.requests))
+
+    def test_profile_drift_cannot_complete_sample(self):
+        self.start(mode='read', profile_slots=['switch:1'])
+        self.fault = 'profile-drift'
+        with self.assertRaisesRegex(RuntimeError, 'changed during'):
+            self.run_capture()
+        self.assertFalse(capture.runner.capture_complete(self.out, 42))
+
+    def test_profile_actions_validate_confirmation_and_exclusive_mode(self):
+        for actions, confirm in [([], False), (['switch:0'], False), (['switch:7'], False), (['status'], True),
+                                 (['restore:1'], False), (['restore:4'], True), (['restore:2'], 1)]:
+            with self.subTest(actions=actions, confirm=confirm), self.assertRaises(ValueError):
+                capture.validate_plan('read', ['static'], dict(profile_slots=actions, confirm_restore=confirm))
+        for extra in ({'toggle': 'motion'}, {'enable_nr_after_entry': True}, {'measure': True}):
+            with self.assertRaises(ValueError):
+                capture.validate_plan('read', ['static'], dict(profile_slots=['switch:3'], confirm_restore=False, **extra))
 
     def test_plan_must_match_output_and_game(self):
         self.start()

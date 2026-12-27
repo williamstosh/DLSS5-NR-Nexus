@@ -281,6 +281,9 @@ class Client:
             raise ValueError('set requires a key and Boolean confirm')
         deadline = deadline if deadline is not None else time.monotonic() + self.timeout
         request = dict(id=str(uuid.uuid4()), op='set', key=key, value=value)
+        return self._confirmed_mutation(request, confirm, deadline)
+
+    def _confirmed_mutation(self, request, confirm, deadline):
         response = self._mutation(request, deadline)
         if confirm and response.get('status') == 'confirmation_required':
             identity, changes = response.get('identity'), response.get('changes')
@@ -336,6 +339,21 @@ class Client:
         if action == 'status':
             return self._request(request, deadline)
         return self._mutation(request, deadline)
+
+    def profile_slot(self, action='status', slot=None, *, confirm=False, deadline=None):
+        """Use a one-based Slot number. An accepted request still needs a later saved profile receipt."""
+        if action not in ('status', 'switch', 'restore') or type(confirm) is not bool or (confirm and action != 'restore'):
+            raise ValueError('profile_slot expects status, switch or restore with optional restore confirmation')
+        deadline = deadline if deadline is not None else time.monotonic() + self.timeout
+        request = dict(id=str(uuid.uuid4()), op='profile_slot', action=action)
+        if action == 'status':
+            if slot is not None:
+                raise ValueError('profile_slot status accepts no slot')
+            return self._request(request, deadline)
+        if type(slot) is not int or not 1 <= slot <= (3 if action == 'restore' else 6):
+            raise ValueError('switch requires slot 1–6 and restore requires official slot 1–3')
+        request['slot'] = slot
+        return self._confirmed_mutation(request, confirm, deadline)
 
     def reset_nr(self, *, deadline=None):
         """Request the UI-equivalent NR reset; model and GPU completion require later observations."""
@@ -558,7 +576,7 @@ def main():
     parser.add_argument('--start-on-real-guides', action='store_true',
                         help='Wait up to 60 seconds for a Present with confirmed real guides')
     parser.add_argument('op', choices=('status', 'set', 'online-update', 'reset-nr', 'inline-restore-roi', 'present-handoff-capture',
-                                       'upscaled-replay-capture', 'sr-output-marker', 'hdr-roi-capture', 'monitor-render-probe'))
+                                       'upscaled-replay-capture', 'sr-output-marker', 'hdr-roi-capture', 'monitor-render-probe', 'profile-slot'))
     parser.add_argument('key', nargs='?')
     parser.add_argument('value', nargs='?', help='JSON typed value')
     args = parser.parse_args()
@@ -647,6 +665,14 @@ def main():
             try:
                 response = client.sr_output_marker(args.key or 'status', stage=args.stage, x=args.x, y=args.y,
                                                    linear_white_scale=args.linear_white_scale, output_directory=args.value)
+            except ValueError as error:
+                parser.error(str(error))
+        elif args.op == 'profile-slot':
+            if args.query_id is not None:
+                parser.error('profile-slot uses status without --query-id')
+            try:
+                response = client.profile_slot(args.key or 'status', int(args.value) if args.value is not None else None,
+                                               confirm=args.confirm)
             except ValueError as error:
                 parser.error(str(error))
         elif args.op == 'reset-nr':

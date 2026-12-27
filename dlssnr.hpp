@@ -44291,7 +44291,7 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
   }
   profile_ui::Tick();
 #if defined(NR_NEXUS_DEV_CONTROL)
-  dev_control_pipe::Tick(addon_module, dev_control::Execute, dev_control::SceneCapture);
+  dev_control_pipe::Tick(addon_module, dev_control::Execute, dev_control::SceneCapture, runtime);
 #endif
   static thread_local int64_t adjustment_checked_ns = 0;
   const auto adjustment_now = SteadyNowNs();

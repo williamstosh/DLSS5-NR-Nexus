@@ -2311,6 +2311,110 @@
     runtime::ui_runtime_monitor_state = saved_monitor;
     std::puts("PASS DEV monitor render probe actual callback normal/no_draw/reset/stop and collector heartbeat");
   }
+  {
+    namespace profile = runtime::profile_ui;
+    namespace profiles = renodx::addons::dlss5::profiles;
+    check(!profile::Busy(), "the isolated profile fixture starts without an owner");
+    profile::defaults_snapshot = profile::Snapshot(true);
+    profile::observed_snapshot = profile::Snapshot();
+    profile::observed_epoch = runtime::profile_commit_epoch.load();
+    profile::observed_reload_epoch = runtime::profile_reload_epoch.load();
+    profile::game_id = std::string(32, 'b');
+    namespace scope = renodx::addons::dlss5::dev_artifact_scope;
+    const auto previous_directory = scope::directory;
+    const bool previous_request = scope::requested;
+    const bool previous_redirect = scope::redirected_profiles;
+    const auto base = std::filesystem::current_path() / ("profile-slot-" + std::to_string(GetCurrentProcessId()));
+    check(std::filesystem::create_directory(base)
+              && std::filesystem::create_directory(base / L"nr-nexus-dev-isolated-output"),
+          "profile writes stay in a fresh test output");
+    scope::directory = base / L"nr-nexus-dev-isolated-output";
+    scope::requested = true;
+    scope::redirected_profiles = false;
+    check(profiles::StoragePath(profile::game_id, &profile::storage_path), "slot storage uses the test output");
+    profile::state = profiles::EmptyState(std::string(64, 'a'));
+    profile::state.slots[0].overrides = {{"NRIntensity", .625f}};
+    profile::state.slots[5] = {.name = "private slot name", .populated = true, .snapshot = {{"NRIntensity", .375f}}};
+    profile::loaded = true;
+    profile::Tick();
+    const auto command = [&](const char* action, unsigned slot, Json confirm = nullptr) {
+      Json request{{"id", "slot-" + std::to_string(++serial)}, {"op", "profile_slot"}, {"action", action}};
+      if (slot) request["slot"] = slot;
+      if (!confirm.is_null()) request["confirm"] = std::move(confirm);
+      return control::Execute(request, &output_runtime);
+    };
+    const auto settle = [&] {
+      const auto deadline = GetTickCount64() + 10000;
+      do {
+        runtime::PumpFgConfiguration();
+        profile::Tick();
+        if (!profile::Busy() && !runtime::FgConfigurationPending()) return command("status", 0).at("profile");
+        Sleep(1);
+      } while (GetTickCount64() < deadline);
+      throw std::runtime_error("Profile command did not settle.");
+    };
+    const auto writes = configuration_writes;
+    check(command("status", 0)["profile"]["isolated"] == false
+              && command("switch", 6)["reason"] == "profile_not_isolated"
+              && command("restore", 1)["reason"] == "profile_not_isolated" && configuration_writes == writes,
+          "an ordinary DEV session cannot mutate player profiles");
+    scope::redirected_profiles = true;
+    const auto storage = std::exchange(profile::storage_path, base / L"slots.json");
+    check(command("status", 0)["profile"]["isolated"] == false
+              && command("switch", 6)["reason"] == "profile_not_isolated" && configuration_writes == writes,
+          "a redirected session cannot mutate storage outside its isolated profile root");
+    profile::storage_path = storage;
+    const auto status = command("status", 0);
+    check(status["profile"]["isolated"] == true && status["profile"]["active"].is_null() && status["profile"]["populated"].size() == 6
+              && status.dump().find("private slot name") == std::string::npos
+              && status.dump().find(profile::game_id) == std::string::npos
+              && status.dump().find("profile-slot-") == std::string::npos,
+          "the six-slot status omits names, private identity and storage path");
+    check(command("switch", 4)["reason"] == "empty_slot" && command("restore", 4)["reason"] == "invalid_profile_request"
+              && command("switch", 7)["reason"] == "invalid_profile_request",
+          "empty and out-of-range profiles cannot be applied or restored");
+    const auto previous_interaction = std::exchange(profile::interaction_busy, [] { return true; });
+    check(command("switch", 6)["reason"] == "configuration_busy" && configuration_writes == writes,
+          "a profile interaction blocks the command before any write");
+    profile::interaction_busy = previous_interaction;
+    const bool writable = runtime::present_sdr_restore_config_writable.exchange(false);
+    check(command("switch", 6)["reason"] == "profile_unavailable" && configuration_writes == writes,
+          "a read-only game configuration cannot start a profile write");
+    runtime::present_sdr_restore_config_writable = writable;
+    const Json select{{"id", "switch-six"}, {"op", "profile_slot"}, {"action", "switch"}, {"slot", 6u}};
+    const auto applied = control::Execute(select, &output_runtime);
+    check(applied["status"] == "accepted" && applied["profile"]["pending"] == true && applied["profile"]["saved"] == false,
+          "selecting a custom slot starts the player's asynchronous save");
+    const auto saved = settle();
+    check(saved["active"] == 6 && saved["saved"] == true && saved["serial"] > applied["serial_before"]
+              && saved["revision"] > applied["revision_before"] && saved["lite_effective"] == false
+              && runtime::kSetIntensity.Get() == .375f && control::Execute(select, &output_runtime) == applied,
+          "the worker confirms the applied sixth slot and a read-only query preserves its idempotent receipt");
+    profile::applying = true;
+    const auto waiting = command("status", 0).at("profile");
+    check(waiting["applying"] == true && waiting["pending"] == true && waiting["saved"] == false
+              && command("switch", 6)["reason"] == "configuration_busy" && saved["serial"] == profile::serial,
+          "an outstanding configuration batch blocks another command and suppresses the previous saved receipt");
+    profile::applying = false;
+    const auto proposal = command("restore", 1);
+    Json approval{{"changes", proposal.at("changes")}, {"identity", proposal.at("identity")}};
+    auto stale = approval;
+    stale["changes"]["revision"] = 0u;
+    check(proposal["status"] == "confirmation_required" && command("restore", 1, stale)["reason"] == "proposal_changed"
+              && saved["serial"] == profile::serial && profile::HasOverrides(profile::state.slots[0]),
+          "a missing or stale restore confirmation leaves the official slot untouched");
+    check(command("restore", 1, approval)["status"] == "accepted", "restore uses the player's official Slot action");
+    const auto restored = settle();
+    profiles::State disk;
+    check(restored["active"] == 6 && restored["saved"] == true && restored["modified"][0] == false
+              && restored["revision"] > saved["revision"] && profiles::Read(profile::storage_path, profile::Validate, &disk)
+              && !profile::HasOverrides(disk.slots[0]) && disk.selected == profiles::SLOT_IDS[5]
+              && runtime::kSetIntensity.Get() == .375f,
+          "restoring inactive Lite persists the reset and keeps the running custom profile");
+    scope::directory = previous_directory;
+    scope::requested = previous_request;
+    scope::redirected_profiles = previous_redirect;
+  }
   Json receipt{{"scope", "CPU production configuration and status adapters with synthetic ReShade cache; no GPU, NGX or game"},
       {"checks", checks}, {"configuration_writes", configuration_writes}, {"final", control::Snapshot()}};
   std::ofstream("dev-control-runtime.json") << receipt.dump(2);
