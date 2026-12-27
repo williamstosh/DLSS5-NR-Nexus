@@ -3325,6 +3325,15 @@ inline bool CompletePresentContract(const NVSDK_NGX_Handle* handle,
     contract->source_generation = feature.source_generation;
     const auto source = created_feature_ids.find(handle);
     contract->source_feature = (source != created_feature_ids.end() ? source->second : NVSDK_NGX_Feature_Reserved_Unknown);
+    // DLSS and RR helpers default each zero MV scale to one. Preserve
+    // unknown units and translated SDK values for their own validators.
+    if (((contract->has_motion_scale_x && contract->motion_scale_x == 0.f)
+         || (contract->has_motion_scale_y && contract->motion_scale_y == 0.f))
+        && (contract->source_feature == kFeatureDlss || contract->source_feature == kFeatureDlssd)
+        && feature.sr_binding.source == sr::Source::NATIVE && EditReuseSourceConfirmed(handle, feature)) {
+      if (contract->motion_scale_x == 0.f) contract->motion_scale_x = 1.f;
+      if (contract->motion_scale_y == 0.f) contract->motion_scale_y = 1.f;
+    }
     if (contract->input_width == 0) {
       contract->input_width = feature.create_input_width != 0
           ? feature.create_input_width : feature.input_width;
