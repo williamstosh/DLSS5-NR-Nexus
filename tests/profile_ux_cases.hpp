@@ -276,6 +276,8 @@
   profile::Request(profile::Action::SWITCH, 0);
   settle_profile_ux();
   runtime::kSetIntensity.Commit(0.625f);
+  runtime::kSetFgInput.Commit(1.f);  // Explicit game DLSS-G input.
+  runtime::kSetIndependentFg.Commit(0.f);
   profile::Observe();
   profile::Schedule(true);
   settle_profile_ux();
@@ -299,9 +301,17 @@
         "restore cancellation preserves personal values");
   right_click_lite();
   click(find("restore_profile"));
-  click(find("confirm_restore"));
+  {
+    OutputRuntimeFixture game_runtime(false);
+    const auto previous_runtime = std::exchange(overlay_runtime_fixture, &game_runtime);
+    click(find("confirm_restore"));
+    overlay_runtime_fixture = previous_runtime;
+  }
   settle_profile_ux();
   check(profile::state.slots[0].overrides.empty(), "confirmed restore affects current official slot");
+  check(runtime::kSetFgInput.Get() == 1.f && runtime::kSetIndependentFg.Get() == 0.f
+            && runtime::kSetIntensity.Get() == 1.f,
+        "restoring active Lite resets picture edits while keeping the game's FG input and switch");
   check(std::string_view(profile::undo.action_label) == "Restore official defaults",
         "header Undo describes the actual restore action");
   profile::Request(profile::Action::UNDO);

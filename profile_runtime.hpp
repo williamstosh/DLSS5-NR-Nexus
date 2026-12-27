@@ -1674,7 +1674,7 @@ inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr) {
     ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Restore")).x +
                        ImGui::GetStyle().FramePadding.x * 2.f);
     if (ui::ActionButton(ui::Tr("Restore"), "confirm_restore")) {
-      Request(Action::RESTORE, restoring);
+      Request(Action::RESTORE, restoring, runtime);
       ImGui::CloseCurrentPopup();
     }
     ImGui::PopTextWrapPos();

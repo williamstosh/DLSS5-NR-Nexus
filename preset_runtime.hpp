@@ -2233,7 +2233,7 @@ inline void DrawEntry(bool multipass = false, bool management_only = false,
               } else if (task == Task::CLEAR) {
                 profile_ui::ClearSlot(index);
               } else {
-                profile_ui::Request(profile_ui::Action::RESTORE, index);
+                profile_ui::Request(profile_ui::Action::RESTORE, index, runtime);
               }
               notice = profile_ui::notice;
               replace = false;
