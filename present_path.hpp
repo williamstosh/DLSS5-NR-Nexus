@@ -758,6 +758,7 @@ struct PresentGuideSet {
   output_framerate::SourceIdentity sr_source;
   struct StreamlineFrame {
     uint32_t viewport = 0, index = 0;
+    bool confirmed = false;
   };
   std::optional<StreamlineFrame> ordinary_guide_frame;
   uint64_t sr_sequence = 0;
@@ -1479,7 +1480,16 @@ inline void ConfirmOrdinaryGuideFrame12(const StreamlineOutputContext& context) 
       || standalone_sr_watch.serial != capture->serial || context.sr_feature != sl::kFeatureDLSS
       || !context.viewport || context.source_ambiguous || context.source != capture->sr_source
       || !capture->dx12_guide_read || !capture->dx12_guide_read->HasCurrentFrontend()) return;
-  capture->ordinary_guide_frame = PresentGuideSet::StreamlineFrame{*context.viewport, context.frame};
+  auto& frame = capture->ordinary_guide_frame;
+  if (!frame || frame->viewport != *context.viewport || frame->index != context.frame) return;
+  frame->confirmed = true;
+}
+
+inline void RetireOrdinaryGuideFrame12(uint32_t viewport) {
+  for (auto& capture : present_guide_sets) {
+    auto& frame = capture.ordinary_guide_frame;
+    if (frame && frame->viewport == viewport) frame.reset();
+  }
 }
 // Writes can be recorded before the SR command and submitted after it.
 // Preserve replayable recordings until the submission tracker retires them.
@@ -4346,6 +4356,7 @@ inline void CapturePresentGuides(
         auto& sdk = streamline_output_context;
         if (copy_owner->OrdinarySrReader() && !sr::SourceScope::current && sdk.sr_feature == sl::kFeatureDLSS
             && sdk.viewport && !sdk.source_ambiguous && sdk.source == target->sr_source) {
+          target->ordinary_guide_frame = PresentGuideSet::StreamlineFrame{*sdk.viewport, sdk.frame};
           sdk.ordinary_guide_serial = target->serial;
         }
         // A worker may have recorded the final copy before the SR list was

@@ -29764,8 +29764,14 @@ inline void UpdateStreamlineSrViewport(sl::Feature feature, uint32_t viewport, S
   thread_local std::optional<uint64_t> last_key;
   thread_local StreamlineSrEvent last_event = StreamlineSrEvent::RELEASED;
   thread_local uint64_t last_revision = 0;
-  if (last_key == key && last_event == event && last_revision == streamline_sr_revision.load(std::memory_order_acquire)) return;
+  const bool retire_ordinary_guides = feature == sl::kFeatureDLSS && event != StreamlineSrEvent::ENABLED
+      && native_guide_queue::GuideFrontend::HasOrdinaryReaders();
+  if (!retire_ordinary_guides && last_key == key && last_event == event
+      && last_revision == streamline_sr_revision.load(std::memory_order_acquire)) return;
   RuntimeLock lock(runtime_mutex);
+  // The NGX handle can outlive this viewport. Withdraw both confirmed and
+  // pending frame associations before an outer callback can reuse them.
+  if (retire_ordinary_guides) RetireOrdinaryGuideFrame12(viewport);
   bool changed = false;
   if (event == StreamlineSrEvent::RELEASED) {
     changed = streamline_sr_modes.erase(key) != 0;

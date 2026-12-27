@@ -263,7 +263,8 @@ inline bool HasSingleStandaloneSr(const PresentGuideSet& capture, const PresentS
 // grants no SR resizing, color editing or FG ownership.
 inline bool OrdinaryGuideFrameMatches12(const PresentGuideSet& capture, const PresentStream& stream,
                                         ID3D12Resource* color) {
-  if (!stream.OrdinarySrReader() || stream.temporal_fg_owner || !capture.ordinary_guide_frame || !color) return false;
+  if (!stream.OrdinarySrReader() || stream.temporal_fg_owner || !color
+      || !capture.ordinary_guide_frame || !capture.ordinary_guide_frame->confirmed) return false;
   const auto backbuffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color));
   const auto owner = output_framerate::MatchPresentColorOwner(stream.application_output, backbuffer);
   if (!owner || owner != capture.dx12_ordered_sr_output) return false;

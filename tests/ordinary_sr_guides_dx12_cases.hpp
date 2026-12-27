@@ -225,16 +225,18 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
       sdk.frame = 113;
       sdk.source = capture->sr_source;
       sdk.ordinary_guide_serial = capture_serial;
+      capture->ordinary_guide_frame = native::PresentGuideSet::StreamlineFrame{*sdk.viewport, sdk.frame};
       ++sdk.source->resource_generation;
       native::ConfirmOrdinaryGuideFrame12(sdk);
-      Check(!capture->ordinary_guide_frame, "an older output allocation cannot confirm the evaluation");
+      Check(!capture->ordinary_guide_frame->confirmed, "an older output allocation cannot confirm the evaluation");
       sdk.source = capture->sr_source;
       sdk.source_ambiguous = true;
       native::ConfirmOrdinaryGuideFrame12(sdk);
-      Check(!capture->ordinary_guide_frame, "an ambiguous outer call cannot confirm a private guide reader");
+      Check(!capture->ordinary_guide_frame->confirmed, "an ambiguous outer call cannot confirm a private guide reader");
       sdk.source_ambiguous = false;
       native::ConfirmOrdinaryGuideFrame12(sdk);
-      Check(capture->ordinary_guide_frame && !native::OrdinaryGuideFrameMatches12(*capture, owner, application_color()),
+      Check(capture->ordinary_guide_frame->confirmed
+                && !native::OrdinaryGuideFrameMatches12(*capture, owner, application_color()),
             "success without the current physical Present is not a frame match");
       for (const auto index : {sdk.frame - 1, sdk.frame}) {
         options::frame_source::Activate();
@@ -268,7 +270,24 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
                           "an explicit tag for a different rotating BB contradicts the matching marker");
       verify_tagged_frame(active_index, *sdk.viewport, true,
                           "the same viewport and FrameToken may tag the active buffer");
-      capture->ordinary_guide_frame.reset();
+      {
+        options::frame_source::Activate();
+        options::frame_source::MarkerCall marker(sl::PCLMarker::ePresentStart, sdk.frame);
+        marker.Finish(true);
+        const options::internal::PresentDecisionScope scope(output.swapchain.Get(), 0);
+        native::UpdateStreamlineSrViewport(sl::kFeatureDLSS, *sdk.viewport + 1, native::StreamlineSrEvent::RELEASED);
+        Check(native::OrdinaryGuideFrameMatches12(*capture, owner, application_color()),
+              "freeing another viewport preserves the current frame association");
+        native::UpdateStreamlineSrViewport(sl::kFeatureDLSS, *sdk.viewport, native::StreamlineSrEvent::RELEASED);
+        Check(!capture->ordinary_guide_frame && !native::OrdinaryGuideFrameMatches12(*capture, owner, application_color()),
+              "the released viewport cannot lend its guides even under the original marker");
+        scope.Publish(S_OK, false);
+      }
+      capture->ordinary_guide_frame = native::PresentGuideSet::StreamlineFrame{*sdk.viewport, sdk.frame};
+      native::UpdateStreamlineSrViewport(sl::kFeatureDLSS, *sdk.viewport, native::StreamlineSrEvent::DISABLED);
+      native::ConfirmOrdinaryGuideFrame12(sdk);
+      Check(!capture->ordinary_guide_frame, "a delayed outer success cannot restore a withdrawn pending frame");
+      native::UpdateStreamlineSrViewport(sl::kFeatureDLSS, *sdk.viewport, native::StreamlineSrEvent::RELEASED);
       // These checks do not execute the recording with altered metadata.
       const auto flags = capture->contract.create_flags;
       capture->contract.create_flags |= NVSDK_NGX_DLSS_Feature_Flags_MVJittered;
