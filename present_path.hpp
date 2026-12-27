@@ -10367,7 +10367,9 @@ inline void RunPresentPath(
         .allow_estimation = TemporalGuideEstimationEnabled(), .prefer_estimated_motion = PreferEstimatedMotion()}, evidence);
     if (game_motion || game_depth) {
       if (sl_guides || (guides && !identified.guides && guides->dx12_guide_read_required && !guides->native_copy_tail.sealed)) {
-        if (sl_guides || stream.OrdinarySrReader()) target.ordered_scene = evidence;
+        // A private SR read can also be shared with independent FG. SubmitPresentGroup
+        // confirms its ordering and the current NR submission before refining this frame.
+        target.ordered_scene = evidence;
       } else {
         scene_feed::Refine(output, output.generation, stream.application_sequence, evidence);
       }

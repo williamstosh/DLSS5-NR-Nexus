@@ -668,6 +668,100 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
   check_same_queue(SameQueueTurn::AUTO_TAG_NO_NATIVE);
   rate::RegisterPresentOutput(window, identity(gpu.device.Get()), identity(output.swapchain.Get()),
                               output.BackbufferIdentities());
+  {
+    // Use the same physical queue and real wrapped SR call, with an independent
+    // guide frontend in place of the ordinary NR-only reader.
+    namespace backend = addon::temporal_backend;
+    warm();
+    auto& stream = native::present_streams.at(&output);
+    const auto key = stream.application_output;
+    stream.RetireDx12GuideFrontend();
+    funnel_accounting_tests::Restore shared;
+    shared.Atomic(&native::independent_fg_enabled);
+    shared.Atomic(&native::temporal_guide_estimation_enabled);
+    shared.Value(&stream.temporal_fg_ui.installed_engine);
+    shared.Value(&backend::client::modules.current);
+    native::independent_fg_enabled.store(1);
+    native::temporal_guide_estimation_enabled.store(true);
+    stream.temporal_fg_owner = true;
+    stream.temporal_frontend = window;
+    stream.temporal_fg_ui.installed_engine = addon::ui::independent_fg_panel::Engine::INTEL_XEFG;
+    stream.standalone_dx12_queue = gpu.queue;
+    stream.standalone_dx12_buffer_generation = key.generation;
+    stream.standalone_dx12_guide_frontend =
+        std::make_shared<addon::native_guide_queue::GuideFrontend>(window, key.generation, false, true);
+    static unsigned records;
+    records = 0;
+    auto companion = std::make_shared<backend::client::Module>();
+    companion->create = +[](const backend::CreateDx12*, void** handle) noexcept {
+      *handle = &records;
+      return backend::Result::READY;
+    };
+    companion->record_shared_guides = +[](void*, const backend::FrameDx12* frame, backend::AmdFlowRefinement,
+        backend::OutputDx12* guides, backend::MotionSourceDx12* origin, backend::AmdFlowReceiptDx12*,
+        backend::StandaloneDepthPrefixDx12*, backend::DepthPolicy) noexcept {
+      ++records;
+      if (!frame->native_motion || !frame->native_depth) return backend::Result::INVALID_INPUT;
+      *guides = {.result = backend::Result::READY, .motion = frame->native_motion, .depth = frame->native_depth,
+                 .source_generation = frame->source_generation, .source_sequence = frame->source_sequence,
+                 .motion_ready = true, .depth_ready = true};
+      *origin = backend::MotionSourceDx12::NATIVE;
+      return guides->result;
+    };
+    companion->commit = +[](void*, const backend::SubmittedDx12*) noexcept {};
+    companion->destroy = +[](void*) noexcept {};
+    backend::client::modules.current = companion;
+
+    auto* const back = application_color();
+    gpu.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    capture_sr(gpu.list.Get(), Inputs::PAIR);
+    submit();
+    const auto attempt = native::BeginOrdinaryPresentAttempt(&output.queue, &output);
+    const auto now = native::SteadyNowNs();
+    Check(attempt && native::AdvanceApplicationInterval(stream, false, now), "begin the shared application interval");
+    auto frame = stream.temporal_source.pair.current;
+    frame.source.sequence = stream.application_sequence;
+    frame.time.ticks = now;
+    stream.temporal_game_reset = false;
+    stream.temporal_source_new = stream.temporal_source.Observe(frame) == addon::temporal_guides::Observation::NEW_FRAME;
+    stream.standalone_source = {.frontend = window, .application_color = identity(back), .buffer_generation = key.generation,
+        .application_attempt = attempt.serial, .source_epoch = stream.temporal_epoch,
+        .source_sequence = stream.application_sequence, .complete_scene = true};
+    auto* capture = native::SelectStandaloneNativeGuides(stream, back, gpu.queue.Get(), false);
+    Check(!stream.OrdinarySrReader() && stream.temporal_source.pair.continuous && capture && capture->source_handle == source
+              && capture->dx12_ordered_sr_output == key && !capture->native_copy_tail.sealed && capture->SingleViewPacket(),
+          "one complete SR snapshot belongs to the independent reader on this application frame");
+    const auto packet = capture->dx12_guide_read;
+    scene::Observe(frame, key.generation,
+                   scene::Resolve(frame, {.nr = true, .fg = true, .allow_estimation = true}, {}), now);
+    const auto calls = model_calls;
+    model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* parameters) {
+      Check(scene::Read(key).plan.estimate_motion
+                && native::GetD3D12Resource(parameters, "DLSSNR.MVec") == packet->motion.Get()
+                && native::GetD3D12Resource(parameters, "DLSSNR.Depth") == packet->depth.Get(),
+            "the NR model reads the actual private pair before submission confirms its evidence");
+    };
+    native::RunPresentPath(&output.queue, &output);
+    model_parameter_observer = {};
+    native::EndOrdinaryPresentAttempt(attempt);
+    finish();
+    const auto observed = scene::Read(key);
+    const auto& nr = observed.consumers[static_cast<size_t>(scene::Consumer::NR)];
+    Check(model_calls == calls + 1 && records == 1 && packet->producer_queue.Get() == gpu.queue.Get()
+              && stream.temporal_delivery.HasNativePair(stream.temporal_epoch, frame.source.sequence)
+              && nr.sequence == frame.source.sequence && nr.motion == scene::Source::GAME && nr.depth == scene::Source::GAME
+              && observed.plan.native_motion && observed.plan.native_depth && observed.plan.reliable_pair
+              && !observed.plan.estimate_motion && observed.plan.availability == scene::Availability::VALID,
+          "shared FG delivery and the NR receipt refine one ordered pair without a second producer");
+    stream.RetireDx12GuideFrontend();
+    stream.temporal_fg_owner = false;
+    stream.temporal_frontend = 0;
+    stream.temporal_delivery = {};
+    stream.temporal_nr_submission.RetireCompleted(&stream.temporal_nr_guides);
+    native::standalone_sr_watch.Reset();
+    swap();
+    reopen();
+  }
   // Leave a fresh reader armed for the retirement check below.
   warm();
 
