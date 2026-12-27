@@ -3018,6 +3018,7 @@ struct DevGroupSample {
   int64_t recorded_ns = 0;
   uint32_t begin = 0, count = 0, width = 0, height = 0;
   std::array<capability::Size, kMaxNrPasses> grids{};
+  scene_feed::Inputs inputs;
 };
 inline std::array<DevGroupSample, 3> dev_group_samples{};  // runtime_mutex
 inline uint64_t dev_render_consumed = 0;  // runtime_mutex
@@ -5051,6 +5052,7 @@ inline NrDeclineReason ProcessNr(VkCommandBuffer command_buffer,
     evidence.width = width;
     evidence.height = height;
     evidence.grids = pass_grids;
+    evidence.inputs = selected;
   }
 #endif
   const uint64_t count = nr_evaluates.fetch_add(1, std::memory_order_relaxed) + 1;

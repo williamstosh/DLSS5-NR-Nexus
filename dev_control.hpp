@@ -657,6 +657,7 @@ inline Json Snapshot(bool include_spatial = false) {
           {"recorded_groups", group.groups}, {"model_evaluates", group.model_evaluates},
           {"configuration", group.configuration}, {"source_generation", group.source_generation},
           {"source_sequence", group.source_sequence}, {"recorded_ns", group.recorded_ns},
+          {"motion", scene_feed::Name(group.inputs.motion)}, {"depth", scene_feed::Name(group.inputs.depth)},
           {"reference_size", {group.width, group.height}}, {"grids", grids}});
     }
     const auto& mixed = vk::dev_mixed_association;

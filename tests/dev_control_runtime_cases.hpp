@@ -2291,12 +2291,14 @@
     completed.identity.device_session = timers::device_session;
     completed.identity.source_generation = 487;
     completed.passes[0] = {.id = 0, .model = 1, .width = 2573, .height = 1447, .state = timers::SampleState::VALID};
+    using Guide = renodx::addons::dlss5::scene_feed::Source;
     const auto saved_groups = runtime::vk::dev_group_samples;
     const auto saved_consumed = runtime::vk::dev_render_consumed;
     const auto saved_submitted = runtime::vk::dev_present_submitted.load();
     runtime::vk::dev_group_samples[0] = {.groups = 8, .model_evaluates = 16, .configuration = completed.identity.configuration_generation,
         .source_generation = 487, .source_sequence = 99, .recorded_ns = completed.recorded_ns, .begin = 0, .count = 2,
-        .width = 2560, .height = 1440, .grids = {{{1920, 1080}, {1280, 720}}}};
+        .width = 2560, .height = 1440, .grids = {{{1920, 1080}, {1280, 720}}},
+        .inputs = {.usable = true, .motion = Guide::GAME, .depth = Guide::PLANE}};
     runtime::vk::dev_render_consumed = 7;
     runtime::vk::dev_present_submitted = 11;
     const auto compact = control::Snapshot();
@@ -2306,6 +2308,7 @@
     check(stages["groups"][0]["stage"] == "Render" && stages["groups"][0]["recorded_groups"] == 8
             && stages["groups"][0]["model_evaluates"] == 16 && stages["groups"][0]["reference_size"] == Json::array({2560, 1440})
             && stages["groups"][0]["grids"][1]["size"] == Json::array({1280, 720})
+            && stages["groups"][0]["motion"] == "game" && stages["groups"][0]["depth"] == "plane"
             && stages["native_sr_consumed"] == 7 && stages["present_write_submitted"] == 11,
         "Vulkan DEV evidence separates recorded stages, true game SR consumption and accepted Present submissions");
     runtime::vk::dev_group_samples = saved_groups;
