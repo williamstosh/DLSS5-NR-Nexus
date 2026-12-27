@@ -226,7 +226,10 @@ inline Json Snapshot(bool include_spatial = false) {
         {"last_evaluate", {{"sequence", observed.sequence}, {"observed_ns", observed.observed_ns},
             {"api_returned", observed.api_returned}, {"result", static_cast<uint32_t>(observed.result)},
             {"pass", observed.pass + 1}, {"requested", stage_plan::Name(observed.requested)},
-            {"planned", stage_plan::Name(observed.planned)}, {"gpu_complete", false}}},
+            {"planned", stage_plan::Name(observed.planned)},
+            {"guides_accepted", observed.scene.usable},
+            {"motion", scene_feed::Name(observed.scene.motion)}, {"depth", scene_feed::Name(observed.scene.depth)},
+            {"gpu_complete", false}}},
         {"completion", std::move(completion)}});
   }
   const auto adaptive = CopyAdaptiveStatus();
@@ -742,12 +745,32 @@ inline Json SceneCapture(const Json& request) {
     result = {{"outputs", Json::array()}, {"schema", "scene-feed/1"}, {"version", kAddonVersion}};
     // These controls only read atomic settings. Keep requested values separate
     // from the delivered inputs and from the live FG owner's route.
-    for (const auto* setting : {&kSetSceneMotionPolicy, &kSetPresentGuides, &kSetTemporalGuideEstimation, &kSetNativeDlaa,
+    for (const auto* setting : {&kSetHookPoint, &kSetStackPasses, &kSetPassStage[0], &kSetPassStage[1], &kSetPassStage[2],
+                                 &kSetSceneMotionPolicy, &kSetPresentGuides, &kSetTemporalGuideEstimation, &kSetNativeDlaa,
                                  &kSetMotionEstimator, &kSetUnifiedDlssSr, &kSetSceneTaa, &kSetIndependentFg, &kSetFgInput,
                                  &kSetIndependentDxgiBackend, &kSetDlssMfgModel}) {
       result["requested"][setting->key] = preset_ui::ReadSetting(setting->key);
     }
+    // Process-wide last SDK acceptance per D3D stage. Do not attribute it to
+    // any swapchain or turn it into a GPU, delivery or display receipt.
+    const auto stages = []() -> std::optional<decltype(stage_telemetry)> {
+      RuntimeTryLock lock(runtime_mutex);
+      if (!lock.owns_lock()) return {};
+      return stage_telemetry;
+    }();
     const auto now = SteadyNowNs();
+    result["nr_stages"] = nullptr;
+    if (stages) {
+      for (size_t index = 0; index < stages->size(); ++index) {
+        const auto& stats = (*stages)[index];
+        const auto& last = stats.last_evaluate;
+        result["nr_stages"][stage_plan::Name(static_cast<stage_plan::Stage>(index))] = {
+            {"accepted", stats.accepted}, {"sequence", last.sequence}, {"observed_ns", last.observed_ns},
+            {"released", last.source_released}, {"guides_accepted", last.scene.usable},
+            {"motion", scene_feed::Name(last.scene.motion)}, {"depth", scene_feed::Name(last.scene.depth)},
+            {"reset", last.reset_sent}, {"pass", last.sequence ? Json(last.pass + 1) : Json(nullptr)}};
+      }
+    }
     const auto pass = sr::scene_dx11::Snapshot();
     result["dx11"] = {{"matches", pass.matches}, {"decoded", pass.decoded}, {"ambiguous", pass.ambiguous},
                       {"attempts", pass.attempts}, {"bypassed", pass.bypassed}, {"failed", pass.failed},
@@ -813,6 +836,10 @@ inline Json SceneCapture(const Json& request) {
           {"motion_source", scene_feed::Name(plan.evidence.motion ? plan.evidence.motion_source : scene_feed::Source::NONE)},
           {"depth_source", scene_feed::Name(plan.evidence.depth ? plan.evidence.depth_source : scene_feed::Source::NONE)},
           {"estimate_motion", plan.estimate_motion}, {"forced_flow", plan.forced_flow},
+          {"demand", {{"nr", plan.demand.nr}, {"nr_data", plan.demand.NeedsNrData()},
+                      {"sr", plan.demand.sr}, {"fg", plan.demand.fg},
+                      {"nr_policy", plan.demand.nr_policy == temporal_guides::Policy::REQUIRE_NATIVE ? "required"
+                          : plan.demand.nr_policy == temporal_guides::Policy::NEUTRAL_ONLY ? "neutral" : "auto"}}},
           {"consumers", std::move(consumers)}});
     }
     accepted = true;

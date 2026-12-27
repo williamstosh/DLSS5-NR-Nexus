@@ -735,6 +735,23 @@
       return control::SceneCapture({{"id", "scene-guides-query"}, {"action", "read"}}).at("scene_feed");
     };
     const auto initial_scene = read_scene().at("requested");
+    check(initial_scene.contains("NRHookPoint") && initial_scene.contains("NRPasses")
+              && initial_scene.contains("NRPass2Stage") && initial_scene.contains("NRPass3Stage")
+              && initial_scene.contains("NRPass4Stage"), "scene controls include all requested NR execution positions");
+    {
+      auto& observed = runtime::stage_telemetry[1].last_evaluate;
+      const auto previous = observed;
+      using Guide = renodx::addons::dlss5::scene_feed::Source;
+      observed = {.sequence = 123, .observed_ns = runtime::SteadyNowNs(), .pass = 1,
+                  .result = NVSDK_NGX_Result_Success, .api_returned = true, .reset_sent = true,
+                  .scene = {true, Guide::DISCOVERED, Guide::PLANE}};
+      const auto snapshot = read_scene();
+      observed = previous;
+      const auto& last = snapshot.at("nr_stages").at("Upscaled");
+      check(last.at("pass") == 2 && last.at("sequence") == 123 && last.at("reset") && last.at("guides_accepted")
+                && last.at("motion") == "discovered" && last.at("depth") == "plane"
+                && !last.contains("gpu_complete"), "accepted NR bindings are distinct from output and GPU completion");
+    }
     const Json scene_changes{{"NRPresentGuides", 2u}, {"NRSceneMotionPolicy", 1u}, {"NRTemporalGuideEstimation", true},
                              {"NRNativeDlaa", 1u}, {"NRMotionEstimator", 0u}, {"NRSceneTAA", true}};
     for (const auto& [key, value] : scene_changes.items()) {
