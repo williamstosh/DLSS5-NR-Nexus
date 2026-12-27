@@ -1,4 +1,18 @@
 #Requires -Version 7.1
+<#
+.SYNOPSIS
+Exercises the Manager UI against an isolated game fixture.
+.PARAMETER PreviewPipelineVersion
+For Preview only, select the exact v5 contract embedded in this Manager.
+Use a fresh offline sandbox with no pending settings or local catalog.
+Register both verified PowerShell and ReShade inputs with Add-TestReadOnlyInputLink
+under OfflineAssets and keep the fixture active until the Manager exits.
+The probe checks six Slots, expands eight settings groups and records their
+screenshots, UI Automation fields and selections in the run's result.json.
+The planning catalog is removed on exit. No game installation is performed.
+.EXAMPLE
+./tools/test-nnm-gui.ps1 -Manager $manager -GameExe "$root/game/NexusPreviewFixture.exe" -TestStoreRoot $root -OfflineAssets "$root/offline" -ProfileRoot "$root/slots" -Action Preview -Api D3D12 -PreviewPipelineVersion $version
+#>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Manager,
@@ -7,10 +21,14 @@ param(
     [Parameter(Mandatory)][string]$OfflineAssets,
     [string]$CacheRoot,
     [Parameter(Mandatory)][ValidateSet('Install','Uninstall','Launch','Configure','Preview','FailFeedback')][string]$Action,
+    [ValidatePattern('^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$PreviewPipelineVersion,
     [switch]$TestPrivateVulkan, [switch]$ProtectedGame, [string]$SettingsPath, [string]$ExpectSettingsPath, [string]$PresetId, [string]$ProfileRoot,
     [ValidateSet('Auto','D3D9','D3D10','D3D11','D3D12','OpenGL','Vulkan')][string]$Api='Auto'
 )
 $ErrorActionPreference='Stop'
+if($PreviewPipelineVersion -and ($Action -ne 'Preview' -or $ProtectedGame -or $TestPrivateVulkan -or $SettingsPath -or $ExpectSettingsPath -or $PresetId)){
+    throw 'Pipeline preview only accepts a disposable offline Preview fixture, without edits.'
+}
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$OutputEncoding=[Console]::OutputEncoding
 $repo=Split-Path $PSScriptRoot -Parent;Set-Location $repo
 $task=[IO.Path]::GetFullPath($TestStoreRoot).TrimEnd('\')
@@ -36,6 +54,23 @@ using System;using System.Runtime.InteropServices;
 public static class NnmClick { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint processId); [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd,System.Text.StringBuilder text,int max); [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd,uint msg,IntPtr wParam,IntPtr lParam);}
 "@
 $timer=[Diagnostics.Stopwatch]::StartNew()
+$publishedCatalog=$null
+try {
+if($PreviewPipelineVersion){
+    # Keep the fixture's registered offline inputs visible to the private runtime.
+    # Publish a complete planning catalog without overwriting existing metadata.
+    . (Join-Path $PSScriptRoot 'project-paths.ps1')
+    $destination=Resolve-NexusProjectPath -Root $task -Path (Join-Path $offline 'nnm-local-release.json')
+    $staged=Join-Path $run 'preview-catalog.json'
+    $catalog=@{version=$PreviewPipelineVersion;previewRun=[IO.Path]::GetFileName($run)}
+    foreach($key in 'full','core','manifest','bridge'){
+        $catalog[$key]=@{name="preview-only-$key.zip";sha256=('0'*64);bytes=1}
+    }
+    $catalog | ConvertTo-Json | Set-Content -LiteralPath $staged -Encoding utf8
+    $catalogHash=(Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash
+    [IO.File]::Move($staged,$destination)
+    $publishedCatalog=$destination
+}
 $launchArgs=@('--state-root',('"{0}"' -f $state),'--test-store',('"{0}"'-f$store),'--offline-assets',('"{0}"'-f$offline),'--private-runtime','--game',('"{0}"'-f$exe))
 if($ProtectedGame){
  if($TestPrivateVulkan){throw 'Private layer fixture cannot use a player game.'}
@@ -87,6 +122,68 @@ function ExpandGroup($d,[string]$group){
   Start-Sleep -Milliseconds 150
   return $groupElement
 }
+function Save-PipelinePreview($dialog){
+    $expected=[ordered]@{
+        'Quality'=@('NRUnifiedDLSSSR','NRDLSSSRMode','NRDLSSSRPreset')
+        'Scene data'=@('NRSceneFeed')
+        'Frame generation'=@('NRIndependentFG','NRFrameGenerationInput','NRIndependentFGBackend','NRDLSSMFGModel')
+        'Motion estimation'=@('NRMotionEstimator')
+        'Model'=@('NRIntensity','NRPreset')
+        'Hook'=@('NRHookPoint')
+        'Resolution'=@('NRResolutionScale')
+        'General'=@('NeuralUplift')
+    }
+    $tree=Get-Content -LiteralPath (Join-Path $run 'config-preview.json') -Raw | ConvertFrom-Json
+    if(!($tree.Name -like "$PreviewPipelineVersion · Pending*") -or !(Find $dialog 'ImportCustomSlot') -or !(Find $dialog 'ExportCustomSlot')){
+        throw 'Expected a v5 pipeline contract and a new offline draft. Check the catalog and embedded version.'
+    }
+    foreach($id in 'official_lite','official_balanced','official_max','custom_slot_1','custom_slot_2','custom_slot_3'){
+        if(!(Find $dialog "Preset_$id")){throw "Missing preset: $id"}
+    }
+    $pane=$dialog.FindFirst([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Pane))
+    if(!$pane -or $pane.Current.ProcessId -ne $p.Id){throw 'Settings scroll viewer missing'}
+    $scroll=$pane.GetCurrentPattern([Windows.Automation.ScrollPattern]::Pattern)
+    $record.pipelineVersion=$PreviewPipelineVersion
+    $record.groups=[ordered]@{}
+    foreach($name in $expected.Keys){
+        if((OtherGame) -or !(Element) -or $dialog.Current.ProcessId -ne $p.Id){throw 'Unsafe preview context'}
+        $group=ExpandGroup $dialog $name
+        $ids=$expected[$name]
+        $first=Find $group $ids[0]
+        if(!$first){throw "Missing preview field: $($ids[0])"}
+        $viewport=$pane.Current.BoundingRectangle
+        if($scroll.Current.VerticallyScrollable){
+            $range=$viewport.Height*(100/$scroll.Current.VerticalViewSize-1)
+            $target=$scroll.Current.VerticalScrollPercent+100*($first.Current.BoundingRectangle.Top-$viewport.Top-$viewport.Height*0.18)/$range
+            $scroll.SetScrollPercent(-1.0,[Math]::Clamp([double]$target,0.0,100.0))
+            Start-Sleep -Milliseconds 200
+        }
+        $file='config-'+$name.ToLowerInvariant().Replace(' ','-')
+        Dump $group "$file.json"
+        if([NnmClick]::GetForegroundWindow() -ne [IntPtr]$dialog.Current.NativeWindowHandle){throw 'Settings dialog lost focus'}
+        Snap $dialog "$file.png"
+        if(!(Test-Path -LiteralPath (Join-Path $run "$file.png"))){throw "Missing preview image for $name"}
+        $record.groups[$name]=foreach($id in $ids){
+            $field=Find $group $id
+            if(!$field -or $field.Current.ProcessId -ne $p.Id -or $field.Current.IsOffscreen -or
+                !$viewport.Contains($field.Current.BoundingRectangle)){throw "Preview field not visible: $id"}
+            $value=switch($field.Current.ControlType.ProgrammaticName){
+                'ControlType.CheckBox' {$field.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState.ToString()}
+                'ControlType.ComboBox' {($field.GetCurrentPattern([Windows.Automation.SelectionPattern]::Pattern).Current.GetSelection() | Select-Object -First 1).Current.Name}
+                default {$field.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value}
+            }
+            [pscustomobject]@{id=$id;name=$field.Current.Name;value=$value;enabled=$field.Current.IsEnabled}
+        }
+        $group.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Collapse()
+    }
+    $draftFg=@{NRFrameGenerationInput='Auto';NRIndependentFGBackend='NVIDIA Streamline';NRDLSSMFGModel='XeSS-FG'}
+    foreach($item in $record.groups['Frame generation']){
+        if($draftFg.ContainsKey($item.id) -and $item.value -cne $draftFg[$item.id]){
+            throw "Unexpected new-draft value for $($item.id): $($item.value)"
+        }
+    }
+}
 try{
  if($Action-eq'FailFeedback'){
    if($ProtectedGame){throw 'Failure injection requires isolated disposable game fixture.'}
@@ -111,7 +208,9 @@ try{
    Invoke (WaitButton 'GameSettings' '' 15)
    $until=[DateTime]::UtcNow.AddSeconds(15);do{$d=ConfigDialog;if(!$d){Start-Sleep -Milliseconds 250}}while(!$d-and[DateTime]::UtcNow-lt$until)
    if(!$d){throw 'Configuration preview did not load'}
-   Dump $d 'config-preview.json';Snap $d 'config-preview.png';Invoke (Find $d 'CloseGameSettings')
+   Dump $d 'config-preview.json';Snap $d 'config-preview.png'
+   if($PreviewPipelineVersion){Save-PipelinePreview $d}
+   Invoke (Find $d 'CloseGameSettings')
    $record.result='Previewed';$record.elapsedMilliseconds=$timer.ElapsedMilliseconds;return
  }
  if($Action-eq'Configure'){
@@ -193,3 +292,12 @@ try{
  $record|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path $run 'result.json') -Encoding UTF8
 }
 $record|ConvertTo-Json
+} finally {
+    if($publishedCatalog){
+        $path=Resolve-NexusProjectPath -Root $task -Path $publishedCatalog
+        if((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $catalogHash){
+            throw 'Preview catalog changed during this run. Left the file untouched.'
+        }
+        [IO.File]::Delete($path)
+    }
+}
