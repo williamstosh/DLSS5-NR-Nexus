@@ -178,6 +178,12 @@ namespace NexusSetup
             }
             return false;
         }
+        public static string Translate(NnmConfigDocument d,string code,string key)
+        {
+            if(d==null||d.Contract==null||code=="en"||key==null)return null;
+            var languages=Obj(Get(d.Contract,"translations"));
+            return Str(Get(Obj(Get(languages,code)),key));
+        }
         public NnmConfigDocument Open(string gameExe,string addonVersion,string nativeIni,string sourceIni=null,string carrierIni=null,bool running=false)
         {
             var d=new NnmConfigDocument{GameExe=Path.GetFullPath(gameExe),Version=NormalizeVersion(addonVersion),NativeIni=Full(nativeIni),SourceIni=Full(sourceIni),CarrierIni=Full(carrierIni),Running=running,IsDraft=nativeIni==null&&carrierIni==null};

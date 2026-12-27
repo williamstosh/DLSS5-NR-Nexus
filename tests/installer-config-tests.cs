@@ -25,6 +25,11 @@ class NnmConfigHarness {
         &&Field(d,"NRAutoFgFallback").Choices.Count==0,"2.3 keeps numeric editors and original FG group");
     Check(Field(d,"NRStreamlineLimiter").Choices.Count==0&&Field(d,"NRPresentMVecUnits").Choices.Count==0
         &&Field(d,"NRDLSSMFGDynamicMaximum").Choices.Count==0,"2.3 retains numeric rate and motion editors");
+    Check(Field(d,"NRPresentGuides").Choices["0"]=="Optional"&&Field(d,"NRPresentGuides").Choices["1"]=="Required"&&Field(d,"NRPresentGuides").Choices["2"]=="Never","2.3 guide choice names retain historical meaning");
+    Check(NnmConfigService.Translate(d,"zh-Hans","Optional")=="\u53ef\u9009"&&NnmConfigService.Translate(d,"zh-Hans","Required")=="\u5fc5\u9700"&&NnmConfigService.Translate(d,"zh-Hans","Never")=="\u4ece\u4e0d","historical Chinese guide labels match source tag");
+    foreach(var locale in new[]{"de","fr","es","it","pt-BR","ru","bg","sl","tr","th","ja","ko","zh-Hans","zh-Hant"})
+        Check(new[]{"Optional","Required","Never"}.All(k=>!String.IsNullOrEmpty(NnmConfigService.Translate(d,locale,k))),"historical guide translation "+locale);
+    Check(NnmConfigService.Translate(d,"en","Optional")==null&&NnmConfigService.Translate(d,"zh-Hans","not-a-real-label")==null,"versioned label fallback");
     Check(Field(d,"NRIntensity").Value=="0.75","read live native value");
     Check(Field(d,"NRFullscreenMode").Availability=="NotApplicable","native no source-only fullscreen");
     Check(!d.Fields.Any(x=>x.Key=="NRSceneMotionPolicy"),"historical no unreleased scene policy");
