@@ -8511,6 +8511,54 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             restore.Value(&native::last_game_call12);
             native::last_game_call12 = {};
             native::vulkan_device_seen = false;
+            {
+              renodx::addons::dlss5::bridge::OwnedParameters ffx;
+              const auto* handle = reinterpret_cast<const NVSDK_NGX_Handle*>(std::addressof(ffx));
+              const policy::SourceScope translated(policy::Source::FFX, policy::ReadSettings());
+              native::RegisterCreatedFeatureLocked(handle, native::kFeatureDlss, &ffx, nullptr,
+                  {.token = 193, .source = policy::Source::FFX, .api = policy::Api::DX12,
+                   .output_width = 8, .output_height = 8, .device = output.device});
+              ffx.Set(NVSDK_NGX_Parameter_Output, native_motion.Get());
+              ffx.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, 5u);
+              ffx.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 4u);
+              const auto observe_ffx = [&](NVSDK_NGX_Result result) {
+                current.standalone_source_begin_ns = current.application_time_ns;
+                auto receipt = native::BeginStandaloneSrObservation(true);
+                receipt.Finish(result);
+                native::ObserveGameSrEvaluation(handle, &ffx, result, &receipt);
+                if (NVSDK_NGX_SUCCEED(result)) native::ObserveSrWithoutNr(gpu.list.Get(), handle, &ffx, true, receipt);
+                ++current.application_sequence;
+                current.application_time_ns = native::SteadyNowNs();
+                return receipt.returned_ns;
+              };
+              observe_ffx(NVSDK_NGX_Result_Fail);
+              Check(!native::RecentNativeGameCall12(current, current.application_time_ns),
+                    "a failed FFX dispatch does not publish a translated call");
+              const auto returned_ns = observe_ffx(NVSDK_NGX_Result_Success);
+              native::NativeOutput12 history;
+              const auto status = native::DescribeSrOutput({}, current.application_time_ns, &current, nullptr, &history);
+              Check(status.last_call && !status.in_game_write && !status.sr_token && !status.device
+                        && std::string_view(status.path ? status.path : "") == "Last DLSS SR call"
+                        && std::string_view(status.detail ? status.detail : "") == "FSR -> DLSS SR"
+                        && status.size.render_width == 5 && status.size.render_height == 4
+                        && status.size.output_width == 8 && status.size.output_height == 8
+                        && history.observation.returned_ns == returned_ns && !history.sequence
+                        && !current.present_sr_activity.observation.exact_output
+                        && !current.present_sr_activity.observation.size.Valid()
+                        && !native::LastConfirmedNativeOutput12(current, current.application_time_ns),
+                    "FFX exposes its evaluated subrect as diagnostics without claiming output or size control");
+              const auto saved_output = current.application_output;
+              ++current.application_output.generation;
+              Check(!native::RecentNativeGameCall12(current, current.application_time_ns),
+                    "a replacement swapchain generation cannot inherit the FFX call");
+              current.application_output = saved_output;
+              Check(!native::RecentNativeGameCall12(current, returned_ns + scene::MAX_AGE_NS + 1),
+                    "the FFX diagnostic expires with the original evaluation");
+              native::ForgetSourceHandleLocked(handle);
+              Check(!native::RecentNativeGameCall12(current, current.application_time_ns),
+                    "retirement removes the FFX diagnostic without clearing unrelated streams");
+              native::last_game_call12 = {};
+            }
             struct SourceToken final : sl::FrameToken {
               uint32_t index = 31;
               operator uint32_t() const override { return index; }

@@ -3035,8 +3035,28 @@ inline const NativeOutput12* RecentNativeGameCall12(const PresentStream& stream,
       || veto.owner != output_framerate::FindPresentColorOwnerForRoute(stream.application_output)
       || (observed.sr_token && veto.sr_token != observed.sr_token)) return nullptr;
   const auto entry = create_contracts.find(reinterpret_cast<const NVSDK_NGX_Handle*>(call.source.handle));
-  if (entry == create_contracts.end() || entry->second.source_generation != call.source.generation) return nullptr;
+  if (entry == create_contracts.end() || entry->second.source_generation != call.source.generation
+      || (observed.source == sr::Source::FFX && entry->second.sr_binding.token != observed.sr_token)) return nullptr;
   return &call.value;
+}
+
+inline void RecordUnlinkedFfxCall12(const NVSDK_NGX_Handle* handle, StandaloneSrObservation observation,
+                                    uintptr_t device, uintptr_t color) {
+  if (observation.source != sr::Source::FFX || !observation.sr_token || !device || !color
+      || observation.returned_ns <= last_game_call12.value.observation.returned_ns
+      || observation.configuration != configuration_generation.load(std::memory_order_relaxed)) return;
+  const auto entry = create_contracts.find(handle);
+  if (entry == create_contracts.end() || !entry->second.source_type_confirmed || !entry->second.source_generation
+      || entry->second.source_feature != kFeatureDlss) return;
+  const auto status = sr::Snapshot();
+  if (!status.active || status.source != sr::Source::FFX || status.api != sr::Api::DX12
+      || status.device != device || status.token != observation.sr_token || status.evaluated_ns != observation.returned_ns) return;
+  if (!status.render_confirmed) observation.size = {};
+  // Preserve this translated Evaluate for the last-call display. The
+  // device-wide veto carries no presentation, geometry or control rights.
+  last_game_call12 = {.value = {.observation = observation, .status = status, .driver = sr::DriverSnapshot()},
+      .source = {.handle = reinterpret_cast<uintptr_t>(handle), .generation = entry->second.source_generation,
+                 .device = device, .resource = color}};
 }
 
 inline void ObserveSuccessfulD3D12SrOutput(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters,
@@ -3098,7 +3118,15 @@ inline void ObserveSuccessfulD3D12SrOutput(const NVSDK_NGX_Handle* handle, const
     }
   }
   auto observed = observation;
-  if (owner && PresentSrRequested()) observed.Describe(handle, parameters);
+  const auto* translated = sr::SourceScope::current;
+  const bool ffx_call = source_owner && translated && translated->source == sr::Source::FFX;
+  if ((owner || ffx_call) && PresentSrRequested()) {
+    observed.Describe(handle, parameters);
+    if (ffx_call && !owner) {
+      RecordUnlinkedFfxCall12(handle, observed, reinterpret_cast<uintptr_t>(identity), color);
+      observed.size = {};
+    }
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (rr_generation) {
     observed.rr_generation12 = rr_generation;

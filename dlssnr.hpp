@@ -24919,9 +24919,10 @@ inline void ObserveNativeGameSrEvaluationLocked(FeatureState* contract, NVSDK_NG
     return;
   }
   if (activity && activity->returned_ns && contract->game_sr_evaluated) activity->sr_token = contract->sr_binding.token;
-  const bool native_return = activity && activity->returned_ns && api == sr::Api::DX12
-      && contract->sr_binding.source == sr::Source::NATIVE;
-  sr::ObserveEvaluation(contract->sr_binding, parameters, result, native_return ? activity->returned_ns : SteadyNowNs());
+  const auto source = contract->sr_binding.source;
+  const bool tracked_return = activity && activity->returned_ns && api == sr::Api::DX12
+      && (source == sr::Source::NATIVE || source == sr::Source::FFX);
+  sr::ObserveEvaluation(contract->sr_binding, parameters, result, tracked_return ? activity->returned_ns : SteadyNowNs());
 }
 
 inline void ObserveGameSrEvaluation(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters,
@@ -39204,9 +39205,10 @@ inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_
     if (const auto* call = RecentNativeGameCall12(*stream, now)) {
       if (native) *native = *call;
       const auto& sample = call->observation;
+      const auto* detail = sample.source == sr::Source::FFX ? "FSR -> DLSS SR"
+          : sample.size.Valid() ? nullptr : "Render size not reported";
       return {sample.rr_generation ? "Last Ray Reconstruction call" : "Last DLSS SR call",
-              sample.size.Valid() ? nullptr : "Render size not reported", sample.size,
-              false, 0, 0, sample.rr_generation != 0, true};
+              detail, sample.size, false, 0, 0, sample.rr_generation != 0, true};
     }
     if (upstream) return {"Game or mod", "Waiting for evidence"};
     if (stream->present_sr == PresentSrChoice::GAME_TEMPORAL) return {"Temporal pass unconfirmed"};
@@ -39407,7 +39409,8 @@ inline void DrawUnifiedDlssSr(const ui::PanelText& text, reshade::api::effect_ru
   const auto capability = CurrentSizeCapability(status, output, now);
   if (requested) {
     DrawDlssSrPreset(text);
-    DrawSrResolution(text, capability, status.source, output.size);
+    const auto current_size = output.last_call && !output.sr_token ? scene_feed::SrSize{} : output.size;
+    DrawSrResolution(text, capability, status.source, current_size);
   }
   if (output.path && !last_rr_only && !output.last_call) {
     ui::RowLabel("Current SR path", "Present cannot lower the game's rendering resolution.", true);
