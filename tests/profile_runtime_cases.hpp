@@ -294,13 +294,48 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
   settle();
   Check(encoded(profile::state) == empty_state && profile::Snapshot() == initial,
         "Selecting empty custom Slot never clears running settings.");
+  const auto original_guides = runtime::ReadPresentRestoreRaw("NRPresentGuides");
+  const auto original_guide_value = runtime::preset_ui::ReadSetting("NRPresentGuides");
   for (const int index : {1, 2}) {
     Check(profile::ApplySnapshot({{"NRPresentGuides", 2u}}, &error), "Set distinct previous depth and motion preference.");
     select(index);
-    Check(profile::Snapshot()["NRPresentGuides"] == 0u
-              && runtime::preset_ui::ReadSetting("NRPresentGuides") == 0u,
-          "Present official recipes apply optional guides rather than inheriting the previous setting.");
+    Check(!profile::Snapshot().contains("NRPresentGuides") && runtime::preset_ui::ReadSetting("NRPresentGuides") == 2u,
+          "A new Present recipe keeps the game's explicit guide preference.");
   }
+  auto old_guides = profile::Snapshot();
+  old_guides["NRPresentGuides"] = 0u;
+  const auto prior_taa = runtime::kSetSceneTaa.Get();
+  commit(runtime::kSetSceneTaa, 1.f);
+  profile::Assign(3, old_guides);
+  settle();
+  select(3);
+  Check(runtime::preset_ui::ReadSetting("NRPresentGuides") == 0u && disk().slots[3].snapshot.at("NRPresentGuides") == 0u,
+        "An explicit optional guide value survives a legacy Slot switch and disk save.");
+  Check(runtime::kSetSceneTaa.Get() == 1.f && !disk().slots[3].snapshot.contains("NRSceneTAA"),
+        "A legacy Slot does not overwrite or absorb the game's experimental TAA preference.");
+  commit(runtime::kSetSceneTaa, prior_taa);
+  profile::Request(profile::Action::UNDO);
+  settle();
+  Check(runtime::preset_ui::ReadSetting("NRPresentGuides") == 2u,
+        "Undoing a legacy Slot restores the previous guide preference.");
+  Check(profile::ApplySnapshot(Json::object(), &error, true) && !runtime::ReadPresentRestoreRaw("NRPresentGuides"),
+        "Start with the legacy guide key absent.");
+  select(3);
+  Check(runtime::ReadPresentRestoreRaw("NRPresentGuides") == "0",
+        "A legacy Slot materializes explicit zero over an absent guide key.");
+  profile::Request(profile::Action::UNDO);
+  settle();
+  Check(!runtime::ReadPresentRestoreRaw("NRPresentGuides")
+            && runtime::preset_ui::ReadSetting("NRPresentGuides") == runtime::defaults::kPresentGuides,
+        "Undoing a legacy Slot restores the missing guide key and its runtime fallback.");
+  select(3);
+  commit(runtime::kSetPresentGuides, 1.f);
+  commit(runtime::kSetIntensity, 0.475f);
+  settle();
+  Check(disk().slots[3].snapshot.at("NRPresentGuides") == 0u && runtime::preset_ui::ReadSetting("NRPresentGuides") == 1u,
+        "Later pipeline changes never overwrite the saved legacy override.");
+  Check(profile::ApplySnapshot({{"NRPresentGuides", original_guide_value}}, &error, !original_guides),
+        "Restore the source preference independently of NR profiles.");
   seed();
 
   auto legacy_custom = profile::Snapshot();

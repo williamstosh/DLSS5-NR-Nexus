@@ -212,7 +212,7 @@
         "Quality and Multi-Pass share exactly the same reset document.");
   for (const auto& [key, value] : standard_balanced.items()) {
     Check(adapter::DefaultsDocument(0).settings.at(key) == value,
-          "Picture reset includes every immutable Balanced profile field, including inactive passes and guides.");
+          "Picture reset includes every immutable Balanced profile field, including inactive passes.");
   }
   for (int target = 0; target < 3; ++target) {
     const auto document = adapter::DefaultsDocument(target);
@@ -225,7 +225,7 @@
       const auto& expected = picture && managed ? standard_balanced : full_defaults.settings;
       Check(expected.contains(key) && expected.at(key) == value,
             "Picture defaults use the official Balanced recipe; independent fields retain their registered fallback.");
-      Check(rule != nullptr && (picture ? (managed || key == "NeuralUplift" || game_quality)
+      Check(rule != nullptr && (picture ? managed
                                        : !game_quality && rule->category != presets::FieldRule::QUALITY
                                          && rule->category != presets::FieldRule::MULTIPASS && key != "NeuralUplift"),
             "Page ownership follows the combined picture/default registry contract.");
@@ -250,9 +250,9 @@
     }
   }
 
-  Check(adapter::DefaultsDocument(0).settings.contains("NeuralUplift")
+  Check(!adapter::DefaultsDocument(0).settings.contains("NeuralUplift")
             && !adapter::DefaultsDocument(2).settings.contains("NeuralUplift"),
-        "The shared picture NR master switch is not owned by Advanced despite the legacy General category.");
+        "Neither the NR profile nor Advanced resets the game preset's master switch.");
 
   // Reproduce the game report with the official Max two-pass setup and a
   // custom two-pass Slot. Each callable page reset must restore the complete
@@ -320,11 +320,12 @@
     for (const auto* setting : runtime::kHdrSettings) {
       Check(backup.settings.at(setting->key) == output.settings.at(setting->key)
                 && !shared.settings.contains(setting->key) && !profile::Managed(setting->key)
-                && !advanced.settings.contains(setting->key) && quality.settings.at(setting->key) == setting->fallback,
-            "HDR stays game-specific across profiles and belongs to Quality reset and full backup.");
+                && !advanced.settings.contains(setting->key) && !quality.settings.contains(setting->key)
+                && full_defaults.settings.at(setting->key) == setting->fallback,
+            "HDR stays game-specific across profiles and belongs to full reset and full backup.");
     }
-    Check(adapter::Apply(quality, true, false, &error) && !renodx::addons::dlss5::hdr::Requested(),
-          "Quality reset turns HDR conversion off.");
+    Check(adapter::Apply(quality, true, false, &error) && renodx::addons::dlss5::hdr::Requested(),
+          "Quality reset preserves explicit HDR conversion.");
   }
   {
     const presets::Document legacy{.scope = presets::Scope::FULL, .settings = {{"NRDLSSSRQuality", 3u}}};
@@ -333,7 +334,8 @@
           "A legacy mode selects the editor without enabling a global ratio.");
     const presets::Document ratios{
         .scope = presets::Scope::FULL,
-        .settings = {{"NRUnifiedDLSSSR", true}, {"NRDLSSSRPreset", 11u}, {"NRDLSSSRQuality", 7u},
+        .settings = {{"NRUnifiedDLSSSR", true}, {"NRSceneTAA", true},
+                     {"NRDLSSSRPreset", 11u}, {"NRDLSSSRQuality", 7u},
                      {"NRDLSSSRUnifiedRatio", true}, {"NRDLSSSRGlobalRatio", 6000u},
                      {"NRDLSSSRRatioPerformance", 5000u}, {"NRDLSSSRRatioBalanced", 0u},
                      {"NRDLSSSRRatioQuality", 6667u}, {"NRDLSSSRRatioUltraPerformance", 3333u},
@@ -342,10 +344,16 @@
                      {"NRVideoSRMode", 1u}, {"NRVideoSRQuality", 4u}, {"NRVideoSRVulkanInput", 50u},
                      {"NRVideoSRStrength", 0u}, {"NRVideoSRPassesBefore", 4u}}};
     Check(adapter::Apply(ratios, false, false, &error) && adapter::ReadSetting("NRDLSSSRQuality") == 3u
+              && adapter::ReadSetting("NRSceneTAA") == false
               && adapter::ReadSetting("NRDLSSSRUnifiedRatio") == false && adapter::ReadSetting("NRVideoSRMode") == 0u
               && adapter::ReadSetting("NRVideoSRVulkanInput") == 100u,
           "A full import without compatibility settings keeps the game's SR configuration.");
     Check(adapter::Apply(ratios, true, false, &error), "Apply independent SR ratios and the explicit global switch.");
+    Check(full_defaults.settings.at("NRSceneTAA") == false && adapter::ReadSetting("NRSceneTAA") == true
+              && adapter::Apply({.scope = presets::Scope::FULL, .settings = {{"NRUnifiedDLSSSR", true}}},
+                                true, false, &error)
+              && adapter::ReadSetting("NRSceneTAA") == true,
+          "TAA replacement defaults off and an old Full document without the key preserves an explicit opt-in.");
     {
       namespace sr = renodx::addons::dlss5::sr;
       auto individual = ratios;
@@ -377,14 +385,14 @@
           "Round-trip a full SR backup.");
     const auto shared = adapter::Capture(presets::Scope::QUALITY_MULTIPASS, Json::object());
     const auto quality = adapter::DefaultsDocument(0);
-    Check(quality.settings.at("NRVideoSRMode") == 0u && quality.settings.at("NRVideoSRQuality") == 2u
-              && quality.settings.at("NRVideoSRStrength") == 50u && quality.settings.at("NRVideoSRPassesBefore") == 0u
-              && quality.settings.at("NRVideoSRVulkanInput") == 100u,
-          "A Quality reset restores the VSR mode, quality, strength and pass order.");
+    Check(full_defaults.settings.at("NRVideoSRMode") == 0u && full_defaults.settings.at("NRVideoSRQuality") == 2u
+              && full_defaults.settings.at("NRVideoSRStrength") == 50u && full_defaults.settings.at("NRVideoSRPassesBefore") == 0u
+              && full_defaults.settings.at("NRVideoSRVulkanInput") == 100u,
+          "A full reset restores the VSR mode, quality, strength and pass order.");
     for (const auto& [key, value] : ratios.settings.items()) {
       Check(backup.settings.at(key) == value && !shared.settings.contains(key)
-                && !profile::Managed(key) && quality.settings.contains(key),
-            "Full backups retain inactive ratios. Only the Quality page and full reset own SR settings.");
+                && !profile::Managed(key) && !quality.settings.contains(key),
+            "Full backups retain inactive ratios. The Quality reset keeps the game's SR settings.");
       if (key != "NRDLSSSRGlobalRatio" && !key.starts_with("NRDLSSSRRatio")) continue;
       const auto* rule = presets::FindRule(key);
       Check(rule && adapter::ValidateValue(*rule, 0u) && adapter::ValidateValue(*rule, 3333u)

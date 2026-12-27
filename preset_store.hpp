@@ -29,7 +29,8 @@ namespace renodx::addons::dlss5::presets {
 
 using Json = nlohmann::json;
 
-enum class Scope { QUALITY, QUALITY_MULTIPASS, FULL };
+// LOCAL_PIPELINE is only for explicit in-game actions. The file validator, reader and writer reject it.
+enum class Scope { QUALITY, QUALITY_MULTIPASS, FULL, LOCAL_PIPELINE };
 
 struct Document {
   Json metadata = Json::object();

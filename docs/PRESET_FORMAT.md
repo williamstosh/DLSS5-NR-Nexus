@@ -183,6 +183,28 @@ Auto uses RHI’s optional peak if set, otherwise the game display’s reported 
 
 规则表本身只提供元数据，不实现上述适配器。主线必须为表内非注册字段提供类型、读取、验证、应用和持久化；未接入项应明确显示不支持，不能宣称 full 已完整恢复。完整备份仍只覆盖允许的插件设置，不保证跨游戏、API、SDR/HDR 或运行时版本兼容；建议在预览中明确显示兼容项和重启要求。
 
+## Game presets and NR profiles / 全链路预设与 NR 画质方案
+
+**Development build.** A game preset applies the previewed settings once. It can change the NR switch, SR or VSR, frame generation, SDR-to-HDR conversion and input selection. The six NR profiles keep their own model, quality and pass settings. Restoring Quality or Multi-Pass leaves the game preset settings alone. Full backups store individual settings using schema 1. There is no persistent preset name that can reapply a recommendation on startup.
+
+| Full compatibility field | Meaning |
+| --- | --- |
+| `NRSceneMotionPolicy` | Integer `0` chooses the best available motion source. With estimation enabled, `1` uses estimated motion while retaining usable game depth. |
+| `NRSceneTAA` | Boolean, off by default. Experimental game TAA replacement requires Unified DLSS SR and a verified game pass. Turn off DLAA (Estimated Motion). Older backups and NR profiles that omit this switch keep your current choice. |
+| `NRPresentGuides` | Integer `0` Optional, `1` Required, `2` Never. An old profile or Full backup that explicitly contains this key, including `0`, keeps its meaning. |
+
+**Restore automatic sources** sets `NRSceneMotionPolicy` and `NRPresentGuides` to `0` and enables optical flow estimation. It leaves game FG input and the selected algorithm alone. The optical flow switch (`NRTemporalGuideEstimation`) is local and stays out of shared files, including Full backups. Turning it off leaves the saved motion preference dormant. A missing field keeps the current value. An explicit zero remains a choice. A new NR profile omits these fields. Importing a Full backup changes these three fields only when compatibility settings are included.
+
+**开发版本。** 全链路预设按预览一次性应用 NR 总开关、SR 或 VSR、补帧、SDR 转 HDR 和输入来源。六个 NR 槽独立保存模型、画质和叠层设置。恢复画质或叠层默认值会保留全链路设置。完整备份沿用 schema 1，保存各项实际选择，启动时不会按预设名称重新应用推荐。
+
+| 完整备份中的兼容字段 | 含义 |
+| --- | --- |
+| `NRSceneMotionPolicy` | 整数。设为 `0` 自动选择运动来源。开启估算时，设为 `1` 只使用估算运动，保留可用的游戏深度。 |
+| `NRSceneTAA` | 布尔值，默认关闭。实验性替换游戏 TAA 需要开启「统一 DLSS 超分」，且只作用于已验证的游戏渲染阶段。请关闭「DLAA（估算运动）」。旧备份和 NR 槽缺少此项时保留当前选择。 |
+| `NRPresentGuides` | 整数。`0` 可选、`1` 必需、`2` 从不使用。旧方案或完整备份中明确保存的值仍有效，包括 `0`。 |
+
+**恢复自动取源**将 `NRSceneMotionPolicy` 和 `NRPresentGuides` 设为 `0` 并开启光流估算，保留游戏补帧输入协议和已选算法。光流估算开关（`NRTemporalGuideEstimation`）只在本机保存，完整备份也不携带它。关闭后仍保留运动来源偏好，暂不生效。缺键保留当前值，显式零值按保存值应用。新建 NR 方案不携带这些字段。导入完整备份时，只有选择兼容性设置才会应用表中三项设置。
+
 ## 当前游戏的六 Slot
 
 Slot 不是共享预设 schema 的扩展。独立文件为 `%LOCALAPPDATA%\NR Nexus\Profiles\<32hex-id>\slots.json`，实现见 [profile_store.hpp](../profile_store.hpp)、[profile_templates.hpp](../profile_templates.hpp) 和 [profile_runtime.hpp](../profile_runtime.hpp)。0.1.0 包不包含此功能；0.2.0已通过 Release／Debug 构建及受影响自动化检查，实机交互与画质仍待验收。
@@ -193,9 +215,9 @@ manifest 严格包含 `format="nr-nexus-profiles"`、`schema_version=1`、无符
 
 Resource strategies use the adjacent `slots.json.resource-strategy.json`. The new key stays out of the main file's `last_applied`, `snapshot` and `overrides`, so v0.6.0 can still read and write the actual `slots.json`. Newer versions restore explicit 0 or 1–3 only when the extension matches the main file. A missing, damaged or stale extension leaves existing profiles usable with strategy 0. Back up both files to preserve the new setting. Shared presets continue to carry the quality field directly.
 
-所有配置对象均须通过 runtime 的 Slot 管理白名单（`QUALITY`／`MULTIPASS`，以及 `COMPATIBILITY` 中的 `NRPresentGuides`）及类型／范围验证，包含未启用层的保存值。`NRPresentGuides` 随方案保存 Present 的深度／运动策略；旧自定义快照缺少该键时保留当前值。未知字段不静默删除：非法文件拒读／拒写，非法解析结果拒绝应用并保留原文件。这里比共享预设中可保留的未知 `settings` 更严格。沿用 256 KiB、深度 8、每个配置对象最多 512 项、严格 UTF-8、重复键及字符串限制；未知 manifest／Slot 键、未来 schema 拒绝，未来 `template_version` 拒绝应用。
+所有配置对象均须通过槽位白名单及类型、范围验证，包含未启用层的保存值。新槽仅管理 `QUALITY` 和 `MULTIPASS`。旧槽保留已有的 `NRPresentGuides`，官方槽中显式 `overrides` 优先于 `snapshot`。以后调整全链路设置不会覆盖旧槽中的选择。发现非法字段时拒绝读写或应用，保留原文件。这里比共享预设中可保留的未知 `settings` 更严格。沿用 256 KiB、深度 8、每个配置对象最多 512 项、严格 UTF-8、重复键及字符串限制。未知 manifest／Slot 键和未来 schema 会被拒绝，未来 `template_version` 无法应用。
 
-官方值从实际注册的 Setting fallback 构建模板，再合并本 Slot 显式 overrides；自定义直接使用 snapshot。当前官方模板版本为 3：Lite 为 Render／B／75%，Balanced 为 Present／B／67%，Max 为 Present A／B 两层／100%，第 1 层使用电影感，第 2 层使用默认风格，两层角色遮罩及角色／皮肤 0.80／0.50。官方模板升级只刷新官方 Slot 的派生快照并保留显式 overrides；三个自定义 Slot 不参与迁移。这些初始配方已随安装包提供，画质和性能仍需按具体游戏与设置比较。
+官方值从实际注册的 Setting fallback 构建模板，再合并本 Slot 显式 overrides。自定义槽直接使用 snapshot。当前官方模板版本为 4。Lite 为 Render／B／75%，Balanced 为 Present／B／67%，Max 为 Present A／B 两层／100%，第 1 层使用电影感，第 2 层使用默认风格，两层角色遮罩及角色／皮肤 0.80／0.50。官方模板升级会保留显式 overrides，自定义槽沿用已有选择。画质和性能仍需按具体游戏与设置比较。
 
 INI 的 `ProfileGameId` 是随机 128 位身份，以 32 位十六进制定位目录；runtime 的 `owner` 为小写 EXE 路径 UTF-16 字节的 SHA-256 摘要（64 位十六进制），不是原始路径，也不是可分享预设字段。迁移安装位置或复制 INI 后若 owner 不符，会创建新 ID、复制 Slot 数据并保留当前游戏配置，不自动应用；不承诺自动合并不同商店／安装版本。首次升级不自动套用官方模板；重启仅在运行配置与 `last_applied` 匹配时恢复选中关联，外部重载导致配置变化时解除关联而不捕获为 override。
 

@@ -440,6 +440,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
   check(!registry["expected"].empty(), "UI snapshot selection is empty");
   runtime::ui_classic_layout = false;
   ui::expand_all_sections = false;
+  // The loader regression that precedes capture applied a different synthetic preset.
+  manager::undo.clear();
+  manager::notice.clear();
+  manager::active_name.clear();
+  manager::active_settings = Json::object();
   runtime::hook_point = runtime::kHookPresent;
   runtime::stack_passes = 4;
   runtime::pass_follow[0] = false;
@@ -501,6 +506,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     if (std::find(registry["expected"].begin(), registry["expected"].end(), scenario.id)
         == registry["expected"].end()) continue;
     const bool round_seven = scenario.action.starts_with("r7-");
+    const bool scene_quality = scenario.id == "r7-quality-expanded" || scenario.id == "quality-expanded";
     const bool sr_snapshot = scenario.action == "r7-dlss-sr";
     const bool video_sr_snapshot = scenario.action == "r7-video-sr";
     const bool hdr_snapshot = scenario.action == "r7-sdr-hdr";
@@ -615,6 +621,28 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
     }
     const auto profile_state_before = profile::state;
+    const auto saved_dx11_route = runtime::dx11_route.load();
+    const bool saved_dx11_swapchain = runtime::d3d11_swapchain_seen.load();
+    const bool saved_dx12_swapchain = runtime::d3d12_swapchain_seen.load();
+    const bool saved_dx12_present = runtime::d3d12_present_seen.load();
+    if (scene_quality) {
+      // Keep the DX12 receipt scenarios separate. These two Quality views show a native DX11 session.
+      runtime::dx11_route = runtime::kDx11RouteNative;
+      runtime::d3d11_swapchain_seen = true;
+      runtime::d3d12_present_seen = false;
+      runtime::d3d12_swapchain_seen = false;
+      if (!round_seven) {
+        for (const auto* setting : {&runtime::kSetUnifiedDlssSr, &runtime::kSetSceneTaa, &runtime::kSetNativeDlaa,
+                                    &runtime::kSetTemporalGuideEstimation, &runtime::kSetSceneMotionPolicy}) {
+          round_seven_restore.emplace_back(setting, setting->Get());
+        }
+      }
+      runtime::kSetUnifiedDlssSr.Store(1.f);
+      runtime::kSetSceneTaa.Store(0.f);
+      runtime::kSetNativeDlaa.Store(0.f);
+      runtime::kSetTemporalGuideEstimation.Store(1.f);
+      runtime::kSetSceneMotionPolicy.Store(scenario.language == 14 ? 1.f : 0.f);
+    }
     monitor_fixture = nullptr;
     synthetic_monitor_standalone = false;
     synthetic_monitor_independent = false;
@@ -1524,6 +1552,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     const auto setting_value_id = [](const ImGuiWindow* window, const runtime::Setting& setting) {
       return ImHashStr("##value", 0, ImHashStr(setting.key, 0, window->ID));
     };
+    // The diagnostics disclosure also has a read-only "FG input" row.
+    const auto fg_input_visible = [&](const ImGuiWindow* window) {
+      const auto group = setting_value_id(window, runtime::kSetFgInput);
+      return items.contains(group) || items.contains(ImHashStr(ui::Tr("Nexus FG"), 0, group));
+    };
     const auto popup_option = [&](const char* label) -> Item {
       const auto match = std::ranges::find_if(items, [&](const auto& entry) {
         const auto& item = entry.second;
@@ -2279,10 +2312,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto previous_hotkey = runtime::fg_toggle_hotkey.exchange(VK_F2);
       settle();
       const auto top_switch = ImHashStr("##value", 0, ImHashStr(runtime::kSetIndependentFg.key, 0, fg_window->ID));
+      const auto input_fold = ImHashStr("fg_input_protocol", 0, fg_window->ID);
+      check(items.contains(top_switch) && items.contains(input_fold) && !fg_input_visible(fg_window),
+            "The FG switch is available while the protocol picker starts collapsed.");
+      click(items.at(input_fold));
+      fit_settings_page();
       const auto input_label = std::ranges::find_if(rendered_text, [&](const auto& item) {
         return item.window == fg_window && item.text == ui::Tr("FG input");
       });
-      check(input_label != rendered_text.end() && items.at(top_switch).rect.Min.y < input_label->rect.Min.y,
+      check(fg_input_visible(fg_window) && input_label != rendered_text.end()
+                && items.at(top_switch).rect.Min.y < input_label->rect.Min.y,
             "FG switch precedes input");
       check(shows(scenario.language == 14 ? "帧生成" : "Enable frame generation"),
             "the primary switch names the action rather than the underlying backend");
@@ -3618,12 +3657,15 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         fit_settings_page();
         check(fg_method_preview == "Intel SDK", "a stale 3/1 receipt belonging to a different writer does not select Streamline");
         const auto before_input = runtime::ReadFgRouteRaw();
+        if (!fg_input_visible(settings)) {
+          click(items.at(ImHashStr("fg_input_protocol", 0, settings->ID)));
+          fit_settings_page();
+        }
         for (auto api : {reshade::api::device_api::d3d11, reshade::api::device_api::d3d12, reshade::api::device_api::vulkan}) {
           fg_runtime->device.api = api;
           fit_settings_page();
           const auto group = setting_value_id(settings, runtime::kSetFgInput);
-          check(items.contains(group) || items.contains(ImHashStr(ui::Tr("Nexus FG"), 0, group)),
-                "the production FG input field remains visible on DX11, DX12 and Vulkan when Nexus FG is selected");
+          check(fg_input_visible(settings), "the expanded FG input picker works on DX11, DX12 and Vulkan");
           if (api != reshade::api::device_api::d3d12) {
             check(!items.contains(ImHashStr(ui::Tr("DLSS-G"), 0, group))
                       && !items.contains(ImHashStr(ui::Tr("FSR FG"), 0, group)),
@@ -3895,6 +3937,32 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     } else if (fg_motion_snapshot) {
       using Size = renodx::addons::dlss5::temporal_backend::NvofAnalysisSize;
       const auto& estimator = runtime::kSetMotionEstimator;
+      const auto& motion_source = runtime::kSetSceneMotionPolicy;
+      const auto previous_source = motion_source.Get();
+      const auto saved_source = runtime::ReadPresentRestoreRaw(motion_source.key);
+      motion_source.Store(motion_source.fallback);
+      check(WritePrivateProfileStringA(runtime::kConfigSection, motion_source.key, nullptr, ".\\ReShade.ini")
+                && !runtime::ReadPresentRestoreRaw(motion_source.key),
+            "the synthetic game starts with no source override");
+      fit_settings_page();
+      const auto source_fold = ImHashStr("scene_motion_policy", 0, settings->ID);
+      if (!(items.at(source_fold).status & ImGuiItemStatusFlags_Opened)) {
+        click(items.at(source_fold));
+        fit_settings_page();
+      }
+      choose_setting(settings, motion_source, "Auto");
+      check(!runtime::PreferEstimatedMotion() && runtime::ReadPresentRestoreRaw(motion_source.key) == "0",
+            "clicking implicit Auto stores an explicit default");
+      choose_setting(settings, motion_source, "Estimated only");
+      check(runtime::PreferEstimatedMotion() && runtime::ReadPresentRestoreRaw(motion_source.key) == "1",
+            "estimated motion is an independent opt-in");
+      choose_setting(settings, motion_source, "Auto");
+      check(!runtime::PreferEstimatedMotion() && runtime::ReadPresentRestoreRaw(motion_source.key) == "0",
+            "automatic motion can be restored from the advanced controls");
+      motion_source.Store(previous_source);
+      check(WritePrivateProfileStringA(runtime::kConfigSection, motion_source.key,
+                                       saved_source ? saved_source->c_str() : nullptr, ".\\ReShade.ini") != FALSE,
+            "restore the synthetic game's source preference");
       const auto expect_estimator = [&](uint32_t stored, const char* active_key) {
         check(estimator.Get() == static_cast<float>(stored)
                   && runtime::ReadPresentRestoreRaw(estimator.key) == std::to_string(stored) && shows_temporal_text(ui::Tr(active_key)),
@@ -5232,6 +5300,29 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     capture(scenario.id.c_str(), diagnostic, false);
     Json regions = Json::object();
+    if (scene_quality) {
+      const auto& pipeline = items.at(ImHashStr("pipeline_preset", 0, settings->ID)).rect;
+      const auto& restore = items.at(ImHashStr("###restore_sources", 0, ImHashStr("pipeline", 0, settings->ID))).rect;
+      const auto profiles = custom_slot_button(5).rect;
+      const auto& taa = items.at(setting_value_id(settings, runtime::kSetSceneTaa));
+      const auto source = setting_value_id(settings, runtime::kSetSceneMotionPolicy);
+      const auto& automatic = items.at(ImHashStr(ui::Tr("Auto"), 0, source)).rect;
+      const auto& estimated = items.at(ImHashStr(ui::Tr("Estimated only"), 0, source)).rect;
+      // Equal-width slots can end a fraction of a pixel past the integer scissor edge.
+      auto visible = settings->InnerClipRect;
+      visible.Expand(.5f);
+      check(pipeline.Max.y <= restore.Min.y && restore.Max.y < profiles.Min.y
+                && visible.Contains(restore) && visible.Contains(profiles),
+            "game preset actions and NR profiles coexist on the expanded quality page");
+      check(runtime::Dx11NativeRoute() && runtime::D3D11OnlySession() && !taa.disabled
+                && runtime::kSetSceneTaa.Get() == 0.f && visible.Contains(taa.rect),
+            "the DX11 TAA replacement switch is visible, interactive and off by default");
+      check(visible.Contains(automatic) && visible.Contains(estimated)
+                && automatic.Max.x <= estimated.Min.x && runtime::PreferEstimatedMotion() == (scenario.language == 14),
+            "both automatic and estimated motion choices are visible in the production control");
+      regions["game_preset"] = {settings->InnerRect.Min.x, pipeline.Min.y, settings->InnerRect.Max.x, profiles.Max.y};
+      regions["scene_controls"] = {settings->InnerRect.Min.x, taa.rect.Min.y, settings->InnerRect.Max.x, estimated.Max.y};
+    }
     if (hans_advanced) {
       const auto label = std::ranges::find_if(rendered_text, [&](const auto& text) {
         return text.window == settings && text.text == ui::Tr("HAnS strength");
@@ -6057,6 +6148,12 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     }
     if (!ImGui::GetCurrentContext()->OpenPopupStack.empty()) ImGui::ClosePopupToLevel(0, true);
     for (const auto& [setting, value] : round_seven_restore) setting->Store(value);
+    if (scene_quality) {
+      runtime::dx11_route = saved_dx11_route;
+      runtime::d3d11_swapchain_seen = saved_dx11_swapchain;
+      runtime::d3d12_swapchain_seen = saved_dx12_swapchain;
+      runtime::d3d12_present_seen = saved_dx12_present;
+    }
     if (sr_snapshot) {
       renodx::addons::dlss5::sr::Forget(renodx::addons::dlss5::sr::Snapshot());
     }

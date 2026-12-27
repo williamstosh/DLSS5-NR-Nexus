@@ -172,7 +172,7 @@ inline MfgRatePreference MfgRate(const Raw& raw) {
   constexpr std::array rate_keys{"NRDLSSMFGDynamic", "NRDLSSMFGMultiplier", "NRDLSSMFGDynamicTarget", "NRDLSSMFGDynamicMaximum"};
   const bool has_rate = std::ranges::any_of(rate_keys, [&](auto key) { return raw.contains(key); });
   const auto backend = Number(raw, "NRIndependentFGBackend", 0, 3);
-  const bool legacy = backend == 1 && Number(raw, "NRIndependentXeFGStreamline", 0, 1) == 1;
+  const bool legacy = backend == 1u && Number(raw, "NRIndependentXeFGStreamline", 0, 1) == 1u;
   constexpr std::array local_rates{"NRIndependentXeFGFrames", "NRIndependentXeFGDynamic",
       "NRIndependentXeFGDynamicMaxMultiplier", "NRIndependentVFGMultiplier", "NRIndependentVFGDynamic",
       "NRIndependentVFGDynamicMaxMultiplier", "NRIndependentFGDynamicTargetFps"};
@@ -226,12 +226,12 @@ inline Intent Decode(const Raw& raw, std::string_view owner = {}) {
   }
   intent.explicit_route = backend.has_value() || (!raw.contains("NRIndependentFGBackend") && model.has_value());
   intent.route = {.backend = backend.value_or(3), .model = model.value_or(1)};
-  intent.legacy_xefg_streamline = backend == 1 && Number(raw, "NRIndependentXeFGStreamline", 0, 1) == 1;
+  intent.legacy_xefg_streamline = backend == 1u && Number(raw, "NRIndependentXeFGStreamline", 0, 1) == 1u;
   if (!intent.legacy_xefg_streamline) return intent;
 
   auto& candidate = intent.candidate;
   candidate.multiplier = 1 + Number(raw, "NRIndependentXeFGFrames", 1, 5).value_or(1);
-  candidate.dynamic = Number(raw, "NRIndependentXeFGDynamic", 0, 1) == 1;
+  candidate.dynamic = Number(raw, "NRIndependentXeFGDynamic", 0, 1) == 1u;
   candidate.dynamic_maximum = Number(raw, "NRIndependentXeFGDynamicMaxMultiplier", 2, 6).value_or(4);
   const auto soft = Number(raw, "NRIndependentFGDynamicTargetFps", 0, 1'000'000);
   const auto representable = [](uint32_t fps) { return fps >= 20 && fps <= 1000; };
@@ -246,7 +246,7 @@ inline Intent Decode(const Raw& raw, std::string_view owner = {}) {
   const auto sl_fps = Number(raw, "NRStreamlineLimitFps", 0, 1000).value_or(0);
   candidate.limit_fps = (representable(sl_fps) ? sl_fps : 0);
   if (!candidate.limiter_present && !candidate.limit_fps_present) {
-    if (candidate.dynamic && Number(raw, "NRIndependentXeFGDynamicTargetLimit", 0, 1) == 1) {
+    if (candidate.dynamic && Number(raw, "NRIndependentXeFGDynamicTargetLimit", 0, 1) == 1u) {
       if (soft && representable(*soft)) candidate.linked_limit_fps = *soft;
     } else if (const auto cap = Number(raw, "NRIndependentFGOutputFps", 20, 1000)) {
       candidate.limit_fps = *cap;

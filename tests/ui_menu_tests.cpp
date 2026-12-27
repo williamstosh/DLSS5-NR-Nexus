@@ -626,9 +626,9 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
       const auto advanced = adapter::DefaultsDocument(2);
       for (const auto* field : runtime::kDlssSrSettings) {
         check(backup.settings.at(field->key) == adapter::ReadSetting(field->key)
-                  && page.settings.contains(field->key) && !advanced.settings.contains(field->key)
+                  && !page.settings.contains(field->key) && !advanced.settings.contains(field->key)
                   && !runtime::profile_ui::Managed(field->key),
-              "game-specific SR fields are backed up and reset by the Quality page");
+              "game-specific SR fields are backed up and kept by both NR and Advanced resets");
       }
       const auto* rule = presets::FindRule(preset.key);
       check(rule != nullptr && adapter::ValidateValue(*rule, 0u) && adapter::ValidateValue(*rule, 13u)
@@ -995,6 +995,61 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                   && runtime::kSetUnifiedDlssSr.Get() == 1.f && runtime::kSetSceneTaa.Get() == 1.f,
               "The two scene controls expose the loaded opt-ins with optical flow and unified SR enabled");
         const bool paired_session = std::getenv("NR_NEXUS_MONITOR_SESSION_ONLY") != nullptr;
+        if (paired_session) {
+          namespace pipeline = renodx::addons::dlss5::pipeline_preset;
+          namespace feed = renodx::addons::dlss5::scene_feed;
+          namespace presets = renodx::addons::dlss5::presets;
+          using enum pipeline::Goal;
+          const auto profile = runtime::profile_ui::Snapshot();
+          const auto route = runtime::ReadFgRouteRaw();
+          check(pipeline::FirstEnable(true, {}) && !pipeline::FirstEnable(false, {}) && !pipeline::FirstEnable(true, route),
+                "First-enable selection respects loaded FG choices and existing installations");
+          const feed::OutputIdentity scene_output{.swapchain = 1, .device = 2, .view = 3, .generation = 4};
+          const auto observe_pair = [&](uint64_t sequence, int64_t now_ns) {
+            const feed::Frame frame{.output = scene_output,
+                                    .source = {.source = 5, .generation = 1, .sequence = sequence},
+                                    .time = {.ticks = now_ns, .clock = 1}, .region = {.width = 1920, .height = 1080}};
+            const auto plan = feed::Resolve(frame, {.fg = true},
+                {.motion = true, .depth = true, .jitter = true, .exact_view = true});
+            feed::Observe(frame, scene_output.generation, plan, now_ns);
+            feed::Record(scene_output, scene_output.generation, sequence, feed::Consumer::FG,
+                         feed::Source::GAME, feed::Source::GAME);
+          };
+          constexpr int64_t first_ns = 100;
+          check(feed::AvailabilityAt(feed::Read(scene_output), first_ns) == feed::Availability::UNKNOWN,
+                "An unobserved game output does not prove the absence of native inputs");
+          observe_pair(1, first_ns);
+          pipeline::Evidence evidence{.adapter = pipeline::Adapter::NVIDIA,
+                                      .availability = feed::AvailabilityAt(feed::Read(scene_output), first_ns),
+                                      .estimated_only = runtime::PreferEstimatedMotion(),
+                                      .dlss_sr = runtime::kSetUnifiedDlssSr.Get() != 0.f};
+          const auto estimated = pipeline::Recommend(evidence, BALANCED);
+          evidence.estimated_only = false;
+          const int64_t current_ns = first_ns + feed::MAX_AGE_NS + 1;
+          evidence.availability = feed::AvailabilityAt(feed::Read(scene_output), current_ns);
+          const auto stale = pipeline::Recommend(evidence, BALANCED);
+          check(evidence.availability == feed::Availability::LOST && stale
+                    && stale->algorithm == pipeline::routes::Algorithm::VFG,
+                "A stale verified pair is temporarily lost and falls back to a compatible suggestion");
+          observe_pair(2, current_ns);
+          evidence.availability = feed::AvailabilityAt(feed::Read(scene_output), current_ns);
+          feed::Forget(scene_output);
+          const auto native = pipeline::Recommend(evidence, BALANCED);
+          check(estimated && estimated->algorithm == pipeline::routes::Algorithm::VFG
+                    && native && native->algorithm == pipeline::routes::Algorithm::XESS
+                    && runtime::ReadFgRouteRaw() == route && runtime::PreferEstimatedMotion(),
+                "A recommendation can change without changing the saved route or effective source policy");
+          evidence.game_fg = true;
+          const auto target = pipeline::Settings(LOW_LATENCY, evidence, pipeline::Recommend(evidence, LOW_LATENCY));
+          std::string error;
+          check(!target.contains("NRIndependentFG") && !target.contains("NRSceneTAA")
+                    && runtime::preset_ui::Apply({.scope = presets::Scope::LOCAL_PIPELINE, .settings = target},
+                                                 true, false, &error)
+                    && !runtime::PreferEstimatedMotion() && runtime::kSetSceneTaa.Get() == 1.f
+                    && !profile.empty() && runtime::profile_ui::Snapshot() == profile && runtime::ReadFgRouteRaw() == route,
+                "Applying the game preset restores automatic motion and keeps the game FG route, TAA opt-in and NR profile");
+          std::puts("PASS game preset recommendations and NR profile isolation");
+        }
         load_theme_case((config + "NRTemporalGuideEstimation=1\n").c_str(), ui::ThemeId::CYBER_NEON);
         check(!runtime::PreferEstimatedMotion() && runtime::kSetSceneTaa.Get() == 0.f,
               "Missing scene preferences restore automatic motion with experimental TAA replacement off");

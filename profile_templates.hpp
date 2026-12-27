@@ -25,8 +25,7 @@ inline constexpr std::uint32_t kBalancedPreset = 2u;
 inline constexpr float kBalancedResolutionScale = 0.67f;
 
 constexpr bool ManagedField(const presets::FieldRule& rule) noexcept {
-  return rule.category == presets::FieldRule::QUALITY || rule.category == presets::FieldRule::MULTIPASS
-      || std::string_view(rule.key) == "NRPresentGuides";
+  return rule.category == presets::FieldRule::QUALITY || rule.category == presets::FieldRule::MULTIPASS;
 }
 
 constexpr bool UsesBalancedPageReset(int target) noexcept {
@@ -37,7 +36,7 @@ constexpr bool UsesBalancedPageReset(int target) noexcept {
 // actual registered Setting fallbacks for the Slot-managed fields only.
 inline Json Template(std::size_t index, const Json& registered_defaults) {
   if (index >= 3 || !registered_defaults.is_object()) throw std::invalid_argument("Invalid official template input.");
-  for (const auto key : {"NRHookPoint", "NRPresentGuides", "NRPasses", "NRPreset", "NRPass2Preset", "NRFollowInputRes", "NRResolutionScale",
+  for (const auto key : {"NRHookPoint", "NRPasses", "NRPreset", "NRPass2Preset", "NRFollowInputRes", "NRResolutionScale",
                          "NRStyle", "NRAutoMask", "NRSkinStructure", "NRPass2Stage", "NRPass2ResolutionMode",
                          "NRPass2ResolutionScale", "NRPass2FollowPass1", "NRPass2Style", "NRPass2AutoMask", "NRPass2Skin"}) {
     if (!registered_defaults.contains(key)) throw std::invalid_argument("Missing registered template setting.");
@@ -45,7 +44,7 @@ inline Json Template(std::size_t index, const Json& registered_defaults) {
   auto settings = registered_defaults;
   // dlssnr.hpp: Upscaled=0, Render=1, Present=2; requested model A=1, B=2.
   settings["NRHookPoint"] = (index == 0 ? 1u : kBalancedHookPoint);
-  settings["NRPresentGuides"] = 0u;  // Optional, independent of the previous profile.
+  settings.erase("NRPresentGuides");
   settings["NRPasses"] = (index == 2 ? 2u : 1u);
   settings["NRPreset"] = (index == 2 ? 1u : kBalancedPreset);
   settings["NRFollowInputRes"] = false;
@@ -79,6 +78,10 @@ inline Json Resolve(std::size_t index, const Slot& slot, const Json& registered_
   Json settings;
   if (index < 3) {
     settings = Template(index, registered_defaults);
+    // Older Slots stored this compatibility setting, including explicit Optional (0).
+    if (const auto guides = slot.snapshot.find("NRPresentGuides"); guides != slot.snapshot.end()) {
+      settings[guides.key()] = *guides;
+    }
     settings.update(slot.overrides);
   } else {
     settings = slot.snapshot;

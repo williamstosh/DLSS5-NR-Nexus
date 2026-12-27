@@ -216,6 +216,8 @@ struct Runtime {
   Api route_api = Api::UNKNOWN;
   bool scrgb = false;
   bool nonnvidia = false;
+  bool nvidia = false;
+  uint32_t streamline_max_generated = 5;
   uint32_t intel_device_max = 0;
   uint32_t intel_receiver_max = 0;
   bool current_output = false;

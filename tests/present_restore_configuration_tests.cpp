@@ -989,14 +989,44 @@ int main(int argc, char** argv) {
     if (test_case == "presets") {
       constexpr const char* PRESENT_FRAMES_KEY = "NRPresentFrames";
       {
+        namespace adapter = runtime::preset_ui;
+        namespace pipeline = renodx::addons::dlss5::pipeline_preset;
+        namespace presets = renodx::addons::dlss5::presets;
         const auto before_capture = Bytes();
-        const auto initial = runtime::preset_ui::Capture(renodx::addons::dlss5::presets::Scope::FULL, {});
+        const auto initial = adapter::Capture(presets::Scope::FULL, {});
         const auto present_frames = initial.settings.find(PRESENT_FRAMES_KEY);
         Check(Read(PRESENT_FRAMES_KEY) == "<absent>" && runtime::present_frames.load() == 0u
                   && present_frames != initial.settings.end()
                   && present_frames->is_number_integer() && *present_frames == 0u
                   && Bytes() == before_capture,
               "The absent legacy key loads Every present and Full capture exports integer zero without writing.");
+        for (const auto key : {"NRPresentGuides", "NRSceneMotionPolicy", "NRTemporalGuideEstimation",
+                               "NRIndependentFG", "NRFrameGenerationInput"}) {
+          Check(!initial.settings.contains(key), "Full capture preserves a missing source or FG choice.");
+        }
+        presets::Document automatic{.scope = presets::Scope::FULL, .settings = pipeline::AutomaticSources()};
+        std::string error;
+        Check(adapter::Apply(automatic, false, false, &error) && Bytes() == before_capture,
+              "A compatibility opt-out leaves missing source choices absent.");
+        Check(adapter::Apply(automatic, true, true, &error) && !runtime::TemporalGuideEstimationEnabled()
+                  && !runtime::ReadPresentRestoreRaw("NRTemporalGuideEstimation") && adapter::Undo(&error),
+              "An external Full preset cannot enable the local optical-flow master.");
+        automatic.scope = presets::Scope::LOCAL_PIPELINE;
+        Check(adapter::Apply(automatic, true, true, &error) && Read("NRSceneMotionPolicy") == "0"
+                  && Read("NRPresentGuides") == "0" && runtime::TemporalGuideEstimationEnabled(),
+              "Restoring sources stores explicit Auto and Optional, even at fallback values.");
+        const auto configured = adapter::Capture(presets::Scope::FULL, {});
+        for (const auto& [key, value] : automatic.settings.items()) {
+          if (key == "NRTemporalGuideEstimation") {
+            Check(!configured.settings.contains(key), "A local optical-flow opt-in is never shared.");
+            continue;
+          }
+          Check(configured.settings.at(key) == value, "Full capture retains explicit source defaults.");
+        }
+        Check(adapter::Undo(&error) && !runtime::TemporalGuideEstimationEnabled()
+                  && !runtime::ReadPresentRestoreRaw("NRTemporalGuideEstimation")
+                  && adapter::Capture(presets::Scope::FULL, {}).settings == initial.settings,
+              "Undo restores absent values and leaves unrelated settings unchanged.");
       }
       {
         namespace profile = runtime::profile_ui;
@@ -1292,13 +1322,19 @@ int main(int argc, char** argv) {
       }
       for (const auto selected_scope : {presets::Scope::QUALITY, presets::Scope::QUALITY_MULTIPASS, presets::Scope::FULL}) {
         const auto document = adapter::Capture(selected_scope, {{"name", "Scope test"}});
-        const bool implicit_auto = renodx::addons::dlss5::fg_route_config::MfgRate(runtime::ReadFgRouteRaw()).implicit_auto;
+        const auto raw = runtime::ReadFgRouteRaw();
+        const bool implicit_auto = renodx::addons::dlss5::fg_route_config::MfgRate(raw).implicit_auto;
         for (const auto& rule : presets::FieldRules()) {
           const std::string_view key(rule.key);
           const bool implicit_rate = implicit_auto
               && (key == "NRDLSSMFGMultiplier" || key == "NRDLSSMFGDynamic"
                   || key == "NRDLSSMFGDynamicTarget" || key == "NRDLSSMFGDynamicMaximum");
-          const bool expected = !implicit_rate && rule.category != Category::EXCLUDED
+          const bool omitted = key == "NRIndependentXeFGStreamline" || key == "NRIndependentVFGPreferDriverPacing"
+              || ((key == "NRPresentGuides" || key == "NRSceneMotionPolicy") && !runtime::ReadPresentRestoreRaw(rule.key))
+              || ((key == "NRIndependentFGBackend" || key == "NRDLSSMFGModel" || key == "NRStreamlineLimiter"
+                   || key == "NRStreamlineLimitFps" || key == "NRIndependentFG" || key == "NRFrameGenerationInput")
+                  && !raw.contains(key));
+          const bool expected = !omitted && !implicit_rate && rule.category != Category::EXCLUDED
                                 && (selected_scope == presets::Scope::FULL || rule.category == Category::QUALITY
                                     || (selected_scope == presets::Scope::QUALITY_MULTIPASS && rule.category == Category::MULTIPASS
                                         && (rule.pass == 0 || rule.pass <= runtime::stack_passes.load())))

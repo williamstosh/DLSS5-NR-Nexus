@@ -224,6 +224,7 @@
 #include <nlohmann/json.hpp>
 #include "preset_store.hpp"
 #include "preset_fields.hpp"
+#include "pipeline_preset.hpp"
 #include "profile_store.hpp"
 #include "profile_templates.hpp"
 #include "preset_dialog.hpp"
@@ -37326,7 +37327,8 @@ inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
 // modern one.
 inline void ToggleSetting(const ui::PanelText& text, const Setting& setting,
                           const char* label, const char* tooltip, bool wrap_label = false,
-                          uint32_t enabled_value = 1, std::optional<uint32_t> shortcut = std::nullopt) {
+                          uint32_t enabled_value = 1, std::optional<uint32_t> shortcut = std::nullopt,
+                          const std::function<void()>& on_enable = {}) {
   ImGui::PushID(setting.key);
   bool value = enabled_value == 1 ? setting.Displayed() != 0.f : setting.Displayed() == static_cast<float>(enabled_value);
   bool changed = false;
@@ -37338,7 +37340,11 @@ inline void ToggleSetting(const ui::PanelText& text, const Setting& setting,
   }
   if (tooltip != nullptr) ui::ItemTooltip("%s", text.Tr(tooltip));
   if (changed) {
-    setting.Commit(value ? static_cast<float>(enabled_value) : 0.f);
+    if (value && on_enable) {
+      on_enable();
+    } else {
+      setting.Commit(value ? static_cast<float>(enabled_value) : 0.f);
+    }
   }
   if (shortcut.has_value()) {
     ImGui::SameLine();
@@ -39084,6 +39090,11 @@ inline FrameGenerationWindow ReadFrameGenerationWindow(reshade::api::effect_runt
   if (display_device && actual.current_output) {
     const auto identity = ReadDisplayAdapterIdentity(display_device);
     actual.nonnvidia = identity.has_vendor && identity.vendor != 0x10de;
+    actual.nvidia = identity.has_vendor && identity.vendor == 0x10de;
+    if (actual.nvidia && identity.has_luid) {
+      actual.streamline_max_generated =
+          temporal_backend::standalone_xefg::streamline::Host::KnownMaximum(identity.luid).value_or(5u);
+    }
   }
   return window;
 }
@@ -39156,6 +39167,12 @@ inline FrameGenerationSwitch ProjectFrameGenerationSwitch(const reshade::api::de
               : (!fg_toggle_available || (dlss_controls && !mfg_modes && !requested))};
 }
 
+namespace profile_ui {
+// Captured from the on-disk section and live ReShade cache before migrations/defaults.
+enum class FirstInstallEvidence { UNKNOWN, EXISTING, PROVEN_EMPTY };
+}
+inline profile_ui::FirstInstallEvidence first_install_evidence = profile_ui::FirstInstallEvidence::UNKNOWN;
+
 inline output_framerate::OutputIdentity SceneOutput(reshade::api::effect_runtime* runtime) {
   const auto* device = runtime ? runtime->get_device() : nullptr;
   if (device && device->get_api() == reshade::api::device_api::vulkan && runtime->get_back_buffer_count() != 0) {
@@ -39163,6 +39180,50 @@ inline output_framerate::OutputIdentity SceneOutput(reshade::api::effect_runtime
         reinterpret_cast<VkImage>(runtime->get_current_back_buffer().handle)).output_identity;
   }
   return MatchRuntimeOutput(runtime);
+}
+
+inline pipeline_preset::Evidence ReadPipelineEvidence(reshade::api::effect_runtime* runtime,
+                                                      const ui::independent_fg_panel::Runtime& actual) {
+  namespace panel = ui::independent_fg_panel;
+  using pipeline_preset::Adapter;
+  const auto* device = (runtime ? runtime->get_device() : nullptr);
+  const bool vulkan = device && device->get_api() == reshade::api::device_api::vulkan;
+  const auto output = SceneOutput(runtime);
+  const auto signal = hdr::Snapshot();
+  return {
+      .adapter = (actual.nvidia ? Adapter::NVIDIA : actual.nonnvidia ? Adapter::OTHER : Adapter::UNKNOWN),
+      .game_fg = panel::IsExternalOwner(actual.owner) || actual.dlss_game_streamline
+          || kSetFgInput.Displayed() != 0.f || fg::input::route.Selected() != fg::input::Source::NEXUS
+          || (output && OtherFgOwnsTemporalOutput(output)),
+      .availability = (output ? scene_feed::AvailabilityAt(scene_feed::Read(output), SteadyNowNs())
+                              : scene_feed::Availability::UNKNOWN),
+      .estimated_only = PreferEstimatedMotion(),
+      .vulkan = vulkan,
+      .dlss_sr = bridge::IsCarrierProcess() || sr::enabled.load() || sr::Snapshot().active,
+      .dlaa = native_dlaa_enabled.load() != 0,
+      .hdr_sdr_output = signal.display.hdr_active && signal.state != hdr::State::NATIVE
+          && signal.state != hdr::State::EXTERNAL && signal.state != hdr::State::PRESERVED,
+      .streamline_max_generated = actual.streamline_max_generated,
+      .xess = ReadFgRouteCapabilities(actual, panel::Algorithm::XESS),
+      .vfg = ReadFgRouteCapabilities(actual, panel::Algorithm::VFG)};
+}
+
+inline void EnableFrameGeneration(const pipeline_preset::Evidence& evidence, uint32_t requested) {
+  const bool fresh = first_install_evidence == profile_ui::FirstInstallEvidence::PROVEN_EMPTY;
+  if (fresh && pipeline_preset::FirstEnable(fresh, displayed_fg_request ? displayed_fg_request->raw : ReadFgRouteRaw())) {
+    const auto choice = pipeline_preset::Recommend(evidence, pipeline_preset::Goal::BALANCED);
+    if (choice) {
+      const bool native_only = choice->algorithm == fg_route_recommendation::Algorithm::XESS
+          && !TemporalGuideEstimationEnabled() && !bridge::IsCarrierProcess();
+      requested = (native_only ? ui::independent_fg_panel::kNativeFgRequest : 1u);
+      auto changes = FgRouteSelectionChanges(choice->route, {});
+      changes[kSetIndependentFg.key] = std::to_string(requested);
+      // The route writer commits the selected model/backend together. Keep implicit Auto and any saved cap.
+      Setting::QueueInteractiveFgEdit(std::move(changes), {{&kSetIndependentFg, static_cast<float>(requested)}});
+      return;
+    }
+  }
+  kSetIndependentFg.Commit(static_cast<float>(requested));
 }
 
 inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
@@ -39181,8 +39242,11 @@ inline void ApplyFrameGenerationHotkey(reshade::api::effect_runtime* runtime) {
   if (policy.disabled) return;
   const uint32_t on = policy.OnValue();
   const bool checked = (on == 1 ? current != 0 : current == on);
-  kSetIndependentFg.Commit(checked ? 0.f : static_cast<float>(on));
-  Log(reshade::log::level::info, std::string("FG hotkey requested NRIndependentFG=") + std::to_string(checked ? 0u : on));
+  if (checked) {
+    kSetIndependentFg.Commit(0.f);
+  } else {
+    EnableFrameGeneration(ReadPipelineEvidence(runtime, window.actual), on);
+  }
 }
 
 inline FrameGenerationWindow ReadFrameGenerationMenuWindow(reshade::api::effect_runtime* runtime,
@@ -39272,6 +39336,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
   const auto policy = ProjectFrameGenerationSwitch(display_device, actual, requested_engine, mfg_modes, settings.enabled.requested);
   const auto& [window_engine, vfg_controls, xefg_controls, dlss_controls, fsr_controls, vfg_mfg_available,
                vfg_mfg_requested, incompatible_vfg, vfg_for_window, native_only, fg_toggle_available, fg_toggle_disabled] = policy;
+  const auto evidence = ReadPipelineEvidence(runtime, actual);
   ImGui::BeginDisabled(fg_toggle_disabled);
   ToggleSetting(text, kSetIndependentFg, !game_input && external
       ? "Provide inputs to external FG" : "Enable frame generation",
@@ -39281,10 +39346,12 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           : carrier ? "Bridge needs optical flow estimation for this model. VFG and Frayxel-FG can also use color alone."
           : "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
       false, policy.OnValue(),
-      external ? std::nullopt : std::optional{fg_toggle_hotkey.load()});
+      external ? std::nullopt : std::optional{fg_toggle_hotkey.load()},
+      [&] { EnableFrameGeneration(evidence, policy.OnValue()); });
   ImGui::EndDisabled();
   const auto available = fg::input::available.load(std::memory_order_acquire);
-  {
+  if (!text.modern || ui::TreeNode("fg_input_protocol", ui::Tr("FG input (advanced)"),
+                                   ImGuiTreeNodeFlags_CollapsingHeader)) {
     std::array<const char*, fg::input::kLastSource + 1> names{};
     std::array<uint32_t, fg::input::kLastSource + 1> ids{};
     size_t count = 0;
@@ -39304,6 +39371,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
             : RequestedFrayxelGenerator() ? "Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm."
             : "Nexus FG uses game or estimated motion and depth. For a native input, enable the matching FG in the game and restart.",
         {}, std::span(ids).first(count));
+  } else if (game_input) {
+    ImGui::TextWrapped("%s · %s", ui::Tr("FG input"), ui::Tr(panel::InputLabel(static_cast<Input>(settings.input.requested))));
   }
   if (!game_input) DrawTemporalGuideEstimationToggle(text);
   auto algorithm = selected_algorithm;
@@ -39359,6 +39428,21 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     const bool select_legacy_fsr = clicked == static_cast<int>(panel::Algorithm::FSR)
         && vulkan_output && intent.route.backend == 1;
     const bool select_algorithm = clicked >= 0 && (clicked != static_cast<int>(algorithm) || select_legacy_fsr);
+    if (clicked == static_cast<int>(algorithm) && pending < 0 && !intent.explicit_route && !select_legacy_fsr) {
+      // Clicking the implicit default is still an explicit choice before the first FG enable.
+      apply(algorithm, requested_method, true);
+    }
+    const auto suggested = pipeline_preset::Recommend(evidence, pipeline_preset::Goal::BALANCED);
+    if (suggested && pending < 0) {
+      const auto* algorithm_label = ui::Tr(panel::kAlgorithmLabels[static_cast<size_t>(suggested->algorithm)]);
+      if (const auto* hint = pipeline_preset::InputHint(evidence)) {
+        const bool fallback = suggested->algorithm == panel::Algorithm::VFG && !evidence.estimated_only;
+        ImGui::TextWrapped("%s · %s · %s", ui::Tr(hint),
+            ui::Tr(fallback ? "Recommended for compatibility" : "Recommended algorithm"), algorithm_label);
+      } else if (suggested->algorithm != algorithm) {
+        ImGui::TextWrapped("%s · %s", ui::Tr("Recommended algorithm"), algorithm_label);
+      }
+    }
     if (select_algorithm) {
       algorithm = static_cast<panel::Algorithm>(clicked);
       if (algorithm == selected_algorithm && intent.pending_algorithm && !select_legacy_fsr)
@@ -43174,8 +43258,6 @@ inline void DrawSectionMonitorSettings() {
   SaveMonitorSettings();
 }
 // i18n: end
-inline profile_ui::FirstInstallEvidence first_install_evidence = profile_ui::FirstInstallEvidence::UNKNOWN;
-
 inline void CompleteDriverSettings() {
   if (ui::driver_settings::state.Poll() && kSetStreamlineLimiter.Get() == 0.f) {
     kSetStreamlineLimiter.Commit(1.f);
@@ -43420,6 +43502,7 @@ inline void DrawAbout() {
 // Developer view retains its flat settings and raw diagnostic controls.
 inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::StatusCard& card) {
   const ui::PanelText& text = ui::kClassicText;
+  preset_ui::DrawPipelinePreset(runtime);
   DrawNrToggle(text);
   preset_ui::DrawEntry();
   // The hook point above every section: which insertion point the sections
@@ -43549,6 +43632,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
     }
     bool reset = false;
     if (ui_menu_page == 0) {
+      preset_ui::DrawPipelinePreset(runtime);
       DrawNrToggle(text);
       preset_ui::DrawEntry();
       ui::SectionCaption("Core quality", nullptr, false, true);
@@ -43728,8 +43812,8 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
   const char* titles[] = {"Restore Quality and Multi-Pass defaults?", "Restore Quality and Multi-Pass defaults?",
                           "Restore Advanced defaults?", "Restore all defaults?", "Restore frame generation defaults?"};
   const char* descriptions[] = {
-      "Restore standard Balanced Quality and Multi-Pass (one NR pass, 67% working resolution), plus the default SR and HDR settings. Other pages are kept.",
-      "Restore standard Balanced Quality and Multi-Pass (one NR pass, 67% working resolution), plus the default SR and HDR settings. Other pages are kept.",
+      "Restore NR Balanced (one pass, 67% working resolution). Keep the game preset and saved profiles.",
+      "Restore NR Balanced (one pass, 67% working resolution). Keep the game preset and saved profiles.",
       "Restore compatibility, HDR/depth/motion, hotkeys, screenshots and interface preferences. Quality, independent passes and diagnostic controls are kept.",
       "Restore this game's NR settings, compatibility, hotkeys, interface and diagnostics. The profile choices below are optional and apply in the same transaction. Attach-time support policies and unknown keys are kept.",
       "Restore only frame generation support, its engine and compatibility settings. NR, motion estimation and pass settings are kept."};

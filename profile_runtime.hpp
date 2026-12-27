@@ -15,7 +15,8 @@ inline bool Managed(std::string_view key) {
 
 inline bool Validate(std::string_view key, const Json& value) {
   const auto* rule = presets::FindRule(key);
-  return Managed(key) && preset_ui::ValidateValue(*rule, value);
+  return rule != nullptr && (profiles::ManagedField(*rule) || key == "NRPresentGuides")
+      && preset_ui::ValidateValue(*rule, value);
 }
 
 inline bool ValidateStored(std::string_view key, const Json& value) {
@@ -135,9 +136,6 @@ struct ResetTransaction {
 };
 inline ResetTransaction reset;
 
-// Supplied before LoadConfiguration/migrations write any NR defaults. Unknown,
-// unreadable INI, legacy keys and an explicit detach all count as EXISTING.
-enum class FirstInstallEvidence { UNKNOWN, EXISTING, PROVEN_EMPTY };
 struct FirstInstallTransaction {
   bool pending = false;
   data::State before;
@@ -459,7 +457,8 @@ inline void Observe() {
       else slot.overrides[key] = value;
     }
   }
-  slot.snapshot = current;
+  // Legacy guide overrides follow the saved Slot, never later pipeline edits.
+  slot.snapshot.update(current);
   state.last_applied = current;
   observed_snapshot = current;
   Changed();
@@ -519,10 +518,11 @@ inline bool ValidateSnapshot(const Json& settings, std::string* error) {
   return ValidateSnapshotFields(settings, error) && ValidateSnapshotCapability(settings, error);
 }
 
-inline bool ApplySnapshot(const Json& settings, std::string* error) {
+inline bool ApplySnapshot(const Json& settings, std::string* error, bool restore_missing_guides = false) {
   if (!ValidateSnapshot(settings, error)) return false;
-  return preset_ui::Apply(
-      {.metadata = Json::object(), .scope = presets::Scope::FULL, .settings = settings}, true, false, error);
+  presets::Document document{.metadata = Json::object(), .scope = presets::Scope::FULL, .settings = settings};
+  if (restore_missing_guides) document.settings["NRPresentGuides"] = nullptr;
+  return preset_ui::Apply(document, true, false, error, restore_missing_guides);
 }
 
 inline void ExecuteAction(bool persist = true) {
@@ -532,19 +532,26 @@ inline void ExecuteAction(bool persist = true) {
   pending_index = -1;
   const auto before = state;
   const int previous_active = active;
-  const Json running_before = Snapshot();
+  Json running_before = Snapshot();
   Json target;
   std::string error;
   if (action == Action::UNDO) {
     if (!undo.available) return;
     if (undo.configuration) {
+      if (undo.running_after.contains("NRPresentGuides") && ReadPresentRestoreRaw("NRPresentGuides")) {
+        running_before["NRPresentGuides"] = preset_ui::ReadSetting("NRPresentGuides");
+      }
       target = Json::object();
+      bool restore_missing_guides = false;
       for (const auto& [key, value] : undo.running_after.items()) {
-        if (running_before.contains(key) && running_before[key] == value && undo.running_before.contains(key)) {
+        if (!running_before.contains(key) || running_before[key] != value) continue;
+        if (undo.running_before.contains(key)) {
           target[key] = undo.running_before[key];
+        } else if (key == "NRPresentGuides") {
+          restore_missing_guides = true;
         }
       }
-      if (!ApplySnapshot(target, &error)) {
+      if (!ApplySnapshot(target, &error, restore_missing_guides)) {
         notice = error;
         return;
       }
@@ -557,7 +564,7 @@ inline void ExecuteAction(bool persist = true) {
         // Undoing a restore also restores the old personal overrides. Later
         // edits detach the association instead of overwriting another slot.
         state.slots[active] = undo.before.slots[active];
-        state.slots[active].snapshot = restored;
+        state.slots[active].snapshot.update(restored);
       }
     } else {
       for (size_t i = 0; i < state.slots.size(); ++i) {
@@ -585,7 +592,10 @@ inline void ExecuteAction(bool persist = true) {
     return;
   }
   auto slot = state.slots[index];
-  if (action == Action::RESTORE) slot.overrides = Json::object();
+  if (action == Action::RESTORE) {
+    slot.overrides = Json::object();
+    slot.snapshot.erase("NRPresentGuides");
+  }
   try {
     target = ResolveSlot(index, slot);
   } catch (const std::exception& exception) {
@@ -603,6 +613,9 @@ inline void ExecuteAction(bool persist = true) {
     notice = "Official defaults restored.";
     return;
   }
+  if (target.contains("NRPresentGuides") && ReadPresentRestoreRaw("NRPresentGuides")) {
+    running_before["NRPresentGuides"] = preset_ui::ReadSetting("NRPresentGuides");
+  }
   if (!ApplySnapshot(target, &error)) {
     notice = error;
     return;
@@ -611,12 +624,15 @@ inline void ExecuteAction(bool persist = true) {
   state.selected = std::string(data::SLOT_IDS[index]);
   state.last_applied = Snapshot();
   state.slots[index].snapshot = state.last_applied;
+  if (target.contains("NRPresentGuides")) {
+    state.slots[index].snapshot["NRPresentGuides"] = target.at("NRPresentGuides");
+  }
   state.slots[index].overrides = slot.overrides;
   state.slots[index].template_version = data::TEMPLATE_VERSION;
   observed_snapshot = state.last_applied;
   observed_epoch = profile_commit_epoch.load();
   undo = {.before = before, .after = state, .running_before = running_before,
-          .running_after = state.last_applied, .previous_active = previous_active,
+          .running_after = state.slots[index].snapshot, .previous_active = previous_active,
           .available = true, .configuration = true,
           .action_label = (action == Action::RESTORE ? "Restore official defaults" : "Apply"),
           .action_index = index};
@@ -836,6 +852,7 @@ inline void Tick() {
           }
         };
         restore_resource_strategy_default(&state.last_applied);
+        state.last_applied.erase("NRPresentGuides");
         restore_invalid_refinement(&state.last_applied);
         for (auto& slot : state.slots) {
           restore_resource_strategy_default(&slot.snapshot);
@@ -1136,13 +1153,17 @@ inline const char* SaveStatus() {
   return "Saved";
 }
 
+inline bool HasOverrides(const data::Slot& slot) {
+  return !slot.overrides.empty() || slot.snapshot.contains("NRPresentGuides");
+}
+
 inline std::string Summary() {
   std::string summary = Name(active);
   if (active < 0 && loaded && writable && !dirty && !Busy()) return summary;
   const char* status = SaveStatus();
   if (active >= 0 && active < 3 && !dirty && !Busy() && writable && !save_failed) {
-    status = (state.slots[active].overrides.empty() ? "Official defaults" : "Modified");
-    if (notice == "Official defaults restored." && state.slots[active].overrides.empty()) status = "Official defaults restored.";
+    status = (HasOverrides(state.slots[active]) ? "Modified" : "Official defaults");
+    if (notice == "Official defaults restored." && !HasOverrides(state.slots[active])) status = "Official defaults restored.";
   }
   return summary + " · " + ui::Tr(status);
 }
@@ -1158,10 +1179,10 @@ inline void DrawSlotMenu(int index) {
     ui::ItemTooltip("%s", ui::Tr(label));
   };
   if (index < 3) {
-    ImGui::BeginDisabled(state.slots[index].overrides.empty());
+    ImGui::BeginDisabled(!HasOverrides(state.slots[index]));
     choose(SlotTask::RESTORE, "Restore official defaults", "restore_profile");
     ImGui::EndDisabled();
-    ui::ItemTooltip("%s", ui::Tr(state.slots[index].overrides.empty()
+    ui::ItemTooltip("%s", ui::Tr(!HasOverrides(state.slots[index])
         ? "This official profile has no personal changes." : "Restore only this official profile. Other profiles are kept."));
   } else {
     ImGui::BeginDisabled(!populated);
@@ -1240,7 +1261,7 @@ inline std::string SlotLabel(int index, bool compact = false) {
   if (state.slots[index].populated &&
       (dirty || Busy() || save_failed || !writable)) {
     status = SaveStatus();
-  } else if (index < 3 && !state.slots[index].overrides.empty()) {
+  } else if (index < 3 && HasOverrides(state.slots[index])) {
     status = "Modified";
   } else if (!state.slots[index].populated) {
     status = "Empty slot";
@@ -1280,7 +1301,7 @@ inline void DrawSlotContext(int index, const std::string& unavailable) {
                   ui::Tr(state.slots[index].populated
                              ? "Left-click to apply; right-click to manage."
                              : "Left-click to create; right-click to manage."),
-                  ui::Tr(index < 3 && !state.slots[index].overrides.empty() &&
+                  ui::Tr(index < 3 && HasOverrides(state.slots[index]) &&
                                  !dirty && !Busy() && !save_failed
                              ? "Personal changes have been automatically saved."
                              : SaveStatus()),

@@ -76,6 +76,30 @@
       ]
     },
     {
+      "id": "pipeline-preset",
+      "state": "ready",
+      "intent": ["NRSceneMotionPolicy", "NRIndependentFG", "NRTemporalGuideEstimation"],
+      "commands": [],
+      "producer": "A game preset uses adapter capabilities, a recent verified native pair and existing upscaling and FG ownership. Initial FG enable checks the saved route first.",
+      "consumer": "The explicit action applies a sparse local pipeline document. NR profiles manage quality and pass fields separately.",
+      "success": "The recommendation can select XeSS or VFG. Restoring automatic sources leaves the NR recipe intact.",
+      "refusal": "Existing choices, pending edits and game-owned FG prevent automatic route replacement. Unknown adapters cannot claim a supported writer.",
+      "fallback": "Keep unselected settings and provide Undo for the local operation.",
+      "sources": [
+        ["dlssnr.hpp", "pipeline_preset::FirstEnable(fresh,"],
+        ["dlssnr.hpp", ".availability = (output ? scene_feed::AvailabilityAt(scene_feed::Read(output), SteadyNowNs())"],
+        ["scene_feed.hpp", "if (now_ns - slot.observed_ns <= MAX_AGE_NS) return slot.plan.availability;"],
+        ["pipeline_preset.hpp", "const bool native = evidence.availability == Availability::VALID && !evidence.estimated_only;"],
+        ["pipeline_preset.hpp", "if (evidence.game_fg) return settings;"],
+        ["preset_runtime.hpp", "if (sources) settings = pipeline::AutomaticSources();"],
+        ["preset_runtime.hpp", ".scope = presets::Scope::LOCAL_PIPELINE, .settings = std::move(settings)"],
+        ["profile_templates.hpp", "return rule.category == presets::FieldRule::QUALITY || rule.category == presets::FieldRule::MULTIPASS;"]
+      ],
+      "cases": [
+        {"suite": "ui", "name": "monitor-session", "log": "monitor-session", "existingTrace": true, "receipt": "^PASS production guide estimation master configuration and effective requests$", "scenarios": ["recommendation"], "expect": {"recommendation": "^PASS game preset recommendations and NR profile isolation$"}}
+      ]
+    },
+    {
       "id": "cross-api-bridge",
       "state": "ready",
       "intent": [],

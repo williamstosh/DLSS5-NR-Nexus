@@ -19,12 +19,14 @@
 #include <thread>
 
 #include "preset_fields.hpp"
+#include "pipeline_preset.hpp"
 #include "profile_templates.hpp"
 
 namespace {
 namespace look = renodx::addons::dlss5::look;
 namespace profiles = renodx::addons::dlss5::profiles;
 namespace presets = renodx::addons::dlss5::presets;
+namespace pipeline = renodx::addons::dlss5::pipeline_preset;
 namespace fs = std::filesystem;
 using profiles::Json;
 
@@ -374,11 +376,12 @@ int wmain(int argc, wchar_t** argv) {
     Check(profiles::UsesBalancedPageReset(0) && profiles::UsesBalancedPageReset(1)
               && !profiles::UsesBalancedPageReset(2) && !profiles::UsesBalancedPageReset(3)
               && !profiles::UsesBalancedPageReset(4), "Only Quality and Multi-Pass share the Balanced reset route");
-    for (const auto* key : {"NRHookPoint", "NRPasses", "NRPass2ResolutionMode", "NRPass4Intensity", "NRPresentGuides"}) {
+    for (const auto* key : {"NRHookPoint", "NRPasses", "NRPass2ResolutionMode", "NRPass4Intensity"}) {
       const auto* rule = presets::FindRule(key);
-      Check(rule && profiles::ManagedField(*rule), "Picture profile includes base, passes and guides");
+      Check(rule && profiles::ManagedField(*rule), "Picture profile includes NR and pass settings");
     }
-    for (const auto* key : {"NeuralUplift", "NRDLSSMFGMultiplier", "NRIndependentFGFrayxelHudProtection", "NRHdrBackend", "UiHudOffsetX"}) {
+    for (const auto* key : {"NeuralUplift", "NRDLSSMFGMultiplier", "NRIndependentFGFrayxelHudProtection",
+                            "NRHdrBackend", "UiHudOffsetX", "NRPresentGuides", "NRSceneMotionPolicy", "NRTemporalGuideEstimation"}) {
       const auto* rule = presets::FindRule(key);
       Check(rule && !profiles::ManagedField(*rule), "Independent preferences do not become saved NR profile fields");
     }
@@ -386,8 +389,8 @@ int wmain(int argc, wchar_t** argv) {
               && maximum["NRPass2ResolutionScale"] == 1.f && balanced["NRPasses"] == 1u
               && balanced["NRPass2ResolutionMode"] == defaults["NRPass2ResolutionMode"]
               && balanced["NRPass2ResolutionScale"] == defaults["NRPass2ResolutionScale"]
-              && balanced["NRPresentGuides"] == 0u,
-          "Standard Balanced resets former Max independent second-pass values and optional guides to the registered recipe");
+              && !balanced.contains("NRPresentGuides"),
+          "Standard Balanced resets former Max independent second-pass values and preserves game guide policy");
     auto explicit_balanced = state.slots[1];
     explicit_balanced.overrides["NRResolutionScale"] = 1.f;
     Check(profiles::Resolve(1, explicit_balanced, defaults, Validate)["NRResolutionScale"] == 1.f,
@@ -408,7 +411,7 @@ int wmain(int argc, wchar_t** argv) {
       const auto candidate = profiles::Template(index, defaults);
       Check(candidate["NRResolutionScale"] == (index == 0 ? 0.75f : index == 2 ? 1.f : 0.67f)
                 && candidate["NRIntensity"] == 0.9, "Only recipe fields override defaults");
-      Check(candidate["NRPresentGuides"] == 0u, "Official recipes explicitly use optional depth and motion");
+      Check(!candidate.contains("NRPresentGuides"), "Official recipes leave depth and motion untouched");
       for (unsigned pass = 2; pass <= 4; ++pass) {
         const auto prefix = "NRPass" + std::to_string(pass);
         Check(candidate[prefix + "ResolutionMode"] == (index == 2 && pass == 2 ? 2u : 0u)
@@ -419,6 +422,113 @@ int wmain(int argc, wchar_t** argv) {
       Check(resolved["NRIntensity"] == state.slots[index].overrides["NRIntensity"], "Official overrides isolated");
     }
     auto updated_defaults = defaults;
+    updated_defaults.erase("NRPresentGuides");
+    for (std::size_t index : {1u, 3u}) {
+      profiles::Slot slot{.populated = true};
+      Check(!profiles::Resolve(index, slot, updated_defaults, Validate).contains("NRPresentGuides"),
+            "Missing legacy guide key is never synthesized");
+      for (auto guides : {0u, 1u, 2u}) {
+        slot.snapshot["NRPresentGuides"] = guides;
+        Check(profiles::Resolve(index, slot, updated_defaults, Validate).at("NRPresentGuides") == guides,
+              "A legacy Slot with explicit depth/motion retains even zero");
+      }
+      if (index < 3) {
+        slot.overrides["NRPresentGuides"] = 0u;
+        Check(profiles::Resolve(index, slot, updated_defaults, Validate).at("NRPresentGuides") == 0u,
+              "Explicit legacy override takes precedence over the derived snapshot");
+      }
+    }
+    {
+      using enum pipeline::Goal;
+      using enum pipeline::routes::Support;
+      using pipeline::routes::Algorithm;
+      Check(pipeline::FirstEnable(true, {}) && !pipeline::FirstEnable(false, {}),
+            "Only proven empty installations can use first-enable recommendations");
+      for (const auto key : {"NRIndependentFG", "NRFrameGenerationInput", "NRIndependentFGBackend",
+                             "NRDLSSMFGModel", "NRIndependentXeFGStreamline", "UIPendingFgSelection"}) {
+        Check(!pipeline::FirstEnable(true, {{key, "0"}}), "Explicit zero and pending choices block a first-enable rewrite");
+      }
+      pipeline::Evidence facts{.adapter = pipeline::Adapter::NVIDIA};
+      auto choice = pipeline::Recommend(facts, BALANCED);
+      Check(choice && choice->algorithm == Algorithm::VFG && choice->output.support == UNKNOWN
+                && choice->output.multiplier == 2, "Absent or incomplete native inputs recommend a pending VFG 2x");
+      const auto fallback = pipeline::Settings(BALANCED, facts, choice);
+      Check(fallback.at("NRDLSSMFGModel") == 2u && fallback.at("NRDLSSMFGDynamic") == 0u
+                && fallback.at("NRStreamlineLimiter") == 0u && fallback.at("NRVideoSRMode") == 1u
+                && !fallback.at("NRUnifiedDLSSSR").get<bool>() && !fallback.contains("NRHdrBackend"),
+            "Balanced uses fixed 2x, Reflex and VSR when no game SR or HDR display is known");
+      for (const auto& [key, value] : fallback.items()) {
+        const auto* rule = presets::FindRule(key);
+        Check(rule && !profiles::ManagedField(*rule)
+                  && (rule->category != presets::FieldRule::EXCLUDED || key == "NRTemporalGuideEstimation"),
+              "Pipeline owns only non-Slot settings plus the local optical flow switch");
+      }
+      bool rejected = false;
+      try {
+        (void)presets::Serialize({.scope = presets::Scope::LOCAL_PIPELINE, .settings = fallback});
+      } catch (const std::invalid_argument&) {
+        rejected = true;
+      }
+      Check(rejected, "Local pipeline actions cannot be exported as a new file scope");
+      using pipeline::Availability;
+      for (const auto& [availability, hint] : {
+               std::pair{Availability::UNKNOWN, "Checking game inputs"},
+               std::pair{Availability::INSUFFICIENT, "Waiting for evidence"},
+               std::pair{Availability::ABSENT, "No game motion or depth"},
+               std::pair{Availability::PARTIAL, "Incomplete game inputs"},
+               std::pair{Availability::LOST, "Input lost"}}) {
+        facts.availability = availability;
+        const auto pending = pipeline::Recommend(facts, BALANCED);
+        Check(pending && pending->algorithm == Algorithm::VFG && pipeline::InputHint(facts) == std::string_view(hint),
+              "The compatibility suggestion distinguishes discovery, missing, incomplete and lost input");
+      }
+      facts.availability = Availability::VALID;
+      Check(!pipeline::InputHint(facts), "A fresh verified pair clears the compatibility notice");
+      facts.hdr_sdr_output = true;
+      facts.dlss_sr = true;
+      facts.xess.streamline = {SUPPORTED, pipeline::routes::Reason::NONE, 3, SUPPORTED};
+      choice = pipeline::Recommend(facts, SMOOTH);
+      Check(choice && choice->algorithm == Algorithm::XESS && choice->dynamic && choice->output.multiplier == 3,
+            "Confirmed native pair and dynamic-capable output allow XeSS Auto");
+      const auto smooth = pipeline::Settings(SMOOTH, facts, choice);
+      Check(smooth.at("NRDLSSMFGModel") == 1u && smooth.at("NRDLSSMFGDynamic") == 1u
+                && smooth.at("NRVideoSRMode") == 0u && smooth.at("NRUnifiedDLSSSR") == true
+                && smooth.at("NRHdrBackend") == 1u && fallback.at("NRDLSSMFGModel") == 2u,
+            "New evidence changes only the suggestion and never enables SR and VSR together");
+      facts.estimated_only = true;
+      Check(pipeline::Recommend(facts, SMOOTH)->algorithm == Algorithm::VFG
+                && facts.availability == Availability::VALID && pipeline::InputHint(facts) == std::string_view("Estimated only"),
+            "Estimated-only requests do not promote a real pair to XeSS");
+      facts.estimated_only = false;
+      facts.streamline_max_generated = 1;
+      facts.xess.streamline.dynamic = UNSUPPORTED;
+      choice = pipeline::Recommend(facts, SMOOTH);
+      Check(choice && !choice->dynamic && choice->output.multiplier == 2,
+            "No dynamic or 3x request above confirmed hardware limits");
+      facts.xess.streamline.support = UNSUPPORTED;
+      facts.xess.intel_sdk = {SUPPORTED, pipeline::routes::Reason::NONE, 1, UNSUPPORTED};
+      choice = pipeline::Recommend(facts, BALANCED);
+      Check(choice && choice->route.backend == 1 && pipeline::Settings(BALANCED, facts, choice).at("NRIndependentXeFGFrames") == 1u,
+            "Intel SDK stores generated frames rather than the output multiplier");
+      facts.game_fg = true;
+      for (auto goal : {LOW_LATENCY, BALANCED, SMOOTH}) {
+        const auto target = pipeline::Settings(goal, facts, pipeline::Recommend(facts, goal));
+        Check(!target.contains("NRIndependentFG") && !target.contains("NRIndependentFGBackend")
+                  && !target.contains("NRFrameGenerationInput") && !target.contains("NRDLSSMFGMultiplier"),
+              "Existing game FG and game protocols retain full ownership");
+      }
+      facts.game_fg = false;
+      facts.adapter = pipeline::Adapter::OTHER;
+      facts.vulkan = true;
+      Check(!pipeline::Recommend(facts, SMOOTH), "Non-NVIDIA Vulkan avoids unsupported XeSS and VFG routes");
+      const auto responsive = pipeline::Settings(LOW_LATENCY, facts, pipeline::Recommend(facts, LOW_LATENCY));
+      Check(responsive.at("NRIndependentFG") == 0u && !responsive.contains("NRIndependentFGBackend")
+                && !responsive.contains("NRUnifiedDLSSSR") && !responsive.contains("NRVideoSRMode"),
+            "Low latency disables independent FG without changing its algorithm or requesting unsupported SR");
+      const auto automatic = pipeline::AutomaticSources();
+      Check(automatic.size() == 3 && automatic.at("NRPresentGuides") == 0u && automatic.at("NRSceneMotionPolicy") == 0u
+                && automatic.at("NRTemporalGuideEstimation") == true, "Restore sources leaves other pipeline settings untouched");
+    }
     updated_defaults["NRIntensity"] = 0.6;
     auto override_slot = state.slots[0];
     override_slot.overrides["NRPreset"] = 1;
