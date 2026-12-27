@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [ValidatePattern('^[a-f0-9]{40}$')][string]$SourceCommit
+    [ValidatePattern('^[a-f0-9]{40}$')][string]$SourceCommit,
+    [string]$ConfigPython
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,7 +32,7 @@ if (-not $officialVersion -or "v$officialVersion" -cne $hostTag -or -not $offici
 }
 if ($SourceCommit) {
     if ($revision -cne $SourceCommit) { throw 'Installer source commit differs from package source.' }
-    $changes = @(& git --no-optional-locks -C $root status --porcelain --untracked-files=all -- 'distribution/installer' 'distribution/bridge' 'distribution/vulkan' 'ui/lang' 'docs/images/logo-mark.svg' 'version.h' 'brand.h' 'host/reshade-build.lock.json' 'host/reshade-official.lock.json' 'tools/build-game-installer.ps1')
+    $changes = @(& git --no-optional-locks -C $root status --porcelain --untracked-files=all -- 'distribution/installer' 'distribution/bridge' 'distribution/vulkan' 'ui/lang' 'docs/images/logo-mark.svg' 'version.h' 'brand.h' 'host/reshade-build.lock.json' 'host/reshade-official.lock.json' 'tools/build-game-installer.ps1' 'tools/export-installer-config.py')
     if ($LASTEXITCODE -ne 0 -or $changes.Count) { throw 'Freeze installer source and compatibility facts before packaging.' }
 }
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
@@ -59,7 +60,33 @@ using System.Reflection;
 # Keep compiler scratch data with this invocation; do not change system settings.
 $oldTemp = @($env:TEMP, $env:TMP, $env:TMPDIR)
 $env:TEMP = $env:TMP = $env:TMPDIR = $output
+$generatedContract = $null
 try {
+    # Release compilation embeds the actual frozen runtime contract and the known
+    # historical v2.3.0 contract, rather than relying on a stale checked-in table.
+    # Local preview builds can opt into the same generator with -ConfigPython.
+    if ($SourceCommit -or $ConfigPython) {
+        if (!$ConfigPython) {
+            $uv = Get-Command uv -ErrorAction SilentlyContinue
+            if ($uv) {
+                $pythonVersion=(Get-Content -LiteralPath (Join-Path $root 'host/reshade-build.lock.json') -Raw | ConvertFrom-Json).toolchain.python
+                $ConfigPython = (& $uv.Source python find $pythonVersion --managed-python | Select-Object -Last 1)
+                if ($LASTEXITCODE -ne 0) { throw 'Pinned Python is not prepared for the Manager configuration exporter.' }
+            } else {
+                $localPython = Join-Path $root '.local/game-compare-venv/Scripts/python.exe'
+                if (Test-Path -LiteralPath $localPython -PathType Leaf) { $ConfigPython = $localPython }
+            }
+        }
+        if (!$ConfigPython -or !(Test-Path -LiteralPath $ConfigPython -PathType Leaf)) {
+            throw 'Supply a prepared Python executable for the versioned Manager configuration exporter.'
+        }
+        $generatedContract = Join-Path $output ('contract-' + [guid]::NewGuid().ToString('N') + '.cs')
+        $exportArguments = @('-B',(Join-Path $root 'tools/export-installer-config.py'),'--ref',$revision,'--version',$version.Version,'--cs-out',$generatedContract)
+        if ($version.Version -ne '2.3.0') { $exportArguments += '--include-v230' }
+        & $ConfigPython @exportArguments
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $generatedContract -PathType Leaf)) { throw 'Manager configuration contract generation failed.' }
+        $sources = @($sources | Where-Object Name -ne 'NnmGeneratedContract.cs') + @(Get-Item -LiteralPath $generatedContract)
+    }
     [IO.File]::WriteAllText($metadata, $attributes, [Text.UTF8Encoding]::new($true))
     Add-Type -AssemblyName System.Drawing
     $svg = [xml](Get-Content -LiteralPath (Join-Path $root 'docs/images/logo-mark.svg') -Raw)
@@ -166,6 +193,7 @@ try {
 } finally {
     if ([IO.File]::Exists($metadata)) { [IO.File]::Delete($metadata) }
     if ([IO.File]::Exists($icon)) { [IO.File]::Delete($icon) }
+    if ($generatedContract -and [IO.File]::Exists($generatedContract)) { [IO.File]::Delete($generatedContract) }
     $env:TEMP = $oldTemp[0]
     $env:TMP = $oldTemp[1]
     $env:TMPDIR = $oldTemp[2]
