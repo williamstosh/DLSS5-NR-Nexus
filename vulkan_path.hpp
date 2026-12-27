@@ -5451,6 +5451,9 @@ inline NVSDK_NGX_Result CreateBody(Entry entry, VkDevice device,
         std::memory_order_relaxed);
   }
   FeatureState& contract = features[*output_handle].ngx;
+  if (auto* api = features[*output_handle].device; api && contract.sr_binding.token) {
+    sr::BindSizeOwner(contract.sr_binding, feature_module, api->get_native(), parameters);
+  }
   if (feature == kFeatureDlss || feature == kFeatureDlssd) {
     if (configuration_facts.source == *output_handle) {
       ClearConfigurationFactsLocked();
@@ -5788,7 +5791,7 @@ inline NVSDK_NGX_Result EvaluateBody(
     return result;
   }
   const bool nr_requested = enabled.load(std::memory_order_relaxed);
-  if (!nr_requested && !VulkanFgGuidesRequested() && !EffectiveNativeDlaaEnabled()) {
+  if (!nr_requested && !VulkanFgGuidesRequested() && !PresentSrRequested()) {
     nr_off_seen_ns.store(SteadyNowNs(), std::memory_order_relaxed);
     CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
     return result;
@@ -5847,6 +5850,8 @@ inline NVSDK_NGX_Result EvaluateBody(
     ray_reconstruction = feature->second.id == kFeatureDlssd;
     ++feature->second.ngx.sr_sequence;
     native_create_flags = feature->second.create_flags;
+    native_contract.sr_binding.source = feature->second.ngx.sr_binding.source;
+    native_contract.sr_binding.game_mode = feature->second.ngx.sr_binding.game_mode;
     native_contract.source_generation = feature->second.ngx.source_generation;
     native_contract.sr_sequence = feature->second.ngx.sr_sequence;
     native_contract.declared_output_width = feature->second.ngx.declared_output_width;

@@ -360,6 +360,9 @@ class Output final : public temporal_backend::VideoOutputDx12 {
     if (present_sr_) {
       upscale_.Retire();
       accepted_signature_ = 0;
+      auto& published = sr::video::present_sr;
+      std::unique_lock lock(published.mutex);
+      if (published.owner == this) published.latest.accepted_ns = 0;
     }
   }
 
@@ -390,10 +393,19 @@ class Output final : public temporal_backend::VideoOutputDx12 {
 #endif
     if (submitted_) nr_.Presented(result);
     if (result == DXGI_ERROR_WAS_STILL_DRAWING || !std::exchange(submitted_, false)) return;
-    if (SUCCEEDED(result) && result != S_OK) return;
+    if (SUCCEEDED(result) && result != S_OK) {
+      if (present_sr_) Publish();
+      return;
+    }
     if (result == S_OK) {
       accepted_signature_ = signature_;
-      if (latest_.state == State::ACTIVE) ++latest_.accepted;
+      if (latest_.state == State::ACTIVE) {
+        ++latest_.accepted;
+        if (present_sr_ && latest_.carrier.sequence) {
+          const auto source = bridge::ReadSourceIdentity();
+          if (source && CarrierFrameFor(*source) == latest_.carrier) latest_.accepted_ns = SteadyNowNs();
+        }
+      }
     }
     if (FAILED(result)) latest_.state = State::FAILED;
     Publish();

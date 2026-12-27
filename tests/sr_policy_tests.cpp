@@ -16,6 +16,7 @@
 #include <sr/policy.hpp>
 #include <sr/rr_observation.hpp>
 
+#include "sr_query_size_capability_cases.hpp"
 #include "sr_runtime_identity_cases.hpp"
 
 namespace {
@@ -36,6 +37,127 @@ int Value(const NVSDK_NGX_Parameter& parameters, const char* key) {
   return (NVSDK_NGX_SUCCEED(parameters.Get(key, &value)) ? value : -1);
 }
 
+void CheckSizeOwner() {
+  namespace sizes = sr::sizing;
+  using enum sr::GameMode;
+  OwnedParameters map, create, other_output;
+  int host = 0, module = 0, callback = 0;
+  constexpr auto api = sr::Api::DX12;
+  constexpr auto source = sr::Source::NATIVE;
+  constexpr sr::RenderExtent display{1920, 1080};
+  constexpr auto bit = 1u << static_cast<unsigned>(QUALITY);
+  constexpr uintptr_t device = 9;
+  sizes::Device(&host, api, device);
+  sizes::Register(source, api, &module, &map, 1, &callback);
+  const auto id = sizes::Begin(source, &map, nullptr, &callback);
+  Check(id && !sizes::Begin(source, &create, nullptr, &callback), "only a registered map has query ownership");
+  sr::enabled = true;
+  sr::unified_ratio = true;
+  sr::global_ratio = 5000;
+  map.Set(NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, &callback);
+  map.Set(NVSDK_NGX_Parameter_PerfQualityValue, 2);
+  map.Set(NVSDK_NGX_Parameter_Width, display.width);
+  map.Set(NVSDK_NGX_Parameter_Height, display.height);
+  sr::native_resolution::GetOptimalSettings(&map, [](auto* parameters) {
+    parameters->Set(NVSDK_NGX_Parameter_OutWidth, 1280u);
+    parameters->Set(NVSDK_NGX_Parameter_OutHeight, 720u);
+    parameters->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, 960u);
+    parameters->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, 540u);
+    parameters->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, 1440u);
+    parameters->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, 810u);
+    return NVSDK_NGX_Result_Success;
+  }, id);
+  sr::Binding binding{.token = 73, .source = source, .api = api, .render_width = 960, .render_height = 540,
+                      .output_width = display.width, .output_height = display.height, .game_mode = QUALITY};
+  sr::BindSizeOwner(binding, &module, device, &create);
+  Check(binding.sizing.id == id && binding.sizing.separate_map, "an unambiguous separate-map query can be inspected");
+  Check(!sizes::Native(api, &module, device, &create, BALANCED, {960, 540}, display).id
+            && !sizes::Native(api, &module, device, &create, QUALITY, {960, 0}, display).id
+            && !sizes::Native(sr::Api::DX11, &module, device, &create, QUALITY, {960, 540}, display).id,
+        "a mode, API or incomplete render pair cannot borrow another query");
+  create.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, 960u);
+  create.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 540u);
+  sr::ObserveEvaluation(binding, &create, NVSDK_NGX_Result_Success, 100);
+  auto status = sr::Snapshot();
+  const auto read = [&] { return sr::SizingFor(status, 73, device, display, 101); };
+  const auto diagnostic = read();
+  Check(diagnostic.unattributed_query && diagnostic.query.size_basis_points == 5000
+            && !diagnostic.modes && !diagnostic.supported_modes && !diagnostic.PreciseRange() && !diagnostic.accepted,
+        "a separate-map query can describe SDK evidence without attributing capability or consumption");
+  auto other = status;
+  other.token = 74;
+  sr::BindSizeOwner(other, &module, device, &other_output);
+  Check(!sr::SizingFor(other, 74, device, display, 101).modes,
+        "a second output token with equal dimensions cannot borrow the separate query");
+  sr::BindSizeOwner(status, &module, device, &map);
+  const auto size = read();
+  Check(size.modes == bit && size.supported_modes == bit && size.accepted && !size.unattributed_query
+            && size.ranges[static_cast<size_t>(QUALITY)] && size.query.size_basis_points == 5000,
+        "the same SDK map and the successful subrect confirm the changed recommendation and range");
+  Check(!sr::SizingFor(status, 74, device, display, 101).modes
+            && !sr::SizingFor(status, 73, device + 1, display, 101).modes
+            && !sr::SizingFor(status, 73, device, {1920, 1081}, 101).modes
+            && !sr::SizingFor(status, 73, device, display, 300000000).modes,
+        "only the same token, device, output, and recent evaluation can offer size control");
+  other.render_height = 500;
+  Check(!sr::SizingFor(other, 74, device, display, 101).query.size_queries,
+        "a separate-map diagnostic requires a two-axis match");
+  status.render_width = 1100;
+  Check(read().modes && !read().accepted, "direct map evidence distinguishes support from applied size");
+  sizes::ReleaseGetter(1);
+  Check(!read().modes, "unloading the SDK revokes old sizing evidence");
+  sizes::Device(&host);
+  status.source = sr::Source::XESS;
+  auto lease = sizes::Register(status.source, api, &module, &create);
+  status.sizing = {lease->id};
+  auto query = size.query;
+  query.size_mode = 103;
+  sizes::Complete(lease->id, query, false);
+  Check(!read().supported_modes, "a later query cannot be applied retroactively to a previous evaluation");
+  status.size_revision = sizes::state.serial.load();
+  Check(read().supported_modes == bit && !read().modes && !read().accepted,
+        "the SDK's own bounds probe cannot stand in for a game query");
+  sizes::Complete(lease->id, query);
+  status.size_revision = sizes::state.serial.load();
+  Check(read().modes == bit && !read().accepted, "a game query can establish the entry separately");
+  lease.reset();
+  Check(!read().modes, "retirement revokes the context even when the output size matches");
+  status.source = sr::Source::FFX;
+  status.game_mode = UNKNOWN;
+  status.render_width = 960;
+  auto ffx = sizes::Register(status.source, api, &module, &create, 0, nullptr, {1440, 769});
+  status.sizing = {ffx->id};
+  Check(!sizes::Begin(status.source, nullptr, &module) && !sizes::Begin(status.source, &create, &callback)
+            && !read().modes, "global and foreign FFX queries never authorize the live context");
+  query.size_mode = 1;
+  sizes::Complete(sizes::Begin(status.source, &create, &module), query);
+  status.size_revision = sizes::state.serial.load();
+  const auto ffx_mode = read();
+  Check(ffx_mode.modes == bit && ffx_mode.accepted && ffx_mode.mode == UNKNOWN
+            && ffx_mode.PreciseRange() == sr::QueryRatioRange{3333, 7129},
+        "matched FFX exposes an exact-ratio request up to the context capacity, without inferring a dispatch mode");
+  Check(sr::FfxRenderSize(sr::TargetUpscaleRatio(7129), display).height == 769
+            && sr::FfxRenderSize(sr::TargetUpscaleRatio(7130), display).height == 770,
+        "FFX capability uses the same two-axis truncation as the hooked query");
+  status.render_height = 600;
+  Check(!read().PreciseRange(), "FFX capacity cannot turn an unconfirmed render size into evidence");
+  status.render_height = 540;
+  query.size_mode = 2;
+  sizes::Complete(ffx->id, query);
+  status.size_revision = sizes::state.serial.load();
+  Check(!read().modes && !read().PreciseRange(), "two modes returning the same FFX extent are ambiguous");
+  auto replacement = sizes::Register(status.source, api, &module, &create);
+  Check(replacement && replacement->id != ffx->id && !read().supported_modes, "the reused context has fresh evidence");
+  status.sizing = {replacement->id};
+  sizes::Complete(replacement->id, query);
+  status.size_revision = sizes::state.serial.load();
+  Check(read().modes && !read().PreciseRange(), "an absent FFX context ceiling offers no exact-ratio interval");
+  sr::Forget(binding);
+  sr::global_ratio = 0;
+  sr::unified_ratio = false;
+  sr::enabled = false;
+}
+
 void CheckRecommended() {
   using enum sr::GameMode;
   constexpr sr::Settings recommended{.enabled = true, .preset = sr::RECOMMENDED_PRESET};
@@ -53,7 +175,14 @@ void CheckRecommended() {
   constexpr auto infer = [=](uint32_t width) {
     return sr::ResolveSettings(recommended, UNKNOWN, {width, width}, {1200, 1200}).preset;
   };
+  constexpr sr::RenderExtent ffx_output{4096, 2160};
+  constexpr auto truncated_third = sr::FfxRenderSize(sr::TargetUpscaleRatio(3333), ffx_output);
+  static_assert(truncated_third == sr::RenderExtent{1365, 720});
+  static_assert(sr::ResolveSettings(recommended, UNKNOWN, truncated_third, ffx_output).preset == 12);
+  static_assert(sr::ResolveSettings(recommended, UNKNOWN, {1364, 1364}, {4096, 4096}).preset == 0);
   static_assert(infer(399) == 0 && infer(400) == 12 && infer(499) == 12 && infer(500) == 13);
+  static_assert(sr::QualityFromDimensions(1608, 904, 3840, 2160) == 0);
+  static_assert(sr::ResolveSettings(recommended, UNKNOWN, {1608, 904}, {3840, 2160}).preset == 13);
   static_assert(infer(647) == 13 && infer(648) == 11 && infer(1200) == 11 && infer(1201) == 0);
   Check(!sr::ResolveSettings(recommended, UNKNOWN).preset
             && !sr::ResolveSettings(recommended, UNKNOWN, {960, 720}, {1920, 1080}).preset
@@ -609,6 +738,7 @@ int main() {
     sr::requested_mode = 0;
   }
   CheckRecommended();
+  CheckSizeOwner();
   if (failures != 0) return 1;
   std::cout << "SR policy PASS preset=" << native.create_preset << " quality=" << native.create_quality
             << " native=" << native.successes << " ffx=" << ffx << " xess=" << xess

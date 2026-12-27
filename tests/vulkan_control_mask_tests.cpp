@@ -2436,7 +2436,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       window->device.device = context.device;
       window->device.game_queue = context.queue;
       window->device.device_proc = context.InstanceProc<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
-      window->identity.native = vk_test::NativeHandle<VkSwapchainKHR>(uintptr_t{0xF18003});
+      window->identity = {context.device, vk_test::NativeHandle<VkSwapchainKHR>(uintptr_t{0xF18003}), 5};
       window->extent = {width, height};
       auto& transferred = window->images.emplace_back();
       transferred.image = target.ngx.Resource.ImageViewInfo.Image;
@@ -2699,6 +2699,20 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           return result.dlaa && !result.dlaa->submitted_rgb && result.dlaa->status.reason
               && result.dlaa->status.reason == reason;
         };
+        const auto present_receipt = [&](VkResult status) {
+          auto delivered = present;
+          delivered.pResults = &status;
+          const auto proc = window->device.device_proc;
+          window->device.device_proc = +[](VkDevice, const char* name) -> PFN_vkVoidFunction {
+            if (std::string_view(name) != "vkQueuePresentKHR") return nullptr;
+            return reinterpret_cast<PFN_vkVoidFunction>(
+                +[](VkQueue, const VkPresentInfoKHR*) -> VkResult { return VK_SUCCESS; });
+          };
+          const auto result = addon::vk::PresentTemporalFrame(window.get(), context.queue, nullptr, delivered);
+          window->device.device_proc = proc;
+          Check(result == VK_SUCCESS, "simulated WSI preserved its batch result");
+          return addon::vk::ReadPresentOutputReceipt(context.device, transferred.image).dlaa;
+        };
         sr::requested_mode = 3;  // Quality needs real render input.
         Check(blocked("vulkan_sr_render_input_required"), "the NR work scale cannot supply a game render grid");
         sr::requested_mode = 6;
@@ -2714,6 +2728,9 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         SubmitAndWait(context);
         addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
         Check(!addon::vk::HasSubmittedSr(transferred), "a failed SDK call does not own the output");
+        parameters.Set(NVSDK_NGX_Parameter_Color, &other.ngx);
+        parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, 12u);
+        parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 12u);
         begin_frame();
         Check(addon::vk::EvaluateBody(context.command_buffer, owner, &parameters, 0, [&] {
           command_list.barrier(1, &target.image, &storage, &copy_dest);
@@ -2729,8 +2746,35 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
             .acquire_id = transferred.acquire_id};
         Check(blocked("vulkan_dlaa_upstream_sr") && !addon::vk::HasSubmittedSr(unrelated),
               "submitted game SR suppresses only the matching output without M/D");
+        const auto active_sr = present_receipt(VK_SUCCESS);
+        Check(active_sr.upstream_ns > 0 && !active_sr.accepted_ns && !active_sr.original_sdk
+                  && active_sr.sr_token == addon::vk::features.at(owner).ngx.sr_binding.token
+                  && active_sr.source == sr::Source::NATIVE && active_sr.size.render_width == 12
+                  && active_sr.size.render_height == 12 && active_sr.size.output_width == width
+                  && active_sr.size.output_height == height, "only the accepted SR viewport reports a game scale");
         ++transferred.acquire_id;
         Check(!addon::vk::HasSubmittedSr(transferred), "a later acquisition cannot borrow the SDK write");
+        const auto sdk_frame = [&](uint32_t render_height, VkResult status) {
+          parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, width);
+          parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, render_height);
+          begin_frame();
+          Check(addon::vk::EvaluateBody(context.command_buffer, owner, &parameters, 0, [] {
+            return NVSDK_NGX_Result_Success;
+          }) == NVSDK_NGX_Result_Success, "recorded SDK write");
+          SubmitAndWait(context);
+          addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+          const auto receipt = present_receipt(status);
+          ++transferred.acquire_id;
+          return receipt;
+        };
+        sr::requested_mode = 3;
+        const auto partial = sdk_frame(0u, VK_SUCCESS);
+        Check(partial.upstream_ns && !partial.size.Valid() && !partial.sr_token, "a missing viewport axis never borrows the allocation");
+        Check(!sdk_frame(height - 1, VK_SUCCESS).size.NativeSize(), "one equal axis is not DLAA");
+        Check(sdk_frame(height, VK_SUCCESS).size.NativeSize(), "a successful explicit 1:1 viewport is measurable");
+        const auto dropped = sdk_frame(height, VK_ERROR_OUT_OF_DATE_KHR);
+        Check(!dropped.upstream_ns && !dropped.size.Valid(), "rejected WSI output cannot retain a previous scale");
+        sr::requested_mode = 6;
         auto second = std::make_shared<addon::vk::PresentWindow>();
         second->device = window->device;
         second->extent = window->extent;
@@ -2756,6 +2800,15 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         Check(!addon::vk::HasSubmittedSr(transferred), "partial SDK output does not own a whole presentation");
         begin_frame();
         fallback.output.x = 0;
+        fallback.output.view = other.ngx.Resource.ImageViewInfo.ImageView;
+        sr::ObserveUpstreamVk(fallback);
+        SubmitAndWait(context);
+        addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
+        Check(!addon::vk::HasSubmittedSr(transferred), "the SDK output view must belong to the reported image");
+        begin_frame();
+        fallback.output.view = output.ngx.Resource.ImageViewInfo.ImageView;
+        fallback.render_width = 8;
+        fallback.render_height = 8;
         command_list.barrier(1, &output.image, &storage, &copy_dest);
         command_list.clear_unordered_access_view_float(output.view, game_clear, 0, nullptr);
         command_list.barrier(1, &output.image, &copy_dest, &storage);
@@ -2764,6 +2817,11 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         SubmitAndWait(context);
         addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
         Check(blocked("vulkan_dlaa_upstream_sr"), "a submitted original SDK write excludes a second upscale");
+        const auto original_sr = present_receipt(VK_SUCCESS);
+        Check(original_sr.upstream_ns && original_sr.original_sdk && !original_sr.sr_token && original_sr.source == sr::Source::FFX
+                  && original_sr.size.render_width == 8 && original_sr.size.render_height == 8
+                  && original_sr.size.output_width == width && original_sr.size.output_height == height,
+              "original SDK output retains its own confirmed extent");
         release_transfer_resources();
       } catch (...) {
         release_transfer_resources();

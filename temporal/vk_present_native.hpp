@@ -256,7 +256,7 @@ inline PresentSrTarget FindSrTarget(VkDevice device, VkImage color, VkExtent2D e
     // A retired window can outlive its borrowed DXGI presenter. Inspect the
     // installed route while the registry still protects that presenter.
     const auto route = window->Output();
-    const bool observe = observe_sr && window->dlaa_color && !route.video;
+    const bool observe = observe_sr && !route.video;
     const bool copy = ((demand.nr || mixed) && window->CanPresentNr()) || (demand.fg && route.fg);
     if (slot != window->images.end()) {
       if (!copy && !observe) return {};
@@ -301,6 +301,7 @@ inline PresentNativeRecording* TrackSrWrite(const PresentSrTarget& target, resha
   record.guides = {};
   record.mixed_configuration = 0;
   record.sr_success = success;
+  record.game_sr = {};
   record.mixed_prefix.reset();
   record.prefix_color = color;
   record.prefix_color_live.reset();
@@ -326,7 +327,7 @@ inline uint32_t RecordNativePresentGuides(
       && prefix->completed_passes != 0;
   // A successful upstream SR write excludes a second Present SR on that output.
   // Its queue proof is useful even when no consumer needs a guide copy.
-  const bool observe_sr = EffectiveNativeDlaaEnabled();
+  const bool observe_sr = PresentSrRequested();
   const scene_feed::Demand demand{
       .nr = enabled.load(std::memory_order_relaxed) && temporal_vulkan_present_ready.load(std::memory_order_relaxed)
           && (hook_point.load(std::memory_order_relaxed) == kHookPresent || mixed_prefix),
@@ -454,6 +455,32 @@ inline uint32_t RecordNativePresentGuides(
     return 0;
   }
   auto& record = *tracked;
+  if (record.sr_success) {
+    record.game_sr.source = feature.sr_binding.source;
+    record.game_sr.game_mode = feature.sr_binding.game_mode;
+    // The dimensions for M/D adaptation can fall back to the allocation.
+    // Only an explicit pair of render axes describes the actual SR viewport.
+    const auto render = sr::ReadExtent(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,
+                                       NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height);
+    const auto* input = get_resource(NVSDK_NGX_Parameter_Color);
+    const auto x = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X);
+    const auto y = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y);
+    const auto& stream = streamline_output_context;
+    const bool viewport = stream.sr_feature == sl::kFeatureCommon || stream.sr_viewport.has_value();
+    const bool full_output = !cropped_output || (feature.declared_output_width == extent.width
+        && feature.declared_output_height == extent.height);
+    const auto single_view = [](const VkImageSubresourceRange& range) {
+      return range.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT && !range.baseMipLevel && !range.baseArrayLayer
+          && range.levelCount == 1 && range.layerCount == 1;
+    };
+    if (input && input->Image != output->Image && viewport && full_output && render.width && render.height
+        && single_view(input->SubresourceRange) && single_view(output->SubresourceRange)
+        && render.width <= extent.width && render.height <= extent.height
+        && SubrectFits(x, y, render.width, render.height, input->Width, input->Height)) {
+      record.game_sr.size = {render.width, render.height, extent.width, extent.height};
+      record.game_sr.sr_token = feature.sr_binding.token;
+    }
+  }
   record.mixed_configuration = mixed_observation ? mixed_configuration : 0;
   if (mixed_prefix) {
     record.mixed_prefix = *prefix;

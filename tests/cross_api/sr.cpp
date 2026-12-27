@@ -103,6 +103,21 @@ int main() {
   config.upscale = {.preset = 13};
   if (dlss::ContextDx12::Create(&runtime, config, &context).result != dlss::Result::READY || !context) return 4;
   if (!dlss::ContextDx12::Destroy(&context).RetirementComplete() || runtime.outputs || probes != 2) return 5;
+  const video::CarrierFrame base{1, 2, 3, 4};
+  video::Observation sample{.state = video::State::ACTIVE, .input_width = 1152, .input_height = 648,
+      .output_width = 1920, .output_height = 1080, .accepted = 4, .carrier = base, .accepted_ns = 500};
+  if (!sample.CurrentCarrier(base, 500, 100) || !sample.CurrentCarrier({1, 2, 3, 5}, 505, 100)
+      || sample.CurrentCarrier({9, 2, 3, 4}, 500, 100) || sample.CurrentCarrier({1, 9, 3, 4}, 500, 100)
+      || sample.CurrentCarrier({1, 2, 9, 4}, 500, 100) || sample.CurrentCarrier({1, 2, 3, 2}, 500, 100)
+      || sample.CurrentCarrier(base, 601, 100) || sample.CurrentCarrier({}, 500, 100)) return 10;
+  sample.output_height = sample.input_height;
+  if (sample.CurrentCarrier(base, 500, 100)) return 11;
+  sample.output_height = 1080;
+  sample.accepted_ns = 0;
+  if (sample.CurrentCarrier(base, 500, 100)) return 12;
+  sample.accepted_ns = 500;
+  sample.state = video::State::FAILED;
+  if (sample.CurrentCarrier(base, 500, 100)) return 13;
   video::present_sr.latest = {.state = video::State::ACTIVE, .accepted = 4};
   if (video::SnapshotPresentSr().accepted != 4 || video::Snapshot().state != video::State::NOT_ATTACHED
       || video::Snapshot().accepted || video::Requested()) return 6;

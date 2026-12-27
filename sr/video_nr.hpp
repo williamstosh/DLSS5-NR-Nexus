@@ -26,11 +26,11 @@ struct SceneBase {
   }
 
   void Record(ID3D12Fence* fence, uint64_t value, scene_feed::Consumer consumer,
-              scene_feed::Source motion, scene_feed::Source depth) const {
+              scene_feed::Source motion, scene_feed::Source depth, scene_feed::SrSize size = {}) const {
     if (!output || !sequence || !fence || !value || value == UINT64_MAX
         || (motion == scene_feed::Source::NONE && depth == scene_feed::Source::NONE)
         || !output_framerate::IsCurrentOutput(output)) return;
-    scene_feed::Record(output, output.generation, sequence, consumer, motion, depth);
+    scene_feed::Record(output, output.generation, sequence, consumer, motion, depth, size);
   }
 };
 

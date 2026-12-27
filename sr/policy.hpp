@@ -15,16 +15,16 @@
 #include <nvsdk_ngx.h>
 
 #include "driver.hpp"
+#include "native_resolution.hpp"
 #include "ngx_report.hpp"
 #include "render_size.hpp"
 #include "runtime_identity.hpp"
+#include "sizing_owner.hpp"
 #include "source.hpp"
 
 namespace renodx::addons::dlss5::sr {
 
 struct FrameDx11;
-
-enum class Api : uint8_t { DX12, DX11, VULKAN };
 
 inline std::atomic_uint32_t preset{0};
 
@@ -51,7 +51,8 @@ inline constexpr Settings ResolveSettings(Settings requested, GameMode mode, Ren
   // Only fixed, proportional inputs may substitute for a missing game mode.
   // Both axes must select the same model, allowing a pixel of aspect rounding.
   const auto classify = [](uint64_t input, uint64_t target) {
-    if (!input || input > target || input * 3 < target) return 0;
+    // The provider may truncate the 1:3 recommendation on either axis.
+    if (!input || input > target || input < target / 3) return 0;
     if (input * 12 < target * 5) return 12;
     return input * 50 < target * 27 ? 13 : 11;
   };
@@ -87,13 +88,14 @@ struct SourceScope {
   GameMode game_mode;
   // Borrowed only for this translated call, never part of the saved binding.
   const FrameDx11* temporal_dx11;
+  uint64_t size_owner;
   const SourceScope* previous;
   static inline thread_local const SourceScope* current = nullptr;
 
   SourceScope(Source origin, const Settings& requested, uint32_t output = UINT32_MAX, RuntimeIdentity identity = {},
-              GameMode mode = GameMode::UNKNOWN, const FrameDx11* temporal = nullptr)
+              GameMode mode = GameMode::UNKNOWN, const FrameDx11* temporal = nullptr, uint64_t owner = 0)
       : source(origin), settings(requested), output_state(output), runtime(identity), game_mode(mode),
-        temporal_dx11(origin == Source::TEMPORAL ? temporal : nullptr),
+        temporal_dx11(origin == Source::TEMPORAL ? temporal : nullptr), size_owner(owner),
         previous(std::exchange(current, this)) {}
   ~SourceScope() { current = previous; }
   SourceScope(const SourceScope&) = delete;
@@ -136,6 +138,8 @@ struct Binding {
   RuntimeIdentity runtime{};
   GameMode game_mode = GameMode::UNKNOWN;
   bool render_confirmed = false;
+  uintptr_t device = 0;
+  sizing::Link sizing;
 };
 
 struct Status : Binding {
@@ -145,6 +149,8 @@ struct Status : Binding {
   uint64_t evaluations = 0;
   uint64_t successes = 0;
   uint32_t last_result = 0;
+  int64_t evaluated_ns = 0;
+  uint64_t size_revision = 0;
 };
 
 struct Observation {
@@ -222,6 +228,7 @@ inline NVSDK_NGX_Result CallCreate(Api api, NVSDK_NGX_Feature feature, NVSDK_NGX
       .output_width = output.width, .output_height = output.height,
       .runtime = scope != nullptr ? scope->runtime : RuntimeIdentity{},
       .game_mode = (scope != nullptr ? scope->game_mode : GameMode::UNKNOWN),
+      .sizing = {.id = scope ? scope->size_owner : 0},
   };
   int quality = -1;
   auto mode_result = parameters->Get(NVSDK_NGX_Parameter_PerfQualityValue, &quality);
@@ -271,7 +278,67 @@ inline NVSDK_NGX_Result CallCreate(Api api, NVSDK_NGX_Feature feature, NVSDK_NGX
   return result;
 }
 
-inline void ObserveEvaluation(const Binding& binding, const NVSDK_NGX_Parameter* parameters, NVSDK_NGX_Result result) {
+inline void BindSizeOwner(Binding& binding, const void* module, uintptr_t device,
+                          const NVSDK_NGX_Parameter* parameters) noexcept {
+  if (!binding.token) return;
+  binding.device = device;
+  if (binding.source == Source::NATIVE) {
+    binding.sizing = sizing::Native(binding.api, module, device, parameters, binding.game_mode,
+        {binding.render_width, binding.render_height}, {binding.output_width, binding.output_height},
+        native_resolution::Callback(parameters));
+  }
+}
+
+inline SizeCapability SizingFor(const Status& status, uint64_t token, uintptr_t device, RenderExtent output,
+                                int64_t now_ns, int64_t max_age_ns = 250'000'000) noexcept {
+  if (!token || token != status.token || !device || status.device != device || !status.active || !status.render_confirmed
+      || !status.sizing.id || status.evaluated_ns <= 0 || status.evaluated_ns > now_ns || now_ns - status.evaluated_ns > max_age_ns
+      || status.output_width != output.width || status.output_height != output.height) return {};
+  const RenderExtent render{status.render_width, status.render_height};
+  if (!render.width || !render.height || render.width > output.width || render.height > output.height) return {};
+  std::lock_guard lock(sizing::state.mutex);
+  for (const auto& entry : sizing::state.entries) {
+    if (entry.id != status.sizing.id || entry.source != status.source || entry.api != status.api || !entry.Live()
+        || (entry.device && entry.device != device)) continue;
+    if (entry.revision > status.size_revision) return {};
+    if (status.sizing.separate_map) {
+      // A matching size on this device is useful diagnostics. Without the
+      // same SDK map, it cannot establish who requested or applied it.
+      const auto index = static_cast<size_t>(status.game_mode);
+      if (index >= GAME_MODE_COUNT || entry.revision != status.sizing.revision) return {};
+      const auto& query = entry.modes[index];
+      if (!sizing::ValidQuery(query, output) || !MatchesRenderSize(render, query.returned)) return {};
+      return {.mode = status.game_mode, .query = query, .unattributed_query = true};
+    }
+    SizeCapability result{.mode = status.game_mode};
+    // FFX does not declare a game mode during Dispatch. A size match can
+    // identify one query, but cannot prove which menu mode the game chose.
+    size_t matches = 0;
+    for (size_t index = 0; index < GAME_MODE_COUNT; ++index) {
+      const auto& query = entry.modes[index];
+      if (!sizing::ValidQuery(query, output)) continue;
+      const auto bit = 1u << index;
+      result.supported_modes |= bit;
+      result.targets[index] = query.original;
+      result.ranges[index] = ProjectQueryRatioRange(entry.source, query, output, true);
+      const bool application = (entry.application_queries & bit) != 0;
+      if (application && (entry.source == Source::FFX || result.ranges[index])) result.modes |= bit;
+      const bool actual = MatchesRenderSize(render, query.returned);
+      if (entry.source == Source::FFX ? !actual : index != static_cast<size_t>(status.game_mode)) continue;
+      ++matches;
+      result.query = query;
+      result.accepted = application && actual && query.original != query.returned;
+      if (entry.source == Source::FFX && application && actual) {
+        result.ffx_range = ProjectFfxRatioRange(output, entry.ffx_maximum);
+      }
+    }
+    return matches == 1 ? result : SizeCapability{};
+  }
+  return {};
+}
+
+inline void ObserveEvaluation(const Binding& binding, const NVSDK_NGX_Parameter* parameters,
+                              NVSDK_NGX_Result result, int64_t evaluated_ns = 0) {
   if (binding.token == 0) return;
   auto current = binding;
   // A creation extent may be a dynamic upper bound. Never combine one
@@ -293,6 +360,8 @@ inline void ObserveEvaluation(const Binding& binding, const NVSDK_NGX_Parameter*
     ++status.evaluations;
     status.last_result = static_cast<uint32_t>(result);
     status.active = NVSDK_NGX_SUCCEED(result);
+    status.evaluated_ns = status.active ? evaluated_ns : 0;
+    status.size_revision = sizing::state.serial.load(std::memory_order_relaxed);
     if (status.active) {
       ++status.successes;
     }

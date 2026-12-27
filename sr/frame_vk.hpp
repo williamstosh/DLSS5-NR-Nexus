@@ -64,6 +64,7 @@ struct FrameVk {
   bool depth_inverted = false;
   bool dynamic_resolution = false;
   bool reset = false;
+  uint64_t size_owner = 0;
 };
 
 using DispatchFnVk = DispatchResult (*)(const FrameVk&) noexcept;

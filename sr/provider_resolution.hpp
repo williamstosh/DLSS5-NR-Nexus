@@ -16,6 +16,8 @@
 #include "dev_size_queries.hpp"
 #endif
 
+#include "sizing_owner.hpp"
+
 namespace renodx::addons::dlss5::sr::provider_resolution {
 
 enum class Kind { FFX, FSR2, FSR3, FSR3_UPSCALER, XESS };
@@ -149,7 +151,7 @@ inline float SetRatio(RatioSelection selection, uint32_t mode, float original) n
 }
 
 inline void SetSize(RatioSelection selection, uint32_t mode, RenderExtent display,
-                    uint32_t* width, uint32_t* height) noexcept {
+                    uint32_t* width, uint32_t* height, uint64_t owner = 0) noexcept {
   // ffxQuery permits either output independently. A zero in the receipt
   // means the game didn't ask the provider for that axis.
   if (selection.mode == GameMode::UNKNOWN || width == height || !display.width || !display.height
@@ -158,20 +160,18 @@ inline void SetSize(RatioSelection selection, uint32_t mode, RenderExtent displa
   if ((width && (!original.width || original.width > display.width))
       || (height && (!original.height || original.height > display.height))) return;
   if (const auto ratio = RequestedFfxRatio(selection); ratio > 0.f) {
-    // FSR truncates the quotient of two floats. Match a game doing the
-    // same calculation from the separate ratio query, including odd sizes.
-    const auto x = static_cast<uint32_t>(static_cast<float>(display.width) / ratio);
-    const auto y = static_cast<uint32_t>(static_cast<float>(display.height) / ratio);
-    if (x && y) {
+    const auto target = FfxRenderSize(ratio, display);
+    if (target.width && target.height) {
       if (width) {
-        *width = x;
+        *width = target.width;
       }
       if (height) {
-        *height = y;
+        *height = target.height;
       }
     }
   }
-  RecordSizeQuery(Source::FFX, mode, selection, display, original, {width ? *width : 0, height ? *height : 0});
+  sizing::Complete(owner, RecordSizeQuery(Source::FFX, mode, selection, display, original,
+                                          {width ? *width : 0, height ? *height : 0}));
 }
 
 template <size_t Index>
@@ -181,6 +181,8 @@ uint32_t Query(void** context, Header* header) noexcept {
   if (!original) return 3;  // FFX_API_RETURN_ERROR_RUNTIME_ERROR
   const ProviderCallScope scope;
   // A null context is a supported global query, often made before Create.
+  const auto* initial = context && !scope.nested && call.ready ? *context : nullptr;
+  const auto ticket = initial ? sizing::Begin(Source::FFX, initial, call.slot.module) : 0;
   const auto status = original(context, header);
   if (status != 0 || !header) return status;
   // The header has no length. Only a successful query establishes its
@@ -208,7 +210,8 @@ uint32_t Query(void** context, Header* header) noexcept {
 #if defined(NR_NEXUS_DEV_CONTROL)
     const dev::Capture capture(true, call.slot.module, args, selection.basis_points, status);
 #endif
-    SetSize(selection, args.mode, args.display, args.width, args.height);
+    const auto owner = initial && *context == initial ? ticket : 0;
+    SetSize(selection, args.mode, args.display, args.width, args.height, owner);
   }
   return status;
 }
@@ -242,7 +245,8 @@ int32_t Size(uint32_t* width, uint32_t* height, uint32_t display_width, uint32_t
 using OptimalFn = int32_t (*)(void*, const RenderExtent*, uint32_t, RenderExtent*, RenderExtent*, RenderExtent*);
 
 inline void SetInput(RatioSelection selection, uint32_t mode, RenderExtent display, RenderExtent* input,
-                     RenderExtent minimum, RenderExtent maximum, void* context = nullptr, OptimalFn optimal = nullptr) noexcept {
+                     RenderExtent minimum, RenderExtent maximum, void* context = nullptr, OptimalFn optimal = nullptr,
+                     uint64_t owner = 0) noexcept {
   if (!display.width || !display.height || !input->width || !input->height) return;
   const auto original = *input;
   const auto within_bounds = [&](RenderExtent size, RenderExtent low, RenderExtent high) {
@@ -268,7 +272,7 @@ inline void SetInput(RatioSelection selection, uint32_t mode, RenderExtent displ
       *input = target;
     }
   }
-  RecordSizeQuery(Source::XESS, mode, selection, display, original, *input, minimum, maximum);
+  sizing::Complete(owner, RecordSizeQuery(Source::XESS, mode, selection, display, original, *input, minimum, maximum));
 }
 
 template <size_t Index>
@@ -278,13 +282,14 @@ int32_t Optimal(void* context, const RenderExtent* display, uint32_t mode, Rende
   const auto original = reinterpret_cast<OptimalFn>(call.slot.real[0]);
   if (!original) return -1;
   const ProviderCallScope scope;
+  const auto owner = !scope.nested && call.ready ? sizing::Begin(Source::XESS, context, call.slot.module) : 0;
   const auto status = original(context, display, mode, input, minimum, maximum);
   if (status != 0 || !display || !input || display == input || display == minimum || display == maximum
       || input == minimum || input == maximum || (minimum && minimum == maximum)) return status;
   const auto selection = Selection(call, scope, Source::XESS, mode);
   if (selection.mode == GameMode::UNKNOWN) return status;
   SetInput(selection, mode, *display, input, minimum ? *minimum : RenderExtent{}, maximum ? *maximum : RenderExtent{},
-           context, original);
+           context, original, owner);
   return status;
 }
 
@@ -295,6 +300,7 @@ int32_t Input(void* context, const RenderExtent* display, uint32_t mode, RenderE
   const auto original = reinterpret_cast<Function>(call.slot.real[0]);
   if (!original) return -1;
   const ProviderCallScope scope;
+  const auto owner = !scope.nested && call.ready ? sizing::Begin(Source::XESS, context, call.slot.module) : 0;
   const auto status = original(context, display, mode, input);
   if (status != 0 || !display || !input || display == input) return status;
   const auto selection = Selection(call, scope, Source::XESS, mode);
@@ -312,7 +318,7 @@ int32_t Input(void* context, const RenderExtent* display, uint32_t mode, RenderE
       maximum = {};
     }
   }
-  SetInput(selection, mode, *display, input, minimum, maximum, context, optimal);
+  SetInput(selection, mode, *display, input, minimum, maximum, context, optimal, owner);
   return status;
 }
 

@@ -22,6 +22,7 @@
 #include "frame_dx12.hpp"
 #include "module_hooks.hpp"
 #include "provider_activity.hpp"
+#include "sizing_owner.hpp"
 
 namespace renodx::addons::dlss5::sr::ffx {
 namespace internal {
@@ -105,6 +106,7 @@ struct Context {
   uint32_t flags = 0;
   Dimensions max_render{}, max_output{};
   DispatchResult previous = DispatchResult::BYPASS;
+  sizing::Lifetime sizing;
 
   void Retire() const noexcept {
     if (retire != nullptr) retire(Source::FFX, lifetime);
@@ -183,6 +185,8 @@ uint32_t Create(void** context, Header* description, const void* allocator) {
   // FFX has no public query for creation flags. Track creation even
   // while disabled so that a later toggle preserves the motion grid.
   entry.lifetime = next_ffx_lifetime.fetch_add(1, std::memory_order_relaxed);
+  entry.sizing = sizing::Register(Source::FFX, entry.device ? Api::DX12 : Api::VULKAN, slot.module, *context,
+                                  0, nullptr, {entry.max_render.width, entry.max_render.height});
   Context retired;
   try {
     contexts.lazy_emplace_l(key, [&](auto& pair) {
@@ -244,7 +248,8 @@ bool Describe(const Context& entry, const DispatchInfo& request, Frame* frame) n
             .motion_jittered = (entry.flags & JITTERED_MOTION) != 0,
             .depth_inverted = (entry.flags & INVERTED_DEPTH) != 0,
             .dynamic_resolution = (entry.flags & DYNAMIC_RESOLUTION) != 0,
-            .reset = request.reset || entry.previous != DispatchResult::SUCCESS};
+            .reset = request.reset || entry.previous != DispatchResult::SUCCESS,
+            .size_owner = entry.sizing ? entry.sizing->id : 0};
   const bool valid = request.commands != nullptr && request.header.next == nullptr && request.flags == 0
       && render.width != 0 && render.height != 0 && render.width <= entry.max_render.width
       && render.height <= entry.max_render.height && output.width >= render.width && output.height >= render.height

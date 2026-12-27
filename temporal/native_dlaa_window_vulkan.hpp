@@ -17,6 +17,13 @@ struct PresentDlaaReceipt {
   uint64_t source_epoch = 0, source_sequence = 0;
   int64_t accepted_ns = 0;
   bool experimental_jitter = false;
+  // Keep the game's accepted write separate from a Present feature hit.
+  scene_feed::SrSize size;
+  sr::Source source = sr::Source::NATIVE;
+  sr::GameMode game_mode = sr::GameMode::UNKNOWN;
+  bool original_sdk = false;
+  uint64_t sr_token = 0;
+  int64_t upstream_ns = 0;
 };
 
 template <size_t Bytes>

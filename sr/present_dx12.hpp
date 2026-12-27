@@ -13,6 +13,17 @@ inline bool CanAttachPresentSr(HWND window, const DXGI_SWAP_CHAIN_DESC1& desc) n
   return sr::video::CanUpscale(desc.Width, desc.Height, client.right - client.left, client.bottom - client.top);
 }
 
+inline sr::video::CarrierFrame CarrierFrameFor(const bridge::SourceIdentity& source) noexcept {
+  if (!source.visible || source.redraw) return {};
+  return {source.output_window, source.generation, source.display_epoch, source.sequence};
+}
+
+inline scene_feed::SrSize ConfirmedCarrierSize(const sr::video::Observation& status) noexcept {
+  const auto source = bridge::ReadSourceIdentity();
+  if (!source || !status.CurrentCarrier(CarrierFrameFor(*source), SteadyNowNs(), scene_feed::MAX_AGE_NS)) return {};
+  return {status.input_width, status.input_height, status.output_width, status.output_height};
+}
+
 class PresentSr {
   using Output = native_dlaa::StreamDx12::Output;
   using Status = native_dlaa::Status;
@@ -160,6 +171,7 @@ class PresentSr {
     }
     if (recorded.needs_resolution) pending_ = serial_;
     if (recorded.recorded_rgb) {
+      observation.carrier = CarrierFrameFor(*identity);
       recorded_epoch_ = identity->display_epoch;
       recorded_depth_ = recorded.bound_depth == depth_read.image ? selected : bridge::DepthHistory{};
       recorded_motion_source_ = StandaloneMotionSource(*delivery);
@@ -185,6 +197,7 @@ class PresentSr {
       auto* depth = bridge::CurrentDepth(std::exchange(depth_key_, {}));
       resolved = depth && depth->Resolve(fence, value, SameObject);
     }
+    if (!resolved) observation.carrier = {};
     if (!pending_) return true;
     const auto epoch = std::exchange(recorded_epoch_, 0);
     const auto history = std::exchange(recorded_depth_, {});
@@ -209,7 +222,8 @@ class PresentSr {
           observation.sr_depth = history.before_clear ? "bridge_before_clear" : "bridge_native";
         }
         scene.Record(fence, value, scene_feed::Consumer::SR, motion,
-                     history.resource_generation ? scene_feed::Source::DISCOVERED : depth_source);
+                     history.resource_generation ? scene_feed::Source::DISCOVERED : depth_source,
+                     {observation.input_width, observation.input_height, observation.output_width, observation.output_height});
       }
     }
     return true;

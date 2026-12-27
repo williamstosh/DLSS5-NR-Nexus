@@ -84,6 +84,14 @@ struct DevMixedAssociation {
 inline DevMixedAssociation dev_mixed_association;
 #endif
 
+struct GameSrOutput {
+  scene_feed::SrSize size;
+  sr::Source source = sr::Source::NATIVE;
+  sr::GameMode game_mode = sr::GameMode::UNKNOWN;
+  bool original_sdk = false;
+  uint64_t sr_token = 0;
+};
+
 struct PresentNativeRecording {
   reshade::api::device* api = nullptr;
   std::shared_ptr<GuideSubmitProof> proof;
@@ -93,6 +101,7 @@ struct PresentNativeRecording {
   // completed prefixes would hide competing or incomplete SR producers.
   uint64_t mixed_configuration = 0;
   bool sr_success = false;
+  GameSrOutput game_sr;
   std::optional<NrGroupReceipt> mixed_prefix;
   VkImage prefix_color = VK_NULL_HANDLE;
   std::shared_ptr<std::atomic_bool> prefix_color_live;
@@ -136,6 +145,20 @@ inline bool HasSubmittedSr(const PresentSlot& slot) {
         && (record->intermediate || record->prefix_color == slot.image)
         && record->proof->latest.load(std::memory_order_acquire) != 0;
   });
+}
+
+// A veto needs only one writer. A ratio must identify which writer it
+// belonged to. Never combine an offscreen input with another pass's output.
+inline std::optional<GameSrOutput> SubmittedGameSr(const PresentSlot& slot) {
+  if (!slot.acquire_id || slot.acquire_id == slot.presented_acquire) return {};
+  const PresentNativeRecording* selected = nullptr;
+  for (const auto& record : slot.native_guides) {
+    if (record->acquire != slot.acquire_id || !record->proof->latest.load(std::memory_order_acquire)) continue;
+    if (selected || !record->sr_success || (!record->intermediate && record->prefix_color != slot.image)) return {};
+    selected = record.get();
+  }
+  if (!selected) return {};
+  return selected->game_sr;
 }
 
 // The caller protects native_guides with the window's mutex. Prefer exact
@@ -378,6 +401,8 @@ struct PresentWindow {
   std::unique_ptr<vulkan_backend::Generator> generator;
   std::unique_ptr<NativeDlaaWindow> dlaa;
   PresentDlaaReceipt dlaa_receipt;
+  GameSrOutput game_sr;
+  int64_t game_sr_accepted_ns = 0;
   temporal_backend::AmdAnalysisUse dlaa_amd_analysis;
   int64_t dlaa_log_ns = 0;
   bool dlaa_reported_write = false;
@@ -548,6 +573,17 @@ inline PresentOutputReceipt ReadPresentOutputReceipt(VkDevice device, VkImage im
         receipt.fg_amd_analysis = window->fg_motion.amd_analysis;
       }
       receipt.dlaa = window->dlaa_receipt;
+      if (window->game_sr_accepted_ns > receipt.dlaa.accepted_ns) {
+        receipt.dlaa.accepted_ns = 0;
+        receipt.dlaa.source_epoch = receipt.dlaa.source_sequence = 0;
+        receipt.dlaa.experimental_jitter = false;
+        receipt.dlaa.size = window->game_sr.size;
+        receipt.dlaa.source = window->game_sr.source;
+        receipt.dlaa.game_mode = window->game_sr.game_mode;
+        receipt.dlaa.sr_token = window->game_sr.sr_token;
+        receipt.dlaa.original_sdk = window->game_sr.original_sdk;
+        receipt.dlaa.upstream_ns = window->game_sr_accepted_ns;
+      }
       if (receipt.dlaa.accepted_ns > 0 && now >= receipt.dlaa.accepted_ns
           && now - receipt.dlaa.accepted_ns <= 750'000'000) {
         receipt.dlaa_amd_analysis = window->dlaa_amd_analysis;
@@ -1778,11 +1814,22 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
     if (write.submitted_rgb) {
       const bool accepted_batch = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
       const auto output_status = (accepted_batch && original->pResults != nullptr ? original->pResults[item.present_index] : result);
+      const auto& source = item.frame.source;
+      const auto& region = source.visible;
+      const auto& image = owner.images[item.index];
       if (output_status == VK_SUCCESS || output_status == VK_SUBOPTIMAL_KHR) {
         receipt.accepted_ns = SteadyNowNs();
-        scene_feed::Record(SceneOutput(item.frame.source.window), receipt.source_epoch, receipt.source_sequence,
-            scene_feed::Consumer::SR, scene_feed::MotionSource(item.frame.guides.dlaa.source),
-            SceneDepth(item.frame.guides.depth.source));
+        if (item.acquire && item.acquire == image.acquire_id && source.color == image.image
+            && receipt.source_epoch && receipt.source_sequence && source.color && region.extent.width && region.extent.height
+            && region.offset.x == 0 && region.offset.y == 0
+            && region.extent.width == source.extent.width && region.extent.height == source.extent.height) {
+          receipt.size = {region.extent.width, region.extent.height, source.extent.width, source.extent.height};
+        }
+        if (receipt.size.Valid()) {
+          scene_feed::Record(SceneOutput(item.frame.source.window), receipt.source_epoch, receipt.source_sequence,
+              scene_feed::Consumer::SR, scene_feed::MotionSource(item.frame.guides.dlaa.source),
+              SceneDepth(item.frame.guides.depth.source), receipt.size);
+        }
       } else {
         receipt.status = {.native = output_status, .reason = "vulkan_dlaa_base_present_failed"};
         if (owner.dlaa != nullptr) {
@@ -1924,6 +1971,8 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
       }
     }
   }
+  std::optional<GameSrOutput> game_sr;
+  uint64_t game_acquire = 0;
   const auto prepared = (upstream != nullptr ? *upstream : PrepareTemporalFrame(window, native_queue, host_queue, request));
   if (prepared.status != VK_SUCCESS) return prepared.status;
   if (upstream == nullptr) {
@@ -1938,10 +1987,17 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   const auto& receipt = prepared.guides;
   const auto& fg_input = receipt.dx12;
   const auto accept_look = [&](VkResult result, bool complete_base = true) {
-    if (prepared.look_delivery != nullptr) {
-      const bool batch_accepted = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
-      const auto accepted = (batch_accepted && request.pResults != nullptr ? request.pResults[0] : result);
-      prepared.look_delivery->Resolve(complete_base && (accepted == VK_SUCCESS || accepted == VK_SUBOPTIMAL_KHR));
+    if (!game_sr && !prepared.look_delivery) return result;
+    const bool batch_accepted = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
+    const auto accepted = (batch_accepted && request.pResults != nullptr ? request.pResults[0] : result);
+    const bool delivered = complete_base && (accepted == VK_SUCCESS || accepted == VK_SUBOPTIMAL_KHR);
+    if (prepared.look_delivery) prepared.look_delivery->Resolve(delivered);
+    if (game_sr && delivered) {
+      std::unique_lock lock(window->native_guides_mutex);
+      if (slot.acquire_id == game_acquire && slot.presented_acquire == game_acquire) {
+        window->game_sr = *game_sr;
+        window->game_sr_accepted_ns = SteadyNowNs();
+      }
     }
     return result;
   };
@@ -2021,6 +2077,11 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   }
   {
     std::unique_lock lock(window->native_guides_mutex);
+    window->game_sr_accepted_ns = 0;
+    if (native_queue == window->device.game_queue && PresentSrRequested()) {
+      game_sr = SubmittedGameSr(slot);
+      game_acquire = slot.acquire_id;
+    }
     slot.presented_acquire = slot.acquire_id;
     if (source.color != VK_NULL_HANDLE) {
       using temporal_backend::MotionSourceDx12;

@@ -73,6 +73,19 @@ inline constexpr bool ValidRenderRatio(uint32_t value) noexcept {
   return value == 0 || (value >= 3333 && value <= 10000);
 }
 
+// NGX has no independent query object for a second mode. These are the
+// existing engine scale choices, subject to both SDK resolution bounds.
+inline constexpr uint32_t NativeModeRatio(GameMode mode) noexcept {
+  switch (mode) {
+    case GameMode::ULTRA_PERFORMANCE: return 3333;
+    case GameMode::PERFORMANCE: return 5000;
+    case GameMode::BALANCED: return 5800;
+    case GameMode::QUALITY: return 6667;
+    case GameMode::NATIVE_AA: return 10000;
+    default: return 0;
+  }
+}
+
 struct RatioSelection {
   GameMode mode = GameMode::UNKNOWN;
   uint32_t basis_points = 0;
@@ -170,6 +183,13 @@ inline constexpr RenderExtent TargetRenderSize(uint32_t basis_points, RenderExte
   return result.width && result.height ? result : RenderExtent{};
 }
 
+// FidelityFX computes the quotient in float and truncates each axis.
+inline constexpr RenderExtent FfxRenderSize(float ratio, RenderExtent output) noexcept {
+  if (!(ratio >= 1.f && ratio <= 3.f) || output.width > INT32_MAX || output.height > INT32_MAX) return {};
+  return {static_cast<uint32_t>(static_cast<float>(output.width) / ratio),
+          static_cast<uint32_t>(static_cast<float>(output.height) / ratio)};
+}
+
 inline constexpr bool MatchesRenderSize(RenderExtent actual, RenderExtent target) noexcept {
   // The SDK and the engine can round a fractional result in opposite directions.
   const auto matches = [](uint32_t a, uint32_t b) {
@@ -205,10 +225,10 @@ struct Queries {
 inline std::array<Queries, static_cast<unsigned>(Source::TEMPORAL) + 1> queries{};
 }  // namespace resolution
 
-inline void RecordSizeQuery(Source source, uint32_t raw_mode, RatioSelection selection, RenderExtent output,
+inline QueryStatus RecordSizeQuery(Source source, uint32_t raw_mode, RatioSelection selection, RenderExtent output,
                             RenderExtent original, RenderExtent returned, RenderExtent minimum = {},
                             RenderExtent maximum = {}) noexcept {
-  if (selection.mode >= GameMode::COUNT) return;
+  if (selection.mode >= GameMode::COUNT) return {};
   auto& queries = resolution::queries[static_cast<unsigned>(source)];
   std::unique_lock lock(queries.mutex);
   for (auto* item : {&queries.latest, &queries.modes[static_cast<size_t>(selection.mode)]}) {
@@ -223,6 +243,7 @@ inline void RecordSizeQuery(Source source, uint32_t raw_mode, RatioSelection sel
     item->minimum = minimum;
     item->maximum = maximum;
   }
+  return queries.modes[static_cast<size_t>(selection.mode)];
 }
 
 inline void RecordRatioQuery(Source source, uint32_t raw_mode, RatioSelection selection,

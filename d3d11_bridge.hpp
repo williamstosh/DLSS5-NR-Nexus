@@ -3490,6 +3490,7 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeature11Slot(
   dx11_lifetime::Record("create-ok", *output_handle, device11_identity.Get(), static_cast<uint64_t>(feature), _ReturnAddress());
 #endif
   RuntimeLock lock(runtime_mutex);
+  sr::BindSizeOwner(sr_binding, ngx11_slot_module[Slot], reinterpret_cast<uintptr_t>(device11_identity.Get()), parameters);
   RegisterCreatedFeatureLocked(*output_handle, feature, &view, device11_identity.Get(), sr_binding);
   if (feature == kFeatureDlss || feature == kFeatureDlssd) {
     temporal_backend::standalone_camera_source::observer.BeginDx11MatrixObservation(

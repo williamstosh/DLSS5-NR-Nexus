@@ -22,10 +22,11 @@ inline constexpr int QualityFromDimensions(uint32_t render_width, uint32_t rende
     return -1;
   }
   if (render_width == output_width && render_height == output_height) return 5;  // DLAA
-  const auto ratio = static_cast<float>(render_width) / static_cast<float>(output_width);
-  if (ratio >= 0.625f) return 2;  // Quality
-  if (ratio >= 0.54f) return 1;   // Balanced
-  if (ratio >= 0.42f) return 0;   // Performance
+  // Match the recommendation boundaries for a dimension-derived mode.
+  const uint64_t input = render_width, output = output_width;
+  if (input * 8 >= output * 5) return 2;     // Quality
+  if (input * 50 >= output * 27) return 1;  // Balanced
+  if (input * 12 >= output * 5) return 0;   // Performance
   return 3;                      // Ultra Performance
 }
 
@@ -69,6 +70,7 @@ struct FrameDx12 {
   bool depth_inverted = false;
   bool dynamic_resolution = false;
   bool reset = false;
+  uint64_t size_owner = 0;
 };
 
 // Only BYPASS permits a dispatch of the game's original upscaler. A failed

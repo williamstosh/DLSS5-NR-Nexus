@@ -40,6 +40,11 @@ inline constexpr bool CanUpscale(uint32_t width, uint32_t height, uint32_t targe
 
 enum class State : uint8_t { NOT_ATTACHED, PREPARING, ACTIVE, UNAVAILABLE, UNSUPPORTED, FAILED, BUSY, OFF };
 
+struct CarrierFrame {
+  uint64_t window = 0, generation = 0, display_epoch = 0, sequence = 0;
+  bool operator==(const CarrierFrame&) const = default;
+};
+
 struct Observation {
   State state = State::NOT_ATTACHED;
   Mode mode = Mode::OFF;
@@ -54,6 +59,18 @@ struct Observation {
   const char* sr_motion = "none";
   const char* sr_depth = "none";
   const char* reason = "not_attached";
+  CarrierFrame carrier;
+  int64_t accepted_ns = 0;
+
+  // The overlay can run during the next base. The accepted record itself
+  // was matched to the exact carrier sequence at Present.
+  bool CurrentCarrier(const CarrierFrame& current, int64_t now, int64_t max_age) const noexcept {
+    return state == State::ACTIVE && accepted && accepted_ns > 0 && now >= accepted_ns && now - accepted_ns <= max_age
+        && carrier.window && carrier.window == current.window && carrier.generation && carrier.generation == current.generation
+        && carrier.display_epoch && carrier.display_epoch == current.display_epoch
+        && carrier.sequence && current.sequence >= carrier.sequence
+        && CanUpscale(input_width, input_height, output_width, output_height);
+  }
 };
 
 struct OutputStatus {

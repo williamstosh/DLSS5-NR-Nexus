@@ -81,7 +81,9 @@ int32_t Create(VkInstance instance, VkPhysicalDevice physical, VkDevice device, 
   const auto proc = loader ? reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetProcAddress(loader, "vkGetDeviceProcAddr")) : nullptr;
   const auto key = reinterpret_cast<uintptr_t>(*context);
   const Context entry{.module = slot.module, .retire = slot.retire, .instance = instance,
-                      .physical = physical, .device = device, .proc = proc, .history = {.generation = slot.generation}};
+                      .physical = physical, .device = device, .proc = proc,
+                      .history = {.generation = slot.generation,
+                                  .sizing = sizing::Register(Source::XESS, Api::VULKAN, slot.module, *context)}};
   Context previous{};
   try {
     contexts.lazy_emplace_l(key, [&](auto& pair) { previous = std::exchange(pair.second, entry); },
@@ -103,13 +105,20 @@ int32_t Init(void* context, const Configuration* config) noexcept {
   const ProviderCallScope scope;
   const auto result = original(context, config);
   if (!call.ready || scope.nested || result < 0 || !context || !config) return result;
-  sdk::History history{.generation = slot.generation};
-  sdk::Describe(history, context, *config, slot.optional[6]);
   const auto key = reinterpret_cast<uintptr_t>(context);
+  sdk::History history{};
+  contexts.if_contains(key, [&](const auto& pair) {
+    const auto& entry = pair.second;
+    if (entry.module != slot.module || entry.history.generation != slot.generation) return;
+    history.generation = slot.generation;
+    history.sizing = entry.history.sizing;
+  });
+  if (!history.generation) return result;
+  sdk::Describe(history, context, *config, slot.optional[6]);
   bool retired = false;
   contexts.modify_if(key, [&](auto& pair) {
     auto& entry = pair.second;
-    if (entry.history.generation != slot.generation) return;
+    if (entry.history.generation != slot.generation || entry.history.sizing != history.sizing) return;
     retired = std::exchange(entry.active, false);
     entry.history = history;
     entry.initialized = true;
@@ -161,6 +170,7 @@ inline bool Map(const Execution& input, const sdk::Scales& scales, const sdk::Hi
   frame->mv_scale_y = scales.motion_y;
   frame->exposure_scale = scales.Exposure(flags, input.exposure_scale);
   frame->game_mode = history.game_mode;
+  frame->size_owner = history.sizing ? history.sizing->id : 0;
   frame->hdr = (flags & sdk::LDR_COLOR) == 0;
   frame->auto_exposure = automatic;
   frame->motion_low_res = low;
@@ -193,7 +203,7 @@ int32_t Execute(void* context, VkCommandBuffer commands, const Execution* input)
   const auto update = [&](DispatchResult result, bool active) {
     if (entry.history.last == result && entry.active == active) return;
     contexts.modify_if(key, [&](auto& pair) {
-      if (pair.second.history.generation != slot.generation) return;
+      if (pair.second.history.generation != slot.generation || pair.second.history.sizing != entry.history.sizing) return;
       pair.second.history.last = result;
       pair.second.active = active;
     });

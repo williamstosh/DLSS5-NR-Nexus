@@ -24458,7 +24458,7 @@ struct StandaloneSrObservation {
   scene_feed::SrSize size;
   sr::Source source = sr::Source::NATIVE;
   bool exact_output = false, original_sdk = false;
-  uint64_t rr_generation = 0;
+  uint64_t rr_generation = 0, sr_token = 0;
   sr::RrRequest rr_request;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t native_token12 = 0, rr_generation12 = 0;
@@ -24471,6 +24471,7 @@ struct StandaloneSrObservation {
     if (entry == create_contracts.end()) return;
     const auto& binding = entry->second.sr_binding;
     if (!binding.token) return;
+    sr_token = binding.token;
     source = binding.source;
     const auto render = sr::ReadExtent(parameters, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width,
                                        NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height);
@@ -24795,7 +24796,8 @@ inline void ObserveNativeGameSrEvaluationLocked(FeatureState* contract, NVSDK_NG
     }
     return;
   }
-  sr::ObserveEvaluation(contract->sr_binding, parameters, result);
+  if (activity && activity->returned_ns && contract->game_sr_evaluated) activity->sr_token = contract->sr_binding.token;
+  sr::ObserveEvaluation(contract->sr_binding, parameters, result, SteadyNowNs());
 }
 
 inline void ObserveGameSrEvaluation(const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* parameters,
@@ -25064,6 +25066,13 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreateFeatureSlot(
   if (InsideDirectCall() || NVSDK_NGX_FAILED(result)
       || output_handle == nullptr || *output_handle == nullptr || parameters == nullptr) {
     return result;
+  }
+  if (sr_binding.token && command_list) {
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    if (SUCCEEDED(command_list->GetDevice(IID_PPV_ARGS(&device)))) {
+      const auto identity = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(device.Get()));
+      sr::BindSizeOwner(sr_binding, ngx_slot_module[Slot], identity, parameters);
+    }
   }
   RuntimeLock lock(runtime_mutex);
   RegisterCreatedFeatureLocked(*output_handle, feature, parameters, nullptr, sr_binding);
@@ -31158,6 +31167,19 @@ inline void OnHostPresentTail(reshade::api::command_queue*, reshade::api::swapch
                               const reshade::api::rect*);
 
 inline void OnInitDevice(reshade::api::device* device) {
+  if (device && !bridge_creating_device) {
+    using enum reshade::api::device_api;
+    const auto api = device->get_api();
+    const auto native = device->get_native();
+    if (api == d3d12 || api == d3d11) {
+      const auto identity = api == d3d12
+          ? renodx::utils::directx::NativeIdentity(reinterpret_cast<ID3D12Device*>(native))
+          : renodx::utils::directx::NativeIdentity(reinterpret_cast<ID3D11Device*>(native));
+      sr::sizing::Device(device, api == d3d12 ? sr::Api::DX12 : sr::Api::DX11, reinterpret_cast<uintptr_t>(identity));
+    } else if (api == vulkan) {
+      sr::sizing::Device(device, sr::Api::VULKAN, native);
+    }
+  }
   const bool d3d12_device =
       device != nullptr && device->get_api() == reshade::api::device_api::d3d12;
   if (device != nullptr) {
@@ -38823,11 +38845,20 @@ inline std::string FormatDlssSrPercent(uint32_t value) {
   return buffer;
 }
 
+inline std::string RenderRatioLabel(const scene_feed::SrSize& size) {
+  if (!size.render_width || !size.render_height || !size.output_width || !size.output_height) return {};
+  char buffer[64];
+  std::snprintf(buffer, sizeof(buffer), "%.2f%% x %.2f%%",
+                100.0 * size.render_width / size.output_width, 100.0 * size.render_height / size.output_height);
+  return buffer;
+}
+
 inline void DrawDlssSrPreset(const ui::PanelText& text) {
-  static constexpr const char* presets[] = {"Auto", "J", "K", "L", "M"};
-  static constexpr uint32_t hints[] = {0, 10, 11, 12, 13};
-  ChoiceSetting(text, kSetDlssSrPreset, "DLSS SR preset", presets,
-      "Request a DLSS model preset. Auto keeps the original choice.", {}, hints, true);
+  static constexpr const char* presets[] = {"Recommended", "Auto", "J", "K", "L", "M"};
+  static constexpr uint32_t hints[] = {sr::RECOMMENDED_PRESET, 0, 10, 11, 12, 13};
+  ChoiceSetting(text, kSetDlssSrPreset, "DLSS SR model", presets,
+      "Recommended uses the active quality mode. Auto keeps the game's choice. A driver override can take priority.",
+      {}, hints, true);
 }
 
 inline void DrawCarrierSrStatus(const ui::PanelText& text, const sr::video::Observation& status) {
@@ -38870,12 +38901,16 @@ struct SrOutputStatus {
   const char* detail = nullptr;
   scene_feed::SrSize size;
   bool in_game_write = false;
+  uint64_t sr_token = 0;
+  uintptr_t device = 0;
+  bool rr = false;
 
   std::string FormatLine() const {
     std::string line = path ? ui::Tr(path) : "";
     if (size.Valid()) {
       line += " · " + std::to_string(size.render_width) + "x" + std::to_string(size.render_height)
-          + " -> " + std::to_string(size.output_width) + "x" + std::to_string(size.output_height);
+          + " -> " + std::to_string(size.output_width) + "x" + std::to_string(size.output_height)
+          + " · " + RenderRatioLabel(size);
     }
     if (detail) {
       if (!line.empty()) line += " · ";
@@ -38940,7 +38975,9 @@ inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_
       const auto* label = game.original_sdk ? (game.source == sr::Source::XESS ? "XeSS" : "FSR")
           : game.source == sr::Source::FFX ? "FSR -> DLSS SR" : game.source == sr::Source::XESS ? "XeSS -> DLSS SR"
           : !game.size.Valid() ? "DLSS SR" : game.size.NativeSize() ? "In-game DLAA" : "In-game DLSS SR";
-      return {label, game.size.Valid() ? nullptr : "Render size not reported", game.size};
+      return {game.rr_generation ? "DLSS Ray Reconstruction" : label,
+              game.size.Valid() ? nullptr : "Render size not reported", game.size, false,
+              game.original_sdk ? 0 : game.sr_token, stream->application_output.device, game.rr_generation != 0};
     }
     if (upstream) return {"Game or mod", "Waiting for evidence"};
     if (stream->present_sr == PresentSrChoice::GAME_TEMPORAL) return {"Temporal pass unconfirmed"};
@@ -38950,11 +38987,18 @@ inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_
   }
   if (vulkan) {
     const std::string_view reason = vulkan->status.reason ? vulkan->status.reason : "";
+    if (recent(vulkan->upstream_ns) && vulkan->upstream_ns >= vulkan->accepted_ns) {
+      const auto* label = vulkan->original_sdk ? (vulkan->source == sr::Source::XESS ? "XeSS" : "FSR")
+          : vulkan->source == sr::Source::FFX ? "FSR -> DLSS SR" : vulkan->source == sr::Source::XESS ? "XeSS -> DLSS SR"
+          : !vulkan->size.Valid() ? "Game upscaling" : vulkan->size.NativeSize() ? "In-game DLAA" : "In-game DLSS SR";
+      return {label, vulkan->size.Valid() ? nullptr : "Render size not reported", vulkan->size, false,
+              vulkan->original_sdk ? 0 : vulkan->sr_token, scene.frame.output.device};
+    }
     if (reason == "vulkan_dlaa_upstream_sr") return {"Game upscaling"};
     if (recent(vulkan->accepted_ns)) {
       const bool matching = recent_sr && scene.epoch == vulkan->source_epoch
           && scene.consumers[static_cast<size_t>(Consumer::SR)].sequence == vulkan->source_sequence;
-      return {"Present DLAA", nullptr, matching ? scene.sr_size : scene_feed::SrSize{}};
+      return {"Present DLAA", nullptr, matching && scene.sr_size.Valid() ? scene.sr_size : vulkan->size};
     }
   }
   if (sr::video::Requested()) return {"VSR uses this output."};
@@ -38983,7 +39027,9 @@ inline SrOutputStatus ReadSrOutput(reshade::api::effect_runtime* runtime) {
     const auto sample = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(device->get_native()),
         reinterpret_cast<VkImage>(runtime->get_current_back_buffer().handle));
     if (!sample.output_identity) return {};
-    return DescribeSrOutput(scene_feed::Read(sample.output_identity), SteadyNowNs(), nullptr, &sample.dlaa);
+    auto result = DescribeSrOutput(scene_feed::Read(sample.output_identity), SteadyNowNs(), nullptr, &sample.dlaa);
+    result.device = sample.output_identity.device;
+    return result;
   }
   if (const auto output = MatchRuntimeOutput(runtime)) {
     RuntimeTryLock lock(runtime_mutex);
@@ -46594,6 +46640,7 @@ inline void OnDestroyDevice(reshade::api::device* device) {
   // The bridge releasing its private device's ReShade proxy.
   if (bridge_releasing_device) return;
   if (device == nullptr) return;
+  sr::sizing::Device(device);
 #if defined(NR_NEXUS_DEV_CONTROL)
   dx11_lifetime::DestroyDevice(device);
 #endif

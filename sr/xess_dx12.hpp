@@ -39,9 +39,11 @@ static_assert(sizeof(Execution) == 136 && offsetof(Execution, output) == 40
               && offsetof(Execution, reset) == 60 && offsetof(Execution, output_base) == 112);
 
 inline ModuleHooks<8, 2> hooks;
+inline ModuleHooks<0, 1, std::nullptr_t> creation;
 struct Entry : History {
   HMODULE module = nullptr;
   RetireFn retire = nullptr;
+  bool dispatched = false;
 };
 inline utils::data::ParallelFlatHashMap<uintptr_t, Entry, std::shared_mutex> history;
 
@@ -49,16 +51,51 @@ inline void Destroyed(HMODULE module, uintptr_t context) noexcept {
   RetireFn retire = nullptr;
   history.erase_if(context, [&](const auto& entry) {
     if (entry.second.module != module) return false;
-    retire = entry.second.retire;
+    if (entry.second.dispatched) retire = entry.second.retire;
     return true;
   });
   if (retire) retire(Source::XESS, context);
 }
 
-inline void Retire(uintptr_t context, RetireFn retire) noexcept {
-  if (history.erase(context) != 0) {
-    retire(Source::XESS, context);
+// A game may ask for the render size before Init. The query belongs to
+// the context, whereas translation history ends on each successful Init.
+inline void Reset(const decltype(hooks)::Table& slot, void* context, bool created) noexcept {
+  const auto key = reinterpret_cast<uintptr_t>(context);
+  Entry next;
+  next.generation = slot.generation;
+  next.module = slot.module;
+  next.retire = slot.retire;
+  Entry previous;
+  try {
+    history.lazy_emplace_l(key, [&](auto& pair) {
+      previous = pair.second;
+      if (!created && previous.module == slot.module && previous.generation == slot.generation) {
+        next.sizing = previous.sizing;
+      }
+      if (!next.sizing) next.sizing = sizing::Register(Source::XESS, Api::DX12, slot.module, context);
+      pair.second = next;
+    }, [&](const auto& construct) {
+      next.sizing = sizing::Register(Source::XESS, Api::DX12, slot.module, context);
+      construct(key, next);
+    });
+  } catch (const std::bad_alloc&) {
+    return;
   }
+  if (previous.dispatched) previous.retire(Source::XESS, key);
+}
+
+template <size_t Index>
+int32_t Create(ID3D12Device* device, void** context) noexcept {
+  const auto call = creation.slots[Index].Enter();
+  const auto original = reinterpret_cast<int32_t (*)(ID3D12Device*, void**)>(call.slot.real[0]);
+  if (!original) return ERROR_UNKNOWN;
+  const ProviderCallScope scope;
+  const auto result = original(device, context);
+  if (call.ready && !scope.nested && result >= 0 && device && context && *context) {
+    const auto slot = hooks.Find(call.slot.module);
+    if (slot.module) Reset(slot, *context, true);
+  }
+  return result;
 }
 
 template <size_t Index>
@@ -71,7 +108,7 @@ int32_t Init(void* context, const Configuration* config) noexcept {
   const auto result = original(context, config);
   if (call.ready && !scope.nested && result >= 0) {
     hooks.Count(&ProviderCounters::created);
-    Retire(reinterpret_cast<uintptr_t>(context), slot.retire);
+    if (context) Reset(slot, context, false);
   }
   return result;
 }
@@ -93,12 +130,13 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
   }
   const uintptr_t key = reinterpret_cast<uintptr_t>(context);
   Entry previous;
-  bool tracked = history.if_contains(key, [&](const auto& entry) { previous = entry.second; });
-  if (tracked && previous.generation != slot.generation) {
-    Retire(key, slot.retire);
+  bool registered = history.if_contains(key, [&](const auto& entry) { previous = entry.second; });
+  if (registered && (previous.module != slot.module || previous.generation != slot.generation)) {
+    Destroyed(previous.module, key);
     previous = {};
-    tracked = false;
+    registered = false;
   }
+  const bool tracked = previous.dispatched;
   Configuration config{.output = previous.output, .flags = previous.flags};
   bool configured = tracked;
   const ResourceDx12 output{input->output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -117,19 +155,28 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
     }
     return result;
   };
+  const auto update = [&](DispatchResult result, bool retire = false) {
+    bool retired = false;
+    history.modify_if(key, [&](auto& entry) {
+      if (entry.second.generation != slot.generation || entry.second.sizing != previous.sizing) return;
+      entry.second.last = result;
+      if (retire) retired = std::exchange(entry.second.dispatched, false);
+    });
+    if (retired) slot.retire(Source::XESS, key);
+  };
   const auto fallback = [&] {
     if (previous.last == DispatchResult::BYPASS) return forward(input);
     auto restart = *input;
     restart.reset = 1;
     const auto result = forward(&restart);
     if (result < 0) {
-      history.modify_if(key, [](auto& entry) { entry.second.last = DispatchResult::FAILED; });
+      update(DispatchResult::FAILED);
     } else if (previous.last == DispatchResult::SUCCESS) {
-      Retire(key, slot.retire);
+      update(DispatchResult::BYPASS, true);
     } else {
       // The runtime remembers a failed evaluation for this feature key.
       // Retiring it on the recovery frame would retry the same failure.
-      history.modify_if(key, [](auto& entry) { entry.second.last = DispatchResult::BYPASS; });
+      update(DispatchResult::BYPASS);
     }
     return result;
   };
@@ -161,11 +208,24 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
     previous.generation = slot.generation;
     previous.module = slot.module;
     previous.retire = slot.retire;
+    if (!registered) previous.sizing = sizing::Register(Source::XESS, Api::DX12, slot.module, context);
+    previous.dispatched = true;
+    previous.dynamic_resolution = true;
     Describe(previous, context, config, slot.optional[7]);
-    try {
-      history.try_emplace(key, previous);
-    } catch (const std::bad_alloc&) {
-      return fallback();
+    if (registered) {
+      bool updated = false;
+      history.modify_if(key, [&](auto& entry) {
+        if (entry.second.generation != slot.generation || entry.second.sizing != previous.sizing) return;
+        entry.second = previous;
+        updated = true;
+      });
+      if (!updated) return fallback();
+    } else {
+      try {
+        history.try_emplace(key, previous);
+      } catch (const std::bad_alloc&) {
+        return fallback();
+      }
     }
   }
   constexpr auto READ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -199,11 +259,10 @@ int32_t Execute(void* context, ID3D12GraphicsCommandList* commands, const Execut
       .depth_inverted = (config.flags & INVERTED_DEPTH) != 0,
       .dynamic_resolution = previous.dynamic_resolution,
       .reset = input->reset != 0 || previous.last != DispatchResult::SUCCESS,
+      .size_owner = previous.sizing ? previous.sizing->id : 0,
   });
   if (result == DispatchResult::BYPASS) return fallback();
-  if (previous.last != result) {
-    history.modify_if(key, [result](auto& entry) { entry.second.last = result; });
-  }
+  if (previous.last != result) update(result);
   if (result == DispatchResult::SUCCESS) {
     hooks.Count(&ProviderCounters::replaced);
     return 0;
@@ -223,21 +282,30 @@ inline bool Install(HMODULE module, DispatchFn dispatch, RetireFn retire, Enable
     for (size_t i = 0; i < internal::QUERIES.size(); ++i) names[i + 1] = internal::QUERIES[i];
     return names;
   }();
-  return internal::hooks.Install(module, dispatch, retire, requested, {"xessD3D12Execute", "xessD3D12Init"}, queries,
+  const bool installed = internal::hooks.Install(module, dispatch, retire, requested,
+      {"xessD3D12Execute", "xessD3D12Init"}, queries,
       []<size_t Index>() {
         return std::array{reinterpret_cast<void*>(&internal::Execute<Index>),
                           reinterpret_cast<void*>(&internal::Init<Index>)};
       });
+  // Keep late attachment and SDK wrappers without the creation export usable.
+  if (installed && GetProcAddress(module, "xessD3D12CreateContext")) {
+    internal::creation.Install(module, nullptr, nullptr, requested, {"xessD3D12CreateContext"}, {},
+        []<size_t Index>() { return std::array{reinterpret_cast<void*>(&internal::Create<Index>)}; });
+  }
+  return installed;
 }
 
 inline void Sweep() noexcept {
+  internal::creation.Sweep();
   internal::destruction::hooks.Sweep();
   internal::hooks.Sweep(&internal::history, Source::XESS, [](const auto& entry) {
-    return std::pair{entry.second.generation, entry.first};
+    return std::pair{entry.second.generation, entry.second.dispatched ? entry.first : uintptr_t{0}};
   });
 }
 
 inline void Uninstall() noexcept {
+  internal::creation.Uninstall();
   internal::hooks.Uninstall();
   internal::destruction::Uninstall(internal::destruction::Backend::DX12);
   internal::history.clear();

@@ -11,6 +11,7 @@
 #include <nvsdk_ngx_defs_dlssd.h>
 
 #include "render_size.hpp"
+#include "sizing_owner.hpp"
 
 namespace renodx::addons::dlss5::sr::native_resolution {
 
@@ -38,7 +39,7 @@ inline void* Callback(const NVSDK_NGX_Parameter* parameters) {
 // Keep the original capability map, including the vendor's dynamic range,
 // sharpness and any driver override. The application owns its lifetime.
 template <typename Query>
-inline NVSDK_NGX_Result GetOptimalSettings(NVSDK_NGX_Parameter* parameters, Query real) {
+inline NVSDK_NGX_Result GetOptimalSettings(NVSDK_NGX_Parameter* parameters, Query real, uint64_t owner = 0) {
   if (!parameters || !enabled.load()) return real(parameters);
 
   RenderExtent output{};
@@ -83,17 +84,7 @@ inline NVSDK_NGX_Result GetOptimalSettings(NVSDK_NGX_Parameter* parameters, Quer
   // NGX owns this mutable map. A second callback for another mode could
   // replace unrelated fields, including keys that cannot be erased. Use the
   // common DLSS scales only for a different, explicitly requested mode.
-  auto points = selection.basis_points;
-  if (selection.WantsModeDefault()) {
-    switch (selection.requested) {
-      case GameMode::ULTRA_PERFORMANCE: points = 3333; break;
-      case GameMode::PERFORMANCE: points = 5000; break;
-      case GameMode::BALANCED: points = 5800; break;
-      case GameMode::QUALITY: points = 6667; break;
-      case GameMode::NATIVE_AA: points = 10000; break;
-      default: break;
-    }
-  }
+  const auto points = selection.WantsModeDefault() ? NativeModeRatio(selection.requested) : selection.basis_points;
   const auto target = TargetRenderSize(points, output);
   if (target != original && minimum.width && minimum.height && maximum.width && maximum.height
       && maximum.width <= output.width && maximum.height <= output.height
@@ -102,7 +93,7 @@ inline NVSDK_NGX_Result GetOptimalSettings(NVSDK_NGX_Parameter* parameters, Quer
     parameters->Set(height, target.height);
     returned = target;
   }
-  RecordSizeQuery(Source::NATIVE, raw_mode, selection, output, original, returned, minimum, maximum);
+  sizing::Complete(owner, RecordSizeQuery(Source::NATIVE, raw_mode, selection, output, original, returned, minimum, maximum));
   return result;
 }
 

@@ -10,6 +10,7 @@
 
 #include "module_hooks.hpp"
 #include "render_size.hpp"
+#include "sizing_owner.hpp"
 
 namespace renodx::addons::dlss5::sr::xess::internal {
 
@@ -49,6 +50,7 @@ struct History {
   uint32_t flags = 0;
   GameMode game_mode = GameMode::UNKNOWN;
   bool dynamic_resolution = true;
+  sizing::Lifetime sizing;
 };
 
 inline constexpr std::array<const char*, 7> QUERIES{
@@ -97,6 +99,14 @@ inline void Describe(History& state, void* context, const Configuration& config,
   if (get_optimal && get_optimal(context, &config.output, config.quality, &nominal, &minimum, &maximum) == 0
       && minimum.x && minimum.y && minimum.x <= maximum.x && minimum.y <= maximum.y) {
     state.dynamic_resolution = minimum.x != maximum.x || minimum.y != maximum.y;
+    // These are the bounds already requested by the translator. They can
+    // describe support but cannot prove that the game used our query hook.
+    if (state.sizing) {
+      sizing::Complete(state.sizing->id, {
+          .size_queries = 1, .size_mode = static_cast<int>(config.quality), .output = {config.output.x, config.output.y},
+          .original = {nominal.x, nominal.y}, .returned = {nominal.x, nominal.y},
+          .minimum = {minimum.x, minimum.y}, .maximum = {maximum.x, maximum.y}}, false);
+    }
   }
 }
 
