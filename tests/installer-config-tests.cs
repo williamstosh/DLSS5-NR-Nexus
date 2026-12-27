@@ -391,8 +391,17 @@ class NnmConfigHarness {
             &&!NnmConfigService.Obj(manualSlot["snapshot"]).ContainsKey(native)
             &&!NnmConfigService.Obj(manualSlot["snapshot"]).ContainsKey("NRIndependentFGBackend"),
             "only edited profile settings become overrides, excluding device defaults, inactive ratios and HDR");
+        if(Object.Equals(NnmConfigService.Get(manualDoc.Contract,"pipelineRequest"),true)){
+            var request=Field(manualDoc,"NNMPipelinePresetRequest").Value;
+            Check(request.EndsWith(":low_latency")&&request.Length==44&&manualDoc.PipelineStatus=="pending","official Lite writes actual one-shot request only at Save");
+            Check(!editedLite.ContainsKey("NNMPipelinePresetRequest"),"preset preview does not generate a request");
+        }
         Check(svc.Save(manualDoc,svc.PresetValues(manualDoc,"official_balanced")).Status=="Saved","switch away from edited Lite");
         manualDoc=svc.Open(exe,version,manualIni);
+        if(Object.Equals(NnmConfigService.Get(manualDoc.Contract,"pipelineRequest"),true)){
+            var request=Field(manualDoc,"NNMPipelinePresetRequest").Value;
+            Check(request.EndsWith(":balanced")&&manualDoc.PipelineStatus=="pending","new official choice replaces the previous request");
+        }
         var beforeCancel=File.ReadAllBytes(manualDoc.ProfilePath);
         var cancelledLite=svc.PresetValues(manualDoc,"official_lite");
         Check(cancelledLite["NRResolutionScale"]=="0.625"&&cancelledLite["NRDLSSSRPreset"]=="10"&&cancelledLite[globalScale]=="5000",
@@ -410,6 +419,18 @@ class NnmConfigHarness {
             &&Field(manualDoc,"NRAdaptiveTargetFPS").Value=="101"&&Field(manualDoc,"NRHdrBackend").Value=="2"
             &&Field(manualDoc,"NRIndependentFGBackend").Value=="2"&&Field(manualDoc,native).Value=="5500",
             "returning to the shipped scale clears only that override and leaves independent preferences alone");
+        if(Object.Equals(NnmConfigService.Get(manualDoc.Contract,"pipelineRequest"),true)){
+            var request=Field(manualDoc,"NNMPipelinePresetRequest").Value;
+            File.AppendAllText(manualIni,"NNMPipelinePresetResult="+request.Substring(0,33)+"saved\n");
+            // Existing file contains only this section, so this simulates a
+            // persisted runtime acknowledgement, never a real runtime outcome.
+            manualDoc=svc.Open(exe,version,manualIni);
+            Check(manualDoc.PipelineStatus=="saved","real receipt parsing correlates the request id");
+            Check(svc.Save(manualDoc,svc.PresetValues(manualDoc,"official_max")).Status=="Saved"&&manualDoc.PipelineStatus=="pending"&&Field(manualDoc,"NNMPipelinePresetRequest").Value.EndsWith(":smooth"),"new request ignores old acknowledgement");
+            Check(svc.Save(manualDoc,Change("NRHdrBackend","1")).Status=="Saved"&&manualDoc.PipelineStatus=="pending","independent HDR edit retains pending official request");
+            Check(svc.Save(manualDoc,Change("NRIntensity","0.45")).Status=="Saved"&&String.IsNullOrEmpty(Field(manualDoc,"NNMPipelinePresetRequest").Value)&&manualDoc.PipelineStatus==null,
+                "new managed edit supersedes unapplied official request");
+        }
         Check(svc.SaveCustomSlot(d,"custom_slot_1","Scene",Change(input,"3")).Status=="Saved","store explicit FG input");
         Check(svc.PresetValues(d,"custom_slot_1")[input]=="3","custom profile restores an explicit FG request");
         var slot=NnmConfigService.Obj(NnmConfigService.Obj(d.Profile["slots"])["custom_slot_1"]);

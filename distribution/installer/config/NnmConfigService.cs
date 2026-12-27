@@ -252,12 +252,12 @@ namespace NexusSetup
             }
             if(d.IsDraft)ReadDraft(d);
             else ReadProfile(d,docs);
-            if(!d.SingleProfiles&&Object.Equals(Get(d.Contract,"pipelineRequest"),true)) {
+            if(Object.Equals(Get(d.Contract,"pipelineRequest"),true)) {
                 var pipelineIni=d.CarrierIni??d.NativeIni;
                 var request=pipelineIni!=null&&docs.ContainsKey(pipelineIni)?docs[pipelineIni].Read(RuntimeSection,"NNMPipelinePresetRequest"):null;
                 var receipt=pipelineIni!=null&&docs.ContainsKey(pipelineIni)?docs[pipelineIni].Read(RuntimeSection,"NNMPipelinePresetResult"):null;
                 if(request!=null&&request.Length>33)d.PipelineStatus=receipt!=null&&receipt.StartsWith(request.Substring(0,33),StringComparison.Ordinal)?receipt.Substring(33):"pending";
-                foreach(var spec in new[]{new[]{"pipeline_low_latency","Low latency"},new[]{"pipeline_balanced","Balanced"},new[]{"pipeline_smooth","Smoother motion"},new[]{"restore_sources","Restore automatic sources"}})
+                if(!d.SingleProfiles)foreach(var spec in new[]{new[]{"pipeline_low_latency","Low latency"},new[]{"pipeline_balanced","Balanced"},new[]{"pipeline_smooth","Smoother motion"},new[]{"restore_sources","Restore automatic sources"}})
                     if(spec[0]!="restore_sources"||!d.UnifiedScene||(Obj(Get(d.Contract,"automaticSources"))??new Dictionary<string,object>()).Count>0)
                         d.Presets.Add(new NnmConfigPreset{Id=spec[0],Label=spec[1],Kind="pipeline",Available=true});
             }
@@ -525,7 +525,7 @@ namespace NexusSetup
                 return raw;
             }
             if(f.Kind=="string"){
-                if(f.Key=="NNMPipelinePresetRequest"&&!Regex.IsMatch(raw,"^[a-f0-9]{32}:(low_latency|balanced|smooth)$"))throw new InvalidDataException("Invalid pipeline preset request.");
+                if(f.Key=="NNMPipelinePresetRequest"&&raw.Length!=0&&!Regex.IsMatch(raw,"^[a-f0-9]{32}:(low_latency|balanced|smooth)$"))throw new InvalidDataException("Invalid pipeline preset request.");
                 if(raw.IndexOfAny(new[]{'\r','\n','\0'})>=0||raw.Length>256)throw new InvalidDataException("Invalid text: "+f.Key);return raw;
             }
             double value;
@@ -576,6 +576,22 @@ namespace NexusSetup
                     var draft=new Dictionary<string,object>{{"exe",d.GameExe},{"version",d.Version},{"preset",d.RequestedPreset},{"changes",staged},{"baseline",baseline}};
                     WriteDraft(path,draft);
                     return new NnmConfigResult{Status="Pending",Reason=d.IsDraft?"Saved for installation.":"Saved for application after the game exits."};
+                }
+                // The current official preset is resolved again against the actual
+                // game output and scene evidence. Persist only the request here;
+                // PrepareProfile already records the selected slot and explicit overrides.
+                if(d.SingleProfiles&&Object.Equals(Get(d.Contract,"pipelineRequest"),true)){
+                    var officialIndex=Array.IndexOf(SlotIds.Take(3).ToArray(),d.RequestedPreset);
+                    if(officialIndex>=0){
+                        var name=new[]{"low_latency","balanced","smooth"}[officialIndex];
+                        var key="NNMPipelinePresetRequest";
+                        validated[key]=Validate(d.Fields.Single(f=>f.Key==key),Guid.NewGuid().ToString("N")+":"+name);
+                    }else if((d.PipelineStatus=="pending"||d.PipelineStatus=="applying")&&
+                             (SlotIds.Skip(3).Contains(d.RequestedPreset)||d.Fields.Any(f=>f.SlotManaged&&validated.ContainsKey(f.Key)))){
+                        // A new Custom profile or manual scene/FG/quality edit
+                        // supersedes the prior not-yet-applied official intent.
+                        validated["NNMPipelinePresetRequest"]="";
+                    }
                 }
                 return SaveInstalled(d,validated,preferEdits);
             } catch(Exception ex){return new NnmConfigResult{Status="Error",Reason=ex.Message};}
@@ -684,7 +700,7 @@ namespace NexusSetup
                 field.Value=pair.Value;field.Explicit=true;
             }
             if(changes.ContainsKey("NRDLSSSRMode")||changes.ContainsKey("NRSceneFeed"))d.LegacyDlaa=false;
-            if(changes.ContainsKey("NNMPipelinePresetRequest"))d.PipelineStatus="pending";
+            if(changes.ContainsKey("NNMPipelinePresetRequest"))d.PipelineStatus=String.IsNullOrEmpty(changes["NNMPipelinePresetRequest"])?null:"pending";
             if(customId!=null||!String.IsNullOrEmpty(d.RequestedPreset)){d.RequestedPreset=null;ReadProfile(d,docs);}
             return new NnmConfigResult{Status="Saved",Reason=customId!=null?"Custom slot saved. Select it to apply its settings.":"Saved. Settings are read at the next game launch."};
         }

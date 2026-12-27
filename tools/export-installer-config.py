@@ -366,7 +366,7 @@ def export(ref,version):
         elif validation=="NRDLSSMFGDynamicMaximum":f["minNonzero"]=2
         elif validation in ("NRDLSSMFGDynamicTarget","NRStreamlineLimitFps"):f["minNonzero"]=20
         elif validation in ("NRAmdAnalysisWidth","NRNvofAnalysisWidth"):f["minNonzero"]=64
-    pipeline_request=not single and bool(texts["nnm_pipeline_request.hpp"] and "ConsumeNnmPipelineRequest(runtime)" in texts["dlssnr.hpp"])
+    pipeline_request=bool(texts["nnm_pipeline_request.hpp"] and "ConsumeNnmPipelineRequest(runtime)" in texts["dlssnr.hpp"])
     sources={}
     if pipeline_request:
         result.append(dict(key="NNMPipelinePresetRequest",label="Pipeline preset request",group="Pipeline",scope="internal",stage=0,kind="string",default=None,min=None,max=None,owner="runtime"))
