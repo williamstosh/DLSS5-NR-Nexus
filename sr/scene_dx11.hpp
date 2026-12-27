@@ -198,24 +198,29 @@ inline void ObserveUpstream(const ID3D11DeviceContext* native, Source source, ID
   window.upstream_ns = now;
 }
 
+enum class PairCamera { NONE, NATIVE_PHASE, STREAMLINE };
+
 // Capturing textures is weaker than proving a usable pair. In particular an
 // ordered intermediate may only have one validated field, and a second view
 // cannot complete the missing field of the first view.
 template <typename Capture>
 inline bool CompletePair(const Capture& capture, uint32_t width, uint32_t height, bool exact_view,
-                         bool need_nr, bool need_camera, int64_t begin_ns) noexcept {
+                         bool need_nr, PairCamera requirement, int64_t begin_ns) noexcept {
   const auto& contract = capture.contract;
   const auto& camera = capture.streamline_camera;
-  if (need_camera && (capture.dx11_ordered_sr_output || !camera || !camera->confirmed || camera->pending_write
+  if (requirement == PairCamera::STREAMLINE && (capture.dx11_ordered_sr_output || !camera || !camera->confirmed || camera->pending_write
       || !camera->constants || camera->constants->reset || camera->configuration != capture.sr_configuration
       || camera->captured_ns <= begin_ns || camera->captured_ns > capture.captured_ns
       || camera->constants->jitter_x != contract.jitter_x || camera->constants->jitter_y != contract.jitter_y)) return false;
+  // The standalone XeFG reader can use the SR pair's own phase without
+  // claiming a Streamline camera. Match the limit checked by StampNativePair.
+  const float phase_limit = requirement == PairCamera::NATIVE_PHASE ? .5f : 1.f;
   return exact_view && capture.dx11_full_sr_output && capture.output_width == width && capture.output_height == height
       && (!need_nr || !capture.standalone_only) && !contract.frame_reset
       && capture.motion11 && capture.depth11 && capture.native_motion_source && capture.native_depth_source
       && (!capture.dx11_ordered_sr_output || (capture.dx11_ordered_motion && capture.dx11_ordered_depth))
       && contract.input_width && contract.input_height && contract.has_jitter
-      && std::abs(contract.jitter_x) <= 1.f && std::abs(contract.jitter_y) <= 1.f
+      && std::abs(contract.jitter_x) <= phase_limit && std::abs(contract.jitter_y) <= phase_limit
       && std::isfinite(contract.motion_scale_x) && std::isfinite(contract.motion_scale_y)
       && contract.motion_scale_x != 0.f && contract.motion_scale_y != 0.f;
 }

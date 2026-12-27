@@ -1290,6 +1290,11 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             const auto* context_identity = renodx::utils::directx::NativeIdentity(context);
             const auto buffer_identity = reinterpret_cast<uintptr_t>(
                 renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(color.handle)));
+            using PairCamera = sr::scene_dx11::PairCamera;
+            const bool xefg = stream.temporal_fg_owner && !stream.temporal_provider_consumer
+                && actual.installed_engine == panel::Engine::INTEL_XEFG && stream.temporal_frontend
+                && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire);
+            const auto camera = !demand.fg ? PairCamera::NONE : xefg ? PairCamera::NATIVE_PHASE : PairCamera::STREAMLINE;
             bool upstream = false;
             bool pair = false;
             for (const auto& candidate : present_guide_sets) {
@@ -1303,13 +1308,17 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               if (source == features.end() || source->second.source_generation != candidate.sr_source.generation
                   || source->second.sr_sequence != candidate.sr_sequence) continue;
               const bool exact_view = !upstream && !competing && buffer_identity && !application->region.x && !application->region.y
-                  && (ordered ? (stream.temporal_fg_owner && !ReplacesOrderedDx11Source(stream, candidate)
-                                 && HasSingleStandaloneSr(candidate, stream, buffer_identity))
+                  && (ordered ? (stream.temporal_fg_owner && !dlaa_consumer && !stream.temporal_game_reset
+                                 && !ReplacesOrderedDx11Source(stream, candidate)
+                                 && HasSingleStandaloneSr(candidate, stream, buffer_identity)
+                                 && std::ranges::count_if(present_streams, [&](const auto& item) {
+                                      return item.second.application_output.device == output.device && item.second.temporal_fg_owner;
+                                    }) == 1)
                               : candidate.sr_source.resource == buffer_identity
                                     && candidate.sr_source.resource_generation == output.generation);
               upstream = true;
               pair = sr::scene_dx11::CompletePair(candidate, application->region.width, application->region.height,
-                                                  exact_view, demand.nr, demand.fg, stream.standalone_source_begin_ns);
+                                                  exact_view, demand.nr, camera, stream.standalone_source_begin_ns);
             }
             if (stream.scene_observing) {
               auto proof = scene_feed::dx11::FinishGraph(context, stream.application_sequence, output.generation,

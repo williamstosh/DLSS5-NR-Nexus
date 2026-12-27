@@ -2445,6 +2445,45 @@ int main(int argc, char** argv) {
           }
         }
         {
+          // A translated FSR call can supply the entire SR pair through an
+          // intermediate image with no Streamline camera or active NR pass.
+          const auto intermediate = make_texture(adaptive_output_width, adaptive_output_height, DXGI_FORMAT_R16G16B16A16_FLOAT,
+              D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, output_pixels.data(), adaptive_output_width * 8);
+          const auto previous_nr = native::enabled.exchange(false);
+          const auto previous_hooks = native::hooks_enabled.exchange(true);
+          const auto pair_frame = [&](ID3D11Texture2D* target, bool complete) {
+            if (target) {
+              auto parameters = sr;
+              parameters.Set(NVSDK_NGX_Parameter_Output, static_cast<ID3D11Resource*>(target));
+              if (!complete) parameters.Set(NVSDK_NGX_Parameter_Depth, static_cast<ID3D11Resource*>(nullptr));
+              Check(NVSDK_NGX_SUCCEED(native::Ngx11Evaluate(0, "standalone DX11 SR pair", context.Get(), sr_handle,
+                        &parameters, [] { return NVSDK_NGX_Result_Success; })), "record SR inside this application interval");
+            }
+            scene.application_attempt = ++source.application_attempt;
+            native::Dx11PreEffectsFallback fallback;
+            native::ObserveTemporalApplication(&application.queue, &application, 0, &fallback, true);
+            const auto* selected = native::SelectStandaloneNativeGuides(stream, backbuffer,
+                renodx::utils::directx::NativeIdentity(raw_context), true);
+            Check((selected != nullptr) == (target != nullptr) && stream.scene_observing == !complete
+                      && !stream.scene_fields && stream.temporal_fg_owner,
+                "only a complete current SR pair suppresses extra scene discovery");
+            const auto& delivery = stream.standalone_guides;
+            Check(delivery.HasNativePair(stream.temporal_epoch, stream.application_sequence) == complete
+                      && (!complete || (selected->standalone_only && !selected->streamline_camera
+                          && delivery.native_pair_capture == selected->serial
+                          && static_cast<bool>(selected->dx11_ordered_sr_output) == (target != backbuffer))),
+                "the same pair supplies standalone XeFG on the current application turn");
+            if (delivery.HasGuides(stream.temporal_epoch, stream.application_sequence)) WaitForGpu(delivery.fence.Get(), delivery.value);
+          };
+          pair_frame(intermediate.Get(), true);
+          pair_frame(nullptr, false);
+          pair_frame(intermediate.Get(), false);
+          pair_frame(backbuffer, true);
+          native::hooks_enabled.store(previous_hooks);
+          native::enabled.store(previous_nr);
+          std::cout << "PASS DX11 XeFG native pair suppresses extra decode and rearms on missing or partial input\n";
+        }
+        {
           namespace feed = renodx::addons::dlss5::scene_feed;
           const auto* fixture = static_cast<const void*>(&scene);
           auto& sample = native::present_streams[fixture];

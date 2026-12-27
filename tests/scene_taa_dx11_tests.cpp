@@ -61,40 +61,48 @@ void CheckNativePair() {
       float jitter_x = .25f, jitter_y = -.5f, motion_scale_x = 16.f, motion_scale_y = 12.f;
     } contract;
   } candidate;
-  const auto complete = [&](bool camera_required = false) {
-    return scene::CompletePair(candidate, 32, 24, true, true, camera_required, 10);
+  using scene::PairCamera;
+  const auto complete = [&](PairCamera required = PairCamera::NONE, bool nr = true) {
+    return scene::CompletePair(candidate, 32, 24, true, nr, required, 10);
   };
-  Check(complete() && !scene::CompletePair(candidate, 32, 24, false, true, false, 10)
-        && !scene::CompletePair(candidate, 32, 25, true, true, false, 10), "single matching view and extent");
+  Check(complete() && !scene::CompletePair(candidate, 32, 24, false, true, PairCamera::NONE, 10)
+        && !scene::CompletePair(candidate, 32, 25, true, true, PairCamera::NONE, 10), "single matching view and extent");
+  Check(complete(PairCamera::NATIVE_PHASE) && !complete(PairCamera::STREAMLINE),
+        "an ordered complete game pair supplies the standalone XeFG phase without a Streamline camera");
+  candidate.contract.jitter_y = .51f;
+  Check(!complete(PairCamera::NATIVE_PHASE) && complete(), "only standalone XeFG needs half-pixel phase here");
+  candidate.contract.jitter_y = -.5f;
   candidate.dx11_ordered_motion = false;
   Check(!complete(), "ordered motion unproven");
   candidate.dx11_ordered_motion = true;
   candidate.dx11_ordered_depth = false;
-  Check(!complete(), "ordered depth unproven");
+  Check(!complete() && !complete(PairCamera::NATIVE_PHASE), "ordered depth unproven");
   candidate.dx11_ordered_sr_output = false;
   Check(complete(), "direct pair does not require ordered copies");
   candidate.depth11 = false;
   Check(!complete(), "missing depth");
   candidate.depth11 = true;
-  Check(!complete(true) && complete(), "missing camera for FG");
+  Check(!complete(PairCamera::STREAMLINE) && complete(PairCamera::NATIVE_PHASE) && complete(),
+        "a direct game pair cannot substitute for an explicitly required camera");
   candidate.streamline_camera = &camera;
-  Check(complete(true), "confirmed same-frame camera");
+  Check(complete(PairCamera::STREAMLINE), "confirmed same-frame camera");
   camera.confirmed = false;
-  Check(!complete(true), "unconfirmed camera");
+  Check(!complete(PairCamera::STREAMLINE), "unconfirmed camera");
   camera.confirmed = true;
   camera.pending_write = true;
-  Check(!complete(true), "concurrent camera replacement");
+  Check(!complete(PairCamera::STREAMLINE), "concurrent camera replacement");
   camera.pending_write = false;
   camera.captured_ns = 10;
-  Check(!complete(true), "previous camera");
+  Check(!complete(PairCamera::STREAMLINE), "previous camera");
   camera.captured_ns = 15;
   camera.constants->jitter_x = 0;
-  Check(!complete(true), "camera raster phase mismatch");
+  Check(!complete(PairCamera::STREAMLINE), "camera raster phase mismatch");
   candidate.contract.frame_reset = true;
   Check(!complete(), "discontinuous native history");
   candidate.contract.frame_reset = false;
   candidate.standalone_only = true;
-  Check(!complete(), "private FG guides cannot suppress NR discovery");
+  Check(!complete() && !complete(PairCamera::NATIVE_PHASE) && complete(PairCamera::NATIVE_PHASE, false),
+        "private FG guides cannot suppress NR discovery");
   candidate.standalone_only = false;
   candidate.contract.has_jitter = false;
   Check(!complete(), "missing temporal phase");
@@ -661,12 +669,14 @@ void main(uint3 tid : SV_DispatchThreadID) {
   observe(false);
   upstream_during_evaluate = false;
   Check(read() && !delivered && calls == 29, "upstream arrival prevents private output publication");
+  const auto prior_decodes = scene::Snapshot().decoded;
   scoped_present(false, true);
   observe(false);
-  Check(!read(), "complete native pair requires no discovery");
+  Check(!read() && scene::Snapshot().decoded == prior_decodes, "complete native pair requires no discovery");
   scoped_present(true, true);
   observe(false);
-  Check(read() && !delivered && calls == 29, "partial pair keeps discovery while takeover is blocked");
+  Check(read() && !delivered && calls == 29 && scene::Snapshot().decoded == prior_decodes + 1,
+        "partial pair resumes discovery on the next pass while takeover is blocked");
   scoped_present();
   rate::BindNativeOutput(output, 9);
   rate::ObserveNativeOptions(9, 1, 1, 2);
