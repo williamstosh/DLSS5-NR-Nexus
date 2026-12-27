@@ -7228,6 +7228,10 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     RememberOrdinaryMonitorColor(target.ordinary_attempt, target.adaptive_output, written_color, amd_analysis);
     if (frame_ordered && target.temporal_source_generation == stream.temporal_epoch
         && target.temporal_source_sequence == stream.application_sequence) {
+      if (ordered_read && (target.ordered_scene.motion || target.ordered_scene.depth)) {
+        scene_feed::Refine(target.adaptive_output, target.adaptive_output.generation,
+                           target.temporal_source_sequence, target.ordered_scene);
+      }
       written_color.RecordScene(target.adaptive_output, target.temporal_source_sequence);
       if (ordinary_depth && bound_depth) stream.ConfirmOrdinaryNrDepth12(written_color);
     }
@@ -9910,8 +9914,12 @@ inline void RunPresentPath(
     const auto selection = scene_feed::Resolve(application, {
         .nr = true,
         .allow_estimation = TemporalGuideEstimationEnabled(), .prefer_estimated_motion = PreferEstimatedMotion()}, evidence);
-    if ((game_motion || game_depth) && !(guides && guides->dx12_guide_read_required && !guides->native_copy_tail.sealed)) {
-      scene_feed::Refine(output, output.generation, stream.application_sequence, evidence);
+    if (game_motion || game_depth) {
+      if (guides && guides->dx12_guide_read_required && !guides->native_copy_tail.sealed) {
+        if (stream.OrdinarySrReader()) target.ordered_scene = evidence;
+      } else {
+        scene_feed::Refine(output, output.generation, stream.application_sequence, evidence);
+      }
     }
     target.scene_force_flow = selection.forced_flow;
     native_motion_present &= selection.native_motion;

@@ -193,12 +193,23 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
               << " written=" << stream.nr_presents - previous_writes << " timed_out=" << gate_timed_out.load() << '\n';
     Check(model_calls == previous_calls + 1 && stream.nr_presents == previous_writes + 1 && nr_motion && nr_depth,
           "the ordinary receiver evaluates exactly one NR pass and records one backbuffer delivery");
+    const auto observed = scene::Read(stream.application_output);
+    const auto& plan = observed.plan;
+    const auto& nr = observed.consumers[static_cast<size_t>(scene::Consumer::NR)];
+    Check(observed.frame.source.sequence == stream.application_sequence && nr.sequence == stream.application_sequence,
+          "the guide plan and NR receipt belong to the application frame just delivered");
     if (application_wait) {
+      Check(plan.native_motion && plan.native_depth && !plan.estimate_motion
+                && plan.evidence.motion_source == scene::Source::GAME && plan.evidence.depth_source == scene::Source::GAME
+                && nr.motion == scene::Source::GAME && nr.depth == scene::Source::GAME,
+            "ordinary native receipt refines both fields without requiring discovery or scheduling estimation");
       Check(game_fence->GetCompletedValue() < value && reader->private_ordered
                 && stream.consumed_serial == capture_serial
                 && nr_motion == reader->motion.Get() && nr_depth == reader->depth.Get(),
             "NR takes the current privately ordered game pair while the producer is genuinely in flight");
     } else {
+      Check(!plan.native_motion && !plan.native_depth && nr.motion != scene::Source::GAME && nr.depth != scene::Source::GAME,
+            "an unordered intermediate cannot advertise native inputs to other consumers");
       Check(!reader->private_ordered && stream.consumed_serial != capture_serial
                 && nr_motion != reader->motion.Get() && nr_depth != reader->depth.Get(),
             "CPU completion and an unrelated queue Wait cannot authorize the native guides");

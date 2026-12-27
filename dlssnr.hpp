@@ -1496,6 +1496,8 @@ struct PresentTarget {
   scene_feed::Source scene_motion = scene_feed::Source::NONE;
   scene_feed::Source scene_depth = scene_feed::Source::NONE;
   bool scene_force_flow = false;
+  // Publish an intermediate SR reader's evidence only after queue ordering.
+  scene_feed::Evidence ordered_scene;
   uintptr_t temporal_native_depth_source = 0;
   std::optional<std::array<float, 2>> temporal_native_jitter_uv;
   bool temporal_native_depth_inverted = true;
