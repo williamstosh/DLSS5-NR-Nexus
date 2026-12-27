@@ -47,6 +47,12 @@ struct EstimatedMotionReceipt {
   AmdAnalysisUse amd_analysis;
 };
 
+struct GenerationEstimate {
+  OutputDx12 dx12;
+  MotionSourceDx12 source = MotionSourceDx12::UNAVAILABLE;
+  AmdAnalysisUse amd_analysis;
+};
+
 struct EstimateReceipt {
   Guides guides;
   OutputDx12 dx12;
@@ -60,6 +66,12 @@ struct EstimateReceipt {
   bool native_motion = false, native_depth = false;
   EstimatedMotionReceipt dlaa;
   DepthUse depth;
+  // A requested split stays empty during warmup. FG must never borrow NR's
+  // required game vectors just because its own flow is not ready yet.
+  std::optional<GenerationEstimate> split_fg;
+
+  const OutputDx12& GenerationInput() const noexcept { return split_fg ? split_fg->dx12 : dx12; }
+  MotionSourceDx12 GenerationSource() const noexcept { return split_fg ? split_fg->source : motion_source; }
 };
 
 struct EstimatorSlot {
@@ -102,6 +114,7 @@ struct Estimator {
   RetiredContext retired_dlaa;
   void* dlaa_context = nullptr;
   uint64_t dlaa_generation = 0, dlaa_sequence = 0;
+  bool split_fg_pending = false;
   std::unique_ptr<SharedBuffer> dlaa_motion_buffer;
   VkExtent2D extent{};
   VkFormat source_format = VK_FORMAT_UNDEFINED;
@@ -254,6 +267,7 @@ struct Estimator {
     }
     // ExecuteCommandLists has no return status. If its following signal failed,
     // try to place a real retirement point on this private D3D12 queue.
+    if (split_fg_pending && unsignaled_value == 0) unsignaled_value = next_value + 1;
     if (unsignaled_value != 0 && SUCCEEDED(device.dx12->GetDeviceRemovedReason())
         && SUCCEEDED(queue->Signal(guides_ready->dx12.Get(), unsignaled_value))) {
       next_value = unsignaled_value;
@@ -325,13 +339,22 @@ struct Estimator {
     if (dlaa_context == nullptr) return;
     retired_dlaa = {.native = std::exchange(dlaa_context, nullptr), .value = next_value};
     dlaa_generation = dlaa_sequence = 0;
+    split_fg_pending = false;
   }
 
   // Called from the owning Vulkan queue even when no consumer needs Record.
   // The caller separately retires NGX reads before releasing its target image.
-  bool CollectDlaaMotionOff() {
-    RetireDlaaMotion();
+  bool CollectDlaaMotionOff(bool keep_fg_motion = false) {
     if (unsignaled_value != 0) return false;
+    if (!keep_fg_motion) {
+      // An FG read follows the signal that made the estimate available.
+      // Place the retirement fence after that read, on the same DIRECT queue.
+      if (split_fg_pending) {
+        if (FAILED(queue->Signal(guides_ready->dx12.Get(), next_value + 1))) return false;
+        ++next_value;
+      }
+      RetireDlaaMotion();
+    }
     if (retired_dlaa.native != nullptr) {
       const auto completed = guides_ready->dx12->GetCompletedValue();
       if (completed == UINT64_MAX || completed < retired_dlaa.value) return false;
@@ -366,7 +389,8 @@ struct Estimator {
       EnsureConfidenceTarget ensure_confidence = nullptr, void* confidence_owner = nullptr,
       const NvofOptionDx12& nvof = {}, EnsureConfidenceTarget ensure_dlaa_motion = nullptr,
       AmdFlowRefinement refinement = AmdFlowRefinement::STANDARD,
-      std::optional<DepthPolicy> shared_depth_policy = std::nullopt, bool want_depth = true, bool estimation_requested = true) {
+      std::optional<DepthPolicy> shared_depth_policy = std::nullopt, bool want_depth = true, bool estimation_requested = true,
+      bool estimate_for_fg = false) {
     const bool allow_estimation = estimation_requested && context_can_estimate;
     constexpr auto depth_policy = DepthPolicy::FIXED_PLANE;
     EstimateReceipt receipt{.depth = {.policy = depth_policy,
@@ -410,7 +434,7 @@ struct Estimator {
     // buffer cannot be overwritten before the corresponding D3D12 read.
     auto* source_buffer = transfer->buffer.get();
     const bool native_motion = native != nullptr && copy_buffer != nullptr
-        && (!native->motion_jittered || native->jitter_known) && slot.native_motion.Ensure(&device, native->motion);
+        && native->HasMotion() && slot.native_motion.Ensure(&device, native->motion);
     const bool native_depth = native != nullptr && copy_buffer != nullptr && slot.native_depth.Ensure(&device, native->depth);
     if (!allow_estimation && !native_motion && !native_depth) return receipt;
     if (import_guides && !motion_buffer) {
@@ -425,18 +449,16 @@ struct Estimator {
       }
     }
     Guides dlaa_target;
-    if (allow_estimation && native_motion && import_guides && ensure_dlaa_motion != nullptr
-        && (api.record_amd_flow != nullptr || api.record_motion_source != nullptr)
-        && retired_dlaa.native == nullptr) {
+    if (estimate_for_fg && native_motion) receipt.split_fg.emplace();
+    const bool can_split = allow_estimation && native_motion && retired_dlaa.native == nullptr
+        && (api.record_amd_flow != nullptr || api.record_motion_source != nullptr);
+    if (can_split && import_guides && ensure_dlaa_motion != nullptr) {
       ensure_dlaa_motion(confidence_owner, &dlaa_target);
       if (dlaa_target.motion != VK_NULL_HANDLE && dlaa_target.motion != targets.motion
           && dlaa_target.motion_view != VK_NULL_HANDLE) {
         try {
           if (dlaa_motion_buffer == nullptr) {
             dlaa_motion_buffer = std::make_unique<SharedBuffer>(&device, motion_bytes);
-          }
-          if (dlaa_context == nullptr) {
-            api.create(&create_info, &dlaa_context);
           }
         } catch (const std::exception&) {
           dlaa_target = {};
@@ -445,8 +467,14 @@ struct Estimator {
         dlaa_target = {};
       }
     }
-    const bool split_motion = dlaa_target.motion != VK_NULL_HANDLE && dlaa_motion_buffer != nullptr
-        && dlaa_context != nullptr;
+    const bool need_split = can_split && (receipt.split_fg || dlaa_target.motion != VK_NULL_HANDLE);
+    if (need_split && dlaa_context == nullptr) {
+      // Both consumers reuse the depth already normalized by the primary pass.
+      auto motion_only = create_info;
+      motion_only.normalize_native_depth = false;
+      api.create(&motion_only, &dlaa_context);
+    }
+    const bool split_motion = need_split && dlaa_context != nullptr;
     bool stage_nvof = allow_estimation && nvof && (!native_motion || split_motion);
     if (allow_estimation && nvof && native_motion && !split_motion) {
       receipt.nvof = {.result = Result::UNSUPPORTED, .reason = "native_motion_preferred"};
@@ -585,7 +613,7 @@ struct Estimator {
         .native_jitter_v = (native != nullptr ? native->jitter_v : 0.f)};
     auto estimate_input = input;
     estimate_input.native_motion = nullptr;
-    estimate_input.native_depth = nullptr;
+    if (!receipt.split_fg) estimate_input.native_depth = nullptr;
     estimate_input.motion_to_uv_x = estimate_input.motion_to_uv_y = 1.f;
     estimate_input.motion_includes_jitter = false;
     estimate_input.want_estimated_depth = false;  // Reuse main's matching depth plane.
@@ -610,6 +638,7 @@ struct Estimator {
     const auto signal_dx12 = [&] {
       if (FAILED(queue->Signal(guides_ready->dx12.Get(), value))) return false;
       unsignaled_value = 0;
+      split_fg_pending = false;
       next_value = slot.dx12_value = transfer->read_complete = value;
       return true;
     };
@@ -709,10 +738,11 @@ struct Estimator {
     }
     const auto is_current_estimate = [&](const OutputDx12& output, MotionSourceDx12 provider) {
       return (provider == MotionSourceDx12::AMD_ESTIMATED || provider == MotionSourceDx12::NV_ESTIMATED)
-          && output.motion_ready && output.source_generation == source.source_epoch
+          && output.motion_ready && output.motion != nullptr && output.source_generation == source.source_epoch
           && output.source_sequence == source.source_sequence && output.width == extent.width && output.height == extent.height;
     };
-    const bool split_ready = recorded_estimate && is_current_estimate(estimated, estimate_source);
+    const bool estimate_ready = recorded_estimate && is_current_estimate(estimated, estimate_source);
+    const bool split_ready = estimate_ready && dlaa_target.motion != VK_NULL_HANDLE;
     if (split_ready) {
       copy_guide(slot.commands.Get(), estimated.motion, dlaa_motion_buffer.get(), motion_footprint);
     }
@@ -756,6 +786,16 @@ struct Estimator {
     receipt.amd_analysis = ObserveAmdAnalysis(grid, full, input, receipt.motion_source, receipt.dx12, main_amd_flow);
     if (recorded_estimate) {
       receipt.dlaa.amd_analysis = ObserveAmdAnalysis(grid, full, estimate_input, estimate_source, estimated, dlaa_amd_flow);
+    }
+    if (receipt.split_fg && estimate_ready && current_guides) {
+      auto& fg = *receipt.split_fg;
+      fg.dx12 = receipt.dx12;
+      fg.dx12.motion = estimated.motion;
+      fg.dx12.confidence = estimated.confidence;
+      fg.dx12.motion_ready = true;
+      fg.source = estimate_source;
+      fg.amd_analysis = receipt.dlaa.amd_analysis;
+      split_fg_pending = true;
     }
     receipt.native_motion = native_motion && receipt.dx12.motion_ready && receipt.motion_source == MotionSourceDx12::NATIVE;
     receipt.native_depth = depth_source == DepthSource::NATIVE;

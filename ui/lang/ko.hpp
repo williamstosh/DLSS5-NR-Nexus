@@ -2936,6 +2936,9 @@ inline constexpr Translation kKo[] = {
     {"Keep current driver cap and stop managing", "현재 드라이버 제한 유지 및 관리 중지"},
     {"The restored cap is pending and Reflex cannot currently apply it.", "복원한 제한은 재시작 대기 중이며 현재 Reflex가 적용할 수 없습니다."},
     {"Nexus retains the Reflex cap until restart.", "재시작할 때까지 Nexus가 Reflex 제한을 유지합니다."},
+    {"Motion source", "모션 소스"},
+    {"Estimated only", "추정값만 사용"},
+    {"Use estimated motion even when game motion is available. Keep usable game depth.", "게임이 모션 벡터를 제공하더라도 추정 모션을 사용합니다. 사용 가능한 게임 깊이 정보는 유지됩니다."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

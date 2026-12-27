@@ -2936,6 +2936,9 @@ inline constexpr Translation kJa[] = {
     {"Keep current driver cap and stop managing", "現在のドライバー上限を維持して管理を停止する"},
     {"The restored cap is pending and Reflex cannot currently apply it.", "復元した上限は再起動待ちで、現在 Reflex では適用できません。"},
     {"Nexus retains the Reflex cap until restart.", "再起動まで Nexus は Reflex 上限を維持します。"},
+    {"Motion source", "モーションの取得元"},
+    {"Estimated only", "推定のみ"},
+    {"Use estimated motion even when game motion is available. Keep usable game depth.", "ゲームがモーションベクトルを提供していても推定値を使います。利用可能なゲームの深度は維持します。"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

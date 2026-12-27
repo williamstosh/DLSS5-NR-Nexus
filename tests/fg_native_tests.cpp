@@ -1486,6 +1486,21 @@ int main(int argc, char** argv) {
         };
         verify(Depth::FIXED_PLANE, Policy::FIXED_PLANE, Policy::FIXED_PLANE);
         verify(Depth::NATIVE, Policy::FIXED_PLANE, std::nullopt);
+        auto& split = guides.split_fg.emplace();
+        Check(frame.MatchedGuides() == &guides.dx12 && !frame.GenerationGuides(),
+              "Vulkan video retains its required input while independent FG is warming");
+        split.dx12 = guides.dx12;
+        split.dx12.motion = reinterpret_cast<ID3D12Resource*>(uintptr_t{0xC050});
+        split.source = backend::MotionSourceDx12::AMD_ESTIMATED;
+        Check(!frame.ResolveGuides(output, resolved) && frame.GenerationGuides() == &split.dx12,
+              "Vulkan guided FG cannot substitute the video reader's game motion");
+        output.motion = resolved.motion.texture = split.dx12.motion;
+        verify(Depth::NATIVE, Policy::FIXED_PLANE, std::nullopt);
+        ++split.dx12.source_sequence;
+        Check(!frame.GenerationGuides() && frame.MatchedGuides() == &guides.dx12,
+              "an unrelated generation estimate cannot invalidate video motion");
+        guides.split_fg.reset();
+        output.motion = resolved.motion.texture = guides.dx12.motion;
         ++output.source_sequence;
         Check(!frame.ResolveGuides(output, resolved), "Vulkan resolver rejects another source using the same resources");
         --output.source_sequence;

@@ -188,6 +188,7 @@
 #include "hdr/truehdr.hpp"
 #include "temporal/native_dlaa_present_vulkan.hpp"
 #include "temporal_guides.hpp"
+#include "scene_feed.hpp"
 #include "temporal/opti_ffx.hpp"
 #include "temporal/media_mf.hpp"
 #include "temporal_media_commands.hpp"
@@ -2689,9 +2690,14 @@ inline std::atomic_uint32_t independent_fg_enabled{0};
 inline std::atomic_uint32_t requested_fg_input{0};
 inline std::atomic_uint32_t native_dlaa_enabled{0};
 inline std::atomic_bool temporal_guide_estimation_enabled{false};
+inline std::atomic_uint32_t scene_motion_policy{0};
 
 inline bool TemporalGuideEstimationEnabled() {
   return temporal_guide_estimation_enabled.load(std::memory_order_relaxed);
+}
+
+inline bool PreferEstimatedMotion() {
+  return TemporalGuideEstimationEnabled() && scene_motion_policy.load(std::memory_order_relaxed) == 1;
 }
 
 inline bool EffectiveIndependentFgEnabled(bool color_only = false) {
@@ -35632,7 +35638,7 @@ struct Setting {
   }
 
   bool AcceptsValue(float value) const noexcept {
-    if (u == &bridge::fullscreen_mode) return value == 0.f || value == 1.f;
+    if (u == &bridge::fullscreen_mode || u == &scene_motion_policy) return value == 0.f || value == 1.f;
     if (u == &carrier_queue_limit) return value == 1.f || value == 2.f;
     if (f == &hdr_brightness_protection || f == &ffx_safety_margin || f == &ffx_variance) return value >= 0.f && value <= 1.f;
     if (spatial_field != nullptr) {
@@ -35838,6 +35844,8 @@ inline constexpr Setting kSetIndependentVfgFlowShortSide{
     ui::independent_fg_panel::kVfgFlowShortSideKey, &independent_vfg_flow_short_side, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetTemporalGuideEstimation{
     "NRTemporalGuideEstimation", &temporal_guide_estimation_enabled, false, SettingEffect::kNone};
+inline constexpr Setting kSetSceneMotionPolicy{
+    "NRSceneMotionPolicy", &scene_motion_policy, 0u, SettingEffect::kHistory};
 inline constexpr Setting kSetUnifiedDlssSr{"NRUnifiedDLSSSR", &sr::enabled, false, SettingEffect::kNone};
 inline constexpr Setting kSetVideoSrMode{"NRVideoSRMode", &sr::video::mode, 0u, SettingEffect::kNone};
 inline constexpr Setting kSetVideoSrVulkanInput{
@@ -36543,7 +36551,7 @@ inline constexpr const Setting* kLookResultSettings[] = {
 // the link reset a control drawn outside it.
 inline constexpr const Setting* kHookPointSettings[] = {
     &kSetHookPoint, &kSetPresentGuides, &kSetPresentEncoding,
-    &kSetTemporalGuideEstimation, &kSetNativeDlaa, &kSetMotionEstimator,
+    &kSetTemporalGuideEstimation, &kSetSceneMotionPolicy, &kSetNativeDlaa, &kSetMotionEstimator,
     &kSetAmdAnalysisDetail, &kSetAmdAnalysisSize,
     &kSetAmdAnalysisWidth, &kSetAmdAnalysisPercent, &kSetAmdFlowRefinement, &kSetNvofPreset,
     &kSetNvofOutputGrid, &kSetNvofInputWidth, &kSetNvofTemporalHints, &kSetNvofAnalysisSize, &kSetNvofSourcePercent,
@@ -37071,6 +37079,8 @@ inline void PersistConfig(bool persist_present_restore = true) {
       // FG groups persist at their edit boundary. Materializing defaults here
       // would turn an unselected route or a missing limiter into an explicit choice.
       if (fg_route_config::Groups(setting->key)) continue;
+      if ((setting == &kSetSceneMotionPolicy || setting == &kSetPresentGuides)
+          && !setting->Modified() && !ReadPresentRestoreRaw(setting->key)) continue;
       // An unavailable default is not an explicit Clear. Do not turn a missing FG binding into a stored zero.
       if (setting == &kSetFgToggleKey && fg_toggle_hotkey.load() == 0 && !ReadPresentRestoreRaw(setting->key)) continue;
       setting->Persist();
@@ -37231,7 +37241,7 @@ inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
       }
     }
   }
-  bool changed = false;
+  int clicked = -1;
   std::array<bool, 8> disabled{};
   std::array<std::string, 8> reasons;
   std::array<const char*, 8> tips{};
@@ -37247,24 +37257,19 @@ inline void ChoiceSetting(const ui::PanelText& text, const Setting& setting,
   const char* control_id = (IsStageSetting(setting) ? "##stage_value" : "##value");
   if (text.modern) {
     ui::RowLabel(label, tooltip, wrap_label);
-    const int clicked = ui::Segmented(control_id, items.data(), count, index, nullptr,
-                                      tips.data(), disabled.data());
-    changed = clicked >= 0 && clicked != index;
-    if (changed) {
-      index = clicked;
-    }
+    clicked = ui::Segmented(control_id, items.data(), count, index, nullptr, tips.data(), disabled.data());
   } else {
     ui::ControlLabel(label);
     if (tooltip != nullptr) {
       ui::ItemTooltip("%s", tooltip);
     }
-    const int clicked = ui::Segmented(control_id, items.data(), count, index, nullptr,
-                                      tips.data(), disabled.data(), true);
-    changed = clicked >= 0 && clicked != index;
-    if (changed) {
-      index = clicked;
-    }
+    clicked = ui::Segmented(control_id, items.data(), count, index, nullptr, tips.data(), disabled.data(), true);
   }
+  // Selecting a displayed fallback is an explicit source preference, even on a fresh install.
+  const bool changed = clicked >= 0 && (clicked != index
+      || ((&setting == &kSetPresentGuides || &setting == &kSetSceneMotionPolicy || &setting == &kSetFgInput)
+          && !ReadPresentRestoreRaw(setting.key)));
+  if (changed) index = clicked;
   if (&setting == &kSetHookPoint && index >= 0 && index < count && disabled[index]
       && reasons[index] == ui::Tr(capability::ReasonText(capability::Reason::GAME_SR_UNOBSERVED))) {
     ImGui::TextWrapped("%s", reasons[index].c_str());
@@ -38750,6 +38755,12 @@ inline void DrawTemporalGuideEstimationToggle(const ui::PanelText& text) {
 }
 
 inline void DrawGuideEstimationSettings(const ui::PanelText& text, reshade::api::effect_runtime* runtime) {
+  if (!text.modern || ui::TreeNode("scene_motion_policy", ui::Tr("Motion source"),
+                                   ImGuiTreeNodeFlags_CollapsingHeader, kSetSceneMotionPolicy.Modified())) {
+    constexpr const char* motion_sources[] = {"Auto", "Estimated only"};
+    ChoiceSetting(text, kSetSceneMotionPolicy, "Motion source", motion_sources,
+        "Use estimated motion even when game motion is available. Keep usable game depth.");
+  }
   constexpr const char* kFgToggleValues[] = {"Off", "On"};
   ChoiceSetting(text, kSetNativeDlaa, "DLAA (Estimated Motion)", kFgToggleValues,
       "Use NVIDIA DLAA at the current output size with estimated motion. Requires the official DLSS Super Resolution runtime. Avoid combining with temporal upscaling or DLAA; it may reduce frame rate.");
@@ -45511,6 +45522,7 @@ inline void LoadConfiguration() {
   }
   // RHI owns this separate configuration input, outside preset/reset groups.
   load_explicit_setting(&kSetHdrRhiPeakNits);
+  load_explicit_setting(&kSetSceneMotionPolicy);
   if (bridge::IsCarrierProcess()) load_explicit_setting(&kSetCarrierQueueLimit);
   else load_explicit_setting(&kSetFullscreenMode);
   load_explicit_setting(&kSetIndependentFg);

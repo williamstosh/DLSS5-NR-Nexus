@@ -11,15 +11,17 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "../scene_feed.hpp"
 #include "../temporal/vk_device.hpp"
 #include "../temporal/vk_present_wait.hpp"
 #include "../temporal/vk_window_teardown.hpp"
 #include "../temporal/vk_interop.hpp"
 #include "../temporal/vk_native_depth_layout.hpp"
 #include "../temporal/vk_native_render_pass_depth.hpp"
-#include "../temporal/vk_native_guides.hpp"
+#include "../temporal/vk_estimator.hpp"
 
 namespace {
 using renodx::addons::dlss5::temporal_backend::vulkan::D24S8Transfer;
@@ -214,6 +216,56 @@ int wmain(int argument_count, wchar_t** arguments) {
     CheckNativeDepthBarrierLifetime();
     CheckDirectPresentWait();
     CheckMfgWindowTeardown();
+    namespace scene = renodx::addons::dlss5::scene_feed;
+    namespace guides = renodx::addons::dlss5::temporal_guides;
+    guides::Frame source{.output = {.swapchain = 1, .device = 2, .generation = 3},
+        .source = {.kind = guides::frame_policy::SourceKind::APPLICATION, .source = 1, .generation = 3, .sequence = 4},
+        .region = {.width = 1280, .height = 720}};
+    const NativeGuides pair{
+        .motion = {.buffer = reinterpret_cast<VkBuffer>(uintptr_t{1})},
+        .depth = {.buffer = reinterpret_cast<VkBuffer>(uintptr_t{2})},
+        .motion_to_uv_x = -1.f / 1280.f, .motion_to_uv_y = 1.f / 720.f,
+        .jitter_u = .25f / 1280.f, .jitter_known = true, .motion_jittered = true};
+    const scene::Demand readers{.nr = true, .fg = true, .allow_estimation = true};
+    auto selected = pair;
+    const auto intermediate = selected.Select(source, readers, false);
+    require(!intermediate.reliable_pair && selected.HasMotion() && selected.depth.buffer == pair.depth.buffer,
+            "an associated intermediate does not prove direct delivery");
+    selected = pair;
+    selected.jitter_known = false;
+    require(selected.Select(source, readers, true).estimate_motion && !selected.motion.buffer
+            && selected.depth.buffer == pair.depth.buffer, "unresolved jitter excludes only motion");
+    selected = pair;
+    selected.motion_to_uv_y = 0.f;
+    require(!selected.HasMotion(), "motion without a valid scale cannot be imported");
+    selected = pair;
+    const auto dlaa = selected.Select(source, {.sr = true, .allow_estimation = true, .sr_requires_flow = true}, true);
+    require(dlaa.estimate_motion && !selected.motion.buffer && selected.depth.buffer == pair.depth.buffer,
+            "standalone DLAA keeps matching game depth without importing unused native motion");
+    selected = pair;
+    const auto required_nr = selected.Select(source, {.nr = true, .require_native_motion = true, .fg = true,
+        .allow_estimation = true, .prefer_estimated_motion = true}, true);
+    require(required_nr.nr_usable && required_nr.native_motion && required_nr.estimate_motion
+            && required_nr.forced_flow && selected.HasMotion() && selected.depth.buffer,
+            "required NR keeps native motion while FG requests an independent estimate");
+    using Motion = renodx::addons::dlss5::temporal_backend::MotionSourceDx12;
+    EstimateReceipt receipt{.dx12 = {.motion_ready = true}, .motion_source = Motion::NATIVE};
+    require(&receipt.GenerationInput() == &receipt.dx12 && receipt.GenerationSource() == Motion::NATIVE,
+            "shared motion is unchanged when no consumer needs a split");
+    receipt.split_fg.emplace();
+    require(!receipt.GenerationInput().motion_ready && receipt.GenerationSource() == Motion::UNAVAILABLE
+            && receipt.dx12.motion_ready && receipt.motion_source == Motion::NATIVE,
+            "an unavailable FG estimate leaves required NR usable and cannot fall back to game motion");
+    for (const auto content : {guides::Content::MEDIA, guides::Content::REPEATED, guides::Content::GENERATED}) {
+      source.content = content;
+      selected = pair;
+      const auto plan = selected.Select(source, readers, true);
+      require(!selected.motion.buffer && !selected.depth.buffer && !selected.jitter_known && selected.jitter_u == 0.f
+              && !plan.reliable_pair && plan.estimate_motion == (content == guides::Content::MEDIA),
+              "media, repeated and generated frames cannot borrow game fields or jitter");
+    }
+    std::cout << "PASS CPU Vulkan scene guide selection, jitter, media isolation and shared reader precedence\n";
+    if (argument_count == 2 && std::wstring_view(arguments[1]) == L"--cpu") return 0;
     HMODULE loader = LoadLibraryW(L"vulkan-1.dll");
     require(loader != nullptr, "Vulkan loader unavailable");
     const auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr"));

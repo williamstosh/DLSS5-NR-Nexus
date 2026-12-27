@@ -170,6 +170,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = ui::independent_fg_panel::kStreamlineLimiterKey, .label = "Streamline FPS limiter", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = ui::independent_fg_panel::kStreamlineLimitFpsKey, .label = "Streamline FPS limit", .group = "Frame generation", .minimum = 0, .maximum = 1000, .category = FieldRule::COMPATIBILITY},
       {.key = "NRTemporalGuideEstimation", .label = "Optical flow estimation", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::EXCLUDED},
+      {.key = "NRSceneMotionPolicy", .label = "Motion source", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = "NRNativeDlaa", .label = "DLAA (Estimated Motion)", .group = "Quality", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
       {.key = "NRMotionEstimator", .label = "Motion estimator", .group = "Motion estimation", .minimum = 0, .maximum = 1, .category = FieldRule::QUALITY},
       {.key = "NRNativeGuideSingleView", .label = "Match single-view guides", .group = "Legacy", .minimum = NONNUMERIC, .maximum = NONNUMERIC, .category = FieldRule::EXCLUDED},

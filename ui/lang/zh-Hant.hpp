@@ -2938,6 +2938,9 @@ inline constexpr Translation kZhHant[] = {
     {"Keep current driver cap and stop managing", "保留目前驅動程式限幀並停止接管"},
     {"The restored cap is pending and Reflex cannot currently apply it.", "已還原的驅動程式限幀待重新啟動生效，目前 Reflex 無法套用該上限。"},
     {"Nexus retains the Reflex cap until restart.", "重新啟動前 Nexus 保留 Reflex 限幀。"},
+    {"Motion source", "動態來源"},
+    {"Estimated only", "僅使用估算"},
+    {"Use estimated motion even when game motion is available. Keep usable game depth.", "即使遊戲提供動態向量，仍使用估算的動態。保留可用的遊戲深度。"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

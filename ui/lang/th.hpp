@@ -2936,6 +2936,9 @@ inline constexpr Translation kTh[] = {
     {"Keep current driver cap and stop managing", "เก็บขีดจำกัดไดรเวอร์ปัจจุบันและหยุดจัดการ"},
     {"The restored cap is pending and Reflex cannot currently apply it.", "ขีดจำกัดที่คืนค่ารอเริ่มเกมใหม่ และขณะนี้ Reflex ไม่สามารถใช้ขีดจำกัดนี้ได้"},
     {"Nexus retains the Reflex cap until restart.", "Nexus คงขีดจำกัด Reflex ไว้จนเริ่มเกมใหม่"},
+    {"Motion source", "แหล่งข้อมูลการเคลื่อนไหว"},
+    {"Estimated only", "ใช้ค่าประมาณเท่านั้น"},
+    {"Use estimated motion even when game motion is available. Keep usable game depth.", "ใช้การเคลื่อนไหวโดยประมาณแม้เกมจะให้เวกเตอร์การเคลื่อนไหว คงข้อมูลความลึกจากเกมที่ใช้ได้ไว้"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

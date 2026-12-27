@@ -2936,6 +2936,9 @@ inline constexpr Translation kRu[] = {
     {"Keep current driver cap and stop managing", "Сохранить текущее ограничение драйвера и прекратить управление"},
     {"The restored cap is pending and Reflex cannot currently apply it.", "Восстановленное ограничение ожидает перезапуска, и Reflex пока не может его применить."},
     {"Nexus retains the Reflex cap until restart.", "Nexus сохраняет ограничение Reflex до перезапуска."},
+    {"Motion source", "Источник движения"},
+    {"Estimated only", "Только оценка"},
+    {"Use estimated motion even when game motion is available. Keep usable game depth.", "Оценивать движение, даже если игра передаёт векторы. Сохранять пригодные данные глубины из игры."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -2274,14 +2274,16 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
       addon::vk::guide_submissions.Register(context.command_buffer, record->proof);
       const auto* original_record = record.get();
       slot.native_guides.emplace_back(std::move(record));
-      Check(addon::vk::SubmittedMixedPrefix(slot, configuration, 1) == nullptr,
+      bool exact_view = true;
+      Check(addon::vk::SubmittedMixedPrefix(slot, configuration, 1, &exact_view) == nullptr && !exact_view,
             "complete CPU recording without submission does not authorize the suffix");
       addon::vk::guide_submissions.Submitted(VK_NULL_HANDLE, context.command_buffer);
       Check(addon::vk::SubmittedMixedPrefix(slot, configuration, 1) == nullptr,
             "a different physical queue cannot publish the prefix");
       SubmitAndWait(context);
       addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
-      Check(!unchanged_output() && addon::vk::SubmittedMixedPrefix(slot, configuration, 1) == original_record,
+      Check(!unchanged_output() && addon::vk::SubmittedMixedPrefix(slot, configuration, 1, &exact_view) == original_record
+                && exact_view,
             "actual accepted queue submit publishes the full edited prefix for this acquisition");
       const std::vector<uint8_t> prefix_pixels(pixels, pixels + output_size);
 
@@ -2396,7 +2398,8 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         SubmitAndWait(context);
         addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
         const std::vector<uint8_t> offscreen_pixels(pixels, pixels + output_size);
-        Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == offscreen_prefix,
+        Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1, &exact_view) == offscreen_prefix
+                  && !exact_view,
               "unique submitted offscreen source associates native SR with this acquisition despite game post-processing");
         Check(addon::vk::SubmittedMixedPrefix(transferred, configuration + 1, 1) == nullptr
                   && addon::vk::SubmittedMixedPrefix(transferred, configuration, 2) == nullptr,
@@ -2502,7 +2505,8 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         command_list.barrier(1, &target.image, &copy_source, &storage);
         SubmitAndWait(context);
         addon::vk::guide_submissions.Submitted(context.queue, context.command_buffer);
-        Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1) == offscreen_prefix
+        Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1, &exact_view) == offscreen_prefix
+                  && exact_view
                   && std::memcmp(pixels, offscreen_pixels.data(), output_size) == 0,
               "actual full-color GPU copy and queue receipt deliver the exact offscreen prefix");
 

@@ -2936,6 +2936,9 @@ inline constexpr Translation kEs[] = {
     {"Keep current driver cap and stop managing", "Conservar el límite actual del controlador y dejar de gestionarlo"},
     {"The restored cap is pending and Reflex cannot currently apply it.", "El límite restaurado está pendiente y Reflex no puede aplicarlo ahora."},
     {"Nexus retains the Reflex cap until restart.", "Nexus mantiene el límite de Reflex hasta reiniciar."},
+    {"Motion source", "Fuente de movimiento"},
+    {"Estimated only", "Solo estimación"},
+    {"Use estimated motion even when game motion is available. Keep usable game depth.", "Estimar el movimiento incluso si el juego aporta vectores. Se conserva la profundidad útil del juego."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

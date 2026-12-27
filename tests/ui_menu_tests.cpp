@@ -983,6 +983,9 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
                   && runtime::kSetDlssMfgMultiplier.Get() == 6.f && vfg_multiplier.Get() == 7.f && vfg_model.Get() == 2.f
                   && runtime::kSetIndependentVfgDynamic.Get() == 1.f && vfg_inference_backend.Get() == 1.f && vfg_flow.Get() == 384.f,
               "a pending model edit keeps the installed generator active and preserves standalone pacing choices");
+        load_theme_case((config + "NRSceneMotionPolicy=1\n").c_str(), ui::ThemeId::CYBER_NEON);
+        check(!runtime::PreferEstimatedMotion() && runtime::scene_motion_policy == 1u,
+              "Disabling optical flow keeps the saved motion preference dormant");
         load_theme_case((config + "NRTemporalGuideEstimation=1\n").c_str(), ui::ThemeId::CYBER_NEON);
         check(runtime::TemporalGuideEstimationEnabled() && !runtime::ExternalIndependentFgGuideFeedEnabled()
                   && runtime::vk::VulkanFgRequested() && !runtime::vk::VulkanFgGuidesRequested(),

@@ -407,7 +407,10 @@ inline uint32_t RecordNativePresentGuides(
 #endif
     return 0;
   }
-  const auto motion = get_resource(NVSDK_NGX_Parameter_MotionVectors);
+  // Present DLAA consumes estimated motion, but can reuse the game's depth.
+  // A required native NR binding takes priority on the shared NR/FG path.
+  const bool capture_motion = (nr || fg) && ((nr && policy == kPresentGuidesRequired) || !PreferEstimatedMotion());
+  const auto motion = (capture_motion ? get_resource(NVSDK_NGX_Parameter_MotionVectors) : nullptr);
   const auto depth = get_resource(NVSDK_NGX_Parameter_Depth);
   if (!mixed_observation && motion == nullptr && depth == nullptr) return 0;
 
@@ -598,9 +601,12 @@ inline uint32_t RecordNativePresentGuides(
     FeatureState scale;
     scale.has_motion_scale_x = GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_MV_Scale_X, scale.motion_scale_x);
     scale.has_motion_scale_y = GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_MV_Scale_Y, scale.motion_scale_y);
+    // NGX defaults a zero scale to one. A non-finite declaration cannot
+    // establish the displacement units for a different consumer.
+    const bool finite_scale = (!scale.has_motion_scale_x || std::isfinite(scale.motion_scale_x))
+        && (!scale.has_motion_scale_y || std::isfinite(scale.motion_scale_y));
     ResolveMotionScale(&scale);
-    if (!geometry.outside && geometry.width != 0 && geometry.height != 0
-        && std::isfinite(scale.motion_scale_x) && std::isfinite(scale.motion_scale_y)) {
+    if (!geometry.outside && geometry.width != 0 && geometry.height != 0 && finite_scale) {
       record.guides.motion = snapshot(motion, 0, x, y, geometry.width, geometry.height);
       record.guides.motion_to_uv_x = scale.motion_scale_x / geometry.width;
       record.guides.motion_to_uv_y = scale.motion_scale_y / geometry.height;
@@ -622,6 +628,6 @@ inline uint32_t RecordNativePresentGuides(
     guides.jitter_u = jitter_x / render_width;
     guides.jitter_v = jitter_y / render_height;
   }
-  return (guides.motion.buffer != VK_NULL_HANDLE && (!guides.motion_jittered || guides.jitter_known) ? 1u : 0u)
+  return (guides.HasMotion() ? 1u : 0u)
       | (guides.depth.buffer != VK_NULL_HANDLE ? 2u : 0u);
 }

@@ -2,10 +2,12 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <utility>
 
+#include "../scene_feed.hpp"
 #include "vk_interop.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::vulkan {
@@ -25,6 +27,29 @@ struct NativeGuides {
   float motion_to_uv_x = 0.f, motion_to_uv_y = 0.f;
   float jitter_u = 0.f, jitter_v = 0.f;
   bool jitter_known = false, motion_jittered = false, depth_inverted = false;
+
+  bool HasMotion() const noexcept {
+    return motion.buffer != VK_NULL_HANDLE && (!motion_jittered || jitter_known)
+        && std::isfinite(motion_to_uv_x) && std::isfinite(motion_to_uv_y)
+        && motion_to_uv_x != 0.f && motion_to_uv_y != 0.f;
+  }
+
+  scene_feed::Plan Select(const temporal_guides::Frame& frame, scene_feed::Demand demand, bool exact_view) {
+    const auto plan = scene_feed::Resolve(frame, demand, {
+        .motion = HasMotion(), .depth = depth.buffer != VK_NULL_HANDLE,
+        .jitter = jitter_known, .exact_view = exact_view});
+    if (!plan.native_motion) {
+      motion = {};
+    }
+    if (!plan.native_depth) {
+      depth = {};
+    }
+    if (!plan.evidence.jitter) {
+      jitter_known = false;
+      jitter_u = jitter_v = 0.f;
+    }
+    return plan;
+  }
 };
 
 // D3D12 can report a different linear format for a depth plane. Its

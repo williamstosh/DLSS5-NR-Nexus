@@ -2936,6 +2936,9 @@ inline constexpr Translation kBg[] = {
     {"Keep current driver cap and stop managing", "Запази текущото ограничение на драйвера и спри управлението"},
     {"The restored cap is pending and Reflex cannot currently apply it.", "Възстановеното ограничение изчаква рестарт и Reflex не може да го приложи в момента."},
     {"Nexus retains the Reflex cap until restart.", "Nexus запазва ограничението на Reflex до рестарт."},
+    {"Motion source", "Източник на движение"},
+    {"Estimated only", "Само оценка"},
+    {"Use estimated motion even when game motion is available. Keep usable game depth.", "Оценява движението дори когато играта предоставя вектори. Запазва използваемите данни за дълбочина от играта."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

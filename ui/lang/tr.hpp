@@ -2936,6 +2936,9 @@ inline constexpr Translation kTr[] = {
     {"Keep current driver cap and stop managing", "Geçerli sürücü sınırını koru ve yönetimi durdur"},
     {"The restored cap is pending and Reflex cannot currently apply it.", "Geri yüklenen sınır yeniden başlatmayı bekliyor; Reflex şu anda bunu uygulayamıyor."},
     {"Nexus retains the Reflex cap until restart.", "Nexus, Reflex sınırını yeniden başlatmaya kadar korur."},
+    {"Motion source", "Hareket kaynağı"},
+    {"Estimated only", "Yalnızca tahmin"},
+    {"Use estimated motion even when game motion is available. Keep usable game depth.", "Oyun hareket vektörleri sağlasa bile tahmini hareketi kullan. Oyunun kullanılabilir derinlik verilerini koru."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

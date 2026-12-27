@@ -5713,7 +5713,7 @@ inline NVSDK_NGX_Result EvaluateBody(
     return result;
   }
   const bool nr_requested = enabled.load(std::memory_order_relaxed);
-  if (!nr_requested && !VulkanFgGuidesRequested()) {
+  if (!nr_requested && !VulkanFgGuidesRequested() && !EffectiveNativeDlaaEnabled()) {
     nr_off_seen_ns.store(SteadyNowNs(), std::memory_order_relaxed);
     CountNrDecline(NrDeclineReason::kNrDisabledEvaluation);
     return result;

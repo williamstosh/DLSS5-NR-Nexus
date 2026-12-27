@@ -8,11 +8,14 @@
 #include <fstream>
 #include <string_view>
 #include <vector>
+#include "../scene_feed.hpp"
 #include "../temporal/vk_estimator.hpp"
 #include "vulkan_test_device.hpp"
 
 namespace backend = renodx::addons::dlss5::temporal_backend;
 namespace vk = backend::vulkan;
+namespace scene = renodx::addons::dlss5::scene_feed;
+namespace guides = renodx::addons::dlss5::temporal_guides;
 using nr::test::vk::Require;
 
 struct Image {
@@ -68,6 +71,57 @@ struct Buffer {
   }
 };
 
+// Delay the DX12 reader until after the production guide fence. Retirement must
+// include this read even when no subsequent frame will call Record.
+std::vector<uint16_t> ReadGenerationMotion(vk::Estimator& estimator, const backend::OutputDx12& input) {
+  const auto& slot = estimator.slots[input.source_sequence % backend::RING_SIZE];
+  const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_READBACK};
+  const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = estimator.motion_bytes,
+      .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+  Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+  Microsoft::WRL::ComPtr<ID3D12Fence> gate;
+  auto* commands = slot.commands.Get();
+  if (FAILED(estimator.device.dx12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+          D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)))
+      || FAILED(estimator.device.dx12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)))
+      || FAILED(slot.allocator->Reset()) || FAILED(commands->Reset(slot.allocator.Get(), nullptr))) {
+    throw std::runtime_error("cannot create the delayed DX12 FG reader");
+  }
+  D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+      .Transition = {.pResource = input.motion, .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                     .StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, .StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE}};
+  commands->ResourceBarrier(1, &barrier);
+  const D3D12_TEXTURE_COPY_LOCATION src{.pResource = input.motion, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+  const D3D12_TEXTURE_COPY_LOCATION dst{.pResource = readback.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+      .PlacedFootprint = estimator.motion_footprint};
+  commands->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+  commands->ResourceBarrier(1, &barrier);
+  if (FAILED(commands->Close()) || FAILED(estimator.queue->Wait(gate.Get(), 1))) {
+    throw std::runtime_error("failed to hold the delayed DX12 FG reader");
+  }
+  ID3D12CommandList* lists[]{commands};
+  estimator.queue->ExecuteCommandLists(1, lists);
+  const auto previous = estimator.next_value;
+  const bool deferred = !estimator.CollectDlaaMotionOff() && estimator.retired_dlaa.native
+      && estimator.retired_dlaa.value > previous;
+  if (FAILED(gate->Signal(1)) || !deferred
+      || FAILED(estimator.guides_ready->dx12->SetEventOnCompletion(estimator.next_value, estimator.event))
+      || WaitForSingleObject(estimator.event, 10000) != WAIT_OBJECT_0 || !estimator.CollectDlaaMotionOff()
+      || estimator.retired_dlaa.native != nullptr) {
+    throw std::runtime_error("split motion must outlive its delayed DX12 reader and then retire without another Record");
+  }
+  std::vector<uint16_t> pixels(size_t{input.width} * input.height * 2);
+  void* mapped = nullptr;
+  if (FAILED(readback->Map(0, nullptr, &mapped))) throw std::runtime_error("DX12 motion readback failed");
+  for (uint32_t y = 0; y < input.height; ++y) {
+    std::memcpy(pixels.data() + size_t{y} * input.width * 2,
+        static_cast<const std::byte*>(mapped) + y * estimator.motion_footprint.Footprint.RowPitch, input.width * 4);
+  }
+  readback->Unmap(0, nullptr);
+  return pixels;
+}
+
 int wmain(int argc, wchar_t** argv) {
   try {
     if (argc < 3) throw std::runtime_error("module and shader arguments required");
@@ -82,7 +136,9 @@ int wmain(int argc, wchar_t** argv) {
         .destroy = reinterpret_cast<backend::DestroyDx12Fn>(GetProcAddress(module, "NexusTemporalDestroyDx12")),
         .record_motion_source = reinterpret_cast<backend::RecordWithMotionSourceDx12Fn>(
             GetProcAddress(module, "NexusTemporalRecordWithMotionSourceDx12")),
-        .record_shared_guides = reinterpret_cast<backend::RecordSharedGuidesDx12Fn>(GetProcAddress(module, "NexusTemporalRecordResolvedGuidesDx12"))};
+        .record_shared_guides = reinterpret_cast<backend::RecordSharedGuidesDx12Fn>(GetProcAddress(module, "NexusTemporalRecordResolvedGuidesDx12")),
+        .create_native_guides = reinterpret_cast<backend::CreateDx12Fn>(GetProcAddress(module, "NexusTemporalCreateNativeGuidesDx12")),
+        .record_native_guides = reinterpret_cast<backend::RecordWithMotionSourceDx12Fn>(GetProcAddress(module, "NexusTemporalRecordNativeGuidesDx12"))};
     std::ifstream stream(argv[2], std::ios::binary);
     const std::vector<char> shader((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
     if (shader.empty()) throw std::runtime_error("production shader missing");
@@ -97,6 +153,8 @@ int wmain(int argc, wchar_t** argv) {
     const bool retire_primary = argc > 4 && std::wstring_view(argv[4]) == L"primary-retire";
     const bool dual_motion = retire_motion || (argc > 4 && std::wstring_view(argv[4]) == L"dual-motion");
     const bool compare_native = dual_motion || (argc > 4 && std::wstring_view(argv[4]) == L"mixed-native");
+    const bool split_fg = argc > 4 && std::wstring_view(argv[4]) == L"scene-feed-split";
+    const bool scene_feed = split_fg || (argc > 4 && std::wstring_view(argv[4]) == L"scene-feed");
     std::unique_ptr<Image> estimated;
     std::unique_ptr<Buffer> estimated_readback;
     if (dual_motion) {
@@ -105,7 +163,7 @@ int wmain(int argc, wchar_t** argv) {
       estimated_readback = std::make_unique<Buffer>(context, extent.width * extent.height * 4);
     }
     std::unique_ptr<Buffer> source_motion, source_depth;
-    if (compare_native) {
+    if (compare_native || scene_feed) {
       source_motion = std::make_unique<Buffer>(context, uint64_t{extent.width} * extent.height * 8);
       source_depth = std::make_unique<Buffer>(context, uint64_t{extent.width} * extent.height * 4);
       auto* vectors = static_cast<float*>(source_motion->mapped);
@@ -121,7 +179,7 @@ int wmain(int argc, wchar_t** argv) {
         .device_proc = context.InstanceProc<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr"), .queue_family = context.queue_family};
     {
       vk::Estimator estimator(native, api, context.queue, extent, VK_FORMAT_R8G8B8A8_UNORM,
-          backend::Shader{shader.data(), shader.size()}, argc > 3 ? argv[3] : nullptr);
+          backend::Shader{shader.data(), shader.size()}, argc > 3 ? argv[3] : nullptr, nullptr, nullptr, {}, {}, !scene_feed);
       vk::Guides targets{.motion = motion.image, .motion_view = motion.view, .depth = depth.image, .depth_view = depth.view, .extent = extent};
       const auto begin = context.DeviceProc<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer");
       const auto end = context.DeviceProc<PFN_vkEndCommandBuffer>("vkEndCommandBuffer");
@@ -142,7 +200,11 @@ int wmain(int argc, wchar_t** argv) {
         *output = *static_cast<const vk::Guides*>(cookie);
       };
       uint32_t distinct_frames = 0;
-      const uint32_t frames = ((retire_motion || retire_primary) ? 24u : argc > 3 ? 120u : 18u);
+      const uint32_t frames = ((retire_motion || retire_primary) ? 24u : scene_feed ? 60u : argc > 3 ? 120u : 18u);
+      void* warm_context = nullptr;
+      void* split_context = nullptr;
+      std::vector<uint16_t> fg_motion;
+      uint64_t epoch = 1;
       Microsoft::WRL::ComPtr<ID3D12Fence> retire_gate;
       const auto release_gate = [](ID3D12Fence* fence) { fence->Signal(1); };
       for (uint32_t frame = 1; frame <= frames; ++frame) {
@@ -170,20 +232,50 @@ int wmain(int argc, wchar_t** argv) {
         const VkSubmitInfo upload_submit{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &context.command_buffer};
         Require(submit(context.queue, 1, &upload_submit, VK_NULL_HANDLE), "submit upload");
         color_layout = VK_IMAGE_LAYOUT_GENERAL;
-        const vk::Source source{.queue = context.queue, .color = color.image, .color_view = color.view, .layout = color_layout,
-            .extent = extent, .format = VK_FORMAT_R8G8B8A8_UNORM, .source_epoch = 1, .source_sequence = frame, .reset = frame == 1};
         const VkPresentInfoKHR pending{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         vk::NativeGuides fields;
-        if (retire_motion || (compare_native && frame > 12 && frame <= 24)) {
+        if (scene_feed || retire_motion || (compare_native && frame > 12 && frame <= 24)) {
           fields.depth = {.buffer = source_depth->buffer, .format = DXGI_FORMAT_R32_FLOAT, .extent = extent,
               .row_bytes = extent.width * 4, .pixel_bytes = 4};
         }
-        if (retire_motion || (compare_native && frame > 24)) {
+        if (scene_feed || retire_motion || (compare_native && frame > 24)) {
           fields.motion = {.buffer = source_motion->buffer, .format = DXGI_FORMAT_R32G32_FLOAT, .extent = extent,
               .row_bytes = extent.width * 8, .pixel_bytes = 8};
           fields.motion_to_uv_x = 1.f / extent.width;
           fields.motion_to_uv_y = 1.f / extent.height;
         }
+        bool estimate = true;
+        bool upgraded = false;
+        const bool require_native = split_fg && frame > 40;
+        bool independent_fg = false;
+        if (scene_feed) {
+          const bool force_flow = (frame > 12 && frame <= 30) || frame > 40;
+          fields.jitter_known = true;
+          const guides::Frame current{.output = {.swapchain = 1, .device = 2, .generation = 3},
+              .source = {.kind = guides::frame_policy::SourceKind::APPLICATION, .source = 1, .generation = 3, .sequence = frame},
+              .time = {.ticks = frame}, .region = {.width = extent.width, .height = extent.height}};
+          const auto plan = fields.Select(current, {.nr = true, .require_native_motion = require_native, .fg = true, .allow_estimation = true,
+              .prefer_estimated_motion = force_flow}, true);
+          independent_fg = plan.native_motion && plan.forced_flow;
+          if (!plan.reliable_pair || plan.native_motion != (require_native || !force_flow)
+              || independent_fg != require_native || plan.estimate_motion != force_flow
+              || !plan.native_depth || fields.HasMotion() != plan.native_motion || fields.depth.buffer != source_depth->buffer) {
+            throw std::runtime_error("motion override changed unrelated native fields");
+          }
+          estimate = plan.estimate_motion;
+          upgraded = estimate && estimator.SetAnalysisSettings({});
+          if (upgraded) {
+            ++epoch;
+            warm_context = estimator.context;
+          }
+          if (upgraded != (frame == 13) || estimator.context_can_estimate != (frame > 12)
+              || (warm_context != nullptr && estimator.context != warm_context)) {
+            throw std::runtime_error("native-only to optical flow transition lost or recreated the warm context");
+          }
+        }
+        const vk::Source source{.queue = context.queue, .color = color.image, .color_view = color.view, .layout = color_layout,
+            .extent = extent, .format = VK_FORMAT_R8G8B8A8_UNORM, .source_epoch = epoch, .source_sequence = frame,
+            .reset = frame == 1 || upgraded};
         std::unique_ptr<ID3D12Fence, decltype(release_gate)> held_gate(nullptr, release_gate);
         const bool retirement_frame = (retire_motion || retire_primary) && frame == frames;
         if (retirement_frame) {
@@ -194,9 +286,43 @@ int wmain(int argc, wchar_t** argv) {
           held_gate.reset(retire_gate.Get());
         }
         const bool direct_only = argc == 3 && frame == 1;
+        if (independent_fg) {
+          estimator.CollectDlaaMotionOff(true);
+          estimator.api.create = (frame == 41 ? +[](const backend::CreateDx12*, void**) noexcept {
+            return backend::Result::FAILED;
+          } : api.create);
+        }
         const auto result = estimator.Record(source, direct_only ? vk::Guides{} : targets, pending, !direct_only,
-            compare_native ? &fields : nullptr, nullptr, &dlaa_target, {}, dual_motion ? +acquire_test_motion : nullptr,
-            backend::AmdFlowRefinement::STANDARD, backend::DepthPolicy::FIXED_PLANE);
+            (compare_native || scene_feed) ? &fields : nullptr, nullptr, &dlaa_target, {}, dual_motion ? +acquire_test_motion : nullptr,
+            backend::AmdFlowRefinement::STANDARD, backend::DepthPolicy::FIXED_PLANE, true, estimate, independent_fg);
+        if (scene_feed) {
+          const auto expected = (estimate && !require_native ? backend::MotionSourceDx12::AMD_ESTIMATED : backend::MotionSourceDx12::NATIVE);
+          if (!result.native_depth || !result.guides.depth_ready || result.depth.source != vk::DepthSource::NATIVE
+              || (result.guides.motion_ready && result.motion_source != expected)
+              || ((frame == 12 || frame == 30 || frame == 40 || frame == frames) && !result.guides.motion_ready)) {
+            throw std::runtime_error("Vulkan scene feed returned the wrong same-frame motion or depth");
+          }
+          if (independent_fg) {
+            const auto& fg = result.GenerationInput();
+            if (!result.native_motion || !result.split_fg || estimator.dlaa_motion_buffer || result.dlaa.guides.motion
+                || (!fg.motion_ready && result.GenerationSource() != backend::MotionSourceDx12::UNAVAILABLE)
+                || (frame == 41 && (fg.motion_ready || estimator.dlaa_context))
+                || (split_context && estimator.dlaa_context != split_context)) {
+              throw std::runtime_error("independent FG overtook required motion or allocated an unused Vulkan target");
+            }
+            split_context = estimator.dlaa_context;
+            if (fg.motion_ready) {
+              if (result.GenerationSource() != backend::MotionSourceDx12::AMD_ESTIMATED
+                  || !fg.motion || fg.motion == result.dx12.motion || fg.depth != result.dx12.depth || !fg.depth_ready
+                  || fg.source_color != result.dx12.source_color || fg.source_generation != epoch || fg.source_sequence != frame) {
+                throw std::runtime_error("independent FG must pair estimated motion with this frame's game depth and color");
+              }
+              ++distinct_frames;
+            } else if (frame == frames) {
+              throw std::runtime_error("independent FG never recovered from a failed estimator creation");
+            }
+          }
+        }
         if (direct_only) {
           if (!result.source_submitted || !result.completion_value || result.guides_submitted
               || estimator.motion_buffer || estimator.depth_buffer) {
@@ -254,13 +380,14 @@ int wmain(int argc, wchar_t** argv) {
           held_gate.reset();
         }
         Require(context.DeviceProc<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &slot.guides_complete, VK_TRUE, 10'000'000'000ull), "guide completion");
+        if (independent_fg && frame == frames) fg_motion = ReadGenerationMotion(estimator, result.GenerationInput());
         if (argc == 3 && frame == 2) {
           std::puts("PASS DXGI-only estimate followed by on-demand Vulkan guide import");
         }
         if (retirement_frame && retire_primary && !estimator.TransfersComplete()) {
           throw std::runtime_error("completed primary transfers must permit DLAA-only retirement");
         }
-        if (!retire_motion && frame <= 6 && result.guides.motion_ready) throw std::runtime_error("warm source incorrectly marked ready");
+        if (!retire_motion && !scene_feed && frame <= 6 && result.guides.motion_ready) throw std::runtime_error("warm source incorrectly marked ready");
         if (frame == frames && !result.guides.motion_ready) throw std::runtime_error("actual OF never became ready");
         targets = result.guides;
         depth_ready |= result.guides.depth_ready;
@@ -277,6 +404,16 @@ int wmain(int argc, wchar_t** argv) {
       const VkBufferImageCopy copy{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {extent.width, extent.height, 1}};
       context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(context.command_buffer, motion.image,
           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &copy);
+      if (scene_feed) {
+        // The last guide fence also retired the source upload on this queue.
+        auto read_depth = readable;
+        read_depth.image = depth.image;
+        read_depth.oldLayout = targets.depth_layout;
+        barrier(context.command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &read_depth);
+        context.DeviceProc<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(context.command_buffer,
+            depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, upload.buffer, 1, &copy);
+      }
       if (dual_motion) {
         auto read_estimate = readable;
         read_estimate.image = estimated->image;
@@ -302,11 +439,19 @@ int wmain(int argc, wchar_t** argv) {
       }
       std::ranges::sort(values); const float median = values[values.size() / 2];
       std::printf("Vulkan_AMD_OF_frames=%u normalized_motion_median_pixels=%.6f depth_ready=%d\n", frames, median, depth_ready);
-      const float expected = (compare_native ? 4.f : -8.f);
+      const float expected = (compare_native || split_fg ? 4.f : -8.f);
       if (std::abs(median - expected) > 1.f) throw std::runtime_error("Vulkan selected motion direction or scale mismatch");
-      if (dual_motion) {
+      if (scene_feed) {
+        const auto* depth_pixels = static_cast<const uint16_t*>(upload.mapped);
+        for (size_t i = 0; i < size_t{extent.width} * extent.height; ++i) {
+          if (from_half(depth_pixels[i]) != .75f) throw std::runtime_error("native depth replaced by a plane");
+        }
+        std::printf("PASS Vulkan native-only -> forced AMD motion -> native pair -> %s, native depth=0.75 pixels=%u\n",
+            split_fg ? "required NR and forced AMD FG" : "forced AMD", extent.width * extent.height);
+      }
+      if (dual_motion || split_fg) {
         values.clear();
-        const auto* pixels = static_cast<const uint16_t*>(estimated_readback->mapped);
+        const auto* pixels = split_fg ? fg_motion.data() : static_cast<const uint16_t*>(estimated_readback->mapped);
         for (uint32_t y = 24; y + 24 < extent.height; ++y) {
           for (uint32_t x = 40; x + 40 < extent.width; ++x) {
             values.push_back(from_half(pixels[(y * extent.width + x) * 2]) * extent.width);
@@ -314,10 +459,10 @@ int wmain(int argc, wchar_t** argv) {
         }
         std::ranges::sort(values);
         const float estimated_median = values[values.size() / 2];
-        std::printf("same_frame_distinct=%u native_pixels=%.6f dlaa_estimated_pixels=%.6f\n",
-            distinct_frames, median, estimated_median);
+        std::printf("same_frame_distinct=%u native_pixels=%.6f %s_estimated_pixels=%.6f\n",
+            distinct_frames, median, split_fg ? "fg" : "dlaa", estimated_median);
         if (distinct_frames == 0 || std::abs(estimated_median - (-8.f)) > 1.f) {
-          throw std::runtime_error("DLAA estimated motion must differ from retained native vectors");
+          throw std::runtime_error("estimated motion must differ from retained native vectors");
         }
       }
       if (compare_native && !retire_motion) {

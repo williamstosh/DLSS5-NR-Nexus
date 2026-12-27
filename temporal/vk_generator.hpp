@@ -32,9 +32,9 @@ struct Generated {
   WindowResult status = WindowResult::FAILED;
   int64_t media_middle_due_qpc = 0;
   bool media_identified = false;
+  DepthSource depth_source = DepthSource::UNAVAILABLE;
 #if defined(NR_NEXUS_DEV_CONTROL)
   bool native_motion = false;
-  bool native_depth = false;
 #endif
 };
 
@@ -158,22 +158,23 @@ struct Generator {
       float frame_time_ms, bool edited, bool finalized_after_estimate = false) {
     pending = {};
     if (!std::isfinite(frame_time_ms) || frame_time_ms <= 0.f) return pending;
-    if (guides.completion_value == 0 || guides.dx12.source_generation != source.source_epoch
-        || guides.dx12.source_sequence != source.source_sequence) return pending;
+    const auto& input_guides = guides.GenerationInput();
+    if (guides.completion_value == 0 || input_guides.source_generation != source.source_epoch
+        || input_guides.source_sequence != source.source_sequence) return pending;
     const auto& extent = estimator->extent;
     ID3D12Resource* depth = nullptr;
     if (source.color == VK_NULL_HANDLE || source.format != estimator->source_format
         || source.extent.width != extent.width || source.extent.height != extent.height
-        || !ResolveFsrGuides(source, guides.dx12, depth)
-        || !fsr_prepare::MatchesRaster(guides.dx12.source_color, extent.width, extent.height)
-        || guides.dx12.source_color->GetDesc().Format != estimator->dx12_format) return pending;
+        || !ResolveFsrGuides(source, input_guides, depth)
+        || !fsr_prepare::MatchesRaster(input_guides.source_color, extent.width, extent.height)
+        || input_guides.source_color->GetDesc().Format != estimator->dx12_format) return pending;
     const auto value = proposed_value + 1;
     auto& slot = slots[value % RING_SIZE];
     // The output can be copied by the subsequent SDK interpolation submit on
     // this graphics queue. The shared input is only reused after that ordered
     // submit, and the allocator waits for its own D3D12 completion.
     if (slot.value != 0 && output_available->dx12->GetCompletedValue() < slot.value) return pending;
-    if (depth == nullptr && !fallback_depth.Ensure(estimator->device.dx12.Get(), guides.dx12.motion->GetDesc())) return pending;
+    if (depth == nullptr && !fallback_depth.Ensure(estimator->device.dx12.Get(), input_guides.motion->GetDesc())) return pending;
     if (FAILED(slot.allocator->Reset()) || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) return pending;
     bool commands_closed = false;
     const auto close = [&](int*) {
@@ -183,7 +184,7 @@ struct Generator {
     };
     int lifetime = 0;
     const std::unique_ptr<int, decltype(close)> recording(&lifetime, close);
-    auto* color = guides.dx12.source_color;
+    auto* color = input_guides.source_color;
     auto state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     if (edited || finalized_after_estimate) {
       if (slot.edited_input == nullptr) {
@@ -221,10 +222,10 @@ struct Generator {
       depth = fallback_depth.Record(slot.commands.Get());
     }
     const WindowFrameDx12 frame{.final_color = color, .color_state = state,
-        .motion = guides.dx12.motion, .depth = depth,
+        .motion = input_guides.motion, .depth = depth,
         .source_epoch = source.source_epoch, .source_sequence = source.source_sequence, .color_version = color_version,
         .source_time_ns = source.observed_ns, .frame_time_ms = frame_time_ms,
-        .motion_scale_x = static_cast<float>(guides.dx12.width), .motion_scale_y = static_cast<float>(guides.dx12.height),
+        .motion_scale_x = static_cast<float>(input_guides.width), .motion_scale_y = static_cast<float>(input_guides.height),
         .minimum_luminance = source.minimum_luminance, .maximum_luminance = source.maximum_luminance,
         .color_space = color_space, .discontinuity = source.reset, .nr_edited = edited,
         .media = {.identified = source.media_identified, .base_due_qpc = source.media_base_due_qpc, .clock = source.media_clock}};
@@ -265,10 +266,10 @@ struct Generator {
     if (FAILED(estimator->queue->Signal(output_available->dx12.Get(), value))) return pending;
     proposed_value = slot.value = value;
     pending = {.backend_sequence = sequence, .ready_value = value, .status = result,
-        .media_middle_due_qpc = source.media_middle_due_qpc, .media_identified = source.media_identified
+        .media_middle_due_qpc = source.media_middle_due_qpc, .media_identified = source.media_identified,
+        .depth_source = (frame.depth == guides.dx12.depth ? guides.depth.source : DepthSource::FIXED_PLANE),
 #if defined(NR_NEXUS_DEV_CONTROL)
-        , .native_motion = guides.native_motion && frame.motion == guides.dx12.motion,
-        .native_depth = frame.depth != nullptr && guides.depth.source == DepthSource::NATIVE && frame.depth == guides.dx12.depth
+        .native_motion = guides.native_motion && frame.motion == guides.dx12.motion,
 #endif
     };
     return pending;
