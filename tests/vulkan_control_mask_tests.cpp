@@ -2089,7 +2089,23 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
     idle->nr_capable = true;
     idle->images.emplace_back().image = vk_test::NativeHandle<VkImage>(uintptr_t{0xF18016});
     addon::vk::present_windows.windows.emplace(window.identity.native, active);
-    if (frame_id == 2) addon::vk::present_windows.windows.emplace(idle->identity.native, idle);
+    const bool fg_only = with_attachment && !addon::enabled.load();
+    if (frame_id == 2 || fg_only) addon::vk::present_windows.windows.emplace(idle->identity.native, idle);
+    if (fg_only) {
+      const auto demand = addon::vk::RequestedAttachmentDepth();
+      Check(demand.fg && !demand.nr && !demand.sr && window.Output().fg && !window.Output().dxgi,
+            "only the native FSR FG proxy requests guides");
+      auto& sibling = idle->images.front();
+      sibling.acquire_id = 1;
+      const auto color = device.NativeImage(intermediate.image);
+      Check(!addon::vk::FindSrTarget(context.device, color, extent, demand, false, false).owner
+                && !addon::vk::FindSrTarget(context.device, VK_NULL_HANDLE, {}, demand, false, false).owner,
+            "two acquired windows cannot attribute a private SR output or a depth attachment");
+      const auto direct = addon::vk::FindSrTarget(context.device, acquired.image, extent, demand, false, false);
+      Check(direct.owner == active && direct.slot == &acquired && direct.copy_guides,
+            "the exact swapchain image still identifies the native FG reader");
+      sibling.presented_acquire = sibling.acquire_id;
+    }
     const bool recorded = !with_attachment || record_attachment();
     const auto result = addon::vk::EvaluateBody(context.command_buffer, feature, &parameters, 0, [&] {
       const auto storage = resource_usage::unordered_access;
@@ -2099,7 +2115,7 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
       list.barrier(1, &intermediate.image, &clear, &storage);
       return NVSDK_NGX_Result_Success;
     });
-    if (frame_id == 2) addon::vk::present_windows.windows.erase(idle->identity.native);
+    if (frame_id == 2 || fg_only) addon::vk::present_windows.windows.erase(idle->identity.native);
     addon::vk::present_windows.windows.erase(window.identity.native);
     Check(recorded, "record attachment before the SDK supplies its own depth");
     Check(result == NVSDK_NGX_Result_Success && !addon::vk::HasSubmittedSr(acquired),
@@ -2115,6 +2131,10 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
     auto native = addon::vk::SubmittedPresentGuides(acquired, exact);
     const auto upstream = addon::vk::SubmittedGameSr(acquired);
     if (with_attachment) {
+      vk::NativeGuides discovered{};
+      addon::vk::FillAttachmentDepth(acquired, discovered);
+      Check(discovered.depth.buffer && discovered.depth_source == scene::Source::DISCOVERED,
+            "the submitted D24S8 attachment is independently available to this reader");
       Check(native.depth_source == scene::Source::GAME && native.depth.format == DXGI_FORMAT_R32_FLOAT,
             "submitted SDK depth takes precedence over the same-frame discovered D24S8");
     }
@@ -2182,9 +2202,10 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
             .generation = 1, .sequence = frame_id, .output_epoch = 1},
         .time = {.ticks = static_cast<int64_t>(frame_id * 16'666'667), .clock = identity},
         .region = {0, 0, extent.width, extent.height}});
-    const auto selected = native.Select(window.timeline.pair.current, {.nr = true, .allow_estimation = true}, exact);
+    const auto selected = native.Select(window.timeline.pair.current,
+        {.nr = !fg_only, .fg = fg_only, .allow_estimation = true}, exact);
     Check(selected.native_motion && selected.native_depth && !selected.estimate_motion,
-          "ordinary Present NR keeps the game's intermediate inputs when estimation is available");
+          "the Present reader keeps both game fields from a private SR output");
     const vk::Source source{.queue = context.queue, .color = mock.game_output,
         .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .extent = extent, .format = window.format,
         .source_epoch = 1, .source_sequence = frame_id, .reset = frame_id == 1};
@@ -2222,6 +2243,13 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
       window.targets = receipt.guides;
     }
 
+    if (fg_only) {
+      Check(receipt.native_motion && receipt.native_depth && receipt.dx12.motion_ready && receipt.dx12.depth_ready,
+            "the native FG reader receives the private NGX pair without NR or Present SR");
+      readback(source_color.image);
+      const auto* first = static_cast<const uint8_t*>(output_bytes_cpu);
+      return std::pair{look::Status::NONE, std::vector<uint8_t>(first, first + color_bytes)};
+    }
     begin();
     std::shared_ptr<look::ColorDelivery> delivery;
     const bool written = addon::vk::RecordPresentNr(&window, &queue, source, receipt, plan, false, false, &delivery);
@@ -2286,6 +2314,15 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
   scene::SetEnabled(true);
   CheckAttachmentOutputIsolation(window);
   mock.evaluates.clear();
+  const auto saved_engine = addon::independent_fg_startup_engine.exchange(
+      static_cast<uint32_t>(renodx::addons::dlss5::ui::independent_fg_panel::Engine::AMD_FSR));
+  const auto saved_fg = addon::independent_fg_enabled.exchange(true);
+  addon::enabled = false;
+  Check(!sample_current(.581f, false, true).second.empty() && mock.evaluates.empty(),
+        "native FSR FG accepts the private game SR inputs and discovered depth without an NR evaluation");
+  addon::enabled = true;
+  addon::independent_fg_enabled = saved_fg;
+  addon::independent_fg_startup_engine = saved_engine;
   Check(!sample_current(.581f, false, true).second.empty(), "delivered SDK guides start the discovery holdoff");
   Check(api.record_motion_source && api.record_shared_guides && window.estimator->SetAnalysisSettings({}),
         "enable AMD motion on the same native-only estimator and WSI owner");
@@ -3698,7 +3735,7 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         const auto prior_scale = addon::nr_resolution_scale.load();
         const auto prior_follow = addon::nr_follow_input_res.load();
         for (const auto [success, intermediate, xess, fields] : {SdkCase{false, false}, SdkCase{true, false},
-            SdkCase{true, false, false, FieldCase::FG_ONLY},
+            SdkCase{true, false, false, FieldCase::FG_ONLY}, SdkCase{true, true, false, FieldCase::FG_ONLY},
             SdkCase{false, true}, SdkCase{true, true}, SdkCase{true, true, false, FieldCase::NO_SCALE},
             SdkCase{true, true, false, FieldCase::NO_MOTION}, SdkCase{true, true, false, FieldCase::NO_DEPTH},
             SdkCase{true, true, false, FieldCase::BAD_JITTER}, SdkCase{true, true, false, FieldCase::NOT_JITTERED},
@@ -3821,6 +3858,11 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
               Check(!prepare(request), "a color-only writer cannot reserve original SDK inputs");
             }
             addon::dlss_mfg_startup.store({.model = 1});
+            if (intermediate) {
+              addon::independent_fg_startup_engine = static_cast<uint32_t>(panel::Engine::AMD_FSR);
+              Check(window->Output().fg && !window->Output().dxgi && addon::vk::VulkanFgGuidesRequested(),
+                    "a native FSR FG proxy is the sole reader of the original SDK intermediate");
+            }
           }
           auto finish = prepare(request);
           Check(bool(finish), "reserve one SDK copy on the active acquisition");

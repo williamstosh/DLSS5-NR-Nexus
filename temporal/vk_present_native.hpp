@@ -237,12 +237,13 @@ struct PresentSrTarget {
   bool copy_guides = false;
 };
 
-// A game SR call may write a private image. An ordinary Present NR reader
-// can use its fields on the single matching output and acquisition.
+// A game SR call may write a private image. Present NR and FG can use
+// its fields on the single matching output and acquisition.
 inline PresentSrTarget FindSrTarget(VkDevice device, VkImage color, VkExtent2D extent,
                                    const scene_feed::Demand& demand, bool observe_sr, bool mixed, bool lite = false) {
   std::shared_lock lock(present_windows.mutex);
   PresentSrTarget target, acquired;
+  const bool fg_only = demand.fg && !demand.nr && !mixed;
   size_t matching_outputs = 0, acquired_outputs = 0;
   for (const auto& [identity, window] : present_windows.windows) {
     if (window->device.device != device) continue;
@@ -265,12 +266,12 @@ inline PresentSrTarget FindSrTarget(VkDevice device, VkImage color, VkExtent2D e
       target = {.owner = window, .slot = &*slot, .copy_guides = copy && same_size};
       break;
     }
-    const bool associated = (route.dxgi && ((demand.fg && route.fg) || (demand.nr && route.video)))
+    const bool associated = (demand.fg && route.fg) || (route.dxgi && demand.nr && route.video)
         || (mixed && window->CanPresentNr()) || (demand.nr && window->nr_capable);
     if (observe || associated) target = {.owner = window, .copy_guides = associated};
-    // The SR observer and its guide readers share the Lite delivery owner.
-    // An idle swapchain cannot own a write for this acquisition.
-    if ((!color || observe || (copy && associated)) && present_windows.windows.size() > 1) {
+    // An idle swapchain cannot own this write. For an FG-only reader a
+    // second acquired output is ambiguous even if it has no FG proxy.
+    if ((!color || observe || fg_only || (copy && associated)) && present_windows.windows.size() > 1) {
       std::shared_lock slots(window->native_guides_mutex);
       if (std::ranges::any_of(window->images, [](const auto& image) {
             return image.acquire_id && image.acquire_id != image.presented_acquire;
