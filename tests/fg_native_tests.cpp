@@ -6795,6 +6795,47 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         check_direct(true, false);
         check_direct(false, true);
         check_direct(true, false, true);
+        {
+          namespace tags = native::ordinary_sl_guides;
+          constexpr uint32_t viewport = 77;
+          sl::Resource m(sl::ResourceType::eTex2d, motion.Get()), z(sl::ResourceType::eTex2d, depth.Get());
+          m.state = z.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+          const sl::Extent rect{.width = 8, .height = 8};
+          const sl::ResourceTag images[]{
+              {&m, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &rect},
+              {&z, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &rect}};
+          const auto check_tags = [&](uint32_t count) {
+            const auto sequence = ++sr.sr_sequence;
+            direct.temporal_source.pair.current.source.sequence = direct.standalone_source.source_sequence = sequence;
+            direct.standalone_source_begin_ns = direct.application_time_ns;
+            Check(native::InstallPresentSourceHooks(gpu.list.Get()), "track tag copy predication");
+            gpu.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+            tags::FinishTag(tags::SaveBeforeTag(viewport, static_cast<uint32_t>(sequence), images, count, gpu.list.Get()), true);
+            submit();
+            direct.application_time_ns = native::SteadyNowNs();
+            const auto accepted = [&] {
+              const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+              return tags::ReadApplicationTags(direct.application_output, gpu.queue.Get(),
+                  direct.standalone_source_begin_ns, direct.application_time_ns);
+            }();
+            Check(accepted && accepted->motion.snapshot && !accepted->parameters
+                      && static_cast<bool>(accepted->depth.snapshot) == (count == 2),
+                  "standalone ordered tags are independent of constants and SR evaluation");
+            const auto attempt = native::BeginOrdinaryPresentAttempt(&face.queue, &face);
+            probe = {.readback = &readback};
+            native::RecordStandaloneD3DSource(&face.queue, &face, native::StandaloneSourceTurn::EARLY_GUIDES);
+            native::EndOrdinaryPresentAttempt(attempt);
+            submit();
+            Check(probe.records == 1 && probe.observed.native_motion == accepted->motion.texture.Get()
+                      && probe.observed.native_depth == accepted->depth.texture.Get()
+                      && direct.standalone_guides.HasGameMotion() && direct.standalone_guides.HasGuides(7, sequence),
+                  "early FG keeps the submitted motion tag even when only depth needs a fallback");
+          };
+          check_tags(1);
+          check_tags(2);
+          const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+          tags::Retire(viewport);
+        }
         probe = {};
         direct.RetireDx12GuideFrontend();
         native::present_streams.erase(&face);
@@ -7056,6 +7097,56 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             bind(true, true, true);
             companion->record_shared_guides = nullptr;
             flow = flat = nullptr;
+          }
+
+          {
+            native::ordinary_sl_guides::Receipt tags;
+            tags.motion = {.texture = motion, .width = width, .height = height};
+            tags.depth = {.texture = depth, .width = width, .height = height};
+            tags.parameters = native::native_fg_input::Parameters{.scale_x = -.5f, .scale_y = .5f,
+                .jitter_x = .25f, .jitter_y = -.125f, .inverted = false, .jittered = true};
+            tags.motion_parameters = tags.depth_parameters = tags.jitter_known = true;
+            const auto mapped = [&](bool forced = false) {
+              backend::FrameDx12 frame;
+              native::BindApplicationTagsDx12(frame, tags, forced);
+              return frame;
+            };
+            const auto both = mapped();
+            Check(!tags.evaluated && both.native_motion == motion.Get() && both.native_depth == depth.Get()
+                      && both.motion_to_uv_x == -.5f && both.motion_to_uv_y == .5f && both.motion_includes_jitter
+                      && !both.native_depth_inverted && both.native_jitter_u == .25f / width
+                      && both.native_jitter_v == -.125f / height,
+                  "current tags supply normalized motion, phase and device depth independently of an SR evaluation");
+            Check(!mapped(true).native_motion && mapped(true).native_depth == depth.Get(),
+                  "a forced motion comparison retains real application depth");
+            tags.jitter_known = false;
+            Check(!mapped().native_motion && mapped().native_depth == depth.Get(),
+                  "missing phase excludes only a jittered vector field");
+            tags.parameters->jittered = false;
+            tags.parameters->inverted = true;
+            tags.depth_parameters = false;
+            const auto partial = mapped();
+            Check(partial.native_motion == motion.Get() && partial.native_depth == depth.Get()
+                      && !partial.native_depth_inverted && !partial.native_jitter_known,
+                  "missing depth polarity keeps real unjittered motion and the ordinary depth convention");
+            tags.motion_parameters = false;
+            tags.parameters->scale_y = sl::INVALID_FLOAT;
+            const auto axis = mapped();
+            Check(axis.motion_to_uv_x == -.5f && axis.motion_to_uv_y == 1.f / height,
+                  "an absent axis scale leaves its partner intact");
+            tags.parameters.reset();
+            const auto raw = mapped();
+            Check(raw.native_motion == motion.Get() && raw.native_depth == depth.Get()
+                      && raw.motion_to_uv_x == 1.f / width && raw.motion_to_uv_y == 1.f / height
+                      && !raw.motion_includes_jitter && !raw.native_jitter_known && !raw.native_depth_inverted,
+                  "ordinary tag-only input preserves both textures in the NR pixel convention");
+            tags.motion_compatible = false;
+            Check(!mapped().native_motion && mapped().native_depth == depth.Get(),
+                  "incompatible application vectors leave the depth tag usable");
+            tags.motion_compatible = true;
+            tags.depth = {};
+            Check(mapped().native_motion == motion.Get() && !mapped().native_depth && !mapped(true).native_motion,
+                  "only the explicit flow comparison overrides a lone ordinary motion tag");
           }
 
           // The real native adapter only has a motion pair *after* its
@@ -7347,7 +7438,21 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
       proof->constants->projection[11] = 0.f;
       Check(!resolve().camera.available, "an unsupported real projection cannot inherit a virtual camera");
       window.standalone_explicit_camera = {};
-      Check(!resolve().camera.available, "missing real camera keeps the base when only synthetic depth is available");
+      Check(!resolve().camera.available, "synthetic depth alone cannot supply the missing game raster phase");
+      delivery.raster_jitter_uv = std::array{.25f / width, -.125f / height};
+      const auto phased = resolve();
+      using VirtualCamera = backend::standalone_xefg_camera::VirtualCamera;
+      constexpr float plane = VirtualCamera::DEPTH_OFFSET + VirtualCamera::DEPTH_SCALE;
+      Check(phased.camera.available && phased.camera.domain == backend::standalone_xefg::CameraDomain::SR_APPROXIMATION
+                && phased.camera.jitter_pixels == std::array{.25f, -.125f}
+                && phased.motion.texture == motion.Get() && phased.depth.texture == depth.Get()
+                && phased.shared_depth_policy == backend::DepthPolicy::FIXED_PLANE
+                && phased.estimate_reference_sequence == 3 && phased.relative_depth_device_scale
+                && std::abs(*phased.relative_depth_device_scale - plane) < 1e-5f,
+            "real motion keeps its own phase and the virtual projection maps only the missing depth");
+      delivery.raster_jitter_uv = std::array{.625f / width, 0.f};
+      Check(!resolve().camera.available, "invalid game phase cannot qualify the virtual camera");
+      delivery.raster_jitter_uv.reset();
       constexpr std::array identity_view{1.f, 0.f, 0.f, 0.f,
                                          0.f, 1.f, 0.f, 0.f,
                                          0.f, 0.f, 1.f, 0.f,

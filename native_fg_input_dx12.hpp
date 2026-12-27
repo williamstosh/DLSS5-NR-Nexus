@@ -138,8 +138,8 @@ struct Image {
 // Only short-lived views require a copy. Never retain a swap-chain buffer;
 // the recorded identity is compared against the actual application color.
 inline std::array<std::vector<std::shared_ptr<Copy>>, static_cast<size_t>(Role::COUNT)> pools;
-inline std::shared_ptr<Copy> Acquire(Role role, ID3D12Device* device, D3D12_RESOURCE_DESC shape) {
-  auto& pool = pools[static_cast<size_t>(role)];
+inline std::shared_ptr<Copy> AcquireFromPool(std::vector<std::shared_ptr<Copy>>& pool, ID3D12Device* device,
+                                             D3D12_RESOURCE_DESC shape, bool edited) {
   auto entry = std::ranges::find_if(pool, [](const auto& item) { return item.use_count() == 1 && item->Reusable(); });
   if (entry == pool.end()) {
     if (pool.size() >= StreamlineViewportState::kFrames) return {};
@@ -158,7 +158,6 @@ inline std::shared_ptr<Copy> Acquire(Role role, ID3D12Device* device, D3D12_RESO
   }
   constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   if (!copy.image) {
-    const bool edited = role == Role::EDITED_HUDLESS || role == Role::EDITED_UI;
     if (edited && !SupportsCodecFormat(device, shape.Format)) return {};
     D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
     shape.Flags = edited ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
@@ -170,6 +169,26 @@ inline std::shared_ptr<Copy> Acquire(Role role, ID3D12Device* device, D3D12_RESO
   }
   copy.read = {};
   return *entry;
+}
+
+inline std::shared_ptr<Copy> Acquire(Role role, ID3D12Device* device, D3D12_RESOURCE_DESC shape) {
+  return AcquireFromPool(pools[static_cast<size_t>(role)], device, shape,
+                         role == Role::EDITED_HUDLESS || role == Role::EDITED_UI);
+}
+
+inline bool RecordCopy(Copy& copy, ID3D12Resource* resource, D3D12_RESOURCE_STATES state,
+                       ID3D12GraphicsCommandList* commands, std::shared_ptr<submission::RecordingStatus> recording) {
+  if (!recording) return false;
+  copy.recording = std::move(recording);
+  submission::TrackUse(commands, copy.image.Get(), submission::UseKind::kIndependentGuide);
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  const InjectedCommandScope injected;
+  Transition(commands, resource, state, D3D12_RESOURCE_STATE_COPY_SOURCE, 0);
+  Transition(commands, copy.image.Get(), read, D3D12_RESOURCE_STATE_COPY_DEST);
+  CopyMip0(commands, copy.image.Get(), resource);
+  Transition(commands, copy.image.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
+  Transition(commands, resource, D3D12_RESOURCE_STATE_COPY_SOURCE, state, 0);
+  return true;
 }
 
 inline bool NativeColorOnlyInput() {
@@ -200,19 +219,9 @@ inline Image Capture(Role role, ID3D12Resource* resource, D3D12_RESOURCE_STATES 
   if (FAILED(commands->GetDevice(IID_PPV_ARGS(&device)))) return {};
   const auto snapshot = Acquire(role, device.Get(), shape);
   if (!snapshot) return {};
-  auto& copy = *snapshot;
-  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-  copy.recording = submission::ObserveRecording(commands);
-  if (!copy.recording) return {};
-  submission::TrackUse(commands, copy.image.Get(), submission::UseKind::kIndependentGuide);
-  const InjectedCommandScope injected;
-  Transition(commands, resource, state, D3D12_RESOURCE_STATE_COPY_SOURCE, 0);
-  Transition(commands, copy.image.Get(), read, D3D12_RESOURCE_STATE_COPY_DEST);
-  CopyMip0(commands, copy.image.Get(), resource);
-  Transition(commands, copy.image.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
-  Transition(commands, resource, D3D12_RESOURCE_STATE_COPY_SOURCE, state, 0);
-  image.texture = copy.image;
-  image.state = read;
+  if (!RecordCopy(*snapshot, resource, state, commands, submission::ObserveRecording(commands))) return {};
+  image.texture = snapshot->image;
+  image.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   image.snapshot = snapshot;
   return image;
 }

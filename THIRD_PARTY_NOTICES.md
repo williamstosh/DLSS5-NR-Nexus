@@ -10,6 +10,11 @@
 
 The package includes these license texts under `NR-Nexus/licenses/`. The Scene Feed import excludes upstream DLLs, Intel-derived frame generation programs, third-party SDKs, swapchain management and input hooks. [RenoDX MFG Unlock](https://github.com/mavismmg/MFGAdaUnlock-RenoDx/blob/069406c58848c7e30b2ed96481260f4c5c33ec2c/src/addons/mfgunlock/scene_feed/PROVENANCE.md) informed the source integration. [Luma](https://github.com/Filoppi/Luma-Framework) and [iMMERSE Launchpad](https://guides.martysmods.com/shaders/immerse/launchpad/) were technical references. Their code is not included in this import.
 
+## RenoDX MFG Unlock Streamline NR guides
+
+- [RenoDX MFG Unlock 2.1.1](https://github.com/mavismmg/MFGAdaUnlock-RenoDx/tree/069406c58848c7e30b2ed96481260f4c5c33ec2c), Copyright (c) 2026 ImDreamt. [MIT license](third_party/reno-mfg-unlock/LICENSE).
+- The motion and depth copy format rules from src/addons/mfgunlock/nr_sl_guides.hpp are adapted in ordinary_sl_guides.hpp. Its tag-time snapshot and guide handoff use the project's D3D12 recording receipts, exact Streamline frame and viewport, and separate ordinary NR storage. The upstream frame-generation and timing hooks are excluded.
+
 ## Frayxel Frame Generation
 
 - Source: [shiquc/Frayxel-Frame-Generation](https://github.com/shiquc/Frayxel-Frame-Generation/tree/c521d94e5938d9e748e6fac88414f76c2985f93e). The original D3D12 SDK is v0.8.1; its official archive and runtime hashes are recorded in [host/frayxel-lock.json](host/frayxel-lock.json).

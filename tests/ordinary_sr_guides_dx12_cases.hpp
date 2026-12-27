@@ -674,6 +674,241 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
               && !native::standalone_sr_watch.target && !native::standalone_sr_watch.native.load(),
           "retiring the ordinary queue needs no further application callback");
   }
+  {
+    namespace tags = native::ordinary_sl_guides;
+    const uint32_t viewport = 197;
+    const fixture::OutputFrameToken token(199);
+    const sl::ViewportHandle view(viewport);
+    funnel_accounting_tests::Restore hooks;
+    hooks.Value(&native::real_streamline_set_tag_for_frame);
+    hooks.Value(&native::real_streamline_set_constants);
+    native::real_streamline_set_tag_for_frame = +[](const sl::FrameToken&, const sl::ViewportHandle&,
+        const sl::ResourceTag*, uint32_t, sl::CommandBuffer*) { return sl::Result::eOk; };
+    native::real_streamline_set_constants = +[](const sl::Constants&, const sl::FrameToken&, const sl::ViewportHandle&) {
+      return sl::Result::eOk;
+    };
+    sl::Constants constants;
+    constants.motionVectors3D = sl::eFalse;
+    constants.cameraMotionIncluded = sl::eTrue;
+    constants.motionVectorsJittered = sl::eFalse;
+    constants.depthInverted = sl::eTrue;
+    constants.reset = sl::eFalse;
+    constants.mvecScale = {1.f, 1.f};
+    constants.jitterOffset = {0.f, 0.f};
+    Check(native::HookedStreamlineSetConstants(constants, token, view) == sl::Result::eOk,
+          "ordinary SL constants retain the exact accepted viewport and frame");
+    auto ephemeral = gpu.Texture(8, 8, DXGI_FORMAT_R16G16_FLOAT);
+    gpu.Write(ephemeral.Get(), 0x31);
+    gpu.Transition(ephemeral.Get(), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE);
+    gpu.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    sl::Resource motion(sl::ResourceType::eTex2d, ephemeral.Get());
+    motion.state = NATIVE_INPUT_STATE;
+    const sl::Extent rect{.top = 1, .left = 2, .width = 4, .height = 3};
+    const sl::ResourceTag tag(&motion, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &rect);
+    const auto owner = rate::MatchPresentOutput(window, identity(application_color()));
+    const auto read = [&](uint32_t frame) {
+      const addon::RuntimeLock lock(native::runtime_mutex);
+      return tags::Read(viewport, frame, owner, gpu.queue.Get());
+    };
+    Check(native::HookedStreamlineSetTagForFrame(token, view, &tag, 1, gpu.list.Get()) == sl::Result::eOk
+              && !read(199), "a saved volatile frame stays unreadable until the application's native submit");
+    gpu.Transition(ephemeral.Get(), NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COMMON);
+    gpu.Write(ephemeral.Get(), 0x61);
+    gpu.Transition(ephemeral.Get(), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE);
+    submit();
+    const auto saved = read(199);
+    Check(saved && saved->motion.snapshot && saved->motion.texture.Get() != ephemeral.Get()
+              && saved->motion.x == 2 && saved->motion.y == 1 && saved->motion.width == 4 && saved->motion.height == 3
+              && saved->parameters && saved->parameters->inverted && !read(198), "the exact accepted token owns an ordered private snapshot");
+    reopen();
+    auto pixels = gpu.CreateTextureTransfer(saved->motion.texture.Get());
+    gpu.Transition(saved->motion.texture.Get(), NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu.RecordTextureReadback(saved->motion.texture.Get(), pixels);
+    gpu.Transition(saved->motion.texture.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, NATIVE_INPUT_STATE);
+    submit();
+    Check(std::ranges::all_of(gpu.ReadTexture(pixels), [](uint8_t byte) { return byte == 0x31; }),
+          "the short-lived tag snapshot preserves pre-reuse texture bytes");
+    // The short-lived tag and the full pair below have distinct SL frame
+    // tokens. Advance the real application window between those inputs.
+    present();
+    swap();
+    reopen();
+    hooks.Value(&native::real_streamline_evaluate);
+    hooks.Value(&native::real_streamline_set_tag);
+    native::real_streamline_set_tag = +[](const sl::ViewportHandle&, const sl::ResourceTag*, uint32_t, sl::CommandBuffer*) {
+      return sl::Result::eOk;
+    };
+    native::real_streamline_evaluate = +[](sl::Feature, const sl::FrameToken&, const sl::BaseStructure**,
+        uint32_t, sl::CommandBuffer*) { return sl::Result::eOk; };
+    enum class TagTurn { FRAMED, LEGACY_AUTO, INLINE, NATIVE };
+    const auto check_present = [&](uint32_t frame, TagTurn turn) {
+      const auto begin = native::SteadyNowNs();
+      const fixture::OutputFrameToken current(frame);
+      auto* back = application_color();
+      const auto extent = back->GetDesc();
+      const auto width = static_cast<uint32_t>(extent.Width / 2);
+      const auto height = extent.Height / 2;
+      auto game_m = gpu.Texture(width + 2, height + 1, DXGI_FORMAT_R16G16_FLOAT);
+      auto game_d = gpu.Texture(width + 2, height + 1, DXGI_FORMAT_R32_FLOAT);
+      gpu.Write(game_m.Get(), 0x31);
+      gpu.Write(game_d.Get(), 0x42);
+      gpu.Transition(game_m.Get(), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE);
+      gpu.Transition(game_d.Get(), D3D12_RESOURCE_STATE_COMMON, NATIVE_INPUT_STATE);
+      gpu.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+      sl::Resource motion_tag(sl::ResourceType::eTex2d, game_m.Get());
+      sl::Resource depth_tag(sl::ResourceType::eTex2d, game_d.Get());
+      motion_tag.state = depth_tag.state = NATIVE_INPUT_STATE;
+      const sl::Extent tagged_rect{.top = 1, .left = 2, .width = width, .height = height};
+      const sl::ResourceTag tagged[]{
+          {&motion_tag, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &tagged_rect},
+          {&depth_tag, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &tagged_rect}};
+      const auto foreign = reinterpret_cast<uintptr_t>(&turn);
+      if (turn == TagTurn::LEGACY_AUTO) {
+        native::independent_fg_enabled.store(1);
+        const std::array foreign_buffers{identity(other_scene.Get())};
+        rate::RegisterPresentOutput(foreign, identity(gpu.device.Get()), foreign, foreign_buffers);
+        Check(addon::fg::input::route.Automatic() && !addon::fg::input::route.Current()
+                  && native::HookedStreamlineSetTag(view, tagged, 2, gpu.list.Get()) == sl::Result::eOk,
+              "requested Auto FG and another registered output leave unframed ordinary tags visible");
+      } else if (turn == TagTurn::INLINE) {
+        Check(native::HookedStreamlineSetConstants(constants, current, view) == sl::Result::eOk,
+              "the game supplies an explicit scale for local motion");
+        const sl::BaseStructure* inputs[]{&view, &tagged[0], &tagged[1]};
+        Check(native::HookedStreamlineEvaluate(sl::kFeatureDLSS, current, inputs, 3, gpu.list.Get()) == sl::Result::eOk,
+              "the public Evaluate consumes local tags without an inner NGX call");
+      } else {
+        funnel_accounting_tests::Restore fg_only;
+        if (turn == TagTurn::FRAMED) {
+          fg_only.Atomic(&native::enabled);
+          fg_only.Atomic(&addon::sr::enabled);
+          fg_only.Atomic(&native::independent_fg_enabled);
+          fg_only.Atomic(&native::independent_fg_startup_engine);
+          native::enabled.store(false);
+          addon::sr::enabled.store(false);
+          native::independent_fg_enabled.store(1);
+          native::independent_fg_startup_engine.store(
+              static_cast<uint32_t>(addon::ui::independent_fg_panel::Engine::INTEL_XEFG));
+          Check(tags::Wanted(), "standalone XeFG collects ordinary tags without NR or Present SR");
+        }
+        Check(native::HookedStreamlineSetTagForFrame(current, view, tagged, 2, gpu.list.Get()) == sl::Result::eOk,
+              "the public framed tag call needs no other SDK marker or Evaluate");
+      }
+      std::shared_ptr<const addon::native_guide_queue::GuideReadPacket> native_packet;
+      if (turn == TagTurn::NATIVE) {
+        const auto& stream = native::present_streams.at(&output);
+        const auto previous_serial = native::present_capture_serial;
+        capture_sr(gpu.list.Get(), Inputs::PAIR);
+        const auto exact = std::ranges::max_element(native::present_guide_sets, {}, &native::PresentGuideSet::serial);
+        std::cout << "PRESENT_SL_NGX reader=" << stream.OrdinarySrReader()
+                  << " queue=" << (stream.standalone_dx12_queue.Get() == gpu.queue.Get())
+                  << " generation=" << stream.standalone_dx12_buffer_generation
+                  << " sr_seen=" << native::ngx_dlss_evaluate_seen.load()
+                  << " native=" << native::ObservesNativeSrGuides()
+                  << " captures=" << native::present_capture_serial - previous_serial
+                  << " owner=" << (exact->source_handle == source)
+                  << " fields=" << !!exact->motion << !!exact->depth
+                  << " read=" << !!exact->dx12_guide_read << '\n';
+        Check(exact != std::end(native::present_guide_sets) && exact->source_handle == source && exact->dx12_guide_read,
+              "the real NGX producer provided its own private pair");
+        native_packet = exact->dx12_guide_read;
+        compose();
+      }
+      submit();
+      const auto end = native::SteadyNowNs();
+      const auto receipt = [&] {
+        const addon::RuntimeLock lock(native::runtime_mutex);
+        return tags::ReadApplicationTags(owner, gpu.queue.Get(), begin, end);
+      }();
+      Check(receipt && receipt->motion.snapshot && receipt->depth.snapshot
+                && receipt->key.frame.has_value() == (turn != TagTurn::LEGACY_AUTO),
+            "same-turn tags have real private queue receipts with or without a FrameToken");
+      addon::temporal_backend::FrameDx12 from_tags;
+      native::BindApplicationTagsDx12(from_tags, *receipt, false);
+      Check(from_tags.native_motion == receipt->motion.texture.Get() && from_tags.native_depth == receipt->depth.texture.Get()
+                && from_tags.motion_to_uv_x == (turn == TagTurn::INLINE ? 1.f : 1.f / width)
+                && from_tags.motion_to_uv_y == (turn == TagTurn::INLINE ? 1.f : 1.f / height)
+                && from_tags.native_jitter_known == (turn == TagTurn::INLINE)
+                && from_tags.native_depth_inverted == (turn == TagTurn::INLINE),
+            "the same ordered private tag images reach the temporal reader with or without constants");
+      if (turn == TagTurn::LEGACY_AUTO) {
+        native::independent_fg_enabled.store(0);
+      }
+      ID3D12Resource* nr_motion = nullptr;
+      ID3D12Resource* nr_depth = nullptr;
+      uint32_t motion_width = 0, depth_width = 0;
+      float motion_scale = 0.f;
+      model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* parameters) {
+        nr_motion = native::GetD3D12Resource(parameters, "DLSSNR.MVec");
+        nr_depth = native::GetD3D12Resource(parameters, "DLSSNR.Depth");
+        motion_width = native::GetUInt(parameters, "DLSSNR.MVecSubrectWidth", 0);
+        depth_width = native::GetUInt(parameters, "DLSSNR.DepthSubrectWidth", 0);
+        motion_scale = native::GetFloat(parameters, "DLSSNR.MVecScaleX");
+      };
+      present();
+      const auto frame_status = scene::Read(native::present_streams.at(&output).application_output);
+      const auto& nr = frame_status.consumers[static_cast<size_t>(scene::Consumer::NR)];
+      std::cout << "PRESENT_SL_APPLICATION frame=" << frame << " turn=" << static_cast<unsigned>(turn)
+                << " interval=" << native::present_streams.at(&output).application_sequence
+                << " nr=" << nr.sequence << " inputs=" << static_cast<unsigned>(nr.motion) << '/' << static_cast<unsigned>(nr.depth)
+                << " tagged=" << (nr_motion == receipt->motion.texture.Get()) << (nr_depth == receipt->depth.texture.Get())
+                << " extent=" << motion_width << '/' << depth_width << " scale=" << motion_scale << '\n';
+      Check(nr.sequence == native::present_streams.at(&output).application_sequence
+                && nr.motion == scene::Source::GAME && nr.depth == scene::Source::GAME,
+            "the ordinary NR receipt reports the guides that actually reached the runtime");
+      if (native_packet) {
+        Check(nr_motion == native_packet->motion.Get() && nr_depth == native_packet->depth.Get(),
+              "SL tags do not replace an already available NGX pair");
+      } else {
+        Check(nr_motion == receipt->motion.texture.Get() && nr_depth == receipt->depth.texture.Get()
+                  && motion_width == width && depth_width == width
+                  && motion_scale == (turn == TagTurn::INLINE ? static_cast<float>(width) : 1.f),
+              "ordinary NR binds native role extents and scales independently of full-size color");
+      }
+      model_parameter_observer = {};
+      {
+        const addon::RuntimeLock lock(native::runtime_mutex);
+        Check(!tags::ReadApplicationTags(owner, gpu.queue.Get(), end, native::SteadyNowNs()),
+              "a previously accepted frame cannot provide guides to the next application turn");
+      }
+      if (turn == TagTurn::LEGACY_AUTO) {
+        rate::DestroyPresentOutput(foreign);
+      }
+      finish();
+      swap();
+      reopen();
+    };
+    check_present(200, TagTurn::FRAMED);
+    check_present(201, TagTurn::LEGACY_AUTO);
+    check_present(202, TagTurn::INLINE);
+    check_present(203, TagTurn::NATIVE);
+    {
+      const auto begin = native::SteadyNowNs();
+      const sl::ViewportHandle other_view(viewport + 1);
+      const fixture::OutputFrameToken competing(204);
+      gpu.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+      Check(native::HookedStreamlineSetTagForFrame(competing, view, &tag, 1, gpu.list.Get()) == sl::Result::eOk
+                && native::HookedStreamlineSetTagForFrame(competing, other_view, &tag, 1, gpu.list.Get()) == sl::Result::eOk,
+            "both public view calls accepted a tag on the actual application list");
+      submit();
+      {
+        const addon::RuntimeLock lock(native::runtime_mutex);
+        Check(!tags::ReadApplicationTags(owner, gpu.queue.Get(), begin, native::SteadyNowNs()),
+              "tag-based routing cannot arbitrate distinct submitted game views");
+        tags::Retire(other_view);
+      }
+      reopen();
+    }
+    native::real_streamline_set_tag_for_frame = +[](const sl::FrameToken&, const sl::ViewportHandle&,
+        const sl::ResourceTag*, uint32_t, sl::CommandBuffer*) { return sl::Result::eErrorInvalidParameter; };
+    Check(native::HookedStreamlineSetTagForFrame(token, view, &tag, 1, gpu.list.Get()) != sl::Result::eOk
+              && !read(199), "a rejected replacement cannot publish or resurrect the previous receipt");
+    submit();
+    reopen();
+    {
+      const addon::RuntimeLock lock(native::runtime_mutex);
+      tags::Retire(viewport);
+    }
+  }
   Check(SUCCEEDED(producer_list->Close()), "retire the unused final producer recording");
   Check(SUCCEEDED(gpu.list->Close()), "retire the unused final application recording");
 }

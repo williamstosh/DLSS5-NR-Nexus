@@ -783,6 +783,7 @@ struct PresentSlot {
   ID3D12CommandAllocator* allocator = nullptr;
   ID3D12GraphicsCommandList* list = nullptr;
   std::shared_ptr<const native_guide_queue::GuideReadPacket> temporal_guide_read;
+  std::array<native_fg_input::Image, 2> ordinary_sl_images;
   uint64_t value = 0;
   ID3D12Resource* control_mask_depth_proof = nullptr;
   uint32_t* control_mask_depth_proof_value = nullptr;
@@ -6702,7 +6703,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     reshade::api::command_queue* queue, PresentSlot* slot, PresentStream& stream,
     bridge::OwnedParameters& block, PresentGuideSet* guides, PresentTarget& target,
     bool neutral_model, const std::vector<std::pair<FenceRef, uint64_t>>& waits,
-    PresentQueueOrder* base_order = nullptr) {
+    PresentQueueOrder* base_order = nullptr, const ordinary_sl_guides::Receipt* sl_guides = nullptr) {
   bool terminal_named = false;
   auto* const backbuffer = GetD3D12Resource(&block, NVSDK_NGX_Parameter_Output);
   const auto backbuffer_identity = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(backbuffer));
@@ -6781,6 +6782,11 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   }
   auto* motion = GetD3D12Resource(&block, NVSDK_NGX_Parameter_MotionVectors);
   auto* depth = GetD3D12Resource(&block, NVSDK_NGX_Parameter_Depth);
+  slot->ordinary_sl_images = {};
+  if (sl_guides) {
+    if (motion && motion == sl_guides->motion.texture.Get()) slot->ordinary_sl_images[0] = sl_guides->motion;
+    if (depth && depth == sl_guides->depth.texture.Get()) slot->ordinary_sl_images[1] = sl_guides->depth;
+  }
   // The exact SR writer already ordered its own guide copies. Its SDK may
   // have released the optional ordinary reader before forwarding Present.
   const auto* ordered_read = (!base_order && target.temporal_native_current && guides != nullptr
@@ -6973,7 +6979,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   if (ordered_read != nullptr) slot->temporal_guide_read = guides->dx12_guide_read;
   slot->temporal_output = {};
   using temporal_backend::DepthPolicy;
-  if (target.scene_motion == scene_feed::Source::NONE) {
+  if (target.scene_motion == scene_feed::Source::NONE && !sl_guides) {
     target.temporal_native_motion = guides != nullptr && guides->motion != nullptr;
     target.temporal_native_depth = guides != nullptr && guides->depth != nullptr;
   }
@@ -7257,6 +7263,12 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   const bool bound_plane = recorded_depth_policy == DepthPolicy::FIXED_PLANE
       && !(guide_delivery ? guide_delivery->native_depth : temporal_native_depth);
   BindTemporalPresentGuides(&target, slot->temporal_output, bound_motion, bound_depth, bound_plane);
+  if (bound_motion) {
+    target.ordinary_sl_motion.reset();
+  }
+  if (bound_depth) {
+    target.ordinary_sl_depth.reset();
+  }
   const bool uses_fixed_guides = (motion != nullptr && motion == stream.fixed_guides.motion)
       || (depth != nullptr && depth == stream.fixed_guides.depth);
   const std::array temporal_models{stream.Handle(), stream.Handle(true)};
@@ -7303,6 +7315,10 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         recording_target.look_native_jitter_uv = LookJitter(guides->contract);
         recording_target.look_native_jitter_unknown = !recording_target.look_native_jitter_uv;
       }
+    } else if (motion && motion == slot->ordinary_sl_images[0].texture.Get()) {
+      recording_target.nr_motion_source = MotionSource::NATIVE;
+      recording_target.look_native_motion = identified_frame;
+      recording_target.look_native_jitter_uv = target.temporal_native_jitter_uv;
     } else if (motion != nullptr && slot->temporal_output.motion_ready && motion == slot->temporal_output.motion) {
       recording_target.nr_motion_source = (used_motion_source != MotionSource::UNAVAILABLE
           ? std::optional{used_motion_source} : std::nullopt);
@@ -7643,7 +7659,13 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     RememberOrdinaryMonitorColor(target.ordinary_attempt, target.adaptive_output, written_color, amd_analysis);
     if (frame_ordered && target.temporal_source_generation == stream.temporal_epoch
         && target.temporal_source_sequence == stream.application_sequence) {
-      if (ordered_read && (target.ordered_scene.motion || target.ordered_scene.depth)) {
+      if (sl_guides && frame_ordered && (target.ordinary_sl_motion || target.ordinary_sl_depth)) {
+        auto* frame = ordinary_sl_guides::Find(sl_guides->key);
+        if (frame && !frame->owner) {
+          frame->owner = output_framerate::MatchPresentColorOwner(target.adaptive_output, backbuffer_identity);
+        }
+      }
+      if ((ordered_read || sl_guides) && (target.ordered_scene.motion || target.ordered_scene.depth)) {
         scene_feed::Refine(target.adaptive_output, target.adaptive_output.generation,
                            target.temporal_source_sequence, target.ordered_scene);
       }
@@ -7667,7 +7689,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   }
   if (guides != nullptr) stream.consumed_serial = guides->serial;
   CountPresentGuideUsage(written_color.scene_motion, written_color.scene_depth,
-                         (stream.temporal_guide_sources & 12u) != 0, guides != nullptr);
+                         (stream.temporal_guide_sources & 12u) != 0, guides != nullptr || sl_guides != nullptr);
   if (independent_pair && !signaled) {
     // Guide read occupancy must be published even when Signal fails: the
     // list is already on the GPU. Keep its ring value/resources until a
@@ -10240,6 +10262,27 @@ inline void RunPresentPath(
     native_motion_present &= available.motion;
     native_depth_present &= available.depth;
   }
+  std::optional<ordinary_sl_guides::Receipt> sl_guides;
+  if (!d3d11 && !game_pair && !stream.temporal_fg_owner && application_frame
+      && target.domain == present_restore_scope::Domain::FINAL_PRESENT
+      && (!native_motion_present || !native_depth_present)
+      && output_framerate::MatchPresentColorOwner(output, backbuffer_identity)) {
+    sl_guides = ordinary_sl_guides::ReadApplication(output, native_queue, stream.standalone_source_begin_ns,
+        stream.application_time_ns, guides ? &guides->sr_source : nullptr);
+    if (sl_guides) {
+      if (native_motion_present || !sl_guides->motion_compatible || PreferEstimatedMotion()) {
+        sl_guides->motion = {};
+      }
+      if (native_depth_present) {
+        sl_guides->depth = {};
+      }
+      if (!sl_guides->motion.texture && !sl_guides->depth.texture) {
+        sl_guides.reset();
+      } else {
+        target.temporal_native_current = true;
+      }
+    }
+  }
   const auto& fields = stream.scene_fields;
   const bool aligned = application_frame && d3d11 && fields
       && scene_feed::Enabled() && stream.scene_generation == scene_feed::Generation()
@@ -10306,12 +10349,14 @@ inline void RunPresentPath(
   using SceneSource = scene_feed::Source;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> scene_motion, scene_depth;
   if (application_frame) {
-    const bool game_motion = game_pair || native_motion_present;
-    const bool game_depth = game_pair || native_depth_present;
-    const bool jitter = game_pair || (guides != nullptr && LookJitter(guides->contract).has_value()
+    const bool game_motion = game_pair || native_motion_present || (sl_guides && sl_guides->motion.texture);
+    const bool game_depth = game_pair || native_depth_present || (sl_guides && sl_guides->depth.texture);
+    const bool jitter = game_pair || (sl_guides && sl_guides->jitter_known) || (guides != nullptr && LookJitter(guides->contract).has_value()
         && std::abs(guides->contract.jitter_x) <= .5f && std::abs(guides->contract.jitter_y) <= .5f);
     const bool stable_pair = temporal_pair.continuous && !stream.temporal_game_reset && target.temporal_native_current
-        && (game_pair ? !stream.standalone_guides.reset : new_frame && !guides->contract.frame_reset);
+        && (game_pair ? !stream.standalone_guides.reset
+                      : (new_frame || sl_guides) && (!guides || !guides->contract.frame_reset)
+                          && (!sl_guides || !sl_guides->parameters || !sl_guides->parameters->reset));
     const scene_feed::Evidence evidence{
         .motion = game_motion || have_scene_motion,
         .depth = game_depth || (aligned && fields->depth != nullptr),
@@ -10323,8 +10368,8 @@ inline void RunPresentPath(
         .nr = true,
         .allow_estimation = TemporalGuideEstimationEnabled(), .prefer_estimated_motion = PreferEstimatedMotion()}, evidence);
     if (game_motion || game_depth) {
-      if (guides && !identified.guides && guides->dx12_guide_read_required && !guides->native_copy_tail.sealed) {
-        if (stream.OrdinarySrReader()) target.ordered_scene = evidence;
+      if (sl_guides || (guides && !identified.guides && guides->dx12_guide_read_required && !guides->native_copy_tail.sealed)) {
+        if (sl_guides || stream.OrdinarySrReader()) target.ordered_scene = evidence;
       } else {
         scene_feed::Refine(output, output.generation, stream.application_sequence, evidence);
       }
@@ -10332,6 +10377,11 @@ inline void RunPresentPath(
     target.scene_force_flow = selection.forced_flow;
     native_motion_present &= selection.native_motion;
     native_depth_present &= selection.native_depth;
+    if (sl_guides) {
+      if (!selection.native_motion) sl_guides->motion = {};
+      if (!selection.native_depth) sl_guides->depth = {};
+      if (!sl_guides->motion.texture && !sl_guides->depth.texture) sl_guides.reset();
+    }
     // Retain the exact decoded fields through the bridge's runtime lock handoff.
     if (!game_motion && (selection.reconstructed_motion || selection.native_motion)) scene_motion = fields->motion;
     if (selection.native_depth && !game_depth) scene_depth = fields->depth;
@@ -10380,13 +10430,14 @@ inline void RunPresentPath(
       view->Release();
     }
   }
-  const auto warm_neutral_contract = (!d3d11 && !game_pair && guides == nullptr
+  const auto warm_neutral_contract = (!d3d11 && !game_pair && !sl_guides && guides == nullptr
       ? SelectWarmPresentNeutralGuides(&stream, target, ordinary_access.backbuffer,
           reinterpret_cast<uintptr_t>(swapchain), back_width, back_height)
       : std::nullopt);
   target.warm_neutral_guides = warm_neutral_contract.has_value();
   if (!d3d11 && ((game_pair && target.scene_force_flow)
-      || (!game_pair && (!native_motion_present || !native_depth_present)))
+      || (!game_pair && ((!native_motion_present && !(sl_guides && sl_guides->motion.texture))
+          || (!native_depth_present && !(sl_guides && sl_guides->depth.texture)))))
       && !target.warm_neutral_guides) {
     const FeatureState fixed_contract{.input_width = back_width, .input_height = back_height};
     if (!EnsureFixedPresentGuides(stream.fixed_guides, present_ring.device, fixed_contract, SceneSource::PLANE)) {
@@ -10394,8 +10445,8 @@ inline void RunPresentPath(
       return;
     }
   }
-  if ((game_pair || guides != nullptr) != stream.real_guides) {
-    stream.real_guides = game_pair || guides != nullptr;
+  if ((game_pair || guides != nullptr || sl_guides.has_value()) != stream.real_guides) {
+    stream.real_guides = game_pair || guides != nullptr || sl_guides.has_value();
     ResetPresentStreamHistory(&stream, kResetSourceChange);
   }
 
@@ -10409,6 +10460,10 @@ inline void RunPresentPath(
       && !guides->native_copy_tail.sealed && guides->dx12_guide_read != nullptr) {
     if (native_motion_present) motion = guides->dx12_guide_read->motion.Get();
     if (native_depth_present) depth = guides->dx12_guide_read->depth.Get();
+  }
+  if (sl_guides) {
+    if (sl_guides->motion.texture) motion = sl_guides->motion.texture.Get();
+    if (sl_guides->depth.texture) depth = sl_guides->depth.texture.Get();
   }
   if (target.warm_neutral_guides) {
     motion = stream.warm_neutral_guides.motion;
@@ -10447,10 +10502,50 @@ inline void RunPresentPath(
     contract.depth_x = contract.depth_y = 0;
     contract.create_flags |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
   }
+  if (sl_guides) {
+    const auto rectangle = [](const native_fg_input::Image& image) {
+      return temporal_guides::Rect{.x = image.x, .y = image.y, .width = image.width, .height = image.height};
+    };
+    const auto& params = sl_guides->parameters;
+    if (sl_guides->motion.texture) {
+      const auto& image = sl_guides->motion;
+      target.ordinary_sl_motion = rectangle(image);
+      contract.motion_x = image.x;
+      contract.motion_y = image.y;
+      contract.motion_scale_x = (params ? ordinary_sl_guides::PixelScale(params->scale_x, image.width) : 1.f);
+      contract.motion_scale_y = (params ? ordinary_sl_guides::PixelScale(params->scale_y, image.height) : 1.f);
+      contract.has_motion_scale_x = contract.has_motion_scale_y = true;
+      contract.create_flags &= ~(NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_MVJittered);
+      if (image.width != back_width || image.height != back_height) {
+        contract.create_flags |= NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
+      }
+      if (params && params->jittered) {
+        contract.create_flags |= NVSDK_NGX_DLSS_Feature_Flags_MVJittered;
+      }
+      if (params && sl_guides->jitter_known) {
+        const auto& render = (sl_guides->depth.texture ? sl_guides->depth : image);
+        target.temporal_native_jitter_uv = std::array{params->jitter_x / render.width, params->jitter_y / render.height};
+      }
+    }
+    if (sl_guides->depth.texture) {
+      target.ordinary_sl_depth = rectangle(sl_guides->depth);
+      contract.depth_x = sl_guides->depth.x;
+      contract.depth_y = sl_guides->depth.y;
+      const bool inverted = (params && sl_guides->depth_parameters ? params->inverted
+          : guides && (guides->contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0);
+      contract.create_flags &= ~NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
+      if (inverted) {
+        contract.create_flags |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
+      }
+    }
+    if (params) {
+      contract.frame_reset |= params->reset;
+    }
+  }
   // Scene inputs can alternate while a capture is in flight. Keep the two
   // incompatible model contracts resident instead of cold-creating on each
   // transition; their temporal histories still reset on source changes.
-  const bool neutral_model = !d3d11 && !game_pair && guides == nullptr && !target.warm_neutral_guides;
+  const bool neutral_model = !d3d11 && !game_pair && !sl_guides && guides == nullptr && !target.warm_neutral_guides;
   // Every present of a generated run moves 1/multiplier of a game frame.
   const float motion_share = guides != nullptr && present_frames.load() == 0
       ? 1.f / static_cast<float>(stream.fg_multiplier)
@@ -10462,7 +10557,7 @@ inline void RunPresentPath(
       &stream, d3d11 ? static_cast<void*>(back11) : back,
       d3d11 ? static_cast<void*>(motion11) : motion,
       d3d11 ? static_cast<void*>(depth11) : depth, contract, back_width, back_height,
-      motion_share, new_frame ? contract.frame_reset : 0, neutral_model,
+      motion_share, (new_frame || sl_guides) ? contract.frame_reset : 0, neutral_model,
       guides != nullptr ? guides->source_handle : nullptr, nullptr, target.ordinary_scene_guides);
   target.workset_key = reinterpret_cast<const ID3D12Resource*>(&stream);
   if (present_temporal_source) {
@@ -10470,7 +10565,7 @@ inline void RunPresentPath(
     target.temporal_source_sequence = temporal_pair.current.source.sequence;
     target.temporal_source_time_ns = stream.application_time_ns;
     target.temporal_visible = temporal_pair.current.region;
-    target.temporal_reset = !temporal_pair.continuous || (new_frame && contract.frame_reset != 0);
+    target.temporal_reset = !temporal_pair.continuous || ((new_frame || sl_guides) && contract.frame_reset != 0);
     stream.temporal_game_reset |= target.temporal_reset;
     target.temporal_fg_consumer = (stream.temporal_fg_owner || stream.temporal_provider_consumer)
         && EffectiveIndependentFgEnabled()
@@ -10491,11 +10586,12 @@ inline void RunPresentPath(
     }
   }
   target.temporal_native_motion = (game_pair && !target.scene_force_flow) || native_motion_present
-      || target.scene_motion == SceneSource::DISCOVERED;
-  target.temporal_native_depth = game_pair || native_depth_present || scene_depth;
+      || (sl_guides && sl_guides->motion.texture) || target.scene_motion == SceneSource::DISCOVERED;
+  target.temporal_native_depth = game_pair || native_depth_present || (sl_guides && sl_guides->depth.texture) || scene_depth;
   target.temporal_native_depth_source = game_pair ? stream.standalone_guides.native_depth_source
       : (native_depth_present ? guides->native_depth_source
-          : (scene_depth ? reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(scene_depth.Get())) : 0));
+          : (sl_guides && sl_guides->depth.texture ? sl_guides->depth.identity
+              : (scene_depth ? reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(scene_depth.Get())) : 0)));
   if (scene_depth || scene_motion) target.temporal_native_current = true;
   if (scene_motion && fields->jitter_known && std::isfinite(fields->jitter_x) && std::isfinite(fields->jitter_y)) {
     target.temporal_native_jitter_uv = std::array{fields->jitter_x / fields->width, fields->jitter_y / fields->height};
@@ -10719,7 +10815,8 @@ inline void RunPresentPath(
   }
 
   gap.ran = SubmitPresentGroup(native_queue, queue, slot, stream, block,
-                               guides, target, neutral_model, waits, identified.order.get());
+                               guides, target, neutral_model, waits, identified.order.get(),
+                               sl_guides ? &*sl_guides : nullptr);
 }
 
 inline void OnLateBridgeOverlay(reshade::api::effect_runtime* runtime, const present_fx::Event* event = nullptr) {

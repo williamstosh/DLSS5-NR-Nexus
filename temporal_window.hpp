@@ -1071,6 +1071,9 @@ inline const OrdinaryPresentOwnerState* OrdinarySrTurn12(
         const auto& active = entry.second.standalone_dx12_guide_frontend;
         return &entry.second != &stream && active && !active->ordinary_nr;
       })) return nullptr;
+  // A frame can deliver native Streamline tags without an inner NGX
+  // evaluation. Keep this output's reader available for the next SDK call.
+  if (stream.real_guides) return &turn;
   // A repeated application callback may have no new SR. Keep the reader
   // available briefly, but never widen the interval used by the selector.
   const bool captured = std::ranges::any_of(present_guide_sets, [&](const PresentGuideSet& set) {
@@ -2499,6 +2502,21 @@ inline void BindGameGuidesDx12(temporal_backend::FrameDx12& frame, const native_
   frame.reset |= params.reset;
 }
 
+inline void BindApplicationTagsDx12(temporal_backend::FrameDx12& frame, const ordinary_sl_guides::Receipt& tags,
+                                    bool force_flow) {
+  auto params = tags.parameters.value_or(native_fg_input::Parameters{});
+  const bool motion = tags.motion.texture && tags.motion_compatible && !force_flow
+      && (!params.jittered || tags.jitter_known);
+  if (motion && !params.pixel_units) {
+    params.scale_x = ordinary_sl_guides::PixelScale(params.scale_x, tags.motion.width);
+    params.scale_y = ordinary_sl_guides::PixelScale(params.scale_y, tags.motion.height);
+    params.pixel_units = true;
+  }
+  if (!tags.depth_parameters) params.inverted = false;
+  BindGameGuidesDx12(frame, motion ? &tags.motion : nullptr, tags.depth.texture ? &tags.depth : nullptr,
+                     params, tags.jitter_known);
+}
+
 // The frame-generation protocol owns the guide pair. Produce the common
 // normalized M/D once on the application's queue, before Present NR reads it.
 inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue, temporal_backend::FrameDx12 frame,
@@ -2555,7 +2573,8 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
     TraceLoggingWrite(trace::Provider(), "NativeFgGuideSubmit", TraceLoggingLevel(5),
         TraceLoggingUInt64(lease.frontend, "Frontend"), TraceLoggingUInt64(frame.source_generation, "Epoch"),
         TraceLoggingUInt64(frame.source_sequence, "Sequence"), TraceLoggingUInt64(*packet->token, "FrameToken"),
-        TraceLoggingUInt32(motion_size.Format, "MotionFormat"), TraceLoggingUInt32(depth_size.Format, "DepthFormat"),
+        TraceLoggingUInt32(motion.texture->GetDesc().Format, "MotionFormat"),
+        TraceLoggingUInt32(depth.texture->GetDesc().Format, "DepthFormat"),
         TraceLoggingUInt32(motion.state, "MotionState"), TraceLoggingUInt32(depth.state, "DepthState"),
         TraceLoggingUInt32(frame.reset, "Reset"), TraceLoggingUInt32(params.reset, "GameReset"),
         TraceLoggingUInt32(params.jittered, "Jittered"), TraceLoggingUInt32(submitted, "Submitted"),
@@ -2776,8 +2795,6 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   }
 #endif
   const bool native_only = !TemporalGuideEstimationEnabled();
-  if (native_only && !before_nr && (native_guides == nullptr || !native_guides->dx12_full_sr_output
-      || (!stream.temporal_fg_owner && !video_guides) || stream.temporal_media_source.associated)) return;
   // A failed late NR receipt cannot show that the application color was
   // untouched. Start estimation only at an entry that owns the unedited S.
   const bool virtual_view = xefg && !bridged && (early_guides || before_nr) && native_guides == nullptr
@@ -2795,6 +2812,16 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   const auto& observed_depth = stream.standalone_depth12;
   const bool ordinary_dlaa = before_nr && dlaa_requested && stream.ordinary_depth_owner
       && owner != ordinary_present_attempts.end() && owner->second.attempt == application_attempt;
+  std::optional<ordinary_sl_guides::Receipt> sl_tags;
+  if (!bridged && !game_pair && !native_guides) {
+    sl_tags = ordinary_sl_guides::ReadApplicationTags(stream.application_output, native_queue,
+        stream.standalone_source_begin_ns, stream.application_time_ns);
+    if (sl_tags) BindApplicationTagsDx12(frame, *sl_tags, force_flow);
+  }
+  if (native_only && !before_nr) {
+    if ((!stream.temporal_fg_owner && !video_guides) || stream.temporal_media_source.associated) return;
+    if (!sl_tags && (!native_guides || !native_guides->dx12_full_sr_output)) return;
+  }
   const bool depth_supplied = frame.native_depth != nullptr;
   if (!depth_supplied && !game_pair && !bridged && ((!game_input && xefg && fg_guides && !native_only) || ordinary_dlaa)
       && observed_depth.read && pair.continuous && !frame.reset) {
@@ -2808,7 +2835,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   if (turn == StandaloneSourceTurn::NORMAL && owner != ordinary_present_attempts.end()
       && owner->second.attempt == application_attempt && !owner->second.AllowsGuideSource(frame)) return;
   const bool partial_native = (frame.native_motion != nullptr) != (frame.native_depth != nullptr);
-  if (early_guides && !video_guides && !native_only && xefg && !virtual_view && !partial_native
+  if (early_guides && !video_guides && !native_only && xefg && !virtual_view && !partial_native && !sl_tags
       && enabled.load(std::memory_order_relaxed) && hook_point.load(std::memory_order_relaxed) == kHookPresent) return;
   const auto explicit_camera = StandaloneStreamlineCamera(stream, native_guides, color);
   if (native_guides != nullptr) {
@@ -3118,6 +3145,19 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         (before_nr ? &edit : nullptr), RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, &read_point,
         false, false, RequestedTemporalDepthPolicy(), snapshot_for_xefg, false, native_only,
         nullptr, nullptr, carrier_sr && !force_flow, confirmed_scene_depth, video_nr);
+    if (sl_tags && read_point) {
+      if (frame.native_motion) sl_tags->motion.MarkRead(read_point);
+      if (depth_supplied) sl_tags->depth.MarkRead(read_point);
+      if (submitted) {
+        if (frame.native_motion) stream.standalone_guides.native_motion_source = sl_tags->motion.identity;
+        if (depth_supplied) stream.standalone_guides.native_depth_source = sl_tags->depth.identity;
+        if (frame.native_motion && depth_supplied && sl_tags->parameters && sl_tags->jitter_known) {
+          stream.standalone_guides.StampNativePair(sl_tags->motion_revision, sl_tags->motion.identity,
+              sl_tags->depth.identity, stream.temporal_epoch, sequence,
+              {sl_tags->parameters->jitter_x, sl_tags->parameters->jitter_y});
+        }
+      }
+    }
     if (native_guides != nullptr && read_point) {
       native_guides->standalone_readers.emplace_back(std::move(read_point.fence), read_point.value);
     }
@@ -4632,6 +4672,8 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
         || delivery.motion_source == MotionSourceDx12::NV_ESTIMATED;
     const bool estimated_with_depth = estimated_motion && delivery.native_depth && delivery.native_depth_convention_known
         && delivery.native_depth_source != 0 && pair.continuous && pair.previous.source.sequence != 0;
+    const bool game_motion_with_phase = shared_depth_with_supplied_motion && delivery.HasGameMotion()
+        && delivery.raster_jitter_uv.has_value();
     if (explicit_camera || observed_camera) {
       const auto& view = (explicit_camera ? explicit_receipt->constants->view : state.standalone_camera->view);
       const auto& projection = (explicit_camera ? explicit_receipt->constants->projection : state.standalone_camera->projection);
@@ -4655,10 +4697,10 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       camera.reset_history = explicit_camera && explicit_receipt->constants->reset;
       inputs->camera_read.stage = CameraReadStageDx12::READY;
       camera_ready = true;
-    } else if (scene || estimated_with_depth || delivery.HasNativePair(frame->source_epoch, frame->source_sequence)) {
-      // An opportunistic fit can arrive for just one frame. Switching to
-      // that pose and back resets interpolation twice. Full SR pairs carry
-      // screen-space displacement and phase, so stay in one camera domain
+    } else if (scene || estimated_with_depth || game_motion_with_phase
+        || delivery.HasNativePair(frame->source_epoch, frame->source_sequence)) {
+      // Screen-space game vectors keep their measured raster phase even
+      // when only depth is synthetic. Use the same stable camera domain
       // until an authored or CPU-validated scene camera is available.
       std::ranges::copy(standalone_xefg_camera::VirtualCamera::VIEW, camera.view);
       if (scene && scene->camera_known) {
@@ -4713,6 +4755,9 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       jitter = std::array{scene->jitter_x, scene->jitter_y};
     } else if (delivery.native_pair_capture != 0) {
       jitter = delivery.native_jitter_pixels;
+    } else if (game_motion_with_phase) {
+      const auto& phase = *delivery.raster_jitter_uv;
+      jitter = std::array{phase[0] * static_cast<float>(width), phase[1] * static_cast<float>(height)};
     } else if (current_view && current_view->frame == standalone_xefg_camera::FrameId{camera.epoch, camera.sequence}
                && current_view->jitter_ndc && (shared_depth_with_supplied_motion
                    || (delivery.native_depth && delivery.native_depth_source != 0

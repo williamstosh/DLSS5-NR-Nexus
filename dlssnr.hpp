@@ -1483,6 +1483,8 @@ struct PresentTarget {
   uint64_t diagnostic_source_generation = 0;
   NVSDK_NGX_Feature diagnostic_source_feature = NVSDK_NGX_Feature_Reserved_Unknown;
   bool ordinary_scene_guides = false;
+  // Tag extents describe the guides' own raster, independent of the color's SDK dimensions.
+  std::optional<temporal_guides::Rect> ordinary_sl_motion, ordinary_sl_depth;
   uint64_t temporal_source_generation = 0, temporal_source_sequence = 0;
   int64_t temporal_source_time_ns = 0;
   temporal_guides::Rect temporal_visible;
@@ -18152,14 +18154,16 @@ inline bool RecordInline(
   // NR runtime keys off the actual resources, so a discrepancy is at worst a
   // quality issue, not a correctness blocker.  The misfit is counted on every
   // evaluate for the ledger's motion_window_misfit row.
-  const bool motion_fits = SubrectFits(
-      current.motion_x, current.motion_y, current.input_width, current.input_height,
-      motion_desc);
+  const auto tagged_motion = (present ? present->ordinary_sl_motion : std::nullopt);
+  const auto tagged_depth = (present ? present->ordinary_sl_depth : std::nullopt);
+  const bool motion_fits = SubrectFits(current.motion_x, current.motion_y,
+      tagged_motion ? tagged_motion->width : current.input_width,
+      tagged_motion ? tagged_motion->height : current.input_height, motion_desc);
   if (!motion_fits) motion_misfit_evaluates.fetch_add(1, std::memory_order_relaxed);
   if (!logged_contract_note.exchange(true)) {
-    const bool depth_fits = SubrectFits(
-        current.depth_x, current.depth_y, current.input_width, current.input_height,
-        depth_desc);
+    const bool depth_fits = SubrectFits(current.depth_x, current.depth_y,
+        tagged_depth ? tagged_depth->width : current.input_width,
+        tagged_depth ? tagged_depth->height : current.input_height, depth_desc);
     if (!motion_fits || !depth_fits) {
       LogGuideRegionFit(current, motion_desc, depth_desc, motion_fits, depth_fits);
     }
@@ -18258,15 +18262,18 @@ inline bool RecordInline(
           && resource.DepthOrArraySize == 1 && resource.SampleDesc.Count == 1
           && (resource.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0;
     };
-    const auto& motion_window = spatial_source_motion.emplace(ResolveMotionWindow(feature.create_flags, current.motion_x, current.motion_y,
-        current.input_width, current.input_height, width, height, motion_desc.Width, motion_desc.Height));
+    const auto& motion_window = spatial_source_motion.emplace(tagged_motion
+        ? MotionWindow{.width = tagged_motion->width, .height = tagged_motion->height, .outside = !motion_fits}
+        : ResolveMotionWindow(feature.create_flags, current.motion_x, current.motion_y,
+                              current.input_width, current.input_height, width, height, motion_desc.Width, motion_desc.Height));
     spatial_motion_format = ConcreteResourceFormat(motion_desc.Format);
     spatial_depth_format = ControlMaskDepthViewFormat(depth_desc.Format);
     const bool format_ok = (spatial_motion_format == DXGI_FORMAT_R16G16_FLOAT || spatial_motion_format == DXGI_FORMAT_R32G32_FLOAT
         || spatial_motion_format == DXGI_FORMAT_R16G16B16A16_FLOAT || spatial_motion_format == DXGI_FORMAT_R32G32B32A32_FLOAT)
         && spatial_depth_format != DXGI_FORMAT_UNKNOWN;
     if (!readable_2d(motion_desc) || !readable_2d(depth_desc) || !format_ok || motion_window.outside
-        || !SubrectFits(current.depth_x, current.depth_y, current.input_width, current.input_height, depth_desc)) {
+        || !SubrectFits(current.depth_x, current.depth_y, tagged_depth ? tagged_depth->width : current.input_width,
+                       tagged_depth ? tagged_depth->height : current.input_height, depth_desc)) {
       spatial_jitter_uv.reset();
     } else {
       const auto& prior = feature.spatial_jitter;
@@ -18302,7 +18309,8 @@ inline bool RecordInline(
       } else {
         spatial_guides = {
             .motion_to_source_uv = mapping->scale,
-            .depth_view = {current.depth_x, current.depth_y, current.input_width, current.input_height},
+            .depth_view = {current.depth_x, current.depth_y, tagged_depth ? tagged_depth->width : current.input_width,
+                           tagged_depth ? tagged_depth->height : current.input_height},
             .motion_view = {mapping->base[0], mapping->base[1], mapping->grid[0], mapping->grid[1]},
             .depth_sample_bias_uv = *spatial_jitter_uv,
             .motion_sample_bias_uv = {mapping->sample_bias[0] / static_cast<float>(mapping->grid[0]),
@@ -19562,6 +19570,9 @@ inline bool RecordInline(
       frame.depth_x = frame.depth_y = 0;
       frame.depth_width = static_cast<uint32_t>(depth_desc.Width);
       frame.depth_height = depth_desc.Height;
+    } else if (tagged_depth) {
+      frame.depth_width = tagged_depth->width;
+      frame.depth_height = tagged_depth->height;
     }
     if (temporal_motion_bound) {
       frame.motion_x = frame.motion_y = 0;
@@ -19571,9 +19582,10 @@ inline bool RecordInline(
   // The display grid of the after path is the DLSS output rect.
   auto motion_window = (temporal_motion_bound
       ? MotionWindow{.width = static_cast<uint32_t>(motion_desc.Width), .height = motion_desc.Height}
-      : (spatial_source_motion ? *spatial_source_motion
-      : ResolveMotionWindow(frame.create_flags, frame.motion_x, frame.motion_y, frame.input_width,
-                           frame.input_height, width, height, motion_desc.Width, motion_desc.Height)));
+      : (tagged_motion ? MotionWindow{.width = tagged_motion->width, .height = tagged_motion->height, .outside = !motion_fits}
+          : (spatial_source_motion ? *spatial_source_motion
+              : ResolveMotionWindow(frame.create_flags, frame.motion_x, frame.motion_y, frame.input_width,
+                                    frame.input_height, width, height, motion_desc.Width, motion_desc.Height))));
   frame.motion_width = motion_window.width;
   frame.motion_height = motion_window.height;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -29741,6 +29753,7 @@ inline MonitorDelivery ReadSelectedMonitorDelivery(const output_framerate::Outpu
     const stage_plan::Group& group, int64_t now);
 inline std::optional<std::string> ReadPresentRestoreRaw(const char* key);
 #include "native_fg_input_dx12.hpp"
+#include "ordinary_sl_guides.hpp"
 #include "native_fg_ffx.hpp"
 #include "native_fg_fsr30.hpp"
 
@@ -29792,14 +29805,16 @@ inline void UpdateStreamlineSrViewport(sl::Feature feature, uint32_t viewport, S
   thread_local std::optional<uint64_t> last_key;
   thread_local StreamlineSrEvent last_event = StreamlineSrEvent::RELEASED;
   thread_local uint64_t last_revision = 0;
-  const bool retire_ordinary_guides = feature == sl::kFeatureDLSS && event != StreamlineSrEvent::ENABLED
-      && native_guide_queue::GuideFrontend::HasOrdinaryReaders();
+  const bool retire_ordinary_guides = feature == sl::kFeatureDLSS && event != StreamlineSrEvent::ENABLED;
   if (!retire_ordinary_guides && last_key == key && last_event == event
       && last_revision == streamline_sr_revision.load(std::memory_order_acquire)) return;
   RuntimeLock lock(runtime_mutex);
   // The NGX handle can outlive this viewport. Withdraw both confirmed and
   // pending frame associations before an outer callback can reuse them.
-  if (retire_ordinary_guides) RetireOrdinaryGuideFrame12(viewport);
+  if (retire_ordinary_guides) {
+    RetireOrdinaryGuideFrame12(viewport);
+    ordinary_sl_guides::Retire(viewport);
+  }
   bool changed = false;
   if (event == StreamlineSrEvent::RELEASED) {
     changed = streamline_sr_modes.erase(key) != 0;
@@ -30312,12 +30327,24 @@ inline sl::Result HookedStreamlineSetConstants(
     const sl::Constants& values, const sl::FrameToken& frame, const sl::ViewportHandle& viewport) {
   CallbackScope callback_scope;
   if (real_streamline_set_constants == nullptr) return sl::Result::eErrorInvalidParameter;
+  const auto forward = [&] {
+    ordinary_sl_guides::ConstantsWrite write;
+    if (callback_scope && !inside_game_evaluate_wrapper) GuardHook([&] {
+      write = ordinary_sl_guides::BeginConstants(static_cast<uint32_t>(viewport), static_cast<uint32_t>(frame));
+    });
+    const auto result = real_streamline_set_constants(values, frame, viewport);
+    if (write.revision) GuardHook([&] {
+      ordinary_sl_guides::FinishConstants(write, values,
+          result == sl::Result::eOk && write.key.frame == static_cast<uint32_t>(frame));
+    });
+    return result;
+  };
   if (!callback_scope || inside_game_evaluate_wrapper || InsideDirectCall()
       || vulkan_device_seen.load(std::memory_order_relaxed)
       || (standalone_xefg_frontend.load(std::memory_order_acquire) == 0
           && fg::input::route.Selected() != fg::input::Source::DLSS_G)
       || !EffectiveIndependentFgEnabled()) {
-    return real_streamline_set_constants(values, frame, viewport);
+    return forward();
   }
   const uint32_t index = static_cast<uint32_t>(frame);
   const uint32_t view = static_cast<uint32_t>(viewport);
@@ -30344,7 +30371,7 @@ inline sl::Result HookedStreamlineSetConstants(
       }
     }
   });
-  const auto result = real_streamline_set_constants(values, frame, viewport);
+  const auto result = forward();
   if (write_revision == 0) return result;
   GuardHook([&] {
     std::optional<StreamlineCameraConstants> camera;
@@ -30512,6 +30539,32 @@ inline sl::Result HookedStreamlineEvaluate(
       ? output_framerate::CaptureNativeFramedSourceTag(*sr_context.viewport, sr_context.frame) : std::nullopt;
   PendingNativeOutput12 native_output;
   if (observe_native) streamline_output_context.output_ticket = &native_output;
+  ordinary_sl_guides::TagWrite ordinary_local_tags;
+  if ((sr_call || feature == sl::kFeatureDLSS_G) && ordinary_sl_guides::Wanted() && !sr::SourceScope::current) GuardHook([&] {
+    std::optional<uint32_t> viewport;
+    bool ambiguous = false;
+    ordinary_sl_guides::TagSelection tags;
+    VisitStreamlineLocalTags(inputs, num_inputs, [&](uint32_t view) {
+      ambiguous |= viewport && *viewport != view;
+      viewport = view;
+    }, [&](const sl::ResourceTag& tag) { tags.Observe(tag); });
+    if (viewport && !ambiguous) {
+      ordinary_local_tags = ordinary_sl_guides::SaveBeforeTag(*viewport, static_cast<uint32_t>(frame), tags,
+                                                              command_buffer, /*local_evaluate=*/true);
+    }
+  });
+  uint64_t ordinary_configuration = 0, ordinary_capture_before = 0;
+  std::shared_ptr<submission::RecordingStatus> ordinary_recording;
+  if (observe_scope && feature == sl::kFeatureDLSS && ordinary_sl_guides::Wanted()) GuardHook([&] {
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+    list.Attach(NativeStreamlineCommandList(command_buffer));
+    RuntimeLock lock(runtime_mutex);
+    ordinary_configuration = configuration_generation.load(std::memory_order_relaxed);
+    ordinary_capture_before = present_capture_serial;
+    if (list && list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT && InstallNativeCmdReset(list.Get())) {
+      ordinary_recording = submission::ObserveRecording(list.Get());
+    }
+  });
   // Its NGX turn (ngx_serial.hpp): sl.dlss evaluates NGX inside.
   const sl::Result result = [&] {
     auto& context = streamline_output_context;
@@ -30590,6 +30643,28 @@ inline sl::Result HookedStreamlineEvaluate(
       }
     });
   }
+  if (ordinary_local_tags.revision && ordinary_local_tags.key.frame == static_cast<uint32_t>(frame)) GuardHook([&] {
+    ordinary_sl_guides::FinishTag(std::move(ordinary_local_tags), result == sl::Result::eOk);
+  });
+  if (ordinary_configuration) GuardHook([&] {
+    std::array<bool, 2> native_fields{};
+    if (result == sl::Result::eOk && sr_context.source && !sr_context.source_ambiguous) {
+      RuntimeLock lock(runtime_mutex);
+      for (const auto& capture : present_guide_sets) {
+        if (capture.serial <= ordinary_capture_before || capture.d3d11 || capture.sr_source != *sr_context.source
+            || capture.sr_configuration != ordinary_configuration || !capture.sr_recording
+            || !capture.sr_recording->submitted.load()) continue;
+        if (capture.dx12_guide_read && capture.dx12_guide_read->HasCurrentFrontend()
+            && capture.dx12_guide_read->forwarded_with_receipt.load(std::memory_order_acquire)) {
+          const auto fields = capture.NrSnapshots();
+          native_fields[0] |= fields.motion;
+          native_fields[1] |= fields.depth;
+        }
+      }
+    }
+    ordinary_sl_guides::ObserveEvaluate(sr_context, ordinary_recording, native_fields,
+                                        ordinary_configuration, result == sl::Result::eOk);
+  });
   if (native_output.value.observation.returned_ns) {
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (sr_context.preflight_entry && sr_context.preflight_generation == native_ui_alpha_observation::Active() && !enabled.load()) {
@@ -30783,11 +30858,16 @@ inline sl::Result HookedStreamlineSetTag(
 #if defined(NR_NEXUS_DEV_CONTROL)
   const auto generation = native_ui_alpha_observation::Active();
 #endif
+  ordinary_sl_guides::TagWrite ordinary_tags;
+  GuardHook([&] {
+    ordinary_tags = ordinary_sl_guides::SaveBeforeTag(static_cast<uint32_t>(viewport), std::nullopt, tags, num_tags, command_buffer);
+  });
   const auto result = real_streamline_set_tag(viewport, tags, num_tags, command_buffer);
   if (result == sl::Result::eOk && !vulkan_device_seen.load()) {
     GuardHook([&] {
       fg::native_options::ObserveBackBufferTags(static_cast<uint32_t>(viewport), tags, num_tags,
           std::nullopt, AdaptiveStreamlineTagGeneration(tags, num_tags));
+      ordinary_sl_guides::FinishTag(std::move(ordinary_tags), true);
       native_fg_input::ObserveTags(static_cast<uint32_t>(viewport), std::nullopt, tags, num_tags, command_buffer);
       native_tag_source::ObserveSuccessfulRetag(std::nullopt, static_cast<uint32_t>(viewport), tags, num_tags, 0);
     });
@@ -30833,6 +30913,11 @@ inline sl::Result HookedStreamlineSetTagForFrame(
       nullptr, [](ID3D12GraphicsCommandList* list) { if (list != nullptr) list->Release(); });
   std::optional<native_tag_source::Scope> tag_source;
   native_tag_source::PremiseHooks premise_hooks;
+  ordinary_sl_guides::TagWrite ordinary_tags;
+  GuardHook([&] {
+    ordinary_tags = ordinary_sl_guides::SaveBeforeTag(static_cast<uint32_t>(viewport), static_cast<uint32_t>(frame),
+                                                     tags, num_tags, command_buffer);
+  });
 #if defined(NR_NEXUS_DEV_CONTROL)
   using UiAlphaCopy = native_ui_alpha_observation::TagCopy;
   UiAlphaCopy ui_alpha_copy;
@@ -30925,6 +31010,9 @@ inline sl::Result HookedStreamlineSetTagForFrame(
     GuardHook([&] {
       fg::native_options::ObserveBackBufferTags(static_cast<uint32_t>(viewport), tags, num_tags,
           static_cast<uint32_t>(frame), AdaptiveStreamlineTagGeneration(tags, num_tags));
+      if (ordinary_tags.key.frame == static_cast<uint32_t>(frame)) {
+        ordinary_sl_guides::FinishTag(std::move(ordinary_tags), true);
+      }
       native_fg_input::ObserveTags(static_cast<uint32_t>(viewport), static_cast<uint32_t>(frame), tags, num_tags,
                                    command_buffer);
       native_tag_source::ObserveSuccessfulRetag(static_cast<uint32_t>(frame), static_cast<uint32_t>(viewport),
@@ -35828,6 +35916,7 @@ inline void RecreateFeaturesLocked() {
   processed_outputs.clear();
   processed_render_outputs.clear();
   streamline_viewports.clear();
+  ordinary_sl_guides::Clear();
   streamline_sr_viewports.clear();
   streamline_sr_revision.fetch_add(1, std::memory_order_release);
   native_tag_source::Reset();
@@ -47954,6 +48043,7 @@ inline bool Shutdown(bool proof_gated) {
     processed_render_outputs.clear();
     synthetic_handles.clear();
     streamline_viewports.clear();
+    ordinary_sl_guides::Clear();
     streamline_sr_viewports.clear();
     streamline_sr_modes.clear();
     streamline_sr_revision.fetch_add(1, std::memory_order_release);
