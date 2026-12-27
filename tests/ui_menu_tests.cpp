@@ -1845,7 +1845,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
               "legacy presets flag the retired key as unsupported and still apply supported FG preferences");
         runtime::kSetIndependentFg.Commit(1.f);
         const auto full = adapter::Capture(presets::Scope::FULL, adapter::Json::object());
-        const auto page = adapter::DefaultsDocument(static_cast<int>(panel::Page::FRAME_GENERATION));
+        const auto page = adapter::DefaultsDocument(*ui::menu_navigation::ResetTarget(ui::menu_navigation::Page::FRAME_GENERATION));
         check(!full.settings.contains(retired) && !page.settings.contains(retired)
                   && !adapter::DefaultsDocument(2).settings.contains(retired),
               "exports and resets omit the retired preference");
@@ -1966,7 +1966,7 @@ void InitializeMenuConfiguration(bool adaptive_only, const auto& check) {
         }
         const presets::Document preset_off{.scope = presets::Scope::FULL, .settings = {{tensor.key, false}}};
         const presets::Document preset_other{.scope = presets::Scope::FULL, .settings = {{"NRIndependentVFGMultiplier", 7u}}};
-        const auto reset = runtime::preset_ui::DefaultsDocument(static_cast<int>(ui::independent_fg_panel::Page::FRAME_GENERATION));
+        const auto reset = runtime::preset_ui::DefaultsDocument(*ui::menu_navigation::ResetTarget(ui::menu_navigation::Page::FRAME_GENERATION));
         std::string reason;
         tensor.Commit(1.f);
         check(reset.settings.at(tensor.key) == true && !reset.settings.contains(route::XESS_TENSOR_VERSION)
@@ -3602,8 +3602,8 @@ int main() {
           "diagnostic deduplication discarded fault details");
     frame();
     frame();
-    for (int page = 0; page < static_cast<int>(ui::independent_fg_panel::kPageOrder.size()); ++page) {
-      const int page_id = static_cast<int>(ui::independent_fg_panel::PageAt(page));
+    for (int page = 0; page < static_cast<int>(ui::menu_navigation::kPageOrder.size()); ++page) {
+      const int page_id = static_cast<int>(ui::menu_navigation::PageAt(page));
       click(find(ui::text::kMenuPages[page]));
       check(runtime::ui_menu_page == page_id, "stable category navigation failed");
       const Item expand = find("expand_all");
@@ -3611,7 +3611,7 @@ int main() {
       check(std::abs(expand.rect.Min.y - collapse.rect.Min.y) <= 0.5f,
             "page tools share one row");
       Item last = collapse;
-      if (page_id != static_cast<int>(ui::independent_fg_panel::Page::DIAGNOSTICS)) {
+      if (page_id != static_cast<int>(ui::menu_navigation::Page::DIAGNOSTICS)) {
         last = find("reset_page");
         check(std::abs(last.rect.Min.y - collapse.rect.Min.y) <= 0.5f, "page reset shares the fold toolbar row");
         click(last);

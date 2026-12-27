@@ -41489,7 +41489,7 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
           || settings.vfg_inference_backend.save_failed || settings.vfg_flow_short_side.save_failed,
       fg_route_state.menu_save.load(std::memory_order_acquire));
   if (ui::ActionButton(ui::Tr("Motion estimation settings"), "open_motion_settings")) {
-    ui_menu_page = static_cast<int>(panel::Page::QUALITY);
+    ui_menu_page = static_cast<int>(ui::menu_navigation::Page::QUALITY);
     ui_open_motion_settings = true;
   }
   const auto draw_fg_diagnostics = [&]() {
@@ -44881,12 +44881,12 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
     ui_open_diagnostics = false;
   }
   ImGui::SetNextItemWidth(-1.f);
-  using PanelPage = ui::independent_fg_panel::Page;
-  const int page = ui::NavigationTabs("##nr_pages", ui::independent_fg_panel::kPageNames,
-      static_cast<int>(ui::independent_fg_panel::kPageOrder.size()),
-      ui::independent_fg_panel::PagePosition(static_cast<PanelPage>(ui_menu_page)));
+  using PanelPage = ui::menu_navigation::Page;
+  const int page = ui::NavigationTabs("##nr_pages", ui::menu_navigation::kPageNames,
+      static_cast<int>(ui::menu_navigation::kPageOrder.size()),
+      ui::menu_navigation::PagePosition(static_cast<PanelPage>(ui_menu_page)));
   if (page >= 0) {
-    ui_menu_page = static_cast<int>(ui::independent_fg_panel::PageAt(page));
+    ui_menu_page = static_cast<int>(ui::menu_navigation::PageAt(page));
   }
   if (ui_menu_page == 1) ui_selected_pass = std::clamp(ui_selected_pass, 0, static_cast<int>(stack_passes.load()) - 1);
   ui::fold_scope = ui_menu_page * 8 + (ui_menu_page == 0 ? static_cast<int>(hook_point.load()) : ui_menu_page == 1 ? ui_selected_pass
@@ -44900,7 +44900,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
     const float available = ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ScrollbarSize;
     const float text_width = ImGui::CalcTextSize(ui::Tr(ui::text::kExpandAll)).x
                              + ImGui::CalcTextSize(ui::Tr(ui::text::kCollapseAll)).x + padding * 2.f + gap;
-    const auto page_reset = ui::independent_fg_panel::ResetTarget(static_cast<PanelPage>(ui_menu_page));
+    const auto page_reset = ui::menu_navigation::ResetTarget(static_cast<PanelPage>(ui_menu_page));
     const bool can_reset_page = page_reset.has_value();
     const float reset_width = (can_reset_page ? ImGui::CalcTextSize(ui::Tr("Restore page defaults")).x + padding + gap : 0.f);
     const bool compact = text_width + reset_width > available;

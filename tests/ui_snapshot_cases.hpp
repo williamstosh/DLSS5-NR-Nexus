@@ -55,22 +55,22 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                            .width = (language == 14 ? 500.f : 760.f), .font = 22.f, .passes = 1});
       scenarios.push_back({.id = "sdr-hdr-hans-advanced" + suffix, .page = 3, .action = "r7-sdr-hdr", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 22.f, .passes = 1});
-      scenarios.push_back({.id = "frame-generation" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
+      scenarios.push_back({.id = "frame-generation" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::FRAME_GENERATION),
                            .action = "frame-generation-restart", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
-      scenarios.push_back({.id = "frame-generation-vfg" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
+      scenarios.push_back({.id = "frame-generation-vfg" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::FRAME_GENERATION),
                            .action = "frame-generation-vfg", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
-      scenarios.push_back({.id = "frame-generation-dlss-mfg" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
+      scenarios.push_back({.id = "frame-generation-dlss-mfg" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::FRAME_GENERATION),
                            .action = "frame-generation-dlss-mfg", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
-      scenarios.push_back({.id = "frame-generation-dlss-mfg-vfg" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
+      scenarios.push_back({.id = "frame-generation-dlss-mfg-vfg" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::FRAME_GENERATION),
                            .action = "frame-generation-dlss-mfg-vfg", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
-      scenarios.push_back({.id = "frame-generation-frayxel" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
+      scenarios.push_back({.id = "frame-generation-frayxel" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::FRAME_GENERATION),
                            .action = "frame-generation-frayxel", .language = language,
                            .width = (language == 14 ? 620.f : 760.f), .font = 24.f});
-      scenarios.push_back({.id = "frame-generation-f11" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
+      scenarios.push_back({.id = "frame-generation-f11" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::FRAME_GENERATION),
                            .action = "frame-generation-f11", .language = language});
       scenarios.push_back({.id = "motion-estimator" + suffix, .action = "motion-estimator", .language = language,
                            .width = (language == 14 ? 665.f : 760.f), .font = 24.f});
@@ -382,7 +382,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const std::string suffix = (language == 14 ? "-zh" : "");
       scenarios.push_back({.id = "doc-dlss-sr" + suffix, .action = "r7-dlss-sr",
                            .language = language, .doc_role = "dlss-sr", .passes = 1});
-      scenarios.push_back({.id = "doc-fg-route" + suffix, .page = static_cast<int>(fg_panel::Page::FRAME_GENERATION),
+      scenarios.push_back({.id = "doc-fg-route" + suffix, .page = static_cast<int>(ui::menu_navigation::Page::FRAME_GENERATION),
                            .action = "frame-generation-dlss-mfg-vfg", .language = language, .width = 760.f,
                            .font = 22.f, .doc_role = "fg-route"});
       scenarios.push_back({.id = "doc-video-sr" + suffix, .action = "r7-video-sr",
@@ -670,7 +670,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     runtime::ui_theme_choice = scenario.theme;
     runtime::ui_language_choice = scenario.language;
     runtime::RefreshUiLanguage();
-    runtime::ui_menu_page = (fg_panel_snapshot ? static_cast<int>(fg_panel::Page::QUALITY) : scenario.page);
+    runtime::ui_menu_page = (fg_panel_snapshot ? static_cast<int>(ui::menu_navigation::Page::QUALITY) : scenario.page);
     struct UnboundDxgiChain final : IDXGISwapChain {
       unsigned live_rate_reads = 0;
       std::optional<renodx::addons::dlss5::temporal_backend::dlss_mfg::LiveRateStatus> rate;
@@ -2061,11 +2061,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                .peak_source = hdr::PeakSource::DISPLAY, .internal_encoding = (show_truehdr ? 1u : 2u)});
       if (scenario.doc_role.empty()) {
         const auto quality_status = hdr::Snapshot();
-        const auto visit = [&](fg_panel::Page page) {
+        const auto visit = [&](ui::menu_navigation::Page page) {
           if (std::ranges::any_of(items, [](const auto& entry) { return entry.second.label == "##nr_pages"; })) {
             click(find("##nr_pages"));
           }
-          click(find(ui::Tr(fg_panel::kPageNames[fg_panel::PagePosition(page)])));
+          click(find(ui::Tr(ui::menu_navigation::kPageNames[ui::menu_navigation::PagePosition(page)])));
           fit_settings_page();
           check(runtime::ui_menu_page == static_cast<int>(page), "HDR diagnostics use the real page tab");
         };
@@ -2079,7 +2079,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         sample.output = 1;
         sample.output_format = DXGI_FORMAT_R10G10B10A2_UNORM;
         publish(sample);
-        visit(fg_panel::Page::DIAGNOSTICS);
+        visit(ui::menu_navigation::Page::DIAGNOSTICS);
         const auto input = std::string(ui::Tr("Input")) + ": SDR · RGBA8 UNORM";
         const auto working = std::string(ui::Tr("Working image")) + ": scRGB · RGBA16F";
         const auto pq = std::string(ui::Tr("Output")) + ": HDR10 (PQ) · RGB10A2 UNORM";
@@ -2097,10 +2097,10 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(!shows_temporal_text(pq) && shows_temporal_text(std::string(ui::Tr("Output")) + ": " + ui::Tr("Unconfirmed")),
               "a requested target is not shown as a delivered color signal");
         publish(quality_status);
-        visit(fg_panel::Page::QUALITY);
+        visit(ui::menu_navigation::Page::QUALITY);
         check(!items.contains(setting_value_id(settings, runtime::kSetHdrBackend))
                   && !hans_visible(), "NR Quality no longer repeats HDR conversion settings");
-        visit(fg_panel::Page::ADVANCED);
+        visit(ui::menu_navigation::Page::GENERAL);
       }
       // The mode selector shares the player-owned peak setting, but uses an
       // independent ImGui scope so the manual slider can appear underneath.
@@ -2123,9 +2123,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         if (std::ranges::any_of(items, [](const auto& entry) { return entry.second.label == "##nr_pages"; })) {
           click(find("##nr_pages"));
         }
-        click(find(ui::Tr(fg_panel::kPageNames[fg_panel::PagePosition(fg_panel::Page::ADVANCED)])));
+        click(find(ui::Tr(ui::menu_navigation::kPageNames[ui::menu_navigation::PagePosition(ui::menu_navigation::Page::GENERAL)])));
         fit_settings_page();
-        check(runtime::ui_menu_page == static_cast<int>(fg_panel::Page::ADVANCED), "HAnS uses the actual General page");
+        check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::GENERAL), "HAnS uses the actual General page");
         const auto strength_id = [&] { return setting_value_id(settings, runtime::kSetHdrHansStrength); };
         const auto one_label = [&] {
           return std::ranges::count_if(rendered_text, [&](const auto& item) {
@@ -2226,20 +2226,20 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       for (const auto& [message, expected] : warnings) {
         check(!shows_temporal_text(ui::Tr(message)), "the FG controls do not repeat volatile Streamline warnings");
       }
-      const auto visit = [&](fg_panel::Page page) {
+      const auto visit = [&](ui::menu_navigation::Page page) {
         if (std::ranges::any_of(items, [](const auto& entry) { return entry.second.label == "##nr_pages"; })) {
           click(find("##nr_pages"));
         }
-        click(find(ui::Tr(fg_panel::kPageNames[fg_panel::PagePosition(page)])));
+        click(find(ui::Tr(ui::menu_navigation::kPageNames[ui::menu_navigation::PagePosition(page)])));
         frame();
         check(runtime::ui_menu_page == static_cast<int>(page), "the real top-level tab selects the requested page");
       };
-      visit(fg_panel::Page::DIAGNOSTICS);
+      visit(ui::menu_navigation::Page::DIAGNOSTICS);
       for (const auto& [message, expected] : warnings) {
         if (shows_temporal_text(ui::Tr(message)) != expected) std::fprintf(stderr, "top Diagnostics expected=%d: %s\n", expected, message);
         check(shows_temporal_text(ui::Tr(message)) == expected, "top-level Diagnostics follows this window's actual Streamline warning");
       }
-      visit(fg_panel::Page::FRAME_GENERATION);
+      visit(ui::menu_navigation::Page::FRAME_GENERATION);
       wait_for_driver();
     };
     if (fg_vfg_snapshot || fg_dlss_mfg_snapshot) {
@@ -2417,7 +2417,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto* vfg_guidance = ui::Tr(
           "For NVIDIA VFG, turn off in-game VSync and use the FG output FPS limit below "
           "instead of limiting FPS in the graphics driver or RTSS.");
-      const auto select_page = [&](fg_panel::Page page) {
+      const auto select_page = [&](ui::menu_navigation::Page page) {
         const bool dropdown = std::ranges::any_of(items, [](const auto& item) { return item.second.label == "##nr_pages"; });
         if (dropdown) click(find("##nr_pages"));
         std::optional<float> previous_position;
@@ -2428,7 +2428,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 "production navigation shows all five pages in order");
           previous_position = position;
         }
-        click(find(ui::Tr(fg_panel::kPageNames[fg_panel::PagePosition(page)])));
+        click(find(ui::Tr(ui::menu_navigation::kPageNames[ui::menu_navigation::PagePosition(page)])));
         settle();
         check(runtime::ui_menu_page == static_cast<int>(page), "FG snapshot navigation uses stable production page IDs");
       };
@@ -2465,7 +2465,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "clicking the FG switch saves NRIndependentFG without changing NR or the selected engine");
       };
 
-      select_page(fg_panel::Page::FRAME_GENERATION);
+      select_page(ui::menu_navigation::Page::FRAME_GENERATION);
       check(shows(ui::Tr("Driver V-Sync")) && shows(ui::Tr("Driver FPS limit")) && shows(ui::Tr("Driver G-SYNC"))
                 && !shows(ui::Tr("NVIDIA Streamline requests V-Sync by default. When V-Sync and G-SYNC are active, Reflex automatically caps FPS just below the refresh rate (about 116 FPS at 120 Hz). This is normal; no manual frame cap is needed.")),
             "the initial AMD FSR page has all three driver controls without the DLSS recommendation");
@@ -2851,14 +2851,14 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "selecting XeSS-FG shows its driver cap tip and the visible restart warning");
       click(find("open_motion_settings"));
       settle();
-      check(runtime::ui_menu_page == static_cast<int>(fg_panel::Page::QUALITY),
+      check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::QUALITY),
             "Frame generation links back to the common motion settings");
       check(!shows("Depth estimator") && !shows("深度估算器") && !shows("DA2 input resolution") && !shows("DA2 推理分辨率"),
             "the quality page also omits the retired controls");
       check(shows(ui::Tr("Motion vectors"))
                 && shows(std::string(ui::Tr("Frame generation")) + ": " + ui::Tr("Unconfirmed")),
             "the motion settings show their consumer separately without counting the selected estimator as use");
-      select_page(fg_panel::Page::FRAME_GENERATION);
+      select_page(ui::menu_navigation::Page::FRAME_GENERATION);
       check(shows(engine_line("XeSS-FG")) && shows(restart_line),
             "navigation retains the real saved value and its restart warning without changing the owner");
       choose_engine(fg_panel::Engine::AMD_FSR);
@@ -4393,7 +4393,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         runtime::present_streams.at(stream_key).temporal_fg_motion = {};
       }
 
-      runtime::ui_menu_page = static_cast<int>(fg_panel::Page::DIAGNOSTICS);
+      runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::DIAGNOSTICS);
       fit_settings_page();
       check(shows_visible_row(size_reason), "Diagnostics lists the AMD analysis grid fallback reason");
       check(shows_visible_row(std::string(ui::Tr("Guide samples reserved / requested")) + ": 128 / 190"),
@@ -4644,7 +4644,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       }
       if (scenario.action == "r7-common") interaction = "production default folds; always-open common quality controls";
       if (hans_advanced) {
-        check(runtime::ui_menu_page == static_cast<int>(fg_panel::Page::ADVANCED),
+        check(runtime::ui_menu_page == static_cast<int>(ui::menu_navigation::Page::GENERAL),
               "HAnS snapshot remains on the Advanced page");
       } else if (scenario.page == 0) {
         for (const char* group : {"Core quality", "Processing & compatibility", "Appearance & result"}) {
@@ -4963,11 +4963,11 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                                ImGuiMod_Shift, ImGuiMod_Alt}) io.AddKeyEvent(key, down);
         frame();
       };
-      const auto visit_page = [&](fg_panel::Page page) {
+      const auto visit_page = [&](ui::menu_navigation::Page page) {
         if (std::ranges::any_of(items, [](const auto& entry) { return entry.second.label == "##nr_pages"; })) {
           click(find("##nr_pages"));
         }
-        click(find(ui::Tr(fg_panel::kPageNames[fg_panel::PagePosition(page)])));
+        click(find(ui::Tr(ui::menu_navigation::kPageNames[ui::menu_navigation::PagePosition(page)])));
         settle();
         check(runtime::ui_menu_page == static_cast<int>(page), "shortcut hints use the selected production page");
       };
@@ -4985,7 +4985,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         hover_hint(find("NRCustomCycleKey"), "Shortcut: %s. Cycle through saved custom profiles, skipping empty slots.", custom_key);
         hover_hint(Item(items.at(setting_value_id(menu_settings_window(), runtime::kSetMonitorKeepVisible))), "Shortcut: %s. Show or hide the monitor. Open the menu to move or resize it.", monitor_key);
 
-        visit_page(fg_panel::Page::QUALITY);
+        visit_page(ui::menu_navigation::Page::QUALITY);
         const Item toggle = find("##nr_enable");
         check(std::ranges::any_of(rendered_text, [&](const auto& item) {
           return item.window == toggle.window && item.text == nr_key && item.rect.Min.x >= toggle.rect.Max.x
@@ -5039,7 +5039,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         settle();
         set_monitor_open(false);
         resize(scenario.width);
-        visit_page(fg_panel::Page::ADVANCED);
+        visit_page(ui::menu_navigation::Page::GENERAL);
       };
       constexpr std::array<unsigned, 7> factory_keys{VK_F6, VK_F3, 0, 0, VK_F10, VK_F8, VK_F7};
       const auto check_factory_keys = [&](bool restored) {
@@ -5790,7 +5790,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && regions["doc"][2].get<float>() <= panel_width && regions["doc"][3].get<float>() <= panel_height,
             "documentation semantic crop extends outside the capture");
     }
-    Json entry{{"id", scenario.id}, {"file", scenario.id + ".json"}, {"page", hans_advanced ? static_cast<int>(fg_panel::Page::ADVANCED) : scenario.page},
+    Json entry{{"id", scenario.id}, {"file", scenario.id + ".json"}, {"page", hans_advanced ? static_cast<int>(ui::menu_navigation::Page::GENERAL) : scenario.page},
                {"page_slug", hans_advanced ? "advanced" : pages[scenario.page]},
                {"category", (long_page ? "pages" : "interactions")}, {"state", scenario.action},
                {"theme", ui::CurrentTheme().slug}, {"language", scenario.language},
@@ -6014,13 +6014,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       runtime::monitor_requested = false;
       calls.intervals = 0;
       publish_groups(0);
-      for (const auto page : {fg_panel::Page::QUALITY, fg_panel::Page::MULTIPASS}) {
+      for (const auto page : {ui::menu_navigation::Page::QUALITY, ui::menu_navigation::Page::MULTIPASS}) {
         runtime::ui_menu_page = static_cast<int>(page);
         settle();
         check(calls.intervals == 0, "Home Quality and Multi-Pass do not renew display intervals with F11 hidden");
         check_accepted(10.);
       }
-      runtime::ui_menu_page = static_cast<int>(fg_panel::Page::FRAME_GENERATION);
+      runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::FRAME_GENERATION);
       settle();
       check(std::exchange(calls.intervals, 0u) > 0 && calls.mismatches == 0,
             "Home Frame generation renews display intervals for the exact attached frontend, window and generation");

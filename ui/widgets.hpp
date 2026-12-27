@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include "menu_navigation.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cstdarg>
@@ -798,7 +800,7 @@ struct FoldScope {
   bool target = false;
   std::unordered_map<ImGuiID, FoldState> nodes;
 };
-inline std::array<FoldScope, independent_fg_panel::kPageOrder.size() * 8> fold_scopes;
+inline std::array<FoldScope, menu_navigation::kPageOrder.size() * 8> fold_scopes;
 inline int fold_scope = -1;
 inline void PrepareFold(const char* id, bool changed = false) {
   if (expand_all_sections) {
