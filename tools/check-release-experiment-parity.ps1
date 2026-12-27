@@ -39,6 +39,7 @@ function Get-ReleaseParityBuildContext([string]$SourceRoot, [string]$HostRoot) {
     }
     $patterns = @('*.hpp','*.h','*.cpp','shaders/*.hlsl','shaders/*.hlsli','shaders/*.slang','shaders/*.cu',
         'tools/*.ps1','tools/release-experiment-parity.json','tests/run-ui-layout-tests.ps1','tests/cross_api/parity.ps1',
+        'tests/run-scene-feed-*.ps1','third_party/mfg-unlocker/upstream.lock.json','third_party/mfg-unlocker/source/native/scene_feed/shaders/*',
         'tests/cross_api/pipeline*.ps1','tests/cross_api/legacy-pipeline.ps1','tests/cross_api/stage.ps1','tests/cross_api/official_dx*.ps1',
         'tests/cross_api/embedded_dx9.ps1','tests/cross_api/wgl_host.ps1','tests/cross_api/vulkan_wsi.ps1','bridge/*.def','bridge/*.rc',
         'tests/cross_api/depth_events.ps1','tests/cross_api/depth_observer.ps1','tests/cross_api/depth_observer_dx10.ps1',
@@ -105,6 +106,17 @@ function Assert-ReleaseParityBuildPair([string]$Suite, [string]$OffDirectory, [s
         $closure = (Get-Content -LiteralPath $dependenciesPath -Raw | ConvertFrom-Json).Data
         foreach ($file in @($closure.Source) + @($closure.Includes)) {
             if (-not $currentInputs.ContainsKey($file)) { throw "Compiler input has no hash: $file" }
+        }
+        if ($Suite -cin 'scene-audit-dx11','scene-taa-dx11','sr-fsr2-dx11','sr-fsr2-dx12','sr-fsr2-vk','sr-fsr3-dx11') {
+            # Only the test's private header root may vary. Compare all three actual compiler inputs by name.
+            $rootArgument = '/I' + [IO.Path]::GetFullPath($directory)
+            if (@($arguments | Where-Object { $_ -ceq $rootArgument }).Count -ne 1) { throw "Missing $mode audit include directory." }
+            $arguments = @($arguments | ForEach-Object { if ($_ -ceq $rootArgument) { '/I<audit-output>' } else { $_ } })
+            foreach ($shader in 'scene_audit_decode','scene_audit_luma','scene_audit_motion') {
+                $header = Join-Path $directory "embed/$shader.h"
+                if ($closure.Includes -inotcontains $header) { throw "Missing $mode audit shader input: $shader" }
+                $currentInputs.Add("embed/$shader.h", $currentInputs[$header])
+            }
         }
         if ($Suite -ceq 'update-lifecycle') {
             $harness = $identity.harness
@@ -400,6 +412,10 @@ function Get-ReleaseParityCatalogHash([string[]]$Keys) {
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($Keys -join "`n"))))
 }
 
+function Get-SceneFeedParitySuites {
+    'scene-engine','scene-camera-dx11','scene-graph-dx11','scene-audit-dx11','scene-feed-dx11','scene-ue4-dx11','scene-taa-dx11','scene-receipts-dx11'
+}
+
 function Get-CrossApiParitySuites {
     'cross-api-bridge','cross-api-color','cross-api-sr','cross-api-depth','cross-api-source-tuning','cross-api-fullscreen','cross-api-borderless',
         'cross-api-vk-fullscreen','cross-api-wgl-fullscreen'
@@ -557,8 +573,9 @@ function Test-CrossApiComponentPairs([string]$OutputDirectory, $Registration) {
 function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPending) {
     $manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'release-experiment-parity.json') -Raw | ConvertFrom-Json -AsHashtable
     $crossApiSuites = @(Get-CrossApiParitySuites)
+    $sceneSuites = @(Get-SceneFeedParitySuites)
     $requiredRows = @('cross-api-bridge','cross-api-color','carrier-present-sr','cross-api-fullscreen','cross-api-source-tuning',
-        'scene-feed','scene-taa-dx11','pipeline-preset',
+        'scene-feed','scene-engine','scene-discovery-dx11','scene-taa-dx11','pipeline-preset',
         'bridge-adaptive','native-prefg-present-x2','dx12-upscaled-adaptive-x2',
         'adaptive-resource-strategies','native-application-frame-count','nr-edit-accumulation','temporal-dlss-mfg')
     $rows = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -589,7 +606,7 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
         }
         $caseNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         foreach ($case in $row.cases) {
-            if ($case.suite -cnotin $crossApiSuites -and $case.suite -cnotin @('scene-feed-dx11','scene-ue4-dx11','scene-taa-dx11','scene-receipts-dx11','fg-native','bridge-motion','adaptive-resolution','update','update-lifecycle','ui','look-motion-ring','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk') -or
+            if ($case.suite -cnotin $crossApiSuites -and $case.suite -cnotin $sceneSuites -and $case.suite -cnotin @('fg-native','bridge-motion','adaptive-resolution','update','update-lifecycle','ui','look-motion-ring','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk') -or
                 -not $caseNames.Add("$($case.suite)/$($case.name)") -or $case.log -cnotmatch '^[a-z0-9-]+$' -or
                 -not $case.receipt.StartsWith('^') -or @($case.scenarios).Count -eq 0 -or
                 @($case.scenarios | Sort-Object -Unique).Count -ne $case.scenarios.Count -or
@@ -607,8 +624,8 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
         if (-not $rows.Contains($row)) { throw "Missing release parity registration: $row" }
     }
     $caseSuites = @($manifest.rows | ForEach-Object { $_.cases | ForEach-Object suite })
-    foreach ($suite in $crossApiSuites) {
-        if ($suite -cnotin $caseSuites) { throw "Missing cross-API parity case: $suite" }
+    foreach ($suite in $crossApiSuites + $sceneSuites) {
+        if ($suite -cnotin $caseSuites) { throw "Missing release parity case: $suite" }
     }
     foreach ($category in 'diagnosticCommands','testCommands','sharedOperationAdapters') {
         foreach ($command in $manifest[$category].Keys) {

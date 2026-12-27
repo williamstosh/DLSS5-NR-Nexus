@@ -29,10 +29,10 @@ $OutputDirectory = Initialize-TestOutput $OutputDirectory
 $previousCl = $env:CL
 $outcome = 'Failed'
 $policySuites = @('edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution')
-$sceneSuites = @('scene-feed-dx11','scene-ue4-dx11','scene-taa-dx11','scene-receipts-dx11')
+$sceneSuites = @(Get-SceneFeedParitySuites)
 $srSuites = @('sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')
 $crossApiSuites = @(Get-CrossApiParitySuites)
-$suites = $crossApiSuites + $sceneSuites + @('native','sdr-policy','hdr-policy','scope','config','constants','stage-plan') +
+$suites = $crossApiSuites + $sceneSuites + @('scene-upstream','native','sdr-policy','hdr-policy','scope','config','constants','stage-plan') +
     $policySuites + $srSuites + @('driver-limiter-policy','copy-slots','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','host-gui-dx12','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','lifecycle','fg-native','look-motion-ring','update','update-lifecycle')
 $explicitOffSuites = $crossApiSuites + $sceneSuites + $srSuites + @('fg-native','look-motion-ring','adaptive-resolution','update','update-lifecycle','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan')
 $independentCases = [ordered]@{

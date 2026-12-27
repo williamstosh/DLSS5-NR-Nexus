@@ -1,6 +1,113 @@
 {
   "rows": [
     {
+      "id": "scene-engine",
+      "state": "ready",
+      "intent": [],
+      "commands": [],
+      "producer": "The engine adapter classifies executable, window and module evidence with the pinned fingerprint table.",
+      "consumer": "The UE4 compatibility check considers the identified family, confidence, competing matches and completeness of module observations.",
+      "success": "A known incompatible family with complete and unambiguous evidence can veto UE4 interpretation.",
+      "refusal": "A likely, competing or incomplete identification cannot veto a candidate. Engine identity alone cannot certify scene resources.",
+      "fallback": "Retain the normal pass and resource checks when engine evidence is missing.",
+      "sources": [
+        ["temporal/scene_engine.hpp", "const auto verdict = fingerprint::Identify(observation);"],
+        ["temporal/scene_engine.hpp", "result.family = motion::FamilyOf(verdict.engine, verdict.flavour, verdict.pipeline);"],
+        ["temporal/scene_engine.hpp", "return modules_complete && !ambiguous && confidence == Confidence::eKnown && id != Id::UNKNOWN"],
+        ["temporal/scene_engine.hpp", "result_ = internal::Inspect(window);"],
+        ["temporal_window.hpp", "stream.scene_engine.Get(output.device, static_cast<HWND>(swapchain->get_hwnd()))"],
+        ["temporal_window.hpp", "sr::scene_dx11::OnPresent(context, stream.application_sequence, output.generation, fields, temporal_pass,"],
+        ["temporal_window.hpp", "OtherFgOwnsTemporalOutput, engine, demand.WantsGameMotion());"],
+        ["sr/scene_dx11.hpp", "engine_layout = pass.compute && !engine.ContradictsUe4() && ue4::Matches(pass);"]
+      ],
+      "cases": [
+        {
+          "suite": "scene-engine", "name": "test", "log": "test",
+          "receipt": "^PASS scene-engine dev={dev}$",
+          "scenarios": ["identify"],
+          "expect": {"identify": "^ue4=4\\.27 ue5=5\\.4 unity=likely competing=1 veto=1$"}
+        }
+      ]
+    },
+    {
+      "id": "scene-discovery-dx11",
+      "state": "ready",
+      "intent": [],
+      "commands": [],
+      "producer": "DX11 draw, dispatch, target, copy and clear events provide resource identities and the graph of the application frame.",
+      "consumer": "Graph selection evaluates compute and pixel effects against the displayed frame. The motion audit compares candidate readings using luminance history before decoding UV displacement and coverage.",
+      "success": "Generic motion requires a verified jitter convention, continuous camera history and a current frame receipt covering every pixel. Independently validated depth can be used before motion is proven.",
+      "refusal": "Incomplete coverage, late receipts, missing views, discontinuities and predicated draws cannot confirm a new motion field.",
+      "fallback": "Leave unknown fields unavailable. Preserve sparse coverage and restore the application's context.",
+      "sources": [
+        ["temporal/scene_feed_dx11.hpp", "NR_NEXUS_GRAPH_EVENTS(NR_NEXUS_GRAPH_REGISTER)"],
+        ["temporal/scene_feed_dx11.hpp", "NR_NEXUS_GRAPH_EVENTS(NR_NEXUS_GRAPH_UNREGISTER)"],
+        ["temporal/scene_feed_dx11.hpp", "discovery::Record(context, &pass, reader);"],
+        ["temporal/scene_feed_dx11.hpp", "if (pass.graph.accepted && window.observer) match = true;"],
+        ["temporal/scene_graph_dx11.hpp", "policy::JudgeComputeEffect("],
+        ["temporal/scene_graph_dx11.hpp", "policy::JudgePixelEffect("],
+        ["temporal/scene_graph_dx11.hpp", "scene.Accepts(step, depth->id, motion->id)"],
+        ["temporal/scene_graph_dx11.hpp", "scene.Finish(displayed, pool.data(), candidates, frame.sequence);"],
+        ["temporal/scene_audit_dx11.hpp", "const bool proven = audit_.FlipKnown();"],
+        ["temporal/scene_audit_dx11.hpp", "const bool use_depth = depth_bound && (proven || independent_depth) && reversed.has_value();"],
+        ["temporal/scene_audit_dx11.hpp", "output->depth = depth_.texture;"],
+        ["temporal/scene_audit_dx11.hpp", "camera = resolve_camera(output->phase_orientation_known, output->phase_flipped);"],
+        ["temporal/scene_audit_dx11.hpp", "const bool have_phase = want_motion && proven && output->phase_orientation_known"],
+        ["temporal/scene_audit_dx11.hpp", "output->raw_includes_jitter = convention_.IncludesJitter().value_or(false);"],
+        ["temporal/scene_audit_dx11.hpp", "bool publish = output->convention_known && receipts_.Prepare(device.Get(), context, pass.frame);"],
+        ["shaders/scene_audit_decode.cs_5_0.hlsl", "float2 delta = raw - (AUDIT_REMOVE_PHASE ? AUDIT_JITTER_UV : 0);"],
+        ["shaders/scene_audit_decode.cs_5_0.hlsl", "sums.InterlockedAdd(0u, nativeCount, was);"],
+        ["temporal/scene_audit_dx11.hpp", "receipts_.Submit(context);"],
+        ["temporal/scene_audit_dx11.hpp", "return receipts_.Poll(context, sequence, epoch, motion_.texture.Get(), coverage_.texture.Get(),"],
+        ["temporal/scene_motion_evidence_dx11.hpp", "context->GetData(slot.ready.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK"],
+        ["temporal/scene_motion_evidence_dx11.hpp", "context->Map(slot.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped) != S_OK"],
+        ["temporal/scene_motion_evidence_dx11.hpp", "if (ticket != ticket_ || native > total) return std::nullopt;"],
+        ["temporal/scene_motion_evidence_dx11.hpp", "if (!result.unknown_pixels) {"],
+        ["temporal/scene_audit_dx11.hpp", "output->coverage = coverage_.texture;"],
+        ["temporal/scene_camera_dx11.hpp", "result.continuous = route == route_ && sequence_ + 1 == frame.sequence && qpc_ < pass.qpc && output_ == history.id;"],
+        ["temporal/scene_camera_dx11.hpp", "if (!policy::CameraTurn(previous, current, turn)) return;"],
+        ["sr/scene_dx11.hpp", "feed::SceneCameraEvidence camera;"],
+        ["sr/scene_dx11.hpp", "camera = stream->camera.Observe(pass, resources);"],
+        ["sr/scene_dx11.hpp", "const bool proven = audit.Observe(context, pass, resources, &candidate, pass.graph.reversed, true, observe, needs_motion);"],
+        ["sr/scene_dx11.hpp", "if (candidate.depth_orientation_known) fields.depth = std::move(candidate.depth);"],
+        ["sr/scene_dx11.hpp", "if (camera.phase_known && orientation) {"],
+        ["sr/scene_dx11.hpp", "stream->motion_pending = needs_motion && proven && candidate.convention_known && candidate.receipt_queued;"],
+        ["temporal_window.hpp", "auto fields = sr::scene_dx11::Read(context, stream.application_sequence, output.generation, &committed, &continuous);"],
+        ["sr/scene_dx11.hpp", "auto receipt = stream->audit->Poll(context, sequence, epoch);"],
+        ["sr/scene_dx11.hpp", "if (receipt && receipt->frame.epoch == epoch && receipt->frame.sequence == sequence"],
+        ["sr/scene_dx11.hpp", "if (stream->continuous && fields.jitter_known && fields.previous_jitter_known"],
+        ["sr/scene_dx11.hpp", "receipt->motion && receipt->coverage && pixels && receipt->unknown_pixels == 0"],
+        ["sr/scene_dx11.hpp", "receipt->discovered_motion == (pixels == receipt->native_pixels)"],
+        ["sr/scene_dx11.hpp", "fields.motion = std::move(receipt->motion);"]
+      ],
+      "cases": [
+        {
+          "suite": "scene-camera-dx11", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^PASS scene-camera-dx11 dev={dev}$",
+          "scenarios": ["camera"],
+          "expect": {"camera": "^PASS DX11 temporal pass camera, jitter phase, history and conflicting views \\(CPU\\)$"}
+        },
+        {
+          "suite": "scene-graph-dx11", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^PASS scene-graph-dx11 dev={dev}$",
+          "scenarios": ["graph"],
+          "expect": {"graph": "^PASS DX11 scene graph compute and pixel selection$"}
+        },
+        {
+          "suite": "scene-audit-dx11", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^PASS scene-audit-dx11 dev={dev} .+$",
+          "scenarios": ["motion"],
+          "expect": {"motion": "^PASS scene-audit-dx11 dev={dev} (?<trace>warp=1 proven=1 sparse=1 uv=1 depth=1 gap=1 state=1)$"}
+        },
+        {
+          "suite": "scene-taa-dx11", "name": "test", "log": "test", "existingTrace": true,
+          "receipt": "^PASS scene-taa-dx11 dev={dev}$",
+          "scenarios": ["motion-delivery"],
+          "expect": {"motion-delivery": "^PASS DX11 graph, motion convention, full coverage, sparse rejection and recovery$"}
+        }
+      ]
+    },
+    {
       "id": "scene-feed",
       "state": "ready",
       "intent": ["NRSceneMotionPolicy", "NRTemporalGuideEstimation"],
