@@ -7,7 +7,7 @@ param(
     [Parameter(Mandatory)][string]$OfflineAssets,
     [string]$CacheRoot,
     [Parameter(Mandatory)][ValidateSet('Install','Uninstall','Launch','Configure','Preview','FailFeedback')][string]$Action,
-    [switch]$TestPrivateVulkan, [switch]$ProtectedGame, [string]$SettingsPath, [string]$PresetId, [string]$ProfileRoot,
+    [switch]$TestPrivateVulkan, [switch]$ProtectedGame, [string]$SettingsPath, [string]$ExpectSettingsPath, [string]$PresetId, [string]$ProfileRoot,
     [ValidateSet('Auto','D3D9','D3D10','D3D11','D3D12','OpenGL','Vulkan')][string]$Api='Auto'
 )
 $ErrorActionPreference='Stop'
@@ -120,6 +120,21 @@ try{
    $until=[DateTime]::UtcNow.AddSeconds(15);do{$d=ConfigDialog;if(!$d){Start-Sleep -Milliseconds 250}}while(!$d-and[DateTime]::UtcNow-lt$until)
    if(!$d){throw 'Configuration dialog did not load'}
    Dump $d 'config-before.json';Snap $d 'config-before.png'
+   if($ExpectSettingsPath){
+     $expectPath=[IO.Path]::GetFullPath($ExpectSettingsPath);if(!$expectPath.StartsWith($task+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Expected config fixture must stay in D sandbox.'}
+     $expectedSettings=Get-Content -LiteralPath $expectPath -Raw|ConvertFrom-Json;$record.observed=@()
+     foreach($expectedSetting in $expectedSettings){
+       $control=Find $d $expectedSetting.key;if(!$control){[void](ExpandGroup $d $expectedSetting.group);$control=Find $d $expectedSetting.key}
+       if(!$control){throw "Missing observed field $($expectedSetting.key)"}
+       $type=$control.Current.ControlType.ProgrammaticName
+       $actual=if($type-eq'ControlType.CheckBox'){if($control.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState.ToString()-eq'On'){'1'}else{'0'}}
+       elseif($type-eq'ControlType.ComboBox'){($control.GetCurrentPattern([Windows.Automation.SelectionPattern]::Pattern).Current.GetSelection()|Select-Object -First 1).Current.Name}
+       else{$control.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value}
+       $wanted=if($expectedSetting.choice){[string]$expectedSetting.choice}else{[string]$expectedSetting.value}
+       if($actual-ne$wanted -and $actual-notmatch(', '+[regex]::Escape($wanted)+'\]$')){throw "Runtime roundtrip mismatch $($expectedSetting.key): expected $wanted, actual $actual"}
+       $record.observed+=@{key=$expectedSetting.key;expected=$wanted;actual=$actual}
+     }
+   }
    if($PresetId){Invoke (Find $d ('Preset_'+$PresetId))}
    $record.edits=@()
    foreach($edit in $edits){
