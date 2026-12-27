@@ -23,7 +23,12 @@
 #include "standalone_camera_geometry.hpp"
 
 #include <d3d12.h>
+#include <dxgi.h>
 #include <unknwn.h>
+
+namespace renodx::addons::dlss5::scene_feed::dx12 {
+struct DepthRequest;
+}
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_camera_source {
 
@@ -68,6 +73,17 @@ struct FrameView {
   // to be absent). A principal-point offset alone cannot identify jitter.
   std::optional<std::array<float, 2>> jitter_ndc;
   bool operator==(const FrameView&) const = default;
+};
+
+struct DepthSource {
+  DeviceQueue source;
+  FrameId frame;
+  uint64_t token = 0, producer = 0, recording = 0, generation = 0;
+  Surface surface;
+  D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+  uint32_t width = 0, height = 0;
+  bool reversed = false;
+  std::weak_ptr<scene_feed::dx12::DepthRequest> request;
 };
 
 struct FrameTarget {
@@ -357,6 +373,7 @@ struct SurfaceSummary {
 
 struct CapturedFrame {
   FrameView identity;
+  bool unique_view = false;
   std::vector<uint64_t> depth_views;
   std::vector<CameraSummary> cameras;
   bool depth_claim_retired = false;
@@ -399,11 +416,36 @@ struct Resource {
   }
 };
 
+// A DSV from the last completed frame is only a search hint. All writing,
+// binding and transition evidence must come from one new Direct recording.
+struct DepthRecording {
+  uint64_t token = 0, resource = 0, target = 0, color = 0;
+  uint64_t pending_clear = 0, unrelated_clear = 0;
+  std::optional<bool> pipeline, clear;
+  D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+  bool full_scissor = false, drawn = false, invalid = false;
+
+  void Overwrite(uint64_t destination) {
+    // An unresolvable native RTV clear can replace the selected color. Before
+    // the first proven draw there is no color provenance for it to invalidate.
+    if (destination == resource || (drawn && (!destination || destination == color))) invalid = true;
+  }
+};
+
+struct DepthWindow {
+  DepthSource source;
+  // The output registry also records a canonical identity for proxied buffers.
+  std::array<uintptr_t, 2 * DXGI_MAX_SWAP_CHAIN_BUFFERS> buffers{};
+  uint64_t color = 0;
+  bool submitted = false, invalid = false;
+};
+
 struct List {
   DeviceQueue source;
   ListKind kind;
   uint64_t native = 0, generation = 0, layout = 0, layout_generation = 0;
   Surface surface;
+  DepthRecording depth;
   std::vector<BoundBytes> bindings;
   std::vector<std::variant<BufferWrite, Draw>> operations;
   bool closed = false, incomplete = false;
@@ -413,6 +455,7 @@ struct List {
 
 struct Queue {
   DeviceQueue source;
+  DepthWindow depth;
   uint64_t token = 0;
   uint64_t dx11_device_identity = 0;
   bool observe_matrices = true;
@@ -500,6 +543,8 @@ class Observer {
     if (source.device == 0 || source.queue == 0) return 0;
     const internal::ObservationLock lock(mutex_);
     auto& queue = queues_[source.queue];
+    DisarmDepth(source.queue);
+    queue.depth = {};
     if (queue.source != source || queue.token != 0) {
       queue = {.source = source};
     }
@@ -535,6 +580,80 @@ class Observer {
 
   bool Enabled() const noexcept { return enabled_.load(std::memory_order_acquire); }
 
+  bool DepthArmed() const noexcept { return depth_queue_.load(std::memory_order_acquire) != 0; }
+
+  bool ArmDepth(uint64_t token, const FrameView& previous, uint64_t generation, std::span<const uintptr_t> buffers,
+                std::weak_ptr<scene_feed::dx12::DepthRequest> request = {}) {
+    const auto& surface = previous.surface;
+    const auto& viewport = surface.viewport;
+    if (token == 0 || generation == 0 || previous.frame.sequence == UINT64_MAX
+        || surface.depth_resource == 0 || surface.depth_view == 0 || surface.dx11_subresource
+        || reinterpret_cast<uintptr_t>(surface.depth_owner.get()) != surface.depth_resource
+        || !(viewport.width >= 1 && viewport.width <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
+             && viewport.height >= 1 && viewport.height <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+        || viewport != Viewport{.width = std::floor(viewport.width), .height = std::floor(viewport.height)}) return false;
+    const internal::ObservationLock lock(mutex_);
+    auto found = queues_.find(previous.source.queue);
+    if (found == queues_.end() || DepthArmed() || found->second.token != token || found->second.dx11_device_identity != 0
+        || !DepthFrame(found->second, previous)) return false;
+    auto& window = found->second.depth;
+    if (buffers.empty() || buffers.size() > window.buffers.size()) return false;
+    std::ranges::copy(buffers, window.buffers.begin());
+    window.source = {.source = previous.source,
+                     .frame = {.epoch = previous.frame.epoch, .sequence = previous.frame.sequence + 1},
+                     .token = token, .generation = generation, .surface = surface,
+                     .width = static_cast<uint32_t>(viewport.width), .height = static_cast<uint32_t>(viewport.height),
+                     .request = std::move(request)};
+    depth_queue_.store(previous.source.queue, std::memory_order_release);
+    return true;
+  }
+
+  // Called under the native queue's camera submission lock. A successful
+  // Close alone cannot authorize touching the game's DSV at a later Execute.
+  bool CanReadDepth(uint64_t queue, uint64_t token, uint64_t depth, std::span<ID3D12CommandList* const> batch) const {
+    if (!queue || !token || !depth || batch.empty()) return false;
+    const std::shared_lock lock(mutex_);
+    if (depth_queue_.load(std::memory_order_relaxed) != queue) return false;
+    const auto found = queues_.find(queue);
+    if (found == queues_.end() || found->second.token != token) return false;
+    const auto& window = found->second.depth;
+    const auto& proof = window.source;
+    if (window.invalid || window.submitted || proof.token != token || proof.request.expired()
+        || !proof.recording || !proof.producer || proof.surface.depth_resource != depth
+        || proof.producer != reinterpret_cast<uintptr_t>(batch.back())) return false;
+    for (auto* list : batch) {
+      const auto identity = reinterpret_cast<uintptr_t>(list);
+      const auto id = native_lists_.find(identity);
+      if (id == native_lists_.end()) return false;
+      const auto state = lists_.find(id->second);
+      if (state == lists_.end() || !state->second.closed || state->second.incomplete
+          || state->second.source.device != proof.source.device) return false;
+      if (identity == proof.producer) {
+        const auto& record = state->second;
+        if (record.generation != proof.recording || record.depth.token != token || record.depth.invalid
+            || record.depth.state != proof.state || !record.depth.drawn || record.depth.pending_clear) return false;
+      }
+    }
+    return true;
+  }
+
+  bool ConfirmDepth(const DepthSource& proof, const FrameView& current, uint64_t generation, uint64_t displayed) const {
+    const std::shared_lock lock(mutex_);
+    const auto found = queues_.find(proof.source.queue);
+    if (found == queues_.end() || found->second.token != 0 || !DepthFrame(found->second, current)) return false;
+    const auto& window = found->second.depth;
+    const auto& actual = window.source;
+    return window.submitted && !window.invalid && displayed != 0 && displayed == window.color
+           && proof.source == actual.source && actual.source == current.source && actual.token == proof.token
+           && actual.producer == proof.producer && actual.recording == proof.recording
+           && actual.generation == generation && generation == proof.generation
+           && actual.frame == proof.frame && proof.frame == current.frame
+           && actual.surface == proof.surface && proof.surface == current.surface
+           && actual.surface.depth_owner == proof.surface.depth_owner && proof.surface.depth_owner == current.surface.depth_owner
+           && actual.width == proof.width && actual.height == proof.height
+           && actual.state == proof.state && actual.reversed == proof.reversed;
+  }
+
   bool WatchesDevice(uint64_t device) const {
     if (!Enabled()) return false;
     const std::shared_lock lock(mutex_);
@@ -567,6 +686,7 @@ class Observer {
   void Forget(DeviceQueue source) {
     const internal::ObservationLock lock(mutex_);
     if (const auto queue = queues_.find(source.queue); queue != queues_.end() && queue->second.source == source) {
+      DisarmDepth(source.queue);
       queues_.erase(queue);
       if (std::ranges::none_of(queues_, [source](const auto& item) { return item.second.source.device == source.device; })) {
         devices_.erase(source.device);
@@ -582,6 +702,7 @@ class Observer {
     const auto entry = queues_.find(target.source.queue);
     if (entry == queues_.end() || entry->second.source != target.source || token == 0 || entry->second.token != token) return {};
     auto& queue = entry->second;
+    DisarmDepth(target.source.queue);
     queue.token = 0;
     const auto& device = devices_.at(target.source.device);
     queue.diagnostics = {.frame = target.frame,
@@ -682,6 +803,9 @@ class Observer {
       }
     }
     queue.history.push_back({.identity = frame,
+                             .unique_view = !has_indirect && std::ranges::count_if(queue.surfaces, [&frame](const auto& summary) {
+                               return summary.surface.viewport == frame.surface.viewport;
+                             }) == 1,
                              .depth_views = std::move(selected->depth_views),
                              .cameras = std::move(selected->cameras),
                              .foreign_submission_unproven = queue.foreign_submission_unproven,
@@ -818,6 +942,161 @@ class Observer {
     if (entry == lists_.end()) return;
     auto& state = entry->second;
     state = {.source = state.source, .kind = state.kind, .native = state.native, .generation = ++serial_};
+    if (auto* window = ActiveDepth(state.source.device); window && state.kind == internal::ListKind::D12_DIRECT) {
+      state.depth.token = window->source.token;
+      state.depth.resource = window->source.surface.depth_resource;
+    }
+  }
+
+  void DepthPipeline(uint64_t list, std::optional<bool> reversed) {
+    const internal::ObservationLock lock(mutex_);
+    if (auto* state = DepthList(list)) state->depth.pipeline = reversed;
+  }
+
+  void DepthScissor(uint64_t list, uint32_t width, uint32_t height) {
+    const internal::ObservationLock lock(mutex_);
+    if (auto* state = DepthList(list)) {
+      const auto& target = ActiveDepth(state->source.device)->source;
+      state->depth.full_scissor = width == target.width && height == target.height;
+    }
+  }
+
+  void DepthTargets(uint64_t list, uint64_t resource, uint64_t view, uint64_t color, uint32_t width, uint32_t height) {
+    const internal::ObservationLock lock(mutex_);
+    auto* state = DepthList(list);
+    if (!state) return;
+    const auto& target = ActiveDepth(state->source.device)->source;
+    auto& depth = state->depth;
+    depth.target = color;
+    if (resource == target.surface.depth_resource
+        && (view != target.surface.depth_view || width != target.width || height != target.height)) depth.invalid = true;
+  }
+
+  void DepthClearView(uint64_t list, uint64_t resource, uint64_t view) {
+    const internal::ObservationLock lock(mutex_);
+    auto* state = DepthList(list);
+    if (!state) return;
+    const auto& target = ActiveDepth(state->source.device)->source;
+    auto& depth = state->depth;
+    depth.unrelated_clear = 0;
+    if (resource != target.surface.depth_resource) {
+      if (resource && view != target.surface.depth_view) depth.unrelated_clear = view;
+      return;
+    }
+    if (depth.drawn || depth.pending_clear || view != target.surface.depth_view) depth.invalid = true;
+    depth.pending_clear = view;
+  }
+
+  // Only a forwarded native clear establishes direction. ReShade's callback
+  // can be cancelled and is only used to associate the descriptor with D.
+  void DepthClear(uint64_t native, uint64_t view, std::optional<bool> reversed) {
+    const internal::ObservationLock lock(mutex_);
+    auto* state = NativeDepthList(native);
+    if (!state) return;
+    auto& depth = state->depth;
+    const auto unrelated = std::exchange(depth.unrelated_clear, uint64_t{0});
+    if (!depth.pending_clear && view != ActiveDepth(state->source.device)->source.surface.depth_view) {
+      // Another descriptor may alias the same resource. Only a matched
+      // callback for another resource can exclude that after our clear.
+      if (depth.clear && (!unrelated || view != unrelated)) depth.invalid = true;
+      return;
+    }
+    if (depth.drawn || !reversed || view != depth.pending_clear || (depth.clear && depth.clear != reversed)) depth.invalid = true;
+    depth.pending_clear = 0;
+    depth.clear = reversed;
+  }
+
+  void DepthOverwrite(uint64_t list, uint64_t resource) {
+    const internal::ObservationLock lock(mutex_);
+    if (auto* state = DepthList(list)) state->depth.Overwrite(resource);
+  }
+
+  void NativeDepthOverwrite(uint64_t native, uint64_t destination) {
+    const internal::ObservationLock lock(mutex_);
+    if (auto* state = NativeDepthList(native)) state->depth.Overwrite(destination);
+  }
+
+  void DepthDraw(uint64_t native, bool unpredicated) {
+    const internal::ObservationLock lock(mutex_);
+    auto* state = NativeDepthList(native);
+    if (!state) return;
+    auto& depth = state->depth;
+    depth.unrelated_clear = 0;
+    const auto& target = ActiveDepth(state->source.device)->source;
+    if (state->surface.depth_resource != target.surface.depth_resource) {
+      if (depth.drawn && (depth.target == 0 || depth.target == depth.color)) depth.invalid = true;
+      return;
+    }
+    if (!unpredicated || !depth.clear || depth.clear != depth.pipeline || !depth.full_scissor
+        || !depth.target || (depth.drawn && depth.target != depth.color)
+        || state->surface != target.surface || state->surface.depth_owner != target.surface.depth_owner
+        || depth.state != D3D12_RESOURCE_STATE_COMMON) {
+      depth.invalid = true;
+      return;
+    }
+    depth.color = depth.target;
+    depth.drawn = true;
+  }
+
+  void DepthBarriers(uint64_t native, std::span<const D3D12_RESOURCE_BARRIER> barriers) {
+    const internal::ObservationLock lock(mutex_);
+    auto* state = NativeDepthList(native);
+    if (!state) return;
+    auto& depth = state->depth;
+    const auto resource = ActiveDepth(state->source.device)->source.surface.depth_resource;
+    constexpr UINT reads = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                           | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    for (const auto& barrier : barriers) {
+      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+        if (reinterpret_cast<uintptr_t>(barrier.UAV.pResource) == resource) depth.invalid = true;
+        continue;
+      }
+      if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+        // Aliasing, including wildcard barriers, breaks resource provenance.
+        depth.invalid = true;
+        return;
+      }
+      const auto& transition = barrier.Transition;
+      if (reinterpret_cast<uintptr_t>(transition.pResource) != resource) continue;
+      if (barrier.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE
+          || (transition.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && transition.Subresource != 0)) {
+        depth.invalid = true;
+        return;
+      }
+      if (!depth.clear && !depth.drawn && transition.StateAfter == D3D12_RESOURCE_STATE_DEPTH_WRITE) continue;
+      if (!depth.drawn || depth.state != D3D12_RESOURCE_STATE_COMMON
+          || transition.StateBefore != D3D12_RESOURCE_STATE_DEPTH_WRITE
+          || transition.StateAfter == D3D12_RESOURCE_STATE_COMMON || (transition.StateAfter & ~reads) != 0) {
+        depth.invalid = true;
+        return;
+      }
+      depth.state = transition.StateAfter;
+    }
+  }
+
+  void InvalidateDepthRecording(uint64_t native) {
+    const internal::ObservationLock lock(mutex_);
+    if (auto* state = NativeDepthList(native)) state->depth.invalid = true;
+  }
+
+  std::optional<DepthSource> CloseDepth(uint64_t native) {
+    const internal::ObservationLock lock(mutex_);
+    auto* state = NativeDepthList(native);
+    if (!state || state->incomplete) return {};
+    const auto& depth = state->depth;
+    if (depth.invalid || !depth.drawn || depth.pending_clear || depth.state == D3D12_RESOURCE_STATE_COMMON) return {};
+    auto& window = *ActiveDepth(state->source.device);
+    if (window.invalid || !depth.color || std::ranges::find(window.buffers, depth.color) == window.buffers.end()) return {};
+    if (window.source.recording != 0) {
+      window.invalid = true;
+      return {};
+    }
+    window.color = depth.color;
+    window.source.producer = native;
+    window.source.recording = state->generation;
+    window.source.state = depth.state;
+    window.source.reversed = *depth.clear;
+    return window.source;
   }
 
   void CloseList(uint64_t list) {
@@ -833,6 +1112,7 @@ class Observer {
     if (entry == lists_.end()) return;
     auto& state = entry->second;
     if (state.kind == internal::ListKind::D12_DIRECT) {
+      state.depth.invalid = true;
       // The native D3D12 event cannot distinguish an indirect dispatch from
       // a draw that changes root parameters and writes this view.
       if (state.operations.size() < internal::MAX_LIST_OPERATIONS) {
@@ -876,6 +1156,7 @@ class Observer {
 
   void RemoveDevice(uint64_t device) {
     const internal::ObservationLock lock(mutex_);
+    if (ActiveDepth(device)) depth_queue_.store(0, std::memory_order_release);
     devices_.erase(device);
     std::erase_if(lists_, [device](const auto& entry) { return entry.second.source.device == device; });
     std::erase_if(native_lists_, [this](const auto& item) { return !lists_.contains(item.second); });
@@ -886,6 +1167,7 @@ class Observer {
   void Clear() {
     enabled_.store(false, std::memory_order_release);
     const internal::ObservationLock lock(mutex_);
+    depth_queue_.store(0, std::memory_order_release);
     devices_.clear();
     lists_.clear();
     native_lists_.clear();
@@ -957,9 +1239,10 @@ class Observer {
       entry->second.mapped_for_write = false;
     }
   }
-  std::optional<Surface> DepthBinding(uint64_t list, uint64_t depth_view) const {
+  std::optional<Surface> DepthBinding(uint64_t list, uint64_t depth_view, uint64_t* watched_resource = nullptr) const {
     const std::shared_lock lock(mutex_);
     const auto entry = lists_.find(list);
+    if (watched_resource) *watched_resource = entry != lists_.end() ? entry->second.depth.resource : 0;
     if (entry == lists_.end() || entry->second.surface.depth_view != depth_view
         || !entry->second.surface.depth_owner) return {};
     return entry->second.surface;
@@ -1193,6 +1476,37 @@ class Observer {
   }
 
  private:
+  static bool DepthFrame(const internal::Queue& queue, const FrameView& frame) {
+    if (queue.source != frame.source || queue.history.empty() || queue.diagnostics.status == CaptureStatus::INCOMPLETE) return false;
+    const auto& last = queue.history.back();
+    return last.unique_view && !last.depth_claim_retired && !last.foreign_submission_unproven
+           && last.identity == frame && last.identity.surface.depth_owner == frame.surface.depth_owner;
+  }
+
+  void DisarmDepth(uint64_t queue) {
+    if (depth_queue_.load(std::memory_order_relaxed) == queue) depth_queue_.store(0, std::memory_order_release);
+  }
+
+  internal::DepthWindow* ActiveDepth(uint64_t device) {
+    const uint64_t queue = depth_queue_.load(std::memory_order_relaxed);
+    if (queue == 0) return nullptr;
+    auto found = queues_.find(queue);
+    if (found == queues_.end() || found->second.source.device != device) return nullptr;
+    return &found->second.depth;
+  }
+
+  internal::List* DepthList(uint64_t list) {
+    auto found = lists_.find(list);
+    if (found == lists_.end() || !found->second.depth.token) return nullptr;
+    auto* window = ActiveDepth(found->second.source.device);
+    return window && window->source.token == found->second.depth.token ? &found->second : nullptr;
+  }
+
+  internal::List* NativeDepthList(uint64_t native) {
+    const auto id = native_lists_.find(native);
+    return id != native_lists_.end() ? DepthList(id->second) : nullptr;
+  }
+
   void NoteDx11IndirectDraw(DeviceQueue source) {
     if (const auto queue = queues_.find(source.queue);
         queue != queues_.end() && queue->second.source == source && queue->second.token != 0) {
@@ -1256,6 +1570,16 @@ class Observer {
       const auto entry = (id == native_lists_.end() ? lists_.end() : lists_.find(id->second));
       const bool known = entry != lists_.end() && entry->second.closed && !entry->second.incomplete
                          && entry->second.source.device == source.device;
+      if (auto* window = ActiveDepth(source.device)) {
+        const auto& proof = window->source;
+        if (foreign || source != proof.source || !graphics || !known || window->submitted) {
+          window->invalid = true;
+        } else if (proof.producer == identity) {
+          const auto& state = entry->second;
+          window->invalid |= state.depth.invalid || state.generation != proof.recording || state.depth.token != proof.token;
+          window->submitted = true;
+        }
+      }
       if (!foreign) {
         if (known) {
           Replay(source, &entry->second, graphics);
@@ -1297,6 +1621,9 @@ class Observer {
   void InvalidateSurface(uint64_t device, uint64_t identity, uint64_t Surface::* member) {
     for (auto& [key, list] : lists_) {
       if (list.source.device != device) continue;
+      // A recycled RTV pointer must not bridge a draw to an unrelated present.
+      if (member == &Surface::depth_resource && identity && list.depth.token
+          && (list.depth.target == identity || list.depth.color == identity)) list.depth.invalid = true;
       if (list.surface.*member == identity) {
         list.surface.depth_view = 0;
         list.surface.depth_resource = 0;
@@ -1316,6 +1643,8 @@ class Observer {
     };
     for (auto& [native_queue, queue] : queues_) {
       if (queue.source.device != device) continue;
+      if (queue.depth.source.token && (queue.depth.source.surface.*member == identity
+                                     || (member == &Surface::depth_resource && queue.depth.color == identity))) queue.depth.invalid = true;
       for (auto& summary : queue.surfaces) {
         if (!matches(summary.surface, summary.depth_views)) continue;
         // Only destroyed members can indicate reuse in a different domain.
@@ -1651,6 +1980,7 @@ class Observer {
   // Resource writes, list playback and frame attribution are one transaction.
   mutable std::shared_mutex mutex_;
   std::atomic_bool enabled_ = false;
+  std::atomic_uint64_t depth_queue_ = 0;
   std::unordered_map<uint64_t, internal::Device> devices_;
   std::unordered_map<uint64_t, internal::List> lists_;
   std::unordered_map<uint64_t, uint64_t> native_lists_;

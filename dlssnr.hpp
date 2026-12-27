@@ -191,6 +191,7 @@
 #include "temporal/native_dlaa_present_vulkan.hpp"
 #include "temporal_guides.hpp"
 #include "scene_feed.hpp"
+#include "temporal/scene_depth_request_dx12.hpp"
 #include "temporal/nr_inline_dx12.hpp"
 #include "temporal/opti_ffx.hpp"
 #include "temporal/media_mf.hpp"
@@ -25164,11 +25165,23 @@ inline void GuardHook(Work&& work) noexcept {
 // codec/internal-NGX traffic is suppressed from observation (it runs through
 // these same detours and would otherwise overwrite the state to restore).
 
+inline bool RendererWritesCovered(ID3D12GraphicsCommandList* list);
+
 inline HRESULT STDMETHODCALLTYPE HookedNativeCmdClose(ID3D12GraphicsCommandList* list) {
   const auto result = reinterpret_cast<HRESULT (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*)>(
       real_native_cmd_close)(list);
   if (SUCCEEDED(result)) {
     GuardHook([&] { SealStandaloneCopyGuideRead(list); });
+    if (!SuppressCommandStateObservation() && temporal_backend::standalone_camera_source::observer.DepthArmed()) {
+      GuardHook([&] {
+        const auto source = temporal_backend::standalone_camera_source::CloseDepth(list);
+        if (!source || !RendererWritesCovered(list)) return;
+        if (const auto request = source->request.lock()) {
+          const InjectedCommandScope injected;
+          request->Seal(list, *source, configuration_generation.load(std::memory_order_relaxed));
+        }
+      });
+    }
     GuardHook([&] { submission::ObserveCommandListClose(list); });
   }
   return result;
@@ -26803,9 +26816,12 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
             for (const auto& pending : pending_submissions) {
               if (pending.guide_read == nullptr) continue;
               auto* producer = pending.guide_read->producer;
+              // A scene DSV is still owned by the game. Only the exact tail
+              // producer has a known final state, and SR readers take priority.
+              if (pending.guide_read->scene_depth && (packet || actual_lists[actual_count - 1] != producer)) continue;
               if (producer == nullptr || std::count(actual_lists, actual_lists + actual_count, producer) != 1
                   || !submission::CanForwardGuideRead(pending, actual, producer, configuration)) continue;
-              if (packet != nullptr) {
+              if (packet && !packet->scene_depth) {
                 forward(actual, actual_count, actual_lists);
                 return;
               }
@@ -26814,6 +26830,21 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
             if (packet == nullptr) {
               forward(actual, actual_count, actual_lists);
               return;
+            }
+            if (packet->scene_depth) {
+              bool readable = false;
+              if (observe_camera && camera_lock.owns_lock() && actual == queue && actual_count == count
+                  && unordered_recorder_lists.empty() && std::equal(actual_lists, actual_lists + actual_count, command_lists)) {
+                GuardHook([&] {
+                  readable = temporal_backend::standalone_camera_source::observer.CanReadDepth(
+                      reinterpret_cast<uintptr_t>(actual), packet->capture_serial,
+                      reinterpret_cast<uintptr_t>(packet->depth_clone.Get()), {actual_lists, actual_count});
+                });
+              }
+              if (!readable) {
+                forward(actual, actual_count, actual_lists);
+                return;
+              }
             }
             std::vector<ID3D12CommandList*> batch;
             GuardHook([&] {
@@ -26832,9 +26863,8 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
               forward(actual, actual_count, actual_lists);
               return;
             }
-            // The tail list touches only private textures and has explicit
-            // barriers for the clone writes. A queue Signal or Wait cannot
-            // split a single native batch between those writes and this read.
+            // The tail restores a borrowed DSV or reads the private SR clones.
+            // A queue Signal or Wait cannot split this native batch.
             forward(actual, actual_count + 1, batch.data());
             appended_guide = std::move(packet);
           });
@@ -27003,7 +27033,7 @@ inline void STDMETHODCALLTYPE HookedQueueExecuteCommandLists(
       appended_guide->submitted_ns = SteadyNowNs();
 #endif
       appended_guide->forwarded_with_receipt.store(true, std::memory_order_release);
-      if (appended_guide->application_buffer == 0 && appended_guide->HasCurrentFrontend()) {
+      if (!appended_guide->scene_depth && appended_guide->application_buffer == 0 && appended_guide->HasCurrentFrontend()) {
         // Completion callbacks on separate queues may return in reverse
         // order. Never displace a newer source with an older callback.
         auto observed = native_guide_queue::intermediate.load(std::memory_order_acquire);

@@ -59,6 +59,9 @@ struct GuideReadPacket {
   uint64_t buffer_generation = 0;
   uint64_t capture_serial = 0;
   uint64_t configuration = 0;
+  // Optional scene-depth reads have stricter ordering than SR-owned clones.
+  bool scene_depth = false;
+  Microsoft::WRL::ComPtr<ID3D12Resource> depth_samples;
   // Read the queue only after observing the receipt. Its batch completion
   // covers the reader as well as the producer.
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> producer_queue;

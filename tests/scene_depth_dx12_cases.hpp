@@ -1,0 +1,457 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <array>
+#include <cstring>
+#include <iostream>
+#include <mutex>
+#include <utility>
+
+#include "../temporal/scene_depth_request_dx12.hpp"
+#include "../temporal/standalone_camera_events.hpp"
+#include "d3d12_test_gpu.hpp"
+
+namespace scene_depth_dx12_cases {
+
+inline void Run(d3d12_test::Gpu& gpu) {
+  namespace backend = renodx::addons::dlss5::temporal_backend;
+  namespace camera = backend::standalone_camera_source;
+  namespace runtime = renodx::addons::dlss5::internal;
+  namespace queue = renodx::addons::dlss5::native_guide_queue;
+  namespace scene = renodx::addons::dlss5::scene_feed::dx12;
+  namespace tracker = renodx::addons::dlss5::submission;
+  using Microsoft::WRL::ComPtr;
+  using d3d12_test::Check;
+  using Submission = d3d12_test::Gpu::SubmissionOwner;
+  static_assert(!scene::DepthReadState(D3D12_RESOURCE_STATE_COMMON));
+  static_assert(!scene::DepthReadState(D3D12_RESOURCE_STATE_DEPTH_WRITE));
+  static_assert(!scene::DepthReadState(D3D12_RESOURCE_STATE_COPY_SOURCE));
+  static_assert(scene::DepthReadState(D3D12_RESOURCE_STATE_DEPTH_READ));
+  const auto state = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  const auto frontend = std::make_shared<queue::GuideFrontend>(41, 7);
+  const auto configuration = runtime::configuration_generation.load();
+  const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
+  const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+      .Width = 8, .Height = 8, .DepthOrArraySize = 1, .MipLevels = 1,
+      .Format = DXGI_FORMAT_R32_TYPELESS, .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+  ComPtr<ID3D12Resource> depth;
+  ComPtr<ID3D12DescriptorHeap> views;
+  const D3D12_DESCRIPTOR_HEAP_DESC view_heap{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV, .NumDescriptors = 1};
+  Check(SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr, IID_PPV_ARGS(&depth)))
+        && SUCCEEDED(gpu.device->CreateDescriptorHeap(&view_heap, IID_PPV_ARGS(&views))), "scene DSV allocation");
+  const auto dsv = views->GetCPUDescriptorHandleForHeapStart();
+  const D3D12_DEPTH_STENCIL_VIEW_DESC view{.Format = DXGI_FORMAT_D32_FLOAT, .ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D};
+  gpu.device->CreateDepthStencilView(depth.Get(), &view, dsv);
+  auto color_desc = desc;
+  color_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  color_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+  ComPtr<ID3D12Resource> color;
+  Check(SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &color_desc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&color)))
+        && camera::internal::WholeDepthTarget(depth->GetDesc(), color->GetDesc()), "scene depth and displayed color geometry");
+  ComPtr<ID3D12CommandQueue> other;
+  const D3D12_COMMAND_QUEUE_DESC direct{};
+  Check(SUCCEEDED(gpu.device->CreateCommandQueue(&direct, IID_PPV_ARGS(&other))), "second depth queue");
+  ComPtr<ID3D12CommandAllocator> allocator;
+  ComPtr<ID3D12GraphicsCommandList> producer, trailing;
+  Check(SUCCEEDED(gpu.device->CreateCommandAllocator(direct.Type, IID_PPV_ARGS(&allocator)))
+        && SUCCEEDED(gpu.device->CreateCommandList(0, direct.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&trailing)))
+        && SUCCEEDED(trailing->Close())
+        && SUCCEEDED(gpu.device->CreateCommandList(0, direct.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&producer))),
+        "scene depth producer and following list");
+
+  const D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+      .Transition = {depth.Get(), 0, D3D12_RESOURCE_STATE_DEPTH_WRITE, state}};
+  const auto unarmed = [&](ID3D12CommandQueue* owner, uint64_t serial, scene::DepthPool& pool,
+                           D3D12_RESOURCE_STATES final_state) {
+    auto transition = barrier;
+    transition.Transition.StateAfter = final_state;
+    producer->ResourceBarrier(1, &transition);
+    // Even a valid recording and a matching queue cannot authorize the copy
+    // without a live observer window at Execute.
+    const auto close = reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*)>(runtime::real_native_cmd_close);
+    Check(close && SUCCEEDED(close(producer.Get())), "scene depth native close");
+    const runtime::InjectedCommandScope injected;
+    Check(!scene::RegisterDepthRead(producer.Get(), owner, frontend, color.Get(), final_state, serial, configuration, pool)
+          && !scene::RegisterDepthRead(producer.Get(), owner, frontend, depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                                      serial, configuration, pool), "scene depth rejects unrelated resources and write states");
+    auto read = scene::RegisterDepthRead(producer.Get(), owner, frontend, depth.Get(), final_state, serial, configuration, pool);
+    tracker::ObserveCommandListClose(producer.Get());
+    Check(!read.Resolve(owner, depth.Get(), configuration), "unsubmitted scene depth is not readable");
+    return read;
+  };
+  ID3D12CommandList* batch[]{producer.Get(), trailing.Get()};
+  const auto clear = [&](float z) {
+    gpu.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, z, 0, 0, nullptr);
+    gpu.Submit(Submission::NATIVE_HOOK);
+  };
+  const auto reset = [&](bool prune = true) {
+    Check(SUCCEEDED(producer->Reset(allocator.Get(), nullptr)), "reset depth recording after its last use");
+    if (prune) tracker::PruneCompletedGenerations();
+  };
+  for (const bool wrong_queue : {true, false}) {
+    clear(.125f);
+    scene::DepthPool isolated;
+    const auto read = unarmed(wrong_queue ? other.Get() : gpu.queue.Get(), wrong_queue ? 1 : 2, isolated, state);
+    Check(static_cast<bool>(read), "unarmed test creates a physical reader");
+    gpu.queue->ExecuteCommandLists(1, batch);
+    Check(!read.packet->forwarded_with_receipt.load() && !read.Resolve(gpu.queue.Get(), depth.Get(), configuration),
+          "an unarmed reader cannot append on the wrong queue or its own queue");
+    gpu.Transition(depth.Get(), state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    gpu.Submit(Submission::NATIVE_HOOK);
+    if (wrong_queue) reset();
+  }
+
+  Check(runtime::InstallMixedPresentCopyHooks(producer.Get()) && runtime::RendererWritesCovered(producer.Get()),
+        "depth snapshots require the native copy, clear and render pass observers");
+  const auto source = camera::internal::NativeQueueIdentity(gpu.queue.Get());
+  const auto resource = reinterpret_cast<uintptr_t>(depth.Get());
+  const auto displayed = reinterpret_cast<uintptr_t>(color.Get());
+  const auto generation = runtime::AdaptiveResourceGeneration(depth.Get());
+  backend::StandaloneSourceFrame frame{.frontend = frontend->frontend,
+      .application_color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color.Get())),
+      .buffer_generation = frontend->generation, .application_attempt = 11,
+      .source_epoch = 4, .source_sequence = 2, .complete_scene = true};
+  auto sdk_depth = gpu.Texture(8, 8, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  auto wrong_color = gpu.Texture();
+  runtime::PresentGuideSet sdk;
+  auto pool = std::make_shared<scene::DepthPool>();
+  std::weak_ptr<queue::GuideReadPacket> flat_lease;
+  ComPtr<ID3D12Resource> flat_depth, flat_samples;
+  ComPtr<ID3D12CommandAllocator> flat_allocator;
+  ComPtr<ID3D12GraphicsCommandList> flat_reader;
+  enum class Case { REVOKED, TRAILING, SDK, FLAT, SCENE, ROTATE };
+  const auto observe = [&](Case test, const std::weak_ptr<queue::GuideReadPacket>* retiring = nullptr) -> scene::FrameDepth {
+    auto& observer = camera::observer;
+    std::shared_ptr<runtime::StandaloneCameraQueueOrder> empty;
+    Check(!observer.Enabled() && !observer.DepthArmed()
+          && runtime::standalone_camera_queue_order.compare_exchange_strong(
+              empty, std::make_shared<runtime::StandaloneCameraQueueOrder>(gpu.queue.Get())),
+          "scene depth fixture requires an idle camera observer");
+    struct ReleaseObserver {
+      camera::DeviceQueue source;
+      ~ReleaseObserver() { runtime::ForgetStandaloneCameraSource(source); }
+    } release{source};
+
+    // Synthetic viewport, PSO and geometry events stand in for a game draw.
+    // Both frames reach the observer only through the real native queue hook.
+    camera::FrameTarget target{.source = source, .frame = {.epoch = frame.source_epoch, .sequence = frame.source_sequence - 1},
+                                .viewport = {.width = 8.f, .height = 8.f}};
+    const auto draw = [&](uint64_t list) {
+      observer.BindViewport(list, target.viewport);
+      observer.BindDepth(list, dsv.ptr, resource, camera::internal::HoldDepth(resource));
+      observer.DrawGeometry(list);
+    };
+    const auto first = observer.Activate(source, false);
+    const auto warm = reinterpret_cast<uintptr_t>(gpu.list.Get());
+    observer.AddList(warm, warm, source.device, camera::internal::ListKind::D12_DIRECT);
+    gpu.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, .25f, 0, 0, nullptr);
+    draw(warm);
+    observer.CloseList(warm);
+    gpu.Submit(Submission::NATIVE_HOOK);
+    const auto previous = observer.SealFrame(first, target);
+    const auto token = observer.Activate(source, false);
+    auto request = std::make_shared<scene::DepthRequest>();
+    request->queue = gpu.queue;
+    request->frontend = frontend;
+    request->pool = pool;
+    request->configuration = configuration;
+    Check(previous && observer.ArmDepth(token, *previous, generation, std::array{displayed}, request),
+          "only the previous submitted unique view can arm the current request");
+    const auto list = reinterpret_cast<uintptr_t>(producer.Get());
+    observer.AddList(list, list, source.device, camera::internal::ListKind::D12_DIRECT);
+    reset(test != Case::ROTATE);
+    observer.ResetList(list);
+    observer.DepthClearView(list, resource, dsv.ptr);
+    camera::NativeDepthClear(producer.Get(), dsv, D3D12_CLEAR_FLAG_DEPTH, 0.f, 0);
+    observer.DepthPipeline(list, true);
+    observer.DepthScissor(list, 8, 8);
+    observer.DepthTargets(list, resource, dsv.ptr, displayed, 8, 8);
+    draw(list);
+    camera::NativeDepthDraw(producer.Get(), 3, 1, true);
+    {
+      // A half-width clear emulates the synthetic draw's pixel writes.
+      // Feed the exact transition once, regardless of installed source hooks.
+      const runtime::InjectedCommandScope injected;
+      const D3D12_RECT left{0, 0, 4, 8};
+      if (test != Case::FLAT) producer->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, .5f, 0, 1, &left);
+      producer->ResourceBarrier(1, &barrier);
+    }
+    camera::NativeDepthBarriers(producer.Get(), 1, &barrier);
+    if (test == Case::SDK) {
+      runtime::PresentStream stream;
+      stream.temporal_frontend = frontend->frontend;
+      stream.standalone_dx12_queue = gpu.queue;
+      stream.standalone_dx12_buffer_generation = frontend->generation;
+      stream.standalone_dx12_guide_frontend = frontend;
+      sdk.serial = 47;
+      sdk.device_identity = renodx::utils::directx::NativeIdentity(gpu.device.Get());
+      sdk.sr_configuration = configuration;
+      sdk.sr_recording = tracker::ObserveRecording(producer.Get());
+      sdk.depth = sdk_depth.Get();
+      tracker::SetRecordingOwner(producer.Get(), tracker::RecordingOwner::kBorrowedGame);
+      tracker::TrackUse(producer.Get(), &sdk, tracker::UseKind::kIndependentGuide);
+      runtime::RegisterPresentGuideRead(&sdk, producer.Get(), stream, frame.application_color);
+      Check(sdk.dx12_guide_read && sdk.dx12_guide_read->depth, "register the SDK reader before Close");
+    }
+    observer.CloseList(list);
+    Check(SUCCEEDED(producer->Close()), "close the observed scene depth producer");
+    const auto [identity, recording] = tracker::RecordingIdentity(producer.Get());
+    std::shared_ptr<queue::GuideReadPacket> packet;
+    std::shared_ptr<tracker::RecordingStatus> status;
+    {
+      const std::lock_guard lock(tracker::tracker_mutex);
+      const auto submitted = tracker::tracked_lists.find(identity);
+      Check(submitted != tracker::tracked_lists.end() && submitted->second.generations.contains(recording),
+            "the observed native Close registers a tracked scene depth recording");
+      const auto& tracked = submitted->second.generations.at(recording);
+      packet = tracked.GuideRead();
+      status = tracked.status;
+    }
+    Check(status && packet && packet->depth && !packet->forwarded_with_receipt.load()
+          && (test == Case::SDK ? packet == sdk.dx12_guide_read : packet->scene_depth && packet->capture_serial == token),
+          "Close registers the eligible reader without granting a queue receipt");
+    if (retiring) {
+      const auto prior = retiring->lock();
+      Check(prior && prior->depth != packet->depth, "Reset without a Present prune cannot recycle a snapshot at Close");
+    }
+    if (test == Case::SCENE) {
+      Check(flat_lease.expired() && packet->depth == flat_depth && packet->depth_samples == flat_samples
+            && packet->allocator == flat_allocator && packet->reader == flat_reader,
+            "a new packet reuses the retired flat frame's storage and command objects");
+    }
+    if (test == Case::REVOKED) observer.InvalidateDepthRecording(list);
+    gpu.queue->ExecuteCommandLists(test == Case::TRAILING ? 2 : 1, batch);
+    const bool copied = test == Case::SCENE || test == Case::FLAT || test == Case::ROTATE;
+    Check(packet->forwarded_with_receipt.load() == (copied || test == Case::SDK),
+          "Execute revalidates the recording and batch tail, preserving SDK priority");
+    target.frame.sequence = frame.source_sequence;
+    const auto current = observer.SealFrame(token, target);
+    if (!copied) {
+      Check(!current || !request->Confirm(*current, generation, color.Get(), frame, configuration).read,
+            "a revoked, non-tail or SDK-owned recording cannot deliver scene depth");
+      return {};
+    }
+    {
+      // Only the test waits. The real receipt must cover the reader and its
+      // depth samples before Confirm can inspect the private contents.
+      const runtime::InjectedCommandScope injected;
+      gpu.Submit(Submission::NATIVE_HOOK);
+    }
+    Check(current && tracker::NativeRecordingReceipt(*status, packet.get()).state == tracker::SubmissionProofState::kComplete,
+          "the exact native submission completed before scene depth inspection");
+    if (test == Case::FLAT) {
+      flat_lease = packet;
+      flat_depth = packet->depth;
+      flat_samples = packet->depth_samples;
+      flat_allocator = packet->allocator;
+      flat_reader = packet->reader;
+      Check(!request->Confirm(*current, generation, color.Get(), frame, configuration).read,
+            "a submitted but constant depth plane cannot become scene depth");
+      return {};
+    }
+    Check(!request->Confirm(*current, generation + 1, color.Get(), frame, configuration).read
+          && !request->Confirm(*current, generation, wrong_color.Get(), frame, configuration).read,
+          "confirmation checks the displayed color and current allocation generation");
+    auto confirmed = request->Confirm(*current, generation, color.Get(), frame, configuration);
+    Check(confirmed.read.packet == packet && confirmed.source.reversed && confirmed.source.state == state
+          && confirmed.source.producer == list && confirmed.source.surface.depth_resource == resource
+          && confirmed.source.frame == current->frame, "confirm the current frame's real depth receipt and convention");
+    return confirmed;
+  };
+  for (const auto test : {Case::REVOKED, Case::TRAILING, Case::SDK, Case::FLAT}) {
+    observe(test);
+    gpu.Transition(depth.Get(), state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    gpu.Submit(Submission::NATIVE_HOOK);
+  }
+  Check(!flat_lease.expired(), "a completed but replayable producer still owns its snapshot");
+  const auto confirmed = observe(Case::SCENE);
+  Check(!camera::observer.Enabled() && !camera::observer.DepthArmed() && !runtime::standalone_camera_queue_order.load(),
+        "release all fixture camera ownership");
+  const auto& read = confirmed.read;
+  auto* snapshot = confirmed.Resolve(gpu.queue.Get(), color.Get(), configuration, frame);
+  auto wrong_frame = frame;
+  ++wrong_frame.source_sequence;
+  Check(snapshot && snapshot != depth.Get() && snapshot == read.packet->depth.Get()
+        && !confirmed.Resolve(gpu.queue.Get(), color.Get(), configuration, wrong_frame)
+        && !confirmed.Resolve(gpu.queue.Get(), wrong_color.Get(), configuration, frame)
+        && !read.Resolve(gpu.queue.Get(), color.Get(), configuration)
+        && !read.Resolve(other.Get(), depth.Get(), configuration)
+        && !read.Resolve(gpu.queue.Get(), depth.Get(), configuration + 1),
+        "scene depth receipt is local to the source, queue and configuration");
+  const auto original = gpu.CreateTextureTransfer(depth.Get());
+  const auto copied = gpu.CreateTextureTransfer(snapshot);
+  const auto check_pixels = [&](const d3d12_test::TextureTransfer& transfer, float expected) {
+    const auto bytes = gpu.ReadTexture(transfer);
+    Check(bytes.size() == 8 * 8 * sizeof(float), "scene depth extent");
+    for (size_t offset = 0; offset < bytes.size(); offset += sizeof(float)) {
+      float pixel;
+      std::memcpy(&pixel, bytes.data() + offset, sizeof(pixel));
+      const bool left = (offset / sizeof(float)) % 8 < 4;
+      Check(pixel == (left ? .5f : expected), "scene depth actual readback");
+    }
+  };
+  {
+    // Only the companion is mocked. GuideSubmission records and submits a
+    // real read of the resolved snapshot through its own command list.
+    namespace client = backend::client;
+    static thread_local D3D12_TEXTURE_COPY_LOCATION sink{};
+    auto companion = std::make_shared<client::Module>();
+    companion->create = +[](const backend::CreateDx12* info, void** output) noexcept {
+      *output = info->device;
+      return backend::Result::READY;
+    };
+    companion->record_shared_guides = +[](void*, const backend::FrameDx12* input, backend::AmdFlowRefinement,
+        backend::OutputDx12* output, backend::MotionSourceDx12* origin, backend::AmdFlowReceiptDx12*,
+        backend::StandaloneDepthPrefixDx12*, backend::DepthPolicy) noexcept {
+      if (!sink.pResource || !input->native_depth || !input->native_depth_inverted) return backend::Result::INVALID_INPUT;
+      const D3D12_TEXTURE_COPY_LOCATION from{.pResource = input->native_depth, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+      constexpr auto readable = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      runtime::Transition(input->commands, input->native_depth, readable, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      input->commands->CopyTextureRegion(&sink, 0, 0, 0, &from, nullptr);
+      runtime::Transition(input->commands, input->native_depth, D3D12_RESOURCE_STATE_COPY_SOURCE, readable);
+      *origin = backend::MotionSourceDx12::UNAVAILABLE;
+      *output = {.result = backend::Result::READY, .depth = input->native_depth,
+                 .source_generation = input->source_generation, .source_sequence = input->source_sequence, .depth_ready = true};
+      return output->result;
+    };
+    companion->commit = +[](void*, const backend::SubmittedDx12*) noexcept {};
+    companion->destroy = +[](void*) noexcept {};
+    struct RestoreCompanion {
+      std::shared_ptr<client::Module> previous;
+      ~RestoreCompanion() {
+        const std::unique_lock lock(client::modules.mutex);
+        client::modules.current = std::move(previous);
+        sink = {};
+      }
+    } restore;
+    {
+      const std::unique_lock lock(client::modules.mutex);
+      restore.previous = std::exchange(client::modules.current, companion);
+    }
+    sink = {.pResource = copied.readback.Get(), .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = copied.footprint};
+    client::GuideSubmission consumer;
+    client::Delivery delivery;
+    backend::FrameDx12 input{.color = color.Get(), .source_generation = frame.source_epoch, .source_sequence = frame.source_sequence};
+    input.native_depth = snapshot;
+    input.native_depth_inverted = confirmed.source.reversed;
+    const auto owners = read.packet.use_count();
+    Check(consumer.Submit(gpu.queue.Get(), input, {}, &delivery, nullptr, 0, nullptr, {}, nullptr, nullptr, {},
+                          nullptr, nullptr, false, false, backend::DepthPolicy::FIXED_PLANE, false, false, false,
+                          nullptr, nullptr, false, std::shared_ptr<ID3D12Resource>(read.packet, snapshot)),
+          "submit a real WARP read through the mock companion");
+    Check(read.packet.use_count() > owners, "the consumer slot owns the packet as well as the input resource");
+    gpu.Submit(Submission::NATIVE_HOOK);
+    Check(delivery.depth_binding == client::DepthBindingDx12::NATIVE && delivery.guides.depth == snapshot
+          && delivery.fence && delivery.value && delivery.fence->GetCompletedValue() == delivery.value,
+          "the consumer retained and read current scene depth on the same DIRECT queue");
+    check_pixels(copied, .25f);
+    consumer.ReleaseCompletedSceneDepth();
+    Check(read.packet.use_count() == owners, "release the completed depth input before the guide ring wraps");
+    runtime::PresentStream stream;
+    stream.temporal_frontend = frame.frontend;
+    stream.standalone_source = frame;
+    stream.standalone_dx12_queue = gpu.queue;
+    stream.standalone_dx12_buffer_generation = frame.buffer_generation;
+    stream.standalone_dx12_guide_frontend = frontend;
+    stream.standalone_depth12 = confirmed;
+    const auto matches = [&] {
+      return stream.MatchesSceneDepth12(delivery, frame.source_epoch, frame.source_sequence);
+    };
+    Check(!matches(), "a companion NATIVE tag alone does not authorize discovered depth");
+    auto wrong_origin = delivery;
+    wrong_origin.native_depth_source = displayed;
+    Check(!stream.AttributeSceneDepth12(wrong_origin) && !wrong_origin.discovered_depth,
+          "a different companion input cannot claim the depth snapshot");
+    Check(stream.AttributeSceneDepth12(delivery) && matches()
+          && runtime::StandaloneDepthSource(delivery) == renodx::addons::dlss5::scene_feed::Source::DISCOVERED,
+          "NR and XeFG share the current discovered depth receipt");
+    delivery.native_depth_inverted = false;
+    Check(!matches(), "a consumer cannot use the other depth convention");
+    delivery.native_depth_inverted = true;
+    ++stream.standalone_source.application_attempt;
+    Check(!matches(), "a new Present attempt cannot inherit discovered depth");
+    stream.standalone_source = frame;
+    Check(matches() && !stream.MatchesSceneDepth12(delivery, frame.source_epoch, frame.source_sequence + 1),
+          "only the matching source frame can use scene depth");
+  }
+  const auto verify = [&](float game_value) {
+    gpu.Transition(depth.Get(), state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu.RecordTextureReadback(depth.Get(), original);
+    gpu.Transition(depth.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    gpu.Transition(snapshot, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu.RecordTextureReadback(snapshot, copied);
+    gpu.Transition(snapshot, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    gpu.Submit(Submission::NATIVE_HOOK);
+    check_pixels(original, game_value);
+    check_pixels(copied, .25f);
+  };
+  verify(.25f);
+  // A replay sees a different source value and must not overwrite an earlier
+  // reader's target or republish its receipt as current scene evidence.
+  clear(.75f);
+  gpu.queue->ExecuteCommandLists(1, batch);
+  Check(!confirmed.Resolve(gpu.queue.Get(), color.Get(), configuration, frame), "replayed producer invalidates the single-use proof");
+  verify(.75f);
+  reset();
+  Check(!read.Resolve(gpu.queue.Get(), depth.Get(), configuration), "pruning cannot restore a replayed receipt");
+  // The confirmed packet is still held here. Fill the other slots without
+  // executing the unarmed recordings, then retire one lease at a time.
+  std::array<scene::DepthRead, scene::DepthPool::CAPACITY - 1> occupied;
+  uint64_t serial = 90;
+  for (auto& held : occupied) {
+    held = unarmed(gpu.queue.Get(), ++serial, *pool, state);
+    Check(held && held.packet->depth.Get() != snapshot, "an outstanding consumer excludes its snapshot from reuse");
+    reset();
+  }
+  Check(!unarmed(gpu.queue.Get(), ++serial, *pool, state), "a full pool skips the optional capture");
+  reset();
+  const auto released = occupied.front().packet->depth;
+  occupied.front() = {};
+  Check(!unarmed(other.Get(), ++serial, *pool, state), "an idle slot still belongs to its queue");
+  reset();
+  const auto changed = unarmed(gpu.queue.Get(), ++serial, *pool, D3D12_RESOURCE_STATE_DEPTH_READ);
+  Check(changed && changed.packet->depth != released, "a different final barrier state rebuilds the free slot");
+  reset();
+  Check(SUCCEEDED(producer->Close()), "finish depth test recording");
+  // Rotate three physical lists. The fixture's first prune after each Reset
+  // runs in gpu.Submit, after the real Close, Execute and queue completion.
+  pool = std::make_shared<scene::DepthPool>();
+  std::array<ComPtr<ID3D12GraphicsCommandList>, 3> rotating{producer, trailing};
+  Check(SUCCEEDED(gpu.device->CreateCommandList(0, direct.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&rotating[2])))
+        && SUCCEEDED(rotating[2]->Close()), "third scene depth producer");
+  std::array<std::weak_ptr<queue::GuideReadPacket>, 3> recent;
+  std::array<ComPtr<ID3D12Resource>, 4> snapshots;
+  for (size_t turn = 0; turn < 3 * rotating.size(); ++turn) {
+    const auto index = turn % rotating.size();
+    producer = rotating[index];
+    batch[0] = producer.Get();
+    ++frame.application_attempt;
+    ++frame.source_sequence;
+    auto& retired = recent[index];
+    const auto next = observe(Case::ROTATE, turn >= rotating.size() ? &retired : nullptr);
+    Check(retired.expired() && next.Resolve(gpu.queue.Get(), color.Get(), configuration, frame),
+          "the prior recording retires at Present and every rotation delivers scene depth");
+    retired = next.read.packet;
+    auto& target = snapshots[turn % snapshots.size()];
+    if (turn < snapshots.size()) {
+      for (size_t i = 0; i < turn; ++i) {
+        Check(snapshots[i] != next.read.packet->depth, "the fourth Close uses independent storage");
+      }
+      target = next.read.packet->depth;
+    } else {
+      Check(target == next.read.packet->depth, "reuse the retired slot without exceeding four snapshots");
+    }
+    gpu.Transition(depth.Get(), state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    gpu.Submit(Submission::NATIVE_HOOK);
+  }
+  for (auto& list : rotating) {
+    Check(SUCCEEDED(list->Reset(allocator.Get(), nullptr)) && SUCCEEDED(list->Close()), "retire scene rotation");
+  }
+  tracker::PruneCompletedGenerations();
+  for (const auto& lease : recent) Check(lease.expired(), "all rotated producer leases retire");
+  std::cout << "PASS WARP+MOCK D3D12 scene depth observer, DIRECT receipt, flat depth rejection, frame binding, GuideSubmission read, SDK priority, revocation, replay isolation and bounded reuse\n";
+}
+
+}  // namespace scene_depth_dx12_cases

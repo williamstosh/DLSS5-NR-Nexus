@@ -181,6 +181,11 @@ struct Generation {
   uint64_t unreserved_submissions = 0;
   std::shared_ptr<native_guide_queue::GuideReadPacket> guide_read;
   bool guide_read_conflict = false;
+  // Keep the registered use alive even if an SR reader wins the recording.
+  std::shared_ptr<native_guide_queue::GuideReadPacket> scene_read;
+  const std::shared_ptr<native_guide_queue::GuideReadPacket>& GuideRead() const noexcept {
+    return guide_read || guide_read_conflict ? guide_read : scene_read;
+  }
   // Only explicit writes to potential SR outputs. The resource generation
   // and first operation are enough to recognize a pre-recorded overwrite.
   struct SceneWrite {
@@ -564,7 +569,7 @@ inline std::vector<PendingSubmission> BeginSubmission(
     if (reservation_fault != nullptr) reservation_fault(1);
 #endif
     pending.push_back({.list = key, .generation = state.current, .submission_index = submission_index,
-                       .guide_read = generation.guide_read, .recorder_dependencies = generation.recorder_dependencies});
+                       .guide_read = generation.GuideRead(), .recorder_dependencies = generation.recorder_dependencies});
     if (generation.first_execute == execute && generation.first_submission_index == SIZE_MAX) {
       generation.first_submission_index = submission_index;
     }
@@ -586,6 +591,11 @@ inline bool RegisterGuideRead(const RecordingStatus& status, const std::shared_p
   auto& generation = found->second;
   if (!generation.open || generation.owner != RecordingOwner::kBorrowedGame || generation.first_execute != 0
       || generation.guide_read_conflict) return false;
+  if (read->scene_depth) {
+    if (generation.GuideRead()) return false;
+    generation.scene_read = read;
+    return true;
+  }
   if (generation.guide_read != nullptr) {
     generation.guide_read.reset();
     generation.guide_read_conflict = true;
@@ -606,14 +616,15 @@ inline bool CanForwardGuideRead(const PendingSubmission& pending, ID3D12CommandQ
   if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT
       || FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || device == nullptr
       || renodx::utils::directx::NativeIdentity(device.Get()) != read->device.Get()) return false;
-  if (!renodx::utils::directx::SameNativeObject(queue, read->present_queue.Get()) && device->GetNodeCount() != 1) return false;
+  if (!renodx::utils::directx::SameNativeObject(queue, read->present_queue.Get())
+      && (read->scene_depth || device->GetNodeCount() != 1)) return false;
   const std::lock_guard lock(tracker_mutex);
   const auto tracked = tracked_lists.find(pending.list);
   if (tracked == tracked_lists.end() || tracked->second.current != pending.generation) return false;
   const auto found = tracked->second.generations.find(pending.generation);
   if (found == tracked->second.generations.end()) return false;
   const auto& generation = found->second;
-  return generation.open && generation.owner == RecordingOwner::kBorrowedGame && generation.guide_read == read
+  return generation.open && generation.owner == RecordingOwner::kBorrowedGame && generation.GuideRead() == read
       && generation.status != nullptr && generation.status->commands_closed.load() && generation.unreserved_submissions == 0
       && pending.submission_index == 0 && generation.submissions.size() == 1 && generation.submissions.front().pending;
 }

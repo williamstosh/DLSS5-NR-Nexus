@@ -1003,6 +1003,7 @@ void PublishOriginalFgRuntimeMock() {
 
 #include "late_bridge_present_cases.hpp"
 #include "hdr_vk_cases.hpp"
+#include "scene_depth_dx12_cases.hpp"
 #include "video_color_cases.hpp"
 #include "hdr_parity_cases.hpp"
 #if defined(NR_NEXUS_TEST_NATIVE_NGX)
@@ -6064,6 +6065,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           static_cast<uint32_t>(renodx::addons::dlss5::ui::independent_fg_panel::Engine::AMD_FSR));
       const auto saved_xefg = native::standalone_xefg_frontend.exchange(0);
       Check(native::TracksNativeGuideQueue(gpu.queue.Get()), "DX12 guide queue observer");
+      scene_depth_dx12_cases::Run(gpu);
       ComPtr<ID3D12CommandQueue> producer;
       ComPtr<ID3D12CommandAllocator> producer_allocator;
       ComPtr<ID3D12GraphicsCommandList> producer_list;
@@ -8425,12 +8427,159 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                   && fg.guides.depth == native_depth.Get() && fg.fence == game_pair.fence && fg.value == game_pair.value,
             "the FG publication retains its native motion, depth and producer fence");
         native::EndOrdinaryPresentAttempt(ordinary.ordinary_attempt);
-        rate::DestroyPresentOutput(frontend);
         input::route.Complete(lease, false, true);
         input::route.Configure(old_input);
+        std::cout << "PASS DX12 NR forced flow with native FG motion and shared game depth\n";
+
+        // The Direct observer and the companion are stand-ins here. Keep the
+        // private R32 copy, queue receipt, fixed guides and NR Evaluate real.
+        namespace guide_queue = renodx::addons::dlss5::native_guide_queue;
+        auto private_depth = gpu.Texture(8, 8, DXGI_FORMAT_R32_FLOAT, NATIVE_INPUT_STATE);
+        auto normalized = gpu.Texture(8, 8, DXGI_FORMAT_R16_FLOAT);
+        std::array<float, 64> raw_pixels;
+        std::array<uint16_t, 64> normalized_pixels;
+        for (size_t i = 0; i < raw_pixels.size(); ++i) {
+          raw_pixels[i] = i % 8 < 4 ? .25f : .75f;
+          normalized_pixels[i] = i % 8 < 4 ? 0x3400 : 0x3a00;
+        }
+        const auto upload = [&](ID3D12Resource* image, auto before, const auto& pixels) {
+          auto transfer = gpu.CreateTextureTransfer(image);
+          gpu.Transition(image, before, D3D12_RESOURCE_STATE_COPY_DEST);
+          gpu.UploadTexture(image, transfer, reinterpret_cast<const uint8_t*>(pixels.data()),
+                            sizeof(pixels), sizeof(pixels) / 8);
+          gpu.Transition(image, D3D12_RESOURCE_STATE_COPY_DEST, NATIVE_INPUT_STATE);
+        };
+        upload(native_depth.Get(), NATIVE_INPUT_STATE, raw_pixels);
+        upload(normalized.Get(), D3D12_RESOURCE_STATE_COMMON, normalized_pixels);
+        static ID3D12Resource* normalized_output;
+        normalized_output = normalized.Get();
+        companion->record_shared_guides = +[](void*, const backend::FrameDx12* frame, backend::AmdFlowRefinement,
+            backend::OutputDx12* result, backend::MotionSourceDx12* origin, backend::AmdFlowReceiptDx12*,
+            backend::StandaloneDepthPrefixDx12*, backend::DepthPolicy) noexcept {
+          if (!frame->native_depth || frame->native_motion) return backend::Result::INVALID_INPUT;
+          *result = {.result = backend::Result::READY, .motion = flow, .depth = normalized_output,
+                     .source_generation = frame->source_generation, .source_sequence = frame->source_sequence,
+                     .width = 8, .height = 8, .motion_ready = true, .depth_ready = true};
+          *origin = backend::MotionSourceDx12::AMD_ESTIMATED;
+          return result->result;
+        };
+        owner.standalone_dx12_queue = gpu.queue;
+        owner.standalone_dx12_buffer_generation = 1;
+        owner.standalone_dx12_guide_frontend = std::make_shared<guide_queue::GuideFrontend>(frontend, 1);
+        capture.depth = nullptr;
+        capture.contract = contracts[1];
+        const auto check_shared_depth = [&](uint32_t mode, bool stale) {
+          const auto current = ++owner.application_sequence;
+          auto selected = target;
+          selected.ordinary_attempt = native::BeginOrdinaryPresentAttempt(&face.queue, &face);
+          selected.adaptive_output = output;
+          selected.temporal_fg_consumer = true;
+          selected.temporal_source_generation = epoch;
+          selected.temporal_source_sequence = current;
+          selected.temporal_delivery = &owner.temporal_delivery;
+          selected.guide_mode = mode;
+          const bool required = mode == native::kPresentGuidesRequired;
+          const bool neutral = mode == native::kPresentGuidesNever;
+          selected.temporal_native_current = selected.temporal_native_motion = required;
+          selected.temporal_native_depth = false;
+          selected.scene_motion = required ? scene::Source::GAME : scene::Source::NEUTRAL;
+          selected.scene_depth = scene::NrFallbackDepth(scene::NrPolicy(mode));
+          owner.standalone_source = {.frontend = frontend, .application_color = back, .buffer_generation = 1,
+              .application_attempt = selected.ordinary_attempt.serial, .source_epoch = epoch, .source_sequence = current,
+              .complete_scene = true};
+          auto& proof = owner.standalone_depth12;
+          proof.frame = owner.standalone_source;
+          proof.source.frame = {epoch, current};
+          proof.source.reversed = true;
+          proof.source.width = proof.source.height = 8;
+          proof.source.surface.depth_resource = reinterpret_cast<uintptr_t>(native_depth.Get());
+          proof.source.surface.depth_owner = backend::standalone_camera_source::internal::HoldDepth(
+              proof.source.surface.depth_resource);
+          const auto copy = std::make_shared<guide_queue::GuideReadPacket>();
+          copy->frontend_owner = owner.standalone_dx12_guide_frontend;
+          copy->frontend = frontend;
+          copy->buffer_generation = 1;
+          copy->scene_depth = true;
+          copy->configuration = native::configuration_generation.load();
+          copy->present_queue = copy->producer_queue = gpu.queue;
+          copy->depth_clone = native_depth;
+          copy->depth = private_depth;
+          gpu.Transition(native_depth.Get(), NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+          gpu.Transition(private_depth.Get(), NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_DEST);
+          gpu.list->CopyResource(private_depth.Get(), native_depth.Get());
+          gpu.Transition(private_depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, NATIVE_INPUT_STATE);
+          gpu.Transition(native_depth.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, NATIVE_INPUT_STATE);
+          submission::TrackUse(gpu.list.Get(), copy.get(), submission::UseKind::kIndependentGuide);
+          proof.read = {copy, submission::ObserveRecording(gpu.list.Get(), nullptr, true)};
+          copy->recording = {proof.read.recording->list, proof.read.recording->generation};
+          submit();
+          copy->forwarded_with_receipt = true;
+          auto& shared = owner.standalone_guides;
+          backend::FrameDx12 source{.color = color.Get(), .source_generation = epoch, .source_sequence = current,
+              .native_depth = proof.Resolve(gpu.queue.Get(), color.Get(), copy->configuration, owner.standalone_source)};
+          Check(source.native_depth == private_depth.Get()
+                    && owner.standalone_submission.Submit(gpu.queue.Get(), source, {}, &shared, nullptr, 0, nullptr, {},
+                        nullptr, nullptr, {}, nullptr, nullptr, false, false, backend::DepthPolicy::FIXED_PLANE)
+                    && owner.AttributeSceneDepth12(shared) && owner.MatchesSceneDepth12(shared, epoch, current),
+              "XeFG supplies the current normalized depth from the submitted private copy");
+          if (stale) ++proof.frame.application_attempt;
+          Check(native::EnsureFixedPresentGuides(owner.fixed_guides, ring.device, contracts[1], selected.scene_depth),
+              "allocate the ordinary NR fallback before shared guide selection");
+          auto& parameters = native::FillPresentBlock(&owner, color.Get(),
+              required ? native_motion.Get() : owner.fixed_guides.motion, owner.fixed_guides.depth,
+              contracts[1], 8, 8, 1.f, 0, true);
+          scene::Observe({.output = output, .source = {.source = frontend, .generation = epoch, .sequence = current},
+                          .region = {.width = 8, .height = 8}}, output.generation, {}, native::SteadyNowNs());
+          auto* next = &ring.slots[(ring.submitted + 1) % native::kPresentRing];
+          wait_present_fence(ring.fence, next->value);
+          std::vector<std::pair<ID3D12Resource*, ID3D12Resource*>> bindings;
+          model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* model) {
+            bindings.emplace_back(native::GetD3D12Resource(model, "DLSSNR.MVec"),
+                                  native::GetD3D12Resource(model, "DLSSNR.Depth"));
+          };
+          {
+            const renodx::addons::dlss5::ngx_serial::PresentTurn turn;
+            const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+            Check(turn.owns() && native::SubmitPresentGroup(gpu.queue.Get(), &face.queue, next, owner, parameters,
+                      required ? &capture : nullptr, selected, true, {}), "record Present NR with XeFG's shared guides");
+          }
+          model_parameter_observer = {};
+          wait_present_fence(ring.fence, next->value);
+          native::EndOrdinaryPresentAttempt(selected.ordinary_attempt);
+          const bool use_scene = !neutral && !stale;
+          auto* expected_motion = required ? native_motion.Get() : neutral ? owner.fixed_guides.motion : flow;
+          auto* expected_depth = use_scene ? normalized.Get() : owner.fixed_guides.depth;
+          Check(bindings.size() == 1 && bindings.front() == std::pair{expected_motion, expected_depth}
+                    && selected.temporal_depth_bound == use_scene && !selected.temporal_depth_plane,
+              "NR Evaluate receives only the chosen motion and normalized depth or its private fallback");
+          const auto receipt = scene::Read(output).consumers[static_cast<size_t>(scene::Consumer::NR)];
+          Check(receipt.sequence == current && receipt.depth == (use_scene ? scene::Source::DISCOVERED : selected.scene_depth)
+                    && owner.temporal_delivery.fence == shared.fence && owner.temporal_delivery.value == shared.value
+                    && owner.temporal_delivery.guides.motion == flow && owner.temporal_delivery.guides.depth == normalized.Get(),
+              "NR's selection leaves XeFG's motion, depth and fence unchanged");
+          auto* evaluated = bindings.front().second;
+          const auto readback = gpu.CreateTextureTransfer(evaluated);
+          gpu.Transition(evaluated, NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+          gpu.RecordTextureReadback(evaluated, readback);
+          gpu.Transition(evaluated, D3D12_RESOURCE_STATE_COPY_SOURCE, NATIVE_INPUT_STATE);
+          submit();
+          const auto pixels = gpu.ReadTexture(readback);
+          std::array<float, 64> fallback;
+          fallback.fill(neutral ? 0.f : .5f);
+          Check(use_scene ? pixels.size() == sizeof(normalized_pixels)
+                               && std::memcmp(pixels.data(), normalized_pixels.data(), pixels.size()) == 0
+                          : pixels.size() == sizeof(fallback) && std::memcmp(pixels.data(), fallback.data(), pixels.size()) == 0,
+              "NR depth readback distinguishes the two scene values, stale 0.5 plane and neutral zero");
+        };
+        check_shared_depth(native::kPresentGuidesOptional, false);
+        check_shared_depth(native::kPresentGuidesOptional, true);
+        check_shared_depth(native::kPresentGuidesRequired, true);
+        check_shared_depth(native::kPresentGuidesNever, false);
+        normalized_output = nullptr;
+        rate::DestroyPresentOutput(frontend);
         backend::client::modules.current = previous_module;
         flow = nullptr;
-        std::cout << "PASS DX12 NR forced flow with native FG motion and shared game depth\n";
+        std::cout << "PASS DX12 Present NR and XeFG shared scene depth, stale, Required and neutral bindings\n";
       }
       native::temporal_guide_estimation_enabled.store(false);
       // The capture's resource pointers above borrow the fixture's textures.

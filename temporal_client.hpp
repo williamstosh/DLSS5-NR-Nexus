@@ -609,6 +609,9 @@ struct GuideSubmission {
     std::shared_ptr<Dx12Context> source;
     std::shared_ptr<Reader> reader;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 3> inputs;
+    // Retaining the texture alone would not prevent another recording from
+    // writing the same private storage while this submission still reads it.
+    std::shared_ptr<ID3D12Resource> scene_depth_input;
     Microsoft::WRL::ComPtr<ID3D12Fence> input_fence;
     Microsoft::WRL::ComPtr<ID3D12Fence> submitted_camera_fence;
     SubmittedDx12 pending_commit;
@@ -899,6 +902,19 @@ struct GuideSubmission {
     }
   }
 
+  void ReleaseCompletedSceneDepth() noexcept {
+    if (!fence) return;
+    const auto completed = fence->GetCompletedValue();
+    if (completed == UINT64_MAX) return;
+    for (const auto& slot : slots) {
+      if (slot && slot->scene_depth_input && slot->fence_value && slot->fence_value <= std::min(completed, signaled)
+          && slot->ReaderRetired()) {
+        slot->inputs[2].Reset();
+        slot->scene_depth_input.reset();
+      }
+    }
+  }
+
   void ReleaseCompletedSourceColors(const Delivery& delivery) noexcept {
     CancelStaged();
     const auto completed = (fence != nullptr ? fence->GetCompletedValue() : UINT64_MAX);
@@ -935,6 +951,7 @@ struct GuideSubmission {
         slot->xefg_snapshot_commands.Reset();
         slot->xefg_snapshot.reset();
         slot->inputs = {};
+        slot->scene_depth_input.reset();
         slot->input_fence.Reset();
         slot->pending_commit = {};
         slot->fence_value = slot->guide_value = slot->edit_value = 0;
@@ -955,7 +972,7 @@ struct GuideSubmission {
               std::optional<DepthPolicy> depth_policy = std::nullopt, bool snapshot_for_xefg = false,
               bool early_camera_completion = false, bool native_only = false,
               const NativeStates* native_states = nullptr, const StagedNvof* staged = nullptr,
-              bool separate_flow = false) {
+              bool separate_flow = false, const std::shared_ptr<ID3D12Resource>& confirmed_scene_depth = {}) {
     if (read_point != nullptr) *read_point = {};
     if (owner == nullptr || frame.color == nullptr || delivery == nullptr) return false;
     if (staged_.context && !staged) {
@@ -1058,8 +1075,11 @@ struct GuideSubmission {
       slot.xefg_snapshot_commands.Reset();
       slot.xefg_snapshot.reset();
     }
+    // A direct scene read is the only supplied depth eligible for this
+    // early turn. The owner confirms its private input for the current S.
+    const bool scene_depth = frame.native_depth != nullptr && frame.native_depth == confirmed_scene_depth.get() && !frame.reset;
     bool snapshot_available = snapshot_for_xefg && edit == nullptr && !body_only
-        && depth_policy.has_value() && frame.native_motion == nullptr && frame.native_depth == nullptr
+        && depth_policy.has_value() && frame.native_motion == nullptr && (frame.native_depth == nullptr || scene_depth)
         && (slot.xefg_snapshot == nullptr || slot.xefg_snapshot.use_count() == 1);
     if (snapshot_available && slot.xefg_snapshot == nullptr) {
       try {
@@ -1209,6 +1229,7 @@ struct GuideSubmission {
     }
     slot.source = std::move(producer);
     slot.inputs = {frame.color, frame.native_motion, frame.native_depth};
+    slot.scene_depth_input = frame.native_depth == confirmed_scene_depth.get() ? confirmed_scene_depth : nullptr;
     slot.input_fence = input_fence;
     ID3D12CommandList* lists[]{slot.commands.Get()};
     const auto commit_camera = slot.source->module->commit_camera;
@@ -1246,6 +1267,8 @@ struct GuideSubmission {
 #endif
     // The early turn precedes the color edit. Seal a pair written on this queue.
     if (snapshot_available && adopted_policy.has_value()
+        && (!scene_depth || (depth_binding == DepthBindingDx12::NATIVE && result == Result::READY
+            && output.depth != frame.native_depth))
         && (motion_source == MotionSourceDx12::AMD_ESTIMATED || motion_source == MotionSourceDx12::NV_ESTIMATED)
         && output.motion_ready && output.depth_ready && output.motion != nullptr && output.depth != nullptr
         && frame.source_generation != 0 && frame.source_sequence != 0

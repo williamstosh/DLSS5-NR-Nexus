@@ -840,7 +840,46 @@ struct PresentStream {
   Microsoft::WRL::ComPtr<ID3D12CommandQueue> standalone_dx12_queue;
   uint64_t standalone_dx12_buffer_generation = 0;
   std::shared_ptr<native_guide_queue::GuideFrontend> standalone_dx12_guide_frontend;
+  std::shared_ptr<scene_feed::dx12::DepthRequest> standalone_depth_request;
+  scene_feed::dx12::FrameDepth standalone_depth12;
+  bool standalone_depth_hooks = false;
+
+  // The companion's NATIVE receipt describes a supplied texture. Stamp its
+  // game resource identity only for a submitted read of this snapshot.
+  bool AttributeSceneDepth12(temporal_backend::client::Delivery& delivery) const {
+    const auto& proof = standalone_depth12;
+    if (!proof.read || !proof.source.surface.depth_owner || !delivery.native_depth || !delivery.native_depth_convention_known
+        || delivery.native_depth_inverted != proof.source.reversed || !delivery.guides.depth_ready || !delivery.guides.depth
+        || !delivery.HasGuides(proof.source.frame.epoch, proof.source.frame.sequence)
+        || delivery.depth_binding != temporal_backend::client::DepthBindingDx12::NATIVE
+        || delivery.native_depth_source != reinterpret_cast<uintptr_t>(proof.read.packet->depth.Get())) return false;
+    const auto identity = renodx::utils::directx::NativeIdentity(static_cast<ID3D12Resource*>(proof.source.surface.depth_owner.get()));
+    if (!identity) return false;
+    delivery.native_depth_source = reinterpret_cast<uintptr_t>(identity);
+    delivery.discovered_depth = true;
+    return true;
+  }
+
+  bool MatchesSceneDepth12(const temporal_backend::client::Delivery& delivery, uint64_t epoch, uint64_t sequence) const {
+    if (!delivery.discovered_depth || !delivery.native_depth || !delivery.native_depth_convention_known
+        || delivery.depth_binding != temporal_backend::client::DepthBindingDx12::NATIVE
+        || !delivery.HasGuides(epoch, sequence) || !delivery.guides.depth_ready || !delivery.guides.depth) return false;
+    const auto& proof = standalone_depth12;
+    const auto& current = standalone_source;
+    if (!proof.read || !current.complete_scene || !current.Matches(temporal_frontend, proof.frame.application_color,
+          standalone_dx12_buffer_generation, proof.frame.application_attempt, epoch, sequence)
+        || proof.source.frame != temporal_backend::standalone_xefg_camera::FrameId{epoch, sequence}
+        || proof.read.packet->frontend_owner.lock() != standalone_dx12_guide_frontend
+        || delivery.native_depth_inverted != proof.source.reversed) return false;
+    auto* original = static_cast<ID3D12Resource*>(proof.source.surface.depth_owner.get());
+    return original && delivery.native_depth_source == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(original))
+        && proof.read.Resolve(standalone_dx12_queue.Get(), original, configuration_generation.load(std::memory_order_relaxed));
+  }
+
   void RetireDx12GuideFrontend() {
+    standalone_depth_request.reset();
+    standalone_depth12 = {};
+    standalone_depth_hooks = false;
     if (standalone_dx12_guide_frontend != nullptr) {
       standalone_dx12_guide_frontend->current.store(false, std::memory_order_release);
       standalone_dx12_guide_frontend.reset();
@@ -6068,9 +6107,14 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
   const bool bound_motion = (converted || needs_motion) && slot->temporal_output.motion_ready
       && slot->temporal_output.motion != nullptr
       && (!target.scene_force_flow || used_motion_source != temporal_backend::MotionSourceDx12::NATIVE);
+  // SR supplies its own D in the parameter block. A scene DSV travels
+  // through the normalized shared guides and still needs an explicit bind.
+  const bool bound_scene_depth = shared_guides && early_source_matches && !converted && needs_depth
+      && !target.temporal_native_depth && guide_delivery == &shared_source
+      && stream.MatchesSceneDepth12(shared_source, source_generation, source_sequence);
   const bool bound_depth = (converted || needs_depth) && slot->temporal_output.depth_ready
       && slot->temporal_output.depth != nullptr
-      && (converted || !(guide_delivery != nullptr ? guide_delivery->native_depth : temporal_native_depth));
+      && (converted || bound_scene_depth || !(guide_delivery != nullptr ? guide_delivery->native_depth : temporal_native_depth));
   if (bound_motion) {
     motion = slot->temporal_output.motion;
     block.Set(NVSDK_NGX_Parameter_MotionVectors, motion);
@@ -6142,7 +6186,10 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     }
     if (bound_motion || bound_depth) recording_target.spatial_frame = {};
     if (bound_motion) recording_target.scene_motion = scene_feed::MotionSource(used_motion_source);
-    if (bound_depth) recording_target.scene_depth = converted ? scene_feed::Source::GAME : scene_feed::Source::PLANE;
+    if (bound_depth) {
+      recording_target.scene_depth = converted ? scene_feed::Source::GAME
+          : bound_scene_depth ? scene_feed::Source::DISCOVERED : scene_feed::Source::PLANE;
+    }
     const bool accepted = ProcessInline(slot->list, handle, &block, &touched, &recording_target, &recording);
     if (target.scene_motion != scene_feed::Source::NONE) {
       written_color.scene_motion = recording_target.scene_motion;
@@ -7138,22 +7185,28 @@ inline void ForgetMediaColorResource(reshade::api::device* device, reshade::api:
   }
 }
 
+// Caller holds media_color_device_mutex. The descriptor slot can be copied
+// or reused, so only the host's current mapping can identify this write.
+inline reshade::api::resource CurrentMediaColorTarget(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE descriptor,
+                                                     reshade::api::device** device, ID3D12Device** native) {
+  if (descriptor.ptr == 0) return {};
+  const auto list_owner = media_color_lists.find(list);
+  if (list_owner == media_color_lists.end()) return {};
+  const auto owner = media_color_devices.find(list_owner->second);
+  if (owner == media_color_devices.end() || !owner->second.registered_targets.contains(descriptor.ptr)) return {};
+  if (device) *device = list_owner->second;
+  if (native) *native = owner->second.native;
+  return list_owner->second->get_resource_from_view({descriptor.ptr});
+}
+
 inline void RecordNativeMediaColorClear(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE descriptor,
                                         std::span<const D3D12_RECT> rects) {
-  if (descriptor.ptr == 0) return;
   std::shared_lock lock(media_color_device_mutex);
-  const auto list_owner = media_color_lists.find(list);
-  if (list_owner == media_color_lists.end()) return;
-  auto* device = list_owner->second;
-  const auto owner = media_color_devices.find(device);
-  if (owner == media_color_devices.end() || !owner->second.registered_targets.contains(descriptor.ptr)) return;
-  const reshade::api::resource_view view{descriptor.ptr};
-
-  // Registration only proves the host knows this slot. Resolve the actual
-  // current view through the host after native Clear; RTV copies can rebind it.
-  const auto resource = device->get_resource_from_view(view);
+  reshade::api::device* device = nullptr;
+  ID3D12Device* native = nullptr;
+  const auto resource = CurrentMediaColorTarget(list, descriptor, &device, &native);
   if (resource.handle == 0) return;
-  const auto view_desc = device->get_resource_view_desc(view);
+  const auto view_desc = device->get_resource_view_desc({descriptor.ptr});
   using View = reshade::api::resource_view_type;
   if (view_desc.type != View::texture_2d && view_desc.type != View::texture_2d_array
       && view_desc.type != View::texture_2d_multisample && view_desc.type != View::texture_2d_multisample_array) return;
@@ -7165,7 +7218,7 @@ inline void RecordNativeMediaColorClear(ID3D12GraphicsCommandList* list, D3D12_C
       || first >= desc.DepthOrArraySize) return;
   // ReShade's portable view description does not retain a plane index.
   D3D12_FEATURE_DATA_FORMAT_INFO format{.Format = desc.Format};
-  if (FAILED(owner->second.native->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &format, sizeof(format)))
+  if (FAILED(native->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &format, sizeof(format)))
       || format.PlaneCount != 1) return;
   lock.unlock();
   const auto inferred_default = view_desc.texture.layer_count == UINT32_MAX;
@@ -7187,6 +7240,15 @@ inline void STDMETHODCALLTYPE HookedNativeMediaColorClear(ID3D12GraphicsCommandL
   if (!clear_scope.outermost || SuppressCommandStateObservation()) return;
   CallbackScope callback;
   if (!callback) return;
+  if (temporal_backend::standalone_camera_source::observer.DepthArmed()) {
+    ID3D12Resource* destination = nullptr;
+    GuardHook([&] {
+      std::shared_lock lock(media_color_device_mutex);
+      const auto target = CurrentMediaColorTarget(list, descriptor, nullptr, nullptr);
+      destination = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(target.handle));
+    });
+    temporal_backend::standalone_camera_source::NativeDepthOverwrite(list, destination);
+  }
   GuardHook([&] { native_renderer::OnClear(list, descriptor.ptr); });
   if (!temporal_media::registry.HasBindings() || color == nullptr || (rect_count != 0 && rects == nullptr)
       || !HasNativeMediaRecordingReset(list)) return;
@@ -7201,6 +7263,8 @@ inline void STDMETHODCALLTYPE HookedNativeMediaBeginPass(ID3D12GraphicsCommandLi
   if (!clear_scope.outermost || SuppressCommandStateObservation()) return;
   CallbackScope callback;
   if (!callback) return;
+  // A raw render pass can suspend or discard attachments without any host event.
+  temporal_backend::standalone_camera_source::InvalidateDepthRecording(list);
   // No snapshot copies inside a render pass. Its attachments can still
   // replace the contents of an SDK input recorded by an earlier list.
   GuardHook([&] {
@@ -7223,6 +7287,9 @@ inline void STDMETHODCALLTYPE HookedMixedCopyResource(ID3D12GraphicsCommandList*
   real_mixed_copy_resource(list, destination, source);
   if (!copy_scope.outermost) return;
   CallbackScope callback;
+  if (callback && !SuppressCommandStateObservation()) {
+    temporal_backend::standalone_camera_source::NativeDepthOverwrite(list, destination);
+  }
   if (callback) GuardHook([&] {
     if (!SuppressCommandStateObservation() && HasNativeMediaRecordingReset(list)) {
       temporal_media::native_color_writes.Copy(list, source, destination, UINT32_MAX, UINT32_MAX, nullptr);
@@ -7256,6 +7323,9 @@ inline void STDMETHODCALLTYPE HookedMixedCopyRegion(ID3D12GraphicsCommandList* l
       && source->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && source->SubresourceIndex == 0
       && destination->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && destination->SubresourceIndex == 0;
   CallbackScope callback;
+  if (callback && !SuppressCommandStateObservation()) {
+    temporal_backend::standalone_camera_source::NativeDepthOverwrite(list, destination->pResource);
+  }
   if (callback) GuardHook([&] {
     if (x == 0 && y == 0 && z == 0 && source->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
         && destination->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && !SuppressCommandStateObservation()

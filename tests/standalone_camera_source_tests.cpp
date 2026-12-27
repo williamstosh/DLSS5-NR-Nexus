@@ -1406,6 +1406,152 @@ void TestD12FiniteBufferProvenance() {
         "a same-value local rewrite cannot revive a foreign-invalidated candidate in the same token");
 }
 
+void TestD12DepthObserver() {
+  namespace api = reshade::api;
+  api::depth_stencil_desc state;
+  state.depth_enable = true;
+  state.depth_write_mask = true;
+  state.depth_func = api::compare_op::greater_equal;
+  api::format d32 = api::format::d32_float, rgba = api::format::r8g8b8a8_unorm;
+  api::blend_desc blend;
+  api::shader_desc shader{.code = &rgba, .code_size = sizeof(rgba)};
+  const api::pipeline_subobject parts[] = {
+      {api::pipeline_subobject_type::pixel_shader, 1, &shader},
+      {api::pipeline_subobject_type::depth_stencil_state, 1, &state},
+      {api::pipeline_subobject_type::depth_stencil_format, 1, &d32},
+      {api::pipeline_subobject_type::render_target_formats, 1, &rgba},
+      {api::pipeline_subobject_type::blend_state, 1, &blend}};
+  Check(camera::internal::DepthWriteDirection(parts) == true, "D12 immutable PSO establishes reverse depth");
+  Check(!camera::internal::DepthWriteDirection(std::span{parts}.subspan(1)), "D12 missing pixel shader excludes color provenance");
+  state.depth_func = api::compare_op::less;
+  Check(camera::internal::DepthWriteDirection(parts) == false, "D12 conventional depth compares in the opposite direction");
+  state.depth_write_mask = false;
+  Check(!camera::internal::DepthWriteDirection(parts), "D12 read-only PSO cannot establish a depth writer");
+  state.depth_write_mask = true;
+  blend.render_target_write_mask[0] = 0;
+  Check(!camera::internal::DepthWriteDirection(parts), "D12 depth-only PSO cannot claim the displayed color");
+
+  D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = 1280, .Height = 720,
+                           .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R32_TYPELESS,
+                           .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+  auto color = desc;
+  color.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  color.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+  Check(camera::internal::WholeDepthTarget(desc, color), "D12 singleton typeless allocation can have a D32 view");
+  desc.Format = DXGI_FORMAT_D32_FLOAT;
+  Check(camera::internal::WholeDepthTarget(desc, color), "D12 singleton D32 allocation accepted");
+  desc.SampleDesc.Count = 2;
+  Check(!camera::internal::WholeDepthTarget(desc, color), "D12 MSAA depth excluded");
+  desc.SampleDesc.Count = 1;
+  desc.DepthOrArraySize = 2;
+  Check(!camera::internal::WholeDepthTarget(desc, color), "D12 array depth excluded");
+
+  enum class Fault { NONE, NORMAL, OFFSCREEN, CLEAR_CANCELLED, CLEAR_REPLACED, PREDICATED, NO_DRAW, WRONG_DIRECTION, SCISSOR, MISMATCHED_SIZE,
+                     SPLIT, COMMON, ALIAS, OVERWRITE, INDIRECT, DISCARDED, RERECORD, REPLAY, FOREIGN, OTHER_VIEW, RETIRED, RECYCLED,
+                     NATIVE_COLOR, NATIVE_DEPTH, NATIVE_UNKNOWN_RTV, NATIVE_UNRELATED, NATIVE_BEFORE_DRAW, NATIVE_AFTER_CLOSE,
+                     NATIVE_ALIAS_CLEAR, NATIVE_UNKNOWN_DSV };
+  const auto capture = [](Fault fault) {
+    constexpr uint64_t native = 1000, displayed = 2000;
+    constexpr camera::Viewport full{.width = 1280.f, .height = 720.f};
+    camera::Observer observe;
+    auto token = observe.Activate(SOURCE, false);
+    observe.AddList(LIST, native, SOURCE.device, ListKind::D12_DIRECT);
+    auto owner = std::shared_ptr<void>(reinterpret_cast<void*>(MAIN_DEPTH), [](void*) {});
+    const auto draw = [&] {
+      observe.BindViewport(LIST, full);
+      observe.BindDepth(LIST, MAIN_DSV, MAIN_DEPTH, owner);
+      observe.DrawGeometry(LIST);
+    };
+    draw();
+    observe.CloseList(LIST);
+    NativeBatch(&observe, SOURCE, true, native);
+    camera::FrameTarget target{.source = SOURCE, .frame = {.epoch = 1, .sequence = 1}, .viewport = full};
+    const auto previous = observe.SealFrame(token, target);
+    if (!previous) return false;
+    token = observe.Activate(SOURCE, false);
+    const std::array<uintptr_t, 2> buffers{displayed + 1, fault == Fault::OFFSCREEN ? displayed + 2 : displayed};
+    if (observe.ArmDepth(token, *previous, 0, buffers) || observe.ArmDepth(token, *previous, 12, {})
+        || !observe.ArmDepth(token, *previous, 12, buffers)) return false;
+    if (!observe.DepthArmed() || observe.CloseDepth(native)) return false;
+    observe.ResetList(LIST);
+    observe.DepthClearView(LIST, MAIN_DEPTH, MAIN_DSV);
+    if (fault != Fault::CLEAR_CANCELLED) observe.DepthClear(native, fault == Fault::CLEAR_REPLACED ? ALT_DSV : MAIN_DSV, fault != Fault::NORMAL);
+    observe.DepthPipeline(LIST, fault != Fault::WRONG_DIRECTION && fault != Fault::NORMAL);
+    observe.DepthScissor(LIST, fault == Fault::SCISSOR ? 800 : 1280, 720);
+    observe.DepthTargets(LIST, MAIN_DEPTH, MAIN_DSV, displayed, fault == Fault::MISMATCHED_SIZE ? 960 : 1280, 720);
+    if (fault == Fault::NATIVE_BEFORE_DRAW) observe.NativeDepthOverwrite(native, displayed);
+    draw();
+    if (fault != Fault::NO_DRAW) observe.DepthDraw(native, fault != Fault::PREDICATED);
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = {reinterpret_cast<ID3D12Resource*>(MAIN_DEPTH), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                          D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+    if (fault == Fault::SPLIT) barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
+    if (fault == Fault::COMMON) barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    observe.DepthBarriers(native, {&barrier, 1});
+    if (fault == Fault::ALIAS) {
+      barrier = {};
+      barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+      observe.DepthBarriers(native, {&barrier, 1});
+    }
+    if (fault == Fault::RECYCLED) observe.RemoveResource(SOURCE.device, displayed);
+    if (fault == Fault::OVERWRITE) observe.DepthOverwrite(LIST, displayed);
+    if (fault == Fault::NATIVE_COLOR) observe.NativeDepthOverwrite(native, displayed);
+    if (fault == Fault::NATIVE_DEPTH) observe.NativeDepthOverwrite(native, MAIN_DEPTH);
+    if (fault == Fault::NATIVE_UNKNOWN_RTV) observe.NativeDepthOverwrite(native, 0);
+    if (fault == Fault::NATIVE_UNRELATED) {
+      observe.NativeDepthOverwrite(native, displayed + 1);
+      observe.NativeDepthOverwrite(native + 1, displayed);
+      observe.DepthClearView(LIST, ALT_DEPTH, ALT_DSV);
+      observe.DepthClear(native, ALT_DSV, false);
+    }
+    if (fault == Fault::NATIVE_ALIAS_CLEAR) observe.DepthClearView(LIST, MAIN_DEPTH, ALT_DSV);
+    if (fault == Fault::NATIVE_ALIAS_CLEAR || fault == Fault::NATIVE_UNKNOWN_DSV) observe.DepthClear(native, ALT_DSV, true);
+    if (fault == Fault::DISCARDED) observe.InvalidateDepthRecording(native);
+    if (fault == Fault::INDIRECT) observe.IndirectCommands(LIST);
+    if (fault == Fault::OTHER_VIEW) {
+      observe.BindDepth(LIST, ALT_DSV, ALT_DEPTH);
+      observe.DrawGeometry(LIST);
+      target.depth_resource = MAIN_DEPTH;
+    }
+    const auto proof = observe.CloseDepth(native);
+    if (!proof) return false;
+    if (fault == Fault::RERECORD) {
+      observe.ResetList(LIST);
+      draw();
+    }
+    observe.CloseList(LIST);
+    if (fault == Fault::NATIVE_AFTER_CLOSE) observe.NativeDepthOverwrite(native, displayed);
+    NativeBatch(&observe, SOURCE, true, native);
+    if (fault == Fault::REPLAY) NativeBatch(&observe, SOURCE, true, native);
+    if (fault == Fault::FOREIGN) ForeignBatch(&observe, OTHER_QUEUE, native);
+    target.frame.sequence = 2;
+    const auto current = observe.SealFrame(token, target);
+    if (fault == Fault::RETIRED) observe.RemoveDepthView(SOURCE.device, MAIN_DSV);
+    if (!current || observe.DepthArmed() || proof->reversed != (fault != Fault::NORMAL)
+        || proof->state != barrier.Transition.StateAfter || proof->recording == 0 || proof->producer != native) return false;
+    return observe.ConfirmDepth(*proof, *current, 12, displayed)
+           && !observe.ConfirmDepth(*proof, *current, 13, displayed)
+           && !observe.ConfirmDepth(*proof, *current, 12, displayed + 1);
+  };
+  Check(capture(Fault::NONE), "D12 depth needs actual clear, draw, full transition, submission and displayed frame");
+  Check(capture(Fault::NORMAL), "D12 normal depth survives without a guessed jitter");
+  Check(capture(Fault::NATIVE_BEFORE_DRAW), "D12 prior color clear cannot revoke a later proven native draw");
+  Check(capture(Fault::NATIVE_UNRELATED), "D12 unrelated native destinations and lists do not revoke the displayed draw");
+  Check(!capture(Fault::OFFSCREEN), "D12 depth paired with offscreen color is rejected before a snapshot can be registered");
+  Check(!capture(Fault::NATIVE_COLOR), "D12 raw copy, resolve or clear replacing the displayed color invalidates depth");
+  Check(!capture(Fault::NATIVE_DEPTH), "D12 raw write to the DSV resource by any alias invalidates depth");
+  Check(!capture(Fault::NATIVE_UNKNOWN_RTV), "D12 raw RTV clear without a current mapping cannot preserve color proof");
+  Check(!capture(Fault::NATIVE_ALIAS_CLEAR), "D12 DSV clear using a second view of the source invalidates depth");
+  Check(!capture(Fault::NATIVE_UNKNOWN_DSV), "D12 raw DSV clear without a matching host event may alias the source");
+  Check(!capture(Fault::NATIVE_AFTER_CLOSE), "D12 submission rechecks the producing recording for late invalidation");
+  for (auto fault : {Fault::CLEAR_CANCELLED, Fault::CLEAR_REPLACED, Fault::PREDICATED, Fault::NO_DRAW, Fault::WRONG_DIRECTION,
+                     Fault::SCISSOR, Fault::MISMATCHED_SIZE, Fault::SPLIT, Fault::COMMON, Fault::ALIAS, Fault::OVERWRITE,
+                     Fault::INDIRECT, Fault::DISCARDED, Fault::RERECORD, Fault::REPLAY, Fault::FOREIGN, Fault::OTHER_VIEW, Fault::RETIRED, Fault::RECYCLED}) {
+    Check(!capture(fault), "D12 incomplete, ambiguous or invalidated depth fails closed");
+  }
+}
+
 void TestD12UnwrittenRangeProvenance() {
   camera::Observer observe;
   auto token = observe.Activate(SOURCE);
@@ -1472,6 +1618,7 @@ int main() {
   TestUnprovenSecondaryDiagnostics();
   TestReplayedListBudgetDiagnostics();
   TestD12ExecutionAndNativeDepth();
+  TestD12DepthObserver();
   TestD12FiniteBufferProvenance();
   TestD12UnwrittenRangeProvenance();
   std::cout << "Standalone camera source contracts: " << checks << " checks, " << failures << " failures\n";

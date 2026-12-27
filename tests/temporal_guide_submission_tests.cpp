@@ -2,6 +2,7 @@
 #include <d3dcompiler.h>
 #include <d3d12sdklayers.h>
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fstream>
@@ -241,9 +242,114 @@ void CheckDeferredNvof(d3d12_test::Gpu& gpu) {
   std::cout << "PASS WARP+MOCK deferred NVOF snapshot identity, ordering, cancellation and recovery\n";
 }
 
+void CheckEarlySceneDepth(d3d12_test::Gpu& gpu) {
+  using backend::MotionSourceDx12;
+  using backend::client::DepthBindingDx12;
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  auto color = gpu.Texture();
+  auto captured = gpu.Texture(8, 8, DXGI_FORMAT_R32_FLOAT, read);
+  struct Fixture {
+    ComPtr<ID3D12Resource> motion, depth;
+    MotionSourceDx12 origin = MotionSourceDx12::AMD_ESTIMATED;
+    bool stale = false;
+  } fixture{gpu.Texture(8, 8, DXGI_FORMAT_R16G16_FLOAT), gpu.Texture(8, 8, DXGI_FORMAT_R16_FLOAT)};
+  // Mock only the companion output. The production early copy, queue
+  // signal, slot lease and both texture readbacks run on WARP.
+  gpu.Write(fixture.motion.Get(), 0x2a);
+  gpu.Write(fixture.depth.Get(), 0x39);
+  gpu.Transition(fixture.motion.Get(), D3D12_RESOURCE_STATE_COMMON, read);
+  gpu.Transition(fixture.depth.Get(), D3D12_RESOURCE_STATE_COMMON, read);
+  gpu.Submit();
+  GuideSubmission submission;
+  backend::client::Delivery delivery;
+  delivery.context = std::make_shared<backend::client::Dx12Context>(
+      gpu.device.Get(), 8, 8, color->GetDesc().Format, backend::Shader{});
+  delivery.context->module = std::make_shared<backend::client::Module>();
+  delivery.context->native = &fixture;
+  auto& module = *delivery.context->module;
+  module.destroy = +[](void*) noexcept {};
+  module.commit = +[](void*, const backend::SubmittedDx12*) noexcept {};
+  module.record_shared_guides = +[](void* raw, const backend::FrameDx12* frame, backend::AmdFlowRefinement,
+      backend::OutputDx12* output, MotionSourceDx12* origin, backend::AmdFlowReceiptDx12*,
+      backend::StandaloneDepthPrefixDx12*, backend::DepthPolicy) noexcept {
+    const auto& state = *static_cast<Fixture*>(raw);
+    *origin = state.origin;
+    *output = {.result = backend::Result::READY, .motion = state.motion.Get(), .depth = state.depth.Get(),
+        .source_generation = frame->source_generation, .source_sequence = frame->source_sequence - state.stale,
+        .width = 8, .height = 8, .motion_ready = true, .depth_ready = true};
+    return output->result;
+  };
+  backend::FrameDx12 frame{.color = color.Get(), .source_generation = 4, .native_depth = captured.Get()};
+  const auto submit = [&](bool requested, ID3D12Resource* confirmed) {
+    ++frame.source_sequence;
+    auto lease = confirmed ? std::make_shared<ComPtr<ID3D12Resource>>(confirmed) : nullptr;
+    std::weak_ptr<ComPtr<ID3D12Resource>> storage = lease;
+    Check(submission.Submit(gpu.queue.Get(), frame, {}, &delivery, nullptr, 0, nullptr, {}, nullptr, nullptr,
+              {}, nullptr, nullptr, false, false, backend::DepthPolicy::FIXED_PLANE, requested, false, false,
+              nullptr, nullptr, false, std::shared_ptr<ID3D12Resource>(lease, confirmed)),
+          "guide delivery remains available independently of an early copy");
+    lease.reset();
+    Check(storage.expired() == (!confirmed || confirmed != frame.native_depth),
+          "only a matching depth input retains its snapshot lease on submit");
+    Wait({delivery.fence, delivery.value});
+    submission.ReleaseCompletedSceneDepth();
+    Check(storage.expired(), "a finished scene read can recycle before the guide ring wraps");
+    return delivery.xefg_snapshot;
+  };
+  const auto early = submit(true, captured.Get());
+  Check(early && early->source_epoch == frame.source_generation && early->source_sequence == frame.source_sequence
+            && early->fence == delivery.fence && early->value == delivery.value
+            && early->originals[0].Get() == delivery.guides.motion && early->originals[1].Get() == delivery.guides.depth
+            && early->images[0] != early->originals[0] && early->images[1] != early->originals[1]
+            && delivery.depth_binding == DepthBindingDx12::NATIVE && !delivery.HasNativeMotion(),
+        "estimated flow and normalized scene depth share one early guide receipt");
+  Check(!submit(false, captured.Get()) && !submit(true, nullptr) && !submit(true, color.Get()),
+        "no early copy for an unrequested, unconfirmed or mismatched supplied depth");
+  frame.reset = true;
+  Check(!submit(true, captured.Get()), "a discontinuity cannot reuse a scene depth claim");
+  frame.reset = false;
+  fixture.stale = true;
+  Check(!submit(true, captured.Get()), "a different companion sequence cannot publish an early pair");
+  fixture.stale = false;
+  fixture.origin = MotionSourceDx12::NATIVE;
+  Check(!submit(true, captured.Get()), "native motion retains its own handoff");
+  fixture.origin = MotionSourceDx12::NV_ESTIMATED;
+  Check(submit(true, captured.Get()) != nullptr, "NVOF has the same scene depth contract as AMD flow");
+  for (auto* source : {fixture.motion.Get(), fixture.depth.Get()}) {
+    gpu.Transition(source, read, D3D12_RESOURCE_STATE_COMMON);
+    gpu.Write(source, 0x11);
+    gpu.Transition(source, D3D12_RESOURCE_STATE_COMMON, read);
+  }
+  gpu.Submit();
+  for (auto slot = submission.next_guide_slot; slot != 0 && slot < backend::RING_SIZE; ++slot) submit(false, nullptr);
+  Check(submission.next_guide_slot == 0 && !submit(true, captured.Get()),
+        "the reader still owns the first early images at ring wrap");
+  frame.native_motion = fixture.motion.Get();
+  Check(!submit(true, captured.Get()), "supplied motion cannot enter through an estimated fallback");
+  frame.native_motion = nullptr;
+  frame.native_depth = fixture.depth.Get();
+  Check(!submit(true, fixture.depth.Get()), "raw depth must not stand in for the normalized companion output");
+  frame.native_depth = nullptr;
+  Check(submit(true, nullptr) && delivery.depth_binding == DepthBindingDx12::FIXED_PLANE,
+        "the existing plane-only handoff remains available");
+  for (size_t i = 0; i < early->images.size(); ++i) {
+    auto* image = early->images[i].Get();
+    const auto transfer = gpu.CreateTextureTransfer(image);
+    gpu.Transition(image, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu.RecordTextureReadback(image, transfer);
+    gpu.Transition(image, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    gpu.Submit();
+    const auto pixels = gpu.ReadTexture(transfer);
+    Check(!pixels.empty() && std::ranges::all_of(pixels, [i](uint8_t byte) { return byte == (i ? 0x39 : 0x2a); }),
+          "the early lease retains both original output patterns");
+  }
+  std::cout << "PASS WARP+MOCK early XeFG scene depth, source identity and retained guide lease\n";
+}
+
 void CheckCompletedSourceRetirement() {
   d3d12_test::Gpu gpu;
   CheckDeferredNvof(gpu);
+  CheckEarlySceneDepth(gpu);
   auto done_color = gpu.Texture(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM);
   auto pending_color = gpu.Texture(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM);
   auto protected_motion = gpu.Texture(32, 32, DXGI_FORMAT_R16G16_FLOAT);

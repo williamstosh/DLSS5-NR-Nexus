@@ -1046,6 +1046,17 @@ inline OutputIdentity MatchPresentColorOwner(const OutputIdentity& route, uintpt
   return owner->identity;
 }
 
+// Snapshot identifiers only. A later command-list Close can reject an
+// offscreen pass without taking the output lock or retaining swapchain buffers.
+inline size_t CopyPresentBufferIdentities(const OutputIdentity& route, uintptr_t current, std::span<uintptr_t> buffers) {
+  if (!route || !current) return 0;
+  std::shared_lock lock(internal::state.mutex);
+  const auto* owner = internal::FindPresentOwner(route.device, current);
+  if (!owner || internal::ResolvePresentOutput(*owner) != route || owner->back_buffers.size() > buffers.size()) return 0;
+  std::ranges::copy(owner->back_buffers, buffers.begin());
+  return owner->back_buffers.size();
+}
+
 // A registered source can resolve to a proxy view without being a swapchain
 // buffer itself. Preserve its exact physical owner across SDK view changes.
 inline OutputIdentity FindPresentColorOwnerForRoute(const OutputIdentity& route) {
