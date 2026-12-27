@@ -2,6 +2,7 @@
 #include <d3d11sdklayers.h>
 #include <DirectXPackedVector.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -45,6 +46,25 @@ T Sample(ID3D11DeviceContext* context, ID3D11Texture2D* texture, UINT x, UINT y)
   return value;
 }
 
+void CheckConvention() {
+  namespace policy = ::scene_feed::live_policy;
+  internal::MotionConvention convention;
+  // A tie with just one shifted axis cannot establish both axes, and
+  // textureless pairs must not keep a high-frequency probe running.
+  for (UINT i = 0; i < policy::kRejectAuditPairs; ++i) {
+    convention.Add({3000, 0, 200000, 0, 200000}, 5);
+  }
+  Check(!convention.Learning() && !convention.IncludesJitter() && !convention.Votes(), "ambiguous axis");
+  for (UINT i = 0; i < policy::kMinAuditPairs; ++i) {
+    convention.Add({3000, 0, 200000, 200000, 200000}, 5);
+  }
+  Check(!convention.IncludesJitter(), "one-sided jitter cannot settle the convention");
+  convention.Add({3000, 0, 200000, 200000, 200000}, 10);
+  Check(convention.IncludesJitter() == true, "resolve on a subsequent watch");
+  convention.Add({3000, 200000, 0, 200000, 200000}, 10);
+  Check(!convention.IncludesJitter() && convention.Learning(), "an opposite result revokes the convention");
+}
+
 void CheckOrientation(ID3D11DeviceContext* context, bool flipped) {
   namespace policy = ::scene_feed::live_policy;
   constexpr UINT WIDTH = 640, HEIGHT = 360;
@@ -76,12 +96,14 @@ void CheckOrientation(ID3D11DeviceContext* context, bool flipped) {
   MotionAudit audit;
   AuditedMotion out;
   const bool reverse_z = !flipped;
-  for (UINT i = 0; i <= policy::kMinOrientVotes + 1; ++i) {
+  const bool want_motion = !flipped;
+  const UINT settle = policy::kMinOrientVotes + (want_motion ? 1 : 0);
+  for (UINT i = 0; i <= settle; ++i) {
     pass.frame.sequence = i + 1;
-    Check(!audit.Observe(context, pass, fixture.resources, &out, reverse_z, true)
-              && out.depth && !out.motion_valid, "orientation without velocity");
+    Check(!audit.Observe(context, pass, fixture.resources, &out, reverse_z, true, nullptr, want_motion)
+              && out.depth && !out.motion_valid && !out.receipt_queued, "orientation without velocity");
     const float depth = Sample<float>(context, out.depth.Get(), 64, 28);
-    if (i <= policy::kMinOrientVotes) {
+    if (i < settle) {
       Check(!out.depth_orientation_known && !out.depth_flipped, "insufficient votes");
     } else {
       Check(out.depth_orientation_known && out.depth_flipped == flipped && !audit.FlipKnown()
@@ -97,7 +119,9 @@ void CheckOrientation(ID3D11DeviceContext* context, bool flipped) {
 
 void CheckReading(ID3D11DeviceContext* context, bool encoded) {
   namespace policy = ::scene_feed::live_policy;
-  constexpr UINT WIDTH = 640, HEIGHT = 360;
+  // The second fixture exercises both partially covered edges of a group.
+  const UINT WIDTH = (encoded ? 640u : 642u), HEIGHT = (encoded ? 360u : 362u);
+  const UINT threads = ((WIDTH + 7) / 8) * ((HEIGHT + 7) / 8) * 64;
   ComPtr<ID3D11Device> device;
   context->GetDevice(&device);
   ue4::test::Fixture fixture;
@@ -112,13 +136,13 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded) {
   // mirrored rows from an inverted sign. The left strip has no written data.
   std::vector<uint64_t> motion(WIDTH * HEIGHT);
   std::vector<uint32_t> color(WIDTH * HEIGHT);
-  const auto frame = [&](UINT t) {
+  const auto frame = [&](UINT t, int shift = 0) {
     for (UINT y = 0; y < HEIGHT; ++y) {
       for (UINT x = 0; x < WIDTH; ++x) {
         const int dx = (y < HEIGHT / 2 ? 4 : -6);
         const int dy = (y < HEIGHT / 2 ? 2 : 4);
-        const UINT a = (x + t * dx) >> 1;
-        const UINT b = (y + t * dy) >> 1;
+        const UINT a = (x + t * dx + shift) >> 1;
+        const UINT b = (y + t * dy + shift) >> 1;
         UINT noise = a * 0x219C8975u ^ b * 0xF32119DBu;
         noise ^= noise >> 13;
         noise *= 0x85EBCA6Bu;
@@ -219,11 +243,48 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded) {
               "independent depth follows current Z convention");
       }
     } else {
-      Check(delivered && out.motion_valid && out.coverage && !out.depth && audit.FlipKnown(), "learned encoding");
+      Check(delivered && out.motion_valid && !out.motion && !out.coverage && !out.depth
+                && !out.convention_known && !out.receipt_queued && audit.FlipKnown(),
+            "a learned encoding alone cannot deliver motion");
     }
   }
   Check(audit.Pairs() == policy::kMinAuditPairs && audit.BestRatio() < 0.1, "upstream proof threshold");
   Check(out.coverage_insufficient && out.no_data_share > 0, "empty strip detected");
+
+  // One case stores the raster step in the vectors themselves. In the
+  // other the images move by the step in addition to the stored vector.
+  // No Z convention is needed to independently attest the motion field.
+  const auto camera = [&](bool known, bool flipped) noexcept {
+    const float j = (pass.frame.sequence % 2 ? 1.f : -1.f);
+    const float y = (flipped ? -j : j);
+    return SceneCameraEvidence{.continuous = true, .phase_known = known && flipped == !encoded,
+                               .jitter_x = j, .jitter_y = y, .previous_jitter_x = -j, .previous_jitter_y = -y,
+                               .camera_pair = true};
+  };
+  const auto active_frame = [&]() {
+    ++pass.frame.sequence;
+    const int shift = (encoded || (pass.frame.sequence % 2) ? 0 : 2);
+    frame(static_cast<UINT>(pass.frame.sequence), shift);
+  };
+  for (UINT i = 0; i <= policy::kMinAuditPairs + 1; ++i) {
+    active_frame();
+    Check(audit.Observe(context, pass, resources, &out, std::nullopt, true, camera, true)
+              && out.phase_orientation_known && out.phase_flipped == !encoded
+              && !out.depth && !out.depth_orientation_known && out.width == WIDTH
+              && out.height == HEIGHT && out.frame.sequence == pass.frame.sequence, "motion independent of Z");
+    Sample<uint32_t>(context, resources.inputs[1].Get(), 0, 0);
+    if (i <= policy::kMinAuditPairs) {
+      Check(!out.convention_known && !out.motion && !out.coverage && !out.receipt_queued
+                && !audit.Poll(context, pass.frame.sequence, pass.frame.epoch), "no provisional motion before proof");
+    }
+  }
+  Check(out.convention_known && out.raw_includes_jitter == encoded && out.motion && out.coverage
+            && out.receipt_queued && audit.ConventionVotes() == policy::kMinAuditPairs, "raster convention");
+  const auto sparse = audit.Poll(context, pass.frame.sequence, pass.frame.epoch);
+  const UINT missing = HEIGHT * (encoded ? 32u : 34u);
+  Check(sparse && !sparse->motion && !sparse->coverage && !sparse->discovered_motion
+            && sparse->unknown_pixels == missing && sparse->native_pixels == WIDTH * HEIGHT - missing
+            && !sparse->reconstructed_pixels, "a mathematical camera cannot fill holes");
   Check(Sample<uint8_t>(context, out.coverage.Get(), 8, 32) == 0, "unwritten marker");
   if (encoded) {
     Check(Sample<uint8_t>(context, out.coverage.Get(), 64, 32) == 2, "explicit encoded zero is valid");
@@ -235,26 +296,64 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded) {
     Check(Sample<uint8_t>(context, out.coverage.Get(), 128, y) == 2, "native coverage");
     const auto uv = Sample<std::array<uint16_t, 2>>(context, out.motion.Get(), 128, y);
     using DirectX::PackedVector::XMConvertHalfToFloat;
-    Check(std::abs(XMConvertHalfToFloat(uv[0]) * WIDTH - (y < HEIGHT / 2 ? 4.f : -6.f)) < .04f
-              && std::abs(XMConvertHalfToFloat(uv[1]) * HEIGHT - (y < HEIGHT / 2 ? 2.f : 4.f)) < .04f,
+    const float phase_step = (encoded ? -2.f : 0.f);
+    Check(std::abs(XMConvertHalfToFloat(uv[0]) * WIDTH - (y < HEIGHT / 2 ? 4.f : -6.f) - phase_step) < .04f
+              && std::abs(XMConvertHalfToFloat(uv[1]) * HEIGHT - (y < HEIGHT / 2 ? 2.f : 4.f) - phase_step) < .04f,
           "current to previous UV");
   }
+  for (UINT y = 0; y < HEIGHT; ++y) {
+    auto* row = motion.data() + y * WIDTH;
+    std::fill_n(row, 32, row[128]);
+    row[96] = row[97] = row[128];
+  }
+  ComPtr<ID3D11DeviceContext> wrong_context;
+  Check(SUCCEEDED(device->CreateDeferredContext(0, &wrong_context)), "independent deferred context");
   D3D11_QUERY_DESC stats_desc{D3D11_QUERY_PIPELINE_STATISTICS, 0};
   ComPtr<ID3D11Query> stats;
   Check(SUCCEEDED(device->CreateQuery(&stats_desc, &stats)), "compute statistics");
   for (const bool reversed : {true, false}) {
-    ++pass.frame.sequence;
+    active_frame();
+    if (!reversed) {
+      // One hole on this frame must veto the previous full-coverage result.
+      motion[WIDTH * 23 + 19] = 0;
+    }
+    context->UpdateSubresource(resources.inputs[3].Get(), 0, nullptr, motion.data(), WIDTH * 8, 0);
     context->Begin(stats.Get());
-    Check(audit.Observe(context, pass, resources, &out, reversed, true) && out.depth
-              && out.depth_orientation_known && out.depth_flipped == !encoded, "known depth via motion");
+    Check(audit.Observe(context, pass, resources, &out, reversed, true, camera, true) && out.depth
+              && out.depth_orientation_known && out.depth_flipped == !encoded && out.receipt_queued, "known depth via motion");
     context->End(stats.Get());
+    const auto early = audit.Poll(context, pass.frame.sequence, pass.frame.epoch);
+    Check(!early || (early->frame.sequence == pass.frame.sequence && early->discovered_motion == reversed),
+          "an immediate poll is incomplete or belongs to this frame");
     Check(Sample<float>(context, out.depth.Get(), 100, 32) == (reversed ? .25f : .75f), "reverse Z conversion");
     D3D11_QUERY_DATA_PIPELINE_STATISTICS result{};
-    Check(context->GetData(stats.Get(), &result, sizeof(result), 0) == S_OK && result.CSInvocations == WIDTH * HEIGHT,
+    Check(context->GetData(stats.Get(), &result, sizeof(result), 0) == S_OK && result.CSInvocations == threads,
           "one combined pass for proven motion and depth");
     Check(audit.Pairs() == policy::kMinAuditPairs, "locked reading");
+    const auto sequence = pass.frame.sequence;
+    const auto epoch = pass.frame.epoch;
+    Check(!audit.Poll(wrong_context.Get(), sequence, epoch) && !audit.Poll(context, sequence, epoch + 1)
+              && !audit.Poll(context, sequence - 1, epoch), "receipt identity");
+    const auto receipt = audit.Poll(context, sequence, epoch);
+    Check(receipt && receipt->frame.sequence == sequence && receipt->frame.epoch == epoch
+              && receipt->width == WIDTH && receipt->height == HEIGHT && !receipt->reconstructed_pixels,
+          "receipt extent and timing");
+    if (reversed) {
+      Check(receipt->native_pixels == WIDTH * HEIGHT && !receipt->unknown_pixels && receipt->discovered_motion
+                && receipt->motion == out.motion && receipt->coverage == out.coverage, "only native complete field");
+      const auto again = audit.Poll(context, sequence, epoch);
+      Check(again && again->motion == receipt->motion, "another consumer of the same frame");
+    } else {
+      Check(!receipt->motion && !receipt->discovered_motion && receipt->unknown_pixels == 1
+                && receipt->native_pixels == WIDTH * HEIGHT - 1, "single new hole rejects delivery");
+    }
     check_state();
   }
+  active_frame();
+  Check(audit.Observe(context, pass, resources, &out, false, true, nullptr, !encoded)
+            && out.depth && out.depth_orientation_known && !out.convention_known && !out.receipt_queued
+            && !out.motion && !out.coverage && !audit.Poll(context, pass.frame.sequence - 1, pass.frame.epoch),
+        "lost phase or demand expires the receipt but retains proven depth");
   if (encoded) {
     // Keep the allocation, layout and shader unchanged. The accepted
     // reading now predicts the inverse of the new image at every watch.
@@ -274,8 +373,10 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded) {
       if (pass.frame.sequence == PERIOD) {
         context->Begin(stats.Get());
       }
-      const bool valid = audit.Observe(context, pass, resources, &out, true, true);
-      Check(valid == (pass.frame.sequence < LOSS_FRAME) && out.depth, "watch lifetime");
+      const bool want_motion = pass.frame.sequence >= PERIOD * 2;
+      const bool valid = audit.Observe(context, pass, resources, &out, false, true, nullptr, want_motion);
+      Check(valid == (pass.frame.sequence < LOSS_FRAME) && out.depth && !out.motion && !out.receipt_queued,
+            "only the row-order watch remains while depth depends on it");
       if (phase == 1) {
         Sample<float>(context, out.depth.Get(), 100, 32);
       }
@@ -292,6 +393,11 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded) {
     }
     Check(!out.motion_valid && !out.depth_orientation_known && audit.Losses() == 1
               && audit.WatchWindows() == policy::kLostWindows, "lost proof is not reused");
+  } else {
+    ++pass.frame.sequence;
+    Check(!audit.Observe(context, pass, resources, &out, std::nullopt, true, camera, false)
+              && !out.sample_observed && !out.depth && !out.receipt_queued && !audit.FlipKnown(),
+          "no motion demand or known depth releases the watch");
   }
   pass.frame.sequence += 2;
   Check(!audit.Observe(context, pass, resources, &out, true) && !out.depth && !out.motion
@@ -365,6 +471,7 @@ int main() try {
                                     nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)), "debug WARP");
   ComPtr<ID3D11InfoQueue> queue;
   Check(SUCCEEDED(device.As(&queue)), "debug queue");
+  CheckConvention();
   CheckOrientation(context.Get(), false);
   CheckOrientation(context.Get(), true);
   CheckReading(context.Get(), true);
