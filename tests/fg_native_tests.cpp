@@ -863,6 +863,8 @@ int RunNativeMenuGuideTest() {
       write_words(depth.Get(), depth_words);
       write_words(motion.Get(), motion_words);
       submit();
+      using Source = renodx::addons::dlss5::scene_feed::Source;
+      const auto& stage = native::stage_telemetry[static_cast<size_t>(renodx::addons::dlss5::stage_plan::Stage::PRESENT)];
       const auto verify = [&](uint32_t legacy, bool supply_motion, bool supply_depth,
                               bool read_motion, bool read_depth, uint32_t expected_depth) {
         native::present_guides.store(legacy);
@@ -875,6 +877,7 @@ int RunNativeMenuGuideTest() {
           bindings.emplace_back(native::GetD3D12Resource(block, "DLSSNR.MVec"),
                                 native::GetD3D12Resource(block, "DLSSNR.Depth"));
         };
+        const auto accepted = stage.accepted;
         record_base(false);
         model_parameter_observer = {};
         Check(bindings.size() == 2 && bindings[0] == bindings[1]
@@ -882,6 +885,11 @@ int RunNativeMenuGuideTest() {
                   && (bindings[0].first == motion.Get()) == read_motion
                   && (bindings[0].second == depth.Get()) == read_depth,
               "both native NR roles receive only the selected current SDK fields");
+        const auto& last = stage.last_evaluate;
+        Check(stage.accepted == accepted + 2 && last.api_returned && NVSDK_NGX_SUCCEED(last.result)
+                  && last.scene.usable && last.scene.motion == (read_motion ? Source::GAME : Source::NEUTRAL)
+                  && last.scene.depth == (read_depth ? Source::GAME : Source::PLANE),
+              "the accepted pre-FG NR observation follows the actual bindings, including mixed and forced inputs");
         Check(native::PreFgResource(&parameters, NVSDK_NGX_DLSSG_Parameter_MVecs) == sdk_motion
                   && native::PreFgResource(&parameters, NVSDK_NGX_DLSSG_Parameter_Depth) == sdk_depth,
               "NR partial and neutral bindings leave the FG SDK fields untouched");
@@ -903,10 +911,12 @@ int RunNativeMenuGuideTest() {
         verify(legacy, false, true, false, true, depth_words.front());
       }
       const auto before_repeat = model_calls;
+      const auto last_nr = stage.last_evaluate.sequence;
       parameters.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 2u);
       parameters.Set(NVSDK_NGX_DLSSG_Parameter_Depth, static_cast<ID3D12Resource*>(nullptr));
       Check(native::RunNativePreFg(gpu.list.Get(), &parameters, handle) == nullptr && model_calls == before_repeat
                 && stream.cached == nullptr, "MFG cannot replay a depth-only base after its SDK field was withdrawn");
+      Check(stage.last_evaluate.sequence == last_nr, "a rejected MFG repeat cannot renew an NR observation");
       submit();
       const auto estimation = native::temporal_guide_estimation_enabled.exchange(true);
       const auto motion_policy = native::scene_motion_comparison.exchange(1);

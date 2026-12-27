@@ -1297,6 +1297,9 @@ inline fg::Result Record(Stream* stream, Slot* slot, ID3D12GraphicsCommandList* 
     role.parameters.Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, use_app_motion ? input.jitter_y : 0.f);
     PresentTarget target = base;
     target.base_frame = base_frame;
+    // These sources belong to the NR evaluation, not a physical Present.
+    target.scene_motion = selected.motion;
+    target.scene_depth = selected.depth;
     target.look_native_motion = use_app_motion && !warm_neutral && input.motion == motion;
     const bool spatial_single_color = nr_foveated_enabled.load(std::memory_order_relaxed)
         && i == 0 && !has_hudless && !coupled_ui && input.ui == nullptr
