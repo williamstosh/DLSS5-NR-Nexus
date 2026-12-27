@@ -92,7 +92,7 @@ class D3DGuides {
       reader_ = producer.ReserveReader(delivery);
       if (reader_) {
         delivery_ = delivery;
-        if (delivery.HasNativeMotion() && (CarrierSrRequested() || (OwnsNr() && PreferEstimatedMotion()))) {
+        if (delivery.HasNativeMotion() && PreferEstimatedMotion()) {
           estimated_motion_ = producer.EstimatedMotion(delivery);
         }
         interval_ms_ = stream.application_interval_ms;
@@ -105,10 +105,6 @@ class D3DGuides {
 
   float IntervalMs() const noexcept { return interval_ms_; }
   SceneBase Scene() const noexcept { return scene_; }
-
-  const Delivery* ForUpscale(const Delivery* guides) const noexcept {
-    return guides == &delivery_ && estimated_motion_ ? &*estimated_motion_ : guides;
-  }
 
   void Submitted(ID3D12Fence* fence, uint64_t value) noexcept {
     scene_ = {};

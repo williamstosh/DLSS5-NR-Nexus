@@ -506,7 +506,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
     const auto acquire = [&](bool after_video) -> const temporal_backend::client::Delivery* {
       return api_ == sr::Api::VULKAN ? GuideScope::For(frame.application) : guides_.Acquire(frame, after_video);
     };
-    const auto* guides = split || (present_sr_ && active && upscale) ? acquire(false) : nullptr;
+    const auto* guides = split || (present_sr_ && active) ? acquire(false) : nullptr;
     if (!owns_nr) nr_.Reset();
     if (split) {
       // Never edit the retained complete base: a later dirty update may
@@ -528,7 +528,7 @@ class Output final : public temporal_backend::VideoOutputDx12 {
       // Also supplies the unmodified alpha and current-only pixels that the
       // RGB resolve intentionally leaves untouched. Never scale the NGX input.
       if (const auto hr = colors_.Fallback(frame, source); FAILED(hr)) return hr;
-      status = upscale_.Record(frame, device_.Get(), source, guides_.ForUpscale(guides), guides_.IntervalMs(),
+      status = upscale_.Record(frame, device_.Get(), source, guides, guides_.IntervalMs(),
           !accepted_signature_ || previous.before != latest_.before, latest_);
       latest_.reason = status.reason ? status.reason : "recorded";
       if (status.result == Result::READY) {
@@ -607,7 +607,8 @@ class Output final : public temporal_backend::VideoOutputDx12 {
         || previous.output_width != latest_.output_width || previous.output_height != latest_.output_height
         || previous.before != latest_.before || previous.after != latest_.after
         || previous.flow_deferred != latest_.flow_deferred || previous.reason != latest_.reason
-        || previous.preset != latest_.preset || previous.sr_motion != latest_.sr_motion || previous.sr_depth != latest_.sr_depth) {
+        || previous.preset != latest_.preset || previous.sr_motion != latest_.sr_motion || previous.sr_depth != latest_.sr_depth
+        || previous.measured_jitter != latest_.measured_jitter) {
       GuardHook([&] {
         const auto identity = feature_ ? feature_->Identity() : sr::RuntimeIdentity{};
         std::ostringstream message;
@@ -622,7 +623,10 @@ class Output final : public temporal_backend::VideoOutputDx12 {
                 << " deferred_wait=" << latest_.flow_deferred
                 << " result=" << (latest_.state == State::ACTIVE ? "recorded" : status.reason ? status.reason : "off")
                 << " sdk=0x" << std::hex << latest_.sdk_result << " hr=0x" << status.hresult << std::dec;
-        if (present_sr_) message << " depth=" << latest_.sr_depth << " jitter=experimental_zero preset=" << latest_.preset;
+        if (present_sr_) {
+          message << " depth=" << latest_.sr_depth << " jitter=" << (latest_.measured_jitter ? "measured" : "experimental_zero")
+                  << " preset=" << latest_.preset;
+        }
         if (identity) message << " runtime=" << identity.major << '.' << identity.minor << '.' << identity.patch;
         Log(reshade::log::level::info, message.str());
       });

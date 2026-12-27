@@ -2787,7 +2787,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   if (game_input && early_guides && (fg_guides || native_color)) {
     queue->flush_immediate_command_list();
     fg::xefg::WithOrdinaryPresentCommit(owner->second.event_access, [&]() {
-      SubmitGameFgGuides(stream, native_queue, frame, native_color, video_nr);
+      SubmitGameFgGuides(stream, native_queue, frame, native_color, video_guides);
       return stream.native_input.Matches(stream.temporal_frontend, stream.temporal_epoch, sequence);
     });
     // A Frayxel token authorizes color only. An attached video reader
@@ -2808,8 +2808,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   const bool virtual_view = xefg && !bridged && (early_guides || before_nr) && native_guides == nullptr
       && CanEstimateStandaloneFrame(stream, NativeIdentity(reinterpret_cast<IUnknown*>(queue->get_device()->get_native())), false);
   const auto* private_guides = (native_guides != nullptr ? native_guides->dx12_guide_read.get() : nullptr);
-  const bool carrier_sr = video_guides && video::CarrierSrRequested();
-  const bool force_flow = PreferEstimatedMotion() || (carrier_sr && !fg_guides && !video::OwnsNr());
+  const bool force_flow = PreferEstimatedMotion();
   if (native_guides != nullptr) {
     frame.native_motion = (private_guides != nullptr ? private_guides->motion.Get() : native_guides->motion);
     frame.native_depth = (private_guides != nullptr ? private_guides->depth.Get() : native_guides->depth);
@@ -3152,7 +3151,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         (xefg && !virtual_view && !stream.temporal_media_source.associated ? &kStandaloneCameraShader : nullptr),
         (before_nr ? &edit : nullptr), RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, &read_point,
         false, false, RequestedTemporalDepthPolicy(), snapshot_for_xefg, false, native_only,
-        nullptr, nullptr, carrier_sr && !force_flow, confirmed_scene_depth, video_nr);
+        nullptr, nullptr, false, confirmed_scene_depth, video_nr);
     if (sl_tags && read_point) {
       if (frame.native_motion) sl_tags->motion.MarkRead(read_point);
       if (depth_supplied) sl_tags->depth.MarkRead(read_point);

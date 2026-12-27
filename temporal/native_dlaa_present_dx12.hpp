@@ -47,8 +47,8 @@ struct PresentInputDx12 {
   // through this pointer to avoid falling back to synchronous Feature Create.
   ContextDx12** prepared_feature = nullptr;
   uint64_t prepared_source_generation = 0;
-  // Present SR supplies a larger, prefilled RTV in COMMON. The original
-  // image remains the input and stays untouched, including its alpha.
+  // The Carrier supplies a separate, prefilled RTV in COMMON even at 1:1.
+  // The original image remains untouched, including its alpha.
   ID3D12Resource* upscale_target = nullptr;
   int upscale_preset = 0;
 };
@@ -136,6 +136,14 @@ class PresentDx12 {
             .motion_low_resolution = true, .motion_includes_jitter = mv_has_jitter, .auto_exposure = hdr, .upscale = upscale};
   }
 
+  // NGX uses an empty upscale extent for DLAA, independently of whether
+  // the color owner supplied a separate render target.
+  static constexpr UpscaleDx12 OutputTarget(uint32_t width, uint32_t height,
+                                            uint32_t output_width, uint32_t output_height, int preset) {
+    return width == output_width && height == output_height
+        ? UpscaleDx12{.preset = preset} : UpscaleDx12{output_width, output_height, preset};
+  }
+
   PresentRecordDx12 Record(RuntimeDx12* runtime, const PresentInputDx12& input) {
     using namespace internal;
     const auto* source = input.source;
@@ -205,11 +213,13 @@ class PresentDx12 {
       return {.status = {.result = Result::INVALID_INPUT, .reason = "invalid_present_sr_preset"}};
     }
     if (input.upscale_target) {
+      const bool same_size = target.Width == desc.Width && target.Height == desc.Height;
       if (!whole || !is_texture(target) || !runtime->Owns(destination) || target.Format != desc.Format
-          || target.Width <= desc.Width || target.Height <= desc.Height || target.Width > UINT32_MAX) {
+          || destination == source->color || target.Width > UINT32_MAX
+          || (!same_size && (target.Width <= desc.Width || target.Height <= desc.Height))) {
         return {.status = {.result = Result::INVALID_INPUT, .reason = "invalid_present_sr_target"}};
       }
-      upscale = {static_cast<uint32_t>(target.Width), target.Height, input.upscale_preset};
+      upscale = OutputTarget(source_width, desc.Height, static_cast<uint32_t>(target.Width), target.Height, input.upscale_preset);
     }
     PresentConstantsDx12 constants{
         .width = (whole ? source_width : source->visible_width), .height = (whole ? desc.Height : source->visible_height), .x = source->visible_x, .y = source->visible_y, .source_width = source_width, .source_height = desc.Height, .guide_width = guides->width, .guide_height = guides->height};
@@ -354,8 +364,8 @@ class PresentDx12 {
       Transition(commands, destination, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
       // The pixel shader maps confidence in the output grid. The prepare
       // dispatch above used the original image grid for motion and depth.
-      constants.width = constants.source_width = upscale.width;
-      constants.height = constants.source_height = upscale.height;
+      constants.width = constants.source_width = static_cast<uint32_t>(target.Width);
+      constants.height = constants.source_height = target.Height;
     } else {
       Transition(commands, destination, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     }

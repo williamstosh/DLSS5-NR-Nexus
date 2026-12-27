@@ -6037,6 +6037,122 @@ void UnregisterOutputSampling() {
 #include "bridge_xefg_provider_cases.hpp"
 #include "bridge_xefg_warm_cases.hpp"
 
+// The SDK double validates its real parameter map and writes black into
+// the private inference surface. WARP then runs the actual RGB-only draw.
+static void CheckCarrierResolve(Gpu& gpu, const auto& submit, const auto& delivery, bool native_size) {
+  namespace nr = renodx::addons::dlss5;
+  namespace dlss = nr::native_dlaa;
+  namespace backend = nr::temporal_backend;
+  const auto& guides = delivery.guides;
+  const UINT width = guides.width, height = guides.height;
+  const UINT scale = native_size ? 1u : 2u;
+  const auto color = gpu.Texture(width, height);
+  ComPtr<ID3D12Resource> target;
+  Check(SUCCEEDED(backend::AllocateVideoColor(gpu.device.Get(), {width * scale, height * scale},
+      DXGI_FORMAT_R8G8B8A8_UNORM, &target)), "allocate a separate Carrier output");
+  gpu.Write(color.Get(), 0x53);
+  gpu.Write(target.Get(), 0x97);
+  static struct {
+    Gpu* gpu;
+    ID3D12Resource* color;
+    ID3D12Resource* motion;
+    ID3D12Resource* depth;
+    UINT width, height;
+    float x, y;
+    unsigned calls;
+  } model;
+  const bool supplied = delivery.motion_source == backend::MotionSourceDx12::NATIVE;
+  model = {&gpu, color.Get(), guides.motion, guides.depth, width * scale, height * scale,
+           supplied ? .25f : 0.f, supplied ? -.125f : 0.f};
+  dlss::RuntimeDx12 runtime{
+      .api = {.allocate = nr::bridge::AllocateOwnedParameters, .destroy_parameters = nr::bridge::DestroyOwnedParameters,
+              .scratch_size = +[](NVSDK_NGX_Feature, const NVSDK_NGX_Parameter*, size_t* bytes) {
+                *bytes = 0;
+                return NVSDK_NGX_Result_Success;
+              },
+              .create = +[](ID3D12GraphicsCommandList*, NVSDK_NGX_Feature feature,
+                            NVSDK_NGX_Parameter* params, NVSDK_NGX_Handle** handle) {
+                const bool same = model.color->GetDesc().Width == model.width;
+                if (feature != NVSDK_NGX_Feature_SuperSampling
+                    || native::GetUInt(params, NVSDK_NGX_Parameter_OutWidth) != model.width
+                    || native::GetUInt(params, NVSDK_NGX_Parameter_OutHeight) != model.height
+                    || (native::GetInt(params, NVSDK_NGX_Parameter_PerfQualityValue, -1)
+                        == NVSDK_NGX_PerfQuality_Value_DLAA) != same) return NVSDK_NGX_Result_FAIL_InvalidParameter;
+                *handle = reinterpret_cast<NVSDK_NGX_Handle*>(&model);
+                return NVSDK_NGX_Result_Success;
+              },
+              .evaluate = +[](ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* params,
+                              PFN_NVSDK_NGX_ProgressCallback) {
+                auto* result = native::GetD3D12Resource(params, NVSDK_NGX_Parameter_Output);
+                if (list != model.gpu->list.Get() || !result || result == model.color
+                    || result->GetDesc().Width != model.width || result->GetDesc().Height != model.height
+                    || native::GetD3D12Resource(params, NVSDK_NGX_Parameter_Color) != model.color
+                    || native::GetD3D12Resource(params, NVSDK_NGX_Parameter_MotionVectors) != model.motion
+                    || native::GetD3D12Resource(params, NVSDK_NGX_Parameter_Depth) != model.depth
+                    || native::GetFloat(params, NVSDK_NGX_Parameter_Jitter_Offset_X, 2.f) != model.x
+                    || native::GetFloat(params, NVSDK_NGX_Parameter_Jitter_Offset_Y, 2.f) != model.y) {
+                  return NVSDK_NGX_Result_FAIL_InvalidParameter;
+                }
+                ++model.calls;
+                model.gpu->Transition(result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+                model.gpu->Write(result, 0);
+                model.gpu->Transition(result, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                return NVSDK_NGX_Result_Success;
+              },
+              .release = +[](NVSDK_NGX_Handle*) { return NVSDK_NGX_Result_Success; }},
+      .device = gpu.device};
+  runtime.device_identity = runtime.Identity(gpu.device.Get());
+  const backend::FrameDx12 source{.commands = gpu.list.Get(), .color = color.Get(),
+      .color_state = D3D12_RESOURCE_STATE_COMMON, .color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+      .source_generation = guides.source_generation, .source_sequence = guides.source_sequence};
+  dlss::PresentInputDx12 input{
+      .commands = gpu.list.Get(), .queue = gpu.queue.Get(), .source = &source,
+      .shaders = {.prepare = {__temporal_native_dlaa_prepare.data(), __temporal_native_dlaa_prepare.size()},
+                  .vertex = {__temporal_native_dlaa_vertex.data(), __temporal_native_dlaa_vertex.size()},
+                  .pixel = {__temporal_native_dlaa_pixel.data(), __temporal_native_dlaa_pixel.size()}},
+      .recording = 1, .delta_ms = 16.67f, .upscale_target = target.Get(), .upscale_preset = native_size ? 13 : 11};
+  nr::sr::video::Observation status{.input_width = width, .input_height = height,
+                                    .output_width = model.width, .output_height = model.height};
+  Check(native::video::PresentSr::BindGuides(&delivery, status, input), "bind the current normalized pair");
+  dlss::PresentDx12 edit;
+  auto stale = guides;
+  --stale.source_sequence;
+  auto bad = input;
+  bad.guides = &stale;
+  Check(edit.Record(&runtime, bad).status.result == dlss::Result::BUSY && model.calls == 0,
+      "neither upscale nor DLAA accepts a stale guide pair");
+  auto alias = source;
+  alias.color = target.Get();
+  bad = input;
+  bad.source = &alias;
+  Check(edit.Record(&runtime, bad).status.result == dlss::Result::INVALID_INPUT && model.calls == 0,
+        "reject using the source itself as the Carrier destination");
+  const auto result = edit.Record(&runtime, input);
+  Check(result.status.result == dlss::Result::READY && result.recorded_rgb && result.needs_resolution
+            && result.bound_depth == guides.depth && model.calls == 1,
+        "the Carrier model receives the real color and selected M/D exactly once");
+  const auto read = [&](ID3D12Resource* image) {
+    auto copy = gpu.CreateTextureTransfer(image);
+    gpu.Transition(image, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    gpu.RecordTextureReadback(image, copy);
+    gpu.Transition(image, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    return copy;
+  };
+  const auto original = read(color.Get());
+  const auto output = read(target.Get());
+  submit();
+  Check(edit.Commit(1, gpu.fence.Get(), gpu.serial) && edit.Destroy().RetirementComplete() && runtime.outputs == 0,
+        "retire the Carrier edit on its real fence");
+  Check(std::ranges::all_of(gpu.ReadTexture(original), [](uint8_t b) { return b == 0x53; }),
+        "a separate render target preserves the source image");
+  const auto pixels = gpu.ReadTexture(output);
+  for (size_t pixel = 0; pixel < pixels.size(); pixel += 4) {
+    Check(!pixels[pixel] && !pixels[pixel + 1] && !pixels[pixel + 2] && pixels[pixel + 3] == 0x97,
+          "the Carrier draw covers the destination and preserves the prefilled alpha");
+  }
+  model = {};
+}
+
 int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool handoff_only,
                               bool ordinary_signal_loss_only, bool bridge_shared_provider,
                               bool bridge_original_warm, bool legacy_private_checks, bool bridge_fg_first, bool temporal_guides) {
@@ -7079,6 +7195,10 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
               ++frame.source_sequence;
               frame.native_motion = use_motion ? motion.Get() : nullptr;
               frame.native_depth = use_depth ? depth.Get() : nullptr;
+              frame.native_jitter_known = use_motion;
+              frame.motion_includes_jitter = use_motion;
+              frame.native_jitter_u = .25f / width;
+              frame.native_jitter_v = -.125f / height;
               probe = {};
               Check(lane.Submit(gpu.queue.Get(), frame, {}, &delivery, nullptr, 0, nullptr, {}, nullptr,
                         &edit, {}, nullptr, nullptr, false, false, backend::DepthPolicy::FIXED_PLANE, false, false, native_only)
@@ -7089,6 +7209,23 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                         && !lane.scene_motion_context,
                     "the Present edit binds each available game field and never starts a second flow producer");
               wait_present_fence(probe.fence, probe.value);
+              namespace nr = renodx::addons::dlss5;
+              nr::native_dlaa::PresentInputDx12 input;
+              nr::sr::video::Observation status{.input_width = width, .input_height = height};
+              Check(native::video::PresentSr::BindGuides(&delivery, status, input)
+                        && input.guides == &delivery.guides && input.guides->motion == probe.guides.motion
+                        && input.guides->depth == probe.guides.depth && input.motion_source == probe.motion
+                        && status.measured_jitter == use_motion
+                        && std::string_view(status.sr_motion) == (use_motion ? "native" : "amd")
+                        && std::string_view(status.sr_depth) == (use_depth ? "native" : "fixed_plane")
+                        && !lane.EstimatedMotion(delivery) && !lane.scene_motion_context,
+                    "Carrier SR shares game guides and estimates only missing motion without stale phase");
+              if (!native_only && use_depth) {
+                CheckCarrierResolve(gpu, submit, delivery, true);
+                CheckCarrierResolve(gpu, submit, delivery, false);
+                std::cout << "CARRIER_PRESENT_SR motion=" << status.sr_motion << " depth=" << status.sr_depth
+                          << " dlaa=1 upscale=2 original=preserved alpha=preserved model=mock\n";
+              }
             };
             bind(true, true);
             bind(true, false);

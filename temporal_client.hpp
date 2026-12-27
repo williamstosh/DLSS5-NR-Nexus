@@ -480,6 +480,9 @@ struct Delivery {
   bool discovered_motion = false;
   bool discovered_depth = false;
   bool game_motion_phase_known = false;
+  // Keep the measured raster phase with the normalized view. A missing
+  // depth field does not invalidate the motion field's sampling phase.
+  std::optional<std::array<float, 2>> raster_jitter_uv;
 
   bool HasSceneMotion() const {
     return reconstructed_motion || discovered_motion;
@@ -608,7 +611,6 @@ struct GuideSubmission {
     std::shared_ptr<Dx12Context> source;
     std::shared_ptr<Reader> reader;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 3> inputs;
-    std::array<float, 2> raster_jitter_uv{};
     // Retaining the texture alone would not prevent another recording from
     // writing the same private storage while this submission still reads it.
     std::shared_ptr<ID3D12Resource> scene_depth_input;
@@ -819,6 +821,7 @@ struct GuideSubmission {
       view.native_motion_source = 0;
       view.discovered_motion = false;
       view.game_motion_phase_known = false;
+      view.raster_jitter_uv.reset();
       view.xefg_snapshot.reset();
       return view;
     }
@@ -979,10 +982,10 @@ struct GuideSubmission {
       if (!renodx::utils::directx::SameNativeObject(slot->inputs[0].Get(), frame.color)) return false;
       frame.slot = index;
       frame.reset |= delivery.reset;
-      if (delivery.game_motion_phase_known) {
+      if (delivery.game_motion_phase_known && delivery.raster_jitter_uv) {
         frame.native_jitter_known = true;
-        frame.native_jitter_u = slot->raster_jitter_uv[0];
-        frame.native_jitter_v = slot->raster_jitter_uv[1];
+        frame.native_jitter_u = (*delivery.raster_jitter_uv)[0];
+        frame.native_jitter_v = (*delivery.raster_jitter_uv)[1];
       }
       if (!QueueSceneEdit(slot, frame, delivery.guides, delivery.motion_source, delivery.depth_binding,
                           edit, fence->GetCompletedValue())) return true;
@@ -1261,7 +1264,6 @@ struct GuideSubmission {
     }
     slot.source = std::move(producer);
     slot.inputs = {frame.color, frame.native_motion, frame.native_depth};
-    slot.raster_jitter_uv = {frame.native_jitter_u, frame.native_jitter_v};
     slot.scene_depth_input = frame.native_depth == confirmed_scene_depth.get() ? confirmed_scene_depth : nullptr;
     slot.input_fence = input_fence;
     ID3D12CommandList* lists[]{slot.commands.Get()};
@@ -1421,6 +1423,11 @@ struct GuideSubmission {
     delivery->discovered_motion = false;
     delivery->discovered_depth = false;
     delivery->game_motion_phase_known = false;
+    delivery->raster_jitter_uv.reset();
+    if (motion_source == MotionSourceDx12::NATIVE && frame.native_jitter_known
+        && std::isfinite(frame.native_jitter_u) && std::isfinite(frame.native_jitter_v)) {
+      delivery->raster_jitter_uv = std::array{frame.native_jitter_u, frame.native_jitter_v};
+    }
     delivery->native_depth = frame.native_depth != nullptr;
     delivery->native_depth_inverted = frame.native_depth_inverted;
     delivery->native_depth_convention_known = frame.native_depth != nullptr;

@@ -38,6 +38,12 @@ inline constexpr bool CanUpscale(uint32_t width, uint32_t height, uint32_t targe
   return width && height && target_width > width && target_height > height;
 }
 
+inline constexpr bool CanPresentSr(uint32_t width, uint32_t height, uint32_t target_width,
+                                   uint32_t target_height, bool allow_dlaa) noexcept {
+  return CanUpscale(width, height, target_width, target_height)
+      || (allow_dlaa && width && height && width == target_width && height == target_height);
+}
+
 enum class State : uint8_t { NOT_ATTACHED, PREPARING, ACTIVE, UNAVAILABLE, UNSUPPORTED, FAILED, BUSY, OFF };
 
 struct CarrierFrame {
@@ -58,6 +64,7 @@ struct Observation {
   int preset = 0;
   const char* sr_motion = "none";
   const char* sr_depth = "none";
+  bool measured_jitter = false;
   const char* reason = "not_attached";
   CarrierFrame carrier;
   int64_t accepted_ns = 0;
@@ -69,7 +76,7 @@ struct Observation {
         && carrier.window && carrier.window == current.window && carrier.generation && carrier.generation == current.generation
         && carrier.display_epoch && carrier.display_epoch == current.display_epoch
         && carrier.sequence && current.sequence >= carrier.sequence
-        && CanUpscale(input_width, input_height, output_width, output_height);
+        && CanPresentSr(input_width, input_height, output_width, output_height, true);
   }
 };
 

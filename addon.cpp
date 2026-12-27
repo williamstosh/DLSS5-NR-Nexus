@@ -109,7 +109,7 @@ extern "C" __declspec(dllexport) BOOL WINAPI NexusQueryCarrierOutputV1(
   if (nr::internal::hooks_enabled.load(std::memory_order_acquire)) {
     value.video = nr::sr::video::mode.load(std::memory_order_relaxed);
     if (nr::internal::video::CarrierSrRequested()
-        && nr::sr::video::CanUpscale(width, height, client.right, client.bottom)) value.video = 3;
+        && nr::sr::video::CanPresentSr(width, height, client.right, client.bottom, nr::sr::AllowPresentDlaa())) value.video = 3;
     value.hdr = nr::hdr::Requested();
     if (nr::internal::RequestedIndependentFgEnabled()) {
       const auto pending = nr::internal::pending_fg_startup_algorithm.load(std::memory_order_acquire);

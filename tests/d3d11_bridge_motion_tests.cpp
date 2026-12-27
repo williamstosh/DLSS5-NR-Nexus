@@ -2723,9 +2723,13 @@ int main(int argc, char** argv) {
           Check(borrowed && !borrowed->HasNativeMotion() && borrowed->guides.motion == scene_motion.Get()
                     && borrowed->native_depth && borrowed->guides.depth == twins.depth12,
               "video NR reserves the shared estimate and the current game depth");
-          const auto* upscale = video_guides.ForUpscale(borrowed);
-          Check(upscale && upscale->guides.motion == borrowed->guides.motion && upscale->guides.depth == twins.depth12,
-              "video SR can read the same motion and depth without recording another estimate");
+          renodx::addons::dlss5::native_dlaa::PresentInputDx12 upscale;
+          video::Observation carrier{.input_width = source_pair.current.region.width,
+                                     .input_height = source_pair.current.region.height};
+          Check(native::video::PresentSr::BindGuides(borrowed, carrier, upscale)
+                    && upscale.guides == &borrowed->guides && upscale.guides->motion == scene_motion.Get()
+                    && upscale.guides->depth == twins.depth12 && shared_records == 1 && secondary_records == 0,
+              "Carrier SR and video NR share one estimate and the actual game depth");
           namespace feed = renodx::addons::dlss5::scene_feed;
           const auto scene_base = video_guides.Scene();
           Check(scene_base.output == trial.application_output && scene_base.sequence == sequence,
@@ -2743,9 +2747,8 @@ int main(int argc, char** argv) {
           const auto report = [&](ID3D12Fence* fence, uint64_t point) {
             scene_base.Record(fence, point, feed::Consumer::NR, native::StandaloneMotionSource(*borrowed),
                               native::StandaloneDepthSource(*borrowed));
-            // Simulate a carrier-local depth override after its shared input selection.
-            scene_base.Record(fence, point, feed::Consumer::SR, native::StandaloneMotionSource(*upscale),
-                              feed::Source::DISCOVERED);
+            scene_base.Record(fence, point, feed::Consumer::SR, feed::MotionSource(upscale.motion_source),
+                              native::StandaloneDepthSource(*borrowed));
           };
           report(nullptr, 0);
           report(nullptr, UINT64_MAX);
@@ -2763,8 +2766,13 @@ int main(int argc, char** argv) {
           const auto sr_use = video_use(feed::Consumer::SR);
           Check(nr_use.count == 1 && nr_use.sequence == sequence && nr_use.motion == feed::Source::AMD
                     && nr_use.depth == feed::Source::GAME && sr_use.count == 1 && sr_use.sequence == sequence
-                    && sr_use.motion == feed::Source::AMD && sr_use.depth == feed::Source::DISCOVERED,
-                "Carrier SR can override depth without changing NR's depth or the shared flow");
+                    && sr_use.motion == feed::Source::AMD && sr_use.depth == feed::Source::GAME,
+                "Carrier SR keeps the same game depth as NR when no local substitute is needed");
+          scene_base.Record(video_tail.Get(), 1, feed::Consumer::SR, feed::MotionSource(upscale.motion_source),
+                            feed::Source::DISCOVERED);
+          Check(video_use(feed::Consumer::SR).depth == feed::Source::DISCOVERED
+                    && video_use(feed::Consumer::NR).depth == feed::Source::GAME,
+                "a Carrier-local depth receipt is confined to the SR reader");
           feed::Forget(scene_base.output);
           auto forced = close_base();
           Check(native::PrepareIndependentWindow(frontend.Get(), &source, &forced) && forced.enabled
@@ -2804,6 +2812,19 @@ int main(int argc, char** argv) {
                     && primary.HasNativePair(trial.temporal_epoch, sequence) && primary.guides.motion == twins.motion12
                     && override_flow->fence == primary.fence && override_flow->value == primary.value && secondary_records == 1,
                 "forced video NR reads only alternate motion while the FG protocol retains its original pair");
+          Check(native::video::PresentSr::BindGuides(override_flow, carrier, upscale)
+                    && upscale.guides->motion == scene_motion.Get() && upscale.guides->depth == twins.depth12,
+                "the explicit comparison uses the existing alternate motion and preserves depth");
+          video_guides.Submitted(nullptr, 0);
+          native::scene_motion_comparison.store(0);
+          const auto* retained_pair = video_guides.Acquire({.application = frontend.Get(), .application_color = backbuffer,
+              .queue = native::bridge.queue, .input = scene.color, .color_space = scene.color_space,
+              .buffer_generation = source.buffer_generation, .application_attempt = source.application_attempt}, false);
+          Check(native::video::PresentSr::BindGuides(retained_pair, carrier, upscale)
+                    && upscale.guides->motion == twins.motion12 && upscale.guides->depth == twins.depth12
+                    && upscale.motion_source == backend::MotionSourceDx12::NATIVE
+                    && retained_pair->HasNativePair(trial.temporal_epoch, sequence) && secondary_records == 1,
+                "the same slot keeps its game pair even when an alternate estimate is already available");
           video_guides.Submitted(nullptr, 0);
           native::present_guides.store(previous_guides);
           native::temporal_guide_estimation_enabled.store(previous_estimation);

@@ -3,7 +3,7 @@
 
 #include "../../bridge_params.hpp"
 #include "../../sr/video.hpp"
-#include "../../temporal/native_dlaa.hpp"
+#include "../../temporal/native_dlaa_present_dx12.hpp"
 #include "parity_receipt.hpp"
 
 namespace {
@@ -19,6 +19,13 @@ static_assert(video::CanUpscale(1152, 648, 1920, 1080));
 static_assert(!video::CanUpscale(1152, 648, 1152, 648));
 static_assert(!video::CanUpscale(1152, 648, 1920, 640));
 static_assert(!video::CanUpscale(0, 648, 1920, 1080));
+static_assert(video::CanPresentSr(1152, 648, 1920, 1080, false));
+static_assert(video::CanPresentSr(1152, 648, 1152, 648, true));
+static_assert(!video::CanPresentSr(1152, 648, 1152, 648, false));
+static_assert(!video::CanPresentSr(1152, 648, 1152, 1080, true));
+static_assert(!video::CanPresentSr(1152, 648, 1024, 576, true));
+static_assert(!video::CanPresentSr(0, 648, 0, 648, true));
+static_assert(!video::CanPresentSr(0, 0, 1920, 1080, true));
 
 int Read(const NVSDK_NGX_Parameter* parameters, const char* key) {
   int value = -1;
@@ -76,7 +83,7 @@ int main() {
   constexpr addon::sr::Settings recommended{.enabled = true, .preset = addon::sr::RECOMMENDED_PRESET};
   constexpr auto carrier = addon::sr::ResolveSettings(recommended, addon::sr::GameMode::UNKNOWN, {1152, 648}, {1920, 1080});
   dlss::ConfigurationDx12 config{.width = 1152, .height = 648, .hdr = false, .motion_low_resolution = true,
-      .auto_exposure = false, .upscale = {1920, 1080, carrier.preset}};
+      .auto_exposure = false, .upscale = dlss::PresentDx12::OutputTarget(1152, 648, 1920, 1080, carrier.preset)};
   if (dlss::ContextDx12::Create(&runtime, config, &context).result != dlss::Result::READY || !context
       || context->configuration != config || runtime.outputs != 1) return 1;
   // A resize can prepare the new feature while the old output is retiring.
@@ -100,7 +107,7 @@ int main() {
     if (dlss::ContextDx12::Create(&runtime, config, &context).result != dlss::Result::INVALID_INPUT
         || context || probes != 1 || runtime.outputs) return 3;
   }
-  config.upscale = {.preset = 13};
+  config.upscale = dlss::PresentDx12::OutputTarget(1152, 648, 1152, 648, 13);
   if (dlss::ContextDx12::Create(&runtime, config, &context).result != dlss::Result::READY || !context) return 4;
   if (!dlss::ContextDx12::Destroy(&context).RetirementComplete() || runtime.outputs || probes != 2) return 5;
   const video::CarrierFrame base{1, 2, 3, 4};
@@ -112,6 +119,12 @@ int main() {
       || sample.CurrentCarrier(base, 601, 100) || sample.CurrentCarrier({}, 500, 100)) return 10;
   sample.output_height = sample.input_height;
   if (sample.CurrentCarrier(base, 500, 100)) return 11;
+  sample.output_width = sample.input_width;
+  if (!sample.CurrentCarrier(base, 500, 100)) return 14;
+  sample.input_width = 0;
+  if (sample.CurrentCarrier(base, 500, 100)) return 15;
+  sample.input_width = 1152;
+  sample.output_width = 1920;
   sample.output_height = 1080;
   sample.accepted_ns = 0;
   if (sample.CurrentCarrier(base, 500, 100)) return 12;
@@ -121,7 +134,7 @@ int main() {
   video::present_sr.latest = {.state = video::State::ACTIVE, .accepted = 4};
   if (video::SnapshotPresentSr().accepted != 4 || video::Snapshot().state != video::State::NOT_ATTACHED
       || video::Snapshot().accepted || video::Requested()) return 6;
-  std::puts("NR_RELEASE_PARITY carrier-present-sr admission carrier=required guides=estimated dlaa=exclusive vsr=exclusive");
+  std::puts("NR_RELEASE_PARITY carrier-present-sr admission carrier=required sizes=upscale_or_native unknown=refused vsr=exclusive");
   std::printf("NR_RELEASE_PARITY carrier-present-sr scratch input=1152x648 upscale=1920x1080 preset=11 "
               "dlaa=1:1 invalid=refused probes=%u remaining=%u\n", probes, static_cast<unsigned>(runtime.outputs));
   std::printf("NR_RELEASE_PARITY carrier-present-sr isolation present=%llu vsr=%llu\n",

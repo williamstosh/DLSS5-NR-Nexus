@@ -39377,7 +39377,7 @@ inline void DrawCarrierSrStatus(const ui::PanelText& text, const sr::video::Obse
   } else if (!size.Valid()) {
     ImGui::TextWrapped("%s", text.Tr(status.state == State::OFF ? "Off" : "Waiting for first valid frame"));
   } else {
-    std::string order = "DLSS SR";
+    std::string order = size.NativeSize() ? "DLAA" : "DLSS SR";
     if (status.before) order = "NR x" + std::to_string(status.before) + " -> " + order;
     if (status.after) order += " -> NR x" + std::to_string(status.after);
     ImGui::TextWrapped("%ux%u -> %ux%u · %s", size.render_width, size.render_height,
@@ -39390,11 +39390,14 @@ inline void DrawCarrierSrStatus(const ui::PanelText& text, const sr::video::Obse
     ui::RowLabel("DLSS SR depth and motion", nullptr, true);
     ImGui::TextWrapped("%s · %s",
         text.Tr(depth == "native" || depth == "bridge_native" || depth == "bridge_before_clear" ? "Game depth"
+            : depth == "discovered" ? "Discovered"
             : depth == "current_or_plane" ? "Current depth or flat plane"
             : depth == "reprojected_or_plane" ? "Reprojected depth or flat plane"
             : depth == "fixed_plane" ? "Flat depth plane"
             : depth == "fallback_plane" ? "Fallback depth plane" : "Unconfirmed"),
-        text.Tr(motion == "nvof" ? "NVIDIA Optical Flow" : motion == "amd" ? "AMD FidelityFX" : "Unconfirmed"));
+        text.Tr(motion == "native" ? "Game or mod" : motion == "discovered" ? "Discovered"
+            : motion == "reconstructed" ? "Reconstructed"
+            : motion == "nvof" ? "NVIDIA Optical Flow" : motion == "amd" ? "AMD FidelityFX" : "Unconfirmed"));
   }
 }
 
