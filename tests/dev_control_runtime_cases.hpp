@@ -2325,12 +2325,33 @@
     auto wsi = std::make_shared<vk::NativeWsiDevice>();
     const auto config = completed.identity.configuration_generation;
     wsi->dev_classic_pass = wsi->dev_copyable_depth = config;
+    wsi->dispatch.game_queue = reinterpret_cast<VkQueue>(uintptr_t{0xCA9114});
+    const VkBaseInStructure pass_next{VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO};
+    const VkAttachmentDescription2 declared{.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
+        .flags = VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT, .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+        .samples = VK_SAMPLE_COUNT_1_BIT, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    const VkAttachmentReference2 reference{.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,
+        .attachment = 0, .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    const VkSubpassDescription2 subpass{.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2,
+        .pDepthStencilAttachment = &reference};
+    const VkRenderPassCreateInfo2 declared_pass{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
+        .pNext = &pass_next, .attachmentCount = 1, .pAttachments = &declared, .subpassCount = 1, .pSubpasses = &subpass};
+    using Site = vk::DevAttachmentSite;
+    auto& sites = wsi->dev_attachment_sites;
+    sites.Observe(config, {.step = Site::DEPTH, .area = {.extent = window->extent}, .exact = true,
+                           .depth = vk::DevDepthDeclaration::Describe(declared_pass)});
+    sites.Observe(config, {.step = Site::AREA, .area = {.extent = window->extent}, .exact = true});
+    sites.Observe(config, {.step = Site::VIEW, .area = {.extent = {1280, 720}}, .usage = 128});
+    sites.Observe(config, {.step = Site::VIEW, .area = {.extent = {640, 360}}, .usage = 256});
     check(vk::native_wsi_devices.emplace(device, wsi).second && vk::present_windows.windows.emplace(chain, window).second,
           "isolated Vulkan DEV output");
     auto& attachment = vk::attachment_depth_windows[{device, window->identity.generation}];
     attachment.configuration = config;
     attachment.discovery_generation = copy->discovery_generation;
     attachment.dev_accepted_acquire = attachment.dev_copy_requested_acquire = image.acquire_id;
+    attachment.dev_recorded_uses = 2;
+    attachment.dev_foreign_uses = 1;
     attachment.dev_submitted_uses = 1;
     attachment.dev_direction_known = true;
     const vk::AttachmentDepthUse observed{.key = 42, .extent = window->extent, .draws = 130, .clear = 0.f};
@@ -2346,6 +2367,14 @@
             && stages["native_sr_consumed"] == 7 && stages["present_write_submitted"] == 11,
         "Vulkan DEV evidence separates recorded stages, true game SR consumption and accepted Present submissions");
     const auto& depth = stages["attachment_depth"].at(0);
+    const auto& hits = depth.at("device_sites");
+    const auto& main_pass = hits.at("exact");
+    check(depth["device_game_queue"] && depth["recorded_uses"] == 2 && depth["foreign_uses"] == 1
+              && main_pass["reached"] == "depth" && main_pass["pass_next"] == static_cast<int>(pass_next.sType)
+              && main_pass["depth"]["format"] == static_cast<uint32_t>(declared.format)
+              && main_pass["depth"]["store"] == static_cast<uint32_t>(declared.storeOp)
+              && main_pass["depth"]["flags"] == declared.flags && hits["scaled"]["resource"]["usage"] == 128,
+          "DEV preserves a filtered declaration and the furthest, largest observation per size class");
     check(depth["output_generation"] == 811 && depth["device_classic_pass_seen"] && depth["device_copyable_depth_seen"]
               && depth["tracking"] && depth["accepted_acquire"] == 14 && depth["submitted_uses"] == 1
               && depth["selected"] && depth["tracked_targets"] == 1 && depth["copy_requested_acquire"] == 14
@@ -2363,7 +2392,8 @@
               && !paused["snapshot_recorded"] && !paused["snapshot_submitted"],
           "SDK silence does not inherit an earlier attachment snapshot");
     const auto stale_depth = control::VulkanAttachmentDepth(config + 1).at(0);
-    check(!stale_depth["tracking"] && !stale_depth["device_classic_pass_seen"] && !stale_depth.contains("accepted_acquire"),
+    check(!stale_depth["tracking"] && !stale_depth["device_classic_pass_seen"]
+              && !stale_depth.contains("accepted_acquire") && !stale_depth.contains("device_sites"),
           "a different configuration does not inherit the previous attachment diagnostics");
     vk::present_windows.windows.erase(chain);
     vk::native_wsi_devices.erase(device);

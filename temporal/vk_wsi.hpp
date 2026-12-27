@@ -8,6 +8,89 @@ struct DlaaLoaderContext {
   PFN_vkGetInstanceProcAddr get_instance_proc = nullptr;
 };
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+// Keep the source declaration even when the production metadata rejects it.
+// Numerics only: no application handles, borrowed pNext chains or views.
+struct DevDepthDeclaration {
+  uint32_t count = 0, index = VK_ATTACHMENT_UNUSED, format = 0, samples = 0, store = 0, flags = 0;
+  uint32_t final_layout = 0, reference_layout = 0, reference_aspects = 0, view_mask = 0;
+  int32_t pass_next = -1, subpass_next = -1, reference_next = -1, attachment_next = -1;
+  bool multiple = false;
+
+  template <typename Info>
+  static DevDepthDeclaration Describe(const Info& source) {
+    const auto next = [](const auto& value) -> int32_t {
+      if constexpr (requires { value.pNext; }) {
+        if (value.pNext) return static_cast<const VkBaseInStructure*>(value.pNext)->sType;
+      }
+      return -1;
+    };
+    DevDepthDeclaration result{.count = source.attachmentCount, .pass_next = next(source)};
+    if (!source.pAttachments || !source.pSubpasses) return result;
+    for (uint32_t i = 0; i < source.subpassCount; ++i) {
+      const auto& sub = source.pSubpasses[i];
+      if constexpr (requires { sub.viewMask; }) result.view_mask |= sub.viewMask;
+      if (result.subpass_next == -1) result.subpass_next = next(sub);
+      const auto* ref = sub.pDepthStencilAttachment;
+      if (!ref || ref->attachment >= source.attachmentCount) continue;
+      if (result.index != VK_ATTACHMENT_UNUSED) {
+        result.multiple |= result.index != ref->attachment;
+        continue;
+      }
+      const auto& desc = source.pAttachments[ref->attachment];
+      result.index = ref->attachment;
+      result.format = desc.format;
+      result.samples = desc.samples;
+      result.store = desc.storeOp;
+      result.flags = desc.flags;
+      result.final_layout = desc.finalLayout;
+      result.reference_layout = ref->layout;
+      if constexpr (requires { ref->aspectMask; }) result.reference_aspects = ref->aspectMask;
+      result.reference_next = next(*ref);
+      result.attachment_next = next(desc);
+    }
+    return result;
+  }
+};
+
+struct DevAttachmentSite {
+  enum Step : uint32_t { BEGIN, SCAN, AREA, PASS, DEPTH, REGISTERED_PASS, FRAMEBUFFER, VIEW, COPYABLE };
+  Step step = BEGIN;
+  VkRect2D area{};
+  bool exact = false;
+  DevDepthDeclaration depth;
+  uint32_t view_format = 0, aspects = 0, mip = 0, layer = 0;
+  uint32_t type = 0, usage = 0, width = 0, height = 0, levels = 0, layers = 0, samples = 0;
+  bool writable = false, layout_ok = false, copy_src = false;
+};
+
+struct DevAttachmentSites {
+  struct Sample {
+    std::atomic_uint64_t configuration{UINT64_MAX}, rank{0};
+    DevAttachmentSite value;
+  };
+  std::array<Sample, 3> samples;
+  mutable std::mutex mutex;
+
+  // One furthest hit per size class. Do not lock on repeat draws or let
+  // later small passes replace the matching output's evidence.
+  void Observe(uint64_t configuration, const DevAttachmentSite& site) {
+    auto& best = samples[site.step < DevAttachmentSite::AREA ? 0 : site.exact ? 2 : 1];
+    const auto rank = (uint64_t{site.step} << 48) + uint64_t{site.area.extent.width} * site.area.extent.height;
+    const auto current = [&] {
+      return best.configuration.load(std::memory_order_relaxed) == configuration
+          && best.rank.load(std::memory_order_relaxed) >= rank;
+    };
+    if (current()) return;
+    std::unique_lock lock(mutex, std::try_to_lock);
+    if (!lock || current()) return;
+    best.value = site;
+    best.rank.store(rank, std::memory_order_relaxed);
+    best.configuration.store(configuration, std::memory_order_relaxed);
+  }
+};
+#endif
+
 struct NativeWsiDevice {
   temporal::vulkan::DeviceDispatch dispatch;
   PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR native_capabilities = nullptr;
@@ -28,6 +111,7 @@ struct NativeWsiDevice {
   // Begin has a device, not yet an unambiguous output. Stamp a configuration
   // once instead of counting every pass on every command buffer.
   std::atomic_uint64_t dev_classic_pass{UINT64_MAX}, dev_copyable_depth{UINT64_MAX};
+  DevAttachmentSites dev_attachment_sites;
 #endif
   std::once_flag core_timeline_validation;
   bool core_timeline_proven = false;
@@ -266,6 +350,9 @@ struct GuideSubmitProof {
   std::atomic_bool recording_ended{false};
   std::atomic_uint32_t original_submissions{0};
   bool attachment_depth = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  std::atomic_bool dev_foreign_attachment{false};
+#endif
 };
 struct GuideSubmissions {
   std::shared_mutex mutex;
@@ -313,6 +400,9 @@ struct GuideSubmissions {
           if (queue != proof->expected) {
             // Replaying the attachment copy overwrites its buffer. The
             // previous queue receipt no longer describes those contents.
+#if defined(NR_NEXUS_DEV_CONTROL)
+            if (proof->attachment_depth) proof->dev_foreign_attachment.store(true, std::memory_order_relaxed);
+#endif
             if (proof->attachment_depth) proof->latest.store(0, std::memory_order_release);
             continue;
           }

@@ -499,6 +499,14 @@ $out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode rea
 - `tracking` 表示该输出有当前配置的观察状态。`sdk_silence_remaining` 是游戏 SDK 提供深度后剩余的暂停帧数。`submitted_uses` 是最近一次已接受图像（`accepted_acquire`）送入学习的已提交用途数。`tracked_targets` 和 `selected` 分别给出保留的候选数和是否已选中目标。
 - `copy_requested_acquire` 是最近一次请求复制的图像序号，零表示尚无请求。`copy_direction_known` 记录该次能否自动判断深度方向。`snapshot_recorded`、`snapshot_submitted` 分别表示最近一次已接受图像有快照录制、截至采样已有预期队列的提交凭据。实际模型采用的深度仍看同一配置的 `groups[].depth`。
 
+- `device_game_queue` 表示设备已识别游戏队列。看 `accepted_acquire` 对应的学习输入时，`recorded_uses` 统计检查过的同序号录制，`foreign_uses` 统计其中有其他队列提交且没有当前预期队列凭据的录制。未进入学习时两项均为零。
+
+用同一个 `--mode read --sr-status` 请求查看 `device_sites`。这是当前配置下同一设备观察到的通道，不能据此归属到某次提交。`exact` 的渲染区域与匹配输出同尺寸，`scaled` 是其他通过场景尺寸检查的区域，`other` 包含未扫描或未匹配的区域。各组优先保留走得最远的样本，同一步保留面积最大者。读 `reached` 时按以下顺序判断。
+
+- `begin` 已进入经典通道回调，`scan` 已进入扫描，`area` 已匹配活动输出区域。若停在此处，尚未查到通道声明。
+- `pass` 已有声明，`depth` 已有深度引用，`registered` 已通过通道登记，`framebuffer` 已取得对应附件，`view` 已取得视图与资源描述，`copyable` 已通过复制条件。
+- `area` 依次为 x、y、宽、高。`depth` 给出首个深度引用及附件的 Vulkan 原值，`*_next` 记录对应扩展链首个 sType，缺失为 -1。`view.layout_ok` 按附件格式、最终布局与视图的 aspect 掩码检查。`resource.usage` 为 ReShade 的资源用途掩码，`copy_source` 表示含复制源用途。
+
 #### 同一游戏实例的超分回执
 
 `--mode read --sr-status` 只读 Scene Feed 与当前 SR 状态，可用于上述两款游戏及《巫师 3》Steam 版的脚本进档。测试《巫师 3》时将 `prepare` 返回的目录直接作为受保护的 `run-fg-acceptance.ps1 -RestoreInstallation -Scenario smoke` 的 `-OutputRoot`，并传入同一采集脚本、候选和存档。该入口不启用标记绘制或 ETW。

@@ -1727,7 +1727,7 @@ struct AttachmentDepthWindow {
   uint64_t discovery_generation = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
   uint64_t dev_accepted_acquire = 0, dev_copy_requested_acquire = 0;
-  size_t dev_submitted_uses = 0;
+  size_t dev_submitted_uses = 0, dev_recorded_uses = 0, dev_foreign_uses = 0;
   bool dev_direction_known = false;
 #endif
 };
@@ -1769,6 +1769,9 @@ inline void AdvanceAttachmentDepthFrame(const temporal_backend::vulkan::Window& 
     state = {.configuration = configuration, .discovery_generation = discovery_generation};
   }
   std::vector<AttachmentDepthUse> submitted;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  state.dev_recorded_uses = state.dev_foreign_uses = 0;
+#endif
   if (!sdk_depth_fed && !state.pending.empty()) {
     // Native Submit provides order between command buffers. The stable sort
     // keeps the pass order inside a single recording.
@@ -1776,9 +1779,15 @@ inline void AdvanceAttachmentDepthFrame(const temporal_backend::vulkan::Window& 
     ordered.reserve(state.pending.size());
     for (const auto& entry : state.pending) {
       if (entry.acquire != acquire) continue;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++state.dev_recorded_uses;
+#endif
       if (const auto serial = entry.recording->latest.load(std::memory_order_acquire)) {
         ordered.emplace_back(serial, entry.use);
       }
+#if defined(NR_NEXUS_DEV_CONTROL)
+      else if (entry.recording->dev_foreign_attachment.load(std::memory_order_relaxed)) ++state.dev_foreign_uses;
+#endif
     }
     std::ranges::stable_sort(ordered, {}, &std::pair<uint64_t, AttachmentDepthUse>::first);
     submitted.reserve(ordered.size());
@@ -1885,16 +1894,32 @@ inline void BeginNativeDepthPass(VkCommandBuffer commands, VkRenderPassBeginInfo
       if (observed.load(std::memory_order_relaxed) != current) observed.store(current, std::memory_order_relaxed);
     };
     stamp(owner->dev_classic_pass);
+    struct Visit {
+      DevAttachmentSites& sites;
+      uint64_t configuration;
+      DevAttachmentSite sample;
+      ~Visit() { sites.Observe(configuration, sample); }
+    } visit{owner->dev_attachment_sites, configuration_generation.load(std::memory_order_relaxed), {.area = info.renderArea}};
+    auto& site = visit.sample;
 #endif
     bool attach_depth = false;
     if (attachment_depth_observing.load(std::memory_order_relaxed) && owner->dispatch.game_queue && WantsAttachmentDepth()) {
       std::scoped_lock census_lock(attachment_depth_mutex);
       const auto configuration = configuration_generation.load(std::memory_order_relaxed);
       const auto discovery = scene_feed::Generation();
+#if defined(NR_NEXUS_DEV_CONTROL)
+      site.step = DevAttachmentSite::SCAN;
+#endif
       // Begin checks whether work is wanted without entering a window lock
       // under command_lists_mutex. End resolves and pins the actual owner.
       attach_depth = std::ranges::any_of(attachment_depth_windows, [&](const auto& entry) {
         const auto& [window, state] = entry;
+#if defined(NR_NEXUS_DEV_CONTROL)
+        const auto output = state.census.Output();
+        if (window.first == dev && state.census.Ready() && state.configuration == configuration
+            && state.discovery_generation == discovery && output.width == info.renderArea.extent.width
+            && output.height == info.renderArea.extent.height) site.exact = true;
+#endif
         return window.first == dev && state.census.Covers(info.renderArea.extent)
             && state.configuration == configuration && state.discovery_generation == discovery;
       });
@@ -1902,6 +1927,17 @@ inline void BeginNativeDepthPass(VkCommandBuffer commands, VkRenderPassBeginInfo
     if (!owner->native_depth_layout_observed && !attach_depth) return;
     std::shared_lock meta(native_depth_pass.mutex);
     const auto pass=native_depth_pass.passes.find({dev,original});
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (attach_depth) {
+      site.step = DevAttachmentSite::AREA;
+      const auto declaration = native_depth_pass.dev_declarations.find({dev, original});
+      if (declaration != native_depth_pass.dev_declarations.end()) {
+        site.depth = declaration->second;
+        site.step = site.depth.index == VK_ATTACHMENT_UNUSED ? DevAttachmentSite::PASS : DevAttachmentSite::DEPTH;
+      }
+      if (pass != native_depth_pass.passes.end()) site.step = DevAttachmentSite::REGISTERED_PASS;
+    }
+#endif
     if(pass==native_depth_pass.passes.end()) return;
     std::span<const VkImageView> attachments;
     if(auto fb=native_depth_pass.buffers.find({dev,info.framebuffer});fb!=native_depth_pass.buffers.end()) {
@@ -1916,6 +1952,9 @@ inline void BeginNativeDepthPass(VkCommandBuffer commands, VkRenderPassBeginInfo
     }
     for (const auto& a:pass->second) {
       if(a.index>=attachments.size()) continue;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (attach_depth) site.step = DevAttachmentSite::FRAMEBUFFER;
+#endif
       const auto view=native_depth_pass.views.find({dev,attachments[a.index]});
       if(view==native_depth_pass.views.end()) continue;
       const auto& v=view->second;
@@ -1935,8 +1974,29 @@ inline void BeginNativeDepthPass(VkCommandBuffer commands, VkRenderPassBeginInfo
       }
       using namespace reshade::api;
       const auto& area = info.renderArea;
-      if (!attach_depth || !a.writable || a.samples != VK_SAMPLE_COUNT_1_BIT || v.format != a.format
-          || !temporal_backend::vulkan::AttachmentDepthLayout(a.format, a.final_layout, v.range.aspectMask)
+      const bool layout_ok = attach_depth && temporal_backend::vulkan::AttachmentDepthLayout(a.format, a.final_layout, v.range.aspectMask);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (attach_depth) {
+        site.step = DevAttachmentSite::VIEW;
+        site.writable = a.writable;
+        site.view_format = v.format;
+        site.aspects = v.range.aspectMask;
+        site.mip = v.range.baseMipLevel;
+        site.layer = v.range.baseArrayLayer;
+        site.layout_ok = layout_ok;
+        site.type = static_cast<uint32_t>(desc.type);
+        site.usage = static_cast<uint32_t>(desc.usage);
+        site.copy_src = (desc.usage & resource_usage::copy_source) != 0;
+        if (desc.type == resource_type::texture_2d) {
+          site.width = desc.texture.width;
+          site.height = desc.texture.height;
+          site.levels = desc.texture.levels;
+          site.layers = desc.texture.depth_or_layers;
+          site.samples = desc.texture.samples;
+        }
+      }
+#endif
+      if (!layout_ok || !a.writable || a.samples != VK_SAMPLE_COUNT_1_BIT || v.format != a.format
           || a.separate_stencil || desc.type != resource_type::texture_2d || desc.texture.samples != 1
           || desc.texture.levels != 1 || desc.texture.depth_or_layers != 1 || (desc.usage & resource_usage::copy_source) == 0
           || v.range.baseMipLevel || v.range.baseArrayLayer || area.offset.x < 0 || area.offset.y < 0
@@ -1945,6 +2005,7 @@ inline void BeginNativeDepthPass(VkCommandBuffer commands, VkRenderPassBeginInfo
                           area.extent.width, area.extent.height, desc.texture.width, desc.texture.height)) continue;
 #if defined(NR_NEXUS_DEV_CONTROL)
       stamp(owner->dev_copyable_depth);
+      site.step = DevAttachmentSite::COPYABLE;
 #endif
       auto& candidate = sh->attachment_depth_pass;
       candidate = {.image = v.image, .view = {reinterpret_cast<uint64_t>(attachments[a.index])},

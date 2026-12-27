@@ -29,6 +29,9 @@ struct NativeDepthPassMetadata {
   struct View { VkImage image; VkFormat format; VkImageSubresourceRange range; };
   std::shared_mutex mutex;
   std::map<std::pair<VkDevice,VkRenderPass>,std::vector<Attachment>> passes;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  std::map<std::pair<VkDevice, VkRenderPass>, DevDepthDeclaration> dev_declarations;
+#endif
   std::map<std::pair<VkDevice,VkFramebuffer>,std::vector<VkImageView>> buffers;
   std::map<std::pair<VkDevice,VkImageView>,View> views;
 };
@@ -46,6 +49,9 @@ inline void ForgetNativeDepthDevice(VkDevice device) {
   std::unique_lock lock(native_depth_pass.mutex);
   const auto same=[&](const auto& entry) {return entry.first.first==device;};
   std::erase_if(native_depth_pass.passes,same);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  std::erase_if(native_depth_pass.dev_declarations, same);
+#endif
   std::erase_if(native_depth_pass.buffers,same);
   std::erase_if(native_depth_pass.views,same);
 }
@@ -120,6 +126,15 @@ inline VkResult CreateAlternateRenderPass(Fn create, VkDevice device, const Info
   const auto result = create(device, original, allocator, pass);
   if (result==VK_SUCCESS && original && pass) {
     try { RememberNativeDepthPass(device,*pass,*original); } catch (...) {}
+#if defined(NR_NEXUS_DEV_CONTROL)
+    try {
+      const auto declaration = DevDepthDeclaration::Describe(*original);
+      std::unique_lock lock(native_depth_pass.mutex);
+      if (native_depth_pass.dev_declarations.size() < 4096) {
+        native_depth_pass.dev_declarations.insert_or_assign({device, *pass}, declaration);
+      }
+    } catch (...) {}
+#endif
   }
   // Engines can create a render-pass layout before creating their first
   // window. Prepare the compatible form on a device with an actual reserved
@@ -218,6 +233,9 @@ inline void VKAPI_CALL HookedNativeDestroyRenderPass(VkDevice device, VkRenderPa
   {
     std::unique_lock lock(native_depth_pass.mutex);
     native_depth_pass.passes.erase({device,pass});
+#if defined(NR_NEXUS_DEV_CONTROL)
+    native_depth_pass.dev_declarations.erase({device, pass});
+#endif
   }
   destroy(device, pass, allocator);
 }

@@ -1660,6 +1660,9 @@ void CheckAttachmentOutputIsolation(const addon::vk::PresentWindow& window) {
     Check(owner::SubmittedPresentGuides(slot, exact).depth.buffer, "the intended queue submitted the attachment");
     owner::guide_submissions.Submitted(other, commands);
     Check(!owner::SubmittedPresentGuides(slot, exact).depth.buffer, "a later write by another queue replaces the snapshot");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    Check(copy->proof->dev_foreign_attachment.load(), "the observer distinguishes a foreign submission from no submit");
+#endif
     owner::guide_submissions.Submitted(queue, commands);
     Check(owner::SubmittedPresentGuides(slot, exact).depth.buffer, "a fresh expected-queue write owns the buffer again");
     owner::guide_submissions.Retire(commands);
@@ -2387,6 +2390,15 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
                 && bool(shadow->attachment_depth_recording) == observing
                 && (!observing || !shadow->attachment_depth_recording->latest.load()),
             "only enabled non-SDK observation records draws and waits for this queue");
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (observing) {
+        const auto& hit = owner->dev_attachment_sites.samples[2];
+        Check(hit.configuration.load() == addon::configuration_generation.load()
+                  && hit.value.step == addon::vk::DevAttachmentSite::COPYABLE
+                  && hit.value.depth.store == VK_ATTACHMENT_STORE_OP_STORE && hit.value.layout_ok && hit.value.copy_src,
+              "DEV reports the exact registered pass, view layout and real transfer usage");
+      }
+#endif
     }
     Check(!addon::vk::SubmittedPresentGuides(acquired, exact).depth.buffer,
           "an unsubmitted attachment cannot supply depth");

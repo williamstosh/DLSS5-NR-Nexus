@@ -48,6 +48,7 @@ class AttachmentDepthCensus {
 
   bool Ready() const noexcept { return enabled_ && sdk_silence_ == 0; }
 #if defined(NR_NEXUS_DEV_CONTROL)
+  VkExtent2D Output() const noexcept { return output_; }
   uint32_t SdkSilenceRemaining() const noexcept { return sdk_silence_; }
   size_t TrackedTargets() const noexcept { return targets_.size(); }
   bool HasSelection() const noexcept { return selected_ != 0; }

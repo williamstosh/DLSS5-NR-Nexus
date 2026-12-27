@@ -95,6 +95,40 @@ inline Json ProcessIdentityState() {
       {"process_created", process_known ? Json(std::to_string((uint64_t{created.dwHighDateTime} << 32) | created.dwLowDateTime)) : Json(nullptr)}};
 }
 
+inline void AppendVulkanAttachmentSites(Json& row, const vk::NativeWsiDevice& owner, uint64_t configuration) {
+  using Site = vk::DevAttachmentSite;
+  constexpr const char* bins[] = {"other", "scaled", "exact"};
+  constexpr const char* steps[] = {"begin", "scan", "area", "pass", "depth", "registered", "framebuffer", "view", "copyable"};
+  row["device_game_queue"] = owner.dispatch.game_queue != VK_NULL_HANDLE;
+  const auto& sites = owner.dev_attachment_sites;
+  std::unique_lock lock(sites.mutex, std::try_to_lock);
+  if (!lock) return;
+  for (size_t i = 0; i < sites.samples.size(); ++i) {
+    const auto& hit = sites.samples[i];
+    if (hit.configuration.load(std::memory_order_relaxed) != configuration) continue;
+    const auto& site = hit.value;
+    const auto& area = site.area;
+    auto& item = row["device_sites"][bins[i]];
+    item = {{"reached", steps[site.step]}, {"area", {area.offset.x, area.offset.y, area.extent.width, area.extent.height}}};
+    if (site.step < Site::PASS) continue;
+    const auto& d = site.depth;
+    item["attachments"] = d.count;
+    item["pass_next"] = d.pass_next;
+    if (d.index != VK_ATTACHMENT_UNUSED) {
+      item["depth"] = {{"index", d.index}, {"multiple", d.multiple}, {"format", d.format},
+          {"store", d.store}, {"flags", d.flags}, {"samples", d.samples}, {"final_layout", d.final_layout},
+          {"reference_layout", d.reference_layout}, {"reference_aspects", d.reference_aspects}, {"view_mask", d.view_mask},
+          {"subpass_next", d.subpass_next}, {"reference_next", d.reference_next}, {"attachment_next", d.attachment_next}};
+    }
+    if (site.step >= Site::VIEW) {
+      item["view"] = {{"format", site.view_format}, {"aspects", site.aspects}, {"mip", site.mip}, {"layer", site.layer},
+          {"writable", site.writable}, {"layout_ok", site.layout_ok}};
+      item["resource"] = {{"type", site.type}, {"usage", site.usage}, {"copy_source", site.copy_src},
+          {"size", {site.width, site.height}}, {"levels", site.levels}, {"layers", site.layers}, {"samples", site.samples}};
+    }
+  }
+}
+
 // Sample only on explicit DEV requests. Missing sections mean unavailable,
 // including when a producer is updating that section during this request.
 inline Json VulkanAttachmentDepth(uint64_t configuration) {
@@ -114,6 +148,7 @@ inline Json VulkanAttachmentDepth(uint64_t configuration) {
           const auto& owner = *device->second;
           row["device_classic_pass_seen"] = owner.dev_classic_pass.load(std::memory_order_relaxed) == configuration;
           row["device_copyable_depth_seen"] = owner.dev_copyable_depth.load(std::memory_order_relaxed) == configuration;
+          AppendVulkanAttachmentSites(row, owner, configuration);
         }
       }
     }
@@ -129,6 +164,7 @@ inline Json VulkanAttachmentDepth(uint64_t configuration) {
       const auto& state = entry->second;
       acquire = state.dev_accepted_acquire;
       row.update({{"accepted_acquire", acquire}, {"submitted_uses", state.dev_submitted_uses},
+          {"recorded_uses", state.dev_recorded_uses}, {"foreign_uses", state.dev_foreign_uses},
           {"sdk_silence_remaining", state.census.SdkSilenceRemaining()}, {"tracked_targets", state.census.TrackedTargets()},
           {"selected", state.census.HasSelection()}, {"copy_requested_acquire", state.dev_copy_requested_acquire}});
       if (state.dev_copy_requested_acquire) row["copy_direction_known"] = state.dev_direction_known;
