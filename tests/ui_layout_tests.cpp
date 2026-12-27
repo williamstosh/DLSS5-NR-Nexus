@@ -96,6 +96,19 @@ int main() {
     }
     check(contrast(palette.text_primary, palette.node_selected) >= 4.5f,
           "selected processing node retains readable text");
+    check(palette.control_rounding == ui::tokens::kRadiusControl
+          && palette.card_rounding == ui::tokens::kRadiusCard
+          && palette.row_gap == ui::tokens::kRowGap,
+          "the seven public themes share geometry");
+    for (float game_luma : {0.f, 1.f}) {
+      const float alpha = palette.bg_window.w;
+      const ImVec4 composite(palette.bg_window.x * alpha + game_luma * (1.f - alpha),
+                             palette.bg_window.y * alpha + game_luma * (1.f - alpha),
+                             palette.bg_window.z * alpha + game_luma * (1.f - alpha), 1.f);
+      check(contrast(palette.text_primary, composite) >= 4.5f
+            && contrast(palette.text_secondary, composite) >= 4.5f,
+            "the translucent base retains both text roles over black and white");
+    }
     for (const ImVec4 background : {palette.bg_window, palette.bg_card}) {
       check(contrast(palette.MetricValueColor(), background) >= 4.5f,
             "theme-tinted monitor digits retain normal-text contrast on panels and cards");
