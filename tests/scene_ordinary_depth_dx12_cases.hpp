@@ -96,6 +96,24 @@ struct Geometry {
           && SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))
           && SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)))
           && SUCCEEDED(list->Close()), "ordinary geometry command list");
+    if (packed) {
+      // The auxiliary render target does not change the first depth plane.
+      pso.NumRenderTargets = 2;
+      pso.RTVFormats[1] = DXGI_FORMAT_R16G16_FLOAT;
+      for (const auto format : {DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_D24_UNORM_S8_UINT}) {
+        pso.DSVFormat = format;
+        ComPtr<ID3D12PipelineState> mrt;
+        Check(SUCCEEDED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&mrt))), "ordinary MRT pipeline");
+        camera::mrt::Register(mrt.Get(), pso);
+        const auto binding = camera::mrt::Binding(mrt.Get());
+        if (format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
+          Check(binding && binding->reversed && binding->color == fixture::FORMAT && binding->auxiliary == pso.RTVFormats[1],
+                "MRT accepts the same float depth plane as the single-target path");
+        } else {
+          Check(!binding, "a packed UNORM depth plane cannot be read as float");
+        }
+      }
+    }
   }
 
   void Submit(Gpu& gpu, ID3D12Resource* color, UINT phase) {

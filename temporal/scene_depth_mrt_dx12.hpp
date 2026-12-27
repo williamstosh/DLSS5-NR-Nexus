@@ -7,6 +7,7 @@
 #include <span>
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/d3d12_bindings.h"
+#include "scene_depth_copy_dx12.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::standalone_camera_source::mrt {
 
@@ -65,7 +66,7 @@ inline constexpr GUID kPipelineTag = {0xee61b730, 0x388c, 0x469b, {0x8d, 0x8d, 0
 inline void Register(ID3D12PipelineState* state, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) {
   const auto& depth = desc.DepthStencilState;
   if (!state || desc.NumRenderTargets != 2 || !Color(desc.RTVFormats[0]) || !Auxiliary(desc.RTVFormats[1])
-      || desc.DSVFormat != DXGI_FORMAT_D32_FLOAT || desc.SampleDesc.Count != 1 || !(desc.SampleMask & 1)
+      || !scene_feed::dx12::FloatDepthView(desc.DSVFormat) || desc.SampleDesc.Count != 1 || !(desc.SampleMask & 1)
       || desc.PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
       || desc.BlendState.AlphaToCoverageEnable || (desc.BlendState.RenderTarget[0].RenderTargetWriteMask & 7) != 7
       || desc.HS.BytecodeLength || desc.DS.BytecodeLength || desc.GS.BytecodeLength
