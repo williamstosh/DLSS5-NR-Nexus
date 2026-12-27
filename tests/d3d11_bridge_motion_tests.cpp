@@ -3395,6 +3395,9 @@ int main(int argc, char** argv) {
           ~RestoreCopySlot() { renodx::utils::vtable::Uninstall(slot); }
         } restore_copy_slot{.slot = &copy_slot};
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+        const auto creation_begin = native::bridge_nr_history.count;
+#endif
         uint32_t warm_copies = 0;
         uint64_t warm_waits = 0;
         uint64_t warm_wait_ns = 0;
@@ -3414,6 +3417,19 @@ int main(int argc, char** argv) {
         std::cout << "BRIDGE_ORDINARY_WATCHDOG warm_model_calls=" << model_calls << " warm_copies=" << warm_copies
                   << " completion_waits=" << warm_waits << " completion_wait_ns=" << warm_wait_ns << '\n';
         Check(model_calls == 1 && warm_copies == 1, "completed ordinary NR issues one observed game Output copy");
+#if defined(NR_NEXUS_DEV_CONTROL)
+        const auto bridge_probe = native::dev_control::SceneCapture({{"id", "bridge-create"}, {"action", "read"}})
+                                      .at("scene_feed").at("nr_dx11_bridge");
+        Check(!bridge_probe.at("recent").empty(), "DEV retains a completed Bridge create observation");
+        const auto& creation = bridge_probe.at("recent").back();
+        Check(bridge_probe.at("count") > creation_begin && creation.at("sequence") == bridge_probe.at("count")
+                  && creation.at("stage") == "Upscaled" && creation.at("created") == true
+                  && creation.at("started_ns") > 0 && creation.at("duration_ns") >= 0
+                  && creation.at("source_generation") == native::features.at(handle).source_generation
+                  && creation.at("layout") != 0 && creation.at("extent").at(0) != 0 && creation.at("issued") == true
+                  && bridge_probe.at("wait_ns") == native::bridge_completion_wait_ns,
+              "DEV reports an actual Bridge model creation and existing CPU wait counters");
+#endif
         Check(std::memcmp(warm_pixels.data(), original.data(), 3 * sizeof(uint16_t)) != 0,
             "completed ordinary NR changes game Output RGB");
 

@@ -806,20 +806,57 @@ inline Json SceneCapture(const Json& request) {
     }
     // Process-wide last SDK acceptance per D3D stage. Do not attribute it to
     // any swapchain or turn it into a GPU, delivery or display receipt.
-    const auto stages = []() -> std::optional<decltype(stage_telemetry)> {
+    struct BridgeSnapshot {
+      BridgeNrHistory history;
+      decltype(bridge_cpu_timing) cpu;
+      uint64_t waits, wait_ns, failures;
+    } bridge_snapshot{};
+    const auto stages = [&]() -> std::optional<decltype(stage_telemetry)> {
       // Only this DEV pipe worker waits. A double NR pass can occupy most
       // of a frame. Never wait on the renderer or synthesize an old snapshot.
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
       do {
         RuntimeTryLock lock(runtime_mutex);
-        if (lock.owns_lock()) return stage_telemetry;
+        if (lock.owns_lock()) {
+          bridge_snapshot = {bridge_nr_history, bridge_cpu_timing, bridge_completion_waits,
+                             bridge_completion_wait_ns, bridge_completion_failures};
+          return stage_telemetry;
+        }
         Sleep(1);
       } while (std::chrono::steady_clock::now() < deadline);
       return {};
     }();
     const auto now = SteadyNowNs();
     result["nr_stages"] = nullptr;
+    result["nr_dx11_bridge"] = nullptr;
     if (stages) {
+      const auto& history = bridge_snapshot.history;
+      Json recent = Json::array();
+      const auto retained = std::min<uint64_t>(history.count, history.recent.size());
+      for (uint64_t index = history.count - retained; index < history.count; ++index) {
+        const auto& create = history.recent[index % history.recent.size()];
+        recent.push_back({
+            {"sequence", index + 1}, {"stage", stage_plan::Name(create.stage)}, {"pass", create.pass},
+            {"source_generation", create.source_generation}, {"sr_token", create.sr_token},
+            {"configuration", create.configuration}, {"layout", create.layout},
+            {"started_ns", create.started_ns}, {"duration_ns", create.duration_ns},
+            {"extent", create.extent}, {"flags", create.flags}, {"hdr_mode", create.hdr_mode}, {"preset", create.preset},
+            {"created", create.created}, {"core", create.core}, {"result", create.result}, {"retry", create.retry},
+            {"first_resolution", create.first_resolution}, {"rebuild_existing", create.existing_model},
+            {"dimensions", create.dimensions}, {"configuration_changed", create.configuration_changed},
+            {"hdr_changed", create.hdr_changed}, {"flags_changed", create.flags_changed},
+            {"new_surfaces", create.new_surfaces}, {"new_workset", create.new_workset},
+            {"recycled_workset", create.recycled_workset}, {"issued", create.issued},
+            {"waited", create.waited}, {"wait_ns", create.wait_ns}});
+      }
+      const auto timing = [](const BridgeCpuTiming& cpu) {
+        return Json{{"samples", cpu.samples}, {"input_ns", cpu.input_ns}, {"submit_ns", cpu.submit_ns},
+                    {"completion_ns", cpu.completion_ns}, {"return_ns", cpu.return_ns}};
+      };
+      result["nr_dx11_bridge"] = {
+          {"count", history.count}, {"recent", std::move(recent)},
+          {"waits", bridge_snapshot.waits}, {"wait_ns", bridge_snapshot.wait_ns}, {"failures", bridge_snapshot.failures},
+          {"render", timing(bridge_snapshot.cpu[1])}, {"upscaled_or_present", timing(bridge_snapshot.cpu[0])}};
       for (size_t index = 0; index < stages->size(); ++index) {
         const auto& stats = (*stages)[index];
         const auto& last = stats.last_evaluate;

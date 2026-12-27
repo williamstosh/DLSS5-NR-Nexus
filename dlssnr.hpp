@@ -10898,6 +10898,36 @@ inline void DelaySpatialRetry(FeatureState& state, uint32_t width, uint32_t heig
       configuration_generation.load(), width, height, failures, SteadyNowNs()};
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+// Only the active Bridge list can contribute a create. Keep the attribution
+// local to this CPU call, with no extra ownership of the list or SR handle.
+struct BridgeNrCreate {
+  stage_plan::Stage stage = stage_plan::Stage::UPSCALED;
+  uint64_t source_generation = 0, sr_token = 0, configuration = 0, layout = 0;
+  int64_t started_ns = 0, duration_ns = 0;
+  uint64_t wait_ns = 0;
+  std::array<uint32_t, 4> extent{};
+  uint32_t pass = 0, flags = 0, hdr_mode = 0, preset = 0, result = 0;
+  bool created = false, core = false, retry = false;
+  bool first_resolution = false, existing_model = false;
+  bool dimensions = false, configuration_changed = false, hdr_changed = false, flags_changed = false;
+  bool new_surfaces = false, new_workset = false, recycled_workset = false;
+  bool issued = false, waited = false;
+};
+
+struct BridgeNrProbe {
+  static inline thread_local BridgeNrProbe* current = nullptr;
+  ID3D12GraphicsCommandList* list;
+  BridgeNrCreate sample;
+  BridgeNrProbe* previous = std::exchange(current, this);
+  ~BridgeNrProbe() { current = previous; }
+
+  static BridgeNrCreate* Match(ID3D12GraphicsCommandList* list) {
+    return current && current->list == list ? &current->sample : nullptr;
+  }
+};
+#endif
+
 inline bool EnsureNrFeature(
     ID3D12GraphicsCommandList* command_list,
     FeatureState& state,
@@ -11073,6 +11103,24 @@ inline bool EnsureNrFeature(
   }
   {
     const auto create_finished_ns = SteadyNowNs();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (auto* sample = BridgeNrProbe::Match(command_list); sample && (try_core || !direct_api.borrowed_core_context)) {
+      sample->started_ns = create_started_ns;
+      sample->duration_ns = create_finished_ns - create_started_ns;
+      sample->source_generation = state.source_generation;
+      sample->sr_token = state.sr_binding.token;
+      sample->configuration = configuration_generation.load(std::memory_order_relaxed);
+      sample->pass = logical_pass + 1;
+      sample->extent = {create_input_width, create_input_height, create_output_width, create_output_height};
+      sample->hdr_mode = resources.hdr_mode;
+      sample->flags = NrCreateFlags(nr_create_flags, resources.hdr_mode != 0);
+      sample->preset = slot.nr_preset;
+      sample->retry = slot.fail_count != 0 || slot.direct_fallback;
+      sample->core = try_core;
+      sample->result = static_cast<uint32_t>(result);
+      sample->created = NVSDK_NGX_SUCCEED(result) && slot.handle != nullptr;
+    }
+#endif
     const auto [list, generation] = submission::RecordingIdentity(command_list);
     std::ostringstream message;
     message << "feature 18 create finished: provider=" << (direct_api.private_instance ? "XeFG" : "ordinary")
@@ -18557,6 +18605,11 @@ inline bool RecordInline(
   // normal stage counts the source frame toward resolution settling.
   const std::unique_ptr<FeatureState, decltype(restore_preparation_debounce)> preparation_debounce(
       prepare_models_only ? &feature : nullptr, restore_preparation_debounce);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (auto* sample = BridgeNrProbe::Match(command_list)) {
+    sample->first_resolution = !feature.working_resolution_committed;
+  }
+#endif
   const bool dims_committed =
       CommitNrResolution(feature, nr_input_width, nr_input_height, group.begin);
   const adaptive_resolution::Sizes::value_type global_size{.width = nr_input_width, .height = nr_input_height};
@@ -18664,6 +18717,15 @@ inline bool RecordInline(
       });
   if (dimensions_changed || second_dims_committed || configuration_changed || hdr_changed || create_flags_changed) {
     ++stage_stats.rebuilds;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (auto* sample = BridgeNrProbe::Match(command_list)) {
+      sample->existing_model = std::ranges::any_of(feature.slots, [](const auto& slot) { return slot.handle != nullptr; });
+      sample->dimensions = dimensions_changed || second_dims_committed;
+      sample->configuration_changed = configuration_changed;
+      sample->hdr_changed = hdr_changed;
+      sample->flags_changed = create_flags_changed;
+    }
+#endif
     // A shared create contract recreates the stack. A two-pass size edit only
     // recreates the changed model; changing upstream input resets downstream
     // History without discarding an unchanged downstream Feature.
@@ -22235,6 +22297,11 @@ inline bool RecordInlinePreSR(
       RetireWorkset(key);
     }
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (auto* sample = BridgeNrProbe::Match(command_list)) {
+    sample->first_resolution = !feature.working_resolution_committed;
+  }
+#endif
   const bool dims_committed =
       CommitNrResolution(feature, nr_input_width, nr_input_height, group.begin);
   if (edit_reuse_eligible && !same_stage_stack && (nr_input_width != width || nr_input_height != height)) {
@@ -22295,6 +22362,15 @@ inline bool RecordInlinePreSR(
       });
   if (dimensions_changed || second_dims_committed || configuration_changed || hdr_changed || create_flags_changed) {
     ++stage_stats.rebuilds;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (auto* sample = BridgeNrProbe::Match(command_list)) {
+      sample->existing_model = std::ranges::any_of(feature.slots, [](const auto& slot) { return slot.handle != nullptr; });
+      sample->dimensions = dimensions_changed || second_dims_committed;
+      sample->configuration_changed = configuration_changed;
+      sample->hdr_changed = hdr_changed;
+      sample->flags_changed = create_flags_changed;
+    }
+#endif
     // A shared create contract recreates the stack. A two-pass size edit only
     // recreates the changed model; changing upstream input resets downstream
     // History without discarding an unchanged downstream Feature.

@@ -329,6 +329,39 @@ struct BridgeRetired {
 inline std::vector<BridgeRetired> bridge_retired;
 inline uint64_t bridge_sets_built = 0;
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+// One entry per Bridge recording that reached NR creation. Normal inline
+// evaluation stops at the first missing model to mature it on a later frame.
+struct BridgeNrHistory {
+  std::array<BridgeNrCreate, 12> recent{};
+  uint64_t count = 0;
+};
+inline BridgeNrHistory bridge_nr_history;  // runtime_mutex
+
+struct BridgeNrRecordingProbe {
+  BridgeNrProbe probe;
+  const bool& issued;
+  const uint64_t sets = bridge_sets_built;
+  const uint64_t worksets = worksets_created;
+  const uint64_t recycled = worksets_recycled;
+  const uint64_t waits = bridge_completion_waits;
+  const uint64_t wait_ns = bridge_completion_wait_ns;
+
+  ~BridgeNrRecordingProbe() {
+    auto& sample = probe.sample;
+    if (!sample.started_ns) return;
+    sample.new_surfaces = sets != bridge_sets_built;
+    sample.new_workset = worksets != worksets_created;
+    sample.recycled_workset = recycled != worksets_recycled;
+    sample.issued = issued;
+    sample.waited = waits != bridge_completion_waits;
+    sample.wait_ns = bridge_completion_wait_ns - wait_ns;
+    auto& history = bridge_nr_history;
+    history.recent[history.count++ % history.recent.size()] = sample;
+  }
+};
+#endif
+
 // ---------------------------------------------------------------------------
 // Route decision (DX11Source)
 // ---------------------------------------------------------------------------
@@ -1981,6 +2014,9 @@ inline bool RunBridge(ID3D11DeviceContext* context,
     }
     slot.temporal.reset();
     slot.temporal_output = {};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    BridgeNrRecordingProbe creation_probe{.probe = {.list = slot.list}, .issued = issued};
+#endif
     NrDeclineReason refusal = NrDeclineReason::kBridgeFormat;
     BridgeSurfaceSet* const set =
         EnsureBridgeSet(handle, textures, pre, present != nullptr, &refusal);
@@ -1994,6 +2030,11 @@ inline bool RunBridge(ID3D11DeviceContext* context,
                     " the step)");
       return;
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    creation_probe.probe.sample.layout = set->layout_generation;
+    creation_probe.probe.sample.stage = (pre ? stage_plan::Stage::RENDER
+        : present ? stage_plan::Stage::PRESENT : stage_plan::Stage::UPSCALED);
+#endif
     bool trusted_sr = false;
     if (ordered_sr != nullptr && !pre && present == nullptr && !plan.mixed) {
       if (const auto source = features.find(handle);
