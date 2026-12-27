@@ -22,6 +22,7 @@ struct Receipt {
   uint64_t sequence = 0, epoch = 0;
   uint32_t render_width = 0, render_height = 0, output_width = 0, output_height = 0;
   bool committed = false, valid = false;
+  bool display_rejected = false;
 };
 
 // Owned and serialized by one immediate-context stream. Copy only the game's
@@ -69,7 +70,7 @@ class Receipts {
     prepared_ = false;
     auto& slot = slots_[(first_ + count_) % slots_.size()];
     ++count_;
-    submission.valid = submission.committed = false;
+    submission.valid = submission.committed = submission.display_rejected = false;
     slot.receipt = submission;
     slot.recorded = false;
     if (context != owner_.Get() || !args || !submission.sequence || !submission.epoch
@@ -90,6 +91,15 @@ class Receipts {
     context->CopyResource(slot.staging.Get(), args);
     context->End(slot.finished.Get());
     slot.recorded = true;
+  }
+
+  // Keep the actual GPU writer and retirement query even when a later pass
+  // replaced the picture. A delayed receipt cannot claim that display.
+  void RejectDisplay(uint64_t sequence, uint64_t epoch) noexcept {
+    for (size_t i = 0; i < count_; ++i) {
+      auto& receipt = slots_[(first_ + i) % slots_.size()].receipt;
+      if (receipt.sequence == sequence && receipt.epoch == epoch) receipt.display_rejected = true;
+    }
   }
 
   std::optional<Receipt> Poll(ID3D11DeviceContext* context) noexcept {

@@ -70,7 +70,7 @@ void main() {
                    .render_width = 1920, .render_height = 1080, .output_width = 3840, .output_height = 2160};
   };
   Check(!ring.Prepare(nullptr) && !ring.Prepare(deferred.Get()) && !ring.Poll(context.Get()), "immediate only");
-  const auto consume = [&](uint64_t sequence, uint64_t epoch, bool valid, bool committed) {
+  const auto consume = [&](uint64_t sequence, uint64_t epoch, bool valid, bool committed, bool rejected = false) {
     auto result = ring.Poll(context.Get());
     for (size_t retry = 0; retry < 1000 && !result; ++retry) {
       Sleep(1);
@@ -79,7 +79,8 @@ void main() {
     Check(result && result->sequence == sequence && result->epoch == epoch
           && result->render_width == 1920 && result->render_height == 1080
           && result->output_width == 3840 && result->output_height == 2160
-          && result->valid == valid && result->committed == committed, "ordered immutable receipt");
+          && result->valid == valid && result->committed == committed
+          && result->display_rejected == rejected, "ordered immutable receipt");
   };
   constexpr uint32_t INPUT_SIZE = 1920u | (1080u << 16);
   const std::array<uint32_t, 8> commit{480, 270, 1, 0xffffffffu, 0, 0, 0, INPUT_SIZE};
@@ -91,10 +92,12 @@ void main() {
       ring.Submit(context.Get(), args.Get(), submission(i, epoch));
     }
     Check(!ring.Prepare(context.Get()) && !ring.Poll(deferred.Get()), "bounded queue and ownership");
+    ring.RejectDisplay(3, 1);
+    ring.RejectDisplay(6, 2);
     write({});  // Reuse of the private decision after Submit cannot rewrite a queued receipt.
     context->Flush();
     for (uint64_t i = 1; i <= 8; ++i) {
-      consume(i, epoch, true, i % 2 != 0);
+      consume(i, epoch, true, i % 2 != 0, (i == 3 && epoch == 1) || (i == 6 && epoch == 2));
     }
     Check(!ring.Poll(context.Get()), "no duplicate result");
   }
@@ -123,13 +126,14 @@ void main() {
   write(commit);
   Check(SUCCEEDED(immediate->Wait(fence.Get(), 1)), "close GPU gate");
   ring.Submit(context.Get(), args.Get(), submission(9, 2));
+  ring.RejectDisplay(9, 2);
   context->Flush();
   const auto early = ring.Poll(context.Get());
   const auto still_blocked = ring.Poll(context.Get());
   const auto completed = gate->GetCompletedValue();
   Check(SUCCEEDED(gate->Signal(1)), "open GPU gate");
   Check(!early && !still_blocked && completed == 0, "no receipt before actual completion");
-  consume(9, 2, true, true);
+  consume(9, 2, true, true, true);
 
   const std::array<std::array<uint32_t, 8>, 6> malformed{{
       {}, {480, 270, 1, 0, 480, 270, 1, INPUT_SIZE}, {480, 270, 0, 0, 0, 0, 0, INPUT_SIZE},

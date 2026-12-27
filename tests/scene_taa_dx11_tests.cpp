@@ -260,6 +260,42 @@ void CheckAuditedMotion(ID3D11DeviceContext* context) {
   std::puts("PASS DX11 graph, motion convention, full coverage, sparse rejection and recovery");
 }
 
+void CheckDisplayProof(ID3D11DeviceContext* context) {
+  using Status = scene::DisplayStatus;
+  scene::ue4::test::Fixture source;
+  Check(source.SetupEngine(context, false, false), "create inferred display fixture");
+  const auto& pass = source.pass;
+  for (unsigned n = 1; n <= 5; ++n) {
+    Check(source.Advance(pass.frame.sequence % 2 ? .5f : .25f), "advance display history");
+    const auto& frame = pass.frame;
+    scene::OnPresent(context, frame.sequence - 1, frame.epoch, true, false, nullptr, nullptr);
+    Check(!scene::OnPass(context, pass, source.resources), "guide-only pass cannot replace TAA");
+    scene::feed::discovery::DisplayProof proof{
+        .frame = frame, .pass_index = pass.index, .shader_generation = pass.shader.generation, .layout = pass.graph.layout,
+        .color_id = pass.inputs[pass.graph.color].id, .history_id = pass.inputs[pass.graph.history].id,
+        .output_id = pass.outputs[0].id, .confirmed = true};
+    Check(scene::QualifyDisplay(context, frame.sequence, frame.epoch, {.generation = frame.epoch + 1}, proof)
+              == Status::UNRELATED, "another output cannot close or reset this stream");
+    if (n == 3) ++proof.output_id;
+    const auto status = scene::QualifyDisplay(context, frame.sequence, frame.epoch, {}, proof);
+    if (n == 3) {
+      Check(status == Status::UNAVAILABLE, "same-frame display switch must discard inferred guides");
+      continue;
+    }
+    bool continuous = false;
+    Check(status == Status::READY && scene::Read(context, frame.sequence, frame.epoch, nullptr, &continuous)
+          && continuous == (n == 2 || n == 5), "display rejection must reseed adjacent history");
+  }
+  scene::Reset();
+  source = {};
+  Check(source.Setup(context), "create known pass");
+  scene::OnPresent(context, pass.frame.sequence - 1, pass.frame.epoch, true, false, nullptr, nullptr);
+  Check(!scene::OnPass(context, pass, source.resources)
+        && scene::QualifyDisplay(context, pass.frame.sequence, pass.frame.epoch, {}, {}) == Status::READY,
+        "known permutation keeps its independent validation");
+  scene::Reset();
+}
+
 }  // namespace
 
 int main() try {
@@ -750,6 +786,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     scene::Reset();
   }
   CheckAuditedMotion(immediate.Get());
+  CheckDisplayProof(immediate.Get());
   std::puts("PASS DX11 unlisted UE4 TAA and TAAU engine evidence, fallback and recovery");
   std::puts("PASS DX11 upstream ownership, incomplete guides and recovery");
   std::printf("NR_RELEASE_PARITY scene-taa-dx11 upstream calls=%llu commits=%llu yielded=%llu skipped=%llu\n",

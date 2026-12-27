@@ -109,6 +109,26 @@ struct ViewReader {
   }
 };
 
+// The pass is still provisional when it runs. Only the final walk from this
+// application's displayed texture can authorize fields from that invocation.
+struct DisplayProof {
+  Frame frame;
+  uint32_t pass_index = 0;
+  uint64_t shader_generation = 0, layout = 0;
+  uint64_t color_id = 0, history_id = 0, output_id = 0;
+  bool confirmed = false;
+
+  template <class Fields>
+  bool Matches(const Fields& fields) const noexcept {
+    return confirmed && frame.sequence == fields.frame.sequence && frame.epoch == fields.frame.epoch
+           && frame.width == fields.frame.width && frame.height == fields.frame.height
+           && pass_index == fields.pass_index && shader_generation == fields.shader_generation && layout == fields.layout
+           && (!fields.color_id || color_id == fields.color_id) && (!fields.history_id || history_id == fields.history_id)
+           && (!fields.output_id || output_id == fields.output_id);
+  }
+};
+
+
 // One instance per observed immediate-context stream. The upstream graph
 // traces the displayed image backwards. Only the binding adapter lives here.
 class Tracker {
@@ -117,13 +137,16 @@ class Tracker {
   Frame frame;
   uint32_t candidates = 0;
   bool accepted = false;
+  bool finished = false;
+  DisplayProof proof;
 
   void Begin(Frame next) noexcept {
     frame = next;
     current_ ^= 1;
     writes_[current_].table.fill({});
     order_ = 0;
-    accepted = false;
+    accepted = finished = false;
+    proof = {};
   }
 
   void Draw(const Geometry& bindings, uint32_t count) noexcept {
@@ -250,11 +273,19 @@ class Tracker {
                 && policy::CoversImage(pass->groups[0], pass->groups[1], out.width, out.height, group)))) {
           role.temporal = true;
           role.output = 0;
-          role.accepted = !accepted && !multiple && role.history != UINT32_MAX && !scene.trace.Incomplete()
+          role.accepted = !accepted && !multiple && role.layout && role.history != UINT32_MAX && !scene.trace.Incomplete()
                           && scene.Depth() == depth->id && scene.Motion() == motion->id
                           && scene.last.displayedSlot == role.output && scene.Accepts(step, depth->id, motion->id);
-          accepted |= role.accepted;
-          if (role.accepted && depth->direction.known && !depth->unclear) role.reversed = depth->direction.reversed;
+          if (role.accepted) {
+            accepted = true;
+            proof = {.frame = pass->frame, .pass_index = pass->index, .shader_generation = step.pipeline,
+                     .layout = role.layout, .color_id = pass->inputs[role.color].id,
+                     .history_id = pass->inputs[role.history].id, .output_id = out.id};
+            depth_ = depth->id;
+            motion_ = motion->id;
+            slot_ = role.output;
+            if (depth->direction.known && !depth->unclear) role.reversed = depth->direction.reversed;
+          }
         }
       }
     }
@@ -264,7 +295,10 @@ class Tracker {
     }
   }
 
-  void Finish(uint64_t displayed) noexcept {
+  DisplayProof Finish(uint64_t displayed) noexcept {
+    if (finished) return displayed == displayed_ ? proof : DisplayProof{};
+    finished = true;
+    displayed_ = displayed;
     std::array<graph::Candidate, graph::kFrontier> pool{};
     candidates = 0;
     for (const auto& use : writes_[current_].table) {
@@ -276,11 +310,19 @@ class Tracker {
       pool[candidates++] = {use.id, use.id, !use.depth, use.draws, use.rank};
     }
     scene.Finish(displayed, pool.data(), candidates, frame.sequence);
+    const auto& last = scene.last;
+    proof.confirmed = accepted && displayed && !last.incomplete && last.temporal == 1
+                      && last.pipeline == proof.shader_generation && last.shape == proof.layout
+                      && last.displayedSlot == slot_ && last.outputs.Has(proof.output_id)
+                      && last.depth.Winner() == depth_ && last.motion.Winner() == motion_ && last.passMotion == motion_;
+    return proof;
   }
 
  private:
   std::array<Writes, 2> writes_{};
   uint32_t current_ = 0, order_ = 0;
+  uint64_t displayed_ = 0, depth_ = 0, motion_ = 0;
+  uint32_t slot_ = UINT32_MAX;
 
   bool Sized(const Surface& target) const noexcept {
     return !target.mip && policy::SceneSized(target.width, target.height, frame.width, frame.height);
@@ -317,6 +359,7 @@ struct Window {
   ViewReader reader;
   uint32_t draws = 0, misses = 0, pause = 0, stable = 0;
   uint64_t windows = 0, matches = 0, probes = 0;
+  uint64_t finishes = 0, confirmed = 0;
   uint64_t target_queries = 0, viewport_queries = 0;
   bool need_viewport = true;
 
@@ -324,6 +367,17 @@ struct Window {
     if (!draws) return;
     tracker->Draw(bindings, draws);
     draws = 0;
+  }
+
+  DisplayProof Finish(ID3D11Texture2D* displayed) noexcept {
+    const auto id = internal::SurfaceId(displayed);
+    if (tracker->finished) return tracker->Finish(id);
+    active.store(nullptr, std::memory_order_release);
+    Flush();
+    const auto proof = tracker->Finish(id);
+    ++finishes;
+    if (proof.confirmed) ++confirmed;
+    return proof;
   }
 
   void Stop() noexcept {
@@ -357,9 +411,8 @@ inline bool Advance(ID3D11DeviceContext* context, Frame next, ID3D11Texture2D* d
     return false;
   }
   if (window.tracker) {
-    window.Flush();
-    window.tracker->Finish(internal::SurfaceId(displayed));
-    if (window.tracker->accepted && window.tracker->scene.Layout()) {
+    if (!window.tracker->finished) window.Finish(displayed);
+    if (window.tracker->proof.confirmed && window.tracker->scene.Layout()) {
       window.misses = 0;
       ++window.stable;
     } else {

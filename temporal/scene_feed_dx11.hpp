@@ -249,6 +249,22 @@ inline void Reset(ID3D11DeviceContext* context = nullptr) {
 #endif
 }
 
+// Seal before consumers read the current frame. OnPresent opens the next
+// interval only after the owner has resolved demand and higher-priority input.
+inline discovery::DisplayProof FinishGraph(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch,
+                                          uint32_t width, uint32_t height, ID3D11Texture2D* displayed) noexcept {
+  if (!context || !displayed || !sequence || !epoch) return {};
+  const auto& state = internal::state;
+  std::lock_guard state_lock(internal::state.mutex);
+  if (context != state.context || !state.current.tracing) return {};
+  auto& graph = discovery::window;
+  std::lock_guard graph_lock(graph.mutex);
+  if (!graph.tracker) return {};
+  const auto& frame = graph.tracker->frame;
+  if (frame.sequence != sequence || frame.epoch != epoch || frame.width != width || frame.height != height) return {};
+  return graph.Finish(displayed);
+}
+
 // Called at the end of an actual application frame. A generated image or a
 // repeat must not open another observation window.
 inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t width, uint32_t height,

@@ -22,7 +22,8 @@ Surface Color(uint64_t id) {
   return {.id = id, .width = WIDTH, .height = HEIGHT, .format = DXGI_FORMAT_R16G16B16A16_FLOAT, .kind = Kind::COLOR};
 }
 
-enum class Fault { NONE, AMBIGUOUS_MOTION, MISSING_OUTPUT, CLIPPED, OUTSIDE_VIEWPORT, UNSIZED_GROUP, CHANGED_SHADER };
+enum class Fault { NONE, AMBIGUOUS_MOTION, MISSING_OUTPUT, CLIPPED, OUTSIDE_VIEWPORT, UNSIZED_GROUP, CHANGED_SHADER,
+                   SWITCH_DISPLAY, LATE_OVERWRITE, LATE_DUPLICATE, LATE_UNKNOWN };
 
 void Replay(bool compute, bool scaled, Fault fault = Fault::NONE) {
   const UINT width = scaled ? WIDTH / 2 : WIDTH;
@@ -69,6 +70,22 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE) {
     if (n == 9) tracker.scene.trace.Invalidate("unobserved_commands");
     tracker.Record(&pass);
     const auto& role = pass.graph;
+    if (n == 4 && (fault == Fault::SWITCH_DISPLAY || fault == Fault::LATE_OVERWRITE
+                   || fault == Fault::LATE_DUPLICATE || fault == Fault::LATE_UNKNOWN)) {
+      Check(role.accepted, "regression requires a provisionally selected pass");
+      tracker.Transfer(20, pass.outputs[0].id, Operation::Copy);
+      if (fault == Fault::LATE_OVERWRITE) tracker.Transfer(20, 30, Operation::Copy);
+      if (fault == Fault::LATE_DUPLICATE) {
+        ++pass.index;
+        pass.outputs[0] = Color(30);
+        tracker.Record(&pass);
+        tracker.Transfer(20, 30, Operation::Copy);
+      }
+      if (fault == Fault::LATE_UNKNOWN) tracker.scene.trace.Invalidate("unobserved_commands");
+      Check(!tracker.Finish(fault == Fault::SWITCH_DISPLAY ? 21 : 20).confirmed,
+            "a different final displayed picture inherited provisional fields");
+      return;
+    }
     if (n == 4 && fault != Fault::NONE) {
       Check(!role.accepted, "ambiguous, incomplete or changed graph reached consumer");
       return;
@@ -83,7 +100,23 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE) {
       else Check(!role.reversed.has_value(), "unknown or conflicting depth direction");
     }
     tracker.Transfer(20, pass.outputs[0].id, Operation::Copy);
-    tracker.Finish(n == 3 && fault == Fault::MISSING_OUTPUT ? 21 : 20);
+    const auto proof = tracker.Finish(n == 3 && fault == Fault::MISSING_OUTPUT ? 21 : 20);
+    Check(proof.confirmed == role.accepted, "valid copied display lost its selected pass");
+    if (proof.confirmed) {
+      Check(proof.Matches(proof) && !tracker.Finish(21).confirmed, "display identity changed after close");
+      auto other = proof;
+      ++other.pass_index;
+      Check(!proof.Matches(other), "pass identity");
+      other = proof;
+      ++other.shader_generation;
+      Check(!proof.Matches(other), "shader generation");
+      other = proof;
+      ++other.output_id;
+      Check(!proof.Matches(other), "output generation");
+      other = proof;
+      ++other.frame.sequence;
+      Check(!proof.Matches(other), "application sequence");
+    }
   }
 }
 
@@ -195,7 +228,14 @@ void main(uint3 p : SV_DispatchThreadID) {
     Check(callbacks == (n <= 3 ? 0 : n - 3) && (n <= 3 || observed), "WARP bindings or history");
     if (n <= 4 || n == 68) Check(graph.reader.hits == before, "learning and periodic full verification");
     if (n == 7 || n == 69) Check(graph.reader.hits - before == 11, "warm view metadata or alternate histories not reused");
-    OnPresent(context.Get(), n, WIDTH, HEIGHT, true, 7, images[3 + n % 2].Get(), true);
+    auto* displayed = images[3 + n % 2].Get();
+    const auto finishes = graph.finishes;
+    Check(!FinishGraph(context.Get(), n, 8, WIDTH, HEIGHT, displayed).confirmed && graph.finishes == finishes,
+          "wrong epoch closed the active graph");
+    const auto proof = FinishGraph(context.Get(), n, 7, WIDTH, HEIGHT, displayed);
+    Check(proof.confirmed == (n >= 4) && graph.finishes == finishes + 1, "close current application before read");
+    OnPresent(context.Get(), n, WIDTH, HEIGHT, true, 7, displayed, true);
+    Check(graph.finishes == finishes + 1, "opening the next frame finished the previous graph twice");
   }
   UINT saved = 0, bytes = sizeof(saved);
   Check(SUCCEEDED(views[5]->GetPrivateData(discovery::ViewReader::KEY, &bytes, &saved)) && saved == sentinel,
@@ -239,6 +279,9 @@ int main() {
     for (bool compute : {true, false}) {
       Replay(compute, false);
       Replay(compute, true);
+      for (auto fault : {Fault::SWITCH_DISPLAY, Fault::LATE_OVERWRITE, Fault::LATE_DUPLICATE, Fault::LATE_UNKNOWN}) {
+        Replay(compute, false, fault);
+      }
     }
     for (auto fault : {Fault::AMBIGUOUS_MOTION, Fault::MISSING_OUTPUT, Fault::CLIPPED, Fault::OUTSIDE_VIEWPORT,
                        Fault::UNSIZED_GROUP, Fault::CHANGED_SHADER}) {

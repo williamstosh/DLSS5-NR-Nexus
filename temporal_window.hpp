@@ -1312,9 +1312,18 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                                                   exact_view, demand.nr, demand.fg, stream.standalone_source_begin_ns);
             }
             if (stream.scene_observing) {
-              auto fields = sr::scene_dx11::Read(context, stream.application_sequence, output.generation, &committed, &continuous);
-              while (auto receipt = sr::scene_dx11::Poll(context, output.generation)) {
-                if (!receipt->valid) continue;
+              auto proof = scene_feed::dx11::FinishGraph(context, stream.application_sequence, output.generation,
+                  application->region.width, application->region.height, reinterpret_cast<ID3D11Texture2D*>(color.handle));
+              if (competing || pair) proof.confirmed = false;
+              const auto display = sr::scene_dx11::QualifyDisplay(
+                  context, stream.application_sequence, output.generation, output, proof);
+              auto fields = display == sr::scene_dx11::DisplayStatus::READY
+                  ? sr::scene_dx11::Read(context, stream.application_sequence, output.generation, &committed, &continuous)
+                  : std::nullopt;
+              while (display != sr::scene_dx11::DisplayStatus::UNRELATED) {
+                const auto receipt = sr::scene_dx11::Poll(context, output.generation);
+                if (!receipt) break;
+                if (!receipt->valid || receipt->display_rejected) continue;
                 // The current base is registered below, unlike completed past frames.
                 if (receipt->sequence == stream.application_sequence) {
                   committed = receipt->committed;

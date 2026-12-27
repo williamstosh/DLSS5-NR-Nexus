@@ -17,6 +17,7 @@
 #include "../temporal/scene_audit_dx11.hpp"
 #include "../temporal/scene_camera_dx11.hpp"
 #include "../temporal/scene_engine.hpp"
+#include "../temporal/scene_graph_dx11.hpp"
 #include "../temporal/scene_ue4_dx11.hpp"
 #include "frame_dx11.hpp"
 #include "scene_gate_dx11.hpp"
@@ -217,6 +218,39 @@ inline bool CompletePair(const Capture& capture, uint32_t width, uint32_t height
       && std::abs(contract.jitter_x) <= 1.f && std::abs(contract.jitter_y) <= 1.f
       && std::isfinite(contract.motion_scale_x) && std::isfinite(contract.motion_scale_y)
       && contract.motion_scale_x != 0.f && contract.motion_scale_y != 0.f;
+}
+
+enum class DisplayStatus { UNRELATED, UNAVAILABLE, READY };
+
+// An inferred pass can be displaced after its immediate-context dispatch.
+// Reject its fields and reseed history, while preserving submitted GPU work,
+// including late receipts and the lifetime of the SDK stream.
+inline DisplayStatus QualifyDisplay(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch,
+                                    const output_framerate::OutputIdentity& output,
+                                    const feed::discovery::DisplayProof& proof) noexcept {
+  auto& window = internal::window;
+  std::unique_ptr<feed::MotionAudit> retired_audit;
+  ue4::Fields retired_fields;
+  std::unique_lock lock(window.mutex);
+  if (!context || window.context != context || window.sequence != sequence || window.epoch != epoch
+      || window.output != output) return DisplayStatus::UNRELATED;
+  if (!window.seen || !window.stream) return DisplayStatus::UNAVAILABLE;
+  auto& stream = *window.stream;
+  const auto& fields = stream.fields;
+  // An established UE4 permutation is independently certified at the pass.
+  if (fields.frame.sequence == sequence && fields.frame.epoch == epoch
+      && ((!stream.audit && !fields.layout) || proof.Matches(fields))) return DisplayStatus::READY;
+  if (stream.audit && !fields.frame.sequence && proof.confirmed) return DisplayStatus::UNAVAILABLE;
+  stream.receipts.RejectDisplay(sequence, epoch);
+  stream.reset = true;
+  stream.continuous = stream.motion_pending = false;
+  stream.gate.Skip();
+  stream.camera.Reset();
+  stream.phase_flipped.reset();
+  retired_audit = std::move(stream.audit);
+  retired_fields = std::exchange(stream.fields, {});
+  window.counts.audit_active = false;
+  return DisplayStatus::UNAVAILABLE;
 }
 
 // The decoder reuses its textures. Order the consumer on this immediate
