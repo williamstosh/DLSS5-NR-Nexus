@@ -456,7 +456,7 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
             params->Set(NVSDK_NGX_Parameter_OutHeight, frame.output_height);
             params->Set(NVSDK_NGX_Parameter_PerfQualityValue,
                         QualityFromDimensions(frame.render_width, frame.render_height, frame.output_width, frame.output_height));
-            ApplySettings(params, settings);
+            ApplySettings(params, ResolveFrameSettings(settings, frame));
           });
       if (status.result != native_dlaa::Result::READY) {
         check_borrow(status.sdk);

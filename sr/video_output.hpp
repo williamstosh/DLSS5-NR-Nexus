@@ -460,7 +460,8 @@ class Output final : public temporal_backend::VideoOutputDx12 {
       if (!active) upscale_.Disable();
       latest_.level = sr::QualityFromDimensions(latest_.input_width, latest_.input_height,
                                                 latest_.output_width, latest_.output_height);
-      latest_.preset = sr::ReadSettings().preset;
+      latest_.preset = sr::ResolveSettings(sr::ReadSettings(), sr::GameMode::UNKNOWN,
+          {latest_.input_width, latest_.input_height}, {latest_.output_width, latest_.output_height}).preset;
       latest_.reason = "off";
     } else if (active) {
       const auto hr = colors_.Prepare(frame);

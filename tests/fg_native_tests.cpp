@@ -8517,7 +8517,11 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
               native::streamline_output_context.native_sr_observed = inner;
               return result;
             };
-            native::real_streamline_dlss_options = +[](const sl::ViewportHandle&, const sl::DLSSOptions&) {
+            namespace sr_model = renodx::addons::dlss5::sr;
+            restore.Atomic(&sr_model::preset);
+            static sl::DLSSOptions submitted;
+            native::real_streamline_dlss_options = +[](const sl::ViewportHandle&, const sl::DLSSOptions& options) {
+              submitted = options;
               return sl::Result::eOk;
             };
             constexpr uint32_t view = 0x5A911;
@@ -8543,9 +8547,34 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
               return native::ChoosePresentSr(current, false, true);
             };
             Check(evaluate_public(3) == Choice::DLAA, "an unknown SL mode cannot claim execution");
+            const auto check_hint = [&](uint32_t request, size_t version, sl::DLSSPreset expected) {
+              sr_model::preset = request;
+              sl::DLSSOptions options{};
+              options.structVersion = version;
+              options.mode = sl::DLSSMode::eMaxPerformance;
+              options.performancePreset = sl::DLSSPreset::ePresetJ;
+              options.qualityPreset = sl::DLSSPreset::ePresetK;
+              options.outputWidth = 2000;
+              Check(native::HookedStreamlineSrOptions<sl::DLSSOptions, sl::kFeatureDLSS,
+                        &native::real_streamline_dlss_options>(viewport, options) == sl::Result::eOk
+                        && submitted.performancePreset == expected && submitted.qualityPreset == options.qualityPreset
+                        && submitted.mode == options.mode && submitted.outputWidth == options.outputWidth
+                        && submitted.structVersion == version && options.performancePreset == sl::DLSSPreset::ePresetJ,
+                  "only a known Streamline layout can override the active mode's hint on a private copy");
+            };
+            check_hint(0, sl::kStructVersion3, sl::DLSSPreset::ePresetJ);
+            check_hint(12, sl::kStructVersion3, sl::DLSSPreset::ePresetL);
+            check_hint(sr_model::RECOMMENDED_PRESET, sl::kStructVersion2, sl::DLSSPreset::ePresetJ);
+            check_hint(sr_model::RECOMMENDED_PRESET, sl::kStructVersion3 + 1, sl::DLSSPreset::ePresetJ);
+            check_hint(sr_model::RECOMMENDED_PRESET, sl::kStructVersion3, sl::DLSSPreset::ePresetM);
+            mode(sl::DLSSMode::eUltraPerformance);
+            Check(submitted.ultraPerformancePreset == sl::DLSSPreset::ePresetL, "Streamline Ultra Performance selects L");
             mode(sl::DLSSMode::eOff);
+            Check(submitted.dlaaPreset == sl::DLSSPreset::eDefault && submitted.performancePreset == sl::DLSSPreset::eDefault,
+                "Streamline Off keeps all model hints dormant");
             Check(evaluate_public(3) == Choice::DLAA, "an Off no-op cannot veto Present");
             mode(sl::DLSSMode::eDLAA);
+            Check(submitted.dlaaPreset == sl::DLSSPreset::ePresetK, "Streamline DLAA selects K");
             result = sl::Result::eErrorInvalidParameter;
             Check(evaluate_public(3) == Choice::DLAA, "failed SL Evaluate cannot veto Present");
             result = sl::Result::eOk;

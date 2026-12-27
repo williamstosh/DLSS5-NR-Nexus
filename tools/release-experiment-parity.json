@@ -873,7 +873,7 @@
         ["dlssnr.hpp", "sr::CallCreate(sr::Api::DX12,"],
         ["d3d11_bridge.hpp", "sr::CallCreate(sr::Api::DX11,"],
         ["vulkan_path.hpp", "sr::CallCreate(sr::Api::VULKAN,"],
-        ["sr/policy.hpp", "ApplySettings(parameters, settings);"],
+        ["sr/policy.hpp", "const auto selected = ResolveSettings(settings, request.game_mode, subrects ? RenderExtent{} : render, output);"],
         ["sr/policy.hpp", "current.render_confirmed = NVSDK_NGX_SUCCEED(result)"],
         ["sr/policy.hpp", "inline void ObserveEvaluation("],
         ["sr/policy.hpp", "request->runtime = ResolveRuntime("],

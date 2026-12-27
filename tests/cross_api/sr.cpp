@@ -73,8 +73,10 @@ int main() {
   dlss::RuntimeDx12 runtime{.api = {.allocate = addon::bridge::AllocateOwnedParameters,
       .destroy_parameters = addon::bridge::DestroyOwnedParameters, .scratch_size = Scratch}};
   dlss::ContextDx12* context = nullptr;
+  constexpr addon::sr::Settings recommended{.enabled = true, .preset = addon::sr::RECOMMENDED_PRESET};
+  constexpr auto carrier = addon::sr::ResolveSettings(recommended, addon::sr::GameMode::UNKNOWN, {1152, 648}, {1920, 1080});
   dlss::ConfigurationDx12 config{.width = 1152, .height = 648, .hdr = false, .motion_low_resolution = true,
-      .auto_exposure = false, .upscale = {1920, 1080, 11}};
+      .auto_exposure = false, .upscale = {1920, 1080, carrier.preset}};
   if (dlss::ContextDx12::Create(&runtime, config, &context).result != dlss::Result::READY || !context
       || context->configuration != config || runtime.outputs != 1) return 1;
   // A resize can prepare the new feature while the old output is retiring.
@@ -92,7 +94,8 @@ int main() {
       || !dlss::ContextDx12::Destroy(&next).RetirementComplete() || next || runtime.outputs) return 8;
   runtime.api.scratch_size = Scratch;
   std::puts("PASS case=carrier-present-sr-resize evidence=MOCK contexts=2 quality=2 jitter=0 sharpness=0 retired=2");
-  for (const dlss::UpscaleDx12 invalid : {dlss::UpscaleDx12{1152, 648}, {1152, 1080}, {1920, 0}, {1920, 1080, 8}, {0, 0, 8}}) {
+  for (const dlss::UpscaleDx12 invalid : {dlss::UpscaleDx12{1152, 648}, {1152, 1080}, {1920, 0}, {1920, 1080, 8},
+                                          {0, 0, 8}, {1920, 1080, 100}, {0, 0, 100}}) {
     config.upscale = invalid;
     if (dlss::ContextDx12::Create(&runtime, config, &context).result != dlss::Result::INVALID_INPUT
         || context || probes != 1 || runtime.outputs) return 3;

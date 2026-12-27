@@ -559,7 +559,7 @@ inline DispatchResult RecordVk(const FrameVk& input, const std::shared_ptr<nativ
             parameters->Set(NVSDK_NGX_Parameter_OutHeight, input.output_height);
             parameters->Set(NVSDK_NGX_Parameter_PerfQualityValue,
                             QualityFromDimensions(input.render_width, input.render_height, input.output_width, input.output_height));
-            ApplySettings(parameters, settings);
+            ApplySettings(parameters, ResolveFrameSettings(settings, input));
           });
       if (created.result != native_dlaa::ResultVk::READY) {
         stream->failed = created.result != native_dlaa::ResultVk::BUSY;

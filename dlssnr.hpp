@@ -30637,7 +30637,34 @@ inline sl::Result HookedStreamlineSrOptions(const sl::ViewportHandle& viewport, 
   const bool observed = callback_scope && options.structType == Options::s_structType && options.structVersion >= sl::kStructVersion1
       && options.mode < sl::DLSSMode::eCount;
   const auto mode = observed ? options.mode : sl::DLSSMode::eOff;
-  const auto result = (*Real)(viewport, options);
+  const auto result = [&] {
+    if constexpr (Feature == sl::kFeatureDLSS) {
+      // Only clone the known public layout. Older, extended and RR options
+      // remain the caller's original objects, including their extension chain.
+      if (mode != sl::DLSSMode::eOff && options.structVersion == sl::kStructVersion3 && UnifiedSrRequested()) {
+        const auto settings = sr::ReadSettings();
+        const auto submit = [&](sr::GameMode quality, sl::DLSSPreset sl::DLSSOptions::*field) {
+          const auto preset = sr::ResolveSettings(settings, quality).preset;
+          if (!preset || options.*field == static_cast<sl::DLSSPreset>(preset)) return (*Real)(viewport, options);
+          auto local = options;
+          local.*field = static_cast<sl::DLSSPreset>(preset);
+          return (*Real)(viewport, local);
+        };
+        using enum sl::DLSSMode;
+        using Mode = sr::GameMode;
+        switch (mode) {
+          case eMaxPerformance: return submit(Mode::PERFORMANCE, &sl::DLSSOptions::performancePreset);
+          case eBalanced: return submit(Mode::BALANCED, &sl::DLSSOptions::balancedPreset);
+          case eMaxQuality: return submit(Mode::QUALITY, &sl::DLSSOptions::qualityPreset);
+          case eUltraPerformance: return submit(Mode::ULTRA_PERFORMANCE, &sl::DLSSOptions::ultraPerformancePreset);
+          case eUltraQuality: return submit(Mode::ULTRA_QUALITY, &sl::DLSSOptions::ultraQualityPreset);
+          case eDLAA: return submit(Mode::NATIVE_AA, &sl::DLSSOptions::dlaaPreset);
+          default: break;
+        }
+      }
+    }
+    return (*Real)(viewport, options);
+  }();
   if (observed && result == sl::Result::eOk) {
     GuardHook([&] {
       UpdateStreamlineSrViewport(Feature, static_cast<uint32_t>(viewport),

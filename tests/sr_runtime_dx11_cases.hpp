@@ -247,6 +247,7 @@ inline int Run(const char* project_id_path) {
   }
 #endif
   Check(!sr::Snapshot().active && native::create_contracts.empty(), "completed streams retire on the D3D11 fence");
+  const auto original_preset = sr::preset.exchange(sr::RECOMMENDED_PRESET);
   for (const bool upscale : {false, true}) {
     // Exercise real DLAA and SR on synthetic engine bindings.
     // The no-op test shader supplies metadata, not game bytecode.
@@ -288,6 +289,8 @@ inline int Run(const char* project_id_path) {
       if (!handled) continue;
       const auto observation = sr::Snapshot();
       Check(observation.active && observation.api == sr::Api::DX11 && observation.source == sr::Source::TEMPORAL
+                && observation.requested.preset == sr::RECOMMENDED_PRESET && observation.create_preset == (upscale ? 13 : 11)
+                && !observation.pending
                 && observation.create_quality == (upscale ? NVSDK_NGX_PerfQuality_Value_MaxPerf : NVSDK_NGX_PerfQuality_Value_DLAA)
                 && observation.render_confirmed && observation.render_width == scene_width && observation.render_height == scene_height
                 && observation.output_width == OUTPUT_WIDTH && observation.output_height == OUTPUT_HEIGHT
@@ -330,6 +333,7 @@ inline int Run(const char* project_id_path) {
               << " committed=" << end.commits - begin.commits << " gpu_confirmed=" << end.conditional - begin.conditional
               << " preExposure=0.5,0.25,1,1 alpha=0 readback=red+green\n";
   }
+  sr::preset = original_preset;
 #if defined(NR_NEXUS_TEST_FSR3_DX11_SDK)
   // Use the warmed device, but a fresh SDK-owned context. None of the
   // three calls below submits a synthetic FrameDx11 to the translator.

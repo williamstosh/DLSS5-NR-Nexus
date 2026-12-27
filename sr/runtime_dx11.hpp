@@ -662,7 +662,7 @@ inline DispatchResult DispatchDx11(const FrameDx11& input) noexcept {
           flags |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
         }
         params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, flags);
-        ApplySettings(params, settings);
+        ApplySettings(params, ResolveFrameSettings(settings, frame));
         result = api.scratch(NVSDK_NGX_Feature_SuperSampling, params, &bytes);
         if (NVSDK_NGX_SUCCEED(result) && bytes && bytes <= UINT_MAX - 3u) {
           const D3D11_BUFFER_DESC desc{

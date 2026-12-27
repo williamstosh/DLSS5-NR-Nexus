@@ -10,6 +10,7 @@
 #include <thread>
 
 #include <bridge_params.hpp>
+#include <sr/frame_dx11.hpp>
 #include <sr/native_resolution.hpp>
 #include <sr/ngx_report.hpp>
 #include <sr/policy.hpp>
@@ -33,6 +34,94 @@ void Check(bool pass, std::string_view detail) {
 int Value(const NVSDK_NGX_Parameter& parameters, const char* key) {
   int value = -1;
   return (NVSDK_NGX_SUCCEED(parameters.Get(key, &value)) ? value : -1);
+}
+
+void CheckRecommended() {
+  using enum sr::GameMode;
+  constexpr sr::Settings recommended{.enabled = true, .preset = sr::RECOMMENDED_PRESET};
+  static_assert(sr::RECOMMENDED_PRESET == 100 && sr::ValidPreset(100) && !sr::ValidSdkPreset(100));
+  constexpr int by_mode[] = {13, 11, 11, 12, 11, 11, 11};
+  static_assert(std::size(by_mode) == sr::GAME_MODE_COUNT);
+  for (size_t index = 0; index < sr::GAME_MODE_COUNT; ++index) {
+    Check(sr::ResolveSettings(recommended, static_cast<sr::GameMode>(index), {600, 300}, {1200, 600}).preset
+              == by_mode[index], "a real game mode wins over the render ratio");
+  }
+  for (int preset : {0, 10, 11, 12, 13}) {
+    Check(sr::ResolveSettings({.enabled = true, .preset = preset}, PERFORMANCE).preset == preset,
+          "Auto and manual presets retain their existing policy");
+  }
+  constexpr auto infer = [=](uint32_t width) {
+    return sr::ResolveSettings(recommended, UNKNOWN, {width, width}, {1200, 1200}).preset;
+  };
+  static_assert(infer(399) == 0 && infer(400) == 12 && infer(499) == 12 && infer(500) == 13);
+  static_assert(infer(647) == 13 && infer(648) == 11 && infer(1200) == 11 && infer(1201) == 0);
+  Check(!sr::ResolveSettings(recommended, UNKNOWN).preset
+            && !sr::ResolveSettings(recommended, UNKNOWN, {960, 720}, {1920, 1080}).preset
+            && !sr::ResolveSettings(recommended, UNKNOWN, {1200, 800}, {1920, 1080}).preset
+            && !sr::ResolveSettings({.preset = 100}, PERFORMANCE).preset,
+        "missing, nonuniform and disabled inputs cannot supply a model");
+  sr::FrameDx11 frame{.render_width = 960, .render_height = 540, .output_width = 1920, .output_height = 1080};
+  Check(sr::ResolveFrameSettings(recommended, frame).preset == 13, "a fixed 1:2 temporal input selects M");
+  frame.dynamic_resolution = true;
+  Check(!sr::ResolveFrameSettings(recommended, frame).preset, "a dynamic subrect is not a stable ratio");
+  frame.game_mode = ULTRA_PERFORMANCE;
+  Check(sr::ResolveFrameSettings(recommended, frame).preset == 12, "a dynamic stream can still have a real mode");
+
+  sr::enabled = true;
+  sr::preset = sr::RECOMMENDED_PRESET;
+  OwnedParameters parameters;
+  auto* handle = reinterpret_cast<NVSDK_NGX_Handle*>(&parameters);
+  constexpr auto DLSS = NVSDK_NGX_Feature_SuperSampling;
+  constexpr auto MODE = NVSDK_NGX_Parameter_PerfQualityValue;
+  constexpr auto HINT = NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance;
+  sr::Binding binding;
+  parameters.Set(HINT, 10u);
+  parameters.Set(NVSDK_NGX_Parameter_Width, 640u);
+  parameters.Set(NVSDK_NGX_Parameter_Height, 360u);
+  parameters.Set(NVSDK_NGX_Parameter_OutWidth, 1920u);
+  parameters.Set(NVSDK_NGX_Parameter_OutHeight, 1080u);
+  sr::ApplySettings(&parameters, sr::ReadSettings());
+  Check(Value(parameters, HINT) == 10, "the raw recommendation is never an SDK preset");
+  sr::CallCreate(sr::Api::VULKAN, DLSS, &parameters, &handle, &binding, [&] {
+    Check(Value(parameters, MODE) == -1 && Value(parameters, HINT) == 12,
+          "a missing mode allows a fixed 1:3 input to suggest L without inventing a mode");
+    return NVSDK_NGX_Result_Success;
+  });
+  Check(binding.create_quality == -1 && binding.create_preset == -1 && Value(parameters, HINT) == 10,
+        "the active key is unknown and the original map is restored");
+  parameters.Set(NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects, 1u);
+  sr::CallCreate(sr::Api::DX11, DLSS, &parameters, &handle, &binding, [&] {
+    Check(Value(parameters, HINT) == 10, "a dynamic capacity cannot decide a missing mode");
+    return NVSDK_NGX_Result_Success;
+  });
+  parameters.Set(MODE, NVSDK_NGX_PerfQuality_Value_MaxPerf);
+  sr::CallCreate(sr::Api::DX12, DLSS, &parameters, &handle, &binding, [&] {
+    Check(Value(parameters, MODE) == 0 && Value(parameters, HINT) == 13
+              && Value(parameters, NVSDK_NGX_Parameter_OutWidth) == 1920
+              && Value(parameters, NVSDK_NGX_Parameter_Width) == 640,
+          "native Performance selects M even with 1:3 dimensions");
+    return NVSDK_NGX_Result_Success;
+  });
+  parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, 500u);
+  parameters.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 300u);
+  sr::ObserveEvaluation(binding, &parameters, NVSDK_NGX_Result_Success);
+  const auto status = sr::Snapshot();
+  Check(status.active && !status.pending && status.requested == recommended && status.create_preset == 13
+            && status.ngx_preset == -1 && status.render_width == 500 && Value(parameters, HINT) == 10,
+        "render changes preserve the creation hint, distinct from the request and the SDK report");
+  sr::Forget(binding);
+  {
+    const sr::SourceScope scope(sr::Source::XESS, recommended, UINT32_MAX, {}, frame.game_mode);
+    sr::ApplySettings(&parameters, sr::ResolveFrameSettings(recommended, frame));
+    sr::CallCreate(sr::Api::DX12, DLSS, &parameters, &handle, &binding, [&] {
+      Check(Value(parameters, HINT) == 12, "the translated mode owns the hint prepared before scratch");
+      return NVSDK_NGX_Result_Success;
+    });
+    Check(binding.requested == recommended && binding.create_preset == 12 && binding.game_mode == ULTRA_PERFORMANCE,
+          "the dimension-derived NGX quality cannot replace the true XeSS mode");
+  }
+  sr::enabled = false;
+  sr::preset = 0;
 }
 }  // namespace
 
@@ -519,6 +608,7 @@ int main() {
           "disabled SR leaves the request dormant");
     sr::requested_mode = 0;
   }
+  CheckRecommended();
   if (failures != 0) return 1;
   std::cout << "SR policy PASS preset=" << native.create_preset << " quality=" << native.create_quality
             << " native=" << native.successes << " ffx=" << ffx << " xess=" << xess

@@ -204,7 +204,7 @@ class PresentDx12 {
     const bool whole = source->visible_width == 0 && source->visible_height == 0
                        && source->visible_x == 0 && source->visible_y == 0;
     UpscaleDx12 upscale{.preset = input.upscale_preset};
-    if (!sr::ValidPreset(static_cast<uint32_t>(upscale.preset))) {
+    if (!sr::ValidSdkPreset(static_cast<uint32_t>(upscale.preset))) {
       return {.status = {.result = Result::INVALID_INPUT, .reason = "invalid_present_sr_preset"}};
     }
     if (input.upscale_target) {

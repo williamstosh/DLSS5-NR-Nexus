@@ -403,7 +403,9 @@ class PresentVk {
     auto status = ContextVk::CreateConfigured(runtime, {
         .width = shape.width, .height = shape.height, .hdr = !sdr, .depth_inverted = true,
         .motion_low_resolution = true, .motion_includes_jitter = shape.mv_jitter, .auto_exposure = !sdr},
-        &context_, [&](NVSDK_NGX_Parameter* parameters) { sr::ApplySettings(parameters, settings_); });
+        &context_, [&](NVSDK_NGX_Parameter* parameters) {
+          sr::ApplySettings(parameters, sr::ResolveSettings(settings_, sr::GameMode::NATIVE_AA));
+        });
     if (status.result != ResultVk::READY) return status;
     pipeline_ = std::make_unique<internal::PresentPipelineVk>(runtime);
     const auto result = pipeline_->Initialize(shape.target_format, shaders);

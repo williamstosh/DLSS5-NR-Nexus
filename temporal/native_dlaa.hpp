@@ -376,7 +376,7 @@ struct ContextDx12 {
     const bool upscale = target.width != 0 || target.height != 0;
     if (runtime == nullptr || output == nullptr || *output != nullptr
         || configuration.width == 0 || configuration.height == 0
-        || !sr::ValidPreset(static_cast<uint32_t>(target.preset))
+        || !sr::ValidSdkPreset(static_cast<uint32_t>(target.preset))
         || (upscale && (target.width <= configuration.width || target.height <= configuration.height))) {
       return {.result = Result::INVALID_INPUT, .reason = "invalid_output_request"};
     }

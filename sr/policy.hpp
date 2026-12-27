@@ -34,7 +34,42 @@ struct Settings {
   bool operator==(const Settings&) const = default;
 };
 
-inline constexpr bool ValidPreset(uint32_t value) { return value == 0 || (value >= 10 && value <= 13); }
+// Request-only. NGX and Streamline only receive resolved SDK hints.
+inline constexpr int RECOMMENDED_PRESET = 100;
+inline constexpr bool ValidSdkPreset(uint32_t value) { return value == 0 || (value >= 10 && value <= 13); }
+inline constexpr bool ValidPreset(uint32_t value) { return value == RECOMMENDED_PRESET || ValidSdkPreset(value); }
+
+inline constexpr Settings ResolveSettings(Settings requested, GameMode mode, RenderExtent render = {},
+                                          RenderExtent output = {}) noexcept {
+  if (!requested.enabled) return {};
+  if (requested.preset != RECOMMENDED_PRESET) {
+    return ValidSdkPreset(static_cast<uint32_t>(requested.preset)) ? requested : Settings{.enabled = true};
+  }
+  if (mode < GameMode::COUNT) {
+    return {.enabled = true, .preset = mode == GameMode::PERFORMANCE ? 13 : mode == GameMode::ULTRA_PERFORMANCE ? 12 : 11};
+  }
+  // Only fixed, proportional inputs may substitute for a missing game mode.
+  // Both axes must select the same model, allowing a pixel of aspect rounding.
+  const auto classify = [](uint64_t input, uint64_t target) {
+    if (!input || input > target || input * 3 < target) return 0;
+    if (input * 12 < target * 5) return 12;
+    return input * 50 < target * 27 ? 13 : 11;
+  };
+  const auto hint = classify(render.width, output.width);
+  const auto x = uint64_t{render.width} * output.height;
+  const auto y = uint64_t{render.height} * output.width;
+  const bool proportional = (x > y ? x - y : y - x) <= (output.width > output.height ? output.width : output.height);
+  return {.enabled = true, .preset = proportional && hint == classify(render.height, output.height) ? hint : 0};
+}
+
+template <typename Frame>
+inline constexpr Settings ResolveFrameSettings(Settings requested, const Frame& frame) noexcept {
+  // A dynamic subrect is not the feature's fixed input. Resolve once when
+  // preparing scratch and keep the original request in the feature key.
+  return ResolveSettings(requested, frame.game_mode,
+                         frame.dynamic_resolution ? RenderExtent{} : RenderExtent{frame.render_width, frame.render_height},
+                         {frame.output_width, frame.output_height});
+}
 
 inline Settings ReadSettings() {
   const auto hint = preset.load();
@@ -76,7 +111,7 @@ inline constexpr std::array PRESET_KEYS = {
 
 inline void ApplySettings(NVSDK_NGX_Parameter* parameters, const Settings& settings) {
   if (parameters == nullptr || !settings.enabled) return;
-  if (settings.preset != 0 && ValidPreset(static_cast<uint32_t>(settings.preset))) {
+  if (settings.preset != 0 && ValidSdkPreset(static_cast<uint32_t>(settings.preset))) {
     for (const auto* key : PRESET_KEYS) {
       parameters->Set(key, static_cast<unsigned int>(settings.preset));
     }
@@ -166,24 +201,13 @@ inline NVSDK_NGX_Result CallCreate(Api api, NVSDK_NGX_Feature feature, NVSDK_NGX
   struct Restore {
     NVSDK_NGX_Parameter* parameters;
     std::array<uint32_t, PRESET_KEYS.size()> hints{};
-    bool restore_hints = false;
+    std::array<bool, PRESET_KEYS.size()> changed{};
     ~Restore() {
-      if (restore_hints) {
-        for (size_t index = 0; index < PRESET_KEYS.size(); ++index) {
-          parameters->Set(PRESET_KEYS[index], hints[index]);
-        }
+      for (size_t index = 0; index < PRESET_KEYS.size(); ++index) {
+        if (changed[index]) parameters->Set(PRESET_KEYS[index], hints[index]);
       }
     }
   } restore{.parameters = parameters};
-  if (scope == nullptr && settings.enabled && settings.preset != 0) {
-    restore.restore_hints = true;
-    for (size_t index = 0; index < PRESET_KEYS.size(); ++index) {
-      if (NVSDK_NGX_FAILED(parameters->Get(PRESET_KEYS[index], &restore.hints[index]))) {
-        restore.hints[index] = NVSDK_NGX_DLSS_Hint_Render_Preset_Default;
-      }
-    }
-    ApplySettings(parameters, settings);
-  }
   const auto source = (scope != nullptr ? scope->source : Source::NATIVE);
   const bool native = source == Source::NATIVE;
   const auto render = ReadExtent(parameters, NVSDK_NGX_Parameter_Width, NVSDK_NGX_Parameter_Height,
@@ -209,6 +233,30 @@ inline NVSDK_NGX_Result CallCreate(Api api, NVSDK_NGX_Feature feature, NVSDK_NGX
     if (native) {
       request.game_mode = GameModeFor(Source::NATIVE, static_cast<uint32_t>(quality));
     }
+  }
+  if (scope == nullptr && settings.enabled && settings.preset != 0) {
+    // With no known mode, a subrect-capable creation extent can be a
+    // capacity rather than the input that will actually be rendered.
+    uint32_t subrects = 0;
+    if (settings.preset == RECOMMENDED_PRESET && request.create_quality < 0) {
+      parameters->Get(NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects, &subrects);
+    }
+    const auto selected = ResolveSettings(settings, request.game_mode, subrects ? RenderExtent{} : render, output);
+    if (selected.preset != 0) {
+      const auto hint = static_cast<uint32_t>(selected.preset);
+      for (size_t index = 0; index < PRESET_KEYS.size(); ++index) {
+        if (settings.preset == RECOMMENDED_PRESET && request.create_quality >= 0
+            && index != static_cast<size_t>(request.create_quality)) continue;
+        if (NVSDK_NGX_FAILED(parameters->Get(PRESET_KEYS[index], &restore.hints[index]))) {
+          restore.hints[index] = NVSDK_NGX_DLSS_Hint_Render_Preset_Default;
+        }
+        if (restore.hints[index] == hint) continue;  // Already supplied by the game or Streamline.
+        restore.changed[index] = true;
+        parameters->Set(PRESET_KEYS[index], hint);
+      }
+    }
+  }
+  if (request.create_quality >= 0) {
     uint32_t hint = 0;
     if (NVSDK_NGX_SUCCEED(parameters->Get(PRESET_KEYS[quality], &hint)) && hint <= INT32_MAX) {
       request.create_preset = static_cast<int>(hint);

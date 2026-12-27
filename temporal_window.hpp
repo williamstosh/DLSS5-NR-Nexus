@@ -2587,7 +2587,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
     }
     // The current output's real extent and transfer are known before its
     // optical flow/depth are ready. Feature Create itself consumes no frame.
-    const auto preset = sr::ReadSettings().preset;
+    const auto preset = sr::ResolveSettings(sr::ReadSettings(), sr::GameMode::NATIVE_AA).preset;
     const auto configuration = native_dlaa::PresentDx12::FeatureConfiguration(
         frame.visible_width, frame.visible_height,
         dlaa_color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
