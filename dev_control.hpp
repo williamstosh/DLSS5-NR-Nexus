@@ -971,6 +971,7 @@ inline Json SceneCapture(const Json& request) {
       uint64_t waits, wait_ns, failures;
     } bridge_snapshot{};
     NativeSrSnapshot12 native_sr;
+    decltype(NrPassDiagnosticEpochs()) pass_epochs{};
     const auto stages = [&]() -> std::optional<decltype(stage_telemetry)> {
       // Only this DEV pipe worker waits. A double NR pass can occupy most
       // of a frame. Never wait on the renderer or synthesize an old snapshot.
@@ -979,6 +980,7 @@ inline Json SceneCapture(const Json& request) {
         RuntimeTryLock lock(runtime_mutex);
         if (lock.owns_lock()) {
           native_sr.ReadLocked();
+          pass_epochs = NrPassDiagnosticEpochs();
           bridge_snapshot = {bridge_nr_history, bridge_cpu_timing, bridge_completion_waits,
                              bridge_completion_wait_ns, bridge_completion_failures};
           return stage_telemetry;
@@ -1021,7 +1023,24 @@ inline Json SceneCapture(const Json& request) {
       for (size_t index = 0; index < stages->size(); ++index) {
         const auto& stats = (*stages)[index];
         const auto& last = stats.last_evaluate;
+        Json passes = Json::array();
+        for (size_t pass = 0; pass < stats.pass_evaluations.size(); ++pass) {
+          const auto& observed = stats.pass_evaluations[pass];
+          Json row{{"pass", pass + 1}, {"accepted", observed.accepted}};
+          // An edit reuse, partial stack or skipped group has no new Evaluate for the missing Pass.
+          if (observed.sequence && observed.group == stats.groups && observed.epochs == pass_epochs
+              && !last.source_released && observed.source_generation == last.source_generation) {
+            row.update({{"sequence", observed.sequence}, {"observed_ns", observed.observed_ns},
+                        {"succeeded", observed.succeeded}, {"guides_accepted", observed.scene.usable}});
+            if (observed.scene.usable) {
+              row["motion"] = scene_feed::Name(observed.scene.motion);
+              row["depth"] = scene_feed::Name(observed.scene.depth);
+            }
+          }
+          passes.push_back(std::move(row));
+        }
         result["nr_stages"][stage_plan::Name(static_cast<stage_plan::Stage>(index))] = {
+            {"group", stats.groups}, {"source_generation", last.source_generation}, {"passes", std::move(passes)},
             {"accepted", stats.accepted}, {"sequence", last.sequence}, {"observed_ns", last.observed_ns},
             {"released", last.source_released}, {"guides_accepted", last.scene.usable},
             {"motion", scene_feed::Name(last.scene.motion)}, {"depth", scene_feed::Name(last.scene.depth)},

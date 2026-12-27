@@ -839,6 +839,84 @@
                 && last.at("motion") == "discovered" && last.at("depth") == "plane"
                 && !last.contains("gpu_complete"), "accepted NR bindings are distinct from output and GPU completion");
     }
+    [&]() __declspec(noinline) {
+      namespace plan = renodx::addons::dlss5::stage_plan;
+      using Guide = renodx::addons::dlss5::scene_feed::Source;
+      const auto saved = runtime::stage_telemetry;
+      const auto saved_epochs = runtime::comparison_stable_epochs;
+      const auto saved_stable = runtime::comparison_stable_after_ns;
+      runtime::stage_telemetry = {};
+      auto& render = runtime::stage_telemetry[0];
+      auto& upscaled = runtime::stage_telemetry[1];
+      runtime::FeatureState feature;
+      feature.source_generation = 42;
+      runtime::NrFeatureSlot slot;
+      const auto evaluate = [&](const plan::Plan& request, uint32_t pass, Guide motion, Guide depth, bool returned = true) {
+        slot.last_scene = {true, motion, depth};
+        runtime::ObserveNrEvaluation(request.effective[pass], nullptr, feature, slot, pass,
+                                     NVSDK_NGX_Result_Success, request, nullptr, returned);
+      };
+      const auto together = plan::Build({.pass_count = 2});
+      ++upscaled.groups;
+      evaluate(together, 0, Guide::GAME, Guide::GAME);
+      evaluate(together, 1, Guide::DISCOVERED, Guide::PLANE);
+      const auto stacked = read_scene().at("nr_stages").at("Upscaled");
+      const auto& rows = stacked.at("passes");
+      check(stacked.at("group") == 1 && stacked.at("source_generation") == 42 && stacked.at("accepted") == 2
+                && stacked.at("pass") == 2 && rows.size() == 4 && rows[0].at("pass") == 1 && rows[1].at("pass") == 2
+                && rows[0].at("accepted") == 1 && rows[1].at("accepted") == 1
+                && rows[0].at("sequence") < rows[1].at("sequence") && rows[1].at("sequence") == stacked.at("sequence")
+                && rows[0].at("observed_ns") > 0 && rows[0].at("succeeded") && rows[0].at("guides_accepted")
+                && rows[0].at("motion") == "game" && rows[0].at("depth") == "game"
+                && rows[1].at("motion") == "discovered" && rows[1].at("depth") == "plane"
+                && !rows[0].contains("gpu_complete") && !rows[2].contains("sequence"),
+            "a two-Pass group retains each SDK binding and the original stage summary without claiming GPU execution");
+
+      const auto mixed = plan::Build({.pass_count = 2, .hook_point = 1, .stages = {2}});
+      ++render.groups;
+      ++upscaled.groups;
+      evaluate(mixed, 0, Guide::GAME, Guide::GAME);
+      evaluate(mixed, 1, Guide::NVOF, Guide::DISCOVERED);
+      const auto split = read_scene().at("nr_stages");
+      const auto& after = split.at("Upscaled").at("passes");
+      check(split.at("Render").at("passes")[0].at("motion") == "game" && after[0].at("accepted") == 1
+                && !after[0].contains("sequence") && !after[0].contains("motion")
+                && after[1].at("accepted") == 2 && after[1].at("motion") == "nvof" && after[1].at("depth") == "discovered",
+            "cross-stage execution uses global Pass numbers and cannot inherit an earlier group's absent Pass");
+
+      ++upscaled.groups;
+      evaluate(together, 0, Guide::GAME, Guide::GAME, false);
+      const auto partial = read_scene().at("nr_stages").at("Upscaled").at("passes");
+      check(partial[0].at("accepted") == 1 && !partial[0].at("succeeded") && !partial[0].at("guides_accepted")
+                && !partial[0].contains("motion") && partial[1].at("accepted") == 2 && !partial[1].contains("sequence"),
+            "a failed call and its unexecuted successor cannot reuse earlier accepted inputs");
+
+      ++upscaled.groups;
+      evaluate(together, 0, Guide::GAME, Guide::GAME);
+      evaluate(together, 1, Guide::GAME, Guide::GAME);
+      upscaled.last_evaluate.source_released = true;
+      ++render.pass_evaluations[0].epochs[1];
+      const auto expired = read_scene().at("nr_stages");
+      check(!expired.at("Render").at("passes")[0].contains("sequence")
+                && !expired.at("Upscaled").at("passes")[0].contains("sequence")
+                && !expired.at("Upscaled").at("passes")[1].contains("sequence")
+                && expired.at("Upscaled").at("passes")[1].at("accepted") == 3,
+            "a changed profile epoch or released source hides pass bindings without erasing cumulative counts");
+
+      for (size_t stage = 0; stage < runtime::stage_telemetry.size(); ++stage) {
+        auto& statistics = runtime::stage_telemetry[stage];
+        ++statistics.groups;
+        const auto full = plan::Build({.pass_count = 4, .hook_point = stage == 0 ? 1u : stage == 1 ? 0u : 2u});
+        for (uint32_t pass = 0; pass < 4; ++pass) evaluate(full, pass, Guide::RECONSTRUCTED, Guide::DISCOVERED);
+      }
+      const auto reply = control::SceneCapture({{"id", "scene-all-passes"}, {"action", "read"}});
+      check(reply.at("scene_feed").at("nr_stages").at("Present").at("passes")[3].at("motion") == "reconstructed"
+                && reply.dump().size() < renodx::addons::dlss5::dev_control_pipe::internal::MAX_FRAME_BYTES,
+            "a new evaluation restores pass evidence and all twelve observations fit the DEV reply");
+      runtime::stage_telemetry = saved;
+      runtime::comparison_stable_epochs = saved_epochs;
+      runtime::comparison_stable_after_ns = saved_stable;
+    }();
     check(!initial_scene.contains("NRPresentGuides")
               && set("NRPresentGuides", 2u)["reason"] == "invalid_setting",
           "legacy NR fields cannot influence scene controls");

@@ -14346,7 +14346,27 @@ struct LocalResetDiagnostic {
   uint64_t source_generation = 0;
   uint32_t reasons = 0;
 };
+#if defined(NR_NEXUS_DEV_CONTROL)
+inline std::array<uint64_t, 4> NrPassDiagnosticEpochs() noexcept {
+  return {configuration_generation.load(std::memory_order_relaxed), profile_commit_epoch.load(std::memory_order_relaxed),
+          profile_reload_epoch.load(std::memory_order_relaxed), scene_feed::Generation()};
+}
+#endif
 struct StageTelemetry {
+#if defined(NR_NEXUS_DEV_CONTROL)
+  // Kept with the stage so a discarded adaptive preparation also discards its observations.
+  struct PassEvaluation {
+    uint64_t accepted = 0;
+    uint64_t group = 0;
+    uint64_t sequence = 0;
+    int64_t observed_ns = 0;
+    uint64_t source_generation = 0;
+    std::array<uint64_t, 4> epochs{};
+    bool succeeded = false;
+    scene_feed::Inputs scene;
+  };
+  std::array<PassEvaluation, kMaxNrPasses> pass_evaluations{};
+#endif
   struct PassResolution {
     uint32_t requested_width = 0;
     uint32_t requested_height = 0;
@@ -14592,6 +14612,13 @@ inline void ObserveNrEvaluation(stage_plan::Stage stage, const NVSDK_NGX_Handle*
     ++stats.accepted;
     stats.reset_accepted += slot.model_reset;
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  auto& receipt = stats.pass_evaluations[pass];
+  receipt = {.accepted = receipt.accepted + succeeded, .group = stats.groups,
+             .sequence = observed.sequence, .observed_ns = observed.observed_ns,
+             .source_generation = observed.source_generation, .epochs = NrPassDiagnosticEpochs(),
+             .succeeded = succeeded, .scene = observed.scene};
+#endif
   const auto& previous = stats.last_evaluate;
   const bool changed = previous.sequence == 0 || previous.source_generation != observed.source_generation
       || previous.source_feature != observed.source_feature || previous.result != observed.result
