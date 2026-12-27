@@ -44984,13 +44984,44 @@ inline void DrawClassicLayout(reshade::api::effect_runtime* runtime, const ui::S
 // i18n: begin - display strings (tools/i18n/ui_strings.py catalog)
 // Navigation and the summary stay outside the settings scroller. The page
 // selects existing sections; it does not change their reset/configuration groups.
-inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
-                             const NrVerdict& verdict, const ui::StatusCard& card) {
+inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const MonitorSnapshot& snapshot) {
+  const auto& verdict = snapshot.verdict;
+  const auto& card = snapshot.card;
   const ui::PanelText& text = ui::kModernText;
   const bool jump_to_diagnostics = ui_open_diagnostics;
   if (ui_open_diagnostics) {
     JumpUiPage(ui::menu_navigation::Page::DIAGNOSTICS);
     ui_open_diagnostics = false;
+  }
+  // One brand / actual profile association and fixed navigation across pages.
+  {
+    ui::StyleScope brand;
+    brand.FontSize(ui::TitleFontSize());
+    const auto at = ImGui::GetCursorScreenPos();
+    const float font = ImGui::GetFontSize();
+    const float gap = ImGui::GetStyle().ItemSpacing.x;
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float mark = font * .8f;
+    ImGui::GetWindowDrawList()->AddQuadFilled(
+        ImVec2(at.x + font * .04f, at.y + font * .88f),
+        ImVec2(at.x + font * .23f, at.y + font * .88f),
+        ImVec2(at.x + font * .61f, at.y + font * .12f),
+        ImVec2(at.x + font * .42f, at.y + font * .12f), ui::ToU32(ui::CurrentTheme().accent));
+    ImGui::SetCursorScreenPos(ImVec2(at.x + mark, at.y));
+    ImGui::TextUnformatted(NR_NEXUS_ADDON_NAME);
+    const auto slot = (profile_ui::active >= 0 && profile_ui::active < 6
+        ? profile_ui::SlotLabel(profile_ui::active, true) : std::string(ui::Tr("Current game settings")));
+    const float slot_width = ImGui::CalcTextSize(slot.c_str()).x;
+    const float spare = width - mark - ImGui::CalcTextSize(NR_NEXUS_ADDON_NAME).x - gap;
+    if (slot_width <= spare) {
+      ImGui::SameLine();
+      ImGui::SetCursorScreenPos(ImVec2(at.x + width - slot_width, at.y));
+      ImGui::TextDisabled("%s", slot.c_str());
+    } else {
+      ui::StyleScope smaller;
+      smaller.FontSize(ui::SmallFontSize());
+      ImGui::TextWrapped("%s", slot.c_str());
+    }
   }
   ImGui::SetNextItemWidth(-1.f);
   using PanelPage = ui::menu_navigation::Page;
@@ -45009,9 +45040,8 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
     ui_selected_pass = std::clamp(ui_selected_pass, 0, static_cast<int>(stack_passes.load()) - 1);
   ui::fold_scope = ui_menu_page * 8 + (ui_menu_page == static_cast<int>(PanelPage::NEURAL_RENDERING) ? ui_selected_pass : 0);
   ImGui::PushID(ui_menu_page);
-  // Commands share the scroller's right content edge; left space remains free
-  // for page tools without adding inactive controls.
-  {
+  // Only settings pages have expand/collapse commands.
+  if (ui_menu_page != static_cast<int>(PanelPage::OVERVIEW)) {
     const float padding = ImGui::GetStyle().FramePadding.x * 2.f;
     const float gap = ImGui::GetStyle().ItemSpacing.x;
     const float available = ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ScrollbarSize;
@@ -45060,7 +45090,29 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime,
     }
     bool reset = false;
     if (ui_menu_page == static_cast<int>(PanelPage::OVERVIEW)) {
-      preset_ui::DrawEntry(false, false, runtime);
+      ui::SectionCaption("Overview", nullptr, false, true);
+      const auto binding = monitor_hotkey.load();
+      const auto shortcut = (!MonitorKeyConflict(binding) ? VirtualKeyName(binding) : std::string{});
+      const float available = ImGui::GetContentRegionAvail().x;
+      const float gap = ImGui::GetStyle().ItemSpacing.x * 2.f;
+      const bool split = available >= ImGui::GetFontSize() * 46.f;
+      const float profile_width = (split ? (available - gap) * .58f : available);
+      const auto top = ImGui::GetCursorPos();
+      ImGui::BeginGroup();
+      preset_ui::DrawEntry(false, false, runtime, split ? profile_width : 0.f);
+      ImGui::EndGroup();
+      const float profiles_end = ImGui::GetCursorPosY();
+      if (split) {
+        ImGui::SetCursorPos(ImVec2(top.x + profile_width + gap, top.y));
+      }
+      ImGui::BeginGroup();
+      const bool monitor = ui::DrawOverviewMetrics(snapshot.summary, split ? available - profile_width - gap : available,
+                                               snapshot.warnings, shortcut);
+      ImGui::EndGroup();
+      ImGui::SetCursorPos(ImVec2(top.x, (std::max)(profiles_end, ImGui::GetCursorPosY())));
+      ImGui::Dummy(ImVec2(0.f, 0.f));
+      if (monitor) ToggleMonitor();
+      ui::SectionCaption("Current game settings", nullptr, false, true);
       DrawNrToggle(text);
       DrawUnifiedDlssSr(text, runtime, true);
       DrawFgQuickSwitch(runtime, text);
@@ -45176,14 +45228,13 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
   UpdateMonitorCadence(runtime);
   const auto& snapshot = RefreshMonitorSnapshot(true);
   ui_monitor_view = &snapshot.monitor;
-  const auto& verdict = snapshot.verdict;
   const auto& card = snapshot.card;
   if (!ui_capture_dir.empty()) {
     ui_drawn_card.store(static_cast<uint16_t>((static_cast<unsigned>(card.tone) << 8)
                                               | static_cast<unsigned>(card.id)), std::memory_order_relaxed);
   }
   const auto monitor_binding = monitor_hotkey.load();
-  if (ui_classic_layout.load() || ui_menu_page == static_cast<int>(ui::menu_navigation::Page::OVERVIEW)) {
+  if (ui_classic_layout.load()) {
     if (ui::DrawStatusSummary(card, snapshot.warnings, snapshot.summary,
         !MonitorKeyConflict(monitor_binding) ? VirtualKeyName(monitor_binding) : "")) ToggleMonitor();
     ui::SectionGap();
@@ -45219,7 +45270,7 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
   if (ui_classic_layout.load()) {
     DrawClassicLayout(runtime, card);
   } else {
-    DrawModernLayout(runtime, verdict, card);
+    DrawModernLayout(runtime, snapshot);
   }
   ImGui::EndDisabled();
   if (ui_reset_open) {

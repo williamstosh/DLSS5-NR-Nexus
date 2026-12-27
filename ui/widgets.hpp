@@ -504,6 +504,87 @@ inline void DrawStatusMetrics(const StatusSummaryFields& fields, float available
   ImGui::Dummy(ImVec2(0.f, 0.f));
 }
 
+// Overview uses the same authoritative metric strings as the runtime monitor.
+// The headline retains its real rate basis (game, submitted, OS or displayed),
+// and unavailable readings never become a synthetic zero.
+inline bool DrawOverviewMetrics(const StatusSummaryFields& fields, float width,
+                                unsigned warnings, const std::string& monitor_hotkey) {
+  const ImVec2 origin = ImGui::GetCursorPos();
+  const float font = ImGui::GetFontSize();
+  const float gap = ImGui::GetStyle().ItemSpacing.x;
+  const char* labels[]{Tr(fields.fps_label), Tr("Base"), Tr("PCL")};
+  const std::string* readings[]{&fields.fps, &fields.base, &fields.pcl};
+  const float value_size = BaseFontSize() * 1.5f;
+  const float columns_width = (width - gap * 2.f) / 3.f;
+  float widest_value = 0.f;
+  {
+    StyleScope value_font;
+    value_font.FontSize(value_size);
+    for (const auto* reading : readings) {
+      widest_value = (std::max)(widest_value, ImGui::CalcTextSize(reading->empty() ? "—" : reading->c_str()).x);
+    }
+  }
+  const int columns = (columns_width >= (std::max)(font * 3.2f, widest_value) ? 3 : 1);
+  const float cell = (width - gap * static_cast<float>(columns - 1)) / static_cast<float>(columns);
+  float label_height = ImGui::GetTextLineHeight();
+  for (const char* label : labels) {
+    label_height = (std::max)(label_height, ImGui::CalcTextSize(label, nullptr, false, cell).y);
+  }
+  float y = origin.y;
+  for (int index = 0; index < 3; ++index) {
+    const float x = origin.x + (index % columns) * (cell + gap);
+    ImGui::SetCursorPos(ImVec2(x, y));
+    ImGui::BeginGroup();
+    {
+      StyleScope label;
+      label.Color(ImGuiCol_Text, CurrentTheme().text_secondary);
+      ImGui::PushTextWrapPos(x + cell);
+      ImGui::TextWrapped("%s", labels[index]);
+      ImGui::PopTextWrapPos();
+    }
+    ImGui::SetCursorPos(ImVec2(x, y + label_height + gap * .35f));
+    float end;
+    {
+      StyleScope value;
+      value.FontSize(value_size).Color(ImGuiCol_Text,
+          readings[index]->empty() ? CurrentTheme().text_secondary : CurrentTheme().MetricValueColor());
+      ImGui::TextUnformatted(readings[index]->empty() ? "—" : readings[index]->c_str());
+      end = ImGui::GetCursorPosY();
+    }
+    ImGui::EndGroup();
+    if (index == 0 && ImGui::IsItemHovered()) {
+      ItemTooltip("%s", FpsTooltip(fields).c_str());
+    }
+    if (index == 2) {
+      ItemTooltip("%s", Tr("PCL requires a matching input event from the game."));
+    }
+    if (index % columns == columns - 1 || index == 2) {
+      y = end;
+    } else {
+      const auto at = ImGui::GetCursorScreenPos();
+      // Only a divider in an existing gutter, not a second set of cards.
+      const float right = ImGui::GetWindowPos().x + x + cell + gap * .5f - ImGui::GetScrollX();
+      ImGui::GetWindowDrawList()->AddLine(ImVec2(right, at.y - (end - y)), ImVec2(right, at.y - gap),
+                                         ToU32(CurrentTheme().stroke));
+    }
+  }
+  ImGui::SetCursorPos(ImVec2(origin.x, y));
+  const std::string label = std::string(Tr("Monitor"))
+      + (!monitor_hotkey.empty() ? " · " + monitor_hotkey : "") + (warnings != 0 ? " !" : "");
+  const ImVec2 padding = ImGui::GetStyle().FramePadding;
+  const float button_width = (std::min)(width, ImGui::CalcTextSize(label.c_str()).x + 2.f * padding.x);
+  const float wrap = (std::max)(1.f, button_width - padding.x * 2.f);
+  const auto text_size = ImGui::CalcTextSize(label.c_str(), nullptr, false, wrap);
+  const bool open = ImGui::Button("###status_details", ImVec2(button_width, text_size.y + padding.y * 2.f));
+  const auto at = ImGui::GetItemRectMin();
+  ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+      ImVec2(at.x + (button_width - text_size.x) * .5f, at.y + padding.y), ToU32(CurrentTheme().text_primary),
+      label.c_str(), nullptr, wrap);
+  ItemTooltip("%s%s%s\n%s", Tr("Runtime monitor"), monitor_hotkey.empty() ? "" : " · ", monitor_hotkey.c_str(),
+      Tr("Open the movable runtime monitor. Diagnostics remain available separately."));
+  return open;
+}
+
 // Only the compact child participates in settings layout. The caller opens
 // complete runtime details without expanding the summary's default height.
 inline bool DrawStatusSummary(const StatusCard& card, unsigned warning_count, const StatusSummaryFields& fields,

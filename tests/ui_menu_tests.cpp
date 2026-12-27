@@ -3606,6 +3606,15 @@ int main() {
       const int page_id = static_cast<int>(ui::menu_navigation::PageAt(page));
       click(find(ui::text::kMenuPages[page]));
       check(runtime::ui_menu_page == page_id, "stable category navigation failed");
+      if (page_id == static_cast<int>(ui::menu_navigation::Page::OVERVIEW)) {
+        check(std::ranges::none_of(items, [](const auto& entry) {
+          return entry.second.label.ends_with("###expand_all") || entry.second.label.ends_with("###collapse_all")
+              || entry.second.label.ends_with("###reset_page");
+        }), "Overview displays only quick actions, not unrelated settings tools");
+        check(find("status_details").id != 0 && find("open_presets").id != 0,
+              "Overview keeps the real monitor and profile actions");
+        continue;
+      }
       const Item expand = find("expand_all");
       const Item collapse = find("collapse_all");
       check(std::abs(expand.rect.Min.y - collapse.rect.Min.y) <= 0.5f,

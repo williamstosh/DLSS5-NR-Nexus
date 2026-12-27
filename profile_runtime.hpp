@@ -1524,12 +1524,13 @@ inline void DrawSlotContext(int index, const std::string& unavailable) {
   }
 }
 
-inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr) {
+inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr, float width_limit = 0.f) {
   Initialize();
   ImGui::PushID("nr_profiles");
   const float font = ImGui::GetFontSize();
   const float gap = ImGui::GetStyle().ItemSpacing.x;
-  const float available = ImGui::GetContentRegionAvail().x;
+  const float available = (width_limit > 0.f ? (std::min)(width_limit, ImGui::GetContentRegionAvail().x)
+                                               : ImGui::GetContentRegionAvail().x);
   const float start = ImGui::GetCursorPosX();
   const float manage_width = (std::min)(
       available * 0.40f, ImGui::CalcTextSize(ui::Tr("Manage profiles")).x +
@@ -1558,7 +1559,7 @@ inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr) {
     blocked[i] = loaded && state.slots[i].populated && !SlotDisplayAvailable(i, &unavailable[i]);
   }
   if (available < font * 18.f) {
-    ImGui::SetNextItemWidth(-1.f);
+    ImGui::SetNextItemWidth(available);
     const std::string preview = (active >= 0 && active < 3 ? SlotLabel(active, true) : ui::Tr("Official profiles"));
     if (ImGui::BeginCombo("##official_profiles",
                           ui::Ellipsize(preview.c_str(), available - font * 3.f).c_str())) {
@@ -1602,7 +1603,7 @@ inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr) {
   int chosen_custom = -1;
   if (available < font * 18.f) {
     const std::string preview = (active >= 3 ? SlotLabel(active, true) : ui::Tr("My profiles"));
-    ImGui::SetNextItemWidth(-1.f);
+    ImGui::SetNextItemWidth(available);
     if (ImGui::BeginCombo(
             "##custom_profiles",
             ui::Ellipsize(preview.c_str(), available - font * 3.f).c_str())) {
@@ -1711,7 +1712,7 @@ inline bool DrawQuick(reshade::api::effect_runtime* runtime = nullptr) {
     ImGui::EndPopup();
   }
   if (active < 0 && loaded) {
-    ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Current game settings")).x);
+    if (width_limit <= 0.f) ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Current game settings")).x);
     ImGui::TextDisabled("%s", ui::Tr("Current game settings"));
   }
   const bool restore = slot_task == SlotTask::RESTORE;
