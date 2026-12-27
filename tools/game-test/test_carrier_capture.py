@@ -1041,8 +1041,8 @@ class CaptureTests(unittest.TestCase):
         common = dict(pid=123, tid=8)
         key = dict(Producer="0x123", Epoch=2, Sequence=50, FrameId=6, Quality=2, RequestedPhases=2, ValidMask=3)
         source = dict(common, name="FrayxelSourceBatch", qpc=10, properties=dict(
-            key, SdkVersion=82, SdkCaps=4096, SdkResult=0, Reset=False, ExpectedPrevious=5, PreviousId=5,
-            CurrentId=6, HudSupported=True, HudRequested=False, HudApplied=0))
+            key, SdkVersion=0x00080004, SdkCaps=capture.frayxel_trace.HUD_CAP, SdkResult=0, Reset=False,
+            ExpectedPrevious=5, PreviousId=5, CurrentId=6, HudSupported=True, HudRequested=False, HudApplied=0))
         gpu = dict(common, name="FrayxelGpuBatch", qpc=80, properties=dict(
             key, RecordQpc=8, GpuBegin=1024, GpuEnd=2048, Frequency=10000, Accepted=1))
         setter = dict(common, name="FrayxelHudApply", qpc=6, properties=dict(
