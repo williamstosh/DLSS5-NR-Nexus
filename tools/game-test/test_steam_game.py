@@ -322,6 +322,63 @@ class SteamPreparationTests(unittest.TestCase):
         with self.log.open("a", encoding="utf-8") as stream:
             stream.write(rows)
 
+    def mock_steam_prompt(self):
+        self.client = dict(ProcessId=72, ExecutablePath=self.cfg["steam"])
+        self.inventory = self.enterContext(patch.object(steam_game.runner, "process_inventory",
+            side_effect=lambda path: [self.client] if path == self.cfg["steam"] else []))
+        self.created = steam_game.FILETIME_EPOCH + int(steam_game.datetime(2020, 1, 1).timestamp()) * 10_000_000
+        self.lifetime = self.enterContext(patch.object(steam_game.desktop, "retain_process_lifetime",
+            return_value=lambda: (self.created, 0)))
+        self.action = '[2020-01-02 12:00:00] GameAction [AppID 1332010, ActionID 61] : LaunchApp '
+        self.append(self.action + 'changed task to ShowGameArgs with ""\n')
+
+    def test_preflight_refuses_current_prompt_before_receipt_or_submission(self):
+        self.mock_steam_prompt()
+        session = steam_game.SteamSession.__new__(steam_game.SteamSession)
+        session.cfg, session.out = self.cfg, self.out
+        for extra in ("", self.action + 'waiting for user response to ShowGameArgs "-UserDir=private"\n'
+                      + self.action.replace("1332010,", "13320100,") + 'changed task to Completed with ""\n'
+                      + '[2020-01-02 12:00:01] ExecCommandLine: "steam.exe -applaunch 1332010"\n'):
+            self.append(extra)
+            with (patch.object(steam_game.subprocess, "Popen") as submit,
+                  self.assertRaisesRegex(RuntimeError, "1332010.*61.*ShowGameArgs") as error):
+                session.launch()
+            self.assertNotIn("private", str(error.exception))
+            submit.assert_not_called()
+            self.assertFalse(self.pending.exists())
+
+    def test_preflight_skips_old_prompt_after_progress_or_newer_completed_action(self):
+        self.mock_steam_prompt()
+        for row in ('changed task to CreatingProcess with ""', 'changed task to Canceled with ""',
+                    'changed task to Failed with ""', 'changed task to Completed with ""'):
+            self.append(self.action + 'waiting for user response to ShowGameArgs ""\n')
+            self.append((self.action.replace("61]", "64]") if "Completed" in row else self.action) + row + '\n')
+            marker = steam_game.preflight_steam_launch(self.cfg["steam"], 1332010)
+            self.assertEqual(marker["offset"], self.log.stat().st_size)
+        self.inventory.assert_not_called()
+
+    def test_preflight_skips_prompt_from_another_client_lifetime(self):
+        self.mock_steam_prompt()
+        for lifetime in (None, lambda: (self.created, self.created + 100),
+                         lambda: (self.created + 2 * 86400 * 10_000_000, 0)):
+            self.lifetime.return_value = lifetime
+            steam_game.preflight_steam_launch(self.cfg["steam"], "1332010")
+        self.lifetime.reset_mock()
+        self.client["ExecutablePath"] = str(self.out / "other/steam.exe")
+        steam_game.preflight_steam_launch(self.cfg["steam"], "1332010")
+        self.lifetime.assert_not_called()
+
+    def test_preflight_rechecks_for_a_response_during_client_lookup(self):
+        self.mock_steam_prompt()
+        def inventory(path):
+            self.append(self.action + 'changed task to Completed with ""\n')
+            return [self.client]
+        self.inventory.side_effect = inventory
+        marker = steam_game.preflight_steam_launch(self.cfg["steam"], "1332010")
+        self.assertEqual(marker["offset"], self.log.stat().st_size)
+        self.append("fresh row\n")
+        self.assertEqual(steam_game.steam_tracking.log_delta(marker).splitlines(), ["fresh row"])
+
     def submit(self, command, *, first_task="CheckShaderDepotManifest", **kwargs):
         launch = json.loads(self.pending.read_text(encoding="utf-8"))
         self.assertEqual(command, launch["command"])

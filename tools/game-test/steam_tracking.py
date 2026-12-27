@@ -1,4 +1,5 @@
 """Read fresh Steam launch progress and AppID ownership records."""
+from datetime import datetime
 import os
 from pathlib import Path
 import re
@@ -10,6 +11,36 @@ def log_start(steam_exe, name="gameprocess_log.txt"):
         identity = os.fstat(stream.fileno())
     return dict(path=str(logfile), file_id=[identity.st_dev, identity.st_ino],
                 offset=identity.st_size)
+
+
+def launch_prompt(marker, app_id):
+    """Only the latest complete LaunchApp state for this AppID can indicate a prompt."""
+    action = re.compile(rb'^\[([^]]+)\] GameAction \[AppID ' + re.escape(str(app_id).encode("ascii"))
+                        + rb', ActionID (\d+)\] : LaunchApp (.*)$')
+    latest = None
+    with Path(marker["path"]).open("rb") as stream:
+        info = os.fstat(stream.fileno())
+        if [info.st_dev, info.st_ino] != marker["file_id"] or info.st_size < marker["offset"]:
+            raise RuntimeError("Steam console log changed during launch preflight")
+        remaining = marker["offset"]
+        while remaining:
+            line = stream.readline(remaining)
+            if not line.endswith(b"\n"):
+                break
+            remaining -= len(line)
+            if b"GameAction [AppID " in line and (event := action.match(line.rstrip(b"\r\n"))):
+                latest = event
+    if latest is None:
+        return None
+    prompt = re.fullmatch(rb'(?:changed task to (ShowGameArgs) with|waiting for user response to (\w+)) ".*"',
+                          latest[3])
+    if not prompt:
+        return None
+    try:
+        when = datetime.strptime(latest[1].decode("ascii"), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+    return dict(time=when, action_id=latest[2].decode("ascii"), task=(prompt[1] or prompt[2]).decode("ascii"))
 
 
 def log_delta(marker):

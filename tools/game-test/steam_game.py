@@ -483,6 +483,29 @@ def mhr_title_text(text):
     return name and prompt
 
 
+def preflight_steam_launch(steam_exe, app_id):
+    """Read-only check before staging or submitting a nonce launch. Never authorizes recovery."""
+    marker = steam_tracking.log_start(steam_exe, "console_log.txt")
+    if not steam_tracking.launch_prompt(marker, app_id):
+        return marker
+    clients = runner.process_inventory(steam_exe)
+    if len(clients) != 1 or Path(clients[0].get("ExecutablePath") or "") != Path(steam_exe):
+        return marker
+    with ExitStack() as handles:
+        client = clients[0]
+        lifetime = desktop.retain_process_lifetime(handles, client["ProcessId"], client["ExecutablePath"])
+        if lifetime:
+            # A response or a later launch can supersede the prompt during the inventory query.
+            marker = steam_tracking.log_start(steam_exe, "console_log.txt")
+            prompt = steam_tracking.launch_prompt(marker, app_id)
+            created, exited = lifetime()
+            started = datetime.fromtimestamp((created - FILETIME_EPOCH) / 10_000_000)
+            if prompt and not exited and started <= prompt["time"] <= datetime.now():
+                raise RuntimeError(f"Steam AppID {app_id} ActionID {prompt['action_id']} is waiting at "
+                                   f"{prompt['task']}. Resolve the existing Steam prompt before retrying.")
+    return marker
+
+
 def preparation_seconds(out, now):
     """Exclude only a recorded Steam preparation from the parent's run budget."""
     receipt = out / "startup-pending.json"
@@ -967,7 +990,7 @@ class SteamSession(runner.Session):
         else:
             flag = "-NRNexusGameplayDiag=" + secrets.token_hex(12)
             argv = [self.cfg["steam"], "-applaunch", self.cfg["app_id"], flag, *self.cfg["steam_args"]]
-            proof = dict(nonce=flag, steam_console=steam_tracking.log_start(self.cfg["steam"], "console_log.txt"))
+            proof = dict(nonce=flag, steam_console=preflight_steam_launch(self.cfg["steam"], self.cfg["app_id"]))
             if self.cfg.get("luto_launcher"):
                 import luto_steam
                 proof.update(luto_broker=luto_steam.broker(self.cfg),
