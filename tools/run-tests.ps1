@@ -31,6 +31,7 @@ param(
     [string]$FidelityFxIncludeDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/temporal/fidelityfx-v1.1.4/ffx-api/include'),
     [string]$NativeNgxRuntimePath = $(if ($env:NR_NEXUS_NGX_RUNTIME_DIR) { Join-Path $env:NR_NEXUS_NGX_RUNTIME_DIR 'nvngx_dlssnr.dll' }),
     [string]$NativeNgxSrRuntimePath,
+    [ValidateNotNullOrEmpty()][string]$TemporalCompanionPath,
     [ValidateNotNullOrEmpty()][string]$NativeNgxVideoRuntimePath,
     [ValidateNotNullOrEmpty()][string]$NativeFfxSrRuntimePath,
     [ValidateNotNullOrEmpty()][string]$NativeXessSrRuntimePath,
@@ -56,6 +57,18 @@ if ($SourceRoot.TrimEnd('\','/') -ne $repositoryRoot.TrimEnd('\','/') -and $UiPr
 }
 $HostRoot = [IO.Path]::GetFullPath($HostRoot)
 $ShaderIncludeDirectory = [IO.Path]::GetFullPath($ShaderIncludeDirectory)
+if ($TemporalCompanionPath) {
+    if ($Suite -notcontains 'temporal-submission') {
+        throw '-TemporalCompanionPath requires the temporal-submission suite.'
+    }
+    $TemporalCompanionPath = (Resolve-Path -LiteralPath $TemporalCompanionPath).Path
+    $temporalGuidesShader = (Resolve-Path -LiteralPath (Join-Path $ShaderIncludeDirectory 'embed/temporal_guides.cso')).Path
+    if ((Split-Path $TemporalCompanionPath -Leaf) -ne 'nexus-temporal.dll' -or
+        -not (Test-Path -LiteralPath $TemporalCompanionPath -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $temporalGuidesShader -PathType Leaf)) {
+        throw 'Specify a built nexus-temporal.dll and the matching -ShaderIncludeDirectory.'
+    }
+}
 $sources = [ordered]@{
     'scene-upstream'='run-scene-feed-upstream-tests'
     'scene-engine'='scene_engine_tests'
@@ -624,6 +637,9 @@ foreach ($item in $Suite) {
     if ($explicitMode) { $executableHash = (Get-FileHash -LiteralPath $exe).Hash }
     $dependencyFile = Join-Path $directory 'dependencies.json'
     $inputPaths = @($sourceFile, $PSCommandPath) + $auditInputs
+    if ($item -eq 'temporal-submission' -and $TemporalCompanionPath) {
+        $inputPaths += @($TemporalCompanionPath, $temporalGuidesShader)
+    }
     if ($item -in @('standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12')) { $inputPaths += $vfgFfxLibraries }
     if ($item -eq 'foveated-nr' -or ($item -eq 'fg-native' -and $foveatedNrNative)) {
         $inputPaths += @('shaders/foveated_nr_probe.hlsl','shaders/foveated_nr_math.hlsli') | ForEach-Object { Join-Path $SourceRoot $_ }
@@ -1116,6 +1132,9 @@ foreach ($item in $Suite) {
                     }
                 }
             }
+        } elseif ($item -eq 'temporal-submission' -and $TemporalCompanionPath) {
+            Invoke-TestProcess $exe $directory 'test'
+            Invoke-TestProcess $exe $directory 'resolved-depth' @('--resolved-depth', $TemporalCompanionPath, $temporalGuidesShader)
         } elseif ($item -eq 'temporal-opti-ffx') {
             Invoke-TestProcess $exe $directory 'test' @($providerFixture)
         } elseif ($item -eq 'foveated-nr') {
@@ -1206,6 +1225,10 @@ foreach ($item in $Suite) {
             'fg-native' {
                 if ($NativeCase.Count) { $NativeCase }
                 else { 'test', 'f5-mixed', 'control-mask', 'adaptive-fg-service', 'adaptive-inline', 'present-guide-models', 'late-bridge-ownership' }
+            }
+            'temporal-submission' {
+                'test'
+                if ($TemporalCompanionPath) { 'resolved-depth' }
             }
             'bridge-motion' { $bridgeCases }
             'dx11-present-native' { $dx11Cases }

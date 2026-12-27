@@ -471,6 +471,27 @@ int wmain(int argc, wchar_t** argv) try {
     backend::FrameDx12 frame{.commands = gpu.list.Get(), .color = color.Get(),
         .source_generation = 1, .native_motion = motion.Get(), .visible_x = LEFT, .visible_y = TOP,
         .visible_width = ROI_WIDTH, .visible_height = ROI_HEIGHT};
+    // Both exports now share the plane fallback. The caller must be able to
+    // decline it without losing valid motion, including on the legacy ABI.
+    for (const auto record : {legacy, legacy, resolved}) {
+      ++frame.source_sequence;
+      frame.want_estimated_depth = false;
+      backend::OutputDx12 delivered{};
+      backend::MotionSourceDx12 origin{};
+      backend::AmdFlowReceiptDx12 receipt{};
+      backend::StandaloneDepthPrefixDx12 prefix{.owner = gpu.queue.Get()};
+      const auto result = record(context.get(), &frame, backend::AmdFlowRefinement::STANDARD,
+                                 &delivered, &origin, &receipt, &prefix, DepthPolicy::FIXED_PLANE);
+      if (frame.source_sequence == 1) {
+        Check(result == backend::Result::WARMING && !delivered.motion_ready, "no motion before the first history pair");
+      } else {
+        Check(result == backend::Result::READY && delivered.motion_ready && origin == backend::MotionSourceDx12::NATIVE,
+              "declining depth keeps valid native motion");
+      }
+      Check(!delivered.depth_ready, "unrequested plane stays unavailable");
+      gpu.Submit();
+    }
+    frame.want_estimated_depth = true;
     for (const auto [record, policy] : {std::pair{legacy, DepthPolicy::INTERMITTENT},
              std::pair{resolved, DepthPolicy::INTERMITTENT}, std::pair{resolved, DepthPolicy::EVERY_FRAME},
              std::pair{resolved, DepthPolicy::FIXED_PLANE}}) {
@@ -482,13 +503,8 @@ int wmain(int argc, wchar_t** argv) try {
       const auto result = record(context.get(), &frame, backend::AmdFlowRefinement::STANDARD,
                                  &delivered, &origin, &receipt, &prefix, policy);
       Check(result == backend::Result::READY || result == backend::Result::WARMING, "record guides on WARP");
-      if (record == legacy) {
-        Check(!delivered.depth_ready, "legacy missing depth stays unavailable");
-        gpu.Submit();
-        continue;
-      }
       Check(delivered.motion_ready && origin == backend::MotionSourceDx12::NATIVE,
-            "missing modeled depth preserves native motion");
+            "the plane fallback preserves native motion");
       Check(delivered.depth_ready && delivered.depth != nullptr, "resolved depth is available to the ordered reader");
       const auto desc = delivered.depth->GetDesc();
       Check(desc.Format == DXGI_FORMAT_R16_FLOAT && desc.Width == WIDTH && desc.Height == HEIGHT,
@@ -510,7 +526,7 @@ int wmain(int argc, wchar_t** argv) try {
         }
       }
     }
-    std::cout << "PASS WARP resolved depth on model warmup and fixed depth, with legacy missing depth unchanged\n";
+    std::cout << "PASS WARP requested and declined plane fallback on both guide exports, with native motion preserved\n";
 
     const auto create_native = reinterpret_cast<backend::CreateDx12Fn>(
         GetProcAddress(module.get(), "NexusTemporalCreateNativeGuidesDx12"));
@@ -581,6 +597,55 @@ int wmain(int argc, wchar_t** argv) try {
       }
     }
     std::cout << "PASS WARP native-only capture adaptation for D only, M only and both\n";
+
+    // Exercise the ordinary shared-guide entry with an estimated motion field,
+    // a private depth input, both conventions and a return to the plane.
+    const auto commit_mixed = reinterpret_cast<backend::CommitDx12Fn>(
+        GetProcAddress(module.get(), "NexusTemporalCommitDx12"));
+    Check(commit_mixed != nullptr, "real mixed guides require the companion submission receipt");
+    void* mixed_raw = nullptr;
+    Check(create(&native_info, &mixed_raw) == backend::Result::READY && mixed_raw != nullptr,
+          "create an estimating context with native depth normalization");
+    const std::unique_ptr<void, backend::DestroyDx12Fn> mixed(mixed_raw, destroy);
+    backend::FrameDx12 ordinary{.commands = gpu.list.Get(), .color = color.Get(), .source_generation = 3,
+        .visible_width = WIDTH, .visible_height = HEIGHT};
+    for (uint32_t sequence = 1; sequence <= 10; ++sequence) {
+      ordinary.source_sequence = sequence;
+      ordinary.slot = (sequence - 1) % backend::RING_SIZE;
+      ordinary.native_depth = sequence == 9 ? nullptr : native_depth.Get();
+      ordinary.native_depth_inverted = sequence != 8;
+      backend::OutputDx12 delivered;
+      backend::MotionSourceDx12 origin;
+      backend::AmdFlowReceiptDx12 flow{};
+      const auto result = resolved(mixed.get(), &ordinary, backend::AmdFlowRefinement::STANDARD,
+                                   &delivered, &origin, &flow, nullptr, DepthPolicy::FIXED_PLANE);
+      Check((result == backend::Result::READY || result == backend::Result::WARMING)
+                && delivered.source_generation == ordinary.source_generation && delivered.source_sequence == sequence
+                && delivered.depth_ready && delivered.depth && delivered.depth != ordinary.native_depth
+                && delivered.width == WIDTH && delivered.height == HEIGHT
+                && delivered.depth->GetDesc().Format == DXGI_FORMAT_R16_FLOAT,
+            "ordinary depth is a distinct normalized image for this frame");
+      if (sequence >= 7) {
+        Check(result == backend::Result::READY && delivered.motion_ready && delivered.motion
+                  && origin == backend::MotionSourceDx12::AMD_ESTIMATED,
+              "depth replacement preserves the warmed color flow");
+      }
+      const auto transfer = gpu.CreateTextureTransfer(delivered.depth);
+      gpu.Transition(delivered.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      gpu.RecordTextureReadback(delivered.depth, transfer);
+      gpu.Transition(delivered.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      gpu.Submit();
+      const backend::SubmittedDx12 submitted{.fence = gpu.fence.Get(), .value = gpu.serial,
+          .source_generation = ordinary.source_generation, .source_sequence = sequence, .slot = ordinary.slot};
+      commit_mixed(mixed.get(), &submitted);
+      const auto pixels = gpu.ReadTexture(transfer);
+      const auto high = sequence == 9 ? 0x38 : sequence == 8 ? 0x3a : 0x34;
+      Check(pixels.size() == WIDTH * HEIGHT * 2, "ordinary full frame depth coverage");
+      for (size_t index = 0; index < pixels.size(); index += 2) {
+        Check(pixels[index] == 0 && pixels[index + 1] == high, "expected device Z, inverted Z or fallback plane");
+      }
+    }
+    std::cout << "PASS WARP ordinary normalized depth and estimated motion through the shared companion\n";
   }
   d3d12_test::Gpu gpu;
   Probe observation{.outputs = {gpu.Texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COPY_DEST),
