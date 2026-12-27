@@ -52,7 +52,7 @@ inline bool OriginalPlane(reshade::api::device* api, const owner::ComputeShadow&
   const resource handle{reinterpret_cast<uint64_t>(image)};
   const auto desc = api->get_resource_desc(handle);
   if (desc.type != resource_type::texture_2d || desc.texture.samples != 1 || desc.texture.depth_or_layers != 1
-      || desc.texture.levels != 1 || (desc.usage & resource_usage::copy_source) == 0
+      || desc.texture.levels != 1 || ((desc.usage & resource_usage::copy_source) == 0 && !(kind == Input::DEPTH && view))
       || !nexus::SubrectFits(sdk.x, sdk.y, width, height, desc.texture.width, desc.texture.height)) return false;
   if (view) {
     const resource_view id{reinterpret_cast<uint64_t>(view)};

@@ -337,10 +337,12 @@ class Device final : public DeviceApiStubs {
                        const reshade::api::subresource_data*, reshade::api::resource_usage,
                        reshade::api::resource* output, void** = nullptr) override {
     using Usage = reshade::api::resource_usage;
-    if (desc.type == reshade::api::resource_type::buffer && desc.usage == (Usage::copy_source | Usage::copy_dest)) {
-      // The production SR recorder copies each cropped guide to a transfer buffer.
-      const VkBufferCreateInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = desc.buffer.size,
+    const auto transfer = Usage::copy_source | Usage::copy_dest;
+    if (desc.type == reshade::api::resource_type::buffer
+        && (desc.usage == transfer || desc.usage == (transfer | Usage::unordered_access))) {
+      VkBufferCreateInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = desc.buffer.size,
           .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+      if (desc.usage != transfer) info.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
       VkBuffer buffer = VK_NULL_HANDLE;
       if (context->DeviceProc<PFN_vkCreateBuffer>("vkCreateBuffer")(context->device, &info, nullptr, &buffer) != VK_SUCCESS) return false;
       VkMemoryRequirements needs{};
@@ -492,6 +494,8 @@ class Device final : public DeviceApiStubs {
           VkDescriptorType type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
           if (range.type == reshade::api::descriptor_type::texture_unordered_access_view) {
             type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+          } else if (range.type == reshade::api::descriptor_type::shader_storage_buffer) {
+            type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
           }
           // Only the first ReShade binding is an array. The rest use consecutive bindings.
           const uint32_t array_size = std::min(range.array_size, range.count);
@@ -654,6 +658,19 @@ class CommandList final : public CommandListApiStubs {
   }
   void push_descriptors(reshade::api::shader_stage, reshade::api::pipeline_layout layout,
                         uint32_t param, const reshade::api::descriptor_table_update& update) override {
+    const auto push = context->DeviceProc<PFN_vkCmdPushDescriptorSetKHR>("vkCmdPushDescriptorSetKHR");
+    if (update.type == reshade::api::descriptor_type::shader_storage_buffer) {
+      const auto* ranges = static_cast<const reshade::api::buffer_range*>(update.descriptors);
+      std::vector<VkDescriptorBufferInfo> buffers(update.count);
+      for (uint32_t i = 0; i < update.count; ++i) {
+        buffers[i] = {NativeHandle<VkBuffer>(ranges[i].buffer.handle), ranges[i].offset, ranges[i].size};
+      }
+      const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = update.binding,
+          .dstArrayElement = update.array_offset, .descriptorCount = update.count,
+          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = buffers.data()};
+      push(context->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, NativeHandle<VkPipelineLayout>(layout.handle), param, 1, &write);
+      return;
+    }
     const auto* views = static_cast<const reshade::api::resource_view*>(update.descriptors);
     std::vector<VkDescriptorImageInfo> image_infos(update.count);
     for (uint32_t i = 0; i < update.count; ++i) {
@@ -668,7 +685,6 @@ class CommandList final : public CommandListApiStubs {
     write.descriptorType = update.type == reshade::api::descriptor_type::texture_unordered_access_view
         ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     write.pImageInfo = image_infos.data();
-    const auto push = context->DeviceProc<PFN_vkCmdPushDescriptorSetKHR>("vkCmdPushDescriptorSetKHR");
     push(context->command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
          NativeHandle<VkPipelineLayout>(layout.handle), param, 1, &write);
   }

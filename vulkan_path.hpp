@@ -5532,6 +5532,8 @@ inline NVSDK_NGX_Result NVSDK_CONV HookedCreate1(
 // and all motion/depth/exposure arguments remain untouched.
 struct PreparedRender {
   RenderTarget target;
+  VkImage sr_image = VK_NULL_HANDLE;
+  VkExtent2D sr_extent{};
   NVSDK_NGX_Resource_VK* original = nullptr;
   reshade::api::command_list* commands = nullptr;
   VkImageLayout original_layout = kLayoutReadOnly;
@@ -5663,8 +5665,17 @@ inline std::optional<PreparedRender> PrepareRenderColor(VkCommandBuffer commands
       ? feature.ngx.declared_output_width : GetUInt(parameters, NVSDK_NGX_Parameter_OutWidth, width);
   const auto output_height = feature.ngx.declared_output_height != 0
       ? feature.ngx.declared_output_height : GetUInt(parameters, NVSDK_NGX_Parameter_OutHeight, height);
-  return PreparedRender{.target = {ImageResource(selected->view, selected->image, color.Width, color.Height, true, color.Format),
+  PreparedRender prepared{.target = {ImageResource(selected->view, selected->image, color.Width, color.Height, true, color.Format),
       x, y, width, height, output_width, output_height}, .original = original, .commands = cmd, .original_layout = layout};
+  if (LiteAutomatic() && NVSDK_NGX_SUCCEED(block->Get(NVSDK_NGX_Parameter_Output, &pointer)) && pointer) {
+    const auto& output = *static_cast<NVSDK_NGX_Resource_VK*>(pointer);
+    if (output.Type == NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW) {
+      const auto& image = output.Resource.ImageViewInfo;
+      prepared.sr_image = image.Image;
+      prepared.sr_extent = GameSrOutputExtent(image, parameters, feature.ngx);
+    }
+  }
+  return prepared;
 }
 
 inline void FinishRenderColor(const PreparedRender& prepared) {
@@ -5747,17 +5758,9 @@ inline NVSDK_NGX_Result EvaluateBody(
           && completed.configuration == configuration_generation.load(std::memory_order_relaxed)) {
         FinishRenderColor(*prepared_render);
         render_receipt = completed;
-        if (render_evaluated && LiteAutomatic()) {
-          auto* block = const_cast<NVSDK_NGX_Parameter*>(parameters);
-          void* pointer = nullptr;
-          if (NVSDK_NGX_FAILED(block->Get(NVSDK_NGX_Parameter_Output, &pointer)) || !pointer) return;
-          const auto& output = *static_cast<NVSDK_NGX_Resource_VK*>(pointer);
-          if (output.Type != NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW) return;
-          const auto& image = output.Resource.ImageViewInfo;
+        if (render_evaluated && prepared_render->sr_image && prepared_render->sr_extent.width && prepared_render->sr_extent.height) {
           const auto native = reinterpret_cast<VkDevice>(prepared_render->commands->get_device()->get_native());
-          if (image.Image) {
-            lite_target = FindSrTarget(native, image.Image, {image.Width, image.Height}, {.nr = true}, false, false, true);
-          }
+          lite_target = FindSrTarget(native, prepared_render->sr_image, prepared_render->sr_extent, {.nr = true}, false, false, true);
         }
       }
     });

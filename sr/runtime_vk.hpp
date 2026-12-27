@@ -632,7 +632,7 @@ inline void ObserveUpstreamVk(const FrameVk& frame) noexcept {
   if (!nexus::PresentSrRequested() || InsideDirectCall() || SourceScope::current
       || (frame.source != Source::FFX && frame.source != Source::XESS)
       || !frame.device || !frame.command_buffer || !color.image || !frame.output_width || !frame.output_height
-      || color.x || color.y || color.width != frame.output_width || color.height != frame.output_height
+      || !nexus::SubrectFits(color.x, color.y, frame.output_width, frame.output_height, color.width, color.height)
       || color.range.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || color.range.baseMipLevel || color.range.baseArrayLayer
       || color.range.levelCount != 1 || color.range.layerCount != 1) return;
   const nexus::CallbackScope callback;
@@ -651,7 +651,8 @@ inline void ObserveUpstreamVk(const FrameVk& frame) noexcept {
     if (desc.type != reshade::api::resource_type::texture_2d || desc.texture.width != color.width
         || desc.texture.height != color.height || desc.texture.depth_or_layers != 1 || desc.texture.samples != 1) return;
     if (color.view && api->get_resource_from_view({reinterpret_cast<uint64_t>(color.view)}).handle != image.handle) return;
-    const auto target = owner::FindSrTarget(frame.device, color.image, {color.width, color.height}, {}, true, false);
+    // The SDK may write the complete presentation into a padded intermediate.
+    const auto target = owner::FindSrTarget(frame.device, color.image, {frame.output_width, frame.output_height}, {}, true, false);
     if (!target.owner) return;
     std::shared_lock calls(target.owner->calls);
     if (!target.owner->accepting) return;

@@ -266,9 +266,9 @@ inline PresentSrTarget FindSrTarget(VkDevice device, VkImage color, VkExtent2D e
     const bool associated = (route.dxgi && ((demand.fg && route.fg) || (demand.nr && route.video)))
         || (mixed && window->CanPresentNr()) || (demand.nr && window->nr_capable);
     if (observe || associated) target = {.owner = window, .copy_guides = associated};
-    // Lite needs only a delivery owner. A second registered window with no
-    // outstanding image cannot consume this acquisition or veto its fallback.
-    if (lite && copy && associated && present_windows.windows.size() > 1) {
+    // The SR observer and its guide readers share the Lite delivery owner.
+    // An idle swapchain cannot own a write for this acquisition.
+    if ((observe || (copy && associated)) && present_windows.windows.size() > 1) {
       std::shared_lock slots(window->native_guides_mutex);
       if (std::ranges::any_of(window->images, [](const auto& image) {
             return image.acquire_id && image.acquire_id != image.presented_acquire;
@@ -341,10 +341,17 @@ inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& re
         || y > input->Height || height > input->Height - y || input->Image == color) {
       return vulkan_backend::NativeGuidePlane{};
     }
-    const auto& subresource = input->SubresourceRange;
-    if (subresource.levelCount != 1 || subresource.layerCount != 1) return vulkan_backend::NativeGuidePlane{};
     const reshade::api::resource image{reinterpret_cast<uint64_t>(input->Image)};
     const auto desc = api->get_resource_desc(image);
+    auto subresource = input->SubresourceRange;
+    // A remaining range can describe the same single mip and layer as the inline reader.
+    if (subresource.levelCount == VK_REMAINING_MIP_LEVELS || subresource.layerCount == VK_REMAINING_ARRAY_LAYERS) {
+      if (desc.type != resource_type::texture_2d || subresource.baseMipLevel >= desc.texture.levels
+          || subresource.baseArrayLayer >= desc.texture.depth_or_layers) return vulkan_backend::NativeGuidePlane{};
+      if (subresource.levelCount == VK_REMAINING_MIP_LEVELS) subresource.levelCount = desc.texture.levels - subresource.baseMipLevel;
+      if (subresource.layerCount == VK_REMAINING_ARRAY_LAYERS) subresource.layerCount = desc.texture.depth_or_layers - subresource.baseArrayLayer;
+    }
+    if (subresource.levelCount != 1 || subresource.layerCount != 1) return vulkan_backend::NativeGuidePlane{};
     std::optional<ComputeShadow::ImageState> state;
     if (const auto explicit_state=shadow->image_states.find(image.handle); explicit_state!=shadow->image_states.end()) {
       state = explicit_state->second;
@@ -354,17 +361,20 @@ inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& re
         state = ComputeShadow::ImageState{final.state.layout, final.state.aspects};
       }
     }
-    // When a different recording prepared depth, we have the NGX sampled
-    // view but no proof of the attachment layout to transition for a copy.
-    const bool sample_depth = !state && index == 1 && owner->mfg
-        && (subresource.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0
+    if (state && (state->ownership_transfer || state->layout == VK_IMAGE_LAYOUT_UNDEFINED
+                  || state->layout == VK_IMAGE_LAYOUT_PREINITIALIZED)) return vulkan_backend::NativeGuidePlane{};
+    const bool transferable = (desc.usage & resource_usage::copy_source) != 0;
+    // Some SR depth views permit sampling but not transfer. Read them in
+    // place when the game already put the view in the descriptor layout.
+    const bool sampled_only = !transferable && state && state->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        && (state->aspects & subresource.aspectMask) == subresource.aspectMask
+        && (ControlMaskDepthFormat(input->Format) || input->Format == VK_FORMAT_R16_UNORM);
+    const bool mfg_depth = !state && owner->mfg && (subresource.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+    const bool sample_depth = index == 1 && (sampled_only || mfg_depth) && input->ImageView
         && desc.type == resource_type::texture_2d && desc.texture.samples == 1
         && (desc.usage & resource_usage::shader_resource) != 0
         && state_restore.load(std::memory_order_relaxed) != 0 && owner->sr_depth.Ensure(api);
-    if (!sample_depth && (!state || state->layout == VK_IMAGE_LAYOUT_UNDEFINED
-        || state->layout == VK_IMAGE_LAYOUT_PREINITIALIZED || (desc.usage & resource_usage::copy_source) == 0)) {
-      return vulkan_backend::NativeGuidePlane{};
-    }
+    if (!sample_depth && (!state || !transferable)) return vulkan_backend::NativeGuidePlane{};
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     uint32_t bytes = 0;
     VkImageAspectFlags copy_aspects = subresource.aspectMask;
@@ -409,10 +419,11 @@ inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& re
     }
     const uint64_t required = uint64_t{pitch} * height;
     auto& memory = record.buffers[index];
-    if (memory.handle == 0 || record.capacity[index] < required) {
+    if (memory.handle == 0 || record.capacity[index] < required
+        || (sample_depth && (api->get_resource_desc(memory).usage & resource_usage::unordered_access) == 0)) {
       reshade::api::resource replacement;
       resource_desc allocation(required, memory_heap::gpu_only, resource_usage::copy_source | resource_usage::copy_dest);
-      if (index == 1 && owner->mfg) {
+      if (sample_depth || (index == 1 && owner->mfg)) {
         allocation.usage |= resource_usage::unordered_access;
         allocation.buffer.stride = sizeof(float);
       }
@@ -471,6 +482,21 @@ inline auto SnapshotGuidePlanes(PresentWindow* owner, PresentNativeRecording& re
     return vulkan_backend::NativeGuidePlane{.buffer = buffer, .format = format, .extent = {width, height},
         .row_bytes = pitch, .pixel_bytes = bytes};
   };
+}
+
+// Only the creation contract establishes the active output inside a padded
+// image. A shared evaluation block can retain a stale OutWidth/OutHeight.
+inline VkExtent2D GameSrOutputExtent(const NVSDK_NGX_ImageViewInfo_VK& image,
+                                     const NVSDK_NGX_Parameter* parameters, const FeatureState& feature) {
+  const VkExtent2D allocation{image.Width, image.Height};
+  if (!GetInt(parameters, NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects, feature.output_subrects_enabled ? 1 : 0)) {
+    return allocation;
+  }
+  const auto x = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X);
+  const auto y = GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y);
+  if (!feature.declared_output_width || !feature.declared_output_height) return x || y ? VkExtent2D{} : allocation;
+  const VkExtent2D active{feature.declared_output_width, feature.declared_output_height};
+  return SubrectFits(x, y, active.width, active.height, image.Width, image.Height) ? active : VkExtent2D{};
 }
 
 inline uint32_t RecordNativePresentGuides(
@@ -576,8 +602,9 @@ inline uint32_t RecordNativePresentGuides(
     } catch (...) {}
   };
 #endif
-  const auto target = FindSrTarget(native, output->Image, {output->Width, output->Height}, demand,
-                                   observe_sr, mixed_observation, lite_fallback);
+  const auto output_extent = GameSrOutputExtent(*output, parameters, feature);
+  if (!output_extent.width || !output_extent.height) return 0;
+  const auto target = FindSrTarget(native, output->Image, output_extent, demand, observe_sr, mixed_observation, lite_fallback);
   const auto& owner = target.owner;
 #if defined(NR_NEXUS_DEV_CONTROL)
   if (shadow != nullptr) diagnose_depth(owner != nullptr);
@@ -593,11 +620,9 @@ inline uint32_t RecordNativePresentGuides(
   const auto& extent = owner->extent;
   const bool cropped_output = GetInt(parameters, NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects,
                                       feature.output_subrects_enabled ? 1 : 0) != 0;
-  if (output->Width != extent.width || output->Height != extent.height
+  if (output_extent.width != extent.width || output_extent.height != extent.height
       || (feature.declared_output_width != 0 && feature.declared_output_width != extent.width)
-      || (feature.declared_output_height != 0 && feature.declared_output_height != extent.height)
-      || (cropped_output && (GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X) != 0
-                         || GetUInt(parameters, NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y) != 0))) return 0;
+      || (feature.declared_output_height != 0 && feature.declared_output_height != extent.height)) return 0;
 
   const bool want_fields = sr_success && target.copy_guides && demand.Any() && shadow != nullptr;
   const auto barrier = want_fields ? reinterpret_cast<PFN_vkCmdPipelineBarrier>(
