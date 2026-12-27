@@ -18,7 +18,7 @@ Upstream Standard's **26.0% reduction in HUD error** is a result on this fixture
 
 ## Recorded game frames, compared offline on the GPU
 
-Same 3840×2160 inputs, 3×, matched intermediate phases, enhancement on. Hold out the real intermediate frames for the Stray quality scores. The time shown is the median duration of the synchronous producer after the first group; it is not displayed frame time or input latency.
+Same 3840×2160 inputs, 3×, matched intermediate phases, enhancement on. Hold out the real intermediate frames for the Stray quality scores. This recorded-frame replay (including the producer times below) used a frozen 0.8.3 development SDK, SHA-256 `05e81808754cd92f3118353fe5fe0c3c56dc9349ba7cdc4b36a8b5b5f9afa1b2`. Its 71 embedded shader blobs are byte-identical to the shipped v2.3.0 DLL (`e3faa9b54f623a0e2465f405e1af423ba3abe58743abab067200475a819a2515`), but the PE executable-code section differs. The median duration of the synchronous producer after the first group is therefore the frozen-candidate timing, not the released DLL's timing, displayed frame time or input latency. The synthetic fixed-HUD comparison above used the actual released DLL.
 
 | Stray sequence / profile | Generated frames per version | PSNR, dB: 0.8.3 → 0.8.4 | SSIM: 0.8.3 → 0.8.4 | Producer ms: 0.8.3 → 0.8.4 |
 |---|---:|---:|---:|---:|
@@ -29,7 +29,7 @@ Same 3840×2160 inputs, 3×, matched intermediate phases, enhancement on. Hold o
 
 The entire HDR fast-turn prediction sequence was byte-identical, including the character silhouette. Two Stray HUD clips (10 and 12 generated images) and a Mafia: Definitive Edition NR-on menu clip (4 images) also matched the previous enhanced SDK exactly. The [previous Mafia selection-state and Stray HUD acceptance](frayxel-hud.md) remains distinct from these shorter replays. Neither these results nor the small global SDR score changes establish an improvement in character shimmer.
 
-**First-use latency:** In the first pass the new Standard and Performance producer each took about 1.1 s for their first 4K SDR group (1069 / 1182 ms). In two fresh-process repeats per version/profile, new first groups were **11.9–13.8 ms**, old **11.2–13.6 ms**, with identical prediction bytes. The initial stall did not repeat with warmed caches. The cause of that first-use stall was not isolated; steady-state figures above exclude it. No driver shader cache was cleared.
+**First-use latency:** In the first pass the new Standard and Performance producer each took about 1.1 s for their first 4K SDR group (1069 / 1182 ms). In two fresh-process repeats per version/profile using the actual released 0.8.3-enhanced DLL as the old arm, new first groups were **11.9–13.8 ms**, old **11.2–13.6 ms**, with identical prediction bytes. The initial stall did not repeat with warmed caches. The cause of that first-use stall was not isolated; steady-state figures above exclude it. No driver shader cache was cleared.
 
 ## Cost of the optional enhancement
 
