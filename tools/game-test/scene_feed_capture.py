@@ -1,0 +1,467 @@
+"""Prepare a Scene Feed plan or collect it inside the protected Steam runner."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+import camera_sweep
+import desktop
+import runner
+from static_capture import ROOT, context, development_client, integer, read
+from vfg_capture import clock
+
+CAPTURE_DRIVE = 'D:'
+TOGGLE_KEYS = {'taa': 'NRSceneTAA', 'motion': 'NRSceneMotionPolicy'}
+SCENE_SETTINGS = ('NRSceneTAA', 'NRSceneMotionPolicy', 'NRPresentGuides', 'NRTemporalGuideEstimation',
+                  'NRMotionEstimator', 'NRNativeDlaa', 'NRIndependentFG', 'NRUnifiedDLSSSR',
+                  'NRFrameGenerationInput', 'NRIndependentFGBackend', 'NRDLSSMFGModel')
+
+
+def validate_plan(mode, samples, options):
+    if mode not in ('dx11', 'replay', 'read') or not isinstance(samples, list) or not samples:
+        raise ValueError('Specify a capture mode and at least one sample')
+    if any(sample not in ('static', 'turn') for sample in samples):
+        raise ValueError('Expected static or turn samples')
+    if mode == 'dx11':
+        if set(options) != {'frames', 'shader', 'crop_width', 'crop_height'}:
+            raise ValueError('Missing or unexpected D3D11 arm options')
+        integer(options['frames'], 'frames', 1, 32)
+        integer(options['shader'], 'shader', 0, 0xffffffff)
+        width = integer(options['crop_width'], 'crop_width', 0, 16384)
+        height = integer(options['crop_height'], 'crop_height', 0, 16384)
+        if bool(width) != bool(height):
+            raise ValueError('Use two positive crop dimensions or two zeros')
+    elif mode in ('replay', 'read'):
+        if type(options.get('enable_nr_after_entry', False)) is not bool:
+            raise ValueError('enable_nr_after_entry must be Boolean')
+        keys = set(options) - {'enable_nr_after_entry'}
+        if mode == 'replay':
+            if keys != {'frames'}:
+                raise ValueError('Replay requires frames and takes no other recorder options')
+            integer(options['frames'], 'frames', 24, 48)
+        elif keys == {'toggle'}:
+            if options['toggle'] not in tuple(TOGGLE_KEYS):
+                raise ValueError('Expected a taa or motion toggle')
+        elif keys:
+            if keys != {'measure', 'sampler_sha256'} or options['measure'] is not True:
+                raise ValueError('Unexpected read options')
+            if options['sampler_sha256'] != runner.sha(Path(__file__).with_name('scene_feed_performance.py')):
+                raise ValueError('Scene Feed measurement helper changed. Prepare a new plan')
+    return dict(mode=mode, samples=samples, options=options)
+
+
+def prepare(argv):
+    parser = argparse.ArgumentParser(description='Prepare a protected capture. Prints the runner -OutputRoot.')
+    parser.add_argument('--output-root', type=Path, required=True)
+    parser.add_argument('--mode', choices=('dx11', 'replay', 'read'), required=True)
+    parser.add_argument('--samples', choices=('static', 'turn'), nargs='+', default=['static'])
+    read_action = parser.add_mutually_exclusive_group()
+    read_action.add_argument('--measure', action='store_true', help='Measure protected read stages with one bounded ETL')
+    read_action.add_argument('--toggle', choices=tuple(TOGGLE_KEYS), help='Change and restore one setting during read')
+    parser.add_argument('--frames', type=int)
+    parser.add_argument('--enable-nr-after-entry', action='store_true')
+    parser.add_argument('--shader', type=lambda value: int(value, 0))
+    parser.add_argument('--crop-width', type=int)
+    parser.add_argument('--crop-height', type=int)
+    args = parser.parse_args(argv)
+    options = {key: value for key, value in vars(args).items()
+               if key in ('frames', 'shader', 'crop_width', 'crop_height') and value is not None}
+    if args.measure:
+        if args.mode != 'read':
+            parser.error('--measure requires --mode read')
+        options.update(measure=True, sampler_sha256=runner.sha(Path(__file__).with_name('scene_feed_performance.py')))
+    if args.toggle:
+        if args.mode != 'read':
+            parser.error('--toggle requires --mode read')
+        options['toggle'] = args.toggle
+    if args.enable_nr_after_entry:
+        if args.mode not in ('replay', 'read'):
+            parser.error('--enable-nr-after-entry requires --mode replay or read')
+        options['enable_nr_after_entry'] = True
+    if args.mode == 'dx11':
+        options.setdefault('frames', 8)
+        options.setdefault('shader', 0)
+        if 'crop_width' not in options and 'crop_height' not in options:
+            options.update(crop_width=1280, crop_height=720)
+    elif args.mode == 'replay':
+        options.setdefault('frames', 24)
+    plan = validate_plan(args.mode, args.samples, options)
+    base = Path(os.path.abspath(args.output_root))
+    if base.drive.upper() != CAPTURE_DRIVE or not base.is_relative_to(ROOT / 'tmp'):
+        raise ValueError('Use the project tmp directory on D:')
+    # The normal-user relaunch preserves runner arguments, not caller environment variables.
+    data = json.dumps(plan, sort_keys=True, indent=2).encode('utf-8')
+    output = runner.local_output_root(base / ('plan-' + hashlib.sha256(data).hexdigest()[:16]))
+    path = output / 'scene-feed-plan.json'
+    if not path.exists():
+        with path.open('xb') as stream:
+            stream.write(data)
+    if path.resolve() != path or path.read_bytes() != data:
+        raise ValueError('The existing Scene Feed plan changed')
+    return output
+
+
+def load_plan(run, game):
+    path = run.parent / 'scene-feed-plan.json'
+    if run.drive.upper() != CAPTURE_DRIVE or not run.is_relative_to(ROOT / 'tmp') or path.resolve(strict=True) != path:
+        raise ValueError('Expected the original Scene Feed plan below project tmp/')
+    data = path.read_bytes()
+    if run.parent.name != 'plan-' + hashlib.sha256(data).hexdigest()[:16]:
+        raise ValueError('Expected the original Scene Feed plan for this run')
+    plan = validate_plan(**json.loads(data))
+    if (game not in ('stray', 'bridge-curse-dx11', 'bridge-curse-dx12')
+            or (plan['mode'] != 'read' and (game == 'bridge-curse-dx12') != (plan['mode'] == 'replay'))):
+        raise ValueError('Unexpected target game or graphics API for this plan')
+    return plan
+
+
+def require_file(folder, name, size):
+    path = folder / name
+    if (path.name != name or path.resolve(strict=True) != path or not path.is_file()
+            or size <= 0 or path.stat().st_size != size):
+        raise RuntimeError(f'Invalid capture payload: {name}')
+
+
+def verify_dx11(folder, options):
+    result = []
+    files = sorted(folder.glob('*.json'))
+    if len(files) != options['frames']:
+        raise RuntimeError('Wrong D3D11 frame count on disk')
+    for path in files:
+        data = read(path)
+        if (data['schema'] != 'scene-feed/1' or data['api'] != 'd3d11' or not data['candidates']
+                or path.name != f"{data['frame']}-{data['pass']}.json"
+                or (options['shader'] and int(data['shader'], 0) != options['shader'])):
+            raise RuntimeError('D3D11 frame does not belong to this capture')
+        for plane in data['candidates']:
+            require_file(folder, plane['file'], plane['row_pitch'] * plane['height'])
+        for buffer in data['constant_buffers']:
+            require_file(folder, buffer['file'], buffer['size'])
+        result.append(dict(file=path.name, sha256=runner.sha(path),
+                           **{k: data[k] for k in ('session', 'stream', 'frame', 'pass', 'shader', 'qpc')}))
+    result.sort(key=lambda row: row['frame'])
+    if (len({(row['session'], row['stream']) for row in result}) != 1
+            or len({row['frame'] for row in result}) != len(result)):
+        raise RuntimeError('Mixed or duplicate D3D11 source frames')
+    return result
+
+
+def verify_replay(folder, count):
+    result = []
+    for index in range(count):
+        prefix = f'frame-{index}'
+        path = folder / (prefix + '.meta')
+        data = dict(row.split('=', 1) for row in path.read_text(encoding='utf-8').splitlines())
+        if (data['schema'] != 'nr-nexus-upscaled-replay-v1' or data['complete'] != '1'
+                or int(data['index']) != index or int(data['frames_requested']) != count):
+            raise RuntimeError('Invalid D3D12 replay metadata')
+        for plane in ('S', 'M', 'D', 'E'):
+            if plane == 'E' and data[plane] == 'null':
+                continue
+            if data[plane] != f'{prefix}.{plane}.raw':
+                raise RuntimeError('Unexpected D3D12 replay plane')
+            require_file(folder, data[plane], int(data[plane + '.row_bytes']) * int(data[plane + '.height']))
+        row = {k: int(data[k]) for k in ('source', 'source_generation', 'output', 'output_epoch',
+                                         'sequence', 'source_ns', 'reset')}
+        if result and (row['sequence'] != result[-1]['sequence'] + 1 or row['source_ns'] <= result[-1]['source_ns']
+                       or any(row[k] != result[-1][k] for k in ('source', 'source_generation', 'output', 'output_epoch'))):
+            raise RuntimeError('D3D12 replay source, time or sequence changed')
+        result.append(dict(file=path.name, sha256=runner.sha(path), **row))
+    return result
+
+
+def check_replay_settings(settings):
+    if (settings.get('NRHookPoint') != 0 or settings.get('NRPasses') != 2
+            or settings.get('NRPass2Stage', 0) not in (0, 2)):
+        raise RuntimeError('Replay requires two Upscaled passes (NRHookPoint=0, NRPasses=2, '
+                           'NRPass2Stage=0 inherited or 2 Upscaled). Observed ' +
+                           ', '.join(f'{k}={settings.get(k)}' for k in ('NRHookPoint', 'NRPasses', 'NRPass2Stage')))
+
+
+def toggle_read(sample, choice, client, check, stop, turn):
+    key = TOGGLE_KEYS[choice]
+    limit = stop - 4  # Reserve a separate bounded restore window before any outer NR restoration.
+
+    def deadline(end):
+        check(end)
+        return min(end, time.monotonic() + client.timeout)
+
+    def snapshot(label, end):
+        if label != 'before':
+            check(end)
+            time.sleep(.45)
+        if turn:
+            turn()
+        start = clock()
+        reply = client.scene_feed('read', deadline=deadline(end))
+        feed = sample[label] = reply.get('scene_feed', {})
+        live = client.status(deadline=deadline(end))
+        state = live['state']
+        sample[label + '_evidence'] = dict(read_qpc=start, end_qpc=clock(), counters={
+            k: state.get(k) for k in ('presents', 'successful_source_frames', 'configuration_generation')})
+        if (not reply['ok'] or not isinstance(feed.get('outputs'), list)
+                or not live['ok'] or state.get('available') is False):
+            raise RuntimeError(f'Unavailable Scene Feed toggle snapshot: {label}')
+        requested = feed.get('requested')
+        if not isinstance(requested, dict) or not all(k in requested for k in SCENE_SETTINGS):
+            raise RuntimeError('Toggle requires complete Scene Feed requested settings')
+        if (type(requested['NRSceneTAA']) is not bool or type(requested['NRSceneMotionPolicy']) is not int
+                or requested['NRSceneMotionPolicy'] not in (0, 1)):
+            raise RuntimeError('Invalid Scene Feed toggle setting type or value')
+        if choice == 'motion' and requested['NRTemporalGuideEstimation'] is not True:
+            raise RuntimeError('Motion toggle requires NRTemporalGuideEstimation=true')
+        settings = state['settings']
+        for k in SCENE_SETTINGS:
+            if k in settings and json.dumps(settings[k]) != json.dumps(requested[k]):
+                raise RuntimeError(f'Conflicting {k} at {label}')
+        return requested
+
+    def verify(label, expected):
+        actual = snapshot(label, stop if label == 'restored' else limit)
+        changed = [k for k in SCENE_SETTINGS if json.dumps(actual[k]) != json.dumps(expected[k])]
+        if changed:
+            raise RuntimeError(f'Unexpected requested settings at {label}: {changed}')
+
+    def change(label, value, end):
+        reply = sample[label] = client.set(key, value, deadline=deadline(end))
+        if not reply['ok'] or reply.get('status') != 'applied':
+            raise RuntimeError(f"{key}={value} rejected: {reply.get('status')}")
+        request = reply.get('requested', {})
+        if request.get('key') != key or json.dumps(request.get('value')) != json.dumps(value):
+            raise RuntimeError(f'Unexpected {key} business receipt')
+
+    before = snapshot('before', limit)
+    old = before[key]
+    new = not old if choice == 'taa' else 1 - old
+    try:
+        change('set', new, limit)
+        verify('after', before | {key: new})
+    finally:
+        # Never repeat a lost mutation or overwrite a value no longer held by this trial.
+        receipt = sample.get('set', {})
+        if receipt.get('ok') and receipt.get('status') == 'applied':
+            try:
+                guard = client.scene_feed('read', deadline=deadline(stop))
+                current = guard.get('scene_feed', {}).get('requested', {})
+                sample['restore_guard'] = current
+                if not guard['ok'] or json.dumps(current.get(key)) != json.dumps(new):
+                    raise RuntimeError(f'Cannot confirm ownership of {key} before restoration')
+                change('restore', old, stop)
+                verify('restored', before)
+            except BaseException as error:
+                sample['restore_error'] = repr(error)
+                raise
+
+
+def capture(run):
+    out, owner, _, remaining = context(run, __file__, static_budget=False)
+    stop = time.monotonic() + remaining - 3
+    runner.output_lifecycle.require_open_game_capture(out)
+    target = read(out / 'target.json')
+    plan = load_plan(out, target['game'])
+    camera_sweep.verify_scene(out, owner)
+    mode, options = plan['mode'], plan['options']
+    enable_nr = options.get('enable_nr_after_entry', False)
+    arm_options = {'frames': options['frames']} if mode == 'replay' else options
+    if enable_nr:
+        stop -= 4  # Reserve time to restore and read back the original setting.
+    review = out / runner.output_lifecycle.CAPTURE_REVIEW
+    review.mkdir(exist_ok=True)
+    if review.resolve(strict=True) != review:
+        raise ValueError('Scene Feed captures must remain inside the protected run')
+    receipt = out / 'scene-feed.json'
+    if receipt.exists() or (out / 'capture-complete.json').exists():
+        raise FileExistsError('Scene Feed capture already attempted')
+    meta = dict(identity=owner, game=target['game'], scene=target['steam_scene'], plan=plan,
+                script_sha256=target['capture_script_sha256'], qpc_frequency=clock('QueryPerformanceFrequency'),
+                commands=[], samples=[], complete=False)
+
+    def check(deadline=stop):
+        if time.monotonic() >= deadline or (out / 'capture-cancel.json').exists():
+            raise TimeoutError('Scene Feed cancelled or past its protected deadline')
+        desktop.require_foreground(owner, 'Scene Feed capture')
+
+    def journal(kind, **values):
+        if 'response' in values:
+            reply = values['response']
+            values = {k: reply[k] for k in ('id', 'ok', 'status', 'reason', 'code') if k in reply}
+        meta['commands'].append(dict(kind=kind, qpc=clock(), **values))
+
+    client = development_client(owner, journal)
+    recorder = client.upscaled_replay_capture if mode == 'replay' else client.scene_feed
+    restore_nr = False
+
+    def set_nr(enabled):
+        nonlocal restore_nr
+        label = 'enable_nr' if enabled else 'restore_nr'
+        limit = stop if enabled else stop + 6
+        check(limit)
+        reply = client.set('NeuralUplift', enabled, deadline=min(limit, time.monotonic() + client.timeout))
+        meta[label] = dict(receipt=reply)
+        if not reply['ok'] or reply.get('status') not in ('applied', 'unchanged'):
+            raise RuntimeError(f"NeuralUplift={enabled} rejected: {reply.get('status')}")
+        if enabled:
+            restore_nr = True
+        state = reply.get('state', {})
+        if state.get('available') is not False and state.get('settings', {}).get('NeuralUplift') is not enabled:
+            raise RuntimeError(f'NeuralUplift={enabled} receipt does not match the request')
+        check(limit)
+        current = meta[label]['readback'] = client.status(deadline=min(limit, time.monotonic() + client.timeout))
+        settings = current['state'].get('settings', {})
+        if not current['ok'] or current['state'].get('available') is False or settings.get('NeuralUplift') is not enabled:
+            raise RuntimeError(f'Failed to verify NeuralUplift={enabled} after set')
+        if enabled and mode == 'replay':
+            check_replay_settings(settings)
+        return current['state']
+
+    def command(action, **args):
+        # Leave a bounded interval for retiring an accepted recorder on our own timeout.
+        limit = stop + 2 if action == 'cancel' else stop
+        check(limit)
+        response = recorder(action, deadline=min(limit, time.monotonic() + client.timeout), **args)
+        if not response['ok']:
+            sample['rejected'] = {k: v for k, v in response.items() if k != 'state'}
+            raise RuntimeError(f"Scene Feed {action} rejected: {response.get('reason', 'unknown')}")
+        return response['capture' if mode == 'replay' else 'scene_feed']
+
+    def observe(label):
+        sample[label] = command('read')
+        if not isinstance(sample[label].get('outputs'), list):
+            raise RuntimeError('Missing Scene Feed outputs')
+
+    def turn(pulses=36):
+        # Match the continuous phase probe, retaining actual input times independently of frame time.
+        for _ in range(pulses):
+            check()
+            before = clock()
+            desktop.move_camera(owner, 4, 0)
+            sample['inputs'].append(dict(dx=4, begin_qpc=before, end_qpc=clock()))
+            time.sleep(.006)
+
+    try:
+        check()
+        live = client.status(deadline=min(stop, time.monotonic() + client.timeout))
+        meta['initial_state'] = live['state']
+        if not live['ok'] or live['state'].get('available') is False:
+            raise RuntimeError('Live DEV settings unavailable')
+        settings = live['state'].get('settings', {})
+        if mode == 'replay':
+            check_replay_settings(settings)
+        if enable_nr:
+            if settings.get('NeuralUplift') is not False:
+                raise RuntimeError('--enable-nr-after-entry requires initial NeuralUplift=false')
+            meta['pre_enable_state'] = meta.pop('initial_state')
+            meta['initial_state'] = set_nr(True)
+        samples = plan['samples']
+        if options.get('measure'):
+            from scene_feed_performance import measure
+            measure(out, owner, target, meta, client, check, stop)
+            samples = []
+        for index, motion in enumerate(samples, 1):
+            sample = dict(name=f'{index:02}-{motion}', inputs=[], complete=False)
+            meta['samples'].append(sample)
+            check()
+            time.sleep(.45)
+            if mode != 'replay' and 'toggle' not in options:
+                observe('before')
+            if 'toggle' in options:
+                toggle_read(sample, options['toggle'], client, check, stop, turn if motion == 'turn' else None)
+            elif mode == 'read':
+                if motion == 'turn':
+                    turn()
+                else:
+                    time.sleep(.25)
+                observe('after')
+            else:
+                folder = review / sample['name']
+                folder.mkdir()
+                sample['arm'] = command('arm', output_directory=str(folder), **arm_options)
+                try:
+                    collect(sample, folder, mode, options, command, turn if motion == 'turn' else None)
+                except Exception:
+                    # Cancel only an acknowledged arm. Never replay a lost command.
+                    try:
+                        sample['cancel'] = command('cancel')
+                    except Exception as error:
+                        sample['cancel_error'] = str(error)
+                    raise
+                if mode == 'dx11':
+                    observe('after')
+            check()
+            sample['complete'] = True
+            runner.dump(receipt, meta)
+        check()
+    except BaseException as error:
+        meta['error'] = repr(error)
+        raise
+    finally:
+        try:
+            if restore_nr:
+                set_nr(False)
+            meta['complete'] = 'error' not in meta
+        except BaseException as error:
+            meta['restore_error'] = repr(error)
+            raise
+        finally:
+            runner.dump(receipt, meta)
+    check(stop + 6 if enable_nr else stop)
+    runner.dump(out / 'capture-complete.json', dict(pid=owner['pid'], completed=True))
+
+
+def collect(sample, folder, mode, options, command, turn):
+    count = options['frames']
+    if mode == 'replay':
+        parent = folder
+        folder = Path(sample['arm']['directory']).resolve(strict=True)
+        if folder.parent != parent or sample['arm']['requested'] != count:
+            raise RuntimeError('Unexpected D3D12 replay arm directory or count')
+    sample['directory'] = str(folder)
+    if sample['arm'].get('passes'):
+        sample['first_passes'] = sample['arm']['passes']
+    progress = sample['progress'] = []
+    last_turn_count = 0
+    if turn and (mode == 'dx11' or options.get('enable_nr_after_entry')):
+        # Short captures can finish inside the first status/download round trip.
+        turn(6)
+    while True:
+        data = sample['status'] = command('status')
+        if data.get('passes') and 'first_passes' not in sample:
+            sample['first_passes'] = data['passes']
+        if data['requested'] != count:
+            raise RuntimeError('Recorder request changed')
+        if mode == 'replay':
+            if data['status'] in ('failed', 'rejected') or Path(data['directory']).resolve(strict=True) != folder:
+                raise RuntimeError(f"Replay rejected or changed: {data.get('reason')}")
+            recorded = data['recorded']
+            done = data['status'] == 'complete'
+        else:
+            if data['error']:
+                raise RuntimeError(f"Scene Feed recorder failed: {data['error']}")
+            recorded = data['captured']
+            done = data['saved'] == count and data['ready'] == data['pending'] == 0
+        point = dict(recorded=recorded, saved=data['saved'])
+        if not progress or any(progress[-1][key] != value for key, value in point.items()):
+            progress.append(dict(qpc=clock(), **point))
+        if done:
+            if recorded != count or data['saved'] != count:
+                raise RuntimeError('Incomplete recorder receipt')
+            if turn and not sample['inputs']:
+                raise RuntimeError('Recorder finished before the first camera movement')
+            break
+        # A missing shader or stalled copy must not keep the camera turning for the whole hold.
+        if turn and last_turn_count < recorded < count and (mode == 'dx11' or recorded >= 4):
+            turn()
+            last_turn_count = recorded
+        else:
+            time.sleep(.025)
+    sample['frames'] = verify_replay(folder, count) if mode == 'replay' else verify_dx11(folder, options)
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['prepare']:
+        print(prepare(sys.argv[2:]))
+    else:
+        capture(Path(sys.argv[1]))

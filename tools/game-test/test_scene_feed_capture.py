@@ -1,0 +1,459 @@
+"""Synthetic protected runs and DEV replies. No game, desktop input or GPU."""
+import json
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+import scene_feed_capture as capture
+from static_capture import read
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from dev_control import Client, OutcomeUnknown
+from project_temp import project_temporary_directory
+
+
+class SceneFeedTests(unittest.TestCase):
+    def setUp(self):
+        temp = project_temporary_directory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.enterContext(patch.object(capture, 'CAPTURE_DRIVE', self.base.drive.upper()))
+        self.owner = dict(pid=42, created=55, hwnd=66, path='game.exe')
+        self.requests = []
+        self.fault = None
+        self.enabled = False
+        self.stage = 2
+        self.requested = None
+
+    def prepare(self, *args):
+        return capture.prepare(['--output-root', str(self.base), *args])
+
+    def start(self, mode='dx11', samples=('static',), game='stray', enable_nr=False, measure=False, toggle=None):
+        extra = ['--shader', '0x3DE48FAE', '--frames', '2'] if mode == 'dx11' else []
+        if measure:
+            extra.append('--measure')
+        if enable_nr:
+            extra.append('--enable-nr-after-entry')
+        if toggle:
+            extra.extend(['--toggle', toggle])
+            self.requested = dict(NRSceneTAA=False, NRSceneMotionPolicy=0, NRPresentGuides=2,
+                                  NRTemporalGuideEstimation=True, NRMotionEstimator=0, NRNativeDlaa=0,
+                                  NRIndependentFG=1, NRUnifiedDLSSSR=False, NRFrameGenerationInput=0,
+                                  NRIndependentFGBackend=1, NRDLSSMFGModel=2)
+        output = self.prepare('--mode', mode, '--samples', *samples, *extra)
+        self.out = capture.runner.output_lifecycle.open_game_capture(capture.ROOT, output / 'run')
+        scene = 'dead-city' if game == 'stray' else 'continue'
+        script = Path(capture.__file__)
+        target = dict(game=game, steam_scene=scene, executable=self.owner['path'],
+                      capture_script=str(script), capture_script_sha256=capture.runner.sha(script),
+                      capture_hold_seconds=30)
+        self.save('target.json', target)
+        self.save('source-manifest.json', dict(target_sha256=capture.runner.sha(self.out / 'target.json')))
+        self.save('owned-process.json', self.owner)
+        self.save('capture-ready.json', dict(pid=42, identity=self.owner, time=capture.runner.stamp(),
+                                             automatic_foreground=True))
+        self.save('scene.json', dict(scene=scene, identity=self.owner, api='d3d12', evidence='known_checkpoint'))
+
+    def save(self, name, obj):
+        capture.runner.dump(self.out / name, obj)
+
+    def exchange(self, payload, deadline):
+        request = json.loads(payload)
+        self.requests.append(request)
+        reply = dict(id=request['id'], ok=True, status='observed',
+                     state=dict(pid=42, process_created='55', available=True,
+                                settings=dict(NRPasses=2, NRHookPoint=0, NRPass2Stage=self.stage,
+                                              NeuralUplift=self.enabled)))
+        if request['op'] == 'set':
+            if request['key'] in ('NRSceneTAA', 'NRSceneMotionPolicy'):
+                key, value = request['key'], request['value']
+                self.assertIs(type(value), type(self.requested[key]))
+                if self.fault == 'toggle-lost':
+                    raise TimeoutError()
+                if self.fault == 'toggle-denied':
+                    reply.update(ok=False, status='rejected')
+                    return json.dumps(reply).encode()
+                if self.fault != 'toggle-ignore-restore' or value:
+                    self.requested[key] = value
+                reply.update(status='applied', requested=dict(key=key, value=value))
+                if self.fault == 'toggle-ack' and value:
+                    reply['requested']['value'] = 1
+                return json.dumps(reply).encode()
+            self.assertEqual(request['key'], 'NeuralUplift')
+            if self.fault == 'rejected-set':
+                reply.update(ok=False, status='rejected')
+                return json.dumps(reply).encode()
+            if self.fault != 'ignored-restore' or request['value']:
+                self.enabled = request['value']
+            reply.update(status='applied')
+            reply['state']['settings']['NeuralUplift'] = request['value']
+            if self.fault == 'wrong-ack' and request['value']:
+                reply['state']['settings']['NeuralUplift'] = False
+            return json.dumps(reply).encode()
+        if request['op'] == 'status':
+            return json.dumps(reply).encode()
+        action = request['action']
+        if action == 'read':
+            reply['scene_feed'] = dict(outputs=[dict(source=7)])
+            if self.requested is not None:
+                feed = reply['scene_feed']
+                feed['requested'] = self.requested.copy()
+                feed['dx11'] = dict(commits=3)
+                if self.fault == 'toggle-drift' and self.requested['NRSceneTAA']:
+                    feed['requested']['NRIndependentFGBackend'] = 2
+                if self.fault == 'toggle-reverted' and self.requested['NRSceneTAA']:
+                    self.requested['NRSceneTAA'] = False
+            return json.dumps(reply).encode()
+        if action == 'arm':
+            if self.fault == 'lost-arm':
+                raise TimeoutError()
+            self.folder = Path(request['output_directory'])
+            self.assertEqual(list(self.folder.iterdir()), [])
+            self.polls = 0
+            if request['op'] == 'upscaled_replay_capture':
+                self.folder /= 'nr-replay-test'
+                self.folder.mkdir()
+        if action == 'status':
+            self.polls += 1
+        done = self.polls == (5 if self.fault == 'stall' else 2)
+        if request['op'] == 'upscaled_replay_capture':
+            if done:
+                self.replay_files()
+            reply['capture'] = dict(requested=24, recorded=24 if done else 4, saved=24 if done else 0,
+                                    status='complete' if done else 'armed', directory=str(self.folder))
+        else:
+            if done and action != 'cancel':
+                self.dx11_files()
+            recorded = 0 if self.fault == 'stall' and not done else 2
+            reply['scene_feed'] = dict(requested=2, captured=recorded, saved=recorded, pending=0, ready=0 if done else 1,
+                                       passes=[dict(shader=1)] if not done else [],
+                                       error='readback failed' if self.fault == 'gpu' else '')
+        return json.dumps(reply).encode()
+
+    def dx11_files(self):
+        for frame in (7, 8):
+            name = f'{frame}-5-t3.bin'
+            (self.folder / name).write_bytes(b'x' if self.fault == 'short' else b'abcd')
+            capture.runner.dump(self.folder / f'{frame}-5.json',
+                                {'schema': 'scene-feed/1', 'api': 'd3d11', 'frame': frame, 'pass': 5,
+                                 'session': 1, 'stream': 2, 'qpc': frame * 100, 'shader': '0x3DE48FAE',
+                                 'candidates': [dict(file=name, row_pitch=2, height=2)], 'constant_buffers': []})
+
+    def replay_files(self):
+        for index in range(24):
+            prefix = f'frame-{index}'
+            rows = dict(schema='nr-nexus-upscaled-replay-v1', index=index, frames_requested=24,
+                        source=6, source_generation=1, output=3, output_epoch=2, sequence=index,
+                        source_ns=index if self.fault != 'clock' else 1, reset=0, complete=1, E='null')
+            for plane in ('S', 'M', 'D'):
+                rows[plane] = f'{prefix}.{plane}.raw'
+                rows[plane + '.row_bytes'] = rows[plane + '.height'] = 1
+                (self.folder / rows[plane]).write_bytes(b'd')
+            (self.folder / f'{prefix}.meta').write_text('\n'.join(f'{k}={v}' for k, v in rows.items()))
+
+    def run_capture(self):
+        def client(owner, journal):
+            return Client(owner['pid'], owner['created'], transport=self, identity_probe=lambda _pid: '55',
+                          journal=journal)
+
+        with (patch.object(capture, 'development_client', client),
+              patch.object(capture.desktop, 'require_foreground') as foreground,
+              patch.object(capture.desktop, 'move_camera') as self.move,
+              patch.object(capture.time, 'sleep')):
+            if self.fault == 'cancel':
+                self.move.side_effect = lambda *_: (self.out / 'capture-cancel.json').touch()
+            if self.fault == 'focus':
+                self.move.side_effect = lambda *_: setattr(foreground, 'side_effect', RuntimeError('lost focus'))
+            capture.capture(self.out)
+        self.assertTrue(capture.runner.capture_complete(self.out, 42))
+        return read(self.out / 'scene-feed.json')
+
+    def test_dx11_waits_for_cpu_drain_and_keeps_independent_samples_and_first_passes(self):
+        self.start(samples=['static', 'turn', 'turn'])
+        result = self.run_capture()
+        self.assertTrue(result['complete'])
+        arms = [r for r in self.requests if r.get('action') == 'arm']
+        self.assertEqual(len({r['id'] for r in arms}), 3)
+        self.assertEqual(len({r['output_directory'] for r in arms}), 3)
+        self.assertEqual((arms[0]['shader'], arms[0]['crop_width'], arms[0]['crop_height']), (0x3de48fae, 1280, 720))
+        for sample in result['samples']:
+            self.assertEqual(sample['first_passes'], [dict(shader=1)])
+            self.assertEqual([row['frame'] for row in sample['frames']], [7, 8])
+        self.assertEqual([bool(s['inputs']) for s in result['samples']], [False, True, True])
+        self.assertTrue(all(c.args == (self.owner, 4, 0) for c in self.move.call_args_list))
+
+    def test_replay_uses_existing_command_and_keeps_source_clock(self):
+        self.start('replay', ['turn'], 'bridge-curse-dx12')
+        sample = self.run_capture()['samples'][0]
+        self.assertEqual([r['op'] for r in self.requests[1:]], ['upscaled_replay_capture'] * 3)
+        self.assertEqual(sample['frames'][-1]['source_ns'], 23)
+        self.assertEqual(len(sample['inputs']), 36)
+
+    def test_replay_rejects_non_monotonic_source_clock(self):
+        self.start('replay', game='bridge-curse-dx12')
+        self.fault = 'clock'
+        with self.assertRaisesRegex(RuntimeError, 'time or sequence'):
+            self.run_capture()
+        self.assertFalse(capture.runner.capture_complete(self.out, 42))
+
+    def test_enable_after_entry_verifies_both_transitions_and_arms_only_with_frames(self):
+        self.start('replay', ['static', 'turn'], 'bridge-curse-dx12', enable_nr=True)
+        result = self.run_capture()
+        self.assertFalse(self.enabled)
+        self.assertTrue(result['enable_nr']['readback']['state']['settings']['NeuralUplift'])
+        self.assertFalse(result['restore_nr']['readback']['state']['settings']['NeuralUplift'])
+        self.assertEqual([r['value'] for r in self.requests if r['op'] == 'set'], [True, False])
+        for r in self.requests:
+            if r.get('action') == 'arm':
+                self.assertEqual(set(r), {'id', 'op', 'action', 'output_directory', 'frames'})
+        turn = result['samples'][1]
+        self.assertLess(turn['inputs'][0]['begin_qpc'], turn['progress'][0]['qpc'])
+
+    def test_enable_after_entry_restores_on_recording_failure(self):
+        self.start('replay', game='bridge-curse-dx12', enable_nr=True)
+        self.fault = 'clock'
+        with self.assertRaisesRegex(RuntimeError, 'time or sequence'):
+            self.run_capture()
+        self.assertFalse(self.enabled)
+        self.assertEqual([r['value'] for r in self.requests if r['op'] == 'set'], [True, False])
+
+    def test_present_second_pass_is_rejected_before_changing_settings(self):
+        self.start('replay', game='bridge-curse-dx12', enable_nr=True)
+        self.stage = 3
+        with self.assertRaisesRegex(RuntimeError, 'NRPass2Stage=3'):
+            self.run_capture()
+        self.assertEqual([r['op'] for r in self.requests], ['status'])
+
+    def test_enable_after_entry_requires_confirmed_initial_off(self):
+        self.start('replay', game='bridge-curse-dx12', enable_nr=True)
+        self.enabled = True
+        with self.assertRaisesRegex(RuntimeError, 'initial NeuralUplift=false'):
+            self.run_capture()
+        self.assertEqual([r['op'] for r in self.requests], ['status'])
+
+    def test_restore_receipt_alone_cannot_complete_capture(self):
+        self.start('replay', game='bridge-curse-dx12', enable_nr=True)
+        self.fault = 'ignored-restore'
+        with self.assertRaisesRegex(RuntimeError, 'verify NeuralUplift=False'):
+            self.run_capture()
+        result = read(self.out / 'scene-feed.json')
+        self.assertFalse(result['complete'])
+        self.assertIn('restore_error', result)
+        self.assertFalse(capture.runner.capture_complete(self.out, 42))
+
+    def test_read_never_arms_or_moves_in_static_mode(self):
+        self.start('read', game='bridge-curse-dx12')
+        sample = self.run_capture()['samples'][0]
+        self.assertEqual([r.get('action') for r in self.requests], [None, 'read', 'read'])
+        self.assertEqual(sample['after']['outputs'], [dict(source=7)])
+        self.move.assert_not_called()
+
+    def test_read_with_enable_uses_verified_live_state_and_accepts_present(self):
+        self.start('read', enable_nr=True)
+        self.stage = 3
+        result = self.run_capture()
+        self.assertEqual([r['op'] for r in self.requests], ['status', 'set', 'status', 'scene_feed', 'scene_feed',
+                                                              'set', 'status'])
+        self.assertFalse(result['pre_enable_state']['settings']['NeuralUplift'])
+        self.assertTrue(result['initial_state']['settings']['NeuralUplift'])
+        self.assertFalse(result['restore_nr']['readback']['state']['settings']['NeuralUplift'])
+        self.assertFalse(self.enabled)
+
+    def test_toggle_reads_missing_status_keys_and_restores_before_outer_nr(self):
+        self.start('read', enable_nr=True, toggle='taa')
+        result = self.run_capture()
+        sample = result['samples'][0]
+        self.assertEqual([(r['key'], r['value']) for r in self.requests if r['op'] == 'set'],
+                         [('NeuralUplift', True), ('NRSceneTAA', True), ('NRSceneTAA', False), ('NeuralUplift', False)])
+        self.assertEqual([sample[s]['requested']['NRSceneTAA'] for s in ('before', 'after', 'restored')],
+                         [False, True, False])
+        self.assertEqual(sample['before']['dx11'], sample['after']['dx11'])
+        self.assertEqual(sample['set']['status'], 'applied')
+        self.assertEqual(sample['restore']['status'], 'applied')
+        self.move.assert_not_called()
+
+    def test_toggle_motion_reverses_integer_and_records_each_turn(self):
+        self.start('read', samples=['turn'], toggle='motion')
+        self.requested['NRSceneMotionPolicy'] = 1
+        sample = self.run_capture()['samples'][0]
+        self.assertEqual([r['value'] for r in self.requests if r['op'] == 'set'], [0, 1])
+        self.assertEqual(self.move.call_count, 3 * 36)
+        self.assertEqual(sample['restored']['requested']['NRSceneMotionPolicy'], 1)
+
+    def test_toggle_strict_types_and_motion_estimation_gate(self):
+        self.start('read', toggle='motion')
+        self.requested['NRTemporalGuideEstimation'] = 1
+        with self.assertRaisesRegex(RuntimeError, 'NRTemporalGuideEstimation'):
+            self.run_capture()
+        self.assertFalse(any(r['op'] == 'set' for r in self.requests))
+
+    def test_toggle_json_integer_is_not_a_bool(self):
+        self.start('read', toggle='taa')
+        self.requested['NRSceneTAA'] = 0
+        with self.assertRaisesRegex(RuntimeError, 'type or value'):
+            self.run_capture()
+        self.assertFalse(any(r['op'] == 'set' for r in self.requests))
+
+    def test_toggle_always_requires_all_guide_and_backend_keys(self):
+        self.start('read', toggle='taa')
+        del self.requested['NRFrameGenerationInput']
+        with self.assertRaisesRegex(RuntimeError, 'complete Scene Feed'):
+            self.run_capture()
+        self.assertFalse(any(r['op'] == 'set' for r in self.requests))
+
+    def test_toggle_drift_fails_and_restores_only_own_key(self):
+        self.start('read', toggle='taa')
+        self.fault = 'toggle-drift'
+        with self.assertRaisesRegex(RuntimeError, 'NRIndependentFGBackend'):
+            self.run_capture()
+        self.assertFalse(self.requested['NRSceneTAA'])
+        self.assertFalse(capture.runner.capture_complete(self.out, 42))
+
+    def test_toggle_wrong_typed_business_receipt_restores_then_fails(self):
+        self.start('read', toggle='taa')
+        self.fault = 'toggle-ack'
+        with self.assertRaisesRegex(RuntimeError, 'business receipt'):
+            self.run_capture()
+        self.assertFalse(self.requested['NRSceneTAA'])
+
+    def test_toggle_does_not_repeat_lost_mutation(self):
+        self.start('read', toggle='taa')
+        self.fault = 'toggle-lost'
+        with self.assertRaises(OutcomeUnknown):
+            self.run_capture()
+        self.assertEqual([r['value'] for r in self.requests if r['op'] == 'set'], [True])
+        self.assertEqual(self.requests[-1]['query_id'], self.requests[-2]['id'])
+
+    def test_toggle_rejected_setting_never_restored(self):
+        self.start('read', toggle='motion')
+        self.fault = 'toggle-denied'
+        with self.assertRaisesRegex(RuntimeError, 'rejected'):
+            self.run_capture()
+        self.assertEqual([r['value'] for r in self.requests if r['op'] == 'set'], [1])
+
+    def test_toggle_cannot_overwrite_external_change(self):
+        self.start('read', toggle='taa')
+        self.fault = 'toggle-reverted'
+        with self.assertRaisesRegex(RuntimeError, 'ownership'):
+            self.run_capture()
+        self.assertEqual([r['value'] for r in self.requests if r['op'] == 'set'], [True])
+
+    def test_toggle_unconfirmed_restore_cannot_complete(self):
+        self.start('read', toggle='taa')
+        self.fault = 'toggle-ignore-restore'
+        with self.assertRaisesRegex(RuntimeError, 'at restored'):
+            self.run_capture()
+        self.assertIn('restore_error', read(self.out / 'scene-feed.json')['samples'][0])
+        self.assertFalse(capture.runner.capture_complete(self.out, 42))
+
+    def test_toggle_is_exclusive_and_finite(self):
+        for mode, options in [('read', dict(toggle='NRFrameGenerationInput')), ('read', dict(toggle='taa', measure=True)),
+                              ('replay', dict(toggle='motion', frames=24)), ('dx11', dict(toggle='taa'))]:
+            with self.subTest(mode=mode, options=options), self.assertRaises(ValueError):
+                capture.validate_plan(mode, ['static'], options)
+
+    def test_measurement_sees_only_enabled_baseline_and_restores_after_error(self):
+        self.start('read', enable_nr=True, measure=True)
+        self.stage = 3
+
+        def fail(out, owner, target, meta, client, check, stop):
+            self.assertTrue(meta['initial_state']['settings']['NeuralUplift'])
+            self.assertEqual(meta['initial_state'], meta['enable_nr']['readback']['state'])
+            self.assertFalse(meta['pre_enable_state']['settings']['NeuralUplift'])
+            raise RuntimeError('measurement failed')
+
+        with patch('scene_feed_performance.measure', side_effect=fail), self.assertRaisesRegex(RuntimeError, 'measurement failed'):
+            self.run_capture()
+        self.assertFalse(self.enabled)
+        self.assertEqual([r['value'] for r in self.requests if r['op'] == 'set'], [True, False])
+        self.assertFalse(capture.runner.capture_complete(self.out, 42))
+
+    def test_rejected_enabling_never_starts_measurement_or_toggles_again(self):
+        self.start('read', enable_nr=True, measure=True)
+        self.fault = 'rejected-set'
+        with patch('scene_feed_performance.measure') as measure, self.assertRaisesRegex(RuntimeError, 'rejected'):
+            self.run_capture()
+        measure.assert_not_called()
+        self.assertEqual([r['op'] for r in self.requests], ['status', 'set'])
+
+    def test_wrong_set_acknowledgement_stops_read_and_restores(self):
+        self.start('read', enable_nr=True)
+        self.fault = 'wrong-ack'
+        with self.assertRaisesRegex(RuntimeError, 'receipt does not match'):
+            self.run_capture()
+        self.assertEqual([r['op'] for r in self.requests], ['status', 'set', 'set', 'status'])
+        self.assertFalse(self.enabled)
+
+    def test_lost_arm_only_queries_original_request_id(self):
+        self.start()
+        self.fault = 'lost-arm'
+        with self.assertRaises(OutcomeUnknown):
+            self.run_capture()
+        self.assertEqual([r.get('action') for r in self.requests], [None, 'read', 'arm', None])
+        self.assertEqual(self.requests[-1]['query_id'], self.requests[-2]['id'])
+        self.assertFalse(capture.runner.capture_complete(self.out, 42))
+
+    def test_failed_capture_keeps_discovery_and_cancels_acknowledged_recorder(self):
+        self.start()
+        self.fault = 'gpu'
+        with self.assertRaisesRegex(RuntimeError, 'readback failed'):
+            self.run_capture()
+        self.assertEqual(self.requests[-1]['action'], 'cancel')
+        result = read(self.out / 'scene-feed.json')
+        self.assertFalse(result['complete'])
+        self.assertEqual(result['samples'][0]['first_passes'], [dict(shader=1)])
+
+    def test_short_plane_fails_even_when_recorder_says_complete(self):
+        self.start()
+        self.fault = 'short'
+        with self.assertRaisesRegex(RuntimeError, 'Invalid capture payload'):
+            self.run_capture()
+        self.assertFalse(capture.runner.capture_complete(self.out, 42))
+
+    def test_cancellation_stops_continuous_motion_and_never_signals_success(self):
+        self.start(samples=['turn'])
+        self.fault = 'cancel'
+        with self.assertRaisesRegex(TimeoutError, 'cancelled'):
+            self.run_capture()
+        self.move.assert_called_once()
+        self.assertFalse(capture.runner.capture_complete(self.out, 42))
+
+    def test_stalled_discovery_does_not_repeat_camera_motion(self):
+        self.start(samples=['turn'])
+        self.fault = 'stall'
+        sample = self.run_capture()['samples'][0]
+        self.assertEqual([p['recorded'] for p in sample['progress']], [0, 2])
+        self.assertEqual(self.move.call_count, 6)
+
+    def test_lost_foreground_stops_input_and_control_requests(self):
+        self.start(samples=['turn'])
+        self.fault = 'focus'
+        with self.assertRaisesRegex(RuntimeError, 'lost focus'):
+            self.run_capture()
+        self.move.assert_called_once()
+        self.assertEqual(self.requests[-1]['action'], 'arm')
+        self.assertFalse(capture.runner.capture_complete(self.out, 42))
+
+    def test_plan_must_match_output_and_game(self):
+        self.start()
+        with self.assertRaisesRegex(ValueError, 'graphics API'):
+            capture.load_plan(self.out, 'bridge-curse-dx12')
+        (self.out.parent / 'scene-feed-plan.json').write_text('{}')
+        with self.assertRaisesRegex(ValueError, 'original Scene Feed plan'):
+            capture.load_plan(self.out, 'stray')
+
+    def test_invalid_client_options_never_reach_transport(self):
+        client = Client(42, '55', transport=self, identity_probe=lambda _pid: '55')
+        for params in (dict(frames=33), dict(frames=True), dict(shader=-1), dict(shader=2**32),
+                       dict(crop_width=0, crop_height=1), dict(crop_width=17), dict(crop_width=4, crop_height=False)):
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                client.scene_feed('arm', **(dict(output_directory='test', frames=8) | params))
+        for action in ('status', 'read', 'cancel', 'unknown'):
+            with self.assertRaises(ValueError):
+                client.scene_feed(action, shader=0)
+        self.assertEqual(self.requests, [])
+
+
+if __name__ == '__main__':
+    unittest.main()

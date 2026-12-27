@@ -43272,7 +43272,7 @@ inline void OnProfilePresent(reshade::api::effect_runtime* runtime) {
   }
   profile_ui::Tick();
 #if defined(NR_NEXUS_DEV_CONTROL)
-  dev_control_pipe::Tick(addon_module, dev_control::Execute);
+  dev_control_pipe::Tick(addon_module, dev_control::Execute, dev_control::SceneCapture);
 #endif
   static thread_local int64_t adjustment_checked_ns = 0;
   const auto adjustment_now = SteadyNowNs();
@@ -46777,6 +46777,10 @@ inline void RegisterReShadeCallbacks() {
   scene_feed::dx11::InstallConstantEvents();
   scene_feed::dx11::SetObserver(sr::scene_dx11::OnPass, sr::scene_dx11::SHADER_CRC32, sr::scene_dx11::TAAU_SHADER_CRC32, true);
   reshade::register_event<reshade::addon_event::dispatch>(scene_feed::dx11::OnDispatch);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  reshade::register_event<reshade::addon_event::draw>(scene_feed::dx11::OnDraw);
+  reshade::register_event<reshade::addon_event::draw_indexed>(scene_feed::dx11::OnDrawIndexed);
+#endif
   reshade::register_event<reshade::addon_event::init_resource_view>(internal::RememberMediaColorView);
   reshade::register_event<reshade::addon_event::destroy_resource>(
       +[](reshade::api::device* device, reshade::api::resource resource) {

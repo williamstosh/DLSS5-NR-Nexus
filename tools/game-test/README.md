@@ -412,6 +412,61 @@ runner.dump(out / "periods.json", periods)
 
 同一前台窗口内采集起始、三次 +180 鼠标增量后的转镜、三次 -180 反转后三张图，同时记录每次输入的 QPC。沿用巫师3已实际采集过的相对移动序列；此通用版已做软件验证，首次跟随场景实机待验。目录只保留三张检查图和回执；该工具不启动 ETW、不报告帧率或显示延迟。窗口／标题场景拒绝发移动。
 
+## Scene Feed 采集（DEV）
+
+[scene_feed_capture.py](scene_feed_capture.py) 在 Stray 的 `dead-city`／`inside-wall-slot-2` 和《女鬼桥》的 `continue` 进档后采集。先按上文核对 DEV 候选、游戏配置、参考图和存档。默认沿用现有画质、NR 和超分设置。
+
+用已核验的 Python 生成计划。下例在同一受保护窗口内分别录制静止与持续转镜，`prepare` 只返回绑定计划内容的输出目录。先执行预检，核对后去掉 `-Preflight` 运行。
+
+```powershell
+$script = 'tools/game-test/scene_feed_capture.py'
+$out = & $pythonPath -B $script prepare --mode dx11 --samples static turn --frames 8 --output-root tmp/scene-feed/stray
+if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
+./tools/game-test/run-steam-game.ps1 -Game stray -Scene dead-city -CandidateDirectory build/dev-control/Release -CaptureScript $script -OutputRoot $out -CaptureSeconds 40 -Preflight
+```
+
+| 模式 | 用途与条件 |
+| --- | --- |
+| `--mode dx11` | 调用 [Client.scene_feed](../dev_control.py) 的 `arm`、`status` 与 `read`。每次 1–32 帧，默认 8 帧。`--shader` 接收十进制或 `0x` 开头的 CRC32，默认 0 自动选择。`--crop-width` 和 `--crop-height` 默认 1280×720，同时传 0 取全帧。 |
+| `--mode replay` | 《女鬼桥》DX12 用 `-Game bridge-curse-dx12 -Scene continue -ReferenceDirectory $refs`，按需加 `-BridgeCurseFsr2`。复用 `Client.upscaled_replay_capture`，需已配置两个 1:1 Upscaled Pass、原生运动与 jitter，物理面至多 1920×1080。每次 24–48 帧，默认 24 帧，详见[回放条件](../offline/README.md#时域稳定逐-pass链尾-ab)。 |
+| `--mode read` | DX11、DX12 默认只读 `scene_feed.outputs`，对比每段开始和结束时的来源、选择与消费状态，不保存逐帧原件。 |
+
+进档后验证单项热切时，准备 `--mode read --toggle taa --samples static` 或 `--mode read --toggle motion --samples static`。每个样本依据 `scene_feed.requested` 中的初值反向切换一次再恢复，不能同时使用 `--measure`。前者切换 `NRSceneTAA`，启用后按合格 Pass 的实际尺寸选择 DLAA 或 DLSS SR。后者在 `NRSceneMotionPolicy` 的自动（0）与只用估算（1）之间切换，要求 `NRTemporalGuideEstimation=true`。脚本不会自行开启估算。
+
+核对 `scene-feed.json` 每个样本的 `before`、`after`、`restored`，以及 `set` 和 `restore` 的业务回执。每个阶段均保留原始读回、累计计数和 QPC，选 `turn` 时各阶段均转镜一次。缺少完整请求值、其余算法／输入／后端发生变化、失去保护或恢复未确认均无法完成。等待稳定和设置确认只用于核实请求值，实际交付另查累计变化与输出记录。
+
+若需进档后再启用 NR，初始配置保持 NR 关闭，准备 `--mode replay`、`--mode read` 或 `--mode read --measure` 时加 `--enable-nr-after-entry`。脚本核对场景和关闭初态，用 DEV 业务命令开启 NR 并单独读回。`scene-feed.json` 的 `pre_enable_state` 记录开启前状态，`initial_state` 使用生效后的读回作为采集基线。完成或失败时，在进程和前台保护仍有效的条件下关闭 NR 并再次读回。检查 `enable_nr` 和 `restore_nr` 的命令回执及读回，恢复未确认时采集失败。
+
+仅 `replay` 要求预设 `NRHookPoint=0`、`NRPasses=2`，第二层选 Upscaled（`NRPass2Stage=2`）或继承第一层。配合 `--enable-nr-after-entry` 时，转镜在录制获准后立即开始，避免高帧率下错过短录制窗口。
+
+`--samples static` 不送转镜输入，`turn` 连续发送每次 +4 的相对鼠标增量并记录 QPC。可用 `--samples turn turn` 取得同局两次独立录制。要求独立进档时按同一计划分两局运行。输入时刻可核对操作过程，实际相机位移与物体运动须结合画面核实。
+
+本局 `scene-feed.json` 记录进程、初始设置、请求 ID、样本目录、帧清单及失败信息。DX11 的 `first_passes` 保存首次发现的候选，核对 `status` 中 `captured`、`saved`、`requested` 一致，`pending` 与 `ready` 均为 0 且 `error` 为空。DX12 还核对源、时钟与连续帧号。原件在本局 `capture-review/`，复核结束后用 `cleanup_artifacts.py --root $runDirectory --close-reviewed` 收尾。另查本局退出、恢复和采集脚本零码回执。
+
+离线执行 `& $pythonPath -B tools/game-test/test_scene_feed_capture.py`。采集合同已做 CPU／MOCK 验证。进档、实际录制、模型使用和画质分别核对本次运行证据。
+
+### Scene Feed 同场性能采集
+
+只在 `prepare --mode read` 时选用 `--measure`，沿用上方受保护入口并建议 `-CaptureSeconds 45`。普通 `read` 保持短观察。性能采集在 10 秒预热后开启一场有界 ETW 追踪，每段在测量窗外保存前后两张原尺寸截图与 DEV 读回。`static` 观察 10 秒，`turn` 复用 [VFG 固定转镜](vfg_capture.py) 的三次 +180 和三次 −180，实际时长与输入以 QPC 为准。
+
+```powershell
+$out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode read --measure --samples static turn --output-root tmp/scene-feed/performance
+# 游戏退出和恢复完成后，$runDirectory 指向本次含 scene-feed.json 的目录
+& $pythonPath -B tools/game-test/scene_feed_performance.py $runDirectory
+& $pythonPath -B tools/game-test/scene_feed_performance.py $runDirectory --compare-with $otherRun --vary NRSceneTAA
+```
+
+归约用 `.local/game-test/read-vfg-etl.exe` 和 DEV 的 [项目版 PresentMon](../presentmon/README.md#capture-and-replay) 离线读取同一 ETL。查看 `scene-feed-performance.json`，仅在同一 PID、HWND、唯一输出交换链及同窗时间范围内统计。独立 VFG 的 SDK 调用、DXGI 接纳与显示记录分别列出。缺事件标记为 `unavailable`。不要以应用或 SDK 的输出估计代替显示。
+
+- `domains.hardware`（H）对应内核事件关联到适配器、输出源、图层和扫描 ID 的 VSync 帧时间。`os_only`（O）使用系统、驱动或合成器端点。两组分别统计，局部样本的节奏只描述该组。混合样本的 `content_cadence` 只使用完整且递增的共同 OS 时间，见 `clock_check`。屏幕像素实际发光时间不在此测量内。
+- 脚本在测量窗外只读 `sr_output_marker status`，把请求设置、创建提示和预设报告分别存入本局样本的 `before_dlss`、`after_dlss`。归约后查 `periods[].dlss.before` 和 `after`。`settings` 是当前设置，`sr.requested` 是该功能绑定的请求，`sr.game_mode`、`sr.create_quality` 和 `sr.create_preset` 分别记录游戏模式、创建时的质量模式与预设提示。预设 0 表示自动，11 为 K，13 为 M。
+- `sr.ngx_preset` 来自当前活动功能，`driver` 为 NVAPI 进程级反馈。分别核对 `ngx_override`、`driver_override` 与 `source`。驱动对模式或比例的覆盖单列，原始 `driver.reported_preset` 可能含选择器或与 RR 共用，不单独据此判定。两种报告不一致时保留双方值并标记 `conflict`。缺少有效报告或读取旧数据时标记 `unknown`。
+- `stable_scene_feature` 要求两端均为已生效的 Scene Feed、同一 API 和同一进程内的非零创建序号。此时两端 NGX 预设相同且没有报告冲突，才填写 `scene_ngx_preset`。两端读回不能确认每一帧的内部模型。比对两次性能时，另查 `dlss_presets`，并保留预设证据缺失或冲突的说明。
+- `cpu_percent_one_logical` 用测量窗两端的本次游戏进程累计 CPU 时间计算，一个逻辑处理器满载为 100%。`board` 通过活动设备 LUID 和 PCI 身份匹配 NVML，记录整卡功耗、频率与利用率。缺少 NR 运行库设备记录时，只接受当前插件实例中唯一的活动设备、对应游戏窗口和已发生的 Present。缺少唯一匹配时留空。功耗读数可能覆盖约一秒的重叠时间窗。逐帧 GPU Busy 缺少可靠来源，维持不可用。
+- `--compare-with` 使用两份已保存报告，列出候选、场景、GPU、采集计划和设置差异。各边界读回包含 `requested` 时，脚本核对各次请求值一致并合入 `baseline.settings`，旧版缺少该字段时保留原有基线。可用 `--vary` 声明 `NRSceneTAA`、`NRNativeDlaa`、`NRSceneMotionPolicy` 或 `NRIndependentFG`。游戏 INI 的 `ScreenPercentage` 需另核，各比例分别保留报告。复核结束后按上节释放本场 ETL 与截图。
+
+离线测试用 `& $pythonPath -B tools/game-test/test_scene_feed_performance.py`。Stray DX11 实机已取得静止与转镜的显示事件、进程 CPU 时间及整卡功耗，完成 H／O 分组。进档后启用 NR 的性能采集和单项热切待实机核验。
+
 ## 巫师3测试入口
 
 本入口支持 Steam／巫师3 DX12。自动启动先用 OCR 确认片头／标题主菜单，再通过游戏脚本桥精确加载存档及正常退出；runner 在受保护会话中临时部署本仓库的 source-only bridge Mod，使用 -net -debugscripts 与本机 loopback 调试端口通信。现有存档／配置保护、进程归属、崩溃检查、恢复流程继续复用。它不是通用游戏驱动，不包含悟空无人选档。

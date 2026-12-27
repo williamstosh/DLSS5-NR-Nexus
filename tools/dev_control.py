@@ -444,6 +444,35 @@ class Client:
             return self._request(request, deadline)
         return self._mutation(request, deadline)
 
+    def scene_feed(self, action, *, output_directory=None, frames=None, shader=None,
+                   crop_width=None, crop_height=None, deadline=None):
+        """Read live Scene Feed selections, or capture a bounded D3D11 sample."""
+        if action not in ('arm', 'status', 'cancel', 'read'):
+            raise ValueError('scene_feed requires arm, status, cancel, or read')
+        request = dict(id=str(uuid.uuid4()), op='scene_feed', action=action)
+        if action == 'arm':
+            if not isinstance(output_directory, str) or not output_directory or '\0' in output_directory:
+                raise ValueError('arm requires an output_directory')
+            if type(frames) is not int or not 1 <= frames <= 32:
+                raise ValueError('arm requires an integer frames value from 1 to 32')
+            if shader is None:
+                shader = 0
+            if type(shader) is not int or not 0 <= shader <= 0xffffffff:
+                raise ValueError('shader must be an unsigned 32-bit integer')
+            if crop_width is None and crop_height is None:
+                crop_width, crop_height = 1280, 720
+            if (any(type(n) is not int or not 0 <= n <= 16384 for n in (crop_width, crop_height))
+                    or bool(crop_width) != bool(crop_height)):
+                raise ValueError('Supply both crop dimensions from 1 to 16384 or two zeros')
+            request.update(output_directory=output_directory, frames=frames, shader=shader,
+                           crop_width=crop_width, crop_height=crop_height)
+        elif any(v is not None for v in (output_directory, frames, shader, crop_width, crop_height)):
+            raise ValueError('scene_feed capture options apply only to arm')
+        deadline = deadline if deadline is not None else time.monotonic() + self.timeout
+        if action in ('status', 'read'):
+            return self._request(request, deadline)
+        return self._mutation(request, deadline)
+
     def upscaled_replay_capture(self, action, *, output_directory=None, frames=None, deadline=None):
         """Arm a bounded replay in an existing project D: tmp directory; observe or cancel it."""
         if action not in ('arm', 'status', 'cancel'):

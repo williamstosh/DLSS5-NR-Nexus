@@ -23,6 +23,11 @@ inline bool IsFoveatedLayoutSetting(std::string_view key) {
   return std::ranges::any_of(kFoveatedLayoutSettings, [key](const Setting* setting) { return key == setting->key; });
 }
 
+inline bool IsSceneSetting(std::string_view key) noexcept {
+  return key == kSetSceneMotionPolicy.key || key == kSetPresentGuides.key || key == kSetTemporalGuideEstimation.key
+      || key == kSetNativeDlaa.key || key == kSetMotionEstimator.key;
+}
+
 inline bool Allowed(std::string_view key) {
   constexpr std::string_view base[] = {
       "NeuralUplift", "NRDisableRelease", "NRHookPoint", "NRPasses", "NRFollowInputRes", "NRResolutionScale", "NREditReuse", kSetIndependentFg.key,
@@ -43,7 +48,7 @@ inline bool Allowed(std::string_view key) {
       "NRControlMaskBlue", "NRControlMaskDepthNear", "NRControlMaskDepthFar",
       "NRControlMaskMotionEnabled", "NRControlMaskMotionStart", "NRControlMaskMotionEnd"};
   if (std::find(std::begin(base), std::end(base), key) != std::end(base)
-      || IsDlssSrSetting(key) || IsHdrSetting(key) || IsFoveatedLayoutSetting(key)) return true;
+      || IsDlssSrSetting(key) || IsSceneSetting(key) || IsHdrSetting(key) || IsFoveatedLayoutSetting(key)) return true;
   if (key.size() < 8 || !key.starts_with("NRPass") || key[6] < '2' || key[6] > '4') return false;
   constexpr std::string_view suffixes[] = {
       "Stage", "ResolutionMode", "ResolutionScale", "ControlMaskFollowPass1", "ControlMaskMode",
@@ -56,7 +61,7 @@ inline bool Allowed(std::string_view key) {
 
 inline bool IsReceiptOnlySetting(std::string_view key) noexcept {
   if (key == kSetAmdFlowRefinement.key || key == kSetFrayxelHudProtection.key
-      || IsDlssSrSetting(key) || IsHdrSetting(key)
+      || IsDlssSrSetting(key) || IsSceneSetting(key) || IsHdrSetting(key)
       || key == kSetXeFGInterpolations.key || key == kSetXeFGHighMultiplierPacing.key
       || key == kSetIndependentXeFGDynamic.key || key == kSetIndependentXeFGDynamicMaximum.key
       || key == kSetIndependentVfgMultiplier.key || key == kSetIndependentVfgDynamic.key
@@ -717,6 +722,113 @@ inline Json Snapshot(bool include_spatial = false) {
   return state;
 }
 
+// Only the control pipe worker calls this command. It owns the path and
+// writes CPU copies. Immediate-context work stays in the DX11 callbacks.
+inline Json SceneCapture(const Json& request) {
+  namespace capture = scene_feed::dx11;
+  static std::filesystem::path directory;
+  const auto id = request.value("id", std::string{});
+  if (id.empty() || id.size() > 96 || !std::ranges::all_of(id, [](unsigned char ch) {
+        return std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.';
+      })) return {{"ok", false}, {"reason", "invalid_request_id"}};
+  const auto action = request.value("action", Json(nullptr));
+  bool accepted = false;
+  Json result;
+  if (action == "read") {
+    const auto outputs = [] {
+      const std::shared_lock lock(scene_feed::diagnostics.mutex);
+      return scene_feed::diagnostics.outputs;
+    }();
+    result = {{"outputs", Json::array()}, {"schema", "scene-feed/1"}, {"version", kAddonVersion}};
+    // These controls only read atomic settings. Keep requested values separate
+    // from the delivered inputs and from the live FG owner's route.
+    for (const auto* setting : {&kSetSceneMotionPolicy, &kSetPresentGuides, &kSetTemporalGuideEstimation, &kSetNativeDlaa,
+                                 &kSetMotionEstimator, &kSetUnifiedDlssSr, &kSetSceneTaa, &kSetIndependentFg, &kSetFgInput,
+                                 &kSetIndependentDxgiBackend, &kSetDlssMfgModel}) {
+      result["requested"][setting->key] = preset_ui::ReadSetting(setting->key);
+    }
+    const auto now = SteadyNowNs();
+    const auto pass = sr::scene_dx11::Snapshot();
+    result["dx11"] = {{"matches", pass.matches}, {"decoded", pass.decoded}, {"ambiguous", pass.ambiguous},
+                      {"attempts", pass.attempts}, {"bypassed", pass.bypassed}, {"failed", pass.failed},
+                      {"commits", pass.commits}, {"undelivered", pass.undelivered},
+                      {"conditional", pass.conditional}, {"original", pass.original}, {"invalid_receipts", pass.invalid_receipts},
+                      {"write_rejected", pass.write_rejected}, {"stale_generation", pass.stale_generation},
+                      {"last_write_failure", scene_feed::dx11::ue4::WriteFailureName(pass.last_write_failure)},
+                      {"last_epoch", pass.last_epoch}, {"last_sequence", pass.last_sequence},
+                      {"render_width", pass.render_width}, {"render_height", pass.render_height},
+                      {"output_width", pass.output_width}, {"output_height", pass.output_height},
+                      {"upscaled_commits", pass.upscaled_commits},
+                      {"cpu_us", {{"decode", pass.decode_us}, {"gate", pass.gate_us},
+                                  {"evaluate", pass.evaluate_us}, {"write", pass.write_us}}},
+                      {"constants", scene_feed::dx11::ConstantStatus()}};
+    for (const auto& slot : outputs) {
+      if (!slot.frame.output) continue;
+      const auto& plan = slot.plan;
+      Json consumers = Json::object();
+      constexpr std::array names{"nr", "sr", "fg", "guides", "game_taa"};
+      for (size_t i = 0; i < names.size(); ++i) {
+        const auto& receipt = slot.consumers[i];
+        consumers[names[i]] = {{"sequence", receipt.sequence}, {"count", receipt.count},
+            {"recent", slot.Recent(static_cast<scene_feed::Consumer>(i), now)},
+            {"motion", scene_feed::Name(receipt.motion)}, {"depth", scene_feed::Name(receipt.depth)}};
+      }
+      result["outputs"].push_back({{"generation", slot.frame.output.generation}, {"epoch", slot.epoch},
+          {"sequence", slot.frame.source.sequence}, {"observed_ns", slot.observed_ns},
+          {"width", slot.frame.region.width}, {"height", slot.frame.region.height},
+          {"availability", scene_feed::Name(scene_feed::AvailabilityAt(slot, now))}, {"motion_available", plan.evidence.motion},
+          {"depth_available", plan.evidence.depth}, {"jitter", plan.evidence.jitter},
+          {"exact_view", plan.evidence.exact_view}, {"reliable_pair", plan.reliable_pair},
+          {"native_motion", plan.native_motion}, {"native_depth", plan.native_depth},
+          {"reconstructed_motion", plan.reconstructed_motion},
+          {"motion_source", scene_feed::Name(plan.evidence.motion ? plan.evidence.motion_source : scene_feed::Source::NONE)},
+          {"depth_source", scene_feed::Name(plan.evidence.depth ? plan.evidence.depth_source : scene_feed::Source::NONE)},
+          {"estimate_motion", plan.estimate_motion}, {"forced_flow", plan.forced_flow},
+          {"consumers", std::move(consumers)}});
+    }
+    accepted = true;
+  } else {
+    if (action == "arm") {
+      const auto path = request.find("output_directory");
+      const auto frames = request.value("frames", Json(nullptr));
+      const auto shader = request.value("shader", Json(0u));
+      const auto width = request.value("crop_width", Json(1280u));
+      const auto height = request.value("crop_height", Json(720u));
+      if (path != request.end() && path->is_string() && frames.is_number_unsigned() && frames <= 32u
+          && shader.is_number_unsigned() && shader <= UINT32_MAX
+          && width.is_number_unsigned() && width <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
+          && height.is_number_unsigned() && height <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+        const auto& utf8 = path->get_ref<const std::string&>();
+        std::filesystem::path resolved;
+        std::error_code ec;
+        if (screenshot::ResolveCaptureParent(std::filesystem::path(std::u8string(utf8.begin(), utf8.end())), &resolved)
+            && std::filesystem::is_empty(resolved, ec) && !ec
+            && capture::ArmCapture(frames.get<uint32_t>(), shader.get<uint32_t>(), width.get<uint32_t>(),
+                                   height.get<uint32_t>())) {
+          directory = std::move(resolved);
+          scene_capture_active.store(true, std::memory_order_release);
+          accepted = true;
+        }
+      }
+    } else if (action == "cancel") {
+      capture::CancelCapture();
+      directory.clear();
+      accepted = true;
+    } else if (action == "status") {
+      std::filesystem::path resolved;
+      accepted = directory.empty() || (screenshot::ResolveCaptureParent(directory, &resolved)
+          && resolved == directory && capture::SaveCapture(directory));
+    }
+    result = capture::CaptureStatus();
+    if (!result["armed"].get<bool>() && result["pending"] == 0) {
+      scene_capture_active.store(false, std::memory_order_release);
+    }
+  }
+  return {{"ok", accepted}, {"status", accepted ? "complete" : "rejected"},
+      {"reason", accepted ? "" : "invalid_or_unavailable_scene_capture"}, {"state", ProcessIdentityState()},
+      {"scene_feed", std::move(result)}};
+}
+
 inline Json Execute(const Json& request) {
   const auto id = request.find("id");
   if (!request.is_object() || id == request.end() || !id->is_string()
@@ -1348,6 +1460,7 @@ inline Json Execute(const Json& request) {
           switch (source) {
             case sr::Source::FFX: return "FSR";
             case sr::Source::XESS: return "XeSS";
+            case sr::Source::TEMPORAL: return "Scene Feed";
             default: return "DLSS";
           }
         };
@@ -2068,6 +2181,10 @@ inline Json Execute(const Json& request) {
     applied = resolution_edit::Confirm();
     error = resolution_edit::error;
     resolution_edit::Cancel();
+  } else if (IsSceneSetting(key)) {
+    const float requested = value.is_boolean() ? static_cast<float>(value.get<bool>()) : value.get<float>();
+    if (!unchanged && CanChooseSetting(*setting, requested, &error)) setting->Commit(requested);
+    applied = preset_ui::ReadSetting(key) == value;
   } else if (is_foveated_toggle) {
     // The live switch uses its menu setter, not the preset compatibility filter.
     if (!unchanged) {

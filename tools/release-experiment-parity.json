@@ -2791,6 +2791,7 @@
     "UiMonitorMinimal": { "catalogs": ["ini"], "purpose": "Persist the player's minimal runtime monitor display mode; it does not change rendering, generation or delivery." }
   },
   "diagnosticCommands": {
+    "scene_feed": "Read scene provenance and arm, save or cancel a bounded DX11 capture on the pipe worker.",
     "status": "Snapshot readout.",
     "sr_benchmark": "Bounded SR benchmark capture.",
     "inline_restore_roi": "Instrumentation readback.",
@@ -2830,6 +2831,13 @@
     }
   },
   "diagnosticWrites": {
+    "Scene capture": {
+      "file": "dev_control.hpp",
+      "start": "inline Json SceneCapture(",
+      "end": "inline Json Execute(",
+      "anchors": ["capture::ArmCapture(", "capture::CancelCapture();", "capture::SaveCapture(directory)"],
+      "forbidden": "\\b(?:scene_taa_enabled|scene_motion_policy|temporal_guide_estimation_enabled|SetObserver|ApplySettings|DispatchDx11)\\b"
+    },
     "Vulkan SR output marker": {
       "file": "sr/dev_output_marker_vk.hpp",
       "start": "inline bool AdmitSrMarker(",
@@ -2974,6 +2982,10 @@
     }
   },
   "macroSites": {
+    "addon.cpp reshade::unregister_event<reshade::addon_event::draw>(nr::scene_feed::dx11::OnDraw)": "diagnostic",
+    "addon.cpp reshade::unregister_event<reshade::addon_event::draw_indexed>(nr::scene_feed::dx11::OnDrawIndexed)": "diagnostic",
+    "dlssnr.hpp reshade::register_event<reshade::addon_event::draw>(scene_feed::dx11::OnDraw)": "diagnostic",
+    "dlssnr.hpp reshade::register_event<reshade::addon_event::draw_indexed>(scene_feed::dx11::OnDrawIndexed)": "diagnostic",
     "d3d11_bridge.hpp Observe11": "diagnostic",
     "dlssnr.hpp reshade::register_event<reshade::addon_event::set_fullscreen_state>(internal::dx11_lifetime::OnFullscreen)": "diagnostic",
     "dlssnr.hpp edit_fg_observation::ObserveRecording": "diagnostic",

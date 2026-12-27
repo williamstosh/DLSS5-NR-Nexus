@@ -731,6 +731,26 @@
               && set("NRVideoSRStrength", 50.5)["reason"] == "invalid_value"
               && set("NRVideoSRPassesBefore", 5u)["reason"] == "invalid_value",
           "VSR requests use the same type and range checks as the production configuration");
+    const auto read_scene = [] {
+      return control::SceneCapture({{"id", "scene-guides-query"}, {"action", "read"}}).at("scene_feed");
+    };
+    const auto initial_scene = read_scene().at("requested");
+    const Json scene_changes{{"NRPresentGuides", 2u}, {"NRSceneMotionPolicy", 1u}, {"NRTemporalGuideEstimation", true},
+                             {"NRNativeDlaa", 1u}, {"NRMotionEstimator", 0u}, {"NRSceneTAA", true}};
+    for (const auto& [key, value] : scene_changes.items()) {
+      const auto reply = set(key.c_str(), value);
+      check(reply["ok"] && reply["state"]["settings"][key] == value && read_scene()["requested"][key] == value,
+            "scene controls return per-key player settings independently of delivery");
+    }
+    check(set("NRSceneMotionPolicy", 2u)["reason"] == "invalid_value"
+              && set("NRPresentGuides", 3u)["reason"] == "invalid_value"
+              && set("NRTemporalGuideEstimation", 1u)["reason"] == "invalid_value"
+              && set("NRSceneTAA", 1u)["reason"] == "invalid_value",
+          "scene controls reject unknown modes and non-boolean toggles");
+    for (const auto& [key, value] : scene_changes.items()) {
+      check(set(key.c_str(), initial_scene.at(key)).at("ok").get<bool>(), "scene control restoration");
+    }
+    check(read_scene().at("requested") == initial_scene, "scene changes leave the FG route intact");
     const auto requested = set("NRUnifiedDLSSSR", true);
     const auto preset = set("NRDLSSSRPreset", 11u);
     const auto editor = set("NRDLSSSRQuality", 7u);

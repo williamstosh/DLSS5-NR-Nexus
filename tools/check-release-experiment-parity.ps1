@@ -679,6 +679,10 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
     $dispatch = Get-Content -LiteralPath (Join-Path $SourceRoot 'dev_control.hpp') -Raw
     $actualCommands = @([regex]::Matches($dispatch, '\*operation\s*(?:==|!=)\s*"([a-z0-9_]+)"') |
         ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+    # Capture is dispatched on the pipe worker, outside the render-thread command queue.
+    $pipe = Get-Content -LiteralPath (Join-Path $SourceRoot 'dev_control_pipe.hpp') -Raw
+    $actualCommands += @([regex]::Matches($pipe, 'request->payload\["op"\]\s*==\s*"([a-z0-9_]+)"') |
+        ForEach-Object { $_.Groups[1].Value })
     foreach ($command in $actualCommands) {
         if (-not $commands.Contains($command)) { throw "Unclassified DEV command: $command" }
     }
