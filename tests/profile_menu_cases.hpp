@@ -66,10 +66,14 @@
           }
           runtime::EvaluationStagePlan(internal_present.Handle(), false);
         }
-        frame();
+        runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::NEURAL_RENDERING);
+        runtime::ui_selected_pass = 0;
+        frame(); frame();
         const bool render_available = source == 0;
         check(find(ui::StageDisplayName(renodx::addons::dlss5::stage_plan::Stage::RENDER)).disabled == !render_available,
-            "Home Render button follows game RR / SR / released evidence on every frame");
+            "NR Render button follows game RR / SR / released evidence on every frame");
+        runtime::ui_menu_page = static_cast<int>(ui::menu_navigation::Page::OVERVIEW);
+        frame(); frame();
         check(!find("Lite").disabled && !find("Balanced").disabled && !find("Max").disabled,
             "Home offers Lite on a usable Present output even while the manual Render hook lacks evidence");
         std::vector<Item> custom_buttons;
