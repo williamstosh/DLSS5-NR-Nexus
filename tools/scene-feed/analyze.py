@@ -13,7 +13,8 @@ import sys
 import numpy as np
 from PIL import Image, ImageDraw
 
-from scene_feed import REPLAY, bilinear, extent, format_id, load_frames, read_texture, sample_guide
+from dash_census import audit_camera, load_analyzer
+from scene_feed import REPLAY, bilinear, extent, format_id, load_frames, read_texture, sample_guide, ue4_project, ue4_velocity
 from temporal_passes import assess_temporal_passes
 
 
@@ -99,7 +100,7 @@ def _attach_camera(f, temporal):
     color, depth, motion = [views[f"cs.srv.{i}"] for i in (1, 2, 3)]
     size = np.asarray(temporal["rendered_size"], np.float64)
     if (not depth.get("depth_stencil") or any(t.get("source") != "d3d11.srv" for t in (color, depth, motion))
-            or any(t.get(k) != color.get(k) for t in (depth, motion) for k in ("x", "y", "width", "height"))
+            or any(t.get(k) != color.get(k) for t in (depth, motion) for k in ("x", "y", "width", "height", "rect"))
             or np.any(extent(color)[1] + [color["width"], color["height"]] > size)):
         return
     view_file, = (cb["file"] for cb in f["constant_buffers"] if cb["slot"] == 1)
@@ -122,19 +123,13 @@ def _attach_camera(f, temporal):
     x, y = _grid(*z.shape)
     origin = extent(color)[1]
 
-    def project(px, py):
-        ndc = ((np.stack([px, py], -1) + origin + .5) / size - .5) * [2, -2]
-        previous = ndc @ matrix[:2] + z[py, px, None] * matrix[2] + matrix[3]
-        w = previous[..., 3:]
-        xy = previous[..., :2] / np.where(w > 0, w, np.nan)
-        return (xy - ndc) * size * [.5, -.5], previous[..., 2] / np.where(w[..., 0] > 0, w[..., 0], np.nan)
-
-    camera, predicted_z = project(x, y)
+    camera, predicted_z = ue4_project(x, y, z[y, x], origin, size, matrix)
     camera[~valid[y, x] | written[y, x]] = np.nan
     wy, wx = np.nonzero(written)
-    game = (packed[wy, wx] - 32767 / 65535) * size * [-1 / .499, 1 / .499]
-    residual = np.linalg.norm(game - project(wx, wy)[0], axis=-1)
-    f["_ue4"] = dict(field=camera, predicted_z=predicted_z, jitter=np.array(temporal["jitter_px_candidate"]), depth=depth,
+    game = ue4_velocity(packed[wy, wx], size)
+    residual = np.linalg.norm(game - ue4_project(wx, wy, z[wy, wx], origin, size, matrix)[0], axis=-1)
+    f["_ue4"] = dict(field=camera, matrix=matrix, predicted_z=predicted_z,
+                     jitter=np.array(temporal["jitter_px_candidate"]), depth=depth,
                      adjacent=temporal["status"] == "read_only_match", size=size.astype(int).tolist())
     if upscaling:
         f["_ue4"]["taau"] = dict(output_size=target.tolist(), history_allocation=history.tolist(),
@@ -608,6 +603,14 @@ def analyze(path, out, rules_path=None):
     frozen = _read_rules(rules_path) if rules_path else None
     groups, issues = _inventory(frames)
     samples, depths = _scan(groups, issues, frozen)
+    dash, source = load_analyzer()
+    census = dict(source=source, scope="observed_ue4_dispatches_only", status="unavailable",
+                  reason=source.get("reason", "no_matching_camera_window"))
+    if dash is not None:
+        census.update(min_moving_pairs=dash.MIN_MOVING_FRAMES, min_photo_samples=dash.PHOTO_MIN_SAMPLES,
+                      matrix_input="b1.c122_in_crop_space_plus_previous_minus_current_b1.c126",
+                      velocity_input="decoded_current_to_previous_crop_pixels_with_raster_delta",
+                      unobserved=["full_pass_list", "first_read_vs_present", "main_view", "dynamic_objects"])
     entries, rules = [], []
     if frozen is not None:
         for key in frozen.keys() - samples.keys():
@@ -655,6 +658,13 @@ def analyze(path, out, rules_path=None):
             elif entry["ratio"] > .72 or entry["wins"] / n < .75:
                 entry["status"] = "insufficient"
                 entry["reasons"].append("weak_long_window_gain")
+        if dash is not None and entry["decode"] == CAMERA:
+            entry["dash"] = audit_camera(dash, entry, track["observations"])
+            if entry["dash"]["status"] == "measured":
+                census["status"] = "measured"
+                census.pop("reason", None)
+            elif census["status"] == "unavailable":
+                census["reason"] = entry["dash"].get("reason", census["reason"])
         entries.append(entry)
     entries.sort(key=lambda e: (e["status"] in ("candidate", "pass"), e.get("score", 0)), reverse=True)
     outcomes = {e["status"] for e in entries}
@@ -663,7 +673,7 @@ def analyze(path, out, rules_path=None):
                   scope="motion_reprojection_only", direction="current_to_previous_color_pixels",
                   thresholds=dict(min_points=MIN_POINTS, min_pairs=MIN_PAIRS, long_window=LONG_WINDOW),
                   frames=[_describe(f) for f in frames], issues=issues, motion=entries, depth=depths,
-                  constant_buffers=_cb_hints(frames), temporal_passes=temporal)
+                  constant_buffers=_cb_hints(frames), temporal_passes=temporal, dash=census)
     if frozen is None:
         _write(out / "rules.json", dict(schema=RULES, rules=rules))
     _write(out / "report.json", report)

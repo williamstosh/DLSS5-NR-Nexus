@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import warnings
 
 import numpy as np
@@ -12,12 +13,13 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools" / "scene-feed"))
 from analyze import analyze
+import dash_census
 from scene_feed import REPLAY, SCHEMA, load_frames, read_texture, sample_guide, warp
 
 
-def burst(directory, session, seed=1, n=4, packed=False, static=False, opposite=False, fixed=False):
+def burst(directory, session, seed=1, n=4, packed=False, static=False, opposite=False, fixed=False, size=(96, 64)):
     directory.mkdir()
-    w, h = 96, 64
+    w, h = size
     rng = np.random.default_rng(seed)
     pixels = rng.integers(0, 255, (h, w, 4), dtype=np.uint8)
     depth = rng.random((h, w), dtype=np.float32)
@@ -34,7 +36,7 @@ def burst(directory, session, seed=1, n=4, packed=False, static=False, opposite=
         if opposite:
             motion *= -1
         if packed:
-            motion = motion * np.array([.499 / 128, -.499 / 80]) + 32767 / 65535
+            motion = motion * np.array([.499 / (w + 32), -.499 / (h + 16)]) + 32767 / 65535
             motion = np.round(motion * 65535).astype("<u2")
             motion[:8] = 0
         textures = []
@@ -42,8 +44,8 @@ def burst(directory, session, seed=1, n=4, packed=False, static=False, opposite=
                                       (2, "depth", depth, 41)):
             file = f"data-{i}-{slot}.bin"
             data.tofile(directory / file)
-            textures.append(dict(kind=kind, file=file, frame=frame, width=w, height=h, source_width=128,
-                                 source_height=80, x=16, y=8, format=fmt, row_pitch=data.nbytes // h,
+            textures.append(dict(kind=kind, file=file, frame=frame, width=w, height=h, source_width=w + 32,
+                                 source_height=h + 16, x=16, y=8, format=fmt, row_pitch=data.nbytes // h,
                                  id=f"{session}-{frame}-{slot}", binding=f"cs.srv.{slot}", source="scene"))
         cb = np.zeros(20, "<f4")
         cb[:2] = [-.25, .125] if i % 2 else [.25, -.125]
@@ -73,6 +75,7 @@ class SceneFeedTests(unittest.TestCase):
         burst(self.src, "training")
         report = analyze(self.src, self.out)
         self.assertEqual(report["status"], "candidate")
+        self.assertEqual(report["dash"]["reason"], "no_matching_camera_window")
         best = report["motion"][0]
         self.assertEqual(best["decode"]["scale"], [-1, -1])
         self.assertEqual(best["ratio"], 0)
@@ -199,42 +202,44 @@ class SceneFeedTests(unittest.TestCase):
         save(self.src, rows)
         self.assertEqual(len(load_frames(self.src)), 4)
 
-    def camera_rows(self):
-        rows = burst(self.src, "camera")
+    def camera_rows(self, n=4, size=(96, 64)):
+        rows = burst(self.src, "camera", n=n, size=size)
+        w, h = size
+        width, height = w + 32, h + 16
         for i, row in enumerate(rows):
-            dx, dy = ((3, -2), (-4, -1), (2, 3), (-1, -3))[i]
+            dx, dy = ((3, -2), (-4, -1), (2, 3), (-1, -3))[i % 4]
             color, motion, depth = row["candidates"]
             rgba = np.fromfile(self.src / color["file"], "u1").astype("<f2") / 255
             rgba.tofile(self.src / color["file"])
-            color.update(format=10, row_pitch=96 * 8)
-            depth.update(format=21, row_pitch=96 * 8, depth_stencil=True)
-            np.full((64, 96, 2), .5, "<f4").tofile(self.src / depth["file"])
-            velocity = np.zeros((64, 96, 2), "<u2")
+            color.update(format=10, row_pitch=w * 8)
+            depth.update(format=21, row_pitch=w * 8, depth_stencil=True)
+            np.full((h, w, 2), .5, "<f4").tofile(self.src / depth["file"])
+            velocity = np.zeros((h, w, 2), "<u2")
             velocity[:2] = 32767  # Encoded zero, distinct from unwritten camera pixels.
-            motion.update(format=35, row_pitch=96 * 4)
+            motion.update(format=35, row_pitch=w * 4)
             velocity.tofile(self.src / motion["file"])
             inputs = []
             for slot, (fmt, identifier) in enumerate(((2, 1), (10, 2), (21, 3), (35, 4), (22, 3), (10, 5+i%2))):
                 view = dict(format=fmt, binding=f"cs.srv.{slot}", mip=0, id=identifier, slot=slot,
-                            width=128 if slot else 1, height=80 if slot else 1)
+                            width=width if slot else 1, height=height if slot else 1)
                 if 1 <= slot <= 3:
                     t = (color, depth, motion)[slot - 1]
                     t.update(id=identifier, source="d3d11.srv", slot=slot, mip=0, binding=view["binding"])
                     view.update(kind=t["kind"], depth_stencil=t.get("depth_stencil"))
                 inputs.append(view)
             row.update(shader="0x3DE48FAE", shader_bytes=10864, bindings_complete=True, inputs=inputs,
-                       threads=[8, 8, 1], groups=[16, 10, 1],
-                       outputs=[dict(format=10, binding="cs.uav.0", id=6-i%2, width=128, height=80, mip=0)])
+                       threads=[8, 8, 1], groups=[width // 8, height // 8, 1],
+                       outputs=[dict(format=10, binding="cs.uav.0", id=6-i%2, width=width, height=height, mip=0)])
             g, v = np.zeros((29, 4), "<f4"), np.zeros((144, 4), "<f4")
             g[0, 0] = v[135, 1] = v[135, 2] = 1
-            g[19] = g[23] = v[130] = [128, 80, 1 / 128, 1 / 80]
-            g[24, 2:] = [128, 80]
+            g[19] = g[23] = v[130] = [width, height, 1 / width, 1 / height]
+            g[24, 2:] = [width, height]
             v[28:32] = v[32:36] = np.eye(4)[[0, 1, 3, 2]]
-            v[30, 0] = v[126, 0] = (-1)**i * .01 / 64
+            v[30, 0] = v[126, 0] = (-1)**i * .02 / width
             v[126, 2] = -v[126, 0]
-            g[28, 0] = v[126, 0] * 64
+            g[28, 0] = v[126, 0] * width / 2
             v[122:126] = np.eye(4)
-            v[125, :2] = [-dx / 64, dy / 40]
+            v[125, :2] = [-2 * dx / width, 2 * dy / height]
             v.view("<u4")[58, 0] = 0x7f800001  # Non-float CB flag, signaling NaN when reinterpreted.
             row["constant_buffers"] = []
             for slot, data in enumerate((g, v)):
@@ -257,6 +262,16 @@ class SceneFeedTests(unittest.TestCase):
         self.assertEqual(sources["game_gt_half_px"], 0)
         self.assertEqual(sources["camera_pixels"], 62 * 96)
         self.assertEqual(sources["dynamic_objects"], "unverified")
+        self.assertTrue(result["dash"]["source"]["verified"])
+        window, = result["motion"][0]["dash"]["windows"]
+        self.assertEqual(window["comparison"]["status"], "conflict")
+        self.assertIn("depth_invalid", window["comparison"]["conflicts"])
+        self.assertEqual(window["depth"][0]["constant_dumps"], 4)
+        self.assertFalse(window["depth"][0]["first_read_vs_present"]["available"])
+        self.assertEqual(window["captured_dispatches"], 4)
+        self.assertEqual(window["observed_srv_reads"]["3"], 4)  # Depth and stencil are one read resource.
+        self.assertEqual(window["velocity"]["game"]["status"], "no_pairs")
+        self.assertFalse(window["matrices"]["accepted"])
         for row in rows:
             row["shader_bytes"] += 1
         save(self.src, rows)
@@ -290,6 +305,11 @@ class SceneFeedTests(unittest.TestCase):
         self.assertEqual(match["render_size"], [128, 80])
         self.assertEqual(match["output_size"], [256, 160])
         self.assertLess(result["motion"][0]["ratio"], .05)
+        window, = result["motion"][0]["dash"]["windows"]
+        self.assertEqual(window["origin"], [16, 8])
+        self.assertEqual(window["render_size"], [128, 80])
+        self.assertEqual(window["matrices"]["records_total"], 3)
+        self.assertIn("matrix_pairs", window["comparison"]["insufficient"])
         for case in ("misplaced_depth", "different_shader", "stale_history", "wrong_extent"):
             with self.subTest(case=case):
                 changed = json.loads(json.dumps(rows))
@@ -306,7 +326,70 @@ class SceneFeedTests(unittest.TestCase):
                         g[27, 0] -= 1
                         g.tofile(path)
                 save(self.src, changed)
-                self.assertEqual(analyze(self.src, self.root / case)["status"], "insufficient")
+                rejected = analyze(self.src, self.root / case)
+                self.assertEqual(rejected["status"], "insufficient")
+                self.assertEqual(rejected["dash"]["status"], "unavailable")
+
+    def test_dash_lock_checked_before_loading(self):
+        vendor = self.root / "vendor"
+        script = vendor / dash_census.SCRIPT
+        script.parent.mkdir(parents=True)
+        script.write_text("raise AssertionError('unverified code ran')", encoding="utf-8")
+        lock = dash_census.VENDOR / "upstream.lock.json"
+        (vendor / lock.name).write_bytes(lock.read_bytes())
+        with patch.object(dash_census, "VENDOR", vendor):
+            module, source = dash_census.load_analyzer()
+        self.assertIsNone(module)
+        self.assertFalse(source["verified"])
+        self.assertEqual(source["reason"], "analyzer_hash_mismatch")
+
+    def test_dash_active_grid_crop_transform(self):
+        # Off-center capture on an active grid smaller than its padded allocation.
+        size, roi = np.array([2573, 1448]), np.array([1024, 576])
+        origin, jitter = np.array([776, 436]), np.array([.2, -.35])
+        matrix = np.eye(4)
+        matrix[:, :2] += [[.006, -.02], [-.004, -.008], [-.32, .86], [.01, -.05]]
+        matrix[0, 3] = .009
+        local = dash_census.roi_transform(matrix, origin, roi, size, jitter)
+        p = np.array([[0, 1], [430, 255], [999, 400]])
+
+        def reproject(xy, extent, transform):
+            ndc = ((xy + .5) / extent - .5) * [2, -2]
+            clip = np.column_stack([ndc, [.07, .3, .1], np.ones(3)]) @ transform
+            return (clip[:, :2] / clip[:, 3:] - ndc) * [.5, -.5] * extent
+
+        np.testing.assert_allclose(reproject(p, roi, local), reproject(p + origin, size, matrix) + jitter, atol=1e-9)
+
+    def test_dash_windows_do_not_bridge_bad_timing_or_repeat_training(self):
+        rows = self.camera_rows()
+        rows[2]["qpc"] = rows[1]["qpc"]
+        save(self.src, rows)
+        result = analyze(self.src, self.out)
+        camera = next(t for t in result["motion"] if "dash" in t)
+        windows = camera["dash"]["windows"]
+        self.assertEqual([(w["first_frame"], w["last_frame"]) for w in windows], [(100, 101), (102, 103)])
+        reused = analyze(self.src, self.root / "dup", self.out / "rules.json")
+        self.assertEqual(reused["dash"]["reason"], "training_samples_reused")
+
+    def test_dash_keeps_its_own_camera_pair_threshold(self):
+        rows = self.camera_rows(n=17, size=(192, 112))
+        for row in rows:
+            depth = self.src / row["candidates"][2]["file"]
+            np.linspace(.01, .08, 192 * 112 * 2, dtype="<f4").tofile(depth)
+            # A small depth-dependent component distinguishes the camera field from a clear marker.
+            view = self.src / row["constant_buffers"][1]["file"]
+            cb = np.fromfile(view, "<f4").reshape(-1, 4)
+            cb[124, 0] = .005
+            cb.tofile(view)
+        for count, status in ((16, "insufficient"), (17, "consistent")):
+            with self.subTest(count=count):
+                save(self.src, rows[:count])
+                result = analyze(self.src, self.out)
+                self.assertEqual(result["status"], "candidate")
+                window, = result["motion"][0]["dash"]["windows"]
+                self.assertEqual(window["matrices"]["best"][0]["pairs_won"], count - 1)
+                self.assertEqual(window["velocity"]["camera"]["pairs_won"], count - 1)
+                self.assertEqual(window["comparison"]["status"], status)
 
     def test_storage_and_bilinear_masks(self):
         data = self.root / "packed.bin"

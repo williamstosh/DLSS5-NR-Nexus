@@ -63,6 +63,28 @@ checks the input bounds, history allocation and output size against the bound co
 requires the same dimensions and shader signature. Record a separate moving sequence for each configuration.
 Use a static sequence to check history continuity and rejection of jitter-only motion.
 
+### MFG-Unlocker cross-check
+
+For a recognized UE4 camera track the same command also runs the
+[upstream census analyzer](../../third_party/mfg-unlocker/tests/analyze_scenefeed_census.py).
+`dash.source` records the version, commit and script SHA-256 checked against
+[upstream.lock.json](../../third_party/mfg-unlocker/upstream.lock.json). A missing or mismatched copy
+leaves the cross-check unavailable. To run its original synthetic tests, use
+`python -B third_party/mfg-unlocker/tests/analyze_scenefeed_census.py --self-test`.
+
+Read `motion[].dash.windows` alongside the Nexus result. Each contiguous window keeps the upstream
+block matches, depth statistics, observed dispatch and SRV counts, matrix ranking, motion hypotheses
+and timing probes. The adapter transforms `b1.c122` into the captured scene crop using the active
+render size, then applies the raster jitter delta. Camera holes, game-written vectors and the subset
+differing from camera motion by more than 0.5 px are audited separately. The last subset alone cannot
+identify moving objects. Only the captured dispatch is visible. Full-frame pass counts, the depth
+change between first read and present, and the main view remain unknown.
+
+`comparison` lists conflicts and missing evidence. Aim for at least 16 informative moving pairs per
+window. An upstream rejection for too few pairs stays visible even if a 12-pair Nexus replay passes.
+The upstream ratio measures filtered log-luminance error after exposure compensation. Its diagnostic
+search never changes the frozen Nexus rule, replay status or exit code.
+
 ### Capture contract
 
 The shared [reader](scene_feed.py) accepts one `scene-feed/1` JSON object per pass, a JSONL file,
@@ -125,3 +147,15 @@ PowerShell 入口在普通与 DEV 两种配置下用 D3D11 WARP 检查合成采�
 TAAU 的场景色、深度、速度及抖动按有效渲染尺寸计算，历史纹理使用输出尺寸。即使文件尺寸相同，裁片对应的画面范围也可能不同。
 分析器会根据绑定常量核对输入边界、历史纹理分配尺寸和有效输出尺寸。规则回放要求尺寸和着色器签名一致，
 每种配置需单独录制运动片段。静止片段用于检查历史连续性和排除仅有抖动的误判。
+
+### MFG-Unlocker 交叉核验
+
+识别到 UE4 相机轨迹后，同一命令会调用[上游分析器](#mfg-unlocker-cross-check)。`dash.source` 记录版本、提交和脚本 SHA-256。
+脚本缺失或与仓库锁文件不符时跳过执行，报告会注明原因。上游原版合成自测命令见英文小节。
+
+`motion[].dash.windows` 按连续帧分别列出区块匹配、深度统计、观测到的调用与 SRV 读取次数、矩阵排名、运动假设和时间对照。
+适配层按有效渲染尺寸将 `b1.c122` 换算到场景色裁片，再叠加光栅抖动差。相机补洞、游戏写入及写入值与相机预测相差超过
+0.5 像素的子集分别评估，后者无法单独证明物体运动。采集仅覆盖所选调用，全帧调用总数、首次读取到呈现间的深度变化和主视图仍未知。
+
+`comparison` 分列冲突和不足。每个窗口建议至少录到 16 对有效运动帧。即使 Nexus 达到 12 对并通过独立回放，上游仍按自身门槛保留样本不足结论。
+上游误差比使用滤波和曝光补偿后的对数亮度。诊断搜索不会改写 Nexus 冻结规则、回放状态或退出码。

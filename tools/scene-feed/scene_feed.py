@@ -272,6 +272,20 @@ def extent(t):
     return np.array(full, np.float32), np.array(offset, np.float32)
 
 
+def ue4_project(x, y, z, origin, size, matrix):
+    """Row-vector clip transform at captured texel centers, before the raster jitter delta."""
+    ndc = ((np.stack([x, y], -1) + origin + .5) / size - .5) * [2, -2]
+    previous = ndc @ matrix[:2] + z[..., None] * matrix[2] + matrix[3]
+    w = np.where(previous[..., 3] > 0, previous[..., 3], np.nan)
+    xy = previous[..., :2] / w[..., None]
+    return (xy - ndc) * size * [.5, -.5], previous[..., 2] / w
+
+
+def ue4_velocity(rg, size):
+    """Decode game-written velocity in active render pixels. Red zero is an unwritten texel."""
+    return (rg - 32767 / 65535) * size * [-1 / .499, 1 / .499]
+
+
 def sample_guide(t, color, x, y, jitter=None):
     """Nearest texel from the same normalized source point, with independent ROI origins."""
     guide = read_texture(t)
