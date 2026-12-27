@@ -1937,6 +1937,7 @@ struct StreamlineOutputContext {
   std::optional<uint32_t> viewport;
   uint32_t frame = 0;
   std::optional<output_framerate::NativeLegacySourceTag> legacy_source;
+  std::optional<output_framerate::NativeFramedSourceTag> framed_source;
   std::optional<StreamlineLocalOutput> local_output;
   std::optional<output_framerate::SourceIdentity> source;
   bool source_ambiguous = false;
@@ -21842,6 +21843,7 @@ struct PreSrSwap {
   uintptr_t lite_output = 0;
   output_framerate::OutputIdentity lite_owner;
   std::shared_ptr<submission::RecordingStatus> lite_recording;
+  bool lite_tagged = false;
   ID3D12Resource* color = nullptr;
   // NR's result, the stand-in `color` was swapped for (kPreSrReadable).  The
   // D3D11 bridge copies it into its color twin: a D3D11 block cannot be
@@ -21897,6 +21899,14 @@ inline void RestorePreSrColor(
   // A rejected SR input cannot publish a candidate.
   RuntimeLock lock(runtime_mutex);
   if (auto recording = std::move(swap.lite_recording); recording && sr_succeeded) {
+    if (swap.lite_tagged) {
+      const auto& context = streamline_output_context;
+      const auto& legacy = context.legacy_source;
+      const bool current = context.framed_source
+          ? context.viewport && context.framed_source == output_framerate::CaptureNativeFramedSourceTag(*context.viewport, context.frame)
+          : legacy && output_framerate::MatchNativeLegacySourceTag(*legacy, legacy->resource, legacy->resource_generation);
+      if (!current || context.source_ambiguous) swap.lite_owner = {};
+    }
     CommitLiteRender(swap.lite_owner, recording);
   }
   if (swap.look_list != nullptr) {
@@ -23948,9 +23958,21 @@ inline bool RecordInlinePreSR(
           && context.local_output->resource == resource && context.local_output->resource_generation == generation) {
         owner = context.local_output->owner;
       } else if (generation) {
-        const auto route = output_framerate::FindSourceOutput({.handle = reinterpret_cast<uintptr_t>(handle),
-            .generation = feature.source_generation, .device = identity, .resource = resource, .resource_generation = generation});
-        if (route) owner = output_framerate::FindPresentColorOwnerForRoute(route);
+        // The first inner NGX call can finish before the outer Streamline
+        // Evaluate establishes its source binding. Prefer its current tags.
+        if (!bridge_source && context.viewport && !context.source_ambiguous && !context.local_output_tagged) {
+          const auto match = [&](const auto& tag) {
+            return tag && tag->resource == resource && tag->resource_generation == generation
+                ? tag->output : output_framerate::OutputIdentity{};
+          };
+          owner = context.framed_source ? match(context.framed_source) : match(context.legacy_source);
+          swap.lite_tagged = static_cast<bool>(owner);
+        }
+        if (!owner) {
+          const auto route = output_framerate::FindSourceOutput({.handle = reinterpret_cast<uintptr_t>(handle),
+              .generation = feature.source_generation, .device = identity, .resource = resource, .resource_generation = generation});
+          if (route) owner = output_framerate::FindPresentColorOwnerForRoute(route);
+        }
       }
       if (!owner) owner = output_framerate::UniquePresentOwner(identity);
     }
@@ -30576,8 +30598,10 @@ inline sl::Result HookedStreamlineEvaluate(
       && (observe_native || native_guide_queue::GuideFrontend::HasOrdinaryReaders());
   const auto configuration = observe_public ? configuration_generation.load(std::memory_order_relaxed) : 0;
   const auto revision = observe_public ? streamline_sr_revision.load(std::memory_order_acquire) : 0;
-  const auto framed = observe_public && !sr_context.local_output_tagged
-      ? output_framerate::CaptureNativeFramedSourceTag(*sr_context.viewport, sr_context.frame) : std::nullopt;
+  if ((observe_public || (observe_scope && LitePresentCandidate())) && !sr_context.local_output_tagged) {
+    streamline_output_context.framed_source = output_framerate::CaptureNativeFramedSourceTag(*sr_context.viewport, sr_context.frame);
+  }
+  const auto& framed = sr_context.framed_source;
   PendingNativeOutput12 native_output;
   if (observe_native) streamline_output_context.output_ticket = &native_output;
   ordinary_sl_guides::TagWrite ordinary_local_tags;

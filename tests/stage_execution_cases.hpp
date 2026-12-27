@@ -1042,7 +1042,7 @@ void CheckInlineGuideSelection(Gpu& gpu, const NVSDK_NGX_Handle* owner,
       }
       native::EndOrdinaryPresentAttempt(attempt);
     };
-    const auto evaluate = [&](bool reject) {
+    const auto evaluate = [&](bool reject, bool identified = true) {
       sr = {.original = color, .reject = reject};
       evaluations.clear();
       ++native::present_generation;
@@ -1052,13 +1052,37 @@ void CheckInlineGuideSelection(Gpu& gpu, const NVSDK_NGX_Handle* owner,
       turn(&sr, true);  // recorded, not executed
       gpu.Submit(Gpu::SubmissionOwner::NATIVE_HOOK);
       turn(&parameters, true);
-      turn(&sr, !edited || reject);
+      turn(&sr, !edited || reject || !identified);
       turn(&sr, true);
       return edited;
     };
     bool delivered = false;
     for (uint32_t i = 0; i < native::kContractDebounceFrames + 8 && !delivered; ++i) delivered = evaluate(false);
     Check(delivered && evaluate(true) && evaluate(false), "DX12 Lite exercises SR success, failure and recovery");
+
+    // Only the registry uses this stand-in identity. The game still writes
+    // its private SR output on the same real command list, now offscreen.
+    attach(&sr, motion);
+    const auto primary = native::present_streams.at(&sr).application_output;
+    const auto resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output));
+    const auto generation = native::AdaptiveResourceGeneration(output);
+    constexpr uint32_t viewport = 0x5D013, frame = 29;
+    const auto saved_context = native::streamline_output_context;
+    auto& context = native::streamline_output_context;
+    context = {.viewport = viewport, .frame = frame};
+    rate::BindNativeOutput(primary, viewport, resource, frame, {}, generation);
+    context.framed_source = rate::CaptureNativeFramedSourceTag(viewport, frame);
+    Check(context.framed_source && !rate::FindPresentOwner(device, resource) && !rate::UniquePresentOwner(device)
+              && evaluate(false), "current Streamline tags identify the first private Lite output before source binding");
+    rate::BindNativeOutput(primary, viewport, resource, frame + 1, {}, generation);
+    Check(evaluate(false, false), "a superseded frame tag cannot consume either output's fallback");
+    rate::ObserveNativeLegacySourceTag(viewport, primary, true, resource, generation);
+    context = {.viewport = viewport, .frame = frame, .legacy_source = rate::CaptureNativeLegacySourceTag(viewport)};
+    Check(context.legacy_source && evaluate(false), "the current legacy tag matches the inner NGX output generation");
+    rate::ObserveNativeLegacySourceTag(viewport, primary, true, resource, generation + 1);
+    Check(evaluate(false, false), "a replaced legacy source cannot veto the next ordinary Present");
+    rate::ReleaseNativeViewport(viewport);
+    native::streamline_output_context = saved_context;
     native::lite_automatic_requested.store(false);
     native::nr_resolution_scale.store(saved_scale);
     for (const void* key : {static_cast<const void*>(&sr), static_cast<const void*>(&parameters)}) {
