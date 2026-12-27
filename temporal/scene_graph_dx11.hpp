@@ -9,6 +9,7 @@
 #include <mutex>
 #include <new>
 #include <type_traits>
+#include <utility>
 
 #include "scene_inputs_dx11.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/scene_graph.h"
@@ -149,6 +150,26 @@ struct DisplayProof {
   }
 };
 
+// An effect can sample the previous scene colour without keeping its own
+// history. Describe() cannot distinguish that from two independent temporal
+// stages using the bindings of just one frame.
+struct TemporalPass {
+  size_t step = 0;
+  uint64_t pipeline = 0, signature = 0, depth = 0, motion = 0;
+  uint32_t owner = UINT32_MAX;
+  uint32_t width = 0, height = 0;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  bool qualified = false;
+  graph::Outputs outputs;
+};
+
+struct TemporalFrame {
+  static constexpr uint32_t CAPACITY = 8;
+  std::array<TemporalPass, CAPACITY> passes{};
+  uint32_t count = 0;
+  bool overflow = false;
+};
+
 #if defined(NR_NEXUS_DEV_CONTROL)
 struct CommandCounts {
   uint64_t draw = 0, indexed = 0, dispatch = 0, secondary = 0, other = 0;
@@ -206,8 +227,14 @@ class Tracker {
 #endif
 
   void Begin(Frame next) noexcept {
+    if (!finished || frame.epoch != next.epoch || frame.sequence + 1 != next.sequence
+        || frame.width != next.width || frame.height != next.height || scene.last.incomplete) {
+      temporal_[current_].count = 0;
+    }
     frame = next;
     current_ ^= 1;
+    temporal_[current_].count = 0;
+    temporal_[current_].overflow = false;
     writes_[current_].table.fill({});
     order_ = 0;
     accepted = finished = false;
@@ -323,6 +350,7 @@ class Tracker {
       }
     }
 #endif
+    const size_t at = scene.trace.Size();
     scene.trace.Record(step);
     if (motion && depth && !multiple && !step.other && !step.clipped && !preserves && step.temporal
         && step.pipeline && depth->draws >= policy::kMinSceneDraws && !depth->conflicting && depth->width && depth->height) {
@@ -389,6 +417,9 @@ class Tracker {
         }
       }
     }
+    if (step.temporal && !step.other && !step.clipped && step.pipeline && motion && at < scene.trace.Size()) {
+      Remember(*pass, step, at, reads.data(), count, !multiple && depth ? depth->id : 0, motion->id);
+    }
     for (uint32_t i = 0; i < pass->output_count; ++i) {
       const auto& out = pass->outputs[i];
       if (out.id && !out.mip && Sized(out)) Written(out, 1, false, pass->viewport);
@@ -409,6 +440,7 @@ class Tracker {
       }
       pool[candidates++] = {use.id, use.id, !use.depth, use.draws, use.rank};
     }
+    FollowHistories(displayed, pool.data());
     scene.Finish(displayed, pool.data(), candidates, frame.sequence);
     const auto& last = scene.last;
     proof.confirmed = accepted && displayed && !last.incomplete && last.temporal == 1
@@ -438,9 +470,122 @@ class Tracker {
 
  private:
   std::array<Writes, 2> writes_{};
+  std::array<TemporalFrame, 2> temporal_{};
+  graph::Trace filtered_;
   uint32_t current_ = 0, order_ = 0;
   uint64_t displayed_ = 0, depth_ = 0, motion_ = 0;
   uint32_t slot_ = UINT32_MAX;
+
+  void Remember(const Pass& pass, const graph::Step& step, size_t at, const policy::EffectRead* reads,
+                uint32_t count, uint64_t depth, uint64_t motion) noexcept {
+    auto& current = temporal_[current_];
+    if (current.count == current.passes.size()) {
+      current.overflow = true;
+      return;
+    }
+    const uint32_t index = current.count++;
+    // Describe hashes relative scale. Feedback additionally requires the
+    // exact typed bindings and extents, including the render grid of TAAU.
+    auto signature = graph::Mix(step.shape, step.preserves);
+    const auto mix = [&](const Surface& surface) {
+      signature = graph::Mix(signature, (uint64_t(surface.width) << 32) | surface.height);
+      signature = graph::Mix(signature, (uint64_t(surface.slot) << 32) | uint32_t(surface.format));
+    };
+    for (uint32_t i = 0; i < pass.input_count; ++i) mix(pass.inputs[i]);
+    for (uint32_t i = 0; i < pass.output_count; ++i) mix(pass.outputs[i]);
+    const auto& out = pass.outputs[0];
+    auto& item = current.passes[index];
+    item = {.step = at, .pipeline = step.pipeline, .signature = signature, .depth = depth, .motion = motion,
+            .width = out.width, .height = out.height, .format = out.format,
+            .qualified = pass.graph.temporal};
+    const auto& previous = temporal_[current_ ^ 1];
+    if (!depth || previous.overflow || index >= previous.count) return;
+    const auto& prior = previous.passes[index];
+    // The relative order of the temporal stages matters. The number of
+    // intervening unrelated draws and the ping-pong allocation do not.
+    if (prior.pipeline != item.pipeline || prior.signature != signature || prior.depth != depth
+        || prior.motion != motion || prior.qualified != item.qualified) return;
+    for (uint32_t i = 0; i < previous.count; ++i) {
+      const auto& writer = previous.passes[i];
+      if (!writer.outputs.Feeds(step)) continue;
+      // A second history of unknown provenance can be this effect's own.
+      // Require every historical picture to come from the same writer.
+      if (item.owner != UINT32_MAX) {
+        item.owner = UINT32_MAX;
+        return;
+      }
+      for (uint32_t r = 0; r < count; ++r) {
+        if (!(step.historical & (1u << r))) continue;
+        const auto& image = reads[r];
+        if (!writer.outputs.Has(image.id) || image.width != writer.width || image.height != writer.height
+            || image.format != writer.format) return;
+      }
+      item.owner = i;
+    }
+  }
+
+  void FollowHistories(uint64_t displayed, const graph::Candidate* pool) noexcept {
+    auto& current = temporal_[current_];
+    if (!displayed || scene.trace.Incomplete() || current.overflow) {
+      current.count = 0;
+      return;
+    }
+    const auto& previous = temporal_[current_ ^ 1];
+    bool stable = current.count > 1 && current.count == previous.count;
+    const uint32_t owner = current.count ? current.passes[0].owner : UINT32_MAX;
+    for (uint32_t i = 0; i < current.count; ++i) {
+      auto& item = current.passes[i];
+      const auto& source = scene.trace.At(item.step);
+      stable = stable && item.depth && item.depth == current.passes[0].depth && item.motion == current.passes[0].motion
+               && item.owner == owner && previous.passes[i].owner == owner;
+      if (source.writes != 1 || source.preserves) continue;
+      // Reuse the upstream tracking of exact copies, resolves and later
+      // overwrites. Never guess the writer of a truncated list of aliases.
+      item.outputs.Follow(source, true);
+      for (size_t j = item.step + 1; item.outputs.count && j < scene.trace.Size(); ++j) {
+        const auto& next = scene.trace.At(j);
+        if (next.preserves) {
+          // A blend retains a contribution, not an exact history image.
+          for (uint32_t w = 0; w < next.writes; ++w) {
+            if (item.outputs.Has(next.write[w])) item.outputs = {};
+          }
+          continue;
+        }
+        item.outputs.Follow(next, false);
+        if (item.outputs.count == graph::kReads) {
+          item.outputs = {};
+          break;
+        }
+      }
+    }
+    if (!stable || owner >= current.count || !current.passes[owner].qualified) return;
+    const auto& producer = current.passes[owner];
+    for (uint32_t i = 0; i < current.count; ++i) {
+      if (i != owner && current.passes[i].pipeline == producer.pipeline) return;
+    }
+    // Trace exposes immutable steps. Reclassify only the proven borrowers,
+    // retaining their dependencies and all upstream rejection checks.
+    filtered_.Reset();
+    uint32_t index = 0;
+    for (size_t i = 0; i < scene.trace.Size(); ++i) {
+      const auto& step = scene.trace.At(i);
+      const bool tracked = index < current.count && current.passes[index].step == i;
+      if (tracked && index != owner) {
+        auto borrowed = step;
+        borrowed.other = true;
+        filtered_.Record(borrowed);
+      } else {
+        filtered_.Record(step);
+      }
+      if (tracked) ++index;
+    }
+    const auto result = filtered_.Resolve(displayed, pool, candidates, scene.feedback, frame.sequence);
+    const auto& source = scene.trace.At(producer.step);
+    if (result.incomplete || result.temporal != 1 || result.pipeline != producer.pipeline || result.shape != source.shape
+        || result.displayedSlot != 0 || result.passMotion != producer.motion || result.depth.Winner() != producer.depth
+        || !result.outputs.Has(source.write[0])) return;
+    std::swap(scene.trace, filtered_);
+  }
 
   bool Sized(const Surface& target) const noexcept {
     return !target.mip && policy::SceneSized(target.width, target.height, frame.width, frame.height);

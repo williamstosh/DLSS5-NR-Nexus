@@ -144,6 +144,73 @@ void Replay(bool compute, bool scaled, Fault fault = Fault::NONE) {
   }
 }
 
+enum class FeedbackCase { BORROWED, INDEPENDENT, OVERWRITTEN, FORMAT, REORDERED, RESIZED };
+
+void CheckFeedback(bool compute, bool scaled, FeedbackCase scenario) {
+  discovery::Tracker tracker;
+  for (UINT n = 1; n <= 7; ++n) {
+    const Frame frame{n, 1, WIDTH, HEIGHT};
+    tracker.Begin(frame);
+    const bool reduced = scaled || (scenario == FeedbackCase::RESIZED && n == 7);
+    const UINT width = reduced ? WIDTH / 2 : WIDTH, height = reduced ? HEIGHT / 2 : HEIGHT;
+    discovery::Geometry geometry;
+    geometry.colors[0] = Color(1);
+    geometry.colors[0].width = width;
+    geometry.colors[0].height = height;
+    geometry.colors[1] = {.id = 2, .width = width, .height = height, .format = DXGI_FORMAT_R16G16B16A16_UNORM,
+                          .kind = Kind::MOTION};
+    geometry.colors[2] = geometry.colors[0];
+    geometry.colors[2].id = 4;
+    geometry.depth = {.id = 3, .width = width, .height = height, .format = DXGI_FORMAT_D32_FLOAT, .depth_stencil = true};
+    geometry.viewport = {.Width = float(width), .Height = float(height), .MaxDepth = 1};
+    tracker.Draw(geometry, 18);
+    Pass taa{.frame = frame, .index = 12, .compute = compute,
+             .shader = {.threads = {8, 8, 1}, .reflected = true, .generation = 101},
+             .input_count = 4, .output_count = 1};
+    if (compute) taa.groups = {WIDTH / 8, HEIGHT / 8, 1};
+    taa.inputs[0] = geometry.colors[0];
+    taa.inputs[1] = geometry.depth;
+    taa.inputs[1].format = DXGI_FORMAT_R32_FLOAT;
+    taa.inputs[1].kind = Kind::DEPTH;
+    taa.inputs[2] = geometry.colors[1];
+    taa.inputs[3] = Color(10 + (n + 1) % 2);
+    taa.outputs[0] = Color(10 + n % 2);
+    Pass effect = taa;
+    effect.index = 6;
+    effect.compute = !compute;
+    effect.shader.generation = 102;
+    effect.groups = {WIDTH / 8, HEIGHT / 8, 1};
+    effect.outputs[0] = Color(20 + n % 2);
+    const bool independent = scenario == FeedbackCase::INDEPENDENT;
+    effect.inputs[3] = Color((independent ? 20 : 30) + (n + 1) % 2);
+    if (!independent) effect.inputs[effect.input_count++] = geometry.colors[2];
+    if (n == 7 && scenario == FeedbackCase::FORMAT) effect.inputs[3].format = DXGI_FORMAT_R11G11B10_FLOAT;
+    if (n == 7 && scenario == FeedbackCase::REORDERED) {
+      tracker.Record(&taa);
+      tracker.Record(&effect);
+    } else {
+      tracker.Record(&effect);
+      tracker.Record(&taa);
+    }
+    tracker.Transfer(30 + n % 2, taa.outputs[0].id, Operation::Copy);
+    if (n == 6 && scenario == FeedbackCase::OVERWRITTEN) tracker.Transfer(30 + n % 2, 4, Operation::Copy);
+    // Both temporal results contribute to the displayed picture.
+    Pass combine{.frame = frame, .index = 17, .shader = {.reflected = true, .generation = 103},
+                 .input_count = 2, .output_count = 1};
+    combine.inputs[0] = taa.outputs[0];
+    combine.inputs[1] = effect.outputs[0];
+    combine.outputs[0] = Color(99);
+    tracker.Record(&combine);
+    const auto proof = tracker.Finish(99);
+    const bool unique = !independent && n >= 4 && (n < 7 || scenario == FeedbackCase::BORROWED);
+    Check(!effect.graph.accepted && proof.confirmed == (unique && n >= 6),
+          "borrowed history or independent pair misclassified");
+    if (n < 2) continue;
+    Check(tracker.scene.last.temporal == (unique ? 1u : 2u) && tracker.scene.last.others == unsigned(unique)
+              && tracker.scene.last.pipeline == (unique ? 101u : 0u), "temporal evidence lifetime");
+  }
+}
+
 uint32_t callbacks = 0;
 bool observed = false;
 bool Observe(ID3D11DeviceContext*, const Pass& pass, const Resources& resources) noexcept {
@@ -351,6 +418,8 @@ void main(uint3 p : SV_DispatchThreadID) {
 int main() {
   try {
     for (bool compute : {true, false}) {
+      CheckFeedback(compute, false, FeedbackCase::BORROWED);
+      CheckFeedback(compute, false, FeedbackCase::INDEPENDENT);
       Replay(compute, false);
       Replay(compute, true);
       Replay(compute, false, Fault::AUXILIARY);
@@ -358,6 +427,10 @@ int main() {
       for (auto fault : {Fault::SWITCH_DISPLAY, Fault::LATE_OVERWRITE, Fault::LATE_DUPLICATE, Fault::LATE_UNKNOWN}) {
         Replay(compute, false, fault);
       }
+    }
+    CheckFeedback(true, true, FeedbackCase::BORROWED);
+    for (auto scenario : {FeedbackCase::OVERWRITTEN, FeedbackCase::FORMAT, FeedbackCase::REORDERED, FeedbackCase::RESIZED}) {
+      CheckFeedback(true, false, scenario);
     }
     for (auto fault : {Fault::AMBIGUOUS_MOTION, Fault::MISSING_OUTPUT, Fault::CLIPPED, Fault::OUTSIDE_VIEWPORT,
                        Fault::UNSIZED_GROUP, Fault::CHANGED_SHADER}) {
