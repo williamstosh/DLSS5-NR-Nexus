@@ -940,9 +940,16 @@ const auto RunProfileRuntimeCases = [&](const std::filesystem::path& outputdir) 
   {
     auto sparse = restart_state;
     const auto* key = runtime::kSetAdaptiveResourceStrategy.key;
+    sparse.slots[1] = {.populated = true, .template_version = 4, .snapshot = {{"NRMotionEstimator", 0u}}};
+    sparse.slots[2] = {.populated = true, .template_version = 4, .snapshot = {{"NRPresentGuides", 2u}}};
     sparse.slots[3] = {.populated = true, .snapshot = {{"NRIntensity", .75f}}};
     sparse.slots[4] = {.populated = true, .template_version = 4, .snapshot = {{"NRIntensity", .75f}}};
     load_result(sparse);
+    const auto& old_balanced = profile::state.slots[1];
+    Check(old_balanced.overrides.empty() && profile::HasOverrides(old_balanced)
+              && profile::ResolveSlot(1, old_balanced).at("NRMotionEstimator") == 0u
+              && !profile::HasOverrides(profile::state.slots[2]),
+          "Restore is available before applying an old motion override, but not for archived guides alone.");
     Check(profile::state.slots[3].snapshot == sparse.slots[3].snapshot && profile::state.slots[4].snapshot.at(key) == 0u
               && profile::Snapshot() == restart_running,
           "Reload keeps a sparse pipeline Slot sparse and restores the old resource policy only on the legacy Slot.");

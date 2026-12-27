@@ -1264,7 +1264,10 @@ inline bool HasOverrides(const data::Slot& slot) {
   for (auto it = slot.overrides.begin(); it != slot.overrides.end(); ++it) {
     if (!data::SlotMetadata(it.key())) return true;
   }
-  return false;
+  // Before a v4 official Slot is first applied, OfficialOverrides also
+  // inherits explicit motion settings from its snapshot.
+  return slot.template_version < data::kFirstPipelineTemplateVersion
+      && std::ranges::any_of(data::SHARED_MOTION_KEYS, [&](const char* key) { return slot.snapshot.contains(key); });
 }
 
 inline std::string Summary() {
