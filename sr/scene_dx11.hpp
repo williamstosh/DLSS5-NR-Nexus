@@ -553,7 +553,8 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
         .width = fields.width, .height = fields.height, .reset = reset, .eligible = continuous,
         .last_x = previous.jitter_x, .last_y = previous.jitter_y,
         .cpu_exposure = previous.pre_exposure_known ? previous.pre_exposure : 0.f,
-        .output_width = pass.frame.width, .output_height = pass.frame.height, .inferred_layout = fields.layout != 0});
+        .output_width = pass.frame.width, .output_height = pass.frame.height, .inferred_layout = fields.layout != 0,
+        .packed_globals = fields.packed_globals});
   } else {
     stream->gate.Skip();
   }

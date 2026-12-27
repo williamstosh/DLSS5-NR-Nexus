@@ -118,14 +118,19 @@ inline bool ReadView(const Pass& pass, const Resources& resources, Fields* field
   if (!fields) return false;
   *fields = {};
   const bool engine = !KnownShader(pass.shader.crc32);
+  // The pool may bind a much larger allocation. Only the shader's declared
+  // registers can describe the current pass. c26..28 may contain stale data.
+  const bool packed = engine && pass.shader.globals_registers == internal::PACKED_REGISTERS;
+  const auto globals_bytes = packed ? internal::PACKED_REGISTERS * 16 : sizeof(resources.globals);
   const auto view_bytes = engine ? sizeof(internal::ViewRegisters) : sizeof(resources.view);
-  if (!Matches(pass) || !resources.globals_valid || resources.constants_valid != resources.view_valid
+  if (!Matches(pass) || (!resources.globals_valid && !(packed && resources.globals_valid_bytes >= globals_bytes))
+      || resources.constants_valid != (resources.globals_valid && resources.view_valid)
       || !resources.view_bound || !resources.view_buffer || resources.view_offset > resources.view_bytes
       || resources.view_size < view_bytes
       || resources.view_size > resources.view_bytes - resources.view_offset) return false;
   if (engine && !internal::BoundConstants(pass.shader, resources)) return false;
-  internal::Globals globals;
-  std::memcpy(globals.data(), resources.globals.data(), sizeof(globals));
+  internal::Globals globals{};
+  std::memcpy(globals.data(), resources.globals.data(), globals_bytes);
   const float ow = static_cast<float>(pass.frame.width);
   const float oh = static_cast<float>(pass.frame.height);
   const auto extent = [](const auto& data, float x, float y) {
@@ -152,14 +157,15 @@ inline bool ReadView(const Pass& pass, const Resources& resources, Fields* field
   const auto& history = pass.inputs[pass.input_count - 1];
   const bool upscale = pass.shader.crc32 == TAAU_SHADER_CRC32
       || (engine && (width != pass.frame.width || height != pass.frame.height));
-  const bool packed = engine && extent(globals[28], ow, oh);
-  float jitter_x = globals[28][0], jitter_y = globals[28][1];
+  float jitter_x = 0, jitter_y = 0;
   if (packed) {
     // This native layout has no proven scale or varying exposure contract.
     if (upscale || width != pass.inputs[1].width || height != pass.inputs[1].height
         || width != history.width || height != history.height || globals[0][0] != 1
         || !internal::GaussianPhase(globals, &jitter_x, &jitter_y)) return false;
   } else {
+    jitter_x = globals[28][0];
+    jitter_y = globals[28][1];
     const float limit = engine ? .50001f : 1.f;
     if (globals[26][0] != 0 || globals[26][1] != 0 || globals[27][0] != w || globals[27][1] != h
         || !(std::abs(jitter_x) <= limit && std::abs(jitter_y) <= limit)) return false;
@@ -168,13 +174,15 @@ inline bool ReadView(const Pass& pass, const Resources& resources, Fields* field
     const float hw = static_cast<float>(history.width);
     const float hh = static_cast<float>(history.height);
     const auto& uv = globals[22];
-    const float ratio = globals[28][2];
     if ((upscale && (width >= pass.frame.width || height >= pass.frame.height))
         || !extent(globals[21], hw, hh)
         || !(std::abs(uv[0] - .5f / hw) < 1.e-6f && std::abs(uv[1] - .5f / hh) < 1.e-6f
              && std::abs(uv[2] - (ow - .5f) / hw) < 1.e-6f && std::abs(uv[3] - (oh - .5f) / hh) < 1.e-6f)) return false;
-    if (!packed && !(extent(globals[27], w, h) && std::abs(ratio - w / ow) < 1.e-5f
-                     && std::abs(ratio * oh - h) <= 1.f && std::abs(ratio * globals[28][3] - 1.f) < 1.e-5f)) return false;
+    if (!packed) {
+      const float ratio = globals[28][2];
+      if (!(extent(globals[27], w, h) && std::abs(ratio - w / ow) < 1.e-5f
+            && std::abs(ratio * oh - h) <= 1.f && std::abs(ratio * globals[28][3] - 1.f) < 1.e-5f)) return false;
+    }
   } else if (width != pass.frame.width || height != pass.frame.height) {
     return false;
   }
@@ -183,7 +191,7 @@ inline bool ReadView(const Pass& pass, const Resources& resources, Fields* field
                 .layout = engine ? pass.graph.layout : 0, .shader_generation = pass.shader.generation,
                 .packed_globals = packed, .jitter_x = jitter_x, .jitter_y = jitter_y,
                 .history_pre_exposure_scale = globals[0][0]};
-  if (!resources.constants_valid) {
+  if (!resources.view_valid) {
     // A b0 phase alone does not give the CPU a camera or exposure.
     *fields = std::move(result);
     return true;
@@ -294,8 +302,10 @@ struct Bindings {
     if (!view || view != resources.view_buffer) return WriteFailure::VIEW;
     D3D11_BUFFER_DESC desc{};
     globals->GetDesc(&desc);
+    const auto required = engine && pass.shader.globals_registers == PACKED_REGISTERS
+        ? PACKED_REGISTERS * 16 : sizeof(resources.globals);
     if (route.count > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT || route.first >= desc.ByteWidth / 16
-        || std::min(desc.ByteWidth - route.first * 16, route.count * 16) < sizeof(resources.globals)) {
+        || std::min(desc.ByteWidth - route.first * 16, route.count * 16) < required) {
       return WriteFailure::GLOBALS_RANGE;
     }
     if (engine && (desc.ByteWidth != resources.globals_bytes || !(desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER)
@@ -381,7 +391,8 @@ class Decoder {
     // output. Keep the cached shader alive until a new device needs it.
     const auto compile = [&](const char* option, ComPtr<ID3D11ComputeShader>& shader, bool receipt = false) {
       if (shader) return true;
-      const D3D_SHADER_MACRO macros[]{{option, "1"}, {(gpu_view ? "GPU_VIEW_ONLY" : nullptr), "1"},
+      const D3D_SHADER_MACRO macros[]{{option, "1"}, {"PACKED_GLOBALS", result.packed_globals ? "1" : "0"},
+                                     {(gpu_view ? "GPU_VIEW_ONLY" : nullptr), "1"},
                                      {(receipt ? "MOTION_RECEIPT" : nullptr), "1"},
                                      {(result.layout ? "INFERRED_LAYOUT" : nullptr), "1"}, {nullptr, nullptr}};
       std::array<char, sizeof(internal::GPU_VIEW) + sizeof(internal::PROGRAM) - 2> source;
@@ -394,12 +405,13 @@ class Decoder {
                                                    shader.GetAddressOf()));
     };
     const auto* option = copy_color ? "COPY_COLOR" : "GUIDES";
-    auto& checked = checked_[result.layout != 0][copy_color];
+    auto& checked = checked_[result.packed_globals ? 2 : result.layout != 0][copy_color];
     const bool verify = gpu_view && previous && previous->jitter_known && previous->packed_globals == result.packed_globals
         && previous->frame.epoch == result.frame.epoch && previous->frame.sequence + 1 == result.frame.sequence
         && previous->output_id == result.history_id && previous->width == result.width && previous->height == result.height
         && phase_.Prepare(device.Get(), context, pass.frame) && compile(option, checked, true);
-    auto& compute = verify ? checked : (copy_color ? (gpu_view ? gpu_color_ : with_color_) : (gpu_view ? gpu_guides_ : guides_));
+    auto& regular = gpu_view ? gpu_[result.packed_globals][copy_color] : (copy_color ? with_color_ : guides_);
+    auto& compute = verify ? checked : regular;
     auto& complete = (gpu_view ? gpu_complete_ : complete_);
     if (!compile(option, compute)
         || (copy_color && !compile("COMPLETE_TAA", complete))) return false;
@@ -554,8 +566,9 @@ class Decoder {
   ComPtr<ID3D11Device> device_;
   dx11::internal::MotionReadback phase_;
   float expected_x_ = 0, expected_y_ = 0;
-  std::array<std::array<ComPtr<ID3D11ComputeShader>, 2>, 2> checked_;
-  ComPtr<ID3D11ComputeShader> guides_, gpu_guides_, with_color_, gpu_color_, complete_, gpu_complete_;
+  std::array<std::array<ComPtr<ID3D11ComputeShader>, 2>, 3> checked_;
+  std::array<std::array<ComPtr<ID3D11ComputeShader>, 2>, 2> gpu_;
+  ComPtr<ID3D11ComputeShader> guides_, with_color_, complete_, gpu_complete_;
   std::array<internal::Target, 4> targets_;
   uint32_t width_ = 0, height_ = 0;
 };

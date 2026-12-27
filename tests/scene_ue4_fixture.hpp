@@ -31,8 +31,12 @@ struct Fixture {
 
   void UseGpuView() {
     resources.constants_valid = resources.view_valid = false;
-    resources.globals_valid = resources.view_bound = true;
-    resources.globals_bytes = resources.globals_size = sizeof(resources.globals);
+    D3D11_BUFFER_DESC desc{};
+    globals->GetDesc(&desc);
+    resources.view_bound = true;
+    resources.globals_valid = desc.ByteWidth >= sizeof(resources.globals);
+    resources.globals_bytes = resources.globals_size = desc.ByteWidth;
+    resources.globals_valid_bytes = std::min<UINT>(desc.ByteWidth, sizeof(resources.globals));
     resources.globals_offset = 0;
     resources.globals_buffer = globals;
     resources.view_bytes = resources.view_size = sizeof(resources.view);
@@ -42,7 +46,8 @@ struct Fixture {
 
   void UseCpuView() {
     UseGpuView();
-    resources.constants_valid = resources.view_valid = true;
+    resources.view_valid = true;
+    resources.constants_valid = resources.globals_valid;
   }
 
   void Bind() {
@@ -75,9 +80,8 @@ struct Fixture {
       const float normalized = cross[i] / sum;
       std::memcpy(globals + (10 + i) * 16, &normalized, sizeof(normalized));
     }
-    const float unrelated = .125f;
-    for (auto i : {26, 27}) std::memcpy(globals + i * 16, &unrelated, sizeof(unrelated));
-    std::memcpy(globals + 28 * 16, globals + 23 * 16, 16);
+    // The allocation may contain poison beyond the shader declaration.
+    std::memset(globals + 26 * 16, 0xff, 3 * 16);
     std::memcpy(resources.view.data() + 132 * 16, globals + 19 * 16, 16);
     Bind();
   }
@@ -135,7 +139,7 @@ struct Fixture {
   // Exercise the real declaration parser with original synthetic bytecode.
   // The graph evidence is supplied separately by the discovery tests.
   bool SetupEngine(ID3D11DeviceContext* immediate, bool stencil, bool upscale, UINT view_registers = 145,
-                   bool rgba16_color = false) {
+                   bool packed = false) {
     constexpr UINT W = 32, H = 24;
     if (!(upscale ? SetupTaau(immediate, W, H, W * 2, H * 2) : Setup(immediate, W, H))) return false;
     ComPtr<ID3D11Device> device;
@@ -147,7 +151,7 @@ struct Fixture {
       resources.inputs[4] = std::move(resources.inputs[5]);
       srvs[4] = std::move(srvs[5]);
     }
-    if (!stencil || rgba16_color) {
+    if (!stencil || packed) {
       const auto replace = [&](UINT slot, DXGI_FORMAT format, const void* data, UINT pitch) {
         D3D11_TEXTURE2D_DESC desc{};
         resources.inputs[slot]->GetDesc(&desc);
@@ -175,7 +179,7 @@ struct Fixture {
 #else
       Texture2D<float4> history : register(t4);
 #endif
-      cbuffer TemporalParams : register(b0) { float4 a : packoffset(c28); }
+      cbuffer TemporalParams : register(b0) { float4 a : packoffset(LAST_GLOBAL_REGISTER); }
       cbuffer ViewParams : register(b1) { float4 b : packoffset(LAST_VIEW_REGISTER); }
       RWTexture2D<float4> output : register(u0);
       [numthreads(8,8,1)]
@@ -189,7 +193,8 @@ struct Fixture {
       }
     )hlsl";
     const auto last = "c" + std::to_string(view_registers - 1);
-    const D3D_SHADER_MACRO definitions[]{{"STENCIL", stencil ? "1" : "0"}, {"LAST_VIEW_REGISTER", last.c_str()}, {nullptr, nullptr}};
+    const D3D_SHADER_MACRO definitions[]{{"STENCIL", stencil ? "1" : "0"}, {"LAST_VIEW_REGISTER", last.c_str()},
+                                         {"LAST_GLOBAL_REGISTER", packed ? "c25" : "c28"}, {nullptr, nullptr}};
     ComPtr<ID3DBlob> code, errors;
     if (FAILED(D3DCompile(source, sizeof(source) - 1, nullptr, definitions, nullptr, "main", "cs_5_0",
                           0, 0, &code, &errors))) {

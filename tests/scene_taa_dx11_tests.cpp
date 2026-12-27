@@ -813,9 +813,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
     };
     step(false);
     observe(false);
+    Check(!read(), "a 26-register shader cannot use stale explicit phase bytes past its declaration");
     step(true);
     observe(false);
-    Check(read() && !continuous && calls == start, "same shader with a changed b0 layout must reseed");
+    Check(read() && !continuous && calls == start, "the first verified packed frame must seed history");
     step(true);
     observe(true);
     const auto native = read();

@@ -61,7 +61,7 @@ class Gate {
     float last_x, last_y, cpu_exposure;
     uint32_t gpu_exposure;
     uint32_t output_width, output_height;
-    uint32_t inferred_layout = 0, padding = 0;
+    uint32_t inferred_layout = 0, packed_globals = 0;
   };
   static_assert(sizeof(Control) == 48);
 
@@ -71,7 +71,8 @@ class Gate {
     const bool prior = std::exchange(prepared_, false);
     if (!context || !control.width || !control.height || control.width > control.output_width
         || control.height > control.output_height || control.output_width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
-        || control.output_height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || !Initialize(context)) return nullptr;
+        || control.output_height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || control.packed_globals > 1
+        || !Initialize(context, control.packed_globals)) return nullptr;
     control.gpu_exposure = prior && control.cpu_exposure == 0.f;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext1> ranged;
     if (FAILED(context->QueryInterface(IID_PPV_ARGS(&ranged)))) return nullptr;
@@ -86,7 +87,7 @@ class Gate {
     context->UpdateSubresource(control_.Get(), 0, nullptr, &control, 0, 0);
     context->CSSetConstantBuffers(2, 1, control_.GetAddressOf());
     context->CSSetUnorderedAccessViews(0, 1, view_.GetAddressOf(), nullptr);
-    context->CSSetShader(shader_.Get(), nullptr, 0);
+    context->CSSetShader(shaders_[control.packed_globals].Get(), nullptr, 0);
     context->Dispatch(1, 1, 1);
     context->CSSetShader(shader.Get(), nullptr, 0);
     context->CSSetUnorderedAccessViews(0, 1, output.GetAddressOf(), nullptr);
@@ -100,14 +101,25 @@ class Gate {
   }
 
  private:
-  bool Initialize(ID3D11DeviceContext* context) noexcept {
-    if (shader_) return true;
+  bool Initialize(ID3D11DeviceContext* context, uint32_t packed) noexcept {
+    if (shaders_[packed]) return true;
     using scene_feed::dx11::ue4::internal::GPU_VIEW;
     std::array<char, sizeof(GPU_VIEW) + sizeof(GATE) - 1> program;
     std::memcpy(program.data(), GPU_VIEW, sizeof(GPU_VIEW) - 1);
     std::memcpy(program.data() + sizeof(GPU_VIEW) - 1, GATE, sizeof(GATE));
     Microsoft::WRL::ComPtr<ID3D11Device> device;
     context->GetDevice(&device);
+    // Specialize both the gate and decoder. Declaring c28 on the short
+    // permutation would exceed a correctly bound 26-register b0.
+    const D3D_SHADER_MACRO macros[]{{"PACKED_GLOBALS", packed ? "1" : "0"}, {nullptr, nullptr}};
+    Microsoft::WRL::ComPtr<ID3DBlob> code;
+    if (FAILED(D3DCompile(program.data(), program.size() - 1, "scene_gate_dx11", macros, nullptr,
+                          "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, nullptr))) return false;
+    if (!control_ && !CreateBuffers(device.Get())) return false;
+    return SUCCEEDED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shaders_[packed]));
+  }
+
+  bool CreateBuffers(ID3D11Device* device) noexcept {
     D3D11_BUFFER_DESC desc{.ByteWidth = 32, .BindFlags = D3D11_BIND_UNORDERED_ACCESS,
                            .MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS};
     const uint32_t zero[8]{};
@@ -117,16 +129,12 @@ class Gate {
     if (FAILED(device->CreateBuffer(&desc, &data, arguments_.ReleaseAndGetAddressOf()))
         || FAILED(device->CreateUnorderedAccessView(arguments_.Get(), &view, view_.ReleaseAndGetAddressOf()))) return false;
     desc = {.ByteWidth = sizeof(Control), .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
-    Microsoft::WRL::ComPtr<ID3DBlob> code;
-    return SUCCEEDED(device->CreateBuffer(&desc, nullptr, control_.ReleaseAndGetAddressOf()))
-        && SUCCEEDED(D3DCompile(program.data(), program.size() - 1, "scene_gate_dx11", nullptr, nullptr,
-                                "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, nullptr))
-        && SUCCEEDED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader_));
+    return SUCCEEDED(device->CreateBuffer(&desc, nullptr, control_.ReleaseAndGetAddressOf()));
   }
 
   Microsoft::WRL::ComPtr<ID3D11Buffer> arguments_, control_;
   Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> view_;
-  Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader_;
+  std::array<Microsoft::WRL::ComPtr<ID3D11ComputeShader>, 2> shaders_;
   bool prepared_ = false;
 };
 

@@ -45,6 +45,7 @@ inline bool IsTaa(const Pass& pass) noexcept {
 
 // The last register consumed by the decoder is c135 (pre-exposure).
 inline constexpr uint32_t VIEW_REGISTERS = 136;
+inline constexpr uint32_t PACKED_REGISTERS = 26;
 using ViewRegisters = std::array<std::array<float, 4>, VIEW_REGISTERS>;
 using Globals = std::array<std::array<float, 4>, 29>;
 
@@ -95,7 +96,8 @@ inline bool EngineEvidence(const Pass& pass) noexcept {
   const auto& shader = pass.shader;
   return graph.accepted && graph.temporal && graph.layout && shader.generation
       && shader.taa_srvs == pass.input_count && IsTaa(pass)
-      && shader.globals_registers >= 29 && shader.globals_registers <= D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT
+      && (shader.globals_registers == PACKED_REGISTERS || shader.globals_registers >= 29)
+      && shader.globals_registers <= D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT
       && shader.view_registers >= VIEW_REGISTERS && shader.view_registers <= D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT
       && graph.color == 1 && graph.depth == 2 && graph.motion == 3
       && graph.history == pass.input_count - 1 && graph.output == 0

@@ -493,6 +493,14 @@ void CheckPacked(ID3D11DeviceContext* context, bool stencil) {
   auto& resources = fixture.resources;
   ue4::Fields previous, fields;
   ue4::Decoder decoder;
+  Check(pass.shader.globals_registers == 26, "reflected native globals");
+  if (!stencil) {
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    D3D11_BUFFER_DESC desc{.ByteWidth = 26 * 16, .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
+    Check(SUCCEEDED(device->CreateBuffer(&desc, nullptr, fixture.globals.ReleaseAndGetAddressOf())), "exact short globals");
+    fixture.UseCpuView();
+  }
   fixture.PackGaussian();
   Check(!ue4::KnownShader(pass.shader.crc32) && decoder.Decode(context, pass, resources, &previous)
         && previous.camera_known && previous.packed_globals && previous.jitter_x == .25f && previous.jitter_y == -.5f
@@ -509,7 +517,15 @@ void CheckPacked(ID3D11DeviceContext* context, bool stencil) {
   reject(resources.globals, 12 * 16, std::numeric_limits<float>::quiet_NaN());
   reject(resources.globals, 13 * 16, 0);
   reject(resources.globals, 22 * 16, 0);
-  reject(resources.globals, 28 * 16 + 8, 0);
+  auto short_read = resources;
+  short_read.constants_valid = short_read.globals_valid = false;
+  short_read.globals_valid_bytes = 26 * 16 - 1;
+  Check(!ue4::ReadView(pass, short_read, &fields), "partial packed register");
+  auto other = pass;
+  for (UINT count : {25u, 27u, 28u, 29u}) {
+    other.shader.globals_registers = count;
+    Check(!ue4::ReadView(other, resources, &fields), "unproven global layout accepted five weights");
+  }
   reject(resources.view, 132 * 16, 31);
   reject(resources.view, 126 * 16, 0);
   fixture.PackGaussian(1.8f);
@@ -541,7 +557,7 @@ void CheckPacked(ID3D11DeviceContext* context, bool stencil) {
   Check(!ue4::ReadView(pass, resources, &fields), "unproven packed exposure accepted by the CPU");
   CheckBindings(fixture);
   fixture = {};
-  Check(fixture.SetupEngine(context, stencil, true), "scaled packed setup");
+  Check(fixture.SetupEngine(context, stencil, true, 145, true), "scaled packed setup");
   fixture.PackGaussian();
   Check(!ue4::ReadView(pass, resources, &fields), "native kernel incorrectly extended to upsampling");
   context->ClearState();

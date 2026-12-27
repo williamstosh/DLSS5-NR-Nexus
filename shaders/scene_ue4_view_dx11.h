@@ -9,8 +9,11 @@ inline constexpr char GPU_VIEW[] = R"hlsl(
 cbuffer Temporal : register(b0) {
   float historyScale : packoffset(c0.x);
   uint cameraCut : packoffset(c0.z);
+#if PACKED_GLOBALS
   float4 filterWeights[5] : packoffset(c10);
-  float4 phaseOrSize : packoffset(c28);
+#else
+  float2 pixelJitter : packoffset(c28);
+#endif
 };
 cbuffer View : register(b1) {
   float4 raster[4] : packoffset(c28);
@@ -32,21 +35,22 @@ bool ValidEngineView() {
 }
 
 bool ValidPhase(uint2 extent, float2 pixels) {
-  [branch] if (all(phaseOrSize.xy == extent)) {
-    // Verify the five b0 samples against the actual b1 phase on this
-    // dispatch. This runs once per tile or once for the submission gate.
-    float4 offsets = float4(-pixels.y, -pixels.x, pixels.x, pixels.y);
-    float4 ratios = exp(2.29 * (2 * offsets - 1));
-    float centre = rcp(1 + dot(ratios, float4(1, 1, 1, 1)));
-    float4 weights = float4(filterWeights[0].x, filterWeights[1].x, filterWeights[3].x, filterWeights[4].x);
-    float4 expected = ratios * centre;
-    return all(abs(pixels) <= .50001) && all(abs(phaseOrSize.zw * extent - 1) < 1e-5)
-        && all(bufferSize.xy == extent) && all(abs(bufferSize.zw * extent - 1) < 1e-5)
-        && historyScale == 1 && all(exposure.yz == 1)
-        && abs(filterWeights[2].x - centre) <= 1e-5 * centre
-        && all(abs(weights - expected) <= 1e-5 * expected);
-  }
-  return all(abs(pixels - phaseOrSize.xy) < 1e-5);
+#if PACKED_GLOBALS
+  // Verify the five b0 samples against the actual b1 phase on this
+  // dispatch. This runs once per tile or once for the submission gate.
+  float4 offsets = float4(-pixels.y, -pixels.x, pixels.x, pixels.y);
+  float4 ratios = exp(2.29 * (2 * offsets - 1));
+  float centre = rcp(1 + dot(ratios, float4(1, 1, 1, 1)));
+  float4 weights = float4(filterWeights[0].x, filterWeights[1].x, filterWeights[3].x, filterWeights[4].x);
+  float4 expected = ratios * centre;
+  return all(abs(pixels) <= .50001)
+      && all(bufferSize.xy == extent) && all(abs(bufferSize.zw * extent - 1) < 1e-5)
+      && historyScale == 1 && all(exposure.yz == 1)
+      && abs(filterWeights[2].x - centre) <= 1e-5 * centre
+      && all(abs(weights - expected) <= 1e-5 * expected);
+#else
+  return all(abs(pixels - pixelJitter) < 1e-5);
+#endif
 }
 
 bool ValidCamera(uint2 extent) {
