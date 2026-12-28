@@ -433,6 +433,48 @@ void CheckRoute() {
   std::printf("NR_RELEASE_PARITY cross-api-bridge route admitted=%u bits=32,64 version=matched malformed=refused\n", admitted);
 }
 
+void CheckSceneRestart() {
+  bridge::Session session;
+  bridge::SceneRequestWindow requests;
+  session.discover_requested = 1;
+  const uint64_t turn = 0x100000001;
+  auto& box = session.slots.front();
+  Check(box.Claim(Owner::FREE, Owner::SOURCE), "reserve scene slot");
+  box.frame = {.sequence = turn - 1, .ready_value = 7, .source_qpc = 100, .input_qpc = 99, .submitted_qpc = 101,
+               .input_ping = 42, .motion_family = 1, .hdr = {.kind = bridge::HdrMetadataKind::CLEAR},
+               .depth = {.texture = 10}, .scene = {.motion = 11, .jitter_known = 1, .camera_known = 1},
+               .candidate = {.texture = 12}};
+  box.frame.depth.camera.world_to_clip[15] = 1;
+  auto pending = box.frame;
+  pending.sequence = turn;
+  box.Publish(Owner::POSTED);
+  InterlockedExchange64(&session.source_sequence, static_cast<LONG64>(turn));
+  Check(requests.Withdraw(session) && !session.RequestedScene(), "withdraw a live request");
+  InterlockedExchange64(&session.source_sequence, static_cast<LONG64>(turn + 1));
+  Check(!requests.Withdraw(session), "an idle poll cannot retire another frame");
+  session.discover_requested = 1;
+  Check(box.Claim(Owner::POSTED, Owner::RECEIVER), "late fence still supplies its color");
+  auto selected = box.frame;
+  requests.Filter(selected);
+  requests.Filter(pending);
+  Check(!selected.depth.texture && !selected.depth.camera && !selected.scene.motion && !selected.scene.jitter_known
+            && !selected.scene.camera_known && !selected.candidate.texture && !selected.motion_family
+            && !pending.depth.texture && !pending.scene.motion && !pending.candidate.texture,
+        "posted and in-flight guides cannot enter a new request");
+  Check(selected.sequence == turn - 1 && selected.ready_value == 7 && selected.source_qpc == 100
+            && selected.input_qpc == 99 && selected.input_ping == 42 && selected.submitted_qpc == 101
+            && selected.hdr.kind == bridge::HdrMetadataKind::CLEAR && box.frame.depth.texture == 10,
+        "filter preserves the color envelope and original mailbox");
+  auto fresh = box.frame;
+  fresh.sequence = turn + 1;
+  requests.Filter(fresh);
+  Check(fresh.depth.texture && fresh.scene.motion && fresh.candidate.texture, "accept the first fresh source sequence");
+  fresh.sequence = 1;
+  bridge::SceneRequestWindow{}.Filter(fresh);
+  Check(fresh.depth.texture && fresh.depth.camera, "a new session can restart at the first sequence");
+  box.Publish(Owner::FREE);
+}
+
 void CheckMailbox() {
   bridge::Session session;
   session.route.depth_enabled = 1;
@@ -554,6 +596,7 @@ int main() {
   CheckCarrierEnvironment();
   CheckRoute();
   CheckMailbox();
+  CheckSceneRestart();
   CheckDisconnected();
   CheckIdentity();
   nr::test::cross_api::Receipt("cross-api-bridge");

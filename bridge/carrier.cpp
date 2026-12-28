@@ -339,6 +339,7 @@ int Run(Session* session) {
   const auto addon = GetModuleHandleW(L"renodx-dlss5.addon64");
   const auto host = GetModuleHandleW(L"dxgi.dll");
   if (!addon || !host || !GetProcAddress(host, "ReShadeRegisterAddon")) return fail(Status::HOST_MISSING, E_NOINTERFACE);
+  SceneRequestWindow scene_requests;
   DepthImportPlan depth_plan;
   std::array<DepthImportPlan, MOTION_FORMATS.size()> motion_plans;
   constexpr auto DECODED_PLANE = MotionFormatIndex(DXGI_FORMAT_R16G16_FLOAT);
@@ -734,6 +735,9 @@ int Run(Session* session) {
     }
     copy.list->ResourceBarrier(2, barriers);
 
+    // Keep the submitted color, input timing and HDR metadata, including
+    // during reactivation. Only filter our local copy of the optional fields.
+    scene_requests.Filter(frame);
     // Compare the actual source color, before any output processing. The
     // audit, color copy and decoded plane share this slot's GPU timeline.
     ID3D12Resource* decoded = nullptr;
@@ -839,7 +843,7 @@ int Run(Session* session) {
       // The source reads the common request before its field requests. Stop
       // publishing first on exit, and expose a new request only when complete.
       const bool discover = motion || demand != DepthDemand::NONE;
-      if (!discover) InterlockedExchange(&session->discover_requested, FALSE);
+      if (!discover && scene_requests.Withdraw(*session)) audit.Discontinuity();
       InterlockedExchange(&session->motion_requested, motion);
       InterlockedExchange(&session->camera_requested, scene.camera_requested && demand != DepthDemand::NONE);
       InterlockedExchange(&session->depth_requested, static_cast<LONG>(demand));

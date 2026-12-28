@@ -259,6 +259,28 @@ static_assert(offsetof(Session, fullscreen) == 256);
 static_assert(offsetof(Session, source_sequence) == 296 && offsetof(Session, depth_requested) == 304);
 static_assert(offsetof(Session, slots) == 384 && offsetof(Session, source_tuning) == 1728 && sizeof(Session) == 1920);
 
+// Carrier-local, one per Session. A posted image may still be waiting on
+// its fence when the next request starts. A relay may even post it later.
+struct SceneRequestWindow {
+  uint64_t retired_through = 0;
+
+  bool Withdraw(Session& session) noexcept {
+    if (!InterlockedExchange(&session.discover_requested, FALSE)) return false;
+    // BeginFrame announces the sequence before sampling field requests.
+    // Include a producer already recording, but never advance while idle.
+    retired_through = static_cast<uint64_t>(InterlockedCompareExchange64(&session.source_sequence, 0, 0));
+    return true;
+  }
+
+  void Filter(Frame& frame) const noexcept {
+    if (frame.sequence > retired_through) return;
+    frame.depth = {};
+    frame.scene = {};
+    frame.candidate = {};
+    frame.motion_family = 0;
+  }
+};
+
 inline int64_t Counter() {
   LARGE_INTEGER now{};
   QueryPerformanceCounter(&now);

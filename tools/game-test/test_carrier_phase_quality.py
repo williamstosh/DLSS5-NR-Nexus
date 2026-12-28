@@ -47,18 +47,31 @@ class PhaseQualityTests(unittest.TestCase):
 
     def test_consumer_scope(self):
         row = dict(submitted_qpc=40, presented_qpc=55)
-        fields = dict(Motion="nvof", Depth="discovered", Output="0x31", OutputDevice="7", OutputView="0",
+        fields = dict(Motion="nvof", Depth="plane", Output="0x31", OutputDevice="7", OutputView="0",
                       OutputGeneration="5", Epoch="6", Sequence="42")
         events = [dict(name="SceneConsumer", qpc=48, properties=dict(fields, Consumer=name)) for name in ("fg", "nr", "sr")]
         late = dict(events[1], qpc=56)
-        self.assertEqual(quality.consumers([events[0], late], row, "nvof", True)[1], 42)
-        self.assertEqual(quality.consumers(events, row, "nvof", False)[1], 42)
+        self.assertEqual(quality.consumers([events[0], late], row, "nvof", True, "plane")[1], 42)
+        self.assertEqual(quality.consumers(events, row, "nvof", False, "plane")[1], 42)
         with self.assertRaises(ValueError):
-            quality.consumers(events, row, "nvof", True)
-        for field in (dict(Sequence="43"), dict(OutputGeneration="8"), dict(Motion="amd"), dict(Depth="plane")):
+            quality.consumers(events, row, "nvof", True, "plane")
+        for field in (dict(Sequence="43"), dict(OutputGeneration="8"), dict(Motion="amd"), dict(Depth="discovered")):
             other = dict(events[0], properties=dict(events[0]["properties"], **field))
             with self.assertRaises(ValueError):
-                quality.consumers([other, *events[1:]], row, "nvof", False)
+                quality.consumers([other, *events[1:]], row, "nvof", False, "plane")
+
+        archive = [dict(e, properties=dict(e["properties"], Depth="discovered")) for e in events]
+        self.assertEqual(quality.consumers(archive, row, "nvof", False, "discovered")[1], 42)
+        with self.assertRaises(ValueError):
+            quality.consumers(archive, row, "nvof", False, "plane")
+
+    def test_source_depth_contract(self):
+        for mode in (0, 1, 2):
+            self.assertEqual(quality.expected_depth(0, mode, False), "plane")
+            self.assertEqual(quality.expected_depth(1, mode, False), "discovered")
+        self.assertEqual(quality.expected_depth(0, 2, True), "discovered")
+        with self.assertRaises(ValueError):
+            quality.expected_depth(0, 0, True)
 
     def test_identical_fg_only_endpoints_and_reference(self):
         a, b, c, d = [sample(i) for i in (0, 0, 1, 1)]
@@ -73,6 +86,8 @@ class PhaseQualityTests(unittest.TestCase):
 
     def test_depth_requests_are_per_path_and_stable_across_phases(self):
         a, b, c, d = [sample(i) for i in (0, 0, 1, 1)]
+        self.assertFalse(quality.analyze(a, b, c, d)["different_source_depth_settings"])
+        a.summary["requested_source_depth_dx11"] = 0
         self.assertFalse(quality.analyze(a, b, c, d)["different_source_depth_settings"])
         for arm, mode in zip((a, b, c, d), (0, 2, 0, 2)):
             arm.summary["requested_source_depth_dx11"] = mode

@@ -55,7 +55,13 @@ def link(group, displays, rows, source):
     return row, src
 
 
-def consumers(events, row, motion, fg_only):
+def expected_depth(feed, source_mode, legacy):
+    if legacy and not feed:
+        require(source_mode in (1, 2), "legacy capture requires an explicit DX11 source depth request")
+    return "discovered" if feed or legacy else "plane"
+
+
+def consumers(events, row, motion, fg_only, depth):
     # Application sequence and epoch are independent of both SDK and Bridge.
     fields = [e["properties"] for e in events if e["name"] == "SceneConsumer"
               and row["submitted_qpc"] <= e["qpc"] <= row["presented_qpc"]
@@ -70,7 +76,7 @@ def consumers(events, row, motion, fg_only):
     sequences = set()
     for g in groups:
         source = one(g["sources"], "consumer guide source")
-        require((source["motion"], source["depth"]) == (motion, "discovered"), "unexpected M/D for " + g["consumer"])
+        require((source["motion"], source["depth"]) == (motion, depth), "unexpected M/D for " + g["consumer"])
         start, end = one(source["sequence_ranges"], "application sequence range")
         require(start == end, "multiple application sequences")
         sequences.add(start)
@@ -144,7 +150,7 @@ class Timing:
                      meta["script_sha256"], meta["capture"]["format"])
         return signature, stages == (0, 0)
 
-    def sample(self, feed, phase):
+    def sample(self, feed, phase, legacy=False):
         path = self.path
         meta, proof = read(path / "carrier_phases.json"), read(path / "phase_events.json")
         request = read(self.run / "request.json")
@@ -162,6 +168,7 @@ class Timing:
         report, frames = phase_report._inspect(meta, raw, host, screens)
         require(report["format"] in (28, 87) and report["roi"] == [384, 222, 192, 96], "expected SDR8 edge ROI")
         motion = "reconstructed" if feed else "nvof"
+        depth = expected_depth(feed, request.get("source_depth_dx11", 0), legacy)
         accepted, rejected, identities = {}, [], set()
         for group in report["groups"]:
             key = group["epoch"], group["sequence"]
@@ -172,7 +179,7 @@ class Timing:
                 row, src = link(screen, self.displays, self.rows, self.source)
                 require(row["submitted_qpc"] <= host[key][0]["host_qpc"] <= row["presented_qpc"],
                         "host event outside Present")
-                identity, app, events = consumers(proof["events"], row, motion, fg_only)
+                identity, app, events = consumers(proof["events"], row, motion, fg_only, depth)
                 stamp = src["stamp"]
                 require(stamp == src["frame"] * 2 + phase, "inconsistent stamp")
             except ValueError as err:
@@ -189,7 +196,8 @@ class Timing:
                  path / "capture.json", path / "reflex.json", path / "phase_events.json", path / "carrier_phases.json",
                  path / "presentmon.npm1", raw]
         source_args = request["arguments"]
-        summary = dict(run=self.run.name, motion=motion, depth="discovered", offset=phase,
+        summary = dict(run=self.run.name, motion=motion if accepted else None, depth=depth if accepted else None,
+                       offset=phase, legacy_source_depth=legacy,
                        requested_source_depth_dx11=request.get("source_depth_dx11", 0),
                        fixture_seconds=source_args[source_args.index("--seconds") + 1],
                        accepted=list(accepted.values()), rejected=rejected, etl_sha256=proof["etl_sha256"],
@@ -252,6 +260,8 @@ def analyze(a, b, c, d=None):
     require(all(a.signature == arm.signature and a.fg_only == arm.fg_only for arm in arms),
             "different inputs, runtime, adapter, geometry, timing or settings")
     depth_modes = [arm.summary["requested_source_depth_dx11"] for arm in arms]
+    if not a.summary.get("legacy_source_depth"):
+        depth_modes = [mode or 1 for mode in depth_modes]
     require(depth_modes[0] == depth_modes[2] and (not d or depth_modes[1] == depth_modes[3]),
             "different source depth settings across phases of the same path")
     pairs = [arm.pairs() for arm in arms]
@@ -304,6 +314,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", type=Path, nargs="+", help="even reconstructed, even NVOF, odd reconstructed [, odd NVOF]")
     parser.add_argument("--output", type=Path, help="New JSON report")
+    parser.add_argument("--legacy-source-depth", action="store_true",
+                        help="Archived runs with independent DX11 depth and Scene Feed off in B/D")
     parser.add_argument("--links-only", action="store_true", help="Check source/Carrier/display links without pixel data")
     args = parser.parse_args()
     if args.links_only:
@@ -322,7 +334,7 @@ def main():
         parser.error("Expected A B C [D] --output file.json")
     arms = []
     for run, feed, phase in zip(args.runs, (1, 0, 1, 0), (0, 0, 1, 1)):
-        arm = Timing(run).sample(feed, phase)
+        arm = Timing(run).sample(feed, phase, args.legacy_source_depth)
         arms.append(arm)
         print(run.name, sorted(arm.accepted), "rejected", arm.summary["rejected"])
     result = analyze(*arms)
