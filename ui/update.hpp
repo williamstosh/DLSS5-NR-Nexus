@@ -20,6 +20,7 @@
 #include "i18n.hpp"
 #include "strings.hpp"
 #include "widgets.hpp"
+#include "text_input.hpp"
 
 namespace renodx::addons::dlss5::ui {
 
@@ -106,11 +107,33 @@ inline void DrawUpdatePanel(const update::Snapshot& snapshot) {
     }
     ImGui::EndDisabled();
   };
+  static char controller_path[unicode_input::internal::MAX_BYTES + 1] = {};
+  static bool controller_path_open = false;
+  static bool controller_path_error = false;
   ImGui::BeginDisabled(snapshot.busy);
   if (ActionButton(Tr(text::kUpdateChooseDirectory), "update_choose_directory")) {
-    update::ChooseDirectory();
+    if (controller::gamepad_mode) {
+      const auto bytes = directory.u8string();
+      controller_path_error = bytes.size() >= sizeof(controller_path);
+      if (!controller_path_error) {
+        std::memcpy(controller_path, bytes.c_str(), bytes.size() + 1);
+        controller_path_open = true;
+        text_input::RequestControllerField(Tr(text::kUpdateChooseDirectory));
+      }
+    } else {
+      update::ChooseDirectory();
+    }
   }
   ImGui::EndDisabled();
+  if (controller_path_open) {
+    if (text_input::DrawLabeled(Tr(text::kUpdateChooseDirectory), controller_path, sizeof(controller_path))) {
+      controller_path_error = !update::SetDownloadDirectory(std::filesystem::u8path(controller_path));
+    }
+    if (text_input::controller_text.field == 0 && text_input::controller_text.requested == 0) {
+      controller_path_open = false;
+    }
+  }
+  if (controller_path_error) ImGui::TextWrapped("%s", Tr(text::kUpdateErrorDirectory));
   const char* open_directory_label = Tr(text::kUpdateOpenDirectory);
   SameLineIfFits(ImGui::CalcTextSize(open_directory_label).x + ImGui::GetStyle().FramePadding.x * 2.f);
   draw_open_directory(false);

@@ -1899,7 +1899,70 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       };
       navigate(Page::OVERVIEW);
       check(profile::Snapshot() == baseline, "navigation and scrolling do not rewrite player settings");
-      interaction = "native ImGui gamepad events through the production controller adapter (synthetic physical samples)";
+      // Position focus on the real visible control for this targeted fixture;
+      // activation, text entry, apply and cancellation all use physical sample A/B.
+      const auto focus_item = [&](const Item& item) {
+        pad::focus.requested.reset();
+        ImGui::FocusWindow(item.window);
+        ImGui::SetFocusID(item.id, item.window);
+        frame(); frame();
+        check(nav_context->NavId == item.id, "controller fixture focuses the selected real widget");
+      };
+      focus_item(find("open_presets"));
+      press(XINPUT_GAMEPAD_A);
+      check(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel),
+            "A opens the actual preset library");
+      manager::Navigate(1);
+      frame(); frame();
+      const auto field_label = std::string("##") + ui::Tr("Preset name");
+      const auto field = find(field_label.c_str());
+      const auto assisted_id = ImHashStr("###assisted_input", 0, field.id);
+      auto original_name = std::string(manager::name);
+      focus_item(items.at(assisted_id));
+      press(XINPUT_GAMEPAD_A);
+      check(ui::text_input::controller_text.field == field.id && !renodx::addons::dlss5::unicode_input::Busy(),
+            "A opens the same-host gamepad editor instead of spawning a native keyboard dialog");
+      // Default focus is a real key. D-pad selects and A edits the draft.
+      press(XINPUT_GAMEPAD_DPAD_RIGHT);
+      const auto previous_size = ui::text_input::controller_text.editor.draft.size();
+      press(XINPUT_GAMEPAD_A);
+      check(ui::text_input::controller_text.editor.draft.size() == previous_size + 1
+                && std::string(manager::name) == original_name,
+            "D-pad and A type one character into the private draft without writing original settings");
+      focus_item(find("controller_text_apply"));
+      press(XINPUT_GAMEPAD_A);
+      check(ui::text_input::controller_text.field == 0 && std::string(manager::name).size() == original_name.size() + 1,
+            "A applies gamepad text through the actual preset name field");
+      const auto applied_name = std::string(manager::name);
+      {
+        ui::text_input::ControllerEditor editor;
+        check(editor.Start("中文😀", 18, false), "existing Unicode text opens without loss");
+        editor.Backspace();
+        std::string unicode;
+        check(renodx::addons::dlss5::unicode_input::internal::WideToUtf8(editor.draft, &unicode)
+                  && unicode == "中文", "backspace removes an entire UTF-16 surrogate pair");
+        editor.scalar = true;
+        editor.hex = "1F600";
+        check(editor.InsertScalar() && renodx::addons::dlss5::unicode_input::internal::WideToUtf8(editor.draft, &unicode)
+                  && unicode == "中文😀", "Unicode scalar keys can insert characters outside basic keyboard pages");
+        editor.scalar = true;
+        editor.hex = "D800";
+        check(!editor.InsertScalar(), "invalid UTF-16 surrogate scalar is rejected");
+        check(!editor.Insert(L"12345678"), "UTF-8 byte capacity is checked before changing the draft");
+      }
+      focus_item(items.at(assisted_id));
+      press(XINPUT_GAMEPAD_A);
+      check(ui::text_input::controller_text.field == field.id, "same field reopens");
+      press(XINPUT_GAMEPAD_DPAD_RIGHT);
+      press(XINPUT_GAMEPAD_A);
+      press(XINPUT_GAMEPAD_B);
+      check(ui::text_input::controller_text.field == 0 && std::string(manager::name) == applied_name,
+            "B cancels private editing and preserves the original name");
+      std::memcpy(manager::name, original_name.c_str(), original_name.size() + 1);
+      manager::Navigate(0);
+      ImGui::ClosePopupToLevel(0, true);
+      frame(); frame();
+      interaction = "native ImGui gamepad events through the production controller adapter (synthetic physical samples), including same-host preset text Apply/Cancel";
       restore_floating_fixture = [&, old_overlay, old_monitor, old_chord, old_icons, old_width, old_height, old_display] {
         runtime::floating_menu_open = false;
         runtime::CloseFloatingMenu();

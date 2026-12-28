@@ -1815,7 +1815,14 @@ inline void DrawManager() {
       ImGui::Separator();
     }
     if (mode == 2) {
-      if (ui::ActionButton(ui::Tr("Choose preset file"), "choose_import")) Start(Job::CHOOSE_IMPORT);
+      if (ui::ActionButton(ui::Tr(ui::controller::gamepad_mode ? "File path" : "Choose preset file"), "choose_import")) {
+        if (ui::controller::gamepad_mode) {
+          import_path_options = true;
+          ui::text_input::RequestControllerField(ui::Tr("File path"));
+        } else {
+          Start(Job::CHOOSE_IMPORT);
+        }
+      }
       if (ui::ActionButton(ui::Tr("Paste share text"), "paste_preset")) {
         std::string text;
         if (OpenClipboard(nullptr)) {
@@ -1903,14 +1910,17 @@ inline void DrawManager() {
           ImGui::TextWrapped("%s: %s", ui::Tr("Preset library"), text.c_str());
         }
         if (ui::ActionButton(ui::Tr("Open preset folder"), "open_preset_folder")) Start(Job::OPEN_FOLDER);
-        if (ui::ActionButton(ui::Tr("Choose export file"), "choose_export")) {
+        if (ui::ActionButton(ui::Tr(ui::controller::gamepad_mode ? "Export file path" : "Choose export file"), "choose_export")) {
           std::filesystem::path filename;
           std::string error;
-          if (presets::MakeFilename(name, &filename, &error)) Start(Job::CHOOSE_EXPORT, filename);
+          if (ui::controller::gamepad_mode) ui::text_input::RequestControllerField(ui::Tr("Export file path"));
+          else if (presets::MakeFilename(name, &filename, &error)) Start(Job::CHOOSE_EXPORT, filename);
           else notice = error;
         }
-        ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Browse folder")).x + ImGui::GetStyle().FramePadding.x * 2.f);
-        if (ui::ActionButton(ui::Tr("Browse folder"), "choose_folder")) Start(Job::CHOOSE_FOLDER);
+        if (!ui::controller::gamepad_mode) {
+          ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Browse folder")).x + ImGui::GetStyle().FramePadding.x * 2.f);
+          if (ui::ActionButton(ui::Tr("Browse folder"), "choose_folder")) Start(Job::CHOOSE_FOLDER);
+        }
         ImGui::SetNextItemWidth(-1.f);
         ui::text_input::DrawLabeled(ui::Tr("Export file path"), path, sizeof(path));
         ImGui::BeginDisabled(*path == '\0');
@@ -2273,20 +2283,21 @@ inline void DrawEntry(bool multipass = false, bool management_only = false,
             ImGui::SetNextItemWidth(-1.f);
             ui::text_input::DrawLabeled(ui::Tr("Preset name"), name,
                                         sizeof(name));
-            if (ui::ActionButton(ui::Tr("Choose export file"),
+            if (ui::ActionButton(ui::Tr(ui::controller::gamepad_mode ? "Export file path" : "Choose export file"),
                                  "choose_export")) {
               std::filesystem::path filename;
               std::string error;
-              if (presets::MakeFilename(name, &filename, &error)) {
+              if (ui::controller::gamepad_mode) {
+                ui::text_input::RequestControllerField(ui::Tr("Export file path"));
+              } else if (presets::MakeFilename(name, &filename, &error)) {
                 Start(Job::CHOOSE_EXPORT, filename);
               } else {
                 notice = error;
               }
             }
-            ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Browse folder")).x +
-                               ImGui::GetStyle().FramePadding.x * 2.f);
-            if (ui::ActionButton(ui::Tr("Browse folder"), "choose_folder")) {
-              Start(Job::CHOOSE_FOLDER);
+            if (!ui::controller::gamepad_mode) {
+              ui::SameLineIfFits(ImGui::CalcTextSize(ui::Tr("Browse folder")).x + ImGui::GetStyle().FramePadding.x * 2.f);
+              if (ui::ActionButton(ui::Tr("Browse folder"), "choose_folder")) Start(Job::CHOOSE_FOLDER);
             }
             ImGui::SetNextItemWidth(-1.f);
             ui::text_input::DrawLabeled(ui::Tr("Export file path"), path,
@@ -2304,8 +2315,9 @@ inline void DrawEntry(bool multipass = false, bool management_only = false,
             }
             ImGui::EndDisabled();
           } else if (task == Task::IMPORT) {
-            if (ui::ActionButton(ui::Tr("Choose preset file"), "choose_import")) {
-              Start(Job::CHOOSE_IMPORT);
+            if (ui::ActionButton(ui::Tr(ui::controller::gamepad_mode ? "File path" : "Choose preset file"), "choose_import")) {
+              if (ui::controller::gamepad_mode) ui::text_input::RequestControllerField(ui::Tr("File path"));
+              else Start(Job::CHOOSE_IMPORT);
             }
             ImGui::SetNextItemWidth(-1.f);
             ui::text_input::DrawLabeled(ui::Tr("File path"), path,

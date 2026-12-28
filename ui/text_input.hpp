@@ -13,6 +13,7 @@
 #include "../unicode_input.hpp"
 #include "i18n.hpp"
 #include "widgets.hpp"
+#include "controller_text.hpp"
 
 namespace renodx::addons::dlss5::ui::text_input {
 struct Pending {
@@ -71,8 +72,10 @@ inline bool Draw(const char* label, char* buffer, std::size_t capacity,
     }
     pending = {};
   }
-  bool open_editor = false;
-  const bool blocked = unicode_input::Busy() || finishing;
+  bool open_editor = controller_text.requested == field;
+  if (open_editor) controller_text.requested = 0;
+  const bool controller_open = controller_text.field == field && controller_text.context == context;
+  const bool blocked = unicode_input::Busy() || finishing || controller_open;
   if (caption != nullptr) {
     const auto& style = ImGui::GetStyle();
     const float available = (std::max)(0.f, ImGui::GetContentRegionAvail().x);
@@ -101,7 +104,7 @@ inline bool Draw(const char* label, char* buffer, std::size_t capacity,
           .Color(ImGuiCol_ButtonActive, active).Color(ImGuiCol_Border, border)
           .Var(ImGuiStyleVar_FramePadding, ImVec2(0.f, 0.f))
           .Var(ImGuiStyleVar_FrameBorderSize, (std::max)(1.f, ImGui::GetFontSize() / 24.f));
-      open_editor = ImGui::Button("###assisted_input", ImVec2(button_width, ImGui::GetTextLineHeight()));
+      open_editor |= ImGui::Button("###assisted_input", ImVec2(button_width, ImGui::GetTextLineHeight()));
       DrawKeyboard(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), ToU32(CurrentTheme().text_primary));
     }
     ItemTooltip("%s", Tr("Assisted input: Open the compatibility text editor for Chinese and other text."));
@@ -119,12 +122,25 @@ inline bool Draw(const char* label, char* buffer, std::size_t capacity,
   } else {
     changed |= ImGui::InputText(label, buffer, capacity);
   }
+  if (controller::gamepad_mode && !blocked && ImGui::IsItemActivated()) {
+    open_editor = true;
+  }
   ImGui::EndDisabled();
   if (ImGui::BeginPopupContextItem(label)) {
     if (ImGui::MenuItem(Tr("Assisted input..."), nullptr, false, !blocked)) open_editor = true;
     ImGui::EndPopup();
   }
-  if (open_editor) {
+  bool open_controller_popup = false;
+  if (open_editor && !blocked && controller::gamepad_mode) {
+    pending = {};
+    controller_text.field = field;
+    controller_text.context = context;
+    open_controller_popup = controller_text.editor.Start(buffer, capacity, multiline);
+    if (!open_controller_popup) {
+      controller_text = {};
+      failed = true;
+    }
+  } else if (open_editor && !blocked) {
     // Choosing another field explicitly discards a result for a closed page.
     pending = {};
     const char* visible = (caption == nullptr ? label : caption);
@@ -144,10 +160,36 @@ inline bool Draw(const char* label, char* buffer, std::size_t capacity,
       failed = true;
     }
   }
+  if (controller_text.field == field && controller_text.context == context) {
+    ImGui::PushID(label);
+    if (open_controller_popup) ImGui::OpenPopup("###controller_text_editor");
+    std::string result;
+    const char* visible = (caption == nullptr ? label : caption);
+    while (*visible == '#') ++visible;
+    const auto action = controller_text.editor.Draw(visible, &result);
+    if (action == ControllerEditor::Action::APPLY) {
+      if (controller_text.editor.initial == buffer && result.size() < capacity) {
+        std::memcpy(buffer, result.c_str(), result.size() + 1);
+        changed = true;
+      } else {
+        failed = true;
+      }
+    }
+    if (action != ControllerEditor::Action::NONE || !ImGui::IsPopupOpen("###controller_text_editor")) {
+      controller_text = {};
+    }
+    ImGui::PopID();
+  }
   if (failed) {
     ImGui::TextWrapped("%s", Tr("Unicode input failed or the original text changed. Please try again."));
   }
   return changed;
+}
+
+// Browser/chooser buttons can use the existing full-path entry while a
+// gamepad is the effective input instead of opening an uncontrollable shell dialog.
+inline void RequestControllerField(const char* title) {
+  controller_text.requested = ImGui::GetID((std::string("##") + title).c_str());
 }
 
 inline bool DrawLabeled(const char* title, char* buffer, std::size_t capacity) {
