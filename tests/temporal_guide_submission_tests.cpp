@@ -1061,6 +1061,9 @@ int wmain(int argc, wchar_t** argv) try {
     const auto allocations = [&]() -> UINT64 {
       return resources ? resources->GetNumStoredMessagesAllowedByRetrievalFilter() : 0;
     };
+    // The debug queue also stores resource destructions and non-creation
+    // messages. Measure a fresh interval rather than an accumulated log.
+    if (resources) resources->ClearStoredMessages();
     const auto before_native = allocations();
     void* native_raw = nullptr;
     Check(create_native(&native_info, &native_raw) == backend::Result::READY && native_raw != nullptr,
@@ -1501,6 +1504,11 @@ int wmain(int argc, wchar_t** argv) try {
     // without it, and only a real request for motion estimation may use the standard grid.
     auto deferred_info = native_info;
     deferred_info.analysis_width = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION + 1u;
+    if (resources) {
+      std::cout << "Debug allocation interval: discarded=" << resources->GetNumMessagesDiscardedByMessageCountLimit()
+                << " limit=" << resources->GetMessageCountLimit() << '\n';
+      resources->ClearStoredMessages();
+    }
     const auto before_shared = allocations();
     void* deferred_raw = nullptr;
     Check(create(&deferred_info, &deferred_raw) == backend::Result::READY && deferred_raw,
@@ -1521,6 +1529,7 @@ int wmain(int argc, wchar_t** argv) try {
       backend::OutputDx12 delivered;
       backend::MotionSourceDx12 origin;
       backend::AmdFlowReceiptDx12 flow{};
+      if (resources) resources->ClearStoredMessages();
       const auto before_record = allocations();
       const auto result = resolved(deferred.get(), &supplied, backend::AmdFlowRefinement::STANDARD,
                                    &delivered, &origin, &flow, nullptr, DepthPolicy::FIXED_PLANE);
