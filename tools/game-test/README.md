@@ -185,6 +185,11 @@ DEV 的 `NR-BRIDGE depth9_cause` 与 `depth9` 共用 `generation/first/last` 窗
 
 #### 通用 API 测试
 
+- 用 `./tools/run-tests.ps1 -Suite scene-legacy -SoftwareOnly -DevControlMode Off` 运行旧 API 的 CPU、Mock 和 WARP 夹具，改为 `On` 验证 DEV。单测可选 `scene-legacy-graph`、`scene-legacy-camera`、`scene-legacy-controls`、`scene-legacy-snapshot`、`scene-legacy-layers` 或 `scene-legacy-dx10`。结果与设备证据见各套件的 `result.json` 和 `test.stdout.log`。
+- DX9Ex 使用真实硬件，须单独指定 `./tools/run-tests.ps1 -Suite scene-legacy-dx9 -LegacyDx9Vendor nvidia -DevControlMode Off`，AMD 改为 `amd`。
+- OpenGL 用 `./tools/run-tests.ps1 -Suite scene-legacy-gl -DevControlMode Off`。检查 `test.stdout.log` 中的 `NATIVE_GPU bits=`、渲染器及 GL 版本，并核对 `PASS route=1`、`2`、`3`。三条路径分别经外部 D3D12、NV D3D11 和键控互斥 D3D11，每条 9 帧，验证运动、深度、界面前颜色和 GL 状态恢复。
+- 两个硬件套件均默认 x64，单测 x86 可通过 `-VcVars64` 指定 MSVC 的 `vcvarsamd64_x86.bat` 完整路径。`all` 和 `scene-legacy` 默认跳过这两项。夹具使用测试接收端，跨进程交付及实际算法消费另由下方脚本验证。
+
 [pipeline.ps1](../../tests/cross_api/pipeline.ps1) 用合成源独立验证跨进程路径。[identity.ps1](../../tests/cross_api/identity.ps1) 的 `-QueueOnly` 在 x86、x64 的真实 Win32 线程消息队列分别测试输入钩子派发与并发卸载，结果见 `queue-x86.log` 和 `queue-x64.log`。去掉该开关再覆盖跨进程身份测试。两类测试各自记账，游戏接入须另验。
 
 ```powershell

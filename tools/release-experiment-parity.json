@@ -1,6 +1,39 @@
 {
   "rows": [
     {
+      "id": "scene-legacy",
+      "state": "ready",
+      "intent": ["NRSceneFeed", "NRUnifiedDLSSSR"],
+      "commands": [],
+      "producer": "ReShade draw, binding, constant and transfer events populate the source scene graph on D3D9Ex, D3D10/10.1 and OpenGL. Only fields at risk of overwrite need a private copy.",
+      "consumer": "The source adapter uses the shared jitter and sampling policies. Carrier receives the corresponding image, per-field candidates and camera on the original color ticket.",
+      "success": "Graph and upload tests preserve view and resource identity. D3D10 WARP verifies the three relay paths, independent fields, exact motion bits and pre-UI color.",
+      "refusal": "A missed capture or unavailable field leaves other captured fields intact. Reset releases scene-owned history and adjustments.",
+      "fallback": "Preserve the source draw, existing SDK inputs, color transport and independent consumer fallbacks.",
+      "sources": [
+        ["bridge/frontend.cpp", "output->legacy->Close(queue, buffer, sink)"],
+        ["bridge/frontend.cpp", "output->legacy->Open(queue, chain, sink, window, legacy_frame, family);"],
+        ["bridge/scene_legacy_source.hpp", "auto pass = observer_.Close(queue->get_immediate_command_list(), displayed);"],
+        ["bridge/scene_legacy_source.hpp", "saved_.Close(pass);"],
+        ["bridge/scene_legacy_source.hpp", "const auto camera = camera_.Finish(pass.temporal ? &pass : nullptr);"],
+        ["bridge/scene_legacy_source.hpp", "if (page->RequestedHudless()) frame.before_ui = layers_.Take(displayed);"],
+        ["bridge/scene_legacy_source.hpp", "source.controls_.Before(draw);"],
+        ["bridge/scene_legacy_source.hpp", "controls_.Finish(frame);"],
+        ["bridge/producer.hpp", "const bool linked = has_depth && relay->fields.linked_depth;"],
+        ["bridge/producer.hpp", "motion = planes.CopyMotion11(*channel_, target.index, device.Get(), immediate, relay->motion, image,"],
+        ["bridge/producer.hpp", "ApplyPhase(fields, route_, scene);"],
+        ["bridge/depth_normalized_exports.hpp", "plane = half.Prepare(channel, slot, DXGI_FORMAT_R16G16_FLOAT, device, nullptr);"]
+      ],
+      "cases": [
+        {"suite": "scene-legacy-graph", "name": "test", "log": "test", "existingTrace": true, "receipt": "^legacy Scene Feed graph and source events \\(CPU mock\\) OK$", "scenarios": ["observed"], "expect": {"observed": "^legacy Scene Feed graph and source events \\(CPU mock\\) OK$"}},
+        {"suite": "scene-legacy-camera", "name": "test", "log": "test", "existingTrace": true, "receipt": "^PASS scene-legacy-camera CPU$", "scenarios": ["uploads"], "expect": {"uploads": "^PASS scene-legacy-camera CPU$"}},
+        {"suite": "scene-legacy-snapshot", "name": "test", "log": "test", "existingTrace": true, "receipt": "^legacy snapshots: PASS$", "scenarios": ["saved"], "expect": {"saved": "^legacy snapshots: PASS$"}},
+        {"suite": "scene-legacy-layers", "name": "test", "log": "test", "existingTrace": true, "receipt": "^PASS scene-legacy-layers$", "scenarios": ["boundary"], "expect": {"boundary": "^NR_RELEASE_PARITY scene-legacy-layers boundary pre_ui=1 once=1 overwrite=1 game_color=unchanged$"}},
+        {"suite": "scene-legacy-controls", "name": "test", "log": "test", "existingTrace": true, "receipt": "^CPU PASS legacy raster controls$", "scenarios": ["phase"], "expect": {"phase": "^CPU PASS legacy raster controls$"}},
+        {"suite": "scene-legacy-dx10", "name": "test", "log": "test", "existingTrace": true, "receipt": "^PASS D3D10\\.1 WARP route=3 independent M/D, raw bits, HUD-less and source-frame camera$", "scenarios": ["context-a", "context-b", "keyed-a", "keyed-b", "event-a", "event-b"], "expect": {"context-a": "^PASS D3D10 WARP route=1 independent M/D, raw bits, HUD-less and source-frame camera$", "context-b": "^PASS D3D10\\.1 WARP route=1 independent M/D, raw bits, HUD-less and source-frame camera$", "keyed-a": "^PASS D3D10 WARP route=2 independent M/D, raw bits, HUD-less and source-frame camera$", "keyed-b": "^PASS D3D10\\.1 WARP route=2 independent M/D, raw bits, HUD-less and source-frame camera$", "event-a": "^PASS D3D10 WARP route=3 independent M/D, raw bits, HUD-less and source-frame camera$", "event-b": "^PASS D3D10\\.1 WARP route=3 independent M/D, raw bits, HUD-less and source-frame camera$"}}
+      ]
+    },
+    {
       "id": "scene-engine",
       "state": "ready",
       "intent": ["NRSceneFeed", "NRUnifiedDLSSSR"],

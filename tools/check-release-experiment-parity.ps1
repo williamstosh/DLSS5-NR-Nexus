@@ -413,6 +413,7 @@ function Get-ReleaseParityCatalogHash([string[]]$Keys) {
 }
 
 function Get-SceneFeedParitySuites {
+    'scene-legacy-graph','scene-legacy-camera','scene-legacy-snapshot','scene-legacy-layers','scene-legacy-controls','scene-legacy-dx10'
     'scene-engine','scene-fsr2-dx12','scene-layers-dx12','scene-composition-dx12','scene-camera-dx11','scene-graph-dx11','scene-audit-dx11','scene-feed-dx11','scene-ue4-dx11','scene-taa-dx11','scene-receipts-dx11'
 }
 
@@ -575,7 +576,7 @@ function Get-ReleaseParityRegistration([string]$SourceRoot, [switch]$AllowPendin
     $crossApiSuites = @(Get-CrossApiParitySuites)
     $sceneSuites = @(Get-SceneFeedParitySuites)
     $requiredRows = @('cross-api-bridge','cross-api-color','carrier-present-sr','cross-api-fullscreen','cross-api-source-tuning',
-        'scene-feed','scene-engine','scene-fsr2-dx12','scene-layers-dx12','scene-composition-dx12','scene-discovery-dx11','scene-taa-dx11','pipeline-preset','unified-dlss-sr','native-rr-observation',
+        'scene-feed','scene-legacy','scene-engine','scene-fsr2-dx12','scene-layers-dx12','scene-composition-dx12','scene-discovery-dx11','scene-taa-dx11','pipeline-preset','unified-dlss-sr','native-rr-observation',
         'bridge-adaptive','native-prefg-present-x2','dx12-upscaled-adaptive-x2',
         'adaptive-resource-strategies','native-application-frame-count','nr-edit-accumulation','temporal-dlss-mfg')
     $rows = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)

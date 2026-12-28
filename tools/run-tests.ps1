@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('all','scene-upstream','scene-fsr2-dx12','scene-layers-dx12','scene-composition-dx12','scene-vulkan-cpu','scene-vulkan-estimator','scene-engine','scene-camera-dx11','scene-graph-dx11','scene-audit-dx11','scene-feed-dx11','scene-ue4-dx11','scene-taa-dx11','scene-receipts-dx11','cross-api-bridge','cross-api-color','cross-api-sr','cross-api-depth','cross-api-source-tuning','cross-api-fullscreen','cross-api-borderless','cross-api-vk-fullscreen','cross-api-wgl-fullscreen','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','driver-limiter-policy','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')]
+    [ValidateSet('all','scene-legacy','scene-legacy-graph','scene-legacy-camera','scene-legacy-controls','scene-legacy-snapshot','scene-legacy-layers','scene-legacy-dx10','scene-legacy-dx9','scene-legacy-gl',
+        'scene-upstream','scene-fsr2-dx12','scene-layers-dx12','scene-composition-dx12','scene-vulkan-cpu','scene-vulkan-estimator','scene-engine','scene-camera-dx11','scene-graph-dx11','scene-audit-dx11','scene-feed-dx11','scene-ue4-dx11','scene-taa-dx11','scene-receipts-dx11','cross-api-bridge','cross-api-color','cross-api-sr','cross-api-depth','cross-api-source-tuning','cross-api-fullscreen','cross-api-borderless','cross-api-vk-fullscreen','cross-api-wgl-fullscreen','update','update-lifecycle','report','branding','ui','dev-control','presets','unicode-input','native','lastgasp','sdr-policy','hdr-policy','scope','config','constants','control-mask','control-mask-execution','vulkan-control-mask','vulkan-look-accumulation','foveated-nr','fg-xefg','fg-native','driver-limiter-policy','look-motion-ring','lifecycle','bridge-motion','dx11-present-native','stage-plan','edit-reuse-policy','present-frame-policy','capability-policy','adaptive-resolution','copy-slots','temporal-guides','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','standalone-depth-dx11','host-gui-dx12','temporal-submission','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')]
     [string[]]$Suite = @('all'),
     [string]$SourceRoot = (Split-Path $PSScriptRoot -Parent),
     [string]$HostRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '.local/renodx'),
@@ -40,7 +41,8 @@ param(
     [ValidateNotNullOrEmpty()][string]$NativeFsr3Dx11SdkDirectory,
     [switch]$BuildOnly,
     [ValidateSet('Standard','Full','Acceptance')][string]$RetentionMode = $(if ($env:NR_NEXUS_TEST_RETENTION) { $env:NR_NEXUS_TEST_RETENTION } else { 'Standard' }),
-    [switch]$SoftwareOnly
+    [switch]$SoftwareOnly,
+    [ValidateSet('nvidia','amd')][string]$LegacyDx9Vendor = 'nvidia'
 )
 $previousRetention = $env:NR_NEXUS_TEST_RETENTION
 $testWorkspaceStarted = $false
@@ -158,6 +160,25 @@ $sources = [ordered]@{
     'sr-xess-dx12'='sr_xess_dx12_tests'
     'sr-xess-vk'='sr_xess_vk_tests'
 }
+# Each legacy fixture maps to tests/scene_legacy_<case>_tests.cpp.
+$legacyScene = [ordered]@{
+    'scene-legacy-graph'    = @{ evidence='MOCK'; link=@('d3d9.lib','d3d10.lib','opengl32.lib','user32.lib') }
+    'scene-legacy-camera'   = @{ evidence='CPU'; link=@() }
+    'scene-legacy-controls' = @{ evidence='CPU'; link=@('opengl32.lib') }
+    'scene-legacy-snapshot' = @{ evidence='WARP'; link=@('d3d10.lib','user32.lib') }
+    'scene-legacy-layers'   = @{ evidence='WARP'; link=@('d3d10.lib','opengl32.lib','user32.lib') }
+    'scene-legacy-dx10'     = @{ evidence='WARP'; link=@('d3d10.lib','d3d10_1.lib','d3d11.lib','dxgi.lib','dxguid.lib','user32.lib') }
+    'scene-legacy-dx9'      = @{ evidence='NATIVE_GPU'; link=@('d3d9.lib','d3d11.lib','dxgi.lib','user32.lib') }
+    'scene-legacy-gl'       = @{ evidence='NATIVE_GPU'; link=@('d3d11.lib','d3d12.lib','dxgi.lib','user32.lib','gdi32.lib','opengl32.lib') }
+}
+$legacyNative = @($legacyScene.Keys | Where-Object { $legacyScene[$_].evidence -eq 'NATIVE_GPU' })
+foreach ($key in $legacyScene.Keys) { $sources[$key] = $key.Replace('-','_') + '_tests' }
+if ($Suite -contains 'scene-legacy') {
+    $Suite = @((@($Suite -ne 'scene-legacy') + @($legacyScene.Keys | Where-Object { $_ -notin $legacyNative })) | Select-Object -Unique)
+}
+if ($SoftwareOnly -and !$BuildOnly -and @($Suite | Where-Object { $_ -in $legacyNative }).Count) {
+    throw 'scene-legacy-dx9 and scene-legacy-gl require a native GPU. Select scene-legacy for CPU, mock and WARP tests.'
+}
 $executionPolicySuites = @('edit-reuse-policy','present-frame-policy','capability-policy')
 $dependencyCheckedSuites = $executionPolicySuites + @('adaptive-resolution')
 $crossApiSuites = @($sources.Keys -clike 'cross-api-*')
@@ -167,11 +188,11 @@ $vulkanEstimatorCases = [ordered]@{
     'mixed-native' = 'Vulkan_estimated_motion_native_depth=1 native_motion_fixed_plane=1'
 }
 $sceneLiveSuites = @('scene-layers-dx12','scene-composition-dx12')
-$sceneSuites = $sceneLiveSuites + @('scene-engine','scene-fsr2-dx12') + @($sources.Keys -clike 'scene-*-dx11') + $vulkanSceneSuites
+$sceneSuites = $sceneLiveSuites + @($legacyScene.Keys) + @('scene-engine','scene-fsr2-dx12') + @($sources.Keys -clike 'scene-*-dx11') + $vulkanSceneSuites
 $macroSuites = $crossApiSuites + $sceneSuites + @('fg-native','look-motion-ring','bridge-motion','dx11-present-native','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')
 $isAllRequest = $Suite.Count -eq 1 -and $Suite[0] -ceq 'all'
 if ($Suite -contains 'all') {
-    $optIn = @('vulkan-look-accumulation','dx11-present-native') + $vulkanSceneSuites
+    $optIn = @('vulkan-look-accumulation','dx11-present-native') + $vulkanSceneSuites + $legacyNative
     $Suite = @($sources.Keys | Where-Object { $_ -notin $optIn -or $Suite -contains $_ })
 }
 if ($DevControlMode -ne 'Auto') {
@@ -491,7 +512,7 @@ foreach ($item in $Suite) {
     $name = $sources[$item]
     # Standalone fixtures resolve production headers relative to their source file.
     $sourceFile = if ($item -in $crossApiSuites) { Join-Path $SourceRoot "tests/cross_api/$name.cpp" }
-        elseif ($item -in $vulkanSceneSuites) { Join-Path $SourceRoot "tests/$name.cpp" }
+        elseif ($item -in $vulkanSceneSuites -or $item -in $legacyScene.Keys) { Join-Path $SourceRoot "tests/$name.cpp" }
         else { Join-Path $testRoot "$name.cpp" }
     $exe = Join-Path $directory "$name.exe"
     $arguments = $common + @($includes | ForEach-Object { "/I$_" })
@@ -511,6 +532,12 @@ foreach ($item in $Suite) {
         $arguments = @($common | Where-Object { $_ -ne '/MT' }) + @('/MD','/bigobj',
             "/I$VulkanIncludeDirectory", "/I$HostRoot/external/DLSS/include", "/I$HostRoot/external/reshade/include")
         $link = @('d3d12.lib','dxgi.lib','dxguid.lib')
+    } elseif ($item -in $legacyScene.Keys) {
+        $arguments = $common + @('/WX','/permissive-','/Zc:__cplusplus','/DUNICODE','/D_UNICODE',"/I$SourceRoot",
+            '/external:W0',"/external:I$HostRoot/external/reshade/include","/external:I$HostRoot/external/reshade",
+            "/external:I$HostRoot/src")
+        if ($item -eq 'scene-legacy-gl') { $arguments += @("/I$SourceRoot/bridge", "/I$SourceRoot/tests") }
+        $link = $legacyScene[$item].link
     } elseif ($item -in $sceneSuites) {
         $arguments += "/I$HostRoot/external/json/include"
         $link = @('d3d11.lib','dxgi.lib','dxguid.lib','d3dcompiler.lib','user32.lib')
@@ -678,13 +705,13 @@ foreach ($item in $Suite) {
         '/sourceDependencies', "$directory/dependencies.json", '/link', '/OPT:REF', '/OPT:ICF') + $link
     $arguments | ConvertTo-Json | Set-Content -LiteralPath "$directory/arguments.json" -Encoding utf8
     Register-TestCompilerOutput $directory -ObjectPath @(Join-Path $directory "$name.obj") -ExecutablePath $exe
-    if ($item -in $vulkanSceneSuites) { Register-TestDisposable $directory $exe 'fixture-executable' }
+    if ($item -in $vulkanSceneSuites -or $item -in $legacyScene.Keys) { Register-TestDisposable $directory $exe 'fixture-executable' }
     & $compiler @arguments *> "$directory/compile.log"
     if ($LASTEXITCODE -ne 0) { throw "Compile/link failed: $item; see $directory/compile.log" }
     if ($explicitMode) { $executableHash = (Get-FileHash -LiteralPath $exe).Hash }
     $dependencyFile = Join-Path $directory 'dependencies.json'
     $inputPaths = @($sourceFile, $PSCommandPath) + $auditInputs
-    if ($item -in $vulkanSceneSuites) { $inputPaths += $exe }
+    if ($item -in $vulkanSceneSuites -or $item -in $legacyScene.Keys) { $inputPaths += $exe }
     if ($TemporalCompanionPath -and ($item -in 'temporal-submission','scene-vulkan-estimator' -or ($item -eq 'vulkan-control-mask' -and $vulkanGuideReturn))) {
         $inputPaths += @($TemporalCompanionPath, $temporalGuidesShader)
         if ($item -eq 'temporal-submission' -and $NvofSupplement) { $inputPaths += $nvofShader }
@@ -1199,6 +1226,8 @@ foreach ($item in $Suite) {
         } elseif ($item -eq 'standalone-depth-dx11') {
             $depthShader = Join-Path $SourceRoot 'shaders/bridge_depth.cs_5_0.hlsl'
             Invoke-TestProcess $exe $directory 'test' @($depthShader, (Join-Path $SourceRoot 'shaders/bridge_motion.cs_5_0.hlsl'))
+        } elseif ($item -eq 'scene-legacy-dx9') {
+            Invoke-TestProcess $exe $directory 'test' @($LegacyDx9Vendor.ToLowerInvariant())
         } elseif ($item -eq 'scene-vulkan-cpu') {
             Invoke-TestProcess $exe $directory 'test' @('--cpu')
             $receipt = @(Get-Content -LiteralPath "$directory/test.stdout.log" |
@@ -1347,6 +1376,10 @@ foreach ($item in $Suite) {
     if ($skipVulkanRun) { $result.skip_reason = 'software_only_native_gpu_required' }
     if ($item -eq 'dx11-present-native' -and $result.run -eq 'passed') {
         $result.evidence = 'NATIVE_NGX'
+    }
+    if ($item -in $legacyScene.Keys -and $result.run -eq 'passed') {
+        $result.evidence = $legacyScene[$item].evidence
+        if ($item -eq 'scene-legacy-dx9') { $result.vendor = $LegacyDx9Vendor.ToLowerInvariant() }
     }
     if ($item -in $sceneLiveSuites -and $result.run -eq 'passed') { $result.evidence = 'WARP' }
     if ($item -in $vulkanSceneSuites -and $result.run -eq 'passed') {
