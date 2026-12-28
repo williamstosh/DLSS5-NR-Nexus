@@ -508,6 +508,9 @@ using RecordSceneComposeDx12Fn = bool (*)(
 // An optional v4 entry point carries explicit flags. Older callers pass
 // CompositionSourceDx12 by value, so its size and padding must not change.
 inline constexpr uint32_t SCENE_COMPOSE_PICTURE_LAYERS = 1u;
+// Raw depth can be usable before its convention is known. In that case
+// native_depth_inverted remains a sampling hint, not an observation.
+inline constexpr uint32_t SCENE_COMPOSE_DEPTH_DIRECTION_UNKNOWN = 2u;
 using RecordSceneComposeOptionsDx12Fn = bool (*)(
     void*, const FrameDx12*, const SceneMotionDx12*, uint64_t, SceneCompositionDx12*, const SparseMotionDx12*,
     CompositionSourceDx12, uint32_t) noexcept;

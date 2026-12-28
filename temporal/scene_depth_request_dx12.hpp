@@ -31,6 +31,10 @@ struct FrameDepth {
 
   explicit operator bool() const noexcept { return borrowed || read; }
 
+  uint32_t CompositionFlags() const noexcept {
+    return source.direction_known ? 0u : temporal_backend::SCENE_COMPOSE_DEPTH_DIRECTION_UNKNOWN;
+  }
+
   bool Current() const noexcept {
     return borrowed ? borrowed->current.load(std::memory_order_acquire)
                           && scene_feed::Enabled() && scene_generation == scene_feed::Generation()

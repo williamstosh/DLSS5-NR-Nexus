@@ -624,10 +624,9 @@ struct Estimator {
     // stays private to the queue already importing the application color.
     const bool discovery = scene_feed::Enabled();
     SceneMotionDx12 camera{};
-    const bool projected = cameras.Advance(
+    const bool projected = cameras.AdvanceRaw(
         discovery && native_depth && !native_motion ? native->camera : bridge::SceneProjection{},
-        input.native_depth_inverted, source.source_sequence,
-        source.reset || !native ? 0 : native->reference_sequence, camera.camera);
+        source.source_sequence, source.reset || !native ? 0 : native->reference_sequence, camera.camera);
     SparseMotionDx12 sparse;
     if (candidate || alternate_depth) {
       auto audit_frame = input;
@@ -659,7 +658,8 @@ struct Estimator {
       recorded_composition = scene_feed::RecordSceneComposition(api, context, &observed, camera_ready ? &camera : nullptr,
           scene_feed::Generation(), &composition, fill_sparse ? &sparse : nullptr,
           {.observed_depth = native_depth ? native->depth.observed_depth : 0,
-           .lens = native->depth.lens});
+           .lens = native->depth.lens},
+          native_depth && !native->depth.reversed_known ? SCENE_COMPOSE_DEPTH_DIRECTION_UNKNOWN : 0u);
     }
     const bool composed = recorded_composition && composition.Bind(input);
     const bool reconstruct = !input.native_motion && camera_ready && api.record_scene_guides

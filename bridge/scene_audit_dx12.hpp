@@ -398,7 +398,7 @@ class MotionAuditRing12 {
         && measured - entry.first_hypothesis < cb.modes[3]) {
       float rows[11];
       std::memcpy(rows, inputs.camera->camera, sizeof(rows));
-      if (depth.reversed || policy::MirrorCameraDepth(rows, rows)) {
+      if (depth.reversed || policy::MirrorCameraDepth(rows, rows, true)) {
         std::memcpy(cb.game_camera, rows, sizeof(rows));
         cb.blank[3] = 1.f;
         cb.truth[1] = measured - entry.first_hypothesis + 1;

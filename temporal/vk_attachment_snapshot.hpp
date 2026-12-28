@@ -153,7 +153,10 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
                            area.extent.width, area.extent.height);
   if (!guides.depth.buffer) return false;
   guides.depth.observed_depth = depth_key;
-  guides.depth.reversed_known = reversed.has_value();
+  // This import copies the game's Z bits. An explicit direction resolves
+  // the view even when no informative clear has been seen on this image.
+  const auto direction = depth_mode.load(std::memory_order_relaxed);
+  guides.depth.reversed_known = reversed.has_value() || direction == 1 || direction == 2;
   guides.depth.alternate = other_depth;
   guides.jitter_mixed = raster_use.Mixed();
   if ((raster_use.step || (raster_active && raster_use.still)) && !guides.jitter_mixed) {

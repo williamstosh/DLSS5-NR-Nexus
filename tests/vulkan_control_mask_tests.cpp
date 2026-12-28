@@ -2520,7 +2520,8 @@ void RunPresentGuideReturnFailure(const wchar_t* module_path) {
     }
     if (check_stencil) {
       const auto saved = addon::vk::SubmittedPresentGuides(acquired, exact);
-      Check(saved.depth.buffer && saved.depth_inverted, "the prior clear identifies a reversed LOAD pass");
+      Check(saved.depth.buffer && saved.depth.reversed_known && saved.depth_inverted,
+            "the prior clear identifies a reversed LOAD pass");
       begin();
       queue.flush_immediate_command_list();
       Check(addon::vk::SubmittedPresentGuides(acquired, exact).depth.buffer == saved.depth.buffer,

@@ -17,8 +17,10 @@ struct CameraHistory {
   uint64_t sequence = 0;
   bool previous_turn_only = false, turn_known = false;
 
-  bool Advance(const SceneProjection& camera, bool reversed, uint64_t current, uint64_t reference,
-               float (&coefficients)[11], bool turn_only = false, float* turn = nullptr) noexcept {
+  // SceneMotionDx12 samples the original Z. The composer and AuditCS
+  // convert forward Z and the matching transform together in their own path.
+  bool AdvanceRaw(const SceneProjection& camera, uint64_t current, uint64_t reference,
+                  float (&coefficients)[11], bool turn_only = false, float* turn = nullptr) noexcept {
     const bool placed = !std::exchange(previous_turn_only, turn_only) && !turn_only;
     turn_known = false;
     const auto last = std::exchange(previous, camera);
@@ -33,10 +35,15 @@ struct CameraHistory {
     // A view centred on the origin provides a rotation for SolveCS, not
     // a camera displacement. Keep the full clip transform independent.
     if (!placed) return false;
-    // The shared texture already contains near-one Z. Adapt the transform
-    // for forward-Z sources instead of flipping the image a second time.
-    return policy::CameraClipToPrevClip(before, now, coefficients)
-        && (reversed || policy::MirrorCameraDepth(coefficients, coefficients));
+    return policy::CameraClipToPrevClip(before, now, coefficients);
+  }
+
+  // Carrier and resolved depth planes already contain near-one Z. Mirror
+  // the transform only when sampling a different Z domain from the source.
+  bool Advance(const SceneProjection& camera, bool same_z, uint64_t current, uint64_t reference,
+               float (&coefficients)[11], bool turn_only = false, float* turn = nullptr) noexcept {
+    return AdvanceRaw(camera, current, reference, coefficients, turn_only, turn)
+        && (same_z || ::scene_feed::live_policy::MirrorCameraDepth(coefficients, coefficients));
   }
 };
 

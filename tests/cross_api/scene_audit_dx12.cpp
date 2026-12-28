@@ -1,5 +1,6 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #include "../../bridge/scene_audit_dx12.hpp"
+#include "../../bridge/scene_reprojection.hpp"
 #include "../d3d12_test_gpu.hpp"
 
 #include <DirectXPackedVector.h>
@@ -341,7 +342,9 @@ void CheckMovers(d3d12_test::Gpu& gpu) {
     if (x >= 32 && x < 160) encoded[i] = UINT(XMConvertFloatToHalf(-4.f / HEIGHT)) << 16;
     // The selected half-size Z viewport starts in the right half. Padding
     // predicts no motion. A wrong origin cannot meet the camera-cost floor.
-    values[i] = x >= WIDTH / 2 ? .25f : 0.f;
+    // Forward Z of 1/3 predicts a 4 px shift. Mirroring it twice would
+    // move exactly one stripe period (8 px) and give a cost of zero.
+    values[i] = x >= WIDTH / 2 ? 1.f / 3.f : 0.f;
   }
   constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
   const auto upload = [&](auto* plane, auto& transfer, const auto& bytes) {
@@ -354,7 +357,21 @@ void CheckMovers(d3d12_test::Gpu& gpu) {
   upload(depth.Get(), z, values);
 
   bridge::MotionAudit12 audit;
-  backend::SceneMotionDx12 camera{.camera = {1.f, 0.f, 32.f / WIDTH, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 0.f}};
+  bridge::SceneProjection before, now;
+  for (UINT i = 0; i < 16; i += 5) before.world_to_clip[i] = now.world_to_clip[i] = 1.;
+  before.world_to_clip[2] = 24. / WIDTH;
+  bridge::CameraHistory history;
+  backend::SceneMotionDx12 camera, normalized;
+  Check(!history.AdvanceRaw(before, 1, 0, camera.camera), "raw D camera baseline");
+  auto resolved = history;
+  Check(history.AdvanceRaw(now, 2, 1, camera.camera) && resolved.Advance(now, false, 2, 1, normalized.camera),
+        "same camera pair for an original DSV and a normalized depth plane");
+  const auto pixels_x = [](const auto& view, float depth) {
+    return (view.camera[2] * depth + view.camera[3]) * WIDTH * .5f;
+  };
+  Check(std::abs(pixels_x(camera, 1.f / 3.f) - 4.f) < 1.e-5f
+            && std::abs(pixels_x(normalized, 2.f / 3.f) - 4.f) < 1.e-5f,
+        "one transform per depth domain gives the same camera motion");
   bridge::MotionAlternates12 inputs{.depth = {.resource = depth.Get(), .format = DXGI_FORMAT_R32_FLOAT,
       .width = WIDTH / 2, .height = HEIGHT, .state = common, .x = WIDTH / 2}};
   backend::SparseMotionDx12 sparse;

@@ -7610,7 +7610,8 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
               nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, false, depth_policy,
               false, false, normalize_only, (normalize_only || raw_tags || shader_read_states.carrier || local_motion || has_local_depth) ? &shader_read_states : nullptr,
               nullptr, false, depth_input, false, reconstructed,
-              discovered_sr, stream.CompositionSource(depth_input ? stream.standalone_depth12.source.generation : 0))) {
+              discovered_sr, stream.CompositionSource(depth_input ? stream.standalone_depth12.source.generation : 0),
+              depth_input ? stream.standalone_depth12.CompositionFlags() : 0u)) {
         depth_turn.Release();
         if (depth_input) {
           if (stream.ordinary_depth_owner) stream.PublishOrdinaryDepth12(stream.temporal_nr_guides);

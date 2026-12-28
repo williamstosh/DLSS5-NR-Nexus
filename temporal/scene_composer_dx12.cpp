@@ -32,7 +32,8 @@ bool Region(uint32_t size, float offset, float scale, uint32_t& first, uint32_t&
   return count && count <= size - first;
 }
 
-feed::live::SceneCapture Capture(const FrameDx12& frame, const SceneMotionDx12* scene, const SparseMotionDx12* sparse) noexcept {
+feed::live::SceneCapture Capture(const FrameDx12& frame, const SceneMotionDx12* scene,
+                                 const SparseMotionDx12* sparse, uint32_t flags = 0) noexcept {
   feed::live::SceneCapture capture;
   if (frame.native_depth) {
     const auto desc = frame.native_depth->GetDesc();
@@ -42,7 +43,8 @@ feed::live::SceneCapture Capture(const FrameDx12& frame, const SceneMotionDx12* 
                   capture.depthLeft, capture.depthWidth)
         && Region(desc.Height, frame.depth_view_offset_y, frame.depth_view_scale_y, capture.depthTop, capture.depthHeight)) {
       capture.depth = frame.native_depth;
-      capture.depthFresh = capture.reversedKnown = true;
+      capture.depthFresh = true;
+      capture.reversedKnown = !(flags & SCENE_COMPOSE_DEPTH_DIRECTION_UNKNOWN);
       capture.reversed = frame.native_depth_inverted;
     }
   }
@@ -313,8 +315,10 @@ struct CompositionSchedule {
     const bool bridge = policy::CameraThroughMiss(step, sources, next, reset, changed);
     if (through_miss && !used_depth) engine.ForgetCamera();
     through_miss = inputs.depthMissed = bridge && !used_depth;
+    // GeneratorDepth also holds an SDK context when a clear was not
+    // observed. Only a conflicting, known convention invalidates this fit.
     if (bridge) engine.ResetHistory(false);
-    else if ((sources && sources != next && !handover) || step.reset || step.hold) {
+    else if ((sources && sources != next && !handover) || step.reset || (step.hold && capture.reversedKnown)) {
       engine.ResetHistory(true);
       generator = {};
     }
@@ -343,7 +347,7 @@ bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const S
   if (!output) return false;
   *output = {};
   if (!device || !frame.color || !frame.commands || frame.media_body.sample || (frame.native_motion && !scene && !sparse)) return false;
-  auto capture = Capture(frame, scene, sparse);
+  auto capture = Capture(frame, scene, sparse, flags);
   if (capture.depthFresh) capture.depthKey = source.observed_depth;
   // Leave the existing packed-vector/retained-depth reader in charge when
   // the view cannot be expressed as an upstream capture.

@@ -1304,7 +1304,7 @@ struct GuideSubmission {
               const NativeStates* native_states = nullptr, const StagedNvof* staged = nullptr,
               bool separate_flow = false, const std::shared_ptr<ID3D12Resource>& confirmed_scene_depth = {},
               bool video_nr = false, const SceneMotionDx12* scene = nullptr, DiscoveredSr12 discovered_sr = {},
-              CompositionSourceDx12 composition_source = {}) {
+              CompositionSourceDx12 composition_source = {}, uint32_t composition_flags = 0) {
     if (read_point != nullptr) *read_point = {};
     if (owner == nullptr || frame.color == nullptr || delivery == nullptr) return false;
     if (staged_.context && !staged) {
@@ -1475,6 +1475,9 @@ struct GuideSubmission {
     // already provided by a prior reader. Both inputs have a fenced owner.
     const bool retained_depth = scene && earlier && !frame.native_depth && delivery->SuppliedDepth();
     CarrierRead carrier(frame, native_states);
+    // A supplement can drop an already delivered D. Carrier D is always
+    // normalized to near-one, regardless of the original projection.
+    if (!frame.native_depth || carrier.depth) composition_flags &= ~SCENE_COMPOSE_DEPTH_DIRECTION_UNKNOWN;
     const bool scene_depth = frame.native_depth && !frame.reset
         && (carrier.depth || frame.native_depth == confirmed_scene_depth.get());
     bool snapshot_available = snapshot_for_xefg && edit == nullptr && !body_only
@@ -1611,7 +1614,7 @@ struct GuideSubmission {
       else if (carrier.depth) composition_source.observed_depth = carrier.view->history.resource_generation;
       recorded_composition = scene_feed::RecordSceneComposition(*producer->module,
           producer->native, &frame, fill_sparse ? camera_for_fill : scene, scene_feed::Generation(), &composition,
-          fill_sparse ? &sparse : nullptr, composition_source);
+          fill_sparse ? &sparse : nullptr, composition_source, composition_flags);
     }
     const bool composed_motion = recorded_composition && composition.Bind(frame);
     // Do not ask the legacy projector to reconstruct with the camera
@@ -1956,7 +1959,7 @@ struct GuideSubmission {
           || (discovered_depth && frame.native_depth && output.depth_ready && output.depth);
       delivery->native_depth = frame.native_depth != nullptr;
       delivery->native_depth_inverted = frame.native_depth_inverted;
-      delivery->native_depth_convention_known = frame.native_depth != nullptr;
+      delivery->native_depth_convention_known = frame.native_depth && !(composition_flags & SCENE_COMPOSE_DEPTH_DIRECTION_UNKNOWN);
       delivery->native_depth_source = reinterpret_cast<uintptr_t>(frame.native_depth);
       delivery->depth_policy = adopted_policy;
       delivery->depth_binding = depth_binding;

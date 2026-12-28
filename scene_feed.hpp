@@ -70,9 +70,9 @@ template <typename Api>
 inline bool RecordSceneComposition(const Api& api, void* owner, const temporal_backend::FrameDx12* frame,
     const temporal_backend::SceneMotionDx12* scene, uint64_t discovery_generation,
     temporal_backend::SceneCompositionDx12* output, const temporal_backend::SparseMotionDx12* sparse,
-    temporal_backend::CompositionSourceDx12 source) noexcept {
+    temporal_backend::CompositionSourceDx12 source, uint32_t source_flags = 0) noexcept {
   if (api.record_scene_compose_options) {
-    const uint32_t flags = PictureLayers() ? temporal_backend::SCENE_COMPOSE_PICTURE_LAYERS : 0u;
+    const uint32_t flags = source_flags | (PictureLayers() ? temporal_backend::SCENE_COMPOSE_PICTURE_LAYERS : 0u);
     return api.record_scene_compose_options(owner, frame, scene, discovery_generation, output, sparse, source, flags);
   }
   return api.record_scene_compose && api.record_scene_compose(owner, frame, scene, discovery_generation, output, sparse, source);

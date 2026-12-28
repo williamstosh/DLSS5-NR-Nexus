@@ -7,6 +7,7 @@
 
 #include <DirectXPackedVector.h>
 #include <cstdio>
+#include <optional>
 
 #include "d3d12_test_gpu.hpp"
 #include "../scene_feed.hpp"
@@ -240,7 +241,8 @@ void Compose() {
       .camera = {1.f, 0.f, 0.f, -2.f * kMoveX / kWidth, 0.f, 1.f, 0.f, 2.f * kMoveY / kHeight, 0.f, 0.f, 0.f},
       .velocity_format = DXGI_FORMAT_R16G16_UNORM};
   uint64_t sequence = 0;
-  const auto record = [&](int step, bool bands, uint64_t generation, bool reset, bool sparse, bool verify, bool with_depth = false, bool audited = false) {
+  const auto record = [&](int step, bool bands, uint64_t generation, bool reset, bool sparse, bool verify,
+                          bool with_depth = false, bool audited = false, std::optional<bool> reversed = true) {
     for (UINT y = 0; y < kHeight; ++y) {
       for (UINT x = 0; x < kWidth; ++x) {
         const bool stationary = (with_depth || sparse) && x >= 232 && x < 280 && y >= 160 && y < 224;
@@ -254,6 +256,7 @@ void Compose() {
         .source_generation = 1, .source_sequence = ++sequence, .reset = reset,
         .native_motion = sparse ? velocity.Get() : nullptr, .native_depth = sparse || with_depth ? depth.Get() : nullptr,
         .motion_view_scale_x = sparse ? 0.5f : 1.f};
+    frame.native_depth_inverted = reversed.value_or(false);
     backend::SceneCompositionDx12 result;
     if (sparse) {
       Check(!producer.Record(gpu.device.Get(), frame, nullptr, generation, &result) && !result.Bind(frame),
@@ -271,19 +274,28 @@ void Compose() {
     }
     const bool legacy = generation == 1 && step == 2;
     const bool enabled = legacy || bands || with_depth || sparse;
+    const uint32_t source_flags = reversed ? 0u : backend::SCENE_COMPOSE_DEPTH_DIRECTION_UNKNOWN;
+    if (source_flags) {
+      const auto raw = backend::dx12::Capture(frame, nullptr, nullptr, source_flags);
+      const auto known = backend::dx12::Capture(frame, nullptr, nullptr);
+      Check(raw.depthFresh && raw.depth == depth.Get() && !raw.reversedKnown
+                && raw.reversed == frame.native_depth_inverted && known.reversedKnown,
+            "keep raw D and its sampling hint without inventing the convention");
+    }
     discovery::picture_layers.store(enabled);
     auto api = dispatch;
     if (legacy) api.record_scene_compose_options = nullptr;
     const auto before = dispatch.extended;
     Check(discovery::RecordSceneComposition(api, &dispatch, &frame, sparse && !audited ? &scene : nullptr, generation,
-              &result, audited ? &packed : nullptr, {with_depth || sparse ? 73u : 0u}), "record composition");
+              &result, audited ? &packed : nullptr, {with_depth || sparse ? 73u : 0u}, source_flags), "record composition");
+    const auto expected = source_flags | (enabled ? backend::SCENE_COMPOSE_PICTURE_LAYERS : 0u);
     Check(legacy ? dispatch.extended == before && dispatch.legacy == 1
-                 : dispatch.extended == before + 1 && dispatch.flags == (enabled ? backend::SCENE_COMPOSE_PICTURE_LAYERS : 0u),
+                 : dispatch.extended == before + 1 && dispatch.flags == expected,
           "client honors the selected entry and sends the current preference");
     if (!bands) Check(!result.layered, "disabled layers and real depth or M never claim the layered result");
     const bool bound = result.Bind(frame);
     if (step == 0) Check(!bound, "stale picture history");
-    if (step == 1 && !sparse) {
+    if (!sparse && (step == 1 || (step && with_depth))) {
       Check(bound && frame.native_depth == (with_depth ? depth.Get() : nullptr), "first picture pair precedes any CPU fit");
     }
     TextureTransfer readback{};
@@ -372,6 +384,10 @@ void Compose() {
   CheckMotion(pixels, 96, 64, 0.f, 4.f);
   CheckMotion(pixels, 448, 64, -float(kMoveX), -float(kMoveY));
 
+  // A missing clear in the middle of a continuous raw D sequence does
+  // not invalidate the luma pair or the independently bound depth.
+  const std::optional<bool> direction[] = {false, std::nullopt, std::nullopt, false};
+  for (int step = 0; step < 4; ++step) record(step, false, 3, step == 0, false, false, true, false, direction[step]);
   discovery::picture_layers.store(false);
   // Feed the composer's own delayed depth sums back into FlatPicture.
   // A cleared game target is measured even while its camera rests.
