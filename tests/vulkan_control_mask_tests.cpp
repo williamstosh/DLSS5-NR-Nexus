@@ -4087,6 +4087,37 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
             Check(!exact && guides.HasMotion() && guides.depth.buffer
                       && !addon::vk::SubmittedMixedPrefix(transferred, configuration, 1),
                   "a Present suffix requests game fields without fabricating its NR predecessor");
+            // Model two NR prefix receipts after the real FFX snapshot.
+            // Keep this association check independent of the later GPU replay.
+            auto mixed_slot = transferred;
+            auto submitted = record->proof->latest.load();
+            const auto append_prefix = [&] {
+              auto simulated = std::make_shared<addon::vk::PresentNativeRecording>();
+              simulated->acquire = mixed_slot.acquire_id;
+              simulated->intermediate = true;
+              simulated->prefix_color = record->prefix_color;
+              simulated->mixed_configuration = configuration;
+              simulated->sr_success = true;
+              simulated->mixed_prefix = addon::vk::NrGroupReceipt{configuration, 1, ++submitted, 1};
+              simulated->proof = std::make_shared<addon::vk::GuideSubmitProof>();
+              simulated->proof->latest = submitted;
+              mixed_slot.native_guides.push_back(simulated);
+              return simulated;
+            };
+            const auto first = append_prefix();
+            const auto second = append_prefix();
+            std::swap(mixed_slot.native_guides.back(), mixed_slot.native_guides[mixed_slot.native_guides.size() - 2]);
+            const auto* chosen = addon::vk::SubmittedMixedPrefix(mixed_slot, configuration, 1);
+            Check(chosen == second.get(), "the latest complete write to a single region owns its suffix");
+            const auto saved_inputs = addon::vk::SubmittedOutputGuides(mixed_slot, *chosen);
+            Check(saved_inputs.motion.buffer == guides.motion.buffer && saved_inputs.depth.buffer == guides.depth.buffer,
+                  "the mixed suffix reuses the original SDK snapshot on the same output");
+            first->game_sr.output_y = 1;
+            Check(!addon::vk::SubmittedMixedPrefix(mixed_slot, configuration, 1), "two atlas regions still compete");
+            first->game_sr.output_y = 0;
+            second->mixed_prefix.reset();
+            Check(!addon::vk::SubmittedMixedPrefix(mixed_slot, configuration, 1),
+                  "an incomplete later writer does not inherit the earlier NR receipt");
             addon::hook_point = addon::kHookPresent;
           }
           if (success) {

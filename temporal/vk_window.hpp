@@ -320,16 +320,22 @@ inline const PresentNativeRecording* SubmittedMixedPrefix(const PresentSlot& slo
     return newest;
   }
   const PresentNativeRecording* unique = nullptr;
+  uint64_t last_write = 0;
   for (const auto& record : slot.native_guides) {
-    if (record->acquire != slot.acquire_id || record->mixed_configuration != configuration
-        || record->proof->latest.load(std::memory_order_acquire) == 0) continue;
-    if (unique != nullptr) {
+    if (record->acquire != slot.acquire_id || record->mixed_configuration != configuration) continue;
+    const auto submitted = record->proof->latest.load(std::memory_order_acquire);
+    if (!submitted) continue;
+    if (unique && !unique->SameOutput(*record)) {
 #if defined(NR_NEXUS_DEV_CONTROL)
       ++dev_mixed_association.competing;
 #endif
       return nullptr;
     }
-    unique = record.get();
+    // The most recent attempt must itself carry a complete NR prefix.
+    if (submitted > last_write) {
+      unique = record.get();
+      last_write = submitted;
+    }
   }
   if (unique == nullptr || !unique->intermediate || !unique->sr_success || !unique->mixed_prefix
       || unique->mixed_prefix->configuration != configuration
@@ -340,7 +346,7 @@ inline const PresentNativeRecording* SubmittedMixedPrefix(const PresentSlot& slo
 #endif
     return nullptr;
   }
-  if (transfer_submit > unique->proof->latest.load(std::memory_order_acquire)) {
+  if (transfer_submit > last_write) {
 #if defined(NR_NEXUS_DEV_CONTROL)
     ++dev_mixed_association.overwritten;
 #endif
@@ -1565,7 +1571,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
     std::shared_lock lock(window->native_guides_mutex);
     const auto* record = SubmittedMixedPrefix(slot, configuration, present_group.begin, &exact_mixed_view);
     if (record != nullptr) {
-      mixed_guides = record->guides;
+      mixed_guides = SubmittedOutputGuides(slot, *record);
       FillAttachmentDepth(slot, *mixed_guides);
     }
   }
