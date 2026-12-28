@@ -452,7 +452,7 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
             && out.receipt_queued && audit.ConventionVotes() == policy::kMinAuditPairs, "raster convention");
   const auto sparse = audit.Poll(context, pass.frame.sequence, pass.frame.epoch);
   const UINT missing = HEIGHT * (encoded ? 32u : 34u);
-  Check(sparse && !sparse->motion && !sparse->coverage && !sparse->discovered_motion
+  Check(sparse && sparse->motion == out.motion && sparse->coverage == out.coverage && sparse->discovered_motion
             && sparse->unknown_pixels == missing && sparse->native_pixels == WIDTH * HEIGHT - missing
             && !sparse->reconstructed_pixels, "phase alone cannot fill holes");
   Check(Sample<uint8_t>(context, out.coverage.Get(), 8, 32) == 0, "unwritten marker");
@@ -494,7 +494,7 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
               && out.depth_orientation_known && out.depth_flipped == !encoded && out.receipt_queued, "known depth via motion");
     context->End(stats.Get());
     const auto early = audit.Poll(context, pass.frame.sequence, pass.frame.epoch);
-    Check(!early || (early->frame.sequence == pass.frame.sequence && early->discovered_motion == reversed),
+    Check(!early || (early->frame.sequence == pass.frame.sequence && early->discovered_motion),
           "an immediate poll is incomplete or belongs to this frame");
     Check(Sample<float>(context, out.depth.Get(), 100, 32) == (reversed ? .25f : .75f), "reverse Z conversion");
     D3D11_QUERY_DATA_PIPELINE_STATISTICS result{};
@@ -520,8 +520,9 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
       const auto again = audit.Poll(context, sequence, epoch);
       Check(again && again->motion == receipt->motion, "another consumer of the same frame");
     } else {
-      Check(!receipt->motion && !receipt->discovered_motion && receipt->unknown_pixels == 1
-                && receipt->native_pixels == WIDTH * HEIGHT - 1, "single new hole rejects delivery");
+      Check(receipt->motion == out.motion && receipt->coverage == out.coverage && receipt->discovered_motion
+                && receipt->unknown_pixels == 1 && receipt->native_pixels == WIDTH * HEIGHT - 1,
+            "a single new hole preserves the other vectors and their mask");
     }
     check_state();
   }

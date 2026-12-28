@@ -179,8 +179,8 @@ class Interval {
   // Submit copies on this immediate context before the next application
   // pass reuses these textures. UVs map current to previous (sequence - 1)
   // without jitter. Raster phase is in active input pixels, right/down.
-  // R8 coverage is 0 unknown, 1 reconstructed, 2 game. Only a dense game
-  // field reports discovered_motion. Depth is already near-one R32F.
+  // R8 coverage is 0 unknown, 1 reconstructed, 2 game. A game-only
+  // field can contain gaps. Depth is already near-one R32F.
   std::optional<Fields> Take(ID3D11Texture2D* displayed, HWND window, uint64_t generation,
                              uint64_t sequence, bool need_motion, bool need_depth, bool need_camera = false,
                              bool relearn_camera = false, feed::discovery::DepthExport available = {},

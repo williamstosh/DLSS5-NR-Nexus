@@ -603,7 +603,7 @@ class MotionAudit {
     // An object-only proof measures the actual game reading beside
     // the camera without claiming the game declared its raster phase.
     const bool usable = output->convention_known || (displayed && proven) || trial.audit.ByMovers();
-    bool publish = usable && (!output->raw_includes_jitter || phase_pair)
+    bool publish = want_motion && usable && (!output->raw_includes_jitter || phase_pair)
                    && receipts_.Prepare(device.Get(), context, pass.frame, true);
     // Do not start an edge-only readback while seeding a motion pair.
     const bool paired_depth = live && live->depth.key && live->other_depth && live->other_depth.key

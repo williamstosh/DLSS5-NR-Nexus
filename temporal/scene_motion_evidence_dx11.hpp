@@ -149,7 +149,7 @@ class MotionReadback {
       D3D11_QUERY_DESC event{D3D11_QUERY_EVENT, 0};
       if (FAILED(device->CreateBuffer(&staging, nullptr, slot.staging.ReleaseAndGetAddressOf()))
           || FAILED(device->CreateQuery(&event, &slot.ready))) {
-        // A readback allocation is optional for GPU-checked, dense UVs.
+        // The GPU produced both the UVs and their validity mask.
         // Keep the dispatch buffer, never substitute a previous CPU result.
         if (!allow_busy || FAILED(device->GetDeviceRemovedReason())) return false;
         slot.staging.Reset();
@@ -239,8 +239,8 @@ class MotionCoverage : public MotionReadback {
     MotionReceipt result{.frame = frame_, .width = width, .height = height,
                          .native_pixels = native, .reconstructed_pixels = third_word_,
                          .unknown_pixels = total - native - third_word_};
-    if (!result.unknown_pixels) {
-      result.discovered_motion = native == total;
+    if (native || third_word_) {
+      result.discovered_motion = !third_word_;
       result.motion = motion;
       result.coverage = coverage;
     }

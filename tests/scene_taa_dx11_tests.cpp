@@ -1491,12 +1491,13 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
   bool takeover = false;
   bool saw_motion = false, saw_depth = false;
   ComPtr<ID3D11Texture2D> attachment;
-  const auto draw = [&](UINT n, bool hole, bool needs_motion, bool immediate = false) {
+  const auto draw = [&](UINT n, bool hole, bool needs_motion, bool immediate = false, bool empty = false) {
     if (n) Check(fixture.Advance(), "generic history exchange");
     WriteProjection(resources, n);
     fixture.Bind();
     MovingBands(n, color, motion);
     if (hole) motion[WIDTH + 1][0] = std::numeric_limits<float>::quiet_NaN();
+    if (empty) for (auto& v : motion) v[0] = std::numeric_limits<float>::quiet_NaN();
     context->UpdateSubresource(resources.inputs[1].Get(), 0, nullptr, color.data(), WIDTH * 4, 0);
     context->UpdateSubresource(texture.Get(), 0, nullptr, motion.data(), WIDTH * 8, 0);
     const auto original_calls = calls;
@@ -1556,10 +1557,10 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
     if (fields && fields->depth) saw_depth = true;
     if (fields && fields->motion) {
       const auto stats = scene::Snapshot();
-      Check(!hole && needs_motion && fields->discovered_motion && fields->coverage && fields->previous_jitter_known
+      Check(!empty && needs_motion && fields->discovered_motion && fields->coverage && fields->previous_jitter_known
                 && fields->jitter_known && stats.convention_known && stats.raw_includes_jitter
-                && stats.native_pixels == WIDTH * HEIGHT && !stats.unknown_pixels,
-            "only full game coverage and proven raster convention authorize motion");
+                && stats.native_pixels == WIDTH * HEIGHT - UINT(hole) && stats.unknown_pixels == UINT(hole),
+            "masked game motion retains its proven raster convention and valid pixels");
       Check(scene::Read(context, frame, pass.frame.epoch) && scene::Snapshot().motion_checks == stats.motion_checks,
             "a second reader shares the same ticket");
       saw_motion = true;
@@ -1614,8 +1615,11 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
     return;
   }
   const auto sparse = draw(n++, true, true);
-  Check(sparse && sparse->depth && !sparse->motion && scene::Snapshot().unknown_pixels == 1,
-        "one invalid pixel withholds motion and retains verified depth");
+  Check(sparse && sparse->depth && sparse->motion && sparse->coverage && scene::Snapshot().unknown_pixels == 1,
+        "one invalid pixel leaves the masked vectors and depth available to other consumers");
+  const auto empty = draw(n++, false, true, false, true);
+  Check(empty && empty->depth && !empty->motion && !empty->coverage && scene::Snapshot().unknown_pixels == WIDTH * HEIGHT,
+        "an entirely invalid motion field leaves depth intact");
   const auto recovered = draw(n++, false, true);
   Check(recovered && recovered->motion && recovered->depth, "coverage recovery uses the new base");
   draw(n++, false, true, true);
@@ -1649,7 +1653,7 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
   Check(depth_only && depth_only->depth && !depth_only->motion && scene::Snapshot().motion_checks == checks,
         "depth-only demand retains verified row order without dispatching motion");
   scene::Reset();
-  std::puts("PASS DX11 graph, motion convention, full coverage, sparse rejection and recovery");
+  std::puts("PASS DX11 graph, motion convention, masked vectors, empty field and recovery");
 }
 
 void CheckDisplayProof(ID3D11DeviceContext* context) {

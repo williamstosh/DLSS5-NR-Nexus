@@ -606,21 +606,15 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
     const auto generation = window.generation;
     stream.reset(std::exchange(window.stream, nullptr));
     lock.unlock();
-    // Only the current base can acquire this texture. A late counter must
-    // never certify the next decode, even when the texture pointer is reused.
-    bool pending = false;
-    auto receipt = stream->audit->Poll(context, sequence, epoch, &pending);
+    // The GPU mask is already bound. An optional count only refines
+    // provenance or reports a completely empty field on this base.
+    const auto receipt = stream->audit->Poll(context, sequence, epoch);
     stream->motion_pending = false;
     lock.lock();
     if (window.generation != generation || !window.Current()) return std::nullopt;
     auto& counts = window.counts;
     ++counts.motion_checks;
     auto& fields = stream->fields;
-    if (!pending) {
-      fields.motion.Reset();
-      fields.coverage.Reset();
-      fields.discovered_motion = false;
-    }
     if (receipt && receipt->frame.epoch == epoch && receipt->frame.sequence == sequence
         && receipt->width == fields.width && receipt->height == fields.height) {
       ++counts.motion_receipts;
@@ -628,15 +622,11 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
       counts.reconstructed_pixels = receipt->reconstructed_pixels;
       counts.unknown_pixels = receipt->unknown_pixels;
       counts.partial_motion = receipt->unknown_pixels != 0;
-      const uint64_t pixels = uint64_t(fields.width) * fields.height;
-      if (stream->continuous
-          && receipt->motion && receipt->coverage && pixels && receipt->unknown_pixels == 0
-          && pixels == uint64_t(receipt->native_pixels) + receipt->reconstructed_pixels
-          && receipt->discovered_motion == (pixels == receipt->native_pixels)) {
-        fields.motion = std::move(receipt->motion);
-        fields.coverage = std::move(receipt->coverage);
-        fields.discovered_motion = receipt->discovered_motion;
+      if (!receipt->native_pixels && !receipt->reconstructed_pixels) {
+        fields.motion.Reset();
+        fields.coverage.Reset();
       }
+      fields.discovered_motion = fields.motion && receipt->discovered_motion;
     }
     if (fields.motion) ++counts.motion_deliveries;
     window.stream = stream.release();
@@ -928,8 +918,8 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
           fields.clip_to_previous = camera.unreal->clip_to_previous;
         }
       }
-      stream->motion_pending = needs_motion && proven && candidate.convention_known && candidate.receipt_queued;
-      if (stream->motion_pending && stream->continuous && (!candidate.coverage_insufficient || candidate.camera_fill)) {
+      stream->motion_pending = needs_motion && proven && candidate.receipt_queued;
+      if (needs_motion && stream->continuous && candidate.motion && candidate.coverage) {
         fields.motion = std::move(candidate.motion);
         fields.coverage = std::move(candidate.coverage);
         // Keep the conservative mixed label until the pixel counts arrive.
