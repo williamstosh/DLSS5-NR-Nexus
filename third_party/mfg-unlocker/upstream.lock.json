@@ -41,7 +41,7 @@
     },
     "source/native/scene_feed/census_policy.h": {
       "upstream_sha256": "9f40b39fc65e30dd59a947930f813ea35c41ab8e051391ef320863d645b4b3b4",
-      "sha256": "9f40b39fc65e30dd59a947930f813ea35c41ab8e051391ef320863d645b4b3b4"
+      "sha256": "f2feb1823853f437dc49689cd2519992000b96931398ebef5ca80e602a75361f"
     },
     "source/native/scene_feed/closing_window.h": {
       "upstream_sha256": "031e797c3a1c23119339aaa2a9200c50e51b6a2575383d0e82fe83c016cbf19c",
@@ -306,7 +306,7 @@
     },
     "tests/analyze_scenefeed_census.py": {
       "upstream_sha256": "9507eaf6ff8d81284194cc4a4016f84de20594c42e0ba2c71fc4c162dc5c3e53",
-      "sha256": "9507eaf6ff8d81284194cc4a4016f84de20594c42e0ba2c71fc4c162dc5c3e53"
+      "sha256": "928081cc636dccba63f31d1d6f9c0435016da4bae92f32eaf335b3e36c77daae"
     },
     "tests/scene_feed/UrpTests.cs": {
       "upstream_sha256": "f64e3f19179e4794aa4ad32fed4dc65c5b8e2458d59bf57a32492840b4830a73",

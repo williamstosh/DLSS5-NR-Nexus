@@ -138,6 +138,7 @@ In `report.json`, `inventory` includes observed resources without dumps and reco
 resource. D3D12 shader read counts remain unknown. Inspect `sessions[0]` for timing, depth, velocity,
 matrix and camera tests. Its verdict concerns the observed motion and depth combination only.
 An unobserved field, a refused session or a short sample cannot establish that a game lacks guides.
+The bounded secondary geometry candidate scan includes RGBA16 UNORM after its original two-channel and RGBA16F candidates. The saved RG values retain the typed view's normalization; the original signed direction and bias hypotheses are audited before assigning motion semantics.
 Exit 0 means analysis completed. Use the separate dispatch capture for `--rules` validation and live
 receipts to establish runtime consumption.
 
@@ -269,7 +270,8 @@ HDR 输出 `NATIVE_GPU+MOCK`，区分实际 GPU 像素处理与模拟 SDK 交付
 
 `analyze.py` 从样本目录或其 `census.jsonl` 调用锁定的上游分析器。`report.json` 的 `inventory` 包含只在时间线出现的资源，
 按资源保留跳过原因。DX12 着色器读取次数记为未知。`sessions[0]` 分别保留时序、深度、速度、矩阵和相机测量，综合结论
-仅适用于本次观察到的运动与深度组合。未观察到、采集被拒或短样本均无法断定游戏缺少该字段。退出码 0 表示分析完成。
+仅适用于本次观察到的运动与深度组合。未观察到、采集被拒或短样本均无法断定游戏缺少该字段。
+普查沿用有限候选预算，先检查二通道和 RGBA16F，再检查次级几何目标中的 RGBA16 UNORM。导出保留实际视图归一化 RG 数值，由原有有符号方向、偏置和重投影审核判断运动语义。退出码 0 表示分析完成。
 冻结规则 `--rules` 仍走原调用采集回放，实际消费另查运行回执。
 
 离线 Layer View 以时间线中的源帧号为准。把帧号赋给 `$frame`，按[英文示例](#d3d11-and-d3d12-resource-census)

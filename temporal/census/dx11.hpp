@@ -804,13 +804,13 @@ inline void UpdateCandidates(IDXGISwapChain* chain, const std::vector<Pass>& pas
     gVelocity.fill(nullptr);
     gVelocityIds.fill(0);
     size_t count = 0;
-    // Two-channel targets first, then the RGBA16F ones.
-    for (const bool twoChannel : {true, false})
+    // Preserve the original priority before considering secondary RGBA16_UNORM geometry targets.
+    for (const unsigned rank : {0u, 1u, 2u})
         for (const Pass& pass : passes)
             for (uint32_t slot = 0; slot < 8 && count < gVelocity.size(); ++slot)
             {
                 void* const resource = pass.rtvResource[slot];
-                if (!resource || census_policy::IsTwoChannelFormat(pass.rtvFormat[slot]) != twoChannel) continue;
+                if (!resource || census_policy::VelocityCandidateRank(pass.rtvFormat[slot]) != rank) continue;
                 if (!census_policy::IsVelocityCandidate(pass.rtvFormat[slot], slot, pass.draws) || !usable(pass.rtv[slot])) continue;
                 if (std::find(gVelocity.begin(), gVelocity.begin() + count, resource) != gVelocity.begin() + count) continue;
                 gVelocity[count] = resource;

@@ -149,7 +149,7 @@ inline uint32_t TexelBytes(DXGI_FORMAT format) noexcept
     case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R32_TYPELESS:
     case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: case DXGI_FORMAT_R24G8_TYPELESS:
         return 4;
-    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_UNORM:
     case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_TYPELESS:
     case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: case DXGI_FORMAT_R32G8X24_TYPELESS:
         return 8;
@@ -201,7 +201,7 @@ inline bool RgOf(DXGI_FORMAT format, const uint8_t* texel, float& r, float& g) n
     case DXGI_FORMAT_R8G8_SNORM:
         r = std::max(float(int8_t(texel[0])) / 127.0f, -1.0f); g = std::max(float(int8_t(texel[1])) / 127.0f, -1.0f);
         return true;
-    case DXGI_FORMAT_R16G16_UNORM:
+    case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16B16A16_UNORM:
         r = float(half(0)) / 65535.0f; g = float(half(1)) / 65535.0f;
         return true;
     case DXGI_FORMAT_R16G16_SNORM:
@@ -393,11 +393,19 @@ inline bool IsTwoChannelFormat(DXGI_FORMAT format) noexcept
         return false;
     }
 }
-// RGBA16F is usually scene colour. As a second or later target of a real geometry pass it can be velocity (Witcher 3's is).
+// RGBA16 targets are often colour or material data; only secondary geometry targets are motion candidates.
+// Rank newly supported UNORM after the original candidates, preserving the bounded dump budget.
+inline unsigned VelocityCandidateRank(DXGI_FORMAT viewFormat) noexcept
+{
+    if (IsTwoChannelFormat(viewFormat)) return 0;
+    if (viewFormat == DXGI_FORMAT_R16G16B16A16_FLOAT) return 1;
+    return 2;
+}
 inline bool IsVelocityCandidate(DXGI_FORMAT viewFormat, uint32_t targetSlot, uint32_t passDraws) noexcept
 {
     if (IsTwoChannelFormat(viewFormat)) return true;
-    return viewFormat == DXGI_FORMAT_R16G16B16A16_FLOAT && targetSlot >= 1 && passDraws >= kMinDepthDrawsForBurst;
+    return (viewFormat == DXGI_FORMAT_R16G16B16A16_FLOAT || viewFormat == DXGI_FORMAT_R16G16B16A16_UNORM)
+        && targetSlot >= 1 && passDraws >= kMinDepthDrawsForBurst;
 }
 
 // Modules: anti-cheat running in this process, which refuses the census. Paths: files or folders beside the executable or in

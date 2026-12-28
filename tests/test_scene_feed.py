@@ -387,6 +387,28 @@ class SceneFeedTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "dump transfer"):
             dash_census.verify_capture(folder, state, 4242)
 
+    def test_census_rgba16_unorm_secondary_geometry_and_direction(self):
+        dash, source = dash_census.load_analyzer()
+        self.assertTrue(source["verified"])
+        case = dash.SynthCase("rgba16_unorm", velocity="biased", velocity_format=11)
+        folder, _ = dash.write_synth_census(self.root, case)
+        report = analyze(folder, self.out)
+        session = report["sessions"][0]
+        candidate = session["velocity"]["candidates"][0]
+        self.assertEqual(candidate["src_format"], 11)
+        self.assertTrue(candidate["structure"]["written_with_main_depth"])
+        self.assertGreater(candidate["structure"]["passes_reading"], 0)
+        self.assertEqual(candidate["structure"]["writer_draws_max"], 800)
+        self.assertTrue(candidate["passed"])
+        self.assertTrue(candidate["photometric"]["passed"])
+        self.assertAlmostEqual(candidate["x"]["bias"], .5, delta=.02)
+        self.assertAlmostEqual(candidate["y"]["bias"], .5, delta=.02)
+        self.assertGreater(candidate["x"]["scale"], 0)
+        self.assertGreater(candidate["y"]["scale"], 0)
+        self.assertTrue(any(h.decode == "bias" and h.sign_x == -1 and h.sign_y == 1
+                            for h in dash.build_hypotheses(11, False)))
+        self.assertFalse((self.out / "rules.json").exists())
+
     def test_refused_census_never_becomes_a_game_capability_verdict(self):
         self.src.mkdir()
         manifest = self.src / "census.jsonl"

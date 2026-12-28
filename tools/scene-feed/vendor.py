@@ -108,6 +108,30 @@ def camera_adapter(name, source):
     return ''.join(after).encode('utf-8')
 
 
+def census_rgba16_unorm(name, source):
+    # Preserve the shader-visible RG values from secondary UNORM geometry targets;
+    # the same bounded census and photometric audit still decide whether they are motion.
+    if name == FEED + 'census_policy.h':
+        changes = (
+            (b'case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_TYPELESS:\n    case DXGI_FORMAT_R32G32_FLOAT',
+             b'case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_UNORM:\n    case DXGI_FORMAT_R32G32_FLOAT'),
+            (b'case DXGI_FORMAT_R16G16_UNORM:\n        r = float(half(0))',
+             b'case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16B16A16_UNORM:\n        r = float(half(0))'),
+            (b'// RGBA16F is usually scene colour. As a second or later target of a real geometry pass it can be velocity (Witcher 3\'s is).',
+             b'// RGBA16 targets are often colour or material data; only secondary geometry targets are motion candidates.\n// Rank newly supported UNORM after the original candidates, preserving the bounded dump budget.\ninline unsigned VelocityCandidateRank(DXGI_FORMAT viewFormat) noexcept\n{\n    if (IsTwoChannelFormat(viewFormat)) return 0;\n    if (viewFormat == DXGI_FORMAT_R16G16B16A16_FLOAT) return 1;\n    return 2;\n}'),
+            (b'return viewFormat == DXGI_FORMAT_R16G16B16A16_FLOAT && targetSlot >= 1 && passDraws >= kMinDepthDrawsForBurst;',
+             b'return (viewFormat == DXGI_FORMAT_R16G16B16A16_FLOAT || viewFormat == DXGI_FORMAT_R16G16B16A16_UNORM)\n        && targetSlot >= 1 && passDraws >= kMinDepthDrawsForBurst;'),
+        )
+    else:
+        changes = ((b'UNORM_RG_FORMATS = frozenset({35, 49})  # R16G16_UNORM, R8G8_UNORM:',
+                    b'UNORM_RG_FORMATS = frozenset({11, 35, 49})  # RGBA16_UNORM, RG16_UNORM, RG8_UNORM:'),)
+    for old, new in changes:
+        if source.count(old) != 1:
+            raise ValueError(f'Review census UNORM adaptation against {name}')
+        source = source.replace(old, new)
+    return source
+
+
 def subset(tree):
     """Keep tests byte-for-byte and apply the documented native adaptations."""
     pending = ['LICENSE', 'tests/analyze_scenefeed_census.py',
@@ -182,6 +206,8 @@ def subset(tree):
             if local.count(block) != 1 or b'#ifndef AUDIT_BLOCK' in local:
                 raise ValueError('Review the upstream audit block layout before adapting dispatch sizes')
             local = local.replace(block, b'#ifndef AUDIT_BLOCK\n' + block + b'\n#endif')
+        if name in (FEED + 'census_policy.h', 'tests/analyze_scenefeed_census.py'):
+            local = census_rgba16_unorm(name, local)
         if name in CAMERA_ADAPTED:
             local = camera_adapter(name, local)
         files[name] = (data, local)

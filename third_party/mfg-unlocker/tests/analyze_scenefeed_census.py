@@ -1519,7 +1519,7 @@ def analyze_velocity_candidate(acc: VelocityAccumulator, moving_pairs: int) -> t
 # The photometric audit of a velocity candidate: it needs no block matching, so it survives motion blur.
 # ---------------------------------------------------------------------------------------------------------------------
 
-UNORM_RG_FORMATS = frozenset({35, 49})  # R16G16_UNORM, R8G8_UNORM: stored 0..1, so a signed vector needs a bias.
+UNORM_RG_FORMATS = frozenset({11, 35, 49})  # RGBA16_UNORM, RG16_UNORM, RG8_UNORM: stored 0..1, so a signed vector needs a bias.
 
 
 @dataclass(frozen=True)

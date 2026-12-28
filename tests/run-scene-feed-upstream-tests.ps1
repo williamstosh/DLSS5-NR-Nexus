@@ -12,6 +12,7 @@ Set-StrictMode -Version Latest
 # Upstream tests/scene_feed/CMakeLists.txt builds the CPU fixtures without the hook library or graphics SDKs.
 $cases = [ordered]@{
     census_policy = '^census policy: all passed$'
+    nexus_census_policy = '^Nexus census RGBA16 UNORM: all passed$'
     constant_copies = '^0 failures$'
     d3d12_bindings = '^d3d12 bindings: all passed$'
     engine_fingerprint = '^PASSED: 0 failure\(s\)$'
@@ -49,11 +50,15 @@ try {
     if ($LASTEXITCODE) { throw "Upstream FromSoftware build failed: $directory/fromsoft.compile.log" }
     $fromsoftInputs = @($fromsoft) + (Get-Content -LiteralPath "$directory/fromsoft.dependencies.json" -Raw | ConvertFrom-Json).Data.Includes
     foreach ($name in $cases.Keys) {
-        $relative = "tests/scene_feed/${name}_tests.cpp"
-        $source = Join-Path $vendor $relative
-        $pin = $lock.files[$relative]
-        if (!$pin -or $pin.sha256 -cne $pin.upstream_sha256 -or (Get-FileHash -LiteralPath $source).Hash -ine $pin.sha256) {
-            throw "Expected the original upstream fixture: $relative"
+        if ($name -eq 'nexus_census_policy') {
+            $source = Join-Path $PSScriptRoot 'scene_census_policy_tests.cpp'
+        } else {
+            $relative = "tests/scene_feed/${name}_tests.cpp"
+            $source = Join-Path $vendor $relative
+            $pin = $lock.files[$relative]
+            if (!$pin -or $pin.sha256 -cne $pin.upstream_sha256 -or (Get-FileHash -LiteralPath $source).Hash -ine $pin.sha256) {
+                throw "Expected the original upstream fixture: $relative"
+            }
         }
         $obj = Join-Path $directory "$name.obj"
         $exe = Join-Path $directory "$name.exe"
