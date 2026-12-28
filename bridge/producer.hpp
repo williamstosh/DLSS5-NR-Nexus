@@ -57,6 +57,7 @@ class Producer {
   std::shared_ptr<DepthSend11> depth11_;
   scene_feed::engine::Cache motion_engine_;
   uintptr_t screen_owner_ = 0;
+  SceneLens screen_lens_;
   bool screen_checked_ = false;
   ScenePlaneExports normalized_, hudless_;
   // Each format is allocated lazily, only when selected by the source.
@@ -272,6 +273,7 @@ class Producer {
     frame.ready_value = target.value;
     frame.submitted_qpc = Counter();
     box.frame = frame;
+    session.lenses[target.index] = !source_qpc && screen_owner_ && session.RequestedScene() ? screen_lens_ : SceneLens{};
     session.PublishHudless(target.index, source_qpc ? 0 : hudless);
     box.Publish(Owner::POSTED);
     InterlockedIncrement(&session.submitted);
@@ -335,7 +337,9 @@ class Producer {
     const auto engine = recognized ? *recognized : motion_engine_.Get(device, frame.window);
     frame.engine = engine.id;
     frame.family = engine.VerifiedFamily();
-    screen_owner_ = scene_feed::engine::Present(frame) ? frame.owner : 0;
+    scene_feed::engine::ScreenState applied;
+    screen_owner_ = scene_feed::engine::Present(frame, &applied) ? frame.owner : 0;
+    screen_lens_ = SceneLens::From(applied.vertical_focal, applied.orthographic);
     screen_checked_ = true;
   }
 

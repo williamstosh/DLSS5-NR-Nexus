@@ -448,6 +448,12 @@ void CheckSceneRestart() {
   session.discover_requested = TRUE | bridge::Session::HUDLESS;
   session.hudless[0] = 0x1234;
   Check(!requests.Hudless(session, 0), "legacy zero marker leaves the optional session bytes unread");
+  Check(requests.Lens(session, 0).kind == bridge::SceneLens::Kind::UNKNOWN, "old wire has no lens");
+  session.lenses[0] = bridge::SceneLens::From(1.25f, false);
+  session.lenses[1] = bridge::SceneLens::From(0.f, true);
+  Check(requests.Lens(session, 0).vertical_focal == 1.25f
+            && session.lenses[1].kind == bridge::SceneLens::Kind::ORTHOGRAPHIC,
+        "the projection belongs to the selected color slot");
   session.PublishHudless(0, 27);
   Check(requests.Hudless(session, 0) == 27 && !requests.Hudless(session, 1)
             && !session.RequestedMotion() && session.RequestedDepth() == bridge::DepthDemand::NONE,

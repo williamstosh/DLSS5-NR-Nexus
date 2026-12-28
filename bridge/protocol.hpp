@@ -213,6 +213,18 @@ struct ScreenRequest {
   }
 };
 
+// A source camera sample shares its color slot and publication. An old
+// producer leaves this v11 padding unmarked. No cross-process pointer.
+struct SceneLens {
+  enum class Kind : uint16_t { UNKNOWN, PERSPECTIVE = 0x5031, ORTHOGRAPHIC = 0x4F31 };
+  Kind kind = Kind::UNKNOWN;
+  float vertical_focal = 0.f;
+
+  static SceneLens From(float focal, bool ortho) noexcept {
+    return ortho ? SceneLens{Kind::ORTHOGRAPHIC} : focal > 0.f ? SceneLens{Kind::PERSPECTIVE, focal} : SceneLens{};
+  }
+};
+
 struct alignas(64) Session {
   Route route;
   FullscreenControl fullscreen;
@@ -244,6 +256,7 @@ struct alignas(64) Session {
   // sets the bit and does not interpret these bytes.
   alignas(8) mutable volatile LONG64 screen_request = 0;
   std::array<uint64_t, SLOT_COUNT> hudless{};
+  std::array<SceneLens, SLOT_COUNT> lenses{};
   static constexpr LONG HUDLESS = 8;
   bool RequestedHudless() const noexcept { return (discover_requested & HUDLESS) != 0; }
 
@@ -303,6 +316,7 @@ static_assert(sizeof(SceneFrame) == 168 && offsetof(Frame, scene) == 232 && offs
 static_assert(sizeof(MotionCandidate) == 40 && offsetof(Frame, candidate) == 400);
 static_assert(sizeof(Frame) == 440 && offsetof(Frame, hdr) == 48 && sizeof(Mailbox) == 448);
 static_assert(std::is_standard_layout_v<Session> && std::is_trivially_copyable_v<Session>);
+static_assert(offsetof(Session, lenses) == 1896 && sizeof(SceneLens) == 8);
 static_assert(offsetof(Session, hudless) == 1872 && offsetof(Mailbox, layer) == 4);
 static_assert(offsetof(Session, screen_request) == 1864 && sizeof(ScreenRequest) == 6);
 static_assert(sizeof(Route) == 256 && offsetof(Session, status) == 264 && offsetof(Session, attempted) == 320);
@@ -321,6 +335,11 @@ struct SceneRequestWindow {
     // Include a producer already recording, but never advance while idle.
     retired_through = static_cast<uint64_t>(InterlockedCompareExchange64(&session.source_sequence, 0, 0));
     return true;
+  }
+
+  SceneLens Lens(const Session& session, uint32_t slot) const noexcept {
+    return session.RequestedScene() && slot < SLOT_COUNT && session.slots[slot].frame.sequence > retired_through
+        ? session.lenses[slot] : SceneLens{};
   }
 
   uint64_t Hudless(const Session& session, uint32_t slot) const noexcept {

@@ -110,6 +110,9 @@ struct SceneDeliveryEx {
   SceneDelivery scene;
   ID3D12Resource* hudless = nullptr;
   bool hudless_requested = false;
+  // The x64 query already pads to the next fence pointer.
+  SceneLens::Kind projection = SceneLens::Kind::UNKNOWN;
+  float vertical_focal = 0.f;
   // The GPU detector submits independently from M/D. Keep both existing
   // queue points until this slot is safe for the source to write again.
   ID3D12Fence* completion = nullptr;
@@ -118,6 +121,7 @@ struct SceneDeliveryEx {
   // Never post the borrowed pointer in the source-process mailbox.
   temporal_backend::SparseMotionDx12 sparse;
 };
+static_assert(offsetof(SceneDeliveryEx, completion) == offsetof(SceneDeliveryEx, hudless_requested) + 8);
 static_assert(std::is_standard_layout_v<SceneDeliveryEx> && offsetof(SceneDeliveryEx, scene) == 0);
 
 using QueryDepthDelivery = DepthDelivery*(WINAPI*)(uint32_t, const DepthKey*) noexcept;

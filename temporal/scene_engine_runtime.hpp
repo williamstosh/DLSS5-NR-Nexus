@@ -122,20 +122,21 @@ struct ScreenState {
   bool scaled = false, jitter = false, bias = false;
   bool scene = false;
   float vertical_focal = 0.f;  // A perspective lens, not a frame transform.
+  bool orthographic = false;
 };
 
 // The rendering add-on and source Bridge link the engine controllers. A
 // consumer (the Carrier itself) must never operate the game's camera.
 struct ScreenDriver {
-  bool (*present)(const ScreenFrame&) noexcept = nullptr;
+  bool (*present)(const ScreenFrame&, ScreenState*) noexcept = nullptr;
   void (*release)(uintptr_t) noexcept = nullptr;
   ScreenState (*applied)(HWND) noexcept = nullptr;
   bool (*offset)(uint32_t, uint32_t, float&, float&) noexcept = nullptr;
 };
 inline ScreenDriver driver;
 
-inline bool Present(const ScreenFrame& frame) noexcept {
-  return driver.present && driver.present(frame);
+inline bool Present(const ScreenFrame& frame, ScreenState* applied = nullptr) noexcept {
+  return driver.present && driver.present(frame, applied);
 }
 
 inline void Release(uintptr_t owner = 0) noexcept {

@@ -179,6 +179,7 @@ struct Control {
     pace.Present(now);
     unity::WantVectors(frame.NeedsUnityVectors());
     const auto last = unity::Last();
+    state.orthographic = last.lensKnown && last.orthographic;
     state.vertical_focal = last.lensKnown && !last.orthographic && last.fovDegrees >= 5.f && last.fovDegrees <= 170.f
         ? 1.f / std::tan(last.fovDegrees * std::numbers::pi_v<float> / 360.f) : 0.f;
     // Only ask for a smaller camera on a route which processes that
@@ -311,7 +312,7 @@ void OnUnitySceneEvent() noexcept {
   if (current.scene) current.scene(current.owner, current.sequence);
 }
 
-bool Update(const ScreenFrame& input) noexcept {
+bool Update(const ScreenFrame& input, ScreenState* applied) noexcept {
   auto frame = input;
   std::lock_guard lock(control_mutex);
   if (control.frame.owner && frame.owner != control.frame.owner) {
@@ -365,6 +366,7 @@ bool Update(const ScreenFrame& input) noexcept {
       if (!unity::Busy() && control.pace.SteadyMs(GetTickCount64()) >= policy::kUnitySteadyMs
           && unity::AskCamera(frame.window)) control.camera_asked = true;
     }
+    if (applied) *applied = control.state;
     return true;
   }
   if (!control.frame.owner && !fg::PinRuntimeCallback()) return false;
@@ -383,6 +385,7 @@ bool Update(const ScreenFrame& input) noexcept {
     control.Internal(scale);
   }
 #endif
+  if (applied) *applied = control.state;
   return true;
 }
 

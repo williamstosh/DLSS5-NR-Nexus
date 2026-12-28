@@ -815,6 +815,9 @@ int Run(Session* session) {
     };
     if (SceneChannel(route) && !redraw) {
       SceneDeliveryEx extra{};
+      const auto lens = scene_requests.Lens(*session, selected);
+      extra.projection = lens.kind;
+      extra.vertical_focal = lens.vertical_focal;
       auto& scene = extra.scene;
       scene.depth = {.key = {identity.generation, identity.sequence, identity.display_epoch},
                      .application = chain.Get(), .application_color = copy.back_buffer.Get(),
