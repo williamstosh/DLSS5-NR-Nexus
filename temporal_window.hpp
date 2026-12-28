@@ -4625,6 +4625,28 @@ inline void AfterIndependentWindowFrame(
 #if defined(NR_NEXUS_DEV_CONTROL)
   if constexpr (std::is_same_v<Source, temporal_dxgi::Dx12SourceFrame>) {
     namespace trace = temporal_backend::xefg_stage_timing;
+    namespace gui = host_gui_dx12::internal;
+    auto& capture = gui::gui_progress;
+    if (matched && receipt->result == temporal_backend::WindowResult::HOST_GUI_FAILED && bridge::IsCarrierProcess()) {
+      static std::atomic_flag reported{};
+      if (!reported.test_and_set(std::memory_order_relaxed)) {
+        GuardHook([&] {
+          temporal_dxgi::DevHostGuiFailure failure{};
+          UINT bytes = sizeof(failure);
+          const bool known = SUCCEEDED(source->application->GetPrivateData(temporal_dxgi::DEV_HOST_GUI_FAILURE, &bytes, &failure))
+              && bytes == sizeof(failure);
+          failure.stage[sizeof(failure.stage) - 1] = 0;
+          std::ostringstream message;
+          message << "Carrier DX12 host GUI failed: generation=" << source->buffer_generation
+                  << " attempt=" << source->application_attempt << " engine=" << engine
+                  << " frontend=" << (known ? failure.stage : "unknown")
+                  << " capture=" << (capture.frontend == source->application ? capture.stage : "unobserved")
+                  << " last_clone=" << gui::gui_clone.load(std::memory_order_relaxed);
+          Log(reshade::log::level::info, message.str());
+        });
+      }
+    }
+    if (capture.frontend == source->application) capture = {};
     if (matched && (engine == 1u || engine == kDlssMfgEngine) && !UsesVfgGenerator(engine) && trace::Enabled()) {
       TraceLoggingWrite(trace::Provider(), "StandaloneXeFGDx12ApplicationPresent", TraceLoggingLevel(5),
           TraceLoggingUInt64(reinterpret_cast<uintptr_t>(source->application), "Frontend"),

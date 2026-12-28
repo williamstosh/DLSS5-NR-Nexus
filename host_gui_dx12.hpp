@@ -11,6 +11,9 @@
 
 #include <algorithm>
 #include <array>
+#if defined(NR_NEXUS_DEV_CONTROL)
+#include <atomic>
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -165,6 +168,9 @@ inline bool AddStockGuiCoverage(D3D12_SHADER_BYTECODE shader, std::array<uint32_
   return true;
 }
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+static std::atomic<const char*> gui_clone{"no_hook"};
+#endif
 static HRESULT STDMETHODCALLTYPE OnCreateGraphicsPipeline(
     ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* description, REFIID iid, void** output) noexcept {
   const auto caller_address = _ReturnAddress();
@@ -172,6 +178,9 @@ static HRESULT STDMETHODCALLTYPE OnCreateGraphicsPipeline(
   const auto result = create(device, description, iid, output);
   if (FAILED(result) || output == nullptr || *output == nullptr || description == nullptr
       || iid != __uuidof(ID3D12PipelineState) || !IsStockGui(*description)) return result;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  gui_clone.store("module", std::memory_order_relaxed);
+#endif
   HMODULE caller = nullptr;
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                           reinterpret_cast<LPCWSTR>(caller_address), &caller)
@@ -181,6 +190,9 @@ static HRESULT STDMETHODCALLTYPE OnCreateGraphicsPipeline(
   if (precision.RTVFormats[0] == DXGI_FORMAT_R10G10B10A2_UNORM) {
     precision.RTVFormats[0] = HDR_LAYER_FORMAT;
   } else {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    gui_clone.store("shader", std::memory_order_relaxed);
+#endif
     if (!AddStockGuiCoverage(precision.PS, &sdr_shader)) return result;
     precision.PS = {sdr_shader.data(), sizeof(sdr_shader)};
     precision.NumRenderTargets = 2;
@@ -191,8 +203,14 @@ static HRESULT STDMETHODCALLTYPE OnCreateGraphicsPipeline(
   // A cached blob is tied to the original descriptor, including RTV format.
   precision.CachedPSO = {};
   ComPtr<ID3D12PipelineState> clone;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  gui_clone.store("create", std::memory_order_relaxed);
+#endif
   if (SUCCEEDED(create(device, &precision, IID_PPV_ARGS(&clone)))) {
     static_cast<ID3D12PipelineState*>(*output)->SetPrivateDataInterface(PRECISION_GUI_PSO, clone.Get());
+#if defined(NR_NEXUS_DEV_CONTROL)
+    gui_clone.store("created", std::memory_order_relaxed);
+#endif
   }
   return result;
 }
@@ -438,6 +456,15 @@ static std::map<reshade::api::effect_runtime*, std::shared_ptr<Storage>> storage
 // Stock on_present, ImGui callbacks and native immediate-list submission run
 // synchronously on the same thread. The registry keeps GPU storage across turns.
 static thread_local Attempt attempt;
+#if defined(NR_NEXUS_DEV_CONTROL)
+// Begin, submission and Present run on the host's recording thread. Keep no
+// COM reference to the back buffer or its frontend after the host callback.
+struct GuiProgress {
+  IDXGISwapChain4* frontend = nullptr;
+  const char* stage = "unobserved";
+};
+static thread_local GuiProgress gui_progress;
+#endif
 
 static void End(const ImDrawList* list, const ImDrawCmd* command) noexcept {
   if (attempt.slot == nullptr || attempt.recording_complete || list != attempt.foreground
@@ -458,6 +485,9 @@ static void End(const ImDrawList* list, const ImDrawCmd* command) noexcept {
     BeginPass(attempt.pass_commands.Get(), target);
   }
   attempt.recording_complete = true;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  gui_progress.stage = "not_submitted";
+#endif
   // The host still owns this buffer during this Present. Do not add a
   // back-buffer reference that can survive into a subsequent ResizeBuffers.
   attempt.base.Reset();
@@ -477,11 +507,18 @@ static void Begin(const ImDrawList* list, const ImDrawCmd* command) noexcept try
   attempt.draw.buffer_index = buffer_index;
   attempt.draw.complete_base = attempt.base.Get();
   attempt.ticket = attempt.callbacks.observe(attempt.draw, attempt.callbacks.context);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  if (!attempt.ticket) gui_progress.stage = "no_ticket";
+  else if (attempt.admission) gui_progress.stage = FAILED(buffer_result) ? "get_buffer" : "direct_queue";
+#endif
   if (attempt.ticket == 0) return;
   if (!attempt.admission) return;
   if (FAILED(buffer_result) || queue == nullptr || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT)
     return;
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+  gui_progress.stage = "runtime_buffer";
+#endif
   // ReShade resolves to an intermediate for MSAA and X8 formats. The accepted
   // formats all use the actual DXGI buffer and a non-sRGB GUI RTV in 6.8.
   auto* api_commands = api_queue->get_immediate_command_list();
@@ -491,14 +528,23 @@ static void Begin(const ImDrawList* list, const ImDrawCmd* command) noexcept try
     return;
   auto* commands = reinterpret_cast<ID3D12GraphicsCommandList*>(api_commands->get_native());
   NativeFromReShadeProxy(&commands);
+#if defined(NR_NEXUS_DEV_CONTROL)
+  gui_progress.stage = "commands_or_format";
+#endif
   if (commands == nullptr || commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
   const auto description = attempt.base->GetDesc();
   if (GuiFormat(description) == DXGI_FORMAT_UNKNOWN) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  gui_progress.stage = !attempt.pipeline_list ? "no_pipeline_list" : !attempt.bound_pipeline ? "no_bound_pso" : "no_precision_pso";
+#endif
   auto precision_pipeline = attempt.PrecisionPipeline(commands);
   if (precision_pipeline == nullptr) {
     if (attempt.bound_pipeline == nullptr) return;
     return;
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  gui_progress.stage = "device";
+#endif
   ComPtr<ID3D12Device> device, list_device, image_device;
   if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device)))
       || FAILED(commands->GetDevice(IID_PPV_ARGS(&list_device)))
@@ -510,6 +556,9 @@ static void Begin(const ImDrawList* list, const ImDrawCmd* command) noexcept try
   // ImGui::Render has now added the software cursor. Moving the empty tail
   // marker within the as-yet unvisited foreground list keeps it after every
   // real draw, including cursor draws added after reshade_overlay.
+#if defined(NR_NEXUS_DEV_CONTROL)
+  gui_progress.stage = "end_marker";
+#endif
   auto& tail = attempt.foreground->CmdBuffer;
   const auto close = std::ranges::find_if(tail, [runtime](const ImDrawCmd& entry) {
     return entry.UserCallback == &End && entry.UserCallbackData == runtime;
@@ -517,6 +566,9 @@ static void Begin(const ImDrawList* list, const ImDrawCmd* command) noexcept try
   if (close == tail.end()) return;
   std::rotate(close, close + 1, tail.end());
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+  gui_progress.stage = "storage_init";
+#endif
   auto storage = attempt.storage;
   if (storage == nullptr || storage->queue.Get() != queue || storage->description.Width != description.Width
       || storage->description.Height != description.Height || storage->description.Format != description.Format) {
@@ -529,6 +581,9 @@ static void Begin(const ImDrawList* list, const ImDrawCmd* command) noexcept try
     }
     attempt.storage = storage;
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  gui_progress.stage = "storage_slot";
+#endif
   auto* slot = storage->Acquire();
   if (slot == nullptr) return;
   slot->gui_precision_pipeline = std::move(precision_pipeline);
@@ -545,6 +600,9 @@ static void Begin(const ImDrawList* list, const ImDrawCmd* command) noexcept try
   attempt.host_commands = api_commands;
   attempt.commands = commands;
   attempt.slot = slot;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  gui_progress.stage = "not_closed";
+#endif
   if (attempt.pass_commands != nullptr) {
     attempt.pass_commands->EndRenderPass();
   } else {
@@ -591,6 +649,9 @@ inline bool InstallPipelineCapture(ID3D12Device* device, HMODULE reshade_host) n
   try {
     size_t failed = 0;
     if (detour_guard::AttachAll(hooks, &failed) == hooks.size()) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      gui_clone.store("no_stock_pso", std::memory_order_relaxed);
+#endif
       create_graphics_pipeline_target = target;
       return true;
     }
@@ -660,6 +721,10 @@ inline void Overlay(reshade::api::effect_runtime* runtime, const Callbacks& call
              .storage = std::move(storage),
              .admission = submission_observed && callbacks.publish != nullptr && background != foreground
                           && (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) == 0};
+#if defined(NR_NEXUS_DEV_CONTROL)
+  gui_progress = {front.Get(), !submission_observed ? "queue_tracking" : !callbacks.publish ? "no_publisher"
+      : background == foreground ? "draw_lists" : !attempt.admission ? "viewports" : "not_drawn"};
+#endif
   background->AddCallback(&Begin, runtime);
   auto& commands = background->CmdBuffer;
   const auto opening = std::ranges::find_if(commands, [runtime](const ImDrawCmd& entry) {
@@ -709,7 +774,13 @@ inline void OnSubmitted(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList
       })) return;
   const auto frame = std::exchange(attempt, {});
   auto* slot = frame.slot;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  gui_progress.stage = "producer_signal";
+#endif
   if (!slot->SignalProducer(queue)) return;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  gui_progress.stage = !publish_allowed ? "unsafe_submission" : !frame.recording_complete ? "not_closed" : "publish";
+#endif
   if (!publish_allowed || !frame.recording_complete) {
     return;
   }
@@ -722,6 +793,9 @@ inline void OnSubmitted(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList
                                                 .reader_fence = slot->reader.Get(),
                                                 .value = slot->value}, frame.callbacks.context)) {
     slot->readers_through = slot->value;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    gui_progress.stage = "published";
+#endif
   }
 }
 

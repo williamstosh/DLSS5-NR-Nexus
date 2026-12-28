@@ -60,6 +60,15 @@ inline constexpr GUID NATIVE_SL_HDR_TRANSPORT{0xec7bea21, 0x8180, 0x4139, {0xa4,
 inline constexpr uint32_t NATIVE_SL_HDR_TRANSPORT_VERSION = 1;
 inline constexpr char SUPPORTS_NATIVE_SL_HDR_TRANSPORT[] = "NexusTemporalSupportsNativeSlHdrTransport";
 
+#if defined(NR_NEXUS_DEV_CONTROL)
+// A DEV companion reports the failed check on the same submitted callback.
+// The normal observation, lease and public frame ABI stay unchanged.
+inline constexpr GUID DEV_HOST_GUI_FAILURE{0xccb212db, 0xd2a1, 0x469d, {0x8e, 0xf5, 0x62, 0xc9, 0xc4, 0x24, 0x1a, 0xff}};
+struct DevHostGuiFailure {
+  char stage[32]{};
+};
+#endif
+
 inline constexpr DXGI_FORMAT PresentationFormat(DXGI_FORMAT format) noexcept {
   return format == DXGI_FORMAT_B8G8R8A8_UNORM ? DXGI_FORMAT_R8G8B8A8_UNORM : format;
 }
@@ -433,6 +442,10 @@ class FrontendDx12 final : public IDXGISwapChain4 {
   bool host_gui_separate_fp16 = false;
   HostGuiObservationDx12 host_gui_observation;
   HostGuiLeaseDx12 host_gui_capture;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  const char* gui_check = "unobserved";
+  std::atomic<const char*> gui_failure{nullptr};
+#endif
 
  public:
   bool initialized = false;
@@ -781,6 +794,10 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     const bool potential_hdr_gui = hdr && host_gui_separate_fp16
         && (record_hdr_host_gui != nullptr || (color_space == hdr_target.color_space && description.Format == application_format));
     if (video || (hdr && !potential_hdr_gui)) return 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    gui_check = !draw.complete_base ? "draw_buffer" : !draw.queue ? "draw_queue"
+        : host_gui_capture.reader ? "previous_reader" : "draw_format";
+#endif
     if (draw.complete_base == nullptr || draw.queue == nullptr || host_gui_capture.reader != nullptr
         || (!potential_hdr_gui && description.Format != (nvidia_vfg_output ? application_format : PresentationFormat(application_format)))) return 0;
 #ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
@@ -790,12 +807,21 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     if (functions.prepare == &NexusTemporalPrepareWindowDx12 && description.Format != application_format) return 0;
 #endif
     if (draw.queue != queue.Get()) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      gui_check = "queue_identity";
+#endif
       ComPtr<IUnknown> observed_queue, presentation_queue;
       if (FAILED(draw.queue->QueryInterface(IID_PPV_ARGS(&observed_queue))) || FAILED(queue.As(&presentation_queue))
           || observed_queue != presentation_queue) return 0;
     }
     ComPtr<ID3D12Resource> buffer;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    gui_check = "buffer_identity";
+#endif
     if (FAILED(GetBuffer(draw.buffer_index, IID_PPV_ARGS(&buffer))) || draw.complete_base != buffer.Get()) return 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    gui_check = "capture_missing";
+#endif
     host_gui_observation.ticket = ++next_host_gui_ticket;
     return host_gui_observation.ticket;
   }
@@ -806,6 +832,9 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     // its layer owned only by the host's actual producer fence; there is no
     // second read to publish or retire on the frame-generation consumer.
     if (host_gui_baked_color) return false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    gui_check = "publish_identity_or_fence";
+#endif
     const auto& observed = host_gui_observation;
     if (frame.draw.frontend != this || !initialized || !AllowsPreparation()
         || pending || begin_resize_failed || end_resize_pending
@@ -830,6 +859,9 @@ class FrontendDx12 final : public IDXGISwapChain4 {
     auto layer_format = host_gui_separate_fp16 ? DXGI_FORMAT_R16G16B16A16_FLOAT : description.Format;
 #ifdef NR_NEXUS_TEMPORAL_DXGI_EXPORTS
     if (functions.prepare == &NexusTemporalPrepareWindowDx12) layer_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+#endif
+#if defined(NR_NEXUS_DEV_CONTROL)
+    gui_check = "publish_extent_or_format";
 #endif
     if (!matches(frame.clean_fx, application_format) || !matches(frame.layer, layer_format)) return false;
     host_gui_capture = {.clean_fx = frame.clean_fx, .layer = frame.layer,
@@ -1762,6 +1794,19 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
           frame.ui = nullptr;
           functions.prepare(window_owner, &frame, &pending_receipt);
         } else {
+#if defined(NR_NEXUS_DEV_CONTROL)
+          // All earlier predicates passed if the original queue wait failed.
+          const char* failed = gui_check;
+          if (gui.ticket != 0 && host_gui_capture.ticket == gui.ticket) {
+            if (slot.host_gui.reader) failed = "slot_reader";
+            else if (gui.application_color != reinterpret_cast<uintptr_t>(application.Get())) failed = "application_color";
+            else if (!full_source) failed = "partial_present";
+            else if (frame.ui != nullptr) failed = "source_ui";
+            else if (frame.media.identified) failed = "source_media";
+            else failed = "producer_wait";
+          }
+          gui_failure.store(failed, std::memory_order_relaxed);
+#endif
           if (xefg_handoff.select_base != nullptr) {
             frame.enabled = false;
             functions.prepare(window_owner, &frame, &pending_receipt);
@@ -2081,6 +2126,15 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
   HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID name, UINT size, const void* data) override { return swapchain->SetPrivateData(name, size, data); }
   HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID name, const IUnknown* value) override { return swapchain->SetPrivateDataInterface(name, value); }
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID name, UINT* size, void* data) override {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (name == DEV_HOST_GUI_FAILURE) {
+      const auto* failed = gui_failure.load(std::memory_order_relaxed);
+      if (!failed) return DXGI_ERROR_NOT_FOUND;
+      DevHostGuiFailure status{};
+      strcpy_s(status.stage, failed);
+      return backend::ReadVideoProperty(size, data, status);
+    }
+#endif
     if (name == bridge::CARRIER_LATENCY_OWNER_DXGI && carrier_latency != nullptr) {
       return backend::ReadVideoProperty(size, data, carrier_latency(window_owner, nullptr));
     }
