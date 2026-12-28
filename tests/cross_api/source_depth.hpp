@@ -37,6 +37,7 @@ struct DepthSchedule {
   uint32_t samples = 0;
   bool reversed = false;
   bool camera = false;
+  bool mapped_camera = false;
 
   uint32_t SampleCount() const { return samples ? samples : 1; }
   double NearDepth() const { return (reversed ? 0.8 : 0.2) * viewport_max; }
@@ -77,14 +78,18 @@ struct DepthScene {
   }
 
   template <typename Buffer>
-  void BindCamera(auto* context, Buffer* buffer, Size size, Pattern::Box box, bool reversed) {
-    const auto camera = Matrices(size, box, reversed);
-    context->UpdateSubresource(buffer, 0, nullptr, &camera, 0, 0);
+  void BindCamera(auto* context, Buffer* buffer) {
     context->VSSetConstantBuffers(1, 1, &buffer);
     Microsoft::WRL::ComPtr<Buffer> bound_camera;
     context->VSGetConstantBuffers(1, 1, &bound_camera);
     Check(bound_camera.Get() == buffer, "unexpected VS camera binding");
     ++camera_frames;
+  }
+
+  void BindCamera(auto* context, auto* buffer, Size size, Pattern::Box box, bool reversed) {
+    const auto camera = Matrices(size, box, reversed);
+    context->UpdateSubresource(buffer, 0, nullptr, &camera, 0, 0);
+    BindCamera(context, buffer);
   }
 
   static Microsoft::WRL::ComPtr<ID3DBlob> Compile(bool complementary = false, bool reversed = false,

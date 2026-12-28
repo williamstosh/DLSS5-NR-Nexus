@@ -610,6 +610,9 @@ int RunSource(int argc, wchar_t** argv) {
       } else if (option == L"--depth-camera") {
         Check(!depth.camera, "duplicate --depth-camera");
         depth.camera = true;
+      } else if (option == L"--mapped-depth-camera") {
+        Check(!depth.mapped_camera, "duplicate --mapped-depth-camera");
+        depth.mapped_camera = true;
       } else if (option == L"--depth-samples") {
         Check(!depth.samples, "duplicate --depth-samples");
         depth.samples = number(1, 8);
@@ -732,6 +735,8 @@ int RunSource(int argc, wchar_t** argv) {
     const bool single_depth = depth9 || depth_gl || api == L"dx12" || api == L"vk";
     Check(!depth.enabled || ((dx10 || api == L"dx11" || single_depth) && !switch_at && abrupt_at == UINT32_MAX),
           "--depth-scene requires a single supported source and a clean exit");
+    Check(!depth.mapped_camera || (depth.camera && api == L"dx11"),
+          "--mapped-depth-camera requires DX11 --depth-camera");
     Check(camera_phase == UINT32_MAX || (depth.camera && api == L"dx11" && !still && !depth.gap_at && fps == 60),
           "--camera-phase requires the continuous DX11 camera fixture at 60 fps");
     Check(!depth.camera || (depth.enabled && (dx10 || api == L"dx11" || api == L"dx12" || api == L"vk")
@@ -1102,6 +1107,9 @@ int RunSource(int argc, wchar_t** argv) {
                   depth.reversed ? "GREATER" : "LESS", depth.reversed ? 0u : 1u,
                   depth.NearDepth(), depth.FarDepth(), depth.gap_at, depth.gap_frames);
       if (depth.camera) std::printf(",\"depth_camera\":true");
+      if (depth.mapped_camera) {
+        std::printf(",\"mapped_depth_camera\":true");
+      }
       if (dx10 || single_depth) std::printf(",\"depth_samples\":%u", scene_depth(renderer.get()).samples);
       if (depth.complementary) std::printf(",\"depth_complementary\":true");
       if (depth.ObserveViewport()) {

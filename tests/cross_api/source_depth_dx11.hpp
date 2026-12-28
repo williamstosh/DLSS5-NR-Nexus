@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 
 #include "source_depth.hpp"
 
@@ -43,6 +44,10 @@ class Dx11DepthScene : public DepthScene {
       if (schedule.camera) {
         auto camera_desc = desc;
         camera_desc.ByteWidth = static_cast<UINT>(sizeof(Camera));
+        if (schedule.mapped_camera) {
+          camera_desc.Usage = D3D11_USAGE_DYNAMIC;
+          camera_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        }
         CheckHr(device->CreateBuffer(&camera_desc, nullptr, &camera_), "CreateBuffer(depth camera)");
       }
       CD3D11_DEPTH_STENCIL_DESC state(D3D11_DEFAULT);
@@ -91,7 +96,16 @@ class Dx11DepthScene : public DepthScene {
       context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
       context->VSSetShader(shader_.Get(), nullptr, 0);
       context->VSSetConstantBuffers(0, 1, bounds_.GetAddressOf());
-      if (camera_) BindCamera(context, camera_.Get(), size, box, schedule.reversed);
+      if (schedule.mapped_camera) {
+        const auto camera = Matrices(size, box, schedule.reversed);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        CheckHr(context->Map(camera_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped), "Map(depth camera)");
+        std::memcpy(mapped.pData, &camera, sizeof(camera));
+        context->Unmap(camera_.Get(), 0);
+        BindCamera(context, camera_.Get());
+      } else if (camera_) {
+        BindCamera(context, camera_.Get(), size, box, schedule.reversed);
+      }
       context->PSSetShader(nullptr, nullptr, 0);
       context->RSSetState(nullptr);
       context->RSSetViewports(1, &viewport);

@@ -97,6 +97,9 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
         }
         $options += '--scene-fields'
     }
+    if ($BridgeSource -and $MappedDepthCamera -and (!$DepthCamera -or $FixtureApi -ne 'dx11')) {
+        throw 'MappedDepthCamera requires a DX11 DepthCamera.'
+    }
     if ($BridgeSource -and ($SourceDepthDX9 -or $SourceDepthGL -or $SourceDepthDX10 -or $DevDepthDX10 -or $DepthSamples -or $DepthReversed -or
             $SourceDepthDX11 -or $DepthScene -or $DepthCamera -or $DepthGapAt -or $DepthGapFrames -or $DepthGapAction -or
             $DepthClearBeforePresent -or $null -ne $DepthViewportMax -or $DepthComplementary -or $DevDepthDX11 -or $DevDepthDX11Gpu)) {
@@ -140,6 +143,7 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
         if ($DevDepthDX11Gpu) { $source += 'DevDepthDX11Gpu=1' }
         if ($DepthScene) { $options += '--depth-scene' }
         if ($DepthCamera) { $options += '--depth-camera' }
+        if ($MappedDepthCamera) { $options += '--mapped-depth-camera' }
         if ($DepthSamples) { $options += @('--depth-samples',$DepthSamples) }
         if ($DepthReversed) { $options += '--depth-reversed' }
         if ($DepthClearBeforePresent) { $options += '--depth-clear-before-present' }
@@ -379,7 +383,7 @@ function Assert-PipelineSceneFields($Events, [string]$FixtureApi = 'dx11') {
 function Assert-PipelineDepthScene($Events, [int]$GapAt, [int]$GapFrames, [int]$ResizeAt, [string]$GapAction,
                                    [bool]$ClosingClear, [Nullable[double]]$ViewportMax, [bool]$Complementary,
                                    [string]$FixtureApi = 'dx11', [int]$DepthSamples, [bool]$Reversed, [int]$RestoreAt,
-                                   [bool]$Camera) {
+                                   [bool]$Camera, [bool]$MappedCamera) {
     $first = $Events[0]
     $last = $Events[-1]
     $samples = @($Events | Where-Object event -CEQ 'depth_scene')
@@ -387,6 +391,9 @@ function Assert-PipelineDepthScene($Events, [int]$GapAt, [int]$GapFrames, [int]$
     if ($Camera -and ($first.depth_camera -isnot [bool] -or !$first.depth_camera -or
             $last.depth_camera_frames -ne $expectedDraws)) {
         throw 'Missing VS camera binding on a depth scene frame.'
+    }
+    if ($MappedCamera -and ($first.mapped_depth_camera -isnot [bool] -or !$first.mapped_depth_camera)) {
+        throw 'Missing DX11 mapped camera upload mode.'
     }
     $dx10 = $FixtureApi -in 'dx10','dx10.1'
     $expectedSamples = if ($DepthSamples) { $DepthSamples } else { 1 }

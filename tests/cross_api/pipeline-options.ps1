@@ -37,6 +37,8 @@ try {
                        @{ Api='dx12'; SceneFields=$true; DepthScene=$true; DepthCamera=$true },
                        @{ Signal='hdr10'; SceneFields=$true }, @{ SceneFields=$true; SwitchAt=10 },
                        @{ DepthCamera=$true }, @{ Api='gl'; DepthScene=$true; DepthCamera=$true },
+                       @{ DepthScene=$true; MappedDepthCamera=$true },
+                       @{ Api='dx10'; DepthScene=$true; DepthCamera=$true; MappedDepthCamera=$true },
                        @{ Signal='hdr10'; DepthScene=$true; DepthCamera=$true },
                        @{ Api='dx12'; AutoResizeClient=$true }, @{ Api='dx9'; AutoResizeClient=$true },
                        @{ AutoResizeClient=$true; SwitchAt=10 }, @{ IdleProbe=$true; AutoResizeClient=$true },
@@ -144,6 +146,9 @@ try {
         if (($camera.arguments -join ' ') -cne '--depth-scene --depth-camera --depth-gap-at 3 --depth-gap-frames 2' -or
                 $camera.source -match 'Depth|Camera') { throw 'Camera motion must only change the source scene.' }
     }
+    $mapped = & $inspect -OutputDirectory $directory -Api dx11 -DepthScene -DepthCamera -MappedDepthCamera -DepthGapAt 3 -DepthGapFrames 2
+    if (($mapped.arguments -join ' ') -cne '--depth-scene --depth-camera --mapped-depth-camera --depth-gap-at 3 --depth-gap-frames 2' -or
+            $mapped.source -match 'Depth|Camera') { throw 'Mapped camera uploads must only change the DX11 fixture.' }
     foreach ($apiName in 'dx12','vk') {
         $plan = & $inspect -OutputDirectory $directory -Api $apiName -DepthScene -DepthSamples 1 -DepthReversed -DepthGapAt 3 -DepthGapFrames 2
         if (($plan.arguments -join ' ') -cne '--depth-scene --depth-samples 1 --depth-reversed --depth-gap-at 3 --depth-gap-frames 2') {
@@ -180,6 +185,12 @@ try {
     $cameraRows[0] | Add-Member -NotePropertyName depth_camera -NotePropertyValue $true
     $cameraRows[-1] | Add-Member -NotePropertyName depth_camera_frames -NotePropertyValue 5
     Assert-PipelineDepthScene $cameraRows 3 2 4 -Camera $true
+    $cameraRows[0] | Add-Member -NotePropertyName mapped_depth_camera -NotePropertyValue $false
+    $rejected = $false
+    try { Assert-PipelineDepthScene $cameraRows 3 2 4 -Camera $true -MappedCamera $true } catch { $rejected = $true }
+    if (!$rejected) { throw 'Accepted an unmapped camera as a WRITE_DISCARD upload.' }
+    $cameraRows[0].mapped_depth_camera = $true
+    Assert-PipelineDepthScene $cameraRows 3 2 4 -Camera $true -MappedCamera $true
     $cameraRows[-1].depth_camera_frames = 4
     $rejected = $false
     try { Assert-PipelineDepthScene $cameraRows 3 2 4 -Camera $true } catch { $rejected = $true }

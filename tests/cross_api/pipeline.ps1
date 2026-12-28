@@ -37,6 +37,7 @@ param(
     [switch]$DepthScene,
     [switch]$SceneFields,
     [switch]$DepthCamera,
+    [switch]$MappedDepthCamera,
     [ValidateRange(0,1)][int]$CameraPhase = -1,
     [ValidateSet(1,2,4,8)][int]$DepthSamples,
     [switch]$DepthReversed,
@@ -451,7 +452,7 @@ try {
     if ($DepthScene) {
         Assert-PipelineDepthScene $events $DepthGapAt $DepthGapFrames $ResizeAt $DepthGapAction `
             $DepthClearBeforePresent.IsPresent $DepthViewportMax $DepthComplementary.IsPresent `
-            $sourceApi $DepthSamples $DepthReversed.IsPresent $ResizeRestoreAt $DepthCamera.IsPresent
+            $sourceApi $DepthSamples $DepthReversed.IsPresent $ResizeRestoreAt $DepthCamera.IsPresent $MappedDepthCamera.IsPresent
     }
     $sourceLog = Get-Content -LiteralPath (Join-Path $directory 'ReShade.log') -Raw
     $apiName = switch ($Api) { 'dx9ex' {'dx9'} 'dx9on12' {'dx9'} 'dx10.1' {'dx10'} 'gl' {'opengl'} 'vk' {'vulkan'} default {$Api} }
