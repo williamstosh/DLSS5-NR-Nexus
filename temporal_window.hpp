@@ -510,6 +510,21 @@ inline void RetirePresentSrEdit(PresentStream& stream) {
   stream.dlaa_amd_analysis = {};
 }
 
+// The final image of an embedded upscaler can pass through game post FX
+// without a backbuffer copy. Its committed display extent identifies the
+// single presentation view independently of any NR or FG guide reader.
+inline void BindEmbeddedSrOutput(PresentStream& stream, const temporal_guides::Frame& application) {
+  auto& receipt = stream.present_sr_activity;
+  const auto& write = receipt.observation;
+  if (!write.temporal_output12 || receipt.MatchesOutput() || application.output != stream.application_output
+      || write.returned_ns <= stream.standalone_source_begin_ns || write.returned_ns > stream.application_time_ns
+      || application.region != temporal_guides::Rect{0, 0, write.size.output_width, write.size.output_height}) return;
+  const auto owner = output_framerate::UniquePresentOwner(application.output.device);
+  if (owner && write.owner == owner && output_framerate::ResolveRegisteredPresentOutput(owner) == application.output) {
+    receipt.output_matched = true;
+  }
+}
+
 inline bool HasPresentSrActivity(const PresentStream& stream, bool d3d11,
                                  IUnknown* color = nullptr, IUnknown* context11 = nullptr,
                                  const PresentGuideSet** matched = nullptr) {
@@ -523,30 +538,48 @@ inline bool HasPresentSrActivity(const PresentStream& stream, bool d3d11,
       && stream.last_native12.observation.returned_ns > stream.standalone_source_begin_ns
       && LastConfirmedNativeOutput12(stream, stream.application_time_ns)) return true;
 
-  // An ordered reader is a candidate until the existing selector confirms
-  // the current source, its queue submission and any SDK frame evidence.
+  // Game SDK captures follow a successful call. Embedded inputs can also
+  // be saved on a failed replacement, so use its actual commit receipt.
+  const auto delivered = [&](const PresentGuideSet& capture) {
+    if (capture.contract.sr_binding.source != sr::Source::TEMPORAL) return true;
+    const auto& write = activity.observation;
+    return write.temporal_output12 && write.temporal_output12 == capture.sr_source.resource
+        && write.temporal_recording12 == capture.sr_recording
+        && CurrentSrActivity(stream, activity, output_framerate::FindPresentColorOwnerForRoute(stream.application_output),
+                             d3d11, configuration);
+  };
   bool ordered = false;
   for (const auto& capture : present_guide_sets) {
     if (!capture.serial || !capture.sr_sequence || capture.d3d11 != d3d11 || capture.sr_configuration != configuration
         || reinterpret_cast<uintptr_t>(capture.device_identity) != stream.application_output.device
         || capture.captured_ns <= stream.standalone_source_begin_ns || capture.captured_ns > stream.application_time_ns) continue;
-    if (capture.output == stream.application_output && capture.CurrentSrSource()) {
-      if (capture.contract.sr_binding.source == sr::Source::TEMPORAL && capture.sr_recording
-          && !capture.sr_recording->submitted.load()) continue;
+    if (capture.output == stream.application_output && capture.CurrentSrSource() && delivered(capture)) {
       if (matched) *matched = &capture;
       return true;
     }
     // A view can be bound between the SDK recording and this Present.
     if (!d3d11 && !capture.output && capture.sr_source.handle && capture.sr_source.resource_generation
-        && capture.CurrentSrSource() && output_framerate::FindSourceOutput(capture.sr_source) == stream.application_output)
+        && capture.CurrentSrSource() && output_framerate::FindSourceOutput(capture.sr_source) == stream.application_output
+        && delivered(capture))
       return true;
     ordered |= (d3d11 ? capture.dx11_ordered_sr_output : capture.dx12_ordered_sr_output) == stream.application_output;
   }
   if (!ordered || !color) return false;
   const auto* selected = SelectStandaloneNativeGuides(stream, color,
       d3d11 ? context11 : stream.standalone_dx12_queue.Get(), d3d11);
+  if (!selected || !delivered(*selected)) return false;
+  // An ordinary NR reader accepts private M/D from an intermediate. Its
+  // textures alone do not establish which picture was presented.
+  if (!d3d11 && selected->OrdinaryGuideReader() && !selected->native_copy_tail.sealed) {
+    Microsoft::WRL::ComPtr<ID3D12Resource> image;
+    const auto buffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color));
+    if (!selected->SingleViewSameQueueScene(buffer)
+        && (FAILED(color->QueryInterface(IID_PPV_ARGS(&image))) || !OrdinaryGuideFrameMatches12(*selected, stream, image.Get()))) {
+      return false;
+    }
+  }
   if (matched) *matched = selected;
-  return selected != nullptr;
+  return true;
 }
 
 // Delivery belongs to the current image. A retained TAA pass or usable
@@ -1995,15 +2028,13 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             .buffer_generation = generation, .application_attempt = ordinary->attempt.serial,
             .source_epoch = stream.temporal_epoch, .source_sequence = stream.application_sequence, .complete_scene = true};
       }
+      if (eligible) BindEmbeddedSrOutput(stream, *application);
       select_present_sr(eligible);
       const auto& embedded = stream.present_sr_activity;
-      const bool embedded_output = eligible && discovery_enabled && embedded.observation.temporal_output12
+      const bool embedded_write = eligible && discovery_enabled && embedded.observation.temporal_output12
           && CurrentSrActivity(stream, embedded, output_framerate::FindPresentColorOwnerForRoute(output),
                                false, configuration_generation.load(std::memory_order_relaxed))
-          && (embedded.MatchesOutput() || (selected_sr && selected_sr->contract.sr_binding.source == sr::Source::TEMPORAL
-              && selected_sr->sr_recording == embedded.observation.temporal_recording12
-              && selected_sr->sr_source.resource == embedded.observation.temporal_output12));
-      const bool embedded_write = embedded_output && !embedded.observation.original_sdk;
+          && (embedded.MatchesOutput() || (selected_sr && selected_sr->contract.sr_binding.source == sr::Source::TEMPORAL));
       if (embedded_write) {
         demand.sr = true;
         demand.sr_at_present = false;

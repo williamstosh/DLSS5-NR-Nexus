@@ -9493,6 +9493,35 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                 "successful SDK output before the first Present survives a same-frame SR enable with discovery off");
           current.standalone_source_begin_ns = current.application_time_ns;
           scene::SetEnabled(prior_scene);
+          native::ObserveProviderSrOutput(policy::FrameDx12{.source = policy::Source::TEMPORAL, .context = frontend,
+              .command_list = gpu.list.Get(), .output = {.resource = color.Get()}, .output_width = 8, .output_height = 8},
+              owner.device_identity, false, false, false);
+          current.application_time_ns = native::SteadyNowNs();
+          Check(native::ChoosePresentSr(current, false, true) == Choice::DLAA,
+                "retaining the game dispatch after a failed replacement cannot claim SR delivery");
+          {
+            // DispatchDx12 records a provider use before publishing its commit.
+            submission::TrackUse(gpu.list.Get(), native_motion.Get(), submission::UseKind::kProvider);
+            native::ObserveProviderSrOutput(policy::FrameDx12{.source = policy::Source::TEMPORAL, .context = frontend,
+                .command_list = gpu.list.Get(), .output = {.resource = native_motion.Get()},
+                .render_width = 4, .render_height = 4, .output_width = 8, .output_height = 8},
+                owner.device_identity, false, false, true);
+            current.application_time_ns = native::SteadyNowNs();
+            Check(native::ChoosePresentSr(current, false, true) == Choice::DLAA,
+                  "recording the game work does not submit it");
+            submit();
+            const auto& recording = current.present_sr_activity.observation.temporal_recording12;
+            Check(recording && recording->submitted.load(), "the embedded SR provider submission reached the queue");
+            Check(rate::UniquePresentOwner(output.device) == output, "the embedded view has one physical output");
+            native::BindEmbeddedSrOutput(current, {.output = output, .region = {0, 0, 4, 4}});
+            Check(native::ChoosePresentSr(current, false, true) == Choice::DLAA,
+                  "another display size is not the final embedded output");
+            native::BindEmbeddedSrOutput(current, {.output = output, .region = {0, 0, 8, 8}});
+            Check(native::ChoosePresentSr(current, false, true) == Choice::GAME_SR
+                      && !current.present_sr_activity.observation.exact_output,
+                  "a submitted display-sized embedded replacement needs neither an NR reader nor FG nor a final copy");
+            current.standalone_source_begin_ns = current.application_time_ns;
+          }
           Check(native::ChoosePresentSr(current, false, true) == Choice::DLAA
                     && native::ChoosePresentSr(current, false, false) == Choice::COLOR_UNAVAILABLE,
               "the same-size edit requires unclaimed application color");

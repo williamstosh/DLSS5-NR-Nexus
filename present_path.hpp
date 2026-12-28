@@ -3154,8 +3154,11 @@ inline void ObservePresentSrActivity(StandaloneSrObservation observation, const 
 template <typename Frame>
 inline void ObserveProviderSrOutput(const Frame& frame, const void* device, bool d3d11,
                                     bool original_guides11 = false, bool replaced = false) noexcept {
+  // An embedded match can publish M/D even when our replacement failed.
+  // Only the replacement has returned here. The game dispatch is still pending.
   if (!device || !frame.context || !frame.output.resource || !frame.output_width || !frame.output_height
-      || (frame.source != sr::Source::FFX && frame.source != sr::Source::XESS && frame.source != sr::Source::TEMPORAL)) return;
+      || (frame.source != sr::Source::FFX && frame.source != sr::Source::XESS
+          && !(frame.source == sr::Source::TEMPORAL && replaced))) return;
   StandaloneSrObservation observation{.configuration = configuration_generation.load(std::memory_order_relaxed),
       .returned_ns = SteadyNowNs(), .size = {frame.render_width, frame.render_height, frame.output_width, frame.output_height},
       .source = frame.source, .original_sdk = !replaced,
