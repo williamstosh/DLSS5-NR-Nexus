@@ -774,6 +774,7 @@ int Run(Session* session, SceneSlot* extension) {
     copy.scene_sample.source_jitter_known = facts.jitter_known;
     copy.scene_sample.source_other_motion = other.motion.texture != 0;
     copy.scene_sample.source_other_depth = other.depth.texture != 0;
+    copy.scene_sample.source_coverage = other.coverage != 0;
 #endif
     scene_requests.Filter(frame);
     view = {.key = {identity.generation, identity.sequence, identity.display_epoch},
@@ -962,6 +963,7 @@ int Run(Session* session, SceneSlot* extension) {
       }
 #if defined(NR_NEXUS_DEV_CONTROL)
       copy.scene_sample.imported = !decoded && imported;
+      copy.scene_sample.coverage_loaded = packet.coverage != nullptr;
       copy.scene_sample.decoded = decoded != nullptr;
       copy.scene_sample.depth = view.image != nullptr;
       copy.scene_sample.depth_reversed = view.history.reversed != 0;

@@ -2014,6 +2014,14 @@ struct GuideSubmission {
       delivery->native_motion_source = 0;
       delivery->discovered_sr_motion = false;
       const bool supplied = output.motion_ready && output.motion && motion_source == MotionSourceDx12::NATIVE;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (supplied && compose && masked) {
+        scene_feed::refinements.masked_submissions.fetch_add(1, std::memory_order_relaxed);
+        if (composed_motion && !composition.decoded_only) {
+          scene_feed::refinements.masked_compositions.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+#endif
       // A camera-only field, like a picture fit, may yield to a later
       // native vector on the same base frame.
       delivery->picture_motion = supplied && ((composed_motion && !composition.with_vectors) || (scene && !motion_input));

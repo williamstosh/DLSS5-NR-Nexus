@@ -1164,6 +1164,8 @@ inline Json SceneCapture(const Json& request) {
     result["refinements"] = {
         {"picture_layer_requests", counts.picture_requests.load(std::memory_order_relaxed)},
         {"picture_layer_bindings", counts.layered_bindings.load(std::memory_order_relaxed)},
+        {"masked_motion_submissions", counts.masked_submissions.load(std::memory_order_relaxed)},
+        {"masked_motion_compositions", counts.masked_compositions.load(std::memory_order_relaxed)},
         {"hudless_submissions", counts.hudless_submissions.load(std::memory_order_relaxed)},
         {"standing_hudless_submissions", counts.standing_submissions.load(std::memory_order_relaxed)}};
     // These controls only read atomic settings. Keep requested values separate

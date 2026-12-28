@@ -80,6 +80,7 @@ try {
             $null -ne $redraw.source_motion_format -or $null -ne $redraw.source_motion_reference -or
             $redraw.carrier_decoded -ne $false -or $redraw.carrier_depth -ne $false -or $redraw.source_game_reset -ne $false -or
             !$direct.source_decoded -or $direct.source_decoded_reference -ne 2 -or !$direct.source_scene_camera -or
+            !$direct.source_motion_coverage -or !$direct.carrier_coverage_loaded -or $scene.carrier_coverage_loaded -or
             !$direct.source_jitter_known -or !$direct.carrier_depth_loaded -or !$direct.carrier_imported -or
             !$scene.source_jitter_declared -or $scene.source_jitter_mixed -or !$direct.source_jitter_mixed -or
             !$scene.carrier_depth_raw_known -or $scene.carrier_depth_raw_reversed -ne $false -or !$scene.carrier_depth_raw_bottom_up -or

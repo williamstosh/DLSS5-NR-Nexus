@@ -70,6 +70,7 @@ inline bool UsePictureMotion() noexcept {
 struct RefinementCounts {
   std::atomic_uint64_t picture_requests{0}, layered_bindings{0};
   std::atomic_uint64_t hudless_submissions{0}, standing_submissions{0};
+  std::atomic_uint64_t masked_submissions{0}, masked_compositions{0};
 
   void Bound(bool used, const temporal_backend::SceneCompositionDx12& result) noexcept {
     if (used && result.layered) layered_bindings.fetch_add(1, std::memory_order_relaxed);

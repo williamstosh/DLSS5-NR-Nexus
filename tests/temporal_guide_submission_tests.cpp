@@ -656,12 +656,19 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
     scene.motion = imported.Get();
     scene.have_motion = true;
     sample.coverage = mask.Get();
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto masked_before = renodx::addons::dlss5::scene_feed::refinements.masked_submissions.load();
+#endif
     bridge::DepthScope scope(sample);
     GuideSubmission::NativeStates inputs;
     Check(view.Request(source, view.application, color, gpu.queue.Get(), gpu.device.Get(),
                        info.width, info.height, renodx::utils::directx::SameNativeObject)
               && inputs.BindCarrier(&view, frame, &scene) && send(inputs) && read && view.value == read.value,
           "an R8 plane travels with the decoded UV read and does not require D");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    Check(renodx::addons::dlss5::scene_feed::refinements.masked_submissions.load() == masked_before + 1,
+          "report the submitted motion and coverage together");
+#endif
     ComPtr<ID3D12Fence> returned;
     returned.Attach(view.completion);
     Wait(read);

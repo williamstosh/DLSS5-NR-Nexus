@@ -123,7 +123,8 @@ int wmain(int argc, wchar_t** argv) {
                           .scene = {.motion = 8321630591874984ull, .reference = 2, .camera_known = 1}},
                          0, 0, 0, false, false, false, std::numeric_limits<double>::quiet_NaN(), 0, S_OK, S_FALSE,
                          false, 0, 0, {}, {.source_jitter_known = true, .depth_loaded = true,
-                                          .imported = true, .source_jitter_mixed = true});
+                                          .imported = true, .source_jitter_mixed = true,
+                                          .source_coverage = true, .coverage_loaded = true});
       if (source_space.pointer_bits == 64) {
         // Keep one session live across the low-frequency sampling interval.
         std::this_thread::sleep_for(std::chrono::milliseconds(2250));

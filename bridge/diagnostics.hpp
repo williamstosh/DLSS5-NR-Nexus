@@ -35,6 +35,7 @@ struct SceneDiagnostics {
   bool imported = false, decoded = false, depth = false, hudless = false;
   bool depth_reversed = false, depth_reversed_known = false, depth_bottom_up = false, depth_flipped = false;
   bool source_jitter_declared = false, source_jitter_mixed = false;
+  bool source_coverage = false, coverage_loaded = false;
 };
 
 struct AcquisitionTimes {
@@ -207,6 +208,7 @@ class Diagnostics {
                                   R"("source_decoded":{},"source_decoded_reference":{},"source_jitter_known":{},"source_game_reset":{},)"
                                   R"("source_jitter_declared":{},"source_jitter_mixed":{},)"
                                   R"("source_other_motion":{},"source_other_depth":{},)"
+                                  R"("source_motion_coverage":{},"carrier_coverage_loaded":{},)"
                                   R"("carrier_motion_loaded":{},"carrier_depth_loaded":{},)"
                                   R"("carrier_other_motion_loaded":{},"carrier_other_depth_loaded":{},)"
                                   R"("carrier_imported":{},"carrier_decoded":{},"carrier_depth":{},"carrier_hudless":{},)"
@@ -236,6 +238,7 @@ class Diagnostics {
                                   frame.scene.jitter_known || scene.source_jitter_known, scene.source_game_reset,
                                   scene.source_jitter_declared, scene.source_jitter_mixed,
                                   scene.source_other_motion, scene.source_other_depth,
+                                  scene.source_coverage, scene.coverage_loaded,
                                   scene.motion_loaded, scene.depth_loaded, scene.other_motion_loaded, scene.other_depth_loaded,
                                   scene.imported, scene.decoded, scene.depth, scene.hudless,
                                   metric(scene.depth, scene.depth_reversed), scene.depth && scene.depth_reversed_known,

@@ -580,6 +580,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 
 在同一进程内取 `refinements` 的阶段增量。`picture_layer_requests` 统计向支持分层的合成器发出的分层请求，`picture_layer_bindings` 只计实际绑定分层 M 的次数。`hudless_submissions` 为干净图层提交数，`standing_hudless_submissions` 是其中开启静止界面识别的次数。它们按进程累计，不能据此认定某个像素是静止 UI 或 SDK 已消费、已显示。没有适用场景时保留零增量。
 
+DX11 局部运动可沿同一帧核对覆盖掩码。Bridge 的 `source_motion_coverage` 表示提交覆盖图，`carrier_coverage_loaded` 表示对应图已在 Carrier 打开，`carrier_depth_flipped` 单独报告深度与颜色间实际采用的行序校正。普通 DX11 和 Carrier 的 `refinements.masked_motion_submissions` 只计已随 R8 掩码提交并返回可用 M 的引导帧，`masked_motion_compositions` 是其中同时采用运动补全结果的帧数。逐像素空缺、静止和运动的区别用相应引导图回放核对。
+
 核对 `scene-feed.json` 每个样本的 `before`、`after`、`restored`，以及 `set` 和 `restore` 的业务回执。每个阶段的 `*_evidence` 记录开始、读取和结束 QPC、累计计数及 `inputs` 中从零起算的 `first_input` 与 `input_count`。选 `turn` 时各阶段均转镜一次。脚本只恢复已获成功回执、且读回仍为本次目标的项。丢失回执时只查询原请求。缺少完整请求值、其余算法／输入／后端发生变化、失去保护或恢复未确认均无法完成。实际交付另查累计变化与输出记录。
 
 若需进档后再启用 NR，初始配置保持 NR 关闭，准备 `--mode replay`、`--mode read` 或 `--mode read --measure` 时加 `--enable-nr-after-entry`。脚本核对场景和关闭初态，用 DEV 业务命令开启 NR 并单独读回。`scene-feed.json` 的 `pre_enable_state` 记录开启前状态，`initial_state` 使用生效后的读回作为采集基线。完成或失败时，在进程和前台保护仍有效的条件下关闭 NR 并再次读回。检查 `enable_nr` 和 `restore_nr` 的命令回执及读回，恢复未确认时采集失败。
