@@ -125,6 +125,9 @@ class AttachmentDepthCensus {
     bool wanted = false;
     std::optional<bool> reversed;
     uint32_t draws = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    uint32_t expected = 0, ordinal = 0, segment = 0;
+#endif
   };
 
   static std::optional<bool> ReversedFromClear(float clear) noexcept {
@@ -140,11 +143,23 @@ class AttachmentDepthCensus {
     if (!target) return {};
     if (use.clear) {
       target->copy.Clear();
+#if defined(NR_NEXUS_DEV_CONTROL)
+      target->ordinal = 0;
+      ++target->segment;
+      target->cleared = true;
+#endif
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (use.draws) ++target->ordinal;
+#endif
     const bool due = target->copy.End(use.draws);
     if (!due || use.key != selected_) return {};
     return {.wanted = true, .reversed = use.clear ? ReversedFromClear(*use.clear) : target->reversed,
-            .draws = target->copy.Draws()};
+            .draws = target->copy.Draws(),
+#if defined(NR_NEXUS_DEV_CONTROL)
+            .expected = target->copy.Expected(), .ordinal = target->ordinal, .segment = target->segment,
+#endif
+    };
   }
 
   void Advance(VkExtent2D output, bool sdk_depth_fed, std::span<const AttachmentDepthUse> submitted = {}) {
@@ -184,6 +199,14 @@ class AttachmentDepthCensus {
     selected_ = picker_.Update(uses.data(), uses.size());
     for (auto& target : targets_) {
       target.copy.Present();
+#if defined(NR_NEXUS_DEV_CONTROL)
+      // CopyPlan starts a new run on Present if it received no clear.
+      if (!target.cleared) {
+        target.ordinal = 0;
+        ++target.segment;
+      }
+      target.cleared = false;
+#endif
     }
     std::erase_if(targets_, [&](const Target& target) {
       return target.key != selected_ && target.last_submitted + kSdkSilence < present_;
@@ -204,6 +227,10 @@ class AttachmentDepthCensus {
     ::scene_feed::vulkan_observer::CopyPlan copy{};
     std::optional<bool> reversed;
     uint64_t last_submitted = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    uint32_t ordinal = 0, segment = 0;
+    bool cleared = false;
+#endif
   };
 
   Target* FindOrAdd(uint64_t key) {

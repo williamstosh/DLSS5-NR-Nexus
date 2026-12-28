@@ -20,6 +20,9 @@ class CameraInputs {
   bool pending_ = false;
 
  public:
+#if defined(NR_NEXUS_DEV_CONTROL)
+  std::atomic_uint32_t maps{0}, sets_bound{0};
+#endif
   uint64_t Epoch() const noexcept { return epoch_.load(std::memory_order_acquire); }
 
   // These transitions and submissions run under the DepthSource lock.
@@ -48,7 +51,11 @@ class CameraInputs {
   }
 
   void Mapped(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags, void** data) {
-    if (vk_camera::Owns(device)) vk_camera::Mapped(memory, offset, size, *data);
+    if (!vk_camera::Owns(device)) return;
+    vk_camera::Mapped(memory, offset, size, *data);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    maps.fetch_add(1, std::memory_order_relaxed);
+#endif
   }
   void Mapped2(VkDevice device, const VkMemoryMapInfo* info, void** data) {
     Mapped(device, info->memory, info->offset, info->size, info->flags, data);
@@ -99,8 +106,11 @@ class CameraInputs {
 
   void Sets(VkCommandBuffer command, VkPipelineBindPoint point, VkPipelineLayout, uint32_t first,
             uint32_t count, const VkDescriptorSet* sets, uint32_t dynamic_count, const uint32_t* offsets) {
-    if (point == VK_PIPELINE_BIND_POINT_GRAPHICS && Epoch())
-      vk_camera::SetsBound(command, false, first, count, sets, dynamic_count, offsets);
+    if (point != VK_PIPELINE_BIND_POINT_GRAPHICS || !Epoch()) return;
+    vk_camera::SetsBound(command, false, first, count, sets, dynamic_count, offsets);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    sets_bound.fetch_add(1, std::memory_order_relaxed);
+#endif
   }
   void Sets2(VkCommandBuffer command, const VkBindDescriptorSetsInfo* info) {
     if (info->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)

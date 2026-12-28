@@ -740,7 +740,8 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   ms_framebuffer.pAttachments = &ms_view;
   VkFramebuffer ms_fb{};
   DEPTH_D(CreateFramebuffer)(device1, &ms_framebuffer, nullptr, &ms_fb);
-  const auto ms_record = [&](VkQueue queue, VkCommandBufferUsageFlags flags, VkDescriptorSet camera_set = VK_NULL_HANDLE) {
+  const auto ms_record = [&](VkQueue queue, VkCommandBufferUsageFlags flags, VkDescriptorSet camera_set = VK_NULL_HANDLE,
+                             bool repeated = false) {
     const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = flags};
     DEPTH_D(BeginCommandBuffer)(command, &begin);
     if (camera_set) {
@@ -753,6 +754,11 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
     const VkClearValue clear{.depthStencil = {camera_set ? 0.f : 1.f, 42}};
     const VkRenderPassBeginInfo start{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = ms_pass, .framebuffer = ms_fb, .renderArea = full, .clearValueCount = 1, .pClearValues = &clear};
+    if (repeated) {
+      DEPTH_D(CmdBeginRenderPass)(command, &start, VK_SUBPASS_CONTENTS_INLINE);
+      for (unsigned i = 0; i < 144; ++i) DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
+      DEPTH_D(CmdEndRenderPass)(command);
+    }
     DEPTH_D(CmdBeginRenderPass)(command, &start, VK_SUBPASS_CONTENTS_INLINE);
     for (unsigned i = 0; i < 128; ++i) DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
     DEPTH_D(CmdEndRenderPass)(command);
@@ -843,11 +849,25 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
     ++answers;
   }
   Check(answers > 1, "upstream camera learned from repeated scene draws without upscaler jitter");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(query(&probe.request, sizeof(probe)) && probe.lease_width == 1920 && probe.lease_height == 1080
+            && probe.lease_samples == 4 && probe.lease_draws == 128 && probe.msaa_resolves == resolves
+            && probe.leased_msaa < probe.msaa_resolves && probe.camera_requested && probe.camera_owner
+            && probe.camera_active && probe.camera_maps && probe.camera_sets && probe.camera_draws
+            && probe.camera_calls && probe.camera_answers == answers,
+        "actual leased MSAA target, recorded resolves and selected absolute cameras have independent receipts");
+#endif
   select_family(1);
   ms_record(queue1, 0, camera_set);
   const auto camera_seal = seal_camera();
   Check(camera_seal.camera && camera_seal.scene.depth.buffer == std::bit_cast<uint64_t>(frozen_plane),
         "submit-time seal associates the camera with the selected immutable plane");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(query(&probe.request, sizeof(probe)) && probe.attempts.count == 1 && probe.attempts.winner == 1
+            && probe.attempts.first.replayable_family && !probe.attempts.first.one_time && probe.seal_msaa
+            && probe.camera_queries && probe.camera_submits && probe.camera_state[0],
+        "a replayable submission appends a private seal job for its camera-bearing depth");
+#endif
   execute(queue1);
   acquire(chain);
   const auto replayed = seal_camera();
@@ -866,6 +886,10 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   ms_record(queue1, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, camera_set);
   const auto failed = seal_camera();
   Check(!failed.scene.depth.lease && !failed.camera, "failed submission cannot contribute a camera");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(query(&probe.request, sizeof(probe)) && !probe.lease_samples && !probe.lease_draws,
+        "an empty submission clears the previous leased image details");
+#endif
   submitted = VK_SUCCESS;
   ms_record(queue1, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, camera_set);
   const auto reset = seal_camera();
@@ -875,6 +899,19 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   DEPTH_D(FreeMemory)(device1, ring_memory, nullptr);
   DEPTH_D(DestroyDescriptorUpdateTemplate)(device1, fill, nullptr);
   DEPTH_D(DestroyDescriptorSetLayout)(device1, set_layout, nullptr);
+  ms_record(queue1, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, VK_NULL_HANDLE, true);
+  const auto repeated_ms = seal();
+  Check(repeated_ms.lease && valid, "a later clear does not displace a busier scene in the same recording");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  Check(query(&probe.request, sizeof(probe)) && probe.attempts.count == 2 && probe.attempts.same_batch
+            && probe.attempts.same_key && !probe.attempts.same_segment && probe.attempts.winner == 1
+            && probe.attempts.first.draws == 144 && probe.attempts.second.total == 128
+            && probe.attempts.first.one_time && !probe.attempts.second.replayable_family
+            && probe.attempts.second.ordinal == 1 && probe.attempts.second.expected == 1
+            && probe.first_gt && probe.msaa_attempts >= probe.msaa_resolves,
+        "the trace separates recording attempts, clear runs, lease winner and submit jobs");
+#endif
+  release_snapshot(repeated_ms);
   const auto previous_seals = extra;
   const auto leased = ms_frame(queue1, 0);
   Check(leased.lease && leased.buffer == std::bit_cast<uint64_t>(frozen_plane) && extra == previous_seals + 1

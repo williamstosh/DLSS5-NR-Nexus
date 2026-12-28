@@ -43,6 +43,31 @@ inline void Report(vulkan_wsi::DepthQuery query, const Request& request) noexcep
       p.eligible, p.draws, p.clears, p.wanted, p.directed, p.snapshots, p.foreign, p.submitted, p.tracked, p.selected, p.leased);
   reshade::log::message(reshade::log::level::info, text);
   if (!available) return;
+  std::snprintf(text, sizeof(text),
+      "NR-BRIDGE VulkanDepthLease frame=%u image=%ux%u samples=%u draws=%u leased_msaa=%u msaa_resolves=%u"
+      " camera_requested=%u camera_owner=%u camera_active=%u camera_maps=%u camera_sets=%u camera_draws=%u"
+      " camera_calls=%u camera_answers=%u",
+      frame, p.lease_width, p.lease_height, p.lease_samples, p.lease_draws, p.leased_msaa, p.msaa_resolves,
+      p.camera_requested, p.camera_owner, p.camera_active, p.camera_maps, p.camera_sets, p.camera_draws,
+      p.camera_calls, p.camera_answers);
+  reshade::log::message(reshade::log::level::info, text);
+  const auto& pair = p.attempts;
+  const auto& a = pair.first;
+  const auto& b = pair.second;
+  std::snprintf(text, sizeof(text),
+      "NR-BRIDGE VulkanDepthCopies frame=%u attempts=%u same_batch=%u same_key=%u same_segment=%u winner=%u"
+      " a_draws=%u a_total=%u a_ordinal=%u a_expected=%u a_samples=%u a_one_time=%u a_foreign_replay=%u a_recorded=%u"
+      " b_draws=%u b_total=%u b_ordinal=%u b_expected=%u b_samples=%u b_one_time=%u b_foreign_replay=%u b_recorded=%u"
+      " msaa_attempts=%u paired=%u paired_batch=%u first_gt=%u second_ge=%u"
+      " seal_candidates=%u seal_recorded=%u seal_jobs=%u seal_depth=%u seal_msaa=%u seal_motion=%u"
+      " camera_submits=%u camera_queries=%u %s",
+      frame, pair.count, pair.same_batch, pair.same_key, pair.same_segment, pair.winner,
+      a.draws, a.total, a.ordinal, a.expected, a.samples, a.one_time, a.replayable_family, a.recorded,
+      b.draws, b.total, b.ordinal, b.expected, b.samples, b.one_time, b.replayable_family, b.recorded,
+      p.msaa_attempts, p.paired, p.same_batch, p.first_gt, p.second_ge,
+      p.seal_candidates, p.seal_recorded, p.seal_jobs, p.seal_depth, p.seal_msaa, p.seal_motion,
+      p.camera_submits, p.camera_queries, p.camera_state[0] ? p.camera_state : "camera=off");
+  reshade::log::message(reshade::log::level::info, text);
   const auto& t = p.peak;
   std::snprintf(text, sizeof(text),
       "NR-BRIDGE VulkanDepthTarget frame=%u all_draws=%u image=%ux%u format=%u samples=%u usage=0x%x"

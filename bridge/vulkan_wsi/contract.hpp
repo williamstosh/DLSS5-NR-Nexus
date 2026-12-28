@@ -82,6 +82,23 @@ struct DepthProbe {
   uint32_t eligible = 0, draws = 0, clears = 0, wanted = 0, directed = 0, snapshots = 0;
   uint32_t foreign = 0, submitted = 0, tracked = 0, selected = 0, leased = 0;
   uint32_t all_draws = 0;
+  uint32_t msaa_resolves = 0, leased_msaa = 0;
+  uint32_t lease_width = 0, lease_height = 0, lease_samples = 0, lease_draws = 0;
+  uint32_t camera_requested = 0, camera_owner = 0, camera_active = 0;
+  uint32_t camera_maps = 0, camera_sets = 0, camera_draws = 0, camera_calls = 0, camera_answers = 0;
+  uint32_t camera_submits = 0, camera_queries = 0;
+  char camera_state[112]{};
+  uint32_t msaa_attempts = 0, paired = 0, same_batch = 0, first_gt = 0, second_ge = 0;
+  uint32_t seal_candidates = 0, seal_recorded = 0, seal_jobs = 0;
+  uint32_t seal_depth = 0, seal_motion = 0, seal_msaa = 0;
+  struct Attempt {
+    uint32_t draws = 0, total = 0, ordinal = 0, expected = 0;
+    uint32_t samples = 0, one_time = 0, replayable_family = 0, recorded = 0;
+  };
+  struct Attempts {
+    uint32_t count = 0, same_batch = 0, same_key = 0, same_segment = 0, winner = 0;
+    Attempt first, second;
+  } attempts;
   struct Target {
     uint32_t width = 0, height = 0, format = 0, samples = 0, usage = 0;
     uint32_t draws = 0, covered = 0, before = 0, eligible = 0, direction = 0, clears = 0;

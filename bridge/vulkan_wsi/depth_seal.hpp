@@ -200,6 +200,9 @@ SealJob* PrepareJob(VkQueue queue, uint32_t count, const Info* submits, Choice& 
   if (reinterpret_cast<uintptr_t>(queue) != queue_ || !set_loader_data_) return nullptr;
   choice = FindJob(count, submits);
   if (!choice.batch) return nullptr;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  ++stats_.seal_candidates;
+#endif
   CollectJobs();
   const auto it = std::ranges::find_if(jobs_, [](const auto& job) { return !job.reserved && !job.pending; });
   if (it == jobs_.end()) return nullptr;
@@ -223,6 +226,9 @@ SealJob* PrepareJob(VkQueue queue, uint32_t count, const Info* submits, Choice& 
     ReleaseJob(job);
     return nullptr;
   }
+#if defined(NR_NEXUS_DEV_CONTROL)
+  ++stats_.seal_recorded;
+#endif
   adjusted.assign(submits, submits + count);
   if (!extra.Append(adjusted[choice.submit], choice.index, job.command)) {
     job.output.reset();
@@ -253,6 +259,15 @@ VkResult Forward(VkQueue queue, uint32_t count, const Info* submits, VkFence fen
     if (job) {
       job->reserved = false;
       job->pending = result == VK_SUCCESS;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (job->pending) {
+        const auto& selected = choice.batch->uses[choice.use];
+        ++stats_.seal_jobs;
+        if (!selected.motion) ++stats_.seal_depth;
+        if (selected.source_samples > 1) ++stats_.seal_msaa;
+        if (selected.motion || job->motion_output) ++stats_.seal_motion;
+      }
+#endif
       if (!job->pending) {
         job->source.reset();
         job->output.reset();

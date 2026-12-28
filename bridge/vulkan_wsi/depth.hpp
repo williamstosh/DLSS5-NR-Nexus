@@ -76,6 +76,10 @@ class DepthSource {
     bool reversed = false, motion = false;
     VkImage camera_depth{};
     uint64_t camera_call = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    uint32_t source_samples = 0;
+    uint64_t attempt = 0;
+#endif
   };
   struct Batch {
     uint64_t frame = 0, submitted = 0;
@@ -102,6 +106,7 @@ class DepthSource {
     std::vector<std::shared_ptr<Batch>> batches;
 #if defined(NR_NEXUS_DEV_CONTROL)
     TracePass trace;
+    bool one_time = false;
 #endif
   };
   struct Frame {
@@ -127,6 +132,43 @@ class DepthSource {
   Census census_;
 #if defined(NR_NEXUS_DEV_CONTROL)
   DepthProbe stats_{};
+  struct AttemptWindow {
+    DepthProbe::Attempts attempts;
+    uint64_t key = 0, first = 0;
+    uint32_t segment = 0;
+    std::weak_ptr<Batch> batch;
+  } attempts_;
+  uint64_t attempt_serial_ = 0;
+
+  // The first two recording attempts may belong to one clear run or to
+  // different runs. Match the delivered observation by its recording ID.
+  void TraceAttempt(const Recording& recording, const Pass& pass, const Census::Copy& copy, Observation& observed) {
+    observed.attempt = ++attempt_serial_;
+    ++stats_.msaa_attempts;
+    auto& pair = attempts_.attempts;
+    if (++pair.count > 2) return;
+    const DepthProbe::Attempt value{
+        .draws = pass.use.draws, .total = copy.draws, .ordinal = copy.ordinal, .expected = copy.expected,
+        .samples = static_cast<uint32_t>(pass.samples), .one_time = recording.one_time, .replayable_family = recording.foreign_replay,
+        .recorded = observed.plane || observed.scratch};
+    if (pair.count == 1) {
+      attempts_.key = pass.use.key;
+      attempts_.segment = copy.segment;
+      attempts_.batch = recording.batches.back();
+      attempts_.first = observed.attempt;
+      pair.first = value;
+      return;
+    }
+    pair.second = value;
+    pair.same_key = attempts_.key == pass.use.key;
+    pair.same_segment = pair.same_key && attempts_.segment == copy.segment;
+    pair.same_batch = attempts_.batch.lock() == recording.batches.back();
+    ++stats_.paired;
+    stats_.same_batch += pair.same_batch;
+    if (pair.first.total > pair.second.total) ++stats_.first_gt;
+    else ++stats_.second_ge;
+  }
+
   // Observe only. Rejected image descriptions must never reach the copy path.
   std::unordered_map<VkImage, DepthProbe::Target> trace_images_;
   std::unordered_map<VkImageView, VkImage> trace_views_;
@@ -269,7 +311,11 @@ class DepthSource {
       }
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
-    if (!observation.motion) ++stats_.snapshots;
+    if (!observation.motion) {
+      ++stats_.snapshots;
+      if (multisampled) ++stats_.msaa_resolves;
+      observation.source_samples = pass.samples;
+    }
 #endif
     const auto buffer = observation.plane->buffer;
     const auto barrier = Proc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
@@ -321,6 +367,9 @@ class DepthSource {
   }
 
   void Stop() {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    attempts_ = {};
+#endif
     camera.Stop();
     need_seal_.store(false, std::memory_order_release);
     active_.store(false, std::memory_order_release);
@@ -395,6 +444,9 @@ class DepthSource {
     std::lock_guard lock(mutex_);
     // A skipped frontend callback is still a frame boundary on this queue.
     if (reinterpret_cast<uintptr_t>(queue) == queue_) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      attempts_ = {};
+#endif
       camera.Finish(extent_);
       interval_.submitted.clear();
       ++motion_frame_;
@@ -430,6 +482,11 @@ class DepthSource {
     probe.framebuffers = static_cast<uint32_t>(framebuffers_.size());
     probe.tracked = static_cast<uint32_t>(census_.TrackedTargets());
     probe.selected = census_.HasSelection();
+    probe.camera_owner = vk_camera::Owns(device_);
+    probe.camera_active = camera.Epoch() != 0;
+    probe.camera_maps = camera.maps.load(std::memory_order_relaxed);
+    probe.camera_sets = camera.sets_bound.load(std::memory_order_relaxed);
+    if (probe.camera_active) vk_camera::Describe(probe.camera_state, sizeof(probe.camera_state));
     return true;
   } catch (...) { return false; }
 #endif
@@ -450,6 +507,12 @@ class DepthSource {
       return false;
     }
     if (!attached.load() || request.action != DepthRequest::Action::SEAL || !request.chain || !request.queue) return false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto captured = std::exchange(attempts_, {});
+    stats_.attempts = captured.attempts;
+    stats_.camera_requested = projection && request.needed;
+    stats_.lease_width = stats_.lease_height = stats_.lease_samples = stats_.lease_draws = 0;
+#endif
     const bool unambiguous = Interval() != 0;
     const bool acquired = acquisitions_.erase({request.chain, request.index}) != 0;
     if ((!request.needed && !motion) || !request.width || !request.height) {
@@ -514,6 +577,9 @@ class DepthSource {
     // A serial is attached only to this exact depth copy. The observer
     // sees the original multisampled image even when the copy used a resolve.
     if (projection && best && best->camera_call && camera.Epoch()) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++stats_.camera_queries;
+#endif
       vk_camera::Frame answer{};
       if (vk_camera::Of(best->camera_call, answer) && answer.placed)
         std::ranges::copy(answer.viewProjection, projection->world_to_clip.begin());
@@ -522,7 +588,17 @@ class DepthSource {
     census_.Advance(extent_, false, uses);
 #if defined(NR_NEXUS_DEV_CONTROL)
     stats_.submitted += static_cast<uint32_t>(uses.size());
-    if (best) ++stats_.leased;
+    if (best) {
+      ++stats_.leased;
+      if (captured.first && best->attempt >= captured.first && best->attempt - captured.first < captured.attempts.count)
+        stats_.attempts.winner = static_cast<uint32_t>(best->attempt - captured.first) + 1;
+      if (best->source_samples > 1) ++stats_.leased_msaa;
+      stats_.lease_width = best->use.extent.width;
+      stats_.lease_height = best->use.extent.height;
+      stats_.lease_samples = best->source_samples;
+      stats_.lease_draws = best->draws;
+      if (projection && *projection) ++stats_.camera_answers;
+    }
 #endif
     if (best_motion) {
       motion_key_ = best_motion->use.key;
@@ -802,6 +878,9 @@ class DepthSource {
               && std::ranges::find(multi_queue_, family) != multi_queue_.end(),
           .simultaneous = (info->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0,
           .camera_epoch = camera.Epoch()};
+#if defined(NR_NEXUS_DEV_CONTROL)
+      recording.one_time = (info->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0;
+#endif
       if (recording.camera_epoch) vk_camera::Begun(command, info);
     }
   }
@@ -1064,16 +1143,25 @@ class DepthSource {
 #if defined(NR_NEXUS_DEV_CONTROL)
     ++stats_.eligible;
     stats_.draws += pass.use.draws;
+    if (watching) stats_.camera_draws += pass.use.draws;
     if (pass.use.clear) ++stats_.clears;
     if (copy.wanted) ++stats_.wanted;
     if (copy.wanted && copy.reversed) ++stats_.directed;
 #endif
     auto& observed = Observe(recording, pass.frame, {.use = pass.use, .format = pass.format,
         .draws = copy.draws, .reversed = copy.reversed.value_or(false)});
-    if (copy.wanted && copy.reversed) record_snapshot(pass, observed);
+    if (copy.wanted && copy.reversed) {
+      record_snapshot(pass, observed);
+#if defined(NR_NEXUS_DEV_CONTROL)
+      if (pass.samples != VK_SAMPLE_COUNT_1_BIT) TraceAttempt(recording, pass, copy, observed);
+#endif
+    }
     if (watching && (observed.plane || observed.scratch)) {
       observed.camera_depth = pass.image;
       observed.camera_call = ++serial_;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      ++stats_.camera_calls;
+#endif
       vk_camera::Called(command, observed.camera_call, {.depth = pass.image, .width = pass.use.extent.width,
           .height = pass.use.extent.height, .exact_depth = true});
     }
@@ -1112,7 +1200,12 @@ class DepthSource {
       const auto it = recordings_.find(command);
       if (it == recordings_.end() || it->second->camera_epoch != epoch) return;
       const auto& batches = it->second->batches;
-      if (!batches.empty() && !batches.back()->submitted) camera.Submitted(command);
+      if (!batches.empty() && !batches.back()->submitted) {
+        camera.Submitted(command);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        ++stats_.camera_submits;
+#endif
+      }
     });
     return epoch;
   } catch (...) { return 0; }
