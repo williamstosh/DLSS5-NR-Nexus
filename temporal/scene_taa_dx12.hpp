@@ -277,6 +277,19 @@ class Sampling {
   graph::Id pipeline_ = 0;
   uint32_t count_ = 0, next_ = 0, width_ = 0, height_ = 0;
   policy::GameJitterFind known_, prior_;
+  std::array<uint64_t, FRAMES> recorded_{};
+
+  // MFG Unlocker PredictLocked: a skipped readback is a hole in the
+  // sequence. Only a matching application phase can fill that hole.
+  const float* PreviousPhase(uint64_t frame) const noexcept {
+    for (uint32_t back = 1; back <= count_; ++back) {
+      const auto slot = (next_ + FRAMES - back) % FRAMES;
+      const auto age = frame - recorded_[slot];
+      if (age >= FRAMES) break;
+      if (age % known_.period == 0) return rows_.get() + slot * STRIDE;
+    }
+    return nullptr;
+  }
 
  public:
   template <typename Read>
@@ -284,7 +297,8 @@ class Sampling {
     if (!sources) return;
     if (!rows_) rows_ = std::make_unique_for_overwrite<float[]>(FRAMES * STRIDE);
     const bool changed = generation_ != offer.generation || shape_ != offer.shape || pipeline_ != offer.pipeline;
-    if (changed || offer.frame != last_ + 1) {
+    if (changed || offer.frame <= last_ || offer.frame - last_ >= FRAMES
+        || (!known_.found && offer.frame != last_ + 1)) {
       if (changed) prior_ = {};
       else if (known_.found) prior_ = known_;
       generation_ = offer.generation;
@@ -324,24 +338,28 @@ class Sampling {
       if (next_) std::ranges::copy(row, rows_.get());
       row = std::span<float>(rows_.get(), STRIDE);
       count_ = next_ = 0;
-      known_ = prior_ = {};
+      if (known_.found) prior_ = known_;
+      known_ = {};
     }
     if (known_.found) {
       const auto i = known_.index;
-      const auto* previous = rows_.get() + ((next_ + FRAMES - known_.period) % FRAMES) * STRIDE;
-      if (i % BLOCK + 1 >= sizes[i / BLOCK] || !policy::SameBits(row[i], previous[i])
-          || !policy::SameBits(row[i + 1], previous[i + 1])) {
+      const auto* previous = PreviousPhase(offer.frame);
+      if (i % BLOCK + 1 >= sizes[i / BLOCK] || (previous && (!policy::SameBits(row[i], previous[i])
+          || !policy::SameBits(row[i + 1], previous[i + 1])))) {
         prior_ = known_;
         known_ = {};
         count_ = next_ = 0;
         return;
       }
     }
+    recorded_[next_] = offer.frame;
     next_ = (next_ + 1) % FRAMES;
+    count_ = (std::min)(count_ + 1, FRAMES);
     if (!known_.found) {
-      ++count_;
-      if (prior_.found && count_ == std::clamp(3u * prior_.period, 16u, FRAMES)) {
-        known_ = policy::RefindGameJitter(rows_.get(), count_, STRIDE, prior_, width, height);
+      const auto window = std::clamp(3u * prior_.period, 16u, FRAMES);
+      if (prior_.found && count_ >= window) {
+        const auto* newest = rows_.get() + (count_ - window) * STRIDE;
+        known_ = policy::RefindGameJitter(newest, window, STRIDE, prior_, width, height);
       }
       if (!known_.found && count_ == FRAMES) {
         known_ = policy::FindGameJitter(rows_.get(), count_, STRIDE, BLOCK, width, height);
@@ -364,10 +382,8 @@ class Sampling {
         || width_ != current.region.width || height_ != current.region.height) return {};
     const auto i = known_.index;
     if (i % BLOCK + 1 >= current.unreadable[i / BLOCK].bytes / sizeof(float)) return {};
-    const auto elapsed = current.frame - last_;
-    const auto back = static_cast<uint32_t>((known_.period - elapsed % known_.period) % known_.period);
-    if (back >= count_ || elapsed >= FRAMES) return {};
-    const auto* before = rows_.get() + ((next_ + FRAMES - 1 - back) % FRAMES) * STRIDE;
+    const auto* before = PreviousPhase(current.frame);
+    if (!before) return {};
     const float x = before[i] * known_.scaleX, y = before[i + 1] * known_.scaleY;
     if (!(std::abs(x) < 1.f && std::abs(y) < 1.f)) return {};
     return policy::JitterOffset{x, y};

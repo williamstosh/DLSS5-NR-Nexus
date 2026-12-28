@@ -396,6 +396,14 @@ void CheckDeferredPhase() {
   ++current.generation;
   Check(!history.Predict(current), "crossed a Scene Feed cycle with stale phase");
   --current.generation;
+  sample.frame = current.frame;
+  record();
+  ++current.frame;
+  const auto resumed = history.Predict(current);
+  Check(resumed && std::abs(resumed->x - jitter(current.frame, 2)) < 1.e-6f
+            && std::abs(resumed->y - jitter(current.frame, 3)) < 1.e-6f,
+        "lost the calibrated phase after a gap in completed samples");
+  sample.frame = current.frame++;
   record(true);
   Check(!history.Predict(current), "a changed periodic signal kept its prediction");
 }
