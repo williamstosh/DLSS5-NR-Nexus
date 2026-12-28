@@ -265,8 +265,9 @@ inline output_framerate::NativeFrameMatch OrdinaryGuideFrame12(
     const PresentGuideSet& capture, const PresentStream& stream, ID3D12Resource* color) {
   using Match = output_framerate::NativeFrameMatch;
   if (!stream.OrdinarySrReader() || stream.temporal_fg_owner || !color) return Match::NONE;
-  if (!capture.ordinary_guide_frame || !capture.ordinary_guide_frame->confirmed)
-    return capture.ordinary_streamline_sr ? Match::CONFLICT : Match::NONE;
+  // Explicit viewport retirement withdraws the association. An outstanding
+  // outer call can still reveal a conflict, but cannot confirm an SDK frame.
+  if (!capture.ordinary_guide_frame) return capture.ordinary_streamline_sr ? Match::CONFLICT : Match::NONE;
   const auto backbuffer = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(color));
   const auto owner = stream.application_output;
   const auto& frame = *capture.ordinary_guide_frame;
@@ -280,7 +281,7 @@ inline output_framerate::NativeFrameMatch OrdinaryGuideFrame12(
   const auto marker = fg::native_options::CurrentPresentFrame(
       reinterpret_cast<const void*>(output_framerate::NativeSwapchain(owner)), color);
   if (marker.conflicting || (marker.available && marker.frame != frame.index)) return Match::CONFLICT;
-  return marker.available && marker.generation ? Match::EXACT : Match::NONE;
+  return frame.confirmed && marker.available && marker.generation ? Match::EXACT : Match::NONE;
 }
 
 inline bool OrdinaryGuideFrameMatches12(const PresentGuideSet& capture, const PresentStream& stream,

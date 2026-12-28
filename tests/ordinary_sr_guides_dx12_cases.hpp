@@ -243,6 +243,11 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
         const options::internal::PresentDecisionScope scope(output.swapchain.Get(), 0);
         Check(native::OrdinaryGuideFrameMatches12(*capture, owner, application_color()) == (index == sdk.frame),
               "SDK scope matches only the actual backbuffer and original SR frame, including viewport zero");
+        capture->ordinary_guide_frame->confirmed = false;
+        const auto pending = native::OrdinaryGuideFrame12(*capture, owner, application_color());
+        Check(pending == (index == sdk.frame ? rate::NativeFrameMatch::NONE : rate::NativeFrameMatch::CONFLICT),
+              "a pending public call cannot earn an SDK frame or erase a known marker conflict");
+        capture->ordinary_guide_frame->confirmed = true;
         scope.Publish(S_OK, false);
       }
       Check(!native::OrdinaryGuideFrameMatches12(*capture, owner, application_color()),
@@ -534,7 +539,7 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
   enum class SameQueueTurn {
     CURRENT, TWO_EVALUATES, OTHER_PROVIDER, OTHER_OUTPUT, SDK_CONFLICT, FULL_CLEAR, UNFORWARDED,
     SDK_NO_MARKER, SDK_WITHDRAWN, SDK_PENDING, BOUND_VIEW, POST_PROCESS, AUTO_TAG, AUTO_TAG_NO_NATIVE,
-    SAME_RECORDING, SECOND_OUTPUT, SECOND_VIEW,
+    SAME_RECORDING, SECOND_OUTPUT, SECOND_VIEW, SDK_PENDING_CONFLICT,
   };
   const auto check_same_queue = [&](SameQueueTurn turn) {
     std::cout << "PRESENT_SAME_QUEUE turn=" << static_cast<unsigned>(turn) << '\n';
@@ -603,7 +608,9 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     }
     constexpr uint32_t sdk_viewport = 83;
     const bool auto_tag = turn == SameQueueTurn::AUTO_TAG || turn == SameQueueTurn::AUTO_TAG_NO_NATIVE;
-    const bool bound = turn == SameQueueTurn::SDK_CONFLICT || turn == SameQueueTurn::BOUND_VIEW || auto_tag;
+    const bool wrong_view = turn == SameQueueTurn::SDK_CONFLICT || turn == SameQueueTurn::SDK_PENDING_CONFLICT;
+    const bool pending = turn == SameQueueTurn::SDK_PENDING || turn == SameQueueTurn::SDK_PENDING_CONFLICT;
+    const bool bound = wrong_view || turn == SameQueueTurn::BOUND_VIEW || auto_tag;
     if (auto_tag) {
       native::independent_fg_enabled.store(1);
       rate::BindNativeOutput(output_owner, sdk_viewport, 0, 123,
@@ -613,11 +620,10 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     } else if (bound) {
       rate::BindNativeOutput(output_owner, sdk_viewport);
     }
-    if (turn == SameQueueTurn::SDK_CONFLICT || turn == SameQueueTurn::SDK_NO_MARKER
-        || turn == SameQueueTurn::SDK_WITHDRAWN || turn == SameQueueTurn::SDK_PENDING) {
+    if (wrong_view || pending || turn == SameQueueTurn::SDK_NO_MARKER || turn == SameQueueTurn::SDK_WITHDRAWN) {
       candidate->ordinary_streamline_sr = true;
       candidate->ordinary_guide_frame = native::PresentGuideSet::StreamlineFrame{
-          turn == SameQueueTurn::SDK_CONFLICT ? sdk_viewport + 1 : sdk_viewport, 123, turn != SameQueueTurn::SDK_PENDING};
+          wrong_view ? sdk_viewport + 1 : sdk_viewport, 123, !pending};
       if (turn == SameQueueTurn::SDK_WITHDRAWN) native::RetireOrdinaryGuideFrame12(sdk_viewport);
     }
     if (turn == SameQueueTurn::POST_PROCESS) {
@@ -687,7 +693,8 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     const bool expected = auto_tag || turn == SameQueueTurn::SAME_RECORDING
         || turn == SameQueueTurn::CURRENT || turn == SameQueueTurn::FULL_CLEAR
         || turn == SameQueueTurn::OTHER_OUTPUT || turn == SameQueueTurn::TWO_EVALUATES
-        || turn == SameQueueTurn::SDK_NO_MARKER || turn == SameQueueTurn::BOUND_VIEW || turn == SameQueueTurn::POST_PROCESS;
+        || turn == SameQueueTurn::SDK_PENDING || turn == SameQueueTurn::SDK_NO_MARKER
+        || turn == SameQueueTurn::BOUND_VIEW || turn == SameQueueTurn::POST_PROCESS;
     const auto plan = scene::Read(stream.application_output).plan;
     Check((stream.consumed_serial == serial) == expected
               && (nr_motion == packet->motion.Get()) == expected && (nr_depth == packet->depth.Get()) == expected
@@ -726,7 +733,7 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
                           SameQueueTurn::UNFORWARDED, SameQueueTurn::SDK_NO_MARKER, SameQueueTurn::SDK_WITHDRAWN,
                           SameQueueTurn::SDK_PENDING, SameQueueTurn::BOUND_VIEW, SameQueueTurn::POST_PROCESS,
                           SameQueueTurn::AUTO_TAG, SameQueueTurn::SAME_RECORDING,
-                          SameQueueTurn::SECOND_OUTPUT, SameQueueTurn::SECOND_VIEW}) {
+                          SameQueueTurn::SECOND_OUTPUT, SameQueueTurn::SECOND_VIEW, SameQueueTurn::SDK_PENDING_CONFLICT}) {
     check_same_queue(turn);
   }
   // Keep the physical DXGI fixture alive but withhold only the native
