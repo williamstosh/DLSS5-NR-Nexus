@@ -254,13 +254,16 @@ struct Control {
     if (frame.engine == Id::UNREAL) {
       if ((asked && (scene || frame.delivered)) || frame.taa_at_scene_size) unreal::Find();
       const auto current = unreal::Snapshot();
-      if (!current.found) return;
+      // Snapshot::found includes the previous update's success. A transient
+      // pair mismatch while loading does not invalidate a known DX11 CVar.
+      // Want itself checks the search state and retries its verified pair.
+      if (frame.d3d12 && !current.found) return;
       const bool fits = policy::ScreenPercentageFits(current.screenPercentage, frame.width, frame.output_width)
           || (current.exact && current.screenPercentage <= 0.f && scene);
       // A percentage already supplied by the player, including a native
       // 100%, is authoritative in automatic mode. Engine defaults (<= 0)
       // leave the preset free to make a recommendation.
-      if (frame.automatic && !current.on && current.screenPercentage > 0.f) own_size = true;
+      if (frame.automatic && current.found && !current.on && current.screenPercentage > 0.f) own_size = true;
       const bool upsample = unreal_output.Update(frame, current.screenPercentage);
       const bool on = unreal_scale.Update(frame, asked && !own_size, fits);
       unreal::Want(on || upsample, on ? scale * 100.f : upsample ? unreal::kGamesOwn : 100.f);

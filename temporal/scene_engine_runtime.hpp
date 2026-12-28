@@ -162,9 +162,8 @@ inline bool UpdateScale(Latch& latch, const ScreenFrame& frame, bool active, boo
   return on;
 }
 
-// UE4's DX11 pass can be waiting specifically for the selected render
-// extent. Give that first setting the same bounded recovery as DX12, then
-// rely on real submissions for any further retries.
+// Upstream applies the requested percentage throughout a DX11 TAA request.
+// DX12 waits for actual pass replacement before changing the engine's size.
 struct UnrealRatio {
   ::scene_feed::live_policy::UnrealScale hold;
   uint64_t last_taken = 0;
@@ -175,14 +174,13 @@ struct UnrealRatio {
       *this = {};
       return false;
     }
+    // In DX11 the selected size is an input to TAA recognition, not a
+    // consequence of successful SR. Loading a new map must not release it
+    // and require a delivery at the now-wrong size to apply it again.
+    if (!frame.d3d12) return true;
     if (frame.delivered && last_taken != frame.sequence) {
       run = last_taken + 1 == frame.sequence ? run + 1 : 1;
       last_taken = frame.sequence;
-    }
-    if (!frame.d3d12 && !hold.attempts && frame.width && frame.height) {
-      hold.on = true;
-      hold.since = frame.sequence;
-      ++hold.attempts;
     }
     return hold.Update(true, fits, frame.sequence, last_taken, run);
   }

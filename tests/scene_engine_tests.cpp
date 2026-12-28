@@ -1,5 +1,6 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -226,11 +227,73 @@ int main() try {
   for (uint32_t i = 0; i < output.activation.kMissed; ++i) output.Update(reduced, 77.f);
   Check(!output.activation.on, "restore the game's TAA setting when no replacement follows");
   probe::UnrealRatio lease;
-  Check(lease.Update(frame, true, true), "manual Ue4 extent trial");
-  frame.sequence += lease.hold.kHold + 1;
-  Check(!lease.Update(frame, true, true), "a failed pass gives the game's scale back");
-  ++frame.sequence;
-  Check(!lease.Update(frame, true, true), "a failed trial does not restart each Present");
+  auto unreal11 = frame;
+  unreal11.d3d12 = false;
+  unreal11.width = unreal11.output_width = 3840;
+  unreal11.height = unreal11.output_height = 2160;
+  unreal11.ratio = 6700;
+  unreal11.sequence = 72;
+  namespace unreal_policy = ::scene_feed::live_policy;
+  unreal_policy::ConsoleOverride percentage;
+  constexpr uint32_t native = std::bit_cast<uint32_t>(100.f);
+  constexpr uint32_t wanted = std::bit_cast<uint32_t>(67.f);
+  constexpr uint32_t changed = std::bit_cast<uint32_t>(82.f);
+  uint32_t value = native;
+  const auto exchange = [&](uint32_t expected, uint32_t desired) {
+    if (value != expected) return false;
+    value = desired;
+    return true;
+  };
+  const auto request = [&](bool asked) {
+    const float percent = std::bit_cast<float>(value);
+    return percentage.Update(lease.Update(unreal11, asked, unreal_policy::ScreenPercentageFits(
+        percent, unreal11.width, unreal11.output_width)), value, wanted, exchange);
+  };
+  Check(request(true) && value == wanted && percentage.owned, "DX11 requests the selected size before the first replacement");
+  unreal11.width = 2573;
+  unreal11.height = 1448;
+  unreal11.delivered = true;
+  for (uint32_t i = 0; i < 239; ++i) {
+    ++unreal11.sequence;
+    Check(request(true), "maintain the recognized render size on successful frames");
+  }
+  Check(unreal11.sequence == 311, "matching last successful render sequence");
+  unreal11.delivered = false;
+  unreal11.width = unreal11.height = 0;
+  unreal11.sequence += unreal_policy::UnrealScale::kHold + 1;
+  Check(request(true) && value == wanted, "loading without SR does not release the requested DX11 size");
+  value = native;  // The game wrote its own size as the next scene loaded.
+  unreal11.width = unreal11.output_width;
+  unreal11.height = unreal11.output_height;
+  ++unreal11.sequence;
+  Check(request(true) && value == wanted && percentage.owned, "reapply after a game write without requiring SR at the wrong extent");
+  Check(request(false) && value == native && !percentage.owned, "release restores the real game setting");
+  value = wanted;
+  Check(request(true) && !percentage.owned && request(false) && value == wanted, "the game's same percentage is never claimed");
+  value = native;
+  Check(request(true) && percentage.owned, "explicit mode may retake its selected size");
+  value = changed;
+  Check(request(true) && value == wanted && request(false) && value == changed, "restore the new game setting rather than the old one");
+
+  probe::UnrealRatio lease12;
+  auto unreal12 = frame;
+  unreal12.d3d12 = unreal12.delivered = true;
+  for (uint32_t i = 1; i <= lease12.hold.kTaken; ++i) {
+    unreal12.sequence = i;
+    Check(lease12.Update(unreal12, true, true) == (i == lease12.hold.kTaken),
+          "DX12 waits for actual replacements before changing the size");
+  }
+  unreal12.delivered = false;
+  unreal12.sequence += lease12.hold.kHold + 1;
+  Check(!lease12.Update(unreal12, true, true), "a failed DX12 pass gives the game's size back");
+  ++unreal12.sequence;
+  Check(!lease12.Update(unreal12, true, true), "a failed DX12 trial does not restart each Present");
+  unreal12.delivered = true;
+  for (uint32_t n = 0; n < lease12.hold.kTaken; ++n) {
+    ++unreal12.sequence;
+    lease12.Update(unreal12, true, true);
+  }
+  Check(lease12.hold.on && !lease12.Update(unreal12, false, true), "DX12 deliveries recover and disabling releases");
   frame.automatic = frame.delivered = true;
   namespace policy = ::scene_feed::live_policy;
   using Event = policy::SceneEventStep;
@@ -245,11 +308,6 @@ int main() try {
   event.Asked(false);
   Check(event.Plan(false, false, 8102, 0, 1) == Event::eNothing, "no repeated detach");
   Check(frame.NeedsUnityVectors(), "an active Unity pass keeps its vector producer");
-  for (uint32_t n = 0; n < lease.hold.kTaken; ++n) {
-    ++frame.sequence;
-    lease.Update(frame, true, true);
-  }
-  Check(lease.hold.on && !lease.Update(frame, false, true), "real deliveries recover and disabling releases");
   frame.width = 1280;
   frame.height = 720;
   Check(frame.GameScale(), "existing game scale survives automatic mode");
