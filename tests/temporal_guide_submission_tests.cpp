@@ -360,7 +360,7 @@ void CheckEarlySceneDepth(d3d12_test::Gpu& gpu) {
 }
 
 void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& info, ID3D12Resource* color,
-                               ID3D12Resource* motion, ID3D12Resource* game_depth, const auto& read_field) {
+                               ID3D12Resource* motion, ID3D12Resource* game_depth, const auto& read_field, const char* evidence) {
   namespace bridge = renodx::addons::dlss5::bridge;
   GuideSubmission producer;
   backend::client::Delivery delivered;
@@ -411,7 +411,7 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
     const bridge::SourceIdentity source{.generation = frame.source_generation, .sequence = frame.source_sequence,
                                         .display_epoch = 3, .publisher_thread = GetCurrentThreadId()};
     // Only the chain identity is a stand-in. The imported image, consumer
-    // list, companion and queue completion all use the WARP device.
+    // list, companion and queue completion all use the selected device.
     bridge::DepthDelivery view{.key = {source.generation, source.sequence, source.display_epoch},
         .application = gpu.allocator.Get(), .application_color = color, .queue = gpu.queue.Get(),
         .device = gpu.device.Get(), .image = image.Get(),
@@ -731,10 +731,10 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
   // its tail and the same direct queue before leaving the fixture.
   producer.WaitForRetirement();
   gpu.Submit();
-  std::cout << "PASS WARP Carrier current masked and dense motion on reset, with independent phase and depth\n";
-  std::cout << "PASS WARP Carrier motion-only, mixed owners, jitter, active extent and read completion\n";
-  std::cout << "PASS WARP Carrier early and late scene reprojection from a single depth read\n";
-  std::cout << "PASS WARP Carrier R16/R32 near-one normalization, source release and same-frame motion supplement\n";
+  std::cout << "PASS " << evidence << " Carrier current masked and dense motion on reset, with independent phase and depth\n";
+  std::cout << "PASS " << evidence << " Carrier motion-only, mixed owners, jitter, active extent and read completion\n";
+  std::cout << "PASS " << evidence << " Carrier early and late scene reprojection from a single depth read\n";
+  std::cout << "PASS " << evidence << " Carrier R16/R32 near-one normalization, source release and same-frame motion supplement\n";
 }
 
 void CheckCompletedSourceRetirement() {
@@ -1434,7 +1434,7 @@ int wmain(int argc, wchar_t** argv) try {
           GetProcAddress(module.get(), "NexusTemporalRecordCurrentGuidesDx12"));
       Check(api->record_scene_compose_options && api->submit_scene_compose && api->record_current_guides,
             "require Carrier mask and current-motion capable companion");
-      CheckCarrierNormalization(gpu, create_info, color.Get(), native_motion.Get(), native_depth.Get(), read_field);
+      CheckCarrierNormalization(gpu, create_info, color.Get(), native_motion.Get(), native_depth.Get(), read_field, evidence);
       backend::client::modules.current = saved;
       std::cout << "PASS " << evidence << " same-source native guide completion and independent reader retirement\n";
     }
