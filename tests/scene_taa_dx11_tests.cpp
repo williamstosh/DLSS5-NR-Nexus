@@ -1337,6 +1337,108 @@ scene::feed::discovery::DisplayProof DisplayOf(const scene::feed::Pass& pass) {
           .output_id = pass.outputs[0].id, .confirmed = true};
 }
 
+void MovingBands(UINT n, std::vector<uint32_t>& color, std::vector<std::array<float, 2>>& motion) {
+  using namespace scene::feed::camera_test;
+  for (UINT y = 0; y < HEIGHT; ++y) {
+    const int dx = y < HEIGHT / 2 ? 4 : -6;
+    const int dy = y < HEIGHT / 2 ? 2 : 4;
+    for (UINT x = 0; x < WIDTH; ++x) {
+      UINT key = ((x + n * dx) >> 1) * 0x219C8975u ^ ((y + n * dy) >> 1) * 0xF32119DBu;
+      key ^= key >> 13;
+      color[y * WIDTH + x] = (key * 0x85EBCA6Bu) >> 31 ? 0x781e03c0u : 0u;
+      motion[y * WIDTH + x] = {float(dx) / WIDTH, float(dy) / HEIGHT};
+    }
+  }
+}
+
+// An opaque post pass can leave no recognizable TAA. Follow the whole
+// source interval, including a frame-ending clear of both candidate RTs.
+void CheckBridgeVelocity(ID3D11DeviceContext* context) {
+  namespace bridge = renodx::addons::dlss5::bridge::scene11;
+  namespace feed = scene::feed;
+  namespace graph = feed::discovery;
+  using namespace feed::camera_test;
+  context->ClearState();
+  feed::SetObserver(scene::OnPass);
+  D3D11_TEXTURE2D_DESC desc{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+                            .Format = DXGI_FORMAT_R11G11B10_FLOAT, .SampleDesc = {1, 0},
+                            .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE};
+  ComPtr<ID3D11Texture2D> color, planes[2];
+  ComPtr<ID3D11RenderTargetView> views[2];
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &color)), "displayed luma");
+  desc.Format = DXGI_FORMAT_R32G32_FLOAT;
+  for (UINT i = 0; i < 2; ++i) {
+    Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &planes[i]))
+          && SUCCEEDED(device->CreateRenderTargetView(planes[i].Get(), nullptr, &views[i])), "two velocity targets");
+  }
+  const auto sample = [&]<class T>(ID3D11Texture2D* image, T& value) {
+    D3D11_TEXTURE2D_DESC cpu{};
+    image->GetDesc(&cpu);
+    cpu.Width = cpu.Height = 1;
+    cpu.Usage = D3D11_USAGE_STAGING;
+    cpu.BindFlags = 0;
+    cpu.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    Check(SUCCEEDED(device->CreateTexture2D(&cpu, nullptr, &staging)), "velocity sample");
+    const D3D11_BOX box{128, 32, 0, 129, 33, 1};
+    context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, image, 0, &box);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    Check(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "finish velocity sample");
+    std::memcpy(&value, mapped.pData, sizeof(value));
+    context->Unmap(staging.Get(), 0);
+  };
+  std::vector<uint32_t> pixels(WIDTH * HEIGHT);
+  std::vector<std::array<float, 2>> motion(WIDTH * HEIGHT);
+  const D3D11_VIEWPORT viewport{.Width = float(WIDTH), .Height = float(HEIGHT), .MaxDepth = 1};
+  context->RSSetViewports(1, &viewport);
+  uint64_t sequence = 0;
+  const auto present = [&](bool vectors) {
+    bridge::Interval frame(context, color.Get());
+    return frame.Take(color.Get(), nullptr, 937, ++sequence, vectors, false);
+  };
+  Check(!present(true), "open a Bridge source with no depth or SR request");
+  constexpr UINT LAST = graph::policy::kMinAuditPairs + 3;
+  for (UINT n = 0; n <= LAST; ++n) {
+    MovingBands(n, pixels, motion);
+    context->UpdateSubresource(color.Get(), 0, nullptr, pixels.data(), WIDTH * 4, 0);
+    for (UINT i = 0; i < 2; ++i) {
+      // Higher draw count wins the first pick. Only the other field
+      // actually matches the displayed colors.
+      if (i) context->UpdateSubresource(planes[i].Get(), 0, nullptr, motion.data(), WIDTH * 8, 0);
+      else {
+        constexpr float wrong[4]{30.f, 30.f};
+        context->ClearRenderTargetView(views[i].Get(), wrong);
+      }
+      context->OMSetRenderTargets(1, views[i].GetAddressOf(), nullptr);
+      graph::window.dirty.store(graph::Window::ALL);
+      for (UINT draw = 0; draw < 2 - i; ++draw) graph::GeometryDraw(context);
+      context->OMSetRenderTargets(0, nullptr, nullptr);
+      graph::Transfer(context, planes[i].Get(), nullptr, graph::graph::Kind::Clear);
+      constexpr float black[4]{};
+      context->ClearRenderTargetView(views[i].Get(), black);
+    }
+    auto fields = present(true);
+    uint32_t finished;
+    sample(color.Get(), finished);
+    if (n < LAST) {
+      Check(!fields || !fields->motion, "the disproven target was never published");
+      continue;
+    }
+    Check(fields && fields->frame.sequence == sequence && fields->motion && fields->coverage
+          && fields->discovered_motion && !fields->depth, "the Bridge publishes a proven M on its own");
+    std::array<uint16_t, 2> uv;
+    uint8_t valid;
+    sample(fields->motion.Get(), uv);
+    sample(fields->coverage.Get(), valid);
+    using DirectX::PackedVector::XMConvertHalfToFloat;
+    Check(valid == 2 && std::abs(XMConvertHalfToFloat(uv[0]) * WIDTH - 4.f) < .04f
+          && std::abs(XMConvertHalfToFloat(uv[1]) * HEIGHT - 2.f) < .04f, "selected game UV and coverage");
+  }
+  Check(!present(false), "retire the Bridge scene observation");
+  feed::SetObserver(nullptr);
+  context->ClearState();
+}
+
 // Exercise the real owner and its single-consumption GPU ticket. The shader
 // has no game-specific identity. Independent motion in two bands disambiguates
 // a row reflection from a sign change. All samples initially have game MV.
@@ -1393,16 +1495,7 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
     if (n) Check(fixture.Advance(), "generic history exchange");
     WriteProjection(resources, n);
     fixture.Bind();
-    for (UINT y = 0; y < HEIGHT; ++y) {
-      const int dx = y < HEIGHT / 2 ? 4 : -6;
-      const int dy = y < HEIGHT / 2 ? 2 : 4;
-      for (UINT x = 0; x < WIDTH; ++x) {
-        UINT key = ((x + n * dx) >> 1) * 0x219C8975u ^ ((y + n * dy) >> 1) * 0xF32119DBu;
-        key ^= key >> 13;
-        color[y * WIDTH + x] = (key * 0x85EBCA6Bu) >> 31 ? 0x781e03c0u : 0u;
-        motion[y * WIDTH + x] = {float(dx) / WIDTH, float(dy) / HEIGHT};
-      }
-    }
+    MovingBands(n, color, motion);
     if (hole) motion[WIDTH + 1][0] = std::numeric_limits<float>::quiet_NaN();
     context->UpdateSubresource(resources.inputs[1].Get(), 0, nullptr, color.data(), WIDTH * 4, 0);
     context->UpdateSubresource(texture.Get(), 0, nullptr, motion.data(), WIDTH * 8, 0);
@@ -2240,6 +2333,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
   }
   CheckIndependentDepth(immediate.Get());
   CheckBridgeSource(immediate.Get());
+  CheckBridgeVelocity(immediate.Get());
   CheckCurrentMotion(immediate.Get());
   CheckAuditedMotion(immediate.Get(), false);
   CheckAuditedMotion(immediate.Get(), true);
