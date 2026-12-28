@@ -80,13 +80,7 @@ struct Receipt {
     const bool raw_motion = selected_motion && selected_motion == motion.texture.Get() && !motion.snapshot;
     const bool raw_depth = selected_depth && selected_depth == BoundDepth() && !depth.snapshot;
     if (raw_motion) states.motion = motion.state;
-    if (raw_depth && depth_copy) {
-      states.depth = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-      states.depth_copy = {.source = depth.texture.Get(), .state = depth.state,
-                           .target = depth_copy, .record = native_fg_input::CopyGuideImage};
-    } else if (raw_depth) {
-      states.depth = depth.state;
-    }
+    if (raw_depth) native_fg_input::BindDepthState(states, depth, depth_copy);
     return raw_motion || raw_depth;
   }
 };
@@ -472,19 +466,6 @@ inline std::optional<Receipt> ReadApplication(output_framerate::OutputIdentity o
   return result;
 }
 
-inline std::shared_ptr<ID3D12Resource> ReserveDepthCopy(ID3D12Resource* source) {
-  Microsoft::WRL::ComPtr<ID3D12Device> device;
-  if (FAILED(source->GetDevice(IID_PPV_ARGS(&device)))) return {};
-  const auto shape = native_fg_input::GuideCopyShape(source->GetDesc(), true);
-  try {
-    const auto copy = native_fg_input::AcquireFromPool(pools[1], device.Get(), shape, false);
-    if (copy) return {copy, copy->image.Get()};
-  } catch (const std::bad_alloc&) {
-    // The other selected field can still be consumed.
-  }
-  return {};
-}
-
 // NGX snapshots take precedence per field. A missing source marker is not
 // a conflict, while ReadApplication rejects an explicitly different source.
 inline std::optional<Receipt> ReadMissing(output_framerate::OutputIdentity owner, ID3D12CommandQueue* queue,
@@ -495,7 +476,7 @@ inline std::optional<Receipt> ReadMissing(output_framerate::OutputIdentity owner
   if (!tags) return std::nullopt;
   if (!tags->motion_compatible) tags->motion = {};
   if (tags->depth.copy_on_read) {
-    tags->depth_copy = ReserveDepthCopy(tags->depth.texture.Get());
+    tags->depth_copy = native_fg_input::ReserveDepthCopy(pools[1], tags->depth.texture.Get());
     if (!tags->depth_copy) tags->depth = {};
   }
   if (!tags->motion.texture && !tags->depth.texture) return std::nullopt;

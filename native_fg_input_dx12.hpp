@@ -228,6 +228,30 @@ inline void CopyGuideImage(ID3D12GraphicsCommandList* commands, ID3D12Resource* 
   Transition(commands, resource, D3D12_RESOURCE_STATE_COPY_SOURCE, state, 0);
 }
 
+inline std::shared_ptr<ID3D12Resource> ReserveDepthCopy(std::vector<std::shared_ptr<Copy>>& pool,
+                                                        ID3D12Resource* source) {
+  ComPtr<ID3D12Device> device;
+  if (FAILED(source->GetDevice(IID_PPV_ARGS(&device)))) return {};
+  const auto shape = GuideCopyShape(source->GetDesc(), true);
+  try {
+    const auto copy = AcquireFromPool(pool, device.Get(), shape, false);
+    if (copy) return {copy, copy->image.Get()};
+  } catch (const std::bad_alloc&) {
+    // The other selected field can still be consumed.
+  }
+  return {};
+}
+
+inline void BindDepthState(GuideSubmission::NativeStates& states, const Image& depth,
+                           const std::shared_ptr<ID3D12Resource>& copy) {
+  if (copy) {
+    states.depth = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    states.depth_copy = {.source = depth.texture.Get(), .state = depth.state, .target = copy, .record = CopyGuideImage};
+  } else {
+    states.depth = depth.state;
+  }
+}
+
 inline bool RecordCopy(Copy& copy, ID3D12Resource* resource, D3D12_RESOURCE_STATES state,
                        ID3D12GraphicsCommandList* commands, std::shared_ptr<submission::RecordingStatus> recording) {
   if (!recording) return false;
@@ -247,7 +271,7 @@ inline bool NativeColorOnlyInput(Role role = Role::MOTION) {
 
 inline Image Capture(Role role, ID3D12Resource* resource, D3D12_RESOURCE_STATES state,
                      uint32_t x, uint32_t y, uint32_t width, uint32_t height,
-                     bool through_present, ID3D12GraphicsCommandList* commands) {
+                     bool through_present, ID3D12GraphicsCommandList* commands, bool listless_sl_tag = false) {
   // The Frayxel producer uses the already closed real color. Do not clone
   // native guides or HUD layers just to discard them at the handoff.
   if (NativeColorOnlyInput(role)) return {};
@@ -266,6 +290,13 @@ inline Image Capture(Role role, ID3D12Resource* resource, D3D12_RESOURCE_STATES 
   // depth SRV needs a private, shader-readable member of the same family.
   if (through_present && !(shape.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
       && (role != Role::DEPTH || temporal_backend::dx12::NativeDepthSrvFormat(shape) != DXGI_FORMAT_UNKNOWN)) return image;
+  // SL permits a null command buffer for through-Present tags. Let the
+  // active game reader copy a non-SRV depth on its own application list.
+  if (listless_sl_tag && through_present && role == Role::DEPTH
+      && GuideCopyFormat(shape.Format, true) != DXGI_FORMAT_UNKNOWN) {
+    image.copy_on_read = true;
+    return image;
+  }
   if (!commands || (commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT
                     && commands->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE)) return {};
   ComPtr<ID3D12Device> device;
@@ -502,7 +533,8 @@ inline void ObserveTags(uint32_t view, std::optional<uint32_t> index, const sl::
     const auto image = ToStreamlineResourceRef(tag);
     *dst = Capture(role, image.resource, static_cast<D3D12_RESOURCE_STATES>(image.state),
                    image.extent.left, image.extent.top, image.extent.width, image.extent.height,
-                   tag.lifecycle == sl::ResourceLifecycle::eValidUntilPresent, list.Get());
+                   tag.lifecycle == sl::ResourceLifecycle::eValidUntilPresent, list.Get(),
+                   /*listless_sl_tag=*/commands == nullptr);
   }
 }
 

@@ -9989,24 +9989,94 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         const bool estimate_before = native::temporal_guide_estimation_enabled.exchange(false);
         Check(native::EnsureFixedPresentGuides(owner.fixed_guides, ring.device, contracts[1], scene::Source::PLANE),
             "allocate private fallbacks for the field absent from the protocol");
-        for (const bool motion_only : {true, false}) {
+        enum class GameFields { MOTION, DEPTH, REJECTED_DEPTH, GAME_D32 };
+        for (const auto fields : {GameFields::MOTION, GameFields::DEPTH, GameFields::REJECTED_DEPTH, GameFields::GAME_D32}) {
+          const bool tagged = fields == GameFields::REJECTED_DEPTH || fields == GameFields::GAME_D32;
+          const bool pair = fields == GameFields::GAME_D32;
+          const bool has_motion = fields != GameFields::DEPTH;
+          const bool has_depth = fields == GameFields::DEPTH || pair;
           const auto current = ++owner.application_sequence;
           owner.standalone_source.source_sequence = current;
-          auto& active = game::batch.For(lease, current);
-          if (motion_only) {
-            active.motion = game::Capture(game::Role::MOTION, native_motion.Get(), NATIVE_INPUT_STATE, 0, 0, 8, 8, true, nullptr);
+          ordinary_sr_guides_dx12_cases::PresentDepth dsv;
+          static ordinary_sr_guides_dx12_cases::PresentDepth* sampled;
+          static ID3D12Resource* normalized_dsv;
+          funnel_accounting_tests::Restore tags;
+          if (tagged) {
+            tags.Value(&native::real_streamline_set_tag_for_frame);
+            tags.Value(&native::streamline_viewports);
+            tags.Value(&companion->record_native_guides);
+            tags.Value(&sampled);
+            tags.Value(&normalized_dsv);
+            dsv.Clear(gpu, 8, 8, true);
+            submit();
+            const sl::ViewportHandle viewport(0);
+            const nr_edit_reuse_present_cases::OutputFrameToken token(static_cast<uint32_t>(current));
+            sl::Constants constants;
+            constants.motionVectors3D = constants.motionVectorsJittered = constants.reset = sl::eFalse;
+            constants.cameraMotionIncluded = constants.depthInverted = sl::eTrue;
+            constants.mvecScale = {1.f, 1.f};
+            constants.jitterOffset = {.25f, -.125f};
+            game::ObserveConstants(0, static_cast<uint32_t>(current), constants, std::nullopt, true);
+            sl::Resource vectors(sl::ResourceType::eTex2d, native_motion.Get()), depth(sl::ResourceType::eTex2d, dsv.image.Get());
+            vectors.state = NATIVE_INPUT_STATE;
+            depth.state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+            const sl::Extent full{.width = 8, .height = 8};
+            const sl::ResourceTag m(&vectors, sl::kBufferTypeMotionVectors, sl::eValidUntilPresent, &full);
+            const sl::ResourceTag d(&depth, sl::kBufferTypeDepth, sl::eValidUntilPresent, &dsv.area);
+            native::real_streamline_set_tag_for_frame = +[](const sl::FrameToken&, const sl::ViewportHandle&,
+                const sl::ResourceTag*, uint32_t, sl::CommandBuffer* list) {
+              return list ? sl::Result::eErrorInvalidParameter : sl::Result::eOk;
+            };
+            Check(native::HookedStreamlineSetTagForFrame(token, viewport, &m, 1, nullptr) == sl::Result::eOk,
+                  "the converted DLSS-G route accepts motion without a list");
+            if (!pair) native::real_streamline_set_tag_for_frame = +[](const sl::FrameToken&, const sl::ViewportHandle&,
+                const sl::ResourceTag*, uint32_t, sl::CommandBuffer*) { return sl::Result::eErrorInvalidParameter; };
+            Check(native::HookedStreamlineSetTagForFrame(token, viewport, &d, 1, nullptr)
+                      == (pair ? sl::Result::eOk : sl::Result::eErrorInvalidParameter),
+                  "forward the actual DLSS-G depth result independently of motion");
+            sampled = &dsv;
+            normalized_dsv = native_depth.Get();
+            companion->record_native_guides = +[](void*, const backend::FrameDx12* frame, backend::OutputDx12* result,
+                backend::MotionSourceDx12* origin) noexcept {
+              if (!frame->native_motion) return backend::Result::INVALID_INPUT;
+              if (frame->native_depth && (!frame->native_depth_inverted || frame->depth_view_offset_x != 2.f / 10.f
+                  || frame->depth_view_offset_y != 1.f / 9.f || frame->depth_view_scale_x != 8.f / 10.f
+                  || frame->depth_view_scale_y != 8.f / 9.f
+                  || !sampled->Sample(frame->commands, frame->native_depth, sampled->nr))) return backend::Result::INVALID_INPUT;
+              // The model substitute returns a separate normalized surface.
+              *result = {.result = backend::Result::READY, .motion = frame->native_motion,
+                         .depth = frame->native_depth ? normalized_dsv : nullptr, .source_generation = frame->source_generation,
+                         .source_sequence = frame->source_sequence, .width = 8, .height = 8, .motion_ready = true,
+                         .depth_ready = frame->native_depth != nullptr};
+              *origin = backend::MotionSourceDx12::NATIVE;
+              return result->result;
+            };
           } else {
-            active.depth = game::Capture(game::Role::DEPTH, native_depth.Get(), NATIVE_INPUT_STATE, 0, 0, 8, 8, true, nullptr);
+            auto& active = game::batch.For(lease, current);
+            if (has_motion) {
+              active.motion = game::Capture(game::Role::MOTION, native_motion.Get(), NATIVE_INPUT_STATE, 0, 0, 8, 8, true, nullptr);
+            } else {
+              active.depth = game::Capture(game::Role::DEPTH, native_depth.Get(), NATIVE_INPUT_STATE, 0, 0, 8, 8, true, nullptr);
+            }
+            active.parameters = game::Parameters{.scale_x = 1.f, .scale_y = 1.f};
+            active.prepared = true;
           }
-          active.parameters = game::Parameters{.scale_x = 1.f, .scale_y = 1.f};
-          active.prepared = true;
           native::SubmitGameFgGuides(owner, gpu.queue.Get(), {.color = color.Get(), .source_generation = epoch,
               .source_sequence = current}, false);
           const auto& supplied = owner.standalone_guides;
           Check(owner.native_input.Matches(frontend, epoch, current) && supplied.HasGuides(epoch, current)
-                    && !supplied.HasNativePair(epoch, current) && supplied.guides.motion_ready == motion_only
-                    && supplied.guides.depth_ready == !motion_only,
-              "the current protocol submits a single normalized field without claiming a pair");
+                    && supplied.HasNativePair(epoch, current) == pair && supplied.guides.motion_ready == has_motion
+                    && supplied.guides.depth_ready == has_depth,
+              "DLSS-G supplies only accepted fields and retains motion when depth is refused");
+          if (pair) {
+            Check(supplied.native_depth_source == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(dsv.image.Get()))
+                      && supplied.native_motion_source == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(native_motion.Get()))
+                      && supplied.guides.depth == normalized_dsv && supplied.guides.motion == native_motion.Get(),
+                  "the normalized DLSS-G pair identifies the original game resources");
+            wait_present_fence(supplied.fence.Get(), supplied.value);
+            dsv.Verify(gpu);
+            submit();
+          }
           auto selected = target;
           selected.adaptive_output = output;
           selected.ordinary_attempt = native::BeginOrdinaryPresentAttempt(&face.queue, &face);
@@ -10031,21 +10101,22 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             const renodx::addons::dlss5::ngx_serial::PresentTurn turn;
             const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
             Check(turn.owns() && native::SubmitPresentGroup(gpu.queue.Get(), &face.queue, next, owner, params,
-                      nullptr, selected, true, {}), "record ordinary NR with one normalized SDK field");
+                      nullptr, selected, true, {}), "record ordinary NR with the normalized SDK fields");
           }
           model_parameter_observer = {};
           wait_present_fence(ring.fence, next->value);
           native::EndOrdinaryPresentAttempt(selected.ordinary_attempt);
-          auto* expected_m = motion_only ? native_motion.Get() : owner.fixed_guides.motion;
-          auto* expected_d = motion_only ? owner.fixed_guides.depth : native_depth.Get();
+          auto* expected_m = has_motion ? native_motion.Get() : owner.fixed_guides.motion;
+          auto* expected_d = has_depth ? native_depth.Get() : owner.fixed_guides.depth;
           const auto receipt = scene::Read(output).consumers[static_cast<size_t>(scene::Consumer::NR)];
           Check(evaluated.size() == 1 && evaluated.front() == std::pair{expected_m, expected_d}
-                    && receipt.sequence == current && receipt.motion == (motion_only ? scene::Source::GAME : scene::Source::NEUTRAL)
-                    && receipt.depth == (motion_only ? scene::Source::PLANE : scene::Source::GAME)
+                    && receipt.sequence == current && receipt.motion == (has_motion ? scene::Source::GAME : scene::Source::NEUTRAL)
+                    && receipt.depth == (has_depth ? scene::Source::GAME : scene::Source::PLANE)
                     && owner.temporal_delivery.fence == supplied.fence && owner.temporal_delivery.value == supplied.value
                     && !owner.temporal_delivery.nr_used_estimated_guides && !next->nr_flow,
-              "NR binds the SDK field and its own fallback without estimating or changing the FG submission");
+              "NR binds the SDK fields and any fallback without estimating or changing the FG submission");
         }
+        std::cout << "PASS DLSS-G through-Present D32, refused D retains M, shared FG and direct NR bindings\n";
         native::temporal_guide_estimation_enabled.store(estimate_before);
         input::route.Complete(lease, false, true);
         input::route.Configure(old_input);

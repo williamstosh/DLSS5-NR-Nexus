@@ -1126,7 +1126,7 @@ inline bool GameDepthReady12(const native_fg_input::Image& depth, uintptr_t moti
                              ID3D12Device* device, bool enqueue) {
   return params && params->depth_known && depth.identity && depth.identity != motion && depth.identity != color
       && depth.width && depth.height && depth.Ready(queue, device, enqueue)
-      && temporal_backend::dx12::NativeDepthSrvFormat(depth.texture->GetDesc()) != DXGI_FORMAT_UNKNOWN;
+      && (depth.copy_on_read || temporal_backend::dx12::NativeDepthSrvFormat(depth.texture->GetDesc()) != DXGI_FORMAT_UNKNOWN);
 }
 
 inline ID3D12Resource* CapturedMotion12(const PresentGuideSet& set) {
@@ -2709,11 +2709,17 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
   };
   const bool game_motion = params.motion_compatible && finite(params.scale_x) && finite(params.scale_y)
       && params.scale_x && params.scale_y && (!params.jittered || jitter) && usable(motion);
-  const bool game_depth = GameDepthReady12(depth, motion.identity, stream.standalone_source.application_color,
-                                           packet->parameters, queue, device.Get(), true);
+  const bool ready_depth = GameDepthReady12(depth, motion.identity, stream.standalone_source.application_color,
+                                            packet->parameters, queue, device.Get(), true);
+  std::shared_ptr<ID3D12Resource> depth_copy;
+  if (ready_depth && depth.copy_on_read) {
+    depth_copy = ReserveDepthCopy(pools[static_cast<size_t>(Role::DEPTH)], depth.texture.Get());
+  }
+  const bool game_depth = ready_depth && (!depth.copy_on_read || depth_copy);
   frame.native_motion = frame.native_depth = nullptr;
   frame.motion_includes_jitter = frame.native_jitter_known = false;
   BindGameGuidesDx12(frame, game_motion ? &motion : nullptr, game_depth ? &depth : nullptr, params, jitter);
+  if (depth_copy) frame.native_depth = depth_copy.get();
 
   PresentGuideSet* capture = nullptr;
   std::optional<ordinary_sl_guides::Receipt> tags;
@@ -2759,7 +2765,7 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
   GuideSubmission::ReadPoint read;
   GuideSubmission::NativeStates states;
   if (game_motion) states.motion = motion.state;
-  if (game_depth) states.depth = depth.state;
+  if (game_depth) BindDepthState(states, depth, depth_copy);
   if (tags) tags->BindStates(states, frame.native_motion, frame.native_depth);
   auto& delivery = stream.standalone_guides;
   // Once a missing field needs the shared producer, preserve its history
@@ -2799,11 +2805,15 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
   }
 #endif
   if (!submitted || !read || !delivery.HasGuides(frame.source_generation, frame.source_sequence)) return;
+  // A same-frame supplement can retain an earlier depth. Attribute the
+  // private surface only if this submission actually supplied it.
+  const bool used_game_depth = game_depth && (!depth_copy || (read.copied_depth
+      && delivery.native_depth_source == reinterpret_cast<uintptr_t>(depth_copy.get())));
   if (confirmed_scene_depth) {
     stream.AttributeSceneDepth12(delivery);
   } else if (delivery.native_depth) {
-    if (game_depth) delivery.native_depth_source = depth.identity;
-    else if (capture && !(tags && tags->depth.texture)) delivery.native_depth_source = capture->native_depth_source;
+    if (used_game_depth) delivery.native_depth_source = depth.identity;
+    else if (!game_depth && capture && !(tags && tags->depth.texture)) delivery.native_depth_source = capture->native_depth_source;
   }
   if (delivery.HasGameMotion() && delivery.guides.motion_ready && delivery.guides.motion) {
     if (game_motion) delivery.native_motion_source = motion.identity;
@@ -2815,7 +2825,7 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
   // Only the exact game packet can prove a native pair. A valid motion
   // field keeps its own phase even with a plane or a different depth owner.
   static uint64_t capture_serial = 0;
-  const bool pair_ready = game_motion && game_depth && jitter
+  const bool pair_ready = game_motion && used_game_depth && jitter
       && delivery.StampNativePair(++capture_serial, motion.identity, depth.identity, out.epoch, out.sequence,
                                   {params.jitter_x, params.jitter_y});
   if (game_motion && jitter && delivery.HasGameMotion() && delivery.raster_jitter_uv && !pair_ready) {
@@ -2823,7 +2833,7 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
     delivery.game_motion_phase_known = true;
   }
   ObserveStandaloneGuides(stream);
-  if (params.camera && game_motion && delivery.HasGameMotion() && jitter && (!delivery.native_depth || game_depth)) {
+  if (params.camera && game_motion && delivery.HasGameMotion() && jitter && (!delivery.native_depth || used_game_depth)) {
     auto camera = std::make_shared<StreamlineCameraFrame>(StreamlineCameraFrame{
         .frame = static_cast<uint32_t>(out.token), .viewport = static_cast<uint32_t>(lease.context),
         .captured_ns = SteadyNowNs(), .configuration = configuration_generation.load(),
