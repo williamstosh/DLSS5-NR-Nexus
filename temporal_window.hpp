@@ -5178,8 +5178,7 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
       jitter = std::array{scene->jitter_x, scene->jitter_y};
     } else if (delivery.native_pair_capture != 0) {
       jitter = delivery.native_jitter_pixels;
-    } else if ((shared_depth_with_supplied_motion || supplied_motion_with_depth)
-             && delivery.HasGameMotion() && delivery.raster_jitter_uv) {
+    } else if ((shared_depth_with_supplied_motion || supplied_motion_with_depth) && delivery.raster_jitter_uv) {
       const auto& phase = *delivery.raster_jitter_uv;
       jitter = std::array{phase[0] * static_cast<float>(width), phase[1] * static_cast<float>(height)};
     } else if (current_view && current_view->frame == standalone_xefg_camera::FrameId{camera.epoch, camera.sequence}

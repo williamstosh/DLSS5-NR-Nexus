@@ -6090,7 +6090,10 @@ static void CheckCarrierResolve(Gpu& gpu, const auto& submit, const auto& delive
               .create = +[](ID3D12GraphicsCommandList*, NVSDK_NGX_Feature feature,
                             NVSDK_NGX_Parameter* params, NVSDK_NGX_Handle** handle) {
                 const bool same = model.color->GetDesc().Width == model.width;
+                const auto flags = native::GetInt(params, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, -1);
                 if (feature != NVSDK_NGX_Feature_SuperSampling
+                    || (flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0
+                    || (flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) == 0
                     || native::GetUInt(params, NVSDK_NGX_Parameter_OutWidth) != model.width
                     || native::GetUInt(params, NVSDK_NGX_Parameter_OutHeight) != model.height
                     || (native::GetInt(params, NVSDK_NGX_Parameter_PerfQualityValue, -1)
@@ -6106,6 +6109,8 @@ static void CheckCarrierResolve(Gpu& gpu, const auto& submit, const auto& delive
                     || native::GetD3D12Resource(params, NVSDK_NGX_Parameter_Color) != model.color
                     || native::GetD3D12Resource(params, NVSDK_NGX_Parameter_MotionVectors) != model.motion
                     || native::GetD3D12Resource(params, NVSDK_NGX_Parameter_Depth) != model.depth
+                    || native::GetFloat(params, NVSDK_NGX_Parameter_MV_Scale_X, 0.f) != static_cast<float>(model.color->GetDesc().Width)
+                    || native::GetFloat(params, NVSDK_NGX_Parameter_MV_Scale_Y, 0.f) != static_cast<float>(model.color->GetDesc().Height)
                     || native::GetFloat(params, NVSDK_NGX_Parameter_Jitter_Offset_X, 2.f) != model.x
                     || native::GetFloat(params, NVSDK_NGX_Parameter_Jitter_Offset_Y, 2.f) != model.y) {
                   return NVSDK_NGX_Result_FAIL_InvalidParameter;
@@ -7447,7 +7452,20 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         const auto estimated = check_carrier(false, scene::Source::NVOF);
         early.motion_source = Motion::NATIVE;
         early.reconstructed_motion = true;
+        early.raster_jitter_uv = std::array{.25f / width, -.375f / height};
         const auto rebuilt = check_carrier(false, scene::Source::RECONSTRUCTED);
+        backend::WindowFrameDx12 fsr_frame{.enabled = false};
+        addon::sr::video::Observation observation{.input_width = width, .input_height = height,
+            .output_width = 2 * width, .output_height = 2 * height};
+        addon::native_dlaa::PresentInputDx12 sr_input;
+        Check(native::FillTemporalWindowFrame(&window, early, &fsr_frame, false, true)
+                  && native::video::PresentSr::BindGuides(&early, observation, sr_input)
+                  && observation.measured_jitter && !sr_input.motion_includes_jitter
+                  && sr_input.jitter_x == .25f && sr_input.jitter_y == -.375f
+                  && fsr_frame.jitter_x == sr_input.jitter_x && fsr_frame.jitter_y == sr_input.jitter_y
+                  && rebuilt.constants.jitterOffsetX == sr_input.jitter_x && rebuilt.constants.jitterOffsetY == sr_input.jitter_y
+                  && rebuilt.constants.motionVectorScaleX == width && rebuilt.constants.motionVectorScaleY == height,
+              "Carrier motion is unjittered while SR, FSR-FG and guided Streamline retain the measured source phase");
         const auto history = [](const auto& sdk, uint64_t sequence) {
           return backend::standalone_xefg::FrameHistory{.epoch = sdk.source_epoch, .sequence = sequence,
               .nr_edited = sdk.nr_edited, .camera_domain = sdk.camera_domain, .shared_depth_policy = sdk.shared_depth_policy};
@@ -7462,7 +7480,8 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         early.reconstructed_motion = false;
         early.motion_source = Motion::NV_ESTIMATED;
         const auto flow = check_carrier(false, scene::Source::NVOF);
-        Check(std::ranges::equal(flow.constants.projectionMatrix, *early.carrier_projection)
+        Check(flow.constants.jitterOffsetX == 0.f && flow.constants.jitterOffsetY == 0.f
+                  && std::ranges::equal(flow.constants.projectionMatrix, *early.carrier_projection)
                   && std::ranges::equal(projected.constants.projectionMatrix, *early.carrier_projection)
                   && history(flow, 5).Follows(history(projected, 4)) && !history(projected, 4).Follows(history(estimated, 3)),
               "a supplied Carrier projection survives fallback and remains separate from the virtual projection");
