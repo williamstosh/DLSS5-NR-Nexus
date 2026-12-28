@@ -1402,7 +1402,11 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       scene_feed::Forget(stream.application_output);
       stream.RetireDx12GuideFrontend();
       stream.standalone_sr_activity.clear();
-      stream.present_sr_activity = {};
+      const auto& activity = stream.present_sr_activity;
+      if (!activity.MatchesOutput() || activity.observation.returned_ns <= stream.application_time_ns
+          || activity.observation.owner != output_framerate::FindPresentColorOwnerForRoute(output)) {
+        stream.present_sr_activity = {};
+      }
       stream.pending_native12 = {};
       stream.last_native12 = {};
       // Before SR may have delivered to this registered output before its first Present.

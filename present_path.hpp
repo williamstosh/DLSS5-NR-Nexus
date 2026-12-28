@@ -3112,6 +3112,7 @@ inline std::pair<output_framerate::OutputIdentity, PresentStream*> FindStandalon
 inline void ObservePresentSrActivity(StandaloneSrObservation observation, const void* device,
                                       output_framerate::OutputIdentity source_owner, bool d3d11,
                                       bool direct_output = true) {
+  bool routed = false;
   for (auto& [_, stream] : present_streams) {
     if (stream.application_output.device != reinterpret_cast<uintptr_t>(device)
         || observation.returned_ns <= stream.application_time_ns) continue;
@@ -3121,6 +3122,7 @@ inline void ObservePresentSrActivity(StandaloneSrObservation observation, const 
     if (!source_owner && previous.MatchesOutput() && previous.d3d11 == d3d11
         && previous.observation.owner == physical && previous.observation.configuration == observation.configuration
         && previous.observation.returned_ns > stream.application_time_ns) continue;
+    routed = true;
     observation.owner = physical;
     observation.exact_output = direct_output && source_owner;
     if (!observation.exact_output && observation.rr_generation) {
@@ -3133,6 +3135,17 @@ inline void ObservePresentSrActivity(StandaloneSrObservation observation, const 
         && previous.observation.returned_ns > stream.application_time_ns;
     stream.present_sr_activity = {.observation = observation, .d3d11 = d3d11, .multiple = multiple,
                                   .output_matched = static_cast<bool>(source_owner)};
+  }
+  // Like Before SR, a game SDK can write a registered backbuffer before
+  // the first Present (or the first Present after ResizeBuffers).
+  if (!routed && source_owner && !source_owner.view && source_owner.device == reinterpret_cast<uintptr_t>(device)
+      && output_framerate::ResolveRegisteredPresentOutput(source_owner)) {
+    auto& stream = present_streams[reinterpret_cast<const void*>(source_owner.swapchain)];
+    if (observation.returned_ns > stream.application_time_ns) {
+      observation.owner = source_owner;
+      observation.exact_output = direct_output;
+      stream.present_sr_activity = {.observation = observation, .d3d11 = d3d11, .output_matched = true};
+    }
   }
 }
 
@@ -3167,22 +3180,21 @@ inline void ObserveProviderSrOutput(const Frame& frame, const void* device, bool
     return;
   }
   if (d3d11) {
-    if (PresentSrRequested()) ObservePresentSrActivity(observation, device, owner, true);
+    if (owner || PresentSrRequested()) ObservePresentSrActivity(observation, device, owner, true);
   } else {
     ObserveStandaloneSrActivity(observation, device, owner, false);
   }
 }
 
 inline void ObserveUpstreamDx11(const sr::FrameDx11& frame) noexcept {
-  if (!frame.immediate || (!PresentSrRequested() && !WantsOrdinarySr11())) return;
+  if (!frame.immediate) return;
   Microsoft::WRL::ComPtr<ID3D11Device> device;
   frame.immediate->GetDevice(device.GetAddressOf());
   ObserveProviderSrOutput(frame, renodx::utils::directx::NativeIdentity(device.Get()), true);
 }
 
 inline void ObserveUpstreamDx12(const sr::FrameDx12& frame) noexcept {
-  if (!frame.command_list || (!PresentSrRequested() && !native_guide_queue::GuideFrontend::HasOrdinaryReaders()
-      && !native_guide_queue::GuideFrontend::HasIndependentReaders())) return;
+  if (!frame.command_list) return;
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   if (SUCCEEDED(frame.command_list->GetDevice(IID_PPV_ARGS(device.GetAddressOf())))) {
     ObserveProviderSrOutput(frame, renodx::utils::directx::NativeIdentity(device.Get()), false);
@@ -3193,7 +3205,7 @@ inline void ObserveStandaloneSrActivity(StandaloneSrObservation observation, con
                                          output_framerate::OutputIdentity source_owner, bool d3d11, bool ordinary_veto) {
   if (observation.returned_ns == 0 || device == nullptr
       || observation.configuration != configuration_generation.load(std::memory_order_relaxed)) return;
-  if (!ordinary_veto && (PresentSrRequested() || (d3d11 && WantsOrdinarySr11()))) {
+  if (!ordinary_veto && (source_owner || PresentSrRequested() || (d3d11 && WantsOrdinarySr11()))) {
     ObservePresentSrActivity(observation, device, source_owner, d3d11);
   }
   if (!ObservesNativeSrGuides()) return;

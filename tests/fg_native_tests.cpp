@@ -9478,8 +9478,21 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           const auto [entry, added] = native::present_streams.try_emplace(&face);
           Check(added, "a fresh physical output owns the Present SR decision");
           auto& current = entry->second;
-          current.application_output = output;
           using Choice = native::PresentSrChoice;
+          namespace policy = renodx::addons::dlss5::sr;
+          const bool prior_scene = scene::Enabled();
+          scene::SetEnabled(false);
+          policy::enabled.store(false);
+          native::ObserveUpstreamDx12({.source = policy::Source::FFX, .context = frontend, .command_list = gpu.list.Get(),
+              .output = {.resource = color.Get()}, .output_width = 8, .output_height = 8});
+          policy::enabled.store(true);
+          current.application_output = output;
+          current.application_time_ns = native::SteadyNowNs();
+          Check(native::ChoosePresentSr(current, false, true) == Choice::GAME_SR
+                    && current.present_sr_activity.observation.owner == output,
+                "successful SDK output before the first Present survives a same-frame SR enable with discovery off");
+          current.standalone_source_begin_ns = current.application_time_ns;
+          scene::SetEnabled(prior_scene);
           Check(native::ChoosePresentSr(current, false, true) == Choice::DLAA
                     && native::ChoosePresentSr(current, false, false) == Choice::COLOR_UNAVAILABLE,
               "the same-size edit requires unclaimed application color");
@@ -10017,6 +10030,13 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                       && native::ChoosePresentSr(current, true, true) == Choice::DLAA,
                 "a public SL intermediate vetoes only the matching Present without claiming a direct write or FG");
             Check(evaluate_public(1) == Choice::DLAA, "public SR activity expires at the next application boundary");
+            scene::SetEnabled(false);
+            sr_model::enabled.store(false);
+            evaluate_public(3);
+            sr_model::enabled.store(true);
+            Check(native::ChoosePresentSr(current, false, true) == Choice::GAME_SR && current.standalone_sr_activity.empty(),
+                  "an SDK-only delivery follows the output across a same-frame enable without Scene Feed");
+            scene::SetEnabled(prior_scene);
             const auto secondary = gpu.Texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM);
             const auto other = reinterpret_cast<uintptr_t>(std::addressof(secondary));
             rate::RegisterPresentOutput(other, output.device, other, std::array{reinterpret_cast<uintptr_t>(

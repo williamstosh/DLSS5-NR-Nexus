@@ -24802,7 +24802,11 @@ inline bool WantsOrdinarySr11() {
 }
 
 inline StandaloneSrObservation BeginStandaloneSrObservation(bool source_owner, bool dx11 = false) {
-  if (!source_owner || (!ObservesNativeSrGuides() && !PresentSrRequested() && !(dx11 && WantsOrdinarySr11()))) return {};
+  if (!source_owner) return {};
+  // The SDK may finish before SR is enabled for the very same Present.
+  // Keeping the output receipt never requests a guide copy.
+  if (!ObservesNativeSrGuides() && !PresentSrRequested() && !(dx11 && WantsOrdinarySr11())
+      && !output_framerate::HasRegisteredPresentOutputs()) return {};
   if (const auto* scope = sr::SourceScope::current; scope && scope->source == sr::Source::TEMPORAL) return {};
   // The successful recording's device identifies the physical owner for
   // both Intel and AMD, including when SR writes an intermediate texture.
@@ -30671,8 +30675,9 @@ inline sl::Result HookedStreamlineEvaluate(
   }
   const bool observe_scope = observe_output && sr_context.viewport && !InsideDirectCall() && !sr::SourceScope::current;
   const bool observe_native = observe_scope && PresentSrRequested();
-  const bool observe_public = observe_scope && command_buffer
-      && (observe_native || native_guide_queue::GuideFrontend::HasOrdinaryReaders());
+  // A successful SDK delivery also covers a same-frame enable before Present.
+  // Reuse this Evaluate's output tags without requesting any guide capture.
+  const bool observe_public = observe_scope && command_buffer;
   const auto configuration = observe_public ? configuration_generation.load(std::memory_order_relaxed) : 0;
   const auto revision = observe_public ? streamline_sr_revision.load(std::memory_order_acquire) : 0;
   if ((observe_public || (observe_scope && LitePresentCandidate())) && !sr_context.local_output_tagged) {
@@ -30886,10 +30891,8 @@ inline sl::Result HookedStreamlineEvaluate(
 #if defined(NR_NEXUS_DEV_CONTROL)
         if (feature == sl::kFeatureDLSS) sl_sr_public_veto.fetch_add(1, std::memory_order_relaxed);
 #endif
-        if (PresentSrRequested()) {
-          ObservePresentSrActivity({.configuration = configuration, .returned_ns = returned},
-                                   identity, target.owner, false, direct && feature != sl::kFeatureDLSS_RR);
-        }
+        ObservePresentSrActivity({.configuration = configuration, .returned_ns = returned},
+                                 identity, target.owner, false, direct && feature != sl::kFeatureDLSS_RR);
         ObserveStandaloneSrActivity({.configuration = configuration, .returned_ns = returned},
                                     identity, target.owner, false, /*ordinary_veto=*/true);
       });
