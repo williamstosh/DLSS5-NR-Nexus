@@ -611,7 +611,7 @@ foreach ($item in $Suite) {
         $arguments = @($arguments | Where-Object { $_ -ne '/MT' }) + @('/MD', "/I$ffxApiInclude", "/I$ffxSdk/include")
         $link += $vfgFfxLibraries
     }
-    if ($item -in @('host-gui-dx12','standalone-xefg')) { $arguments += "/I$ShaderIncludeDirectory" }
+    if ($item -in @('host-gui-dx12','standalone-xefg','temporal-submission')) { $arguments += "/I$ShaderIncludeDirectory" }
     if ($item -eq 'lastgasp') { $arguments += "/I$HostRoot/external/json/include" }
     if ($item -in @('standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12')) {
         $intelSdkRoot = if ($NativeXeFgSdkRoot) { $NativeXeFgSdkRoot } else { Join-Path $SourceRoot '.local/temporal/intel-xess-v3.0.2' }
