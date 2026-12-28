@@ -1708,8 +1708,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         check(contains(runtime::kSetUnifiedDlssSr) && shows_temporal_text(ui::Tr("NVIDIA RTX VSR"))
                   && !shows_temporal_text(ui::Tr("Fullscreen mode")), "Upscaling owns DLSS SR and VSR only");
       } else if (target == Page::FRAME_GENERATION) {
-        check(contains(runtime::kSetIndependentFg) && find("open_driver_settings").id != 0,
-              "FG shows its actual enable control and driver shortcut");
+        check(contains(runtime::kSetIndependentFg) && find("open_driver_settings").id != 0
+                  && !fg_input_visible(settings) && !items.contains(ImHashStr("fg_input_protocol", 0, settings->ID)),
+              "FG shows its actual enable control and driver shortcut without manual input selection");
         click(find("open_driver_settings")); fit_settings_page();
         check(runtime::ui_menu_page == static_cast<int>(Page::GENERAL) && find("return_to_page").id != 0,
               "driver shortcut opens General and remembers its source");
@@ -1721,6 +1722,13 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                   && !contains(runtime::kSetUnifiedDlssSr), "General owns display and HDR, not SR");
       } else {
         check(shows_temporal_text(ui::Tr(ui::text::kAbout)), "Diagnostics owns the version/about section");
+        const auto input_fold = ImHashStr("fg_input_protocol", 0, settings->ID);
+        check(items.contains(input_fold), "Diagnostics owns the advanced override disclosure");
+        if (!fg_input_visible(settings)) {
+          click(items.at(input_fold));
+          fit_settings_page();
+        }
+        check(fg_input_visible(settings), "the real override is available only after opening the Diagnostics disclosure");
         check(!contains(runtime::kSetPresentSdrRestorePolicy) && std::ranges::none_of(items, [](const auto& entry) {
           return entry.second.label.ends_with("##present_restore_scope") || entry.second.label.ends_with("##present_hdr_pedestal");
         }), "Diagnostics retains receipts and capture tools without editing formal Present policy");
@@ -2632,17 +2640,32 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
       const auto previous_hotkey = runtime::fg_toggle_hotkey.exchange(VK_F2);
       settle();
       const auto top_switch = ImHashStr("##value", 0, ImHashStr(runtime::kSetIndependentFg.key, 0, fg_window->ID));
-      const auto input_fold = ImHashStr("fg_input_protocol", 0, fg_window->ID);
-      check(items.contains(top_switch) && items.contains(input_fold) && !fg_input_visible(fg_window),
-            "The FG switch is available while the protocol picker starts collapsed.");
-      click(items.at(input_fold));
-      fit_settings_page();
-      const auto input_label = std::ranges::find_if(rendered_text, [&](const auto& item) {
-        return item.window == fg_window && item.text == ui::Tr("FG input");
-      });
-      check(fg_input_visible(fg_window) && input_label != rendered_text.end()
-                && items.at(top_switch).rect.Min.y < input_label->rect.Min.y,
-            "FG switch precedes input");
+      check(items.contains(top_switch) && !items.contains(ImHashStr("fg_input_protocol", 0, fg_window->ID))
+                && !fg_input_visible(fg_window), "the main FG switch is independent of the advanced input override");
+      const auto visit_protocol_page = [&](ui::menu_navigation::Page page, bool wait_for_save = true) {
+        if (runtime::ui_menu_page != static_cast<int>(page)) {
+          const auto item = find(ui::Tr(ui::menu_navigation::kPageNames[ui::menu_navigation::PagePosition(page)]));
+          if (wait_for_save) click(item);
+          else click_in_overlay(item);
+          frame();
+        }
+        check(runtime::ui_menu_page == static_cast<int>(page), "the actual navigation reaches the requested owner page");
+        if (page == ui::menu_navigation::Page::DIAGNOSTICS) {
+          const auto* window = menu_settings_window();
+          if (!fg_input_visible(window)) {
+            const auto fold = ImHashStr("fg_input_protocol", 0, window->ID);
+            check(items.contains(fold), "diagnostics owns the advanced input disclosure");
+            if (wait_for_save) click(items.at(fold));
+            else click_in_overlay(items.at(fold));
+            frame();
+          }
+          check(fg_input_visible(window), "advanced input choices are rendered in Diagnostics");
+        }
+        if (wait_for_save) fit_settings_page();
+        return menu_settings_window();
+      };
+      visit_protocol_page(ui::menu_navigation::Page::DIAGNOSTICS);
+      visit_protocol_page(ui::menu_navigation::Page::FRAME_GENERATION);
       check(shows(scenario.language == 14 ? "帧生成" : "Enable frame generation"),
             "the primary switch names the action rather than the underlying backend");
       const auto shortcut_shares_switch_row = [&](uint32_t key) {
@@ -2664,7 +2687,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
                 && !items.contains(ImHashStr("##value", 0, ImHashStr("NRTemporalGuideEstimation", 0, fg_window->ID)))
                 && !shows(cap_guidance) && !shows(vfg_guidance),
             "The FG switch is independent of the scene controls on General");
-      choose_setting(fg_window, runtime::kSetFgInput, "Auto", "Nexus FG");
+      const auto* input_window = visit_protocol_page(ui::menu_navigation::Page::DIAGNOSTICS);
+      choose_setting(input_window, runtime::kSetFgInput, "Auto", "Nexus FG");
       check(runtime::kSetFgInput.Get() == 5.f && runtime::ReadPresentRestoreRaw("NRFrameGenerationInput") == "5",
             "The advanced FG input picker saves Auto independently of the available protocols");
       {
@@ -2677,14 +2701,16 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         settle();
         // Segmented uses buttons or a combo. Neither is an ImGui::Text call.
         const auto shows_dlss_g = [&] {
-          const auto group = setting_value_id(fg_window, runtime::kSetFgInput);
+          const auto group = setting_value_id(input_window, runtime::kSetFgInput);
           const auto* label = ui::Tr("DLSS-G");
           if (const auto combo = combo_previews.find(group); combo != combo_previews.end()) return combo->second == label;
           return items.contains(ImHashStr(label, 0, group));
         };
         check(runtime::AllowsFgInput(input::Source::DLSS_G) && !shows_dlss_g(),
               "the AMD FSR engine does not expose a detected native input");
+        visit_protocol_page(ui::menu_navigation::Page::FRAME_GENERATION);
         choose_engine(fg_panel::Engine::INTEL_XEFG);
+        visit_protocol_page(ui::menu_navigation::Page::DIAGNOSTICS);
         runtime::streamline_escalation_allowed = false;
         settle();
         check(!runtime::AllowsFgInput(input::Source::DLSS_G) && runtime::AllowsFgInput(input::Source::NEXUS)
@@ -2692,7 +2718,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "explicit NGX-only mode does not offer DLSS-G conversion when its options are detectable");
         runtime::streamline_escalation_allowed = true;
         settle();
-        choose_setting(fg_window, runtime::kSetFgInput, "DLSS-G");
+        choose_setting(input_window, runtime::kSetFgInput, "DLSS-G");
         fit_settings_page();
         check(runtime::kSetFgInput.Get() == 1.f, "native input selection stores DLSS-G");
         runtime::streamline_escalation_allowed = false;
@@ -2709,6 +2735,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "changing the FG input marks the existing window as needing restart");
         check(input::route.Selected() == input::Source::NEXUS, "a native input request does not transfer the live swap chain");
         fit_settings_page();
+        visit_protocol_page(ui::menu_navigation::Page::FRAME_GENERATION);
         const auto reflex_toggle = toggle_id(runtime::kSetNativeReflexToXeLL);
         check(runtime::kSetNativeReflexToXeLL.fallback == 0.f && runtime::kSetNativeReflexToXeLL.Get() == 0.f
                   && items.contains(reflex_toggle) && shows(ui::Tr("Use XeLL instead of Reflex (experimental)")),
@@ -2721,7 +2748,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         click(items.at(reflex_toggle));
         fit_settings_page();
         check(runtime::kSetNativeReflexToXeLL.Get() == 0.f, "the XeLL choice is reversible");
-        choose_setting(fg_window, runtime::kSetFgInput, "Nexus FG");
+        visit_protocol_page(ui::menu_navigation::Page::DIAGNOSTICS);
+        choose_setting(input_window, runtime::kSetFgInput, "Nexus FG");
+        visit_protocol_page(ui::menu_navigation::Page::FRAME_GENERATION);
         input::available.store(prior);
         runtime::streamline_escalation_allowed = automatic;
         runtime::streamline_hooks_enabled = sl;
@@ -2731,6 +2760,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "switching back to Nexus FG restores independent controls and hides native Reflex translation");
         choose_engine(fg_panel::Engine::AMD_FSR);
       }
+      visit_protocol_page(ui::menu_navigation::Page::FRAME_GENERATION);
       const auto match_id = ImHashStr("##value", 0, ImHashStr("NRNativeGuideSingleView", 0, fg_window->ID));
       check(!items.contains(match_id) && !shows(ui::Tr("Match single-view guides")),
             "standalone FSR does not offer manual guide matching");
@@ -2872,7 +2902,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
 
         // Three real gestures before one host flush: Auto input, FG on, then explicit Nexus input.
         const auto input_choice = [&](const char* label) {
-          const auto group = toggle_id(runtime::kSetFgInput);
+          const auto* window = visit_protocol_page(ui::menu_navigation::Page::DIAGNOSTICS, false);
+          const auto group = setting_value_id(window, runtime::kSetFgInput);
           if (items.contains(group)) {
             click_in_overlay(items.at(group));
             return popup_option(label);
@@ -2903,6 +2934,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
           };
           const double first = gesture(input_choice("Auto"), "Auto", [] { return runtime::kSetFgInput.Get() == 5.f; });
+          visit_protocol_page(ui::menu_navigation::Page::FRAME_GENERATION, false);
           const double second = gesture(items.at(toggle_id(runtime::kSetIndependentFg)), "FG", [] {
             return runtime::RequestedIndependentFgEnabled();
           });
@@ -2924,6 +2956,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             configuration_fixture::deferred_input.reset();
           }
           settle();
+          visit_protocol_page(ui::menu_navigation::Page::FRAME_GENERATION);
           check(runtime::kSetIndependentFg.Get() == (flush ? 1.f : 0.f) && runtime::kSetFgInput.Get() == 0.f
                     && runtime::ReadPresentRestoreRaw("NRIndependentFG") == (flush ? "1" : "0"),
                 "successful burst retains final choices; rejected burst unwinds same-key and distinct changes");
@@ -2963,6 +2996,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           { std::unique_lock lock(mutex); configuration_fixture::dropped_key.clear(); }
           check(runtime::RequestedIndependentFgEnabled() && runtime::kSetFgInput.Get() == 0.f,
                 "host refusal of the later edit preserves the preceding accepted switch");
+          visit_protocol_page(ui::menu_navigation::Page::FRAME_GENERATION);
           click(items.at(toggle_id(runtime::kSetIndependentFg)));
           settle();
         }
@@ -3998,6 +4032,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         fit_settings_page();
         check(fg_method_preview == "Intel SDK", "a stale 3/1 receipt belonging to a different writer does not select Streamline");
         const auto before_input = runtime::ReadFgRouteRaw();
+        click(find(ui::Tr("Diagnostics")));
+        fit_settings_page();
         if (!fg_input_visible(settings)) {
           click(items.at(ImHashStr("fg_input_protocol", 0, settings->ID)));
           fit_settings_page();
@@ -4016,6 +4052,8 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
           }
         }
         check(runtime::ReadFgRouteRaw() == before_input, "displaying the available inputs on each API does not rewrite the game configuration");
+        click(find(ui::Tr("Frame Gen")));
+        fit_settings_page();
         check(fg_method_preview.empty() && shows_temporal_text(ui::Tr("AMD FSR")),
               "Vulkan legacy B1 renders AMD FSR as its sole output method");
         fg_runtime->device.api = reshade::api::device_api::d3d12;

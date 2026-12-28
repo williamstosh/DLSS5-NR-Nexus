@@ -40862,8 +40862,10 @@ inline void DrawDriverControls(bool active_streamline, bool streamline_controls,
       }, view);
 }
 
+enum class FrameGenerationSettingsView { FULL, DRIVER, INPUT_OVERRIDE };
+
 inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, const ui::PanelText& text,
-                                        bool driver_only = false) {
+                                        FrameGenerationSettingsView view = FrameGenerationSettingsView::FULL) {
   namespace panel = ui::independent_fg_panel;
   const FgMenuScope menu;
   const auto now = SteadyNowNs();
@@ -40922,39 +40924,8 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     if (settings.engine.requested == legacy) settings.engine.requested = static_cast<uint32_t>(panel::Engine::AMD_FSR);
     if (settings.engine.confirmed == legacy) settings.engine.confirmed = static_cast<uint32_t>(panel::Engine::AMD_FSR);
   }
-  const auto requested_engine = static_cast<panel::Engine>(settings.engine.requested);
-  const auto policy = ProjectFrameGenerationSwitch(display_device, actual, requested_engine, mfg_modes, settings.enabled.requested);
-  const auto& [window_engine, vfg_controls, xefg_controls, dlss_controls, fsr_controls, vfg_mfg_available,
-               vfg_mfg_requested, incompatible_vfg, vfg_for_window, fg_toggle_disabled] = policy;
-  const bool active_streamline = actual.enabled.value_or(false) && actual.owner == panel::Owner::NEXUS_DLSS_MFG;
-  const bool streamline_controls = active_streamline || dlss_controls;
-  const bool managed_reflex = ui::driver_settings::managed_reflex.load(std::memory_order_acquire);
-  const bool configured_reflex = kSetStreamlineLimiter.Displayed() == 0.f;
-  const auto reflex = (streamline_controls && (managed_reflex || configured_reflex)
-      ? std::optional(managed_reflex ? streamline_driver_takeover::EffectiveReflexFps(
-          ui::driver_settings::managed_reflex_fps.load(std::memory_order_relaxed),
-          configured_reflex ? static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed()) : 0u)
-          : static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed())) : std::nullopt);
-  if (driver_only) {
-    DrawDriverControls(active_streamline, streamline_controls, reflex, ui::driver_settings::View::DRIVER_PROFILE);
-    return;
-  }
-  const auto evidence = ReadPipelineEvidence(runtime, actual);
-  const auto first = FirstFgChoice(settings.enabled.requested, evidence);
-  ImGui::BeginDisabled(!policy.CanToggle(first));
-  ToggleSetting(text, kSetIndependentFg, !game_input && external
-      ? "Provide inputs to external FG" : "Enable frame generation",
-      carrier && game_input ? "Bridge has no game FG input. Select Nexus FG to process the final image."
-          : vfg_controls || vfg_mfg_requested ? kVfgHelp
-          : requested_dlss_model == panel::kDlssMfgFrayxelModel ? "Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm."
-          : "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
-      false, 1u,
-      external ? std::nullopt : std::optional{fg_toggle_hotkey.load()},
-      [&] { EnableFrameGeneration(first); });
-  ImGui::EndDisabled();
-  const auto available = fg::input::available.load(std::memory_order_acquire);
-  if (!text.modern || ui::TreeNode("fg_input_protocol", ui::Tr("FG input (advanced)"),
-                                   ImGuiTreeNodeFlags_CollapsingHeader)) {
+  const auto draw_input_override = [&] {
+    const auto available = fg::input::available.load(std::memory_order_acquire);
     std::array<const char*, fg::input::kLastRequest + 1> names{"Auto"};
     std::array<uint32_t, fg::input::kLastRequest + 1> ids{fg::input::kLastRequest};
     size_t count = 1;
@@ -40971,6 +40942,47 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     ChoiceSetting(text, kSetFgInput, "FG input", std::span(names).first(count),
         "Auto uses the available FG path at startup. An input override requires a restart.",
         {}, std::span(ids).first(count));
+  };
+  if (view == FrameGenerationSettingsView::INPUT_OVERRIDE) {
+    draw_input_override();
+    if (settings.input.NeedsRestart()) {
+      ImGui::TextColored(ui::CurrentTheme().warn, "%s: %s", ui::Tr("Restart required"), ui::Tr("FG input"));
+    }
+    if (FgConfigurationPending()) ImGui::TextWrapped("%s", ui::Tr("Waiting for configuration save"));
+    return;
+  }
+  const auto requested_engine = static_cast<panel::Engine>(settings.engine.requested);
+  const auto policy = ProjectFrameGenerationSwitch(display_device, actual, requested_engine, mfg_modes, settings.enabled.requested);
+  const auto& [window_engine, vfg_controls, xefg_controls, dlss_controls, fsr_controls, vfg_mfg_available,
+               vfg_mfg_requested, incompatible_vfg, vfg_for_window, fg_toggle_disabled] = policy;
+  const bool active_streamline = actual.enabled.value_or(false) && actual.owner == panel::Owner::NEXUS_DLSS_MFG;
+  const bool streamline_controls = active_streamline || dlss_controls;
+  const bool managed_reflex = ui::driver_settings::managed_reflex.load(std::memory_order_acquire);
+  const bool configured_reflex = kSetStreamlineLimiter.Displayed() == 0.f;
+  const auto reflex = (streamline_controls && (managed_reflex || configured_reflex)
+      ? std::optional(managed_reflex ? streamline_driver_takeover::EffectiveReflexFps(
+          ui::driver_settings::managed_reflex_fps.load(std::memory_order_relaxed),
+          configured_reflex ? static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed()) : 0u)
+          : static_cast<uint32_t>(kSetStreamlineLimitFps.Displayed())) : std::nullopt);
+  if (view == FrameGenerationSettingsView::DRIVER) {
+    DrawDriverControls(active_streamline, streamline_controls, reflex, ui::driver_settings::View::DRIVER_PROFILE);
+    return;
+  }
+  const auto evidence = ReadPipelineEvidence(runtime, actual);
+  const auto first = FirstFgChoice(settings.enabled.requested, evidence);
+  ImGui::BeginDisabled(!policy.CanToggle(first));
+  ToggleSetting(text, kSetIndependentFg, !game_input && external
+      ? "Provide inputs to external FG" : "Enable frame generation",
+      carrier && game_input ? "Bridge has no game FG input. Select Nexus FG to process the final image."
+          : vfg_controls || vfg_mfg_requested ? kVfgHelp
+          : requested_dlss_model == panel::kDlssMfgFrayxelModel ? "Frayxel-FG uses consecutive color frames. Restart the game to apply the algorithm."
+          : "Use game motion and depth when available. Restart the game after enabling frame generation for the first time.",
+      false, 1u,
+      external ? std::nullopt : std::optional{fg_toggle_hotkey.load()},
+      [&] { EnableFrameGeneration(first); });
+  ImGui::EndDisabled();
+  if (!text.modern) {
+    draw_input_override();
   } else if (game_input) {
     ImGui::TextWrapped("%s · %s", ui::Tr("FG input"), ui::Tr(panel::InputLabel(fg::input::ReadRequest(settings.input.requested))));
   }
@@ -45410,6 +45422,9 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
                              AnyModified({kDiagnosticsSettings}))) {
         ResetSettings({kDiagnosticsSettings});
       }
+      if (ui::TreeNode("fg_input_protocol", ui::Tr("FG input (advanced)"), ImGuiTreeNodeFlags_CollapsingHeader)) {
+        DrawFrameGenerationSettings(runtime, text, FrameGenerationSettingsView::INPUT_OVERRIDE);
+      }
       ui::SectionCaption(ui::text::kRuntimeStatus, nullptr, false);
       DrawRuntimeStatus(card);
       DrawDiagnostics(verdict, runtime);
@@ -45428,7 +45443,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
           ImGui::SetScrollHereY(0.f);
           ui_open_driver_settings = false;
         }
-        DrawFrameGenerationSettings(runtime, text, true);
+        DrawFrameGenerationSettings(runtime, text, FrameGenerationSettingsView::DRIVER);
       }
       if (ui::SectionHeader(ui::text::kHotkeys, nullptr, ui::text::kResetHotkeys,
                             AnyModified({kHotkeySettings}), &reset)) {
