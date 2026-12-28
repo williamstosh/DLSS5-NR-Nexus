@@ -312,7 +312,7 @@ inline void OnScissors(api::command_list* list, uint32_t first, uint32_t count, 
 // table could incorrectly transfer a write mask to a recycled PSO address.
 inline constexpr GUID DEPTH_PIPELINE_TAG = {0xec29ae2a, 0xd053, 0x46b7, {0xab, 0xdc, 0xe9, 0x6b, 0xc9, 0x23, 0xbe, 0x0f}};
 
-inline std::optional<bool> DepthWriteDirection(std::span<const api::pipeline_subobject> parts) {
+inline std::optional<bool> DepthWriteDirection(std::span<const api::pipeline_subobject> parts, bool require_color = true) {
   const api::depth_stencil_desc* state = nullptr;
   bool d32 = false, color = false, rgb = false, pixel_shader = false;
   for (const auto& part : parts) {
@@ -336,7 +336,8 @@ inline std::optional<bool> DepthWriteDirection(std::span<const api::pipeline_sub
       default: break;
     }
   }
-  if (!pixel_shader || !d32 || !color || !rgb || !state || !state->depth_enable || !state->depth_write_mask) return {};
+  if (!d32 || !state || !state->depth_enable || !state->depth_write_mask
+      || (require_color && (!pixel_shader || !color || !rgb))) return {};
   switch (state->depth_func) {
     case api::compare_op::greater:
     case api::compare_op::greater_equal: return true;
@@ -352,26 +353,32 @@ inline void OnInitDepthPipeline(api::device* device, api::pipeline_layout, uint3
                                 const api::pipeline_subobject* parts, api::pipeline pipeline) noexcept {
   if (device->get_api() != api::device_api::d3d12 || !pipeline.handle || !parts) return;
   const auto reversed = DepthWriteDirection({parts, count});
-  if (!reversed) return;
+  const auto writer = reversed ? reversed : DepthWriteDirection({parts, count}, false);
+  if (!writer) return;
   auto* pso = reinterpret_cast<ID3D12Object*>(pipeline.handle);
   UINT size = 0;
   if (pso->GetPrivateData(DEPTH_PIPELINE_TAG, &size, nullptr) != DXGI_ERROR_NOT_FOUND) return;
-  const uint32_t value = *reversed ? 2 : 1;
+  // 1/2 retain the original color writer contract. 3/4 also cover a
+  // depth-only prepass or MRT writer, never evidence for a color copy.
+  const uint32_t value = (*writer ? 2u : 1u) + (reversed ? 0u : 2u);
   pso->SetPrivateData(DEPTH_PIPELINE_TAG, sizeof(value), &value);
 }
 
 inline void OnBindDepthPipeline(api::command_list* list, api::pipeline_stage stages, api::pipeline pipeline) noexcept {
   if (!SceneDepthArmed() || list->get_device()->get_api() != api::device_api::d3d12) return;
   Observe([&] {
-    std::optional<bool> reversed;
+    std::optional<bool> reversed, writer;
     if (pipeline.handle && (stages & api::pipeline_stage::depth_stencil) != api::pipeline_stage{}) {
       uint32_t value = 0;
       UINT size = sizeof(value);
       auto* pso = reinterpret_cast<ID3D12Object*>(pipeline.handle);
       if (SUCCEEDED(pso->GetPrivateData(DEPTH_PIPELINE_TAG, &size, &value))
-          && size == sizeof(value) && (value == 1 || value == 2)) reversed = value == 2;
+          && size == sizeof(value) && value >= 1 && value <= 4) {
+        writer = value == 2 || value == 4;
+        if (value <= 2) reversed = writer;
+      }
     }
-    observer.DepthPipeline(ListKey(list), reversed);
+    observer.DepthPipeline(ListKey(list), reversed, writer);
   });
 }
 
@@ -670,8 +677,8 @@ inline Dx11CpuEventCounts ReadDx11CpuEventCounts() noexcept {
           .write_maps_seen = internal::d11_write_maps.load(std::memory_order_relaxed)};
 }
 
-inline void InvalidateDepthRecording(ID3D12GraphicsCommandList* list) noexcept {
-  if (SceneDepthArmed()) internal::Observe([&] { observer.InvalidateDepthRecording(reinterpret_cast<uintptr_t>(list)); });
+inline void InvalidateDepthRecording(ID3D12GraphicsCommandList* list, bool indirect = false) noexcept {
+  if (SceneDepthArmed()) internal::Observe([&] { observer.InvalidateDepthRecording(reinterpret_cast<uintptr_t>(list), indirect); });
 }
 
 inline void NativeDepthOverwrite(ID3D12GraphicsCommandList* list, ID3D12Resource* destination) noexcept {

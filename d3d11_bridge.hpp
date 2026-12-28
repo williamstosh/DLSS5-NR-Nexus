@@ -2352,30 +2352,32 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           : present != nullptr && present->hdr_color_space == reshade::api::color_space::scrgb
               ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
       bool guides_recorded = false;
+      bool allow_estimate = true;
       if (const auto* candidate = (present != nullptr ? present->early_dx11_guides : nullptr);
-          (estimation || native_only) && candidate != nullptr && (present->reusable_dx11_neutral_guides || candidate->depth_policy.has_value())
-          && (!native_only || (candidate->native_pair_capture != 0 && candidate->native_pair_capture == present->guide_serial))
-          && present->early_dx11_guide_queue == bridge.queue && present->early_dx11_guide_color_space == color_space
-          && candidate->context != nullptr
-          && candidate->context->device == bridge.device12 && candidate->context->native != nullptr
-          && candidate->HasGuides(present->temporal_source_generation, present->temporal_source_sequence)
-          && (!native_motion || (candidate->HasNativeMotion() && candidate->discovered_motion == discovered_motion))
-          && (!present->scene_force_flow || candidate->motion_source != temporal_backend::MotionSourceDx12::NATIVE)
-          && (!native_depth || (candidate->native_depth && candidate->native_depth_source != 0
-                                && candidate->discovered_depth == discovered_depth
-                                && candidate->native_depth_source == present->temporal_native_depth_source))) {
+          candidate != nullptr && present->early_dx11_guide_queue == bridge.queue
+          && candidate->context != nullptr && candidate->context->device == bridge.device12
+          && candidate->context->native != nullptr
+          && candidate->HasGuides(present->temporal_source_generation, present->temporal_source_sequence)) {
+        const bool normalized = (candidate->native_depth && candidate->guides.depth_ready && candidate->guides.depth)
+            || (candidate->motion_source == temporal_backend::MotionSourceDx12::NATIVE
+                && candidate->guides.motion_ready && candidate->guides.motion);
         const auto color_desc = nr_twin->GetDesc();
         const bridge::ParameterView contract_view(parameters, twins);
         const auto contract = DeriveFeatureState(&contract_view);
-        if (candidate->context->format == color_desc.Format && candidate->context->width == color_desc.Width
+        const bool estimate = estimation && present->early_dx11_guide_color_space == color_space
+            && candidate->context->format == color_desc.Format && candidate->context->width == color_desc.Width
             && candidate->context->height == color_desc.Height
             && (candidate->depth_policy.has_value()
-                || (candidate->guides.width == (contract.input_width != 0 ? contract.input_width : color_desc.Width)
-                    && candidate->guides.height == (contract.input_height != 0 ? contract.input_height : color_desc.Height)))) {
+                || (present->reusable_dx11_neutral_guides
+                    && candidate->guides.width == (contract.input_width != 0 ? contract.input_width : color_desc.Width)
+                    && candidate->guides.height == (contract.input_height != 0 ? contract.input_height : color_desc.Height)));
+        if ((normalized || estimate) && (!present->scene_force_flow
+            || candidate->motion_source != temporal_backend::MotionSourceDx12::NATIVE)) {
           // The earlier producer has already submitted these reads/writes
           // and owns its slot number. Use this queue's order and retain its
           // context on the real NR recording, without another Record/Commit.
           early_guides = candidate;
+          allow_estimate = estimate;
           guides_recorded = true;
           slot.temporal = candidate->context;
           slot.temporal_output = candidate->guides;
@@ -2575,12 +2577,13 @@ inline bool RunBridge(ID3D11DeviceContext* context,
           }
         }
       }
-      const bool bound_motion = guides_recorded && needs_motion && slot.temporal_output.motion_ready
+      const bool bound_motion = guides_recorded && !native_motion && !reconstructed && slot.temporal_output.motion_ready
           && slot.temporal_output.motion != nullptr
-          && (!present->scene_force_flow || used_motion_source != temporal_backend::MotionSourceDx12::NATIVE);
-      const bool bound_depth = guides_recorded && needs_depth && slot.temporal_output.depth_ready
+          && (used_motion_source == temporal_backend::MotionSourceDx12::NATIVE
+              ? !present->scene_force_flow : needs_motion && allow_estimate);
+      const bool bound_depth = guides_recorded && !native_depth && slot.temporal_output.depth_ready
           && slot.temporal_output.depth != nullptr
-          && (!early_guides || !early_guides->native_depth || early_guides->discovered_depth);
+          && ((early_guides && early_guides->native_depth) || (needs_depth && allow_estimate));
       const bool uses_reconstructed = reconstructed || (bound_motion && early_guides && early_guides->reconstructed_motion);
       const bool uses_discovered_motion = discovered_motion || (bound_motion && early_guides && early_guides->discovered_motion);
       const bool uses_discovered_depth = discovered_depth || (bound_depth && early_guides && early_guides->discovered_depth);
@@ -2660,7 +2663,8 @@ inline bool RunBridge(ID3D11DeviceContext* context,
               : (uses_reconstructed ? SceneSource::RECONSTRUCTED
                   : (bound_motion ? scene_feed::MotionSource(used_motion_source) : present->scene_motion)));
           at_present.scene_depth = (uses_discovered_depth ? SceneSource::DISCOVERED
-              : (bound_depth ? SceneSource::PLANE : present->scene_depth));
+              : (bound_depth ? (early_guides && early_guides->native_depth ? SceneSource::GAME : SceneSource::PLANE)
+                             : present->scene_depth));
           // Each unpadded scene field spans the full view on its own grid.
           // The other field may still use the game's SR crop and convention.
           if (uses_reconstructed || uses_discovered_motion) {

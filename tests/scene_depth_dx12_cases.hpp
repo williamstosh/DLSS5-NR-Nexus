@@ -424,6 +424,24 @@ inline void Run(d3d12_test::Gpu& gpu) {
     stream.standalone_source = frame;
     Check(matches() && !stream.MatchesSceneDepth12(delivery, frame.source_epoch, frame.source_sequence + 1),
           "only the matching source frame can use scene depth");
+    {
+      stream.temporal_fg_owner = true;
+      stream.temporal_source_new = stream.temporal_source.pair.continuous = true;
+      backend::FrameDx12 partial{.color = color.Get(), .source_generation = frame.source_epoch,
+          .source_sequence = frame.source_sequence, .visible_width = 8, .visible_height = 8};
+      partial.native_motion = wrong_color.Get();
+      runtime::SceneDepthTurn12 turn;
+      auto held = turn.Bind(stream, gpu.queue.Get(), partial);
+      Check(held.get() == snapshot && partial.native_depth == snapshot && partial.native_depth_inverted
+                && partial.native_motion == wrong_color.Get(), "FG can retain its motion and fill just the missing depth");
+      partial.native_depth = sdk_depth.Get();
+      Check(!turn.Bind(stream, gpu.queue.Get(), partial) && partial.native_depth == sdk_depth.Get(),
+            "a supplied FG depth wins over a discovered candidate");
+      partial.native_depth = nullptr;
+      ++partial.source_sequence;
+      Check(!turn.Bind(stream, gpu.queue.Get(), partial) && !partial.native_depth, "FG cannot borrow the wrong frame");
+      stream.temporal_fg_owner = false;
+    }
     // Exercise the ordinary lease without granting FG ownership. This is
     // the just-confirmed WARP packet, with a synthetic Present owner.
     stream.temporal_frontend = 0;
@@ -446,6 +464,9 @@ inline void Run(d3d12_test::Gpu& gpu) {
         .source_sequence = frame.source_sequence, .visible_width = 8, .visible_height = 8};
     const auto resolve = [&] { return runtime::ResolveOrdinaryDepth12(stream, ordinary, gpu.queue.Get(), source); };
     Check(resolve() == snapshot && !matches(), "ordinary proof cannot impersonate a live FG frontend");
+    stream.temporal_provider_consumer = true;
+    Check(resolve() == snapshot, "a provider with no depth does not consume the ordinary lease");
+    stream.temporal_provider_consumer = false;
     ++ordinary.attempt.serial;
     Check(!resolve(), "ordinary depth cannot outlive its Present attempt");
     --ordinary.attempt.serial;

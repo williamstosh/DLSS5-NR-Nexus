@@ -1924,8 +1924,6 @@ int main(int argc, char** argv) {
       namespace accumulation = renodx::addons::dlss5::look;
       namespace companion = renodx::addons::dlss5::temporal_backend::client;
       application.queue.native = raw_context;
-      native::debug_bypass_host_look.store(false);
-      native::look_accumulation_mode.store(0);
       {
         std::unique_lock lock(companion::modules.mutex);
         // The application clock requires the companion to be present. This
@@ -1933,8 +1931,85 @@ int main(int argc, char** argv) {
         companion::modules.current = std::make_shared<companion::Module>();
       }
       native::temporal_guide_estimation_enabled.store(false);
-      native::stack_passes.store(1);
       namespace scene = renodx::addons::dlss5::scene_feed;
+      {
+        namespace backend = renodx::addons::dlss5::temporal_backend;
+        const auto saved_target = target;
+        const auto& twins = native::bridge_sets.at(stream.Handle())[0];
+        auto reader = std::make_shared<companion::Module>();
+        reader->create = +[](const backend::CreateDx12* info, void** out) noexcept {
+          *out = info->device;
+          return backend::Result::READY;
+        };
+        reader->destroy = +[](void*) noexcept {};
+        reader->commit = +[](void*, const backend::SubmittedDx12*) noexcept {};
+        reader->record_shared_guides = +[](void*, const backend::FrameDx12* source, backend::AmdFlowRefinement,
+            backend::OutputDx12* result, backend::MotionSourceDx12* origin, backend::AmdFlowReceiptDx12*,
+            backend::StandaloneDepthPrefixDx12*, backend::DepthPolicy) noexcept {
+          *origin = source->native_motion ? backend::MotionSourceDx12::NATIVE : backend::MotionSourceDx12::UNAVAILABLE;
+          *result = {.result = source->native_motion ? backend::Result::READY : backend::Result::WARMING,
+              .motion = source->native_motion, .depth = source->native_depth, .source_color = source->color,
+              .source_generation = source->source_generation, .source_sequence = source->source_sequence,
+              .motion_ready = source->native_motion != nullptr, .depth_ready = source->native_depth != nullptr};
+          return result->result;
+        };
+        {
+          std::unique_lock lock(companion::modules.mutex);
+          reader.swap(companion::modules.current);
+        }
+        const auto guide = [&](DXGI_FORMAT format) {
+          ComPtr<ID3D12Resource> texture;
+          Check(native::CreateScratchTexture(native::bridge.device12, adaptive_output_width, adaptive_output_height, format,
+                    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, texture.GetAddressOf(),
+                    L"early NR fixture"), "allocate an independent normalized guide");
+          return texture;
+        };
+        const auto motion = guide(DXGI_FORMAT_R16G16_FLOAT);
+        const auto depth = guide(DXGI_FORMAT_R32_FLOAT);
+        companion::GuideSubmission submission;
+        companion::Delivery early;
+        target.temporal_source_generation = 4;
+        target.early_dx11_guide_queue = native::bridge.queue;
+        target.early_dx11_guides = &early;
+        target.scene_motion = scene::Source::NEUTRAL;
+        target.scene_depth = scene::Source::PLANE;
+        const auto check_field = [&](bool motion_only, bool stale) {
+          const auto sequence = ++target.temporal_source_sequence;
+          backend::FrameDx12 source{.color = twins.output12, .source_generation = 4, .source_sequence = sequence};
+          source.native_motion = motion_only ? motion.Get() : nullptr;
+          source.native_depth = motion_only ? nullptr : depth.Get();
+          Check(submission.Submit(native::bridge.queue, source, {}, &early, nullptr, 0, nullptr, {},
+                    nullptr, nullptr, {}, nullptr, nullptr, false, false, backend::DepthPolicy::FIXED_PLANE)
+                    && early.HasGuides(4, sequence), "submit a single normalized field before the color edit");
+          early.reconstructed_motion = motion_only;
+          early.discovered_depth = !motion_only;
+          if (stale) ++target.temporal_source_sequence;
+          native::PresentNrColorWrite written;
+          target.nr_color_write = &written;
+          const auto before = model_observations.size();
+          Check(frame() && consume() == healthy_pixels, "the two-pass group reaches the original application consumer");
+          target.nr_color_write = nullptr;
+          check_group(before, -1);
+          for (size_t i = before; i < model_observations.size(); ++i) {
+            const auto& binding = model_observations[i];
+            Check(binding.motion == (motion_only && !stale ? motion.Get() : twins.motion12)
+                      && binding.depth == (!motion_only && !stale ? depth.Get() : twins.depth12),
+                "both evaluations bind only the available current field and the remaining fallback");
+          }
+          Check(written.scene_motion == (motion_only && !stale ? scene::Source::RECONSTRUCTED : scene::Source::NEUTRAL)
+                    && written.scene_depth == (!motion_only && !stale ? scene::Source::DISCOVERED : scene::Source::PLANE),
+              "the actual two-pass color receipt preserves the individual field origins");
+        };
+        check_field(true, false);
+        check_field(false, false);
+        check_field(false, true);
+        target = saved_target;
+        std::unique_lock lock(companion::modules.mutex);
+        reader.swap(companion::modules.current);
+      }
+      native::debug_bypass_host_look.store(false);
+      native::look_accumulation_mode.store(0);
+      native::stack_passes.store(1);
       const auto nr_receipt = [&] {
         return scene::Read(identity).consumers[static_cast<size_t>(scene::Consumer::NR)];
       };
@@ -2269,7 +2344,7 @@ int main(int argc, char** argv) {
         uint32_t legacy = 0;
         bool stale = false, wrong_output = false, force_flow = false, taau = false;
         bool game_motion = false, game_depth = false;
-        bool audited = false, no_motion = false, no_depth = false;
+        bool audited = false, no_motion = false, no_depth = false, reset_history = false;
         Link link = Link::NONE;
       };
       const auto decoded_frame = [&](DecodedCase test) {
@@ -2357,6 +2432,7 @@ int main(int argc, char** argv) {
             return native::DescribeSrOutput(scene::Read(identity), stream.application_time_ns, &stream, nullptr);
           };
           if (offscreen) Check(!sr_status().size.Valid(), "an unconsumed scene pair cannot publish the SR size");
+          if (test.reset_history) stream.temporal_game_reset = true;
           if (test.no_motion) stream.scene_fields->motion.Reset();
           if (test.no_depth) stream.scene_fields->depth.Reset();
           native::RunPresentPath(&application.queue, &application, false, native::OrdinaryPresentColorTurn::PRESENT);
@@ -2447,6 +2523,8 @@ int main(int argc, char** argv) {
       decoded_frame({.legacy = 2});
       decoded_frame({.legacy = 1, .taau = true, .audited = true, .no_depth = true});
       decoded_frame({.legacy = 1, .stale = true, .audited = true});
+      decoded_frame({.no_depth = true, .reset_history = true});
+      decoded_frame({.audited = true, .reset_history = true});
       decoded_frame({.legacy = 1, .audited = true, .no_motion = true});
       decoded_frame({.legacy = 2, .audited = true, .no_motion = true});
       decoded_frame({.taau = true, .game_depth = true, .audited = true});

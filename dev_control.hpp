@@ -971,6 +971,7 @@ struct NativeSrSnapshot12 {
             {"forwarded", armed.forwarded}, {"confirmed", armed.confirmed}};
         auto& result = depth["last_armed"];
         result["impact"] = impact(armed.impact);
+        result["borrowed"] = armed.borrowed;
         if (armed.impact.indirect) result["same_surface"] = armed.same_surface;
         const auto& submitted = armed.queue;
         const auto& events = submitted.events;

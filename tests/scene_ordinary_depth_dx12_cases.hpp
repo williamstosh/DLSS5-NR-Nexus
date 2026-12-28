@@ -34,7 +34,7 @@ struct Geometry {
   ComPtr<ID3D12DescriptorHeap> dsv_heap, rtv_heap;
   ComPtr<ID3D12RootSignature> signature;
   ComPtr<ID3D12PipelineState> pipeline;
-  bool first = true;
+  bool first = true, split = false;
   bool packed;
   UINT size;
 
@@ -166,10 +166,20 @@ struct Geometry {
       observer.BindDepth(id, dsv.ptr, resource, camera::internal::HoldDepth(resource));
       observer.DrawGeometry(id);
     }
-    list->DrawInstanced(3, 1, 0, 0);
+    const uint32_t draws = split ? ::scene_feed::live_policy::kMinSceneDraws : 1u;
+    for (uint32_t i = 0; i < draws; ++i) list->DrawInstanced(3, 1, 0, 0);
     if (packed) {
       const D3D12_RECT right{static_cast<LONG>(size / 2), 0, static_cast<LONG>(size), static_cast<LONG>(size)};
       list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_STENCIL, 0.f, 0xe3, 1, &right);
+    }
+    if (split) {
+      if (active) observer.CloseList(id);
+      Check(SUCCEEDED(list->Close()), "close the geometry pass before the depth transition");
+      ID3D12CommandList* geometry[]{list.Get()};
+      gpu.queue->ExecuteCommandLists(1, geometry);
+      // Reuse the command list, not the allocator storage of the first pass.
+      Check(SUCCEEDED(list->Reset(allocator.Get(), nullptr)), "record depth transition on a second recording");
+      if (active) observer.ResetList(id);
     }
     change(false);
     native::Transition(list.Get(), color, D3D12_RESOURCE_STATE_RENDER_TARGET, fixture::PRESENT);
@@ -259,9 +269,16 @@ struct Companion {
       const D3D12_TEXTURE_COPY_LOCATION from{.pResource = frame.native_depth, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
       const D3D12_TEXTURE_COPY_LOCATION to{.pResource = readback->readback.Get(),
           .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = readback->footprint};
-      native::Transition(frame.commands, frame.native_depth, NATIVE_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      // This fixture reads back the sampled plane for comparison only. The
+      // borrowed D32S8 keeps stencil in the game's separate COPY_SOURCE state.
+      const auto before = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+          ? D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : NATIVE_INPUT_STATE;
+      D3D12_RESOURCE_BARRIER read{};
+      read.Transition = {frame.native_depth, 0, before, D3D12_RESOURCE_STATE_COPY_SOURCE};
+      frame.commands->ResourceBarrier(1, &read);
       frame.commands->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
-      native::Transition(frame.commands, frame.native_depth, D3D12_RESOURCE_STATE_COPY_SOURCE, NATIVE_INPUT_STATE);
+      std::swap(read.Transition.StateBefore, read.Transition.StateAfter);
+      frame.commands->ResourceBarrier(1, &read);
     }
     const bool pending = frame.native_depth && warming;
     output = {.result = pending ? backend::Result::WARMING : backend::Result::READY,
@@ -274,6 +291,15 @@ struct Companion {
 
 inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& back, const auto& finish,
                 const auto& submit, const auto& swap, const auto& event, const auto& read_back, const auto& upload) {
+  D3D12_RESOURCE_DESC shape{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+      .Width = size, .Height = size, .DepthOrArraySize = 1, .MipLevels = 1,
+      .Format = DXGI_FORMAT_R32G8X24_TYPELESS, .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+  Check(scene::dx12::BorrowableDepth(shape, size, size), "typeless D32S8 supports a depth SRV");
+  shape.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+  Check(!scene::dx12::BorrowableDepth(shape, size, size), "a denied SRV stays on the copy path");
+  shape.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+  shape.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+  Check(!scene::dx12::BorrowableDepth(shape, size, size), "a typed DSV stays on the copy path");
   Check(native::NeedsPresentNrGroup() && !native::EffectiveIndependentFgEnabled()
             && native::queue_tracking_active.load() && scene::Enabled() && native::TemporalGuideEstimationEnabled(),
         "ordinary NR demand, queue tracking and scene discovery");
@@ -505,7 +531,7 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
               << " surfaces=" << diag.summary_surfaces << " matched=" << diag.matching_views << " draws=" << diag.draw_states
               << " selected=" << (selected && selected->frame.sequence == seq)
               << " complete=" << source.complete_scene << " inventory=" << count << " hooks=" << stream.standalone_depth_hooks
-              << " confirmed=" << !!proof.read << " sampled=" << probe.observed
+              << " confirmed=" << !!proof << " borrowed=" << !!proof.borrowed << " sampled=" << probe.observed
               << " attributed=" << delivery.discovered_depth << " delivered=" << used
               << " nr=" << model_calls - prior_calls << " pause=" << static_cast<int>(stream.ordinary_depth_pause)
               << std::endl;
@@ -597,8 +623,9 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
     }
     if (probe.observed) {
       ++receipts;
-      Check(probe.observed == 1 && proof.read && source.complete_scene && probe.input.color == color
-                && probe.input.native_depth == proof.read.packet->depth.Get() && probe.input.native_depth != geometry.depth.Get()
+      Check(probe.observed == 1 && proof && source.complete_scene && probe.input.color == color
+                && !!proof.borrowed == geometry.split && !!proof.read != geometry.split
+                && probe.input.native_depth == proof.Input() && (probe.input.native_depth == geometry.depth.Get()) == geometry.split
                 && probe.input.native_depth_inverted && !!probe.input.native_motion == tagged
                 && probe.input.source_sequence == stream.application_sequence
                 && probe.input.source_sequence == source.source_sequence && probe.input.source_generation == source.source_epoch
@@ -761,6 +788,16 @@ inline void Run(Gpu& gpu, fixture::Swapchain& output, UINT size, const auto& bac
     }
   }
 
+  geometry.split = true;
+  Check(present(Mode::READY), "D32S8 from separately submitted lists reaches the current NR consumer without a private copy");
+#if defined(NR_NEXUS_DEV_CONTROL)
+  {
+    const auto& receipt = native::present_streams.at(&output).present_work.depth.last_armed;
+    Check(receipt.borrowed && receipt.confirmed && !receipt.producer && !receipt.registered && !receipt.forwarded,
+          "the borrowed DSV is never counted as a private copy");
+  }
+#endif
+  geometry.split = false;
   const auto before_warming = receipts;
   for (unsigned i = 0; i < 12 && !native::present_streams.at(&output).ordinary_depth_pause; ++i) {
     present(Mode::WARM);

@@ -1020,9 +1020,9 @@ struct GuideSubmission {
     const bool video_flow = native_only && video_nr && separate_flow && native_states != nullptr;
     const auto flow_nvof = nvof;
     if (native_only) {
-      // A video NR reader can normalize either current field. SDK tags
-      // always require the original pair and both declared resource states.
-      const bool partial = video_nr && native_states == nullptr && !edit;
+      // The dedicated native recorder also supports a single supplied
+      // field. Consumers decide whether that result is sufficient.
+      const bool partial = !edit && (video_nr || native_states != nullptr);
       if (frame.motion_includes_jitter && (!frame.native_jitter_known
           || !std::isfinite(frame.native_jitter_u) || !std::isfinite(frame.native_jitter_v))) {
         frame.native_motion = nullptr;
@@ -1172,11 +1172,11 @@ struct GuideSubmission {
     // Preserve their declared states; shorter-lived tags arrive as private copies.
     std::array<D3D12_RESOURCE_BARRIER, 2> transitions;
     UINT count = 0;
-    if (native_only && native_states != nullptr) {
+    if (native_states != nullptr) {
       constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
       for (const auto& [resource, state] : {std::pair{frame.native_motion, native_states->motion},
                                            std::pair{frame.native_depth, native_states->depth}}) {
-        if ((state & read) != 0) continue;
+        if (!resource || (state & read) != 0) continue;
         transitions[count++] = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                                 .Transition = {resource, 0, state, read}};
       }

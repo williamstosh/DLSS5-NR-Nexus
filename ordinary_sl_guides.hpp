@@ -14,10 +14,6 @@
 inline bool InstallPresentSourceHooks(ID3D12GraphicsCommandList* list);
 inline bool PresentSourceUnpredicated(ID3D12GraphicsCommandList* list);
 
-namespace video {
-inline bool UsesGuides();
-}  // namespace video
-
 namespace ordinary_sl_guides {
 
 using native_fg_input::Copy;

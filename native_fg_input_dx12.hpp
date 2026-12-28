@@ -1,6 +1,10 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
+namespace video {
+inline bool UsesGuides();
+}  // namespace video
+
 // Included by dlssnr.hpp inside internal. These records belong to the
 // application's frame, not to the SR feature or to the generated presents.
 // All frame and snapshot access is serialized by runtime_mutex.
@@ -193,8 +197,12 @@ inline bool RecordCopy(Copy& copy, ID3D12Resource* resource, D3D12_RESOURCE_STAT
   return true;
 }
 
-inline bool NativeColorOnlyInput() {
-  return UsesFrayxelGenerator(independent_fg_startup_engine.load(std::memory_order_acquire)) && !NeedsPresentNrGroup();
+inline bool NativeColorOnlyInput(Role role = Role::MOTION) {
+  if (!UsesFrayxelGenerator(independent_fg_startup_engine.load(std::memory_order_acquire))) return false;
+  // An independent reader may need one of the scene fields. It does not
+  // use the optional overlay layers of a guided FG submission.
+  return (role != Role::MOTION && role != Role::DEPTH)
+      || (!NeedsPresentNrGroup() && !EffectiveNativeDlaaEnabled() && !video::UsesGuides());
 }
 
 inline Image Capture(Role role, ID3D12Resource* resource, D3D12_RESOURCE_STATES state,
@@ -202,7 +210,7 @@ inline Image Capture(Role role, ID3D12Resource* resource, D3D12_RESOURCE_STATES 
                      bool through_present, ID3D12GraphicsCommandList* commands) {
   // The Frayxel producer uses the already closed real color. Do not clone
   // native guides or HUD layers just to discard them at the handoff.
-  if (NativeColorOnlyInput()) return {};
+  if (NativeColorOnlyInput(role)) return {};
   if (!resource || state == UINT32_MAX) return {};
   renodx::utils::directx::NativeFromReShadeProxy(&resource);
   auto shape = resource->GetDesc();
@@ -234,6 +242,8 @@ struct Parameters {
   float jitter_x = 0.f, jitter_y = 0.f;
   bool inverted = false, jittered = false, reset = false;
   std::optional<StreamlineCameraConstants> camera;
+  bool motion_compatible = true;
+  bool depth_known = true;
 };
 
 struct Frame {
@@ -249,7 +259,7 @@ struct Frame {
 struct Receipt {
   Lease lease;
   uint64_t epoch = 0, sequence = 0, token = 0;
-  bool ready = false;
+  bool ready = false;  // Protocol ownership only. Each reader checks the delivered fields.
   Image hudless, ui, edited_hudless, edited_ui;
 
   bool Matches(uintptr_t frontend, uint64_t generation, uint64_t frame) const {
@@ -281,7 +291,7 @@ struct Batch {
     return frames.emplace_back(Frame{.token = token});
   }
 
-  std::optional<Frame> Take(const Lease& owner, uintptr_t color, bool color_only = false) {
+  std::optional<Frame> Take(const Lease& owner, uintptr_t color) {
     if (owner != lease) return std::nullopt;
     auto recorded = std::exchange(frames, {});
     const auto target = std::exchange(present_id, {});
@@ -303,11 +313,9 @@ struct Batch {
       if (!match->hudless.texture) match->hudless = std::move(legacy->hudless);
       if (!match->ui.texture) match->ui = std::move(legacy->ui);
     }
-    if (color_only) {
-      // A submitted protocol frame or explicit SetPresentId must still
-      // identify the source. Its motion/depth payload is immaterial.
-      if (!match->prepared && !target && (!color || match->backbuffer != color)) return std::nullopt;
-    } else if (!match->Complete()) return std::nullopt;
+    // Token ownership requires a submitted frame, an explicit Present ID
+    // or the matching application buffer, independently of the guide payload.
+    if (!match->prepared && !target && (!color || match->backbuffer != color)) return std::nullopt;
     last = match->token;
     return std::move(*match);
   }
@@ -397,12 +405,13 @@ inline void ObserveConstants(uint32_t view, uint32_t index, const sl::Constants&
     frame.parameters = Parameters{.reset = values.reset == sl::eTrue};
     return;
   }
-  if (values.motionVectors3D == sl::eTrue || values.cameraMotionIncluded == sl::eFalse
-      || values.depthInverted == sl::eInvalid || values.motionVectorsJittered == sl::eInvalid) return;
   frame.parameters = Parameters{.scale_x = values.mvecScale.x, .scale_y = values.mvecScale.y,
       .jitter_x = values.jitterOffset.x, .jitter_y = values.jitterOffset.y,
       .inverted = values.depthInverted == sl::eTrue, .jittered = values.motionVectorsJittered == sl::eTrue,
-      .reset = values.reset == sl::eTrue, .camera = camera};
+      .reset = values.reset == sl::eTrue, .camera = camera,
+      .motion_compatible = values.motionVectors3D != sl::eTrue && values.cameraMotionIncluded != sl::eFalse
+          && values.motionVectorsJittered != sl::eInvalid,
+      .depth_known = values.depthInverted != sl::eInvalid};
   frame.prepared = true;
 }
 

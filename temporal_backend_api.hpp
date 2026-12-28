@@ -15,6 +15,28 @@
 
 namespace renodx::addons::dlss5::temporal_backend {
 
+// The application and companion must agree before a supplied depth
+// texture can displace the plane or invalidate an independent motion field.
+namespace dx12 {
+inline DXGI_FORMAT NativeDepthSrvFormat(const D3D12_RESOURCE_DESC& depth) {
+  if (depth.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || depth.DepthOrArraySize != 1
+      || depth.SampleDesc.Count != 1 || (depth.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) {
+    return DXGI_FORMAT_UNKNOWN;
+  }
+  switch (depth.Format) {
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R32_FLOAT: return depth.Format;
+    case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_R24G8_TYPELESS: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    case DXGI_FORMAT_R32G8X24_TYPELESS: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+    case DXGI_FORMAT_R16_TYPELESS:
+      return (depth.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_UNKNOWN;
+    default: return DXGI_FORMAT_UNKNOWN;
+  }
+}
+}  // namespace dx12
+
 inline constexpr uint32_t ABI_VERSION = 4;
 inline constexpr uint32_t RING_SIZE = 8;
 inline constexpr uint32_t MIN_MOTION_ANALYSIS_EXTENT = 64;

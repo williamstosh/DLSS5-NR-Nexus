@@ -38,24 +38,6 @@ inline constexpr uint32_t DESCRIPTORS_PER_PASS = 32;
 inline constexpr uint32_t PASSES_PER_SOURCE = 9;
 namespace camera = standalone_xefg_camera;
 
-inline DXGI_FORMAT NativeDepthSrvFormat(const D3D12_RESOURCE_DESC& depth) {
-  if (depth.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || depth.DepthOrArraySize != 1
-      || depth.SampleDesc.Count != 1 || (depth.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) {
-    return DXGI_FORMAT_UNKNOWN;
-  }
-  switch (depth.Format) {
-    case DXGI_FORMAT_R16_FLOAT:
-    case DXGI_FORMAT_R16_UNORM:
-    case DXGI_FORMAT_R32_FLOAT: return depth.Format;
-    case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_R32_FLOAT;
-    case DXGI_FORMAT_R24G8_TYPELESS: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-    case DXGI_FORMAT_R32G8X24_TYPELESS: return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-    case DXGI_FORMAT_R16_TYPELESS:
-      return (depth.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_UNKNOWN;
-    default: return DXGI_FORMAT_UNKNOWN;
-  }
-}
-
 struct Buffer {
   Microsoft::WRL::ComPtr<ID3D12Resource> resource;
 

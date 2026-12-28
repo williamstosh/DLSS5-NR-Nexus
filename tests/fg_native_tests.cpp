@@ -7521,8 +7521,82 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                 "a foreign color format cannot cancel a valid motion/depth pair");
           layer.width--;
           Check(!layer.FitsLayer(motion->GetDesc()), "a partial auxiliary texture cannot cover the full base");
+          // Feed a current protocol packet through the same queue and shared
+          // recorder as the complete case. The companion supplies stand-in
+          // flow and plane textures, while the packet and fence are real.
+          native::temporal_guide_estimation_enabled.store(true);
+          const auto plane = gpu.Texture(width, height, DXGI_FORMAT_R16_FLOAT);
+          static ID3D12Resource* shared_plane = nullptr;
+          static backend::FrameDx12 recorded_input;
+          shared_plane = plane.Get();
+          video_motion = alternate_motion.Get();
+          companion->create = +[](const backend::CreateDx12* info, void** output) noexcept {
+            *output = info->device;
+            return backend::Result::READY;
+          };
+          companion->record_shared_guides = +[](void*, const backend::FrameDx12* input, backend::AmdFlowRefinement,
+              backend::OutputDx12* output, Motion* origin, backend::AmdFlowReceiptDx12*,
+              backend::StandaloneDepthPrefixDx12*, backend::DepthPolicy policy) noexcept {
+            if (policy != backend::DepthPolicy::FIXED_PLANE) return backend::Result::INVALID_INPUT;
+            recorded_input = *input;
+            *origin = input->native_motion ? Motion::NATIVE : Motion::AMD_ESTIMATED;
+            *output = {.result = backend::Result::READY, .motion = input->native_motion ? input->native_motion : video_motion,
+                .depth = input->native_depth ? input->native_depth : shared_plane,
+                .source_generation = input->source_generation, .source_sequence = input->source_sequence,
+                .width = input->visible_width, .height = input->visible_height, .motion_ready = true, .depth_ready = true};
+            return output->result;
+          };
+          const auto partial = [&](uint32_t sequence, bool tagged_motion, bool tagged_depth, bool jittered, float phase) {
+            auto& packet = game::batch.For(lease, sequence);
+            constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            if (tagged_motion) packet.motion = game::Capture(game::Role::MOTION, motion.Get(), read,
+                0, 0, width, height, true, nullptr);
+            if (tagged_depth) packet.depth = game::Capture(game::Role::DEPTH, depth.Get(), read,
+                0, 0, width, height, true, nullptr);
+            sl::Constants constants{};
+            constants.mvecScale.x = 1.f;
+            constants.mvecScale.y = -1.f;
+            constants.jitterOffset.x = phase;
+            constants.jitterOffset.y = -.125f;
+            constants.depthInverted = sl::eTrue;
+            constants.motionVectorsJittered = jittered ? sl::eTrue : sl::eFalse;
+            constants.cameraMotionIncluded = sl::eTrue;
+            constants.motionVectors3D = sl::eFalse;
+            game::ObserveConstants(0, sequence, constants, {}, true);
+            source.source_sequence = sequence;
+            native::SubmitGameFgGuides(converted, gpu.queue.Get(), source, false);
+            const auto& output = converted.standalone_guides;
+            Check(converted.native_input.Matches(frontend, 7, sequence) && output.HasGuides(7, sequence)
+                      && !output.HasNativePair(7, sequence) && recorded_input.source_sequence == sequence,
+                  "A partial protocol packet retains its token without claiming an exact native pair.");
+            wait_present_fence(output.fence.Get(), output.value);
+          };
+          const auto& fields = converted.standalone_guides;
+          partial(6, true, false, true, .75f);
+          Check(recorded_input.motion_includes_jitter && recorded_input.native_jitter_known
+                    && recorded_input.native_jitter_u == .75f / width && fields.HasGameMotion()
+                    && fields.guides.motion == motion.Get() && fields.native_motion_source && fields.game_motion_phase_known
+                    && !fields.native_depth && !fields.native_depth_source && fields.guides.depth == shared_plane
+                    && fields.depth_binding == Depth::FIXED_PLANE,
+                "Only missing depth is filled. The recorder receives real motion and its measured de-jitter phase.");
+          partial(7, false, true, false, .25f);
+          Check(!recorded_input.native_motion && fields.motion_source == Motion::AMD_ESTIMATED
+                    && fields.guides.motion == video_motion && fields.native_depth && fields.native_depth_source
+                    && fields.guides.depth == depth.Get() && !fields.native_motion_source && !fields.raster_jitter_uv,
+                "Depth-only protocol input keeps native depth when the recorder supplies motion.");
+          partial(8, true, true, true, sl::INVALID_FLOAT);
+          Check(!recorded_input.native_motion && fields.motion_source == Motion::AMD_ESTIMATED
+                    && fields.guides.depth == depth.Get() && fields.native_depth_inverted,
+                "Unresolvable jitter drops the jittered motion alone.");
+          partial(9, true, true, false, sl::INVALID_FLOAT);
+          Check(fields.HasGameMotion() && fields.guides.motion == motion.Get() && fields.guides.depth == depth.Get()
+                    && !fields.game_motion_phase_known && !fields.raster_jitter_uv,
+                "Unjittered motion remains usable without a fabricated camera phase.");
+          shared_plane = video_motion = nullptr;
+          recorded_input = {};
+          native::temporal_guide_estimation_enabled.store(false);
           input::route.Complete(lease, false, true);
-          Check(!converted.native_input.Matches(frontend, 7, 5), "an SDK off edge revokes the ready pair immediately");
+          Check(!converted.native_input.Matches(frontend, 7, 9), "an SDK off edge revokes the ready token immediately");
           const auto color_lease = input::route.Begin(input::Source::DLSS_G, 0);
           input::route.Complete(color_lease, true, true);
           converted.standalone_source.application_color = reinterpret_cast<uintptr_t>(
@@ -7539,6 +7613,74 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           native::SubmitGameFgGuides(converted, gpu.queue.Get(), source, true);
           Check(!converted.native_input.Matches(frontend, 7, 7),
                 "a duplicate color-only token cannot seed a different Frayxel frame");
+          {
+            namespace policy = renodx::addons::dlss5::sr;
+            funnel_accounting_tests::Restore restore;
+            restore.Atomic(&native::independent_fg_startup_engine);
+            restore.Atomic(&native::dlss_mfg_startup);
+            restore.Atomic(&native::enabled);
+            restore.Atomic(&policy::enabled);
+            restore.Atomic(&policy::requested_mode);
+            restore.Atomic(&policy::unified_ratio);
+            native::independent_fg_startup_engine = native::kDlssMfgEngine;
+            native::dlss_mfg_startup.store({.model = panel::kDlssMfgFrayxelModel});
+            native::enabled = false;
+            policy::enabled = true;
+            policy::requested_mode = 0;
+            policy::unified_ratio = false;
+            const auto retained = game::Capture(game::Role::MOTION, motion.Get(),
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0, 0, width, height, true, nullptr);
+            Check(native::EffectiveNativeDlaaEnabled() && retained.texture.Get() == motion.Get(),
+                  "Frayxel leaves application motion available to an independent Present SR reader.");
+            constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            Check(!game::Capture(game::Role::HUDLESS, motion.Get(), read, 0, 0, width, height, true, nullptr).texture,
+                  "A separate SR reader does not require a copy of the optional FG overlay.");
+            native::temporal_guide_estimation_enabled.store(true);
+            shared_plane = plane.Get();
+            video_motion = alternate_motion.Get();
+            const renodx::addons::dlss5::fg::xefg::OrdinaryPresentAttempt attempt{frontend, 31};
+            converted.present_sr_attempt = attempt.serial;
+            converted.standalone_source.application_color = reinterpret_cast<uintptr_t>(
+                renodx::utils::directx::NativeIdentity(current.color));
+            const auto deliver = [&](uint32_t sequence, bool motion_only) {
+              auto& packet = game::batch.For(color_lease, sequence);
+              if (motion_only) packet.motion = retained;
+              else packet.depth = game::Capture(game::Role::DEPTH, depth.Get(), read, 0, 0, width, height, true, nullptr);
+              packet.parameters = game::Parameters{.scale_x = 1.f, .scale_y = 1.f,
+                  .jitter_x = .25f, .jitter_y = -.125f, .inverted = true, .jittered = true};
+              packet.prepared = true;
+              current.source_sequence = sequence;
+              native::SubmitGameFgGuides(converted, gpu.queue.Get(), current, true, false, attempt);
+              Check(converted.native_input.Matches(frontend, 7, sequence),
+                    "Each color-only Present retains its own protocol token.");
+            };
+            converted.present_sr = native::PresentSrChoice::DLAA;
+            for (const bool motion_only : {true, false}) {
+              deliver(motion_only ? 101 : 102, motion_only);
+              probe = {};
+              Check(fields.HasGuides(7, current.source_sequence)
+                        && converted.standalone_submission.EditSubmitted(gpu.queue.Get(), current, fields, edit)
+                        && probe.fence && probe.guides.motion == (motion_only ? motion.Get() : video_motion)
+                        && probe.guides.depth == (motion_only ? shared_plane : depth.Get())
+                        && probe.motion == (motion_only ? Motion::NATIVE : Motion::AMD_ESTIMATED)
+                        && probe.depth == (motion_only ? Depth::FIXED_PLANE : Depth::NATIVE)
+                        && probe.frame.native_jitter_known == motion_only,
+                    "Present SR reads each available protocol field and its companion on a Frayxel turn.");
+              wait_present_fence(probe.fence, probe.value);
+            }
+            converted.present_sr = native::PresentSrChoice::GAME_SR;
+            const auto submitted = converted.standalone_submission.submitted;
+            deliver(103, true);
+            Check(converted.standalone_submission.submitted == submitted && !fields.HasGuides(7, 103),
+                  "An upstream SR pass leaves only the color token when no other reader is active.");
+            policy::enabled = false;
+            Check(!game::Capture(game::Role::MOTION, motion.Get(), read, 0, 0, width, height, true, nullptr).texture
+                      && !game::Capture(game::Role::DEPTH, depth.Get(), read, 0, 0, width, height, true, nullptr).texture,
+                  "Without a scene reader Frayxel does not retain either application field.");
+            shared_plane = video_motion = nullptr;
+            recorded_input = {};
+            native::temporal_guide_estimation_enabled.store(false);
+          }
           input::route.Complete(color_lease, false, true);
           std::cout << "NR_RELEASE_PARITY native-fg-input guide-pair warmup=once duplicate=ignored"
                        " gap=reset foreign-layer=omitted disable=revoked\n";
@@ -9608,10 +9750,11 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
         };
         companion->record_native_guides = +[](void*, const backend::FrameDx12* frame, backend::OutputDx12* result,
             backend::MotionSourceDx12* origin) noexcept {
-          *result = {.result = backend::Result::READY, .motion = frame->native_motion, .depth = frame->native_depth,
+          *result = {.result = frame->native_motion ? backend::Result::READY : backend::Result::WARMING,
+                     .motion = frame->native_motion, .depth = frame->native_depth,
                      .source_generation = frame->source_generation, .source_sequence = frame->source_sequence,
-                     .motion_ready = true, .depth_ready = true};
-          *origin = backend::MotionSourceDx12::NATIVE;
+                     .motion_ready = frame->native_motion != nullptr, .depth_ready = frame->native_depth != nullptr};
+          *origin = frame->native_motion ? backend::MotionSourceDx12::NATIVE : backend::MotionSourceDx12::UNAVAILABLE;
           return result->result;
         };
         companion->record_shared_guides = +[](void*, const backend::FrameDx12* frame, backend::AmdFlowRefinement,
@@ -9668,6 +9811,67 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                   && fg.guides.depth == native_depth.Get() && fg.fence == game_pair.fence && fg.value == game_pair.value,
             "the FG publication retains its native motion, depth and producer fence");
         native::EndOrdinaryPresentAttempt(ordinary.ordinary_attempt);
+        const bool estimate_before = native::temporal_guide_estimation_enabled.exchange(false);
+        Check(native::EnsureFixedPresentGuides(owner.fixed_guides, ring.device, contracts[1], scene::Source::PLANE),
+            "allocate private fallbacks for the field absent from the protocol");
+        for (const bool motion_only : {true, false}) {
+          const auto current = ++owner.application_sequence;
+          owner.standalone_source.source_sequence = current;
+          auto& active = game::batch.For(lease, current);
+          if (motion_only) {
+            active.motion = game::Capture(game::Role::MOTION, native_motion.Get(), NATIVE_INPUT_STATE, 0, 0, 8, 8, true, nullptr);
+          } else {
+            active.depth = game::Capture(game::Role::DEPTH, native_depth.Get(), NATIVE_INPUT_STATE, 0, 0, 8, 8, true, nullptr);
+          }
+          active.parameters = game::Parameters{.scale_x = 1.f, .scale_y = 1.f};
+          active.prepared = true;
+          native::SubmitGameFgGuides(owner, gpu.queue.Get(), {.color = color.Get(), .source_generation = epoch,
+              .source_sequence = current}, false);
+          const auto& supplied = owner.standalone_guides;
+          Check(owner.native_input.Matches(frontend, epoch, current) && supplied.HasGuides(epoch, current)
+                    && !supplied.HasNativePair(epoch, current) && supplied.guides.motion_ready == motion_only
+                    && supplied.guides.depth_ready == !motion_only,
+              "the current protocol submits a single normalized field without claiming a pair");
+          auto selected = target;
+          selected.adaptive_output = output;
+          selected.ordinary_attempt = native::BeginOrdinaryPresentAttempt(&face.queue, &face);
+          selected.temporal_fg_consumer = true;
+          selected.temporal_source_generation = epoch;
+          selected.temporal_source_sequence = current;
+          selected.temporal_delivery = &owner.temporal_delivery;
+          selected.scene_motion = scene::Source::NEUTRAL;
+          selected.scene_depth = scene::Source::PLANE;
+          scene::Observe({.output = output, .source = {.source = frontend, .generation = epoch, .sequence = current},
+                          .region = {.width = 8, .height = 8}}, output.generation, {}, native::SteadyNowNs());
+          auto* next = &ring.slots[(ring.submitted + 1) % native::kPresentRing];
+          wait_present_fence(ring.fence, next->value);
+          auto& params = native::FillPresentBlock(&owner, color.Get(), owner.fixed_guides.motion, owner.fixed_guides.depth,
+              contracts[1], 8, 8, 1.f, 0, true);
+          std::vector<std::pair<ID3D12Resource*, ID3D12Resource*>> evaluated;
+          model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* model) {
+            evaluated.emplace_back(native::GetD3D12Resource(model, "DLSSNR.MVec"),
+                                   native::GetD3D12Resource(model, "DLSSNR.Depth"));
+          };
+          {
+            const renodx::addons::dlss5::ngx_serial::PresentTurn turn;
+            const renodx::addons::dlss5::RuntimeLock lock(native::runtime_mutex);
+            Check(turn.owns() && native::SubmitPresentGroup(gpu.queue.Get(), &face.queue, next, owner, params,
+                      nullptr, selected, true, {}), "record ordinary NR with one normalized SDK field");
+          }
+          model_parameter_observer = {};
+          wait_present_fence(ring.fence, next->value);
+          native::EndOrdinaryPresentAttempt(selected.ordinary_attempt);
+          auto* expected_m = motion_only ? native_motion.Get() : owner.fixed_guides.motion;
+          auto* expected_d = motion_only ? owner.fixed_guides.depth : native_depth.Get();
+          const auto receipt = scene::Read(output).consumers[static_cast<size_t>(scene::Consumer::NR)];
+          Check(evaluated.size() == 1 && evaluated.front() == std::pair{expected_m, expected_d}
+                    && receipt.sequence == current && receipt.motion == (motion_only ? scene::Source::GAME : scene::Source::NEUTRAL)
+                    && receipt.depth == (motion_only ? scene::Source::PLANE : scene::Source::GAME)
+                    && owner.temporal_delivery.fence == supplied.fence && owner.temporal_delivery.value == supplied.value
+                    && !owner.temporal_delivery.nr_used_estimated_guides && !next->nr_flow,
+              "NR binds the SDK field and its own fallback without estimating or changing the FG submission");
+        }
+        native::temporal_guide_estimation_enabled.store(estimate_before);
         input::route.Complete(lease, false, true);
         input::route.Configure(old_input);
         std::cout << "PASS DX12 NR forced flow with native FG motion and shared game depth\n";

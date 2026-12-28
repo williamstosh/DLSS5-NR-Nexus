@@ -194,7 +194,7 @@ struct ArmedDepthDiagnostics {
   FrameId frame;
   DepthImpact impact;
   SubmittedDepth queue;
-  bool same_surface = false;
+  bool same_surface = false, borrowed = false;
   std::array<uint32_t, 4> rtvs{};
   uint32_t unmatched_size = 0, paired_clears = 0, draws = 0, qualified = 0;
   uint32_t closed = 0, invalid = 0, transitioned = 0, direct = 0, copied = 0;
@@ -526,8 +526,47 @@ struct Resource {
   }
 };
 
-// A DSV from the last completed frame is only a search hint. All writing,
-// binding and transition evidence must come from one new Direct recording.
+// Present can sample a selected DSV without a transition. Fold
+// native list tails at Execute, never in the order in which workers Close.
+// A destructive operation cuts the prefix, including earlier state evidence.
+struct DepthPass {
+  uint32_t draws = 0;
+  uint32_t directions = 0;
+  std::optional<D3D12_RESOURCE_STATES> state;
+  bool restart = false, touched = false, written = false;
+
+  void Cut() { *this = {.restart = true, .touched = true}; }
+
+  void Clear(std::optional<bool> reversed) {
+    Cut();
+    if (!reversed) return;
+    ::scene_feed::live_policy::DepthDirection known;
+    known.Cleared(*reversed ? 0.f : 1.f);
+    directions = known.reversed ? 2u : 1u;
+    state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+  }
+
+  void Draw(std::optional<bool> writer) {
+    touched = true;
+    ++draws;
+    if (writer) {
+      directions |= *writer ? 2u : 1u;
+      written = true;
+      state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    }
+  }
+
+  void Append(const DepthPass& next) {
+    if (next.restart) Cut();
+    if (next.state) state = next.state;
+    touched |= next.touched;
+    written |= next.written;
+    directions |= next.directions;
+    draws += next.draws;
+  }
+};
+
+// The optional private copy still needs one self-contained producer.
 struct DepthRecording {
   struct Attachments {
     uint64_t auxiliary = 0;
@@ -543,7 +582,8 @@ struct DepthRecording {
   std::optional<bool> pipeline_mrt;
   uint64_t token = 0, resource = 0, target = 0, color = 0;
   uint64_t pending_clear = 0, unrelated_clear = 0;
-  std::optional<bool> pipeline, clear;
+  std::optional<bool> pipeline, clear, writer;
+  DepthPass pass;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
   bool full_scissor = false, drawn = false, invalid = false;
   DepthColorPath copy;
@@ -553,6 +593,7 @@ struct DepthRecording {
 #endif
 
   void Overwrite(uint64_t destination) {
+    if (destination == resource) pass.Cut();
     // An unresolvable native RTV clear can replace the selected color. Before
     // the first proven draw there is no color provenance for it to invalidate.
     if (destination == resource || (drawn && (!destination || destination == color || destination == copy.displayed))) invalid = true;
@@ -568,7 +609,8 @@ struct DepthWindow {
   uint64_t color = 0, geometry = 0;
   ColorAllocation allocation = nullptr;
   bool submitted = false, invalid = false;
-  bool allow_mrt = false;
+  bool allow_mrt = false, foreign_depth = false;
+  DepthPass pass;
 #if defined(NR_NEXUS_DEV_CONTROL)
   ArmedDepthDiagnostics audit;
 #endif
@@ -592,6 +634,9 @@ struct List {
 struct Queue {
   DeviceQueue source;
   DepthWindow depth;
+  ::scene_feed::live_policy::DepthPicker picker;
+  uint64_t borrowed_token = 0, convention_generation = 0;
+  uint32_t convention = 0;
   uint64_t token = 0;
   uint64_t dx11_device_identity = 0;
   bool observe_matrices = true;
@@ -785,6 +830,48 @@ class Observer {
       }
     }
     return true;
+  }
+
+  // Called under the application's queue lock after the current frame is
+  // sealed. The camera's matrix and indirect-work verdicts do not classify
+  // this texture. Identity, writes and the final SRV state are independent.
+  std::optional<DepthSource> BorrowDepth(const FrameView& view, uint64_t generation, uint64_t displayed) {
+    const internal::ObservationLock lock(mutex_);
+    const auto found = queues_.find(view.source.queue);
+    if (found == queues_.end() || found->second.token || !MatchesSealedDepthView(found->second, view)) return {};
+    auto& queue = found->second;
+    const auto& window = queue.depth;
+    const auto& pass = window.pass;
+    const auto& source = window.source;
+    if (!generation || source.generation != generation || view.frame != source.frame
+        || !source.surface.MatchesDepthSurface(view.surface) || source.surface.depth_owner != view.surface.depth_owner
+        || !window.HasBuffer(displayed) || window.foreign_depth || queue.foreign_submission_unproven) return {};
+    if (queue.convention_generation != generation || pass.directions) {
+      queue.convention_generation = generation;
+      queue.convention = pass.directions;
+    }
+    constexpr UINT readable = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if (!pass.draws || !pass.written || !pass.state || (*pass.state & ~readable)
+        || !(*pass.state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+        || (queue.convention != 1 && queue.convention != 2)) return {};
+    const ::scene_feed::live_policy::DepthUse use{generation, pass.draws, source.width, source.height};
+    if (queue.picker.Update(&use, 1, generation) != generation) return {};
+    auto result = source;
+    result.producer = result.recording = result.copied_generation = 0;
+    result.state = *pass.state;
+    result.reversed = queue.convention == 2;
+    queue.borrowed_token = source.token;
+    return result;
+  }
+
+  bool CurrentBorrow(const DepthSource& source) const {
+    const std::shared_lock lock(mutex_);
+    const auto found = queues_.find(source.source.queue);
+    return source.token && found != queues_.end() && found->second.source == source.source
+        && found->second.borrowed_token == source.token && !found->second.history.empty()
+        && found->second.history.back().identity.frame == source.frame
+        && !found->second.history.back().depth_claim_retired;
   }
 
   bool ConfirmDepth(const DepthSource& proof, const FrameView& current, uint64_t generation, uint64_t displayed) const {
@@ -1130,15 +1217,19 @@ class Observer {
     if (entry == lists_.end()) return;
     auto& state = entry->second;
     state = {.source = state.source, .kind = state.kind, .native = state.native, .generation = ++serial_};
-    if (auto* window = ActiveDepth(state.source.device); window && state.kind == internal::ListKind::D12_DIRECT) {
+    if (auto* window = ActiveDepth(state.source.device); window
+        && (state.kind == internal::ListKind::D12_DIRECT || state.kind == internal::ListKind::D12_OTHER)) {
       state.depth.token = window->source.token;
       state.depth.resource = window->source.surface.depth_resource;
     }
   }
 
-  void DepthPipeline(uint64_t list, std::optional<bool> reversed) {
+  void DepthPipeline(uint64_t list, std::optional<bool> reversed, std::optional<bool> writer = {}) {
     const internal::ObservationLock lock(mutex_);
-    if (auto* state = DepthList(list)) state->depth.pipeline = reversed;
+    if (auto* state = DepthList(list)) {
+      state->depth.pipeline = reversed;
+      state->depth.writer = writer ? writer : reversed;
+    }
   }
 
   bool AllowsDepthMrt(uint64_t list) {
@@ -1224,6 +1315,8 @@ class Observer {
     if (!state) return;
     auto& depth = state->depth;
     const auto unrelated = std::exchange(depth.unrelated_clear, uint64_t{0});
+    if (depth.pending_clear && view == depth.pending_clear) depth.pass.Clear(reversed);
+    else if (view != unrelated) depth.pass.Cut();
     if (!depth.pending_clear && view != ActiveDepth(state->source.device)->source.surface.depth_view) {
       // Another descriptor may alias the same resource. Only a matched
       // callback for another resource can exclude that after our clear.
@@ -1304,6 +1397,11 @@ class Observer {
       }
       return;
     }
+    depth.pass.touched = true;
+    if (unpredicated && target.surface.MatchesDepthSurface(state->surface)
+        && state->surface.depth_owner == target.surface.depth_owner) {
+      depth.pass.Draw(depth.writer ? depth.writer : depth.pipeline_mrt);
+    }
     const auto& attachments = depth.attachments;
     const bool known_attachments = !attachments.unresolved
         && (!attachments.auxiliary || (attachments.auxiliary != depth.resource && attachments.auxiliary != depth.target
@@ -1352,18 +1450,31 @@ class Observer {
     if (!state) return;
     auto& depth = state->depth;
     const auto resource = ActiveDepth(state->source.device)->source.surface.depth_resource;
-#if defined(NR_NEXUS_DEV_CONTROL)
-    // The production predicate can reject an earlier barrier in this same call.
+    // The legacy copy predicate can reject an earlier barrier in this call.
+    // Record the complete ordered sequence for plane zero independently.
     for (const auto& barrier : barriers) {
+      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+        const auto before = reinterpret_cast<uintptr_t>(barrier.Aliasing.pResourceBefore);
+        const auto after = reinterpret_cast<uintptr_t>(barrier.Aliasing.pResourceAfter);
+        if (!before || !after || before == resource || after == resource) depth.pass.Cut();
+      }
       if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) continue;
       const auto& change = barrier.Transition;
       if (reinterpret_cast<uintptr_t>(change.pResource) != resource
           || (change.Subresource && change.Subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)) continue;
+      if (barrier.Flags != D3D12_RESOURCE_BARRIER_FLAG_NONE) {
+        depth.pass.Cut();
+      } else {
+        depth.pass.touched = true;
+        depth.pass.written |= change.StateBefore == D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        depth.pass.state = change.StateAfter;
+      }
+#if defined(NR_NEXUS_DEV_CONTROL)
       ++depth.events.transitions;
       depth.events.last_after = static_cast<uint32_t>(change.StateAfter);
       depth.events.last_flags = static_cast<uint32_t>(barrier.Flags);
-    }
 #endif
+    }
     constexpr UINT reads = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
                            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     for (const auto& barrier : barriers) {
@@ -1397,9 +1508,13 @@ class Observer {
     }
   }
 
-  void InvalidateDepthRecording(uint64_t native) {
+  void InvalidateDepthRecording(uint64_t native, bool indirect = false) {
     const internal::ObservationLock lock(mutex_);
-    if (auto* state = NativeDepthList(native)) state->depth.invalid = true;
+    if (auto* state = NativeDepthList(native)) {
+      state->depth.invalid = true;
+      // ExecuteIndirect cannot transition resources or replace the DSV.
+      if (!indirect) state->depth.pass.Cut();
+    }
   }
 
   std::optional<DepthSource> CloseDepth(uint64_t native) {
@@ -1417,7 +1532,7 @@ class Observer {
       if (record.copy.displayed) ++audit.copied;
     }
 #endif
-    if (!state || state->incomplete) return {};
+    if (!state || state->incomplete || state->kind != internal::ListKind::D12_DIRECT) return {};
     const auto& depth = state->depth;
     if (depth.invalid || !depth.drawn || depth.pending_clear || depth.state == D3D12_RESOURCE_STATE_COMMON) return {};
     auto& window = *ActiveDepth(state->source.device);
@@ -1930,6 +2045,7 @@ class Observer {
     for (auto& [queue_id, queue] : queues_) {
       if (queue.source.device != device) continue;
       queue.foreign_submission_unproven = true;
+      queue.borrowed_token = 0;
       if (!queue.history.empty()) {
         queue.history.back().foreign_submission_unproven = true;
       }
@@ -1950,6 +2066,18 @@ class Observer {
                          && entry->second.source.device == source.device;
       if (auto* window = ActiveDepth(source.device)) {
         const auto& proof = window->source;
+        {
+          const auto* recorded = known && entry->second.depth.token == proof.token ? &entry->second.depth.pass : nullptr;
+          const bool local = !foreign && graphics && source == proof.source;
+          if (local) {
+            if (recorded) window->pass.Append(*recorded);
+            else window->pass.Cut();
+          } else if (!known || (entry->second.depth.resource == proof.surface.depth_resource
+                                && entry->second.depth.pass.touched)) {
+            window->foreign_depth = true;
+          }
+          if (!recorded || recorded->touched) queues_.at(proof.source.queue).borrowed_token = 0;
+        }
 #if defined(NR_NEXUS_DEV_CONTROL)
         window->audit.foreign |= foreign || source != proof.source;
         window->audit.after_submit |= window->submitted;
@@ -1965,6 +2093,12 @@ class Observer {
           const auto& state = entry->second;
           window->invalid |= state.depth.invalid || state.generation != proof.recording || state.depth.token != proof.token;
           window->submitted = true;
+        }
+      } else {
+        // A submission in a gap between watches has no target-specific
+        // recording. It cannot preserve an earlier in-place read.
+        for (auto& [_, queue] : queues_) {
+          if (queue.source.device == source.device) queue.borrowed_token = 0;
         }
       }
       if (!foreign) {
@@ -2074,6 +2208,7 @@ class Observer {
     }
     if (const auto queue = queues_.find(source.queue); queue != queues_.end() && queue->second.source == source) {
       queue->second.incomplete = true;
+      queue->second.borrowed_token = 0;
     }
   }
 

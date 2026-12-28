@@ -1576,6 +1576,102 @@ void TestD12DepthViewAliases() {
         "retiring a recorded D12 alias before submission cannot leave a partial observation eligible");
 }
 
+void TestD12SubmittedDepth() {
+  enum class Fault { NONE, UNKNOWN_DIRECTION, DIRECTION_CONFLICT, LATE_CLEAR, REVERSE_ORDER, WRONG_QUEUE,
+                     FOREIGN, OTHER_WRITE, DISCARD, ALIAS, SPLIT, PIXEL_ONLY, OTHER_BUFFER, REPLACED };
+  const auto capture = [](Fault fault) {
+    camera::Observer observe;
+    auto token = observe.Activate(SOURCE, false);
+    constexpr uintptr_t output = 2000;
+    constexpr camera::Viewport full{.width = 1280.f, .height = 720.f};
+    const auto owner = std::shared_ptr<void>(reinterpret_cast<void*>(MAIN_DEPTH), [](void*) {});
+    const auto draw = [&] {
+      observe.BindViewport(LIST, full);
+      observe.BindDepth(LIST, MAIN_DSV, MAIN_DEPTH, owner);
+      observe.DrawGeometry(LIST);
+    };
+    for (uint64_t i = 0; i < 3; ++i) observe.AddList(LIST + i, 1000 + i, SOURCE.device, ListKind::D12_DIRECT);
+    draw();
+    observe.CloseList(LIST);
+    NativeBatch(&observe, SOURCE, true, 1000);
+    camera::FrameTarget target{.source = SOURCE, .frame = {.epoch = 1, .sequence = 1}, .viewport = full};
+    const auto previous = observe.SealFrame(token, target);
+    token = observe.Activate(SOURCE, false);
+    const std::array<uintptr_t, 1> buffers{output};
+    if (!previous || !observe.ArmDepth(token, *previous, 12, buffers, {}, nullptr, true)) return false;
+    for (uint64_t i = 0; i < 3; ++i) observe.ResetList(LIST + i);
+    const auto read = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                    | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Transition = {reinterpret_cast<ID3D12Resource*>(MAIN_DEPTH), 0, D3D12_RESOURCE_STATE_DEPTH_WRITE, read};
+    if (fault == Fault::PIXEL_ONLY) barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    if (fault == Fault::SPLIT) barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
+    observe.DepthBarriers(1001, {&barrier, 1});
+    observe.CloseList(LIST + 1);
+    // The first pass only writes depth. The late indirect draw neither
+    // supplies orientation nor changes the last declared resource state.
+    if (fault != Fault::UNKNOWN_DIRECTION) observe.DepthPipeline(LIST, {}, true);
+    draw();
+    for (uint32_t i = 0; i < ::scene_feed::live_policy::kMinSceneDraws; ++i) observe.DepthDraw(1000, true);
+    if (fault == Fault::DIRECTION_CONFLICT) {
+      observe.DepthPipeline(LIST, {}, false);
+      observe.DepthDraw(1000, true);
+    }
+    observe.CloseList(LIST);
+    observe.BindDepth(LIST + 2, MAIN_DSV, MAIN_DEPTH, owner);
+    observe.IndirectCommands(LIST + 2);
+    observe.InvalidateDepthRecording(1002, true);
+    if (fault == Fault::LATE_CLEAR) {
+      observe.DepthClearView(LIST + 2, MAIN_DEPTH, MAIN_DSV);
+      observe.DepthClear(1002, MAIN_DSV, true);
+    }
+    if (fault == Fault::DISCARD) observe.NativeDepthOverwrite(1002, MAIN_DEPTH);
+    if (fault == Fault::ALIAS) {
+      barrier = {};
+      barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+      observe.DepthBarriers(1002, {&barrier, 1});
+    }
+    observe.CloseList(LIST + 2);
+    if (fault == Fault::REVERSE_ORDER) NativeBatch(&observe, SOURCE, true, 1001);
+    NativeBatch(&observe, SOURCE, true, 1000);
+    if (fault == Fault::WRONG_QUEUE) ForeignBatch(&observe, OTHER_QUEUE, 1001);
+    else if (fault != Fault::REVERSE_ORDER) NativeBatch(&observe, SOURCE, true, 1001);
+    NativeBatch(&observe, SOURCE, true, 1002);
+    if (fault == Fault::FOREIGN) ForeignBatch(&observe, OTHER_QUEUE, 1000);
+    observe.AddList(LIST + 3, 1003, SOURCE.device, ListKind::D12_OTHER);
+    observe.ResetList(LIST + 3);
+    observe.NativeDepthOverwrite(1003, fault == Fault::OTHER_WRITE ? MAIN_DEPTH : ALT_DEPTH);
+    observe.CloseList(LIST + 3);
+    ForeignBatch(&observe, OTHER_QUEUE, 1003);
+    target.frame.sequence = 2;
+    const auto current = observe.SealFrame(token, target);
+    if (!current) return false;
+    const auto selected = observe.BorrowDepth(*current, fault == Fault::REPLACED ? 13 : 12,
+                                             fault == Fault::OTHER_BUFFER ? output + 1 : output);
+    if (!selected) return false;
+    if (fault != Fault::NONE) return true;
+    if (selected->state != read || !selected->reversed || !observe.CurrentBorrow(*selected)) return false;
+    token = observe.Activate(SOURCE, false);
+    if (!observe.ArmDepth(token, *current, 12, buffers, {}, nullptr, true)) return false;
+    observe.ResetList(LIST);
+    observe.NativeDepthOverwrite(1000, ALT_DEPTH);
+    observe.CloseList(LIST);
+    NativeBatch(&observe, SOURCE, true, 1000);
+    if (!observe.CurrentBorrow(*selected)) return false;
+    observe.ResetList(LIST);
+    observe.NativeDepthOverwrite(1000, MAIN_DEPTH);
+    observe.CloseList(LIST);
+    NativeBatch(&observe, SOURCE, true, 1000);
+    return !observe.CurrentBorrow(*selected);
+  };
+  Check(capture(Fault::NONE), "ordinary depth follows the submitted lists and expires on a subsequent resource write");
+  for (auto fault : {Fault::UNKNOWN_DIRECTION, Fault::DIRECTION_CONFLICT, Fault::LATE_CLEAR, Fault::REVERSE_ORDER,
+                     Fault::WRONG_QUEUE, Fault::FOREIGN, Fault::DISCARD, Fault::ALIAS, Fault::SPLIT,
+                     Fault::OTHER_WRITE, Fault::PIXEL_ONLY, Fault::OTHER_BUFFER, Fault::REPLACED}) {
+    Check(!capture(fault), "invalid direction, state, ownership or submission cannot authorize a borrowed DSV");
+  }
+}
+
 void TestD12DepthObserver() {
   namespace api = reshade::api;
   api::depth_stencil_desc state;
@@ -1598,6 +1694,8 @@ void TestD12DepthObserver() {
   Check(!camera::internal::DepthWriteDirection(parts), "a depth shader view cannot identify a DSV writer");
   d32 = api::format::d32_float;
   Check(!camera::internal::DepthWriteDirection(std::span{parts}.subspan(1)), "D12 missing pixel shader excludes color provenance");
+  Check(camera::internal::DepthWriteDirection(std::span{parts}.subspan(1), false) == true,
+        "the depth-only prepass can establish a comparison direction without proving a color writer");
   state.depth_func = api::compare_op::less;
   Check(camera::internal::DepthWriteDirection(parts) == false, "D12 conventional depth compares in the opposite direction");
   state.depth_write_mask = false;
@@ -1879,6 +1977,7 @@ int main() {
 #endif
   TestD12DepthViewAliases();
   TestD12DepthObserver();
+  TestD12SubmittedDepth();
   TestD12DepthColorCopy();
   TestD12FiniteBufferProvenance();
   TestD12UnwrittenRangeProvenance();
