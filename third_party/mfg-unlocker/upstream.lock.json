@@ -134,7 +134,7 @@
     },
     "source/native/scene_feed/shaders/compose_layout.hlsli": {
       "upstream_sha256": "9eceddc4988f2b146a5b5186d901ea47a6a5b435b814623341f4720920ee8510",
-      "sha256": "9eceddc4988f2b146a5b5186d901ea47a6a5b435b814623341f4720920ee8510"
+      "sha256": "406035b00525c0a644ccd3929dde4c3477bdd14a6539d635e469fe0c28962f99"
     },
     "source/native/scene_feed/view_table.h": {
       "upstream_sha256": "c5c7ac141889a1b67289c577a8f1ee5800feb8a8793db9ba6a4d7ced003185a7",

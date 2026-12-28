@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // AuditCS is called as a helper. FXC ignores its entry-only numthreads
 // attribute here. Our own entry below declares the same group size.
+// One grid point per thread keeps the GPU busy even on a small audit grid.
+// The sample coordinates, hypotheses and integer cost sums stay unchanged.
+#define AUDIT_BLOCK 1u
 #pragma warning(push)
 #pragma warning(disable: 3554)
 #include "../third_party/mfg-unlocker/source/native/scene_feed/shaders/compose.hlsl"

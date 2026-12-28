@@ -98,7 +98,7 @@ def camera_adapter(name, source):
 
 
 def subset(tree):
-    """Keep tests byte-for-byte. Localize includes only inside native headers."""
+    """Keep tests byte-for-byte and apply the documented native adaptations."""
     pending = ['LICENSE', 'tests/analyze_scenefeed_census.py',
                NATIVE + 'scene_feed/shaders/compose.hlsl', NATIVE + 'scene_feed/frame_snapshot.h']
     pending.extend(NATIVE + 'scene_feed/' + name for name in ('vulkan_game_inputs.cpp', 'vulkan_camera.cpp'))
@@ -139,6 +139,11 @@ def subset(tree):
             if local.count(flags) != 1:
                 raise ValueError('Review upstream XeSS motion jitter flag against the SDK')
             local = local.replace(flags, b'kNdcVelocity = 1u << 4, kJitteredMv = 1u << 7')
+        if name == NATIVE + 'scene_feed/shaders/compose_layout.hlsli':
+            block = b'#define AUDIT_BLOCK 8u'
+            if local.count(block) != 1 or b'#ifndef AUDIT_BLOCK' in local:
+                raise ValueError('Review the upstream audit block layout before adapting dispatch sizes')
+            local = local.replace(block, b'#ifndef AUDIT_BLOCK\n' + block + b'\n#endif')
         if name in CAMERA_ADAPTED:
             local = camera_adapter(name, local)
         files[name] = (data, local)

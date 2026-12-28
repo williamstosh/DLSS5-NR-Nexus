@@ -595,8 +595,7 @@ class MotionAudit {
                                          nullptr, work.current.srv.Get(), (paired ? work.previous.srv.Get() : nullptr)};
         context->CSSetShaderResources(0, 5, views);
         context->CSSetShader(work.measure.Get(), nullptr, 0);
-        constexpr UINT SPAN = 8 * policy::kAuditBlock;
-        context->Dispatch((cb.grid[0] + SPAN - 1) / SPAN, (cb.grid[1] + SPAN - 1) / SPAN, 1);
+        context->Dispatch((cb.grid[0] + 7) / 8, (cb.grid[1] + 7) / 8, 1);
         context->CSSetUnorderedAccessViews(3, 1, &unused, nullptr);
         context->CopyResource(work.staging.Get(), work.sums.Get());
         context->End(work.ready.Get());

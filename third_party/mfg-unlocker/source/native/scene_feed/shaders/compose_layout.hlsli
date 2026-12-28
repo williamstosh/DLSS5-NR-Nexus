@@ -1,6 +1,8 @@
 // Shared by compose.hlsl and live_compose.cpp. Buffer offsets are in 32-bit words.
 // The two audit halves cover the active decode and the comparison.
+#ifndef AUDIT_BLOCK
 #define AUDIT_BLOCK 8u
+#endif
 #define MAX_HYPOTHESES 32
 #define HYPOTHESIS_WORD 8u
 // movers.1: sample points where one reading has a vector, and there the "nothing moved" cost, that reading's and the camera's.

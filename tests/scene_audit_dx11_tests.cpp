@@ -399,10 +399,12 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded) {
         context->End(stats.Get());
         Sample<float>(context, out.depth.Get(), 100, 32);
         D3D11_QUERY_DATA_PIPELINE_STATISTICS result{};
-        constexpr UINT LUMA_THREADS = 320 * 184;
-        constexpr UINT AUDIT_THREADS = 2 * 64;
+        constexpr auto rounded = [](UINT extent) { return (extent + 7u) / 8u * 8u; };
+        const UINT luma_threads = rounded(WIDTH / 2) * rounded(HEIGHT / 2);
+        const UINT audit_threads = rounded(WIDTH / 2 / policy::kAuditStride)
+                                   * rounded(HEIGHT / 2 / policy::kAuditStride);
         Check(context->GetData(stats.Get(), &result, sizeof(result), 0) == S_OK
-                  && result.CSInvocations == PERIOD * WIDTH * HEIGHT + 2 * LUMA_THREADS + AUDIT_THREADS,
+                  && result.CSInvocations == PERIOD * WIDTH * HEIGHT + 2 * luma_threads + audit_threads,
               "one two-frame watch per period");
       }
     }

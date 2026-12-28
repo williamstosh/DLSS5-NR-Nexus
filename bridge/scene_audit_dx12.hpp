@@ -337,9 +337,7 @@ class MotionAudit12 {
         commands->ResourceBarrier(1, &order);
         Transition(commands, luma_.Get(), write, read);
         Transition(commands, previous_.Get(), common, read);
-        constexpr UINT span = 8 * policy::kAuditBlock;
-        Dispatch(device, commands, entry, color, candidate, COMPARE,
-                 (cb.grid[0] + span - 1) / span, (cb.grid[1] + span - 1) / span);
+        Dispatch(device, commands, entry, color, candidate, COMPARE, (cb.grid[0] + 7) / 8, (cb.grid[1] + 7) / 8);
         Transition(commands, previous_.Get(), read, common);
         Transition(commands, sums_.Get(), write, D3D12_RESOURCE_STATE_COPY_SOURCE);
         commands->CopyBufferRegion(entry.readback.Get(), 0, sums_.Get(), 0, (FIRST_COST + cb.modes[3]) * sizeof(UINT));
