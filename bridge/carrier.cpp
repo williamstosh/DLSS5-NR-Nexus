@@ -281,8 +281,9 @@ int Run(Session* session) {
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width != route.width
         || desc.Height != route.height || desc.Format != route.format || desc.SampleDesc.Count != 1
         || desc.MipLevels != 1 || desc.DepthOrArraySize != 1) return fail(Status::IMPORT_FAILED, E_INVALIDARG);
-    if (route.depth_enabled) {
-      // A later directed duplicate must not reuse a reserved Route number.
+    if (SceneChannel(route)) {
+      // Keep the inherited numbers reserved for every source that can send
+      // later duplicates, including DX11 temporal inputs without a DSV opt-in.
       slot.initial_texture = std::move(texture);
       slot.initial_fence = std::move(fence);
     }

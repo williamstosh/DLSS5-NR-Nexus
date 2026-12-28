@@ -771,6 +771,7 @@
         ["bridge/depth_send_dx11.hpp", "source.snapshot, source.min_depth, source.max_depth);"],
         ["shaders/bridge_sr_range.cs_5_0.hlsl", "Twin[id.xy] = saturate(normalized);"],
         ["bridge/launcher.hpp", "DuplicateHandle(GetCurrentProcess(), texture, child, &remote"],
+        ["bridge/carrier.cpp", "if (SceneChannel(route)) {"],
         ["bridge/producer.hpp", "same_frame && (depth11_ || demand != DepthDemand::NONE || RequestedMotion())"],
         ["bridge/frontend.cpp", "bridge::depth12::Present(queue, chain, sink.RequestedDepth()"],
         ["bridge/depth_source_dx12.hpp", "source::observer.WatchDepth(window.token, owner,"],

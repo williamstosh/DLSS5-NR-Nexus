@@ -372,7 +372,8 @@ void CheckRoute() {
   route.api = bridge::Api::D3D11;
   refuse([](auto& r) { r.depth_enabled = 2; }, "unknown depth capability");
   bridge::DepthFrame depth{.texture = 100, .resource_generation = 0x200000001, .format = DXGI_FORMAT_R16_FLOAT};
-  Check(!bridge::ValidDepth(route, depth), "no independent depth opt-in");
+  Check(bridge::SceneChannel(route) && !bridge::ValidDepth(route, depth),
+        "DX11 temporal fields reserve handles without independent depth opt-in");
   Check(bridge::ValidDepth(route, depth, true), "decoded DX11 depth without a second DSV observer");
   bridge::SceneFrame scene{.motion = 101, .width = route.width / 2, .height = route.height / 2,
                            .kind = bridge::MotionKind::RECONSTRUCTED};
@@ -398,6 +399,9 @@ void CheckRoute() {
   }
   route.api = bridge::Api::D3D10;
   Check(bridge::ValidRoute(route) && bridge::ValidDepth(route, depth), "DX10 context depth");
+  route.depth_enabled = 0;
+  Check(!bridge::SceneChannel(route), "color-only DX10 does not need late handle imports");
+  route.depth_enabled = 1;
   depth.before_clear = 1;
   Check(!bridge::ValidDepth(route, depth) && bridge::ValidRoute(route), "reject unsupported DX10 capture point without dropping color");
   depth.before_clear = 0;
