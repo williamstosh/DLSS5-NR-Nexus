@@ -3464,6 +3464,27 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         command_list.clear_unordered_access_view_float(other.view, other_color, 0, nullptr);
         command_list.barrier(1, &other.image, &copy_dest, &storage);
         command_list.barrier(1, &competing_color.image, &undefined, &storage);
+        // Game SR supplies both fields while its first NR prefix is still
+        // unavailable. The later completed prefix writes that same output.
+        for (const auto* guide : {&motion, &depth}) {
+          command_list.barrier(1, &guide->image, &sampled, &copy_dest);
+          command_list.clear_unordered_access_view_float(guide->view, guide_clear, 0, nullptr);
+          command_list.barrier(1, &guide->image, &copy_dest, &sampled);
+          const VkImageMemoryBarrier transition{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+              .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+              .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+              .image = guide->ngx.Resource.ImageViewInfo.Image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+          addon::vk::ObserveImageBarriers(context.command_buffer, 1, &transition);
+        }
+        const auto was_ready = addon::temporal_vulkan_present_ready.exchange(true);
+        const auto was_capable = std::exchange(window->nr_capable, true);
+        ++feature.ngx.sr_sequence;
+        const auto early_fields = addon::vk::RecordNativePresentGuides(context.command_buffer, &parameters,
+            feature.ngx, feature.create_flags, nullptr, configuration);
+        window->nr_capable = was_capable;
+        addon::temporal_vulkan_present_ready = was_ready;
+        Check(early_fields == 3 && !addon::vk::SubmittedMixedPrefix(transferred, configuration, 1),
+              "early native fields do not authorize a mixed suffix by themselves");
         ++feature.ngx.sr_sequence;
         Check(group(owner, prefix, true, &receipt, configuration) == NrDeclineReason::kCount
                   && receipt.completed_passes == 1, "record actual offscreen mixed prefix");
@@ -3488,6 +3509,9 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
         Check(addon::vk::SubmittedMixedPrefix(transferred, configuration, 1, &exact_view) == offscreen_prefix
                   && !exact_view,
               "unique submitted offscreen source associates native SR with this acquisition despite game post-processing");
+        const auto saved_guides = addon::vk::SubmittedOutputGuides(transferred, *offscreen_prefix);
+        Check(saved_guides.HasMotion() && saved_guides.depth.buffer,
+              "the completed mixed prefix can consume both earlier native SDK fields");
         Check(addon::vk::SubmittedMixedPrefix(transferred, configuration + 1, 1) == nullptr
                   && addon::vk::SubmittedMixedPrefix(transferred, configuration, 2) == nullptr,
               "offscreen source rejects wrong configuration or incomplete prefix");

@@ -546,8 +546,7 @@ inline uint32_t RecordNativePresentGuides(
   // Its queue proof is useful even when no consumer needs a guide copy.
   const bool observe_sr = PresentSrRequested();
   const scene_feed::Demand demand{
-      .nr = enabled.load(std::memory_order_relaxed) && temporal_vulkan_present_ready.load(std::memory_order_relaxed)
-          && (hook_point.load(std::memory_order_relaxed) == kHookPresent || mixed_prefix || lite_fallback),
+      .nr = WantsPresentNrGuides() && (lite_fallback || !LiteAutomatic()),
       .fg = fg, .allow_estimation = TemporalGuideEstimationEnabled(),
       .prefer_estimated_motion = PreferEstimatedMotion()};
   if (!demand.Any() && !mixed_observation && !observe_sr) return 0;
