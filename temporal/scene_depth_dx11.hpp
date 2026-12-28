@@ -59,6 +59,22 @@ struct DepthImage {
 
 namespace depth_policy = ::scene_feed::live_policy;
 
+// A pair is local to this source frame. The key names the game's field,
+// including a logical rotation, not the private texture used to deliver it.
+struct LiveField {
+  uint64_t key = 0;
+  Surface surface;
+  ComPtr<ID3D11Texture2D> image;
+  ComPtr<ID3D11ShaderResourceView> view;
+  depth_policy::SceneRegion active;
+  std::optional<bool> reversed;
+  explicit operator bool() const noexcept { return view != nullptr; }
+};
+
+struct LivePairs {
+  LiveField motion, depth, other_motion, other_depth;
+};
+
 inline std::optional<bool> DepthWriteDirection(ID3D11DeviceContext* context, bool& writable) noexcept {
   writable = true;
   ComPtr<ID3D11DepthStencilState> state;
