@@ -287,6 +287,54 @@ inline DisplayStatus QualifyDisplay(ID3D11DeviceContext* context, uint64_t seque
   return DisplayStatus::UNAVAILABLE;
 }
 
+// The graph owns the private depth until its next application frame.
+// Independent depth neither identifies a TAA pass nor grants a color write.
+inline bool CompleteDepth(ID3D11DeviceContext* context, const feed::discovery::DisplayProof& proof,
+                          std::optional<ue4::Fields>& fields) noexcept {
+  if (!context || !proof.independent_depth || (fields && fields->depth)) return false;
+  auto& window = internal::window;
+  const auto& frame = proof.frame;
+  uint64_t generation;
+  {
+    std::shared_lock lock(window.mutex);
+    if (!window.Current() || window.context != context || !window.needs_fields
+        || window.sequence != frame.sequence || window.epoch != frame.epoch) return false;
+    generation = window.generation;
+  }
+  auto& graph = feed::discovery::window;
+  feed::ComPtr<ID3D11Texture2D> normalized;
+  uint32_t width, height;
+  {
+    std::lock_guard lock(graph.mutex);
+    if (!graph.tracker || !graph.tracker->finished || graph.tracker->depth_source.owner != context
+        || graph.tracker->proof.independent_depth != proof.independent_depth
+        || graph.tracker->frame.sequence != frame.sequence || graph.tracker->frame.epoch != frame.epoch
+        || graph.tracker->frame.width != frame.width || graph.tracker->frame.height != frame.height) return false;
+    auto& image = graph.tracker->depth_source.image;
+    width = image.width;
+    height = image.height;
+    if (fields && (fields->frame.sequence != frame.sequence || fields->frame.epoch != frame.epoch
+                   || fields->frame.width != frame.width || fields->frame.height != frame.height
+                   || (fields->depth_id && fields->depth_id != proof.independent_depth))) return false;
+    if (!feed::MotionAudit::DecodeDepth(context, image)) return false;
+    normalized = image.normalized;
+  }
+  std::unique_lock lock(window.mutex);
+  if (!window.Current() || window.generation != generation || window.context != context
+      || window.sequence != frame.sequence || window.epoch != frame.epoch) return false;
+  if (!fields) {
+    fields.emplace();
+    fields->frame = frame;
+    fields->width = width;
+    fields->height = height;
+    fields->jitter_known = false;
+  }
+  fields->depth_id = proof.independent_depth;
+  fields->depth = std::move(normalized);
+  ++window.counts.depth_deliveries;
+  return true;
+}
+
 // The decoder reuses its textures. Order the consumer on this immediate
 // context before arming the next frame, or make an owned copy for later use.
 inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t sequence, uint64_t epoch,
@@ -499,6 +547,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
       fields.shader_generation = pass.shader.generation;
       fields.width = candidate.width;
       fields.height = candidate.height;
+      fields.depth_id = pass.inputs[pass.graph.depth].id;
       if (candidate.depth_orientation_known) fields.depth = std::move(candidate.depth);
       if (camera.phase_known && orientation) {
         fields.jitter_known = true;

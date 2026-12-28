@@ -146,8 +146,14 @@ class MotionReadback {
       D3D11_BUFFER_DESC staging{.ByteWidth = BYTES, .Usage = D3D11_USAGE_STAGING,
                                 .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
       D3D11_QUERY_DESC event{D3D11_QUERY_EVENT, 0};
-      if (FAILED(device->CreateBuffer(&staging, nullptr, &slot.staging))
-          || FAILED(device->CreateQuery(&event, &slot.ready))) return false;
+      if (FAILED(device->CreateBuffer(&staging, nullptr, slot.staging.ReleaseAndGetAddressOf()))
+          || FAILED(device->CreateQuery(&event, &slot.ready))) {
+        // A readback allocation is optional for GPU-checked, dense UVs.
+        // Keep the dispatch buffer, never substitute a previous CPU result.
+        if (!allow_busy || FAILED(device->GetDeviceRemovedReason())) return false;
+        slot.staging.Reset();
+        skipped_ = true;
+      }
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     prepare_failed_ = skipped_;

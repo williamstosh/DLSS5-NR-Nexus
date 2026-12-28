@@ -641,9 +641,9 @@ inline void RememberOrderedDx11GuideSource(PresentStream& stream, const PresentG
 inline uint64_t SharedPartialDx11Capture(const PresentGuideSet* guides, reshade::api::color_space space) {
   if (guides == nullptr || guides->standalone_only || !guides->dx11_full_sr_output || guides->dx11_ordered_sr_output
       || (space != reshade::api::color_space::hdr10_pq && space != reshade::api::color_space::scrgb
-          && space != reshade::api::color_space::srgb)
-      || (guides->motion11 == nullptr) == (guides->depth11 == nullptr)) return 0;
-  return guides->serial;
+          && space != reshade::api::color_space::srgb)) return 0;
+  const auto fields = guides->Dx11NormalizedFields();
+  return fields.motion != fields.depth ? guides->serial : 0;
 }
 
 inline const scene_feed::dx11::ue4::Fields* StandaloneSceneFieldsDx11(const PresentStream& stream) {
@@ -707,9 +707,9 @@ inline bool ReadStandaloneFieldsDx11(PresentStream* stream, temporal_backend::Fr
     const PresentGuideSet* capture, const scene_feed::dx11::ue4::Fields* scene,
     bool allow_scene_motion, bool force_flow, const Submit& submit) {
   if (bridge.context_native == nullptr) return false;
-  const bool ordered = capture && capture->dx11_ordered_sr_output;
-  auto* motion = (capture && (!ordered || capture->dx11_ordered_motion) ? capture->motion11 : nullptr);
-  auto* depth = (capture && (!ordered || capture->dx11_ordered_depth) ? capture->depth11 : nullptr);
+  const auto saved = capture ? capture->Dx11NormalizedFields() : PresentGuideSet::NrFields{};
+  auto* motion = saved.motion ? capture->motion11 : nullptr;
+  auto* depth = saved.depth ? capture->depth11 : nullptr;
   if (capture) {
     const auto& contract = capture->contract;
     frame->reset |= contract.frame_reset != 0;
@@ -718,8 +718,6 @@ inline bool ReadStandaloneFieldsDx11(PresentStream* stream, temporal_backend::Fr
     if (frame->native_jitter_known) {
       frame->native_jitter_u = contract.jitter_x / contract.input_width;
       frame->native_jitter_v = contract.jitter_y / contract.input_height;
-    } else if (contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) {
-      motion = nullptr;
     }
   }
   if (force_flow) {
@@ -917,10 +915,9 @@ inline void SubmitPreEffectsXeFGDx11(const temporal_backend::Dx11PreEffectsSourc
     };
     const bool ordered = native_guides != nullptr && native_guides->dx11_ordered_sr_output;
     ApplyOrderedDx11Reset(stream, native_guides, frame);
-    auto* native_motion11 = (native_guides != nullptr && (!ordered || native_guides->dx11_ordered_motion)
-        ? native_guides->motion11 : nullptr);
-    auto* native_depth11 = (native_guides != nullptr && (!ordered || native_guides->dx11_ordered_depth)
-        ? native_guides->depth11 : nullptr);
+    const auto saved = native_guides ? native_guides->Dx11NormalizedFields() : PresentGuideSet::NrFields{};
+    auto* native_motion11 = saved.motion ? native_guides->motion11 : nullptr;
+    auto* native_depth11 = saved.depth ? native_guides->depth11 : nullptr;
     const bool captured_pair = native_motion11 != nullptr && native_depth11 != nullptr
         && native_guides->dx11_full_sr_output;
     const bool sr_fields = native_guides && native_guides->dx11_full_sr_output && (native_motion11 || native_depth11);
@@ -1750,6 +1747,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         const bool interested = discovery_enabled && full && (demand.nr || demand.fg || temporal_pass || dlaa_consumer)
             && hooks_enabled.load(std::memory_order_acquire) && Dx11NativeRoute() && D3D11OnlySession();
         bool discover = false;
+        bool discover_depth = false;
         auto motion_family = scene_feed::engine::Family::eNone;
         if (interested || stream.scene_observing || capture) {
           auto* context = reinterpret_cast<ID3D11DeviceContext*>(queue->get_native());
@@ -1769,54 +1767,44 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                   && other.application_output.device == output.device
                   && other.application_time_ns > stream.standalone_source_begin_ns && other.application_time_ns <= now;
             });
-            const auto* context_identity = renodx::utils::directx::NativeIdentity(context);
+            auto* context_identity = renodx::utils::directx::NativeIdentity(context);
             const auto buffer_identity = reinterpret_cast<uintptr_t>(
                 renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(color.handle)));
-            using PairCamera = sr::scene_dx11::PairCamera;
-            const auto camera = demand.fg && actual.installed_engine == panel::Engine::NVIDIA_DLSS_MFG
-                ? PairCamera::STREAMLINE : PairCamera::NONE;
-            bool upstream = false;
-            bool pair = false;
-            for (const auto& candidate : present_guide_sets) {
-              // An NR-only reader needs the two copied fields, not a camera
-              // or a second independent discovery of the SDK's own pass.
-              if (demand.nr && !demand.fg && candidate.d3d11 && candidate.serial && !candidate.standalone_only
-                  && candidate.motion11 && candidate.depth11 && candidate.captured_ns > stream.standalone_source_begin_ns
-                  && reinterpret_cast<uintptr_t>(candidate.device_identity) == output.device
-                  && PresentAspectMatches(candidate.output_width, candidate.output_height,
-                                          application->region.width, application->region.height)
-                  && !ConflictingNrCapture11(stream, candidate, context_identity, output, buffer_identity)) {
-                // Copied NR fields are useful even before the SDK color has an owner.
-                pair = true;
-                if (!candidate.output) continue;
-                upstream = true;
-                break;
+            auto* displayed = reinterpret_cast<IUnknown*>(color.handle);
+            const bool upstream = (temporal_pass || dlaa_consumer)
+                && HasPresentSrActivity(stream, true, displayed, context_identity);
+            const bool takeover = temporal_pass && !upstream && !competing;
+            // NR reads the latest private copies on this immediate context.
+            // A standalone reader can use a different, ordered SDK view.
+            bool need_motion = takeover;
+            bool need_depth = takeover;
+            const auto complete = [&](PresentGuideSet::NrFields supplied) {
+              need_motion |= demand.WantsGameMotion() && !supplied.motion;
+              need_depth |= !supplied.depth;
+            };
+            if (demand.nr) {
+              const PresentGuideSet* saved = nullptr;
+              for (const auto& candidate : present_guide_sets) {
+                if (!candidate.d3d11 || !candidate.serial || candidate.standalone_only
+                    || (saved && saved->serial >= candidate.serial)
+                    || candidate.captured_ns <= stream.standalone_source_begin_ns || candidate.captured_ns > now
+                    || reinterpret_cast<uintptr_t>(candidate.device_identity) != output.device
+                    || !PresentAspectMatches(candidate.output_width, candidate.output_height,
+                                             application->region.width, application->region.height)
+                    || ConflictingNrCapture11(stream, candidate, context_identity, output, buffer_identity)) continue;
+                saved = &candidate;
               }
-              const bool ordered = static_cast<bool>(candidate.dx11_ordered_sr_output);
-              if (!candidate.d3d11 || !candidate.serial || !candidate.sr_sequence || !context_identity
-                  || candidate.sr_context != context_identity || candidate.sr_source.device != output.device
-                  || (ordered ? candidate.dx11_ordered_sr_output : candidate.output) != output
-                  || candidate.captured_ns <= stream.standalone_source_begin_ns || candidate.captured_ns > now
-                  || candidate.sr_configuration != configuration_generation.load(std::memory_order_relaxed)) continue;
-              if (!candidate.CurrentSrSource()) continue;
-              const bool exact_view = !upstream && !competing && buffer_identity && !application->region.x && !application->region.y
-                  && (ordered ? (stream.temporal_fg_owner && !dlaa_consumer && !stream.temporal_game_reset
-                                 && !ReplacesOrderedDx11Source(stream, candidate)
-                                 && HasSingleStandaloneSr(candidate, stream, buffer_identity)
-                                 && std::ranges::count_if(present_streams, [&](const auto& item) {
-                                      return item.second.application_output.device == output.device && item.second.temporal_fg_owner;
-                                    }) == 1)
-                              : candidate.sr_source.resource == buffer_identity
-                                    && candidate.sr_source.resource_generation == output.generation);
-              upstream |= !ordered || exact_view;
-              pair = sr::scene_dx11::CompletePair(candidate, application->region.width, application->region.height,
-                  exact_view, demand.nr, camera, stream.standalone_source_begin_ns,
-                  (candidate.contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0);
+              complete(saved ? saved->Dx11Fields() : PresentGuideSet::NrFields{});
             }
+            if (demand.fg || video_guides || (dlaa_consumer && !upstream)) {
+              const auto* saved = SelectStandaloneNativeGuides(stream, displayed, context_identity, true, !demand.fg);
+              complete(saved && saved->dx11_full_sr_output ? saved->Dx11NormalizedFields() : PresentGuideSet::NrFields{});
+            }
+            discover_depth = need_depth && !competing;
             if (stream.scene_observing) {
               auto proof = scene_feed::dx11::FinishGraph(context, stream.application_sequence, output.generation,
                   application->region.width, application->region.height, reinterpret_cast<ID3D11Texture2D*>(color.handle));
-              if (competing || pair) proof.confirmed = false;
+              if (competing) proof.confirmed = false;
               const auto display = sr::scene_dx11::QualifyDisplay(
                   context, stream.application_sequence, output.generation, output, proof);
               stream.temporal_activity |= sr::scene_dx11::TemporalActivity(
@@ -1824,6 +1812,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               auto fields = display == sr::scene_dx11::DisplayStatus::READY
                   ? sr::scene_dx11::Read(context, stream.application_sequence, output.generation, &committed, &continuous)
                   : std::nullopt;
+              if (discover_depth && display != sr::scene_dx11::DisplayStatus::UNRELATED) {
+                sr::scene_dx11::CompleteDepth(context, proof, fields);
+              }
               while (display != sr::scene_dx11::DisplayStatus::UNRELATED) {
                 const auto receipt = sr::scene_dx11::Poll(context, output.generation);
                 if (!receipt) break;
@@ -1856,18 +1847,16 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                 stream.scene_fields = std::move(fields);
               }
             }
-            const bool fields = !pair && (demand.nr || demand.fg || dlaa_consumer);
-            const bool inspect = !competing && (fields || (temporal_pass && !upstream));
+            const bool inspect = !competing && (need_motion || need_depth);
             const auto engine = inspect
                 ? stream.scene_engine.Get(output.device, static_cast<HWND>(swapchain->get_hwnd()))
                 : scene_feed::engine::Result{};
-            sr::scene_dx11::OnPresent(context, stream.application_sequence, output.generation, fields, temporal_pass,
+            sr::scene_dx11::OnPresent(context, stream.application_sequence, output.generation, inspect, takeover,
                                       sr::DispatchDx11, sr::RetireDx11, output, now, upstream || competing,
-                                       OtherFgOwnsTemporalOutput, engine, temporal_pass || demand.WantsGameMotion());
-            stream.scene_observing = fields || temporal_pass;
-            // Only the owner of the displayed surface can close a scene graph.
-            // A trusted engine permutation stays on its cheap binding checks.
-            discover = inspect && (!stream.scene_fields || stream.scene_fields->layout != 0);
+                                      OtherFgOwnsTemporalOutput, engine, need_motion);
+            stream.scene_observing = inspect;
+            // A standalone depth winner has no verified temporal permutation.
+            discover = inspect && (!stream.scene_fields || stream.scene_fields->layout || !stream.scene_fields->shader_generation);
             if (discover) motion_family = engine.VerifiedFamily();
           } else if (stream.scene_observing) {
             sr::scene_dx11::Reset();
@@ -1877,7 +1866,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           if (full && discovery_enabled && discovery_generation == scene_feed::Generation()) {
             scene_feed::dx11::OnPresent(context, stream.application_sequence, application->region.width,
                                         application->region.height, stream.scene_observing, output.generation,
-                                        reinterpret_cast<ID3D11Texture2D*>(color.handle), discover, motion_family);
+                                        reinterpret_cast<ID3D11Texture2D*>(color.handle), discover, motion_family, discover_depth);
           } else {
             scene_feed::dx11::Reset(context);
           }
@@ -2341,16 +2330,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         && !stream.standalone_guides.HasGuides(stream.temporal_epoch, sequence)) {
       const auto* device = renodx::utils::directx::NativeIdentity(
           reinterpret_cast<IUnknown*>(queue->get_device()->get_native()));
-      bool share_with_nr = false;
-      if (nr_present && !video_guides && dx11_pre_effects != nullptr && bridge.queue != nullptr
-          && demand.allow_estimation
-          && bridge_state.load(std::memory_order_acquire) == BridgeState::kUp) {
-        // A neutral estimate cannot take priority over native guides.
-        share_with_nr = device != nullptr && std::ranges::none_of(present_guide_sets, [device](const auto& guides) {
-          return guides.d3d11 && (!guides.dx11_ordered_sr_output || !guides.standalone_only) && guides.device_identity == device
-                 && (guides.motion11 != nullptr || guides.depth11 != nullptr);
-        });
-      }
+      const bool nr_reader_ready = nr_present && !video_guides && dx11_pre_effects && bridge.queue
+          && bridge_state.load(std::memory_order_acquire) == BridgeState::kUp;
       const auto application_color = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(
           reinterpret_cast<IUnknown*>(color.handle)));
       const bool xefg = fg_guides && stream.temporal_frontend == standalone_xefg_frontend.load(std::memory_order_acquire);
@@ -2359,11 +2340,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                renodx::utils::directx::NativeIdentity(bridge.context_native), true, !fg_guides) : nullptr);
       const bool video_reader = video_guides && (fg_guides || demand.allow_estimation
           || stream.scene_fields || (native_guides && (native_guides->motion11 || native_guides->depth11)));
-      const auto partial_capture = native_guides != nullptr && fg_guides && !video_guides
-          && dx11_pre_effects != nullptr && TemporalGuideEstimationEnabled()
-          ? SharedPartialDx11Capture(native_guides, space) : 0;
+      const auto partial_capture = nr_reader_ready && fg_guides ? SharedPartialDx11Capture(native_guides, space) : 0;
       const bool ordered_native = native_guides != nullptr && native_guides->dx11_ordered_sr_output;
-      share_with_nr = !ordered_native && (share_with_nr || partial_capture != 0);
+      const bool share_with_nr = nr_reader_ready && (partial_capture != 0
+          || (!native_guides && (demand.allow_estimation || stream.scene_fields)));
       if (application_color != 0
           && (!nr_present || video_reader || share_with_nr || ordered_native
               || (fg_guides && (stream.scene_fields || PreferEstimatedMotion()))

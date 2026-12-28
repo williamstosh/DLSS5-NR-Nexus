@@ -13,6 +13,7 @@
 #include "scene_camera_fixture.hpp"
 #include "scene_ue4_fixture.hpp"
 #include "sr/scene_dx11.hpp"
+#include "temporal/scene_feed_dx11.hpp"
 
 namespace {
 
@@ -169,6 +170,141 @@ sr::DispatchResult Evaluate(const sr::FrameDx11& frame) noexcept {
   if (upstream_during_evaluate) scene::ObserveUpstream(frame.immediate, sr::Source::NATIVE, fixture.resources.inputs[0].Get());
   if (fg_during_evaluate) rate::ObserveNativeOptions(9, 1, 1, 2);
   return next_result;
+}
+
+void CheckIndependentDepth(ID3D11DeviceContext* context) {
+  namespace feed = scene::feed;
+  namespace graph = feed::discovery;
+  constexpr UINT WIDTH = 320, HEIGHT = 192;
+  constexpr uint64_t EPOCH = 701;
+  scene::Reset();
+  context->ClearState();
+  feed::SetObserver(scene::OnPass);
+  D3D11_TEXTURE2D_DESC desc{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+                            .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
+                            .BindFlags = D3D11_BIND_RENDER_TARGET};
+  ComPtr<ID3D11Texture2D> color, other, depth, staging;
+  ComPtr<ID3D11RenderTargetView> target;
+  ComPtr<ID3D11DepthStencilView> dsv;
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &color))
+        && SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &other))
+        && SUCCEEDED(device->CreateRenderTargetView(color.Get(), nullptr, &target)), "displayed color");
+  desc.Format = DXGI_FORMAT_D32_FLOAT;
+  desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &depth))
+        && SUCCEEDED(device->CreateDepthStencilView(depth.Get(), nullptr, &dsv)), "non-sampleable DSV");
+  desc.Format = DXGI_FORMAT_R32_FLOAT;
+  desc.BindFlags = 0;
+  desc.Usage = D3D11_USAGE_STAGING;
+  desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &staging)), "depth result staging");
+  constexpr char PROGRAM[] = R"(
+    float4 VS(uint i : SV_VertexID) : SV_Position {
+      float2 uv = float2((i << 1) & 2, i & 2);
+      return float4(uv * float2(2, -2) + float2(-1, 1), .25, 1);
+    }
+    float4 PS() : SV_Target { return float4(.5, .25, 0, 1); }
+  )";
+  ComPtr<ID3DBlob> vs, ps;
+  ComPtr<ID3D11VertexShader> vertex;
+  ComPtr<ID3D11PixelShader> pixel;
+  Check(SUCCEEDED(D3DCompile(PROGRAM, sizeof(PROGRAM) - 1, nullptr, nullptr, nullptr, "VS", "vs_5_0", 0, 0, &vs, nullptr))
+        && SUCCEEDED(D3DCompile(PROGRAM, sizeof(PROGRAM) - 1, nullptr, nullptr, nullptr, "PS", "ps_5_0", 0, 0, &ps, nullptr))
+        && SUCCEEDED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vertex))
+        && SUCCEEDED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &pixel)), "geometry pipeline");
+  context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  context->VSSetShader(vertex.Get(), nullptr, 0);
+  context->PSSetShader(pixel.Get(), nullptr, 0);
+  const auto baseline = scene::Snapshot();
+  enum class Mode { REVERSED, NORMAL, PRECLEAR, DISABLED, LOAD, UNKNOWN, NO_WRITES, OTHER_OUTPUT, PARTIAL, CONFLICT, OPPOSITE };
+  uint64_t sequence = 0;
+  graph::DisplayProof stale;
+  for (auto mode : {Mode::REVERSED, Mode::NORMAL, Mode::PRECLEAR, Mode::DISABLED, Mode::LOAD, Mode::UNKNOWN, Mode::NO_WRITES,
+                    Mode::OTHER_OUTPUT, Mode::PARTIAL, Mode::CONFLICT, Mode::OPPOSITE, Mode::REVERSED}) {
+    scene::OnPresent(context, sequence, EPOCH, true, false, nullptr, nullptr);
+    feed::OnPresent(context, sequence, WIDTH, HEIGHT, true, EPOCH, color.Get(), true, feed::MotionFamily::eNone,
+                    mode != Mode::DISABLED);
+    ++sequence;
+    const bool reversed = mode != Mode::NORMAL;
+    const float far_depth = reversed ? 0.f : 1.f;
+    const auto clear = [&](float value, bool recognized) {
+      graph::Transfer(context, depth.Get(), nullptr, graph::graph::Kind::Clear, recognized ? &value : nullptr);
+      context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, value, 0);
+    };
+    if (mode != Mode::LOAD) clear(far_depth, mode != Mode::UNKNOWN);
+    D3D11_DEPTH_STENCIL_DESC state = CD3D11_DEPTH_STENCIL_DESC(D3D11_DEFAULT);
+    state.DepthEnable = TRUE;
+    state.DepthWriteMask = mode == Mode::NO_WRITES ? D3D11_DEPTH_WRITE_MASK_ZERO : D3D11_DEPTH_WRITE_MASK_ALL;
+    state.DepthFunc = mode == Mode::UNKNOWN ? D3D11_COMPARISON_ALWAYS
+        : reversed && mode != Mode::OPPOSITE ? D3D11_COMPARISON_GREATER_EQUAL : D3D11_COMPARISON_LESS_EQUAL;
+    ComPtr<ID3D11DepthStencilState> test;
+    Check(SUCCEEDED(device->CreateDepthStencilState(&state, &test)), "depth write policy");
+    context->OMSetDepthStencilState(test.Get(), 0);
+    context->OMSetRenderTargets(1, target.GetAddressOf(), dsv.Get());
+    const D3D11_VIEWPORT viewport{.Width = float(mode == Mode::PARTIAL ? WIDTH / 2 : WIDTH),
+                                   .Height = float(HEIGHT), .MaxDepth = 1};
+    context->RSSetViewports(1, &viewport);
+    for (UINT draw = 0; draw < graph::policy::kMinSceneDraws; ++draw) {
+      graph::GeometryDraw(context);
+      context->DrawInstanced(3, 2, 0, 0);
+    }
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+    if (mode == Mode::PRECLEAR) clear(far_depth, true);
+    if (mode == Mode::CONFLICT) clear(1.f - far_depth, true);
+    const auto proof = feed::FinishGraph(context, sequence, EPOCH, WIDTH, HEIGHT,
+                                         mode == Mode::OTHER_OUTPUT ? other.Get() : color.Get());
+    const auto status = scene::QualifyDisplay(context, sequence, EPOCH, {}, proof);
+    std::optional<scene::ue4::Fields> fields;
+    Check(!proof.confirmed && status != scene::DisplayStatus::READY
+          && !scene::TemporalActivity(context, sequence, EPOCH, {}) && !scene::CompleteDepth(context, stale, fields),
+          "depth evidence cannot authorize TAA or replay a previous view");
+    const bool eligible = mode == Mode::REVERSED || mode == Mode::NORMAL || mode == Mode::PRECLEAR || mode == Mode::LOAD;
+    const bool received = scene::CompleteDepth(context, proof, fields);
+    if (received != eligible || fields.has_value() != eligible) {
+      const auto* tracker = graph::window.tracker.get();
+      std::fprintf(stderr, "depth mismatch mode=%d frame=%llu enabled=%d view=%llu winner=%llu candidates=%u "
+                           "copied=%llu status=%d received=%d\n",
+                   int(mode), sequence, tracker && tracker->depth_source.enabled, graph::window.bindings.depth.id,
+                   tracker ? tracker->scene.last.depth.Winner() : 0, tracker ? tracker->candidates : 0,
+                   proof.independent_depth, int(status), received);
+    }
+    Check(received == eligible && fields.has_value() == eligible,
+          "depth requires a demanded, displayed, full, writable view with known direction");
+    if (!eligible) continue;
+    if (mode == Mode::NORMAL) {
+      std::optional<scene::ue4::Fields> motion{std::in_place};
+      motion->frame = proof.frame;
+      motion->width = WIDTH / 2;
+      motion->height = HEIGHT / 2;
+      motion->motion = color;
+      motion->depth_id = proof.independent_depth + 1;
+      Check(!scene::CompleteDepth(context, proof, motion), "a different observed depth conflicts");
+      motion->depth_id = 0;
+      Check(scene::CompleteDepth(context, proof, motion) && motion->depth == fields->depth && motion->motion == color
+            && motion->width == WIDTH / 2 && motion->height == HEIGHT / 2,
+            "an independently displayed D fills only the missing field without another temporal proof");
+    }
+    stale = proof;
+    Check(fields->frame.sequence == sequence && fields->frame.epoch == EPOCH && fields->width == WIDTH
+          && fields->height == HEIGHT && fields->depth_id == feed::internal::SurfaceId(depth.Get())
+          && fields->depth && !fields->motion && !fields->jitter_known && !fields->camera_known && !fields->shader_generation
+          && !scene::CompleteDepth(context, proof, fields), "depth-only fields and existing-source priority");
+    context->CopyResource(staging.Get(), fields->depth.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    Check(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "depth completion");
+    const auto* row = reinterpret_cast<const float*>(static_cast<const uint8_t*>(mapped.pData) + HEIGHT / 2 * mapped.RowPitch);
+    const float sampled = row[WIDTH / 2];
+    context->Unmap(staging.Get(), 0);
+    Check(sampled == (reversed ? .25f : .75f), "the private reversed-Z image retains the drawn segment");
+  }
+  const auto after = scene::Snapshot();
+  Check(after.attempts == baseline.attempts && after.matches == baseline.matches
+        && after.depth_deliveries == baseline.depth_deliveries + 6, "independent depth did not evaluate SR");
+  feed::SetObserver(nullptr);
+  feed::Reset();
+  scene::Reset();
+  context->ClearState();
+  std::puts("PASS DX11 displayed depth without motion or temporal pass");
 }
 
 void CheckCurrentMotion(ID3D11DeviceContext* context) {
@@ -971,6 +1107,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     receipt(pass.frame.sequence, true);
     scene::Reset();
   }
+  CheckIndependentDepth(immediate.Get());
   CheckCurrentMotion(immediate.Get());
   CheckAuditedMotion(immediate.Get());
   CheckDisplayProof(immediate.Get());

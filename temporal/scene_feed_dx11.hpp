@@ -281,7 +281,7 @@ inline discovery::DisplayProof FinishGraph(ID3D11DeviceContext* context, uint64_
 // repeat must not open another observation window.
 inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t width, uint32_t height,
                       bool enabled, uint64_t epoch = 0, ID3D11Texture2D* displayed = nullptr, bool discover = false,
-                      MotionFamily family = MotionFamily::eNone) {
+                      MotionFamily family = MotionFamily::eNone, bool discover_depth = false) {
   const auto generation = scene_feed::Generation();
   if (!scene_feed::Enabled() || context == nullptr || width == 0 || height == 0 || frame == UINT64_MAX
       || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) {
@@ -302,7 +302,7 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t wid
   if (next.discover || state.current.discover) {
     // A verified pass can stop discovery and drop its family hint without changing the source or its constant ranges.
     const bool same_graph = continuous && previous.family == next.frame.family;
-    next.tracing = discovery::Advance(context, next.frame, displayed, next.discover, same_graph, &next.reuse_views);
+    next.tracing = discovery::Advance(context, next.frame, displayed, next.discover, same_graph, &next.reuse_views, discover_depth);
   }
   bool track_constants = next.observer != nullptr && next.filter.Restricted();
   bool keep_ranges = continuous && track_constants && state.current.observer == next.observer;
@@ -381,6 +381,7 @@ inline bool OnIndirect(api::command_list* list, api::indirect_command type, api:
   Event(draw_indexed, OnDrawIndexed)                                     \
   Event(bind_render_targets_and_depth_stencil, discovery::OnTargets)     \
   Event(bind_viewports, discovery::OnViewports)                          \
+  Event(bind_pipeline, discovery::OnDepthState)                          \
   Event(copy_resource, discovery::OnCopy)                                \
   Event(copy_texture_region, discovery::OnCopyRegion)                     \
   Event(resolve_texture_region, discovery::OnResolve)                     \

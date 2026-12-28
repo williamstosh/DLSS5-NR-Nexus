@@ -3051,11 +3051,13 @@ int main(int argc, char** argv) {
               D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, output_pixels.data(), adaptive_output_width * 8);
           const auto previous_nr = native::enabled.exchange(false);
           const auto previous_hooks = native::hooks_enabled.exchange(true);
-          const auto pair_frame = [&](ID3D11Texture2D* target, bool complete, bool original = false) {
+          const auto pair_frame = [&](ID3D11Texture2D* target, bool complete, bool original = false,
+                                      bool depth_only = false) {
             if (target && !original) {
               auto parameters = sr;
               parameters.Set(NVSDK_NGX_Parameter_Output, static_cast<ID3D11Resource*>(target));
-              if (!complete) parameters.Set(NVSDK_NGX_Parameter_Depth, static_cast<ID3D11Resource*>(nullptr));
+              if (!complete) parameters.Set(depth_only ? NVSDK_NGX_Parameter_MotionVectors : NVSDK_NGX_Parameter_Depth,
+                                             static_cast<ID3D11Resource*>(nullptr));
               Check(NVSDK_NGX_SUCCEED(native::Ngx11Evaluate(0, "standalone DX11 SR pair", context.Get(), sr_handle,
                         &parameters, [] { return NVSDK_NGX_Result_Success; })), "record SR inside this application interval");
             }
@@ -3070,6 +3072,12 @@ int main(int argc, char** argv) {
                       && stream.scene_observing == !complete
                       && !stream.scene_fields && stream.temporal_fg_owner,
                 "only a complete current SR pair suppresses extra scene discovery");
+            if (selected && !complete) {
+              auto& observer = upscaler::scene_dx11::internal::window;
+              std::shared_lock lock(observer.mutex);
+              Check(observer.needs_fields && observer.needs_motion == depth_only,
+                    "an SDK motion-only packet needs depth without another motion decode, and conversely");
+            }
             const auto& delivery = stream.standalone_guides;
             Check(delivery.HasNativePair(stream.temporal_epoch, stream.application_sequence) == complete
                       && (!complete || (selected->standalone_only && !selected->streamline_camera
@@ -3110,6 +3118,7 @@ int main(int argc, char** argv) {
           pair_frame(intermediate.Get(), true);
           pair_frame(nullptr, false);
           pair_frame(intermediate.Get(), false);
+          pair_frame(intermediate.Get(), false, false, true);
           pair_frame(backbuffer, true);
           native::hooks_enabled.store(previous_hooks);
           native::enabled.store(previous_nr);

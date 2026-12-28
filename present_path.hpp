@@ -625,6 +625,17 @@ struct PresentGuideSet {
     bool depth = false;
     bool Any() const { return motion || depth; }
   };
+  NrFields Dx11Fields() const {
+    return {.motion = motion11 && (!dx11_ordered_sr_output || dx11_ordered_motion),
+            .depth = depth11 && (!dx11_ordered_sr_output || dx11_ordered_depth)};
+  }
+  // Raw NR accepts the game's motion contract. Normalized readers must
+  // remove a raster phase only when the SDK says the vectors include it.
+  NrFields Dx11NormalizedFields() const {
+    auto fields = Dx11Fields();
+    if ((contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) && !LookJitter(contract)) fields.motion = false;
+    return fields;
+  }
   NrFields NrClones() const {
     return {.motion = motion && native_motion_source
                 && (!(contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) || LookJitter(contract).has_value()),
@@ -1335,7 +1346,8 @@ inline bool SceneFieldsMatchDx11(const scene_feed::dx11::ue4::Fields& fields, ui
                                  uint32_t width, uint32_t height) {
   return epoch != 0 && sequence != 0 && fields.frame.epoch == epoch && fields.frame.sequence == sequence
       && fields.frame.width == width && fields.frame.height == height
-      && fields.width != 0 && fields.height != 0 && fields.width <= width && fields.height <= height;
+      && fields.width != 0 && fields.height != 0
+      && ((fields.width <= width && fields.height <= height) || (fields.depth && !fields.motion && !fields.shader_generation));
 }
 
 inline bool CurrentSrActivity(const PresentStream& stream, const PresentStream::StandaloneSrActivity& activity,
@@ -10306,11 +10318,9 @@ inline void RunPresentPath(
     waits.clear();
     identified = {};
   }
-  const bool ordered_dx11 = d3d11 && guides != nullptr && guides->dx11_ordered_sr_output;
-  bool native_motion_present = guides != nullptr && (d3d11 ? guides->motion11 != nullptr : guides->motion != nullptr)
-      && (!ordered_dx11 || guides->dx11_ordered_motion);
-  bool native_depth_present = guides != nullptr && (d3d11 ? guides->depth11 != nullptr : guides->depth != nullptr)
-      && (!ordered_dx11 || guides->dx11_ordered_depth);
+  const auto saved11 = d3d11 && guides ? guides->Dx11Fields() : PresentGuideSet::NrFields{};
+  bool native_motion_present = d3d11 ? saved11.motion : (guides && guides->motion);
+  bool native_depth_present = d3d11 ? saved11.depth : (guides && guides->depth);
   if (!d3d11 && guides && !identified.guides
       && guides->dx12_ordered_sr_output && !guides->native_copy_tail.sealed) {
     const auto available = guides->NrSnapshots();

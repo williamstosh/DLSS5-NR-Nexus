@@ -1,0 +1,150 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+// Adapted from MFG Unlocker v1.8.2 live_d3d11.cpp, State::CopyDepth,
+// State::CloseStats and ComparesDepth. Copyright (c) 2026 Michael Robles (MIT).
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <utility>
+
+#include "scene_inputs_dx11.hpp"
+#include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
+
+namespace renodx::addons::dlss5::scene_feed::dx11::discovery {
+
+// A private copy of this application's depth plane. The native DSV and
+// texture may be cleared or released before a consumer is ready.
+struct DepthImage {
+  ComPtr<ID3D11Texture2D> copy, normalized;
+  ComPtr<ID3D11ShaderResourceView> plane;
+  ComPtr<ID3D11UnorderedAccessView> output;
+  ComPtr<ID3DDeviceContextState> state;
+  ComPtr<ID3D11ComputeShader> decode;
+  ComPtr<ID3D11Buffer> constants;
+  uint32_t width = 0, height = 0;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  bool reversed = false, decoded = false;
+};
+
+namespace depth_policy = ::scene_feed::live_policy;
+
+inline std::optional<bool> DepthWriteDirection(ID3D11DeviceContext* context) noexcept {
+  ComPtr<ID3D11DepthStencilState> state;
+  context->OMGetDepthStencilState(&state, nullptr);
+  if (!state) return false;  // D3D11 default: LESS and all depth bits writable.
+  D3D11_DEPTH_STENCIL_DESC desc{};
+  state->GetDesc(&desc);
+  const auto compare = desc.DepthFunc;
+  if (!desc.DepthEnable || desc.DepthWriteMask != D3D11_DEPTH_WRITE_MASK_ALL) return std::nullopt;
+  if (compare == D3D11_COMPARISON_LESS || compare == D3D11_COMPARISON_LESS_EQUAL) return false;
+  if (compare == D3D11_COMPARISON_GREATER || compare == D3D11_COMPARISON_GREATER_EQUAL) return true;
+  return std::nullopt;
+}
+
+class DepthSource {
+  depth_policy::DepthPicker picker_;
+  depth_policy::DepthTurns turns_;
+  depth_policy::SegmentCapture segments_{depth_policy::kMinSceneDraws};
+  uint64_t expected_ = 0, selected_ = 0;
+  ComPtr<ID3D11Texture2D> source_;
+  Surface surface_;
+  depth_policy::DepthDirection direction_;
+  bool invalid_ = false, copied_ = false;
+
+  // Copy exactly mip zero of a single-sample 2D DSV. As in CopyDepth,
+  // make an unbound typeless copy and read only its depth plane.
+  bool CopyDepth(ID3D11DeviceContext* context) noexcept {
+    const auto format = depth_policy::DepthCopyFormat(surface_.format);
+    if (!direction_.known || !source_ || invalid_ || format == DXGI_FORMAT_UNKNOWN
+        || internal::SurfaceId(source_.Get()) != selected_) return false;
+    ComPtr<ID3D11Predicate> predicate;
+    BOOL expected = FALSE;
+    context->GetPredication(&predicate, &expected);
+    if (predicate) return false;
+    if (!image.plane || image.width != surface_.width || image.height != surface_.height || image.format != format) {
+      image = {};
+      D3D11_TEXTURE2D_DESC desc{.Width = surface_.width, .Height = surface_.height, .MipLevels = 1, .ArraySize = 1,
+                                .Format = format, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+      D3D11_SHADER_RESOURCE_VIEW_DESC view{.Format = depth_policy::DepthReadFormat(surface_.format),
+                                            .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D};
+      view.Texture2D.MipLevels = 1;
+      ComPtr<ID3D11Device> device;
+      context->GetDevice(&device);
+      if (FAILED(device->CreateTexture2D(&desc, nullptr, &image.copy))
+          || FAILED(device->CreateShaderResourceView(image.copy.Get(), &view, &image.plane))) return false;
+      image.width = desc.Width;
+      image.height = desc.Height;
+      image.format = format;
+    }
+    context->CopySubresourceRegion(image.copy.Get(), 0, 0, 0, 0, source_.Get(), 0, nullptr);
+    image.reversed = direction_.reversed;
+    image.decoded = false;
+    return true;
+  }
+
+ public:
+  DepthImage image;
+  ID3D11DeviceContext* owner = nullptr;
+  bool enabled = false, following = false;
+
+  void Begin(bool requested) noexcept {
+    if (!requested) {
+      if (enabled) *this = {};
+      return;
+    }
+    enabled = true;
+    following = false;
+    owner = nullptr;
+    selected_ = 0;
+    source_.Reset();
+    direction_ = {};
+    copied_ = invalid_ = false;
+  }
+
+  bool NeedsResource() const noexcept { return enabled && !selected_; }
+
+  // At most one game resource is held, only until this frame closes.
+  // A prediction only controls which surface to copy. It never attests it.
+  void Bind(const Surface& depth, ComPtr<ID3D11Texture2D> texture, const Frame& frame) noexcept {
+    if (!enabled || selected_ || !depth.id || (expected_ && expected_ != depth.id) || !texture || depth.mip
+        || !depth.depth_stencil || !depth_policy::DepthFormat(depth.format)
+        || !depth_policy::SceneSized(depth.width, depth.height, frame.width, frame.height)) return;
+    if (surface_.id != depth.id) segments_.Reset();
+    selected_ = depth.id;
+    surface_ = depth;
+    source_ = std::move(texture);
+  }
+
+  void Draw(const Surface& depth, uint32_t draws, depth_policy::DepthDirection direction, bool full) noexcept {
+    if (depth.id != selected_ || !source_) return;
+    if (!full || !direction.known || (direction_.known && direction_.reversed != direction.reversed)) invalid_ = true;
+    direction_ = direction;
+    // A reused depth target may belong to a second view after its clear.
+    // Only a newly selected segment could now attest the displayed value.
+    copied_ = false;
+    segments_.Draw(draws);
+  }
+
+  void Overwrite(ID3D11DeviceContext* context, uint64_t target, const float* clear) noexcept {
+    if (target != selected_ || !source_) return;
+    depth_policy::DepthDirection next;
+    if (clear) next.Cleared(*clear);
+    if (!next.known || (direction_.known && next.reversed != direction_.reversed)) invalid_ = true;
+    if (segments_.EndSegment()) copied_ = CopyDepth(context);
+  }
+
+  uint64_t Finish(ID3D11DeviceContext* context, const depth_policy::DepthUse* uses, size_t count,
+                  uint64_t displayed_depth) noexcept {
+    if (segments_.EndSegment(true)) copied_ = selected_ && selected_ == displayed_depth && CopyDepth(context);
+    segments_.EndFrame();
+    source_.Reset();
+    owner = context;
+    const auto turn = turns_.Update(uses, count, displayed_depth);
+    const auto main = picker_.Update(uses, count, displayed_depth);
+    following = displayed_depth && selected_ != displayed_depth;
+    expected_ = turn ? turn : main;
+    return copied_ && !invalid_ && selected_ == displayed_depth ? selected_ : 0;
+  }
+};
+
+}  // namespace renodx::addons::dlss5::scene_feed::dx11::discovery

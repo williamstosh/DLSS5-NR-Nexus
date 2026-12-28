@@ -20,6 +20,7 @@
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
 #include "scene_camera_dx11.hpp"
+#include "scene_depth_dx11.hpp"
 #include "scene_inputs_dx11.hpp"
 #include "scene_motion_evidence_dx11.hpp"
 
@@ -125,7 +126,62 @@ class MotionAudit {
   bool want_motion_ = true, previous_phase_ = false, previous_flip_ = false;
   float previous_x_ = 0, previous_y_ = 0;
 
+  static bool PrepareContext(const ComPtr<ID3D11Device>& device, ComPtr<ID3DDeviceContextState>& state,
+                             ComPtr<ID3D11Buffer>& constants) noexcept {
+    if (!state || !constants) {
+      ComPtr<ID3D11Device1> native;
+      const auto level = device->GetFeatureLevel();
+      D3D_FEATURE_LEVEL selected{};
+      D3D11_BUFFER_DESC desc{.ByteWidth = sizeof(Constants), .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
+      if (level < D3D_FEATURE_LEVEL_11_0 || FAILED(device.As(&native))
+          || FAILED(native->CreateDeviceContextState(0, &level, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device),
+                                                     &selected, state.ReleaseAndGetAddressOf()))
+          || FAILED(device->CreateBuffer(&desc, nullptr, constants.ReleaseAndGetAddressOf()))) return false;
+    }
+    return true;
+  }
+
  public:
+  // A displayed, full-viewport DSV is already in application row order.
+  // Use the same reverse-Z kernel without compiling or running motion audit.
+  static bool DecodeDepth(ID3D11DeviceContext* context, discovery::DepthImage& image) noexcept {
+    if (!image.plane || !image.width || !image.height) return false;
+    if (image.decoded) return true;
+    ComPtr<ID3D11DeviceContext1> immediate;
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    if (FAILED(context->QueryInterface(IID_PPV_ARGS(&immediate)))
+        || !PrepareContext(device, image.state, image.constants)) return false;
+    if (!image.decode && FAILED(device->CreateComputeShader(__scene_audit_decode.data(), __scene_audit_decode.size(),
+                                                            nullptr, &image.decode))) return false;
+    if (!image.output) {
+      D3D11_TEXTURE2D_DESC desc{.Width = image.width, .Height = image.height, .MipLevels = 1, .ArraySize = 1,
+                                .Format = DXGI_FORMAT_R32_FLOAT, .SampleDesc = {1, 0},
+                                .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS};
+      if (FAILED(device->CreateTexture2D(&desc, nullptr, image.normalized.ReleaseAndGetAddressOf()))
+          || FAILED(device->CreateUnorderedAccessView(image.normalized.Get(), nullptr, &image.output))) return false;
+    }
+    Constants cb{};
+    cb.sizes = {image.width, image.height, image.width, image.height};
+    cb.modes[0] = 1;
+    cb.flips[3] = image.reversed;
+    ComPtr<ID3DDeviceContextState> saved;
+    immediate->SwapDeviceContextState(image.state.Get(), &saved);
+    context->UpdateSubresource(image.constants.Get(), 0, nullptr, &cb, 0, 0);
+    context->CSSetConstantBuffers(0, 1, image.constants.GetAddressOf());
+    context->CSSetShaderResources(0, 1, image.plane.GetAddressOf());
+    context->CSSetUnorderedAccessViews(0, 1, image.output.GetAddressOf(), nullptr);
+    context->CSSetShader(image.decode.Get(), nullptr, 0);
+    context->Dispatch((image.width + 7) / 8, (image.height + 7) / 8, 1);
+    ID3D11ShaderResourceView* empty = nullptr;
+    ID3D11UnorderedAccessView* unused = nullptr;
+    context->CSSetShaderResources(0, 1, &empty);
+    context->CSSetUnorderedAccessViews(0, 1, &unused, nullptr);
+    immediate->SwapDeviceContextState(saved.Get(), nullptr);
+    image.decoded = true;
+    return true;
+  }
+
   void Reset() noexcept { *this = {}; }
   AuditState State() const noexcept { return audit_.State(); }
   uint32_t Pairs() const noexcept { return audit_.Pairs(); }
@@ -406,16 +462,7 @@ class MotionAudit {
                         && ((!proven && edges == policy::Orient::eUnknown) || phase == 1);
     const bool measure = check_motion || phase_probe || orient;
     if (!measure && !publish && !use_depth) return proven;
-    if (!private_state_) {
-      ComPtr<ID3D11Device1> native;
-      const auto level = device->GetFeatureLevel();
-      D3D_FEATURE_LEVEL selected{};
-      D3D11_BUFFER_DESC desc{.ByteWidth = sizeof(Constants), .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
-      if (level < D3D_FEATURE_LEVEL_11_0 || FAILED(device.As(&native))
-          || FAILED(native->CreateDeviceContextState(0, &level, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device),
-                                                     &selected, &private_state_))
-          || FAILED(device->CreateBuffer(&desc, nullptr, &constants_))) return invalidate();
-    }
+    if (!PrepareContext(device, private_state_, constants_)) return invalidate();
 
     const auto target = [&](UINT width, UINT height, DXGI_FORMAT format, bool sampled, Target* result) {
       if (result->uav) return true;

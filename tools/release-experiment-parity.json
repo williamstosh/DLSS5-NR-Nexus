@@ -18,8 +18,8 @@
         ["temporal/scene_engine.hpp", "GatherLayout(request->observation, path, List);"],
         ["temporal/scene_engine.hpp", "pending_->ready.load(std::memory_order_acquire)"],
         ["temporal_window.hpp", "stream.scene_engine.Get(output.device, static_cast<HWND>(swapchain->get_hwnd()))"],
-        ["temporal_window.hpp", "sr::scene_dx11::OnPresent(context, stream.application_sequence, output.generation, fields, temporal_pass,"],
-        ["temporal_window.hpp", "OtherFgOwnsTemporalOutput, engine, temporal_pass || demand.WantsGameMotion());"],
+        ["temporal_window.hpp", "sr::scene_dx11::OnPresent(context, stream.application_sequence, output.generation, inspect, takeover,"],
+        ["temporal_window.hpp", "OtherFgOwnsTemporalOutput, engine, need_motion);"],
         ["sr/scene_dx11.hpp", "engine_layout = pass.compute && !engine.ContradictsUe4() && ue4::Matches(pass);"]
       ],
       "cases": [
@@ -45,6 +45,12 @@
         ["temporal/scene_feed_dx11.hpp", "NR_NEXUS_GRAPH_EVENTS(NR_NEXUS_GRAPH_REGISTER)"],
         ["temporal/scene_feed_dx11.hpp", "NR_NEXUS_GRAPH_EVENTS(NR_NEXUS_GRAPH_UNREGISTER)"],
         ["temporal/scene_feed_dx11.hpp", "discovery::Record(context, &pass, reader);"],
+        ["temporal/scene_feed_dx11.hpp", "Event(bind_pipeline, discovery::OnDepthState)"],
+        ["temporal/scene_depth_dx11.hpp", "picker_.Update(uses, count, displayed_depth)"],
+        ["temporal/scene_depth_dx11.hpp", "if (segments_.EndSegment()) copied_ = CopyDepth(context);"],
+        ["temporal/scene_graph_dx11.hpp", "proof.independent_depth = depth_source.Finish(context, depths.data(), depth_count, visible);"],
+        ["sr/scene_dx11.hpp", "if (!feed::MotionAudit::DecodeDepth(context, image)) return false;"],
+        ["temporal_window.hpp", "sr::scene_dx11::CompleteDepth(context, proof, fields)"],
         ["temporal/scene_feed_dx11.hpp", "if (pass.graph.accepted && window.observer) match = true;"],
         ["temporal/scene_graph_dx11.hpp", "policy::JudgeComputeEffect("],
         ["temporal/scene_graph_dx11.hpp", "policy::JudgePixelEffect("],
@@ -117,8 +123,11 @@
         {
           "suite": "scene-taa-dx11", "name": "test", "log": "test", "existingTrace": true,
           "receipt": "^PASS scene-taa-dx11 dev={dev}$",
-          "scenarios": ["motion-delivery"],
-          "expect": {"motion-delivery": "^PASS DX11 graph, motion convention, full coverage, sparse rejection and recovery$"}
+          "scenarios": ["motion-delivery", "independent-depth"],
+          "expect": {
+            "motion-delivery": "^PASS DX11 graph, motion convention, full coverage, sparse rejection and recovery$",
+            "independent-depth": "^PASS DX11 displayed depth without motion or temporal pass$"
+          }
         }
       ]
     },
@@ -221,7 +230,9 @@
         ["sr/scene_dx11.hpp", "const bool requested = takeover && needs_motion && dispatch && retire && enabled.load(std::memory_order_relaxed);"],
         ["temporal_window.hpp", "const auto receipt = sr::scene_dx11::Poll(context, output.generation);"],
         ["temporal_window.hpp", "if (!receipt->valid || receipt->display_rejected) continue;"],
-        ["temporal_window.hpp", "pair = sr::scene_dx11::CompletePair(candidate,"],
+        ["temporal_window.hpp", "complete(saved ? saved->Dx11Fields() : PresentGuideSet::NrFields{});"],
+        ["temporal_window.hpp", "complete(saved && saved->dx11_full_sr_output ? saved->Dx11NormalizedFields() : PresentGuideSet::NrFields{});"],
+        ["temporal_window.hpp", "discover_depth = need_depth && !competing;"],
         ["d3d11_bridge.hpp", "sr::scene_dx11::ObserveUpstream(native, sr::Source::NATIVE,"],
         ["sr/runtime_dx11.hpp", "scene_dx11::ObserveUpstream(context, frame.source, frame.output.resource);"],
         ["d3d11_bridge.hpp", "sr::scene_dx11::ObserveUpstream(context, sr::Source::NATIVE, destination);"],
