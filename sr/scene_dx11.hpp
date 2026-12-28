@@ -606,9 +606,12 @@ inline std::optional<ue4::Fields> Read(ID3D11DeviceContext* context, uint64_t se
     lock.unlock();
     // The current dispatch already checked b1 before reconstructing velocities.
     // Pending telemetry cannot certify a camera or veto the phase-free field.
-    bool pending = false;
-    const bool verified = stream->decoder.VerifyMotion(context, stream->fields, &pending);
-    if (!verified && !pending) {
+    bool pending = false, game_only = false;
+    const bool verified = stream->decoder.VerifyMotion(context, stream->fields, &pending, &game_only);
+    if (game_only) {
+      stream->fields.discovered_motion = true;
+      stream->continuous = true;
+    } else if (!verified && !pending) {
       stream->fields.motion.Reset();
       stream->fields.coverage.Reset();
     }
@@ -716,7 +719,7 @@ inline bool ScaleFields(ID3D11DeviceContext* context, const feed::Pass& pass, in
   if (source->paired) {
     feed::AuditedMotion sample;
     if (stream.audit->ObserveScene(context, pass.frame, *source, &sample)
-        && sample.motion && sample.coverage && !sample.coverage_insufficient) {
+        && sample.motion && sample.coverage) {
       fields.motion = std::move(sample.motion);
       fields.coverage = std::move(sample.coverage);
       fields.discovered_motion = true;
@@ -751,6 +754,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   FgOwnerFn fg_owner = nullptr;
   bool engine_layout = false, preparing = false;
   bool needs_motion = false;
+  bool reset_picture = false;
   uint64_t generation = 0, scene_generation = 0;
   const auto current_output = [&] {
     // The owner inspects live SDK state. Do not hold the observer lock
@@ -901,8 +905,11 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
       stream->camera.Reset();
       camera = {};
     }
-    stream->continuous = camera.image_history && orientation && stream->phase_flipped == orientation
-        && stream->fields.frame.sequence + 1 == pass.frame.sequence;
+    // History continuity controls the temporal writer. The audited GPU
+    // vectors describe this frame even without a CPU camera observation.
+    reset_picture = !camera.image_history || stream->phase_flipped != orientation
+                    || stream->fields.frame.sequence + 1 != pass.frame.sequence;
+    stream->continuous = candidate.motion && candidate.coverage;
     stream->phase_flipped = orientation;
     // The same dispatch supplies the validity mask for both native
     // velocities and empty locations completed by the scene camera.
@@ -918,10 +925,10 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
       fields.shader_generation = pass.shader.generation;
       fields.width = candidate.width;
       fields.height = candidate.height;
-      if (pass.graph.depth < pass.input_count) fields.depth_id = pass.inputs[pass.graph.depth].id;
       if (candidate.depth_orientation_known) {
         fields.depth = std::move(candidate.depth);
         if (attachment.plane) fields.depth_id = selected;
+        else if (pass.graph.depth < pass.input_count) fields.depth_id = pass.inputs[pass.graph.depth].id;
       }
       if (camera.phase_known && orientation) {
         fields.jitter_known = true;
@@ -937,7 +944,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
         }
       }
       stream->motion_pending = needs_motion && proven && candidate.receipt_queued;
-      if (needs_motion && stream->continuous && candidate.motion && candidate.coverage) {
+      if (needs_motion && stream->continuous) {
         fields.motion = std::move(candidate.motion);
         fields.coverage = std::move(candidate.coverage);
         // Keep the conservative mixed label until the pixel counts arrive.
@@ -1029,19 +1036,10 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   // scale when the game uploads b1 through a write-only mapping. A known
   // contradiction invalidates the pair. Missing CPU evidence requires
   // GPU verification before any result can reach the game's history.
-  const auto same_phase = [](float x, float y, const ue4::Fields& reference) {
-    return std::abs(x - reference.jitter_x) < 1.e-5f && std::abs(y - reference.jitter_y) < 1.e-5f;
-  };
   const bool exposure_pair = previous.pre_exposure_known && fields.pre_exposure_known;
-  const bool motion_history = (use_audit ? stream->continuous :
-      previous.frame.sequence + 1 == pass.frame.sequence
-      && previous.frame.epoch == pass.frame.epoch && previous.width == fields.width && previous.height == fields.height
-      && previous.layout == fields.layout && previous.shader_generation == fields.shader_generation
-      && previous.packed_globals == fields.packed_globals
-      && previous.output_id && previous.output_id == fields.history_id && pass.qpc > stream->qpc
-      && (!fields.previous_jitter_known || same_phase(fields.previous_jitter_x, fields.previous_jitter_y, previous)));
+  const bool motion_history = use_audit ? stream->continuous : fields.Follows(previous);
   // Only a temporal color writer needs to reconcile exposure histories.
-  const bool continuous = motion_history
+  const bool continuous = motion_history && (use_audit || pass.qpc > stream->qpc)
       && (!exposure_pair || std::abs(fields.history_pre_exposure_scale * previous.pre_exposure - fields.pre_exposure)
               <= 1.e-5f * fields.pre_exposure);
 
@@ -1057,7 +1055,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   // b0/b1 and the conditional GPU writer are specific to the UE path.
   // The audited producer already resolved the raster offset and motion.
   const bool direct = use_audit || (fields.camera_known && fields.previous_jitter_known && exposure_pair);
-  const bool reset = stream->reset || (fields.scene_linear != previous.scene_linear)
+  const bool reset = stream->reset || reset_picture || (fields.scene_linear != previous.scene_linear)
       || (pass.graph.camera_event && (fields.width != previous.width || fields.height != previous.height));
   ID3D11Buffer* arguments = nullptr;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -1148,9 +1146,9 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   }
   stream->qpc = pass.qpc;
   if (!use_audit) {
-    stream->motion_pending = needs_motion && motion_history && !fields.camera_known;
+    stream->motion_pending = needs_motion && (fields.discovered_motion || (motion_history && !fields.camera_known));
   }
-  if (!needs_motion || !motion_history) {
+  if (!needs_motion || (!motion_history && !fields.discovered_motion)) {
     fields.motion.Reset();
     fields.coverage.Reset();
   }

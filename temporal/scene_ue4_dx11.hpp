@@ -75,6 +75,15 @@ struct Fields {
   // camera reconstruction and may have no independently verified phase.
   bool discovered_motion = false, jitter_known = true;
   bool color_size_rejected = false;
+
+  bool Follows(const Fields& prior) const noexcept {
+    return prior.frame.sequence + 1 == frame.sequence && prior.frame.epoch == frame.epoch
+           && prior.width == width && prior.height == height && prior.layout == layout
+           && prior.shader_generation == shader_generation && prior.packed_globals == packed_globals
+           && prior.output_id && prior.output_id == history_id
+           && (!previous_jitter_known || (std::abs(previous_jitter_x - prior.jitter_x) < 1.e-5f
+                                          && std::abs(previous_jitter_y - prior.jitter_y) < 1.e-5f));
+  }
 };
 
 inline bool Matches(const Pass& pass) noexcept {
@@ -115,7 +124,8 @@ inline bool Matches(const Pass& pass) noexcept {
   return true;
 }
 
-inline bool ReadView(const Pass& pass, const Resources& resources, Fields* fields) noexcept {
+inline bool ReadView(const Pass& pass, const Resources& resources, Fields* fields,
+                     Fields* inputs = nullptr) noexcept {
   if (!fields) return false;
   *fields = {};
   const bool engine = !KnownShader(pass.shader.crc32);
@@ -193,6 +203,9 @@ inline bool ReadView(const Pass& pass, const Resources& resources, Fields* field
                 .layout = engine ? pass.graph.layout : 0, .shader_generation = pass.shader.generation,
                 .packed_globals = packed, .jitter_x = jitter_x, .jitter_y = jitter_y,
                 .history_pre_exposure_scale = globals[0][0]};
+  // The active rectangle and typed velocity binding are independent of
+  // the camera transform. Keep them when b1 cannot drive reprojection.
+  if (inputs) *inputs = result;
   if (!resources.view_valid) {
     // A b0 phase alone does not give the CPU a camera or exposure.
     *fields = std::move(result);
@@ -372,8 +385,7 @@ struct PhaseCounts {
       ++pending;
     } else if (!read.words) {
       ++failed;
-    } else if (std::isfinite(std::bit_cast<float>((*read.words)[0]))
-               && std::isfinite(std::bit_cast<float>((*read.words)[1]))) {
+    } else if (std::isfinite(std::bit_cast<float>((*read.words)[1]))) {
       ++mismatch;
     } else {
       // The decoder leaves the cleared NaNs in place when b1 fails validation.
@@ -395,11 +407,14 @@ class Decoder {
 
   // A pending check applies only to these GPU-validated, unjittered UVs.
   // It cannot attest CPU camera data or authorize the independent TAA writer.
-  bool VerifyMotion(ID3D11DeviceContext* context, const Fields& fields, bool* pending = nullptr) noexcept {
+  bool VerifyMotion(ID3D11DeviceContext* context, const Fields& fields, bool* pending = nullptr,
+                    bool* game_only = nullptr) noexcept {
+    if (game_only) *game_only = false;
     if (pending) *pending = false;
     if (!fields.motion || fields.motion != targets_[0].texture || fields.coverage != targets_[2].texture
         || fields.width != width_ || fields.height != height_) return false;
     const auto words = phase_.PollWords(context, fields.frame.sequence, fields.frame.epoch, pending);
+    if (game_only) *game_only = words && (*words)[0] == (INVALID_PHASE | 1u);
     return words && std::abs(std::bit_cast<float>((*words)[0]) - expected_x_) < 1.e-5f
            && std::abs(std::bit_cast<float>((*words)[1]) - expected_y_) < 1.e-5f;
   }
@@ -411,11 +426,18 @@ class Decoder {
     phase_.Expire();
     if (!fields) return false;
     *fields = {};
-    Fields result;
+    Fields result, inputs;
     internal::Bindings original;
-    if (!ReadView(pass, resources, &result)
-        || original.Capture(context, pass, resources) != WriteFailure::NONE) return false;
+    const bool valid_view = ReadView(pass, resources, &result, previous ? &inputs : nullptr);
+    if (!valid_view) {
+      if (!inputs.frame.sequence) return false;
+      result = std::move(inputs);
+      copy_color = false;
+    }
+    if (original.Capture(context, pass, resources) != WriteFailure::NONE) return false;
     const bool gpu_view = !result.camera_known;
+    const bool game_only = previous && (!valid_view || !result.Follows(*previous));
+    if (game_only && !gpu_view) copy_color = false;
     result.color_size_rejected = copy_color && accept_size && !accept_size(result);
     copy_color = copy_color && !result.color_size_rejected && (!gpu_view || gpu_color);
     result.scene_linear = copy_color && gpu_view;
@@ -430,7 +452,7 @@ class Decoder {
     const auto compile = [&](const char* option, ComPtr<ID3D11ComputeShader>& shader, bool receipt = false) {
       if (shader) return true;
       const D3D_SHADER_MACRO macros[]{{option, "1"}, {"PACKED_GLOBALS", result.packed_globals ? "1" : "0"},
-                                     {(gpu_view ? "GPU_VIEW_ONLY" : nullptr), "1"},
+                                     {(gpu_view || receipt ? "GPU_VIEW_ONLY" : nullptr), "1"},
                                      {(receipt ? "MOTION_RECEIPT" : nullptr), "1"},
                                      {(result.layout ? "INFERRED_LAYOUT" : nullptr), "1"}, {nullptr, nullptr}};
       std::array<char, sizeof(internal::GPU_VIEW) + sizeof(internal::PROGRAM) - 2> source;
@@ -444,10 +466,11 @@ class Decoder {
     };
     const auto* option = copy_color ? "COPY_COLOR" : "GUIDES";
     auto& checked = checked_[result.packed_globals ? 2 : result.layout != 0][copy_color];
-    const bool verify = gpu_view && previous && previous->jitter_known && previous->packed_globals == result.packed_globals
-        && previous->frame.epoch == result.frame.epoch && previous->frame.sequence + 1 == result.frame.sequence
-        && previous->output_id == result.history_id && previous->width == result.width && previous->height == result.height
+    const bool verify = (game_only || (gpu_view && previous && previous->jitter_known))
         && phase_.Prepare(device.Get(), context, pass.frame, true) && compile(option, checked, true);
+    // A missing or contradictory history invalidates reprojection only.
+    // The existing checked kernel can still return explicit object motion.
+    result.discovered_motion = game_only && verify;
     auto& regular = gpu_view ? gpu_[result.packed_globals][copy_color] : (copy_color ? with_color_ : guides_);
     auto& compute = verify ? checked : regular;
     auto& complete = (gpu_view ? gpu_complete_ : complete_);
@@ -475,10 +498,10 @@ class Decoder {
     }
     ComPtr<ID3D11UnorderedAccessView> prior;
     if (verify) {
-      expected_x_ = previous->jitter_x;
-      expected_y_ = previous->jitter_y;
-      constexpr uint32_t INVALID = 0x7fc00000u;
-      phase_.Initialize(context, {INVALID, INVALID, std::bit_cast<uint32_t>(expected_x_), std::bit_cast<uint32_t>(expected_y_)});
+      expected_x_ = game_only ? std::bit_cast<float>(INVALID_PHASE) : previous->jitter_x;
+      expected_y_ = game_only ? std::bit_cast<float>(INVALID_PHASE) : previous->jitter_y;
+      phase_.Initialize(context, {INVALID_PHASE, INVALID_PHASE, std::bit_cast<uint32_t>(expected_x_),
+                                  std::bit_cast<uint32_t>(expected_y_)});
       auto* receipt = phase_.View();
       context->CSGetUnorderedAccessViews(4, 1, &prior);
       context->CSSetUnorderedAccessViews(4, 1, &receipt, nullptr);
@@ -602,6 +625,7 @@ class Decoder {
   } pending_;
   WriteFailure last_failure_ = WriteFailure::NONE;
   ComPtr<ID3D11Device> device_;
+  static constexpr uint32_t INVALID_PHASE = 0x7fc00000u;
   dx11::internal::MotionReadback phase_;
   float expected_x_ = 0, expected_y_ = 0;
   std::array<std::array<ComPtr<ID3D11ComputeShader>, 2>, 3> checked_;

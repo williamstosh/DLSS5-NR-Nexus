@@ -168,11 +168,11 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
   // mirrored rows from an inverted sign. The left strip has no written data.
   std::vector<uint64_t> motion(WIDTH * HEIGHT);
   std::vector<uint32_t> color(WIDTH * HEIGHT);
-  const auto frame = [&](UINT t, int shift = 0) {
+  const auto frame = [&](UINT t, int shift = 0, bool uniform = false) {
     for (UINT y = 0; y < HEIGHT; ++y) {
       for (UINT x = 0; x < WIDTH; ++x) {
-        const int dx = (y < HEIGHT / 2 ? 4 : -6);
-        const int dy = (y < HEIGHT / 2 ? 2 : 4);
+        const int dx = (uniform || y < HEIGHT / 2 ? 4 : -6);
+        const int dy = (uniform || y < HEIGHT / 2 ? 2 : 4);
         const UINT a = (x + t * dx + shift) >> 1;
         const UINT b = (y + t * dy + shift) >> 1;
         UINT noise = a * 0x219C8975u ^ b * 0xF32119DBu;
@@ -241,6 +241,22 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
     }
   };
   if (!encoded) {
+    // The same vector on both halves proves the scale and signs before
+    // either row order can win. Continue learning the flip independently.
+    MotionAudit uniform;
+    AuditedMotion early;
+    for (UINT i = 0; i <= policy::kMinAuditPairs + 1; ++i) {
+      pass.frame.sequence = i + 1;
+      frame(i, 0, true);
+      if (!i) context->UpdateSubresource(resources.inputs[3].Get(), 0, nullptr, motion.data(), WIDTH * 8, 0);
+      uniform.Observe(context, pass, resources, &early);
+      Sample<uint32_t>(context, resources.inputs[1].Get(), 0, 0);
+    }
+    Check(uniform.State() == policy::AuditState::eProven && !uniform.FlipKnown() && early.motion
+          && early.coverage && !early.phase_orientation_known && Sample<uint8_t>(context, early.coverage.Get(), 128, 32) == 2,
+          "a proven velocity scale and direction do not need a separate depth flip verdict");
+    frame(0);
+    context->UpdateSubresource(resources.inputs[3].Get(), 0, nullptr, motion.data(), WIDTH * 8, 0);
     // Same translating fields as below, encoded like Unity Built-in.
     // Compare the camera's color, then overwrite the original inputs as
     // a post effect could before Present. No temporal pass or CB is used.
@@ -417,9 +433,9 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
               "independent depth follows current Z convention");
       }
     } else {
-      Check(delivered && out.motion_valid && !out.motion && !out.coverage && out.depth
-                && !out.convention_known && !out.receipt_queued && audit.FlipKnown(),
-            "a learned encoding alone cannot deliver motion");
+      Check(delivered && out.motion_valid && out.motion && out.coverage && out.depth
+                && !out.convention_known && out.receipt_queued && audit.FlipKnown(),
+            "a proven reading delivers its GPU mask without a raster receipt");
     }
   }
   Check(audit.Pairs() == policy::kMinAuditPairs && audit.BestRatio() < 0.1, "upstream proof threshold");
@@ -448,8 +464,8 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
               && out.height == HEIGHT && out.frame.sequence == pass.frame.sequence, "motion independent of Z");
     Sample<uint32_t>(context, resources.inputs[1].Get(), 0, 0);
     if (i <= policy::kMinAuditPairs) {
-      Check(!out.convention_known && !out.motion && !out.coverage && !out.receipt_queued
-                && !audit.Poll(context, pass.frame.sequence, pass.frame.epoch), "no provisional motion before proof");
+      Check(!out.convention_known && out.motion && out.coverage && out.receipt_queued
+                && audit.Poll(context, pass.frame.sequence, pass.frame.epoch), "phase learning does not suspend current velocity");
     }
   }
   Check(out.convention_known && out.raw_includes_jitter == encoded && out.motion && out.coverage
@@ -587,7 +603,7 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
   motion[WIDTH * 23 + 19] = motion[WIDTH * 23 + 128];
   context->UpdateSubresource(resources.inputs[3].Get(), 0, nullptr, motion.data(), WIDTH * 8, 0);
   Check(audit.Observe(context, pass, resources, &out, false, true, images, true)
-            && out.depth && out.convention_known == !encoded && out.receipt_queued == !encoded,
+            && out.depth && out.convention_known && out.raw_includes_jitter == encoded && out.receipt_queued == !encoded,
         "only a proven unjittered field survives missing raster phases");
   if (!encoded) {
     const auto uv = Sample<std::array<uint16_t, 2>>(context, out.motion.Get(), 128, 32);
@@ -596,12 +612,17 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
               && std::abs(DirectX::PackedVector::XMConvertHalfToFloat(uv[0]) * WIDTH - 4.f) < .04f,
           "an unjittered velocity retains its scale and sign without a camera");
     active_frame();
-    Check(audit.Observe(context, pass, resources, &out, false, true, nullptr, true),
-          "unavailable frame history invalidates the phase-free field");
+    ++pass.inputs[2].id;
+    Check(audit.Observe(context, pass, resources, &out, false, true, nullptr, true)
+              && out.sample_observed && !out.depth && out.motion && out.coverage && out.receipt_queued
+              && out.convention_known && !out.raw_includes_jitter,
+          "an unrelated Z binding and no camera history cannot suppress proven velocity");
+    --pass.inputs[2].id;
+  } else {
+    Check(out.depth && out.depth_orientation_known && out.convention_known && out.raw_includes_jitter
+              && !out.motion && !out.coverage && !audit.Poll(context, pass.frame.sequence - 1, pass.frame.epoch),
+          "an actually jittered reading needs a current delta, not an old receipt");
   }
-  Check(out.depth && out.depth_orientation_known && !out.convention_known && !out.receipt_queued
-            && !out.motion && !out.coverage && !audit.Poll(context, pass.frame.sequence - 1, pass.frame.epoch),
-        "lost phase or demand expires the receipt but retains proven depth");
   if (encoded) {
     // Keep the allocation, layout and shader unchanged. The accepted
     // reading now predicts the inverse of the new image at every watch.

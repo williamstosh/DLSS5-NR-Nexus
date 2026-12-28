@@ -55,8 +55,12 @@ void main(uint3 tid : SV_DispatchThreadID) {
 #endif
     if (cameraValid != 0) {
       float2 measured = temporalJitter.zw * float2(0.5, -0.5) * extent;
-      if (all(tid.xy == 0)) previousPhase.Store2(0, asuint(measured));
       if (!all(abs(measured - asfloat(previousPhase.Load2(8))) < 1.e-5)) cameraValid = 0;
+      if (all(tid.xy == 0)) {
+        // An unmatched view leaves the first NaN for the game-pixel flag.
+        if (cameraValid != 0) previousPhase.Store(0, asuint(measured.x));
+        previousPhase.Store(4, asuint(measured.y));
+      }
     }
 #endif
   }
@@ -73,26 +77,29 @@ void main(uint3 tid : SV_DispatchThreadID) {
   bool validDepth = z >= 0 && z <= 1;
   float2 delta = 0;
   uint source = 0;
-  if (validDepth) {
-    if (packed.x > 0) {
-      // The game stores current minus previous NDC, +Y up. The cleared
-      // sentinel is distinct from an explicitly encoded zero displacement.
-      float2 ndcVelocity = (packed - 32767.0 / 65535.0) / 0.2495;
-      delta = ndcVelocity * float2(-0.5, 0.5);
-      source = 2;
-    } else if (useCamera) {
-      // Reproject the actual pixel rather than a dilated TAA neighbour.
-      float2 ndc = ((tid.xy + 0.5) / extent) * float2(2, -2) + float2(-1, 1);
-      float4 previous = mul(float4(ndc, z, 1), clipToPrevious);
-      if (previous.w > 0) {
-        delta = (previous.xy / previous.w - ndc) * float2(0.5, -0.5);
-        source = 1;
-      }
+  if (packed.x > 0) {
+    // The velocity is already in NDC. Only camera reprojection reads Z.
+    // The cleared sentinel is distinct from encoded zero displacement.
+    float2 ndcVelocity = (packed - 32767.0 / 65535.0) / 0.2495;
+    delta = ndcVelocity * float2(-0.5, 0.5);
+    source = 2;
+  } else if (validDepth && useCamera) {
+    // Reproject the actual pixel rather than a dilated TAA neighbour.
+    float2 ndc = ((tid.xy + 0.5) / extent) * float2(2, -2) + float2(-1, 1);
+    float4 previous = mul(float4(ndc, z, 1), clipToPrevious);
+    if (previous.w > 0) {
+      delta = (previous.xy / previous.w - ndc) * float2(0.5, -0.5);
+      source = 1;
     }
   }
   if (!all(abs(delta) <= 65504)) {
     source = 0;
   }
+#if defined(MOTION_RECEIPT)
+  // Camera validity is uniform for the dispatch. On its failure no
+  // group stores measured X, so the NaN payload can record game pixels.
+  if (!useCamera && source == 2) previousPhase.InterlockedOr(0, 1u);
+#endif
   motion[tid.xy] = source ? delta : 0;
   coverage[tid.xy] = source;
   depth[tid.xy] = validDepth ? z : 0;

@@ -1310,7 +1310,8 @@ void CheckCurrentMotion(ID3D11DeviceContext* context) {
     return scene::Read(context, pass.frame.sequence, pass.frame.epoch, nullptr, &continuous);
   };
   const auto first = read();
-  Check(first && first->depth && !first->motion && !continuous, "history has not yet been observed");
+  Check(first && first->depth && !continuous && (!first->motion || (first->discovered_motion && first->coverage)),
+        "a first frame can only contain the game's masked motion, not camera history");
   const auto globals = buffers.globals;
   Check(source.Advance(), "repeat phase with a real history exchange");
   for (const auto reg : {30, 126}) {
@@ -1513,11 +1514,15 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
   std::vector<std::array<float, 2>> motion(WIDTH * HEIGHT);
   const auto before = scene::Snapshot();
   bool takeover = false;
-  bool saw_motion = false, saw_depth = false;
+  bool saw_motion = false, saw_depth = false, without_camera = false;
   ComPtr<ID3D11Texture2D> attachment;
   const auto draw = [&](UINT n, bool hole, bool needs_motion, bool immediate = false, bool empty = false) {
     if (n) Check(fixture.Advance(), "generic history exchange");
     WriteProjection(resources, n);
+    // A generic producer need not expose a CPU mirror of either CB.
+    const bool no_camera = n <= ::scene_feed::live_policy::kMinAuditPairs + 2;
+    resources.globals_valid_bytes = no_camera ? 0 : 16;
+    resources.view_valid_bytes = no_camera ? 0 : 64;
     fixture.Bind();
     MovingBands(n, color, motion);
     if (hole) motion[WIDTH + 1][0] = std::numeric_limits<float>::quiet_NaN();
@@ -1562,7 +1567,8 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
     const auto frame = pass.frame.sequence;
     Check(!scene::Read(context, frame + 1, pass.frame.epoch), "wrong sequence cannot claim motion");
     bool delivered = false;
-    auto fields = scene::Read(context, frame, pass.frame.epoch, &delivered);
+    bool usable = false;
+    auto fields = scene::Read(context, frame, pass.frame.epoch, &delivered, &usable);
     Check(delivered == expected, "Present receives the generic handoff for this frame only");
     if (takeover) {
       Check(private_request && fields && fields->color && fields->motion && fields->depth,
@@ -1581,13 +1587,18 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
     if (fields && fields->depth) saw_depth = true;
     if (fields && fields->motion) {
       const auto stats = scene::Snapshot();
-      Check(!empty && needs_motion && fields->discovered_motion && fields->coverage && fields->previous_jitter_known
-                && fields->jitter_known && stats.convention_known && stats.raw_includes_jitter
+      Check(!empty && needs_motion && usable && fields->discovered_motion && fields->coverage
                 && stats.native_pixels == WIDTH * HEIGHT - UINT(hole) && stats.unknown_pixels == UINT(hole),
-            "masked game motion retains its proven raster convention and valid pixels");
+            "the ordinary reader retains the known velocity and actual mask");
+      if (no_camera) {
+        Check(!stats.convention_known && !fields->jitter_known && !fields->camera_known && !fields->color
+                  && !delivered, "current M alone cannot replace the temporal color pass");
+        without_camera = true;
+      }
       Check(scene::Read(context, frame, pass.frame.epoch) && scene::Snapshot().motion_checks == stats.motion_checks,
             "a second reader shares the same ticket");
-      saw_motion = true;
+      saw_motion |= stats.convention_known && stats.raw_includes_jitter
+                    && fields->jitter_known && fields->previous_jitter_known;
     }
     return fields;
   };
@@ -1599,8 +1610,8 @@ void CheckAuditedMotion(ID3D11DeviceContext* context, bool with_depth) {
                  learned.camera_frames, learned.jitter_period, learned.audit_pairs, learned.convention_votes,
                  static_cast<unsigned long long>(learned.motion_checks), static_cast<unsigned long long>(learned.motion_receipts));
   }
-  Check(saw_motion && saw_depth == with_depth && learned.motion_deliveries == before.motion_deliveries + 1,
-        "real motion can be learned and read without a depth SRV");
+  Check(without_camera && saw_motion && saw_depth == with_depth && learned.motion_deliveries > before.motion_deliveries,
+        "masked motion reaches Present before the phase convention, with or without a depth SRV");
   if (!with_depth) {
     // The next pass still has no depth SRV. The shared pre-clear image
     // arrives after learning the motion and must not reset its history.
@@ -1910,6 +1921,41 @@ int main() try {
         && recovered_phase.invalid_view == first_phase.invalid_view + 1,
         "one phase outcome per frame even when two readers share a rejected field");
 #endif
+  // A valid packed zero is not a cleared texel. Preserve both the game
+  // sample and a gap when no camera reprojection is possible.
+  const D3D11_BOX pair{0, 0, 0, 2, 1, 1};
+  const std::array<uint64_t, 2> pixels{0x7fff7fffull, 0};
+  const std::array<uint64_t, 2> empty{};
+  immediate->UpdateSubresource(resources.inputs[3].Get(), 0, &pair, pixels.data(), 16, 0);
+  D3D11_TEXTURE2D_DESC cpu{.Width = 2, .Height = 1, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_R8_UINT,
+                          .SampleDesc = {1}, .Usage = D3D11_USAGE_STAGING, .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
+  ComPtr<ID3D11Texture2D> mask;
+  Check(SUCCEEDED(device->CreateTexture2D(&cpu, nullptr, &mask)), "object coverage readback");
+  for (unsigned mode = 0; mode < 3; ++mode) {
+    if (mode == 2) fixture.UseCpuView();
+    advance(false);
+    const auto prior_history = pass.inputs[5].id;
+    const auto current_view = resources.view;
+    if (mode == 0) pass.inputs[5].id = UINT64_MAX;
+    else std::memset(resources.view.data() + 123 * 16, 0, 16);
+    fixture.Bind();
+    observe(false);
+    auto objects = read();
+    Check(objects && continuous && objects->motion && objects->coverage && objects->discovered_motion
+              && objects->depth && !objects->color && !delivered,
+          "an absent history or invalid CPU/GPU b1 retains the independent object plane");
+    immediate->CopySubresourceRegion(mask.Get(), 0, 0, 0, 0, objects->coverage.Get(), 0, &pair);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    Check(SUCCEEDED(immediate->Map(mask.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "read object coverage");
+    const auto* coverage = static_cast<const uint8_t*>(mapped.pData);
+    Check(coverage[0] == 2 && !coverage[1], "encoded zero is known, cleared velocity without a camera is unknown");
+    immediate->Unmap(mask.Get(), 0);
+    pass.inputs[5].id = prior_history;
+    resources.view = current_view;
+  }
+  std::puts("PASS UE4 explicit zero motion and sparse R8 survive an absent history and invalid CPU/GPU camera");
+  immediate->UpdateSubresource(resources.inputs[3].Get(), 0, &pair, empty.data(), 16, 0);
+  fixture.UseGpuView();
   advance(false);
   const uint64_t actual_history = pass.inputs[5].id;
   pass.inputs[5].id = UINT64_MAX;

@@ -373,8 +373,8 @@ class MotionAudit {
                    nullptr, nullptr, &live, &color);
   }
 
-  // The return value still describes the decode, not current coverage or the
-  // jitter convention. Only Poll can attest a complete normalized field.
+  // The reading, per-pixel coverage and raster convention are separate.
+  // The GPU mask accompanies the field. Poll only reports its pixel counts.
   // The callback returns raw depth-space raster phases, before any Y flip.
   template <class Camera = std::nullptr_t>
   bool Observe(ID3D11DeviceContext* context, const Pass& pass, const Resources& resources,
@@ -447,10 +447,9 @@ class MotionAudit {
     if (want_motion != want_motion_) {
       want_motion_ = want_motion;
       for (auto& item : candidates_.Entries()) {
-        if (!item.audit.FlipKnown()) item = {};
+        if (item.audit.State() != AuditState::eProven) item = {};
         item.phase_signs = item.quiet_pairs = item.pause = 0;
         item.compared = item.paused = false;
-        item.convention.Reset();
       }
       work.history = 0;
       previous_phase_ = false;
@@ -535,15 +534,18 @@ class MotionAudit {
         work.history = 0;
       }
     }
-    const bool proven = trial.audit.FlipKnown();
+    // live.cpp PrepareLocked: the selected velocity reading can stand
+    // while the image test still resolves the row order of other planes.
+    const bool proven = trial.audit.State() == AuditState::eProven;
+    const bool flip_known = trial.audit.FlipKnown();
     trial.paused = trial.pause != 0;
     const auto probe = candidates_.Probe(sequence_);
     const auto phase = sequence_ % policy::kWatchEveryFrames;
     const auto points = (graph.width / 2 / policy::kAuditStride) * (graph.height / 2 / policy::kAuditStride);
     // live.cpp's watch compares adjacent frames, never two isolated probes.
     check_motion = check_motion && (want_motion || proven) && points >= policy::kMinAuditSamples
-                   && (!proven || probe.seed || probe.watch);
-    const bool compare = check_motion && work.history && work.history + 1 == sequence_ && (!proven || probe.watch);
+                   && (!flip_known || probe.seed || probe.watch);
+    const bool compare = check_motion && work.history && work.history + 1 == sequence_ && (!flip_known || probe.watch);
     bool use_depth = depth_bound && (proven || independent_depth);
     if (!use_depth) {
       orientation_.Reset();
@@ -555,9 +557,8 @@ class MotionAudit {
     if (predicate && !displayed) return invalidate();  // Only a pending game draw can still be suppressed.
     ComPtr<ID3D11DeviceContext1> immediate;
     if (FAILED(context->QueryInterface(IID_PPV_ARGS(&immediate)))) return invalidate();
-    // The graph explicitly leaves Z unassigned for a velocity-only pass.
-    // A mismatched bound depth is still a different observation.
-    output->sample_observed = depth_bound || (want_motion && graph.depth == UINT32_MAX);
+    // A missing or rebound depth view cannot invalidate the velocity SRV.
+    output->sample_observed = depth_bound || (want_motion && (proven || graph.depth == UINT32_MAX));
     if (output->sample_observed || proven) {
       output->frame = pass.frame;
       output->width = graph.width;
@@ -568,8 +569,8 @@ class MotionAudit {
     const auto best = proven && route.turned ? trial.mirror[trial.audit.Best()] : trial.audit.Best();
     const auto reading = proven ? profile.Decode(trial.readings[best], motion_width, motion_height) : policy::Decode{};
     const auto edges = orientation_.Verdict();
-    const auto flip = policy::DecideFlip(policy::Flip::eAuto, proven, reading.flipped != 0, edges);
-    const bool disagreement = proven && edges != policy::Orient::eUnknown
+    const auto flip = policy::DecideFlip(policy::Flip::eAuto, flip_known, reading.flipped != 0, edges);
+    const bool disagreement = flip_known && edges != policy::Orient::eUnknown
                               && (edges == policy::Orient::eFlipped) != flip.flipped;
     const bool oriented = !disagreement && (flip.source == policy::FlipSource::eEdges
                                              || flip.source == policy::FlipSource::eVelocity);
@@ -586,26 +587,18 @@ class MotionAudit {
       }
     }
     const bool have_phase = want_motion && proven && output->phase_orientation_known
-                            && camera.continuous && camera.phase_known
+                            && camera.phase_known
                             && std::abs(camera.jitter_x) <= 1.f && std::abs(camera.jitter_y) <= 1.f
                             && std::abs(camera.previous_jitter_x) <= 1.f && std::abs(camera.previous_jitter_y) <= 1.f;
     const bool phase_pair = have_phase && previous_phase_ && previous_flip_ == flip.flipped
                             && std::abs(previous_x_ - camera.previous_jitter_x) < 1.e-5f
                             && std::abs(previous_y_ - camera.previous_jitter_y) < 1.e-5f;
-    // Once proven phase-free, the encoding is still usable without a CB
-    // mirror. A mismatching pair, view change or contrary watch invalidates it.
-    const bool keep_unjittered = want_motion && proven && output->phase_orientation_known
-                                 && previous_flip_ == flip.flipped && camera.image_history
-                                 && (!camera.phase_known || (have_phase && !previous_phase_))
-                                 && trial.convention.IncludesJitter() == false;
-    if (!phase_pair && !keep_unjittered) {
-      // A missing phase cannot turn a known jittered vector into a
-      // phase-free one when an object-only proof is still in use.
-      if (!trial.audit.ByMovers() || !trial.convention.IncludesJitter().value_or(false)) trial.convention.Reset();
-    } else if (observed_signs) {
-      trial.convention.Add(phase_costs, observed_signs);
-    }
-    if (!phase_pair) trial.phase_signs = 0;
+    // A completed comparison describes the reading it was submitted for.
+    // Losing a CB mirror does not change that encoding. Keep a measured
+    // jittered reading jittered until the audit actually changes.
+    if (!proven) trial.convention.Reset();
+    else if (observed_signs) trial.convention.Add(phase_costs, observed_signs);
+    const bool phase_available = have_phase && (!previous_phase_ || phase_pair);
     previous_phase_ = have_phase;
     previous_flip_ = flip.flipped;
     previous_x_ = camera.jitter_x;
@@ -637,17 +630,17 @@ class MotionAudit {
     if (camera_ready && flip.flipped) policy::TurnCameraRows(camera_rows.data());
     const bool movers = compare && camera_ready && measured < trial.count;
     const bool fill = camera_ready && output->coverage_insufficient && (use_depth || use_attachment) && oriented;
-    // An object-only proof measures the actual game reading beside
-    // the camera without claiming the game declared its raster phase.
-    const bool usable = output->convention_known || (displayed && proven) || trial.audit.ByMovers();
-    bool publish = want_motion && usable && (!output->raw_includes_jitter || phase_pair)
+    // As for a displayed image, publish the audited velocity with its
+    // mask while phase measurements are still learning. Only a reading
+    // known to contain jitter needs the current raster difference.
+    bool publish = want_motion && proven && (!output->raw_includes_jitter || phase_available)
                    && receipts_.Prepare(device.Get(), context, pass.frame, true);
     // Do not start an edge-only readback while seeding a motion pair.
     const bool paired_depth = live && live->depth.key && live->other_depth && live->other_depth.key
                               && live->depth.key != live->other_depth.key;
     const bool orient = !trial.pending && use_depth && points >= policy::kMinOrientEdges
                         && (paired_depth || ((!check_motion || compare)
-                            && ((!proven && edges == policy::Orient::eUnknown) || phase == 1)));
+                            && ((!flip_known && edges == policy::Orient::eUnknown) || phase == 1)));
     const bool seed = probe.rotating && probe.seed && want_motion && points >= policy::kMinAuditSamples;
     const bool measure = check_motion || phase_probe || seed || orient;
     if (!measure && !publish && !use_depth) return proven;
@@ -698,7 +691,7 @@ class MotionAudit {
       cb.truth[2] = (compare_phase ? 1u : 0u) | (output->raw_includes_jitter ? 2u : 0u);
     }
     if (use_depth && !target(graph.width, graph.height, DXGI_FORMAT_R32_FLOAT, false, &depth_)) {
-      if (!publish || !use_attachment) return invalidate();
+      if (!publish) return invalidate();
       use_depth = false;
     }
     if (use_depth) cb.modes[0] = fill && publish ? 3u : 1u;
