@@ -687,7 +687,7 @@ inline const MonitorSnapshot& RefreshMonitorSnapshot(bool need_monitor,
       const auto observation = vk::ReadPresentOutputReceipt(reinterpret_cast<VkDevice>(device->get_native()),
           reinterpret_cast<VkImage>(owner->get_current_back_buffer().handle));
       scene_output = observation.output_identity;
-      if (observation.independent_attached && (observation.mfg ? vk::VulkanFgRequested() : EstimatedIndependentFgEnabled())) {
+      if (observation.independent_attached && (observation.mfg ? vk::VulkanFgRequested() : vk::VulkanFsrRequested())) {
         output_rates = {.submitted = observation.submitted_fps, .accepted_multiplier = observation.accepted_multiplier,
                         .independent_attached = true};
         fsr_pacing = !observation.mfg && observation.generated_submitted && fsr_applied(observation.ffx_pacing);

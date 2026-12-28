@@ -520,12 +520,16 @@ inline PFN_vkVoidFunction VKAPI_CALL HookedLayerGipa(VkInstance instance, const 
   return real_layer_gipa(instance, name);
 }
 
+inline bool VulkanFsrRequested() noexcept {
+  return fg::input::route.Selected() == fg::input::Source::NEXUS && EffectiveIndependentFgEnabled();
+}
+
 inline bool VulkanFgRequested() noexcept {
   const auto engine = independent_fg_startup_engine.load(std::memory_order_acquire);
   if (engine == kNvidiaVfgEngine || (engine == 1 && pending_fg_startup_algorithm.load(std::memory_order_acquire) == 0)) return false;
   return engine == kDlssMfgEngine
       ? fg::input::route.Selected() == fg::input::Source::NEXUS && IndependentFgEnabledForEngine(engine)
-      : EstimatedIndependentFgEnabled();
+      : VulkanFsrRequested();
 }
 
 inline bool VulkanFgGuidesRequested() noexcept {

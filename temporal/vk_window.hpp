@@ -1511,7 +1511,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
   const bool allow_estimation = TemporalGuideEstimationEnabled();
   const auto route = window->Output();
   const bool fg = active && route.fg
-      && (route.mfg ? IndependentFgEnabledForEngine(kDlssMfgEngine) : allow_estimation && EstimatedIndependentFgEnabled());
+      && (route.mfg ? IndependentFgEnabledForEngine(kDlssMfgEngine) : VulkanFsrRequested());
   const bool fg_guides = fg && (!window->mfg || window->mfg->UsesGuides());
   stage_plan::Plan plan;
   {
@@ -2077,7 +2077,7 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
   auto& slot = window->images[request.pImageIndices[0]];
   const auto route = window->Output();
   const bool fg = temporal_callbacks_active.load(std::memory_order_acquire) && route.fg
-      && (route.mfg ? IndependentFgEnabledForEngine(kDlssMfgEngine) : EstimatedIndependentFgEnabled());
+      && (route.mfg ? IndependentFgEnabledForEngine(kDlssMfgEngine) : VulkanFsrRequested());
   const auto submit = reinterpret_cast<PFN_vkQueueSubmit>(window->device.device_proc(window->device.device, "vkQueueSubmit"));
   const PreparedPresent* upstream = nullptr;
   if (const auto* scoped = host_present_scope; scoped != nullptr && scoped->queue == native_queue) {

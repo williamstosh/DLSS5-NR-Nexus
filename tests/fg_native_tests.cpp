@@ -1528,6 +1528,11 @@ int main(int argc, char** argv) {
         const auto sdk = native::vk::RequestedVulkanOutput();
         Check(!sdk.video && !sdk.dxgi && sdk.fg && sdk.Queues() == Queues::PRESENT_AND_ACQUIRE,
               "Vulkan native SDK keeps both private queues and owns its own color");
+        native::temporal_guide_estimation_enabled = false;
+        const auto native_fsr = native::vk::RequestedVulkanOutput();
+        Check(!native::TemporalGuideEstimationEnabled() && native_fsr.fg && native::vk::VulkanFgGuidesRequested()
+                  && native_fsr.Queues() == sdk.Queues(),
+              "Vulkan FSR production and submission can be requested with native guides and estimation disabled");
         video::mode = mode;
         native::independent_fg_enabled = fg;
         native::temporal_guide_estimation_enabled = estimation;
