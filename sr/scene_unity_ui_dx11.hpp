@@ -8,6 +8,7 @@
 #include <cmath>
 
 #include "../temporal/scene_inputs_dx11.hpp"
+#include "scene_color_transfer_dx11.hpp"
 
 namespace renodx::addons::dlss5::sr::scene_dx11 {
 
@@ -153,7 +154,8 @@ struct UnityOverlay {
   }
 
   bool Mirror(ID3D11DeviceContext* context, const Surface& camera, const scene_feed::dx11::Draw& draw,
-              UINT instances) noexcept {
+              UINT instances, ID3D11ShaderResourceView* camera_input = nullptr, UINT input_slot = 0,
+              internal::SceneColorTransfer* copy = nullptr, ID3D11ShaderResourceView* original_contents = nullptr) noexcept {
     Ptr<ID3D11RenderTargetView> game;
     Ptr<ID3D11DepthStencilView> depth;
     if (!draw.count || !SingleTarget(context, game, depth)) return false;
@@ -171,12 +173,15 @@ struct UnityOverlay {
     }
     auto* stand_in = depth ? DepthView(context, depth.Get()) : nullptr;
     if (depth && !stand_in) return false;
-    if (!touched) {
+    if (original_contents) {
+      if (!copy->Convert(context, original_contents, write.Get(), width, height, internal::SceneColorTransfer::RESAMPLE))
+        return false;
+    } else if (!touched && !camera_input) {
       Ptr<ID3D11Resource> scene;
       clean->GetResource(&scene);
       context->CopyResource(image.Get(), scene.Get());
-      touched = true;
     }
+    touched = true;
     constexpr UINT COUNT = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
     std::array<D3D11_VIEWPORT, COUNT> ports{};
     std::array<D3D11_RECT, COUNT> rects{};
@@ -199,13 +204,19 @@ struct UnityOverlay {
       clipped[i].bottom = std::lround(double(rects[i].bottom) * sy);
     }
 
+    Ptr<ID3D11ShaderResourceView> game_input;
     context->OMSetRenderTargets(1, write.GetAddressOf(), stand_in);
+    if (camera_input) {
+      context->PSGetShaderResources(input_slot, 1, &game_input);
+      context->PSSetShaderResources(input_slot, 1, &camera_input);
+    }
     context->RSSetViewports(n, scaled.data());
     context->RSSetScissorRects(m, clipped.data());
     if (draw.indexed) context->DrawIndexedInstanced(draw.count, instances, draw.first, draw.base_vertex, draw.instance);
     else context->DrawInstanced(draw.count, instances, draw.first, draw.instance);
     context->RSSetScissorRects(m, rects.data());
     context->RSSetViewports(n, ports.data());
+    if (camera_input) context->PSSetShaderResources(input_slot, 1, game_input.GetAddressOf());
     context->OMSetRenderTargets(1, game.GetAddressOf(), depth.Get());
     return true;
   }

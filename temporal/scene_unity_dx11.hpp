@@ -189,8 +189,26 @@ struct UnitySceneSource {
   std::array<Written, ::scene_feed::graph::kFrontier> vectors{};
   uint32_t count = 0;
   ::scene_feed::live_policy::DepthPicker picker;
-  SceneCopy color, velocity, after_scale;
-  sr::scene_dx11::UnityOverlay overlay;
+  SceneCopy color, velocity, after_scale, screen_prior, camera_alias;
+  sr::scene_dx11::internal::SceneColorTransfer screen_copy;
+  sr::scene_dx11::UnityOverlay overlay, screen_base, screen_ui;
+  ::scene_feed::live_policy::ScreenTexture screen_role;
+  struct Binding { uintptr_t id; uint32_t at; };
+  std::array<Binding, ::scene_feed::graph::kFrontier> sized{};
+  uint32_t sized_count = 0, sized_binds = 0;
+  uintptr_t screen_output = 0;
+  DXGI_FORMAT screen_family = DXGI_FORMAT_UNKNOWN;
+  static DXGI_FORMAT ScreenFamily(DXGI_FORMAT format) noexcept {
+    // Upstream TypelessOf: classes on which the screen can keep its views.
+    switch (format) {
+      case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+      case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+      case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM:
+      case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        return ::scene_feed::live_policy::CopyGroup(format);
+      default: return DXGI_FORMAT_UNKNOWN;
+    }
+  }
   bool scaled_layer = false;
   uintptr_t redirected = 0;
   size_t redirected_at = 0;
@@ -204,7 +222,10 @@ struct UnitySceneSource {
     while (count) vectors[--count] = {};
   }
 
-  void Begin(UnityRequest next, uintptr_t screen = 0) noexcept {
+  void Begin(UnityRequest next, uintptr_t screen = 0, DXGI_FORMAT display_format = DXGI_FORMAT_UNKNOWN) noexcept {
+    const auto family = ScreenFamily(display_format);
+    if (family != screen_family) screen_role = {};
+    screen_family = family;
     if (!next.Scale() || next.draw_width != request.draw_width || next.draw_height != request.draw_height
         || next.urp != request.urp || screen != path.screen) path = {};
     else path.Next();
@@ -212,8 +233,21 @@ struct UnitySceneSource {
     scale_depth = 0;
     scale_pass = camera_event = 0;
     ReleaseTargets();
-    if (next.scene_sr) overlay.Close();
-    else overlay = {};
+    sized_count = sized_binds = 0;
+    screen_output = 0;
+    if (next.scene_sr) {
+      overlay.Close();
+      screen_base.Close();
+      screen_ui.Close();
+    } else {
+      screen_copy = {};
+      screen_prior = {};
+      camera_alias = {};
+      overlay = {};
+      screen_base = {};
+      screen_ui = {};
+      screen_role = {};
+    }
     request = next;
     output = redirected = 0;
     seen = saved = paired = visible = turned = scaled_layer = false;
@@ -288,6 +322,109 @@ struct UnitySceneSource {
     return true;
   }
 
+  const Binding* Sized(uintptr_t id) const noexcept {
+    for (uint32_t i = 0; i < sized_count; ++i) if (sized[i].id == id) return &sized[i];
+    return nullptr;
+  }
+
+  // MFG Unlocker SizedTexture / SettleStretch. Follow the target the game
+  // actually samples for display, not the first camera-sized scratch target.
+  void Bound(const Surface& target) noexcept {
+    if (!camera_event || !screen_family || target.slot || !target.id || target.id == output || target.subresource
+        || target.samples != 1 || ScreenFamily(target.format) != screen_family
+        || target.width != color.source.width || target.height != color.source.height) return;
+    if (!Sized(target.id) && sized_count < sized.size()) sized[sized_count++] = {target.id, sized_binds};
+    ++sized_binds;
+  }
+
+  void EndScreen() noexcept {
+    screen_output = 0;
+    screen_ui.Close();
+    screen_base.Close();
+  }
+
+  void Overwrite(uintptr_t id) noexcept {
+    if (!id) return;
+    if (id == output) overlay.Close();
+    if (id == screen_output) EndScreen();
+  }
+
+  void LearnScreen(const ::scene_feed::graph::Trace& trace, uintptr_t displayed) noexcept {
+    if (!camera_event || !displayed) return;
+    for (size_t j = at; j < trace.Size(); ++j) {
+      const auto& step = trace.At(j);
+      if (step.kind != ::scene_feed::graph::Kind::Pixel || !step.writes || step.write[0] != displayed) continue;
+      for (uint32_t i = 0; i < step.reads; ++i) {
+        if (const auto* item = Sized(step.read[i])) {
+          screen_role.Shown(item->id, item->at);
+          return;
+        }
+      }
+      break;
+    }
+    screen_role.Shown(0, 0);
+  }
+
+  ID3D11ShaderResourceView* CameraRead(ID3D11DeviceContext* context, const Frame& frame, const Surface& read) noexcept {
+    if (!overlay.clean) return nullptr;
+    D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+    overlay.clean->GetDesc(&desc);
+    if (read.format == desc.Format) return overlay.clean.Get();
+    // The camera may be written as UNORM and read as sRGB (or vice versa).
+    // A typed SDK output cannot always create that other view directly.
+    const auto family = ::scene_feed::live_policy::CopyGroup(desc.Format);
+    if (!family || family != ::scene_feed::live_policy::CopyGroup(read.format)) return nullptr;
+    ComPtr<ID3D11Resource> resource;
+    ComPtr<ID3D11Texture2D> image;
+    overlay.clean->GetResource(&resource);
+    const Surface full{.id = read.id, .width = frame.width, .height = frame.height, .format = read.format, .storage = family};
+    return SUCCEEDED(resource.As(&image)) && camera_alias.Save(context, full, image.Get()) ? camera_alias.view.Get() : nullptr;
+  }
+
+  // Replay the actual camera -> screen transfer at display size. Keep its
+  // conversion/UVs (including when the screen has a different format).
+  // Only later UI draws need a writable second image; the base remains
+  // available for HUD-less composition without reconstructing those pixels.
+  void SeedScreen(ID3D11DeviceContext* context, const Pass& pass, const Resources& resources, const Surface& target) noexcept {
+    const auto* item = Sized(target.id);
+    if (!overlay.clean || !item || !screen_role.Is(item->id, item->at)) return;
+    for (uint32_t i = 0; i < pass.input_count; ++i) {
+      const auto& read = pass.inputs[i];
+      if (read.id != output || read.subresource || read.mip) continue;
+      auto* clean = CameraRead(context, pass.frame, read);
+      auto* composed = overlay.touched ? overlay.Read(context, read.format) : clean;
+      auto* base = request.layer ? clean : composed;
+      if (!base || !composed) return;
+      // ColorMask RGB, blending, clipping or predication can keep game pixels.
+      // Only that case needs the original low screen as a baseline.
+      ID3D11ShaderResourceView* prior = nullptr;
+      ComPtr<ID3D11Predicate> predicate;
+      BOOL predicate_value = FALSE;
+      context->GetPredication(&predicate, &predicate_value);
+      if (predicate || !PlainScaleTarget(context, target.width, target.height, false)) {
+        if (!screen_prior.Save(context, target, resources.outputs[0].Get())) return;
+        prior = screen_prior.view.Get();
+      }
+      screen_base.Close();
+      screen_base.Open(base, pass.frame, target, overlay.far_z == 0.f);
+      if (!screen_base.Mirror(context, target, pass.draw, 1, base, read.slot, &screen_copy, prior)) return;
+      auto* copied = screen_base.Read(context, target.format);
+      if (!copied) return;
+      screen_ui.Close();
+      screen_ui.Open(copied, pass.frame, target, overlay.far_z == 0.f);
+      screen_ui.cleared = overlay.cleared;
+      screen_ui.flags = overlay.flags;
+      screen_ui.z = overlay.z;
+      screen_ui.mark = overlay.mark;
+      if (composed != base && !screen_ui.Mirror(context, target, pass.draw, 1, composed, read.slot, &screen_copy, prior)) {
+        EndScreen();
+        return;
+      }
+      screen_output = target.id;
+      return;
+    }
+  }
+
   // OpenRedirect / RedirectReads: borrow the game's own final blit so
   // Unity still applies its UV orientation, transfer and alpha. Never
   // replace a later write into a recycled camera target with an old copy.
@@ -295,20 +432,32 @@ struct UnitySceneSource {
                 const ::scene_feed::graph::Trace& trace) noexcept {
     if (!camera_event || !pass.draw.count || pass.output_count != 1) return;
     const auto& target = pass.outputs[0];
-    if (target.width != pass.frame.width || target.height != pass.frame.height || target.subresource || target.samples != 1
+    if (target.subresource || target.samples != 1
         || (color.source.width == pass.frame.width && color.source.height == pass.frame.height)) return;
+    if (target.id != output && target.width == color.source.width && target.height == color.source.height) {
+      SeedScreen(context, pass, resources, target);
+      return;
+    }
+    if (target.width != pass.frame.width || target.height != pass.frame.height) return;
     for (uint32_t i = 0; i < pass.input_count; ++i) {
       const auto& read = pass.inputs[i];
-      if (read.id != output || read.subresource || read.mip) continue;
-      for (size_t j = at; j < trace.Size(); ++j) {
+      const bool screen = screen_output && read.id == screen_output;
+      if ((!screen && read.id != output) || read.subresource || read.mip) continue;
+      for (size_t j = at; !screen && j < trace.Size(); ++j) {
         const auto& step = trace.At(j);
         if (overlay.touched && step.kind == ::scene_feed::graph::Kind::Geometry) continue;
         for (uint32_t k = 0; k < step.writes; ++k) if (step.write[k] == output) return;
       }
       if (!PlainScaleTarget(context, pass.frame.width, pass.frame.height, true)) return;
-      if (overlay.clean && read.format == color.source.format) resources.camera_view = overlay.clean;
-      if (overlay.touched) {
-        resources.camera_overlay = overlay.Read(context, read.format);
+      if (screen) {
+        resources.camera_view = screen_base.Read(context, read.format);
+        if (!resources.camera_view) return;
+      } else {
+        resources.camera_view = CameraRead(context, pass.frame, read);
+      }
+      auto& interface_image = screen ? screen_ui : overlay;
+      if (interface_image.touched) {
+        resources.camera_overlay = interface_image.Read(context, read.format);
         if (!resources.camera_overlay) return;
         // Apply Unity's exact transfer to a separate HUD-less target.
         // Preserve alpha when the stretch uses ColorMask RGB.
@@ -320,6 +469,7 @@ struct UnitySceneSource {
         }
       }
       pass.graph.camera_redirect = true;
+      pass.graph.camera_source = output;
       pass.graph.stretch_input = i;
       pass.graph.stretch = Stretch::RESAMPLE;
       return;
@@ -398,6 +548,8 @@ struct UnitySceneSource {
   // been recycled. A later replacement of the whole output loses it.
   void Finish(const ::scene_feed::graph::Trace& trace, uintptr_t displayed) noexcept {
     ReleaseTargets();
+    LearnScreen(trace, displayed);
+    EndScreen();
     overlay.Close();
     const bool linked = !request.Scale() || path.Finish(displayed);
     if (!seen || !displayed || !linked) return;

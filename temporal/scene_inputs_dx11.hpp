@@ -77,6 +77,7 @@ struct GraphEvidence {
   uint32_t motion_previous = UINT32_MAX;
   bool part = false, cut = false;
   bool traced_history = false, scale_draw = false, camera_event = false, camera_redirect = false;
+  uintptr_t camera_source = 0;  // Camera whose SR result reached the input, including a separate Unity screen.
   Stretch stretch = Stretch::NONE;
   uint32_t stretch_input = UINT32_MAX;
 };

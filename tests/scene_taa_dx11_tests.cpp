@@ -1050,7 +1050,7 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
         uint w, h;
         image.GetDimensions(w, h);
         float4 c = image.Load(int3(int2(p.xy * float2(w, h) / float2(640, 384)), 0));
-        return float4(c.g, c.r, 1, 1);
+        return float4(c.g, c.r, 1, c.a);
       }
     )";
     ComPtr<ID3DBlob> code;
@@ -1060,13 +1060,39 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
     feed::internal::TagShader(stretch.Get(), code->GetBufferPointer(), code->GetBufferSize(), false);
     ComPtr<ID3D11Texture2D> low, screen, larger, readback;
     ComPtr<ID3D11ShaderResourceView> input;
-    ComPtr<ID3D11RenderTargetView> camera_target, destination, temporary;
+    ComPtr<ID3D11RenderTargetView> camera_target, destination, temporary, screen_low_rt, scratch_rt;
+    ComPtr<ID3D11Texture2D> screen_low, same_size_scratch;
+    ComPtr<ID3D11ShaderResourceView> screen_low_read;
+    constexpr char TRANSFER[] = R"(
+      Texture2D<float4> image : register(t3);
+      float4 main(float4 p : SV_Position) : SV_Target {
+        float4 c = image.Load(int3(int2(p.xy), 0));
+        return float4(c.g, c.r, c.b, 1);
+      }
+    )";
+    ComPtr<ID3D11PixelShader> transfer;
+    ComPtr<ID3DBlob> conversion;
+    Check(SUCCEEDED(D3DCompile(TRANSFER, sizeof(TRANSFER) - 1, nullptr, nullptr, nullptr, "main", "ps_5_0",
+                               0, 0, &conversion, nullptr))
+      && SUCCEEDED(device->CreatePixelShader(conversion->GetBufferPointer(), conversion->GetBufferSize(), nullptr, &transfer)),
+      "Unity camera to low screen shader");
+    feed::internal::TagShader(transfer.Get(), conversion->GetBufferPointer(), conversion->GetBufferSize(), false);
     D3D11_TEXTURE2D_DESC shape{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
         .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
         .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET};
     Check(SUCCEEDED(device->CreateTexture2D(&shape, nullptr, &low))
           && SUCCEEDED(device->CreateRenderTargetView(low.Get(), nullptr, &camera_target))
           && SUCCEEDED(device->CreateShaderResourceView(low.Get(), nullptr, &input)), "scaled camera");
+    auto intermediate = shape;
+    intermediate.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    D3D11_RENDER_TARGET_VIEW_DESC low_rtv{.Format = shape.Format, .ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D};
+    D3D11_SHADER_RESOURCE_VIEW_DESC low_srv{.Format = shape.Format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D};
+    low_srv.Texture2D.MipLevels = 1;
+    Check(SUCCEEDED(device->CreateTexture2D(&intermediate, nullptr, &screen_low))
+          && SUCCEEDED(device->CreateTexture2D(&intermediate, nullptr, &same_size_scratch))
+          && SUCCEEDED(device->CreateRenderTargetView(screen_low.Get(), &low_rtv, &screen_low_rt))
+          && SUCCEEDED(device->CreateRenderTargetView(same_size_scratch.Get(), &low_rtv, &scratch_rt))
+          && SUCCEEDED(device->CreateShaderResourceView(screen_low.Get(), &low_srv, &screen_low_read)), "Unity low screen and scratch");
     shape.Width = W;
     shape.Height = H;
     Check(SUCCEEDED(device->CreateTexture2D(&shape, nullptr, &screen))
@@ -1098,18 +1124,20 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
     const auto restore = target;
     target = camera_target;
     uint64_t number = 0;
-    for (unsigned step = 0; step < 20; ++step) {
+    for (unsigned step = 0; step < 26; ++step) {
+      const bool separate = step >= 20;
       const bool camera = step >= 9;
       const bool overwritten = step == 14;
       const bool interface_draw = step == 10 || step == 14 || step == 16;
-      native_picture = step >= 15;
-      const auto epoch = SCALE + camera + native_picture;
+      native_picture = step >= 15 && !separate;
+      const auto epoch = SCALE + camera + native_picture + (separate ? 3 : 0);
       const auto w = native_picture ? WIDTH : W, h = native_picture ? HEIGHT : H;
       auto* shown = native_picture ? low.Get() : screen.Get();
       const bool indirect = (!camera && step >= 4) || step == 13;
       const bool lost = step == 7;
       const bool blocked = step == 3 || step == 12 || step == 18;
-      const bool written = step == 1 || step == 6 || lost || step == 10 || step == 13 || step == 16 || step == 19;
+      const bool written = step == 1 || step == 6 || lost || step == 10 || step == 13 || step == 16 || step == 19
+                        || (separate && step >= 22 && step != 25);
       scene::OnPresent(context, number, epoch, true, true, dispatch, Retire, {}, 0, blocked);
       const feed::UnityRequest request = camera
           ? feed::UnityRequest{.owner = 773, .motion = true, .layer = true, .scene_sr = true}
@@ -1133,7 +1161,50 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
         const auto prior = evaluations;
         feed::UnityScene(773, number - 1);
         feed::UnityScene(773, number - 1);
-        Check(evaluations == prior + (written || failure || overwritten), "evaluate once at AfterEverything, before the next game draw");
+        if (!separate) Check(evaluations == prior + (written || failure || overwritten),
+                             "evaluate once at AfterEverything, before the next game draw");
+        if (separate) {
+          const auto evaluated = evaluations;
+          D3D11_VIEWPORT camera_area{.Width = float(WIDTH), .Height = float(HEIGHT), .MaxDepth = 1};
+          context->RSSetViewports(1, &camera_area);
+          const auto blit = [&](ID3D11RenderTargetView* out, ID3D11ShaderResourceView* source) {
+            context->OMSetRenderTargets(1, &out, nullptr);
+            context->PSSetShader(transfer.Get(), nullptr, 0);
+            context->PSSetShaderResources(3, 1, &source);
+            graph::window.dirty.store(graph::Window::ALL);
+            Check(!feed::internal::Observe(context, false, {}, {.count = 3}), "preserve the actual low-resolution game transfer");
+            context->Draw(3, 0);
+            ComPtr<ID3D11ShaderResourceView> restored;
+            context->PSGetShaderResources(3, 1, &restored);
+            Check(restored.Get() == source, "restore camera SRV after private screen transfer");
+          };
+          blit(scratch_rt.Get(), input.Get());
+          ComPtr<ID3D11BlendState> rgb;
+          if (step == 23) {
+            const float clear[]{0, 0, 0, .25f};
+            context->ClearRenderTargetView(screen_low_rt.Get(), clear);
+            D3D11_BLEND_DESC blend = CD3D11_BLEND_DESC(D3D11_DEFAULT);
+            blend.RenderTarget[0].RenderTargetWriteMask = 7;
+            Check(SUCCEEDED(device->CreateBlendState(&blend, &rgb)), "Unity RGB-only transfer");
+            context->OMSetBlendState(rgb.Get(), nullptr, UINT_MAX);
+          }
+          blit(screen_low_rt.Get(), input.Get());
+          context->OMSetBlendState(nullptr, nullptr, UINT_MAX);
+          if (step == 24) graph::Transfer(context, low.Get(), nullptr, graph::graph::Kind::Clear);
+          const D3D11_VIEWPORT ui_area{11.f, 20.f, 30.f, 10.f, 0.f, 1.f};
+          context->RSSetViewports(1, &ui_area);
+          context->PSSetShader(pixel.Get(), nullptr, 0);
+          graph::window.dirty.store(graph::Window::ALL);
+          graph::GeometryDraw(context, false, {.count = 3}, 1);
+          context->Draw(3, 0);
+          if (step == 25) {
+            const float green[]{0, .75f, 0, 1};
+            graph::Transfer(context, screen_low.Get(), nullptr, graph::graph::Kind::Clear);
+            context->ClearRenderTargetView(screen_low_rt.Get(), green);
+          }
+          context->OMSetRenderTargets(0, nullptr, nullptr);
+          Check(evaluations == evaluated && evaluated <= prior + 1, "screen UI never re-evaluates SR");
+        }
         if (interface_draw) {
           D3D11_RASTERIZER_DESC raster = CD3D11_RASTERIZER_DESC(D3D11_DEFAULT);
           raster.ScissorEnable = TRUE;
@@ -1207,17 +1278,25 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
         }
       }
       context->PSSetShader(stretch.Get(), nullptr, 0);
-      context->PSSetShaderResources(3, 1, input.GetAddressOf());
+      auto& game_read = separate ? screen_low_read : input;
+      context->PSSetShaderResources(3, 1, game_read.GetAddressOf());
       const D3D11_VIEWPORT area{.Width = float(W), .Height = float(H), .MaxDepth = 1};
       context->RSSetViewports(1, &area);
       context->OMSetRenderTargets(1, indirect ? temporary.GetAddressOf() : destination.GetAddressOf(), nullptr);
       graph::window.dirty.store(graph::Window::ALL);
       const auto took = feed::internal::Observe(context, false, {}, {.count = 3});
+      if (took != written && separate) {
+        const auto& view = *graph::window.tracker->unity;
+        std::fprintf(stderr, "Unity step=%u took=%d expected=%d learned=%llu/%u,%u role=%llu slots=%u private=%llu draws=%u\n",
+            step, int(took), int(written), static_cast<unsigned long long>(view.screen_role.serial), view.screen_role.sameTexture,
+            view.screen_role.sameBind, static_cast<unsigned long long>(feed::internal::SurfaceId(screen_low.Get())), view.sized_count,
+            static_cast<unsigned long long>(view.screen_output), evaluations);
+      }
       Check(took == written, "only an evaluated, routed camera replaces the stretch input");
       if (!took) context->Draw(3, 0);
       ComPtr<ID3D11ShaderResourceView> restored;
       context->PSGetShaderResources(3, 1, &restored);
-      Check(restored == input, "the game sees its original SRV after the scale draw");
+      Check(restored == game_read, "the game sees its original SRV after the scale draw");
       context->OMSetRenderTargets(0, nullptr, nullptr);
       ID3D11ShaderResourceView* empty = nullptr;
       context->PSSetShaderResources(3, 1, &empty);
@@ -1242,15 +1321,20 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
               && at(22, 40) == 0xffff8040u && at(79, 59) == 0xffff8040u && at(79, 60) == rgba,
               "Unity projected UI honors scaled viewport, clip and depth clears before and after rebinding");
       }
+      if (separate && written) {
+        Check(static_cast<const uint32_t*>(result.pData)[45 * result.RowPitch / 4 + 26] == 0xffff8040u,
+              "the separate screen keeps UI at the scaled viewport");
+      }
       context->Unmap(readback.Get(), 0);
-      Check(rgba == (written ? 0xffffff00u : overwritten ? 0xffff00bfu : 0xffff8040u),
+      Check(rgba == (separate ? (written ? (step == 23 ? 0x40ff00ffu : 0xffff00ffu) : step == 25 ? 0xffff00bfu : 0xffff4080u)
+                              : written ? 0xffffff00u : overwritten ? 0xffff00bfu : 0xffff8040u),
             "the original game shader keeps its color transform and later writes");
       if (camera && committed) {
         Check(proof.before_ui && proof.before_ui != screen, "post-blit layer was not saved");
         context->CopyResource(readback.Get(), proof.before_ui.Get());
         Check(SUCCEEDED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &result)), "read post-blit scene layer");
         const auto layer = *static_cast<const uint32_t*>(result.pData);
-        if (interface_draw)
+        if (interface_draw || separate)
           Check(static_cast<const uint32_t*>(result.pData)[40 * result.RowPitch / 4 + 22] == rgba,
                 "Unity clean layer uses the game transfer without the earlier UI");
         context->Unmap(readback.Get(), 0);

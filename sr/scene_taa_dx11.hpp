@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "scene_color_transfer_dx11.hpp"
 #include "../temporal/scene_inputs_dx11.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/census_policy.h"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
@@ -152,78 +153,13 @@ struct ToneWatch {
 // Nexus evaluates on the immediate D3D11 device. Keep the same private
 // input/output boundary as the UE writer, including when Before SR edits
 // the input. Only the final copy can change the application's picture.
-struct TemporalPicture {
+struct TemporalPicture : SceneColorTransfer {
   ToneWatch tone;
   ComPtr<ID3D11Texture2D> input, packed;
   ComPtr<ID3D11RenderTargetView> input_view, packed_view;
   ComPtr<ID3D11ShaderResourceView> packed_read, scratch_read;
-  ComPtr<ID3D11VertexShader> vertex;
-  std::array<ComPtr<ID3D11PixelShader>, 3> pixel;
-  ComPtr<ID3DDeviceContextState> state;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   UINT width = 0, height = 0, packed_width = 0, packed_height = 0;
-
-  enum Transfer : UINT { COPY, DECODE, ENCODE };
-
-  bool Convert(ID3D11DeviceContext* context, ID3D11ShaderResourceView* source, ID3D11RenderTargetView* destination,
-               UINT x, UINT y, Transfer mode) noexcept {
-    ComPtr<ID3D11DeviceContext1> immediate;
-    if (FAILED(context->QueryInterface(IID_PPV_ARGS(&immediate)))) return false;
-    if (!state || !vertex || !pixel[mode]) {
-      ComPtr<ID3D11Device1> device;
-      ComPtr<ID3D11Device> base;
-      context->GetDevice(&base);
-      if (FAILED(base.As(&device))) return false;
-      const auto level = device->GetFeatureLevel();
-      if (!state && FAILED(device->CreateDeviceContextState(0, &level, 1, D3D11_SDK_VERSION,
-                                                           __uuidof(ID3D11Device), nullptr, &state))) return false;
-      static constexpr char SHADER[] = R"hlsl(
-Texture2D<float4> image : register(t0);
-float4 VS(uint i : SV_VertexID) : SV_Position {
-  float2 uv = float2((i << 1) & 2, i & 2);
-  return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
-}
-float4 PS(float4 pos : SV_Position) : SV_Target {
-  float4 value = image.Load(int3(pos.xy, 0));
-#if MODE == 1
-  const float3 hi = pow(max((value.rgb + .055) / 1.055, 0), 2.4);
-  value.rgb = lerp(value.rgb / 12.92, hi, step(.04045, value.rgb));
-#elif MODE == 2
-  const float3 hi = 1.055 * pow(max(value.rgb, 0), 1.0 / 2.4) - .055;
-  value.rgb = lerp(value.rgb * 12.92, hi, step(.0031308, value.rgb));
-#endif
-  return value;
-}
-)hlsl";
-      const D3D_SHADER_MACRO defines[]{{"MODE", mode == DECODE ? "1" : mode == ENCODE ? "2" : "0"}, {}};
-      ComPtr<ID3DBlob> code;
-      if (!vertex && (FAILED(D3DCompile(SHADER, sizeof(SHADER) - 1, nullptr, defines, nullptr, "VS", "vs_5_0",
-                                       D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, nullptr))
-                      || FAILED(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &vertex)))) {
-        return false;
-      }
-      if (!pixel[mode] && (FAILED(D3DCompile(SHADER, sizeof(SHADER) - 1, nullptr, defines, nullptr, "PS", "ps_5_0",
-                                             D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, code.ReleaseAndGetAddressOf(), nullptr))
-          || FAILED(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &pixel[mode])))) {
-        return false;
-      }
-    }
-    ComPtr<ID3DDeviceContextState> saved;
-    immediate->SwapDeviceContextState(state.Get(), &saved);
-    const D3D11_VIEWPORT viewport{.Width = float(x), .Height = float(y), .MaxDepth = 1.f};
-    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    context->RSSetViewports(1, &viewport);
-    context->VSSetShader(vertex.Get(), nullptr, 0);
-    context->PSSetShader(pixel[mode].Get(), nullptr, 0);
-    context->PSSetShaderResources(0, 1, &source);
-    context->OMSetRenderTargets(1, &destination, nullptr);
-    context->Draw(3, 0);
-    ID3D11ShaderResourceView* empty = nullptr;
-    context->PSSetShaderResources(0, 1, &empty);
-    context->OMSetRenderTargets(0, nullptr, nullptr);
-    immediate->SwapDeviceContextState(saved.Get(), nullptr);
-    return true;
-  }
 
 
   bool Prepare(ID3D11DeviceContext* context, const frame11::Pass& pass, const frame11::Resources& resources,

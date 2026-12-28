@@ -785,7 +785,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
       // image. Its downstream draw receives that image only when it runs.
       if (upstream || !window.stream || !window.stream->stretch || !pass.draw.count) return false;
       if (window.stream->camera_event != pass.graph.camera_redirect
-          || (pass.graph.camera_redirect && window.stream->fields.color_id != pass.inputs[pass.graph.stretch_input].id)) return false;
+          || (pass.graph.camera_redirect && window.stream->fields.color_id != pass.graph.camera_source)) return false;
       generation = window.generation;
       scene_generation = window.scene_generation;
       output = window.output;

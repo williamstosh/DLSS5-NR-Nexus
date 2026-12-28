@@ -427,7 +427,7 @@ class Tracker {
   void Transfer(graph::Id dst, graph::Id src, graph::Kind kind, const float* clear_depth = nullptr) noexcept {
     if (!dst || dst == src) return;
     if (dst == proof.output_id) stretch_ = Stretch::NONE;
-    if (unity && dst == unity->output) unity->overlay.Close();
+    if (unity) unity->Overwrite(dst);
     if (unity && unity->request.Scale()) unity->path.Write(dst, kind == graph::Kind::Copy ? src : 0);
     scene.trace.Transfer(dst, src, kind);
     auto* use = writes_[current_].Find(dst);
@@ -699,8 +699,10 @@ class Tracker {
   }
 
   void ScaleDraw(ID3D11DeviceContext* context, Pass& pass, Resources& resources) noexcept {
-    if (unity && unity->camera_event && !pass.compute) {
-      unity->Redirect(context, pass, resources, scene.trace);
+    if (unity && unity->camera_event) {
+      if (pass.compute) {
+        for (uint32_t i = 0; i < pass.output_count; ++i) unity->Overwrite(pass.outputs[i].id);
+      } else unity->Redirect(context, pass, resources, scene.trace);
     } else if (unity && unity->request.Scale() && !pass.compute) {
       unity->ScaleDraw(context, pass, resources, writes_[current_], scene.trace.Size(), depth_source, accepted);
     }
@@ -1175,7 +1177,11 @@ inline bool Advance(ID3D11DeviceContext* context, Frame next, ID3D11Texture2D* d
   auto& source = window.tracker->unity;
   if (source && unity.owner != source->request.owner) source.reset();
   if (unity.owner && !source) source.reset(new (std::nothrow) UnitySceneSource{});
-  if (source) source->Begin(unity, unity.Scale() ? internal::SurfaceId(displayed) : 0);
+  if (source) {
+    D3D11_TEXTURE2D_DESC display{};
+    if (unity.scene_sr) displayed->GetDesc(&display);
+    source->Begin(unity, unity.Scale() ? internal::SurfaceId(displayed) : 0, display.Format);
+  }
   return true;
 }
 
@@ -1263,6 +1269,7 @@ inline void ReadTargets(ID3D11DeviceContext* context, ViewReader& reader, const 
     if (!reader.Read<D3D11_RENDER_TARGET_VIEW_DESC>(view.Get(), D3D11_RTV_DIMENSION_TEXTURE2D, frame, i,
           &binding.colors[i], camera ? std::addressof(written) : nullptr)) continue;
     if (camera && written) unity->Target(binding.colors[i], written);
+    else if (unity) unity->Bound(binding.colors[i]);
     if ((recorded || (vectors && vectors->enabled)) && binding.colors[i].samples == 1
         && policy::VelocityRank(binding.colors[i].format)) {
       if (!written) {
@@ -1315,16 +1322,18 @@ inline bool GeometryDraw(ID3D11DeviceContext* context, bool depth_only = false,
       if (count != 1) binding.viewport = {};
     }
   }
-  if (auto* source = window.tracker->unity.get(); source && source->overlay.clean) {
+  if (auto* source = window.tracker->unity.get(); source && (source->overlay.clean || source->screen_output)) {
     for (const auto& target : window.bindings.colors) {
-      if (target.id != source->output) continue;
-      if (!target.slot && source->overlay.Mirror(context, source->color.source, draw, instances)) {
+      const bool screen = target.id && target.id == source->screen_output;
+      if (!screen && (target.id != source->output || !source->overlay.clean)) continue;
+      auto& image = screen ? source->screen_ui : source->overlay;
+      if (!target.slot && image.Mirror(context, target, draw, instances)) {
         // Even a three-index UI element is an overlay here. Leave its
         // original draw to the game, with the original state restored.
         ++window.draws;
         return true;
       }
-      source->overlay.Close();
+      source->Overwrite(target.id);
       break;
     }
   }
@@ -1601,10 +1610,8 @@ struct __declspec(uuid("81f773f2-3041-445b-9143-133f78644aa4")) DepthList {
         }
         // A recorded list has no rebindable immediate draw. Only its
         // actual write into this camera retires the private composite.
-        if (tracker.unity && tracker.unity->overlay.clean) {
-          for (const auto& attached : note.targets.colors) {
-            if (attached.id == tracker.unity->output) tracker.unity->overlay.Close();
-          }
+        if (tracker.unity) {
+          for (const auto& attached : note.targets.colors) tracker.unity->Overwrite(attached.id);
         }
         tracker.Draw(note.targets, note.draws);
       } else {
@@ -1873,8 +1880,10 @@ inline void ClearDepth(api::command_list* list, api::resource_view view, const f
 inline void UnityDepthClear(ID3D11DeviceContext* context, ID3D11DepthStencilView* dsv,
                             const float* depth, const uint8_t* stencil) noexcept {
   std::lock_guard lock(window.mutex);
-  if (context == window.active.load(std::memory_order_relaxed) && window.tracker && window.tracker->unity)
+  if (context == window.active.load(std::memory_order_relaxed) && window.tracker && window.tracker->unity) {
     window.tracker->unity->overlay.ClearDepth(context, dsv, depth, stencil);
+    window.tracker->unity->screen_ui.ClearDepth(context, dsv, depth, stencil);
+  }
 }
 
 inline bool OnClearDepth(api::command_list* list, api::resource_view view, const float* depth, const uint8_t* stencil,
