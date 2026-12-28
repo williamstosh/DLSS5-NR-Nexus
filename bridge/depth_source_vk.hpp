@@ -70,10 +70,10 @@ inline void Report(vulkan_wsi::DepthQuery query, const Request& request) noexcep
   reshade::log::message(reshade::log::level::info, text);
   std::snprintf(text, sizeof(text),
       "NR-BRIDGE VulkanDepthHistory frame=%u a_ready=%u b_ready=%u msaa_submitted=%u paired_key=%u paired_segment=%u"
-      " won_a=%u won_b=%u won_later=%u a_to_b=%u a_to_b_equal=%u msaa_no_buffer=%u msaa_no_resolve=%u depth_pool_busy=%u",
+      " won_a=%u won_b=%u won_later=%u a_to_b=%u a_to_b_equal=%u msaa_no_buffer=%u msaa_no_resolve=%u depth_pool_busy=%u msaa_reused=%u msaa_slots=%u",
       frame, pair.first_ready, pair.second_ready, p.msaa_submitted, p.paired_key, p.paired_segment,
       p.won_first, p.won_second, p.won_later, p.replaced_first, p.replaced_equal,
-      p.msaa_no_buffer, p.msaa_no_resolve, p.depth_pool_busy);
+      p.msaa_no_buffer, p.msaa_no_resolve, p.depth_pool_busy, p.msaa_reused, p.msaa_slots);
   reshade::log::message(reshade::log::level::info, text);
   const auto& t = p.peak;
   std::snprintf(text, sizeof(text),

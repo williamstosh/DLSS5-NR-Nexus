@@ -92,6 +92,7 @@ struct DepthProbe {
   uint32_t msaa_submitted = 0, paired_key = 0, paired_segment = 0;
   uint32_t won_first = 0, won_second = 0, won_later = 0, replaced_first = 0, replaced_equal = 0;
   uint32_t msaa_no_buffer = 0, msaa_no_resolve = 0, depth_pool_busy = 0;
+  uint32_t msaa_reused = 0, msaa_slots = 0;
   uint32_t seal_candidates = 0, seal_recorded = 0, seal_jobs = 0;
   uint32_t seal_depth = 0, seal_motion = 0, seal_msaa = 0;
   struct Attempt {

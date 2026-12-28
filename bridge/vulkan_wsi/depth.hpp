@@ -336,6 +336,9 @@ class DepthSource {
         break;
       }
     }
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const bool reuse = observation.plane != nullptr;
+#endif
     if (!observation.plane) observation.plane = Reserve(required, observation.motion);
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (!observation.plane && pass.samples != VK_SAMPLE_COUNT_1_BIT) ++stats_.msaa_no_buffer;
@@ -358,6 +361,7 @@ class DepthSource {
     if (!observation.motion) {
       ++stats_.snapshots;
       if (multisampled) ++stats_.msaa_resolves;
+      if (reuse) ++stats_.msaa_reused;
       observation.source_samples = pass.samples;
     }
 #endif
@@ -508,6 +512,9 @@ class DepthSource {
     std::lock_guard lock(mutex_);
     const auto request = probe.request;
     probe = stats_;
+    probe.msaa_slots = static_cast<uint32_t>(std::ranges::count_if(planes_, [](const auto& plane) {
+      return plane && plane->resolve.image;
+    }));
     stats_.peak = {};
     stats_.all_draws = 0;
     for (auto& [_, item] : trace_images_)
