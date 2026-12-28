@@ -97,6 +97,10 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
         }
         $options += '--scene-fields'
     }
+    if ($BridgeSource -and $SceneMotionSnorm) {
+        if (!$SceneFields -or $FixtureApi -ne 'dx12') { throw 'SceneMotionSnorm requires DX12 SceneFields.' }
+        $options += '--scene-motion-snorm'
+    }
     if ($BridgeSource -and $MappedDepthCamera -and (!$DepthCamera -or $FixtureApi -ne 'dx11')) {
         throw 'MappedDepthCamera requires a DX11 DepthCamera.'
     }
@@ -367,7 +371,7 @@ function Get-PipelineSceneName([string]$FixtureApi) {
 }
 
 # Source submissions only. Discovery, transport and actual consumption require the separate Bridge/Carrier receipts.
-function Assert-PipelineSceneFields($Events, [string]$FixtureApi = 'dx11') {
+function Assert-PipelineSceneFields($Events, [string]$FixtureApi = 'dx11', [bool]$Snorm = $false) {
     $start = $Events[0]
     $end = $Events[-1]
     if ($start.event -ne 'started' -or $start.api -ne $FixtureApi -or
@@ -375,6 +379,9 @@ function Assert-PipelineSceneFields($Events, [string]$FixtureApi = 'dx11') {
             $end.event -ne 'finished' -or $end.api -ne $FixtureApi -or $end.scene_fields_frames -ne $end.frames -or
             $end.scene_fields_resets -lt 1 -or $end.frames -le $end.scene_fields_resets) {
         throw 'Missing scene submissions or consecutive frames.'
+    }
+    if ($Snorm -and $start.scene_motion_dxgi -ne 13) {
+        throw 'DX12 source did not create an R16G16B16A16_SNORM motion target.'
     }
 }
 

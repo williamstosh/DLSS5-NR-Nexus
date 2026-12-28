@@ -38,6 +38,9 @@ struct DepthSchedule {
   bool reversed = false;
   bool camera = false;
   bool mapped_camera = false;
+  bool snorm_motion = false;
+
+  DXGI_FORMAT MotionFormat() const { return snorm_motion ? DXGI_FORMAT_R16G16B16A16_SNORM : DXGI_FORMAT_R16G16_FLOAT; }
 
   uint32_t SampleCount() const { return samples ? samples : 1; }
   double NearDepth() const { return (reversed ? 0.8 : 0.2) * viewport_max; }
@@ -164,6 +167,7 @@ struct DepthScene {
 
   uint32_t generation = 0;
   uint32_t camera_frames = 0;
+  DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
   uint32_t samples = 1;
   bool bound = false;
   DepthAction performed = DepthAction::NONE;

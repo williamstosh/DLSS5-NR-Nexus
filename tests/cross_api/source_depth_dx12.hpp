@@ -57,12 +57,14 @@ class Dx12DepthScene : public DepthScene {
         .Format = DXGI_FORMAT_R24G8_TYPELESS, .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
     if (fields) {
       auto vectors = desc;
-      vectors.Format = DXGI_FORMAT_R16G16_FLOAT;
+      vectors.Format = schedule.MotionFormat();
       vectors.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
       motion_.Reset();
       CheckHr(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &vectors,
                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
                                                IID_PPV_ARGS(&motion_)), "CreateCommittedResource(DX12 motion)");
+      motion_format = motion_->GetDesc().Format;
+      Check(motion_format == vectors.Format, "unexpected DX12 motion target format");
       motion_rtv_ = rtv_->GetCPUDescriptorHandleForHeapStart();
       motion_rtv_.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
       device->CreateRenderTargetView(motion_.Get(), nullptr, motion_rtv_);
@@ -175,7 +177,7 @@ class Dx12DepthScene : public DepthScene {
     pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     pso.NumRenderTargets = fields ? 2u : 1u;
     pso.RTVFormats[0] = BufferFormat(signal);
-    if (fields) pso.RTVFormats[1] = DXGI_FORMAT_R16G16_FLOAT;
+    if (fields) pso.RTVFormats[1] = schedule.MotionFormat();
     pso.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
     pso.SampleDesc.Count = 1;
     if (schedule.enabled) {

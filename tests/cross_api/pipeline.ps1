@@ -36,6 +36,7 @@ param(
     [ValidateRange(1,2)][int]$SourceDepthDX11,
     [switch]$DepthScene,
     [switch]$SceneFields,
+    [switch]$SceneMotionSnorm,
     [switch]$DepthCamera,
     [switch]$MappedDepthCamera,
     [ValidateRange(0,1)][int]$CameraPhase = -1,
@@ -385,6 +386,7 @@ try {
     if ($DevDepthDX10) { $request.dev_depth_dx10 = 'cpu' }
     if ($SourceDepthDX11) { $request.source_depth_dx11 = $SourceDepthDX11 }
     if ($SceneFields) { $request.scene_fields = Get-PipelineSceneName $sourceApi }
+    if ($SceneMotionSnorm) { $request.scene_motion_format = 'R16G16B16A16_SNORM' }
     if ($DevDepthDX11 -or $DevDepthDX11Gpu) { $request.dev_depth_dx11 = $(if ($DevDepthDX11Gpu) { 'gpu' } else { 'cpu' }) }
     if ($hotArgs.Count) { $request.hot_settings = $HotSettings }
     if ($ObserveRebind) { $request.observe_rebind = $true }
@@ -448,7 +450,7 @@ try {
         Assert-PipelineAutoResize $events ([IO.File]::ReadLines((Join-Path $directory 'source.csv'))) $AbruptAt `
             $ResizeAt $ResizeRestoreAt $UseStartupResizeStyle.IsPresent
     }
-    if ($SceneFields) { Assert-PipelineSceneFields $events $sourceApi }
+    if ($SceneFields) { Assert-PipelineSceneFields $events $sourceApi $SceneMotionSnorm.IsPresent }
     if ($DepthScene) {
         Assert-PipelineDepthScene $events $DepthGapAt $DepthGapFrames $ResizeAt $DepthGapAction `
             $DepthClearBeforePresent.IsPresent $DepthViewportMax $DepthComplementary.IsPresent `

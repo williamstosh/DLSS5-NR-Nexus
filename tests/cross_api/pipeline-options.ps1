@@ -35,6 +35,8 @@ try {
                        @{ Api='dx12'; SourceDepthDX11=1 }, @{ Api='dx12'; DepthScene=$true; DepthSamples=4 },
                        @{ Api='dx10'; SceneFields=$true }, @{ SceneFields=$true; DepthScene=$true },
                        @{ Api='dx12'; SceneFields=$true; DepthScene=$true; DepthCamera=$true },
+                       @{ Api='dx12'; SceneMotionSnorm=$true },
+                       @{ Api='vk'; SceneFields=$true; SceneMotionSnorm=$true },
                        @{ Signal='hdr10'; SceneFields=$true }, @{ SceneFields=$true; SwitchAt=10 },
                        @{ DepthCamera=$true }, @{ Api='gl'; DepthScene=$true; DepthCamera=$true },
                        @{ DepthScene=$true; MappedDepthCamera=$true },
@@ -112,6 +114,18 @@ try {
     }
     Assert-PipelineSceneFields @(@{event='started';api='dx12';scene_fields='dx12-mrt'},
         @{event='finished';api='dx12';frames=42;scene_fields_frames=42;scene_fields_resets=2}) dx12
+    $snorm = & $inspect -OutputDirectory $directory -Api dx12 -Architecture x86 -SceneFields `
+        -SceneMotionSnorm -DepthScene
+    if (($snorm.arguments -join ' ') -cne '--scene-fields --scene-motion-snorm --depth-scene') {
+        throw 'DX12 SNORM should change only the fixture motion target.'
+    }
+    $snormEvents = @(@{event='started';api='dx12';scene_fields='dx12-mrt';scene_motion_dxgi=13},
+                     @{event='finished';api='dx12';frames=42;scene_fields_frames=42;scene_fields_resets=2})
+    Assert-PipelineSceneFields $snormEvents dx12 $true
+    $snormEvents[0].scene_motion_dxgi = 34
+    $rejected = $false
+    try { Assert-PipelineSceneFields $snormEvents dx12 $true } catch { $rejected = $true }
+    if (!$rejected) { throw 'DX12 RG16F cannot establish an SNORM source.' }
     $vkFields = & $inspect -OutputDirectory $directory -Api vk -Architecture x86 -SceneFields
     if (($vkFields.arguments -join ' ') -cne '--scene-fields' -or $vkFields.source -match 'Depth|Scene') {
         throw 'Vulkan MRT scene must only change the source application.'

@@ -601,6 +601,9 @@ int RunSource(int argc, wchar_t** argv) {
       } else if (option == L"--scene-fields") {
         Check(!scene_fields, "duplicate --scene-fields");
         scene_fields = true;
+      } else if (option == L"--scene-motion-snorm") {
+        Check(!depth.snorm_motion, "duplicate --scene-motion-snorm");
+        depth.snorm_motion = true;
       } else if (option == L"--camera-phase") {
         Check(camera_phase == UINT32_MAX, "duplicate --camera-phase");
         camera_phase = number(0, 1);
@@ -728,6 +731,8 @@ int RunSource(int argc, wchar_t** argv) {
     Check(!scene_fields || ((api == L"dx11" || api == L"dx12" || api == L"vk") && signal == Signal::SDR8
                             && (!depth.enabled || api == L"dx12") && !depth.camera && !switch_at && abrupt_at == UINT32_MAX),
           "--scene-fields requires one DX11/DX12/Vulkan SDR8 window and clean exit; optional DX12 depth without camera");
+    Check(!depth.snorm_motion || (scene_fields && api == L"dx12"),
+          "--scene-motion-snorm requires --api dx12 --scene-fields");
     Check(!level10 || api == L"dx10.1", "--dx10-feature-level requires --api dx10.1");
     Check(!auto_resize_client || ((dx10 || api == L"dx11") && !switch_at && !idle_probe),
           "--auto-resize-client requires one DX10, DX10.1 or DX11 window without an idle probe");
@@ -1090,6 +1095,9 @@ int RunSource(int argc, wchar_t** argv) {
     if (scene_fields) {
       const auto* name = api == L"vk" ? "vk-mrt" : api == L"dx12" ? "dx12-mrt" : "ue4-taa";
       std::printf(",\"scene_fields\":\"%s\"", name);
+      if (api == L"dx12") {
+        std::printf(",\"scene_motion_dxgi\":%u", static_cast<unsigned>(scene_depth(renderer.get()).motion_format));
+      }
     }
     if (switch_at) std::printf(",\"switch_at\":%u", switch_at);
     if (auto_resize_client) {
