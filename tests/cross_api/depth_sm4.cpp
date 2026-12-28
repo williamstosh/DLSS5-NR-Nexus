@@ -1,4 +1,5 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#include "../../bridge/scene_legacy_motion.hpp"
 #include "../../bridge/depth_sm4.hpp"
 #include "../../bridge/dx10.hpp"
 
@@ -123,6 +124,7 @@ void Cpu() {
   Capabilities();
   ShaderModel(__bridge_depth_sm4_vs, 1);
   ShaderModel(__bridge_depth_sm4_ps, 0);
+  ShaderModel(__bridge_motion_sm4_ps, 0);
   ShaderModel(__bridge_depth_sm4_ms, 0, 1);
   HANDLE handle = nullptr;
   ComPtr<ID3D11Texture2D> texture;
@@ -315,15 +317,18 @@ struct Sink {
     return true;
   }
 
-  void Verify(const Image& image) {
-    auto& plane = planes[(serial - 1) % SLOT_COUNT];
+  std::vector<uint8_t> Read(Plane& plane) {
     Require(gpu.queue->Wait(fence.Get(), serial), "D3D12 fence wait");
     gpu.Transition(plane.opened.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
     gpu.RecordTextureReadback(plane.opened.Get(), plane.transfer);
     gpu.Transition(plane.opened.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
     gpu.Submit();
     Check(fence->GetCompletedValue() == serial, "fence completion");
-    image.CheckPixels(gpu.ReadTexture(plane.transfer), format == DXGI_FORMAT_R16_FLOAT, reversed, range);
+    return gpu.ReadTexture(plane.transfer);
+  }
+
+  void Verify(const Image& image) {
+    image.CheckPixels(Read(planes[(serial - 1) % SLOT_COUNT]), format == DXGI_FORMAT_R16_FLOAT, reversed, range);
   }
 };
 
@@ -425,6 +430,77 @@ void Multisample(ID3D10Device* game, ID3D10Texture2D* color, Dx10Source& bridge,
   game->ClearState();
 }
 
+// Use the game's emulated FL10.x device and the normal isolated state.
+// Read on the carrier only after the existing cross-API completion point.
+void Motion(ID3D10Device* game, ID3D10Texture2D* color, Dx10Source& bridge, Sink& sink) {
+  namespace legacy = renodx::addons::dlss5::bridge::legacy;
+  legacy::MotionCopy11 convert;
+  Plane output;
+  constexpr UINT W = WIDTH + 4, H = HEIGHT + 3;
+  std::array<std::array<float, 2>, W * H> vectors;
+  for (UINT i = 0; i < vectors.size(); ++i) {
+    vectors[i] = {static_cast<float>(i) / 16.f - 3.f, -static_cast<float>(i + 1) / 128.f};
+  }
+  for (UINT mode = 0; mode < 3; ++mode) {
+    const bool array = mode == 1;
+    const UINT levels = array ? 2u : 1u;
+    const D3D10_TEXTURE2D_DESC desc{.Width = W * levels, .Height = H * levels, .MipLevels = levels, .ArraySize = levels,
+        .Format = array ? DXGI_FORMAT_R32G32_TYPELESS : DXGI_FORMAT_R32G32_FLOAT, .SampleDesc = {1, 0},
+        .BindFlags = static_cast<UINT>(mode == 2 ? D3D10_BIND_RENDER_TARGET : D3D10_BIND_SHADER_RESOURCE)};
+    ComPtr<ID3D10Texture2D> input;
+    ComPtr<ID3D11Texture2D> texture;
+    Require(game->CreateTexture2D(&desc, nullptr, &input), "motion source");
+    Require(input.As(&texture), "motion texture");
+    const legacy::Image image{.width = WIDTH - 1, .height = HEIGHT - 2, .format = DXGI_FORMAT_R32G32_FLOAT,
+                              .subresource = array ? 3u : 0u, .x = 3u - mode, .y = mode + 1u};
+    game->UpdateSubresource(input.Get(), image.subresource, nullptr, vectors.data(), W * sizeof(vectors[0]), 0);
+    const auto draw = [&](ID3D11DeviceContext* context, ID3D11Texture2D*) {
+      ComPtr<ID3D11Device> device;
+      context->GetDevice(&device);
+      if (!output.texture) {
+        const D3D11_TEXTURE2D_DESC target{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+            .Format = DXGI_FORMAT_R16G16_FLOAT, .SampleDesc = {1, 0},
+            .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
+            .MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED};
+        Require(device->CreateTexture2D(&target, nullptr, &output.texture), "shared motion target");
+        ComPtr<IDXGIResource1> resource;
+        HANDLE handle = nullptr;
+        Require(output.texture.As(&resource), "motion handle interface");
+        Require(resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                                             nullptr, &handle), "share motion");
+        const auto hr = sink.gpu.device->OpenSharedHandle(handle, IID_PPV_ARGS(&output.opened));
+        CloseHandle(handle);
+        Require(hr, "D3D12 motion import");
+        output.transfer = sink.gpu.CreateTextureTransfer(output.opened.Get());
+      }
+      ComPtr<ID3D11RenderTargetView> rtv;
+      Require(device->CreateRenderTargetView(output.texture.Get(), nullptr, &rtv), "motion RTV");
+      const float sentinel[]{-32.f, 2.f, 0.f, 0.f};
+      context->ClearRenderTargetView(rtv.Get(), sentinel);
+      Check(convert.Record(context, texture.Get(), image, output.texture.Get()), "motion draw");
+      ComPtr<ID3D11DeviceContext4> commands;
+      Require(context->QueryInterface(IID_PPV_ARGS(&commands)), "motion context");
+      Require(commands->Signal(sink.ready.Get(), ++sink.serial), "signal motion");
+      context->Flush();
+      return true;
+    };
+    Check(bridge.Present(color, &sink, nullptr, draw), "motion submit");
+    const auto bytes = sink.Read(output);
+    for (UINT y = 0; y < HEIGHT; ++y) {
+      for (UINT x = 0; x < WIDTH; ++x) {
+        const auto expected = x < image.width && y < image.height
+            ? vectors[(y + image.y) * W + image.x + x] : std::array{-32.f, 2.f};
+        std::array<uint16_t, 2> value;
+        std::memcpy(value.data(), bytes.data() + (y * WIDTH + x) * sizeof(value), sizeof(value));
+        Check(XMConvertHalfToFloat(value[0]) == expected[0] && XMConvertHalfToFloat(value[1]) == expected[1],
+              "raw motion sign, scale, subresource or active bounds changed");
+      }
+    }
+  }
+  std::cout << "RG32F to shared RG16F typed, array mip, render-only, offsets and signed values passed\n";
+}
+
+
 void Exercise(d3d12_test::Gpu& gpu, bool hardware, bool ten_one, bool debug) {
   ComPtr<IDXGIAdapter> adapter;
   const auto luid = gpu.device->GetAdapterLuid();
@@ -497,6 +573,7 @@ void Exercise(d3d12_test::Gpu& gpu, bool hardware, bool ten_one, bool debug) {
               << " frames=" << sink.serial << " typed, direct, pre-clear, ranges, state passed\n";
     if (ten_one) Multisample(game.Get(), color.Get(), bridge, sink);
   }
+  Motion(game.Get(), color.Get(), bridge, sink);
   game->ClearState();
   if (debug) {
     ComPtr<ID3D11InfoQueue> info11;

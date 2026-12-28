@@ -30,6 +30,7 @@ $output = Initialize-TestOutput $OutputDirectory
 try {
     $env:TEMP = $env:TMP = $env:TMPDIR = $output
     $inputs = [ordered]@{ mode=$mode; debug=[bool]$DebugLayer; converter=(Get-FileHash -LiteralPath (Join-Path $root 'bridge/depth_sm4.hpp')).Hash }
+    $inputs.motion = (Get-FileHash -LiteralPath (Join-Path $root 'bridge/scene_legacy_motion.hpp')).Hash
     $inputs.test = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'depth_sm4.cpp')).Hash
     $inputs.context = (Get-FileHash -LiteralPath (Join-Path $root 'bridge/dx10.hpp')).Hash
     New-CrossApiDepthShaders $output $hostSrc $ToolRoot $EmbedTool $inputs -BuildMissingTool:$buildMissingTool -Sm4

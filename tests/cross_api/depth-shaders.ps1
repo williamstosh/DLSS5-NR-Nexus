@@ -35,6 +35,7 @@ function New-CrossApiDepthShaders {
     }
     if ($Sm4) {
         $targets.bridge_depth_sm4_vs = 'vs_4_0'
+        $targets.bridge_motion_sm4_ps = 'ps_4_0'
         $targets.bridge_depth_sm4_ps = 'ps_4_0'
         $targets.bridge_depth_sm4_ms = 'ps_4_1'
     }
