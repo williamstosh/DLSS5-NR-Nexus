@@ -275,6 +275,13 @@ class NnmConfigHarness {
             modern=svc.Open(exe,version,modernIni);
             Check(newSettings.All(pair=>Field(modern,pair.Key).Value==pair.Value),"read actual current UI, Boost and scene requests back");
             Check(!Field(modern,"NRReflexBoost").SlotManaged&&!Field(modern,"UiAnimations").SlotManaged&&Field(modern,"NRScenePictureLayers").SlotManaged&&Field(modern,"NRSceneInterfaceStands").SlotManaged,"actual non-Slot UI/Boost and managed Scene ownership");
+            var portable=Path.Combine(root,"uiux-portable.nrnexus.json");
+            svc.ExportPreset(modern,portable,"full");
+            var portableSettings=NnmConfigService.Obj(NnmConfigService.Obj(new JavaScriptSerializer().DeserializeObject(File.ReadAllText(portable)))["settings"]);
+            Check(!portableSettings.ContainsKey("NRReflexBoost")&&!portableSettings.ContainsKey("NRFullscreenMode")&&portableSettings.ContainsKey("UiAnimations")&&portableSettings.ContainsKey("UiGamepadMenuChord"),"Full preset follows runtime sharing scope, not local-only settings");
+            File.WriteAllText(portable,"{\"format\":\"nr-nexus-preset\",\"schema_version\":1,\"scope\":\"full\",\"settings\":{\"NRReflexBoost\":false,\"NRFullscreenMode\":0,\"UiAnimations\":true,\"Bridge.Enabled\":false}}");
+            var importedUi=svc.ImportPreset(modern,portable);
+            Check(importedUi.Count==1&&importedUi["UiAnimations"]=="1"&&!modern.ImportedUnknown.ContainsKey("Bridge.Enabled"),"local-only keys stay out of imported shared presets");
             var recipe=svc.PresetValues(modern,"official_balanced");
             Check(!recipe.ContainsKey("UiAnimations")&&!recipe.ContainsKey("UiGamepadMenuChord")&&!recipe.ContainsKey("NRReflexBoost"),"official slot leaves independent UI and Boost untouched");
             Check(svc.Save(modern,recipe).Status=="Saved"&&Field(svc.Open(exe,version,modernIni),"NRReflexBoost").Value=="1","profile apply retains private Boost intent");

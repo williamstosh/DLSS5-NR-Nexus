@@ -21,6 +21,7 @@ namespace NexusSetup
         public List<double> Allowed = new List<double>();
         public Dictionary<string,string> Choices = new Dictionary<string,string>();
         public string BindingKind; public int MinimumButtons;
+        public bool PresetShareable=true;
         public Dictionary<int,string[]> ControllerButtons = new Dictionary<int,string[]>();
     }
     public sealed class NnmConfigPreset
@@ -207,6 +208,7 @@ namespace NexusSetup
                 if(allowed!=null)foreach(var item in allowed)field.Allowed.Add(Convert.ToDouble(item,Inv));
                 var choices=Obj(Get(f,"choices"));if(choices!=null)foreach(var choice in choices)field.Choices[choice.Key]=Str(choice.Value);
                 field.BindingKind=Str(Get(f,"bindingKind"));
+                field.PresetShareable=!Object.Equals(Get(f,"shareable"),false);
                 var buttons=Obj(Get(f,"controllerButtons"));
                 if(buttons!=null){
                     field.MinimumButtons=Convert.ToInt32(Get(f,"minimumButtons"),Inv);
@@ -862,6 +864,7 @@ namespace NexusSetup
         static bool ArchivesGuides(NnmConfigDocument d){return d.Fields.Any(ArchivedGuide);}
         static bool Scope(NnmConfigField f,string scope,int passes)
         {
+            if(!f.PresetShareable)return false;
             if(ArchivedGuide(f))return scope=="full";
             return f.Scope!="internal"&&(scope=="full"||f.Scope=="quality"||scope=="quality-multipass"&&f.Scope=="multipass"&&f.Stage<=passes);
         }
@@ -964,6 +967,7 @@ namespace NexusSetup
                 if(d.UnifiedScene&&Retired(pair.Key))continue;
                 if(archived&&pair.Key=="NRTemporalGuideEstimation")continue;
                 var f=d.Fields.FirstOrDefault(x=>x.Key==pair.Key);
+                if(f!=null&&!f.PresetShareable)continue;
                 if(f==null||f.Availability!="Available"){
                     if(!archived||pair.Key!=GuideKey)d.ImportedUnknown[pair.Key]=pair.Value;
                     continue;

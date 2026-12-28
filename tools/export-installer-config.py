@@ -185,7 +185,8 @@ def export(ref,version):
         # Reflex Boost is an explicit player preference, not part of a
         # portable game/official recipe. The actual Setting still owns the
         # boolean and default; allow the out-of-game editor to save it.
-        if category=="EXCLUDED" and key=="NRReflexBoost": category="GENERAL"
+        local_only=category=="EXCLUDED" and key=="NRReflexBoost"
+        if local_only: category="GENERAL"
         if category=="EXCLUDED" or group=="Diagnostics": continue
         low=resolve(lo,maps,"preset_fields.hpp"); high=resolve(hi,maps,"preset_fields.hpp")
         binding,default,expr=settings.get(key,("",None,""))
@@ -200,6 +201,7 @@ def export(ref,version):
         if kind=="unknown" or default is None: issues.append(key+" "+expr)
         owner="source" if key=="NRFullscreenMode" else "runtime"
         result.append(dict(key=key,label=label,group=group,scope=category.lower(),stage=int(stage or 0),kind=kind,default=default,min=low,max=high,owner=owner))
+        if local_only: result[-1]["shareable"]=False
     # Official presets: extract the actual sparse Template recipe, not a second
     # set of numbers. Conditional statements currently only vary by slot index.
     template=cleaned(texts["profile_templates.hpp"])
@@ -233,9 +235,9 @@ def export(ref,version):
         mode_default = 2 if "FULLSCREEN_AUTO" in texts["bridge/fullscreen_mode.hpp"] else 0
         mode_choices = {"0":"Follow the game","1":"Force borderless fullscreen"}
         if mode_default == 2: mode_choices["2"] = "Auto"
-        result.append(dict(key="NRFullscreenMode",label="Fullscreen mode",group="Display",scope="compatibility",stage=0,kind="integer",default=mode_default,min=0,max=max(1,mode_default),owner="source-or-native",choices=mode_choices))
-        result.append(dict(key="Bridge.Enabled",label="Bridge enabled",group="Display",scope="compatibility",stage=0,kind="boolean",default=True,min=0,max=1,owner="source"))
-        result.append(dict(key="Bridge.UpgradeD3D9",label="Prefer Direct3D 9Ex",group="Display",scope="compatibility",stage=0,kind="boolean",default=False,min=0,max=1,owner="source"))
+        result.append(dict(key="NRFullscreenMode",label="Fullscreen mode",group="Display",scope="compatibility",stage=0,kind="integer",default=mode_default,min=0,max=max(1,mode_default),owner="source-or-native",choices=mode_choices,shareable=False))
+        result.append(dict(key="Bridge.Enabled",label="Bridge enabled",group="Display",scope="compatibility",stage=0,kind="boolean",default=True,min=0,max=1,owner="source",shareable=False))
+        result.append(dict(key="Bridge.UpgradeD3D9",label="Prefer Direct3D 9Ex",group="Display",scope="compatibility",stage=0,kind="boolean",default=False,min=0,max=1,owner="source",shareable=False))
     # Stable presentation labels; the underlying numeric identities are checked
     # against the rule bounds and remain sourced from the runtime declarations.
     choices={"NRPreset":{"1":"Model A","2":"Model B"},
