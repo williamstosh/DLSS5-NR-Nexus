@@ -609,6 +609,7 @@ class VulkanSource {
         return false;
       }
       abandoned.depth.source = {};
+      abandoned.motion.source = {};
       sink->Cancel12(pending_);
       pending_ = {};
       phase_ = CopyPhase::IDLE;

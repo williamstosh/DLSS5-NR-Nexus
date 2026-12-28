@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -208,6 +209,9 @@ struct Sink {
   HANDLE depth_handle = nullptr;
   DXGI_FORMAT depth_format{};
   uint64_t published_depth = 0;
+  ComPtr<ID3D12Resource> motion;
+  HANDLE motion_handle = nullptr;
+  uint64_t published_motion = 0;
   bool published_reversed = false;
   CaptureSlot slot;
   bool busy = false;
@@ -218,6 +222,7 @@ struct Sink {
   bool failed_handle = false;
   ~Sink() {
     if (depth_handle) CloseHandle(depth_handle);
+    if (motion_handle) CloseHandle(motion_handle);
     if (slot.texture_handle) {
       CloseHandle(slot.texture_handle);
     }
@@ -250,6 +255,16 @@ struct Sink {
     }
     return {depth_handle, depth_format, slot.generation};
   }
+  Plane Motion12(const CaptureSlot& color, DXGI_FORMAT dx) {
+    Check(color.index == slot.index && color.value == slot.value && color.texture == texture.Get(), "wrong motion slot");
+    Check(dx == DXGI_FORMAT_R16G16_FLOAT, "unexpected motion format");
+    if (!motion) {
+      ComPtr<ID3D12Device> owner;
+      Check(SUCCEEDED(texture->GetDevice(IID_PPV_ARGS(&owner))), "motion device");
+      motion = Share(owner.Get(), dx, &motion_handle);
+    }
+    return {motion_handle, dx, slot.generation};
+  }
   bool Acquire12(ID3D12Device* owner, uint32_t width, uint32_t height, DXGI_FORMAT dx, CaptureSlot* result) {
     if (busy) return false;
     const auto adapter = owner->GetAdapterLuid();
@@ -276,6 +291,7 @@ struct Sink {
   bool Publish12(const CaptureSlot& completed) {
     Check(completed.value == slot.value && completed.texture == texture.Get(), "bad receipt");
     published_depth = 0;
+    published_motion = 0;
     ++published;
     return true;
   }
@@ -284,6 +300,14 @@ struct Sink {
     if (!Publish12(completed)) return false;
     published_depth = generation;
     published_reversed = reversed;
+    return true;
+  }
+
+  bool Publish12(const CaptureSlot& completed, uint64_t generation, bool reversed, DXGI_FORMAT dx,
+                 uint32_t width, uint32_t height, uint64_t key) {
+    Check(dx == DXGI_FORMAT_R16G16_FLOAT && width == WIDTH && height == HEIGHT, "motion description");
+    if (!Publish12(completed, generation, reversed)) return false;
+    published_motion = key;
     return true;
   }
 
@@ -431,7 +455,9 @@ int main(int argc, char** argv) {
         }
         for (uint32_t frame = 0; frame < 7; ++frame) {
           const auto expected_frames = (frame > 2 ? frame - 1 : frame);
-          if (frame == 3) {
+          // Reacquire the same imports after the failed WSI present before
+          // exercising replacement. A new generation would mask stale data.
+          if (frame == (snapshot.handle ? 4u : 3u)) {
             ++sink.slot.generation;
           }
           for (size_t i = 0; i < data.size(); ++i) {
@@ -488,7 +514,17 @@ int main(int argc, char** argv) {
           // With no shader the R32 reversed, matching-size case must take the direct path.
           std::span<const uint8_t> shader = __vk_bridge_depth;
           if (!half && frame == 4) shader = {};
-          Check(source.Present(&queue, &window, &sink, pattern.input, shader), "record transfer");
+          // Motion is an opaque RG16F candidate. Reuse the same four-byte
+          // transfer source to verify publication and cancellation byte for byte.
+          VulkanMotionCandidate candidate;
+          if (snapshot.handle && (frame == 1 || frame == 2)) {
+            candidate = {.buffer = upload, .format = VK_FORMAT_R16G16_SFLOAT, .extent = {WIDTH, HEIGHT},
+                .row_bytes = WIDTH * 4, .generation = 200u + frame, .hold = std::make_shared<unsigned>(frame)};
+          }
+          const std::weak_ptr<void> motion_lease = candidate.hold;
+          Check(source.Present(&queue, &window, &sink, pattern.input, shader, candidate), "record transfer");
+          candidate.hold.reset();
+          if (candidate.buffer) Check(!motion_lease.expired(), "pending transfer owns the observed motion lease");
           Check(!source.FinishPresent(&queue, &window, &sink), "published before host submit");
           Check(sink.published == expected_frames, "unexpected early publication");
           if (frame == 2) {
@@ -519,6 +555,7 @@ int main(int argc, char** argv) {
             }
             Check(sink.cancelled == 2 && sink.published == expected_frames
                 && sink.ready->GetCompletedValue() < sink.slot.value, "abandoned copy retirement");
+            Check(motion_lease.expired(), "discarded copy retires its motion lease with the color slot");
             sink.busy = false;
             continue;
           }
@@ -543,6 +580,12 @@ int main(int argc, char** argv) {
             Check(!std::memcmp(row, data.data() + y * stride, stride), "pixel mismatch");
           });
           Check(sink.published_depth == pattern.input.generation, "missing or stale depth receipt");
+          Check(sink.published_motion == candidate.generation, "missing motion or stale candidate after cancellation");
+          if (candidate.buffer) {
+            Sink::Readback(sink.motion.Get(), [&](const uint8_t* row, uint32_t y) {
+              Check(!std::memcmp(row, data.data() + y * stride, stride), "raw motion pixels at the color receipt");
+            });
+          }
           if (pattern.input.buffer) {
             Check(sink.depth && sink.published_reversed == pattern.input.reversed, "wrong depth direction");
             Sink::Readback(sink.depth.Get(), [&](const uint8_t* row, uint32_t y) {
@@ -555,6 +598,8 @@ int main(int argc, char** argv) {
         if (snapshot.handle) {
           storage.destroy_resource(snapshot);
           Check(depth_frames == 4, "depth frame coverage");
+          std::printf("NATIVE_GPU VulkanMotion sync=%s bytes=ok abandoned=retired same_slot=clean\n",
+                      semaphore ? "external" : "local");
           std::printf("NATIVE_GPU VulkanDepth sync=%s target=%s D16=%s D24=%s D32=forward+%s "
                       "size=%ux%u verified_pixels=%u\n",
               semaphore ? "external" : "local", semaphore ? "R16" : "R32",
