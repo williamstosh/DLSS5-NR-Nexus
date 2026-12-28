@@ -727,6 +727,11 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
             "a source cut keeps current object guides and actual depth without carrying the previous camera");
     }
   }
+  // Local inputs are destroyed before the earlier-declared producer. Drain
+  // its tail and the same direct queue before leaving the fixture.
+  producer.WaitForRetirement();
+  gpu.Submit();
+  std::cout << "PASS WARP Carrier current masked and dense motion on reset, with independent phase and depth\n";
   std::cout << "PASS WARP Carrier motion-only, mixed owners, jitter, active extent and read completion\n";
   std::cout << "PASS WARP Carrier early and late scene reprojection from a single depth read\n";
   std::cout << "PASS WARP Carrier R16/R32 near-one normalization, source release and same-frame motion supplement\n";
