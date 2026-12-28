@@ -2333,6 +2333,7 @@
       "id": "temporal-dlss-mfg",
       "state": "ready",
       "intent": ["NRIndependentFGBackend", "NRDLSSMFGModel", "NRDLSSMFGMultiplier", "NRIndependentVFGModel", "NRIndependentFGFrayxelQuality", "NRIndependentFGFrayxelHudProtection", "NRDLSSMFGDynamic", "NRDLSSMFGDynamicTarget", "NRDLSSMFGDynamicMaximum", "NRStreamlineLimiter", "NRStreamlineLimitFps"],
+      "globalIntent": ["NRReflexBoost"],
       "commands": [],
       "producer": "NVIDIA and XeFG use the edited base and corresponding camera, depth and motion from Nexus or the game. VFG and Frayxel use consecutive color frames without motion or depth estimation. The host supplies 1x1 placeholder motion and depth tags to Streamline.",
       "consumer": "One Streamline owner consumes each base with NVIDIA inference or matching XeFG, VFG or Frayxel phases. Frayxel records the requested phase group from one history pair, accepts the matching SDK IDs and valid mask, and retires producer outputs after their reader fence. VFG snapshots the selected mode when accepting a pair and can start work from the same simulation token. On supported D3D12 output devices, including DX11 and Vulkan bridges, it keeps one CUDA-in-Graphics context across rate changes, with an independent CUDA context as fallback. The provider copies packed VFG buffers by footprint when formats match and no GUI composition is needed. Otherwise it receives staged textures. When the DX12 game owns Streamline, its verified FG input can use the Nexus XeSS or Frayxel recorder on the game's proven evaluation queues.",
@@ -2341,6 +2342,8 @@
       "fallback": "The game retains its original output on startup failure. A missing frame input leaves the base in place. An incomplete VFG group submits only the base. A busy proxy retries the base without resubmitting generated phases and protects packed buffers until the provider finishes reading them.",
       "sources": [
         ["dlssnr.hpp", "inline constexpr Setting kSetDlssMfgModel{"],
+        ["dlssnr.hpp", "inline constexpr Setting kSetReflexBoost{"],
+        ["temporal/xefg_streamline_host.hpp", "if (result != sl::Result::eOk && boost && !game_reflex_) {"],
         ["dlssnr.hpp", "inline temporal_backend::dlss_mfg::DynamicOptions ReadDlssMfgDynamic()"],
         ["temporal/dlss_mfg_live_rate.hpp", "constexpr std::optional<uint32_t> ReflexLimit("],
         ["temporal/dlss_mfg_live_rate.hpp", "constexpr DynamicOptions ResolveNativeDynamicIntent("],

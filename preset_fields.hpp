@@ -204,6 +204,7 @@ inline const std::vector<FieldRule>& FieldRules() {
       {.key = ui::independent_fg_panel::kXeFGStreamlineKey, .label = "Streamline pacing (experimental)", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       // Keep the explicit per-game opt-in when importing picture presets.
       {.key = "NRNativeReflexToXeLL", .label = "Use XeLL instead of Reflex (experimental)", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::EXCLUDED},
+      {.key = "NRReflexBoost", .label = "Reflex Boost", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::EXCLUDED},
       {.key = ui::independent_fg_panel::kVfgMultiplierKey, .label = "NVIDIA VFG multiplier", .group = "Frame generation", .minimum = ui::independent_fg_panel::kMinVfgMultiplier, .maximum = ui::independent_fg_panel::kMaxVfgMultiplier, .category = FieldRule::COMPATIBILITY},
       {.key = ui::independent_fg_panel::kVfgDynamicKey, .label = "Dynamic", .group = "Frame generation", .minimum = 0, .maximum = 1, .category = FieldRule::COMPATIBILITY},
       {.key = ui::independent_fg_panel::kVfgDynamicMaximumKey, .label = "Maximum FG multiplier", .group = "Frame generation", .minimum = ui::independent_fg_panel::kMinVfgMultiplier, .maximum = ui::independent_fg_panel::kMaxVfgMultiplier, .category = FieldRule::COMPATIBILITY},

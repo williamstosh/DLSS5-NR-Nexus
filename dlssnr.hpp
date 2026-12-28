@@ -37248,6 +37248,8 @@ inline constexpr Setting kSetXeFGTensorCore{
 inline std::atomic_bool native_reflex_to_xell{false};
 inline constexpr Setting kSetNativeReflexToXeLL{
     "NRNativeReflexToXeLL", &native_reflex_to_xell, false, SettingEffect::kNone};
+inline constexpr Setting kSetReflexBoost{
+    "NRReflexBoost", &temporal_backend::standalone_xefg::streamline::private_reflex_boost, false, SettingEffect::kNone};
 inline constexpr Setting kSetXeFGPresentPacing{
     presets::XEFG_PRESENT_PACING_KEY, &standalone_xefg_present_pacing, defaults::kStandaloneXeFGPresentPacing, SettingEffect::kNone};
 inline constexpr Setting kSetXeFGHighMultiplierPacing{
@@ -37884,7 +37886,7 @@ inline constexpr const Setting* kFrameGenerationSettings[] = {
     &kSetIndependentVfgMultiplier, &kSetIndependentVfgModel, &kSetIndependentVfgInferenceBackend, &kSetIndependentVfgFlowShortSide, &kSetFrayxelQuality, &kSetFrayxelHudProtection,
     &kSetIndependentVfgDynamic, &kSetIndependentVfgDynamicMaximum, &kSetIndependentFgDynamicTarget,
     &kSetIndependentXeFGDynamic, &kSetIndependentXeFGDynamicMaximum,
-    &kSetXeFGTensorCore, &kSetNativeReflexToXeLL,
+    &kSetXeFGTensorCore, &kSetNativeReflexToXeLL, &kSetReflexBoost,
     &kSetIndependentVfgTargetLimit, &kSetIndependentXeFGTargetLimit,
     &kSetXeFGInterpolations, &kSetXeFGPresentPacing, &kSetXeFGDx11CopyOrder, &kSetXeFGDisplayQueuePriority, &kSetXeLLOutputFps,
     &kSetXeFGHighMultiplierPacing, &kSetIndependentFgOutputFps,
@@ -41346,6 +41348,34 @@ inline void DrawFrameGenerationSettings(reshade::api::effect_runtime* runtime, c
     EditTemporalIntegerSetting(id, setting, 0, panel::kMaxOutputFps, false, shown);
   };
   const bool streamline_owner = actual.owner == panel::Owner::NEXUS_DLSS_MFG;
+  namespace reflex = temporal_backend::standalone_xefg::streamline;
+  if (streamline_owner || actual.dlss_game_streamline) {
+    uint32_t receipt = 0;
+    if (reflex::Host::Owned() && !actual.dlss_game_streamline) {
+      receipt = reflex::reflex_receipt.load(std::memory_order_acquire);
+    } else if (actual.dlss_game_streamline) {
+      const auto game = temporal_backend::sl_game::device_sleep.load(std::memory_order_acquire);
+      if (game.known) receipt = (game.enabled ? (game.boost ? reflex::REFLEX_BOOST : reflex::REFLEX_ON)
+                                             : reflex::REFLEX_OFF) | reflex::REFLEX_GAME_MODE;
+    }
+    const auto mode = receipt & ~reflex::REFLEX_GAME_MODE;
+    const bool inherited = (receipt & reflex::REFLEX_GAME_MODE) != 0 || actual.dlss_game_streamline;
+    ui::RowLabel("NVIDIA Reflex", nullptr, true);
+    const char* applied = (mode == reflex::REFLEX_BOOST ? "On + Boost" : mode == reflex::REFLEX_ON ? "On"
+        : mode == reflex::REFLEX_OFF ? "Off" : "Pending confirmation");
+    ImGui::TextWrapped("%s · %s", ui::Tr(applied), ui::Tr(inherited ? "Game mode" : "Nexus mode"));
+    if (streamline_owner && !inherited) {
+      ToggleSetting(text, kSetReflexBoost, "Reflex Boost",
+          "Private Streamline pacing keeps Reflex enabled. Boost is optional; game-owned Reflex settings are preserved.", true);
+      if (kSetReflexBoost.Get() != 0.f && mode == reflex::REFLEX_ON) {
+        ImGui::TextWrapped("%s", ui::Tr("Boost not applied; Reflex remains On."));
+      }
+    }
+  } else if (xefg_window && intel) {
+    ui::RowLabel("Intel XeLL");
+    ImGui::TextWrapped("%s", ui::Tr(intel->settings.xell_mode_valid
+        ? (intel->settings.xell_low_latency_configured ? "On" : "Off") : "Pending confirmation"));
+  }
   ui::RowLabel(streamline_owner ? "Current limit setting" : "Current output limit", nullptr, true);
   if (streamline_owner) {
     const auto& live = actual.dlss_rate;
@@ -48221,6 +48251,7 @@ inline void LoadConfiguration() {
     sr::unified_ratio.store(true);
   }
   load_explicit_setting(&kSetNativeReflexToXeLL);
+  load_explicit_setting(&kSetReflexBoost);
   const auto input_request = fg::input::ReadRequest(requested_fg_input.load(std::memory_order_relaxed));
   // Carrier cannot bind the other process's SDK. Preserve the preference.
   const bool game_hooks = hooks_enabled && !bridge::IsCarrierProcess();

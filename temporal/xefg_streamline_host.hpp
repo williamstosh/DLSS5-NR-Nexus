@@ -52,6 +52,13 @@ namespace renodx::addons::dlss5::temporal_backend::standalone_xefg::streamline {
 
 using Microsoft::WRL::ComPtr;
 
+// Private Streamline pacing requires Reflex; only the independent Boost
+// preference changes. A game's accepted mode remains authoritative.
+inline std::atomic_bool private_reflex_boost{false};
+inline std::atomic_uint32_t reflex_receipt{0};
+inline constexpr uint32_t REFLEX_OFF = 1, REFLEX_ON = 2, REFLEX_BOOST = 3, REFLEX_GAME_MODE = 4;
+
+
 struct Texture {
   ID3D12Resource* texture = nullptr;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
@@ -1013,6 +1020,8 @@ class Host : public ngx_serial::Dx12CoreLease::Streamline {
     refused_limit_.reset();
     supports_dynamic_ = false;
     reflex_state_ = ReflexState::OFF;
+    reflex_receipt.store(0, std::memory_order_release);
+    local_boost_refused_ = false;
     color_only_pacing_ = false;
     game_reflex_yielded_ = false;
     game_reflex_through_ = {};
@@ -1115,7 +1124,10 @@ class Host : public ngx_serial::Dx12CoreLease::Streamline {
     if (game_reflex_) update.emplace(reflex_options_);
     const auto original = (enabled && game_reflex_ ? sl_game::game_limit_us.load(std::memory_order_acquire) : 0u);
     const auto requested = dlss_mfg::AdditionalLimit(original, configured);
-    const auto boost = enabled && game_reflex_ && sl_game::game_boost.load(std::memory_order_acquire);
+    const bool requested_boost = private_reflex_boost.load(std::memory_order_acquire);
+    if (!requested_boost) local_boost_refused_ = false;
+    bool boost = enabled && (game_reflex_ ? sl_game::game_boost.load(std::memory_order_acquire)
+                                        : requested_boost && !local_boost_refused_);
     if (requested != refused_limit_ || boost != boost_) refused_limit_.reset();
     const auto limit = (refused_limit_ ? original : requested.value_or(original));
     const auto state = (enabled ? ReflexState::ACTIVE : ReflexState::OFF);
@@ -1142,6 +1154,14 @@ class Host : public ngx_serial::Dx12CoreLease::Streamline {
       return update ? update->ApplyOutput(options, extra_us()) : reflex_options_(options);
     };
     auto result = apply();
+    if (result != sl::Result::eOk && boost && !game_reflex_) {
+      // The optional Boost request is not a generation or frame-pacing gate.
+      // Keep the already usable ordinary Reflex mode and the existing cap.
+      local_boost_refused_ = true;
+      options.mode = sl::ReflexMode::eLowLatency;
+      boost = false;
+      result = apply();
+    }
     if (result != sl::Result::eOk && requested && limit != original) {
       // A rejected cap must not disable simulation markers or generation.
       refused_limit_ = requested;
@@ -1151,6 +1171,8 @@ class Host : public ngx_serial::Dx12CoreLease::Streamline {
     if (result == sl::Result::eOk) {
       reflex_state_ = state;
       boost_ = boost;
+      reflex_receipt.store((enabled ? (boost ? REFLEX_BOOST : REFLEX_ON) : REFLEX_OFF)
+          | (game_reflex_ ? REFLEX_GAME_MODE : 0), std::memory_order_release);
       limit_us_ = options.frameLimitUs;
       publish();
       // Reconfiguring a yielded device on a late source cannot take a
@@ -1405,7 +1427,7 @@ class Host : public ngx_serial::Dx12CoreLease::Streamline {
   static inline std::atomic<AdapterLimit> queried_limit_{};
   static inline std::atomic_bool owned_{false};
   static inline std::atomic_bool game_interposer_{false};
-  bool game_reflex_ = false, boost_ = false;
+  bool game_reflex_ = false, boost_ = false, local_boost_refused_ = false;
   WindowInput input_;
   UINT ping_message_ = 0;
   DWORD attempted_receiver_ = 0;
