@@ -1384,8 +1384,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
             "the Quality guide shows the unmodified Balanced profile on a fresh synthetic game");
     }
     if (scenario.action != "doc-default" && scenario.action != "r7-common"
+        && runtime::ui_menu_page != static_cast<int>(ui::menu_navigation::Page::OVERVIEW)
         && !hdr_snapshot && !edit_reuse_snapshot && !synthetic_window && !updates_snapshot && !carrier_snapshot && !fg_runtime) {
-      // The manager inherits the page's fold scope; keep its custom tools folded until explicitly clicked.
+      // Settings pages expose the fold toolbar; Overview deliberately has none.
       click(find(collapsed ? "collapse_all" : "expand_all"));
     }
     settle();
@@ -1608,7 +1609,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
               "the Chinese Quality page labels the neural rendering switch in Chinese");
       }
     }
-    std::string interaction = (scenario.action == "doc-default" ? "production default folds" : "real expand_all/collapse_all button");
+    std::string interaction = (scenario.action == "doc-default" || production_page == ui::menu_navigation::Page::OVERVIEW ? "production default folds" : "real expand_all/collapse_all button");
     const auto restart_line = std::string(ui::Tr("Restart required")) + ": " + ui::Tr("FG algorithm");
     const auto shows_temporal_text = [&](const std::string& phrase) {
       return std::ranges::any_of(rendered_text, [&](const auto& text) { return text.text == phrase; });
