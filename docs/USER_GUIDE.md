@@ -100,18 +100,20 @@ Bridge sends the final image with the HUD to Carrier and leaves the game EXE unc
 | Change NR order | **NR passes before DLSS SR** and **NR passes before VSR** share one setting. With two Present passes, **0** runs both after upscaling, **1** runs one on each side and **2** runs both first. |
 | Frame generation | Bridge receives the final image. Use **Nexus FG**, or leave **Auto** in the development build. In v2.3.0 turn on optical flow for motion-based models. VFG and Frayxel-FG can use color alone. |
 
-**Game depth (experimental).** For DX9, DX10/10.1, DX11 and OpenGL, open **Source compatibility (experimental) → Game depth** in Carrier. Look under **Quality** in v2.3.0 or **General** in the development build. Each API defaults to **Off**. Choose **Auto** (FP16 preferred) and restart the game.
+**Game depth in Carrier.** In the development build, use **General → Scene data → [Scene Feed](#en-scene-feed)**. It starts on. NR and compatible frame generation algorithms can use game depth with SR off. Carrier can combine it with motion from a different source.
 
-In v2.3.0 this option serves Present DLSS SR. In the development build, NR and compatible FG algorithms can use game depth even with SR off. [Scene Feed](#en-scene-feed) selects motion and depth separately. When game motion is missing, Carrier can pair estimated motion with the available depth.
-
-| Development build | What Carrier can use |
+| Scene Feed | What happens in the development build |
 | --- | --- |
-| **Game depth** enabled | The selected DX9Ex, DX10/10.1, DX11 or OpenGL path can still supply depth with Scene Feed off. |
-| **Scene Feed** enabled | Compatible DX11, DX12 and Vulkan games can provide motion and depth automatically. On DX11, Scene Feed can also find depth without a temporal anti-aliasing pass. Some DX9Ex, DX10/10.1, DX11, DX12 and Vulkan games can also supply camera data for motion reconstruction with depth. |
+| **On** | Carrier requests only the missing inputs. Compatible DX9Ex, DX10/10.1, DX11, DX12, Vulkan and OpenGL paths can supply depth. Some games also provide camera data for motion reconstruction. |
+| **Off** | Bridge stops looking for game depth and motion. Color transfer, direct SDK inputs and supported motion estimation remain available. |
+
+On DX9Ex, DX10/10.1, DX11 and OpenGL, **General → Source compatibility (experimental) → Depth precision** changes the transfer format on the next launch. **Auto** prefers FP16 and can use FP32. **FP32** requests 32-bit depth. An old **Off** setting migrates to automatic precision. Only **Scene Feed** controls discovery.
+
+In v2.3.0, use **Quality → Source compatibility (experimental) → Game depth → Auto** and restart. That version defaults to **Off** and supplies depth only to Present DLSS SR.
 
 Support is experimental and varies by game. Open the [runtime monitor](#en-capture) to check motion and depth for each feature. Resolving multisampled depth can increase GPU load.
 
-**Auto** prefers FP16 and can fall back to FP32. **FP32** uses only 32-bit depth. **Off** (default) disables this independent depth transfer. DX9 needs the accelerated 9Ex path and a readable single-sample depth surface. DX10 requires the shared-context route; feature level 10.1 or higher can also read 2×, 4× or 8× MSAA at quality level 0. DX11 can retain single-sample depth before the game clears it. The development build does the same automatically on compatible DX9Ex paths.
+DX9 needs the accelerated 9Ex path and a readable single-sample depth surface. DX10 requires the shared-context route; feature level 10.1 or higher can also read 2×, 4× or 8× MSAA at quality level 0. DX11 can retain single-sample depth before the game clears it. The development build does the same automatically on compatible DX9Ex paths.
 
 **RHI installation (upcoming).** Until a Bridge-capable RHI version is published, follow the manual installation below. The new RHI integration will select the appropriate converter when needed and install it with NR Nexus from the same **Neural Rendering → NR Nexus** entry. Verify the actual game EXE; no separate API Upgrades step is needed for the recommended route. Under **Display**, **DPI awareness** applies only to direct EXE launches through RHI. For DX9, try **D3D9Ex acceleration** for resource sharing. Turn it off if rendering breaks.
 
@@ -359,7 +361,7 @@ Tested in games on RTX 5090 D: DX11 HDR10, DX12 HDR10/scRGB and Vulkan HDR10. In
 <a id="en-scene-feed"></a>
 #### Use game motion and depth with Nexus Scene Feed
 
-**In development after v2.3.0.** Open **General → Scene data**. **Scene Feed** starts on. It looks for usable game resources and can reconstruct motion or [replace compatible TAA or embedded FSR 2 passes](#en-unified-sr). Turning it off stops discovery and motion reconstruction and returns those passes to the game. Direct game and mod inputs, independently enabled [Bridge game depth](#en-bridge-preview) and supported estimation remain available.
+**In development after v2.3.0.** Open **General → Scene data**. **Scene Feed** starts on. It looks for usable game resources and can reconstruct motion or [replace compatible TAA or embedded FSR 2 passes](#en-unified-sr). Turning it off stops discovery, including [Bridge game depth](#en-bridge-preview), discards learned inputs and returns those passes to the game. Direct game and mod inputs, color transfer and supported estimation remain available.
 
 | Step | What Nexus uses |
 | --- | --- |
@@ -375,10 +377,10 @@ NR, SR and FG can use different sources in the same frame. Moving an NR pass lea
 | *Resident Evil 4* (2023) · DX12, embedded FSR 2 | With external mods isolated, 4K borderless mode and FSR 2 Performance, NR and XeSS-FG used game motion and depth with unified SR on and off. The DLSS input was 1920 × 1080. |
 | *The Bridge Curse* · DX12, FSR 2 replaced with DLSS | NR received game motion and depth before SR and at Present. |
 | *Baldur's Gate 3* · Vulkan, native DLSS | Both Present and Lite's Before SR pass used game motion and depth. |
-| *Portal 2* · 32-bit Bridge | With SR off, NR and XeSS-FG used game depth in both tests. DX9Ex used NVIDIA Optical Flow with **Game depth** on and MSAA off. Vulkan used camera-based motion reconstruction with **Scene Feed** on and 4× MSAA. |
-| *Just Cause 2* · 32-bit DX10.1 Bridge | With SR off and **Game depth** on, NR and XeSS-FG used depth throughout the sample. Motion came from NVIDIA Optical Flow or camera reconstruction. The benchmark did not exit normally. |
-| *Tomb Raider* (2013) · 32-bit DX11 Bridge | In the 4K benchmark, **Scene Feed** supplied game depth and motion reconstructed from the camera to NR and XeSS-FG with SR on or off. At 1:1, DLAA used the same inputs. The separate **Game depth** option also worked with NVIDIA Optical Flow. |
-| *Xonotic* · 32-bit OpenGL Bridge | With **Game depth** enabled and SR off, NR and XeSS-FG kept using depth when Scene Feed was turned off. |
+| *Portal 2* · 32-bit Bridge | With SR off, NR and XeSS-FG used game depth in both tests. DX9Ex used NVIDIA Optical Flow with MSAA off. Vulkan used camera-based motion reconstruction with **Scene Feed** on and 4× MSAA. |
+| *Just Cause 2* · 32-bit DX10.1 Bridge | With SR off, NR and XeSS-FG used depth throughout the sample. Motion came from NVIDIA Optical Flow or camera reconstruction. The benchmark did not exit normally. |
+| *Tomb Raider* (2013) · 32-bit DX11 Bridge | In the 4K benchmark, **Scene Feed** supplied game depth and motion reconstructed from the camera to NR and XeSS-FG with SR on or off. At 1:1, DLAA used the same inputs. The earlier depth capture also worked with NVIDIA Optical Flow. |
+| *Xonotic* · 32-bit OpenGL Bridge | The earlier OpenGL capture supplied depth to NR and XeSS-FG with SR off. The unified switch is pending game verification. |
 | *Stray* · DX11 | With Luma's FSR integration, NR used game motion and depth. In the 4K TAA replacement test, in-game DLAA, NR and XeSS-FG all used reconstructed motion and depth found by Scene Feed, both with the camera still and while turning. |
 
 These checks cover the listed inputs and paths. Check image quality in motion for your own settings.
@@ -1292,18 +1294,21 @@ Bridge 保留游戏 EXE，把最终画面交给 Carrier 处理。HUD 包含在�
 | 调整 NR 顺序 | **DLSS 超分前的 NR 次数**和 **VSR 前的 NR 次数**共用同一设置。使用两次 Present NR 时，选 **0** 在超分后执行两次，选 **1** 在超分前后各执行一次，选 **2** 在超分前执行两次。 |
 | 补帧 | Bridge 接收最终画面。选择 **Nexus FG**，开发版可保留**自动**。v2.3.0 的运动模型需开启光流估算。VFG 和 Frayxel-FG 可只用颜色帧。 |
 
-**游戏深度（实验性）。** 使用 DX9、DX10/10.1、DX11 或 OpenGL 时，在 Carrier 中打开**源端兼容选项（实验性）→ 游戏深度**。该选项在 v2.3.0 的**画质**页，开发版移至**通用**页。各 API 分别设置，默认**关闭**。选**自动**（优先 FP16）后重启游戏。
+**Carrier 游戏深度。** 开发版可在**通用 → 场景数据 → [场景输入](#zh-scene-feed)**中控制，默认开启。即使关闭超分，NR 和需要深度的补帧算法也能使用游戏深度。Carrier 可以把它与其他来源的运动组合。
 
-v2.3.0 中该选项用于 Present 阶段的 DLSS 超分。开发版即使关闭超分，NR 和需要深度的补帧算法仍能使用游戏深度。[场景输入](#zh-scene-feed)分别选择运动和深度。缺少运动时，可组合光流估算和已有深度。
-
-| 开发版设置 | Carrier 可用的场景数据 |
+| 场景输入 | 开发版行为 |
 | --- | --- |
-| 开启**游戏深度** | 即使关闭场景输入，所选的 DX9Ex、DX10/10.1、DX11 或 OpenGL 路径仍可提供深度。 |
-| 开启**场景输入** | 在兼容的 DX11、DX12 和 Vulkan 游戏中可自动取得运动和深度。DX11 游戏即使没有时域抗锯齿，也可单独发现深度。部分 DX9Ex、DX10/10.1、DX11、DX12 和 Vulkan 游戏还可结合相机数据与深度重建运动。 |
+| **开** | 只请求缺失的场景数据。兼容的 DX9Ex、DX10/10.1、DX11、DX12、Vulkan 和 OpenGL 路径可提供深度。部分游戏还可结合相机数据与深度重建运动。 |
+| **关** | Bridge 停止搜索游戏深度和运动，仍可传输颜色，使用 SDK 直接输入和受支持的运动估算。 |
+
+使用 DX9Ex、DX10/10.1、DX11 和 OpenGL 时，可在**通用 → 源端兼容选项（实验性）→ 深度精度**调整下次启动时的传输格式。**自动**优先 FP16，也可用 FP32。**FP32** 请求 32 位深度。旧版的**关闭**会迁移为自动精度，是否采集统一由**场景输入**控制。
+
+v2.3.0 可在**画质 → 源端兼容选项（实验性）→ 游戏深度**选择**自动**后重启游戏。该版本默认**关闭**，只为呈现阶段的 DLSS 超分提供深度。
+
 
 这些路径仍在实验中，兼容性因游戏而异。打开[运行监视器](#zh-capture)，查看各项功能实际使用的运动和深度。解析多重采样深度可能增加 GPU 负载。
 
-**自动**优先 FP16，可回退到 FP32。**FP32** 只用 32 位。**关**（默认）停用这条独立深度传输路径。DX9 需要 9Ex 加速路径和可读的单采样深度图。DX10 需要共用设备上下文，功能级别 10.1 及以上还支持质量级别为 0 的 2×、4×、8× MSAA。DX11 可在游戏清除单采样深度图前保留匹配数据。开发版还支持在兼容的 DX9Ex 路径上自动保留。
+DX9 需要 9Ex 加速路径和可读的单采样深度图。DX10 需要共用设备上下文，功能级别 10.1 及以上还支持质量级别为 0 的 2×、4×、8× MSAA。DX11 可在游戏清除单采样深度图前保留匹配数据。开发版还支持在兼容的 DX9Ex 路径上自动保留。
 
 **RHI 安装（待上游发行）。** 支持 Bridge 的 RHI 公开发行前，请先按下方手动安装。新集成将在同一游戏卡片的**神经渲染 → NR Nexus**中按需推荐兼容层，并与 NR Nexus 一次安装；核对实际游戏 EXE，无需另外到 API Upgrades 操作推荐路线。**显示**下的 **DPI awareness**（DPI 感知）仅在 RHI 直接启动该 EXE 时生效。DX9 游戏可尝试开启 **D3D9Ex acceleration**（D3D9Ex 加速）来共享资源，画面异常时关闭。
 
@@ -1551,7 +1556,7 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 <a id="zh-scene-feed"></a>
 #### 使用 Nexus Scene Feed 获取游戏运动与深度
 
-**开发中，尚未随 v2.3.0 发布。** 打开**通用 → 场景数据**。**场景输入（Scene Feed）**默认开启，负责搜索可用游戏资源、重建运动，并允许[接管兼容的 TAA 或内嵌 FSR 2](#zh-unified-sr)。关闭后停止这些操作，将对应的处理交回游戏。游戏和模组直接提供的输入、单独启用的 [Bridge 游戏深度](#zh-bridge-preview)以及受支持的估算仍可用。
+**开发中，尚未随 v2.3.0 发布。** 打开**通用 → 场景数据**。**场景输入（Scene Feed）**默认开启，负责搜索可用游戏资源、重建运动，并允许[接管兼容的 TAA 或内嵌 FSR 2](#zh-unified-sr)。关闭后停止发现和重建，包括 [Bridge 游戏深度](#zh-bridge-preview)采集，清除学习结果，将对应的处理交回游戏。游戏和模组直接提供的输入、颜色传输及受支持的估算仍可用。
 
 | 步骤 | Nexus 如何处理 |
 | --- | --- |
@@ -1567,10 +1572,10 @@ Nexus 适配了 DX11 下特定的 FSR 3.1.2 和 3.1.4 SDK 接口。Vulkan 下的
 | 《生化危机 4 重制版》· DX12，内嵌 FSR 2 | 隔离外部模组，在 4K 无边框模式使用 FSR 2 性能档。开启和关闭统一超分时，NR 和 XeSS-FG 都使用了游戏运动与深度。DLSS 的实际输入为 1920 × 1080。 |
 | 《女鬼桥》· DX12，用 DLSS 替换 FSR 2 | NR 在超分前和呈现阶段都收到了游戏运动与深度。 |
 | 《博德之门 3》· Vulkan，原生 DLSS | 呈现阶段和 Lite 的超分前处理都使用了游戏运动与深度。 |
-| 《传送门 2》· 32 位 Bridge | 关闭超分后，两次测试中 NR 和 XeSS-FG 都用到了游戏深度。DX9Ex 开启**游戏深度**、关闭 MSAA，运动来自 NVIDIA 光流。Vulkan 开启**场景输入**、使用 4× MSAA，运动由相机和深度重建。 |
-| 《正当防卫 2》· 32 位 DX10.1 Bridge | 关闭超分并开启**游戏深度**后，采样期间 NR 和 XeSS-FG 全程使用游戏深度，运动来自 NVIDIA 光流或相机重建。基准测试未能正常退出。 |
-| 《古墓丽影》（2013）· 32 位 DX11 Bridge | 4K 基准中，无论超分是否开启，NR 和 XeSS-FG 都能使用**场景输入**取得的游戏深度和根据相机重建的运动。1:1 DLAA 也使用了这组输入。独立的**游戏深度**选项可与 NVIDIA 光流配合。 |
-| Xonotic · 32 位 OpenGL Bridge | 开启**游戏深度**并关闭超分后，即使再关闭场景输入，NR 和 XeSS-FG 仍能使用游戏深度。 |
+| 《传送门 2》· 32 位 Bridge | 关闭超分后，两次测试中 NR 和 XeSS-FG 都用到了游戏深度。DX9Ex 关闭 MSAA，运动来自 NVIDIA 光流。Vulkan 开启**场景输入**、使用 4× MSAA，运动由相机和深度重建。 |
+| 《正当防卫 2》· 32 位 DX10.1 Bridge | 关闭超分后，采样期间 NR 和 XeSS-FG 全程使用游戏深度，运动来自 NVIDIA 光流或相机重建。基准测试未能正常退出。 |
+| 《古墓丽影》（2013）· 32 位 DX11 Bridge | 4K 基准中，无论超分是否开启，NR 和 XeSS-FG 都能使用**场景输入**取得的游戏深度和根据相机重建的运动。1:1 DLAA 也使用了这组输入。原有深度采集也可与 NVIDIA 光流配合。 |
+| Xonotic · 32 位 OpenGL Bridge | 早期 OpenGL 采集路径在关闭超分后仍能为 NR 和 XeSS-FG 提供深度。统一开关待实机复验。 |
 | 《迷失》· DX11 | 使用 Luma 的 FSR 入口时，NR 使用了游戏运动与深度。4K 接管 TAA 测试中，镜头静止和转动时，引擎内 DLAA、NR 和 XeSS-FG 都使用了重建运动和 Scene Feed 发现的游戏深度。 |
 
 上述实测覆盖表中的输入和路径。建议用自己的设置转动视角，检查实际画质。
