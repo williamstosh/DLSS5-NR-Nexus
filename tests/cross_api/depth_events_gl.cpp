@@ -418,7 +418,7 @@ void CheckNative() {
   Fixture f;
   f.scope.thread = GetCurrentThreadId();
   f.pick.Seal(f.scope);
-  const d::Native native{mock::Attachment, mock::Status, mock::Read, f.scope.context, true};
+  const d::Native native{mock::Attachment, mock::Status, mock::Read, f.scope.context};
   auto& gl = mock::state;
   gl.rc = f.scope.context;
   gl.read = gl.dc = f.scope.dc;
@@ -451,8 +451,14 @@ void CheckNative() {
       case 12: gl.range[0] = 1; gl.range[1] = 0; break;
     }
     const auto draw = read();
-    Check(!draw.whole, "not a whole-scene draw");
-    if (mode >= 6 && mode <= 8) {
+    const bool whole = mode == 9 || mode == 10 || mode == 12;
+    Check(draw.whole == whole, "draw coverage is independent of the clip convention");
+    if (whole) {
+      f.Start();
+      f.pick.Clear(TEXTURE, State(), 1.f);
+      Check(f.pick.Draw(draw) && f.pick.Seal(f.scope).kind == depth::Kind::TEXTURE_2D_D24S8,
+            "stored device Z survives origin, clip depth and reversed range");
+    } else if (mode >= 6 && mode <= 8) {
       Check(draw.local_write, "local write on the same depth surface");
       f.Start();
       f.pick.Clear(TEXTURE, State(), 1.f);
@@ -471,19 +477,16 @@ void CheckNative() {
       opposite.comparison = GL_GEQUAL;
       f.pick.Draw(opposite);
       f.Reject("opposite depth comparison on the same image");
-    } else if ((mode >= 4 && mode <= 10) || mode == 12) {
+    } else if (mode == 4 || mode == 5) {
       f.Start();
       f.pick.Clear(TEXTURE, State(), 1.f);
       Check(f.pick.Draw(State()) && !f.pick.Draw(draw), "incomplete draw after a whole draw");
 #if defined(NR_NEXUS_DEV_CONTROL)
       f.pick.Reject("later");
       const auto& r = f.pick.observed;
-      const char* kind = mode <= 5 ? "subresource" : mode == 12 ? "range" : "clip";
-      Check(!std::strcmp(r.reject, "partial_draw") && !std::strcmp(r.limit.kind, kind)
+      Check(!std::strcmp(r.reject, "partial_draw") && !std::strcmp(r.limit.kind, "subresource")
                 && r.handle == TEXTURE && r.fbo == 3 && r.comparison == GL_LESS && r.expected == 1
                 && r.writes == 1 && r.clears == 1, "first rejected draw preserved");
-      if (mode == 12) Check(r.limit.a == 1 && r.limit.b == 0, "reversed draw range");
-      else if (mode >= 9) Check(r.limit.a == gl.origin && r.limit.b == gl.clip, "clip control");
 #endif
       f.Reject("partial draw still rejects the frame");
 #if defined(NR_NEXUS_DEV_CONTROL)

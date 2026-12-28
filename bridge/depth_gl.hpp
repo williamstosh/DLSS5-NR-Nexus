@@ -11,6 +11,7 @@
 #include "capture.hpp"
 #include "depth_gl_source.hpp"
 #include "gl_api.hpp"
+#include "scene_legacy_gl.hpp"
 
 namespace renodx::addons::dlss5::bridge::depth_gl {
 
@@ -28,10 +29,14 @@ void main() {
 inline constexpr char FRAGMENT[] = R"glsl(#version 430 core
 layout(binding = 0) uniform sampler2D src;
 layout(location = 0) uniform bool reversed;
+layout(location = 1) uniform ivec2 origin;
+layout(location = 2) uniform ivec2 activeSize;
+layout(location = 3) uniform ivec2 targetSize;
 layout(location = 0) out float result;
 void main() {
-  ivec2 p = ivec2(gl_FragCoord.xy);
-  p.y = textureSize(src, 0).y - 1 - p.y;
+  ivec2 p = ivec2(gl_FragCoord.xy * vec2(activeSize) / vec2(targetSize));
+  p.y = activeSize.y - 1 - p.y;
+  p += origin;
   float z = texelFetch(src, p, 0).x;
   result = reversed ? z : 1.0 - z;
 })glsl";
@@ -65,6 +70,8 @@ struct Functions {
   void(APIENTRY* use_program)(GLuint) = nullptr;
   void(APIENTRY* delete_program)(GLuint) = nullptr;
   void(APIENTRY* uniform1i)(GLint, GLint) = nullptr;
+  void(APIENTRY* uniform2i)(GLint, GLint, GLint) = nullptr;
+  void(APIENTRY* clip_control)(GLenum, GLenum) = nullptr;
   void(APIENTRY* get_booleani_v)(GLenum, GLuint, GLboolean*) = nullptr;
   void(APIENTRY* color_maski)(GLuint, GLboolean, GLboolean, GLboolean, GLboolean) = nullptr;
   GLboolean(APIENTRY* is_enabledi)(GLenum, GLuint) = nullptr;
@@ -101,6 +108,8 @@ struct Functions {
     use_program = gl::Proc<decltype(use_program)>("glUseProgram");
     delete_program = gl::Proc<decltype(delete_program)>("glDeleteProgram");
     uniform1i = gl::Proc<decltype(uniform1i)>("glUniform1i");
+    uniform2i = gl::Proc<decltype(uniform2i)>("glUniform2i");
+    clip_control = gl::Proc<decltype(clip_control)>("glClipControl");
     get_booleani_v = gl::Proc<decltype(get_booleani_v)>("glGetBooleani_v");
     color_maski = gl::Proc<decltype(color_maski)>("glColorMaski");
     is_enabledi = gl::Proc<decltype(is_enabledi)>("glIsEnabledi");
@@ -112,7 +121,7 @@ struct Functions {
            && is_framebuffer && get_framebuffer_attachment_parameteriv && is_renderbuffer && bind_renderbuffer
            && get_renderbuffer_parameteriv && create_shader && shader_source && compile_shader
            && get_shaderiv && delete_shader && create_program && attach_shader && link_program
-           && get_programiv && get_program_stageiv && use_program && delete_program && uniform1i
+           && get_programiv && get_program_stageiv && use_program && delete_program && uniform1i && uniform2i
            && get_booleani_v && color_maski && is_enabledi && viewport_indexedf && get_floati_v
            && get_queryiv;
   }
@@ -134,10 +143,6 @@ class State {
     if (compatibility) {
       glGetIntegerv(GL_RENDER_MODE, &value);
       if (value != GL_RENDER) return false;
-    }
-    if (clip_control) {
-      glGetIntegerv(0x935C /* GL_CLIP_ORIGIN */, &value);
-      if (value != 0x8CA1 /* GL_LOWER_LEFT */) return false;
     }
     // Occlusion and primitive counters must not count this triangle.
     for (const GLenum query : {0x8914u, 0x8C2Fu, 0x8D6Au, 0x8C87u, 0x8C88u}) {
@@ -175,6 +180,18 @@ class State {
     f_.get_booleani_v(GL_COLOR_WRITEMASK, 0, mask_.data());
     blend_ = f_.is_enabledi(GL_BLEND, 0) != 0;
     scissor_ = f_.is_enabledi(GL_SCISSOR_TEST, 0) != 0;
+    if (clip_control) {
+      GLint origin = 0;
+      glGetIntegerv(0x935C /* GL_CLIP_ORIGIN */, &origin);
+      if (origin == 0x8CA2 /* GL_UPPER_LEFT */) {
+        if (!f_.clip_control) {
+          unit_ = 0;
+          return false;
+        }
+        glGetIntegerv(0x935D /* GL_CLIP_DEPTH_MODE */, &restore_clip_);
+        f_.clip_control(0x8CA1 /* GL_LOWER_LEFT */, restore_clip_);
+      }
+    }
     if (blend_) api_.disable_indexed(GL_BLEND, 0);
     if (scissor_) api_.disable_indexed(GL_SCISSOR_TEST, 0);
     f_.color_maski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -193,6 +210,7 @@ class State {
 
   ~State() {
     if (!unit_) return;
+    if (restore_clip_) f_.clip_control(0x8CA2 /* GL_UPPER_LEFT */, restore_clip_);
     f_.use_program(program_);
     f_.bind_vertex_array(vao_);
     f_.bind_sampler(0, sampler_);
@@ -224,7 +242,7 @@ class State {
       GL_ALPHA_TEST, GL_POLYGON_STIPPLE};
   const gl::Api& api_;
   const Functions& f_;
-  GLint read_ = 0, draw_ = 0, program_ = 0, vao_ = 0, unit_ = 0, texture_ = 0, sampler_ = 0;
+  GLint restore_clip_ = 0, read_ = 0, draw_ = 0, program_ = 0, vao_ = 0, unit_ = 0, texture_ = 0, sampler_ = 0;
   GLenum front_ = GL_FILL, back_ = GL_FILL;
   std::array<GLfloat, 4> viewport_{};
   std::array<GLboolean, 4> mask_{};
@@ -261,6 +279,7 @@ class Converter {
   void ReleaseImages(const gl::Api& api) noexcept {
     for (auto& image : outputs_) image.Release(api);
     scratch_.Release(api);
+    reader_.Release(api);
     idle_tick_ = 0;
   }
 
@@ -282,10 +301,11 @@ class Converter {
   // Called only after acquiring a free color slot and sealing one current-frame
   // scene. Return a local texture name for the caller's *one* semaphore signal.
   GLuint Record(const gl::Api& api, const Source& source, const CaptureSlot& slot,
-                HANDLE handle, DXGI_FORMAT format, uint64_t generation) noexcept {
+                HANDLE handle, DXGI_FORMAT format, uint64_t generation,
+                const legacy::Image& observed = {}) noexcept {
     import_failed_ = false;
-    const GLenum internal = format == DXGI_FORMAT_R16_FLOAT ? 0x822D
-                            : format == DXGI_FORMAT_R32_FLOAT ? 0x822E : 0;
+    const auto internal = format == DXGI_FORMAT_R16_FLOAT || format == DXGI_FORMAT_R32_FLOAT
+        ? legacy::gl_scene::InternalFormat(format) : 0u;
     if (!supported_ || !internal || !handle || !generation || !slot.generation || !slot.value
         || slot.index >= outputs_.size() || slot.texture_handle == handle
         || wglGetCurrentContext() != source.context || wglGetCurrentDC() != source.dc
@@ -295,9 +315,6 @@ class Converter {
     if (!restore.Begin(compatibility_, clip_control_)) return 0;
     const GLsizei w = static_cast<GLsizei>(source.width);
     const GLsizei h = static_cast<GLsizei>(source.height);
-    const auto input = Input(api, source, w, h);
-    if (input == InputType::INVALID) return 0;
-
     auto& output = outputs_[slot.index];
     if (output.handle != handle || output.generation != generation || output.format != internal) {
       output.Release(api);
@@ -311,32 +328,111 @@ class Converter {
       import_failed_ = true;
       return 0;
     }
+    return Draw(api, source, observed, output.framebuffer) ? output.texture : 0;
+  }
+
+  // The D3D11 relay already owns and locks its target. Use the same
+  // conversion as external memory, without a second import or signal.
+  bool Record11(const gl::Api& api, const Source& source, const legacy::Image& observed, GLuint framebuffer) noexcept {
+    if (!supported_ || !framebuffer || (!program_ && !Initialize(api))) return false;
+    State restore(api, f_);
+    return restore.Begin(compatibility_, clip_control_) && Draw(api, source, observed, framebuffer);
+  }
+
+ private:
+  bool Draw(const gl::Api& api, const Source& source, const legacy::Image& observed, GLuint framebuffer) noexcept {
+    namespace scene = legacy::gl_scene;
+    const GLsizei w = static_cast<GLsizei>(observed ? observed.width : source.width);
+    const GLsizei h = static_cast<GLsizei>(observed ? observed.height : source.height);
+    GLint x = 0, y = 0;
     GLuint texture = source.object;
-    if (input == InputType::BLIT) {
-      if (!scratch_.framebuffer && !scratch_.Create(api, f_, w, h, DEPTH24_STENCIL8, nullptr)) {
-        scratch_.Release(api);
-        return 0;
+    GLenum internal = DEPTH24_STENCIL8;
+    bool blit = false;
+    if (observed) {
+      if (!scene::Attachable(observed)) return false;
+      const GLenum target = scene::Target(observed);
+      texture = static_cast<GLuint>(observed.handle);
+      x = static_cast<GLint>(observed.x);
+      y = scene::Bottom(observed);
+      if (target == scene::RENDERBUFFER) {
+        if (!f_.is_renderbuffer(texture)) return false;
+        GLint prior = 0, storage = 0;
+        glGetIntegerv(0x8CA7 /* GL_RENDERBUFFER_BINDING */, &prior);
+        f_.bind_renderbuffer(target, texture);
+        f_.get_renderbuffer_parameteriv(target, 0x8D44 /* GL_RENDERBUFFER_INTERNAL_FORMAT */, &storage);
+        f_.bind_renderbuffer(target, prior);
+        internal = static_cast<GLenum>(storage);
+        blit = true;
+      } else {
+        if (!glIsTexture(texture)) return false;
+        GLint previous = 0, storage = 0;
+        if (target == scene::TEXTURE_2D_MS) glGetIntegerv(0x9104 /* GL_TEXTURE_BINDING_2D_MULTISAMPLE */, &previous);
+        glBindTexture(target, texture);
+        glGetTexLevelParameteriv(target, static_cast<GLint>(observed.subresource), GL_TEXTURE_INTERNAL_FORMAT, &storage);
+        internal = static_cast<GLenum>(storage);
+        if (target == scene::TEXTURE_2D_MS) {
+          glBindTexture(target, previous);
+          blit = true;
+        } else {
+          GLint base = 0, swizzle = 0, aspect = GL_DEPTH_COMPONENT;
+          glGetTexParameteriv(target, 0x813C /* GL_TEXTURE_BASE_LEVEL */, &base);
+          glGetTexParameteriv(target, 0x8E42 /* GL_TEXTURE_SWIZZLE_R */, &swizzle);
+          if (Packed(internal)) glGetTexParameteriv(target, 0x90EA /* GL_DEPTH_STENCIL_TEXTURE_MODE */, &aspect);
+          blit = observed.subresource != static_cast<uint32_t>(base) || swizzle != GL_RED || aspect != GL_DEPTH_COMPONENT;
+        }
       }
-      api.bind_framebuffer(gl::READ_FRAMEBUFFER, source.framebuffer);
+      if (!internal) return false;
+    } else {
+      const auto input = Input(api, source, w, h);
+      if (input == InputType::INVALID) return false;
+      blit = input == InputType::BLIT;
+    }
+    if (blit) {
+      const auto attachment = Attachment(internal);
+      if (scratch_.width != w || scratch_.height != h || scratch_.format != internal) scratch_.Release(api);
+      if (!scratch_.framebuffer && !scratch_.Create(api, f_, w, h, internal, nullptr)) {
+        scratch_.Release(api);
+        return false;
+      }
       api.bind_framebuffer(gl::DRAW_FRAMEBUFFER, scratch_.framebuffer);
-      // Never change the game's read/draw selectors. Keep GL row order until
-      // texelFetch reverses the rows exactly once to match the DXGI color.
-      api.blit(0, 0, w, h, 0, 0, w, h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+      const auto transfer = [&] {
+        api.blit(x, y, x + w, y + h, 0, 0, w, h,
+                 attachment == gl::COLOR_ATTACHMENT ? GL_COLOR_BUFFER_BIT : GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+      };
+      if (observed) {
+        if (!reader_.Read(api, observed, attachment, transfer)) return false;
+      } else {
+        api.bind_framebuffer(gl::READ_FRAMEBUFFER, source.framebuffer);
+        transfer();
+      }
+      x = y = 0;
       texture = scratch_.texture;
     }
-    api.bind_framebuffer(gl::DRAW_FRAMEBUFFER, output.framebuffer);
+    api.bind_framebuffer(gl::DRAW_FRAMEBUFFER, framebuffer);
     glBindTexture(GL_TEXTURE_2D, texture);
     f_.bind_sampler(0, sampler_);
     f_.use_program(program_);
     f_.uniform1i(0, source.reversed ? 1 : 0);
+    f_.uniform2i(1, x, y);
+    f_.uniform2i(2, w, h);
+    f_.uniform2i(3, static_cast<GLint>(source.width), static_cast<GLint>(source.height));
     f_.bind_vertex_array(vao_);
-    f_.viewport_indexedf(0, 0, 0, static_cast<float>(w), static_cast<float>(h));
+    f_.viewport_indexedf(0, 0, 0, static_cast<float>(source.width), static_cast<float>(source.height));
     glDrawArrays(GL_TRIANGLES, 0, 3);
     idle_tick_ = 0;
-    return output.texture;
+    return true;
   }
 
- private:
+  static constexpr bool Packed(GLenum format) noexcept {
+    return format == DEPTH24_STENCIL8 || format == 0x8CAD /* GL_DEPTH32F_STENCIL8 */;
+  }
+
+  static constexpr GLenum Attachment(GLenum format) noexcept {
+    if (Packed(format)) return DEPTH_STENCIL_ATTACHMENT;
+    if (format == 0x81A5 || format == 0x81A6 || format == 0x81A7 || format == 0x8CAC) return DEPTH_ATTACHMENT;
+    return gl::COLOR_ATTACHMENT;
+  }
+
   static bool MatchesTexture(GLsizei w, GLsizei h, GLenum format) noexcept {
     GLint width = 0, height = 0, internal = 0;
     glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
@@ -350,6 +446,7 @@ class Converter {
     HANDLE handle = nullptr;  // Identity only. The exporter owns the NT handle.
     uint64_t generation = 0;
     GLenum format = 0;
+    GLsizei width = 0, height = 0;
 
     void Release(const gl::Api& api) noexcept {
       if (framebuffer) api.delete_framebuffers(1, &framebuffer);
@@ -376,9 +473,12 @@ class Converter {
       }
       if (!MatchesTexture(w, h, internal)) return false;
       api.bind_framebuffer(FRAMEBUFFER, framebuffer);
-      const auto attachment = shared ? gl::COLOR_ATTACHMENT : DEPTH_STENCIL_ATTACHMENT;
+      width = w;
+      height = h;
+      format = internal;
+      const auto attachment = shared ? gl::COLOR_ATTACHMENT : Attachment(internal);
       api.attach_texture(FRAMEBUFFER, attachment, GL_TEXTURE_2D, texture, 0);
-      if (!shared) {
+      if (attachment != gl::COLOR_ATTACHMENT) {
         glReadBuffer(GL_NONE);
         glDrawBuffer(GL_NONE);
       }
@@ -495,6 +595,7 @@ class Converter {
   bool dsa_ = false;
   bool legacy_compatibility_ = false;
   GLuint program_ = 0, sampler_ = 0, vao_ = 0;
+  legacy::gl_scene::Reader reader_;
   Image scratch_;
   std::array<Image, SLOT_COUNT> outputs_{};
   uint64_t idle_tick_ = 0;

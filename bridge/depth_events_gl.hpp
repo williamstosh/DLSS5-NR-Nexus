@@ -332,7 +332,6 @@ struct Native {
   Status status = nullptr;
   ReadDC read_dc = nullptr;
   HGLRC context = nullptr;
-  bool clip_control = false;
 
   bool Load(HGLRC rc) {
     // Official ReShade creates OpenGL add-on queues only on 4.3+.
@@ -344,20 +343,6 @@ struct Native {
     status = gl::Proc<Status>("glCheckFramebufferStatus");
     read_dc = gl::Proc<ReadDC>("wglGetCurrentReadDCARB");
     if (!attachment || !status) return false;
-    clip_control = major > 4 || minor >= 5;
-    if (!clip_control) {
-      const auto get = gl::Proc<const GLubyte*(APIENTRY*)(GLenum, GLuint)>("glGetStringi");
-      if (!get) return false;
-      GLint count = 0;
-      glGetIntegerv(0x821D /* GL_NUM_EXTENSIONS */, &count);
-      for (GLint i = 0; i < count; ++i) {
-        const auto* name = reinterpret_cast<const char*>(get(GL_EXTENSIONS, i));
-        if (name && !std::strcmp(name, "GL_ARB_clip_control")) {
-          clip_control = true;
-          break;
-        }
-      }
-    }
     context = rc;
     return true;
   }
@@ -429,25 +414,16 @@ struct Native {
       glGetDoublev(GL_DEPTH_RANGE, range);
       const bool partial = vp[0] != 0 || vp[1] != 0 || vp[2] != static_cast<float>(scope.width)
           || vp[3] != static_cast<float>(scope.height);
-      if (partial || range[0] != 0 || range[1] != 1) {
+      // The comparison and clear describe stored device Z after all clip
+      // and range transforms. Both full ranges can cover the scene.
+      const bool full = (range[0] == 0 && range[1] == 1) || (range[0] == 1 && range[1] == 0);
+      if (partial || !full) {
 #if defined(NR_NEXUS_DEV_CONTROL)
         state.limit = partial
             ? State::Limit{"viewport", vp[0], vp[1], vp[2], vp[3]}
             : State::Limit{"range", range[0], range[1]};
 #endif
-        if (range[0] > range[1]) return true;
         local = true;
-      }
-      if (clip_control) {
-        GLint origin = 0, mode = 0;
-        glGetIntegerv(0x935C /* GL_CLIP_ORIGIN */, &origin);
-        glGetIntegerv(0x935D /* GL_CLIP_DEPTH_MODE */, &mode);
-        if (origin != 0x8CA1 /* GL_LOWER_LEFT */ || mode != 0x935E /* GL_NEGATIVE_ONE_TO_ONE */) {
-#if defined(NR_NEXUS_DEV_CONTROL)
-          state.limit = {"clip", double(origin), double(mode)};
-#endif
-          return true;
-        }
       }
     }
     state.local_write = local;
@@ -769,8 +745,8 @@ inline Source Seal(api::command_queue* queue, api::swapchain* chain) noexcept {
   return result;
 }
 
-// Only the active same-frame consumer renews evidence for the next interval.
-// Do not call this from delayed relay paths or without a depth request.
+// Capture is armed for the next source interval. A delayed keyed relay
+// keeps the sealed result with its own color and never renews it here.
 inline bool Request(api::command_queue* queue, api::swapchain* chain) noexcept {
   if (!enabled || !queue || ScopedIgnore::Active()) return false;
   const auto scope = internal::Identify(queue, chain);
