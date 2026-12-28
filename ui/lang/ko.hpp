@@ -2991,6 +2991,15 @@ inline constexpr Translation kKo[] = {
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
     {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "자동 모드는 독점 전체 화면 요청만 테두리 없는 화면으로 변환합니다. 창 모드와 테두리 없는 모드는 유지됩니다. 해상도와 새로 고침 빈도는 별도 설정입니다."},
+    {"Monitor display mode", "모니터 표시 모드"},
+    {"Details + trends", "상세 및 추세"},
+    {"Edit monitor layout", "모니터 배치 편집"},
+    {"Done", "완료"},
+    {"The monitor is passive outside layout editing.", "배치 편집 외에는 모니터가 입력을 받지 않습니다."},
+    {"Width", "너비"},
+    {"Height", "높이"},
+    {"Shortcut: %s. Show or hide the monitor. Edit its layout in General.", "단축키: %s. 모니터 표시 또는 숨기기. 일반에서 배치를 편집하세요."},
+    {"Edit the monitor layout to save a custom position.", "모니터 배치를 편집하여 사용자 지정 위치를 저장하세요."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

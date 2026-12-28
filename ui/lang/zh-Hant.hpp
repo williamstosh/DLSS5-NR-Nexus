@@ -2992,6 +2992,15 @@ inline constexpr Translation kZhHant[] = {
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
     {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "自動僅將獨佔全螢幕請求轉為無邊框。視窗模式與既有無邊框維持不變。解析度與重新整理頻率獨立設定。"},
+    {"Monitor display mode", "監視器顯示模式"},
+    {"Details + trends", "詳細與趨勢"},
+    {"Edit monitor layout", "編輯監視器版面"},
+    {"Done", "完成"},
+    {"The monitor is passive outside layout editing.", "僅在編輯版面時，監視器才接收輸入。"},
+    {"Width", "寬度"},
+    {"Height", "高度"},
+    {"Shortcut: %s. Show or hide the monitor. Edit its layout in General.", "快速鍵：%s。顯示或隱藏監視器。在通用頁編輯其版面。"},
+    {"Edit the monitor layout to save a custom position.", "編輯監視器版面以儲存自訂位置。"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

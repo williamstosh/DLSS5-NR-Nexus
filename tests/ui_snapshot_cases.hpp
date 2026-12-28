@@ -5374,7 +5374,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         };
         hover_hint(find("NROfficialCycleKey"), "Shortcut: %s. Cycle through the Lite, Balanced and Max profiles.", official_key);
         hover_hint(find("NRCustomCycleKey"), "Shortcut: %s. Cycle through saved custom profiles, skipping empty slots.", custom_key);
-        hover_hint(Item(items.at(setting_value_id(menu_settings_window(), runtime::kSetMonitorKeepVisible))), "Shortcut: %s. Show or hide the monitor. Open the menu to move or resize it.", monitor_key);
+        hover_hint(Item(items.at(setting_value_id(menu_settings_window(), runtime::kSetMonitorKeepVisible))), "Shortcut: %s. Show or hide the monitor. Edit its layout in General.", monitor_key);
 
         visit_page(ui::menu_navigation::Page::OVERVIEW);
         const Item toggle = find("##nr_enable");
@@ -5427,7 +5427,9 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
         set_monitor_open(true);
         ImGui::NewFrame();
         ImGui::LogToBuffer(0);
+        runtime::ui_monitor_edit_requested = true;
         runtime::DrawIndependentMonitor(nullptr, true);
+        runtime::ui_monitor_edit_requested = false;
         const std::string title = std::string(ui::Tr("Runtime monitor")) + " · " + monitor_key + " · " + mode_key;
         const std::string_view drawn = ImGui::GetCurrentContext()->LogBuffer.c_str();
         const bool title_drawn = drawn.find(title) != std::string_view::npos;

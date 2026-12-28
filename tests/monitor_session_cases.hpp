@@ -2712,6 +2712,10 @@ void RunMonitorSessionCases(const Check& check, const Frame& frame) {
               && geometry.position.y == before.position.y && geometry.size.x == before.size.x && geometry.size.y == before.size.y,
           "a hidden passive window still samples and keeps its saved geometry and frame available");
     r::DrawIndependentMonitor(output.get(), true);
+    check(r::ui_monitor_drawn_frame != ImGui::GetFrameCount() && !r::ui_monitor_was_interactive,
+          "opening Nexus alone leaves the independent monitor passive");
+    r::ui_monitor_edit_requested = true;
+    r::DrawIndependentMonitor(output.get(), true);
     check(r::ui_monitor_drawn_frame == ImGui::GetFrameCount() && r::ui_monitor_was_interactive,
           "an interactive request can draw in the same frame as a hidden passive request");
     ImGui::Render();

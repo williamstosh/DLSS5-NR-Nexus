@@ -2991,6 +2991,15 @@ inline constexpr Translation kRu[] = {
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
     {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "Авто преобразует только запрос эксклюзивного полноэкранного режима. Оконный и безрамочный режимы сохраняются. Разрешение и частота обновления настраиваются отдельно."},
+    {"Monitor display mode", "Режим монитора"},
+    {"Details + trends", "Подробности и графики"},
+    {"Edit monitor layout", "Настроить расположение"},
+    {"Done", "Готово"},
+    {"The monitor is passive outside layout editing.", "Вне настройки расположения монитор не перехватывает ввод."},
+    {"Width", "Ширина"},
+    {"Height", "Высота"},
+    {"Shortcut: %s. Show or hide the monitor. Edit its layout in General.", "Клавиша: %s. Показать или скрыть монитор. Настройте расположение в разделе «Общие»."},
+    {"Edit the monitor layout to save a custom position.", "Настройте расположение монитора, чтобы сохранить свою позицию."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

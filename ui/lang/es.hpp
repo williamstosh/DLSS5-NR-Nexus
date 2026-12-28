@@ -2991,6 +2991,15 @@ inline constexpr Translation kEs[] = {
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
     {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "Auto convierte solo el modo de pantalla completa exclusiva en modo sin bordes. Las ventanas y el modo sin bordes se mantienen. La resolución y la frecuencia de actualización se ajustan por separado."},
+    {"Monitor display mode", "Modo del monitor"},
+    {"Details + trends", "Detalles y tendencias"},
+    {"Edit monitor layout", "Editar diseño del monitor"},
+    {"Done", "Listo"},
+    {"The monitor is passive outside layout editing.", "El monitor es pasivo fuera de la edición del diseño."},
+    {"Width", "Ancho"},
+    {"Height", "Alto"},
+    {"Shortcut: %s. Show or hide the monitor. Edit its layout in General.", "Atajo: %s. Muestra u oculta el monitor. Edita el diseño en General."},
+    {"Edit the monitor layout to save a custom position.", "Edita el diseño del monitor para guardar una posición personalizada."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

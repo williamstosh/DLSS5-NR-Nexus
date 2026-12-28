@@ -2991,6 +2991,15 @@ inline constexpr Translation kBg[] = {
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
     {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "Автоматичният режим преобразува само заявка за изключителен цял екран. Прозорците и режимът без рамка остават непроменени. Разделителната способност и честотата се задават отделно."},
+    {"Monitor display mode", "Режим на монитора"},
+    {"Details + trends", "Подробности и тенденции"},
+    {"Edit monitor layout", "Редактиране на оформлението"},
+    {"Done", "Готово"},
+    {"The monitor is passive outside layout editing.", "Извън редактирането мониторът е пасивен."},
+    {"Width", "Ширина"},
+    {"Height", "Височина"},
+    {"Shortcut: %s. Show or hide the monitor. Edit its layout in General.", "Комбинация: %s. Показване или скриване на монитора. Редактирайте го в Общи."},
+    {"Edit the monitor layout to save a custom position.", "Редактирайте оформлението, за да запазите собствена позиция."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -2991,6 +2991,15 @@ inline constexpr Translation kJa[] = {
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
     {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "自動は排他的フルスクリーンの要求のみをボーダーレスに変換します。ウィンドウ表示とボーダーレス表示は維持されます。解像度とリフレッシュレートは別設定です。"},
+    {"Monitor display mode", "モニター表示モード"},
+    {"Details + trends", "詳細＋トレンド"},
+    {"Edit monitor layout", "モニター配置を編集"},
+    {"Done", "完了"},
+    {"The monitor is passive outside layout editing.", "配置編集中以外はモニターが入力を受け取りません。"},
+    {"Width", "幅"},
+    {"Height", "高さ"},
+    {"Shortcut: %s. Show or hide the monitor. Edit its layout in General.", "ショートカット: %s。モニターの表示切替。「一般」で配置を編集できます。"},
+    {"Edit the monitor layout to save a custom position.", "モニター配置を編集して任意の位置を保存できます。"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

@@ -2991,6 +2991,15 @@ inline constexpr Translation kTr[] = {
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
     {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "Otomatik yalnızca özel tam ekran isteğini kenarlıksız moda dönüştürür. Pencere ve kenarlıksız mod değişmez. Çözünürlük ve yenileme hızı ayrı ayarlardır."},
+    {"Monitor display mode", "Monitör modu"},
+    {"Details + trends", "Ayrıntılar ve eğilimler"},
+    {"Edit monitor layout", "Monitör düzenini düzenle"},
+    {"Done", "Bitti"},
+    {"The monitor is passive outside layout editing.", "Düzen düzenleme dışında monitör pasiftir."},
+    {"Width", "Genişlik"},
+    {"Height", "Yükseklik"},
+    {"Shortcut: %s. Show or hide the monitor. Edit its layout in General.", "Kısayol: %s. Monitörü göster veya gizle. Genel bölümünde düzeni değiştir."},
+    {"Edit the monitor layout to save a custom position.", "Özel bir konumu kaydetmek için monitör düzenini değiştir."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

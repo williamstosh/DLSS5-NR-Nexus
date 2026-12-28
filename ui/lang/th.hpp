@@ -2991,6 +2991,15 @@ inline constexpr Translation kTh[] = {
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
     {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "โหมดอัตโนมัติจะแปลงเฉพาะการแสดงผลเต็มหน้าจอแบบเฉพาะตัว หน้าต่างและโหมดไร้ขอบจะคงเดิม ความละเอียดและอัตรารีเฟรชตั้งค่าแยกกัน"},
+    {"Monitor display mode", "โหมดมอนิเตอร์"},
+    {"Details + trends", "รายละเอียดและแนวโน้ม"},
+    {"Edit monitor layout", "แก้ไขตำแหน่งมอนิเตอร์"},
+    {"Done", "เสร็จสิ้น"},
+    {"The monitor is passive outside layout editing.", "มอนิเตอร์ไม่รับอินพุตนอกโหมดแก้ไขตำแหน่ง"},
+    {"Width", "ความกว้าง"},
+    {"Height", "ความสูง"},
+    {"Shortcut: %s. Show or hide the monitor. Edit its layout in General.", "ปุ่มลัด: %s แสดงหรือซ่อนมอนิเตอร์ แก้ไขตำแหน่งในทั่วไป"},
+    {"Edit the monitor layout to save a custom position.", "แก้ไขตำแหน่งมอนิเตอร์เพื่อบันทึกตำแหน่งที่กำหนดเอง"},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

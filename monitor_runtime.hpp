@@ -1918,6 +1918,9 @@ inline MonitorRenderProbe monitor_render_probe;
 #endif
 
 inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool menu) {
+  if (!menu && !MenuOpen()) {
+    ui_monitor_edit_requested = false;
+  }
   if (shutting_down.load() || !monitor_requested.load()) return;
   const auto* owner = monitor_runtime.load();
   if (runtime != nullptr && owner != nullptr && runtime != owner) return;
@@ -1956,7 +1959,7 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
   const bool record_history = ui_runtime_monitor_state.trends;
   PrepareMonitorHistory(record_history);
   UpdateMonitorCadence(runtime);
-  const bool interactive = menu || hud_overlay_open.load();
+  const bool interactive = ui_monitor_edit_requested && (menu || MenuOpen());
   if (!interactive && runtime != nullptr) {
     const auto window = static_cast<HWND>(runtime->get_hwnd());
     // A hidden swapchain's last image can be stretched when its window first appears.
@@ -1978,12 +1981,19 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
   ui_runtime_monitor_state.open = true;
   monitor_snapshot.monitor.history = (record_history ? &monitor_history.values : nullptr);
   monitor_snapshot.monitor.now_ns = SteadyNowNs();
-  const auto binding = monitor_hotkey.load();
-  monitor_snapshot.monitor.hotkey = (MonitorKeyConflict(binding) ? "" : VirtualKeyName(binding));
-  const auto mode_binding = monitor_mode_key.load();
-  monitor_snapshot.monitor.mode_hotkey = (MonitorModeKeyConflict(mode_binding) ? "" : VirtualKeyName(mode_binding));
+  // Only layout editing draws a title, so the passive path need not resolve
+  // user bindings through Win32 on every displayed frame.
+  if (interactive) {
+    const auto binding = monitor_hotkey.load();
+    monitor_snapshot.monitor.hotkey = (MonitorKeyConflict(binding) ? "" : VirtualKeyName(binding));
+    const auto mode_binding = monitor_mode_key.load();
+    monitor_snapshot.monitor.mode_hotkey = (MonitorModeKeyConflict(mode_binding) ? "" : VirtualKeyName(mode_binding));
+  } else {
+    monitor_snapshot.monitor.hotkey.clear();
+    monitor_snapshot.monitor.mode_hotkey.clear();
+  }
 #if defined(NR_NEXUS_DEV_CONTROL)
-  if (!probe_no_draw && interactive && !ui_monitor_was_interactive) ImGui::SetNextWindowFocus();
+  if (!probe_no_draw && interactive && !ui_monitor_was_interactive && !ui::controller::gamepad_mode) ImGui::SetNextWindowFocus();
   ui_monitor_was_interactive = interactive && !probe_no_draw;
   const auto draw_begin = read_probe_clock();
   ui::MonitorActions actions;
@@ -1992,7 +2002,7 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
   }
   const auto draw_end = read_probe_clock();
 #else
-  if (interactive && !ui_monitor_was_interactive) ImGui::SetNextWindowFocus();
+  if (interactive && !ui_monitor_was_interactive && !ui::controller::gamepad_mode) ImGui::SetNextWindowFocus();
   ui_monitor_was_interactive = interactive;
   const auto actions = ui::DrawRuntimeMonitor(snapshot.monitor, &ui_runtime_monitor_state, nullptr, interactive, true);
 #endif
@@ -2005,7 +2015,10 @@ inline void DrawIndependentMonitor(reshade::api::effect_runtime* runtime, bool m
             << ", interactive=" << interactive;
     Log(reshade::log::level::debug, message.str());
   }
-  if (actions.open_diagnostics) ui_open_diagnostics = true;
+  if (actions.open_diagnostics) {
+    ui_open_diagnostics = true;
+    ui_monitor_edit_requested = false;
+  }
   if (!ui_runtime_monitor_state.open) {
     std::unique_lock visibility_lock(monitor_visibility_mutex);
     monitor_requested = false;

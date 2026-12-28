@@ -154,13 +154,18 @@ inline unsigned MonitorModeIndex(const MonitorState& state) {
   return state.minimal ? 4u : (state.detailed ? 1u : 0u) + (state.trends ? 2u : 0u);
 }
 
-inline void AdvanceMonitorMode(MonitorState* state) {
-  if (state == nullptr) return;
-  const unsigned next = (MonitorModeIndex(*state) + 1u) % 5u;
+inline void SetMonitorMode(MonitorState* state, unsigned next) {
+  if (state == nullptr || next > 4u) return;
   state->detailed = next == 1u || next == 3u;
   state->minimal = next == 4u;
   state->trends = next == 2u || next == 3u;
   state->fit_content = state->auto_fit;
+}
+
+inline void AdvanceMonitorMode(MonitorState* state) {
+  if (state != nullptr) {
+    SetMonitorMode(state, (MonitorModeIndex(*state) + 1u) % 5u);
+  }
 }
 
 struct MonitorActions {
@@ -392,7 +397,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       flags |= ImGuiWindowFlags_NoScrollbar;
     }
     if (standalone) {
-      flags |= ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoCollapse;
+      flags |= ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoNavFocus;
       // A previous editable/legacy window may have been collapsed. Gameplay
       // has no title control with which to recover its contents.
       ImGui::SetNextWindowCollapsed(false, ImGuiCond_Always);
@@ -404,7 +409,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
     if (state->pin) {
       flags |= ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize;
     }
-    const std::string title = std::string(Tr("Runtime monitor"))
+    const std::string title = !interactive ? "###nr_runtime_monitor" : std::string(Tr("Runtime monitor"))
         + (inputs.hotkey.empty() ? "" : " · " + inputs.hotkey)
         + (inputs.mode_hotkey.empty() ? "" : " · " + inputs.mode_hotkey)
         + "###nr_runtime_monitor";

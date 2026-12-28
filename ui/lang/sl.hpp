@@ -2991,6 +2991,15 @@ inline constexpr Translation kSl[] = {
     {"PlayStation", "PlayStation"},
     {"Switch", "Switch"},
     {"Auto converts only an exclusive fullscreen request. Windowed and borderless games stay as they are. Resolution and refresh rate remain separate.", "Samodejno pretvori le izključni celozaslonski način. Okna in način brez okvirja ostanejo nespremenjeni. Ločljivost in hitrost osveževanja sta ločeni nastavitvi."},
+    {"Monitor display mode", "Način monitorja"},
+    {"Details + trends", "Podrobnosti in trendi"},
+    {"Edit monitor layout", "Uredi postavitev monitorja"},
+    {"Done", "Končano"},
+    {"The monitor is passive outside layout editing.", "Monitor je zunaj urejanja postavitve pasiven."},
+    {"Width", "Širina"},
+    {"Height", "Višina"},
+    {"Shortcut: %s. Show or hide the monitor. Edit its layout in General.", "Bližnjica: %s. Prikaži ali skrij monitor. Uredi postavitev v Splošno."},
+    {"Edit the monitor layout to save a custom position.", "Uredi postavitev monitorja za shranjevanje položaja po meri."},
 };
 
 }  // namespace renodx::addons::dlss5::ui::lang

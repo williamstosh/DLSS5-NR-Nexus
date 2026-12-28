@@ -44252,6 +44252,7 @@ inline const char* NrRuntimeVersionText() {
 // Redacted by construction - the game's file name, no path, no hardware id.
 inline ui::MonitorState ui_runtime_monitor_state;
 inline bool ui_monitor_geometry_dirty = false;
+inline bool ui_monitor_edit_requested = false;
 inline bool ui_monitor_saved_pin = false;
 #include "monitor_runtime.hpp"
 
@@ -45066,6 +45067,83 @@ inline void DrawSectionControllerSettings(const ui::PanelText& text) {
 inline void DrawSectionMonitorSettings() {
   auto& state = ui_runtime_monitor_state;
   bool changed = false;
+  static constexpr const char* modes[] = {"Minimal", "Compact", "Details", "Trends", "Details + trends"};
+  static constexpr unsigned mode_ids[] = {4, 0, 1, 2, 3};
+  const auto current_mode = ui::MonitorModeIndex(state);
+  const int selected = static_cast<int>(std::ranges::find(mode_ids, current_mode) - std::begin(mode_ids));
+  ui::RowLabel("Monitor display mode", nullptr, true);
+  if (const int clicked = ui::Segmented("monitor_mode", modes, 5, selected, nullptr); clicked >= 0) {
+    const auto mode = mode_ids[clicked];
+    if (mode != current_mode) {
+      ui::SetMonitorMode(&state, mode);
+      monitor_settings_epoch.fetch_add(1);
+      changed = true;
+    }
+  }
+  const auto hotkey = monitor_hotkey.load();
+  const auto mode_hotkey = monitor_mode_key.load();
+  if (hotkey && !MonitorKeyConflict(hotkey)) {
+    const auto toggle = VirtualKeyName(hotkey);
+    ImGui::TextDisabled("%s: %s", ui::Tr("Runtime monitor"), toggle.c_str());
+  }
+  if (mode_hotkey && !MonitorModeKeyConflict(mode_hotkey)) {
+    const auto cycle = VirtualKeyName(mode_hotkey);
+    ImGui::TextDisabled("%s: %s", ui::Tr("Monitor display mode"), cycle.c_str());
+  }
+  if (ui::ActionButton(ui::Tr(ui_monitor_edit_requested ? "Done" : "Edit monitor layout"), "layout_edit")) {
+    ui_monitor_edit_requested = !ui_monitor_edit_requested;
+    if (ui_monitor_edit_requested && !monitor_requested.load()) {
+      ToggleMonitor();
+    }
+  }
+  if (ui_monitor_edit_requested) {
+    ImGui::TextWrapped("%s", ui::Tr("The monitor is passive outside layout editing."));
+  }
+  ui::RowLabel("Lock position and size");
+  changed |= ui::Checkbox("##monitor_pin", &state.pin);
+  ui::RowLabel("Fit to content");
+  if (ui::Checkbox("##monitor_autofit", &state.auto_fit)) {
+    state.fit_content = state.auto_fit;
+    changed = true;
+  }
+  if (!state.auto_fit && state.geometry.valid) {
+    float width = state.geometry.size.x;
+    float height = state.geometry.size.y;
+    const auto display = ImGui::GetIO().DisplaySize;
+    ui::RowLabel("Width");
+    if (ui::Slider("##monitor_width", &width, (std::min)(320.f, display.x), display.x, "%.0f px", nullptr)) {
+      state.geometry.size.x = width;
+      state.apply_geometry = true;
+      changed = true;
+    }
+    ui::RowLabel("Height");
+    if (ui::Slider("##monitor_height", &height, (std::min)(120.f, display.y), display.y, "%.0f px", nullptr)) {
+      state.geometry.size.y = height;
+      state.apply_geometry = true;
+      changed = true;
+    }
+  }
+  if (state.trends) {
+    constexpr const char* durations[] = {"10 s", "30 s", "60 s"};
+    constexpr int seconds[] = {10,30,60};
+    int duration = state.history_seconds == 10 ? 0 : state.history_seconds == 60 ? 2 : 1;
+    ui::RowLabel("Show performance history");
+    if (const int next = ui::Segmented("history_seconds", durations, 3, duration, nullptr); next >= 0 && next != duration) {
+      state.history_seconds = seconds[next];
+      changed = true;
+    }
+    constexpr const char* metrics[] = {"FPS", "Displayed Frame Time", "NR GPU", "Pass 1 GPU", "Pass 2 GPU",
+        "Pass 3 GPU", "Pass 4 GPU", "1% LOW", "PCL"};
+    for (unsigned i = 0; i < std::size(metrics); ++i) {
+      ImGui::PushID(static_cast<int>(i));
+      bool enabled = (state.trend_mask & (1u << i)) != 0;
+      if (ui::Checkbox(ui::Tr(metrics[i]), &enabled)) {
+        state.trend_mask ^= 1u << i;
+        changed = true;
+      }
+      ImGui::PopID();
+    }
+  }
   float opacity = state.background_opacity * 100.f;
   ui::RowLabel("Background opacity", "Only monitor backgrounds fade. Text and graphs keep their opacity.");
   if (ui::Slider("##monitor_opacity", &opacity, 0.f, 100.f, "%.0f%%",
@@ -45073,7 +45151,7 @@ inline void DrawSectionMonitorSettings() {
     state.background_opacity = opacity / 100.f;
     changed = true;
   }
-  ui::RowLabel("Quick position", "Drag the monitor with the menu open to keep a custom position.");
+  ui::RowLabel("Quick position", "Edit the monitor layout to save a custom position.");
   ImGui::PushID("monitor_placement");
   changed |= ui::DrawMonitorPlacement(&state);
   ImGui::PopID();
@@ -45668,7 +45746,7 @@ inline void DrawModernLayout(reshade::api::effect_runtime* runtime, const Monito
                                 || ui_runtime_monitor_state.detailed || ui_runtime_monitor_state.trends
                                 || ui_runtime_monitor_state.background_opacity != ui::kDefaultMinimalBackgroundOpacity, &reset)) {
         ToggleSetting(text, kSetMonitorKeepVisible, "Keep monitor visible after closing the menu",
-            CurrentShortcutTip(text, "Shortcut: %s. Show or hide the monitor. Open the menu to move or resize it.", kSetMonitorKey).c_str());
+            CurrentShortcutTip(text, "Shortcut: %s. Show or hide the monitor. Edit its layout in General.", kSetMonitorKey).c_str());
         DrawSectionMonitorSettings();
       }
       if (reset) {
@@ -45733,6 +45811,10 @@ inline void DrawPanelBody(reshade::api::effect_runtime* runtime) {
     if (ui::DrawStatusSummary(card, snapshot.warnings, snapshot.summary,
         !MonitorKeyConflict(monitor_binding) ? VirtualKeyName(monitor_binding) : "")) ToggleMonitor();
     ui::SectionGap();
+  }
+  // The monitor can be repositioned only at an explicit General-page request.
+  if (!ui_classic_layout.load() && ui_menu_page != static_cast<int>(ui::menu_navigation::Page::GENERAL)) {
+    ui_monitor_edit_requested = false;
   }
   DrawIndependentMonitor(runtime, true);
   if (profile_ui::Resetting()) {
