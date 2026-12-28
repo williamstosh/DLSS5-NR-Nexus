@@ -1556,7 +1556,8 @@ void TestD12DepthObserver() {
                      SPLIT, COMMON, ALIAS, OVERWRITE, INDIRECT, DISCARDED, RERECORD, REPLAY, FOREIGN, OTHER_VIEW, RETIRED, RECYCLED,
                      NATIVE_COLOR, NATIVE_DEPTH, NATIVE_UNKNOWN_RTV, NATIVE_UNRELATED, NATIVE_BEFORE_DRAW, NATIVE_AFTER_CLOSE,
                      NATIVE_ALIAS_CLEAR, NATIVE_UNKNOWN_DSV, VIEW_ALIAS, VIEW_ALIAS_WRONG_MIP };
-  const auto capture = [](Fault fault) {
+  enum class Hint { COMPLETE, INDIRECT, FOREIGN, RETIRED };
+  const auto capture = [](Fault fault, Hint hint = Hint::COMPLETE) {
     constexpr uint64_t native = 1000, displayed = 2000;
     constexpr camera::Viewport full{.width = 1280.f, .height = 720.f};
     camera::Observer observe;
@@ -1579,15 +1580,34 @@ void TestD12DepthObserver() {
     if (rebind) {
       draw(ALT_DSV, original_subresource);
     }
+    if (hint == Hint::INDIRECT) {
+      observe.IndirectCommands(LIST);
+    }
     observe.CloseList(LIST);
     NativeBatch(&observe, SOURCE, true, native);
+    if (hint == Hint::FOREIGN) {
+      ForeignBatch(&observe, OTHER_QUEUE, 1001);
+    }
     camera::FrameTarget target{.source = SOURCE, .frame = {.epoch = 1, .sequence = 1}, .viewport = full};
     const auto previous = observe.SealFrame(token, target);
     if (!previous) return false;
+    if (hint == Hint::INDIRECT || hint == Hint::FOREIGN) {
+      const auto diagnostics = observe.Diagnostics(SOURCE);
+      Check(diagnostics.status == camera::CaptureStatus::INCOMPLETE && diagnostics.matching_views == 1
+                && previous->surface.depth_resource == MAIN_DEPTH && previous->surface.depth_owner == owner,
+            "a frame with unproven camera provenance can still select a live direct DSV");
+    }
+    if (hint == Hint::RETIRED) {
+      observe.RemoveDepthView(SOURCE.device, MAIN_DSV);
+    }
     token = observe.Activate(SOURCE, false);
     const std::array<uintptr_t, 2> buffers{displayed + 1, fault == Fault::OFFSCREEN ? displayed + 2 : displayed};
-    if (observe.ArmDepth(token, *previous, 0, buffers) || observe.ArmDepth(token, *previous, 12, {})
-        || !observe.ArmDepth(token, *previous, 12, buffers)) return false;
+    // The CPU fixture exercises the live weak-owner check without creating a GPU reader.
+    const std::shared_ptr<renodx::addons::dlss5::scene_feed::dx12::DepthRequest> request(owner, nullptr);
+    if (observe.ArmDepth(token, *previous, 0, buffers) || observe.ArmDepth(token, *previous, 12, {})) return false;
+    const bool armed = observe.ArmDepth(token, *previous, 12, buffers, request);
+    if (hint == Hint::RETIRED) return !armed;
+    if (!armed) return false;
     if (!observe.DepthArmed() || observe.CloseDepth(native)) return false;
     observe.ResetList(LIST);
     observe.DepthClearView(LIST, MAIN_DEPTH, MAIN_DSV);
@@ -1653,6 +1673,12 @@ void TestD12DepthObserver() {
     }
     observe.CloseList(LIST);
     if (fault == Fault::NATIVE_AFTER_CLOSE) observe.NativeDepthOverwrite(native, displayed);
+    if (hint != Hint::COMPLETE) {
+      const std::array batch{reinterpret_cast<ID3D12CommandList*>(native)};
+      if (!observe.CanReadDepth(SOURCE.queue, token, MAIN_DEPTH, batch)
+          || observe.CanReadDepth(OTHER_QUEUE.queue, token, MAIN_DEPTH, batch)
+          || observe.CanReadDepth(SOURCE.queue, token, ALT_DEPTH, batch)) return false;
+    }
     NativeBatch(&observe, SOURCE, true, native);
     if (fault == Fault::REPLAY) NativeBatch(&observe, SOURCE, true, native);
     if (fault == Fault::FOREIGN) ForeignBatch(&observe, OTHER_QUEUE, native);
@@ -1676,6 +1702,12 @@ void TestD12DepthObserver() {
            && !observe.ConfirmDepth(*proof, *current, 12, displayed + 1);
   };
   Check(capture(Fault::NONE), "D12 depth needs actual clear, draw, full transition, submission and displayed frame");
+  Check(capture(Fault::NONE, Hint::INDIRECT), "a previous overlapping indirect event cannot veto a fresh D12 depth proof");
+  Check(capture(Fault::NONE, Hint::FOREIGN), "a previous opaque foreign submission cannot veto a fresh D12 depth proof");
+  Check(capture(Fault::NONE, Hint::RETIRED), "removing the previously selected DSV still revokes the D12 search hint");
+  Check(!capture(Fault::INDIRECT, Hint::INDIRECT), "current indirect geometry still rejects a D12 depth capture");
+  Check(!capture(Fault::FOREIGN, Hint::FOREIGN), "current foreign submission still rejects a D12 depth capture");
+  Check(!capture(Fault::OTHER_VIEW, Hint::INDIRECT), "current competing depth view still rejects a D12 depth capture");
   Check(capture(Fault::NORMAL), "D12 normal depth survives without a guessed jitter");
   Check(capture(Fault::VIEW_ALIAS), "D12 current-generation color proof accepts a draw through a confirmed depth alias");
   Check(!capture(Fault::VIEW_ALIAS_WRONG_MIP), "D12 armed binding rejects another mip of the watched allocation");

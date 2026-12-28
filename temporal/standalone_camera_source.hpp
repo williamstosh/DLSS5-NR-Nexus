@@ -443,7 +443,7 @@ struct SurfaceSummary {
 
 struct CapturedFrame {
   FrameView identity;
-  bool unique_view = false;
+  bool unique_direct_view = false;
   std::vector<uint64_t> depth_views;
   std::vector<CameraSummary> cameras;
   bool depth_claim_retired = false;
@@ -700,7 +700,7 @@ class Observer {
     const internal::ObservationLock lock(mutex_);
     auto found = queues_.find(previous.source.queue);
     if (found == queues_.end() || DepthArmed() || found->second.token != token || found->second.dx11_device_identity != 0
-        || !DepthFrame(found->second, previous)) return false;
+        || !MatchesSealedDepthView(found->second, previous)) return false;
     auto& window = found->second.depth;
     if (buffers.empty() || buffers.size() > window.buffers.size()) return false;
     std::ranges::copy(buffers, window.buffers.begin());
@@ -931,7 +931,7 @@ class Observer {
       }
     }
     queue.history.push_back({.identity = frame,
-                             .unique_view = !has_indirect && std::ranges::count_if(queue.surfaces, [&frame](const auto& summary) {
+                             .unique_direct_view = std::ranges::count_if(queue.surfaces, [&frame](const auto& summary) {
                                return summary.surface.viewport == frame.surface.viewport;
                              }) == 1,
                              .depth_views = std::move(selected->depth_views),
@@ -1770,11 +1770,18 @@ class Observer {
   }
 
  private:
-  static bool DepthFrame(const internal::Queue& queue, const FrameView& frame) {
-    if (queue.source != frame.source || queue.history.empty() || queue.diagnostics.status == CaptureStatus::INCOMPLETE) return false;
+  // A sealed direct view can nominate the next watch even if the previous
+  // frame did not prove the provenance needed to deliver depth.
+  static bool MatchesSealedDepthView(const internal::Queue& queue, const FrameView& frame) {
+    if (queue.source != frame.source || queue.history.empty()) return false;
     const auto& last = queue.history.back();
-    return last.unique_view && !last.depth_claim_retired && !last.foreign_submission_unproven
+    return last.unique_direct_view && !last.depth_claim_retired
            && last.identity == frame && last.identity.surface.depth_owner == frame.surface.depth_owner;
+  }
+
+  static bool DepthFrame(const internal::Queue& queue, const FrameView& frame) {
+    return queue.diagnostics.status != CaptureStatus::INCOMPLETE && MatchesSealedDepthView(queue, frame)
+           && !queue.history.back().foreign_submission_unproven;
   }
 
   void DisarmDepth(uint64_t queue) {
