@@ -1,4 +1,8 @@
-/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+/*
+ * Copyright (C) 2026
+ * Copyright (c) 2026 ImDreamt
+ * SPDX-License-Identifier: MIT
+ */
 #pragma once
 
 namespace video {
@@ -141,6 +145,34 @@ struct Image {
   }
 };
 
+// RenoDX MFG Unlock 2.1.1, nr_sl_guides.hpp. Keep a packed depth plane
+// in its typeless family; the temporal shader selects its plane-zero SRV.
+inline DXGI_FORMAT GuideCopyFormat(DXGI_FORMAT format, bool depth) {
+  if (depth) {
+    const auto family = ::scene_feed::live_policy::DepthCopyFormat(format);
+    if (family == DXGI_FORMAT_R24G8_TYPELESS || family == DXGI_FORMAT_R32G8X24_TYPELESS) return family;
+    return ControlMaskDepthViewFormat(format);
+  }
+  switch (format) {
+    case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16G16_TYPELESS: return DXGI_FORMAT_R16G16_FLOAT;
+    case DXGI_FORMAT_R16G16_SNORM: return DXGI_FORMAT_R16G16_SNORM;
+    case DXGI_FORMAT_R16G16_UNORM: return DXGI_FORMAT_R16G16_UNORM;
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_TYPELESS: return DXGI_FORMAT_R32G32_FLOAT;
+    default: return DXGI_FORMAT_UNKNOWN;
+  }
+}
+
+inline D3D12_RESOURCE_DESC GuideCopyShape(D3D12_RESOURCE_DESC source, bool depth) {
+  const auto format = GuideCopyFormat(source.Format, depth);
+  if (format != DXGI_FORMAT_UNKNOWN) {
+    source.Format = format;
+    source.Flags = D3D12_RESOURCE_FLAG_NONE;
+  }
+  return source;
+}
+
 // Only short-lived views require a copy. Never retain a swap-chain buffer;
 // the recorded identity is compared against the actual application color.
 inline std::array<std::vector<std::shared_ptr<Copy>>, static_cast<size_t>(Role::COUNT)> pools;
@@ -222,11 +254,15 @@ inline Image Capture(Role role, ID3D12Resource* resource, D3D12_RESOURCE_STATES 
   Image image{.texture = resource, .state = state,
               .identity = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(resource)),
               .x = x, .y = y, .width = width, .height = height};
-  if (through_present && !(shape.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return image;
+  // Through-Present already owns the resource. Only a DSV with no legal
+  // depth SRV needs a private, shader-readable member of the same family.
+  if (through_present && !(shape.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+      && (role != Role::DEPTH || temporal_backend::dx12::NativeDepthSrvFormat(shape) != DXGI_FORMAT_UNKNOWN)) return image;
   if (!commands || (commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT
                     && commands->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE)) return {};
   ComPtr<ID3D12Device> device;
   if (FAILED(commands->GetDevice(IID_PPV_ARGS(&device)))) return {};
+  if (role == Role::MOTION || role == Role::DEPTH) shape = GuideCopyShape(shape, role == Role::DEPTH);
   const auto snapshot = Acquire(role, device.Get(), shape);
   if (!snapshot) return {};
   if (!RecordCopy(*snapshot, resource, state, commands, submission::ObserveRecording(commands))) return {};

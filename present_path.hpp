@@ -4236,7 +4236,11 @@ inline void CapturePresentGuides12(
   ID3D12Resource* motion = depth_only ? nullptr : provider ? provider->frame.motion.resource
                                                            : GetD3D12Resource(parameters, NVSDK_NGX_Parameter_MotionVectors);
   ID3D12Resource* depth = provider ? provider->frame.depth.resource : GetD3D12Resource(parameters, NVSDK_NGX_Parameter_Depth);
-  if (output == nullptr || (!mixed_predecessor && !standalone_only && motion == nullptr && depth == nullptr)) return;
+  if (output == nullptr) return;
+  // The SDK just wrote this surface. Discard only the overwritten role.
+  if (output == motion) motion = nullptr;
+  if (output == depth) depth = nullptr;
+  if (!mixed_predecessor && !standalone_only && motion == nullptr && depth == nullptr) return;
   const D3D12_RESOURCE_DESC motion_desc = (motion != nullptr ? motion->GetDesc() : D3D12_RESOURCE_DESC{});
   const D3D12_RESOURCE_DESC depth_desc = (depth != nullptr ? depth->GetDesc() : D3D12_RESOURCE_DESC{});
   const D3D12_RESOURCE_DESC output_desc = output->GetDesc();
@@ -4299,14 +4303,14 @@ inline void CapturePresentGuides12(
       && (output_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
       && (!provider || provider->frame.output.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   if (copy_owner != nullptr && ((!ordinary_provider && !compatible_color) || (motion == nullptr && depth == nullptr)
-      || output == motion || output == depth || output_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+      || output_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
       || output_desc.DepthOrArraySize != 1 || output_desc.SampleDesc.Count != 1)) {
     copy_owner = nullptr;
   }
-  const auto direct_owner = (full_sr_output && owner && output != motion && output != depth
+  const auto direct_owner = (full_sr_output && owner
       && output_framerate::MatchPresentColorOwner(capture_output, output_resource) == owner
       ? owner : output_framerate::OutputIdentity{});
-  const bool direct_nr = full_sr_output && nr_enabled && !owner && output != motion && output != depth
+  const bool direct_nr = full_sr_output && nr_enabled && !owner
       && !screenshot::WantsFinalPresent() && NeedsPresentNrGroup()
       && command_list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT && capture_output
       && output_framerate::FindPresentOutput(0, output_resource) == capture_output;
@@ -4355,7 +4359,6 @@ inline void CapturePresentGuides12(
         && (output_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
         && !contract.output_subrects_enabled && contract.output_x == 0 && contract.output_y == 0
         && contract.declared_output_width == output_desc.Width && contract.declared_output_height == output_desc.Height
-        && output != motion && output != depth
         && std::isfinite(contract.motion_scale_x) && std::isfinite(contract.motion_scale_y)
         && contract.motion_scale_x != 0.f && contract.motion_scale_y != 0.f
         && ((contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0
@@ -4446,9 +4449,11 @@ inline void CapturePresentGuides12(
   if (motion == nullptr) RetirePresentResource(&target->motion);
   if (depth == nullptr) RetirePresentResource(&target->depth);
   const bool motion_cloned = motion == nullptr
-      || ensure_clone(&target->motion, motion_desc, L"" NR_NEXUS_NAME " present motion capture");
+      || ensure_clone(&target->motion, native_fg_input::GuideCopyShape(motion_desc, false),
+                      L"" NR_NEXUS_NAME " present motion capture");
   const bool depth_cloned = (motion_cloned || allow_partial_guides)
-      && (depth == nullptr || ensure_clone(&target->depth, depth_desc, L"" NR_NEXUS_NAME " present depth capture"));
+      && (depth == nullptr || ensure_clone(&target->depth, native_fg_input::GuideCopyShape(depth_desc, true),
+                                           L"" NR_NEXUS_NAME " present depth capture"));
   if (!allow_partial_guides && (!motion_cloned || !depth_cloned)) {
     device->Release();
     return;
@@ -4668,8 +4673,9 @@ inline void ObserveOriginalGuides12(const sr::FrameDx12& input, const sr::provid
       const auto desc = resource.resource->GetDesc();
       if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
           || desc.SampleDesc.Count != 1 || !SubrectFits(resource.x, resource.y, width, height, desc)) return false;
-      return output || ((desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0
-          && sr::provider_activity::OriginalGuideCopyState12(resource.state));
+      // CopyMip0 reads the resource as a copy source. Only our private
+      // texture needs to support a shader view.
+      return output || sr::provider_activity::OriginalGuideCopyState12(resource.state);
     };
     if (!bind(frame.output, frame.output_width, frame.output_height, true)) return;
     // A read-side guide alias cannot be proved from an output of the SDK call.

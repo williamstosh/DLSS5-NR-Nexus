@@ -1129,6 +1129,12 @@ inline bool GameDepthReady12(const native_fg_input::Image& depth, uintptr_t moti
       && temporal_backend::dx12::NativeDepthSrvFormat(depth.texture->GetDesc()) != DXGI_FORMAT_UNKNOWN;
 }
 
+inline ID3D12Resource* CapturedMotion12(const PresentGuideSet& set) {
+  if (set.dx12_guide_read && set.dx12_ordered_sr_output && !set.native_copy_tail.sealed
+      && !set.NrSnapshots().motion) return nullptr;
+  return set.dx12_guide_read ? set.dx12_guide_read->motion.Get() : set.motion;
+}
+
 inline ID3D12Resource* CapturedDepth12(const PresentGuideSet& set) {
   if (set.dx12_guide_read && set.dx12_ordered_sr_output && !set.native_copy_tail.sealed
       && !set.NrSnapshots().depth) return nullptr;
@@ -2714,16 +2720,10 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
     auto* sr = SelectStandaloneNativeGuides(stream, frame.color, queue, false);
     if (sr) {
       const auto* read = sr->dx12_guide_read.get();
-      auto* m = game_motion ? nullptr : (read ? read->motion.Get() : sr->motion);
-      auto* d = game_depth ? nullptr : (read ? read->depth.Get() : sr->depth);
-      if (read && sr->dx12_ordered_sr_output && !sr->native_copy_tail.sealed) {
-        const auto available = sr->NrSnapshots();
-        if (!available.motion) m = nullptr;
-        if (!available.depth) d = nullptr;
-      }
+      auto* m = game_motion ? nullptr : CapturedMotion12(*sr);
+      auto* d = game_depth ? nullptr : CapturedDepth12(*sr);
       if (m && (sr->contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered)
           && !LookJitter(sr->contract)) m = nullptr;
-      if (d && temporal_backend::dx12::NativeDepthSrvFormat(d->GetDesc()) == DXGI_FORMAT_UNKNOWN) d = nullptr;
       if ((m || d) && (!read || OrderStandaloneDx12GuideRead(*sr, queue))) {
         capture = sr;
         if (m) {
@@ -3029,15 +3029,10 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   const auto* private_guides = (native_guides != nullptr ? native_guides->dx12_guide_read.get() : nullptr);
   const bool force_flow = PreferEstimatedMotion();
   if (native_guides != nullptr) {
-    frame.native_motion = (private_guides != nullptr ? private_guides->motion.Get() : native_guides->motion);
-    frame.native_depth = (private_guides != nullptr ? private_guides->depth.Get() : native_guides->depth);
-    if (private_guides && native_guides->dx12_ordered_sr_output && !native_guides->native_copy_tail.sealed) {
-      const auto available = native_guides->NrSnapshots();
-      if (!available.motion) frame.native_motion = nullptr;
-      if (!available.depth) frame.native_depth = nullptr;
-    }
-    if (force_flow || have.motion) frame.native_motion = nullptr;
-    if (have.depth) frame.native_depth = nullptr;
+    // A non-readable depth view must leave the depth role open to a tag
+    // or a scene copy, without throwing away the SDK's motion.
+    if (!force_flow && !have.motion) frame.native_motion = CapturedMotion12(*native_guides);
+    if (!have.depth) frame.native_depth = CapturedDepth12(*native_guides);
   }
   const auto& observed_depth = stream.standalone_depth12;
   const bool ordinary_dlaa = before_nr && dlaa_requested && stream.ordinary_depth_owner

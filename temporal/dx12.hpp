@@ -1320,7 +1320,11 @@ struct Context {
         }
         if (index == 2) source_format = DXGI_FORMAT_R16G16_SINT;
         if (index == 3) source_format = DXGI_FORMAT_R32_UINT;
-        if (index == 16) source_format = (sources[index] != nullptr ? sources[index]->GetDesc().Format : DXGI_FORMAT_R16G16_FLOAT);
+        if (index == 16) {
+          source_format = sources[index] ? sources[index]->GetDesc().Format : DXGI_FORMAT_R16G16_FLOAT;
+          if (source_format == DXGI_FORMAT_R16G16_TYPELESS) source_format = DXGI_FORMAT_R16G16_FLOAT;
+          if (source_format == DXGI_FORMAT_R32G32_TYPELESS) source_format = DXGI_FORMAT_R32G32_FLOAT;
+        }
         if (index == 17) source_format = (sources[index] != nullptr ? native_depth_view : DXGI_FORMAT_R32_FLOAT);
         if (index >= 18) source_format = format;
         if ((index >= 6 && index < 14) || index == 15) source_format = DXGI_FORMAT_R16G16_FLOAT;

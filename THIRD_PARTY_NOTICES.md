@@ -15,7 +15,7 @@ The package includes these license texts under `NR-Nexus/licenses/`. The Scene F
 ## RenoDX MFG Unlock Streamline NR guides
 
 - [RenoDX MFG Unlock 2.1.1](https://github.com/mavismmg/MFGAdaUnlock-RenoDx/tree/069406c58848c7e30b2ed96481260f4c5c33ec2c), Copyright (c) 2026 ImDreamt. [MIT license](third_party/reno-mfg-unlock/LICENSE).
-- The motion and depth copy format rules from src/addons/mfgunlock/nr_sl_guides.hpp are adapted in ordinary_sl_guides.hpp. Its tag-time snapshot and guide handoff use the project's D3D12 recording receipts, exact Streamline frame and viewport, and separate ordinary NR storage. The upstream frame-generation and timing hooks are excluded.
+- The motion and depth copy format rules from src/addons/mfgunlock/nr_sl_guides.hpp are adapted in native_fg_input_dx12.hpp and shared with ordinary_sl_guides.hpp and present_path.hpp. The tag-time snapshot and guide handoff use the project's D3D12 recording receipts, exact Streamline frame and viewport, and separate ordinary NR storage. The upstream frame-generation and timing hooks are excluded.
 
 ## Frayxel Frame Generation
 

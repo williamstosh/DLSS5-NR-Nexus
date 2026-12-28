@@ -114,29 +114,6 @@ inline void Clear() {
   }
 }
 
-inline DXGI_FORMAT CopyFormat(DXGI_FORMAT format, bool depth) {
-  if (depth) {
-    switch (format) {
-      case DXGI_FORMAT_D32_FLOAT:
-      case DXGI_FORMAT_R32_TYPELESS:
-      case DXGI_FORMAT_R32_FLOAT: return DXGI_FORMAT_R32_FLOAT;
-      case DXGI_FORMAT_D16_UNORM:
-      case DXGI_FORMAT_R16_TYPELESS:
-      case DXGI_FORMAT_R16_UNORM: return DXGI_FORMAT_R16_UNORM;
-      default: return DXGI_FORMAT_UNKNOWN;
-    }
-  }
-  switch (format) {
-    case DXGI_FORMAT_R16G16_FLOAT:
-    case DXGI_FORMAT_R16G16_TYPELESS: return DXGI_FORMAT_R16G16_FLOAT;
-    case DXGI_FORMAT_R16G16_SNORM: return DXGI_FORMAT_R16G16_SNORM;
-    case DXGI_FORMAT_R16G16_UNORM: return DXGI_FORMAT_R16G16_UNORM;
-    case DXGI_FORMAT_R32G32_FLOAT:
-    case DXGI_FORMAT_R32G32_TYPELESS: return DXGI_FORMAT_R32G32_FLOAT;
-    default: return DXGI_FORMAT_UNKNOWN;
-  }
-}
-
 inline Tag Capture(size_t role, const sl::ResourceTag& tag, ID3D12GraphicsCommandList* list) {
   if (tag.structType != sl::ResourceTag::s_structType || tag.structVersion < sl::kStructVersion1
       || !tag.resource || tag.resource->type != sl::ResourceType::eTex2d
@@ -147,7 +124,7 @@ inline Tag Capture(size_t role, const sl::ResourceTag& tag, ID3D12GraphicsComman
   if (!resource || ref.state == UINT_MAX) return {};
   renodx::utils::directx::NativeFromReShadeProxy(&resource);
   auto shape = resource->GetDesc();
-  const auto format = CopyFormat(shape.Format, role == 1);
+  const auto format = native_fg_input::GuideCopyFormat(shape.Format, role == 1);
   if (shape.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || shape.DepthOrArraySize != 1
       || shape.MipLevels != 1 || shape.SampleDesc.Count != 1 || shape.Width > UINT32_MAX
       || format == DXGI_FORMAT_UNKNOWN || ref.extent.left >= shape.Width || ref.extent.top >= shape.Height

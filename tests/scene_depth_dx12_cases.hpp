@@ -808,13 +808,23 @@ inline void Run(d3d12_test::Gpu& gpu) {
             "the observed producer delivered its private texture in the expected family");
       PlaneProbe::ReadTile(result.read, format.srv);
       probe.Load(resolved, format.srv);
-      if (borrowable) probe.Load(depth.Get(), format.srv);
+      namespace game = runtime::native_fg_input;
+      // The same DSV can arrive as a game SDK tag without an observer.
+      // Borrow readable through-Present tags. Shorter leases and DSV-only
+      // formats need a shader-readable copy while the producer is recording.
+      for (const bool through_present : {true, false}) {
+        auto tag = game::Capture(game::Role::DEPTH, depth.Get(), state, 0, 0, 8, 8, through_present, gpu.list.Get());
+        const bool direct = through_present && borrowable;
+        Check(tag.texture && (tag.texture.Get() == depth.Get()) == direct && static_cast<bool>(tag.snapshot) != direct,
+              "the game SDK keeps readable depth and snapshots only when needed");
+        probe.Load(tag.texture.Get(), format.srv);
+      }
       const std::weak_ptr<queue::GuideReadPacket> lease = result.read.packet;
       result = {};
       reset();
       Check(SUCCEEDED(producer->Close()) && lease.expired(), "release the packet before replacing its DSV");
     }
-    std::cout << "PASS WARP+MOCK D3D12 D16 D24 D32S8 D32 depth plane SRV loads and content readback\n";
+    std::cout << "PASS WARP+MOCK D3D12 D16 D24 D32S8 D32 depth plane SRV loads and content readback, through-Present and short-lived SDK tags\n";
   }
   if (!had_copy_hooks && !had_source_hooks) {
     runtime::UnhookMixedPresentCopyHooks();
