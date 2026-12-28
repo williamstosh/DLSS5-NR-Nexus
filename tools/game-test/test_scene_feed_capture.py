@@ -510,6 +510,13 @@ class SceneFeedTests(unittest.TestCase):
                 self.assertEqual(sample[name + '_evidence']['image']['prompt_visual_review'], 'pending')
             self.assertTrue(sample['complete'])
 
+    def test_stray_meow_prompt_allows_pinned_read_only_measurement(self):
+        options = dict(stray_meow_prompt=True, measure=True,
+                       sampler_sha256=capture.runner.sha(Path(capture.__file__).with_name('scene_feed_performance.py')))
+        self.assertEqual(capture.validate_plan('read', ['static', 'turn'], options)['options'], options)
+        with self.assertRaisesRegex(ValueError, 'helper changed'):
+            capture.validate_plan('read', ['static'], dict(options, sampler_sha256='0' * 64))
+
     def test_stray_meow_prompt_requires_matching_scope_and_save(self):
         for mode, options in [('read', dict(toggle='feed', stray_meow_prompt=True)),
                               ('read', dict(toggle='interface-stands', stray_meow_prompt=False)),

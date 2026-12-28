@@ -45,11 +45,11 @@ def validate_plan(mode, samples, options):
             raise ValueError('enable_nr_after_entry must be Boolean')
         keys = set(options) - {'enable_nr_after_entry'}
         if 'stray_meow_prompt' in keys:
-            if (mode != 'read' or options['stray_meow_prompt'] is not True
-                    or keys != {'stray_meow_prompt', 'toggle'}
-                    or options['toggle'] not in ('picture-layers', 'interface-stands')):
-                raise ValueError('Stray meow prompt requires a Picture Layers or Interface Stands read toggle')
             keys.remove('stray_meow_prompt')
+            layer_toggle = keys == {'toggle'} and options['toggle'] in ('picture-layers', 'interface-stands')
+            measurement = keys == {'measure', 'sampler_sha256'}
+            if mode != 'read' or options['stray_meow_prompt'] is not True or not (layer_toggle or measurement):
+                raise ValueError('Stray meow prompt requires a layer toggle or a bounded measurement')
         if 'native_view' in options:
             if (mode != 'read' or set(options) != {'sr_status', 'sampler_sha256', 'native_view'}
                     or options['native_view'] is not True):
@@ -105,7 +105,7 @@ def prepare(argv):
     parser.add_argument('--frames', type=int)
     parser.add_argument('--enable-nr-after-entry', action='store_true')
     parser.add_argument('--stray-meow-prompt', action='store_true',
-                        help='Use the confirmed Stray Slot 2 W route and save client images at each toggle stage')
+                        help='Use the confirmed Stray Slot 2 W route before a layer toggle or a bounded measurement')
     parser.add_argument('--shader', type=lambda value: int(value, 0))
     parser.add_argument('--crop-width', type=int)
     parser.add_argument('--crop-height', type=int)

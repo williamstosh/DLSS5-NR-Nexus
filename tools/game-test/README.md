@@ -582,7 +582,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 
 在同一进程内取 `refinements` 的阶段增量。`picture_layer_requests` 统计向支持分层的合成器发出的分层请求，`picture_layer_bindings` 只计实际绑定分层 M 的次数。`hudless_submissions` 为干净图层提交数，`standing_hudless_submissions` 是其中开启静止界面识别的次数。它们按进程累计，不能据此认定某个像素是静止 UI 或 SDK 已消费、已显示。没有适用场景时保留零增量。
 
-Stray 的 `inside-wall-slot-2` 可用 `--stray-meow-prompt` 重放已观察过的游戏内喵叫提示路线，限上述两个分层开关。沿用本局受保护的 Slot 2 存档、同语言和分辨率的菜单参考图；进档后核对存档和窗口归属，依次按 W 1.7 秒三次、1.9 秒一次，不按喵叫键。每阶段保存原始客户端图、QPC、SHA-256、开关状态及窗口起止 Scene Feed 计数。建议单项运行：
+Stray 的 `inside-wall-slot-2` 可用 `--stray-meow-prompt` 重放已观察过的游戏内喵叫提示路线，可用于上述两个分层开关，也可与 `--measure` 同用，在已有教程 HUD 画面上采一条有界 ETL，把实际 Intel 图层绑定与源帧关联。沿用本局受保护的 Slot 2 存档、同语言和分辨率的菜单参考图；进档后核对存档和窗口归属，依次按 W 1.7 秒三次、1.9 秒一次，不按喵叫键。每阶段保存原始客户端图、QPC、SHA-256、开关状态及窗口起止 Scene Feed 计数。建议单项运行：
 
 ```powershell
 $out = & $pythonPath -B $script prepare --mode read --toggle interface-stands --stray-meow-prompt --samples static turn --output-root tmp/scene-feed/stray-prompt
