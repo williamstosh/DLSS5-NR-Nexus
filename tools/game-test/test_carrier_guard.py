@@ -3879,7 +3879,7 @@ class CarrierTests(unittest.TestCase):
 
     def portal_leave_fixture(self, buttons=("退出", "取消"), *, main_hover=None, hover_dy=0, short_band=False,
                              exit_buttons=None, exit_question="是否确定要离开？", icon_text="飞", draw_icon=True,
-                             hover_label="退出", changed_row=None):
+                             hover_label="退出", changed_row=None, exit_rim=None, full_exit_buttons=None):
         session, pause = self.portal_menu_fixture()
         level = self.root / "portal2/maps/sp_a2_laser_intro.bsp"
         level.parent.mkdir(parents=True)
@@ -3910,9 +3910,12 @@ class CarrierTests(unittest.TestCase):
             responses.extend([ocr(pause["lines"][0], *rows, line("机器人自定义", 253, 858, 32)),
                               ocr(line(hover_label, 27, 24 + hover_dy, 40))])
             if exit_buttons:
+                full = ([line(full_exit_buttons[0], 264, 965, 26), line(full_exit_buttons[1], 398, 961, 26)]
+                        if full_exit_buttons else [])
                 responses.extend([
                     ocr(line("PORTAL", 225, 110, 50), line("PORTAL2", 250, 605, 35),
-                        line("丿", 303, 784, 12), line(exit_question, 350, 784, 36), line(icon_text, 277, 795, 12)),
+                        exit_rim or line("丿", 303, 784, 12), line(exit_question, 350, 784, 36),
+                        line(icon_text, 277, 795, 12), *full),
                     ocr(line("是否确定要离开？", 17, 26, 36)),
                     ocr(line(exit_buttons[0], 36, 15, 26), line(exit_buttons[1], 170, 15, 26)),
                 ])
@@ -3984,6 +3987,20 @@ class CarrierTests(unittest.TestCase):
         self.assertEqual(session.status["safe_exit"], "owned_process_terminated")
         desktop.key.assert_called_once_with(self.source, "ESC", seconds=.12, activate=False)
 
+    def test_portal_exit_rechecks_full_frame_buttons_in_the_original_crop(self):
+        session = self.portal_leave_fixture(main_hover=(5,), exit_buttons=("退出", "取消"),
+                                            full_exit_buttons=("退出", "取消"))
+        session.shutdown_game()
+        session.event.assert_any_call("portal_exit_observed", verified=True)
+        desktop.click.assert_called_with(self.source, 276, 956, activate=False)
+
+    def test_portal_exit_rejects_conflicting_full_frame_buttons(self):
+        session = self.portal_leave_fixture(main_hover=(5,), exit_buttons=("退出", "取消"),
+                                            full_exit_buttons=("取消", "退出"))
+        session.shutdown_game()
+        session.event.assert_any_call("portal_exit_observed", verified=False)
+        self.assertEqual(desktop.click.call_count, 3)
+
     def test_portal_exit_rejects_reversed_buttons(self):
         session = self.portal_leave_fixture(main_hover=(5,), exit_buttons=("取消", "退出"))
         session.shutdown_game()
@@ -3999,6 +4016,13 @@ class CarrierTests(unittest.TestCase):
         self.assertEqual(desktop.click.call_count, 4)
         with Image.open(self.out / runner.output_lifecycle.CAPTURE_WORK / "portal2/portal-exit-choices.png") as region:
             self.assertEqual(region.getextrema(), (0, 255))
+
+    def test_portal_exit_recognizes_the_tall_bracket_on_the_information_icon(self):
+        rim = dict(text="〕", words=[dict(text="〕", x=302, y=775.5, width=11.5, height=38)])
+        session = self.portal_leave_fixture(main_hover=(5,), exit_buttons=("退出", "取消"), exit_rim=rim)
+        session.shutdown_game()
+        session.event.assert_any_call("portal_exit_observed", verified=True)
+        self.assertEqual(desktop.click.call_count, 4)
 
     def test_portal_exit_rejects_spurious_word_without_matching_info_symbol(self):
         session = self.portal_leave_fixture(main_hover=(5,), exit_buttons=("退出", "取消"),

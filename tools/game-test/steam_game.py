@@ -5114,6 +5114,12 @@ def portal_exit_target(path, screen, size, out, read):
     if (len(labels) < 3 or labels[0] not in ("PORTAL", "PORTAL2") or labels[1] != "PORTAL2"
             or "".join(screen["text"].split()) != "".join(labels)):
         return None
+    # Full-frame OCR may also report the two buttons, with deskewed boxes.
+    # Require the complete pair and still read the original crop for the target.
+    if labels[-2:] == ["退出", "取消"]:
+        if not portal_button_words(lines[-2:], width, 0, .86 * height, .92 * height):
+            return None
+        lines = lines[:-2]
     question = []
     icon_marks = set()
     for i, row in enumerate(lines):
@@ -5126,10 +5132,13 @@ def portal_exit_target(path, screen, size, out, read):
                 lo, hi = (.07, .20) if i == 0 else (.53, .63)
                 if not (.10 * width < x < right < .33 * width and lo * height < y < bottom < hi * height):
                     return None
-            elif (.14 * width < x < right < .165 * width and .72 * height < y < bottom < .77 * height
+            elif (.14 * width < x < right < .165 * width and .715 * height < y < bottom < .77 * height
                   and len(w["text"]) == 1 and right - x < .008 * width):
-                # OCR can label the stem and right rim differently on successive frames.
+                # OCR can include the upper curve in a bracket-shaped right rim.
+                # The dot and stem still have to match in the original image.
                 mark = "stem" if right < .151 * width else "rim" if x > .155 * width else None
+                if y <= .72 * height and not (mark == "rim" and w["text"] == "〕" and bottom > .74 * height):
+                    return None
                 if not mark or mark in icon_marks:
                     return None
                 icon_marks.add(mark)
@@ -5150,23 +5159,27 @@ def portal_exit_target(path, screen, size, out, read):
     return portal_dialog_buttons(path, size, out, read, contrast=True)
 
 
-def portal_dialog_buttons(path, size, out, read, *, contrast=False):
-    width, height = size
-    # Full-frame OCR omits the small bottom buttons. Read those labels in the
-    # original pixels and derive the click from the observed exit word boxes.
-    box = round(.112 * width), round(.86 * height), round(.248 * width), round(.909 * height)
-    choices = portal_region_ocr(path, size, out, read, "choices", box, contrast=contrast)
-    lines = choices["lines"]
-    if (["".join(line["text"].split()) for line in lines] != ["退出", "取消"]
-            or "".join(choices["text"].split()) != "退出取消"):
-        return None
+def portal_button_words(lines, width, offset_x, top, bottom):
     for row, (lo, hi) in zip(lines, ((.12, .17), (.19, .24))):
         words = row["words"]
         if ([w["text"] for w in words] != list("".join(row["text"].split()))
                 or words[0]["x"] >= words[1]["x"]
-                or any(not (lo * width < box[0] + w["x"] < box[0] + w["x"] + w["width"] < hi * width
-                            and 0 <= w["y"] < w["y"] + w["height"] <= box[3] - box[1]) for w in words)):
-            return None
+                or any(not (lo * width < offset_x + w["x"] < offset_x + w["x"] + w["width"] < hi * width
+                            and top <= w["y"] < w["y"] + w["height"] <= bottom) for w in words)):
+            return False
+    return True
+
+
+def portal_dialog_buttons(path, size, out, read, *, contrast=False):
+    width, height = size
+    # Always derive the click from the observed exit word boxes in the original pixels.
+    box = round(.112 * width), round(.86 * height), round(.248 * width), round(.909 * height)
+    choices = portal_region_ocr(path, size, out, read, "choices", box, contrast=contrast)
+    lines = choices["lines"]
+    if (["".join(line["text"].split()) for line in lines] != ["退出", "取消"]
+            or "".join(choices["text"].split()) != "退出取消"
+            or not portal_button_words(lines, width, box[0], 0, box[3] - box[1])):
+        return None
     first, last = lines[0]["words"]
     return (box[0] + round((first["x"] + last["x"] + last["width"]) / 2),
             box[1] + round((first["y"] + last["y"] + (first["height"] + last["height"]) / 2) / 2))
