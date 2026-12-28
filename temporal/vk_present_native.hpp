@@ -808,11 +808,10 @@ inline uint32_t RecordNativePresentGuides(
   guides.game_reset = GetInt(parameters, NVSDK_NGX_Parameter_Reset, 0) != 0;
   guides.motion_jittered = (create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0;
   float jitter_x = 0.f, jitter_y = 0.f;
-  guides.jitter_known = render_width != 0 && render_height != 0
-      && GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_Jitter_Offset_X, jitter_x)
-      && GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_Jitter_Offset_Y, jitter_y)
+  guides.jitter_declared = GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_Jitter_Offset_X, jitter_x)
+      && GetFloatIfPresent(parameters, NVSDK_NGX_Parameter_Jitter_Offset_Y, jitter_y);
+  guides.jitter_known = guides.jitter_declared && render_width && render_height
       && std::isfinite(jitter_x) && std::isfinite(jitter_y);
-  guides.jitter_declared = guides.jitter_known;
   if (guides.jitter_known) {
     guides.jitter_u = jitter_x / render_width;
     guides.jitter_v = jitter_y / render_height;

@@ -163,8 +163,8 @@ inline provider_activity::FinishVk PrepareOriginalGuides(const FrameVk& frame, c
     guides.depth_inverted = nexus::ResolveDepthInverted(
         input.depthInverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0u);
   }
+  guides.jitter_declared = true;  // FFX and XeSS always supply both phase fields.
   if (jitter) {
-    guides.jitter_declared = true;
     guides.jitter_known = true;
     guides.jitter_u = input.jitterX / input.renderWidth;
     guides.jitter_v = input.jitterY / input.renderHeight;

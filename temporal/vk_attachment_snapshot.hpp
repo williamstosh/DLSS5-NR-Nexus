@@ -155,7 +155,7 @@ inline bool RecordAttachmentDepth(VkCommandBuffer commands, VkImage image, VkFor
   guides.depth.observed_depth = depth_key;
   guides.depth.reversed_known = reversed.has_value();
   guides.depth.alternate = other_depth;
-  guides.jitter_mixed = record->raster_mixed = raster_use.Mixed();
+  guides.jitter_mixed = raster_use.Mixed();
   if ((raster_use.step || (raster_active && raster_use.still)) && !guides.jitter_mixed) {
     const auto offset = ::scene_feed::vulkan_observer::JitterOf(raster_use.step);
     guides.jitter_known = true;

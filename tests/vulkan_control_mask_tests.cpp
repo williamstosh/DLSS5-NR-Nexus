@@ -4104,7 +4104,10 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           auto alias = inputs;
           alias.depth.image = alias.motion.image = vk_test::ApiHandle(fallback.output.image);
           Check(!prepare(alias), "the destination cannot supply either input");
-          if (fields == FieldCase::RESET) request.reset = true;
+          if (fields == FieldCase::RESET) {
+            request.reset = true;
+            request.jitterX = request.jitterY = 0.f;
+          }
           if (fields == FieldCase::NO_SCALE) request.motionScaleX = 0.f;
           if (fields == FieldCase::NO_MOTION) {
             request.motion = {};
@@ -4229,8 +4232,9 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           bool exact = false;
           const auto guides = addon::vk::SubmittedPresentGuides(transferred, exact);
           if (fields == FieldCase::RESET) {
-            Check(guides.game_reset && guides.HasMotion() && guides.depth.buffer,
-                  "an SDK reset invalidates history while preserving this frame's motion and depth");
+            Check(guides.game_reset && guides.HasMotion() && guides.depth.buffer
+                      && guides.jitter_declared && guides.jitter_known && !guides.jitter_u && !guides.jitter_v,
+                  "an SDK reset preserves this frame's motion, depth and declared zero phase");
           }
           const bool has_motion = success && fields != FieldCase::NO_SCALE && fields != FieldCase::NO_MOTION
               && fields != FieldCase::BAD_JITTER;
@@ -4292,8 +4296,9 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           if (success) {
             Check((!has_depth || guides.depth_inverted)
                       && (!has_motion || (guides.motion_to_uv_x == -.25f && guides.motion_to_uv_y == .5f))
-                      && guides.jitter_known == std::isfinite(request.jitterX)
-                      && (!guides.jitter_known || guides.jitter_u == .03125f),
+                      && guides.jitter_declared && guides.jitter_known == std::isfinite(request.jitterX)
+                      && (!guides.jitter_known || (guides.jitter_u == request.jitterX / request.renderWidth
+                          && guides.jitter_v == request.jitterY / request.renderHeight)),
                   "upstream motion units, jitter availability and depth direction survive transfer");
             if (fg_only) {
               auto selected = guides;

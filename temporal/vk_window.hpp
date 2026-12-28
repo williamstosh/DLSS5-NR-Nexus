@@ -121,7 +121,6 @@ struct PresentNativeRecording {
   VkImage camera_depth = VK_NULL_HANDLE;
   VkOffset2D camera_origin{};
   uint32_t depth_draws = 0;
-  bool raster_mixed = false;
 
   // Each registered region already covers the whole window. An atlas can
   // contain more than one such region of the same size.
@@ -266,6 +265,7 @@ inline vulkan_backend::NativeGuides SubmittedOutputGuides(const PresentSlot& slo
     if (!submitted || submitted >= last) continue;
     const auto fields = record->SubmittedGuides();
     native.game_reset |= fields.game_reset;
+    native.jitter_declared |= fields.jitter_declared;
     if (fields.jitter_known && submitted > jitter_serial) {
       jitter = &record->guides;
       jitter_serial = submitted;
@@ -275,7 +275,6 @@ inline vulkan_backend::NativeGuides SubmittedOutputGuides(const PresentSlot& slo
       native.motion_to_uv_x = fields.motion_to_uv_x;
       native.motion_to_uv_y = fields.motion_to_uv_y;
       native.motion_jittered = fields.motion_jittered;
-      native.jitter_declared = fields.jitter_declared;
       native.jitter_known = fields.jitter_known;
       native.jitter_u = fields.jitter_u;
       native.jitter_v = fields.jitter_v;
@@ -292,7 +291,6 @@ inline vulkan_backend::NativeGuides SubmittedOutputGuides(const PresentSlot& slo
   // Prefer the motion snapshot's own phase, then a sibling SDK pass
   // for the same region, including depth-only calls.
   if (!native.jitter_known && jitter) {
-    native.jitter_declared = jitter->jitter_declared;
     native.jitter_known = true;
     native.jitter_u = jitter->jitter_u;
     native.jitter_v = jitter->jitter_v;
@@ -2428,8 +2426,8 @@ inline VkResult PresentTemporalFrame(PresentWindow* window, VkQueue native_queue
         const auto* active = SubmittedSrOutput(slot);
         const auto submitted = active ? SubmittedOutputGuides(slot, *active) : vulkan_backend::NativeGuides{};
         sdk_depth_fed = submitted.depth.buffer && submitted.depth_source == scene_feed::Source::GAME;
-        game_jitter = submitted.jitter_known;
-        if (const auto* snapshot = SubmittedAttachment(slot, false)) raster_mixed = snapshot->raster_mixed;
+        game_jitter = submitted.jitter_declared || submitted.jitter_known;
+        if (const auto* snapshot = SubmittedAttachment(slot, false)) raster_mixed = snapshot->guides.jitter_mixed;
         seek_motion = !submitted.HasMotion() && !PreferEstimatedMotion();
       }
     }
