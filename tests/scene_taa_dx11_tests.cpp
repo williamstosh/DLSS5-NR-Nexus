@@ -309,7 +309,16 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   namespace bridge = renodx::addons::dlss5::bridge::scene11;
   const auto present = [&](bool motion, bool need_depth) {
     bridge::Interval frame(context, color.Get());
-    return frame.Take(color.Get(), nullptr, EPOCH, ++sequence, motion, need_depth);
+    auto fields = frame.Take(color.Get(), nullptr, EPOCH, ++sequence, motion, need_depth);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (fields) {
+      const auto& trace = frame.trace;
+      Check(trace.observation && trace.matched && trace.depth.picked && trace.depth.visible && trace.depth.copied
+            && !trace.depth.invalid && trace.depth.draws == graph::policy::kMinSceneDraws,
+            "Bridge D diagnostic describes the completed interval");
+    }
+#endif
+    return fields;
   };
   Check(!present(false, true), "arm depth-only Bridge observation");
   draw_view(Mode::NORMAL);

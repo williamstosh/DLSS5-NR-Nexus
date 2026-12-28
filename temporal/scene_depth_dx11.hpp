@@ -86,6 +86,12 @@ class DepthSource {
   DepthImage image;
   ID3D11DeviceContext* owner = nullptr;
   bool enabled = false, following = false;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  struct Observation {
+    uint32_t targets = 0, draws = 0;
+    bool bound = false, picked = false, visible = false, invalid = false, copied = false;
+  } observation;
+#endif
 
   void Begin(bool requested) noexcept {
     if (!requested) {
@@ -143,6 +149,13 @@ class DepthSource {
     const auto main = picker_.Update(uses, count, displayed_depth);
     following = displayed_depth && selected_ != displayed_depth;
     expected_ = turn ? turn : main;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    observation = {.targets = static_cast<uint32_t>(count), .bound = !!selected_, .picked = selected_ && selected_ == main,
+                   .visible = !!displayed_depth, .invalid = invalid_, .copied = copied_};
+    for (size_t i = 0; i < count; ++i) {
+      if (uses[i].key == selected_) observation.draws = uses[i].draws;
+    }
+#endif
     return copied_ && !invalid_ && selected_ == displayed_depth ? selected_ : 0;
   }
 };

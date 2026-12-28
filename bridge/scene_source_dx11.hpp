@@ -75,6 +75,15 @@ class Interval {
   const void* chain_;
 
  public:
+#if defined(NR_NEXUS_DEV_CONTROL)
+  struct Trace {
+    feed::discovery::DepthSource::Observation depth;
+    uint64_t observation = 0;
+    uint32_t visited = 0, partial = 0;
+    bool tied = false, matched = false;
+    const char* reason = "";
+  } trace;
+#endif
   Interval(ID3D11DeviceContext* context, const void* chain) noexcept : context_(context), chain_(chain) {}
   Interval(api::command_queue* queue, api::swapchain* chain) noexcept
       : Interval(chain->get_device()->get_api() == api::device_api::d3d11
@@ -128,6 +137,16 @@ class Interval {
       discover_depth = need_depth && (!fields || !fields->depth);
       if (discover_depth && display != scene::DisplayStatus::UNRELATED) {
         scene::CompleteDepth(context, proof, fields);
+#if defined(NR_NEXUS_DEV_CONTROL)
+        auto& graph = feed::discovery::window;
+        std::lock_guard graph_lock(graph.mutex);
+        const auto* tracker = graph.tracker.get();
+        if (tracker && tracker->finished && tracker->depth_source.enabled && tracker->frame.sequence == sequence) {
+          const auto& last = tracker->scene.last;
+          trace = {tracker->depth_source.observation, graph.finishes, last.visited, last.partial, last.depth.tied,
+                   proof.independent_depth != 0, tracker->scene.lastWhy};
+        }
+#endif
       }
     }
     state.output = output;
