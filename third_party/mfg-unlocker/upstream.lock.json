@@ -140,6 +140,18 @@
       "upstream_sha256": "c5c7ac141889a1b67289c577a8f1ee5800feb8a8793db9ba6a4d7ced003185a7",
       "sha256": "c5c7ac141889a1b67289c577a8f1ee5800feb8a8793db9ba6a4d7ced003185a7"
     },
+    "source/native/scene_feed/vulkan_camera.cpp": {
+      "upstream_sha256": "ec052828f3b92cdffade0a10f5663ad6dced349d1d697d0f444cd6af5f6ec25a",
+      "sha256": "be92badcb14da8bf89322919c486a4dbccfbd50599659f48444f427995b99040"
+    },
+    "source/native/scene_feed/vulkan_camera.h": {
+      "upstream_sha256": "9b0da9d95ca534824174999ae4f7366fc00b7ec913997028749592e4aa33537f",
+      "sha256": "878914c396a1ad554ca8aa1b63cb42881e3b2799ffff0410c1d07c3457b6eb56"
+    },
+    "source/native/scene_feed/vulkan_camera_policy.h": {
+      "upstream_sha256": "9898bfa789ab6f43127be98575862fded1b4181ddd55447ab05a6738087e845f",
+      "sha256": "4953d7bc5e7a5b3b9d04c5c0c31080d0ffa45da0f7c090194b936bb2470c73ec"
+    },
     "source/native/scene_feed/vulkan_front.h": {
       "upstream_sha256": "34580c09ab08b463fcbc9041b19c8e4a2a3d5b1c240fcdd3a104912124a6aec6",
       "sha256": "7b9fde739670a8cb229f71d6367b3c5d4713992b0690c43daae2dda1472dcee9"
@@ -151,6 +163,10 @@
     "source/native/scene_feed/vulkan_game_inputs.h": {
       "upstream_sha256": "094d8fea50b773c4a6d2e46e4842698cfb4e8ad1dab554f5bddb2ddacab009ea",
       "sha256": "094d8fea50b773c4a6d2e46e4842698cfb4e8ad1dab554f5bddb2ddacab009ea"
+    },
+    "source/native/scene_feed/vulkan_newer.h": {
+      "upstream_sha256": "b73d84674e0edc7bfa70e4254fb2a74befc1e6dfc357736172a47f5189fe4126",
+      "sha256": "b73d84674e0edc7bfa70e4254fb2a74befc1e6dfc357736172a47f5189fe4126"
     },
     "source/native/scene_feed/vulkan_observer_policy.h": {
       "upstream_sha256": "ad0e89db7edd33f60af83c9fb2256e5d00ffa2eceedec00c857b711e956aad75",
@@ -207,6 +223,18 @@
     "tests/scene_feed/scene_graph_tests.cpp": {
       "upstream_sha256": "0431672c51f6116dc8a252c5389b4a53cab27803d5040ac7bdc05fe09c92d588",
       "sha256": "0431672c51f6116dc8a252c5389b4a53cab27803d5040ac7bdc05fe09c92d588"
+    },
+    "tests/scene_feed/vulkan_camera_routes_tests.cpp": {
+      "upstream_sha256": "1db2ec10d3054d03cc8fe8dcedc314106b862e7f1b3b2b6fa37b3d4673badef1",
+      "sha256": "1db2ec10d3054d03cc8fe8dcedc314106b862e7f1b3b2b6fa37b3d4673badef1"
+    },
+    "tests/scene_feed/vulkan_camera_tests.cpp": {
+      "upstream_sha256": "0cdad16f697c73865aa95920731739aacd39c5d83df0574bad387d01c646476d",
+      "sha256": "0cdad16f697c73865aa95920731739aacd39c5d83df0574bad387d01c646476d"
+    },
+    "tests/scene_feed/vulkan_camera_truth.h": {
+      "upstream_sha256": "eb20a03a85a55ec07776f1613de6e553ee5b081687a6de47010c38b67018237f",
+      "sha256": "eb20a03a85a55ec07776f1613de6e553ee5b081687a6de47010c38b67018237f"
     },
     "tests/scene_feed/vulkan_observer_tests.cpp": {
       "upstream_sha256": "6bac2cf75efd1bf78b3f6b9eb622b7406b5ffebcb5eb573958424861b8c1f618",

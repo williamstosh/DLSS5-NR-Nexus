@@ -1,0 +1,195 @@
+diff --git a/source/native/scene_feed/vulkan_camera.cpp b/source/native/scene_feed/vulkan_camera.cpp
+--- a/source/native/scene_feed/vulkan_camera.cpp
++++ b/source/native/scene_feed/vulkan_camera.cpp
+@@ -188,0 +189,2 @@
++std::atomic<uint64_t> gObservationEpoch{1}, gPassSequence{1};
++std::atomic<bool> gExactDepth{false};
+@@ -216,0 +219 @@
++    uint64_t depth_pass = 0;
+@@ -235,0 +239 @@
++    uint64_t epoch = gObservationEpoch.load(std::memory_order_acquire), depth_pass = 0;
+@@ -253,0 +258,2 @@
++        epoch = gObservationEpoch.load(std::memory_order_acquire);
++        depth_pass = 0;
+@@ -311 +317,2 @@
+-    if (recording && recording->over) recording->Reset();
++    if (!recording || recording->epoch != gObservationEpoch.load(std::memory_order_acquire)) return nullptr;
++    if (recording->over) recording->Reset();
+@@ -509 +516 @@
+-    uint64_t hash = 0, serial = 0;
++    uint64_t hash = 0, serial = 0, depth_pass = 0;
+@@ -690 +697,2 @@
+-        if (own.depth == event.depth && own.buffer == ref.buffer && own.offset == ref.offset && own.hash == ref.hash)
++        if (own.depth == event.depth && own.depth_pass == event.depth_pass
++            && own.buffer == ref.buffer && own.offset == ref.offset && own.hash == ref.hash)
+@@ -695 +703,10 @@
+-    if (samples.size() >= kSamples) return nullptr;
++    auto replace = samples.end();
++    if (samples.size() >= kSamples)
++    {
++        if (!event.depth_pass) return nullptr;
++        // Earlier passes have already offered their snapshot. Make space for
++        // the current pass without dropping its own competing constants.
++        replace = std::find_if(samples.begin(), samples.end(),
++            [&](const Sample& sample) { return sample.depth_pass != event.depth_pass; });
++        if (replace == samples.end()) return nullptr;
++    }
+@@ -698,0 +716 @@
++    sample.depth_pass = event.depth_pass;
+@@ -701,0 +720,5 @@
++    if (replace != samples.end())
++    {
++        *replace = std::move(sample);
++        return &*replace;
++    }
+@@ -741,3 +764,5 @@
+-const Sample* MostDrawn(const std::vector<Sample>& samples, VkImage depth) noexcept
+-{
+-    bool named = false;
++const Sample* MostDrawn(const std::vector<Sample>& samples, VkImage depth,
++                        bool exact_depth = false, uint64_t depth_pass = 0) noexcept
++{
++    if (exact_depth && !depth) return nullptr;
++    bool named = exact_depth;
+@@ -747 +772,2 @@
+-        if ((!named || sample.depth == depth) && (!best || sample.draws >= best->draws)) best = &sample;
++        if ((!named || sample.depth == depth) && (!depth_pass || sample.depth_pass == depth_pass)
++            && (!best || sample.draws >= best->draws)) best = &sample;
+@@ -815 +841 @@
+-    bool named = false;
++    bool named = call.exact_depth;
+@@ -938,3 +964,3 @@
+-View ViewOf(const Contender& contender, const Call& call) noexcept
+-{
+-    const Sample* const sample = MostDrawn(contender.samples, call.depth);
++View ViewOf(const Contender& contender, const Call& call, uint64_t depth_pass = 0) noexcept
++{
++    const Sample* const sample = MostDrawn(contender.samples, call.depth, call.exact_depth, depth_pass);
+@@ -948,4 +974,4 @@
+-bool Mixed(const Contender& contender, const Call& call) noexcept
+-{
+-    const Sample* const best = MostDrawn(contender.samples, call.depth);
+-    if (!best || !contender.view.found) return false;
++bool Mixed(const Contender& contender, const Call& call, const View& view, uint64_t depth_pass = 0) noexcept
++{
++    const Sample* const best = MostDrawn(contender.samples, call.depth, call.exact_depth, depth_pass);
++    if (!best || !view.found) return false;
+@@ -954 +980,2 @@
+-        if (&sample == best || sample.depth != best->depth || sample.draws * 4 < best->draws) continue;
++        if (&sample == best || sample.depth != best->depth || (depth_pass && sample.depth_pass != depth_pass)
++            || sample.draws * 4 < best->draws) continue;
+@@ -958 +985 @@
+-        if (!other.found || !live_policy::SameSceneCamera(contender.view.world, other.world)) return true;
++        if (!other.found || !live_policy::SameSceneCamera(view.world, other.world)) return true;
+@@ -1006 +1033 @@
+-    const Sample* const sample = MostDrawn(own.samples, call.depth);
++    const Sample* const sample = MostDrawn(own.samples, call.depth, call.exact_depth);
+@@ -1058 +1085 @@
+-            const bool mixed = Mixed(contender, call);
++            const bool mixed = Mixed(contender, call, contender.view);
+@@ -1076 +1103 @@
+-            if (own.view.found)
++            if (own.view.found && (!call.exact_depth || (!own.view.world.turnOnly && !Mixed(own, call, own.view))))
+@@ -1137,3 +1164,7 @@
+-        if (gUnfed < kUnfed || !gChosen) return;
+-        const View view = ViewOf(gContenders[0], event.call);
+-        if (view.found) Store(event.serial, Answer(view, false));
++        if (!gChosen || (!event.call.exact_depth && gUnfed < kUnfed)) return;
++        const auto& own = gContenders[0];
++        const View view = ViewOf(own, event.call, event.depth_pass);
++        if (!view.found) return;
++        if (event.call.exact_depth
++            && (!event.depth_pass || view.world.turnOnly || Mixed(own, event.call, view, event.depth_pass))) return;
++        Store(event.serial, Answer(view, event.call.exact_depth && event.call.reset));
+@@ -1151,0 +1183 @@
++    if (recording.epoch != gObservationEpoch.load(std::memory_order_acquire)) return;
+@@ -1174,0 +1207,24 @@
++bool Owns(VkDevice device) noexcept { return device && Follows() && gDevice.load(std::memory_order_acquire) == device; }
++void ResetObservation() noexcept
++{
++    try {
++        std::lock_guard state(gState);
++        detail::watching.store(false, std::memory_order_release);
++        gObservationEpoch.fetch_add(1, std::memory_order_acq_rel);
++        gPieces.clear();
++        gCandidates.clear();
++        gContenders.clear();
++        gReprojections.clear();
++        gResults = {};
++        gNextResult = 0;
++        gChosen = gProven = gBeforeKnown = gFirstLogged = false;
++        gPrevious = {};
++        gPreviousFrame = 0;
++        gWatched = gMissed = gSearches = gReports = gRestarts = gLeftAlone = gFrameDraws = gUnfed = gSmaller = gSearchRead = gInexact = 0;
++        gLargest = 0;
++        gTally = {};
++        std::lock_guard plan(gPlanMutex);
++        gPlan.reset();
++        gVersion.fetch_add(1, std::memory_order_acq_rel);
++    } catch (...) {}
++}
+@@ -1221,0 +1278 @@
++    gExactDepth.store(false, std::memory_order_release);
+@@ -1529,0 +1587,2 @@
++    recording->depth_pass = gExactDepth.load(std::memory_order_relaxed)
++        ? gPassSequence.fetch_add(1, std::memory_order_relaxed) : 0;
+@@ -1562,0 +1622 @@
++        event.depth_pass = recording->depth_pass;
+@@ -1659,0 +1720 @@
++                    event.depth_pass = recording->depth_pass;
+@@ -1679,0 +1741,5 @@
++        if (call.exact_depth)
++        {
++            if (!call.depth || recording->inside || recording->depth != call.depth || !recording->depth_pass) return;
++            event.depth_pass = recording->depth_pass;
++        }
+@@ -1720,0 +1787,35 @@
++void PresentObserved(uint32_t width, uint32_t height, VkImage depth) noexcept
++{
++    if (!Follows()) return;
++    gOutputWidth.store(width, std::memory_order_relaxed);
++    gOutputHeight.store(height, std::memory_order_relaxed);
++    gExactDepth.store(true, std::memory_order_relaxed);
++    try {
++        std::lock_guard lock(gState);
++        if (!gPlan) StartSearch();
++        detail::watching.store(true, std::memory_order_release);
++        if (depth)
++        {
++            Call call;
++            call.depth = depth;
++            // Read the viewport captured with this depth; output size is
++            // only used for the pass's scene-size classification.
++            call.exact_depth = true;
++            FrameEnds(call, 0);
++        }
++        else
++        {
++            // A frame with no selected depth cannot train from another pass
++            // or seed the later frame's relative camera history.
++            gCandidates.clear();
++            gSearchRead = 0;
++            for (Contender& own : gContenders) own.samples.clear();
++            gReprojections.clear();
++            gFrameDraws = 0;
++            gPrevious = {};
++            gPreviousFrame = 0;
++            ++gFrame;
++        }
++    } catch (...) {}
++}
++
+diff --git a/source/native/scene_feed/vulkan_camera.h b/source/native/scene_feed/vulkan_camera.h
+--- a/source/native/scene_feed/vulkan_camera.h
++++ b/source/native/scene_feed/vulkan_camera.h
+@@ -41,0 +42,4 @@
++bool Owns(VkDevice device) noexcept;
++// Drop the current observation and invalidate any old recordings. Resource
++// metadata remains valid for the owning device.
++void ResetObservation() noexcept;
+@@ -91,0 +96 @@
++    bool exact_depth = false;  // The caller owns this specific attachment snapshot.
+@@ -98,0 +104,3 @@
++// Close a camera observation for the identified depth snapshot. With no
++// selected depth only configure the extent and discard this frame's samples.
++void PresentObserved(uint32_t width, uint32_t height, VkImage depth) noexcept;

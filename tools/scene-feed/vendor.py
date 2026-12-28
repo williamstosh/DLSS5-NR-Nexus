@@ -14,7 +14,10 @@ INCLUDE = re.compile(rb'(?m)^([ \t]*#[ \t]*include[ \t]*")([^"\r\n]+)(")')
 DISCOVERY = NATIVE + 'scene_feed/discovery.cpp'
 LAYOUT = NATIVE + 'scene_feed/discovery_layout.inl'
 TESTS = ('scene_graph', 'live_policy', 'mip_bias_policy', 'census_policy',
-         'engine_fingerprint', 'constant_copies', 'game_inputs', 'd3d12_bindings', 'vulkan_observer')
+         'engine_fingerprint', 'constant_copies', 'game_inputs', 'd3d12_bindings', 'vulkan_observer',
+         'vulkan_camera', 'vulkan_camera_routes')
+CAMERA_PATCH = Path(__file__).with_name('vulkan-camera-bridge.patch')
+CAMERA_ADAPTED = {NATIVE + 'scene_feed/vulkan_camera.' + ext for ext in ('cpp', 'h')}
 
 
 def digest(data):
@@ -68,11 +71,37 @@ inline bool ReadRdef(const uint8_t* part, uint32_t size, ShaderRegisters* out, u
 """ + source[end:]
 
 
+def camera_adapter(name, source):
+    """Replay the reviewed local camera delta on the localized upstream source."""
+    prior = source.decode('utf-8').splitlines(keepends=True)
+    edits = CAMERA_PATCH.read_text(encoding='utf-8').splitlines(keepends=True)
+    begin = edits.index(f'+++ b/{name}\n') + 1
+    after = []
+    cursor = 0
+    for line in edits[begin:]:
+        if line.startswith('diff --git'):
+            break
+        if line.startswith('@@'):
+            hunk = re.match(r'@@ -(\d+)(?:,(\d+))? \+', line)
+            at = int(hunk[1]) - (hunk[2] != '0')
+            after.extend(prior[cursor:at])
+            cursor = at
+            continue
+        if line[0] in ' -':
+            if cursor >= len(prior) or prior[cursor] != line[1:]:
+                raise ValueError(f'Review Vulkan camera patch context for {name}:{cursor + 1}')
+            cursor += 1
+        if line[0] in ' +':
+            after.append(line[1:])
+    after.extend(prior[cursor:])
+    return ''.join(after).encode('utf-8')
+
+
 def subset(tree):
     """Keep tests byte-for-byte. Localize includes only inside native headers."""
     pending = ['LICENSE', 'tests/analyze_scenefeed_census.py',
                NATIVE + 'scene_feed/shaders/compose.hlsl', NATIVE + 'scene_feed/frame_snapshot.h']
-    pending.append(NATIVE + 'scene_feed/vulkan_game_inputs.cpp')
+    pending.extend(NATIVE + 'scene_feed/' + name for name in ('vulkan_game_inputs.cpp', 'vulkan_camera.cpp'))
     pending.extend(f'tests/scene_feed/{test}_tests.cpp' for test in TESTS)
     files = {}
     while pending:
@@ -110,6 +139,8 @@ def subset(tree):
             if local.count(flags) != 1:
                 raise ValueError('Review upstream XeSS motion jitter flag against the SDK')
             local = local.replace(flags, b'kNdcVelocity = 1u << 4, kJitteredMv = 1u << 7')
+        if name in CAMERA_ADAPTED:
+            local = camera_adapter(name, local)
         files[name] = (data, local)
     source = (tree / DISCOVERY).resolve(strict=True)
     if not source.is_relative_to(tree) or not source.is_file():
