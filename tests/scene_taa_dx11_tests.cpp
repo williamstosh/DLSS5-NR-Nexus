@@ -595,6 +595,58 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   Check(after.attempts == baseline.attempts && after.matches == baseline.matches
         && after.depth_deliveries == baseline.depth_deliveries + 8, "independent depth did not evaluate SR");
 
+  // Unity's marker precedes the interface. Confirm the output only
+  // at Present, after the game has had a chance to reuse both textures.
+  {
+    constexpr uintptr_t OWNER = 184;
+    auto shape = desc;
+    shape.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    ComPtr<ID3D11Texture2D> layer;
+    Check(SUCCEEDED(device->CreateTexture2D(&shape, nullptr, &layer)), "Unity layer staging");
+    for (UINT path = 0; path < 5; ++path) {
+      const bool layer_only = path == 1;
+      scene::OnPresent(context, sequence, EPOCH, !layer_only, false, nullptr, nullptr);
+      feed::OnPresent(context, sequence, WIDTH, HEIGHT, !layer_only, EPOCH, color.Get(), !layer_only,
+                      feed::MotionFamily::eUnityBuiltIn, !layer_only, 0, nullptr, {OWNER, false, true});
+      ++sequence;
+      draw_view(Mode::NORMAL);
+      feed::UnityScene(OWNER + 1, sequence - 1);
+      feed::UnityScene(OWNER, sequence - 2);
+      Check(!graph::window.tracker->unity->seen, "a peer event or a stale marker cannot capture this draw");
+      if (path != 2) feed::UnityScene(OWNER, sequence - 1);
+      if (path == 4) graph::Transfer(context, color.Get(), nullptr, graph::graph::Kind::Clear);
+      const float overlay[]{1.f, 0.f, 0.f, 1.f};
+      context->ClearRenderTargetView(target.Get(), overlay);
+      context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+      const auto proof = feed::FinishGraph(context, sequence, EPOCH, WIDTH, HEIGHT,
+                                            path == 3 ? other.Get() : color.Get());
+      Check(!!proof.before_ui == (path < 2) && !proof.confirmed && !proof.unity_motion,
+            "Unity marker preserves only the current displayed layer");
+      if (path >= 2) continue;
+      Check(proof.before_ui != color && !graph::window.tracker->unity->last.texture,
+            "a private scene copy releases the game target");
+      context->CopyResource(layer.Get(), proof.before_ui.Get());
+      D3D11_MAPPED_SUBRESOURCE read{};
+      Check(SUCCEEDED(context->Map(layer.Get(), 0, D3D11_MAP_READ, 0, &read)), "read the Unity layer");
+      const auto pixel_rgba = *static_cast<const uint32_t*>(read.pData);
+      context->Unmap(layer.Get(), 0);
+      Check(pixel_rgba == 0xff004080u, "scene color precedes the overlay");
+      if (layer_only) {
+        Check(!proof.independent_depth, "a layer-only request needs no M or D");
+        continue;
+      }
+      std::optional<scene::ue4::Fields> captured;
+      Check(scene::CompleteDepth(context, proof, captured), "Unity D is independent of M");
+      context->CopyResource(staging.Get(), captured->depth.Get());
+      Check(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &read)), "read the Unity depth");
+      const auto z = *static_cast<const float*>(read.pData);
+      context->Unmap(staging.Get(), 0);
+      Check(z == .75f, "depth survives an unannounced post-camera clear");
+    }
+    feed::Reset(context);
+    scene::Reset();
+  }
+
   // The in-process path uses the same selected draw and depth conversion
   // as Bridge, but its reference is the preceding application frame.
   {

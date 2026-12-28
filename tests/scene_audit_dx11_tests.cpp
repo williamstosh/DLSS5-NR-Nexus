@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "../temporal/scene_audit_dx11.hpp"
+#include "../temporal/scene_graph_dx11.hpp"
 #include "scene_ue4_fixture.hpp"
 
 namespace {
@@ -208,6 +209,50 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded) {
       }
     }
   };
+  if (!encoded) {
+    // Same translating fields as below, encoded like Unity Built-in.
+    // Compare the camera's color, then overwrite the original inputs as
+    // a post effect could before Present. No temporal pass or CB is used.
+    std::vector<uint64_t> speed(WIDTH * HEIGHT), empty(speed.size());
+    for (UINT y = 0; y < HEIGHT; ++y) {
+      const std::array uv{(y < HEIGHT / 2 ? -4.f : 6.f) / WIDTH, (y < HEIGHT / 2 ? 2.f : 4.f) / HEIGHT};
+      std::fill_n(speed.begin() + (HEIGHT - y - 1) * WIDTH, WIDTH, std::bit_cast<uint64_t>(uv));
+    }
+    discovery::UnitySceneSource source;
+    discovery::Writes writes;
+    const auto& mv = pass.inputs[3];
+    *writes.Find(mv.id) = {.id = mv.id, .draws = 1, .rank = policy::VelocityRank(mv.format)};
+    discovery::graph::Trace trace;
+    MotionAudit camera_audit;
+    AuditedMotion sample;
+    for (UINT n = 0; n <= policy::kMinAuditPairs + 1; ++n) {
+      frame(n);
+      context->UpdateSubresource(resources.inputs[3].Get(), 0, nullptr, speed.data(), WIDTH * 8, 0);
+      source.Begin({1, true, false});
+      source.Target(mv, resources.inputs[3]);
+      auto picture = pass.inputs[1];
+      picture.slot = 0;
+      source.Target(picture, resources.inputs[1]);
+      source.Capture(context, pass.frame, writes, 0);
+      source.Finish(trace, picture.id);
+      Check(source.visible && source.paired, "event captured written color and velocity");
+      context->UpdateSubresource(resources.inputs[3].Get(), 0, nullptr, empty.data(), WIDTH * 8, 0);
+      auto image = pass.frame;
+      image.sequence = n + 1;
+      const bool proven = camera_audit.ObserveScene(context, image, source, &sample);
+      Check(proven == (n > policy::kMinAuditPairs), "no event delivery before the existing audit proves velocity");
+      Sample<uint32_t>(context, resources.inputs[1].Get(), 0, 0);
+    }
+    Check(sample.motion && sample.coverage && sample.convention_known && !sample.raw_includes_jitter
+              && !sample.coverage_insufficient, "built-in vectors need no invented phase");
+    const auto uv = Sample<std::array<uint16_t, 2>>(context, sample.motion.Get(), 128, 32);
+    using DirectX::PackedVector::XMConvertHalfToFloat;
+    Check(std::abs(XMConvertHalfToFloat(uv[0]) * WIDTH - 4.f) < .04f
+              && std::abs(XMConvertHalfToFloat(uv[1]) * HEIGHT - 2.f) < .04f,
+          "normalized camera motion uses the pre-overlay rows");
+    context->UpdateSubresource(resources.inputs[3].Get(), 0, nullptr, motion.data(), WIDTH * 8, 0);
+    check_state();
+  }
   MotionAudit audit;
   AuditedMotion out;
   for (UINT n = 0; n <= policy::kMinAuditPairs + 1; ++n) {
