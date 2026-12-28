@@ -317,6 +317,11 @@ class Converter {
     }
   } snapshot_;
 
+  bool MatchesSnapshot(IDirect3DDevice9* device, const auto& source, uint64_t captured) const noexcept {
+    return captured && source.snapshot_ticket == captured && snapshot_.target
+        && snapshot_.device_id == reinterpret_cast<uintptr_t>(device) && source.reversed == snapshot_.reversed;
+  }
+
   HRESULT Initialize(IDirect3DDevice9* device, std::span<const uint8_t> bytes) noexcept {
     D3DCAPS9 caps{};
     D3DDEVICE_CREATION_PARAMETERS creation{};
@@ -371,6 +376,16 @@ class Converter {
   Converter(UINT width, UINT height) noexcept : width_(width), height_(height) {}
   HRESULT Error() const noexcept { return error_; }
   void DropSnapshot() noexcept { snapshot_ = {}; }
+
+  // The 9On12 hand-off borrows the existing normalized render target
+  // during this Present. Consume the same one-shot ticket as the Ex relay.
+  IDirect3DSurface9* TakeSnapshot9(IDirect3DDevice9* device, const auto& candidate) noexcept {
+    return MatchesSnapshot(device, candidate, std::exchange(snapshot_.ticket, 0)) ? snapshot_.target.Get() : nullptr;
+  }
+
+  bool IsSnapshot9(IDirect3DSurface9* surface) const noexcept {
+    return surface && snapshot_.target.Get() == surface;
+  }
 
   // Called before the application's destructive Clear. Do not start or
   // end a scene. A failed attempt cannot authorize an older snapshot.
@@ -432,9 +447,7 @@ class Converter {
       }
       if (hr != S_OK) return {};
     } else if constexpr (requires { source.snapshot_ticket; }) {
-      if (!captured || source.snapshot_ticket != captured || !snapshot_.target
-          || snapshot_.device_id != reinterpret_cast<uintptr_t>(device) || source.reversed != snapshot_.reversed
-          || (full_precision && snapshot_.format != DXGI_FORMAT_R32_FLOAT)) return {};
+      if (!MatchesSnapshot(device, source, captured) || (full_precision && snapshot_.format != DXGI_FORMAT_R32_FLOAT)) return {};
       auto hr = plane.Allocate(device, relay, width_, height_, snapshot_.format);
       if (SUCCEEDED(hr)) {
         hr = device->StretchRect(snapshot_.target.Get(), nullptr, plane.target_.Get(), nullptr, D3DTEXF_NONE);
