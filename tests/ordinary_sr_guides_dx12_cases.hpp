@@ -619,12 +619,22 @@ void Run(Gpu& gpu, fixture::Swapchain& output, const NVSDK_NGX_Handle* source,
     }
     ID3D12Resource* nr_motion = nullptr;
     ID3D12Resource* nr_depth = nullptr;
+    std::optional<native::PresentSrChoice> sr_choice;
     model_parameter_observer = [&](const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter* parameters) {
       nr_motion = native::GetD3D12Resource(parameters, "DLSSNR.MVec");
       nr_depth = native::GetD3D12Resource(parameters, "DLSSNR.Depth");
+      if (turn == SameQueueTurn::CURRENT) {
+        sr_choice = native::ChoosePresentSr(native::present_streams.at(&output), false, true, back);
+      }
     };
     present();
     const auto& stream = native::present_streams.at(&output);
+    if (turn == SameQueueTurn::CURRENT) {
+      Check(sr_choice == native::PresentSrChoice::GAME_SR, "the submitted intermediate belongs to this reader");
+    } else if (turn == SameQueueTurn::UNFORWARDED) {
+      Check(native::ChoosePresentSr(stream, false, true, back) == native::PresentSrChoice::DLAA,
+            "an unsubmitted snapshot cannot claim the output");
+    }
     if (auto_tag) {
       Check(stream.game_input_probe.binding.output == output_owner && !stream.game_input_probe.observed.BlocksIndependent()
                 && (stream.game_input_probe.binding.native_output == 0) == (turn == SameQueueTurn::AUTO_TAG_NO_NATIVE)

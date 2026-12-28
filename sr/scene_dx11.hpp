@@ -191,11 +191,10 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t sequence, uint64_t 
   window.retire = (requested ? retire : nullptr);
 }
 
-// Observe successful application evaluations even when no guides were
-// captured. Offscreen SDK targets can precede an arbitrary game compositor.
-// Decline takeover for that context unless a different owner is proven.
+// A direct SDK result or a confirmed full copy identifies this output.
+// A shared immediate context alone does not associate an offscreen pass.
 inline void ObserveUpstream(const ID3D11DeviceContext* native, Source source, ID3D11Resource* target) noexcept {
-  if (!native || source == Source::TEMPORAL || !enabled.load(std::memory_order_relaxed) || !scene_feed::Enabled()) return;
+  if (!native || !target || source == Source::TEMPORAL || !enabled.load(std::memory_order_relaxed) || !scene_feed::Enabled()) return;
   auto& window = internal::window;
   uint64_t generation = 0;
   {
@@ -210,7 +209,7 @@ inline void ObserveUpstream(const ID3D11DeviceContext* native, Source source, ID
   const auto owner = color ? output_framerate::FindPresentOutput(0, color) : output_framerate::OutputIdentity{};
   std::unique_lock lock(window.mutex);
   if (window.generation != generation || !window.Current() || now <= window.started_ns
-      || (owner && owner != window.output)) return;
+      || owner != window.output) return;
   window.upstream_ns = now;
 }
 

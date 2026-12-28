@@ -281,7 +281,6 @@ struct Provider {
     hooks.Count(&ProviderCounters::calls);
     const Key key{slot.generation, context};
     Context entry;
-    ID3D11Resource* upstream_output = nullptr;
     provider_activity::OriginalCall ticket;
     const auto forward = [&](const Request* input) {
       hooks.Count(&ProviderCounters::forwarded);
@@ -290,13 +289,16 @@ struct Provider {
       const provider_activity::OriginalScope11 section(ticket, immediate ? entry.native : nullptr);
       const auto result = original(context, input);
       if (result == 0 && immediate) {
-        scene_dx11::ObserveUpstream(entry.native, Source::FFX, upstream_output);
         FrameDx11 frame;
         if (section.Ready() && MapFrame(entry, *input, &frame, ReadFrame::ORIGINAL)) {
           frame.reset = input->values.reset != 0;
-          if (section.Observe(frame)) return result;
+          if (section.Observe(frame)) {
+            scene_dx11::ObserveUpstream(entry.native, Source::FFX, frame.output.resource);
+            return result;
+          }
         }
         if (MapFrame(entry, *input, &frame, ReadFrame::OUTPUT)) {
+          scene_dx11::ObserveUpstream(entry.native, Source::FFX, frame.output.resource);
           provider_activity::Observe(frame);
         }
       }
@@ -312,7 +314,6 @@ struct Provider {
       FrameDx11 frame;
       if (MapFrame(entry, *description, &frame)) {
         hooks.Count(&ProviderCounters::attempted);
-        upstream_output = frame.output.resource;
         result = slot.dispatch(frame);
       } else {
         hooks.Count(&ProviderCounters::invalid_input);

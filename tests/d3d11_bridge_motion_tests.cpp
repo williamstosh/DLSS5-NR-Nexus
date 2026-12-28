@@ -3340,7 +3340,8 @@ int main(int argc, char** argv) {
       const auto previous_sr = unified_sr.exchange(true);
       const auto* shared_capture = inline_source(native::kHookUpscaled);
       Check(select_dlaa() == shared_capture
-                && native::ChoosePresentSr(stream, true, true) == native::PresentSrChoice::GAME_SR,
+                && native::ChoosePresentSr(stream, true, true, backbuffer, renodx::utils::directx::NativeIdentity(raw_context))
+                    == native::PresentSrChoice::GAME_SR,
           "the installed FSR writer retains its ordered pair while the game SR blocks a second temporal edit");
       stream.temporal_fg_owner = false;
       Check(!select_dlaa(), "DLAA alone cannot acquire a standalone intermediate");
@@ -3450,9 +3451,10 @@ int main(int argc, char** argv) {
                                    .output = {.resource = intermediate.Get()},
                                    .output_width = adaptive_output_width, .output_height = adaptive_output_height});
       stream.application_time_ns = native::SteadyNowNs();
-      Check(native::ChoosePresentSr(stream, true, true) == native::PresentSrChoice::GAME_SR
+      Check(native::ChoosePresentSr(stream, true, true, backbuffer, renodx::utils::directx::NativeIdentity(raw_context))
+                    == native::PresentSrChoice::DLAA
                 && stream.standalone_sr_activity.size() == fg_activity && !select_dlaa(),
-          "the original FSR pass suppresses an extra edit without creating a guide or an FG observation");
+          "an offscreen FSR pass alone neither suppresses this edit nor creates a guide or FG observation");
       native::present_guides.store(saved_legacy);
       unified_sr.store(previous_sr);
       native::temporal_guide_estimation_enabled.store(false);
@@ -4827,6 +4829,16 @@ int main(int argc, char** argv) {
       } else {
         Check(native::bridge_copy_context.load() == native::bridge.context_native,
             "the real immediate-context copy observer was installed");
+        namespace policy = renodx::addons::dlss5::sr;
+        namespace feed = renodx::addons::dlss5::scene_feed;
+        const bool old_sr = policy::enabled.exchange(true);
+        const bool old_feed = feed::Enabled();
+        feed::SetEnabled(true);
+        policy::scene_dx11::OnPresent(native::bridge.context_native, 1, direct_size.generation, false, true,
+                                      policy::DispatchDx11, policy::RetireDx11, direct_size, rate::NowNs());
+        const auto observed = [&] {
+          return policy::scene_dx11::TemporalActivity(native::bridge.context_native, 2, direct_size.generation, direct_size);
+        };
         const auto intermediate = [&] { return native::bridge_sets.at(handle)[0].present_source; };
         Check(intermediate().resource_generation != 0 && !rate::FindSourceOutput(intermediate()),
             "successful SR identifies its intermediate texture without inventing an output association");
@@ -4843,10 +4855,13 @@ int main(int argc, char** argv) {
             "an actual immediate copy from a different same-size surface earns no SR association");
         const D3D11_BOX clipped{.right = adaptive_output_width - 1, .bottom = adaptive_output_height, .back = 1};
         context->CopySubresourceRegion(application.buffers[0].Get(), 0, 0, 0, 0, output.Get(), 0, &clipped);
-        Check(!rate::FindSourceOutput(intermediate()), "a partial copy earns no whole-output association");
+        Check(!rate::FindSourceOutput(intermediate()) && !observed(), "a partial copy earns no whole-output association");
         context->CopyResource(application.buffers[0].Get(), output.Get());
-        Check(rate::FindSourceOutput(intermediate()) == direct_size,
+        Check(rate::FindSourceOutput(intermediate()) == direct_size && observed(),
             "the actual immediate full copy binds the intermediate SR surface to the registered ordinary output");
+        policy::scene_dx11::Reset();
+        feed::SetEnabled(old_feed);
+        policy::enabled.store(old_sr);
         mature();
         context->CopySubresourceRegion(application.buffers[0].Get(), 0, 0, 0, 0, output.Get(), 0, nullptr);
         Check(native::features.at(handle).adaptive_session->status.display_output_generation == direct_size.generation

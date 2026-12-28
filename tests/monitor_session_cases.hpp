@@ -227,13 +227,19 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
     check(std::string_view(current().path) == "FSR -> DLSS SR" && current().size.render_width == 960,
           "the confirmed replacement retains the actual source and input size");
     stream->present_sr_activity.observation.exact_output = false;
-    check(!current().size.Valid(), "a conservative duplicate veto cannot certify a specific output");
+    check(!current().size.Valid(), "a duplicate veto cannot certify a specific output");
+    stream->present_sr = r::PresentSrChoice::DLAA;
+    stream->dlaa.accepted = true;
+    check(std::string_view(current().path) == "Present DLAA" && current().size.NativeSize(),
+          "a diagnostic-only call must not mask the accepted Present edit");
+    stream->dlaa.accepted = false;
 
     stream->scene_generation = feed::Generation();
     stream->application_sequence = 9;
     stream->present_sr = r::PresentSrChoice::UNSUPPORTED_RATIO;
     auto& activity = stream->present_sr_activity;
     activity.d3d11 = true;
+    activity.output_matched = true;
     activity.observation.original_sdk = true;
     sample.plan.demand.sr_at_present = false;
     sample.plan.demand.nr = true;
@@ -244,7 +250,7 @@ __declspec(noinline) void RunOrdinaryMonitorDeliveryCases(const Check& check,
       return status.path && std::string_view(status.path) == "Game or mod"
           && !status.in_game_write && !status.size.Valid();
     };
-    check(waiting(), "an offscreen SDK supersedes stale SR and an unavailable Present ratio");
+    check(waiting(), "an output-linked SDK supersedes stale SR and an unavailable Present ratio");
     sample.consumers[sr_index] = {};
     sample.consumers[taa_index] = {8, 1};
     check(waiting(), "last frame's game TAA cannot override current upstream activity");

@@ -1082,11 +1082,14 @@ struct PresentStream {
     bool d3d11 = false;
     bool multiple = false;
     uint64_t nr_pair_sequence = 0;  // Display metadata only, never a color or FG lease.
+    bool output_matched = false;   // A public SDK view can identify the output without writing its BB directly.
+
+    bool MatchesOutput() const { return output_matched || observation.exact_output; }
   };
   std::deque<StandaloneSrActivity> standalone_sr_activity;
   StandaloneSrObservation original_sr12;  // warm-up only, no resources
-  // This observation can only veto a second temporal pass. It confers no
-  // guide access and survives an independent FG frontend being retired.
+  // Retain the latest call for diagnostics and later frame matching. Only
+  // a match to this output can veto another temporal pass.
   StandaloneSrActivity present_sr_activity;
   PendingNativeOutput12 pending_native12;
   NativeOutput12 last_native12;
@@ -2943,9 +2946,8 @@ inline std::pair<output_framerate::OutputIdentity, PresentStream*> FindStandalon
   return result;
 }
 
-// An offscreen result may be composed into the application backbuffer without
-// leaving a readable guide. Exclude owners known to be unrelated. This veto
-// never grants access to the application color or any guide.
+// Keep an unbound success available for a later SDK frame or submitted
+// intermediate. A device match alone does not establish an output owner.
 inline void ObservePresentSrActivity(StandaloneSrObservation observation, const void* device,
                                       output_framerate::OutputIdentity source_owner, bool d3d11,
                                       bool direct_output = true) {
@@ -2954,19 +2956,22 @@ inline void ObservePresentSrActivity(StandaloneSrObservation observation, const 
         || observation.returned_ns <= stream.application_time_ns) continue;
     const auto physical = output_framerate::FindPresentColorOwnerForRoute(stream.application_output);
     if (!physical || (source_owner && source_owner != physical)) continue;
+    const auto& previous = stream.present_sr_activity;
+    if (!source_owner && previous.MatchesOutput() && previous.d3d11 == d3d11
+        && previous.observation.owner == physical && previous.observation.configuration == observation.configuration
+        && previous.observation.returned_ns > stream.application_time_ns) continue;
     observation.owner = physical;
     observation.exact_output = direct_output && source_owner;
     if (!observation.exact_output && observation.rr_generation) {
-      // A possible offscreen source can veto a second temporal pass on this
-      // device. It cannot claim attribution or sizes for any of its windows.
+      // A pending offscreen RR evaluation has no attributable dimensions.
       observation.rr_generation = 0;
       observation.rr_request = {};
       observation.size = {};
     }
-    const auto& previous = stream.present_sr_activity;
     const bool multiple = d3d11 && previous.d3d11 && previous.observation.owner == physical
         && previous.observation.returned_ns > stream.application_time_ns;
-    stream.present_sr_activity = {observation, d3d11, multiple};
+    stream.present_sr_activity = {.observation = observation, .d3d11 = d3d11, .multiple = multiple,
+                                  .output_matched = static_cast<bool>(source_owner)};
   }
 }
 
@@ -3039,8 +3044,8 @@ inline void ObserveStandaloneSrActivity(StandaloneSrObservation observation, con
   if (observation.returned_ns > retired_before) stream.standalone_sr_activity.push_back({observation, d3d11});
 }
 
-// A device-only observation vetoes a duplicate edit but never establishes
-// attribution. Queue at most one candidate per stream and application window.
+// Queue at most one candidate per stream and application window. A device
+// match alone does not confirm that this output received the SR result.
 inline void QueueNativeOutput12(const PendingNativeOutput12& ticket) {
   const auto& event = ticket.value.observation;
   if (!event.returned_ns || event.configuration != configuration_generation.load(std::memory_order_relaxed)) return;
@@ -3328,7 +3333,7 @@ inline const NativeOutput12* LastConfirmedNativeOutput12(const PresentStream& st
   return &result;
 }
 
-// Compare the exact completed Evaluate to the latest device veto. A later
+// Compare the exact completed Evaluate to the latest observation. A later
 // Present can run without another evaluation. Never extend its timestamp.
 inline const NativeOutput12* RecentNativeGameCall12(const PresentStream& stream, int64_t now) {
   const auto& call = last_game_call12;
@@ -3359,8 +3364,7 @@ inline void RecordUnlinkedFfxCall12(const NVSDK_NGX_Handle* handle, StandaloneSr
   if (!status.active || status.source != sr::Source::FFX || status.api != sr::Api::DX12
       || status.device != device || status.token != observation.sr_token || status.evaluated_ns != observation.returned_ns) return;
   if (!status.render_confirmed) observation.size = {};
-  // Preserve this translated Evaluate for the last-call display. The
-  // device-wide veto carries no presentation, geometry or control rights.
+  // Preserve this translated Evaluate for the last-call display only.
   last_game_call12 = {.value = {.observation = observation, .status = status, .driver = sr::DriverSnapshot()},
       .source = {.handle = reinterpret_cast<uintptr_t>(handle), .generation = entry->second.source_generation,
                  .device = device, .resource = color}};

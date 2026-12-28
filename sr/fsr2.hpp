@@ -185,7 +185,6 @@ int32_t Dispatch(void* context, const void* description) {
   Context entry;
   provider_activity::OriginalCall12 ticket;
   provider_activity::OriginalCall ticket11;
-  ID3D11Resource* upstream_output = nullptr;
   // Original-only dispatches bypass the translator's layout cache below.
   // An absent guide on a later call cannot identify the wire layout by
   // itself. Retain it only after a successful, observed SDK call, on the
@@ -237,7 +236,7 @@ int32_t Dispatch(void* context, const void* description) {
     if (status != 0 || !entry.device) return status;
     const auto observe = [&](auto frame, auto map) {
       const auto notify = provider_activity::fallback<decltype(frame)>.load();
-      if (!notify || !entry.display.width || !entry.display.height) return;
+      if ((!notify && !entry.dispatch11) || !entry.display.width || !entry.display.height) return;
       const auto stride = entry.stride ? entry.stride : abi::Request::Identify(input);
       if (!stride) return;
       const abi::Request submitted{static_cast<const std::byte*>(input), stride};
@@ -262,12 +261,16 @@ int32_t Dispatch(void* context, const void* description) {
           if (abi::ValidExtent(values, entry.maximum, entry.display)
               && dx11::MapOriginal(submitted, values, entry.device, &original_frame)
               && section.Observe(original_frame)) {
+            scene_dx11::ObserveUpstream(entry.native11, Source::FFX, original_frame.output.resource);
             remember(stride);
             return;
           }
         }
       }
       if (!map(submitted, abi::Parameters{}, entry.device, &frame, true)) return;
+      if constexpr (std::is_same_v<decltype(frame), FrameDx11>) {
+        scene_dx11::ObserveUpstream(entry.native11, Source::FFX, frame.output.resource);
+      }
       const auto render = submitted.Values().render;
       const auto color = submitted.Read(0);
       if (render.width && render.height && render.width <= entry.display.width && render.height <= entry.display.height
@@ -276,13 +279,10 @@ int32_t Dispatch(void* context, const void* description) {
         frame.render_width = render.width;
         frame.render_height = render.height;
       }
-      notify(frame);
+      if (notify) notify(frame);
     };
     if (entry.dispatch11) {
-      if (immediate) {
-        scene_dx11::ObserveUpstream(entry.native11, Source::FFX, upstream_output);
-        observe(Describe<FrameDx11>(entry, {}), dx11::MapFrame);
-      }
+      if (immediate) observe(Describe<FrameDx11>(entry, {}), dx11::MapFrame);
     } else if (entry.vulkan.dispatch) {
       auto frame = Describe<FrameVk>(entry, {});
       frame.physical_device = entry.vulkan.physical;
@@ -338,9 +338,6 @@ int32_t Dispatch(void* context, const void* description) {
         return DispatchResult::BYPASS;
       }
       hooks.Count(&ProviderCounters::attempted);
-      if constexpr (std::is_same_v<decltype(frame), FrameDx11>) {
-        upstream_output = frame.output.resource;
-      }
       return evaluate(frame);
     };
     if (entry.vulkan.dispatch) {

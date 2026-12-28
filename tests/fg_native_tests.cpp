@@ -9004,6 +9004,25 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                       && selected->sr_sequence == sr.sr_sequence && !selected->dx12_guide_read_required
                       && submission::ResourceReleasable(selected->marker),
                 "the direct SR depth remains available to NR after the producer submission");
+            if (!legacy) {
+              // Exercise a late view binding separately from the direct observation above.
+              const auto saved = current.present_sr_activity;
+              current.present_sr_activity = {};
+              auto intermediate = gpu.Texture(8, 8, DXGI_FORMAT_R16G16B16A16_FLOAT);
+              selected->output = {};
+              auto& identity = selected->sr_source;
+              identity.resource = reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(intermediate.Get()));
+              identity.resource_generation = native::AdaptiveResourceGeneration(intermediate.Get());
+              Check(native::ChoosePresentSr(current, false, true) == Choice::DLAA,
+                    "a current SDK source and an unlinked intermediate alone do not identify the output");
+              rate::BindSourceOutput(identity, output);
+              Check(native::ChoosePresentSr(current, false, true) == Choice::GAME_SR,
+                    "a matching source generation bound after capture suppresses a duplicate edit");
+              rate::ForgetSourceOutput(identity.handle, &identity);
+              Check(native::ChoosePresentSr(current, false, true) == Choice::DLAA,
+                    "the revoked source association does not keep suppressing the edit");
+              current.present_sr_activity = saved;
+            }
             native::ReleaseCom(selected->depth);
             *selected = {};
           }
@@ -9018,6 +9037,26 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                     && native::ChoosePresentSr(current, true, true) == Choice::DLAA
                     && current.standalone_sr_activity.empty(),
               "the original XeSS output suppresses only this API's Present edit and supplies no FG evidence");
+          const auto routed_ns = current.present_sr_activity.observation.returned_ns;
+          current.standalone_source_begin_ns = current.application_time_ns;
+          native::ObserveUpstreamDx12({.source = renodx::addons::dlss5::sr::Source::XESS,
+              .context = frontend, .command_list = gpu.list.Get(),
+              .output = {.resource = native_motion.Get()}, .output_width = 8, .output_height = 8});
+          current.application_time_ns = native::SteadyNowNs();
+          Check(native::ChoosePresentSr(current, false, true) == Choice::DLAA,
+                "an offscreen XeSS call on the same device is not a current color write");
+          current.standalone_source_begin_ns = current.application_time_ns;
+          native::ObserveUpstreamDx12({.source = renodx::addons::dlss5::sr::Source::XESS,
+              .context = frontend, .command_list = gpu.list.Get(),
+              .output = {.resource = color.Get()}, .output_width = 8, .output_height = 8});
+          native::ObserveUpstreamDx12({.source = renodx::addons::dlss5::sr::Source::XESS,
+              .context = frontend, .command_list = gpu.list.Get(),
+              .output = {.resource = native_motion.Get()}, .output_width = 8, .output_height = 8});
+          current.application_time_ns = native::SteadyNowNs();
+          Check(native::ChoosePresentSr(current, false, true) == Choice::GAME_SR
+                    && current.present_sr_activity.observation.exact_output
+                    && current.present_sr_activity.observation.returned_ns > routed_ns,
+                "a second offscreen call cannot erase the direct output earlier in the same interval");
           ++current.present_sr_activity.observation.owner.generation;
           Check(native::ChoosePresentSr(current, false, true) == Choice::DLAA,
               "an old swapchain generation cannot veto the current application frame");
@@ -9075,10 +9114,10 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                       && observed.size.output_width == 8 && native::present_capture_serial == serial,
                 "an exact RR observation carries its own request and dimensions without requesting guide copies");
             params.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 0u);
-            Check(observe_rr(native_motion.Get(), NVSDK_NGX_Result_Success) == Choice::GAME_SR
+            Check(observe_rr(native_motion.Get(), NVSDK_NGX_Result_Success) == Choice::DLAA
                       && !observed.exact_output && !observed.rr_generation && !observed.size.Valid()
                       && !native::ReadLastNativeRr().size.Valid() && policy::Snapshot().evaluations == sr_calls,
-                "an unbound intermediate can veto but cannot claim an output, previous size or SR model");
+                "unrelated offscreen RR claims neither an output nor a veto, previous size or SR model");
             Check(current.last_native12.sequence + 1 == current.application_sequence
                       && !native::LastConfirmedNativeOutput12(current, current.application_time_ns + scene::MAX_AGE_NS + 1),
                 "a subsequent callback cannot relabel an earlier RR receipt as current or extend its lifetime");
@@ -9127,7 +9166,8 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                         && history.observation.returned_ns == returned_ns && !history.sequence
                         && !current.present_sr_activity.observation.exact_output
                         && !current.present_sr_activity.observation.size.Valid()
-                        && !native::LastConfirmedNativeOutput12(current, current.application_time_ns),
+                        && !native::LastConfirmedNativeOutput12(current, current.application_time_ns)
+                        && native::ChoosePresentSr(current, false, true) == Choice::DLAA,
                     "FFX exposes its evaluated subrect as diagnostics without claiming output or size control");
               const auto saved_output = current.application_output;
               ++current.application_output.generation;
@@ -9183,8 +9223,8 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
                         && !current.present_sr_activity.observation.size.Valid()
                         && !current.pending_native12.value.observation.returned_ns
                         && !native::LastConfirmedNativeOutput12(current, current.application_time_ns)
-                        && native::ChoosePresentSr(current, false, true) == Choice::GAME_SR,
-                    "direct NGX shares the menu and monitor receipt without output ownership or a second edit");
+                        && native::ChoosePresentSr(current, false, true) == Choice::DLAA,
+                    "unlinked NGX remains visible without vetoing a different application color");
               Check(!native::RecentNativeGameCall12(current, returned_ns + scene::MAX_AGE_NS + 1),
                     "the direct call cannot outlive its observation window");
               direct.Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, 0u);
@@ -9246,7 +9286,8 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
               return fresh;
             };
             const auto unlinked = [&](sl::Feature id, const char* label) {
-              Check(!sample(id, -1), "an untagged game call does not claim a window");
+              Check(!sample(id, -1) && native::ChoosePresentSr(current, false, true) == Choice::DLAA,
+                    "an untagged game call does not claim a window or suppress its edit");
               native::NativeOutput12 evidence;
               const auto status = native::DescribeSrOutput({}, current.application_time_ns, &current, nullptr, &evidence);
               Check(status.path && std::string_view(status.path) == label && status.last_call && !status.sr_token
@@ -9273,6 +9314,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             Check(!sample(sl::kFeatureDLSS_RR, 0), "failed public Evaluate cannot publish an inner success");
             returned = sl::Result::eOk;
             Check(sample(sl::kFeatureDLSS_RR, 0) && current.last_native12.proof == native::NativeOutputProof12::FRAME_TAG
+                      && native::ChoosePresentSr(current, false, true) == Choice::GAME_SR
                       && current.last_native12.observation.rr_generation == last.generation
                       && !current.last_native12.observation.sr_token && current.last_native12.observation.size.Valid(),
                 "the framed RR receipt reaches only the application's rotating BB");
@@ -9284,6 +9326,7 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             }
             unlinked(sl::kFeatureDLSS, "Last DLSS SR call");
             Check(sample(sl::kFeatureDLSS, 0) && current.last_native12.status.token == 0x132
+                      && native::ChoosePresentSr(current, false, true) == Choice::GAME_SR
                       && current.last_native12.status.render_confirmed && current.last_native12.status.requested.preset == 11
                       && current.last_native12.observation.size.Valid() && !current.last_native12.observation.rr_generation,
                 "a native SR observation retains its own successful request and evaluated subrect");

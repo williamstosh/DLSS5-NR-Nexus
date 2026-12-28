@@ -270,8 +270,9 @@ int main() {
   CHECK(destroy(&context) == 0 && retirements == 0 && replacements == 0);
 
   CHECK(create(&context, &info) == 0 && info.shared.device == device.Get());
-  const uintptr_t buffers[]{reinterpret_cast<uintptr_t>(output.Get())};
-  rate::RegisterPresentOutput(1, reinterpret_cast<uintptr_t>(device.Get()), 1, buffers);
+  const uintptr_t buffers[]{reinterpret_cast<uintptr_t>(output.Get()),
+                            reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output.Get()))};
+  rate::RegisterPresentOutput(1, reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(device.Get())), 1, buffers);
   const auto owner = rate::MatchPresentOutput(1, buffers[0]);
   sr::scene_dx11::OnPresent(commands.Get(), 1, owner.generation, false, true, Evaluate, Retire, owner, rate::NowNs());
   const auto observed = [] {

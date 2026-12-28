@@ -508,27 +508,41 @@ inline void RetirePresentSrEdit(PresentStream& stream) {
   stream.dlaa_amd_analysis = {};
 }
 
-inline bool HasPresentSrActivity(const PresentStream& stream, bool d3d11) {
+inline bool HasPresentSrActivity(const PresentStream& stream, bool d3d11,
+                                 IUnknown* color = nullptr, IUnknown* context11 = nullptr) {
+  if (!stream.application_output) return false;
   const auto& activity = stream.present_sr_activity;
   const auto configuration = configuration_generation.load(std::memory_order_relaxed);
-  if (activity.observation.returned_ns > stream.standalone_source_begin_ns
+  if (activity.MatchesOutput()
       && CurrentSrActivity(stream, activity, output_framerate::FindPresentColorOwnerForRoute(stream.application_output),
                            d3d11, configuration)) return true;
-  return std::ranges::any_of(present_guide_sets, [&](const PresentGuideSet& capture) {
-    const auto route = capture.dx11_ordered_sr_output ? capture.dx11_ordered_sr_output
-        : capture.dx12_ordered_sr_output ? capture.dx12_ordered_sr_output : capture.output;
+  if (!d3d11 && stream.last_native12.sequence == stream.application_sequence
+      && stream.last_native12.observation.returned_ns > stream.standalone_source_begin_ns
+      && LastConfirmedNativeOutput12(stream, stream.application_time_ns)) return true;
+
+  // An ordered reader is a candidate until the existing selector confirms
+  // the current source, its queue submission and any SDK frame evidence.
+  bool ordered = false;
+  for (const auto& capture : present_guide_sets) {
     if (!capture.serial || !capture.sr_sequence || capture.d3d11 != d3d11 || capture.sr_configuration != configuration
         || reinterpret_cast<uintptr_t>(capture.device_identity) != stream.application_output.device
-        || (route && route != stream.application_output)
-        || capture.captured_ns <= stream.standalone_source_begin_ns || capture.captured_ns > stream.application_time_ns) return false;
-    return capture.CurrentSrSource();
-  });
+        || capture.captured_ns <= stream.standalone_source_begin_ns || capture.captured_ns > stream.application_time_ns) continue;
+    if (capture.output == stream.application_output && capture.CurrentSrSource()) return true;
+    // A view can be bound between the SDK recording and this Present.
+    if (!d3d11 && !capture.output && capture.sr_source.handle && capture.sr_source.resource_generation
+        && capture.CurrentSrSource() && output_framerate::FindSourceOutput(capture.sr_source) == stream.application_output)
+      return true;
+    ordered |= (d3d11 ? capture.dx11_ordered_sr_output : capture.dx12_ordered_sr_output) == stream.application_output;
+  }
+  return ordered && color && SelectStandaloneNativeGuides(stream, color,
+      d3d11 ? context11 : stream.standalone_dx12_queue.Get(), d3d11);
 }
 
 // Decide before producing shared guides. A retained game pass can require
 // skipping the color edit even when it supplied no readable motion or depth.
-inline PresentSrChoice ChoosePresentSr(const PresentStream& stream, bool d3d11, bool color_access) {
-  if (HasPresentSrActivity(stream, d3d11)) return PresentSrChoice::GAME_SR;
+inline PresentSrChoice ChoosePresentSr(const PresentStream& stream, bool d3d11, bool color_access,
+                                       IUnknown* color = nullptr, IUnknown* context11 = nullptr) {
+  if (HasPresentSrActivity(stream, d3d11, color, context11)) return PresentSrChoice::GAME_SR;
   if (stream.temporal_activity) return PresentSrChoice::GAME_TEMPORAL;
   if (!color_access) return PresentSrChoice::COLOR_UNAVAILABLE;
   return PresentSrChoice::DLAA;
@@ -1104,7 +1118,7 @@ inline ID3D12CommandQueue* BeginOrdinaryDepth12(PresentStream& stream, reshade::
   const auto& owner = entry->second;
   if (!owner.AdmitsNativeDlaa() || owner.effects_may_have_written || owner.output != current.output || !owner.swapchain
       || owner.monitor_configuration != configuration_generation.load(std::memory_order_relaxed)
-      || fg::xefg::InProxyPresent() || HasPresentSrActivity(stream, false)) return nullptr;
+      || fg::xefg::InProxyPresent() || HasPresentSrActivity(stream, false, color)) return nullptr;
 
   auto* direct = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
   renodx::utils::directx::NativeFromReShadeProxy(&direct);
@@ -1702,7 +1716,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           && !fg::xefg::InProxyPresent() && attempt && owner != ordinary_present_attempts.end()
           && owner->second.attempt == attempt && owner->second.output == stream.application_output
           && owner->second.AdmitsNativeDlaa() && (api != reshade::api::device_api::d3d11 || full_dx11_pre_effects_event);
-      stream.present_sr = ChoosePresentSr(stream, api == reshade::api::device_api::d3d11, full);
+      const bool dx11 = api == reshade::api::device_api::d3d11;
+      auto* context = dx11 && stream.temporal_fg_owner
+          ? renodx::utils::directx::NativeIdentity(reinterpret_cast<IUnknown*>(queue->get_native())) : nullptr;
+      stream.present_sr = ChoosePresentSr(stream, dx11, full, reinterpret_cast<IUnknown*>(color.handle), context);
       const bool selected = stream.present_sr == PresentSrChoice::DLAA;
       demand.sr_at_present = selected;
       demand.sr = temporal_pass || selected;
@@ -1769,7 +1786,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                   && PresentAspectMatches(candidate.output_width, candidate.output_height,
                                           application->region.width, application->region.height)
                   && !ConflictingNrCapture11(stream, candidate, context_identity, output, buffer_identity)) {
-                upstream = pair = true;
+                // Copied NR fields are useful even before the SDK color has an owner.
+                pair = true;
+                if (!candidate.output) continue;
+                upstream = true;
                 break;
               }
               const bool ordered = static_cast<bool>(candidate.dx11_ordered_sr_output);
@@ -1788,7 +1808,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                                     }) == 1)
                               : candidate.sr_source.resource == buffer_identity
                                     && candidate.sr_source.resource_generation == output.generation);
-              upstream = true;
+              upstream |= !ordered || exact_view;
               pair = sr::scene_dx11::CompletePair(candidate, application->region.width, application->region.height,
                   exact_view, demand.nr, camera, stream.standalone_source_begin_ns,
                   (candidate.contract.create_flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0);
@@ -1837,7 +1857,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               }
             }
             const bool fields = !pair && (demand.nr || demand.fg || dlaa_consumer);
-            const bool inspect = !competing && !pair && (fields || (temporal_pass && !upstream));
+            const bool inspect = !competing && (fields || (temporal_pass && !upstream));
             const auto engine = inspect
                 ? stream.scene_engine.Get(output.device, static_cast<HWND>(swapchain->get_hwnd()))
                 : scene_feed::engine::Result{};
@@ -1863,7 +1883,6 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           }
         }
       }
-      select_present_sr(eligible);
       if (ordinary && eligible && demand.nr && stream.temporal_source_new && !stream.temporal_source_pending
           && !stream.temporal_media_source.associated && application->output == ordinary->output
           && application->source.kind == present_frame_policy::SourceKind::APPLICATION
@@ -1872,6 +1891,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             .buffer_generation = generation, .application_attempt = ordinary->attempt.serial,
             .source_epoch = stream.temporal_epoch, .source_sequence = stream.application_sequence, .complete_scene = true};
       }
+      select_present_sr(eligible);
       if (!application || !scene_requested) {
         if (std::exchange(stream.scene_active, false)) scene_feed::Forget(output);
         return;
@@ -2019,9 +2039,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.dx11_ordered_provider.reset();
     }
     const auto sequence = stream.temporal_source.pair.current.source.sequence;
-    observe_scene(stream.temporal_source_new ? &stream.temporal_source.pair.current : nullptr);
-    if (((stream.temporal_fg_owner && !vfg_window) || stream.present_sr == PresentSrChoice::DLAA || video_guides)
-        && stream.temporal_source_new && !stream.temporal_media_source.associated) {
+    const auto set_source = [&] {
+      if (!stream.temporal_source_new || stream.temporal_media_source.associated) return;
       const auto owner = ordinary_present_attempts.find(swapchain);
       const bool complete = (api == reshade::api::device_api::d3d11
           ? full_dx11_pre_effects_event
@@ -2033,7 +2052,12 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           .buffer_generation = application_identity.buffer_generation,
           .application_attempt = application_identity.application_attempt,
           .source_epoch = stream.temporal_epoch, .source_sequence = sequence, .complete_scene = complete};
-    }
+    };
+    // A guided FG reader can identify an intermediate before the SR choice.
+    const bool fg_source = stream.temporal_fg_owner && !vfg_window;
+    if (fg_source) set_source();
+    observe_scene(stream.temporal_source_new ? &stream.temporal_source.pair.current : nullptr);
+    if (!fg_source && (stream.present_sr == PresentSrChoice::DLAA || video_guides)) set_source();
     namespace camera_source = temporal_backend::standalone_camera_source;
     const auto camera_queue = camera_source::SourceIdentity(queue);
     ID3D12CommandQueue* ordinary_queue = nullptr;

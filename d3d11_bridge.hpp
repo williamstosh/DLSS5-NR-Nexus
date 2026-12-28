@@ -1199,6 +1199,7 @@ inline void ObserveBridgeOutputCopy(ID3D11DeviceContext* context, ID3D11Resource
     if (source_box != nullptr && (source_box->left != 0 || source_box->top != 0 || source_box->front != 0
         || source_box->right != src.Width || source_box->bottom != src.Height || source_box->back != 1)) return;
     output_framerate::BindSourceOutput(*matched, output);
+    sr::scene_dx11::ObserveUpstream(context, sr::Source::NATIVE, destination);
   });
 }
 

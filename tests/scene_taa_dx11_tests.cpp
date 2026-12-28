@@ -166,7 +166,7 @@ sr::DispatchResult Evaluate(const sr::FrameDx11& frame) noexcept {
     discovery_gate::SetEnabled(false);
     discovery_gate::SetEnabled(true);
   }
-  if (upstream_during_evaluate) scene::ObserveUpstream(frame.immediate, sr::Source::NATIVE, nullptr);
+  if (upstream_during_evaluate) scene::ObserveUpstream(frame.immediate, sr::Source::NATIVE, fixture.resources.inputs[0].Get());
   if (fg_during_evaluate) rate::ObserveNativeOptions(9, 1, 1, 2);
   return next_result;
 }
@@ -759,11 +759,15 @@ void main(uint3 tid : SV_DispatchThreadID) {
   scoped_present();
   observe(false);
   scoped_present();
-  scene::ObserveUpstream(immediate.Get(), sr::Source::TEMPORAL, nullptr);
+  scene::ObserveUpstream(immediate.Get(), sr::Source::TEMPORAL, resources.inputs[0].Get());
+  scene::ObserveUpstream(immediate.Get(), sr::Source::FFX, nullptr);
+  scene::ObserveUpstream(immediate.Get(), sr::Source::NATIVE, resources.inputs[2].Get());
+  Check(!scene::TemporalActivity(immediate.Get(), pass.frame.sequence, pass.frame.epoch, output),
+        "a missing target and an unbound SDK intermediate cannot claim the displayed scene");
   scene::ObserveUpstream(immediate.Get(), sr::Source::NATIVE, resources.inputs[1].Get());
   ComPtr<ID3D11DeviceContext> other;
   Check(SUCCEEDED(device->CreateDeferredContext(0, &other)), "other context");
-  scene::ObserveUpstream(other.Get(), sr::Source::FFX, nullptr);
+  scene::ObserveUpstream(other.Get(), sr::Source::FFX, resources.inputs[0].Get());
   observe(true);
   Check(calls == 27 && reset, "a passive SDK tag, unrelated output, context and own calls cannot block TAA");
   scoped_present();
@@ -780,10 +784,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
   scoped_present();
   observe(true);
   Check(calls == 28 && reset, "stopped upstream expires and resets SR history");
-  scene::ObserveUpstream(immediate.Get(), sr::Source::FFX, nullptr);
+  scene::ObserveUpstream(immediate.Get(), sr::Source::FFX, resources.inputs[0].Get());
   scoped_present(false);
   observe(false);
-  Check(!read() && calls == 28, "late offscreen SDK call blocks takeover without any guide capture");
+  Check(!read() && calls == 28, "late SDK delivery on this output blocks takeover without any guide capture");
   scoped_present();
   observe(false);
   scoped_present();

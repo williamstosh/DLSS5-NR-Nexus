@@ -39557,7 +39557,8 @@ inline SrOutputStatus DescribeSrOutput(const scene_feed::Snapshot& scene, int64_
       && CurrentSrActivity(*stream, stream->present_sr_activity,
                            output_framerate::FindPresentColorOwnerForRoute(stream->application_output),
                            stream->present_sr_activity.d3d11, configuration_generation.load());
-  const bool upstream = observed || (current && stream->present_sr == PresentSrChoice::GAME_SR);
+  const bool upstream = (observed && stream->present_sr_activity.MatchesOutput())
+      || (current && stream->present_sr == PresentSrChoice::GAME_SR);
   const bool same_output = stream && scene_feed::Enabled() && stream->scene_generation == scene_feed::Generation()
       && scene.frame.output == stream->application_output && scene.epoch == stream->application_output.generation;
   if (same_output && !scene.plan.demand.sr_at_present) {

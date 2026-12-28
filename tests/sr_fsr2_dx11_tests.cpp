@@ -170,8 +170,9 @@ int main() {
   CHECK(sr::fsr2::Install(module, Evaluate12, Retire12, Enabled, Evaluate11, Retire11));
   CHECK(sr::fsr2::Install(module, Evaluate12, Retire12, Enabled, Evaluate11, Retire11));
   sr::enabled = true;
-  const uintptr_t buffers[]{reinterpret_cast<uintptr_t>(output.Get())};
-  rate::RegisterPresentOutput(1, reinterpret_cast<uintptr_t>(device.Get()), 1, buffers);
+  const uintptr_t buffers[]{reinterpret_cast<uintptr_t>(output.Get()),
+                            reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(output.Get()))};
+  rate::RegisterPresentOutput(1, reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(device.Get())), 1, buffers);
   const auto owner = rate::MatchPresentOutput(1, buffers[0]);
   const auto arm = [&](uint64_t sequence) {
     sr::scene_dx11::OnPresent(commands.Get(), sequence, owner.generation, false, true,
@@ -226,7 +227,7 @@ int main() {
   invalid = frame;
   invalid.output.descriptor = 1;
   CHECK(dispatch(&context, &invalid) == 0 && originals == 8);
-  CHECK(observed());
+  CHECK(!observed());
   CHECK(observations == 2);  // Same immediate, but the destination is not a texture descriptor.
   CHECK(dispatch(&context, &frame) == 0 && replacements == 1 && originals == 8);
   CHECK(accepted.source == sr::Source::FFX && accepted.context != 0 && accepted.immediate == commands.Get());
