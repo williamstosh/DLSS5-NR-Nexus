@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include "temporal/scene_engine_runtime.hpp"
+#include "third_party/mfg-unlocker/source/native/scene_feed/dunia_policy.h"
 
 namespace {
 
@@ -121,12 +122,56 @@ int main() try {
   frame.independent = true;
   Check(frame.StartSourceScale() && !frame.delivered, "explicit lower request can start before 1:1 delivery");
   frame.automatic = true;
-  Check(!frame.StartSourceScale(), "automatic source preserves the current setting");
+  Check(frame.StartSourceScale(), "an available ratio can start at 1:1 before an SR receipt");
+  frame.width = 1280;
+  frame.height = 720;
+  Check(!frame.StartSourceScale(), "automatic source preserves the game's lower setting");
+  frame.width = 1920;
+  frame.height = 1080;
+  probe::UnityScale urp;
+  Check(urp.Update(frame, .58f, true, 0.f, false, true) == 0.f,
+        "no camera reduction when only final color can be relayed");
+  auto camera = frame;
+  camera.independent = false;
+  camera.scale_draw = true;
+  Check(urp.Update(camera, .58f, true, 0.f, false, true) == .58f && !urp.draw_width,
+        "ask URP before successful SR, do not advertise unverified draw size");
+  camera.scene_width = 1113;
+  camera.scene_height = 626;
+  Check(urp.Update(camera, .58f, true, .58f, true, true) == .58f && urp.draw_width == 1113 && urp.draw_height == 626,
+        "URP uses the real truncated camera extent");
+  for (uint32_t i = 0; i < urp.recovery.kMissingFrames; ++i) urp.Update(camera, .58f, true, .58f, true, true);
+  Check(urp.recovery.blocked && !urp.draw_width && urp.Update(camera, .58f, true, 0.f, false, true) == 0.f,
+        "URP restores and does not reapply an unsupported extent");
+  Check(urp.Update(camera, .5f, true, 0.f, false, true) == .5f, "another ratio can recover");
+  auto existing = probe::UnityScale{};
+  for (uint32_t n = 0; n <= existing.own.kSteady; ++n) {
+    Check(existing.Update(camera, .5f, true, 0.f, false, true) == 0.f, "respect the existing lower camera");
+  }
+  Check(existing.draw_width == 1113 && existing.draw_height == 626, "use the game's real smaller extent");
   frame.automatic = false;
   frame.ratio = 10000;
   Check(!frame.StartSourceScale(), "DLAA does not ask to shrink");
   frame.ratio = 6667;
   frame.independent = false;
+  const auto check_preparation = [&](auto latch) {
+    auto stage = frame;
+    bool preparing = false;
+    Check(!probe::UpdateScale(latch, stage, false, true, preparing) && !preparing, "no available scale controller");
+    Check(!probe::UpdateScale(latch, stage, true, true, preparing) && preparing, "start at the game's size");
+    stage.delivered = true;
+    for (uint32_t i = 1; i < latch.kTaken; ++i) {
+      Check(!probe::UpdateScale(latch, stage, true, true, preparing) && preparing, "wait for actual TAA replacements");
+    }
+    Check(probe::UpdateScale(latch, stage, true, true, preparing) && !preparing, "switch to the requested size");
+    stage.delivered = false;
+    for (uint32_t i = 0; i <= latch.kIdle; ++i) probe::UpdateScale(latch, stage, true, true, preparing);
+    Check(!latch.on, "unavailable upscaling gives the game its size back");
+    stage.automatic = true;
+    Check(!probe::UpdateScale(latch, stage, true, true, preparing) && !preparing, "auto uses normal input policy");
+  };
+  check_preparation(::scene_feed::live_policy::ScaleWhileTaken{});
+  check_preparation(::scene_feed::dunia_policy::ScaleLatch{});
   probe::UnrealOutput output;
   auto reduced = frame;
   reduced.width = 1480;
@@ -170,7 +215,10 @@ int main() try {
   frame.height = 720;
   Check(frame.GameScale(), "existing game scale survives automatic mode");
   frame.delivered = false;
-  Check(!frame.NeedsUnityVectors() && !lease.Update(frame, true, true), "automatic size waits for an actual pass");
+  Check(!frame.NeedsUnityVectors() && !lease.Update(frame, !frame.GameScale(), true), "keep the game's automatic size");
+  frame.width = frame.output_width;
+  frame.height = frame.output_height;
+  Check(lease.Update(frame, true, true), "an eligible UE4 pass can request the preset before an SR receipt");
   for (const auto& entry : engine::fingerprint::kEngineNames) {
     const auto id = probe::Token(entry.key);
     Check(id != Id::UNKNOWN && std::string_view(engine::Name(id)) == entry.key, "stable engine token");

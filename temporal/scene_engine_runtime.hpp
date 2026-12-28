@@ -22,6 +22,8 @@ struct ScreenFrame {
   bool automatic = false, vectors = false, sr = false, delivered = false;
   bool d3d12 = false, independent = false;
   bool taa_at_scene_size = false, scene_depth = false;
+  bool scale_draw = false, draw_delivered = false;
+  uint32_t scene_width = 0, scene_height = 0;  // Measured before the game's own stretch.
   // The Unity render callback has no arguments. Identify the application
   // interval which armed it, even when several outputs share one device.
   void (*scene)(uintptr_t owner, uint64_t sequence) noexcept = nullptr;
@@ -30,11 +32,11 @@ struct ScreenFrame {
   // that request. In particular a successful temporal pass is not a release.
   bool NeedsUnityVectors() const noexcept { return vectors || (sr && delivered); }
 
-  // An explicit lower ratio cannot produce a 1:1 SR receipt. Only the
-  // independent game-size request may precede the first successful SR.
+  // Select a real source extent before asking the SR consumer to run.
+  // A lower game size is already a choice in automatic mode.
   bool StartSourceScale() const noexcept {
-    return independent && sr && !automatic && ratio && ratio < 10000
-        && width && height && width == output_width && height == output_height;
+    return independent && sr && ratio && ratio < 10000 && width && height && output_width && output_height
+        && (!automatic || (width == output_width && height == output_height));
   }
 
   bool GameScale() const noexcept {
@@ -43,6 +45,53 @@ struct ScreenFrame {
 };
 
 namespace internal {
+
+// MFG Unlocker live.cpp, ResolutionLocked and PlanUrp. The carrier can
+// only change a camera's scale when the unscaled game picture reaches an
+// actual upscaler. A relay of the final color alone can change Screen size.
+struct UnityScale {
+  ::scene_feed::live_policy::ScaleRecovery recovery;
+  ::scene_feed::live_policy::OwnScene own;
+  uint32_t draw_width = 0, draw_height = 0;
+
+  float Update(const ScreenFrame& frame, float scale, bool urp, float applied, bool verified, bool stretch) noexcept {
+    namespace policy = ::scene_feed::live_policy;
+    const auto game_width = frame.scene_width ? frame.scene_width : frame.independent ? 0u : frame.width;
+    const auto game_height = frame.scene_height ? frame.scene_height : frame.independent ? 0u : frame.height;
+    const bool local = !frame.independent && ((frame.width && frame.height) || recovery.owned || own.on);
+    policy::ResolutionInputs in{
+        .mode = scale > 0.f ? policy::DlssModeForScale(scale) : policy::DlssMode::eGame,
+        .scale = scale, .bridged = true, .atWindow = true, .dlss = frame.sr,
+        .engine = local || frame.scale_draw, .urp = urp, .gameWidth = game_width, .gameHeight = game_height,
+        .windowWidth = frame.output_width, .windowHeight = frame.output_height};
+    uint32_t expected_width = 0, expected_height = 0;
+    const bool measured = verified && applied > 0.f && policy::SceneSize(in, applied, expected_width, expected_height);
+    own.Update(urp && in.engine && in.dlss, measured, expected_width, expected_height,
+               game_width, game_height, in.windowWidth, in.windowHeight);
+    // Use an existing lower camera scale in automatic mode. The same
+    // OwnScene logic follows it back to a native-sized window.
+    if (urp && frame.automatic && in.engine && in.dlss && !recovery.owned && !recovery.blocked && !measured
+        && game_width && game_height && game_width < in.windowWidth && game_height < in.windowHeight) own.on = true;
+    if (own.on) {
+      in.mode = policy::DlssMode::eGame;
+      in.scale = 0.;
+    }
+    const bool missing = !frame.draw_delivered && !(frame.delivered && !frame.independent
+        && frame.width == game_width && frame.height == game_height);
+    recovery.Observe(in, urp || frame.scale_draw, missing);
+    if (recovery.blocked) {
+      in.mode = policy::DlssMode::eGame;
+      in.scale = 0.;
+    }
+    const auto plan = policy::PlanUrp(in, policy::PlanResolution(in));
+    recovery.owned = measured && applied < 1.f && applied == static_cast<float>(plan.scale);
+    const bool own_draw = frame.scale_draw && stretch && own.Ready();
+    const bool draw = frame.scale_draw && stretch && !recovery.blocked && (!urp || recovery.owned);
+    draw_width = own_draw ? own.width : draw ? recovery.width : 0;
+    draw_height = own_draw ? own.height : draw ? recovery.height : 0;
+    return urp && plan.ask ? static_cast<float>(plan.scale) : 0.f;
+  }
+};
 
 // MFG Unlocker live.cpp, unrealup.1. A small TAA followed by a stretch
 // has no window-sized target for DLSS. First request just the game's
@@ -59,6 +108,16 @@ struct UnrealOutput {
     return activation.Update(frame.d3d12 && frame.sr, fits);
   }
 };
+
+// MFG Unlocker live.cpp. Creation, Dunia and Respawn first run the
+// replacement at the game's own size before requesting a smaller one.
+// Only the regular in-engine pass can supply these successful frames.
+template <typename Latch>
+inline bool UpdateScale(Latch& latch, const ScreenFrame& frame, bool active, bool scene, bool& preparing) noexcept {
+  const bool on = latch.Update(active, scene, frame.delivered);
+  preparing = active && !frame.automatic && !on && !latch.rest;
+  return on;
+}
 
 // UE4's DX11 pass can be waiting specifically for the selected render
 // extent. Give that first setting the same bounded recovery as DX12, then
@@ -77,8 +136,7 @@ struct UnrealRatio {
       run = last_taken + 1 == frame.sequence ? run + 1 : 1;
       last_taken = frame.sequence;
     }
-    if (!frame.d3d12 && !hold.attempts && frame.width && frame.height
-        && (frame.delivered || !frame.automatic)) {
+    if (!frame.d3d12 && !hold.attempts && frame.width && frame.height) {
       hold.on = true;
       hold.since = frame.sequence;
       ++hold.attempts;
@@ -120,7 +178,8 @@ struct SceneEvent {
 struct ScreenState {
   Family family = Family::eNone;
   bool scaled = false, jitter = false, bias = false;
-  bool scene = false;
+  bool scene = false, urp = false, preparing = false;
+  uint32_t draw_width = 0, draw_height = 0;
   float vertical_focal = 0.f;  // A perspective lens, not a frame transform.
   bool orthographic = false;
 };

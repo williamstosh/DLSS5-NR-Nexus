@@ -1025,6 +1025,126 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   draw_view(Mode::REVERSED);
   Check(!present(false, false) && !graph::window.tracker && scene::Snapshot().attempts == after.attempts,
         "closing Bridge discovery drops its interval without an SR evaluation");
+
+  // Scriptable Unity stretches a low-resolution camera into the game
+  // window. Its own pixel shader swaps the channels and writes alpha.
+  {
+    constexpr UINT W = WIDTH * 2, H = HEIGHT * 2;
+    constexpr uint64_t SCALE = EPOCH + 3;
+    context->ClearState();
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->VSSetShader(vertex.Get(), nullptr, 0);
+    constexpr float FX = float(HEIGHT) / WIDTH;
+    constexpr char BLIT[] = R"(
+      Texture2D<float4> image : register(t3);
+      float4 main(float4 p : SV_Position) : SV_Target {
+        float4 c = image.Load(int3(int2(p.xy) / 2, 0));
+        return float4(c.g, c.r, 1, 1);
+      }
+    )";
+    ComPtr<ID3DBlob> code;
+    ComPtr<ID3D11PixelShader> stretch;
+    Check(SUCCEEDED(D3DCompile(BLIT, sizeof(BLIT) - 1, nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &code, nullptr))
+        && SUCCEEDED(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &stretch)), "Unity stretch");
+    feed::internal::TagShader(stretch.Get(), code->GetBufferPointer(), code->GetBufferSize(), false);
+    ComPtr<ID3D11Texture2D> low, screen, larger, readback;
+    ComPtr<ID3D11ShaderResourceView> input;
+    ComPtr<ID3D11RenderTargetView> camera_target, destination, temporary;
+    D3D11_TEXTURE2D_DESC shape{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+        .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0},
+        .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET};
+    Check(SUCCEEDED(device->CreateTexture2D(&shape, nullptr, &low))
+          && SUCCEEDED(device->CreateRenderTargetView(low.Get(), nullptr, &camera_target))
+          && SUCCEEDED(device->CreateShaderResourceView(low.Get(), nullptr, &input)), "scaled camera");
+    shape.Width = W;
+    shape.Height = H;
+    Check(SUCCEEDED(device->CreateTexture2D(&shape, nullptr, &screen))
+          && SUCCEEDED(device->CreateTexture2D(&shape, nullptr, &larger))
+          && SUCCEEDED(device->CreateRenderTargetView(screen.Get(), nullptr, &destination))
+          && SUCCEEDED(device->CreateRenderTargetView(larger.Get(), nullptr, &temporary)), "native targets");
+    shape.BindFlags = 0;
+    shape.Usage = D3D11_USAGE_STAGING;
+    shape.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    Check(SUCCEEDED(device->CreateTexture2D(&shape, nullptr, &readback)), "stretch readback");
+    ComPtr<ID3D11Buffer> camera_buffer;
+    const D3D11_BUFFER_DESC cb_desc{.ByteWidth = 128, .BindFlags = D3D11_BIND_CONSTANT_BUFFER};
+    Check(SUCCEEDED(device->CreateBuffer(&cb_desc, nullptr, &camera_buffer)), "scale camera CB");
+    const auto dispatch = [](const sr::FrameDx11& frame) noexcept {
+      Check(frame.color.resource && frame.depth.resource && frame.motion.resource
+            && frame.render_width == WIDTH && frame.render_height == HEIGHT
+            && frame.output_width == W && frame.output_height == H && !frame.discovered_motion
+            && frame.depth_inverted && frame.jitter_x == 0.f && frame.jitter_y == 0.f, "scale uses scene guides");
+      ComPtr<ID3D11UnorderedAccessView> view;
+      Check(SUCCEEDED(device->CreateUnorderedAccessView(frame.output.resource, nullptr, &view)), "private upscale result");
+      const float red[]{1.f, 0.f, 0.f, 1.f};
+      frame.immediate->ClearUnorderedAccessViewFloat(view.Get(), red);
+      return next_result;
+    };
+    const auto restore = target;
+    target = camera_target;
+    uint64_t number = 0;
+    for (unsigned step = 0; step < 9; ++step) {
+      const bool indirect = step >= 4;
+      const bool lost = step == 7;
+      const bool blocked = step == 3;
+      const bool written = step == 1 || step == 6 || lost;
+      scene::OnPresent(context, number, SCALE, true, true, dispatch, Retire, {}, 0, blocked);
+      feed::OnPresent(context, number, W, H, true, SCALE, screen.Get(), true, feed::MotionFamily::eNone,
+                      true, 1, nullptr, {773, true, false, WIDTH, HEIGHT, true});
+      ++number;
+      namespace api = reshade::api;
+      auto& buffers = graph::window.tracker->depth_source.vertex->buffers;
+      std::array<float, 32> pose{1, 0, 0, float(number), 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+                                  FX, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1.1f, -.9f, 0, 0, 1, 0};
+      const api::resource cb{reinterpret_cast<uintptr_t>(camera_buffer.Get())};
+      if (!buffers.Known(cb)) buffers.Init(cb, {128, api::memory_heap::gpu_only, api::resource_usage::constant_buffer}, nullptr);
+      context->UpdateSubresource(camera_buffer.Get(), 0, nullptr, pose.data(), 0, 0);
+      buffers.Update(cb, 0, sizeof(pose), pose.data());
+      context->VSSetConstantBuffers(1, 1, camera_buffer.GetAddressOf());
+      context->PSSetShader(pixel.Get(), nullptr, 0);
+      draw_view(Mode::NORMAL);
+      context->PSSetShader(stretch.Get(), nullptr, 0);
+      context->PSSetShaderResources(3, 1, input.GetAddressOf());
+      const D3D11_VIEWPORT area{.Width = float(W), .Height = float(H), .MaxDepth = 1};
+      context->RSSetViewports(1, &area);
+      context->OMSetRenderTargets(1, indirect ? temporary.GetAddressOf() : destination.GetAddressOf(), nullptr);
+      graph::window.dirty.store(graph::Window::ALL);
+      next_result = step == 2 ? sr::DispatchResult::FAILED : sr::DispatchResult::SUCCESS;
+      const auto took = feed::internal::Observe(context, false, {}, {.count = 3});
+      Check(took == written, "only an evaluated, routed camera replaces the stretch input");
+      if (!took) context->Draw(3, 0);
+      ComPtr<ID3D11ShaderResourceView> restored;
+      context->PSGetShaderResources(3, 1, &restored);
+      Check(restored == input, "the game sees its original SRV after the scale draw");
+      context->OMSetRenderTargets(0, nullptr, nullptr);
+      ID3D11ShaderResourceView* empty = nullptr;
+      context->PSSetShaderResources(3, 1, &empty);
+      if (indirect && !lost) {
+        graph::Transfer(context, screen.Get(), larger.Get(), graph::graph::Kind::Copy);
+        context->CopyResource(screen.Get(), larger.Get());
+      }
+      const auto proof = feed::FinishGraph(context, number, SCALE, W, H, screen.Get());
+      bool committed = false;
+      const auto state = scene::QualifyDisplay(context, number, SCALE, {}, proof);
+      auto recovered = state == scene::DisplayStatus::READY ? scene::Read(context, number, SCALE, &committed) : std::nullopt;
+      bool reconstructed = false;
+      scene::CompleteDepth(context, proof, recovered, nullptr, false, false, &reconstructed);
+      Check(committed == (written && !lost) && !proof.confirmed, "a missing final blit cannot claim SR or TAA");
+      context->CopyResource(readback.Get(), indirect ? larger.Get() : screen.Get());
+      D3D11_MAPPED_SUBRESOURCE result{};
+      Check(SUCCEEDED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &result)), "read processed stretch");
+      const auto rgba = *static_cast<const uint32_t*>(result.pData);
+      context->Unmap(readback.Get(), 0);
+      Check(rgba == (written ? 0xffffff00u : 0xffff8040u), "the original game shader keeps its color transform");
+    }
+    scene::Reset();
+    feed::Reset(context);
+    ID3D11Buffer* unbound = nullptr;
+    context->VSSetConstantBuffers(1, 1, &unbound);
+    context->PSSetShader(pixel.Get(), nullptr, 0);
+    target = restore;
+  }
+
   feed::SetObserver(nullptr);
   feed::Reset();
   scene::Reset();

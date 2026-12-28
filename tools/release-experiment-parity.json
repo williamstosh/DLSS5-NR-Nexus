@@ -19,7 +19,7 @@
         ["temporal/scene_engine.hpp", "pending_->ready.load(std::memory_order_acquire)"],
         ["temporal_window.hpp", "stream.scene_engine.Get(output.device, static_cast<HWND>(swapchain->get_hwnd()))"],
         ["temporal_window.hpp", "sr::scene_dx11::OnPresent(context, stream.application_sequence, output.generation, inspect, takeover,"],
-        ["temporal_window.hpp", "OtherFgOwnsTemporalOutput, engine, need_motion);"],
+        ["temporal_window.hpp", "OtherFgOwnsTemporalOutput, engine, need_motion, applied.preparing);"],
         ["sr/scene_dx11.hpp", "engine_layout = pass.compute && !engine.ContradictsUe4() && ue4::Matches(pass);"]
       ],
       "cases": [
@@ -136,7 +136,7 @@
       "sources": [
         ["temporal/scene_feed_dx11.hpp", "NR_NEXUS_GRAPH_EVENTS(NR_NEXUS_GRAPH_REGISTER)"],
         ["temporal/scene_feed_dx11.hpp", "NR_NEXUS_GRAPH_EVENTS(NR_NEXUS_GRAPH_UNREGISTER)"],
-        ["temporal/scene_feed_dx11.hpp", "discovery::Record(context, &pass, reader);"],
+        ["temporal/scene_feed_dx11.hpp", "discovery::Record(context, &pass, reader, window.unity.Scale() ? &resources : nullptr);"],
         ["temporal/scene_feed_dx11.hpp", "Event(bind_pipeline, discovery::OnDepthState)"],
         ["temporal/scene_depth_dx11.hpp", "picker_.Update(uses, count, displayed_depth)"],
         ["temporal/scene_depth_dx11.hpp", "if (segments_.EndSegment()) copied_ = current_copy_ || (context && CopyDepth(context, true, shared));"],

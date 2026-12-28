@@ -1959,7 +1959,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         stream.screen_unity12 = false;
         stream.scene_vertical_focal = 0.f;
         stream.scene_orthographic = false;
-        return;
+        return scene_feed::engine::ScreenState{};
       }
       screen.sequence = stream.application_sequence;
       screen.window = static_cast<HWND>(swapchain->get_hwnd());
@@ -1975,6 +1975,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       stream.screen_unity12 = stream.screen_owned && screen.d3d12 && screen.engine == scene_feed::engine::Id::UNITY;
       stream.scene_vertical_focal = lens.vertical_focal;
       stream.scene_orthographic = lens.orthographic;
+      return lens;
     };
     if (stream.screen_owned && (!discovery_enabled || (!scene_requested && !ordinary_sr) || discovery_changed)) update_engine({}, {});
     const PresentGuideSet* selected_sr = nullptr;
@@ -2048,6 +2049,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             const bool takeover = temporal_pass && !upstream;
             // NR reads the latest private copies on this immediate context.
             // A standalone reader can use a different, ordered SDK view.
+            bool draw_delivered = false;
+            uint32_t scene_width = 0, scene_height = 0;
             bool need_motion = takeover;
             bool need_depth = takeover;
             const auto complete = [&](PresentGuideSet::NrFields supplied) {
@@ -2079,6 +2082,8 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               const auto proof = scene_feed::dx11::FinishGraph(context, stream.application_sequence, output.generation,
                   application->region.width, application->region.height, reinterpret_cast<ID3D11Texture2D*>(color.handle));
               if (!before_ui && stream.discovered_layers) before_ui = proof.before_ui;
+              scene_width = proof.scene_width;
+              scene_height = proof.scene_height;
               stream.scene_render.game_taa = proof.confirmed;
               const auto display = sr::scene_dx11::QualifyDisplay(
                   context, stream.application_sequence, output.generation, output, proof);
@@ -2114,6 +2119,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
                                      scene_feed::Source::NONE, scene_feed::Source::NONE);
                 }
               }
+              draw_delivered = proof.scale_pass && committed;
               stream.dx11_sr_delivered |= committed;
               if (fields && scene_feed::Enabled() && discovery_generation == scene_feed::Generation()
                   && SceneFieldsMatchDx11(*fields, output.generation, stream.application_sequence,
@@ -2132,18 +2138,29 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
             const auto engine = inspect
                 ? stream.scene_engine.Get(output.device, static_cast<HWND>(swapchain->get_hwnd()))
                 : scene_feed::engine::Result{};
-            sr::scene_dx11::OnPresent(context, stream.application_sequence, output.generation, inspect, takeover,
-                                      sr::DispatchDx11, sr::RetireDx11, output, now, upstream,
-                                      OtherFgOwnsTemporalOutput, engine, need_motion);
             const auto& fields = stream.scene_fields;
             const bool pass_size = fields && fields->shader_generation;
-            update_engine({.width = pass_size ? fields->width : 0, .height = pass_size ? fields->height : 0,
-                           .output_width = application->region.width, .output_height = application->region.height,
-                           .vectors = inspect && need_motion, .sr = takeover, .delivered = stream.dx11_sr_delivered,
-                           .scene = inspect ? &scene_feed::dx11::UnityScene : nullptr}, engine);
-            if (inspect && stream.screen_owned && engine.id == scene_feed::engine::Id::UNITY
-                && scene_feed::engine::Applied(static_cast<HWND>(swapchain->get_hwnd())).scene) {
-              unity = {reinterpret_cast<uintptr_t>(swapchain), need_motion, !!stream.discovered_layers};
+            const auto applied = update_engine({
+                .width = pass_size ? fields->width : 0, .height = pass_size ? fields->height : 0,
+                .output_width = application->region.width, .output_height = application->region.height,
+                .vectors = inspect && need_motion, .sr = takeover && (!stream.dx11_sr_delivered || committed),
+                .delivered = committed,
+                .scale_draw = takeover, .draw_delivered = draw_delivered,
+                .scene_width = fields && fields->depth ? fields->width : scene_width,
+                .scene_height = fields && fields->depth ? fields->height : scene_height,
+                .scene = inspect ? &scene_feed::dx11::UnityScene : nullptr
+            }, engine);
+            sr::scene_dx11::OnPresent(context, stream.application_sequence, output.generation, inspect, takeover,
+                                      sr::DispatchDx11, sr::RetireDx11, output, now, upstream,
+                                      OtherFgOwnsTemporalOutput, engine, need_motion, applied.preparing);
+            if (inspect && stream.screen_owned && engine.id == scene_feed::engine::Id::UNITY) {
+              if (takeover && applied.draw_width && applied.draw_height) {
+                unity = {reinterpret_cast<uintptr_t>(swapchain), need_motion, false,
+                         applied.draw_width, applied.draw_height, applied.urp};
+                discover_camera = discover_depth;
+              } else if (applied.scene) {
+                unity = {reinterpret_cast<uintptr_t>(swapchain), need_motion, !!stream.discovered_layers};
+              }
             }
             stream.scene_observing = inspect;
             // A standalone depth winner has no verified temporal permutation.

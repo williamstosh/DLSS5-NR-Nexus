@@ -265,6 +265,14 @@ class DepthSource {
     segments_.Draw(draws);
   }
 
+  // ScaleBinding compares the scaled camera viewport to the selected
+  // depth segment before it incurs a copy, including a pre-clear sample.
+  depth_policy::SceneRegion ScaleRegion() const noexcept {
+    if (!enabled || !source_) return {};
+    if (!invalid_ && segments_.Pending() > segments_.CapturedDraws()) return region_;
+    return copied_ ? image.active : depth_policy::SceneRegion{};
+  }
+
   // The temporal pass is an earlier reader of this same selected depth.
   // Leave the segment open for further draws or the game's next clear.
   uint64_t AtTemporalPass(ID3D11DeviceContext* context, uint64_t sampled) noexcept {

@@ -197,7 +197,7 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
     if (surface.kind == Kind::MOTION) ++pass.motions;
   }
   if (window.tracing) {
-    discovery::Record(context, &pass, reader);
+    discovery::Record(context, &pass, reader, window.unity.Scale() ? &resources : nullptr);
     if (indirect) return false;
     if ((pass.graph.accepted || pass.graph.stretch_input < pass.input_count) && window.observer) match = true;
   }

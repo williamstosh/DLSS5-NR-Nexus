@@ -48,7 +48,7 @@ struct Control {
   uint64_t camera_ms = 0;
   policy::PresentPace pace;
   internal::SceneEvent event;
-  policy::ScaleRecovery recovery;
+  internal::UnityScale camera_scale;
   bool unity_size = false, undo_unity = false;
   uint32_t missed_size = 0;
   uint32_t original_width = 0, original_height = 0;
@@ -84,7 +84,9 @@ struct Control {
     return step;
   }
 
-  void SourceAsked(uint32_t width, uint32_t height, policy::DlssMode mode) noexcept {
+  // As in ResolutionLocked, a refused ask also counts. Do not send a
+  // failing window-thread request every Present.
+  void SourceAttempt(uint32_t width, uint32_t height, policy::DlssMode mode) noexcept {
     auto& in = resolution;
     if (!in.asks) {
       original_width = frame.width;
@@ -115,6 +117,7 @@ struct Control {
     if (!frame.delivered && !frame.StartSourceScale()) return false;
     const auto step = SourceStep(scale);
     if (!step.ask) return false;
+    SourceAttempt(step.width, step.height, step.mode);
     width = step.width;
     height = step.height;
     return true;
@@ -127,8 +130,7 @@ struct Control {
       unity_size = state.scaled = false;
       return;
     }
-    SourceAsked(width, height, resolution.mode);
-    unity_size = true;
+    unity_size = width == resolution.askedWidth && height == resolution.askedHeight;
   }
 
   bool UnityRestore(uint32_t& width, uint32_t& height) const noexcept {
@@ -182,18 +184,17 @@ struct Control {
     state.orthographic = last.lensKnown && last.orthographic;
     state.vertical_focal = last.lensKnown && !last.orthographic && last.fovDegrees >= 5.f && last.fovDegrees <= 170.f
         ? 1.f / std::tan(last.fovDegrees * std::numbers::pi_v<float> / 360.f) : 0.f;
-    // Only ask for a smaller camera on a route which processes that
-    // camera. A final-image relay cannot undo Unity's built-in stretch.
-    const policy::ResolutionInputs in{.scale = scale, .atWindow = true, .dlss = frame.sr,
-        .engine = !frame.independent, .urp = last.urp.identified, .gameWidth = frame.width, .gameHeight = frame.height,
-        .windowWidth = frame.output_width, .windowHeight = frame.output_height};
-    recovery.Observe(in, last.urp.identified, !frame.delivered);
-    recovery.owned = last.urp.owned;
-    const bool render = in.urp && in.dlss && in.engine && !recovery.blocked && (frame.delivered || recovery.owned);
+    const auto& checked = last.urp.checked;
+    const bool verified = last.urp.ready && checked.width == frame.output_width && checked.height == frame.output_height;
+    const float camera = camera_scale.Update(frame, scale, last.urp.identified, checked.scale, verified,
+                                              last.scriptable || !last.event);
     const unity::UrpTarget target{.width = frame.output_width, .height = frame.output_height,
-        .scale = render ? scale : 0.f, .nativeCanvas = render && scale > 0.f, .urpOnly = true};
+        .scale = camera, .nativeCanvas = camera > 0.f, .urpOnly = true};
     const bool reconcile = unity::WantUrp(target);
-    state.scaled = last.urp.owned && last.urp.ready;
+    state.scaled = last.urp.owned && verified;
+    state.urp = last.urp.identified;
+    state.draw_width = camera_scale.draw_width;
+    state.draw_height = camera_scale.draw_height;
     const bool changed = frame.NeedsUnityVectors() != camera_asked;
     const bool want_scene = frame.scene && !frame.d3d12 && !last.scriptable;
     state.scene = want_scene && last.event;
@@ -219,7 +220,9 @@ struct Control {
   void ResizeSource(float scale) noexcept {
     const char* why = "";
     const bool cs = frame.engine == Id::FROM_SOFTWARE;
-    if (!frame.delivered && !frame.StartSourceScale()) {
+    const bool same = resolution.scale == scale && frame.output_width == resolution.windowWidth
+        && frame.output_height == resolution.windowHeight;
+    if (!frame.delivered && ((same && AtAskedSize()) || !frame.StartSourceScale())) {
       if (!AtAskedSize() || ++missed_size < policy::kRelearnHoldFrames) return;
       // No upscale on the requested size. Keep PlanResolution's "asked"
       // state across the return, so the same setting does not loop.
@@ -246,16 +249,17 @@ struct Control {
     }
     const auto step = SourceStep(scale);
     if (!step.ask) return;
+    SourceAttempt(step.width, step.height, step.mode);
     if (cs) {
       if (!fromsoft::Ask(frame.width, frame.height, step.width, step.height, why)) return;
     } else {
       if (!ue3::Ask(frame.window, step.width, step.height)) return;
       ue3_size = true;
     }
-    SourceAsked(step.width, step.height, step.mode);
   }
 
   void Internal(float scale) noexcept {
+    state.preparing = false;
     const bool scene = frame.width && frame.height;
     const bool asked = frame.sr && scale > 0.f && scale < 1.f;
     if (frame.engine == Id::UNREAL) {
@@ -277,19 +281,20 @@ struct Control {
       if (!creation::Found()) return;
       const auto part = asked ? ::scene_feed::creation_policy::PartScale(scale, frame.output_width, frame.output_height) : 0.;
       const bool active = asked && part > 0.;
-      const bool on = creation::FillsScreen() ? stretch.Update(active, scene, frame.delivered)
-                                             : direct.Update(active, frame.delivered, frame.delivered);
+      const bool on = creation::FillsScreen()
+          ? internal::UpdateScale(stretch, frame, active, scene, state.preparing)
+          : internal::UpdateScale(direct, frame, active, frame.delivered, state.preparing);
       creation::BlurFirst(frame.sr && frame.delivered);
       creation::Want(on ? static_cast<float>(part) : 0.f);
       state.scaled = on;
     } else if (frame.family == Family::eDunia) {
       if (asked) dunia::Start();
-      const bool on = stretch.Update(asked && dunia::Found(), scene, frame.delivered);
+      const bool on = internal::UpdateScale(stretch, frame, asked && dunia::Found(), scene, state.preparing);
       dunia::Want(on ? scale : 0.f, frame.window);
       state.scaled = dunia::Applied() > 0.f;
     } else if (frame.family == Family::eRespawn) {
       if (asked) respawn::Start();
-      const bool on = stretch.Update(asked && respawn::Found(), scene, frame.delivered);
+      const bool on = internal::UpdateScale(stretch, frame, asked && respawn::Found(), scene, state.preparing);
       respawn::Want(on ? scale : 0.f);
       state.scaled = respawn::Applied() > 0.f;
     }
@@ -346,7 +351,7 @@ bool Update(const ScreenFrame& input, ScreenState* applied) noexcept {
 #if defined(_WIN64)
   if (frame.independent) {
     wanted |= frame.sr && frame.ratio && (frame.engine == Id::FROM_SOFTWARE
-        || (frame.engine == Id::UNREAL && frame.family == Family::eUnreal));
+        || (frame.engine == Id::UNREAL && (frame.family == Family::eUnreal || frame.family == Family::eNone)));
   } else {
     wanted |= (frame.family == Family::eCreation && frame.vectors)
         || (frame.sr && (frame.engine == Id::UNREAL || frame.family == Family::eDunia
@@ -373,7 +378,11 @@ bool Update(const ScreenFrame& input, ScreenState* applied) noexcept {
   control.frame = frame;
   control.state.family = frame.family;
   if (!frame.automatic || !frame.sr) control.own_size = false;
-  else if (frame.GameScale() && (frame.independent ? !control.AtAskedSize() : !control.state.scaled)) control.own_size = true;
+  else if (frame.GameScale() && (frame.independent ? !control.AtAskedSize() : !control.state.scaled)) {
+    // Unity reports a successful camera change on its own thread. The
+    // first smaller frame may precede our next poll of the URP status.
+    if (!unity_game || !unity::Last().urp.owned) control.own_size = true;
+  }
   const float scale = control.own_size ? 0.f : static_cast<float>(frame.ratio) / 10000.f;
   if (unity_game) {
     control.Unity(scale);

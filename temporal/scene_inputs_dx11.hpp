@@ -76,7 +76,7 @@ struct GraphEvidence {
   std::optional<bool> reversed;
   uint32_t motion_previous = UINT32_MAX;
   bool part = false, cut = false;
-  bool traced_history = false;
+  bool traced_history = false, scale_draw = false;
   Stretch stretch = Stretch::NONE;
   uint32_t stretch_input = UINT32_MAX;
 };

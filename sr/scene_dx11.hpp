@@ -89,7 +89,7 @@ struct Stream {
   uint64_t qpc = 0;
   uint64_t last_reset = 0;
   RetireFn retire = nullptr;
-  bool committed = false;
+  bool committed = false, scale_draw = false;
   bool continuous = false;
   bool reset = true;
 
@@ -111,7 +111,7 @@ struct Window {
   output_framerate::OutputIdentity output;
   FgOwnerFn fg_owner = nullptr;
   int64_t started_ns = 0, upstream_ns = 0;
-  bool blocked = false, needs_fields = false, needs_motion = false;
+  bool blocked = false, needs_fields = false, needs_motion = false, preparing = false;
   bool seen = false;
   DispatchFnDx11 dispatch = nullptr;
   RetireFn retire = nullptr;
@@ -174,7 +174,7 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t sequence, uint64_t 
                       bool needs_fields, bool takeover, DispatchFnDx11 dispatch, RetireFn retire,
                       const output_framerate::OutputIdentity& output = {}, int64_t now_ns = 0, bool blocked = false,
                       FgOwnerFn fg_owner = nullptr, scene_feed::engine::Result engine = {},
-                      bool needs_motion = true) noexcept {
+                      bool needs_motion = true, bool preparing = false) noexcept {
   // The in-engine edit needs scene motion even if the only downstream
   // request is for depth. A depth-only watch must not suppress the game.
   const bool requested = takeover && needs_motion && dispatch && retire && enabled.load(std::memory_order_relaxed);
@@ -193,6 +193,7 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t sequence, uint64_t 
   window.blocked = blocked || (same_window && window.upstream_ns > window.started_ns && window.upstream_ns <= now_ns);
   window.needs_fields = needs_fields;
   window.needs_motion = needs_fields && needs_motion;
+  window.preparing = preparing && requested;
   window.upstream_ns = 0;
   window.output = output;
   window.fg_owner = fg_owner;
@@ -312,7 +313,9 @@ inline DisplayStatus QualifyDisplay(ID3D11DeviceContext* context, uint64_t seque
   const auto& fields = stream.fields;
   // An established UE4 permutation is independently certified at the pass.
   if (fields.frame.sequence == sequence && fields.frame.epoch == epoch
-      && ((!stream.audit && !fields.layout) || proof.Matches(fields))) {
+      && (stream.scale_draw ? proof.scale_pass && proof.scale_pass == fields.pass_index
+                              && proof.frame.sequence == sequence && proof.frame.epoch == epoch
+                            : (!stream.audit && !fields.layout) || proof.Matches(fields))) {
     return DisplayStatus::READY;
   }
   // Preserve learning for a displayed pass still awaiting usable guides.
@@ -549,8 +552,53 @@ inline std::optional<Receipt> Poll(ID3D11DeviceContext* context, uint64_t epoch)
   return receipt;
 }
 
+// live.cpp, OnScaleDraw11. The Unity draw samples a smaller picture,
+// not a temporal history. Work in that picture's coordinates and let
+// the game apply its own UV transform, transfer function and UI.
+inline bool ScaleFields(ID3D11DeviceContext* context, const feed::Pass& pass, internal::Stream& stream,
+                        ue4::Fields& fields) noexcept {
+  auto& graph = feed::discovery::window;
+  std::lock_guard lock(graph.mutex);
+  if (!graph.tracker || graph.active.load(std::memory_order_relaxed) != context
+      || graph.tracker->finished || graph.tracker->frame.sequence != pass.frame.sequence
+      || graph.tracker->frame.epoch != pass.frame.epoch) return false;
+  auto* source = graph.tracker->unity.get();
+  if (!source || !source->scale_pass || source->scale_pass != pass.index) return false;
+  auto& depth = graph.tracker->depth_source;
+  fields.frame = pass.frame;
+  fields.width = pass.graph.width;
+  fields.height = pass.graph.height;
+  fields.pass_index = pass.index;
+  fields.output_id = pass.outputs[0].id;
+  fields.color_id = pass.inputs[pass.graph.color].id;
+  fields.depth_id = source->scale_depth;
+  fields.jitter_known = false;
+  stream.motion_pending = false;
+  if (source->paired) {
+    feed::AuditedMotion sample;
+    if (stream.audit->ObserveScene(context, pass.frame, *source, &sample)
+        && sample.motion && sample.coverage && !sample.coverage_insufficient) {
+      fields.motion = std::move(sample.motion);
+      fields.coverage = std::move(sample.coverage);
+      fields.discovered_motion = true;
+    }
+  }
+  auto* vertex = !fields.motion ? depth.vertex.get() : nullptr;
+  if (feed::MotionAudit::DecodeDepth(context, depth.image, fields.width, fields.height, vertex, pass.frame.sequence)) {
+    fields.depth = depth.image.normalized;
+    if (vertex && vertex->published == pass.frame.sequence) {
+      fields.motion = vertex->motion;
+      fields.coverage = vertex->coverage;
+    }
+  }
+  stream.continuous = !!fields.motion;
+  return true;
+}
+
+
 inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const feed::Resources& resources) noexcept {
   const bool known = pass.compute && ue4::KnownShader(pass.shader.crc32);
+  const bool scale = pass.graph.scale_draw;
   const bool stretch = pass.graph.stretch_input < pass.input_count;
   if (!context || (!known && !pass.graph.accepted && !stretch)) {
     return false;
@@ -561,7 +609,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   RetireFn retire = nullptr;
   output_framerate::OutputIdentity output;
   FgOwnerFn fg_owner = nullptr;
-  bool engine_layout = false;
+  bool engine_layout = false, preparing = false;
   bool needs_motion = false;
   uint64_t generation = 0, scene_generation = 0;
   const auto current_output = [&] {
@@ -585,7 +633,8 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
       return false;
     }
     const bool upstream = window.blocked || window.upstream_ns != 0;
-    if (stretch) {
+    if (scale && (upstream || window.seen || !window.dispatch)) return false;
+    if (stretch && !scale) {
       // The original TAA wrote its own history and never saw the SDK
       // image. Its downstream draw receives that image only when it runs.
       if (upstream || !window.stream || !window.stream->stretch || !pass.draw.count) return false;
@@ -612,8 +661,9 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     if (upstream && !window.needs_fields) return false;
     const auto& engine = window.counts.engine;
     engine_layout = pass.compute && !engine.ContradictsUe4() && ue4::Matches(pass);
-    if (!engine_layout && !pass.graph.accepted) return false;
+    if (!engine_layout && !pass.graph.accepted && !scale) return false;
     needs_motion = window.needs_motion || (!upstream && window.dispatch);
+    preparing = window.preparing;
     if (!known && engine_layout) ++window.counts.engine_matches;
     ++window.counts.matches;
     if (window.seen && other_view(window.stream)) return false;
@@ -635,15 +685,18 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
   }
   if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return false;
   const bool use_audit = !engine_layout;
-  if (!stream || static_cast<bool>(stream->audit) != use_audit || (stream->fields.frame.sequence &&
+  if (!stream || stream->scale_draw != scale || static_cast<bool>(stream->audit) != use_audit || (stream->fields.frame.sequence &&
       (stream->fields.frame.width != pass.frame.width || stream->fields.frame.height != pass.frame.height))) {
     stream.reset(new (std::nothrow) internal::Stream{});
   }
   if (!stream) return false;
   ue4::Fields fields;
-  if (use_audit) {
-    if (!stream->audit) stream->audit.reset(new (std::nothrow) feed::MotionAudit{});
-    if (!stream->audit) return false;
+  stream->scale_draw = scale;
+  if (use_audit && !stream->audit) stream->audit.reset(new (std::nothrow) feed::MotionAudit{});
+  if (use_audit && !stream->audit) return false;
+  if (scale) {
+    if (!ScaleFields(context, pass, *stream, fields)) return false;
+  } else if (use_audit) {
     auto& audit = *stream->audit;
     feed::AuditedMotion candidate;
     feed::SceneCameraEvidence camera;
@@ -737,7 +790,11 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
     return AllowsTemporalInput(view.width == view.frame.width && view.height == view.frame.height);
   };
   if (use_audit && translate && fields.frame.sequence) {
-    fields.color_size_rejected = !accept_size(fields);
+    // Some engines only expose a lower render size after a run of
+    // successful full-size TAA replacements. Keep the actual dimensions
+    // on those frames, including the dispatch and its display receipt.
+    const bool full = fields.width == fields.frame.width && fields.height == fields.frame.height;
+    fields.color_size_rejected = !(preparing && full) && !accept_size(fields);
     // A TAA shader can read motion and its own history without sampling
     // the scene DSV. The same picker and private plane serve Present later.
     if (!fields.color_size_rejected && fields.motion && fields.jitter_known && !fields.depth) {
@@ -752,7 +809,9 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
         }
       }
     }
-    if (!fields.color_size_rejected && fields.motion && fields.depth && fields.jitter_known
+    // As in FrameJitterLocked, a stretch has no declared raster offset.
+    // Do not invent a phase for other consumers.
+    if (!fields.color_size_rejected && fields.motion && fields.depth && (fields.jitter_known || scale)
         && stream->picture.Prepare(context, pass, resources, fields.width, fields.height)) {
       fields.color = stream->picture.input;
     }
@@ -854,7 +913,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
           .jitter_x = fields.jitter_x, .jitter_y = fields.jitter_y,
           .mv_scale_x = static_cast<float>(fields.width), .mv_scale_y = static_cast<float>(fields.height),
           .pre_exposure = fields.scene_linear ? 1.f : fields.pre_exposure,
-          .frame_time_ms = static_cast<float>(1000.0 * (pass.qpc - stream->qpc) / frequency.QuadPart),
+          .frame_time_ms = stream->qpc ? static_cast<float>(1000.0 * (pass.qpc - stream->qpc) / frequency.QuadPart) : 0.f,
           .hdr = true, .auto_exposure = true, .depth_inverted = scene_depth::NORMALIZED_INVERTED, .reset = reset,
           .discovered_motion = fields.discovered_motion};
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -878,7 +937,7 @@ inline bool OnPass(ID3D11DeviceContext* context, const feed::Pass& pass, const f
 #if defined(NR_NEXUS_DEV_CONTROL)
         const auto write_start = output_framerate::NowNs();
 #endif
-        if (!stale && use_audit && pass.graph.stretch != feed::Stretch::NONE) {
+        if (!stale && use_audit && !scale && pass.graph.stretch != feed::Stretch::NONE) {
           stream->stretch = submission;
         } else if (!stale && use_audit) {
           committed = stream->picture.Commit(context, pass, resources, stream->scratch.Get());

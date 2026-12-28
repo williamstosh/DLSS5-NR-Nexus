@@ -200,6 +200,7 @@ struct DisplayProof {
   uint64_t independent_depth = 0;
   ComPtr<ID3D11Texture2D> before_ui;
   bool unity_motion = false;
+  uint32_t scale_pass = 0, scene_width = 0, scene_height = 0;
 
   template <class Fields>
   bool Matches(const Fields& fields) const noexcept {
@@ -385,6 +386,7 @@ class Tracker {
   void Transfer(graph::Id dst, graph::Id src, graph::Kind kind, const float* clear_depth = nullptr) noexcept {
     if (!dst || dst == src) return;
     if (dst == proof.output_id) stretch_ = Stretch::NONE;
+    if (unity && unity->request.Scale()) unity->path.Write(dst, kind == graph::Kind::Copy ? src : 0);
     scene.trace.Transfer(dst, src, kind);
     auto* use = writes_[current_].Find(dst);
     if (!use) return scene.trace.Invalidate("write_capacity");
@@ -648,6 +650,12 @@ class Tracker {
     if (role.accepted) stretch_ = role.stretch;
   }
 
+  void ScaleDraw(ID3D11DeviceContext* context, Pass& pass, const Resources& resources) noexcept {
+    if (unity && unity->request.Scale() && !pass.compute) {
+      unity->ScaleDraw(context, pass, resources, writes_[current_], scene.trace.Size(), depth_source, accepted);
+    }
+  }
+
   DisplayProof Finish(graph::Id displayed, ID3D11DeviceContext* context = nullptr,
                       DepthExport available = {}) noexcept {
     if (finished) return displayed == displayed_ ? proof : DisplayProof{};
@@ -680,7 +688,10 @@ class Tracker {
     }
     if (unity) {
       unity->Finish(scene.trace, displayed);
-      if (unity->visible && unity->saved) {
+      if (unity->visible && unity->scale_pass) {
+        proof.frame = frame;
+        proof.scale_pass = unity->scale_pass;
+      } else if (unity->visible && unity->saved) {
         proof.frame = frame;
         proof.unity_motion = unity->paired;
         const auto& color = unity->color.source;
@@ -707,7 +718,11 @@ class Tracker {
       proof.independent_depth = depth_source.Finish(context, depths.data(), depth_count, visible,
                                                     displayed && last.incomplete, standalone, available);
       depth_visible = proof.independent_depth || depth_source.following || available.texture;
-      if (proof.independent_depth) proof.frame = frame;
+      if (proof.independent_depth) {
+        proof.frame = frame;
+        proof.scene_width = depth_source.image.active.width;
+        proof.scene_height = depth_source.image.active.height;
+      }
     }
     proof.confirmed = accepted && displayed && !last.incomplete && last.temporal == 1
                       && last.pipeline == proof.shader_generation && last.shape == proof.layout
@@ -1064,11 +1079,12 @@ inline bool Advance(ID3D11DeviceContext* context, Frame next, ID3D11Texture2D* d
   auto& source = window.tracker->unity;
   if (source && unity.owner != source->request.owner) source.reset();
   if (unity.owner && !source) source.reset(new (std::nothrow) UnitySceneSource{});
-  if (source) source->Begin(unity);
+  if (source) source->Begin(unity, unity.Scale() ? internal::SurfaceId(displayed) : 0);
   return true;
 }
 
-inline void Record(ID3D11DeviceContext* context, Pass* pass, const ViewReader& reader) noexcept {
+inline void Record(ID3D11DeviceContext* context, Pass* pass, const ViewReader& reader,
+                   const Resources* resources = nullptr) noexcept {
   std::lock_guard lock(window.mutex);
   if (window.active.load(std::memory_order_acquire) != context || !window.tracker
       || window.tracker->frame.sequence != pass->frame.sequence || window.tracker->frame.epoch != pass->frame.epoch) return;
@@ -1099,6 +1115,7 @@ inline void Record(ID3D11DeviceContext* context, Pass* pass, const ViewReader& r
     }
   }
   window.tracker->Record(pass, preserves, &reader);
+  if (resources) window.tracker->ScaleDraw(context, *pass, *resources);
   if (pass->graph.temporal) ++window.probes;
   if (pass->graph.accepted) ++window.matches;
 }

@@ -261,7 +261,9 @@ float4 PS(float4 pos : SV_Position) : SV_Target {
         && (std::abs(pass.viewport.Width - float(render_width)) > 2.f
             || std::abs(pass.viewport.Height - float(render_height)) > 2.f)) return false;
     Transfer mode = COPY;
-    if (policy::ToneOutput(picture.format, target.format)) {
+    // A scale draw still runs its own shader and consumes a view of
+    // the same format. The transfer to its RTV is the game's.
+    if (!graph.scale_draw && policy::ToneOutput(picture.format, target.format)) {
       const auto encoding = tone.Observe(context, pass, resources);
       if (!tone.proof.Known()) return false;
       const bool srgb = picture.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
