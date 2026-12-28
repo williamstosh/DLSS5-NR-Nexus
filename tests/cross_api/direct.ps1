@@ -6,8 +6,12 @@ param(
     [string]$OutputDirectory = (Join-Path $PSScriptRoot "../../tmp/cross-api/pipeline/direct-$([guid]::NewGuid().ToString('N'))"),
     [string]$ReShadeBridgeDirectory = 'stock',
     [switch]$NoVulkanWSI,
+    [switch]$ExplicitBufferSize,
     [switch]$EmbeddedFsr2,
     [switch]$Fsr2Faults,
+    [switch]$Fsr2Snorm,
+    [switch]$Fsr2Typeless,
+    [switch]$Fsr2Rgba,
     [switch]$ExpectFsr2Replacement,
     [switch]$DevControl,
     [switch]$StageOnly,
@@ -88,13 +92,25 @@ if ($FullscreenMode -eq 'Borderless' -and $Api -ne 'vk') { $ModeProbe = $true }
 $displayPlan = Get-PipelineDisplayPlan
 $arguments = @('--api',$Api,'--width',$Width,'--height',$Height,'--seconds',$Seconds,'--fps',$Fps,'--csv','source.csv')
 $arguments += $displayPlan.arguments
+if ($ExplicitBufferSize) {
+    if ($Api -ne 'dx12' -or $ResizeAt) { throw 'Explicit buffer size uses fixed DX12 dimensions.' }
+    $arguments += @('--client-width', $Width, '--client-height', $Height)
+}
 if ($Vendor) { $arguments += @('--vendor',$Vendor.ToLowerInvariant()) }
 if ($VSync) { $arguments += @('--vsync',$VSync.ToLowerInvariant()) }
-if (($Fsr2Faults -or $ExpectFsr2Replacement) -and !$EmbeddedFsr2) { throw 'Use -EmbeddedFsr2 for FSR2 checks.' }
+if (($Fsr2Faults -or $ExpectFsr2Replacement -or $Fsr2Snorm) -and !$EmbeddedFsr2) {
+    throw 'Use -EmbeddedFsr2 for FSR2 checks.'
+}
+if (($Fsr2Typeless -or $Fsr2Rgba) -and !$Fsr2Snorm) { throw 'Use -Fsr2Snorm for signed vector layout variants.' }
 if ($EmbeddedFsr2) {
-    if ($Api -ne 'dx12' -or ($Signal -and $Signal -ne 'scrgb')) { throw 'Embedded FSR2 uses DX12 scRGB.' }
-    $Signal = 'scrgb'
+    if (!$Signal) { $Signal = 'scrgb' }
+    if ($Api -ne 'dx12' -or $Signal -notin 'scrgb','sdr8') { throw 'Embedded FSR2 uses DX12 scRGB or SDR8.' }
     $arguments += $(if ($Fsr2Faults) { '--fsr2-faults' } else { '--embedded-fsr2' })
+    if ($Fsr2Snorm) {
+        $motionLayout = if ($Fsr2Rgba) { 'rgba' } else { 'rg' }
+        if ($Fsr2Typeless) { $motionLayout += '-typeless' }
+        $arguments += @('--fsr2-snorm',$motionLayout)
+    }
 }
 if ($Signal) { $arguments += @('--signal',$Signal.ToLowerInvariant()) }
 if ($MetadataChangeAt) { $arguments += @('--metadata-change-at',$MetadataChangeAt) }
@@ -298,9 +314,14 @@ try {
         $first.bits -ne 64 -or $first.api -cne $Api -or $first.hidden -or $last.event -cne 'finished' -or
         $last.api -cne $Api -or $last.quit -or $last.frames -lt 2) { throw 'Inconsistent direct fixture identity or lifetime.' }
     if ($EmbeddedFsr2) {
-        if (!$first.embedded_fsr2 -or [bool]$first.fsr2_faults -ne $Fsr2Faults.IsPresent -or
+        $outputDxgi = if ($Signal -eq 'sdr8') { 28 } else { 10 } # RGBA8_UNORM or RGBA16_FLOAT
+        if (!$first.embedded_fsr2 -or $first.fsr2_output_dxgi -ne $outputDxgi -or
+            [bool]$first.fsr2_faults -ne $Fsr2Faults.IsPresent -or
             $last.fsr2_frames -ne $last.frames -or ($last.fsr2_original + $last.fsr2_changed) -ne $last.frames) {
             throw 'Missing embedded FSR2 output or binding samples.'
+        }
+        if ($Fsr2Snorm -and ($first.fsr2_snorm -cne $motionLayout -or $last.fsr2_snorm_frames -ne $last.frames)) {
+            throw 'Missing the selected FSR2 signed motion layout or per-frame foreground probe.'
         }
         if ($Fsr2Faults -and (!$last.fsr2_wrong_groups -or !$last.fsr2_wrong_constants -or !$last.fsr2_resumed)) {
             throw 'Missing FSR2 fault or resumption frames. Allow at least 48 frames.'

@@ -537,7 +537,8 @@ int RunSource(int argc, wchar_t** argv) {
     uint32_t fps = 60;
     uint32_t requested = 0;
     uint32_t seconds = 15;
-    auto fsr2 = EmbeddedFsr2::Mode::DISABLED;
+    EmbeddedFsr2::Mode fsr2;
+    std::wstring_view fsr2_snorm;
     uint32_t frame_limit = 0;
     uint32_t camera_phase = UINT32_MAX;
     uint32_t switch_at = 0;
@@ -580,8 +581,19 @@ int RunSource(int argc, wchar_t** argv) {
         else if (name == L"scrgb") signal = Signal::SCRGB;
         else throw std::runtime_error("--signal sdr8|sdr10|hdr10|scrgb required");
       } else if (option == L"--embedded-fsr2" || option == L"--fsr2-faults") {
-        Check(fsr2 == EmbeddedFsr2::Mode::DISABLED, "duplicate embedded FSR2 mode");
-        fsr2 = (option == L"--embedded-fsr2" ? EmbeddedFsr2::Mode::NORMAL : EmbeddedFsr2::Mode::FAULTS);
+        Check(!fsr2.enabled, "duplicate embedded FSR2 mode");
+        fsr2.enabled = true;
+        fsr2.faults = option == L"--fsr2-faults";
+      } else if (option == L"--fsr2-snorm" && i + 1 < argc) {
+        Check(fsr2_snorm.empty(), "duplicate FSR2 motion layout");
+        fsr2_snorm = argv[++i];
+        const bool packed = fsr2_snorm == L"rgba" || fsr2_snorm == L"rgba-typeless";
+        Check(packed || fsr2_snorm == L"rg" || fsr2_snorm == L"rg-typeless", "unknown FSR2 SNORM layout");
+        fsr2.motion_view = (packed ? DXGI_FORMAT_R16G16B16A16_SNORM : DXGI_FORMAT_R16G16_SNORM);
+        fsr2.motion_resource = fsr2.motion_view;
+        if (fsr2_snorm.ends_with(L"-typeless")) {
+          fsr2.motion_resource = (packed ? DXGI_FORMAT_R16G16B16A16_TYPELESS : DXGI_FORMAT_R16G16_TYPELESS);
+        }
       } else if (option == L"--metadata-change-at") {
         metadata.change = number(1, 0xffffff);
       } else if (option == L"--metadata-clear-at") {
@@ -794,10 +806,11 @@ int RunSource(int argc, wchar_t** argv) {
     Check(dxgi_api || api == L"vk" || signal == Signal::SDR8, "wide signal requires DXGI or Vulkan");
     const bool scheduled = metadata.change != UINT32_MAX || metadata.clear != UINT32_MAX;
     Check((!scheduled && !metadata.disabled) || signal == Signal::HDR10, "metadata requires --signal hdr10");
-    const bool embedded_fsr2 = fsr2 != EmbeddedFsr2::Mode::DISABLED;
-    Check(!embedded_fsr2 || (api == L"dx12" && signal == Signal::SCRGB && !depth.enabled && !scene_fields && !still
-                             && !switch_at && abrupt_at == UINT32_MAX),
-          "embedded FSR2 requires one animated DX12 scRGB window with its own scene and a clean exit");
+    const bool embedded_fsr2 = fsr2.enabled;
+    Check(fsr2_snorm.empty() || embedded_fsr2, "--fsr2-snorm requires an embedded FSR2 fixture");
+    Check(!embedded_fsr2 || (api == L"dx12" && (signal == Signal::SCRGB || signal == Signal::SDR8)
+                             && !depth.enabled && !scene_fields && !still && !switch_at && abrupt_at == UINT32_MAX),
+          "embedded FSR2 requires one animated DX12 scRGB or SDR8 window with its own scene and a clean exit");
     Check(!scheduled || !metadata.disabled, "--no-metadata conflicts with scheduled metadata");
     Check(metadata.change == UINT32_MAX || metadata.change < metadata.clear, "metadata change must precede clear");
     const bool fixed_client = client.width || client.height || client_resize_at != UINT32_MAX;
@@ -1078,7 +1091,7 @@ int RunSource(int argc, wchar_t** argv) {
                 api.data(), GetCurrentProcessId(), window_id(window.get()),
                 sizeof(void*) * 8U, size.width, size.height, fps, seconds, frame_limit,
                 static_cast<unsigned>(hidden), static_cast<unsigned>(still), static_cast<unsigned>(borderless),
-                static_cast<unsigned>(api == L"vk" && vk_semaphore), Encoding(signal, api == L"dx10"), hz);
+                static_cast<unsigned>(api == L"vk" && vk_semaphore), Encoding(signal, api == L"dx10" || embedded_fsr2), hz);
     if (dpi_unaware) {
       std::printf(",\"dpi_unaware\":true,\"system_dpi\":%u,\"drawable_width\":%u,\"drawable_height\":%u,"
                   "\"logical_client_width\":%ld,\"logical_client_height\":%ld,\"physical_client_width\":%ld,"
@@ -1114,7 +1127,12 @@ int RunSource(int argc, wchar_t** argv) {
       if (resize_restore_at != UINT32_MAX) std::printf(",\"resize_restore_at\":%u", resize_restore_at);
     }
     if (embedded_fsr2) {
-      std::printf(",\"embedded_fsr2\":true,\"fsr2_faults\":%u", unsigned(fsr2 == EmbeddedFsr2::Mode::FAULTS));
+      std::printf(",\"embedded_fsr2\":true,\"fsr2_faults\":%u,\"fsr2_output_dxgi\":%u", unsigned(fsr2.faults),
+                  unsigned(static_cast<Dx12*>(renderer.get())->Description(size).BufferDesc.Format));
+      if (!fsr2_snorm.empty()) {
+        std::printf(",\"fsr2_snorm\":\"%ls\",\"fsr2_resource_dxgi\":%u,\"fsr2_view_dxgi\":%u",
+                    fsr2_snorm.data(), unsigned(fsr2.motion_resource), unsigned(fsr2.motion_view));
+      }
     }
     if (idle_probe) {
       std::printf(",\"idle_probe\":true");
@@ -1803,6 +1821,9 @@ int RunSource(int argc, wchar_t** argv) {
                   "\"fsr2_wrong_constants\":%u,\"fsr2_resumed\":%u,\"fsr2_resumed_changed\":%u",
                   fsr2_counts.frames, fsr2_counts.original, fsr2_counts.changed, fsr2_counts.wrong_groups,
                   fsr2_counts.wrong_constants, fsr2_counts.resumed, fsr2_counts.resumed_changed);
+      if (!fsr2_snorm.empty()) {
+        std::printf(",\"fsr2_snorm_frames\":%u", fsr2_counts.snorm_frames);
+      }
     }
     std::printf(",\"occluded\":%u,\"quit\":%u,\"elapsed_s\":%.6f,\"mean_present_call_ms\":%.5f,",
                 occluded, static_cast<unsigned>(quit),

@@ -612,7 +612,7 @@ class Dx12 final : public DxgiRenderer {
  public:
   Dx12(HWND window, Size dimensions, uint32_t requested, Vsync sync, Signal signal,
        const DesktopMode* initial = nullptr, DepthSchedule depth = {}, bool scene_fields = false,
-       EmbeddedFsr2::Mode fsr2 = EmbeddedFsr2::Mode::DISABLED)
+       EmbeddedFsr2::Mode fsr2 = {})
       : DxgiRenderer(sync, signal), schedule_(depth), scene_fields_(scene_fields), fsr2_mode_(fsr2) {
     ComPtr<IDXGIFactory4> factory;
     CheckHr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
@@ -624,7 +624,7 @@ class Dx12 final : public DxgiRenderer {
     const D3D12_COMMAND_QUEUE_DESC queue_desc{.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
     CheckHr(device_->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue_)), "CreateCommandQueue");
     const DXGI_SWAP_CHAIN_DESC1 desc{.Width = dimensions.width, .Height = dimensions.height,
-        .Format = BufferFormat(signal_), .SampleDesc = {.Count = 1},
+        .Format = BufferFormat(signal_, fsr2_mode_.enabled), .SampleDesc = {.Count = 1},
         .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, .BufferCount = static_cast<UINT>(slots_.size()),
         .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD};
     ComPtr<IDXGISwapChain1> created;
@@ -670,13 +670,14 @@ class Dx12 final : public DxgiRenderer {
     ComPtr<ID3D12Resource> back;
     CheckHr(chain_->GetBuffer(0, IID_PPV_ARGS(&back)), "GetBuffer(DX12)");
     const auto desc = back->GetDesc();
-    Check(desc.Width == size.width && desc.Height == size.height && desc.Format == BufferFormat(signal_),
+    Check(desc.Width == size.width && desc.Height == size.height
+              && desc.Format == BufferFormat(signal_, fsr2_mode_.enabled),
           "unexpected DX12 back buffer");
     UINT64 bytes = 0;
-    if (fsr2_mode_ == EmbeddedFsr2::Mode::DISABLED) {
+    if (!fsr2_mode_.enabled) {
       device_->GetCopyableFootprints(&desc, 0, 1, 0, &layout_, nullptr, nullptr, &bytes);
     } else {
-      fsr2_.emplace(device_.Get(), size, fsr2_mode_);
+      fsr2_.emplace(device_.Get(), size, fsr2_mode_, desc.Format);
       bytes = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
     }
     const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_UPLOAD};
