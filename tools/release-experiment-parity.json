@@ -905,7 +905,7 @@
         ["bridge/frontend.cpp", "gl_depth = bridge::depth_gl::Seal(queue, chain);"],
         ["bridge/frontend.cpp", "sink.BeginFrame(window, source_api, color, metadata, can_export_depth, qpc,"],
         ["bridge/gl.hpp", "const auto plane = sink->Depth12(slot, mode);"],
-        ["bridge/gl.hpp", "if constexpr (legacy_sink) return sink->PublishLegacy12(slot, chosen.generation, chosen.reversed, sent);"],
+        ["bridge/gl.hpp", "return sink->PublishLegacy12(slot, chosen.generation, chosen.reversed, sent);"],
         ["bridge/producer.hpp", "normalized_.Get12(*channel_, device12_.Get(), slot.index"],
         ["bridge/frontend.cpp", "source_depth_dx10 = SourceOption(\"SourceDepthDX10\""],
         ["bridge/frontend.cpp", "candidate = bridge::depth10::GetCandidate(queue, chain, *depth, sink.RequestedCamera());"],

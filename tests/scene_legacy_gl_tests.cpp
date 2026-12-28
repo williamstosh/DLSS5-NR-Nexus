@@ -26,6 +26,8 @@ struct SceneSink : Probe {
   bool RequestedHudless() const { return frame != 3 && frame != 4; }
   UINT RequestedDepth() const { return frame == 2 || frame == 4 ? 0u : 2u; }
   bool HasMotion() const { return RequestedMotion() && frame != 3; }
+  bool GraphWins() const { return frame == 10 || frame == 13; }
+  uint64_t DepthKey() const { return !RequestedDepth() ? 0u : GraphWins() ? 20u : 18u; }
 
   Export Motion12(const CaptureSlot& target, DXGI_FORMAT format) {
     if (!RequestedMotion()) return {};
@@ -47,6 +49,7 @@ struct SceneSink : Probe {
     if (fields.motion) CHECK(fields.motion.key == 17 && fields.motion.width == W && fields.motion.height == H);
     CHECK(fields.jitter_known && fields.jitter[0] == .125f / WIDTH && fields.jitter[1] == -.25f / HEIGHT);
     CHECK(fields.camera.world_to_clip[15] == frame + 1 && fields.reference == frame + 99);
+    CHECK(fields.linked_depth == (frame == 10));
   }
 
   void CheckPixels(DXGI_FORMAT format, const void* data, UINT pitch) const {
@@ -68,8 +71,8 @@ struct SceneSink : Probe {
         } else if (motion) {
           CHECK(f[2 * x] == float(x + X) && f[2 * x + 1] == -float(HEIGHT - Y - y));
         } else if (format == DXGI_FORMAT_R32_FLOAT) {
-          if (frame >= 6) {
-            const auto cell = (x < 41 ? 0u : 1u) + ((HEIGHT - 1 - y) < 23 ? 0u : 2u);
+          if (frame >= 6 && !GraphWins()) {
+            const auto cell = (frame != 11 && x < 41 ? 0u : 1u) + ((HEIGHT - 1 - y) < 23 ? 0u : 2u);
             CHECK(std::abs(f[x] - static_cast<float>(Pattern::Code(cell, frame)) / D24) <= 2.f / D24);
             continue;
           }
@@ -85,7 +88,7 @@ struct SceneSink : Probe {
 
   bool PublishLegacy12(const CaptureSlot& capture, uint64_t key, bool direction, const legacy::Frame& fields) {
     Metadata(fields);
-    CHECK(key == (RequestedDepth() ? 18u : 0u));
+    CHECK(key == DepthKey());
     if (key) CHECK(direction == (frame % 2 != 0));
     const auto index = capture.index;
     auto& slot = slots[index];
@@ -125,7 +128,7 @@ struct SceneSink : Probe {
     CHECK(timestamp == qpc && (!timestamp || (relay.generation == 42 && relay.sequence == frame + 100)));
     CHECK(bool(relay.depth) == bool(RequestedDepth()) && relay.normalized_depth == bool(relay.depth));
     CHECK(bool(relay.motion) == HasMotion() && bool(relay.before_ui) == RequestedHudless());
-    if (relay.depth) CHECK(relay.fields.depth.key == 18 && relay.fields.depth.reversed == (frame % 2 != 0));
+    if (relay.depth) CHECK(relay.fields.depth.key == DepthKey() && relay.fields.depth.reversed == (frame % 2 != 0));
     ComPtr<ID3D11Device> owner;
     immediate->GetDevice(&owner);
     for (auto* plane : {relay.depth, relay.motion, relay.before_ui}) {
@@ -222,7 +225,7 @@ int main() try {
   for (const auto policy : {GlSource::Policy::AUTOMATIC, GlSource::Policy::DX11_RELAY, GlSource::Policy::KEYED_RELAY}) {
     SceneSink sink(scene, false);
     GlSource sender(policy);
-    for (sink.frame = 0; sink.frame < 9; ++sink.frame) {
+    for (sink.frame = 0; sink.frame < 14; ++sink.frame) {
       scene.Draw(sink.frame, sink.frame % 2 != 0);
       const bool upper = sink.frame % 2 != 0;
       clip(upper ? 0x8CA2 : 0x8CA1, upper ? 0x935F : 0x935E);
@@ -243,7 +246,22 @@ int main() try {
         source = {.kind = kinds[id], .context = context, .dc = dc, .framebuffer = scene.sources[id],
                   .object = !id ? 0 : id == 1 ? scene.rbo : scene.texture, .width = WIDTH, .height = HEIGHT,
                   .generation = 18, .reversed = upper};
-        frame.depth = {};
+        if (sink.frame < 9) {
+          frame.depth = {};
+        } else {
+          // 9 and 10 have two good but different images. A traced input
+          // wins. 11 binds one texture by both paths with a graph crop.
+          // 12 and 13 invalidate only the preferred source.
+          frame.depth.key = 20;
+          frame.linked_depth = sink.frame == 10 || sink.frame == 12;
+          if (sink.frame == 11) {
+            frame.depth = {.handle = (uint64_t{GL_TEXTURE_2D} << 40) | scene.texture, .key = 20,
+                           .width = WIDTH - 41, .height = HEIGHT, .format = DXGI_FORMAT_D24_UNORM_S8_UINT,
+                           .x = 41, .storage_height = HEIGHT};
+          }
+          if (sink.frame == 12) frame.depth.handle |= 0x70000000;
+          if (sink.frame == 13) source.object |= 0x70000000;
+        }
         frame.motion = signed_field;
       }
       const State state(f);
@@ -258,7 +276,7 @@ int main() try {
       CheckGl("transfer and restore");
     }
     CHECK(static_cast<int>(sender.GetRoute()) == static_cast<int>(policy) + 1);
-    std::printf("PASS route=%d M=RG32F+SNORM-crop D=D32F+D24S8 H=RGBA8 frames=9 phase=paired GL-state=restored\n",
+    std::printf("PASS route=%d M=RG32F+SNORM-crop D=D32F+D24S8 H=RGBA8 frames=14 choice=paired phase=paired GL-state=restored\n",
                 static_cast<int>(sender.GetRoute()));
     sender.Reset();
   }

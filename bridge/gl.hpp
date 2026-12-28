@@ -340,18 +340,27 @@ class GlSource {
     const bool same = native && observed && source.object && source.object == static_cast<GLuint>(fields.depth.handle)
         && ((source.kind == depth_gl::Kind::RENDERBUFFER_D24S8) == (scene::Target(fields.depth) == scene::RENDERBUFFER));
     depth_gl::Source chosen{};
-    // A graph-selected view carries its own active region. Merge the
-    // same-image clear evidence and never convert both copies of one depth.
+    // A traced input belongs to this output. An unlinked geometry pick
+    // can fill a missing or failed attachment, but does not displace one.
+    // For the same binding use the graph's active region and the existing
+    // clear evidence in a single conversion.
+    const bool graph_first = observed && (fields.linked_depth || same || !native);
     const auto convert = [&](auto write) -> GLuint {
+      const auto capture = [&] {
+        chosen = source;
+        return write(chosen, legacy::Image{});
+      };
+      if (native && !graph_first) {
+        if (const auto texture = capture()) return texture;
+      }
       if (observed) {
         chosen = {.context = context, .dc = dc, .width = width, .height = height,
                   .generation = same ? source.generation : fields.depth.key,
                   .reversed = same && !fields.depth.reversed_known ? source.reversed : scene::RawReversed(fields.depth)};
         if (const auto texture = write(chosen, fields.depth)) return texture;
       }
-      if (native) {
-        chosen = source;
-        if (const auto texture = write(chosen, legacy::Image{})) return texture;
+      if (native && graph_first && !same) {
+        if (const auto texture = capture()) return texture;
       }
       chosen = {};
       return 0;
@@ -442,7 +451,10 @@ class GlSource {
         // receiver disconnects. Never retry an uncertain signal as color-only.
         api_.signal(target.semaphore, 0, nullptr, count, textures.data(), layouts.data());
         glFlush();
-        if constexpr (legacy_sink) return sink->PublishLegacy12(slot, chosen.generation, chosen.reversed, sent);
+        if constexpr (legacy_sink) {
+          sent.linked_depth = fields.linked_depth && depth && chosen.kind == depth_gl::Kind::NONE;
+          return sink->PublishLegacy12(slot, chosen.generation, chosen.reversed, sent);
+        }
         if constexpr (depth_capable) {
           if (depth) return sink->Publish12(slot, chosen.generation, chosen.reversed);
         }
@@ -649,6 +661,7 @@ class GlSource {
                               .reversed_known = chosen.kind != depth_gl::Kind::NONE || same || fields.depth.reversed_known});
             }
           }
+          sent.linked_depth = fields.linked_depth && relay.depth && chosen.kind == depth_gl::Kind::NONE;
           if (!relay.depth) depth_.OnColorOnly(api_);
 #if defined(NR_NEXUS_DEV_CONTROL)
           if (requested_depth()) depth_result_ = relay.depth ? DepthResult::PAIRED
@@ -741,6 +754,7 @@ class GlSource {
           } else {
             relay.depth = nullptr;
             relay.fields.depth = {};
+            relay.fields.linked_depth = false;
             relay.normalized_depth = false;
           }
         }
