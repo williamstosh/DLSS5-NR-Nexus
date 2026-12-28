@@ -23,6 +23,16 @@ class CameraSweepTests(unittest.TestCase):
                 with patch.object(sweep, "read", side_effect=[target, other]), self.assertRaises(RuntimeError):
                     sweep.verify_scene(Path("."), self.identity)
 
+    def test_re4_checkpoint_uses_the_reviewed_reference(self):
+        target = {"game": "re4-dx12", "steam_scene": "checkpoint", "reference_sha256": "known"}
+        scene = {"identity": self.identity, "scene": "checkpoint", "evidence": "known_checkpoint",
+                 "reference_sha256": "known"}
+        with patch.object(sweep, "read", side_effect=[target, scene]):
+            sweep.verify_scene(Path("."), self.identity)
+        for other in (scene | {"reference_sha256": "other"}, scene | {"evidence": "title"}):
+            with patch.object(sweep, "read", side_effect=[target, other]), self.assertRaises(RuntimeError):
+                sweep.verify_scene(Path("."), self.identity)
+
     def test_capture_requires_the_same_verified_gameplay_scene(self):
         target = {"game": "stray", "steam_scene": "dead-city"}
         scene = {"scene": "dead-city", "identity": self.identity}

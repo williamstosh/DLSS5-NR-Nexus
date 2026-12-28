@@ -125,6 +125,102 @@ class SteamLaunchTests(unittest.TestCase):
                 fresh = steam_game.resolve_target(args)
                 self.assertIn(str(settings), fresh["restorable_files"])
 
+    def test_re4_external_window_protects_saves_and_restores_configuration(self):
+        with project_temporary_directory() as temporary:
+            root = Path(temporary)
+            steam = root / "Steam"
+            binary = steam / "steamapps/common/RESIDENT EVIL 4  BIOHAZARD RE4"
+            saves = steam / "userdata/123/2050650/remote/win64_save"
+            system, slot = saves / "data00-1.bin", saves / "data100Slot.bin"
+            index = saves.parents[1] / "remotecache.vdf"
+            auto = saves / "data000.bin"
+            ini, config = binary / "ReShade.ini", binary / "local_config.ini"
+            addon, *dependencies = [root / "fixture" / name for name in steam_game.MODULES]
+            for path in [steam / "steam.exe", binary / "re4.exe", ini, config, index, slot, system, addon, *dependencies]:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"original")
+            (steam / "steamapps/appmanifest_2050650.acf").write_text(
+                '"appid" "2050650" "installdir" "RESIDENT EVIL 4  BIOHAZARD RE4" "buildid" "123"', encoding="utf-8")
+            args = SimpleNamespace(game="re4-dx12", scene="window", launch_arg=[], candidate_dir=None,
+                                   external_addon_path=addon, capture_seconds=0, capture_script=None)
+            location = (steam, *steam_game.discover_install(steam, steam_game.PROFILES[args.game]))
+            cfg = steam_game.resolve_target(args, location=location)
+            self.assertEqual(cfg["executable"], str(binary / "re4.exe"))
+            self.assertFalse(cfg.get("direct_steam_environment"))
+            self.assertEqual(cfg["steam_args"], [])
+            self.assertCountEqual(cfg["lock_files"], list(map(str, [addon, *dependencies, slot])))
+            self.assertCountEqual(cfg["restorable_files"], list(map(str, [config, ini, system, auto])))
+            self.assertEqual(cfg["snapshot_files"], [str(index)])
+            runner = steam_game.runner
+            with runner.protected_game_run(cfg, root / "attempt", runner.protected_game_files(cfg)):
+                self.assertEqual(ini.read_bytes(), b"original")
+                with self.assertRaises(PermissionError):
+                    slot.write_bytes(b"changed")
+                with self.assertRaises(PermissionError):
+                    addon.write_bytes(b"changed")
+                with self.assertRaises(PermissionError):
+                    dependencies[0].write_bytes(b"changed")
+                for path in [config, system, auto, index]:
+                    path.write_bytes(b"changed")
+            for path in [config, system, slot]:
+                self.assertEqual(path.read_bytes(), b"original")
+            self.assertFalse(auto.exists())
+            self.assertEqual(index.read_bytes(), b"changed")
+            auto.write_bytes(b"existing")
+            self.assertIn(str(auto), steam_game.resolve_target(args, location=location)["lock_files"])
+
+    def test_re4_loaded_modules_distinguish_local_mods_from_system_libraries(self):
+        with project_temporary_directory() as temporary:
+            root = Path(temporary)
+            binary = root / "game"
+            addon = root / "fixture" / steam_game.MODULES[0]
+            session = steam_game.SteamSession.__new__(steam_game.SteamSession)
+            session.cfg = dict(executable=str(binary / "re4.exe"), external_addon_path=str(addon))
+            session.out, session.window = root, {"pid": 72}
+            loaded = [addon, binary / "dxgi.dll", binary / "D3D12/D3D12Core.dll", root / "System32/d3d12.dll"]
+            session.verify_re4_modules(loaded, "loaded")
+            for name in ("dinput8.dll", "D3D12.dll", "XAPOFX1_5.dll", "other.addon64"):
+                with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, "isolation"):
+                    session.verify_re4_modules(loaded + [binary / name], "captured")
+            with self.assertRaisesRegex(RuntimeError, "identity_mismatch"):
+                session.verify_re4_modules([binary / addon.name], "captured")
+
+    def test_re4_capture_keeps_client_evidence_only_for_the_owned_single_window(self):
+        with project_temporary_directory() as temporary:
+            root = Path(temporary)
+            addon = root / "fixture" / steam_game.MODULES[0]
+            addon.parent.mkdir()
+            addon.write_bytes(b"external")
+            session = steam_game.SteamSession.__new__(steam_game.SteamSession)
+            session.out, session.window, session.status = root, {"pid": 72, "hwnd": 18}, {}
+            session.cfg = dict(game="re4-dx12", steam_scene="window", load_timeout=10,
+                               executable=str(root / "game/re4.exe"), external_addon_path=str(addon),
+                               addon_sha256=steam_game.runner.sha(addon), capture_script="fixture.py")
+            session.activate = Mock()
+            session.refresh_startup_window = Mock(return_value=True)
+            history = []
+            session.capture_hold = Mock(side_effect=lambda: history.append("capture"))
+
+            def capture(window, path, *, activate):
+                self.assertFalse(activate)
+                self.assertEqual(window, session.window)
+                self.assertEqual(path.parent.name, steam_game.runner.output_lifecycle.CAPTURE_REVIEW)
+                path.write_bytes(b"test")
+                history.append(path.stem)
+                return {}
+
+            with (patch.object(steam_game, "bound_windows", return_value=[session.window]) as windows,
+                  patch.object(steam_game.desktop, "same_process", return_value=True),
+                  patch.object(steam_game.desktop, "modules", return_value=[addon]),
+                  patch.object(steam_game.desktop, "capture", side_effect=capture)):
+                session.smoke()
+                self.assertEqual(history, ["re4-window-before", "capture", "re4-window-after"])
+                self.assertTrue((root / "re4-modules-captured.json").is_file())
+                windows.return_value = [session.window, {"hwnd": 19}]
+                with self.assertRaisesRegex(RuntimeError, "unique"):
+                    session.re4_window_evidence("after")
+                self.assertEqual(len(history), 3)
+
     def test_rdr2_and_skyrim_window_profiles_bind_the_game_and_protect_existing_user_files(self):
         cases = [("rdr2", "1174180", "Red Dead Redemption 2", "RDR2.exe", "Rockstar Games/Red Dead Redemption 2",
                   ("Settings/system.xml", "Profiles/test/SRDR30000", "Profiles/test/ProfileSettings")),
@@ -235,6 +331,15 @@ class SteamLaunchTests(unittest.TestCase):
             self.assertEqual(steam_game.find_owned(cfg, launch),
                              dict(pid=42, created=101, path=exe, hwnd=0, termination_authorized=True))
 
+
+    def test_re4_title_probe_stops_at_unrelated_prompts(self):
+        self.assertTrue(steam_game.re4_title_text("ESIOENT 4 开 始 游 戏 OCAPCOM CO 2005 ， 2023 ALL RIGHTS RESERVED."))
+        self.assertFalse(steam_game.re4_title_text("开始游戏 继续游戏 选项 退出"))
+        self.assertFalse(steam_game.re4_title_text("CAPCOM 2005 2023 Auto Save Warning"))
+        self.assertTrue(steam_game.re4_story_selected("主 线 故 事  佣 兵 模 式  进入主线故事，亲身体验这场噩梦"))
+        self.assertFalse(steam_game.re4_story_selected("主线故事 佣兵模式 设置选项 进入在线商店"))
+        self.assertTrue(steam_game.re4_continue_selected("继续游戏 新的游戏 游戏成绩 从上次存档处继续游戏"))
+        self.assertFalse(steam_game.re4_continue_selected("继续游戏 新的游戏 游戏成绩 开始新游戏"))
 
     def test_mhr_title_needs_the_real_prompt_and_game_name(self):
         self.assertTrue(steam_game.mhr_title_text("MONSTER HUNTER R I S E SUNBREAK 按 任 意 键 LTD"))

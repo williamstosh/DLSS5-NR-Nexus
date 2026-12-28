@@ -134,6 +134,18 @@ class UpdatePreferencesFixtureTests(unittest.TestCase):
 
 
 class ExternalAddonFixtureTests(unittest.TestCase):
+    def test_re4_keeps_prepared_external_addon_settings(self):
+        with project_temporary_directory() as temporary:
+            root = Path(temporary)
+            ini = root / 'ReShade.ini'
+            original = b'[ADDON]\r\nAddonPath=fixture\r\n[RenoDX.DLSS5]\r\nNRIndependentFG=0\r\n'
+            ini.write_bytes(original)
+            cfg = dict(game='re4-dx12', executable=str(root / 're4.exe'),
+                       external_addon_path=str(root / 'fixture/addon.addon64'))
+            with runner.bg3_external_addon_config(cfg, root):
+                self.assertEqual(ini.read_bytes(), original)
+            self.assertFalse((root / 'external-addon-original.ini').exists())
+
     def test_bg3_stages_scene_feed_without_changing_retired_controls_and_restores_on_failure(self):
         with project_temporary_directory() as temporary:
             root = Path(temporary)

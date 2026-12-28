@@ -254,12 +254,18 @@ def fixed_inputs(cfg):
     """Hold verified read locks on staged inputs without duplicating large runtime files."""
     if cfg.get("preview_proxy_input"):
         raise ValueError("A read-only preview cannot launch a game")
+    with fixed_hashes(cfg["carrier"]["hashes"]):
+        yield
+
+
+@contextmanager
+def fixed_hashes(hashes):
     with ExitStack() as stack:
-        for path, digest in cfg["carrier"]["hashes"].items():
+        for path, digest in hashes.items():
             handle, _ = _open_reader(path)
             stack.callback(_kernel.CloseHandle, handle)
             if _stream(handle)[0] != digest:
-                raise ValueError("Carrier input changed before protected launch: " + path)
+                raise ValueError("Fixed input changed before protected launch: " + path)
         yield
 
 

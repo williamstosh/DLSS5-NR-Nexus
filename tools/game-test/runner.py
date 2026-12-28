@@ -283,7 +283,7 @@ def confirm_game_exit(cfg, out, owned, startup_deadline):
 @contextmanager
 def bg3_external_addon_config(cfg, out):
     external = cfg.get('external_addon_path')
-    if external is None:
+    if external is None or cfg.get('game', 'bg3-vulkan') != 'bg3-vulkan':
         yield
         return
     path = independent_fixture_file(Path(cfg['executable']).parent / 'ReShade.ini')
@@ -370,6 +370,15 @@ def protected_game_run(cfg, out, protected, verify_exit=None):
     if cfg.get('bridge_root') and cfg.get('carrier'):
         from carrier_guard import fixed_inputs
         fixed = fixed_inputs(cfg)
+    elif cfg.get('game') == 're4-dx12' and cfg.get('external_addon_path'):
+        # The external candidate is a read-only fixture. Hold its files
+        # without backing up another copy of the runtime in each game run.
+        from carrier_guard import fixed_hashes
+        addon = Path(cfg['external_addon_path'])
+        hashes = {str(addon if name == cfg['required_module'] else Path(name)): digest
+                  for name, digest in cfg['module_sha256'].items()}
+        protected = [path for path in protected if str(path) not in hashes]
+        fixed = fixed_hashes(hashes)
     native_logs = nullcontext()
     if cfg.get('crysis_logs'):
         from steam_game import protected_crysis_logs

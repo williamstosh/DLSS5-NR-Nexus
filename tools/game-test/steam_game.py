@@ -121,6 +121,10 @@ PROFILES = {
         "app_id": "1446780", "install_dir": "MonsterHunterRise", "exe": "MonsterHunterRise.exe",
         "scenes": ("window", "title-probe"), "installed_mod": "renodx-mhrise.addon64",
     },
+    "re4-dx12": {
+        "app_id": "2050650", "install_dir": "RESIDENT EVIL 4  BIOHAZARD RE4", "exe": "re4.exe",
+        "scenes": ("window", "title-probe", "story-probe", "continue-probe", "checkpoint"),
+    },
     "mafia-de": {
         "app_id": "1030840", "install_dir": "Mafia Definitive Edition",
         "exe": "mafiadefinitiveedition.exe", "direct_steam_environment": True,
@@ -474,6 +478,29 @@ def tomb_native_diagnostics(cfg, out, owner, exited):
                       actual_dx11="[Render] Using DirectX 11" in text)
     runner.dump(out / "tomb-native.json", report)
     return bool(report["dumps"] or report.get("fatal_assert") or report.get("exception"))
+
+
+RE4_CHECKPOINT_IMAGE = "re4-window-after.png"
+RE4_REGIONS = {"checkpoint": [((0, 0, 1280, 720), .8), ((128, 72, 1152, 648), .8)]}
+
+
+def re4_checkpoint(directory):
+    return stray_scene.load_references(directory, regions=RE4_REGIONS, images={"checkpoint": RE4_CHECKPOINT_IMAGE})
+
+
+def re4_title_text(text):
+    visible = re.sub(r"\s+", "", text).casefold()
+    return ("开始游戏" in visible or "startgame" in visible) and "capcom" in visible and "2023" in visible
+
+
+def re4_story_selected(text):
+    visible = re.sub(r"\s+", "", text)
+    return "主线故事" in visible and "佣兵模式" in visible and ("进入主线故事" in visible or "亲身体验这场噩梦" in visible)
+
+
+def re4_continue_selected(text):
+    visible = re.sub(r"\s+", "", text)
+    return "新的游戏" in visible and "从上次存档处继续游戏" in visible
 
 
 def mhr_title_text(text):
@@ -1293,6 +1320,77 @@ class SteamSession(runner.Session):
                     scene="title-probe", controller_a_readback=True))
         self.status["functionality"] = "title_and_controller_readback_only"
 
+    def verify_re4_modules(self, paths, phase):
+        binary = Path(self.cfg["executable"]).parent
+        expected = runner.expected_addon_path(self.cfg, MODULES[0])
+        local = [p for p in map(Path, paths) if p.parent == binary and p != expected]
+        proxies = {"dinput8.dll", "d3d12.dll", "xapofx1_5.dll"}
+        unexpected = [str(p) for p in local if p.name.casefold() in proxies
+                      or p.suffix.casefold() in (".addon", ".addon64")]
+        runner.dump(self.out / f"re4-modules-{phase}.json", dict(time=runner.stamp(), pid=self.window["pid"],
+                    unexpected=unexpected, modules=list(map(str, paths))))
+        if not runner.addon_mapping_matches(self.cfg, paths, expected) or unexpected:
+            raise RuntimeError("RE4 add-on isolation changed: " + str(unexpected))
+
+    def re4_title_probe(self):
+        deadline = time.monotonic() + self.cfg["load_timeout"]
+
+        def wait(label, recognized):
+            while time.monotonic() < deadline:
+                if recognized(self.observe(label)["text"]):
+                    self.evidence(label)
+                    return
+                time.sleep(.6)
+            raise TimeoutError(f"RE4 menu was not confirmed: {label}")
+
+        scene = self.cfg["steam_scene"]
+        pad = virtual_controller.BoundController(self.window, Path(self.cfg["controller_path"]), self.out)
+        try:
+            # RE Engine can still be enumerating a newly attached controller
+            # after XInput has already confirmed its first press.
+            pad.attach()
+            wait("re4-title", re4_title_text)
+            pad.press("A")
+            if scene in ("story-probe", "continue-probe", "checkpoint"):
+                wait("re4-main", re4_story_selected)
+                pad.press("A")
+            if scene in ("continue-probe", "checkpoint"):
+                wait("re4-story", re4_continue_selected)
+                pad.press("A")
+        finally:
+            pad.close()
+        record = dict(identity=self.window, scene=scene, controller_a_readback=True)
+        if scene == "checkpoint":
+            reference = re4_checkpoint(self.cfg["reference_dir"])
+            path = self.out / "re4-checkpoint.png"
+            while time.monotonic() < deadline:
+                self.activate()
+                desktop.capture(self.window, path, activate=False)
+                with stray_scene.image(path) as image:
+                    matched, scores = stray_scene.matches("checkpoint", image, reference, regions=RE4_REGIONS)
+                self.event("re4_checkpoint", scores=scores, matched=matched)
+                if matched:
+                    self.status["save_load"] = "re4_continue_checkpoint_visual_match"
+                    record.update(evidence="known_checkpoint", scores=scores, sha256=runner.sha(path),
+                                  reference_sha256=self.cfg["reference_sha256"])
+                    break
+                time.sleep(.5)
+            else:
+                raise TimeoutError("RE4 did not reach the verified checkpoint")
+        runner.dump(self.out / "scene.json", dict(time=runner.stamp(), **record))
+        self.status["functionality"] = "known_checkpoint" if scene == "checkpoint" else "title_and_controller_readback_only"
+
+    def re4_window_evidence(self, phase):
+        windows = bound_windows(self.window)
+        if len(windows) != 1 or windows[0]["hwnd"] != self.window["hwnd"]:
+            raise RuntimeError("RE4 no longer owns a unique capture window")
+        review = self.out / runner.output_lifecycle.CAPTURE_REVIEW
+        review.mkdir(exist_ok=True)
+        path = review / f"re4-window-{phase}.png"
+        metrics = desktop.capture(self.window, path, activate=False)
+        self.event("frame_capture", label=path.stem, pid=self.window["pid"], hwnd=self.window["hwnd"],
+                   metrics=metrics, sha256=runner.sha(path))
+
     def verify_module(self):
         if self.cfg.get("bridge_control"):
             from carrier_guard import verify_control
@@ -1332,7 +1430,10 @@ class SteamSession(runner.Session):
         while time.monotonic() < deadline:
             if not desktop.same_process(self.window):
                 raise RuntimeError("Game exited before module verification")
-            if runner.addon_mapping_matches(self.cfg, desktop.modules(self.window), required):
+            paths = desktop.modules(self.window)
+            if runner.addon_mapping_matches(self.cfg, paths, required):
+                if self.cfg.get("game") == "re4-dx12":
+                    self.verify_re4_modules(paths, "loaded")
                 digest = runner.sha(required)
                 if digest != self.cfg["addon_sha256"]:
                     raise RuntimeError("Installed add-on changed after preflight")
@@ -1431,8 +1532,11 @@ class SteamSession(runner.Session):
         else:
             if not self.cfg.get("carrier") or self.carrier is None:
                 self.verify_module()
-            if self.cfg["steam_scene"] == "title-probe":
-                self.mhr_title_probe()
+            if self.cfg["steam_scene"] in ("title-probe", "story-probe", "continue-probe", "checkpoint"):
+                if self.cfg["game"] == "re4-dx12":
+                    self.re4_title_probe()
+                else:
+                    self.mhr_title_probe()
             if self.cfg.get("batman"):
                 self.batman_scene()
                 return
@@ -1449,7 +1553,12 @@ class SteamSession(runner.Session):
                 return
             if self.cfg["steam_scene"] == "benchmark":
                 self.stage_tomb_benchmark()
+            if self.cfg.get("game") == "re4-dx12":
+                self.re4_window_evidence("before")
             self.capture_hold()
+            if self.cfg.get("game") == "re4-dx12" and self.cfg.get("capture_script"):
+                self.re4_window_evidence("after")
+                self.verify_re4_modules(desktop.modules(self.window), "captured")
             if self.cfg.get("hdr_region") and self.cfg["steam_scene"] != "benchmark":
                 self.status["after_capture_region"] = "pending"
                 self.observe_carrier_region("after-capture")
@@ -1463,7 +1572,7 @@ class SteamSession(runner.Session):
             self.status["functionality"] = "laser_intro_requested_render_window_only"
         elif self.cfg["steam_scene"] in ("benchmark", "gpu-benchmark"):
             self.status["functionality"] = "benchmark_requested_render_window_only"
-        elif self.cfg["steam_scene"] != "title-probe":
+        elif self.cfg["steam_scene"] not in ("title-probe", "story-probe", "continue-probe", "checkpoint"):
             self.status["functionality"] = "game_entry_only_or_caller_capture"
 
     def read_client_ocr(self, path):
@@ -5623,8 +5732,8 @@ def resolve_target(args, *, location=None, preview_host=None):
         primary = carrier_guard.BRIDGE32 if args.game in carrier_guard.LEGACY_APIS else carrier_guard.BRIDGE
     external = getattr(args, 'external_addon_path', None)
     if external is not None:
-        if args.game != 'bg3-vulkan' or args.candidate_dir or not external.is_absolute():
-            raise ValueError("External add-on requires a standalone absolute BG3 Vulkan fixture")
+        if args.game not in ('bg3-vulkan', 're4-dx12') or args.candidate_dir or not external.is_absolute():
+            raise ValueError("External add-on requires a standalone absolute BG3 Vulkan or RE4 DX12 fixture")
         from guard import _plain_path
         external = _plain_path(external, file=True)
         external = external.resolve(strict=True)
@@ -5637,7 +5746,7 @@ def resolve_target(args, *, location=None, preview_host=None):
     expected = {}
     for relative in modules:
         path = (bridge_root or binary) / relative
-        if relative == primary or path.is_file():
+        if (relative == primary and external is None) or path.is_file():
             expected[relative] = runner.sha(path)
             if not bridge_root:
                 protected.append(str(path))
@@ -5808,20 +5917,44 @@ def resolve_target(args, *, location=None, preview_host=None):
             cfg.update(bg3_save_name=selected, save_path=str(target), save_sha256=digest,
                        navigation_input="keyboard-and-mouse")
         cfg["lock_files"].extend(str(path) for path in saves)
+    if args.game == "re4-dx12":
+        if args.scene == "checkpoint":
+            directory = (args.reference_dir or runner.ROOT / ".local/game-test/re4-reference").resolve(strict=True)
+            reference = directory / RE4_CHECKPOINT_IMAGE
+            re4_checkpoint(directory)
+            cfg.update(reference_dir=str(directory), reference_sha256=runner.sha(reference))
+            cfg["lock_files"].append(str(reference))
+        # The system file can change on startup. Keep actual slots read-only
+        # and observe live Steam metadata without restoring it.
+        cfg["restorable_files"].append(str(binary / "local_config.ini"))
+        roots = sorted(path for path in (steam / "userdata").glob("*/2050650/remote/win64_save")
+                       if path.parents[2].name.isdecimal() and path.is_dir())
+        if not roots:
+            raise ValueError("Expected Resident Evil 4 Steam save directory")
+        for root in roots:
+            system = root / "data00-1.bin"
+            cfg["restorable_files"].append(str(system))
+            cfg["lock_files"].extend(str(p) for p in sorted(root.glob("*")) if p.is_file() and p != system)
+            autosave = root / "data000.bin"
+            if not autosave.exists():
+                cfg["restorable_files"].append(str(autosave))
+            index = root.parents[1] / "remotecache.vdf"
+            if index.is_file():
+                cfg.setdefault("snapshot_files", []).append(str(index))
+    if args.game in ("mhr", "re4-dx12") and args.scene in ("title-probe", "story-probe", "continue-probe", "checkpoint"):
+        if args.input_mode == "keyboard":
+            raise ValueError("The verified title probe uses the virtual controller")
+        helper = (args.controller_path or runner.ROOT / ".local/game-test/xinput-readback.exe").resolve(strict=True)
+        if helper.drive.upper() != "D:" or runner.sha(helper) != virtual_controller.VERIFIED_SHA256:
+            raise ValueError("Use the qualified local D: XInput helper")
+        cfg.update(controller_path=str(helper), navigation_input="controller")
+        cfg["lock_files"].append(str(helper))
     if args.game == "mhr":
         saves = sorted((steam / "userdata").glob("*/1446780/remote/win64_save/*.bin"))
         if not saves:
             raise ValueError("Expected Monster Hunter Rise Steam save files")
         cfg["lock_files"].extend(str(path) for path in saves)
         cfg.update(startup_timeout=45, load_timeout=65, run_timeout=132 + args.capture_seconds)
-        if args.scene == "title-probe":
-            if args.input_mode == "keyboard":
-                raise ValueError("The verified Monster Hunter Rise title probe uses the virtual controller")
-            helper = (args.controller_path or runner.ROOT / ".local/game-test/xinput-readback.exe").resolve(strict=True)
-            if helper.drive.upper() != "D:" or runner.sha(helper) != virtual_controller.VERIFIED_SHA256:
-                raise ValueError("Use the qualified local D: XInput helper")
-            cfg.update(controller_path=str(helper), navigation_input="controller")
-            cfg["lock_files"].append(str(helper))
     if args.game == "mafia-de":
         if args.launch_arg:
             raise ValueError("The verified Mafia direct launch uses its installed EXE without extra arguments")
@@ -5992,7 +6125,7 @@ def main():
                         help="Allow JC2 150 seconds to exit after a confirmed Yes and controller readback")
     parser.add_argument("--jc2-size-syntax", choices=JC2_SIZE_SYNTAX,
                         help="Compare JC2 launch dimensions using /width or /WidthW and /WidthFS")
-    parser.add_argument("--external-addon-path", type=Path, help="Verify an explicitly configured BG3 Vulkan add-on fixture")
+    parser.add_argument("--external-addon-path", type=Path, help="Verify an external BG3 Vulkan or RE4 DX12 add-on fixture")
     parser.add_argument("--output-root", type=Path, default=runner.ROOT / "tmp/game-test")
     parser.add_argument("--capture-script", type=Path)
     parser.add_argument("--capture-seconds", type=int, default=0)
@@ -6010,7 +6143,7 @@ def main():
     if bool(args.capture_script) != bool(args.capture_seconds) or not (
             args.capture_seconds == 0 or 10 <= args.capture_seconds <= 360):
         parser.error("Provide --capture-script and --capture-seconds (10-360) together")
-    if args.scene not in ("dead-city", stray_scene.SLOT2_SCENE, "hammerhead-05", "title-probe") and (args.input_mode != "auto" or args.controller_path):
+    if args.scene not in ("dead-city", stray_scene.SLOT2_SCENE, "hammerhead-05", "title-probe", "story-probe", "continue-probe", "checkpoint") and (args.input_mode != "auto" or args.controller_path):
         parser.error("Controller options require a matching game navigation or title-probe scene")
     if args.controller_path and args.input_mode == "keyboard":
         parser.error("--controller-path requires controller or auto input")
@@ -6058,7 +6191,9 @@ def main():
         portal_exit = (args.game in ("portal2", "portal2-vulkan") and cfg.get("portal_map")
                        and cfg.get("portal_configs") and cfg.get("hdr_region") and cfg.get("capture_hold_seconds"))
         if portal_exit or jc2_exit or cfg.get("batman") or (args.game, args.scene) in (
-                ("bg3-vulkan", "continue-save"), ("mhr", "title-probe"), ("luto", "main-title")):
+                ("bg3-vulkan", "continue-save"), ("mhr", "title-probe"),
+                ("re4-dx12", "title-probe"), ("re4-dx12", "story-probe"), ("re4-dx12", "continue-probe"),
+                ("re4-dx12", "checkpoint"), ("luto", "main-title")):
             cfg["ocr_executable"] = runner.prepare_ocr(cfg, output)
         out = output / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(3))
         if args.native_game_control:

@@ -59,7 +59,7 @@ class SceneFeedTests(unittest.TestCase):
             output = output / 'acceptance-20261227T093000Z' / 'game-runs'
             output.mkdir(parents=True)
         self.out = capture.runner.output_lifecycle.open_game_capture(capture.ROOT, output / 'run')
-        scene = 'dead-city' if game == 'stray' else 'continue'
+        scene = {'stray': 'dead-city', 're4-dx12': 'window'}.get(game, 'continue')
         script = Path(capture.__file__)
         target = dict(game=game, steam_scene=scene, executable=self.owner['path'],
                       capture_script=str(script), capture_script_sha256=capture.runner.sha(script),
@@ -198,6 +198,8 @@ class SceneFeedTests(unittest.TestCase):
             reply['vk_rejections'] = {'sites': [dict(input=2, layout=5, tracked_layout=6)]}
             reply['present_sr'] = dict(motion=True, depth=False)
             reply['marker'] = dict(nr_depth=0)
+            reply['ffx'] = dict(installed=2, calls=0, details='not a counter')
+            reply['fsr2'] = dict(calls=0, seen_dispatch=0)
             reply['sr'] = dict(active=True, api='DX12', source='DLSS', token=3, successes=len(self.requests),
                                render_confirmed=True, render_width=2560, render_height=1440,
                                output_width=3840, output_height=2160, create_preset=11)
@@ -636,6 +638,19 @@ class SceneFeedTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'graphics API'):
             self.run_capture()
         self.assertFalse(self.requests)
+
+    def test_re4_window_uses_only_passive_sr_observations(self):
+        self.start('read', game='re4-dx12', sr_status=True)
+        sample = self.run_capture()['samples'][0]
+        self.assertEqual(sample['after_dlss']['ffx'], dict(installed=2, calls=0))
+        self.assertEqual(sample['before_dlss']['fsr2'], dict(calls=0, seen_dispatch=0))
+        self.move.assert_not_called()
+
+    def test_re4_window_rejects_camera_input(self):
+        self.start('read', game='re4-dx12', samples=('turn',), sr_status=True)
+        with self.assertRaisesRegex(ValueError, 'Unexpected target'):
+            capture.load_plan(self.out, 're4-dx12')
+        self.assertEqual(capture.load_plan(self.out, 're4-dx12', steam_scene='checkpoint')['samples'], ['turn'])
 
     def test_witcher_sr_status_is_read_only_and_belongs_to_the_same_game(self):
         self.start('read', game='witcher3', sr_status=True)

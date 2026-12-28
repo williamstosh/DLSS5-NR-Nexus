@@ -150,6 +150,19 @@ class SceneFeedPerformanceTests(unittest.TestCase):
                 with patch.dict(obj, changes), self.assertRaises(RuntimeError):
                     perf.witcher_baseline(Path('.'), target, self.owner)
 
+    def test_re4_isolated_dll_paths_compare_relative_to_the_fixture_only(self):
+        with project_temporary_directory() as tmp:
+            folder = Path(tmp)
+            for name in ('first', 'second'):
+                stage = folder / name / 'fixture'
+                other = str(folder / 'external' / 'other.dll')
+                target = dict(external_addon_path=str(stage / 'addon'), reference_sha256='reviewed')
+                base = dict(modules={str(stage / 'NR-Nexus' / 'runtime.dll'): 'one', other: 'two'})
+                with patch.object(perf, 'read', return_value=target):
+                    perf.re4_conditions(folder / name / 'plan-test' / 'run', base)
+                self.assertEqual(base['modules'], {'NR-Nexus/runtime.dll': 'one', other: 'two'})
+                self.assertEqual(base['checkpoint'], 'reviewed')
+
     def test_legacy_baseline_and_consistent_scene_requests(self):
         facts = dict(settings={'NeuralUplift': True})
         legacy = dict(outputs=[])

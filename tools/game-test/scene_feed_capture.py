@@ -145,7 +145,7 @@ def prepare(argv):
     return output
 
 
-def load_plan(run, game):
+def load_plan(run, game, *, steam_scene=None):
     folder = run.parent
     # The Witcher acceptance wrapper always creates these two directories under -OutputRoot.
     witcher_run = (game == 'witcher3' and folder.name == 'game-runs'
@@ -166,6 +166,12 @@ def load_plan(run, game):
     if (game == 'witcher3' and plan['mode'] == 'read' and plan['options'].get('sr_status')
             and 'profile_slots' not in plan['options']):
         return plan
+    if game == 're4-dx12' and plan['mode'] == 'read':
+        if set(plan['samples']) == {'static'} and set(plan['options']) == {'sr_status', 'sampler_sha256'}:
+            return plan
+        if steam_scene == 'checkpoint' and set(plan['options']) in (
+                {'measure', 'sampler_sha256'}, {'sr_status', 'sampler_sha256'}, {'toggle'}):
+            return plan
     if game == 'bg3-vulkan' and plan['mode'] == 'read' and set(plan['samples']) == {'static'}:
         options = plan['options']
         if (options.get('sr_status') and set(options) == {'sr_status', 'sampler_sha256', 'profile_slots', 'confirm_restore'}
@@ -474,8 +480,10 @@ def capture(run):
     stop = time.monotonic() + remaining - 3
     runner.output_lifecycle.require_open_game_capture(out)
     target = read(out / 'target.json')
-    plan = load_plan(out, target['game'])
-    camera_sweep.verify_scene(out, owner)
+    plan = load_plan(out, target['game'], steam_scene=target.get('steam_scene'))
+    # A passive window probe has no camera input or gameplay claim.
+    if target['game'] != 're4-dx12' or target.get('steam_scene') not in ('window', 'title-probe', 'story-probe', 'continue-probe'):
+        camera_sweep.verify_scene(out, owner)
     mode, options = plan['mode'], plan['options']
     enable_nr = options.get('enable_nr_after_entry', False)
     arm_options = {'frames': options['frames']} if mode == 'replay' else options
@@ -575,6 +583,10 @@ def capture(run):
             if not response['ok']:
                 raise RuntimeError('SR status request failed')
             sample[label + '_dlss'] = dict(begin_qpc=start, end_qpc=clock(), **preset_evidence(response))
+            for name in ('ffx', 'fsr2'):
+                if isinstance(response.get(name), dict):
+                    sample[label + '_dlss'][name] = {k: v for k, v in response[name].items()
+                                                     if type(v) in (bool, int, float)}
             if target['game'] == 'bg3-vulkan':
                 # Keep provider rejection and marker state separate from the current NR consumer.
                 sample[label + '_dlss']['vulkan'] = {k: response.get(k) for k in (

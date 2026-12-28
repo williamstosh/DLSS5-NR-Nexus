@@ -13,6 +13,7 @@
   去掉 `-Preflight` 后核验窗口及插件加载，不操作菜单或读档。需要继续观察启动时，配合 `-CaptureScript` 和 `-CaptureSeconds`。
   已实测预检、窗口及插件加载、启动采集、正常退出与文件恢复核验。若 REDEngine 报告队列新出现本次进程的崩溃目录，结果记为失败，`crashes` 仅记录目录名。
 - **巫师3 Steam／DX12**：继续使用下文的 `tools/run-game-test.ps1` 或 `tools/run-fg-acceptance.ps1`。
+- **生化危机 4 重制版 Steam／DX12** 使用[临时隔离部署](#re4-scene-feed)。可保留游戏 FSR2，对照统一 SR、NR 和 FG 的实际消费。
   支持精确存档、脚本桥进场、指定时段自动采集和受保护退出。
 - **Portal 2、正当防卫 2、古墓丽影（2013）、孤岛危机（2007）、蝙蝠侠：阿卡姆之城 GOTY** 用 [Steam 临时部署](#steam-临时部署) 做原生、ReShade 或跨进程对照。**Xonotic** 走[隔离的 OpenGL 录像回放](#xonotic-录像回放)。[通用 API 测试](#通用-api-测试)可独立验证资源桥接和输入队列。
 - **DOOM 3（Xbox PC 增强版，x64 OpenGL）** 使用 [run-doom3.ps1](run-doom3.ps1)。先运行 `./tools/game-test/run-doom3.ps1 -ContentDirectory '<盘符>:\XboxGames\DOOM 3\Content' -Native -Preflight`。检查注册包、安装清单、数据范围和现有配置。通过后去掉 `-Preflight`，依 AUMID 启动并观察 8 秒（`-CaptureSeconds` 可选 3–30 秒）。仅控制本轮绑定的游戏。新数据保留并列入 `exit.json`，复核后才能再测。
@@ -596,9 +597,34 @@ $out = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode rea
 - `pass` 已有声明，`depth` 已有深度引用，`registered` 已通过通道登记，`framebuffer` 已取得对应附件，`view` 已取得视图与资源描述，`copyable` 已通过复制条件。
 - `area` 依次为 x、y、宽、高。`depth` 给出首个深度引用及附件的 Vulkan 原值，`*_next` 记录对应扩展链首个 sType，缺失为 -1。`view.layout_ok` 按附件格式、最终布局与视图的 aspect 掩码检查。`resource.usage` 为 ReShade 的资源用途掩码，`copy_source` 表示含复制源用途。
 
+<a id="re4-scene-feed"></a>
+
+#### RE4 Steam DX12 的临时隔离部署
+
+[re4_deploy.ps1](re4_deploy.ps1) 复用 Steam 受保护执行器与当前构建树。指定已核定的官方 ReShade 输入目录。省略 `-Launch` 仅预检。候选与 Runtime 在临时目录中以只读方式复用，游戏只临时部署宿主与配置。游戏目录和项目测试目录须同卷。
+
+```powershell
+$re4 = @{
+    ReShadeDirectory = $officialReShadeDirectory
+    DevControl = $true
+    Fsr2 = 3
+    WindowMode = 2
+    Settings = $settings
+}
+./tools/game-test/re4_deploy.ps1 @re4 -Scene continue-probe -Samples 26 -CaptureSeconds 62 -Launch
+# 从上次已核实的存档关卡选取含 re4-window-after.png 的 capture-review 目录
+$plan = & $pythonPath -B tools/game-test/scene_feed_capture.py prepare --mode read --measure --samples static turn --output-root tmp/scene-feed/performance
+./tools/game-test/re4_deploy.ps1 @re4 -Scene checkpoint -ReferenceDirectory $review -CapturePlan $plan -CaptureSeconds 62 -Launch
+```
+
+- `$settings` 为本轮 Nexus 数值设置表。游戏的 `-Fsr2` 为 0 关闭、1 质量、2 均衡、3 性能、4 超级性能，`-WindowMode` 为 0 窗口、1 独占、2 无边框，省略则沿用。暂时隔离已知的 REFramework、SCSKiller、DLSSTweaks 加载入口和游戏 RenoDX Add-on。核对 `preflight.json`、`re4-modules-*.json` 和 `verified.json`。现有存档只读，系统文件和临时部署在退出后还原。若出现驱动接管日志，只有本轮新建、匹配本游戏且仅记录原有限帧已关闭的状态可归档。其他接管记录原位保留并报告。
+- `window` 只检查窗口和加载。`title-probe`、`story-probe`、`continue-probe` 用虚拟手柄逐级操作简中菜单，最后一项选择继续游戏，需检查关卡画面。仅 `checkpoint` 在继续游戏后匹配经审阅的参考图才能转镜，支持 `--sr-status`、`--measure` 或 `--toggle feed`／`--toggle sr` 只改变并恢复指定设置。正式候选省略 `-DevControl` 和 DEV 采集计划。
+- 已在 Steam build 22377325 验证性能档、无边框、存档关卡与静止／转镜采集。对照时固定游戏 FSR2 和驱动覆盖，仅切换统一 SR，用下文离线工具读取同一场次的 ETW。检查录制、SDK 评估、各消费者与显示节奏。独占模式菜单实测未进入 Streamline FG，不能按请求倍率推算输出。
+
 #### 同一游戏实例的超分回执
 
 `--mode read --sr-status` 只读 Scene Feed 与当前 SR 状态，可用于上述两款游戏及《巫师 3》Steam 版的脚本进档。测试《巫师 3》时将 `prepare` 返回的目录直接作为受保护的 `run-fg-acceptance.ps1 -RestoreInstallation -Scenario smoke` 的 `-OutputRoot`，并传入同一采集脚本、候选和存档。该入口不启用标记绘制或 ETW。
+- DEV 的 scene_feed.dx12.embedded_fsr2 按进程累计启用观察期间的计算调度、绑定可读次数、亮度图、成对输入、累积、可读常量块、解析出 FSR2 数值的链数、完整匹配和已录制替换次数。使用同一次运行的前后差值。`layouts` 为已登记根签名数。无法取得绑定时依次检查 `listed/owned/armed/eligible/shadows/rooted/heaps/bindings`，对应列表、设备、观察、调度范围、计算状态、根签名与流水线、描述符堆、匹配的布局。`reflected` 和 `input_views` 分别统计读出着色器资源声明和具备读写图像的调度。可读常量按块计，单帧可以有多块。最后一步仍需用实际背缓、消费者和送显回执核对。
 
 ```powershell
 $script = 'tools/game-test/scene_feed_capture.py'

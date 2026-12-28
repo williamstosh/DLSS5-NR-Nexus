@@ -484,6 +484,28 @@ def decode(etl, receipt, monitor, reader):
     return wire, report['vfg_timeline'], trace
 
 
+def re4_conditions(out, baseline):
+    # Every isolated fixture has a fresh absolute root. Compare the same
+    # relative DLL names and hashes without masking any other module changes.
+    target = read(out / 'target.json')
+    if target.get('external_addon_path'):
+        stage = Path(target['external_addon_path']).parent
+        baseline['modules'] = {
+            Path(key).relative_to(stage).as_posix() if Path(key).is_relative_to(stage) else key: value
+            for key, value in baseline['modules'].items()}
+    baseline['checkpoint'] = target.get('reference_sha256')
+    deployment = out.parents[1]
+    if (deployment / 'preflight.json').is_file():
+        pre = read(deployment / 'preflight.json')
+        verified = read(deployment / 'verified.json')
+        if (Path(pre['run']) != out or Path(verified['game']) != out or verified['seal'] != pre['seal']
+                or not verified['restored']):
+            raise ValueError('Mismatched RE4 deployment or restoration')
+        config = Path(target['executable']).with_name('local_config.ini')
+        baseline['re4'] = dict(fsr2=pre['fsr2'], window=pre['window_mode'], config=pre['staged'].get(str(config)),
+                               isolated=sorted(Path(p).name for p in pre['disabled']))
+
+
 def reduce(run):
     out = run.resolve(strict=True)
     if out.drive.upper() != 'D:' or not out.is_relative_to(ROOT / 'tmp'):
@@ -501,6 +523,8 @@ def reduce(run):
             or data['trace']['session'] != trace['session'] or data['trace']['sha256'] != trace['etl_sha256']
             or data['qpc_frequency'] != trace['qpc_frequency']):
         raise RuntimeError('Unverified Scene Feed run, process, trace or recovery')
+    if data.get('game') == 're4-dx12':
+        re4_conditions(out, data['baseline'])
     if data.get('game') == 'witcher3' or read(out / 'target.json').get('game') == 'witcher3':
         from scene_feed_comparison import witcher_capture
         sealed, _ = witcher_capture(out.parents[1], measurement=True)
@@ -534,7 +558,8 @@ def reduce(run):
 
 def compare(first, second, varied):
     # Compare stable inputs, not the capture PID, absolute deployment paths or the per-run ETL hash.
-    conditions = ('game', 'scene', 'build', 'save', 'client', 'addon', 'modules', 'gpu', 'resolution', 'comparison', 'witcher')
+    conditions = ('game', 'scene', 'build', 'save', 'client', 'addon', 'modules', 'gpu', 'resolution', 'comparison', 'witcher',
+                  'checkpoint', 're4')
     dimensions = {key: [first['baseline'].get(key), second['baseline'].get(key)] for key in conditions}
     for key in ('script_sha256', 'providers_sha256', 'monitor_sha256', 'plan'):
         dimensions[key] = [first[key], second[key]]
