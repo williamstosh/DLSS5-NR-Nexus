@@ -287,9 +287,7 @@ inline MonitorActions DrawRuntimeMonitor(const MonitorInputs& inputs, MonitorSta
       || ImGui::GetContentRegionAvail().x < ImGui::GetFontSize() * 25.f);
   StyleScope theme;
   PushPanelTheme(theme);
-  theme.Color(ImGuiCol_TitleBg, CurrentTheme().bg_control)
-      .Color(ImGuiCol_TitleBgActive, CurrentTheme().bg_control_hover)
-      .Color(ImGuiCol_TitleBgCollapsed, CurrentTheme().bg_control);
+
   const float opacity = (std::isfinite(state->background_opacity)
       ? std::clamp(state->background_opacity, 0.f, 1.f) : .8f);
   const bool contrast_text = standalone && !interactive && state->minimal && opacity == 0.f;

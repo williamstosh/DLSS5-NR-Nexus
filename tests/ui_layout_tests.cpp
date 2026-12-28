@@ -144,6 +144,10 @@ int main() {
                 && ImGui::GetStyle().Colors[ImGuiCol_FrameBgActive].y == palette.bg_control_active.y
                 && ImGui::GetStyle().Colors[ImGuiCol_FrameBgActive].z == palette.bg_control_active.z,
             "active frame uses its own palette token");
+      check(std::memcmp(&ImGui::GetStyle().Colors[ImGuiCol_TitleBg], &palette.bg_control, sizeof(ImVec4)) == 0
+                && std::memcmp(&ImGui::GetStyle().Colors[ImGuiCol_TitleBgActive], &palette.bg_control_hover, sizeof(ImVec4)) == 0
+                && std::memcmp(&ImGui::GetStyle().Colors[ImGuiCol_TitleBgCollapsed], &palette.bg_control, sizeof(ImVec4)) == 0,
+            "floating and monitor title chrome uses the same public theme tokens");
       const float alpha = ImGui::GetStyle().Alpha;
       ImGui::BeginDisabled();
       check(ImGui::GetStyle().Alpha < alpha && context.DisabledStackSize > 0,
