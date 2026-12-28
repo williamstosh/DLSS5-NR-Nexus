@@ -42,6 +42,14 @@ inline void Report(vulkan_wsi::DepthQuery query, const Request& request) noexcep
       p.acquisitions, p.matched, p.begins, p.covered, p.declared_uses, p.bound, p.before, p.before_draws, p.before_clears, p.ambiguous,
       p.eligible, p.draws, p.clears, p.wanted, p.directed, p.snapshots, p.foreign, p.submitted, p.tracked, p.selected, p.leased);
   reshade::log::message(reshade::log::level::info, text);
+  if (!available) return;
+  const auto& t = p.peak;
+  std::snprintf(text, sizeof(text),
+      "NR-BRIDGE VulkanDepthTarget frame=%u all_draws=%u image=%ux%u format=%u samples=%u usage=0x%x"
+      " draws=%u covered=%u before=%u eligible=%u direction=%u clears=%u longest=%u load=%u store=%u layout=%u final=%u",
+      frame, p.all_draws, t.width, t.height, t.format, t.samples, t.usage, t.draws, t.covered, t.before, t.eligible,
+      t.direction, t.clears, t.longest, t.load, t.store, t.layout, t.final_layout);
+  reshade::log::message(reshade::log::level::info, text);
 }
 #endif
 

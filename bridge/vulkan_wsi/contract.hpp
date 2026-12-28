@@ -55,6 +55,12 @@ struct DepthProbe {
   uint32_t before = 0, before_draws = 0, before_clears = 0, ambiguous = 0;
   uint32_t eligible = 0, draws = 0, clears = 0, wanted = 0, directed = 0, snapshots = 0;
   uint32_t foreign = 0, submitted = 0, tracked = 0, selected = 0, leased = 0;
+  uint32_t all_draws = 0;
+  struct Target {
+    uint32_t width = 0, height = 0, format = 0, samples = 0, usage = 0;
+    uint32_t draws = 0, covered = 0, before = 0, eligible = 0, direction = 0, clears = 0;
+    uint32_t longest = 0, load = 0, store = 0, layout = 0, final_layout = 0;
+  } peak;
 };
 static_assert(std::is_standard_layout_v<DepthProbe> && std::is_trivially_copyable_v<DepthProbe>);
 #endif

@@ -61,11 +61,26 @@ class DepthSource {
     uint64_t frame = 0, submitted = 0;
     std::vector<Observation> uses;
   };
+#if defined(NR_NEXUS_DEV_CONTROL)
+  struct TraceAttachment {
+    uint32_t index = 0, load = 0, store = 0, layout = 0, final_layout = 0;
+  };
+  struct TracePass {
+    VkImage image{};
+    TraceAttachment attachment;
+    uint32_t draws = 0;
+    bool before = false, covered = false;
+    std::optional<float> clear;
+  };
+#endif
   struct Recording {
     VkCommandPool pool{};
     bool foreign_replay = false, simultaneous = false, early_signal = false;
     Pass pass{};
     std::vector<std::shared_ptr<Batch>> batches;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    TracePass trace;
+#endif
   };
   struct Frame {
     uint64_t serial = 0;
@@ -86,6 +101,50 @@ class DepthSource {
   Census census_;
 #if defined(NR_NEXUS_DEV_CONTROL)
   DepthProbe stats_{};
+  // Observe only. Rejected image descriptions must never reach the copy path.
+  std::unordered_map<VkImage, DepthProbe::Target> trace_images_;
+  std::unordered_map<VkImageView, VkImage> trace_views_;
+  std::unordered_map<VkRenderPass, TraceAttachment> trace_passes_;
+  std::unordered_map<VkFramebuffer, VkImage> trace_buffers_;
+
+  void BeginTrace(TracePass& trace, const VkRenderPassBeginInfo& info) {
+    trace = {};
+    const auto attachment = trace_passes_.find(info.renderPass);
+    const auto fb = trace_buffers_.find(info.framebuffer);
+    if (attachment == trace_passes_.end() || fb == trace_buffers_.end()) return;
+    trace.image = fb->second;
+    trace.attachment = attachment->second;
+    trace.before = acquisitions_.empty();
+    trace.covered = census_.Covers(info.renderArea.extent);
+    if (trace.attachment.load == VK_ATTACHMENT_LOAD_OP_CLEAR && info.pClearValues
+        && trace.attachment.index < info.clearValueCount)
+      trace.clear = info.pClearValues[trace.attachment.index].depthStencil.depth;
+  }
+
+  void EndTrace(const TracePass& trace, const Pass& pass) {
+    stats_.all_draws += trace.draws;
+    const auto it = trace_images_.find(trace.image);
+    if (it == trace_images_.end()) return;
+    auto& target = it->second;
+    target.draws += trace.draws;
+    if (trace.covered) target.covered += trace.draws;
+    if (trace.before) target.before += trace.draws;
+    if (pass.image == trace.image) target.eligible += trace.draws;
+    if (trace.clear) {
+      ++target.clears;
+      const auto direction = Census::ReversedFromClear(*trace.clear);
+      target.direction = !direction ? 0u : (*direction ? 2u : 1u);
+    }
+    if (trace.draws >= target.longest) {
+      target.longest = trace.draws;
+      target.load = trace.attachment.load;
+      target.store = trace.attachment.store;
+      target.layout = trace.attachment.layout;
+      target.final_layout = trace.attachment.final_layout;
+    }
+    if (target.covered > stats_.peak.covered || (target.covered == stats_.peak.covered && target.draws >= stats_.peak.draws))
+      stats_.peak = target;
+  }
 #endif
   uint64_t target_ = 0, queue_ = 0, serial_ = 0;
   VkExtent2D extent_{};
@@ -279,6 +338,10 @@ class DepthSource {
     std::lock_guard lock(mutex_);
     const auto request = probe.request;
     probe = stats_;
+    stats_.peak = {};
+    stats_.all_draws = 0;
+    for (auto& [_, item] : trace_images_)
+      item = {.width = item.width, .height = item.height, .format = item.format, .samples = item.samples, .usage = item.usage};
     probe.request = request;
     probe.active = target_ && request.chain == target_ && request.queue == queue_;
     probe.images = static_cast<uint32_t>(images_.size());
@@ -357,6 +420,10 @@ class DepthSource {
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (info->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) {
       std::lock_guard lock(mutex_);
+      try {
+        trace_images_[*image] = {.width = info->extent.width, .height = info->extent.height,
+            .format = static_cast<uint32_t>(info->format), .samples = static_cast<uint32_t>(info->samples), .usage = info->usage};
+      } catch (...) {}
       ++stats_.created;
       if (info->samples != VK_SAMPLE_COUNT_1_BIT) ++stats_.multisampled;
       if (!(info->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) ++stats_.no_transfer;
@@ -383,11 +450,22 @@ class DepthSource {
 
   void ImageDestroyed(VkDevice, VkImage image, const VkAllocationCallbacks*) {
     std::lock_guard lock(mutex_);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    trace_images_.erase(image);
+#endif
     auto previous = images_.extract(image);
     if (previous) census_.Forget(previous.mapped().key);
   }
 
   void ViewCreated(VkDevice, const VkImageViewCreateInfo* info, const VkAllocationCallbacks*, VkImageView* view) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (info->subresourceRange.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
+      std::lock_guard lock(mutex_);
+      try {
+        if (trace_images_.contains(info->image)) trace_views_[*view] = info->image;
+      } catch (...) {}
+    }
+#endif
     if (!scene::NativeDepthPassFormat(info->format)) return;
     std::lock_guard lock(mutex_);
     if (images_.contains(info->image)) views_[*view] = {info->image, info->format, info->subresourceRange};
@@ -395,6 +473,9 @@ class DepthSource {
 
   void ViewDestroyed(VkDevice, VkImageView view, const VkAllocationCallbacks*) {
     std::lock_guard lock(mutex_);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    trace_views_.erase(view);
+#endif
     views_.erase(view);
   }
 
@@ -402,6 +483,17 @@ class DepthSource {
   void PassCreated(VkDevice, const Info* info, const VkAllocationCallbacks*, VkRenderPass* pass) {
     const auto declared = scene::ClassicDepthPass(*info);
 #if defined(NR_NEXUS_DEV_CONTROL)
+    for (uint32_t i = 0; i < info->subpassCount; ++i) {
+      const auto* ref = info->pSubpasses[i].pDepthStencilAttachment;
+      if (!ref || ref->attachment >= info->attachmentCount) continue;
+      const auto& a = info->pAttachments[ref->attachment];
+      std::lock_guard lock(mutex_);
+      try {
+        trace_passes_[*pass] = {ref->attachment, static_cast<uint32_t>(a.loadOp), static_cast<uint32_t>(a.storeOp),
+            static_cast<uint32_t>(ref->layout), static_cast<uint32_t>(a.finalLayout)};
+      } catch (...) {}
+      break;
+    }
     for (uint32_t i = 0; i < info->attachmentCount; ++i) {
       const auto& attachment = info->pAttachments[i];
       if (!scene::NativeDepthPassFormat(attachment.format)) continue;
@@ -418,6 +510,9 @@ class DepthSource {
 
   void PassDestroyed(VkDevice, VkRenderPass pass, const VkAllocationCallbacks*) {
     std::lock_guard lock(mutex_);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    trace_passes_.erase(pass);
+#endif
     passes_.erase(pass);
   }
 
@@ -425,12 +520,23 @@ class DepthSource {
     if (!info->pAttachments || (info->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT)) return;
     std::lock_guard lock(mutex_);
     const auto views = std::span(info->pAttachments, info->attachmentCount);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    if (const auto at = trace_passes_.find(info->renderPass); at != trace_passes_.end() && at->second.index < views.size()) {
+      const auto view = trace_views_.find(views[at->second.index]);
+      try {
+        if (view != trace_views_.end()) trace_buffers_[*fb] = view->second;
+      } catch (...) {}
+    }
+#endif
     if (std::ranges::any_of(views, [&](auto view) { return views_.contains(view); }))
       framebuffers_[*fb].assign(views.begin(), views.end());
   }
 
   void FramebufferDestroyed(VkDevice, VkFramebuffer fb, const VkAllocationCallbacks*) {
     std::lock_guard lock(mutex_);
+#if defined(NR_NEXUS_DEV_CONTROL)
+    trace_buffers_.erase(fb);
+#endif
     framebuffers_.erase(fb);
   }
 
@@ -500,6 +606,7 @@ class DepthSource {
     pass = {};
     const auto& area = info->renderArea;
 #if defined(NR_NEXUS_DEV_CONTROL)
+    BeginTrace(record->second->trace, *info);
     ++stats_.begins;
     if (census_.Covers(area.extent)) {
       ++stats_.covered;
@@ -576,6 +683,7 @@ class DepthSource {
       previous = command;
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
+    record->trace.draws += draws;
     if (record->pass.before) record->pass.before_draws += draws;
 #endif
     if (record->pass.image) record->pass.use.draws += draws;
@@ -599,6 +707,7 @@ class DepthSource {
     auto& recording = *it->second;
     const auto pass = std::exchange(recording.pass, Pass{});
 #if defined(NR_NEXUS_DEV_CONTROL)
+    EndTrace(std::exchange(recording.trace, TracePass{}), pass);
     stats_.before_draws += pass.before_draws;
 #endif
     if (!pass.image || pass.frame != Interval()) return;

@@ -273,6 +273,41 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   Check(query(&probe.request, sizeof(probe)) && probe.created && probe.samples == 1 && probe.usage == create.usage
             && probe.matched == 2 && probe.draws == 256 && probe.clears == 2 && probe.snapshots == 1
             && probe.submitted == 2 && probe.leased == 1, "probe reports only the accepted lease and actual submissions");
+  // A busy, ineligible depth attachment should win only the diagnostic sample.
+  auto multi = create;
+  multi.samples = VK_SAMPLE_COUNT_4_BIT;
+  multi.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+  VkImage multi_image{};
+  DEPTH_D(CreateImage)(device1, &multi, nullptr, &multi_image);
+  auto multi_named = named;
+  multi_named.image = multi_image;
+  VkImageView multi_view{};
+  DEPTH_D(CreateImageView)(device1, &multi_named, nullptr, &multi_view);
+  auto multi_attachment = desc;
+  multi_attachment.samples = multi.samples;
+  auto multi_info = render;
+  multi_info.pAttachments = &multi_attachment;
+  VkRenderPass multi_pass{};
+  DEPTH_D(CreateRenderPass)(device1, &multi_info, nullptr, &multi_pass);
+  auto multi_framebuffer = framebuffer;
+  multi_framebuffer.renderPass = multi_pass;
+  multi_framebuffer.pAttachments = &multi_view;
+  VkFramebuffer multi_fb{};
+  DEPTH_D(CreateFramebuffer)(device1, &multi_framebuffer, nullptr, &multi_fb);
+  const VkCommandBufferBeginInfo multi_begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  DEPTH_D(BeginCommandBuffer)(command, &multi_begin);
+  const VkClearValue multi_clear{.depthStencil = {1.f, 0}};
+  const VkRenderPassBeginInfo multi_start{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+      .renderPass = multi_pass, .framebuffer = multi_fb, .renderArea = {.extent = {1920, 1080}},
+      .clearValueCount = 1, .pClearValues = &multi_clear};
+  DEPTH_D(CmdBeginRenderPass)(command, &multi_start, VK_SUBPASS_CONTENTS_INLINE);
+  for (unsigned i = 0; i < 256; ++i) DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
+  DEPTH_D(CmdEndRenderPass)(command);
+  execute(queue1);
+  Check(query(&probe.request, sizeof(probe)) && probe.peak.samples == 4 && probe.peak.usage == multi.usage
+            && probe.peak.draws == 256 && probe.peak.covered == 256 && probe.peak.before == 256 && !probe.peak.eligible
+            && probe.peak.direction == 1 && probe.peak.clears == 1 && !seal().lease && copies == 1,
+        "MSAA depth without transfer source is recorded only in diagnostics");
 #endif
   record();
   execute(peer);
