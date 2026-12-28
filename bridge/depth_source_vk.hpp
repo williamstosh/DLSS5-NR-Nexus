@@ -148,14 +148,14 @@ inline VulkanScene SealScene(reshade::api::command_queue* queue, reshade::api::s
     }
   };
   VulkanScene scene;
+  scene.raster = {.uv = {raster.jitter_u, raster.jitter_v},
+      .known = (audit.facts & Audit::JITTER_KNOWN) != 0 || raster.jitter_u != 0.f || raster.jitter_v != 0.f,
+      .mixed = (audit.facts & Audit::JITTER_MIXED) != 0};
   if (auto lease = hold(request.lease)) {
     scene.depth = {.buffer = std::bit_cast<VkBuffer>(request.buffer), .format = static_cast<VkFormat>(request.format),
         .extent = {request.width, request.height}, .row_bytes = request.row_bytes, .reversed = request.reversed != 0,
         .generation = request.generation, .hold = std::move(lease), .camera = extended.camera,
-        .raster_jitter_uv = {raster.jitter_u, raster.jitter_v}, .key = audit.depth_key,
-        .reversed_known = (audit.facts & Audit::DIRECTION_KNOWN) != 0,
-        .jitter_known = (audit.facts & Audit::JITTER_KNOWN) != 0 || raster.jitter_u != 0.f || raster.jitter_v != 0.f,
-        .jitter_mixed = (audit.facts & Audit::JITTER_MIXED) != 0};
+        .key = audit.depth_key, .reversed_known = (audit.facts & Audit::DIRECTION_KNOWN) != 0};
   }
   const auto& other = audit.other_depth;
   if (auto lease = hold(other.lease)) {

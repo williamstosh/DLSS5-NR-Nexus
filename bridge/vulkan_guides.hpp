@@ -24,9 +24,8 @@ struct VulkanDepth {
   uint64_t generation = 0;
   std::shared_ptr<void> hold;
   SceneProjection camera;
-  std::array<float, 2> raster_jitter_uv{};
   uint64_t key = 0;
-  bool reversed_known = false, jitter_known = false, jitter_mixed = false;
+  bool reversed_known = false;
 };
 
 // Cropped, unmodified float channels. The consumer must audit the encoding
@@ -40,11 +39,19 @@ struct VulkanMotionCandidate {
   std::shared_ptr<void> hold;
 };
 
+// The WSI observes the game's draws, independently of a successful D
+// export. It does not receive an SDK reset or an SDK jitter declaration.
+struct VulkanRaster {
+  std::array<float, 2> uv{};
+  bool known = false, mixed = false;
+};
+
 struct VulkanScene {
   VulkanDepth depth;
   VulkanMotionCandidate motion;
   VulkanDepth other_depth;
   VulkanMotionCandidate other_motion;
+  VulkanRaster raster;
 };
 
 }  // namespace renodx::addons::dlss5::bridge

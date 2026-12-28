@@ -215,6 +215,9 @@ struct Sink {
   ComPtr<ID3D12Resource> other_depth, other_motion;
   HANDLE other_depth_handle = nullptr, other_motion_handle = nullptr;
   SceneSupplement facts;
+  std::array<float, 2> phase_uv{};
+  uint64_t sequence = 0;
+  uint64_t CurrentSequence() const noexcept { return sequence; }
   bool published_reversed = false;
   CaptureSlot slot;
   bool busy = false;
@@ -310,6 +313,7 @@ struct Sink {
     published_depth = 0;
     published_motion = 0;
     facts = {};
+    phase_uv = {};
     ++published;
     return true;
   }
@@ -334,7 +338,7 @@ struct Sink {
                  SceneSupplement extra) {
     const bool ok = key ? Publish12(completed, generation, reversed, dx, width, height, key)
                         : Publish12(completed, generation, reversed);
-    if (extra.jitter_known) Check(phase[0] == 0.f && phase[1] == 0.f, "known zero phase");
+    phase_uv = phase;
     facts = extra;
     return ok;
   }
@@ -483,6 +487,7 @@ int main(int argc, char** argv) {
         }
         for (uint32_t frame = 0; frame < 7; ++frame) {
           const auto expected_frames = (frame > 2 ? frame - 1 : frame);
+          sink.sequence = 100 + 3 * frame;  // Distinguish an actual source receipt from arithmetic sequence - 1.
           // Reacquire the same imports after the failed WSI present before
           // exercising replacement. A new generation would mask stale data.
           if (frame == (snapshot.handle ? 4u : 3u)) {
@@ -555,7 +560,6 @@ int main(int argc, char** argv) {
           if (candidate.buffer) {
             pattern.input.key = 91;
             pattern.input.reversed_known = true;
-            pattern.input.jitter_known = true;
             alternate = pattern;
             alternate.input.key = alternate.input.generation = 92;
             alternate.input.reversed = !pattern.input.reversed;
@@ -564,7 +568,11 @@ int main(int argc, char** argv) {
             side.generation = 93;
             side.extent.width = WIDTH - 1;
           }
-          Check(source.Present(&queue, &window, &sink, pattern.input, shader, candidate, alternate.input, side), "record transfer");
+          const VulkanRaster raster{
+              .uv = frame == 5 ? std::array{.001f, -.002f} : std::array<float, 2>{},
+              .known = frame == 1 || frame == 5, .mixed = frame == 4};
+          Check(source.Present(&queue, &window, &sink, pattern.input, shader, candidate, alternate.input, side, raster),
+                "record transfer");
           side.hold.reset();
           candidate.hold.reset();
           if (candidate.buffer) Check(!motion_lease.expired(), "pending transfer owns the observed motion lease");
@@ -623,11 +631,18 @@ int main(int argc, char** argv) {
             Check(!std::memcmp(row, data.data() + y * stride, stride), "pixel mismatch");
           });
           Check(sink.published_depth == pattern.input.generation, "missing or stale depth receipt");
+          Check(sink.facts.jitter_known == raster.known && sink.phase_uv == raster.uv
+                    && sink.facts.jitter_mixed == raster.mixed && !sink.facts.jitter_declared && !sink.facts.reset,
+                "submitted phase, including zero, mixed and without any depth lease");
+          if (frame && (pattern.input.buffer || raster.known || raster.mixed)) {
+            Check(sink.facts.reference == sink.sequence - 3, "source reference survives a skipped WSI delivery");
+          }
           Check(sink.published_motion == candidate.generation, "missing motion or stale candidate after cancellation");
           if (candidate.buffer) {
             Check(sink.facts.depth_key == 91 && sink.facts.reversed_known && sink.facts.jitter_known
                       && !sink.facts.jitter_declared && !sink.facts.jitter_mixed && sink.facts.other_depth_key == 92
-                      && sink.facts.other_motion_key == 93 && sink.facts.other_width == WIDTH - 1
+                      && sink.facts.other_motion_key == 93 && sink.facts.other_reference == sink.facts.reference
+                      && sink.facts.other_width == WIDTH - 1
                       && sink.facts.other_depth_width == WIDTH && sink.facts.other_depth_height == HEIGHT
                       && sink.facts.other_reversed_known && sink.facts.other_reversed == alternate.input.reversed,
                   "alternate fields, directions and zero phase at the color receipt");

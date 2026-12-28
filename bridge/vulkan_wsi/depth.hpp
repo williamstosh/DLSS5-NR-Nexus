@@ -84,7 +84,6 @@ class DepthSource {
     VkImage camera_depth{};
     VkOffset2D camera_origin{};
     uint64_t camera_call = 0, camera_pass = 0;
-    motion_policy::JitterUse raster;
 #if defined(NR_NEXUS_DEV_CONTROL)
     uint32_t source_samples = 0;
     DepthProbe::Attempt attempt{};
@@ -627,6 +626,10 @@ class DepthSource {
     const Observation* best = nullptr;
     size_t best_end = 0;
     const Observation* best_motion = nullptr;
+    // A submitted DXVK viewport shift is a property of the scene, not
+    // the lease returned by the optional depth copy.
+    motion_policy::JitterUse measured;
+    VkExtent2D raster_extent{};
     Census::Pool motions;
     const auto rank = [&](const Observation& candidate) {
       return std::make_tuple(MotionRank(candidate.use.key, candidate.format), candidate.draws);
@@ -643,6 +646,15 @@ class DepthSource {
         }
         if (!want_depth_) continue;
         uses.push_back(observation.use);
+        if (raster && census_.Selected(observation.use.key)) {
+          const auto& use = observation.use;
+          if (use.clear) measured = {};
+          if (use.jitter.moved || use.jitter.still) {
+            measured.Add(use.jitter.moved, use.jitter.still, use.jitter.step);
+            measured.steps |= use.jitter.steps;
+            raster_extent = use.extent;
+          }
+        }
 #if defined(NR_NEXUS_DEV_CONTROL)
         selection.Consider(*batch, observation);
 #endif
@@ -701,9 +713,9 @@ class DepthSource {
       if (best) {
         audit->depth_key = best->use.key;
         if (main_direction) audit->facts |= AuditRequest::DIRECTION_KNOWN;
-        if (best->raster.Mixed()) audit->facts |= AuditRequest::JITTER_MIXED;
-        else if (best->raster.step || (census_.Moving() && best->raster.still)) audit->facts |= AuditRequest::JITTER_KNOWN;
       }
+      if (measured.Mixed()) audit->facts |= AuditRequest::JITTER_MIXED;
+      else if (measured.step || measured.still) audit->facts |= AuditRequest::JITTER_KNOWN;
     }
     // A serial is attached only to this exact depth copy. The observer
     // sees the original multisampled image even when the copy used a resolve.
@@ -719,11 +731,11 @@ class DepthSource {
     camera.Finish(extent_, (camera_pass ? best->camera_depth : VK_NULL_HANDLE), camera_pass);
     census_.Advance(extent_, false, uses);
     raster_pipelines.Enable(move);
-    census_.PlanRaster(raster_pipelines.Active(), false, best && best->raster.Mixed());
-    if (raster && best && best->raster.step && !best->raster.Mixed()) {
-      const auto offset = motion_policy::JitterOf(best->raster.step);
-      raster->jitter_u = offset.x / best->use.extent.width;
-      raster->jitter_v = offset.y / best->use.extent.height;
+    census_.PlanRaster(raster_pipelines.Active(), false, measured.Mixed());
+    if (raster && measured.step && !measured.Mixed()) {
+      const auto offset = motion_policy::JitterOf(measured.step);
+      raster->jitter_u = offset.x / raster_extent.width;
+      raster->jitter_v = offset.y / raster_extent.height;
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     stats_.submitted += static_cast<uint32_t>(uses.size());
@@ -747,7 +759,7 @@ class DepthSource {
       *motion = lease(*best_motion);
     }
     if (other_motion) audit->other_motion = lease(*other_motion);
-    if (!best) return best_motion != nullptr;
+    if (!best) return best_motion || (audit && (measured.moved || measured.still));
     if (other_depth) {
       audit->other_depth = lease(*other_depth);
       const auto other_direction = direction(*other_depth, other_end);
@@ -1449,7 +1461,7 @@ class DepthSource {
     if (copy.wanted && copy.reversed) ++stats_.directed;
 #endif
     auto& observed = Observe(recording, pass.frame, {.use = pass.use, .format = pass.format,
-        .draws = copy.draws, .reversed = copy.reversed, .raster = copy.jitter});
+        .draws = copy.draws, .reversed = copy.reversed});
     if (copy.wanted && (compare_ || !census_.OtherDepth(pass.use.key))) {
       record_snapshot(pass, observed);
 #if defined(NR_NEXUS_DEV_CONTROL)

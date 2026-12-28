@@ -174,6 +174,8 @@ class VulkanSource {
   VulkanDepthExport depth_, other_depth_;
   VulkanDepthExport::Support depth_support_;
   CaptureSlot pending_{};
+  VulkanRaster pending_raster_;
+  uint64_t source_sequence_ = 0, reference_ = 0, pending_reference_ = 0;
   uint64_t immediate_ = 0;
   Route route_ = Route::NONE;
   CopyPhase phase_ = CopyPhase::IDLE;
@@ -340,6 +342,8 @@ class VulkanSource {
     device_ = VK_NULL_HANDLE;
     queue_ = VK_NULL_HANDLE;
     swapchain_ = 0;
+    source_sequence_ = reference_ = pending_reference_ = 0;
+    pending_raster_ = {};
     pool_ = VK_NULL_HANDLE;
     pending_ = {};
     immediate_ = 0;
@@ -380,7 +384,7 @@ class VulkanSource {
   bool Present(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, Sink* sink,
                const VulkanDepth& depth = {}, std::span<const uint8_t> shader = {},
                const VulkanMotionCandidate& motion = {}, const VulkanDepth& other_depth = {},
-               const VulkanMotionCandidate& other_motion = {}) {
+               const VulkanMotionCandidate& other_motion = {}, VulkanRaster raster = {}) {
     using namespace reshade::api;
     if (!queue || !swapchain || !sink || !Poll()
         || (queue->get_type() & command_queue_type::graphics) == 0
@@ -594,6 +598,16 @@ class VulkanSource {
       failed_ = false;
     }
     if (native != device_ || owner != queue_ || swapchain->get_native() != swapchain_) return false;
+    // The game's vectors refer to the preceding source image, even if
+    // that image could not acquire a transport slot. Ignore retries of
+    // the same Present and never count a Carrier or generated frame.
+    if constexpr (requires { sink->CurrentSequence(); }) {
+      const auto sequence = sink->CurrentSequence();
+      if (source_sequence_ != sequence) {
+        reference_ = source_sequence_ < sequence ? source_sequence_ : 0;
+        source_sequence_ = sequence;
+      }
+    }
     // ReShade omits finish_present on WSI errors. Never publish that frame
     // under the next frame's identity, or cancel before its actual GPU tail.
     if (phase_ != CopyPhase::IDLE) {
@@ -797,6 +811,8 @@ class VulkanSource {
       }
     }
     pending_ = slot;
+    pending_raster_ = raster;
+    pending_reference_ = reference_;
     immediate_ = commands->get_native();
     phase_ = CopyPhase::RECORDED;
     return true;
@@ -836,7 +852,7 @@ class VulkanSource {
     const bool reversed = entry.depth.source.reversed;
     // Poll may retire the import and release the source lease.
     const auto camera = entry.depth.source.camera;
-    const auto raster = entry.depth.source.raster_jitter_uv;
+    const auto raster = pending_raster_.uv;
     const auto motion_key = entry.motion.source.generation;
     const auto motion_format = temporal_backend::vulkan::VelocityFormat(entry.motion.source.format).view;
     const auto motion_extent = entry.motion.source.extent;
@@ -848,8 +864,9 @@ class VulkanSource {
     const auto& second_m = entry.other_motion.source;
     facts.depth_key = z.key;
     facts.reversed_known = z.reversed_known;
-    facts.jitter_known = z.jitter_known;
-    facts.jitter_mixed = z.jitter_mixed;
+    facts.reference = pending_reference_;
+    facts.jitter_known = pending_raster_.known;
+    facts.jitter_mixed = pending_raster_.mixed;
     if (second_z.generation) {
       facts.other_depth_key = second_z.key;
       facts.other_reversed = second_z.reversed;
@@ -859,6 +876,7 @@ class VulkanSource {
       facts.other_depth_height = normalized.Height;
     }
     if (second_m.generation) {
+      facts.other_reference = pending_reference_;
       facts.other_motion_key = second_m.generation;
       facts.other_motion_format = temporal_backend::vulkan::VelocityFormat(second_m.format).view;
       facts.other_width = second_m.extent.width;
@@ -869,7 +887,8 @@ class VulkanSource {
       sink->Publish12(slot, generation, reversed, motion_format, motion_extent.width, motion_extent.height,
                       motion_key, camera, raster, facts);
     }) {
-      if (generation || motion_key || facts.other_depth_key || facts.other_motion_key) {
+      if (generation || motion_key || facts.other_depth_key || facts.other_motion_key
+          || facts.jitter_known || facts.jitter_mixed) {
         return sink->Publish12(slot, generation, reversed, motion_format, motion_extent.width, motion_extent.height,
                                motion_key, camera, raster, facts);
       }
