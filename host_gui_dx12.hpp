@@ -176,20 +176,23 @@ static HRESULT STDMETHODCALLTYPE OnCreateGraphicsPipeline(
   const auto caller_address = _ReturnAddress();
   const auto create = reinterpret_cast<CreateGraphicsPipeline>(create_graphics_pipeline);
   const auto result = create(device, description, iid, output);
-  if (FAILED(result) || output == nullptr || *output == nullptr || description == nullptr
+  // A stranded detour must only forward after the host has disconnected.
+  if (!pipeline_host || FAILED(result) || output == nullptr || *output == nullptr || description == nullptr
       || iid != __uuidof(ID3D12PipelineState) || !IsStockGui(*description)) return result;
 #if defined(NR_NEXUS_DEV_CONTROL)
   gui_clone.store("module", std::memory_order_relaxed);
 #endif
   HMODULE caller = nullptr;
-  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                          reinterpret_cast<LPCWSTR>(caller_address), &caller)
-      || caller != pipeline_host) return result;
+  const bool direct = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                         reinterpret_cast<LPCWSTR>(caller_address), &caller) && caller == pipeline_host;
   auto precision = *description;
   std::array<uint32_t, 611> sdr_shader;
   if (precision.RTVFormats[0] == DXGI_FORMAT_R10G10B10A2_UNORM) {
+    if (!direct) return result;
     precision.RTVFormats[0] = HDR_LAYER_FORMAT;
   } else {
+    // A forwarding device can change the caller. SDR verifies the stock
+    // shader itself; only the PSO bound inside the host GUI draw is used.
 #if defined(NR_NEXUS_DEV_CONTROL)
     gui_clone.store("shader", std::memory_order_relaxed);
 #endif
@@ -200,6 +203,9 @@ static HRESULT STDMETHODCALLTYPE OnCreateGraphicsPipeline(
     precision.BlendState.IndependentBlendEnable = TRUE;
     precision.BlendState.RenderTarget[1] = precision.BlendState.RenderTarget[0];
   }
+  auto* original = static_cast<ID3D12PipelineState*>(*output);
+  UINT existing = 0;
+  if (SUCCEEDED(original->GetPrivateData(PRECISION_GUI_PSO, &existing, nullptr))) return result;
   // A cached blob is tied to the original descriptor, including RTV format.
   precision.CachedPSO = {};
   ComPtr<ID3D12PipelineState> clone;
@@ -207,9 +213,9 @@ static HRESULT STDMETHODCALLTYPE OnCreateGraphicsPipeline(
   gui_clone.store("create", std::memory_order_relaxed);
 #endif
   if (SUCCEEDED(create(device, &precision, IID_PPV_ARGS(&clone)))) {
-    static_cast<ID3D12PipelineState*>(*output)->SetPrivateDataInterface(PRECISION_GUI_PSO, clone.Get());
+    [[maybe_unused]] const auto attached = original->SetPrivateDataInterface(PRECISION_GUI_PSO, clone.Get());
 #if defined(NR_NEXUS_DEV_CONTROL)
-    gui_clone.store("created", std::memory_order_relaxed);
+    gui_clone.store(SUCCEEDED(attached) ? "attached" : "attach_failed", std::memory_order_relaxed);
 #endif
   }
   return result;

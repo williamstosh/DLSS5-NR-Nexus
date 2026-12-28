@@ -818,6 +818,25 @@ int wmain(int argc, wchar_t** argv) {
       }
     }
   }
+  // The call still comes from this executable, but the installed host now
+  // differs. Reuse the real stock or synthetic shader and full pixel checks.
+  if (!UninstallPipelineCapture() || !InstallPipelineCapture(device.Get(), GetModuleHandleW(L"kernel32.dll"))) return 1;
+  if (!CheckFormat(device.Get(), queue.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, true, false, shader_directory)) {
+    std::fprintf(stderr, "failed forwarded BGRA GUI capture\n");
+    passed = false;
+  }
+  {
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> original;
+    ComPtr<ID3D12Resource> vertices;
+    UINT bytes = 0;
+    if (!CreateGuiDraw(device.Get(), DXGI_FORMAT_R10G10B10A2_UNORM, shader_directory, 0x40000000u,
+                       root.GetAddressOf(), original.GetAddressOf(), vertices.GetAddressOf())
+        || !original || SUCCEEDED(original->GetPrivateData(internal::PRECISION_GUI_PSO, &bytes, nullptr))) {
+      std::fprintf(stderr, "forwarded R10 GUI must only return the original PSO\n");
+      passed = false;
+    }
+  }
   ComPtr<ID3D12InfoQueue> messages;
   if (SUCCEEDED(device.As(&messages))) {
     for (UINT64 index = 0; index < messages->GetNumStoredMessages(); ++index) {
