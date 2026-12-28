@@ -1641,6 +1641,10 @@ inline ID3D12Resource* DecodeVelocityVk(std::shared_ptr<bridge::MotionAuditRing1
       .camera = camera};
   audit->SetReadingLayout({.route = scene_feed::ReadingLayout::Route::VULKAN, .depth = native.depth.format,
       .same_grid = native.depth.extent.width == size.width && native.depth.extent.height == size.height});
+  // The color import keeps the whole swapchain image. Each attachment
+  // snapshot has already moved its render area to the texture origin.
+  audit->SetSourceView(DXGI_FORMAT_UNKNOWN, frame.visible_x, frame.visible_y,
+                       frame.visible_width, frame.visible_height, false);
   auto* decoded = audit->Record(device, frame.commands, frame.color, velocity, velocity ? native.candidate_key : 0, frame.source_sequence,
                                 frame.reset ? 0 : native.reference_sequence, frame.slot, complete, signal,
                                 size.width, size.height, frame.color_state, read,
