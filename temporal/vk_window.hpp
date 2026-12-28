@@ -1409,8 +1409,7 @@ inline bool CreateTemporalSwapchain(void*, const vulkan_backend::Device* device,
       *result = VK_ERROR_INITIALIZATION_FAILED;
       return true;
     }
-    const bool estimate_nr = TemporalGuideEstimationEnabled() && window->nr_capable && enabled.load(std::memory_order_relaxed)
-        && (hook_point.load(std::memory_order_relaxed) == kHookPresent || LiteAutomatic())
+    const bool estimate_nr = TemporalGuideEstimationEnabled() && window->nr_capable && PresentNrRequested()
         && !NrYieldsToForeign();
     if (window->proxy != nullptr || estimate_nr || (window->dlaa_color && window->module != nullptr
         && window->dlaa_device == temporal::vulkan::DlaaDeviceAvailability::READY
@@ -1900,8 +1899,7 @@ inline VkResult AroundHostPresent(PFN_vkQueuePresentKHR real, VkQueue queue, con
   if (device == nullptr || queue != device->dispatch.game_queue || device->dispatch.submit == nullptr) {
     return real(queue, original);
   }
-  const bool nr = enabled.load(std::memory_order_relaxed)
-      && (hook_point.load(std::memory_order_relaxed) == kHookPresent || LiteAutomatic());
+  const bool nr = PresentNrRequested();
   const bool fg = VulkanFgRequested();
   const bool request_dlaa = PresentSrRequested() && !NrYieldsToForeign();
   if (!nr && !fg && !request_dlaa) return real(queue, original);
@@ -2573,7 +2571,7 @@ inline const vulkan_backend::Services PRESENT_SERVICES{
           return window != nullptr && window->proxy != nullptr;
         });
         const bool all_observed = std::ranges::all_of(windows, [](const auto& window) { return window != nullptr; });
-        if (!has_proxy && (!all_observed || !enabled.load(std::memory_order_relaxed) || (hook_point.load() != kHookPresent && !LiteAutomatic()))) {
+        if (!has_proxy && (!all_observed || !PresentNrRequested())) {
           // An unsplit native batch never reaches PresentTemporalFrame.
           for (uint32_t i = 0; i < info->swapchainCount; ++i) {
             const auto& window = windows[i];

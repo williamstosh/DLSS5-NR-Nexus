@@ -4028,10 +4028,14 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
             // Exercise the real FFX reader with NR as the only consumer.
             addon::hook_point = addon::kHookUpscaled;
             addon::pass_stage[0] = 0u;
-            Check(!prepare(request), "an Upscaled-only plan has no Present reader");
+            Check(!addon::vk::PresentNrRequested() && !prepare(request), "an Upscaled-only plan has no Present reader");
             addon::pass_stage[0] = 1u;
-            Check(!prepare(request), "a backwards plan does not request an SDK copy");
+            Check(!addon::vk::PresentNrRequested() && !prepare(request), "a backwards plan does not request an SDK copy");
             addon::pass_stage[0] = 3u;
+            addon::temporal_vulkan_present_ready = false;
+            Check(addon::vk::PresentNrRequested() && !prepare(request),
+                  "the host arms mixed Present before a window can accept SDK fields");
+            addon::temporal_vulkan_present_ready = true;
           }
           auto finish = prepare(request);
           Check(bool(finish), "reserve one SDK copy on the active acquisition");

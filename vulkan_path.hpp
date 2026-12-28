@@ -1753,12 +1753,16 @@ inline stage_plan::Plan PresentNrPlan(bool fg_owns_input) noexcept {
   return LiteAutomatic() ? stage_plan::LitePresent(plan) : plan;
 }
 
-inline bool WantsPresentNrGuides() noexcept {
-  if (!enabled.load(std::memory_order_relaxed) || !temporal_vulkan_present_ready.load(std::memory_order_relaxed)) return false;
+inline bool PresentNrRequested() noexcept {
+  if (!enabled.load(std::memory_order_relaxed)) return false;
   // A later pass may consume these inputs. The actual output resolves FG
   // ownership and whether its NR predecessor reached this acquisition.
   const auto plan = PresentNrPlan(false);
   return plan.valid && plan.At(stage_plan::Stage::PRESENT).count != 0;
+}
+
+inline bool WantsPresentNrGuides() noexcept {
+  return temporal_vulkan_present_ready.load(std::memory_order_relaxed) && PresentNrRequested();
 }
 
 inline bool WantsAttachmentDepth() {
