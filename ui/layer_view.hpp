@@ -1,7 +1,7 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #pragma once
 
-#include <include/reshade.hpp>
+#include <include/reshade_api.hpp>
 
 #include <algorithm>
 #include <array>

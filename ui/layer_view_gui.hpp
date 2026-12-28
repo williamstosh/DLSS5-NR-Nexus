@@ -139,18 +139,18 @@ inline void DrawGui(reshade::api::effect_runtime* runtime) {
     surface.reads.push_back(std::move(next));
     read = std::prev(surface.reads.end());
   }
-  const auto* viewport = ImGui::GetMainViewport();
-  if (!viewport) return;
+  const auto display_size = ImGui::GetIO().DisplaySize;
+  if (display_size.x <= 0.f || display_size.y <= 0.f) return;
   gui_work.store(true, std::memory_order_release);
   surface.current = read->preview.get();
   read->pending = true;
-  auto* draw = ImGui::GetBackgroundDrawList(ImGui::GetMainViewport());
+  auto* draw = ImGui::GetBackgroundDrawList(nullptr);
   // This draw is performed with the ordinary ReShade GUI after the model and
   // presentation color work. It never writes its diagnostic texture back.
   const ImU32 tint = request.mode == Mode::ALL
       ? IM_COL32(255, 255, 255, static_cast<int>(request.opacity * 255.f + .5f)) : IM_COL32_WHITE;
-  draw->AddImage(ImTextureRef(static_cast<ImTextureID>(read->view.handle)), viewport->Pos,
-      ImVec2(viewport->Pos.x + viewport->Size.x, viewport->Pos.y + viewport->Size.y),
+  draw->AddImage(ImTextureRef(static_cast<ImTextureID>(read->view.handle)), ImVec2(0.f, 0.f),
+      display_size,
       ImVec2(0.f,0.f), ImVec2(1.f,1.f), tint);
 }
 
