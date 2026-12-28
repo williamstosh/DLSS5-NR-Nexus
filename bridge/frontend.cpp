@@ -104,8 +104,8 @@ struct __declspec(uuid("7509c2cc-48cc-4207-9bdf-7cd3d114bef2")) Output {
     bridge::depth9::FailureReport failures;
     std::array<uint32_t, static_cast<size_t>(Reason::COUNT)> reasons{};
     uint64_t since = 0, generation = 0, first = 0;
-    uint64_t forwarded = 0, color_accepted = 0;
-    uint32_t requested = 0, converted = 0;
+    uint64_t forwarded = 0, color_accepted = 0, busy = 0;
+    uint32_t requested = 0, converted = 0, idle = 0, no_ticket = 0;
   } depth9;
   uint64_t depth_gl_report = 0;
   uint32_t depth_gl_finish_calls = 0, depth_gl_armed = 0;
@@ -505,22 +505,30 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               sink.BeginFrame(window, source_api, color, metadata,
                   path == bridge::Dx9Source::Path::SHARED && source_depth_dx9, qpc);
               ticket = sink.GetDepthTicket(qpc);
-              if (!ticket.sequence) return;
+              if (!ticket.sequence) {
+#if defined(NR_NEXUS_DEV_CONTROL)
+                if (sink.RequestedDepth() == bridge::DepthDemand::NONE) ++output->depth9.idle;
+                else ++output->depth9.no_ticket;
+#endif
+                return;
+              }
               // This also arms the next interval. A busy relay may drop
               // this frame's color, but the game still renders the next frame.
               const auto* page = sink.State();
               candidate = depth9_scope.GetCandidate(page->route.width, page->route.height, sink.RequestedCamera());
+#if defined(NR_NEXUS_DEV_CONTROL)
+              auto& stats = output->depth9;
+              ++stats.requested;
+              ++stats.reasons[static_cast<size_t>(depth9_scope.Selection())];
+              depth9_scope.ReportFailure(stats.failures);
+#endif
             },
             [&](IDirect3DDevice9* device, ID3D11Device* relay, bridge::depth9::Plane& plane) -> bridge::depth9::Ready {
               if (!ticket.sequence) return {};
               auto result = output->dx9.Depth().Convert(device, relay, plane, candidate,
                   source_depth_dx9 == 2 || sink.RequestedDepth() == bridge::DepthDemand::FLOAT32, __bridge_depth_sm3_ps);
 #if defined(NR_NEXUS_DEV_CONTROL)
-              auto& stats = output->depth9;
-              ++stats.requested;
-              ++stats.reasons[static_cast<size_t>(depth9_scope.Selection())];
-              depth9_scope.ReportFailure(stats.failures);
-              if (result.texture) ++stats.converted;
+              if (result.texture) ++output->depth9.converted;
 #endif
               result.before_clear = candidate.snapshot_ticket != 0;
               result.route_generation = ticket.generation;
@@ -684,7 +692,8 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
       const auto source_seq = static_cast<uint64_t>(page->source_sequence);
       if (!stats.since || stats.generation != page->route.generation) {
         stats = {.since = now, .generation = page->route.generation, .first = source_seq,
-                 .forwarded = route_status.depth_pairs_forwarded, .color_accepted = route_status.depth_pairs_color_accepted};
+                 .forwarded = route_status.depth_pairs_forwarded, .color_accepted = route_status.depth_pairs_color_accepted,
+                 .busy = route_status.no_free_slot};
       } else if (now - stats.since >= 1000) {
         const auto n = [&](auto reason) { return stats.reasons[static_cast<size_t>(reason)]; };
         using R = bridge::depth9::SelectionResult;
@@ -694,15 +703,18 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
           "NR-BRIDGE depth9 evidence=cpu_events generation=%llu first=%llu last=%llu requested=%u "
           "borrowed=%u converted=%u paired_forwarded=%llu paired_color_accepted=%llu "
           "no_scope=%u unsupported=%u unarmed=%u no_clear=%u clear_mismatch=%u conflict=%u no_write=%u "
-          "wrong_thread=%u source_changed=%u borrow_failed=%u converter_hr=%08lx",
+          "wrong_thread=%u source_changed=%u borrow_failed=%u converter_hr=%08lx "
+          "relay_busy=%llu idle=%u no_ticket=%u",
           stats.generation, stats.first, source_seq, stats.requested, n(R::BORROWED), stats.converted,
           route_status.depth_pairs_forwarded - stats.forwarded, route_status.depth_pairs_color_accepted - stats.color_accepted,
           n(R::NO_SCOPE), n(R::UNSUPPORTED_DEVICE), n(R::UNARMED), n(R::NO_CLEAR), n(R::UNMATCHED_CLEAR),
-          n(R::CONFLICT), n(R::NO_WRITE), n(R::WRONG_THREAD), n(R::SOURCE_CHANGED), n(R::BORROW_FAILED), output->dx9.Depth().Error());
+          n(R::CONFLICT), n(R::NO_WRITE), n(R::WRONG_THREAD), n(R::SOURCE_CHANGED), n(R::BORROW_FAILED),
+          output->dx9.Depth().Error(), route_status.no_free_slot - stats.busy, stats.idle, stats.no_ticket);
         reshade::log::message(Level::info, text);
         stats.failures.Report(stats.generation, stats.first, source_seq);
         stats = {.since = now, .generation = page->route.generation, .first = source_seq + 1,
-                 .forwarded = route_status.depth_pairs_forwarded, .color_accepted = route_status.depth_pairs_color_accepted};
+                 .forwarded = route_status.depth_pairs_forwarded, .color_accepted = route_status.depth_pairs_color_accepted,
+                 .busy = route_status.no_free_slot};
       }
     }
     if (bridge::depth10::cpu_enabled && api == api::device_api::d3d10 && page) {
