@@ -8090,6 +8090,22 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
           partial(14, false, true, false, sl::INVALID_FLOAT, false, false, absolute);
           Check(fields.reconstructed_motion && fields.native_depth && !fields.discovered_depth,
                 "the native packet's absolute view pair supplies the same raw-Z transform, even with swapped matrices");
+          namespace ffx_camera = ::game_inputs::abi::ffx;
+          ffx_camera::DispatchFrameGenerationPrepareCamera info{
+              .header = {.type = ffx_camera::kDispatchFrameGenerationPrepareCamera},
+              .cameraPosition = {.03125f, 0.f, 0.f}, .cameraUp = {0.f, 1.f, 0.f},
+              .cameraRight = {1.f, 0.f, 0.f}, .cameraForward = {0.f, 0.f, 1.f}};
+          game::ffx::Prepare request{.render = {8, 8}, .near_plane = .125f, .far_plane = 100.f,
+                                     .vertical_fov = 1.5707963f};
+          game::Parameters axes{.inverted = true};
+          game::ffx::BindPrepareCamera(request, 0, axes);
+          Check(!axes.camera, "an ordinary Prepare needs no optional camera extension");
+          game::ffx::Header extra{0, reinterpret_cast<game::ffx::Header*>(&info)};
+          request.header.next = &extra;
+          game::ffx::BindPrepareCamera(request, ffx_camera::kDepthInfinite, axes);
+          Check(axes.camera && axes.camera->view[12] == -.03125f && axes.camera->projection[14] == .125f
+                    && axes.camera->depth_inverted,
+                "a chained FFX camera supplies the SDK's position and inverted infinite lens");
           discovery::SetEnabled(old_discovery);
           companion->record_scene_guides = nullptr;
           shared_plane = video_motion = nullptr;

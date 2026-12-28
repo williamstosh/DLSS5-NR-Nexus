@@ -111,6 +111,38 @@ inline Image CaptureResource(Role role, const Resource& resource, Dimensions reg
   return Capture(role, bound.resource, bound.state, 0, 0, region.width, region.height, !list, list);
 }
 
+// MFG Unlocker game_inputs::FindFfx, restricted to Prepare's optional camera.
+// The SDK owns the chain. Copy only the extension, never retain a pointer to it.
+inline bool ReadPrepareCamera(const Header* chain, ::game_inputs::abi::ffx::DispatchFrameGenerationPrepareCamera& info) noexcept {
+  __try {
+    for (int i = 0; chain && i < 16; ++i, chain = chain->next) {
+      if (chain->type == ::game_inputs::abi::ffx::kDispatchFrameGenerationPrepareCamera) {
+        std::memcpy(&info, chain, sizeof(info));
+        return true;
+      }
+    }
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+  return false;
+}
+
+inline void BindPrepareCamera(const Prepare& request, uint32_t flags, Parameters& params) noexcept {
+  ::game_inputs::abi::ffx::DispatchFrameGenerationPrepareCamera info;
+  if (!ReadPrepareCamera(request.header.next, info)) return;
+  ::game_inputs::Camera camera;
+  const float aspect = static_cast<float>(request.render.width) / request.render.height;
+  if (!::game_inputs::CameraFromAxes(info.cameraPosition, info.cameraUp, info.cameraRight, info.cameraForward,
+          request.vertical_fov, aspect, request.near_plane, request.far_plane, params.inverted,
+          (flags & ::game_inputs::abi::ffx::kDepthInfinite) != 0, camera)) return;
+  auto& current = params.camera.emplace(StreamlineCameraConstants{.jitter_x = params.jitter_x, .jitter_y = params.jitter_y,
+      .depth_inverted = params.inverted, .motion_jittered = params.jittered, .reset = params.reset});
+  for (size_t i = 0; i < current.view.size(); ++i) {
+    current.view[i] = static_cast<float>(camera.view[i]);
+    current.projection[i] = static_cast<float>(camera.projection[i]);
+  }
+}
+
 // Prepare is the last use guaranteed by the game for motion and depth. Take
 // a snapshot on that list, ordered to the presentation queue at submission.
 inline bool Consume(uint64_t generation, void* context, const Header* description) {
@@ -169,6 +201,7 @@ inline bool Consume(uint64_t generation, void* context, const Header* descriptio
       .jitter_x = request.jitter.x, .jitter_y = request.jitter.y, .inverted = (entry.flags & api::INVERTED_DEPTH) != 0,
       .jittered = (entry.flags & api::JITTERED_MOTION) != 0,
       .reset = description->type == sdk::DISPATCH_PREPARE_V2 && request.reset};
+  if (request.header.next) BindPrepareCamera(request, entry.flags, *frame.parameters);
   frame.prepared = true;
   // Configure already assigned this Prepare to the current frontend.
   // A missing tag changes the available fields, not the protocol owner.
