@@ -106,6 +106,8 @@ class DepthSource {
     bool foreign_replay = false, simultaneous = false, early_signal = false;
     Pass pass{}, motion{};
     uint64_t camera_epoch = 0;
+    // A LOAD pass can contribute to the same surviving depth as earlier draws in this recording.
+    std::unordered_map<uint64_t, uint64_t> camera_segments;
     std::vector<std::shared_ptr<Batch>> batches;
 #if defined(NR_NEXUS_DEV_CONTROL)
     TracePass trace;
@@ -123,6 +125,7 @@ class DepthSource {
   std::unordered_map<VkImage, Image> images_;
   std::unordered_map<VkImageView, View> views_;
   std::unordered_map<VkRenderPass, scene::ClassicDepthAttachment> passes_;
+  std::unordered_map<VkRenderPass, std::vector<uint32_t>> depth_discards_;
   std::unordered_map<VkImage, Image> motion_images_;
   std::unordered_map<VkImageView, View> motion_views_;
   std::unordered_map<VkRenderPass, std::vector<MotionAttachment>> motion_passes_;
@@ -839,8 +842,28 @@ class DepthSource {
         }
       }
     }
-    if (!depth && colors.empty()) return;
+    // Some explicit clears or discards cannot themselves supply a depth snapshot.
+    std::vector<uint32_t> discards;
+    if (info->pAttachments && info->pSubpasses) {
+      for (const auto& subpass : std::span(info->pSubpasses, info->subpassCount)) {
+        const auto* ref = subpass.pDepthStencilAttachment;
+        if (!ref || ref->attachment >= info->attachmentCount) continue;
+        const auto& a = info->pAttachments[ref->attachment];
+        if (!scene::NativeDepthPassFormat(a.format)) continue;
+        const bool read_only = ref->layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+            || ref->layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL
+            || ref->layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL
+            || ref->layout == VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
+        const bool retained = a.storeOp == VK_ATTACHMENT_STORE_OP_STORE
+            || (read_only && a.storeOp == VK_ATTACHMENT_STORE_OP_NONE);
+        if ((a.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && retained)
+            || std::ranges::find(discards, ref->attachment) != discards.end()) continue;
+        discards.push_back(ref->attachment);
+      }
+    }
+    if (!depth && colors.empty() && discards.empty()) return;
     std::lock_guard lock(mutex_);
+    if (!discards.empty()) depth_discards_.insert_or_assign(*pass, std::move(discards));
     if (depth) passes_.insert_or_assign(*pass, declared.front());
     if (!colors.empty()) motion_passes_.insert_or_assign(*pass, std::move(colors));
   }
@@ -851,6 +874,7 @@ class DepthSource {
     trace_passes_.erase(pass);
 #endif
     passes_.erase(pass);
+    depth_discards_.erase(pass);
     motion_passes_.erase(pass);
   }
 
@@ -974,10 +998,14 @@ class DepthSource {
     }
 #endif
     const auto interval = Interval();
-    if (!interval || !census_.Covers(area.extent)) return;
-    const auto entry = passes_.find(info->renderPass);
-    const auto motion_pass = (want_motion_ ? motion_passes_.find(info->renderPass) : motion_passes_.end());
-    if ((!want_depth_ || entry == passes_.end()) && motion_pass == motion_passes_.end()) return;
+    const bool covered = interval && census_.Covers(area.extent);
+    const auto entry = covered && want_depth_ ? passes_.find(info->renderPass) : passes_.end();
+    const auto motion_pass = covered && want_motion_ ? motion_passes_.find(info->renderPass) : motion_passes_.end();
+    const bool collect = entry != passes_.end() || motion_pass != motion_passes_.end();
+    auto& segments = record->second->camera_segments;
+    const bool watching = record->second->camera_epoch && record->second->camera_epoch == camera.Epoch();
+    const auto discard = watching && !segments.empty() ? depth_discards_.find(info->renderPass) : depth_discards_.end();
+    if (!collect && discard == depth_discards_.end()) return;
     std::span<const VkImageView> attachments;
     if (const auto fb = framebuffers_.find(info->framebuffer); fb != framebuffers_.end()) {
       attachments = fb->second;
@@ -989,6 +1017,15 @@ class DepthSource {
         break;
       }
     }
+    if (discard != depth_discards_.end()) {
+      for (const auto index : discard->second) {
+        if (index >= attachments.size()) continue;
+        const auto view = views_.find(attachments[index]);
+        if (view == views_.end()) continue;
+        if (const auto image = images_.find(view->second.image); image != images_.end()) segments.erase(image->second.key);
+      }
+    }
+    if (!collect) return;
     if (motion_pass != motion_passes_.end()) {
       for (const auto& a : motion_pass->second) {
         if (a.index >= attachments.size()) continue;
@@ -1034,8 +1071,11 @@ class DepthSource {
         .before = pass.before,
 #endif
     };
-    if (record->second->camera_epoch && record->second->camera_epoch == camera.Epoch())
-      vk_camera::PassBegins(command, pass.image, area.extent.width, area.extent.height);
+    if (watching) {
+      auto& segment = segments[pass.use.key];
+      segment = vk_camera::PassBegins(command, pass.image, area.extent.width, area.extent.height,
+                                     a.load == VK_ATTACHMENT_LOAD_OP_LOAD ? segment : 0);
+    }
     if (a.load == VK_ATTACHMENT_LOAD_OP_CLEAR && info->pClearValues && a.index < info->clearValueCount)
       pass.use.clear = info->pClearValues[a.index].depthStencil.depth;
   }
@@ -1074,12 +1114,13 @@ class DepthSource {
     if (pass.use.draws) {
       Observe(*it->second, pass.frame, {.use = pass.use, .format = pass.format});
       pass.use.draws = 0;
-      // The camera follows the surviving depth, not earlier draws on the
-      // same attachment. Keep the viewport and descriptor bindings intact.
-      if (it->second->camera_epoch && it->second->camera_epoch == camera.Epoch()) {
-        vk_camera::PassEnds(command);
-        vk_camera::PassBegins(command, pass.image, pass.use.extent.width, pass.use.extent.height);
-      }
+    }
+    // With a LOAD, the clear can discard previous geometry even if nothing
+    // has drawn in this render pass yet.
+    if (it->second->camera_epoch && it->second->camera_epoch == camera.Epoch()) {
+      vk_camera::PassEnds(command);
+      it->second->camera_segments[pass.use.key] =
+          vk_camera::PassBegins(command, pass.image, pass.use.extent.width, pass.use.extent.height);
     }
     const float value = depth->clearValue.depthStencil.depth;
     if (Census::ReversedFromClear(value)) {
@@ -1109,6 +1150,7 @@ class DepthSource {
     const auto resource = images_.find(image);
     if (!want_depth_ || !frame || record == recordings_.end() || resource == images_.end()) return;
     const auto& target = resource->second;
+    record->second->camera_segments.erase(target.key);
     const VkExtent2D extent{target.extent.width, target.extent.height};
     if (!census_.Covers(extent)) return;
     const scene::AttachmentDepthUse clear{.key = target.key, .extent = extent, .clear = value->depth};

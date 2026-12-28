@@ -716,8 +716,8 @@ Sample* SampleOf(std::vector<Sample>& samples, const Event& event, const Ref& re
     if (samples.size() >= kSamples)
     {
         if (!event.depth_pass) return nullptr;
-        // Earlier passes have already offered their snapshot. Make space for
-        // the current pass without dropping its own competing constants.
+        // Make space for the current surviving depth segment without
+        // dropping its own competing constants.
         replace = std::find_if(samples.begin(), samples.end(),
             [&](const Sample& sample) { return sample.depth_pass != event.depth_pass; });
         if (replace == samples.end()) return nullptr;
@@ -788,8 +788,9 @@ const Sample* MostDrawn(const std::vector<Sample>& samples, VkImage depth,
 }
 void Size(const Call& call, const Sample& sample, uint32_t& width, uint32_t& height) noexcept
 {
-    width = call.width ? call.width : sample.width;
-    height = call.height ? call.height : sample.height;
+    // A later depth LOAD may copy a different area from the one the camera drew.
+    width = (call.exact_depth && sample.width) || !call.width ? sample.width : call.width;
+    height = (call.exact_depth && sample.height) || !call.height ? sample.height : call.height;
 }
 void LogPlace(const wchar_t* what, const Contender& contender, const SceneCamera& camera) noexcept
 {
@@ -1609,19 +1610,20 @@ void ViewportSet(VkCommandBuffer command, const VkViewport& viewport) noexcept
     recording->viewportKnown = true;
     recording->viewport = viewport;
 }
-void PassBegins(VkCommandBuffer command, VkImage depth, uint32_t width, uint32_t height) noexcept
+uint64_t PassBegins(VkCommandBuffer command, VkImage depth, uint32_t width, uint32_t height, uint64_t previous_segment) noexcept
 {
     Recording* const recording = NotedIn(command);
-    if (!recording) return;
+    if (!recording) return 0;
     recording->inside = true;
     recording->depth = depth;
     recording->depth_pass = gExactDepth.load(std::memory_order_relaxed)
-        ? gPassSequence.fetch_add(1, std::memory_order_relaxed) : 0;
+        ? (previous_segment ? previous_segment : gPassSequence.fetch_add(1, std::memory_order_relaxed)) : 0;
     recording->depthWidth = width;
     recording->depthHeight = height;
     recording->scene = depth && live_policy::SceneSized(width, height, gOutputWidth.load(std::memory_order_relaxed), gOutputHeight.load(std::memory_order_relaxed));
     recording->changed = true;
     recording->last = -1;
+    return recording->depth_pass;
 }
 void PassEnds(VkCommandBuffer command) noexcept
 {

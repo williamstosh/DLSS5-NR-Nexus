@@ -73,8 +73,9 @@ void SetPushed(VkCommandBuffer command, uint32_t set, uint32_t writes, const VkW
 void SetPushed(VkCommandBuffer command, uint32_t set, VkDescriptorUpdateTemplate by, const void* data) noexcept;
 void Pushed(VkCommandBuffer command, uint32_t offset, uint32_t size, const void* values) noexcept;
 void ViewportSet(VkCommandBuffer command, const VkViewport& viewport) noexcept;
-// `depth`: the image the pass draws its depth into, null for none.
-void PassBegins(VkCommandBuffer command, VkImage depth, uint32_t width, uint32_t height) noexcept;
+// `depth`: the image the pass draws its depth into, null for none. The optional segment
+// is from a retained attachment in this recording. Returns its exact-depth scope.
+uint64_t PassBegins(VkCommandBuffer command, VkImage depth, uint32_t width, uint32_t height, uint64_t previous_segment = 0) noexcept;
 void PassEnds(VkCommandBuffer command) noexcept;
 void Drawn(VkCommandBuffer command, uint32_t draws) noexcept;
 void Copied(VkCommandBuffer command, VkBuffer from, VkBuffer to, uint32_t count, const VkBufferCopy* regions) noexcept;

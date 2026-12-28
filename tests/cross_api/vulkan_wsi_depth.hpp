@@ -899,6 +899,84 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
     return extended;
   };
   Check(!seal_camera().camera, "cannot infer a camera before a submitted scene");
+  auto retained_attachments = std::to_array(ms_attachments);
+  retained_attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+  retained_attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+  retained_attachments[0].initialLayout = layout;
+  auto retained_render = ms_render;
+  retained_render.pAttachments = retained_attachments.data();
+  VkRenderPass retained_pass{};
+  DEPTH_D(CreateRenderPass)(device1, &retained_render, nullptr, &retained_pass);
+  constexpr VkRect2D retained_area{{0, 4}, {1920, 1072}};
+  const auto record_retained = [&](bool replace_depth) {
+    const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    DEPTH_D(BeginCommandBuffer)(command, &begin);
+    constexpr VkViewport viewport{0.f, 1080.f, 1920.f, -1080.f, 0.f, 1.f};
+    DEPTH_D(CmdSetViewport)(command, 0, 1, &viewport);
+    const auto bind = [&](uint32_t offset) {
+      DEPTH_D(CmdBindDescriptorSets)(command, VK_PIPELINE_BIND_POINT_GRAPHICS, Make<VkPipelineLayout>(),
+                                    0, 1, &camera_set, 1, &offset);
+    };
+    bind(1024);
+    const VkClearValue clear{.depthStencil = {0.f, 42}};
+    VkRenderPassBeginInfo start{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = ms_pass, .framebuffer = ms_fb, .renderArea = full, .clearValueCount = 1, .pClearValues = &clear};
+    DEPTH_D(CmdBeginRenderPass)(command, &start, VK_SUBPASS_CONTENTS_INLINE);
+    for (unsigned i = 0; i < 128; ++i) DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
+    DEPTH_D(CmdEndRenderPass)(command);
+    start.renderPass = retained_pass;
+    start.renderArea = replace_depth ? full : retained_area;
+    start.clearValueCount = 0;
+    start.pClearValues = nullptr;
+    DEPTH_D(CmdBeginRenderPass)(command, &start, VK_SUBPASS_CONTENTS_INLINE);
+    if (replace_depth) {
+      const VkClearAttachment overwrite{.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .clearValue = clear};
+      const VkClearRect coverage{.rect = full, .layerCount = 1};
+      DEPTH_D(CmdClearAttachments)(command, 1, &overwrite, 1, &coverage);
+    }
+    // The tail records no usable camera data. Only a real full depth clear
+    // removes the geometry recorded by the earlier pass.
+    bind(0);
+    for (unsigned i = 0; i < (replace_depth ? 144u : 1u); ++i) DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
+    DEPTH_D(CmdEndRenderPass)(command);
+    DEPTH_D(EndCommandBuffer)(command);
+    execute(queue1);
+    acquire(chain);
+  };
+  truth::Camera retained_pose{};
+  unsigned retained_answers = 0;
+  std::memset(static_cast<std::byte*>(mapped) + 2048, 0, sizeof(truth::Block));
+  for (uint32_t frame = 0; frame < 96; ++frame) {
+    const auto previous = retained_pose;
+    retained_pose = truth::Step(previous, frame);
+    const auto block = truth::GBufferBlock(retained_pose, previous, false);
+    std::memcpy(static_cast<std::byte*>(mapped) + 3072, block.data(), sizeof(block));
+    const auto copies_before = resolves;
+    record_retained(false);
+    const auto result = seal_camera();
+    if (!result.camera) continue;
+    Check(resolves == copies_before + 2 && result.scene.depth.height == retained_area.extent.height
+              && result.scene.depth.buffer == std::bit_cast<uint64_t>(last_msaa_plane),
+          "the camera is returned with the later LOAD snapshot from the same depth segment");
+    double expected[16]{};
+    truth::Matrix(retained_pose, true, false, false, expected);
+    for (size_t i = 4; i < 8; ++i) expected[i] *= 1080. / retained_area.extent.height;
+    for (size_t i = 0; i < 16; ++i)
+      Check(std::abs(result.camera.world_to_clip[i] - expected[i]) < 1.e-5 * (1. + std::abs(expected[i])),
+            "the retained geometry supplies the current absolute projection");
+    ++retained_answers;
+  }
+  Check(retained_answers > 1, "learn geometry that survives the camera-free LOAD tail");
+  record_retained(true);
+  const auto overwritten = seal_camera();
+  Check(overwritten.scene.depth.lease && overwritten.scene.depth.buffer == std::bit_cast<uint64_t>(last_msaa_plane)
+            && !overwritten.camera,
+        "a full clear before the first tail draw discards even the camera of a prior pass");
+  DEPTH_D(DestroyRenderPass)(device1, retained_pass, nullptr);
+  // Run the single-pass and in-pass-clear cases from a fresh camera search.
+  seal();
+  seal_camera();
   truth::Camera pose{};
   unsigned answers = 0;
   for (uint32_t frame = 0; frame < 96; ++frame) {
@@ -930,7 +1008,7 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
             && probe.lease_samples == 4 && probe.lease_draws == 128 && probe.msaa_resolves == resolves
             && probe.leased_msaa < probe.msaa_resolves && probe.camera_requested && probe.camera_owner
             && probe.camera_active && probe.camera_maps && probe.camera_sets && probe.camera_draws
-            && probe.camera_calls && probe.camera_answers == answers,
+            && probe.camera_calls && probe.camera_answers == answers + retained_answers,
         "actual leased MSAA target, recorded resolves and selected absolute cameras have independent receipts");
 #endif
   const auto last = truth::GBufferBlock(pose, pose, false);

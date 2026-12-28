@@ -46,8 +46,8 @@ diff --git a/source/native/scene_feed/vulkan_camera.cpp b/source/native/scene_fe
 +    if (samples.size() >= kSamples)
 +    {
 +        if (!event.depth_pass) return nullptr;
-+        // Earlier passes have already offered their snapshot. Make space for
-+        // the current pass without dropping its own competing constants.
++        // Make space for the current surviving depth segment without
++        // dropping its own competing constants.
 +        replace = std::find_if(samples.begin(), samples.end(),
 +            [&](const Sample& sample) { return sample.depth_pass != event.depth_pass; });
 +        if (replace == samples.end()) return nullptr;
@@ -74,25 +74,31 @@ diff --git a/source/native/scene_feed/vulkan_camera.cpp b/source/native/scene_fe
 -        if ((!named || sample.depth == depth) && (!best || sample.draws >= best->draws)) best = &sample;
 +        if ((!named || sample.depth == depth) && (!depth_pass || sample.depth_pass == depth_pass)
 +            && (!best || sample.draws >= best->draws)) best = &sample;
-@@ -812 +851 @@
+@@ -752,2 +791,3 @@
+-    width = call.width ? call.width : sample.width;
+-    height = call.height ? call.height : sample.height;
++    // A later depth LOAD may copy a different area from the one the camera drew.
++    width = (call.exact_depth && sample.width) || !call.width ? sample.width : call.width;
++    height = (call.exact_depth && sample.height) || !call.height ? sample.height : call.height;
+@@ -812 +852 @@
 -void SearchEnds(const Call& call)
 +void SearchEnds(const Call& call, uint64_t depth_pass)
-@@ -815 +854 @@
+@@ -815 +855 @@
 -    bool named = false;
 +    bool named = call.exact_depth;
-@@ -816,0 +856,3 @@
+@@ -816,0 +857,3 @@
 +    const auto pick = [&](const Candidate* candidate) {
 +        return MostDrawn(candidate->samples, VK_NULL_HANDLE, false, depth_pass);
 +    };
-@@ -819,2 +861,2 @@
+@@ -819,2 +862,2 @@
 -        if (!candidate.samples.empty() && (!named || candidate.depth == call.depth)) ranked.push_back(&candidate);
 -    const auto draws = [](const Candidate* candidate) { return MostDrawn(candidate->samples, VK_NULL_HANDLE)->draws; };
 +        if ((!named || candidate.depth == call.depth) && pick(&candidate)) ranked.push_back(&candidate);
 +    const auto draws = [&](const Candidate* candidate) { return pick(candidate)->draws; };
-@@ -826 +868 @@
+@@ -826 +869 @@
 -        const Sample& sample = *MostDrawn(candidate->samples, VK_NULL_HANDLE);
 +        const Sample& sample = *pick(candidate);
-@@ -922,0 +965,11 @@
+@@ -922,0 +966,11 @@
 +#if defined(NR_NEXUS_DEV_CONTROL)
 +    if (call.exact_depth)
 +    {
@@ -104,16 +110,16 @@ diff --git a/source/native/scene_feed/vulkan_camera.cpp b/source/native/scene_fe
 +        }
 +    }
 +#endif
-@@ -938,3 +991,3 @@
+@@ -938,3 +992,3 @@
 -View ViewOf(const Contender& contender, const Call& call) noexcept
 -{
 -    const Sample* const sample = MostDrawn(contender.samples, call.depth);
 +View ViewOf(const Contender& contender, const Call& call, uint64_t depth_pass = 0, VkViewport* viewport = nullptr) noexcept
 +{
 +    const Sample* const sample = MostDrawn(contender.samples, call.depth, call.exact_depth, depth_pass);
-@@ -941,0 +995 @@
+@@ -941,0 +996 @@
 +    if (viewport) *viewport = sample->viewport;
-@@ -948,4 +1002,4 @@
+@@ -948,4 +1003,4 @@
 -bool Mixed(const Contender& contender, const Call& call) noexcept
 -{
 -    const Sample* const best = MostDrawn(contender.samples, call.depth);
@@ -122,38 +128,38 @@ diff --git a/source/native/scene_feed/vulkan_camera.cpp b/source/native/scene_fe
 +{
 +    const Sample* const best = MostDrawn(contender.samples, call.depth, call.exact_depth, depth_pass);
 +    if (!best || !view.found) return false;
-@@ -954 +1008,2 @@
+@@ -954 +1009,2 @@
 -        if (&sample == best || sample.depth != best->depth || sample.draws * 4 < best->draws) continue;
 +        if (&sample == best || sample.depth != best->depth || (depth_pass && sample.depth_pass != depth_pass)
 +            || sample.draws * 4 < best->draws) continue;
-@@ -958 +1013 @@
+@@ -958 +1014 @@
 -        if (!other.found || !live_policy::SameSceneCamera(contender.view.world, other.world)) return true;
 +        if (!other.found || !live_policy::SameSceneCamera(view.world, other.world)) return true;
-@@ -1003 +1058 @@
+@@ -1003 +1059 @@
 -bool LookForExact(Contender& own, const Call& call)
 +bool LookForExact(Contender& own, const Call& call, uint64_t depth_pass)
-@@ -1006 +1061 @@
+@@ -1006 +1062 @@
 -    const Sample* const sample = MostDrawn(own.samples, call.depth);
 +    const Sample* const sample = MostDrawn(own.samples, call.depth, call.exact_depth, depth_pass);
-@@ -1040 +1095 @@
+@@ -1040 +1096 @@
 -void FrameEnds(const Call& call, uint64_t serial)
 +void FrameEnds(const Call& call, uint64_t serial, uint64_t depth_pass = 0)
-@@ -1047 +1102 @@
+@@ -1047 +1103 @@
 -    if (gContenders.empty()) SearchEnds(call);
 +    if (gContenders.empty()) SearchEnds(call, depth_pass);
-@@ -1054 +1109 @@
+@@ -1054 +1110 @@
 -            contender.view = ViewOf(contender, call);
 +            contender.view = ViewOf(contender, call, depth_pass);
-@@ -1058 +1113 @@
+@@ -1058 +1114 @@
 -            const bool mixed = Mixed(contender, call);
 +            const bool mixed = Mixed(contender, call, contender.view, depth_pass);
-@@ -1076 +1131 @@
+@@ -1076 +1132 @@
 -            if (own.view.found)
 +            if (own.view.found && (!call.exact_depth || (!own.view.world.turnOnly && !Mixed(own, call, own.view, depth_pass))))
-@@ -1108 +1163 @@
+@@ -1108 +1164 @@
 -                renew = renew || LookForExact(own, call);
 +                renew = renew || LookForExact(own, call, depth_pass);
-@@ -1137,3 +1192,10 @@
+@@ -1137,3 +1193,10 @@
 -        if (gUnfed < kUnfed || !gChosen) return;
 -        const View view = ViewOf(gContenders[0], event.call);
 -        if (view.found) Store(event.serial, Answer(view, false));
@@ -167,9 +173,9 @@ diff --git a/source/native/scene_feed/vulkan_camera.cpp b/source/native/scene_fe
 +        Frame answer = Answer(view, event.call.exact_depth && event.call.reset);
 +        if (event.call.exact_depth) answer.viewport = viewport;
 +        Store(event.serial, answer);
-@@ -1151,0 +1214 @@
+@@ -1151,0 +1215 @@
 +    if (recording.epoch != gObservationEpoch.load(std::memory_order_acquire)) return;
-@@ -1174,0 +1238,24 @@
+@@ -1174,0 +1239,24 @@
 +bool Owns(VkDevice device) noexcept { return device && Follows() && gDevice.load(std::memory_order_acquire) == device; }
 +void ResetObservation() noexcept
 +{
@@ -194,52 +200,61 @@ diff --git a/source/native/scene_feed/vulkan_camera.cpp b/source/native/scene_fe
 +        gVersion.fetch_add(1, std::memory_order_acq_rel);
 +    } catch (...) {}
 +}
-@@ -1221,0 +1309 @@
+@@ -1221,0 +1310 @@
 +    gExactDepth.store(false, std::memory_order_release);
-@@ -1519 +1607,2 @@
+@@ -1519 +1608,2 @@
 -    if (!recording->viewportKnown || recording->viewportWidth != viewport.width || recording->viewportHeight != viewport.height) recording->changed = true;
 +    if (!recording->viewportKnown || recording->viewport.width != viewport.width || recording->viewport.height != viewport.height
 +        || (gExactDepth.load(std::memory_order_relaxed) && !SameViewport(recording->viewport, viewport))) recording->changed = true;
-@@ -1521,2 +1610 @@
+@@ -1521,4 +1611,3 @@
 -    recording->viewportWidth = viewport.width;
 -    recording->viewportHeight = viewport.height;
+-}
+-void PassBegins(VkCommandBuffer command, VkImage depth, uint32_t width, uint32_t height) noexcept
 +    recording->viewport = viewport;
-@@ -1529,0 +1618,2 @@
++}
++uint64_t PassBegins(VkCommandBuffer command, VkImage depth, uint32_t width, uint32_t height, uint64_t previous_segment) noexcept
+@@ -1527 +1616 @@
+-    if (!recording) return;
++    if (!recording) return 0;
+@@ -1529,0 +1619,2 @@
 +    recording->depth_pass = gExactDepth.load(std::memory_order_relaxed)
-+        ? gPassSequence.fetch_add(1, std::memory_order_relaxed) : 0;
-@@ -1562,0 +1653,2 @@
++        ? (previous_segment ? previous_segment : gPassSequence.fetch_add(1, std::memory_order_relaxed)) : 0;
+@@ -1534,0 +1626 @@
++    return recording->depth_pass;
+@@ -1562,0 +1655,2 @@
 +        event.depth_pass = recording->depth_pass;
 +        if (recording->viewportKnown && event.depth_pass) event.viewport = recording->viewport;
-@@ -1564,3 +1656,3 @@
+@@ -1564,3 +1658,3 @@
 -        event.down = !recording->viewportKnown || recording->viewportHeight > 0.0f;
 -        event.width = recording->viewportKnown ? uint32_t(std::max(recording->viewportWidth, 0.0f)) : recording->depthWidth;
 -        event.height = recording->viewportKnown ? uint32_t(std::fabs(recording->viewportHeight)) : recording->depthHeight;
 +        event.down = !recording->viewportKnown || recording->viewport.height > 0.0f;
 +        event.width = recording->viewportKnown ? uint32_t(std::max(recording->viewport.width, 0.0f)) : recording->depthWidth;
 +        event.height = recording->viewportKnown ? uint32_t(std::fabs(recording->viewport.height)) : recording->depthHeight;
-@@ -1575 +1667,2 @@
+@@ -1575 +1669,2 @@
 -            bool same = before.refs == event.refs && before.width == event.width && before.height == event.height && before.down == event.down;
 +            bool same = before.refs == event.refs && before.width == event.width && before.height == event.height && before.down == event.down
 +                && (!event.depth_pass || SameViewport(before.viewport, event.viewport));
-@@ -1659,0 +1753 @@
+@@ -1659,0 +1755 @@
 +                    event.depth_pass = recording->depth_pass;
-@@ -1671 +1765 @@
+@@ -1671 +1767 @@
 -void Called(VkCommandBuffer command, uint64_t serial, const Call& call) noexcept
 +uint64_t Called(VkCommandBuffer command, uint64_t serial, const Call& call) noexcept
-@@ -1674 +1768 @@
+@@ -1674 +1770 @@
 -    if (!recording) return;
 +    if (!recording) return 0;
-@@ -1679,0 +1774,5 @@
+@@ -1679,0 +1776,5 @@
 +        if (call.exact_depth)
 +        {
 +            if (!call.depth || recording->inside || recording->depth != call.depth || !recording->depth_pass) return 0;
 +            event.depth_pass = recording->depth_pass;
 +        }
-@@ -1683 +1782,2 @@
+@@ -1683 +1784,2 @@
 -    } catch (...) {}
 +        return event.depth_pass;
 +    } catch (...) { return 0; }
-@@ -1720,0 +1821,35 @@
+@@ -1720,0 +1823,35 @@
 +void PresentObserved(uint32_t width, uint32_t height, VkImage depth, uint64_t depth_pass) noexcept
 +{
 +    if (!Follows()) return;
@@ -275,7 +290,7 @@ diff --git a/source/native/scene_feed/vulkan_camera.cpp b/source/native/scene_fe
 +    } catch (...) {}
 +}
 +
-@@ -1743,0 +1879,19 @@
+@@ -1743,0 +1881,19 @@
 +#if defined(NR_NEXUS_DEV_CONTROL)
 +        if (gExactDepth.load(std::memory_order_relaxed))
 +        {
@@ -303,16 +318,22 @@ diff --git a/source/native/scene_feed/vulkan_camera.h b/source/native/scene_feed
 +// Drop the current observation and invalidate any old recordings. Resource
 +// metadata remains valid for the owning device.
 +void ResetObservation() noexcept;
-@@ -91,0 +96 @@
+@@ -72,2 +76,3 @@
+-// `depth`: the image the pass draws its depth into, null for none.
+-void PassBegins(VkCommandBuffer command, VkImage depth, uint32_t width, uint32_t height) noexcept;
++// `depth`: the image the pass draws its depth into, null for none. The optional segment
++// is from a retained attachment in this recording. Returns its exact-depth scope.
++uint64_t PassBegins(VkCommandBuffer command, VkImage depth, uint32_t width, uint32_t height, uint64_t previous_segment = 0) noexcept;
+@@ -91,0 +97 @@
 +    bool exact_depth = false;  // The caller owns this specific attachment snapshot.
-@@ -93 +98,2 @@
+@@ -93 +99,2 @@
 -void Called(VkCommandBuffer command, uint64_t serial, const Call& call) noexcept;
 +// The exact depth pass is returned to the caller's submission record.
 +uint64_t Called(VkCommandBuffer command, uint64_t serial, const Call& call) noexcept;
-@@ -98,0 +105,4 @@
+@@ -98,0 +106,4 @@
 +// Close a camera observation for the identified depth snapshot. With no
 +// selected depth only configure the extent and discard this frame's samples.
 +// depth_pass identifies the selected, successfully submitted copy when known.
 +void PresentObserved(uint32_t width, uint32_t height, VkImage depth, uint64_t depth_pass = 0) noexcept;
-@@ -110,0 +121 @@
+@@ -110,0 +122 @@
 +    VkViewport viewport{};             // exact depth: the chosen draws' dynamic viewport, zero width if unknown
