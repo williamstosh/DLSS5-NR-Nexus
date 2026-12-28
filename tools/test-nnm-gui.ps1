@@ -10,6 +10,10 @@ under OfflineAssets and keep the fixture active until the Manager exits.
 The probe checks six Slots, expands ten settings groups and records their
 screenshots, UI Automation fields and selections in the run's result.json.
 The planning catalog is removed on exit. No game installation is performed.
+.PARAMETER ExpectSceneRefinements
+For a pipeline containing the two optional Scene Feed refinements, also verify
+both visible unchecked checkboxes and the checked discovery checkbox.
+Use only with PreviewPipelineVersion; historical contracts remain supported.
 .EXAMPLE
 ./tools/test-nnm-gui.ps1 -Manager $manager -GameExe "$root/game/NexusPreviewFixture.exe" -TestStoreRoot $root -OfflineAssets "$root/offline" -ProfileRoot "$root/slots" -Action Preview -Api D3D12 -PreviewPipelineVersion $version
 #>
@@ -22,10 +26,12 @@ param(
     [string]$CacheRoot,
     [Parameter(Mandatory)][ValidateSet('Install','Uninstall','Launch','Configure','Preview','FailFeedback')][string]$Action,
     [ValidatePattern('^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')][string]$PreviewPipelineVersion,
+    [switch]$ExpectSceneRefinements,
     [switch]$TestPrivateVulkan, [switch]$ProtectedGame, [string]$SettingsPath, [string]$ExpectSettingsPath, [string]$PresetId, [string]$ProfileRoot,
     [ValidateSet('Auto','D3D9','D3D10','D3D11','D3D12','OpenGL','Vulkan')][string]$Api='Auto'
 )
 $ErrorActionPreference='Stop'
+if($ExpectSceneRefinements -and !$PreviewPipelineVersion){throw 'Scene refinement preview requires PreviewPipelineVersion.'}
 if($PreviewPipelineVersion -and ($Action -ne 'Preview' -or $ProtectedGame -or $TestPrivateVulkan -or $SettingsPath -or $ExpectSettingsPath -or $PresetId)){
     throw 'Pipeline preview only accepts a disposable offline Preview fixture, without edits.'
 }
@@ -122,6 +128,19 @@ function ExpandGroup($d,[string]$group){
   Start-Sleep -Milliseconds 150
   return $groupElement
 }
+function Assert-PipelinePreviewValues($items,[System.Collections.IDictionary]$expected,[string]$controlType){
+    foreach($id in $expected.Keys){
+        $matches=@($items | Where-Object id -ceq $id)
+        if($matches.Count -ne 1){throw "Missing or duplicate preview field: $id"}
+        $item=$matches[0]
+        if($controlType -and $item.controlType -cne $controlType){
+            throw "Unexpected control type for ${id}: $($item.controlType)"
+        }
+        if($item.value -cne $expected[$id]){
+            throw "Unexpected new-draft value for ${id}: $($item.value)"
+        }
+    }
+}
 function Save-PipelinePreview($dialog){
     $expected=[ordered]@{
         'Quality'=@('NRUnifiedDLSSSR','NRDLSSSRMode','NRDLSSSRPreset')
@@ -135,6 +154,9 @@ function Save-PipelinePreview($dialog){
         'Hook'=@('NRHookPoint','NRAutoFgFallback','NRPass2Stage','NRPass3Stage','NRPass4Stage')
         'Resolution'=@('NRResolutionScale','NRPass2ResolutionMode','NRPass2ResolutionScale')
         'General'=@('NeuralUplift')
+    }
+    if($ExpectSceneRefinements){
+        $expected['Scene data']+=@('NRScenePictureLayers','NRSceneInterfaceStands')
     }
     $tree=Get-Content -LiteralPath (Join-Path $run 'config-preview.json') -Raw | ConvertFrom-Json
     if(!($tree.Name -like "$PreviewPipelineVersion · Pending*") -or !(Find $dialog 'ImportCustomSlot') -or !(Find $dialog 'ExportCustomSlot')){
@@ -187,17 +209,20 @@ function Save-PipelinePreview($dialog){
                 'ControlType.ComboBox' {($field.GetCurrentPattern([Windows.Automation.SelectionPattern]::Pattern).Current.GetSelection() | Select-Object -First 1).Current.Name}
                 default {$field.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value}
             }
-            [pscustomobject]@{id=$id;name=$field.Current.Name;value=$value;enabled=$field.Current.IsEnabled}
+            [pscustomobject]@{id=$id;name=$field.Current.Name;value=$value;enabled=$field.Current.IsEnabled;controlType=$field.Current.ControlType.ProgrammaticName}
         }
         $group.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern).Collapse()
     }
     $draftFg=@{NRFrameGenerationInput='Auto';NRIndependentFGBackend='NVIDIA Streamline';NRDLSSMFGModel='XeSS-FG'
         NRDLSSMFGMultiplier='3x';NRDLSSMFGDynamic='On';NRDLSSMFGDynamicMaximum='Auto';NRDLSSMFGDynamicTarget='0'
         NRStreamlineLimiter='NVIDIA Reflex';NRStreamlineLimitFps='0';NRPresentMVecUnits='Auto'}
-    foreach($item in (@($record.groups['Frame generation'])+@($record.groups['FG input (advanced)'])+@($record.groups['Depth and motion · Advanced']))){
-        if($draftFg.ContainsKey($item.id) -and $item.value -cne $draftFg[$item.id]){
-            throw "Unexpected new-draft value for $($item.id): $($item.value)"
-        }
+    Assert-PipelinePreviewValues (@($record.groups['Frame generation'])+@($record.groups['FG input (advanced)'])+
+        @($record.groups['Depth and motion · Advanced'])) $draftFg
+    if($ExpectSceneRefinements){
+        Assert-PipelinePreviewValues $record.groups['Scene data'] @{
+            NRSceneFeed='On'; NRScenePictureLayers='Off'; NRSceneInterfaceStands='Off'
+        } 'ControlType.CheckBox'
+        $record.sceneRefinementsChecked=$true
     }
 }
 try{

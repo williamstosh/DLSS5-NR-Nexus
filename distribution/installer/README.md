@@ -27,3 +27,11 @@ The [versioned configuration contract](config/README.md) is shared with future c
 The historical v2.3.0 release does not contain this executable. It is still usable with the matching separately released assets when the new Manager's compatibility path is available.
 
 Self-update tests: `tools/test-nnm-selfupdate.ps1` exercises replacement/rollback; `tools/test-nnm-update-metadata.ps1` (Windows PowerShell, built Manager input) checks Release metadata and all 15 languages; `tools/test-nnm-update-gui.ps1` exercises the user confirmation, verified replacement and restart with two contained local fixture builds. `build-game-installer.ps1 -TestVersion` is only accepted under project `tmp/nnm`, never a source-bound release build.
+
+The independent English pipeline preview checks visible Automation IDs and defaults without editing a game. With a fresh
+contained offline fixture, pass `-PreviewPipelineVersion <exact-version> -ExpectSceneRefinements` to
+`tools/test-nnm-gui.ps1 -Action Preview` for a contract containing the new Scene Feed controls. It requires all three
+checkboxes to be visible in Scene data, with discovery on and both refinements off. The receipt has
+`sceneRefinementsChecked=true`; review the associated screenshot separately. Omit the refinement flag for
+historical contracts. `tests/run-nnm-pipeline-preview-tests.ps1` checks the receipt assertions without opening a window.
+The Manager embeds all 15 language tables; this English UIA probe does not validate 15 rendered interfaces.
