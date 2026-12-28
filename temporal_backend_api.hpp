@@ -439,6 +439,17 @@ using RecordWithMotionSourceDx12Fn = Result (*)(
 using RecordSceneGuidesDx12Fn = Result (*)(
     void*, const FrameDx12*, OutputDx12*, MotionSourceDx12*, const SceneMotionDx12*) noexcept;
 
+// Only for a proven encoding whose explicit empty marker survives in
+// the borrowed source. The ordinary decoded texture remains the fallback.
+// Scales are current-to-previous pixels in the active velocity rectangle.
+struct SparseMotionDx12 {
+  ID3D12Resource* packed = nullptr;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  uint32_t width = 0, height = 0;
+  float bias_x = 0.f, bias_y = 0.f, scale_x = 0.f, scale_y = 0.f;
+  uint32_t curve = 0, flipped = 0;
+};
+
 // Optional ABI 4 companion entry points. Record also returns true for a
 // history-only frame. Submit exactly once after executing a recorded list.
 // The output is sampled on that list by the existing guide normalizer.
@@ -461,7 +472,7 @@ struct SceneCompositionDx12 {
 };
 
 using RecordSceneComposeDx12Fn = bool (*)(
-    void*, const FrameDx12*, const SceneMotionDx12*, uint64_t, SceneCompositionDx12*) noexcept;
+    void*, const FrameDx12*, const SceneMotionDx12*, uint64_t, SceneCompositionDx12*, const SparseMotionDx12*) noexcept;
 using SubmitSceneComposeDx12Fn = void (*)(void*, ID3D12CommandQueue*) noexcept;
 
 struct StandaloneEstimatedGuidesDx12 {

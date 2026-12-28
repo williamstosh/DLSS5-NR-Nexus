@@ -23,6 +23,7 @@ constexpr UINT WIDTH = 640, HEIGHT = 360;
 
 void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
   const bool half = format == DXGI_FORMAT_R16G16_FLOAT;
+  const bool marker = format == DXGI_FORMAT_R16G16_UNORM;
   const bool snorm = format == DXGI_FORMAT_R16G16B16A16_SNORM;
   const bool rgba = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
   const bool typed_view = snorm || rgba;
@@ -31,7 +32,7 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
   auto picture = gpu.CreateTextureTransfer(color.Get());
   auto vectors = gpu.CreateTextureTransfer(velocity.Get());
   const UINT width = half ? WIDTH / 2 : WIDTH, height = half ? HEIGHT / 2 : HEIGHT;
-  const UINT stride = half ? 4u : 8u;
+  const UINT stride = half || marker ? 4u : 8u;
   std::vector<uint32_t> pixels(WIDTH * HEIGHT);
   std::vector<uint8_t> raw(WIDTH * HEIGHT * stride, 0xcc);
   // The two strips move in different directions. The RG16 case uses a
@@ -40,7 +41,13 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
     const float dx = y < height / 2 ? 4.f : -6.f;
     const float dy = y < height / 2 ? 2.f : 4.f;
     for (UINT x = 0; x < width; ++x) {
-      if (half) {
+      if (marker) {
+        const auto encode = [](float uv) { return static_cast<uint16_t>(std::lround(32767.f + uv * .499f * 65535.f)); };
+        const std::array<uint16_t, 2> written{encode(-dx / WIDTH), encode(dy / HEIGHT)};
+        // An explicit x marker, with unrelated nonzero y data.
+        const auto pair = x < width / 8 ? std::array<uint16_t, 2>{0, 17} : written;
+        std::memcpy(raw.data() + (y * WIDTH + x) * stride, pair.data(), stride);
+      } else if (half) {
         const std::array pair{XMConvertFloatToHalf(unity ? -dx / WIDTH : -dx / 2),
                               XMConvertFloatToHalf(unity ? dy / HEIGHT : dy / 2)};
         std::memcpy(raw.data() + ((height - 1 - y) * WIDTH + x) * stride, pair.data(), stride);
@@ -67,6 +74,7 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
   upload(velocity.Get(), vectors, raw, WIDTH * stride);
 
   bridge::MotionAudit12 audit;
+  renodx::addons::dlss5::temporal_backend::SparseMotionDx12 sparse;
   const auto record = [&](uint64_t key, uint64_t sequence, uint64_t reference, uint64_t completed) {
     // Exercise the in-process typeless MRT and a shared compute read without
     // changing the known motion or the existing Carrier control.
@@ -81,7 +89,12 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
                                 static_cast<UINT>(sequence % bridge::SLOT_COUNT), completed, gpu.serial + 1, width, height,
                                 color_state, motion_state, typed_view ? format : DXGI_FORMAT_UNKNOWN,
                                 half && sequence >= 2 ? ::scene_feed::engine_motion::Family::eUnityBuiltIn
-                                                      : ::scene_feed::engine_motion::Family::eNone);
+                                                      : ::scene_feed::engine_motion::Family::eNone, &sparse);
+    Check((sparse.packed != nullptr) == (marker && result), "only a decoded marker field can be filled");
+    if (sparse.packed) {
+      Check(sparse.packed == velocity.Get() && sparse.format == format && sparse.width == width && sparse.height == height
+          && sparse.scale_x < 0.f && sparse.scale_y > 0.f && !sparse.curve && !sparse.flipped, "preserve the winning decode");
+    }
     if (typed_view) {
       gpu.Transition(velocity.Get(), motion_state, common);
       gpu.Transition(color.Get(), color_state, common);
@@ -136,12 +149,17 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
       for (UINT x = 0; x < width; ++x) {
         std::array<uint16_t, 2> uv{};
         std::memcpy(uv.data(), bytes.data() + (y * WIDTH + x) * 4, 4);
-        Check(std::abs(XMConvertHalfToFloat(uv[0]) * WIDTH - dx) < .01f
-                  && std::abs(XMConvertHalfToFloat(uv[1]) * HEIGHT - dy) < .01f, "wrong motion units, sign or row");
+        if (marker && x < width / 8) {
+          Check(uv[0] == 0 && uv[1] == 0, "marker leaked into ordinary UV delivery");
+          continue;
+        }
+        const auto tolerance = marker ? .015f : .01f;
+        Check(std::abs(XMConvertHalfToFloat(uv[0]) * WIDTH - dx) < tolerance
+                  && std::abs(XMConvertHalfToFloat(uv[1]) * HEIGHT - dy) < tolerance, "wrong motion units, sign or row");
       }
     }
     std::printf("WARP BridgeMotion raw=%s active=%ux%u pairs=%u ratio=%.6f pixels=%u\n",
-                half ? "RG16F" : snorm ? "RGBA16_SNORM" : rgba ? "RGBA16F" : "RG32F",
+                marker ? "RG16_UNORM" : half ? "RG16F" : snorm ? "RGBA16_SNORM" : rgba ? "RGBA16F" : "RG32F",
                 width, height, audit.Pairs(), audit.BestRatio(), width * height);
   }
   Check(!record(17, LAST + 3, LAST + 2, gpu.serial), "skipped source used an unrelated reference");
@@ -204,6 +222,7 @@ int main(int argc, char** argv) {
     Exercise(gpu, DXGI_FORMAT_R16G16_FLOAT);
     Exercise(gpu, DXGI_FORMAT_R16G16_FLOAT, true);
     Exercise(gpu, DXGI_FORMAT_R32G32_FLOAT);
+    Exercise(gpu, DXGI_FORMAT_R16G16_UNORM);
     Exercise(gpu, DXGI_FORMAT_R16G16B16A16_SNORM);
     Exercise(gpu, DXGI_FORMAT_R16G16B16A16_FLOAT);
     if (debug) {

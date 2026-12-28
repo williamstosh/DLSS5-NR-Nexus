@@ -101,9 +101,9 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordSceneGuidesD
 
 extern "C" __declspec(dllexport) bool NexusTemporalRecordSceneComposeDx12(
     void* context, const backend::FrameDx12* input, const backend::SceneMotionDx12* scene,
-    uint64_t discovery_generation, backend::SceneCompositionDx12* output) noexcept {
+    uint64_t discovery_generation, backend::SceneCompositionDx12* output, const backend::SparseMotionDx12* sparse) noexcept {
   auto* owner = static_cast<backend::dx12::Context*>(context);
-  return owner && input && owner->picture.Record(owner->device.Get(), *input, scene, discovery_generation, output);
+  return owner && input && owner->picture.Record(owner->device.Get(), *input, scene, discovery_generation, output, sparse);
 }
 
 extern "C" __declspec(dllexport) void NexusTemporalSubmitSceneComposeDx12(

@@ -7606,7 +7606,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
             && slot->temporal->CanComposePicture()) {
           temporal_backend::SceneCompositionDx12 picture;
           recorded_picture = slot->temporal->module->record_scene_compose(
-              slot->temporal->native, &source_frame, relative, scene_feed::Generation(), &picture);
+              slot->temporal->native, &source_frame, relative, scene_feed::Generation(), &picture, nullptr);
           inline_reconstructed = recorded_picture && picture.Bind(source_frame);
           if (inline_reconstructed) relative = nullptr;
         }

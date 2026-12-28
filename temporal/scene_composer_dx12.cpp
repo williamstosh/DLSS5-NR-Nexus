@@ -29,7 +29,7 @@ bool Region(uint32_t size, float offset, float scale, uint32_t& first, uint32_t&
   return count && count <= size - first;
 }
 
-feed::live::SceneCapture Capture(const FrameDx12& frame, const SceneMotionDx12* scene) noexcept {
+feed::live::SceneCapture Capture(const FrameDx12& frame, const SceneMotionDx12* scene, const SparseMotionDx12* sparse) noexcept {
   feed::live::SceneCapture capture;
   if (frame.native_depth) {
     const auto desc = frame.native_depth->GetDesc();
@@ -46,15 +46,21 @@ feed::live::SceneCapture Capture(const FrameDx12& frame, const SceneMotionDx12* 
   if (scene && capture.depth) {
     capture.gameCameraKnown = true;
     std::copy_n(scene->camera, 11, capture.gameCamera);
-    if (frame.native_motion) {
-      const auto desc = frame.native_motion->GetDesc();
-      if (Region(static_cast<uint32_t>(desc.Width), frame.motion_view_offset_x, frame.motion_view_scale_x,
-                 capture.velocityLeft, capture.velocityWidth)
-          && Region(desc.Height, frame.motion_view_offset_y, frame.motion_view_scale_y, capture.velocityTop, capture.velocityHeight)) {
-        capture.velocity = frame.native_motion;
-        capture.velocityFormat = scene->velocity_format;
-        capture.velocityFresh = true;
-      }
+  }
+  if (sparse && capture.depth) {
+    capture.velocity = sparse->packed;
+    capture.velocityFormat = sparse->format;
+    capture.velocityWidth = sparse->width;
+    capture.velocityHeight = sparse->height;
+    capture.velocityFresh = true;
+  } else if (scene && capture.depth && frame.native_motion) {
+    const auto desc = frame.native_motion->GetDesc();
+    if (Region(static_cast<uint32_t>(desc.Width), frame.motion_view_offset_x, frame.motion_view_scale_x,
+               capture.velocityLeft, capture.velocityWidth)
+        && Region(desc.Height, frame.motion_view_offset_y, frame.motion_view_scale_y, capture.velocityTop, capture.velocityHeight)) {
+      capture.velocity = frame.native_motion;
+      capture.velocityFormat = scene->velocity_format;
+      capture.velocityFresh = true;
     }
   }
   return capture;
@@ -72,14 +78,14 @@ struct SceneComposer::State {
 };
 
 bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const SceneMotionDx12* scene,
-                           uint64_t discovery_generation, SceneCompositionDx12* output) noexcept {
+                           uint64_t discovery_generation, SceneCompositionDx12* output, const SparseMotionDx12* sparse) noexcept {
   if (!output) return false;
   *output = {};
-  if (!device || !frame.color || !frame.commands || frame.media_body.sample || (frame.native_motion && !scene)) return false;
-  const auto capture = Capture(frame, scene);
+  if (!device || !frame.color || !frame.commands || frame.media_body.sample || (frame.native_motion && !scene && !sparse)) return false;
+  const auto capture = Capture(frame, scene, sparse);
   // Leave the existing packed-vector/retained-depth reader in charge when
   // the view cannot be expressed as an upstream capture.
-  if (scene && (!capture.depth || (frame.native_motion && !capture.velocity))) return false;
+  if ((scene || sparse) && (!capture.depth || (frame.native_motion && !capture.velocity))) return false;
   if (!state_) {
     try {
       auto state = std::make_shared<State>();
@@ -125,8 +131,9 @@ bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const S
   inputs.colorHeight = current.height;
   inputs.motion = decision.motion;
   if (capture.velocityFresh) {
-    inputs.decode = policy::DecodeOf({policy::Bias::eUnreal, policy::Units::eNdc, -1, 1},
-                                     capture.velocityWidth, capture.velocityHeight);
+    inputs.decode = sparse
+        ? policy::Decode{sparse->bias_x, sparse->bias_y, sparse->scale_x, sparse->scale_y, sparse->curve, 1u, sparse->flipped}
+        : policy::DecodeOf({policy::Bias::eUnreal, policy::Units::eNdc, -1, 1}, capture.velocityWidth, capture.velocityHeight);
     inputs.fill = inputs.fillPicture = true;
   }
   inputs.gameCamera = capture.gameCameraKnown;

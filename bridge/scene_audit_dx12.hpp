@@ -16,6 +16,7 @@
 #include <embed/scene_audit_motion.h>
 
 #include "../temporal/scene_motion_profile.hpp"
+#include "../temporal_backend_api.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
 #include "capture.hpp"
 
@@ -239,8 +240,10 @@ class MotionAuditRing12 {
                          D3D12_RESOURCE_STATES color_state = D3D12_RESOURCE_STATE_COMMON,
                          D3D12_RESOURCE_STATES velocity_state = D3D12_RESOURCE_STATE_COMMON,
                          DXGI_FORMAT velocity_view = DXGI_FORMAT_UNKNOWN,
-                         ::scene_feed::engine_motion::Family family = ::scene_feed::engine_motion::Family::eNone) noexcept {
+                         ::scene_feed::engine_motion::Family family = ::scene_feed::engine_motion::Family::eNone,
+                         temporal_backend::SparseMotionDx12* sparse = nullptr) noexcept {
     namespace policy = ::scene_feed::live_policy;
+    if (sparse) *sparse = {};
     const auto abandon = [&]() -> ID3D12Resource* {
       Discontinuity();
       return nullptr;
@@ -323,8 +326,9 @@ class MotionAuditRing12 {
         cb.grid[3] |= reading.marker;
       }
     }
+    policy::Decode reading{};
     if (decode) {
-      const auto reading = policy::DecodeOf(hypotheses_[audit_.Best()], width, height);
+      reading = policy::DecodeOf(hypotheses_[audit_.Best()], width, height);
       cb.modes[1] = 1;
       cb.modes[2] = reading.marker | (reading.curve << 1);
       cb.flips[1] = reading.flipped;
@@ -379,6 +383,10 @@ class MotionAuditRing12 {
     if (change_motion) Transition(commands, candidate, read, velocity_state);
     entry.cost_count = cb.modes[3];
     entry.submitted = next_signal;
+    if (sparse && reading.marker) {
+      *sparse = {candidate, velocity_view, width, height, reading.biasX, reading.biasY, reading.scaleX, reading.scaleY,
+                 reading.curve, reading.flipped};
+    }
     return decode ? entry.decoded.Get() : nullptr;
   }
 };

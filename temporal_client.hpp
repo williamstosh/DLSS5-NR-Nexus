@@ -1493,6 +1493,8 @@ struct GuideSubmission {
     // own references. A supplied SDK vector always wins before this stage.
     std::shared_ptr<Dx12Context::VelocityAudit> audit;
     bool decoded_motion = false;
+    SparseMotionDx12 sparse;
+    const SceneMotionDx12* sparse_camera = nullptr;
     if (!frame.native_motion && !earlier && !staged && native_states && native_states->velocity.owner) {
       const auto& raw = native_states->velocity;
       audit = std::move(producer->velocity_audit);
@@ -1501,8 +1503,9 @@ struct GuideSubmission {
       const auto sequence = frame.source_sequence;
       auto* decoded = audit->Record(device.Get(), slot.commands.Get(), frame.color, static_cast<ID3D12Resource*>(raw.owner.get()),
           raw.key, sequence, frame.reset ? 0 : raw.reference, index, completed, submitted + 1,
-          raw.width, raw.height, frame.color_state, raw.state, raw.format, raw.family);
+          raw.width, raw.height, frame.color_state, raw.state, raw.format, raw.family, &sparse);
       if (decoded) {
+        if (sparse.packed && scene && scene->Matches(frame)) sparse_camera = scene;
         scene = nullptr;
         nvof = {};
         frame.native_motion = decoded;
@@ -1540,10 +1543,18 @@ struct GuideSubmission {
     auto* const motion_input = frame.native_motion;
     SceneCompositionDx12 composition;
     bool recorded_composition = false;
-    if (!earlier && !staged && !body_only && (!native_only || scene) && (!motion_input || scene)
+    const bool fill_sparse = sparse.packed && frame.native_depth;
+    if (!earlier && !staged && !body_only && (fill_sparse || scene || (!native_only && !motion_input))
         && producer->CanComposePicture()) {
+      // The audit restores the attachment after decoding. Borrow that
+      // exact read again alongside the decoded fallback, on the same list.
+      NativeStates packed_states;
+      if (fill_sparse) packed_states.motion = native_states->velocity.state;
+      NativeRead packed_read(frame.commands, sparse.packed, nullptr,
+          fill_sparse && !(packed_states.motion & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) ? &packed_states : nullptr);
       recorded_composition = producer->module->record_scene_compose(
-          producer->native, &frame, scene, scene_feed::Generation(), &composition);
+          producer->native, &frame, fill_sparse ? sparse_camera : scene, scene_feed::Generation(), &composition,
+          fill_sparse ? &sparse : nullptr);
     }
     const bool composed_motion = recorded_composition && composition.Bind(frame);
     if (composed_motion) {
@@ -1860,7 +1871,7 @@ struct GuideSubmission {
       delivery->picture_motion = supplied && ((composed_motion && !composition.filled) || (scene && !motion_input));
       delivery->reconstructed_motion = supplied && (scene || composed_motion
           || (carrier.motion && carrier.fields->kind == bridge::MotionKind::RECONSTRUCTED));
-      delivery->discovered_motion = supplied && (decoded_motion
+      delivery->discovered_motion = supplied && !composed_motion && (decoded_motion
           || (carrier.motion && carrier.fields->kind == bridge::MotionKind::DISCOVERED));
       delivery->game_motion_phase_known = false;
       delivery->raster_jitter_uv = motion_source == MotionSourceDx12::NATIVE ? phase : std::nullopt;

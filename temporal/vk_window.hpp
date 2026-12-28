@@ -1595,7 +1595,8 @@ struct PreparedPresent {
 
 inline ID3D12Resource* DecodeVelocityVk(std::shared_ptr<bridge::MotionAuditRing12<temporal_backend::RING_SIZE>>& audit, ID3D12Device* device,
                                         const temporal_backend::FrameDx12& frame, ID3D12Resource* velocity,
-                                        const vulkan_backend::NativeGuides& native, uint64_t complete, uint64_t signal) noexcept try {
+                                        const vulkan_backend::NativeGuides& native, uint64_t complete, uint64_t signal,
+                                        temporal_backend::SparseMotionDx12* sparse) noexcept try {
   if (!audit) audit = std::make_shared<bridge::MotionAuditRing12<temporal_backend::RING_SIZE>>();
   if (frame.reset || native.game_reset) audit->Discontinuity();
   const auto& size = native.candidate.extent;
@@ -1603,7 +1604,7 @@ inline ID3D12Resource* DecodeVelocityVk(std::shared_ptr<bridge::MotionAuditRing1
                        frame.reset ? 0 : frame.source_sequence - 1,
                        frame.slot, complete, signal,
                        size.width, size.height, frame.color_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                       native.candidate.format, native.family);
+                       native.candidate.format, native.family, sparse);
 } catch (...) {
   return nullptr;
 }

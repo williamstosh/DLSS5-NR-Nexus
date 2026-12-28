@@ -89,7 +89,7 @@ void Compose() {
       .camera = {1.f, 0.f, 0.f, -2.f * kMoveX / kWidth, 0.f, 1.f, 0.f, 2.f * kMoveY / kHeight, 0.f, 0.f, 0.f},
       .velocity_format = DXGI_FORMAT_R16G16_UNORM};
   uint64_t sequence = 0;
-  const auto record = [&](int step, bool bands, uint64_t generation, bool reset, bool sparse, bool verify, bool with_depth = false) {
+  const auto record = [&](int step, bool bands, uint64_t generation, bool reset, bool sparse, bool verify, bool with_depth = false, bool audited = false) {
     for (UINT y = 0; y < kHeight; ++y) {
       for (UINT x = 0; x < kWidth; ++x) {
         const int dx = bands ? kMoves[y / (kHeight / 3)] : kMoveX;
@@ -107,7 +107,18 @@ void Compose() {
       Check(!producer.Record(gpu.device.Get(), frame, nullptr, generation, &result) && !result.Bind(frame),
             "ordinary native motion must bypass composition");
     }
-    Check(producer.Record(gpu.device.Get(), frame, sparse ? &scene : nullptr, generation, &result), "record composition");
+    const auto reading = ::scene_feed::live_policy::DecodeOf(
+        {::scene_feed::live_policy::Bias::eUnreal, ::scene_feed::live_policy::Units::eNdc, -1, 1}, kWidth / 2, kHeight);
+    const backend::SparseMotionDx12 packed{velocity.Get(), scene.velocity_format, kWidth / 2, kHeight,
+        reading.biasX, reading.biasY, reading.scaleX, reading.scaleY, reading.curve, reading.flipped};
+    if (audited) {
+      auto missing_depth = frame;
+      missing_depth.native_depth = nullptr;
+      Check(!producer.Record(gpu.device.Get(), missing_depth, nullptr, generation, &result, &packed)
+          && !result.Bind(missing_depth) && missing_depth.native_motion == frame.native_motion, "keep sparse M without depth");
+    }
+    Check(producer.Record(gpu.device.Get(), frame, sparse && !audited ? &scene : nullptr, generation, &result,
+                          audited ? &packed : nullptr), "record composition");
     const bool bound = result.Bind(frame);
     if (step == 0) Check(!bound, "stale picture history");
     if (step == 1 && !sparse) {
@@ -149,6 +160,7 @@ void Compose() {
   record(0, false, 2, true, false, false, true);
   record(1, false, 2, false, false, false, true);
   record(2, false, 2, false, true, true);
+  record(3, false, 2, false, true, true, true, true);
 }
 
 }  // namespace

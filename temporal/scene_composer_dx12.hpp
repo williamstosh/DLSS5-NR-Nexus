@@ -12,7 +12,7 @@ namespace renodx::addons::dlss5::temporal_backend::dx12 {
 class SceneComposer {
  public:
   bool Record(ID3D12Device* device, const FrameDx12& frame, const SceneMotionDx12* scene,
-              uint64_t discovery_generation, SceneCompositionDx12* output) noexcept;
+              uint64_t discovery_generation, SceneCompositionDx12* output, const SparseMotionDx12* sparse = nullptr) noexcept;
   void Submitted(ID3D12CommandQueue* queue) noexcept;
   bool IsPictureInput(const FrameDx12& frame) const noexcept;
 

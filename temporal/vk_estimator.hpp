@@ -34,7 +34,7 @@ struct EstimatorApi {
   RecordSceneComposeDx12Fn record_scene_compose = nullptr;
   SubmitSceneComposeDx12Fn submit_scene_compose = nullptr;
   ID3D12Resource* (*decode)(std::shared_ptr<bridge::MotionAuditRing12<temporal_backend::RING_SIZE>>&, ID3D12Device*, const FrameDx12&,
-                           ID3D12Resource*, const NativeGuides&, uint64_t, uint64_t) noexcept = nullptr;
+                           ID3D12Resource*, const NativeGuides&, uint64_t, uint64_t, SparseMotionDx12*) noexcept = nullptr;
 };
 
 enum class DepthSource : uint8_t { UNAVAILABLE, NATIVE, FIXED_PLANE };
@@ -610,11 +610,18 @@ struct Estimator {
     // this frame's depth and the same NVOF/AMD fallback. The raw texture
     // stays private to the queue already importing the application color.
     const bool discovery = scene_feed::Enabled();
+    SparseMotionDx12 sparse;
     if (candidate) {
       auto audit_frame = input;
       audit_frame.commands = capture;
       input.native_motion = api.decode(velocity_audit, device.dx12.Get(), audit_frame, slot.native_motion.texture.Get(),
-                                       *native, complete, value + uint64_t(stage_nvof));
+                                       *native, complete, value + uint64_t(stage_nvof), &sparse);
+      if (input.native_motion) {
+        // The audit writes UVs at the origin of a color-sized texture.
+        // Sample only the portion covered by this frame's velocity pass.
+        input.motion_view_scale_x = static_cast<float>(native->candidate.extent.width) / static_cast<float>(extent.width);
+        input.motion_view_scale_y = static_cast<float>(native->candidate.extent.height) / static_cast<float>(extent.height);
+      }
       receipt.audited_velocity = native->candidate_key;
     }
     SceneMotionDx12 camera{};
@@ -622,18 +629,23 @@ struct Estimator {
         discovery && native_depth && !native_motion ? native->camera : bridge::SceneProjection{},
         input.native_depth_inverted, source.source_sequence,
         source.reset ? 0 : source.source_sequence - 1, camera.camera);
-    const bool camera_ready = !input.native_motion && projected && camera.Matches(input);
+    const bool fill_sparse = sparse.packed && input.native_depth;
+    const bool camera_ready = projected && (!input.native_motion || fill_sparse) && [&] {
+      auto camera_input = input;
+      camera_input.native_motion = nullptr;
+      return camera.Matches(camera_input);
+    }();
     SceneCompositionDx12 composition{};
     bool recorded_composition = false;
-    if (!input.native_motion && native && native->want_reconstruction && !source.media_identified
+    if ((!input.native_motion || fill_sparse) && native && native->want_reconstruction && !source.media_identified
         && api.record_scene_compose && api.submit_scene_compose && scene_feed::UsePictureMotion()) {
       auto observed = input;
       observed.commands = capture;
       recorded_composition = api.record_scene_compose(context, &observed, camera_ready ? &camera : nullptr,
-                                                      scene_feed::Generation(), &composition);
+                                                      scene_feed::Generation(), &composition, fill_sparse ? &sparse : nullptr);
     }
     const bool composed = recorded_composition && composition.Bind(input);
-    const bool reconstruct = !composed && camera_ready && api.record_scene_guides;
+    const bool reconstruct = !input.native_motion && camera_ready && api.record_scene_guides;
     auto estimate_input = input;
     estimate_input.native_motion = nullptr;
     estimate_input.native_depth = nullptr;
