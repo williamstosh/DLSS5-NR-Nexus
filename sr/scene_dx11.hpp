@@ -296,7 +296,8 @@ inline DisplayStatus QualifyDisplay(ID3D11DeviceContext* context, uint64_t seque
 // The graph owns the private depth until its next application frame.
 // Independent depth neither identifies a TAA pass nor grants a color write.
 inline bool CompleteDepth(ID3D11DeviceContext* context, const feed::discovery::DisplayProof& proof,
-                          std::optional<ue4::Fields>& fields, feed::discovery::DepthProjection* projection = nullptr) noexcept {
+                          std::optional<ue4::Fields>& fields, feed::discovery::DepthProjection* projection = nullptr,
+                          bool relearn_camera = false) noexcept {
   if (!context || !proof.independent_depth || (fields && fields->depth)) return false;
   auto& window = internal::window;
   const auto& frame = proof.frame;
@@ -324,7 +325,9 @@ inline bool CompleteDepth(ID3D11DeviceContext* context, const feed::discovery::D
                    || (fields->depth_id && fields->depth_id != proof.independent_depth))) return false;
     if (!feed::MotionAudit::DecodeDepth(context, image)) return false;
     normalized = image.normalized;
-    if (projection) *projection = {image.camera, image.reversed};
+    if (projection) *projection = {image.camera, image.reversed, image.sample};
+    auto& vertex = graph.tracker->depth_source.vertex;
+    if (relearn_camera && vertex) vertex->looks.Relearn();
   }
   std::unique_lock lock(window.mutex);
   if (!window.Current() || window.generation != generation || window.context != context

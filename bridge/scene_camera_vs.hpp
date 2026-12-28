@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 
@@ -33,6 +34,7 @@ struct Tally {
   struct Run {
     uint64_t resource = 0, written = 0;
     uint32_t first = 0, count = 0, draws = 0;
+    uint32_t relative = 0;  // CPU readable start relative to the original VS binding.
   };
   struct Slot {
     Run current, longest;
@@ -54,7 +56,7 @@ struct Tally {
 class Observer {
   struct Buffer {
     uint32_t bytes = 0, first = 0, end = 0, drawn_slots = 0;
-    uint64_t written = 0;
+    uint64_t written = 0, revision = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
     bool mapped_write = false;
 #endif
@@ -72,12 +74,13 @@ class Observer {
     std::array<Retained, kSlots> retained;
     ::scene_feed::ConstantCopies copies;
     std::unordered_map<uint64_t, Buffer> buffers;
-    uint64_t invalid_through = 0;
+    uint64_t invalid_through = 0, revision = 0;
   };
   std::unique_ptr<Store> store_;
   std::array<Binding, kSlots> slots_{};
+  bool need_bindings_ = true;
   struct Location {
-    uint32_t slot = 0, count = 0, width = 0, height = 0;
+    uint32_t slot = 0, count = 0, width = 0, height = 0, relative = 0;
     policy::SceneCamera camera;
   };
   mutable Location known_;
@@ -151,10 +154,12 @@ class Observer {
   }
 
  public:
+  bool NeedBindings() const noexcept { return need_bindings_; }
   void Unbind() noexcept { slots_ = {}; }
 
   void Unknown() noexcept {
     Unbind();
+    need_bindings_ = true;
     known_ = {};
     if (store_) {
       store_->invalid_through = store_->copies.Writes();
@@ -190,7 +195,8 @@ class Observer {
     Destroy(resource);
     try {
       if (!store_) store_ = std::make_unique<Store>();
-      store_->buffers.emplace(resource.handle, Buffer{static_cast<uint32_t>(desc.buffer.size)});
+      store_->buffers.emplace(resource.handle, Buffer{.bytes = static_cast<uint32_t>(desc.buffer.size),
+                                                     .revision = ++store_->revision});
     } catch (...) {
       return;
     }
@@ -202,6 +208,7 @@ class Observer {
     if (const auto it = store_->buffers.find(resource.handle); it != store_->buffers.end()) {
       BeforeWrite(it->second, tally);
       it->second.written = 0;
+      it->second.revision = ++store_->revision;
 #if defined(NR_NEXUS_DEV_CONTROL)
       it->second.mapped_write = mapped_write;
 #endif
@@ -215,6 +222,7 @@ class Observer {
     auto& b = it->second;
     BeforeWrite(b, tally);
     b.written = 0;
+    b.revision = ++store_->revision;
 #if defined(NR_NEXUS_DEV_CONTROL)
     b.mapped_write = false;
 #endif
@@ -231,7 +239,9 @@ class Observer {
   }
 
   void Bind(const api::descriptor_table_update& update) noexcept {
-    if (!store_ || update.type != api::descriptor_type::constant_buffer || update.binding >= slots_.size()) return;
+    if (update.type != api::descriptor_type::constant_buffer || update.binding >= slots_.size()) return;
+    if (!update.binding && update.count == kSlots) need_bindings_ = false;
+    if (!store_) return;
     const auto* ranges = static_cast<const api::buffer_range*>(update.descriptors);
     for (uint32_t i = 0; i < update.count && update.binding + i < slots_.size(); ++i) {
       auto& slot = slots_[update.binding + i];
@@ -247,7 +257,8 @@ class Observer {
     }
   }
 
-  void Draw(Tally& tally, uint32_t width, uint32_t height) const noexcept {
+  template <typename Missing = std::nullptr_t>
+  void Draw(Tally& tally, uint32_t width, uint32_t height, [[maybe_unused]] Missing missing = nullptr) const noexcept {
     if (!store_) return;
     tally.width = width;
     tally.height = height;
@@ -261,8 +272,14 @@ class Observer {
         tally.evidence.max_bytes = (std::max)(tally.evidence.max_bytes, (s.end - s.first) * 4);
       }
 #endif
-      if (!s.buffer || s.buffer->written <= store_->invalid_through) continue;
+      if (!s.buffer) continue;
       const auto& b = *s.buffer;
+      if (b.written <= store_->invalid_through || b.first >= s.end || b.end <= s.first) {
+        if constexpr (!std::is_same_v<Missing, std::nullptr_t>) {
+          missing(static_cast<uint32_t>(i), Tally::Run{s.resource, b.revision, s.first, s.end - s.first, 1});
+        }
+        continue;
+      }
       const auto first = (std::max)(s.first, b.first);
       const auto end = (std::min)(s.end, b.end);
       if (end < first + 16) continue;
@@ -272,9 +289,10 @@ class Observer {
 #endif
       auto& slot = tally.slots[i];
       auto& run = slot.current;
-      if (run.written != b.written || run.first != first - b.first || run.count != end - first) {
+      if (run.written != b.written || run.first != first - b.first || run.count != end - first
+          || run.relative != first - s.first) {
         if (run.draws > slot.longest.draws) slot.longest = run;
-        run = {s.resource, b.written, first - b.first, end - first, 0};
+        run = {s.resource, b.written, first - b.first, end - first, 0, first - s.first};
         s.buffer->drawn_slots |= 1u << i;
       }
       ++run.draws;
@@ -283,15 +301,32 @@ class Observer {
 
   // Search only at the same point at which the depth image is sealed.
   SceneProjection Pick(const Tally& tally) const noexcept {
+    return Pick(tally, [&](uint32_t slot, const auto& accept) { return VisitSlot(tally, slot, accept); });
+  }
+
+  struct Layout {
+    uint32_t slot = kSlots, offset = 0;
+    policy::CameraForm form = policy::CameraForm::eProduct;
+    bool columns = false;
+  };
+
+  Layout Learned() const noexcept {
+    const auto& view = known_.camera;
+    return view.found ? Layout{known_.slot, known_.relative + view.offset, view.form, view.columns} : Layout{};
+  }
+
+  template <typename Visit>
+  SceneProjection Pick(const Tally& tally, Visit visit) const noexcept {
     if (!store_ || !tally.width || !tally.height) return {};
     const auto& held = known_.camera;
     if (held.found && known_.width == tally.width && known_.height == tally.height) {
-      const bool matched = VisitSlot(tally, known_.slot, [&](const Tally::Run& run, const float* values) {
+      const bool matched = visit(known_.slot, [&](const Tally::Run& run, const float* values) {
         if (known_.count != run.count) return false;
         const auto next = policy::SceneCameraAt(values, run.count, held.offset, held.columns,
                                                 tally.width, tally.height, held.form);
         if (!next.found || next.turnOnly || (policy::SquarePixels(held) && !policy::SquarePixels(next))) return false;
         known_.camera = next;
+        known_.relative = run.relative;
 #if defined(NR_NEXUS_DEV_CONTROL)
         tally.evidence.from_saved = &run == &store_->retained[known_.slot].run;
         tally.evidence.slot = known_.slot;
@@ -303,7 +338,7 @@ class Observer {
     }
     struct Seen {
       policy::SceneCamera camera;
-      uint32_t slot, count, draws;
+      uint32_t slot, count, draws, relative;
     };
     std::array<Seen, kSlots * 4> seen;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -311,12 +346,12 @@ class Observer {
 #endif
     uint32_t n = 0;
     for (uint32_t slot = 0; slot < kSlots; ++slot) {
-      VisitSlot(tally, slot, [&](const Tally::Run& run, const float* values) {
+      visit(slot, [&](const Tally::Run& run, const float* values) {
         const auto before = n;
         policy::SceneCamera cameras[4];
         const auto found = policy::FindSceneCameras(values, run.count, tally.width, tally.height, cameras, 4);
         for (uint32_t i = 0; i < found; ++i) {
-          if (!cameras[i].turnOnly) seen[n++] = {cameras[i], slot, run.count, run.draws};
+          if (!cameras[i].turnOnly) seen[n++] = {cameras[i], slot, run.count, run.draws, run.relative};
         }
         if (n == before) return false;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -332,7 +367,7 @@ class Observer {
                                && held.columns == seen[i].camera.columns && held.form == seen[i].camera.form; });
     if (choice < 0) return {};
     const auto& pick = seen[static_cast<uint32_t>(choice)];
-    known_ = {pick.slot, pick.count, tally.width, tally.height, pick.camera};
+    known_ = {pick.slot, pick.count, tally.width, tally.height, pick.relative, pick.camera};
 #if defined(NR_NEXUS_DEV_CONTROL)
     tally.evidence.from_saved = (from_saved & (1u << pick.slot)) != 0;
     tally.evidence.slot = pick.slot;

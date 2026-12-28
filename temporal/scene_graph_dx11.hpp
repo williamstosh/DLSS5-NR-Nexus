@@ -1090,7 +1090,6 @@ inline void NoteCommand(ID3D11DeviceContext* context, api::indirect_command type
       // ReShade's execute notification alone cannot replay all bindings.
       if (auto& camera = window.tracker->depth_source.vertex) {
         camera->buffers.Unknown();
-        camera->initial = true;
       }
       window.tracker->scene.trace.Invalidate("unobserved_commands");
       window.dirty.store(Window::ALL, std::memory_order_relaxed);

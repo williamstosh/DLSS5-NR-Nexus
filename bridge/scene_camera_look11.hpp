@@ -1,0 +1,229 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <d3d11_1.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <utility>
+
+#include "scene_camera_vs.hpp"
+
+namespace renodx::addons::dlss5::bridge::camera_vs {
+
+// Adapted from LookAtConstants and ReadLooks in MFG Unlocker 1.8.2
+// (Michael Robles, MIT). A previous GPU copy can teach the layout but
+// never supplies the pose. Capture the actual constants after Unmap.
+struct Sample11 {
+  Microsoft::WRL::ComPtr<ID3D11Buffer> values;
+  uint32_t width = 0, height = 0;
+  policy::CameraForm form = policy::CameraForm::eProduct;
+  bool columns = false;
+
+  HRESULT Read(ID3D11DeviceContext* context, SceneProjection& result) const noexcept {
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    const auto hr = context->Map(values.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+    if (FAILED(hr)) return hr;
+    const auto camera = policy::SceneCameraAt(static_cast<const float*>(mapped.pData), policy::CameraFloats(form), 0,
+                                              columns, width, height, form);
+    context->Unmap(values.Get(), 0);
+    if (!camera.found || camera.turnOnly) return S_FALSE;
+    std::copy_n(camera.viewProjection, result.world_to_clip.size(), result.world_to_clip.begin());
+    return S_OK;
+  }
+};
+
+class Looks11 {
+  template <typename T>
+  using ComPtr = Microsoft::WRL::ComPtr<T>;
+
+  struct Look {
+    ComPtr<ID3D11Buffer> staging;
+    uint32_t bytes = 0;
+    Tally::Run run, current;
+  };
+
+  std::array<Look, kSlots> looks_;
+  uint32_t captured_ = 0, pending_ = 0, age_ = 0;
+  uint32_t width_ = 0, height_ = 0;
+  Observer::Layout known_;
+  ComPtr<ID3D11Buffer> constants_;
+  uint32_t floats_ = 0;
+  bool drawn_ = false;
+
+  // A VS can stay bound across Present and across a period without
+  // demand. Snapshot bindings once, then follow descriptor updates.
+  static void ReadBindings(ID3D11DeviceContext* context, Observer& buffers) noexcept {
+    ID3D11Buffer* bound[kSlots]{};
+    UINT first[kSlots]{}, count[kSlots]{};
+    ComPtr<ID3D11DeviceContext1> ranged;
+    if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&ranged)))) {
+      ranged->VSGetConstantBuffers1(0, kSlots, bound, first, count);
+    } else {
+      context->VSGetConstantBuffers(0, kSlots, bound);
+    }
+    api::buffer_range ranges[kSlots]{};
+    for (UINT i = 0; i < kSlots; ++i) {
+      ComPtr<ID3D11Buffer> buffer;
+      buffer.Attach(bound[i]);
+      if (!buffer) continue;
+      const api::resource cb{reinterpret_cast<uintptr_t>(buffer.Get())};
+      if (!buffers.Known(cb)) {
+        D3D11_BUFFER_DESC desc{};
+        buffer->GetDesc(&desc);
+        buffers.Init(cb, {desc.ByteWidth, api::memory_heap::gpu_only, api::resource_usage::constant_buffer}, nullptr);
+      }
+      ranges[i] = {cb, uint64_t{first[i]} * 16, ranged ? uint64_t{count[i]} * 16 : UINT64_MAX};
+    }
+    buffers.Bind({.binding = 0, .count = kSlots, .type = api::descriptor_type::constant_buffer, .descriptors = ranges});
+  }
+
+  void Learn(ID3D11DeviceContext* context, const Observer& observer) noexcept {
+    if (!pending_ || ++age_ < 2) return;
+    // Same asynchronous window as ReadLooks. Retain one pending batch
+    // without copying the other draws again while the GPU is busy.
+    Tally view{.width = width_, .height = height_};
+    uint32_t late = 0;
+    const auto matched = observer.Pick(view, [&](uint32_t index, const auto& accept) {
+      const auto mask = 1u << index;
+      if (!(pending_ & mask) || (late & mask)) return false;
+      auto& look = looks_[index];
+      D3D11_MAPPED_SUBRESOURCE mapped{};
+      const auto hr = context->Map(look.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+      if (FAILED(hr)) {
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING) late |= mask;
+        return false;
+      }
+      auto run = look.run;
+      run.first = 0;
+      run.count = look.bytes / 4;
+      const bool found = accept(run, static_cast<const float*>(mapped.pData));
+      context->Unmap(look.staging.Get(), 0);
+      return found;
+    });
+    if (matched) known_ = observer.Learned();
+    pending_ = matched || age_ >= 12 ? 0 : late;
+  }
+
+  bool Prepare(ID3D11DeviceContext* context, UINT count) noexcept {
+    if (constants_ && floats_ == count) return true;
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    const D3D11_BUFFER_DESC desc{.ByteWidth = count * 4, .Usage = D3D11_USAGE_STAGING, .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
+    if (FAILED(device->CreateBuffer(&desc, nullptr, &constants_))) return false;
+    floats_ = count;
+    return true;
+  }
+
+  void Record(ID3D11DeviceContext* context, uint32_t index, Tally::Run run) noexcept {
+    if (pending_ || (known_.slot != kSlots && known_.slot != index)) return;
+    auto& look = looks_[index];
+    // Match the CPU observer's longest run. A first object may use the
+    // scene slot before a later discard supplies the main camera.
+    if (captured_ & (1u << index)) {
+      const auto same = [&](const Tally::Run& other) {
+        return other.resource == run.resource && other.written == run.written && other.first == run.first
+            && other.count == run.count;
+      };
+      if (same(look.run)) {
+        ++look.run.draws;
+        return;
+      }
+      if (same(look.current)) run.draws += look.current.draws;
+      look.current = run;
+      if (run.draws <= look.run.draws) return;
+    } else {
+      look.current = {};
+    }
+    ComPtr<ID3D11Buffer> source;
+    context->VSGetConstantBuffers(index, 1, &source);
+    if (!source || reinterpret_cast<uintptr_t>(source.Get()) != run.resource) return;
+    D3D11_BUFFER_DESC desc{};
+    source->GetDesc(&desc);
+    if (run.first > desc.ByteWidth / 4 || run.count > desc.ByteWidth / 4 - run.first) return;
+
+    uint32_t first = run.first;
+    uint32_t count = (std::min)(run.count, ::scene_feed::ConstantCopies::kMostFloats);
+    ID3D11Buffer* target = nullptr;
+    if (known_.slot == index) {
+      const auto needed = policy::CameraFloats(known_.form);
+      if (known_.offset > count || needed > count - known_.offset || !Prepare(context, needed)) return;
+      first += known_.offset;
+      count = needed;
+      target = constants_.Get();
+      drawn_ = true;
+    } else {
+      if (!look.staging || look.bytes != count * 4) {
+        ComPtr<ID3D11Device> device;
+        context->GetDevice(&device);
+        const D3D11_BUFFER_DESC copy{.ByteWidth = count * 4, .Usage = D3D11_USAGE_STAGING, .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
+        ComPtr<ID3D11Buffer> staging;
+        if (FAILED(device->CreateBuffer(&copy, nullptr, &staging))) return;
+        look.staging = std::move(staging);
+        look.bytes = copy.ByteWidth;
+      }
+      target = look.staging.Get();
+    }
+    look.run = run;
+    ComPtr<ID3D11Predicate> predicate;
+    BOOL expected = FALSE;
+    context->GetPredication(&predicate, &expected);
+    if (predicate) context->SetPredication(nullptr, FALSE);
+    if (count * 4 == desc.ByteWidth) {
+      context->CopyResource(target, source.Get());
+    } else {
+      const D3D11_BOX range{first * 4, 0, 0, (first + count) * 4, 1, 1};
+      context->CopySubresourceRegion(target, 0, 0, 0, 0, source.Get(), 0, &range);
+    }
+    if (predicate) context->SetPredication(predicate.Get(), expected);
+    captured_ |= 1u << index;
+  }
+
+ public:
+  void Abandon() noexcept {
+    for (auto& look : looks_) look.staging.Detach();
+    constants_.Detach();
+  }
+
+  void Relearn() noexcept { known_ = {}; }
+
+  void Begin() noexcept {
+    drawn_ = false;
+    captured_ = 0;
+  }
+
+  void Draw(ID3D11DeviceContext* context, Observer& observer, Tally& tally,
+            uint32_t width, uint32_t height) noexcept {
+    if (observer.NeedBindings()) ReadBindings(context, observer);
+    if (!tally.width) {
+      Learn(context, observer);
+      Begin();
+    }
+    observer.Draw(tally, width, height, [&](uint32_t slot, const Tally::Run& run) {
+      Record(context, slot, run);
+    });
+  }
+
+  Sample11 Finish(const Observer& observer, uint32_t width, uint32_t height, bool cpu) noexcept {
+    if (cpu) {
+      known_ = observer.Learned();
+      pending_ = 0;
+      return {};
+    }
+    if (drawn_) {
+      return {constants_, width, height, known_.form, known_.columns};
+    }
+    if (!pending_ && captured_) {
+      pending_ = captured_;
+      age_ = 0;
+      width_ = width;
+      height_ = height;
+    }
+    known_ = {};
+    return {};
+  }
+};
+
+}  // namespace renodx::addons::dlss5::bridge::camera_vs

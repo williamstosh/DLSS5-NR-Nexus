@@ -11,11 +11,12 @@
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <utility>
 
 #include "host_shutdown.hpp"
-#include "scene_camera_vs.hpp"
+#include "scene_camera_look11.hpp"
 
 namespace renodx::addons::dlss5::bridge::depth11 {
 struct Raster {
@@ -198,6 +199,7 @@ struct Candidate {
   float min_depth = 0, max_depth = 1;
   bool snapshot = false;
   SceneProjection camera;
+  camera_vs::Sample11 sample;
   explicit operator bool() const noexcept { return texture != nullptr; }
 };
 
@@ -227,6 +229,7 @@ struct SnapshotPlan {
   bool attempted = false, recorded = false, failed = false;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> image;
   SceneProjection camera;
+  camera_vs::Sample11 sample;
 };
 
 // Pause the entire source path, including the copy scheduled one frame
@@ -332,6 +335,14 @@ class Observer {
   // Just one interval can own a native depth reference on this context.
   bool sample_camera_ = false;
   camera_vs::Tally camera_draws_;
+  std::unique_ptr<camera_vs::Looks11> looks_;
+
+  void CaptureCamera(SnapshotPlan& plan) noexcept {
+    plan.camera = camera.Pick(camera_draws_);
+    if (looks_ && camera_draws_.width) {
+      plan.sample = looks_->Finish(camera, camera_draws_.width, camera_draws_.height, static_cast<bool>(plan.camera));
+    }
+  }
 
   void RequestCamera(bool enable) noexcept {
     if (enable == sample_camera_) return;
@@ -340,6 +351,7 @@ class Observer {
       camera_users.fetch_add(1, std::memory_order_release);
     } else {
       camera.Unknown();
+      looks_.reset();
       camera_draws_ = {};
       camera_users.fetch_sub(1, std::memory_order_release);
     }
@@ -396,11 +408,13 @@ class Observer {
   Observer(const Observer&) = delete;
   Observer& operator=(const Observer&) = delete;
   ~Observer() {
-    RequestCamera(false);
     if (HostTerminating()) {
       texture_.Detach();
       plan_.image.Detach();
+      plan_.sample.values.Detach();
+      if (looks_) looks_->Abandon();
     }
+    RequestCamera(false);
   }
 
   // Handles are lookup keys only. Both the view and its resource can be
@@ -469,7 +483,7 @@ class Observer {
   }
   void DepthTest(const D3D11_DEPTH_STENCIL_DESC& desc) { test_ = desc; }
 
-  void Draw(uint32_t count, uint32_t instances, ImmediateHandoff* handoff = nullptr) {
+  void Draw(uint32_t count, uint32_t instances, ImmediateHandoff* handoff = nullptr, api::command_list* list = nullptr) {
     if (!count || !instances) {
       // D3D11 DrawAuto emits a draw event with no explicit counts.
       if (!count && !instances) ++current.indirect;
@@ -530,7 +544,15 @@ class Observer {
     }
 #endif
     if (sample_camera_ && xy && held_.generation == target->surface.birth) {
-      camera.Draw(camera_draws_, target->surface.width, target->surface.height);
+      // DX10 shares the CPU observer. Only a DX11 draw provides this
+      // immediate context for a GPU copy of the bound VS constants.
+      if (list && !looks_) looks_.reset(new (std::nothrow) camera_vs::Looks11{});
+      if (list && looks_ && !plan_.attempted) {
+        auto* context = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native()));
+        looks_->Draw(context, camera, camera_draws_, target->surface.width, target->surface.height);
+      } else {
+        camera.Draw(camera_draws_, target->surface.width, target->surface.height);
+      }
     }
     if (xy && range) {
       activity.full = true;
@@ -639,7 +661,7 @@ class Observer {
           plan_.attempted = true;
           // Pin the matrix with the before-clear image. Later uploads may
           // reuse the same buffer. Two depth ranges have no single inverse.
-          if (sample_camera_ && !activity.partitioned) plan_.camera = camera.Pick(camera_draws_);
+          if (sample_camera_ && !activity.partitioned) CaptureCamera(plan_);
           *copy = {plan_.capture, plan_.route, held_, std::move(texture_), std::move(plan_.image)};
         }
       }
@@ -764,7 +786,7 @@ class Observer {
     }
     if (sample_camera_) {
       if (sample.receipt.resource && sample.texture && sample.Eligible()) {
-        sample.plan.camera = camera.Pick(camera_draws_);
+        CaptureCamera(sample.plan);
       }
 #if defined(NR_NEXUS_DEV_CONTROL)
       sample.camera_evidence = camera_draws_.evidence;
@@ -779,13 +801,14 @@ class Observer {
   // GetCandidate is the one-frame demand signal. A skipped Present does not
   // renew it, so the device never holds an unrequested source across frames.
   Candidate Take(api::swapchain* chain, Sample& sample, Snapshot capture = nullptr, uint64_t route = 0,
-                 bool motion = false) {
+                 bool motion = false, bool relearn_camera = false) {
     if (!chain || chain != sealed_chain_ || demand_thread_ || sample.chain != chain
         || sample.context != immediate || sample.ordinal != sealed
         || sample.thread != GetCurrentThreadId() || sample.shared || sample.claimed) return {};
     sample.claimed = true;
     demand_thread_ = sample.thread;
     RequestCamera(motion);
+    if (relearn_camera && looks_) looks_->Relearn();
     plan_.route = route;
     if (capture && route && sample.Cleared() && !interrupted_ && !current.draws && current.Complete()) {
       plan_.capture = capture;
@@ -806,12 +829,12 @@ class Observer {
       sample.borrowed = true;
       return {std::move(sample.plan.image), receipt.generation, sample.cleared.reversed,
               sample.cleared.min_depth, sample.cleared.max_depth, true,
-              motion ? sample.plan.camera : SceneProjection{}};
+              motion ? sample.plan.camera : SceneProjection{}, motion ? sample.plan.sample : camera_vs::Sample11{}};
     }
     if (!sample.texture || !sample.Eligible()) return {};
     sample.borrowed = true;
     return {std::move(sample.texture), receipt.generation, sample.activity.clears == 2,
-            0, 1, false, motion ? sample.plan.camera : SceneProjection{}};
+            0, 1, false, motion ? sample.plan.camera : SceneProjection{}, motion ? sample.plan.sample : camera_vs::Sample11{}};
   }
 };
 
@@ -1070,12 +1093,12 @@ inline bool Draw(api::command_list* list, uint32_t count, uint32_t instances, ui
   // The usual immediate context needs neither a COM call nor a hash lookup.
   std::lock_guard lock(mutex);
   if (recent && recent->immediate == list) {
-    recent->Draw(count, instances);
+    recent->Draw(count, instances, nullptr, list);
   } else {
     for (auto& [device, owner] : devices) {
       if (owner.immediate != list) continue;
       recent = &owner;
-      owner.Draw(count, instances);
+      owner.Draw(count, instances, nullptr, list);
       break;
     }
   }
@@ -1208,11 +1231,12 @@ inline Sample Seal(api::command_queue* queue, api::swapchain* chain) noexcept {
 // Only call this for an explicit, active source request. It renews demand
 // for the next frame even when the current one could not be borrowed.
 inline Candidate GetCandidate(api::command_queue* queue, api::swapchain* chain, Sample& sample,
-                              Snapshot capture = nullptr, uint64_t route = 0, bool motion = false) noexcept {
+                              Snapshot capture = nullptr, uint64_t route = 0, bool motion = false,
+                              bool relearn_camera = false) noexcept {
   Candidate result;
   if (!source_enabled || !queue || !chain || !sample.ordinal) return result;
   internal::Observe(queue->get_device(), queue->get_immediate_command_list(), [&](Observer& owner) {
-    result = owner.Take(chain, sample, capture, route, motion);
+    result = owner.Take(chain, sample, capture, route, motion, relearn_camera);
   });
   return result;
 }

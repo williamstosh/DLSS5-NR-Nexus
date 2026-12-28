@@ -108,7 +108,8 @@ class Interval {
   // R8 coverage is 0 unknown, 1 reconstructed, 2 game. Only a dense game
   // field reports discovered_motion. Depth is already near-one R32F.
   std::optional<Fields> Take(ID3D11Texture2D* displayed, HWND window, uint64_t generation,
-                             uint64_t sequence, bool need_motion, bool need_depth, bool need_camera = false) noexcept {
+                             uint64_t sequence, bool need_motion, bool need_depth, bool need_camera = false,
+                             bool relearn_camera = false) noexcept {
     auto* context = std::exchange(context_, nullptr);
     if (!context) return {};
     auto& state = internal::selected;
@@ -143,7 +144,7 @@ class Interval {
       // completion so it cannot turn its own observation off.
       discover_depth = need_depth && (!fields || !fields->depth);
       if (discover_depth && display != scene::DisplayStatus::UNRELATED) {
-        scene::CompleteDepth(context, proof, fields, &projection);
+        scene::CompleteDepth(context, proof, fields, &projection, relearn_camera);
 #if defined(NR_NEXUS_DEV_CONTROL)
         auto& graph = feed::discovery::window;
         std::lock_guard graph_lock(graph.mutex);

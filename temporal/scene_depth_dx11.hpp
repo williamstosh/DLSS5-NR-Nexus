@@ -11,7 +11,7 @@
 #include <utility>
 
 #include "scene_inputs_dx11.hpp"
-#include "../bridge/scene_camera_vs.hpp"
+#include "../bridge/scene_camera_look11.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/live_policy.h"
 
 namespace renodx::addons::dlss5::scene_feed::dx11::discovery {
@@ -19,6 +19,7 @@ namespace renodx::addons::dlss5::scene_feed::dx11::discovery {
 struct DepthProjection {
   bridge::SceneProjection camera;
   bool reversed = true;  // Decoded temporal inputs already use near-one Z.
+  bridge::camera_vs::Sample11 sample;
 };
 
 // A private copy of this application's depth plane. The native DSV and
@@ -34,6 +35,7 @@ struct DepthImage {
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   bool reversed = false, decoded = false;
   bridge::SceneProjection camera;
+  bridge::camera_vs::Sample11 sample;
 #if defined(NR_NEXUS_DEV_CONTROL)
   bridge::camera_vs::Tally::Evidence camera_evidence;
 #endif
@@ -106,37 +108,7 @@ class DepthSource {
   struct VertexCamera {
     bridge::camera_vs::Observer buffers;
     bridge::camera_vs::Tally draws;
-    bool initial = true;
-
-    // A VS can stay bound across Present and across a period without
-    // demand. Snapshot bindings once, then follow descriptor updates.
-    void ReadBindings(ID3D11DeviceContext* context) noexcept {
-      namespace api = reshade::api;
-      constexpr UINT slots = bridge::camera_vs::kSlots;
-      ID3D11Buffer* bound[slots]{};
-      UINT first[slots]{}, count[slots]{};
-      ComPtr<ID3D11DeviceContext1> ranged;
-      if (SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&ranged)))) {
-        ranged->VSGetConstantBuffers1(0, slots, bound, first, count);
-      } else {
-        context->VSGetConstantBuffers(0, slots, bound);
-      }
-      api::buffer_range ranges[slots]{};
-      for (UINT i = 0; i < slots; ++i) {
-        ComPtr<ID3D11Buffer> buffer;
-        buffer.Attach(bound[i]);
-        if (!buffer) continue;
-        const api::resource cb{reinterpret_cast<uintptr_t>(buffer.Get())};
-        if (!buffers.Known(cb)) {
-          D3D11_BUFFER_DESC desc{};
-          buffer->GetDesc(&desc);
-          buffers.Init(cb, {desc.ByteWidth, api::memory_heap::gpu_only, api::resource_usage::constant_buffer}, nullptr);
-        }
-        ranges[i] = {cb, uint64_t{first[i]} * 16, ranged ? uint64_t{count[i]} * 16 : UINT64_MAX};
-      }
-      buffers.Bind({.binding = 0, .count = slots, .type = api::descriptor_type::constant_buffer, .descriptors = ranges});
-      initial = false;
-    }
+    bridge::camera_vs::Looks11 looks;
   };
   std::unique_ptr<VertexCamera> vertex;
   DepthImage image;
@@ -157,7 +129,11 @@ class DepthSource {
     }
     if (!need_camera) vertex.reset();
     else if (!vertex) vertex.reset(new (std::nothrow) VertexCamera{});
-    else vertex->draws = {};
+    else {
+      vertex->draws = {};
+      vertex->looks.Begin();
+    }
+    image.sample = {};
     enabled = true;
     following = false;
     owner = nullptr;
@@ -171,8 +147,7 @@ class DepthSource {
   // the draw, before another upload or descriptor change can replace it.
   void CameraDraw(ID3D11DeviceContext* context, const Surface& depth) noexcept {
     if (!vertex || depth.id != selected_ || !source_) return;
-    if (vertex->initial) vertex->ReadBindings(context);
-    vertex->buffers.Draw(vertex->draws, depth.width, depth.height);
+    vertex->looks.Draw(context, vertex->buffers, vertex->draws, depth.width, depth.height);
   }
 
   bool NeedsResource() const noexcept { return enabled && !selected_; }
@@ -235,6 +210,10 @@ class DepthSource {
     }
     if (capture) copied_ = selected_ && selected_ == depth && CopyDepth(context);
     segments_.EndFrame();
+    const bool deliver = copied_ && !invalid_ && selected_ == depth;
+    if (deliver && vertex) {
+      image.sample = vertex->looks.Finish(vertex->buffers, image.width, image.height, static_cast<bool>(image.camera));
+    }
     source_.Reset();
     owner = context;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -245,7 +224,7 @@ class DepthSource {
       if (uses[i].key == selected_) observation.draws = uses[i].draws;
     }
 #endif
-    return copied_ && !invalid_ && selected_ == depth ? selected_ : 0;
+    return deliver ? selected_ : 0;
   }
 };
 

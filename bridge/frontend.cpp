@@ -96,6 +96,28 @@ struct __declspec(uuid("7509c2cc-48cc-4207-9bdf-7cd3d114bef2")) Output {
   uint64_t announced = 0;
   uint32_t attempts = 0;
   bool finish_vk = false;
+  bridge::camera_vs::Sample11 camera11;
+  bool relearn_camera = false;
+
+  void ReadCamera11(ID3D11DeviceContext* context, bridge::SceneProjection* posting = nullptr) noexcept {
+    if (!camera11.values) return;
+    bridge::SceneProjection camera;
+    auto result = camera11.Read(context, camera);
+    if (result == DXGI_ERROR_WAS_STILL_DRAWING) {
+      if (posting) return;
+      // A nonblocking Map may only initiate the CPU transfer, including
+      // after the draw itself has completed. One final attempt, never wait.
+      result = camera11.Read(context, camera);
+    }
+    if (result == S_OK) {
+      if (posting) *posting = camera;
+      else if (!producer.CompleteCamera11(camera)) result = S_FALSE;
+    } else if (result == S_FALSE) {
+      relearn_camera = true;
+    }
+    camera11 = {};
+  }
+
   HRESULT error = S_OK;
 #if defined(NR_NEXUS_DEV_CONTROL)
   bridge::depth11::Window depth;
@@ -357,6 +379,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
   std::unique_lock lock(output->mutex, std::try_to_lock);
   if (!lock.owns_lock()) return;
   output->finish_vk = false;
+  output->camera11 = {};
   const auto api = chain->get_device()->get_api();
   // Release on the source's own callback, never via another device's Select.
   if (selected != output) output->latency.Restore();
@@ -474,10 +497,15 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                 return {};
               }
             }
+            const auto sample_camera = [&](bridge::DepthFrame& target, const bridge::camera_vs::Sample11& sample) {
+              if (!sample.values || target.camera || scene.motion || !sink.RequestedCamera()) return;
+              output->camera11 = sample;
+            };
             if (candidate) {
               auto frame = writer->Record(channel, index, device, immediate, candidate, mode, demand);
               if (frame.texture) {
                 frame.camera = candidate.camera;
+                sample_camera(frame, candidate.sample);
                 return frame;
               }
               output->depth_transfer.Failed(channel.session->route.generation);
@@ -490,9 +518,10 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
               // original DSV convention and the matrix from the copied draw.
               frame.camera = scene_interval.projection.camera;
               frame.reversed = scene_interval.projection.reversed;
+              sample_camera(frame, scene_interval.projection.sample);
             }
             return frame;
-          });
+          }, {}, [&](bridge::SceneProjection& projection) { output->ReadCamera11(immediate, &projection); });
     };
     const auto buffer = chain->get_current_back_buffer();
     const char* name = nullptr;
@@ -598,7 +627,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
           }
           if (observing) {
             candidate = bridge::depth11::GetCandidate(queue, chain, *depth, bridge::DepthSend11::Capture,
-                                                       sink.State()->route.generation, sink.RequestedCamera());
+                                                       sink.State()->route.generation, sink.RequestedCamera(), output->relearn_camera);
           }
         }
         auto* displayed = static_cast<ID3D11Texture2D*>(resource);
@@ -606,8 +635,11 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
         const bool discover = sink.RequestedScene();
         const auto fields = scene_interval.Take(displayed, window, state ? state->route.generation : 0,
             sink.CurrentSequence(), discover && sink.RequestedMotion(),
-            discover && !candidate && sink.RequestedDepth() != bridge::DepthDemand::NONE, sink.RequestedCamera());
+            discover && !candidate && sink.RequestedDepth() != bridge::DepthDemand::NONE,
+            sink.RequestedCamera(), output->relearn_camera);
+        output->relearn_camera = false;
         accepted = submit_current(immediate, displayed, candidate, source_depth_dx11, fields ? &*fields : nullptr);
+        if (!accepted) output->camera11 = {};
 #if defined(NR_NEXUS_DEV_CONTROL)
         const auto& trace = scene_interval.trace;
         // Rotate across source phases when Carrier keeps every second or third frame.
@@ -824,15 +856,23 @@ void Finish(api::command_queue* queue, api::swapchain* chain) {
   if (!chain || !queue || !chain->get_device()) return;
   const auto api = chain->get_device()->get_api();
   if (api == api::device_api::d3d12) return bridge::depth12::Finish(queue, chain);
-  if (api != api::device_api::vulkan && api != api::device_api::d3d9
+  if (api != api::device_api::d3d11 && api != api::device_api::vulkan && api != api::device_api::d3d9
       && !(api == api::device_api::opengl && bridge::depth_gl::enabled)) return;
   std::shared_lock gate(registry);
   if (!accepting) return;
   if (auto* output = chain->get_private_data<Output>(); output && selected == output) {
-    std::unique_lock lock(output->mutex);
+    std::unique_lock lock(output->mutex, std::defer_lock);
+    if (api == api::device_api::d3d11) {
+      if (!lock.try_lock() || !output->camera11.values) return;
+    } else {
+      lock.lock();
+    }
     gate.unlock();
     try {
-      if (api == api::device_api::d3d9) {
+      if (api == api::device_api::d3d11) {
+        auto* native = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(queue->get_native()));
+        output->ReadCamera11(native);
+      } else if (api == api::device_api::d3d9) {
         if (output->dx9.FinishPresent(&output->producer)) output->last_source = GetTickCount64();
       } else if (api == api::device_api::opengl) {
         [[maybe_unused]] const bool armed = output->gl.GetRoute() == bridge::GlSource::Route::EXTERNAL_D3D12

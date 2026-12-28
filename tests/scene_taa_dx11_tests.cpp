@@ -388,6 +388,98 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
     Check(vs.armed && vs.selected && vs.from_saved && (vs.bound_slots & 2) && (vs.readable_slots & 2)
               && vs.slot == 1 && vs.max_bytes >= sizeof(matrices), "depth copy keeps the contributing VS upload");
 #endif
+    namespace camera = renodx::addons::dlss5::bridge::camera_vs;
+    camera::Observer observer;
+    observer.Bind({.count = camera::kSlots, .type = api::descriptor_type::constant_buffer});
+    Check(!observer.NeedBindings(), "an empty VS state only needs one binding snapshot");
+    observer.Unknown();
+    camera::Tally tally;
+    camera::Looks11 looks;
+    auto desc = constant_desc;
+    desc.Usage = D3D11_USAGE_DYNAMIC;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    ComPtr<ID3D11Buffer> mapped;
+    Check(SUCCEEDED(device->CreateBuffer(&desc, nullptr, &mapped)), "create mapped camera");
+    const api::resource dynamic{reinterpret_cast<uintptr_t>(mapped.Get())};
+    observer.Init(dynamic, buffer, nullptr);
+    const auto write = [&](float translation) {
+      observer.Invalidate(dynamic, &tally, true);
+      matrices[3] = translation;
+      D3D11_MAPPED_SUBRESOURCE bytes{};
+      Check(SUCCEEDED(context->Map(mapped.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &bytes)), "upload camera");
+      std::memcpy(bytes.pData, matrices.data(), sizeof(matrices));
+      context->Unmap(mapped.Get(), 0);
+    };
+    write(3);
+    context->VSSetConstantBuffers(1, 1, mapped.GetAddressOf());
+    // The real VS binding predates the observer. There is no new Bind event.
+    looks.Draw(context, observer, tally, WIDTH, HEIGHT);
+    write(6);
+    Check(!looks.Finish(observer, WIDTH, HEIGHT, false).values, "a learning copy cannot supply the pose");
+    // Only the test synchronizes. A later successful read learns a location,
+    // never a matrix for a different draw.
+    context->CopyResource(staging.Get(), isolated->depth.Get());
+    Check(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &result)), "retire the test draw");
+    context->Unmap(staging.Get(), 0);
+    const auto draw_camera = [&](float translation) {
+      looks.Begin();
+      tally = {};
+      write(5);
+      looks.Draw(context, observer, tally, WIDTH, HEIGHT);
+      write(translation);
+      looks.Draw(context, observer, tally, WIDTH, HEIGHT);
+      looks.Draw(context, observer, tally, WIDTH, HEIGHT);
+      write(12);
+      looks.Draw(context, observer, tally, WIDTH, HEIGHT);
+      return looks.Finish(observer, WIDTH, HEIGHT, false);
+    };
+    Check(!draw_camera(6).values, "pending layout cannot provide a new pose");
+    const auto pose = draw_camera(9);
+    Check(pose.values && pose.width == WIDTH && pose.height == HEIGHT, "learn VS binding from GPU");
+    Check(SUCCEEDED(context->Map(pose.values.Get(), 0, D3D11_MAP_READ, 0, &result)), "read actual draw");
+    matrices[3] = 9;
+    Check(std::memcmp(result.pData, matrices.data(), sizeof(matrices)) == 0, "same-draw camera bytes");
+    context->Unmap(pose.values.Get(), 0);
+    renodx::addons::dlss5::bridge::SceneProjection seen;
+    Check(pose.Read(context, seen) == S_OK && seen.world_to_clip[3] == 9.0 * fx,
+          "mapped camera is current and survives the later discard");
+    looks.Begin();
+    Check(!looks.Finish(observer, WIDTH, HEIGHT, false).values, "no reuse across an empty depth interval");
+
+    // Learn from a partial CPU upload. The next draw uses the same VS
+    // range but the app switches to DISCARD for the entire buffer.
+    ComPtr<ID3D11DeviceContext1> ranged;
+    Check(SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&ranged))), "VS range context");
+    desc.ByteWidth = 512;
+    ComPtr<ID3D11Buffer> large;
+    Check(SUCCEEDED(device->CreateBuffer(&desc, nullptr, &large)), "create ranged camera");
+    const UINT start = 16, length = 16;
+    ranged->VSSetConstantBuffers1(1, 1, large.GetAddressOf(), &start, &length);
+    const api::resource ranged_cb{reinterpret_cast<uintptr_t>(large.Get())};
+    constexpr UINT OFFSET = 16 * 16 + 64;
+    observer.Unknown();
+    observer.Init(ranged_cb, {512, api::memory_heap::gpu_only, api::resource_usage::constant_buffer}, nullptr);
+    observer.Update(ranged_cb, OFFSET, sizeof(matrices), matrices.data());
+    tally = {};
+    looks.Draw(context, observer, tally, WIDTH, HEIGHT);
+    Check(observer.Pick(tally).world_to_clip[3] == 9.0 * fx && observer.Learned().offset == 16,
+          "the CPU matrix offset is relative to the VS binding");
+    Check(!looks.Finish(observer, WIDTH, HEIGHT, true).values, "readable draws need no GPU pose");
+    observer.Invalidate(ranged_cb, nullptr, true);
+    matrices[3] = 13;
+    D3D11_MAPPED_SUBRESOURCE write_range{};
+    Check(SUCCEEDED(context->Map(large.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &write_range)), "map ranged camera");
+    std::memset(write_range.pData, 0, desc.ByteWidth);
+    std::memcpy(static_cast<uint8_t*>(write_range.pData) + OFFSET, matrices.data(), sizeof(matrices));
+    context->Unmap(large.Get(), 0);
+    tally = {};
+    looks.Draw(context, observer, tally, WIDTH, HEIGHT);
+    const auto moved = looks.Finish(observer, WIDTH, HEIGHT, false);
+    Check(moved.values && SUCCEEDED(context->Map(moved.values.Get(), 0, D3D11_MAP_READ, 0, &result)), "read VS slice");
+    context->Unmap(moved.values.Get(), 0);
+    Check(moved.Read(context, seen) == S_OK && seen.world_to_clip[3] == 13.0 * fx,
+          "GPU reads only the current pose at the learned byte offset");
+    context->VSSetConstantBuffers(1, 1, bound.GetAddressOf());
   }
   upload();
   Check(!present(true, true), "a color-only interval has no previous depth");

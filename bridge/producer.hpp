@@ -350,9 +350,21 @@ class Producer {
     return slot.ready11 && SUCCEEDED(slot.ready11.CopyTo(fence));
   }
 
-  template <class WriteDepth = std::nullptr_t>
+  // A write-discard camera may become readable during the game's real
+  // Present. Only publish it into the unclaimed slot of this same submission.
+  bool CompleteCamera11(const SceneProjection& camera) const noexcept {
+    if (!channel_ || last11_ >= SLOT_COUNT) return false;
+    auto& box = channel_->session->slots[last11_];
+    if (!box.Claim(Owner::POSTED, Owner::SOURCE)) return false;
+    box.frame.depth.camera = camera;
+    box.Publish(Owner::POSTED);
+    SetEvent(channel_->wake.get());
+    return true;
+  }
+
+  template <class WriteDepth = std::nullptr_t, class ReadCamera = std::nullptr_t>
   bool Submit11(ID3D11DeviceContext* immediate, ID3D11Texture2D* color, int64_t source_qpc = 0,
-                WriteDepth write_depth = nullptr, DepthTicket delayed_depth = {}) {
+                WriteDepth write_depth = nullptr, DepthTicket delayed_depth = {}, ReadCamera read_camera = nullptr) {
     if (!immediate || !color || immediate->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return false;
     D3D11_TEXTURE2D_DESC desc{};
     color->GetDesc(&desc);
@@ -408,6 +420,9 @@ class Producer {
     if (FAILED(hr = commands->Signal(slot.ready11.Get(), target.value))) return Failed(hr);
     immediate->Flush();
     last11_ = target.index;
+    if constexpr (!std::is_same_v<ReadCamera, std::nullptr_t>) {
+      if (depth.texture && !depth.camera) read_camera(depth.camera);
+    }
     return Post(target, source_qpc, depth, delayed_depth.sequence, scene);
   }
 
