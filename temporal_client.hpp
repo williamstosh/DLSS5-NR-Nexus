@@ -21,6 +21,7 @@
 #include "bridge/scene_audit_dx12.hpp"
 #include "third_party/mfg-unlocker/source/native/scene_feed/engine_motion.h"
 #include "output_framerate.hpp"
+#include "scene_feed.hpp"
 #include "temporal/dev_xefg_stage_timing.hpp"
 #include "temporal/ffx_pacing_types.hpp"
 #include "temporal/scene_depth_direction.hpp"
@@ -75,6 +76,8 @@ struct Module {
   CreateDx12Fn create_native_guides = nullptr;
   RecordWithMotionSourceDx12Fn record_native_guides = nullptr;
   RecordSceneGuidesDx12Fn record_scene_guides = nullptr;
+  RecordSceneComposeDx12Fn record_scene_compose = nullptr;
+  SubmitSceneComposeDx12Fn submit_scene_compose = nullptr;
   temporal_dxgi::WindowFunctions window;
   bool (*accepted_output_dxgi)(IDXGISwapChain4*, HWND, uint64_t, bool, double*) noexcept = nullptr;
   void (*read_display_intervals_dxgi)(IDXGISwapChain4*, HWND, uint64_t, output_framerate::DisplayIntervals*) noexcept = nullptr;
@@ -169,6 +172,8 @@ inline void Load() {
   candidate->create_native_guides = reinterpret_cast<CreateDx12Fn>(symbol("NexusTemporalCreateNativeGuidesDx12"));
   candidate->record_native_guides = reinterpret_cast<RecordWithMotionSourceDx12Fn>(symbol("NexusTemporalRecordNativeGuidesDx12"));
   candidate->record_scene_guides = reinterpret_cast<RecordSceneGuidesDx12Fn>(symbol("NexusTemporalRecordSceneGuidesDx12"));
+  candidate->record_scene_compose = reinterpret_cast<RecordSceneComposeDx12Fn>(symbol("NexusTemporalRecordSceneComposeDx12"));
+  candidate->submit_scene_compose = reinterpret_cast<SubmitSceneComposeDx12Fn>(symbol("NexusTemporalSubmitSceneComposeDx12"));
   candidate->enable_camera_with_device_identity = reinterpret_cast<EnableCameraWithDeviceIdentityDx12Fn>(
       symbol("NexusTemporalEnableCameraWithDeviceIdentityDx12"));
   candidate->enable_camera_with_depth_domain = reinterpret_cast<EnableCameraWithDepthDomainDx12Fn>(
@@ -502,6 +507,9 @@ struct Delivery {
   // The companion ABI labels every supplied motion texture NATIVE. Keep
   // the origin of decoded fields on the client that submitted them.
   bool reconstructed_motion = false;
+  // A normalized picture fit is reusable by all readers. A late SDK
+  // vector can still supersede it on the same frame's supplement slot.
+  bool picture_motion = false;
   bool discovered_motion = false;
   bool discovered_depth = false;
   bool discovered_sr_motion = false;
@@ -1353,7 +1361,7 @@ struct GuideSubmission {
       if (source == claimed_source && !recover_native_fields) {
         if (!delivery->HasGuides(source.generation, source.sequence) || delivery->fence.Get() != fence.Get()
             || delivery->context == nullptr) return false;
-        if (delivery->SuppliedMotion() || delivery->reset || frame.reset
+        if ((delivery->SuppliedMotion() && !delivery->picture_motion) || delivery->reset || frame.reset
             || (frame.motion_includes_jitter && (!frame.native_jitter_known
                 || !std::isfinite(frame.native_jitter_u) || !std::isfinite(frame.native_jitter_v)))) {
           frame.native_motion = nullptr;
@@ -1500,6 +1508,24 @@ struct GuideSubmission {
     const auto value = submitted + 1;
     frame.commands = slot.commands.Get();
     frame.slot = index;
+    // The same-frame supplement may have dropped depth. Only the main
+    // list prepares a selected DSV; auxiliary reads follow it on this queue.
+    const bool copied_depth = native_states && native_states->depth_copy.Prepare(frame.commands, frame.native_depth);
+    NativeRead guide_read(frame, native_states);
+    auto* const motion_input = frame.native_motion;
+    SceneCompositionDx12 composition;
+    bool recorded_composition = false;
+    if (!earlier && !staged && !body_only && !video_nr && (!native_only || scene) && (!motion_input || scene)
+        && producer->module && producer->module->record_scene_compose && producer->module->submit_scene_compose
+        && scene_feed::UsePictureMotion()) {
+      recorded_composition = producer->module->record_scene_compose(
+          producer->native, &frame, scene, scene_feed::Generation(), &composition);
+    }
+    const bool composed_motion = recorded_composition && composition.Bind(frame);
+    if (composed_motion) {
+      scene = nullptr;
+      nvof = {};
+    }
     NvofSettingsReceiptDx12 nvof_settings;
     NvofOutcomeDx12 nvof_outcome;
     if (staged) {
@@ -1522,14 +1548,9 @@ struct GuideSubmission {
     OutputDx12 output;
     MotionSourceDx12 motion_source = MotionSourceDx12::UNAVAILABLE;
     AmdFlowReceiptDx12 amd_flow;
-    // The same-frame supplement may have dropped depth. Only the main
-    // list prepares a selected DSV; auxiliary reads follow it on this queue.
-    const bool copied_depth = native_states && native_states->depth_copy.Prepare(frame.commands, frame.native_depth);
-    const auto result = [&] {
-      const NativeRead read(frame, native_states);
-      return producer->Record(frame, &output, nullptr, &motion_source, settings.refinement, &amd_flow,
-                              nullptr, depth_policy, scene);
-    }();
+    const auto result = producer->Record(frame, &output, nullptr, &motion_source, settings.refinement, &amd_flow,
+                                         nullptr, depth_policy, scene);
+    guide_read.Restore();
     // A late fallback would copy the application's post-effects colour.
     // Only submit a recording that consumed the exact staged NVOF product.
     const bool valid_record = staged
@@ -1567,7 +1588,7 @@ struct GuideSubmission {
       output.dispatched_sources = delivery->guides.dispatched_sources;
     }
     bool ordered_by_nvof = (nvof_outcome.result == Result::READY || nvof_outcome.result == Result::WARMING);
-    const bool use_native_motion = !scene && frame.native_motion != nullptr
+    const bool use_native_motion = !scene && !composed_motion && frame.native_motion != nullptr
         && (!frame.motion_includes_jitter || (frame.native_jitter_known && std::isfinite(frame.native_jitter_u)
                                               && std::isfinite(frame.native_jitter_v)));
     if (!earlier && use_native_motion && (video_flow || (separate_flow && !native_only && motion_source == MotionSourceDx12::NATIVE))) {
@@ -1631,7 +1652,7 @@ struct GuideSubmission {
     slot.velocity_input = audit ? native_states->velocity.owner : nullptr;
     slot.velocity_audit = audit;
     slot.source = std::move(producer);
-    slot.inputs = {frame.color, frame.native_motion, copied_depth ? native_states->depth_copy.source : frame.native_depth};
+    slot.inputs = {frame.color, motion_input, copied_depth ? native_states->depth_copy.source : frame.native_depth};
     slot.tagged_depth_copy = copied_depth ? native_states->depth_copy.target : nullptr;
     slot.scene_depth_input = frame.native_depth == confirmed_scene_depth.get() ? confirmed_scene_depth : nullptr;
     slot.input_fence = input_fence;
@@ -1644,6 +1665,7 @@ struct GuideSubmission {
     if (depth_policy.has_value() && !body_only) may_normalize_failed_claim = false;
     queue->ExecuteCommandLists(1, lists);
     carrier.executed = true;
+    if (recorded_composition) slot.source->module->submit_scene_compose(slot.source->native, queue.Get());
     if (audit) {
       slot.source->velocity_epoch = frame.source_generation;
       slot.source->velocity_audit = std::move(audit);
@@ -1809,7 +1831,8 @@ struct GuideSubmission {
       delivery->native_motion_source = 0;
       delivery->discovered_sr_motion = false;
       const bool supplied = output.motion_ready && output.motion && motion_source == MotionSourceDx12::NATIVE;
-      delivery->reconstructed_motion = supplied && (scene
+      delivery->picture_motion = supplied && composed_motion && !composition.filled;
+      delivery->reconstructed_motion = supplied && (scene || composed_motion
           || (carrier.motion && carrier.fields->kind == bridge::MotionKind::RECONSTRUCTED));
       delivery->discovered_motion = supplied && (decoded_motion
           || (carrier.motion && carrier.fields->kind == bridge::MotionKind::DISCOVERED));

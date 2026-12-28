@@ -1,0 +1,24 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <memory>
+
+#include "../temporal_backend_api.hpp"
+
+namespace renodx::addons::dlss5::temporal_backend::dx12 {
+
+// Kept with the guide stream. The host may record several windows on
+// one device, each with its own source history and queue retirement.
+class SceneComposer {
+ public:
+  bool Record(ID3D12Device* device, const FrameDx12& frame, const SceneMotionDx12* scene,
+              uint64_t discovery_generation, SceneCompositionDx12* output) noexcept;
+  void Submitted(ID3D12CommandQueue* queue) noexcept;
+  bool IsPictureInput(ID3D12Resource* motion) const noexcept;
+
+ private:
+  struct State;
+  std::shared_ptr<State> state_;
+};
+
+}  // namespace renodx::addons::dlss5::temporal_backend::dx12

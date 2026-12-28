@@ -17,6 +17,13 @@
 #include "temporal_backend_api.hpp"
 #include "temporal_guides.hpp"
 
+namespace renodx::addons::dlss5::internal {
+#if defined(NR_NEXUS_DEV_CONTROL) || defined(NR_NEXUS_TEST_SCENE_INPUTS)
+// Process-local comparisons only. Neither INI nor a player preset can set it.
+inline std::atomic_uint32_t scene_motion_comparison{0};
+#endif
+}  // namespace renodx::addons::dlss5::internal
+
 namespace renodx::addons::dlss5::scene_feed {
 
 using temporal_guides::Frame;
@@ -30,6 +37,13 @@ inline std::atomic_uint64_t discovery_generation{1};
 
 inline bool Enabled() noexcept { return enabled.load(std::memory_order_acquire); }
 inline uint64_t Generation() noexcept { return discovery_generation.load(std::memory_order_acquire); }
+
+inline bool UsePictureMotion() noexcept {
+#if defined(NR_NEXUS_DEV_CONTROL) || defined(NR_NEXUS_TEST_SCENE_INPUTS)
+  if (internal::scene_motion_comparison.load(std::memory_order_relaxed) != 0) return false;
+#endif
+  return Enabled();
+}
 
 inline void SetEnabled(bool value) noexcept {
   if (enabled.exchange(value, std::memory_order_acq_rel) != value) {

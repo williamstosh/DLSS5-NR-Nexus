@@ -2810,10 +2810,6 @@ inline bool LegacyEstimationWasEnabled() noexcept { return legacy_estimation.loa
 #if defined(NR_NEXUS_DEV_CONTROL)
 inline std::atomic_bool scene_capture_active{false};
 #endif
-#if defined(NR_NEXUS_DEV_CONTROL) || defined(NR_NEXUS_TEST_SCENE_INPUTS)
-// Process-local comparisons only. Neither INI nor a player preset can set it.
-inline std::atomic_uint32_t scene_motion_comparison{0};
-#endif
 #if defined(NR_NEXUS_TEST_SCENE_INPUTS)
 inline std::atomic_bool temporal_guide_estimation_enabled{true};
 #endif

@@ -759,7 +759,7 @@ inline PresentGuideSet::NrFields SubmittedStandaloneFields(const PresentStream& 
   PresentGuideSet::NrFields fields;
   const auto add = [&](const temporal_backend::client::Delivery& delivery) {
     if (!delivery.HasGuides(stream.temporal_epoch, sequence)) return;
-    fields.motion |= delivery.SuppliedMotion();
+    fields.motion |= delivery.SuppliedMotion() && !delivery.picture_motion;
     fields.depth |= delivery.SuppliedDepth();
   };
   if (include_early) add(stream.standalone_guides);

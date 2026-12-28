@@ -439,6 +439,31 @@ using RecordWithMotionSourceDx12Fn = Result (*)(
 using RecordSceneGuidesDx12Fn = Result (*)(
     void*, const FrameDx12*, OutputDx12*, MotionSourceDx12*, const SceneMotionDx12*) noexcept;
 
+// Optional ABI 4 companion entry points. Record also returns true for a
+// history-only frame. Submit exactly once after executing a recorded list.
+// The output is sampled on that list by the existing guide normalizer.
+struct SceneCompositionDx12 {
+  ID3D12Resource* motion = nullptr;
+  uint32_t width = 0, height = 0;
+  bool filled = false, fitted = false, layered = false;
+
+  bool Bind(FrameDx12& frame) const noexcept {
+    if (!motion || !width || !height || frame.reset || (frame.native_motion && !filled)) return false;
+    frame.native_motion = motion;
+    frame.motion_view_scale_x = frame.motion_view_scale_y = 1.f;
+    frame.motion_view_offset_x = frame.motion_view_offset_y = 0.f;
+    // Composer writes current-to-previous pixels of its active output.
+    frame.motion_to_uv_x = 1.f / static_cast<float>(width);
+    frame.motion_to_uv_y = 1.f / static_cast<float>(height);
+    frame.motion_includes_jitter = false;
+    return true;
+  }
+};
+
+using RecordSceneComposeDx12Fn = bool (*)(
+    void*, const FrameDx12*, const SceneMotionDx12*, uint64_t, SceneCompositionDx12*) noexcept;
+using SubmitSceneComposeDx12Fn = void (*)(void*, ID3D12CommandQueue*) noexcept;
+
 struct StandaloneEstimatedGuidesDx12 {
   ID3D12Resource* motion = nullptr;
   ID3D12Resource* depth = nullptr;

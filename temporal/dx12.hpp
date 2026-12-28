@@ -31,6 +31,7 @@
 #endif
 #include "nvof_stage.hpp"
 #include "standalone_xefg_camera.hpp"
+#include "scene_composer_dx12.hpp"
 
 namespace renodx::addons::dlss5::temporal_backend::dx12 {
 
@@ -512,6 +513,7 @@ struct Output {
 struct Context {
   using Constants = GuideConstants;
   ComPtr<ID3D12Device> device;
+  SceneComposer picture;
   ComPtr<ID3D12RootSignature> root;
   ComPtr<ID3D12PipelineState> pipeline;
   ComPtr<ID3D12DescriptorHeap> descriptors;
@@ -565,6 +567,7 @@ struct Context {
   // A late field uses the original S-1 phase, not S's own raster phase.
   std::optional<std::array<float, 2>> prior_jitter;
   bool previous_source_reset = false, previous_native_depth = false;
+  bool previous_picture_motion = false;
   MotionSourceDx12 previous_motion_source = MotionSourceDx12::UNAVAILABLE;
   NvofMotionStage::Reference native_reference;
   struct Supplement {
@@ -996,7 +999,10 @@ struct Context {
       // A rejected recording cannot replace the last submitted product.
       auto& receipt = receipts[previous_slot];
       const bool new_motion = supplement.guides.motion != receipt.motion;
-      if (new_motion) previous_motion_source = MotionSourceDx12::NATIVE;
+      if (new_motion) {
+        previous_motion_source = MotionSourceDx12::NATIVE;
+        previous_picture_motion = false;
+      }
       // D may be the sole carrier of S's raster phase. Keep the motion
       // phase when known, and never advance the S-1 reference on a supplement.
       if (supplement.jitter && (new_motion || !previous_jitter)) previous_jitter = supplement.jitter;
@@ -1144,7 +1150,7 @@ struct Context {
       const auto& receipt = receipts[previous_slot];
       if (receipt.source_generation != generation || receipt.source_sequence != sequence) return Result::INVALID_INPUT;
       if (previous_source_reset || input.reset || (input.motion_includes_jitter && !prior_jitter)
-          || (receipt.motion_ready && previous_motion_source == MotionSourceDx12::NATIVE)) {
+          || (receipt.motion_ready && previous_motion_source == MotionSourceDx12::NATIVE && !previous_picture_motion)) {
         native_motion = nullptr;
         scene = nullptr;
       }
@@ -1691,6 +1697,7 @@ struct Context {
       amd_flow.fallback = AmdFlowFallback::ANALYSIS_UNAVAILABLE;
     }
     previous_motion_source = output.motion_source;
+    previous_picture_motion = picture.IsPictureInput(native_motion);
     output.amd_flow = amd_flow;
     if (motion_source != nullptr && (ready || (amd_requested && flow_receipt != nullptr))) {
       *motion_source = output.motion_source;

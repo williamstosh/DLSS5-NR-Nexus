@@ -32,7 +32,7 @@ set_source_files_properties(vk_sdk.cpp PROPERTIES COMPILE_DEFINITIONS "${vk_sdk_
 target_compile_options(nexus_temporal_vk_vendor PRIVATE
   "/FI${CMAKE_CURRENT_SOURCE_DIR}/vk_sdk_native.hpp" /permissive /Zc:strictStrings-)
 target_include_directories(nexus_temporal_vk_vendor SYSTEM PRIVATE "${vulkan_stage}" "${ffx}/include")
-add_library(nexus_temporal SHARED backend.cpp vk_sdk.cpp $<TARGET_OBJECTS:nexus_temporal_vk_vendor>)
+add_library(nexus_temporal SHARED backend.cpp scene_composer_dx12.cpp vk_sdk.cpp $<TARGET_OBJECTS:nexus_temporal_vk_vendor>)
 set_property(TARGET nexus_temporal PROPERTY MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
 target_compile_definitions(nexus_temporal PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 if(NR_NEXUS_DEV_CONTROL)

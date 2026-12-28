@@ -99,6 +99,18 @@ extern "C" __declspec(dllexport) backend::Result NexusTemporalRecordSceneGuidesD
   return RecordGuidesWithMotionSourceDx12(context, input, output, origin, backend::dx12::Context::GuideWork::NATIVE_ONLY, scene);
 }
 
+extern "C" __declspec(dllexport) bool NexusTemporalRecordSceneComposeDx12(
+    void* context, const backend::FrameDx12* input, const backend::SceneMotionDx12* scene,
+    uint64_t discovery_generation, backend::SceneCompositionDx12* output) noexcept {
+  auto* owner = static_cast<backend::dx12::Context*>(context);
+  return owner && input && owner->picture.Record(owner->device.Get(), *input, scene, discovery_generation, output);
+}
+
+extern "C" __declspec(dllexport) void NexusTemporalSubmitSceneComposeDx12(
+    void* context, ID3D12CommandQueue* queue) noexcept {
+  if (context) static_cast<backend::dx12::Context*>(context)->picture.Submitted(queue);
+}
+
 // Retired model-only ABI; the shared guide recorder continues to produce native depth or a plane.
 extern "C" __declspec(dllexport) void NexusTemporalEnableStandaloneEstimateDx12(
     void*, ID3D12CommandQueue*) noexcept {}

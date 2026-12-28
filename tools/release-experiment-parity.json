@@ -2483,7 +2483,7 @@
         ["temporal_window.hpp", "if (game_depth) BindDepthState(states, depth, depth_copy);"],
         ["temporal_client.hpp", "native_states->depth_copy.Prepare(frame.commands, frame.native_depth)"],
         ["present_path.hpp", "states.depth_copy.Prepare(slot->list, depth);"],
-        ["temporal_client.hpp", "const NativeRead read(frame, native_states);"],
+        ["temporal_client.hpp", "const NativeRead read(scene_frame, native_states);"],
         ["temporal/media_mf.hpp", "static void STDMETHODCALLTYPE MediaCopyRegion1("],
         ["d3d11_bridge.hpp", "source_frame, &slot.temporal_output, nullptr,"],
         ["temporal_window.hpp", "inline void ObserveTemporalApplication("],
