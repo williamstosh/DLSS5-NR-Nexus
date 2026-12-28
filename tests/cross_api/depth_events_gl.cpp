@@ -432,7 +432,7 @@ void CheckNative() {
   Check(read().handle == BUFFER && read(true).whole, "renderbuffer class");
   gl.fbo = 0;
   Check(read().handle == DEFAULT && read(true).whole, "implicit back depth");
-  for (int mode = 0; mode < 12; ++mode) {
+  for (int mode = 0; mode < 13; ++mode) {
     gl = original;
     switch (mode) {
       case 0: gl.test = false; break;
@@ -443,35 +443,53 @@ void CheckNative() {
       case 5: gl.layered = 1; break;
       case 6: gl.scissor = true; --gl.rect[2]; break;
       case 7: gl.viewport[1] = .5f; break;
-      case 8: gl.range[1] = .98; break;
+      case 8: gl.range[1] = .0625; break;
       case 9: gl.origin = 0x8CA2; break;
       case 10: gl.clip = 0x935F; break;
       case 11: gl.type = GL_NONE; break;
+      case 12: gl.range[0] = 1; gl.range[1] = 0; break;
     }
     const auto draw = read();
-    Check(!draw.whole, "unsupported draw state");
-    if (mode >= 4 && mode <= 10) {
+    Check(!draw.whole, "not a whole-scene draw");
+    if (mode >= 6 && mode <= 8) {
+      Check(draw.local_write, "local write on the same depth surface");
+      f.Start();
+      f.pick.Clear(TEXTURE, State(), 1.f);
+      Check(f.pick.Draw(State()) && !f.pick.Draw(draw), "local draw reuses the scene");
+      Check(f.pick.Seal(f.scope).kind == depth::Kind::TEXTURE_2D_D24S8, "device depth survives local writes");
+      f.Start();
+      f.pick.Clear(TEXTURE, State(), 1.f);
+      Check(!f.pick.Draw(draw), "local draw does not claim the full scene");
+      f.pick.Clear(DEFAULT, State(DEFAULT), 1.f);
+      Check(f.pick.Draw(State(DEFAULT)) && f.pick.Seal(f.scope).kind == depth::Kind::DEFAULT_D24S8,
+            "local offscreen draw does not veto the scene");
+      f.Start();
+      f.pick.Clear(TEXTURE, State(), 1.f);
+      f.pick.Draw(State());
+      auto opposite = draw;
+      opposite.comparison = GL_GEQUAL;
+      f.pick.Draw(opposite);
+      f.Reject("opposite depth comparison on the same image");
+    } else if ((mode >= 4 && mode <= 10) || mode == 12) {
       f.Start();
       f.pick.Clear(TEXTURE, State(), 1.f);
       Check(f.pick.Draw(State()) && !f.pick.Draw(draw), "incomplete draw after a whole draw");
 #if defined(NR_NEXUS_DEV_CONTROL)
       f.pick.Reject("later");
       const auto& r = f.pick.observed;
-      const char* kinds[] = {"subresource", "subresource", "scissor", "viewport", "range", "clip", "clip"};
-      Check(!std::strcmp(r.reject, "partial_draw") && !std::strcmp(r.limit.kind, kinds[mode - 4])
+      const char* kind = mode <= 5 ? "subresource" : mode == 12 ? "range" : "clip";
+      Check(!std::strcmp(r.reject, "partial_draw") && !std::strcmp(r.limit.kind, kind)
                 && r.handle == TEXTURE && r.fbo == 3 && r.comparison == GL_LESS && r.expected == 1
                 && r.writes == 1 && r.clears == 1, "first rejected draw preserved");
-      if (mode == 6) Check(r.limit.c == 1279 && r.limit.d == 720, "scissor bounds");
-      if (mode == 7) Check(r.limit.b == .5 && r.limit.c == 1280, "viewport bounds");
-      if (mode == 8) Check(r.limit.a == 0 && r.limit.b == .98, "device depth range");
-      if (mode >= 9) Check(r.limit.a == gl.origin && r.limit.b == gl.clip, "clip control");
+      if (mode == 12) Check(r.limit.a == 1 && r.limit.b == 0, "reversed draw range");
+      else if (mode >= 9) Check(r.limit.a == gl.origin && r.limit.b == gl.clip, "clip control");
 #endif
       f.Reject("partial draw still rejects the frame");
 #if defined(NR_NEXUS_DEV_CONTROL)
       Check(!f.pick.observed.writes && !std::strcmp(f.pick.observed.reject, "none"), "seal resets the frame evidence");
 #endif
     }
-    const bool clear_ok = mode == 0 || mode == 3 || (mode >= 7 && mode <= 10);
+    const bool clear_ok = mode == 0 || mode == 3 || (mode >= 7 && mode <= 10) || mode == 12;
     Check(read(true).whole == clear_ok, "state that applies to clears");
   }
   gl = original;

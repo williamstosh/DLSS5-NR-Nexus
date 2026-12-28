@@ -86,6 +86,7 @@ struct State {
   GLuint framebuffer = 0;
   bool whole = false;
   GLenum comparison = GL_NEVER;
+  bool local_write = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
   // Only the first failing check. Later GL queries may never run.
   struct Limit {
@@ -242,12 +243,16 @@ class Selection {
 
   bool Draw(const State& state) {
     if (!Watching() || !state.handle || state.comparison == GL_NEVER) return false;
+    // Scissored surfaces and foreground depth slices are not competing
+    // full scenes. They still write device Z into an already chosen image.
+    if (state.local_write && chosen_ != state.handle) return false;
     auto* target = Match(state.handle, state);
     if (!target) return false;
     const int direction = state.comparison == GL_LESS || state.comparison == GL_LEQUAL ? 1
         : state.comparison == GL_GREATER || state.comparison == GL_GEQUAL ? -1 : 0;
     if (!target->supported || target->frame != frame || !direction || target->direction != direction
-        || target->framebuffer != state.framebuffer || !state.whole || (chosen_ && chosen_ != state.handle)) {
+        || target->framebuffer != state.framebuffer || (!state.whole && !state.local_write)
+        || (chosen_ && chosen_ != state.handle)) {
 #if defined(NR_NEXUS_DEV_CONTROL)
       const bool current = target->frame == frame;
       const char* reason = !target->supported ? "unsupported" : !current ? "no_clear" : !direction ? "comparison"
@@ -392,6 +397,7 @@ struct Native {
       }
       if (clear && status(gl::DRAW_FRAMEBUFFER) != gl::FRAMEBUFFER_COMPLETE) return true;
     }
+    bool local = false;
     if (glIsEnabled(GL_SCISSOR_TEST)) {
       GLint box[4]{};
       glGetIntegerv(GL_SCISSOR_BOX, box);
@@ -400,7 +406,8 @@ struct Native {
 #if defined(NR_NEXUS_DEV_CONTROL)
         state.limit = {"scissor", double(box[0]), double(box[1]), double(box[2]), double(box[3])};
 #endif
-        return true;
+        if (clear) return true;
+        local = true;
       }
     }
     // glClear ignores the viewport and depth range.
@@ -417,7 +424,8 @@ struct Native {
             ? State::Limit{"viewport", vp[0], vp[1], vp[2], vp[3]}
             : State::Limit{"range", range[0], range[1]};
 #endif
-        return true;
+        if (range[0] > range[1]) return true;
+        local = true;
       }
       if (clip_control) {
         GLint origin = 0, mode = 0;
@@ -431,7 +439,8 @@ struct Native {
         }
       }
     }
-    state.whole = true;
+    state.local_write = local;
+    state.whole = !local;
     return true;
   }
 };
