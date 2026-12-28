@@ -5,9 +5,11 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <unordered_map>
 #include <utility>
 
@@ -30,6 +32,7 @@ struct Tally {
   };
   struct Slot {
     Run current, longest;
+    uint64_t retained = 0;
   };
   std::array<Slot, kSlots> slots{};
   uint32_t width = 0, height = 0;
@@ -38,15 +41,20 @@ struct Tally {
 // Per source device. All calls run under the existing depth observer lock.
 class Observer {
   struct Buffer {
-    uint32_t bytes = 0, first = 0, end = 0;
+    uint32_t bytes = 0, first = 0, end = 0, drawn_slots = 0;
     uint64_t written = 0;
   };
   struct Binding {
     uint64_t resource = 0;
-    const Buffer* buffer = nullptr;
+    Buffer* buffer = nullptr;
     uint32_t first = 0, end = 0;
   };
+  struct Retained {
+    Tally::Run run;
+    std::unique_ptr<float[]> values;
+  };
   struct Store {
+    std::array<Retained, kSlots> retained;
     ::scene_feed::ConstantCopies copies;
     std::unordered_map<uint64_t, Buffer> buffers;
     uint64_t invalid_through = 0;
@@ -71,13 +79,44 @@ class Observer {
     return copy && copy->written == run.written ? copy->values + run.first : nullptr;
   }
 
-  const float* ReadSlot(const Tally::Slot& slot, const Tally::Run*& best) const noexcept {
+  // Keep only an interval's strongest displaced run per slot. Most uploads
+  // never drew on this DSV. A per-object slot with equal runs is copied once.
+  void BeforeWrite(Buffer& buffer, Tally* tally) noexcept {
+    auto slots = std::exchange(buffer.drawn_slots, 0u);
+    if (!tally || !slots || buffer.written <= store_->invalid_through) return;
+    for (; slots; slots &= slots - 1) {
+      const auto index = static_cast<size_t>(std::countr_zero(slots));
+      auto& slot = tally->slots[index];
+      const auto& run = slot.current.draws > slot.longest.draws ? slot.current : slot.longest;
+      auto& saved = store_->retained[index];
+      if (run.written != buffer.written || (slot.retained && saved.run.draws >= run.draws)) continue;
+      const auto* src = Read(run);
+      if (!src) continue;
+      // Bound by ConstantCopies, and reused until demand ends. Delay matrix
+      // search until this exact depth interval is actually selected.
+      if (!saved.values) saved.values.reset(new (std::nothrow) float[::scene_feed::ConstantCopies::kMostFloats]);
+      if (!saved.values) continue;
+      std::copy_n(src, run.count, saved.values.get());
+      saved.run = run;
+      slot.retained = run.written;
+    }
+  }
+
+  const float* ReadSlot(const Tally::Slot& slot, const Tally::Run*& best,
+                        const Retained* saved = nullptr) const noexcept {
     best = &slot.current;
     const auto* other = &slot.longest;
     if (other->draws > best->draws) std::swap(best, other);
-    if (const auto* values = Read(*best)) return values;
-    best = other;
-    return Read(*best);
+    const auto* values = Read(*best);
+    if (!values) {
+      best = other;
+      values = Read(*best);
+    }
+    if (saved && slot.retained && slot.retained == saved->run.written && (!values || saved->run.draws > best->draws)) {
+      best = &saved->run;
+      return saved->values.get();
+    }
+    return values;
   }
 
   static SceneProjection Projection(const policy::SceneCamera& camera) noexcept {
@@ -92,13 +131,19 @@ class Observer {
   void Unknown() noexcept {
     Unbind();
     known_ = {};
-    if (store_) store_->invalid_through = store_->copies.Writes();
+    if (store_) {
+      store_->invalid_through = store_->copies.Writes();
+      store_->retained = {};
+    }
   }
 
   void Destroy(api::resource resource) noexcept {
     if (!store_ || !store_->buffers.erase(resource.handle)) return;
     for (auto& slot : slots_) {
       if (slot.resource == resource.handle) slot = {};
+    }
+    for (auto& saved : store_->retained) {
+      if (saved.run.resource == resource.handle) saved.run = {};
     }
   }
 
@@ -116,16 +161,20 @@ class Observer {
     if (initial) Update(resource, 0, desc.buffer.size, initial->data);
   }
 
-  void Invalidate(api::resource resource) noexcept {
+  void Invalidate(api::resource resource, Tally* tally = nullptr) noexcept {
     if (!store_) return;
-    if (const auto it = store_->buffers.find(resource.handle); it != store_->buffers.end()) it->second.written = 0;
+    if (const auto it = store_->buffers.find(resource.handle); it != store_->buffers.end()) {
+      BeforeWrite(it->second, tally);
+      it->second.written = 0;
+    }
   }
 
-  void Update(api::resource resource, uint64_t offset, uint64_t size, const void* data) noexcept {
+  void Update(api::resource resource, uint64_t offset, uint64_t size, const void* data, Tally* tally = nullptr) noexcept {
     if (!store_) return;
     const auto it = store_->buffers.find(resource.handle);
     if (it == store_->buffers.end()) return;
     auto& b = it->second;
+    BeforeWrite(b, tally);
     b.written = 0;
     if (!data || offset >= b.bytes) return;
     if (size == UINT64_MAX) size = b.bytes - offset;
@@ -172,6 +221,7 @@ class Observer {
       if (run.written != b.written || run.first != first - b.first || run.count != end - first) {
         if (run.draws > slot.longest.draws) slot.longest = run;
         run = {s.resource, b.written, first - b.first, end - first, 0};
+        s.buffer->drawn_slots |= 1u << i;
       }
       ++run.draws;
     }
@@ -183,7 +233,7 @@ class Observer {
     const auto& held = known_.camera;
     const Tally::Run* best = nullptr;
     if (held.found && known_.width == tally.width && known_.height == tally.height) {
-      const auto* values = ReadSlot(tally.slots[known_.slot], best);
+      const auto* values = ReadSlot(tally.slots[known_.slot], best, &store_->retained[known_.slot]);
       if (values && known_.count == best->count) {
         const auto next = policy::SceneCameraAt(values, best->count, held.offset, held.columns,
                                                 tally.width, tally.height, held.form);
@@ -200,13 +250,19 @@ class Observer {
     std::array<Seen, kSlots * 4> seen;
     uint32_t n = 0;
     for (uint32_t slot = 0; slot < kSlots; ++slot) {
-      const auto* values = ReadSlot(tally.slots[slot], best);
-      if (!values) continue;
-      policy::SceneCamera cameras[4];
-      const auto found = policy::FindSceneCameras(values, best->count, tally.width, tally.height, cameras, 4);
-      for (uint32_t i = 0; i < found; ++i) {
-        if (!cameras[i].turnOnly) seen[n++] = {cameras[i], slot, best->count, best->draws};
-      }
+      const auto& saved = store_->retained[slot];
+      const auto search = [&](const float* values) {
+        if (!values) return;
+        policy::SceneCamera cameras[4];
+        const auto found = policy::FindSceneCameras(values, best->count, tally.width, tally.height, cameras, 4);
+        for (uint32_t i = 0; i < found; ++i) {
+          if (!cameras[i].turnOnly) seen[n++] = {cameras[i], slot, best->count, best->draws};
+        }
+      };
+      const auto before = n;
+      search(ReadSlot(tally.slots[slot], best, &saved));
+      // An overwritten non-camera must not hide an otherwise readable binding.
+      if (n == before && best == &saved.run) search(ReadSlot(tally.slots[slot], best));
     }
     const int choice = policy::ChooseSceneCamera(n, policy::SquarePixels(held),
         [&](uint32_t i) -> const auto& { return seen[i].camera; },

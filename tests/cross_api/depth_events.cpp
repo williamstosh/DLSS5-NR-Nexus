@@ -366,6 +366,26 @@ void SceneCamera() {
   observer.Invalidate(cb);
   Check(empty(mapped) && empty(draw()), "write mapping invalidates even a previously bound camera");
 
+  // Production callbacks can preserve only the active depth interval. An
+  // out-of-range camera and a later, less-used VP must not displace its winner.
+  bytes[3] += 4 * fx;
+  observer.Update(cb, 0, sizeof(bytes), bytes.data());
+  auto dominant = draw();
+  observer.Draw(dominant, 640, 360);
+  bytes[64 + 3] -= fx;
+  observer.Update(cb, 256, 256, bytes.data() + 64, &dominant);
+  observer.Draw(dominant, 640, 360);
+  Check(std::abs(observer.Pick(dominant).world_to_clip[3] + 2 * fx) < 1e-6
+            && std::abs(observer.Pick(draw()).world_to_clip[3] + 3 * fx) < 1e-6,
+        "the strongest displaced draw keeps just its bound upload range");
+  auto before_map = draw();
+  observer.Invalidate(cb, &before_map);
+  Check(std::abs(observer.Pick(before_map).world_to_clip[3] + 3 * fx) < 1e-6 && empty(draw()),
+        "mapping retires the live bytes without discarding a completed draw's camera");
+  observer.Destroy(cb);
+  observer.Init(cb, desc, &initial);
+  Check(empty(before_map) && empty(draw()), "recreated buffer cannot resurrect a preserved VS sample");
+
   // DX10/11 whole-buffer bindings and adjacent V + P in a single CPU upload.
   observer.Unknown();
   const std::array<float, 32> pair{1, 0, 0, 2, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,

@@ -376,6 +376,14 @@ class Observer {
     return sample_camera_;
   }
 
+  void UpdateCamera(api::resource resource, uint64_t offset, uint64_t size, const void* data) noexcept {
+    if (ObservingCamera()) camera.Update(resource, offset, size, data, &camera_draws_);
+  }
+
+  void InvalidateCamera(api::resource resource) noexcept {
+    if (ObservingCamera()) camera.Invalidate(resource, &camera_draws_);
+  }
+
 #if defined(NR_NEXUS_DEV_CONTROL)
   bool diagnostics = true;
 #endif
@@ -430,7 +438,7 @@ class Observer {
     cached_ = nullptr;
   }
   void Overwrite(uint64_t resource, [[maybe_unused]] bool discarded = false) {
-    if (sample_camera_) camera.Invalidate({resource});
+    if (sample_camera_) camera.Invalidate({resource}, &camera_draws_);
     if (const auto it = targets_.find(resource); it != targets_.end()) {
 #if defined(NR_NEXUS_DEV_CONTROL)
       current.discards += discarded;
@@ -815,7 +823,7 @@ struct CameraEvents {
                      uint64_t offset, uint64_t size) noexcept {
     if (!Observer::camera_users.load(std::memory_order_acquire)) return false;
     Visit(device, nullptr, [&](Observer& owner) {
-      if (owner.ObservingCamera()) owner.camera.Update(dest, offset, size, data);
+      owner.UpdateCamera(dest, offset, size, data);
     });
     return false;
   }
@@ -824,14 +832,14 @@ struct CameraEvents {
                   api::map_access access, void**) noexcept {
     if (access == api::map_access::read_only || !Observer::camera_users.load(std::memory_order_acquire)) return;
     Visit(device, nullptr, [&](Observer& owner) {
-      if (owner.ObservingCamera()) owner.camera.Invalidate(buffer);
+      owner.InvalidateCamera(buffer);
     });
   }
 
   static bool Copy(api::command_list* list, api::resource, uint64_t, api::resource dest, uint64_t, uint64_t) noexcept {
     if (!Observer::camera_users.load(std::memory_order_acquire)) return false;
     Visit(list->get_device(), list, [&](Observer& owner) {
-      if (owner.ObservingCamera()) owner.camera.Invalidate(dest);
+      owner.InvalidateCamera(dest);
     });
     return false;
   }

@@ -464,15 +464,20 @@ void CheckCameraHandoff() {
   stream.End();
 
   const api::buffer_range range{buffer, 0, UINT64_MAX};
-  const auto render = [&] {
+  const auto render = [&](bool overwrite) {
     owner.Bind(stream.view.Id());
     Hold(owner, stream.view);
     owner.events.camera.Bind({{}, 1, 0, 1, api::descriptor_type::constant_buffer, &range});
     stream.Draw();
     owner.Bind(0);
+    if (overwrite) {
+      // Post-processing reuses the constant buffer without writing the held DSV.
+      const std::array<float, 16> post{};
+      Require(!Events::Update(stream.device, post.data(), buffer, 0, sizeof(post)), "post upload forwarded");
+    }
   };
-  const auto consume = [&](bool motion) {
-    std::thread(render).join();
+  const auto consume = [&](bool motion, bool overwrite = false) {
+    std::thread(render, overwrite).join();
     auto sample = stream.Begin();
     auto depth = owner.Take(stream.chain, sample, motion);
     stream.End();
@@ -485,6 +490,10 @@ void CheckCameraHandoff() {
   Require(consume(true) == none, "idle uploads do not seed an active camera");
   upload();
   Require(consume(true)[3] == -FX, "VS upload follows the retained worker interval");
+  rows[3] = -FX * 1.5f;
+  upload();
+  Require(consume(true, true)[3] == rows[3], "worker camera survives a post-process overwrite before Present");
+  Require(consume(true) == none, "the next depth interval sees only the post-process upload");
   rows[3] = -FX * 1.25f;
   upload();
   Events::Map(stream.device, buffer, 0, UINT64_MAX, api::map_access::write_discard, nullptr);
