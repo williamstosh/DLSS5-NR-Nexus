@@ -42,6 +42,7 @@ param(
     [switch]$BuildOnly,
     [ValidateSet('Standard','Full','Acceptance')][string]$RetentionMode = $(if ($env:NR_NEXUS_TEST_RETENTION) { $env:NR_NEXUS_TEST_RETENTION } else { 'Standard' }),
     [switch]$SoftwareOnly,
+    [switch]$SceneHardware,
     [ValidateSet('nvidia','amd')][string]$LegacyDx9Vendor = 'nvidia'
 )
 $previousRetention = $env:NR_NEXUS_TEST_RETENTION
@@ -191,6 +192,9 @@ $sceneLiveSuites = @('scene-layers-dx12','scene-composition-dx12')
 $sceneSuites = $sceneLiveSuites + @($legacyScene.Keys) + @('scene-engine','scene-fsr2-dx12') + @($sources.Keys -clike 'scene-*-dx11') + $vulkanSceneSuites
 $macroSuites = $crossApiSuites + $sceneSuites + @('fg-native','look-motion-ring','bridge-motion','dx11-present-native','adaptive-resolution','vulkan-control-mask','update','update-lifecycle','lastgasp','temporal-guides','temporal-submission','standalone-camera','standalone-xefg','standalone-vfg','temporal-baked-gui-dx11','temporal-baked-gui-dx12','temporal-media','temporal-opti-ffx','temporal-ffx-vulkan','sr-policy','sr-driver','sr-provider-resolution','sr-ffx-dx12','sr-ffx-vk','sr-fsr2-dx12','sr-fsr2-dx11','sr-fsr2-vk','sr-fsr3-dx11','sr-xess-dx12','sr-xess-vk')
 $isAllRequest = $Suite.Count -eq 1 -and $Suite[0] -ceq 'all'
+if ($SceneHardware -and ($SoftwareOnly -or @($Suite | Where-Object { $_ -notin $sceneLiveSuites }).Count)) {
+    throw '-SceneHardware requires explicitly selecting scene-composition-dx12 and/or scene-layers-dx12, without -SoftwareOnly.'
+}
 if ($Suite -contains 'all') {
     $optIn = @('vulkan-look-accumulation','dx11-present-native') + $vulkanSceneSuites + $legacyNative
     $Suite = @($sources.Keys | Where-Object { $_ -notin $optIn -or $Suite -contains $_ })
@@ -545,7 +549,8 @@ foreach ($item in $Suite) {
         if ($item -eq 'scene-fsr2-dx12') { $link = @() }
         if ($item -in $sceneLiveSuites) {
             $native = Join-Path $SourceRoot 'third_party/mfg-unlocker/source/native'
-            $arguments += @('/DNR_NEXUS_TEST_WARP_ONLY', "/I$ShaderIncludeDirectory", "/I$native",
+            if (!$SceneHardware) { $arguments += '/DNR_NEXUS_TEST_WARP_ONLY' }
+            $arguments += @("/I$ShaderIncludeDirectory", "/I$native",
                             "/I$SourceRoot/temporal/scene_host", "/I$HostRoot/external/reshade/include")
             $inputs = if ($item -eq 'scene-layers-dx12') { 'layers.h' } else { 'compose.h','movers.h' }
             foreach ($inputName in $inputs) {
@@ -1251,6 +1256,10 @@ foreach ($item in $Suite) {
             } elseif (-not $vulkanSr -and $VulkanCase -ne 'uniform-cost') {
                 Invoke-TestProcess $exe $directory $VulkanCase @("--$VulkanCase")
             }
+        } elseif ($item -in $sceneLiveSuites -and $SceneHardware) {
+            Invoke-TestProcess $exe $directory 'test' @('--hardware')
+            $receipt = @(Get-Content -LiteralPath (Join-Path $directory 'test.stdout.log') | Where-Object { $_ -ceq "PASS $item evidence=NATIVE_GPU" })
+            if ($receipt.Count -ne 1) { throw "Missing or ambiguous native scene receipt: $directory/test.stdout.log" }
         } elseif ($item -eq 'host-gui-dx12' -and $HostGuiShaderDirectory) {
             Invoke-TestProcess $exe $directory 'test' @($HostGuiShaderDirectory)
         } else {
@@ -1382,7 +1391,10 @@ foreach ($item in $Suite) {
         $result.evidence = $legacyScene[$item].evidence
         if ($item -eq 'scene-legacy-dx9') { $result.vendor = $LegacyDx9Vendor.ToLowerInvariant() }
     }
-    if ($item -in $sceneLiveSuites -and $result.run -eq 'passed') { $result.evidence = 'WARP' }
+    if ($item -in $sceneLiveSuites) {
+        $result.sceneHardware = [bool]$SceneHardware
+        if ($result.run -eq 'passed') { $result.evidence = if ($SceneHardware) { 'NATIVE_GPU' } else { 'WARP' } }
+    }
     if ($item -in $vulkanSceneSuites -and $result.run -eq 'passed') {
         $result.evidence = if ($item -eq 'scene-vulkan-cpu') { 'CPU' } else { 'NATIVE_GPU' }
     }

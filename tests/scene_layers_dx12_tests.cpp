@@ -6,11 +6,13 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #include <reshade_api_pipeline.hpp>
 
 #include "d3d12_test_gpu.hpp"
+#include "dx11_scene_test_gpu.hpp"
 #include "../temporal/scene_layer_policy_dx11.hpp"
 #include "../temporal/scene_layer_policy_dx12.hpp"
 
@@ -19,12 +21,11 @@ namespace hud = renodx::addons::dlss5::internal::scene_layers;
 using d3d12_test::Check;
 using hud::layers::Draw;
 
-void TestDx11Snapshot() {
+void TestDx11Snapshot(int argc, char** argv) {
   using Microsoft::WRL::ComPtr;
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> context;
-  Check(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
-      D3D11_SDK_VERSION, &device, nullptr, &context)), "DX11 WARP device");
+  dx11_scene_test::CreateDevice(argc, argv, 0, &device, &context);
   D3D11_TEXTURE2D_DESC desc{.Width = 128, .Height = 72, .MipLevels = 1, .ArraySize = 1,
       .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT,
       .BindFlags = D3D11_BIND_RENDER_TARGET};
@@ -105,13 +106,13 @@ void TestDraws() {
   Check(!boundary.NothingOver() && !boundary.frame.Kept() && !boundary.before, "unclassified overwrite");
 }
 
-void TestProbe(bool standing) {
+void TestProbe(bool standing, bool hardware) {
   constexpr UINT WIDTH = 128, HEIGHT = 72;
   constexpr auto READ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   constexpr auto PRESENT = D3D12_RESOURCE_STATE_PRESENT;
   constexpr auto SRC = D3D12_RESOURCE_STATE_COPY_SOURCE;
   constexpr auto DST = D3D12_RESOURCE_STATE_COPY_DEST;
-  d3d12_test::Gpu gpu(false, WIDTH, HEIGHT);
+  d3d12_test::Gpu gpu(hardware, WIDTH, HEIGHT);
   auto picture = gpu.Texture(WIDTH, HEIGHT);
   auto candidate = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R8G8B8A8_UNORM, READ);
   auto display = gpu.CreateTextureTransfer(picture.Get());
@@ -177,12 +178,18 @@ void TestProbe(bool standing) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   try {
-    TestDx11Snapshot();
+    const bool hardware = argc == 2 && std::string_view(argv[1]) == "--hardware";
+    Check(argc == 1 || hardware, "Usage: fixture [--hardware]");
+#if defined(NR_NEXUS_TEST_WARP_ONLY)
+    Check(!hardware, "hardware adapter forbidden in WARP-only test build");
+#endif
+    TestDx11Snapshot(argc, argv);
     TestDraws();
-    TestProbe(false);
-    TestProbe(true);
+    TestProbe(false, hardware);
+    TestProbe(true, hardware);
+    std::printf("PASS scene-layers-dx12 evidence=%s\n", hardware ? "NATIVE_GPU" : "WARP");
     std::puts("NR_RELEASE_PARITY scene-layers-dx12 boundary dx11=1 order=1 overwrite=1 hudless=1 cut=1 application=unchanged");
 #if defined(NR_NEXUS_DEV_CONTROL)
     std::puts("PASS scene-layers-dx12 dev=1");

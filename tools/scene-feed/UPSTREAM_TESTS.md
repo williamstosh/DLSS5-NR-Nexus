@@ -22,6 +22,22 @@ After building the Add-on, use the generated Scene Feed shader headers for the W
 ./tools/run-tests.ps1 -Suite scene-layers-dx12,scene-composition-dx12 -ShaderIncludeDirectory build/dev-control/dlss5.include -DevControlMode On
 ```
 
+The two composition and HUD suites remain WARP by default (including CI). For the exact same
+pixel, ordering, reset and application-preservation assertions on an NVIDIA hardware adapter, opt in
+with `-SceneHardware`. Select only these suites, not the full test matrix. The native receipt
+is NATIVE_GPU offscreen evidence, not model execution or game display.
+
+```powershell
+$tree = Join-Path $PWD.Path 'build'
+./tools/run-tests.ps1 -Suite scene-composition-dx12,scene-layers-dx12 -SceneHardware -DevControlMode Off -ShaderIncludeDirectory (Join-Path $tree 'dlss5.include') -BuildProject (Join-Path $tree 'dlss5.vcxproj') -UiPreview None
+$tree = Join-Path $PWD.Path 'build/dev-control'
+./tools/run-tests.ps1 -Suite scene-composition-dx12,scene-layers-dx12 -SceneHardware -DevControlMode On -ShaderIncludeDirectory (Join-Path $tree 'dlss5.include') -BuildProject (Join-Path $tree 'dlss5.vcxproj') -UiPreview None
+```
+
+`-BuildOnly` compiles without touching the GPU. The resulting executables also accept `--hardware`
+when compiled with `-SceneHardware`; retain the execution log and exit code separately in that case.
+A build-only receipt does not indicate GPU execution.
+
 The WSI check uses a mock ICD on x86 and x64 for the legacy and dynamic rendering routes, including suspended and resumed rendering. It also runs the original Vulkan camera CPU policy and submit routes plus the Bridge's exact-depth, conflicting-view and reset regression on x64.
 
 To compare an update, first check the release, file licenses and commit of a local [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) source tree. Stage it in a new directory, for example

@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 Michael Robles. SPDX-License-Identifier: MIT
  * Adapted from MFG-Unlocker tests/scene_feed/live_compose_warp_test.cpp.
- * Exercise the producer and its actual field contract on the Nexus WARP queue. */
+ * Exercise the producer and its actual field contract on the Nexus test queue. */
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -8,6 +8,7 @@
 #include <DirectXPackedVector.h>
 #include <cstdio>
 #include <optional>
+#include <string_view>
 
 #include "d3d12_test_gpu.hpp"
 #include "../scene_feed.hpp"
@@ -206,8 +207,8 @@ struct Dispatch {
   };
 };
 
-void Compose() {
-  Gpu gpu;
+void Compose(bool hardware) {
+  Gpu gpu(hardware);
   backend::dx12::SceneComposer producer;
   Check(!discovery::PictureLayers(), "PictureLayers starts disabled");
   Dispatch dispatch{&producer, gpu.device.Get()};
@@ -438,10 +439,13 @@ void Compose() {
 
 }  // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
+  const bool hardware = argc == 2 && std::string_view(argv[1]) == "--hardware";
+  Check(argc == 1 || hardware, "Usage: fixture [--hardware]");
   GeneratorCamera();
   Scheduling();
-  Compose();
+  Compose(hardware);
+  std::printf("PASS scene-composition-dx12 evidence=%s\n", hardware ? "NATIVE_GPU" : "WARP");
   std::puts("NR_RELEASE_PARITY scene-composition-dx12 motion picture=1 default_layers=0 opt_in_layers=3 sparse=1 native=1 reset=1 depth_resume=1");
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::puts("PASS scene-composition-dx12 dev=1");
@@ -450,6 +454,6 @@ int main() try {
 #endif
   return 0;
 } catch (const std::exception& error) {
-  std::fprintf(stderr, "FAIL scene-composition-dx12 WARP: %s\n", error.what());
+  std::fprintf(stderr, "FAIL scene-composition-dx12: %s\n", error.what());
   return 1;
 }
