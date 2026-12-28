@@ -691,6 +691,7 @@ if (std::getenv("NR_NEXUS_UI_SNAPSHOTS") != nullptr || std::getenv("NR_NEXUS_DOC
     hud_fixture = false;
     independent_hud_fixture = false;
     runtime::monitor_requested = false;
+    runtime::ui_monitor_edit_requested = false;
     // Reopening the host menu restores this preference even if the window is currently hidden.
     runtime::monitor_visible_preference = false;
     runtime::monitor_snapshot = {};
