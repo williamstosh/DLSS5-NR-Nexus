@@ -25,7 +25,7 @@
 namespace renodx::addons::dlss5::bridge {
 
 inline constexpr uint32_t WIRE_MAGIC = 0x4258524e;  // NRXB
-inline constexpr uint32_t WIRE_VERSION = 9;
+inline constexpr uint32_t WIRE_VERSION = 10;
 
 enum class DepthDemand : LONG { NONE = 0, AUTO = 1, FLOAT32 = 2 };
 
@@ -83,6 +83,22 @@ struct DepthFrame {
   SceneProjection camera;
 };
 
+// Optional fields travel with the source color and its ready fence. A
+// decoded field is already in previous UV minus current UV, without jitter.
+// Decoded fields share the active render extent. Legacy depth fills its own plane.
+enum class MotionKind : uint8_t { NONE, DISCOVERED, RECONSTRUCTED };
+
+struct SceneFrame {
+  uint64_t motion = 0, reference = 0;
+  uint32_t width = 0, height = 0;
+  float jitter_u = 0.f, jitter_v = 0.f;
+  MotionKind kind = MotionKind::NONE;
+  uint8_t jitter_known = 0, camera_known = 0, has_depth = 0;
+  // Optional unjittered row-vector transforms. The relative transform
+  // refers to "reference", never to an arbitrary previous displayed frame.
+  std::array<float, 16> clip_to_previous{}, view_to_clip{};
+};
+
 struct Frame {
   uint64_t sequence = 0;
   uint64_t ready_value = 0;
@@ -93,13 +109,14 @@ struct Frame {
   uint32_t reserved = 0;
   HdrMetadata hdr;
   DepthFrame depth;
+  SceneFrame scene;
 };
 
 struct alignas(64) Mailbox {
   volatile LONG owner = 0;
   uint32_t reserved = 0;
   Frame frame;
-  std::array<uint64_t, 2> padding{};
+  std::array<uint64_t, 5> padding{};
 
   bool Claim(Owner from, Owner to) {
     const auto expected = static_cast<LONG>(from);
@@ -159,7 +176,8 @@ struct alignas(64) Session {
   alignas(8) volatile LONG64 source_sequence = 0;
   volatile LONG depth_requested = 0;
   volatile LONG camera_requested = 0;
-  std::array<uint32_t, 2> padding{};
+  volatile LONG motion_requested = 0;
+  volatile LONG discover_requested = 0;
   volatile LONG attempted = 0;
   volatile LONG submitted = 0;
   volatile LONG busy = 0;
@@ -192,12 +210,13 @@ struct alignas(64) Session {
 static_assert(sizeof(NR_NEXUS_VERSION) <= sizeof(Route::product));
 static_assert(sizeof(HdrMetadata) == 32 && offsetof(HdrMetadata, value) == 4);
 static_assert(sizeof(DepthFrame) == 152 && offsetof(DepthFrame, camera) == 24 && offsetof(DepthFrame, before_clear) == 21 && offsetof(Frame, depth) == 80);
-static_assert(sizeof(Frame) == 232 && offsetof(Frame, hdr) == 48 && sizeof(Mailbox) == 256);
+static_assert(sizeof(SceneFrame) == 168 && offsetof(Frame, scene) == 232 && offsetof(SceneFrame, clip_to_previous) == 36);
+static_assert(sizeof(Frame) == 400 && offsetof(Frame, hdr) == 48 && sizeof(Mailbox) == 448);
 static_assert(std::is_standard_layout_v<Session> && std::is_trivially_copyable_v<Session>);
 static_assert(sizeof(Route) == 256 && offsetof(Session, status) == 264 && offsetof(Session, attempted) == 320);
 static_assert(offsetof(Session, fullscreen) == 256);
 static_assert(offsetof(Session, source_sequence) == 296 && offsetof(Session, depth_requested) == 304);
-static_assert(offsetof(Session, slots) == 384 && offsetof(Session, source_tuning) == 1152 && sizeof(Session) == 1344);
+static_assert(offsetof(Session, slots) == 384 && offsetof(Session, source_tuning) == 1728 && sizeof(Session) == 1920);
 
 inline int64_t Counter() {
   LARGE_INTEGER now{};
@@ -257,16 +276,35 @@ inline bool SourceDepthApi(Api api) noexcept {
   return api == Api::D3D9 || api == Api::D3D10 || api == Api::D3D11 || api == Api::OPENGL || SceneDepthApi(api);
 }
 
-// An absent or malformed optional guide must not disqualify valid color.
-inline bool ValidDepth(const Route& route, const DepthFrame& depth) noexcept {
-  if (!SourceDepthApi(route.api) || (route.api != Api::D3D11 && depth.before_clear)
-      || route.depth_enabled != 1 || !depth.texture || depth.texture >= UINT32_MAX
-      || !depth.resource_generation || depth.reversed > 1 || depth.before_clear > 1 || depth.reserved
-      || (depth.format != DXGI_FORMAT_R16_FLOAT && depth.format != DXGI_FORMAT_R32_FLOAT)
-      || depth.texture == route.source || depth.texture == route.stop || depth.texture == route.wake) return false;
+// D3D11 can supply decoded TAA fields even without a separately opted-in
+// SourceDepthDX11 observer. Other producers use their existing D capability.
+inline bool SceneChannel(const Route& route) noexcept {
+  return route.depth_enabled == 1 || route.api == Api::D3D11;
+}
+
+inline bool ValidSceneHandle(const Route& route, uint64_t handle) noexcept {
+  if (!handle || handle >= UINT32_MAX || handle == route.source || handle == route.stop || handle == route.wake) return false;
   for (uint32_t i = 0; i < SLOT_COUNT; ++i) {
-    if (depth.texture == route.textures[i] || depth.texture == route.fences[i]) return false;
+    if (handle == route.textures[i] || handle == route.fences[i]) return false;
   }
+  return true;
+}
+
+inline bool ActiveSceneRegion(const Route& route, const SceneFrame& scene) noexcept {
+  return scene.width && scene.height && scene.width <= route.width && scene.height <= route.height;
+}
+
+inline bool ValidMotion(const Route& route, const SceneFrame& scene) noexcept {
+  return ActiveSceneRegion(route, scene) && ValidSceneHandle(route, scene.motion)
+      && (scene.kind == MotionKind::DISCOVERED || scene.kind == MotionKind::RECONSTRUCTED);
+}
+
+// An absent or malformed optional guide must not disqualify valid color.
+inline bool ValidDepth(const Route& route, const DepthFrame& depth, bool decoded = false) noexcept {
+  if (!SourceDepthApi(route.api) || (route.api != Api::D3D11 && depth.before_clear)
+      || (!route.depth_enabled && !(route.api == Api::D3D11 && decoded)) || !ValidSceneHandle(route, depth.texture)
+      || !depth.resource_generation || depth.reversed > 1 || depth.before_clear > 1 || depth.reserved
+      || (depth.format != DXGI_FORMAT_R16_FLOAT && depth.format != DXGI_FORMAT_R32_FLOAT)) return false;
   return true;
 }
 

@@ -18,6 +18,27 @@ Texture2D<float2> NativeMotion : register(t16);
 Texture2D<float> NativeDepth : register(t17);
 Texture2D<float4> CurrentSource : register(t18);
 Texture2D<float4> PreviousSource : register(t19);
+
+// A temporal guide may occupy only a subrectangle of a reusable image.
+// LinearClamp stops at allocation edges, not at the last active texel.
+float2 GuideSampleUV(float2 uv, float4 view, uint2 extent) {
+  const float2 half_texel = 0.5 / float2(extent);
+  return clamp(uv * view.xy + view.zw, view.zw + half_texel, view.zw + view.xy - half_texel);
+}
+
+float2 DepthSampleUV(float2 uv) {
+  if (all(depth_view.xy == 1.0)) return uv + depth_view.zw;
+  uint2 size;
+  NativeDepth.GetDimensions(size.x, size.y);
+  return GuideSampleUV(uv, depth_view, size);
+}
+
+float2 MotionSampleUV(float2 uv) {
+  if (all(motion_view.xy == 1.0)) return uv + motion_view.zw;
+  uint2 size;
+  NativeMotion.GetDimensions(size.x, size.y);
+  return GuideSampleUV(uv, motion_view, size);
+}
 #if defined(NR_NEXUS_AMD_FLOW_HQ)
 // Independently verified current-grid seeds. xy is current-to-previous
 // displacement in analysis pixels, z is match confidence and w is peak separation.
@@ -618,7 +639,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
   const float2 uv = (pixel + 0.5) / float2(width, height);
   const bool flow_ready = warmed != 0 && (cut_history & 0x0fu) == 0;
   if (mode == 9) {
-    const float value = NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0);
+    const float value = NativeDepth.SampleLevel(LinearClamp, DepthSampleUV(uv), 0);
     Depth[pixel] = saturate(padding.x != 0 ? value : 1.0 - value);
     return;
   }
@@ -638,7 +659,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     }
     // Sample the supplied depth once. Only the guide's output uses near-one
     // normalization. The source matched its camera to the sampled Z domain.
-    const float z = NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0);
+    const float z = NativeDepth.SampleLevel(LinearClamp, DepthSampleUV(uv), 0);
     if (has_native_depth != 0u) Depth[pixel] = saturate(transfer_function != 0u ? z : 1.0 - z);
     if (!valid) {
       const float2 ndc = uv * float2(2.0, -2.0) + float2(-1.0, 1.0);
@@ -658,7 +679,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
     return;
   }
   if (mode == 6) {
-    const float2 vector = NativeMotion.SampleLevel(LinearClamp, uv * motion_view.xy + motion_view.zw, 0) * motion_to_uv
+    const float2 vector = NativeMotion.SampleLevel(LinearClamp, MotionSampleUV(uv), 0) * motion_to_uv
         + asfloat(padding.yz);
     const float2 old_uv = uv + vector;
     const bool covered = all(old_uv >= 0.0) && all(old_uv <= 1.0);
@@ -685,7 +706,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
   if (planning) work.taps += 3u + uint(has_native_depth != 0);
 #endif
   const float native_depth = has_native_depth != 0
-      ? NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0) : 0.0;
+      ? NativeDepth.SampleLevel(LinearClamp, DepthSampleUV(uv), 0) : 0.0;
   uint flow_width, flow_height;
   Flow.GetDimensions(flow_width, flow_height);
   const int2 cell = min(int2(local_uv * float2(analysis_width, analysis_height) / 8.0), int2(flow_width, flow_height) - 1);
@@ -760,7 +781,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
       const float2 candidate_uv = (((float2(cell + int2(x, y)) + 0.5) * 8.0) / float2(analysis_width, analysis_height))
           * source_visible.xy + source_visible.zw;
       const float candidate_depth = has_native_depth != 0
-          ? NativeDepth.SampleLevel(LinearClamp, candidate_uv * depth_view.xy + depth_view.zw, 0) : native_depth;
+          ? NativeDepth.SampleLevel(LinearClamp, DepthSampleUV(candidate_uv), 0) : native_depth;
       const float depth_difference = abs(native_depth - candidate_depth) / max(max(abs(native_depth), abs(candidate_depth)), 0.01);
 #if defined(NR_NEXUS_AMD_FLOW_HQ)
       if ((planning || finishing) && has_native_depth != 0 && matches_cell && depth_difference == 0.0) {
@@ -890,7 +911,7 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint group_index : SV_GroupIn
             float distance_penalty = 0.0005 * min(4.0, length((candidate - vector) / texel));
             if (has_native_depth != 0) {
               const float2 center_uv = (float2(neighbor) + 0.5) * 8.0 * texel * source_visible.xy + source_visible.zw;
-              const float neighbor_depth = NativeDepth.SampleLevel(LinearClamp, center_uv * depth_view.xy + depth_view.zw, 0);
+              const float neighbor_depth = NativeDepth.SampleLevel(LinearClamp, DepthSampleUV(center_uv), 0);
               distance_penalty += 0.2 * abs(native_depth - neighbor_depth)
                   / max(max(abs(native_depth), abs(neighbor_depth)), 0.01);
             }

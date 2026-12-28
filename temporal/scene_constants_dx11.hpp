@@ -87,6 +87,7 @@ enum class ConstantSource : uint8_t { UNKNOWN, INITIAL, UPDATE, MAP, COPY };
 // high-frequency paths independent of the control thread and of each other.
 struct alignas(64) CpuStage {
   std::atomic_uint64_t calls{0}, samples{0}, qpc{0}, max_qpc{0};
+  std::array<uint64_t, 4> padding{};
 
   void Record(uint64_t ticks) noexcept {
     qpc.fetch_add(ticks, std::memory_order_relaxed);
@@ -98,6 +99,7 @@ struct alignas(64) CpuStage {
 
 struct CpuTrace {
   std::atomic_uint64_t windows{0};
+  std::array<uint64_t, 7> padding{};
   CpuStage update, update_desc, map, copy, destroy;
   CpuStage dispatch, draw, bindings, capture_scan, constant_read, observer;
 };

@@ -216,7 +216,8 @@ class Producer {
     return false;
   }
 
-  bool Post(const CaptureSlot& target, int64_t source_qpc, const DepthFrame& depth = {}, uint64_t depth_sequence = 0) {
+  bool Post(const CaptureSlot& target, int64_t source_qpc, const DepthFrame& depth = {},
+            uint64_t depth_sequence = 0, const SceneFrame& scene = {}) {
     if (!channel_ || target.generation != route_.generation || target.index >= SLOT_COUNT) return false;
     auto& session = *channel_->session;
     auto& box = session.slots[target.index];
@@ -245,6 +246,7 @@ class Producer {
     // Direct capture uses the current frame; a relay must have submitted an
     // exact source sequence from its own completed color slot.
     if (!source_qpc || (depth_sequence && frame.sequence == depth_sequence)) frame.depth = depth;
+    if (!source_qpc) frame.scene = scene;
     frame.ready_value = target.value;
     frame.submitted_qpc = Counter();
     box.frame = frame;
@@ -304,10 +306,17 @@ class Producer {
 
   const Session* State() const { return channel_ ? channel_->session.get() : nullptr; }
   DepthDemand RequestedDepth() const noexcept {
-    if (!route_.depth_enabled || !channel_) return DepthDemand::NONE;
+    if (!channel_ || (!route_.depth_enabled && !RequestedScene())) return DepthDemand::NONE;
     const auto request = static_cast<DepthDemand>(channel_->session->depth_requested);
     if (request == DepthDemand::AUTO && normalized_.FullPrecision()) return DepthDemand::FLOAT32;
     return request == DepthDemand::AUTO || request == DepthDemand::FLOAT32 ? request : DepthDemand::NONE;
+  }
+  uint64_t CurrentSequence() const noexcept { return current_.sequence; }
+  bool RequestedMotion() const noexcept {
+    return channel_ && channel_->session->motion_requested != 0;
+  }
+  bool RequestedScene() const noexcept {
+    return channel_ && channel_->session->discover_requested != 0;
   }
   bool RequestedCamera() const noexcept {
     return channel_ && channel_->session->camera_requested != 0;
@@ -377,21 +386,22 @@ class Producer {
       immediate->CopyResource(slot.color11.Get(), color);
     }
     DepthFrame depth;
+    SceneFrame scene;
     if constexpr (!std::is_same_v<WriteDepth, std::nullptr_t>) {
       // Prepare may recreate the route. An old guide never follows the new
       // generation or an imprecise fallback match in the source-input ring.
       const auto& captured = history_[delayed_depth.sequence % history_.size()];
       const bool same_frame = !source_qpc || (delayed_depth.sequence && captured.sequence == delayed_depth.sequence
           && captured.source_qpc == source_qpc && delayed_depth.generation == route_.generation);
-      if (const auto demand = RequestedDepth(); same_frame && (depth11_ || demand != DepthDemand::NONE)) {
-        depth = write_depth(depth11_, *channel_, target.index, device.Get(), demand);
+      if (const auto demand = RequestedDepth(); same_frame && (depth11_ || demand != DepthDemand::NONE || RequestedMotion())) {
+        depth = write_depth(depth11_, *channel_, target.index, device.Get(), demand, scene);
       }
     }
     if (condition) immediate->SetPredication(condition.Get(), expected);
     if (FAILED(hr = commands->Signal(slot.ready11.Get(), target.value))) return Failed(hr);
     immediate->Flush();
     last11_ = target.index;
-    return Post(target, source_qpc, depth, delayed_depth.sequence);
+    return Post(target, source_qpc, depth, delayed_depth.sequence, scene);
   }
 
   template <class Ready>
@@ -399,7 +409,7 @@ class Producer {
     if (route_.api != Api::D3D9 || !source_qpc || depth.source_qpc != source_qpc
         || !depth.sequence || !depth.route_generation) return Submit11(immediate, color, source_qpc);
     return Submit11(immediate, color, source_qpc, [&](auto&, const Channel& channel, uint32_t index,
-                                                      ID3D11Device* device, DepthDemand demand) -> DepthFrame {
+                                                      ID3D11Device* device, DepthDemand demand, SceneFrame&) -> DepthFrame {
       if (demand == DepthDemand::NONE || (demand == DepthDemand::FLOAT32 && depth.format != DXGI_FORMAT_R32_FLOAT)) return {};
       auto frame = normalized_.Copy11(channel, index, device, immediate, depth.texture, depth.format, depth.generation, depth.reversed);
       if (frame.texture && depth.camera) frame.camera = SceneProjection::From(*depth.camera);

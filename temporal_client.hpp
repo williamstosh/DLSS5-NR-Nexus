@@ -491,6 +491,7 @@ struct Delivery {
   bool discovered_depth = false;
   // Metadata of the imported source, never a loan on the rotating IPC slot.
   bridge::DepthHistory carrier_depth{};
+  std::optional<std::array<float, 16>> carrier_projection;
   bool game_motion_phase_known = false;
   // Keep the measured raster phase with the normalized view. A missing
   // depth field does not invalidate the motion field's sampling phase.
@@ -634,14 +635,41 @@ struct GuideSubmission {
     // Owned by the Carrier's synchronous application Present. Not retained by a slot.
     bridge::DepthDelivery* carrier = nullptr;
 
-    bool BindCarrier(bridge::DepthDelivery* view, FrameDx12& frame) {
-      if (!view || !view->image || frame.native_depth || view->reading || view->value) return false;
+    bridge::SceneDelivery* scene = nullptr;
+
+    bool BindCarrier(bridge::DepthDelivery* view, FrameDx12& frame, bridge::SceneDelivery* incoming = nullptr,
+                     bool need_motion = true, bool need_depth = true) {
+      if (!view || view->reading || view->value) return false;
+      const bool take_motion = need_motion && !frame.native_motion && !frame.reset && incoming && incoming->have_motion;
+      const bool take_depth = need_depth && !frame.native_depth && view->image && (!incoming || incoming->have_depth);
+      if (!take_motion && !take_depth) return false;
       carrier = view;
-      depth = D3D12_RESOURCE_STATE_COMMON;
-      frame.native_depth = view->image;
-      frame.native_depth_inverted = true;  // The source already converted device Z to near-one.
-      frame.depth_view_scale_x = frame.depth_view_scale_y = 1.f;
-      frame.depth_view_offset_x = frame.depth_view_offset_y = 0.f;
+      scene = incoming;
+      if (take_motion) {
+        motion = D3D12_RESOURCE_STATE_COMMON;
+        frame.native_motion = incoming->motion;
+        frame.motion_to_uv_x = frame.motion_to_uv_y = 1.f;
+        frame.motion_view_scale_x = static_cast<float>(incoming->fields.width) / view->width;
+        frame.motion_view_scale_y = static_cast<float>(incoming->fields.height) / view->height;
+        frame.motion_view_offset_x = frame.motion_view_offset_y = 0.f;
+        frame.motion_includes_jitter = false;
+      }
+      if (take_depth) {
+        depth = D3D12_RESOURCE_STATE_COMMON;
+        frame.native_depth = view->image;
+        frame.native_depth_inverted = true;  // The source already converted device Z to near-one.
+        frame.depth_view_scale_x = frame.depth_view_scale_y = 1.f;
+        if (scene && scene->fields.has_depth) {
+          frame.depth_view_scale_x = static_cast<float>(scene->fields.width) / view->width;
+          frame.depth_view_scale_y = static_cast<float>(scene->fields.height) / view->height;
+        }
+        frame.depth_view_offset_x = frame.depth_view_offset_y = 0.f;
+      }
+      if (scene && (take_motion || (take_depth && scene->fields.has_depth && !frame.native_jitter_known))) {
+        frame.native_jitter_known = scene->fields.jitter_known != 0;
+        frame.native_jitter_u = scene->fields.jitter_u;
+        frame.native_jitter_v = scene->fields.jitter_v;
+      }
       return true;
     }
   };
@@ -652,10 +680,22 @@ struct GuideSubmission {
     bridge::DepthDelivery* view = nullptr;
     bool executed = false;
 
+    bool motion = false, depth = false;
+    const bridge::SceneFrame* fields = nullptr;
+
     CarrierRead(FrameDx12& frame, const NativeStates* states) {
-      if (!states || !states->carrier || !frame.native_depth || frame.native_depth != states->carrier->image) return;
-      if (states->carrier->BeginRead()) view = states->carrier;
-      else frame.native_depth = nullptr;
+      if (!states || !states->carrier) return;
+      depth = frame.native_depth && frame.native_depth == states->carrier->image;
+      motion = frame.native_motion && states->scene && frame.native_motion == states->scene->motion;
+      if (!motion && !depth) return;
+      if (states->carrier->BeginRead(motion)) {
+        view = states->carrier;
+        if (states->scene) fields = &states->scene->fields;
+        return;
+      }
+      if (motion) frame.native_motion = nullptr;
+      if (depth) frame.native_depth = nullptr;
+      motion = depth = false;
     }
     CarrierRead(const CarrierRead&) = delete;
     CarrierRead& operator=(const CarrierRead&) = delete;
@@ -1330,7 +1370,7 @@ struct GuideSubmission {
     const bool retained_depth = scene && earlier && !frame.native_depth && delivery->SuppliedDepth();
     CarrierRead carrier(frame, native_states);
     const bool scene_depth = frame.native_depth && !frame.reset
-        && (carrier.view || frame.native_depth == confirmed_scene_depth.get());
+        && (carrier.depth || frame.native_depth == confirmed_scene_depth.get());
     bool snapshot_available = snapshot_for_xefg && edit == nullptr && !body_only
         && depth_policy.has_value() && frame.native_motion == nullptr && (frame.native_depth == nullptr || scene_depth)
         && (slot.xefg_snapshot == nullptr || slot.xefg_snapshot.use_count() == 1);
@@ -1684,9 +1724,10 @@ struct GuideSubmission {
     if (!earlier || new_motion) {
       delivery->motion_tag.reset();
       delivery->native_motion_source = 0;
-      delivery->reconstructed_motion = scene && output.motion_ready && output.motion
-          && motion_source == MotionSourceDx12::NATIVE;
-      delivery->discovered_motion = false;
+      const bool supplied = output.motion_ready && output.motion && motion_source == MotionSourceDx12::NATIVE;
+      delivery->reconstructed_motion = supplied && (scene
+          || (carrier.motion && carrier.fields->kind == bridge::MotionKind::RECONSTRUCTED));
+      delivery->discovered_motion = supplied && carrier.motion && carrier.fields->kind == bridge::MotionKind::DISCOVERED;
       delivery->game_motion_phase_known = false;
       delivery->raster_jitter_uv = motion_source == MotionSourceDx12::NATIVE ? phase : std::nullopt;
       delivery->nvof = nvof_outcome;
@@ -1698,7 +1739,7 @@ struct GuideSubmission {
     if (!earlier || new_depth) {
       delivery->depth_tag.reset();
       delivery->depth_jitter_uv = frame.native_depth && !frame.native_motion ? phase : std::nullopt;
-      delivery->carrier_depth = carrier.view && output.depth_ready && output.depth
+      delivery->carrier_depth = carrier.depth && output.depth_ready && output.depth
           ? carrier.view->history : bridge::DepthHistory{};
       delivery->discovered_depth = delivery->carrier_depth.resource_generation != 0
           || (scene_input && frame.native_depth && output.depth_ready && output.depth);
@@ -1708,6 +1749,10 @@ struct GuideSubmission {
       delivery->native_depth_source = reinterpret_cast<uintptr_t>(frame.native_depth);
       delivery->depth_policy = adopted_policy;
       delivery->depth_binding = depth_binding;
+    }
+    if (!earlier) delivery->carrier_projection.reset();
+    if (carrier.fields && carrier.fields->camera_known && (carrier.motion || (carrier.depth && carrier.fields->has_depth))) {
+      delivery->carrier_projection = carrier.fields->view_to_clip;
     }
     delivery->UseDepthPhase();
     delivery->reset = frame.reset || (earlier && delivery->reset);

@@ -65,7 +65,7 @@ foreach ($arch in 'x86','x64') {
                          "/Fo$base.obj", "/Fe$path", '/Zc:__cplusplus')
             if (!$carrier) {
                 $compile += @("/external:I$dx9Headers", "/external:I$(Join-Path $RenodxRoot 'src')",
-                              "/external:I$(Join-Path $RenodxRoot 'external/reshade')",
+                              "/external:I$(Join-Path $RenodxRoot 'external/json/include')", "/external:I$(Join-Path $RenodxRoot 'external/reshade')",
                               "/external:I$(Join-Path $RenodxRoot 'external/Detours/src')",
                               "/I$(Join-Path $build 'dlss5.include')")
             }
@@ -80,7 +80,7 @@ foreach ($arch in 'x86','x64') {
             }
             if ($carrier) { $link += @('/SUBSYSTEM:WINDOWS','dwmapi.lib') }
             else {
-                $link += @('/DLL','gdi32.lib','opengl32.lib','d3d11.lib','delayimp.lib',
+                $link += @('/DLL','gdi32.lib','opengl32.lib','d3d11.lib','d3dcompiler.lib','dxguid.lib','delayimp.lib',
                            '/DELAYLOAD:opengl32.dll','/DELAYLOAD:d3d11.dll','/DELAYLOAD:d3d12.dll','/DELAYLOAD:dxgi.dll')
             }
             & cl.exe @compile (Join-Path $root "bridge/$source") /link @link

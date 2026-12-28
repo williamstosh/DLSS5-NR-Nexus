@@ -280,7 +280,7 @@ inline discovery::DisplayProof FinishGraph(ID3D11DeviceContext* context, uint64_
 // Called at the end of an actual application frame. A generated image or a
 // repeat must not open another observation window.
 inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t width, uint32_t height,
-                      bool enabled, uint64_t epoch = 0, ID3D11Texture2D* displayed = nullptr, bool discover = false,
+                      bool observe, uint64_t epoch = 0, ID3D11Texture2D* displayed = nullptr, bool discover = false,
                       MotionFamily family = MotionFamily::eNone, bool discover_depth = false) {
   const auto generation = scene_feed::Generation();
   if (!scene_feed::Enabled() || context == nullptr || width == 0 || height == 0 || frame == UINT64_MAX
@@ -292,9 +292,9 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t wid
   std::unique_lock lock(state.mutex);
   internal::active_context.store(nullptr, std::memory_order_release);
   internal::Observation next{.frame = {.sequence = frame + 1, .epoch = epoch, .width = width, .height = height,
-                                       .family = enabled && discover ? family : MotionFamily::eNone},
+                                       .family = observe && discover ? family : MotionFamily::eNone},
                              .scene_generation = generation,
-                             .observer = (enabled ? state.observer : nullptr), .filter = state.filter};
+                             .observer = (observe ? state.observer : nullptr), .filter = state.filter};
   const auto& previous = state.current.frame;
   const bool continuous = state.current.scene_generation == generation && context == state.context && previous.epoch == epoch
                           && previous.sequence == frame && previous.width == width && previous.height == height;

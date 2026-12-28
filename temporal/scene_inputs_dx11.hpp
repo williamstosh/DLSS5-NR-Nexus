@@ -30,8 +30,10 @@ using MotionFamily = ::scene_feed::engine_motion::Family;
 
 enum class Kind : uint8_t { OTHER, COLOR, DEPTH, MOTION };
 
+// Process-local tokens match the upstream graph's uintptr_t IDs on both
+// Bridge architectures. Frame numbers, route generations and hashes stay 64-bit.
 struct Surface {
-  uint64_t id = 0;
+  uintptr_t id = 0;
   uint32_t slot = 0, mip = 0, width = 0, height = 0;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   DXGI_FORMAT storage = DXGI_FORMAT_UNKNOWN;
@@ -46,7 +48,7 @@ struct Shader {
   std::bitset<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> textures;
   std::bitset<D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> buffers;
   bool reflected = false;
-  uint64_t generation = 0;
+  uintptr_t generation = 0;
   uint32_t globals_registers = 0, view_registers = 0;
   uint8_t taa_srvs = 0;
 };
@@ -118,7 +120,7 @@ inline void TagShader(ID3D11DeviceChild* native, const void* code, size_t size, 
   Shader shader{};
   UINT bytes = sizeof(shader);
   if (SUCCEEDED(native->GetPrivateData(SHADER_KEY, &bytes, &shader)) && bytes == sizeof(shader)) return;
-  static std::atomic_uint64_t next_generation{1};
+  static std::atomic_uintptr_t next_generation{1};
   shader.generation = next_generation.fetch_add(1, std::memory_order_relaxed);
   shader.size = static_cast<uint32_t>(size);
   // A stripped SM4/5 shader can report successful reflection and zero bound
@@ -194,12 +196,12 @@ inline bool SceneSize(const Frame& frame, uint32_t width, uint32_t height) {
   return std::max(x, y) * 95 <= std::min(x, y) * 100;
 }
 
-inline uint64_t SurfaceId(ID3D11Resource* resource) noexcept {
+inline uintptr_t SurfaceId(ID3D11Resource* resource) noexcept {
   if (!resource) return 0;
   // Attach the generation to the texture itself. Recycled COM addresses must
   // not link a previous history output to an unrelated allocation.
-  static std::atomic_uint64_t next_id{1};
-  uint64_t id = 0;
+  static std::atomic_uintptr_t next_id{1};
+  uintptr_t id = 0;
   UINT bytes = sizeof(id);
   if (FAILED(resource->GetPrivateData(SURFACE_KEY, &bytes, &id)) || bytes != sizeof(id)) {
     id = next_id.fetch_add(1, std::memory_order_relaxed);

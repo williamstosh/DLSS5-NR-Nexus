@@ -79,14 +79,13 @@ class DirectWriter {
 };
 
 struct DepthImport {
-  ComPtr<ID3D12Resource> image;
+  ComPtr<ID3D12Resource> image, motion;
   ComPtr<ID3D12Fence> reader;
   uint64_t point = 0;
   bool armed = false;
 
-  void Offer(ID3D12Device* device, const Route& route, const DepthFrame& frame, DepthDelivery& view,
-             DepthImportPlan& plan, uint32_t index, uint64_t now, const auto& probe, const auto& report) noexcept {
-    if (!ValidDepth(route, frame)) return;
+  bool Open(ID3D12Device* device, const Route& route, const auto& frame, ComPtr<ID3D12Resource>& texture,
+            DepthImportPlan& plan, uint32_t index, uint64_t now, const auto& probe, const auto& report) noexcept {
     const auto open = [&]() -> DepthImportResult {
       ComPtr<ID3D12Resource> opened;
       const auto hr = device->OpenSharedHandle(Inherited(frame.texture), IID_PPV_ARGS(&opened));
@@ -98,10 +97,17 @@ struct DepthImport {
           || desc.Width != route.width || desc.Height != route.height || desc.MipLevels != 1
           || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality
           || (desc.Flags & forbidden)) return {E_INVALIDARG, "description"};
-      image = std::move(opened);
+      texture = std::move(opened);
       return {};
     };
-    if (!plan.Offer(index, frame, point != 0, now, probe, open, report)) return;
+    return plan.Offer(index, frame, point != 0, now, probe, open, report);
+  }
+
+  void Offer(ID3D12Device* device, const Route& route, const DepthFrame& frame, SceneDelivery& scene,
+             DepthImportPlan& plan, uint32_t index, uint64_t now, const auto& probe, const auto& report) noexcept {
+    if (!ValidDepth(route, frame, scene.fields.has_depth)) return;
+    auto& view = scene.depth;
+    if (!Open(device, route, frame, image, plan, index, now, probe, report)) return;
     view.image = image.Get();
     view.history = {frame.resource_generation, frame.format, frame.reversed, frame.before_clear};
   }
@@ -330,7 +336,7 @@ int Run(Session* session) {
   const auto addon = GetModuleHandleW(L"renodx-dlss5.addon64");
   const auto host = GetModuleHandleW(L"dxgi.dll");
   if (!addon || !host || !GetProcAddress(host, "ReShadeRegisterAddon")) return fail(Status::HOST_MISSING, E_NOINTERFACE);
-  DepthImportPlan depth_plan;
+  DepthImportPlan depth_plan, motion_plan;
   const auto depth_support = [&](DXGI_FORMAT format) -> HRESULT {
     D3D12_FEATURE_DATA_FORMAT_SUPPORT support{.Format = format};
     constexpr auto required = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
@@ -342,8 +348,9 @@ int Run(Session* session) {
   const auto depth_report = [&](uint32_t index, DXGI_FORMAT format, DepthImportResult failure,
                                 DepthDemand next, uint32_t delay) {
     char text[224]{};
-    std::snprintf(text, sizeof(text), "NR-BRIDGE depth_import generation=%llu sequence=%llu slot=%d "
-        "format=%u stage=%s hr=%08lx demand=%ld retry_ms=%u", route.generation, identity.sequence,
+    std::snprintf(text, sizeof(text), "NR-BRIDGE %s_import generation=%llu sequence=%llu slot=%d "
+        "format=%u stage=%s hr=%08lx demand=%ld retry_ms=%u",
+        format == DXGI_FORMAT_R16G16_FLOAT ? "motion" : "depth", route.generation, identity.sequence,
         index == SLOT_COUNT ? -1 : static_cast<int>(index), static_cast<UINT>(format), failure.stage,
         static_cast<unsigned long>(failure.hr), static_cast<LONG>(next), delay);
     using Log = void (*)(void*, int, const char*);
@@ -764,24 +771,39 @@ int Run(Session* session) {
 #endif
       return result;
     };
-    if (route.depth_enabled && !redraw) {
+    if (SceneChannel(route) && !redraw) {
       SceneDelivery scene{.depth = {
           .key = {identity.generation, identity.sequence, identity.display_epoch},
           .application = chain.Get(), .application_color = copy.back_buffer.Get(),
           .queue = queue.Get(), .device = device.Get(), .width = route.width, .height = route.height}};
-      scene.discovery_depth = SceneDepthApi(route.api);
+      if (ActiveSceneRegion(route, frame.scene)) scene.fields = frame.scene;
+      scene.discovery_depth = SceneDepthApi(route.api) || !route.depth_enabled;
       auto& view = scene.depth;
       // A queued image may predate a hot disable or a failed import.
-      if (!editing && frame.depth.texture && session->depth_requested != static_cast<LONG>(DepthDemand::NONE)) {
-        input.depth.Offer(device.Get(), route, frame.depth, view, depth_plan, selected, now, depth_support, depth_report);
+      if (!editing && frame.depth.texture && session->depth_requested != static_cast<LONG>(DepthDemand::NONE)
+          && (!frame.scene.has_depth || scene.fields.has_depth)) {
+        input.depth.Offer(device.Get(), route, frame.depth, scene, depth_plan, selected, now, depth_support, depth_report);
         if (view.image) scene.camera = frame.depth.camera;
+      }
+      if (!editing && session->motion_requested && ValidMotion(route, frame.scene)) {
+        struct MotionPlane {
+          uint64_t texture;
+          DXGI_FORMAT format = DXGI_FORMAT_R16G16_FLOAT;
+        };
+        if (input.depth.Open(device.Get(), route, MotionPlane{frame.scene.motion}, input.depth.motion,
+                             motion_plan, selected, now, depth_support, depth_report)) {
+          scene.motion = input.depth.motion.Get();
+        }
       }
       hr = direct_writer.Submit(addon, chain.Get(), identity, [&] {
         const DepthScope scope(scene);
         return present();
       });
       input.depth.Submitted(view);
-      const auto demand = depth_plan.Demand(view.requested, now, depth_support, depth_report);
+      const auto demand = depth_plan.Demand(view.requested && scene.need_depth, now, depth_support, depth_report);
+      const bool motion = motion_plan.MotionDemand(scene.motion_requested && route.api == Api::D3D11, now, depth_support, depth_report);
+      InterlockedExchange(&session->discover_requested, scene.discover_requested && (motion || demand != DepthDemand::NONE));
+      InterlockedExchange(&session->motion_requested, motion);
       InterlockedExchange(&session->camera_requested, scene.camera_requested && demand != DepthDemand::NONE);
       InterlockedExchange(&session->depth_requested, static_cast<LONG>(demand));
     } else {

@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdio>
 #include <memory>
+#include <utility>
 
 #include "depth_convert_dx11.hpp"
 #include "depth_sm4.hpp"
@@ -29,11 +30,37 @@ class DepthSend11 {
   DepthConvert11 convert_;
   DepthSm4 sm4_;
   depth11::PlaneGeneration generation_;
-  std::array<Plane, SLOT_COUNT> planes_;
+  std::array<Plane, SLOT_COUNT> planes_, motion_;
+  bool normalized_ = false;
   DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
   HRESULT previous_ = S_OK;
   ULONGLONG idle_since_ = 0;
   bool before_clear_ = false;
+
+  static HRESULT Share(const Channel& channel, Plane& plane, HANDLE handle) noexcept {
+    OwnedHandle local(handle);
+    const auto hr = channel.ShareDepth(local.get(), &plane.recipient);
+    if (FAILED(hr)) plane.texture.Reset();
+    return hr;
+  }
+
+  // The private decoder has already written motion. Its export needs no UAV
+  // format support, conversion shader, or separate completion signal.
+  static HRESULT AllocateMotion(const Channel& channel, Plane& plane, ID3D11Device* device) noexcept {
+    const auto& route = channel.session->route;
+    const D3D11_TEXTURE2D_DESC desc{.Width = route.width, .Height = route.height, .MipLevels = 1, .ArraySize = 1,
+        .Format = DXGI_FORMAT_R16G16_FLOAT, .SampleDesc = {1, 0}, .Usage = D3D11_USAGE_DEFAULT,
+        .BindFlags = D3D11_BIND_SHADER_RESOURCE, .MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED};
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    Microsoft::WRL::ComPtr<IDXGIResource1> resource;
+    HANDLE handle = nullptr;
+    HRESULT hr = device->CreateTexture2D(&desc, nullptr, &texture);
+    if (FAILED(hr) || FAILED(hr = texture.As(&resource))
+        || FAILED(hr = resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                                                   nullptr, &handle))) return hr;
+    plane.texture = std::move(texture);
+    return Share(channel, plane, handle);
+  }
 
   HRESULT Allocate(const Channel& channel, Plane& plane, ID3D11Device* device, UINT mode) noexcept {
     const auto& route = channel.session->route;
@@ -52,17 +79,69 @@ class DepthSend11 {
       hr = create(format);
     }
     if (FAILED(hr)) return hr;
-    OwnedHandle local(handle);
-    hr = channel.ShareDepth(local.get(), &plane.recipient);
-    if (FAILED(hr)) {
-      plane.texture.Reset();
-      return hr;
-    }
+    if (FAILED(hr = Share(channel, plane, handle))) return hr;
     format_ = format;
     return S_OK;
   }
 
+  void UpgradeDepth() noexcept {
+    if (format_ == DXGI_FORMAT_R32_FLOAT) return;
+    // Old NT duplicates remain valid in the child through the last read.
+    convert_.Reset();
+    sm4_.Reset();
+    planes_ = {};
+    format_ = DXGI_FORMAT_R32_FLOAT;
+  }
+
+  void UpdateGeneration(const depth11::Candidate& source, bool normalized) noexcept {
+    // Scene identities and legacy DSV generations can have the same number.
+    // Preserve the plane epoch while forcing a new key on a source switch.
+    if (normalized_ != normalized) generation_.resource = 0;
+    normalized_ = normalized;
+    generation_.Update(source);
+  }
+
+  static bool Fits(const Channel& channel, uint32_t index, ID3D11Device* device, ID3D11DeviceContext* context,
+                   ID3D11Texture2D* source, DXGI_FORMAT format) noexcept {
+    if (!channel.session || index >= SLOT_COUNT || !device || !context || !source
+        || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return false;
+    const auto& route = channel.session->route;
+    D3D11_TEXTURE2D_DESC desc{};
+    source->GetDesc(&desc);
+    if (desc.Format != format || !desc.Width || !desc.Height || desc.Width > route.width || desc.Height > route.height
+        || desc.ArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality) return false;
+    const auto same_device = [device](ID3D11DeviceChild* child) {
+      Microsoft::WRL::ComPtr<ID3D11Device> parent;
+      child->GetDevice(&parent);
+      return parent.Get() == device || renodx::utils::directx::SameNativeObject(device, parent.Get());
+    };
+    return same_device(source) && same_device(context);
+  }
+
  public:
+  // Submit11 reserves the color slot and clears predication before recording.
+  // Each copy writes only the active extent at (0,0). The consumer maps that
+  // extent independently of the allocation; pixels outside it are undefined.
+  uint64_t RecordMotion(const Channel& channel, uint32_t index, ID3D11Device* device, ID3D11DeviceContext* context,
+                        ID3D11Texture2D* motion) noexcept {
+    if (!Fits(channel, index, device, context, motion, DXGI_FORMAT_R16G16_FLOAT)) return 0;
+    auto& plane = motion_[index];
+    if (!plane.texture && FAILED(AllocateMotion(channel, plane, device))) return 0;
+    context->CopySubresourceRegion(plane.texture.Get(), 0, 0, 0, 0, motion, 0, nullptr);
+    return plane.recipient;
+  }
+
+  DepthFrame RecordNormalized(const Channel& channel, uint32_t index, ID3D11Device* device, ID3D11DeviceContext* context,
+                              ID3D11Texture2D* depth, uint64_t source_generation) noexcept {
+    if (!source_generation || !Fits(channel, index, device, context, depth, DXGI_FORMAT_R32_FLOAT)) return {};
+    UpgradeDepth();
+    auto& plane = planes_[index];
+    if (!plane.texture && FAILED(Allocate(channel, plane, device, 2))) return {};
+    context->CopySubresourceRegion(plane.texture.Get(), 0, 0, 0, 0, depth, 0, nullptr);
+    UpdateGeneration({.generation = source_generation}, true);
+    return {.texture = plane.recipient, .resource_generation = generation_.epoch, .format = format_, .reversed = 1};
+  }
+
   HRESULT CheckDx10Samples(ID3D11Device* device, UINT samples) noexcept {
     return sm4_.CheckSamples(device, samples);
   }
@@ -93,14 +172,7 @@ class DepthSend11 {
     const bool from_dx10 = channel.session->route.api == Api::D3D10;
     if (from_dx10 && source.snapshot) return {};
     idle_since_ = 0;
-    if (demand == DepthDemand::FLOAT32 && format_ != DXGI_FORMAT_R32_FLOAT) {
-      // The reader can request one precision upgrade per session. Old NT
-      // duplicates remain valid in the child through its last in-flight read.
-      convert_.Reset();
-      sm4_.Reset();
-      planes_ = {};
-      format_ = DXGI_FORMAT_R32_FLOAT;
-    }
+    if (demand == DepthDemand::FLOAT32) UpgradeDepth();
     auto& plane = planes_[index];
     const bool first = !plane.texture;
     HRESULT hr = first ? Allocate(channel, plane, device, mode) : S_OK;
@@ -111,7 +183,7 @@ class DepthSend11 {
                             source.snapshot, source.min_depth, source.max_depth);
     }
     const auto previous_generation = generation_.epoch;
-    if (SUCCEEDED(hr)) generation_.Update(source);
+    if (SUCCEEDED(hr)) UpdateGeneration(source, false);
     if (hr != previous_ || ((first || before_clear_ != source.snapshot || previous_generation != generation_.epoch) && SUCCEEDED(hr))) {
       char text[320]{};
       std::snprintf(text, sizeof(text),

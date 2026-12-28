@@ -11,7 +11,7 @@
 #include <utility>
 
 #include "identity.hpp"
-#include "scene_camera.hpp"
+#include "protocol.hpp"
 
 namespace renodx::addons::dlss5::bridge {
 
@@ -56,8 +56,8 @@ struct DepthDelivery {
     return true;
   }
 
-  bool BeginRead() noexcept {
-    if (!requested || !image || !history.resource_generation || reading || value) return false;
+  bool BeginRead(bool motion = false) noexcept {
+    if (!requested || (!motion && (!image || !history.resource_generation)) || reading || value) return false;
     reading = true;
     // Until the consumer resolves the list, the early color-copy signal
     // cannot prove that this shared image is safe to overwrite.
@@ -92,6 +92,11 @@ struct SceneDelivery {
   SceneProjection camera;
   bool camera_requested = false;
   bool discovery_depth = false;
+  bool need_depth = true, motion_requested = false, discover_requested = false;
+  ID3D12Resource* motion = nullptr;
+  SceneFrame fields;
+  bool have_motion = false;
+  bool have_depth = false;
 };
 static_assert(std::is_standard_layout_v<SceneDelivery> && offsetof(SceneDelivery, depth) == 0);
 

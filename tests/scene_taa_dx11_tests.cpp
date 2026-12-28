@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "bridge/scene_source_dx11.hpp"
 #include "scene_camera_fixture.hpp"
 #include "scene_ue4_fixture.hpp"
 #include "sr/scene_dx11.hpp"
@@ -305,6 +306,87 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   scene::Reset();
   context->ClearState();
   std::puts("PASS DX11 displayed depth without motion or temporal pass");
+}
+
+void CheckBridgeSource(ID3D11DeviceContext* context) {
+  namespace bridge = renodx::addons::dlss5::bridge::scene11;
+  namespace feed = scene::feed;
+  scene::ue4::test::Fixture source;
+  constexpr UINT W = 32, H = 24;
+  context->ClearState();
+  Check(source.SetupTaau(context, W, H, W * 2, H * 2), "bridge TAAU setup");
+  auto& data = source.resources;
+  std::array<std::array<uint16_t, 4>, W * H> encoded{};
+  encoded[1] = {49119, 40943, 0, 0};
+  context->UpdateSubresource(data.inputs[3].Get(), 0, nullptr, encoded.data(), W * sizeof(encoded[0]), 0);
+  feed::SetObserver(scene::OnPass, scene::SHADER_CRC32, scene::TAAU_SHADER_CRC32, true);
+  const auto attempts = scene::Snapshot().attempts;
+  uint64_t route = 27, sequence = 0;
+  const auto present = [&](bool request = true) {
+    bridge::Interval frame(context, &source);
+    return frame.Take(data.outputs[0].Get(), nullptr, route, ++sequence, request);
+  };
+  const auto dispatch = [&] {
+    Check(source.Advance(), "bridge TAAU history swap");
+    auto& mirror = feed::internal::constants;
+    mirror.Write(reinterpret_cast<uintptr_t>(device.Get()), reinterpret_cast<uintptr_t>(source.globals.Get()),
+                 sizeof(data.globals), 0, UINT64_MAX, data.globals.data());
+    mirror.Write(reinterpret_cast<uintptr_t>(device.Get()), reinterpret_cast<uintptr_t>(source.view.Get()),
+                 sizeof(data.view), 0, UINT64_MAX, data.view.data());
+    Check(!feed::internal::Observe(context, true, source.pass.groups), "bridge never replaces the game dispatch");
+  };
+
+  Check(!present(), "bridge arms on demand");
+  dispatch();
+  Check(!present(), "learn the actual bound constant ranges first");
+  dispatch();
+  const auto first = present();
+  Check(first && first->depth && !first->motion && first->jitter_known, "depth before a continuous pair");
+  dispatch();
+  const auto next = present();
+  Check(next && next->frame.epoch == route && next->frame.sequence == sequence && next->width == W && next->height == H
+        && next->frame.width == W * 2 && next->frame.height == H * 2 && next->motion && next->depth && next->coverage
+        && !next->discovered_motion && next->jitter_known && next->previous_jitter_known && next->camera_known
+        && next->previous_jitter_x == first->jitter_x && next->jitter_x == -.25f && next->jitter_y == -.5f
+        && !next->color && scene::Snapshot().attempts == attempts, "source temporal fields without a depth observer or SR");
+  const auto pixel_pair = [&](ID3D11Texture2D* texture, DXGI_FORMAT format, auto verify) {
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    Check(desc.Width == W && desc.Height == H && desc.Format == format, "private scene field extent and type");
+    desc.BindFlags = 0;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> staging;
+    Check(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &staging)), "bridge field staging");
+    context->CopyResource(staging.Get(), texture);
+    D3D11_MAPPED_SUBRESOURCE map{};
+    Check(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map)), "bridge WARP readback");
+    const bool valid = verify(map.pData);
+    context->Unmap(staging.Get(), 0);
+    Check(valid, "camera hole and packed velocity use their own sources");
+  };
+  pixel_pair(next->coverage.Get(), DXGI_FORMAT_R8_UINT, [](const void* raw) {
+    const auto* src = static_cast<const uint8_t*>(raw);
+    return src[0] == 1 && src[1] == 2;
+  });
+  pixel_pair(next->depth.Get(), DXGI_FORMAT_R32_FLOAT, [](const void* raw) {
+    const auto* z = static_cast<const float*>(raw);
+    return z[0] == .25f && z[1] == .25f;
+  });
+  pixel_pair(next->motion.Get(), DXGI_FORMAT_R16G16_FLOAT, [](const void* raw) {
+    const auto* uv = static_cast<const uint16_t*>(raw);
+    // Exact binary16 camera delta (+1/32, +1/16), opposite X sign for game velocity.
+    return uv[0] == 0x2800 && uv[1] == 0x2c00 && (uv[2] & 0x8000) && uv[3] > 0 && uv[3] < 0x8000;
+  });
+  dispatch();
+  ++route;
+  Check(!present(), "a new route cannot inherit the previous dispatch");
+  dispatch();
+  { bridge::Interval skipped(context, &source); }
+  Check(!feed::internal::active_context.load() && !present(), "skipped source Present breaks the interval");
+  Check(!present(false) && !feed::internal::active_context.load(), "no demand retires the observer");
+  feed::SetObserver(nullptr);
+  context->ClearState();
 }
 
 void CheckCurrentMotion(ID3D11DeviceContext* context) {
@@ -1133,6 +1215,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     scene::Reset();
   }
   CheckIndependentDepth(immediate.Get());
+  CheckBridgeSource(immediate.Get());
   CheckCurrentMotion(immediate.Get());
   CheckAuditedMotion(immediate.Get());
   CheckDisplayProof(immediate.Get());

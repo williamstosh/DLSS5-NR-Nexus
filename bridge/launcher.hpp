@@ -214,7 +214,7 @@ struct Channel {
             CloseHandle(child.hThread);
             auto& process = self.processor;
             process.reset(child.hProcess);
-            if (route.depth_enabled) self.depth_recipient.store(process.get(), std::memory_order_release);
+            if (SceneChannel(route)) self.depth_recipient.store(process.get(), std::memory_order_release);
             InterlockedExchange(&page.processor_pid, child.dwProcessId);
             const HANDLE watching[] = {process.get(), self.stop.get()};
             LONG previous = page.heartbeat;

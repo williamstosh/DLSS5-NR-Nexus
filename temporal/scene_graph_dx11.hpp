@@ -29,13 +29,13 @@ namespace policy = ::scene_feed::live_policy;
 // for a previous picture are limited to the immediately preceding application
 // frame. In particular a clear is a write but never a source of history.
 struct Use {
-  uint64_t id = 0;
+  graph::Id id = 0;
   uint32_t order = 0, draws = 0, rank = 0;
   uint32_t width = 0, height = 0;
   bool depth = false, conflicting = false;
   policy::DepthDirection direction;
   bool unclear = false;
-  uint64_t partner = 0;
+  graph::Id partner = 0;
   policy::DepthUse attachment;
 
   uint64_t Key() const noexcept { return partner ? std::min(id, partner) : id; }
@@ -44,7 +44,7 @@ struct Use {
 struct Writes {
   std::array<Use, 512> table{};
 
-  Use* Find(uint64_t id) noexcept {
+  Use* Find(graph::Id id) noexcept {
     if (!id) return nullptr;
     for (size_t i = 0; i < table.size(); ++i) {
       auto& entry = table[(id + i) % table.size()];
@@ -144,7 +144,7 @@ struct DisplayProof {
   Frame frame;
   uint32_t pass_index = 0;
   uint64_t shader_generation = 0, layout = 0;
-  uint64_t color_id = 0, history_id = 0, output_id = 0;
+  graph::Id color_id = 0, history_id = 0, output_id = 0;
   bool confirmed = false;
   uint64_t independent_depth = 0;
 
@@ -306,7 +306,7 @@ class Tracker {
     scene.trace.Record(step);
   }
 
-  void Transfer(uint64_t dst, uint64_t src, graph::Kind kind, const float* clear_depth = nullptr) noexcept {
+  void Transfer(graph::Id dst, graph::Id src, graph::Kind kind, const float* clear_depth = nullptr) noexcept {
     if (!dst || dst == src) return;
     scene.trace.Transfer(dst, src, kind);
     auto* use = writes_[current_].Find(dst);
@@ -497,7 +497,7 @@ class Tracker {
     }
   }
 
-  DisplayProof Finish(uint64_t displayed, ID3D11DeviceContext* context = nullptr) noexcept {
+  DisplayProof Finish(graph::Id displayed, ID3D11DeviceContext* context = nullptr) noexcept {
     if (finished) return displayed == displayed_ ? proof : DisplayProof{};
     finished = true;
     displayed_ = displayed;
@@ -637,7 +637,7 @@ class Tracker {
 #endif
   }
 
-  void FollowHistories(uint64_t displayed, const graph::Candidate* pool) noexcept {
+  void FollowHistories(graph::Id displayed, const graph::Candidate* pool) noexcept {
     auto& current = temporal_[current_];
     if (!displayed || scene.trace.Incomplete() || current.overflow) {
       current.count = 0;
@@ -954,8 +954,8 @@ inline void Transfer(ID3D11DeviceContext* context, ID3D11Resource* dst, ID3D11Re
   window.tracker->Transfer(destination, internal::SurfaceId(src), src ? kind : graph::Kind::Clear, clear_depth);
 }
 inline bool OnCopy(api::command_list* list, api::resource src, api::resource dst) noexcept {
-  Transfer(Current(list), reinterpret_cast<ID3D11Resource*>(dst.handle), reinterpret_cast<ID3D11Resource*>(src.handle),
-           graph::Kind::Copy);
+  Transfer(Current(list), reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(dst.handle)),
+           reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(src.handle)), graph::Kind::Copy);
   return false;
 }
 inline bool OnCopyRegion(api::command_list* list, api::resource src, uint32_t source, const api::subresource_box* box,
@@ -967,15 +967,15 @@ inline bool OnResolve(api::command_list* list, api::resource src, uint32_t sourc
                       api::resource dst, uint32_t target, uint32_t x, uint32_t y, uint32_t z, api::format) noexcept {
   if (target) return false;
   const bool whole = !source && !box && !x && !y && !z;
-  Transfer(Current(list), reinterpret_cast<ID3D11Resource*>(dst.handle),
-           whole ? reinterpret_cast<ID3D11Resource*>(src.handle) : nullptr, graph::Kind::Resolve);
+  Transfer(Current(list), reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(dst.handle)),
+           whole ? reinterpret_cast<ID3D11Resource*>(static_cast<uintptr_t>(src.handle)) : nullptr, graph::Kind::Resolve);
   return false;
 }
 inline bool Clear(api::command_list* list, api::resource_view view) noexcept {
   auto* context = Current(list);
   if (context && view.handle) {
     ComPtr<ID3D11Resource> resource;
-    reinterpret_cast<ID3D11View*>(view.handle)->GetResource(&resource);
+    reinterpret_cast<ID3D11View*>(static_cast<uintptr_t>(view.handle))->GetResource(&resource);
     Transfer(context, resource.Get(), nullptr, graph::Kind::Clear);
   }
   return false;
@@ -984,7 +984,7 @@ inline bool OnClearDepth(api::command_list* list, api::resource_view view, const
                          uint32_t rects, const api::rect*) noexcept {
   auto* context = Current(list);
   if (!context || !view.handle || !depth) return false;
-  auto* dsv = reinterpret_cast<ID3D11DepthStencilView*>(view.handle);
+  auto* dsv = reinterpret_cast<ID3D11DepthStencilView*>(static_cast<uintptr_t>(view.handle));
   D3D11_DEPTH_STENCIL_VIEW_DESC desc{};
   dsv->GetDesc(&desc);
   if (desc.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D || desc.Texture2D.MipSlice) return false;

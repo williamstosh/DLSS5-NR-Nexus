@@ -26,6 +26,7 @@
 #include "depth_events_dx9.hpp"
 #include "depth_events_gl.hpp"
 #include "depth_send_dx11.hpp"
+#include "scene_source_dx11.hpp"
 #include "depth_send_dx12.hpp"
 #include "depth_source_dx12.hpp"
 #include "depth_source_dx10.hpp"
@@ -114,12 +115,17 @@ struct __declspec(uuid("7509c2cc-48cc-4207-9bdf-7cd3d114bef2")) Output {
 // objects (notably GL contexts) stay on their own swap chain and thread.
 std::shared_mutex registry;
 Output* selected = nullptr;
+std::atomic_bool scene11_installed{false};
 bool accepting = false;
 std::vector<api::swapchain*> active_chains;
 std::vector<api::device*> active_devices;
 
 void InitDevice(api::device* device) {
   if (!device) return;
+  if (device->get_api() == api::device_api::d3d11 && !scene11_installed.exchange(true)) {
+    bridge::scene11::Events(true);
+    return;
+  }
   if (device->get_api() == api::device_api::d3d12) return bridge::depth12::InitDevice();
   if (device->get_api() != api::device_api::vulkan) return;
   try {
@@ -301,6 +307,7 @@ void Destroy(api::swapchain* chain, bool resize) {
   DestroyMetadata(chain, *output);
   lock.unlock();
   bridge::depth11::Retire(chain);
+  bridge::scene11::Retire(chain);
   bridge::depth12::Forget(chain);
 }
 
@@ -309,6 +316,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
   if (!chain || !queue || !chain->get_device() || queue->get_device() != chain->get_device()
       || !chain->get_back_buffer_count()) return;
   // Even a skipped Present ends the scope of this immediate context's draws.
+  bridge::scene11::Interval scene_interval(queue, chain);
   std::optional<bridge::depth11::Sample> depth;
   bridge::depth9::PresentScope depth9_scope;
   bridge::depth10::PresentScope depth10_scope;
@@ -398,11 +406,13 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                       bridge::SceneDepthApi(source_api) || (source_api == bridge::Api::D3D11 && source_depth_dx11));
     }
     auto submit_current = [&](ID3D11DeviceContext* immediate, ID3D11Texture2D* image,
-                              const bridge::depth11::Candidate& candidate, UINT mode) {
+                              const bridge::depth11::Candidate& candidate, UINT mode,
+                              const bridge::scene11::Fields* fields = nullptr) {
       return sink.Submit11(immediate, image, 0,
           [&](std::shared_ptr<bridge::DepthSend11>& writer, const bridge::Channel& channel, uint32_t index,
-              ID3D11Device* device, bridge::DepthDemand demand) noexcept -> bridge::DepthFrame {
-            if (!candidate || demand == bridge::DepthDemand::NONE) {
+              ID3D11Device* device, bridge::DepthDemand demand, bridge::SceneFrame& scene) noexcept -> bridge::DepthFrame {
+            const bool decoded = fields && fields->frame.epoch == channel.session->route.generation;
+            if (!decoded && (!candidate || demand == bridge::DepthDemand::NONE)) {
               if (writer) writer->Idle();
               return {};
             }
@@ -414,6 +424,27 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                 return {};
               }
             }
+            if (decoded) {
+              scene.width = fields->width;
+              scene.height = fields->height;
+              scene.reference = fields->frame.sequence - 1;
+              if (fields->jitter_known) {
+                scene.jitter_u = fields->jitter_x / fields->width;
+                scene.jitter_v = fields->jitter_y / fields->height;
+                scene.jitter_known = 1;
+              }
+              if (fields->camera_known) {
+                scene.camera_known = 1;
+                scene.view_to_clip = fields->view_to_clip;
+                scene.clip_to_previous = fields->clip_to_previous;
+              }
+              if (sink.RequestedMotion() && fields->motion) {
+                scene.motion = writer->RecordMotion(channel, index, device, immediate, fields->motion.Get());
+                if (scene.motion) scene.kind = fields->discovered_motion
+                    ? bridge::MotionKind::DISCOVERED : bridge::MotionKind::RECONSTRUCTED;
+              }
+              if (demand == bridge::DepthDemand::NONE) return {};
+            }
             if (source_api == bridge::Api::D3D10) {
               // An unsupported MSAA mode can change on the next frame. Do not
               // allocate shared planes or back off the whole depth channel.
@@ -424,9 +455,17 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                 return {};
               }
             }
-            auto frame = writer->Record(channel, index, device, immediate, candidate, mode, demand);
-            if (frame.texture) frame.camera = candidate.camera;
-            else output->depth_transfer.Failed(channel.session->route.generation);
+            if (candidate) {
+              auto frame = writer->Record(channel, index, device, immediate, candidate, mode, demand);
+              if (frame.texture) {
+                frame.camera = candidate.camera;
+                return frame;
+              }
+              output->depth_transfer.Failed(channel.session->route.generation);
+            }
+            if (!decoded || !fields->depth) return {};
+            auto frame = writer->RecordNormalized(channel, index, device, immediate, fields->depth.Get(), fields->depth_id);
+            scene.has_depth = frame.texture != 0;
             return frame;
           });
     };
@@ -523,7 +562,11 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
                                                        sink.State()->route.generation, sink.RequestedCamera());
           }
         }
-        accepted = submit_current(immediate, static_cast<ID3D11Texture2D*>(resource), candidate, source_depth_dx11);
+        auto* displayed = static_cast<ID3D11Texture2D*>(resource);
+        const auto* state = sink.State();
+        const auto fields = scene_interval.Take(displayed, window, state ? state->route.generation : 0,
+            sink.CurrentSequence(), sink.RequestedScene() && (sink.RequestedMotion() || !candidate));
+        accepted = submit_current(immediate, displayed, candidate, source_depth_dx11, fields ? &*fields : nullptr);
         break;
       }
       case api::device_api::d3d12: {
@@ -830,6 +873,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE host) 
       reshade::unregister_event<Event::destroy_command_queue>(bridge::official_dx11::Detach);
       depth_host = nullptr;
     }
+    if (scene11_installed.exchange(false)) bridge::scene11::Events(false);
     bridge::depth12::Shutdown();
     if (bridge::depth11::enabled) bridge::depth11::Events(false);
     if (bridge::depth10::enabled) bridge::depth10::Events(false);

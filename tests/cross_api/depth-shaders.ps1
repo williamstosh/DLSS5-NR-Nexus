@@ -3,7 +3,7 @@ function New-CrossApiDepthShaders {
     param(
         [string]$Output, [string]$HostSrc, [string]$ToolRoot, [string]$EmbedTool,
         [System.Collections.IDictionary]$Inputs,
-        [switch]$BuildMissingTool, [switch]$Sm3, [switch]$Sm4, [switch]$Sm5, [switch]$Vulkan
+        [switch]$BuildMissingTool, [switch]$Sm3, [switch]$Sm4, [switch]$Sm5, [switch]$Vulkan, [switch]$Scene
     )
     $fxc = (Resolve-Path -LiteralPath (Join-Path $ToolRoot 'fxc.exe')).Path
     if ($BuildMissingTool -and !(Test-Path -LiteralPath $EmbedTool -PathType Leaf)) {
@@ -26,6 +26,9 @@ function New-CrossApiDepthShaders {
     $targets = [ordered]@{}
     if ($Sm5) {
         foreach ($name in 'bridge_depth','bridge_sr_depth','bridge_sr_range') { $targets[$name] = 'cs_5_0' }
+    }
+    if ($Scene) {
+        foreach ($name in 'scene_audit_decode','scene_audit_luma','scene_audit_motion') { $targets[$name] = 'cs_5_0' }
     }
     if ($Sm3) {
         $targets.bridge_depth_sm3_ps = 'ps_3_0'

@@ -380,6 +380,8 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
   };
   ComPtr<ID3D12DebugCommandQueue> debug;
   gpu.queue.As(&debug);
+  ComPtr<ID3D12Resource> imported_depth;
+  bridge::DepthHistory imported_history;
   enum class Turn { DEPTH, DENSE, PRIME, EARLY, LATE };
   const auto check_depth = [&](DXGI_FORMAT format, auto value, uint8_t half_high, Turn turn) {
     const bool supplement = turn == Turn::DENSE;
@@ -437,6 +439,8 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
           "the Carrier depth image remains unchanged for its next owner");
 
     if (supplement) {
+      imported_depth = image;
+      imported_history = view.history;
       auto* normalized = delivered.guides.depth;
       frame.native_motion = motion;
       Check(send(inputs) && read && read.value > view.value && read.fence == returned
@@ -504,6 +508,89 @@ void CheckCarrierNormalization(d3d12_test::Gpu& gpu, const backend::CreateDx12& 
             && delivered.carrier_depth == bridge::DepthHistory{},
         "a subsequent game depth replaces the Carrier history");
   Wait(read);
+
+  // The active half contains unjittered UV displacement. Linear sampling
+  // at the rightmost output column must not bleed in the unused half.
+  auto imported = gpu.Texture(info.width, info.height, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_STATE_COPY_DEST);
+  auto upload = gpu.CreateTextureTransfer(imported.Get());
+  using Vector = std::array<uint16_t, 2>;
+  constexpr Vector UV{0x3000, 0xb400};  // 0.125, -0.25
+  std::vector<Vector> vectors(info.width * info.height, Vector{0x3800, 0x3800});
+  for (uint32_t y = 0; y < info.height; ++y) {
+    std::fill_n(vectors.begin() + y * info.width, info.width / 2, UV);
+  }
+  gpu.UploadTexture(imported.Get(), upload, reinterpret_cast<const uint8_t*>(vectors.data()),
+                    vectors.size() * sizeof(Vector), info.width * sizeof(Vector));
+  gpu.Transition(imported.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+  gpu.Submit();
+
+  enum class Mix { MOTION_ONLY, GAME_MOTION, GAME_DEPTH };
+  for (const auto mix : {Mix::MOTION_ONLY, Mix::GAME_MOTION, Mix::GAME_DEPTH}) {
+    const bool game_m = mix == Mix::GAME_MOTION;
+    const bool game_d = mix == Mix::GAME_DEPTH;
+    const bool pair = game_m || game_d;
+    const bridge::SourceIdentity source{.generation = frame.source_generation, .sequence = frame.source_sequence + 1,
+                                        .display_epoch = 3, .publisher_thread = GetCurrentThreadId()};
+    frame = {.color = color, .source_generation = source.generation, .source_sequence = source.sequence,
+             .native_motion = game_m ? motion : nullptr, .native_depth = game_d ? game_depth : nullptr,
+             .motion_to_uv_x = .5f, .native_depth_inverted = false, .motion_includes_jitter = true,
+             .native_jitter_known = true, .native_jitter_u = .25f};
+    bridge::SceneDelivery scene{};
+    auto& view = scene.depth;
+    view = {.key = {source.generation, source.sequence, source.display_epoch},
+            .application = gpu.allocator.Get(), .application_color = color, .queue = gpu.queue.Get(),
+            .device = gpu.device.Get(), .image = pair ? imported_depth.Get() : nullptr,
+            .history = pair ? imported_history : bridge::DepthHistory{}, .width = info.width, .height = info.height};
+    scene.motion = imported.Get();
+    scene.fields = {.reference = source.sequence - 1, .width = info.width / 2, .height = info.height, .jitter_u = .125f,
+                    .kind = pair ? bridge::MotionKind::DISCOVERED : bridge::MotionKind::RECONSTRUCTED,
+                    .jitter_known = 1, .has_depth = static_cast<uint8_t>(pair)};
+    scene.have_motion = true;
+    scene.have_depth = pair;
+    GuideSubmission::NativeStates inputs;
+    Check(view.Request(source, view.application, color, gpu.queue.Get(), gpu.device.Get(),
+                       info.width, info.height, renodx::utils::directx::SameNativeObject)
+              && inputs.BindCarrier(&view, frame, &scene) && !view.reading && !view.value
+              && frame.native_motion == (game_m ? motion : imported.Get())
+              && frame.native_depth == (game_d ? game_depth : view.image) && frame.motion_includes_jitter == game_m,
+          "bind only missing fields and keep the selected motion convention");
+    const auto before = delivered.value;
+    const bool submitted = send(inputs);
+    ComPtr<ID3D12Fence> returned;
+    returned.Attach(view.completion);
+    Check(submitted && read && !view.reading && producer.queue == gpu.queue && returned == read.fence
+              && returned == delivered.fence && view.value == read.value && delivered.value == read.value && read.value > before
+              && delivered.HasGuides(source.generation, source.sequence) && delivered.SuppliedMotion()
+              && delivered.context->native_only && !producer.scene_motion_context && !delivered.amd_analysis.width
+              && delivered.nvof.result == backend::Result::UNSUPPORTED,
+          "Carrier motion uses only the native recorder and releases on its actual queue completion");
+    Wait(read);
+    Check(delivered.HasGameMotion() == game_m && delivered.discovered_motion == game_d
+              && delivered.reconstructed_motion == !pair && delivered.discovered_depth == game_m
+              && delivered.carrier_depth == (game_m ? imported_history : bridge::DepthHistory{})
+              && delivered.SuppliedDepth() == pair && !delivered.HasNativePair(source.generation, source.sequence)
+              && delivered.raster_jitter_uv == std::array{game_m ? .25f : .125f, 0.f},
+          "mixed fields retain independent origins and the motion owner's raster phase");
+    Check(!debug || (debug->AssertResourceState(imported.Get(), 0, D3D12_RESOURCE_STATE_COMMON)
+                     && debug->AssertResourceState(imported_depth.Get(), 0, D3D12_RESOURCE_STATE_COMMON)),
+          "shared Carrier fields return to COMMON");
+    const auto m = read_field(delivered.guides.motion);
+    // Game X = 0.5 * 0.5 + (0.25 - 0.125). The imported field needs no second correction.
+    const Vector expected = game_m ? Vector{0x3600, 0xb800} : UV;
+    Check(m.size() == vectors.size() * sizeof(Vector) && !std::memcmp(m.data(), expected.data(), sizeof(Vector))
+              && !std::memcmp(m.data() + (info.width - 1) * sizeof(Vector), expected.data(), sizeof(Vector)),
+          "first and last motion columns use the active rectangle and exactly one phase correction");
+    if (pair) {
+      const auto d = read_field(delivered.guides.depth);
+      Check(d.size() == vectors.size() * 2 && d[0] == 0 && d[1] == (game_d ? 0x3a : 0x39),
+            "forward game depth becomes 0.75 while imported near-one depth remains 0.625");
+    } else {
+      Check(!delivered.guides.depth_ready && !delivered.guides.depth
+                && delivered.depth_binding == backend::client::DepthBindingDx12::UNAVAILABLE,
+            "motion alone never reports the previous depth or a fallback plane");
+    }
+  }
+  std::cout << "PASS WARP Carrier motion-only, mixed owners, jitter, active extent and read completion\n";
   std::cout << "PASS WARP Carrier early and late scene reprojection from a single depth read\n";
   std::cout << "PASS WARP Carrier R16/R32 near-one normalization, source release and same-frame motion supplement\n";
 }

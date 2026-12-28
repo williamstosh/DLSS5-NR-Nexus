@@ -2154,8 +2154,9 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
       auto* direct = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
       renodx::utils::directx::NativeFromReShadeProxy(&direct);
       auto* image = reinterpret_cast<ID3D12Resource*>(color.handle);
-      discover_depth12 = direct && !HasApplicationDepth12(stream, image, direct);
-      if (discover_depth12 && carrier_source) {
+      const bool missing_depth = direct && !HasApplicationDepth12(stream, image, direct);
+      discover_depth12 = missing_depth;
+      if (direct && carrier_source) {
         // The game DSV lives in the source process. Its depth travels with
         // this exact application color, including when no SR frontend exists.
         const auto source = bridge::ReadSourceIdentity();
@@ -2163,7 +2164,7 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
         const bool want_camera = discovery_enabled
             && (demand.WantsGameMotion() || (video_guides && !PreferEstimatedMotion()));
         if (source && stream.carrier_depth12.Request(*source, frontend, image, direct, device, width, height,
-                                                    want_camera ? &stream.temporal_source.pair : nullptr)) {
+                                                    want_camera ? &stream.temporal_source.pair : nullptr, missing_depth)) {
           set_source();
         }
         discover_depth12 = false;
@@ -3087,10 +3088,15 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
   const bool depth_supplied = frame.native_depth != nullptr;
   const bool need_depth = !depth_supplied && !have.depth && !game_guides && !bridged && (fg_guides || before_nr || video_guides);
   temporal_backend::client::GuideSubmission::NativeStates shader_read_states;
-  const bool carrier_depth = need_depth && shader_read_states.BindCarrier(stream.carrier_depth12.Current(), frame);
+  const bool need_motion = !have.motion && !frame.native_motion && !force_flow && !game_guides && !bridged
+      && (fg_guides || before_nr || video_guides);
+  bridge::SceneDelivery* carrier_scene = nullptr;
+  auto* carrier = need_depth || need_motion ? stream.carrier_depth12.Current(&carrier_scene) : nullptr;
+  const bool carrier_bound = shader_read_states.BindCarrier(carrier, frame, carrier_scene, need_motion, need_depth);
+  const bool carrier_depth = carrier_bound && frame.native_depth == carrier->image && frame.native_depth;
   if (native_only && !before_nr) {
     if ((!stream.temporal_fg_owner && !video_guides) || stream.temporal_media_source.associated) return;
-    if (!carrier_depth && !have.motion && !sl_tags && (!native_guides || !native_guides->dx12_full_sr_output)) return;
+    if (!carrier_bound && !have.motion && !sl_tags && (!native_guides || !native_guides->dx12_full_sr_output)) return;
   }
   if (need_depth && !carrier_depth && observed_depth) {
     frame.native_depth = ordinary_dlaa ? ResolveOrdinaryDepth12(stream, owner->second, native_queue, frame)
@@ -3395,7 +3401,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
         (xefg && !virtual_view && !stream.temporal_media_source.associated ? &kStandaloneCameraShader : nullptr),
         (before_nr ? &edit : nullptr), RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, &read_point,
         false, false, RequestedTemporalDepthPolicy(), snapshot_for_xefg, false, native_only || edited_scene || depth_only,
-        carrier_depth || raw_tags || ((native_only || edited_scene || depth_only) && guide_turn) ? &shader_read_states : nullptr,
+        carrier_bound || raw_tags || ((native_only || edited_scene || depth_only) && guide_turn) ? &shader_read_states : nullptr,
         nullptr, false, confirmed_scene_depth, video_nr,
         stream.carrier_depth12.Motion(carrier_depth && !have.motion && !force_flow));
     depth_turn.Release();
@@ -3664,6 +3670,7 @@ inline void BindStandaloneFgDepth(temporal_backend::client::Delivery& packet, co
   packet.UseDepthPhase();
   packet.discovered_depth = depth.discovered_depth;
   packet.carrier_depth = depth.carrier_depth;
+  if (!packet.carrier_projection) packet.carrier_projection = depth.carrier_projection;
   packet.depth_binding = depth.depth_binding;
   packet.depth_policy = depth.depth_policy;
   // Each producer marks the fields it can deliver. A reader's history
@@ -5082,6 +5089,8 @@ inline void ResolveStandaloneXeFGInputs(const temporal_backend::WindowFrameDx12*
         // The validated UE4 projection is already reverse-Z and unjittered.
         // Clip-to-previous is a reprojection, not a world-to-view matrix.
         std::ranges::copy(scene->view_to_clip, camera.projection);
+      } else if (delivery.carrier_projection) {
+        std::ranges::copy(*delivery.carrier_projection, camera.projection);
       } else {
         std::ranges::copy(standalone_xefg_camera::VirtualCamera::Projection(visible.width, visible.height),
                           camera.projection);

@@ -37,7 +37,7 @@ class DepthImportPlan {
     return a == b || (compare && compare(Inherited(a), Inherited(b)));
   }
 
-  bool Bind(Slot& slot, const DepthFrame& frame) noexcept {
+  bool Bind(Slot& slot, const auto& frame) noexcept {
     const bool half = frame.format == DXGI_FORMAT_R16_FLOAT;
     if (half && slot.full) return false;
     auto& handle = half ? slot.half : slot.full;
@@ -96,8 +96,14 @@ class DepthImportPlan {
     return preferred_;
   }
 
-  // Call only after ValidDepth, ownership claim and source GPU completion.
-  bool Offer(uint32_t index, const DepthFrame& frame, bool reading, uint64_t now,
+  // Motion uses a separate instance of this plan, with one fixed format.
+  // Each field backs off independently when the importer cannot open it.
+  bool MotionDemand(bool requested, uint64_t now, const auto& probe, const auto& report) noexcept {
+    return requested && now >= retry_at_ && Check(DXGI_FORMAT_R16G16_FLOAT, now, probe, report);
+  }
+
+  // Call after validating that plane, claiming the slot and waiting for the source GPU.
+  bool Offer(uint32_t index, const auto& frame, bool reading, uint64_t now,
              const auto& probe, const auto& open, const auto& report) noexcept {
     if (index >= SLOT_COUNT || reading || now < retry_at_
         || (preferred_ == DepthDemand::FLOAT32 && frame.format != DXGI_FORMAT_R32_FLOAT)) return false;

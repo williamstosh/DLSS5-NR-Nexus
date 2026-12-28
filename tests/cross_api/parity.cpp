@@ -350,6 +350,7 @@ void CheckRoute() {
     Check(!bridge::ValidRoute(invalid), reason);
   };
   refuse([](auto& r) { ++r.version; }, "wire version");
+  refuse([](auto& r) { r.version = 9; }, "previous wire has no decoded motion or active scene extent");
   refuse([](auto& r) { r.version = 8; }, "previous wire has no camera payload");
   refuse([](auto& r) { r.version = 7; }, "previous wire lacks source preferences and additional depth routes");
   refuse([](auto& r) { r.version = 6; }, "previous wire lacks DX10 depth negotiation");
@@ -370,7 +371,13 @@ void CheckRoute() {
   route.api = bridge::Api::D3D11;
   refuse([](auto& r) { r.depth_enabled = 2; }, "unknown depth capability");
   bridge::DepthFrame depth{.texture = 100, .resource_generation = 0x200000001, .format = DXGI_FORMAT_R16_FLOAT};
-  Check(!bridge::ValidDepth(route, depth), "no depth opt-in");
+  Check(!bridge::ValidDepth(route, depth), "no independent depth opt-in");
+  Check(bridge::ValidDepth(route, depth, true), "decoded DX11 depth without a second DSV observer");
+  bridge::SceneFrame scene{.motion = 101, .width = route.width / 2, .height = route.height / 2,
+                           .kind = bridge::MotionKind::RECONSTRUCTED};
+  Check(bridge::ValidMotion(route, scene), "active motion subregion without depth");
+  scene.motion = route.textures[0];
+  Check(!bridge::ValidMotion(route, scene) && bridge::ValidDepth(route, depth, true), "aliased motion retains depth");
   route.depth_enabled = 1;
   Check(bridge::ValidRoute(route) && bridge::ValidDepth(route, depth), "FP16 depth");
   for (const auto api : {bridge::Api::D3D9, bridge::Api::OPENGL, bridge::Api::D3D12, bridge::Api::VULKAN}) {
