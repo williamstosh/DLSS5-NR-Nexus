@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "../sr/policy.hpp"
+#include "../temporal_backend_api.hpp"
 
 namespace renodx::addons::dlss5::native_dlaa {
 enum class FrameJitterVk : uint8_t { UNAVAILABLE,
@@ -458,7 +459,9 @@ class PresentVk {
       }
     }
     if (slot == nullptr) {
-      if (slots_.size() == 3) return {.status = {.result = ResultVk::BUSY, .reason = "vulkan_dlaa_gpu_slots_busy"}};
+      // Allocate images lazily, up to the same number of concurrent guide
+      // leases as the estimator and command recorder.
+      if (slots_.size() == temporal_backend::RING_SIZE) return {.status = {.result = ResultVk::BUSY, .reason = "vulkan_dlaa_gpu_slots_busy"}};
       slot = std::make_shared<internal::PresentSlotVk>(runtime);
       const auto result = slot->Initialize({shape_.width, shape_.height}, shape_.prepare_color, shape_.expand_guides, pipeline_->descriptors);
       if (result != VK_SUCCESS) return {.status = {.native = result, .reason = "vulkan_dlaa_temporaries_failed"}};

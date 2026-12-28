@@ -41,7 +41,7 @@ static_assert(DlaaPrepareShader[0] == 0x07230203u && DlaaVertexShader[0] == 0x07
 
 struct DlaaWindowCommands {
   vulkan_backend::Device device;
-  static constexpr size_t SLOT_COUNT = 3;
+  static constexpr size_t SLOT_COUNT = temporal_backend::RING_SIZE;
   struct Slot {
     VkCommandBuffer list = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
