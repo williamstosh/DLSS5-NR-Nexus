@@ -751,7 +751,8 @@ struct Window {
   static constexpr uint32_t TARGETS = 1, VIEWPORT = 2, DEPTH_STATE = 4, ALL = TARGETS | VIEWPORT | DEPTH_STATE;
   std::atomic_bool watch_depth{false};
   std::atomic_uint64_t camera_device{0};
-  bool depth_requested = false;
+  bool depth_requested = false, delivered_depth = false;
+  std::atomic<ID3D11DeviceContext*> resume_depth{nullptr};
   std::mutex mutex;
   std::unique_ptr<Tracker> tracker;
   std::atomic<ID3D11DeviceContext*> active{nullptr};
@@ -794,6 +795,8 @@ struct Window {
     active.store(nullptr, std::memory_order_release);
     watch_depth.store(false, std::memory_order_relaxed);
     camera_device.store(0, std::memory_order_release);
+    resume_depth.store(nullptr, std::memory_order_release);
+    delivered_depth = false;
     tracker.reset();
     draws = misses = stable = 0;
     reader.reuse = false;
@@ -805,6 +808,26 @@ inline void Reset() noexcept {
   std::lock_guard lock(window.mutex);
   window.Stop();
   window.pause = 0;
+}
+
+// Caller holds window.mutex.
+inline bool Start(ID3D11DeviceContext* context, Frame next, bool* reuse, bool need_depth, uint64_t camera_device) noexcept {
+  window.resume_depth.store(nullptr, std::memory_order_release);
+  window.pause = 0;
+  if (!window.tracker) {
+    window.tracker.reset(new (std::nothrow) Tracker{});
+    if (!window.tracker) return false;
+  }
+  window.tracker->Begin(next, need_depth, camera_device != 0);
+  if (window.tracker->depth_source.vertex) window.camera_device.store(camera_device, std::memory_order_release);
+  window.watch_depth.store(need_depth, std::memory_order_relaxed);
+  ++window.windows;
+  // Continue tracing every displayed image, including the shader, binding
+  // identities and history. Periodically re-read even immutable descriptions.
+  *reuse = window.reader.reuse = window.stable % 64 != 0;
+  window.dirty.store(Window::ALL, std::memory_order_relaxed);
+  window.active.store(context, std::memory_order_release);
+  return true;
 }
 
 // Only the consumer knows whether the native route actually provided fields.
@@ -822,6 +845,10 @@ inline bool Advance(ID3D11DeviceContext* context, Frame next, ID3D11Texture2D* d
   // Count only completed intervals that actually had this reader.
   const bool start_depth = need_depth && !window.depth_requested;
   window.depth_requested = need_depth;
+  if (!need_depth) {
+    window.resume_depth.store(nullptr, std::memory_order_release);
+    window.delivered_depth = false;
+  }
   if (start_depth) window.pause = 0;
   if (window.pause) {
     --window.pause;
@@ -829,6 +856,7 @@ inline bool Advance(ID3D11DeviceContext* context, Frame next, ID3D11Texture2D* d
   }
   if (window.tracker) {
     if (!window.tracker->finished) window.Finish(displayed);
+    if (need_depth && window.tracker->proof.independent_depth) window.delivered_depth = true;
     if (start_depth) {
       window.misses = 0;
     } else if ((window.tracker->proof.confirmed && window.tracker->scene.Layout())
@@ -838,25 +866,18 @@ inline bool Advance(ID3D11DeviceContext* context, Frame next, ID3D11Texture2D* d
     } else {
       window.stable = 0;
       if (++window.misses >= 8) {
+        const bool resume = window.delivered_depth;
         window.Stop();
+        if (resume) {
+          window.delivered_depth = true;
+          window.resume_depth.store(context, std::memory_order_release);
+        }
         window.pause = 55;
         return false;
       }
     }
-  } else {
-    window.tracker.reset(new (std::nothrow) Tracker{});
-    if (!window.tracker) return false;
   }
-  window.tracker->Begin(next, need_depth, camera_device != 0);
-  if (window.tracker->depth_source.vertex) window.camera_device.store(camera_device, std::memory_order_release);
-  window.watch_depth.store(need_depth, std::memory_order_relaxed);
-  ++window.windows;
-  // Continue tracing every displayed image, including the shader, binding
-  // identities and history. Periodically re-read even immutable descriptions.
-  *reuse = window.reader.reuse = window.stable % 64 != 0;
-  window.dirty.store(Window::ALL, std::memory_order_relaxed);
-  window.active.store(context, std::memory_order_release);
-  return true;
+  return Start(context, next, reuse, need_depth, camera_device);
 }
 
 inline void Record(ID3D11DeviceContext* context, Pass* pass, const ViewReader& reader) noexcept {
@@ -951,9 +972,6 @@ inline void GeometryDraw(ID3D11DeviceContext* context, bool depth_only = false) 
 }
 
 namespace api = reshade::api;
-inline void OnTargets(api::command_list* list, uint32_t, const api::resource_view*, api::resource_view) noexcept {
-  if (Current(list)) window.dirty.fetch_or(Window::TARGETS, std::memory_order_relaxed);
-}
 inline void OnDepthState(api::command_list* list, api::pipeline_stage stages, api::pipeline) noexcept {
   if (stages == api::pipeline_stage::all && window.camera_device.load(std::memory_order_relaxed)) {
     std::lock_guard lock(window.mutex);

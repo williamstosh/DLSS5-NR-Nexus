@@ -34,7 +34,7 @@ struct ShaderFilter {
 
 struct Observation {
   Frame frame;
-  uint64_t scene_generation = 0;
+  uint64_t scene_generation = 0, camera_device = 0;
   PassObserver observer = nullptr;
   ShaderFilter filter;
   bool discover = false, tracing = false, reuse_views = false;
@@ -298,7 +298,7 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t wid
   internal::active_context.store(nullptr, std::memory_order_release);
   internal::Observation next{.frame = {.sequence = frame + 1, .epoch = epoch, .width = width, .height = height,
                                        .family = observe && discover ? family : MotionFamily::eNone},
-                             .scene_generation = generation,
+                             .scene_generation = generation, .camera_device = camera_device,
                              .observer = (observe ? state.observer : nullptr), .filter = state.filter};
   const auto& previous = state.current.frame;
   const bool continuous = state.current.scene_generation == generation && context == state.context && previous.epoch == epoch
@@ -308,7 +308,7 @@ inline void OnPresent(ID3D11DeviceContext* context, uint64_t frame, uint32_t wid
     // A verified pass can stop discovery and drop its family hint without changing the source or its constant ranges.
     const bool same_graph = continuous && previous.family == next.frame.family;
     next.tracing = discovery::Advance(context, next.frame, displayed, next.discover, same_graph, &next.reuse_views,
-                                        discover_depth, camera_device);
+                                      discover_depth, camera_device);
   }
   bool track_constants = next.observer != nullptr && next.filter.Restricted();
   bool keep_ranges = continuous && track_constants && state.current.observer == next.observer;
@@ -360,6 +360,28 @@ inline bool OnDispatch(reshade::api::command_list* list, uint32_t x, uint32_t y,
 }
 
 namespace discovery {
+
+// A known depth source can disappear for a cut. Keep the expensive reader
+// asleep, but let a new DSV binding reopen this frame before the first draw.
+inline void ResumeDepth(ID3D11DeviceContext* context) noexcept {
+  auto& state = internal::state;
+  std::unique_lock state_lock(state.mutex);
+  auto& current = state.current;
+  if (context != state.context || !current.discover || current.scene_generation != scene_feed::Generation()) return;
+  std::lock_guard graph_lock(window.mutex);
+  if (context != window.resume_depth.load(std::memory_order_acquire)) return;
+  window.delivered_depth = false;
+  current.tracing = Start(context, current.frame, &current.reuse_views, true, current.camera_device);
+  if (current.tracing) internal::active_draws.store(true, std::memory_order_release);
+}
+
+inline void OnTargets(api::command_list* list, uint32_t, const api::resource_view*, api::resource_view depth) noexcept {
+  if (depth.handle) {
+    auto* resume = window.resume_depth.load(std::memory_order_acquire);
+    if (resume && list && list->get_native() == reinterpret_cast<uintptr_t>(resume)) ResumeDepth(resume);
+  }
+  if (Current(list)) window.dirty.fetch_or(Window::TARGETS, std::memory_order_relaxed);
+}
 
 // Adapted from MFG Unlocker v1.8.2 live_d3d11.cpp, HookDraw*Indirect
 // and HookDispatchIndirect. Copyright (c) 2026 Michael Robles (MIT).

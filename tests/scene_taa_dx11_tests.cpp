@@ -386,6 +386,13 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   }
   upload();
   Check(!present(true, true), "a color-only interval has no previous depth");
+  for (int i = 1; i < 8; ++i) Check(!present(true, true), "no depth during camera cut");
+  Check(!graph::window.tracker && graph::window.resume_depth == context, "idle after losing displayed depth");
+  for (int i = 0; i < 64; ++i) Check(!present(true, true), "no depth across a full retry");
+  Check(!graph::window.tracker && graph::window.resume_depth == context, "remember the reader across periodic probes");
+  graph::ResumeDepth(context);
+  single(dsv.Get());
+  Check(present(true, true, 1, true).has_value(), "recover on the first returning DSV draw during cooldown");
   single(dsv.Get());
   const float clear_depth = 1.f;
   graph::Transfer(context, depth.Get(), nullptr, graph::graph::Kind::Clear, &clear_depth);
