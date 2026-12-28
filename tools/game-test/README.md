@@ -390,7 +390,7 @@ DEV `status.state.streamline` 仅报告当前独立 DXGI 输出的新鲜回执�
 
 [phase_capture.py](phase_capture.py) 供受保护的 CaptureScript 在独立画质时段调用。先按上文核实 DEV 候选、场景、前台窗口及设置，在封存目标前写入 `phase_capture.sha256`（该模块的 SHA-256）和 `phase_capture.steps`。每步指定唯一的 `name`、`phase_frames`（1–12 个源帧组），可同时指定 `phase_x`、`phase_y`，默认截取中心 192×96 区域。`continuous=true` 为连续慢转，省略或为 `false` 时急转。仅限《女鬼桥》DX11／DX12 和《迷失》已验证进档的 3840×2160 客户区。采集会转镜、增加 GPU 拷贝和管道传输，避开性能和延迟对比时段。
 
-在已有 `vfg_capture.trace` 范围内创建受管理的 `capture-review/`，每步由外层脚本设置并稳定后执行下列调用。`out` 为本次 runner 输出目录，`settings` 为需逐项匹配 DEV 当前值的非空设置字典。外层继续负责跟踪、采集完成回执、退出和恢复。
+在已有 `vfg_capture.trace` 中传入 `providers_text=scene_feed_performance.PROVIDERS`，同时采集 PCL 批次和显示标记。仅使用默认提供者时可以回读区域图像，但缺少逐组显示关联。创建受管理的 `capture-review/`，每步由外层脚本设置并稳定后执行下列调用。`out` 为本次 runner 输出目录，`settings` 为需逐项匹配 DEV 当前值的非空设置字典。外层继续负责跟踪、采集完成回执、退出和恢复。
 
 ```python
 periods.append(phase_capture.capture_phases(out, __file__, step, settings))
@@ -401,7 +401,16 @@ runner.dump(out / "periods.json", periods)
 
 保护恢复完成后、释放原图前调用 [phase_report.py](phase_report.py) 的 `analyze(out, events, timing, etl_sha256=..., periods_sha256=...)`。传入已核对无丢事件、同一 PID 和目标交换链的上文 `events`、不限制倍率的 `reflex_timing.analyze` 返回值，以及解码时记录的 ETL 和 `periods.json` 哈希。依赖 NumPy，可选 `preview(name, image)` 回调接收 Pillow 内存拼图。ETW 开始与停止可能超出采集时间。报告用 `excluded_events`、`excluded_groups` 记录时间窗外的同进程事件和不完整落在窗口内的显示组。按同代连续源序号比较前一基础帧、各插帧、当前基础帧。`repeats_previous` 和 `repeats_current` 列出区域 RGB 完全重复的时相，忽略 Alpha。静止区域本身可能相同。`exact_group` 核对唯一的源、Token、请求、记录掩码和实际送显张数，不能证明合成前 ROI 等于面板最终像素。
 
-原型已在《女鬼桥》DX12 的 DLSS-G、XeSS-FG、NVIDIA VFG 固定及动态倍率下完成慢转和急转实机采集。公共脚本已在同一 DX12 场景用双 Pass NVIDIA VFG 复核固定 3× 和动态 4×，其他入口仍待实机核对。运行 `python -B tools/game-test/test_phase_probe.py` 检查替身采集、异常退出和分组归约。
+按[读取器构建步骤](build-filtered-reader.ps1)生成过滤读取器，用同一份 ETL、目标 PID 和新 XML 路径调用。核对原件哈希和单交换链后，可在分相报告附上实际资源记录。
+
+~~~python
+trace = fg_timing.read_vfg_trace(xml_path, receipt["pid"], include_scene=True)
+phase_report.attach_guides(report, trace, receipt)
+~~~
+
+其中 receipt 是完成保护恢复的 vfg-capture-receipt.json。每组 guide_events 保留各 Pass 的模型求值、拷贝和 XeSS-FG 输入，可比对绑定、Fence、颜色和完成状态。DX11 NR 事件包含物理输出与源帧身份，能将相应 SceneConsumer 记录放入 scene_consumers。其他路径可直接读取 trace["scene_events"]。相同帧的多次读取消费记录各自保留。缺少关联时列表为空，不改变送显和区域比较结果。旧版本记录里的 NativeMotion 为假也可能表示使用了重建运动。
+
+原型已在《女鬼桥》DX12 的 DLSS-G、XeSS-FG、NVIDIA VFG 固定及动态倍率下完成慢转和急转实机采集。公共脚本已在同一 DX12 场景用双 Pass NVIDIA VFG 复核固定 3× 和动态 4×。另在《迷失》DX11 的 4K 场景复核 XeSS-FG 经 Streamline 固定 2×，慢转和急转各 5 组有对应的送显记录。运行 `python -B tools/game-test/test_phase_probe.py` 检查替身采集、异常退出和分组归约。
 
 ## 通用大转镜采集
 

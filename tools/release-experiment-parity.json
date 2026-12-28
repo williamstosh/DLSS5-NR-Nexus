@@ -137,8 +137,8 @@
       "intent": ["NRSceneFeed", "NRMotionEstimator"],
       "commands": [],
       "producer": "The application frame identifies the output, generation and sequence. DX11 also recognizes matching UE4 dispatches. DX12 can take a private snapshot of a depth target associated with the displayed frame directly or through one validated full color copy. Vulkan can capture the selected stored depth attachment at the end of a classic render pass. Native and reconstructed motion carry distinct provenance.",
-      "consumer": "NR, SR and guide-dependent FG select fields per consumer on DXGI and Vulkan. The detailed monitor reads their receipts.",
-      "success": "A current native pair can avoid estimation. Disabling discovery preserves SDK inputs and fallback estimation. SR can request an independent flow field while NR uses game motion. Verified game motion and depth affect the input notice independently of the FG algorithm and output route.",
+      "consumer": "NR, SR and guide-dependent FG select fields independently on DXGI and Vulkan. The monitor reads consumer receipts. An optional DEV SceneConsumer event records the same fields for offline review.",
+      "success": "A current native pair can avoid estimation. Disabling discovery preserves SDK inputs and fallback estimation. Present SR can share game motion. A consumer that requires a distinct motion field can request one independently. Verified game motion and depth affect the input notice independently of the FG algorithm and output route.",
       "refusal": "Stale, repeated, generated and unrelated media inputs cannot prove a current native pair. Legacy NR fields have no effect on selection or submission.",
       "fallback": "Estimate missing motion only for a consumer that needs it. NR can substitute zero motion or a depth plane as needed. Other consumers still validate their own requirements.",
       "sources": [

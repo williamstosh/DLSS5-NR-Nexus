@@ -361,12 +361,17 @@ def etw_int(value):
     return None
 
 
-def read_vfg_trace(path, pid):
+SCENE_TASKS = frozenset(("SceneConsumer", "AmdFlowDx11NrUse", "StandaloneXeFGNrEvaluate",
+                         "StandaloneXeFGNrCopy11", "StandaloneXeFGGuideSource"))
+
+
+def read_vfg_trace(path, pid, *, include_scene=False):
     """Read the VFG and canonical DXGI analytic events from tracerpt -rts XML."""
     events = ET.iterparse(path, events=("start", "end"))
     _, root = next(events)
     tag = "{http://schemas.microsoft.com/win/2004/08/events/event}"
     headers, attempts, work, pacing, application, intake, dxgi = [], [], [], [], [], [], []
+    scene_events = []
     sdk_runs = []
     for action, element in events:
         if action != "end" or element.tag != tag + "Event":
@@ -385,7 +390,8 @@ def read_vfg_trace(path, pid):
         application_present = provider == VFG_PROVIDER and task in ("Dx11ApplicationPresent", "Dx12ApplicationPresent")
         intake_event = provider == VFG_PROVIDER and task == "StandaloneVfgIntake"
         native = provider == DXGI_PROVIDER and (event_id in DXGI_START or event_id in DXGI_STOP)
-        if header or event_pid == pid and (vfg or worker or sdk_run or release or application_present or intake_event or native):
+        scene = include_scene and provider == VFG_PROVIDER and task in SCENE_TASKS
+        if header or event_pid == pid and (vfg or worker or sdk_run or release or application_present or intake_event or native or scene):
             fields = {item.get("Name"): item.text for item in element.findall(f"{tag}EventData/{tag}Data")}
             qpc = etw_int(system.find(tag + "TimeCreated").get("RawTime"))
             if qpc is None:
@@ -405,6 +411,8 @@ def read_vfg_trace(path, pid):
                 application.append(dict(row, task=task, fields=fields))
             elif intake_event:
                 intake.append(dict(row, fields=fields))
+            elif scene:
+                scene_events.append(dict(row, task=task, fields=fields))
             else:
                 dxgi.append(dict(row, swapchain=etw_int(fields.get("pIDXGISwapChain")),
                                  flags=etw_int(fields.get("Flags")), sync_interval=etw_int(fields.get("SyncInterval")),
@@ -422,7 +430,7 @@ def read_vfg_trace(path, pid):
     return dict(pid=pid, qpc_frequency=frequency, losses=losses, valid=valid,
                 session=header.get("SessionNameString"), start_filetime=start_time,
                 end_filetime=end_time, attempts=attempts, work=work, pacing=pacing,
-                 application=application, intake=intake, dxgi=dxgi, sdk_runs=sdk_runs)
+                application=application, intake=intake, dxgi=dxgi, sdk_runs=sdk_runs, scene_events=scene_events)
 
 
 def index_dxgi_presents(rows):

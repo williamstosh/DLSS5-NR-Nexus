@@ -13,6 +13,7 @@
 #include <shared_mutex>
 
 #include "scene_availability.hpp"
+#include "temporal/dev_xefg_stage_timing.hpp"
 #include "temporal_backend_api.hpp"
 #include "temporal_guides.hpp"
 
@@ -38,6 +39,7 @@ inline void SetEnabled(bool value) noexcept {
 
 enum class Source : uint8_t { NONE, GAME, DISCOVERED, RECONSTRUCTED, AMD, NVOF, PLANE, NEUTRAL };
 enum class Consumer : uint8_t { NR, SR, FG, GUIDES, GAME_TAA };
+inline constexpr std::array CONSUMER_NAMES{"nr", "sr", "fg", "guides", "game_taa"};
 
 constexpr const char* Name(Source source) {
   switch (source) {
@@ -351,7 +353,7 @@ inline void Refine(const OutputIdentity& output, uint64_t epoch, uint64_t sequen
 inline void Record(const OutputIdentity& output, uint64_t epoch, uint64_t sequence,
                    Consumer consumer, Source motion, Source depth, SrSize size = {}) {
   if (!output || !sequence || !epoch) return;
-  const std::unique_lock lock(diagnostics.mutex);
+  std::unique_lock lock(diagnostics.mutex);
   for (auto& slot : diagnostics.outputs) {
     if (slot.frame.output != output || slot.epoch != epoch
         || slot.bases[sequence % slot.bases.size()].sequence != sequence) continue;
@@ -370,6 +372,22 @@ inline void Record(const OutputIdentity& output, uint64_t epoch, uint64_t sequen
     }
     receipt = {.sequence = sequence, .count = receipt.count + (receipt.sequence != sequence),
                .motion = motion, .depth = depth};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    // Trace the committed consumer fields, including repeated reads of one
+    // base frame. The snapshot counter still counts distinct frames.
+    lock.unlock();
+    namespace trace = temporal_backend::xefg_stage_timing;
+    if (trace::Enabled()) {
+      TraceLoggingWrite(trace::Provider(), "SceneConsumer", TraceLoggingLevel(5),
+          TraceLoggingUInt64(output.swapchain, "Output"), TraceLoggingUInt64(output.device, "OutputDevice"),
+          TraceLoggingUInt64(output.view, "OutputView"), TraceLoggingUInt64(output.generation, "OutputGeneration"),
+          TraceLoggingUInt64(epoch, "Epoch"), TraceLoggingUInt64(sequence, "Sequence"),
+          TraceLoggingString(CONSUMER_NAMES[static_cast<size_t>(consumer)], "Consumer"),
+          TraceLoggingString(Name(motion), "Motion"), TraceLoggingString(Name(depth), "Depth"),
+          TraceLoggingUInt32(size.render_width, "RenderWidth"), TraceLoggingUInt32(size.render_height, "RenderHeight"),
+          TraceLoggingUInt32(size.output_width, "OutputWidth"), TraceLoggingUInt32(size.output_height, "OutputHeight"));
+    }
+#endif
     return;
   }
 }

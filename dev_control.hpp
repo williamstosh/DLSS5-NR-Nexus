@@ -1290,7 +1290,7 @@ inline Json SceneCapture(const Json& request) {
       if (!slot.frame.output) continue;
       const auto& plan = slot.plan;
       Json consumers = Json::object();
-      constexpr std::array names{"nr", "sr", "fg", "guides", "game_taa"};
+      constexpr auto& names = scene_feed::CONSUMER_NAMES;
       for (size_t i = 0; i < names.size(); ++i) {
         const auto& receipt = slot.consumers[i];
         consumers[names[i]] = {{"sequence", receipt.sequence}, {"count", receipt.count},
