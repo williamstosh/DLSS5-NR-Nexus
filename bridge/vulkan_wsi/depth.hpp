@@ -75,6 +75,7 @@ class DepthSource {
     uint32_t pitch = 0, draws = 0;
     bool reversed = false, motion = false;
     VkImage camera_depth{};
+    VkOffset2D camera_origin{};
     uint64_t camera_call = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
     uint32_t source_samples = 0;
@@ -582,7 +583,7 @@ class DepthSource {
 #endif
       vk_camera::Frame answer{};
       if (vk_camera::Of(best->camera_call, answer) && answer.placed)
-        std::ranges::copy(answer.viewProjection, projection->world_to_clip.begin());
+        *projection = DepthProjection(answer, best->camera_origin, best->use.extent);
     }
     camera.Finish(extent_, best ? best->camera_depth : VK_NULL_HANDLE);
     census_.Advance(extent_, false, uses);
@@ -1164,12 +1165,13 @@ class DepthSource {
     }
     if (watching && (observed.plane || observed.scratch)) {
       observed.camera_depth = pass.image;
+      observed.camera_origin = pass.origin;
       observed.camera_call = ++serial_;
 #if defined(NR_NEXUS_DEV_CONTROL)
       ++stats_.camera_calls;
 #endif
-      vk_camera::Called(command, observed.camera_call, {.depth = pass.image, .width = pass.use.extent.width,
-          .height = pass.use.extent.height, .exact_depth = true});
+      // ReadView uses the selected sample's viewport or the pass extent when no viewport was observed.
+      vk_camera::Called(command, observed.camera_call, {.depth = pass.image, .exact_depth = true});
     }
   }
 

@@ -3,13 +3,41 @@
 
 #include "../../third_party/mfg-unlocker/source/native/scene_feed/vulkan_camera.h"
 
+#include "../scene_camera.hpp"
+
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <span>
 
 namespace renodx::addons::dlss5::bridge::vulkan_wsi {
 
 namespace vk_camera = ::scene_feed::vulkan_camera;
+
+inline SceneProjection DepthProjection(const vk_camera::Frame& frame, VkOffset2D origin, VkExtent2D size) noexcept {
+  SceneProjection result;
+  auto& rows = result.world_to_clip;
+  std::ranges::copy(frame.viewProjection, rows.begin());
+  const auto& viewport = frame.viewport;
+  if (viewport.width == 0.f) return result;
+
+  // ReadView already made clip Y point up. The copied depth starts at
+  // renderArea.offset, so only its center uses the signed viewport height.
+  const double sx = static_cast<double>(viewport.width) / size.width;
+  const double sy = std::abs(static_cast<double>(viewport.height)) / size.height;
+  const double tx = (2. * (static_cast<double>(viewport.x) - origin.x) + viewport.width) / size.width - 1.;
+  const double ty = 1. - (2. * (static_cast<double>(viewport.y) - origin.y) + viewport.height) / size.height;
+  // Keep the original DSV range. CameraHistory accounts for the shared plane's near-one convention.
+  const double sz = static_cast<double>(viewport.maxDepth) - viewport.minDepth;
+  for (size_t i = 0; i < 4; ++i) {
+    const double w = rows[12 + i];
+    rows[i] = sx * rows[i] + tx * w;
+    rows[4 + i] = sy * rows[4 + i] + ty * w;
+    rows[8 + i] = sz * rows[8 + i] + viewport.minDepth * w;
+  }
+  return result;
+}
 
 // The upstream reader owns one device. Keep its buffer and descriptor
 // registrations across demand changes, since maps can outlive a swapchain.

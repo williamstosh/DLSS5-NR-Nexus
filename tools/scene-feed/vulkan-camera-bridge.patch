@@ -4,25 +4,38 @@ diff --git a/source/native/scene_feed/vulkan_camera.cpp b/source/native/scene_fe
 @@ -188,0 +189,2 @@
 +std::atomic<uint64_t> gObservationEpoch{1}, gPassSequence{1};
 +std::atomic<bool> gExactDepth{false};
-@@ -216,0 +219 @@
+@@ -203,0 +206,5 @@
++bool SameViewport(const VkViewport& a, const VkViewport& b) noexcept
++{
++    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
++        && a.minDepth == b.minDepth && a.maxDepth == b.maxDepth;
++}
+@@ -211,0 +219 @@
++    VkViewport viewport{};
+@@ -216,0 +225 @@
 +    uint64_t depth_pass = 0;
-@@ -235,0 +239 @@
+@@ -235,0 +245 @@
 +    uint64_t epoch = gObservationEpoch.load(std::memory_order_acquire), depth_pass = 0;
-@@ -253,0 +258,2 @@
+@@ -239 +249 @@
+-    float viewportWidth = 0.0f, viewportHeight = 0.0f;
++    VkViewport viewport{};
+@@ -253,0 +264,2 @@
 +        epoch = gObservationEpoch.load(std::memory_order_acquire);
 +        depth_pass = 0;
-@@ -311 +317,2 @@
+@@ -311 +323,2 @@
 -    if (recording && recording->over) recording->Reset();
 +    if (!recording || recording->epoch != gObservationEpoch.load(std::memory_order_acquire)) return nullptr;
 +    if (recording->over) recording->Reset();
-@@ -509 +516 @@
+@@ -509 +522,2 @@
 -    uint64_t hash = 0, serial = 0;
 +    uint64_t hash = 0, serial = 0, depth_pass = 0;
-@@ -690 +697,2 @@
++    VkViewport viewport{};
+@@ -690 +704,3 @@
 -        if (own.depth == event.depth && own.buffer == ref.buffer && own.offset == ref.offset && own.hash == ref.hash)
 +        if (own.depth == event.depth && own.depth_pass == event.depth_pass
++            && (!event.depth_pass || SameViewport(own.viewport, event.viewport))
 +            && own.buffer == ref.buffer && own.offset == ref.offset && own.hash == ref.hash)
-@@ -695 +703,10 @@
+@@ -695 +711,10 @@
 -    if (samples.size() >= kSamples) return nullptr;
 +    auto replace = samples.end();
 +    if (samples.size() >= kSamples)
@@ -34,15 +47,16 @@ diff --git a/source/native/scene_feed/vulkan_camera.cpp b/source/native/scene_fe
 +            [&](const Sample& sample) { return sample.depth_pass != event.depth_pass; });
 +        if (replace == samples.end()) return nullptr;
 +    }
-@@ -698,0 +716 @@
+@@ -698,0 +724,2 @@
 +    sample.depth_pass = event.depth_pass;
-@@ -701,0 +720,5 @@
++    sample.viewport = event.viewport;
+@@ -701,0 +729,5 @@
 +    if (replace != samples.end())
 +    {
 +        *replace = std::move(sample);
 +        return &*replace;
 +    }
-@@ -741,3 +764,5 @@
+@@ -741,3 +773,5 @@
 -const Sample* MostDrawn(const std::vector<Sample>& samples, VkImage depth) noexcept
 -{
 -    bool named = false;
@@ -51,21 +65,23 @@ diff --git a/source/native/scene_feed/vulkan_camera.cpp b/source/native/scene_fe
 +{
 +    if (exact_depth && !depth) return nullptr;
 +    bool named = exact_depth;
-@@ -747 +772,2 @@
+@@ -747 +781,2 @@
 -        if ((!named || sample.depth == depth) && (!best || sample.draws >= best->draws)) best = &sample;
 +        if ((!named || sample.depth == depth) && (!depth_pass || sample.depth_pass == depth_pass)
 +            && (!best || sample.draws >= best->draws)) best = &sample;
-@@ -815 +841 @@
+@@ -815 +850 @@
 -    bool named = false;
 +    bool named = call.exact_depth;
-@@ -938,3 +964,3 @@
+@@ -938,3 +973,3 @@
 -View ViewOf(const Contender& contender, const Call& call) noexcept
 -{
 -    const Sample* const sample = MostDrawn(contender.samples, call.depth);
-+View ViewOf(const Contender& contender, const Call& call, uint64_t depth_pass = 0) noexcept
++View ViewOf(const Contender& contender, const Call& call, uint64_t depth_pass = 0, VkViewport* viewport = nullptr) noexcept
 +{
 +    const Sample* const sample = MostDrawn(contender.samples, call.depth, call.exact_depth, depth_pass);
-@@ -948,4 +974,4 @@
+@@ -941,0 +977 @@
++    if (viewport) *viewport = sample->viewport;
+@@ -948,4 +984,4 @@
 -bool Mixed(const Contender& contender, const Call& call) noexcept
 -{
 -    const Sample* const best = MostDrawn(contender.samples, call.depth);
@@ -74,36 +90,39 @@ diff --git a/source/native/scene_feed/vulkan_camera.cpp b/source/native/scene_fe
 +{
 +    const Sample* const best = MostDrawn(contender.samples, call.depth, call.exact_depth, depth_pass);
 +    if (!best || !view.found) return false;
-@@ -954 +980,2 @@
+@@ -954 +990,2 @@
 -        if (&sample == best || sample.depth != best->depth || sample.draws * 4 < best->draws) continue;
 +        if (&sample == best || sample.depth != best->depth || (depth_pass && sample.depth_pass != depth_pass)
 +            || sample.draws * 4 < best->draws) continue;
-@@ -958 +985 @@
+@@ -958 +995 @@
 -        if (!other.found || !live_policy::SameSceneCamera(contender.view.world, other.world)) return true;
 +        if (!other.found || !live_policy::SameSceneCamera(view.world, other.world)) return true;
-@@ -1006 +1033 @@
+@@ -1006 +1043 @@
 -    const Sample* const sample = MostDrawn(own.samples, call.depth);
 +    const Sample* const sample = MostDrawn(own.samples, call.depth, call.exact_depth);
-@@ -1058 +1085 @@
+@@ -1058 +1095 @@
 -            const bool mixed = Mixed(contender, call);
 +            const bool mixed = Mixed(contender, call, contender.view);
-@@ -1076 +1103 @@
+@@ -1076 +1113 @@
 -            if (own.view.found)
 +            if (own.view.found && (!call.exact_depth || (!own.view.world.turnOnly && !Mixed(own, call, own.view))))
-@@ -1137,3 +1164,7 @@
+@@ -1137,3 +1174,10 @@
 -        if (gUnfed < kUnfed || !gChosen) return;
 -        const View view = ViewOf(gContenders[0], event.call);
 -        if (view.found) Store(event.serial, Answer(view, false));
 +        if (!gChosen || (!event.call.exact_depth && gUnfed < kUnfed)) return;
 +        const auto& own = gContenders[0];
-+        const View view = ViewOf(own, event.call, event.depth_pass);
++        VkViewport viewport{};
++        const View view = ViewOf(own, event.call, event.depth_pass, &viewport);
 +        if (!view.found) return;
 +        if (event.call.exact_depth
 +            && (!event.depth_pass || view.world.turnOnly || Mixed(own, event.call, view, event.depth_pass))) return;
-+        Store(event.serial, Answer(view, event.call.exact_depth && event.call.reset));
-@@ -1151,0 +1183 @@
++        Frame answer = Answer(view, event.call.exact_depth && event.call.reset);
++        if (event.call.exact_depth) answer.viewport = viewport;
++        Store(event.serial, answer);
+@@ -1151,0 +1196 @@
 +    if (recording.epoch != gObservationEpoch.load(std::memory_order_acquire)) return;
-@@ -1174,0 +1207,24 @@
+@@ -1174,0 +1220,24 @@
 +bool Owns(VkDevice device) noexcept { return device && Follows() && gDevice.load(std::memory_order_acquire) == device; }
 +void ResetObservation() noexcept
 +{
@@ -128,22 +147,42 @@ diff --git a/source/native/scene_feed/vulkan_camera.cpp b/source/native/scene_fe
 +        gVersion.fetch_add(1, std::memory_order_acq_rel);
 +    } catch (...) {}
 +}
-@@ -1221,0 +1278 @@
+@@ -1221,0 +1291 @@
 +    gExactDepth.store(false, std::memory_order_release);
-@@ -1529,0 +1587,2 @@
+@@ -1519 +1589,2 @@
+-    if (!recording->viewportKnown || recording->viewportWidth != viewport.width || recording->viewportHeight != viewport.height) recording->changed = true;
++    if (!recording->viewportKnown || recording->viewport.width != viewport.width || recording->viewport.height != viewport.height
++        || (gExactDepth.load(std::memory_order_relaxed) && !SameViewport(recording->viewport, viewport))) recording->changed = true;
+@@ -1521,2 +1592 @@
+-    recording->viewportWidth = viewport.width;
+-    recording->viewportHeight = viewport.height;
++    recording->viewport = viewport;
+@@ -1529,0 +1600,2 @@
 +    recording->depth_pass = gExactDepth.load(std::memory_order_relaxed)
 +        ? gPassSequence.fetch_add(1, std::memory_order_relaxed) : 0;
-@@ -1562,0 +1622 @@
+@@ -1562,0 +1635,2 @@
 +        event.depth_pass = recording->depth_pass;
-@@ -1659,0 +1720 @@
++        if (recording->viewportKnown && event.depth_pass) event.viewport = recording->viewport;
+@@ -1564,3 +1638,3 @@
+-        event.down = !recording->viewportKnown || recording->viewportHeight > 0.0f;
+-        event.width = recording->viewportKnown ? uint32_t(std::max(recording->viewportWidth, 0.0f)) : recording->depthWidth;
+-        event.height = recording->viewportKnown ? uint32_t(std::fabs(recording->viewportHeight)) : recording->depthHeight;
++        event.down = !recording->viewportKnown || recording->viewport.height > 0.0f;
++        event.width = recording->viewportKnown ? uint32_t(std::max(recording->viewport.width, 0.0f)) : recording->depthWidth;
++        event.height = recording->viewportKnown ? uint32_t(std::fabs(recording->viewport.height)) : recording->depthHeight;
+@@ -1575 +1649,2 @@
+-            bool same = before.refs == event.refs && before.width == event.width && before.height == event.height && before.down == event.down;
++            bool same = before.refs == event.refs && before.width == event.width && before.height == event.height && before.down == event.down
++                && (!event.depth_pass || SameViewport(before.viewport, event.viewport));
+@@ -1659,0 +1735 @@
 +                    event.depth_pass = recording->depth_pass;
-@@ -1679,0 +1741,5 @@
+@@ -1679,0 +1756,5 @@
 +        if (call.exact_depth)
 +        {
 +            if (!call.depth || recording->inside || recording->depth != call.depth || !recording->depth_pass) return;
 +            event.depth_pass = recording->depth_pass;
 +        }
-@@ -1720,0 +1787,35 @@
+@@ -1720,0 +1802,35 @@
 +void PresentObserved(uint32_t width, uint32_t height, VkImage depth) noexcept
 +{
 +    if (!Follows()) return;
@@ -193,3 +232,5 @@ diff --git a/source/native/scene_feed/vulkan_camera.h b/source/native/scene_feed
 +// Close a camera observation for the identified depth snapshot. With no
 +// selected depth only configure the extent and discard this frame's samples.
 +void PresentObserved(uint32_t width, uint32_t height, VkImage depth) noexcept;
+@@ -110,0 +119 @@
++    VkViewport viewport{};             // exact depth: the chosen draws' dynamic viewport, zero width if unknown

@@ -116,6 +116,7 @@ struct Frame
     bool placed = false;                // the matrix says where the eye is, and not only how it turned
     double viewProjection[16]{};
     bool proven = false;                // by the upscaler's jitter
+    VkViewport viewport{};             // exact depth: the chosen draws' dynamic viewport, zero width if unknown
 };
 // The camera of the frame whose inputs were copied as `serial`.
 bool Of(uint64_t serial, Frame& out) noexcept;

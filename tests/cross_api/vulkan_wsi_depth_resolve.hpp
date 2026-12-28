@@ -8,6 +8,7 @@ std::vector<VkImage> msaa_images;
 std::vector<ResolveView> msaa_views;
 std::vector<VkRenderPass> msaa_passes;
 std::vector<ResolveFramebuffer> msaa_framebuffers;
+constexpr VkExtent3D msaa_extent{2048, 1152, 1};
 VkImage msaa_source{}, resolving{}, resolved{};
 uint32_t resolves = 0, msaa_copies = 0, resolve_images = 0, resolve_framebuffers = 0;
 bool fail_resolve = false, source_released = false;
@@ -63,7 +64,7 @@ void VKAPI_CALL DestroyImageView(VkDevice, VkImageView view, const VkAllocationC
 
 void VKAPI_CALL GetImageMemoryRequirements(VkDevice, VkImage image, VkMemoryRequirements* requirements) {
   valid &= std::ranges::find(msaa_images, image) != msaa_images.end();
-  *requirements = {.size = 1920 * 1080 * 4, .alignment = 4, .memoryTypeBits = 1};
+  *requirements = {.size = msaa_extent.width * msaa_extent.height * 4, .alignment = 4, .memoryTypeBits = 1};
 }
 
 VkResult VKAPI_CALL BindImageMemory(VkDevice, VkImage image, VkDeviceMemory memory, VkDeviceSize offset) {

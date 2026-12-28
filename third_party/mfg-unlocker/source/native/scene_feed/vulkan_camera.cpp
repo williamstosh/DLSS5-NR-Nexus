@@ -203,6 +203,11 @@ bool SameBlock(const Ref& a, const Ref& b) noexcept
 {
     return a.wanted == b.wanted && a.buffer == b.buffer && a.offset == b.offset && a.hash == b.hash;
 }
+bool SameViewport(const VkViewport& a, const VkViewport& b) noexcept
+{
+    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
+        && a.minDepth == b.minDepth && a.maxDepth == b.maxDepth;
+}
 enum class Kind : uint8_t { eDraw, eMotion, eCall, eCopy };
 struct Event
 {
@@ -211,6 +216,7 @@ struct Event
     // eDraw
     VkImage depth = VK_NULL_HANDLE;
     uint32_t width = 0, height = 0;     // the viewport's
+    VkViewport viewport{};
     bool down = true, inherits = false;
     uint32_t draws = 0;
     uint32_t firstRef = 0, refs = 0;    // eMotion too
@@ -240,7 +246,7 @@ struct Recording                        // one command buffer's, touched by the 
     VkImage depth = VK_NULL_HANDLE;
     uint32_t depthWidth = 0, depthHeight = 0;
     bool viewportKnown = false;
-    float viewportWidth = 0.0f, viewportHeight = 0.0f;
+    VkViewport viewport{};
     std::array<BoundSet, kSets> sets;
     std::array<uint8_t, kPushBytes> push{};
     uint32_t pushSize = 0;
@@ -514,6 +520,7 @@ struct Sample                           // a block the frame's scene was drawn w
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceSize offset = 0;
     uint64_t hash = 0, serial = 0, depth_pass = 0;
+    VkViewport viewport{};
     VkImage depth = VK_NULL_HANDLE;
     uint32_t width = 0, height = 0;
     bool down = true;
@@ -695,6 +702,7 @@ Sample* SampleOf(std::vector<Sample>& samples, const Event& event, const Ref& re
 {
     for (Sample& own : samples)
         if (own.depth == event.depth && own.depth_pass == event.depth_pass
+            && (!event.depth_pass || SameViewport(own.viewport, event.viewport))
             && own.buffer == ref.buffer && own.offset == ref.offset && own.hash == ref.hash)
         {
             if (!own.serial) return &own;
@@ -714,6 +722,7 @@ Sample* SampleOf(std::vector<Sample>& samples, const Event& event, const Ref& re
     if (!Read(ref, recording, sample, kept)) return nullptr;
     sample.depth = event.depth;
     sample.depth_pass = event.depth_pass;
+    sample.viewport = event.viewport;
     sample.width = event.width;
     sample.height = event.height;
     sample.down = event.down;
@@ -961,10 +970,11 @@ void Choose(const Call& call)
     StartSearch();
 }
 
-View ViewOf(const Contender& contender, const Call& call, uint64_t depth_pass = 0) noexcept
+View ViewOf(const Contender& contender, const Call& call, uint64_t depth_pass = 0, VkViewport* viewport = nullptr) noexcept
 {
     const Sample* const sample = MostDrawn(contender.samples, call.depth, call.exact_depth, depth_pass);
     if (!sample) return View{};
+    if (viewport) *viewport = sample->viewport;
     uint32_t width = 0, height = 0;
     Size(call, *sample, width, height);
     return ReadView(sample->values.data(), uint32_t(sample->values.size()), contender.first, contender.place, width, height, sample->down);
@@ -1163,11 +1173,14 @@ void CallSubmitted(const Event& event)
         // The observer's copy of the depth: the frame goes on, and ends at the present.
         if (!gChosen || (!event.call.exact_depth && gUnfed < kUnfed)) return;
         const auto& own = gContenders[0];
-        const View view = ViewOf(own, event.call, event.depth_pass);
+        VkViewport viewport{};
+        const View view = ViewOf(own, event.call, event.depth_pass, &viewport);
         if (!view.found) return;
         if (event.call.exact_depth
             && (!event.depth_pass || view.world.turnOnly || Mixed(own, event.call, view, event.depth_pass))) return;
-        Store(event.serial, Answer(view, event.call.exact_depth && event.call.reset));
+        Frame answer = Answer(view, event.call.exact_depth && event.call.reset);
+        if (event.call.exact_depth) answer.viewport = viewport;
+        Store(event.serial, answer);
         return;
     }
     // A portrait or another small view beside the scene.
@@ -1573,10 +1586,10 @@ void ViewportSet(VkCommandBuffer command, const VkViewport& viewport) noexcept
 {
     Recording* const recording = NotedIn(command);
     if (!recording) return;
-    if (!recording->viewportKnown || recording->viewportWidth != viewport.width || recording->viewportHeight != viewport.height) recording->changed = true;
+    if (!recording->viewportKnown || recording->viewport.width != viewport.width || recording->viewport.height != viewport.height
+        || (gExactDepth.load(std::memory_order_relaxed) && !SameViewport(recording->viewport, viewport))) recording->changed = true;
     recording->viewportKnown = true;
-    recording->viewportWidth = viewport.width;
-    recording->viewportHeight = viewport.height;
+    recording->viewport = viewport;
 }
 void PassBegins(VkCommandBuffer command, VkImage depth, uint32_t width, uint32_t height) noexcept
 {
@@ -1620,10 +1633,11 @@ void Drawn(VkCommandBuffer command, uint32_t draws) noexcept
         event.version = plan.version;
         event.depth = recording->depth;
         event.depth_pass = recording->depth_pass;
+        if (recording->viewportKnown && event.depth_pass) event.viewport = recording->viewport;
         event.inherits = !recording->inside;
-        event.down = !recording->viewportKnown || recording->viewportHeight > 0.0f;
-        event.width = recording->viewportKnown ? uint32_t(std::max(recording->viewportWidth, 0.0f)) : recording->depthWidth;
-        event.height = recording->viewportKnown ? uint32_t(std::fabs(recording->viewportHeight)) : recording->depthHeight;
+        event.down = !recording->viewportKnown || recording->viewport.height > 0.0f;
+        event.width = recording->viewportKnown ? uint32_t(std::max(recording->viewport.width, 0.0f)) : recording->depthWidth;
+        event.height = recording->viewportKnown ? uint32_t(std::fabs(recording->viewport.height)) : recording->depthHeight;
         event.draws = draws;
         event.firstRef = uint32_t(recording->refs.size());
         const size_t bytes = recording->bytes.size();
@@ -1632,7 +1646,8 @@ void Drawn(VkCommandBuffer command, uint32_t draws) noexcept
         if (recording->last >= 0)
         {
             Event& before = recording->events[size_t(recording->last)];
-            bool same = before.refs == event.refs && before.width == event.width && before.height == event.height && before.down == event.down;
+            bool same = before.refs == event.refs && before.width == event.width && before.height == event.height && before.down == event.down
+                && (!event.depth_pass || SameViewport(before.viewport, event.viewport));
             for (uint32_t i = 0; i < event.refs && same; ++i)
                 same = SameBlock(recording->refs[size_t(before.firstRef) + i], recording->refs[size_t(event.firstRef) + i])
                     && recording->refs[size_t(before.firstRef) + i].slot == recording->refs[size_t(event.firstRef) + i].slot;

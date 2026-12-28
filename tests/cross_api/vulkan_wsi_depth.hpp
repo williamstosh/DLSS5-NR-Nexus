@@ -717,6 +717,7 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   seal(false);
   Check(!seal().lease, "arm before MSAA depth");
   auto ms_image = create;
+  ms_image.extent = msaa_extent;
   ms_image.samples = VK_SAMPLE_COUNT_4_BIT;
   // The explicit KHR case carries the observed transfer and sampling flags.
   // Core 1.2 also exercises a game image with no transfer permission.
@@ -757,6 +758,8 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   DEPTH_D(CreateRenderPass)(device1, &ms_render, nullptr, &ms_pass);
   auto ms_framebuffer = framebuffer;
   ms_framebuffer.renderPass = ms_pass;
+  ms_framebuffer.width = ms_image.extent.width;
+  ms_framebuffer.height = ms_image.extent.height;
   const VkImageView ms_views[]{ms_view, color_view};
   ms_framebuffer.attachmentCount = 2;
   ms_framebuffer.pAttachments = ms_views;
@@ -764,19 +767,22 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   DEPTH_D(CreateFramebuffer)(device1, &ms_framebuffer, nullptr, &ms_fb);
   enum class ClearKind { NONE, DEPTH, PARTIAL_DEPTH, COLOR };
   const auto ms_record = [&](VkQueue queue, VkCommandBufferUsageFlags flags, VkDescriptorSet camera_set = VK_NULL_HANDLE,
-                             bool repeated = false, ClearKind split = ClearKind::NONE) {
+                             bool repeated = false, ClearKind split = ClearKind::NONE,
+                             const VkViewport* measured = nullptr) {
     const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = flags};
     DEPTH_D(BeginCommandBuffer)(command, &begin);
     if (camera_set) {
       const VkViewport viewport{0.f, 1080.f, 1920.f, -1080.f, 0.f, 1.f};
-      DEPTH_D(CmdSetViewport)(command, 0, 1, &viewport);
+      if (!measured) DEPTH_D(CmdSetViewport)(command, 0, 1, &viewport);
       constexpr uint32_t dynamic_offset = 1024;
       DEPTH_D(CmdBindDescriptorSets)(command, VK_PIPELINE_BIND_POINT_GRAPHICS, Make<VkPipelineLayout>(),
                                     0, 1, &camera_set, 1, &dynamic_offset);
     }
+    const bool subview = measured && measured->width > 0.f;
     const VkClearValue clear{.depthStencil = {camera_set ? 0.f : 1.f, 42}};
     const VkRenderPassBeginInfo start{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-        .renderPass = ms_pass, .framebuffer = ms_fb, .renderArea = full, .clearValueCount = 1, .pClearValues = &clear};
+        .renderPass = ms_pass, .framebuffer = ms_fb, .renderArea = subview ? VkRect2D{{64, 36}, full.extent} : full,
+        .clearValueCount = 1, .pClearValues = &clear};
     if (repeated) {
       DEPTH_D(CmdBeginRenderPass)(command, &start, VK_SUBPASS_CONTENTS_INLINE);
       for (unsigned i = 0; i < 144; ++i) DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
@@ -797,7 +803,20 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
       if (split == ClearKind::PARTIAL_DEPTH) coverage.rect.extent.width /= 2;
       DEPTH_D(CmdClearAttachments)(command, 1, &wipe, 1, &coverage);
     }
+    // Same constants and viewport size. Neither the first nor the last draw owns this camera.
+    const auto inset = [&] {
+      auto alternate = *measured;
+      alternate.x += 96.f;
+      alternate.minDepth = 0.f;
+      DEPTH_D(CmdSetViewport)(command, 0, 1, &alternate);
+      DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
+    };
+    if (subview) {
+      inset();
+      DEPTH_D(CmdSetViewport)(command, 0, 1, measured);
+    }
     for (unsigned i = 0; i < 128; ++i) DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
+    if (subview) inset();
     DEPTH_D(CmdEndRenderPass)(command);
     DEPTH_D(EndCommandBuffer)(command);
     execute(queue);
@@ -913,6 +932,29 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
     for (size_t i = 0; i < 16; ++i)
       Check(std::abs(result.camera.world_to_clip[i] - expected[i]) < 1.e-5 * (1. + std::abs(expected[i])),
             "discarded draws cannot supply the camera after a full in-pass depth clear");
+  }
+  // The 960x540 subview is offset (240,135) inside the copied 1920x1080 area.
+  // A zero-initialized entry omits CmdSetViewport and keeps the original inference.
+  for (const auto& viewport : {VkViewport{}, VkViewport{304.f, 171.f, 960.f, 540.f, .25f, .75f},
+                              VkViewport{304.f, 711.f, 960.f, -540.f, .25f, .75f}}) {
+    const auto block = truth::GBufferBlock(pose, pose, viewport.height >= 0.f);
+    std::memcpy(static_cast<std::byte*>(mapped) + 3072, block.data(), sizeof(block));
+    ms_record(queue1, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, camera_set, false, ClearKind::NONE, &viewport);
+    const auto result = seal_camera();
+    Check(result.scene.depth.lease && result.scene.depth.reversed && result.camera, "viewport belongs to current depth");
+    double expected[16]{};
+    truth::Matrix(pose, true, false, false, expected);
+    if (viewport.width > 0.f) {
+      for (size_t k = 0; k < 4; ++k) {
+        const double w = expected[12 + k];
+        expected[k] = .5 * expected[k] - .25 * w;
+        expected[4 + k] = .5 * expected[4 + k] + .25 * w;
+        expected[8 + k] = .5 * expected[8 + k] + .25 * w;
+      }
+    }
+    for (size_t i = 0; i < 16; ++i)
+      Check(std::abs(result.camera.world_to_clip[i] - expected[i]) < 1.e-5 * (1. + std::abs(expected[i])),
+            "chosen draw maps to copied render area and original depth range");
   }
   select_family(1);
   ms_record(queue1, 0, camera_set);
