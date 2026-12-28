@@ -2758,6 +2758,7 @@ inline void SubmitGameFgGuides(PresentStream& stream, ID3D12CommandQueue* queue,
   GuideSubmission::NativeStates states;
   if (game_motion) states.motion = motion.state;
   if (game_depth) states.depth = depth.state;
+  if (tags) tags->BindStates(states, frame.native_motion, frame.native_depth);
   auto& delivery = stream.standalone_guides;
   // Once a missing field needs the shared producer, preserve its history
   // when a complete packet returns. Supplied motion never needs optical flow.
@@ -3352,14 +3353,15 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
             nullptr, 0, RequestedTemporalNvof(), RequestedAmdAnalysisSettings(), RequestedTemporalDepthPolicy())) return true;
     const bool supplied_motion = sl_tags && frame.native_motion
         && (!frame.motion_includes_jitter || frame.native_jitter_known);
-    const temporal_backend::client::GuideSubmission::NativeStates shader_read_states;
+    temporal_backend::client::GuideSubmission::NativeStates shader_read_states;
+    const bool raw_tags = sl_tags && sl_tags->BindStates(shader_read_states, frame.native_motion, frame.native_depth);
     const bool submitted = stream.standalone_submission.Submit(native_queue, frame,
         {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.standalone_guides,
         nullptr, 0, nullptr, supplied_motion ? temporal_backend::NvofOptionDx12{} : RequestedTemporalNvof(),
         (xefg && !virtual_view && !stream.temporal_media_source.associated ? &kStandaloneCameraShader : nullptr),
         (before_nr ? &edit : nullptr), RequestedAmdAnalysisSettings(), &kStandaloneSdkDepthShader, &read_point,
         false, false, RequestedTemporalDepthPolicy(), snapshot_for_xefg, false, native_only || edited_scene || depth_only,
-        (native_only || edited_scene || depth_only) && guide_turn ? &shader_read_states : nullptr,
+        raw_tags || ((native_only || edited_scene || depth_only) && guide_turn) ? &shader_read_states : nullptr,
         nullptr, false, confirmed_scene_depth, video_nr);
     depth_turn.Release();
     if (sl_tags && read_point) {

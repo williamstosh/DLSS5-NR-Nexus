@@ -7294,7 +7294,9 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
     // requires either the exact earlier mixed scene or an unedited source.
     const bool allow_estimate_source = mixed || !same_attempt || owner->second.AllowsSceneEstimation();
     const bool normalize_only = native_only || !allow_estimate_source;
-    const temporal_backend::client::GuideSubmission::NativeStates shader_read_states;
+    temporal_backend::client::GuideSubmission::NativeStates shader_read_states;
+    const bool raw_tags = sl_guides && sl_guides->BindStates(shader_read_states, source_frame.native_motion,
+                                                           source_frame.native_depth);
     const bool ordered_source = !mixed && !base_frame && queue != nullptr && same_attempt
         && owner->second.pre_effects_full_color && owner->second.backbuffer == backbuffer_identity
         && owner->second.queue == reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(native_queue));
@@ -7319,7 +7321,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
               {.data = __temporal_guides.data(), .size = __temporal_guides.size()}, &stream.temporal_nr_guides,
               nullptr, 0, nullptr, nvof, target.temporal_xefg_camera && !separate_flow ? &kStandaloneCameraShader : nullptr,
               nullptr, amd_settings, &kStandaloneSdkDepthShader, &read_point, false, false, depth_policy,
-              false, false, normalize_only, normalize_only ? &shader_read_states : nullptr,
+              false, false, normalize_only, (normalize_only || raw_tags) ? &shader_read_states : nullptr,
               nullptr, false, depth_input)) {
         depth_turn.Release();
         if (depth_input) {
@@ -7391,9 +7393,11 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
           slot->temporal->EnableCamera(kStandaloneCameraShader, &kStandaloneSdkDepthShader);
         }
         temporal_backend::AmdFlowReceiptDx12 amd_flow;
-        const auto estimated = slot->temporal->Record(
-            source_frame, &slot->temporal_output, nullptr, &used_motion_source, amd_settings.refinement, &amd_flow,
-            nullptr, depth_policy);
+        const auto estimated = [&] {
+          const temporal_backend::client::GuideSubmission::NativeRead read(source_frame, raw_tags ? &shader_read_states : nullptr);
+          return slot->temporal->Record(source_frame, &slot->temporal_output, nullptr, &used_motion_source,
+                                       amd_settings.refinement, &amd_flow, nullptr, depth_policy);
+        }();
         amd_analysis = temporal_backend::ObserveAmdAnalysis(
             slot->temporal->analysis, {.width = slot->temporal->width, .height = slot->temporal->height},
             source_frame, used_motion_source, slot->temporal_output, amd_flow);
@@ -7537,6 +7541,11 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
       recording_target.scene_depth = bound_game_depth ? scene_feed::Source::GAME
           : bound_scene_depth ? scene_feed::Source::DISCOVERED : scene_feed::Source::PLANE;
     }
+    // The companion has already restored its inputs. Bind only the actual
+    // NR resources, which can differ after normalization or an override.
+    temporal_backend::client::GuideSubmission::NativeStates states;
+    const bool raw_tags = sl_guides && sl_guides->BindStates(states, motion, depth);
+    temporal_backend::client::GuideSubmission::NativeRead tag_read(slot->list, motion, depth, raw_tags ? &states : nullptr);
     const bool accepted = ProcessInline(slot->list, handle, &block, &touched, &recording_target, &recording);
     if (target.scene_motion != scene_feed::Source::NONE) {
       written_color.scene_motion = recording_target.scene_motion;
@@ -7547,6 +7556,7 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
           target.service_serial, target.restore_config_epoch, "nr_recorded");
     }
     if (base_frame && !accepted) {
+      tag_read.Restore();
       recording_closed = SUCCEEDED(slot->list->Close());
       return false;
     }

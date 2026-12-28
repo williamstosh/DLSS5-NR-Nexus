@@ -65,6 +65,17 @@ struct Receipt {
   bool jitter_known = false;
   bool motion_compatible = true;
   bool evaluated = false;
+
+  // Only the fields actually selected from this receipt borrow SL states.
+  // NGX copies, game FG tags and normalized outputs have their own states.
+  bool BindStates(temporal_backend::client::GuideSubmission::NativeStates& states,
+                  ID3D12Resource* selected_motion, ID3D12Resource* selected_depth) const {
+    const bool raw_motion = selected_motion && selected_motion == motion.texture.Get() && !motion.snapshot;
+    const bool raw_depth = selected_depth && selected_depth == depth.texture.Get() && !depth.snapshot;
+    if (raw_motion) states.motion = motion.state;
+    if (raw_depth) states.depth = depth.state;
+    return raw_motion || raw_depth;
+  }
 };
 
 inline std::vector<Frame> frames;
@@ -141,8 +152,11 @@ inline Tag Capture(size_t role, const sl::ResourceTag& tag, ID3D12GraphicsComman
   }
   if (!captured.recording || captured.recording->commands_closed.load() || captured.recording->closed.load()
       || !PresentSourceUnpredicated(list)) {
+    // A through-Present texture need not have the concrete copy format.
+    // The companion reads RG typeless as float and depth through plane zero.
     if (tag.lifecycle == sl::ResourceLifecycle::eValidUntilPresent
-        && !(shape.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) && format == shape.Format) return captured;
+        && !(shape.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+        && (role == 0 || temporal_backend::dx12::NativeDepthSrvFormat(shape) != DXGI_FORMAT_UNKNOWN)) return captured;
     return {};
   }
   Microsoft::WRL::ComPtr<ID3D12Device> device, source_device;
@@ -377,7 +391,8 @@ inline std::optional<Receipt> Read(uint32_t viewport, std::optional<uint32_t> fr
 
 inline bool SameTag(const Image& a, const Image& b) {
   return a.identity == b.identity && a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
-      && (!a.texture || (a.snapshot && b.snapshot && a.snapshot->recording == b.snapshot->recording));
+      && (a.snapshot && b.snapshot ? a.snapshot->recording == b.snapshot->recording
+                                    : !a.snapshot && !b.snapshot && a.state == b.state);
 }
 
 // The first submitted read fixes the physical output for all readers of this tag.
@@ -391,7 +406,7 @@ inline void ConfirmRead(const Receipt& receipt, output_framerate::OutputIdentity
   auto* legacy = receipt.key.frame ? Find(CurrentKey(receipt.key.viewport, std::nullopt)) : frame;
   if (!legacy) return;
   const auto confirm = [&](Tag& tag, const Image& image) {
-    if (image.snapshot && !tag.legacy_owner && SameTag(tag.image, image)) tag.legacy_owner = owner;
+    if (image.texture && !tag.legacy_owner && SameTag(tag.image, image)) tag.legacy_owner = owner;
   };
   confirm(legacy->tags[0], receipt.motion);
   confirm(legacy->tags[1], receipt.depth);
@@ -423,12 +438,8 @@ inline std::optional<Receipt> ReadApplication(output_framerate::OutputIdentity o
     }
     auto receipt = Read(entry.key.viewport, entry.key.frame, physical, queue, motion, depth);
     if (!receipt) continue;
-    // The guide's private copy, not a subsequent SR command, proves it is on
-    // this application's ordered Direct queue. Tag lifetime and frame age
-    // are checked independently of SL's optional feature Evaluate.
-    if (!receipt->motion.snapshot) receipt->motion = {};
-    if (!receipt->depth.snapshot) receipt->depth = {};
-    if (!receipt->motion.texture && !receipt->depth.texture) continue;
+    // Ready checks the private copy's submission, or the borrowed
+    // through-Present texture on this application's Direct queue.
     if (native_source && entry.source && *native_source != *entry.source) return std::nullopt;
     if (!in_turn(entry.constants_ns)) {
       receipt->parameters.reset();

@@ -606,6 +606,40 @@ struct GuideSubmission {
     D3D12_RESOURCE_STATES depth = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   };
 
+  // Each list borrows the selected game inputs in their declared states.
+  // A later reader on the same queue enters a new, independent interval.
+  struct NativeRead {
+    ID3D12GraphicsCommandList* commands;
+    std::array<D3D12_RESOURCE_BARRIER, 2> transitions;
+    UINT count = 0;
+
+    NativeRead(ID3D12GraphicsCommandList* list, ID3D12Resource* motion, ID3D12Resource* depth,
+               const NativeStates* states) : commands(list) {
+      if (!states) return;
+      constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      for (const auto& [resource, state] : {std::pair{motion, states->motion}, std::pair{depth, states->depth}}) {
+        if (!resource || state == read) continue;
+        transitions[count++] = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                                .Transition = {resource, 0, state, read}};
+      }
+      if (count) commands->ResourceBarrier(count, transitions.data());
+    }
+    NativeRead(const FrameDx12& frame, const NativeStates* states)
+        : NativeRead(frame.commands, frame.native_motion, frame.native_depth, states) {}
+    NativeRead(const NativeRead&) = delete;
+    NativeRead& operator=(const NativeRead&) = delete;
+
+    void Restore() {
+      if (!count) return;
+      for (UINT i = 0; i < count; ++i) {
+        std::swap(transitions[i].Transition.StateBefore, transitions[i].Transition.StateAfter);
+      }
+      commands->ResourceBarrier(count, transitions.data());
+      count = 0;
+    }
+    ~NativeRead() { Restore(); }
+  };
+
   struct ReadPoint {
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     uint64_t value = 0;
@@ -1262,28 +1296,11 @@ struct GuideSubmission {
     OutputDx12 output;
     MotionSourceDx12 motion_source = MotionSourceDx12::UNAVAILABLE;
     AmdFlowReceiptDx12 amd_flow;
-    // Tags valid through Present can be read in-place on the game's queue.
-    // Preserve their declared states; shorter-lived tags arrive as private copies.
-    std::array<D3D12_RESOURCE_BARRIER, 2> transitions;
-    UINT count = 0;
-    if (native_states != nullptr) {
-      constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-      for (const auto& [resource, state] : {std::pair{frame.native_motion, native_states->motion},
-                                           std::pair{frame.native_depth, native_states->depth}}) {
-        if (!resource || (state & read) != 0) continue;
-        transitions[count++] = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                                .Transition = {resource, 0, state, read}};
-      }
-      if (count != 0) frame.commands->ResourceBarrier(count, transitions.data());
-    }
-    const auto result = producer->Record(frame, &output, nullptr, &motion_source, settings.refinement, &amd_flow,
-                                        nullptr, depth_policy);
-    if (count != 0) {
-      for (UINT i = 0; i < count; ++i) {
-        std::swap(transitions[i].Transition.StateBefore, transitions[i].Transition.StateAfter);
-      }
-      frame.commands->ResourceBarrier(count, transitions.data());
-    }
+    const auto result = [&] {
+      const NativeRead read(frame, native_states);
+      return producer->Record(frame, &output, nullptr, &motion_source, settings.refinement, &amd_flow,
+                              nullptr, depth_policy);
+    }();
     // A late fallback would copy the application's post-effects colour.
     // Only submit a recording that consumed the exact staged NVOF product.
     const bool valid_record = staged
@@ -1356,8 +1373,11 @@ struct GuideSubmission {
           ordered_by_nvof |= (slot.scene_nvof.result == Result::READY || slot.scene_nvof.result == Result::WARMING);
         }
         AmdFlowReceiptDx12 flow;
-        const auto result = scene_motion_context->Record(scene_frame, &slot.scene_motion, nullptr,
-            &slot.scene_motion_provenance, amd_settings.refinement, &flow);
+        const auto result = [&] {
+          const NativeRead read(scene_frame, native_states);
+          return scene_motion_context->Record(scene_frame, &slot.scene_motion, nullptr,
+              &slot.scene_motion_provenance, amd_settings.refinement, &flow);
+        }();
         const auto closed = slot.scene_motion_commands->Close();
         if (SUCCEEDED(closed) && (result == Result::READY || result == Result::WARMING)) {
           slot.scene_motion_source = scene_motion_context;
