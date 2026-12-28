@@ -871,7 +871,7 @@ inline ID3D11DeviceContext* Current(reshade::api::command_list* list) noexcept {
 
 // Geometry does not need per-draw state queries. Read the actual targets once
 // after a binding change and coalesce the draws until the next graph edge.
-inline void GeometryDraw(ID3D11DeviceContext* context) noexcept {
+inline void GeometryDraw(ID3D11DeviceContext* context, bool depth_only = false) noexcept {
   if (!context || context != window.active.load(std::memory_order_acquire)) return;
   std::lock_guard lock(window.mutex);
   if (!window.tracker || context != window.active.load(std::memory_order_relaxed)) return;
@@ -916,7 +916,15 @@ inline void GeometryDraw(ID3D11DeviceContext* context) noexcept {
       if (count != 1) binding.viewport = {};
     }
   }
-  ++window.draws;
+  if (!depth_only) {
+    ++window.draws;
+  } else if (window.bindings.depth_reversed) {
+    // The pixel pass records its own color edges, if any.
+    window.Flush();
+    const auto& binding = window.bindings;
+    window.tracker->Draw({.depth = binding.depth, .viewport = binding.viewport,
+                           .depth_reversed = binding.depth_reversed}, 1);
+  }
 }
 
 namespace api = reshade::api;

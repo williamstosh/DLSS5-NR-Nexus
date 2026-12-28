@@ -78,6 +78,11 @@ inline bool Observe(ID3D11DeviceContext* context, bool compute, std::array<uint3
   const bool indirect = compute && !groups[2];
   if (indirect && !window.tracing) return false;
 
+  // A fullscreen triangle can write a DSV without a pixel shader or RTV.
+  // Follow its depth binding even if no color pass can be described.
+  if (!compute && window.tracing && discovery::window.watch_depth.load(std::memory_order_relaxed)) {
+    discovery::GeometryDraw(context, true);
+  }
   Shader identity{};
   UINT bytes = sizeof(identity);
   if (compute) {

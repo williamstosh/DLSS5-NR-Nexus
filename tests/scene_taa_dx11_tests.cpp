@@ -8,6 +8,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #include "bridge/scene_source_dx11.hpp"
@@ -307,7 +308,7 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
         && after.depth_deliveries == baseline.depth_deliveries + 6, "independent depth did not evaluate SR");
 
   namespace bridge = renodx::addons::dlss5::bridge::scene11;
-  const auto present = [&](bool motion, bool need_depth) {
+  const auto present = [&](bool motion, bool need_depth, [[maybe_unused]] uint32_t draws = graph::policy::kMinSceneDraws) {
     bridge::Interval frame(context, color.Get());
     auto fields = frame.Take(color.Get(), nullptr, EPOCH, ++sequence, motion, need_depth);
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -315,7 +316,7 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
       const auto& trace = frame.trace;
       Check(trace.observation && trace.matched && trace.depth.picked && trace.depth.copied
             && (trace.depth.visible || std::string_view(trace.reason) == "unreadable_pass")
-            && !trace.depth.invalid && trace.depth.draws == graph::policy::kMinSceneDraws,
+            && !trace.depth.invalid && trace.depth.draws == draws,
             "Bridge D diagnostic describes the completed interval");
     }
 #endif
@@ -347,6 +348,31 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
   draw_view(Mode::CONFLICT);
   graph::window.tracker->scene.trace.Record(late);
   Check(!present(true, true), "a conflicting depth clear still discards the copy");
+  for (const auto mode : {Mode::REVERSED, Mode::NORMAL}) {
+    draw_view(mode);
+    // A small, depth-only draw uses the fullscreen observer. The D3D11
+    // default LESS comparison writes .125 over .25 in both cases.
+    const D3D11_VIEWPORT viewport{.Width = float(WIDTH), .Height = float(HEIGHT), .MaxDepth = .5f};
+    context->RSSetViewports(1, &viewport);
+    context->OMSetRenderTargets(0, nullptr, dsv.Get());
+    context->OMSetDepthStencilState(nullptr, 0);
+    context->PSSetShader(nullptr, nullptr, 0);
+    graph::window.dirty.store(graph::Window::ALL);
+    Check(!feed::internal::Observe(context, false), "keep the original depth-only draw");
+    context->Draw(3, 0);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+    context->PSSetShader(pixel.Get(), nullptr, 0);
+    context->CopyResource(staging.Get(), depth.Get());
+    D3D11_MAPPED_SUBRESOURCE sample{};
+    Check(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &sample)), "read depth-only draw");
+    const float first = *static_cast<const float*>(sample.pData);
+    context->Unmap(staging.Get(), 0);
+    Check(first == .125f, "the small draw actually replaced the depth");
+    graph::window.tracker->scene.trace.Record(late);
+    const auto updated = present(true, true, graph::policy::kMinSceneDraws + 1);
+    Check(bool(updated && updated->depth) == (mode == Mode::NORMAL),
+          "track both matching and conflicting depth writes with no pixel shader");
+  }
   draw_view(Mode::REVERSED);
   Check(!present(true, false) && graph::window.tracker && !graph::window.tracker->depth_source.enabled,
         "a legacy depth leaves only the Bridge motion request");
