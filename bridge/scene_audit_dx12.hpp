@@ -22,6 +22,27 @@
 
 namespace renodx::addons::dlss5::bridge {
 
+struct AuditView12 {
+  ID3D12Resource* resource = nullptr;
+  uint64_t key = 0;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  UINT width = 0, height = 0;
+  D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+  bool reversed = false;
+  UINT x = 0, y = 0;
+
+  bool Readable() const noexcept {
+    if (!resource || format == DXGI_FORMAT_UNKNOWN) return false;
+    const auto desc = resource->GetDesc();
+    return ::scene_feed::live_policy::ContainsRegion(desc.Width, desc.Height, x, y, width, height);
+  }
+};
+
+struct MotionAlternates12 {
+  AuditView12 motion, depth, other_depth;
+  const temporal_backend::SceneMotionDx12* camera = nullptr;
+};
+
 // MFG Unlocker live.cpp and live_compose.cpp, Copyright (c) 2026 Michael
 // Robles (MIT). Adapt its audit constants, readback and watch to the one
 // Carrier queue. The existing shader entries call upstream LumaCS/AuditCS.
@@ -41,26 +62,35 @@ class MotionAuditRing12 {
   struct Constants {
     std::array<UINT, 4> sizes, sources, modes, grid, flips;
     std::array<float, 4> decode;
-    UINT blank_and_fill[2][4];
+    float blank[4];
+    UINT unused_fill[4];
     float fill_tuning[4];
-    UINT flow_camera_origins[5][4];
+    UINT flow[4];
+    float game_camera[3][4];
+    UINT origins[4];
     std::array<UINT, 4> picture_rect;
     std::array<float, 4> picture_scale;
-    UINT lens_turn_truth[3][4];
+    UINT lens[4], turn[4], truth[4];
     std::array<float, 4> hypothesis[HYPOTHESES];
     std::array<UINT, 4> flags[HYPOTHESES];
   };
   static_assert(offsetof(Constants, hypothesis) == 304 && sizeof(Constants) == 304 + 32 * HYPOTHESES);
 
+  static constexpr UINT CB_BYTES = (sizeof(Constants) + 255u) & ~255u;
   struct Slot {
     ComPtr<ID3D12DescriptorHeap> descriptors;
     Resource constants, readback, decoded;
-    uint64_t submitted = 0, ticket = 0, sequence = 0;
-    UINT first_hypothesis = 0, cost_count = 0;
+    uint64_t submitted = 0, ticket = 0;
+    scene_feed::ComparedFields fields;
+    UINT first_hypothesis = 0, cost_count = 0, mover_reading = UINT32_MAX;
+
+    UINT ReadWords() const noexcept {
+      return fields.Alternative() ? WORDS : mover_reading != UINT32_MAX ? WORDS / 2 : FIRST_COST + cost_count;
+    }
   };
   scene_feed::MotionAudits<> candidates_;
   scene_feed::ReadingLayout reading_layout_;
-  uint64_t rejected_key_ = 0, rejected_sequence_ = 0;
+  uint64_t selected_motion_ = 0, selected_depth_ = 0;
   UINT width_ = 0, height_ = 0;
   uint64_t sequence_ = 0, history_ = 0;
   ComPtr<ID3D12RootSignature> signature_;
@@ -117,15 +147,14 @@ class MotionAuditRing12 {
     };
     if (!slot.descriptors) {
       const D3D12_DESCRIPTOR_HEAP_DESC desc{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-          .NumDescriptors = TABLE * PASSES, .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+          .NumDescriptors = TABLE * (PASSES + 1), .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
       if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&slot.descriptors)))) return false;
     }
-    constexpr UINT bytes = (sizeof(Constants) + 255u) & ~255u;
     return pipeline(LUMA, __scene_audit_luma) && pipeline(COMPARE, __scene_audit_motion)
         && Target(device, luma_, width_ / 2, height_ / 2, DXGI_FORMAT_R8_UNORM)
         && Target(device, previous_, width_ / 2, height_ / 2, DXGI_FORMAT_R8_UNORM)
         && Buffer(device, sums_, WORDS * 4, D3D12_HEAP_TYPE_DEFAULT)
-        && Buffer(device, slot.constants, bytes, D3D12_HEAP_TYPE_UPLOAD)
+        && Buffer(device, slot.constants, 2 * CB_BYTES, D3D12_HEAP_TYPE_UPLOAD)
         && Buffer(device, slot.readback, WORDS * 4, D3D12_HEAP_TYPE_READBACK)
         && (!decode || (pipeline(DECODE, __scene_audit_decode)
             && Target(device, coverage_, width_, height_, DXGI_FORMAT_R8_UINT)
@@ -136,13 +165,13 @@ class MotionAuditRing12 {
     for (;;) {
       Slot* oldest = nullptr;
       for (auto& slot : slots_) {
-        if (slot.cost_count && (!oldest || slot.submitted < oldest->submitted)) oldest = &slot;
+        if (slot.fields.frame && (!oldest || slot.submitted < oldest->submitted)) oldest = &slot;
       }
       if (!oldest || oldest->submitted > completed) return;
+      const D3D12_RANGE range{0, oldest->ReadWords() * sizeof(UINT)};
       const UINT costs = std::exchange(oldest->cost_count, 0u);
+      const auto fields = std::exchange(oldest->fields, {});
       auto* owner = candidates_.Find(oldest->ticket);
-      if (!owner || owner->audit.State() == Verdict::eRejected) continue;
-      const D3D12_RANGE range{0, (FIRST_COST + costs) * sizeof(UINT)};
       void* data = nullptr;
       if (FAILED(oldest->readback->Map(0, &range, &data))) continue;
       const auto* words = static_cast<const UINT*>(data);
@@ -153,14 +182,13 @@ class MotionAuditRing12 {
       for (UINT i = 0; i < costs; ++i) {
         pair.warped[oldest->first_hypothesis + i] = words[FIRST_COST + i];
       }
+      pair.compared = owner && costs && pair.samples <= MAX_POINTS && pair.noData <= MAX_POINTS - pair.samples;
+      scene_feed::ReadMoverCosts(pair, oldest->mover_reading, words);
+      if (fields.depth) scene_feed::ComparedFields::Edges(pair, words);
+      if (pair.compared) candidates_.Add(*owner, pair, fields.frame);
+      if (fields.Alternative()) candidates_.Compare(owner, pair, fields, words + WORDS / 2);
       const D3D12_RANGE none{};
       oldest->readback->Unmap(0, &none);
-      if (pair.samples > MAX_POINTS || pair.noData > MAX_POINTS - pair.samples) continue;
-      candidates_.Add(*owner, pair);
-      if (owner->audit.State() == Verdict::eRejected) {
-        rejected_key_ = owner->image.key;
-        rejected_sequence_ = oldest->sequence;
-      }
     }
   }
 
@@ -172,12 +200,14 @@ class MotionAuditRing12 {
   }
 
   void Dispatch(ID3D12Device* device, ID3D12GraphicsCommandList* commands, Slot& slot,
-                ID3D12Resource* color, ID3D12Resource* velocity, Pass pass, UINT x, UINT y) noexcept {
+                ID3D12Resource* color, ID3D12Resource* velocity, Pass pass, UINT x, UINT y,
+                const AuditView12* depth = nullptr, const AuditView12* other = nullptr) noexcept {
     const auto increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     auto cpu = slot.descriptors->GetCPUDescriptorHandleForHeapStart();
     auto gpu = slot.descriptors->GetGPUDescriptorHandleForHeapStart();
-    cpu.ptr += pass * TABLE * increment;
-    gpu.ptr += pass * TABLE * increment;
+    const UINT table = other ? PASSES : pass;
+    cpu.ptr += table * TABLE * increment;
+    gpu.ptr += table * TABLE * increment;
     const auto read = [&](ID3D12Resource* resource, DXGI_FORMAT format) {
       const D3D12_SHADER_RESOURCE_VIEW_DESC desc{.Format = format, .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
           .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, .Texture2D = {.MipLevels = 1}};
@@ -189,8 +219,9 @@ class MotionAuditRing12 {
       device->CreateUnorderedAccessView(resource, nullptr, &desc, cpu);
       cpu.ptr += increment;
     };
-    read(nullptr, DXGI_FORMAT_R32_FLOAT);
-    read(pass != LUMA ? velocity : nullptr, candidates_.Current().image.format);
+    read(depth ? depth->resource : nullptr, depth ? depth->format : DXGI_FORMAT_R32_FLOAT);
+    const auto view = other ? other->format : candidates_.Current().image.format;
+    read(pass != LUMA ? velocity : nullptr, velocity ? view : DXGI_FORMAT_R16G16_FLOAT);
     read(pass == LUMA ? color : nullptr, color_view_ == DXGI_FORMAT_UNKNOWN ? color->GetDesc().Format : color_view_);
     read(pass == COMPARE ? luma_.Get() : nullptr, DXGI_FORMAT_R8_UNORM);
     read(pass == COMPARE ? previous_.Get() : nullptr, DXGI_FORMAT_R8_UNORM);
@@ -199,7 +230,8 @@ class MotionAuditRing12 {
     if (pass == DECODE) write(coverage_.Get(), DXGI_FORMAT_R8_UINT);
     else write(pass == LUMA ? luma_.Get() : nullptr, DXGI_FORMAT_R8_UNORM);
     const D3D12_UNORDERED_ACCESS_VIEW_DESC sums{.Format = DXGI_FORMAT_R32_TYPELESS,
-        .ViewDimension = D3D12_UAV_DIMENSION_BUFFER, .Buffer = {.NumElements = WORDS, .Flags = D3D12_BUFFER_UAV_FLAG_RAW}};
+        .ViewDimension = D3D12_UAV_DIMENSION_BUFFER, .Buffer = {.FirstElement = other ? WORDS / 2 : 0u,
+        .NumElements = other ? WORDS / 2 : WORDS, .Flags = D3D12_BUFFER_UAV_FLAG_RAW}};
     device->CreateUnorderedAccessView(sums_.Get(), nullptr, &sums, cpu);
     commands->SetComputeRootDescriptorTable(1, gpu);
     commands->SetPipelineState(pipelines_[pass].Get());
@@ -215,18 +247,20 @@ class MotionAuditRing12 {
     candidates_ = {};
     candidates_.suggestion = suggestion;
     sequence_ = history_ = 0;
-    rejected_key_ = rejected_sequence_ = 0;
+    selected_motion_ = selected_depth_ = 0;
     for (auto& slot : slots_) {
       slot.cost_count = 0;
+      slot.fields = {};
     }
   }
 
-  bool TakeRejection(uint64_t& key, uint64_t& sequence) noexcept {
-    if (!rejected_sequence_) return false;
-    key = std::exchange(rejected_key_, uint64_t{});
-    sequence = std::exchange(rejected_sequence_, uint64_t{});
-    return true;
-  }
+  bool TakeFeedback(bridge::MotionFeedback& result) noexcept { return candidates_.TakeFeedback(result); }
+  bool TakeRejection(uint64_t& key, uint64_t& sequence) noexcept { return candidates_.TakeRejection(key, sequence); }
+  bool TakeSelection(uint64_t& motion, uint64_t& depth) noexcept { return candidates_.TakeSelection(motion, depth); }
+  bool NeedsAlternate(uint64_t sequence) const noexcept { return candidates_.NeedsAlternate(sequence); }
+  bool NeedsDepthAlternate(uint64_t sequence) const noexcept { return candidates_.NeedsDepthAlternate(sequence); }
+  uint64_t SelectedMotion() const noexcept { return selected_motion_; }
+  uint64_t SelectedDepth() const noexcept { return selected_depth_; }
 
   void SetReadingLayout(scene_feed::ReadingLayout layout) noexcept {
     if (reading_layout_.route != layout.route || reading_layout_.pass != layout.pass
@@ -244,6 +278,8 @@ class MotionAuditRing12 {
 
   Verdict State() const noexcept { return candidates_.Current().audit.State(); }
   uint32_t Pairs() const noexcept { return candidates_.Current().audit.Pairs(); }
+  bool ByMovers() const noexcept { return candidates_.Current().audit.ByMovers(); }
+  uint32_t WatchWindows() const noexcept { return candidates_.Current().audit.Windows(); }
   double BestRatio() const noexcept { return candidates_.Current().audit.BestRatio(); }
   UINT PendingCosts(UINT slot) const noexcept { return slot < Slots ? slots_[slot].cost_count : 0u; }
 
@@ -257,54 +293,75 @@ class MotionAuditRing12 {
                          D3D12_RESOURCE_STATES velocity_state = D3D12_RESOURCE_STATE_COMMON,
                          DXGI_FORMAT velocity_view = DXGI_FORMAT_UNKNOWN,
                          ::scene_feed::engine_motion::Family family = ::scene_feed::engine_motion::Family::eNone,
-                         temporal_backend::SparseMotionDx12* sparse = nullptr) noexcept {
+                         temporal_backend::SparseMotionDx12* sparse = nullptr,
+                         const MotionAlternates12* alternatives = nullptr) noexcept {
     namespace policy = ::scene_feed::live_policy;
+    selected_motion_ = selected_depth_ = 0;
     if (sparse) *sparse = {};
     const auto abandon = [&]() -> ID3D12Resource* {
       Discontinuity();
       return nullptr;
     };
-    if (!device || !commands || !candidate || !color || !candidate_key || !sequence || !width || !height
+    if (!device || !commands || !color || !sequence || !width || !height
         || slot >= Slots || next_signal <= completed || slots_[slot].submitted > completed) return abandon();
     const auto image = color->GetDesc();
-    const auto velocity = candidate->GetDesc();
+    const auto velocity = candidate ? candidate->GetDesc() : D3D12_RESOURCE_DESC{};
     if (velocity_view == DXGI_FORMAT_UNKNOWN) velocity_view = velocity.Format;
     // RenoDX ReadsAsColor also accepts known RGBA16F motion. Keep the
     // four-channel SRV, but learn the same signed XY readings as RG16F.
     // VelocityRank still excludes ordinary FP16 scene colour from discovery.
     const auto reading_format = velocity_view == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_FORMAT_R16G16_FLOAT : velocity_view;
-    if (image.Width < 2 || image.Height < 2 || width > image.Width || height > image.Height
-        || width > velocity.Width || height > velocity.Height
-        || !policy::VelocityRank(reading_format)) return abandon();
+    if (image.Width < 2 || image.Height < 2) return abandon();
+    const bool motion = candidate && candidate_key && width <= image.Width && height <= image.Height
+        && width <= velocity.Width && height <= velocity.Height && policy::VelocityRank(reading_format);
+    const MotionAlternates12 empty;
+    const auto& inputs = alternatives ? *alternatives : empty;
+    const auto& depth = inputs.depth;
+    const auto& second = inputs.other_depth;
+    const auto& runner = inputs.motion;
+    // The last depth comparison in a discovery burst can complete on a
+    // frame with no second candidate and no velocity.
+    if (sequence <= sequence_) Discontinuity();
+    Collect(completed);
+    const bool have_depth = depth.Readable();
+    if (have_depth) selected_depth_ = depth.key;
+    const bool orient = selected_depth_ && second.key && second.key != selected_depth_ && second.Readable()
+        && second.resource != depth.resource && second.resource != color && second.resource != candidate;
+    if (!motion) {
+      if (!orient) return nullptr;
+      candidate = nullptr;
+      candidate_key = 0;
+      velocity_view = DXGI_FORMAT_UNKNOWN;
+    }
     if (!width_) {
       width_ = static_cast<UINT>(image.Width);
       height_ = image.Height;
     }
     if (image.Width != width_ || image.Height != height_) return abandon();
-    const scene_feed::MotionProfile profile{.family = family, .valid = true};
-    if (sequence <= sequence_) Discontinuity();
-    Collect(completed);
+    const scene_feed::MotionProfile profile{.family = family, .valid = motion};
     auto& trial = candidates_.Select(sequence, candidate_key, 0, width, height, velocity_view, reading_format,
                                      reading_layout_, profile);
     const bool adjacent = reference && reference == sequence_ && sequence == reference + 1;
     sequence_ = sequence;
     auto& audit = trial.audit;
-    const bool ready = State() != Verdict::eRejected || audit.Rest();
+    const bool ready = motion && (State() != Verdict::eRejected || audit.Rest());
     const bool decode = adjacent && State() == Verdict::eProven;
     const auto probe = candidates_.Probe(sequence);
-    const bool learning = trial.Learning();
-    const bool measure = learning || (probe.seed && (ready || probe.rotating)) || (ready && probe.watch);
+    const bool learning = motion && trial.Learning();
+    const bool measure = orient || learning || (probe.seed && (ready || probe.rotating)) || (ready && probe.watch);
     const bool compare = ready && adjacent && history_ == reference && (learning || probe.watch);
     history_ = 0;
     if (!measure && !decode) return nullptr;
     auto& entry = slots_[slot];
     if (!Prepare(device, entry, decode)) return abandon();
 
-    Constants cb{};
+    Constants cb{}, other{};
+    scene_feed::ComparedFields fields;
+    if (compare || orient) fields.frame = sequence;
     const UINT half_width = width_ / 2, half_height = height_ / 2;
     cb.sizes = {width, height};
-    cb.flow_camera_origins[4][2] = viewport_[0];
-    cb.flow_camera_origins[4][3] = viewport_[1];
+    cb.origins[2] = viewport_[0];
+    cb.origins[3] = viewport_[1];
     cb.sources = {width, height, half_width, half_height};
     if (measure) {
       cb.picture_rect = viewport_[2] ? viewport_ : std::array<UINT, 4>{0, 0, width_, height_};
@@ -333,6 +390,53 @@ class MotionAuditRing12 {
         cb.grid[3] |= reading.marker;
       }
     }
+    // live.cpp supplies Audit::Measured. The slot retains the original
+    // hypothesis even when a watch compares only one compacted cost.
+    const auto measured = audit.Measured();
+    entry.mover_reading = UINT32_MAX;
+    if (compare && inputs.camera && have_depth && measured >= entry.first_hypothesis
+        && measured - entry.first_hypothesis < cb.modes[3]) {
+      float rows[11];
+      std::memcpy(rows, inputs.camera->camera, sizeof(rows));
+      if (depth.reversed || policy::MirrorCameraDepth(rows, rows)) {
+        std::memcpy(cb.game_camera, rows, sizeof(rows));
+        cb.blank[3] = 1.f;
+        cb.truth[1] = measured - entry.first_hypothesis + 1;
+        entry.mover_reading = measured;
+      }
+    }
+    const bool read_depth = orient || cb.truth[1];
+    if (read_depth) {
+      cb.flips[3] = depth.reversed;
+      cb.sizes[2] = depth.width;
+      cb.sizes[3] = depth.height;
+      cb.origins[0] = depth.x;
+      cb.origins[1] = depth.y;
+    }
+    if (orient) {
+      fields.depth = depth.key;
+      fields.other_depth = second.key;
+      cb.flips[2] = 1;
+      other.flips[2] = 1;
+      other.flips[3] = second.reversed;
+      other.sizes[2] = second.width;
+      other.sizes[3] = second.height;
+      other.origins[0] = second.x;
+      other.origins[1] = second.y;
+    }
+    if (compare && runner.key && runner.key != candidate_key && runner.Readable() && runner.resource != candidate
+        && runner.resource != color && runner.resource != depth.resource && runner.resource != second.resource) {
+      other.sources = {1, 1, half_width, half_height};
+      fields.Motion(other, profile, runner.key, runner.format, runner.width, runner.height, runner.x, runner.y);
+    }
+    if (fields.Alternative()) {
+      other.sizes[0] = width;
+      other.sizes[1] = height;
+      other.sources[2] = half_width;
+      other.sources[3] = half_height;
+      other.grid = {cb.grid[0], cb.grid[1], cb.grid[2], other.grid[3]};
+      other.fill_tuning[0] = cb.fill_tuning[0];
+    }
     policy::Decode reading{};
     if (decode) {
       reading = policy::DecodeOf(trial.readings[audit.Best()], width, height);
@@ -345,8 +449,11 @@ class MotionAuditRing12 {
     const D3D12_RANGE no_reads{};
     if (FAILED(entry.constants->Map(0, &no_reads, &data))) return abandon();
     std::memcpy(data, &cb, sizeof(cb));
+    if (fields.Alternative()) std::memcpy(static_cast<std::byte*>(data) + CB_BYTES, &other, sizeof(other));
     entry.constants->Unmap(0, nullptr);
 
+    entry.fields = fields;
+    entry.cost_count = cb.modes[3];
     ID3D12DescriptorHeap* heaps[]{entry.descriptors.Get()};
     commands->SetDescriptorHeaps(1, heaps);
     commands->SetComputeRootSignature(signature_.Get());
@@ -373,28 +480,46 @@ class MotionAuditRing12 {
       Transition(commands, luma_.Get(), common, write);
       Dispatch(device, commands, entry, color, candidate, LUMA, (half_width + 7) / 8, (half_height + 7) / 8);
       if (!(color_state & read)) Transition(commands, color, read, color_state);
-      if (compare) {
+      if (fields.frame) {
+        const auto input = [&](const AuditView12& view, bool restore) {
+          if (!(view.state & read)) Transition(commands, view.resource, restore ? read : view.state, restore ? view.state : read);
+        };
         commands->ResourceBarrier(1, &order);
         Transition(commands, luma_.Get(), write, read);
         Transition(commands, previous_.Get(), common, read);
-        Dispatch(device, commands, entry, color, candidate, COMPARE, (cb.grid[0] + 7) / 8, (cb.grid[1] + 7) / 8);
+        if (read_depth) input(depth, false);
+        Dispatch(device, commands, entry, color, candidate, COMPARE, (cb.grid[0] + 7) / 8, (cb.grid[1] + 7) / 8,
+                 read_depth ? &depth : nullptr);
+        if (read_depth) input(depth, true);
+        if (fields.Alternative()) {
+          // live_compose.cpp: one luma pair and two non-overlapping
+          // halves of the sums UAV. Only one queue readback is submitted.
+          commands->ResourceBarrier(1, &order);
+          if (orient) input(second, false);
+          if (fields.count) input(runner, false);
+          commands->SetComputeRootConstantBufferView(0, entry.constants->GetGPUVirtualAddress() + CB_BYTES);
+          Dispatch(device, commands, entry, color, fields.count ? runner.resource : nullptr, COMPARE,
+                   (cb.grid[0] + 7) / 8, (cb.grid[1] + 7) / 8, orient ? &second : nullptr, &runner);
+          if (fields.count) input(runner, true);
+          if (orient) input(second, true);
+        }
         Transition(commands, previous_.Get(), read, common);
         Transition(commands, sums_.Get(), write, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        commands->CopyBufferRegion(entry.readback.Get(), 0, sums_.Get(), 0, (FIRST_COST + cb.modes[3]) * sizeof(UINT));
+        commands->CopyBufferRegion(entry.readback.Get(), 0, sums_.Get(), 0, entry.ReadWords() * sizeof(UINT));
       }
-      Transition(commands, luma_.Get(), compare ? read : write, common);
+      Transition(commands, luma_.Get(), fields.frame ? read : write, common);
       std::swap(luma_, previous_);
       history_ = sequence;
     }
-    Transition(commands, sums_.Get(), compare ? D3D12_RESOURCE_STATE_COPY_SOURCE : write, common);
+    Transition(commands, sums_.Get(), fields.frame ? D3D12_RESOURCE_STATE_COPY_SOURCE : write, common);
     if (change_motion) Transition(commands, candidate, read, velocity_state);
     entry.ticket = trial.ticket;
-    entry.sequence = sequence;
-    entry.cost_count = cb.modes[3];
+    if (decode) selected_motion_ = candidate_key;
     entry.submitted = next_signal;
-    if (sparse && reading.marker) {
+    if (sparse && decode && (reading.marker || audit.ByMovers() || audit.NoDataShare() > 0)) {
+      using Empty = temporal_backend::SparseMotionDx12::Empty;
       *sparse = {candidate, velocity_view, width, height, reading.biasX, reading.biasY, reading.scaleX, reading.scaleY,
-                 reading.curve, reading.flipped};
+                 reading.curve, reading.flipped, reading.marker ? Empty::X_ZERO : Empty::XY_ZERO};
     }
     return decode ? entry.decoded.Get() : nullptr;
   }

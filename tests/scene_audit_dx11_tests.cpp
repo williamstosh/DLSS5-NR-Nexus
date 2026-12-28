@@ -115,6 +115,33 @@ void CheckOrientation(ID3D11DeviceContext* context, bool flipped) {
   ++pass.frame.sequence;
   Check(!audit.Observe(context, pass, fixture.resources, &out, !reverse_z, true)
             && out.depth && !out.depth_orientation_known && !audit.DepthVotes(flipped), "discard old depth convention");
+  if (!flipped) {
+    audit.Reset();
+    ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    const discovery::LiveField picture{1, pass.inputs[1], fixture.resources.inputs[1], fixture.srvs[1], {WIDTH, HEIGHT}};
+    discovery::LivePairs live;
+    live.other_depth = {102, pass.inputs[2], fixture.resources.inputs[2], fixture.srvs[2], {WIDTH, HEIGHT}, true};
+    live.depth.key = 101;
+    live.depth.active = {WIDTH, HEIGHT};
+    live.depth.surface = {.id = 101, .width = WIDTH, .height = HEIGHT, .format = DXGI_FORMAT_R32_FLOAT};
+    const std::vector<float> flat(WIDTH * HEIGHT, .5f);
+    const D3D11_TEXTURE2D_DESC desc{.Width = WIDTH, .Height = HEIGHT, .MipLevels = 1, .ArraySize = 1,
+        .Format = DXGI_FORMAT_R32_FLOAT, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+    const D3D11_SUBRESOURCE_DATA data{.pSysMem = flat.data(), .SysMemPitch = WIDTH * sizeof(float)};
+    Check(SUCCEEDED(device->CreateTexture2D(&desc, &data, &live.depth.image))
+              && SUCCEEDED(device->CreateShaderResourceView(live.depth.image.Get(), nullptr, &live.depth.view)),
+          "flat depth comparison");
+    for (UINT n = 0; n <= policy::kMinAuditPairs; ++n) {
+      pass.frame.sequence = n + 1;
+      Check(!audit.ObserveLive(context, pass.frame, picture, live, &out) && out.depth
+                && Sample<float>(context, out.depth.Get(), 64, 28) == .5f, "keep current depth without motion");
+      renodx::addons::dlss5::bridge::MotionFeedback result;
+      audit.TakeFeedback(result);
+      Check(result.accepted_depth == (n == policy::kMinAuditPairs ? 102u : 0u) && !result.accepted_motion,
+            "compare depth independently of motion");
+    }
+  }
   context->ClearState();
 }
 
@@ -255,6 +282,52 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
   }
   MotionAudit audit;
   AuditedMotion out;
+  if (encoded && !with_camera) {
+    // As in upstream's live_compose_warp_test, compare the object's own
+    // vector against the camera. A vertical move over vertical stripes
+    // and no move both fit. Only the camera's depth-dependent X move fails.
+    const auto family = pass.frame.family;
+    pass.frame.family = MotionFamily::eUnreal4;
+    const auto game_camera = [WIDTH](bool, bool) noexcept {
+      return SceneCameraEvidence{.camera_pair = true,
+          .clip_to_previous = {1.f, 0.f, 32.f / WIDTH, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 0.f}};
+    };
+    std::vector<uint64_t> sparse(motion.size());
+    const auto v = static_cast<UINT>(std::lround(32767.f + 4.f * .499f * 65535.f / HEIGHT));
+    for (UINT i = 0; i < WIDTH * HEIGHT; ++i) {
+      const auto x = i % WIDTH;
+      color[i] = (x & 4) ? 0x781e03c0u : 0u;
+      if (x >= 32 && x < 160) sparse[i] = (v << 16) | 0x7fffu;
+    }
+    context->UpdateSubresource(resources.inputs[1].Get(), 0, nullptr, color.data(), WIDTH * 4, 0);
+    context->UpdateSubresource(resources.inputs[3].Get(), 0, nullptr, sparse.data(), WIDTH * 8, 0);
+    discovery::DepthImage attachment;
+    attachment.plane = fixture.srvs[2];
+    attachment.active = policy::RegionOf(0, 0, float(WIDTH), float(HEIGHT), WIDTH, HEIGHT, true);
+    attachment.reversed = true;
+    pass.graph.depth = UINT32_MAX;
+    for (UINT n = 0; n <= policy::kMinMoverPairs + 1; ++n) {
+      pass.frame.sequence = n + 1;
+      const bool proven = audit.Observe(context, pass, resources, &out, true, true, game_camera, true, nullptr, &attachment);
+      Sample<uint32_t>(context, resources.inputs[1].Get(), 0, 0);
+      Check(proven == (n > policy::kMinMoverPairs), "moving object proof requires the matching camera pairs");
+      check_state();
+    }
+    Check(audit.ByMovers() && !audit.Pairs() && out.coverage_insufficient, "DX11 sparse proof over attached depth");
+    Check(!out.convention_known && out.motion && out.coverage && out.camera_fill
+              && Sample<uint8_t>(context, out.coverage.Get(), 19, 30) == 1
+              && Sample<uint8_t>(context, out.coverage.Get(), 96, 30) == 2,
+          "object proof must deliver the camera fill and native mask independently of phase receipts");
+    const auto sparse_uv = Sample<std::array<uint16_t, 2>>(context, out.motion.Get(), 96, 30);
+    const auto camera_uv = Sample<std::array<uint16_t, 2>>(context, out.motion.Get(), 19, 30);
+    Check(std::abs(DirectX::PackedVector::XMConvertHalfToFloat(sparse_uv[1]) * HEIGHT - 4.f) < .02f
+              && std::abs(DirectX::PackedVector::XMConvertHalfToFloat(camera_uv[0]) * WIDTH - 4.f) < .02f,
+          "a proven mover keeps its game vector and the unwritten pixel follows camera Z");
+    pass.graph.depth = 2;
+    pass.frame.family = family;
+    context->UpdateSubresource(resources.inputs[3].Get(), 0, nullptr, motion.data(), WIDTH * 8, 0);
+    audit.Reset();
+  }
   if (!encoded && !with_camera) {
     D3D11_TEXTURE2D_DESC desc{};
     resources.inputs[3]->GetDesc(&desc);
@@ -280,6 +353,31 @@ void CheckReading(ID3D11DeviceContext* context, bool encoded, bool with_camera =
       if (proven) Check(audit.Pairs() == policy::kMinAuditPairs && audit.BestRatio() < .1, "alternating motion proof");
       check_state();
     }
+    audit.Reset();
+    const discovery::LiveField picture{1, pass.inputs[1], resources.inputs[1], fixture.srvs[1], {WIDTH, HEIGHT}};
+    discovery::LivePairs live;
+    live.motion = {201, pass.inputs[3], resources.inputs[3], fixture.srvs[3], {WIDTH, HEIGHT}};
+    live.other_motion = {202, pass.inputs[3], alternate, alternate_view, {WIDTH, HEIGHT}};
+    const std::vector<float> wrong(WIDTH * HEIGHT * 2, 30.f);
+    context->UpdateSubresource(resources.inputs[3].Get(), 0, nullptr, wrong.data(), WIDTH * 8, 0);
+    for (UINT n = 0; n <= policy::kMinAuditPairs + 1; ++n) {
+      pass.frame.sequence = n + 1;
+      frame(n);
+      Check(!audit.ObserveLive(context, pass.frame, picture, live, &out), "do not replace a submitted input");
+      Sample<uint32_t>(context, resources.inputs[1].Get(), 0, 0);
+      renodx::addons::dlss5::bridge::MotionFeedback result;
+      audit.TakeFeedback(result);
+      Check(result.accepted_motion == (n == policy::kMinAuditPairs + 1 ? 202u : 0u), "choose the better motion");
+    }
+    std::swap(live.motion, live.other_motion);
+    frame(static_cast<UINT>(pass.frame.sequence++));
+    Check(audit.ObserveLive(context, pass.frame, picture, live, &out) && out.motion && out.coverage
+              && audit.Pairs() == policy::kMinAuditPairs, "reuse the binding's proven reading");
+    using DirectX::PackedVector::XMConvertHalfToFloat;
+    const auto uv = Sample<std::array<uint16_t, 2>>(context, out.motion.Get(), 128, 32);
+    Check(std::abs(XMConvertHalfToFloat(uv[0]) * WIDTH - 4.f) < .04f
+              && std::abs(XMConvertHalfToFloat(uv[1]) * HEIGHT - 2.f) < .04f, "promoted DX11 normalized motion");
+    context->UpdateSubresource(resources.inputs[3].Get(), 0, nullptr, motion.data(), WIDTH * 8, 0);
     audit.Reset();
   }
   for (UINT n = 0; n <= policy::kMinAuditPairs + 1; ++n) {

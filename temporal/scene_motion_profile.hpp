@@ -8,6 +8,9 @@
 
 #include <array>
 #include <cstdint>
+#include <utility>
+
+#include "../bridge/scene_feedback.hpp"
 
 #include "../third_party/mfg-unlocker/source/native/scene_feed/engine_motion.h"
 
@@ -125,6 +128,49 @@ class LearnedMotion {
   }
 };
 
+// The second AuditCS dispatch samples the same luma pair. Keep just the
+// submitted identities and dimensions through readback, never a game view.
+struct ComparedFields {
+  uint64_t frame = 0, depth = 0, other_depth = 0, motion = 0;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  uint32_t width = 0, height = 0, count = 0;
+
+  bool Alternative() const noexcept { return count || other_depth; }
+
+  // MFG Unlocker live_compose.cpp's otherBlock constants. DX11 and DX12
+  // have the same shader ABI, including independent origins for M and D.
+  template <typename Constants>
+  void Motion(Constants& other, const MotionProfile& profile, uint64_t key, DXGI_FORMAT view,
+              uint32_t w, uint32_t h, uint32_t x, uint32_t y) noexcept {
+    family_policy::Hypothesis readings[family_policy::kMaxHypotheses]{};
+    format = view == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_FORMAT_R16G16_FLOAT : view;
+    count = profile.Build(format, readings);
+    if (!count) return;
+    motion = key;
+    width = w;
+    height = h;
+    other.sources[0] = w;
+    other.sources[1] = h;
+    other.origins[2] = x;
+    other.origins[3] = y;
+    other.modes[3] = count;
+    for (uint32_t i = 0; i < count; ++i) {
+      const auto decode = profile.Decode(readings[i], w, h);
+      other.hypothesis[i] = {decode.biasX, decode.biasY, decode.scaleX * other.sources[2] / w,
+                             decode.scaleY * other.sources[3] / h};
+      other.flags[i] = {decode.marker, decode.flipped, decode.curve};
+      other.grid[3] |= decode.marker;
+    }
+  }
+
+  static void Edges(family_policy::AuditPair& pair, const uint32_t* words) noexcept {
+    pair.orient.edges[0] = words[4];
+    pair.orient.steps[0] = words[5];
+    pair.orient.edges[1] = words[6];
+    pair.orient.steps[1] = words[7];
+  }
+};
+
 // live.cpp keeps one proof per texture in ProofMemory. A rotating render
 // target can change on every frame, before even the first pair comes back.
 // Keep the same four texture slots during learning too. No image is retained.
@@ -187,19 +233,88 @@ class MotionAudits {
       // Engine evidence can arrive after the first scene.
       profile.Hint(&item.audit, format, item.count, item.readings, layout.upside_down);
     }
+    // Promotion takes effect on the frame that actually binds the winner.
+    resources_.Take(key, width, height, format, image.layout, sequence, item.audit);
     item.last = sequence;
     return item;
   }
 
-  void Add(Entry& item, const family_policy::AuditPair& pair) noexcept {
+  void Add(Entry& item, const family_policy::AuditPair& pair, uint64_t frame) noexcept {
+    const auto state = item.audit.State();
     const bool known = item.audit.FlipKnown();
     const auto before = item.audit.Best();
     item.learned.Add(item.audit, pair, item.count, item.readings);
+    if (state != item.audit.State()) {
+      if (item.audit.State() == family_policy::AuditState::eRejected) {
+        if (feedback_.key && feedback_.key != item.image.key) feedback_.other_rejected = feedback_.key;
+        feedback_.key = item.image.key;
+        feedback_.sequence = frame;
+      } else if (item.audit.State() == family_policy::AuditState::eProven) {
+        feedback_.accepted_motion = item.image.key;
+        if (!feedback_.key) feedback_.sequence = frame;
+      }
+    }
     if (item.audit.FlipKnown() && !item.audit.ByMovers() && (!known || item.audit.Best() != before)) {
       suggestion = item.learned;
     } else if ((known && !item.audit.FlipKnown()) || item.audit.State() == family_policy::AuditState::eRejected) {
       suggestion = {};
     }
+  }
+
+  // live.cpp collects the main sample first, then adjudicates each
+  // alternative independently. A depth-only receipt has no motion owner.
+  void Compare(Entry* owner, family_policy::AuditPair main, const ComparedFields& fields,
+               const uint32_t* words) noexcept {
+    family_policy::AuditPair other{};
+    other.alternative = true;
+    if (fields.other_depth) {
+      main.depthKey = fields.depth;
+      other.depthKey = fields.other_depth;
+      ComparedFields::Edges(other, words);
+      if (const auto key = resources_.Depth(main, other)) {
+        feedback_.accepted_depth = key;
+        if (!feedback_.key) feedback_.sequence = fields.frame;
+      }
+    }
+    if (!owner || !fields.count || !main.compared) return;
+    main.velocityKey = owner->image.key;
+    other.velocityKey = fields.motion;
+    other.velocityFormat = fields.format;
+    other.velocityWidth = fields.width;
+    other.velocityHeight = fields.height;
+    other.samples = words[0];
+    other.noData = words[1];
+    other.still = words[2];
+    for (uint32_t i = 0; i < fields.count; ++i) other.warped[i] = words[8 + i];
+    resources_.Own(owner->image.own);
+    if (const auto key = resources_.Motion(owner->audit, main, other, owner->image.layout, fields.frame)) {
+      feedback_.accepted_motion = key;
+      if (!feedback_.key) feedback_.sequence = fields.frame;
+    }
+  }
+
+  bool TakeFeedback(bridge::MotionFeedback& result) noexcept {
+    const auto& current = Current();
+    if (std::exchange(reported_, current.last) != current.last
+        && current.audit.State() == family_policy::AuditState::eProven) {
+      feedback_.standing_motion = current.image.key;
+      if (!feedback_.sequence) feedback_.sequence = current.last;
+    }
+    result = std::exchange(feedback_, {});
+    return result.key || result.other_rejected || result.accepted_motion || result.accepted_depth || result.standing_motion;
+  }
+
+  bool TakeRejection(uint64_t& key, uint64_t& sequence) noexcept {
+    if (!feedback_.key) return false;
+    key = std::exchange(feedback_.key, uint64_t{});
+    sequence = feedback_.sequence;
+    return true;
+  }
+
+  bool TakeSelection(uint64_t& motion, uint64_t& depth) noexcept {
+    motion = std::exchange(feedback_.accepted_motion, uint64_t{});
+    depth = std::exchange(feedback_.accepted_depth, uint64_t{});
+    return motion || depth;
   }
 
   // Seed the next candidate's adjacent pair even if this one is settled
@@ -219,9 +334,22 @@ class MotionAudits {
     return {seed || phase < active, phase && phase <= active, active > 1};
   }
 
+  bool NeedsAlternate(uint64_t sequence) const noexcept {
+    return Current().Learning() || Probe(sequence).watch;
+  }
+
+  // Discovery::Alternative already rotates the pool and pauses after a
+  // successful vote. Producers without a Discovery use its same burst.
+  static bool NeedsDepthAlternate(uint64_t sequence) noexcept {
+    return sequence < 64 || sequence % 64 < 24;
+  }
+
   LearnedMotion suggestion;
 
  private:
+  family_policy::ResourceAudit resources_;
+  bridge::MotionFeedback feedback_;
+  uint64_t reported_ = 0;
   std::array<Entry, 4> entries_{};
   uint32_t active_ = 0;
   uint64_t serial_ = 0;

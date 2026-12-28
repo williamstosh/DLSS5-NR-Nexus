@@ -75,7 +75,8 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
 
   bridge::MotionAudit12 audit;
   renodx::addons::dlss5::temporal_backend::SparseMotionDx12 sparse;
-  const auto record = [&](uint64_t key, uint64_t sequence, uint64_t reference, uint64_t completed) {
+  const auto record = [&](uint64_t key, uint64_t sequence, uint64_t reference, uint64_t completed,
+                          const bridge::MotionAlternates12* alternatives = nullptr) {
     // Exercise the in-process typeless MRT and a shared compute read without
     // changing the known motion or the existing Carrier control.
     constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
@@ -85,11 +86,11 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
       gpu.Transition(color.Get(), common, color_state);
       gpu.Transition(velocity.Get(), common, motion_state);
     }
-    auto* result = audit.Record(gpu.device.Get(), gpu.list.Get(), color.Get(), velocity.Get(), key, sequence, reference,
+    auto* result = audit.Record(gpu.device.Get(), gpu.list.Get(), color.Get(), key ? velocity.Get() : nullptr, key, sequence, reference,
                                 static_cast<UINT>(sequence % bridge::SLOT_COUNT), completed, gpu.serial + 1, width, height,
                                 color_state, motion_state, typed_view ? format : DXGI_FORMAT_UNKNOWN,
                                 half && sequence >= 2 ? ::scene_feed::engine_motion::Family::eUnityBuiltIn
-                                                      : ::scene_feed::engine_motion::Family::eNone, &sparse);
+                                                      : ::scene_feed::engine_motion::Family::eNone, &sparse, alternatives);
     Check((sparse.packed != nullptr) == (marker && result), "only a decoded marker field can be filled");
     if (sparse.packed) {
       Check(sparse.packed == velocity.Get() && sparse.format == format && sparse.width == width && sparse.height == height
@@ -270,7 +271,133 @@ void Exercise(d3d12_test::Gpu& gpu, DXGI_FORMAT format, bool unity = false) {
     Check(key == 101 && rejected == policy::kRejectAuditPairs + 1 && !audit.TakeRejection(key, rejected),
           "rejection did not identify its input exactly once");
     std::printf("WARP BridgeMotion rotation=opposite-sign normalized=both late-rejection=original\n");
+    audit = {};
+    std::swap(velocity, alternate);
+    bridge::MotionAlternates12 fields{.motion = {alternate.Get(), 102, format, WIDTH, HEIGHT}};
+    bridge::MotionFeedback feedback;
+    for (UINT frame = 0; frame <= LAST; ++frame) {
+      draw(frame);
+      Check(!record(101, frame + 1, frame, gpu.serial, &fields), "runner-up replaced the input before selection");
+      gpu.Submit();
+      audit.TakeFeedback(feedback);
+      Check(feedback.accepted_motion == (frame == LAST ? 102u : 0u), "other motion comparison");
+    }
+    std::swap(velocity, alternate);
+    draw(LAST + 1);
+    auto* promoted = record(102, LAST + 2, LAST + 1, gpu.serial);
+    Check(promoted && audit.SelectedMotion() == 102 && audit.Pairs() == policy::kMinAuditPairs,
+          "binding the selected alternative must restore its own proof");
+    verify(promoted);
+    Check(audit.TakeFeedback(feedback) && feedback.standing_motion == 102 && !audit.TakeFeedback(feedback),
+          "one standing feedback per input");
+
+    // A depth-only pass votes on the same image's edge alignment. The
+    // second field has real edges, the first is a constant depth surface.
+    audit = {};
+    auto plain = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R32_FLOAT);
+    auto bands = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R32_FLOAT);
+    auto one = gpu.CreateTextureTransfer(plain.Get());
+    auto two = gpu.CreateTextureTransfer(bands.Get());
+    std::vector<float> z(WIDTH * HEIGHT, .5f);
+    upload(plain.Get(), one, z, WIDTH * 4);
+    for (UINT i = 0; i < WIDTH * HEIGHT; ++i) {
+      const UINT row = i / WIDTH / 2;
+      const bool high = row >= 10 && row < 90 && ((row - 10) / 16) % 2 == 0;
+      pixels[i] = high ? 0xffffffffu : 0xff000000u;
+      z[i] = high ? .75f : .25f;
+    }
+    upload(bands.Get(), two, z, WIDTH * 4);
+    upload(color.Get(), picture, pixels, WIDTH * 4);
+    fields = {.depth = {plain.Get(), 201, DXGI_FORMAT_R32_FLOAT, WIDTH, HEIGHT},
+              .other_depth = {bands.Get(), 202, DXGI_FORMAT_R32_FLOAT, WIDTH, HEIGHT}};
+    for (UINT frame = 0; frame <= policy::kMinAuditPairs; ++frame) {
+      if (frame == policy::kMinAuditPairs) fields.other_depth = {};
+      Check(!record(0, frame + 1, frame, gpu.serial, &fields) && audit.SelectedDepth() == 201,
+            "depth comparison replaced this frame's bound input");
+      gpu.Submit();
+      audit.TakeFeedback(feedback);
+      Check(feedback.accepted_depth == (frame == policy::kMinAuditPairs ? 202u : 0u) && !feedback.accepted_motion,
+            "depth selection without motion");
+    }
+    std::printf("WARP BridgeMotion dual=1 motion=promoted depth=edges-only\n");
   }
+}
+// Upstream live_compose_warp_test.cpp: a follower agrees with still
+// and disagrees with the moving camera. Neither a whole-image proof nor
+// treating X == 0 as an Unreal marker could recover these vertical vectors.
+void CheckMovers(d3d12_test::Gpu& gpu) {
+  namespace backend = renodx::addons::dlss5::temporal_backend;
+  auto color = gpu.Texture(WIDTH, HEIGHT);
+  auto motion = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R16G16_FLOAT);
+  auto depth = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R32_FLOAT);
+  auto picture = gpu.CreateTextureTransfer(color.Get());
+  auto vectors = gpu.CreateTextureTransfer(motion.Get());
+  auto z = gpu.CreateTextureTransfer(depth.Get());
+  std::vector<uint32_t> pixels(WIDTH * HEIGHT), encoded(pixels.size());
+  std::vector<float> values(pixels.size());
+  for (UINT i = 0; i < WIDTH * HEIGHT; ++i) {
+    const auto x = i % WIDTH;
+    pixels[i] = (x & 4) ? 0xffffffffu : 0xff000000u;
+    if (x >= 32 && x < 160) encoded[i] = UINT(XMConvertFloatToHalf(-4.f / HEIGHT)) << 16;
+    // The selected half-size Z viewport starts in the right half. Padding
+    // predicts no motion. A wrong origin cannot meet the camera-cost floor.
+    values[i] = x >= WIDTH / 2 ? .25f : 0.f;
+  }
+  constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
+  const auto upload = [&](auto* plane, auto& transfer, const auto& bytes) {
+    gpu.Transition(plane, common, D3D12_RESOURCE_STATE_COPY_DEST);
+    gpu.UploadTexture(plane, transfer, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size() * 4, WIDTH * 4);
+    gpu.Transition(plane, D3D12_RESOURCE_STATE_COPY_DEST, common);
+  };
+  upload(color.Get(), picture, pixels);
+  upload(motion.Get(), vectors, encoded);
+  upload(depth.Get(), z, values);
+
+  bridge::MotionAudit12 audit;
+  backend::SceneMotionDx12 camera{.camera = {1.f, 0.f, 32.f / WIDTH, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 0.f}};
+  bridge::MotionAlternates12 inputs{.depth = {.resource = depth.Get(), .format = DXGI_FORMAT_R32_FLOAT,
+      .width = WIDTH / 2, .height = HEIGHT, .state = common, .x = WIDTH / 2}};
+  backend::SparseMotionDx12 sparse;
+  const auto record = [&](UINT n) {
+    auto* result = audit.Record(gpu.device.Get(), gpu.list.Get(), color.Get(), motion.Get(), 91, n, n - 1,
+        n % bridge::SLOT_COUNT, gpu.serial, gpu.serial + 1, WIDTH, HEIGHT, common, common, DXGI_FORMAT_R16G16_FLOAT,
+        ::scene_feed::engine_motion::Family::eFromSoftware, &sparse, &inputs);
+    if (result) {
+      Check(sparse.packed == motion.Get() && sparse.empty == backend::SparseMotionDx12::Empty::XY_ZERO
+            && sparse.scale_x == -float(HEIGHT) && sparse.scale_y == -float(HEIGHT), "keep the proven sparse reading");
+    }
+    return result;
+  };
+  for (UINT n = 1; n <= policy::kMinMoverPairs + 2; ++n) {
+    if (n == 3) inputs.camera = &camera;
+    Check(!record(n), "missing camera cannot vote for the sparse reading");
+    gpu.Submit();
+  }
+  auto* result = record(policy::kMinMoverPairs + 3);
+  Check(result && audit.ByMovers() && !audit.Pairs(), "prove the sparse game reading beside the camera");
+  auto copy = gpu.CreateTextureTransfer(result);
+  gpu.Transition(result, common, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  gpu.RecordTextureReadback(result, copy);
+  gpu.Transition(result, D3D12_RESOURCE_STATE_COPY_SOURCE, common);
+  gpu.Submit();
+  const auto bytes = gpu.ReadTexture(copy);
+  std::array<uint16_t, 2> uv{};
+  std::memcpy(uv.data(), bytes.data() + (80 * WIDTH + 100) * 4, 4);
+  Check(XMConvertHalfToFloat(uv[0]) == 0.f && std::abs(XMConvertHalfToFloat(uv[1]) * HEIGHT - 4.f) < .01f, "valid vertical motion");
+  // Submit just the adjacent seed and watch frames, with a gap between
+  // windows. Only that pair contributes one more camera comparison.
+  for (UINT window = 1; window <= policy::kWatchWindowPairs; ++window) {
+    const auto n = window * policy::kWatchEveryFrames;
+    record(n);
+    gpu.Submit();
+    Check(record(n + 1), "deliver sparse motion during watch");
+    gpu.Submit();
+  }
+  inputs.camera = nullptr;
+  Check(record(policy::kWatchEveryFrames * policy::kWatchWindowPairs + 2) && audit.ByMovers()
+        && audit.WatchWindows() == 1, "watch sparse motion without a new camera gate");
+  gpu.Submit();
+  std::printf("WARP BridgeMotion movers=proven watch=1 vertical=preserved depth=offset\n");
 }
 }  // namespace
 
@@ -283,6 +410,7 @@ int main(int argc, char** argv) {
       layer->EnableDebugLayer();
     }
     d3d12_test::Gpu gpu(false, WIDTH, HEIGHT);
+    CheckMovers(gpu);
     Exercise(gpu, DXGI_FORMAT_R16G16_FLOAT);
     Exercise(gpu, DXGI_FORMAT_R16G16_FLOAT, true);
     Exercise(gpu, DXGI_FORMAT_R32G32_FLOAT);

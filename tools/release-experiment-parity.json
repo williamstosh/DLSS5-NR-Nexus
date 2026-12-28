@@ -212,7 +212,7 @@
         ["temporal/scene_audit_dx11.hpp", "camera = resolve_camera(output->phase_orientation_known, output->phase_flipped);"],
         ["temporal/scene_audit_dx11.hpp", "const bool have_phase = want_motion && proven && output->phase_orientation_known"],
         ["temporal/scene_audit_dx11.hpp", "output->raw_includes_jitter = trial.convention.IncludesJitter().value_or(false);"],
-        ["temporal/scene_audit_dx11.hpp", "bool publish = output->convention_known && (!output->raw_includes_jitter || phase_pair)"],
+        ["temporal/scene_audit_dx11.hpp", "bool publish = usable && (!output->raw_includes_jitter || phase_pair)"],
         ["shaders/scene_audit_decode.cs_5_0.hlsl", "float2 delta = raw - (AUDIT_REMOVE_PHASE ? AUDIT_JITTER_UV : 0);"],
         ["shaders/scene_audit_decode.cs_5_0.hlsl", "sums.InterlockedAdd(0u, nativeCount, was);"],
         ["temporal/scene_audit_dx11.hpp", "receipts_.Submit(context);"],
