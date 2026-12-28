@@ -377,7 +377,7 @@ inline void OnConstantDestroy(reshade::api::device* device, reshade::api::resour
 inline void OnConstantMap(reshade::api::device* device, reshade::api::resource resource, uint64_t, uint64_t,
                           reshade::api::map_access access, void**) noexcept {
   if (access != reshade::api::map_access::read_only) {
-    VisitCamera(device, nullptr, [&](auto& vertex) { vertex.buffers.Invalidate(resource, &vertex.draws); });
+    VisitCamera(device, nullptr, [&](auto& vertex) { vertex.buffers.Invalidate(resource, &vertex.draws, true); });
     constants.Invalidate(resource.handle, ConstantSource::MAP);
   }
 }

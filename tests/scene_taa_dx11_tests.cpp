@@ -383,6 +383,11 @@ void CheckIndependentDepth(ID3D11DeviceContext* context) {
     Check(fields && fields->depth && !frame.projection.reversed && frame.projection.camera.world_to_clip[3] == 2 * fx
               && !graph::window.tracker->depth_source.vertex,
           "forward-Z projection belongs to the drawn depth and observation stops on demand");
+#if defined(NR_NEXUS_DEV_CONTROL)
+    const auto& vs = frame.trace.depth.camera;
+    Check(vs.armed && vs.selected && vs.from_saved && (vs.bound_slots & 2) && (vs.readable_slots & 2)
+              && vs.slot == 1 && vs.max_bytes >= sizeof(matrices), "depth copy keeps the contributing VS upload");
+#endif
   }
   upload();
   Check(!present(true, true), "a color-only interval has no previous depth");

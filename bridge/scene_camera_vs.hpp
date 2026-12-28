@@ -42,6 +42,7 @@ struct Tally {
   struct Evidence {
     bool armed = false, bound = false, readable = false, selected = false, from_saved = false;
     uint32_t copied = 0, slot = 0, offset = 0;
+    uint32_t bound_slots = 0, mapped_slots = 0, readable_slots = 0, max_bytes = 0;
   };
   mutable Evidence evidence;
 #endif
@@ -54,6 +55,9 @@ class Observer {
   struct Buffer {
     uint32_t bytes = 0, first = 0, end = 0, drawn_slots = 0;
     uint64_t written = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    bool mapped_write = false;
+#endif
   };
   struct Binding {
     uint64_t resource = 0;
@@ -193,11 +197,14 @@ class Observer {
     if (initial) Update(resource, 0, desc.buffer.size, initial->data);
   }
 
-  void Invalidate(api::resource resource, Tally* tally = nullptr) noexcept {
+  void Invalidate(api::resource resource, Tally* tally = nullptr, [[maybe_unused]] bool mapped_write = false) noexcept {
     if (!store_) return;
     if (const auto it = store_->buffers.find(resource.handle); it != store_->buffers.end()) {
       BeforeWrite(it->second, tally);
       it->second.written = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+      it->second.mapped_write = mapped_write;
+#endif
     }
   }
 
@@ -208,6 +215,9 @@ class Observer {
     auto& b = it->second;
     BeforeWrite(b, tally);
     b.written = 0;
+#if defined(NR_NEXUS_DEV_CONTROL)
+    b.mapped_write = false;
+#endif
     if (!data || offset >= b.bytes) return;
     if (size == UINT64_MAX) size = b.bytes - offset;
     if (size < 64 || size > b.bytes - offset || (offset | size) % 16) return;
@@ -244,7 +254,12 @@ class Observer {
     for (std::size_t i = 0; i < slots_.size(); ++i) {
       const auto& s = slots_[i];
 #if defined(NR_NEXUS_DEV_CONTROL)
-      tally.evidence.bound |= s.buffer != nullptr;
+      if (s.buffer) {
+        tally.evidence.bound = true;
+        tally.evidence.bound_slots |= 1u << i;
+        if (s.buffer->mapped_write) tally.evidence.mapped_slots |= 1u << i;
+        tally.evidence.max_bytes = (std::max)(tally.evidence.max_bytes, (s.end - s.first) * 4);
+      }
 #endif
       if (!s.buffer || s.buffer->written <= store_->invalid_through) continue;
       const auto& b = *s.buffer;
@@ -253,6 +268,7 @@ class Observer {
       if (end < first + 16) continue;
 #if defined(NR_NEXUS_DEV_CONTROL)
       tally.evidence.readable = true;
+      tally.evidence.readable_slots |= 1u << i;
 #endif
       auto& slot = tally.slots[i];
       auto& run = slot.current;

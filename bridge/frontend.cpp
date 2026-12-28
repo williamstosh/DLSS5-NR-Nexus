@@ -610,18 +610,23 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
         accepted = submit_current(immediate, displayed, candidate, source_depth_dx11, fields ? &*fields : nullptr);
 #if defined(NR_NEXUS_DEV_CONTROL)
         const auto& trace = scene_interval.trace;
-        if (trace.observation ? trace.observation % 60 == 1 : output->attempts % 240 == 0) {
+        // Rotate across source phases when Carrier keeps every second or third frame.
+        if (trace.observation ? trace.observation % 61 == 1 : output->attempts % 240 == 0) {
           const auto& d = trace.depth;
-          char text[512];
+          const auto& vs = d.camera;
+          char text[768];
           std::snprintf(text, sizeof(text),
               "NR-BRIDGE scene11 sequence=%llu demand=%u discover=%u source=%u observation=%llu "
               "targets=%u bound=%u draws=%u picked=%u invalid=%u copied=%u visible=%u visited=%u "
-              "partial=%u tied=%u graph=%s matched=%u normalized=%u posted=%u",
+              "partial=%u tied=%u graph=%s matched=%u normalized=%u posted=%u "
+              "preclear=%u vs_armed=%u vs_bound=%x vs_map=%x vs_read=%x vs_bytes=%u vs_saved=%u vs_pick=%u vs_slot=%u vs_offset=%u",
               sink.CurrentSequence(), unsigned(sink.RequestedDepth()), unsigned(discover), unsigned(bool(candidate)),
               trace.observation, d.targets, unsigned(d.bound), d.draws, unsigned(d.picked), unsigned(d.invalid),
               unsigned(d.copied), unsigned(d.visible), trace.visited, unsigned(trace.partial), unsigned(trace.tied),
               !trace.observation ? "idle" : *trace.reason ? trace.reason : "complete",
-              unsigned(trace.matched), unsigned(fields && fields->depth), unsigned(accepted));
+              unsigned(trace.matched), unsigned(fields && fields->depth), unsigned(accepted),
+              unsigned(d.pre_clear), unsigned(vs.armed), vs.bound_slots, vs.mapped_slots, vs.readable_slots,
+              vs.max_bytes, unsigned(vs.from_saved), unsigned(vs.selected), vs.slot, vs.offset);
           reshade::log::message(Level::info, text);
         }
 #endif

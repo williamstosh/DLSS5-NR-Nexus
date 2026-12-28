@@ -185,6 +185,7 @@ class Diagnostics {
                                   R"("submitted_qpc":{},"presented_qpc":{},"display_epoch":{},"present_result":{},)"
                                   R"("metadata_kind":{},"metadata_result":{},"metadata_temporal":{},)"
                                   R"("mastering_max_nits":{},"client_width":{},"client_height":{},)"
+                                  R"("source_depth":{},"source_depth_camera":{},)"
                                   R"("visible":{},"editing":{},"redraw":{},"gpu_copy_us":{})",
                                   frame.sequence, frame.ready_value, metric(frame.source_qpc > 0, frame.source_qpc),
                                   metric(frame.input_qpc > 0, frame.input_qpc), frame.input_ping,
@@ -199,7 +200,9 @@ class Diagnostics {
                                   sample.display_epoch, sample.present_result, static_cast<uint32_t>(frame.hdr.kind),
                                   sample.metadata_result, sample.metadata_temporal,
                                   metric(frame.hdr.kind == HdrMetadataKind::HDR10, frame.hdr.value.MaxMasteringLuminance),
-                                  sample.client_width, sample.client_height, sample.visible, sample.editing, sample.redraw,
+                                  sample.client_width, sample.client_height, frame.depth.texture != 0,
+                                  frame.depth.texture && static_cast<bool>(frame.depth.camera),
+                                  sample.visible, sample.editing, sample.redraw,
                                   metric(std::isfinite(sample.gpu_copy_us) && sample.gpu_copy_us >= 0, sample.gpu_copy_us)))) {
             return fail();
           }

@@ -34,6 +34,9 @@ struct DepthImage {
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   bool reversed = false, decoded = false;
   bridge::SceneProjection camera;
+#if defined(NR_NEXUS_DEV_CONTROL)
+  bridge::camera_vs::Tally::Evidence camera_evidence;
+#endif
 };
 
 namespace depth_policy = ::scene_feed::live_policy;
@@ -89,6 +92,12 @@ class DepthSource {
     context->CopySubresourceRegion(image.copy.Get(), 0, 0, 0, 0, source_.Get(), 0, nullptr);
     image.reversed = direction_.reversed;
     image.camera = vertex ? vertex->buffers.Pick(vertex->draws) : bridge::SceneProjection{};
+#if defined(NR_NEXUS_DEV_CONTROL)
+    // A clear ends the draw tally before Present can report it.
+    image.camera_evidence = vertex ? vertex->draws.evidence : bridge::camera_vs::Tally::Evidence{};
+    image.camera_evidence.armed = !!vertex;
+    image.camera_evidence.selected = static_cast<bool>(image.camera);
+#endif
     image.decoded = false;
     return true;
   }
@@ -136,7 +145,8 @@ class DepthSource {
 #if defined(NR_NEXUS_DEV_CONTROL)
   struct Observation {
     uint32_t targets = 0, draws = 0;
-    bool bound = false, picked = false, visible = false, invalid = false, copied = false;
+    bool bound = false, picked = false, visible = false, invalid = false, copied = false, pre_clear = false;
+    bridge::camera_vs::Tally::Evidence camera;
   } observation;
 #endif
 
@@ -229,7 +239,8 @@ class DepthSource {
     owner = context;
 #if defined(NR_NEXUS_DEV_CONTROL)
     observation = {.targets = static_cast<uint32_t>(count), .bound = !!selected_, .picked = selected_ && selected_ == picked,
-                   .visible = !!displayed_depth, .invalid = invalid_, .copied = copied_};
+                   .visible = !!displayed_depth, .invalid = invalid_, .copied = copied_, .pre_clear = copied_ && !capture};
+    if (copied_) observation.camera = image.camera_evidence;
     for (size_t i = 0; i < count; ++i) {
       if (uses[i].key == selected_) observation.draws = uses[i].draws;
     }
