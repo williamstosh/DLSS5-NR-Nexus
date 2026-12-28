@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <span>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -28,7 +29,7 @@ namespace policy = ::scene_feed::live_policy;
 
 // Adapted from MFG Unlocker 1.8.2 ReadSceneCamera/ChooseCamera (Michael
 // Robles, MIT). Only CPU uploads are readable here. Count actual VS bindings
-// in the chosen depth interval, never a pointer into the game's mapped data.
+// in the chosen depth interval. A CPU mapping is valid only until Unmap.
 inline constexpr uint32_t kSlots = 14;  // D3D10/11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT
 struct Tally {
   struct Run {
@@ -55,9 +56,14 @@ struct Tally {
 
 // Per source device. All calls run under the existing depth observer lock.
 class Observer {
+  struct Mapping {
+    const void* data = nullptr;
+    uint64_t offset = 0, bytes = 0;
+  };
   struct Buffer {
     uint32_t bytes = 0, first = 0, end = 0, drawn_slots = 0;
     uint64_t written = 0, revision = 0;
+    Mapping mapping;
 #if defined(NR_NEXUS_DEV_CONTROL)
     bool mapped_write = false;
 #endif
@@ -85,6 +91,8 @@ class Observer {
     policy::SceneCamera camera;
   };
   mutable Location known_;
+  policy::CameraOffsets offsets_;
+  Location sampled_;
 
   static const void* Key(uint64_t id) noexcept {
     return reinterpret_cast<const void*>(static_cast<uintptr_t>(id));
@@ -162,8 +170,11 @@ class Observer {
     Unbind();
     need_bindings_ = true;
     known_ = {};
+    sampled_ = {};
+    offsets_ = {};
     if (store_) {
       store_->invalid_through = store_->copies.Writes();
+      for (auto& [key, buffer] : store_->buffers) buffer.mapping = {};
       store_->retained = {};
     }
   }
@@ -209,6 +220,7 @@ class Observer {
     if (const auto it = store_->buffers.find(resource.handle); it != store_->buffers.end()) {
       BeforeWrite(it->second, tally);
       it->second.written = 0;
+      it->second.mapping = {};
       it->second.revision = ++store_->revision;
 #if defined(NR_NEXUS_DEV_CONTROL)
       it->second.mapped_write = mapped_write;
@@ -223,6 +235,7 @@ class Observer {
     auto& b = it->second;
     BeforeWrite(b, tally);
     b.written = 0;
+    b.mapping = {};
     b.revision = ++store_->revision;
 #if defined(NR_NEXUS_DEV_CONTROL)
     b.mapped_write = false;
@@ -237,6 +250,23 @@ class Observer {
     b.first = static_cast<uint32_t>(offset / sizeof(float));
     b.end = b.first + (std::min)(floats, ::scene_feed::ConstantCopies::kMostFloats);
     b.written = store_->copies.Writes();
+  }
+
+  // MFG Unlocker live_d3d11.cpp ViewMapped/ViewUnmapping (Michael Robles,
+  // MIT). ReShade calls Unmap before releasing the game's CPU mapping.
+  void Map(api::resource resource, uint64_t offset, uint64_t bytes, const void* data, Tally* tally) noexcept {
+    Invalidate(resource, tally, true);
+    if (!store_ || !data) return;
+    const auto it = store_->buffers.find(resource.handle);
+    if (it != store_->buffers.end()) it->second.mapping = {data, offset, bytes};
+  }
+
+  void Unmap(api::resource resource, Tally* tally) noexcept {
+    if (!store_) return;
+    const auto it = store_->buffers.find(resource.handle);
+    if (it == store_->buffers.end()) return;
+    const auto mapped = std::exchange(it->second.mapping, Mapping{});
+    if (mapped.data) Update(resource, mapped.offset, mapped.bytes, mapped.data, tally);
   }
 
   void Bind(const api::descriptor_table_update& update) noexcept {
@@ -256,6 +286,27 @@ class Observer {
       slot = {r.buffer.handle, &it->second, static_cast<uint32_t>(r.offset / 4),
               static_cast<uint32_t>((r.offset + size) / 4)};
     }
+  }
+
+  api::resource BoundResource(uint32_t slot) const noexcept {
+    return {slot < kSlots ? slots_[slot].resource : 0};
+  }
+
+  uint64_t BoundRevision(uint32_t slot) const noexcept {
+    const auto* buffer = slot < kSlots ? slots_[slot].buffer : nullptr;
+    return buffer && buffer->written > store_->invalid_through ? buffer->written : 0;
+  }
+
+  // Starts at the actual binding, even on a ranged UBO. The returned span
+  // borrows ConstantCopies and must be consumed before the next upload.
+  std::span<const float> Bound(uint32_t slot) const noexcept {
+    if (!BoundRevision(slot)) return {};
+    const auto& s = slots_[slot];
+    const auto& b = *s.buffer;
+    if (s.first < b.first || s.first >= b.end) return {};
+    const uint32_t count = (std::min)(s.end, b.end) - s.first;
+    const auto* data = Read({s.resource, b.written, s.first - b.first, count, 1});
+    return data ? std::span<const float>(data, count) : std::span<const float>{};
   }
 
   template <typename Missing = std::nullptr_t>
@@ -314,6 +365,22 @@ class Observer {
   Layout Learned() const noexcept {
     const auto& view = known_.camera;
     return view.found ? Layout{known_.slot, known_.relative + view.offset, view.form, view.columns} : Layout{};
+  }
+
+  // SceneCameraAt has already removed the two pixel offsets from the
+  // projection. Follow the same location over time to distinguish a lens
+  // shift from moving samples, including a genuine zero phase.
+  bool Jitter(std::array<float, 2>& uv) noexcept {
+    const auto& view = known_.camera;
+    if (!view.found || !known_.width || !known_.height) return false;
+    if (sampled_.slot != known_.slot || sampled_.width != known_.width || sampled_.height != known_.height
+        || sampled_.relative + sampled_.camera.offset != known_.relative + view.offset
+        || sampled_.camera.columns != view.columns || sampled_.camera.form != view.form) offsets_ = {};
+    sampled_ = known_;
+    offsets_.Add(view.jitterX, view.jitterY);
+    if (!offsets_.Known()) return false;
+    uv = {view.jitterX / known_.width, view.jitterY / known_.height};
+    return true;
   }
 
   template <typename Visit>

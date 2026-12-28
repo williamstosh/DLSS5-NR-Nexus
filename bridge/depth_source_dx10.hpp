@@ -526,6 +526,16 @@ inline void End(api::device* device, uint64_t ticket) noexcept {
 }
 }  // namespace internal
 
+// The upload span is borrowed under the observer lock. Read only CPU
+// values here, and defer all rendering until the visitor has returned.
+template <typename Read>
+void ReadCamera(api::command_list* list, Read read) noexcept {
+  if (!list || !core::Observer::camera_users.load(std::memory_order_acquire)) return;
+  internal::Observe(list->get_device(), list, [&](internal::Owner& owner) {
+    if (owner.events.ObservingCamera()) read(std::as_const(owner.events.camera));
+  });
+}
+
 // Bindings, depth state and viewport changes continue to arrive even when
 // draw evidence is idle. The first request only arms the next full frame.
 class PresentScope {
@@ -578,7 +588,7 @@ inline void Events(bool install, bool source = false, [[maybe_unused]] bool diag
 #else
   if (install && !source) return;
 #endif
-  if (install ? source : source_enabled) core::CameraEvents<internal::CAMERA_OWNER>::Events(install);
+  if (install ? source : source_enabled) core::CameraEvents<internal::CAMERA_OWNER, true>::Events(install);
   enabled = install;
   source_enabled = install && source;
 #define NR_DEPTH10_EVENT(event, callback) \

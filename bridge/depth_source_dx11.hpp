@@ -203,6 +203,8 @@ struct Candidate {
   bool snapshot = false;
   SceneProjection camera;
   camera_vs::Sample11 sample;
+  std::array<float, 2> jitter{};
+  bool jitter_known = false;
   explicit operator bool() const noexcept { return texture != nullptr; }
 };
 
@@ -233,6 +235,8 @@ struct SnapshotPlan {
   Microsoft::WRL::ComPtr<ID3D11Texture2D> image;
   SceneProjection camera;
   camera_vs::Sample11 sample;
+  std::array<float, 2> jitter{};
+  bool jitter_known = false;
 };
 
 // Pause the entire source path, including the copy scheduled one frame
@@ -343,6 +347,7 @@ class Observer {
 
   void CaptureCamera(SnapshotPlan& plan, bool pre_clear = false) noexcept {
     plan.camera = camera.Pick(camera_draws_);
+    plan.jitter_known = plan.camera && camera.Jitter(plan.jitter);
     if (looks_ && camera_draws_.width) {
       plan.sample = looks_->Finish(camera, camera_draws_.width, camera_draws_.height, static_cast<bool>(plan.camera), pre_clear);
     }
@@ -408,6 +413,14 @@ class Observer {
 
   void UpdateCamera(api::resource resource, uint64_t offset, uint64_t size, const void* data) noexcept {
     if (ObservingCamera()) camera.Update(resource, offset, size, data, &camera_draws_);
+  }
+
+  void MapCamera(api::resource resource, uint64_t offset, uint64_t bytes, const void* data) noexcept {
+    if (ObservingCamera()) camera.Map(resource, offset, bytes, data, &camera_draws_);
+  }
+
+  void UnmapCamera(api::resource resource) noexcept {
+    if (ObservingCamera()) camera.Unmap(resource, &camera_draws_);
   }
 
   void InvalidateCamera(api::resource resource) noexcept {
@@ -849,18 +862,20 @@ class Observer {
       sample.borrowed = true;
       return {std::move(sample.plan.image), receipt.generation, sample.cleared.reversed,
               sample.cleared.min_depth, sample.cleared.max_depth, true,
-              motion ? sample.plan.camera : SceneProjection{}, motion ? sample.plan.sample : camera_vs::Sample11{}};
+              motion ? sample.plan.camera : SceneProjection{}, motion ? sample.plan.sample : camera_vs::Sample11{},
+              sample.plan.jitter, motion && sample.plan.jitter_known};
     }
     if (!sample.texture || !sample.Eligible()) return {};
     sample.borrowed = true;
     return {std::move(sample.texture), receipt.generation, sample.activity.comparisons == 2,
-            0, 1, false, motion ? sample.plan.camera : SceneProjection{}, motion ? sample.plan.sample : camera_vs::Sample11{}};
+            0, 1, false, motion ? sample.plan.camera : SceneProjection{}, motion ? sample.plan.sample : camera_vs::Sample11{},
+            sample.plan.jitter, motion && sample.plan.jitter_known};
   }
 };
 
 // D3D10 installs its Map callbacks at buffer creation. Register once with
 // depth export, retain only buffer extents until a consumer requests motion.
-template <auto Visit>
+template <auto Visit, bool MirrorUploads = false>
 struct CameraEvents {
   static void Init(api::device* device, const api::resource_desc& desc, const api::subresource_data* data,
                    api::resource_usage, api::resource resource) noexcept {
@@ -879,12 +894,21 @@ struct CameraEvents {
     return false;
   }
 
-  static void Map(api::device* device, api::resource buffer, uint64_t, uint64_t,
-                  api::map_access access, void**) noexcept {
+  static void Map(api::device* device, api::resource buffer, uint64_t offset, uint64_t bytes,
+                  api::map_access access, void** data) noexcept {
     if (access == api::map_access::read_only || !Observer::camera_users.load(std::memory_order_acquire)) return;
     Visit(device, nullptr, [&](Observer& owner) {
-      owner.InvalidateCamera(buffer);
+      if constexpr (MirrorUploads) {
+        owner.MapCamera(buffer, offset, bytes, access == api::map_access::write_discard && data ? *data : nullptr);
+      } else {
+        owner.InvalidateCamera(buffer);
+      }
     });
+  }
+
+  static void Unmap(api::device* device, api::resource buffer) noexcept {
+    if (!Observer::camera_users.load(std::memory_order_acquire)) return;
+    Visit(device, nullptr, [&](Observer& owner) { owner.UnmapCamera(buffer); });
   }
 
   static bool Copy(api::command_list* list, api::resource, uint64_t, api::resource dest, uint64_t, uint64_t) noexcept {
@@ -909,12 +933,14 @@ struct CameraEvents {
       reshade::register_event<reshade::addon_event::init_resource>(&Init);
       reshade::register_event<reshade::addon_event::update_buffer_region>(&Update);
       reshade::register_event<reshade::addon_event::map_buffer_region>(&Map);
+      if constexpr (MirrorUploads) reshade::register_event<reshade::addon_event::unmap_buffer_region>(&Unmap);
       reshade::register_event<reshade::addon_event::copy_buffer_region>(&Copy);
       reshade::register_event<reshade::addon_event::push_descriptors>(&Bind);
     } else {
       reshade::unregister_event<reshade::addon_event::init_resource>(&Init);
       reshade::unregister_event<reshade::addon_event::update_buffer_region>(&Update);
       reshade::unregister_event<reshade::addon_event::map_buffer_region>(&Map);
+      if constexpr (MirrorUploads) reshade::unregister_event<reshade::addon_event::unmap_buffer_region>(&Unmap);
       reshade::unregister_event<reshade::addon_event::copy_buffer_region>(&Copy);
       reshade::unregister_event<reshade::addon_event::push_descriptors>(&Bind);
     }
