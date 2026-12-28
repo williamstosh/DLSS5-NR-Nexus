@@ -19,19 +19,7 @@ Texture2D<float> NativeDepth : register(t17);
 Texture2D<float4> CurrentSource : register(t18);
 Texture2D<float4> PreviousSource : register(t19);
 
-// A temporal guide may occupy only a subrectangle of a reusable image.
-// LinearClamp stops at allocation edges, not at the last active texel.
-float2 GuideSampleUV(float2 uv, float4 view, uint2 extent) {
-  const float2 half_texel = 0.5 / float2(extent);
-  return clamp(uv * view.xy + view.zw, view.zw + half_texel, view.zw + view.xy - half_texel);
-}
-
-float2 DepthSampleUV(float2 uv) {
-  if (all(depth_view.xy == 1.0)) return uv + depth_view.zw;
-  uint2 size;
-  NativeDepth.GetDimensions(size.x, size.y);
-  return GuideSampleUV(uv, depth_view, size);
-}
+#include "temporal_depth_view.hlsli"
 
 float2 MotionSampleUV(float2 uv) {
   if (all(motion_view.xy == 1.0)) return uv + motion_view.zw;

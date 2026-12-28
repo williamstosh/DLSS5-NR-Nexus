@@ -3834,7 +3834,7 @@ inline void RecordStandaloneD3DSource(reshade::api::command_queue* queue, reshad
               frame.source_generation, frame.source_sequence}
           || observed_depth.Input() != frame.native_depth) return false;
       confirmed_scene_depth = observed_depth.Retain();
-      SceneDepthTurn12::BindPhase(stream, frame);
+      depth_turn.BindPhase(stream, frame);
     }
     // Preserve motion history for the estimator. Only the DLAA edit needs
     // to forget its prior depth convention when switching to/from a plane.

@@ -767,6 +767,7 @@ int Run(Session* session, SceneSlot* extension) {
         ? extension[selected].other : SceneSample{};
     auto& facts = packet.facts;
     facts = other.facts;
+    facts.depth_flipped = false;
 #if defined(NR_NEXUS_DEV_CONTROL)
     copy.scene_sample.source_game_reset = facts.reset;
     copy.scene_sample.source_jitter_known = facts.jitter_known;
@@ -875,6 +876,12 @@ int Run(Session* session, SceneSlot* extension) {
                              vectors ? raw.width : route.width, vectors ? raw.height : route.height,
                              D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON, raw.format,
                              static_cast<::scene_feed::engine_motion::Family>(frame.motion_family), &sparse, &choices);
+      facts.depth_flipped = choices.depth.resource && audit.DepthRows(choices.depth.key).flipped;
+      // Only a phase measured on the depth camera follows D. Explicit
+      // SDK phases and our screen-space viewport shift already follow C.
+      if (facts.depth_flipped && scene.fields.jitter_known == 1 && !facts.jitter_declared) {
+        scene.fields.jitter_v = -scene.fields.jitter_v;
+      }
       if (extension) audit.TakeFeedback(input.feedback);
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -954,6 +961,7 @@ int Run(Session* session, SceneSlot* extension) {
       copy.scene_sample.depth_reversed = view.history.reversed != 0;
       copy.scene_sample.depth_reversed_known = facts.reversed_known;
       copy.scene_sample.depth_bottom_up = facts.bottom_up;
+      copy.scene_sample.depth_flipped = facts.depth_flipped;
       copy.scene_sample.source_jitter_declared = facts.jitter_declared;
       copy.scene_sample.source_jitter_mixed = facts.jitter_mixed;
       copy.scene_sample.hudless = extra.hudless != nullptr;

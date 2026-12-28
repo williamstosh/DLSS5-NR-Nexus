@@ -18,10 +18,12 @@ struct Picture {
   uint32_t left = 0, top = 0, width = 0, height = 0;
   bool jitter = false;
   float u = 0, v = 0;
+  bool mirrored = false;
 
   bool Follows(const Picture& previous) const noexcept {
     return discovery == previous.discovery && generation == previous.generation && sequence == previous.sequence + 1
-        && left == previous.left && top == previous.top && width == previous.width && height == previous.height;
+        && left == previous.left && top == previous.top && width == previous.width && height == previous.height
+        && mirrored == previous.mirrored;
   }
 };
 
@@ -41,7 +43,7 @@ feed::live::SceneCapture Capture(const FrameDx12& frame, const SceneMotionDx12* 
     if (capture.depthRead != DXGI_FORMAT_UNKNOWN
         && Region(static_cast<uint32_t>(desc.Width), frame.depth_view_offset_x, frame.depth_view_scale_x,
                   capture.depthLeft, capture.depthWidth)
-        && Region(desc.Height, frame.depth_view_offset_y, frame.depth_view_scale_y, capture.depthTop, capture.depthHeight)) {
+        && Region(desc.Height, frame.depth_view_offset_y, std::abs(frame.depth_view_scale_y), capture.depthTop, capture.depthHeight)) {
       capture.depth = frame.native_depth;
       capture.depthFresh = true;
       capture.reversedKnown = !(flags & SCENE_COMPOSE_DEPTH_DIRECTION_UNKNOWN);
@@ -370,7 +372,8 @@ bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const S
       cropped ? frame.visible_x : 0u, cropped ? frame.visible_y : 0u,
       cropped ? frame.visible_width : static_cast<uint32_t>(desc.Width), cropped ? frame.visible_height : desc.Height,
       frame.native_jitter_known && std::isfinite(frame.native_jitter_u) && std::isfinite(frame.native_jitter_v),
-      frame.native_jitter_u, frame.native_jitter_v};
+      frame.native_jitter_u, frame.native_jitter_v,
+      capture.depth ? frame.depth_view_scale_y < 0.f : state.previous.mirrored};
   const bool follows = !frame.reset && !state.recorded && current.Follows(state.previous);
   if (!follows) {
     state.engine.ResetHistory(true);
@@ -384,12 +387,14 @@ bool SceneComposer::Record(ID3D12Device* device, const FrameDx12& frame, const S
   const auto& settings = options ? *options : (flags & SCENE_COMPOSE_PICTURE_LAYERS) ? with_layers : defaults;
   feed::compose::Inputs inputs;
   inputs.scene = &capture;
+  inputs.depthFlipped = capture.depth && current.mirrored;
   inputs.color = frame.color;
   inputs.colorState = frame.color_state;
   inputs.colorLeft = current.left;
   inputs.colorTop = current.top;
   inputs.colorWidth = current.width;
   inputs.colorHeight = current.height;
+  if (inputs.depthFlipped && source.lens.turn_known) policy::MirrorCameraTurn(source.lens.turn);
   state.schedule.Prepare(state.engine, capture, source, settings, current, desc.Format,
                          frame.reset, inputs);
   if (capture.velocityFresh) {

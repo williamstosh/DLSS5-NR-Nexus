@@ -37,6 +37,7 @@ RWByteAddressBuffer RestartBudget : register(u3);
 SamplerState LinearClamp : register(s0);
 
 #include "temporal_analysis_color.hlsli"
+#include "temporal_depth_view.hlsli"
 #include "amd_flow_contour_gate.hlsli"
 #include "amd_flow_contour_solve.hlsli"
 #include "amd_flow_search_budget.hlsli"

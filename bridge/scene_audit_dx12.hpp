@@ -134,6 +134,7 @@ class MotionAuditRing12 {
 
   DXGI_FORMAT color_view_ = DXGI_FORMAT_UNKNOWN;
   std::array<UINT, 4> viewport_{};
+  bool same_origin_ = true;
 
   static bool Buffer(ID3D12Device* device, Resource& resource, UINT bytes, D3D12_HEAP_TYPE type) noexcept {
     if (resource) return true;
@@ -332,11 +333,12 @@ class MotionAuditRing12 {
   }
 
   // Native scene views may be typed views of a larger, typeless allocation.
-  void SetSourceView(DXGI_FORMAT color, UINT x, UINT y, UINT width, UINT height) noexcept {
+  void SetSourceView(DXGI_FORMAT color, UINT x, UINT y, UINT width, UINT height, bool same_origin = true) noexcept {
     const std::array view{x, y, width, height};
-    if (color_view_ != color || viewport_ != view) Discontinuity();
+    if (color_view_ != color || viewport_ != view || same_origin_ != same_origin) Discontinuity();
     color_view_ = color;
     viewport_ = view;
+    same_origin_ = same_origin;
   }
 
   Verdict State() const noexcept { return candidates_.Current().audit.State(); }
@@ -438,8 +440,10 @@ class MotionAuditRing12 {
     if (compare || orient) fields = {.frame = sequence, .turn = turn_};
     const UINT half_width = width_ / 2, half_height = height_ / 2;
     cb.sizes = {width, height};
-    cb.origins[2] = viewport_[0];
-    cb.origins[3] = viewport_[1];
+    if (same_origin_) {
+      cb.origins[2] = viewport_[0];
+      cb.origins[3] = viewport_[1];
+    }
     cb.sources = {width, height, half_width, half_height};
     if (measure) {
       cb.picture_rect = viewport_[2] ? viewport_ : std::array<UINT, 4>{0, 0, width_, height_};

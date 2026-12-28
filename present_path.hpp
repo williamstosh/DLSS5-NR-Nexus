@@ -949,6 +949,15 @@ struct CarrierDepth12 {
           motion = next;
         }
       }
+      // The transfer corrected its original API's row order. What the
+      // audit found is a separate mismatch against the presented color.
+      if (facts && facts->depth_flipped && scene->have_depth) {
+        if (motion) ::scene_feed::live_policy::TurnCameraRows(motion->camera);
+        if (clip_to_previous) {
+          // S * clip_to_previous * S, S = diag(1,-1,1,1).
+          for (const size_t i : {1u, 4u, 6u, 7u, 9u, 13u}) (*clip_to_previous)[i] *= -1.f;
+        }
+      }
     } else {
       cameras = {};
       previous_base = 0;
@@ -1829,6 +1838,7 @@ struct SceneDepthTurn12 {
     const auto& pair = stream.temporal_source.pair;
     states.velocity.reference = pair.continuous ? pair.previous.source.sequence : 0;
     if (local_depth) {
+      candidates.depth_phase = depth_phase;
       const auto& main = selected.source;
       views.depth = {.resource = frame.native_depth, .key = main.field_key,
                      .format = temporal_backend::dx12::NativeDepthSrvFormat(frame.native_depth->GetDesc()),
@@ -1861,8 +1871,11 @@ struct SceneDepthTurn12 {
     return true;
   }
 
-  static void BindPhase(const PresentStream& stream, temporal_backend::FrameDx12& frame) {
+  bool depth_phase = false;
+
+  void BindPhase(const PresentStream& stream, temporal_backend::FrameDx12& frame) {
     if (!stream.scene_phase12 || frame.native_jitter_known || frame.native_motion) return;
+    depth_phase = true;
     frame.native_jitter_known = true;
     frame.native_jitter_u = (*stream.scene_phase12)[0];
     frame.native_jitter_v = (*stream.scene_phase12)[1];
@@ -7604,8 +7617,8 @@ inline bool SubmitPresentGroup(ID3D12CommandQueue* native_queue,
         depth_input = depth_turn.Bind(stream, native_queue, source_frame, &owner->second);
         if (depth_input) stream.ordinary_depth_read_pending = true;
       }
-      const bool local_motion = !mixed && !separate_flow
-          && depth_turn.BindVelocity(stream, native_queue, source_frame, shader_read_states, missing_motion);
+      const bool local_motion = depth_turn.BindVelocity(stream, native_queue, source_frame, shader_read_states,
+                                                       !mixed && !separate_flow && missing_motion);
       const bool has_local_depth = shader_read_states.candidates.views.depth.resource != nullptr;
       const auto* reconstructed = depth_input && missing_motion && stream.scene_camera_motion12
           ? &*stream.scene_camera_motion12 : stream.carrier_depth12.Motion(carrier_bound && incoming_depth && missing_motion);

@@ -220,6 +220,7 @@ inline void FillAttachmentDepth(const PresentSlot& slot, vulkan_backend::NativeG
     native.jitter_mixed = best->guides.jitter_mixed;
     if (!native.jitter_known && best->guides.jitter_known) {
       native.jitter_known = true;
+      native.depth_phase = true;
       native.jitter_u = best->guides.jitter_u;
       native.jitter_v = best->guides.jitter_v;
     }
@@ -1621,7 +1622,7 @@ inline ID3D12Resource* DecodeVelocityVk(std::shared_ptr<bridge::MotionAuditRing1
                                         const vulkan_backend::NativeGuides& native, uint64_t complete, uint64_t signal,
                                         temporal_backend::SparseMotionDx12* sparse,
                                         ID3D12Resource* other_motion, ID3D12Resource* other_depth,
-                                        const temporal_backend::SceneMotionDx12* camera) noexcept try {
+                                        const temporal_backend::SceneMotionDx12* camera, bool& depth_flipped) noexcept try {
   if (!audit) audit = std::make_shared<bridge::MotionAuditRing12<temporal_backend::RING_SIZE>>();
   if (frame.reset || native.game_reset) audit->Discontinuity();
   const auto& size = velocity ? native.candidate.extent : native.depth.extent;
@@ -1639,10 +1640,12 @@ inline ID3D12Resource* DecodeVelocityVk(std::shared_ptr<bridge::MotionAuditRing1
       .camera = camera};
   audit->SetReadingLayout({.route = scene_feed::ReadingLayout::Route::VULKAN, .depth = native.depth.format,
       .same_grid = native.depth.extent.width == size.width && native.depth.extent.height == size.height});
-  return audit->Record(device, frame.commands, frame.color, velocity, velocity ? native.candidate_key : 0, frame.source_sequence,
-                       frame.reset ? 0 : native.reference_sequence, frame.slot, complete, signal,
-                       size.width, size.height, frame.color_state, read,
-                       native.candidate.format, native.family, sparse, &alternatives);
+  auto* decoded = audit->Record(device, frame.commands, frame.color, velocity, velocity ? native.candidate_key : 0, frame.source_sequence,
+                                frame.reset ? 0 : native.reference_sequence, frame.slot, complete, signal,
+                                size.width, size.height, frame.color_state, read,
+                                native.candidate.format, native.family, sparse, &alternatives);
+  depth_flipped = audit->DepthRows(native.depth.observed_depth).flipped;
+  return decoded;
 } catch (...) {
   return nullptr;
 }

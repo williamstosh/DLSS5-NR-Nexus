@@ -1035,6 +1035,34 @@ int wmain(int argc, wchar_t** argv) try {
         gpu.Submit();
         return gpu.ReadTexture(copy);
       };
+      // The middle half of this allocation is a bottom-up depth image.
+      // Sampling across its top or bottom edge would leak the zero padding.
+      auto rows = gpu.Texture(WIDTH, HEIGHT, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_COPY_DEST);
+      auto row_upload = gpu.CreateTextureTransfer(rows.Get());
+      std::vector<float> z(WIDTH * HEIGHT);
+      std::fill_n(z.begin() + z.size() / 4, z.size() / 4, .125f);
+      std::fill_n(z.begin() + z.size() / 2, z.size() / 4, .5f);
+      gpu.UploadTexture(rows.Get(), row_upload, reinterpret_cast<const uint8_t*>(z.data()), z.size() * sizeof(float), WIDTH * sizeof(float));
+      gpu.Transition(rows.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      gpu.Submit();
+      for (const bool reversed : {false, true}) {
+        auto turned = native_frame;
+        turned.source_sequence = ++native_frame.source_sequence;
+        turned.native_depth = rows.Get();
+        turned.depth_view_offset_y = .25f;
+        turned.depth_view_scale_y = -.5f;
+        turned.native_depth_inverted = reversed;
+        backend::OutputDx12 fields;
+        backend::MotionSourceDx12 origin;
+        Check(record_native(native_context.get(), &turned, &fields, &origin) == backend::Result::READY
+                  && fields.motion_ready && fields.depth_ready && origin == backend::MotionSourceDx12::NATIVE,
+              "a mirrored depth viewport keeps independent SDK motion");
+        const auto pixels = read_field(fields.depth);
+        Check(pixels.size() == WIDTH * HEIGHT * 2 && pixels[0] == 0 && pixels[1] == 0x38
+                  && pixels[pixels.size() - 2] == 0 && pixels.back() == (reversed ? 0x30 : 0x3b),
+              "the active rows turn exactly once, independently of Z");
+      }
+      std::cout << "PASS WARP mirrored depth viewport and independent native motion\n";
       api->record_scene_guides = reinterpret_cast<backend::RecordSceneGuidesDx12Fn>(
           GetProcAddress(module.get(), "NexusTemporalRecordSceneGuidesDx12"));
       Check(api->record_scene_guides != nullptr, "require the optional scene companion export for this test");

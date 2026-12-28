@@ -22,6 +22,9 @@ struct SceneSupplement {
   // The sampled depth is normalized independently. Selecting another D
   // cannot change the Z convention of a projection captured with the first.
   bool camera_direction_known = false, camera_reversed = false;
+  // Residual orientation relative to C, after any transport row conversion.
+  // Evaluated by the Carrier. An OpenGL source alone does not imply it.
+  bool depth_flipped = false;
   uint32_t other_depth_width = 0, other_depth_height = 0;
   uint64_t depth_key = 0;
 };

@@ -83,6 +83,7 @@ try {
             !$direct.source_jitter_known -or !$direct.carrier_depth_loaded -or !$direct.carrier_imported -or
             !$scene.source_jitter_declared -or $scene.source_jitter_mixed -or !$direct.source_jitter_mixed -or
             !$scene.carrier_depth_raw_known -or $scene.carrier_depth_raw_reversed -ne $false -or !$scene.carrier_depth_raw_bottom_up -or
+            $scene.carrier_depth_flipped -ne $false -or $null -ne $redraw.carrier_depth_flipped -or
             $null -ne $direct.carrier_depth_raw_reversed -or $null -ne $redraw.carrier_depth_raw_bottom_up -or
             $direct.carrier_depth -or $direct.carrier_decoded) {
             throw 'Source facts, plane imports and Carrier delivery must remain independent per frame.'

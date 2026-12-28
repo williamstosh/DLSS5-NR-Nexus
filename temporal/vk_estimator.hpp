@@ -37,7 +37,7 @@ struct EstimatorApi {
   ReadSceneGeneratorCameraDx12Fn read_generator_camera = nullptr;
   ID3D12Resource* (*decode)(std::shared_ptr<bridge::MotionAuditRing12<temporal_backend::RING_SIZE>>&, ID3D12Device*, const FrameDx12&,
                            ID3D12Resource*, const NativeGuides&, uint64_t, uint64_t, SparseMotionDx12*,
-                           ID3D12Resource*, ID3D12Resource*, const SceneMotionDx12*) noexcept = nullptr;
+                           ID3D12Resource*, ID3D12Resource*, const SceneMotionDx12*, bool& depth_flipped) noexcept = nullptr;
 };
 
 enum class DepthSource : uint8_t { UNAVAILABLE, NATIVE, FIXED_PLANE };
@@ -441,8 +441,9 @@ struct Estimator {
     if (!allow_estimation && !native_motion && !native_depth && !candidate) return receipt;
     const bool alternate_motion = candidate && native->other_candidate_key
         && slot.other_motion.Ensure(&device, native->other_candidate);
-    const bool alternate_depth = native_depth && native->depth.observed_depth && native->other_depth.observed_depth
-        && api.decode && scene_feed::Enabled() && slot.other_depth.Ensure(&device, native->other_depth);
+    const bool observe_depth = native_depth && native->depth.observed_depth && api.decode && scene_feed::Enabled();
+    const bool alternate_depth = observe_depth && native->other_depth.observed_depth
+        && slot.other_depth.Ensure(&device, native->other_depth);
     if (import_guides && !motion_buffer) {
       try {
         auto motion = std::make_unique<SharedBuffer>(&device, motion_bytes);
@@ -628,13 +629,19 @@ struct Estimator {
         discovery && native_depth && !native_motion ? native->camera : bridge::SceneProjection{},
         source.source_sequence, source.reset || !native ? 0 : native->reference_sequence, camera.camera);
     SparseMotionDx12 sparse;
-    if (candidate || alternate_depth) {
+    if (candidate || observe_depth) {
+      bool depth_flipped = false;
       auto audit_frame = input;
       audit_frame.commands = capture;
       auto* decoded = api.decode(velocity_audit, device.dx12.Get(), audit_frame,
           candidate ? slot.native_motion.texture.Get() : nullptr, *native, complete, value + uint64_t(stage_nvof),
           &sparse, alternate_motion ? slot.other_motion.texture.Get() : nullptr,
-          alternate_depth ? slot.other_depth.texture.Get() : nullptr, projected ? &camera : nullptr);
+          alternate_depth ? slot.other_depth.texture.Get() : nullptr, projected ? &camera : nullptr, depth_flipped);
+      if (observe_depth && depth_flipped) {
+        input.depth_view_scale_y = -std::abs(input.depth_view_scale_y);
+        if (native->depth_phase) input.native_jitter_v = -input.native_jitter_v;
+        if (projected) ::scene_feed::live_policy::TurnCameraRows(camera.camera);
+      }
       // A depth comparison is independent of a valid SDK motion plane.
       if (candidate && decoded) {
         input.native_motion = decoded;
@@ -644,7 +651,7 @@ struct Estimator {
         input.motion_view_scale_y = static_cast<float>(native->candidate.extent.height) / static_cast<float>(extent.height);
       }
       receipt.audited_velocity = candidate ? native->candidate_key : 0;
-      receipt.audited_depth = alternate_depth;
+      receipt.audited_depth = observe_depth;
     }
     const bool fill_sparse = sparse.packed && input.native_depth;
     const bool camera_ready = projected && (!input.native_motion || fill_sparse) && camera.MatchesCamera(input);

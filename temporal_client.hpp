@@ -713,6 +713,7 @@ struct GuideSubmission {
 
     struct Candidates {
       bridge::MotionAlternates12 views;
+      bool depth_phase = false;
       std::array<std::shared_ptr<void>, 2> owners;
       uint64_t device = 0, queue = 0;
       void (*feedback)(uint64_t, uint64_t, uint64_t, const bridge::MotionFeedback&) = nullptr;
@@ -758,6 +759,7 @@ struct GuideSubmission {
           frame.depth_view_scale_x = static_cast<float>(separate ? fields.depth_width : fields.width) / view->width;
           frame.depth_view_scale_y = static_cast<float>(separate ? fields.depth_height : fields.height) / view->height;
         }
+        if (facts && facts->depth_flipped) frame.depth_view_scale_y = -frame.depth_view_scale_y;
         frame.depth_view_offset_x = frame.depth_view_offset_y = 0.f;
       }
       return true;
@@ -1558,8 +1560,7 @@ struct GuideSubmission {
     const bool copied_depth = native_states && native_states->depth_copy.Prepare(slot.commands.Get(), frame.native_depth);
     const bool audit_motion = !frame.native_motion && native_states && native_states->velocity.owner;
     const bool audit_depth = native_states && frame.native_depth && native_states->candidates.views.depth.key
-        && native_states->candidates.views.depth.resource == frame.native_depth
-        && (native_states->candidates.views.other_depth.resource || producer->velocity_audit);
+        && native_states->candidates.views.depth.resource == frame.native_depth;
     if (!earlier && !staged && (audit_motion || audit_depth)) {
       const auto& raw = native_states->velocity;
       audit = std::move(producer->velocity_audit);
@@ -1581,7 +1582,7 @@ struct GuideSubmission {
           inputs.depth = {.resource = frame.native_depth,
                           .format = dx12::NativeDepthSrvFormat(depth_view),
                           .width = pixels(frame.depth_view_scale_x, depth_view.Width),
-                          .height = pixels(frame.depth_view_scale_y, depth_view.Height),
+                          .height = pixels(std::abs(frame.depth_view_scale_y), depth_view.Height),
                           .state = native_states->depth, .reversed = frame.native_depth_inverted,
                           .x = pixels(frame.depth_view_offset_x, depth_view.Width),
                           .y = pixels(frame.depth_view_offset_y, depth_view.Height)};
@@ -1592,6 +1593,9 @@ struct GuideSubmission {
       const auto height = audit_motion ? raw.height : inputs.depth.height;
       audit->SetReadingLayout({.depth = depth_view.Format,
           .same_grid = inputs.depth.width == width && inputs.depth.height == height});
+      // A cropped Present color does not move either attachment's origin.
+      audit->SetSourceView(DXGI_FORMAT_UNKNOWN, frame.visible_x, frame.visible_y,
+                           frame.visible_width, frame.visible_height, false);
       const auto sequence = frame.source_sequence;
       auto* decoded = audit->Record(device.Get(), slot.commands.Get(), frame.color,
           audit_motion ? static_cast<ID3D12Resource*>(raw.owner.get()) : nullptr, audit_motion ? raw.key : 0,
@@ -1607,6 +1611,20 @@ struct GuideSubmission {
         frame.motion_view_offset_x = frame.motion_view_offset_y = 0.f;
         frame.motion_includes_jitter = false;
         decoded_motion = true;
+      }
+    }
+    SceneMotionDx12 turned;
+    const auto* rows = audit ? audit.get() : producer->velocity_audit.get();
+    if (audit_depth && rows && (audit || (producer->velocity_epoch == frame.source_generation
+                                          && producer->velocity_generation == scene_feed::Generation()))
+        && rows->DepthRows(native_states->candidates.views.depth.key).flipped) {
+      frame.depth_view_scale_y = -std::abs(frame.depth_view_scale_y);
+      if (native_states->candidates.depth_phase) frame.native_jitter_v = -frame.native_jitter_v;
+      if (scene_input_camera && scene_input_camera == offered_camera) {
+        turned = *scene_input_camera;
+        ::scene_feed::live_policy::TurnCameraRows(turned.camera);
+        scene_input_camera = &turned;
+        if (scene) scene = &turned;
       }
     }
     if (scene && ((!frame.native_depth && !retained_depth) || !producer->module

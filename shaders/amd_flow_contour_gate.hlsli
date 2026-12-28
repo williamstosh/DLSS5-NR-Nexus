@@ -8,7 +8,7 @@ uint HqContourOffset(uint2 tile, uint2 guide_extent) {
 }
 
 bool HqSameDepth(float reference, float2 uv) {
-  const float sample = NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0);
+  const float sample = NativeDepth.SampleLevel(LinearClamp, DepthSampleUV(uv), 0);
   return abs(reference - sample) <= 0.08 * max(0.01, max(abs(reference), abs(sample)));
 }
 
@@ -44,7 +44,7 @@ HqContourGate SampleHqContourAnchor(float2 uv, float2 texel, float2 analysis_siz
   gate.cell_pixels = 8.0 * source_visible.xy / (analysis_size * texel);
   gate.reach = int2(min(64.0, ceil(5.0 * gate.cell_pixels)));
   gate.color = CurrentSource.SampleLevel(LinearClamp, uv, 0).rgb;
-  gate.depth = (has_native_depth != 0 ? NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0) : 0.0);
+  gate.depth = (has_native_depth != 0 ? NativeDepth.SampleLevel(LinearClamp, DepthSampleUV(uv), 0) : 0.0);
   return gate;
 }
 

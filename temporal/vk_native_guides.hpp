@@ -23,7 +23,7 @@ struct NativeGuidePlane {
   VkExtent2D extent{};
   uint32_t row_bytes = 0, pixel_bytes = 0;
   uint64_t observed_depth = 0;
-  bool reversed_known = false;  // Vulkan transfers keep the source's top-down image rows.
+  bool reversed_known = false;  // Transfer preserves the source's original row order.
   bool alternate = false;
   SceneLensDx12 lens;
 };
@@ -47,6 +47,7 @@ struct NativeGuides {
   NativeGuidePlane other_candidate, other_depth;
   uint64_t other_candidate_key = 0;
   bool other_depth_inverted = false;
+  bool depth_phase = false;  // A measured D phase can be in a different row domain than SDK M.
 
   bool HasMotion() const noexcept {
     return motion.buffer != VK_NULL_HANDLE && (!motion_jittered || jitter_known)

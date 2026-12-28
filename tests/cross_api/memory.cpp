@@ -114,7 +114,7 @@ int wmain(int argc, wchar_t** argv) {
                          observation.Times(9, 13, 8), {.source_game_reset = true, .source_other_motion = true,
                              .source_other_depth = true, .motion_loaded = true, .other_depth_loaded = true,
                              .decoded = true, .depth = true, .hudless = true, .depth_reversed_known = true,
-                             .depth_bottom_up = true, .source_jitter_declared = true});
+                             .depth_bottom_up = true, .depth_flipped = false, .source_jitter_declared = true});
       observation.Pending(10, 15);
       observation.Observe(12, 16, 17);
       Check(!observation.value, "superseded fence is not completion evidence");

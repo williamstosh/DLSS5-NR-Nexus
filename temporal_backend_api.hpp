@@ -165,6 +165,8 @@ struct FrameDx12 {
   float motion_view_scale_x = 1.f, motion_view_scale_y = 1.f;
   float motion_view_offset_x = 0.f, motion_view_offset_y = 0.f;
   float motion_to_uv_x = 1.f, motion_to_uv_y = 1.f;
+  // The absolute scale and offset name the active rectangle. Negative Y
+  // reads it bottom-up against color, independently of reverse Z.
   float depth_view_scale_x = 1.f, depth_view_scale_y = 1.f;
   float depth_view_offset_x = 0.f, depth_view_offset_y = 0.f;
   bool native_depth_inverted = true;

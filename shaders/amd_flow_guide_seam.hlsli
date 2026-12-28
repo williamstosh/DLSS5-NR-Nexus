@@ -64,7 +64,7 @@ bool TryGuideSeam(uint2 pixel, uint2 donor, int2 direction, GuideWorkRequest wor
   const float3 donor_color = CurrentSource.SampleLevel(LinearClamp, donor_uv, 0).rgb;
   // Chroma alone accepts two gray surfaces at very different luminance.
   if (!(GuideSeamError(current, donor_color) <= 0.044)) return false;
-  const float depth = has_native_depth != 0 ? NativeDepth.SampleLevel(LinearClamp, uv * depth_view.xy + depth_view.zw, 0) : 0.0;
+  const float depth = has_native_depth != 0 ? NativeDepth.SampleLevel(LinearClamp, DepthSampleUV(uv), 0) : 0.0;
   if (has_native_depth != 0 && !HqSameDepth(depth, donor_uv)) return false;
   const float new_center = GuideSeamError(current, PreviousSource.SampleLevel(LinearClamp, candidate, 0).rgb);
   const float old_center = GuideSeamError(current, PreviousSource.SampleLevel(LinearClamp, incumbent, 0).rgb);

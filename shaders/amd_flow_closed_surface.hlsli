@@ -30,7 +30,7 @@ bool TryHqClosedSurface(uint3 packed, float2 anchor_uv, float2 uv, float2 texel,
   const float3 reference = CurrentSource.SampleLevel(LinearClamp, anchor_uv, 0).rgb;
   if (SurfaceColorPenalty(center, reference) > 0.065) return false;
   if (has_native_depth != 0) {
-    const float depth = NativeDepth.SampleLevel(LinearClamp, anchor_uv * depth_view.xy + depth_view.zw, 0);
+    const float depth = NativeDepth.SampleLevel(LinearClamp, DepthSampleUV(anchor_uv), 0);
     const float depth_limit = 0.08 * max(0.01, max(abs(depth), abs(native_depth)));
     if (abs(depth - native_depth) > depth_limit) return false;
   }

@@ -33,7 +33,7 @@ struct SceneDiagnostics {
   bool motion_loaded = false, depth_loaded = false;
   bool other_motion_loaded = false, other_depth_loaded = false;
   bool imported = false, decoded = false, depth = false, hudless = false;
-  bool depth_reversed = false, depth_reversed_known = false, depth_bottom_up = false;
+  bool depth_reversed = false, depth_reversed_known = false, depth_bottom_up = false, depth_flipped = false;
   bool source_jitter_declared = false, source_jitter_mixed = false;
 };
 
@@ -210,7 +210,7 @@ class Diagnostics {
                                   R"("carrier_motion_loaded":{},"carrier_depth_loaded":{},)"
                                   R"("carrier_other_motion_loaded":{},"carrier_other_depth_loaded":{},)"
                                   R"("carrier_imported":{},"carrier_decoded":{},"carrier_depth":{},"carrier_hudless":{},)"
-                                  R"("carrier_depth_raw_reversed":{},"carrier_depth_raw_known":{},"carrier_depth_raw_bottom_up":{},)"
+                                  R"("carrier_depth_raw_reversed":{},"carrier_depth_raw_known":{},"carrier_depth_raw_bottom_up":{},"carrier_depth_flipped":{},)"
                                   R"("visible":{},"editing":{},"redraw":{},"gpu_copy_us":{})",
                                   frame.sequence, frame.ready_value, metric(frame.source_qpc > 0, frame.source_qpc),
                                   metric(frame.input_qpc > 0, frame.input_qpc), frame.input_ping,
@@ -239,7 +239,7 @@ class Diagnostics {
                                   scene.motion_loaded, scene.depth_loaded, scene.other_motion_loaded, scene.other_depth_loaded,
                                   scene.imported, scene.decoded, scene.depth, scene.hudless,
                                   metric(scene.depth, scene.depth_reversed), scene.depth && scene.depth_reversed_known,
-                                  metric(scene.depth, scene.depth_bottom_up),
+                                  metric(scene.depth, scene.depth_bottom_up), metric(scene.depth, scene.depth_flipped),
                                   sample.visible, sample.editing, sample.redraw,
                                   metric(std::isfinite(sample.gpu_copy_us) && sample.gpu_copy_us >= 0, sample.gpu_copy_us)))) {
             return fail();

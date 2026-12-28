@@ -168,7 +168,7 @@ void VerifyGuidePhase(uint linear_index) {
   const float2 texel = 1.0 / float2(sw, sh);
   const float4 centers = float4(source_visible.zw + 0.5 * texel, source_visible.zw + source_visible.xy - 0.5 * texel);
   const float2 root_uv = GuidePhaseCenter(root);
-  const float depth = NativeDepth.SampleLevel(LinearClamp, root_uv * depth_view.xy + depth_view.zw, 0);
+  const float depth = NativeDepth.SampleLevel(LinearClamp, DepthSampleUV(root_uv), 0);
   if (length > 1 && !GuidePhaseConnected(root_uv, GuidePhaseCenter(root + (length - 1) * along), depth, texel)) return;
   const float3 reference = CurrentSource.SampleLevel(LinearClamp, root_uv, 0).rgb;
   const float2 scale = GuidePhaseScale();

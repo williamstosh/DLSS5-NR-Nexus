@@ -7717,7 +7717,8 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             // New publishers can identify the reference even when only D
             // was available. The older motion-bearing prefix remains usable.
             incoming.fields.reference = 0;
-            sample.facts = {.reference = 22, .reversed_known = true, .bottom_up = true, .jitter_known = true, .reset = cut};
+            sample.facts = {.reference = 22, .reversed_known = true, .bottom_up = true, .jitter_known = true, .reset = cut,
+                            .depth_flipped = cut};
             current_carrier_sample = &sample;
           }
           current_carrier_scene = &incoming;
@@ -7730,12 +7731,14 @@ int RunPresentGuideModelsTest(bool native_ngx, const char* project_id_path, bool
             backend::client::GuideSubmission::NativeStates states;
             Check(carrier.Reset() && states.BindCarrier(&incoming.depth, bound, &incoming)
                       && bound.reset && !bound.native_motion && bound.native_depth == input.Get()
-                      && bound.native_depth_inverted && bound.native_jitter_known && !bound.native_jitter_u && !bound.native_jitter_v,
+                      && bound.native_depth_inverted && bound.depth_view_scale_y == -1.f
+                      && bound.native_jitter_known && !bound.native_jitter_u && !bound.native_jitter_v,
                   "a cut preserves current near-one Carrier D and known zero phase, without reusing camera motion");
             backend::FrameDx12 sdk{.native_motion = motion.Get(), .native_jitter_known = true, .native_jitter_u = .125f};
             backend::client::GuideSubmission::NativeStates mixed;
             Check(mixed.BindCarrier(&incoming.depth, sdk, &incoming) && !sdk.reset
-                      && sdk.native_motion == motion.Get() && sdk.native_depth == input.Get() && sdk.native_jitter_u == .125f,
+                      && sdk.native_motion == motion.Get() && sdk.native_depth == input.Get()
+                      && sdk.native_jitter_u == .125f && sdk.depth_view_scale_y == -1.f,
                   "the SDK keeps its own phase and continuity when only Carrier D is added");
           }
           current_carrier_sample = nullptr;
