@@ -27,6 +27,8 @@ struct Binding {
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
   bool whole = true, simultaneous = false;
   D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  bool depth_target = false;
+  uint64_t allocation = 0;
 };
 
 struct Pass {

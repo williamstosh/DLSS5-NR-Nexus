@@ -15,6 +15,7 @@
 #include <stdexcept>
 
 #include "../temporal/scene_fsr2_dx12.hpp"
+#include "../temporal/scene_taa_dx12.hpp"
 
 namespace {
 
@@ -301,10 +302,70 @@ void CheckRecognition() {
   Check(list.Sharpen().has_value(), "fresh chain did not recover");
 }
 
+// Upstream live_d3d12_warp_test.cpp's temporal feedback, a second UAV
+// history and an intervening post-process. Identities stay opaque here.
+void CheckTemporalPath() {
+  namespace taa = renodx::addons::dlss5::scene_feed::taa_dx12;
+  Recording resources;
+  resources.depth.depth_target = true;
+  taa::DisplayPath path;
+  path.Begin(1);
+  const auto run = [&](uint32_t index, bool auxiliary, bool show, bool submit = true, bool recreate = false) {
+    taa::Batch recording;
+    auto history = resources.accumulated;
+    auto next = resources.accumulated;
+    history.resource = resources.Id(8 + (index & 1));
+    history.state = Recording::READ;
+    history.allocation = recreate ? 9 : 8;
+    next.allocation = 8;
+    next.resource = resources.Id(8 + ((index + 1) & 1));
+    const std::array inputs{resources.color, resources.vectors, resources.depth, history};
+    const std::array outputs{next, resources.output};
+    for (auto image : {resources.color, resources.vectors, resources.depth}) {
+      recording.Write(taa::Identity(image.resource));
+    }
+    const auto current = path.Observe(recording, 1234,
+        {inputs, std::span(outputs).first(auxiliary ? 2 : 1), 320, 180, 1, {8, 8, 1}});
+    const auto displayed = taa::Identity(resources.Id(11));
+    taa::graph::Step post;
+    post.kind = taa::graph::Kind::Pixel;
+    post.Read(taa::Identity(show ? outputs[auxiliary ? 1 : 0].resource : resources.color.resource));
+    post.Write(displayed);
+    recording.trace.Record(post);
+    recording.Write(displayed);
+    if (submit) {
+      path.Submit(recording);
+      path.Finish(displayed);
+    }
+    return current;
+  };
+  for (uint32_t i = 0; i < 5; ++i) {
+    Check(!run(i, true, false), "off-screen temporal pass offered");
+  }
+  Check(!run(5, true, true, false), "unsubmitted list unexpectedly acquired the display");
+  run(5, true, true);
+  run(6, true, true);
+  auto offer = run(7, true, true);
+  Check(offer && offer->replaceable && offer->auxiliary && !offer->phase
+            && offer->output.resource == resources.output.resource && offer->depth.resource == resources.depth.resource
+            && offer->motion.resource == resources.vectors.resource,
+        "TAA did not follow the displayed UAV beside history");
+  path.Begin(2);
+  Check(!run(8, false, true), "stale temporal ownership after Scene Feed cycle");
+  run(9, false, true);
+  run(10, false, true);
+  path.SetFamily(taa::Family::eUnreal4);
+  offer = run(11, false, true);
+  Check(offer && offer->replaceable && !offer->auxiliary && offer->family == taa::Family::eUnreal4,
+        "single-UAV feedback did not recover with the engine profile");
+  Check(!run(12, false, true, true, true), "reallocated feedback reused its previous address");
+}
+
 }  // namespace
 
 int main() try {
   CheckRecognition();
+  CheckTemporalPath();
   std::puts("NR_RELEASE_PARITY scene-fsr2-dx12 recognition layouts=20,21,custom viewport=dynamic history=1 overwrite=1 recovery=1");
 #if defined(NR_NEXUS_DEV_CONTROL)
   std::puts("PASS scene-fsr2-dx12 dev=1");

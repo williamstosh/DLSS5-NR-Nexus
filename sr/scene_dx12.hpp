@@ -107,3 +107,119 @@ inline bool OnEmbeddedFsr2(reshade::api::command_list* commands, const scene_fee
   });
   return replaced;
 }
+
+// MFG Unlocker live_d3d12.cpp TakePass / EventRefusal, adapted to the
+// existing Nexus scratch-then-commit DLSS dispatcher and guide publisher.
+inline bool OnSceneTaa12(reshade::api::command_list* commands, const scene_feed::taa_dx12::Offer& offer,
+                         uint32_t groups_x, uint32_t groups_y, bool& original_recorded) {
+  if (!scene_feed::Enabled() || offer.generation != scene_feed::Generation()) return false;
+  const auto owner = embedded_fsr2::Owner(commands->get_device());
+  if (!owner) return false;
+  const auto now = SteadyNowNs();
+  std::shared_ptr<sr::provider_activity::OriginalContext12> provider;
+  bool delivered = false, reset = false;
+  float elapsed = 0;
+  {
+    auto& taa = owner->taa;
+    const std::lock_guard lock(taa.mutex);
+    if (!taa.provider) taa.provider = sr::provider_activity::OriginalContext12::Create();
+    provider = taa.provider;
+    if (!provider) return false;
+    reset = taa.generation != offer.generation || taa.last_frame + 1 != offer.frame
+        || taa.pipeline != offer.pipeline || taa.shape != offer.shape;
+    delivered = !reset && taa.delivered + 1 == offer.frame;
+    if (!reset && now > taa.last_ns) elapsed = static_cast<float>(now - taa.last_ns) / 1'000'000.f;
+    taa.generation = offer.generation;
+    taa.last_frame = offer.frame;
+    taa.pipeline = offer.pipeline;
+    taa.shape = offer.shape;
+    taa.last_ns = now;
+  }
+  const sr::provider_activity::OriginalCall12 call{
+      provider, provider->latest.fetch_add(1, std::memory_order_acq_rel) + 1, OriginalGuidesRequested12()};
+  const auto context = reinterpret_cast<uintptr_t>(provider.get());
+  auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(commands->get_native());
+  const auto& region = offer.region;
+  const auto image = [&](const scene_feed::fsr2_dx12::Binding& view) {
+    return sr::ResourceDx12{view.resource, view.state, region.x, region.y};
+  };
+  sr::FrameDx12 frame{
+      .source = sr::Source::TEMPORAL, .context = context, .command_list = list,
+      .color = image(offer.color), .depth = image(offer.depth),
+      .output = {offer.output.resource, offer.output.state},
+      .render_width = region.width, .render_height = region.height,
+      .output_width = offer.output.width, .output_height = offer.output.height,
+      .jitter_x = offer.jitter_x, .jitter_y = offer.jitter_y,
+      .mv_scale_x = static_cast<float>(region.width), .mv_scale_y = static_cast<float>(region.height),
+      .frame_time_ms = elapsed,
+      .hdr = offer.color.format == DXGI_FORMAT_R16G16B16A16_FLOAT || offer.color.format == DXGI_FORMAT_R11G11B10_FLOAT,
+      .auto_exposure = true, .depth_inverted = scene_depth::RawInverted(offer.reversed), .dynamic_resolution = true,
+      .reset = reset, .motion_view = DXGI_FORMAT_R16G16_FLOAT, .output_view = offer.output.format, .scene_taa = true};
+
+  const bool sr_requested = UnifiedSrDx12Requested() && !PreferEstimatedMotion() && offer.replaceable;
+  const auto contains = [&](const auto& view) {
+    return uint64_t{region.x} + region.width <= view.width && uint64_t{region.y} + region.height <= view.height;
+  };
+  if ((call.configuration || sr_requested) && offer.color.state != UINT_MAX && offer.motion.state != UINT_MAX
+      && offer.color.resource != offer.motion.resource && contains(offer.color) && contains(offer.motion)) {
+    GuardHook([&] {
+      // Bind only the decoder's normalized current-to-previous UVs. Depth
+      // stays available during learning or when a reading loses agreement.
+      auto& registry = sr::internal::registry;
+      std::shared_ptr<sr::internal::TaaMotion12> motion;
+      {
+        std::unique_lock lock(registry.mutex);
+        if (!registry.devices) registry.devices = new sr::internal::DevicesDx12;
+        auto& pools = registry.devices->taa_motion;
+        for (auto& pool : pools) {
+          if (pool->retired || pool->context != context) continue;
+          if (pool->generation != offer.generation || pool->width != offer.color.width || pool->height != offer.color.height) {
+            pool->retired = true;
+            continue;
+          }
+          motion = pool;
+          break;
+        }
+        if (!motion) {
+          motion = std::make_shared<sr::internal::TaaMotion12>();
+          motion->context = context;
+          motion->generation = offer.generation;
+          motion->width = offer.color.width;
+          motion->height = offer.color.height;
+          pools.push_back(motion);
+        }
+      }
+      frame.motion.resource = motion->Decode(list, offer);
+    });
+  }
+
+  bool replaced = false;
+  if (sr_requested && offer.phase && frame.depth.resource && frame.motion.resource
+      && offer.output.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && scene_feed::Enabled()) {
+    if (offer.auxiliary) {
+      // The game's other UAVs, including its own history, must still be
+      // produced exactly once. This is independent of our success receipt.
+      const InjectedCommandScope inside;
+      original_recorded = true;
+      list->Dispatch(groups_x, groups_y, 1);
+    }
+    frame.reset |= !delivered;
+    replaced = sr::DispatchDx12(frame) == sr::DispatchResult::SUCCESS;
+    frame.reset = reset;
+  }
+  PublishProviderGuides12(frame, call, replaced);
+  GuardHook([&] {
+    if (!reset && replaced == delivered) return;
+    std::ostringstream note;
+    note << "Scene Feed DX12 TAA sequence=" << call.sequence
+         << " render=" << frame.render_width << 'x' << frame.render_height
+         << " output=" << frame.output_width << 'x' << frame.output_height
+         << " motion=" << (frame.motion.resource ? "decoded" : "learning")
+         << " depth=" << (!frame.depth.resource ? "missing" : !offer.reversed ? "unknown"
+                            : *offer.reversed ? "reversed" : "normal")
+         << " phase=" << offer.phase << " jitter=" << frame.jitter_x << ',' << frame.jitter_y
+         << " auxiliary=" << original_recorded << " writer=" << (replaced ? "DLSS" : "game");
+    Log(reshade::log::level::info, note.str());
+  });
+  return replaced;
+}

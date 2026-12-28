@@ -186,6 +186,7 @@
 #include "temporal/standalone_source_frame.hpp"
 #include "temporal/standalone_camera_events.hpp"
 #include "temporal/scene_fsr2_dx12.hpp"
+#include "temporal/scene_taa_dx12.hpp"
 #include "temporal/scene_feed_dx11.hpp"
 #include "sr/scene_dx11.hpp"
 #include "temporal/standalone_depth_dx11.hpp"
@@ -24739,6 +24740,7 @@ struct StandaloneSrObservation {
   bool exact_output = false, original_sdk = false;
   uintptr_t temporal_output12 = 0;
   std::shared_ptr<submission::RecordingStatus> temporal_recording12;
+  bool scene_taa = false;
   uint64_t rr_generation = 0, sr_token = 0;
   sr::RrRequest rr_request;
 #if defined(NR_NEXUS_DEV_CONTROL)
@@ -25704,6 +25706,8 @@ inline bool RendererWritesCovered(ID3D12GraphicsCommandList* list);
 inline bool InstallCommandListStateHooks(ID3D12GraphicsCommandList* command_list);
 inline bool InstallPresentSourceHooks(ID3D12GraphicsCommandList* list);
 inline bool EmbeddedFsr2Requested();
+inline bool OnSceneTaa12(reshade::api::command_list* commands, const scene_feed::taa_dx12::Offer& offer,
+                         uint32_t groups_x, uint32_t groups_y, bool& original_recorded);
 inline bool OnEmbeddedFsr2(reshade::api::command_list* commands, const scene_feed::fsr2_dx12::Match& match);
 
 namespace embedded_fsr2 {
@@ -26094,6 +26098,7 @@ inline void STDMETHODCALLTYPE HookedCmdSetDescriptorHeaps(
   GuardHook([&] {
     if (!SuppressCommandStateObservation()) {
       RecordShadowHeaps(command_list, num_descriptor_heaps, descriptor_heaps);
+      embedded_fsr2::Heaps(command_list, num_descriptor_heaps, descriptor_heaps);
       if (HeapTraceArmed()
           && !heap_trace_record_logged.exchange(true)) {
         std::ostringstream trace;
@@ -47741,8 +47746,10 @@ inline void OnDestroyDevice(reshade::api::device* device) {
 #endif
   if (device->get_api() == reshade::api::device_api::d3d12) {
     NexusStreamlineSession::EndDevice(reinterpret_cast<ID3D12Device*>(device->get_native()));
-    if (const auto owner = embedded_fsr2::Owner(device); owner && owner->scene_provider) {
-      sr::RetireDx12(sr::Source::TEMPORAL, reinterpret_cast<uintptr_t>(owner->scene_provider.get()));
+    if (const auto owner = embedded_fsr2::Owner(device)) {
+      for (const auto& provider : {owner->scene_provider, owner->taa.provider}) {
+        if (provider) sr::RetireDx12(sr::Source::TEMPORAL, reinterpret_cast<uintptr_t>(provider.get()));
+      }
     }
     ForgetMediaColorDevice(device);
     std::unique_lock lock(native_renderer::device_mutex);

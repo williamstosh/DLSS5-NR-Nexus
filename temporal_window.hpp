@@ -1523,6 +1523,11 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
           && owner->second.output == output && SdkPhysicalColorTurn(owner->second, frontend);
     }
     const bool advanced = AdvanceApplicationInterval(stream, sdk_physical, now);
+    if (advanced && api == reshade::api::device_api::d3d12) {
+      embedded_fsr2::Finish(queue->get_device(), static_cast<uintptr_t>(color.handle), [&] {
+        return stream.scene_engine.Get(output.device, static_cast<HWND>(swapchain->get_hwnd())).VerifiedFamily();
+      });
+    }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (sdk_physical) {
       ++stream.present_work.sdk_physical;
@@ -2429,7 +2434,10 @@ inline void ObserveTemporalApplication(reshade::api::command_queue* queue, resha
               if (stream.standalone_depth12) {
                 if (discover_motion12) {
                   temporal_backend::SceneMotionDx12 camera;
-                  const auto& depth12 = stream.standalone_depth12;
+                  auto& depth12 = stream.standalone_depth12;
+                  if (!bridge::SceneProjection{depth12.world_to_clip}) {
+                    embedded_fsr2::ReadSceneCamera(queue->get_device(), depth12, stream.scene_camera_place12);
+                  }
                   const bridge::SceneProjection projection{depth12.world_to_clip};
                   const auto previous = stream.temporal_source.pair.previous.source.sequence;
                   // PickCameraLocked: separate a moving camera offset from a

@@ -615,11 +615,12 @@ inline void OnDescriptors(api::command_list* list, api::shader_stage stages, api
 }
 
 inline void OnTables(api::command_list* list, api::shader_stage stages, api::pipeline_layout layout,
-                     uint32_t first, uint32_t count, const api::descriptor_table*) noexcept {
+                     uint32_t first, uint32_t count, const api::descriptor_table* tables) noexcept {
   Observe([&] {
     if ((stages & api::shader_stage::all_graphics) == api::shader_stage{}) return;
     if (const uint64_t id = ObserveList(list); id != 0) {
-      observer.BindLayout(id, layout.handle, first, count);
+      // SetGraphicsRootDescriptorTable publishes one graphics root at a time.
+      observer.BindLayout(id, layout.handle, first, count, false, count == 1 && tables ? tables[0].handle : 0);
     }
   });
 }

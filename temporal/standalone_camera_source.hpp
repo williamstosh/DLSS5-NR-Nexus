@@ -564,6 +564,40 @@ struct Resource {
   }
 };
 
+// NoteCameraCandidates, MFG Unlocker 1.8.2 (Michael Robles, MIT).
+// A list keeps binding identities only. Resolve the camera from the most
+// drawn places in submitted work, outside this observer's lock.
+struct CameraBinding {
+  uint64_t signature = 0, buffer = 0, offset = 0;
+  uint32_t parameter = 0, descriptors = 0, draws = 0;
+};
+
+struct CameraBindings {
+  uint64_t cpu = 0, gpu = 0;
+  uint32_t descriptors = 0;
+  std::vector<CameraBinding> active;
+
+  void Heap(uint64_t next_cpu, uint64_t next_gpu, uint32_t count) {
+    if (cpu != next_cpu || gpu != next_gpu) {
+      std::erase_if(active, [](const auto& slot) { return slot.descriptors; });
+    }
+    cpu = next_cpu;
+    gpu = next_gpu;
+    descriptors = count;
+  }
+
+  void Bind(CameraBinding place) {
+    auto at = std::ranges::find(active, place.parameter, &CameraBinding::parameter);
+    if (!place.buffer) {
+      if (at != active.end()) active.erase(at);
+    } else if (at != active.end()) {
+      *at = place;
+    } else {
+      active.push_back(place);
+    }
+  }
+};
+
 // Adapted from MFG Unlocker 1.8.2 live_d3d12.cpp (Michael Robles, MIT).
 // Retain the most-used root payload per parameter in the submitted depth
 // segment. PushConstants already keeps immutable versions across rewrites.
@@ -576,6 +610,18 @@ struct DepthRoots {
     std::shared_ptr<const Bytes> bytes;
   };
   std::vector<Run> runs;
+  std::vector<CameraBinding> uploads;
+
+  void Note(CameraBinding place, uint32_t draws) {
+    for (auto& kept : uploads) {
+      if (kept.signature != place.signature || kept.parameter != place.parameter) continue;
+      place.draws = kept.draws + draws;
+      kept = place;
+      return;
+    }
+    place.draws = draws;
+    if (uploads.size() < 24) uploads.push_back(place);
+  }
 
   Run* At(uint64_t layout, uint32_t parameter) {
     for (auto& run : runs) {
@@ -608,6 +654,7 @@ struct DepthRoots {
   }
 
   void Append(const DepthRoots& next) {
+    for (const auto& place : next.uploads) Note(place, place.draws);
     for (const auto& run : next.runs) {
       if (auto* held = At(run.layout, run.parameter); held && run.best > held->best) *held = run;
     }
@@ -706,6 +753,7 @@ struct DepthRecording {
 #endif
   };
   Attachments attachments;
+  CameraBindings cameras;
   uint64_t drawn_auxiliary = 0;
   DXGI_FORMAT pipeline_color = DXGI_FORMAT_UNKNOWN, pipeline_auxiliary = DXGI_FORMAT_UNKNOWN;
   std::optional<bool> pipeline_mrt;
@@ -1831,6 +1879,7 @@ class Observer {
       }
       depth.pass.Draw(depth.writer ? depth.writer : depth.pipeline_mrt, displays);
       if (depth.root_camera || velocity_) depth.pass.roots.Draw(state->bindings);
+      for (const auto& place : depth.cameras.active) depth.pass.roots.Note(place, 1);
     }
     const auto& attachments = depth.attachments;
     const bool known_attachments = !attachments.unresolved
@@ -2239,7 +2288,20 @@ class Observer {
       entry->second.surface.viewport = viewport;
     }
   }
-  void BindLayout(uint64_t list, uint64_t layout, uint32_t first, uint32_t count, bool depth_roots = false) {
+  void CameraHeap(uint64_t native, uint64_t cpu, uint64_t gpu, uint32_t descriptors) {
+    const internal::ObservationLock lock(mutex_);
+    if (auto* state = NativeDepthList(native)) state->depth.cameras.Heap(cpu, gpu, descriptors);
+  }
+
+  std::vector<internal::CameraBinding> CameraUploads(const DepthSource& source) const {
+    const std::shared_lock lock(mutex_);
+    const auto found = queues_.find(source.source.queue);
+    if (found == queues_.end() || found->second.depth.source.token != source.token) return {};
+    return found->second.depth.pass.roots.uploads;
+  }
+
+  void BindLayout(uint64_t list, uint64_t layout, uint32_t first, uint32_t count, bool depth_roots = false,
+                  uint64_t table = 0) {
     const internal::ObservationLock lock(mutex_);
     const auto entry = lists_.find(list);
     if (entry == lists_.end()) return;
@@ -2253,6 +2315,12 @@ class Observer {
       state.layout = layout;
       state.layout_generation = (layout == 0 ? 0 : devices_[state.source.device].layouts.try_emplace(layout, ++serial_).first->second);
       state.bindings.clear();
+      state.depth.cameras.active.clear();
+    }
+    if (count && state.depth.token && DirectVelocity()) {
+      auto& camera = state.depth.cameras;
+      const bool valid = table && camera.gpu && table >= camera.gpu;
+      camera.Bind({layout, valid ? camera.cpu : 0, valid ? table - camera.gpu : 0, first, camera.descriptors});
     }
     std::erase_if(state.bindings, [first, count](const internal::BoundBytes& binding) {
       return binding.location.parameter >= first && binding.location.parameter - first < count;
@@ -2271,6 +2339,7 @@ class Observer {
         list.layout = 0;
         list.layout_generation = 0;
         list.bindings.clear();
+        list.depth.cameras.active.clear();
       }
     }
   }
@@ -2285,6 +2354,11 @@ class Observer {
       return (binding.location.stages & stages) != 0 && binding.location.parameter == parameter
              && (d12 || binding.location.slot == slot);
     });
+    // ReShade resolves a graphics root CBV to a buffer and byte offset.
+    // It has no descriptor size. Retain just the key for the UPLOAD owner.
+    if (d12 && state.depth.token && DirectVelocity() && layout && layout == state.layout) {
+      state.depth.cameras.Bind({layout, resource, offset, parameter});
+    }
     if (resource == 0 || (d12 && (size == UINT64_MAX || layout == 0 || layout != state.layout))) return;
     const auto owner = devices_.find(state.source.device);
     if (owner == devices_.end()) return;

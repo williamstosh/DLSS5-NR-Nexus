@@ -40,6 +40,8 @@ The [DX12 multi-pass test](tests/cross_api/source_fsr2_dx12.hpp) adapts the comp
 [MFG Unlocker #267](https://github.com/dashdogy/MFG-Unlocker/blob/869bb4109d029d72271dd7c04d937c17ed93b080/tests/scene_feed/live_d3d12_warp_test.cpp#L2196-L2532).
 Nexus adds swapchain output and history readback, a follow-up binding check, and dispatch and constant fault cases in the existing DirectX test program.
 
+The DX12 temporal pass path in [scene_taa_dx12.hpp](temporal/scene_taa_dx12.hpp), [scene_fsr2_observe_dx12.hpp](temporal/scene_fsr2_observe_dx12.hpp) and [scene_dx12.hpp](sr/scene_dx12.hpp) adapts [OnPass, TakePass and the view and jitter readers](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live_d3d12.cpp#L4912-L5785) to ReShade command lists and the Nexus SR runtime. The feedback and auxiliary-output cases in [scene_fsr2_dx12_tests.cpp](tests/scene_fsr2_dx12_tests.cpp) draw on the upstream D3D12 WARP test.
+
 The [embedded FSR2 chain](temporal/scene_fsr2_dx12.hpp), [DX12 binding observer](temporal/scene_fsr2_observe_dx12.hpp)
 and [unified SR handoff](sr/scene_dx12.hpp) adapt MFG Unlocker [#267](https://github.com/dashdogy/MFG-Unlocker/pull/267)
 from the pinned [pass reader](https://github.com/dashdogy/MFG-Unlocker/blob/1f02ce2b23b32855deae0174b1b5995e3531b483/source/native/scene_feed/live_d3d12.cpp#L4221-L4484)

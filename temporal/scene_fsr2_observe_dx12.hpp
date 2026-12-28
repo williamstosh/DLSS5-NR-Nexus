@@ -69,11 +69,15 @@ inline void InitPipeline(api::device* host, api::pipeline_layout, uint32_t count
                          const api::pipeline_subobject* parts, api::pipeline pipeline) {
   if (!host || host->get_api() != api::device_api::d3d12 || !pipeline.handle || !parts) return;
   for (const auto& part : std::span(parts, count)) {
-    if (part.type != api::pipeline_subobject_type::compute_shader || !part.count || !part.data) continue;
+    if ((part.type != api::pipeline_subobject_type::compute_shader && part.type != api::pipeline_subobject_type::pixel_shader)
+        || !part.count || !part.data) continue;
+    if (part.type == api::pipeline_subobject_type::pixel_shader && !scene_feed::Enabled()) return;
     const auto& code = *static_cast<const api::shader_desc*>(part.data);
     if (!code.code || !code.code_size) return;
     Shader shader{};
-    shader.threads = ::scene_feed::shader_threads::Read(code.code, code.code_size);
+    if (part.type == api::pipeline_subobject_type::compute_shader) {
+      shader.threads = ::scene_feed::shader_threads::Read(code.code, code.code_size);
+    }
     shader.reflected = bind::ReadShader(code.code, code.code_size, shader.ranges.data(),
                                         static_cast<uint32_t>(shader.ranges.size()), shader.count);
     auto* state = reinterpret_cast<ID3D12PipelineState*>(pipeline.handle);
@@ -114,28 +118,71 @@ inline void DestroyResource(api::device* host, api::resource resource) {
 
 // A pointer is meaningful only within the current CPU recording. D3D12
 // serializes mutation of one list, including native and public callbacks.
+namespace taa = scene_feed::taa_dx12;
+
+// Only the table arguments of the graphics root are invalidated by changing
+// descriptor heaps. Keep their actual GPU handles for display tracing and
+// replay, alongside the existing complete compute state.
+struct Graphics {
+  struct Table {
+    RootArgumentKind kind = RootArgumentKind::kNone;
+    uint64_t address = 0;
+  };
+  std::array<Table, kMaxRootParameters> root_arguments{};
+  ID3D12DescriptorHeap* heaps[kMaxDescriptorHeaps]{};
+  UINT heap_count = 0;
+  ID3D12RootSignature* signature = nullptr;
+  std::array<uintptr_t, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> targets{};
+  uintptr_t depth = 0;
+  uint64_t window = 0;
+
+  void Restore(ID3D12GraphicsCommandList* list) const noexcept {
+    if (!signature) return;
+    const InjectedCommandScope inside;
+    for (UINT i = 0; i < root_arguments.size(); ++i) {
+      const auto& table = root_arguments[i];
+      if (table.address) list->SetGraphicsRootDescriptorTable(i, {table.address});
+    }
+  }
+};
+
 struct Recording {
   struct Transition {
     ID3D12Resource* resource;
     std::optional<D3D12_RESOURCE_STATES> state;
   };
   chain::BuiltUpscaler built;
+  taa::Batch path;
+  Graphics graphics;
+  uint64_t taa_frame = 0;
   ID3D12Resource* final_image = nullptr;
   std::vector<Transition> transitions;
   uint64_t generation = 0, serial = 0;
   bool predicated = false, observing = false;
 
-  void Reset() {
+  void ResetScene() {
     built.Reset();
     final_image = nullptr;
     transitions.clear();
+    path.Reset();
+    graphics = {};
+    taa_frame = 0;
     generation = scene_feed::Generation();
+  }
+
+  void Refresh() {
+    if (generation != scene_feed::Generation()) ResetScene();
+  }
+
+  void Reset() {
+    ResetScene();
     ++serial;
     predicated = false;
   }
 
   void Write(ID3D12Resource* resource) noexcept {
     built.Write(resource);
+    path.Overwrite(taa::Identity(resource));
     if (final_image == resource) final_image = nullptr;
   }
 
@@ -257,6 +304,119 @@ struct Source {
   }
 };
 
+// CameraState / NoteCameraCandidates / ReadCamera / IdentifyCameraLocked.
+// Use the same graphics heap, descriptor copies and UPLOAD range resolver
+// as embedded FSR2. Never call Map while either registry is locked.
+struct CameraPlace {
+  uint64_t signature = 0;
+  uint32_t parameter = 0, slot = 0, offset = 0;
+  bool columns = false;
+  ::scene_feed::live_policy::CameraForm form = ::scene_feed::live_policy::CameraForm::eProduct;
+};
+
+inline void ReadSceneCamera(api::device* host, scene_feed::dx12::FrameDepth& frame, CameraPlace& held) {
+  namespace camera = temporal_backend::standalone_camera_source;
+  namespace policy = ::scene_feed::live_policy;
+  auto bindings = camera::observer.CameraUploads(frame.source);
+  if (bindings.empty()) return;
+  const auto owner = Owner(host);
+  if (!owner) return;
+  struct Candidate {
+    Source source;
+    CameraPlace place;
+    uint32_t draws = 0;
+  };
+  std::array<Candidate, 24> candidates;
+  uint32_t count = 0;
+  {
+    const std::shared_lock lock(owner->mutex);
+    for (const auto& binding : bindings) {
+      if (count == candidates.size()) break;
+      const auto layout = owner->scene_layouts.find(reinterpret_cast<ID3D12RootSignature*>(binding.signature));
+      const auto* parameter = layout != owner->scene_layouts.end() && binding.parameter < layout->second.parameters.size()
+          ? &layout->second.parameters[binding.parameter] : nullptr;
+      if (parameter && parameter->visibility != D3D12_SHADER_VISIBILITY_ALL
+          && parameter->visibility != D3D12_SHADER_VISIBILITY_VERTEX) continue;
+      const auto add = [&](uint32_t slot, uint64_t address, uint64_t bytes) {
+        if (address && count < candidates.size()) {
+          candidates[count++] = {{.address = address, .bytes = bytes},
+                                 {binding.signature, binding.parameter, slot}, binding.draws};
+        }
+      };
+      if (!binding.descriptors) {
+        const auto buffer = owner->scene_resources.find(reinterpret_cast<ID3D12Resource*>(binding.buffer));
+        if (buffer == owner->scene_resources.end() || !buffer->second.upload) continue;
+        const auto upload = owner->scene_uploads.find(buffer->second.upload);
+        if (upload == owner->scene_uploads.end() || binding.offset >= upload->second.size) continue;
+        add(0, upload->first + binding.offset, upload->second.size - binding.offset);
+      } else if (parameter && parameter->type == bind::Parameter::eTable) {
+        const auto stride = owner->scene_stride;
+        if (!stride || binding.offset % stride) continue;
+        for (const auto& range : std::span(layout->second.ranges).subspan(parameter->firstRange, parameter->rangeCount)) {
+          if (range.kind != bind::Register::eConstants) continue;
+          for (uint32_t i = 0; i < (std::min)(4u, range.count); ++i) {
+            const auto index = binding.offset / stride + range.offset + i;
+            if (index >= binding.descriptors) break;
+            const auto view = owner->descriptors.find(static_cast<SIZE_T>(binding.buffer + index * stride));
+            if (view != owner->descriptors.end() && view->second.scene.kind == bind::Register::eConstants) {
+              add(range.offset + i, view->second.scene.address, view->second.scene.detail);
+            }
+          }
+        }
+      }
+    }
+  }
+  const auto width = frame.source.width, height = frame.source.height;
+  const auto use = [&](const policy::SceneCamera& selected) {
+    std::copy_n(selected.viewProjection, frame.world_to_clip.size(), frame.world_to_clip.begin());
+    frame.jitter = {selected.jitterX, selected.jitterY};
+  };
+  std::array<float, 1024> values;
+  auto active = std::span(candidates).first(count);
+  if (held.signature) {
+    for (const auto& candidate : active) {
+      if (candidate.place.signature != held.signature || candidate.place.parameter != held.parameter
+          || candidate.place.slot != held.slot) continue;
+      const auto size = policy::CameraFloats(held.form);
+      const auto offset = uint64_t{held.offset} * sizeof(float);
+      if (offset + size * sizeof(float) > candidate.source.bytes) break;
+      auto source = candidate.source;
+      source.address += offset;
+      if (source.Read(*owner, std::span(values).first(size)) != size) break;
+      const auto selected = policy::SceneCameraAt(values.data(), size, 0, held.columns, width, height, held.form);
+      if (selected.found && !selected.turnOnly) return use(selected);
+      break;
+    }
+    held = {};
+  }
+  // Only the six most-drawn places are searched. Once identified, the
+  // matrix alone is addressed in the current frame's binding above.
+  std::ranges::sort(active, std::ranges::greater{}, &Candidate::draws);
+  std::array<policy::SceneCamera, 8> found;
+  std::array<Candidate, 8> owners;
+  uint32_t n = 0;
+  for (const auto& candidate : active.first((std::min)(active.size(), size_t{6}))) {
+    const auto size = static_cast<uint32_t>(candidate.source.Read(*owner, values));
+    if (!size) continue;
+    const auto many = policy::FindSceneCameras(values.data(), size, width, height, found.data() + n,
+                                               static_cast<uint32_t>(found.size()) - n);
+    std::fill_n(owners.begin() + n, many, candidate);
+    n += many;
+    if (n == found.size()) break;
+  }
+  const auto best = policy::ChooseSceneCamera(n, false, [&](uint32_t i) -> const auto& { return found[i]; },
+                                               [&](uint32_t i) { return owners[i].draws; }, [](uint32_t) { return false; });
+  if (best < 0) return;
+  const auto choice = static_cast<size_t>(best);
+  const auto& selected = found[choice];
+  if (selected.turnOnly) return;
+  held = owners[choice].place;
+  held.offset = selected.offset;
+  held.columns = selected.columns;
+  held.form = selected.form;
+  use(selected);
+}
+
 // Adapted from TableView, ReadPlace, AddRead/AddWrite and GatherPass. The
 // upstream bounds cover the FSR2 passes and keep unbounded tables finite.
 struct Gather {
@@ -268,7 +428,8 @@ struct Gather {
   uint64_t heap_gpu = 0, heap_cpu = 0;
   uint32_t heap_size = 0, stride = 0;
 
-  void Read(const Device& owner, const ComputeStateFields& state, const Shader& shader,
+  template <typename State>
+  void Read(const Device& owner, const State& state, const Shader& shader,
             const bind::RootLayout& layout) {
     const auto constant = [&](uint64_t address, uint64_t size) {
       if (!address || source_count == sources.size()) return;
@@ -278,12 +439,15 @@ struct Gather {
       const bool write = kind == bind::Register::eWrite;
       const auto missing = [&] { unknown_writes |= write && declared; };
       if (slot.parameter < 0 || static_cast<size_t>(slot.parameter) >= layout.parameters.size()) return missing();
+      if (static_cast<size_t>(slot.parameter) >= kMaxRootParameters) return missing();
       const auto& arg = state.root_arguments[slot.parameter];
       if (!slot.table) {
         if (kind == bind::Register::eConstants) {
           if (arg.kind == RootArgumentKind::kConstantBufferView) constant(arg.address, UINT64_MAX);
-          if (arg.kind == RootArgumentKind::kConstants && source_count < sources.size()) {
-            sources[source_count++] = {.constants = &arg};
+          if constexpr (std::is_same_v<State, ComputeStateFields>) {
+            if (arg.kind == RootArgumentKind::kConstants && source_count < sources.size()) {
+              sources[source_count++] = {.constants = &arg};
+            }
           }
         } else if (write && arg.kind == RootArgumentKind::kUnorderedAccessView) {
           unknown_writes = true;  // A buffer side effect cannot be replaced by one output texture.
@@ -330,7 +494,7 @@ struct Gather {
       for (const auto& range : std::span(shader.ranges).first(shader.count)) {
         const auto end = (std::min)(uint64_t{range.upper} + 1, uint64_t{range.lower} + RANGE_CAP);
         for (uint64_t reg = range.lower; reg < end; ++reg) {
-          place(range.kind, bind::Locate(layout, range.kind, range.space, static_cast<uint32_t>(reg), false),
+          place(range.kind, bind::Locate(layout, range.kind, range.space, static_cast<uint32_t>(reg), std::is_same_v<State, Graphics>),
                 range.upper != UINT32_MAX);
         }
       }
@@ -338,6 +502,9 @@ struct Gather {
     }
     for (size_t i = 0; i < layout.parameters.size(); ++i) {
       const auto& parameter = layout.parameters[i];
+      if constexpr (std::is_same_v<State, Graphics>) {
+        if (!bind::Visible(parameter.visibility, true)) continue;
+      }
       if (parameter.type != bind::Parameter::eTable) {
         const auto kind = parameter.type == bind::Parameter::eRead ? bind::Register::eRead
             : parameter.type == bind::Parameter::eWrite ? bind::Register::eWrite : bind::Register::eConstants;
@@ -353,12 +520,190 @@ struct Gather {
   }
 };
 
+// A draw is used only for display ancestry and the geometry viewport. The
+// game's own graphics pass is never suppressed by a compute TAA offer.
+inline Recording* Current(api::command_list* commands) {
+  if (!commands || commands->get_device()->get_api() != api::device_api::d3d12 || !EmbeddedFsr2Requested()) return nullptr;
+  auto* recording = Find(reinterpret_cast<ID3D12GraphicsCommandList*>(commands->get_native()));
+  if (recording) recording->Refresh();
+  return recording;
+}
+
+inline void Targets(api::command_list* commands, uint32_t count, const api::resource_view* views, api::resource_view depth) {
+  auto* recording = Current(commands);
+  if (!recording) return;
+  auto& graphics = recording->graphics;
+  const auto image = [&](api::resource_view view) {
+    return view.handle ? static_cast<uintptr_t>(commands->get_device()->get_resource_from_view(view).handle) : uintptr_t{};
+  };
+  graphics.depth = image(depth);
+  for (size_t i = 0; i < graphics.targets.size(); ++i) {
+    graphics.targets[i] = views && i < count ? image(views[i]) : 0;
+  }
+}
+
+inline void Viewports(api::command_list* commands, uint32_t first, uint32_t count, const api::viewport* views) {
+  auto* recording = Current(commands);
+  if (!recording) return;
+  recording->graphics.window = !first && count == 1 && views
+      ? taa::policy::WindowVotes::Pack(views->x, views->y, views->width, views->height) : 0;
+}
+
+template <typename... Offsets>
+inline void Tables(api::command_list* commands, api::shader_stage stages, api::pipeline_layout layout,
+                   uint32_t first, uint32_t count, const api::descriptor_table* tables, Offsets...) {
+  if ((stages & api::shader_stage::all_graphics) == api::shader_stage(0)) return;
+  auto* recording = Current(commands);
+  if (!recording) return;
+  auto& graphics = recording->graphics;
+  auto* signature = reinterpret_cast<ID3D12RootSignature*>(layout.handle);
+  if (signature != graphics.signature || !signature) {
+    graphics.signature = signature;
+    graphics.root_arguments = {};
+  }
+  for (uint32_t i = 0; tables && i < count && first + i < graphics.root_arguments.size(); ++i) {
+    graphics.root_arguments[first + i] = {RootArgumentKind::kTable, tables[i].handle};
+  }
+}
+
+inline void Heaps(ID3D12GraphicsCommandList* list, UINT count, ID3D12DescriptorHeap* const* heaps) {
+  auto& camera = temporal_backend::standalone_camera_source::observer;
+  if (camera.DirectVelocity() && camera.DepthArmed()) {
+    uint64_t cpu = 0, gpu = 0;
+    UINT descriptors = 0;
+    for (UINT i = 0; heaps && i < count; ++i) {
+      auto* heap = heaps[i];
+      if (!heap || heap->GetDesc().Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) continue;
+      renodx::utils::directx::NativeFromReShadeProxy(&heap);
+      cpu = heap->GetCPUDescriptorHandleForHeapStart().ptr;
+      gpu = heap->GetGPUDescriptorHandleForHeapStart().ptr;
+      descriptors = heap->GetDesc().NumDescriptors;
+      break;
+    }
+    camera.CameraHeap(reinterpret_cast<uintptr_t>(list), cpu, gpu, descriptors);
+  }
+  if (!EmbeddedFsr2Requested()) return;
+  if (auto* recording = Find(list)) {
+    auto& graphics = recording->graphics;
+    if (count <= kMaxDescriptorHeaps && SameDescriptorHeapSet(graphics.heaps, graphics.heap_count, heaps, count)) return;
+    graphics.root_arguments = {};
+    graphics.heap_count = count <= kMaxDescriptorHeaps ? count : 0;
+    if (graphics.heap_count) std::copy_n(heaps, graphics.heap_count, graphics.heaps);
+  }
+}
+
+template <typename Observe>
+inline void WithShadow(ID3D12GraphicsCommandList* list, Observe observe) {
+  if (list_state_mode.load(std::memory_order_relaxed) == kListStateObjectAttached) {
+    Microsoft::WRL::ComPtr<ListStateObject> object;
+    object.Attach(AcquireListState(list, false));
+    if (object) observe(object->shadow);
+  } else {
+    std::unique_ptr<CapturedComputeState, decltype(&ReleaseCaptureSlot)> snapshot(AcquireCaptureSlot(), &ReleaseCaptureSlot);
+    if (!snapshot) return;
+    SeedCaptureFromShadow(list, *snapshot);
+    observe(*snapshot);
+  }
+}
+
+inline bool GatherBindings(const ComputeStateFields& state, Device& owner, Gather& pass,
+                           Shader& shader, const Graphics* graphics = nullptr) {
+  auto* root = graphics ? graphics->signature : state.compute_root_signature;
+  if (!state.pipeline_state || !root) return false;
+  UINT bytes = sizeof(shader);
+  if (FAILED(state.pipeline_state->GetPrivateData(kShader, &bytes, &shader))) shader = {};
+  for (UINT i = 0; i < state.heap_count; ++i) {
+    auto* heap = state.heaps[i];
+    if (!heap || heap->GetDesc().Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) continue;
+    renodx::utils::directx::NativeFromReShadeProxy(&heap);
+    pass.heap_gpu = heap->GetGPUDescriptorHandleForHeapStart().ptr;
+    pass.heap_cpu = heap->GetCPUDescriptorHandleForHeapStart().ptr;
+    pass.heap_size = heap->GetDesc().NumDescriptors;
+    pass.stride = owner.scene_stride;
+    break;
+  }
+  if (!pass.heap_size) return false;
+  std::shared_lock lock(owner.mutex);
+  const auto layout = owner.scene_layouts.find(root);
+  if (layout == owner.scene_layouts.end()) return false;
+  if (graphics) pass.Read(owner, *graphics, shader, layout->second);
+  else pass.Read(owner, state, shader, layout->second);
+  return true;
+}
+
+inline bool Draw(api::command_list* commands, uint32_t vertices, uint32_t instances, uint32_t, uint32_t) {
+  auto* recording = Current(commands);
+  if (!recording || !vertices || !instances || recording->predicated) return false;
+  GuardHook([&] {
+    const auto& graphics = recording->graphics;
+    taa::graph::Step edge;
+    edge.depth = graphics.depth;
+    edge.preserves = true;
+    for (const auto image : graphics.targets) {
+      if (image) edge.Write(image);
+    }
+    if (!edge.writes && !edge.depth) return;
+    if (instances == 1 && (vertices == 3 || vertices == 4 || vertices == 6) && graphics.signature && edge.writes) {
+      auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(commands->get_native());
+      WithShadow(list, [&](const ComputeStateFields& state) {
+        const auto owner = Owner(commands->get_device());
+        Gather pass;
+        Shader shader{};
+        if (!owner || !GatherBindings(state, *owner, pass, shader, &graphics)) return;
+        edge.kind = taa::graph::Kind::Pixel;
+        for (const auto& read : std::span(pass.reads).first(pass.read_count)) {
+          edge.Read(taa::Identity(read.resource));
+        }
+      });
+    }
+    recording->path.trace.Record(edge);
+    if (graphics.depth) recording->path.Write(graphics.depth, graphics.window, true);
+    for (uint32_t i = 0; i < edge.writes; ++i) recording->path.Write(edge.write[i], graphics.window);
+  });
+  return false;
+}
+
+inline bool DrawIndexed(api::command_list* commands, uint32_t indices, uint32_t instances, uint32_t, int32_t, uint32_t) {
+  return Draw(commands, indices, instances, 0, 0);
+}
+
+inline void Submit(api::command_queue*, api::command_list* commands) {
+  auto* recording = Current(commands);
+  if (!recording || (!recording->path.order && !recording->path.trace.Size())) return;
+  GuardHook([&] {
+    auto owner = Owner(commands->get_device());
+    if (!owner) return;
+    const std::lock_guard lock(owner->taa.mutex);
+    owner->taa.path.Begin(recording->generation);
+    owner->taa.path.Submit(recording->path);
+    if (recording->taa_frame) owner->taa.delivered = recording->taa_frame;
+  });
+}
+
+template <typename Family>
+inline void Finish(api::device* host, uintptr_t displayed, Family family) {
+  if (!EmbeddedFsr2Requested()) return;
+  if (auto owner = Owner(host)) {
+    const auto generation = scene_feed::Generation();
+    {
+      const std::lock_guard lock(owner->taa.mutex);
+      owner->taa.path.Begin(generation);
+      if (!owner->taa.path.Finish(displayed)) return;
+    }
+    // Reuse the owning output's existing engine cache. No filesystem or
+    // adapter work under the command-recording lock.
+    const auto observed = family();
+    const std::lock_guard lock(owner->taa.mutex);
+    if (generation == scene_feed::Generation()) owner->taa.path.SetFamily(observed);
+  }
+}
+
 inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32_t z) {
   if (!commands || !x || !y || !z || commands->get_device()->get_api() != api::device_api::d3d12) return false;
   if (!EmbeddedFsr2Requested()) return false;
   const CallbackScope callback;
   if (!callback) return false;
-  bool replaced = false;
+  bool replaced = false, original_recorded = false;
   GuardHook([&] {
     auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(commands->get_native());
     auto* recording = Find(list);
@@ -383,13 +728,8 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
 #endif
     // A second window can present in the middle of this recording.
     // Only reset/re-record or a provider change ends this list's chain.
-    const auto generation = scene_feed::Generation();
-    if (recording->generation != generation) {
-      recording->built.Reset();
-      recording->transitions.clear();
-      recording->final_image = nullptr;
-    }
-    recording->generation = generation;
+    recording->Refresh();
+    const auto generation = recording->generation;
     if (recording->predicated || (z != 1 && !recording->built.Active() && !recording->final_image)) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
     diagnostics::eligible.fetch_add(1, std::memory_order_relaxed);
@@ -403,29 +743,11 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
       diagnostics::rooted.fetch_add(1, std::memory_order_relaxed);
 #endif
       Shader shader{};
-      UINT bytes = sizeof(shader);
-      if (FAILED(state.pipeline_state->GetPrivateData(kShader, &bytes, &shader))) shader = {};
       Gather pass;
-      for (UINT i = 0; i < state.heap_count; ++i) {
-        auto* heap = state.heaps[i];
-        if (!heap || heap->GetDesc().Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) continue;
-        renodx::utils::directx::NativeFromReShadeProxy(&heap);
-        pass.heap_gpu = heap->GetGPUDescriptorHandleForHeapStart().ptr;
-        pass.heap_cpu = heap->GetCPUDescriptorHandleForHeapStart().ptr;
-        pass.heap_size = heap->GetDesc().NumDescriptors;
-        pass.stride = owner->scene_stride;
-        break;
-      }
-      if (!pass.heap_size) return;
+      if (!GatherBindings(state, *owner, pass, shader)) return;
 #if defined(NR_NEXUS_DEV_CONTROL)
       diagnostics::heaps.fetch_add(1, std::memory_order_relaxed);
 #endif
-      {
-        std::shared_lock lock(owner->mutex);
-        const auto layout = owner->scene_layouts.find(state.compute_root_signature);
-        if (layout == owner->scene_layouts.end()) return;
-        pass.Read(*owner, state, shader, layout->second);
-      }
       // An unrelated write loses the old output association. A pass
       // that reads it in place is still processing that same image.
       if (auto* output = recording->final_image) {
@@ -464,19 +786,53 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
       if (seen.numbers.found && !prior.numbers.found) diagnostics::constants.fetch_add(1, std::memory_order_relaxed);
       if (match) diagnostics::matches.fetch_add(1, std::memory_order_relaxed);
 #endif
-      if (!match) return;
-      for (auto* image : {&match->color, &match->motion, &match->depth, &match->accumulated, &match->output}) {
-        if (image->resource) recording->Resolve(image);
+      const chain::Pass observed{std::span(pass.reads).first(pass.read_count),
+                                 std::span(pass.writes).first(pass.write_count), x, y, z,
+                                 shader.threads, pass.unknown_writes};
+      std::optional<taa::Offer> offer;
+      {
+        const std::lock_guard lock(owner->taa.mutex);
+        owner->taa.path.Begin(generation);
+        offer = owner->taa.path.Observe(recording->path,
+            match ? 0 : reinterpret_cast<uintptr_t>(state.pipeline_state), observed);
+        if (offer) {
+          owner->taa.sampling.Observe(*offer, pass.source_count, [&](size_t i, std::span<float> values) {
+            return pass.sources[i].Read(*owner, values);
+          });
+        }
       }
-      if (match->depth.resource && !match->reversed) {
-        match->reversed = temporal_backend::standalone_camera_source::observer.RecordedDepthDirection(
-            reinterpret_cast<uintptr_t>(list), reinterpret_cast<uintptr_t>(match->depth.resource));
+      if (!match && !offer) return;
+      const auto resolve = [&](auto& inputs) {
+        for (auto* image : {&inputs.color, &inputs.motion, &inputs.depth, &inputs.output}) {
+          if (image->resource) recording->Resolve(image);
+        }
+        if (inputs.depth.resource && !inputs.reversed) {
+          inputs.reversed = temporal_backend::standalone_camera_source::observer.RecordedDepthDirection(
+              reinterpret_cast<uintptr_t>(list), reinterpret_cast<uintptr_t>(inputs.depth.resource));
+        }
+        if (inputs.depth.resource && !inputs.reversed) {
+          std::shared_lock lock(owner->mutex);
+          const auto at = owner->scene_resources.find(inputs.depth.resource);
+          if (at != owner->scene_resources.end()) inputs.reversed = at->second.reversed;
+        }
+      };
+      if (offer) {
+        resolve(*offer);
+        if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+        struct Restore {
+          const Graphics& graphics;
+          ID3D12GraphicsCommandList* list;
+          ~Restore() { graphics.Restore(list); }
+        } restore{recording->graphics, list};
+        replaced = OnSceneTaa12(commands, *offer, x, y, original_recorded);
+        if (replaced) {
+          recording->final_image = offer->output.resource;
+          recording->taa_frame = offer->frame;
+        }
+        return;
       }
-      if (match->depth.resource && !match->reversed) {
-        std::shared_lock lock(owner->mutex);
-        const auto at = owner->scene_resources.find(match->depth.resource);
-        if (at != owner->scene_resources.end()) match->reversed = at->second.reversed;
-      }
+      resolve(*match);
+      if (match->accumulated.resource) recording->Resolve(&match->accumulated);
       // DispatchDx12 owns the existing capture/restore envelope. Release
       // descriptor and striped shadow locks before invoking any SDK code.
       replaced = OnEmbeddedFsr2(commands, *match);
@@ -485,18 +841,9 @@ inline bool Dispatch(api::command_list* commands, uint32_t x, uint32_t y, uint32
 #endif
       if (replaced) recording->final_image = match->output.resource;
     };
-    if (list_state_mode.load(std::memory_order_relaxed) == kListStateObjectAttached) {
-      Microsoft::WRL::ComPtr<ListStateObject> object;
-      object.Attach(AcquireListState(list, false));
-      if (object) observe(object->shadow);
-    } else {
-      std::unique_ptr<CapturedComputeState, decltype(&ReleaseCaptureSlot)> snapshot(AcquireCaptureSlot(), &ReleaseCaptureSlot);
-      if (!snapshot) return;
-      SeedCaptureFromShadow(list, *snapshot);
-      observe(*snapshot);
-    }
+    WithShadow(list, observe);
   });
-  return replaced;
+  return replaced || original_recorded;
 }
 
 inline void Events(bool install) {
@@ -507,6 +854,12 @@ inline void Events(bool install) {
   NR_EMBEDDED_FSR2_EVENT(destroy_resource, DestroyResource);
   NR_EMBEDDED_FSR2_EVENT(destroy_pipeline_layout, DestroyLayout);
   NR_EMBEDDED_FSR2_EVENT(init_pipeline, InitPipeline);
+  NR_EMBEDDED_FSR2_EVENT(bind_render_targets_and_depth_stencil, Targets);
+  NR_EMBEDDED_FSR2_EVENT(bind_viewports, Viewports);
+  NR_EMBEDDED_FSR2_EVENT(bind_descriptor_tables, Tables);
+  NR_EMBEDDED_FSR2_EVENT(draw, Draw);
+  NR_EMBEDDED_FSR2_EVENT(draw_indexed, DrawIndexed);
+  NR_EMBEDDED_FSR2_EVENT(execute_command_list, Submit);
   NR_EMBEDDED_FSR2_EVENT(dispatch, Dispatch);
 #undef NR_EMBEDDED_FSR2_EVENT
 }

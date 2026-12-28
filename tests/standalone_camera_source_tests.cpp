@@ -1700,6 +1700,25 @@ void TestD12BorrowWatch() {
   draw(false, true, ::scene_feed::live_policy::kMinSceneDraws, OUTPUT + 1, true);
   const auto workload = seal();
   Check(workload && observe.BorrowDepth(*workload, 9, OUTPUT), "the normal offscreen picker remains available");
+  begin();
+  Check(observe.WatchVelocity(token, SOURCE, BUFFERS, true), "request local scene motion");
+  observe.BindLayout(LIST, ROOT_LAYOUT, 0, 0);
+  observe.BindBuffer(LIST, 1, ROOT_LAYOUT, 2, 0, 0x4000, 256, UINT64_MAX);
+  observe.CameraHeap(NATIVE, 0x1000, 0x2000, 64);
+  observe.BindLayout(LIST, ROOT_LAYOUT, 3, 1, false, 0x2080);
+  draw(false, true, 3, OUTPUT, true);
+  observe.BindBuffer(LIST, 1, ROOT_LAYOUT, 2, 0, 0x6000, 512, UINT64_MAX);
+  observe.CameraHeap(NATIVE, 0x3000, 0x5000, 12);
+  const auto uploaded = seal();
+  const auto proof = uploaded ? observe.BorrowDepth(*uploaded, 9, OUTPUT) : std::nullopt;
+  Check(proof.has_value(), "camera binding observation preserves readable depth");
+  if (proof) {
+    const auto places = observe.CameraUploads(*proof);
+    Check(places.size() == 2 && places[0].buffer == 0x4000 && places[0].offset == 256 && places[0].draws == 3
+              && places[1].buffer == 0x1000 && places[1].offset == 128 && places[1].descriptors == 64 && places[1].draws == 3,
+          "camera uses the root CBV and graphics table of submitted draws, not later rebindings");
+  }
+
   // The cross-API DX12 source uploads adjacent V and P at VS b1. A missing
   // DWORD here is zero in the real matrix, but must not be manufactured.
   constexpr camera::Matrix view{1, 0, 0, .5f, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};

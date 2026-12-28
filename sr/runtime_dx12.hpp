@@ -17,6 +17,7 @@
 #include <string>
 #include <utility>
 
+#include "../bridge/scene_audit_dx12.hpp"
 #include "../direct_call.hpp"
 #include "../fg_frame.hpp"
 #include "../submission_tracker.hpp"
@@ -44,6 +45,7 @@ struct FeatureKeyDx12 {
   GameMode game_mode = GameMode::UNKNOWN;
   DXGI_FORMAT scene_output = DXGI_FORMAT_UNKNOWN;
   bool hdr = false, auto_exposure = false, motion_low_res = false, motion_jittered = false, depth_inverted = false;
+  bool scene_taa = false;
   Settings settings;
   bool operator==(const FeatureKeyDx12&) const = default;
 };
@@ -81,7 +83,8 @@ struct StreamDx12 {
   }
 
   const char* Name() const {
-    return source == Source::TEMPORAL ? "Scene Feed FSR2" : source == Source::FFX ? "FFX" : "XeSS";
+    if (source == Source::TEMPORAL) return key.scene_taa ? "Scene Feed TAA" : "Scene Feed FSR2";
+    return source == Source::FFX ? "FFX" : "XeSS";
   }
 
   DispatchResult Report(const char* message, std::optional<NVSDK_NGX_Result> result = {},
@@ -98,6 +101,65 @@ struct StreamDx12 {
   }
 };
 
+// The same upstream GPU verification and decoder as Carrier and DX12
+// presentation. Here its descriptors and readback retire with the exact
+// game recording instead of the Carrier queue's copy point.
+struct TaaMotion12 {
+  struct Slot {
+    std::shared_ptr<submission::RecordingStatus> recording;
+    uint64_t signal = 0;
+  };
+  static constexpr UINT SLOTS = 8;
+  std::mutex mutex;
+  std::array<Slot, SLOTS> slots;
+  bridge::MotionAuditRing12<SLOTS> audit;
+  uintptr_t context = 0;
+  uint64_t generation = 0, signal = 0;
+  UINT width = 0, height = 0;
+  bool retired = false;
+
+  bool Idle() const {
+    return std::ranges::all_of(slots, [](const Slot& slot) { return submission::ResourceReleasable(&slot); });
+  }
+
+  ID3D12Resource* Decode(ID3D12GraphicsCommandList* list, const scene_feed::taa_dx12::Offer& offer) {
+    if (!nexus::queue_tracking_active.load(std::memory_order_relaxed)) return nullptr;
+    nexus::ComputeStateEnvelope state(list);
+    state.StopCapture();
+    if (!state.CanInject()) return nullptr;
+    renodx::utils::directx::NativeFromReShadeProxy(&list);
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return nullptr;
+    const std::lock_guard lock(mutex);
+    uint64_t completed = signal;
+    for (auto& slot : slots) {
+      if (!slot.signal) continue;
+      if (!submission::ResourceReleasable(&slot)) {
+        completed = (std::min)(completed, slot.signal - 1);
+      } else if (slot.recording && !slot.recording->submitted.load(std::memory_order_acquire)) {
+        // Its GPU costs and previous picture never existed.
+        audit.Discontinuity();
+        slot.recording.reset();
+      }
+    }
+    UINT index = 0;
+    while (index < SLOTS && slots[index].signal > completed) ++index;
+    if (index == SLOTS) return nullptr;
+    auto& slot = slots[index];
+    submission::TrackUse(list, &slot, submission::UseKind::kProvider);
+    slot.recording = submission::ObserveRecording(list);
+    slot.signal = ++signal;
+    const auto& view = offer.region;
+    const auto key = scene_feed::taa_dx12::graph::Mix(offer.pipeline, offer.shape);
+    state.MarkInjectionCommandsRecorded();
+    const nexus::InjectedCommandScope inside;
+    audit.SetSourceView(offer.color.format, view.x, view.y, view.width, view.height);
+    return audit.Record(device.Get(), list, offer.color.resource, offer.motion.resource, key,
+                        offer.frame, offer.frame - 1, index, completed, slot.signal, view.width, view.height,
+                        offer.color.state, offer.motion.state, offer.motion.format, offer.family);
+  }
+};
+
 // Keep the SDK owner until the device's NR features have also retired. A
 // game may destroy its upscaler while a previous list can still be replayed.
 struct DevicesDx12 {
@@ -108,6 +170,7 @@ struct DevicesDx12 {
   };
   std::list<Device> sessions;
   std::list<StreamDx12> streams;
+  std::list<std::shared_ptr<TaaMotion12>> taa_motion;
 };
 struct RegistryDx12 {
   std::shared_mutex mutex;
@@ -119,9 +182,20 @@ struct RegistryDx12 {
     // MSVC allocates a sentinel for even an empty std::list. The ordinary
     // Present path should not pay for one when no stream is being retired.
     std::optional<std::list<StreamDx12>> pending;
+    std::optional<std::list<std::shared_ptr<TaaMotion12>>> finished;
     {
       std::unique_lock lock(mutex);
       if (devices == nullptr) return;
+      auto& pools = devices->taa_motion;
+      for (auto it = pools.begin(); it != pools.end();) {
+        auto current = it++;
+        auto& pool = **current;
+        if (shutdown || !scene_feed::Enabled() || pool.generation != scene_feed::Generation()) pool.retired = true;
+        if (pool.retired && current->use_count() == 1 && (shutdown || pool.Idle())) {
+          if (!finished) finished.emplace();
+          finished->splice(finished->end(), pools, current);
+        }
+      }
       auto& streams = devices->streams;
       for (auto it = streams.begin(); it != streams.end();) {
         auto current = it++;
@@ -193,6 +267,11 @@ inline void RetireDx12(Source source, uintptr_t context) noexcept {
   {
     std::unique_lock lock(registry.mutex);
     if (registry.devices == nullptr) return;
+    if (source == Source::TEMPORAL) {
+      for (auto& pool : registry.devices->taa_motion) {
+        if (pool->context == context) pool->retired = true;
+      }
+    }
     for (auto& stream : registry.devices->streams) {
       if (stream.source == source && stream.context == context) stream.retired = true;
     }
@@ -242,7 +321,7 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
         .game_mode = frame.game_mode, .scene_output = frame.output_view,
         .hdr = frame.hdr, .auto_exposure = frame.auto_exposure,
         .motion_low_res = frame.motion_low_res, .motion_jittered = frame.motion_jittered,
-        .depth_inverted = frame.depth_inverted, .settings = settings};
+        .depth_inverted = frame.depth_inverted, .scene_taa = frame.scene_taa, .settings = settings};
     auto& registry = internal::registry;
     internal::StreamDx12* stream = nullptr;
     {
@@ -418,7 +497,7 @@ inline DispatchResult DispatchDx12(const FrameDx12& input) noexcept {
     if (embedded && !stream->scene_result
         && !nexus::CreateScratchTexture(runtime->device.Get(), frame.output_width, frame.output_height,
                 frame.output_view, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                stream->scene_result.GetAddressOf(), L"" NR_NEXUS_NAME " FSR2 replacement")) {
+                stream->scene_result.GetAddressOf(), L"" NR_NEXUS_NAME " Scene Feed replacement")) {
       return stream->Report("scene_output_unavailable");
     }
 

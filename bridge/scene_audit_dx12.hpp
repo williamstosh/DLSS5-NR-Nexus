@@ -75,6 +75,9 @@ class MotionAuditRing12 {
   Resource luma_, previous_, sums_, coverage_;
   std::array<Slot, Slots> slots_;
 
+  DXGI_FORMAT color_view_ = DXGI_FORMAT_UNKNOWN;
+  std::array<UINT, 4> viewport_{};
+
   static bool Buffer(ID3D12Device* device, Resource& resource, UINT bytes, D3D12_HEAP_TYPE type) noexcept {
     if (resource) return true;
     const D3D12_HEAP_PROPERTIES heap{.Type = type};
@@ -188,7 +191,7 @@ class MotionAuditRing12 {
     };
     read(nullptr, DXGI_FORMAT_R32_FLOAT);
     read(pass != LUMA ? velocity : nullptr, candidate_.format);
-    read(pass == LUMA ? color : nullptr, color->GetDesc().Format);
+    read(pass == LUMA ? color : nullptr, color_view_ == DXGI_FORMAT_UNKNOWN ? color->GetDesc().Format : color_view_);
     read(pass == COMPARE ? luma_.Get() : nullptr, DXGI_FORMAT_R8_UNORM);
     read(pass == COMPARE ? previous_.Get() : nullptr, DXGI_FORMAT_R8_UNORM);
     write(nullptr, DXGI_FORMAT_R32_FLOAT);
@@ -214,6 +217,12 @@ class MotionAuditRing12 {
     for (auto& slot : slots_) {
       slot.cost_count = 0;
     }
+  }
+
+  // Native scene views may be typed views of a larger, typeless allocation.
+  void SetSourceView(DXGI_FORMAT color, UINT x, UINT y, UINT width, UINT height) noexcept {
+    color_view_ = color;
+    viewport_ = {x, y, width, height};
   }
 
   Verdict State() const noexcept { return audit_.State(); }
@@ -286,9 +295,11 @@ class MotionAuditRing12 {
     Constants cb{};
     const UINT half_width = width_ / 2, half_height = height_ / 2;
     cb.sizes = {width, height};
+    cb.flow_camera_origins[4][2] = viewport_[0];
+    cb.flow_camera_origins[4][3] = viewport_[1];
     cb.sources = {width, height, half_width, half_height};
     if (measure) {
-      cb.picture_rect = {0, 0, width_, height_};
+      cb.picture_rect = viewport_[2] ? viewport_ : std::array<UINT, 4>{0, 0, width_, height_};
       cb.picture_scale = {1.f / width_, 1.f / height_};
       cb.fill_tuning[0] = std::max(.25f, static_cast<float>(std::max(width_, height_)) / 3840.f);
       UINT stride = policy::kAuditStride;

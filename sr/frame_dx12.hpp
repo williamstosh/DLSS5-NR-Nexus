@@ -58,6 +58,7 @@ struct FrameDx12 {
   // An embedded pass has a typed view even if its backing image is typeless.
   DXGI_FORMAT motion_view = DXGI_FORMAT_UNKNOWN;
   DXGI_FORMAT output_view = DXGI_FORMAT_UNKNOWN;
+  bool scene_taa = false;
 };
 
 // In-place SDK providers may run the original only on BYPASS. The embedded

@@ -289,6 +289,15 @@ struct Device {
   std::map<uint64_t, Upload> scene_uploads;
   std::shared_ptr<sr::provider_activity::OriginalContext12> scene_provider;
   scene_feed::fsr2_dx12::History scene_history;
+  struct TemporalAa {
+    std::mutex mutex;
+    scene_feed::taa_dx12::DisplayPath path;
+    scene_feed::taa_dx12::Sampling sampling;
+    std::shared_ptr<sr::provider_activity::OriginalContext12> provider;
+    uint64_t generation = 0, last_frame = 0, delivered = 0, shape = 0;
+    uintptr_t pipeline = 0;
+    int64_t last_ns = 0;
+  } taa;
   int64_t scene_time_ns = 0;
   bool scene_replaced = false;
   uint32_t scene_stride = 0;
@@ -380,6 +389,8 @@ inline void OnView(Device* owner, SIZE_T cpu, const Plane& plane, SceneDescripto
         allocation.texture = {resource, static_cast<uint32_t>(desc.Width), desc.Height, desc.Format,
                               desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1,
                               (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0};
+        allocation.texture.depth_target = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+        allocation.texture.allocation = allocation.generation;
       }
     }
     scene.generation = allocation.generation;

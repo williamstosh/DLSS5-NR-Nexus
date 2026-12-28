@@ -1034,6 +1034,7 @@ struct PresentStream {
   temporal_backend::standalone_camera_source::VelocityTarget velocity12;
   scene_feed::engine::Family velocity_family12 = scene_feed::engine::Family::eNone;
   bridge::CameraHistory scene_cameras12;
+  embedded_fsr2::CameraPlace scene_camera_place12;
   ::scene_feed::live_policy::CameraOffsets scene_offsets12;
   std::optional<std::array<float, 2>> scene_phase12;
   std::optional<temporal_backend::SceneMotionDx12> scene_camera_motion12;
@@ -1068,6 +1069,7 @@ struct PresentStream {
     velocity12 = {};
     scene_camera_motion12.reset();
     scene_cameras12 = {};
+    scene_camera_place12 = {};
     scene_offsets12 = {};
     scene_phase12.reset();
     ordinary_depth_misses = 0;
@@ -3213,6 +3215,7 @@ inline void ObserveProviderSrOutput(const Frame& frame, const void* device, bool
           ? reinterpret_cast<uintptr_t>(renodx::utils::directx::NativeIdentity(frame.output.resource)) : 0};
   if constexpr (std::is_same_v<Frame, sr::FrameDx12>) {
     if (observation.temporal_output12) {
+      observation.scene_taa = frame.scene_taa;
       observation.temporal_recording12 = submission::ObserveRecording(frame.command_list);
     }
   }
@@ -8412,6 +8415,12 @@ inline void SealStandaloneCopyGuideRead(ID3D12GraphicsCommandList* list) {
 inline void ObservePresentSourceCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* source,
                                      ID3D12Resource* destination, bool full, bool native_whole = false) {
   if (source == nullptr || destination == nullptr || SuppressCommandStateObservation()) return;
+  if (full && EmbeddedFsr2Requested()) {
+    if (auto* recording = embedded_fsr2::Find(list); recording && !recording->predicated) {
+      recording->Refresh();
+      recording->path.Transfer(scene_feed::taa_dx12::Identity(destination), scene_feed::taa_dx12::Identity(source));
+    }
+  }
   // A copied final image can identify the output even when SR is the
   // only consumer. Guide capture itself never depends on this observation.
   if (full && scene_feed::Enabled() && PresentSrRequested()) {
@@ -8924,6 +8933,23 @@ inline void STDMETHODCALLTYPE HookedNativeMediaBeginPass(ID3D12GraphicsCommandLi
   if (!clear_scope.outermost || SuppressCommandStateObservation()) return;
   CallbackScope callback;
   if (!callback) return;
+  if (EmbeddedFsr2Requested()) {
+    GuardHook([&] {
+      std::shared_lock lock(media_color_device_mutex);
+      const auto at = media_color_lists.find(list);
+      if (at == media_color_lists.end()) return;
+      auto& recording = at->second.scene;
+      recording.Refresh();
+      const auto image = [&](D3D12_CPU_DESCRIPTOR_HANDLE view) {
+        return static_cast<uintptr_t>(CurrentMediaColorTarget(list, view, nullptr, nullptr).handle);
+      };
+      auto& graphics = recording.graphics;
+      graphics.depth = depth ? image(depth->cpuDescriptor) : 0;
+      for (size_t i = 0; i < graphics.targets.size(); ++i) {
+        graphics.targets[i] = colors && i < count ? image(colors[i].cpuDescriptor) : 0;
+      }
+    });
+  }
   if (depth && depth->DepthBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR) {
     GuardHook([&] {
       embedded_fsr2::ClearDepth(list, depth->cpuDescriptor, D3D12_CLEAR_FLAG_DEPTH,
