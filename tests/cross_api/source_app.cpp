@@ -287,6 +287,7 @@ void CheckDepthScene() {
   Check(DepthScene::Compile(true)->GetBufferSize() != 0, "partitioned depth vertex shader bytecode");
   Check(DepthScene::Compile(false, true)->GetBufferSize() != 0, "reversed depth vertex shader bytecode");
   Check(DepthScene::Compile(false, false, false, "vs_5_0")->GetBufferSize() != 0, "DX12 depth vertex shader bytecode");
+  Check(DepthScene::Compile(false, false, true, "vs_5_0")->GetBufferSize() != 0, "DX12 camera vertex shader bytecode");
   for (const auto signal : {Signal::SDR8, Signal::HDR10, Signal::SCRGB}) {
     Check(Dx12DepthScene::CompileColor(signal)->GetBufferSize() != 0, "DX12 depth color shader bytecode");
   }
@@ -724,8 +725,9 @@ int RunSource(int argc, wchar_t** argv) {
     const bool single_depth = depth9 || depth_gl || api == L"dx12" || api == L"vk";
     Check(!depth.enabled || ((dx10 || api == L"dx11" || single_depth) && !switch_at && abrupt_at == UINT32_MAX),
           "--depth-scene requires a single supported source and a clean exit");
-    Check(!depth.camera || (depth.enabled && (dx10 || api == L"dx11") && signal == Signal::SDR8 && !depth.complementary),
-          "--depth-camera requires DX10/10.1 or DX11 --depth-scene with the moving SDR8 pattern");
+    Check(!depth.camera || (depth.enabled && (dx10 || api == L"dx11" || api == L"dx12")
+                            && signal == Signal::SDR8 && !depth.complementary),
+          "--depth-camera requires DX10/10.1, DX11 or DX12 --depth-scene with the moving SDR8 pattern");
     Check(!depth.samples || (depth.enabled && (dx10 || (single_depth && depth.samples == 1))),
           "this source supports only its own depth sample counts");
     Check(!depth.reversed || (depth.enabled && (dx10 || single_depth)),

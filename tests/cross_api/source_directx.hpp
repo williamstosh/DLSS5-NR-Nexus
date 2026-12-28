@@ -677,7 +677,7 @@ class Dx12 final : public DxgiRenderer {
                                               D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&slot.upload)),
               "CreateCommittedResource(upload)");
     }
-    if (schedule_.enabled) depth_.Resize(device_.Get(), size, signal_, schedule_.reversed);
+    if (schedule_.enabled) depth_.Resize(device_.Get(), size, signal_, schedule_);
     size_ = size;
     image_.Resize(size.width);
   }
@@ -702,7 +702,7 @@ class Dx12 final : public DxgiRenderer {
     list_->ResourceBarrier(1, &barrier);
     if (draw_depth) {
       depth_.Draw(device_.Get(), list_.Get(), target.Get(), slot.upload.Get(), layout_.Footprint.RowPitch, size_,
-                  DepthScene::Foreground(signal_, size_, still ? 0 : frame), schedule_.reversed);
+                  DepthScene::Foreground(signal_, size_, still ? 0 : frame), schedule_);
     } else {
       // Reset starts this list without a DSV, including in a depth gap.
       const D3D12_TEXTURE_COPY_LOCATION source{.pResource = slot.upload.Get(),

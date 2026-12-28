@@ -113,8 +113,9 @@ function Get-PipelineDisplayPlan([string]$FixtureApi = $Api, [int]$ResetWidth, [
             throw 'Viewport, partition, gap action and DX11 diagnostics require DX11; a closing clear requires DX11 or OpenGL.'
         }
         if (($DepthSamples -or $DepthReversed) -and !$DepthScene) { throw 'DepthSamples and DepthReversed require DepthScene.' }
-        if ($DepthCamera -and (!$DepthScene -or $singleDepth -or $DepthComplementary -or ($Signal -and $Signal -ne 'sdr8'))) {
-            throw 'DepthCamera requires DX10/10.1 or DX11 DepthScene with the moving SDR8 pattern.'
+        if ($DepthCamera -and (!$DepthScene -or $FixtureApi -notin 'dx10','dx10.1','dx11','dx12' -or
+                $DepthComplementary -or ($Signal -and $Signal -ne 'sdr8'))) {
+            throw 'DepthCamera requires DX10/10.1, DX11 or DX12 DepthScene with the moving SDR8 pattern.'
         }
         if (($DevDepthDX10 -or $DevDepthDX11 -or $DevDepthDX11Gpu) -and !$DevControl) { throw 'Depth diagnostics require DevControl.' }
         if ($DepthScene -and ($SwitchAt -or $AbruptAt)) { throw 'DepthScene requires one window and a clean exit.' }

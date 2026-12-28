@@ -43,8 +43,8 @@ class Dx12DepthScene : public DepthScene {
     return code;
   }
 
-  void Resize(ID3D12Device* device, Size size, Signal signal, bool reversed) {
-    if (!pipeline_) Initialize(device, signal, reversed);
+  void Resize(ID3D12Device* device, Size size, Signal signal, const DepthSchedule& schedule) {
+    if (!pipeline_) Initialize(device, signal, schedule);
     depth_.Reset();
     const D3D12_HEAP_PROPERTIES heap{.Type = D3D12_HEAP_TYPE_DEFAULT};
     const D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -60,18 +60,25 @@ class Dx12DepthScene : public DepthScene {
   }
 
   void Draw(ID3D12Device* device, ID3D12GraphicsCommandList* commands, ID3D12Resource* target,
-            ID3D12Resource* upload, UINT pitch, Size size, Pattern::Box box, bool reversed) {
+            ID3D12Resource* upload, UINT pitch, Size size, Pattern::Box box, const DepthSchedule& schedule) {
+    const bool reversed = schedule.reversed;
     const auto rtv = rtv_->GetCPUDescriptorHandleForHeapStart();
     const auto dsv = dsv_->GetCPUDescriptorHandleForHeapStart();
     device->CreateRenderTargetView(target, nullptr, rtv);
     const D3D12_VIEWPORT viewport{0.f, 0.f, static_cast<float>(size.width), static_cast<float>(size.height), 0.f, 1.f};
     const D3D12_RECT scissor{0, 0, static_cast<LONG>(size.width), static_cast<LONG>(size.height)};
-    const auto bounds = Bounds(size, box);
+    const auto bounds = Bounds(size, box, schedule.camera);
     commands->SetPipelineState(pipeline_.Get());
     commands->SetGraphicsRootSignature(signature_.Get());
     commands->SetGraphicsRoot32BitConstants(0, 4, bounds.data(), 0);
     commands->SetGraphicsRoot32BitConstant(1, pitch, 0);
     commands->SetGraphicsRootShaderResourceView(2, upload->GetGPUVirtualAddress());
+    if (schedule.camera) {
+      const auto camera = Matrices(size, box, reversed);
+      commands->SetGraphicsRoot32BitConstants(3, 16, camera.view.data(), 0);
+      commands->SetGraphicsRoot32BitConstants(3, 16, camera.projection.data(), 16);
+      ++camera_frames;
+    }
     commands->RSSetViewports(1, &viewport);
     commands->RSSetScissorRects(1, &scissor);
     D3D12_RESOURCE_BARRIER barrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
@@ -90,7 +97,8 @@ class Dx12DepthScene : public DepthScene {
   }
 
  private:
-  void Initialize(ID3D12Device* device, Signal signal, bool reversed) {
+  void Initialize(ID3D12Device* device, Signal signal, const DepthSchedule& schedule) {
+    const bool reversed = schedule.reversed;
     const D3D12_DESCRIPTOR_HEAP_DESC rtv{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV, .NumDescriptors = 1};
     const D3D12_DESCRIPTOR_HEAP_DESC dsv{.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV, .NumDescriptors = 1};
     CheckHr(device->CreateDescriptorHeap(&rtv, IID_PPV_ARGS(&rtv_)), "CreateDescriptorHeap(DX12 color)");
@@ -101,14 +109,16 @@ class Dx12DepthScene : public DepthScene {
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {1, 0, 1},
          .ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL},
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV, .Descriptor = {0, 0},
-         .ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL}};
-    const D3D12_ROOT_SIGNATURE_DESC layout{.NumParameters = 3, .pParameters = parameters};
+         .ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {1, 0, 32},
+         .ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX}};
+    const D3D12_ROOT_SIGNATURE_DESC layout{.NumParameters = schedule.camera ? 4u : 3u, .pParameters = parameters};
     Microsoft::WRL::ComPtr<ID3DBlob> serialized;
     CheckHr(D3D12SerializeRootSignature(&layout, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr),
             "SerializeRootSignature(DX12 depth)");
     CheckHr(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                         IID_PPV_ARGS(&signature_)), "CreateRootSignature(DX12 depth)");
-    const auto vs = Compile(false, reversed, false, "vs_5_0");
+    const auto vs = Compile(false, reversed, schedule.camera, "vs_5_0");
     const auto ps = CompileColor(signal);
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
     pso.pRootSignature = signature_.Get();

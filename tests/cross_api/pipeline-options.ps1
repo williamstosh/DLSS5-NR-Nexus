@@ -117,7 +117,7 @@ try {
     if (($scene.arguments -join ' ') -cne '--depth-scene' -or $scene.source -match 'Depth') {
         throw 'Depth geometry without source depth must remain a control.'
     }
-    foreach ($apiName in 'dx10','dx10.1','dx11') {
+    foreach ($apiName in 'dx10','dx10.1','dx11','dx12') {
         $camera = & $inspect -OutputDirectory $directory -Api $apiName -DepthScene -DepthCamera -DepthGapAt 3 -DepthGapFrames 2
         if (($camera.arguments -join ' ') -cne '--depth-scene --depth-camera --depth-gap-at 3 --depth-gap-frames 2' -or
                 $camera.source -match 'Depth|Camera') { throw 'Camera motion must only change the source scene.' }
