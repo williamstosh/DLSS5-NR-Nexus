@@ -1743,9 +1743,27 @@ inline std::map<std::pair<VkDevice, uint64_t>, AttachmentDepthWindow> attachment
 inline std::atomic_bool attachment_depth_observing{false};
 inline std::atomic_uint64_t attachment_depth_observing_configuration{0};
 
+inline stage_plan::Plan PresentNrPlan(bool fg_owns_input) noexcept {
+  stage_plan::Configuration config{.pass_count = stack_passes.load(), .hook_point = hook_point.load()};
+  for (uint32_t pass = 0; pass < kMaxNrPasses - 1; ++pass) {
+    config.stages[pass] = pass_stage[pass].load();
+  }
+  const auto plan = stage_plan::Build(config, {.mixed_dx12 = false, .present_available = true,
+                                              .fg_owns_input = fg_owns_input, .mixed_vulkan = true});
+  return LiteAutomatic() ? stage_plan::LitePresent(plan) : plan;
+}
+
+inline bool WantsPresentNrGuides() noexcept {
+  if (!enabled.load(std::memory_order_relaxed) || !temporal_vulkan_present_ready.load(std::memory_order_relaxed)) return false;
+  // A later pass may consume these inputs. The actual output resolves FG
+  // ownership and whether its NR predecessor reached this acquisition.
+  const auto plan = PresentNrPlan(false);
+  return plan.valid && plan.At(stage_plan::Stage::PRESENT).count != 0;
+}
+
 inline bool WantsAttachmentDepth() {
   return !shutting_down.load(std::memory_order_relaxed) && scene_feed::Enabled()
-      && (NeedsPresentNrGroup() || EffectiveNativeDlaaEnabled() || VulkanFgGuidesRequested());
+      && (WantsPresentNrGuides() || EffectiveNativeDlaaEnabled() || VulkanFgGuidesRequested());
 }
 
 inline void UpdateAttachmentDepthObservation() {

@@ -35,10 +35,7 @@ inline scene_feed::Demand OriginalGuideDemand() noexcept {
       || !nexus::temporal_callbacks_active.load(std::memory_order_acquire) || InsideDirectCall() || SourceScope::current) return {};
   // Present readiness describes NR-capable windows only. The installed FG
   // writer can independently consume these same SDK inputs.
-  return {.nr = nexus::enabled.load(std::memory_order_relaxed)
-              && nexus::temporal_vulkan_present_ready.load(std::memory_order_relaxed)
-              && (nexus::hook_point.load(std::memory_order_relaxed) == nexus::kHookPresent || nexus::LiteAutomatic()),
-          .fg = owner::VulkanFgGuidesRequested()};
+  return {.nr = owner::WantsPresentNrGuides(), .fg = owner::VulkanFgGuidesRequested()};
 }
 
 inline bool WantsOriginalGuides() noexcept { return OriginalGuideDemand().Any(); }

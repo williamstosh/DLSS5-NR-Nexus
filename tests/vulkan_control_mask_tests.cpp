@@ -3972,6 +3972,16 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
                     "a native FSR FG proxy is the sole reader of the original SDK intermediate");
             }
           }
+          const bool mixed_request = success && intermediate && !xess && fields == FieldCase::PAIR;
+          if (mixed_request) {
+            // Exercise the real FFX reader with NR as the only consumer.
+            addon::hook_point = addon::kHookUpscaled;
+            addon::pass_stage[0] = 0u;
+            Check(!prepare(request), "an Upscaled-only plan has no Present reader");
+            addon::pass_stage[0] = 1u;
+            Check(!prepare(request), "a backwards plan does not request an SDK copy");
+            addon::pass_stage[0] = 3u;
+          }
           auto finish = prepare(request);
           Check(bool(finish), "reserve one SDK copy on the active acquisition");
           const auto at = std::ranges::find_if(transferred.native_guides, [&](const auto& record) {
@@ -4046,6 +4056,12 @@ void RunEvaluateRecovery(bool hdr_zero_prefix, bool foveated = false, bool fovea
           Check(exact == (success && !intermediate) && addon::vk::HasSubmittedSr(transferred) == success
                     && guides.HasMotion() == has_motion && (guides.depth.buffer != VK_NULL_HANDLE) == has_depth,
                 "a valid SDK field survives an unavailable or unusable sibling");
+          if (mixed_request) {
+            Check(!exact && guides.HasMotion() && guides.depth.buffer
+                      && !addon::vk::SubmittedMixedPrefix(transferred, configuration, 1),
+                  "a Present suffix requests game fields without fabricating its NR predecessor");
+            addon::hook_point = addon::kHookPresent;
+          }
           if (success) {
             Check((!has_depth || guides.depth_inverted)
                       && (!has_motion || (guides.motion_to_uv_x == -.25f && guides.motion_to_uv_y == .5f))

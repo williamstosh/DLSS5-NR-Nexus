@@ -866,7 +866,7 @@ inline void RetirePresentWindows(VkDevice device, VkSwapchainKHR swapchain = VK_
 }
 
 inline scene_feed::Demand RequestedAttachmentDepth() noexcept {
-  return {.nr = NeedsPresentNrGroup() && temporal_vulkan_present_ready.load(std::memory_order_relaxed),
+  return {.nr = WantsPresentNrGuides(),
           .sr = EffectiveNativeDlaaEnabled(), .fg = VulkanFgGuidesRequested()};
 }
 
@@ -1555,13 +1555,7 @@ inline PreparedPresent PrepareTemporalFrame(PresentWindow* window, VkQueue nativ
   stage_plan::Plan plan;
   {
     std::shared_lock lock(present_restore_configuration.mutex);
-    stage_plan::Configuration config{.pass_count = stack_passes.load(), .hook_point = hook_point.load()};
-    for (uint32_t pass = 0; pass < kMaxNrPasses - 1; ++pass) {
-      config.stages[pass] = pass_stage[pass].load();
-    }
-    plan = stage_plan::Build(config, {.mixed_dx12 = false, .present_available = true,
-                                       .fg_owns_input = fg, .mixed_vulkan = true});
-    if (LiteAutomatic()) plan = stage_plan::LitePresent(plan);
+    plan = PresentNrPlan(fg);
   }
   const auto present_group = plan.At(stage_plan::Stage::PRESENT);
   const bool mixed_present = plan.valid && plan.mixed && present_group.count != 0;
