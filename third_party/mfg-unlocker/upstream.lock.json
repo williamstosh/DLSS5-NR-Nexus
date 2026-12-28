@@ -43,6 +43,10 @@
       "upstream_sha256": "9f40b39fc65e30dd59a947930f813ea35c41ab8e051391ef320863d645b4b3b4",
       "sha256": "9f40b39fc65e30dd59a947930f813ea35c41ab8e051391ef320863d645b4b3b4"
     },
+    "source/native/scene_feed/closing_window.h": {
+      "upstream_sha256": "031e797c3a1c23119339aaa2a9200c50e51b6a2575383d0e82fe83c016cbf19c",
+      "sha256": "031e797c3a1c23119339aaa2a9200c50e51b6a2575383d0e82fe83c016cbf19c"
+    },
     "source/native/scene_feed/constant_copies.h": {
       "upstream_sha256": "81dbee77beb66c133530e11e73776421ba6641f6c5f8182983dca9d267199c55",
       "sha256": "81dbee77beb66c133530e11e73776421ba6641f6c5f8182983dca9d267199c55"
@@ -50,6 +54,14 @@
     "source/native/scene_feed/creation_policy.h": {
       "upstream_sha256": "6684ba9eaf57791b6a8544a701c70fc68fb148408f771fceb51b84024d0faa51",
       "sha256": "2491527fd01be7a487c52fffe0155be67c7a7d7be20578a5ffa973003b94937d"
+    },
+    "source/native/scene_feed/creation_screen.cpp": {
+      "upstream_sha256": "4dc0cf5f02157090889e5d594cf9989ee767478b7bef66366606868b6b899133",
+      "sha256": "ff4c46ba9db30a591510ada96c199695e16c2ba30aa59f9125da1392e305effd"
+    },
+    "source/native/scene_feed/creation_screen.h": {
+      "upstream_sha256": "0d19018d89c52f612ee919b39c14e646f245d19392d57c7d41140b9495f7b159",
+      "sha256": "0d19018d89c52f612ee919b39c14e646f245d19392d57c7d41140b9495f7b159"
     },
     "source/native/scene_feed/d3d12_bindings.h": {
       "upstream_sha256": "29fb479b56eb13b11f3746b71bed25170c9bccc0db8700e29fa3a1c1a1ba6285",
@@ -67,6 +79,14 @@
     "source/native/scene_feed/dunia_policy.h": {
       "upstream_sha256": "f5bd85254e23769f6cc5e1d3fb8e4c0ef11c3c6b3dd03ae4e14a992245a9948b",
       "sha256": "f5bd85254e23769f6cc5e1d3fb8e4c0ef11c3c6b3dd03ae4e14a992245a9948b"
+    },
+    "source/native/scene_feed/dunia_screen.cpp": {
+      "upstream_sha256": "c0cabf8f19f8bdf044baaa8e2a283120ab334b6e616558c7a29305cfafd47fa2",
+      "sha256": "df6fa02c02e2c4f1292de0a66b3d82f66e2c59f90247c3479c541acd9ba72e79"
+    },
+    "source/native/scene_feed/dunia_screen.h": {
+      "upstream_sha256": "94c7b196b44e3aeb49003378793cc3c96b5ea6be509912d44064558b9ca1e5ad",
+      "sha256": "94c7b196b44e3aeb49003378793cc3c96b5ea6be509912d44064558b9ca1e5ad"
     },
     "source/native/scene_feed/dynamic_size.h": {
       "upstream_sha256": "2e3b74c3e4913ecf0a9ecd986462584c401800cb2d4632fb21504cdab52ccb21",
@@ -87,6 +107,14 @@
     "source/native/scene_feed/fromsoft_policy.h": {
       "upstream_sha256": "8577d992c08e6437952b7648f36373ef929603d5bc79c415bf01880256a911a1",
       "sha256": "8577d992c08e6437952b7648f36373ef929603d5bc79c415bf01880256a911a1"
+    },
+    "source/native/scene_feed/fromsoft_screen.cpp": {
+      "upstream_sha256": "c232ed9651bdef25875dbde1d51b9057ef941b7575449945924490d5b79df909",
+      "sha256": "2f805dd560be56ad496c498ab745f59e645aadcf8ea79d39af76c9b8606b043c"
+    },
+    "source/native/scene_feed/fromsoft_screen.h": {
+      "upstream_sha256": "8c1ca5d44f255e5f63576df8fdaa9af2931b1ac6d829f5c68213849268110521",
+      "sha256": "8c1ca5d44f255e5f63576df8fdaa9af2931b1ac6d829f5c68213849268110521"
     },
     "source/native/scene_feed/fullscreen_policy.h": {
       "upstream_sha256": "1ee6959b440e95c80c38853cc7bd77c8125d9f21a3ff114cdd90c7a1f278d573",
@@ -136,6 +164,14 @@
       "upstream_sha256": "0792a51fa17b6a13c5cb9c8d8603466c7bd47d0509036d3b931ab6da4fe19cd3",
       "sha256": "0792a51fa17b6a13c5cb9c8d8603466c7bd47d0509036d3b931ab6da4fe19cd3"
     },
+    "source/native/scene_feed/respawn_screen.cpp": {
+      "upstream_sha256": "d51d30cf73c6b30af63c520fc56dce2d70fa6462417b856900ad5d00c809029b",
+      "sha256": "8a62f7355a111b4124dc7f49ea0d88a331e76d74d5b5b5823b7a5668bce19843"
+    },
+    "source/native/scene_feed/respawn_screen.h": {
+      "upstream_sha256": "b4ed8cfce02d0779646f2bdde23c8734cfe230ed7781ea0ec951c92441334aa1",
+      "sha256": "b4ed8cfce02d0779646f2bdde23c8734cfe230ed7781ea0ec951c92441334aa1"
+    },
     "source/native/scene_feed/scene_graph.h": {
       "upstream_sha256": "1f5837afeb9896211e075d03a04700c01ed6f30398004d630c4395283853a231",
       "sha256": "aaced4c85058ba9c23fe2b421f4c305197478c4d1dd64378ca5904d2e0fdb4b9"
@@ -163,6 +199,58 @@
     "source/native/scene_feed/shaders/movers.hlsl": {
       "upstream_sha256": "414ffd974c56c8bc741abf77738aebac6b188102096307c7ec2d2e01a889d401",
       "sha256": "414ffd974c56c8bc741abf77738aebac6b188102096307c7ec2d2e01a889d401"
+    },
+    "source/native/scene_feed/ue3_policy.h": {
+      "upstream_sha256": "21b9fa652669bbf6dc1c8f31c22bc72ec72fd20c9179973a4e9de951841ee0ea",
+      "sha256": "21b9fa652669bbf6dc1c8f31c22bc72ec72fd20c9179973a4e9de951841ee0ea"
+    },
+    "source/native/scene_feed/ue3_screen.cpp": {
+      "upstream_sha256": "8a5b64dfef7b62d14c137f25ba8dfdfabafe455f127f33d9ac0ace0891892474",
+      "sha256": "fb0872f437c5a2011900d420621f93e45a9d150b00f2f8e2f068d5d9cb923523"
+    },
+    "source/native/scene_feed/ue3_screen.h": {
+      "upstream_sha256": "b5d193ce3215457a6e9d8327d71bd2510d0772e44c30be87618c7546e6321ea6",
+      "sha256": "b5d193ce3215457a6e9d8327d71bd2510d0772e44c30be87618c7546e6321ea6"
+    },
+    "source/native/scene_feed/unity/CanvasContract.cs": {
+      "upstream_sha256": "bf065ae020156fd312d2f35ae70cbc0ddbd13419cdd7e6ecc70bfad6e8e44553",
+      "sha256": "bf065ae020156fd312d2f35ae70cbc0ddbd13419cdd7e6ecc70bfad6e8e44553"
+    },
+    "source/native/scene_feed/unity/CoreContract.cs": {
+      "upstream_sha256": "8cb90715bb831a117e7e12a7c4b2b167747145f5abd4725d4c45550ebb0764ee",
+      "sha256": "8cb90715bb831a117e7e12a7c4b2b167747145f5abd4725d4c45550ebb0764ee"
+    },
+    "source/native/scene_feed/unity/RenderCoreContract.cs": {
+      "upstream_sha256": "931192fdbea871607d48aacf55ebf9e0176f641529c36320671c9e2dc74a80b6",
+      "sha256": "931192fdbea871607d48aacf55ebf9e0176f641529c36320671c9e2dc74a80b6"
+    },
+    "source/native/scene_feed/unity/UniversalContract.cs": {
+      "upstream_sha256": "e1e950b469231ae838d4b71e1fd1564dfaf6a309e81e6bd05a31d5a6b728da06",
+      "sha256": "e1e950b469231ae838d4b71e1fd1564dfaf6a309e81e6bd05a31d5a6b728da06"
+    },
+    "source/native/scene_feed/unity/UrpEvents.cs": {
+      "upstream_sha256": "4d6f186c71d636fac926fe72557dfb87c4e733432aab154ac37297c2c64340f8",
+      "sha256": "4d6f186c71d636fac926fe72557dfb87c4e733432aab154ac37297c2c64340f8"
+    },
+    "source/native/scene_feed/unity/build_urp.py": {
+      "upstream_sha256": "58b4b4b0cdbb6bd789c9e799ec3f5eebbf4a7af4ab22c903a4218e9d98300556",
+      "sha256": "58b4b4b0cdbb6bd789c9e799ec3f5eebbf4a7af4ab22c903a4218e9d98300556"
+    },
+    "source/native/scene_feed/unity_screen.cpp": {
+      "upstream_sha256": "cc4d3cf5ce49722796e87516f29c09b931cd04b6d24f7cc4ddc829392bfceee5",
+      "sha256": "e51d35da200a4f01bd2fc35fbfa913d13d15259ec42d505ecf488dcd335f611d"
+    },
+    "source/native/scene_feed/unity_screen.h": {
+      "upstream_sha256": "00adc96f3d65ee1a5efa7efdcd1148d55747a5e233fa0adb6159dae6d63461cd",
+      "sha256": "00adc96f3d65ee1a5efa7efdcd1148d55747a5e233fa0adb6159dae6d63461cd"
+    },
+    "source/native/scene_feed/unreal_cvars.cpp": {
+      "upstream_sha256": "35cc75fbf3f99fcf4745468cc2daacee7c6471d83f113c211d315d2412cb2994",
+      "sha256": "b4c75ace6b92ec07c0e0ddc9e6c14dd4c4f5bc0784db4151e6043aa09226e479"
+    },
+    "source/native/scene_feed/unreal_cvars.h": {
+      "upstream_sha256": "b078b372d237001a1c9c56c459cc5cbb99743d3c2daf370d57964697b0b23496",
+      "sha256": "b078b372d237001a1c9c56c459cc5cbb99743d3c2daf370d57964697b0b23496"
     },
     "source/native/scene_feed/view_table.h": {
       "upstream_sha256": "c5c7ac141889a1b67289c577a8f1ee5800feb8a8793db9ba6a4d7ced003185a7",
@@ -220,6 +308,10 @@
       "upstream_sha256": "9507eaf6ff8d81284194cc4a4016f84de20594c42e0ba2c71fc4c162dc5c3e53",
       "sha256": "9507eaf6ff8d81284194cc4a4016f84de20594c42e0ba2c71fc4c162dc5c3e53"
     },
+    "tests/scene_feed/UrpTests.cs": {
+      "upstream_sha256": "f64e3f19179e4794aa4ad32fed4dc65c5b8e2458d59bf57a32492840b4830a73",
+      "sha256": "f64e3f19179e4794aa4ad32fed4dc65c5b8e2458d59bf57a32492840b4830a73"
+    },
     "tests/scene_feed/census_policy_tests.cpp": {
       "upstream_sha256": "f4ed9eaca12ff1cb0ca4ba0cdc4277132277e8939ad4f952df00eca3b7248df1",
       "sha256": "f4ed9eaca12ff1cb0ca4ba0cdc4277132277e8939ad4f952df00eca3b7248df1"
@@ -236,6 +328,14 @@
       "upstream_sha256": "2c91b1ddd9150862bddd34271ca2ef55dcfee9198c778595a209f40493a0a31b",
       "sha256": "2c91b1ddd9150862bddd34271ca2ef55dcfee9198c778595a209f40493a0a31b"
     },
+    "tests/scene_feed/fromsoft_older_tests.cpp": {
+      "upstream_sha256": "66dc6aa9edc32a7a97c2e8ca968fa16c4b23c515c1eea9f76de953317eb5866e",
+      "sha256": "66dc6aa9edc32a7a97c2e8ca968fa16c4b23c515c1eea9f76de953317eb5866e"
+    },
+    "tests/scene_feed/fromsoft_screen_tests.cpp": {
+      "upstream_sha256": "11c6a7b577b852de1968a7b8fa505989b152360eb204a478853adb2362cb3827",
+      "sha256": "11c6a7b577b852de1968a7b8fa505989b152360eb204a478853adb2362cb3827"
+    },
     "tests/scene_feed/game_inputs_tests.cpp": {
       "upstream_sha256": "55d14bf0d227f43d17ca9498655451459e0b14782f232df0eb422f6a010d25e1",
       "sha256": "55d14bf0d227f43d17ca9498655451459e0b14782f232df0eb422f6a010d25e1"
@@ -251,6 +351,18 @@
     "tests/scene_feed/scene_graph_tests.cpp": {
       "upstream_sha256": "0431672c51f6116dc8a252c5389b4a53cab27803d5040ac7bdc05fe09c92d588",
       "sha256": "0431672c51f6116dc8a252c5389b4a53cab27803d5040ac7bdc05fe09c92d588"
+    },
+    "tests/scene_feed/ue3_policy_tests.cpp": {
+      "upstream_sha256": "0c7fca1d73f5ea6f559ca16899860e72c11ee088daa63b81b8936b349b21da27",
+      "sha256": "0c7fca1d73f5ea6f559ca16899860e72c11ee088daa63b81b8936b349b21da27"
+    },
+    "tests/scene_feed/unity_urp_tests.cpp": {
+      "upstream_sha256": "99547bbff6e55de2460b2b37ca596d2e00b83195987425634014088d9634dee2",
+      "sha256": "99547bbff6e55de2460b2b37ca596d2e00b83195987425634014088d9634dee2"
+    },
+    "tests/scene_feed/unreal_cvars_tests.cpp": {
+      "upstream_sha256": "d7fa45462dad0df7a73afe4dacc487b07f749b670e028f181df01eb59a6d41d0",
+      "sha256": "d7fa45462dad0df7a73afe4dacc487b07f749b670e028f181df01eb59a6d41d0"
     },
     "tests/scene_feed/vulkan_camera_routes_tests.cpp": {
       "upstream_sha256": "1db2ec10d3054d03cc8fe8dcedc314106b862e7f1b3b2b6fa37b3d4673badef1",
