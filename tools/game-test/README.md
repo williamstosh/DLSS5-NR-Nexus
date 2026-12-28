@@ -575,6 +575,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Scene Feed plan failed' }
 | `feed` | 反转 `NRSceneFeed`。旧命令 `taa` 是 `feed` 的别名，生成新计划时统一写入 `feed`。 |
 | `sr` | 反转 `NRUnifiedDLSSSR`。对照游戏 TAA 时保持 `NRSceneFeed=true`，用统一 SR 开关控制接管。 |
 | `motion` | 通过 DEV `compare` 在 `auto` 和 `estimated` 间切换。初始值为 `native` 或来源缺失时停止，保留初态。 |
+| `picture-layers` | 仅反转 `NRScenePictureLayers`，对照画面运动分层。 |
+| `interface-stands` | 仅反转 `NRSceneInterfaceStands`，对照静止界面识别。 |
 
 核对 `scene-feed.json` 每个样本的 `before`、`after`、`restored`，以及 `set` 和 `restore` 的业务回执。每个阶段的 `*_evidence` 记录开始、读取和结束 QPC、累计计数及 `inputs` 中从零起算的 `first_input` 与 `input_count`。选 `turn` 时各阶段均转镜一次。脚本只恢复已获成功回执、且读回仍为本次目标的项。丢失回执时只查询原请求。缺少完整请求值、其余算法／输入／后端发生变化、失去保护或恢复未确认均无法完成。实际交付另查累计变化与输出记录。
 

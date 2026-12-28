@@ -17,7 +17,8 @@ from vfg_capture import clock
 
 CAPTURE_DRIVE = 'D:'
 CAPTURE_MODES = ('dx11', 'replay', 'read', 'census')
-TOGGLE_KEYS = {'feed': 'NRSceneFeed', 'sr': 'NRUnifiedDLSSSR', 'motion': 'comparison', 'taa': 'NRSceneFeed'}
+TOGGLE_KEYS = {'feed': 'NRSceneFeed', 'sr': 'NRUnifiedDLSSSR', 'motion': 'comparison', 'taa': 'NRSceneFeed',
+               'picture-layers': 'NRScenePictureLayers', 'interface-stands': 'NRSceneInterfaceStands'}
 SCENE_SETTINGS = ('NRSceneFeed', 'NRUnifiedDLSSSR', 'NRDLSSSRMode', 'NRMotionEstimator', 'NRIndependentFG',
                   'NRFrameGenerationInput', 'NRIndependentFGBackend', 'NRDLSSMFGModel')
 
@@ -69,7 +70,7 @@ def validate_plan(mode, samples, options):
                 raise ValueError('Use status, switch:1..6 or restore:1..3 with explicit --confirm-restore')
         elif keys == {'toggle'}:
             if options['toggle'] not in tuple(TOGGLE_KEYS):
-                raise ValueError('Expected a feed, sr or motion toggle')
+                raise ValueError('Expected one of: ' + ', '.join(TOGGLE_KEYS))
         elif keys:
             if (keys not in ({'measure', 'sampler_sha256'}, {'sr_status', 'sampler_sha256'})
                     or options.get('measure', options.get('sr_status')) is not True):
@@ -94,7 +95,7 @@ def prepare(argv):
     parser.add_argument('--slot-images', action='store_true', help='Save one local client image after each isolated Slot sample')
     parser.add_argument('--confirm-restore', action='store_true', help='Confirm isolated official Slot restores')
     read_action.add_argument('--toggle', choices=tuple(TOGGLE_KEYS),
-                             help='Change and restore Scene Feed (taa alias), unified SR, or DEV motion source')
+                             help='Change and restore one scene setting, unified SR or the DEV motion comparison')
     parser.add_argument('--frames', type=int)
     parser.add_argument('--enable-nr-after-entry', action='store_true')
     parser.add_argument('--shader', type=lambda value: int(value, 0))
@@ -321,6 +322,8 @@ def toggle_read(sample, choice, client, check, stop, turn):
             raise RuntimeError(f'Unexpected {key} business receipt')
 
     before = snapshot('before', limit)
+    if not comparison and type(before.get(key)) is not bool:
+        raise RuntimeError(f'The running add-on did not report a Boolean value for {key}')
     old = before[key]
     if comparison:
         if old not in ('auto', 'estimated'):

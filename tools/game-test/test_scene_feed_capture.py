@@ -45,6 +45,7 @@ class SceneFeedTests(unittest.TestCase):
         if toggle:
             extra.extend(['--toggle', toggle])
             self.requested = dict(NRSceneFeed=toggle not in ('taa', 'feed'), NRDLSSSRMode=0, NRMotionEstimator=0,
+                                  NRScenePictureLayers=False, NRSceneInterfaceStands=False,
                                   NRIndependentFG=1, NRUnifiedDLSSSR=False, NRFrameGenerationInput=0,
                                   NRIndependentFGBackend=1, NRDLSSMFGModel=2)
         if profile_slots:
@@ -156,7 +157,7 @@ class SceneFeedTests(unittest.TestCase):
             self.profile_exchange(request, reply)
             return json.dumps(reply).encode()
         if request['op'] == 'set':
-            if request['key'] in ('NRSceneFeed', 'NRUnifiedDLSSSR'):
+            if request['key'] in ('NRSceneFeed', 'NRUnifiedDLSSSR', 'NRScenePictureLayers', 'NRSceneInterfaceStands'):
                 key, value = request['key'], request['value']
                 self.assertIs(type(value), type(self.requested[key]))
                 if self.fault == 'toggle-lost':
@@ -477,6 +478,19 @@ class SceneFeedTests(unittest.TestCase):
         self.assertEqual(sample['set']['status'], 'applied')
         self.assertEqual(sample['restore']['status'], 'applied')
         self.move.assert_not_called()
+
+    def test_toggle_picture_layers_only(self):
+        self.start('read', toggle='picture-layers')
+        sample = self.run_capture()['samples'][0]
+        self.assertEqual(sample['after']['requested'], sample['before']['requested'] | {'NRScenePictureLayers': True})
+        self.assertEqual(sample['restored']['requested'], sample['before']['requested'])
+
+    def test_toggle_interface_stands_from_explicit_on(self):
+        self.start('read', toggle='interface-stands')
+        self.requested['NRSceneInterfaceStands'] = True
+        sample = self.run_capture()['samples'][0]
+        self.assertEqual(sample['after']['requested'], sample['before']['requested'] | {'NRSceneInterfaceStands': False})
+        self.assertEqual(sample['restored']['requested'], sample['before']['requested'])
 
     def test_toggle_motion_is_process_local_and_records_each_turn(self):
         self.start('read', samples=['turn'], toggle='motion')
