@@ -259,11 +259,23 @@ struct Generator {
       slot.commands->ResourceBarrier(1, &transition);
       output->Transition(slot.commands.Get(), D3D12_RESOURCE_STATE_COMMON);
     }
+    FgGuideTicketDx12 layer_view;
+    if ((result == WindowResult::READY || result == WindowResult::WARMING)
+        && FgGuideTicketDx12::Wanted()) {
+      layer_view.Record({.commands = slot.commands.Get(), .motion = frame.motion, .depth = frame.depth,
+          .color = frame.final_color, .color_state = frame.color_state, .fence = output_available->dx12.Get(),
+          .context = reinterpret_cast<uintptr_t>(this), .epoch = source.source_epoch, .sequence = source.source_sequence,
+          .width = input_guides.width, .height = input_guides.height, .output_width = extent.width, .output_height = extent.height,
+          .scale_x = frame.motion_scale_x, .scale_y = frame.motion_scale_y, .jitter_x = frame.jitter_x,
+          .jitter_y = frame.jitter_y, .color_space = frame.color_space, .inverted_depth = frame.inverted_depth,
+          .reset = request.reset, .fixed_depth = depth != guides.dx12.depth || guides.depth.source == DepthSource::FIXED_PLANE});
+    }
     if (FAILED(slot.commands->Close())) return pending;
     commands_closed = true;
     if (result == WindowResult::READY || result == WindowResult::WARMING) {
       ID3D12CommandList* submitted[]{slot.commands.Get()};
       estimator->queue->ExecuteCommandLists(1, submitted);
+      layer_view.Submitted(value);
       ++sequence;
       previous_edited = edited;
       if (synthetic_depth) {
@@ -271,6 +283,7 @@ struct Generator {
       }
     }
     if (FAILED(estimator->queue->Signal(output_available->dx12.Get(), value))) return pending;
+    layer_view.Accept();
     proposed_value = slot.value = value;
     pending = {.backend_sequence = sequence, .ready_value = value, .status = result,
         .media_middle_due_qpc = source.media_middle_due_qpc, .media_identified = source.media_identified,

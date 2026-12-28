@@ -6,6 +6,7 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <utility>
@@ -587,6 +588,52 @@ struct WindowFrameDx12 {
   // This is the complete B, including game HUD and the actual host GUI draw.
   ID3D12Resource* complete_base = nullptr;
 };
+
+// Optional diagnostic callback across the existing companion DLL boundary.
+// Kept separate from the production Window/Generator ABI. The source is the
+// exact successful SDK prepare after all substitutions, on its own list.
+struct FgGuideObservationDx12 {
+  ID3D12GraphicsCommandList* commands = nullptr;
+  ID3D12Resource* motion = nullptr;
+  ID3D12Resource* depth = nullptr;
+  ID3D12Resource* color = nullptr;
+  D3D12_RESOURCE_STATES color_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  ID3D12Fence* fence = nullptr;
+  uintptr_t context = 0;
+  uint64_t epoch = 0, sequence = 0;
+  uint32_t width = 0, height = 0, output_width = 0, output_height = 0;
+  float scale_x = 0.f, scale_y = 0.f, jitter_x = 0.f, jitter_y = 0.f;
+  DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+  bool inverted_depth = true, reset = false, fixed_depth = false;
+};
+enum class FgGuideEventDx12 : uint32_t { RECORD, SUBMITTED, ACCEPTED, DISCARD, QUERY };
+using FgGuideObserverDx12 = void* (*)(FgGuideEventDx12, const FgGuideObservationDx12*, void*, uint64_t) noexcept;
+using SetFgGuideObserverDx12Fn = void (*)(FgGuideObserverDx12) noexcept;
+
+// Each implementation module has a separate callback slot. The add-on
+// registers its own UI observer locally and, when available, across the
+// companion's optional export. Owners do not call UI implementation code.
+inline std::atomic<FgGuideObserverDx12> fg_guide_observer{nullptr};
+struct FgGuideTicketDx12 {
+  FgGuideObserverDx12 observer = nullptr;
+  void* cookie = nullptr;
+  static bool Wanted() noexcept {
+    const auto callback = fg_guide_observer.load(std::memory_order_relaxed);
+    return callback && callback(FgGuideEventDx12::QUERY, nullptr, nullptr, 0) != nullptr;
+  }
+  ~FgGuideTicketDx12() { if (cookie && observer) observer(FgGuideEventDx12::DISCARD, nullptr, cookie, 0); }
+  void Record(const FgGuideObservationDx12& input) noexcept {
+    observer = fg_guide_observer.load(std::memory_order_acquire);
+    if (observer) cookie = observer(FgGuideEventDx12::RECORD, &input, nullptr, 0);
+  }
+  void Submitted(uint64_t value) noexcept {
+    if (cookie && observer) observer(FgGuideEventDx12::SUBMITTED, nullptr, cookie, value);
+  }
+  void Accept() noexcept {
+    if (cookie && observer) observer(FgGuideEventDx12::ACCEPTED, nullptr, cookie, 0);
+  }
+};
+
 
 struct WindowReceiptDx12 {
   WindowResult result = WindowResult::FAILED;

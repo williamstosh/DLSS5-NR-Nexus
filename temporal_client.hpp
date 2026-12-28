@@ -31,6 +31,8 @@
 #include "temporal_depth_policy.hpp"
 #include "temporal_dxgi.hpp"
 
+#include "ui/layer_view_fsr_companion.hpp"
+
 namespace renodx::addons::dlss5::temporal_backend::client {
 
 inline constexpr DeviceIdentityDx12 NATIVE_DEVICE_IDENTITY = +[](IUnknown* object) noexcept -> const void* {
@@ -83,6 +85,7 @@ struct Module {
   SubmitSceneComposeDx12Fn submit_scene_compose = nullptr;
   ReadSceneGeneratorCameraDx12Fn read_generator_camera = nullptr;
   temporal_dxgi::WindowFunctions window;
+  SetFgGuideObserverDx12Fn set_fg_guide_observer = nullptr;
   bool (*accepted_output_dxgi)(IDXGISwapChain4*, HWND, uint64_t, bool, double*) noexcept = nullptr;
   void (*read_display_intervals_dxgi)(IDXGISwapChain4*, HWND, uint64_t, output_framerate::DisplayIntervals*) noexcept = nullptr;
   ffx_pacing::Result (*apply_ffx_pacing_dxgi)(IDXGISwapChain4*, uint64_t, const ffx_pacing::Settings*, ffx_pacing::Receipt*) noexcept = nullptr;
@@ -112,7 +115,11 @@ struct Module {
   std::filesystem::path assets;
 
   ~Module() {
-    if (image != nullptr && !process_termination_started.load(std::memory_order_relaxed)) FreeLibrary(image);
+    if (image != nullptr && !process_termination_started.load(std::memory_order_relaxed)) {
+      if (set_fg_guide_observer) set_fg_guide_observer(nullptr);
+      fg_guide_observer.store(nullptr, std::memory_order_release);
+      FreeLibrary(image);
+    }
   }
 };
 
@@ -174,6 +181,9 @@ inline void Load() {
   candidate->discard_camera = reinterpret_cast<DiscardCameraDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalDiscardCameraDx12"));
   candidate->destroy = reinterpret_cast<DestroyDx12Fn>(GetProcAddress(candidate->image, "NexusTemporalDestroyDx12"));
   const auto symbol = [&](const char* name) { return GetProcAddress(candidate->image, name); };
+  fg_guide_observer.store(&ui::layer_view::ObserveCompanionFg, std::memory_order_release);
+  candidate->set_fg_guide_observer = reinterpret_cast<SetFgGuideObserverDx12Fn>(symbol("NexusTemporalSetFgGuideObserverDx12"));
+  if (candidate->set_fg_guide_observer) candidate->set_fg_guide_observer(&ui::layer_view::ObserveCompanionFg);
   candidate->create_native_guides = reinterpret_cast<CreateDx12Fn>(symbol("NexusTemporalCreateNativeGuidesDx12"));
   candidate->record_native_guides = reinterpret_cast<RecordWithMotionSourceDx12Fn>(symbol("NexusTemporalRecordNativeGuidesDx12"));
   candidate->record_current_guides = reinterpret_cast<RecordCurrentGuidesDx12Fn>(symbol("NexusTemporalRecordCurrentGuidesDx12"));

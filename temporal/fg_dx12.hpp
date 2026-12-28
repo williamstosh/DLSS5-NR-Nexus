@@ -8,6 +8,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <memory>
@@ -846,6 +847,17 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
                                           fg_dx12::Resource(slot.color.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ),
                                           fg_dx12::Resource(window->reset_output.Get(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS), reset);
     }
+    FgGuideTicketDx12 layer_view;
+    if (code == FFX_API_RETURN_OK && FgGuideTicketDx12::Wanted()) {
+      layer_view.Record({.commands = slot.commands.Get(), .motion = slot.motion.Get(), .depth = slot.depth.Get(),
+          .color = slot.color.Get(), .fence = window->fence.Get(), .context = reinterpret_cast<uintptr_t>(window),
+          .epoch = frame->source_epoch, .sequence = frame->source_sequence,
+          .width = static_cast<uint32_t>(motion.Width), .height = motion.Height,
+          .output_width = static_cast<uint32_t>(color.Width), .output_height = color.Height,
+          .scale_x = frame->motion_scale_x, .scale_y = frame->motion_scale_y,
+          .jitter_x = frame->jitter_x, .jitter_y = frame->jitter_y, .color_space = frame->color_space,
+          .inverted_depth = frame->inverted_depth, .reset = reset, .fixed_depth = frame->depth == nullptr});
+    }
     const auto closed = slot.commands->Close();
     if (code != FFX_API_RETURN_OK || FAILED(closed)) {
       window->history_valid = false;
@@ -860,7 +872,9 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
     slot.color_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     if (!generate) window->reset_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     slot.value = ++window->submitted;
+    layer_view.Submitted(slot.value);
     if (FAILED(window->queue->Signal(window->fence.Get(), slot.value))) return WindowResult::FAILED;
+    layer_view.Accept();
     ++window->warm_sources;
     window->source_epoch = frame->source_epoch;
     window->source_sequence = frame->source_sequence;
@@ -901,6 +915,11 @@ static renodx::addons::dlss5::temporal_backend::WindowResult PrepareWindowWithHo
   } catch (...) {
     return WindowResult::FAILED;
   }
+}
+
+extern "C" __declspec(dllexport) void NexusTemporalSetFgGuideObserverDx12(
+    renodx::addons::dlss5::temporal_backend::FgGuideObserverDx12 observer) noexcept {
+  renodx::addons::dlss5::temporal_backend::fg_guide_observer.store(observer, std::memory_order_release);
 }
 
 extern "C" __declspec(dllexport) renodx::addons::dlss5::temporal_backend::WindowResult NexusTemporalPrepareWindowDx12(

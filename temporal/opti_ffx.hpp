@@ -943,10 +943,24 @@ inline WindowResult Submit(const SourceTemporalAccess& access,
     if (owner->effect_revoked.load(std::memory_order_acquire)) return WindowResult::DISABLED;
     if (result != WindowResult::READY && result != WindowResult::WARMING)
       return result;
+    FgGuideTicketDx12 layer_view;
+    if (FgGuideTicketDx12::Wanted()) {
+      const auto motion_size = input.motion->GetDesc();
+      layer_view.Record({.commands = slot.commands.Get(), .motion = input.motion, .depth = input.depth,
+          .color = input.final_color, .color_state = input.color_state, .fence = owner->fence.Get(),
+          .context = reinterpret_cast<uintptr_t>(owner.get()), .epoch = frame.source_epoch, .sequence = frame.source_sequence,
+          .width = static_cast<uint32_t>(motion_size.Width), .height = motion_size.Height,
+          .output_width = owner->width, .output_height = owner->height,
+          .scale_x = input.motion_scale_x, .scale_y = input.motion_scale_y, .jitter_x = input.jitter_x, .jitter_y = input.jitter_y,
+          .color_space = input.color_space, .inverted_depth = input.inverted_depth, .reset = generation.reset});
+    }
     if (FAILED(slot.commands->Close()) || (frame.producer_fence != nullptr && FAILED(owner->queue->Wait(frame.producer_fence, frame.producer_value))))
       return WindowResult::FAILED;
     ID3D12CommandList* commands[]{slot.commands.Get()};
     owner->queue->ExecuteCommandLists(1, commands);
+    // The original Finish/CompleteTail signals this exact owner position.
+    layer_view.Submitted(owner->signaled + 1);
+    layer_view.Accept();
     ++owner->sequence;
     owner->pending_slot = owner->next_slot;
     owner->pending_attempt = access.attempt;
