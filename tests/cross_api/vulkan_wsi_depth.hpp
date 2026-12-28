@@ -768,7 +768,7 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
   enum class ClearKind { NONE, DEPTH, PARTIAL_DEPTH, COLOR };
   const auto ms_record = [&](VkQueue queue, VkCommandBufferUsageFlags flags, VkDescriptorSet camera_set = VK_NULL_HANDLE,
                              bool repeated = false, ClearKind split = ClearKind::NONE,
-                             const VkViewport* measured = nullptr) {
+                             const VkViewport* measured = nullptr, uint32_t previous_draws = 0) {
     const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = flags};
     DEPTH_D(BeginCommandBuffer)(command, &begin);
     if (camera_set) {
@@ -790,7 +790,7 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
     }
     DEPTH_D(CmdBeginRenderPass)(command, &start, VK_SUBPASS_CONTENTS_INLINE);
     if (split != ClearKind::NONE) {
-      const unsigned old_draws = split == ClearKind::DEPTH ? 640u : 128u;
+      const unsigned old_draws = (previous_draws ? previous_draws : (split == ClearKind::DEPTH ? 640u : 128u));
       for (unsigned i = 0; i < old_draws; ++i) DEPTH_D(CmdDraw)(command, 3, 1, 0, 0);
       // Bind the next camera before the clear. Neither the viewport nor
       // this dynamic offset is reissued with the surviving geometry.
@@ -897,8 +897,15 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
     const auto before = pose;
     pose = truth::Step(before, frame);
     const auto block = truth::GBufferBlock(pose, before, false);
-    std::memcpy(static_cast<std::byte*>(mapped) + 3072, block.data(), sizeof(block));
-    ms_record(queue1, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, camera_set);
+    auto discarded = pose;
+    discarded.yaw += 0.8;
+    discarded.eye[0] += 23.0;
+    const auto first = truth::GBufferBlock(discarded, discarded, false);
+    // Both views have enough draws to be judged mixed if training uses the
+    // whole image. Only the second one's pixels remain after the full clear.
+    std::memcpy(static_cast<std::byte*>(mapped) + 3072, first.data(), sizeof(first));
+    std::memcpy(static_cast<std::byte*>(mapped) + 2048, block.data(), sizeof(block));
+    ms_record(queue1, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, camera_set, false, ClearKind::DEPTH, nullptr, 256);
     const auto result = seal_camera();
     if (!result.camera) continue;
     Check(result.scene.depth.lease && result.scene.depth.reversed, "absolute camera belongs to this resolved depth");
@@ -909,7 +916,7 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
             "current unjittered world projection with negative viewport height");
     ++answers;
   }
-  Check(answers > 1, "upstream camera learned from repeated scene draws without upscaler jitter");
+  Check(answers > 1, "upstream camera learned the surviving depth after repeated full clears");
 #if defined(NR_NEXUS_DEV_CONTROL)
   Check(query(&probe.request, sizeof(probe)) && probe.lease_width == 1920 && probe.lease_height == 1080
             && probe.lease_samples == 4 && probe.lease_draws == 128 && probe.msaa_resolves == resolves
@@ -918,6 +925,8 @@ void Exercise(HMODULE module, PFN_vkGetDeviceProcAddr gd, PFN_vkGetInstanceProcA
             && probe.camera_calls && probe.camera_answers == answers,
         "actual leased MSAA target, recorded resolves and selected absolute cameras have independent receipts");
 #endif
+  const auto last = truth::GBufferBlock(pose, pose, false);
+  std::memcpy(static_cast<std::byte*>(mapped) + 3072, last.data(), sizeof(last));
   auto other_pose = pose;
   other_pose.yaw += 0.8;
   other_pose.eye[0] += 23.0;

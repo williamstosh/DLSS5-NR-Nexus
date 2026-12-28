@@ -73,8 +73,8 @@ class CameraInputs {
     pending_ = true;
   }
 
-  void Finish(VkExtent2D extent, VkImage depth = VK_NULL_HANDLE) noexcept {
-    if (pending_) vk_camera::PresentObserved(extent.width, extent.height, depth);
+  void Finish(VkExtent2D extent, VkImage depth = VK_NULL_HANDLE, uint64_t depth_pass = 0) noexcept {
+    if (pending_) vk_camera::PresentObserved(extent.width, extent.height, depth, depth_pass);
     pending_ = false;
   }
 

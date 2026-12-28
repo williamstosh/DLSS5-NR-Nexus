@@ -76,7 +76,7 @@ class DepthSource {
     bool reversed = false, motion = false;
     VkImage camera_depth{};
     VkOffset2D camera_origin{};
-    uint64_t camera_call = 0;
+    uint64_t camera_call = 0, camera_pass = 0;
 #if defined(NR_NEXUS_DEV_CONTROL)
     uint32_t source_samples = 0;
     DepthProbe::Attempt attempt{};
@@ -613,7 +613,8 @@ class DepthSource {
       if (vk_camera::Of(best->camera_call, answer) && answer.placed)
         *projection = DepthProjection(answer, best->camera_origin, best->use.extent);
     }
-    camera.Finish(extent_, best ? best->camera_depth : VK_NULL_HANDLE);
+    const auto camera_pass = (best ? best->camera_pass : 0);
+    camera.Finish(extent_, (camera_pass ? best->camera_depth : VK_NULL_HANDLE), camera_pass);
     census_.Advance(extent_, false, uses);
 #if defined(NR_NEXUS_DEV_CONTROL)
     stats_.submitted += static_cast<uint32_t>(uses.size());
@@ -1202,7 +1203,8 @@ class DepthSource {
       ++stats_.camera_calls;
 #endif
       // ReadView uses the selected sample's viewport or the pass extent when no viewport was observed.
-      vk_camera::Called(command, observed.camera_call, {.depth = pass.image, .exact_depth = true});
+      observed.camera_pass = vk_camera::Called(command, observed.camera_call,
+          {.depth = pass.image, .width = pass.use.extent.width, .height = pass.use.extent.height, .exact_depth = true});
     }
   }
 
@@ -1281,7 +1283,7 @@ class DepthSource {
         // prior camera answer even if the depth plane itself can be reused.
         if (batch->submitted) {
           for (auto& use : batch->uses) {
-            use.camera_call = 0;
+            use.camera_call = use.camera_pass = 0;
             use.camera_depth = VK_NULL_HANDLE;
           }
         }

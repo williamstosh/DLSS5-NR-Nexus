@@ -844,21 +844,24 @@ void ReportSearch(const std::vector<const Candidate*>& ranked)
     }
 }
 
-void SearchEnds(const Call& call)
+void SearchEnds(const Call& call, uint64_t depth_pass)
 {
     if (gFrame % kSearchEvery) return;
     bool named = call.exact_depth;
     for (const Candidate& candidate : gCandidates) named = named || (call.depth && candidate.depth == call.depth);
+    const auto pick = [&](const Candidate* candidate) {
+        return MostDrawn(candidate->samples, VK_NULL_HANDLE, false, depth_pass);
+    };
     std::vector<const Candidate*> ranked;
     for (const Candidate& candidate : gCandidates)
-        if (!candidate.samples.empty() && (!named || candidate.depth == call.depth)) ranked.push_back(&candidate);
-    const auto draws = [](const Candidate* candidate) { return MostDrawn(candidate->samples, VK_NULL_HANDLE)->draws; };
+        if ((!named || candidate.depth == call.depth) && pick(&candidate)) ranked.push_back(&candidate);
+    const auto draws = [&](const Candidate* candidate) { return pick(candidate)->draws; };
     std::stable_sort(ranked.begin(), ranked.end(), [&](const Candidate* a, const Candidate* b) { return draws(a) > draws(b); });
     std::vector<Contender> found;
     std::vector<SceneCamera> shown;
     for (const Candidate* const candidate : ranked)
     {
-        const Sample& sample = *MostDrawn(candidate->samples, VK_NULL_HANDLE);
+        const Sample& sample = *pick(candidate);
         uint32_t width = 0, height = 0;
         Size(call, sample, width, height);
         Place places[4];
@@ -1037,10 +1040,10 @@ void Status()
 }
 
 // Now and then, while the camera's block has no exact place: whether it has one now.
-bool LookForExact(Contender& own, const Call& call)
+bool LookForExact(Contender& own, const Call& call, uint64_t depth_pass)
 {
     if (own.place.Exact() || own.first || gFrame % 32) return false;
-    const Sample* const sample = MostDrawn(own.samples, call.depth, call.exact_depth);
+    const Sample* const sample = MostDrawn(own.samples, call.depth, call.exact_depth, depth_pass);
     if (!sample) return false;
     uint32_t width = 0, height = 0;
     Size(call, *sample, width, height);
@@ -1074,25 +1077,25 @@ bool LookForExact(Contender& own, const Call& call)
     return false;
 }
 
-void FrameEnds(const Call& call, uint64_t serial)
+void FrameEnds(const Call& call, uint64_t serial, uint64_t depth_pass = 0)
 {
     if (!gPlan) StartSearch();
     ++gTally.frames;
     gTally.ticks += gTally.frame;
     gTally.most = std::max(gTally.most, gTally.frame);
     gTally.frame = 0;
-    if (gContenders.empty()) SearchEnds(call);
+    if (gContenders.empty()) SearchEnds(call, depth_pass);
     else
     {
         if (gFrameDraws) ++gWatched;
         bool renew = false;             // more or less of the block is read from now on
         for (Contender& contender : gContenders)
         {
-            contender.view = ViewOf(contender, call);
+            contender.view = ViewOf(contender, call, depth_pass);
             if (gFrameDraws) ++contender.frames;
             if (!contender.view.found) continue;
             ++contender.seen;
-            const bool mixed = Mixed(contender, call, contender.view);
+            const bool mixed = Mixed(contender, call, contender.view, depth_pass);
             if (mixed) ++contender.mixed;
             if (mixed && gChosen) ++gTally.several;
             if (call.upscaler)
@@ -1110,7 +1113,7 @@ void FrameEnds(const Call& call, uint64_t serial)
         if (gChosen)
         {
             Contender& own = gContenders[0];
-            if (own.view.found && (!call.exact_depth || (!own.view.world.turnOnly && !Mixed(own, call, own.view))))
+            if (own.view.found && (!call.exact_depth || (!own.view.world.turnOnly && !Mixed(own, call, own.view, depth_pass))))
             {
                 gMissed = 0;
                 ++gTally.found;
@@ -1142,7 +1145,7 @@ void FrameEnds(const Call& call, uint64_t serial)
                 if (serial) Store(serial, frame);
                 gPrevious = own.view;
                 gPreviousFrame = gFrame;
-                renew = renew || LookForExact(own, call);
+                renew = renew || LookForExact(own, call, depth_pass);
             }
             else if (gFrameDraws && ++gMissed >= 300)
             {
@@ -1744,10 +1747,10 @@ void Executed(VkCommandBuffer primary, const VkCommandBuffer* secondaries, uint3
 }
 void Unread(Way way) noexcept { gUnread[size_t(way)].fetch_add(1, std::memory_order_relaxed); }
 
-void Called(VkCommandBuffer command, uint64_t serial, const Call& call) noexcept
+uint64_t Called(VkCommandBuffer command, uint64_t serial, const Call& call) noexcept
 {
     Recording* const recording = NotedIn(command);
-    if (!recording) return;
+    if (!recording) return 0;
     try {
         Event event;
         event.kind = Kind::eCall;
@@ -1755,13 +1758,14 @@ void Called(VkCommandBuffer command, uint64_t serial, const Call& call) noexcept
         event.call = call;
         if (call.exact_depth)
         {
-            if (!call.depth || recording->inside || recording->depth != call.depth || !recording->depth_pass) return;
+            if (!call.depth || recording->inside || recording->depth != call.depth || !recording->depth_pass) return 0;
             event.depth_pass = recording->depth_pass;
         }
         recording->events.push_back(event);
         recording->last = -1;
         recording->changed = true;
-    } catch (...) {}
+        return event.depth_pass;
+    } catch (...) { return 0; }
 }
 
 // ---------------------------------------------------------------- the submission and the present
@@ -1799,7 +1803,7 @@ void Present(uint32_t width, uint32_t height, bool fed) noexcept
     } catch (...) {}
 }
 
-void PresentObserved(uint32_t width, uint32_t height, VkImage depth) noexcept
+void PresentObserved(uint32_t width, uint32_t height, VkImage depth, uint64_t depth_pass) noexcept
 {
     if (!Follows()) return;
     gOutputWidth.store(width, std::memory_order_relaxed);
@@ -1816,7 +1820,7 @@ void PresentObserved(uint32_t width, uint32_t height, VkImage depth) noexcept
             // Read the viewport captured with this depth; output size is
             // only used for the pass's scene-size classification.
             call.exact_depth = true;
-            FrameEnds(call, 0);
+            FrameEnds(call, 0, depth_pass);
         }
         else
         {

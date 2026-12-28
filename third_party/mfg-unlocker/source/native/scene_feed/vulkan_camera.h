@@ -95,7 +95,8 @@ struct Call
     bool reset = false;
     bool exact_depth = false;  // The caller owns this specific attachment snapshot.
 };
-void Called(VkCommandBuffer command, uint64_t serial, const Call& call) noexcept;
+// The exact depth pass is returned to the caller's submission record.
+uint64_t Called(VkCommandBuffer command, uint64_t serial, const Call& call) noexcept;
 
 // Before the game's own submission goes on.
 void Submitted(const VkCommandBuffer* commands, uint32_t count) noexcept;
@@ -103,7 +104,8 @@ void Submitted(const VkCommandBuffer* commands, uint32_t count) noexcept;
 void Present(uint32_t width, uint32_t height, bool fed) noexcept;
 // Close a camera observation for the identified depth snapshot. With no
 // selected depth only configure the extent and discard this frame's samples.
-void PresentObserved(uint32_t width, uint32_t height, VkImage depth) noexcept;
+// depth_pass identifies the selected, successfully submitted copy when known.
+void PresentObserved(uint32_t width, uint32_t height, VkImage depth, uint64_t depth_pass = 0) noexcept;
 
 // A frame's camera, y running as the depth is stored (live::SceneCapture::gameCameraStored).
 struct Frame
