@@ -275,9 +275,11 @@ void RunMonitorHudCases(const Check& check) {
   state.detailed = false;
   frame();
   frame();
-  check(window->HasCloseButton && (window->Flags & (ImGuiWindowFlags_NoInputs
-            | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize)) == 0,
-        "editing restores title close, mouse input, movement and resizing");
+  check(window->HasCloseButton && (window->Flags & (ImGuiWindowFlags_NoMouseInputs
+            | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize)) == 0
+            && (window->Flags & (ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoNavFocus))
+                == (ImGuiWindowFlags_NoNavInputs | ImGuiWindowFlags_NoNavFocus),
+        "editing restores mouse, title close, movement and resizing while keeping controller focus in Nexus settings");
   check(output.find("Details") != std::string::npos && output.find("Lock") != std::string::npos,
         "editing exposes mode and pin settings");
   const auto click_tool = [&](unsigned index) {
