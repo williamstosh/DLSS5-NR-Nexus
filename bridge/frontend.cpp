@@ -26,6 +26,8 @@
 #include "depth_events_dx9.hpp"
 #include "depth_events_gl.hpp"
 #include "depth_send_dx11.hpp"
+#include "depth_send_dx12.hpp"
+#include "depth_source_dx12.hpp"
 #include "depth_source_dx10.hpp"
 #include "dx9.hpp"
 #include "dx10.hpp"
@@ -117,7 +119,9 @@ std::vector<api::swapchain*> active_chains;
 std::vector<api::device*> active_devices;
 
 void InitDevice(api::device* device) {
-  if (!device || device->get_api() != api::device_api::vulkan) return;
+  if (!device) return;
+  if (device->get_api() == api::device_api::d3d12) return bridge::depth12::InitDevice();
+  if (device->get_api() != api::device_api::vulkan) return;
   try {
     std::unique_lock gate(registry);
     if (!accepting || std::find(active_devices.begin(), active_devices.end(), device) != active_devices.end()) return;
@@ -297,6 +301,7 @@ void Destroy(api::swapchain* chain, bool resize) {
   DestroyMetadata(chain, *output);
   lock.unlock();
   bridge::depth11::Retire(chain);
+  bridge::depth12::Forget(chain);
 }
 
 void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*, const api::rect*, uint32_t,
@@ -521,11 +526,30 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
         accepted = submit_current(immediate, static_cast<ID3D11Texture2D*>(resource), candidate, source_depth_dx11);
         break;
       }
-      case api::device_api::d3d12:
+      case api::device_api::d3d12: {
         name = "dx12";
+        const auto* page = sink.State();
+        const auto candidate = bridge::depth12::Present(queue, chain, sink.RequestedDepth() != bridge::DepthDemand::NONE,
+                                                       page ? page->route.generation : 0);
         accepted = sink.Submit12(reinterpret_cast<ID3D12CommandQueue*>(static_cast<uintptr_t>(queue->get_native())),
-                                 reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(buffer.handle)));
+            reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(buffer.handle)), D3D12_RESOURCE_STATE_PRESENT, 0,
+            [&](bridge::Channel& channel, bridge::NormalizedDepthExports& planes, ID3D12Device* device,
+                ID3D12GraphicsCommandList* list, uint32_t slot, bridge::DepthDemand demand) noexcept -> bridge::DepthFrame {
+              auto& writer = channel.depth12;
+              if (writer) writer->Release(slot);
+              if (!candidate || demand == bridge::DepthDemand::NONE) return {};
+              if (!writer) {
+                try {
+                  writer = std::make_shared<bridge::DepthSend12>();
+                } catch (...) {
+                  return {};
+                }
+              }
+              return writer->Record(channel, planes, device, list, slot, demand, candidate.texture.Get(),
+                                    candidate.generation, candidate.reversed);
+            });
         break;
+      }
       case api::device_api::opengl: {
         name = "opengl";
         gl_dc = wglGetCurrentDC();
@@ -673,6 +697,7 @@ void Present(api::command_queue* queue, api::swapchain* chain, const api::rect*,
 void Finish(api::command_queue* queue, api::swapchain* chain) {
   if (!chain || !queue || !chain->get_device()) return;
   const auto api = chain->get_device()->get_api();
+  if (api == api::device_api::d3d12) return bridge::depth12::Finish(queue, chain);
   if (api != api::device_api::vulkan && api != api::device_api::d3d9
       && !(api == api::device_api::opengl && bridge::depth_gl::enabled)) return;
   std::shared_lock gate(registry);
@@ -805,6 +830,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE host) 
       reshade::unregister_event<Event::destroy_command_queue>(bridge::official_dx11::Detach);
       depth_host = nullptr;
     }
+    bridge::depth12::Shutdown();
     if (bridge::depth11::enabled) bridge::depth11::Events(false);
     if (bridge::depth10::enabled) bridge::depth10::Events(false);
     if (bridge::depth9::enabled) bridge::depth9::Events(false);

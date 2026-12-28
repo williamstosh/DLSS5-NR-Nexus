@@ -34,6 +34,9 @@ try {
             Register-TestFixtureExecutable $output $exe
             $flags = @('/nologo','/std:c++20','/EHsc','/permissive-','/W4','/WX','/utf-8','/O2','/MT','/DNDEBUG',
                 '/Zc:__cplusplus','/DUNICODE','/D_UNICODE','/DNOMINMAX','/external:W0',"/external:I$sdk",
+                "/external:I$(Join-Path $RenodxRoot 'src')", "/external:I$(Join-Path $RenodxRoot 'external/reshade')",
+                "/external:I$(Join-Path $RenodxRoot 'external/Detours/src')",
+                "/external:I$(Join-Path $RenodxRoot 'external/json/include')",
                 '/sourceDependencies',"$output/$variant-dependencies.json")
             if ($dev) { $flags += '/DNR_NEXUS_DEV_CONTROL' }
             & cl.exe @flags (Join-Path $PSScriptRoot 'depth_events.cpp') "/Fo$obj" "/Fe$exe" /link /INCREMENTAL:NO

@@ -433,8 +433,10 @@ class Producer {
     return Post(slot, 0, normalized_.Frame12(slot.index, source_generation, reversed));
   }
 
+  template <class WriteDepth = std::nullptr_t>
   bool Submit12(ID3D12CommandQueue* queue, ID3D12Resource* color,
-                D3D12_RESOURCE_STATES original_state = D3D12_RESOURCE_STATE_PRESENT, int64_t source_qpc = 0) {
+                D3D12_RESOURCE_STATES original_state = D3D12_RESOURCE_STATE_PRESENT, int64_t source_qpc = 0,
+                WriteDepth write_depth = nullptr) {
     if (!queue || !color || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
     const auto desc = color->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.MipLevels != 1 || desc.DepthOrArraySize != 1
@@ -465,6 +467,10 @@ class Producer {
     slot.list->CopyResource(target.texture, color);
     for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
     slot.list->ResourceBarrier(2 - first, barriers + first);
+    DepthFrame depth;
+    if constexpr (!std::is_same_v<WriteDepth, std::nullptr_t>) {
+      depth = write_depth(*channel_, normalized_, device.Get(), slot.list.Get(), target.index, RequestedDepth());
+    }
     if (FAILED(hr = slot.list->Close())) return Failed(hr);
     ID3D12CommandList* lists[] = {slot.list.Get()};
     slot.value = target.value;
@@ -473,7 +479,7 @@ class Producer {
       slot.recovery = queue;
       return Failed(hr);
     }
-    return Post(target, source_qpc);
+    return Post(target, source_qpc, depth);
   }
 };
 

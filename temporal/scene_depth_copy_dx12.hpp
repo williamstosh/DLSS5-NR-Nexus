@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <d3d12.h>
 
+#include "../temporal_backend_api.hpp"
 #include "../third_party/mfg-unlocker/source/native/scene_feed/scene_graph.h"
 
 namespace renodx::addons::dlss5::scene_feed::dx12 {
@@ -19,6 +20,18 @@ inline DXGI_FORMAT DepthSnapshotFormat(DXGI_FORMAT format) noexcept {
   // The private copy has no DSV flag. Keep its D16 interpretation explicit
   // so a typeless 16-bit color texture never needs to imply depth.
   return family == DXGI_FORMAT_R16_TYPELESS ? DXGI_FORMAT_R16_UNORM : family;
+}
+
+// A borrowed DSV must already have a legal plane-zero SRV. Typed DSVs
+// and resources denying shader access stay on the private copy path.
+inline bool BorrowableDepth(const D3D12_RESOURCE_DESC& desc, uint32_t width, uint32_t height) {
+  return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Width == width && desc.Height == height
+      && desc.DepthOrArraySize == 1 && desc.MipLevels == 1 && desc.SampleDesc.Count == 1 && !desc.SampleDesc.Quality
+      && desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+      && !(desc.Flags & (D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
+                         | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER))
+      && DepthSnapshotFormat(desc.Format) != DXGI_FORMAT_UNKNOWN
+      && temporal_backend::dx12::NativeDepthSrvFormat(desc) == ::scene_feed::live_policy::DepthReadFormat(desc.Format);
 }
 
 }  // namespace renodx::addons::dlss5::scene_feed::dx12
@@ -64,25 +77,34 @@ struct DepthColorPath {
   ::scene_feed::graph::Trace trace;
   uint64_t target_generation = 0, origin_generation = 0, displayed = 0, displayed_generation = 0;
 
-  void Geometry(uintptr_t depth, uintptr_t color) noexcept {
+  // Only native resource addresses enter the pointer-sized graph. Keep
+  // allocation generations and frame identities at their original width.
+  static constexpr uintptr_t Address(uint64_t id) noexcept {
+    const auto address = static_cast<uintptr_t>(id);
+    return address == id ? address : 0;
+  }
+
+  void Geometry(uint64_t depth, uint64_t color) noexcept {
+    if (!Address(depth) || !Address(color)) return trace.Invalidate();
     ::scene_feed::graph::Step step;
-    step.depth = depth;
+    step.depth = Address(depth);
     step.preserves = true;
-    step.Write(color);
-    step.Write(depth);
+    step.Write(Address(color));
+    step.Write(Address(depth));
     trace.Record(step);
   }
 
-  void Transfer(uintptr_t from, uintptr_t to, uint64_t generation) noexcept {
-    trace.Transfer(to, from);
+  void Transfer(uint64_t from, uint64_t to, uint64_t generation) noexcept {
+    if (!Address(from) || !Address(to)) return trace.Invalidate();
+    trace.Transfer(Address(to), Address(from));
     displayed = to;
     displayed_generation = generation;
   }
 
-  bool Matches(uintptr_t depth, uint64_t generation, uint64_t sequence) const noexcept {
-    if (!displayed || !displayed_generation || !origin_generation || trace.Size() != 2) return false;
-    const ::scene_feed::graph::Candidate candidate{.resource = depth, .key = generation, .draws = 1};
-    const auto result = trace.Resolve(displayed, &candidate, 1, {}, sequence);
+  bool Matches(uint64_t depth, uint64_t generation, uint64_t sequence) const noexcept {
+    if (!Address(depth) || !Address(displayed) || !displayed_generation || !origin_generation || trace.Size() != 2) return false;
+    const ::scene_feed::graph::Candidate candidate{.resource = Address(depth), .key = generation, .draws = 1};
+    const auto result = trace.Resolve(Address(displayed), &candidate, 1, {}, sequence);
     return !result.incomplete && !result.partial && result.visited == 2 && result.leadingCount == 1
            && result.depth.Winner() == generation;
   }

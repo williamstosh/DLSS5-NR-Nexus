@@ -87,6 +87,7 @@ class NormalizedDepthExports {
     HANDLE texture_handle = nullptr;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     uint64_t generation = 0;
+    ID3D12Resource* image = nullptr;
   };
 
   bool FullPrecision() const noexcept { return full_; }
@@ -94,7 +95,7 @@ class NormalizedDepthExports {
   External Get12(const Channel& channel, ID3D12Device* device, uint32_t slot, bool full_precision) noexcept {
     const auto format = (full_precision || full_ ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_FLOAT);
     if (auto* plane = Prepare(channel, slot, format, nullptr, device)) {
-      return {.texture_handle = plane->texture_handle.get(), .format = format, .generation = plane->generation};
+      return {.texture_handle = plane->texture_handle.get(), .format = format, .generation = plane->generation, .image = plane->texture12.Get()};
     }
     return {};
   }

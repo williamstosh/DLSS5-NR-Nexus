@@ -37,6 +37,8 @@ inline std::filesystem::path CarrierDirectory(const std::filesystem::path& addon
   return root / L"NR-Nexus-Carrier";
 }
 
+class DepthSend12;
+
 struct Channel {
   template <class T>
   using ComPtr = Microsoft::WRL::ComPtr<T>;
@@ -61,6 +63,7 @@ struct Channel {
   HMODULE module = nullptr;
   std::array<OwnedHandle, 2 * SLOT_COUNT> exports;
   std::array<Copy12, SLOT_COUNT> copies;
+  std::shared_ptr<DepthSend12> depth12;
   std::atomic<bool> retired{false};
   // Reserve before starting a thread. During a resize storm, a slow exit
   // must not queue a worker and another set of textures for every generation.

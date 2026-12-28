@@ -65,6 +65,8 @@ foreach ($arch in 'x86','x64') {
                          "/Fo$base.obj", "/Fe$path", '/Zc:__cplusplus')
             if (!$carrier) {
                 $compile += @("/external:I$dx9Headers", "/external:I$(Join-Path $RenodxRoot 'src')",
+                              "/external:I$(Join-Path $RenodxRoot 'external/reshade')",
+                              "/external:I$(Join-Path $RenodxRoot 'external/Detours/src')",
                               "/I$(Join-Path $build 'dlss5.include')")
             }
             if ($Configuration -eq 'Debug') { $compile += @('/Od','/MTd','/DRENODX_DLSS5_DEBUG') }

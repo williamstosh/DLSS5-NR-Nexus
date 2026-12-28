@@ -173,7 +173,7 @@
         ["temporal/scene_depth_dx12.hpp", "::scene_feed::snapshot::Record(packet->reader.Get(), packet->depth_clone.Get(), packet->depth.Get(), state);"],
         ["temporal/scene_depth_dx12.hpp", "if (!tiles.Record(device, *packet) || FAILED(packet->reader->Close())) return false;"],
         ["temporal/scene_depth_dx12.hpp", "if (!slot.lease.expired()) continue;"],
-        ["temporal/scene_depth_copy_dx12.hpp", "const auto result = trace.Resolve(displayed, &candidate, 1, {}, sequence);"],
+        ["temporal/scene_depth_copy_dx12.hpp", "const auto result = trace.Resolve(Address(displayed), &candidate, 1, {}, sequence);"],
         ["present_path.hpp", "temporal_backend::standalone_camera_source::NativeDepthCopy(list, source, destination, PresentSourceUnpredicated(list));"],
         ["temporal_window.hpp", "stream.standalone_submission.ReleaseCompletedSceneDepth();"],
         ["temporal_client.hpp", "slot.scene_depth_input = frame.native_depth == confirmed_scene_depth.get() ? confirmed_scene_depth : nullptr;"],

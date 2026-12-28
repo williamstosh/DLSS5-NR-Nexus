@@ -1,0 +1,165 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+namespace depth_events_dx12 {
+
+namespace bridge = renodx::addons::dlss5::bridge::depth12;
+namespace raw = bridge::detail;
+namespace camera = raw::source;
+
+template <typename Interface>
+struct Child : Interface {
+  ULONG references = 1;
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
+  ULONG STDMETHODCALLTYPE Release() override { return --references; }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE SetName(LPCWSTR) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetDevice(REFIID, void**) override { return E_NOTIMPL; }
+};
+
+struct Texture final : Child<ID3D12Resource> {
+  D3D12_RESOURCE_DESC desc{.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+      .Width = 1280, .Height = 720, .DepthOrArraySize = 1, .MipLevels = 1,
+      .Format = DXGI_FORMAT_R24G8_TYPELESS, .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+  HRESULT STDMETHODCALLTYPE Map(UINT, const D3D12_RANGE*, void**) override { return E_NOTIMPL; }
+  void STDMETHODCALLTYPE Unmap(UINT, const D3D12_RANGE*) override {}
+  D3D12_RESOURCE_DESC STDMETHODCALLTYPE GetDesc() override { return desc; }
+  D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() override { return 0; }
+  HRESULT STDMETHODCALLTYPE WriteToSubresource(UINT, const D3D12_BOX*, const void*, UINT, UINT) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE ReadFromSubresource(void*, UINT, UINT, UINT, const D3D12_BOX*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetHeapProperties(D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS*) override { return E_NOTIMPL; }
+};
+
+struct Direct final : Child<ID3D12CommandQueue> {
+  UINT executed = 0;
+  void STDMETHODCALLTYPE UpdateTileMappings(ID3D12Resource*, UINT, const D3D12_TILED_RESOURCE_COORDINATE*,
+      const D3D12_TILE_REGION_SIZE*, ID3D12Heap*, UINT, const D3D12_TILE_RANGE_FLAGS*, const UINT*,
+      const UINT*, D3D12_TILE_MAPPING_FLAGS) override {}
+  void STDMETHODCALLTYPE CopyTileMappings(ID3D12Resource*, const D3D12_TILED_RESOURCE_COORDINATE*,
+      ID3D12Resource*, const D3D12_TILED_RESOURCE_COORDINATE*, const D3D12_TILE_REGION_SIZE*, D3D12_TILE_MAPPING_FLAGS) override {}
+  void STDMETHODCALLTYPE ExecuteCommandLists(UINT count, ID3D12CommandList* const*) override { executed += count; }
+  void STDMETHODCALLTYPE SetMarker(UINT, const void*, UINT) override {}
+  void STDMETHODCALLTYPE BeginEvent(UINT, const void*, UINT) override {}
+  void STDMETHODCALLTYPE EndEvent() override {}
+  HRESULT STDMETHODCALLTYPE Signal(ID3D12Fence*, UINT64) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE Wait(ID3D12Fence*, UINT64) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetTimestampFrequency(UINT64*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetClockCalibration(UINT64*, UINT64*) override { return E_NOTIMPL; }
+  D3D12_COMMAND_QUEUE_DESC STDMETHODCALLTYPE GetDesc() override { return {.Type = D3D12_COMMAND_LIST_TYPE_DIRECT}; }
+};
+
+struct Chain final : api::swapchain {
+  explicit Chain(api::device* device) : parent(device) {
+    color.desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    color.desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+  }
+  api::device* parent;
+  Texture color;
+  uint64_t get_native() const override { return 0; }
+  void get_private_data(const uint8_t*, uint64_t* value) const override { *value = 0; }
+  void set_private_data(const uint8_t*, uint64_t) override {}
+  api::device* get_device() override { return parent; }
+  void* get_hwnd() const override { return nullptr; }
+  api::resource get_back_buffer(uint32_t) override { return {reinterpret_cast<uintptr_t>(&color)}; }
+  uint32_t get_back_buffer_count() const override { return 1; }
+  uint32_t get_current_back_buffer_index() const override { return 0; }
+  bool check_color_space_support(api::color_space) const override { return false; }
+  api::color_space get_color_space() const override { return {}; }
+};
+
+struct Commands final : nr::test::vk::CommandListApiStubs {
+  explicit Commands(api::device* device) : parent(device) {}
+  api::device* parent;
+  Face face{slots.data()};
+  static HRESULT STDMETHODCALLTYPE QueryList(Face*, REFIID, void** out) { *out = nullptr; return E_NOINTERFACE; }
+  static D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE Kind(Face*) { return D3D12_COMMAND_LIST_TYPE_DIRECT; }
+  static void STDMETHODCALLTYPE Draw(Face* list, UINT, UINT, UINT, UINT) { ++list->calls; }
+  static void STDMETHODCALLTYPE Barrier(Face*, UINT, const D3D12_RESOURCE_BARRIER*) {}
+  static void STDMETHODCALLTYPE Clear(Face*, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CLEAR_FLAGS, FLOAT, UINT8, UINT, const D3D12_RECT*) {}
+  static void STDMETHODCALLTYPE Unexpected() { Check(false, "unused D3D12 command"); }
+  inline static std::array<void*, 56> slots = [] {
+    std::array<void*, 56> result{};
+    result[0] = std::bit_cast<void*>(&QueryList);
+    result[8] = std::bit_cast<void*>(&Kind);
+    result[12] = std::bit_cast<void*>(&Draw);
+    result[26] = std::bit_cast<void*>(&Barrier);
+    result[47] = std::bit_cast<void*>(&Clear);
+    result[13] = result[51] = result[55] = std::bit_cast<void*>(&Unexpected);
+    return result;
+  }();
+  uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(&face); }
+  api::device* get_device() override { return parent; }
+  raw::List* Native() { return reinterpret_cast<raw::List*>(&face); }
+};
+
+inline void Exercise() {
+  Direct direct;
+  Queue queue;
+  queue.device.type = api::device_api::d3d12;
+  Commands list(&queue.device);
+  Chain output(&queue.device);
+  Texture depth, replacement;
+  queue.direct = &direct;
+  queue.list = &list;
+  const auto start = Commands::slots;
+  const auto execute = [&] {
+    ID3D12CommandList* lists[]{list.Native()};
+    auto* table = *reinterpret_cast<void***>(queue.direct);
+    std::bit_cast<raw::Execute>(table[10])(queue.direct, 1, lists);
+  };
+  const auto frame = [&](Texture& target, D3D12_RESOURCE_STATES state, bool submit = true) {
+    bridge::Finish(&queue, &output);
+    Check(raw::watching && raw::Covered(list.Native()), "selected D3D12 queue and commands are observed");
+    queue.device.depth = {reinterpret_cast<uintptr_t>(&target)};
+    raw::ResetList(&list);
+    const api::viewport viewport{0, 0, 1280, 720, 0, 1};
+    raw::events::OnViewports(&list, 0, 1, &viewport);
+    raw::events::OnRenderTargets(&list, 0, nullptr, {17});
+    // Supply the same immutable reverse-depth writer that init_pipeline tags.
+    camera::observer.DepthPipeline(raw::events::ListKey(&list), {}, true);
+    const float clear = 0.f;
+    raw::events::OnDepthClear(&list, {17}, &clear, nullptr, 0, nullptr);
+    list.Native()->ClearDepthStencilView({17}, D3D12_CLEAR_FLAG_DEPTH, clear, 0, 0, nullptr);
+    for (UINT i = 0; i < ::scene_feed::live_policy::kMinSceneDraws; ++i) {
+      raw::events::OnDraw(&list, 3, 1, 0, 0);
+      list.Native()->DrawInstanced(3, 1, 0, 0);
+    }
+    raw::events::OnRenderTargets(&list, 0, nullptr, {});
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Transition = {&target, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_DEPTH_WRITE, state};
+    list.Native()->ResourceBarrier(1, &barrier);
+    raw::events::OnCloseList(&list);
+    raw::OnExecute(&queue, &list);
+    if (submit) execute();
+    return bridge::Present(&queue, &output, true, 1);
+  };
+  constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  Check(!bridge::Present(&queue, &output, false, 1) && !raw::watching, "idle source installs no native callbacks");
+  Check(!bridge::Present(&queue, &output, true, 1) && !frame(depth, read), "first observed DSV only seeds discovery");
+  uint64_t generation = 0;
+  {
+    const auto candidate = frame(depth, read);
+    Check(candidate && candidate.reversed && candidate.texture.Get() == &depth && candidate.state == read,
+          "submitted D24S8 plane is readable and carries its actual direction");
+    generation = candidate.generation;
+    execute();
+    Check(direct.executed == 3 && list.face.calls == 2 * ::scene_feed::live_policy::kMinSceneDraws,
+          "private submission during the lease and all draws forward exactly once");
+  }
+  Check(!frame(depth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), "pixel-only state cannot feed a compute read");
+  Check(!frame(replacement, read), "a new allocation cannot inherit the old surface evidence");
+  {
+    const auto candidate = frame(replacement, read);
+    Check(candidate && candidate.generation != generation, "replacement DSV has its own generation");
+  }
+  Check(!frame(replacement, read, false), "a public pre-execute event cannot certify submission");
+  bridge::Forget(&output);
+  Check(!raw::watching && Commands::slots == start && depth.references == 1 && replacement.references == 1,
+        "source retirement restores native slots and releases both DSVs");
+  std::printf("MOCK arch=%zu D3D12 depth source ownership, current submission and state passed\n", sizeof(void*) * 8);
+}
+
+}  // namespace depth_events_dx12

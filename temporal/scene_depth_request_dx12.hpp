@@ -16,18 +16,6 @@ namespace renodx::addons::dlss5::scene_feed::dx12 {
 
 namespace camera = temporal_backend::standalone_camera_source;
 
-// A borrowed DSV must already have a legal plane-zero SRV. Typed DSVs
-// and resources denying shader access stay on the private copy path.
-inline bool BorrowableDepth(const D3D12_RESOURCE_DESC& desc, uint32_t width, uint32_t height) {
-  return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Width == width && desc.Height == height
-      && desc.DepthOrArraySize == 1 && desc.MipLevels == 1 && desc.SampleDesc.Count == 1 && !desc.SampleDesc.Quality
-      && desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
-      && !(desc.Flags & (D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
-                         | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER))
-      && DepthSnapshotFormat(desc.Format) != DXGI_FORMAT_UNKNOWN
-      && temporal_backend::dx12::NativeDepthSrvFormat(desc) == ::scene_feed::live_policy::DepthReadFormat(desc.Format);
-}
-
 // The guide slot retains the private packet or the actual depth owner until
 // its own fence retires. A borrowed view never invents a copy receipt.
 struct FrameDepth {

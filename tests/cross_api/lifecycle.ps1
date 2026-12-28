@@ -44,6 +44,7 @@ try {
         $flags = @('/nologo','/std:c++20','/EHsc','/permissive-','/W4','/WX','/utf-8','/O2','/MT','/DNDEBUG',
             '/Zc:__cplusplus','/DUNICODE','/D_UNICODE','/DNOMINMAX','/external:W0',"/external:I$sdk",
             "/external:I$vulkan","/external:I$tests","/external:I$dx9Headers","/external:I$hostSrc","/I$output",
+            "/external:I$(Join-Path $RenodxRoot 'external/reshade')", "/external:I$(Join-Path $RenodxRoot 'external/Detours/src')",
             '/sourceDependencies',"$output/$arch-dependencies.json")
         $flags += if ($DevControl) { '/DNR_NEXUS_DEV_CONTROL' } else { '/UNR_NEXUS_DEV_CONTROL' }
         $libs = @('user32.lib','gdi32.lib','opengl32.lib','d3d11.lib','d3d12.lib','dxgi.lib','version.lib','delayimp.lib',

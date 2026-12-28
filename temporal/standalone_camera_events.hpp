@@ -56,7 +56,7 @@ inline uint64_t ListKey(api::command_list* list) { return reinterpret_cast<uintp
 
 inline std::shared_ptr<void> HoldDepth(uint64_t resource) {
   if (resource == 0) return {};
-  auto* native = reinterpret_cast<IUnknown*>(resource);
+  auto* native = reinterpret_cast<IUnknown*>(static_cast<uintptr_t>(resource));
   auto reference = std::shared_ptr<DepthReference>(new DepthReference(native), &RetireDepthReference);
   return {std::move(reference), native};
 }
@@ -119,14 +119,14 @@ inline uint64_t ObserveList(api::command_list* list) {
   if (device->get_api() == api::device_api::d3d11) {
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
     ListKind kind = ListKind::D11_FINISHED;
-    if (SUCCEEDED(reinterpret_cast<IUnknown*>(native)->QueryInterface(IID_PPV_ARGS(&context)))) {
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(static_cast<uintptr_t>(native))->QueryInterface(IID_PPV_ARGS(&context)))) {
       kind = (context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE ? ListKind::D11_IMMEDIATE : ListKind::D11_DEFERRED);
     }
     observer.AddList(id, native, native_device, kind);
     return id;
   }
   if (device->get_api() == api::device_api::d3d12) {
-    const auto type = reinterpret_cast<ID3D12CommandList*>(native)->GetType();
+    const auto type = reinterpret_cast<ID3D12CommandList*>(static_cast<uintptr_t>(native))->GetType();
     observer.AddList(id, native, native_device,
                      type == D3D12_COMMAND_LIST_TYPE_DIRECT ? ListKind::D12_DIRECT : ListKind::D12_OTHER);
     return id;
@@ -355,7 +355,7 @@ inline void OnInitDepthPipeline(api::device* device, api::pipeline_layout, uint3
   const auto reversed = DepthWriteDirection({parts, count});
   const auto writer = reversed ? reversed : DepthWriteDirection({parts, count}, false);
   if (!writer) return;
-  auto* pso = reinterpret_cast<ID3D12Object*>(pipeline.handle);
+  auto* pso = reinterpret_cast<ID3D12Object*>(static_cast<uintptr_t>(pipeline.handle));
   UINT size = 0;
   if (pso->GetPrivateData(DEPTH_PIPELINE_TAG, &size, nullptr) != DXGI_ERROR_NOT_FOUND) return;
   // 1/2 retain the original color writer contract. 3/4 also cover a
@@ -371,7 +371,7 @@ inline void OnBindDepthPipeline(api::command_list* list, api::pipeline_stage sta
     if (pipeline.handle && (stages & api::pipeline_stage::depth_stencil) != api::pipeline_stage{}) {
       uint32_t value = 0;
       UINT size = sizeof(value);
-      auto* pso = reinterpret_cast<ID3D12Object*>(pipeline.handle);
+      auto* pso = reinterpret_cast<ID3D12Object*>(static_cast<uintptr_t>(pipeline.handle));
       if (SUCCEEDED(pso->GetPrivateData(DEPTH_PIPELINE_TAG, &size, &value))
           && size == sizeof(value) && value >= 1 && value <= 4) {
         writer = value == 2 || value == 4;
@@ -446,8 +446,8 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
           if (first && second && first != second) {
             const auto a = device->get_resource_view_desc(colors[0]);
             const auto b = device->get_resource_view_desc(colors[1]);
-            const auto a_desc = reinterpret_cast<ID3D12Resource*>(first)->GetDesc();
-            const auto b_desc = reinterpret_cast<ID3D12Resource*>(second)->GetDesc();
+            const auto a_desc = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(first))->GetDesc();
+            const auto b_desc = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(second))->GetDesc();
             const auto base = [](const api::resource_view_desc& view, const D3D12_RESOURCE_DESC& allocation) {
               return view.type == api::resource_view_type::texture_2d && view.texture.first_level == 0
                   && view.texture.first_layer == 0 && view.format == static_cast<api::format>(allocation.Format)
@@ -468,18 +468,19 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
       uint64_t allocation = 0;
       if (resource == watched && color && resource != color) {
         const auto rtv = device->get_resource_view_desc(*colors);
-        const auto desc = reinterpret_cast<ID3D12Resource*>(resource)->GetDesc();
+        const auto desc = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(resource))->GetDesc();
 #if defined(NR_NEXUS_DEV_CONTROL)
         layout = describe(dsv12.format, desc);
 #endif
         const auto view = static_cast<DXGI_FORMAT>(dsv12.format);
         if (dsv12.type == api::resource_view_type::texture_2d && scene_feed::dx12::SceneDepthView(view)
             && scene_feed::dx12::DepthSnapshotFormat(view) == scene_feed::dx12::DepthSnapshotFormat(desc.Format)
-            && rtv.type == api::resource_view_type::texture_2d && WholeDepthTarget(desc, reinterpret_cast<ID3D12Resource*>(color)->GetDesc())) {
+            && rtv.type == api::resource_view_type::texture_2d
+            && WholeDepthTarget(desc, reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(color))->GetDesc())) {
           width = static_cast<uint32_t>(desc.Width);
           height = desc.Height;
           if (auto identify = observer.OffscreenAllocation(id, color)) {
-            allocation = identify(reinterpret_cast<ID3D12Resource*>(color));
+            allocation = identify(reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(color)));
           }
         }
       }
@@ -487,11 +488,11 @@ inline void OnRenderTargets(api::command_list* list, uint32_t count, const api::
     }
     if (cached && cached->depth_resource == resource && (!dx12 || cached->depth_subresource == subresource)) return;
     if (device->get_api() == api::device_api::d3d11) {
-      subresource = ReadDx11DepthSubresource(reinterpret_cast<ID3D11DepthStencilView*>(depth.handle));
+      subresource = ReadDx11DepthSubresource(reinterpret_cast<ID3D11DepthStencilView*>(static_cast<uintptr_t>(depth.handle)));
     }
 #if defined(NR_NEXUS_DEV_CONTROL)
     if (resource && !layout.width && dx12) {
-      layout = describe(dsv12.format, reinterpret_cast<ID3D12Resource*>(resource)->GetDesc());
+      layout = describe(dsv12.format, reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(resource))->GetDesc());
     }
     observer.BindDepth(id, depth.handle, resource, HoldDepth(resource), subresource, layout);
 #else
@@ -569,7 +570,7 @@ inline bool OnDraw(api::command_list* list, uint32_t count, uint32_t instances, 
       return;
     }
 
-    auto* native = reinterpret_cast<ID3D11DeviceContext*>(list->get_native());
+    auto* native = reinterpret_cast<ID3D11DeviceContext*>(static_cast<uintptr_t>(list->get_native()));
     Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsv;
     native->OMGetRenderTargets(0, nullptr, &dsv);
     if (dsv == nullptr) return;

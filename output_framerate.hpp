@@ -538,14 +538,14 @@ struct Stream {
     // Preserve complete SDK intervals and use their actual covered duration.
     // Ring storage order is independent of chronological half-window order.
     for (size_t half = 0; half < snapshot.split_fps.size(); ++half) {
-      double frames = 0.;
+      double half_frames = 0.;
       int64_t covered_ns = 0;
       for (size_t index = 0; index < bins.size() / 2; ++index) {
         const auto& bin = bins[(next + half * (bins.size() / 2) + index) % bins.size()];
-        frames += bin.frames;
+        half_frames += bin.frames;
         covered_ns += bin.end_ns - bin.begin_ns;
       }
-      snapshot.split_fps[half] = frames * 1e9 / static_cast<double>(covered_ns);
+      snapshot.split_fps[half] = half_frames * 1e9 / static_cast<double>(covered_ns);
     }
     snapshot.split_available = true;
     snapshot.observed_multiplier = ((source == Source::XEFG_STATUS || source == Source::NATIVE_STATE)

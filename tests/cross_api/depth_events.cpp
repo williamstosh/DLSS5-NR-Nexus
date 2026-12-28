@@ -1,6 +1,7 @@
 /* Copyright (C) 2026. SPDX-License-Identifier: MIT */
 #include "../../bridge/official_dx11/depth_events.hpp"
 #include "../../bridge/scene_camera_vs.hpp"
+#include "../../bridge/depth_source_dx12.hpp"
 #pragma warning(push)
 #pragma warning(disable : 4100)  // Shared device stubs name their unused arguments.
 #include "../vulkan_test_api_stubs.hpp"
@@ -143,6 +144,11 @@ struct Input final : ID3D11View {
 struct Device final : nr::test::vk::DeviceApiStubs {
   Face native{D3D};
   api::device_api type = api::device_api::d3d11;
+  api::resource depth{};
+  api::resource get_resource_from_view(api::resource_view) const override { return depth; }
+  api::resource_view_desc get_resource_view_desc(api::resource_view) const override {
+    return api::resource_view_desc(static_cast<api::format>(DXGI_FORMAT_D24_UNORM_S8_UINT));
+  }
   uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(&native); }
   api::device_api get_api() const override { return type; }
 };
@@ -169,12 +175,16 @@ struct Queue final : api::command_queue {
     return owner.refs == 1 && proxy.refs == 1 && device.native.refs == 1 && context.refs == 1 && immediate.refs == 1
         && input.resource.refs == 1;
   }
-  uint64_t get_native() const override { return reinterpret_cast<uintptr_t>(&immediate); }
+  ID3D12CommandQueue* direct = nullptr;
+  api::command_list* list = nullptr;
+  uint64_t get_native() const override {
+    return direct ? reinterpret_cast<uintptr_t>(direct) : reinterpret_cast<uintptr_t>(&immediate);
+  }
   api::device* get_device() override { return &device; }
   void get_private_data(const uint8_t*, uint64_t*) const override {}
   void set_private_data(const uint8_t*, uint64_t) override {}
   api::command_queue_type get_type() const override { return api::command_queue_type::graphics; }
-  api::command_list* get_immediate_command_list() override { return nullptr; }
+  api::command_list* get_immediate_command_list() override { return list; }
   void wait_idle() const override { Unused(); }
   void flush_immediate_command_list() const override { Unused(); }
   void begin_debug_event(const char*, const float*) override {}
@@ -372,8 +382,11 @@ void SceneCamera() {
 }
 }  // namespace
 
+#include "depth_events_dx12.hpp"
+
 int main() {
   SceneCamera();
+  depth_events_dx12::Exercise();
   const auto host = GetModuleHandleW(nullptr);
   Refusal(host);
   Lifecycle(host);

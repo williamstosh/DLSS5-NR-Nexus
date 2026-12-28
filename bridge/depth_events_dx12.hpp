@@ -1,0 +1,207 @@
+/* Copyright (C) 2026. SPDX-License-Identifier: MIT */
+#pragma once
+
+#include <windows.h>
+#include <d3d12.h>
+#include <wrl/client.h>
+
+#include <atomic>
+#include <bit>
+#include <cstdint>
+#include <mutex>
+#include <tuple>
+#include <unordered_set>
+
+#include <utils/vtable.hpp>
+
+#include "../temporal/standalone_camera_events.hpp"
+
+namespace renodx::addons::dlss5::bridge::depth12::detail {
+
+namespace source = temporal_backend::standalone_camera_source;
+namespace events = source::internal;
+namespace api = reshade::api;
+namespace vtable = renodx::utils::vtable;
+using List = ID3D12GraphicsCommandList;
+using Queue = ID3D12CommandQueue;
+
+// Serialize the original queue submission and its receipt. A Present lease
+// can submit its own private color list on this thread while borrowing D.
+inline std::recursive_mutex order;
+inline std::atomic_bool watching{false};
+inline bool recording = false;
+inline source::DeviceQueue owner;
+inline std::atomic_bool any_predication{false};
+inline std::unordered_set<List*> predicated;
+inline HMODULE lease = nullptr;
+inline std::atomic_uint32_t calls{0};
+
+struct Call {
+  Call() { calls.fetch_add(1, std::memory_order_acq_rel); }
+  ~Call() { calls.fetch_sub(1, std::memory_order_release); }
+};
+
+// No app-object shadow, layout cast or Detours transaction. Only the native
+// implementation that serves the selected Direct queue is eligible. Preserve
+// a forwarding target even when a later add-on chains our entry.
+template <typename Fn>
+struct Entry {
+  Fn base = nullptr;
+  std::atomic<Fn> next{nullptr};
+  vtable::Slot<Fn> slot;
+
+  Fn Original() const noexcept {
+    if (auto method = next.load(std::memory_order_acquire)) return method;
+    // Install publishes the vtable address before returning the original.
+    const std::lock_guard guard(order);
+    return next.load(std::memory_order_acquire);
+  }
+
+  bool Covered(void* object) const noexcept {
+    if (!object || !slot.installed_address) return false;
+    auto* address = *static_cast<void***>(object) + slot.index;
+    return address == slot.installed_address && *address == std::bit_cast<void*>(slot.replacement);
+  }
+
+  bool Install(void* object, size_t index, Fn method) {
+    if (slot.installed_address) return Covered(object);
+    const auto prior = next.load(std::memory_order_acquire);
+    if (prior && std::bit_cast<Fn>((*static_cast<void***>(object))[index]) != prior) return false;
+    slot = {.object = object, .index = index, .original = &base, .replacement = method};
+    vtable::Install(&slot);
+    next.store(base, std::memory_order_release);
+    return true;
+  }
+
+  bool Remove() noexcept {
+    if (!slot.installed_address) return true;
+    try {
+      vtable::Uninstall(&slot);
+      return true;
+    } catch (...) {
+      return false;
+    }
+  }
+};
+
+inline void Predicate(List* list, bool enabled) noexcept {
+  if (!enabled && !any_predication.load(std::memory_order_acquire)) return;
+  const std::lock_guard guard(order);
+  try {
+    if (enabled) predicated.insert(list);
+    else predicated.erase(list);
+    any_predication.store(!predicated.empty(), std::memory_order_release);
+  } catch (...) {
+    source::observer.InvalidateNativeSubmission(owner);
+  }
+}
+
+inline bool Unpredicated(List* list) noexcept {
+  if (!any_predication.load(std::memory_order_acquire)) return true;
+  const std::lock_guard guard(order);
+  return !predicated.contains(list);
+}
+
+// As in present_source_hooks.hpp, only a forwarded draw/clear is a positive
+// observation. ReShade's public barrier event loses flags and subresources.
+template <size_t Index, typename... Args>
+struct Command {
+  using Fn = void(STDMETHODCALLTYPE*)(List*, Args...);
+  inline static Entry<Fn> entry;
+
+  static void STDMETHODCALLTYPE Forward(List* list, Args... args) noexcept {
+    const Call call;
+    entry.Original()(list, args...);
+    if (!source::observer.DepthArmed()) return;
+    [[maybe_unused]] const auto values = std::tie(args...);
+    if constexpr (Index == 12 || Index == 13) {
+      source::NativeDepthDraw(list, std::get<0>(values), std::get<1>(values), Unpredicated(list));
+    } else if constexpr (Index == 26) {
+      source::NativeDepthBarriers(list, args...);
+    } else if constexpr (Index == 47) {
+      source::NativeDepthClear(list, std::get<0>(values), std::get<1>(values),
+                               std::get<2>(values), std::get<4>(values));
+    } else if constexpr (Index == 51) {
+      source::NativeDepthOverwrite(list, std::get<0>(values));
+    } else if constexpr (Index == 55) {
+      Predicate(list, std::get<0>(values) != nullptr);
+    } else {
+      source::InvalidateDepthRecording(list);
+    }
+  }
+
+  static bool Install(List* list) { return entry.Install(list, Index, &Forward); }
+};
+
+using Draw = Command<12, UINT, UINT, UINT, UINT>;
+using Indexed = Command<13, UINT, UINT, UINT, INT, UINT>;
+using Barriers = Command<26, UINT, const D3D12_RESOURCE_BARRIER*>;
+using Clear = Command<47, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CLEAR_FLAGS, FLOAT, UINT8, UINT, const D3D12_RECT*>;
+using Discard = Command<51, ID3D12Resource*, const D3D12_DISCARD_REGION*>;
+using Predication = Command<55, ID3D12Resource*, UINT64, D3D12_PREDICATION_OP>;
+using Enhanced = Command<80, UINT, const D3D12_BARRIER_GROUP*>;
+using Execute = void(STDMETHODCALLTYPE*)(Queue*, UINT, ID3D12CommandList* const*);
+inline Entry<Execute> submit;
+inline bool enhanced = false;
+
+inline bool Covered(void* list) noexcept {
+  return Draw::entry.Covered(list) && Indexed::entry.Covered(list) && Barriers::entry.Covered(list)
+      && Clear::entry.Covered(list) && Discard::entry.Covered(list) && Predication::entry.Covered(list)
+      && (!enhanced || Enhanced::entry.Covered(list));
+}
+
+inline void STDMETHODCALLTYPE Forward(Queue* queue, UINT count, ID3D12CommandList* const* lists) noexcept {
+  const Call call;
+  const auto original = submit.Original();
+  if (!watching.load(std::memory_order_acquire)) return original(queue, count, lists);
+  const std::lock_guard guard(order);
+  original(queue, count, lists);
+  if (!recording || !count || !lists) return;
+  if (reinterpret_cast<uintptr_t>(queue) == owner.queue) {
+    for (UINT i = 0; i < count; ++i) {
+      if (!Covered(lists[i])) return source::observer.InvalidateNativeSubmission(owner);
+    }
+  }
+  source::NativeSubmit(queue, count, lists);
+}
+
+inline bool Remove() noexcept {
+  watching.store(false, std::memory_order_release);
+  recording = false;
+  bool clean = submit.Remove();
+  clean &= Enhanced::entry.Remove();
+  clean &= Predication::entry.Remove();
+  clean &= Discard::entry.Remove();
+  clean &= Clear::entry.Remove();
+  clean &= Barriers::entry.Remove();
+  clean &= Indexed::entry.Remove();
+  clean &= Draw::entry.Remove();
+  predicated.clear();
+  any_predication.store(false, std::memory_order_release);
+  return clean;
+}
+
+inline bool Install(Queue* queue, List* list) noexcept {
+  if (!queue || !list || queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT
+      || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
+  if (watching.load(std::memory_order_acquire)) return submit.Covered(queue) && Covered(list);
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList7> extended;
+  enhanced = SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&extended)));
+  if (enhanced && extended.Get() != list) return false;
+  if (!lease && !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                    std::bit_cast<LPCWSTR>(&Install), &lease)) return false;
+  try {
+    if (Draw::Install(list) && Indexed::Install(list) && Barriers::Install(list) && Clear::Install(list)
+        && Discard::Install(list) && Predication::Install(list) && (!enhanced || Enhanced::Install(list))
+        && submit.Install(queue, 10, &Forward)) {
+      watching.store(true, std::memory_order_release);
+      return true;
+    }
+  } catch (...) {
+    // Roll back any partial install. The color producer remains independent.
+  }
+  Remove();
+  return false;
+}
+
+}  // namespace renodx::addons::dlss5::bridge::depth12::detail
